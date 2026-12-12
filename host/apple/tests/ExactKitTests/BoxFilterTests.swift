@@ -195,6 +195,75 @@ final class BoxFilterTests: XCTestCase {
         XCTAssertEqual(box.layer.shadowOpacity, 1)
         XCTAssertEqual(box.layer.shadowRadius, 6, accuracy: 0.001)
     }
+
+    /// A filtered box that clips its overflow and rounds only its top corners keeps the top corners rounded and the
+    /// bottom corners square, both when the layer's own radius rounds them and when the box draws itself.
+    func testAFilteredBoxThatClipsShowsTheCornersItRounds() throws {
+        let rounded: [String: Any] = ["background_color": [255, 0, 0, 255], "overflow_x": "hidden", "overflow_y": "hidden",
+                                      "border_radius_top_left": 16, "border_radius_top_right": 16]
+        var dashed = rounded
+        dashed["border_width"] = 2; dashed["border_color_top"] = [0, 0, 255, 255]
+        for side in ["top", "right", "bottom", "left"] { dashed["border_style_" + side] = "dashed" }
+        try card(rounded, ["background_color": [0, 255, 0, 255]])
+        let box = try XCTUnwrap(p.views[1])
+        func renderPicture(_ box: NodeView) throws -> [UInt8] {
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 40, height: 40, bitsPerComponent: 8, bytesPerRow: 160,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            try XCTUnwrap(box.boxFilter?.picture).render(in: ctx)
+            let bytes = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+            return Array(UnsafeBufferPointer(start: bytes, count: 40 * 40 * 4))
+        }
+        func alpha(_ bytes: [UInt8], _ x: Int, _ y: Int) -> UInt8 { bytes[((39 - y) * 40 + x) * 4 + 3] }
+        for (drawn, style) in [(false, rounded), (true, dashed)] {
+            var filtered = style
+            filtered["filter"] = ["p": try program()]
+            show([["op": "style", "id": 1, "style": filtered]])
+            settle()
+            XCTAssertEqual(box.layer.cornerRadius, drawn ? 0 : 16)
+            XCTAssertTrue(box.boxFilter?.picture.mask is CAShapeLayer, "the outline, drawn: \(drawn)")
+            // Verify both the first batch render and a subsequent explicit render keep square corners square.
+            for pass in 0..<2 {
+                if pass == 1 { box.renderFilter(); settle() }
+                let bytes = try renderPicture(box)
+                XCTAssertEqual([alpha(bytes, 1, 1), alpha(bytes, 38, 1), alpha(bytes, 20, 20)], [0, 0, 255], "drawn: \(drawn) pass: \(pass)")
+                XCTAssertEqual([alpha(bytes, 38, 38), alpha(bytes, 1, 38)], [255, 255], "the square corners, drawn: \(drawn) pass: \(pass)")
+            }
+        }
+    }
+
+    func testAFilteredClippingBoxKeepsPartialCornersAcrossBordersGradientsAndShadows() throws {
+        let box = node(1), effect = try filter()
+        let corners = ["top_left", "top_right", "bottom_right", "bottom_left"]
+        let gradient: BatchValue = ["linear": 90, "stops": [0, 255, 0, 0, 255, 1, 0, 0, 255, 255]]
+        let shadow: BatchValue = [["o": [0, 2], "b": 4, "s": 0, "c": [0, 0, 0, 128]]]
+        func sampleChannel(_ offset: Int) throws -> ([UInt8], UInt8) {
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 40, height: 40, bitsPerComponent: 8, bytesPerRow: 160,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            try XCTUnwrap(box.boxFilter?.picture).render(in: ctx)
+            let bytes = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+            func ch(_ x: Int, _ y: Int) -> UInt8 { bytes[((39 - y) * 40 + x) * 4 + offset] }
+            return ([ch(1, 1), ch(38, 1), ch(38, 38), ch(1, 38)], ch(20, 20))
+        }
+        for selected in 1..<15 {
+            let want: [UInt8] = (0..<4).map { selected & (1 << $0) == 0 ? 255 : 0 }
+            for (label, channel, extra) in [
+                ("fill", 3, ["background_color": [255, 0, 0, 255]] as NodeStyle),
+                ("border", 3, ["background_color": [255, 0, 0, 255], "border_width": 4, "border_color_top": [0, 0, 255, 255]]),
+                ("gradient", 3, ["background_image": gradient]),
+                // Sample the red fill channel so the black outer shadow below the bottom edge does not mask rounded bottom corners.
+                ("shadow", 0, ["background_color": [255, 0, 0, 255], "box_shadow": shadow]),
+            ] {
+                var style: NodeStyle = ["overflow_x": "hidden", "overflow_y": "hidden", "filter": effect]
+                for (k, v) in extra { style[k] = v }
+                for (i, corner) in corners.enumerated() { style["border_radius_" + corner] = .number(selected & (1 << i) == 0 ? 0 : 16) }
+                box.applyStyle(style)
+                box.renderFilter(); settle()
+                let (got, center) = try sampleChannel(channel)
+                XCTAssertEqual(got, want, "\(label) corners \(selected)")
+                XCTAssertEqual(center, 255, "\(label) center \(selected)")
+            }
+        }
+    }
     #endif
 
     private func picture(_ node: NodeView) throws -> CGImage {
@@ -395,6 +464,26 @@ final class BoxFilterTests: XCTestCase {
         XCTAssertFalse(try drawing(1) === first, "a change inside it draws it again")
         XCTAssertEqual(try pixel(picture(box), x: 20, y: 20), [0, 255, 0, 255])
     }
+
+    #if os(iOS)
+    /// One colour's text inside the box (`CoverageLayer`) is drawn from its
+    /// coverage, whose mask and colour stand for its store: a new chain draws
+    /// nothing of it again, and a new colour does.
+    func testOneColoursTextInsideIsDrawnAgainForANewColourAlone() throws {
+        try card(inner: "text", ["font_size": 20.0], props: ["text": "Ink"])
+        let text = try XCTUnwrap(p.views[2])
+        let key = TextRasterKey(spec: text.paragraphSpec(), size: text.bounds.size, box: text.paragraphBox(), scale: 1)
+        text.textRasterKey = key; text.textRasterReady = false
+        text.showTextRaster(TextRasterImage(TextDrawing("Ink", color: UIColor.red.cgColor, baseline: 16, frame: text.bounds),
+            covered: text.bounds), for: key)
+        let ink = try XCTUnwrap(text.textRasterLayer as? CoverageLayer, "one colour's coverage")
+        let coverage = try XCTUnwrap(ink.coverage)
+        let first = try refilter(1, red: 1)
+        XCTAssertTrue(try refilter(1, red: 0.5) === first, "a new chain draws nothing of it again")
+        ink.show(TextCoverage(coverage.mask, color: UIColor.blue.cgColor))
+        XCTAssertFalse(try refilter(1, red: 1) === first, "the same coverage in a new colour draws it again")
+    }
+    #endif
 
     /// An animated image's frames change with no batch: each shows in the
     /// picture the next time the box's chain changes. The agent's clock
@@ -745,6 +834,59 @@ final class BoxFilterTests: XCTestCase {
         XCTAssertEqual(try topAlpha(child.resolvedClipMask()), 26.0 / 255.0, accuracy: 0.03)
         parent.applyStyle(["accent_color": [0, 0, 0, 255]])
         XCTAssertEqual(try topAlpha(child.resolvedClipMask()), 1.0, accuracy: 0.02, "resolvedClipMask must rebuild when ancestor accent-color changes")
+    }
+
+    func testAnExitingViewsPresentAndDestroyUpdateItsFilteredAncestor() throws {
+        show([
+            ["op": "create", "id": 10, "kind": "view", "props": ["testId": "root"]],
+            ["op": "create", "id": 1, "kind": "view", "props": ["testId": "filtered"], "style": ["filter": ["p": try program()]]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["testId": "exiting"], "style": ["background_color": [255, 0, 0, 255]]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["testId": "sibling"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "children", "id": 10, "ids": [1, 3]],
+            ["op": "roots", "ids": [10]],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 0.0, "w": 200.0, "h": 200.0],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 40.0, "h": 40.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 40.0, "h": 40.0],
+            ["op": "frame", "id": 3, "x": 50.0, "y": 0.0, "w": 40.0, "h": 40.0],
+        ])
+        let box = try XCTUnwrap(p.views[1])
+        settle()
+        XCTAssertEqual(try pixel(picture(box), x: 20, y: 20), [255, 0, 0, 255])
+
+        // Begin exit: node 2 leaves `views` for `leaving`.
+        show([["op": "exit", "id": 2], ["op": "children", "id": 1, "ids": []]])
+        settle()
+        XCTAssertNil(p.views[2])
+        XCTAssertNotNil(p.leaving[2])
+        let atExit = try picture(box)
+        XCTAssertEqual(try pixel(atExit, x: 20, y: 20), [255, 0, 0, 255])
+
+        // Pair the exit's `.present` with an unrelated `.props` so the batch runs the full
+        // `applyBatch` path (`Presenter.touched`) rather than `applyPresentOnly`.
+        show([
+            ["op": "props", "id": 3, "set": ["testId": "sibling-2"]],
+            ["op": "present", "id": 2, "property": "opacity", "x": 0.0, "y": 0.0],
+        ])
+        settle()
+        let faded = try picture(box)
+        XCTAssertFalse(faded === atExit, "an exiting view's present op must mark its filtered ancestor dirty")
+        XCTAssertEqual(try pixel(faded, x: 20, y: 20)[3], 0)
+
+        // Restore opacity to non-zero, then end the exit with `.destroy` and verify the filter updates again.
+        show([
+            ["op": "props", "id": 3, "set": ["testId": "sibling-3"]],
+            ["op": "present", "id": 2, "property": "opacity", "x": 1.0, "y": 0.0],
+        ])
+        settle()
+        let restored = try picture(box)
+        XCTAssertEqual(try pixel(restored, x: 20, y: 20), [255, 0, 0, 255])
+
+        show([["op": "destroy", "id": 2]])
+        settle()
+        let gone = try picture(box)
+        XCTAssertFalse(gone === restored, "destroying an exiting view must mark its filtered ancestor dirty")
+        XCTAssertEqual(try pixel(gone, x: 20, y: 20)[3], 0)
     }
 
 }

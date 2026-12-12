@@ -6,6 +6,7 @@ mod helpers;
 #[cfg(test)]
 mod influence_tests;
 mod pairs;
+mod roles;
 
 use helpers::{number, same, Literal};
 
@@ -375,20 +376,6 @@ impl<'a> Checker<'a> {
     fn at<T>(&mut self, at: &At<T>, id: &'static str, message: impl Into<String>) {
         self.errors
             .push(Diagnostic::new(id, message, at.line, at.col));
-    }
-
-    /// The role a token's key overrides: its schema name and its row
-    /// spelling. `-exact-secondary-label`, LLP 1095 D4's bare
-    /// `secondary-label`, or a CSS system colour's name.
-    fn role_key(&self, key: &str) -> Option<(String, String)> {
-        let lower = key.to_ascii_lowercase();
-        if let Some(r) = self.roles.get(&lower) {
-            return Some(r.clone());
-        }
-        if role_spelling(key).is_some() {
-            return None;
-        }
-        self.roles.get(&format!("-exact-{lower}")).cloned()
     }
 
     /// Whether a token or dial may take `name`: not a CSS colour keyword,
@@ -1027,6 +1014,7 @@ impl<'a> Checker<'a> {
         };
         self.stack.pop();
         self.at.pop();
+        let folded = self.one_role_value(i, tuple, folded);
         self.memo.insert((i, tuple), folded.clone());
         folded
     }

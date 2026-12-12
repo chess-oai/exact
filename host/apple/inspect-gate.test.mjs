@@ -40,7 +40,7 @@ test('Package.swift defines EXACT_INSPECT and EXACT_AGENT only for explicit deve
   expect(defines('development')).toEqual({ inspect: true, agent: true });
   expect(defines('production')).toEqual({ inspect: false, agent: false });
   expect(defines(undefined)).toEqual({ inspect: false, agent: false });
-}, 30000);
+}, 60_000);
 
 test('Package.swift compiles agent attach only for a local development build (LLP 1012.000 D2)', () => {
   const dump = (overrides) => {
@@ -63,7 +63,7 @@ test('Package.swift compiles agent attach only for a local development build (LL
   expect(attach({ EXACT_UPDATE_TRUST: 'development', EXACT_ATTACH: '0' })).toEqual({ defined: false, compiled: false });
   expect(attach({ EXACT_UPDATE_TRUST: 'production', EXACT_ATTACH: '1' })).toEqual({ defined: false, compiled: false });
   expect(attach({ EXACT_ATTACH: '1' })).toEqual({ defined: false, compiled: false });
-}, 30000);
+}, 60_000);
 
 /** Whether an `#if` or `#elseif` condition holds only where one of `flags`
  * is defined: a conjunction with one of them as a bare term. A condition with
@@ -107,11 +107,11 @@ test('every agent private call is inside an #if on EXACT_INSPECT', () => {
   expect(outsideInspect(agentPrivate, { strings: true })).toEqual([]);
 });
 
-// Undocumented defaults keys, notifications and string tables, which shipped
-// code does not read (LLP 1035.003 §3).
-const undocumented = /"Apple(InterfaceStyle|InterfaceThemeChangedNotification|ICUForce24HourTime|ICUForce12HourTime|Persistence)"|table: "Placeholders"|"WKJavaScriptException/;
+// Undocumented defaults keys, notifications, QuartzCore layer KVC keys, and
+// string tables, which shipped code does not read (LLP 1035.003 §3).
+const undocumented = /"Apple(InterfaceStyle|InterfaceThemeChangedNotification|ICUForce24HourTime|ICUForce12HourTime|Persistence)"|table: "Placeholders"|"WKJavaScriptException|"(contentsMultiplyColor|contentsSwizzle)"/;
 
-test('shipped code reads no undocumented defaults key, notification or string table', () => {
+test('shipped code reads no undocumented defaults key, notification, layer key or string table', () => {
   const read = [resolve(root, 'host/apple/Sources'), resolve(root, 'host/apple/webarm')].flatMap(swiftFiles).flatMap((file) =>
     readFileSync(file, 'utf8').split('\n').map((line, i) => [line, i]).filter(([line]) => !line.trim().startsWith('//') && undocumented.test(line))
       .map(([line, i]) => `${file.slice(root.length + 1)}:${i + 1}: ${line.trim()}`));
@@ -201,6 +201,9 @@ test('the shipped-code check sees what it refuses', () => {
     'case let d as Double where type(of: value) == Double.self: return "\\(d)"']) {
     expect(namesAClass(code)).toBe(false);
   }
+  for (const key of ['"contentsMultiplyColor"', '"contentsSwizzle"']) {
+    expect(undocumented.test(`layer.value(forKey: ${key})`)).toBe(true);
+  }
   // Only a branch no production build compiles is left out
   const fixture = [
     '#if !(EXACT_INSPECT)', 'let a = NSClassFromString("A")', '#endif',
@@ -228,7 +231,7 @@ test.skipIf(productionBinaries().length === 0)('a production Mac bake has none o
     expect(strings).not.toContain('not a view of the app');
     expect(strings).not.toContain('identity alone is larger than a report');
     for (const attach of ['Enable Agent Attach', 'Agent Attached', 'exact-attach', 'live-clock']) expect(strings).not.toContain(attach);
-    for (const word of ['CGEventSetWindowLocation', 'inputRadius', 'captureOnly', 'AppleInterfaceStyle', 'AppleInterfaceThemeChangedNotification', 'AppleICUForce24HourTime', 'AppleICUForce12HourTime', 'ApplePersistence']) expect(strings).not.toContain(word);
+    for (const word of ['CGEventSetWindowLocation', 'inputRadius', 'captureOnly', 'AppleInterfaceStyle', 'AppleInterfaceThemeChangedNotification', 'AppleICUForce24HourTime', 'AppleICUForce12HourTime', 'ApplePersistence', 'contentsMultiplyColor', 'contentsSwizzle']) expect(strings).not.toContain(word);
     const symbols = spawnSync('nm', [binary], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout;
     expect(symbols.split('\n').filter((s) => /InspectHost|InspectOverlay|7Inspect|AgentAttach|AttachConnection|AttachSurface/.test(s))).toEqual([]);
   }

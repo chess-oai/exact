@@ -41,6 +41,12 @@ extension Presenter {
         for member in members where member === view || displaced.contains(ObjectIdentifier(member)) { _ = member.endEditing(true) }
         for member in members { member.holdGone() }
         for member in members {
+            for run in member.inlineText { if let name = run.props["id"] { chrome.noteInlineNameChange(name) } }
+            member.cancelPressContact()
+            member.retireActiveLayoutPan()
+            member.handOffPointerContacts()
+            ControlBars.left(member)
+            if let v = viewport as? Viewport { v.authoredBars[member.id] = nil }
             release(member.id, exiting: true) { _ in }
             member.isUserInteractionEnabled = false
             member.accessibilityElementsHidden = true
@@ -54,12 +60,17 @@ extension Presenter {
     package func endExit(_ id: UInt32) -> Bool {
         guard let ended = leaving.removeValue(forKey: id) else { return false }
         ended.view.setGhost(false)
-        for member in ended.members { svg?.forget(member.id); member.forget() }
+        for member in ended.members { member.clearSvgFocus(); svg?.forget(member.id); member.forget() }
+        let holder = ended.view.superview as? ScrollportHolder
         ended.view.removeFromSuperview()
+        if let holder { ScrollportBars.emptied(holder) }
         return true
     }
 
     package func isLeaving(_ view: NodeView) -> Bool { leaving[view.id]?.view === view }
+    package func isLeavingMember(_ view: NodeView) -> Bool {
+        isLeaving(view) || leaving.values.contains { $0.members.contains { $0 === view } }
+    }
 
     /// Presented surface boxes and opacity, including ghosts absent from `tree`.
     func presenceObservation() -> [[String: Any]] {

@@ -112,7 +112,7 @@ impl<'a> Reader<'a> {
                 let read = self.markup(body, around).map_err(|e| TypeError {
                     message: format!("{} (in `fn {name}`, called here)", e.message),
                     span: *span,
-                    id: e.id,
+                    ..e
                 });
                 self.names = outer;
                 read

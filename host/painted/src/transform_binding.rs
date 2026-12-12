@@ -86,6 +86,10 @@ impl<D: DataSource> Host<D> {
             self.transform_bindings.owner = first;
         }
     }
+    pub(crate) fn transform_bindings_empty(&self) -> bool {
+        self.transform_bindings.handles.is_empty()
+    }
+
     /// Source-valid handles for the sole target; geometry remains Presenter policy.
     pub fn transform_bindings(&self) -> Vec<TransformDragBinding> {
         self.transform_bindings
@@ -117,6 +121,7 @@ impl<D: DataSource> Host<D> {
             if p.rotate != 0.
                 || p.transform.is_some()
                 || self.engine.is_active(node, Property::Rotate)
+                || self.engine.is_active(node, Property::Transform)
             {
                 return false;
             }

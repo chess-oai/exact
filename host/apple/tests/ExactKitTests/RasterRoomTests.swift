@@ -421,7 +421,7 @@ final class RasterRoomTests: XCTestCase {
         let (thumbnails, viewer) = try reduceBeside(rows, root, resolver, presenter, loader, window)
 
         rows.frame.origin.y = 10_000
-        session.finishOutermostReveal()
+        loader.finishBatchReveal()
         waitFor("the picture is decoded at its size") { viewer.raster?.image.image.width == 1000 }
         XCTAssertTrue(thumbnails.contains { $0.raster == nil }, "the pictures moved off screen made the room")
     }
@@ -436,14 +436,14 @@ final class RasterRoomTests: XCTestCase {
         let (thumbnails, viewer) = try reduceBeside(rows, root, resolver, presenter, loader, window)
 
         rows.frame.origin.y = 10_000
-        session.finishOutermostReveal()
+        loader.finishBatchReveal()
         waitFor("the picture is decoded at its size") { viewer.raster?.image.image.width == 1000 }
         XCTAssertTrue(loader.room.reduced.isEmpty, "no picture is reduced")
         XCTAssertEqual(exact_raster_stats(loader.id).waiting_budget, 0, "no request waits on the budget")
         XCTAssertTrue(thumbnails.contains { loader.interests[$0.id]?.parked == true && $0.raster == nil })
 
         rows.frame.origin.y = 0
-        session.finishOutermostReveal()
+        loader.finishBatchReveal()
         waitFor("the pictures let go of come back on screen", facts: {
             "\(thumbnails.filter { $0.raster != nil }.count)/\(thumbnails.count) shown, \(thumbnails.filter { loader.interests[$0.id]?.parked == true }.count) let go"
         }) { thumbnails.allSatisfy { $0.raster != nil && loader.interests[$0.id]?.parked == false } }
@@ -726,17 +726,15 @@ final class RasterRoomTests: XCTestCase {
         return (thumbnails, viewer)
     }
     /// The status of `request` once the core has finished with it (ready,
-    /// 4; failed, 100 and up; gone, 0), or after 30 s: waits on the core's
-    /// session sequence, which each completion moves, and leaves the main
-    /// queue undrained.
+    /// 4; failed, 100 and up; gone, 0), or after 30 s. The core notifies no
+    /// test, so this polls its cheap status read, leaving the main queue
+    /// undrained.
     private func finished(_ loader: RasterLoader, _ request: UInt64) -> UInt32 {
         let until = Date().addingTimeInterval(30)
-        var seen: UInt64 = 0
         while true {
             let state = exact_raster_status(loader.id, request)
             if state == 0 || state == 4 || state >= 100 || Date() >= until { return state }
-            let wait = RevealCoordinator.waitFlag | (UInt64(32_767) << 48) | (seen & RevealCoordinator.seqMask)
-            seen = exact_raster_take_ready(loader.id, wait).sequence
+            Thread.sleep(forTimeInterval: 0.005)
         }
     }
     private func finish(_ root: URL, _ presenter: Presenter, _ window: Window, _ session: ExactSession) {

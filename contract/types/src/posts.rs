@@ -50,51 +50,62 @@ fn view<'a>(nodes: &'a [Node], out: &mut Targets<'a>) {
     }
 }
 fn stmts(body: &[Stmt], targets: &Targets<'_>, ambiguous: &BTreeSet<Span>, sink: &mut Sink) {
-    for s in body {
-        match s {
-            Stmt::Command { name, args, span }
-                if name == "postMessage" && !ambiguous.contains(span) =>
-            {
-                let Some(Expr::Str(target, target_span)) = args.get(1) else {
-                    if !targets.has_frames {
-                        sink.push(TypeError {
-                            id: "type-post-message",
-                            message: "a canvas target is named literally; string expressions address iframe ids".into(),
-                            span: *span,
-                        });
+    let mut stack = vec![body];
+    while let Some(stmts) = stack.pop() {
+        for s in stmts {
+            match s {
+                Stmt::Command { name, args, span }
+                    if name == "postMessage" && !ambiguous.contains(span) =>
+                {
+                    let Some(Expr::Str(target, target_span)) = args.get(1) else {
+                        if !targets.has_frames {
+                            sink.push(TypeError::rejected(
+                                "type-post-message",
+                                "a canvas target is named literally; string expressions address iframe ids",
+                                *span,
+                            ));
+                        }
+                        continue;
+                    };
+                    let canvas = targets.canvases.contains(target.as_str());
+                    let frame = targets.frames.contains(target.as_str());
+                    let message = if canvas && frame {
+                        Some(format!("postMessage target `{target}` is ambiguous: both a canvas surface and an iframe id"))
+                    } else if !canvas && !frame && !targets.dynamic_frames {
+                        Some(format!(
+                            "`postMessage(message, \"{target}\")` names no canvas surface or iframe id"
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(message) = message {
+                        sink.push(TypeError::rejected(
+                            "type-post-message",
+                            message,
+                            *target_span,
+                        ));
                     }
-                    continue;
-                };
-                let canvas = targets.canvases.contains(target.as_str());
-                let frame = targets.frames.contains(target.as_str());
-                let message = if canvas && frame {
-                    Some(format!("postMessage target `{target}` is ambiguous: both a canvas surface and an iframe id"))
-                } else if !canvas && !frame && !targets.dynamic_frames {
-                    Some(format!(
-                        "`postMessage(message, \"{target}\")` names no canvas surface or iframe id"
-                    ))
-                } else {
-                    None
-                };
-                if let Some(message) = message {
-                    sink.push(TypeError {
-                        id: "type-post-message",
-                        message,
-                        span: *target_span,
-                    });
                 }
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    if !otherwise.is_empty() {
+                        stack.push(otherwise);
+                    }
+                    if !then.is_empty() {
+                        stack.push(then);
+                    }
+                }
+                Stmt::Match { some, none, .. } => {
+                    if !none.is_empty() {
+                        stack.push(none);
+                    }
+                    if !some.1.is_empty() {
+                        stack.push(&some.1);
+                    }
+                }
+                _ => {}
             }
-            Stmt::If {
-                then, otherwise, ..
-            } => {
-                stmts(then, targets, ambiguous, sink);
-                stmts(otherwise, targets, ambiguous, sink);
-            }
-            Stmt::Match { some, none, .. } => {
-                stmts(&some.1, targets, ambiguous, sink);
-                stmts(none, targets, ambiguous, sink);
-            }
-            _ => {}
         }
     }
 }

@@ -93,18 +93,20 @@ package final class NoTextSelection: TextSelecting {
 /// The view a selectable container's paragraphs share, painted over its
 /// children with pass-through hit testing: UIKit's selection highlights and
 /// handles paint above child backgrounds while paragraph touches route to it,
-/// and pointer events of touches on it belong to its paragraph.
-package protocol SharedSelectionSurface: UIView {
+/// and pointer events of touches on it belong to its paragraph. The window
+/// checks this Objective-C protocol on touch-down without a Swift conformance scan.
+@MainActor @objc package protocol SharedSelectionSurface: NSObjectProtocol {
     /// The container whose paragraphs share it.
+    @objc(exactSelectionOwner)
     var owner: NodeView? { get }
-    /// The paragraph under `touch`.
+    @objc(exactParagraphForTouch:)
     func paragraph(under touch: UITouch) -> NodeView?
 }
 
-extension SharedSelectionSurface {
+extension SharedSelectionSurface where Self: UIView {
     /// Send the pointer events of touches on the surface to its paragraphs'
     /// listeners, holding back none of the touches.
-    package func observePointers() {
+    @preconcurrency package func observePointers() {
         isMultipleTouchEnabled = true
         let pointer = PointerRecognizer(target: nil, action: nil)
         pointer.selection = self

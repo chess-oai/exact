@@ -51,36 +51,78 @@ package class DropClipView: NSClipView, NSSpringLoadingDestination {
     }
 }
 
+/// Incremental index of live views carrying drag/drop handlers or props so
+/// `Presenter.syncDragDestinations()` avoids walking every mounted view on
+/// every batch.
+struct DragDestinationIndex {
+    var dropRuleNodes: Set<UInt32> = []
+    var listenerNodes: Set<UInt32> = []
+    var hoverNodes: Set<UInt32> = []
+    var customTypeNodes: Set<UInt32> = []
+    var registeredNodes: Set<UInt32> = []
+
+    mutating func note(_ view: NodeView) {
+        let id = view.id
+        let p = view.props
+        let hasDropRule = p["dropAccept"] != nil || p["dropReject"] != nil
+        let hasSpring = p["springload"] != nil
+        let hasDragEvent = !view.handlers.isEmpty && !view.handlers.isDisjoint(with: FileDrag.events)
+        if hasDropRule { dropRuleNodes.insert(id) } else { dropRuleNodes.remove(id) }
+        if hasDragEvent || hasSpring { listenerNodes.insert(id) } else { listenerNodes.remove(id) }
+        if hasDropRule || hasSpring || view.handlers.contains("dragover") { hoverNodes.insert(id) } else { hoverNodes.remove(id) }
+        if p["dataTransferType"] != nil || p["dropAccept"] != nil { customTypeNodes.insert(id) } else { customTypeNodes.remove(id) }
+    }
+
+    mutating func forget(_ id: UInt32) {
+        dropRuleNodes.remove(id)
+        listenerNodes.remove(id)
+        hoverNodes.remove(id)
+        customTypeNodes.remove(id)
+        registeredNodes.remove(id)
+    }
+
+    mutating func forget(all ids: Set<UInt32>) {
+        guard !dropRuleNodes.isEmpty || !listenerNodes.isEmpty || !hoverNodes.isEmpty
+            || !customTypeNodes.isEmpty || !registeredNodes.isEmpty else { return }
+        dropRuleNodes.subtract(ids)
+        listenerNodes.subtract(ids)
+        hoverNodes.subtract(ids)
+        customTypeNodes.subtract(ids)
+        registeredNodes.subtract(ids)
+    }
+
+    mutating func reset() {
+        dropRuleNodes.removeAll()
+        listenerNodes.removeAll()
+        hoverNodes.removeAll()
+        customTypeNodes.removeAll()
+        registeredNodes.removeAll()
+    }
+}
+
 extension Presenter {
     /// The presenter's drag types, the base types with the plan's literal custom types
     /// (`dragTypes`) and those its mounted nodes name, registered on every `DropClipView`
     /// and every `NodeView` outside one as the set changes (LLP 1094.002 D4, D5)
     func syncDragDestinations() {
-        let liveIds = Set(views.keys)
-        loggedDropRuleProps = loggedDropRuleProps.filter { liveIds.contains($0.key) }
-        for view in views.values {
-            let pair = (view.props["dropAccept"], view.props["dropReject"])
-            if pair.0 != nil || pair.1 != nil {
-                let prev = loggedDropRuleProps[view.id]
+        if !loggedDropRuleProps.isEmpty {
+            loggedDropRuleProps = loggedDropRuleProps.filter { views[$0.key] != nil && dragIndex.dropRuleNodes.contains($0.key) }
+        }
+        if !dragIndex.dropRuleNodes.isEmpty {
+            for id in dragIndex.dropRuleNodes.sorted() {
+                guard let view = views[id] else { continue }
+                let pair = (view.props["dropAccept"], view.props["dropReject"])
+                let prev = loggedDropRuleProps[id]
                 if prev?.0 != pair.0 || prev?.1 != pair.1 {
-                    loggedDropRuleProps[view.id] = pair
+                    loggedDropRuleProps[id] = pair
                     for refusal in DragAccept.rule(of: view.props).refusals { session?.log(refusal) }
                 }
-            } else {
-                loggedDropRuleProps[view.id] = nil
             }
         }
-        let listens = views.values.contains {
-            !$0.handlers.isDisjoint(with: FileDrag.events) || $0.props["springload"] != nil
-        }
-        let hovers = listens && views.values.contains {
-            $0.handlers.contains("dragover")
-                || $0.props["dropAccept"] != nil
-                || $0.props["dropReject"] != nil
-                || $0.props["springload"] != nil
-        }
-        if hovers { FileDrag.hovering.add(self) } else { FileDrag.hovering.remove(self) }
-        guard listens || dragDestinations else { return }
+        let listens = !dragIndex.listenerNodes.isEmpty
+        let hovers = listens && !dragIndex.hoverNodes.isEmpty
+        if hovers { FileDrag.hovering.add(self) } else if FileDrag.hovering.count > 0 { FileDrag.hovering.remove(self) }
+        guard listens || dragDestinations || !dragIndex.registeredNodes.isEmpty else { return }
 
         if listens && planDragTypes == nil,
            let types = session?.runtime.command(["command": "dragTypes"])["types"] as? [String] {
@@ -90,7 +132,8 @@ extension Presenter {
         for ty in planDragTypes ?? [] {
             if let apple = DragAccept.appleCustomType(ty) { customSet.insert(apple) }
         }
-        for view in views.values {
+        for id in dragIndex.customTypeNodes {
+            guard let view = views[id] else { continue }
             if let ty = view.props["dataTransferType"], let apple = DragAccept.appleCustomType(ty) {
                 customSet.insert(apple)
             }
@@ -108,13 +151,26 @@ extension Presenter {
         let typesChanged = desiredTypes != registeredDragTypes || listens != dragDestinations
         dragDestinations = listens
         registeredDragTypes = desiredTypes
-        let clips = [viewport.contentView as? DropClipView] + views.values.map { $0.scroll?.contentView as? DropClipView }
-        for clip in clips.compactMap({ $0 }) + dataTables.clips {
+        if let rootClip = viewport.contentView as? DropClipView {
+            rootClip.presenter = self
+            rootClip.registeredTypes = desiredTypes
+        }
+        for id in scrollers {
+            if let clip = views[id]?.scroll?.contentView as? DropClipView {
+                clip.presenter = self
+                clip.registeredTypes = desiredTypes
+            }
+        }
+        for clip in dataTables.clips {
             clip.presenter = self
             clip.registeredTypes = desiredTypes
         }
-        for view in views.values where !view.handlers.isDisjoint(with: FileDrag.events) || view.props["springload"] != nil || !view.registeredDraggedTypes.isEmpty {
-            view.syncDropTypes(types: desiredTypes)
+        for id in dragIndex.listenerNodes.union(dragIndex.registeredNodes) {
+            if let view = views[id] {
+                view.syncDropTypes(types: desiredTypes)
+            } else {
+                dragIndex.registeredNodes.remove(id)
+            }
         }
         sidebar.syncDragTypes(desiredTypes)
         if listens || typesChanged { FileDrag.owe() }
@@ -123,6 +179,11 @@ extension Presenter {
     /// Whether `node`'s verdict on `info` is copy, for the sidebar's spring loading in `ExactNavigation`
     package func acceptsDrag(_ node: NodeView, _ info: NSDraggingInfo) -> Bool {
         FileDrag.accepts(node, info)
+    }
+
+    /// Whether `node` or an authored drop ancestor takes drag events, for sidebar registration in `ExactNavigation`
+    package func nodeTakesDrag(_ node: NodeView) -> Bool {
+        !node.handlers.isDisjoint(with: FileDrag.events) || NodeView.dropTarget(node) != nil
     }
 }
 

@@ -16,6 +16,7 @@ import dev.exact.canvas.ExtensionContext
 import dev.exact.canvas.ExtensionInvokeTest.Host
 import dev.exact.canvas.Extensions
 import dev.exact.canvas.Native
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -546,6 +547,9 @@ class AndroidProbeTest {
         AgentClipboard.copy(activity, "App", "second")
         val c2 = call("changeCount").getString("exact:answer")
         assertNotEquals(c1, c2)
+        assertEquals("[]", call("read", JSONObject().put("types", JSONArray().put("image/png"))).getJSONArray("exact:answer").toString())
+        assertEquals("second", call("read", JSONObject().put("types", JSONArray().put("text/plain"))).getJSONArray("exact:answer").getJSONObject(0).getString("text/plain"))
+        assertEquals("[]", call("read", JSONObject().put("types", JSONArray())).getJSONArray("exact:answer").toString())
 
         window.windowFocusChanged(false)
         assertEquals("NotAllowedError", has("text/plain").getString("error"))

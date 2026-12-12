@@ -16,9 +16,9 @@ export const observeError = say => Hosts.observeError ?? (message => say(`observ
 export const observeFeedback = say => Hosts.observeFeedback ?? (id => say(`observeFeedback ${id}`));
 // Commands run before the handler returns; beforeunload also needs Safari's returnValue.
 export const preventDefault = () => () => {
-  KeyEvent?.preventDefault();
+  KeyEvent?.preventDefault?.();
   if (KeyEvent?.type === 'beforeunload') KeyEvent.returnValue = '';
-  if (!KeyEvent && Propagating?.type === 'pointerdown') Propagating.preventDefault();
+  if (!KeyEvent && (Propagating?.type === 'pointerdown' || Propagating?.type === 'pointerup')) Propagating.preventDefault();
 };
 export const stopPropagation = () => () => {
   const event = KeyEvent ?? Propagating;
@@ -27,10 +27,19 @@ export const stopPropagation = () => () => {
 // A development page may hold a fact over the app's own (LLP 1122 T7, theme2's F2 ruling: a copy the design tool pins):
 // the app's choice kept as asked, with how to apply it, and applied only when the fact is not held.
 const asked = (fact, value, apply, deferred = false) => { const x = globalThis.exact ?? (deferred ? (globalThis.exact = {}) : null); if (!x) return apply(); (x.asked ??= {})[fact] = { value, apply }; if (!x.held?.[fact] && !deferred) apply(); else x.onAsked?.(); };
+// False when the plan has no Markdown/atom editor (`editor.flag`, build.mjs): plain `focus(id)` needs no `focusNode`
+// replacement tracking (`focusState`/`focusPreventedScroll`).
+const MARKUP_EDITOR = true;
+const focusEl = (el, opt) => {
+  if (!el) return;
+  if (MARKUP_EDITOR) return focusNode(el, opt);
+  if (typeof el.focus === 'function') el.focus(opt);
+  else HTMLElement.prototype.focus.call(el, opt);
+};
 // Bare focus is the window's; under the agent it is journaled (LLP 1133.005 D10).
 export const focus = (say, agentMode) => (id, preventScroll) => id == null
   ? (agentMode() ? say("focus window") : window.focus())
-  : focusNode(liveById(id), preventScroll === true ? { preventScroll: true } : undefined);
+  : focusEl(liveById(id), preventScroll === true ? { preventScroll: true } : undefined);
 export const blur = () => id => blurNode(id);
 // The scheme the app chose is kept beside persisted state under "#scheme", as runner/src/runner/held.rs keeps it
 // ("system" forgets it), and asked again as this command is installed, before the plan's first render.
@@ -66,7 +75,7 @@ export const cancelReorder = () => id => globalThis.exact?.cancelReorder?.(id);
 export const selectText = say => id => {
   const e = liveById(id);
   if (typeof e?.select !== "function") return say(`selectText "${id}" refused: ${e ? "not a text editor" : "no live node with that id"}`);
-  focusNode(e);
+  focusEl(e);
   if (document.activeElement === e) e.select();
 };
 // An absolute http, https, mailto or tel URL in a new browsing context,

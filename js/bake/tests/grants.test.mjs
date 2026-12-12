@@ -461,6 +461,40 @@ for (const web of [false, true]) for (const dependency of [
   finally { f.close(); }
 });
 
+test('launch-setting walk follows ECMA-262 export resolution and stops at own exports', async () => {
+  const settings = "const API = import.meta.env.API ?? 'https://built.example';\nexport const LINE = `net.fetch ${API}`;\nexport const USED = API;\n";
+  const literal = "export const LINE = 'secret.keep a';\n";
+  for (const [label, appTs, barrelTs] of [
+    ['own export before star', "import { LINE, USED } from './barrel';\nexport const grants = LINE;\nexport const used = USED;\n", "export const LINE = 'secret.keep a';\nexport * from './settings';\n"],
+    ['own export after star', "import { LINE, USED } from './barrel';\nexport const grants = LINE;\nexport const used = USED;\n", "export * from './settings';\nexport const LINE = 'secret.keep a';\n"],
+    ['explicit re-export before star', "import { LINE, USED } from './barrel';\nexport const grants = LINE;\nexport const used = USED;\n", "export { LINE } from './literal';\nexport * from './settings';\n"],
+    ['namespace import of own export beside star', "import * as barrel from './barrel';\nexport const grants = barrel.LINE;\nexport const used = barrel.USED;\n", "export const LINE = 'secret.keep a';\nexport * from './settings';\n"],
+    ['named star namespace beside own export', "import { LINE, ns } from './barrel';\nexport const grants = LINE;\nexport const used = ns.USED;\n", "export const LINE = 'secret.keep a';\nexport * as ns from './settings';\n"],
+  ]) {
+    const f = fixture({ 'app.ts': appTs, 'barrel.ts': barrelTs, 'literal.ts': literal, 'settings.ts': settings }, { env: [{ name: 'API', launch: true }] });
+    try {
+      await configure(f.stage, false, parseSync);
+      expect(staticFacts(readFileSync(resolve(f.stage, 'app.ts'), 'utf8'), parseSync).grants, label).toBe('secret.keep a\nenv.launch API');
+    } finally { f.close(); }
+  }
+  // Without an own export, the star re-export resolves to settings.ts's launch-dependent LINE and is still refused.
+  const throughStar = fixture({
+    'app.ts': "import { LINE } from './barrel';\nexport const grants = LINE;\n",
+    'barrel.ts': "export * from './settings';\n",
+    'settings.ts': settings,
+  }, { env: [{ name: 'API', launch: true }] });
+  try { await expect(configure(throughStar.stage, false, parseSync)).rejects.toThrow('grants read API, and import.meta.env.API is one a launch may give'); }
+  finally { throughStar.close(); }
+  // `export *` never re-exports `default`, so a missing default does not falsely trip the launch-setting check.
+  const starDefault = fixture({
+    'app.ts': "import LINE from './barrel';\nexport const grants = LINE;\n",
+    'barrel.ts': "export * from './settings';\n",
+    'settings.ts': "const API = import.meta.env.API ?? 'https://built.example';\nexport default `net.fetch ${API}`;\nexport const USED = API;\n",
+  }, { env: [{ name: 'API', launch: true }] });
+  try { await expect(configure(starDefault.stage, false, parseSync)).rejects.toThrow('cannot resolve the literal export default'); }
+  finally { starDefault.close(); }
+});
+
 for (const value of ['LINES', "['secret.keep first', ...LINES]"]) test(`keyed grants still refuse ${value}`, async () => {
   const f = fixture({
     ...constants,

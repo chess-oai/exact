@@ -1,9 +1,10 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { open } from '../../scripts/agent.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // The same module and peer exercise each browser target's request and reply seams.
 for (const wasm of [false, true]) test(`socket protocols on the web ${wasm ? 'wasm' : 'JS'} target`, async () => {

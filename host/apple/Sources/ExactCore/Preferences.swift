@@ -23,6 +23,78 @@ public struct Preferences: OptionSet, Sendable {
     public static let screenReaderOff = Self(rawValue: 1 << 17)
     public static let screenReaderOn = Self(rawValue: 2 << 17)
     public static let extraCoarsePointer = Self(rawValue: 1 << 25)
+    public static let extraFinePointer = Self(rawValue: 1 << 26)
+    public static let extraHover = Self(rawValue: 1 << 27)
+    public static let fullscreen = Self(rawValue: 1 << 28)
+
+    public static let inputMask: Self = [.coarsePointer, .noPointer, .noHover, .extraCoarsePointer, .extraFinePointer, .extraHover]
+
+    /// Input bits normalized as `runner/src/viewport.rs` does: extra bits implied by
+    /// the primary input are stripped so canonical equality holds.
+    public var normalizedInput: Self {
+        var bits = intersection(.inputMask)
+        if !bits.contains(.noPointer) {
+            bits.remove(bits.contains(.coarsePointer) ? .extraCoarsePointer : .extraFinePointer)
+        }
+        if !bits.contains(.noHover) { bits.remove(.extraHover) }
+        return bits
+    }
+
+    public static func parseAnyPointer(_ value: String) -> UInt8? {
+        let words = value.split(whereSeparator: \.isWhitespace).map(String.init)
+        switch words {
+        case ["none"]: return 0
+        case ["coarse"]: return 1
+        case ["fine"]: return 2
+        case ["coarse", "fine"], ["fine", "coarse"]: return 3
+        default: return nil
+        }
+    }
+
+    private static func anyPointerKeyword(_ mask: UInt8) -> String {
+        switch mask & 3 {
+        case 0: return "none"
+        case 1: return "coarse"
+        case 2: return "fine"
+        default: return "coarse fine"
+        }
+    }
+
+    /// Apply `any-pointer` and `any-hover` overrides against the effective primary
+    /// input bits (LLP 1069.000 D6), refusing combinations that exclude the primary.
+    public func applyingAnyInput(pointerSet: Bool, hoverSet: Bool, anyPointer: UInt8?, anyHover: Bool?) -> (value: Self?, error: String?) {
+        var next = normalizedInput
+        let primaryPtr: UInt8 = next.contains(.noPointer) ? 0 : next.contains(.coarsePointer) ? 1 : 2
+        let primaryKeyword = next.contains(.noPointer) ? "none" : next.contains(.coarsePointer) ? "coarse" : "fine"
+        if let ap = anyPointer {
+            if (ap & primaryPtr) != primaryPtr {
+                return (nil, "prefer: any-pointer \(Self.anyPointerKeyword(ap)): must include the primary pointer (\(primaryKeyword))")
+            }
+            next.subtract([.extraCoarsePointer, .extraFinePointer])
+            let extra = ap & ~primaryPtr
+            if (extra & 1) != 0 { next.insert(.extraCoarsePointer) }
+            if (extra & 2) != 0 { next.insert(.extraFinePointer) }
+        } else if pointerSet {
+            next.subtract([.extraCoarsePointer, .extraFinePointer])
+        }
+        if let ah = anyHover {
+            if !ah && !next.contains(.noHover) {
+                return (nil, "prefer: any-hover none: cannot be none while the primary input hovers")
+            }
+            if ah && next.contains(.noHover) { next.insert(.extraHover) } else { next.remove(.extraHover) }
+        } else if hoverSet {
+            next.remove(.extraHover)
+        }
+        return (next.normalizedInput, nil)
+    }
+
+    /// Canonical `(any-pointer, any-hover)` keywords derived from primary + extra bits.
+    public var anyInputKeywords: (pointer: String, hover: String) {
+        let primaryPtr: UInt8 = contains(.noPointer) ? 0 : contains(.coarsePointer) ? 1 : 2
+        let extraPtr: UInt8 = (contains(.extraCoarsePointer) ? 1 : 0) | (contains(.extraFinePointer) ? 2 : 0)
+        let hovers = !contains(.noHover) || contains(.extraHover)
+        return (Self.anyPointerKeyword(primaryPtr | extraPtr), hovers ? "hover" : "none")
+    }
 
     public enum DisplayMode: UInt32, Sendable {
         case standalone, browser, fullscreen, minimalUI, windowControlsOverlay, pictureInPicture, tabbed
@@ -53,7 +125,7 @@ public struct Preferences: OptionSet, Sendable {
     public init(reducedMotion: Bool, reducedTransparency: Bool, contrast: String,
                 dark: Bool, input: Self = .platformInput, gamut: String,
                 highDynamicRange: Bool, displayMode: DisplayMode = .standalone, boldText: Bool,
-                screenReader: String = "unknown") {
+                screenReader: String = "unknown", fullscreen: Bool = false) {
         self = input.union(Self.displayMode(displayMode))
         if reducedMotion { insert(.reducedMotion) }
         if reducedTransparency { insert(.reducedTransparency) }
@@ -66,6 +138,7 @@ public struct Preferences: OptionSet, Sendable {
         if boldText { insert(.boldText) }
         if screenReader == "off" { insert(.screenReaderOff) }
         if screenReader == "on" { insert(.screenReaderOn) }
+        if fullscreen { insert(.fullscreen) }
     }
 }
 

@@ -108,6 +108,9 @@ struct StyleRow {
     /// A parser family linked when a plan binds this row (LLP 1047 D2).
     #[serde(default)]
     capability: Option<String>,
+    /// Host-known state look admission (`"all"` for `:hover` and `:focus-visible`, `"focus-visible"` for `:focus-visible` only; LLP 1121 D8).
+    #[serde(default)]
+    look: Option<String>,
     /// What a native host does with the row other than draw it (LLP 1159.000 D2).
     #[serde(default)]
     hosts: Vec<StyleHostRow>,
@@ -1361,6 +1364,7 @@ fn generate(schema: &Schema, digest: u64) -> String {
     )
     .unwrap();
     writeln!(w, "}}").unwrap();
+    write_look_rows(w, schema);
     // ---- OpCode ----------------------------------------------------------
     writeln!(
         w,

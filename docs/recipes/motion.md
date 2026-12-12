@@ -37,9 +37,9 @@ component App
             text "Remove"
 ```
 
-- **Animates:** translate, scale, rotate, opacity, colours, `box-shadow`, SVG geometry,
-  numeric `height`, `font-weight`, `font-stretch`, `font-variation-settings`, `filter`
-  (transitions). Native `button`: opacity and transforms.
+- **Animates:** translate, scale, rotate, opacity, visibility, colours, `box-shadow`,
+  SVG geometry, numeric `height`, `font-weight`, `font-stretch`,
+  `font-variation-settings`, `filter` (transitions). Native `button`: opacity, transforms.
 - **Spring:** `-exact-spring(stiffness, damping, mass)`: transition timing, no duration; not `animation`.
 - **Hover scale:** `scale=1.08 transition="scale 150ms ease"` on `:hover` or `:focus-visible` grows paint and hits.
 - **Keyframes:** literals or app `fn` on constants.

@@ -26,7 +26,7 @@ export function renderMarkup(el, json, adopting = false) {
     for (const link of el.querySelectorAll("a[href]")) {
       const href = authoredHref(link);
       writeLinkHref(link, href);
-      linkTarget(link, href);
+      linkTarget(link, link.hasAttribute("href") ? authoredHref(link) : null);
     }
     return false;
   }
@@ -48,6 +48,10 @@ export function renderMarkup(el, json, adopting = false) {
     return box;
   };
   for (const [text, scale, weight, flags, href, indent = 0, atom] of pieces) {
+    if (flags & 128) {
+      content.appendChild(document.createTextNode(text));
+      continue;
+    }
     if (atom && globalThis.exact?.atoms?.readerAtom) {
       paragraph(indent).appendChild(globalThis.exact.atoms.readerAtom(el, text, atom, scale, weight, flags));
       continue;

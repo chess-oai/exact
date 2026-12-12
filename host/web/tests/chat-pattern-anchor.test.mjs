@@ -5,11 +5,12 @@
 // the list is inside the band but not at its top is the list's own anchor's (D1.2), and is not checked here.
 import { test, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { runTests } from '../../../scripts/agent-test.mjs';
 import { serveBuildTree } from '../serve.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const ROOT = resolve(import.meta.dir, '../../..');
 

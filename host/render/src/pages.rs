@@ -4,7 +4,9 @@
 //! The build renders them; the server lists them in its sitemap.
 use crate::{Anonymous, Executor};
 use exact_plan::{Plan, RoutesRow, Value};
-use exact_runner::{Answer, DataSource, Dispatch, FailureKind, Outcome, RequestOut, Store};
+use exact_runner::{
+    Answer, DataSource, Dispatch, FailureKind, Outcome, RequestOut, RunnerError, Store,
+};
 use std::time::{Duration, Instant};
 
 /// A route's listed pages: the locations that are its own, and each value
@@ -33,6 +35,14 @@ pub fn pages<D: DataSource>(
     }
     let route = plan.str(row.name);
     let fail = |why: String| format!("route `{route}`'s pages ({source}): {why}");
+    // The identity gate (LLP 1023 D5), as at boot and `make_realm`: another
+    // app's source is never wrapped, bound, preloaded, activated or asked.
+    if !plan.is_app(data.app_id()) {
+        return Err(fail(format!(
+            "{:?}",
+            RunnerError::app_mismatch(&plan.app_id, data.app_id())
+        )));
+    }
     let args = match Value::from_bytes(plan.bytes(row.pages_args)) {
         Ok(Value::List(args)) => args.to_vec(),
         _ => return Err(fail("its arguments don't decode".into())),
@@ -157,4 +167,92 @@ pub fn pages<D: DataSource>(
         }
     }
     Ok(listed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_runner::DataError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct Guarded {
+        app: &'static str,
+        touched: Arc<AtomicUsize>,
+    }
+
+    impl DataSource for Guarded {
+        fn app_id(&self) -> &str {
+            self.app
+        }
+        fn grants(&self) -> &str {
+            self.touched.fetch_add(1, Ordering::SeqCst);
+            ""
+        }
+        fn render_web(&mut self, _: Option<Arc<exact_runner::RenderWeb>>) {
+            self.touched.fetch_add(1, Ordering::SeqCst);
+        }
+        fn bind(&mut self, _: &Plan) {
+            self.touched.fetch_add(1, Ordering::SeqCst);
+        }
+        fn preload(&self) -> Result<bool, DataError> {
+            self.touched.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+        fn activate(&mut self) -> Result<(), DataError> {
+            self.touched.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            self.touched.fetch_add(1, Ordering::SeqCst);
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            self.touched.fetch_add(1, Ordering::SeqCst);
+            Ok(Answer::Now(Value::list(vec![Value::str("1")])))
+        }
+    }
+
+    #[test]
+    fn pages_refuses_another_apps_source_before_binding_or_loading() {
+        let mut plan = contract::compile(
+            "routes nav\n  tab home \"/\" render=build\n    post \"/post/:post\" render=build pages=posts(\"public\")\ncomponent A\n  view\n    text \"a\"\n",
+        )
+        .unwrap();
+        plan.app_id = "com.example.blog".into();
+        let row = plan
+            .routes
+            .iter()
+            .find(|r| plan.str(r.name) == "post")
+            .unwrap();
+
+        let touched = Arc::new(AtomicUsize::new(0));
+        let err = pages(
+            &plan,
+            Guarded {
+                app: "com.example.shop",
+                touched: touched.clone(),
+            },
+            row,
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("AppMismatch"), "{err}");
+        assert!(err.contains("com.example.blog"), "{err}");
+        assert!(err.contains("com.example.shop"), "{err}");
+        assert_eq!(touched.load(Ordering::SeqCst), 0);
+
+        let listed = pages(
+            &plan,
+            Guarded {
+                app: "com.example.blog",
+                touched: touched.clone(),
+            },
+            row,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(listed.locations, ["/post/1"]);
+        assert!(touched.load(Ordering::SeqCst) > 0);
+    }
 }

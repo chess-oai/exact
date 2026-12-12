@@ -17,6 +17,36 @@ pub(super) struct Piece {
     pub(super) atom: Option<String>,
 }
 
+impl Piece {
+    pub(super) fn style(&self, hang: bool) -> String {
+        let mut style = String::new();
+        if self.scale != "1" {
+            style.push_str(&format!("font-size:{}em;", self.scale));
+        }
+        if self.weight != "0" {
+            style.push_str(&format!("font-weight:{};", self.weight));
+        }
+        if self.flags & 1 != 0 {
+            style.push_str("font-style:italic;");
+        }
+        if self.flags & 2 != 0 {
+            style.push_str("font-family:ui-monospace, monospace;");
+        }
+        if self.flags & 4 != 0 {
+            style.push_str("text-decoration:line-through;");
+        }
+        if self.flags & 16 != 0 {
+            style.push_str("opacity:0.62;");
+        }
+        if hang {
+            style.push_str(
+                "display:inline-flex;justify-content:flex-end;width:40px;white-space:pre;text-indent:0;",
+            );
+        }
+        style
+    }
+}
+
 /// Read the host's own `markupPieces` back (`[[text, scale, weight, flags,
 /// href, indent?], …]`), as the linked Markdown capability wrote them; anything else
 /// is a defect.
@@ -116,6 +146,7 @@ pub fn dataset(json: &str) -> Vec<(String, String)> {
                 | "datatransferdata"
                 | "dropaccept"
                 | "dropreject"
+                | "selectedimage"
                 | "springload"
         ) {
             pairs.push((key, value));

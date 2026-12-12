@@ -222,10 +222,10 @@ fn each_instance_makes_its_own_mutations() {
     assert!(!js.contains("m_0.then"), "{js}");
     let (before, _) = js.split_once(".m0=ownMut(").unwrap();
     let owner = before.rsplit_once(';').unwrap().1;
-    // Its `then` takes the instance and reads the captured `id` there.
+    // Its `then` takes the instance, and no prop: `got` reads none.
     assert!(
         js.contains(&format!(
-            ".m0=ownMut(m_0,n=>mut(n,{owner}[2],[],\"{{[s}}\"),a_2.t(()=>[{owner},"
+            ".m0=ownMut(m_0,n=>mut(n,{owner}[2],[],\"{{[s}}\"),a_2.t(()=>[{owner}]))"
         )),
         "{js}"
     );
@@ -261,7 +261,7 @@ fn a_use_outside_every_region_sends_as_the_root() {
     let detected = plan.str(plan.mutations[0].name);
     let made = js.find(&format!("const m_0=mut({detected:?}")).expect(&js);
     assert!(declared < made, "{js}");
-    assert!(js.contains("m_0.then=a_2.t(()=>[\"9\"]);"), "{js}");
+    assert!(js.contains("m_0.then=a_2;"), "{js}");
 }
 
 /// Reply-taking `then` marks `mut(...,1)` for root, queue, child-in-region and
@@ -310,7 +310,7 @@ component App
     let owner = before.rsplit_once(';').unwrap().1;
     assert!(
         owned_js.contains(&format!(
-            ".m0=ownMut(m_0,n=>mut(n,{owner}[2],[],\"{{[s}}\",0,1),a_2.t(()=>["
+            ".m0=ownMut(m_0,n=>mut(n,{owner}[2],[],\"{{[s}}\",0,1),a_2)"
         )),
         "{owned_js}"
     );

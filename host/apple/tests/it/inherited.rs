@@ -538,9 +538,11 @@ try {
   assert.equal(readFileSync(resolve(placed,'ExactMac'),'utf8'),'new');
   const {createHash} = await import('node:crypto');
   const source = resolve(run,'libsame.a'), captured = resolve(run,'capture.a');
-  const bytes = Buffer.from('first checkout'); writeFileSync(source,bytes);
+  const bytes = Buffer.alloc(1024 * 1024 + 1, 7); writeFileSync(source,bytes);
   const build = {products:[{path:source,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}]};
   captureAppleProduct(build,source,captured); assert.deepEqual(readFileSync(captured),bytes);
+  const changed = Buffer.from(bytes); changed[changed.length - 1]++; writeFileSync(source,changed);
+  assert.throws(()=>captureAppleProduct(build,source,captured),/changed before Apple capture/);
   writeFileSync(source,'second checkout');
   assert.throws(()=>captureAppleProduct(build,source,captured),/changed before Apple capture/);
   assert.deepEqual(readFileSync(captured),bytes);

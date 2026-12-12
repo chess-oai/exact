@@ -77,7 +77,7 @@ extension Run {
 
 extension Presenter {
     /// Values are located by logical id, but only their paragraph owns a view.
-    func textHost(_ id: UInt32) -> NodeView? { views[id] ?? inlineOwners[id].flatMap { views[$0.owner] } }
+    func textHost(_ id: UInt32) -> NodeView? { views[id] ?? inlineOwners[id].flatMap { views[$0.owner] } ?? svgFocus.entry(for: id).flatMap { views[$0.owner] } }
     func inlineText(_ id: UInt32) -> InlineText? {
         guard let location = inlineOwners[id], let node = views[location.owner],
               node.inlineText.indices.contains(location.index) else { return nil }
@@ -120,6 +120,7 @@ extension Presenter {
             if let name = run.props["id"] {
                 chrome.inlineNamed[name]?.remove(run.id)
                 if chrome.inlineNamed[name]?.isEmpty == true { chrome.inlineNamed[name] = nil }
+                chrome.noteInlineNameChange(name)
             }
         }
         chrome.inlineActionOwners.remove(node.id)
@@ -151,7 +152,10 @@ extension Presenter {
             rows[i].range = NSRange(location: offset, length: count)
             offset += count
             inlineOwners[rows[i].id] = (id, i)
-            if let name = rows[i].props["id"] { chrome.inlineNamed[name, default: []].insert(rows[i].id) }
+            if let name = rows[i].props["id"] {
+                chrome.inlineNamed[name, default: []].insert(rows[i].id)
+                chrome.noteInlineNameChange(name)
+            }
         }
         // Container runs expose the union of their descendants, including nested links.
         for i in rows.indices.reversed() {
@@ -195,9 +199,27 @@ extension NodeView {
         let offset = paragraph.stringIndex(in: line, at: point.x - x)
         return offset == kCFNotFound ? nil : offset
     }
-    func inlineTarget(at point: CGPoint, handler: String? = nil) -> InlineText? {
+    /// Whether `run` can itself be hit by a pointer (`visibility: visible` and
+    /// `pointer-events != none`).
+    func isInlinePointerTarget(_ run: InlineText) -> Bool {
+        guard !run.hidden else { return false }
+        return run.pointerEvents ?? (style["pointer_events"]?.string != "none")
+    }
+
+    /// Whether `run` or any enclosing inline run below this paragraph carries hit slop.
+    private func hasSloppedInlineAncestor(_ run: InlineText) -> Bool {
+        var current: InlineText? = run
+        while let item = current {
+            if item.hasHitSlop { return true }
+            current = presenter?.inlineText(item.parent)
+        }
+        return false
+    }
+
+    /// The eligible inline run directly under `point`'s shaped glyphs (index in `inlineText`).
+    private func inlineUnderIndex(at point: CGPoint) -> Int? {
         // Runs' ranges address the source; the hit, the shaped text (LLP 1053 G5).
-        guard let offset = textOffset(at: point).map(sourceOffset) else { return nil }
+        guard let offset = textOffset(at: point).map({ sourceOffset($0) }) else { return nil }
         // Leaf lookup is logarithmic even in a paragraph with thousands of runs.
         var lo = 0, hi = inlineText.count
         while lo < hi {
@@ -205,17 +227,60 @@ extension NodeView {
             if inlineText[mid].range.location <= offset { lo = mid + 1 } else { hi = mid }
         }
         guard lo > 0 else { return nil }
-        var run: InlineText? = inlineText[lo - 1]
+        var index: Int? = lo - 1
         var innermost = true
-        while let current = run {
-            // Hidden text is no target; a visible run's hidden container
-            // still hears it, as a DOM event bubbles through it.
-            if innermost, NSLocationInRange(offset, current.range) {
-                if current.hidden { return nil }
-                innermost = false
+        while let i = index {
+            let current = inlineText[i]
+            if NSLocationInRange(offset, current.range) {
+                if innermost {
+                    if current.hidden { return nil }
+                    innermost = false
+                }
+                if isInlinePointerTarget(current),
+                   !hasInlineHitSlop || inlineFragmentRects(current, clipToFragment: true).contains(where: { $0.contains(point) }) {
+                    return i
+                }
             }
-            if NSLocationInRange(offset, current.range),
-               handler.map({ current.handlers.contains($0) }) ?? (current.props["href"] != nil || current.paints) { return current }
+            index = presenter?.inlineOwners[current.parent].flatMap { $0.owner == id ? $0.index : nil }
+        }
+        return nil
+    }
+
+    /// The inline run reached at `point`, stacking runs as the web and
+    /// `PaintedInline::run_at` do: a run with `-exact-hit-slop` (and its
+    /// descendants) lies in front of runs without, and within each group the
+    /// later run in tree order (`inlineText` index) lies in front.
+    func inlineTarget(at point: CGPoint, handler: String? = nil) -> InlineText? {
+        guard !inlineText.isEmpty else { return nil }
+        if clipsOwnOverflow && !ownBox.contains(point) { return nil }
+        var slopIndex: Int?
+        if hasInlineHitSlop {
+            for i in inlineText.indices.reversed() {
+                let run = inlineText[i]
+                guard run.hasHitSlop, isInlinePointerTarget(run) else { continue }
+                if inlineSlopRects(run).contains(where: { $0.contains(point) }) {
+                    slopIndex = i
+                    break
+                }
+            }
+        }
+        let underIndex = inlineUnderIndex(at: point)
+        let winnerIndex: Int?
+        switch (underIndex, slopIndex) {
+        case (let under?, let slop?):
+            winnerIndex = hasSloppedInlineAncestor(inlineText[under]) && under > slop ? under : slop
+        case (let under?, nil):
+            winnerIndex = under
+        case (nil, let slop?):
+            winnerIndex = slop
+        case (nil, nil):
+            winnerIndex = nil
+        }
+        guard let winnerIndex else { return nil }
+        guard let handler else { return inlineText[winnerIndex] }
+        var run: InlineText? = inlineText[winnerIndex]
+        while let current = run {
+            if current.handlers.contains(handler) { return current }
             run = presenter?.inlineText(current.parent)
         }
         return nil
@@ -238,7 +303,7 @@ extension NodeView {
         for run in paragraphSpec().runs {
             let end = start + run.text.utf16.count
             if offset >= start && offset < end {
-                return run.href.isEmpty || run.hidden ? nil : (run.href, run.href == props["href"] ? props["target"] : nil, !disabled)
+                return run.href.isEmpty || run.hidden || Self.isPassiveReaderAtom(run.href) ? nil : (run.href, run.href == props["href"] ? props["target"] : nil, !disabled)
             }
             start = end
         }
@@ -263,10 +328,7 @@ extension NodeView {
     func activateLink(_ url: String, bubbled: Bool = false) -> Bool {
         if pressReaderAtom(url) { return true }
         guard let session = presenter?.session, !disabled, !(bubbled ? authoredInert : inert) else { return false }
-        // A fragment names the visit shown and is followed as a link in a paragraph's text is (LLP 1153 D5).
-        if url.hasPrefix("#") { return session.follow(url, target: props["target"]) }
-        if url.hasPrefix("/") && !url.hasPrefix("//") { return session.navigate(url, target: props["target"]) }
-        session.delegate?.exactSession(session, command: "openURL", args: [url]); return true
+        return session.follow(url, target: props["target"])
     }
     /// Whether `activateInline` acts on run `id`: it is enabled and has a
     /// `press`, or an `href` and a session to follow it. An assistive app's
@@ -290,8 +352,7 @@ extension NodeView {
             #endif
             return true
         }
-        // A route in the note navigates; anything else is the app's to open
-        // (session.follow). A button's own `href` uses `activateLink`.
+        // A route in the note navigates; anything else is the app's to open (session.follow).
         guard let url = run.props["href"], let session = presenter.session else { return false }
         return session.follow(url, target: run.props["target"])
     }

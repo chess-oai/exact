@@ -128,7 +128,7 @@ fn an_encoder_error_ends_the_search_with_it() {
 #[test]
 fn a_png_shrinks_until_it_fits() {
     let mut sizes = Vec::new();
-    let found = search_lossless(1000, 800, aim(1000, 300_000), |w, h| {
+    let found = search_lossless(1000, 800, aim(4000, 300_000), |w, h| {
         sizes.push((w, h));
         Ok(vec![0; (w * h) as usize / 2])
     })
@@ -258,7 +258,7 @@ fn a_ceiling_that_misses_bisects_below_it_then_shrinks() {
     // q * 1000 bytes at 2000, a tenth of that smaller: 0.8 misses 100 at
     // 2000, then 40 and 20 miss, so the size shrinks; at 1600, 0.8 fits.
     let size = |w: u32, _: u32, q: f64| (q * if w == 2000 { 1000.0 } else { 100.0 }) as usize;
-    let (trials, found) = ceiling_trials((4000, 3000), at(0.8, aim(2000, 100)), size);
+    let (trials, found) = ceiling_trials((2000, 1500), at(0.8, aim(4000, 100)), size);
     assert_eq!(
         trials,
         [
@@ -270,9 +270,7 @@ fn a_ceiling_that_misses_bisects_below_it_then_shrinks() {
     );
     assert_eq!(found, Some((1600, 1200, 80)));
     // 0.8 misses, the bisection climbs from 40 and never reaches 80.
-    let (trials, found) = ceiling_trials((4000, 3000), at(0.8, aim(2000, 700)), |_, _, q| {
-        (q * 1000.0) as usize
-    });
+    let (trials, found) = ceiling_trials((4000, 3000), at(0.8, aim(2000, 700)), size);
     let qualities: Vec<u32> = trials.iter().map(|t| percent(t.2)).collect();
     assert_eq!(qualities, [80, 40, 60, 70, 75, 73, 72, 71]);
     assert!(trials[1..].iter().all(|t| t.2 < 0.8));

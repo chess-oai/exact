@@ -423,6 +423,64 @@ final class DropAcceptIOSTests: XCTestCase {
 
     // MARK: 4. Nested targets, a flip under a drag held still, and an asynchronous drop's leaves
 
+    func testNestedReleaseDeliversInHandDataFirstAndSkipsAReboundAncestorWhilePending() throws {
+        for (pending, skipOuterEnter) in [(false, false), (true, false), (true, true)] {
+            let (p, _) = makePresenter([
+                ["op": "create", "id": 1, "kind": "view", "handlers": ["dragenter", "dragleave", "drop"]],
+                ["op": "create", "id": 2, "kind": "view", "handlers": ["dragenter", "dragleave", "drop"]],
+                ["op": "create", "id": 3, "kind": "view", "handlers": ["dragenter", "dragleave", "drop"],
+                 "props": ["dropAccept": "text/plain,x-exact/landmark"]],
+                ["op": "children", "id": 1, "ids": [2]],
+                ["op": "children", "id": 2, "ids": [3]],
+                ["op": "roots", "ids": [1]],
+                ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+                ["op": "frame", "id": 2, "x": 10.0, "y": 20.0, "w": 240.0, "h": 240.0],
+                ["op": "frame", "id": 3, "x": 30.0, "y": 40.0, "w": 120.0, "h": 120.0],
+            ])
+            let outer = try XCTUnwrap(p.views[1]), middle = try XCTUnwrap(p.views[2]), inner = try XCTUnwrap(p.views[3])
+            let release = center(inner)
+            let leaving = pending ? [middle] : [middle, outer]
+            let type = pending ? "x-exact/landmark" : "text/plain"
+            let expected = leaving.map { DropTarget.line($0, release) + "\n[\"\(type)\"]" }
+            var events: [String] = [], leaves: [String] = []
+            p.onClipboard = { [unowned p] id, kind, line in
+                events.append("\(id):\(kind)")
+                if kind == 56 { leaves.append(line) }
+                if id == 3 && kind == 55 && skipOuterEnter { outer.props["disabled"] = "true" }
+                if id == 2 && kind == 56 {
+                    if pending && !skipOuterEnter {
+                        outer.incarnation &+= 1
+                    } else if !pending {
+                        p.apply(wireBatch([["op": "props", "id": 3, "set": ["disabled": "true"]]]))
+                    }
+                }
+            }
+            let drag = try target(p)
+            if pending {
+                let drops = try drops(p)
+                let gate = DispatchSemaphore(value: 0)
+                let session = MockDropSession([customProvider(type, "42", gate: gate)], at: release)
+                p.applying = true
+                drops.dropInteraction(interaction, sessionDidEnter: session)
+                drops.dropInteraction(interaction, performDrop: session)
+                p.applying = false
+                p.apply(wireBatch([["op": "props", "id": 1, "set": ["testId": "outer"]]]))
+                let released = skipOuterEnter ? ["3:55", "2:55", "2:56"] : ["3:55", "2:55", "1:55", "2:56"]
+                XCTAssertEqual(events, released)
+                XCTAssertEqual(drag.waiting.keys.map(\.id), [3])
+                gate.signal()
+                waitFor("the pending drop settles") { drag.waiting.isEmpty }
+                XCTAssertEqual(events, released + ["3:38"])
+            } else {
+                let reply = drag.agentDrag(["drop": [] as [String], "text": "Fuji"], over: inner)
+                XCTAssertNil(reply["error"], "\(reply)")
+                XCTAssertEqual(events, ["3:55", "2:55", "1:55", "3:38", "2:56", "1:56"])
+            }
+            _ = drag.agentDrag(["dragleave": true], over: outer)
+            XCTAssertEqual(leaves, expected)
+        }
+    }
+
     func testNestedCombosStationaryFlipAndAsyncNonOwnerDragleaveParity() throws {
         // (a) Each pairing of a matching or refusing parent and child, flipped by bindings under a drag held still
         do {
@@ -1373,90 +1431,29 @@ final class DropAcceptIOSTests: XCTestCase {
             XCTAssertEqual(malformed["malformed"] as? Bool, true, "\(malformed)")
         }
     }
-}
 
-final class MockSpringContext: NSObject, UISpringLoadedInteractionContext {
-    let point: CGPoint
-    init(point: CGPoint) { self.point = point }
-    var state: UISpringLoadedInteractionEffectState = .inactive
-    var targetView: UIView?
-    var targetItem: Any?
-    func location(in view: UIView?) -> CGPoint { view.map { $0.convert(point, from: nil) } ?? point }
-}
-
-// MARK: Test doubles
-
-final class QuietDropDelegate: NSObject, UIDropInteractionDelegate {}
-
-/// A provider of one representation whose loads the test answers: it records each `loadDataRepresentation`
-/// as it is asked, tells `onRequest`, and keeps its completion until `answer`
-private final class HeldProvider: NSItemProvider {
-    private let data: Data
-    private(set) var requested = false
-    var onRequest: (() -> Void)?
-    private var pending: [(Data?, (any Error)?) -> Void] = []
-    init(_ typeIdentifier: String, _ data: String) {
-        self.data = Data(data.utf8); super.init()
-        registerDataRepresentation(forTypeIdentifier: typeIdentifier, visibility: .all) { _ in nil }
+    func testChromeDropHandlerIndexTracksNodePoolReuse() throws {
+        let p = Presenter()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "handlers": ["drop", "dragover"], "props": ["dropAccept": "text", "springload": "true"]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+        ]))
+        XCTAssertTrue(p.chrome.dropHandlerIDs.contains(2))
+        XCTAssertTrue(p.chrome.dragoverHandlerIDs.contains(2))
+        XCTAssertTrue(p.chrome.ids("dropAccept").contains(2))
+        XCTAssertTrue(p.chrome.ids("springload").contains(2))
+        // Destroy & recreate with identical handlers (exercises NodePool rebinding).
+        p.apply(wireBatch([["op": "children", "id": 1, "ids": []], ["op": "destroy", "id": 2]]))
+        XCTAssertFalse(p.chrome.dropHandlerIDs.contains(2))
+        XCTAssertFalse(p.chrome.dragoverHandlerIDs.contains(2))
+        p.apply(wireBatch([
+            ["op": "create", "id": 3, "kind": "view", "handlers": ["drop", "dragover"], "props": ["dropAccept": "text"]],
+            ["op": "children", "id": 1, "ids": [3]],
+        ]))
+        XCTAssertTrue(p.chrome.dropHandlerIDs.contains(3))
+        XCTAssertTrue(p.chrome.dragoverHandlerIDs.contains(3))
+        XCTAssertTrue(p.chrome.ids("dropAccept").contains(3))
     }
-    override func loadDataRepresentation(forTypeIdentifier typeIdentifier: String, completionHandler: @escaping (Data?, (any Error)?) -> Void) -> Progress {
-        requested = true
-        onRequest?()
-        pending.append(completionHandler)
-        return Progress(totalUnitCount: 1)
-    }
-    /// Answers the loads asked so far
-    func answer() {
-        let calls = pending
-        pending = []
-        for call in calls { call(data, nil) }
-    }
-}
-
-private final class MismatchedFileProvider: NSItemProvider {
-    private let returnedURL: URL
-    init(advertised: UTType, returns url: URL) {
-        self.returnedURL = url; super.init()
-        registerFileRepresentation(forTypeIdentifier: advertised.identifier, fileOptions: [], visibility: .all) { done in done(url, false, nil); return nil }
-    }
-    override func loadFileRepresentation(forTypeIdentifier typeIdentifier: String, completionHandler: @escaping (URL?, (any Error)?) -> Void) -> Progress {
-        DispatchQueue.global().async { [returnedURL] in completionHandler(returnedURL, nil) }
-        return Progress(totalUnitCount: 1)
-    }
-}
-
-private final class MockLocalDragSession: NSObject, UIDragSession {
-    var items: [UIDragItem] = []; var localContext: Any?
-    func location(in view: UIView) -> CGPoint { .zero }
-    var allowsMoveOperation: Bool { false }
-    var isRestrictedToDraggingApplication: Bool { false }
-    func hasItemsConforming(toTypeIdentifiers typeIdentifiers: [String]) -> Bool { false }
-    func canLoadObjects(ofClass aClass: any NSItemProviderReading.Type) -> Bool { false }
-}
-
-private final class MockTextDropRequest: NSObject, UITextDropRequest {
-    let dropSession: UIDropSession
-    init(_ session: UIDropSession) { dropSession = session }
-    var dropPosition: UITextPosition { UITextPosition() }
-    var suggestedProposal: UITextDropProposal { UITextDropProposal(operation: .copy) }
-    var isSameView: Bool { false }
-}
-
-final class MockDropSession: NSObject, UIDropSession {
-    private let stored: [UIDragItem]
-    var reads = 0; var point: CGPoint; var local: UIDragSession?
-    var items: [UIDragItem] { reads += 1; return stored }
-    init(_ providers: [NSItemProvider], at point: CGPoint, local: UIDragSession? = nil) {
-        self.stored = providers.map(UIDragItem.init(itemProvider:)); self.point = point; self.local = local
-    }
-    func location(in view: UIView) -> CGPoint { view.convert(point, from: nil) }
-    var allowsMoveOperation: Bool { false }
-    var isRestrictedToDraggingApplication: Bool { false }
-    func hasItemsConforming(toTypeIdentifiers typeIdentifiers: [String]) -> Bool { false }
-    func canLoadObjects(ofClass aClass: any NSItemProviderReading.Type) -> Bool { false }
-    var localDragSession: (any UIDragSession)? { local }
-    var progressIndicatorStyle: UIDropSessionProgressIndicatorStyle = .none
-    func loadObjects(ofClass aClass: any NSItemProviderReading.Type, completion: @escaping ([any NSItemProviderReading]) -> Void) -> Progress { Progress() }
-    let progress = Progress()
 }
 #endif

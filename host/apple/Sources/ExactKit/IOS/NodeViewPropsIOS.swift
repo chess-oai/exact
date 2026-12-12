@@ -41,10 +41,11 @@ extension NodeView {
             if kind == "image", imageSource != nil {
                 loadGeneration += 1; presenter?.session?.rasters?.cancel(id)
                 raster = nil; imageSource = nil; clearSymbol(); image = nil; presenter?.intrinsic(id, nil)
+                if imageLayer != nil { applyImageLayer() }
             }
             if kind == "iframe" || kind == "native" { updateEmbedded() }
             video?.update()
-            if !boxLayerDisplayed || drawsPaint || kind == "image" || firstDraw != nil { setNeedsDisplay() }
+            if !boxLayerDisplayed || drawsPaint || layer.contents != nil || firstDraw != nil { setNeedsDisplay() }
             return
         }
         var popoverTouched = false, fixedHiddenTouched = false, fixedHostTouched = false
@@ -116,7 +117,10 @@ extension NodeView {
         if groupedOwner != nativeList { groupedOwner = nativeList; syncScroll() }
         #endif
         if disabled { pressEpoch &+= 1; cancelPressContact() }
-        if storedProps["inert"] == "true" { cancelPressContactsInSubtree() }
+        if storedProps["inert"] == "true" {
+            cancelPressContactsInSubtree()
+            if inertTouched { presenter?.cancelInertPointers(under: self) }
+        }
         swipeOwner = storedProps["swipeContent"] != nil
         if isParagraph && textGeomTouched { textRasterGeometryChanged() }
         if groupedSepTouched { applyGroupedSeparator() }
@@ -134,6 +138,9 @@ extension NodeView {
             }
         }
         if kbDismissTouched { presenter?.keyboardDismissalCommitted(self) }
+        if presenter?.fieldSelections.isComposing(self) == true, !compositionAllowedByProps {
+            endCompositionForStateChange(incomingValue: value != nil)
+        }
         syncMaterial(always: materialTouched)
         if kind == "textarea" || textArea != nil { applyTextArea(value: value) }
         if let f = field {
@@ -158,25 +165,41 @@ extension NodeView {
                 if extras?.storedAccessibilityLabel != a11yLabel { accessibilityLabel = a11yLabel }
             }
         }
+        let buttonRoleTraits: UIAccessibilityTraits = [.button, .link, .selected, .toggleButton]
         if isParagraph { updateTextAccessibility() }
         if actsAsButton {
             if !heldAccessibilityElement { isAccessibilityElement = true }
             let link = storedProps["accessibilityRole"] == "link" && !listRow
             var t = heldAccessibilityTraits
+            t.remove(.image)
             t.insert(link ? .link : .button); t.remove(link ? .button : .link)
             let current = storedProps["accessibilityCurrent"].map { !["", "false"].contains($0) } ?? false
             if storedProps["accessibilitySelected"] == "true" || current { t.insert(.selected) } else { t.remove(.selected) }
             accessibilityTraits = t
             setAccessibilityToggle(pressedState)
-            if let checked = checkedRole { setAccessibilityChecked(checked.role, checked.checked) }
+            if let checked = checkedRole { setAccessibilityChecked(checked.role, checked.state) }
         } else if rangeRole != nil {
             if !heldAccessibilityElement { isAccessibilityElement = true }
-            if heldAccessibilityTraits.contains(.image) {
-                var t = heldAccessibilityTraits; t.remove(.image); accessibilityTraits = t
+            let stale = buttonRoleTraits.union(.image)
+            if !heldAccessibilityTraits.isDisjoint(with: stale) {
+                accessibilityTraits = heldAccessibilityTraits.subtracting(stale)
             }
             accessibilityValue = rangeValueText
         } else if kind == "image" || storedProps["accessibilityRole"] == "img" {
+            if !heldAccessibilityTraits.isDisjoint(with: buttonRoleTraits) {
+                accessibilityTraits = heldAccessibilityTraits.subtracting(buttonRoleTraits)
+            }
             updateImageAccessibility()
+        } else {
+            if !isParagraph, heldAccessibilityElement { isAccessibilityElement = false }
+            let stale = buttonRoleTraits.union(.image)
+            if (a11yDirty & A11yDirty.traits) != 0, !heldAccessibilityTraits.isDisjoint(with: stale) {
+                accessibilityTraits = heldAccessibilityTraits.subtracting(stale)
+            }
+            let gripPressedValue = isPlainReorderGrip ? pressedState.map { $0 == "mixed" ? "2" : $0 == "true" ? "1" : "0" } : nil
+            if !isParagraph, gripPressedValue != nil || (a11yDirty & A11yDirty.value) != 0 {
+                if accessibilityValue != gripPressedValue { accessibilityValue = gripPressedValue }
+            }
         }
         if #available(iOS 18, tvOS 18, *) {
             let expanded = storedProps["accessibilityExpanded"]
@@ -195,13 +218,14 @@ extension NodeView {
         if kind == "image", storedProps["imageSource"] == nil, imageSource != nil {
             loadGeneration += 1; presenter?.session?.rasters?.cancel(id)
             raster = nil; imageSource = nil; clearSymbol(); image = nil; presenter?.intrinsic(id, nil)
+            if imageLayer != nil { applyImageLayer() }
         }
         if kind == "iframe" || kind == "native" || web != nil { updateEmbedded() }
         video?.update()
         let boxPropTouched = boxExtCleared || listMarkerTouched || groupedSepTouched || materialTouched
             || set["boxExtension"] != nil
             || (kind == "control" && (storedProps["type"] == "progress" || set["type"] != nil || set["value"] != nil || clear.contains("value")))
-        if !boxLayerDisplayed || drawsPaint || kind == "image" || boxPropTouched || hasContentTransition || firstDraw != nil {
+        if !boxLayerDisplayed || drawsPaint || boxPropTouched || hasContentTransition || firstDraw != nil {
             let wordsOnly = isParagraph && set.keys.allSatisfy { $0 == "text" } && clear.allSatisfy { $0 == "text" }
             if !wordsOnly || !canRasterText { setNeedsDisplay() }
         }

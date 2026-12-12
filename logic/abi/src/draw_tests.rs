@@ -43,6 +43,14 @@ impl DataSource for Painter {
         if matches!(surface, "image" | "both" | "throw") {
             ctx.draw_image_with_image_handle("station.png", 0.0, 0.0)?;
         }
+        if surface == "image-and-pattern" {
+            ctx.draw_image_with_image_handle("station.png", 1.0, 2.0)?;
+            ctx.draw_image_with_image_handle("station.png", 3.0, 4.0)?;
+            if let Some(pattern) = ctx.create_pattern_with_image_handle("tile.png", "repeat")? {
+                ctx.set_fill_style_canvas_pattern(&pattern);
+                ctx.fill_rect(0.0, 0.0, 8.0, 8.0);
+            }
+        }
         if matches!(surface, "both" | "throw") {
             let gradient = Context2d::new().create_linear_gradient(0.0, 0.0, 1.0, 1.0)?;
             ctx.set_fill_style_canvas_gradient(&gradient);
@@ -191,5 +199,123 @@ fn draw_replies_report_each_missing_host_service_once_per_generation() {
         assert!(!thrown.wants_frame);
         assert_eq!(thrown.error.as_deref(), Some("draw stopped"));
         assert_eq!(thrown.notes, notes);
+    }
+}
+
+#[test]
+fn draw_image_and_pattern_exchange_handles_over_the_draw_seam() {
+    let request_with_images = |generation: u32,
+                               surface: &str,
+                               with_notes: bool,
+                               known: &[(&str, (u32, u32))]|
+     -> Vec<u8> {
+        let mut bytes = paint_request(generation, surface);
+        let flags = bytes.last_mut().unwrap();
+        if !with_notes {
+            *flags &= !NOTES;
+        }
+        *flags |= IMAGES;
+        let mut w = exact_plan::bytes::Writer::default();
+        w.u32(known.len() as u32);
+        for &(src, (width, height)) in known {
+            w.string(src);
+            w.u32(width);
+            w.u32(height);
+        }
+        bytes.extend_from_slice(&w.into_vec());
+        bytes
+    };
+    let read_reply = |data: &[u8], with_notes: bool| -> (DrawReply, Vec<String>) {
+        let mut r = reader(data).unwrap();
+        assert_eq!(r.u8().unwrap(), 5);
+        let lists = (0..r.count().unwrap())
+            .map(|_| read_bytes(&mut r).unwrap().to_vec())
+            .collect::<Vec<_>>();
+        let wants_frame = r.u8().unwrap() == 1;
+        let error = match r.u8().unwrap() {
+            0 => None,
+            _ => Some(r.string().unwrap()),
+        };
+        let notes = if with_notes {
+            (0..r.count().unwrap())
+                .map(|_| r.string().unwrap())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let images = (0..r.count().unwrap())
+            .map(|_| r.string().unwrap())
+            .collect::<Vec<_>>();
+        end(&r).unwrap();
+        (
+            DrawReply {
+                lists,
+                wants_frame,
+                error,
+                notes,
+            },
+            images,
+        )
+    };
+    let ops = |reply: &DrawReply| -> Vec<list::Op> {
+        reply
+            .lists
+            .iter()
+            .flat_map(|l| list::records(l).unwrap())
+            .map(|r| r.op)
+            .collect()
+    };
+
+    for with_notes in [false, true] {
+        let mut session = Session::new(Painter::default());
+        // Undecoded handles draw nothing, return deduplicated requests, and do not note unavailability.
+        session
+            .draw(&request_with_images(
+                0,
+                "image-and-pattern",
+                with_notes,
+                &[],
+            ))
+            .unwrap();
+        let (first, asked) = read_reply(session.output(), with_notes);
+        assert!(first.error.is_none());
+        assert!(first.notes.is_empty(), "{:?}", first.notes);
+        assert_eq!(asked, ["station.png", "tile.png"]);
+        let first_ops = ops(&first);
+        assert!(!first_ops.contains(&list::Op::DrawImage));
+        assert!(!first_ops.contains(&list::Op::Pattern));
+
+        // Once the host supplies decoded sizes, drawImage and createPattern both emit their ops.
+        session
+            .draw(&request_with_images(
+                0,
+                "image-and-pattern",
+                with_notes,
+                &[("station.png", (16, 12)), ("tile.png", (4, 4))],
+            ))
+            .unwrap();
+        let (second, asked) = read_reply(session.output(), with_notes);
+        assert!(second.error.is_none());
+        assert!(second.notes.is_empty(), "{:?}", second.notes);
+        assert_eq!(asked, ["station.png", "tile.png"]);
+        let second_ops = ops(&second);
+        assert!(second_ops.contains(&list::Op::Image));
+        assert!(second_ops.contains(&list::Op::DrawImage));
+        assert!(second_ops.contains(&list::Op::Pattern));
+
+        // Zero-sized images are treated as undecoded while still reporting the requested handle.
+        session
+            .draw(&request_with_images(
+                1,
+                "image-and-pattern",
+                with_notes,
+                &[("station.png", (0, 0)), ("tile.png", (4, 0))],
+            ))
+            .unwrap();
+        let (third, asked) = read_reply(session.output(), with_notes);
+        assert_eq!(asked, ["station.png", "tile.png"]);
+        let third_ops = ops(&third);
+        assert!(!third_ops.contains(&list::Op::DrawImage));
+        assert!(!third_ops.contains(&list::Op::Pattern));
     }
 }

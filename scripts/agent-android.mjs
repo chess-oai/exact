@@ -22,9 +22,9 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { createConnection } from 'node:net';
 import { homedir, tmpdir, userInfo } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
-import { adbInstallError, relaySession } from './agent-android-requests.mjs';
+import { adbInstallError, adbOutput, relaySession } from './agent-android-requests.mjs';
 import { within, writeStream } from './paths.mjs';
-import { packageDirectories } from './cargo-dep-info.mjs';
+import { packageDirectories, refreshWorkspaceBindings } from './cargo-dep-info.mjs';
 import { parseColour, schemeColours } from './scheme-colours.mjs';
 import { missingDependencies } from './package-libraries.mjs';
 import { withSeedTempFile } from './agent-secrets.mjs';
@@ -39,11 +39,11 @@ import { androidImplementations } from '../js/bake/src/typescript.mjs';
 import { packageConfigs, sourceString } from '../js/bake/src/package-config.mjs';
 import { recordBuiltSettings } from '../js/bake/src/__exact_env.mjs';
 export { composeArgs } from './android-manifest.mjs';
-import { androidLibraryArgs, backupExcludeArgs, systemWidgets, carAppService, configMetaData, assembleWithManifestPermissions, extensionFactories, mlKitInitializer, fragmentPermissions, manifestFragment, withAppLinks, withProtocolHandlers, withMetaData, withAuthCallbacks } from './android-manifest.mjs';
+import { androidLibraryArgs, assetStatementsArgs, backupExcludeArgs, systemWidgets, carAppService, callsRosterOverrides, configMetaData, assembleWithManifestPermissions, extensionFactories, mlKitInitializer, fragmentPermissions, manifestFragment, withAppLinks, withAssetStatements, withCallsPush, withProtocolHandlers, withMetaData, withAuthCallbacks } from './android-manifest.mjs';
 import { APP_ANDROID_LOCK_COMMAND, mavenRepositories, mavenRepositoryProvenance } from './android-maven.mjs';
-import { androidLinkFilters, androidLinkNotes } from './links.mjs';
+import { androidLinkFilters, androidLinkNotes, rawAndroidWebCredentials } from './links.mjs';
 import { androidShareActivity } from './share-target.mjs';
-import { CHANNELS_RECEIVER, androidNotificationResources, googleServices } from './android-channels.mjs';
+import { CHANNELS_RECEIVER, androidNotificationResources, googleServices, writeAndroidBakeOutputs } from './android-channels.mjs';
 import { pickIcon, placeRgba, readPng, resize } from './app-icons.mjs';
 import { decodePng, encodePng } from './png.mjs';
 import { LAYER, MASKABLE, iconBackgroundOverride, writeIconBackground } from './android-icon-background.mjs';
@@ -236,7 +236,8 @@ export function androidDeploy(app, bin, env, appServerUrl, backend) {
       const child = lease.ports.length
         ? spawnCarrier(['headless', tool, serial, command, JSON.stringify(lease)], env)
         : spawn(tool, ['-s', serial, 'shell', '-T', command], { stdio: ['pipe', 'pipe', 'pipe'] });
-      return child.on('close', releasePorts).on('error', releasePorts);
+      const end = () => { try { releasePorts(); } catch (error) { console.error(`android cleanup: ${error.message}`); } };
+      return child.on('close', end).on('error', end);
     },
     pull(path) {
       const r = spawnSync(tool, ['-s', serial, 'pull', shot, resolve(path)], { encoding: 'utf8' });
@@ -344,7 +345,7 @@ function readerDeploy(app, apk, env, reverse) {
   const dir = `/data/local/tmp/exact/${id}`, shot = `${dir}/reader-shot-${process.pid}.png`;
   const run = (args, what) => {
     const r = spawnSync(tool, ['-s', serial, ...args], { encoding: 'utf8' });
-    if (r.status !== 0 || /^Failure/m.test(r.stdout)) throw new Error(adbInstallError(r.stderr || r.stdout || r.error?.message, `adb ${what}`));
+    if (r.status !== 0 || /^Failure/m.test(r.stdout)) throw new Error(adbInstallError(adbOutput(r), `adb ${what}`, id));
   };
   // An APK the device already holds, byte for byte, is not installed again: an install is tens of seconds on an emulator.
   const local = createHash('sha256').update(readFileSync(apk)).digest('hex');
@@ -368,9 +369,12 @@ function readerDeploy(app, apk, env, reverse) {
   const { EXACT_AGENT_STORED: storedSeed, ...publicVars } = vars;
   return {
     serial, dir, shot, cleanup,
-    spawn: () => spawnCarrier(['relay', serial, id, JSON.stringify(publicVars), JSON.stringify(lease)],
-      storedSeed ? { ...env, EXACT_ANDROID_RELAY_STORED: storedSeed } : env)
-      .on('close', cleanup).on('error', releasePorts),
+    spawn: () => {
+      const safe = (fn) => (...args) => { try { fn(...args); } catch (error) { console.error(`android cleanup: ${error.message}`); } };
+      return spawnCarrier(['relay', serial, id, JSON.stringify(publicVars), JSON.stringify(lease)],
+        storedSeed ? { ...env, EXACT_ANDROID_RELAY_STORED: storedSeed } : env)
+        .on('close', safe(cleanup)).on('error', safe(releasePorts));
+    },
     pull(path) {
       const r = spawnSync(tool, ['-s', serial, 'pull', shot, resolve(path)], { encoding: 'utf8' });
       if (r.status !== 0) throw new Error(`adb pull the screenshot: ${(r.stderr || r.stdout).trim()}`);
@@ -742,16 +746,24 @@ async function relay([serial, id, vars, encodedLease]) {
   finally { cleanup(); }
 }
 
-/** The SHA-256 of what an ELF64 file loads: its PT_LOAD segments' bytes, past the ELF header. AGP strips a
+/** ELF32 (`armeabi-v7a`) or ELF64 program-header layout, selected by `EI_CLASS`. */
+function elfLayout(elf) {
+  if (elf[4] === 1) return { header: 52, headers: elf.readUInt32LE(0x1C), size: elf.readUInt16LE(0x2A), count: elf.readUInt16LE(0x2C),
+    offset: at => elf.readUInt32LE(at + 0x04), filesz: at => elf.readUInt32LE(at + 0x10), align: at => elf.readUInt32LE(at + 0x1C) };
+  return { header: 64, headers: Number(elf.readBigUInt64LE(0x20)), size: elf.readUInt16LE(0x36), count: elf.readUInt16LE(0x38),
+    offset: at => Number(elf.readBigUInt64LE(at + 0x08)), filesz: at => Number(elf.readBigUInt64LE(at + 0x20)), align: at => Number(elf.readBigUInt64LE(at + 0x30)) };
+}
+
+/** The SHA-256 of what an ELF file loads: its PT_LOAD segments' bytes, past the ELF header. AGP strips a
  * packaged library's debug symbols, which rewrites the header and nothing a segment holds, so this is the same
  * for the library a build staged and the one its APK holds, and differs for another build's (LLP 1159.002 D2). */
 export function loadedImage(elf) {
-  const headers = Number(elf.readBigUInt64LE(0x20)), size = elf.readUInt16LE(0x36), hash = createHash('sha256');
-  for (let i = 0, count = elf.readUInt16LE(0x38); i < count; i++) {
-    const at = headers + i * size;
+  const e = elfLayout(elf), hash = createHash('sha256');
+  for (let i = 0; i < e.count; i++) {
+    const at = e.headers + i * e.size;
     if (elf.readUInt32LE(at) !== 1) continue;
-    const offset = Number(elf.readBigUInt64LE(at + 0x08));
-    hash.update(elf.subarray(Math.max(offset, 64), offset + Number(elf.readBigUInt64LE(at + 0x20))));
+    const offset = e.offset(at);
+    hash.update(elf.subarray(Math.max(offset, e.header), offset + e.filesz(at)));
   }
   return hash.digest('hex');
 }
@@ -782,12 +794,12 @@ export function keptLibrary(staged, packaged, dirs, name = "libexactcanvas.so") 
   return `the APK holds ${held ? `a ${name} that is not the one this build made (${held.slice(0, 12)} in the APK, ${made.slice(0, 12)} staged, by what each loads)` : `no ${name}`}. Gradle kept an earlier build's: delete ${dirs.join(' and ')} and build again`;
 }
 
-/** The smallest alignment of an ELF64 file's PT_LOAD segments (its program headers' p_align). */
+/** The smallest alignment of an ELF file's PT_LOAD segments (its program headers' p_align). */
 export function loadAlignment(path) {
-  const elf = readFileSync(path), headers = Number(elf.readBigUInt64LE(0x20)), size = elf.readUInt16LE(0x36);
+  const elf = readFileSync(path), e = elfLayout(elf);
   let least = Infinity;
-  for (let i = 0, count = elf.readUInt16LE(0x38); i < count; i++) {
-    if (elf.readUInt32LE(headers + i * size) === 1) least = Math.min(least, Number(elf.readBigUInt64LE(headers + i * size + 0x30)));
+  for (let i = 0; i < e.count; i++) {
+    if (elf.readUInt32LE(e.headers + i * e.size) === 1) least = Math.min(least, e.align(e.headers + i * e.size));
   }
   return least;
 }
@@ -1122,20 +1134,21 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, androidP
   try { gpu = bake(abis[0]); }
   catch (error) { console.error(error.message); return null; }
   const extensions = JSON.parse(readFileSync(resolve(out, 'artifacts.json'), 'utf8')).extensions;
-  const bound = androidImplementations(app.dir, extensions);
+  const compat = JSON.parse(readFileSync(resolve(out, 'compat.json'), 'utf8')), development = compat.embedded?.trust !== 'production';
+  const callsPush = (compat.reach?.rows ?? []).some((r) => r.grant === 'device.calls-push');
+  const bound = withCallsPush(androidImplementations(app.dir, extensions), callsPush);
   const maven = mavenCoordinates(app, bound), repos = mavenRepositories(app, bound, maven);
   if (!writeLocks && !mavenLocksPresent(app, maven)) return null;
-  const compat = JSON.parse(readFileSync(resolve(out, 'compat.json'), 'utf8')), development = compat.embedded?.trust !== 'production';
   let config; const release = ANDROID_RELEASE_PROFILES.includes(profile) || !development;
   try { config = packageConfigs(app.dir, 'android', { extensions, release, development, env, warn: (m) => console.warn(`${app.name}: ${m}`) }); configMetaData(config); } catch (error) { console.error(`${app.name}: ${error.message}`); return null; }
-  // Firebase's options for an app that pushes (LLP 1133.004.000 D6). The file beside app.json needs no configuration
-  // line, so the refusal is the push implementation's own rather than a `required` key's.
+  // Firebase's options for an app that pushes or receives incoming-call FCM wakes (LLP 1133.004.000 D6, LLP 1133.033 D12).
   let firebase = null;
-  if (bound.some((b) => b.extension === 'push')) {
-    const id = androidPackageId(app.manifest);
-    firebase = googleServices(app.dir, id, config.find((c) => c.extension === 'push')?.values.googleServices);
-    const missing = `google-services.json from Firebase with a client whose package_name is ${id}, beside app.json or at the path app.json "packages": {"@exact/push": {"android": {"googleServices": "<path>"}}} names`;
-    if (!firebase && release) { console.error(`${app.name}: push-google-services-missing: a release build that pushes needs a ${missing}`); return null; }
+  const wantsPush = bound.some((b) => b.extension === 'push'), wantsCallsPush = bound.some((b) => b.callsPush);
+  if (wantsPush || wantsCallsPush) {
+    const id = androidPackageId(app.manifest), pkgName = wantsPush ? '@exact/push' : '@exact/calls';
+    firebase = googleServices(app.dir, id, config.find((c) => c.extension === 'push')?.values.googleServices ?? config.find((c) => c.extension === 'calls')?.values.googleServices);
+    const missing = `google-services.json from Firebase with a client whose package_name is ${id}, beside app.json or at the path app.json "packages": {"${pkgName}": {"android": {"googleServices": "<path>"}}} names`;
+    if (!firebase && release) { console.error(`${app.name}: ${wantsPush ? 'push' : 'calls-push'}-google-services-missing: a release build that pushes needs a ${missing}`); return null; }
     if (!firebase) console.warn(`${app.name}: push is unavailable in this development build, which finds no ${missing} (a release build refuses it)`);
   }
   try { for (const abi of abis.slice(1)) bake(abi); }
@@ -1184,11 +1197,8 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, androidP
   writeAndroidBuildReceipts(app, env, bakes);
   return apk;
 }
-/** Write Android's `.build.json` receipts preserving exact JSON numbers (e.g. `1.0`). */
-export function writeAndroidBuildReceipts(app, env, bakes) {
-  const dir = bakeOutput(app, env); mkdirSync(dir, { recursive: true });
-  for (const r of bakes) { const p = resolve(dir, `android-${r.compat.target}.build.json`); writeFileSync(`${p}.${process.pid}.tmp`, `${stringifyExactJson(r)}\n`); renameSync(`${p}.${process.pid}.tmp`, p); }
-}
+/** Write Android's `.build.json` and packaging receipts after Gradle succeeds, preserving exact JSON numbers (e.g. `1.0`). */
+export const writeAndroidBuildReceipts = (app, env, bakes) => writeAndroidBakeOutputs(bakeOutput(app, env), bakes, stringifyExactJson);
 
 /** Where to run the lock-writing command, through the app's launcher or this repository. */
 export function androidLockCommand(app) {
@@ -1312,6 +1322,7 @@ export function extensionArgs(app, out, config, bound, firebase, development) {
       `    override val startAtLoad: List<String> = listOf(${bound.filter((b) => b.start).map((b) => JSON.stringify(b.extension)).join(', ')})`,
       // Each extension's configuration as JSON (LLP 1133.021 §9 item 7).
       `    override val config: Map<String, String> = mapOf(${config.filter((c) => bound.some((b) => b.extension === c.extension) && Object.keys(c.values).length).map((c) => `${JSON.stringify(c.extension)} to ${sourceString(JSON.stringify(c.values), 'kotlin')}`).join(', ')})`,
+      ...callsRosterOverrides(bound),
       '}', ...mlKitInitializer(bound), ''].join('\n'));
   }
   // The app’s and packages’ queries and the packages’ components, under the allow-list (LLP 1133.030 D9), with
@@ -1327,12 +1338,13 @@ export function extensionArgs(app, out, config, bound, firebase, development) {
   // The App Links `handle_links` claims (LLP 1038 D8), its https auth callbacks excluded.
   const links = androidLinkFilters(app.manifest, callbacks);
   for (const note of androidLinkNotes(app.manifest, links, { callbacks, signsIn: !!reach?.auth?.sessions || callbacks.some((c) => c.startsWith('https:')) })) console.warn(`${app.name}: ${note}`);
-  const fragment = withAuthCallbacks(withAppLinks(withProtocolHandlers(withMetaData(manifestFragment(bound, { appQueries: app.manifest?.host?.android?.queries, appRemoveProviders: app.manifest?.host?.android?.removeProviders, appCallbacks: app.manifest?.host?.android?.callbacks, applicationId: androidPackageId(app.manifest ?? { app }), privacyPolicy: app.manifest?.privacy_policy ?? null }), [...configMetaData(config), ...(androidShareActivity(app.manifest?.share_target) ?? []), ...(notify ? CHANNELS_RECEIVER : [])]), app.manifest, !development), links), callbacks, app.manifest), fragmentFile = resolve(apkDirs(app).app, 'manifest-fragment.xml');
+  const webCredentials = rawAndroidWebCredentials(app.manifest);
+  const fragment = withAuthCallbacks(withAssetStatements(withAppLinks(withProtocolHandlers(withMetaData(manifestFragment(bound, { appQueries: app.manifest?.host?.android?.queries, appRemoveProviders: app.manifest?.host?.android?.removeProviders, appCallbacks: app.manifest?.host?.android?.callbacks, applicationId: androidPackageId(app.manifest ?? { app }), privacyPolicy: app.manifest?.privacy_policy ?? null }), [...configMetaData(config), ...(androidShareActivity(app.manifest?.share_target) ?? []), ...(notify ? CHANNELS_RECEIVER : [])]), app.manifest, !development), links), webCredentials), callbacks, app.manifest), fragmentFile = resolve(apkDirs(app).app, 'manifest-fragment.xml');
   rmSync(fragmentFile, { force: true });
   if (fragment) { mkdirSync(dirname(fragmentFile), { recursive: true }); writeFileSync(fragmentFile, fragment); }
   return [...(bound.length ? [`-PextensionDirs=${[...bound.flatMap((b) => b.dirs), generated].join(',')}`] : []), ...(permissions.length ? [`-Ppermissions=${permissions.join(',')}`] : []),
     ...(car ? [`-PcarSourceDirs=${carOwner.dirs.join(',')}`, `-PcarMapTemplates=${declared.includes('androidx.car.app.MAP_TEMPLATES') ? 1 : 0}`, `-PcarDeclaration=${carOwner.mavenSource}`] : []), ...(fragment ? [`-PmanifestFragment=${fragmentFile}`] : []), ...(Object.keys(services).length ? [`-PforegroundServices=${JSON.stringify(services)}`] : []),
-    ...(features.length ? [`-PandroidFeatures=${features.join(',')}`] : []), ...backupExcludeArgs(bound, app.manifest?.host?.android?.backupExclude, apkDirs(app).app), ...androidLocaleFilterArgs(app.manifest, reach)];
+    ...(features.length ? [`-PandroidFeatures=${features.join(',')}`] : []), ...backupExcludeArgs(bound, app.manifest?.host?.android?.backupExclude, apkDirs(app).app), ...assetStatementsArgs(app.manifest, apkDirs(app).app), ...androidLocaleFilterArgs(app.manifest, reach)];
 }
 
 /** The `am start` arguments that launch the app `id`, following the dev loop at `url` when there is one (LLP 1122 D4):
@@ -1353,7 +1365,7 @@ function installApk(app, apk, { run = false, url = null, built = 0, installed: o
   }
   const id = androidPackageId(app.manifest ?? { app }), started = Date.now();
   const installed = spawnSync(adb(), ['-s', serial, 'install', '-r', apk], { encoding: 'utf8' });
-  if (installed.status !== 0 || /^Failure/m.test(installed.stdout)) { console.error(adbInstallError(installed.stderr || installed.stdout)); return 1; }
+  if (installed.status !== 0 || /^Failure/m.test(installed.stdout)) { console.error(adbInstallError(adbOutput(installed), 'adb install', id)); return 1; }
   console.error(`built in ${(built / 1000).toFixed(1)} s, installed on ${serial} as ${id} in ${((Date.now() - started) / 1000).toFixed(1)} s`);
   onInstalled(serial);
   if (!run) return 0;
@@ -1377,6 +1389,7 @@ function installApk(app, apk, { run = false, url = null, built = 0, installed: o
 /** `verify android`'s build (scripts/verify.mjs): the APK, built when it is missing or older than its sources, as a
  * drive would refuse it. Null when fresh, else what the build said (its last lines when it failed). */
 export async function apkBuildFirst(app) {
+  if (process.env.EXACT_ANDROID_BIN) return null;
   const { apkChanges } = await import('./agent-stdio.mjs'), { bakedSettingChanges } = await import('./agent-launch.mjs'), apk = readerApk(app);
   const why = !existsSync(apk) ? 'no APK yet' : apkChanges(app, apk).length ? 'the APK is older than its sources'
     : bakedSettingChanges(apk, app).length ? 'a setting changed since the APK was built'
@@ -1387,24 +1400,6 @@ export async function apkBuildFirst(app) {
   const started = Date.now(), r = spawnSync(process.execPath, [import.meta.path, 'build', app.dir, '--apk', '--abis', abis.join(',')], { encoding: 'utf8', maxBuffer: 256 << 20 });
   const lines = `${r.stdout ?? ''}${r.stderr ?? ''}`.split('\n').filter((l) => l.trim());
   return { ms: Date.now() - started, code: r.status ?? 1, said: r.status ? lines.slice(-20) : [`built the APK in ${((Date.now() - started) / 1000).toFixed(1)} s`], warnings: [] };
-}
-
-/** `verify android`'s look at a screen: the host has no `check` observation yet, so each scheme's screen is captured,
- * `unchecked`, as Windows' is (the device's pixels, shrunk to a pixel a point as check keeps an iOS capture). */
-export async function androidCaptures(s, { screen, shot, failed }) {
-  const [{ decodePng, encodePng, shrink }, { tmpdir }] = await Promise.all([import('./png.mjs'), import('node:os')]);
-  const seen = (await s.layout().catch(() => null))?.viewport ?? {}, vp = { w: Math.round(seen.w), h: Math.round(seen.h) }, runs = [];
-  for (const scheme of ['light', 'dark']) {
-    await s.prefer({ 'prefers-color-scheme': scheme });
-    await s.clock('settle');
-    const path = shot?.(vp, scheme) ?? resolve(tmpdir(), `exact-verify-${process.pid}-${scheme}.png`);
-    await s.carrier.screenshot(path);
-    const png = decodePng(readFileSync(path)), scale = vp.w ? png.width / vp.w : 1;
-    if (scale > 1) writeFileSync(path, encodePng(shrink(png, Math.round(png.width / scale), Math.round(png.height / scale))));
-    runs.push({ screen, size: [vp.w, vp.h], scheme, asked: scheme, unchecked: true, ...(shot?.(vp, scheme) ? { shot: path } : {}), findings: [], accepted: [], lines: failed, hidden: 0, advice: [] });
-  }
-  await s.prefer({ 'prefers-color-scheme': 'light' });
-  return runs;
 }
 
 if (import.meta.main && process.argv[2] === 'reverse') {
@@ -1456,7 +1451,7 @@ if (import.meta.main && process.argv[2] === 'reverse') {
     try { fix = hermesBundle(target).fix; }
     catch (error) {
       if (error.message !== `hermes-lean-sys has no pinned bundle for ${target}`) throw error;
-      fix = `set HERMES_LEAN_SYS_DIR_${target.replaceAll('-', '_')} to a validated bundle directory`;
+      fix = `no pinned bundle is published for ${target}; set HERMES_LEAN_SYS_DIR_${target.replaceAll('-', '_')} to a validated bundle directory (Rust-data apps need no Hermes bundle)`;
     }
     console.error(`${app.name}'s TypeScript needs the ${target} Hermes bundle: ${fix}`);
     process.exit(1);
@@ -1490,6 +1485,7 @@ if (import.meta.main && process.argv[2] === 'reverse') {
     delete buildEnv.EXACT_UPDATE_TRUST_GATE;
     try { checkUpdateTrustGate(app, { kind: 'linux', target: ANDROID_TARGET, env: buildEnv }); }
     catch (error) { console.error(error.message); return { status: 1 }; }
+    refreshWorkspaceBindings(app.workspace ?? app.dir, ANDROID_TARGET, HOST_DEV, buildEnv);
     return spawnSync(...androidCargo(cmd, rest, { cwd: app.workspace ?? app.dir, env: buildEnv, stdio: 'inherit' }));
   });
   if (built.status === 0 && !existsSync(binary)) { console.error(`the Android build did not make ${binary}`); process.exit(1); }

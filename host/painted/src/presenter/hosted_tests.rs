@@ -151,7 +151,7 @@ fn read(words: &[i32]) -> Vec<Told> {
     let mut at = 1;
     for _ in 0..words[0] {
         let (value, look) = string(words, at + 13);
-        let (placeholder, next) = string(words, look + 18);
+        let (placeholder, next) = string(words, look + LOOK_WORDS);
         let (autocomplete, next) = string(words, next);
         let (family, next) = string(words, next);
         let (axes, next) = string(words, next);
@@ -164,7 +164,7 @@ fn read(words: &[i32]) -> Vec<Told> {
             clip: px(at + 8),
             seq: words[at + 12],
             value,
-            look: words[look..look + 18].to_vec(),
+            look: words[look..look + LOOK_WORDS].to_vec(),
             strings: [placeholder, autocomplete, family, axes, features],
         });
         at = end;
@@ -384,8 +384,8 @@ fn the_reader_is_told_each_field_its_box_and_its_keyboard() {
     assert_eq!(name.rect, [x + 16.0, y + 24.0, 160.0, 24.0]);
     assert!(name.clip[2] < 0.0, "no clip: {:?}", name.clip);
     assert_eq!(name.value, "");
-    // Enter submits and another field follows; the key says Next.
-    assert_eq!(&name.look[..6], &[128 | 256, 0, 0, 4, -1, 0]);
+    // Enter submits, another field follows, and Material owns its floated placeholder label; the key says Next.
+    assert_eq!(&name.look[..6], &[128 | 256 | (1 << 17), 0, 0, 4, -1, 0]);
     assert_eq!(name.look[11], 16f32.to_bits() as i32, "its font, pixels");
     assert_eq!(name.look[12], 400);
     assert_eq!(
@@ -528,10 +528,10 @@ fn an_edit_is_the_fields_text_and_the_app_answers_it_by_its_number() {
     let after = told(&mut p);
     assert_eq!((after[2].seq, after[2].value.as_str()), (2, "abc"));
     // A command's selection is told by its revision, once.
-    assert_eq!(&after[0].look[15..], &[0, 0, 0]);
+    assert_eq!(&after[0].look[15..18], &[0, 0, 0]);
     tap(&mut p, "jump");
     p.run_commands(<()>::default);
-    assert_eq!(&told(&mut p)[0].look[15..], &[1, 1, 2]);
+    assert_eq!(&told(&mut p)[0].look[15..18], &[1, 1, 2]);
     // What a reader says of a generation the presenter moved on from is
     // dropped, and the field starts over.
     p.hosted_renewed(&[name]);
@@ -556,7 +556,7 @@ fn a_presenter_edit_tells_the_hosted_field_where_to_put_the_caret() {
         let field = packet(&mut p);
         assert_eq!(field.value, value);
         assert_eq!(field.look[15], rev + 2);
-        assert_eq!(&field.look[16..], &[end, end]);
+        assert_eq!(&field.look[16..18], &[end, end]);
     }
 }
 
@@ -570,7 +570,7 @@ fn an_input_handler_can_replace_the_value_before_the_reader_takes_the_caret() {
     p.type_text(name, "Fern").unwrap();
     let field = told(&mut p).into_iter().find(|f| f.id == name).unwrap();
     assert_eq!(field.value, "!Fern");
-    assert_eq!(&field.look[16..], &[5, 5]);
+    assert_eq!(&field.look[16..18], &[5, 5]);
 }
 
 /// LLP 1115.000 §5, ruling 6: the app hears `input` at every change, the
@@ -715,7 +715,7 @@ fn a_textareas_action_key_is_enter_then_a_new_line() {
     assert_eq!(log(&p), "a\nc|");
     let after = told(&mut p);
     assert_eq!((after[0].seq, after[0].value.as_str()), (1, "a\nc"));
-    assert_eq!(&after[0].look[15..], &[1, 2, 2]);
+    assert_eq!(&after[0].look[15..18], &[1, 2, 2]);
     assert_eq!(p.focus(), Some(composer));
     // Prevented: the handler sends, and nothing is typed.
     p.reader_field_edited(composer, (0, 2), "send", (4, 4), false, 4.0);
@@ -1089,7 +1089,7 @@ fn reloading_a_host_advances_hosted_field_generations_and_clears_composing() {
         (before[0].id, before[0].generation, before[0].seq),
         (name, 0, 1)
     );
-    assert_eq!(&before[0].look[15..], &[1, 1, 2]);
+    assert_eq!(&before[0].look[15..18], &[1, 1, 2]);
     // Reload the same component so `RetainedViews` keeps `name`'s ViewId.
     let next_plan =
         crate::test_plan(&FORM.replace("placeholder=\"Name\"", "placeholder=\"Updated\""));
@@ -1126,7 +1126,7 @@ fn reloading_a_host_advances_hosted_field_generations_and_clears_composing() {
         ),
         (name, 1, 0, "before")
     );
-    assert_eq!(&after[0].look[15..], &[0, 0, 0]);
+    assert_eq!(&after[0].look[15..18], &[0, 0, 0]);
     // Callbacks carrying the new generation are accepted; the tap on Jump took the focus.
     p.reader_field_focused(name, 1, true, 4.0);
     p.reader_field_composing(name, 1, true, "wip", 4.0);

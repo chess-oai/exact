@@ -22,7 +22,7 @@ use crate::arena::NodeArena;
 use crate::generated::TimelineAxis;
 use crate::id::{NodeFlags, NodeKey, ViewId};
 use crate::motion::motion_node;
-use crate::scroll_extent::{scroll_max, scrollport, scrolls};
+use crate::scroll_extent::{scrollport, scrolls};
 use exact_motion::NamedTimeline;
 
 /// An engine binding: the timeline and the stretch of it the animations run
@@ -42,7 +42,7 @@ pub(crate) struct PlacementKey {
 }
 
 /// The linked placement's signature: [`place`].
-pub(super) type Place = fn(&mut NodeArena) -> Vec<(u64, Option<Binding>)>;
+pub(super) type Place = fn(&mut crate::kernel::Kernel) -> Vec<(u64, Option<Binding>)>;
 
 /// A scroller a placed timeline reads: a host gives the engine its offset
 /// whenever it moves (`Engine::set_scroll_offset(node, …)`).
@@ -62,7 +62,7 @@ impl crate::kernel::Kernel {
     /// with `Engine::set_animation_timeline`. Nothing while unlinked.
     pub fn place_timelines(&mut self) -> Vec<(u64, Option<TimelineBinding>)> {
         match LINKED.get() {
-            Some(grammar) => (grammar.place)(self.arena_mut()),
+            Some(grammar) => (grammar.place)(self),
             None => Vec::new(),
         }
     }
@@ -71,11 +71,23 @@ impl crate::kernel::Kernel {
     pub fn timeline_scrollers(&self) -> &[TimelineScroller] {
         &self.arena().timelines.scrollers
     }
+
+    /// Each consumer the last placement bound to a scroller: the consumer,
+    /// the scroller's engine node, and whether it reads the horizontal
+    /// offset.
+    pub fn timeline_consumers(&self) -> impl Iterator<Item = (NodeKey, u64, bool)> + '_ {
+        (self.arena().timelines.placed.iter()).filter_map(|&(consumer, (timeline, _), _)| {
+            match timeline {
+                NamedTimeline::Scroll { scroller, x } => Some((consumer, scroller, x)),
+                _ => None,
+            }
+        })
+    }
 }
 
 /// [`crate::Kernel::place_timelines`], linked.
-pub(super) fn place(arena: &mut NodeArena) -> Vec<(u64, Option<Binding>)> {
-    let at = &*arena;
+pub(super) fn place(kernel: &mut crate::kernel::Kernel) -> Vec<(u64, Option<Binding>)> {
+    let at = kernel.arena();
     let mut scrollers: Vec<TimelineScroller> = Vec::new();
     let mut placed: Vec<(NodeKey, Binding, PlacementKey)> = Vec::new();
     for &(consumer, found) in &at.timelines.resolved {
@@ -112,7 +124,7 @@ pub(super) fn place(arena: &mut NodeArena) -> Vec<(u64, Option<Binding>)> {
             Found::Drag(_) | Found::Inactive | Found::Missing => continue,
         };
         let binding = timeline
-            .and_then(|t| t.place(at, &style.animation_range))
+            .and_then(|t| t.place(kernel, &style.animation_range))
             .map(|(scroller, x, range)| {
                 let node = motion_node(at.key(scroller));
                 if !scrollers.iter().any(|s| s.node == node) {
@@ -138,8 +150,9 @@ pub(super) fn place(arena: &mut NodeArena) -> Vec<(u64, Option<Binding>)> {
         .filter(|(key, binding, _)| at.timelines.placed(*key) != Some(*binding))
         .map(|(key, binding, _)| (motion_node(*key), Some(*binding)))
         .collect();
-    arena.timelines.scrollers = scrollers;
-    arena.timelines.placed = placed;
+    let timelines = &mut kernel.arena_mut().timelines;
+    timelines.scrollers = scrollers;
+    timelines.placed = placed;
     changed
 }
 
@@ -216,7 +229,12 @@ impl Timeline {
     /// animation over `range` is at 0% and 100%; `None` for an inactive
     /// timeline: a scroll timeline on a node that is no scroll container or
     /// has no scroll range on the axis, or a node not laid out.
-    fn place(&self, arena: &NodeArena, range: &AnimationRange) -> Option<(u32, bool, [f64; 2])> {
+    fn place(
+        &self,
+        kernel: &crate::kernel::Kernel,
+        range: &AnimationRange,
+    ) -> Option<(u32, bool, [f64; 2])> {
+        let arena = kernel.arena();
         match *self {
             Self::Scroll { scroller, axis } => {
                 let x = reads_x(axis);
@@ -225,7 +243,7 @@ impl Timeline {
                 {
                     return None;
                 }
-                let max = scroll_max(arena, scroller, x);
+                let max = kernel.scroll_max(scroller, x);
                 // 0% and 100% coincide: inactive (§2.1).
                 (max > 0.0).then(|| (scroller, x, range.place([0.0, max], |_| None)))
             }

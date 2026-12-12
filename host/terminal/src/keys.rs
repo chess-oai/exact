@@ -12,13 +12,62 @@
 //! claims every key still has one that ends it.
 
 use crate::host::{After, Host, Key};
-use exact_kernel::{PropId, ViewId};
+use exact_kernel::{NodeRef, NodeType, PropId, ViewId};
 use exact_plan::EventKind;
 use exact_runner::{ControlValue, DataSource, Event};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Whether `node`'s bound `value` still shows the same text as `at`, the bound
+/// value a typed draft was kept against.
+pub(crate) fn bound_at(node: &NodeRef<'_>, at: &str) -> bool {
+    let bound = node.props.str(PropId::Value).unwrap_or("");
+    at == bound
+        || node.node_type == NodeType::TextInput
+            && exact_kernel::control::field_value(node.props, at)
+                == exact_kernel::control::field_value(node.props, bound)
+}
+
 impl<D: DataSource> Host<D> {
-    /// Move the focus to a node (or nowhere), telling the app.
+    pub(crate) fn is_field(&self, id: ViewId) -> bool {
+        self.kernel()
+            .node(id)
+            .is_some_and(|n| n.node_type == NodeType::TextInput)
+    }
+
+    pub(crate) fn is_textarea(&self, id: ViewId) -> bool {
+        self.kernel()
+            .node(id)
+            .is_some_and(|n| n.props.str(PropId::SemanticTag) == Some("textarea"))
+    }
+
+    pub(crate) fn draft(&self, id: ViewId) -> Option<&str> {
+        let (key, typed, bound) = self.drafts.get(&id)?;
+        let node = self.kernel().node(id)?;
+        (node.key == *key && bound_at(&node, bound)).then_some(typed.as_str())
+    }
+
+    pub(crate) fn value(&self, id: ViewId) -> String {
+        if let Some(typed) = self.draft(id) {
+            return typed.to_owned();
+        }
+        self.kernel()
+            .node(id)
+            .map(|n| exact_kernel::control::bound_field_value(n.props).into_owned())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn prune_drafts(&mut self) {
+        let kernel = self.runner.kernel();
+        self.drafts.retain(|&id, (key, _, bound)| {
+            kernel
+                .node(id)
+                .is_some_and(|n| n.key == *key && bound_at(&n, bound))
+        });
+    }
+
+    /// Move the focus to a node (or nowhere), telling the app (`blur` →
+    /// `focusout` → `focus` → `focusin`).
     pub fn focus(&mut self, to: Option<ViewId>) {
         self.focus_with(to, true);
     }
@@ -27,12 +76,29 @@ impl<D: DataSource> Host<D> {
         if to.is_some_and(|id| !self.input_eligible(id)) || to == self.focus {
             return;
         }
-        if let Some(old) = self.focus.take() {
+        let old = self.focus.take();
+        if let Some(old) = old {
+            let out = self.runner.focus_bubble(old, to, false);
             if self.runner.handlers_of(old).contains(&EventKind::Blur) {
                 self.dispatch(old, Event::Blur);
             }
+            let detached = self.kernel().node(old).is_none().then(|| {
+                out.iter()
+                    .take_while(|(id, _)| self.kernel().node(*id).is_none())
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>()
+            });
+            for (id, event) in out {
+                let eligible = detached
+                    .as_ref()
+                    .map_or(self.kernel().node(id).is_some(), |d| d.contains(&id));
+                if eligible {
+                    let event = self.runner.focus_heard(id, event, to);
+                    self.dispatch(id, event);
+                }
+            }
         }
-        // The blur's commit may have focused something (`focus()`, a
+        // The blur/focusout commit may have focused something (`focus()`, a
         // dialog's autofocus), or made the target ineligible: that stands.
         if self.focus.is_some() || to.is_some_and(|id| !self.input_eligible(id)) {
             self.changed();
@@ -42,15 +108,28 @@ impl<D: DataSource> Host<D> {
         self.focus = to;
         if let Some(new) = to {
             self.caret = self.value(new).graphemes(true).count();
+            let incoming = self.runner.focus_bubble(new, old, true);
             if self.runner.handlers_of(new).contains(&EventKind::Focus) {
                 self.dispatch(new, Event::Focus);
             }
-            if reveal {
+            for (id, event) in incoming {
+                if self.kernel().node(id).is_some() {
+                    let event = self.runner.focus_heard(id, event, old);
+                    self.dispatch(id, event);
+                }
+            }
+            if reveal && self.focus == Some(new) {
                 self.reveal(new);
             }
         }
         self.changed();
         self.settle_collections();
+    }
+
+    pub(crate) fn clamp_caret(&mut self) {
+        if let Some(f) = self.focus.filter(|f| self.is_field(*f)) {
+            self.caret = self.caret.min(self.value(f).graphemes(true).count());
+        }
     }
 
     pub(crate) fn step_focus(&mut self, back: bool) {
@@ -81,33 +160,62 @@ impl<D: DataSource> Host<D> {
         )
     }
 
-    fn edit(&mut self, id: ViewId, change: impl FnOnce(&mut Vec<String>, &mut usize)) {
+    fn delete(&mut self, id: ViewId, range: impl FnOnce(&[&str], usize) -> Range<usize>) {
         let previous = self.value(id);
-        let mut clusters: Vec<String> = previous.graphemes(true).map(str::to_string).collect();
-        let mut caret = self.caret.min(clusters.len());
-        change(&mut clusters, &mut caret);
-        let next = clusters.concat();
-        self.caret = caret;
-        // `input=` hears every keystroke; `change=` hears the commit (Enter, blur).
-        let receipt = self
-            .runner
-            .dispatch(id, Event::Input(ControlValue::Text(next)).acted(self.act));
-        self.after_commit();
-        let accepted = self
+        let clusters: Vec<_> = previous.graphemes(true).collect();
+        let cut = range(&clusters, self.caret.min(clusters.len()));
+        let mut next = clusters[..cut.start].concat();
+        let byte = next.len();
+        next.extend(clusters[cut.end..].iter().copied());
+        self.edit(id, next, byte);
+    }
+
+    fn insert(&mut self, id: ViewId, text: &str) {
+        let mut next = self.value(id);
+        let byte = next
+            .grapheme_indices(true)
+            .nth(self.caret)
+            .map_or(next.len(), |(i, _)| i);
+        next.insert_str(byte, text);
+        self.edit(id, next, byte + text.len());
+    }
+
+    fn edit(&mut self, id: ViewId, next: String, byte: usize) {
+        let Some((key, bound)) = self
             .kernel()
             .node(id)
-            .map(|n| exact_kernel::control::bound_field_value(n.props))
-            .unwrap_or_default();
-        if self.focus == Some(id)
-            && (accepted != previous || receipt.is_ok_and(|r| r.reconcile_field.is_some()))
-            && !accepted.bytes().eq(clusters.iter().flat_map(|s| s.bytes()))
-        {
-            let next = clusters.concat();
-            let carried = exact_runner::FieldSelection::at_end(
-                &next[..clusters[..caret].iter().map(String::len).sum()],
-            )
-            .through_rewrite(&next, &accepted)
-            .end as usize;
+            .map(|n| (n.key, n.props.str(PropId::Value).unwrap_or("").to_owned()))
+        else {
+            return;
+        };
+        self.drafts.insert(id, (key, next.clone(), bound));
+        // An inserted combining mark can join the preceding grapheme.
+        self.caret = next[..byte].graphemes(true).count();
+        // `input=` hears every keystroke; `change=` hears the commit (Enter, blur).
+        let receipt = self.runner.dispatch(
+            id,
+            Event::Input(ControlValue::Text(next.clone())).acted(self.act),
+        );
+        if receipt.is_ok_and(|r| r.reconcile_field == Some(key)) {
+            self.drafts.remove(&id);
+        }
+        self.after_commit();
+        // Typed text that matches what the field shows of its bound value needs no draft.
+        let same_as_bound = self
+            .drafts
+            .get(&id)
+            .zip(self.kernel().node(id))
+            .is_some_and(|((_, typed, _), n)| {
+                *typed == exact_kernel::control::bound_field_value(n.props)
+            });
+        if same_as_bound {
+            self.drafts.remove(&id);
+        }
+        let accepted = self.value(id);
+        if self.focus == Some(id) && accepted != next {
+            let carried = exact_runner::FieldSelection::at_end(&next[..byte])
+                .through_rewrite(&next, &accepted)
+                .end as usize;
             let mut units = 0;
             self.caret = accepted
                 .graphemes(true)
@@ -119,16 +227,6 @@ impl<D: DataSource> Host<D> {
                 })
                 .count();
         }
-    }
-
-    fn insert(&mut self, id: ViewId, text: &str) {
-        let pieces: Vec<String> = text.graphemes(true).map(str::to_string).collect();
-        self.edit(id, |v, at| {
-            for (i, p) in pieces.iter().enumerate() {
-                v.insert(*at + i, p.clone());
-            }
-            *at += pieces.len();
-        });
     }
 
     /// A paste: text for the focused field, never keys (a pasted letter
@@ -172,43 +270,29 @@ impl<D: DataSource> Host<D> {
     fn field_key(&mut self, f: ViewId, key: &Key) -> bool {
         let count = |h: &Self| h.value(f).graphemes(true).count();
         match key {
-            Key::Char(c) => {
-                self.insert(f, &c.to_string());
-            }
-            Key::Named("Backspace") => self.edit(f, |v, at| {
-                if *at > 0 {
-                    v.remove(*at - 1);
-                    *at -= 1;
-                }
-            }),
+            Key::Char(c) => self.insert(f, &c.to_string()),
+            Key::Named("Backspace") => self.delete(f, |_, at| at.saturating_sub(1)..at),
             Key::Named("Delete") | Key::Ctrl('d') if !self.value(f).is_empty() => {
-                self.edit(f, |v, at| {
-                    if *at < v.len() {
-                        v.remove(*at);
-                    }
-                })
+                self.delete(f, |v, at| at..(at + 1).min(v.len()))
             }
-            Key::Ctrl('u') => self.edit(f, |v, at| {
-                v.drain(..*at);
-                *at = 0;
-            }),
-            Key::Ctrl('w') => self.edit(f, |v, at| {
-                let mut start = *at;
+            Key::Ctrl('u') => self.delete(f, |_, at| 0..at),
+            Key::Ctrl('w') => self.delete(f, |v, at| {
+                let mut start = at;
                 while start > 0 && v[start - 1].trim().is_empty() {
                     start -= 1;
                 }
                 while start > 0 && !v[start - 1].trim().is_empty() {
                     start -= 1;
                 }
-                v.drain(start..*at);
-                *at = start;
+                start..at
             }),
             Key::Named("ArrowLeft") | Key::Ctrl('b') => {
-                self.caret = self.caret.saturating_sub(1);
+                self.caret = self.caret.min(count(self)).saturating_sub(1);
                 self.changed();
             }
             Key::Named("ArrowRight") | Key::Ctrl('f') => {
-                self.caret = (self.caret + 1).min(count(self));
+                let len = count(self);
+                self.caret = (self.caret.min(len) + 1).min(len);
                 self.changed();
             }
             Key::Named(dir @ ("ArrowUp" | "ArrowDown")) if self.is_textarea(f) => {
@@ -435,5 +519,114 @@ mod tests {
             host.key(Key::Named("ArrowUp"));
             assert_eq!(host.frame().grid.cursor, Some(up), "{value} {frame}");
         }
+    }
+
+    /// #3271: moving focus dispatches `blur` -> `focusout` -> `focus` ->
+    /// `focusin` with bubbling and live `within` flags, matching every other
+    /// host (`docs/contract-for-agents.md`).
+    #[test]
+    fn focus_dispatches_focusin_and_focusout_with_bubbling_and_within() {
+        use crate::host::{Host, Mode};
+        use exact_kernel::PropId;
+        let plan = contract::compile_terminal(
+            r#"component App
+  state log = ""
+  action note(tag: string)
+    log = `${log}${tag};`
+  action onIn(tag: string, e: FocusEvent)
+    let rel = match e.relatedTarget { case some(v) => v, case none => "-" }
+    log = `${log}${tag}:${e.target}:${rel}:${e.within};`
+  action onOut(tag: string, e: FocusEvent)
+    let rel = match e.relatedTarget { case some(v) => v, case none => "-" }
+    log = `${log}${tag}:${e.target}:${rel}:${e.within};`
+  view
+    column
+      column id="wrap" focusin=onIn("in") focusout=onOut("out")
+        input id="a" testId="a" value="1" focus=note("fa") blur=note("ba")
+        input id="b" testId="b" value="2" focus=note("fb") blur=note("bb")
+      input id="c" testId="c" value="3" focus=note("fc") blur=note("bc")
+"#,
+        )
+        .unwrap();
+        let mut host = Host::boot(plan, (), Mode::Fullscreen, 40, 10).unwrap();
+        host.arm = false;
+        let a = host
+            .find(|n| n.props.str(PropId::TestId) == Some("a"))
+            .unwrap();
+        let b = host
+            .find(|n| n.props.str(PropId::TestId) == Some("b"))
+            .unwrap();
+        let c = host
+            .find(|n| n.props.str(PropId::TestId) == Some("c"))
+            .unwrap();
+
+        host.focus(Some(a));
+        assert_eq!(
+            host.runner.slot("log").map(|v| v.text().to_owned()),
+            Some("fa;in:a:-:false;".into())
+        );
+
+        host.focus(Some(b));
+        assert_eq!(
+            host.runner.slot("log").map(|v| v.text().to_owned()),
+            Some("fa;in:a:-:false;ba;out:a:b:true;fb;in:b:a:true;".into())
+        );
+
+        host.focus(Some(c));
+        assert_eq!(
+            host.runner.slot("log").map(|v| v.text().to_owned()),
+            Some("fa;in:a:-:false;ba;out:a:b:true;fb;in:b:a:true;bb;out:b:c:false;fc;".into())
+        );
+    }
+
+    /// #1733: a terminal field keeps its typed draft across input handlers
+    /// that validate without rewriting the bound `value` prop, and drops the
+    /// draft once the bound value actually changes.
+    #[test]
+    fn field_keeps_draft_across_validation_only_input() {
+        use crate::host::{Host, Key, Mode};
+        use exact_kernel::PropId;
+        let plan = contract::compile_terminal(
+            r#"component App
+  state bound = "4"
+  state heard = ""
+  action onInput(v: string)
+    heard = v
+  action resetBound
+    bound = "9"
+  view
+    column
+      input testId="n" value=bound input=onInput autofocus=true
+      text heard testId="heard"
+"#,
+        )
+        .unwrap();
+        let mut host = Host::boot(plan, (), Mode::Fullscreen, 40, 10).unwrap();
+        host.arm = false;
+        let n = host
+            .find(|n| n.props.str(PropId::TestId) == Some("n"))
+            .unwrap();
+        assert_eq!(host.value(n), "4");
+
+        host.key(Key::Char('-'));
+        assert_eq!(
+            host.runner.slot("heard").map(|v| v.text().to_owned()),
+            Some("4-".into())
+        );
+        assert_eq!(host.value(n), "4-");
+        assert!(host.frame().grid.text().contains("4-"));
+
+        host.key(Key::Char('2'));
+        assert_eq!(
+            host.runner.slot("heard").map(|v| v.text().to_owned()),
+            Some("4-2".into())
+        );
+        assert_eq!(host.value(n), "4-2");
+        assert!(host.frame().grid.text().contains("4-2"));
+
+        // A later bound update replaces the draft.
+        host.act("resetBound");
+        assert_eq!(host.value(n), "9");
+        assert!(host.frame().grid.text().contains("9"));
     }
 }

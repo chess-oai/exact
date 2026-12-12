@@ -11,6 +11,7 @@ import {sealEnvelope} from '../../../scripts/deploy-signing.mjs';
 import {pendingBuildInputs, resolveApp} from '../../../scripts/app.mjs';
 import {cacheBuildInputs} from '../dev-watch.mjs';
 import {driveStore, removeDriveStore} from '../../../scripts/agent-launch.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 const source = readFileSync(new URL('../dev.mjs', import.meta.url), 'utf8');
 
 test('table publication counts the whole operation and refuses imported subprocess helpers', () => {

@@ -282,7 +282,11 @@ fn backup_moves_between_typescript_and_rust_with_the_same_database_and_file() {
     // sees the unchanged database and can read a backup written by that source.
     let mut mixed = Notebook::with_data(
         &root,
-        Storage::new(fieldnotes_data::mixed(module(), exact_js::Placement::Main)),
+        Storage::new(fieldnotes_data::mixed(
+            module(),
+            exact_js::Placement::Main,
+            APP_BASE,
+        )),
     );
     assert_eq!(mixed.library("")["notes"][0]["id"], id);
     let backup = mixed.call("backupNotes", vec![]);
@@ -397,8 +401,11 @@ fn mixed_backup_and_repeated_delete_after_reload_refresh_the_visible_library() {
         .as_str()
         .unwrap()
         .to_owned();
-    let mut data =
-        exact_data_host::Storage::new(fieldnotes_data::mixed(module(), exact_js::Placement::Main));
+    let mut data = exact_data_host::Storage::new(fieldnotes_data::mixed(
+        module(),
+        exact_js::Placement::Main,
+        APP_BASE,
+    ));
     data.configure_storage(
         root.0.join("data"),
         root.0.join("cache"),
@@ -436,8 +443,11 @@ fn mixed_backup_and_repeated_delete_after_reload_refresh_the_visible_library() {
     assert_eq!(runner.store().get("fieldnotes.revision"), Some("2"));
     let carried = runner.carry();
     drop(runner);
-    let mut data =
-        exact_data_host::Storage::new(fieldnotes_data::mixed(module(), exact_js::Placement::Main));
+    let mut data = exact_data_host::Storage::new(fieldnotes_data::mixed(
+        module(),
+        exact_js::Placement::Main,
+        APP_BASE,
+    ));
     data.configure_storage(
         root.0.join("data"),
         root.0.join("cache"),
@@ -810,7 +820,11 @@ fn rust_backup_keeps_one_snapshot_when_another_writer_changes_a_later_note() {
 fn drive(root: &Root, typescript: Placement, rust: Placement) -> Vec<Json> {
     let mut app = Notebook::with_data(
         root,
-        exact_data_host::Storage::new(fieldnotes_data::mixed(module().placed(typescript), rust)),
+        exact_data_host::Storage::new(fieldnotes_data::mixed(
+            module().placed(typescript),
+            rust,
+            APP_BASE,
+        )),
     );
     let mut out = Vec::new();
     let first = app.save(
@@ -861,6 +875,7 @@ fn worker_placement_orders_the_notebook_through_the_runner_and_releases_held_tur
     let mut data = exact_data_host::Storage::new(fieldnotes_data::mixed(
         module().placed(Placement::Worker),
         Placement::Worker,
+        APP_BASE,
     ));
     data.configure_storage(
         root.0.join("data"),
@@ -993,6 +1008,7 @@ fn apple_bridge_runs_the_placed_notebook_through_its_executor_and_pump() {
         exact_data_host::Storage::new(fieldnotes_data::mixed(
             module().placed(Placement::Worker),
             Placement::Worker,
+            APP_BASE,
         ))
     };
     let mut bridge = Bridge::new();

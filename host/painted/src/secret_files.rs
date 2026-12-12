@@ -89,15 +89,16 @@ impl Backend for EncryptedFiles {
     fn write(&self, name: &str, value: Option<&str>) -> Result<(), String> {
         self.locked(|sealed| {
             if let Some(value) = value {
-                self.seal(sealed, name, value)
+                self.seal(sealed, name, value)?;
             } else {
                 sealed.forget(name).map_err(|e| e.to_string())?;
                 let dir = self.root.join("secrets-encrypted");
                 if dir.exists() {
                     exact_data::secrets::sync_directory_chain(&dir)?;
                 }
-                Ok(())
             }
+            crate::host::system::bump_widget_store_generation(&self.root);
+            Ok(())
         })
     }
 }

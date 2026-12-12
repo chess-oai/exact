@@ -128,11 +128,7 @@ impl Dependencies {
                 ), span),
                 None => (format!("cannot infer the type of `{}`: its expression needs a typed value", d.name), d.span),
             };
-            results[i] = Err(TypeError {
-                id: "type-cannot-infer",
-                message,
-                span,
-            });
+            results[i] = Err(TypeError::rejected("type-cannot-infer", message, span));
             refused[i] = true;
         }
         // Report dependencies first so the sink drops consequential errors.
@@ -140,14 +136,14 @@ impl Dependencies {
             let d = &c.derives[i];
             match &results[i] {
                 Err(e) => sink.push(e.clone()),
-                Ok(t) if !t.is_complete() && self.cyclic[i] => sink.push(TypeError {
-                    id: "type-derive-cycle",
-                    message: format!(
+                Ok(t) if !t.is_complete() && self.cyclic[i] => sink.push(TypeError::rejected(
+                    "type-derive-cycle",
+                    format!(
                         "cannot infer the type of `{}`: it depends on itself through other derives",
                         d.name
                     ),
-                    span: d.span,
-                }),
+                    d.span,
+                )),
                 Ok(t) if !t.is_complete() && refused[i] => {}
                 Ok(t) => ct.derives[i] = t.clone(),
             }

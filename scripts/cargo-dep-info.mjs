@@ -1,9 +1,9 @@
 // Cargo's exact unit dep-info, including the nightly's copied products.
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { EXE } from './paths.mjs';
+import { EXE, within } from './paths.mjs';
 import { basename, dirname, extname, isAbsolute, parse, relative, resolve, sep } from 'node:path';
-import { existsSync, lstatSync, mkdirSync, statSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readSync, statSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { beside } from '../host/web/beside.mjs';
 const under = (root, file) => {
@@ -11,10 +11,23 @@ const under = (root, file) => {
   return child === '' || (!isAbsolute(child) && child !== '..' && !child.startsWith('..' + sep));
 };
 
-/** The nearest package's top-level tests; app directories keep their own input rules. */
+function hasPackageName(dir) {
+  const file = resolve(dir, 'package.json');
+  if (!existsSync(file)) return false;
+  try { const parsed = JSON.parse(readFileSync(file, 'utf8')); return typeof parsed?.name === 'string' && parsed.name.length > 0; }
+  catch { return true; }
+}
+
+/** The nearest package's top-level tests (skipping nested nameless package.json files); app directories keep their own input rules. */
 export function packageTests(dir) {
-  while (!existsSync(resolve(dir, 'app.json')) && !existsSync(resolve(dir, 'package.json')) && dirname(dir) !== dir) dir = dirname(dir);
-  return !existsSync(resolve(dir, 'app.json')) && existsSync(resolve(dir, 'package.json')) ? resolve(dir, 'test') : null;
+  let fallback = null;
+  while (!existsSync(resolve(dir, 'app.json'))) {
+    if (hasPackageName(dir)) return resolve(dir, 'test');
+    if (!fallback && existsSync(resolve(dir, 'package.json'))) fallback = resolve(dir, 'test');
+    if (dirname(dir) === dir) break;
+    dir = dirname(dir);
+  }
+  return existsSync(resolve(dir, 'app.json')) ? null : fallback;
 }
 
 /** The package an explicit watch reads: the watched directory when it is one, else the installed
@@ -29,7 +42,14 @@ function watchedPackage(path) {
 }
 
 /** Resolve output aliases once for a collection of compiler inputs. */
-export const outputRoots = (outputs = []) => [...new Set(outputs.filter(Boolean).map(path => outputPath(resolve(path))))];
+export function outputRoots(outputs = []) {
+  // One Cargo target can cover hundreds of build script outputs. Resolve links before dropping descendants.
+  const roots = [];
+  for (const path of outputs.filter(Boolean).map(path => outputPath(resolve(path))).sort((a, b) => a.length - b.length)) {
+    if (!roots.some(root => within(root, path))) roots.push(path);
+  }
+  return roots;
+}
 
 /** Explicit package watches keep installed sources; incidental tool trees and actual outputs stay excluded. */
 export function watchOutput(outputs = [], inputs = [], roots = outputRoots(outputs)) {
@@ -47,14 +67,17 @@ export function watchOutput(outputs = [], inputs = [], roots = outputRoots(outpu
     if ((directory && toolDirectory(name)) || name === '.git' || name.startsWith('.exact-js-bake-')
       || appOutput(path, directory)) return true;
     let real; try { real = outputPath(path); } catch { real = resolve(path); }
-    const source = packages.find(root => under(root.path, resolve(path)) && under(root.real, real))?.real;
+    const absolute = resolve(path);
     // Installed packages keep their node_modules ancestors; tool directories
     // inside the package and aliases into other tool outputs remain excluded.
-    for (let at = real, isDir = directory; dirname(at) !== at && !under(at, resolve(path)); at = dirname(at), isDir = true) {
-      const installed = basename(at) === 'node_modules' && source && under(at, source);
-      if ((isDir && toolDirectory(basename(at)) && !installed) || appOutput(at, isDir)) return true;
+    for (let at = real, isDir = directory; dirname(at) !== at && !within(at, absolute); at = dirname(at), isDir = true) {
+      if (basename(at) === 'node_modules') {
+        const source = packages.find(root => within(root.path, absolute) && within(root.real, real));
+        if (source && within(at, source.real)) continue;
+      }
+      if ((isDir && toolDirectory(basename(at))) || appOutput(at, isDir)) return true;
     }
-    return (directory && toolDirectory(basename(real))) || appOutput(real, directory) || roots.some(root => under(root, real));
+    return (directory && toolDirectory(basename(real))) || appOutput(real, directory) || roots.some(root => within(root, real));
   };
 }
 
@@ -72,7 +95,15 @@ const inputIdentity = info => info && [info.dev, info.ino, info.mode, info.size,
 
 // A reader can distinguish executable inputs. Readability is tested by opening the file.
 const buildMode = mode => mode & 0o170111;
-const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
+function sha256(path, size = 0) {
+  const hash = createHash('sha256'), chunk = 256 * 1024;
+  if (size <= chunk) return hash.update(readFileSync(path)).digest('hex');
+  const block = Buffer.allocUnsafe(chunk), fd = openSync(path, 'r');
+  try {
+    for (let n; (n = readSync(fd, block, 0, chunk, null));) hash.update(block.subarray(0, n));
+    return hash.digest('hex');
+  } finally { closeSync(fd); }
+}
 function fileSnapshot(path, info, capture) {
   const snapshot = {identity:inputIdentity(info)};
   if (capture && info.isFile()) {
@@ -290,7 +321,7 @@ function digestWatches(paths, roots, { inventory = false, since = Infinity, snap
   let stable = true;
   const changed = info => { if (info.ctimeMs >= since) stable = false; };
   const row = (...values) => hash.update(JSON.stringify(values) + '\n');
-  const visit = (path, top = false, atRoot = false, output = watchOutput([], [path], roots), entry = {}) => {
+  const visit = (path, top = false, atRoot = false, output, entry = {}) => {
     let info, link;
     try {
       info = lstatSync(path);
@@ -306,13 +337,13 @@ function digestWatches(paths, roots, { inventory = false, since = Infinity, snap
       }
       if (inventory && atRoot && basename(path).startsWith('.') && info.isDirectory()) return;
       const real = realpathSync(path);
-      if (roots.some(root => under(root, real))) { if (!inventory) row(path, 'output'); return; }
+      if (roots.some(root => within(root, real))) { if (!inventory) row(path, 'output'); return; }
       entry.directory = info.isDirectory();
       changed(info);
       if (link) changed(link);
       if (info.isDirectory()) {
         if (ancestors.has(real)) { row(path, 'cycle'); return; }
-        const names = inventory ? readdirSync(path).sort() : directoryInputNames(path, output);
+        const names = inventory ? readdirSync(path).sort() : directoryInputNames(path, output ??= watchOutput([], [path], roots));
         if (!inventory) row(path, 'directory', names);
         const via = snapshots ? watchLinkTrace(path) : undefined;
         const snapshot = {path, ...(via ? {via} : {}), ...(link ? {link:entry.link} : {}), entries:[]};
@@ -425,7 +456,7 @@ export function inputHashes(app, env) {
     of(path, info) {
       const was = known[path];
       const now = was && was[0] === info.mtimeMs && was[1] === info.size && was[3] === info.ctimeMs && was[4] === info.ino && was[5] === info.dev
-        ? was : [info.mtimeMs, info.size, createHash('sha256').update(readFileSync(path)).digest('hex'), info.ctimeMs, info.ino, info.dev];
+        ? was : [info.mtimeMs, info.size, sha256(path, info.size), info.ctimeMs, info.ino, info.dev];
       if (now !== was) grew = true;
       used[path] = now;
       return now[2];
@@ -517,7 +548,7 @@ export function cargoBakeInputs(pkg, target, profile, env, app = null, { linked 
     if (linked && !keepWholeLock) { rmSync(file, { force: true }); return; }
     const script = messages.find(m => m.reason === 'build-script-executed' && m.package_id === pkg.id);
     if (!script) return;
-    const watched = linked ? [] : cargoInputPaths(readFileSync(resolve(script.out_dir, '../run/stdout'), 'utf8'), dirname(pkg.manifest_path));
+    const watched = linked ? [] : cargoInputPaths(readFileSync(buildScriptOutput(resolve(script.out_dir, '..')), 'utf8'), dirname(pkg.manifest_path));
     const paths = [...new Set([...watched, ...(keepWholeLock ? readers : [])])].sort();
     const outDirs = [...new Set(messages.filter(m => m.reason === 'build-script-executed').map(m => m.out_dir))].sort();
     const graphReaderPackages = keepWholeLock && knownPackages ? readerPackages.filter(id => knownPackages.has(id)) : [];
@@ -739,7 +770,7 @@ export function lockReadingUnits(messages, workspace, metadata, lockPaths, rootP
         }
       }
     } else if (m.reason === 'build-script-executed' && m.package_id !== rootPackageId && m.out_dir) {
-      const stdout = resolve(m.out_dir, '../run/stdout');
+      const stdout = buildScriptOutput(resolve(m.out_dir, '..'));
       if (!existsSync(stdout)) continue;
       const base = packageDir(m);
       const rerunWatches = [], metaWatches = [];
@@ -867,45 +898,83 @@ export function unitDepInfo(message, workspace, metadata) {
     if (existsSync(candidate) && names(readFileSync(candidate, 'utf8'), candidate)) return candidate;
   }
   const resolveMatch = (matches, targetName) => {
-    if (matches.length === 1) return matches[0].candidate;
-    if (matches.length > 1) {
+    if (!matches.length) return null;
+    let picked;
+    if (matches.length === 1) picked = matches[0];
+    else {
       const linked = matches.filter(m => m.linked);
-      if (linked.length === 1) return linked[0].candidate;
-      // Cargo's APFS clone carries the unit's modification time at nanosecond precision.
-      const copied = matches.filter(m => m.sameMtime);
-      if (copied.length === 1) return copied[0].candidate;
-      throw new Error(`ambiguous rustc unit dep-info for ${targetName}`);
+      if (linked.length === 1) picked = linked[0];
+      else {
+        // Cargo's APFS clone carries the unit's modification time at nanosecond precision.
+        const copied = matches.filter(m => m.sameMtime);
+        if (copied.length === 1) picked = copied[0];
+        else throw new Error(`ambiguous rustc unit dep-info for ${targetName}`);
+      }
     }
-    return null;
+    return existsSync(picked.candidate) && names(readFileSync(picked.candidate, 'utf8'), picked.candidate) ? picked.candidate : false;
+  };
+  const matchProduct = (product, candidate, selected, file, matches) => {
+    if (!existsSync(product)) return;
+    const stat = statSync(product, { bigint: true });
+    if (stat.size !== selected.size) return;
+    const linked = stat.ino !== 0n && stat.ino === selected.ino && stat.dev === selected.dev;
+    if (!linked) {
+      // Apple archives can be hundreds of MiB. Compare copies one block at a time.
+      const a = Buffer.allocUnsafe(Math.min(Number(stat.size), 256 * 1024)), b = Buffer.allocUnsafe(a.length);
+      const left = openSync(file, 'r');
+      let right;
+      try {
+        right = openSync(product, 'r');
+        for (let at = 0; at < stat.size;) {
+          const n = Math.min(readSync(left, a, 0, a.length, at), readSync(right, b, 0, b.length, at));
+          if (!n || !a.subarray(0, n).equals(b.subarray(0, n))) return;
+          at += n;
+        }
+      } finally { closeSync(left); if (right !== undefined) closeSync(right); }
+    }
+    matches.push({ candidate, linked, sameMtime: stat.mtimeNs === selected.mtimeNs });
   };
   // The sibling dep-info of an uplifted artifact is a Cargo summary. Match
   // the product back to rustc's unit, where the dep-info includes env-dep rows.
   const pkg = metadata?.packages?.find(p => p.id === message.package_id);
-  for (const file of message.filenames.filter(path => isCopiedArtifact(path) || path === message.executable)) {
-    if (!pkg || buildScriptDir(file)) continue;
+  const custom = message.target.kind?.includes('custom-build');
+  for (const file of message.filenames.filter(path => isCopiedArtifact(path) || path === message.executable || custom)) {
+    if (buildScriptDir(file) && basename(dirname(file)) === 'out') continue;
     const folder = dirname(intermediate(file));
     const profile = message.target.kind?.includes('example') ? dirname(folder) : folder;
-    const directory = resolve(profile, 'build', pkg.name);
-    if (!existsSync(directory)) continue;
-    const executable = file === message.executable;
-    const bytes = readFileSync(file), selected = statSync(file, { bigint: true }), matches = [];
+    const executable = custom || file === message.executable;
+    const selected = statSync(file, { bigint: true });
     const extension = executable ? (file.endsWith('.exe') ? '.exe' : '') : extname(file);
     const stem = executable ? message.target.name.replaceAll('-', '_') : basename(file, extension);
-    for (const hash of readdirSync(directory)) {
-      if (!/^[a-f0-9]{16}$/.test(hash)) continue;
-      const out = resolve(directory, hash, 'out');
-      if (!existsSync(out)) continue;
-      for (const name of [`${stem}${extension}`, `${stem}-${hash}${extension}`]) {
-        const product = resolve(out, name);
-        const candidate = resolve(out, depName(name, executable));
-        if (!existsSync(candidate) || !existsSync(product)) continue;
-        const stat = statSync(product, { bigint: true });
-        if (stat.size !== selected.size || !readFileSync(product).equals(bytes) || !names(readFileSync(candidate, 'utf8'), candidate)) continue;
-        matches.push({ candidate, linked: stat.ino !== 0n && stat.ino === selected.ino && stat.dev === selected.dev, sameMtime: stat.mtimeNs === selected.mtimeNs });
+    if (pkg) {
+      const directory = resolve(profile, 'build', pkg.name);
+      if (existsSync(directory)) {
+        const matches = [];
+        for (const hash of readdirSync(directory)) {
+          if (!/^[a-f0-9]{16}$/.test(hash)) continue;
+          const out = resolve(directory, hash, 'out');
+          if (!existsSync(out)) continue;
+          for (const name of [`${stem}${extension}`, `${stem}-${hash}${extension}`]) {
+            matchProduct(resolve(out, name), resolve(out, depName(name, executable)), selected, file, matches);
+          }
+        }
+        const found = resolveMatch(matches, message.target.name);
+        if (found) return found;
+        if (found === false) break;
       }
     }
-    const found = resolveMatch(matches, message.target.name);
-    if (found) return found;
+    // Pre-1.100 Cargo layouts keep build scripts in build/<pkg>-<hash>/ and units in deps/.
+    const legacy = custom ? folder : resolve(profile, 'deps');
+    if (existsSync(legacy)) {
+      const matches = [];
+      for (const name of readdirSync(legacy)) {
+        if (name !== `${stem}${extension}` && !(name.startsWith(`${stem}-`) && name.endsWith(extension) && /^[a-f0-9]+$/.test(name.slice(stem.length + 1, extension ? -extension.length : undefined)))) continue;
+        matchProduct(resolve(legacy, name), resolve(legacy, depName(name, executable)), selected, file, matches);
+      }
+      const found = resolveMatch(matches, message.target.name);
+      if (found) return found;
+      if (found === false) break;
+    }
   }
   const searched = metadata ? `; searched target directory ${metadata.target_directory}${buildDir !== targetDir ? ` and build directory ${metadata.build_directory}` : ''}` : '';
   const fix = builtAt ? `${metadata.build_directory} was built at ${builtAt}: delete it and build again` : 'rebuild the stale Cargo unit or use a private target directory';
@@ -919,45 +988,39 @@ export const sourcePath = (path, platform = process.platform) => platform === 'w
 /** The dep-info Cargo writes beside binary `product`: `<name>.d`, beside
  * `<name>` or `<name>.exe` alike. */
 export const depInfoOf = (product) => product.replace(/\.exe$/i, '') + '.d';
+// One read per directory for a freshness check. The next check must see manifest edits.
+function cargoManifest(dir, manifests) {
+  if (!manifests.has(dir)) {
+    const path = resolve(dir, 'Cargo.toml');
+    manifests.set(dir, existsSync(path) ? Bun.TOML.parse(readFileSync(path, 'utf8')) : null);
+  }
+  return manifests.get(dir);
+}
 /** The package directory of a source a dep-info lists: the nearest ancestor
  * holding a `[package]` `Cargo.toml` (skipping workspace-only manifests and
  * build-script outputs under `build/.../out/`). */
 export function crateDir(file, manifests = new Map()) {
   if (buildScriptDir(file)) return null;
   for (let at = dirname(resolve(file)); ; at = dirname(at)) {
-    const manifest = resolve(at, 'Cargo.toml');
-    if (!manifests.has(manifest)) {
-      let hasPackage = false;
-      if (existsSync(manifest)) {
-        try { hasPackage = Boolean(Bun.TOML.parse(readFileSync(manifest, 'utf8'))?.package); }
-        catch { hasPackage = false; }
-      }
-      manifests.set(manifest, hasPackage);
-    }
-    if (manifests.get(manifest)) return at;
+    if (cargoManifest(at, manifests)?.package) return at;
     if (at === dirname(at)) return null;
   }
 }
 /** The Cargo unit containing a file under its `out/`. */
-export const buildScriptDir = file => /^(.*[\\/]build[\\/][^\\/]+[\\/][0-9a-f]{16})[\\/]out[\\/]/.exec(file)?.[1] ?? null;
+export const buildScriptDir = file => /^(.*[\\/]build[\\/][^\\/]+(?:[\\/][0-9a-f]{16}|-[0-9a-f]{16}))[\\/]out[\\/]/.exec(file)?.[1] ?? null;
 
-export const buildScriptOutput = dir => resolve(dir, 'run/stdout');
+export const buildScriptOutput = dir => [resolve(dir, 'run/stdout'), resolve(dir, 'output')].find(existsSync) ?? resolve(dir, 'run/stdout');
 
 /** Manifests and locks are Cargo inputs even though rustc does not list them. */
-function manifestInputs(dirs) {
-  const inputs = new Set(), manifests = new Map();
-  const manifest = dir => {
-    const path = resolve(dir, 'Cargo.toml');
-    if (!manifests.has(path)) manifests.set(path, existsSync(path) ? Bun.TOML.parse(readFileSync(path, 'utf8')) : null);
-    return manifests.get(path);
-  };
+function manifestInputs(dirs, manifests) {
+  const inputs = new Set();
   for (const dir of dirs) {
     inputs.add(resolve(dir, 'Cargo.toml'));
     let workspace = dir;
-    const declared = manifest(dir)?.package?.workspace;
+    const declared = cargoManifest(dir, manifests)?.package?.workspace;
     if (declared) workspace = resolve(dir, declared);
     else for (let at = dir; ; at = dirname(at)) {
-      if (manifest(at)?.workspace) { workspace = at; break; }
+      if (cargoManifest(at, manifests)?.workspace) { workspace = at; break; }
       if (at === dirname(at)) break;
     }
     inputs.add(resolve(workspace, 'Cargo.toml'));
@@ -976,10 +1039,10 @@ export function fresh(product, dep, also = []) {
     const files = text.slice(text.indexOf(': ') + 2).trim().split(/(?<!\\)\s+/).map(f => f.replace(/\\ /g, ' '));
     // A build script's relative paths are its package's: the package is
     // found by name among the crate roots the dep-info lists.
-    const roots = new Map(), packageManifests = new Map();
+    const roots = new Set(), packageManifests = new Map();
     for (const f of files) {
       const dir = crateDir(f, packageManifests);
-      if (dir && !roots.has(dir)) roots.set(dir, /^name\s*=\s*"([^"]+)"/m.exec(readFileSync(resolve(dir, 'Cargo.toml'), 'utf8'))?.[1]);
+      if (dir) roots.add(dir);
     }
     const built = statSync(product).mtimeMs;
     // A build that backdates `product` to its start still lets build scripts write
@@ -989,16 +1052,17 @@ export function fresh(product, dep, also = []) {
     // A directory is watched whole, as Cargo scans one.
     const newerThan = (f, limit) => { const st = statSync(f); return st.mtimeMs > limit || (st.isDirectory() && readdirSync(f).some(n => newerThan(resolve(f, n), limit))); };
     const newer = f => newerThan(f, built);
-    if ([...also, ...manifestInputs(roots.keys())].some(newer)) return false;
-    const byName = new Map([...roots].map(([dir, name]) => [name, dir]));
-    const rerun = [];
+    if ([...also, ...manifestInputs(roots, packageManifests)].some(newer)) return false;
+    const byName = Map.groupBy(roots, dir => packageManifests.get(dir).package.name);
     for (const o of new Set(files.map(buildScriptDir).filter(Boolean))) {
-      const name = o.split(/[\\/]/).at(-2);
-      const dir = byName.get(name);
+      const name = /[\\/]build[\\/]([^\\/]+?)(?:-[0-9a-f]{16}|[\\/][0-9a-f]{16})$/.exec(o)?.[1];
+      const dirs = byName.get(name);
       const output = buildScriptOutput(o);
-      for (const m of readFileSync(output, 'utf8').matchAll(/^cargo:(?::)?rerun-if-changed=(.+)$/gm)) rerun.push(resolve(dir, m[1]));
+      for (const [, path] of readFileSync(output, 'utf8').matchAll(/^cargo:(?::)?rerun-if-changed=(.+)$/gm)) {
+        if (isAbsolute(path) ? newer(path) : !dirs || dirs.some(dir => newer(resolve(dir, path)))) return false;
+      }
     }
-    return !rerun.some(newer) && !files.some(f => newerThan(f, buildScriptDir(f) ? finished : built));
+    return !files.some(f => newerThan(f, buildScriptDir(f) ? finished : built));
   } catch { return false; }
 }
 
@@ -1027,6 +1091,29 @@ function writeBindingOutput(path, text) {
   finally { rmSync(temp, { force: true }); }
 }
 
+/** `contract <command> <source>` for a binding record: the checkout's compiler when built, else Cargo's run of it. */
+function contractRun(command, source, env, compiler = CONTRACT) {
+  const built = freshCompiler(compiler);
+  return spawnSync(built ? compiler : 'cargo', built ? [command, source]
+    : ['run', '-q', '-p', 'contract', '--bin', 'contract', '--', command, source], {
+    cwd: ROOT, env: { ...env, CARGO_TARGET_DIR: resolve(ROOT, 'target'), EXACT_ROOT: ROOT },
+    encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+  });
+}
+const generate = (record, env, compiler) => contractRun(record.kind === 'modules' ? 'module-rust' : 'rust', record.source, env, compiler);
+
+/** What the build script whose Cargo output is `output` would generate into `file` (its `shapes.rs` or
+ * `modules.rs`) from the Contract as it is now, writing nothing: `{ text }`, `{ error }` with what the compiler
+ * said, `{ stale: true }` when the checkout's compiler would first have to be built, or null when that output
+ * declares no such generated file. */
+export function generatedBinding(output, file, env = process.env, compiler = CONTRACT) {
+  const kind = basename(file, '.rs'), record = bindingRecords(readFileSync(output, 'utf8')).find(r => r.kind === kind);
+  if (!record) return null;
+  if (!freshCompiler(compiler)) return { stale: true };
+  const result = generate(record, env, compiler);
+  return result.status === 0 ? { text: result.stdout } : { error: (result.stderr || result.error?.message || `contract exited ${result.status}`).trim() };
+}
+
 /** Refresh a data crate's generated Rust before checking Cargo's inputs.
  * The build script declares this projection in its stdout; unrelated watches
  * still belong to Cargo. Unchanged bindings retain their bytes and mtime. */
@@ -1035,13 +1122,9 @@ export function refreshRustBindings(output, env = process.env, packages = null) 
   const records = bindingRecords(stdout);
   for (const record of records) {
     if (packages && !packages.has(resolve(record.package))) continue;
-    const path = resolve(output, '../../out', `${record.kind}.rs`);
-    const built = freshCompiler(CONTRACT);
-    const run = command => spawnSync(built ? CONTRACT : 'cargo', built ? [command, record.source]
-      : ['run', '-q', '-p', 'contract', '--bin', 'contract', '--', command, record.source], {
-      cwd: ROOT, env: { ...env, CARGO_TARGET_DIR: resolve(ROOT, 'target'), EXACT_ROOT: ROOT },
-      encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
-    });
+    const unitDir = basename(dirname(output)) === 'run' ? dirname(dirname(output)) : dirname(output);
+    const path = resolve(unitDir, 'out', `${record.kind}.rs`);
+    const run = command => contractRun(command, record.source, env);
     // This graph can change while the generated Rust stays identical. Cargo's
     // stdout then stays unchanged, so the watcher reads the refreshed sidecar.
     if (record.inputs) {
@@ -1052,7 +1135,7 @@ export function refreshRustBindings(output, env = process.env, packages = null) 
         writeBindingOutput(record.inputs, JSON.stringify(paths));
       }
     }
-    const result = run(record.kind === 'modules' ? 'module-rust' : 'rust');
+    const result = generate(record, env);
     if (result.status !== 0) {
       // A previous configuration can name a removed or invalid entry. A missing
       // watched output makes Cargo run the generator selected by this build;
@@ -1073,15 +1156,32 @@ export function refreshCargoRustBindings(targetDir, target, profile, packages, e
   for (const build of builds) {
     if (!existsSync(build)) continue;
     for (const entry of readdirSync(build, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !names.has(entry.name)) continue;
+      if (!entry.isDirectory()) continue;
       const path = resolve(build, entry.name);
-      for (const hash of readdirSync(path)) {
-        if (!/^[0-9a-f]{16}$/.test(hash)) continue;
-        const output = buildScriptOutput(resolve(path, hash));
+      const dirs = names.has(entry.name)
+        ? readdirSync(path).filter(hash => /^[0-9a-f]{16}$/.test(hash)).map(hash => resolve(path, hash))
+        : /-[0-9a-f]{16}$/.test(entry.name) && names.has(entry.name.replace(/-[0-9a-f]{16}$/, '')) ? [path] : [];
+      for (const dir of dirs) {
+        const output = buildScriptOutput(dir);
         if (existsSync(output)) refreshRustBindings(output, env, roots);
       }
     }
   }
+}
+
+/** What `buildBake` does before its Cargo, for a build that runs Cargo on `workspace` itself (the Linux host's, and
+ * Android's headless one): each data crate's generated Rust refreshed, then EXACT_RUST_BINDINGS set in `env`. The
+ * crate's build script then watches that output rather than the Contract, so an edit that leaves it unchanged
+ * rebuilds no data crate. Every package is refreshed, not only the members: a data crate can be a dependency. Set
+ * without a refresh, the variable would have Cargo compile a crate against an earlier Contract's shapes, so it is
+ * cleared until the refresh has run: a build without it reruns the crate's build script. */
+export function refreshWorkspaceBindings(workspace, target, profile, env) {
+  delete env.EXACT_RUST_BINDINGS;
+  const listed = spawnSync('cargo', ['metadata', '--offline', '--format-version', '1'], { cwd: workspace, env, encoding: 'utf8', maxBuffer: 256 << 20 });
+  if (listed.status !== 0) return; // the build names what Cargo refused
+  const { packages, build_directory } = JSON.parse(listed.stdout);
+  refreshCargoRustBindings(env.CARGO_TARGET_DIR, target, profile, packages, env, build_directory);
+  env.EXACT_RUST_BINDINGS = '1';
 }
 
 /** `fresh`, for a compiler binary: also stale after an edit to the lockfile

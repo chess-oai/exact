@@ -281,6 +281,7 @@ fn twenty_waiters_own_the_fetches_a_shared_reply_runs() {
             args: a,
             fetch: waits[i].fetch,
             continuation: waits[i].continuation,
+            call: None,
         })
         .collect();
     m.forgotten(&s, &waiting);
@@ -307,6 +308,7 @@ fn twenty_waiters_own_the_fetches_a_shared_reply_runs() {
             args: a,
             fetch: requests[i].as_ref().unwrap().fetch,
             continuation: None,
+            call: None,
         })
         .collect();
     m.forgotten(&s, &flight);
@@ -672,6 +674,7 @@ fn a_timer_adopts_the_fetch_it_names_when_siblings_have_different_wakes() {
         args: &[],
         fetch: requests[1].fetch,
         continuation: None,
+        call: None,
     };
     let (token, request) = m
         .timer_before_reply(&s, in_flight, requests[1].fetch)

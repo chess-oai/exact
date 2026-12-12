@@ -8,6 +8,7 @@ import { authoredTests, resolveApp, webDist } from './app.mjs';
 import { ensureShells } from './app-shells.mjs';
 import { runTests } from './agent-test.mjs';
 import { traceLocators } from './agent-launch.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 const ROOT = resolve(import.meta.dir, '..');
 const before = { EXACT_APP_DIR: process.env.EXACT_APP_DIR, EXACT_WEB_DIST: process.env.EXACT_WEB_DIST };

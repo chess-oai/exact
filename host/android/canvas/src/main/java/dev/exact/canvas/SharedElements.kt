@@ -164,6 +164,8 @@ internal class SharedElements(
         slot.translate(e.box.left, e.box.top)
         slot.drawRenderNode(e.content)
         e.slot.endRecording()
+        // A field or hosted view in it finds the matrix it is drawn under through the slot (Fields.intoField).
+        player.origins?.record(e.slot, listOf(PaintedOrigins.Placement(e.content, e.box.left, e.box.top)))
         e.slot.alpha = if (flying(id)) 0f else 1f
     }
 

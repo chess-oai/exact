@@ -40,13 +40,12 @@ use std::net::TcpStream;
 /// path from deploy), where a `Link` header would resolve them against the
 /// request's path (LLP 1153.004 D5).
 pub(crate) fn preload_paths(shell: &str) -> Vec<String> {
-    let base = shell
-        .find("<base href=\"")
-        .and_then(|at| {
-            let href = &shell[at + "<base href=\"".len()..];
-            href.find('"').map(|end| &href[..end])
+    let base = base_href(shell)
+        .filter(|base| {
+            base.starts_with('/')
+                && base.ends_with('/')
+                && !base.contains(['<', '>', ',', ';', '\r', '\n', ' '])
         })
-        .filter(|base| base.ends_with('/'))
         .unwrap_or("/");
     let mut found = Vec::new();
     let mut rest = shell;
@@ -69,6 +68,315 @@ pub(crate) fn preload_paths(shell: &str) -> Vec<String> {
         rest = &rest[end..];
     }
     found
+}
+
+pub(crate) fn base_href(shell: &str) -> Option<&str> {
+    let mut href = None;
+    let mut templates = 0usize;
+    shell_tags(shell, |tag| {
+        if !tag.html {
+            return true;
+        }
+        if tag.name.eq_ignore_ascii_case("template") {
+            if tag.closing {
+                templates = templates.saturating_sub(1);
+            } else {
+                templates += 1;
+            }
+        } else if templates == 0 && !tag.closing && tag.name.eq_ignore_ascii_case("base") {
+            href = attribute(tag.attrs, "href");
+        }
+        href.is_none()
+    });
+    href
+}
+
+fn space(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+}
+
+/// Visit attributes and report whether the tag ended with a self-closing solidus.
+fn attributes<'a>(mut attrs: &'a str, mut visit: impl FnMut(&'a str, &'a str) -> bool) -> bool {
+    for _ in 0..attrs.len() {
+        attrs = attrs.trim_start_matches(|c: char| c.is_ascii() && space(c as u8));
+        if attrs.is_empty() {
+            break;
+        }
+        if let Some(rest) = attrs.strip_prefix('/') {
+            if rest.is_empty() {
+                return true;
+            }
+            attrs = rest;
+            continue;
+        }
+        let name_end = attrs
+            .bytes()
+            .skip(1)
+            .position(|b| space(b) || matches!(b, b'=' | b'/'))
+            .map_or(attrs.len(), |at| at + 1);
+        let name = &attrs[..name_end];
+        attrs = attrs[name_end..].trim_start_matches(|c: char| c.is_ascii() && space(c as u8));
+        let mut value = "";
+        if let Some(after) = attrs.strip_prefix('=') {
+            attrs = after.trim_start_matches(|c: char| c.is_ascii() && space(c as u8));
+            if let Some(q @ (b'\'' | b'"')) = attrs.bytes().next() {
+                let Some(end) = attrs[1..].find(char::from(q)).map(|at| at + 1) else {
+                    return false;
+                };
+                value = &attrs[1..end];
+                attrs = &attrs[end + 1..];
+            } else {
+                let end = attrs.bytes().position(space).unwrap_or(attrs.len());
+                value = &attrs[..end];
+                attrs = &attrs[end..];
+            }
+        }
+        if !visit(name, value) {
+            break;
+        }
+    }
+    false
+}
+
+fn attribute<'a>(attrs: &'a str, wanted: &str) -> Option<&'a str> {
+    let mut found = None;
+    attributes(attrs, |name, value| {
+        if name.eq_ignore_ascii_case(wanted) {
+            found = Some(value);
+        }
+        found.is_none()
+    });
+    found
+}
+
+pub(crate) struct ShellTag<'a> {
+    pub(crate) name: &'a str,
+    html: bool,
+    closing: bool,
+    attrs: &'a str,
+    pub(crate) raw_text: Option<std::ops::Range<usize>>,
+}
+
+#[derive(Clone, Copy)]
+enum Foreign {
+    Svg,
+    Math,
+}
+
+struct ForeignTag<'a> {
+    name: &'a str,
+    namespace: Foreign,
+    html_children: bool,
+    math_text: bool,
+}
+
+impl<'a> ForeignTag<'a> {
+    fn new(name: &'a str, attrs: &str, namespace: Foreign) -> Self {
+        let is = |wanted| name.eq_ignore_ascii_case(wanted);
+        let (html_children, math_text) = match namespace {
+            Foreign::Svg => (is("foreignObject") || is("desc") || is("title"), false),
+            Foreign::Math => (
+                is("annotation-xml")
+                    && attribute(attrs, "encoding").is_some_and(|encoding| {
+                        encoding.eq_ignore_ascii_case("text/html")
+                            || encoding.eq_ignore_ascii_case("application/xhtml+xml")
+                    }),
+                ["mi", "mo", "mn", "ms", "mtext"].into_iter().any(is),
+            ),
+        };
+        Self {
+            name,
+            namespace,
+            html_children,
+            math_text,
+        }
+    }
+
+    fn admits_html(&self, name: &str) -> bool {
+        self.html_children
+            || self.math_text
+                && !["mglyph", "malignmark"]
+                    .into_iter()
+                    .any(|tag| name.eq_ignore_ascii_case(tag))
+    }
+}
+
+// HTML's foreign-content tree construction exits SVG or MathML when it meets
+// these start tags, even without an explicit closing tag in the shell.
+fn exits_foreign(name: &str, attrs: &str) -> bool {
+    const HTML: &[&str] = &[
+        "b",
+        "big",
+        "blockquote",
+        "body",
+        "br",
+        "center",
+        "code",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "embed",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "hr",
+        "i",
+        "img",
+        "li",
+        "listing",
+        "menu",
+        "meta",
+        "nobr",
+        "ol",
+        "p",
+        "pre",
+        "ruby",
+        "s",
+        "small",
+        "span",
+        "strong",
+        "strike",
+        "sub",
+        "sup",
+        "table",
+        "tt",
+        "u",
+        "ul",
+        "var",
+    ];
+    HTML.iter().any(|tag| name.eq_ignore_ascii_case(tag))
+        || name.eq_ignore_ascii_case("font")
+            && ["color", "face", "size"]
+                .into_iter()
+                .any(|key| attribute(attrs, key).is_some())
+}
+
+/// Visit shell tags in source order without scanning comments, attributes, or raw text for tags.
+pub(crate) fn shell_tags<'a>(html: &'a str, mut visit: impl FnMut(ShellTag<'a>) -> bool) {
+    const RAW: [&str; 9] = [
+        "script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes", "noscript",
+    ];
+    let mut at = 0;
+    let mut foreign: Vec<ForeignTag<'_>> = Vec::new();
+    for _ in 0..html.len() {
+        let Some(open) = html[at..].find('<').map(|i| at + i) else {
+            break;
+        };
+        at = open + 1;
+        if html[at..].starts_with("!--") {
+            at = html[at + 3..]
+                .find("-->")
+                .map_or(html.len(), |i| at + 6 + i);
+            continue;
+        }
+        if !foreign.is_empty() && html[at..].starts_with("![CDATA[") {
+            at = html[at + 8..]
+                .find("]]>")
+                .map_or(html.len(), |i| at + 11 + i);
+            continue;
+        }
+        let closing = html[at..].starts_with('/');
+        let start = at + usize::from(closing);
+        if !html
+            .as_bytes()
+            .get(start)
+            .is_some_and(u8::is_ascii_alphabetic)
+        {
+            continue;
+        }
+        let ends_name = |b| space(b) || matches!(b, b'/' | b'>');
+        let name_end = html[start..]
+            .bytes()
+            .position(ends_name)
+            .map(|i| start + i)
+            .unwrap_or(html.len());
+        let name = &html[start..name_end];
+        let Some(end) = crate::page::tag_end(&html[name_end..]).map(|i| name_end + i) else {
+            break;
+        };
+        at = end + 1;
+        let attrs = &html[name_end..end];
+        if foreign.last().is_some_and(|tag| !tag.admits_html(name))
+            && if closing {
+                name.eq_ignore_ascii_case("br") || name.eq_ignore_ascii_case("p")
+            } else {
+                exits_foreign(name, attrs)
+            }
+        {
+            let keep = foreign.iter().rposition(|tag| tag.admits_html(name));
+            foreign.truncate(keep.map_or(0, |i| i + 1));
+        }
+        let mut svg_script = false;
+        let in_html = if closing {
+            if let Some(i) = foreign
+                .iter()
+                .rposition(|tag| tag.name.eq_ignore_ascii_case(name))
+            {
+                foreign.truncate(i);
+                false
+            } else {
+                foreign.last().is_none_or(|tag| tag.admits_html(name))
+            }
+        } else {
+            let outer = foreign.last().filter(|tag| !tag.admits_html(name));
+            let namespace = match outer {
+                Some(tag)
+                    if tag.name.eq_ignore_ascii_case("annotation-xml")
+                        && name.eq_ignore_ascii_case("svg") =>
+                {
+                    Some(Foreign::Svg)
+                }
+                Some(tag) => Some(tag.namespace),
+                None if name.eq_ignore_ascii_case("svg") => Some(Foreign::Svg),
+                None if name.eq_ignore_ascii_case("math") => Some(Foreign::Math),
+                None => None,
+            };
+            if let Some(namespace) = namespace.filter(|_| !attributes(attrs, |_, _| true)) {
+                svg_script =
+                    matches!(namespace, Foreign::Svg) && name.eq_ignore_ascii_case("script");
+                foreign.push(ForeignTag::new(name, attrs, namespace));
+            }
+            namespace.is_none()
+        };
+        let raw_text = (svg_script
+            || in_html && !closing && RAW.iter().any(|raw| raw.eq_ignore_ascii_case(name)))
+        .then(|| {
+            let close = html[at..]
+                .match_indices("</")
+                .find_map(|(i, _)| {
+                    let name_start = at + i + 2;
+                    let name_end = name_start + name.len();
+                    (html
+                        .get(name_start..name_end)
+                        .is_some_and(|end| end.eq_ignore_ascii_case(name))
+                        && html
+                            .as_bytes()
+                            .get(name_end)
+                            .copied()
+                            .is_some_and(ends_name))
+                    .then_some(at + i)
+                })
+                .unwrap_or(html.len());
+            let text = at..close;
+            at = close;
+            text
+        });
+        if !visit(ShellTag {
+            name,
+            html: in_html,
+            closing,
+            attrs,
+            raw_text,
+        }) {
+            break;
+        }
+    }
 }
 
 /// Send a 103 naming `paths` as `modulepreload`s, at low priority as the

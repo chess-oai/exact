@@ -588,7 +588,12 @@ final class RasterLoaderTests: XCTestCase {
             XCTAssertEqual(node.raster?.image.naturalSize, CGSize(width: 128, height: 64))
             XCTAssertNotEqual(try XCTUnwrap(node.raster?.image.image.dataProvider?.data) as Data, pixels)
             XCTAssertEqual(loader.diagnostics["decoded"] as? Int, 3)
-            XCTAssertEqual(RasterMetadata.testHeaderReads - reads, 1)
+            // Replacing an `app:/` file changes its file stamp (`AppFileStamp`),
+            // so `acquire` allocates a new source (1 inspection + 1 decode recheck);
+            // a dev resolver file reuses `live`'s source (1 decode recheck only).
+            let isAppFile = name.hasPrefix("app:/")
+            XCTAssertEqual(loader.diagnostics["metadataReads"] as? Int, isAppFile ? 2 : 1, name)
+            XCTAssertEqual(RasterMetadata.testHeaderReads - reads, isAppFile ? 2 : 1, name)
             XCTAssertEqual(ObjectIdentifier(try XCTUnwrap(live.raster?.image)), livePicture)
             XCTAssertEqual(try XCTUnwrap(live.raster?.image.image.dataProvider?.data) as Data, livePixels)
             XCTAssertEqual(loader.testAnnounced.map(\.failure), [nil, nil, nil])

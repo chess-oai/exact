@@ -63,3 +63,46 @@ fn completed_latency_is_measured_before_the_ui_drains_it() {
     assert!(matches!(outcome, Outcome::Response(_)));
     assert!(elapsed.unwrap().elapsed_ms <= completed_by);
 }
+
+#[test]
+fn pump_scope_suppresses_duplicate_wakes_and_rearms_once_when_work_remains() {
+    let (core, _fixture, woke) = setup();
+    for ticket in 0..40 {
+        core.again(ticket, RequestClass::Local).unwrap();
+    }
+    woke.recv_timeout(Duration::from_secs(5)).unwrap();
+    while woke.try_recv().is_ok() {}
+
+    // Drain 32 of 40 inside a PumpScope: no mid-drain wakes, exactly one wake on drop.
+    {
+        let _scope = core.pump_scope();
+        for _ in 0..32 {
+            assert_eq!(core.drain().len(), 1);
+            assert!(
+                woke.try_recv().is_err(),
+                "mid-drain wake must be suppressed inside PumpScope"
+            );
+        }
+    }
+    assert!(
+        woke.try_recv().is_ok(),
+        "dropping PumpScope with 8 completions remaining must emit one wake"
+    );
+    assert!(
+        woke.try_recv().is_err(),
+        "only one trailing wake may be emitted on drop"
+    );
+
+    // Drain the remaining 8 inside a PumpScope: zero wakes on drop when nothing remains.
+    {
+        let _scope = core.pump_scope();
+        for _ in 0..8 {
+            assert_eq!(core.drain().len(), 1);
+        }
+        assert!(core.drain().is_empty());
+    }
+    assert!(
+        woke.try_recv().is_err(),
+        "no trailing wake may fire when all ready completions were drained"
+    );
+}

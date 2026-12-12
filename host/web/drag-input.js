@@ -1,55 +1,25 @@
+import { HOST_HELPER, domIntrinsics } from './dom-intrinsics.js';
+
 export const DRAG_FIELDS = 'input,select,textarea,[contenteditable]:not([contenteditable="false"]),.exact-markdown-editor';
 
 let dropGuard;
 function initDropGuard() {
   const TEXT_INPUT_TYPES = new Set(['text', 'search', 'url', 'tel', 'email', 'password', 'number']);
-  // Not `data-exiting`, which UI libraries write on their own elements: the host makes a leaving view inert, and HTML
-  // hit-tests an inert node as `pointer-events: none`, so no drag reaches one.
-  const HOST_HELPER_ATTRS = [
-    'data-exact-zoom', 'data-exact-zoom-extent', 'data-exact-zoom-layer',
-    'data-exact-list-item', 'data-exact-list-spacer', 'data-exact-list-slack', 'data-listitemkey',
-    'data-flow-fragment', 'data-gpu-refusal',
-  ];
   const MARKUP_READER_TAGS = new Set(['span', 'a', 'br', 'img']);
   const MARKUP_EDITOR_TAGS = new Set(['div', 'span', 'br', 'img']);
-
-  const own = (proto, name) => {
-    const d = proto && Object.getOwnPropertyDescriptor(proto, name);
-    return d && Function.prototype.call.bind(d.get ?? d.value);
-  };
-  const elProto = typeof Element === 'function' ? Element.prototype : null;
-  const nodeProto = typeof Node === 'function' ? Node.prototype : null;
-  const docProto = typeof Document === 'function' ? Document.prototype : null;
-  const ownTag = own(elProto, 'localName');
-  const ownHas = own(elProto, 'hasAttribute');
-  const ownGet = own(elProto, 'getAttribute');
-  const ownMatches = own(elProto, 'matches');
-  const ownClosest = own(elProto, 'closest');
-  const ownParentEl = own(nodeProto, 'parentElement');
-  const ownParentNode = own(nodeProto, 'parentNode');
-  const ownRootNode = own(nodeProto, 'getRootNode');
-  const ownHtml = own(docProto, 'documentElement');
-  const ownBody = own(docProto, 'body');
-  const ownWindow = own(docProto, 'defaultView');
-
-  const isEl = node => node?.nodeType === 1;
-  const tagOf = el => (ownTag && el instanceof Element ? ownTag(el) : typeof el.localName === 'string' ? el.localName : '');
-  const hasAttr = (el, name) => (ownHas && el instanceof Element ? ownHas(el, name) : typeof el.hasAttribute === 'function' && el.hasAttribute(name));
-  const getAttr = (el, name) => (ownGet && el instanceof Element ? ownGet(el, name) : typeof el.getAttribute === 'function' ? el.getAttribute(name) : null);
-  const matchesSel = (el, sel) => (ownMatches && el instanceof Element ? ownMatches(el, sel) : typeof el.matches === 'function' && el.matches(sel));
-  const closestOf = (el, sel) => (ownClosest && el instanceof Element ? ownClosest(el, sel) : typeof el.closest === 'function' ? el.closest(sel) : null);
-  const parentElOf = el => (ownParentEl && el instanceof Node ? ownParentEl(el) : el?.parentElement ?? null);
-  const parentNodeOf = el => (ownParentNode && el instanceof Node ? ownParentNode(el) : el?.parentNode ?? null);
-  const rootNodeOf = el => (ownRootNode && el instanceof Node ? ownRootNode(el) : typeof el?.getRootNode === 'function' ? el.getRootNode() : null);
-  const htmlOf = doc => (ownHtml && doc instanceof Document ? ownHtml(doc) : doc?.documentElement);
-  const bodyOf = doc => (ownBody && doc instanceof Document ? ownBody(doc) : doc?.body);
-  const windowOf = doc => (ownWindow && doc instanceof Document ? ownWindow(doc) : doc?.defaultView);
+  const {
+    isEl, isHtmlEl, nodeTypeOf, isConnectedOf, tagOf, hasAttr, getAttr, matchesSel, closestOf,
+    firstElChildOf, parentElOf, parentNodeOf, rootNodeOf, ownerDocOf, shadowHostOf,
+    htmlOf, bodyOf, windowOf, editableOf, editableModeOf,
+  } = domIntrinsics();
 
   function editingKind(el) {
-    if (!el?.isContentEditable) return null;
+    // Non-HTML elements such as inline SVG lack `isContentEditable`; resolve from the nearest HTML ancestor within the same tree.
     let host = el;
-    while (host && host.contentEditable === 'inherit') host = parentElOf(host);
-    return host?.contentEditable === 'plaintext-only' ? 'plain' : 'rich';
+    while (host && !isHtmlEl(host) && typeof host.isContentEditable !== 'boolean') host = parentElOf(host);
+    if (!host || !editableOf(host)) return null;
+    while (host && (editableModeOf(host) === 'inherit' || editableModeOf(host) === undefined)) host = parentElOf(host);
+    return host && editableModeOf(host) === 'plaintext-only' ? 'plain' : 'rich';
   }
 
   function takesNativeDrop(el, path, dt, isDrop) {
@@ -67,21 +37,27 @@ function initDropGuard() {
 
   function isHostHelper(el, isView) {
     const tag = tagOf(el), parent = parentElOf(el);
+    if (el[HOST_HELPER]) return true;
     if (tag === 'canvas' && hasAttr(el, 'data-surface') && isEl(parent) && isView(parent)) return true;
-    if (HOST_HELPER_ATTRS.some(attr => hasAttr(el, attr))) return true;
     if (el.exactFlowOriginal || el.exactFlowSourceStart !== undefined) return true;
+    // Served or wasm list-item wrapper (`navigation/lists.js`, `document.rs`): only when wrapping an Exact row inside an Exact list.
+    if (tag === 'div' && hasAttr(el, 'data-exact-list-item') && isEl(parent) && isView(parent) && hasAttr(parent, 'data-exact-list')) {
+      const child = firstElChildOf(el);
+      if (isEl(child) && isView(child)) return true;
+    }
     // Route header's open-shadow Back button (`navigation/routes.js`).
     const rootNode = rootNodeOf(el);
-    if (rootNode?.nodeType === 11) {
-      return isEl(rootNode.host) && isView(rootNode.host) && closestOf(el, 'button[part="back"]') != null;
+    if (nodeTypeOf(rootNode) === 11) {
+      const host = shadowHostOf(rootNode);
+      return isEl(host) && isView(host) && closestOf(el, 'button[part="back"]') != null;
     }
     for (let p = parent; p; p = parentElOf(p)) {
       if (isView(p)) {
         if (p.exactMarkup != null) return MARKUP_EDITOR_TAGS.has(tag);
-        if (getAttr(p, 'markup') === 'markdown') return MARKUP_READER_TAGS.has(tag);
+        if (getAttr(p, 'markup') === 'markdown' || hasAttr(p, 'data-atoms')) return MARKUP_READER_TAGS.has(tag);
         return false;
       }
-      if (hasAttr(p, 'data-flow-fragment') || hasAttr(p, 'data-gpu-refusal')) return true;
+      if (p[HOST_HELPER]) return true;
     }
     return false;
   }
@@ -115,13 +91,13 @@ function initDropGuard() {
     return false;
   }
 
-  return { pageGuards: new WeakMap(), guardedEvents: ['dragenter', 'dragover', 'drop'], isEl, htmlOf, bodyOf, windowOf, isHostHelper, takesNativeDrop, appOwnsDrop };
+  return { pageGuards: new WeakMap(), guardedEvents: ['dragenter', 'dragover', 'drop'], isEl, isConnectedOf, ownerDocOf, htmlOf, bodyOf, windowOf, isHostHelper, takesNativeDrop, appOwnsDrop };
 }
 
 /** LLP 1094.001 D3. Guard host-owned content against stray file navigation while keeping native receivers and foreign/app-owned DOM intact. */
 export function guardFileDrops(root, isView, mounted, declaredParent, webHatches, adoptTarget) {
-  const { pageGuards, guardedEvents, isEl, htmlOf, bodyOf, windowOf, isHostHelper, takesNativeDrop, appOwnsDrop } = (dropGuard ??= initDropGuard());
-  const doc = root.ownerDocument, win = windowOf(doc);
+  const { pageGuards, guardedEvents, isEl, isConnectedOf, ownerDocOf, htmlOf, bodyOf, windowOf, isHostHelper, takesNativeDrop, appOwnsDrop } = (dropGuard ??= initDropGuard());
+  const doc = ownerDocOf(root), win = windowOf(doc);
   // A document with no browsing context, such as the JS differential runner's, has no page a file could replace.
   if (!win) return () => {};
   const html = htmlOf(doc);
@@ -149,7 +125,7 @@ export function guardFileDrops(root, isView, mounted, declaredParent, webHatches
         // its hover's. Cancelling here too keeps the file from the browser when the zone declines it, a handler
         // disables the zone, or a page listener stops the event before the zone hears it.
         event.preventDefault();
-        if (!path.some(node => node.isConnected && node.exactDrop?.allowed())) dt.dropEffect = 'none';
+        if (!path.some(node => isConnectedOf(node) && node.exactDrop?.allowed())) dt.dropEffect = 'none';
         break;
       }
     };

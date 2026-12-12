@@ -9,7 +9,8 @@ import { engineTests } from "../../scripts/coverage.mjs";
 import { spawnOwned, stopAll } from "../../scripts/test-children.mjs";
 import { developmentStatePrefix } from "./glue.mjs";
 
-mock.module("./navigation.js", () => import("../web/navigation.js"));
+const nav = await import("../web/navigation.js");
+mock.module("./navigation.js", () => nav);
 mock.module("./prompt-glue.js", () => ({}));
 mock.module("./alert-message.js", () => ({}));
 mock.module("./menu-rows.js", () => ({}));
@@ -17,16 +18,16 @@ mock.module("./names.js", () => ({ sourceTypes: {} }));
 const { Kept, journal } = await import("./rt.js");
 const { stored } = await import("./persist.js");
 
-// Only the runner's three spellings revive as a number (runner/src/runner/persist.rs); a stored name that
-// Object.prototype holds is a value that does not fit, and the initial value stands.
-test("a stored string revives as a number only when it spells NaN, Infinity or -Infinity", () => {
+// Only finite JSON numbers revive (matching `Value::conforms` in plan/src/value.rs and `sig` in resources.js);
+// non-finite string spellings and Object.prototype names do not fit, and the initial value stands.
+test("stored non-finite number spellings do not revive and keep the initial value", () => {
   const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage"), disk = new Map();
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: key => disk.get(key) ?? null } });
   const first = (text, t) => { disk.set(Kept("state") + "q", text); return stored("q", 7, t); };
   try {
-    expect(["\"NaN\"", "\"Infinity\"", "\"-Infinity\"", "-0"].map(text => first(text, "n"))).toEqual([NaN, Infinity, -Infinity, -0]);
-    for (const name of ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
-      expect([name, first(JSON.stringify(name), "n"), first(JSON.stringify(["Infinity", name]), ["[", "n"])]).toEqual([name, 7, 7]);
+    expect(Object.is(first("-0", "n"), -0)).toBe(true);
+    for (const name of ["NaN", "Infinity", "-Infinity", "constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
+      expect([name, first(JSON.stringify(name), "n"), first(JSON.stringify([1, name]), ["[", "n"])]).toEqual([name, 7, 7]);
     }
   } finally {
     if (saved) Object.defineProperty(globalThis, "localStorage", saved); else delete globalThis.localStorage;
@@ -669,6 +670,17 @@ test("unstored slots stay absent until a standing commit leaves rest, handle boo
   refusedPeer.tab.commit(() => refusedPeer.tab.write("tone", "dark"));
   expect(refusedPeer.snapshot().local).toEqual([[PREFIX + "denom", "0"], [PREFIX + "tone", '"dark"']]);
   expect(refusedPeer.snapshot().writes).toEqual([["localStorage", PREFIX + "tone", '"dark"']]);
+  // Refused peer recommit on an already-stored slot also leaves peer bytes intact across later commits.
+  const refusedStored = makeHarness(realFactory, [
+    { slot: "denom", initial: 1, t: "n", window: false },
+    { slot: "tone", initial: "default", t: "s", window: false },
+  ], [[PREFIX + "denom", "2"]], []);
+  refusedStored.tab.setDiv(true);
+  refusedStored.tab.peer(PREFIX + "denom", "0");
+  expect(refusedStored.tab.slots.denom.n.v).toBe(2);
+  refusedStored.tab.commit(() => refusedStored.tab.write("tone", "dark"));
+  expect(refusedStored.snapshot().local).toEqual([[PREFIX + "denom", "0"], [PREFIX + "tone", '"dark"']]);
+  expect(refusedStored.snapshot().writes).toEqual([["localStorage", PREFIX + "tone", '"dark"']]);
 
   const deferredPeer = makeHarness(realFactory, [{ slot: "tone", initial: "default", t: "s", window: false }], [], []);
   deferredPeer.tab.freeze();
@@ -684,7 +696,7 @@ test("unstored slots stay absent until a standing commit leaves rest, handle boo
   // Peer writing the initial value itself while resting stands and leaves rest cleanly.
   const samePeer = makeHarness(realFactory, [{ slot: "tone", initial: "default", t: "s", window: false }], [], []);
   samePeer.tab.peer(PREFIX + "tone", '"default"');
-  expect(samePeer.tab.slots.tone.n.devPersist).toBeUndefined();
+  expect(samePeer.tab.slots.tone.n.devPersist).toEqual({ s: ["localStorage", PREFIX + "tone", '"default"'] });
   samePeer.tab.commit(() => samePeer.tab.write("tone", "dark"));
   samePeer.tab.commit(() => samePeer.tab.write("tone", "default"));
   expect(samePeer.snapshot().local).toEqual([[PREFIX + "tone", '"default"']]);
@@ -1301,16 +1313,22 @@ engineTest.chromium("oversized initializers and values diagnose once per transit
   expect(await storeOf(page)).toEqual({ [prefix + "huge"]: '"short"' });
 }), 60000);
 
-engineTest.chromium("stored invalid bytes and dropped enum members are replaced by the initial value at boot", () => withPage("chromium", async page => {
+engineTest.chromium("stored invalid bytes, non-finite numbers and dropped enum members are replaced by the initial value at boot", () => withPage("chromium", async page => {
   await open(page);
   await page.evaluate(p => {
     localStorage.setItem(p + "tone", "42");
     localStorage.setItem(p + "mode", '"system"');
+    localStorage.setItem(p + "denom", '"NaN"');
   }, prefix);
   await open(page);
   expect(await page.getByTestId("tone").textContent()).toBe("Tone: default");
   expect(await page.getByTestId("mode").textContent()).toBe("Mode: light");
-  expect(await storeOf(page)).toEqual({ [prefix + "tone"]: '"default"', [prefix + "mode"]: '"light"' });
+  expect(await storeOf(page)).toEqual({ [prefix + "tone"]: '"default"', [prefix + "mode"]: '"light"', [prefix + "denom"]: "1" });
+  for (const bad of ['"Infinity"', '"-Infinity"']) {
+    await page.evaluate(([p, v]) => localStorage.setItem(p + "denom", v), [prefix, bad]);
+    await open(page);
+    expect((await storeOf(page))[prefix + "denom"]).toBe("1");
+  }
 }), 60000);
 
 engineTest.chromium("dev reload retries pending storage changes and leaves untouched slots absent", async () => {
@@ -1434,4 +1452,21 @@ test("a plan without persisted slots drops the persist commit hook from its bund
   expect(withoutPersist).not.toContain("PersistCommit");
   expect(withoutPersist).not.toContain("writesList");
   expect(withPersist).toMatch(/PersistCommit\s*\(/);
+});
+
+// A keystroke into a draft beside a long persisted history (#3718): the history is encoded once, not at each commit.
+test("a commit that leaves a persisted list as it was encodes none of it", () => {
+  const messages = Array.from({ length: 300 }, (_, i) => `message ${i}`);
+  const h = persistHarness([{ slot: "messages", initial: messages, t: ["[", "s"] }, { slot: "draft", initial: "", t: "s" }]);
+  const stringify = JSON.stringify;
+  let encoded = 0;
+  JSON.stringify = (...a) => (encoded++, stringify(...a));
+  try {
+    for (const draft of ["a", "ab", "abc"]) h.tab.commit(() => h.tab.write("draft", draft));
+  } finally {
+    JSON.stringify = stringify;
+  }
+  expect(encoded).toBe(3);
+  h.tab.commit(() => h.tab.write("messages", [...messages, "sent"]));
+  expect(h.snapshot().local.find(([key]) => key.endsWith(".messages"))?.[1]).toBe(JSON.stringify([...messages, "sent"]));
 });

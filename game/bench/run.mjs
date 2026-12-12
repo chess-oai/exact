@@ -17,6 +17,7 @@ import { tmpdir, loadavg } from 'node:os';
 import { resolve, join, extname } from 'node:path';
 import { build, dist, browserWorld, macWorld, summarize, holdsRefreshRate, displayReady, stop, track, focus } from './exact.mjs';
 import { chromium } from '../../scripts/agent-launch.mjs';
+import { processCommands } from '../../scripts/processes.mjs';
 import { fileURLToPath } from 'node:url';
 
 const here = resolve(fileURLToPath(new URL('.', import.meta.url)));
@@ -91,8 +92,7 @@ async function browse(root, page, map = r => r, exact = false) {
     clearTimeout(timer);await stop(chrome);server.stop(true);
     process.removeListener('SIGINT',interrupted);process.removeListener('SIGTERM',interrupted);
     // The recorded Chrome must have exited before its profile can be discarded.
-    const ps=spawnSync('ps',['-axo','pid=,command='],{encoding:'utf8'});
-    const remaining=ps.stdout.split('\n').filter(l=>l.includes(profile));
+    const remaining = processCommands().filter(({ command }) => command.includes(profile)).map(({ line }) => line);
     if(remaining.length) throw new Error('Chrome profile processes still present: '+remaining.join('\n'));
     rmSync(profile,{recursive:true,force:true});
   }

@@ -1,5 +1,5 @@
 import { expect } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
 import { chromium, suiteBrowser, webNeeds } from '../../scripts/agent-launch.mjs';
@@ -9,6 +9,7 @@ import { EXE } from '../../scripts/paths.mjs';
 import { serveBuildTree } from '../web/serve.mjs';
 import { createServer } from 'node:http';
 import { renderedPages } from './rendered-pages.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const axBrowserOptions = { needs: ['accessibility'], args: ['--force-renderer-accessibility'] };
 const engines = ['chromium', 'firefox', 'webkit'];
@@ -52,12 +53,13 @@ function checkRows(rows, path, phase, wide = false) {
   for (const [id, rowsInList] of rows) {
     const [, owner, itemRole, roleTarget, posTarget] = cases.find(([name]) => name === id);
     const clearedMenu = (id === 'inferred-menu' || id === 'menu-group' || id === 'conditional-menu-group') && phase !== 'initial';
+    const disabledRadio = id === 'presentational-radio' && phase !== 'initial';
     const role = clearedMenu ? null : itemRole;
     const wrapper = owner === 'list' ? 'listitem' : 'presentation';
     const targetFor = target => id === 'transfer' ? (wide ? 'content' : 'scroller')
       : (id === 'replace' || id === 'nested') && phase !== 'initial' ? 'replacement' : target;
     const roleEl = role ? targetFor(roleTarget) : null;
-    const bearer = clearedMenu || !posTarget ? null : targetFor(posTarget);
+    const bearer = clearedMenu || disabledRadio || !posTarget ? null : targetFor(posTarget);
     const keys = rowsInList.map(row => row.key);
     const label = `${path} ${phase} ${id}`;
     expect(keys, label).toContain(phase === 'scrolled' ? count - 2 : 0);
@@ -154,6 +156,19 @@ async function checkChromiumAXTree(browser, url) {
       return !n || n.ignored ? exposed(n?.childIds) : [[n.role?.value, n.name?.value]];
     });
     expect(exposed(owner.childIds)).toEqual(keys.map(key => ['option', `Virtual option ${key}`]));
+    // Focusable presentational rows (`keyed-article`, enabled `presentational-radio`) keep their native roles in Chromium.
+    for (const [listId, wantRole] of [['keyed-article', 'article'], ['presentational-radio', 'radio'], ['presentational-article', null]]) {
+      const { nodeId: lid } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: `[data-testid="${listId}"]` });
+      const { node: lnode } = await cdp.send('DOM.describeNode', { nodeId: lid });
+      const axOwner = nodes.find(n => n.backendDOMNodeId === lnode.backendNodeId);
+      const childRoles = exposed(axOwner.childIds).map(([r]) => r);
+      if (wantRole) {
+        expect(childRoles.length, listId).toBeGreaterThan(0);
+        expect(childRoles.every(r => r === wantRole), `${listId}: ${childRoles}`).toBe(true);
+      } else {
+        expect(childRoles.includes('article'), listId).toBe(false);
+      }
+    }
   });
 }
 

@@ -21,8 +21,16 @@ extension BatchReader {
               margin[0].isFinite, margin[1].isFinite,
               seconds.isFinite, maximum.isFinite,
               built[0] <= built[1], seconds >= 0, maximum >= 0 else { return nil }
+        var visibleRange: [Double]? = nil
+        var visibleRangeMask = 0
+        if let vr = o["visibleRange"]?.numbers {
+            guard vr.count == 2, vr[0].isFinite, vr[1].isFinite, vr[0] <= vr[1],
+                  let vm = o["visibleRangeMask"]?.number, let vMask = Int(exactly: vm), (0...3).contains(vMask) else { return nil }
+            visibleRange = vr
+            visibleRangeMask = vMask
+        }
         return .init(built: built, retire: retire, reveal: reveal, edges: edges, margin: margin, mask: mask,
-                     leadSeconds: seconds, maxLead: maximum)
+                     leadSeconds: seconds, maxLead: maximum, visibleRange: visibleRange, visibleRangeMask: visibleRangeMask)
     }
 
     mutating func collectionSnapshots() throws -> [CollectionSnapshot]? {

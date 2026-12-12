@@ -35,6 +35,10 @@ final class InlineSidesMacTests: XCTestCase {
               column padding-inline-start=8 margin-inline-end=20 testId="box"
                 column height=10 testId="inner"
               button "Go" padding-inline="16 4" testId="button"
+              column position="relative" width=400 height=80 testId="stage"
+                view position="absolute" top=0 inset-inline-start=10 width=40 height=20 testId="abs-start"
+                view position="absolute" top=20 inset-inline="10 30" height=20 testId="abs-stretch"
+                view position="relative" inset-inline-start=12 width=40 height=20 testId="rel-start"
 
         """
         XCTAssertNil(session.boot(plan: try compile(source), size: CGSize(width: 400, height: 400)).error)
@@ -43,6 +47,7 @@ final class InlineSidesMacTests: XCTestCase {
             try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == testId })
         }
         let box = try node("box"), inner = try node("inner"), button = try node("button")
+        let absStart = try node("abs-start"), absStretch = try node("abs-stretch"), relStart = try node("rel-start")
         XCTAssertEqual(box.number("padding_right"), 8)
         XCTAssertEqual(box.number("padding_left"), 0)
         XCTAssertNil(box.style["padding_inline_sides"])
@@ -53,6 +58,14 @@ final class InlineSidesMacTests: XCTestCase {
         // A native button's face takes its start on the right too.
         XCTAssertEqual(button.number("padding_right"), 16)
         XCTAssertEqual(button.number("padding_left"), 4)
+        // Logical inline inset sides place on the right under RTL and omit the marker row.
+        XCTAssertNil(absStart.style["inset_inline_sides"])
+        XCTAssertEqual(absStart.laidOutFrame.minX, 350)
+        XCTAssertEqual(absStart.laidOutFrame.width, 40)
+        XCTAssertEqual(absStretch.laidOutFrame.minX, 30)
+        XCTAssertEqual(absStretch.laidOutFrame.width, 360)
+        XCTAssertEqual(relStart.laidOutFrame.minX, 348)
+        XCTAssertEqual(relStart.laidOutFrame.width, 40)
     }
 }
 #endif

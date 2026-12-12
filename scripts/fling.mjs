@@ -10,7 +10,7 @@
 // What it prints is diagnosis: a simulator's frames are the Mac's, so no frame
 // budget is judged here; `--fail-on late` makes late frames an exit status.
 import { open } from './agent.mjs';
-import { perfDelta } from './agent-inspect.mjs';
+import { perfDelta, readBox } from './agent-inspect.mjs';
 import { resolveApp } from './app.mjs';
 import { driveServer } from './verify.mjs';
 
@@ -135,6 +135,14 @@ async function toScreen(s, op) {
   throw new Error(`fling: --to takes tap, type and wait, not ${verb}`);
 }
 
+/** Locate a scroller's finite box by testId, refusing missing or non-finite rectangles. */
+export function targetBox(layout, target) {
+  const found = (layout?.nodes ?? []).find((n) => n.testId === target);
+  const box = found && readBox(found, found.id ?? target);
+  if (!box) throw new Error(`fling: ${target} has no box on screen`);
+  return box;
+}
+
 export async function main(argv) {
   const args = parseArgs(argv);
   // The app's own server, if it has one (app.json `server`), as a drive starts it.
@@ -147,8 +155,7 @@ export async function main(argv) {
     await sleep(1000); // the screen's own loading, on the wall's time
     // A real touch begins and ends inside the screen, so each fling stays inside
     // the scroller's box: 70% of its height, from near one edge to near the other.
-    const box = (await s.layout()).nodes.find((n) => n.testId === args.target);
-    if (!box) throw new Error(`fling: ${args.target} has no box on screen`);
+    const box = targetBox(await s.layout(), args.target);
     const before = await s.op({ op: 'perf', frames: true, hold: true, track: box.id, late: 0 });
     if (before.virtual) throw new Error('fling: the clock was taken, so frames are virtual; an op in --to took it');
     const workBefore = await s.perf();

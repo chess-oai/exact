@@ -10,7 +10,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.Looper
 import android.os.Parcel
 import android.os.SystemClock
@@ -44,14 +43,36 @@ internal object Widgets {
     /** The content margin a side, in dp, which the entry is laid out inside (D3). */
     const val INSET = 16f
 
-    private val thread = HandlerThread("exact-widgets").apply { start() }
-    private val worker = Handler(thread.looper)
+    /** Worker-thread stack size (8 MiB), matching `:canvas` (`OWNER_STACK_BYTES`) and `exact_runner::OWNER_STACK_BYTES`. */
+    internal const val WORKER_STACK_BYTES = 8L shl 20
+
+    /** [Thread] with an explicit stack size running its own [Looper] in place of `HandlerThread` (~1 MiB on Android). */
+    private class WorkerThread(name: String, stackSize: Long) : Thread(null, null, name, stackSize) {
+        @Volatile private var prepared: Looper? = null
+        private val ready = java.util.concurrent.CountDownLatch(1)
+        override fun run() {
+            try {
+                Looper.prepare()
+                prepared = checkNotNull(Looper.myLooper()) { "$name thread prepared no looper" }
+            } finally { ready.countDown() }
+            Looper.loop()
+        }
+        val looper: Looper get() {
+            var interrupted = false
+            while (true) try { ready.await(); break } catch (_: InterruptedException) { interrupted = true }
+            if (interrupted) currentThread().interrupt()
+            return checkNotNull(prepared) { "$name thread died before preparing its looper" }
+        }
+    }
+
+    private val thread = WorkerThread("exact-widgets", WORKER_STACK_BYTES).apply { start() }
+    internal val worker = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
     private var warm = false
 
     /** Refresh [kind] (when [refresh]) and render [ids] of it (every placement when null), then finish [pending]. On the
-     * app's own request ([fromApp]), the kept timeline goes first, even past the deadline: it may hold an account the
-     * store no longer has, and a failed refresh would otherwise render it (D5). */
+     * app's own request ([fromApp]), a kept timeline from a different store revision goes first, even past the
+     * deadline: it may hold an account the store no longer has, and a failed refresh would otherwise render it (D5, #3539). */
     fun request(context: Context, kind: String, refresh: Boolean, ids: IntArray?, pending: BroadcastReceiver.PendingResult?, fromApp: Boolean = false) {
         val app = context.applicationContext
         val done = AtomicBoolean(false)
@@ -60,7 +81,11 @@ internal object Widgets {
         val received = SystemClock.elapsedRealtime()
         worker.post {
             try {
-                if (fromApp) Store(app, kind).drop()
+                if (fromApp) {
+                    val store = Store(app, kind)
+                    val current = Store.storeRevision(app)
+                    if (current == null || store.revision() != current) store.drop()
+                }
                 if (SystemClock.elapsedRealtime() - received < DEADLINE) run(app, kind, refresh, ids)
             } catch (e: Throwable) {
                 Log.e(TAG, "widget $kind", e)
@@ -74,17 +99,27 @@ internal object Widgets {
     private fun run(context: Context, kind: String, refresh: Boolean, ids: IntArray?) {
         val store = Store(context, kind)
         val now = System.currentTimeMillis().toDouble()
-        var timeline = store.timeline()
+        val revision = Store.storeRevision(context)
+        var timeline = store.timeline(revision)
         if (refresh || timeline == null || store.due() <= now) {
             val budget = if (warm) WARM else COLD
             warm = true
             val answer = answer(context, kind, now, budget)
             timeline = try {
-                Timeline.admit(answer).also { store.keep(it, it.refreshDue(now)) }
+                val admitted = Timeline.admit(answer)
+                val after = Store.storeRevision(context)
+                if (revision != null && after == revision) {
+                    store.keep(admitted, admitted.refreshDue(now), after)
+                    admitted
+                } else {
+                    store.drop()
+                    null
+                }
             } catch (e: IllegalArgumentException) {
                 Log.w(TAG, "widget $kind: refresh: ${e.message}")
                 store.retry(now + Timeline.RETRY)
-                timeline
+                val after = Store.storeRevision(context)
+                if (revision != null && after == revision) timeline else null
             }
         }
         val manager = AppWidgetManager.getInstance(context)
@@ -213,11 +248,24 @@ internal class Store(private val context: Context, private val kind: String) {
 
     private fun read(): JSONObject? = runCatching { JSONObject(file.readText()) }.getOrNull()?.takeIf { it.optString("cohort") == cohort(context) }
 
-    fun timeline(): Timeline? = read()?.optJSONArray("timeline")?.let { runCatching { Timeline.admit(it.toString()) }.getOrNull() }
+    fun revision(): Long? = read()?.takeIf { it.has("revision") }?.optLong("revision", -1L)?.takeIf { it >= 0L }
+
+    fun timeline(expectedRevision: Long? = storeRevision(context)): Timeline? {
+        if (expectedRevision == null) return null
+        val saved = read() ?: return null
+        if (!saved.has("revision") || saved.optLong("revision", -1L) != expectedRevision) return null
+        return saved.optJSONArray("timeline")?.let { runCatching { Timeline.admit(it.toString()) }.getOrNull() }
+    }
 
     fun due(): Double = read()?.optDouble("due", 0.0) ?: 0.0
 
-    fun keep(timeline: Timeline, due: Double) = write(JSONObject().put("cohort", cohort(context)).put("timeline", org.json.JSONArray(timeline.json())).put("due", due))
+    fun keep(timeline: Timeline, due: Double, revision: Long? = storeRevision(context)) {
+        if (revision == null) {
+            drop()
+            return
+        }
+        write(JSONObject().put("cohort", cohort(context)).put("revision", revision).put("timeline", org.json.JSONArray(timeline.json())).put("due", due))
+    }
 
     fun retry(due: Double) = write((read() ?: JSONObject().put("cohort", cohort(context))).put("due", due))
 
@@ -231,7 +279,17 @@ internal class Store(private val context: Context, private val kind: String) {
     }
 
     companion object {
+        private const val STORE_GENERATION = "widget-store-generation"
+
         private fun root(context: Context) = File(context.noBackupFilesDir, "exact-widgets").apply { mkdirs() }
+
+        /** The app store's monotonic revision (`filesDir/data/widget-store-generation`), matching Apple's
+         * `WidgetTimelineCache`: 0 before any store write, or null if corrupt/unreadable so nothing stale is reused. */
+        internal fun storeRevision(context: Context): Long? {
+            val counter = File(context.filesDir, "data/$STORE_GENERATION")
+            if (!counter.exists()) return 0L
+            return runCatching { counter.readText().trim().toLong() }.getOrNull()?.takeIf { it >= 0L }
+        }
 
         private fun cohort(context: Context): String {
             val info = context.packageManager.getPackageInfo(context.packageName, 0)

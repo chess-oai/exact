@@ -72,6 +72,7 @@ fn row_projections_match_the_machine_values_traps_and_reused_storage() {
             failed_mutations: &[],
             store_dependent_derives: &[],
             store_dependent_resources: (&[]).into(),
+            child_derives: None,
         };
         for op in [Opcode::LoadItem, Opcode::LoadBound] {
             for depth in [0u16, 1, 2, u16::MAX] {
@@ -248,6 +249,7 @@ fn projected_string_defaults_match_both_branches_and_all_refusals() {
                 failed_mutations: &[],
                 store_dependent_derives: &[],
                 store_dependent_resources: (&[]).into(),
+                child_derives: None,
             };
             for op in [Opcode::LoadItem, Opcode::LoadBound] {
                 for depth in [0, 1, 2] {
@@ -478,6 +480,7 @@ fn prepared_conditionals_preserve_branch_laziness_argument_order_and_traps() {
                     failed_mutations: &[],
                     store_dependent_derives: &[],
                     store_dependent_resources: (&[]).into(),
+                    child_derives: None,
                 };
                 for op in [Opcode::LoadItem, Opcode::LoadBound] {
                     for other_op in [Opcode::LoadItem, Opcode::LoadBound] {

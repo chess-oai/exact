@@ -4,11 +4,12 @@
 // runtime refusal, route-inactive vs authored-inert dismissal, and browser
 // support warning. Build exact-web-js before running on a cold checkout.
 import { expect } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { engineTests } from '../../../scripts/coverage.mjs';
+mkdirSync(join(import.meta.dir, '../../../target'), { recursive: true });
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const engine = await engineTests(['chromium']);

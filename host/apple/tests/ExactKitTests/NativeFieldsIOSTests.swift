@@ -3,8 +3,10 @@
 import UIKit
 import CExact
 import CoreText
+import ExactCore
 import XCTest
 @testable import ExactKit
+@testable import ExactMarkdown
 
 final class NativeFieldsIOSTests: XCTestCase {
     // scripts/fixtures/fieldless.contract: no data or module, so preparation must still supply a
@@ -629,6 +631,542 @@ final class NativeFieldsIOSTests: XCTestCase {
         area.applyProps(set: [:], clear: ["writingSuggestions"])
         XCTAssertEqual(tv.inlinePredictionType, .default)
         if #available(iOS 18.0, *) { XCTAssertEqual(tv.writingToolsBehavior, .default) }
+    }
+
+    /// An authored `:focus-visible` `outline-offset` rings an `appearance: none` input while its
+    /// editor holds the focus, as an authored solid outline does: the view itself is not focused.
+    func testAnAuthoredOutlineOffsetRingsAnInputWhoseEditorHasTheFocus() throws {
+        let session = ExactApp.shared.makeSession(label: "field-offset-ring")
+        defer { session.destroy() }
+        let p = session.presenter
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "input", "style": ["appearance": "none", "outline_offset": 4.0]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 200, "h": 40],
+        ]))
+        let node = try XCTUnwrap(p.views[1])
+        XCTAssertFalse(node.isNativeTextControl)
+        node.updateFocusRing()
+        XCTAssertNil(node.focusRing)
+        node.pressPaint.focusShown = true
+        node.updateFocusRing()
+        XCTAssertNotNil(node.focusRing, "the editor's focus shows the authored ring")
+    }
+
+    /// An input's own line (`FieldLinesView`) is drawn again when what it lines changes at the same
+    /// bounds: its value, its type, and its editing beginning and ending.
+    func testAnInputsDrawnLineIsRedrawnWhenWhatItLinesChanges() throws {
+        let session = ExactApp.shared.makeSession(label: "field-lines-redraw")
+        defer { session.destroy() }
+        let p = session.presenter
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "input", "props": ["value": "Docs"],
+             "style": ["text_decoration_line": "underline", "text_decoration_style": "wavy"]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 200, "h": 40],
+        ]))
+        let node = try XCTUnwrap(p.views[1]), field = try XCTUnwrap(node.field as? TextField)
+        node.layoutIfNeeded(); field.layoutIfNeeded()
+        let lines = try XCTUnwrap(field.subviews.lazy.compactMap { $0 as? FieldLinesView }.first)
+        XCTAssertFalse(lines.bounds.isEmpty)
+        func redrawn(_ change: () -> Void) -> Bool {
+            lines.layer.displayIfNeeded()
+            XCTAssertFalse(lines.layer.needsDisplay(), "drawn before the change")
+            change()
+            return lines.layer.needsDisplay()
+        }
+        XCTAssertTrue(redrawn { p.apply(wireBatch([["op": "props", "id": 1, "set": ["value": "Documentation"], "clear": []]])) }, "value")
+        XCTAssertTrue(redrawn { p.apply(wireBatch([["op": "props", "id": 1, "set": ["type": "password"], "clear": []]])) }, "type")
+        let delegate = try XCTUnwrap(field.delegate)
+        XCTAssertTrue(redrawn { delegate.textFieldDidBeginEditing?(field) }, "editing")
+        XCTAssertTrue(redrawn { delegate.textFieldDidEndEditing?(field) }, "done editing")
+    }
+
+    /// `FieldLinesView` clips horizontally to the text rect (keeping search icons and steppers clear)
+    /// while letting thick/wavy underlines extend vertically into the field's vertical padding.
+    func testAnInputsThickWavyUnderlineReachesIntoVerticalPadding() throws {
+        let session = ExactApp.shared.makeSession(label: "field-lines-vertical-clip")
+        defer { session.destroy() }
+        let p = session.presenter
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "input", "props": ["value": "Documentation overflowing past the text rect"],
+             "style": ["font_size": 17.0, "text_decoration_line": "underline", "text_decoration_style": "wavy",
+                       "text_decoration_thickness": 4.0, "text_decoration_color": [255.0, 0, 0, 255]]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 200, "h": 44],
+        ]))
+        let node = try XCTUnwrap(p.views[1]), field = try XCTUnwrap(node.field as? TextField)
+        node.applyKernelContentBox(CGRect(x: 12, y: 12, width: 176, height: 20), padding: [12, 12, 12, 12])
+        node.layoutIfNeeded(); field.layoutIfNeeded()
+        let lines = try XCTUnwrap(field.subviews.lazy.compactMap { $0 as? FieldLinesView }.first)
+        let box = field.textRect(forBounds: field.bounds)
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1
+        let image = UIGraphicsImageRenderer(bounds: lines.bounds, format: format).image { _ in lines.draw(lines.bounds) }
+        let cg = try XCTUnwrap(image.cgImage)
+        let (width, height) = (cg.width, cg.height)
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let ctx = try XCTUnwrap(CGContext(data: &bytes, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var belowTextRect = 0, outsideHorizontal = 0
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                if bytes[i] > 200 && bytes[i + 1] < 40 && bytes[i + 2] < 40 && bytes[i + 3] > 128 {
+                    if CGFloat(y) >= box.maxY { belowTextRect += 1 }
+                    if CGFloat(x) < box.minX || CGFloat(x) >= box.maxX { outsideHorizontal += 1 }
+                }
+            }
+        }
+        XCTAssertGreaterThan(belowTextRect, 0, "wavy 4px underline must paint into vertical padding below textRect (\(box.maxY))")
+        XCTAssertEqual(outsideHorizontal, 0, "horizontal clip keeps icons and steppers clear")
+    }
+
+    /// A pressable with `backgroundMaterial` (`glass`, `glass-clear`, or blur), `overflow="hidden"`,
+    /// and `:focus-visible outline` keeps children hosted in `materialView.contentView` (no empty
+    /// `clipBox`), puts the overflow clip, corner radius and shaped mask on `contentView`, and keeps
+    /// `node.clipsToBounds == false` so the outward `focusRing` on `node.layer` stays unclipped.
+    func testAMaterialPressableWithOverflowHiddenKeepsAuthoredFocusOutlineUnclipped() throws {
+        let session = ExactApp.shared.makeSession(label: "material-focus-clip-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        for (idx, materialKind) in ["glass", "glass-clear", "ultra-thin"].enumerated() {
+            let rootId = UInt32(idx * 10 + 1)
+            let nodeId = UInt32(idx * 10 + 2)
+            let childId = UInt32(idx * 10 + 3)
+            let focusedOutline: [String: Any] = [
+                "overflow_x": "hidden", "overflow_y": "hidden", "border_radius": 10.0,
+                "outline_style": "solid", "outline_width": 2.0, "outline_offset": 4.0,
+                "outline_color": [255.0, 0, 0, 255],
+                "looks": ["focus_visible": [
+                    "outline_style": "solid", "outline_width": 2.0, "outline_offset": 4.0,
+                    "outline_color": [255.0, 0, 0, 255],
+                ]],
+            ]
+            p.apply(wireBatch([
+                ["op": "create", "id": rootId, "kind": "view"],
+                ["op": "create", "id": nodeId, "kind": "view",
+                 "props": ["backgroundMaterial": materialKind], "handlers": ["press"],
+                 "style": focusedOutline],
+                ["op": "create", "id": childId, "kind": "view",
+                 "props": ["testId": "child-\(idx)"],
+                 "style": ["background_color": [0.0, 0, 255, 255]]],
+                ["op": "children", "id": nodeId, "ids": [childId]],
+                ["op": "children", "id": rootId, "ids": [nodeId]],
+                ["op": "roots", "ids": [rootId]],
+                ["op": "frame", "id": rootId, "x": 0, "y": 0, "w": 240, "h": 120],
+                ["op": "frame", "id": nodeId, "x": 20, "y": 20, "w": 120, "h": 40],
+                ["op": "frame", "id": childId, "x": -10, "y": -10, "w": 140, "h": 60],
+            ]))
+            let node = try XCTUnwrap(p.views[nodeId])
+            let child = try XCTUnwrap(p.views[childId])
+            let material = try XCTUnwrap(node.materialView)
+            node.layoutIfNeeded()
+            node.layer.displayIfNeeded()
+            XCTAssertTrue(child.isDescendant(of: material.contentView), "\(materialKind): keeps native material hosting")
+            XCTAssertNil(node.clipBox, "\(materialKind): must not create an empty ClipBox")
+            XCTAssertTrue(node.materialClipsContent, "\(materialKind): materialContent carries overflow clip")
+            XCTAssertFalse(node.clipsToBounds, "\(materialKind): node layer stays unclipped for focusRing")
+            XCTAssertTrue(material.contentView.clipsToBounds, "\(materialKind): contentView clips children")
+            XCTAssertEqual(material.contentView.layer.cornerRadius, 10, accuracy: 0.001, "\(materialKind): contentView radius")
+            node.focusVisible = true
+            node.updateFocusRing()
+            let ring = try XCTUnwrap(node.focusRing, "\(materialKind): focusRing installed on node.layer")
+            XCTAssertTrue(ring.superlayer === node.layer)
+            let ringBox = try XCTUnwrap(ring.path?.boundingBoxOfPath)
+            XCTAssertLessThan(ringBox.minX, 0, "\(materialKind): ring extends past left edge")
+            XCTAssertGreaterThan(ringBox.maxX, node.bounds.maxX, "\(materialKind): ring extends past right edge")
+
+            // A shaped corner mask lands on `material.contentView.layer.mask`, never on `node.layer.mask`.
+            var beveled = focusedOutline
+            beveled["corner_shape"] = [0.0, 0.0, 0.0, 0.0]
+            p.apply(wireBatch([["op": "style", "id": nodeId, "style": beveled]]))
+            node.layoutIfNeeded()
+            node.layer.displayIfNeeded()
+            XCTAssertNotNil(material.contentView.layer.mask, "\(materialKind): shaped clip mask on contentView")
+            XCTAssertNil(node.layer.mask, "\(materialKind): node layer stays unmasked so focusRing shows")
+
+            // Removing the focus outline returns the clip to the node itself and clears contentView's clip.
+            p.apply(wireBatch([["op": "style", "id": nodeId, "style": ["overflow_x": "hidden", "overflow_y": "hidden", "border_radius": 10.0]]]))
+            node.layoutIfNeeded()
+            node.layer.displayIfNeeded()
+            XCTAssertFalse(node.materialClipsContent, "\(materialKind): restores self clip")
+            XCTAssertTrue(node.clipsToBounds, "\(materialKind): node clips itself again")
+            XCTAssertFalse(material.contentView.clipsToBounds, "\(materialKind): contentView clip cleared")
+            XCTAssertEqual(material.contentView.layer.cornerRadius, 0, accuracy: 0.001)
+            XCTAssertNil(material.contentView.layer.mask)
+        }
+    }
+
+    /// A Markdown `textarea` (`markup="markdown"`) draws field `:hover` decorations (both wavy/thick
+    /// and plain solid underlines) over its laid-out text without overwriting Markdown storage attributes.
+    func testAMarkdownEditorDrawsHoverFieldDecorationsWhilePreservingFormatting() throws {
+        ExactMarkdown.install()
+        let session = ExactApp.shared.makeSession(label: "markdown-field-lines-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        let hoverWavy: [String: Any] = [
+            "text_decoration_line": "underline", "text_decoration_style": "wavy",
+            "text_decoration_thickness": 3.0, "text_decoration_color": [255.0, 0, 0, 255],
+        ]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "textarea",
+             "props": ["value": "**Docs**", "markup": "markdown"],
+             "style": ["font_size": 20.0, "looks": ["hover": hoverWavy]]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 320, "h": 160],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 280, "h": 100],
+        ]))
+        let node = try XCTUnwrap(p.views[2]), field = try XCTUnwrap(node.textArea as? TextArea)
+        XCTAssertNotNil(field.markup, "Markdown editor installed")
+        node.layoutIfNeeded(); field.layoutIfNeeded()
+        func redPixels() throws -> Int {
+            let format = UIGraphicsImageRendererFormat(); format.scale = 1
+            let image = UIGraphicsImageRenderer(bounds: field.bounds, format: format).image { _ in field.draw(field.bounds) }
+            let cg = try XCTUnwrap(image.cgImage)
+            let (w, h) = (cg.width, cg.height)
+            var bytes = [UInt8](repeating: 0, count: w * h * 4)
+            let ctx = try XCTUnwrap(CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8,
+                                              bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            var count = 0
+            for i in stride(from: 0, to: bytes.count, by: 4) {
+                if bytes[i] > 200 && bytes[i + 1] < 40 && bytes[i + 2] < 40 && bytes[i + 3] > 128 { count += 1 }
+            }
+            return count
+        }
+        XCTAssertEqual(try redPixels(), 0, "no decoration before hover")
+        node.lookState(hovered: true)
+        XCTAssertTrue(node.drawsFieldLines)
+        XCTAssertGreaterThan(try redPixels(), 0, "wavy hover underline draws over Markdown editor text")
+        let boldFont = try XCTUnwrap(field.textStorage.attribute(.font, at: 2, effectiveRange: nil) as? UIFont)
+        XCTAssertTrue(boldFont.fontDescriptor.symbolicTraits.contains(.traitBold), "Markdown bold attribute preserved")
+        XCTAssertNil(field.textStorage.attribute(.underlineStyle, at: 2, effectiveRange: nil), "storage not overwritten")
+        // Plain solid auto-thickness underline also draws over the Markdown editor without clobbering storage.
+        let hoverSolid: [String: Any] = [
+            "text_decoration_line": "underline", "text_decoration_style": "solid",
+            "text_decoration_thickness": "auto", "text_decoration_color": [255.0, 0, 0, 255],
+        ]
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["font_size": 20.0, "looks": ["hover": hoverSolid]]]]))
+        XCTAssertTrue(node.drawsFieldLines)
+        XCTAssertGreaterThan(try redPixels(), 0, "solid hover underline draws over Markdown editor text")
+        XCTAssertNil(field.textStorage.attribute(.underlineStyle, at: 2, effectiveRange: nil))
+        node.lookState(hovered: false)
+        XCTAssertFalse(node.drawsFieldLines)
+        XCTAssertEqual(try redPixels(), 0, "leaving hover clears drawn line")
+    }
+
+    /// Plain `textarea` reconciles native `text-decoration` attributes in `textViewDidChange(_:)`
+    /// so undo/redo or paste never leaves missing or stale underline attributes in `textStorage`.
+    func testPlainTextAreaReconcilesDecorationOnTextViewDidChange() throws {
+        let session = ExactApp.shared.makeSession(label: "textarea-deco-sync-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        let hoverUnderline: [String: Any] = ["text_decoration_line": "underline", "text_decoration_style": "solid"]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "textarea", "props": ["value": "Docs"],
+             "style": ["font_size": 16.0, "looks": ["hover": hoverUnderline]]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 320, "h": 160],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 280, "h": 100],
+        ]))
+        let node = try XCTUnwrap(p.views[2]), field = try XCTUnwrap(node.textArea as? TextArea)
+        let full = NSRange(location: 0, length: field.textStorage.length)
+        node.lookState(hovered: true)
+        XCTAssertEqual(field.textStorage.attribute(.underlineStyle, at: 0, effectiveRange: nil) as? Int, NSUnderlineStyle.single.rawValue)
+        field.textStorage.removeAttribute(.underlineStyle, range: full)
+        node.textViewDidChange(field)
+        XCTAssertEqual(field.textStorage.attribute(.underlineStyle, at: 0, effectiveRange: nil) as? Int, NSUnderlineStyle.single.rawValue,
+                       "textViewDidChange() must restore active hover underline if undo/paste drops it")
+        node.lookState(hovered: false)
+        field.textStorage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: full)
+        node.textViewDidChange(field)
+        XCTAssertNil(field.textStorage.attribute(.underlineStyle, at: 0, effectiveRange: nil),
+                     "textViewDidChange() must strip stale underline restored by undo after leaving hover")
+    }
+
+    /// A read-only `textarea` (`editable="false"`) omits UIKit's `textViewDidBeginEditing` /
+    /// `textViewDidEndEditing` callbacks; becoming and resigning first responder must still
+    /// activate and clear its `:focus-visible` authored focus ring.
+    func testReadOnlyTextAreaDrawsAndClearsAuthoredFocusRingOnFocusAndBlur() throws {
+        let session = ExactApp.shared.makeSession(label: "readonly-textarea-ring-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        let style: [String: Any] = [
+            "looks": ["focus_visible": [
+                "outline_style": "solid", "outline_width": 4.0,
+                "outline_color": [255.0, 0.0, 0.0, 255.0],
+            ]],
+        ]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "textarea", "props": ["value": "Read only", "editable": "false"], "style": style],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 160.0],
+            ["op": "frame", "id": 2, "x": 20.0, "y": 20.0, "w": 240.0, "h": 80.0],
+        ]))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 160))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; p.viewport.removeFromSuperview() }
+        let node = try XCTUnwrap(p.views[2]), area = try XCTUnwrap(node.textArea)
+        XCTAssertFalse(area.isEditable)
+        XCTAssertNil(node.focusRing)
+
+        XCTAssertTrue(area.becomeFirstResponder())
+        XCTAssertTrue(node.pressPaint.focusShown, "read-only textarea activates :focus-visible look on focus")
+        let ring = try XCTUnwrap(node.focusRing, "read-only textarea draws authored focus ring")
+        XCTAssertEqual(ring.lineWidth, 4.0, accuracy: 0.01)
+
+        XCTAssertTrue(area.resignFirstResponder())
+        XCTAssertFalse(node.pressPaint.focusShown, "read-only textarea clears :focus-visible look on blur")
+        XCTAssertNil(node.focusRing, "read-only textarea removes authored focus ring on blur")
+    }
+
+    /// Hovering an ancestor with `:hover text-decoration="underline red 3px"` carries the underline
+    /// into an in-flow `input`, preserves a stroke the field adds, and stops at an out-of-flow `input`.
+    func testParentHoverUnderlineReachesInFlowFieldAndPreservesOwnStroke() throws {
+        let session = ExactApp.shared.makeSession(label: "field-ancestor-deco-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        let parentHover: [String: Any] = [
+            "text_decoration_line": "underline", "text_decoration_style": "solid",
+            "text_decoration_thickness": 3.0, "text_decoration_color": [255.0, 0.0, 0.0, 255.0],
+        ]
+        let childHover: [String: Any] = [
+            "text_decoration_line": "line-through", "text_decoration_style": "solid",
+            "text_decoration_color": [0.0, 0.0, 255.0, 255.0],
+        ]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["looks": ["hover": parentHover]]],
+            ["op": "create", "id": 2, "kind": "input", "props": ["value": "Docs"],
+             "style": ["appearance": "none", "font_size": 20.0, "looks": ["hover": childHover]]],
+            ["op": "create", "id": 3, "kind": "input", "props": ["value": "Float"],
+             "style": ["appearance": "none", "position_type": "absolute", "font_size": 20.0]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 140.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 10.0, "w": 240.0, "h": 40.0],
+            ["op": "frame", "id": 3, "x": 10.0, "y": 70.0, "w": 240.0, "h": 40.0],
+        ]))
+        let parent = try XCTUnwrap(p.views[1])
+        let inflow = try XCTUnwrap(p.views[2]), inflowField = try XCTUnwrap(inflow.field)
+        let floating = try XCTUnwrap(p.views[3])
+
+        parent.lookState(hovered: true)
+        XCTAssertNotNil(inflow.fieldDrawnLines(currentColor: inflow.fieldInk)?.underline)
+        XCTAssertNotNil(inflowField.subviews.first { $0 is FieldLinesView })
+        XCTAssertFalse(floating.drawsFieldLines)
+
+        inflow.lookState(hovered: true)
+        XCTAssertNotNil(inflow.fieldDrawnLines(currentColor: inflow.fieldInk)?.underline)
+        XCTAssertEqual(inflowField.defaultTextAttributes[.strikethroughStyle] as? Int, NSUnderlineStyle.single.rawValue)
+
+        inflow.lookState(hovered: false)
+        parent.lookState(hovered: false)
+        XCTAssertFalse(inflow.drawsFieldLines)
+        XCTAssertNil(inflowField.subviews.first { $0 is FieldLinesView })
+    }
+
+    /// A wrapper moved out of a parent whose underline reached its input takes the line off the input.
+    func testAWrapperLeavingADecoratedParentTakesItsInputsLineOff() throws {
+        let session = ExactApp.shared.makeSession(label: "field-deco-move-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "style": ["text_decoration_line": "underline"]],
+            ["op": "create", "id": 3, "kind": "view"],
+            ["op": "create", "id": 4, "kind": "view"],
+            ["op": "create", "id": 5, "kind": "input", "props": ["value": "Docs"], "style": ["appearance": "none"]],
+            ["op": "children", "id": 4, "ids": [5]], ["op": "children", "id": 2, "ids": [4]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 140.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 300.0, "h": 60.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 70.0, "w": 300.0, "h": 60.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 0.0, "w": 300.0, "h": 60.0],
+            ["op": "frame", "id": 5, "x": 10.0, "y": 10.0, "w": 240.0, "h": 40.0],
+        ]))
+        let field = try XCTUnwrap(p.views[5]?.field)
+        XCTAssertEqual(field.defaultTextAttributes[.underlineStyle] as? Int, NSUnderlineStyle.single.rawValue)
+        p.apply(wireBatch([["op": "children", "id": 2, "ids": []], ["op": "children", "id": 3, "ids": [4]]]))
+        XCTAssertEqual(field.defaultTextAttributes[.underlineStyle] as? Int ?? 0, 0)
+    }
+
+    /// An input's `text-underline-offset` moves its underline. `NSUnderlineStyle` has no offset, so
+    /// the field draws the line, its top the offset below the baseline (CSS Text Decoration 4 §2.5).
+    func testAnInputsUnderlineOffsetIsDrawnByTheField() throws {
+        let session = ExactApp.shared.makeSession(label: "field-deco-offset-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "input", "props": ["value": "Docs"],
+             "style": ["appearance": "none", "font_size": 20.0, "text_decoration_line": "underline", "text_underline_offset": 8.0]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 60.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 10.0, "w": 240.0, "h": 40.0],
+        ]))
+        let node = try XCTUnwrap(p.views[2]), field = try XCTUnwrap(node.field)
+        XCTAssertEqual(field.defaultTextAttributes[.underlineStyle] as? Int ?? 0, 0)
+        XCTAssertNotNil(field.subviews.first { $0 is FieldLinesView })
+        let lines = try XCTUnwrap(node.fieldDrawnLines(currentColor: node.fieldInk))
+        XCTAssertEqual(lines.underlineOffset, .fixed(px: 8, pct: 0))
+        let reach = try XCTUnwrap(lines.verticalReach(font: try XCTUnwrap(field.font)))
+        XCTAssertEqual(reach.minY, 8, accuracy: 0.001)
+    }
+
+    /// The field's own `currentcolor` line is its ink, unresolved, so a dynamic colour follows the
+    /// traits it is drawn in; an ancestor's line with no colour above it is `CanvasText`, not the
+    /// field's ink.
+    func testAFieldsOwnCurrentColorLineStaysDynamicAndAnAncestorsIsCanvasText() throws {
+        let session = ExactApp.shared.makeSession(label: "field-deco-color-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        p.apply(wireBatch([
+            // Light whatever the simulator's appearance, so the root's `CanvasText` is black.
+            ["op": "create", "id": 1, "kind": "view", "style": ["color_scheme": "light", "text_decoration_line": "line-through"]],
+            ["op": "create", "id": 2, "kind": "input", "props": ["value": "Docs"],
+             "style": ["appearance": "none", "text_decoration_line": "underline"]],
+            ["op": "create", "id": 3, "kind": "input", "props": ["value": "Docs"],
+             "style": ["appearance": "none", "text_color": [255.0, 0.0, 0.0, 255.0]]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 140.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 10.0, "w": 240.0, "h": 40.0],
+            ["op": "frame", "id": 3, "x": 10.0, "y": 70.0, "w": 240.0, "h": 40.0],
+        ]))
+        let own = try XCTUnwrap(p.views[2]?.field), red = try XCTUnwrap(p.views[3]?.field)
+        XCTAssertEqual(own.defaultTextAttributes[.underlineColor] as? UIColor, SystemColor.canvasText,
+                       "the field's own ink, the dynamic colour itself")
+        let struck = try XCTUnwrap(red.defaultTextAttributes[.strikethroughColor] as? UIColor)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        struck.resolvedColor(with: UITraitCollection(userInterfaceStyle: .light)).getRed(&r, green: &g, blue: &b, alpha: &a)
+        XCTAssertLessThan(r, 0.5, "the root's CanvasText, not the field's red")
+    }
+
+    /// A field keeps its ancestors' line colours resolved: they resolve again when the decorating
+    /// box's scheme changes, though the field keeps its own, and when the accent above it changes.
+    func testAnAncestorsLineTakesItsColourAgainWhenItsSchemeOrAccentChanges() throws {
+        let session = ExactApp.shared.makeSession(label: "field-deco-recolor-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 140))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.isHidden = false
+        defer { window.isHidden = true; p.viewport.removeFromSuperview() }
+        let tint: [String: Any] = ["sys": "@tint", "c": [[0, 122, 255, 255], [10, 132, 255, 255]]]
+        let red: [Any] = [255.0, 0.0, 0.0, 255.0], blue: [Any] = [0.0, 0.0, 255.0, 255.0]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "style": ["color_scheme": "light", "text_decoration_line": "underline"]],
+            ["op": "create", "id": 3, "kind": "view", "style": ["color_scheme": "light"]],
+            ["op": "create", "id": 4, "kind": "input", "props": ["value": "Docs"], "style": ["appearance": "none", "text_color": red]],
+            ["op": "create", "id": 5, "kind": "view", "style": ["accent_color": red]],
+            ["op": "create", "id": 6, "kind": "view", "style": ["text_decoration_line": "underline", "text_decoration_color": tint]],
+            ["op": "create", "id": 7, "kind": "input", "props": ["value": "Docs"], "style": ["appearance": "none"]],
+            ["op": "children", "id": 3, "ids": [4]], ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 6, "ids": [7]], ["op": "children", "id": 5, "ids": [6]],
+            ["op": "children", "id": 1, "ids": [2, 5]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 140.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 300.0, "h": 60.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 300.0, "h": 60.0],
+            ["op": "frame", "id": 4, "x": 10.0, "y": 10.0, "w": 240.0, "h": 40.0],
+            ["op": "frame", "id": 5, "x": 0.0, "y": 70.0, "w": 300.0, "h": 60.0],
+            ["op": "frame", "id": 6, "x": 0.0, "y": 0.0, "w": 300.0, "h": 60.0],
+            ["op": "frame", "id": 7, "x": 10.0, "y": 10.0, "w": 240.0, "h": 40.0],
+        ]))
+        let pinned = try XCTUnwrap(p.views[4]?.field), accented = try XCTUnwrap(p.views[7]?.field)
+        /// Whether `field`'s underline is `rgb`, each channel 0 to 1, resolved in the field's own traits.
+        func underlined(_ field: UITextField, _ rgb: [CGFloat]) -> Bool {
+            guard let color = field.defaultTextAttributes[.underlineColor] as? UIColor else { return false }
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            guard color.resolvedColor(with: field.traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a) else { return false }
+            return zip([r, g, b], rgb).allSatisfy { abs($0 - $1) < 0.02 }
+        }
+        XCTAssertTrue(underlined(pinned, [0, 0, 0]), "a light box's CanvasText")
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["color_scheme": "dark", "text_decoration_line": "underline"]]]))
+        XCTAssertEqual(pinned.traitCollection.userInterfaceStyle, .light, "the field keeps its light scheme")
+        waitFor("the line in the dark box's CanvasText") { underlined(pinned, [1, 1, 1]) }
+
+        XCTAssertTrue(underlined(accented, [1, 0, 0]), "the accent above the box")
+        p.apply(wireBatch([["op": "style", "id": 5, "style": ["accent_color": blue]]]))
+        waitFor("the line in the new accent") { underlined(accented, [0, 0, 1]) }
+    }
+
+    /// A focus ring keeps a resolved colour, so one in the tint (an offset platform ring, an
+    /// `AccentColor` outline) takes a new accent above it (`tintColorDidChange`).
+    func testAFocusRingInTheTintTakesANewAccent() throws {
+        let session = ExactApp.shared.makeSession(label: "focus-ring-accent-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 140))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.isHidden = false
+        defer { window.isHidden = true; p.viewport.removeFromSuperview() }
+        let tint: [String: Any] = ["sys": "@tint", "c": [[0, 122, 255, 255], [10, 132, 255, 255]]]
+        let red: [Any] = [255.0, 0.0, 0.0, 255.0], blue: [Any] = [0.0, 0.0, 255.0, 255.0]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["accent_color": red]],
+            ["op": "create", "id": 2, "kind": "view", "style": ["outline_offset": 4.0]],
+            ["op": "create", "id": 3, "kind": "view", "style": [
+                "looks": ["focus_visible": ["outline_style": "solid", "outline_width": 2.0, "outline_color": tint]],
+            ]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 140.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 10.0, "w": 120.0, "h": 40.0],
+            ["op": "frame", "id": 3, "x": 10.0, "y": 70.0, "w": 120.0, "h": 40.0],
+        ]))
+        let offset = try XCTUnwrap(p.views[2]), authored = try XCTUnwrap(p.views[3])
+        offset.pressPaint.focusShown = true
+        offset.updateFocusRing()
+        authored.lookState(focus: true)
+        func ringed(_ node: NodeView, _ rgb: [CGFloat]) -> Bool {
+            guard let stroke = node.focusRing?.strokeColor else { return false }
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            guard UIColor(cgColor: stroke).getRed(&r, green: &g, blue: &b, alpha: &a) else { return false }
+            return zip([r, g, b], rgb).allSatisfy { abs($0 - $1) < 0.02 }
+        }
+        XCTAssertTrue(ringed(offset, [1, 0, 0]) && ringed(authored, [1, 0, 0]), "the accent above them")
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["accent_color": blue]]]))
+        waitFor("both rings in the new accent") { ringed(offset, [0, 0, 1]) && ringed(authored, [0, 0, 1]) }
+    }
+
+    /// A native field's `:focus-visible color="unset"` is the colour around it (CSS `unset` on
+    /// an inherited property), for its text and its own `currentcolor` line; the look gone, its
+    /// own colour is back.
+    func testAFieldsUnsetLookColourIsItsParentsForItsTextAndLine() throws {
+        let session = ExactApp.shared.makeSession(label: "field-unset-ink-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        let red: [Any] = [255.0, 0.0, 0.0, 255.0], blue: [Any] = [0.0, 0.0, 255.0, 255.0]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["text_color": red, "written": ["text_color"]]],
+            ["op": "create", "id": 2, "kind": "input", "props": ["value": "Docs"],
+             "style": ["text_color": blue, "written": ["text_color"],
+                       "looks": ["focus_visible": ["text_color": NSNull(), "text_decoration_line": "underline"]]]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 60.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 10.0, "w": 240.0, "h": 40.0],
+        ]))
+        let node = try XCTUnwrap(p.views[2]), field = try XCTUnwrap(node.field)
+        XCTAssertTrue(node.isNativeTextControl)
+        func near(_ color: UIColor?, _ rgb: [CGFloat]) -> Bool {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            guard let color, color.resolvedColor(with: field.traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a) else { return false }
+            return zip([r, g, b], rgb).allSatisfy { abs($0 - $1) < 0.02 }
+        }
+        XCTAssertTrue(near(node.fieldInk, [0, 0, 1]), "its own colour")
+        node.lookState(focus: true)
+        XCTAssertTrue(near(node.fieldInk, [1, 0, 0]), "the parent's colour")
+        XCTAssertTrue(near(field.defaultTextAttributes[.underlineColor] as? UIColor, [1, 0, 0]), "and its line's")
+        node.lookState(focus: false)
+        XCTAssertTrue(near(node.fieldInk, [0, 0, 1]), "its own colour again")
     }
 
     /// LLP 1069.011.001 D8 (#3641): iOS `UITextField` keeps Dynamic Type `.body`

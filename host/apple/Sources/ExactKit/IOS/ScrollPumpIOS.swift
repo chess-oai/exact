@@ -1,15 +1,11 @@
-// UIKit moves the scrollport; row construction follows outside its layout pass.
-// Run `bun bench/scroll-pump/run.mjs` when changing work scheduled during scrolling.
-// @ref LLP 1044.000 §6 S5; LLP 1010 §6 — visible-only rescue, bounded lead.
+// UIKit moves the scrollport; row construction follows at the end of its UI updates.
+// @ref LLP 1044.000 §6 S5; LLP 1010 §6 — visible-only rescue, bounded lead; LLP 1050.000 §6 — when a slice runs.
 #if os(iOS) || os(tvOS)
 import UIKit
 
 package final class ScrollPump: NSObject, UIScrollViewDelegate {
     private weak var presenter: Presenter?
-    private var queued = false
-    private var afterScroll: DispatchWorkItem?
     #if DEBUG
-    private(set) var afterScrollBlocks = 0
     private(set) var fillPasses = 0
     var clock: () -> TimeInterval = CACurrentMediaTime
     #else
@@ -24,44 +20,50 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
     /// Seconds a glimpse took per row it built, per list.
     private var glimpseCosts: [UInt32: TimeInterval] = [:]
     private var textPending = false
+    /// Paragraph entered a window between batches without an op (`WindowMoveIOS`).
+    private var textBecameVisible = false
     /// Defers intermediate `paintVisibleText` passes inside `scrollViewDidScroll` until `scrolled(_:)` runs once.
     var deferVisibleTextPaint = false
     private var scrolledWhileApplying = false
     private var refreshingText = false
-    private var textQueued = false
-    private var refreshInterval = 1.0 / 60
+    package internal(set) var refreshInterval = 1.0 / 60
     private var lastScroll = -Double.infinity
-    private var lastSlice = -Double.infinity
     /// Scrollers a finger dragged, which UIKit then moves until they rest (`dragBegan`)
     private let moving = NSHashTable<UIScrollView>.weakObjects()
-    /// Owed work asked for the clock while a scroller moved; the clock starts once none does (`scrollEnded`)
-    private var heldForRest = false
-
-    /// When the main run loop last woke: what this turn has already spent
-    /// (a long timer or display-link handler before the pump's slice).
-    private var turnStarted = CACurrentMediaTime()
-    private var turnObserver: CFRunLoopObserver?
+    /// `scrollEnded` deferred a turn when UIKit still reported `isDragging`/`isDecelerating` inside its end delegate.
+    private var scrollEndQueued = false
+    /// The `UIUpdateLink` on the viewport, whose updates run the slices (iOS and tvOS 18)
+    private var updateLink: AnyObject?
+    /// The update link asks UIKit for updates of its own.
+    package var requestsUpdates: Bool {
+        if #available(iOS 18, tvOS 18, *), let link = updateLink as? UIUpdateLink { return link.isEnabled && link.requiresContinuousUpdates }
+        return false
+    }
+    #if DEBUG
+    /// Tests run the schedule of iOS and tvOS 17, which have no `UIUpdateLink`, on a newer system.
+    var usesAppClock = false { didSet { unschedule(); schedule() } }
+    #else
+    private let usesAppClock = false
+    #endif
     /// A slice left its rows to the next one; that one builds them.
     private var fillDeferred = false
 
     init(_ presenter: Presenter) {
         self.presenter = presenter
         super.init()
-        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.afterWaiting.rawValue, true, 0) { [weak self] _, _ in
-            if let self { self.turnStarted = self.clock() }
-        }
-        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
-        turnObserver = observer
     }
     deinit {
-        FrameClock.shared.drop(self)
+        unschedule()
         restTimer?.invalidate()
         rasterTravelTimer?.invalidate()
         ImageLink.travelling?(self, false)
-        if let turnObserver { CFRunLoopRemoveObserver(CFRunLoopGetMain(), turnObserver, .commonModes) }
     }
-    /// A scroll pass is queued or frames are asked of the app's clock.
-    var asksForFrames: Bool { queued || FrameClock.shared.wants(self) }
+    /// Owed rows or text wait for a slice: the update link is enabled, or the app's clock is asked for frames.
+    var asksForFrames: Bool {
+        if #available(iOS 18, tvOS 18, *), (updateLink as? UIUpdateLink)?.isEnabled == true { return true }
+        return FrameClock.shared.wants(self)
+    }
+    /// How long one slice builds rows and text: a quarter of the fastest frame (LLP 1050.000 §5).
     var sliceBudget: TimeInterval { min(0.004, max(0.001, refreshInterval * 0.24)) }
     /// Seconds a list must be still before what it cached for travel is
     /// let go (`ExactSession.rest`).
@@ -69,7 +71,7 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
     private var restTimer: Timer?
     /// Travel (points/s) past which images decode one at a time.
     static let fastTravel = 20_000.0
-    private static let travelLifetime = 0.15
+    package static let travelLifetime = 0.15
 
     /// `step`: the speed of a step taken for a jump, which the next step
     /// confirms as travel when it repeats it.
@@ -226,9 +228,10 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
     /// A scroller moved: sample a collection's travel and schedule its text.
     package func scrolled(_ node: NodeView?) {
         guard let p = presenter else { return }
-        if p.applying { scrolledWhileApplying = true; return }
-        // Re-entry while this scroll pass already paints visible text and schedules the pump loses nothing.
+        if p.applying { scrolledWhileApplying = true; p.scheduleHoverReconcile(); return }
+        // Re-entry while this scroll pass already paints visible text and schedules the owed work loses nothing.
         guard !inScroll else { return }
+        p.scheduleHoverReconcileAfterScroll()
         ImageLink.pixelated?.refresh(in: p)
         inScroll = true
         defer { inScroll = false }
@@ -242,15 +245,13 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
         p.dragIn?.scrolled()
         #endif
         p.menus.rehostPopovers()
-        // Give pixels to what this frame shows before it commits. Queue a
-        // slice only for text within reach or pending rows. Every UIKit
-        // offset callback during a fling can otherwise queue another pass.
+        // Give pixels to what this frame shows before it commits. Text
+        // within reach and pending rows are built once the update ends.
         if !deferVisibleTextPaint, p.paintVisibleText() { textPending = true }
-        guard textPending || !p.collections.fillPending.isEmpty else { return }
-        scheduleAfterScroll()
-        start()
+        schedule()
     }
     package func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        ControlBars.scrolled(scrollView)
         presenter?.onScrolled?(nil, Double(scrollView.contentOffset.x), Double(scrollView.contentOffset.y))
         presenter?.tipsScrolled()
         FrameSampler.scrolled(scrollView, in: presenter?.session, person: false)
@@ -264,8 +265,10 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
         }
         presenter?.stickies.scrolled(nil); scrolled(nil)
         if let p = presenter, !p.applying, !SafeAreaSteps.isStepping, scrollView === p.viewport {
-            for node in p.views.values where node.extras?.scrollTerms != nil {
-                if let sv = node.scrollView, sv.isDescendant(of: scrollView) { node.writeTerms() }
+            for id in p.scrollers {
+                guard let node = p.views[id], node.extras?.scrollTerms != nil,
+                      let sv = node.scrollView, sv.isDescendant(of: scrollView) else { continue }
+                node.writeTerms()
             }
         }
         #if os(iOS)
@@ -301,66 +304,62 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
     }
     package func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) { presenter?.elementScrolls.revealEnded(scrollView) }
 
-    func batchApplied(moved: Bool = false) {
-        // A list that never scrolls, or whose rows change in place (live
-        // prices), leaves launch's pixels and replaced labels in the caches
-        // just the same: rest after a change as after a scroll.
-        armRest(after: Self.restDelay)
+    func noteTextMovedIntoWindow() { textBecameVisible = true }
+
+    func batchApplied(moved: Bool = false, empty: Bool = false, textChanged: Bool = false) {
         let movedOffset = scrolledWhileApplying
         scrolledWhileApplying = false
+        let wokeText = textBecameVisible
+        textBecameVisible = false
+        let active = !empty || moved || movedOffset || textChanged || wokeText
+        // A list that never scrolls, or whose rows change in place (live
+        // prices), leaves launch's pixels and replaced labels in the caches
+        // just the same: rest after a change as after a scroll. An empty batch
+        // that moved nothing and owes no text or rest work stays idle (#3189).
+        if active { armRest(after: Self.restDelay) }
         // A batch that moved a scroll offset (whose scroll callback was skipped
         // while applying) or moved frames can expose offscreen owed paragraphs;
         // paint what now shows before this frame commits (expo/exact#2471).
         if (movedOffset || moved), !deferVisibleTextPaint, let p = presenter {
             p.paintVisibleText()
         }
-        textPending = true
-        start()
+        if active, let p = presenter, !p.textViews.isEmpty { textPending = true }
+        schedule()
     }
-    func requestText() { textPending = true; start() }
-    /// A completion already has a main-queue turn; only work left for lack
-    /// of time needs a frame. Collection slices keep their frame throttle.
+    func requestText() { textPending = true; schedule() }
+    /// A worker's slot freed: its completion already has a main-queue turn,
+    /// which hands the slot its next paragraph; only work left for lack of
+    /// time waits for a slice.
     func textSlotFreed() {
         textPending = true
-        resumeText()
-    }
-    private func resumeText() {
-        guard textPending, let p = presenter, !p.applying else { return }
-        // Publication can also happen inside an urgent paint or a refresh.
-        // Let that walk finish before another one takes its clip geometry.
-        guard !refreshingText, !inScroll, p.textClips == nil else {
-            guard !textQueued else { return }
-            textQueued = true
-            let generation = epoch
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.epoch == generation else { return }
-                self.textQueued = false
-                self.resumeText()
-            }
-            return
-        }
+        // A slot can also free inside a batch's apply or a walk, which take a finished worker's pixels. Returning
+        // there loses nothing: `batchApplied`, and this pump's own refresh's caller, schedule what is left owed.
+        guard let p = presenter, !p.applying, !refreshingText else { return }
+        // An urgent paint keeps its clip geometry: the next slice hands out the slot
+        guard !inScroll, p.textClips == nil else { schedule(); return }
         refreshText(deadline: clock() + sliceBudget)
-        if textPending && p.textRasters.hasRoom { start() }
+        schedule()
     }
     /// A collection owes a report (LLP 1050.000): the next slice builds it.
-    func requestFill() { scheduleAfterScroll(); start() }
+    func requestFill() { schedule() }
     /// Build each owed collection's rows for this slice: as many as its
     /// measured per-row cost fits, at least one, and at least what the next
     /// two frames of travel uncover — so the scroll callback that follows
     /// finds its rows built instead of building them itself. What a slice
     /// needs overrides its time budget, so a longer lead builds bursts that
     /// make frames late (a fast inbox built ~20 messages in one slice). A
-    /// turn that has already spent half its frame before the slice builds
-    /// nothing while the next two frames' travel is covered: its rows wait
-    /// for the next slice rather than making this frame late.
+    /// list whose next two frames' travel is covered waits for the next
+    /// slice, once, when the update that ends at `end` left less than the
+    /// slice's budget or less than one of the list's rows costs: a row begun
+    /// then would delay the next update.
     @discardableResult
-    private func fillCollections(deadline: TimeInterval) -> Int {
+    private func fillCollections(deadline: TimeInterval, end: TimeInterval) -> Int {
         guard let p = presenter else { return 0 }
         #if DEBUG
         fillPasses += 1
         #endif
         var rows = 0
-        let spent = !fillDeferred && clock() - turnStarted > refreshInterval * 0.5
+        let mayDefer = !fillDeferred
         fillDeferred = false
         for id in p.collections.fillPending.sorted() where !p.collections.ancestorMoving(id) && !outruns(id) && !crossing(id) {
             let started = clock()
@@ -372,50 +371,131 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
                 rows += created
                 continue
             }
-            let fits = (costs[id] ?? FillCost()).rows(in: deadline - started)
+            let cost = costs[id] ?? FillCost(), left = end - started
+            if mayDefer, left < sliceBudget || cost.rows(in: left) == 0,
+               p.collections.rowsToCover(id, ahead: CGFloat(velocity(id) * refreshInterval * 2)) == 0 {
+                fillDeferred = true; continue
+            }
+            let fits = cost.rows(in: deadline - started)
             // A slice built off main lands a measured latency later: lead by it.
             let latency = p.collections.fillLatency[id] ?? 0
             let needed = p.collections.rowsToCover(id, ahead: CGFloat(velocity(id) * (refreshInterval * 2 + latency)))
-            if spent && p.collections.rowsToCover(id, ahead: CGFloat(velocity(id) * refreshInterval * 2)) == 0 {
-                fillDeferred = true; continue
-            }
             let created = p.collections.fillSlice(id, limit: max(1, fits, needed))
             costs[id, default: FillCost()].record(clock() - started, rows: created)
             rows += created
         }
         return rows
     }
-    /// Frames from the app's clock (`FrameClock`) while rows or text owe work,
-    /// with one request shared by successive slices. None while UIKit moves a
-    /// scroller, from `dragBegan` until `scrollEnded`: UIKit's updates run the
-    /// slice each scroll callback queues. The clock asks for the display's
-    /// full rate while UIKit's deceleration keeps its own, lower as the scroll
-    /// slows, so on a ProMotion display a running clock shows frames in which
-    /// the scroll has not moved.
-    private func start() {
-        if scrollerMoves { heldForRest = true; stop(); return }
-        guard !FrameClock.shared.wants(self) else { return }
-        FrameClock.shared.want(self, .scroll, rate: FrameClock.full(on: presenter?.viewport.window?.screen)) { [weak self] in self?.tick($0) }
+    /// Whether any collection has owed rows a slice can build now: outside an open batch (`!inBatch`),
+    /// not waiting for `exact.owner` (`waitingForOwner`), and not waiting for an off-main slice in flight
+    /// (`filling?() == true`). Each wait schedules again when it ends (`endBatch`, `resumeAfterOwnerIdle`, `landed`).
+    private var collectionsOwed: Bool {
+        guard let collections = presenter?.collections else { return false }
+        return !collections.fillPending.isEmpty && !collections.waitingForOwner && !collections.inBatch && collections.filling?() != true
     }
-    /// A finger began dragging `scrollView`, which UIKit's updates move from now until it rests, before any scroll
-    /// callback of the gesture: a clock the pump holds is let go, and what it was asked for waits for the rest.
+    /// What a slice has to build now: text a worker's slot has room for, and collections' buildable rows. Text that
+    /// waits only for a slot is scheduled again when one frees (`textSlotFreed`).
+    private var owed: Bool {
+        guard let p = presenter else { return false }
+        return (textPending && p.textRasters.hasRoom) || collectionsOwed
+    }
+    /// Schedules slices (`slice(until:)`) for as long as work is owed: at the end of UIKit's UI updates of the
+    /// viewport ([`UIUpdateLink`](https://developer.apple.com/documentation/uikit/uiupdatelink)), which UIKit runs
+    /// only while a window shows the viewport, so one that is not shown builds nothing until it is.
+    /// - While UIKit scrolls one of the presenter's scrollers in its updates (`UIScrollView.scrollsInUpdates`),
+    ///   those updates carry the slices and the link only observes them: a link that asks for a rate then shows
+    ///   frames in which a deceleration has not moved (expo/exact#2180).
+    /// - Otherwise the link requests updates at the display's full rate, which the slice's budget assumes.
+    ///
+    /// Every slice ends here, so a motion that begins, which brings updates, needs no call. A drag or a deceleration
+    /// that ends does (`scrollEnded`); an animated scroll ends inside its last update. iOS and tvOS 17 have no
+    /// update link: the app's clock runs the slices in its frames, before their commit and without asking for a rate.
+    private func schedule() {
+        guard let p = presenter else { return }
+        let owed = self.owed
+        if #available(iOS 18, tvOS 18, *), !usesAppClock {
+            guard owed || updateLink != nil else { return }
+            let link = link(on: p.viewport)
+            if link.isEnabled != owed { link.isEnabled = owed }
+            let requests = owed && !scrollsInUpdates
+            if link.requiresContinuousUpdates != requests { link.requiresContinuousUpdates = requests }
+            let range = requests ? FrameClock.full(on: p.viewport.window?.screen) : .default
+            if link.preferredFrameRateRange != range { link.preferredFrameRateRange = range }
+        } else if !owed {
+            FrameClock.shared.drop(self)
+        } else if !FrameClock.shared.wants(self) {
+            FrameClock.shared.want(self, .scroll) { [weak self] in self?.slice(until: $0.targetTimestamp) }
+        }
+    }
+    private func unschedule() {
+        if #available(iOS 18, tvOS 18, *) { (updateLink as? UIUpdateLink)?.isEnabled = false }
+        FrameClock.shared.drop(self)
+    }
+    @available(iOS 18, tvOS 18, *)
+    private func link(on viewport: UIView) -> UIUpdateLink {
+        if let link = updateLink as? UIUpdateLink { return link }
+        let link = UIUpdateLink(view: viewport)
+        // The end of an update is where UIKit leaves time for work deferred from it, until the update's deadline
+        link.addAction(to: .exactUpdateEnd) { [weak self] _, info in self?.slice(until: info.completionDeadlineTime) }
+        updateLink = link
+        return link
+    }
+    /// The viewport joined or left a window, which changes the scrollers UIKit can move
+    func windowChanged() { schedule() }
+    /// A finger began dragging `scrollView`, which UIKit moves from now until it rests, before any scroll callback
+    /// of the gesture.
     package func dragBegan(_ scrollView: UIScrollView) {
+        #if os(iOS)
+        PinchLift.clearIfEnded(for: scrollView)
+        #endif
         moving.add(scrollView)
-        if FrameClock.shared.wants(self) { stop(); heldForRest = true }
+        syncScreenRefreshInterval()
+        presenter?.leaves?.dragBegan()
     }
-    private var scrollerMoves: Bool {
-        moving.allObjects.contains { $0.window != nil && $0.scrollsItself }
+    /// Scroll timing in `clock()` units for a late fill's landing (`FillLandingAligner`)
+    var lastScrollTime: TimeInterval { lastScroll }
+    var currentTime: TimeInterval { clock() }
+    var currentFrameDuration: TimeInterval { max(1.0 / 240.0, min(1.0 / 30.0, refreshInterval)) }
+    /// UIKit scrolls one of the scrollers in its UI updates, one every frame (`UIScrollView.scrollsInUpdates`)
+    var scrollsInUpdates: Bool { anyScroller(\.scrollsInUpdates) }
+    package var isScrollingMotion: Bool { anyScroller(\.isScrollingMotion) }
+    private var scrollerMoves: Bool { anyScroller(\.scrollsItself) }
+    /// Whether `test` holds for a scroller a finger dragged or one of the presenter's, in a window: one that left
+    /// its window moves no more.
+    private func anyScroller(_ test: (UIScrollView) -> Bool) -> Bool {
+        if moving.allObjects.contains(where: { $0.window != nil && test($0) }) { return true }
+        guard let p = presenter else { return false }
+        if p.viewport.window != nil && test(p.viewport) { return true }
+        return p.scrollers.contains { p.views[$0]?.scrollView.map { $0.window != nil && test($0) } == true }
     }
     /// A scroller came to rest: its drag ended without a fling, or its
-    /// deceleration ended. Work still owed takes the clock held for it, unless
-    /// another scroller moves. A scroller that left its window moves no more,
-    /// so the next request after it starts the clock.
+    /// deceleration ended. UIKit's updates stop with the scroll, and its end
+    /// can arrive outside one (a finger that caught a fling lifts so), so
+    /// work still owed is scheduled again here. Heavy leaves held for the
+    /// rest are made unless another scroller moves.
     package func scrollEnded() {
-        guard heldForRest, !scrollerMoves, let p = presenter else { return }
-        heldForRest = false
-        guard (textPending && p.textRasters.hasRoom) || !p.collections.fillPending.isEmpty else { return }
-        scheduleAfterScroll()
-        start()
+        if scrollerMoves {
+            // Inside `scrollViewDidEndDragging`/`scrollViewDidEndDecelerating`, UIKit may still report
+            // `isDragging`/`isDecelerating` as true until the delegate callback returns; recheck next turn.
+            guard !scrollEndQueued else { return }
+            scrollEndQueued = true
+            let generation = epoch
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.epoch == generation else { return }
+                self.scrollEndQueued = false
+                self.finishScrollEnded()
+            }
+            return
+        }
+        finishScrollEnded()
+    }
+    private func finishScrollEnded() {
+        schedule()
+        // Dropping while another scroller still moves loses nothing: that scroller reports its own end,
+        // and a resting finger on a collection-owned list ends through `NodeView.endScroll()`.
+        guard !scrollerMoves else { return }
+        presenter?.session?.flushDeferredFillLanding()
+        presenter?.leaves?.scrollEnded()
     }
     /// Once scrolling has been still for `restDelay` after a scroll or a
     /// batch, the session trims its caches. Cold pictures survive within a
@@ -437,7 +517,6 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
             presenter?.session?.rest()
         }
     }
-    private func stop() { FrameClock.shared.drop(self) }
     private func updateRasterTravel() {
         let now = clock()
         let expires = ExactEnv.agentFreezes ? nil : travel.values.lazy
@@ -463,49 +542,30 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
             rasterTravelTimer = nil
         }
     }
-    var observingTurns: Bool { turnObserver != nil }
-    private func scheduleAfterScroll() {
-        guard !queued else { return }
-        queued = true
-        if afterScroll == nil {
-            #if DEBUG
-            afterScrollBlocks += 1
-            #endif
-            let generation = epoch
-            afterScroll = DispatchWorkItem { [weak self] in
-                guard let self, self.epoch == generation else { return }
-                self.queued = false
-                self.pump()
-            }
-        }
-        DispatchQueue.main.async(execute: afterScroll!)
+    /// Records main-thread apply cost of an off-main fill slice so `FillCost` scales on async fills too.
+    func recordFillCost(_ id: UInt32, seconds: TimeInterval, rows: Int) {
+        costs[id, default: FillCost()].record(seconds, rows: rows)
     }
-    private func tick(_ link: CADisplayLink) {
-        let interval = link.targetTimestamp - link.timestamp
-        if interval > 0 { refreshInterval = interval }
-        // UIKit's offset callback runs in layout. During travel its queued
-        // slice owns the work, after layout returns; the link is the idle wake.
-        guard clock() - lastScroll >= refreshInterval * 1.5 else { return }
-        pump()
+    private func syncScreenRefreshInterval() {
+        guard let fps = presenter?.viewport.window?.screen.maximumFramesPerSecond, fps > 0 else { return }
+        refreshInterval = 1.0 / Double(fps)
     }
-    func pump() {
+    /// One slice of the owed rows and text, at the end of a UI update: what fits the slice's budget and the time
+    /// to the update's deadline `end`, past which the work would delay the next update.
+    func slice(until end: TimeInterval) {
+        // Returning while a batch applies loses nothing: `batchApplied` schedules what it leaves owed
         guard let p = presenter, !p.applying else { return }
-        let now = clock()
-        guard now - lastSlice >= refreshInterval * 0.8 else { return }
-        lastSlice = now
-        let deadline = now + sliceBudget
-        if !p.collections.fillPending.isEmpty {
+        syncScreenRefreshInterval()
+        let deadline = min(clock() + sliceBudget, end)
+        if collectionsOwed {
             let post = Presenter.signpostLog.signpostsEnabled ? Presenter.signposts.beginInterval("pump-collection") : nil
-            let rows = HostPhases.shared.measure(.rows) { fillCollections(deadline: deadline) }
+            let rows = HostPhases.shared.measure(.rows) { fillCollections(deadline: deadline, end: end) }
             if let post { Presenter.signposts.endInterval("pump-collection", post, "rows=\(rows)") }
         }
         refreshText(deadline: deadline)
         // One image decode at a time while a list travels fast.
         updateRasterTravel()
-        // Text that waits only for a worker's slot asks for no frames. A slot
-        // that frees asks for the next pass (`TextRasterizer.slotFreed`).
-        let textNeedsFrames = textPending && p.textRasters.hasRoom
-        if !textNeedsFrames && p.collections.fillPending.isEmpty { stop() }
+        schedule()
     }
     private func refreshText(deadline: TimeInterval) {
         guard textPending, let p = presenter, !refreshingText else { return }
@@ -527,17 +587,16 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
         }
         presenter?.collections.settle()
         textPending = presenter?.refreshVisibleText() ?? false
-        if !textPending { stop() }
+        schedule()
     }
     func reset() {
-        stop(); epoch += 1; queued = false
-        afterScroll?.cancel(); afterScroll = nil
+        unschedule(); epoch += 1
         restTimer?.invalidate(); restTimer = nil
         travel.removeAll(); costs.removeAll(); glimpseCosts.removeAll()
         updateRasterTravel()
-        textPending = false; scrolledWhileApplying = false; textQueued = false
-        lastScroll = -.infinity; lastSlice = -.infinity
-        moving.removeAllObjects(); heldForRest = false
+        textPending = false; textBecameVisible = false; scrolledWhileApplying = false
+        lastScroll = -.infinity
+        moving.removeAllObjects(); scrollEndQueued = false
     }
     func forget(_ id: UInt32) {
         if !travel.isEmpty { forgetTravel(id) }
@@ -550,5 +609,17 @@ package final class ScrollPump: NSObject, UIScrollViewDelegate {
         updateRasterTravel()
     }
 
+}
+
+@available(iOS 18, tvOS 18, *)
+extension UIUpdateActionPhase {
+    /// iOS 18 never delivers `.afterUpdateComplete` (expo/exact#4028); fall back to `.afterCATransactionCommit`
+    /// before iOS/tvOS 26 so deferred scroll slices, Frame Health, and update recording still run each update.
+    package static var exactUpdateEnd: UIUpdateActionPhase {
+        exactUpdateEnd(atLeast26: { if #available(iOS 26, tvOS 26, *) { true } else { false } }())
+    }
+    package static func exactUpdateEnd(atLeast26: Bool) -> UIUpdateActionPhase {
+        atLeast26 ? .afterUpdateComplete : .afterCATransactionCommit
+    }
 }
 #endif

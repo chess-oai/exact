@@ -81,6 +81,104 @@ fn the_command_is_checked_by_name() {
     }
 }
 
+/// A literal list `id` is checked against the expanded view: one that no
+/// `list virtualized=true` can carry where the runner looks for it is
+/// refused at build, which would otherwise only refuse into the journal.
+#[test]
+fn a_literal_list_id_names_a_virtualized_list_where_the_command_looks() {
+    for (scroller, message) in [
+        (
+            "scroll",
+            "`id=\"feed\"` is a `scroll`: give the row's element an `id`",
+        ),
+        (
+            "list",
+            "`id=\"feed\"` is a `list` without `virtualized=true`",
+        ),
+    ] {
+        let source = format!(
+            r#"component App
+  action go
+    scrollIntoView("feed", 3)
+  view
+    column
+      button "go" press=go
+      {scroller} id="feed" height=100
+        for n in range(10) key=n
+          text `${{n}}` height=20
+"#
+        );
+        let error = contract::compile(&source).unwrap_err().to_string();
+        assert!(
+            error.contains("type-scroll-into-view") && error.contains(message),
+            "{scroller}: {error}"
+        );
+    }
+    for (find, replace, message) in [
+        (
+            r#"scrollIntoView("feed", n, block="end")"#,
+            r#"scrollIntoView("fed", n, block="end")"#,
+            "names no virtualized list: nothing in the view is a `list virtualized=true` with `id=\"fed\"`",
+        ),
+        (
+            "row=post, ",
+            "",
+            "`id=\"strip\"` is in another virtualized list's rows: name the row that holds it",
+        ),
+        (
+            r#"scrollIntoView("feed", n, block="end")"#,
+            r#"scrollIntoView("feed", n, row=7)"#,
+            "the virtualized list `id=\"feed\"` is in no virtualized list's rows: remove `row=`",
+        ),
+    ] {
+        let source = APP.replace(find, replace);
+        assert_ne!(source, APP, "{find}");
+        let error = contract::compile(&source).unwrap_err().to_string();
+        assert!(
+            error.contains("type-scroll-into-view") && error.contains(message),
+            "{replace}: {error}"
+        );
+    }
+    // `row=none` names no outer row, and a computed `row=` may be none.
+    for row in ["none", "(n > 0 ? some(n) : none)"] {
+        contract::compile(&APP.replace(
+            r#"scrollIntoView("feed", n, block="end")"#,
+            &format!(r#"scrollIntoView("feed", n, row={row})"#),
+        ))
+        .unwrap_or_else(|e| panic!("{row}: {e}"));
+    }
+    // A template's id may name the list; a list a component's slot places is
+    // found where it is expanded.
+    contract::compile(
+        &APP.replace(r#"list id="strip""#, r#"list id=`strip-${p.id}`"#)
+            .replace(
+                r#"scrollIntoView("strip", n, row=post"#,
+                r#"scrollIntoView("strip-10", n, row=post"#,
+            ),
+    )
+    .unwrap();
+    contract::compile(
+        r#"component App
+  action go
+    scrollIntoView("feed", 3)
+  view
+    column
+      button "go" press=go
+      Frame()
+        list id="feed" virtualized=true height=100 estimated-item-height=20
+          for n in range(10) key=n
+            text `${n}` height=20
+
+component Frame
+  slot
+  view
+    column
+      children
+"#,
+    )
+    .unwrap();
+}
+
 /// One positional argument is `Element.scrollIntoView()` on any element by
 /// its `id`, as `focus("id")` names one (minesweeper F3): the runner hands
 /// it to the host with its options, `none` where the web's default holds.

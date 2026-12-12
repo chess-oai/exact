@@ -311,7 +311,7 @@ fn a_claimed_list_follows_the_claims_end() {
   action claim
     claimed = !claimed
   view
-    column padding-top=40 height=280 box-sizing="border-box"
+    column margin-top=40 height=180 box-sizing="border-box"
       button "Grow" press=grow testId="grow" position="absolute" top=0 left=220 height=20
       button "Claim" press=claim testId="claim" position="absolute" top=0 left=300 height=20
       list virtualized=true scrollFollowEnd=true height=180 width=200 padding-bottom=end -exact-scroll-content-inset=(claimed ? "0 0 40 0" : "0") box-sizing="border-box" testId="feed"

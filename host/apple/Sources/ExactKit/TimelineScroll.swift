@@ -22,7 +22,7 @@ extension ExactSession {
             guard let self, state != .destroyed else { return }
             let batch = runtime.timelineScrolled(id, left: left, top: top)
             #if os(macOS)
-            applyAppKitEvent(batch)
+            applyAppKitEvent(batch, scrolled: true)
             #else
             apply(batch)
             #endif

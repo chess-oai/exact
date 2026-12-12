@@ -1,12 +1,16 @@
-// @ref LLP 1116.003 D2.1 — a focused field and what follows it in its
-// section stay above the keyboard, as in a UIKit table or a SwiftUI `Form`:
-// the nearest scroller (a `scroll`, a list, a grouped list's collection
-// view) scrolls by the least that shows them, in the keyboard's own
-// animation (Presenter.refitKeyboard), on focus and on every keyboard frame;
-// and a tab container keeps the screen's height under the keys, so its
-// floating tab bar is covered by them as UIKit's is, never riding above them
-// over the field. Under `resizes-content`, the editing route's layout block
-// ends at the keyboard; an ordinary page resizes its viewport instead.
+// @ref LLP 1116.003 D2.1 — a focused field stays above the keyboard, as in
+// a UIKit table or a SwiftUI `Form`. What is shown is the field, or in a
+// grouped list its row's cell where the port can hold all of it. Where the
+// keys and bars leave that wholly in view, nothing moves. Where they cover
+// it, the nearest scroller (a `scroll`, a list, a grouped list's collection
+// view) moves by the least that shows it: a field with up to eight points of
+// air, a cell flush with the keys or the bar, as UIKit's list shows it. This
+// runs in the keyboard's own animation (Presenter.refitKeyboard), on focus,
+// on every keyboard frame and after each edit of a single-line field. A tab
+// container keeps the screen's height under the keys, so its floating tab
+// bar is covered by them as UIKit's is, never riding above them over the
+// field. Under `resizes-content`, the editing route's layout block ends at
+// the keyboard; an ordinary page resizes its viewport instead.
 //
 // @ref LLP 1116.008 D8 — and above content pinned over the scroller's bottom
 // edge (an absolute bar riding the keyboard): what a pinned bar hides of the
@@ -20,14 +24,12 @@ extension Presenter {
     /// the browser's rule for a focused field — through every scroll
     /// container above it, each moving only as far as it must, never past
     /// its edges. Animated by whatever animation block this runs inside.
-    /// The nearest one keeps the rest of the node's section in view too when
-    /// all of it fits (`kept`): the Add button under an inline number field.
     /// With `rect`, in the node's space, only that part of it is shown.
     func reveal(_ node: NodeView?, rect: CGRect? = nil) {
         guard let node, node.window != nil else { return }
         if surface(containing: node)?.kind == .popover { menus.rehostPopovers() }
         var visited: Set<ObjectIdentifier> = []
-        var v: UIView? = node.superview, nearest = true
+        var v: UIView? = node.superview
         while let cur = v {
             // A scroller only: the first check of a class against a protocol searches every conformance loaded
             var target = (cur as? UIScrollView).flatMap { $0 is ScrollView || $0 is GroupedScroller ? $0 : nil }
@@ -52,9 +54,9 @@ extension Presenter {
                     for _ in 0..<(sv is GroupedScroller ? 3 : 1) {
                         let moved: Bool
                         if sv.writerHolds, let owner = scrollingNode(of: sv) {
-                            moved = showWriterHeld(node, rect: rect, in: sv, owner: owner, keep: nearest && rect == nil)
+                            moved = showWriterHeld(node, rect: rect, in: sv, owner: owner)
                         } else {
-                            moved = show(node, rect: rect, in: sv, keep: nearest && rect == nil, covered: pinnedCover(over: sv, field: node))
+                            moved = show(node, rect: rect, in: sv, covered: pinnedCover(over: sv, field: node))
                         }
                         guard moved else { break }
                         guard sv is GroupedScroller else { continue }
@@ -63,7 +65,6 @@ extension Presenter {
                         carryRows(laying: sv)
                     }
                 }
-                nearest = false
             }
             v = cur.superview
         }
@@ -165,7 +166,7 @@ extension Presenter {
                     where sibling.layoutPosition == "absolute" || sibling.layoutPosition == "fixed" {
                     consider(sibling)
                 }
-                for case let holder as FixedHolder in parent.subviews[(at + 1)...] where fixedOverlay.covers(sv, via: holder) {
+                for case let holder as FixedHolder in parent.subviews where holder !== child && fixedOverlay.covers(sv, via: holder) {
                     for case let fixed as NodeView in holder.subviews { consider(fixed) }
                 }
                 // And those lifted over the tab container, after it (LLP 1083.000 D4)
@@ -192,28 +193,23 @@ extension Presenter {
         }
     }
 
-    /// Scroll `sv` by the least that shows the node (or `rect` in it), with a
-    /// little air, and with `keep` the rest of its section when all of it
-    /// fits; whether it moved.
-    private func show(_ node: NodeView, rect: CGRect? = nil, in sv: UIScrollView, keep: Bool, covered: CGFloat = 0) -> Bool {
-        let field = node.convert(rect ?? node.bounds, to: sv)
+    /// Scroll `sv` by the least that shows the node (or `rect` in it), or
+    /// its row's cell (`shown`), unless that is shown whole already; whether
+    /// it moved.
+    private func show(_ node: NodeView, rect: CGRect? = nil, in sv: UIScrollView, covered: CGFloat = 0) -> Bool {
         let owner = scrollingNode(of: sv)
         var visible = sv.pageBounds.inset(by: owner?.scrollPortInsets(sv) ?? sv.implicitPortInsets)
         visible.size.height = max(0, visible.height - covered)
-        var r = field.insetBy(dx: 0, dy: -8)
-        if keep, let span = Self.kept(node, field: field, in: sv) {
-            if span.height + 16 <= visible.height {
-                r = CGRect(x: field.minX, y: span.minY, width: field.width, height: span.height).insetBy(dx: 0, dy: -8)
-            } else if span.maxY > field.maxY {
-                // Too tall to show whole: the field at the top and as much of
-                // what follows it as fits, its hint first.
-                let end = min(span.maxY, field.minY + visible.height - 16)
-                r = CGRect(x: field.minX, y: field.minY, width: field.width, height: max(field.height, end - field.minY)).insetBy(dx: 0, dy: -8)
-            }
-        }
+        let (field, cell) = shown(node, rect: rect, in: sv, fitting: visible.height)
+        let air: CGFloat = !cell && field.height <= visible.height + 0.5 ? min(8, max(0, (visible.height - field.height) / 2)) : 0
+        let r = Self.aired(field, in: visible, air: air, scale: sv.traitCollection.displayScale)
         var o = sv.contentOffset
-        if r.maxY > visible.maxY { o.y += r.maxY - visible.maxY } else if r.minY < visible.minY { o.y -= visible.minY - r.minY }
-        if r.maxX > visible.maxX { o.x += r.maxX - visible.maxX } else if r.minX < visible.minX { o.x -= visible.minX - r.minX }
+        if visible.height > 0 {
+            o.y += Self.revealShift(lo: r.minY, hi: r.maxY, visLo: visible.minY, visHi: visible.maxY)
+        }
+        if visible.width > 0, !editingFitsHorizontally(node, rect: rect, in: sv, visible: visible, scale: sv.traitCollection.displayScale) {
+            o.x += Self.revealShift(lo: r.minX, hi: r.maxX, visLo: visible.minX, visHi: visible.maxX)
+        }
         // A field at the end of the content, under a bar pinned over it, has no
         // offset that shows it above the bar: the scroller takes room below
         // its content for as long as the keyboard is up (`PinnedRoom`), and
@@ -245,8 +241,7 @@ extension Presenter {
     /// sample when the kernel reports `nil` on a vertical scroller). Replaces the held room from
     /// the clamped base start and raw base upper bound before scrolling, granting no extra range
     /// when no placement within those bounds shows the target.
-    private func showWriterHeld(_ node: NodeView, rect: CGRect?, in sv: UIScrollView, owner: NodeView, keep: Bool) -> Bool {
-        let field = node.convert(rect ?? node.bounds, to: sv)
+    private func showWriterHeld(_ node: NodeView, rect: CGRect?, in sv: UIScrollView, owner: NodeView) -> Bool {
         let previousRoom = owner.extras?.pinnedRoom ?? 0
         let basePort = owner.scrollPortInsets(sv)
         let minY = -sv.adjustedContentInset.top
@@ -264,7 +259,7 @@ extension Presenter {
         let visibleRight = baseBounds.maxX - basePort.right
         let visibleTop = baseBounds.minY + basePort.top
         let baseBottom = baseBounds.maxY - basePort.bottom
-        let borderBottom = owner.devicePixels(owner.number("border_width_bottom", owner.number("border_width")))
+        let borderBottom = owner.portBorder.bottom
         let keyboardShown = keyboardShownForEditor
         let raisedBottom: CGFloat
         if keyboardShown {
@@ -287,27 +282,20 @@ extension Presenter {
             height: max(0, raisedBottom - visibleTop)
         )
 
+        let (field, cell) = shown(node, rect: rect, in: sv, fitting: visible.height)
         let canFitTarget = visible.width > 0 && visible.height > 0 && field.height <= visible.height + 0.5
-        let air: CGFloat = canFitTarget ? min(8, max(0, (visible.height - field.height) / 2)) : 0
-        var r = field.insetBy(dx: 0, dy: -air)
-        if keep, canFitTarget, let span = Self.kept(node, field: field, in: sv) {
-            if span.height + 16 <= visible.height {
-                r = CGRect(x: field.minX, y: span.minY, width: field.width, height: span.height).insetBy(dx: 0, dy: -8)
-            } else if span.maxY > field.maxY {
-                let end = min(span.maxY, field.minY + visible.height - 16)
-                r = CGRect(x: field.minX, y: field.minY, width: field.width, height: max(field.height, end - field.minY)).insetBy(dx: 0, dy: -air)
-            }
-        }
+        let air: CGFloat = canFitTarget && !cell ? min(8, max(0, (visible.height - field.height) / 2)) : 0
+        let scale = max(1, sv.traitCollection.displayScale)
+        let r = Self.aired(field, in: visible, air: air, scale: scale)
 
         var o = CGPoint(x: startX, y: startY)
         if visible.height > 0 {
-            if r.maxY > visible.maxY { o.y += r.maxY - visible.maxY } else if r.minY < visible.minY { o.y -= visible.minY - r.minY }
+            o.y += Self.revealShift(lo: r.minY, hi: r.maxY, visLo: visible.minY, visHi: visible.maxY)
         }
-        if visible.width > 0 {
-            if r.maxX > visible.maxX { o.x += r.maxX - visible.maxX } else if r.minX < visible.minX { o.x -= visible.minX - r.minX }
+        if visible.width > 0, !editingFitsHorizontally(node, rect: rect, in: sv, visible: visible, scale: scale) {
+            o.x += Self.revealShift(lo: r.minX, hi: r.maxX, visLo: visible.minX, visHi: visible.maxX)
         }
 
-        let scale = max(1, sv.traitCollection.displayScale)
         let canGrantRoom = keyboardShown && canFitTarget && raisedByPinned
         let oBase = CGPoint(
             x: PixelGrid.clamp(o.x, minX, clampedMaxX, scale: scale),
@@ -381,30 +369,65 @@ extension Presenter {
         return true
     }
 
-    /// From the node's row to the end of its section, in `sv`'s content
-    /// space: in a grouped list, the rest of the list's section (its cells,
-    /// laid out or not); elsewhere, the rest of the nearest `section`, `form`
-    /// or `fieldset` around the node inside the scroller, else of its parent.
-    static func kept(_ node: NodeView, field: CGRect, in sv: UIScrollView) -> CGRect? {
-        if let list = sv as? UICollectionView {
-            var at: UIView? = node
-            while let view = at, view.superview !== list { at = view.superview }
-            guard let cell = at as? UICollectionViewCell, let path = list.indexPath(for: cell) else { return nil }
-            let count = list.numberOfItems(inSection: path.section)
-            guard count > 0, let last = list.layoutAttributesForItem(at: IndexPath(item: count - 1, section: path.section)) else { return nil }
-            return CGRect(x: cell.frame.minX, y: cell.frame.minY, width: cell.frame.width, height: max(0, last.frame.maxY - cell.frame.minY))
-        }
-        var group: NodeView?, at = node.superview
-        while let view = at, view !== sv {
-            if let box = view as? NodeView {
-                group = group ?? box
-                if ["section", "form", "fieldset"].contains(box.props["semanticTag"] ?? "") { group = box; break }
+    /// What a reveal shows of the node (or `rect` in it), in `sv`'s content
+    /// space, and whether it is a cell: in a grouped list the cell of its
+    /// row, UIKit's unit, where a port of `height` can hold all of it, so a
+    /// hint in the row comes with the field; else the node.
+    private func shown(_ node: NodeView, rect: CGRect?, in sv: UIScrollView, fitting height: CGFloat) -> (CGRect, cell: Bool) {
+        let own = node.convert(rect ?? node.bounds, to: sv)
+        guard rect == nil, sv is UICollectionView,
+              let cell = sequence(first: node as UIView, next: \.superview).first(where: { $0.superview === sv }) as? UICollectionViewCell,
+              cell.frame.height <= height + 0.5
+        else { return (own, false) }
+        return (own.union(cell.frame), true)
+    }
+
+    /// Whether `node`'s editing area (excluding trailing field chrome/padding) already fits inside
+    /// `visible` horizontally, so bottom-keyboard avoidance keeps `contentOffset.x` unchanged (#3514).
+    private func editingFitsHorizontally(_ node: NodeView, rect: CGRect?, in sv: UIScrollView, visible: CGRect, scale: CGFloat) -> Bool {
+        guard rect == nil, visible.width > 0 else { return false }
+        let slack = 0.5 / max(1, scale)
+        let box: CGRect
+        if let field = node.field {
+            box = field.bounds.width > 0
+                ? field.convert(field.editingRect(forBounds: field.bounds), to: sv)
+                : node.convert(node.kernelContentBox ?? node.contentBox(), to: sv)
+        } else if let textArea = node.textArea {
+            box = textArea.bounds.width > 0
+                ? textArea.convert(textArea.bounds.inset(by: textArea.textContainerInset), to: sv)
+                : node.convert(node.kernelContentBox ?? node.contentBox(), to: sv)
+            if let end = textArea.selectedTextRange?.end {
+                let caret = textArea.caretRect(for: end)
+                if !caret.isNull, !caret.isInfinite {
+                    let caretInSV = textArea.convert(caret, to: sv)
+                    if caretInSV.minX < visible.minX - slack || caretInSV.maxX > visible.maxX + slack { return false }
+                }
             }
-            at = view.superview
+        } else {
+            return false
         }
-        guard let group else { return nil }
-        let box = group.convert(group.bounds, to: sv)
-        return CGRect(x: box.minX, y: field.minY, width: box.width, height: max(field.height, box.maxY - field.minY))
+        guard box.width > 0 else { return false }
+        return box.minX >= visible.minX - slack && box.maxX <= visible.maxX + slack
+    }
+
+    /// `target` as it is where `visible` shows it whole, to half a device
+    /// pixel, so the scroller does not move, as a UIKit table or a SwiftUI
+    /// `Form` does not; else with `air` above and below it.
+    private static func aired(_ target: CGRect, in visible: CGRect, air: CGFloat, scale: CGFloat) -> CGRect {
+        let slack = 0.5 / max(1, scale)
+        let whole = target.minY >= visible.minY - slack && target.maxY <= visible.maxY + slack
+        return whole ? target : target.insetBy(dx: 0, dy: -air)
+    }
+
+    /// Scroll offset shift along one axis to bring `[lo, hi]` into `[visLo, visHi]`.
+    /// When the target is larger than the port (`hi - lo > visHi - visLo`), aligns its far edge
+    /// (`hi` to `visHi`), the fixed point of `UIScrollView.scrollRectToVisible`, so repeated reveal
+    /// passes over a grouped list converge without alternating between top and bottom.
+    private static func revealShift(lo: CGFloat, hi: CGFloat, visLo: CGFloat, visHi: CGFloat) -> CGFloat {
+        if hi - lo > visHi - visLo { return hi - visHi }
+        if hi > visHi { return hi - visHi }
+        if lo < visLo { return lo - visLo }
+        return 0
     }
 }
 
@@ -671,8 +694,17 @@ extension Presenter {
         if frame.maxY > visible.maxY { y += frame.maxY - visible.maxY } else if frame.minY < visible.minY { y -= visible.minY - frame.minY }
         y = min(max(y, -insets.top), max(-insets.top, list.contentSize.height + insets.bottom - list.bounds.height))
         let offset = PixelGrid.offset(CGPoint(x: list.contentOffset.x, y: y), in: list)
-        if ExactEnv.agentFreezes { list.contentOffset = offset } else { UIView.animate(withDuration: 0.25) { list.contentOffset = offset } }
-        carryRows(laying: list)
+        // Jump with the destination cells when the two ports do not overlap. UIKit lays out the
+        // destination immediately, so animating the offset through the intervening space shows no cells.
+        if ExactEnv.agentFreezes || abs(offset.y - list.contentOffset.y) >= visible.height {
+            UIView.performWithoutAnimation {
+                list.contentOffset = offset
+                carryRows(laying: list)
+            }
+        } else {
+            UIView.animate(withDuration: 0.25) { list.contentOffset = offset }
+            carryRows(laying: list)
+        }
     }
 
     /// The grouped list cell `node` is carried in: its collection view, the

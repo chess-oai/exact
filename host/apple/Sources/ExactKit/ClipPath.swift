@@ -37,17 +37,23 @@ extension NodeView {
     /// clip-path instead of dropping it when CALayer's circular fast path fails.
     var ellipticalClip: CGPath? {
         #if os(macOS)
-        let backdrop = layer?.backgroundFilters?.isEmpty == false
+        let backdrop = (backdropStand ?? layer)?.backgroundFilters?.isEmpty == false
+        let clips = clipsToBounds || clipBox != nil || materialClipsContent || backdrop || (frameHolder != nil && overflowClips)
         #else
-        let backdrop = false
+        let clips = clipsToBounds || clipBox != nil || materialClipsContent
         #endif
-        guard clipsToBounds || clipBox != nil || backdrop else { return nil }
+        return ellipticalClipPath(clips: clips)
+    }
+
+    func ellipticalClipPath(clips: Bool, uniform: Bool = false) -> CGPath? {
+        guard clips else { return nil }
         let sizes = cornerSizes(in: bounds)
-        guard let first = sizes.first else { return nil }
+        guard let first = sizes.first, sizes.contains(where: { $0.width > 0 && $0.height > 0 }) else { return nil }
         // Core Animation's corner radius is one circular radius: an
-        // elliptical corner, or corners that differ (a chat bubble's 18 and 4
-        // where it joins its run), clip through this outline instead.
-        guard !(first.width == first.height && sizes.allSatisfy({ $0 == first })) else { return nil }
+        // elliptical corner, corners that differ (a chat bubble's 18 and 4
+        // where it joins its run), or a drawn box whose layer has no radius
+        // (`uniform`) clip through this outline instead.
+        guard uniform || !(first.width == first.height && sizes.allSatisfy({ $0 == first })) else { return nil }
         return BorderPaint.roundedRect(bounds, sizes)
     }
 
@@ -55,7 +61,17 @@ extension NodeView {
     /// over the clip's outline (`BoxMaskIOS.swift`, `BoxMaskMac.swift`) — for
     /// a filtered box's picture.
     func resolvedClipMask() -> CALayer? {
-        let outline = clipBox == nil ? shapedOutline() : nil
+        #if os(macOS)
+        let outline = clipBox == nil && !materialClipsContent && frameHolder?.clipView == nil ? overflowShapedOutline() : nil
+        #else
+        // Keep the outline even where the layer's own radius rounds the
+        // corners, which `applyBoxMask` leaves to the radius: a filtered
+        // box's clip is chosen as a batch ends, before the box displays its
+        // new style and its layer takes the new corners. It masks the
+        // picture, which `BoxFilter` draws with a partial radius cleared, or,
+        // under a lone `opacity()`, the box itself.
+        let outline = clipBox == nil && !materialClipsContent ? shapedOutline() : nil
+        #endif
         let image = style["mask_image"]
         #if os(macOS)
         let scale = pixelScale ?? 2
@@ -84,6 +100,11 @@ final class BoxMaskState {
         var image: BatchValue?, clip: BatchValue?, outline: CGPath?, size: CGSize, dark: Bool
         var scale: CGFloat, tint: [[Double]]?
         var clipBox: Bool, filter: Bool, material: Bool, materialOutline: CGPath?
+        var holder: Bool = false
+        var holderClip: Bool = false
+        var stand: Bool = false
+        var standOutline: CGPath?
+        var caster: Bool = false
     }
     struct FilterKey: Equatable {
         var image: BatchValue?, clip: BatchValue?, outline: CGPath?
@@ -97,6 +118,8 @@ final class BoxMaskState {
     var filterMask: CALayer?
     var layerMask: CALayer?
     var boxMask: CALayer?
+    var standMask: CALayer?
+    var casterMask: CALayer?
     var effectMask: AnyObject?
     /// The clip's shape layer while it is the layer's own mask ([`NodeView.noteClipLayer`]).
     weak var clipLayer: CAShapeLayer?
@@ -110,12 +133,6 @@ final class BoxMaskState {
         return s
     }
 }
-
-package protocol ClipPathProviding: AnyObject {
-    var presentedClipPath: CGPath? { get }
-}
-
-extension NodeView: ClipPathProviding {}
 
 extension NodeView {
     /// Tell the box animations where the clip is (LLP 1003.003 D7): `mask`

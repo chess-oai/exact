@@ -29,7 +29,10 @@ mod owned;
 pub(crate) use owned::declared_name;
 mod password;
 mod pending;
-pub use password::{password_fields, shown_value, MASKED};
+pub use password::{
+    has_mask_payload, mask as mask_passwords, mask_state_request, password_fields, shown_value,
+    MASKED,
+};
 mod place;
 mod row;
 /// A row's value as `node` prints it: the JS target's inspect table (LLP 1122 T2b) writes the same words.
@@ -65,6 +68,9 @@ pub fn carried() -> bool {
 pub fn handle<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
     if faults::source_hold_refusal(request).is_some() {
         return tagged(runner, faults::faults(runner, request));
+    }
+    if field_str(request, "op").as_deref() == Some("state") && has_mask_payload(request) {
+        return mask_state_request(runner, request);
     }
     let reply = match field_str(request, "op").as_deref() {
         Some("tree") => tree_request(runner, request),
@@ -819,6 +825,9 @@ pub fn state_with<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
 /// Read committed state, evaluating the sound journal at the observation time.
 /// The request's `passwords` is the text its host's password editors hold.
 pub fn state_at<D: DataSource>(runner: &Runner<D>, request: &str, observed_ms: f64) -> String {
+    if has_mask_payload(request) {
+        return mask_state_request(runner, request);
+    }
     match password::editor_passwords(request) {
         Some(passwords) => state_masking(runner, request, observed_ms, passwords),
         None => error("state: passwords must be an array of strings"),

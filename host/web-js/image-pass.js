@@ -18,6 +18,7 @@ export const image = e => {
       Dirty.delete(e);
       PendingConnect.delete(e);
       ScaleDown.delete(e);
+      Late?.delete(e);
       e.$app = null;
       e.$appPending = 0;
       e.$appSeq = (e.$appSeq ?? 0) + 1;
@@ -26,18 +27,14 @@ export const image = e => {
 };
 
 let Pending = false, RefreshAll = true, Observer = null, Root = null;
-const OBSERVED_ATTRS = [
-  "class", "style", "dir", "role", "disabled", "popover", "navigationkey",
-  "aria-selected", "aria-checked", "aria-controls", "navigationpresentation",
-  "data-symbol-path", "data-symbol-fill", "data-symbol-mirror",
-  "data-symbol-viewbox", "data-symbol-nonzero", "data-symbol-evenodd",
-  "data-symbol-source", "data-symbol-sized", "data-button-style", "data-exact-text",
-  "data-exact-bar", "data-exact-sidebar", "data-exact-sidebar-tabs",
-  "data-exact-said", "data-exact-open", "data-exact-chooser", "data-exact-held",
-  "data-exact-site", "data-exact-in-sheet", "data-exact-on",
-  "data-exact-width", "data-exact-height", "data-x-modes", "data-x-accent",
-  "data-x-lc", "data-x-pin", "data-x-b", "data-x-scrub", "data-destructive",
-];
+const OBSERVED_ATTRS = (
+  "class style dir role disabled popover navigationkey aria-selected aria-checked aria-controls navigationpresentation " +
+  "data-symbol-path data-symbol-fill data-symbol-mirror data-symbol-viewbox data-symbol-nonzero data-symbol-evenodd " +
+  "data-symbol-source data-symbol-sized data-button-style data-exact-text data-exact-bar data-exact-sidebar " +
+  "data-exact-sidebar-tabs data-exact-said data-exact-open data-exact-chooser data-exact-held data-exact-site " +
+  "data-exact-in-sheet data-exact-on data-exact-width data-exact-height data-x-modes data-x-accent data-x-lc " +
+  "data-x-pin data-x-b data-x-scrub data-destructive"
+).split(" ");
 function markSubtree(node) {
   if (RefreshAll || !Images.size) return false;
   if (node === Root) { RefreshAll = true; return true; }
@@ -53,13 +50,14 @@ function markSubtree(node) {
 function absorb(records) {
   let hit = false;
   const seen = new Set();
+  const isSheet = n => n.localName === "style" || n.localName === "link";
+  const pressLabel = n => n?.hasAttribute?.("data-exact-text") && n.parentElement?.matches?.("button, [data-exact-on~='press']");
   for (const m of records) {
     if (RefreshAll) return true;
     const t = m.target;
     if (m.type === "attributes") {
       if (t === document.documentElement || m.attributeName === "data-exact-sidebar" || m.attributeName === "data-exact-sidebar-tabs" || m.attributeName === "data-x-scrub") {
-        RefreshAll = true;
-        return true;
+        return (RefreshAll = true);
       }
       if (seen.has(t)) continue;
       seen.add(t);
@@ -72,16 +70,10 @@ function absorb(records) {
       }
     } else if (m.type === "childList") {
       if (t === document.head) {
-        if ([...m.addedNodes, ...m.removedNodes].some(n => n.localName === "style" || n.localName === "link")) {
-          RefreshAll = true;
-          return true;
-        }
+        if ([...m.addedNodes, ...m.removedNodes].some(isSheet)) return (RefreshAll = true);
         continue;
       }
-      if (t.parentNode === document.head && (t.localName === "style" || t.localName === "link")) {
-        RefreshAll = true;
-        return true;
-      }
+      if (t.parentNode === document.head && isSheet(t)) return (RefreshAll = true);
       if (m.addedNodes.length) {
         if (PendingConnect.size) hit = true;
         // Connected subtrees moved into a new context (e.g., portals) may inherit new font/scale/direction.
@@ -89,18 +81,13 @@ function absorb(records) {
       }
       if (t.localName === "button" || t.localName === "header" || t.hasAttribute?.("data-exact-on")) {
         if (markSubtree(t)) hit = true;
-      } else if (t.hasAttribute?.("data-exact-text") && t.parentElement?.matches?.("button, [data-exact-on~='press']")) {
+      } else if (pressLabel(t)) {
         if (markSubtree(t.parentElement)) hit = true;
       }
     } else if (m.type === "characterData") {
       const p = t.parentElement;
-      if (p?.parentNode === document.head && p.localName === "style") {
-        RefreshAll = true;
-        return true;
-      }
-      if (p?.hasAttribute?.("data-exact-text") && p.parentElement?.matches?.("button, [data-exact-on~='press']")) {
-        if (markSubtree(p.parentElement)) hit = true;
-      }
+      if (p?.parentNode === document.head && p.localName === "style") return (RefreshAll = true);
+      if (pressLabel(p) && markSubtree(p.parentElement)) hit = true;
     }
   }
   return hit;
@@ -120,11 +107,12 @@ function flush() {
   const liveObserver = !!Root && typeof Observer?.takeRecords === "function";
   if (liveObserver) absorb(Observer.takeRecords());
   if (!Images.size) { RefreshAll = false; Dirty.clear(); PendingConnect.clear(); return; }
+  if (Late && document.visibilityState !== "visible") { for (const el of Late) Dirty.add(el); Late.clear(); }
   if (RefreshAll || !liveObserver) {
     runFullRefresh();
   } else {
-    if (PendingConnect.size) for (const el of PendingConnect) if (el.isConnected) { PendingConnect.delete(el); Dirty.add(el); }
-    if (ScaleDown.size) for (const el of ScaleDown) Dirty.add(el);
+    for (const el of PendingConnect) if (el.isConnected) { PendingConnect.delete(el); Dirty.add(el); }
+    for (const el of ScaleDown) Dirty.add(el);
     if (!Dirty.size) return;
     const targets = [];
     for (const el of Dirty) if (el.isConnected) targets.push(el); else PendingConnect.add(el);
@@ -193,7 +181,7 @@ function scheduleAll() {
 // A raster with a `-exact-tint-color` is a template (element_symbol.rs `tinted_raster`, LLP 1011 §3): its alpha masks
 // the tint, by the page's rule for `data-exact-tinted` (index.html). A source that becomes a raster takes the mark and
 // its file as the mask; one that becomes a symbol (or no tint) drops them, and what `tintFit` wrote.
-const TEMPLATE = ["mask-image", "mask-size", "mask-position", "--exact-tint-fit"];
+const TEMPLATE = "mask-image mask-size mask-position --exact-tint-fit".split(" ");
 // What the build says of its sheet (symbols.rs `Sheet`), so that no pass reads a rule: the classes whose rule declares
 // `--exact-tint`, and a selector for every picture a rule can fit by its box, which is a rule whose `--exact-tint-size`
 // is a `var()` (css.rs writes it for `scale-down`), by its class or, for a breakpoint's rule, its `data-exact-media`
@@ -271,7 +259,7 @@ export function watch(refresh) {
       attributes: true, subtree: true, childList: true, characterData: true, attributeFilter: OBSERVED_ATTRS,
     });
     if (document.documentElement) Observer.observe(document.documentElement, {
-      attributes: true, attributeFilter: ["dir", "style", "class", "data-x-scrub", "data-x-modes"],
+      attributes: true, attributeFilter: "dir style class data-x-scrub data-x-modes".split(" "),
     });
     if (document.head) Observer.observe(document.head, {
       childList: true, subtree: true, characterData: true,

@@ -226,7 +226,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// Forget a row's engine values once it rests.
-    fn rest_text_axis(&mut self, view: ViewId, row: Row, target: &Shown) {
+    pub(super) fn rest_text_axis(&mut self, view: ViewId, row: Row, target: &Shown) {
         let axes = &mut *self.text_axes;
         let Some(engine) = axes.engine.as_mut() else {
             return;

@@ -1175,3 +1175,43 @@ fn non_optional_style_rows_with_none_arms_stay_accepted_on_slot_chain() {
         );
     }
 }
+
+#[test]
+fn type_token_math_size_on_slot_chain_is_accepted() {
+    let dir = Dir::new("type-math-slot");
+    let at = "app/node_modules/@acme/lib";
+    dir.write(
+        &format!("{at}/package.json"),
+        r#"{"name":"@acme/lib","version":"1.0.0","private":true,"exports":{".":"./index.contract"}}"#,
+    );
+    dir.write(
+        &format!("{at}/lib.forma"),
+        "forma lib\n\ntheme\n  lib.section: type = max(23px, 1.3529rem)/1.2174 \"Some Family\"\n  lib.capped: type = min(-exact-subheadline, 24px)/1.2 system-ui\n",
+    );
+    dir.write(
+        &format!("{at}/index.contract"),
+        "component Card\n  slot\n  view\n    column font=\"lib.section\"\n      column font=\"lib.capped\"\n        children\n",
+    );
+    dir.write("app/app.forma", APP_DESIGN);
+    let app = dir.write(
+        "app/app.contract",
+        "use Card from \"@acme/lib\"\n\ncomponent App\n  view\n    Card()\n      text \"fill\"\n",
+    );
+    let src = std::fs::read_to_string(&app).unwrap();
+    let errs = match contract::compile_path_source_all(Path::new(&app), &src, false) {
+        Ok(_) => Vec::new(),
+        Err(all) => all,
+    };
+    assert!(errs.is_empty(), "{errs:?}");
+
+    // A zero-evaluating math font-size is still denied on a slot chain.
+    assert!(
+        contract_lower::anatomy::slot::denied("font-size", "min(0px, 1rem)").is_some(),
+        "zero-room math font-size must be denied"
+    );
+    assert!(contract_lower::anatomy::slot::denied("font-size", "max(23px, 1.3529rem)").is_none());
+    assert!(
+        contract_lower::anatomy::slot::denied("font-size", "min(-exact-subheadline, 24px)")
+            .is_none()
+    );
+}

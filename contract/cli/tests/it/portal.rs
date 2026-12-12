@@ -41,8 +41,10 @@ fn what_no_placement_could_move_is_refused() {
         // A dialog and a popover are presented, a route projected.
         ("      dialog portal=\"a\"\n        text \"Hi\"\n      box id=\"a\"\n", "lower-portal-mover"),
         ("      box popover=\"auto\" id=\"m\" portal=\"a\"\n      box id=\"a\"\n", "lower-portal-mover"),
-        // A destination that is a control, has a role, or is the mover itself or inside it.
+        // A destination that is a control, inside a button, has a role, or is the mover itself or inside it.
         ("      button id=\"a\"\n        text \"Go\"\n      box portal=\"a\"\n", "lower-portal-target"),
+        ("      button\n        column\n          box id=\"a\"\n      box portal=\"a\"\n", "lower-portal-target"),
+        ("      link\n        column\n          box id=\"a\"\n      box portal=\"a\"\n", "lower-portal-target"),
         ("      box id=\"a\" role=\"group\"\n      box portal=\"a\"\n", "lower-portal-target"),
         ("      box portal=\"a\"\n        box id=\"a\"\n", "lower-portal-target"),
         ("      box id=\"a\" portal=\"a\"\n", "lower-portal-target"),
@@ -104,6 +106,8 @@ fn what_placement_decides_compiles() {
         "      box id=\"a\" popover=none\n      box portal=\"a\"\n",
         "      box id=\"a\" popover=(on ? some(\"auto\") : none)\n      box portal=\"a\"\n",
         "      box popover=none portal=\"a\"\n      box id=\"a\"\n",
+        // A button with an href is an HTML `<a>`, not a `<button>`.
+        "      button href=\"https://example.com\"\n        column\n          box id=\"a\"\n      box portal=\"a\"\n",
     ] {
         assert_eq!(refusal(view), None, "{view}");
     }
@@ -609,4 +613,34 @@ fn a_mover_whose_parent_loses_holds_while_its_destination_unmounts_survives_and_
     // Runner is healthy and moves `e` back once `p` holds again and `dest` returns.
     r.act("unflip", vec![]).unwrap();
     assert_eq!(parent(&r, e), view(&r, "dest"));
+}
+
+#[test]
+fn a_box_inside_a_button_cannot_receive_moved_content() {
+    let mut r = boot(
+        r#"component App
+  state target = "inner"
+  action to_dock
+    target = "dock"
+  view
+    column
+      box id="dock" testId="dock"
+      button
+        column
+          box id="inner" testId="inner"
+      box portal=target testId="m"
+        text "Moved"
+"#,
+    );
+    let inner = view(&r, "inner").unwrap();
+    let m = view(&r, "m").unwrap();
+    assert_eq!(parent(&r, m), None, "a box inside a button refuses content");
+    assert!(r.kernel().node(inner).unwrap().children().is_empty());
+    let journal: Vec<_> = r.journal().collect();
+    assert!(
+        journal.iter().any(|l| l.contains("inside a button")),
+        "{journal:?}"
+    );
+    r.act("to_dock", vec![]).unwrap();
+    assert_eq!(parent(&r, m), view(&r, "dock"));
 }

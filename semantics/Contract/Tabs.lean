@@ -26,6 +26,23 @@ def tabLiteral : Expr → Expr
   | .typed e _ => tabLiteral e
   | e => e
 
+mutual
+/-- A string constant through typed ascriptions and constant templates
+(`contract/lower/src/values/templates.rs`). -/
+def tabString : Expr → Option String
+  | .typed e _ => tabString e
+  | .str s => .some s
+  | .template parts => tabStringParts parts
+  | _ => .none
+
+def tabStringParts : List Expr → Option String
+  | [] => .some ""
+  | p :: ps => do
+    let a ← tabString p
+    let b ← tabStringParts ps
+    pure (a ++ b)
+end
+
 /-- Whether a panel below this element belongs to a navigation root. -/
 def tabScope (tabs first : Bool) (props : List (String × Expr)) : Bool :=
   if (lookupField "navigationKey" props).isSome then
@@ -71,7 +88,7 @@ def TabCx.next (cx : TabCx) (first : Bool := false) : TabCx :=
 def TabCx.element (cx : TabCx) (props : List (String × Expr))
     (values : List (String × Value)) : TabInfo :=
   let path := (cx.enter).path
-  let panel := cx.tabs && ((lookupField "role" props).map tabLiteral matches .some (.str "tabpanel"))
+  let panel := cx.tabs && (lookupField "role" props).bind tabString == .some "tabpanel"
   let values := if cx.first && (lookupField "navigationKey" props).isSome &&
       (lookupField "navigationBack" props).isNone then
     values ++ [("navigationBack", .str "")]

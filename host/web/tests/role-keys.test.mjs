@@ -182,14 +182,66 @@ check('a letter in a menu moves the focus to the item it starts', () => inChrome
     await key(name);
     return evaluate('[document.activeElement.id, consumed, pressed.splice(0).length]');
   };
-  expect(await typed('d')).toEqual(['Data', true, 0]);
-  expect(await typed('d')).toEqual(['Dora', true, 0]);
-  expect(await typed('d')).toEqual(['Data', true, 0]);
+  for (const id of ['Data', 'Dora', 'Data']) expect(await typed('d')).toEqual([id, true, 0]);
   expect(await typed('a', 600)).toEqual(['Ada', true, 0]);
   expect(await typed('D', 600)).toEqual(['Data', true, 0]);
   expect(await typed('o')).toEqual(['Dora', true, 0]);
   expect(await typed('z', 600)).toEqual(['Dora', false, 0]);
   expect(await typed(' ', 600)).toEqual(['Dora', false, 1]);
+
+  // Menu arrows, Home/End and type-ahead skip rows disabled by an ancestor <fieldset disabled>
+  // (while keeping a button inside the fieldset's first <legend>, which HTML leaves enabled).
+  const fs = (id, children) => ({ id, tag: 'fieldset', attrs: { disabled: true }, children });
+  await evaluate(`mount(${JSON.stringify({
+    id: 'fs-menu', role: 'menu', children: [
+      fs('fs-top', [item('TopDisabled')]),
+      item('Alpha'),
+      fs('fs-mid', [{ id: 'leg', tag: 'legend', children: [item('BetaLegend')] }, item('CharlieDisabled'), item('DeltaDisabled')]),
+      item('DoraEnabled'),
+      fs('fs-end', [item('EndDisabled')]),
+    ],
+  })}, false); document.getElementById('Alpha').focus()`);
+  await key('ArrowDown'); expect(await evaluate('document.activeElement.id')).toBe('BetaLegend');
+  await key('ArrowDown'); expect(await evaluate('document.activeElement.id')).toBe('DoraEnabled');
+  await key('ArrowUp'); expect(await evaluate('document.activeElement.id')).toBe('BetaLegend');
+  await key('End'); expect(await evaluate('document.activeElement.id')).toBe('DoraEnabled');
+  await key('Home'); expect(await evaluate('document.activeElement.id')).toBe('Alpha');
+  expect(await typed('c', 600)).toEqual(['Alpha', false, 0]);
+  expect(await typed('d', 600)).toEqual(['DoraEnabled', true, 0]);
+
+  // Type-ahead buffers are scoped to one menu (and its opening): switching to a submenu or reopening
+  // within 500 ms starts fresh, and Space activates instead of appending to the previous menu's buffer.
+  await evaluate(`(() => {
+    const root = document.getElementById('exact-root');
+    const makeMenu = (id, labels) => {
+      const m = document.createElement('div'); m.id = id; m.setAttribute('role', 'menu');
+      for (const label of labels) {
+        const b = document.createElement('button'); b.id = id + '-' + label; b.setAttribute('role', 'menuitem'); b.textContent = label;
+        m.append(b);
+      }
+      return m;
+    };
+    const outer = makeMenu('outer', ['Alpha', 'Bravo']);
+    const sub = makeMenu('sub', ['Apple', 'Banana', 'Cherry', '🍎Red', '🍎Green']);
+    outer.exactOpened = 1; sub.exactOpened = 2;
+    root.replaceChildren(outer, sub);
+    document.getElementById('outer-Alpha').focus();
+    pressed.length = 0;
+  })()`);
+  expect(await typed('b')).toEqual(['outer-Bravo', true, 0]);
+  await evaluate(`document.getElementById('sub-Cherry').focus()`);
+  // Within 500 ms in the submenu: 'a' matches Apple (not 'ba' -> Banana).
+  expect(await typed('a')).toEqual(['sub-Apple', true, 0]);
+  // Back in outer menu within 500 ms: Space activates instead of continuing the submenu's buffer.
+  await evaluate(`document.getElementById('outer-Bravo').focus()`);
+  expect(await typed(' ')).toEqual(['outer-Bravo', false, 1]);
+  // Reopening the same menu within 500 ms resets its buffer.
+  await evaluate(`document.getElementById('sub-Cherry').focus()`);
+  expect(await typed('b')).toEqual(['sub-Banana', true, 0]);
+  await evaluate(`document.getElementById('sub').exactOpened = 3; document.getElementById('sub-Cherry').focus()`);
+  expect(await typed('a')).toEqual(['sub-Apple', true, 0]);
+  expect(await typed('🍎', 600)).toEqual(['sub-🍎Red', true, 0]);
+  expect(await typed('🍎')).toEqual(['sub-🍎Green', true, 0]);
 }), 60000);
 
 // #3621: on the web JS target, ArrowDown and ArrowUp on a focused menu button open a closed `role="menu"` popover
@@ -1078,7 +1130,22 @@ check('ArrowDown and ArrowUp on a menu button open the menu at its first and las
         item.dataset.testid = id; item.textContent = id; item.style.cssText = 'display:block;width:80px;height:25px;' + extra;
         rot45Pop.append(item);
       }
-      root.append(btn, pop, leadBtn, leadPop, hidBtn, hidPop, rotBtn, rotPop, tyBtn, tyPop, rot45Btn, rot45Pop);
+      const mkPersp = (id, tid, left, popCss, boxId, boxCss, pref) => {
+        const b = document.createElement('button'), p = document.createElement('div'), box = document.createElement('div');
+        b.setAttribute('popovertarget', id); b.dataset.testid = tid; b.textContent = tid; b.style.cssText = 'position:absolute;top:1480px;left:' + left + 'px';
+        p.id = id; p.setAttribute('popover', 'auto'); p.setAttribute('role', 'menu');
+        p.style.cssText = 'position:absolute;inset:auto;top:1520px;left:' + left + 'px;margin:0;padding:0;border:0;' + popCss;
+        if (boxId) box.id = boxId; box.style.cssText = boxCss;
+        for (let i = 1; i <= 15; i++) {
+          const item = document.createElement('button');
+          item.dataset.testid = pref + i; item.textContent = pref + i; item.style.cssText = 'display:block;width:100%;height:30px;margin:0;padding:0;border:0';
+          box.append(item);
+        }
+        p.append(box); return [b, p];
+      };
+      root.append(btn, pop, leadBtn, leadPop, hidBtn, hidPop, rotBtn, rotPop, tyBtn, tyPop, rot45Btn, rot45Pop,
+        ...mkPersp('m-scroll-persp', 'scroll-persp-btn', 340, 'perspective:400px;overflow:visible', 'm-scroll-persp-box', 'width:120px;height:60px;overflow-y:auto;translate:0 0 -400px', 'mp-'),
+        ...mkPersp('m-scroll-persp-in', 'scroll-persp-in-btn', 470, 'width:120px;height:60px;overflow-y:auto;perspective:400px', '', 'translate:0 0 -400px', 'mpi-'));
     })()`);
     await evaluate('window.scrollTo(0, 1440); document.querySelector("[data-testid=scroll-btn]").focus({ preventScroll: true })');
     await sendKey('ArrowUp');
@@ -1108,26 +1175,29 @@ check('ArrowDown and ArrowUp on a menu button open the menu at its first and las
     expect(scrollDown).toMatchObject({ scrollY: 1440, focused: 'msl-23', visible: true });
     expect(scrollDown.scrollTop).toBeGreaterThan(0);
     await sendKey('Escape');
-    // Overflow:hidden (programmatic scroll container), rotated overflow:auto menus, and transformed rows reveal the focused row in container coordinates without scrolling the page.
-    for (const [btnId, menuId, want] of [
-      ['scroll-hidden-btn', 'm-scroll-hidden', 'msh-5'],
-      ['scroll-rot-btn', 'm-scroll-rot', 'msr-5'],
-      ['scroll-ty-btn', 'm-scroll-ty', 'mty-2'],
-      ['scroll-rot45-btn', 'm-scroll-rot45', 'mr45-2'],
+    // Overflow:hidden (programmatic scroll container), rotated, transformed, and perspective-projected menu scrollers reveal the focused row in container coordinates without scrolling the page.
+    for (const [btnId, scrollerId, want, wantScrollTop] of [
+      ['scroll-hidden-btn', 'm-scroll-hidden', 'msh-5', null],
+      ['scroll-rot-btn', 'm-scroll-rot', 'msr-5', null],
+      ['scroll-ty-btn', 'm-scroll-ty', 'mty-2', null],
+      ['scroll-rot45-btn', 'm-scroll-rot45', 'mr45-2', null],
+      ['scroll-persp-btn', 'm-scroll-persp-box', 'mp-15', 390],
+      ['scroll-persp-in-btn', 'm-scroll-persp-in', 'mpi-15', 360],
     ]) {
       await evaluate(`window.scrollTo(0, 1440); document.querySelector("[data-testid=${btnId}]").focus({ preventScroll: true })`);
       await sendKey('ArrowUp');
       const revealed = await evaluate(`(() => {
-        const m = document.getElementById(${JSON.stringify(menuId)}), a = document.activeElement, mr = m.getBoundingClientRect(), ir = a.getBoundingClientRect();
+        const m = document.getElementById(${JSON.stringify(scrollerId)}), a = document.activeElement, mr = m.getBoundingClientRect(), ir = a.getBoundingClientRect();
         return {
           scrollY: Math.round(window.scrollY),
           focused: a?.dataset?.testid ?? null,
-          scrollTop: m.scrollTop,
+          scrollTop: Math.round(m.scrollTop),
           visible: ir.left >= mr.left - 0.5 && ir.right <= mr.right + 0.5 && ir.top >= mr.top - 0.5 && ir.bottom <= mr.bottom + 0.5,
         };
       })()`);
-      expect(revealed, menuId).toMatchObject({ scrollY: 1440, focused: want, visible: true });
-      expect(revealed.scrollTop, menuId).toBeGreaterThan(0);
+      expect(revealed, scrollerId).toMatchObject({ scrollY: 1440, focused: want, visible: true });
+      if (wantScrollTop !== null) expect(revealed.scrollTop, scrollerId).toBe(wantScrollTop);
+      else expect(revealed.scrollTop, scrollerId).toBeGreaterThan(0);
       await sendKey('Escape');
     }
     await evaluate('window.scrollTo(0, 0); document.body.style.height = ""');
@@ -1232,7 +1302,7 @@ check('ArrowDown and ArrowUp on a menu button open the menu at its first and las
       await evaluate(`if (window.origCheckVisibility) Element.prototype.checkVisibility = window.origCheckVisibility; document.querySelector('[data-testid=big-btn]')?.remove(); document.getElementById('m-big')?.remove();`);
     }
 
-    // Existing tablist navigation is unchanged: a tab inside a disabled fieldset keeps origin/main's radioUsable behavior.
+    // Tablist navigation skips a tab disabled by an ancestor <fieldset disabled>.
     await evaluate(`(() => {
       const root = document.getElementById('exact-root');
       const list = document.createElement('div');
@@ -1247,7 +1317,7 @@ check('ArrowDown and ArrowUp on a menu button open the menu at its first and las
     })()`);
     await focusButton('t-fs-1');
     await sendKey('ArrowRight');
-    expect(await evaluate('document.activeElement?.dataset?.testid ?? null')).toBe('t-fs-1');
+    expect(await evaluate('document.activeElement?.dataset?.testid ?? null')).toBe('t-fs-3');
   } finally {
     await session?.close();
     server?.close();
@@ -1421,7 +1491,7 @@ test('a dialog-only production build leaves out ROVING and omits menu-button arr
     const leftOut = JSON.parse(readPlainFile(resolve(dist, '.gen', 'left-out.json'), 'utf8'));
     expect(leftOut).toContain('ROVING');
     const js = readdirSync(dist).filter(f => f.endsWith('.js')).map(f => readPlainFile(resolve(dist, f), 'utf8')).join('\n');
-    for (const token of ['openMenuButton', 'popoverTargetElement', 'commandForElement', 'revealInMenu', 'linearTransform', 'trackingToggle', 'pendingMenuKey', 'menuArrow']) {
+    for (const token of ['openMenuButton', 'popoverTargetElement', 'commandForElement', 'revealInMenu', 'linearTransform', 'trackingToggle', 'pendingMenuKey', 'menuArrow', 'watchMenuHover']) {
       expect(js.includes(token), token).toBe(false);
     }
   } finally {

@@ -284,12 +284,16 @@ extension CollectionHost {
         if entries[node.id]?.snapshot.horizontal ?? false {
             let right = node.layoutBounds.width - content.maxX
             let width = max(node.scrollFloorWidth(scroll), PixelGrid.length(max(CGFloat(extent) + content.minX + right, node.content.width), from: origin, vertical: false, scale: presenter?.gridScale ?? 1))
-            if scroll.contentSize.width != width { scroll.contentSize.width = width }
+            // Down an axis it does not scroll, rows that fit end with the port the insets leave (`scrollContentHeight`);
+            // a scroll to the top holds the size back as it holds a vertical list's.
+            let held = node.heldSize ?? scroll.contentSize
+            let size = CGSize(width: width, height: scroll.allowsVerticalScroll ? held.height : node.scrollContentHeight(for: scroll))
+            if !node.holdsSize(scroll, for: size), scroll.contentSize != size { scroll.contentSize = size }
         } else {
             let bottom = node.layoutBounds.height - content.maxY
             let height = max(node.scrollFloor(scroll), PixelGrid.length(max(CGFloat(extent) + content.minY + bottom, node.content.height), from: origin, vertical: true, scale: presenter?.gridScale ?? 1))
             // A scroll to the top holds it back as it holds a scroller's
-            let size = CGSize(width: scroll.contentSize.width, height: height)
+            let size = CGSize(width: node.scrollContentWidth(for: scroll), height: height)
             if !node.holdsSize(scroll, for: size), scroll.contentSize != size { scroll.contentSize = size }
         }
     }
@@ -490,11 +494,11 @@ extension CollectionHost {
         let shortfall: CGFloat
         if ahead > 0 {
             let run = records.reach(from: port.lowerBound, forward: true)
-            if run.index == entry.snapshot.count - 1 { return 0 }
+            if run.end { return 0 }
             shortfall = port.upperBound + ahead - run.edge
         } else {
             let run = records.reach(from: port.upperBound, forward: false)
-            if run.index == 0 { return 0 }
+            if run.end { return 0 }
             shortfall = run.edge - (port.lowerBound + ahead)
         }
         return shortfall > 0 ? UInt32(min(64, (shortfall / records.mean).rounded(.up))) : 0

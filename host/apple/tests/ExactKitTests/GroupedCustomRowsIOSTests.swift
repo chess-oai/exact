@@ -184,7 +184,7 @@ final class GroupedCustomRowsIOSTests: GroupedListFixture {
         // points from the symbol's leading edge to the right margin, and its chevron at the right margin.
         p.apply(wireBatch([
             ["op": "create", "id": 30, "kind": "image", "props": ["imageSource": "symbol:person", "symbolName": "person.circle"], "style": ["font_size": 17.0, "object_fit": "contain"]],
-            ["op": "create", "id": 31, "kind": "image", "props": ["imageSource": "symbol:forward-chevron", "symbolName": "chevron.forward"], "style": ["font_size": 17.0]],
+            ["op": "create", "id": 31, "kind": "image", "props": ["imageSource": "symbol:forward-chevron", "symbolName": "chevron.forward", "rowDisclosure": "semantic"], "style": ["font_size": 17.0]],
             ["op": "children", "id": 21, "ids": [30, 31]],
             ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": Double(card), "h": 61.0],
             ["op": "frame", "id": 30, "x": Double(left), "y": 20.5, "w": 24.0, "h": 20.0],
@@ -205,15 +205,15 @@ final class GroupedCustomRowsIOSTests: GroupedListFixture {
         // own size, centred.
         func images(_ v: UIView) -> [UIImageView] { (v as? UIImageView).map { [$0] } ?? v.subviews.flatMap(images) }
         let theirs = try XCTUnwrap(images(standard.contentView).first { $0.frame.width > 20 })
-        let ours = try XCTUnwrap(leaf.symbolView)
-        let drawn = try XCTUnwrap(ours.image).size
+        let ours = try XCTUnwrap(leaf.symbolLayer)
+        let drawn = try XCTUnwrap(leaf.image).size
         XCTAssertEqual(drawn.width, theirs.bounds.width, accuracy: 0.5, "the symbol as wide as the standard row's")
         XCTAssertEqual(drawn.height, theirs.bounds.height, accuracy: 0.5, "and as tall")
-        XCTAssertEqual(ours.bounds.width, drawn.width, accuracy: 0.5, "its view its own size, so drawn unscaled")
+        XCTAssertEqual(ours.bounds.width, drawn.width, accuracy: 0.5, "its layer its own size, so drawn unscaled")
         XCTAssertEqual(ours.bounds.height, drawn.height, accuracy: 0.5)
         XCTAssertFalse(leaf.bounds.contains(ours.frame), "the symbol overhangs the sheet's box")
-        XCTAssertTrue(ours.superview === leaf && !leaf.clipsToBounds && leaf.layer.mask == nil, "and nothing trims it to that box")
-        XCTAssertEqual(ours.convert(ours.bounds, to: custom).midX, theirs.convert(theirs.bounds, to: standard).midX, accuracy: 0.5,
+        XCTAssertTrue(ours.superlayer === leaf.layer && !leaf.clipsToBounds && leaf.layer.mask == nil, "and nothing trims it to that box")
+        XCTAssertEqual(leaf.convert(ours.frame, to: custom).midX, theirs.convert(theirs.bounds, to: standard).midX, accuracy: 0.5,
                        "centred where the standard row's is")
         // The line under the custom row starts under its content, where the
         // standard row's starts under its text.
@@ -252,26 +252,26 @@ final class GroupedCustomRowsIOSTests: GroupedListFixture {
         try list(p).collection.layoutIfNeeded()
         XCTAssertTrue(row.superview === (try cell(p, 21)).contentView, "the row is carried into its cell")
         XCTAssertTrue(leaf.listSymbol, "its first child is its leading symbol")
-        let view = try XCTUnwrap(leaf.symbolView)
+        let layer = try XCTUnwrap(leaf.symbolLayer)
         // At its own size, centred in its box, as UIKit draws a standard cell's image
         func assertPlaced(_ step: String) {
             let box = leaf.contentBox()
-            XCTAssertNotNil(view.image, step)
-            XCTAssertFalse(view.frame.isEmpty, "\(step): the symbol is placed")
-            XCTAssertEqual(view.frame.size, view.image?.size ?? .zero, "\(step): at the symbol's own size")
-            XCTAssertNotEqual(view.frame.size, box.size, "\(step): not at its box's")
-            XCTAssertEqual(view.frame.midX, box.midX, accuracy: 0.001, "\(step): centred in its box")
-            XCTAssertEqual(view.frame.midY, box.midY, accuracy: 0.001, step)
+            XCTAssertNotNil(layer.contents, step)
+            XCTAssertFalse(layer.frame.isEmpty, "\(step): the symbol is placed")
+            XCTAssertEqual(layer.frame.size, leaf.image?.size ?? .zero, "\(step): at the symbol's own size")
+            XCTAssertNotEqual(layer.frame.size, box.size, "\(step): not at its box's")
+            XCTAssertEqual(layer.frame.midX, box.midX, accuracy: 0.001, "\(step): centred in its box")
+            XCTAssertEqual(layer.frame.midY, box.midY, accuracy: 0.001, step)
         }
         assertPlaced("carried")
-        let resized = symbolGeometryChanges(of: view) {
+        let resized = symbolGeometryChanges(of: layer) {
             p.apply(wireBatch([["op": "frame", "id": 30, "x": 16.0, "y": 19.5, "w": 26.0, "h": 22.0]]))
             leaf.layoutIfNeeded()
         }
         assertPlaced("in a new box")
         XCTAssertTrue(resized.contains { $0.hasPrefix("position") }, "a new box moves the symbol's view: \(resized)")
         XCTAssertTrue(leaf.listSymbol)
-        let moves = symbolGeometryChanges(of: view) {
+        let moves = symbolGeometryChanges(of: layer) {
             leaf.setNeedsLayout()
             leaf.layoutIfNeeded()
         }
@@ -287,7 +287,7 @@ final class GroupedCustomRowsIOSTests: GroupedListFixture {
         p.apply(wireBatch([
             ["op": "create", "id": 30, "kind": "image", "props": ["imageSource": "symbol:person", "symbolName": "person.circle"], "style": ["font_size": 17.0, "object_fit": "contain"]],
             ["op": "create", "id": 32, "kind": "text", "props": ["text": "Profile"]],
-            ["op": "create", "id": 31, "kind": "image", "props": ["imageSource": "symbol:forward-chevron", "symbolName": "chevron.forward"], "style": ["font_size": 17.0]],
+            ["op": "create", "id": 31, "kind": "image", "props": ["imageSource": "symbol:forward-chevron", "symbolName": "chevron.forward", "rowDisclosure": "semantic"], "style": ["font_size": 17.0]],
             ["op": "children", "id": 21, "ids": [30, 32, 31]],
             ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 370.0, "h": 61.0],
             ["op": "frame", "id": 30, "x": 16.0, "y": 20.5, "w": 24.0, "h": 20.0],
@@ -724,6 +724,49 @@ final class GroupedCustomRowsIOSTests: GroupedListFixture {
         XCTAssertEqual(try XCTUnwrap(l.cell(22)).frame.height, 61, accuracy: 0.5, "neighbor row keeps its height")
         XCTAssertGreaterThan(layout.testTargetedInvalidations, beforeTargeted, "height change uses targeted preferred-attributes invalidation")
         XCTAssertEqual(layout.testWholeInvalidations, beforeWhole, "single-row height change must not invalidate the whole layout")
+    }
+
+    func testLeadingSymbolAndSeparatorReadRowDisclosureInsteadOfChevronName() throws {
+        let p = presenter {
+            GroupedListModel(style: "inset-grouped", sections: [
+                .init(view: 2, header: nil, footer: nil, rows: [
+                    Row(view: 21, custom: true),
+                    Row(view: 22, custom: true),
+                    Row(view: 23, custom: true),
+                ]),
+            ])
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 22, "kind": "view"],
+            ["op": "create", "id": 23, "kind": "view"],
+            ["op": "create", "id": 30, "kind": "image", "props": ["imageSource": "symbol:forward-chevron", "symbolName": "chevron.forward"], "style": ["font_size": 17.0, "object_fit": "contain"]],
+            ["op": "create", "id": 31, "kind": "text", "props": ["text": "Artwork"]],
+            ["op": "create", "id": 32, "kind": "image", "props": ["imageSource": "symbol:forward-chevron", "symbolName": "chevron.forward", "rowDisclosure": "always"], "style": ["font_size": 17.0, "object_fit": "contain"]],
+            ["op": "create", "id": 33, "kind": "text", "props": ["text": "Marked"]],
+            ["op": "create", "id": 34, "kind": "image", "props": ["imageSource": "symbol:checkmark", "symbolName": "checkmark"], "style": ["font_size": 17.0, "object_fit": "contain"]],
+            ["op": "create", "id": 35, "kind": "text", "props": ["text": "Checked"]],
+            ["op": "children", "id": 21, "ids": [30, 31]],
+            ["op": "children", "id": 22, "ids": [32, 33]],
+            ["op": "children", "id": 23, "ids": [34, 35]],
+            ["op": "children", "id": 2, "ids": [21, 22, 23]],
+            ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 370.0, "h": 44.0],
+            ["op": "frame", "id": 30, "x": 16.0, "y": 12.0, "w": 24.0, "h": 20.0],
+            ["op": "frame", "id": 31, "x": 52.0, "y": 11.0, "w": 120.0, "h": 22.0],
+            ["op": "frame", "id": 22, "x": 0.0, "y": 44.0, "w": 370.0, "h": 44.0],
+            ["op": "frame", "id": 32, "x": 16.0, "y": 12.0, "w": 24.0, "h": 20.0],
+            ["op": "frame", "id": 33, "x": 52.0, "y": 11.0, "w": 120.0, "h": 22.0],
+            ["op": "frame", "id": 23, "x": 0.0, "y": 88.0, "w": 370.0, "h": 44.0],
+            ["op": "frame", "id": 34, "x": 16.0, "y": 12.0, "w": 24.0, "h": 20.0],
+            ["op": "frame", "id": 35, "x": 52.0, "y": 11.0, "w": 120.0, "h": 22.0],
+        ]))
+        let l = try list(p)
+        l.collection.layoutIfNeeded()
+        XCTAssertTrue(try XCTUnwrap(p.views[30]).listSymbol, "unmarked chevron artwork is eligible as a leading symbol")
+        XCTAssertFalse(try XCTUnwrap(p.views[32]).listSymbol, "rowDisclosure mark is never a leading symbol")
+        XCTAssertFalse(try XCTUnwrap(p.views[34]).listSymbol, "checkmark accessory is never a leading symbol")
+        XCTAssertEqual(try XCTUnwrap(l.lineStart(21)), 52.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(l.lineStart(22)), 0.0, accuracy: 0.5)
+        XCTAssertEqual(try XCTUnwrap(l.lineStart(23)), 0.0, accuracy: 0.5)
     }
 }
 #endif

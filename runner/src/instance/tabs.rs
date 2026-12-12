@@ -137,13 +137,19 @@ pub fn sites_need_navigation(
     navigation
 }
 
+/// Whether a route's `navigationSplit` asks for a split: `split`, or the
+/// list column's width.
+fn asks_split(said: &str) -> bool {
+    said == "split" || split_width(said).is_some()
+}
+
 /// Panel templates with a keyed child route that can request an iPad split.
 /// An unopened panel's contents will choose the route at first selection.
 pub(crate) fn split_panel_sites(plan: &Plan) -> Vec<NodesId> {
     let mut sites: Vec<_> = (0..plan.nodes.len() as u32)
         .map(NodesId)
         .filter(|&n| {
-            literal_str(plan, n, PropId::NavigationSplit) == Some("split")
+            literal_str(plan, n, PropId::NavigationSplit).is_some_and(asks_split)
                 && binds(plan, n, PropId::NavigationKey)
         })
         .filter_map(|route| enclosing(plan, route).map(|(parent, _)| parent))
@@ -240,10 +246,23 @@ fn arm_spans(plan: &Plan) -> Vec<(u32, u32)> {
 
 /// Paired three-column split sites, each stored once (LLP 1127 D1): roots by site with
 /// their stack loop, and middles with their loop, route and root route.
-pub(crate) type SplitMiddleSites = (
+pub type SplitMiddleSites = (
     Vec<(NodesId, RegionsId)>,
     HashMap<NodesId, (RegionsId, StrId, StrId)>,
 );
+
+/// Whether `plan` declares a router and a non-tab child route under a non-tab
+/// parentless root, the precondition for [`split_middle_sites`] (LLP 1127 D1).
+pub fn may_have_split_middle(plan: &Plan) -> bool {
+    plan.router.is_some()
+        && plan.routes.iter().any(|r| {
+            r.parent.is_some_and(|p| {
+                let p = plan.route(p);
+                !r.tab && p.parent.is_none() && !p.tab
+            })
+        })
+}
+
 pub(crate) fn split_middle_sites(plan: &Plan, deps: &Deps) -> SplitMiddleSites {
     use exact_plan::{Opcode as O, Stdlib};
     use {std::iter::successors, Input::*, PropId::*};
@@ -306,7 +325,7 @@ pub(crate) fn split_middle_sites(plan: &Plan, deps: &Deps) -> SplitMiddleSites {
             continue;
         }
         let Some(site_arm) = node.arm else { continue };
-        let ask = lit(n, NavigationSplit).is_some_and(|s| s == "split" || split_width(s).is_some());
+        let ask = lit(n, NavigationSplit).is_some_and(asks_split);
         let pres = has(n, NavigationPresentation);
         let unpres = !pres
             || lit(n, NavigationPresentation)
@@ -819,8 +838,9 @@ fn to_open(index: &Index, waiting: &[ViewId]) -> Vec<ViewId> {
 }
 
 /// Of the waiting deferred `routes`, those visible under their navigation root:
-/// the shown route, any sheet and its underlying page, any `navigationSplit="split"`
-/// master beneath the shown route, or any route whose root names no matching route.
+/// the shown route, any sheet and its underlying page, any split's master
+/// (`navigationSplit="split"` or a width) beneath the shown route, or any route
+/// whose root names no matching route.
 fn to_open_routes(index: &Index, waiting: &[ViewId]) -> Vec<ViewId> {
     let node = |id| index.node(id);
     let key_of = |id| {
@@ -889,7 +909,7 @@ fn to_open_routes(index: &Index, waiting: &[ViewId]) -> Vec<ViewId> {
         let split = index
             .nodes
             .get(&w)
-            .is_some_and(|n| n.1.str(PropId::NavigationSplit) == Some("split"));
+            .is_some_and(|n| n.1.str(PropId::NavigationSplit).is_some_and(asks_split));
         if r_idx == shown
             || (sheet && r_idx >= beneath && r_idx < shown)
             || (split && r_idx < shown)
@@ -957,7 +977,7 @@ fn open_panel(
             if !v.conforms(plan, s.ty) {
                 return Err(InstanceError::slot_type(plan, &v, s.ty, name));
             }
-            slots.borrow_mut().slots.insert(i as u32, v);
+            super::region::write_initializer(u, i as u32, v, &slots, &inner);
         }
         super::region::init_requests(u, contents, &slots);
     }

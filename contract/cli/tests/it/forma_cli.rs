@@ -433,3 +433,35 @@ fn an_icon_alias_reads_without_params() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Accepting shadcn Neutral into an app with a prominent button compiles with
+/// no `forma-contrast` error (Neutral's `--primary` is declined as `AccentColor`),
+/// and rebinding an existing `background = white  scheme=fixed` role holds cleanly.
+#[test]
+fn shadcn_neutral_with_prominent_button_and_fixed_background_compiles() {
+    use exact_forma::import::shadcn;
+    let vocab = contract_lower::forma_vocab();
+    let css = std::fs::read_to_string(format!(
+        "{}/../../forma/tests/import/shadcn-neutral.css",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let before = "forma app\n\ntheme\n  background = white  scheme=fixed\n";
+    let import =
+        shadcn::import(&css, "shadcn", &exact_forma::parse(before).unwrap(), &vocab).unwrap();
+    let mut ops = import.ops.clone();
+    ops.extend(import.offers.iter().flat_map(|o| o.ops.clone()));
+    let design = exact_forma::apply_all(before, &ops, &vocab).unwrap().text;
+    assert!(!design.contains("scheme=fixed"), "{design}");
+    assert!(!design.contains("AccentColor = "), "{design}");
+    let dir = app("shadcn-neutral-button", &design);
+    std::fs::write(
+        dir.join("app.contract"),
+        "component App\n  action save\n  view\n    button \"Save\" buttonStyle=\"filled\" press=save\n",
+    )
+    .unwrap();
+    if let Err(e) = contract::compile_path(&dir.join("app.contract")) {
+        panic!("shadcn-neutral prominent button: {e:?}\n{design}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

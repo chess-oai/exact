@@ -124,6 +124,9 @@ pub(in crate::window) enum Heard {
         lift: u32,
         taken: bool,
     },
+    /// Aggregate `(touch, pointer)` capabilities across active Wayland seats, or
+    /// `None` when no seat reports capabilities (LLP 1069.000 D1).
+    Capabilities(Option<(bool, bool)>),
     Journal(String),
 }
 
@@ -197,6 +200,7 @@ impl Drops {
             handle: handle.clone(),
             out,
             answered: (answers, Arc::new(answered)),
+            reported_capabilities: None,
         };
         globals.contents().with_list(|list| {
             for global in list.iter().filter(|g| g.interface == "wl_seat") {
@@ -273,8 +277,9 @@ impl Drops {
             } => {
                 self.hover = None;
                 // Drops still waiting are about to land, as this one ended their wait
-                let id = p.drop_released_behind(point, p.modifiers(), lift);
+                let id = p.claim_drop_behind(point, p.modifiers(), lift);
                 self.send(Command::Released { number, id });
+                p.finish_drop_release();
             }
             Heard::Landed { number, landing } => {
                 let Landing {
@@ -295,7 +300,7 @@ impl Drops {
             Heard::LiftEnded { lift, taken } => p.lift_ended(lift, taken, p.modifiers()),
             Heard::Journal(line) => p.host_mut().log(line),
             // The window's input hears these
-            Heard::Pointer { .. } | Heard::Ended(_) | Heard::Gone => {}
+            Heard::Pointer { .. } | Heard::Ended(_) | Heard::Gone | Heard::Capabilities(_) => {}
         }
     }
 
@@ -378,6 +383,8 @@ struct Listener {
     /// key, or the sandbox's check of its files. The workers share the
     /// writer, so none needs a descriptor of its own.
     answered: (PipeReader, Arc<PipeWriter>),
+    /// Last aggregate `(touch, pointer)` capability reading sent to the event loop.
+    reported_capabilities: Option<Option<(bool, bool)>>,
 }
 
 /// A seat, by its global's name: its data device, and its pointer while it
@@ -392,6 +399,8 @@ struct Seat {
     device: WlDataDevice,
     pointer: Option<lift::Pointer>,
     keyboard: Option<lift::Keyboard>,
+    touch: bool,
+    capabilities_known: bool,
     selection: Option<WlDataOffer>,
     refused: Option<WlDataOffer>,
 }
@@ -632,9 +641,24 @@ impl Listener {
             device,
             pointer: None,
             keyboard: None,
+            touch: false,
+            capabilities_known: false,
             selection: None,
             refused: None,
         });
+    }
+
+    fn report_capabilities(&mut self) {
+        let next = super::pointing::aggregate_seats(
+            self.seats
+                .iter()
+                .filter(|s| s.capabilities_known)
+                .map(|s| (s.touch, s.pointer.is_some())),
+        );
+        if self.reported_capabilities != Some(next) {
+            self.reported_capabilities = Some(next);
+            self.tell(Heard::Capabilities(next));
+        }
     }
 
     /// The seat whose data device is `device`.
@@ -1076,6 +1100,7 @@ impl Dispatch<WlRegistry, GlobalListContents> for Listener {
                 if seat.version() >= 5 {
                     seat.release();
                 }
+                state.report_capabilities();
             }
             _ => {}
         }

@@ -453,6 +453,36 @@ enum WatchKeyMachine {
                 completingRetirement: true)
         }
 
+        func keepHybridOnlyAfterKey1Loss(
+            installation: String,
+            fileMarker: WatchKey.Marker?,
+            history: WatchKey.RetiredHistory
+        ) throws -> LoadPlan {
+            guard o.format2Available else { throw WatchEnvelope.Failure.unavailable }
+            // Keep Curve25519 key loss distinct from authenticated format-2 retirement:
+            // advertise X-Wing alone without setting `marker.retired` or recording `installation`
+            // in retired history, so a subsequent older-binary rollback is not misclassified as retired.
+            let target = WatchKey.Marker(installation: installation, retired: false, history: history)
+            var steps: [Step] = []
+            if fileMarker != target { steps.append(.writeMarker(target)) }
+            if o.hasLegacy { steps.append(.deleteKey(WatchKey.legacy)) }
+            if o.defaultsId != nil { steps.append(.removeDefaultsMarker) }
+            if hasStaged { steps.append(.deleteStaged) }
+            return LoadPlan(
+                steps: steps,
+                result: Published(
+                    installation: installation,
+                    key1Source: .none,
+                    hasKey2: true,
+                    retired: true,
+                    explicitlyRetired: false,
+                    markerRetired: false,
+                    account1: nil,
+                    history: history,
+                    deferred: false),
+                completingRetirement: false)
+        }
+
         func deferHybridCleanup(_ id: String, history: WatchKey.RetiredHistory) throws -> LoadPlan {
             guard o.format2Available else { throw WatchEnvelope.Failure.unavailable }
             return LoadPlan(
@@ -474,13 +504,19 @@ enum WatchKeyMachine {
             if classifyDefaults(d, o) {
                 if o.hasDefaultsScoped2 {
                     let explicit = stagedRetires(o.staged, installation: d, hasKey2: true)
-                    if !explicit, o.hasLegacy, reconcilePending {
+                    if explicit {
+                        return try finishRetired(
+                            installation: d,
+                            markerRetired: false,
+                            hasScoped1: o.hasDefaultsScoped1,
+                            history: history)
+                    }
+                    if o.hasLegacy, reconcilePending {
                         return try deferHybridCleanup(d, history: history)
                     }
-                    return try finishRetired(
+                    return try keepHybridOnlyAfterKey1Loss(
                         installation: d,
-                        markerRetired: false,
-                        hasScoped1: o.hasDefaultsScoped1,
+                        fileMarker: o.fileMarker,
                         history: history)
                 }
                 return provisionFresh(history: history.recording(d))
@@ -529,10 +565,9 @@ enum WatchKeyMachine {
                     }
                     if d != m.installation { return try adoptDefaults(d, history: m.history) }
                 }
-                return try finishRetired(
+                return try keepHybridOnlyAfterKey1Loss(
                     installation: m.installation,
-                    markerRetired: false,
-                    hasScoped1: false,
+                    fileMarker: m,
                     history: m.history)
             }
 
@@ -945,9 +980,10 @@ struct WatchKey {
                 !currentRetired && fileMarker?.history.contains(id) != true
                     && !WatchKeyMachine.stagedRetires(staged, installation: id, hasKey2: hasKey2)
             }
-            // The older binary may have published the key before UserDefaults flushed its identity.
+            // The older binary may have published the key before UserDefaults flushed its identity,
+            // including on the first upgrade before any format-2 marker file exists.
             var legacyKey: Curve25519.KeyAgreement.PrivateKey?
-            if fileMarker != nil, !currentRetired,
+            if !currentRetired,
                let envelope = retained(), envelope.format == WatchEnvelope.Format.one.rawValue,
                envelope.recipient != recordedDefaultsId,
                UUID(uuidString: envelope.recipient)?.uuidString == envelope.recipient,

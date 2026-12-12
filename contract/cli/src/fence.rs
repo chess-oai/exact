@@ -213,6 +213,7 @@ const LAYOUT_EVENTS: &[&str] = &[
     "intersect",
     "reachstart",
     "reachend",
+    "visiblerangechange",
     "transformgeometry",
 ];
 
@@ -342,6 +343,7 @@ fn attr_moves(name: &str) -> Option<&'static str> {
         "popover",
         "tip",
         "emojiPicker",
+        "keyboardDoneButton",
         "entersFullScreenWhenPlaybackBegins",
     ];
     const SCROLLS: &[&str] = &[
@@ -601,9 +603,27 @@ impl<'a> Fence<'a> {
                     otherwise,
                     ..
                 } => {
-                    let inner = on.or(self.reads(cond, locals).map(|read| (read, How::Branch)));
-                    self.body(action, then, inner, locals, out);
-                    self.body(action, otherwise, inner, locals, out);
+                    let (mut cond, mut then, mut otherwise) =
+                        (cond, then.as_slice(), otherwise.as_slice());
+                    let mut inner = on;
+                    loop {
+                        inner = inner.or(self.reads(cond, locals).map(|read| (read, How::Branch)));
+                        self.body(action, then, inner, locals, out);
+                        if let [Stmt::If {
+                            cond: nc,
+                            then: nt,
+                            otherwise: no,
+                            ..
+                        }] = otherwise
+                        {
+                            cond = nc;
+                            then = nt.as_slice();
+                            otherwise = no.as_slice();
+                        } else {
+                            self.body(action, otherwise, inner, locals, out);
+                            break;
+                        }
+                    }
                 }
                 Stmt::Match {
                     subject,

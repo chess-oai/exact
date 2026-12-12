@@ -114,6 +114,7 @@ extension NodeView {
             }
             if materialView != nil || glassSlot != nil { sizeMaterial() }
             fitArrangement()
+            if self === presenter?.navigation.container { presenter?.navigation.fitOwner() }
             presenter?.menus.framed(self)
             presenter?.stickies.regridded(id)
         }
@@ -121,14 +122,18 @@ extension NodeView {
             if isParagraph, textRaster != nil { placeTextRaster() }
             if field != nil { layoutField() }
             if textArea != nil { layoutTextArea() }
-            if symbolView != nil { layoutSymbol() }
+            if hasSymbol { layoutSymbol() }
             if kind == "svg" || kind == "canvas2d" || props["listMarker"] != nil { layoutContent() }
+            if columnRulesLayer != nil { layoutColumnRules() }
             video?.layout()
             if kind == "native" { presenter?.session?.natives.laidOut(self) }
             repositionChildrenForOriginChange(excluding: excludingChildren)
         }
         let isCoveredPastOwn = hasCoverPastOwn
-        if wasCoveredPastOwn != isCoveredPastOwn || (isCoveredPastOwn && oldOwn != ownBox) {
+        let coverPaintStale = isCoveredPastOwn && (oldOwn != ownBox || frameChanged || originChanged
+            || (boxFill != nil && boxFill?.frame != ownBox)
+            || (boxBorder != nil && boxBorder?.frame != ownBox))
+        if wasCoveredPastOwn != isCoveredPastOwn || coverPaintStale {
             refreshPaintForCover()
         }
         return frameChanged
@@ -240,7 +245,13 @@ extension NodeView {
             || old["clip_path"] != s["clip_path"] || old["mask_image"] != s["mask_image"]
             || old["filter"] != s["filter"] || old["backdrop_filter"] != s["backdrop_filter"]
             || old["perspective"] != s["perspective"] else { return }
-        syncCoverAfterReachChange()
+        if presenter?.applying == true {
+            presenter?.owners.noteCoverDirty(id)
+            return
+        }
+        guard requiredCover() != cover else { return }
+        let chain = collectCoverChain(from: self)
+        applyCoverChainTopDown(chain)
     }
 
     /// The outsets past `laidOutBox` this view must cover so UIKit propagates safe-area insets

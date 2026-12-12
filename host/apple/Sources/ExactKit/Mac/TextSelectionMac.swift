@@ -12,6 +12,7 @@ package final class TextSelection {
     private var focusIndex = 0
     private var dragged = false
     private var shown: [NodeView]?
+    private var shownTops: [ObjectIdentifier] = []
     private var paragraphContainers: Set<UInt32> = []
     private var ordered: [NodeView]?
     private var indices: [UInt32: Int] = [:]
@@ -43,9 +44,29 @@ package final class TextSelection {
     var menuText: SelectionMenuText?
 
     func structureChanged() {
-        shown = nil; ordered = nil
+        shown = nil; shownTops.removeAll(keepingCapacity: true); ordered = nil
         indices.removeAll(keepingCapacity: true)
         positions.removeAll(keepingCapacity: true)
+        refreshLogicalListSelection()
+    }
+
+    /// A renew-only or non-visibility style batch keeps the same shown
+    /// paragraph views whenever the presented root list is unchanged,
+    /// avoiding a full view-tree walk on every row renew.
+    func renewsChanged(orderChanged: Bool) {
+        if shown != nil && tops.map(ObjectIdentifier.init) != shownTops {
+            structureChanged()
+            return
+        }
+        if orderChanged {
+            ordered = nil
+            indices.removeAll(keepingCapacity: true)
+        }
+        positions.removeAll(keepingCapacity: true)
+        refreshLogicalListSelection()
+    }
+
+    private func refreshLogicalListSelection() {
         if allListText {
             if let list, presenter?.views[list.id] === list {
                 if let snapshot = presenter?.collections.snapshot(list.id) {
@@ -73,9 +94,13 @@ package final class TextSelection {
     /// A view renewed for another list item (LLP 1078, RenewMac.swift): its
     /// paragraphs are that item's. A selection in a list is the items' and
     /// is placed again (`structureChanged`); one held by the view itself
-    /// ends with its item, as it would with the view.
+    /// ends with its item, as it would with the view. What its paragraph and
+    /// runs last reported was the old item's: the new one starts with none.
     func renewed(_ node: NodeView) {
         positions.removeValue(forKey: node.id)
+        painted.removeValue(forKey: node.id)
+        reported[node.id] = nil
+        for run in node.inlineText { reported[run.id] = nil }
         guard list == nil, anchor === node || focus === node else { return }
         anchor = nil; focus = nil
     }
@@ -127,7 +152,9 @@ package final class TextSelection {
     /// selected is painted again, in the colour that goes with it.
     private var focusObservers: [NSObjectProtocol] = []
     func focusChanged() {
-        for id in painted.keys { presenter?.views[id]?.needsDisplay = true }
+        for id in painted.keys {
+            if let v = presenter?.views[id] { v.labelInk = .uncomputed; v.needsDisplay = true }
+        }
     }
 
     /// Whether anything is selected at all: the cheap question a paragraph
@@ -142,7 +169,9 @@ package final class TextSelection {
         var result: [NodeView] = []
         var seen: Set<UInt32> = []
         paragraphContainers.removeAll(keepingCapacity: true)
-        for top in tops {
+        let currentTops = tops
+        shownTops = currentTops.map(ObjectIdentifier.init)
+        for top in currentTops {
             texts(in: top, containing: { self.paragraphContainers.insert($0.id) }) {
                 if seen.insert($0.id).inserted { result.append($0) }
             }
@@ -160,12 +189,14 @@ package final class TextSelection {
     /// detail pane, a sheet, a popover), then the dialogs and popovers
     /// presented. A walk of the root alone misses a pane's text, which the
     /// pump then never paints again: a rasterized heading there kept the
-    /// ink of the appearance it was first painted in.
+    /// ink of the appearance it was first painted in. A popover drawn
+    /// nowhere, its layer hidden (`MenuHost.rendersNothing`), has no text
+    /// to select or paint.
     private var tops: [NSView] {
         guard let presenter else { return [] }
         let presented = presenter.dialogs.presented + presenter.menus.presented
         let moved = presenter.blocks.shown.filter { node in !presented.contains { $0 === node } }
-        return [presenter.root] + moved + presented
+        return [presenter.root] + moved + presented.filter { ($0.superview as? PopoverLayer)?.isHidden != true }
     }
 
     var paragraphs: [NodeView] {
@@ -216,7 +247,7 @@ package final class TextSelection {
         for node in paragraphs {
             let selected = range(node).flatMap { $0.length > 0 ? $0 : nil }
             if let selected { next[node.id] = selected }
-            if selected != painted[node.id] { node.needsDisplay = true }
+            if selected != painted[node.id] { node.labelInk = .uncomputed; node.needsDisplay = true }
         }
         if next != painted { forgetMenuText() }
         painted = next
@@ -239,26 +270,30 @@ package final class TextSelection {
     private func report(_ next: [UInt32: NSRange]) {
         guard let presenter else { return }
         var seen = Set<UInt32>()
+        // A handler may renew a paragraph after it for another item: that one reports nothing of the old (`still`).
+        let incarnations = Dictionary(paragraphs.map { ($0.id, $0.incarnation) }, uniquingKeysWith: { a, _ in a })
         for node in paragraphs where node.handlers.contains("selectionchange") || node.inlineText.contains(where: { $0.handlers.contains("selectionchange") }) {
+            guard let incarnation = incarnations[node.id], node.still(incarnation) else { continue }
             let text = node.paragraphText as NSString
             var source = NSRange(location: 0, length: 0)
             if let requested, requested.id == node.id, anchor === node, requested.text == node.paragraphText {
                 source = requested.range
             } else if let shaped = next[node.id] {
-                let map = { (offset: Int) in min(node.readerParagraph == nil ? node.sourceOffset(offset) : offset, text.length) }
-                let lo = map(shaped.location), hi = map(NSMaxRange(shaped))
+                let map = { (offset: Int, end: Bool) in min(node.readerParagraph == nil ? node.sourceOffset(offset, end: end) : offset, text.length) }
+                let lo = map(shaped.location, false), hi = map(NSMaxRange(shaped), true)
                 if hi > lo { source = NSRange(location: lo, length: hi - lo) }
             }
             var targets: [(UInt32, NSRange)] = []
             if node.handlers.contains("selectionchange") { targets.append((node.id, NSRange(location: 0, length: text.length))) }
             targets += node.inlineText.filter { $0.handlers.contains("selectionchange") }.map { ($0.id, $0.range) }
             for (id, extent) in targets {
+                guard node.still(incarnation) else { break }
                 seen.insert(id)
                 let part = NSIntersectionRange(source, extent)
                 let local = part.length > 0 ? NSRange(location: part.location - extent.location, length: part.length) : NSRange(location: 0, length: 0)
                 guard reported[id] ?? NSRange(location: 0, length: 0) != local else { continue }
                 let lo = node.readerParagraph == nil ? node.shapedOffset(part.location) : part.location
-                let hi = node.readerParagraph == nil ? node.shapedOffset(NSMaxRange(part)) : NSMaxRange(part)
+                let hi = node.readerParagraph == nil ? node.shapedOffset(NSMaxRange(part), end: true) : NSMaxRange(part)
                 let rects: [CGRect]
                 if part.length > 0 {
                     guard let snapshot = rectangles(node, range: NSRange(location: lo, length: hi - lo)) else {
@@ -348,8 +383,8 @@ package final class TextSelection {
         list = nil; logicalAnchor = nil; logicalFocus = nil; allListText = false
         anchor = node; focus = node
         requested = (node.id, node.paragraphText, NSRange(location: selection.start, length: selection.end - selection.start))
-        let shaped = { (offset: Int) in node.readerParagraph == nil ? node.shapedOffset(offset) : offset }
-        let lo = shaped(selection.start), hi = shaped(selection.end)
+        let shaped = { (offset: Int, end: Bool) in node.readerParagraph == nil ? node.shapedOffset(offset, end: end) : offset }
+        let lo = shaped(selection.start, false), hi = shaped(selection.end, true)
         anchorIndex = selection.direction == "backward" ? hi : lo
         focusIndex = selection.direction == "backward" ? lo : hi
         unit = .character; anchorAtomic = false; anchorSpan = (Spot(node, lo), Spot(node, hi)); dragged = hi > lo
@@ -374,7 +409,7 @@ package final class TextSelection {
 
     /// The document is replaced: drop cached walks, selection ranges, and gesture state without firing events.
     func reset() {
-        shown = nil; ordered = nil
+        shown = nil; shownTops.removeAll(); ordered = nil
         paragraphContainers.removeAll()
         indices.removeAll()
         positions.removeAll()
@@ -951,7 +986,7 @@ package final class TextSelection {
     /// Text that is not selectable but holds `user-select: all` runs has
     /// those runs alone: from the first the selection reaches to the last.
     func range(_ node: NodeView) -> NSRange? {
-        guard !node.cssVisibilityHidden, !node.inert else { return nil }
+        guard isActive, !node.cssVisibilityHidden, !node.inert else { return nil }
         if node.textSelectable { return spanned(node) }
         let wholes = node.inlineText.filter(\.selectsAll)
         guard !wholes.isEmpty, let found = spanned(node), found.length > 0 else { return nil }
@@ -1193,8 +1228,10 @@ package final class TextSelection {
 /// the agent's click.
 extension NodeView: NSServicesMenuRequestor {
     package override func menu(for event: NSEvent) -> NSMenu? {
-        guard isParagraph, let selection = presenter?.selection, !contextMenuAuthored,
-              inlineContextTarget(at: local(event.locationInWindow)) == nil else { return super.menu(for: event) }
+        let passThrough = presenter?.unpreventedContextEvent === event
+        if !passThrough, !Self.keyboardMenuRequest,
+           contextMenuAuthored || inlineContextTarget(at: local(event.locationInWindow)) != nil { return nil }
+        guard isParagraph, let selection = presenter?.selection else { return super.menu(for: event) }
         if !Self.keyboardMenuRequest, event.type == .rightMouseDown || (event.type == .leftMouseDown && event.modifierFlags.contains(.control)),
            !selection.secondaryClick(self, event: event, answered: {
                // The reader's worker placed the click: its menu opens on the

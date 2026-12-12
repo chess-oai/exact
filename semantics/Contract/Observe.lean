@@ -19,6 +19,7 @@ state in exactly this form; the two texts are compared line by line.
   `resource <name> <value>`
   `queued <name> <count>`   each `queue` mutation's waiting sends
   `command <name> <value>…` each command the step's commit issued
+  `effect <name> <value>…`  each declared module effect the step's standing commits ran
   `view <testId> <text>`   each element with a `testId`, in preorder, but
                            omitting virtualized data rows: the runner
                            shows only its window, the semantics every row.
@@ -246,8 +247,10 @@ def Ran.line (r : Ran) : String :=
   | .poisoned e => head ++ "poisoned\n# " ++ why e
 
 /-- The label, outcome and attempted commits, then (unless poisoned)
-the state, commands issued since `commandsBefore`, and view. -/
-def lines (p : Program) (label : String) (c : Config) (out : Outcome) (commandsBefore : Nat) (ran : List Ran := []) :
+the state, commands issued since `commandsBefore`, module effects run since
+`effectsBefore`, and view. -/
+def lines (p : Program) (label : String) (c : Config) (out : Outcome) (commandsBefore : Nat)
+    (ran : List Ran := []) (effectsBefore : Nat := 0) :
     List String :=
   let head := ["== " ++ label, outcome out] ++ ran.map Ran.line
   match out with
@@ -272,6 +275,8 @@ def lines (p : Program) (label : String) (c : Config) (out : Outcome) (commandsB
       "queued " ++ m.name ++ " " ++ toString ((c.queued.filter (·.1 == m.name)).length)) ++
     ((c.commands.drop commandsBefore).map fun (n, vs) =>
       "command " ++ n ++ String.join (vs.map (" " ++ value ·))) ++
+    ((c.effects.drop effectsBefore).map fun (n, vs) =>
+      "effect " ++ n ++ String.join (vs.map (" " ++ value ·))) ++
     viewLines c.view
 
 /-- A host event, as a script names it. -/
@@ -466,8 +471,8 @@ deriving instance Repr for Outcome
 
 /-- Check the complete result, including state the observation does not print. -/
 def checkedLines (p : Program) (label : String) (result twin : Config × Outcome)
-    (before : Nat) (ran : List Ran) : List String :=
-  if reprStr result == reprStr twin then lines p label result.1 result.2 before ran
+    (before : Nat) (ran : List Ran) (effectsBefore : Nat := 0) : List String :=
+  if reprStr result == reprStr twin then lines p label result.1 result.2 before ran effectsBefore
   else ["== " ++ label, outcome result.2] ++ ran.map Ran.line ++ ["trace disagrees"]
 
 #guard let c : Config := default
@@ -536,6 +541,7 @@ def runScript (p : Program) (o : Oracle) (events : List ScriptEvent) : List Stri
   for e in events do
     o := e.oracle p.resources o
     let mut before := c.commands.length
+    let mut effectsBefore := c.effects.length
     -- The work due at an input's arrival, when it ran anything and did not
     -- poison, is its own step before the input's (LLP 1151 D1); `ready` is
     -- what it left.
@@ -550,9 +556,10 @@ def runScript (p : Program) (o : Oracle) (events : List ScriptEvent) : List Stri
       -- Due work that poisons ends the step as the input's, below.
       let poisoned := match result.2 with | .poisoned _ => true | _ => false
       if !due.isEmpty && !poisoned then
-        acc := acc ++ checkedLines p "due" result (c₁, o₁) before due
+        acc := acc ++ checkedLines p "due" result (c₁, o₁) before due effectsBefore
         ready := .some (c₁, o₁)
         before := c₁.commands.length
+        effectsBefore := c₁.effects.length
     let (label, result, twin, ran) := match e, e.event, ready with
       | .keyPress target key label down up, _, .some (c₁, o₁) =>
         let (result, ran) := keyHandlers p o c₁ o₁ target key down up
@@ -573,7 +580,7 @@ def runScript (p : Program) (o : Oracle) (events : List ScriptEvent) : List Stri
         let (result, ran) := land p o c
         (e.label, result, result, ran)
     let (c', out) := result
-    acc := acc ++ checkedLines p label result twin before ran
+    acc := acc ++ checkedLines p label result twin before ran effectsBefore
     c := c'
     match out with
     | .poisoned _ => return acc

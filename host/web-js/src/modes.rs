@@ -178,6 +178,9 @@ pub struct Modes {
     /// Each type or family token's property a row it writes:
     /// `(name, row, property)` (`measures::type_properties`).
     types: Vec<(String, StyleId, String)>,
+    /// Mode-varying text-style fill properties for type tokens
+    /// (`measures::type_style_properties`).
+    type_styles: Vec<(String, StyleId, String)>,
 }
 
 impl Modes {
@@ -190,13 +193,15 @@ impl Modes {
             .into_iter()
             .map(|(name, prop)| (name, prop, Default::default()))
             .collect();
+        let every = every_token();
         let mut modes = Modes {
             tokens,
             kinds: Vec::new(),
             accent: Vec::new(),
             texts: Vec::new(),
             text_at: Default::default(),
-            types: crate::measures::type_properties(plan, every_token()),
+            types: crate::measures::type_properties(plan, every),
+            type_styles: crate::measures::type_style_properties(plan, every),
         };
         modes.accent = rules(plan, &properties(plan)).1;
         Some(modes)
@@ -210,9 +215,17 @@ impl Modes {
         plan: &Plan,
         sites: &crate::emit::Sites,
         warnings: &mut Vec<String>,
-    ) -> Result<(Vec<Option<Parts>>, crate::paint::MediaPaintMap), String> {
+    ) -> Result<
+        (
+            Vec<Option<Parts>>,
+            crate::paint::MediaPaintMap,
+            crate::emit::svg_refs::RepeatedSvg,
+        ),
+        String,
+    > {
         crate::measures::refuse_inline(plan)?;
-        let (mut parts, mut media_paint) = crate::style::project_with_media(plan, sites, warnings)?;
+        let (mut parts, mut media_paint, mut repeated_svg) =
+            crate::style::project_with_media(plan, sites, warnings)?;
         if !self.tokens.is_empty() {
             let plain = written(&parts);
             let kinds: Vec<Kind> = self
@@ -261,9 +274,10 @@ impl Modes {
             );
             // The plan's own tokens again (an edit is the runner's, D13).
             let _ = bridge::role_overrides(plan);
-            let (p, mp) = projected?;
+            let (p, mp, rsvg) = projected?;
             parts = p;
             media_paint = mp;
+            repeated_svg = rsvg;
             for p in parts.iter_mut().flatten() {
                 p.css = self.substitute(&p.css);
                 for (_, look) in &mut p.looks {
@@ -291,6 +305,15 @@ impl Modes {
                     self.type_rows_in(plan, m.bindings.iter(), decls);
                     self.math_rows_in(plan, m.bindings.iter(), decls, &mut uses)?;
                 }
+                let at = plan.looks.partition_point(|l| (l.node.0 as usize) < i);
+                for l in plan.looks[at..]
+                    .iter()
+                    .take_while(|l| l.node.0 as usize == i)
+                {
+                    if let Some((_, decls)) = p.looks.iter_mut().find(|(s, _)| *s == l.state) {
+                        self.math_rows_in(plan, l.bindings.iter(), decls, &mut uses)?;
+                    }
+                }
                 // A form with no browser counterpart whose value reads a token warns whatever a mode resolves it to
                 warnings.extend(
                     (uses.drain(..)).filter_map(|id| crate::style::owner_rows::warning(i, id)),
@@ -300,7 +323,7 @@ impl Modes {
                 }
             }
         }
-        Ok((parts, media_paint))
+        Ok((parts, media_paint, repeated_svg))
     }
 
     /// A node's static rows that name a type or family token the page
@@ -343,6 +366,53 @@ impl Modes {
             };
             if let Some((_, _, at)) = spans(target).into_iter().rev().find(|(n, ..)| *n == css) {
                 target.replace_range(at, &format!("var({prop})"));
+            }
+        }
+        // A static `font` / `font-size` naming a type token whose text style
+        // varies across modes fills its unwritten weight and leading from the
+        // mode's fill properties rather than tuple 0's style.
+        if !self.type_styles.is_empty() {
+            if let Some(size_name) = rows
+                .iter()
+                .rev()
+                .find(|b| b.id == StyleId::FontSize as u16)
+                .and_then(|b| crate::style::literal(plan, plan.code(b.expr)))
+                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            {
+                for (id, css) in exact_web::css::text_style::ROWS {
+                    let Some((.., prop)) = self
+                        .type_styles
+                        .iter()
+                        .find(|(n, i, _)| *n == size_name && *i == id)
+                    else {
+                        continue;
+                    };
+                    let has_explicit = rows.iter().any(|b| {
+                        b.id == id as u16
+                            && crate::style::literal(plan, plan.code(b.expr))
+                                .and_then(|v| v.as_str().map(|s| s.trim() != size_name))
+                                .unwrap_or(true)
+                    });
+                    if has_explicit {
+                        continue;
+                    }
+                    if let Some((_, value, at)) =
+                        spans(target).into_iter().rev().find(|(n, ..)| *n == css)
+                    {
+                        let replacement = if value.starts_with("var(") && value.ends_with(')') {
+                            if let Some(comma) = value.find(',') {
+                                format!("{},var({prop}))", &value[..comma])
+                            } else {
+                                format!("var({prop})")
+                            }
+                        } else {
+                            format!("var({prop})")
+                        };
+                        target.replace_range(at, &replacement);
+                    } else {
+                        target.push_str(&format!("{css}:var({prop});"));
+                    }
+                }
             }
         }
     }
@@ -606,6 +676,10 @@ impl Modes {
             ),
             false => String::new(),
         };
+        // A companion property beside a declared colour token that carries an
+        // out-of-range relative colour in some tuple, so `layout <id>` names
+        // the token for a bound `color-mix()` operand too (LLP 1095 D10).
+        let mix_props = mix_properties(plan, &properties(plan));
         format!(
             "$modes([{}],{{{}}},{},{{{}}},{},{{{}}}{design});",
             axes.join(","),
@@ -616,6 +690,7 @@ impl Modes {
             self.tokens
                 .iter()
                 .map(|(name, prop, _)| (name, prop))
+                .chain(mix_props.iter().map(|(name, prop)| (name, prop)))
                 .chain(self.types.iter().map(|(name, _, prop)| (name, prop)))
                 .map(|(name, prop)| format!("{}:{}", json(prop), json(name)))
                 .collect::<Vec<_>>()
@@ -646,6 +721,8 @@ fn rules(plan: &Plan, props: &[(String, String)]) -> (String, Vec<String>) {
         return (css, accent);
     }
     let type_props = crate::measures::type_properties(plan, every_token());
+    let type_style_props = crate::measures::type_style_properties(plan, every_token());
+    let mix_props = mix_properties(plan, props);
     let app_tuples: u32 = axes.iter().map(|(_, v)| v.len() as u32).product();
     let mut texts = Vec::new();
     let mut contrast_css = String::new();
@@ -677,12 +754,32 @@ fn rules(plan: &Plan, props: &[(String, String)]) -> (String, Vec<String>) {
             }
             texts.push((sel_attr.clone(), prop.clone(), text));
         }
+        let mut normal_mix = Vec::new();
+        for (name, mix_prop) in &mix_props {
+            let Some(entry) = table0.iter().find(|e| *e.name == **name && !e.role) else {
+                continue;
+            };
+            let text = mix_css_of(entry);
+            let _ = write!(css, "{mix_prop}:{text};");
+            if contrast {
+                normal_mix.push((name.as_str(), mix_prop.as_str(), text));
+            }
+        }
         let mut normal_types = Vec::new();
         for (name, id, prop) in &type_props {
             if let Some(text) = type_part_at(plan, name, *id, t0) {
                 let _ = write!(css, "{prop}:{text};");
                 if contrast {
                     normal_types.push((name.as_str(), *id, prop.as_str(), text));
+                }
+            }
+        }
+        let mut normal_type_styles = Vec::new();
+        for (name, id, prop) in &type_style_props {
+            if let Some(text) = crate::measures::style_fill_at(plan, name, *id, t0) {
+                let _ = write!(css, "{prop}:{text};");
+                if contrast {
+                    normal_type_styles.push((name.as_str(), *id, prop.as_str(), text));
                 }
             }
         }
@@ -704,8 +801,24 @@ fn rules(plan: &Plan, props: &[(String, String)]) -> (String, Vec<String>) {
                 }
                 contrast_texts.push((sel_attr.clone(), (*prop).to_string(), text0.clone(), text1));
             }
+            for (name, mix_prop, text0) in &normal_mix {
+                let Some(entry) = table1.iter().find(|e| *e.name == **name && !e.role) else {
+                    continue;
+                };
+                let text1 = mix_css_of(entry);
+                if text1 != *text0 || every_token() {
+                    let _ = write!(more, "{mix_prop}:{text1};");
+                }
+            }
             for (name, id, prop, text0) in &normal_types {
                 if let Some(text1) = type_part_at(plan, name, *id, t1) {
+                    if text1 != *text0 || every_token() {
+                        let _ = write!(more, "{prop}:{text1};");
+                    }
+                }
+            }
+            for (name, id, prop, text0) in &normal_type_styles {
+                if let Some(text1) = crate::measures::style_fill_at(plan, name, *id, t1) {
                     if text1 != *text0 || every_token() {
                         let _ = write!(more, "{prop}:{text1};");
                     }
@@ -771,10 +884,123 @@ fn css_of(entry: &exact_kernel::style::theme::Entry) -> String {
         .or_else(|| exact_kernel::Color::parse(value).map(exact_kernel::ColorValue::Fixed));
     let mut text = String::new();
     match colour {
-        Some(c) => exact_kernel::gradient::color_css(&mut text, c),
+        Some(c) => match written_colour(value, c) {
+            Some(written) => text.push_str(written),
+            None => exact_kernel::gradient::color_css(&mut text, c),
+        },
         None => text.push_str("transparent"),
     }
     text
+}
+
+/// A legacy colour token's text when the build carried it as the function
+/// it was read from, its bytes not its value (`exact_forma::Half::Written`:
+/// an `hsl()` hue, an alpha between two bytes): the page writes it as is,
+/// so a `color-mix()` the browser makes reads what the build's fold read
+/// (LLP 1095 D10). `None` for any other colour, which is the kernel's CSS.
+pub(crate) fn written_colour(text: &str, colour: exact_kernel::ColorValue) -> Option<&str> {
+    use exact_kernel::ColorValue::{Fixed, LightDark};
+    let halves = text.trim_start();
+    let halves = halves.strip_prefix("light-dark(").unwrap_or(halves);
+    (matches!(colour, Fixed(_) | LightDark(..)) && halves.contains('(')).then_some(text)
+}
+
+/// A colour token's text for a web run-time `color-mix()` operand when the plan
+/// carries a relative colour past CSS's parse clamps (for example `oklab(1.4 0 0)`
+/// from `oklab(from white 1.4 0 0)`): `color(srgb-linear …)` is unclamped in
+/// CSS Color 4 §10.2, so the browser mixes the same colour
+/// `exact_color::parse_unclamped` reads in the build's fold and the native
+/// runner (LLP 1095 D10). `None` when CSS already reads `text` unclamped.
+pub(crate) fn unclamped_mix_css(text: &str) -> Option<String> {
+    let half = |part: &str| -> Option<String> {
+        let exact_color::Parsed::Wide(unclamped) = exact_color::parse_unclamped(part)? else {
+            return None;
+        };
+        let exact_color::Parsed::Wide(clamped) = exact_color::parse(part)? else {
+            return None;
+        };
+        if unclamped == clamped {
+            return None;
+        }
+        let linear = unclamped.linear_srgb();
+        if !linear.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let mut out =
+            exact_color::Wide::new(exact_color::Space::SrgbLinear, linear, unclamped.alpha);
+        out.missing[3] = unclamped.missing[3];
+        Some(out.css())
+    };
+    let trimmed = text.trim();
+    if let Some((light, dark)) = exact_color::light_dark(trimmed) {
+        let (l, d) = (half(light), half(dark));
+        if l.is_none() && d.is_none() {
+            return None;
+        }
+        let keep = |raw: &str| {
+            let raw = raw.trim();
+            match exact_kernel::ColorValue::parse_light_dark(raw)
+                .or_else(|| exact_kernel::Color::parse(raw).map(exact_kernel::ColorValue::Fixed))
+            {
+                Some(c) => match written_colour(raw, c) {
+                    Some(w) => w.to_string(),
+                    None => {
+                        let mut css = String::new();
+                        exact_kernel::gradient::color_css(&mut css, c);
+                        css
+                    }
+                },
+                None => raw.to_string(),
+            }
+        };
+        return Some(format!(
+            "light-dark({}, {})",
+            l.unwrap_or_else(|| keep(light)),
+            d.unwrap_or_else(|| keep(dark))
+        ));
+    }
+    half(trimmed)
+}
+
+/// Companion custom properties (`(token_name, mix_prop)`) for declared colour
+/// tokens in `props` that carry an out-of-range relative colour in at least one
+/// tuple: ordinary rows read `prop` (clamped as CSS paints it), while run-time
+/// `color-mix()` operands read `mix_prop` (unclamped `color(srgb-linear …)`).
+pub(crate) fn mix_properties(plan: &Plan, props: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (name, prop) in props {
+        let Some(row) = plan.theme.iter().find(|r| plan.str(r.name) == name) else {
+            continue;
+        };
+        if crate::measures::kind(row) != Some(Kind::Color) {
+            continue;
+        }
+        let needs_mix = unclamped_mix_css(plan.str(row.value)).is_some()
+            || plan.theme_slices[row.slices.start as usize..][..row.slices.len as usize]
+                .iter()
+                .any(|s| unclamped_mix_css(plan.str(s.value)).is_some());
+        if !needs_mix {
+            continue;
+        }
+        let base = match prop.strip_prefix("--x-") {
+            Some(rest) => format!("--xm-{rest}"),
+            None => format!("--xm-{}", prop.trim_start_matches('-')),
+        };
+        let mut mix_prop = base.clone();
+        let mut n = 0usize;
+        while props.iter().any(|(_, p)| *p == mix_prop) || out.iter().any(|(_, p)| *p == mix_prop) {
+            mix_prop = format!("{base}-{n}");
+            n += 1;
+        }
+        out.push((name.clone(), mix_prop));
+    }
+    out
+}
+
+/// A colour entry's CSS for its companion `color-mix()` property: unclamped
+/// `color(srgb-linear …)` when out of range, else [`css_of`].
+fn mix_css_of(entry: &exact_kernel::style::theme::Entry) -> String {
+    unclamped_mix_css(&entry.value).unwrap_or_else(|| css_of(entry))
 }
 
 /// The same CSS source a painted row reads for this colour in the canvas's tuple.
@@ -805,11 +1031,16 @@ pub(super) fn surface_color(plan: &Plan, id: exact_plan::ThemeId) -> String {
 pub fn design(plan: &Plan) -> serde_json::Value {
     use exact_runner::design;
     let tokens = design::tokens(plan);
+    let token_rows = if tokens.is_empty() {
+        Vec::new()
+    } else {
+        rows(plan, &Declared::of(plan), None)
+    };
     serde_json::json!({
         "structure": structure(plan),
         "shape": design::shape(plan),
         "digest": design::digest(&tokens),
-        "tokens": rows(plan, &Declared::of(plan), None),
+        "tokens": token_rows,
     })
 }
 
@@ -826,11 +1057,22 @@ pub fn structure(plan: &Plan) -> String {
 /// `design-serve`): the plan's own, as patching appends to its pool, and the
 /// base names the patched values may read.
 pub fn structure_of(plan: &Plan, values: &Plan) -> String {
-    let structure = exact_runner::design::structure(plan);
-    match crate::base_scale::named(values).join(" ") {
-        bases if bases.is_empty() => structure,
-        bases => format!("{structure} {bases}"),
+    let mut structure = exact_runner::design::structure(plan);
+    let bases = crate::base_scale::named(values).join(" ");
+    if !bases.is_empty() {
+        structure = format!("{structure} {bases}");
     }
+    let mix = mix_properties(values, &properties(values));
+    if !mix.is_empty() {
+        structure.push_str(" mix:");
+        for (i, (_, prop)) in mix.iter().enumerate() {
+            if i > 0 {
+                structure.push(',');
+            }
+            structure.push_str(prop);
+        }
+    }
+    structure
 }
 
 /// What [`rows`] reads of a plan besides its design values: which token
@@ -838,15 +1080,22 @@ pub fn structure_of(plan: &Plan, values: &Plan) -> String {
 /// written inline. A plan whose values alone changed keeps it.
 pub struct Declared {
     props: Vec<(String, String)>,
+    mix_props: Vec<(String, String)>,
     types: Vec<(String, StyleId, String)>,
+    type_styles: Vec<(String, StyleId, String)>,
     inline: Vec<(String, String)>,
 }
 
 impl Declared {
     pub fn of(plan: &Plan) -> Declared {
+        let props = properties(plan);
+        let mix_props = mix_properties(plan, &props);
+        let every = every_token();
         Declared {
-            props: properties(plan),
-            types: crate::measures::type_properties(plan, every_token()),
+            props,
+            mix_props,
+            types: crate::measures::type_properties(plan, every),
+            type_styles: crate::measures::type_style_properties(plan, every),
             inline: crate::measures::inline_tokens(plan),
         }
     }
@@ -865,7 +1114,9 @@ pub fn rows(plan: &Plan, declared: &Declared, only: Option<&[String]>) -> Vec<se
     let tokens = design::tokens(plan);
     let Declared {
         props,
+        mix_props,
         types,
+        type_styles,
         inline,
     } = declared;
     let tables: Vec<_> = (0..bridge::tuples(plan))
@@ -876,7 +1127,7 @@ pub fn rows(plan: &Plan, declared: &Declared, only: Option<&[String]>) -> Vec<se
         .filter(|t| only.is_none_or(|only| only.contains(&t.name)))
         .map(|t| {
             let mut row = serde_json::json!({"name": t.name, "value": t.value, "slices": t.slices});
-            let parts: Vec<serde_json::Value> = types
+            let mut parts: Vec<serde_json::Value> = types
                 .iter()
                 .filter(|(n, ..)| *n == t.name)
                 .map(|(name, id, prop)| {
@@ -886,6 +1137,17 @@ pub fn rows(plan: &Plan, declared: &Declared, only: Option<&[String]>) -> Vec<se
                     serde_json::json!({"prop": prop, "css": css})
                 })
                 .collect();
+            parts.extend(type_styles.iter().filter(|(n, ..)| *n == t.name).map(
+                |(name, id, prop)| {
+                    let css: Vec<String> = (0..bridge::tuples(plan))
+                        .map(|tuple| {
+                            crate::measures::style_fill_at(plan, name, *id, tuple)
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    serde_json::json!({"prop": prop, "css": css})
+                },
+            ));
             if !parts.is_empty() {
                 // A type token's rows, each its property (stage 6 C's
                 // follow-up): the page sets each in every tuple's rule.
@@ -907,6 +1169,19 @@ pub fn rows(plan: &Plan, declared: &Declared, only: Option<&[String]>) -> Vec<se
                 row["prop"] = prop.clone().into();
                 row["css"] = css.into();
                 row["accent"] = accent.into();
+                if let Some((_, mix_prop)) = mix_props.iter().find(|(n, _)| *n == t.name) {
+                    let mix_css: Vec<String> = tables
+                        .iter()
+                        .map(|table| {
+                            table
+                                .iter()
+                                .find(|e| *e.name == *t.name && !e.role)
+                                .map_or_else(|| "transparent".to_string(), mix_css_of)
+                        })
+                        .collect();
+                    row["mixProp"] = mix_prop.clone().into();
+                    row["mixCss"] = mix_css.into();
+                }
             } else if let Some((_, writer)) = inline.iter().find(|(n, _)| *n == t.name) {
                 // Written inline: a change builds (`measures`), and what
                 // writes it says why (a scrub's refusal names it).

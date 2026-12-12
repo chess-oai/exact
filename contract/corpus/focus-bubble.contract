@@ -1,16 +1,17 @@
 // data: caltrain
 // DOM focusin/focusout: both bubble, including a move within a wrapper and
-// removal of the focused child. The wrapper is not a Tab stop.
+// removal of the focused child. The wrapper is not a Tab stop. `within` tells
+// a move inside the listener from one out of it, also for fields with no `id`.
 component FocusBubble
   state showA = true
   state log = ""
   action entered(e: FocusEvent)
-    log = `${log}in:${e.target}:${match e.relatedTarget { case some(id) => id, case none => "-" }};`
+    log = `${log}in:${e.target}:${match e.relatedTarget { case some(id) => id, case none => "-" }}${e.within ? ":within" : ""};`
   action left(e: FocusEvent)
-    log = `${log}out:${e.target}:${match e.relatedTarget { case some(id) => id, case none => "-" }};`
+    log = `${log}out:${e.target}:${match e.relatedTarget { case some(id) => id, case none => "-" }}${e.within ? ":within" : ""};`
   action stopped(e: FocusEvent)
     stopPropagation()
-    log = `${log}stopped:${e.target};`
+    log = `${log}stopped:${e.target}${e.within ? ":within" : ""};`
   action toB
     focus("b")
   action removeA(k: string)
@@ -23,7 +24,9 @@ component FocusBubble
         if showA
           input id="a" key=removeA testId="a"
         input id="b" testId="b"
+        input testId="inner"
       input id="after" testId="after"
+      input testId="outer"
       button "Focus B" press=toB testId="programmatic"
       text log testId="log"
       column focusin=entered focusout=left

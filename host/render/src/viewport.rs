@@ -92,6 +92,9 @@ impl Reads {
             .filter_map(|(_, hint)| *hint)
             .collect();
         let mut vary = hints.clone();
+        if self.plan.reads("width") {
+            vary.push("Viewport-Width");
+        }
         if self.device() {
             vary.extend(["Sec-CH-UA-Mobile", "User-Agent"]);
         }
@@ -350,7 +353,7 @@ mod tests {
         assert_ne!(at(700.0), at(701.0));
         assert_eq!(
             r.headers(),
-            "Accept-CH: Sec-CH-Viewport-Width\r\nVary: Sec-CH-Viewport-Width, Sec-CH-UA-Mobile, User-Agent\r\n"
+            "Accept-CH: Sec-CH-Viewport-Width\r\nVary: Sec-CH-Viewport-Width, Viewport-Width, Sec-CH-UA-Mobile, User-Agent\r\n"
         );
         // Constant first reads the same.
         let flipped = reads(&GRID.replace("viewport.width <= 700", "700 >= viewport.width"));
@@ -382,6 +385,12 @@ mod tests {
         ]);
         assert_eq!((hinted.width, hinted.height), (1440.0, 900.0));
         assert!(hinted.preferences.dark);
+        // Legacy Viewport-Width is accepted when Sec-CH-Viewport-Width is absent.
+        assert_eq!(at(&[("Viewport-Width", "640")]).width, 640.0);
+        assert_eq!(
+            at(&[("Sec-CH-Viewport-Width", "1440"), ("Viewport-Width", "640")]).width,
+            1440.0
+        );
         let desktop = at(&[("Sec-CH-UA-Mobile", "?0")]);
         assert_eq!((desktop.width, desktop.height), DESKTOP);
         let safari = at(&[(
@@ -439,6 +448,12 @@ mod tests {
             "Accept-CH: Sec-CH-Prefers-Color-Scheme\r\nVary: Sec-CH-Prefers-Color-Scheme\r\n"
         );
         assert_eq!(scheme.class(&phone, page), scheme.class(&desktop, page));
+        // Reading only height does not vary by legacy Viewport-Width.
+        let height = reads("shape Viewport\n  height: number\ncomponent A\n  resource viewport = exactViewport() as shape Viewport\n  view\n    text (viewport.height > 700 ? \"tall\" : \"short\")\n");
+        assert_eq!(
+            height.headers(),
+            "Accept-CH: Sec-CH-Viewport-Height\r\nVary: Sec-CH-Viewport-Height, Sec-CH-UA-Mobile, User-Agent\r\n"
+        );
     }
 
     #[test]

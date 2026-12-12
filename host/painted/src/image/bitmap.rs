@@ -150,6 +150,11 @@ impl Bitmap {
         let (w, h) = self.pixels.size();
         u64::from(w) * u64::from(h) * 4
     }
+    /// Bytes this bitmap currently holds in `Stats::retiring_bytes` after its
+    /// lease and cache entry have been dropped.
+    pub(super) fn retiring_bytes(&self) -> u64 {
+        self._charge.retiring_bytes()
+    }
     /// Whether a reader can draw from these pixels where they are (a GPU
     /// buffer) instead of copying them.
     pub fn shared(&self) -> bool {

@@ -256,8 +256,9 @@ function edit(t, args) {
   Midi.retractSeq(t); ClockHits = ClockHits.filter(e => e[3] < t);
   Midi.clockTo(p.clockOut, Math.ceil(beatAt(g, t) * 24), t);
   // From `t`, or from where a fill a full queue stopped before it: what it never issued is issued now, as the edit has it.
+  // An edit at the parked beat itself retracts there, so reset its skip too.
   Play = p; UnsentTold = false;
-  if (IssuedTo > t) { IssuedTo = t; Skip = 0; }
+  if (IssuedTo >= t) { IssuedTo = t; Skip = 0; }
   timing(t); fill(t, 'edit');
 }
 function stop(t, reason) {

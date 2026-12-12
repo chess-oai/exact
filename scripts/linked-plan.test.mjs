@@ -1,6 +1,7 @@
 // Package and linked-bake freshness (scripts/linked-plan.mjs, scripts/cargo-dep-info.mjs and agent-launch.mjs
 // `receiptChanges`): what a watched package directory, an optional design and a linked bake's inputs make stale.
-import { afterEach, beforeEach, test, expect, setSystemTime } from 'bun:test';
+import { afterEach, beforeEach, test, expect, setSystemTime, spyOn } from 'bun:test';
+import * as fs from 'node:fs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
@@ -9,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { bakeTarget } from './app.mjs';
 import { pinned } from './test-workspace.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 const inheritedTarget = process.env.CARGO_TARGET_DIR;
 beforeEach(() => { delete process.env.CARGO_TARGET_DIR; });
@@ -25,7 +27,7 @@ test('package directory freshness ignores tests and keeps production entries and
     const old = new Date(0), built = new Date(Date.now() + 60_000), edited = new Date(+built + 60_000);
     const write = (path, text = '') => { mkdirSync(dirname(path), {recursive:true}); writeFileSync(path, text); utimesSync(path, old, old); };
     const source = resolve(pkg, 'src/index.ts'), manifest = resolve(pkg, 'package.json'), drive = resolve(pkg, 'test/drives.mjs');
-    write(source); write(manifest, '{}'); write(drive); write(resolve(app, 'app.json'), '{}');
+    write(source); write(manifest, '{"name":"photos"}'); write(drive); write(resolve(app, 'app.json'), '{}');
     const fixture = {dir:app, workspace:dir, target:resolve(app, 'target'), manifest:{}, crate:()=>'native-apple'};
     const changed = () => receiptChanges(receipt, fixture).map(path => resolve(import.meta.dir, '..', path));
     const watched = paths => watchedNewer(+built, paths).map(path => resolve(import.meta.dir, '..', path));
@@ -93,7 +95,7 @@ test.each(['create tests', 'remove tests', 'edit tests', 'add test file', 'remov
       const old = new Date(0), built = new Date(Date.now() - 60_000);
       mkdirSync(pkg, {recursive:true}); mkdirSync(app);
       for (const path of [source, make, resolve(pkg, 'package.json'), resolve(app, 'app.json')]) {
-        writeFileSync(path, '{}'); utimesSync(path, old, old);
+        writeFileSync(path, path === resolve(pkg, 'package.json') ? '{"name":"photos"}' : '{}'); utimesSync(path, old, old);
       }
       if (mode === 'remove tests') mkdirSync(resolve(pkg, 'test'));
       if (['edit tests', 'add test file', 'remove test file'].includes(mode)) {
@@ -280,7 +282,13 @@ test.skipIf(process.platform === 'win32')('a linked bake reuses an absent packag
     const bake = () => bakeOutside({dir, name:'fixture'}, 'macos', 'target', env);
     bake(); expect(existsSync(resolve(baked, 'runs'))).toBe(false);
     writeFileSync(design, 'design'); utimesSync(design, new Date(0), new Date(0));
-    bake(); expect(readFileSync(resolve(baked, 'runs'), 'utf8')).toBe('baked\n');
+    // Read once to detect the edit and once to check the input stayed put through the bake.
+    const reads = spyOn(fs, 'readFileSync');
+    try {
+      bake();
+      expect(reads.mock.calls.filter(([path]) => path === design)).toHaveLength(2);
+    } finally { reads.mockRestore(); }
+    expect(readFileSync(resolve(baked, 'runs'), 'utf8')).toBe('baked\n');
     bake(); expect(readFileSync(resolve(baked, 'runs'), 'utf8')).toBe('baked\n');
     rmSync(design);
     bake(); expect(readFileSync(resolve(baked, 'runs'), 'utf8')).toBe('baked\nbaked\n');
@@ -1162,6 +1170,37 @@ test('a Linux drive accepts the GPU module its build linked and refuses an edit 
     expect(changed()).toEqual([module]);
     rmSync(module);
     expect(changed()).toEqual([module]);
+  } finally {
+    if (previous === undefined) delete process.env.EXACT_BAKE_OUTPUT; else process.env.EXACT_BAKE_OUTPUT = previous;
+    rmSync(dir, {recursive:true, force:true});
+  }
+});
+
+test('an external Linux drive accepts its macOS GPU dylib after builds and refuses edits to gpu/src', async () => {
+  const {packageDirectories} = await import('./cargo-dep-info.mjs');
+  const {depInfoChanges} = await import('./agent-launch.mjs');
+  const previous = process.env.EXACT_BAKE_OUTPUT;
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'linux-ext-dylib-')));
+  try {
+    const id = 'com.exact.extgpu', now = Date.now();
+    const target = resolve(dir, 'target/aarch64-apple-darwin/host-dev');
+    const shells = resolve(dir, '.exact/shells');
+    const source = resolve(dir, 'gpu/src/lib.rs');
+    mkdirSync(target, {recursive:true}); mkdirSync(shells, {recursive:true}); mkdirSync(dirname(source), {recursive:true});
+    const [bin, dylib, archive] = ['probe-linux', 'libprobe_gpu.dylib', 'libprobe_gpu.rlib'].map(name => resolve(target, name));
+    const write = (path, text, seconds) => { const time = new Date(now + seconds * 1000); writeFileSync(path, text); utimesSync(path, time, time); };
+    write(source, 'pub fn s() {}\n', -30); write(archive, 'archive', -25); write(dylib, 'dylib', -20); write(bin, 'binary', -10);
+    writeFileSync(`${bin}.d`, `${bin}: ${dylib}\n`);
+    writeFileSync(resolve(target, 'libprobe_gpu.d'), `${archive}: ${source}\n`);
+    const product = path => ({path, sha256:createHash('sha256').update(readFileSync(path)).digest('hex')});
+    const watchedDirectories = packageDirectories([dylib], [], now - 60_000);
+    expect(watchedDirectories[0].unconfirmed).toBe(true);
+    writeFileSync(resolve(dir, 'linux.build.json'), JSON.stringify({version:1, compat:{inputs:{app:id}}, watchedDirectories, binary:{watchOutputs:[]}, products:[dylib, archive, bin].map(product)}));
+    process.env.EXACT_BAKE_OUTPUT = dir;
+    const app = {id, dir, workspace:shells, target:resolve(dir, 'target')};
+    expect(depInfoChanges(bin, app)).toEqual([]);
+    write(source, 'pub fn s() { /* edited */ }\n', -22);
+    expect(depInfoChanges(bin, app)).toEqual([source]);
   } finally {
     if (previous === undefined) delete process.env.EXACT_BAKE_OUTPUT; else process.env.EXACT_BAKE_OUTPUT = previous;
     rmSync(dir, {recursive:true, force:true});

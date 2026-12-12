@@ -4,11 +4,15 @@ use super::*;
 impl<D: DataSource> Host<D> {
     /// An image loaded: its intrinsic size, in points (`None` when it failed
     /// or was cleared). Lays out again; the batch carries the frames that
-    /// moved — the image's, and everything its size pushed. A size the
-    /// kernel has already lays out only what is owed (`inert_layout`).
+    /// moved — the image's, and everything its size pushed. A removed view or
+    /// a size the kernel has already lays out only what is owed (`inert_layout`).
     pub fn set_intrinsic(&mut self, view: ViewId, size: Option<(f32, f32)>) -> String {
         self.presence.unauthored = true;
         let mut batch = Batch::new();
+        if self.runner.kernel().view_was_removed(view) {
+            let error = self.inert_layout(&mut batch, false).err();
+            return self.finish(batch, error);
+        }
         batch.controls = self.option_part(view);
         let error = match self.runner.kernel_mut().set_intrinsic_size(view, size) {
             Ok(true) => {

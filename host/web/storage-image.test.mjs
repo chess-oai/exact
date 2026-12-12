@@ -39,7 +39,7 @@ test('contain floors, never upscales, and keeps a pixel', () => {
 
 test('a PNG shrinks by 0.8 until it fits, at most four times (A1.11)', async () => {
   const trials = [];
-  const found = await searchLossless(1000, 800, { maxDimension: 1000, maxBytes: 300_000 }, async (w, h) => { trials.push([w, h]); return { size: w * h / 2, value: w }; });
+  const found = await searchLossless(1000, 800, { maxDimension: 4000, maxBytes: 300_000 }, async (w, h) => { trials.push([w, h]); return { size: w * h / 2, value: w }; });
   expect(trials).toEqual([[1000, 800], [800, 640]]);
   expect(found).toEqual({ value: 800, width: 800, height: 640 });
   trials.length = 0;
@@ -84,7 +84,7 @@ test('a ceiling that fits is one encode (A1.12)', async () => {
 });
 
 test('a ceiling that misses bisects below it, then shrinks (A1.12)', async () => {
-  let [trials, found] = await ceilingTrials([4000, 3000], { maxDimension: 2000, maxBytes: 100, quality: 0.8 }, (w, h, q) => Math.floor(q * (w === 2000 ? 1000 : 100)));
+  let [trials, found] = await ceilingTrials([2000, 1500], { maxDimension: 4000, maxBytes: 100, quality: 0.8 }, (w, h, q) => Math.floor(q * (w === 2000 ? 1000 : 100)));
   expect(trials).toEqual([[2000, 1500, 0.8], [2000, 1500, 0.4], [2000, 1500, 0.2], [1600, 1200, 0.8]]);
   expect(found).toEqual([1600, 1200, 80]);
   [trials, found] = await ceilingTrials([4000, 3000], { maxDimension: 2000, maxBytes: 700, quality: 0.8 }, (w, h, q) => Math.floor(q * 1000));

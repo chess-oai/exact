@@ -423,6 +423,7 @@ test('a style\'s state part row joins on the state rung for set-state, the defau
     expect(textOf('opacity=0.8//note')).toBe('0.8');
     expect(textOf('opacity=0.8 color="red"')).toBe('0.8');
     expect(textOf('background-color="a b" color="red" // c')).toBe('a b');
+    expect(stateRung({ name: 'press_translate' }, { state: 'active', origin: 'class:Card', at: { file: post, line: 2, col: 5, end_col: 14 } }, dir, () => 'style Card\n    translate="0 2px"\n')).toEqual({ rung: 'state', style: 'Card', state: 'active', row: 'translate', file: 'post.contract', text: '0 2px' });
     // A file moved since: nothing offered.
     writeFileSync(post, `${text}// edited\n`);
     expect(join({ id: 'web-1' }, selected, map, { app: dir }).rows[1].editable.rung).toBe(null);
@@ -978,6 +979,38 @@ test('forma/1.17: copies go once per plan per registration, to a build that walk
   status(P2);
   expect(inspects().filter(f => f.copies)).toEqual([]);
   expect(inspects().every(f => 'on' in f)).toBe(true);
+});
+
+test('forma/1.17: copy groups refresh when the source map changes under identical plan bytes', () => {
+  const frames = [], P1 = '1'.repeat(64);
+  let groups = 'r1:AAE=';
+  const channel = buildChannel({ send: () => {}, log: () => {}, copiesFor: d => (d === P1 ? groups : null) });
+  const opened = channel.open(f => frames.push(f));
+  const inspects = () => frames.filter(f => f.kind === 'inspect');
+  const status = planDigest => channel.report(JSON.stringify({ nonce: opened.nonce, kind: 'status', planDigest }));
+  channel.report(JSON.stringify({ nonce: opened.nonce, kind: 'register', id: 'web-1', host: 'web-js', capabilities: ['inspect', 'copies'], plan: 'g', planDigest: P1, design: 'd1' }));
+  frames.length = 0;
+  channel.inspect('tool', 'web-1', { on: true });
+  expect(inspects()).toEqual([{ kind: 'inspect', on: true, seq: expect.any(Number), copies: { plan: P1, data: 'r1:AAE=' } }]);
+
+  // While inspecting, reporting the same plan digest after the map's copy groups changed pushes the new groups.
+  groups = 'r1:AAI=';
+  frames.length = 0;
+  status(P1);
+  expect(inspects()).toEqual([{ kind: 'inspect', copies: { plan: P1, data: 'r1:AAI=' } }]);
+  frames.length = 0;
+  status(P1);
+  expect(inspects()).toEqual([]);
+
+  // Leaving inspect, changing the map's copy groups again under the same plan digest, reporting status,
+  // and re-entering inspect sends the updated groups on re-entry.
+  channel.inspect('tool', 'web-1', { on: false });
+  groups = 'r1:AAM=';
+  frames.length = 0;
+  status(P1);
+  expect(inspects()).toEqual([]);
+  channel.inspect('tool', 'web-1', { on: true });
+  expect(inspects()).toEqual([{ kind: 'inspect', on: true, seq: expect.any(Number), copies: { plan: P1, data: 'r1:AAM=' } }]);
 });
 
 test('forma/1.17: a select sends the plan\'s copies first when none went yet (its source map read after the plan was named)', () => {

@@ -478,9 +478,91 @@ final class BarFaceIOSTests: XCTestCase {
                 XCTAssertEqual(TextEngine.controlWeight(edit.font), TextEngine.controlWeight(expected), "\(context), stock weight")
                 XCTAssertEqual(save.font.pointSize, edit.font.pointSize, "\(context), weight-only size")
                 XCTAssertEqual(TextEngine.controlWeight(writtenWeight), 300, "\(context), authored weight")
-                // UIKit's label steps the weight it is given under Bold Text
-                if legibility == .regular { XCTAssertEqual(TextEngine.controlWeight(save.font), 300, "\(context), weight as drawn") }
+                XCTAssertEqual(TextEngine.controlWeight(save.font), 300, "\(context), weight as drawn without double-stepping")
                 XCTAssertEqual(done.font.pointSize, 12, "\(context), authored size")
+                XCTAssertEqual(TextEngine.controlWeight(done.font), TextEngine.controlWeight(edit.font), "\(context), size-only keeps stock weight")
+            }
+        }
+    }
+
+    /// A bar face fills the content box its button leaves, unless its own box authored a size:
+    /// a fixed size is kept, and a percentage resolves against the content box (LLP 1115).
+    func testABarFaceKeepsTheSizeItsBoxAuthored() throws {
+        let p = Presenter()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255, 0, 0, 255],
+             "width": 20, "height": 12, "written": ["width", "height"]]],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "A"]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+        ]))
+        let box = try XCTUnwrap(p.views[1]), container = CGSize(width: 42, height: 40)
+        XCTAssertEqual(try XCTUnwrap(BadgeFace(box: box, container: container)).size, CGSize(width: 20, height: 12),
+                       "a fixed size is kept, not the container")
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["background_color": [255, 0, 0, 255],
+            "width": ["pct": 50], "height": ["pct": 25], "written": ["width", "height"]]]]))
+        XCTAssertEqual(try XCTUnwrap(BadgeFace(box: box, container: container)).size, CGSize(width: 21, height: 10),
+                       "a percentage is of the content box")
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["background_color": [255, 0, 0, 255]]]]))
+        XCTAssertEqual(try XCTUnwrap(BadgeFace(box: box, container: container)).size, container,
+                       "a box that authored no size fills the content box")
+    }
+
+    /// A runaway author size is clamped, so the bar draws a bounded bitmap (LLP 1115).
+    func testABarFaceClampsARunawayAuthoredSize() throws {
+        let p = Presenter()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255, 0, 0, 255],
+             "width": 10_000, "height": 10_000, "written": ["width", "height"]]],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "A"]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+        ]))
+        let face = try XCTUnwrap(BadgeFace(box: try XCTUnwrap(p.views[1]), container: CGSize(width: 10_000, height: 10_000)))
+        XCTAssertEqual(face.size, CGSize(width: 2048, height: 96), "bounded by the widest and tallest bar")
+        XCTAssertEqual(face.image.size, face.size, "the drawn bitmap is bounded too")
+    }
+
+    /// Under Bold Text (`legibilityWeight == .bold`), UIKit steps system title attribute fonts
+    /// once more after the kernel already stepped them (e.g. authored 400 arrives as 600).
+    /// Bar items pre-step down so UIKit draws the target weight rather than 800/900.
+    func testBoldTextDoesNotDoubleStepBarItemFontWeight() throws {
+        func labels(_ view: UIView) -> [UILabel] { (view as? UILabel).map { [$0] } ?? view.subviews.flatMap(labels) }
+        let kernelWeights = [200, 300, 400, 500, 600, 700, 800, 900]
+        let p = Presenter()
+        defer { p.reset() }
+        var faces: [UInt32: ButtonFace] = [:]
+        for (idx, w) in kernelWeights.enumerated() {
+            var face = ButtonFace()
+            face.title = "W\(w)"
+            face.rows.title = ["font_weight": .number(Double(w))]
+            faces[UInt32(idx + 1)] = face
+        }
+        p.buttonFace = { faces[$0] ?? ButtonFace() }
+        let header = NodeView(id: 100, kind: "view", presenter: p)
+        header.props["semanticTag"] = "header"
+
+        for legibility: UILegibilityWeight in [.regular, .bold] {
+            let shapes = kernelWeights.indices.map { idx -> HeaderShape.Item in
+                let button = NodeView(id: UInt32(idx + 1), kind: "control", presenter: p)
+                button.props["type"] = "button"
+                header.container.addSubview(button)
+                button.traitOverrides.legibilityWeight = legibility
+                button.updateTraitsIfNeeded()
+                return HeaderShape.Item(button)
+            }
+            let items = p.navigationHost.barItems(shapes, RouteController(header))
+            for (item, expected) in zip(items, kernelWeights) {
+                let root = UIViewController()
+                root.navigationItem.rightBarButtonItems = [item]
+                let nav = UINavigationController(rootViewController: root)
+                let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+                window.traitOverrides.legibilityWeight = legibility
+                window.rootViewController = nav
+                window.isHidden = false
+                defer { window.isHidden = true }
+                nav.view.layoutIfNeeded(); nav.navigationBar.layoutIfNeeded()
+                let label = try XCTUnwrap(labels(nav.navigationBar).first { $0.text == "W\(expected)" })
+                XCTAssertEqual(TextEngine.controlWeight(label.font), expected,
+                               "\(legibility == .bold ? "bold" : "regular") legibility: W\(expected) must draw at \(expected)")
             }
         }
     }

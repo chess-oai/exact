@@ -409,6 +409,23 @@ final class PopoverMacTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === outside, "an unfocusable source falls back to the previous responder")
     }
 
+    /// A menu whose source a list renews for another item (LLP 1078) closes,
+    /// and the focus goes back where it was, never to the source, which now
+    /// shows the new item.
+    func testAMenuWhoseSourceIsRenewedGivesTheFocusBackButNotToItsSource() throws {
+        let p = fixture(), pop = try XCTUnwrap(p.views[3]), window = try XCTUnwrap(p.viewport.window)
+        defer { p.menus.reset() }
+        let outside = try XCTUnwrap(p.views[6]), row = try XCTUnwrap(p.views[5]), source = try XCTUnwrap(p.views[2])
+        pop.props["accessibilityRole"] = "menu"
+        row.handlers.insert("press")
+        XCTAssertTrue(window.makeFirstResponder(outside))
+        p.press(source.id)
+        XCTAssertTrue(window.makeFirstResponder(row))
+        p.renew(source.id)
+        XCTAssertFalse(p.menus.isOpen(pop))
+        XCTAssertTrue(window.firstResponder === outside)
+    }
+
     func testToggleShowHideAndAppActionRefreshAreOrdered() {
         let p = fixture(), pop = p.views[3]!
         p.views[2]!.handlers = ["press"]

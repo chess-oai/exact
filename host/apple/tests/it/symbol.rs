@@ -62,7 +62,10 @@ fn the_exported_symbol_setter_measures_a_symbol_at_boot() {
     .unwrap()
     .encode();
     let n = put(rt, &plan);
-    let batch = out(rt, handles::exact_boot_plan(rt, n, 402.0, 874.0));
+    let batch = out(
+        rt,
+        handles::exact_boot_plan(rt, n, 402.0, 874.0, std::ptr::null(), 0),
+    );
     let at = batch.find("\"testId\":\"gear\"").expect(&batch);
     let head = &batch[..at];
     let id: u32 = head[head.rfind("\"id\":").unwrap() + 5..]

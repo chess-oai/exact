@@ -99,3 +99,25 @@ fn an_all_linked_binary_boots_an_entry() {
     let reply = boot_entry(&entry());
     assert!(!reply.contains("\"error\":\""), "{reply}");
 }
+
+/// All linked, a reload naming a bundled SVG asset under the asset root commits.
+#[test]
+fn an_all_linked_binary_reloads_a_bundled_svg_image() {
+    let dir = std::env::temp_dir().join(format!("exact-admit-svg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(dir.join("assets/icon.svg"), b"<svg/>").unwrap();
+
+    let mut bridge = Bridge::<NoData>::new();
+    bridge.set_asset_root(Some(dir.clone()));
+    boot(&mut bridge, &plan("text \"Hello world\""));
+    let before = digest(&mut bridge);
+    let next = plan("image \"assets/icon.svg\"");
+    let len = bridge.input_write(&next);
+    bridge.prepare_plan(len, NoData, Hooks::none(), 390.0, 844.0);
+    let out = bridge.commit_plan();
+    let reply = String::from_utf8_lossy(bridge.output_bytes(out as usize)).into_owned();
+    assert!(!reply.contains("Unlinked"), "{reply}");
+    assert_ne!(digest(&mut bridge), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

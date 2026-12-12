@@ -9,11 +9,12 @@ use crate::style_names::press_refusal;
 use crate::{edits, err, media, symbols, tags, vocab, FontUse, LowerError};
 use contract_syntax::{Attr, Expr, Span, TemplatePart, UnOp};
 use contract_types::{Ref, Scope, Shapes, Ty};
-use exact_kernel::style::sides as box_sides;
-use exact_kernel::{PropId, StyleId, StyleProps, StyleValue, StyleValueError};
+use exact_kernel::style::{parse_css_number, sides as box_sides};
+use exact_kernel::{PropId, StyleId, StyleValue, StyleValueError};
 pub(crate) use length_tokens::{call_tokens, fallback_tokens, grid_tokens};
 use std::{cell::Cell, rc::Rc};
 use templates::numeric_template_error;
+pub use templates::TemplateFolder;
 pub(super) use templates::{
     check_numeric_prop, fold_attr_template, fold_attr_templates, name_template_holes, number_holes,
 };
@@ -179,9 +180,10 @@ pub(crate) fn describe(e: &StyleValueError) -> String {
         StyleValueError::BadCornerShape { .. } => "expected one to four of round, squircle, square, bevel, scoop, notch, superellipse(<number>) or -exact-continuous".into(),
         StyleValueError::BadDragTimeline { .. } => "expected none, or a `--name` and an optional axis (`x` or `y`)".into(),
         StyleValueError::BadAnimationTimeline { .. } => "expected auto, none, a `--name`, `scroll([nearest | root | self] [block | inline | x | y])` or `view([axis] [inset])`".into(),
-        StyleValueError::BadAnimationRange { .. } => "expected normal, or one or two distinct ends, each normal, a length or percentage, or a range name (cover, contain, entry, exit, entry-crossing, exit-crossing) with an optional length or percentage (`0px 300px`, `entry 20% cover 50%`)".into(),
+        StyleValueError::BadAnimationRange { .. } => "expected normal, or one or two ends, each normal, a length or percentage, or a range name (cover, contain, entry, exit, entry-crossing, exit-crossing) with an optional length or percentage (`0px 300px`, `entry 20% cover 50%`)".into(),
         StyleValueError::BadPositionTryFallbacks { .. } => "expected none, or comma-separated attempts, each one to three of flip-block, flip-inline and flip-start, applied in order; flip-x, flip-y and named rules are not implemented".into(),
         StyleValueError::BadAnchorInset { .. } => "anchor() must be written directly as a literal inset on the element".into(),
+        StyleValueError::PlatformColorMix { .. } => exact_kernel::style::color_mix::PLATFORM_OPERAND.into(),
         StyleValueError::BadTimelineScope { .. } => "expected none, all, or `--name`s separated by commas".into(),
         StyleValueError::BadSafeAreaProperties { .. } => "expected `--name: <length>` declarations: a length in px, rem, a percentage, a viewport unit, env(), var(), or calc(), min(), max() or clamp() of these, a container unit (cqw, cqh, cqi, cqb, cqmin, cqmax) not yet; a name is `--` and an identifier that does not start `--exact-`".into(),
         StyleValueError::BadTimelineName { .. } => "expected none or one `--name`".into(),
@@ -361,7 +363,19 @@ pub(crate) fn check_style_value(
     scope: &Scope,
     shapes: &Shapes,
 ) -> Result<(), LowerError> {
-    check_style_inner(a, rows, ty, fonts, scope, shapes, || false)
+    let mut errors = Vec::new();
+    check_style_all(
+        a,
+        rows,
+        ty,
+        fonts,
+        scope,
+        shapes,
+        None,
+        &|_, _| false,
+        &mut errors,
+    );
+    errors.into_iter().next().map_or(Ok(()), Err)
 }
 pub(crate) fn check_whole_style_value(
     a: &Attr,
@@ -372,467 +386,222 @@ pub(crate) fn check_whole_style_value(
     shapes: &Shapes,
     is_whole: impl FnOnce() -> bool,
 ) -> Result<(), LowerError> {
-    check_style_inner(a, rows, ty, fonts, scope, shapes, is_whole)
+    let whole = is_whole();
+    let mut errors = Vec::new();
+    check_style_all(
+        a,
+        rows,
+        ty,
+        fonts,
+        scope,
+        shapes,
+        None,
+        &|_, _| whole,
+        &mut errors,
+    );
+    errors.into_iter().next().map_or(Ok(()), Err)
 }
-fn check_style_inner(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_style_all(
     a: &Attr,
     rows: &[StyleId],
     ty: &Ty,
     fonts: &[FontUse],
     scope: &Scope,
     shapes: &Shapes,
-    is_whole: impl FnOnce() -> bool,
-) -> Result<(), LowerError> {
+    authored: Option<&std::collections::HashMap<Span, &str>>,
+    is_authored: &dyn Fn(Span, &str) -> bool,
+    out: &mut Vec<LowerError>,
+) {
     // The compiler checks every row's grammar (LLP 1053.000 §2).
     exact_kernel::style::link_all();
-    if rows.contains(&StyleId::PressTranslate) {
-        let leaves = contract_checking::value_leaves(&a.value);
-        for leaf in leaves.filter(|v| matches!(v, Expr::Str(..))) {
-            let mut literal = a.clone();
-            literal.value = leaf.clone();
-            style_value(&literal, rows, ty, fonts, scope, shapes, &mut false)?;
+    if rows.contains(&StyleId::PressTranslate) && !matches!(a.value, Expr::Str(..)) {
+        for leaf in contract_checking::value_leaves(&a.value).filter(|v| matches!(v, Expr::Str(..)))
+        {
+            if let Err(e) = style_value_leaf(a, leaf, a.span, rows, fonts, &mut false) {
+                let e = if let Expr::Str(raw, val_span) = leaf {
+                    crate::theme::token_error_leaf(a, raw, *val_span, None, rows, e)
+                } else {
+                    e
+                };
+                out.push(e);
+                return;
+            }
         }
     }
     if let Some(error) = numeric_template_error(a, scope, shapes, || {
         // A nonzero integer distinguishes a bare numeric string from CSS's unitless zero.
         let accepts = |value: StyleValue| {
             rows.iter()
-                .all(|row| StyleProps::default().set_dynamic(*row, &value).is_ok())
+                .all(|row| crate::lower_cache::check_style(*row, &value).is_ok())
         };
         (accepts(StyleValue::Number(1.0)) && !accepts(StyleValue::Text("1".into())))
             .then(|| accepts(StyleValue::Text("1px".into())))
     }) {
-        return Err(error);
+        out.push(error);
+        return;
     }
     // A pin names the design's axes, which the runner resolves (LLP 1121 D5).
     if rows == [StyleId::Mode] {
-        return crate::theme::mode_pins(a);
+        if let Err(e) = crate::theme::mode_pins(a) {
+            out.push(e);
+        }
+        return;
     }
     // A length or number token in a row of another kind (LLP 1121 D3).
-    crate::theme::measure_row(a, rows, ty.is_string(), &|alt| {
+    if let Err(e) = crate::theme::measure_row(a, rows, ty.is_string(), &|alt| {
         let ty = match alt.value {
             Expr::Number(..) => Ty::Number,
             _ => Ty::String,
         };
-        style_value(alt, rows, &ty, fonts, scope, shapes, &mut false)
-    })?;
-    // A name the design lacks, or a colour token in another row (LLP 1121 D3).
-    let mut whole_grammar = false;
-    style_value(a, rows, ty, fonts, scope, shapes, &mut whole_grammar).map_err(|e| {
-        let e = crate::theme::token_error(a, rows, e);
-        if whole_grammar && is_whole() {
-            crate::theme::whole_token_error(a, rows, e)
-        } else {
-            e
-        }
-    })
+        let mut alt_errors = Vec::new();
+        style_value_all(
+            alt,
+            rows,
+            &ty,
+            fonts,
+            scope,
+            shapes,
+            None,
+            &|_, _| false,
+            &mut alt_errors,
+        );
+        alt_errors.into_iter().next().map_or(Ok(()), Err)
+    }) {
+        out.push(e);
+        return;
+    }
+    style_value_all(
+        a,
+        rows,
+        ty,
+        fonts,
+        scope,
+        shapes,
+        authored,
+        is_authored,
+        out,
+    );
 }
-fn style_value(
+#[allow(clippy::too_many_arguments)]
+fn style_value_all(
     a: &Attr,
     rows: &[StyleId],
     ty: &Ty,
     fonts: &[FontUse],
     scope: &Scope,
     shapes: &Shapes,
-    whole_grammar: &mut bool,
-) -> Result<(), LowerError> {
+    authored: Option<&std::collections::HashMap<Span, &str>>,
+    is_authored: &dyn Fn(Span, &str) -> bool,
+    out: &mut Vec<LowerError>,
+) {
     if rows
         .iter()
         .any(|r| matches!(r, StyleId::Resize | StyleId::UserSelect))
     {
-        super::shorthands::portable_literal(&a.value, &a.name)?;
+        if let Err(e) = super::shorthands::portable_literal(&a.value, &a.name) {
+            out.push(e);
+            return;
+        }
         // Other string rows may carry runtime design-token names.
         if !matches!(a.value, Expr::Str(..)) {
             for value in contract_checking::value_leaves(&a.value) {
-                let literal = Attr {
-                    value: value.clone(),
-                    span: value.span(),
-                    ..a.clone()
-                };
-                style_value(&literal, rows, ty, fonts, scope, shapes, &mut false)?;
+                if let Err(e) = style_value_leaf(a, value, value.span(), rows, fonts, &mut false) {
+                    out.push(e);
+                    return;
+                }
             }
-            return Ok(());
+            return;
         }
     }
     if four_sided(rows) {
-        if let Some(sides) = super::shorthands::sides(&a.name, &a.value)? {
-            for (row, value) in rows.iter().zip(sides) {
-                let side = Attr { value, ..a.clone() };
-                check_style_value(&side, std::slice::from_ref(row), ty, fonts, scope, shapes)?;
+        match super::shorthands::sides(&a.name, &a.value) {
+            Err(e) => {
+                out.push(e);
+                return;
             }
-            return Ok(());
+            Ok(Some(sides)) => {
+                let map = crate::theme::authored_literals_in(&a.value);
+                let mut side_errors = Vec::new();
+                for (row, value) in rows.iter().zip(sides) {
+                    let side = Attr { value, ..a.clone() };
+                    check_style_all(
+                        &side,
+                        std::slice::from_ref(row),
+                        ty,
+                        fonts,
+                        scope,
+                        shapes,
+                        Some(&map),
+                        is_authored,
+                        &mut side_errors,
+                    );
+                }
+                out.extend(crate::theme::reconcile_split_errors(a, side_errors));
+                return;
+            }
+            Ok(None) => {}
         }
     }
-    scheme_colour(a, rows)?;
-    // Only the whole expression is type-checked here: match arms bind their
-    // own local names, which the type pass resolves in the proper scope.
-    let mut pending: Vec<(&Expr, Span)> = Vec::new();
-    let mut current = (&a.value, a.span);
-    loop {
-        let (value, span) = current;
-        match value {
-            Expr::Ternary(_, yes, no, _) => {
-                pending.push((no, no.span()));
-                pending.push((yes, yes.span()));
-            }
-            Expr::Match { some, none, .. } => {
-                pending.push((none, none.span()));
-                pending.push((some, some.span()));
-            }
-            Expr::Let { body, .. } | Expr::Typed(body, ..) => pending.push((body, body.span())),
-            // @ref LLP 1095 D3 — a plan's platform colours are its literals:
-            // never built from a template, a concatenation or a call. A
-            // metric's name is the compiler's alone (LLP 1115.002 D6).
-            Expr::Str(..) => crate::metrics::refuse_authored(a, value, span)?,
-            other if builds_platform_color(other) => {
-                return err("lower-platform-color-literal", format!("`{}`: write `-exact-platform-color(…)` whole, as a string literal (a branch of `?:` or `match` may be one); it is never built from a template, a concatenation or data, so the platform colours a plan names are fixed when it compiles (LLP 1095 D3)", a.name), span);
-            }
-            _ => {}
-        }
-        // A computed gradient is parsed where it is painted: a native host
-        // drops one its parse refuses while a browser paints it (studio
-        // diary R15). The functions a template's own text already names are
-        // refused here, on every target, as a literal's are.
-        if let Expr::Template(parts, _) = value {
-            if rows.contains(&StyleId::BackgroundImage) || rows.contains(&StyleId::MaskImage) {
-                let text: String = parts
-                    .iter()
-                    .map(|p| match p {
-                        contract_syntax::TemplatePart::Text(t) => t.as_str(),
-                        contract_syntax::TemplatePart::Expr(_) => " ",
-                    })
-                    .collect();
-                if let Some(why) = exact_kernel::gradient::refused_function(&text) {
-                    return err(
-                        "lower-attr-value",
-                        format!("`{}=…`: {why} — no host but the browser paints it, so the native ones would drop it", a.name),
-                        span,
-                    );
-                }
-            }
-        }
-        // @ref LLP 1043.000 §3 D1 — keep the full wire vocabulary, narrow authoring.
-        if let Expr::Str(v, _) = value {
-            // @ref LLP 1081 D2 — an old spelling is refused with its new one.
-            if let Some((old, new)) = crate::style_names::renamed_token(v, rows) {
-                return err(
-                    "lower-attr-value",
-                    format!(
-                        "`{old}` is spelled `{new}` (LLP 1081): `{}=\"{v}\"`",
-                        a.name
-                    ),
-                    span,
-                );
-            }
-            // @ref LLP 1081 D5 — `--exact-*` names are the web host's own,
-            // but for the observations an author reads (LLP 1123 D7, D9),
-            // and the owner's segments (D16), which `calc::host_name` matches as written
-            let lower = v.to_ascii_lowercase();
-            let host = lower.match_indices("--exact-").any(|(at, _)| {
-                let name = &v[at..];
-                let end = (name
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')))
-                .unwrap_or(name.len());
-                !exact_kernel::style::calc::host_name(&name[..end])
-            });
-            if host {
-                return err(
-                    "lower-attr-value",
-                    format!("`--exact-*` names are the host's own: a value reads only {}; a style is the author's `-exact-` name: `{}=\"{v}\"`", HOST_NAMES, a.name),
-                    span,
-                );
-            }
-            // @ref LLP 1043.000 §3 D1 — the schema's `refused` keywords, which
-            // the wire keeps and `contract vocab` leaves out.
-            if let Some(row) = rows
-                .iter()
-                .find(|row| row.refused_enum_names().contains(&v.trim()))
-            {
-                return refused_keyword(*row, &a.name, v.trim(), span);
-            }
-            if rows.contains(&StyleId::PositionArea)
-                && exact_kernel::PositionArea::from_css(v).is_none()
-            {
-                return refused_keyword(StyleId::PositionArea, &a.name, v, span);
-            }
-            if let Some(why) = rows
-                .iter()
-                .find_map(|row| sizing::refusal(*row, &a.name, v.trim()))
-            {
-                return err("lower-attr-value", why, span);
-            }
-            if rows.contains(&StyleId::Transition) || rows.contains(&StyleId::PressTransition) {
-                if let Err(reason) = exact_motion::Transitions::parse(v) {
-                    let supported = "translate, scale, rotate, opacity; color, background-color, border-color (and each side), -exact-tint-color, box-shadow, filter, a box's clip-path; font-weight, font-stretch, font-variation-settings; SVG fill, stroke, stroke-dashoffset, r, cx, cy, x, y, rx, ry, d; numeric height on supported boxes";
-                    let why = match reason {
-                        exact_motion::ParseError::UnknownProperty(property) => {
-                            crate::motion::layout_property_refusal(&property, supported).unwrap_or_else(|| format!("`{property}` is not a supported transition property: transitions animate {supported}"))
-                        }
-                        other => format!("invalid transition components: {other}; supported properties: {supported}"),
-                    };
-                    return err(
-                        "lower-attr-value",
-                        format!("`{}=\"{v}\"`: {why}", a.name),
-                        span,
-                    );
-                }
-            }
-            // @ref LLP 1053 §0 G4 — the rest of CSS's list, refused by name.
-            if rows.contains(&StyleId::FontVariantNumeric) {
-                if let Some(word) = v.split_ascii_whitespace().find(|w| {
-                    matches!(
-                        *w,
-                        "lining-nums"
-                            | "oldstyle-nums"
-                            | "proportional-nums"
-                            | "diagonal-fractions"
-                            | "stacked-fractions"
-                            | "ordinal"
-                            | "slashed-zero"
-                    )
-                }) {
-                    return err("lower-attr-value", format!("`font-variant-numeric: {word}` is CSS, but exact2 implements only `normal` and `tabular-nums`"), span);
-                }
-            }
-            // @ref LLP 1066, LLP 1077 — the kernel's parse says why, by name.
-            // A shadow token's name: its values were checked as this row's
-            // (`theme::measure_row`), not the name's own text.
-            // A metric's name in a sheet the compiler wrote is its platform's value (LLP 1115.002 D6).
-            let why = if crate::theme::measure_named(v).is_some()
-                || (!a.written && exact_kernel::style::metrics::named(v).is_some())
-            {
-                None
-            } else if rows.contains(&StyleId::BackgroundImage) {
-                exact_kernel::gradient::BackgroundImage::check(v).err()
-            } else if rows.contains(&StyleId::MaskImage) {
-                exact_kernel::gradient::BackgroundImage::check_mask(v).err()
-            } else if rows.contains(&StyleId::TextShadow) {
-                exact_kernel::style::TextShadow::check(v).err()
-            } else if rows.contains(&StyleId::CornerShape) {
-                exact_kernel::corner::CornerShape::check(v).err()
-            } else {
-                None
-            };
-            if let Some(why) = why {
-                return err(
-                    "lower-attr-value",
-                    format!(
-                        "`{}=\"{v}\"`: {why}{}",
-                        a.name,
-                        edits::role_hint(v, false)
-                            .map(|e| format!("; {}", e.clause()))
-                            .unwrap_or_default()
-                    ),
-                    span,
-                );
-            }
-            if rows.contains(&StyleId::TextIndent)
-                && (v.trim().ends_with('%') || v.contains("hanging") || v.contains("each-line"))
-            {
-                return err("lower-attr-value", format!("`text-indent=\"{v}\"`: exact2 implements a length (a number of pixels, or `rem` or `em`; negative hangs the first line); a percentage of the containing block and the `hanging` and `each-line` keywords are not implemented. For a hanging indent write a negative length with the same `padding-left`"), span);
-            }
-            // @ref LLP 1093 §1 — each refused by what it would need.
-            if let Some(why) = multicol::refusal(rows, v.trim()) {
-                return err(
-                    "lower-attr-value",
-                    format!("`{}=\"{v}\"`: {why}", a.name),
-                    span,
-                );
-            }
-            // @ref LLP 1001 §6: CSS's `text-wrap-style` keywords the hosts lack.
-            if rows.contains(&StyleId::TextWrapStyle) && matches!(v.trim(), "pretty" | "stable") {
-                return err("lower-attr-value", format!("`{}=\"{v}\"`: exact2 implements `auto` and `balance`; Chrome's `pretty` and `stable` line breakers are not implemented on the native hosts. Use `auto` for ordinary wrapping", a.name), span);
-            }
-            // @ref LLP 1019 D12: WebKit's keywords no native host draws.
-            if rows.contains(&StyleId::FontSmoothing)
-                && matches!(v.trim(), "none" | "subpixel-antialiased")
-            {
-                return err("lower-attr-value", format!("`{}=\"{v}\"`: exact2 implements `auto` and `antialiased`; `none` (aliased glyphs) and `subpixel-antialiased` are not implemented. `auto` is the platform's own smoothing", a.name), span);
-            }
-            // @ref LLP 1034 §8: `light` or `dark`. CSS's `normal` means the
-            // page's schemes, not the parent's, and `light dark` and `only`
-            // ask a browser to choose: none is implemented; leaving the
-            // attribute off follows the surrounding scheme.
-            if rows.contains(&StyleId::ColorScheme) && !matches!(v.trim(), "light" | "dark") {
-                return err("lower-attr-value", format!("`color-scheme=\"{v}\"`: exact2 implements `light` and `dark` on a subtree (LLP 1034 §8); leave it off to follow the surrounding scheme. CSS's `normal`, `light dark` and `only` are not implemented. A Theme setting (Auto, Light, Dark) is `setScheme(\"system\" | \"light\" | \"dark\")` in the action; `color-scheme` fixes a subtree's scheme"), span);
-            }
-            if rows.contains(&StyleId::ShapeMargin) && v.trim().ends_with('%') {
-                return err("lower-attr-value", "percentage `shape-margin` is not implemented in exact2 v1; use a nonnegative length in points/px", span);
-            }
-        }
-        // @ref LLP 1093 D4 — a positive integer, as CSS says.
-        if (rows.contains(&StyleId::Widows) || rows.contains(&StyleId::Orphans))
-            && numeric_literal(value).is_some_and(|n| n < 1.0)
-        {
-            return err(
-                "lower-attr-value",
-                format!("`{}` is a positive integer", a.name),
-                span,
-            );
-        }
-        if let Some(why) = numeric_literal(value).and_then(|n| press_refusal(rows, n, &a.name)) {
-            return err("lower-attr-value", why, span);
-        }
-        // @ref LLP 1064 D1 — a shadow is text; a number is no shadow.
-        if rows.contains(&StyleId::BoxShadow)
-            && (numeric_literal(value).is_some()
-                || (std::ptr::eq(value, &a.value) && matches!(ty, Ty::Number)))
-        {
-            return err(
-                "lower-attr-type",
-                format!("`{}` takes a string, as CSS writes a shadow", a.name),
-                span,
-            );
-        }
-        let literal = match value {
-            expr if numeric_literal(expr).is_some() => {
-                Some(StyleValue::Number(numeric_literal(expr).unwrap()))
-            }
-            Expr::Str(s, _) => Some(
-                // A keyword row's `auto` stays text (as in the runner).
-                // Other codecs retain their existing dimension/keyword handling.
-                // A keyword is ASCII case-insensitive, as the runner reads it.
-                if s.trim_matches(['\t', '\n', '\u{c}', '\r', ' '])
-                    .eq_ignore_ascii_case("auto")
-                    && !rows.iter().all(|row| !row.enum_names().is_empty())
-                {
-                    StyleValue::Auto
-                } else if let Some(pct) = s.strip_suffix('%').and_then(|p| p.parse::<f64>().ok()) {
-                    StyleValue::Percent(pct)
-                } else {
-                    StyleValue::Text(s.as_str().into())
-                },
+    if let Err(e) = scheme_colour(a, rows) {
+        out.push(e);
+        return;
+    }
+    // @ref LLP 1064 D1 — a shadow is text; a number is no shadow.
+    if rows.contains(&StyleId::BoxShadow) && matches!(ty, Ty::Number) {
+        out.push(LowerError {
+            id: "lower-attr-type",
+            message: format!("`{}` takes a string, as CSS writes a shadow", a.name),
+            span: a.span,
+        });
+        return;
+    }
+    if !matches!(a.value, Expr::Number(..) | Expr::Str(..) | Expr::Bool(..))
+        && numeric_literal(&a.value).is_none()
+        && !matches!(ty, Ty::Number | Ty::String | Ty::Enum(_) | Ty::Unknown)
+    {
+        out.push(LowerError {
+            id: "lower-attr-type",
+            message: format!(
+                "`{}` takes a number or a string; this expression is `{ty}`",
+                a.name
             ),
-            Expr::Bool(b, _) => {
-                return err(
-                    "lower-attr-value",
-                    format!(
-                        "`{}={b}` — a style value is a number or a string, not a bool",
-                        a.name
-                    ),
-                    span,
-                )
-            }
-            _ => None,
+            span: a.span,
+        });
+        return;
+    }
+    let before = out.len();
+    for value in crate::theme::style_value_leaves(&a.value) {
+        let span = if std::ptr::eq(value, &a.value) {
+            a.span
+        } else {
+            value.span()
         };
-        match literal {
-            Some(v) => {
-                let mut probe = StyleProps::default();
-                for row in rows {
-                    // `unset`, or `inherit` on an inherited row: the row is
-                    // cleared where it binds (feed F1).
-                    if v.unsets(*row) {
-                        continue;
-                    }
-                    if matches!(&v, StyleValue::Text(t) if t.trim().eq_ignore_ascii_case("inherit"))
-                    {
-                        return err(
-                            "lower-attr-value",
-                            format!(
-                                "`{}=\"inherit\"`: `{}` does not inherit, and exact2 inherits only the rows CSS inherits; write the value",
-                                a.name, a.name
-                            ),
-                            span,
-                        );
-                    }
-                    if let Err(e) = probe.set_dynamic(*row, &v) {
-                        if matches!(e, StyleValueError::BadAnchorInset { .. }) {
-                            crate::anchor_inset::refuse_value(a, span)?;
-                            continue;
-                        }
-                        // @ref LLP 1116.014 D1 — the edit leads when the fix is one.
-                        if let Some(edit) = edits::value_edit(&a.name, value, rows, &e) {
-                            return err("lower-attr-value", edit, span);
-                        }
-                        let hint = match value {
-                            // A notification haptic reports a task's outcome, which a
-                            // press has not had at touch-down.
-                            Expr::Str(t, _) if rows == [StyleId::PressHaptic] && matches!(t.as_str(), "success" | "warning" | "error") => {
-                                Some(format!("; \"{t}\" is an outcome, which a press has not had at touch-down: play it from the action that has it, `haptic(\"{t}\")`"))
-                            }
-                            Expr::Str(t, _) => edits::list_style_hint(&a.name, t).or_else(|| {
-                                edits::role_hint(t, false).map(|e| format!("; {}", e.clause()))
-                            }),
-                            _ => None,
-                        };
-                        *whole_grammar = std::ptr::eq(value, &a.value);
-                        return err(
-                            "lower-attr-value",
-                            format!(
-                                "`{}={}` is not a valid `{}`: {}{}",
-                                a.name,
-                                literal_text(value),
-                                a.name,
-                                crate::svg::animation_reason(&e, value)
-                                    .or_else(|| named(&e, &v).map(String::from))
-                                    .unwrap_or_else(|| describe(&e)),
-                                hint.unwrap_or_default()
-                            ),
-                            span,
-                        );
-                    }
+        let mut grammar = false;
+        if let Err(e) = style_value_leaf(a, value, span, rows, fonts, &mut grammar) {
+            if let Expr::Str(raw, val_span) = value {
+                let authored_text = authored.and_then(|m| m.get(val_span).copied());
+                let e = crate::theme::token_error_leaf(a, raw, *val_span, authored_text, rows, e);
+                let quote = authored_text.unwrap_or(raw.as_str());
+                if grammar && is_authored(*val_span, quote) {
+                    out.extend(crate::theme::whole_token_errors_leaf(
+                        a,
+                        raw,
+                        *val_span,
+                        authored_text,
+                        rows,
+                        e,
+                    ));
+                } else {
+                    out.push(e);
                 }
-            }
-            None if std::ptr::eq(value, &a.value)
-                && !matches!(ty, Ty::Number | Ty::String | Ty::Enum(_) | Ty::Unknown) =>
-            {
-                return err(
-                    "lower-attr-type",
-                    format!(
-                        "`{}` takes a number or a string; this expression is `{ty}`",
-                        a.name
-                    ),
-                    span,
-                );
-            }
-            _ => {}
-        }
-        for font in fonts {
-            if rows.contains(&StyleId::FontStyle) {
-                let requested = match value {
-                    Expr::Str(s, _) if s == "normal" => Some(false),
-                    Expr::Str(s, _) if s == "italic" => Some(true),
-                    _ => None,
-                };
-                if let Some(italic) = requested {
-                    if !font
-                        .font
-                        .faces
-                        .iter()
-                        .any(|(_, face_italic)| *face_italic == italic)
-                    {
-                        return err(
-                            "lower-font-face",
-                            format!(
-                                "this family declares no real {} face; v1 never synthesizes one",
-                                if italic { "italic" } else { "normal" }
-                            ),
-                            span,
-                        );
-                    }
-                }
-            }
-            if rows.contains(&StyleId::FontWeight) {
-                if let (Expr::Number(weight, _), Some(italic)) = (value, font.italic) {
-                    if *weight >= 600.0
-                        && !font.font.faces.iter().any(|(face_weight, face_italic)| {
-                            *face_italic == italic && *face_weight >= 600
-                        })
-                    {
-                        return err(
-                            "lower-font-face",
-                            format!(
-                                "this family has no real {} face for font-weight={weight}; v1 never synthesizes one",
-                                if italic { "italic bold" } else { "bold" }
-                            ),
-                            span,
-                        );
-                    }
-                }
+            } else {
+                out.push(e);
             }
         }
-        let Some(next) = pending.pop() else { break };
-        current = next;
+    }
+    if out.len() > before {
+        return;
     }
     // A metric in a sheet the compiler wrote is a string that every host
     // reads as its platform's number (LLP 1115.002 D6).
@@ -850,14 +619,365 @@ fn style_value(
             (ty.is_string() && !css_wide_branches(&a.value, rows)).then_some(a.value.span())
         });
         if let Some(span) = offending {
-            return err(
-                "lower-attr-type",
-                format!(
+            out.push(LowerError {
+                id: "lower-attr-type",
+                message: format!(
                     "`{}` takes a number in every branch; this arm is `string`, which a native host does not read on this row",
                     a.name
                 ),
                 span,
+            });
+        }
+    }
+}
+fn style_value_leaf(
+    a: &Attr,
+    value: &Expr,
+    span: Span,
+    rows: &[StyleId],
+    fonts: &[FontUse],
+    grammar: &mut bool,
+) -> Result<(), LowerError> {
+    match value {
+        // @ref LLP 1095 D3 — a plan's platform colours are its literals:
+        // never built from a template, a concatenation or a call. A
+        // metric's name is the compiler's alone (LLP 1115.002 D6).
+        Expr::Str(..) => crate::metrics::refuse_authored(a, value, span)?,
+        other if builds_platform_color(other) => {
+            return err("lower-platform-color-literal", format!("`{}`: write `-exact-platform-color(…)` whole, as a string literal (a branch of `?:` or `match` may be one); it is never built from a template, a concatenation or data, so the platform colours a plan names are fixed when it compiles (LLP 1095 D3)", a.name), span);
+        }
+        _ => {}
+    }
+    // A computed gradient is parsed where it is painted: a native host
+    // drops one its parse refuses while a browser paints it (studio
+    // diary R15). The functions a template's own text already names are
+    // refused here, on every target, as a literal's are.
+    if let Expr::Template(parts, _) = value {
+        if rows.contains(&StyleId::BackgroundImage) || rows.contains(&StyleId::MaskImage) {
+            let text: String = parts
+                .iter()
+                .map(|p| match p {
+                    contract_syntax::TemplatePart::Text(t) => t.as_str(),
+                    contract_syntax::TemplatePart::Expr(_) => " ",
+                })
+                .collect();
+            if let Some(why) = exact_kernel::gradient::refused_function(&text) {
+                return err(
+                        "lower-attr-value",
+                        format!("`{}=…`: {why} — no host but the browser paints it, so the native ones would drop it", a.name),
+                        span,
+                    );
+            }
+        }
+    }
+    // @ref LLP 1043.000 §3 D1 — keep the full wire vocabulary, narrow authoring.
+    if let Expr::Str(v, _) = value {
+        // @ref LLP 1081 D2 — an old spelling is refused with its new one.
+        if let Some((old, new)) = crate::style_names::renamed_token(v, rows) {
+            return err(
+                "lower-attr-value",
+                format!(
+                    "`{old}` is spelled `{new}` (LLP 1081): `{}=\"{v}\"`",
+                    a.name
+                ),
+                span,
             );
+        }
+        // @ref LLP 1081 D5 — `--exact-*` names are the web host's own,
+        // but for the observations an author reads (LLP 1123 D7, D9),
+        // and the owner's segments (D16), which `calc::host_name` matches as written
+        let lower = v.to_ascii_lowercase();
+        let host = lower.match_indices("--exact-").any(|(at, _)| {
+            let name = &v[at..];
+            let end = (name.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')))
+                .unwrap_or(name.len());
+            !exact_kernel::style::calc::host_name(&name[..end])
+        });
+        if host {
+            return err(
+                    "lower-attr-value",
+                    format!("`--exact-*` names are the host's own: a value reads only {}; a style is the author's `-exact-` name: `{}=\"{v}\"`", HOST_NAMES, a.name),
+                    span,
+                );
+        }
+        // @ref LLP 1043.000 §3 D1 — the schema's `refused` keywords, which
+        // the wire keeps and `contract vocab` leaves out.
+        if let Some(row) = rows
+            .iter()
+            .find(|row| row.refused_enum_names().contains(&v.trim()))
+        {
+            return refused_keyword(*row, &a.name, v.trim(), span);
+        }
+        crate::states::refuse_bare_outline(a, rows, v, span)?;
+        if rows.contains(&StyleId::PositionArea)
+            && exact_kernel::PositionArea::from_css(v).is_none()
+        {
+            return refused_keyword(StyleId::PositionArea, &a.name, v, span);
+        }
+        if let Some(why) = rows
+            .iter()
+            .find_map(|row| sizing::refusal(*row, &a.name, v.trim()))
+        {
+            return err("lower-attr-value", why, span);
+        }
+        if rows.contains(&StyleId::Transition) || rows.contains(&StyleId::PressTransition) {
+            if let Err(reason) = exact_motion::Transitions::parse(v) {
+                let supported = "translate, scale, rotate, transform, opacity; color, background-color, border-color (and each side), -exact-tint-color, box-shadow, filter, a box's clip-path; font-weight, font-stretch, font-variation-settings; SVG fill, stroke, stroke-dashoffset, r, cx, cy, x, y, rx, ry, d; numeric height on supported boxes";
+                let why = match reason {
+                        exact_motion::ParseError::UnknownProperty(property) => {
+                            crate::motion::layout_property_refusal(&property, supported).unwrap_or_else(|| format!("`{property}` is not a supported transition property: transitions animate {supported}"))
+                        }
+                        other => format!("invalid transition components: {other}; supported properties: {supported}"),
+                    };
+                return err(
+                    "lower-attr-value",
+                    format!("`{}=\"{v}\"`: {why}", a.name),
+                    span,
+                );
+            }
+        }
+        // @ref LLP 1053 §0 G4 — the rest of CSS's list, refused by name.
+        if rows.contains(&StyleId::FontVariantNumeric) {
+            if let Some(word) = v.split_ascii_whitespace().find(|w| {
+                matches!(
+                    *w,
+                    "lining-nums"
+                        | "oldstyle-nums"
+                        | "proportional-nums"
+                        | "diagonal-fractions"
+                        | "stacked-fractions"
+                        | "ordinal"
+                        | "slashed-zero"
+                )
+            }) {
+                return err("lower-attr-value", format!("`font-variant-numeric: {word}` is CSS, but exact2 implements only `normal` and `tabular-nums`"), span);
+            }
+        }
+        // @ref LLP 1066, LLP 1077 — the kernel's parse says why, by name.
+        // A shadow token's name: its values were checked as this row's
+        // (`theme::measure_row`), not the name's own text.
+        // A metric's name in a sheet the compiler wrote is its platform's value (LLP 1115.002 D6).
+        let why = if crate::theme::measure_named(v).is_some()
+            || (!a.written && exact_kernel::style::metrics::named(v).is_some())
+        {
+            None
+        } else if rows.contains(&StyleId::BackgroundImage) {
+            exact_kernel::gradient::BackgroundImage::check(v).err()
+        } else if rows.contains(&StyleId::MaskImage) {
+            exact_kernel::gradient::BackgroundImage::check_mask(v).err()
+        } else if rows.contains(&StyleId::TextShadow) {
+            exact_kernel::style::TextShadow::check(v).err()
+        } else if rows.contains(&StyleId::CornerShape) {
+            exact_kernel::corner::CornerShape::check(v).err()
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return err(
+                "lower-attr-value",
+                format!(
+                    "`{}=\"{v}\"`: {why}{}",
+                    a.name,
+                    edits::role_hint(v, false)
+                        .map(|e| format!("; {}", e.clause()))
+                        .unwrap_or_default()
+                ),
+                span,
+            );
+        }
+        if rows.contains(&StyleId::TextIndent)
+            && crate::theme::measure_named(v.trim()).is_none()
+            && (v.trim().ends_with('%')
+                || v.split_whitespace().any(|w| {
+                    w.eq_ignore_ascii_case("hanging") || w.eq_ignore_ascii_case("each-line")
+                }))
+        {
+            return err("lower-attr-value", format!("`text-indent=\"{v}\"`: exact2 implements a length (a number of pixels, or `rem` or `em`; negative hangs the first line); a percentage of the containing block and the `hanging` and `each-line` keywords are not implemented. For a hanging indent write a negative length with the same `padding-left`"), span);
+        }
+        // @ref LLP 1093 §1 — each refused by what it would need.
+        if let Some(why) = multicol::refusal(rows, v.trim()) {
+            return err(
+                "lower-attr-value",
+                format!("`{}=\"{v}\"`: {why}", a.name),
+                span,
+            );
+        }
+        // @ref LLP 1001 §6: CSS's `text-wrap-style` keywords the hosts lack.
+        if rows.contains(&StyleId::TextWrapStyle) && matches!(v.trim(), "pretty" | "stable") {
+            return err("lower-attr-value", format!("`{}=\"{v}\"`: exact2 implements `auto` and `balance`; Chrome's `pretty` and `stable` line breakers are not implemented on the native hosts. Use `auto` for ordinary wrapping", a.name), span);
+        }
+        // @ref LLP 1019 D12: WebKit's keywords no native host draws.
+        if rows.contains(&StyleId::FontSmoothing)
+            && matches!(v.trim(), "none" | "subpixel-antialiased")
+        {
+            return err("lower-attr-value", format!("`{}=\"{v}\"`: exact2 implements `auto` and `antialiased`; `none` (aliased glyphs) and `subpixel-antialiased` are not implemented. `auto` is the platform's own smoothing", a.name), span);
+        }
+        // @ref LLP 1034 §8: `light` or `dark`. CSS's `normal` means the
+        // page's schemes, not the parent's, and `light dark` and `only`
+        // ask a browser to choose: none is implemented; leaving the
+        // attribute off follows the surrounding scheme.
+        if rows.contains(&StyleId::ColorScheme) && !matches!(v.trim(), "light" | "dark") {
+            return err("lower-attr-value", format!("`color-scheme=\"{v}\"`: exact2 implements `light` and `dark` on a subtree (LLP 1034 §8); leave it off to follow the surrounding scheme. CSS's `normal`, `light dark` and `only` are not implemented. A Theme setting (Auto, Light, Dark) is `setScheme(\"system\" | \"light\" | \"dark\")` in the action; `color-scheme` fixes a subtree's scheme"), span);
+        }
+        if rows.contains(&StyleId::ShapeMargin) && v.trim().ends_with('%') {
+            return err("lower-attr-value", "percentage `shape-margin` is not implemented in exact2 v1; use a nonnegative length in points/px", span);
+        }
+    }
+    // @ref LLP 1093 D4 — a positive integer, as CSS says.
+    if (rows.contains(&StyleId::Widows) || rows.contains(&StyleId::Orphans))
+        && numeric_literal(value).is_some_and(|n| n < 1.0)
+    {
+        return err(
+            "lower-attr-value",
+            format!("`{}` is a positive integer", a.name),
+            span,
+        );
+    }
+    if let Some(why) = numeric_literal(value).and_then(|n| press_refusal(rows, n, &a.name)) {
+        return err("lower-attr-value", why, span);
+    }
+    // @ref LLP 1064 D1 — a shadow is text; a number is no shadow.
+    if rows.contains(&StyleId::BoxShadow) && numeric_literal(value).is_some() {
+        return err(
+            "lower-attr-type",
+            format!("`{}` takes a string, as CSS writes a shadow", a.name),
+            span,
+        );
+    }
+    let literal = match value {
+        expr if numeric_literal(expr).is_some() => {
+            Some(StyleValue::Number(numeric_literal(expr).unwrap()))
+        }
+        Expr::Str(s, _) => Some(
+            // A keyword row's `auto` stays text (as in the runner).
+            // Other codecs retain their existing dimension/keyword handling.
+            // A keyword is ASCII case-insensitive, as the runner reads it.
+            if s.trim_matches(['\t', '\n', '\u{c}', '\r', ' '])
+                .eq_ignore_ascii_case("auto")
+                && !rows.iter().all(|row| !row.enum_names().is_empty())
+            {
+                StyleValue::Auto
+            } else if let Some(pct) = s.strip_suffix('%').and_then(parse_css_number) {
+                StyleValue::Percent(pct)
+            } else {
+                StyleValue::Text(s.as_str().into())
+            },
+        ),
+        Expr::Bool(b, _) => {
+            return err(
+                "lower-attr-value",
+                format!(
+                    "`{}={b}` — a style value is a number or a string, not a bool",
+                    a.name
+                ),
+                span,
+            )
+        }
+        _ => None,
+    };
+    if let Some(v) = literal {
+        for row in rows {
+            // `unset`, or `inherit` on an inherited row: the row is
+            // cleared where it binds (feed F1).
+            if v.unsets(*row) {
+                continue;
+            }
+            if matches!(&v, StyleValue::Text(t) if t.trim().eq_ignore_ascii_case("inherit")) {
+                return err(
+                    "lower-attr-value",
+                    format!(
+                        "`{}=\"inherit\"`: `{}` does not inherit, and exact2 inherits only the rows CSS inherits; write the value",
+                        a.name, a.name
+                    ),
+                    span,
+                );
+            }
+            if let Err(e) = crate::lower_cache::check_style(*row, &v) {
+                if matches!(e, StyleValueError::BadAnchorInset { .. }) {
+                    crate::anchor_inset::refuse_value(a, span)?;
+                    continue;
+                }
+                // @ref LLP 1116.014 D1 — the edit leads when the fix is one.
+                if let Some(edit) = edits::value_edit(&a.name, value, rows, &e) {
+                    *grammar = rows == [StyleId::FontSize];
+                    return err("lower-attr-value", edit, span);
+                }
+                let hint = match value {
+                    // A notification haptic reports a task's outcome, which a
+                    // press has not had at touch-down.
+                    Expr::Str(t, _)
+                        if rows == [StyleId::PressHaptic]
+                            && matches!(t.as_str(), "success" | "warning" | "error") =>
+                    {
+                        Some(format!(
+                            "; \"{t}\" is an outcome, which a press has not had at touch-down: play it from the action that has it, `haptic(\"{t}\")`"
+                        ))
+                    }
+                    Expr::Str(t, _) => edits::list_style_hint(&a.name, t).or_else(|| {
+                        edits::role_hint(t, false).map(|e| format!("; {}", e.clause()))
+                    }),
+                    _ => None,
+                };
+                *grammar = true;
+                return err(
+                    "lower-attr-value",
+                    format!(
+                        "`{}={}` is not a valid `{}`: {}{}",
+                        a.name,
+                        literal_text(value),
+                        a.name,
+                        crate::svg::animation_reason(&e, value)
+                            .or_else(|| named(&e, &v).map(String::from))
+                            .unwrap_or_else(|| describe(&e)),
+                        hint.unwrap_or_default()
+                    ),
+                    span,
+                );
+            }
+        }
+    }
+    for font in fonts {
+        if rows.contains(&StyleId::FontStyle) {
+            let requested = match value {
+                Expr::Str(s, _) if s == "normal" => Some(false),
+                Expr::Str(s, _) if s == "italic" => Some(true),
+                _ => None,
+            };
+            if let Some(italic) = requested {
+                if !font
+                    .font
+                    .faces
+                    .iter()
+                    .any(|(_, face_italic)| *face_italic == italic)
+                {
+                    return err(
+                        "lower-font-face",
+                        format!(
+                            "this family declares no real {} face; v1 never synthesizes one",
+                            if italic { "italic" } else { "normal" }
+                        ),
+                        span,
+                    );
+                }
+            }
+        }
+        if rows.contains(&StyleId::FontWeight) {
+            if let (Expr::Number(weight, _), Some(italic)) = (value, font.italic) {
+                if *weight >= 600.0
+                    && !font.font.faces.iter().any(|(face_weight, face_italic)| {
+                        *face_italic == italic && *face_weight >= 600
+                    })
+                {
+                    return err(
+                            "lower-font-face",
+                            format!(
+                                "this family has no real {} face for font-weight={weight}; v1 never synthesizes one",
+                                if italic { "italic bold" } else { "bold" }
+                            ),
+                            span,
+                        );
+                }
+            }
         }
     }
     Ok(())
@@ -976,13 +1096,11 @@ fn computed_string_arm<'a>(
     )
 }
 
-/// HTML's enumerated attributes whose IDL attributes are bools, as the words
-/// a bool is written: `spellcheck`'s `true`/`false`, `autocorrect`'s
-/// `on`/`off`.
 /// An ARIA state whose value is a word: the words it takes. When the first
 /// two are `true` and `false` it also takes a bool, written as one of them.
 pub(crate) fn aria_words(prop: PropId) -> Option<(&'static str, &'static [&'static str])> {
     Some(match prop {
+        PropId::AccessibilityChecked => ("aria-checked", &["true", "false", "mixed"]),
         PropId::AccessibilityPressed => ("aria-pressed", &["true", "false", "mixed"]),
         PropId::AccessibilityInvalid => ("aria-invalid", &["true", "false", "grammar", "spelling"]),
         PropId::AccessibilityHasPopup => (
@@ -1361,137 +1479,8 @@ pub(crate) fn check_glass_group(tag: &tags::Tag, attrs: &[Attr]) -> Result<(), L
     }
     Ok(())
 }
-/// CSS flex shorthand, projected into the three longhands before bytecode.
-pub(crate) fn flex_component(value: &Expr, index: usize) -> Result<Expr, LowerError> {
-    let mut out = value.clone();
-    match &mut out {
-        Expr::None(_) => {}
-        Expr::Ternary(_, yes, no, _) => {
-            **yes = flex_component(yes, index)?;
-            **no = flex_component(no, index)?;
-        }
-        Expr::Match { some, none, .. } => {
-            **some = flex_component(some, index)?;
-            **none = flex_component(none, index)?;
-        }
-        Expr::Let { body, .. } => **body = flex_component(body, index)?,
-        Expr::Typed(inner, ..) => out = flex_component(inner, index)?,
-        Expr::Str(text, span) => {
-            let number = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0);
-            let (grow, shrink, basis) = match text.trim() {
-                word if word.eq_ignore_ascii_case("none") => (0.0, 0.0, "auto"),
-                word if word.eq_ignore_ascii_case("auto") => (1.0, 1.0, "auto"),
-                word if word.eq_ignore_ascii_case("initial")
-                    || word.eq_ignore_ascii_case("unset") =>
-                {
-                    (0.0, 1.0, "auto")
-                }
-                text => {
-                    let mut depth = 0;
-                    let words: Vec<_> = text
-                        .split(|c: char| {
-                            if c == '(' {
-                                depth += 1;
-                            }
-                            if c == ')' {
-                                depth -= 1;
-                            }
-                            c.is_ascii_whitespace() && depth == 0
-                        })
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let mut factors = Vec::new();
-                    let mut factor_positions = Vec::new();
-                    let mut basis = None;
-                    for (position, word) in words.into_iter().enumerate() {
-                        if let Some(n) = number(word) {
-                            factors.push(n);
-                            factor_positions.push(position);
-                        } else if basis.replace(word).is_some() {
-                            return err(
-                                "lower-attr-value",
-                                "`flex` expects none, auto, or <grow> [<shrink>] [<basis>]",
-                                *span,
-                            );
-                        }
-                    }
-                    // A third unitless zero is a zero length, not a factor.
-                    if factors.len() == 3 && factors[2] == 0.0 && basis.is_none() {
-                        factors.pop();
-                        factor_positions.pop();
-                        basis = Some("0");
-                    }
-                    if factors.len() > 2
-                        || (factors.is_empty() && basis.is_none())
-                        || depth != 0
-                        || (factor_positions.len() == 2
-                            && factor_positions[1] != factor_positions[0] + 1)
-                    {
-                        return err(
-                            "lower-attr-value",
-                            "`flex` expects none, auto, or <grow> [<shrink>] [<basis>]",
-                            *span,
-                        );
-                    }
-                    (
-                        factors.first().copied().unwrap_or(1.0),
-                        factors.get(1).copied().unwrap_or(1.0),
-                        basis.unwrap_or("0%"),
-                    )
-                }
-            };
-            out = match index {
-                0 => Expr::Number(grow, *span),
-                1 => Expr::Number(shrink, *span),
-                _ => Expr::Str(basis.into(), *span),
-            };
-        }
-        _ if index == 1 => out = Expr::Number(1.0, value.span()),
-        _ if index == 2 => out = Expr::Str("0%".into(), value.span()),
-        _ => {}
-    }
-    Ok(out)
-}
-/// A literal `flex` (a number or the CSS shorthand's text) as its three
-/// longhands; `None` for a computed one, which the bake's measured-layout
-/// lint judges.
-pub(crate) fn flex_longhands(value: &Expr) -> Option<(f64, f64, String)> {
-    if !matches!(crate::routes::untyped(value), Expr::Str(..)) && numeric_literal(value).is_none() {
-        return None;
-    }
-    let part = |i| flex_component(value, i).ok();
-    let grow = part(0).as_ref().and_then(numeric_literal)?;
-    let shrink = part(1).as_ref().and_then(numeric_literal)?;
-    let Some(Expr::Str(basis, _)) = part(2) else {
-        return None;
-    };
-    Some((grow, shrink, basis))
-}
-/// Whether a `flex` bounds its box on the main axis by itself: a positive
-/// grow (it takes the container's free space), or a definite length basis,
-/// zero included (`flex="0 0 0px"` is an empty scrollport, as `height=0`
-/// is). `none`, `initial`, `unset`, `"0"` (grow 0 over a `0%` basis) and
-/// zero grow over `auto`, content or a zero percentage are not. A computed
-/// value is left to the bake's lint.
-pub(crate) fn flex_bounds(value: &Expr) -> bool {
-    let Some((grow, _, basis)) = flex_longhands(value) else {
-        return true;
-    };
-    grow > 0.0 || flex_basis_bounds(&basis)
-}
-/// Whether a literal flex basis is a definite length: not `auto`, a content
-/// keyword or a zero percentage.
-pub(crate) fn flex_basis_bounds(basis: &str) -> bool {
-    let basis = basis.trim();
-    let intrinsic = matches!(
-        basis,
-        "auto" | "content" | "min-content" | "max-content" | "fit-content"
-    );
-    let zero_percent = basis
-        .strip_suffix('%')
-        .is_some_and(|n| n.trim().parse::<f64>().is_ok_and(|n| n == 0.0));
-    !(intrinsic || zero_percent)
-}
+mod flex;
+pub(crate) use flex::{flex_basis_bounds, flex_bounds, flex_component, flex_longhands};
 mod multicol;
 mod popover;
 mod sizing;

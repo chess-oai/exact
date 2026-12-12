@@ -383,6 +383,56 @@ test("Firebase's messaging service is unexported for its own receiver, and its s
   assert.doesNotMatch(push({ services: [{ name: 'exact.push.Other' }] }), /provider/);
 });
 
+test('withCallsPush wires standalone FCM without @exact/push and shares PushService when @exact/push is bound (LLP 1133.033 D12)', async () => {
+  const { CALLS_PUSH_MAVEN, callsRosterOverrides, withCallsPush } = await import('./android-manifest.mjs');
+  const callsPkg = JSON.parse(readFileSync(resolve(import.meta.dir, '../packages/calls/android/exact.json'), 'utf8'));
+  const pushPkg = JSON.parse(readFileSync(resolve(import.meta.dir, '../packages/push/android/exact.json'), 'utf8'));
+  const callsImpl = {
+    extension: 'calls',
+    className: callsPkg.class,
+    dirs: [resolve(import.meta.dir, '../packages/calls/android')],
+    maven: callsPkg.maven,
+    manifest: callsPkg.manifest,
+  };
+  const pushImpl = {
+    extension: 'push',
+    className: pushPkg.class,
+    dirs: [resolve(import.meta.dir, '../packages/push/android')],
+    maven: pushPkg.maven,
+    manifest: pushPkg.manifest,
+  };
+
+  // Without `device.calls-push`: no Firebase coordinates or messaging service added.
+  const withoutPush = withCallsPush([callsImpl], false);
+  assert.deepEqual(withoutPush[0].maven, callsPkg.maven);
+  assert.equal(withoutPush[0].dirs.length, 1);
+  assert.deepEqual(callsRosterOverrides(withoutPush), [
+    '    override val callsCarrier: dev.exact.canvas.CallsPushCarrier = exact.calls.CallsCarrier',
+  ]);
+
+  // With `device.calls-push` and NO `@exact/push`: adds android-push/, Firebase Maven, CallsPushService, and dev.exact.calls_push.
+  const standalone = withCallsPush([callsImpl], true);
+  assert.ok(standalone[0].dirs.some(d => d.endsWith('/packages/calls/android-push')));
+  for (const coord of CALLS_PUSH_MAVEN) assert.ok(standalone[0].maven.includes(coord));
+  const standaloneXml = manifestFragment(standalone);
+  assert.match(standaloneXml, /<service android:name="exact\.calls\.CallsPushService" android:exported="false">/);
+  assert.match(standaloneXml, /<action android:name="com\.google\.firebase\.MESSAGING_EVENT" \/>/);
+  assert.match(standaloneXml, /<meta-data android:name="dev\.exact\.calls_push" android:value="true" \/>/);
+  assert.match(standaloneXml, /<provider android:name="com\.google\.firebase\.provider\.FirebaseInitProvider" tools:node="remove" \/>/);
+  assert.deepEqual(callsRosterOverrides(standalone), [
+    '    override val callsCarrier: dev.exact.canvas.CallsPushCarrier = exact.calls.CallsCarrier',
+    '    override val callsPushToken: dev.exact.canvas.CallsPushTokenProvider = exact.calls.CallsFcm',
+  ]);
+
+  // With BOTH `@exact/push` AND `device.calls-push`: keeps PushService as the sole MESSAGING_EVENT service.
+  const shared = withCallsPush([callsImpl, pushImpl], true);
+  const sharedXml = manifestFragment(shared);
+  assert.equal(sharedXml.match(/com\.google\.firebase\.MESSAGING_EVENT/g)?.length, 1);
+  assert.match(sharedXml, /exact\.push\.PushService/);
+  assert.doesNotMatch(sharedXml, /exact\.calls\.CallsPushService/);
+  assert.match(sharedXml, /<meta-data android:name="dev\.exact\.calls_push" android:value="true" \/>/);
+});
+
 test('app and package Maven coordinates share validation and refuse conflicting versions by owner', async () => {
   const { mavenCoordinates } = await import('./agent-android.mjs');
   const dir = resolve(tmpdir(), 'maps');

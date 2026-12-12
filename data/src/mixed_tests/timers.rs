@@ -87,6 +87,7 @@ fn a_worker_timer_reserves_its_next_turn_and_reads_the_committed_store() {
                 args: &[],
                 fetch: None,
                 continuation: Some(timer),
+                call: None,
             }],
         );
         let write = token(mixed.answer(&mut store, "write", &[]).unwrap());

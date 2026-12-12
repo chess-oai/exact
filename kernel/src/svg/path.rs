@@ -107,11 +107,30 @@ impl Path {
         total
     }
 
+    /// Whether every coordinate in the path is finite.
+    pub fn is_finite(&self) -> bool {
+        self.0.iter().all(|seg| match *seg {
+            Seg::Move(x, y) | Seg::Line(x, y) => x.is_finite() && y.is_finite(),
+            Seg::Cubic(x1, y1, x2, y2, x, y) => {
+                x1.is_finite()
+                    && y1.is_finite()
+                    && x2.is_finite()
+                    && y2.is_finite()
+                    && x.is_finite()
+                    && y.is_finite()
+            }
+            Seg::Close => true,
+        })
+    }
+
     /// The exact bounding box of the geometry (SVG 2 §8.10's fill box):
-    /// `(x, y, width, height)`, or `None` for an empty path. A cubic's
-    /// extremes are found where its derivative is zero, not at its control
-    /// points.
+    /// `(x, y, width, height)`, or `None` for an empty path, a non-finite
+    /// coordinate, or a span that overflows `f32`. A cubic's extremes are
+    /// found where its derivative is zero, not at its control points.
     pub fn bounds(&self) -> Option<(f32, f32, f32, f32)> {
+        if !self.is_finite() {
+            return None;
+        }
         let mut b: Option<(f64, f64, f64, f64)> = None;
         let mut add = |x: f64, y: f64| {
             b = Some(match b {
@@ -123,12 +142,17 @@ impl Path {
         for seg in &self.0 {
             match *seg {
                 Seg::Move(x, y) | Seg::Line(x, y) => {
-                    (cx, cy) = (x as f64, y as f64);
+                    (cx, cy) = (f64::from(x), f64::from(y));
                     add(cx, cy);
                 }
                 Seg::Cubic(x1, y1, x2, y2, x, y) => {
                     let (x1, y1, x2, y2, x, y) = (
-                        x1 as f64, y1 as f64, x2 as f64, y2 as f64, x as f64, y as f64,
+                        f64::from(x1),
+                        f64::from(y1),
+                        f64::from(x2),
+                        f64::from(y2),
+                        f64::from(x),
+                        f64::from(y),
                     );
                     add(x, y);
                     for t in cubic_extrema(cx, x1, x2, x)
@@ -143,41 +167,68 @@ impl Path {
                                 + 3.0 * u * t * t * c
                                 + t * t * t * d
                         };
-                        add(at(cx, x1, x2, x), at(cy, y1, y2, y));
+                        let (ex, ey) = (at(cx, x1, x2, x), at(cy, y1, y2, y));
+                        if !ex.is_finite() || !ey.is_finite() {
+                            return None;
+                        }
+                        add(ex, ey);
                     }
                     (cx, cy) = (x, y);
                 }
                 Seg::Close => {}
             }
         }
-        b.map(|(x0, y0, x1, y1)| (x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32))
+        b.and_then(|(x0, y0, x1, y1)| {
+            let (x, y, w, h) = (x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
+            (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite())
+                .then_some((x, y, w, h))
+        })
     }
 
-    /// Every point through an affine `[a, b, c, d, e, f]`.
+    /// Every point through an affine `[a, b, c, d, e, f]`, computed in `f64`
+    /// so cancelling intermediate products stay finite. Returns an empty path
+    /// if `m`, an input coordinate, or any transformed coordinate leaves `f32`.
     pub fn transformed(&self, m: [f32; 6]) -> Path {
-        let p = |x: f32, y: f32| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
-        Path(
-            self.0
-                .iter()
-                .map(|s| match *s {
-                    Seg::Move(x, y) => {
-                        let (x, y) = p(x, y);
-                        Seg::Move(x, y)
-                    }
-                    Seg::Line(x, y) => {
-                        let (x, y) = p(x, y);
-                        Seg::Line(x, y)
-                    }
-                    Seg::Cubic(a, b, c, d, x, y) => {
-                        let (a, b) = p(a, b);
-                        let (c, d) = p(c, d);
-                        let (x, y) = p(x, y);
-                        Seg::Cubic(a, b, c, d, x, y)
-                    }
-                    Seg::Close => Seg::Close,
-                })
-                .collect(),
-        )
+        if !m.iter().all(|v| v.is_finite()) {
+            return Path::default();
+        }
+        let m = m.map(f64::from);
+        let p = |x: f32, y: f32| -> Option<(f32, f32)> {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            let (x, y) = (f64::from(x), f64::from(y));
+            let nx = (m[0] * x + m[2] * y + m[4]) as f32;
+            let ny = (m[1] * x + m[3] * y + m[5]) as f32;
+            (nx.is_finite() && ny.is_finite()).then_some((nx, ny))
+        };
+        let mut out = Vec::with_capacity(self.0.len());
+        for seg in &self.0 {
+            let next = match *seg {
+                Seg::Move(x, y) => {
+                    let Some((x, y)) = p(x, y) else {
+                        return Path::default();
+                    };
+                    Seg::Move(x, y)
+                }
+                Seg::Line(x, y) => {
+                    let Some((x, y)) = p(x, y) else {
+                        return Path::default();
+                    };
+                    Seg::Line(x, y)
+                }
+                Seg::Cubic(a, b, c, d, x, y) => {
+                    let (Some((a, b)), Some((c, d)), Some((x, y))) = (p(a, b), p(c, d), p(x, y))
+                    else {
+                        return Path::default();
+                    };
+                    Seg::Cubic(a, b, c, d, x, y)
+                }
+                Seg::Close => Seg::Close,
+            };
+            out.push(next);
+        }
+        Path(out)
     }
 }
 

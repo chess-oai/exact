@@ -313,6 +313,7 @@ fn huge_finite_spring_endpoints_reverse_onto_easing_without_panicking() {
         0.,
         Value::new(-1e308, 0.),
         1.,
+        None,
     );
     let (adjusted, factor) = run.reversal(run.sample(0.03).value, Value::new(-1e308, 0.), || {
         run.easing_progress(0.03)
@@ -602,4 +603,98 @@ fn a_shortened_negative_delay_keeps_the_release_on_its_step() {
         let down = eased(&press.0[0], (0., 1.), at, Some(&up)).unwrap();
         assert!((down.end_ms() - at - 40.).abs() < 1e-9);
     }
+}
+
+#[test]
+fn percentage_translate_spring_settles_against_points_when_box_size_is_known() {
+    let config = SpringConfig {
+        stiffness: 300.,
+        damping: 20.,
+        mass: 1.,
+    };
+    let spring = Transition::new(
+        TransitionProperty::Property(Property::Translate),
+        0.,
+        TimingFunction::Spring(config),
+    );
+    let px = Running::start(
+        &spring,
+        Property::Translate,
+        (Value::four(20., 0., 0., 0.), Value::ZERO),
+        Value::ZERO,
+        0.,
+        Value::four(20., 0., 0., 0.),
+        1.,
+        Some((200., 40.)),
+    );
+    let pct_x = Running::start(
+        &spring,
+        Property::Translate,
+        (Value::four(0., 0., 10., 0.), Value::ZERO),
+        Value::ZERO,
+        0.,
+        Value::four(0., 0., 10., 0.),
+        1.,
+        Some((200., 40.)),
+    );
+    let mixed = Running::start(
+        &spring,
+        Property::Translate,
+        (Value::four(10., 0., 5., 0.), Value::ZERO),
+        Value::ZERO,
+        0.,
+        Value::four(10., 0., 5., 0.),
+        1.,
+        Some((200., 40.)),
+    );
+    let pct_y = Running::start(
+        &spring,
+        Property::Translate,
+        (Value::four(0., 0., 0., 50.), Value::ZERO),
+        Value::ZERO,
+        0.,
+        Value::four(0., 0., 0., 50.),
+        1.,
+        Some((200., 40.)),
+    );
+    let unknown = Running::start(
+        &spring,
+        Property::Translate,
+        (Value::four(0., 0., 10., 0.), Value::ZERO),
+        Value::ZERO,
+        0.,
+        Value::four(0., 0., 10., 0.),
+        1.,
+        None,
+    );
+    assert_eq!(pct_x.end_time(), px.end_time());
+    assert_eq!(mixed.end_time(), px.end_time());
+    assert_eq!(pct_y.end_time(), px.end_time());
+    assert_ne!(unknown.end_time(), px.end_time());
+
+    let mut engine = crate::Engine::new();
+    engine
+        .set_transitions(1, Transitions(vec![spring.clone()]))
+        .unwrap();
+    engine
+        .set_transitions(2, Transitions(vec![spring]))
+        .unwrap();
+    engine.set_box_size(2, Some((200., 40.)));
+    let obs = |e: &mut crate::Engine, node, value| {
+        e.observe(crate::Change {
+            node,
+            property: Property::Translate,
+            value,
+            velocity: None,
+        })
+        .unwrap();
+    };
+    obs(&mut engine, 1, Value::four(20., 0., 0., 0.));
+    obs(&mut engine, 2, Value::four(0., 0., 10., 0.));
+    obs(&mut engine, 1, Value::ZERO);
+    obs(&mut engine, 2, Value::ZERO);
+    assert_eq!(
+        engine.transition_ends(2, Property::Translate).unwrap().end,
+        engine.transition_ends(1, Property::Translate).unwrap().end,
+    );
 }

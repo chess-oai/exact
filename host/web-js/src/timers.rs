@@ -38,17 +38,13 @@ pub(super) fn task(
     if code::touches_rows(plan, plan.code(plan.actions[t.action.0 as usize].body)) {
         args.push(scope.rows.clone().unwrap_or_else(|| "{}".into()));
     }
-    for a in t.args.iter() {
-        let before = uses.metered;
+    for (k, a) in t.args.iter().enumerate() {
         args.push(code::expression(
             plan,
             plan.code(plan.arg(a).expr),
-            scope,
+            &code::evaluation(scope, format!("task {name} argument {}", k + 1), false),
             uses,
         )?);
-        if uses.metered != before {
-            uses.commit_trap = true;
-        }
     }
     let action = if args.is_empty() {
         format!("a_{}", t.action.0)
@@ -307,5 +303,45 @@ mod tests {
                 out.js
             );
         }
+    }
+
+    #[test]
+    fn metered_timer_argument_wraps_in_evaluation_label() {
+        let metered = contract::compile(
+            "component App\n  view\n    Clock(value=range(100000).length)\ncomponent Clock\n  props\n    value: number\n  state seen = 0\n  action tick\n    seen = value\n  task beat mount\n    every(100, tick)\n  view\n    text `${seen}`\n",
+        )
+        .unwrap();
+        let out = crate::emit::emit(&metered, false, false).unwrap();
+        let task_name = serde_json::to_string(metered.str(metered.timers[0].name)).unwrap();
+        let expected = format!(
+            "$E($e,{},0)",
+            serde_json::to_string(&format!("task {task_name} argument 1")).unwrap()
+        );
+        assert!(
+            out.js.contains(&expected),
+            "expected {expected} on metered timer arg: {}",
+            out.js
+        );
+        assert!(
+            out.names.contains("export const commitTraps=true;"),
+            "{}",
+            out.names
+        );
+
+        let unmetered = contract::compile(
+            "component App\n  view\n    Clock(value=42)\ncomponent Clock\n  props\n    value: number\n  state seen = 0\n  action tick\n    seen = value\n  task beat mount\n    every(100, tick)\n  view\n    text `${seen}`\n",
+        )
+        .unwrap();
+        let out = crate::emit::emit(&unmetered, false, false).unwrap();
+        assert!(
+            !out.js.contains("$E("),
+            "unmetered timer arg should not emit $E: {}",
+            out.js
+        );
+        assert!(
+            out.names.contains("export const commitTraps=false;"),
+            "{}",
+            out.names
+        );
     }
 }

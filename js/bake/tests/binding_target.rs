@@ -63,3 +63,79 @@ fn a_bake_told_only_its_target_answers_supports_for_it() {
     let ios = script("aarch64-apple-ios-sim");
     assert!(declared(&ios), "iOS:\n{ios}");
 }
+
+/// A publisher baking without a target used to emit extra notification helpers.
+/// Both files named in the release roster must match the native build exactly.
+#[cfg(unix)]
+#[test]
+fn published_notifications_match_the_ios_bake() {
+    let f = Fixture(
+        std::env::temp_dir().join(format!("exact-notification-bake-{}", std::process::id())),
+    );
+    let app = f.0.join("app");
+    let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/notifications");
+    std::fs::create_dir_all(app.join("node_modules/@exact")).unwrap();
+    std::os::unix::fs::symlink(
+        package.canonicalize().unwrap(),
+        app.join("node_modules/@exact/notifications"),
+    )
+    .unwrap();
+    std::fs::create_dir(app.join("strings")).unwrap();
+    std::fs::copy(
+        package.join("test/fixture/strings/en.json"),
+        app.join("strings/en.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("app.json"),
+        r#"{"name":"fixture","app":{"id":"test.exact.notifications","name":"Fixture"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("app.contract"),
+        CONTRACT
+            .replace("ClipboardItem", "showNotification")
+            .replace("@exact/clipboard", "@exact/notifications"),
+    )
+    .unwrap();
+    std::fs::write(app.join("app.ts"), r#"
+import type { Sources, Answer } from './app.contract.d.ts';
+import { showNotification } from '@exact/notifications';
+export const appId = 'test.exact.notifications';
+export const grants = 'device.notifications purpose.notifications';
+const sources: Sources = { message: async () => { await showNotification({ title: 'Hello' }); return 'sent'; } };
+export const answer: Answer = (source, args, store, storage) => sources[source](args, store, storage);
+"#).unwrap();
+
+    let published = f.0.join("published");
+    let native = f.0.join("native");
+    let target = "aarch64-apple-ios";
+    for publish in [true, false] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_exact-js-bake"));
+        cmd.arg(&app)
+            .env_remove("CARGO_CFG_TARGET_OS")
+            .env_remove("TARGET");
+        if publish {
+            cmd.arg("--out")
+                .arg(&published)
+                .args(["--platform", "ios", "--target", target])
+                .env("CARGO_CFG_TARGET_OS", "linux")
+                .env("TARGET", "x86_64-unknown-linux-gnu");
+        } else {
+            cmd.args(["--cargo", "ios", target]).arg(&native);
+        }
+        let result = cmd.output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    for file in ["app.plan", "app.js", "app.hbc", "app.module.json"] {
+        assert!(
+            std::fs::read(published.join(file)).unwrap()
+                == std::fs::read(native.join(file)).unwrap(),
+            "{file} differs from the iOS build"
+        );
+    }
+}

@@ -49,8 +49,8 @@ pub(crate) fn derive(
     let extensions = std::env::var("EXACT_APPLE_EXTENSIONS").ok();
     let qualify = std::env::var("EXACT_QUALIFY_CONTROLS").is_ok_and(|v| v == "1");
     if std::env::var_os("OUT_DIR").is_some() {
-        println!("cargo:rerun-if-env-changed=EXACT_APPLE_EXTENSIONS");
-        println!("cargo:rerun-if-env-changed=EXACT_QUALIFY_CONTROLS");
+        crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_APPLE_EXTENSIONS");
+        crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_QUALIFY_CONTROLS");
     }
     place(
         compat,

@@ -3,11 +3,89 @@
 //! reads (LLP 1195.000 D2.2, D2.5), and native module sources (LLP 1133 D7).
 //! @ref LLP 1027.000.000 D2
 //! @ref LLP 1133 D7
+use super::resources::ResourceRow;
 use super::{DataSource, Runner};
 use crate::instance::{Deps, Input};
 use crate::machine::Instruction;
-use exact_plan::{ArgsRange, ArmsId, Code, Opcode, Plan, Stdlib};
+use crate::vm::Frame;
+use exact_plan::{ArgsRange, ArmsId, Code, Opcode, Plan, Stdlib, Value};
 use std::collections::BTreeMap;
+
+fn load_input(i: &Instruction) -> Option<Input> {
+    let x = i.args[0] as usize;
+    match i.op {
+        Opcode::LoadSlot => Some(Input::Slot(x)),
+        Opcode::LoadDerive => Some(Input::Derive(x)),
+        Opcode::LoadResource
+        | Opcode::PendingResource
+        | Opcode::CurrentResource
+        | Opcode::FailedResource
+        | Opcode::FailureResource => Some(Input::Resource(x)),
+        _ => None,
+    }
+}
+
+const WAIT: u8 = 1;
+const FACT: u8 = 2;
+
+#[derive(Default)]
+struct Inputs {
+    reads: Vec<Input>,
+    retained_fact: bool,
+}
+
+impl Inputs {
+    fn extend(&mut self, other: Self) {
+        self.reads.extend(other.reads);
+        self.retained_fact |= other.retained_fact;
+    }
+}
+
+impl FromIterator<Input> for Inputs {
+    fn from_iter<T: IntoIterator<Item = Input>>(iter: T) -> Self {
+        Self {
+            reads: iter.into_iter().collect(),
+            retained_fact: false,
+        }
+    }
+}
+
+/// Which rows hold a value made from a render-time waiting or device-fact input,
+/// laid out flat as `[slots, derives, resources]`.
+struct RenderDated {
+    ns: usize,
+    nd: usize,
+    bits: Vec<u8>,
+}
+
+impl RenderDated {
+    fn bits(&self, inputs: &Inputs) -> u8 {
+        let retained = u8::from(inputs.retained_fact) * FACT;
+        retained | self.read_bits(&inputs.reads)
+    }
+
+    fn read_bits(&self, reads: &[Input]) -> u8 {
+        reads.iter().fold(0, |acc, input| {
+            let k = match *input {
+                Input::Slot(s) if s < self.ns => s,
+                Input::Derive(d) if d < self.nd => self.ns + d,
+                Input::Resource(r) | Input::PendingResource(r) | Input::FailedResource(r) => {
+                    self.ns + self.nd + r
+                }
+                _ => return acc,
+            };
+            acc | self.bits.get(k).copied().unwrap_or(0)
+        })
+    }
+
+    fn mark(&mut self, k: usize, mask: u8) -> bool {
+        self.bits.get_mut(k).is_some_and(|h| {
+            let prev = *h;
+            *h |= mask;
+            *h != prev
+        })
+    }
+}
 
 struct Dated {
     slots: Vec<bool>,
@@ -23,9 +101,10 @@ impl Dated {
             let row = match i {
                 Input::Slot(s) => self.slots.get(s),
                 Input::Derive(d) => self.derives.get(d),
-                Input::Resource(r) | Input::PendingResource(r) | Input::FailedResource(r) => {
-                    self.resources.get(r)
-                }
+                Input::Resource(r)
+                | Input::PendingResource(r)
+                | Input::CurrentResource(r)
+                | Input::FailedResource(r) => self.resources.get(r),
                 Input::PendingMutation(m) => self.mutations.get(m),
                 _ => None,
             };
@@ -42,19 +121,285 @@ impl<D: DataSource> Runner<D> {
     /// For each resource, whether an argument, gate, list, or enclosing region
     /// is made from the launch's date. An `else source()` row is never one.
     pub fn resources_reading_clock(&self) -> Vec<bool> {
-        tainted(&self.plan, self.sites.deps(), false, |r| {
-            self.plan.str(self.plan.resources[r].source) == crate::time::SOURCE
-        })
+        tainted(
+            &self.plan,
+            self.sites.deps(),
+            false,
+            |r| self.plan.str(self.plan.resources[r].source) == crate::time::SOURCE,
+            |_| false,
+        )
     }
 
     /// Every declared resource excluded from a baked plan (LLP 1133 D7,
-    /// LLP 1195.000 D2.2, D2.5).
+    /// LLP 1195.000 D2.2, D2.5, LLP 1069.005 D2).
     pub fn resources_tainted_for_bake(&self) -> Vec<bool> {
         let ambient = self.site_ambient_taint();
-        tainted(&self.plan, self.sites.deps(), true, |r| {
-            let (c, e) = ambient[r];
-            device_source(&self.plan, r) || c || e
-        })
+        let mut facts = vec![false; self.plan.resources.len()];
+        let mut placeholder_shown = vec![false; self.plan.resources.len()];
+        for (i, row) in self.resources.iter().enumerate() {
+            if let Some(site) = self.live_site(i) {
+                facts[site] |= row.fact_reader || row.ask_fact_reader;
+                placeholder_shown[site] |= row.state.as_ref().is_some_and(|s| s.placeholder);
+            }
+        }
+        tainted(
+            &self.plan,
+            self.sites.deps(),
+            true,
+            |r| {
+                let (c, e) = ambient[r];
+                device_source(&self.plan, r) || c || e || facts[r]
+            },
+            |r| placeholder_shown[r],
+        )
+    }
+
+    fn live_site(&self, r: usize) -> Option<usize> {
+        (!self.member(r).is_some_and(|m| m.gone) && !self.owned_row(r).is_some_and(|o| o.gone))
+            .then(|| self.resource_site(r))
+    }
+
+    fn render_inputs(
+        &self,
+        code: exact_plan::Code,
+        params: &[Value],
+        frames: &[Frame],
+        evaluate: bool,
+    ) -> Inputs {
+        let (plan, deps) = (&self.plan, self.sites.deps());
+        let static_inputs = |code| deps.inputs(&deps.reads_of(plan, code)).collect::<Vec<_>>();
+        let (inputs, evaluated) = if evaluate {
+            let reads = std::cell::RefCell::new(Vec::new());
+            let complete = crate::vm::observe_reads(
+                plan.code(code),
+                &self.env(params, frames),
+                &|env, ins| {
+                    if let Some(input) = load_input(ins).filter(|input|
+                    !matches!(*input, Input::Derive(d) if env.plan.unsettled_body(d as u32).is_some())
+                ) {
+                    reads.borrow_mut().push(input);
+                }
+                },
+            );
+            if complete {
+                (reads.into_inner(), true)
+            } else {
+                (static_inputs(code), false)
+            }
+        } else {
+            (static_inputs(code), false)
+        };
+
+        // A value initialized from an unresolved input keeps the paths
+        // that could have supplied its value, even after the branch changes.
+        let mut inputs: Vec<_> = inputs
+            .into_iter()
+            .map(|input| (input, !evaluated))
+            .collect();
+        let mut expanded = std::collections::HashSet::new();
+        let mut out = Inputs::default();
+        while let Some((input, held)) = inputs.pop() {
+            match input {
+                Input::Slot(s) => {
+                    let facts = match plan.slots[s].owner {
+                        Some(arm) if self.data.rendering_document() => {
+                            Frame::row_of(frames, plan.arm(arm).region.0).and_then(|row| {
+                                let row = row.borrow();
+                                row.slots.contains_key(&(s as u32)).then(|| {
+                                    row.initializer_facts.get(&(s as u32)).copied().unwrap_or(0)
+                                })
+                            })
+                        }
+                        None => self.render_initializer_facts.get(&s).copied(),
+                        _ => None,
+                    };
+                    if let Some(facts) = facts {
+                        out.retained_fact |= facts & FACT != 0;
+                        if facts & WAIT == 0 {
+                            continue;
+                        }
+                    }
+                    if expanded.insert((false, s)) {
+                        inputs.extend(
+                            static_inputs(plan.slots[s].init)
+                                .into_iter()
+                                .map(|i| (i, true)),
+                        );
+                    }
+                }
+                Input::Derive(d) if held => {
+                    if expanded.insert((true, d)) {
+                        inputs.extend(deps.inputs(&deps.derives[d]).map(|i| (i, true)));
+                    }
+                }
+                Input::Resource(r) | Input::PendingResource(r) | Input::FailedResource(r) => {
+                    let actual = plan.resources[r]
+                        .owner
+                        .and_then(|arm| Frame::row_of(frames, plan.arm(arm).region.0))
+                        .and_then(|row| row.borrow().request(r as u32)?.row)
+                        .unwrap_or(r);
+                    out.reads.push(Input::Resource(actual));
+                }
+                _ => out.reads.push(input),
+            }
+        }
+        out
+    }
+
+    fn row_inputs(&self, i: usize, frames: Option<&[Frame]>, standing: bool) -> Inputs {
+        let (plan, deps) = (&self.plan, self.sites.deps());
+        let row = &plan.resources[self.resource_site(i)];
+        let mut out = Inputs::default();
+        for arm in std::iter::successors(row.owner, |&a| plan.region(plan.arm(a).region).arm)
+            .take(plan.regions.len())
+        {
+            let r = plan.arm(arm).region;
+            let region = plan.region(r);
+            if let Some(f) = frames.and_then(|f| plan.owner_frames(f, Some(arm), |f| f.region)) {
+                let (frame, outer) = f.split_last().expect("region frame");
+                out.extend(self.render_inputs(region.subject, &[], outer, true));
+                if region.kind == exact_plan::RegionKind::Each {
+                    let mut key_frames = f.to_vec();
+                    *key_frames.last_mut().expect("region frame") = Frame {
+                        item: frame.item.clone(),
+                        index: frame.index,
+                        ..Frame::default()
+                    };
+                    out.extend(self.render_inputs(region.key, &[], &key_frames, true));
+                }
+            } else {
+                out.reads.extend(deps.inputs(&deps.subjects[r.0 as usize]));
+                out.reads.extend(deps.inputs(&deps.keys[r.0 as usize]));
+            }
+        }
+        for a in row
+            .args
+            .iter()
+            .chain(row.each.iter())
+            .chain(row.gate.iter())
+        {
+            let c = plan.arg(a).expr;
+            if let Some(f) = frames {
+                out.extend(self.render_inputs(c, self.member_params(i), f, standing));
+            } else {
+                out.reads.extend(deps.inputs(&deps.reads_of(plan, c)));
+            }
+        }
+        out
+    }
+
+    pub(super) fn render_resource_policy(&self, i: usize) -> super::RenderHttpPolicy {
+        use super::RenderHttpPolicy::*;
+        if self.resources[i].ask_fact_reader {
+            return Defer;
+        }
+        let (dated, resources) =
+            self.propagate_render_taint(i, |r, row| u8::from(r != i) * Self::render_bits(row));
+        let Some(inputs) = resources.get(i) else {
+            return Allow;
+        };
+        [Allow, Wait, Defer, Wait][dated.bits(inputs) as usize]
+    }
+
+    fn render_bits(row: &ResourceRow) -> u8 {
+        let wait = row.pending || row.stale || row.awaiting || row.failed_args.is_some();
+        let fact = row.fact_reader || row.ask_fact_reader;
+        (u8::from(wait) * WAIT) | (u8::from(fact) * FACT)
+    }
+
+    fn propagate_render_taint(
+        &self,
+        rendering: usize,
+        seed: impl Fn(usize, &ResourceRow) -> u8,
+    ) -> (RenderDated, Vec<Inputs>) {
+        let (plan, deps) = (&self.plan, self.sites.deps());
+        let nr = self.resources.len();
+        let (ns, nd) = (plan.slots.len(), plan.derives.len());
+        let mut dated = RenderDated {
+            ns,
+            nd,
+            bits: vec![0; ns + nd + nr],
+        };
+        for (r, row) in self.resources.iter().enumerate() {
+            if self.live_site(r).is_some() {
+                dated.bits[ns + nd + r] |= seed(r, row);
+            }
+        }
+        let slots: Vec<Inputs> = plan
+            .slots
+            .iter()
+            .map(|r| deps.inputs(&deps.reads_of(plan, r.init)).collect())
+            .collect();
+        let derives: Vec<_> = (0..nd)
+            .map(|d| {
+                let r = &plan.derives[d];
+                if r.owner.is_none() && !r.unsettled && self.derives[d].is_some() {
+                    self.render_inputs(r.body, &[], &[], true)
+                } else {
+                    deps.inputs(&deps.derives[d]).collect()
+                }
+            })
+            .collect();
+        let owners: std::collections::HashMap<_, _> = self
+            .tree
+            .as_ref()
+            .into_iter()
+            .flat_map(|tree| tree.owners())
+            .map(|o| (std::rc::Rc::as_ptr(&o.storage), o.frames))
+            .collect();
+        let mut resources: Vec<_> = (0..nr)
+            .map(|r| {
+                let frames = if let Some(o) = self.owned_row(r) {
+                    owners.get(&o.storage.as_ptr()).map(Vec::as_slice)
+                } else {
+                    Some(&[][..])
+                };
+                let standing = rendering == r
+                    || !self.is_family(r)
+                        && self.resources[r]
+                            .state
+                            .as_ref()
+                            .is_some_and(|s| !s.asleep && !s.placeholder);
+                self.row_inputs(r, frames, standing)
+            })
+            .collect();
+        for (r, row) in self.resources.iter().enumerate() {
+            if let Some(site) = self.live_site(r) {
+                if self.member(r).is_some() {
+                    resources[site].reads.push(Input::Resource(r));
+                }
+                if let Some(p) = self
+                    .resource_row(r)
+                    .placeholder
+                    .filter(|_| row.state.as_ref().is_some_and(|s| s.placeholder))
+                {
+                    resources[r].reads.push(Input::Resource(p.0 as usize));
+                }
+            }
+        }
+        // Each changing pass adds at least one of the two bits to some row.
+        for _ in 0..=2 * dated.bits.len() {
+            let mut changed = false;
+            for (k, ins) in slots.iter().chain(&derives).chain(&resources).enumerate() {
+                let mask = dated.bits(ins);
+                changed |= dated.mark(k, mask);
+            }
+            if !changed {
+                return (dated, resources);
+            }
+        }
+        unreachable!("taint propagation only adds bits")
+    }
+}
+
+impl<D: DataSource> crate::instance::InitializerFacts for Runner<D> {
+    fn provenance(&self, code: exact_plan::Code, frames: &[Frame]) -> u8 {
+        let inputs = self.render_inputs(code, &[], frames, true);
+        if inputs.reads.is_empty() {
+            return u8::from(inputs.retained_fact) * FACT;
+        }
+        let (dated, _) = self.propagate_render_taint(usize::MAX, |_, row| Self::render_bits(row));
+        dated.bits(&inputs)
     }
 }
 
@@ -64,7 +409,13 @@ impl<D: DataSource> Runner<D> {
 /// seed (LLP 1133 D7).
 pub fn plan_tainted_for_bake(plan: &Plan) -> Vec<bool> {
     let sites = crate::instance::SiteIndex::new(plan);
-    tainted(plan, sites.deps(), true, |r| device_source(plan, r))
+    tainted(
+        plan,
+        sites.deps(),
+        true,
+        |r| device_source(plan, r),
+        |_| false,
+    )
 }
 
 fn device_source(plan: &Plan, r: usize) -> bool {
@@ -72,8 +423,14 @@ fn device_source(plan: &Plan, r: usize) -> bool {
     source == crate::time::SOURCE || plan.module_named(source).is_some()
 }
 
-fn tainted(plan: &Plan, deps: &Deps, for_bake: bool, seed: impl Fn(usize) -> bool) -> Vec<bool> {
-    let (dated, res) = propagate_taint(plan, deps, for_bake, seed);
+fn tainted(
+    plan: &Plan,
+    deps: &Deps,
+    for_bake: bool,
+    seed: impl Fn(usize) -> bool,
+    placeholder_shown: impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let (dated, res) = propagate_taint(plan, deps, for_bake, seed, placeholder_shown);
     // An `else source()` row is the bake's for every launch (LLP 1048.003 D6).
     let placeholder =
         |r| (plan.resources.iter()).any(|o| o.placeholder.is_some_and(|p| p.0 as usize == r));
@@ -92,6 +449,7 @@ fn propagate_taint(
     deps: &Deps,
     taint_modules: bool,
     seed: impl Fn(usize) -> bool,
+    placeholder_shown: impl Fn(usize) -> bool,
 ) -> (Dated, Vec<Vec<Input>>) {
     let reads = |c: Code| deps.inputs(&deps.reads_of(plan, c)).collect::<Vec<_>>();
     let own = |mut out: Vec<Input>, mut arm: Option<ArmsId>| {
@@ -154,10 +512,15 @@ fn propagate_taint(
         .map(|(r, d)| own(deps.inputs(r).collect(), d.owner))
         .collect();
     let mut resources = Vec::with_capacity(plan.resources.len());
-    for r in &plan.resources {
+    for (i, r) in plan.resources.iter().enumerate() {
         let mut ins = own(Vec::new(), r.owner);
         for a in r.args.iter().chain(r.gate.iter()).chain(r.each.iter()) {
             ins.extend(reads(plan.arg(a).expr));
+        }
+        if placeholder_shown(i) {
+            if let Some(p) = r.placeholder {
+                ins.push(Input::Resource(p.0 as usize));
+            }
         }
         resources.push(ins);
     }
@@ -299,7 +662,42 @@ fn writes_dated(
                 changed |=
                     (stack.pop().unwrap_or(false) || decided) && mark(&mut dated.slots, target);
             }
-            Refresh | CallFn => {}
+            Refresh => {}
+            CallFn => {
+                let base = i.args[1] as usize;
+                let mut taint = decided;
+                if target < plan.fn_count() {
+                    let row = plan.fn_row(exact_plan::FnsId(target as u32));
+                    let arity = row.arity as usize;
+                    if let Option::Some(win) = base
+                        .checked_add(arity)
+                        .and_then(|end| locals.get(base..end))
+                    {
+                        taint |= win.iter().any(|&t| t);
+                    }
+                    if !taint {
+                        for ins in crate::vm::transitive_instructions(plan, plan.shared(row.body))
+                            .flatten()
+                        {
+                            let Option::Some(input) = load_input(&ins) else {
+                                continue;
+                            };
+                            taint |= match input {
+                                Input::Slot(k) => dated.slots.get(k).copied().unwrap_or(false),
+                                Input::Derive(k) => dated.derives.get(k).copied().unwrap_or(false),
+                                Input::Resource(k) => {
+                                    dated.resources.get(k).copied().unwrap_or(false)
+                                }
+                                _ => false,
+                            };
+                            if taint {
+                                break;
+                            }
+                        }
+                    }
+                }
+                stack.push(taint);
+            }
             Command => {
                 _ = pop(&mut stack, i.args[1] as usize);
                 if let Option::Some(s) = forgotten(plan, body, n).filter(|_| decided) {

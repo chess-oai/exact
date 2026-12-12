@@ -156,6 +156,73 @@ fn generated_request_init_names_cache_modes_and_preloads() {
         "Checked on every host; the request is made as written. No host holds its reply yet."
     ));
     assert!(declarations.contains("cache?: \"default\" | \"no-store\" | \"reload\" | \"no-cache\" | \"force-cache\" | \"only-if-cached\";"));
+    assert!(declarations.contains("exactUploadProgress?: false;"));
+    assert!(declarations.contains("Omit<RequestInit, \"exactUploadProgress\">"));
+}
+
+#[test]
+#[ignore = "async lane: typechecks exactUploadProgress with tsc; bun scripts/async.mjs runs it"]
+fn generated_upload_progress_requires_exact_stream() {
+    let plan = contract::compile(CONTRACT).unwrap();
+    let fixture = Fixture::new();
+    fixture.write("app.contract.d.ts", &contract::typescript(&plan).unwrap());
+    let output = fixture.check(
+        r#"
+import type { StreamEvent } from './app.contract.d.ts';
+
+async function valid(url: string, path: string, track: boolean, plain: RequestInit) {
+  const r1: Response = await fetch(url, { method: 'PUT', exactBodyFrom: path });
+  const r2: Response = await fetch(url, { method: 'PUT', exactBodyFrom: path, exactUploadProgress: false });
+  const r3: Response = await fetch(url, { method: 'PUT', exactBodyFrom: path, exactUploadProgress: undefined });
+  const r4: Response = await fetch(url, plain);
+  const ok: boolean = await fetch(url, {
+    method: 'PUT',
+    exactBodyFrom: path,
+    exactUploadProgress: true,
+    exactStream: (e: StreamEvent) => e.type === 'load' && e.status === 200,
+  });
+  const pct: number = await fetch(url, {
+    method: 'POST',
+    body: 'payload',
+    exactUploadProgress: track,
+    exactStream: (e) => e.loaded ?? 0,
+  });
+  const merged: string = await fetch(url, {
+    ...plain,
+    exactUploadProgress: true,
+    exactStream: (e) => e.type,
+  });
+  const reqStream: string = await fetch(new Request(url, { method: 'POST', body: 'x' }), {
+    exactUploadProgress: true,
+    exactStream: (e) => e.type,
+  });
+  return { r1, r2, r3, r4, ok, pct, merged, reqStream };
+}
+
+async function rejected(url: string, path: string, track: boolean) {
+  // @ts-expect-error #3913: exactUploadProgress: true requires exactStream
+  await fetch(url, { method: 'PUT', exactBodyFrom: path, exactUploadProgress: true });
+  // @ts-expect-error a dynamic boolean exactUploadProgress without exactStream is refused
+  await fetch(url, { method: 'PUT', exactBodyFrom: path, exactUploadProgress: track });
+  // @ts-expect-error explicit undefined exactStream does not unlock exactUploadProgress: true
+  await fetch(url, { method: 'PUT', exactBodyFrom: path, exactUploadProgress: true, exactStream: undefined });
+  const loose = { method: 'PUT', exactBodyFrom: path, exactUploadProgress: true };
+  // @ts-expect-error non-literal init with exactUploadProgress without exactStream is refused
+  await fetch(url, loose);
+  // @ts-expect-error RequestInit without exactStream rejects exactUploadProgress: true
+  const badInit: RequestInit = { method: 'PUT', exactUploadProgress: true };
+  void badInit;
+}
+void valid;
+void rejected;
+"#,
+    );
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

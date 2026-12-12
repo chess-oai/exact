@@ -5,7 +5,8 @@
 // An app outside this checkout is named by EXACT_APP_DIR, as its exact.mjs sets it.
 import { spawnSync } from 'node:child_process';
 import { bakeTarget, bakeWatchEnv, buildBake, cargoEnvironment, carriesWebView, checkUpdateTrustGate, gpuModules, HOST_DEV, linuxBinary, linuxBuild, linuxWebArgs, linuxWebProduct, resolveApp } from './app.mjs';
-import { cargoBakeInputs, cargoLockPaths, lockReadingUnits } from './cargo-dep-info.mjs';
+import { driveBuildEnv } from './agent-build.mjs';
+import { cargoBakeInputs, cargoLockPaths, lockReadingUnits, refreshWorkspaceBindings } from './cargo-dep-info.mjs';
 import { linuxBin } from './app-shells.mjs';
 import { placeLibrary, prepareLibrary } from './package-libraries.mjs';
 import { guardFlags, reportBuilt } from './help.mjs';
@@ -26,17 +27,19 @@ const app = resolveApp(name);
 let bin;
 try { bin = linuxBin(app); } catch (error) { console.error(error.message); process.exit(1); }
 const binary = linuxBinary(app, bin), [cmd, ...args] = linuxBuild(app, bin);
+const linuxBakeTarget = app.hasGpu || gpuModules(app.manifest, 'linux').length ? bakeTarget('linux') : (process.env.CARGO_BUILD_TARGET?.trim() || bakeTarget('linux'));
 // A package's prebuilt library, fetched and checked before Cargo links it (LLP 1154 D3).
 let library;
-try { library = prepareLibrary(app.dir, bakeTarget('linux')); } catch (error) { console.error(error.message); process.exit(1); }
+try { library = prepareLibrary(app.dir, linuxBakeTarget); } catch (error) { console.error(error.message); process.exit(1); }
 // With what its bake watches named (`bakeWatchEnv`): unset, an absent settings file is a watched input that is gone.
 let built, web = null;
 withSlotSync('native-build', { label: `${app.name} (linux)`, worktree: app.dir }, () => {
-  const { env: buildEnv } = applyScaledBuildJobs({ ...process.env, ...bakeWatchEnv(app), CARGO_TARGET_DIR: app.target });
+  const launch = process.env.EXACT_UPDATE_TRUST === 'production' ? {} : process.env;
+  const { env: buildEnv } = applyScaledBuildJobs({ ...driveBuildEnv(app, process.env, launch), ...bakeWatchEnv(app), CARGO_TARGET_DIR: app.target });
   // What the build's plan can make; a build with no bake can change its plan, as a development build does.
   let bake = { trust: buildEnv.EXACT_UPDATE_TRUST ?? 'development' };
   if (app.hasGpu || gpuModules(app.manifest, 'linux').length) {
-    try { bake = buildBake(app, 'linux', bakeTarget('linux'), { profile: HOST_DEV, env: buildEnv }); built = { status: 0 }; }
+    try { bake = buildBake(app, 'linux', linuxBakeTarget, { profile: HOST_DEV, env: buildEnv }); built = { status: 0 }; }
     catch (error) { console.error(error.message); built = { status: 1 }; }
   } else {
     try {
@@ -47,7 +50,8 @@ withSlotSync('native-build', { label: `${app.name} (linux)`, worktree: app.dir }
       const meta = spawnSync('cargo', ['metadata', '--no-deps', '--offline', '--color', 'never', '--format-version', '1'], { cwd: workspace, env: cargoEnvironment(buildEnv), encoding: 'utf8', maxBuffer: 64 << 20 });
       const parsedMeta = meta.status === 0 ? JSON.parse(meta.stdout) : null;
       const pkg = parsedMeta?.packages.find(p => p.name === app.crate('linux')) ?? null;
-      const recordInputs = pkg ? cargoBakeInputs(pkg, bakeTarget('linux'), HOST_DEV, buildEnv) : () => {};
+      refreshWorkspaceBindings(workspace, linuxBakeTarget, HOST_DEV, buildEnv);
+      const recordInputs = pkg ? cargoBakeInputs(pkg, linuxBakeTarget, HOST_DEV, buildEnv) : () => {};
       const run = () => spawnSync(cmd, [...args, '--message-format=json-render-diagnostics'], { cwd: workspace, env: cargoEnvironment(buildEnv), stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: 64 << 20 });
       built = run();
       if (built.status === 0) {

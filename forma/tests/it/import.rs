@@ -105,13 +105,22 @@ fn shadcn_default_theme_imports_counted_and_again_proposes_nothing() {
             "AccentColor"
         ]
     );
-    // The accent is the theme's tint, a role override like the others,
-    // accepted in the same transaction as the tokens it names.
-    assert_eq!(token_value(&text, "AccentColor"), "shadcn.primary");
-    // Unchanged source, accepted design: nothing to propose, no offer left.
+    // Neutral's `--primary` is 1.25:1 under white in dark, so AccentColor is declined.
+    let accent = first
+        .offers
+        .iter()
+        .find(|o| o.role == "AccentColor")
+        .unwrap();
+    assert!(accent.ops.is_empty() && accent.note.as_deref().is_some_and(|n| n.contains("1.25:1")));
+    assert!(!text.contains("AccentColor = "), "{text}");
+    // Unchanged source, accepted design: nothing to propose, no actionable offer left.
     let again = shadcn::import(&css, "shadcn", &parse(&text).unwrap(), &vocab()).unwrap();
     assert_eq!(again.ops, []);
-    assert_eq!(again.offers, []);
+    assert!(
+        again.offers.iter().all(|o| o.ops.is_empty()),
+        "{:?}",
+        again.offers
+    );
 }
 
 #[test]
@@ -133,8 +142,11 @@ fn a_shadcn_colour_theme_in_hsl_channels_imports_counted() {
         token_value(&text, "shadcn.primary"),
         "light-dark(hsl(221.2 83.2% 53.3%), hsl(217.2 91.2% 59.8%))"
     );
+    // Blue's primary clears 3:1 in both schemes, so AccentColor is offered and accepted.
+    assert_eq!(token_value(&text, "AccentColor"), "shadcn.primary");
     let again = shadcn::import(&css, "shadcn", &parse(&text).unwrap(), &vocab()).unwrap();
     assert_eq!(again.ops, []);
+    assert_eq!(again.offers, []);
 }
 
 #[test]

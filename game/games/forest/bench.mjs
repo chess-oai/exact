@@ -10,12 +10,13 @@
 // clock, holds W for two seconds (the camera walks into the trees), then samples
 // state.world.perf for BENCH_SECONDS (default 6). Headless Chrome does real GPU
 // work but has no display: the numbers are sanity-only, as game/bench labels them.
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir, loadavg } from 'node:os';
 import { join, resolve, extname } from 'node:path';
 import { cdp, sleep, stop, track } from '../../bench/exact.mjs';
 import { chromium } from '../../../scripts/agent-launch.mjs';
+import { processCommands } from '../../../scripts/processes.mjs';
 
 const dist = resolve(import.meta.dir, 'dist');
 const CHROME = chromium({ needs: ['gpu', 'perf'] }).executable;
@@ -101,7 +102,7 @@ async function scene(spec) {
   } finally {
     client?.close();
     await stop(chrome);
-    const left = spawnSync('ps', ['-axo', 'pid=,command='], {encoding: 'utf8'}).stdout.split('\n').filter(l => l.includes(profile));
+    const left = processCommands().filter(({ command }) => command.includes(profile));
     if (!left.length) rmSync(profile, {recursive: true, force: true});
   }
 }

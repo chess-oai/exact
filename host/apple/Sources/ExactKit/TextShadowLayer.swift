@@ -32,15 +32,8 @@ extension CALayer {
     private static let castKey = "exactTextCast"
     #if os(iOS) || os(tvOS)
     private var trackedTextCast: Bool {
-        get {
-            if let ink = self as? InkLayer { return ink.hasTextCast }
-            if let view = delegate as? CoverageImageView { return view.hasTextCast }
-            return true
-        }
-        set {
-            if let ink = self as? InkLayer { ink.hasTextCast = newValue }
-            else if let view = delegate as? CoverageImageView { view.hasTextCast = newValue }
-        }
+        get { (self as? InkLayer)?.hasTextCast ?? true }
+        set { if let ink = self as? InkLayer { ink.hasTextCast = newValue } }
     }
     var textCast: CALayer? { trackedTextCast ? (value(forKey: Self.castKey) as? CALayer) : nil }
     #else

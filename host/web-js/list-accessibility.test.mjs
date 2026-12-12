@@ -290,6 +290,10 @@ engineTest.chromium('set positions on other roles, menu rows and sets in a virtu
         link href="/paste" role="menuitem" aria-posinset=2 aria-setsize=4 testId="paste"
           text "Paste"
         button "Bound" role=same testId="bound"
+        link role="button" testId="static-link-btn"
+          text "StaticLinkBtn"
+        link role=same testId="bound-link-btn"
+          text "BoundLinkBtn"
         link href=url role=linkRole testId="bound-link"
           text "MenuLink"
         button "BtnLink" href=url role=linkRole testId="bound-btn-link"
@@ -351,6 +355,8 @@ component Menu
         nativeRoles: {
           selA: at('sel-a', ['multiple', 'role']),
           selB: at('sel-b', ['multiple', 'role']),
+          staticLinkBtn: at('static-link-btn', ['role', 'data-exact-menuitem']),
+          boundLinkBtn: at('bound-link-btn', ['role', 'data-exact-menuitem']),
           menuLink: at('bound-link', ['href', 'role', 'data-exact-menuitem']),
           menuBtnLink: at('bound-btn-link', ['href', 'role', 'data-exact-menuitem']),
           plainLink: at('plain-link', ['href', 'role']),
@@ -377,6 +383,8 @@ component Menu
     expect(first.nativeRoles).toEqual({
       selA: ['', 'combobox'],
       selB: ['', 'combobox'],
+      staticLinkBtn: ['button', null],
+      boundLinkBtn: ['button', null],
       menuLink: ['/paste', 'menuitem', ''],
       menuBtnLink: ['/paste', 'menuitem', ''],
       plainLink: ['/paste', null],
@@ -387,6 +395,8 @@ component Menu
     expect((await read()).nativeRoles).toEqual({
       selA: [null, null],
       selB: [null, null],
+      staticLinkBtn: ['button', null],
+      boundLinkBtn: ['button', null],
       menuLink: [null, 'link', null],
       menuBtnLink: [null, 'link', null],
       plainLink: [null, 'link'],
@@ -398,6 +408,8 @@ component Menu
     expect((await read()).nativeRoles).toEqual({
       selA: ['', 'combobox'],
       selB: ['', 'combobox'],
+      staticLinkBtn: ['button', null],
+      boundLinkBtn: ['button', null],
       menuLink: ['/paste', 'menuitem', ''],
       menuBtnLink: ['/paste', 'menuitem', ''],
       plainLink: ['/paste', null],
@@ -479,7 +491,15 @@ component Repro
     expect(servedHtml).toMatch(/<button[^>]*role="menuitem"[^>]*data-exact-menuitem/);
     expect(servedHtml).toMatch(/<a[^>]*data-testid="bound-link"[^>]*role="menuitem"[^>]*data-exact-menuitem/);
     expect(servedHtml).toMatch(/<select[^>]*data-testid="bound-select"[^>]*multiple[^>]*role="combobox"/);
-    const server = createServer((req, res) => serveBuildTree(dist, req, res));
+    let stripMarkers = false;
+    const server = createServer((req, res) => {
+      if (stripMarkers && (req.url === '/' || req.url === '/index.html')) {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end(servedHtml.replace(/<!--(?:a[01]|\/a|e(?:! | [^>]*)?|\/e|r|\/r)?-->/g, ''));
+        return;
+      }
+      serveBuildTree(dist, req, res);
+    });
     await new Promise(done => server.listen(0, '127.0.0.1', done));
     const url = `http://127.0.0.1:${server.address().port}/`;
     const browser = await suiteBrowser('chromium');
@@ -546,23 +566,211 @@ component Repro
       expect(flipped.bound).toBe(null);
       expect(flipped.boundLink).toBe(null);
       expect(flipped.boundSelect).toBe('combobox');
+      // Marked pages abandon cross-arm adoption and rebuild cleanly; legacy unmarked pages clear stale attributes in place.
+      const checkReloaded = (reloaded, adopted) => {
+        expect(reloaded.adopted).toBe(adopted);
+        expect(reloaded.item).toEqual([null, '-1']);
+        expect(reloaded.cleared).toEqual([null, null]);
+        expect(reloaded.dyn).toEqual(['5', '100']);
+        expect(reloaded.vAlpha).toEqual(['1', '2']);
+        expect(reloaded.rows).toEqual([null, null]);
+        // The menubar's button says `menuitem` itself: the served page's mark for
+        // the menu's projected role goes, so the menu rows leave it.
+        expect(reloaded.cut).toEqual(['menuitem', '1']);
+        expect(reloaded.bound).toBe(null);
+        expect(reloaded.boundLink).toBe(null);
+        expect(reloaded.boundSelect).toBe('combobox');
+      };
+      await page.reload();
+      await page.waitForFunction(() => globalThis.exact?.ready === true && globalThis.exactMenuRows);
+      await page.evaluate(async () => { await exact.lists.pending(); await exact.lists.settle(); });
+      checkReloaded(await read(), false);
+
+      stripMarkers = true;
       await page.reload();
       await page.waitForFunction(() => globalThis.exact?.journal?.some(l => l.endsWith('adopted the document')) && globalThis.exactMenuRows);
       await page.evaluate(async () => { await exact.lists.pending(); await exact.lists.settle(); });
-      const reloaded = await read();
-      expect(reloaded.adopted).toBe(true);
-      expect(reloaded.item).toEqual([null, '-1']);
-      expect(reloaded.cleared).toEqual([null, null]);
-      expect(reloaded.dyn).toEqual(['5', '100']);
-      expect(reloaded.vAlpha).toEqual(['1', '2']);
-      expect(reloaded.rows).toEqual([null, null]);
-      // The menubar's button says `menuitem` itself: the served page's mark for
-      // the menu's projected role goes, so the menu rows leave it.
-      expect(reloaded.cut).toEqual(['menuitem', '1']);
-      expect(reloaded.bound).toBe(null);
-      expect(reloaded.boundLink).toBe(null);
-      expect(reloaded.boundSelect).toBe('combobox');
-      expect(reloaded.writes).toEqual([]);
+      const unmarked = await read();
+      checkReloaded(unmarked, true);
+      expect(unmarked.writes).toEqual([]);
+    } finally { await browser.close(); server.close(); }
+  }, {}, {}, 'js');
+}, 60000);
+
+engineTest.chromium('virtualized duplicate swipeContent buttons, focusable none roles, and dynamic button/select roles agree with Chromium AXTree', async () => {
+  const src = `routes nav
+  home "/" render=build
+
+component Repro
+  state portalTarget = "menu-slot-0"
+  state menuRole = "menu"
+  state btnRole = "button"
+  state many = false
+  state radioOff = false
+  state keys = [0, 1]
+  action noop
+    let unused = 0
+  action ignoreKey(name: string)
+    let unused = name
+  action portalHome
+    portalTarget = ""
+  action portalIn
+    portalTarget = "menu-slot-0"
+  action toMenubar
+    menuRole = "menubar"
+  action toMenu
+    menuRole = "menu"
+  action toTab
+    btnRole = "tab"
+  action toMenuItem
+    btnRole = "menuitem"
+  action toButton
+    btnRole = "button"
+  action toggleMany
+    many = not many
+  action toggleRadioOff
+    radioOff = not radioOff
+  view
+    column
+      button "Moved" id="menu-body" portal=portalTarget press=noop testId="moved-btn"
+      list virtualized=true appearance="none" role=menuRole height=96 width="20rem" estimated-item-height=32 testId="vmenu"
+        for n in keys key=n
+          scroll height=32 swipeContent="menu-body" swipeTrailing=\`act-\${n}\` overflow-x="scroll" overflow-y="hidden"
+            row
+              button \`Primary \${n}\` id="menu-body" press=noop testId=\`primary-\${n}\`
+              row id=\`menu-slot-\${n}\`
+            button "Delete" id=\`act-\${n}\` press=noop
+      list virtualized=true appearance="none" role="feed" height=96 width="20rem" estimated-item-height=32 testId="vfeed"
+        for n in keys key=n
+          article role="none" key=ignoreKey height=32 testId=\`feed-key-\${n}\`
+            text \`Story \${n}\`
+      list virtualized=true appearance="none" role="feed" height=96 width="20rem" estimated-item-height=32 testId="vfeed-plain"
+        for n in keys key=n
+          article role="none" height=32 testId=\`feed-plain-\${n}\`
+            text \`Plain \${n}\`
+      list virtualized=true appearance="none" role="radiogroup" height=96 width="20rem" estimated-item-height=32 testId="vrg"
+        for n in keys key=n
+          input type="radio" role="none" disabled=radioOff height=32 testId=\`rg-\${n}\`
+      list virtualized=true appearance="none" role="radiogroup" height=96 width="20rem" estimated-item-height=32 testId="vrg-dis"
+        for n in keys key=n
+          input type="radio" role="none" disabled=true height=32 testId=\`rg-dis-\${n}\`
+      column role=menuRole aria-label="Dynamic"
+        button "Dynamic" role=btnRole press=noop testId="dyn-btn"
+      select multiple=many role="combobox" aria-label="Picker" testId="dyn-sel"
+        option value="a"
+          text "A"
+      button "PortalHome" press=portalHome testId="portal-home"
+      button "PortalIn" press=portalIn testId="portal-in"
+      button "Menubar" press=toMenubar testId="to-menubar"
+      button "Menu" press=toMenu testId="to-menu"
+      button "Tab" press=toTab testId="to-tab"
+      button "MenuItem" press=toMenuItem testId="to-menuitem"
+      button "Button" press=toButton testId="to-button"
+      button "ToggleMany" press=toggleMany testId="toggle-many"
+      button "RadioOff" press=toggleRadioOff testId="toggle-radio"
+`;
+  await renderedPages(src, async (_, html, dist) => {
+    const served = html('');
+    expect(served).toMatch(/<article[^>]*data-testid="feed-key-0"[^>]*aria-posinset="1"[^>]*aria-setsize="2"/);
+    expect(served).not.toMatch(/<article[^>]*data-testid="feed-plain-0"[^>]*aria-posinset=/);
+    expect(served).toMatch(/<input[^>]*data-testid="rg-0"[^>]*aria-posinset="1"[^>]*aria-setsize="2"/);
+    expect(served).toMatch(/<button[^>]*data-testid="dyn-btn"[^>]*role="menuitem"[^>]*data-exact-menuitem/);
+
+    const server = createServer((req, res) => serveBuildTree(dist, req, res));
+    await new Promise(done => server.listen(0, '127.0.0.1', done));
+    const browser = await suiteBrowser('chromium');
+    try {
+      const page = await browser.newPage();
+      await page.goto(`http://127.0.0.1:${server.address().port}/`);
+      await page.waitForFunction(() => globalThis.exact?.ready === true && globalThis.exactMenuRows);
+      const settle = () => page.evaluate(async () => {
+        await exact.lists.pending();
+        await exact.lists.settle();
+        await new Promise(r => queueMicrotask(() => setTimeout(r)));
+      });
+      await settle();
+
+      const info = id => page.evaluate(t => {
+        const el = document.querySelector(`[data-testid="${t}"]`);
+        return [el.getAttribute('role'), el.hasAttribute('data-exact-menuitem'), el.getAttribute('aria-posinset'), el.getAttribute('aria-setsize')];
+      }, id);
+
+      // Duplicate swipeContent buttons in virtualized menu: both get menuitem, only primary carries positions.
+      expect(await info('primary-0')).toEqual(['menuitem', true, '1', '2']);
+      expect(await info('moved-btn')).toEqual(['menuitem', true, null, null]);
+
+      // Focusable role="none" rows get positions; plain or disabled role="none" rows do not.
+      expect(await info('feed-key-0')).toEqual(['none', false, '1', '2']);
+      expect(await info('feed-plain-0')).toEqual(['none', false, null, null]);
+      expect(await info('rg-0')).toEqual(['none', false, '1', '2']);
+      expect(await info('rg-dis-0')).toEqual(['none', false, null, null]);
+
+      // Verify Chromium AXTree matches: focusable article & radio keep native roles; moved button is menuitem.
+      const cdp = await page.context().newCDPSession(page);
+      const axRoleOf = async testId => {
+        const { root } = await cdp.send('DOM.getDocument', { depth: 0 });
+        const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: `[data-testid="${testId}"]` });
+        const { node } = await cdp.send('DOM.describeNode', { nodeId });
+        const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+        const ax = nodes.find(n => n.backendDOMNodeId === node.backendNodeId);
+        return ax && !ax.ignored ? ax.role?.value : null;
+      };
+      try {
+        expect(await axRoleOf('primary-0')).toBe('menuitem');
+        expect(await axRoleOf('moved-btn')).toBe('menuitem');
+        expect(await axRoleOf('feed-key-0')).toBe('article');
+        expect(await axRoleOf('feed-plain-0')).toBeNull();
+        expect(await axRoleOf('rg-0')).toBe('radio');
+        expect(await axRoleOf('rg-dis-0')).toBeNull();
+
+        // Moving the portaled button out clears its menuitem role; moving it back restores it.
+        await page.locator('[data-testid="portal-home"]').click();
+        await settle();
+        expect(await info('moved-btn')).toEqual([null, false, null, null]);
+        expect(await info('primary-0')).toEqual(['menuitem', true, '1', '2']);
+        await page.locator('[data-testid="portal-in"]').click();
+        await settle();
+        expect(await info('moved-btn')).toEqual(['menuitem', true, null, null]);
+
+        // Disabling the radio clears its position; re-enabling restores it.
+        await page.locator('[data-testid="toggle-radio"]').click();
+        await settle();
+        expect(await info('rg-0')).toEqual(['none', false, null, null]);
+        await page.locator('[data-testid="toggle-radio"]').click();
+        await settle();
+        expect(await info('rg-0')).toEqual(['none', false, '1', '2']);
+        expect(await axRoleOf('rg-0')).toBe('radio');
+
+        // Dynamic `button role=btnRole` cycles button (projected) -> tab -> menuitem (authored, survives menubar) -> button.
+        expect(await info('dyn-btn')).toEqual(['menuitem', true, null, null]);
+        await page.locator('[data-testid="to-tab"]').click();
+        await settle();
+        expect(await info('dyn-btn')).toEqual(['tab', false, null, null]);
+        await page.locator('[data-testid="to-menuitem"]').click();
+        await settle();
+        expect(await info('dyn-btn')).toEqual(['menuitem', false, null, null]);
+        await page.locator('[data-testid="to-menubar"]').click();
+        await settle();
+        expect(await info('dyn-btn')).toEqual(['menuitem', false, null, null]);
+        expect(await info('primary-0')).toEqual([null, false, null, null]);
+        expect(await info('moved-btn')).toEqual([null, false, null, null]);
+        await page.locator('[data-testid="to-menu"]').click();
+        await page.locator('[data-testid="to-button"]').click();
+        await settle();
+        expect(await info('dyn-btn')).toEqual(['menuitem', true, null, null]);
+        await page.locator('[data-testid="to-menubar"]').click();
+        await settle();
+        expect(await info('dyn-btn')).toEqual([null, false, null, null]);
+
+        // Dynamic `select multiple=many role="combobox"` strips native role when single and writes it when multiple.
+        expect(await info('dyn-sel')).toEqual([null, false, null, null]);
+        await page.locator('[data-testid="toggle-many"]').click();
+        await settle();
+        expect(await info('dyn-sel')).toEqual(['combobox', false, null, null]);
+        await page.locator('[data-testid="toggle-many"]').click();
+        await settle();
+        expect(await info('dyn-sel')).toEqual([null, false, null, null]);
+      } finally { await cdp.detach(); }
     } finally { await browser.close(); server.close(); }
   }, {}, {}, 'js');
 }, 60000);

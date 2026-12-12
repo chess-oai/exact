@@ -145,8 +145,8 @@ fn revisions_reuse_owned_values_and_membership_compacts_in_order() {
     w.propagate();
     let mut emitters = Vec::new();
     let mut sprites = Vec::new();
-    feed::<Emitter>(&w, &mut emitters, true, false, false);
-    feed::<Sprite>(&w, &mut sprites, true, false, false);
+    feed::<Emitter>(&w, &mut emitters, true, false, None);
+    feed::<Sprite>(&w, &mut sprites, true, false, None);
     let births = emitters[1].value.state.births.as_ptr();
     let texture = sprites[0].value.texture.as_ptr();
     let picture = crate::Feed::default();
@@ -156,8 +156,8 @@ fn revisions_reuse_owned_values_and_membership_compacts_in_order() {
     assert!(particles != before);
     w.get_mut::<Sprite>(entity).unwrap().frame = [16, 0, 16, 16];
     assert!(picture.idle_picture(&w) != particles);
-    feed::<Emitter>(&w, &mut emitters, false, false, false);
-    feed::<Sprite>(&w, &mut sprites, false, false, false);
+    feed::<Emitter>(&w, &mut emitters, false, false, None);
+    feed::<Sprite>(&w, &mut sprites, false, false, None);
     assert_eq!(emitters[1].value.state.births.as_ptr(), births);
     assert_eq!(sprites[0].value.texture.as_ptr(), texture);
     assert_eq!(emitters[1].value.rate, 90.);
@@ -165,20 +165,20 @@ fn revisions_reuse_owned_values_and_membership_compacts_in_order() {
     // Sentinel proves the unchanged-revision branch skipped the copy.
     emitters[1].value.rate = 91.;
     sprites[0].value.frame = [32, 0, 16, 16];
-    feed::<Emitter>(&w, &mut emitters, false, false, false);
-    feed::<Sprite>(&w, &mut sprites, false, false, false);
+    feed::<Emitter>(&w, &mut emitters, false, false, None);
+    feed::<Sprite>(&w, &mut sprites, false, false, None);
     assert_eq!(emitters[1].value.state.births.as_ptr(), births);
     assert_eq!(emitters[1].value.rate, 91.);
     assert_eq!(sprites[0].value.frame, [32, 0, 16, 16]);
     assert!(!sprites[0].viewmodel);
     w.insert(entity, ViewModel);
-    feed::<Sprite>(&w, &mut sprites, false, false, false);
+    feed::<Sprite>(&w, &mut sprites, false, false, None);
     assert!(sprites[0].viewmodel);
     w.remove::<ViewModel>(entity);
-    feed::<Sprite>(&w, &mut sprites, false, false, false);
+    feed::<Sprite>(&w, &mut sprites, false, false, None);
     assert!(!sprites[0].viewmodel);
     w.despawn(first);
-    feed::<Emitter>(&w, &mut emitters, false, false, false);
+    feed::<Emitter>(&w, &mut emitters, false, false, None);
     assert_eq!(emitters.len(), 1);
     assert_eq!(emitters[0].entity, entity);
     assert_eq!(emitters[0].value.state.births.as_ptr(), births);

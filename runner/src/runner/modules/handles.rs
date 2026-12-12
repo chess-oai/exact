@@ -181,17 +181,13 @@ impl<D: DataSource> Runner<D> {
     /// their handles disposed of. Requests let go before they were sent are
     /// forgotten.
     pub(super) fn dispose_dropped_linked(&mut self) {
-        let pending: Vec<u64> = self
-            .pending
-            .iter()
-            .filter(|p| !self.is_superseded(p.ticket))
-            .map(|p| p.ticket)
-            .collect();
+        let pending = &self.pending;
+        let announced = &self.announced;
         let dropped: Vec<(u64, String, Vec<String>)> = {
             let mut arrived = (self.extensions.arrived.lock()).unwrap_or_else(|e| e.into_inner());
             let (gone, kept) = std::mem::take(&mut *arrived)
                 .into_iter()
-                .partition(|(t, _, _)| !pending.contains(t));
+                .partition(|(t, _, _)| announced.is_superseded(*t) || !pending.contains_ticket(*t));
             *arrived = kept;
             gone
         };
@@ -202,7 +198,7 @@ impl<D: DataSource> Runner<D> {
         // A request let go that a host never runs leaves its entry: the
         // oldest such go past a bound.
         let unrun: Vec<u64> = (self.extensions.provisional.iter())
-            .filter(|(t, p)| !p.dispatched && !pending.contains(t))
+            .filter(|(t, p)| !p.dispatched && !self.pending.contains_ticket(**t))
             .map(|(t, _)| *t)
             .collect();
         for ticket in unrun.iter().rev().skip(UNRUN).copied().collect::<Vec<_>>() {

@@ -510,11 +510,12 @@ impl Server {
                             exact_forma::Length::Px(n) => ("px", json!(n)),
                             exact_forma::Length::Rem(n) => ("rem", json!(n)),
                             exact_forma::Length::Em(n) => ("em", json!(n)),
-                            // An expression over base names is each
-                            // host's, as a bare one is (stage 12 B2).
-                            exact_forma::Length::Named(_) | exact_forma::Length::Base(_) => {
-                                ("named", Value::Null)
-                            }
+                            // An expression over base names or math length is
+                            // resolved per host, as a bare one is (stage 12 B2).
+                            exact_forma::Length::Named(_)
+                            | exact_forma::Length::Base(_)
+                            | exact_forma::Length::Calc(_)
+                            | exact_forma::Length::Capped(..) => ("named", Value::Null),
                         };
                         let mut out = json!({"modes": modes, "value": v.css(), "kind": "length", "unit": unit, "amount": amount});
                         // Each host's, by column, for one over base names (*1.15*).

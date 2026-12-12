@@ -8,6 +8,7 @@ import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createGame } from './new.mjs';
 import { directoryRegistry } from '../scripts/test-workspace.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 // Exercise the copied files unchanged, including their manifests and shared bake.
 test('a newly generated game builds, reports empty pins and captures without editing', async () => {
@@ -618,6 +619,12 @@ test('lockDrift names what exact2 added and moved under a captured lock, never w
   const crates='registry+https://github.com/rust-lang/crates.io-index', fork='git+https://example.com/foo#aaa';
   const sourced=`version = 4\n\n[[package]]\nname = "exact-game"\nversion = "0.1.0"\ndependencies = [\n "foo 1.0.0 (${crates})",\n]\n\n[[package]]\nname = "x-logic"\nversion = "0.1.0"\ndependencies = [\n "exact-game",\n "foo 1.0.0 (${fork})",\n]\n\n[[package]]\nname = "foo"\nversion = "1.0.0"\nsource = "${crates}"\nchecksum = "pp"\ndependencies = [\n "libm 0.2.16",\n]\n\n[[package]]\nname = "libm"\nversion = "0.2.16"\nsource = "${crates}"\nchecksum = "qq"\n\n[[package]]\nname = "libm"\nversion = "0.1.4"\nsource = "${crates}"\nchecksum = "rr"\n\n[[package]]\nname = "foo"\nversion = "1.0.0"\nsource = "${fork}"\ndependencies = [\n "libm 0.1.4",\n]\n`;
   assert.deepEqual(lockDrift(sourced,lock([['exact-game','0.1.0',null,['foo']],['foo','1.0.0','pp',['libm']],['libm','0.2.16','qq']])),{added:[],updated:[]});
+  // Unqualified edge matching both a path and a registry package at the same version prefers the path package (Cargo encode.rs).
+  const pathVsReg=`version = 4\n\n[[package]]\nname = "exact-game"\nversion = "0.1.0"\ndependencies = [\n "dup 1.0.0",\n]\n\n[[package]]\nname = "x-logic"\nversion = "0.1.0"\ndependencies = [\n "exact-game",\n "dup 1.0.0 (${crates})",\n]\n\n[[package]]\nname = "dup"\nversion = "1.0.0"\n\n[[package]]\nname = "dup"\nversion = "1.0.0"\nsource = "${crates}"\nchecksum = "aa"\ndependencies = [\n "only-reg 0.1.0",\n]\n\n[[package]]\nname = "only-reg"\nversion = "0.1.0"\nsource = "${crates}"\nchecksum = "bb"\n`;
+  assert.deepEqual(lockDrift(pathVsReg,lock([['exact-game','0.1.0',null,['dup']],['dup','1.0.0',null],['only-reg','0.2.0','cc']])),{added:[],updated:[]});
+  // A git-qualified edge without a `#commit` fragment still reaches the git package whose `source` carries `#commit`.
+  const gitNoCommit=`version = 4\n\n[[package]]\nname = "exact-game"\nversion = "0.1.0"\ndependencies = [\n "forked 1.0.0 (git+https://example.com/forked)",\n]\n\n[[package]]\nname = "forked"\nversion = "1.0.0"\nsource = "git+https://example.com/forked#deadbeef"\ndependencies = [\n "moved 0.1.0",\n]\n\n[[package]]\nname = "forked"\nversion = "1.0.0"\nsource = "${crates}"\nchecksum = "aa"\n\n[[package]]\nname = "moved"\nversion = "0.1.0"\nsource = "${crates}"\nchecksum = "bb"\n`;
+  assert.deepEqual(lockDrift(gitNoCommit,lock([['exact-game','0.1.0',null,['forked']],['forked','1.0.0',null,['moved']],['moved','0.2.0','cc']])).updated,['moved 0.1.0 → 0.2.0']);
   const refreshed=lock([['x-logic','0.1.0',null,['exact-game','rand']],['exact-game','0.1.0',null,['glam','parley']],['glam','0.33.7','aa',['libm']],['libm','0.2.16','bb'],['parley','0.6.0','cc',['fontique','harfrust']],['fontique','0.5.0','dd'],['harfrust','0.12.0','ee'],['rand','0.9.1','hh']]);
   assert.deepEqual(lockChanges(captured,refreshed),['harfrust 0.5.2 → 0.12.0','added parley 0.6.0','added fontique 0.5.0']);
   assert.deepEqual(lockChanges(refreshed,captured),['harfrust 0.12.0 → 0.5.2','removed parley 0.6.0','removed fontique 0.5.0']);
@@ -1075,6 +1082,10 @@ test('SDK graph drift is repaired by the async lock refresh before locked consum
     renameSync(lock, resolve(root, 'Cargo.lock'));
     writeFileSync(lock, before);
     assert.throws(() => sdkLock(sdk, {env}), /stale for the SDK/);
+    // CRLF line endings in both locks still parse registry blocks during the update retry.
+    const rootLockPath = resolve(root, 'Cargo.lock');
+    writeFileSync(rootLockPath, readFileSync(rootLockPath, 'utf8').replaceAll('\n', '\r\n'));
+    writeFileSync(lock, before.replaceAll('\n', '\r\n'));
     sdkLock(sdk, {update:true, env});
     sdkLock(sdk, {env});
     const updated = readFileSync(lock, 'utf8');

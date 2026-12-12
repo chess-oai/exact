@@ -18,7 +18,7 @@ mod gates;
 mod properties;
 pub use properties::{check_properties, resolve_actions};
 mod suggestions;
-pub use suggestions::{check_suggestions, SuggestionCheck};
+pub use suggestions::{check_suggestions, derive_order, SuggestionCheck};
 mod rereads;
 mod sends;
 mod shortcuts;
@@ -388,7 +388,7 @@ fn check_tasks(c: &Component) -> Vec<AnalyzeError> {
 
 /// The handler attributes (the web's events, LLP 1005 §3): `press`,
 /// `change`, `input`, `hover`, `focus`, `blur`, `key`, `submit`, `load`, `message`.
-pub const HANDLERS: [&str; 97] = [
+pub const HANDLERS: [&str; 98] = [
     "press",
     "change",
     "input",
@@ -534,6 +534,7 @@ pub const HANDLERS: [&str; 97] = [
     "reordertargetchange",
     "reachstart",
     "reachend",
+    "visiblerangechange",
     // The element resize event, ResizeObserver's: an action given to
     // `resize`, whose string is CSS's property ([`is_handler`]).
     "resize",
@@ -588,7 +589,8 @@ pub fn handler_arity(attr: &str, given: usize) -> Option<std::ops::RangeInclusiv
         "pinch" | "pinchrelease" => 3,
         "transformgeometry" => 4,
         "transformrelease" => 6,
-        "scroll" | "pan" | "panrelease" | "heightrelease" | "reorderdrop" | "resize" => 2,
+        "scroll" | "pan" | "panrelease" | "heightrelease" | "reorderdrop" | "resize"
+        | "visiblerangechange" => 2,
         _ => usize::from(handler_payload(attr).is_some()),
     };
     // Then the event's record, the action's to take or leave.
@@ -646,6 +648,9 @@ fn check_node(n: Visit<'_>, scope: &Scope, view: &View<'_>, errors: &mut Vec<Ana
                                 // event's name there is the box's handler, never a prop.
                                 if tag.contains('-') && matches!(e.id, "analyze-handler-shape" | "analyze-unknown-action") {
                                     e.message.push_str(&format!("; on `{tag}` `{}` is an event, so give the module prop another name", a.name));
+                                } else if a.name == "key" && !matches!(a.value, Expr::Ternary(..)) && matches!(e.id, "analyze-handler-shape" | "analyze-unknown-action") {
+                                    // `key=` written as a list's key or an id.
+                                    e.message.push_str(&format!("; {}, and {}", contract_types::KEY_HANDLER, contract_types::LIST_KEY));
                                 }
                                 e
                             },
@@ -773,6 +778,7 @@ fn check_handler(
                 | "heightrelease"
                 | "transformgeometry"
                 | "transformrelease"
+                | "visiblerangechange"
         ) && params[given..].iter().any(|ty| *ty != Ty::Number)
         {
             return err(
@@ -943,6 +949,68 @@ mod lifted_child_tests {
             let (errors, _) = analyzed(&child(body));
             let found = errors.iter().filter(|e| e.id == id).count();
             assert_eq!(found, 1, "{id}: {errors:#?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod key_handler_tests {
+    use super::*;
+
+    /// The first refusal of `row` in a list's row.
+    fn refusal(row: &str) -> (&'static str, String) {
+        let src = format!(
+            "shape Item\n  id: string\nfn rowKey(item: Item): string = item.id\ncomponent App\n  state items: Item[] = []\n  state nonce = 0\n  view\n    for item in items key=item.id\n      {row}\ncomponent Row\n  props\n    keys: string\n  view\n    text keys\n"
+        );
+        let file = contract_syntax::parse(&src).unwrap();
+        match contract_types::check(&file, |_| false) {
+            Err(e) => (e.id, e.message),
+            Ok(checked) => {
+                let errors = check_all(&checked).unwrap_err();
+                (errors[0].id, errors[0].message.clone())
+            }
+        }
+    }
+
+    /// `key=` written as a list's key or an id, on an element or a
+    /// component's use, says where a list's key goes.
+    #[test]
+    fn a_key_written_as_a_list_key_says_where_one_goes() {
+        let (handler, list) = (contract_types::KEY_HANDLER, contract_types::LIST_KEY);
+        for (row, id) in [
+            ("box key=item.id", "analyze-handler-shape"),
+            ("box key=item", "analyze-unknown-action"),
+            ("box key=nonce", "analyze-unknown-action"),
+            ("text \"x\" key=\"x\"", "analyze-handler-shape"),
+            ("box key=rowKey(item)", "type-handler-action"),
+        ] {
+            let (got, message) = refusal(row);
+            assert_eq!(got, id, "{row}: {message}");
+            assert!(
+                message.ends_with(&format!("{handler}, and {list}")),
+                "{row}: {message}"
+            );
+        }
+        // A component's use has no key handler; a misspelled prop is still suggested.
+        let (id, message) = refusal("Row(key=item.id, keys=item.id)");
+        assert_eq!(
+            (id, message.contains(handler)),
+            ("type-unknown-prop", false)
+        );
+        assert!(message.ends_with(list), "{message}");
+        let (_, message) = refusal("Row(key=item.id)");
+        assert!(
+            message.ends_with(&format!("{list}; did you mean `keys`?")),
+            "{message}"
+        );
+        // Another handler, a condition and a module's event keep their own text.
+        for (row, own) in [
+            ("box press=nonce", "`nonce` is not an action"),
+            ("box key=(nonce > 0 ? item : item)", "and `key=pick`"),
+            ("my-box key=nonce", "give the module prop another name"),
+        ] {
+            let (_, message) = refusal(row);
+            assert!(message.ends_with(own), "{row}: {message}");
         }
     }
 }

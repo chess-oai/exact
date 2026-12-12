@@ -65,6 +65,7 @@ impl<D: DataSource> Presenter<D> {
             value: String::new(),
             hint: String::new(),
             test_id: String::new(),
+            role_description: String::new(),
             action_owner: 0,
             actions: Vec::new(),
         });
@@ -85,6 +86,10 @@ impl<D: DataSource> Presenter<D> {
             }
             let id = b.unique(identity(kernel, choice.view));
             let option_node = kernel.node(choice.view);
+            let set = option_node
+                .as_ref()
+                .and_then(walk::access_authored_set)
+                .unwrap_or((at as i32 + 1, count));
             b.out.push(Node {
                 id,
                 parent: list,
@@ -93,12 +98,16 @@ impl<D: DataSource> Presenter<D> {
                 flags,
                 rect: [shows.0 + ox, shows.1 + oy, shows.2, shows.3],
                 range: [0.0; 3].into(),
-                set: (at as i32 + 1, count),
+                set,
                 grid: [0; 4],
                 name: choice.label,
                 value: String::new(),
                 hint: String::new(),
                 test_id: option_node.as_ref().map(access_test_id).unwrap_or_default(),
+                role_description: option_node
+                    .as_ref()
+                    .map(walk::access_role_description)
+                    .unwrap_or_default(),
                 action_owner: choice.view,
                 actions: option_node
                     .map(|n| self.access_actions(&n))

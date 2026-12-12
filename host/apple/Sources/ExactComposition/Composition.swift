@@ -135,6 +135,9 @@ import ExactDragIn
 #if EXACT_LINK_CALLS
 import ExactCalls
 #endif
+#if EXACT_LINK_FRAME_HEALTH
+import ExactFrameHealth
+#endif
 public enum ExactComposition {
     public static let app: ExactApp = {
         AgentLink.install()
@@ -280,6 +283,9 @@ public enum ExactComposition {
         #endif
         #if EXACT_LINK_CALLS
         ExactCalls.install()
+        #endif
+        #if EXACT_LINK_FRAME_HEALTH
+        ExactFrameHealth.install()
         #endif
     }
 }

@@ -276,8 +276,6 @@ impl<D: DataSource> Runner<D> {
         if state != "prompt" {
             self.status_fields(&rows, name, which, asked);
         }
-        // The answerless sends held on it are done or refused (LLP 1133.004 §7).
-        self.settle_effects(name, state);
         // An implementation bound under the agent hears the states and the
         // status it now answers beside (LLP 1133.019 §10: a picture of a
         // photo the person took back is revoked).
@@ -319,6 +317,13 @@ impl<D: DataSource> Runner<D> {
             match (state, waits) {
                 ("granted" | "unknown" | "denied", Waits::Permission) if admits || !fails => {
                     self.retire_hold(hold);
+                    // A data-code call let go while waiting on this permission
+                    // releases here rather than claiming a value ticket or
+                    // replacing a live arrival write.
+                    if self.data_call_let_go(token) && !sub["ceremony"].is_object() {
+                        self.release_let_go(token, &row);
+                        continue;
+                    }
                     // A call that needs another permission too asks it next
                     // (`getUserMedia(audio=true, video=true)`, LLP 1133.009 D3).
                     if admits && self.ask_next(&row, send, token, name, &args) {
@@ -363,6 +368,10 @@ impl<D: DataSource> Runner<D> {
                 _ => {}
             }
         }
+        // The answerless sends held on it settle after held calls claim their
+        // tickets, matching `host/web-js/modules.js`, so a held `stops` send
+        // aborts a write waiting on the same permission (LLP 1133.004 §7).
+        self.settle_effects(name, state);
         for row in &rows {
             let key = self.key(row);
             self.announce(&key);
@@ -394,6 +403,9 @@ impl<D: DataSource> Runner<D> {
                 continue;
             };
             let mut status = self.value_of(row).unwrap_or(json!({}));
+            if super::error_code(&status).is_some() {
+                continue;
+            }
             // The states are the permissions', never a preferred value's.
             for p in self.statuses_of(row) {
                 if let (Some(object), Some(field)) = (status.as_object_mut(), p["field"].as_str()) {
@@ -561,16 +573,28 @@ impl<D: DataSource> Runner<D> {
             .collect()
     }
 
-    /// Whether this target is one the name's declaration says it does not
-    /// exist on (`unsupported`): it fails `NotSupportedError` there, under
-    /// the agent too (LLP 1133.002 D14 step 2).
-    pub(super) fn unsupported_here(&self, row: &ModulesRow) -> bool {
+    /// Whether this target is one `row`'s declaration says it does not exist
+    /// on: `unsupported` lists the target, or `row` is a send whose
+    /// `implementationTargets` leaves the target out. A send that answers
+    /// nothing does nothing there on every route and is noted once in the
+    /// journal (LLP 1133.004 D5).
+    pub(super) fn declared_unsupported_here(&self, row: &ModulesRow) -> bool {
         let target = self.host_target();
         let sub = self.substitute(row);
-        if row.send && !self.implementation_here(row) {
-            return true;
-        }
-        (sub["unsupported"].as_array().into_iter().flatten()).any(|t| t == target)
+        (row.send && !self.implementation_targets_here(row))
+            || (sub["unsupported"].as_array().into_iter().flatten()).any(|t| t == target)
+    }
+
+    /// Whether `row` cannot run on this target: its declaration leaves the
+    /// target out ([`Self::declared_unsupported_here`]), or it is a send of
+    /// an implementation the app's manifest binds another over here
+    /// (`implementationOverrides`). Sources and answering sends fail
+    /// `NotSupportedError` there under the agent too (LLP 1133.002 D14 step
+    /// 2); an overridden send that answers nothing is refused at each call
+    /// (LLP 1133.004 D5).
+    pub(super) fn unsupported_here(&self, row: &ModulesRow) -> bool {
+        self.declared_unsupported_here(row)
+            || (row.send && self.implementation_overridden_here(row))
     }
 }
 
@@ -628,5 +652,66 @@ mod tests {
         assert_eq!(fixed_state(&sub, "web", field), Some("prompt"));
         sub["targets"]["web"]["permission"] = json!({"state": "denied"});
         assert_eq!(fixed_state(&sub, "web", field), Some("denied"));
+    }
+
+    #[test]
+    fn prefer_permission_preserves_preferred_error_on_status_source() {
+        use crate::Runner;
+        use exact_kernel::{Kernel, NodeType};
+        use exact_plan::builder::PlanBuilder;
+        use exact_plan::TypeKind;
+
+        let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+        let string = b.primitive(TypeKind::String);
+        let status_ty = b.record("LibraryStatus", &[("access", string)]);
+        let source = b.source("photoLibraryStatus", &[], status_ty);
+        let sub = json!({
+            "default": {"access": "notDetermined"},
+            "permission": {
+                "name": "photos",
+                "status": "photoLibraryStatus",
+                "field": "access",
+                "allow": {"access": "full"},
+                "deny": {"access": "denied"}
+            }
+        });
+        b.module(
+            source,
+            ("photos", "@exact/photos"),
+            "photoLibraryStatus",
+            false,
+            false,
+            "never",
+            "",
+            &sub.to_string(),
+        );
+        b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+        let mut r = Runner::boot(
+            b.finish().unwrap(),
+            (),
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+
+        let (_, ext_reply) = r
+            .extension_agent(
+                r#"{"op":"prefer","extension":{"photos.photoLibraryStatus":{"error":"NotAllowedError"}}}"#,
+            )
+            .unwrap();
+        assert!(ext_reply.is_ok(), "{ext_reply:?}");
+        let (_, perm_reply) = r
+            .extension_agent(r#"{"op":"prefer","permission":{"photos":"granted"}}"#)
+            .unwrap();
+        assert!(perm_reply.is_ok(), "{perm_reply:?}");
+
+        let preferred = r
+            .extensions
+            .preferred
+            .get("photos.photoLibraryStatus")
+            .expect("preferred error kept");
+        assert_eq!(preferred, &json!({"error": "NotAllowedError"}));
+        assert_eq!(super::super::error_code(preferred), Some("NotAllowedError"));
     }
 }

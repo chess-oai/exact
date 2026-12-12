@@ -79,17 +79,19 @@ impl<D: DataSource> Bridge<D> {
         metrics: Option<crate::geometry::ScrollMetricsFn>,
         ctx: *mut std::ffi::c_void,
     ) {
-        self.inline_geometry = read.map(|read| {
-            std::rc::Rc::new(crate::geometry::InlineGeometry {
-                read,
-                range,
-                metrics,
-                ctx,
-            }) as std::rc::Rc<dyn exact_runner::geometry::InlineGeometry>
+        self.inline_geometry = read.map(|read| crate::geometry::InlineCallbacks {
+            read,
+            range,
+            metrics,
+            ctx,
         });
         if let Some(host) = self.host.as_mut() {
+            let geom = match self.inline_geometry {
+                Some(cb) => cb.into_geometry(host.in_resize.clone()),
+                None => crate::geometry::InlineGeometry::kernel_only(host.in_resize.clone()),
+            };
             host.runner_mut()
-                .set_inline_geometry(self.inline_geometry.clone());
+                .set_inline_geometry(Some(std::rc::Rc::new(geom)));
         }
     }
 
@@ -106,14 +108,14 @@ impl<D: DataSource> Bridge<D> {
         )
     }
 
-    /// `exact_route_one_location`: whether the plan's route table declares
-    /// one location besides `notfound` (LLP 1115.000 D5.1).
-    pub fn route_one_location(&self) -> u32 {
-        u32::from(
-            self.host
-                .as_ref()
-                .is_some_and(|h| h.runner().route_one_location()),
-        )
+    /// `exact_route_facts`: bit 0 when the plan's route table declares one
+    /// location besides `notfound` (LLP 1115.000 D5.1), bit 1 when the app's
+    /// `launch=` named where the running boot opened (LLP 1038 D5).
+    pub fn route_facts(&self) -> u32 {
+        self.host.as_ref().map_or(0, |h| {
+            let runner = h.runner();
+            u32::from(runner.route_one_location()) | u32::from(runner.launch_named()) << 1
+        })
     }
 
     /// Dispatch kind 72: external warm navigation (universal link, custom
@@ -148,6 +150,42 @@ impl<D: DataSource> Bridge<D> {
             },
             None => super::not_booted(),
         };
+        self.emit(out)
+    }
+
+    /// Dispatch kind 76: System Back through the navigation root's `navigate`
+    /// handler (LLP 1115 D5), carrying optional `from` or `from:to` visit ids
+    /// so `go(nav, url)` pops to the earlier visit when the top shares its URL.
+    pub(super) fn dispatch_back_navigate(
+        &mut self,
+        view: u32,
+        payload: String,
+        act: bool,
+        now_ms: f64,
+    ) -> u32 {
+        let parsed = if payload.is_empty() {
+            Ok((None, None))
+        } else if let Some((a, b)) = payload.split_once(':') {
+            match (a.parse::<u64>(), b.parse::<u64>()) {
+                (Ok(from), Ok(to)) => Ok((Some(from), Some(to))),
+                _ => Err(()),
+            }
+        } else {
+            payload
+                .parse::<u64>()
+                .map(|from| (Some(from), None))
+                .map_err(|_| ())
+        };
+        let Ok((from, to)) = parsed else {
+            let out = self
+                .host
+                .as_ref()
+                .map_or_else(super::not_booted, |h| h.refused(None));
+            return self.emit(out);
+        };
+        let out = self.host.as_mut().map_or_else(super::not_booted, |h| {
+            h.host_back_navigate(view, from, to, act, now_ms)
+        });
         self.emit(out)
     }
 
@@ -296,14 +334,19 @@ impl<D: DataSource> Bridge<D> {
     /// (LLP 1056 D8), where its draws run (LLP 1072 §8.5), and where its
     /// app's `console` lines go (LLP 1027.009).
     pub(super) fn presenter_hooks(&self, host: &mut crate::host::Host<D>, hooks: &super::Hooks) {
+        let geom = match self.inline_geometry {
+            Some(cb) => cb.into_geometry(host.in_resize.clone()),
+            None => crate::geometry::InlineGeometry::kernel_only(host.in_resize.clone()),
+        };
         host.runner_mut()
-            .set_inline_geometry(self.inline_geometry.clone());
+            .set_inline_geometry(Some(std::rc::Rc::new(geom)));
         if let (Some(f), Some(canvas)) = (hooks.canvas_text, host.turn.canvas) {
             (canvas.text)(host, f, hooks.ctx);
         }
         host.set_canvas_deferred(self.canvas_deferred);
         host.runner_mut().use_native_timers(self.native_timers);
         host.runner_mut().set_row_reuse(self.row_reuse);
+        host.runner_mut().set_row_reuse_on_update(self.row_reuse);
         host.runner_mut()
             .hold_waits(exact_runner::WaitKinds::from_bits(self.wait_kinds));
         host.runner_mut()
@@ -494,13 +537,6 @@ impl<D: DataSource> Bridge<D> {
         self.output.len() as u32
     }
 
-    /// The views prepared off screen and not yet revealed (`exact_unshown`).
-    pub fn unshown(&mut self, views: &[u32]) {
-        if let Some(h) = self.host.as_mut() {
-            h.set_unshown(views);
-        }
-    }
-
     /// A select's options (`exact_select_options`), as JSON in the output
     /// buffer: `[{"value","label","disabled"}]` in order, and which one it
     /// shows (`chosen`, an index or null). Not a batch: nothing changes.
@@ -618,48 +654,68 @@ impl<D: DataSource> Bridge<D> {
     /// Whether the stack whose root route is `view` splits (`exact_stack_split`;
     /// `Runner::stack_split`, LLP 1115.002 D4), as JSON in the output buffer:
     /// `{"asked":bool,"placeholder":view|null,"list":view|null,"grid":bool,"width":number|null,
-    /// "rows":[[route,row]...],"locations":[[route,url]...],"current":view|null}`, the root route's
+    /// "rows":[[route,row]...],"locations":[[route,url]...],"current":view|null,
+    /// "triple":bool,"middle":bool,"middleSplit":{"route":view,...}|null}`, the root route's
     /// own placeholder box (`StackSplit::placeholder`), the list whose
     /// row pushes, whether that list is written as a grid of columns
     /// (`StackSplit::grid`), the list column's width where `navigationSplit` names one,
     /// each route above the root that is a row's detail with that row, each
-    /// route above the root with its location, and the current row, after whether
-    /// the root route asks for the split (LLP 1127 D1). `null` where
+    /// route above the root with its location, the current row, whether the stack
+    /// qualifies for three columns (`Runner::stack_split_triple`), whether `view`
+    /// itself is a middle column (`Runner::stack_split_middle`), and the mounted
+    /// middle route's split rule when present (LLP 1127 D1). `null` where
     /// `Runner::stack_split` answers `None`; each host admits a split from the
     /// answer by its own rule (LLP 1127 D22). Not a batch: nothing changes.
     pub fn stack_split(&mut self, view: u32, retained: u32, results: u32) -> u32 {
-        let json = self
-            .host
-            .as_ref()
-            .and_then(|h| {
-                h.runner()
-                    .stack_split_excluding(view, (retained != 0).then_some(retained), (results != 0).then_some(results))
-            })
-            .map(|split| {
-                let rows: Vec<String> = split
-                    .rows
-                    .iter()
-                    .map(|(route, row)| format!("[{route},{row}]"))
-                    .collect();
-                let locations: Vec<String> = split
-                    .locations
-                    .iter()
-                    .map(|(route, url)| {
-                        format!("[{route},{}]", serde_json::Value::from(url.as_str()))
-                    })
-                    .collect();
-                format!(
-                    "{{\"asked\":{},\"placeholder\":{},\"list\":{},\"grid\":{},\"width\":{},\"rows\":[{}],\"locations\":[{}],\"current\":{}}}",
-                    split.asked,
-                    split.placeholder.map_or("null".into(), |v| v.to_string()),
-                    split.list.map_or("null".into(), |v| v.to_string()),
-                    split.grid,
-                    split.width.map_or("null".into(), |w| w.to_string()),
-                    rows.join(","),
-                    locations.join(","),
-                    split.current.map_or("null".into(), |v| v.to_string())
-                )
-            });
+        fn format_split(split: &exact_runner::StackSplit, extra: &str) -> String {
+            let rows: Vec<String> = split
+                .rows
+                .iter()
+                .map(|(route, row)| format!("[{route},{row}]"))
+                .collect();
+            let locations: Vec<String> = split
+                .locations
+                .iter()
+                .map(|(route, url)| format!("[{route},{}]", serde_json::Value::from(url.as_str())))
+                .collect();
+            format!(
+                "{{\"asked\":{},\"placeholder\":{},\"list\":{},\"grid\":{},\"width\":{},\"rows\":[{}],\"locations\":[{}],\"current\":{}{}}}",
+                split.asked,
+                split.placeholder.map_or("null".into(), |v| v.to_string()),
+                split.list.map_or("null".into(), |v| v.to_string()),
+                split.grid,
+                split.width.map_or("null".into(), |w| w.to_string()),
+                rows.join(","),
+                locations.join(","),
+                split.current.map_or("null".into(), |v| v.to_string()),
+                extra
+            )
+        }
+        let json = self.host.as_ref().and_then(|h| {
+            let runner = h.runner();
+            let split = runner.stack_split_excluding(
+                view,
+                (retained != 0).then_some(retained),
+                (results != 0).then_some(results),
+            )?;
+            let triple = runner.stack_split_triple(view);
+            let middle = runner.stack_split_middle(view);
+            let middle_json = triple
+                .then(|| {
+                    let route = split.locations.first().map(|(r, _)| *r)?;
+                    if !runner.stack_split_middle(route) {
+                        return None;
+                    }
+                    let mid = runner.stack_split_excluding(route, None, None)?;
+                    Some(format_split(&mid, &format!(",\"route\":{route}")))
+                })
+                .flatten()
+                .unwrap_or_else(|| "null".into());
+            Some(format_split(
+                &split,
+                &format!(",\"triple\":{triple},\"middle\":{middle},\"middleSplit\":{middle_json}"),
+            ))
+        });
         self.output = json.unwrap_or_else(|| "null".into()).into_bytes();
         self.output.len() as u32
     }
@@ -875,3 +931,185 @@ impl<D: DataSource> Bridge<D> {
 
 /// The host's answer to a package's call back: `reply(ctx, answer, len)`.
 pub type InvokeReply = extern "C" fn(*mut std::ffi::c_void, *const u8, u32);
+
+#[cfg(test)]
+mod stack_split_tests {
+    use super::super::{Bridge, Hooks};
+    use exact_runner::{DataError, DataSource, Value};
+
+    struct NoData;
+    impl DataSource for NoData {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+    }
+
+    const DOUBLE: &str = r#"routes nav
+  root "/"
+  item "/item/:id"
+component App
+  view
+    main navigationKey=`${top(nav).id}` width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "root"
+          column navigationKey=`${e.id}` navigationSplit="split" testId="root"
+            list
+              link href="/item/1"
+                text "One"
+        else if e.name == "item"
+          column navigationKey=`${e.id}`
+            text "Item"
+"#;
+
+    const TRIPLE: &str = r#"routes nav
+  dash "/"
+    work "/work/:area"
+      task "/work/:area/:id"
+    settings "/settings"
+component App
+  action openWork
+    nav = open(nav, "/work/a")
+  action openTask
+    nav = push(nav, "/work/a/1")
+  action openSettings
+    nav = open(nav, "/settings")
+  view
+    main navigationKey=`${top(nav).id}` width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "dash"
+          column navigationKey=`${e.id}` navigationSplit="260" testId="root"
+            list
+              button testId="go-work" press=openWork
+                text "Work"
+              button testId="go-settings" press=openSettings
+                text "Settings"
+        else if e.name == "work"
+          column navigationKey=`${e.id}` navigationSplit="300" testId="mid"
+            box navigationSplit="placeholder" testId="mid-ph"
+              text "Pick"
+            list testId="mid-list"
+              link href="/work/a/1" testId="row-1"
+                text "Task 1"
+              button testId="go-task" press=openTask
+                text "Go"
+        else if e.name == "task"
+          column navigationKey=`${e.id}` testId="detail"
+            text "Task"
+        else if e.name == "settings"
+          column navigationKey=`${e.id}` testId="settings"
+            text "Settings"
+"#;
+
+    fn boot(source: &str) -> Bridge<NoData> {
+        let plan = contract::compile(source).unwrap().encode();
+        let mut bridge = Bridge::<NoData>::new();
+        let len = bridge.boot(&plan, NoData, Hooks::none(), 1200.0, 800.0);
+        let batch: serde_json::Value =
+            serde_json::from_slice(bridge.output_bytes(len as usize)).unwrap();
+        assert!(batch["error"].is_null(), "{}", batch["error"]);
+        bridge
+    }
+
+    fn view_id(bridge: &Bridge<NoData>, test_id: &str) -> u32 {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
+    }
+
+    fn split_json(bridge: &mut Bridge<NoData>, root: u32) -> serde_json::Value {
+        let len = bridge.stack_split(root, 0, 0);
+        serde_json::from_slice(bridge.output_bytes(len as usize)).unwrap()
+    }
+
+    #[test]
+    fn stack_split_reports_double_and_triple_middle_metadata() {
+        let mut double = boot(DOUBLE);
+        let droot = view_id(&double, "root");
+        let d = split_json(&mut double, droot);
+        assert_eq!(d["triple"], false);
+        assert_eq!(d["middle"], false);
+        assert!(d["middleSplit"].is_null());
+
+        let mut triple = boot(TRIPLE);
+        let root = view_id(&triple, "root");
+        let at_root = split_json(&mut triple, root);
+        assert_eq!(at_root["triple"], true);
+        assert_eq!(at_root["middle"], false);
+        assert_eq!(at_root["width"], 260.0);
+        assert!(at_root["middleSplit"].is_null());
+
+        let go_work = view_id(&triple, "go-work");
+        triple.dispatch(go_work, 0, 0, 0.0);
+        let mid_id = view_id(&triple, "mid");
+        let mid_list = view_id(&triple, "mid-list");
+        let mid_ph = view_id(&triple, "mid-ph");
+        let at_mid = split_json(&mut triple, root);
+        assert_eq!(at_mid["triple"], true);
+        assert_eq!(at_mid["middleSplit"]["route"], mid_id);
+        assert_eq!(at_mid["middleSplit"]["list"], mid_list);
+        assert_eq!(at_mid["middleSplit"]["placeholder"], mid_ph);
+        assert_eq!(at_mid["middleSplit"]["width"], 300.0);
+
+        let go_task = view_id(&triple, "go-task");
+        triple.dispatch(go_task, 0, 0, 0.0);
+        let detail_id = view_id(&triple, "detail");
+        let row_1 = view_id(&triple, "row-1");
+        let at_detail = split_json(&mut triple, root);
+        assert_eq!(at_detail["middleSplit"]["route"], mid_id);
+        assert_eq!(
+            at_detail["middleSplit"]["rows"],
+            serde_json::json!([[detail_id, row_1]])
+        );
+
+        let go_settings = view_id(&triple, "go-settings");
+        triple.dispatch(go_settings, 0, 0, 0.0);
+        let at_settings = split_json(&mut triple, root);
+        assert_eq!(at_settings["triple"], true);
+        assert!(at_settings["middleSplit"].is_null());
+    }
+
+    #[test]
+    fn dispatch_back_navigate_pops_duplicate_url_visit() {
+        let src = r#"routes nav
+  home "/"
+    detail "/detail"
+component App
+  derive d = depth(nav)
+  derive topId = top(nav).id
+  action pushDetail
+    nav = push(nav, "/detail")
+  action replaceHome
+    nav = replace(nav, "/")
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main testId="nav" navigationKey=`${top(nav).id}` navigate=follow
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}`
+          text e.url
+      button press=pushDetail testId="push"
+        text "Push"
+      button press=replaceHome testId="replace"
+        text "Replace"
+"#;
+        let mut b = boot(src);
+        let nav = view_id(&b, "nav");
+        let push = view_id(&b, "push");
+        let replace = view_id(&b, "replace");
+        let derive_num =
+            |b: &Bridge<NoData>, name: &str| match b.host.as_ref().unwrap().runner().derive(name) {
+                Some(exact_runner::Value::Number(n)) => *n,
+                other => panic!("derive {name}: {other:?}"),
+            };
+        let root_id = derive_num(&b, "topId");
+        b.dispatch(push, 0, 0, 0.0);
+        b.dispatch(replace, 0, 0, 0.0);
+        assert_eq!(derive_num(&b, "d"), 2.0);
+        let top_id = derive_num(&b, "topId") as u64;
+        assert_ne!(top_id as f64, root_id);
+        let payload = top_id.to_string();
+        let len = b.input_write(payload.as_bytes());
+        b.dispatch(nav, 76, len, 10.0);
+        assert_eq!(derive_num(&b, "d"), 1.0);
+        assert_eq!(derive_num(&b, "topId"), root_id);
+    }
+}

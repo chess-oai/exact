@@ -78,14 +78,19 @@ fn is_literal_class_choice(e: &Expr, depth: usize) -> bool {
     matches!(e, Expr::Ternary(_, y, n, _) if depth > 0 && ok(y) && ok(n))
 }
 
+pub(crate) type ExtractedMedia<'a> = (std::borrow::Cow<'a, [Attr]>, Vec<MediaBlock>, usize);
+
 /// Separate `@media` attributes from base/`:state`/`::part` attributes, grouping contiguous
 /// runs of the same canonical query so `class=`'s media blocks precede the element's own
 /// in CSS cascade order. Returns `(non_media, blocks, updated_class_len)`.
-pub(crate) fn extract(
-    attrs: &[Attr],
+pub(crate) fn extract<'a>(
+    attrs: &'a [Attr],
     class_len: usize,
     class_spans: &BTreeSet<Span>,
-) -> Result<(Vec<Attr>, Vec<MediaBlock>, usize), LowerError> {
+) -> Result<ExtractedMedia<'a>, LowerError> {
+    if !attrs.iter().any(|a| media_of(&a.name).is_some()) {
+        return Ok((std::borrow::Cow::Borrowed(attrs), Vec::new(), class_len));
+    }
     let mut base = Vec::with_capacity(attrs.len());
     let mut blocks: Vec<MediaBlock> = Vec::new();
     let mut class_media = 0usize;
@@ -136,7 +141,11 @@ pub(crate) fn extract(
             });
         }
     }
-    Ok((base, blocks, class_len.saturating_sub(class_media)))
+    Ok((
+        std::borrow::Cow::Owned(base),
+        blocks,
+        class_len.saturating_sub(class_media),
+    ))
 }
 
 /// Representative viewport widths covering every equivalence class of

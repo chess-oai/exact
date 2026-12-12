@@ -1414,18 +1414,52 @@ final class ListRowsPerRowIOSTests: XCTestCase {
 
         p.listRowDependencies = nil
         XCTAssertTrue(p.onlyListRows(wireBatch([["op": "style", "id": 10, "style": ["opacity": 0.5]]])))
-        var deps = try XCTUnwrap(p.listRowDependencies)
-        XCTAssertFalse(deps.hasMenus, "menu-free page must not populate menuNodes on walkLimit overflow")
-        XCTAssertTrue(deps.allInvoked.isEmpty)
-        XCTAssertTrue(deps.menuNodes.isEmpty)
+        var menus = try XCTUnwrap(p.listRowDependencies).menus(in: p)
+        XCTAssertFalse(menus.hasMenus, "menu-free page must not populate menuNodes on walkLimit overflow")
+        XCTAssertTrue(menus.allInvoked.isEmpty)
+        XCTAssertTrue(menus.menuNodes.isEmpty)
 
         // Even when the deep carrier names an existing node, a menu-free page must not populate `menuNodes`.
         p.apply(wireBatch([["op": "props", "id": base + depth - 1, "set": ["accessibilityLabelledBy": "real-lbl"]]]))
         p.listRowDependencies = nil
         XCTAssertTrue(p.onlyListRows(wireBatch([["op": "style", "id": 10, "style": ["opacity": 0.6]]])))
-        deps = try XCTUnwrap(p.listRowDependencies)
-        XCTAssertFalse(deps.hasMenus)
-        XCTAssertTrue(deps.menuNodes.isEmpty)
+        menus = try XCTUnwrap(p.listRowDependencies).menus(in: p)
+        XCTAssertFalse(menus.hasMenus)
+        XCTAssertTrue(menus.menuNodes.isEmpty)
+    }
+
+    func testRowLocalCanvasAndSurfaceOpsStayOnRowsOnlyPath() {
+        let p = Presenter()
+        p.apply(wireBatch([
+            ["op": "collections", "items": [["view": 1, "revision": 1, "scrollSequence": 0, "count": 20, "totalExtent": 1000,
+                                              "rows": [["view": 10, "root": 10, "epoch": 1]]]]],
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 10, "kind": "view"],
+            ["op": "create", "id": 11, "kind": "canvas"],
+            ["op": "create", "id": 12, "kind": "view"],
+            ["op": "children", "id": 10, "ids": [11, 12]],
+            ["op": "children", "id": 1, "ids": [10]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 400.0],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 0.0, "w": 320.0, "h": 48.0],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 0.0, "w": 32.0, "h": 32.0],
+            ["op": "frame", "id": 12, "x": 40.0, "y": 0.0, "w": 120.0, "h": 32.0],
+        ]))
+        let rowOps: [[String: Any]] = [
+            ["op": "canvas2d", "id": 11, "width": 32, "height": 32, "commands": []],
+            ["op": "surface", "id": 12, "name": "card", "values": []],
+            ["op": "surfaceWork", "id": 12],
+            ["op": "table", "id": 12, "rows": 1, "cols": 1],
+            ["op": "fragments", "id": 12, "columns": []],
+        ]
+        for op in rowOps {
+            let classified = p.classifyListRows(wireBatch([op]))
+            XCTAssertTrue(classified.rowsOnly, "\(op["op"] ?? "") inside a list row should keep nav on rows-only")
+            XCTAssertTrue(classified.skipsMenus, "\(op["op"] ?? "") inside a list row should skip menu sync")
+        }
+        // Outside a list row, the same ops still fall back when not under a route's unread subtree.
+        let rootCanvas = p.classifyListRows(wireBatch([["op": "canvas2d", "id": 1, "width": 32, "height": 32, "commands": []]]))
+        XCTAssertFalse(rootCanvas.rowsOnly)
     }
 }
 #endif

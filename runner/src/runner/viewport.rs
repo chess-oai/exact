@@ -34,8 +34,9 @@ impl<D: DataSource> Runner<D> {
         self.set_view(None, Some(height), None, None, None)
     }
 
-    /// The size, keyboard overlap, fold, display and window full-screen state,
-    /// with the kernel's insets and segments as the host has just set them.
+    /// The size, keyboard overlap, fold, display mode (and the display's
+    /// scale, where the host reads it with the mode) and window full-screen
+    /// state, with the kernel's insets and segments as the host has just set them.
     /// Readers see a window's changed facts together in one commit (LLP 1039
     /// D7, D9; LLP 1078 D6). Anything invalid is journaled and refused,
     /// changing nothing.
@@ -44,7 +45,7 @@ impl<D: DataSource> Runner<D> {
         size: Option<(f64, f64)>,
         keyboard: Option<f64>,
         fold: Option<Fold>,
-        display: Option<(DisplayMode, f32)>,
+        display: Option<(DisplayMode, Option<f32>)>,
         fullscreen: Option<bool>,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
         let fold = fold.unwrap_or(self.viewport.fold);
@@ -57,8 +58,11 @@ impl<D: DataSource> Runner<D> {
             fold,
             ..self.viewport
         };
-        if let Some((mode, scale)) = display {
+        let scale = display.and_then(|(_, scale)| scale);
+        if let Some((mode, _)) = display {
             viewport.preferences.display_mode = mode;
+        }
+        if let Some(scale) = scale {
             viewport.device_pixel_ratio = Some(f64::from(scale));
         }
         if let Some(fullscreen) = fullscreen {
@@ -73,14 +77,14 @@ impl<D: DataSource> Runner<D> {
             return Err(error);
         }
         let previous_scale = self.kernel.reported_display_scale();
-        if let Some((_, scale)) = display {
+        if let Some(scale) = scale {
             self.kernel
                 .set_display_scale(scale)
                 .map_err(RunnerError::Kernel)?;
         }
         let shown = !self.page.hidden;
         let result = self.as_shown(shown, |r| r.replace_viewport(viewport, "viewport"));
-        if display.is_some() && result.is_err() {
+        if scale.is_some() && result.is_err() {
             self.kernel
                 .restore_display_scale_report(previous_scale)
                 .expect("the previous display scale was valid");
@@ -170,6 +174,9 @@ impl<D: DataSource> Runner<D> {
             if media_changed {
                 r.ids.media_changed = true;
             }
+            if pixel_lengths_changed {
+                r.ids.scale_changed = true;
+            }
             if changed && readers.is_empty() {
                 readers = r
                     .resource_rows()
@@ -186,6 +193,7 @@ impl<D: DataSource> Runner<D> {
         });
         if result.is_err() {
             self.ids.media_changed = false;
+            self.ids.scale_changed = false;
             previous.restore(&mut self.kernel);
             self.viewport_geometry = previous;
         } else if viewport_changed {

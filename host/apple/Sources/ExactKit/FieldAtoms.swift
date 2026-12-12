@@ -145,7 +145,9 @@ extension TextArea {
         let source = (current.storage.string as NSString).substring(with: range)
         selectedRange = range
         #endif
-        current.owner.pressAtom(kind: current.atom.kind, source: source, href: current.atom.href, range: range, held: held)
+        if current.atom.role != "none" {
+            current.owner.pressAtom(kind: current.atom.kind, source: source, href: current.atom.href, range: range, held: held)
+        }
         return true
     }
 
@@ -158,10 +160,12 @@ extension TextArea {
         let frames = atomFrames()
         let old = atomElements
         #if os(macOS)
+        hasAtoms = !frames.isEmpty
         var renamed: [AtomElement] = []
         var renamedTasks: [TaskElement] = [], toggledTasks: [TaskElement] = []
         #endif
-        atomElements = frames.map { range, atom, _ in
+        atomElements = frames.compactMap { range, atom, _ in
+            guard atom.role != "none" else { return nil }
             guard let kept = old.first(where: { $0.range == range && $0.atom.role == atom.role }) else {
                 return AtomElement(field: self, range: range, atom: atom)
             }
@@ -194,7 +198,7 @@ extension TextArea {
         window?.invalidateCursorRects(for: self)
         observeAtomLook(anyInteractive)
         trackAtomHover(!frames.isEmpty && atomsHover)
-        if anyInteractive { Self.atomFields.add(self) } else { Self.atomFields.remove(self) }
+        if !atomElements.isEmpty || !taskElements.isEmpty { Self.atomFields.add(self) } else { Self.atomFields.remove(self) }
         if changed { NSAccessibility.post(element: owner?.atomParent ?? self, notification: .layoutChanged) }
         for element in renamed { NSAccessibility.post(element: element, notification: .titleChanged) }
         for element in renamedTasks { NSAccessibility.post(element: element, notification: .titleChanged) }
@@ -458,8 +462,8 @@ final class AtomCatcher: NSView {
         field.earlyPressEnded()
     }
     override func isAccessibilityElement() -> Bool { false }
-    // The window's hit test lands here, on the pill (`TextArea.atomHit`): the atom's element, not the text view above.
-    override func accessibilityHitTest(_ point: NSPoint) -> Any? { field?.atomElement(atScreen: point) ?? super.accessibilityHitTest(point) }
+    // The window's hit test lands here, on the pill (`TextArea.atomHit`): the atom's element, or the field itself for a `role="none"` pill.
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? { field?.atomElement(atScreen: point) ?? field ?? super.accessibilityHitTest(point) }
 }
 
 /// An atom as assistive technology sees it: a button (or link, as
@@ -683,7 +687,7 @@ extension NodeView {
     /// a Markdown text being a run per piece), which lays out off the main
     /// thread.
     func readerAtomFrame(_ start: Int, _ end: Int) -> CGRect? {
-        guard props["markup"] == "markdown", let text else { return nil }
+        guard usesAtomMarkup, let text else { return nil }
         let spec = paragraphSpec()
         var at = 0, frame = CGRect.null
         var leading = false, collapsedAtom: NSRange?
@@ -723,10 +727,18 @@ extension NodeView {
         return frame.isNull ? nil : frame
     }
 
+    /// Whether `url` marks a passive (`role="none"`) reader atom: it keeps its
+    /// run metadata for `rangeFrame`, exposes no link target, and raises no `atompress`.
+    static func isPassiveReaderAtom(_ url: String) -> Bool {
+        guard let (detail, _) = readerAtom(url) else { return false }
+        return detail.count > 5 && (detail[5] as? String) == "none"
+    }
+
     /// A reader atom's press: the `href` its run carries (`readerAtomScheme`).
     func pressReaderAtom(_ url: String) -> Bool {
         guard url.hasPrefix(Self.readerAtomScheme) else { return false }
         guard let (detail, range) = Self.readerAtom(url) else { return true }
+        if detail.count > 5, (detail[5] as? String) == "none" { return true }
         #if os(macOS)
         let flags = NSApp.currentEvent?.modifierFlags ?? []
         let held = (flags.contains(.shift), flags.contains(.control), flags.contains(.option), flags.contains(.command))
@@ -738,8 +750,8 @@ extension NodeView {
         return true
     }
 
-    /// Each inline atom in a read-only `markup="markdown"` paragraph, deduplicated
-    /// by source range so an icon + label pair yields one accessible element.
+    /// Each interactive inline atom in a read-only `markup="markdown"` paragraph,
+    /// deduplicated by source range so an icon + label pair yields one accessible element.
     struct ReaderAtomRun {
         let url: String
         let range: NSRange
@@ -749,7 +761,7 @@ extension NodeView {
     }
 
     func readerAtomRuns() -> [ReaderAtomRun] {
-        guard props["markup"] == "markdown", props["atoms"] != nil, isParagraph else { return [] }
+        guard usesAtomMarkup, props["atoms"] != nil, isParagraph else { return [] }
         var out: [ReaderAtomRun] = []
         var seen: [NSRange] = []
         for run in paragraphSpec().runs {
@@ -758,6 +770,7 @@ extension NodeView {
                   !seen.contains(range) else { continue }
             seen.append(range)
             let role = detail.count > 5 ? (detail[5] as? String ?? "button") : "button"
+            guard role != "none" else { continue }
             let title = detail.count > 6 ? (detail[6] as? String ?? "") : ""
             let aria = detail.count > 7 ? (detail[7] as? String ?? "") : ""
             let shown = detail.count > 8 ? (detail[8] as? String ?? "") : ""
@@ -767,10 +780,7 @@ extension NodeView {
         return out
     }
 
-    var hasReaderAtoms: Bool {
-        guard props["markup"] == "markdown", props["atoms"] != nil, isParagraph else { return false }
-        return paragraphSpec().runs.contains { $0.href.hasPrefix(Self.readerAtomScheme) }
-    }
+    var hasReaderAtoms: Bool { !readerAtomRuns().isEmpty }
 
     #if os(macOS)
     func readerAtomElements() -> [NSAccessibilityElement] {
@@ -812,7 +822,8 @@ private final class ReaderAtomAccessibility: NSAccessibilityElement, InspectionO
     override func accessibilityPerformPress() -> Bool {
         guard let owner, !owner.disabled, !owner.inert, owner.handlers.contains("atompress") else { return false }
         let url = atom.url
-        DispatchQueue.main.async { [weak owner] in _ = owner?.pressReaderAtom(url) }
+        let incarnation = owner.incarnation // a list may renew it for another item before then
+        DispatchQueue.main.async { [weak owner] in if owner?.incarnation == incarnation { _ = owner?.pressReaderAtom(url) } }
         return true
     }
 }

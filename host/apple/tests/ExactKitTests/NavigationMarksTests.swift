@@ -107,6 +107,49 @@ final class NavigationMarksTests: XCTestCase {
         XCTAssertFalse(NavigationMarks.shared.recent.contains { $0.hasPrefix("tti /destroyed ") }, "a destroyed session's runtime has no outstanding work to read")
     }
 
+    /// Cold back swipe TTI on iOS with a real CADisplayLink (#1375): quiet
+    /// back swipe reports `shown - start` (`cold_ttr`), while work ending after
+    /// `shown` reports the ledger's time.
+    func testColdBackSwipeTTIRespectsShownBaselineWithDisplayLink() throws {
+        let session = ExactApp.shared.makeSession(label: "ios-cold-back-swipe-tti")
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(plan: try fixturePlan("STILL_PAGE"), size: CGSize(width: 400, height: 800)).error)
+        settleViewlessSession(session)
+        let marks = NavigationMarks.shared
+        session.applyNow(wireBatch([["op": "router", "top": 1, "pattern": "/"]]))
+
+        func swipeAndRead(_ route: String, top: Int, workAfterShown: Bool) throws -> (ttr: Double, tti: Double) {
+            let since = CACurrentMediaTime()
+            marks.platformBeganShowing()
+            waitFor("CADisplayLink platformTick") { marks.platformShowing != nil }
+            let shown = try XCTUnwrap(marks.platformShowing)
+            waitFor("past shown") { CACurrentMediaTime() > shown + 0.03 }
+            if workAfterShown {
+                session.workEnded()
+                let afterWork = CACurrentMediaTime()
+                waitFor("past workEnded") { CACurrentMediaTime() > afterWork + 0.01 }
+            }
+            session.applyNow(wireBatch([["op": "router", "top": top, "pattern": route]]))
+            let find: (String) -> Double? = { name in
+                ExactJournal.shared.events.last {
+                    $0.at >= since && $0.kind == "navigation"
+                        && $0.fields["route"] as? String == route
+                        && $0.fields["name"] as? String == name
+                }?.fields["value"] as? Double
+            }
+            waitFor("TTI for \(route)") { find("tti") != nil }
+            return (try XCTUnwrap(find("cold_ttr")), try XCTUnwrap(find("tti")))
+        }
+
+        let quiet = try swipeAndRead("/ios-back-quiet", top: 2, workAfterShown: false)
+        XCTAssertEqual(quiet.tti, quiet.ttr, accuracy: 1e-9,
+                       "quiet cold back swipe must time TTI at `shown`, leaving out the reporting apply")
+
+        let busy = try swipeAndRead("/ios-back-busy", top: 3, workAfterShown: true)
+        XCTAssertGreaterThan(busy.tti, busy.ttr + 0.015,
+                             "work ending between `shown` and the reporting apply must not backdate TTI to `shown`")
+    }
+
     /// A booted session's cold navigation to `route`, shown, with TTI held by
     /// what `hold` left outstanding.
     private func heldNavigation(_ route: String, _ hold: (ExactSession) -> Void) throws -> ExactSession {

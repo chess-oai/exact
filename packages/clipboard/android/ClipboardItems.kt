@@ -35,9 +35,15 @@ private val extraTextOpens = providerPool(3)
 private val imageOpens = providerPool()
 private val imageReader = AtomicReference<Contents?>()
 
-internal class ItemRead(context: ExtensionContext, private val view: View, clip: ClipData, private val reply: (JSONObject) -> Unit) {
+internal class ItemRead(
+    context: ExtensionContext,
+    private val view: View,
+    clip: ClipData,
+    want: ReadSelection,
+    private val reply: (JSONObject) -> Unit,
+) {
     private val deadline = SystemClock.uptimeMillis() + PROVIDER_TIMEOUT_MS
-    private val contents = Contents(context.application, context.temporary, clip, deadline, WeakReference(this))
+    private val contents = Contents(context.application, context.temporary, clip, want, deadline, WeakReference(this))
     private val timeout = Runnable { settle() }
     private var unwatch: (() -> Unit)? = null
     private var done = false
@@ -63,18 +69,18 @@ internal class ItemRead(context: ExtensionContext, private val view: View, clip:
 }
 
 private class Contents(
-    private val app: Context, private val directory: File, clip: ClipData, private val deadline: Long,
+    private val app: Context, private val directory: File, clip: ClipData, private val want: ReadSelection, private val deadline: Long,
     private val read: WeakReference<ItemRead>,
 ) {
     private val types = (0 until clip.description.mimeTypeCount).map { clip.description.getMimeType(it) }
-    private val imageTypes = types.filter { it.startsWith("image/") && it != "image/*" }
+    private val imageTypes = if (want.image) types.filter { it.startsWith("image/") && it != "image/*" } else emptyList()
     private val imagesOnly = types.all { it.startsWith("image/") }
     private val textAdvertised = offersText(clip.description)
-    private val advertised = offersImage(clip.description)
+    private val advertised = want.image && offersImage(clip.description)
     private val rows = List(clip.itemCount) { i ->
         val item = clip.getItemAt(i)
         // addItem(Item) leaves the initial description alone. In a mixed clip each item supplies its own text.
-        val inline = item.text?.takeIf { clip.itemCount > 1 || textAdvertised || item.uri != null }?.toString()
+        val inline = if (want.text) item.text?.takeIf { clip.itemCount > 1 || textAdvertised || item.uri != null }?.toString() else null
         Row(item.uri?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT }, inline)
     }
     private class Row(val uri: Uri?, var text: String?) {
@@ -180,17 +186,18 @@ private class Contents(
     @Synchronized fun start(): Boolean {
         for (row in rows) row.text?.let(::countText)
         if (limit != null) return false
+        if (!want.text && !want.image) return false
         val uris = rows.filter { it.uri != null }
         if (uris.isEmpty()) return false
         val sole = uris.singleOrNull()?.uri
         // A grant makes its provider visible in this profile. A stale image URI with no installed
         // provider has no representation. A user-qualified URI may belong to another profile.
-        if (!textAdvertised && sole != null && sole.authority?.contains('@') == false &&
+        if (!(want.text && textAdvertised) && sole != null && sole.authority?.contains('@') == false &&
             app.packageManager.resolveContentProvider(sole.authority!!, 0) == null) return false
         if (advertised && !claimImages()) return false
         for ((i, row) in rows.withIndex()) {
             val uri = row.uri ?: continue
-            if (row.text == null) texts.submit { signal ->
+            if (want.text && row.text == null) texts.submit { signal ->
                 val bytes = synchronized(this) { textLeft }
                 uriText(app, uri, bytes, i == 0 && textAdvertised, signal, deadline)?.let { value ->
                     synchronized(this) {
@@ -201,10 +208,12 @@ private class Contents(
                     }
                 }
             }
-            // Each typed open asks the provider for that format. Only a sole URI may use the raw fallback.
-            if (sole != null || imagesOnly) for (type in imageTypes) offer(row, uri, type)
-            imageFormats(app, uri, advertised && sole != null,
-                deadline, native::submit, streams::submit) { type -> offer(row, uri, type) }
+            if (want.image) {
+                // Each typed open asks the provider for that format. Only a sole URI may use the raw fallback.
+                if (sole != null || imagesOnly) for (type in imageTypes) offer(row, uri, type)
+                imageFormats(app, uri, advertised && sole != null,
+                    deadline, native::submit, streams::submit) { type -> offer(row, uri, type) }
+            }
         }
         return work.any { it.workers != 0 }
     }

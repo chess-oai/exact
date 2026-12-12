@@ -87,7 +87,7 @@ final class InvocationTests: XCTestCase {
     func testACommandforNamingARunSuppressesTheFallback() {
         let a = node(10, "view", ["id": "a", "popover": "auto"])
         let source = node(1, "button", ["commandfor": "run", "command": "show-popover", "popovertarget": "a"])
-        XCTAssertNil(Invocation(of: source) { name in name == "run" ? .element : name == "a" ? .view(a) : nil })
+        XCTAssertNil(Invocation(of: source) { name in name == "run" ? .run(99) : name == "a" ? .view(a) : nil })
     }
 
     /// A row closes a dialog in the mode it shows in: `close` a modal one,
@@ -122,5 +122,55 @@ final class InvocationTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(p.views[2]).pressable, "it opens a popover")
         XCTAssertFalse(try XCTUnwrap(p.views[3]).pressable, "it names nothing")
         XCTAssertTrue(try XCTUnwrap(p.views[4]).pressable, "a command-only hide is an invoker too")
+    }
+
+    /// An `id` several views carry names the first in the authored tree's
+    /// order, as `document.getElementById` takes it, whatever their node ids
+    /// and wherever UIKit or AppKit holds them: a view deep in an earlier
+    /// subtree before a shallow one after it, again after a move, and with
+    /// none under a root, the lowest node id. A command naming it says so in
+    /// the journal.
+    func testAnIdSeveralViewsCarryNamesTheFirstInTreeOrder() {
+        let dialog = { (id: Int) -> [String: Any] in ["op": "create", "id": id, "kind": "view", "props": ["id": "edit", "semanticTag": "dialog"]] }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"], ["op": "create", "id": 2, "kind": "view"], ["op": "create", "id": 3, "kind": "view"],
+            dialog(4), dialog(5), dialog(9), ["op": "create", "id": 7, "kind": "view", "props": ["id": "only"]],
+            ["op": "children", "id": 1, "ids": [2, 7, 5]], ["op": "children", "id": 2, "ids": [3]], ["op": "children", "id": 3, "ids": [9]],
+            ["op": "roots", "ids": [1]],
+        ]))
+        XCTAssertEqual(p.element(named: "edit")?.id, 9, "under 2, before 5; 4 is under no root")
+        XCTAssertEqual(p.element(named: "only")?.id, 7)
+        XCTAssertNil(p.element(named: "none"))
+        XCTAssertEqual(p.duplicateNote("showModal", "edit"), "showModal \"edit\": 2 elements have that id; it names the first in tree order",
+                       "the views under a root")
+        XCTAssertNil(p.duplicateNote("showModal", "only"))
+        p.apply(wireBatch([["op": "children", "id": 1, "ids": [5, 2, 7]]]))
+        XCTAssertEqual(p.element(named: "edit")?.id, 5, "moved before 2")
+        p.apply(wireBatch([["op": "children", "id": 1, "ids": [2, 7]], ["op": "children", "id": 2, "ids": []], ["op": "destroy", "id": 5]]))
+        XCTAssertEqual(p.element(named: "edit")?.id, 4, "none under a root: the lowest node id")
+    }
+
+    /// An image in a paragraph's text (LLP 1011.002) is one element, though
+    /// its paragraph holds a run of it too: an `id` only it carries names its
+    /// view, once. Among a paragraph's runs the first in their order is
+    /// named, so a run of text before an image names an element no command
+    /// acts on, as a `span` before an `img` does on the web.
+    func testAnImageInTheTextIsOneElementInItsPlaceAmongTheRuns() {
+        let run = { (id: Int, name: String, image: Bool) -> [String: Any] in
+            ["id": id, "parent": 20, "paint": true, "props": image ? ["id": name, "text": "\u{fffc}", "inlineBox": "12 12 0 0"] : ["id": name, "text": "run"]]
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"], ["op": "create", "id": 20, "kind": "text"],
+            ["op": "create", "id": 21, "kind": "image", "props": ["id": "picture"]], ["op": "create", "id": 23, "kind": "image", "props": ["id": "late"]],
+            ["op": "children", "id": 20, "ids": [21, 23]], ["op": "children", "id": 1, "ids": [20]], ["op": "roots", "ids": [1]],
+            ["op": "paragraph", "id": 20, "runs": [run(21, "picture", true), run(22, "late", false), run(23, "late", true)]],
+        ]))
+        XCTAssertEqual(p.element(named: "picture")?.id, 21, "its view")
+        XCTAssertNil(p.duplicateNote("showPopover source", "picture"), "one element")
+        XCTAssertNotNil(p.named("late"))
+        XCTAssertNil(p.element(named: "late"), "the run of text before the image")
+        XCTAssertEqual(p.duplicateNote("showModal", "late"), "showModal \"late\": 2 elements have that id; it names the first in tree order")
+        p.apply(wireBatch([["op": "paragraph", "id": 20, "runs": [run(21, "picture", true), run(23, "late", true), run(22, "late", false)]]]))
+        XCTAssertEqual(p.element(named: "late")?.id, 23, "the image before the run of text")
     }
 }

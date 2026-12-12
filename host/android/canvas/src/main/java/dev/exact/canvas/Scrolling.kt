@@ -76,8 +76,9 @@ internal class Scrolling(private val view: ExactView) {
         var portReplied = false
         /** The reader has moved it: its rows are placed here, not by exact2's moves. */
         var own = false
-        /** The box it shows in. */
+        /** The box it shows in, and its transformed local port when turned, scaled or sheared. */
         val port = RectF()
+        var portTransform: PortTransform? = null
         /** What the view draws for its rows once an edge has stretched: see [record]. */
         var holder: RenderNode? = null
         /** Its edges' effects: top, bottom, left, right. */
@@ -158,6 +159,10 @@ internal class Scrolling(private val view: ExactView) {
         }
     val timerActive: Boolean get() = mode != IDLE || zooming.active
     val dragging: Boolean get() = mode == DRAGGING
+    /** A touch just caught a fling, and nothing exact2 could answer for it changes how its drag moves or is let go:
+     * no scroller of it zooms, snaps, or sits in a sheet. */
+    val drags: Boolean get() = mode == DRAGGING && !policy.hasNestedSheet && chain.none { it.zoom } &&
+        active.none { it.snapPort[0] > 0f || it.snapPort[1] > 0f }
     private var chain: List<Link> = emptyList()
     private var policy = TouchPolicy.NONE
     /** A second finger may pair with the first on a transform (`transformDragFor`), [TouchPolicy.PINCHES]. exact2
@@ -371,7 +376,11 @@ internal class Scrolling(private val view: ExactView) {
                 val lifted = e.actionMasked == MotionEvent.ACTION_UP
                 if (lifted) tracker?.addMovement(e)
                 val was = mode
-                if (lifted && was == WATCHING) engineCrossing = crossing?.takeIf { it.dx.isFinite() && it.dy.isFinite() }
+                if (lifted && was == WATCHING) engineCrossing = crossing?.takeIf { it.dx.isFinite() && it.dy.isFinite() }?.let {
+                    val idx = e.findPointerIndex(pointer)
+                    if (disallowIntercept || view.fieldKeeps()) it else policy.decideLift(it, openAxes, slop.toFloat(),
+                        chain.any { l -> l.x }, chain.any { l -> l.y }, sheet != null) { s, a -> if (idx >= 0) crossingOf(e, idx, s, a) else null }
+                }
                 if (was == THEIRS && lifted) tracker?.let {
                     it.computeCurrentVelocity(1000, maxFling.toFloat())
                     liftSerial = serial
@@ -711,7 +720,7 @@ internal class Scrolling(private val view: ExactView) {
 
     private fun awaitScrolled() { if (catchingUp) owesPaint = true else view.awaitScrolled() }
 
-    private fun crossingOf(e: MotionEvent, i: Int, start: Int = 0): Crossing? {
+    private fun crossingOf(e: MotionEvent, i: Int, start: Int = 0, axes: Int = openAxes): Crossing? {
         var from = start
         // A pointer handoff can name only one finite origin. Keep that axis's accumulated travel.
         while (from <= e.historySize && (!downX.isFinite() || !downY.isFinite())) {
@@ -721,7 +730,7 @@ internal class Scrolling(private val view: ExactView) {
             from++
         }
         return Crossing.of(downX, downY, slop.toFloat(), e.historySize + 1,
-            { e.sampleX(i, it) }, { e.sampleY(i, it) }, openAxes, from)
+            { e.sampleX(i, it) }, { e.sampleY(i, it) }, axes, from)
     }
 
     private fun decide(e: MotionEvent, i: Int, first: Crossing, keptByChild: ((Crossing) -> Boolean)?,
@@ -906,9 +915,9 @@ internal class Scrolling(private val view: ExactView) {
             for (j in 0 until k) {
                 val inner = chain[j]
                 if (inner !in active) continue
-                inner.port.offset(-dx, -dy)
-                inner.bar?.let { b -> b.place(view, inner) }
-                inner.barH?.let { b -> b.place(view, inner) }
+                inner.port.offset(-dx, -dy); inner.portTransform?.offset(-dx, -dy)
+                inner.bar?.let { b -> if (b.place(view, inner)) b.invalidate() }
+                inner.barH?.let { b -> if (b.place(view, inner)) b.invalidate() }
             }
             if (live) indicate(s)
             rest -= step
@@ -987,6 +996,9 @@ internal class Scrolling(private val view: ExactView) {
 
     /** Whether [Scrolling] currently tracks scroller [id]. */
     internal fun tracks(id: Int): Boolean = scrollers.containsKey(id)
+    internal fun scroller(id: Int): Scroller? = scrollers[id]
+    internal val currentMode: Int get() = mode
+    internal fun currentPointsOf(s: Scroller, sideways: Boolean): Float = currentPoints(s, sideways)
 
     /** exact2 says a driver moves scroller [id] and no longer tells the reader of it (`CanvasHost::driven` calls
      * `reader_forgets`), though no statement may have said so yet: what the reader kept of it goes, so [pointsOf] does
@@ -1136,7 +1148,9 @@ internal class Scrolling(private val view: ExactView) {
         while (i + STATEMENT_WORDS <= w.size) {
             val claimed = w[i + 1] and CLAIMED_FLAG != 0
             val hasPort = !claimed && w[i + 1] and PORT_FLAG != 0
-            val extra = if (claimed) CLAIM_WORDS else if (hasPort) PORT_WORDS else 0
+            val hasTransform = w[i + 1] and TRANSFORM_FLAG != 0
+            val portExtra = if (claimed) CLAIM_WORDS else if (hasPort) PORT_WORDS else 0
+            val extra = portExtra + if (hasTransform) TRANSFORM_WORDS else 0
             if (i + STATEMENT_WORDS + extra > w.size) break
             val s = scrollers.getOrPut(w[i]) { Scroller(w[i]) }
             stated.add(s.id)
@@ -1173,8 +1187,11 @@ internal class Scrolling(private val view: ExactView) {
             if (!reset && sent.isNotEmpty()) syncSent(s, px)
             if (scale > 0f) view.layers.statedScroller(s.id, s.pointsX, s.pointsY, s.drawnX, s.drawnY, scale, s.claimX, s.claimY)
             view.pendingScrolls.stated(s.id, s.pointsX, s.pointsY, s.minPointsX, s.maxPointsX, s.minPointsY, s.maxPointsY, s.claimX, s.claimY)
-            // A claim or port update refits active indicators when their geometry, range, or offset changed
-            if (claimed || hasPort) reframe(s)
+            val transformChanged = if (publication >= s.portPublication || s.portTransform == null) {
+                updatePortTransform(s, w, i + STATEMENT_WORDS + portExtra, hasTransform)
+            } else false
+            // A claim, port or transform update refits active indicators when their geometry, range, or offset changed
+            if (claimed || hasPort || transformChanged) reframe(s)
             // A refresh this reader's pull began ends when the app's `refreshing` that followed it does.
             s.pull?.takeIf { it.spinning && !it.leaving }?.let { if (s.refreshing) s.seen = true else if (s.seen) unpull(s) }
             i += STATEMENT_WORDS + extra
@@ -1418,40 +1435,10 @@ internal class Scrolling(private val view: ExactView) {
     }
 
     /** [s] moved: its indicator shows where it is. */
-    private fun indicate(s: Scroller) {
-        if (s.barless) return
-        val parent = view.parent as? ViewGroup ?: return
-        val w = s.port.width().roundToInt(); val h = s.port.height().roundToInt()
-        if (w <= 0 || h <= 0) return
-        val hasX = s.flags and 1 != 0
-        val hasY = s.flags and 2 != 0
-        if (!hasX && !hasY) { s.clearBar(); return }
-        val primaryVertical = hasY
-        val b = s.bar ?: ScrollIndicator(view.context).also { s.bar = it; attach(s, parent, it) }
-        configure(b, s, w, h, primaryVertical)
-        if (hasX && hasY) {
-            val bh = s.barH ?: ScrollIndicator(view.context).also { s.barH = it; attach(s, parent, it) }
-            configure(bh, s, w, h, vertical = false)
-        } else {
-            s.barH?.let { s.overlay?.remove(it); s.barH = null }
-        }
-    }
+    private fun indicate(s: Scroller) = showIndicators(view, s) { rescale(s, view.deviceScale) }
 
     /** [s]'s port moved with no move of its own: the indicators it shows take the port, their fade as it was. */
-    private fun reframe(s: Scroller) {
-        val w = s.port.width().roundToInt(); val h = s.port.height().roundToInt()
-        // A port clipped to nothing shows no indicator
-        if (w <= 0 || h <= 0) return s.clearBar()
-        // Redraw only when the indicator's geometry, range, or offset changed
-        s.bar?.let { rescale(s, view.deviceScale); if (it.fit(view, s, w, h, it.vertical)) it.invalidate() }
-        s.barH?.let { rescale(s, view.deviceScale); if (it.fit(view, s, w, h, it.vertical)) it.invalidate() }
-    }
-
-    private fun configure(b: ScrollIndicator, s: Scroller, w: Int, h: Int, vertical: Boolean) {
-        rescale(s, view.deviceScale)
-        b.fit(view, s, w, h, vertical)
-        b.wake()
-    }
+    private fun reframe(s: Scroller) = reframeIndicators(view, s) { rescale(s, view.deviceScale) }
 
     private fun f(bits: Int) = java.lang.Float.intBitsToFloat(bits)
 
@@ -1460,8 +1447,10 @@ internal class Scrolling(private val view: ExactView) {
         /** A statement's scroller whose claim's record of [CLAIM_WORDS] follows: claimed, or its claim just released (`presenter/scrollers.rs`). */
         const val CLAIMED_FLAG = 1024
         const val PORT_FLAG = 2048
+        const val TRANSFORM_FLAG = 4096
         private const val CLAIM_WORDS = 6
         private const val PORT_WORDS = 4
+        private const val TRANSFORM_WORDS = 12
         /** A touch's answer: the scroller zooms, and a double tap there zooms it (`presenter/scrollers.rs`). */
         const val ZOOM_FLAG = 256
         const val DOUBLE_TAP_FLAG = 512

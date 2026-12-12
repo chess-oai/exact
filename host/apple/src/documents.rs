@@ -254,6 +254,59 @@ mod tests {
     use exact_plan::{EventKind, Value};
     use exact_runner::Event;
 
+    #[test]
+    fn the_bridge_delivers_each_release_record_to_its_own_node() {
+        let plan = contract::compile(
+            r#"component App
+  state log = ""
+  action left(zone: string, e: DragEvent)
+    log = `${log}${zone}:${e.offsetX},${e.offsetY},${e.clientX},${e.clientY},${e.shiftKey},${e.types.join(",")},${e.dropEffect},${e.files.length},${e.items.length},${e.text},${e.url};`
+  action took(zone: string, e: DragEvent)
+    log = `${log}${zone}:${e.offsetX},${e.offsetY},${e.clientX},${e.clientY},${e.shiftKey},${e.types.join(",")},${e.dropEffect},${e.text};`
+  view
+    column dragleave=left("outer") drop=took("outer")
+      column dragleave=left("middle") drop=took("middle")
+        box dragleave=left("inner") drop=took("inner")
+"#,
+        )
+        .unwrap()
+        .encode();
+        let mut registry = Registry::<()>::default();
+        let rt = registry.create();
+        let entry = registry.get(rt).unwrap();
+        let mut entry = entry.borrow_mut();
+        let bridge = &mut entry.bridge;
+        bridge.boot(&plan, (), Hooks::none(), 400., 300.);
+        let kernel = bridge.host.as_ref().unwrap().runner().kernel();
+        let outer = kernel.roots()[0];
+        let middle = kernel.node(outer).unwrap().children()[0];
+        let inner = kernel.node(middle).unwrap().children()[0];
+        for (view, kind, payload) in [
+            (middle, 56, "10,20,30,40,Shift\n[\"text/plain\"]"),
+            (outer, 56, "13,24,30,40,Shift\n[\"text/plain\"]"),
+            (
+                inner,
+                38 | Event::ACT_KIND,
+                "6,15,30,40,Shift\n[[],\"Fuji\",\"\",[\"text/plain\"],[]]",
+            ),
+        ] {
+            let len = bridge.input_write(payload.as_bytes());
+            let out_len = bridge.dispatch(view, kind, len, 10.);
+            let batch = String::from_utf8_lossy(bridge.output_bytes(out_len as usize));
+            assert!(!batch.contains("\"error\":\""), "{batch}");
+            assert!(!batch.contains("\"refused\":true"), "{batch}");
+        }
+        let runner = bridge.host.as_ref().unwrap().runner();
+        assert_eq!(
+            runner.slot("log"),
+            Some(&Value::str(concat!(
+                "middle:10,20,30,40,true,text/plain,none,0,0,,;",
+                "outer:13,24,30,40,true,text/plain,none,0,0,,;",
+                "inner:6,15,30,40,true,text/plain,copy,Fuji;",
+            )))
+        );
+    }
+
     struct TempDir(PathBuf);
     impl Drop for TempDir {
         fn drop(&mut self) {

@@ -32,6 +32,12 @@ pub(crate) struct Construct {
     pub href: Option<String>,
 }
 
+pub(crate) struct AtomLink {
+    pub outer: B,
+    pub inner: B,
+    pub destination: B,
+}
+
 #[derive(Default)]
 pub(crate) struct Out {
     pub marks: Vec<Mark>,
@@ -265,15 +271,22 @@ struct Scanner<'a> {
     out: &'a mut Out,
 }
 
-/// Closing brackets and encountered code openers, skipping escapes and code spans.
-fn match_brackets(cs: &[(usize, char)]) -> Vec<usize> {
+/// Closing brackets, honoring escapes inside link labels.
+fn match_brackets(cs: &[(usize, char)], markdown: bool) -> Vec<usize> {
     let mut closes = vec![usize::MAX; cs.len()];
-    let mut stack: Vec<usize> = Vec::new();
+    let mut stack: Vec<(usize, bool)> = Vec::new();
     let mut i = 0;
     while i < cs.len() {
         match cs[i].1 {
-            '\\' => i += 1,
-            '`' => {
+            '\\' => {
+                i += 1;
+                // In literal text the backslash can precede a whole atom,
+                // but an escaped bracket still cannot nest inside a label.
+                if !markdown && cs.get(i).is_some_and(|&(_, c)| c == '[') {
+                    stack.push((i, true));
+                }
+            }
+            '`' if markdown => {
                 let len = (i..cs.len()).take_while(|&j| cs[j].1 == '`').count();
                 let close = if closes[i] != usize::MAX {
                     closes[i]
@@ -291,10 +304,13 @@ fn match_brackets(cs: &[(usize, char)]) -> Vec<usize> {
                     i += len - 1;
                 }
             }
-            '[' => stack.push(i),
+            '[' => stack.push((i, false)),
             ']' => {
-                if let Some(open) = stack.pop() {
+                while let Some((open, escaped)) = stack.pop() {
                     closes[open] = i;
+                    if !escaped {
+                        break;
+                    }
                 }
             }
             _ => {}
@@ -353,6 +369,52 @@ fn index_code(cs: &[(usize, char)], closes: &mut [usize]) {
 
 /// Scans one block's content ranges as a single run of inline text.
 pub(crate) fn scan(source: &str, content: &[B], out: &mut Out) {
+    // A bare URL needs a colon. All other constructs need a marker.
+    if !content.iter().any(|r| {
+        source[r.clone()]
+            .bytes()
+            .any(|b| matches!(b, b'\\' | b'`' | b'<' | b'[' | b'*' | b'_' | b'~' | b':'))
+    }) {
+        return;
+    }
+    let Some(mut scanner) = scanner(source, content, out, true) else {
+        return;
+    };
+    scanner.scan(0, scanner.cs.len(), 0);
+}
+
+/// Read bracketed atom forms without recognizing inline Markdown around them.
+pub(crate) fn scan_atom_links(source: &str, content: &B) -> Vec<AtomLink> {
+    let mut out = Out::default();
+    let Some(mut scanner) = scanner(source, std::slice::from_ref(content), &mut out, false) else {
+        return Vec::new();
+    };
+    let mut links = Vec::new();
+    let hi = scanner.cs.len();
+    for i in 0..hi {
+        if scanner.ch(i) != '[' {
+            continue;
+        }
+        let j = scanner.closes[i];
+        let Some((end, target)) = scanner.exact_link_dest(j, hi) else {
+            continue;
+        };
+        let image = i > 0 && scanner.ch(i - 1) == '!';
+        links.push(AtomLink {
+            outer: scanner.pos(i - usize::from(image))..scanner.pos(end + 1),
+            inner: scanner.pos(i + 1)..scanner.pos(j),
+            destination: target,
+        });
+    }
+    links
+}
+
+fn scanner<'a>(
+    source: &'a str,
+    content: &[B],
+    out: &'a mut Out,
+    markdown: bool,
+) -> Option<Scanner<'a>> {
     let mut cs = Vec::new();
     for (n, range) in content.iter().enumerate() {
         if n > 0 {
@@ -364,12 +426,9 @@ pub(crate) fn scan(source: &str, content: &[B], out: &mut Out) {
                 .map(|(i, c)| (range.start + i, c)),
         );
     }
-    let Some(end) = content.last().map(|r| r.end) else {
-        return;
-    };
-    let hi = cs.len();
-    let closes = match_brackets(&cs);
-    Scanner {
+    let end = content.last()?.end;
+    let closes = match_brackets(&cs, markdown);
+    Some(Scanner {
         source,
         cs,
         end,
@@ -377,8 +436,7 @@ pub(crate) fn scan(source: &str, content: &[B], out: &mut Out) {
         destinations: None,
         url: UrlEnd::default(),
         out,
-    }
-    .scan(0, hi, 0);
+    })
 }
 
 fn punctuation(c: char) -> bool {
@@ -479,15 +537,20 @@ pub(crate) fn decode_destination(target: &str) -> Cow<'_, str> {
         return Cow::Borrowed(target);
     }
     let mut decoded = String::with_capacity(target.len());
-    let mut chars = target.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek().is_some_and(|c| c.is_ascii_punctuation()) {
-            decoded.push(chars.next().unwrap());
-        } else {
-            decoded.push(c);
-        }
-    }
+    decoded.extend(destination_chars(target, true));
     Cow::Owned(decoded)
+}
+
+pub(crate) fn destination_chars(target: &str, escapes: bool) -> impl Iterator<Item = char> + '_ {
+    let mut chars = target.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = chars.next()?;
+        if escapes && c == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
+            chars.next()
+        } else {
+            Some(c)
+        }
+    })
 }
 
 /// Whether a construct's syntax may hide outside the reveal. A closer that

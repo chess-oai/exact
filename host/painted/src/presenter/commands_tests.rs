@@ -402,3 +402,448 @@ fn hosted_keyboard_request_deduplicates_on_editing_and_field_only() {
     tap(&mut p, "goD");
     assert_eq!(take_keyboard(&mut p), [(1, d, false)]);
 }
+
+#[test]
+fn set_bounds_and_aspect_ratio_dispatch_validate_and_update_headless_viewport() {
+    const BOUNDS_APP: &str = r#"component App
+  state zero = 0
+  action dock
+    setBounds(DOMRect(x=12, y=24, width=480, height=302), true)
+    setAspectRatio(16 / 9)
+  action unlock
+    setAspectRatio(0)
+  action badBounds
+    setBounds(DOMRect(x=0, y=0, width=zero, height=300), false)
+  action badRatio
+    setAspectRatio(-1 / (zero + 1))
+  view
+    column
+      button "Dock" press=dock testId="dock" height=30
+      button "Unlock" press=unlock testId="unlock" height=30
+      button "BadBounds" press=badBounds testId="bad-bounds" height=30
+      button "BadRatio" press=badRatio testId="bad-ratio" height=30
+"#;
+    crate::desktop::clear_displays();
+    let plan = crate::test_plan(BOUNDS_APP);
+
+    // Without a desktop window or headless displays, both commands refuse by name.
+    let (mut p, error) = Presenter::boot_with(
+        &plan,
+        (),
+        (400., 300.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    tap(&mut p, "dock");
+    let logs = crate::agent::handle(&mut p, r#"{"op":"logs"}"#);
+    assert!(
+        logs.contains("setBounds refused: supported on desktop windows only")
+            && logs.contains("setAspectRatio refused: supported on desktop windows only"),
+        "{logs}"
+    );
+
+    // Invalid runtime values log validation refusals before invoking host callbacks.
+    let seen_bounds = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen_ratio = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sb = seen_bounds.clone();
+    let sr = seen_ratio.clone();
+    p.set_window_bounds(move |rect, animate| {
+        sb.borrow_mut().push((rect, animate));
+        Ok(())
+    });
+    p.set_window_aspect_ratio(move |ratio| {
+        sr.borrow_mut().push(ratio);
+        Ok(())
+    });
+    tap(&mut p, "bad-bounds");
+    tap(&mut p, "bad-ratio");
+    assert!(seen_bounds.borrow().is_empty());
+    assert!(seen_ratio.borrow().is_empty());
+    let logs = crate::agent::handle(&mut p, r#"{"op":"logs"}"#);
+    assert!(
+        logs.contains("setBounds refused: expected a finite DOMRect with positive dimensions")
+            && logs.contains("setAspectRatio refused: expected a positive ratio or zero to unlock"),
+        "{logs}"
+    );
+
+    // Valid commands forward to installed window callbacks in order.
+    tap(&mut p, "dock");
+    tap(&mut p, "unlock");
+    assert_eq!(*seen_bounds.borrow(), [([12.0, 24.0, 480.0, 302.0], true)]);
+    assert_eq!(*seen_ratio.borrow(), [16.0 / 9.0, 0.0]);
+
+    // Headless display service applies setBounds to the headless viewport and tracks ratio.
+    crate::desktop::install_headless_displays();
+    let (mut hp, error) = Presenter::boot_with(
+        &plan,
+        (),
+        (400., 300.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    tap(&mut hp, "dock");
+    assert_eq!(hp.viewport(), (480.0, 302.0));
+    assert_eq!(
+        crate::desktop::displays().unwrap().window_bounds(),
+        Ok(crate::desktop::WindowBounds {
+            screen_x: 12.0,
+            screen_y: 24.0,
+            outer_width: 480.0,
+            outer_height: 302.0,
+        })
+    );
+    assert_eq!(hp.headless_aspect_ratio(), Some(16.0 / 9.0));
+    tap(&mut hp, "unlock");
+    assert_eq!(hp.headless_aspect_ratio(), None);
+    crate::desktop::clear_displays();
+}
+
+#[test]
+fn scroll_into_view_skips_page_alignment_for_viewport_fixed_targets() {
+    let app = r#"component App
+  action revealFixed
+    scrollIntoView("bar", block="start", behavior="instant")
+  action revealFixedChild
+    scrollIntoView("inner-item", block="start", behavior="instant")
+  action revealCbFixed
+    scrollIntoView("cb-fixed", block="start", behavior="instant")
+  view
+    column width=400
+      button "Fixed" press=revealFixed testId="go-fixed" height=30
+      button "Inner" press=revealFixedChild testId="go-inner" height=30
+      button "CB Fixed" press=revealCbFixed testId="go-cb" height=30
+      box id="bar" position="fixed" top=200 left=0 width=200 height=80 overflow-y="auto" testId="bar"
+        box height=150
+        box id="inner-item" height=40
+        box height=150
+      box height=700
+      box width=200 height=120 transform="translateX(0px)"
+        box id="cb-fixed" position="fixed" top=20 left=0 width=100 height=40
+      box height=800
+"#;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(app),
+        (),
+        (400., 500.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let _ = p.frame();
+    let bar = {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_test_id("bar")[0]).unwrap().id
+    };
+
+    // Viewport-fixed target leaves self.page unchanged.
+    tap(&mut p, "go-fixed");
+    assert_eq!(p.page, (0., 0.));
+
+    // Descendant inside a scrollable viewport-fixed box scrolls that box only, not self.page.
+    tap(&mut p, "go-inner");
+    assert_eq!(p.page, (0., 0.));
+    assert_eq!(p.scroll_of(bar).1, 150.);
+
+    // Fixed element inside a transformed containing block still moves with the document.
+    tap(&mut p, "go-cb");
+    assert!(
+        p.page.1 > 0.,
+        "fixed box with transformed containing block must align the page"
+    );
+}
+
+#[test]
+fn scroll_by_stages_against_committed_layout_when_content_grows_on_attached_display() {
+    let app = r#"component App
+  state tall = false
+  state wide = false
+  action growPageAndScroll
+    tall = true
+    wide = true
+    scrollBy(120, 220)
+    scrollBy(30, 80)
+  action growBoxAndScroll
+    tall = true
+    wide = true
+    scrollBy("port", 90, 260)
+    scrollBy("port", 10, 40)
+  view
+    column width=(wide ? 800 : 400)
+      button "Page" press=growPageAndScroll testId="grow-page" height=30
+      button "Box" press=growBoxAndScroll testId="grow-box" height=30
+      scroll id="port" testId="port" width=200 height=100 overflow-x="auto" overflow-y="auto"
+        box width=(wide ? 500 : 180) height=(tall ? 700 : 80)
+      box height=(tall ? 1400 : 200)
+"#;
+    // Document form: short page grows and calls scrollBy twice in the same commit.
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(app),
+        (),
+        (400., 500.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let first = p.display_frame().unwrap();
+    assert!(p.display_complete(&first));
+    assert_eq!(p.page, (0., 0.));
+    tap(&mut p, "grow-page");
+    assert_eq!(
+        p.page,
+        (0., 0.),
+        "displayed picture keeps its own page offset until ACK"
+    );
+    assert_eq!(p.model_page(), (150., 300.));
+    let next = p.display_frame().unwrap();
+    assert!(p.display_complete(&next));
+    assert_eq!(p.page, (150., 300.));
+    assert_eq!(p.boxes_page, (150., 300.));
+
+    // Element form: short scroller grows and calls scrollBy twice in the same commit.
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(app),
+        (),
+        (400., 500.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let port = {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_test_id("port")[0]).unwrap().id
+    };
+    let first = p.display_frame().unwrap();
+    assert!(p.display_complete(&first));
+    assert_eq!(p.scroll_of(port), (0., 0.));
+    tap(&mut p, "grow-box");
+    assert_eq!(
+        p.scroll_of(port),
+        (0., 0.),
+        "displayed picture keeps its own scroller offset until ACK"
+    );
+    assert_eq!(p.collection_paint_scroll().unwrap()[&port], (100., 300.));
+    let next = p.display_frame().unwrap();
+    assert!(p.display_complete(&next));
+    assert_eq!(p.scroll_of(port), (100., 300.));
+}
+
+#[test]
+fn scroll_into_view_defers_for_newly_mounted_target_until_display_presents() {
+    let app = r#"component App
+  state added = false
+  state tick = 0
+  action add
+    added = true
+  action bump
+    tick = tick + 1
+  action reveal
+    scrollIntoView("target", block="end", behavior="instant")
+  task reveal_after when added
+    after(1, reveal)
+  view
+    column
+      button "Add" press=add testId="add" height=30
+      button "Bump" press=bump testId="bump" height=30
+      text `${tick}`
+      scroll id="scroller" testId="scroller" width=300 height=200 overflow-y="auto"
+        for i in range(10) key=i
+          box height=60
+            text `Row ${i}`
+        if added
+          box id="target" testId="target" height=50
+            text "New item"
+"#;
+    let boot = || {
+        let (mut p, error) = Presenter::boot_with(
+            &crate::test_plan(app),
+            (),
+            (400., 600.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        let f0 = p.display_frame().unwrap();
+        assert!(p.display_complete(&f0));
+        let scroller = {
+            let k = p.host().kernel();
+            k.node_by_key(k.find_by_test_id("scroller")[0]).unwrap().id
+        };
+        assert_eq!(p.scroll_of(scroller), (0., 0.));
+        (p, scroller)
+    };
+
+    // Reveal fires after 1 ms before frame 1 is painted or acknowledged.
+    let (mut p, scroller) = boot();
+    tap(&mut p, "add");
+    let now = p.host.now();
+    assert!(p.advance(now + 1.).is_none());
+    p.run_commands(|| ());
+    let journal = crate::agent::handle_for_window(&mut p, r#"{"op":"logs"}"#);
+    assert!(!journal.contains("refused"), "{journal}");
+    assert_eq!(
+        p.scroll_of(scroller),
+        (0., 0.),
+        "displayed frame 0 keeps its offset until frame 1 is acknowledged"
+    );
+    let f1 = p.display_frame().unwrap();
+    assert_eq!(p.scroll_of(scroller), (0., 0.));
+    assert!(p.display_complete(&f1));
+    assert_eq!(p.scroll_of(scroller), (0., 450.));
+    assert!(
+        !p.dirty,
+        "frame 1 was already painted at the staged reveal offset"
+    );
+    let target = {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_test_id("target")[0]).unwrap().id
+    };
+    let port_rect = p.rect_of(scroller).unwrap();
+    let target_rect = p.rect_of(target).unwrap();
+    assert!(
+        ((target_rect.1 + target_rect.3) - (port_rect.1 + port_rect.3)).abs() < 0.5,
+        "target {target_rect:?} should align with scroller end {port_rect:?}"
+    );
+
+    // An intervening commit before ACK must not clamp away the staged reveal.
+    let (mut p, scroller) = boot();
+    tap(&mut p, "add");
+    let now = p.host.now();
+    assert!(p.advance(now + 1.).is_none());
+    p.run_commands(|| ());
+    let f1 = p.display_frame().unwrap();
+    tap(&mut p, "bump");
+    assert!(p.display_complete(&f1));
+    assert_eq!(p.scroll_of(scroller), (0., 450.));
+
+    // Frame 1 is already submitted before the 1 ms reveal fires; ACK resolves it.
+    let (mut p, scroller) = boot();
+    tap(&mut p, "add");
+    let f1 = p.display_frame().unwrap();
+    let now = p.host.now();
+    assert!(p.advance(now + 1.).is_none());
+    p.run_commands(|| ());
+    assert_eq!(p.scroll_of(scroller), (0., 0.));
+    assert!(p.display_complete(&f1));
+    assert_eq!(p.scroll_of(scroller), (0., 450.));
+    let f2 = p.display_frame().unwrap();
+    assert!(p.display_complete(&f2));
+    let target = {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_test_id("target")[0]).unwrap().id
+    };
+    let port_rect = p.rect_of(scroller).unwrap();
+    let target_rect = p.rect_of(target).unwrap();
+    assert!(
+        ((target_rect.1 + target_rect.3) - (port_rect.1 + port_rect.3)).abs() < 0.5,
+        "target {target_rect:?} should align with scroller end {port_rect:?}"
+    );
+}
+
+#[test]
+fn deferred_scroll_into_view_handles_removal_smooth_glide_and_multiple_scrollers() {
+    let app = r#"component App
+  state added = false
+  action add
+    added = true
+  action remove
+    added = false
+  action revealInstant
+    scrollIntoView("target", block="end", behavior="instant")
+  action revealSmooth
+    scrollIntoView("target", block="end", behavior="smooth")
+  action revealBoth
+    scrollIntoView("target", block="end", behavior="instant")
+    scrollIntoView("second", block="end", behavior="instant")
+  view
+    column
+      button "Add" press=add testId="add" height=30
+      button "Remove" press=remove testId="remove" height=30
+      button "Instant" press=revealInstant testId="instant" height=30
+      button "Smooth" press=revealSmooth testId="smooth" height=30
+      button "Both" press=revealBoth testId="both" height=30
+      scroll testId="port-a" width=200 height=120 overflow-y="auto"
+        for i in range(6) key=i
+          box height=50
+        if added
+          box id="target" testId="target" height=40
+      scroll testId="port-b" width=200 height=120 overflow-y="auto"
+        for i in range(6) key=i
+          box height=50
+        if added
+          box id="second" testId="second" height=40
+"#;
+    let boot = || {
+        let (mut p, error) = Presenter::boot_with(
+            &crate::test_plan(app),
+            (),
+            (400., 600.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        let f0 = p.display_frame().unwrap();
+        assert!(p.display_complete(&f0));
+        let port_a = {
+            let k = p.host().kernel();
+            k.node_by_key(k.find_by_test_id("port-a")[0]).unwrap().id
+        };
+        let port_b = {
+            let k = p.host().kernel();
+            k.node_by_key(k.find_by_test_id("port-b")[0]).unwrap().id
+        };
+        (p, port_a, port_b)
+    };
+
+    // Unmounting the queued target before frame 1 presents drops the reveal cleanly.
+    let (mut p, port_a, _) = boot();
+    tap(&mut p, "add");
+    tap(&mut p, "instant");
+    tap(&mut p, "remove");
+    let f1 = p.display_frame().unwrap();
+    assert!(p.display_complete(&f1));
+    assert_eq!(p.scroll_of(port_a), (0., 0.));
+    assert!(p.pending_scroll_reveals.is_empty());
+
+    // Smooth deferred reveal starts gliding once frame 1 acknowledges the new target.
+    let (mut p, port_a, _) = boot();
+    let wall = std::rc::Rc::new(std::cell::Cell::new(0.0));
+    let read = wall.clone();
+    p.set_live_clock(Some(std::rc::Rc::new(move || read.get())));
+    tap(&mut p, "add");
+    tap(&mut p, "smooth");
+    let f1 = p.display_frame().unwrap();
+    assert!(p.display_complete(&f1));
+    assert!(
+        p.gliding(port_a),
+        "smooth reveal should glide after frame 1 acknowledges"
+    );
+    wall.set(400.0);
+    p.tick(400.0);
+    assert!(!p.gliding(port_a));
+    assert_eq!(p.scroll_of(port_a), (0., 220.));
+
+    // Two independent scrollers with newly mounted targets both land on frame 1 ACK.
+    let (mut p, port_a, port_b) = boot();
+    tap(&mut p, "add");
+    tap(&mut p, "both");
+    let f1 = p.display_frame().unwrap();
+    assert!(p.display_complete(&f1));
+    assert_eq!(p.scroll_of(port_a), (0., 220.));
+    assert_eq!(p.scroll_of(port_b), (0., 220.));
+}

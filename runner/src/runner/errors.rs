@@ -64,6 +64,12 @@ pub enum RunnerError {
         /// Where the answer first differs from the declared shape.
         why: String,
     },
+    /// A held source asked a resource that must answer at once because nothing
+    /// can stand in for it while it is pending (LLP 1103 D5a).
+    HeldAtOnce {
+        source: String,
+        resource: String,
+    },
     /// A canvas draw failed its existing stamp or structural checks.
     CanvasDraw(String),
     UnknownView(ViewId),
@@ -171,6 +177,24 @@ impl RunnerError {
             Self::SlotType { slot: name.into() }
         }
     }
+
+    /// Whether this refusal is a `Trap::PathParameter` from `encodeRouteSegment`.
+    pub(super) fn is_path_parameter(&self) -> bool {
+        match self {
+            Self::Trap(Trap::PathParameter { .. }) => true,
+            Self::Instance(
+                crate::instance::InstanceError::Trap(Trap::PathParameter { .. })
+                | crate::instance::InstanceError::Evaluation {
+                    trap: Trap::PathParameter { .. },
+                    ..
+                },
+            ) => true,
+            Self::Evaluation { error, .. } | Self::HandlerArguments { error, .. } => {
+                error.is_path_parameter()
+            }
+            _ => false,
+        }
+    }
 }
 
 impl RunnerError {
@@ -243,6 +267,10 @@ impl std::fmt::Debug for RunnerError {
                 .field("resource", resource)
                 .field("why", why)
                 .finish(),
+            Self::HeldAtOnce { source, resource } => write!(
+                f,
+                "hold source {source}: {resource} must answer at once, since nothing can stand in for it while it is pending"
+            ),
             Self::CanvasDraw(why) => f.debug_tuple("CanvasDraw").field(why).finish(),
             Self::UnknownView(value) => f.debug_tuple("UnknownView").field(value).finish(),
             Self::InvalidEvent { event } => f
@@ -325,6 +353,11 @@ impl std::fmt::Debug for RunnerError {
 }
 
 impl RunnerError {
+    /// Whether this refusal is a held source's at-once ask that cannot stay pending.
+    pub(crate) fn is_held_at_once(&self) -> bool {
+        matches!(self, Self::HeldAtOnce { .. })
+    }
+
     pub(crate) fn state_initializer(name: &str) -> String {
         format!("state {:?} initializer", crate::agent::declared_name(name))
     }
@@ -333,7 +366,12 @@ impl RunnerError {
         match self {
             Self::Trap(trap @ Trap::Pending { .. }) => Self::Trap(trap),
             Self::Trap(trap) => {
-                let evaluation = format!("{}{}", label(), trap.bound());
+                let evaluation = format!(
+                    "{}{}{}",
+                    label(),
+                    trap.bound(),
+                    crate::vm::path_param::take_detail(&trap)
+                );
                 Self::Evaluation {
                     error: Box::new(Self::Trap(trap)),
                     evaluation,
@@ -341,6 +379,21 @@ impl RunnerError {
             }
             other => other,
         }
+    }
+
+    /// Whether refusing a commit with this error alerts the developer in
+    /// development builds (LLP 1142 D4): ordinary no-handler, stale-view and
+    /// repeat-poisoned lines stay in the journal alone, and `Data`/`Shape`
+    /// replies already emit their own failure alert on admission.
+    pub(crate) fn alerts_developer(&self) -> bool {
+        !matches!(
+            self,
+            Self::NoHandler { .. }
+                | Self::UnknownView(_)
+                | Self::Poisoned
+                | Self::Data { .. }
+                | Self::Shape { .. }
+        )
     }
 }
 

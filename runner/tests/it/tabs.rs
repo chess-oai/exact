@@ -486,6 +486,44 @@ fn a_tab_needs_navigation_for_a_stack_or_a_header() {
     );
 }
 
+/// A tab whose first route asks for a split, as `split` or as the list
+/// column's width, may split when its panel is first built (LLP 1127 D19).
+#[test]
+fn a_tab_may_split_where_its_route_asks_with_a_width() {
+    let source = "component App
+  state selected = \"a\"
+  action pick(name: string)
+    selected = name
+  view
+    main navigationKey=selected
+      row role=\"tablist\"
+        button \"A\" role=\"tab\" aria-controls=\"panel-a\" aria-selected=(selected == \"a\") press=pick(\"a\")
+        button \"B\" role=\"tab\" aria-controls=\"panel-b\" aria-selected=(selected == \"b\") press=pick(\"b\")
+        button \"C\" role=\"tab\" aria-controls=\"panel-c\" aria-selected=(selected == \"c\") press=pick(\"c\")
+      column role=\"tabpanel\" id=\"panel-a\" testId=\"panel-a\"
+        column navigationKey=\"a\" navigationSplit=\"split\"
+          text \"a\"
+      column role=\"tabpanel\" id=\"panel-b\" testId=\"panel-b\"
+        column navigationKey=\"b\" navigationSplit=\"346\"
+          text \"b\"
+      column role=\"tabpanel\" id=\"panel-c\" testId=\"panel-c\"
+        column navigationKey=\"c\"
+          text \"c\"
+";
+    let r = exact_runner::page::Platform::Ios.boot(|| boot(source, "/"));
+    let tree = agent::tree(&r);
+    let id = |name: &str| -> u32 {
+        panel(&tree, name)
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let panels = [id("a"), id("b"), id("c")];
+    assert_eq!(r.possible_split_panels(&panels), [panels[0], panels[1]]);
+}
+
 /// A host builds a tab it lets a person pick before showing it (UIKit's More
 /// list): the panel is built and the selection stays where it was.
 #[test]

@@ -24,10 +24,106 @@ impl<D: DataSource> Host<D> {
         self.advanced(a)
     }
 
+    /// Advance `self.now_ms` to `now_ms`, or refuse a non-finite clock sample
+    /// before storing it.
+    pub(super) fn advance_clock(&mut self, now_ms: f64) -> Result<f64, String> {
+        if !now_ms.is_finite() {
+            return Err(self.refuse_call("NonFiniteClock".into()));
+        }
+        self.now_ms = now_ms.max(self.now_ms);
+        Ok(self.now_ms)
+    }
+
+    /// The platform's own Back from visit `id` (LLP 1115 D5), at `now_ms`.
+    pub fn host_back(&mut self, id: u64, now_ms: f64) -> String {
+        self.own_navigation(now_ms, |runner| runner.host_back(id))
+    }
+
+    /// Return to the visit selected in the platform's Back-history menu.
+    pub fn host_back_to(&mut self, source: u64, destination: u64, now_ms: f64) -> String {
+        self.own_navigation(now_ms, |runner| runner.host_back_to(source, destination))
+    }
+
+    /// Make `location` a rooted window's only visit (LLP 1030.004 D2).
+    pub fn host_root(&mut self, location: &str, now_ms: f64) -> String {
+        self.own_navigation(now_ms, |runner| runner.host_root(location))
+    }
+
+    /// Follow a declared route without an authored navigate handler.
+    pub fn host_go(&mut self, location: &str, now_ms: f64) -> String {
+        self.own_navigation(now_ms, |runner| runner.host_go(location, None))
+    }
+
+    /// System Back through the navigation root's `navigate` handler or direct pop.
+    pub fn host_back_navigate(
+        &mut self,
+        root: ViewId,
+        from: Option<u64>,
+        to: Option<u64>,
+        acted: bool,
+        now_ms: f64,
+    ) -> String {
+        let now = match self.advance_clock(now_ms) {
+            Ok(now) => now,
+            Err(batch) => return batch,
+        };
+        let a = self.runner.host_navigation_at(
+            exact_runner::runner::NativeNavigation::Back {
+                root,
+                from,
+                to,
+                acted,
+            },
+            now,
+        );
+        self.advanced(a)
+    }
+
+    /// Native Forward through the root's handler or the runner's own `go`.
+    pub fn host_forward(&mut self, root: ViewId, now_ms: f64) -> String {
+        let now = match self.advance_clock(now_ms) {
+            Ok(now) => now,
+            Err(batch) => return batch,
+        };
+        let a = self
+            .runner
+            .host_navigation_at(exact_runner::runner::NativeNavigation::Forward(root), now);
+        self.commit(&a.receipts, a.error.map(|e| format!("{e:?}")))
+    }
+
+    /// Advance the clock to `now_ms` and run `navigate` on the runner, as one
+    /// batch.
+    pub(crate) fn own_navigation(
+        &mut self,
+        now_ms: f64,
+        navigate: impl FnOnce(&mut Runner<D>) -> Result<Option<CommitReceipt>, RunnerError>,
+    ) -> String {
+        let target = if now_ms.is_finite() {
+            now_ms.max(self.now_ms)
+        } else {
+            now_ms
+        };
+        let mut a = self.runner.advance_timed(target);
+        self.now_ms = a.now_ms.max(self.now_ms);
+        if a.error.is_none() {
+            match navigate(&mut self.runner) {
+                Ok(receipt) => a.receipts.extend(receipt.map(|receipt| Timed {
+                    at_ms: self.now_ms,
+                    receipt,
+                })),
+                Err(e) => a.error = Some(e),
+            }
+        }
+        self.commit(&a.receipts, a.error.map(|e| format!("{e:?}")))
+    }
+
     /// A motion frame: seek the engine to `now_ms` and report every
     /// presentation value that changed. Nothing else moves.
     pub fn tick(&mut self, now_ms: f64) -> String {
-        self.now_ms = now_ms.max(self.now_ms);
+        let _roles = self.runner.bind_roles(); // Its own (LLP 1121 stage 5).
+        if let Err(batch) = self.advance_clock(now_ms) {
+            return batch;
+        }
         let mut batch = Batch::new();
         let seek = self
             .engine
@@ -176,18 +272,6 @@ impl<D: DataSource> Host<D> {
     /// whose gesture (a release ending its hold) runs on at that time.
     pub(super) fn engine_time(&self, ms: f64) -> f64 {
         (ms.min(self.now_ms) / 1000.0).max(self.engine.now())
-    }
-
-    /// The views the presenter prepares off screen and has not revealed
-    /// (LLP 1072 §3.5): motion a commit began on them starts at the first
-    /// frame after they show, not at a frame that shows them nowhere.
-    pub fn set_unshown(&mut self, views: &[u32]) {
-        let kernel = self.runner.kernel();
-        let nodes = views
-            .iter()
-            .filter_map(|&v| kernel.node(v))
-            .map(|n| exact_kernel::motion::motion_node(n.key));
-        self.engine.set_unshown(nodes);
     }
 
     /// While a motion tick's frame is set, start what waits for it, and send

@@ -6,14 +6,127 @@
 // `node_modules`, so before a build reads it, this makes it what the declared directories hold now, by Bun's own
 // install: the one that decides what an install is.
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { installLock, withInstallLock } from './filesystem.mjs';
 
 // Not a package's sources: its own installs, and its repository. Bun copies both; no build reads either from it.
+// Top-level `test/` is skipped unless referenced by the package's manifests, reached via a symlink outside `test/`,
+// or recorded among the app's TypeScript/resolution inputs (including absent declaration probes).
 const NOT_SOURCE = new Set(['node_modules', '.git']);
 const KINDS = ['dependencies', 'devDependencies', 'optionalDependencies'];
 const TARBALL = /\.(tgz|tar|tar\.gz)$/;
+const MANIFEST_ENTRY_FIELDS = ['main', 'module', 'browser', 'types', 'typings', 'bin', 'exports', 'imports'];
+const ENTRY_EXTS = ['', '.d.ts', '.d.mts', '.d.cts', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
+
+const toSlash = path => path.split(sep).join('/');
+const canonical = path => { try { return realpathSync(path); } catch { return resolve(path); } };
+
+function underRel(root, target) {
+  const rel = relative(root, target);
+  if (!rel || rel === '..' || rel.startsWith('..' + sep) || rel.startsWith('/')) return null;
+  return toSlash(rel);
+}
+
+function walkStrings(value, visit) {
+  if (typeof value === 'string') visit(value);
+  else if (Array.isArray(value)) for (const item of value) walkStrings(item, visit);
+  else if (value && typeof value === 'object') for (const item of Object.values(value)) walkStrings(item, visit);
+}
+
+/** Paths under `<source>/test/` that remain build inputs for `dependency` (and `appDir`'s last recorded build). */
+function keptTestInputs({ source, installed }, appDir = null) {
+  const paths = new Set(), prefixes = new Set();
+  const realSource = canonical(source), realInstalled = installed ? canonical(installed) : null;
+  const bases = [...new Set([resolve(source), realSource, ...(installed ? [resolve(installed), realInstalled] : [])])];
+  const addAncestors = rel => {
+    for (let dir = dirname(rel); dir === 'test' || dir.startsWith('test/'); dir = dirname(dir)) {
+      paths.add(`${dir}/package.json`);
+    }
+  };
+  const addPath = (rel, isDir = false) => {
+    rel = rel.replace(/^\.\//, '').replace(/\/+$/, '');
+    if (rel !== 'test' && !rel.startsWith('test/')) return;
+    if (isDir || rel === 'test') prefixes.add(rel);
+    else paths.add(rel);
+    addAncestors(isDir ? `${rel}/_` : rel);
+  };
+  const addManifestTarget = raw => {
+    if (typeof raw !== 'string' || !raw || raw.startsWith('#')) return;
+    const cleaned = raw.replace(/^\.\//, '');
+    if (cleaned.includes('*')) {
+      const prefix = cleaned.slice(0, cleaned.indexOf('*')).replace(/\/+$/, '');
+      if (prefix === 'test' || prefix.startsWith('test/')) addPath(prefix, true);
+      return;
+    }
+    const resolved = resolve(source, raw), rel = underRel(resolve(source), resolved);
+    if (!rel || (rel !== 'test' && !rel.startsWith('test/'))) return;
+    let isDir = false;
+    try { isDir = statSync(resolved).isDirectory(); } catch { /* absent target stays watched */ }
+    addPath(rel, isDir);
+    if (!isDir && !/\.[cm]?[jt]sx?$|(?:\.d\.[cm]?ts|\.json)$/.test(rel)) {
+      for (const ext of ENTRY_EXTS) if (ext) addPath(rel + ext);
+      for (const ext of ENTRY_EXTS) if (ext) addPath(`${rel}/index${ext}`);
+    }
+  };
+  try {
+    const pkg = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
+    for (const field of MANIFEST_ENTRY_FIELDS) walkStrings(pkg?.[field], addManifestTarget);
+  } catch { /* unreadable manifest */ }
+  try {
+    const exact = JSON.parse(readFileSync(join(source, 'exact.json'), 'utf8'));
+    walkStrings(exact, addManifestTarget);
+  } catch { /* no exact.json */ }
+  const scanLinks = (at = '') => {
+    let entries;
+    try { entries = readdirSync(join(source, at)); } catch { return; }
+    for (const name of entries) {
+      if (!at && (NOT_SOURCE.has(name) || name === 'test')) continue;
+      const rel = at ? `${at}/${name}` : name, full = join(source, rel);
+      let lst; try { lst = lstatSync(full); } catch { continue; }
+      if (lst.isSymbolicLink()) {
+        try {
+          const target = realpathSync(full), targetRel = underRel(realSource, target);
+          if (targetRel && (targetRel === 'test' || targetRel.startsWith('test/'))) addPath(targetRel, statSync(target).isDirectory());
+        } catch { /* dangling link */ }
+      } else if (lst.isDirectory()) scanLinks(rel);
+    }
+  };
+  scanLinks();
+  if (appDir) {
+    try {
+      const inputs = JSON.parse(readFileSync(resolve(appDir, '.exact/typescript-inputs.json'), 'utf8'));
+      const recorded = [
+        ...(inputs?.modules ?? []).map(([, p]) => p),
+        ...(inputs?.types ?? []).map(([, p]) => p),
+        ...(inputs?.resolution ?? []).map(([, p]) => p),
+        ...(inputs?.reads ?? []).map(entry => entry?.path),
+      ].filter(p => typeof p === 'string');
+      for (const recordedPath of recorded) {
+        const candidates = [resolve(recordedPath), canonical(recordedPath)];
+        for (const base of bases) for (const candidate of candidates) {
+          const rel = underRel(base, candidate);
+          if (rel && (rel === 'test' || rel.startsWith('test/'))) addPath(rel);
+        }
+      }
+    } catch { /* no recorded inputs yet */ }
+  }
+  const has = rel => {
+    rel = toSlash(rel);
+    if (paths.has(rel)) return true;
+    for (const prefix of prefixes) if (rel === prefix || rel.startsWith(`${prefix}/`)) return true;
+    return false;
+  };
+  const descend = dirRel => {
+    dirRel = toSlash(dirRel);
+    if (prefixes.has(dirRel)) return true;
+    const prefix = `${dirRel}/`;
+    for (const kept of paths) if (kept.startsWith(prefix)) return true;
+    for (const kept of prefixes) if (kept.startsWith(prefix) || dirRel.startsWith(`${kept}/`)) return true;
+    return false;
+  };
+  return { has, descend };
+}
 
 /** The `file:` dependencies of the `package.json` nearest above `appDir` that are installed: each one's name, the
  * declared directory (`source`), where it is installed (`installed`: the nearest `node_modules/<name>` above
@@ -42,7 +155,7 @@ export function fileDependencies(appDir) {
     // One not installed is the resolver's to report, with the command that installs it.
     const modules = located(name);
     if (!modules) continue;
-    out.push({ name, spec, source: resolve(root, spec.slice('file:'.length)), installed: join(modules, 'node_modules', name), modules, root });
+    out.push({ name, spec, source: resolve(root, spec.slice('file:'.length)), installed: join(modules, 'node_modules', name), modules, root, appDir: resolve(appDir) });
   }
   return out;
 }
@@ -64,39 +177,69 @@ export function declaredSources(appDir) {
 
 const isDirectory = (path) => { try { return statSync(path).isDirectory(); } catch { return false; } };
 
-/** Every file under `dir` but the package's own installs and repository, as paths relative to it, in name order in
- * each directory. A link is followed;
- * one that leads nowhere is not a file of a source, and is one of an install (`dangling`), where it is the link to a
- * file removed since. */
-function files(dir, dangling = false, at = '') {
+/** Every file under `dir` but the package's own installs, repository and unreferenced `test/`, as paths relative to
+ * it, in name order in each directory. A link is followed; one that leads nowhere is not a file of a source, and is
+ * one of an install (`dangling`), where it is the link to a file removed since. */
+function files(dir, dangling = false, at = '', keptTests = null) {
   const out = [];
   let entries;
   try { entries = readdirSync(join(dir, at)).sort(); } catch { return out; }
   for (const name of entries) {
     if (!at && NOT_SOURCE.has(name)) continue;
     const path = at ? join(at, name) : name;
+    const inTest = (!at && name === 'test') || path.startsWith(`test${sep}`);
     let stat;
-    try { stat = statSync(join(dir, path)); } catch { if (dangling) out.push(path); continue; }
-    if (stat.isDirectory()) out.push(...files(dir, dangling, path));
-    else if (stat.isFile()) out.push(path);
+    try { stat = statSync(join(dir, path)); } catch {
+      if (dangling && (!inTest || keptTests?.has(path))) out.push(path);
+      continue;
+    }
+    if (stat.isDirectory()) {
+      if (inTest && !keptTests?.descend(path)) continue;
+      out.push(...files(dir, dangling, path, keptTests));
+    } else if (stat.isFile()) {
+      if (inTest && !keptTests?.has(path)) continue;
+      out.push(path);
+    }
   }
   return out;
+}
+
+/** Predicate matching unreferenced files inside a local `file:` package's top-level `test/` directory (for `notBuildInput`). */
+export function ignoredPackageTest(appDir) {
+  const dir = canonical(appDir);
+  const local = fileDependencies(appDir)
+    .map(dep => ({ source: canonical(dep.source), dep }))
+    .filter(({ source }) => underRel(dir, source) !== null && isDirectory(source))
+    .map(({ source, dep }) => ({ source, kept: keptTestInputs(dep, appDir) }));
+  if (!local.length) return () => false;
+  return path => {
+    const target = canonical(path);
+    for (const { source, kept } of local) {
+      const rel = underRel(source, target);
+      if (rel && (rel === 'test' || rel.startsWith('test/'))) return !kept.has(rel);
+    }
+    return false;
+  };
 }
 
 /** Each file whose install differs from its declared directory's, as `[path, what]` with `/` in the path: one not
  * installed, one that differs, one installed but gone from the source. A link that leads to the source file is that
  * file; a copy with the source's size and modification time (Bun's copy keeps both) is taken as the same; any other
  * is compared byte for byte. */
-export function installDifferences({ source, installed }) {
-  const want = files(source), have = new Set(files(installed, true)), out = [];
+export function installDifferences(dependency, appDir = dependency.appDir ?? null) {
+  const { source, installed } = dependency;
+  const kept = keptTestInputs(dependency, appDir);
+  const want = files(source, false, '', kept), have = new Set(files(installed, true, '', kept)), out = [];
   for (const path of want) {
     if (!have.has(path)) { out.push([path, 'is not installed']); continue; }
     have.delete(path);
     const from = join(source, path), to = join(installed, path);
     try {
-      if (lstatSync(to).isSymbolicLink() && realpathSync(to) === realpathSync(from)) continue;
+      const fromLink = lstatSync(from).isSymbolicLink(), toLink = lstatSync(to).isSymbolicLink();
+      if (toLink && realpathSync(to) === realpathSync(from)) continue;
+      if (fromLink && toLink && readlinkSync(from) !== readlinkSync(to)) { out.push([path, 'differs']); continue; }
       const a = statSync(from), b = statSync(to);
-      if (a.size === b.size && (a.mtimeMs === b.mtimeMs || readFileSync(from).equals(readFileSync(to)))) continue;
+      if (a.size === b.size && ((!fromLink && a.mtimeMs === b.mtimeMs) || readFileSync(from).equals(readFileSync(to)))) continue;
       out.push([path, 'differs']);
     } catch { out.push([path, 'cannot be read']); }
   }
@@ -167,7 +310,14 @@ export function installedFileDependencies(appDir, { install = (root) => spawnSyn
       const now = new Date();
       for (const { dependency, found } of before) for (const [path] of found) {
         const to = join(dependency.installed, path);
-        try { if (lstatSync(to).isFile()) utimesSync(to, now, now); } catch { /* removed, as its source was */ }
+        try {
+          const info = lstatSync(to);
+          if (info.isFile()) utimesSync(to, now, now);
+          else if (info.isSymbolicLink()) {
+            const real = realpathSync(to);
+            if (real.split(sep).includes('node_modules') && statSync(real).isFile()) utimesSync(real, now, now);
+          }
+        } catch { /* removed, as its source was */ }
       }
       const after = stale();
       if (after.length) console.error(`${dir}: after bun install, node_modules still differs from the file: packages package.json names, and the build reads what is installed (${said(after)})`);

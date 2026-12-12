@@ -83,3 +83,42 @@ fn each_kind_resolves_for_its_place() {
         "Inter is the app's"
     );
 }
+
+#[test]
+fn math_type_tokens_resolve_via_forma_font_binding_across_root_font_sizes() {
+    let dir = Scratch::new(format!("exact2-binding-math-type-{}", std::process::id()));
+    let design = "forma t\n\ntheme\n  type.section: type = max(23px, 1.3529rem)/1.2174 \"Some Family\"\n  type.capped: type = min(-exact-subheadline, 24px)/1.2 system-ui\n";
+    let view = "component App\n  view\n    column\n      text \"a\" font=\"type.section\"\n      text \"b\" font=\"type.capped\"\n";
+    std::fs::write(dir.join("app.forma"), design).unwrap();
+    std::fs::write(dir.join("app.contract"), view).unwrap();
+    let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut r = Runner::boot(
+        contract::bake(plan, boxed(NoData)).unwrap(),
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let section = Token::<Type>::new("type.section");
+    let capped = Token::<Type>::new("type.capped");
+
+    let at16 = r.forma().get(section, Place::Root).unwrap();
+    assert_eq!(at16.size, 23.0);
+    assert!((at16.line_height.unwrap() - 23.0 * 1.2174).abs() < 1e-4);
+
+    r.set_root_font_size(17.0).unwrap();
+    let at17 = r.forma().get(section, Place::Root).unwrap();
+    assert_eq!(at17.size, 23.0);
+
+    r.set_root_font_size(20.0).unwrap();
+    let at20 = r.forma().get(section, Place::Root).unwrap();
+    assert!((at20.size - 1.3529 * 20.0).abs() < 1e-3, "{at20:?}");
+    assert!((at20.line_height.unwrap() - at20.size * 1.2174).abs() < 1e-3);
+
+    r.set_root_font_size(28.0).unwrap();
+    let cap28 = r.forma().get(capped, Place::Root).unwrap();
+    assert_eq!(cap28.size, 24.0, "{cap28:?}");
+}

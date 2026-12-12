@@ -97,7 +97,7 @@ class ClipNodesTest {
             intArrayOf(6) +
             // 5. Filter (op 53: blur 2px) inside a promoted clip.
             clipRRectOp(100f, 4f, 44f, 44f, 10f) +
-            intArrayOf(53, 8, f(104f), f(8f), f(36f), f(36f), 1, 0, f(2f), f(2f)) +
+            intArrayOf(53, 9, f(104f), f(8f), f(36f), f(36f), 0, 1, 0, f(2f), f(2f)) +
             rectOp(Color.YELLOW, 108f, 12f, 28f, 28f) +
             intArrayOf(54, 6)
 
@@ -341,7 +341,7 @@ class ClipNodesTest {
         }
         val earlyOps = matrixOp() +
             intArrayOf(20, 1) +
-            intArrayOf(53, 8, f(10f), f(10f), f(40f), f(40f), 1, 0, f(4f), f(4f)) +
+            intArrayOf(53, 9, f(10f), f(10f), f(40f), f(40f), 0, 1, 0, f(4f), f(4f)) +
             rectOp(Color.RED, 10f, 10f, 30f, 30f)
         val page = RenderNode("early").apply { setPosition(0, 0, 100, 100) }
         player.replay(page.beginRecording(100, 100), IntBuffer.wrap(earlyOps), 0, earlyOps.size)
@@ -353,7 +353,7 @@ class ClipNodesTest {
         val throwOps = matrixOp() +
             clipRRectOp(10f, 10f, 80f, 80f, 8f) +
             rectOp(Color.RED, 10f, 10f, 80f, 80f) +
-            intArrayOf(53, 8, f(10f), f(10f), f(40f), f(40f), 1, 0, f(4f), f(4f)) +
+            intArrayOf(53, 9, f(10f), f(10f), f(40f), f(40f), 0, 1, 0, f(4f), f(4f)) +
             intArrayOf(8, 1, f(10f), f(10f), f(20f), f(20f))
         val failPage = RenderNode("fail").apply { setPosition(0, 0, 100, 100) }
         val failCanvas = failPage.beginRecording(100, 100)

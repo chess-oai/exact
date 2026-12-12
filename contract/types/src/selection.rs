@@ -90,6 +90,9 @@ pub fn event_record(attr: &str) -> Option<&'static str> {
         "historyswipe" => Some("HistorySwipeEvent"),
         // @ref LLP 1039 D11 — the software keyboard's resting overlap.
         "keyboardgeometrychange" => Some("KeyboardGeometryEvent"),
+        // @ref LLP 1011 §2 — an image's `load` (`contract_syntax::typed_event`):
+        // the natural size of the source that loaded.
+        "imageload" => Some("ImageLoadEvent"),
         "press" => Some("MouseEvent"),
         "copy" | "cut" | "paste" => Some("ClipboardEvent"),
         "selectionchange" => Some("Selection"),
@@ -219,11 +222,15 @@ pub(super) fn declare(shapes: &mut Shapes) {
             ("intersectionRatio".into(), Ty::Number),
         ],
     );
+    // The runner's order (`Event::value`). `within` is whether `relatedTarget`
+    // is the listening node or inside it, which tells a move inside a widget
+    // from one out of it when neither node has an `id` (#2782).
     shapes.map.insert(
         "FocusEvent".into(),
         vec![
             ("target".into(), Ty::String),
             ("relatedTarget".into(), Ty::Option(Box::new(Ty::String))),
+            ("within".into(), Ty::Bool),
         ],
     );
     shapes.map.insert(
@@ -265,6 +272,15 @@ pub(super) fn declare(shapes: &mut Shapes) {
     shapes.map.insert(
         "KeyboardGeometryEvent".into(),
         vec![("height".into(), Ty::Number)],
+    );
+    // @ref LLP 1011 §2 — an image's `load`, in the order the runner's
+    // `NaturalSize::value` writes it: `HTMLImageElement`'s names.
+    shapes.map.insert(
+        "ImageLoadEvent".into(),
+        vec![
+            ("naturalWidth".into(), Ty::Number),
+            ("naturalHeight".into(), Ty::Number),
+        ],
     );
     shapes.map.insert(
         "MarkdownSelection".into(),

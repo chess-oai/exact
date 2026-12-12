@@ -109,6 +109,8 @@
           "ios",
           "android",
           "tvos",
+          "watchos",
+          "visionos",
           "terminal"
         ]
       }
@@ -149,6 +151,8 @@
           "ios",
           "android",
           "tvos",
+          "watchos",
+          "visionos",
           "terminal"
         ]
       }
@@ -165,8 +169,6 @@
           "outerHeight": 860
         },
         "unsupported": [
-          "linux",
-          "windows",
           "ios",
           "android",
           "tvos",
@@ -195,6 +197,14 @@
             "state": "denied"
           },
           "tvos": {
+            "available": false,
+            "state": "denied"
+          },
+          "watchos": {
+            "available": false,
+            "state": "denied"
+          },
+          "visionos": {
             "available": false,
             "state": "denied"
           },

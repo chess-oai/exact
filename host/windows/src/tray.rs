@@ -176,7 +176,7 @@ pub(crate) fn guid_owner(compat: &str) -> Option<String> {
     if !exact_runner::delivery::production(compat) {
         return None;
     }
-    serde_json::from_str::<serde_json::Value>(compat)
+    exact_painted::compat_json(compat)
         .ok()?
         .pointer("/inputs/app")?
         .as_str()

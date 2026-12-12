@@ -1,0 +1,29 @@
+// LLP 1017.003 §Refused (2026-12-09, expo/exact#2786): `sqrt(x)` and `exp(x)`
+// across ECMA-262 special cases, OKLab/spring/wheel formulas, and chained
+// `exp` + `sqrt` evaluations across multiple JS driver rounds.
+component App
+  state a = 3
+  state b = 4
+  state delta = 120
+  derive dist = sqrt(a * a + b * b)
+  derive zoom = exp(-delta * 0.01)
+  derive chain = floor(sqrt(exp(zoom) * 1000000) * 1000)
+  action step
+    a = 0.3
+    b = 0.4
+    delta = -50
+  view
+    column
+      text `${sqrt(9)} ${sqrt(0.25)} ${1 / sqrt(0)} ${1 / sqrt(-0)}` testId="sqrt"
+      text `${sqrt(1 / 0)} ${sqrt(-1 / 0)} ${sqrt(-1)} ${sqrt(0 / 0)}` testId="sspecial"
+      text `${exp(0)} ${exp(-0)} ${exp(1 / 0)} ${1 / exp(-1 / 0)} ${exp(710)} ${1 / exp(-746)} ${exp(0 / 0)}` testId="especial"
+      text `${dist} ${chain}` testId="chain"
+      button press=step testId="step"
+        text "Step"
+
+test "sqrt and exp agree across executors"
+  expect text "sqrt" == "3 0.5 Infinity -Infinity"
+  expect text "sspecial" == "Infinity NaN NaN NaN"
+  expect text "especial" == "1 1 Infinity Infinity Infinity Infinity NaN"
+  tap "step"
+  expect text "sqrt" == "3 0.5 Infinity -Infinity"

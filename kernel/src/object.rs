@@ -206,30 +206,89 @@ fn position_components(css: &str) -> Option<Vec<Cow<'_, str>>> {
     Some(values)
 }
 
+/// Parse an SVG 2 `viewBox` (SVG 2 §8.2): four decimal `<number>`s separated by
+/// ASCII whitespace and/or a single comma, finite in single precision with
+/// positive width and height.
+pub fn parse_view_box(text: &str) -> Option<[f64; 4]> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let skip_wsp = |i: &mut usize| {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    let mut out = [0.0f64; 4];
+    skip_wsp(&mut i);
+    for (slot, dst) in out.iter_mut().enumerate() {
+        if slot > 0 {
+            let start = i;
+            skip_wsp(&mut i);
+            let saw_wsp = i > start;
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+                skip_wsp(&mut i);
+            } else if !saw_wsp {
+                return None;
+            }
+        }
+        let start = i;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let int_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        let has_int = i > int_start;
+        let mut has_frac = false;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            let frac_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            has_frac = i > frac_start;
+            if !has_frac {
+                return None;
+            }
+        }
+        if !has_int && !has_frac {
+            return None;
+        }
+        if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                i += 1;
+            }
+            let exp_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == exp_start {
+                return None;
+            }
+        }
+        let n = exact_num::parse_f64(&text[start..i]).ok()?;
+        if !(n as f32).is_finite() {
+            return None;
+        }
+        *dst = if n == 0.0 { 0.0 } else { n };
+    }
+    skip_wsp(&mut i);
+    if i != bytes.len() || (out[2] as f32) <= 0.0 || (out[3] as f32) <= 0.0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// A valid SVG viewBox in double precision, or the portable roles' square when it is invalid.
+pub fn view_box_f64(text: &str) -> [f64; 4] {
+    parse_view_box(text).unwrap_or([0.0, 0.0, 24.0, 24.0])
+}
+
 /// A valid SVG viewBox, or the portable roles' square when it is invalid.
 pub fn view_box(text: &str) -> [f32; 4] {
-    let mut words = text
-        .split(|c: char| c == ',' || c.is_ascii_whitespace())
-        .filter(|s| !s.is_empty());
-    let parsed = (|| {
-        Some([
-            words.next()?.parse().ok()?,
-            words.next()?.parse().ok()?,
-            words.next()?.parse().ok()?,
-            words.next()?.parse().ok()?,
-        ])
-    })();
-    match parsed {
-        Some(v)
-            if words.next().is_none()
-                && v.iter().all(|n: &f32| n.is_finite())
-                && v[2] > 0.0
-                && v[3] > 0.0 =>
-        {
-            v
-        }
-        _ => [0.0, 0.0, 24.0, 24.0],
-    }
+    view_box_f64(text).map(|n| n as f32)
 }
 
 /// An icon's natural box: its viewBox's aspect with its longer side at one em.
@@ -359,6 +418,65 @@ mod tests {
         assert_eq!(symbol_size("0 0 24 24", 20.), (20., 20.));
         for invalid in ["0 0 -1 24", "0 0 NaN 24", "0 0 inf 24", "0 bad 0 24 24", ""] {
             assert_eq!(symbol_size(invalid, 20.), (20., 20.));
+        }
+    }
+
+    #[test]
+    fn view_box_matches_svg2_grammar_shared_with_web() {
+        // Shared SVG 2 viewBox vectors also checked in host/web/symbol-geometry.test.mjs
+        // and host/web/src/element_symbol.rs.
+        for (input, expected) in [
+            ("0 0 13 24", [0.0, 0.0, 13.0, 24.0]),
+            ("  0, 0, 13, 24  ", [0.0, 0.0, 13.0, 24.0]),
+            ("0,0,13,24", [0.0, 0.0, 13.0, 24.0]),
+            ("0 , 0 , 13 , 24", [0.0, 0.0, 13.0, 24.0]),
+            ("-2.1 1.8 13.3 24", [-2.1, 1.8, 13.3, 24.0]),
+            ("0 0 +13 24", [0.0, 0.0, 13.0, 24.0]),
+            ("0 0 .5 24", [0.0, 0.0, 0.5, 24.0]),
+            ("0 0 1e2 24", [0.0, 0.0, 100.0, 24.0]),
+            ("0 0 1e+2 2.5e-1", [0.0, 0.0, 100.0, 0.25]),
+            ("0 0\t13\n24", [0.0, 0.0, 13.0, 24.0]),
+            ("0\r0\x0c13 24", [0.0, 0.0, 13.0, 24.0]),
+            ("-0 0 13 24", [0.0, 0.0, 13.0, 24.0]),
+        ] {
+            let got = view_box_f64(input);
+            assert_eq!(got, expected, "{input:?}");
+            assert!(!got[0].is_sign_negative() || got[0] != 0.0, "{input:?}");
+            assert_eq!(view_box(input), expected.map(|n| n as f32), "{input:?}");
+        }
+        for invalid in [
+            "",
+            "   ",
+            "0 0 13 24,",
+            ",0 0 13 24",
+            ",0 13 24",
+            "0,,0 13 24",
+            "0, ,0 13 24",
+            "0 0 0x10 24",
+            "0 0 0b10 24",
+            "0 0 0o10 24",
+            "0 0 13. 24",
+            "0 0 . 24",
+            "0 0 1e 24",
+            "0 0 1e+ 24",
+            "0-1 13 24",
+            "0 0\u{00a0}13 24",
+            "0 0\x0b13 24",
+            "0 0 0 24",
+            "0 0 13 0",
+            "0 0 -13 24",
+            "0 0 13 -24",
+            "0 0 NaN 24",
+            "0 0 Infinity 24",
+            "0 0 inf 24",
+            "0 0 1e40 24",
+            "0 0 1e-50 24",
+            "0 0 13",
+            "0 0 13 24 5",
+        ] {
+            assert_eq!(parse_view_box(invalid), None, "{invalid:?}");
+            assert_eq!(view_box_f64(invalid), [0.0, 0.0, 24.0, 24.0], "{invalid:?}");
+            assert_eq!(view_box(invalid), [0.0, 0.0, 24.0, 24.0], "{invalid:?}");
         }
     }
 

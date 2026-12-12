@@ -384,6 +384,43 @@ final class TabsIOSTests: XCTestCase {
         }
     }
 
+    /// `Agent.drawnBarBoxes` and `Agent.tabItem` find the tab bar controller returned by the app's
+    /// `tabContainer` hatch (both a single controller and a container holding two controllers),
+    /// so `layout` reports boxes for the tablist and tabs and `tap` reaches each tab.
+    func testAgentReadsAndTapsTabsOfAppTabContainer() throws {
+        defer { unsetenv("EXACT_FIXTURE_CONTAINER") }
+        let module = try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_FIXTURE_MODULE"], "build.mjs --test --ios builds the fixture's module")
+        for container in ["tab-bar", "tab-bars"] {
+            setenv("EXACT_FIXTURE_CONTAINER", container, 1)
+            let session = try fixture("EXACT_FIXTURE_PLAN"), agent = Agent(session: session)
+            defer {
+                session.destroy()
+                sessions.removeAll { $0 === session }
+                NativeViews.uninstallTable()
+            }
+            session.nativeViews!.installArtifact(module)
+            let navigation = session.presenter.navigationHost
+            waitFor("the app's \(container) holds the tabs") { navigation.tabController == nil && navigation.tabOwner?.viewIfLoaded?.window != nil }
+            let root = try XCTUnwrap(navigation.container)
+            let tabs = try XCTUnwrap(NavigationTabs.of(root, session.presenter))
+            XCTAssertGreaterThanOrEqual(tabs.tabs.count, 2)
+
+            let boxes = agent.drawnBarBoxes()
+            XCTAssertNotNil(boxes[tabs.tablist.id], "\(container): drawnBarBoxes must include the adopted tablist")
+            for tab in tabs.tabs {
+                let box = try XCTUnwrap(boxes[tab.id], "\(container): drawnBarBoxes must include tab #\(tab.id)")
+                XCTAssertEqual(box.name, "UITabBarItem", "\(container)")
+                let aim = try XCTUnwrap(agent.tabItem(tab, forPress: true), "\(container): tabItem must resolve tab #\(tab.id)")
+                switch aim {
+                case .success(let control):
+                    XCTAssertNotNil(control.window, "\(container): resolved tab control must be in window")
+                case .failure(let refusal):
+                    XCTFail("\(container): tabItem refused tab #\(tab.id): \(refusal.why)")
+                }
+            }
+        }
+    }
+
     /// A navigation root that scrolls moves the tab container with its content, the sidebar and its footer with it:
     /// the runner's `frame` and `elementFromPoint` find the footer's button where UIKit shows it (LLP 1123 D2),
     /// and a tap there presses it.

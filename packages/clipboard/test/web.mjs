@@ -85,7 +85,7 @@ try {
       }
     }
     if (kind === 'both') {
-      for (const [id, expected] of [['paste', 'https://example.com/red.png | png 137 80'], ['open-url', 'https://example.com/red.png'], ['read-pair', 'https://example.com/red.png | https://example.com/red.png']]) {
+      for (const [id, expected] of [['paste', 'https://example.com/red.png | png 137 80'], ['paste-image', 'png 137 80'], ['open-url', 'https://example.com/red.png'], ['read-pair', 'https://example.com/red.png | https://example.com/red.png']]) {
         await page.getByTestId(id).click();
         await page.waitForFunction(s => document.querySelector('[data-testid=wrote]')?.textContent === s, expected, { timeout: 5000 }).catch(() => {});
         const seen = await text('wrote');

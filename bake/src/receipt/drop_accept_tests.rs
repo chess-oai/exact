@@ -5,6 +5,28 @@
 use super::*;
 
 #[test]
+fn an_unbaked_source_fallback_requires_a_runner_that_can_boot_it() {
+    let plan = contract::compile(
+        "component App\n  resource value = load() as shape string else fallback()\n  view\n    text value\n",
+    )
+    .unwrap();
+    let fallback = plan.resources.iter().find_map(|r| r.placeholder).unwrap();
+    let old = json!({"platform": "ios"});
+    let requires = |plan: &exact_plan::Plan| {
+        artifact_graph(plan, &old, &[], false, "aarch64-apple-ios").unwrap()["artifacts"][0]
+            ["requires"]["unbakedSourceFallbacks"]
+            .clone()
+    };
+    assert_eq!(requires(&plan), json!(true));
+
+    let mut builder = exact_plan::builder::PlanBuilder::from_plan(plan);
+    builder.set_resource_initial(fallback, &exact_plan::Value::str("ready"));
+    builder.set_resource_initial_args(fallback, &[]);
+    let baked = builder.finish().unwrap();
+    assert_eq!(requires(&baked), Value::Null);
+}
+
+#[test]
 fn drop_accept_endings_require_capability_on_literal_and_computed_bindings() {
     let dir = crate::TempDir(
         std::env::temp_dir().join(format!("exact-drop-endings-{}", std::process::id())),

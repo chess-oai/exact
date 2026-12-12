@@ -20,6 +20,10 @@ const SCROLLPORT_DISPLAY = /^(block|flow-root|inline-block|list-item|flex|inline
 const NON_SCROLLPORT = 'hr,img,video,audio,canvas,:has(> canvas[data-surface]),iframe,embed,object,progress,meter,option,[data-exact-progress]';
 // Single-line text inputs own an internal scrolling editor whose computed overflow stays `clip`.
 const TEXT_INPUT_TYPES = /^(text|search|tel|url|email|password|number)$/;
+// Plain text single-line inputs whose caret and range geometry `rangeFrame` reads (LLP 1114.007 D7).
+const PLAIN_TEXT_INPUT = /^(text|search|email|url|tel)$/;
+// Characters or directional controls that can reorder glyphs visually on one line.
+const BIDI = /[\u0590-\u08FF\u200F\u202A-\u202E\u2066-\u2069\uFB1D-\uFDFF\uFE70-\uFEFF]/;
 // Offscreen probe style for host-dependent scrollports (listbox `<select>`).
 const PROBE_CACHE_LIMIT = 64;
 const PROBE_STYLE = 'position:fixed!important;left:-9999px!important;top:0!important;width:40px!important;height:24px!important;min-width:0!important;max-width:none!important;min-height:0!important;max-height:none!important;border:0!important;padding:0!important;margin:0!important;font-size:16px!important;line-height:normal!important;direction:ltr!important;writing-mode:horizontal-tb!important;scroll-behavior:auto!important;visibility:hidden!important;pointer-events:none!important;contain:none!important;';
@@ -263,6 +267,99 @@ function createGeometry(root) {
     return { x: r.x, y: r.y, width: r.width, height: r.height };
   };
 
+  // Whether a browser-reported rect for a single-line `<input>` passes basic
+  // geometry checks (non-zero height, finite, aligned with the field's vertical
+  // band, and inside the field horizontally when read from a visible point).
+  const validInputBox = (el, box, scrolled) => {
+    if (!box) return false;
+    const { x, y, width, height } = box;
+    if (![x, y, width, height].every(Number.isFinite) || width < 0 || height <= 0) return false;
+    const f = el.getBoundingClientRect();
+    if (f.width <= 0 || f.height <= 0) return false;
+    const cy = y + height / 2;
+    if (cy < f.top - height || cy > f.bottom + height) return false;
+    return scrolled || (x >= f.left - 2 && x + width <= f.right + 2);
+  };
+
+  // Locate a single-line `<input>`'s browser caret rectangle at `target` via
+  // `document.caretPositionFromPoint` (CSSOM View), verifying every hit lands
+  // on `el` at the exact offset and passes `validInputBox`. Never focuses,
+  // selects or scrolls; returns null when occluded, scrolled out of view, or
+  // unsupported (Safari returns an empty rect for text controls).
+  const inputCaretByPoint = (el, target) => {
+    if (typeof document.caretPositionFromPoint !== 'function') return null;
+    const f = el.getBoundingClientRect();
+    if (f.width <= 0 || f.height <= 0) return null;
+    const xMin = Math.max(0, f.left + 0.5), xMax = Math.min(innerWidth - 0.5, f.right - 0.5);
+    const cy = f.top + f.height / 2;
+    if (xMin >= xMax || cy < 0 || cy >= innerHeight) return null;
+    const probe = px => {
+      const cp = document.caretPositionFromPoint(px, cy);
+      if (!cp || cp.offsetNode !== el) return null;
+      const r = cp.getClientRect();
+      return validInputBox(el, r, false) ? { off: cp.offset, r } : null;
+    };
+    const refine = (lo, hi, asc) => {
+      for (let i = 0; i < 24 && hi - lo > 0.25; i++) {
+        const mid = (lo + hi) / 2, p = probe(mid);
+        if (!p) return null;
+        if (p.off === target) return p.r;
+        if ((asc && p.off < target) || (!asc && p.off > target)) lo = mid; else hi = mid;
+      }
+      const center = (lo + hi) / 2;
+      for (const d of [0, -0.5, 0.5, -1, 1]) {
+        const p = probe(Math.min(xMax, Math.max(xMin, center + d)));
+        if (p?.off === target) return p.r;
+      }
+      return null;
+    };
+    const pL = probe(xMin), pR = probe(xMax);
+    if (pL?.off === target) return pL.r;
+    if (pR?.off === target) return pR.r;
+    if (!BIDI.test(el.value) && pL && pR && pL.off <= pR.off) {
+      if (target < pL.off || target > pR.off) return null;
+      const found = refine(xMin, xMax, true);
+      if (found) return found;
+    }
+    const steps = Math.min(40, Math.max(8, Math.ceil((xMax - xMin) / 12))), samples = [];
+    for (let i = 0; i <= steps; i++) {
+      const px = xMin + ((xMax - xMin) * i) / steps, p = probe(px);
+      if (!p) continue;
+      if (p.off === target) return p.r;
+      samples.push({ px, off: p.off });
+    }
+    for (let i = 0; i + 1 < samples.length; i++) {
+      const a = samples[i], b = samples[i + 1];
+      if ((a.off < target && target < b.off) || (b.off < target && target < a.off)) {
+        const found = refine(a.px, b.px, a.off < b.off);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+
+  // Single-line plain text `<input>` range geometry: browser's `createValueRange`
+  // when supported and valid, else `document.caretPositionFromPoint` when the
+  // browser supplies a verified caret rectangle.
+  const inputRange = (el, start, end) => {
+    if (!PLAIN_TEXT_INPUT.test(el.type) || !el.value.length) return null;
+    if (typeof el.createValueRange === 'function') {
+      try {
+        const range = el.createValueRange(start, end), box = range.getBoundingClientRect();
+        range.disconnect?.();
+        if (validInputBox(el, box, true)) return box;
+      } catch {}
+    }
+    if (start === end) return inputCaretByPoint(el, start);
+    if (BIDI.test(el.value)) return null;
+    const a = inputCaretByPoint(el, start), b = inputCaretByPoint(el, end);
+    if (!a || !b) return null;
+    const left = Math.min(a.x, b.x), right = Math.max(a.x + a.width, b.x + b.width);
+    const top = Math.min(a.y, b.y), bottom = Math.max(a.y + a.height, b.y + b.height);
+    const box = { x: left, y: top, width: right - left, height: bottom - top };
+    return validInputBox(el, box, false) ? box : null;
+  };
+
   const selectProbe = new Map();
   // Measure listbox `<select>` scrollport behavior once per style tuple on an inert offscreen probe
   // so engine-specific rules (such as Firefox scrolling under `overflow: clip`) hold before and after scrolling.
@@ -317,15 +414,16 @@ function createGeometry(root) {
       return scrolls(overflowX) || scrolls(overflowY) ? scrollValues(el) : null;
     },
     // `rangeFrame` (LLP 1114.007): a plain textarea's range through
-    // `createValueRange` (OpaqueRange), the Markdown editor's through its own
-    // source mapping; a collapsed range is the caret's rectangle. Offsets are
-    // truncated toward zero; a bad range, one past the text, a hidden field
-    // and composition answer nothing.
+    // `createValueRange` (OpaqueRange), a plain text input's through the
+    // browser's own value range or caret rect, the Markdown editor's through
+    // its own source mapping; a collapsed range is the caret's rectangle.
+    // Offsets are truncated toward zero; a bad range, one past the text, a
+    // hidden field and composition answer nothing.
     range(el, start, end, out) {
-      if (!el?.isConnected || !root.contains(el) || !el.getClientRects().length || getComputedStyle(el).visibility === 'hidden') return 0;
+      if (!el?.isConnected || !root.contains(el) || !el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') return 0;
       [start, end] = [Math.trunc(start), Math.trunc(end)];
-      // A Markdown reader answers from its atoms' pills (LLP 1045.000 D7, atoms.js), its offsets the source's.
-      const reader = !el.exactMarkup && !('value' in el) && el.getAttribute('markup') === 'markdown';
+      // A reader with atoms answers from its pills (LLP 1045.000 D7, atoms.js), its offsets the source's.
+      const reader = !el.exactMarkup && !('value' in el) && (el.getAttribute('markup') === 'markdown' || el.hasAttribute('data-atoms'));
       if (!(start >= 0 && start <= end && end <= (reader ? el.$source?.length ?? Infinity : el.value?.length ?? 0)) || composing.has(el) || el.exactComposing) return 0;
       let box = null;
       if (reader) box = globalThis.exact?.atoms?.rangeFrame(el, start, end) ?? null;
@@ -336,6 +434,8 @@ function createGeometry(root) {
         // the caret on that line: the grammar's answer is the painted caret.
         if (start === end && emptyLine(el.value, start)) box = caretProbe(el, start);
         else try { const range = el.createValueRange(start, end); box = range.getBoundingClientRect(); range.disconnect?.(); } catch { return 0; }
+      } else if (el instanceof HTMLInputElement) {
+        box = inputRange(el, start, end);
       }
       if (!box) return 0;
       out.set([box.x, box.y, box.width, box.height]);

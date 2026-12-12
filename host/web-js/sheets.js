@@ -40,12 +40,12 @@ const amountRefused = (amount, what) => {
 };
 
 // `release(h, json)` answers the call and ends its ticket; `retire(h)` ends its ticket alone, recorded.
-export function sheets({ release, retire }) {
+export function sheets({ release, retire, grants: readGrants = () => data.grants ?? "" }) {
   const open = new Map(); // held call → its sheet
   let payments = 0, calls = 0;
   const methods = row => row.sub.methods ?? {};
   const methodHere = (row, args) => (args?.methodData ?? []).map(m => m?.supportedMethods).find(m => methods(row)[m]?.targets?.includes("web")) ?? null;
-  const grants = () => (data.grants ?? "").split("\n").map(l => l.trim().split(/\s+/));
+  const grants = () => (readGrants() ?? "").split("\n").map(l => l.trim().split(/\s+/));
 
   /** The call's refusal before any sheet (D10, D13, D16 item 4), as the runner's `methods_admitted` and value grants. */
   const admit = (row, args) => {

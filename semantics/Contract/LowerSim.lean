@@ -52,6 +52,7 @@ synchronously. -/
 structure Quiet (env : Contract.Env) (venv : Vm.Env) : Prop where
   now : venv.now = env.now
   routes : venv.routes = env.prog.routes
+  web : venv.web = env.prog.web
   strings : venv.strings = env.prog.strings
   pendingResources : ∀ i : Nat, venv.pendingResources[i]?.getD false = false
   failedResources : ∀ i : Nat, venv.failedResources[i]?.getD false = false

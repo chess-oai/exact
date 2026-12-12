@@ -1,13 +1,14 @@
 // app.json's `host.web.authCallback`: the JS web build writes the sign-in callback page and its script at the path,
 // names the path in routes.json, and serve answers both there as it answers Exact's own; a route at the path is refused.
 import { test, expect } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { serveBuildTree, serveStatic } from '../web/serve.mjs';
 import { publishRoot } from '../../scripts/deploy.mjs';
 import { DirectoryOrigin } from '../../scripts/origin.mjs';
 import { sitePages } from './render.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 const save = (dir, name, text) => writeFileSync(resolve(dir, name), text);

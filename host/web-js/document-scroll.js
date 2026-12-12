@@ -1,8 +1,8 @@
 // @ref LLP 1048.003 D4 — the page's scroller and the places it takes between routes.
-import { NAV_ROOTS, viewParent, pageScroller, isDocumentScroll, syncDocumentScrollLock, isDocumentScrollLocked, PAGE, pageOffer, holdPage, onPageOffer, placeOf, keepPlace } from './navigation.js';
+import { NAV_ROOTS, viewParent, visitOf, pageScroller, isDocumentScroll, syncDocumentScrollLock, isDocumentScrollLocked, pageOffer, holdPage, onPageOffer, placeOf, keepPlace } from './navigation.js';
 import { Fit } from './document.js';
 import { Hooks } from './tree.js';
-import { onMount, onEnd } from './rt.js';
+import { onMount, onEnd, Scrolls } from './rt.js';
 import { rowsWait } from './mount.js';
 
 /** The elements that may be the page's scroller: `<html data-scrolldocument>`
@@ -25,6 +25,9 @@ import { rowsWait } from './mount.js';
  * page takes the offset the inner scroller had, and the inner scroller the
  * page's, so a route the reader comes back to is where they left it and the
  * route beneath a push stays still while the push plays. */
+const PAGE = "data-exact-page-scroller", DOC = "data-scrolldocument", FRAME = "data-exact-frame", OFF = "data-exact-offpage", PSTACK = "data-exact-page-stack";
+const far = (x, y, a, b) => Math.abs(x - a) > 0.5 || Math.abs(y - b) > 0.5;
+const scrollWin = p => { if (far(globalThis.scrollX || 0, globalThis.scrollY || 0, p[0], p[1])) scrollTo(...p); };
 const Docs = new Set();
 let Marked = false, Page = null, PageRoute = null, Listening = false, Path = [], Offered = null, Stack = null, Navigation = null;
 const Scrolled = new WeakMap();
@@ -37,8 +40,10 @@ const Kept = new Map();
  * - `Sampled`: its place as an app's navigation is about to show another visit (router.js), taken before the tree
  *   update can change it, which the history owner keeps for the entry left once it moves to another (`left`).
  * - `Return`: the entry a Back, a Forward or the app's own `back` came back to (`at`), with the place it goes back to,
- *   if one is kept, and the person's scrolls then (`since`). It lasts until that page is shown with its data.
- * - `Own`: the place of a scroller kept beneath the route shown, which goes back there rather than to its entry's.
+ *   if one is kept (or the own place of a kept scroller shown again by that return), and the person's scrolls then
+ *   (`since`). It lasts until that page is shown with its data.
+ * - `Own`: transient place of a kept scroller shown again in the current commit, merged into `Return.place` if a return
+ *   follows and dropped otherwise.
  * - `Hold`: a place to keep over the browser's restoration (`echoed`).
  * - `Fresh`: a visit whose entry holds a new page not yet displayed (`{ id, at }`), consumed once on its projection so
  *   a retained scroller starts at its authored position instead of the replaced page's scroll.
@@ -124,14 +129,15 @@ const Places = {
   },
   /** Entry `at` is about to display visit `id` for the first time after its path changed while covered or on Back. */
   fresh(id, at) {
+    Own = null;
     Fresh = { id: String(id), at };
   },
-  /** A Back, a Forward or the app's own `back` came back to entry `at`. The page goes back to the entry's kept place,
-   * else to where the browser's own restoration puts it. */
+  /** A Back, a Forward or the app's own `back` came back to entry `at`. The page goes back to the kept scroller's own
+   * place if one was just shown again for it, else the entry's kept place, else the browser's own restoration. */
   arrived(at) {
-    Replaced = null;
-    Fresh = null;
-    Return = { at, place: Kept.get(at) ?? null, since: Navigation?.personScrolls };
+    Replaced = Fresh = null;
+    Return = { at, place: Own ?? Kept.get(at) ?? null, since: Navigation?.personScrolls };
+    Own = null;
   },
   /** A Back, a Forward or the app's own `back` came back to entry `at` with a new page in it (`replace(back(r), u)`,
    * or a page placed in the entry while covered), which its app placed as the Back or Forward's tree update ran (`now`),
@@ -160,6 +166,7 @@ const Places = {
    * no place. */
   renewed(from, to = Infinity) {
     Shown = true;
+    Own = null;
     for (const at of Kept.keys()) if (at >= from && at <= to) Kept.delete(at);
     if (Return?.at >= from && Return.at <= to) Return = null;
     if (Replaced !== null && Replaced >= from && Replaced <= to) Replaced = null;
@@ -175,10 +182,18 @@ const Places = {
 const manual = e => e.dataset?.scrollrestoration === "manual";
 /** The page's navigation root, or null where it has none. */
 const navigationRoot = () => (NAV_ROOTS ? document.querySelector?.("#exact-root [navigationBack]") ?? null : null);
-/** The `navigationKey` of the route that holds `e`. A page with no navigation root is the route of the visit on top,
+/** The router visit id (`data-exact-visit`) of `el`, falling back to `navigationKey` when unvisited. */
+const visitKey = el => {
+  const v = visitOf(el);
+  return v != null ? String(v) : el?.getAttribute?.("navigationKey") ?? null;
+};
+/** The visit id of the route that holds `e`. A page with no navigation root is the route of the visit on top,
  * as a website's page is the route of its location (LLP 1153 D5), and so takes the places a route does; null outside
  * every route of a page that has a root. */
-const routeOf = e => e.closest?.("[navigationKey]")?.getAttribute("navigationKey") ?? (navigationRoot() ? null : Top);
+const routeOf = e => {
+  const r = e.closest?.("[navigationKey]");
+  return r ? visitKey(r) : navigationRoot() ? null : Top;
+};
 const Scrolling = new Set();
 const hidden = e => {
   for (let a = e; a; a = a.parentElement) {
@@ -194,84 +209,101 @@ const dispatchDocScroll = (prop, ending) => ev => {
       Docs.delete(e);
       Scrolling.delete(e);
     } else if (pageScroller(e)) {
-      if (ending) {
-        if (Scrolling.has(e) && e[prop]?.size) targets.push([e, [...e[prop]]]);
-      } else {
-        Scrolling.add(e);
-        if (e[prop]?.size) targets.push([e, [...e[prop]]]);
-      }
+      if (!ending) Scrolling.add(e);
+      if ((!ending || Scrolling.has(e)) && e[prop]?.size) targets.push([e, [...e[prop]]]);
     }
   }
   if (ending) Scrolling.clear();
-  for (const [e, fns] of targets) {
-    for (const fn of fns) {
-      if (e[prop]?.has(fn) && pageScroller(e)) fn(ev);
-    }
-  }
+  for (const [e, fns] of targets) for (const fn of fns) if (e[prop]?.has(fn) && pageScroller(e)) fn(ev);
 };
 // Leaves a scroller whose own offsets the app writes or follows an inner one: as the page's, they would be the
 // window's (its scroll handlers hear the page's scrolls, `dispatchDocScroll`)
 const ownsScroll = e => "$scrollTop" in e || "$scrollLeft" in e || "$followEnd" in e || !!e.$list || e.$zoom != null;
-export function markDocument() {
-  if (Launched === undefined) { const root = navigationRoot(); Launched = root ? root.getAttribute("navigationKey") : Top; }
+export function markDocument(sync) {
+  if (Launched === undefined) { const root = navigationRoot(); Launched = root ? visitKey(root) : Top; }
   // `<html>` is served marked where the page rendered ahead scrolls the document. Once no row of that page waits to
   // be adopted, the mark is this view's to keep or take away: a page built in place of the one served, or a row built
   // afresh in it (mount.js), may have no such scroller. The first marks come before a box of that page is built, so
   // it is built under the root's `display` it keeps: under the served mark the shell lays the root out as a grid, and
   // a later change of `display` builds every box again. A row that waited is adopted outside a commit, so the mount
-  // runs the marks once the last is (mount.js `lazyDone`).
-  if (!Marked && !rowsWait()) Marked = !!document.documentElement?.hasAttribute?.("data-scrolldocument");
-  const offer = pageOffer(ownsScroll);
-  if (!Docs.size && !Marked && !Page && !offer) return;
+  // runs the marks once the last is (mount.js `settleSlice`).
+  const html = document.documentElement, waiting = rowsWait();
+  const wait = !Marked && waiting && html?.getAttribute?.(DOC) === "";
+  if (!sync && !Marked && !waiting) Marked = !!html?.hasAttribute?.(DOC);
+  const offer = sync || wait ? null : pageOffer(ownsScroll);
+  if (!Docs.size && (sync || !Marked && !Page && !offer)) return;
   const live = [];
   for (const e of Docs) {
     if (!e.isConnected) {
       Docs.delete(e);
       Scrolling.delete(e);
-    } else if (e.getAttribute("data-scrolldocument") === "true") (hidden(e) ? e.setAttribute("data-exact-offpage", "") : live.push(e));
-    else e.removeAttribute("data-exact-offpage");
+    } else if (e.getAttribute(DOC) === "true") (hidden(e) ? e.setAttribute(OFF, "") : live.push(e));
+    else e.removeAttribute(OFF);
   }
+  if (sync) { for (const e of live) e.removeAttribute(OFF); return; }
+  if (!live.length && wait) return;
   const offered = live.length ? null : offer?.scroller ?? null, page = live.length === 1 ? live[0] : offered;
   // Whether the realm scrolls a window, asked without reading how far: that read brings layout up to date.
   const scrolls = typeof globalThis.scrollTo === "function" && "scrollY" in globalThis;
   if ((live.length > 0 || offered) && !Listening && typeof addEventListener === "function") {
     Listening = true;
     const onScroll = dispatchDocScroll("$docScroll", false);
+    const onResize = () => {
+      padViewport();
+      const m = Marked ? html?.getAttribute?.(DOC) : null;
+      if (m != null) Path.map(frameExtra).forEach((x, i) => setFrameMin(Path[i], x, m));
+    };
     addEventListener("scroll", ev => {
       if (!isDocumentScrollLocked() && scrolls && isDocumentScroll(ev) && Page?.isConnected && pageScroller(Page)) Scrolled.set(Page, [scrollX, scrollY]);
       onScroll(ev);
     }, { passive: true });
     addEventListener("scrollend", dispatchDocScroll("$docScrollEnd", true), { passive: true });
-    addEventListener("resize", () => padViewport(), { passive: true });
-    globalThis.visualViewport?.addEventListener("resize", () => padViewport(), { passive: true });
+    addEventListener("resize", onResize, { passive: true });
+    globalThis.visualViewport?.addEventListener("resize", onResize, { passive: true });
   }
-  // Read both places before either scroller changes how it scrolls: the page's as it is, an inner scroller's as it last
-  // scrolled (`placeOf`)
+  // Read both places, scroll-padding, and content-box frame padding before mutating attributes (#3648).
   const carried = offered !== Offered && scrolls ? { left: Offered, from: [scrollX, scrollY], to: offered && placeOf(offered) } : null;
+  const nextMarked = live.length > 0 || !!offered;
+  const mode = !nextMarked ? null : offered ? "route" : "", wasMode = html?.getAttribute?.(DOC) ?? null;
+  const nextPadded = nextMarked && page?.isConnected ? page : null;
+  const prefetchedPadding = nextPadded && nextPadded !== Padded && !globalThis.__exactRender
+    ? (offered && nextPadded === offered && offer.held?.scrollPadding
+      ? offer.held.scrollPadding
+      : readScrollPadding(nextPadded))
+    : null;
+  const path = [];
+  for (let a = offered === offer?.route ? offered : page?.parentElement; a && a.id !== "exact-root"; a = a.parentElement) path.push(a);
+  const frameExtras = nextMarked ? path.map(a => (!Path.includes(a) || mode !== wasMode ? frameExtra(a) : null)) : null;
   if (offered !== Offered) { Offered?.removeAttribute(PAGE); offered?.setAttribute(PAGE, ""); }
   for (const e of live) {
-    e.removeAttribute("data-exact-offpage");
+    e.removeAttribute(OFF);
     e.$bootScroll = e.$bootScrollEnd = false;
+    if (!e.$jump) Scrolls.delete(e);
   }
   const was = Marked;
-  Marked = live.length > 0 || !!offered;
-  const mode = !Marked ? null : offered ? "route" : "";
-  if (document.documentElement?.getAttribute?.("data-scrolldocument") !== mode) mode === null ? document.documentElement?.removeAttribute?.("data-scrolldocument") : document.documentElement?.setAttribute?.("data-scrolldocument", mode);
+  Marked = nextMarked;
+  if (wasMode !== mode) mode === null ? html?.removeAttribute?.(DOC) : html?.setAttribute?.(DOC, mode);
   if (Marked !== was) Fit?.();
-  const path = [];
-  for (let a = page?.parentElement; a && a.id !== "exact-root"; a = a.parentElement) path.push(a);
-  for (const a of Path) if (!path.includes(a)) a.removeAttribute("data-exact-frame");
-  for (const a of path) if (!a.hasAttribute("data-exact-frame")) a.setAttribute("data-exact-frame", "");
+  for (const a of Path) if (!path.includes(a)) { a.removeAttribute(FRAME); setFrameMin(a, 0); }
+  for (let i = 0; i < path.length; i++) {
+    const a = path[i];
+    if (!a.hasAttribute(FRAME)) a.setAttribute(FRAME, "");
+    if (frameExtras?.[i] != null) setFrameMin(a, frameExtras[i], mode);
+  }
   Path = path;
   const stack = offered ? viewParent(offer.route) : null;
-  if (stack !== Stack) { Stack?.removeAttribute("data-exact-page-stack"); stack?.setAttribute("data-exact-page-stack", ""); Stack = stack; }
+  if (stack !== Stack) { Stack?.removeAttribute(PSTACK); stack?.setAttribute(PSTACK, ""); Stack = stack; }
   holdPage(offered ? offer : null);
   // A lock keeps the place of the page it locked, so it is let go before the page's scroller changes or shows another
   // route, and taken again once the page has its place
+  let winZero = carried && carried.from[0] === 0 && carried.from[1] === 0;
   const moveTo = (target, x, y) => {
-    const curX = target === globalThis ? (globalThis.scrollX || 0) : target.scrollLeft;
-    const curY = target === globalThis ? (globalThis.scrollY || 0) : target.scrollTop;
-    if (Math.abs(curX - x) > 0.5 || Math.abs(curY - y) > 0.5) target.scrollTo(x, y);
+    if (target === globalThis && winZero && !far(0, 0, x, y)) return;
+    if (target !== globalThis && target === carried?.left && !far(0, 0, x, y)) return;
+    if (far(target === globalThis ? (globalThis.scrollX || 0) : target.scrollLeft, target === globalThis ? (globalThis.scrollY || 0) : target.scrollTop, x, y)) {
+      if (target === globalThis) winZero = false;
+      target.scrollTo(x, y);
+    }
   };
   const route = page && routeOf(page);
   // Brought back: by a Back or Forward under way that lands on its entry, or to the entry come back to, whose visit
@@ -281,6 +313,10 @@ export function markDocument() {
   let fresh = Fresh != null && route === Fresh.id;
   let moved = Moved !== null && route === Moved.id && page !== Moved.placed && !(brought && (Navigation?.returning || pathOf(Navigation.entry?.url ?? "") === pathOf(Moved.url)));
   if (offered !== Offered || page && (Page !== page || route !== PageRoute) || fresh || moved) syncDocumentScrollLock([], { restore: false });
+  const keepOwn = to => {
+    Own = to && !Return ? to : null;
+    if (to && Return?.at === entry() && route === String(Navigation?.entry?.id)) Return.place = to;
+  };
   if (offered !== Offered) {
     if (carried?.left?.isConnected) { moveTo(carried.left, carried.from[0], carried.from[1]); keepPlace(carried.left, carried.from); }
     if ((fresh || moved) && offered) {
@@ -293,7 +329,7 @@ export function markDocument() {
       Own = null;
     } else {
       if (carried?.to) moveTo(globalThis, carried.to[0], carried.to[1]);
-      Own = offered && WasPage.has(offered) ? carried.to : null;
+      keepOwn(offered && WasPage.has(offered) ? carried?.to : null);
     }
     Offered = offered;
     // An authored scroller the page turns to instead takes its own place below
@@ -317,7 +353,7 @@ export function markDocument() {
       if (kept) { const to = Scrolled.get(page); moveTo(globalThis, to[0], to[1]); }
       else if (!back && (Shown || route !== Launched)) moveTo(globalThis, page.$scrollLeft ?? 0, page.$scrollTop ?? 0);
     }
-    Own = kept ? Scrolled.get(page) : null;
+    keepOwn(kept ? Scrolled.get(page) : null);
     Page = page;
     PageRoute = route;
   }
@@ -326,7 +362,7 @@ export function markDocument() {
   if (moved && page) Moved.placed = page;
   Sampled = null;
   const padded = Marked && Page?.isConnected ? Page : null;
-  if (padded !== Padded) padViewport(padded);
+  if (padded !== Padded) padViewport(padded, padded === nextPadded ? prefetchedPadding : null);
   syncDocumentScrollLock(offered ? [offered] : live);
 }
 
@@ -338,12 +374,11 @@ export function markDocument() {
  * the place later keep the reader's place by the browser's scroll anchoring (CSS Scroll Anchoring 1). */
 export function putBack() {
   if (Navigation?.settling) return;
+  Own = null;
   if (Hold) {
     const { place, since, page, id, url } = Hold;
     Hold = null;
-    if (Navigation?.personScrolls === since && Marked && page === Page && Page?.isConnected && shows(id, url)) {
-      if (Math.abs((globalThis.scrollX || 0) - place[0]) > 0.5 || Math.abs((globalThis.scrollY || 0) - place[1]) > 0.5) scrollTo(...place);
-    }
+    if (Navigation?.personScrolls === since && Marked && page === Page && Page?.isConnected && shows(id, url)) scrollWin(place);
   }
   if (!Return) return;
   if (entry() !== Return.at) {
@@ -352,26 +387,44 @@ export function putBack() {
   }
   if (!showing() || !Page?.isConnected || !Arrived()) return;
   // End the return once its page is shown with its data, so a scroller a later action mounts starts as any does
-  const { place, since } = Return, own = Own;
-  Return = Own = null;
-  if (place && Navigation?.personScrolls === since && Marked && !manual(Page)) {
-    const to = own ?? place;
-    if (Math.abs((globalThis.scrollX || 0) - to[0]) > 0.5 || Math.abs((globalThis.scrollY || 0) - to[1]) > 0.5) scrollTo(...to);
-  }
+  const { place, since } = Return;
+  Return = null;
+  if (place && Navigation?.personScrolls === since && Marked && !manual(Page)) scrollWin(place);
 }
+
+const EDGES = ["padding-top", "padding-bottom", "border-top-width", "border-bottom-width"];
+const styleOf = e => !globalThis.__exactRender && typeof getComputedStyle === "function" && e?.isConnected ? getComputedStyle(e) : null;
+const frameExtra = a => {
+  const s = a.hasAttribute?.("navigationKey") ? styleOf(a) : null;
+  return s?.boxSizing === "content-box" ? EDGES.reduce((n, k) => n + (parseFloat(s.getPropertyValue(k)) || 0), 0) : 0;
+};
+const setFrameMin = (a, ex, m) => {
+  const st = a.style, mh = "min-height", f = a.$fm;
+  if (ex > 0) {
+    a.$fm ??= st.getPropertyValue(mh);
+    st.setProperty(mh, `calc(${m ? "100svh" : "100%"} - ${ex}px)`, "important");
+  } else if (f != null) {
+    a.$fm = null;
+    f ? st.setProperty(mh, f) : st.removeProperty(mh);
+  }
+};
 
 const PADDING = ["scroll-padding-top", "scroll-padding-right", "scroll-padding-bottom", "scroll-padding-left"];
 let Padded = null;
+function readScrollPadding(page) {
+  const s = styleOf(page);
+  return s ? PADDING.map(name => s.getPropertyValue(name)) : null;
+}
 /** Copies the scroll padding of `page`, the scroller of the page the document scrolls, to `<html>`, or clears it. While
  * the document scrolls the page the viewport is the scroll container, and only a scroll container's padding applies
  * (CSS Scroll Snap 1), so a fragment, a `scrollIntoView` and the focus stop clear of a bar fixed over the page. Read
  * again on resize, where viewport units compute anew. */
-function padViewport(page = Padded) {
+function padViewport(page = Padded, values = null) {
   Padded = page;
   if (globalThis.__exactRender) return;
-  const html = document.documentElement, s = page?.isConnected ? getComputedStyle(page) : null;
-  for (const name of PADDING) {
-    const value = s?.getPropertyValue(name);
+  const html = document.documentElement, got = values ?? (page?.isConnected ? readScrollPadding(page) : null);
+  for (let i = 0; i < PADDING.length; i++) {
+    const name = PADDING[i], value = got?.[i];
     if (value && value !== "auto") {
       if (html?.style?.getPropertyValue?.(name) !== value) html?.style?.setProperty?.(name, value);
     } else if (html?.style?.getPropertyValue?.(name)) {
@@ -384,7 +437,7 @@ function track(e) {
   onMount(() => Docs.add(e));
   onEnd(() => {
     Docs.delete(e);
-    if (e.getAttribute?.('data-scrolldocument') === 'true') e.setAttribute('data-exact-offpage', '');
+    if (e.getAttribute?.(DOC) === "true") e.setAttribute(OFF, "");
   });
 }
 

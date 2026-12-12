@@ -3,9 +3,28 @@ import {checkSteadyResidency} from '../../render/tests/residency.mjs';
 import { proof, proofSDK } from '../../proof.mjs';
 import { crop, decodePng } from '../../../scripts/png.mjs';
 import {residencyProbe, checkResidency, checkTextureFamily, bakedTexture, foldedGlueModules} from '../../render/tests/residency.mjs';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { spawn } from 'node:child_process';
+import { storeBase } from '../../../scripts/agent-test.mjs';
+
+export function cliDriveArgs(host, out, pid = process.pid) {
+  const storage = host !== 'web'
+    ? `proof-${createHash('sha256').update(resolve(out)).digest('hex').slice(0, 12)}-${pid}`
+    : null;
+  return {
+    storage,
+    args: [
+      resolve(proofSDK, 'scripts/agent.mjs'),
+      host,
+      ...(storage ? ['--storage', storage, '--reset-storage'] : []),
+      '--json',
+      'tap play',
+      'state world:fox pose',
+    ],
+  };
+}
 
 export function foxPixels(image, screen, viewport) {
   // This proof's requested viewport is 16:9; native screenshots may scale it.
@@ -129,9 +148,16 @@ if (import.meta.main) await proof(import.meta, async ({pin, pinSave, open, check
   check('skipped animation tick holds the composed charm', equal((await attached.layout('world:charm')).entity.world.position,last));
   await attached.screenshot(resolve(out,`fox-mirrored-skipped-${host}.png`));
   await attached.close();
-  const cli = spawn('bun',[resolve(proofSDK,'scripts/agent.mjs'),host,'--json','tap play','state world:fox pose'],{env:process.env,stdio:['ignore','pipe','pipe']});
-  let stdout='',stderr=''; cli.stdout.on('data',b=>stdout+=b); cli.stderr.on('data',b=>stderr+=b);
-  const code=await new Promise((ok,reject)=>{cli.on('exit',ok);cli.on('error',reject);});
+  const { storage: cliStorage, args: cliArgs } = cliDriveArgs(host, out);
+  let stdout = '', stderr = '', code;
+  try {
+    const cli = spawn('bun', cliArgs, { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    cli.stdout.on('data', b => stdout += b); cli.stderr.on('data', b => stderr += b);
+    code = await new Promise((ok, reject) => { cli.on('exit', ok); cli.on('error', reject); });
+  } finally {
+    const base = cliStorage ? storeBase('com.exact.skinned-fixture', host) : null;
+    if (base) rmSync(resolve(base, cliStorage), { recursive: true, force: true });
+  }
   const replies=stdout.trim().split('\n').filter(Boolean).map(line=>{try{return JSON.parse(line);}catch{return null;}});
   check('literal CLI state world:fox pose forwards pose:true',code===0 && replies.some(r=>Array.isArray(r?.pose) && r.pose.length===24),stderr || stdout.slice(-300));
   // Live/host-only observations have no deterministic cross-host save identity.

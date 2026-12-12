@@ -75,12 +75,38 @@ extension NodeView {
     var tableSize: TableGrid.Size? {
         semanticTag == "table" ? presenter?.tableGrid.sizes[id] : nil
     }
+    /// Authored `aria-rowcount` on a `table`, winning over the mounted row count.
+    var authoredRowCount: Int? {
+        guard semanticTag == "table", let raw = props["accessibilityRowCount"], let n = Int(raw), n >= 0 else { return nil }
+        return n
+    }
+    /// Zero-based row index from authored `aria-rowindex` on a `tr`.
+    var authoredRowIndex: Int? {
+        guard semanticTag == "tr", let raw = props["accessibilityRowIndex"], let n = Int(raw), n >= 1 else { return nil }
+        return n - 1
+    }
+    /// Total row count of this `table`: authored `aria-rowcount` ahead of mounted rows.
+    var effectiveTableRowCount: Int? {
+        tableSize.map { authoredRowCount ?? $0.rows }
+    }
+    /// The `tr` this node is or stands inside, within the nearest `table`.
+    var owningTableRow: NodeView? {
+        if semanticTag == "tr" { return self }
+        guard let first = nodeSuperview else { return nil }
+        return sequence(first: first, next: \.nodeSuperview)
+            .prefix(while: { $0.semanticTag != "table" })
+            .first(where: { $0.semanticTag == "tr" })
+    }
+    private func resolvedTablePlace(_ place: TableGrid.Place) -> TableGrid.Place {
+        guard let row = owningTableRow?.authoredRowIndex else { return place }
+        return TableGrid.Place(table: place.table, row: row, rows: place.rows, column: place.column, columns: place.columns)
+    }
     /// Its place, when it is a `tr`, `td` or `th` that the `table` above it
     /// placed (a row outside any table is placed in an anonymous one).
     var tablePlace: TableGrid.Place? {
         guard ["tr", "td", "th"].contains(semanticTag), let place = presenter?.tableGrid.places[id],
               owningTable?.id == place.table else { return nil }
-        return place
+        return resolvedTablePlace(place)
     }
     var isTableCell: Bool { semanticTag == "td" || semanticTag == "th" }
     /// A `th` heads its row with `scope="row"`, else its column, as the
@@ -108,18 +134,20 @@ extension NodeView {
         }
         return nil
     }
-    /// Its rows and cells, each with its place: the views below it that it
-    /// placed, a table inside one of its cells aside.
+    /// Its rows and cells, each with its logical place: the views below it
+    /// that it placed, sorted in drawn order, a table inside a cell aside.
     var tableParts: [(view: NodeView, place: TableGrid.Place)] {
         guard tableSize != nil, let grid = presenter?.tableGrid else { return [] }
-        var parts: [(NodeView, TableGrid.Place)] = []
+        var parts: [(NodeView, TableGrid.Place, TableGrid.Place)] = []
         var stack = childNodes
         while let node = stack.popLast() {
             if node.semanticTag == "table" { continue }
-            if let place = grid.places[node.id], place.table == id { parts.append((node, place)) }
+            if let place = grid.places[node.id], place.table == id {
+                parts.append((node, place, node.resolvedTablePlace(place)))
+            }
             stack += node.childNodes
         }
-        return parts.sorted { ($0.1.row, $0.1.column) < ($1.1.row, $1.1.column) }
+        return parts.sorted { ($0.1.row, $0.1.column) < ($1.1.row, $1.1.column) }.map { ($0.0, $0.2) }
     }
     var tableRows: [NodeView] { tableParts.filter { $0.view.semanticTag == "tr" }.map(\.view) }
     var tableCells: [(view: NodeView, place: TableGrid.Place)] { tableParts.filter { $0.view.isTableCell } }
@@ -180,7 +208,7 @@ extension NodeView {
     // A table as `NSTableView` and WebKit serve one (the `NSAccessibilityTable`
     // protocol): its rows in the order it draws them, its columns, its
     // headers, and each cell's index ranges.
-    package override func accessibilityRowCount() -> Int { tableSize?.rows ?? super.accessibilityRowCount() }
+    package override func accessibilityRowCount() -> Int { effectiveTableRowCount ?? super.accessibilityRowCount() }
     package override func accessibilityColumnCount() -> Int { tableSize?.columns ?? super.accessibilityColumnCount() }
     package override func accessibilityRows() -> [Any]? { tableSize == nil ? super.accessibilityRows() : tableRows }
     package override func accessibilityVisibleRows() -> [Any]? { tableSize == nil ? super.accessibilityVisibleRows() : tableRows }
@@ -391,7 +419,14 @@ extension NodeView {
         return semanticTag == "th" ? [.staticText, .header] : .staticText
     }
     var derivedAccessibilityTraits: UIAccessibilityTraits {
-        tableCellTraits.union(isReorderAccessibilityButton ? .button : [])
+        var traits = tableCellTraits
+        if isReorderAccessibilityButton {
+            traits.insert(.button)
+            if pressedState != nil { traits.insert(.toggleButton) }
+            let current = props["accessibilityCurrent"].map { !["", "false"].contains($0) } ?? false
+            if props["accessibilitySelected"] == "true" || current { traits.insert(.selected) }
+        }
+        return traits
     }
     package override var accessibilityTraits: UIAccessibilityTraits {
         get { super.accessibilityTraits.union(derivedAccessibilityTraits) }
@@ -421,7 +456,7 @@ extension NodeView {
 // stands, as WebKit's elements do, so that VoiceOver reads a cell's place
 // wherever in it the cursor is. Any other node answers no table.
 extension NodeView: UIAccessibilityContainerDataTable, UIAccessibilityContainerDataTableCell {
-    package func accessibilityRowCount() -> Int { tableSize?.rows ?? 0 }
+    package func accessibilityRowCount() -> Int { effectiveTableRowCount ?? 0 }
     package func accessibilityColumnCount() -> Int { tableSize?.columns ?? 0 }
     package func accessibilityDataTableCellElement(forRow row: Int, column: Int) -> (any UIAccessibilityContainerDataTableCell)? {
         tableSize == nil ? nil : tableCell(row: row, column: column)

@@ -135,26 +135,23 @@ impl AppPath {
     }
 }
 
-/// Validate a single `app:/` component with uniform cross-platform rules.
+/// Validate a single `app:/` component with this platform's storage rules.
 ///
-/// Rejects empty segments, `.` and `..`, path separators (`/` and `\`), `:`,
-/// NUL and control characters, Windows wildcard/quote/redirect characters,
-/// trailing dots or spaces, Windows reserved device names, the internal
-/// `.exact-staging` directory, UTF-16 lengths over 255, and any component
-/// `std::path::Path` does not classify as a single `Component::Normal`.
+/// Rejects empty segments, `.` and `..`, `/`, NUL, and any component
+/// `std::path::Path` does not classify as a single `Component::Normal`. On
+/// Windows, also enforces Windows path component restrictions (matching
+/// `AppDirectories` in `ibex2`). `.exact-staging` is reserved only directly
+/// beneath an app root, checked by [`parse_app_path`] and [`parse_app_dir`].
 /// Percent signs (`%`) are treated literally and never URL-decoded.
 pub fn validate_component(part: &str) -> Result<(), AppPathError> {
-    if part.eq_ignore_ascii_case(".exact-staging") {
-        return Err(AppPathError::InvalidComponent);
-    }
-    exact_grants::WindowsPath::validate_component(part)
-        .map_err(|_| AppPathError::InvalidComponent)?;
-    let base = part
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ');
-    if matches!(base.to_ascii_uppercase().as_str(), "CONIN$" | "CONOUT$") {
+    validate_component_for(part, cfg!(windows))
+}
+
+fn validate_component_for(part: &str, windows: bool) -> Result<(), AppPathError> {
+    if windows {
+        exact_grants::WindowsPath::validate_component(part)
+            .map_err(|_| AppPathError::InvalidComponent)?;
+    } else if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\0']) {
         return Err(AppPathError::InvalidComponent);
     }
     let mut components = Path::new(part).components();
@@ -162,6 +159,18 @@ pub fn validate_component(part: &str) -> Result<(), AppPathError> {
         (Some(Component::Normal(_)), None) => Ok(()),
         _ => Err(AppPathError::InvalidComponent),
     }
+}
+
+fn parse_components(tail: &str) -> Result<Vec<String>, AppPathError> {
+    let mut components = Vec::new();
+    for (depth, part) in tail.split('/').enumerate() {
+        if depth == 0 && part.eq_ignore_ascii_case(".exact-staging") {
+            return Err(AppPathError::InvalidComponent);
+        }
+        validate_component(part)?;
+        components.push(part.to_string());
+    }
+    Ok(components)
 }
 
 /// Parse and validate a strict `app:/` file path (`app:/<root>/<file…>`).
@@ -190,11 +199,7 @@ pub fn parse_app_path(path: &str) -> Result<AppPath, AppPathError> {
         }
     };
     let root = AppRoot::parse(root_name).ok_or(AppPathError::UnknownRoot)?;
-    let mut components = Vec::new();
-    for part in tail.split('/') {
-        validate_component(part)?;
-        components.push(part.to_string());
-    }
+    let components = parse_components(tail)?;
     Ok(AppPath { root, components })
 }
 
@@ -221,11 +226,7 @@ pub fn parse_app_dir(path: &str) -> Result<AppPath, AppPathError> {
         }
         Some((root_name, tail)) => {
             let root = AppRoot::parse(root_name).ok_or(AppPathError::UnknownRoot)?;
-            let mut components = Vec::new();
-            for part in tail.split('/') {
-                validate_component(part)?;
-                components.push(part.to_string());
-            }
+            let components = parse_components(tail)?;
             Ok(AppPath { root, components })
         }
     }
@@ -374,11 +375,37 @@ mod tests {
             ("app:/tmp/..png", AppRoot::Tmp, &["..png"][..]),
             ("app:/data/100%25.txt", AppRoot::Data, &["100%25.txt"][..]),
             ("app:/data/café.txt", AppRoot::Data, &["café.txt"][..]),
+            // `.exact-staging` is reserved only directly beneath a root.
+            (
+                "app:/data/sub/.exact-staging",
+                AppRoot::Data,
+                &["sub", ".exact-staging"][..],
+            ),
+            (
+                "app:/data/sub/.EXACT-STAGING/x",
+                AppRoot::Data,
+                &["sub", ".EXACT-STAGING", "x"][..],
+            ),
         ] {
             let parsed = parse_app_path(input).unwrap_or_else(|e| panic!("{input}: {e}"));
             assert_eq!(parsed.root(), root);
             assert_eq!(parsed.components(), parts);
             assert_eq!(parsed.canonical(), input);
+        }
+
+        // Unix storage admits names Windows cannot hold (colons, trailing dots, device names).
+        #[cfg(not(windows))]
+        for unix_ok in [
+            "app:/data/a:b.txt",
+            "app:/data/a\\b.txt",
+            "app:/data/trailing.",
+            "app:/data/CON",
+            "app:/data/NUL.json",
+        ] {
+            assert!(
+                parse_app_path(unix_ok).is_ok(),
+                "Unix should allow {unix_ok:?}"
+            );
         }
 
         for bad in [
@@ -395,24 +422,32 @@ mod tests {
             "app:/data/./file.txt",
             "app:/data/../secret.txt",
             "app:/data/a/..",
-            "app:/data/a\\b.txt",
-            "app:/data/a:b.txt",
             "app:/data/a\0b.txt",
-            "app:/data/a\nb.txt",
-            "app:/data/file?.txt",
-            "app:/data/file*.txt",
-            "app:/data/trailing.",
-            "app:/data/trailing ",
-            "app:/data/CON",
-            "app:/data/con.txt",
-            "app:/data/NUL.json",
-            "app:/data/COM1",
-            "app:/data/LPT9.log",
-            "app:/data/CONIN$",
+            "app:/data/.exact-staging",
             "app:/data/.exact-staging/x",
             "app:/data/.EXACT-STAGING/x",
         ] {
             assert!(parse_app_path(bad).is_err(), "should reject {bad:?}");
+        }
+
+        for win_bad in [
+            "a\\b.txt",
+            "a:b.txt",
+            "a\nb.txt",
+            "file?.txt",
+            "file*.txt",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "con.txt",
+            "NUL.json",
+            "COM1",
+            "LPT9.log",
+        ] {
+            assert!(
+                validate_component_for(win_bad, true).is_err(),
+                "Windows should reject {win_bad:?}"
+            );
         }
 
         // Directories accept root and single trailing slash, but reject double slashes.
@@ -424,9 +459,16 @@ mod tests {
             parse_app_dir("app:/tmp/sub/").unwrap().canonical(),
             "app:/tmp/sub"
         );
+        assert_eq!(
+            parse_app_dir("app:/tmp/sub/.exact-staging/")
+                .unwrap()
+                .canonical(),
+            "app:/tmp/sub/.exact-staging"
+        );
         assert!(parse_app_dir("app:/").is_err());
         assert!(parse_app_dir("app:/tmp//").is_err());
         assert!(parse_app_dir("app:/tmp/../data").is_err());
+        assert!(parse_app_dir("app:/data/.exact-staging").is_err());
     }
 
     #[cfg(unix)]

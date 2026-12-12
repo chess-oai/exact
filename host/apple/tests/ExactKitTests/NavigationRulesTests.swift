@@ -570,6 +570,48 @@ final class MacShortcutTests: XCTestCase {
         }
     }
 
+    /// A key lists the commands once, however many there are, and parses no
+    /// declaration the host has kept parsed: the menu bar's pass validates
+    /// each item, and each validation listed every command. A changed
+    /// declaration is parsed once, at the next key that asks.
+    func testAKeyListsTheCommandsOnceAndParsesOnlyAChangedDeclaration() {
+        let presenter = Presenter(), window = window(presenter)
+        let previous = (NSApp.mainMenu, NSApp.windowsMenu, NSApp.helpMenu, NSApp.servicesMenu)
+        defer {
+            NSApp.mainMenu = previous.0; NSApp.windowsMenu = previous.1
+            NSApp.helpMenu = previous.2; NSApp.servicesMenu = previous.3; window.close()
+        }
+        var presses: [UInt32] = []
+        presenter.onPress = { presses.append($0) }
+        for (index, letter) in "abcdefghiklmnopqrstu".enumerated() {
+            _ = button(UInt32(index + 1), "View \(letter)", "Control+Meta+\(letter)", in: presenter)
+            _ = button(UInt32(index + 101), "File \(letter)", "Meta+Shift+\(letter)", in: presenter)
+        }
+        let bar = DevMenu.makeMenu(shortcuts: presenter.shortcuts, documents: false, develop: true)
+        NSApp.mainMenu = bar
+        let shortcuts = presenter.shortcuts
+        shortcuts.sync()
+        func work(_ body: () -> Void) -> [Int] {
+            let before = [shortcuts.testParses, shortcuts.testListings]
+            body()
+            return [shortcuts.testParses - before[0], shortcuts.testListings - before[1]]
+        }
+        let unhandled = event("j", window: window, modifiers: [], code: 38)
+        XCTAssertEqual(work {
+            XCTAssertFalse(shortcuts.perform(unhandled))
+            XCTAssertFalse(bar.performKeyEquivalent(with: unhandled))
+        }, [0, 1], "parses, listings")
+        let k = event("k", window: window, modifiers: [.command, .control], code: 40)
+        let j = event("j", window: window, modifiers: [.command, .control], code: 38)
+        XCTAssertEqual(work { XCTAssertTrue(shortcuts.perform(k)) }, [0, 1])
+        presenter.views[10]?.props["accessibilityKeyShortcuts"] = "Control+Meta+j"
+        XCTAssertEqual(work {
+            XCTAssertFalse(shortcuts.perform(k))
+            XCTAssertTrue(shortcuts.perform(j))
+        }, [1, 2])
+        XCTAssertEqual(presses, [10, 10])
+    }
+
     // LLP 1021 §5.3: ids place items even when the displayed menu is localized.
     func testExplicitMenuPlacementWithoutChordsAndLocalizedTitles() {
         let presenter = Presenter(), window = window(presenter)

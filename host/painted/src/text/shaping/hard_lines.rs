@@ -1,7 +1,39 @@
 //! Split the changed part of a field between hard-line boundaries in its previous layout.
-use super::{cache, HardLine, Run, ShapedSource, Spec, PARAGRAPH_BREAKS};
+use super::{cache, HardLine, Run, ShapedSource, Spec};
+use parley::{LineBreakContext, LineBreakOverrideFn};
 use std::borrow::Cow;
 use std::ops::Range;
+
+/// Chrome's line-break choices for ordinary paragraphs (LLP 1085.000 G6, #436):
+/// the table and control rules the text-flow walker uses, so the two paths
+/// break alike (`exact_textflow::chrome_break_for`).
+pub(super) fn chrome_break_override(preserves: bool) -> &'static LineBreakOverrideFn {
+    fn collapsed(cx: LineBreakContext) -> Option<bool> {
+        exact_textflow::chrome_break_for(
+            cx.before_before,
+            cx.before,
+            cx.after,
+            cx.after_ignored,
+            false,
+        )
+    }
+    fn preserved(cx: LineBreakContext) -> Option<bool> {
+        exact_textflow::chrome_break_for(
+            cx.before_before,
+            cx.before,
+            cx.after,
+            cx.after_ignored,
+            true,
+        )
+    }
+    static COLLAPSED: &LineBreakOverrideFn = &(collapsed as fn(LineBreakContext) -> Option<bool>);
+    static PRESERVED: &LineBreakOverrideFn = &(preserved as fn(LineBreakContext) -> Option<bool>);
+    if preserves {
+        PRESERVED
+    } else {
+        COLLAPSED
+    }
+}
 
 /// Whole lines before and after the replacement keep their shapes. Only
 /// the bytes between these slices need splitting in the new paragraph.
@@ -45,15 +77,14 @@ impl<'a> LineEdit<'a> {
             .partition_point(|line| line.start <= prefix)
             .saturating_sub(1);
         if first > 0 && lines[first].start == prefix {
-            // A new LF can complete the preceding CR. Truncating here can
-            // also remove the empty final line. Split that separator again.
+            // Truncating here can remove the empty final line. Split that separator again.
             let mut offset = prefix;
             let next = spec.runs.iter().find_map(|run| {
                 let byte = run.text.as_bytes().get(offset);
                 offset = offset.saturating_sub(run.text.len());
                 byte
             });
-            if matches!(next, None | Some(b'\n')) {
+            if next.is_none() {
                 first -= 1;
             }
         }
@@ -104,11 +135,11 @@ type Empties = Vec<(usize, usize)>;
 
 pub(in crate::text) type SplitLine<'a> = (usize, Cow<'a, str>, Pieces, Boxes, Empties);
 
-/// The paragraph's text split into hard lines as cosmic-text split it: at
-/// each paragraph separator (`\r\n` one), the last empty piece dropped,
-/// and one empty line for no text. Each line keeps its byte offset and
-/// pieces: (range in the line, run index). An inline box's run has no text,
-/// only its place in the line (LLP 1011.002), and so has a run with no text.
+/// The paragraph's text split into hard lines at line feeds only (CSS Text 3
+/// §4.1, #436): the last empty piece is dropped, with one empty line for no
+/// text. Each line keeps its byte offset and pieces: (range in the line, run
+/// index). An inline box's run has no text, only its place in the line (LLP
+/// 1011.002), and so has a run with no text.
 pub(super) fn hard_lines(spec: &Spec, bytes: Range<usize>) -> Vec<SplitLine<'_>> {
     #[cfg(test)]
     SPLIT_BYTES.set(SPLIT_BYTES.get() + bytes.len());
@@ -121,7 +152,6 @@ pub(super) fn hard_lines(spec: &Spec, bytes: Range<usize>) -> Vec<SplitLine<'_>>
     )];
     let mut offset = bytes.start;
     let mut run_start = 0;
-    let mut after_cr = false;
     for (index, run) in spec.runs.iter().enumerate() {
         let start = run_start;
         if run.inline.is_none() {
@@ -134,7 +164,6 @@ pub(super) fn hard_lines(spec: &Spec, bytes: Range<usize>) -> Vec<SplitLine<'_>>
             continue;
         }
         if run.inline.is_some() {
-            after_cr = false;
             let (_, text, _, boxes, _) = out.last_mut().expect("one line");
             boxes.push((text.len(), index));
             continue;
@@ -148,17 +177,13 @@ pub(super) fn hard_lines(spec: &Spec, bytes: Range<usize>) -> Vec<SplitLine<'_>>
         let hi = (bytes.end - start).min(run.text.len());
         let mut rest = &run.text[lo..hi];
         while !rest.is_empty() {
-            let split = rest.find(PARAGRAPH_BREAKS);
-            let (piece, sep) = match split {
-                Some(at) => {
-                    let ch = rest[at..].chars().next().expect("found");
-                    (&rest[..at], Some((at, ch)))
-                }
+            let split = rest.find('\n');
+            let (piece, at) = match split {
+                Some(at) => (&rest[..at], Some(at)),
                 None => (rest, None),
             };
-            let consumed = sep.map_or(rest.len(), |(at, ch)| at + ch.len_utf8());
+            let consumed = at.map_or(rest.len(), |at| at + 1);
             if !piece.is_empty() {
-                after_cr = false;
                 let (_, text, pieces, _, _) = out.last_mut().expect("one line");
                 let start = text.len();
                 if text.is_empty() {
@@ -168,17 +193,11 @@ pub(super) fn hard_lines(spec: &Spec, bytes: Range<usize>) -> Vec<SplitLine<'_>>
                 }
                 pieces.push((start..text.len(), index));
             }
-            match sep {
-                Some((at, ch)) => {
-                    // `\r\n` is one break.
+            match at {
+                Some(at) => {
                     let next = offset + consumed;
-                    if ch == '\n' && after_cr && piece.is_empty() {
-                        out.last_mut().expect("one line").0 = next;
-                    } else {
-                        out.push((next, Cow::Borrowed(""), Vec::new(), Vec::new(), Vec::new()));
-                    }
-                    after_cr = ch == '\r';
-                    rest = &rest[at + ch.len_utf8()..];
+                    out.push((next, Cow::Borrowed(""), Vec::new(), Vec::new(), Vec::new()));
+                    rest = &rest[at + 1..];
                 }
                 None => rest = "",
             }

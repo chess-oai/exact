@@ -114,7 +114,7 @@ impl<D: DataSource> Host<D> {
             self.follow(&href);
             return true;
         }
-        if self.handler(id, exact_plan::EventKind::Press).is_some() {
+        if self.link_for(id).is_some() || self.handler(id, exact_plan::EventKind::Press).is_some() {
             self.press_with(id, false);
             return true;
         }

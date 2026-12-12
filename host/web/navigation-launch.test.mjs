@@ -18,7 +18,7 @@ const at = (path, launch = path) => ({ location: new URL(path, 'http://127.0.0.1
 
 test('the router\'s drive parameters are the ones a drive opens its page with', () => {
   const facts = launchFacts({ formatLocale: 'en-GB', platform: 'ios', failFetch: 'https://api.example/' });
-  const page = agentPage(new URL('http://127.0.0.1:9/'), { facts, storage: 'drive', env: { EXACT_AUTH_FIXTURE: 'http://127.0.0.1:4400', EXACT_HATCHES: 'off' } });
+  const page = agentPage(new URL('http://127.0.0.1:9/'), { facts, storage: 'drive', env: { EXACT_AUTH_FIXTURE: 'http://127.0.0.1:4400', EXACT_HATCHES: 'off', EXACT_AGENT_COLD_CALL: '1' } });
   expect([...new Set(page.searchParams.keys())].sort()).toEqual([...agentParameters].sort());
 });
 

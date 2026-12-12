@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { androidNotificationResources, googleServices, resourceText, valuesDirectory } from './android-channels.mjs';
+import { androidGoogleServicesInputs, androidNotificationResources, googleServices, resourceText, valuesDirectory } from './android-channels.mjs';
 import { readPng } from './app-icons.mjs';
 import { encodePng } from './png.mjs';
 
@@ -100,6 +100,10 @@ test("google-services.json's client for the app becomes Firebase's string resour
   assert.equal(readFileSync(resolve(res, 'values/exact_google_services.xml'), 'utf8'), ['<resources>',
     '    <string name="google_app_id" translatable="false">1:2:android:3</string>',
     '    <string name="project_id" translatable="false">\\@p</string>', '</resources>', ''].join('\n'));
+
+  // `device.calls-push` without `device.notifications` still writes Firebase options and no channels.
+  assert.equal(androidNotificationResources({}, dir, res, { channels: undefined, firebase: { google_app_id: '1:9:android:calls' } }), null);
+  assert.deepEqual(files(res), ['values/exact_google_services.xml']);
 }));
 
 test('a strings table goes to its resource directory, and its text escapes as the resource compiler reads it', () => {
@@ -107,3 +111,24 @@ test('a strings table goes to its resource directory, and its text escapes as th
   assert.equal(resourceText(`<a & "b"> \\ ?q`), '&lt;a &amp; \\"b\\"> \\\\ ?q');
   assert.equal(resourceText('?q'), '\\?q');
 });
+
+test('androidGoogleServicesInputs tracks Firebase option files and higher-priority absences for push builds (#1326)', () => inDir((dir) => {
+  const file = (id) => JSON.stringify({ project_info: { project_number: '123', project_id: 'p1' }, client: [{ client_info: { mobilesdk_app_id: `1:123:android:${id}`, android_client_info: { package_name: id } }, api_key: [{ current_key: 'k1' }] }] });
+  const app = { dir, id: 'dev.exact.gate', manifest: { app: { id: 'dev.exact.gate' }, packages: {} } };
+  // An app that neither pushes nor uses device.calls-push records no Firebase files.
+  assert.deepEqual(androidGoogleServicesInputs(app, { compat: { reach: { rows: [] } }, extensions: {} }), []);
+  // An app with @exact/push tracks google-services.json beside app.json even when absent.
+  const pushOpts = { compat: { reach: { rows: [] }, embedded: { trust: 'production' } }, extensions: { push: '@exact/push' } };
+  assert.deepEqual(androidGoogleServicesInputs(app, pushOpts), [resolve(dir, 'google-services.json')]);
+  // With a configured path absent and google-services.json present, both are tracked (creating the configured path shadows the default).
+  writeFileSync(resolve(dir, 'google-services.json'), file('dev.exact.gate'));
+  const configured = { ...app, manifest: { ...app.manifest, packages: { '@exact/push': { android: { googleServices: 'ci/firebase.json' } } } } };
+  assert.deepEqual(androidGoogleServicesInputs(configured, pushOpts), [resolve(dir, 'ci/firebase.json'), resolve(dir, 'google-services.json')]);
+  // Once the configured path matches, only the file read is tracked.
+  mkdirSync(resolve(dir, 'ci'));
+  writeFileSync(resolve(dir, 'ci/firebase.json'), file('dev.exact.gate'));
+  assert.deepEqual(androidGoogleServicesInputs(configured, pushOpts), [resolve(dir, 'ci/firebase.json')]);
+  // `device.calls-push` without `@exact/push` uses `@exact/calls`'s config or google-services.json.
+  const callsOpts = { compat: { reach: { rows: [{ grant: 'device.calls-push' }] }, embedded: { trust: 'production' } }, extensions: { calls: '@exact/calls' } };
+  assert.deepEqual(androidGoogleServicesInputs(app, callsOpts), [resolve(dir, 'google-services.json')]);
+}));

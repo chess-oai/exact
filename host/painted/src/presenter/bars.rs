@@ -39,11 +39,12 @@ use super::*;
 use crate::paint::look::over;
 
 mod badge;
+mod hover;
 pub(super) mod look;
 mod sheet;
 use crate::paint::ripple::Ripple;
 pub use look::{Badge, BadgePicture, Bottom, Button, Tab, Target, Top, What};
-use look::{BarColors, Inputs, Layout, Lit, TitleOpacity};
+use look::{BarColors, BarInk, Inputs, Layout, Lit, TitleOpacity};
 
 /// The top app bar, as the shell names it.
 pub const TOP: i32 = 1;
@@ -66,12 +67,30 @@ struct Shown<P> {
 struct Seen {
     /// The top bar's scheme and the bottom bar's: each its node's.
     dark: [bool; 2],
+    contrast: bool,
     font_scale: f32,
     window: (f32, f32),
     edges: [f32; 4],
     /// The colours a bar is drawn in, light and dark, which a new palette
     /// changes.
-    colors: [[[u8; 4]; 8]; 2],
+    colors: [[[u8; 4]; 9]; 2],
+    /// Whether `-exact-secondary-label` is unset (light, dark), since moving
+    /// between unset fallback and an explicit override with identical RGBA
+    /// changes `subtitle_ink_on`'s Material baseline fallback.
+    secondary_unset: [bool; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SheetKey {
+    route: ViewId,
+    epoch: u64,
+    width_bits: u32,
+    scrolled: bool,
+    scroller: Option<ViewId>,
+    dark: bool,
+    backdrop: [u8; 4],
+    roles_gen: u64,
+    contrast: bool,
 }
 
 /// A bar's picture and its frame in the window.
@@ -96,6 +115,9 @@ pub(super) struct State {
     /// Decoded picture identities (`Arc::as_ptr`) for active top-bar badge
     /// pictures, so an avatar finishing decode repaints the top bar in place.
     pictures: Vec<(ViewId, usize)>,
+    /// Role table generation last read by `sync_bars`, outside `Seen` so an
+    /// unused role edit re-reads plans without forcing a repaint or dropping holds.
+    roles_gen: u64,
     seed: Option<([u8; 3], f32)>,
     seen: Option<Seen>,
     authored: [BarColors; 2],
@@ -108,8 +130,7 @@ pub(super) struct State {
     bottom: Option<Shown<Bottom>>,
     /// The top open modal sheet's projected bar, in window coordinates.
     sheet_top: Option<(ViewId, Shown<Top>)>,
-    /// Cache key `(route, epoch, width_bits, scrolled, scroller)` for `sheet_top` layout.
-    sheet_key: Option<(ViewId, u64, u32, bool, Option<ViewId>)>,
+    sheet_key: Option<SheetKey>,
     /// The target a finger holds: the bar, and its place among the targets.
     pressed: Option<(i32, usize)>,
     /// The ripple of the last target a finger held (LLP 1115.001 D9), and
@@ -119,6 +140,8 @@ pub(super) struct State {
     /// The target a TV remote's focus is on, lit as a held one is (LLP
     /// 1115.001.003 D4): the bar, and its place among the targets.
     focused: Option<(i32, usize)>,
+    /// The target a mouse or pen hovers in a bar's pane.
+    hovered: Option<(i32, usize)>,
     /// Moved on whenever a bar's picture or frame changes.
     revision: u32,
     /// The revision the shell was last told, whether the bars were the
@@ -130,13 +153,22 @@ impl State {
     /// A replacement invalidates node references held by the old bars.
     pub(super) fn replaced(&mut self) {
         self.read = None;
+        self.roles_gen = 0;
         self.pictures.clear();
         self.scroller = None;
         self.title_opacity = TitleOpacity::OPAQUE;
         self.sheet_top = None;
+        self.sheet_key = None;
         self.pressed = None;
         self.focused = None;
+        self.hovered = None;
         self.ripple = None;
+    }
+
+    /// A per-view scheme change happens outside the kernel epoch.
+    pub(super) fn invalidate_scheme(&mut self) {
+        self.read = None;
+        self.sheet_key = None;
     }
 }
 
@@ -294,31 +326,46 @@ impl<D: DataSource> Presenter<D> {
     }
 
     fn bar_colors(&self, id: Option<ViewId>, dark: bool) -> BarColors {
-        let Some(node) = id.and_then(|id| self.host.kernel().node(id)) else {
+        self.bar_colors_over(id, dark, || self.window_background())
+    }
+
+    fn bar_colors_over(
+        &self,
+        id: Option<ViewId>,
+        dark: bool,
+        backdrop: impl FnOnce() -> [u8; 4],
+    ) -> BarColors {
+        let kernel = self.host.kernel();
+        let Some(node) = id.and_then(|id| kernel.node(id)) else {
             return BarColors::default();
         };
         use exact_kernel::StyleId;
-        let _accent = crate::paint::accent_scope(&node);
-        let written = node.style.written;
-        let container = written.has(StyleId::BackgroundColor).then(|| {
-            let paint = crate::paint::rgba(
-                node.style
-                    .background_color
-                    .unwrap_or_else(|| node.text_color())
-                    .resolve(dark),
-            );
+        let has = |style: StyleId| node.style.written.has(style) && node.style.mask.has(style);
+        let (paint, authored_ink) = {
+            let _accent = crate::paint::tree_accent_scope(kernel, &node);
+            let paint = has(StyleId::BackgroundColor).then(|| {
+                crate::paint::rgba(
+                    node.style
+                        .background_color
+                        .unwrap_or_else(|| node.text_color())
+                        .resolve(dark),
+                )
+            });
+            let authored_ink = has(StyleId::TextColor)
+                .then(|| crate::paint::rgba(node.text_color().resolve(dark)));
+            (paint, authored_ink)
+        };
+        let container = paint.map(|paint| {
             let ground = if paint[3] == 255 {
                 paint
             } else {
-                over(paint, self.window_background())
+                over(paint, backdrop())
             };
             look::BarFill { paint, ground }
         });
-        let ink = if written.has(StyleId::TextColor) {
-            Some(crate::paint::rgba(node.text_color().resolve(dark)))
-        } else {
-            container.map(|fill| crate::paint::look::ink_on(fill.ground))
-        };
+        let ink = authored_ink.map(BarInk::Authored).or_else(|| {
+            container.map(|fill| BarInk::Derived(crate::paint::look::ink_on(fill.ground)))
+        });
         BarColors {
             container,
             ink,
@@ -332,7 +379,7 @@ impl<D: DataSource> Presenter<D> {
         [top, bottom.filter(|_| !self.sheet_open())].map(|id| {
             let id = id?;
             let colors = self.bar_colors(Some(id), self.dark_at(id));
-            let ink = colors.ink?;
+            let ink = colors.ink?.color();
             let light = crate::paint::look::ink_on(ink)[0] == 0;
             // Preserve a legible midtone when Android can draw only white or black.
             if let Some(fill) = colors.container.map(|f| f.paint).filter(|c| c[3] == 255) {
@@ -429,9 +476,7 @@ impl<D: DataSource> Presenter<D> {
         let row = shape::row(kernel, &node, false);
         // The colour its author wrote on it wins (LLP 1115: author >
         // platform); one it only inherits leaves Material's.
-        let _accent = crate::paint::accent_scope(&node);
-        let tint = (node.style.written.has(exact_kernel::StyleId::TextColor))
-            .then(|| crate::paint::rgba(node.text_color().resolve(dark)));
+        let tint = self.authored_text_color(Some(id));
         let item_badge = if badge.is_none() {
             kernel
                 .press_face(id)
@@ -517,6 +562,20 @@ impl<D: DataSource> Presenter<D> {
             .collect()
     }
 
+    /// The colour the author wrote directly on `id`, resolving roles and light-dark
+    /// in that node's own scheme; inherited or cleared text colour leaves the bar's role intact.
+    fn authored_text_color(&self, id: Option<ViewId>) -> Option<[u8; 4]> {
+        let id = id?;
+        let kernel = self.host.kernel();
+        let node = kernel.node(id)?;
+        (node.style.written.has(exact_kernel::StyleId::TextColor)
+            && node.style.mask.has(exact_kernel::StyleId::TextColor))
+        .then(|| {
+            let _accent = crate::paint::tree_accent_scope(kernel, &node);
+            crate::paint::rgba(node.text_color().resolve(self.dark_at(id)))
+        })
+    }
+
     fn top_plan(&self, r: &crate::navigation::RouteBar) -> Top {
         let kernel = self.host.kernel();
         // A readout (`role="status"`, LLP 1075.003 §9.15) is no
@@ -555,9 +614,11 @@ impl<D: DataSource> Presenter<D> {
                 .map_or(exact_kernel::Direction::Ltr, |node| {
                     node.computed_row(exact_kernel::StyleId::Direction, |s| s.direction)
                 }),
+            title_color: self.authored_text_color(r.shape.heading),
             subtitle_node,
             subtitle,
             subtitle_direction,
+            subtitle_color: self.authored_text_color(subtitle_node),
             up: r.pushed,
             leading: buttons(&r.shape.leading),
             trailing: buttons(&r.shape.trailing),
@@ -637,30 +698,34 @@ impl<D: DataSource> Presenter<D> {
         use super::palette::{material, Material};
         use super::top::look::Role;
         let colors = [false, true].map(|dark| {
-            let [a, b, c, d] = [
+            let [a, b, c, d, e] = [
                 Role::Surface,
                 Role::SurfaceContainer,
                 Role::OnSurface,
+                Role::OnSurfaceVariant,
                 Role::Primary,
             ]
             .map(|role| role.color(dark));
             // And those the navigation bar reads by Material's names.
-            let [e, f, g, h] = [
+            let [f, g, h, i] = [
                 Material::OnSurfaceVariant,
                 Material::SecondaryContainer,
                 Material::Secondary,
                 Material::OnSecondaryContainer,
             ]
             .map(|role| material(role, dark).unwrap_or_default());
-            [a, b, c, d, e, f, g, h]
+            [a, b, c, d, e, f, g, h, i]
         });
         let seen = Seen {
             dark,
+            contrast: crate::paint::look::contrast().is_some(),
             font_scale,
             window,
             edges: safe,
             colors,
+            secondary_unset: [false, true].map(look::ink::secondary_label_unset),
         };
+        let roles_gen = exact_kernel::style::roles::generation();
         let pictures = self.sync_bar_badge_images();
         let title_opacity = self.current_top_title_opacity();
         let title_opacity_changed = self.bars.title_opacity != title_opacity;
@@ -669,8 +734,14 @@ impl<D: DataSource> Presenter<D> {
         // The same look as before: a bar that says the same is not
         // measured again, so a commit elsewhere in the tree shapes no text.
         let same = self.bars.seen.as_ref() == Some(&seen);
+        let same_geometry = self.bars.seen.as_ref().is_some_and(|prev| {
+            prev.font_scale == seen.font_scale
+                && prev.window == seen.window
+                && prev.edges == seen.edges
+        });
         let inks = std::mem::take(&mut self.bars.ink_changed);
         if same
+            && self.bars.roles_gen == roles_gen
             && !inks.contains(&true)
             && !seed_changed
             && self.bars.authored == authored
@@ -772,7 +843,7 @@ impl<D: DataSource> Presenter<D> {
                 }
             });
         }
-        (self.bars.read, self.bars.seen) = (Some(read), Some(seen));
+        (self.bars.read, self.bars.seen, self.bars.roles_gen) = (Some(read), Some(seen), roles_gen);
         self.bars.pictures = pictures;
         if top_changed || bottom_changed {
             let valid = |which: i32, idx: usize| match which {
@@ -780,14 +851,14 @@ impl<D: DataSource> Presenter<D> {
                     old_top.as_ref().or(self.bars.top.as_ref()),
                     self.bars.top.as_ref(),
                     top_changed,
-                    same,
+                    same_geometry,
                     idx,
                 ),
                 BOTTOM => keep_target(
                     old_bottom.as_ref().or(self.bars.bottom.as_ref()),
                     self.bars.bottom.as_ref(),
                     bottom_changed,
-                    same,
+                    same_geometry,
                     idx,
                 ),
                 _ => false,
@@ -901,13 +972,14 @@ impl<D: DataSource> Presenter<D> {
         }
         let text = self.text.clone();
         let (now, still) = self.bar_clock();
-        let (ripple, focused) = (self.bars.ripple, self.bars.focused);
+        let (ripple, focused, hovered) = (self.bars.ripple, self.bars.focused, self.bars.hovered);
         let lit = |which: i32| -> Option<Lit> {
             match ripple.filter(|r| r.0 == which) {
                 Some((_, index, r)) => Some((index, Some((r, now, still)))),
                 None => focused.filter(|f| f.0 == which).map(|f| (f.1, None)),
             }
         };
+        let hovered_for = |which: i32| hovered.filter(|h| h.0 == which).map(|h| h.1);
         let px = |v: f32| (v * scale).round() as i32;
         let title_opacity = self.bars.title_opacity;
         let painter = self.bars.painter.as_mut()?;
@@ -924,16 +996,17 @@ impl<D: DataSource> Presenter<D> {
                 continue;
             };
             let stream = painter.record(layout.size, scale, &mut |backend| {
-                if which == TOP {
-                    layout.paint_with_title_opacity(
-                        backend,
-                        &mut text.borrow_mut(),
-                        lit(which),
-                        title_opacity,
-                    )
-                } else {
-                    layout.paint(backend, &mut text.borrow_mut(), lit(which))
-                }
+                layout.paint_bar(
+                    backend,
+                    &mut text.borrow_mut(),
+                    lit(which),
+                    hovered_for(which),
+                    if which == TOP {
+                        title_opacity
+                    } else {
+                        TitleOpacity::OPAQUE
+                    },
+                )
             });
             out[0] += 1;
             out.extend([
@@ -1083,6 +1156,9 @@ impl<D: DataSource> Presenter<D> {
                 *m = pointer::tool_device(tool)
                     .unwrap_or(PointerKind::Touch)
                     .bit();
+                if pointer::tool_device(tool) != Some(PointerKind::Mouse) {
+                    self.clear_bar_hover(which);
+                }
             }
             2 if tool != 0 && self.pressed & bit != 0 => *m = (tool as u8) & 3,
             1 | 3 => {
@@ -1091,23 +1167,49 @@ impl<D: DataSource> Presenter<D> {
             }
             _ => {}
         }
-        // Under a sheet the bars are the page's, under its scrim, and inert.
+        // Under a sheet or modal box the bars are the page's, under its scrim, and inert.
         if self.sheet_open() {
             return;
         }
-        self.sync_bars();
-        let at = match which {
-            TOP => self.bars.top.as_ref().map(|s| &s.layout),
-            BOTTOM => self.bars.bottom.as_ref().map(|s| &s.layout),
-            _ => None,
+        if self.alert_inert() {
+            if action == 0 {
+                if self.dismissible_alert().is_some_and(|a| !a.modal) {
+                    if self.dismiss_popovers_for(None, now) {
+                        self.executor.notify();
+                    }
+                } else if self.alert_light_dismiss() {
+                    self.alert_close_request(now);
+                    self.executor.notify();
+                }
+            }
+            return;
         }
-        .and_then(|layout| {
-            let index = layout.target_at(x, y)?;
-            let target = layout.targets[index];
-            target
-                .enabled
-                .then_some((index, target.what, target.held_at(x, y)))
-        });
+        let lookup = |p: &mut Self| {
+            p.sync_bars();
+            match which {
+                TOP => p.bars.top.as_ref().map(|s| &s.layout),
+                BOTTOM => p.bars.bottom.as_ref().map(|s| &s.layout),
+                _ => None,
+            }
+            .and_then(|layout| {
+                let index = layout.target_at(x, y)?;
+                let target = layout.targets[index];
+                target
+                    .enabled
+                    .then_some((index, target.what, target.held_at(x, y)))
+            })
+        };
+        let mut at = lookup(self);
+        if action == 0 {
+            let node = at.and_then(|(_, what, _)| match what {
+                What::Item(id) | What::Tab(id) => Some(id),
+                What::Up => None,
+            });
+            if self.dismiss_popovers_for(node, now) {
+                self.executor.notify();
+                at = lookup(self);
+            }
+        }
         let at = at.map(|(index, what, point)| {
             if action == 0 {
                 let now = now.max(self.host.now());
@@ -1266,9 +1368,45 @@ impl<D: DataSource> Presenter<D> {
         if !target.enabled {
             return Some(Err(format!("view {id} is disabled in the {name} bar")));
         }
+        let now = self.host.now();
+        let node = match target.what {
+            What::Item(n) | What::Tab(n) => Some(n),
+            What::Up => None,
+        };
+        if self.dismiss_popovers_for(node, now) {
+            self.sync_bars();
+            let Some((_, live)) = self.bar_target(id) else {
+                return Some(Ok(format!("{{\"tapped\":{id},\"bar\":\"{name}\"}}")));
+            };
+            if !live.enabled {
+                return Some(Ok(format!("{{\"tapped\":{id},\"bar\":\"{name}\"}}")));
+            }
+        }
         let sample = ptr.then_some(((0., 0.), (1, pointer::HOST_POINTER_KIND.label())));
-        self.bar_choose(target.what, sample, self.host.now());
+        self.bar_choose(target.what, sample, now);
         Some(Ok(format!("{{\"tapped\":{id},\"bar\":\"{name}\"}}")))
+    }
+
+    /// Each projected bar's label, frame in page coordinates, and whether it sits
+    /// along the top edge.
+    pub(super) fn bar_frames_in_page(&mut self) -> Vec<(&'static str, Rect4, bool)> {
+        self.sync_bars();
+        let (ox, oy) = self.page_origin();
+        let to_page = |f: [f32; 4]| (f[0] - ox, f[1] - oy, f[2], f[3]);
+        let mut out = Vec::new();
+        if self.sheet_open() {
+            if let Some((_, shown)) = self.bars.sheet_top.as_ref() {
+                out.push(("Material sheet top app bar", to_page(shown.frame), true));
+            }
+            return out;
+        }
+        if let Some(shown) = self.bars.top.as_ref() {
+            out.push(("Material top app bar", to_page(shown.frame), true));
+        }
+        if let Some(shown) = self.bars.bottom.as_ref() {
+            out.push(("Material navigation bar", to_page(shown.frame), false));
+        }
+        out
     }
 
     /// The bars for the agent's `state`: each one's frame in the window,

@@ -244,20 +244,20 @@ fn boot_kept(ready: bool) -> Runner<Later> {
 fn a_kept_answer_the_boot_showed_keeps_the_boots_lineage() {
     let mut r = boot_kept(false);
     assert!(
-        r.origins.boot_asked.contains(&0),
+        r.origins.tables.boot_asked().contains(&0),
         "{:?}",
         r.journal().collect::<Vec<_>>()
     );
     assert!(r.data_ready().unwrap().is_none());
     assert!(
-        r.origins.boot_asked.contains(&0),
+        r.origins.tables.boot_asked().contains(&0),
         "an unready call keeps it"
     );
     r.data().0 = true;
     r.data_ready().unwrap();
     let asked = r.asked_cause(0).expect("the activation asked it");
     assert!(asked.independent() && asked == Cause::person());
-    assert!(!r.origins.boot_asked.contains(&0));
+    assert!(!r.origins.tables.boot_asked().contains(&0));
 }
 
 /// A source whose queue merges a waiting send into the one that replaces it,
@@ -397,7 +397,7 @@ fn a_row_the_boot_did_not_answer_falls_back_without_lineage() {
         "component App\n  resource level = load(1) as shape number\n  view\n    text \"x\"\n";
     let mut r = boot(LATE, false);
     r.forget_deferred(0);
-    r.origins.boot_asked.remove(&0);
+    r.origins.tables.remove_boot_asked(0);
     r.data().0 = true;
     r.data_ready().unwrap();
     assert_eq!(requests(&mut r), [(APP, false)]);
@@ -410,17 +410,24 @@ fn the_lineage_tables_follow_the_checkpoint_and_the_row() {
     let mut r = boot_kept(false);
     r.note_untraced_ask(0);
     let waited = vec![Value::str("")];
-    r.origins.waiting_at_activation.insert(0, waited.clone());
+    r.origins
+        .tables
+        .insert_waiting_at_activation(0, waited.clone());
     let saved = r.origins_saved();
     r.forget_resource_row(0);
     assert!(
-        !r.origins.waiting_at_activation.contains_key(&0),
+        !r.origins.tables.waiting_at_activation().contains_key(&0),
         "a recycled row is no ask that waited"
     );
-    assert!(!r.origins.boot_asked.contains(&0) && !r.origins.untraced.contains(&0));
+    assert!(
+        !r.origins.tables.boot_asked().contains(&0) && !r.origins.tables.untraced().contains(&0)
+    );
     r.origins_restore(saved);
-    assert!(r.origins.boot_asked.contains(&0) && r.origins.untraced.contains(&0));
-    assert_eq!(r.origins.waiting_at_activation.get(&0), Some(&waited));
+    assert!(r.origins.tables.boot_asked().contains(&0) && r.origins.tables.untraced().contains(&0));
+    assert_eq!(
+        r.origins.tables.waiting_at_activation().get(&0),
+        Some(&waited)
+    );
 }
 
 /// An ask the boot left waiting records the boot's cause, lineage and all,
@@ -430,9 +437,9 @@ fn the_lineage_tables_follow_the_checkpoint_and_the_row() {
 fn a_waiting_ask_records_the_boots_lineage_and_a_closed_one_none() {
     const GATED: &str = "component App\n  state open = false\n  resource early = load(1) as shape number\n  resource late = load(2) when open as shape number\n  action go\n    open = true\n  view\n    text \"x\"\n";
     let r = boot(GATED, false);
-    assert!(r.origins.boot_asked.is_empty());
-    assert!(r.origins.deferred[&0].0.independent());
-    assert!(!r.origins.deferred.contains_key(&1) && r.asked_cause(1).is_none());
+    assert!(r.origins.tables.boot_asked().is_empty());
+    assert!(r.origins.tables.deferred()[&0].0.independent());
+    assert!(!r.origins.tables.deferred().contains_key(&1) && r.asked_cause(1).is_none());
 }
 
 /// A host's event kind marks a person's act in its high bit; the decoders
@@ -503,10 +510,10 @@ fn a_closed_gate_or_a_given_up_reask_drops_the_untraced_ask() {
     let mut r = boot(PRESS, true);
     r.note_untraced_ask(0);
     r.forget_deferred(0);
-    assert!(!r.origins.untraced.contains(&0));
+    assert!(!r.origins.tables.untraced().contains(&0));
     r.note_untraced_ask(0);
     r.give_up(&[0], &crate::RunnerError::Cycle);
-    assert!(!r.origins.untraced.contains(&0));
+    assert!(!r.origins.tables.untraced().contains(&0));
 }
 
 /// A reader the launch left closed is stale, as `seed_kept` marks a kept
@@ -542,7 +549,7 @@ fn an_activation_with_only_dormant_rows_has_no_lineage() {
     let mut r = boot(DORMANT, false);
     r.resources[0].stale = true;
     // Even one whose stand-in the boot showed, which takes the boot's lineage.
-    r.origins.boot_asked.insert(0);
+    r.origins.tables.insert_boot_asked(0);
     let cause = r.ready_cause(&[0], false);
     assert!(!cause.independent());
     assert_eq!(cause, Cause::person(), "its authority as before");
@@ -555,8 +562,8 @@ fn an_untraced_last_ask_holds_the_activations_reask() {
     const LATE: &str =
         "component App\n  resource level = load(1) as shape number\n  view\n    text \"x\"\n";
     let mut r = boot(LATE, false);
-    assert!(r.origins.deferred[&0].0.independent());
-    r.origins.asked.insert(0, Cause::person());
+    assert!(r.origins.tables.deferred()[&0].0.independent());
+    r.origins.tables.insert_asked(0, Cause::person());
     r.data().0 = true;
     r.data_ready().unwrap();
     assert_eq!(requests(&mut r), [(APP, false)]);

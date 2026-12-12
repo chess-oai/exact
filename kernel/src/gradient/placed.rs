@@ -159,7 +159,6 @@ impl Gradient {
             // Chrome paints the last stop for a zero-length repetition.
             let stop = *self.stops.last().unwrap();
             let mut solid = self.clone();
-            solid.modern_schemes = 0;
             solid.stops = [0.0, 100.0].map(|at| Stop { at, ..stop }).to_vec();
             return Err(solid);
         }
@@ -205,7 +204,6 @@ impl Gradient {
             (sums[3] * 255.0).round() as u8,
         ));
         self.interpolation = None;
-        self.modern_schemes = 0;
         self.stops = [0.0, 100.0]
             .map(|at| Stop {
                 at,

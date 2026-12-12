@@ -423,15 +423,27 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Swappable<D> {
         }
     }
 
+    fn sequence_advanced(&mut self, key: &str, order: &str) -> bool {
+        self.embedded
+            .as_mut()
+            .is_some_and(|e| e.sequence_advanced(key, order))
+    }
+
     fn set_document_owner(&mut self, owner: u64) {
         if let Some(embedded) = &mut self.embedded {
             embedded.set_document_owner(owner);
         }
     }
 
-    fn render_web(&mut self) {
+    fn rendering_document(&self) -> bool {
+        self.embedded
+            .as_ref()
+            .is_some_and(DataSource::rendering_document)
+    }
+
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
         if let Some(embedded) = &mut self.embedded {
-            embedded.render_web();
+            embedded.render_web(render);
         }
     }
 
@@ -570,6 +582,31 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Swappable<D> {
     fn forgotten(&mut self, store: &exact_runner::Store, in_flight: &[exact_runner::InFlight<'_>]) {
         if let Some(embedded) = &mut self.embedded {
             embedded.forgotten(store, in_flight);
+            return;
+        }
+        if self.executor.is_none() {
+            return;
+        }
+        let Ok(request) = abi::forgotten_request(store, in_flight) else {
+            return;
+        };
+        let ctx = CallContext {
+            clock_ms: store.clock_ms(),
+            epoch_at_zero: store.epoch_at_zero(),
+            allow_ambient: true,
+        };
+        let ok = self.run_with(|engine| {
+            let (bytes, obs) = engine.call_with(&request, ctx)?;
+            abi::unit_reply(&bytes)?;
+            Ok(obs)
+        });
+        if let Ok(obs) = ok {
+            if obs.clock {
+                store.observe_clock();
+            }
+            if obs.entropy {
+                store.observe_entropy();
+            }
         }
     }
     fn dispatch(&mut self, token: u64, store: &Store) -> exact_runner::Dispatch {

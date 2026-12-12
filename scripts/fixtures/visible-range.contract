@@ -1,0 +1,22 @@
+component App
+  state start = -1
+  state end = -1
+  state calls = 0
+  state count = 400
+  action shown(s: number, e: number)
+    start = s
+    end = e
+    calls = calls + 1
+  action setCount(n: number)
+    count = n
+  view
+    column width="100%" height="100%"
+      row height=40
+        text `${start}:${end}:${calls}` testId="status"
+        button "clear" press=setCount(0) testId="clear"
+        button "two" press=setCount(2) testId="two"
+        button "ten" press=setCount(10) testId="ten"
+      list id="grid" testId="grid" virtualized=true flex=1 min-height=0 estimated-item-height=100 visiblerangechange=shown
+        for r in range(count) key=r
+          box height=100
+            text `${r}`

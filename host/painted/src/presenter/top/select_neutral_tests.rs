@@ -520,4 +520,150 @@ component App
         );
         assert!(p.display_complete(&f2));
     }
+
+    disabled_select_absorbs_clicks_over_acknowledged_menu_until_closing_frame_ack();
+    non_back_auxiliary_mouse_buttons_over_neutral_select_are_absorbed();
+}
+
+/// Disabling `<select>` while its painted list is open retires `self.menu`,
+/// yet clicks and taps inside the last acknowledged frame's painted menu
+/// rectangle must be absorbed (choosing no option and pressing nothing beneath)
+/// until a frame without the menu is acknowledged.
+fn disabled_select_absorbs_clicks_over_acknowledged_menu_until_closing_frame_ack() {
+    let source = r##"component App
+  state value = "a"
+  state off = false
+  state events = ""
+  action choose(v: string)
+    value = v
+    events = `${events}choose:${v} `
+  action disableSelect
+    off = true
+  action hitCovered
+    events = `${events}covered `
+  action hitOutside
+    events = `${events}outside `
+  view
+    box testId="page" position="relative" width="100%" height="100%"
+      select value=value disabled=off change=choose testId="pick" position="absolute" left=10 top=10 width=140 height=32
+        option "Alpha" value="a"
+        option "Beta" value="b"
+      button "Covered" press=hitCovered testId="covered" position="absolute" left=20 top=70 width=60 height=20
+      button "Disable" press=disableSelect testId="disable" position="absolute" left=220 top=10 width=80 height=32
+      button "Outside" press=hitOutside testId="outside" position="absolute" left=220 top=160 width=80 height=32
+"##;
+    let mut p = boot_presenter(&crate::test_plan(source), "neutral", (360., 400.));
+    let f0 = p.display_frame().unwrap();
+    assert!(p.display_complete(&f0));
+    let (page, select, covered, disable, outside) = (
+        named(&p, "page"),
+        named(&p, "pick"),
+        named(&p, "covered"),
+        named(&p, "disable"),
+        named(&p, "outside"),
+    );
+    let (sx, sy) = p.box_of(select).unwrap().center();
+    click(&mut p, sx, sy);
+    p.run_commands(|| ());
+    let f1 = p.display_frame().unwrap();
+    assert!(p.display_complete(&f1));
+    let (cx, cy) = p.box_of(covered).unwrap().center();
+    assert_eq!(p.menu_choice_at(cx, cy).map(|c| c.value), Some("b".into()));
+
+    // Disable `<select>` without presenting/acknowledging the closing frame.
+    assert!(
+        p.host
+            .dispatch_at(disable, Event::Press, p.host.now())
+            .is_none()
+            && p.after_commit().is_none()
+    );
+    assert!(p.menu.is_none());
+
+    // Pointer click inside the still-acknowledged menu rect must neither pick Beta nor hit Covered.
+    click(&mut p, cx, cy);
+    p.run_commands(|| ());
+    assert!(
+        slot(&p, "value") == "a" && slot(&p, "events").is_empty(),
+        "click over stale acknowledged menu must be absorbed, got {:?}",
+        slot(&p, "events")
+    );
+    // Addressed plain tap on Covered and explicit tap inside page over Covered must not hit Covered.
+    assert!(p.tap(covered).unwrap_err().contains("covered"));
+    assert!(p.tap_at(covered, Some((4., 4.))).is_err());
+    let (pl, pt, ..) = p.box_of(page).unwrap().rect;
+    p.tap_at(page, Some((cx - pl, cy - pt))).unwrap();
+    p.run_commands(|| ());
+    assert!(
+        slot(&p, "value") == "a" && slot(&p, "events").is_empty(),
+        "tap_at over stale acknowledged menu must not reach covered button"
+    );
+    // Right-click inside the stale acknowledged menu rect is also absorbed.
+    let now = p.host.now();
+    assert!(!p.pointer_aux(2, true, cx, cy, now));
+    assert!(!p.pointer_aux(2, false, cx, cy, now + 1.));
+    // Unobstructed button outside the menu rect remains clickable.
+    p.tap(outside).unwrap();
+    p.run_commands(|| ());
+    assert_eq!(slot(&p, "events"), "outside ");
+
+    // Once the closing frame (without the menu) is acknowledged, Covered becomes reachable again.
+    let f2 = p.display_frame().unwrap();
+    assert!(p.display_complete(&f2));
+    click(&mut p, cx, cy);
+    p.run_commands(|| ());
+    assert_eq!(slot(&p, "events"), "outside covered ");
+    p.tap(covered).unwrap();
+    p.run_commands(|| ());
+    assert_eq!(slot(&p, "events"), "outside covered covered ");
+}
+
+/// Non-back auxiliary mouse buttons (right, middle, forward) over a neutral
+/// painted select list must be absorbed rather than firing `pointerdown` /
+/// `pointerup` on the underlying dialog.
+fn non_back_auxiliary_mouse_buttons_over_neutral_select_are_absorbed() {
+    let aux_src = holder_source(true)
+        .replace(
+            "  view\n",
+            "  action pointerDown(e: PointerEvent)\n    events = `${events}down:${e.button} `\n  action pointerUp(e: PointerEvent)\n    events = `${events}up:${e.button} `\n  view\n",
+        )
+        .replace(
+            "dialog close=closed",
+            "dialog close=closed pointerdown=pointerDown pointerup=pointerUp height=160",
+        );
+    let mut p = boot_presenter(&crate::test_plan(&aux_src), "neutral", (360., 400.));
+    let holder = open_holder(&mut p, "neutral", true);
+    let select = named(&p, "pick");
+    open_list(&mut p, select, "neutral");
+    let before = slot(&p, "events");
+    let (x, y) = painted_beta(&p);
+    let mut now = p.host.now();
+    for bit in [2u32, 4, 16] {
+        assert!(
+            !p.pointer_aux(bit, true, x, y, now),
+            "aux down bit {bit} over painted menu"
+        );
+        assert!(
+            !p.pointer_aux(bit, false, x, y, now + 1.),
+            "aux up bit {bit} over painted menu must not report page release"
+        );
+        now += 2.;
+    }
+    settle(&mut p);
+    assert!(
+        p.menu == Some(select)
+            && p.alert_mode(holder) == Some(true)
+            && slot(&p, "events") == before,
+        "underlying dialog must hear no pointerdown/pointerup: {:?}",
+        slot(&p, "events")
+    );
+    // Mouse Back still closes the painted list without reaching the dialog.
+    assert!(!p.pointer_aux(8, true, x, y, now));
+    assert!(p.pointer_aux(8, false, x, y, now + 1.));
+    settle(&mut p);
+    assert!(p.menu.is_none() && p.alert_mode(holder) == Some(true) && slot(&p, "events") == before);
+    // Once the list is closed, right-click at the same point reaches the dialog.
+    assert!(!p.pointer_aux(2, true, x, y, now + 2.));
+    assert!(p.pointer_aux(2, false, x, y, now + 3.));
+    settle(&mut p);
+    assert_eq!(slot(&p, "events"), format!("{before}down:2 up:2 "));
 }

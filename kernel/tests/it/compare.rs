@@ -1341,3 +1341,54 @@ fn segment_edges_stay_wide_until_the_whole_calculation_resolves() {
         }
     }
 }
+
+#[test]
+fn lone_nonfinite_and_negative_zero_values_keep_calc_in_css_and_substitutions() {
+    for (input, expected) in [
+        (
+            "var(--a, calc(infinity * 1px))",
+            "var(--a, calc(infinity * 1px))",
+        ),
+        (
+            "var(--a, calc(-infinity * 1px))",
+            "var(--a, calc(-infinity * 1px))",
+        ),
+        ("var(--a, calc(NaN * 1px))", "var(--a, calc(NaN * 1px))"),
+        ("var(--a, calc(-1 * 0px))", "var(--a, calc(-1 * 0px))"),
+    ] {
+        let d = text(StyleId::MarginTop, input).unwrap();
+        assert_eq!(css(d.clone()), expected, "{input}");
+        assert_eq!(text(StyleId::MarginTop, &css(d.clone())), Ok(d), "{input}");
+    }
+    let mut style = StyleProps::default();
+    let declared =
+        "--a: calc(infinity * 1%); --b: calc(-infinity * 1vw); --c: calc(NaN * 1rem); --d: calc(-1 * 0%)";
+    style
+        .set_dynamic(
+            StyleId::SafeAreaProperties,
+            &StyleValue::Text(declared.into()),
+        )
+        .unwrap();
+    let written = match style.get(StyleId::SafeAreaProperties) {
+        exact_kernel::RowValue::SafeAreaProperties(p) => p.css(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(written, declared);
+    let mut reparsed = StyleProps::default();
+    reparsed
+        .set_dynamic(
+            StyleId::SafeAreaProperties,
+            &StyleValue::Text(written.into()),
+        )
+        .unwrap();
+    assert_eq!(
+        style.get(StyleId::SafeAreaProperties),
+        reparsed.get(StyleId::SafeAreaProperties)
+    );
+    let pos = exact_kernel::object::Position::parse("calc(infinity * 1%) calc(-1 * 0%)").unwrap();
+    assert_eq!(pos.css(), "calc(infinity * 1%) calc(-1 * 0%)");
+    assert_eq!(
+        exact_kernel::object::Position::parse(&pos.css()).unwrap(),
+        pos
+    );
+}

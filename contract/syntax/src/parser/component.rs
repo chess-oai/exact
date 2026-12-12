@@ -27,6 +27,7 @@ impl Parser {
                             "quoted platform cases require {name} to be bound to exactPage()"
                         ),
                         span,
+                        related: Vec::new(),
                     });
                 }
             }

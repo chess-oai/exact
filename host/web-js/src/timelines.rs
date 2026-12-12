@@ -70,7 +70,7 @@ pub(crate) fn after_shorthand(
             String::new(),
             Some(format!(
                 "v=>({live})(v)?null:({})(({range})())",
-                crate::style::ANIMATION_RANGE
+                crate::style::animation_range_css()
             )),
         ));
     }

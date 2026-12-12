@@ -430,22 +430,55 @@ extension Agent {
         }
         #if os(iOS)
         for list in presenter.carrying("role:tablist") {
-            let controller = !ExactEnv.authoredChrome && nav.adopts(tablist: list) ? nav.tabController : nil
-            let rootTabs = controller.flatMap { _ in nav.container.flatMap { NavigationTabs.of($0, presenter) } }
+            let adopted = !ExactEnv.authoredChrome && nav.adopts(tablist: list)
+            let rootController = adopted ? tabBarController(forTab: nil, panel: nil) : nil
+            let rootTabs = rootController.flatMap { _ in nav.container.flatMap { NavigationTabs.of($0, presenter) } }
             let tabs = rootTabs?.tabs ?? list.childNodes.filter { $0.props["accessibilityRole"] == "tab" }
-            let shown = controller?.shownTabBar ?? RouteGeometry.shownBar(presenter.segments.bar(of: list.id))
+            let shown = rootController?.shownTabBar ?? RouteGeometry.shownBar(presenter.segments.bar(of: list.id))
             if let shown {
                 boxes[list.id] = BarLayoutBox(shown, nil, shown is UITabBar ? "UITabBar" : "UICollectionView")
                 for (index, tab) in tabs.enumerated() {
-                    let item = controller != nil ? nav.barItem(ofTab: index) : presenter.segments.barItem(of: tab)?.item
-                    if let item, case .success(let control) = presentedTabItem(item, in: shown, controller: controller) {
+                    let panel = rootTabs.flatMap { $0.panels.indices.contains(index) ? $0.panels[index] : nil }
+                    let controller = adopted ? (tabBarController(forTab: index, panel: panel) ?? rootController) : nil
+                    let bar = controller?.shownTabBar ?? shown
+                    let item = controller.flatMap { tabBarItem(ofTab: index, in: $0, panel: panel) } ?? presenter.segments.barItem(of: tab)?.item
+                    if let item, case .success(let control) = presentedTabItem(item, in: bar, controller: controller) {
                         boxes[tab.id] = BarLayoutBox(control, nil, "UITabBarItem")
                     }
                 }
             }
         }
+        // A grip a grouped list projects (`reorderFor`) is where UIKit draws its
+        // row's reorder control; the authored grip is hidden and has no box.
+        for (id, node) in presenter.views where node.props["reorderFor"] != nil && boxes[id] == nil {
+            if case .view(let control, _)? = presenter.groupedLists?.shown(node) {
+                boxes[id] = BarLayoutBox(control, nil, "UICollectionViewListCell reorder control")
+            }
+        }
         #endif
         return boxes
+    }
+
+    /// Why a grouped list's projected reorder grip has no on-screen box now, or nil.
+    func unavailableGroupedGrip(_ node: NodeView) -> String? {
+        #if os(iOS)
+        guard node.props["reorderFor"] != nil, case .refused(let why)? = presenter.groupedLists?.shown(node) else { return nil }
+        return why
+        #else
+        return nil
+        #endif
+    }
+
+    /// Report an off-screen or unshown grouped-list reorder grip as unavailable in `layout <id>`
+    /// rather than exposing the hidden `0×0` authored box.
+    func applyUnavailableGroupedGrip(to node: inout [String: Any], native: inout [String: Any], for v: NodeView) {
+        guard let why = unavailableGroupedGrip(v) else { return }
+        let vp = presenter.viewport
+        node["space"] = ["unavailable": why, "capture": ["scale": Agent.r2(vp.window?.screen.scale ?? vp.traitCollection.displayScale)]]
+        node["visible"] = ["hidden": true, "inert": v.disabled || v.inert, "inViewport": false, "clipped": true]
+        node.removeValue(forKey: "geometry")
+        node.removeValue(forKey: "radii")
+        native["view"] = "UICollectionViewListCell reorder control"
     }
 
     #if os(iOS)
@@ -518,6 +551,7 @@ extension Agent {
                 nodes.append(["id": Int(id), "presentation": "native-confirmation", "geometry": "unavailable"])
                 continue
             }
+            if bars[id] == nil, unavailableGroupedGrip(v) != nil { continue }
             let nativeAction = presenter.swipeActions.ownsAction(id)
             let actionView = presenter.swipeActions.actionView(id)
             // A bar's segment is where UIKit draws it.
@@ -563,14 +597,15 @@ extension Agent {
         for (id, leaf) in presenter.flats.leaves.sorted(by: { $0.key < $1.key }) {
             guard let host = presenter.flats.host(of: id), host.window != nil,
                   let frame = presenter.flats.frameInHost(id) else { continue }
-            let r = box(host, region: host.convert(frame, from: host.container))
+            let shift = shown.shift(of: host.container)
+            let r = box(host, region: host.convert(frame, from: host.container)).offsetBy(dx: shift.x, dy: shift.y)
             let local = CGRect(origin: .zero, size: leaf.frame.size)
             let corners = BorderPaint.reduced(BorderPaint.radii(leaf.style, in: local), in: local)
             nodes.append(["id": Int(id), "x": Agent.r2(r.minX), "y": Agent.r2(r.minY),
                           "w": Agent.r2(r.width), "h": Agent.r2(r.height),
                           "radii": corners.map { [Double($0.width), Double($0.height)] }])
         }
-        nodes.append(contentsOf: inlineLayout())
+        nodes.append(contentsOf: inlineLayout(scrolls: shown))
         nodes.sort { ($0["id"] as? Int ?? 0) < ($1["id"] as? Int ?? 0) }
         // The page's environment (LLP 1012 §1): the insets the kernel was
         // given, and the keyboard's inset on the viewport, by the web's
@@ -612,6 +647,11 @@ extension Agent {
     func nativeSubviews(_ id: UInt32, depth: Int, limit: Int, plan: Bool) -> [String: Any] {
         let runner = runnerNode(id, plan: plan)
         if let e = runner["error"] { return ["error": e] }
+        // A stale id is refused before a layer is read.
+        return showingHeldMotion { nativeSubviews(id, runner: runner, depth: depth, limit: limit, plan: plan) }
+    }
+
+    private func nativeSubviews(_ id: UInt32, runner: [String: Any], depth: Int, limit: Int, plan: Bool) -> [String: Any] {
         var reply: [String: Any]
         var root: UIView?, rootKind = "view", flatOnly: UInt32?
         if presenter.textHost(id) != nil {
@@ -734,6 +774,7 @@ extension Presenter {
         if sub === documentMount { return ("document mount", nil) }
         if sub === root { return ("document", nil) }
         if session?.view?.inspectionOwned.contains(where: { $0 === sub }) == true { return ("probe", nil) }
+        if session?.buttonMeasurements.probeView === sub { return ("probe", nil) }
         #if os(iOS)
         // The readable width's measuring view, in the session view or an owner's view (LLP 1123 D8)
         if ReadableWidthIOS.view(in: parent) === sub { return ("probe", nil) }
@@ -878,10 +919,15 @@ extension Presenter {
                         if n.window != nil {
                             report.hiddenCompared += 1
                             let hider = inspectionHider(n)
+                            let displayNone = kernel.frames[n.id]?.displayNone ?? (n.style["display"]?.string == "none")
                             if n.isHidden {
-                                if let hider { report.claim(hider) } else { report.add("hidden", ["id": Int(n.id), "native": ["hidden": true], "expected": ["hidden": false]]) }
+                                if let hider { report.claim(hider) }
+                                else if displayNone { report.claim("display") }
+                                else { report.add("hidden", ["id": Int(n.id), "native": ["hidden": true], "expected": ["hidden": false]]) }
                             } else if n.placementHidden {
                                 report.add("hidden", ["id": Int(n.id), "native": ["hidden": false], "expected": ["hidden": true], "hider": "placement"])
+                            } else if displayNone {
+                                report.add("hidden", ["id": Int(n.id), "native": ["hidden": false], "expected": ["hidden": true], "hider": "display"])
                             }
                         }
                         stack.append((n, n))
@@ -966,10 +1012,11 @@ extension Presenter {
             if f.transformed || !CATransform3DIsIdentity(v.layer.transform) { report.skip("transformed"); continue }
             if geometryAnimating(v.layer) { report.skip("animating"); continue }
             let sv = v.superview
-            var sizeOnly = false
+            var sizeOnly = false, parentShift = CGPoint.zero
             if let parent = f.parent {
                 guard let pv = views[parent] else { report.skip("reparented"); continue }
                 if sv === pv {
+                    parentShift = pv.laidOutOrigin
                 } else if sv === pv.scroll?.content || sv === pv.overlay {
                     sizeOnly = true
                 } else if let sv, [pv.clipBox, pv.materialView?.contentView, pv.glassGroupView?.contentView, pv.glassSlot?.contentView].contains(where: { $0 === sv }) {
@@ -978,13 +1025,67 @@ extension Presenter {
                 // A collection row's origin is the list's (LLP 1080.001 §5).
                 if collections.owns(parent) { sizeOnly = true }
             } else if sv !== root { report.skip("reparented"); continue }
-            // A box is compared where it is placed, less what reach draws past it (LLP 1123 D13)
-            report.compare(id, kernel: f.rect, native: v.placedFrame, sizeOnly: sizeOnly)
+            // A box is compared where it is placed in its parent's laid-out box, less what reach or cover draws past either (LLP 1123 D13)
+            let native = parentShift == .zero ? v.placedFrame : v.placedFrame.offsetBy(dx: -parentShift.x, dy: -parentShift.y)
+            report.compare(id, kernel: f.rect, native: native, sizeOnly: sizeOnly)
         }
     }
 }
 extension Agent {
     #if os(iOS)
+    private func tabStack(forTab index: Int?, panel: NodeView?) -> UIViewController? {
+        let nav = presenter.navigation
+        if let index, let stack = nav.tabStackController(ofTab: index) { return stack }
+        guard let panel else { return nil }
+        return nav.routeSurfaces.values.first { $0.node === panel || nav.logicalParent(of: $0.node) === panel }?.stack
+    }
+
+    private func enclosingTabBarController(of stack: UIViewController, within owner: UIViewController) -> UITabBarController? {
+        var found: UITabBarController?
+        for holder in sequence(first: stack, next: \.parent) {
+            if let tabs = holder as? UITabBarController { found = tabs }
+            if holder === owner { return found }
+        }
+        return nil
+    }
+
+    /// The `UITabBarController` holding `index`/`panel`'s tab (or the first root tab): Exact's own, or one found
+    /// from the tabs' stacks up to `primaryOwner` (never an embedder's above `primaryOwner`, LLP 1075.003 §3.6).
+    func tabBarController(forTab index: Int?, panel: NodeView?) -> UITabBarController? {
+        let navigation = presenter.navigation
+        if let own = navigation.tabController { return own }
+        guard let owner = navigation.primaryOwner else { return nil }
+        if let stack = tabStack(forTab: index, panel: panel), let found = enclosingTabBarController(of: stack, within: owner) { return found }
+        return navigation.primaryStacks.lazy.compactMap { self.enclosingTabBarController(of: $0, within: owner) }.first
+    }
+
+    /// The `UITabBarItem` standing for root tab `index` in `controller` (Exact's own or the app's `tabContainer`).
+    func tabBarItem(ofTab index: Int, in controller: UITabBarController, panel: NodeView? = nil) -> UITabBarItem? {
+        let nav = presenter.navigation
+        if controller === nav.tabController { return nav.barItem(ofTab: index) }
+        let stack = tabStack(forTab: index, panel: panel)
+        func holds(_ vc: UIViewController) -> Bool {
+            if let stack { return sequence(first: stack, next: \.parent).contains { $0 === vc } }
+            if let panel, let view = vc.viewIfLoaded { return panel.isDescendant(of: view) }
+            return false
+        }
+        if #available(iOS 18.0, *), !controller.tabs.isEmpty {
+            let bar = controller.tabBar
+            let matched = controller.tabs.enumerated().first { $0.element.viewController.map(holds) == true }
+            let slot = matched?.offset ?? index
+            if bar.window != nil, let count = bar.items?.count, count < controller.tabs.count, slot >= count - 1 { return nil }
+            let barItem: (Int) -> UITabBarItem? = { i in bar.items.flatMap { $0.indices.contains(i) ? $0[i] : nil } }
+            if let matched { return matched.element.viewController?.tabBarItem ?? barItem(matched.offset) }
+            guard controller.tabs.indices.contains(index) else { return nil }
+            return controller.tabs[index].viewController?.tabBarItem ?? barItem(index)
+        }
+        guard let controllers = controller.viewControllers else { return nil }
+        let vc: UIViewController? = controllers.first(where: holds)
+            ?? (controllers.indices.contains(index) ? controllers[index] : nil)
+        guard let item = vc?.tabBarItem else { return nil }
+        return controller.tabBar.items?.contains(where: { $0 === item }) == true ? item : nil
+    }
+
     /// Whether UIKit is replacing an iPad's tab list in a tab controller that holds a tab's stack: Exact's
     /// own, or each of the app's from a stack up to the container its `tabContainer` hatch returned, that
     /// container included (LLP 1075.003 §3.6). A tab controller above the container is an embedder's and is

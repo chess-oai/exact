@@ -57,25 +57,43 @@ pub(crate) fn breaks(before: char, after: char) -> bool {
 
 /// The walker's choice between `before` and `after` where it does not defer
 /// to UAX #14: `None` defers. The host's ordinary paragraphs give this to
-/// their line breaker so both paths break alike (LLP 1085.000 G6): a break
-/// follows a space and never precedes one; `-` before a digit breaks only
-/// after a letter or digit (a URL, not a negative number); otherwise
-/// Chrome's Latin-1 pair table. Hard breaks and dictionary scripts defer.
-pub fn chrome_break(before_before: Option<char>, before: char, after: char) -> Option<bool> {
+/// their line breaker so both paths break alike (LLP 1085.000 G6, #436):
+/// only `\n` forces a break; `\u{b}`, `\u{c}` and preserved `\r` glue to their
+/// neighbours (except after a space when text follows); `\u{85}`, `\u{2028}`,
+/// `\u{2029}` and collapsed `\r` open soft breaks after themselves; `-` before
+/// a digit breaks only after a letter or digit; otherwise Chrome's Latin-1
+/// pair table.
+///
+/// `after_ignored` is the first code point at or after `after` that is neither
+/// `\r` nor `\u{c}` (needed when `preserved` is true and `after` is one of
+/// those controls so trailing ignored controls stay with preceding spaces).
+pub fn chrome_break_for(
+    before_before: Option<char>,
+    before: char,
+    after: char,
+    after_ignored: Option<char>,
+    preserved: bool,
+) -> Option<bool> {
     let space = |c: char| matches!(c, ' ' | '\t');
-    let hard = |c: char| {
-        matches!(
-            c,
-            '\n' | '\r' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-        )
-    };
+    let blank = |c: char| space(c) || (!preserved && c == '\r');
+    let glue = |c: char| c == '\u{b}' || c == '\u{c}' || (preserved && c == '\r');
+    let separator = |c: char| matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}');
     let latin1 = |c: char| ('\u{21}'..='\u{ff}').contains(&c);
-    if hard(before) || hard(after) {
+    if before == '\n' || after == '\n' {
         None
-    } else if space(after) {
+    } else if blank(after) {
         Some(false)
-    } else if space(before) {
+    } else if glue(after) {
+        let trailing_ignored = preserved
+            && matches!(after, '\r' | '\u{c}')
+            && after_ignored.is_none_or(|c| space(c) || c == '\n');
+        Some(blank(before) && !trailing_ignored)
+    } else if glue(before) {
+        Some(false)
+    } else if blank(before) || separator(before) {
         Some(true)
+    } else if separator(after) {
+        Some(false)
     } else if before == '-' && after.is_ascii_digit() {
         Some(before_before.is_some_and(|c| c.is_ascii_alphanumeric()))
     } else if latin1(before) && latin1(after) && !(before == '-' && !after.is_ascii()) {
@@ -85,13 +103,19 @@ pub fn chrome_break(before_before: Option<char>, before: char, after: char) -> O
     }
 }
 
+/// Collapsed-mode shorthand for [`chrome_break_for`].
+pub fn chrome_break(before_before: Option<char>, before: char, after: char) -> Option<bool> {
+    chrome_break_for(before_before, before, after, None, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The host's ordinary paragraphs break as the walker does (LLP
     /// 1085.000 G6): after a space, never before one, Chrome's table between
-    /// Latin-1 characters, a URL's `-2` but not a negative number's.
+    /// Latin-1 characters, a URL's `-2` but not a negative number's, and
+    /// Chrome's control-character rules (#436).
     #[test]
     fn chrome_break_is_the_walkers_rule() {
         assert_eq!(chrome_break(Some('a'), ' ', 'b'), Some(true));
@@ -101,9 +125,49 @@ mod tests {
         assert_eq!(chrome_break(None, '-', '2'), Some(false));
         assert_eq!(chrome_break(Some('a'), 'b', '\n'), None);
         assert_eq!(chrome_break(Some('a'), '\u{4e00}', '\u{4e01}'), None);
+        assert_eq!(
+            chrome_break_for(None, 'a', '\r', Some('b'), true),
+            Some(false)
+        );
+        assert_eq!(chrome_break_for(None, '\r', 'b', None, true), Some(false));
+        assert_eq!(
+            chrome_break_for(None, ' ', '\r', Some('b'), true),
+            Some(true)
+        );
+        assert_eq!(
+            chrome_break_for(None, ' ', '\r', Some(' '), true),
+            Some(false)
+        );
+        assert_eq!(chrome_break_for(None, ' ', '\r', None, true), Some(false));
+        assert_eq!(chrome_break_for(None, '\r', 'b', None, false), Some(true));
+        assert_eq!(
+            chrome_break_for(None, 'a', '\u{c}', Some('b'), false),
+            Some(false)
+        );
+        assert_eq!(
+            chrome_break_for(None, '\u{c}', 'b', None, false),
+            Some(false)
+        );
+        assert_eq!(
+            chrome_break_for(None, 'a', '\u{b}', None, true),
+            Some(false)
+        );
+        assert_eq!(
+            chrome_break_for(None, '\u{b}', 'b', None, true),
+            Some(false)
+        );
+        for sep in ['\u{85}', '\u{2028}', '\u{2029}'] {
+            assert_eq!(chrome_break_for(None, 'a', sep, None, true), Some(false));
+            assert_eq!(chrome_break_for(None, sep, 'b', None, true), Some(true));
+            assert_eq!(chrome_break_for(None, sep, ' ', None, true), Some(false));
+            assert_eq!(
+                chrome_break_for(None, sep, '\r', Some('b'), true),
+                Some(false)
+            );
+        }
         for before in '\u{21}'..='\u{ff}' {
             for after in '\u{21}'..='\u{ff}' {
-                // A hard break (NEL) defers; `-` has its own rules.
+                // NEL is a soft-break separator; `-` has its own rules.
                 if [before, after].contains(&'\u{85}')
                     || before == '-' && (after.is_ascii_digit() || !after.is_ascii())
                 {

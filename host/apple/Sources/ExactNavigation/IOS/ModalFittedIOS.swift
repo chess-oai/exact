@@ -381,7 +381,18 @@ extension ModalController {
               isSheet, let sheet = sheetPresentationController,
               let route, let routeController = sheetRootRoute,
               let host, let session = host.presenter.session,
-              session.state != .destroyed, !host.presenter.applying else { return }
+              session.state != .destroyed else { return }
+        if fromLayout {
+            // This layout is the sample UIKit owed, even if a check below defers the step. A later
+            // refresh then steps against it instead of waiting for a layout nothing has requested.
+            fitted.awaitingSample = false
+        } else if fitted.awaitingSample {
+            // Restarting before UIKit lays out the offered candidate would invalidate detents again.
+            // That layout reads the latest inputs and restarts there if they changed.
+            viewIfLoaded?.setNeedsLayout()
+            return
+        }
+        guard !host.presenter.applying else { return }
         if FittedSheetTransaction.isServingMain {
             DispatchQueue.main.async { [weak self] in self?.refreshFittedSheet() }
             return
@@ -416,8 +427,6 @@ extension ModalController {
                     scheduleNextSampleIfLaidOut()
                     return
                 }
-            } else if fitted.awaitingSample && !fromLayout {
-                return
             }
         } else {
             guard movedToFitted || inputs != fitted.acceptedInputs else {
@@ -559,8 +568,6 @@ extension ModalHost {
     func refreshFittedSheets() {
         for layer in layers { layer.controller.refreshFittedSheet() }
     }
-
-    var hasClearedFitUnsettled: Bool { !pendingUnsettledClears.isEmpty }
 
     func takeClearedFitUnsettled() -> [UInt32] {
         guard !pendingUnsettledClears.isEmpty else { return [] }

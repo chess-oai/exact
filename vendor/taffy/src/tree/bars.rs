@@ -656,6 +656,7 @@ where
                         parent_size: size - border.sum_axes() - scrollbar,
                         reversed,
                         padding: Rect::ZERO,
+                        inflow: Default::default(),
                     };
                 overflow = overflow.union(crate::compute::common::scrollable_overflow::compute_scrollable_overflow_contribution(
                     origin,

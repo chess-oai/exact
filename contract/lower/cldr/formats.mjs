@@ -229,6 +229,8 @@ function record(l) {
     return [out, periods];
   };
   const wf = dtf({ weekday: "long" });
+  const wsf = dtf({ weekday: "short" }), wnf = dtf({ weekday: "narrow" });
+  const mlf = dtf({ month: "long" }), msf = dtf({ month: "short" });
   const at = UTC(2026, 9, 5, 13, 2);
   const both = dtf({ dateStyle: "medium", timeStyle: "short" }).format(at);
   const [d, t] = [dtf({ dateStyle: "medium" }).format(at), dtf({ timeStyle: "short" }).format(at)];
@@ -285,6 +287,12 @@ function record(l) {
     time2Digit: plain2[0], time2DigitPeriods: plain2[1],
     time2Digit12: h12_2[0], time2Digit12Periods: h12_2[1],
     time2Digit23: h23_2[0], time2Digit23Periods: h23_2[1],
+    // formatDate's single-field standalone styles (LLP 1054.000.003 D2/D6.1, amended 2026-12-05):
+    // probed alone with no case change (`weekdays` above is `{ weekday: "long" }`).
+    weekdaysShort: [0, 1, 2, 3, 4, 5, 6].map((i) => literal(wsf.format(UTC(2026, 10, 4 + i)))),
+    weekdaysNarrow: [0, 1, 2, 3, 4, 5, 6].map((i) => literal(wnf.format(UTC(2026, 10, 4 + i)))),
+    months: Array.from({ length: 12 }, (_, m) => literal(mlf.format(UTC(2026, m + 1, 5)))),
+    monthsShort: Array.from({ length: 12 }, (_, m) => literal(msf.format(UTC(2026, m + 1, 5)))),
   };
 }
 
@@ -377,6 +385,22 @@ function oracle() {
       rows.push([l, "formatDate", [ms, off, "medium"], dtf({ dateStyle: "medium" }).format(d)]);
       rows.push([l, "formatDate", [ms, off, "month-year"], dtf({ month: "long", year: "numeric" }).format(d)]);
       rows.push([l, "formatDate", [ms, off, "month-day"], dtf({ month: "short", day: "numeric" }).format(d)]);
+      rows.push([l, "formatDate", [ms, off, "weekday"], dtf({ weekday: "long" }).format(d)]);
+      rows.push([l, "formatDate", [ms, off, "weekday-short"], dtf({ weekday: "short" }).format(d)]);
+      rows.push([l, "formatDate", [ms, off, "weekday-narrow"], dtf({ weekday: "narrow" }).format(d)]);
+      rows.push([l, "formatDate", [ms, off, "month"], dtf({ month: "long" }).format(d)]);
+      rows.push([l, "formatDate", [ms, off, "month-short"], dtf({ month: "short" }).format(d)]);
+    }
+    for (let i = 0; i < 7; i++) {
+      const d = UTC(2026, 10, 4 + i), ms = d.getTime();
+      rows.push([l, "formatDate", [ms, 0, "weekday"], dtf({ weekday: "long" }).format(d)]);
+      rows.push([l, "formatDate", [ms, 0, "weekday-short"], dtf({ weekday: "short" }).format(d)]);
+      rows.push([l, "formatDate", [ms, 0, "weekday-narrow"], dtf({ weekday: "narrow" }).format(d)]);
+    }
+    for (let m = 1; m <= 12; m++) {
+      const d = UTC(2026, m, 5), ms = d.getTime();
+      rows.push([l, "formatDate", [ms, 0, "month"], dtf({ month: "long" }).format(d)]);
+      rows.push([l, "formatDate", [ms, 0, "month-short"], dtf({ month: "short" }).format(d)]);
     }
     const rtf = new Intl.RelativeTimeFormat(l, { numeric: "auto" });
     const word = (n) => { const [c, ...rest] = rtf.format(n, "day"); return c.toLocaleUpperCase(l) + rest.join(""); };

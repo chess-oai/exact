@@ -365,7 +365,7 @@ component App
         assert!(h.dispatch_at(id, Event::Press, 0.).is_none());
         assert_eq!(h.lowered_mask(strip), LOWER_TRANSFORM);
         for (size, expected) in [((200., 100.), [-90., 21.]), ((360., 40.), [-170., 6.])] {
-            let tracks = read_tracks(&h.layer_tracks(strip, &Presented::IDENTITY, size));
+            let tracks = read_tracks(&h.layer_tracks(strip, &Presented::IDENTITY, size, &[]));
             for (code, end) in [TX, TY].into_iter().zip(expected) {
                 let keys = &tracks.iter().find(|t| t.prop == code).unwrap().keys;
                 assert_eq!(keys.first().unwrap().1, 0.);
@@ -489,6 +489,192 @@ fn a_press_scale_keeps_its_nodes_transform_from_the_reader() {
     }
 }
 
+/// The reader turns and scales a layer along the screen's axes. Inside a box
+/// whose `transform` shears, reflects or scales unevenly, a node's turns and
+/// scales stay with the engine; inside one that turns, so does a scale, which
+/// may be uneven. Fades, a move of an upright node, and whatever lands as CSS
+/// composes it go to the reader. A list of `translate`, `rotate` and `scale`
+/// alone is written to those rows, which count the same. A box's own
+/// `rotate` and `scale` and its list are judged apart: a box the reader
+/// moves records only its list around what it holds.
+#[test]
+fn a_shape_changing_transform_keeps_the_turns_inside_it_from_the_reader() {
+    let lowered = |around: &str, keyframes: &str, own: &str| {
+        let source = format!(
+            r#"keyframes fade
+  from opacity=0.2
+  to opacity=1
+keyframes grow
+  from scale=0.5
+  to scale=1
+keyframes spin
+  from rotate="0deg"
+  to rotate="90deg"
+keyframes slide
+  from translate="0px 0px"
+  to translate="20px 0px"
+component App
+  view
+    box {around}
+      box testId="t" width=40 height=40{own} animation="{keyframes} 1s linear both"
+"#
+        );
+        let (mut h, error) = Host::boot(
+            &contract::compile(&source).unwrap().encode(),
+            (),
+            Box::new(MonospaceMeasurer::default()),
+            300.,
+            300.,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        h.pin_lowering(true);
+        let key = h.kernel().find_by_test_id("t")[0];
+        let mut sync = MotionSync::default();
+        h.kernel().motion_sync_node(key, &mut sync);
+        h.lower_eligibility(&sync);
+        h.lowered_mask(key)
+    };
+    for (list, keyframes, own, mask) in [
+        ("skewX(20deg)", "grow", "", 0),
+        ("skewX(20deg)", "spin", "", 0),
+        ("matrix(2, 0, 0, 1, 0, 0)", "grow", "", 0),
+        ("scale(2, 1)", "grow", "", 0),
+        ("scaleX(-1)", "spin", "", 0),
+        ("skewX(20deg)", "slide", " rotate=\"10deg\"", 0),
+        ("skewX(20deg)", "slide", "", LOWER_TRANSFORM),
+        ("skewX(20deg)", "fade", "", LOWER_OPACITY),
+        ("matrix(0, 1, -1, 0, 0, 0)", "grow", "", 0),
+        ("matrix(0, 2, -2, 0, 5, 0)", "spin", "", LOWER_TRANSFORM),
+        ("rotate(30deg) scale(2)", "grow", "", 0),
+        ("rotate(30deg) scale(2)", "spin", "", LOWER_TRANSFORM),
+        ("rotate(30deg)", "slide", " scale=\"2 1\"", 0),
+        ("rotate(30deg)", "slide", " scale=2", LOWER_TRANSFORM),
+        ("matrix(-2, 0, 0, -2, 0, 0)", "grow", "", LOWER_TRANSFORM),
+        ("translate(10px, 5px)", "grow", "", LOWER_TRANSFORM),
+    ] {
+        let around = format!(r#"transform="{list}""#);
+        assert_eq!(
+            lowered(&around, keyframes, own),
+            mask,
+            "{list} {keyframes}{own}"
+        );
+    }
+    for (around, keyframes) in [
+        (r#"scale="2 1" transform="scaleX(0.5)""#, "spin"),
+        (r#"rotate="-30deg" transform="rotate(30deg)""#, "grow"),
+    ] {
+        assert_eq!(lowered(around, keyframes, ""), 0, "{around} {keyframes}");
+    }
+}
+
+/// Under a non-upright parent, transform transitions on one child are decided
+/// together: transitioning `translate` and `rotate` (90deg -> 0deg) under
+/// `skewX(45deg)` must not hand `translate` to a reader transform layer while
+/// the engine supplies the 45deg midpoint rotation.
+#[test]
+fn transitions_on_one_child_under_shear_stay_with_the_engine_together() {
+    let run = |around: &str, extra: &str| {
+        let source = format!(
+            r#"component App
+  state moved = false
+  action go
+    moved = true
+  view
+    box {around}
+      box testId="t" width=40 height=40 translate=(moved ? "40px 0px" : "0px 0px") {extra} transition="translate 1s linear, rotate 1s linear, scale 1s linear, opacity 1s linear"
+      button testId="go" press=go
+        text "Go"
+"#
+        );
+        let (mut h, error) = Host::boot(
+            &contract::compile(&source).unwrap().encode(),
+            (),
+            Box::new(MonospaceMeasurer::default()),
+            300.,
+            300.,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        h.pin_lowering(true);
+        let go_key = h.kernel().find_by_test_id("go")[0];
+        let go_id = h.kernel().node_by_key(go_key).unwrap().id;
+        assert!(h
+            .dispatch_at(go_id, exact_runner::Event::Press, 0.)
+            .is_none());
+        let _ = h.tick_effects(500.);
+        let key = h.kernel().find_by_test_id("t")[0];
+        (
+            h.lowered_mask(key),
+            h.presented(h.kernel().node_by_key(key).unwrap().id).rotate,
+        )
+    };
+    // Astra #3: translate 0->40px and rotate 90->0deg under skewX(45deg) stay with Exact.
+    let (mask, rot) = run(
+        r#"transform="skewX(45deg)""#,
+        r#"rotate=(moved ? "0deg" : "90deg")"#,
+    );
+    assert_eq!(
+        mask, 0,
+        "reader must not own transform layer while rotate transitions under shear"
+    );
+    assert!(
+        (rot - 45.0).abs() < 1.0,
+        "engine supplies midpoint rotation: {rot}"
+    );
+
+    // Opacity can still lower alongside engine-sampled translate+rotate under shear.
+    let (mask_fade, _) = run(
+        r#"transform="skewX(45deg)""#,
+        r#"rotate=(moved ? "0deg" : "90deg") opacity=(moved ? 1 : 0.2)"#,
+    );
+    assert_eq!(mask_fade, LOWER_OPACITY);
+
+    // Under rotate(30deg): translate+scale stays off reader, while translate+rotate lowers.
+    let (mask_scale, _) = run(
+        r#"transform="rotate(30deg)""#,
+        r#"scale=(moved ? "1 1" : "2 1")"#,
+    );
+    assert_eq!(mask_scale, 0);
+    let (mask_rot, _) = run(
+        r#"transform="rotate(30deg)""#,
+        r#"rotate=(moved ? "0deg" : "90deg")"#,
+    );
+    assert_eq!(mask_rot, LOWER_TRANSFORM);
+}
+
+/// A symbol's effect multiplies its opacity or its scale where the painter
+/// draws it (LLP 1077 D12): keyframes of what it multiplies stay with the
+/// engine, and those of anything else go to the reader.
+#[test]
+fn a_symbols_effect_keeps_what_it_multiplies_from_the_reader() {
+    for (effect, keyframes, lowered) in [
+        ("pulse", "fade", 0),
+        ("bounce", "grow", 0),
+        ("scale", "grow", 0),
+        ("bounce", "fade", LOWER_OPACITY),
+        ("pulse", "grow", LOWER_TRANSFORM),
+        ("none", "fade", LOWER_OPACITY),
+    ] {
+        let source = format!("keyframes fade\n  from opacity=0.2\n  to opacity=1\nkeyframes grow\n  from scale=0.5\n  to scale=1\ncomponent App\n  view\n    image \"symbol:heart-fill\" testId=\"t\" width=40 height=40 -exact-symbol-effect=\"{effect}\" animation=\"{keyframes} 1s linear both\"\n");
+        let (mut h, error) = Host::boot(
+            &contract::compile(&source).unwrap().encode(),
+            (),
+            Box::new(MonospaceMeasurer::default()),
+            300.,
+            300.,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        h.pin_lowering(true);
+        let key = h.kernel().find_by_test_id("t")[0];
+        let mut sync = MotionSync::default();
+        h.kernel().motion_sync_node(key, &mut sync);
+        h.lower_eligibility(&sync);
+        assert_eq!(h.lowered_mask(key), lowered, "{effect} {keyframes}");
+    }
+}
+
 /// A look's `color` leaves the node's colour track to the reader: this host
 /// paints no look's text colour, so nothing composes on the engine's sample.
 /// A look's background still takes its track.
@@ -520,6 +706,52 @@ fn a_looks_color_leaves_the_colour_track_to_the_reader() {
         &node,
         Property::BackgroundColor
     ));
+}
+
+/// A look's outline or text decoration in `currentcolor` reads the node's
+/// colour as it moves, so the engine samples that track: the reader would
+/// recolour the glyphs and leave the line at the target colour.
+#[test]
+fn a_looks_currentcolor_line_keeps_the_colour_track_on_the_engine() {
+    let paints_over = |look: &str| {
+        let source = format!(
+            r##"component App
+  view
+    text "Docs" href="/docs" testId="t" color="#0000cc" transition="color 1s linear"
+      {look}
+"##
+        );
+        let (h, error) = Host::boot(
+            &contract::compile(&source).unwrap().encode(),
+            (),
+            Box::new(MonospaceMeasurer::default()),
+            400.,
+            500.,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        let node = h
+            .kernel()
+            .node_by_key(h.kernel().find_by_test_id("t")[0])
+            .unwrap();
+        crate::host::press::paints_over(&node, Property::Color)
+    };
+    let outline = ":focus-visible\n        outline = \"2px solid currentcolor\"";
+    assert!(paints_over(outline));
+    assert!(paints_over(
+        ":hover\n        text-decoration = \"underline\""
+    ));
+    assert!(paints_over(
+        ":hover\n        text-decoration-color = \"currentcolor\""
+    ));
+    // A line in a colour of its own reads none.
+    assert!(!paints_over(
+        ":focus-visible\n        outline = \"2px solid #ff0000\""
+    ));
+    assert!(!paints_over(
+        ":hover\n        text-decoration = \"underline #ff0000\""
+    ));
+    assert!(!paints_over(":focus-visible\n        outline = \"none\""));
 }
 
 /// A blended SVG element is drawn alone into an island and blended onto
@@ -1020,9 +1252,222 @@ component App
             scale: (1., 0.5),
             ..Presented::IDENTITY
         };
-        let tracks = read_tracks(&h.layer_tracks(key, &base, (100., 100.)));
+        let tracks = read_tracks(&h.layer_tracks(key, &base, (100., 100.), &[]));
         let x = tracks.iter().find(|t| t.prop == SCALE).unwrap();
         let y = tracks.iter().find(|t| t.prop == SCALE_Y).unwrap();
         assert_eq!((sample(x, 0.5), sample(y, 0.5)), (2., 0.25));
     }
+}
+
+#[test]
+fn resize_restates_viewport_translate_before_retiring_transform_drag() {
+    let source = r#"shape Viewport
+  width: number
+  height: number
+component App
+  resource v = exactViewport() as shape Viewport
+  action geometry(w: number, h: number, pw: number, ph: number)
+    let _ = w
+  action release(x: number, y: number, s: number, vx: number, vy: number, vs: number)
+    let _ = x
+  view
+    box width="100%" height="100%"
+      box width=200 height=150 overflow="hidden"
+        box id="target" testId="target" width="100%" height="100%" box-sizing="border-box" translate="0 50vh" scale=1 transition="translate 1s linear"
+          if v.height < 600
+            box testId="handle" height=30 transformDragFor="target" transformgeometry=geometry transformrelease=release
+"#;
+    let boot = || {
+        let (h, error) = Host::boot(
+            &contract::compile(source).unwrap().encode(),
+            (),
+            Box::new(MonospaceMeasurer::default()),
+            400.,
+            200.,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        let handle = h.kernel().find_by_test_id("handle")[0];
+        let binding = h.transform_drag_binding(handle).unwrap();
+        let target = h.kernel().node_by_key(binding.target).unwrap().id;
+        assert_eq!(h.presented(target).translate, (0., 100.));
+        (h, binding, target)
+    };
+
+    // Held at (0, 300) — the exact new 50vh after resizing to 600 — cancelling
+    // must observe the restated target and leave no active transition.
+    let (mut h, binding, target) = boot();
+    let held = h.transform_drag_begin(binding, 0.).unwrap().unwrap();
+    assert!(h
+        .transform_drag_update(
+            held,
+            binding,
+            [Value::new(0., 300.), Value::new(1., 1.)],
+            0.
+        )
+        .unwrap());
+    assert_eq!(h.resize(400., 600.), None);
+    assert!(h.kernel().restated_is_empty());
+    assert!(!h.transform_hold_live(held, binding));
+    assert_eq!(h.presented(target).translate, (0., 300.));
+    assert!(
+        !h.engine
+            .is_active(motion_node(binding.target), Property::Translate),
+        "hold cancelled at restated target must not start a stale transition"
+    );
+
+    // Held at (0, 200), cancelling after resize must transition directly toward 300.
+    let (mut h, binding, target) = boot();
+    let held = h.transform_drag_begin(binding, 0.).unwrap().unwrap();
+    assert!(h
+        .transform_drag_update(
+            held,
+            binding,
+            [Value::new(0., 200.), Value::new(1., 1.)],
+            0.
+        )
+        .unwrap());
+    assert_eq!(h.resize(400., 600.), None);
+    assert!(!h.transform_hold_live(held, binding));
+    let _ = h.advance(500.);
+    assert!((h.presented(target).translate.1 - 250.).abs() < 1e-2);
+    let _ = h.advance(1000.);
+    assert_eq!(h.presented(target).translate, (0., 300.));
+}
+
+#[test]
+fn ancestor_engine_scale_or_rotate_holds_child_transform_and_relowers_when_ended() {
+    let boot_lowered = |source: &str| {
+        let (mut h, error) = Host::boot(
+            &crate::test_plan(source),
+            (),
+            Box::new(MonospaceMeasurer::default()),
+            300.,
+            300.,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        h.pin_lowering(true);
+        let mut sync = MotionSync::default();
+        for id in ["p", "c", "r"] {
+            if let Some(&key) = h.kernel().find_by_test_id(id).first() {
+                h.kernel().motion_sync_node(key, &mut sync);
+            }
+        }
+        h.lower_eligibility(&sync);
+        h
+    };
+
+    // 1. Parent runs `scale` (1 1 -> 2 1) on the engine (`background-color` keeps it off the reader);
+    //    child's `rotate` stays sampled while parent runs and lowers once parent's 1s animation ends.
+    let stretch_none = r##"keyframes stretchBg
+  from scale="1 1" background-color="#ff0000"
+  to scale="2 1" background-color="#0000ff"
+keyframes spin
+  from rotate="0deg"
+  to rotate="90deg"
+component App
+  view
+    box testId="p" width=100 height=100 animation="stretchBg 1s linear"
+      box testId="c" width=40 height=40 animation="spin 2s linear infinite"
+"##;
+    let mut h = boot_lowered(stretch_none);
+    let child = h.kernel().find_by_test_id("c")[0];
+    let _ = h.tick_effects(0.);
+    assert_eq!(
+        h.lowered_mask(child),
+        0,
+        "held while engine animates parent scale"
+    );
+    let _ = h.tick_effects(500.);
+    assert_eq!(h.lowered_mask(child), 0, "still held mid-animation");
+    let _ = h.tick_effects(1000.);
+    assert_eq!(
+        h.lowered_mask(child),
+        LOWER_TRANSFORM,
+        "child re-lowers once parent engine scale animation ends"
+    );
+
+    // 2. Same parent scale with `forwards` holding uneven `2 1`: child stays off the reader after 1s.
+    let stretch_forwards =
+        stretch_none.replace("stretchBg 1s linear", "stretchBg 1s linear forwards");
+    let mut hf = boot_lowered(&stretch_forwards);
+    let cf = hf.kernel().find_by_test_id("c")[0];
+    let _ = hf.tick_effects(0.);
+    let _ = hf.tick_effects(1000.);
+    assert_eq!(
+        hf.lowered_mask(cf),
+        0,
+        "forwards-filled uneven parent scale keeps child off reader"
+    );
+
+    // 3. Parent scale with `forwards` settling at uniform `2 2`: child lowers once finished.
+    let even_forwards = stretch_forwards.replace("2 1", "2 2");
+    let mut he = boot_lowered(&even_forwards);
+    let ce = he.kernel().find_by_test_id("c")[0];
+    let _ = he.tick_effects(0.);
+    assert_eq!(he.lowered_mask(ce), 0, "held while engine scale is running");
+    let _ = he.tick_effects(1000.);
+    assert_eq!(
+        he.lowered_mask(ce),
+        LOWER_TRANSFORM,
+        "child lowers when engine scale settles to uniform 2 2"
+    );
+
+    // 4. Parent runs engine-sampled planar `rotate` (0 -> 45deg, 1s linear):
+    //    child `scale` stays held until parent ends, while sibling child `rotate` lowers immediately.
+    let parent_rotate = r##"keyframes turnBg
+  from rotate="0deg" background-color="#ff0000"
+  to rotate="45deg" background-color="#0000ff"
+keyframes grow
+  from scale="1 1"
+  to scale="2 1"
+keyframes spin
+  from rotate="0deg"
+  to rotate="90deg"
+component App
+  view
+    box testId="p" width=100 height=100 animation="turnBg 1s linear"
+      box testId="c" width=40 height=40 animation="grow 2s linear infinite"
+      box testId="r" width=40 height=40 animation="spin 2s linear infinite"
+"##;
+    let mut hr = boot_lowered(parent_rotate);
+    let cs = hr.kernel().find_by_test_id("c")[0];
+    let cr = hr.kernel().find_by_test_id("r")[0];
+    let _ = hr.tick_effects(0.);
+    assert_eq!(
+        hr.lowered_mask(cs),
+        0,
+        "child scale held under engine-rotated parent"
+    );
+    assert_eq!(
+        hr.lowered_mask(cr),
+        LOWER_TRANSFORM,
+        "2D child rotate lowers under planar parent rotate"
+    );
+    let _ = hr.tick_effects(1000.);
+    assert_eq!(
+        hr.lowered_mask(cs),
+        LOWER_TRANSFORM,
+        "child scale lowers once parent rotate ends"
+    );
+
+    // 5. Parent runs reader-played `scale` (no non-lowered property on parent):
+    //    both parent and child lower because RenderNode composes parent * child in CSS order.
+    let reader_played = r##"keyframes stretch
+  from scale="1 1"
+  to scale="2 1"
+keyframes spin
+  from rotate="0deg"
+  to rotate="90deg"
+component App
+  view
+    box testId="p" width=100 height=100 animation="stretch 1s linear"
+      box testId="c" width=40 height=40 animation="spin 2s linear infinite"
+"##;
+    let hp = boot_lowered(reader_played);
+    let pp = hp.kernel().find_by_test_id("p")[0];
+    let cp = hp.kernel().find_by_test_id("c")[0];
+    assert_eq!(hp.lowered_mask(pp), LOWER_TRANSFORM);
+    assert_eq!(hp.lowered_mask(cp), LOWER_TRANSFORM);
 }

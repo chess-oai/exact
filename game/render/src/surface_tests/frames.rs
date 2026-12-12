@@ -294,6 +294,51 @@ fn resting_engine_systems_keep_the_picture_when_sensor_samples_arrive() {
 }
 
 #[test]
+fn empty_slow_emitter_keeps_idle_picture_between_births() {
+    use exact_game::Emitter;
+    struct SlowEmitter;
+    impl Game for SlowEmitter {
+        const ID: &'static str = "slow-emitter";
+        const HZ: u32 = 60;
+        type Args = DiceArgs;
+        fn setup(w: &mut World, a: &DiceArgs) {
+            Dice::setup(w, a);
+            w.spawn((
+                Transform::default(),
+                Emitter::sparks().rate(0.1).lifetime(0.5),
+            ));
+        }
+        fn tick(_: &mut World, _: &Input, _: &DiceArgs) {}
+        fn render_idle(_: &World, _: &DiceArgs) -> bool {
+            true
+        }
+    }
+    let mut sim = exact_game::Sim::<SlowEmitter>::new(DiceArgs::default()).unwrap();
+    let feed = crate::Feed::default();
+    let before = feed.idle_picture(sim.world());
+    let pic_before = sim.world().emitter_picture_revision();
+    // 60 ticks at 60 Hz (1000 ms) advance age and fraction without birthing a particle.
+    sim.run(1000.);
+    let (age, fraction, alive) = {
+        let mut emitters = sim.world().query::<&Emitter>();
+        let (_, e) = emitters.iter().next().unwrap();
+        (e.state.age, e.state.fraction, e.state.alive)
+    };
+    assert_eq!(age, 60);
+    assert!((fraction - f64::from(0.1_f32)).abs() < 1e-12);
+    assert_eq!(alive, 0);
+    assert_eq!(sim.world().emitter_picture_revision(), pic_before);
+    assert!(
+        feed.idle_picture(sim.world()) == before,
+        "idle picture must stay unchanged between particle births"
+    );
+    // Advancing past the first birth at 10 s dirties the idle picture.
+    sim.run(10_000.);
+    assert!(sim.world().emitter_picture_revision() != pic_before);
+    assert!(feed.idle_picture(sim.world()) != before);
+}
+
+#[test]
 fn slow_and_paused_worlds_rest_with_input_already_running() {
     use std::task::Poll;
     struct Slow;

@@ -40,22 +40,20 @@ impl ModuleInstance {
 
 impl<D: DataSource> Runner<D> {
     pub(super) fn match_failed_requests(&mut self) {
-        let mut failed: Vec<_> = self
-            .pending
-            .iter()
-            .filter_map(|p| Some((p.ticket, p.module.as_ref()?.failure()?.to_owned())))
-            .collect();
+        let mut failed: Vec<_> = if self.pending.has_failed_module() {
+            self.pending
+                .iter()
+                .filter_map(|p| Some((p.ticket, p.module.as_ref()?.failure()?.to_owned())))
+                .collect()
+        } else {
+            Vec::new()
+        };
         failed.extend(self.failed_module_work());
         failed.extend(self.failed_tool_tickets());
         self.discard_failed_tools();
         failed.extend(self.failed_background());
         for (ticket, message) in failed {
-            if let Some(token) = self
-                .pending
-                .iter()
-                .find(|p| p.ticket == ticket)
-                .and_then(|p| p.continuation)
-            {
+            if let Some(token) = self.pending.get(ticket).and_then(|p| p.continuation) {
                 self.data.discard(token);
             }
             self.fail_mapper_turn(ticket, &message);
@@ -72,10 +70,10 @@ impl<D: DataSource> Runner<D> {
         message: String,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
         self.explicit_aborts.push(ticket);
-        if let Some(p) = self.pending.iter().find(|p| p.ticket == ticket) {
-            return self.release_failed_as_asked(
+        if let Some(target) = self.pending.get(ticket).map(|p| p.target) {
+            return self.release_failed_retired(
                 ticket,
-                p.target,
+                target,
                 crate::failure::Failure::error(message),
             );
         }
@@ -200,5 +198,110 @@ mod tests {
             assert!(r.failed_tickets.is_empty());
         }
         assert!(instance.failure().is_none());
+    }
+
+    #[test]
+    fn retired_upload_honors_late_sending_and_waits_for_uploads_started() {
+        struct UploadSource {
+            id: ModuleIdentity,
+            asks: usize,
+        }
+        impl DataSource for UploadSource {
+            fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+                unreachable!()
+            }
+            fn module_identity(&self, _: &str) -> Option<ModuleIdentity> {
+                Some(self.id.clone())
+            }
+            fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+                self.asks += 1;
+                Ok(Answer::stream(
+                    Request::post_json("https://example.test/upload", "{}").upload_progress(),
+                ))
+            }
+            fn parse(
+                &mut self,
+                _: &mut Store,
+                _: &str,
+                _: &[Value],
+                _: Outcome,
+            ) -> Result<Answer, DataError> {
+                Ok(Answer::Now(Value::str("uploaded")))
+            }
+        }
+        const APP: &str = "component App\n  resource up = upload() as shape string\n  action again\n    refresh up\n  view\n    text up\n";
+        let plan = contract::compile(APP).unwrap();
+
+        // Case 1: `exact:sending` arrives after retirement put the ticket in `failed_tickets`.
+        {
+            let id = ModuleIdentity::default();
+            let mut r = Runner::boot(
+                plan.clone(),
+                UploadSource {
+                    id: id.clone(),
+                    asks: 0,
+                },
+                exact_kernel::Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+            .unwrap();
+            let ticket = r.take_requests().pop().unwrap().ticket;
+            id.retire("heap exhausted".into());
+            r.collect_aborts();
+            assert!(r.failed_tickets.contains_key(&ticket));
+            // `exact:sending` arrives before the abort reply: records sent and marks interrupted.
+            r.fulfill(ticket, Outcome::Message(crate::Message::upload_start()))
+                .unwrap();
+            assert!(r.upload_failed(0));
+            r.act("again", vec![]).unwrap();
+            assert!(
+                r.take_requests().is_empty(),
+                "refresh must not resend an upload confirmed started at retirement"
+            );
+            assert_eq!(r.data_ref().asks, 1);
+        }
+
+        // Case 2: retired before `exact:sending`; wait for host `uploads_started` (both started and not started).
+        for started in [true, false] {
+            let id = ModuleIdentity::default();
+            let mut r = Runner::boot(
+                plan.clone(),
+                UploadSource {
+                    id: id.clone(),
+                    asks: 0,
+                },
+                exact_kernel::Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+            .unwrap();
+            let ticket = r.take_requests().pop().unwrap().ticket;
+            id.retire("heap exhausted".into());
+            r.collect_aborts();
+            let (aborted, outcome) = r.take_aborted_answer().unwrap();
+            assert_eq!(aborted, ticket);
+            r.fulfill(aborted, outcome).unwrap();
+            // Before `uploads_started`, the mark holds Sent(ticket) so refresh cannot replay yet.
+            r.act("again", vec![]).unwrap();
+            assert!(
+                r.take_requests().is_empty(),
+                "started={started}: must not replay before host reports uploads_started"
+            );
+            assert_eq!(r.data_ref().asks, 1);
+            if started {
+                r.uploads_started(&[ticket]);
+                assert!(r.upload_failed(0));
+                r.act("again", vec![]).unwrap();
+                assert!(r.take_requests().is_empty());
+                assert_eq!(r.data_ref().asks, 1);
+            } else {
+                r.uploads_started(&[]);
+                assert!(!r.upload_failed(0));
+                r.act("again", vec![]).unwrap();
+                assert_eq!(r.take_requests().len(), 1);
+                assert_eq!(r.data_ref().asks, 2);
+            }
+        }
     }
 }

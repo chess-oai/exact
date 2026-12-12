@@ -620,7 +620,7 @@ fn a_placeholder_part_colours_a_text_field_and_nothing_else() {
 /// `::backdrop { background-color }`, a part block in a `style` or on the
 /// dialog itself, where its value may be computed. The dialog's own wins over
 /// its class's, an unset arm gives the platform's dim back, and a dialog
-/// without it has no row. Only `background-color`, only on a `dialog`.
+/// without it has no row. Only on a `dialog`.
 #[test]
 fn a_backdrop_part_colours_beneath_a_dialog_and_nothing_else() {
     use exact_kernel::{Color, ColorValue};
@@ -663,13 +663,7 @@ fn a_backdrop_part_colours_beneath_a_dialog_and_nothing_else() {
             "",
             "dialog id=\"d\"\n  ::backdrop\n    opacity=0.5\n  text \"D\"",
             "lower-unknown-attr",
-            "only `background-color`",
-        ),
-        (
-            "style S\n  ::backdrop\n    backdrop-filter=\"blur(4px)\"\n",
-            "dialog id=\"d\" class=S\n  text \"D\"",
-            "lower-unknown-attr",
-            "only `background-color`",
+            "only `background-color` and `backdrop-filter`",
         ),
         (
             "",
@@ -696,92 +690,63 @@ fn a_backdrop_part_colours_beneath_a_dialog_and_nothing_else() {
     }
 }
 
+/// LLP 1035.001 D11 (amended 2026-12-09): `::backdrop { backdrop-filter }`
+/// filters what lies beneath the dialog, from a class or the dialog's own
+/// block, literal or computed; an unset arm takes it away.
 #[test]
-fn backdrop_refusals_name_the_blur_and_alpha_forms_without_changing_placeholder() {
-    let issue_3622 = r#"component App
-  action open
-    showModal("d")
-  action shut
-    close("d")
-  view
-    main
-      button press=open
-        text "Open"
-      dialog id="d"
-        ::backdrop
-          backdrop-filter="blur(8px)"
-        text "Hello"
-        button press=shut
-          text "Done"
-"#;
-    let e = contract::compile(issue_3622).unwrap_err();
-    assert_eq!(e.id, "lower-unknown-attr", "{e}");
-    assert_eq!((e.span.line, e.span.col), (12, 11), "{e}");
-    assert!(!e.message.contains("for now"), "{e}");
-    for phrase in [
-        "`::backdrop` admits only `background-color`, not `backdrop-filter`",
-        "width=\"100%\" height=\"100%\" max-width=\"100%\" max-height=\"100%\" background-color=\"transparent\"",
-        "`background-color=\"transparent\"` in `::backdrop`",
-        "`view position=\"relative\" z-index=1`",
-        "`backdrop-filter`",
-        "`view position=\"absolute\" inset=0`",
-        "macOS",
-        "`::backdrop` `background-color`",
-    ] {
-        assert!(e.message.contains(phrase), "missing {phrase:?}: {e}");
-    }
+fn a_backdrop_part_filters_beneath_a_dialog() {
+    use exact_kernel::style::{BackdropFilter, BackdropOp};
+    let mut r = boot(
+        "style Frost\n  ::backdrop\n    backdrop-filter=\"blur(10px)\"\n    background-color=\"#ffffff99\"\n",
+        "dialog id=\"a\" class=Frost testId=\"class\"\n  text \"A\"\ndialog id=\"b\" testId=\"arm\"\n  ::backdrop\n    backdrop-filter=(on ? \"blur(4px) saturate(180%)\" : none)\n  text \"B\"\nbutton press=flip testId=\"flip\"\n  text \"Flip\"",
+    );
+    let filter = |r: &Runner<Source>, name: &str| {
+        let node = r.kernel().node(id(r, name)).unwrap();
+        assert!(
+            !node.style.mask.has(StyleId::BackdropFilter),
+            "{name}: the dialog's own backdrop is untouched"
+        );
+        node.style
+            .mask
+            .has(StyleId::BackdropPartFilter)
+            .then(|| node.style.rare.backdrop_part_filter.clone())
+    };
+    assert_eq!(
+        filter(&r, "class"),
+        Some(BackdropFilter(vec![BackdropOp::Blur(10.)]))
+    );
+    assert_eq!(
+        filter(&r, "arm"),
+        Some(BackdropFilter(vec![
+            BackdropOp::Blur(4.),
+            BackdropOp::Saturate(1.8)
+        ]))
+    );
+    r.dispatch(id(&r, "flip"), Event::Press).unwrap();
+    assert_eq!(
+        filter(&r, "arm"),
+        None,
+        "an unset arm takes the filter away"
+    );
     let opacity = contract::compile(
         "component App\n  view\n    main\n      dialog id=\"d\"\n        ::backdrop\n          opacity=0.5\n        text \"Hello\"\n",
     )
     .unwrap_err();
     assert_eq!(opacity.id, "lower-unknown-attr", "{opacity}");
     assert_eq!((opacity.span.line, opacity.span.col), (6, 11), "{opacity}");
-    assert!(!opacity.message.contains("for now"), "{opacity}");
     assert!(
         opacity.message.contains("alpha is the opacity"),
         "{opacity}"
     );
-    // `::placeholder` keeps main's message unchanged.
+    // `::placeholder` keeps its own message.
     let placeholder = contract::compile(
         "component App\n  view\n    input\n      ::placeholder\n        opacity=0.5\n",
     )
     .unwrap_err();
-    assert_eq!(placeholder.id, "lower-unknown-attr", "{placeholder}");
     assert!(
         placeholder
             .message
             .ends_with("; `::placeholder` admits only `color` for now, not `opacity`"),
         "{placeholder}"
     );
-    // Both forms the `::backdrop` refusals name compile cleanly.
-    for working in [
-        r#"component App
-  action open
-    showModal("d")
-  action shut
-    close("d")
-  view
-    main
-      button press=open
-        text "Open"
-      dialog id="d" width="100%" height="100%" max-width="100%" max-height="100%" background-color="transparent" border-radius=0
-        ::backdrop
-          background-color="transparent"
-        view position="relative" z-index=1 width="15rem" height="100%" background-color="Canvas" padding=16
-          text "Hello"
-          button press=shut
-            text "Done"
-        view position="absolute" inset=0 background-color="light-dark(rgba(0,0,0,0.3), rgba(0,0,0,0.5))" backdrop-filter="blur(8px)" press=shut aria-hidden=true tabindex=-1
-"#,
-        r#"component App
-  view
-    main
-      dialog id="d"
-        ::backdrop
-          background-color="rgba(0, 0, 0, 0.4)"
-        text "Hello"
-"#,
-    ] {
-        contract::compile(working).unwrap_or_else(|e| panic!("{working}\n{e}"));
-    }
 }

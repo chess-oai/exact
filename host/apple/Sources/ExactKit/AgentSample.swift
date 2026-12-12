@@ -273,6 +273,8 @@ extension Agent {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         var restore: [() -> Void] = []
         defer { for undo in restore.reversed() { undo() }; CATransaction.commit() }
+        // First, so its models go back last: what follows reads and writes the motion as shown.
+        restore.append(layer.showHeldMotion())
         // Temporarily zero opacity within the disabled-actions transaction and restore on exit,
         // keeping `isHidden` untouched.
         @discardableResult

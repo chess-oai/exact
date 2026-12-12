@@ -85,6 +85,131 @@ extension SearchLevelsIOSTests {
         try check("with the keys down", keys: false)
     }
 
+    /// In the detail column the results' title is large, as a page's level-1 heading is (LLP 1141.001 D7), and their
+    /// list is their controller's content scroll view on its top edge, so UIKit collapses the title as the list scrolls
+    /// and opens it again at the list's top. In a regular-width column UIKit (iOS 27) slides the large title up out of
+    /// the bar and shows no inline title, as it does over a table view controller's table.
+    func testTheResultsLargeTitleCollapsesAsTheirListScrolls() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit presents a search only in a window scene") }
+        guard unfolded(scene) else { throw missing("hinge", "the results show in the detail column of the unfolded display") }
+        let fixture = try boot(regular: true, fullScreen: true, detailSearch: true)
+        let keys = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+        try fixture.openQuery("Fuji")
+        wait(for: [keys], timeout: 15)
+        fixture.settle("the keys and the results are in place")
+        let window = try XCTUnwrap(window), results = try XCTUnwrap(fixture.search.results)
+        let detail = fixture.split.detail, list = try XCTUnwrap(try fixture.node("results-list").scrollView)
+        let title = try XCTUnwrap(results.navigationItem.title)
+        // The bar's inline title is set in the headline style; its large title is larger
+        let inline = UIFont.preferredFont(forTextStyle: .headline, compatibleWith: detail.navigationBar.traitCollection).pointSize
+        func shown() -> [CGFloat] { visibleTitleSizes(title, in: detail.view, window: window) }
+        func large() -> Bool { shown().contains { $0 > inline } }
+        func facts() -> String {
+            "titles in sight at \(shown()) points (inline \(inline)), mode \(results.navigationItem.largeTitleDisplayMode.rawValue), top edge "
+                + "\(results.contentScrollView(for: .top).map { String(describing: type(of: $0)) } ?? "none"), offset \(list.contentOffset.y), "
+                + "insets \(list.adjustedContentInset). \(fixture.searchFacts)"
+        }
+        XCTAssertTrue(detail.topViewController === results, facts())
+        XCTAssertTrue(results.contentScrollView(for: .top) === list, facts())
+        waitFor("the title shows large over the results' top", facts: facts) { large() }
+        // UIKit moves the title along a scroll it animates or a finger makes, not a jump to an offset
+        let top = list.contentOffset
+        list.setContentOffset(CGPoint(x: top.x, y: top.y + 200), animated: true)
+        waitFor("the large title leaves as the results scroll", facts: facts) { !large() }
+        list.setContentOffset(top, animated: true)
+        waitFor("the title opens again at the results' top", facts: facts) { large() }
+    }
+
+    func testTheResultsInsetFollowsTheirTitleOnTheDragAfterBack() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit presents search in a window scene") }
+        guard unfolded(scene) else { throw missing("hinge", "the results show in the detail column of the unfolded display") }
+        guard ProcessInfo.processInfo.environment["EXACT_TOUCH_PORT"] != nil else {
+            throw missing("touch", "the title collapses from a UIKit drag in the hosted app")
+        }
+        let fixture = try boot(regular: true, fullScreen: true, detailSearch: true)
+        try fixture.navigate("/no-back")
+        let keys = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+        try fixture.openQuery("a")
+        wait(for: [keys], timeout: 15)
+        let window = try XCTUnwrap(window), results = try XCTUnwrap(fixture.search.results)
+        let detail = fixture.split.detail, view = try XCTUnwrap(results.view)
+        let list = try XCTUnwrap(try fixture.node("results-list").scrollView)
+        let title = try XCTUnwrap(results.navigationItem.title)
+        let inline = UIFont.preferredFont(forTextStyle: .headline, compatibleWith: detail.navigationBar.traitCollection).pointSize
+        let touch = try TouchRunner(self)
+        list.keyboardDismissMode = .onDrag
+        touch.waitForWindow(window)
+
+        func largeTitleIsVisible() -> Bool { visibleTitleSizes(title, in: detail.view, window: window).contains { $0 > inline } }
+        func scrollIsAtRest() -> Bool { !list.isTracking && !list.isDragging && !list.isDecelerating && !fixture.agent.nativeInFlight() }
+        func facts() -> String {
+            "title visible \(largeTitleIsVisible()), offset \(list.contentOffset.y), top inset \(list.adjustedContentInset.top), "
+                + "top safe area \(view.safeAreaInsets.top), top controller \(String(describing: detail.topViewController)). \(fixture.searchFacts)"
+        }
+        func drag(up points: CGFloat, above bottom: CGFloat) throws {
+            let frame = list.convert(list.bounds, to: window)
+            // Start above the floating field, which sits above the keyboard's top edge
+            let start = CGPoint(x: frame.midX, y: min(frame.midY, bottom - 85))
+            let end = CGPoint(x: start.x, y: start.y - points)
+            var request = try TouchRunner.aim(start, in: window)
+            request["op"] = "drag"
+            request["to"] = [end.x, end.y]
+            request["screenTo"] = try TouchRunner.aim(end, in: window)["screen"]
+            request["press"] = 0.05
+            request["velocity"] = 350
+            request["hold"] = 0.45
+            XCTAssertEqual(try touch.ask(request)["done"] as? Bool, true, facts())
+        }
+        func tapUIKit(_ element: [String: Any]) throws {
+            let frame = try XCTUnwrap(element["frame"] as? [Double])
+            let center = CGPoint(x: frame[0] + frame[2] / 2, y: frame[1] + frame[3] / 2)
+            var request = try TouchRunner.aim(scene.coordinateSpace.convert(center, from: window.screen.coordinateSpace), in: window)
+            request["op"] = "tap"
+            XCTAssertEqual(try touch.ask(request)["done"] as? Bool, true, facts())
+        }
+
+        waitFor("the large title is visible over the active results", facts: facts) {
+            detail.topViewController === results && results.contentScrollView(for: .top) === list && largeTitleIsVisible()
+        }
+        let expandedTop = view.safeAreaInsets.top
+        try drag(up: 95, above: try XCTUnwrap(fixture.session.presenter.keyboardTop))
+        waitFor("the title collapses and the results and keyboard come to rest", cap: 8, facts: facts) {
+            !largeTitleIsVisible() && view.safeAreaInsets.top < expandedTop - 0.5 && scrollIsAtRest()
+                && fixture.session.presenter.keyboardTop == nil
+        }
+
+        let rows = try fixture.touchTree(touch)
+        let result = try XCTUnwrap(rows.first { $0["identifier"] as? String == "result-b" }, "\(facts()), touch tree \(rows)")
+        try tapUIKit(result)
+        waitFor("the chosen result covers the search", facts: facts) { detail.topViewController is RouteController && !fixture.agent.nativeInFlight() }
+        let chrome = try fixture.touchTree(touch)
+        let back = try XCTUnwrap(chrome.first { $0["identifier"] as? String == "BackButton" || $0["label"] as? String == "Back" },
+                                "\(facts()), touch tree \(chrome)")
+        try tapUIKit(back)
+        waitFor("Back restores the large title over the same results", facts: facts) {
+            detail.topViewController === results && largeTitleIsVisible() && scrollIsAtRest()
+        }
+
+        let returnedOffset = list.contentOffset.y
+        try drag(up: 155, above: window.bounds.maxY)
+        waitFor("the next drag collapses the title and the list comes to rest", facts: facts) {
+            !largeTitleIsVisible() && view.safeAreaInsets.top < expandedTop - 0.5 && list.contentOffset.y > returnedOffset && scrollIsAtRest()
+        }
+        XCTAssertEqual(list.adjustedContentInset.top, view.safeAreaInsets.top, accuracy: 0.5, facts())
+    }
+
+    /// The point sizes of the title's labels that are visible inside their ancestor views' clips.
+    private func visibleTitleSizes(_ title: String, in root: UIView, window: UIWindow) -> [CGFloat] {
+        var sizes: [CGFloat] = [], pending: [(view: UIView, clip: CGRect)] = [(root, window.bounds)]
+        while let (view, clip) = pending.popLast() {
+            guard !view.isHidden, view.alpha > 0.01 else { continue }
+            let frame = view.convert(view.bounds, to: window)
+            if let label = view as? UILabel, label.text == title, clip.intersects(frame) { sizes.append(label.font.pointSize) }
+            pending += view.subviews.map { ($0, view.clipsToBounds ? clip.intersection(frame) : clip) }
+        }
+        return sizes
+    }
+
     /// The route that holds a paired search keeps its own list at its foot while the results show, as with none: UIKit's
     /// results controller holds the results' root out of the route, so the route's list still runs to the route's foot
     /// under the bottom band, the band its inset, and under `resizes-visual` the keys going down change that inset, never
@@ -186,7 +311,7 @@ extension SearchLevelsIOSTests {
         var riseBeforeDidShow: [CGFloat] = [], keysUp = false
         let up = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { _ in keysUp = true }
         defer { NotificationCenter.default.removeObserver(up) }
-        let riseSampler = EachFrame {
+        let riseSampler = SearchFrameSampler {
             if !keysUp { riseBeforeDidShow.append(presented(footer).maxY) }
         }
         defer { riseSampler.stop() }
@@ -220,7 +345,7 @@ extension SearchLevelsIOSTests {
         var hideBeforeDidHide: [CGFloat] = [], keysDown = false
         let down = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { _ in keysDown = true }
         defer { NotificationCenter.default.removeObserver(down) }
-        let hideSampler = EachFrame {
+        let hideSampler = SearchFrameSampler {
             if !keysDown { hideBeforeDidHide.append(presented(footer).maxY) }
         }
         defer { hideSampler.stop() }
@@ -427,7 +552,7 @@ extension SearchLevelsIOSTests {
         let up = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { _ in keysUp = true }
         defer { NotificationCenter.default.removeObserver(up) }
         let start = CACurrentMediaTime()
-        let sampler = EachFrame {
+        let sampler = SearchFrameSampler {
             let at = String(format: "%.3f", CACurrentMediaTime() - start)
             var animating = list.layer.animationKeys() != nil, shownRows: [CGRect] = []
             for case let cell as UICollectionViewCell in list.subviews where !cell.isHidden && cell.window != nil {
@@ -476,7 +601,9 @@ extension SearchLevelsIOSTests {
         try fixture.openQuery("Fuji")
         wait(for: [shown], timeout: 15)
         fixture.settle("the keys and the results are in place")
+        let hidden = expectation(forNotification: UIResponder.keyboardDidHideNotification, object: nil)
         fixture.search.controller.isActive = false
+        wait(for: [hidden], timeout: 15)
         fixture.settle("the search closes with its query kept")
         XCTAssertEqual(try fixture.value(), "Fuji", "the query stays. \(fixture.searchFacts)")
         let collection = try XCTUnwrap(try fixture.node("books").scrollView as? UICollectionView, "the route's list is a grouped list")
@@ -493,7 +620,7 @@ extension SearchLevelsIOSTests {
         let up = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { _ in keysUp = true }
         defer { NotificationCenter.default.removeObserver(up) }
         let start = CACurrentMediaTime()
-        let sampler = EachFrame {
+        let sampler = SearchFrameSampler {
             let now = tops()
             still = keysUp && !now.isEmpty && !fixture.agent.nativeInFlight() && now == samples.last?.tops ? still + 1 : 0
             samples.append((String(format: "%.3f", CACurrentMediaTime() - start), now))
@@ -717,7 +844,7 @@ extension SearchLevelsIOSTests {
             let down = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { _ in keysDown = true }
             defer { NotificationCenter.default.removeObserver(down) }
             let start = CACurrentMediaTime()
-            let sampler = EachFrame {
+            let sampler = SearchFrameSampler {
                 let at = String(format: "%.3f", CACurrentMediaTime() - start)
                 var animating = false
                 for cell in collection.visibleCells where !cell.isHidden && cell.window != nil {
@@ -777,7 +904,7 @@ extension SearchLevelsIOSTests {
         var ys: [CGFloat] = [startY], moved = false, still = 0, keysUp = false
         let up = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { _ in keysUp = true }
         defer { NotificationCenter.default.removeObserver(up) }
-        let sampler = EachFrame {
+        let sampler = SearchFrameSampler {
             if let y = firstRowY() {
                 if abs(y - startY) > 1 { moved = true }
                 let same = ys.last.map { abs($0 - y) <= 0.1 } ?? false
@@ -796,43 +923,45 @@ extension SearchLevelsIOSTests {
         XCTAssertGreaterThanOrEqual(intermediates.count, 2, "sidebar rows slide across intermediate frames (start=\(startY), end=\(endY), samples=\(ys.prefix(30)))")
     }
 
-    /// Repeated layouts of `HeaderSearchResults` whose sampled state did not change skip
-    /// full `OwnerBlocks.take`, while a real input change still publishes.
-    func testUnchangedSearchResultsLayoutSkipsRedundantOwnerTake() throws {
+    /// Layouts of `HeaderSearchResults` that change nothing they sample tell the runner nothing, and a change of what they
+    /// sample is told. The layouts start once the keys rest, so no fit of the keys' own lands among them.
+    func testUnchangedSearchResultsLayoutsTellNothing() throws {
         guard UIApplication.shared.connectedScenes.first is UIWindowScene else {
             throw missing("scene", "UIKit presents search and its keyboard in a window scene")
         }
         let fixture = try boot(regular: true, detailSearch: true)
+        let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
         try fixture.openQuery("Fuji")
+        wait(for: [shown], timeout: 15)
         fixture.settle("search results settled")
         let results = try XCTUnwrap(fixture.search.results)
         XCTAssertTrue(results.visible, "results should be visible. \(fixture.searchFacts)")
-        let view = try XCTUnwrap(results.view)
+        let view = try XCTUnwrap(results.view), root = try XCTUnwrap(results.root)
         let owners = fixture.session.presenter.owners
         view.setNeedsLayout()
         view.layoutIfNeeded()
         waitForMainQueue()
         waitForMainQueue()
 
-        let before = owners.testTakeCount
+        let batches = fixture.session.appliedBatches, told = owners.toldUpdates[root.id]
         for _ in 0..<20 {
             view.setNeedsLayout()
             view.layoutIfNeeded()
         }
         waitForMainQueue()
-        XCTAssertEqual(owners.testTakeCount, before, "unchanged search results layouts must not trigger full OwnerBlocks.take")
+        XCTAssertEqual(fixture.session.appliedBatches, batches, "unchanged search results layouts tell nothing")
+        XCTAssertEqual(owners.toldUpdates[root.id], told, "the results' told update stays")
 
         results.additionalSafeAreaInsets.top += 10
         view.setNeedsLayout()
         view.layoutIfNeeded()
         waitForMainQueue()
-        XCTAssertGreaterThan(owners.testTakeCount, before, "changing an owner-sample input on search results must publish")
+        XCTAssertNotEqual(owners.toldUpdates[root.id]?.band, told?.band, "the results' new safe area is told")
     }
 
-    /// `HeaderSearch.fieldResized()` compares live paired occupancy against `owners.toldUpdates[id]?.paired`:
-    /// it skips unchanged resizes, publishes on an A -> B -> A round-trip after an external take, and
-    /// publishes unconditionally when no keyboard sampler is installed on the window yet.
-    func testFieldResizedPublishesMissingSamplerAndRoundTripAfterExternalTake() throws {
+    /// `HeaderSearch.fieldResized()` tells where the floating field now is, on the main queue's next turn: the results'
+    /// paired field follows the field from A to B and back, and the telling installs the window's keyboard sampler.
+    func testAFieldResizeTellsWhereTheFieldNowIs() throws {
         guard UIApplication.shared.connectedScenes.first is UIWindowScene else {
             throw missing("scene", "UIKit presents search and its keyboard in a window scene")
         }
@@ -858,56 +987,497 @@ extension SearchLevelsIOSTests {
             }
         }
         window.addSubview(bar)
-        let frameA = CGRect(x: 20, y: window.bounds.maxY - 120, width: 320, height: 52)
-        let frameB = CGRect(x: 20, y: window.bounds.maxY - 60, width: 320, height: 52)
-
-        // State A via fieldResized().
-        bar.frame = frameA
-        fixture.search.fieldResized()
-        waitForMainQueue()
-        waitForMainQueue()
-        let pairedA = try XCTUnwrap(owners.toldUpdates[root.id]?.paired ?? nil, "floating bar at A must report a paired search rect")
-
-        // Unchanged fieldResized at A skips OwnerBlocks.take.
-        let beforeNoop = owners.testTakeCount
-        for _ in 0..<5 {
+        func resize(to frame: CGRect) throws -> CGRect {
+            bar.frame = frame
             fixture.search.fieldResized()
             waitForMainQueue()
+            waitForMainQueue()
+            return try XCTUnwrap(owners.toldUpdates[root.id]?.paired ?? nil, "the floating field at \(frame) is told as the paired field")
         }
-        XCTAssertEqual(owners.testTakeCount, beforeNoop, "unchanged fieldResized must not publish")
+        let pairedA = try resize(to: CGRect(x: 20, y: window.bounds.maxY - 120, width: 320, height: 52))
+        let pairedB = try resize(to: CGRect(x: 20, y: window.bounds.maxY - 60, width: 320, height: 52))
+        XCTAssertNotEqual(pairedB, pairedA, "the paired field follows the field to B")
+        XCTAssertEqual(try resize(to: CGRect(x: 20, y: window.bounds.maxY - 120, width: 320, height: 52)), pairedA,
+                       "and back to A")
 
-        // External publish moves toldUpdates[root.id]?.paired from A -> B (simulating fitSession on drag dismiss).
-        bar.frame = frameB
-        owners.publish()
-        waitForMainQueue()
-        waitForMainQueue()
-        let pairedB = try XCTUnwrap(owners.toldUpdates[root.id]?.paired ?? nil, "external publish must record paired rect B")
-        XCTAssertNotEqual(pairedB, pairedA, "external publish must record paired rect B")
-
-        // Return floating bar to A without calling owners.publish(); fieldResized() must detect B != A and publish.
-        bar.frame = frameA
-        let beforeRoundTrip = owners.testTakeCount
-        fixture.search.fieldResized()
-        waitForMainQueue()
-        waitForMainQueue()
-        XCTAssertGreaterThan(owners.testTakeCount, beforeRoundTrip, "A -> B -> A round-trip via fieldResized must publish")
-        let pairedAfter = try XCTUnwrap(owners.toldUpdates[root.id]?.paired ?? nil)
-        XCTAssertEqual(pairedAfter, pairedA, "toldUpdates must reflect paired rect A again")
-
-        // Missing keyboard sampler on the window must always publish and install the sampler even when unchanged at A.
         KeyboardSampleIOS.resetForTesting(in: window)
         XCTAssertNil(KeyboardSampleIOS.existing(in: window))
-        let beforeMissing = owners.testTakeCount
-        fixture.search.fieldResized()
-        waitForMainQueue()
-        waitForMainQueue()
-        XCTAssertGreaterThan(owners.testTakeCount, beforeMissing, "fieldResized without an installed keyboard sampler must publish")
-        XCTAssertNotNil(KeyboardSampleIOS.existing(in: window), "publishing must install the window's keyboard sampler")
+        _ = try resize(to: CGRect(x: 20, y: window.bounds.maxY - 120, width: 320, height: 52))
+        XCTAssertNotNil(KeyboardSampleIOS.existing(in: window), "the telling installs the window's keyboard sampler")
+    }
+
+    /// While a paired search stays editing, a keyboard-only `fit(layoutOwner: false)` with unchanged
+    /// `ExactView` bounds and `SessionUpdateWire` publishes floating search bar translations and
+    /// keyboard height changes without requiring a `layoutOwner: true` fit.
+    func testKeyboardOnlyFitPublishesPairedSearchBandAndFieldWithoutFullLayout() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else {
+            throw missing("scene", "UIKit presents search and its keyboard in a window scene")
+        }
+        let fixture = try boot(regular: true, detailSearch: true)
+        try fixture.openQuery("Fuji")
+        fixture.settle("detail search results settled")
+        let results = try XCTUnwrap(fixture.search.results)
+        let root = try XCTUnwrap(results.root)
+        let view = try XCTUnwrap(results.view)
+        let window = try XCTUnwrap(view.window)
+        let exactView = try XCTUnwrap(fixture.session.view)
+        let owners = fixture.session.presenter.owners
+        XCTAssertTrue(results.visible, "results should be visible. \(fixture.searchFacts)")
+
+        let bar = fixture.search.controller.searchBar
+        let origSuperview = bar.superview
+        let origFrame = bar.frame
+        defer {
+            KeyboardGeometryCoordinatorIOS.shared.resetForTests()
+            if let origSuperview {
+                origSuperview.addSubview(bar)
+                bar.frame = origFrame
+            }
+        }
+        window.addSubview(bar)
+        let frameA = CGRect(x: 20, y: window.bounds.maxY - 120, width: 320, height: 52)
+        let frameB = CGRect(x: 20, y: window.bounds.maxY - 68, width: 320, height: 52)
+        let frameC = CGRect(x: 20, y: window.bounds.maxY - 290, width: 320, height: 52)
+        bar.frame = frameA
+        exactView.fit(layoutOwner: true)
+        let pairedA = try XCTUnwrap(owners.toldUpdates[root.id]?.paired ?? nil, "floating bar at A must publish paired rect")
+        let sessionBefore = owners.toldSession
+
+        // 1. Translate the floating search bar vertically (same size, so bounds observer does not fire)
+        // with unchanged ExactView bounds and SessionUpdateWire while search stays editing.
+        bar.frame = frameB
+        XCTAssertEqual(fixture.session.presenter.sessionUpdate(of: exactView), sessionBefore,
+                       "bar translation must not alter SessionUpdateWire")
+        XCTAssertEqual(owners.toldUpdates[root.id]?.paired ?? nil, pairedA,
+                       "nothing has published the translated bar before the keyboard-only fit")
+
+        // Only a keyboard-only fit runs (no layoutOwner: true fit after it); published paired and band must match live.
+        exactView.fit(layoutOwner: false)
+        let liveB = try XCTUnwrap(results.sampleAsOwner())
+        let pairedB = try XCTUnwrap(owners.toldUpdates[root.id]?.paired ?? nil)
+        let bottomB = try XCTUnwrap(owners.toldUpdates[root.id]?.band?.bottom)
+        XCTAssertNotEqual(pairedB, pairedA, "translated floating bar must publish a new paired rect")
+        XCTAssertEqual(pairedB, try XCTUnwrap(liveB.field), "published paired rect must match live occupancy")
+        XCTAssertEqual(bottomB, liveB.bottom, accuracy: 0.5, "published band.bottom must match live bottom band")
+
+        // 2. Keyboard height changes while search keeps editing and floating bar moves above the new keys,
+        // with only a keyboard-only fit (no layoutOwner: true fit after it).
+        KeyboardGeometryCoordinatorIOS.shared.guideOverlapOverrideForTests = { _ in 220 }
+        bar.frame = frameC
+        exactView.fit(layoutOwner: false)
+        let liveC = try XCTUnwrap(results.sampleAsOwner())
+        XCTAssertEqual(try XCTUnwrap(owners.toldUpdates[root.id]?.paired ?? nil), try XCTUnwrap(liveC.field),
+                       "published paired rect after keyboard height change must match live occupancy")
+        XCTAssertEqual(try XCTUnwrap(owners.toldUpdates[root.id]?.band?.bottom), liveC.bottom, accuracy: 0.5,
+                       "published band.bottom after keyboard height change must match live bottom band")
+    }
+
+    /// Keyboard-only `fit(layoutOwner: false)` publishes paired-search fallback route `(bottom, field)`
+    /// updates and search close, expanded results appearing and disappearing while the controller is
+    /// inactive, and missing-sampler installation once search is active with the primary column exposed.
+    func testKeyboardOnlyFitTracksFallbackInactiveResultsAndMissingSampler() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else {
+            throw missing("scene", "UIKit presents search and its keyboard in a window scene")
+        }
+        let fixture = try boot(regular: true, detailSearch: true)
+        let exactView = try XCTUnwrap(fixture.session.view)
+        let owners = fixture.session.presenter.owners
+        let owner = fixture.list
+        let window = try XCTUnwrap(owner.surface.window)
+        let bar = fixture.search.controller.searchBar
+        let origSuperview = bar.superview
+        let origFrame = bar.frame
+        let origListBottom = fixture.split.list.additionalSafeAreaInsets.bottom
+        defer {
+            fixture.split.controller.preferredDisplayMode = .automatic
+            fixture.split.list.additionalSafeAreaInsets.bottom = origListBottom
+            if let origSuperview {
+                origSuperview.addSubview(bar)
+                bar.frame = origFrame
+            }
+        }
+
+        // 1. Fallback route (results hidden): floating bar translation publishes without layoutOwner: true,
+        // and deactivating search clears stale `paired` on the fallback route.
+        try fixture.openQuery("")
+        fixture.settle("paired search fallback active")
+        let results = try XCTUnwrap(fixture.search.results)
+        XCTAssertFalse(results.visible, fixture.searchFacts)
+        // Ensure `ordinaryBottom` covers UIKit's toolbar band so `searchOccupancy` reads the floating bar directly.
+        fixture.split.list.additionalSafeAreaInsets.bottom = origListBottom + 120
+        fixture.split.list.view.layoutIfNeeded()
+        window.addSubview(bar)
+        let frameA = CGRect(x: 20, y: window.bounds.maxY - 120, width: 320, height: 52)
+        let frameB = CGRect(x: 20, y: window.bounds.maxY - 68, width: 320, height: 52)
+        bar.frame = frameA
+        exactView.fit(layoutOwner: true)
+        let fallbackA = try XCTUnwrap(owners.toldUpdates[owner.node.id]?.paired ?? nil,
+                                      "fallback route at A must publish paired rect")
+
+        bar.frame = frameB
+        let liveFallback = try XCTUnwrap(fixture.host.pairedFallback(in: owner.surface))
+        XCTAssertNotEqual(try XCTUnwrap(liveFallback.field), fallbackA, "precondition: live fallback field moved to B")
+        exactView.fit(layoutOwner: false)
+        let fallbackB = try XCTUnwrap(owners.toldUpdates[owner.node.id]?.paired ?? nil)
+        XCTAssertNotEqual(fallbackB, fallbackA)
+        XCTAssertEqual(fallbackB, try XCTUnwrap(liveFallback.field), "fallback published paired must match live field")
+        XCTAssertEqual(try XCTUnwrap(owners.toldUpdates[owner.node.id]?.band?.bottom), liveFallback.bottom, accuracy: 0.5,
+                       "fallback published band.bottom must match live bottom band")
+
+        // Deactivate search without a layoutOwner: true fit: stale `paired` on fallback route must clear.
+        fixture.search.controller.isActive = false
+        exactView.fit(layoutOwner: false)
+        XCTAssertNil(owners.toldUpdates[owner.node.id]?.paired,
+                     "deactivating search must clear stale paired on fallback route via keyboard-only fit")
+        waitFor("search dismissal transition ends") {
+            !fixture.search.controller.isActive && !fixture.host.transitioning && !fixture.host.changing && !Agent(session: fixture.session).nativeInFlight()
+        }
+        fixture.split.list.additionalSafeAreaInsets.bottom = origListBottom
+        fixture.split.list.view.layoutIfNeeded()
+
+        // 2. Expanded results visible while `search.controller.isActive == false` (hiding the sidebar in
+        // `.secondaryOnly` makes UIKit's dismissal a cover close that keeps detail results visible):
+        // disappearing clears toldUpdates and reappearing publishes toldUpdates.
+        if let origSuperview { origSuperview.addSubview(bar); bar.frame = origFrame }
+        try fixture.openQuery("Fuji")
+        fixture.settle("expanded detail results visible")
+        let root = try XCTUnwrap(results.root)
+        XCTAssertTrue(results.visible, fixture.searchFacts)
+
+        fixture.split.controller.preferredDisplayMode = .secondaryOnly
+        waitFor("sidebar hidden in secondaryOnly") { !fixture.host.splitPrimaryExposed && !Agent(session: fixture.session).nativeInFlight() }
+        if fixture.search.controller.isActive { fixture.search.controller.isActive = false }
+        waitFor("controller inactive while detail results remain visible") {
+            !fixture.search.controller.isActive && !fixture.host.transitioning && !fixture.host.changing && !Agent(session: fixture.session).nativeInFlight()
+        }
+        results.publishVisibility()
+        XCTAssertTrue(results.visible, "expanded detail results stay visible while controller is inactive")
+        exactView.fit(layoutOwner: true)
+        XCTAssertNotNil(owners.toldUpdates[root.id], "inactive-controller visible results must be in toldUpdates")
+
+        // Disappearing while inactive clears toldUpdates[root.id] on keyboard-only fit.
+        results.view.isHidden = true
+        defer { results.view.isHidden = false }
+        results.publishVisibility()
+        XCTAssertFalse(results.visible)
+        exactView.fit(layoutOwner: false)
+        XCTAssertNil(owners.toldUpdates[root.id], "disappearing inactive-controller results must clear toldUpdates")
+
+        // Reappearing while inactive publishes toldUpdates[root.id] on keyboard-only fit.
+        results.view.isHidden = false
+        results.publishVisibility()
+        XCTAssertTrue(results.visible)
+        exactView.fit(layoutOwner: false)
+        XCTAssertNotNil(owners.toldUpdates[root.id], "reappearing inactive-controller results must publish on keyboard-only fit")
+
+        // 3. Missing KeyboardSampleIOS sampler (with keys down so `fitKeyboard` does not install
+        // the sampler ahead of `take()`): stays uninstalled while search occupancy is inactive/hidden
+        // in `.secondaryOnly`, and installs on keyboard-only fit once search is active and primary is exposed.
+        _ = fixture.search.bindEditor().resignFirstResponder()
+        waitFor("no active keyboard editor in secondaryOnly") { !fixture.session.presenter.hasKeyboardEditor }
+        KeyboardSampleIOS.resetForTesting(in: window)
+        exactView.fit(layoutOwner: false)
+        XCTAssertNil(KeyboardSampleIOS.existing(in: window),
+                     "keyboard-only fit while search occupancy is inactive/hidden must not install KeyboardSampleIOS")
+
+        fixture.split.controller.preferredDisplayMode = .automatic
+        waitFor("sidebar restored in automatic mode") { fixture.host.splitPrimaryExposed && !Agent(session: fixture.session).nativeInFlight() }
+        try fixture.openQuery("Fuji")
+        fixture.settle("active detail results for sampler check")
+        _ = fixture.search.bindEditor().resignFirstResponder()
+        waitFor("search stays active with no keyboard editor") {
+            !fixture.session.presenter.hasKeyboardEditor && !Agent(session: fixture.session).nativeInFlight()
+        }
+        XCTAssertTrue(fixture.search.controller.isActive && fixture.host.splitPrimaryExposed && results.visible, fixture.searchFacts)
+        exactView.fit(layoutOwner: true)
+        KeyboardSampleIOS.resetForTesting(in: window)
+        XCTAssertNil(KeyboardSampleIOS.existing(in: window))
+        exactView.fit(layoutOwner: false)
+        XCTAssertNotNil(KeyboardSampleIOS.existing(in: window),
+                        "keyboard-only fit with active search and exposed primary must install KeyboardSampleIOS")
+    }
+    /// Detail-placed search results' grouped layout is made with the insets reference their list's card shadows use, so
+    /// the shadows' first cast, after the list's first layout in the detail column, does not lay it out again.
+    func testDetailPlacedSearchResultsLayoutIsNotInvalidatedByItsFirstCardShadows() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents search in a window scene") }
+        let fixture = try boot(regular: true, detailSearch: true)
+        let layout = try XCTUnwrap((try fixture.node("results-list").scrollView as? UICollectionView)?.collectionViewLayout as? GroupedLayout)
+        let before = layout.testWholeInvalidations
+        try fixture.openQuery("Fuji")
+        XCTAssertTrue(try XCTUnwrap(fixture.search.results).visible, fixture.searchFacts)
+        // A layout made with UIKit's default reference (`.safeArea`) is switched to `.automatic` by the first
+        // `castCardShadows()`, a fourth whole invalidation
+        XCTAssertLessThanOrEqual(layout.testWholeInvalidations - before, 3, "the query invalidates the results' layout whole at most three times")
+    }
+    /// A touch on UIKit's floating search bar just above its field, which UIKit forwards up the responder chain to the
+    /// node that hosts the split, leaves the search field editing, as a hand-built search screen leaves it; so does the
+    /// agent's tap there.
+    func testATouchOnTheFloatingSearchBarKeepsTheSearchEditing() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents search and its keyboard in a window scene") }
+        let (fixture, window, field, results) = try editingDetailResults()
+        let fieldFrame = field.convert(field.bounds, to: window), resultsFrame = results.convert(results.bounds, to: window)
+        let point = CGPoint(x: resultsFrame.midX, y: fieldFrame.minY - 5)
+        let bar = try XCTUnwrap(window.hitTest(point, with: nil))
+        XCTAssertTrue(field.isDescendant(of: bar) && !(bar is NodeView), "5 points above the field the touch lands on UIKit's bar that holds it")
+        let node = try XCTUnwrap(NodeView.innermost(bar))
+        let touch = ViewTouch(bar, at: bar.convert(point, from: window))
+        node.touchesBegan([touch], with: nil)
+        node.touchesEnded([touch], with: nil)
+        fixture.settle("the touch lifts")
+        XCTAssertTrue(field.isFirstResponder, "the search field keeps the keys. \(fixture.searchFacts)")
+        let local = node.convert(point, from: window)
+        XCTAssertNil(fixture.agent.tap(["id": Int(node.id), "at": [Double(local.x), Double(local.y)]])["error"])
+        fixture.settle("the agent's tap lifts")
+        XCTAssertTrue(field.isFirstResponder, "the search field keeps the keys after the agent's tap. \(fixture.searchFacts)")
+        XCTAssertTrue(fixture.search.controller.isActive, "the search stays open. \(fixture.searchFacts)")
+    }
+    /// A touch on detail-placed search results that presses nothing, on a result's ground or on a results scroller's
+    /// blank ground, leaves the search field editing, as UIKit's search results leave it.
+    func testATouchOnTheResultsThatPressesNothingKeepsTheSearchEditing() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents search and its keyboard in a window scene") }
+        let (fixture, window, field, results) = try editingDetailResults("/dates")
+        let row = try fixture.node("tail-0"), list = try XCTUnwrap(try fixture.node("results-list").scrollView)
+        // The search field floats over the results' foot, above the keys, in a capsule that takes a touch around it.
+        // The results scroll just far enough to bring the row above it, as a person would: where the bar's large title
+        // is a phone's, taller than a regular-width column's, it lowers the row under the field.
+        let floating = field.convert(field.bounds, to: window).insetBy(dx: 0, dy: -12)
+        let below = row.convert(row.bounds, to: window).maxY - floating.minY
+        list.setContentOffset(CGPoint(x: list.contentOffset.x, y: list.contentOffset.y + max(0, below)), animated: false)
+        fixture.settle("the row lies clear of the search field")
+        let frame = row.convert(row.bounds, to: window), point = CGPoint(x: frame.midX, y: frame.midY)
+        XCTAssertLessThan(point.y, floating.minY, "the row \(frame) lies above the search field \(floating)")
+        let node = try XCTUnwrap(window.hitTest(point, with: nil) as? NodeView, "a result's ground takes the touch at \(point), "
+            + "the search field at \(floating). \(fixture.searchFacts)")
+        XCTAssertTrue(node.isDescendant(of: results))
+        let touch = ViewTouch(node, at: node.convert(point, from: window))
+        node.touchesBegan([touch], with: nil)
+        node.touchesEnded([touch], with: nil)
+        fixture.settle("the touch lifts")
+        XCTAssertTrue(field.isFirstResponder, "the search field keeps the keys after a touch on a result. \(fixture.searchFacts)")
+        let scroller = try XCTUnwrap(try fixture.node("results-scroll").scrollView)
+        let ground = ViewTouch(scroller, at: CGPoint(x: scroller.bounds.midX, y: scroller.bounds.maxY - 10))
+        scroller.touchesBegan([ground], with: nil)
+        scroller.touchesEnded([ground], with: nil)
+        fixture.settle("the touch lifts")
+        XCTAssertTrue(field.isFirstResponder, "the search field keeps the keys after a touch on a scroller's ground. \(fixture.searchFacts)")
+        XCTAssertTrue(fixture.search.controller.isActive, "the search stays open. \(fixture.searchFacts)")
+    }
+    /// Under a route's page viewport (`resizes-visual`), where the results cover their owner route at compact width, a
+    /// touch on a result that presses nothing keeps the search editing, on its way up to the route's viewport too.
+    func testATouchOnTheResultsUnderARoutesPageViewportKeepsTheSearchEditing() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents search and its keyboard in a window scene") }
+        let fixture = try boot()
+        let window = try XCTUnwrap(self.window)
+        try fixture.navigate("/visual")
+        try fixture.navigate("/clearance")
+        let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+        try fixture.openQuery("Fuji")
+        wait(for: [shown], timeout: 15)
+        fixture.settle("the keys and the results are in place")
+        let field = fixture.search.controller.searchBar.searchTextField
+        let row = try fixture.node("clearance-row-0")
+        let point = row.convert(CGPoint(x: row.bounds.midX, y: row.bounds.midY), to: window)
+        let node = try XCTUnwrap(window.hitTest(point, with: nil) as? NodeView, "a result's ground takes the touch")
+        let touch = ViewTouch(node, at: node.convert(point, from: window))
+        node.touchesBegan([touch], with: nil)
+        node.touchesEnded([touch], with: nil)
+        fixture.settle("the touch lifts")
+        XCTAssertTrue(field.isFirstResponder, "the search field keeps the keys. \(fixture.searchFacts)")
+        XCTAssertTrue(fixture.search.controller.isActive, "the search stays open. \(fixture.searchFacts)")
+    }
+    /// A date field's picker opening in the search results ends the search's editing, as its popover puts a hand-built
+    /// results table's keys away (LLP 1116.019 D5).
+    func testADatePickerOpeningInTheResultsEndsTheSearchEditing() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents search and its keyboard in a window scene") }
+        let (fixture, _, field, _) = try editingDetailResults("/dates")
+        func picker(in view: UIView) -> UIDatePicker? { view as? UIDatePicker ?? view.subviews.lazy.compactMap(picker).first }
+        let date = try XCTUnwrap(picker(in: try fixture.node("results-date")), "the date field shows UIKit's compact picker")
+        date.sendActions(for: .editingDidBegin)
+        fixture.settle("the picker opens")
+        XCTAssertFalse(field.isFirstResponder, "the search field gives up the keys. \(fixture.searchFacts)")
+        XCTAssertTrue(fixture.search.controller.isActive, "the search stays open. \(fixture.searchFacts)")
+    }
+    /// A tap on a route's own ground beside its content, a route set in from its block, ends the editing, by a finger and
+    /// by the agent alike: the route's controller view is Exact's ground, where a hand-built screen's background tap
+    /// ends the editing (LLP 1115.000 D9.4), not UIKit's.
+    func testATapOnARoutesOwnGroundBesideItEndsTheEditing() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents the stack in a window scene") }
+        let fixture = try boot()
+        let window = try XCTUnwrap(self.window)
+        XCTAssertTrue(fixture.session.navigate("/margin-route"))
+        XCTAssertTrue(fixture.session.navigate("/book/a"))
+        fixture.settle("the book route is in place")
+        let route = try fixture.node("book-a")
+        let mount = try XCTUnwrap(route.superview as? PresentationMount, "the route sits in its controller's view")
+        XCTAssertTrue(mount.next is UIViewController)
+        let field = try XCTUnwrap(try fixture.node("route-field").field)
+        let point = mount.convert(CGPoint(x: 20, y: mount.bounds.midY), to: window)
+        XCTAssertTrue(window.hitTest(point, with: nil) === mount, "beside the route the touch lands on its controller's view")
+        // UIKit forwards the finger's touch up the responder chain to the node that holds the stack
+        let node = try XCTUnwrap(NodeView.innermost(mount))
+        XCTAssertTrue(field.becomeFirstResponder())
+        fixture.settle("the field edits")
+        let touch = ViewTouch(mount, at: mount.convert(point, from: window))
+        node.touchesBegan([touch], with: nil)
+        node.touchesEnded([touch], with: nil)
+        fixture.settle("the finger lifts")
+        XCTAssertFalse(field.isFirstResponder, "a finger's tap beside the route ends the editing")
+        XCTAssertTrue(field.becomeFirstResponder())
+        fixture.settle("the field edits again")
+        let local = node.convert(point, from: window)
+        XCTAssertNil(fixture.agent.tap(["id": Int(node.id), "at": [Double(local.x), Double(local.y)]])["error"])
+        fixture.settle("the agent's tap lifts")
+        XCTAssertFalse(field.isFirstResponder, "the agent's tap beside the route ends the editing")
+    }
+
+    /// Under a page viewport (`resizes-visual` or a scrolling navigation root), a route sits in a
+    /// `Viewport` inside its controller's `PresentationMount`. A tap beside a route set in from its
+    /// block lands on that `Viewport` and must end editing through the agent just as a finger does.
+    func testATapOnARoutesPageViewportBesideItEndsTheEditing() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents the stack in a window scene") }
+        let fixture = try boot()
+        let window = try XCTUnwrap(self.window)
+        XCTAssertTrue(fixture.session.navigate("/margin-route"))
+        XCTAssertTrue(fixture.session.navigate("/book/a"))
+        fixture.settle("the book route is in place")
+        let route = try fixture.node("book-a")
+        let controller = try XCTUnwrap(fixture.session.presenter.navigationHost.controllers[route.id])
+        controller.usesPageViewport = true
+        controller.mount()
+        controller.view.layoutIfNeeded()
+        let viewport = try XCTUnwrap(controller.contentViewport, "the route sits in its page Viewport")
+        XCTAssertTrue(viewport.superview is PresentationMount)
+        XCTAssertFalse(NodeView.landing(viewport).inHostedController, "a route's page viewport is Exact's ground, not UIKit's")
+
+        let field = try XCTUnwrap(try fixture.node("route-field").field)
+        let point = viewport.convert(CGPoint(x: 20, y: viewport.bounds.midY), to: window)
+        XCTAssertTrue(window.hitTest(point, with: nil) === viewport, "beside the route the touch lands on its page viewport")
+        let node = try XCTUnwrap(NodeView.innermost(viewport))
+        XCTAssertTrue(field.becomeFirstResponder())
+        fixture.settle("the field edits")
+        let local = node.convert(point, from: window)
+        XCTAssertNil(fixture.agent.tap(["id": Int(node.id), "at": [Double(local.x), Double(local.y)]])["error"])
+        fixture.settle("the agent's tap lifts")
+        XCTAssertFalse(field.isFirstResponder, "the agent's tap beside a page-viewport route ends the editing")
+    }
+
+    /// Status-bar taps target split search results' top-edge scroller while the results occupy
+    /// the detail column, and return to the active route's scroller once search closes.
+    func testStatusBarTapTargetsSplitSearchResultsInDetailColumn() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else {
+            throw missing("scene", "UIKit presents split search only in a window scene")
+        }
+        let fixture = try boot(regular: true, detailSearch: true)
+        let presenter = fixture.session.presenter
+        let results = try XCTUnwrap(fixture.search.results)
+        try fixture.openQuery("Fuji")
+        fixture.settle("the split search results occupy the detail column")
+        XCTAssertTrue(fixture.split.detail.topViewController === results, fixture.searchFacts)
+        let resultsScroll = try XCTUnwrap(results.contentScrollView(for: .top), fixture.searchFacts)
+        XCTAssertTrue(presenter.scrollsToTopTarget() === resultsScroll, "status-bar tap targets split search results")
+        XCTAssertTrue(resultsScroll.scrollsToTop, "results scroller enables scrollsToTop")
+        let other = presenter.navigationHost.activeRouteSurface.flatMap { presenter.navigationHost.contentScrollView(of: $0) }
+        if let other, other !== resultsScroll {
+            XCTAssertFalse(other.scrollsToTop, "covered route scroller yields scrollsToTop while results show")
+        }
+        fixture.search.closeFromAgent()
+        fixture.settle("search closes and detail route returns")
+        XCTAssertFalse(presenter.scrollsToTopTarget() === resultsScroll, "closed results stop owning status-bar tap")
+        XCTAssertFalse(resultsScroll.scrollsToTop, "closed results disable scrollsToTop")
+    }
+
+    /// Detail-column split search results open with a large title on iOS 26 and iPad (deferring pre-iOS-27
+    /// top scroll-view selection until the detail stack lays out in a window) and filter top safe-area stretch
+    /// during a pull past the resting top, matching `NavigationHost.filterOwnerUpdate` on routes.
+    func testTheResultsLargeTitleOpensAndFiltersPullStretchBeforeIOS27AndOnIPad() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else {
+            throw missing("scene", "UIKit presents search and its keyboard in a window scene")
+        }
+        let (fixture, window, _, resultsView) = try editingDetailResults()
+        let results = try XCTUnwrap(fixture.search.results)
+        let detail = fixture.split.detail
+        let listNode = try fixture.node("results-list")
+        let list = try XCTUnwrap(listNode.scrollView)
+        let title = try XCTUnwrap(results.navigationItem.title)
+        let inline = UIFont.preferredFont(forTextStyle: .headline, compatibleWith: detail.navigationBar.traitCollection).pointSize
+
+        func shownTitleSizes() -> [CGFloat] {
+            var sizes: [CGFloat] = [], pending: [(view: UIView, clip: CGRect)] = [(detail.view, window.bounds)]
+            while let (view, clip) = pending.popLast() {
+                guard !view.isHidden, view.alpha > 0.01 else { continue }
+                let frame = view.convert(view.bounds, to: window)
+                if let label = view as? UILabel, label.text == title, clip.intersects(frame) { sizes.append(label.font.pointSize) }
+                pending += view.subviews.map { ($0, view.clipsToBounds ? clip.intersection(frame) : clip) }
+            }
+            return sizes
+        }
+        func hasLargeTitle() -> Bool { shownTitleSizes().contains { $0 > inline } }
+
+        XCTAssertTrue(detail.topViewController === results, fixture.searchFacts)
+        XCTAssertEqual(results.navigationItem.largeTitleDisplayMode, .always, fixture.searchFacts)
+        XCTAssertTrue(results.contentScrollView(for: .top) === list, fixture.searchFacts)
+        waitFor("large title opens on first show") { hasLargeTitle() }
+
+        // Establish resting top band at top of results list.
+        let topOffset = CGPoint(x: list.contentOffset.x, y: -list.adjustedContentInset.top)
+        list.setContentOffset(topOffset, animated: false)
+        window.layoutIfNeeded()
+        let owner = try XCTUnwrap(fixture.session.presenter.navigation.sampleSearchResults())
+        let restingSample = try XCTUnwrap(fixture.session.presenter.owners.sampleSearchResultsUpdate(session: fixture.session))
+        let restingTop = try XCTUnwrap(restingSample.update.band?.top)
+        XCTAssertGreaterThan(restingTop, 0, "resting detail results sit below the navigation bar")
+        XCTAssertEqual(listNode.scrollOrigin, list.adjustedContentInset.top, accuracy: 0.5,
+                       "scrollOrigin records resting top inset")
+        XCTAssertEqual(results.restingIncomingTop?.top ?? -1, restingTop, accuracy: 0.5,
+                       "restingIncomingTop records resting top band")
+
+        // Pull past top and feed a stretched top safe-area sample (as UIKit stretches large titles on pull before iOS 27).
+        list.setContentOffset(CGPoint(x: topOffset.x, y: topOffset.y - 60), animated: false)
+        var stretched = restingSample.update
+        stretched.band?.top = restingTop + 30
+        if var m = stretched.margins { m.root.top += 30; stretched.margins = m }
+        if !stretched.chain.isEmpty, let top = stretched.chain[0].target.insets?.top {
+            stretched.chain[0].target.insets?.top = top + 30
+        }
+        if var ordinary = resultsView.ordinaryBand { ordinary.top = restingTop + 30; resultsView.ordinaryBand = ordinary }
+        results.filterSearchResultsUpdate(&stretched, view: owner.view)
+        XCTAssertEqual(stretched.band?.top ?? -1, restingTop, accuracy: 0.5,
+                       "pulling past top must hold resting band.top (\(restingTop)), got \(stretched.band?.top ?? -1)")
+        XCTAssertEqual(stretched.margins?.root.top ?? -1, restingSample.update.margins?.root.top ?? -2, accuracy: 0.5,
+                       "pull stretch is subtracted from root layout margins")
+        XCTAssertEqual(stretched.chain.first?.target.insets?.top ?? -1,
+                       restingSample.update.chain.first?.target.insets?.top ?? -2, accuracy: 0.5,
+                       "pull stretch is subtracted from owner chain target insets")
+        XCTAssertEqual(resultsView.ordinaryBand?.top ?? -1, restingTop, accuracy: 0.5,
+                       "ordinaryBand.top stays held across pull stretch")
+        XCTAssertEqual(listNode.scrollOrigin, list.adjustedContentInset.top, accuracy: 0.5,
+                       "pull stretch leaves resting scrollOrigin intact")
+        list.setContentOffset(topOffset, animated: false)
+    }
+
+    /// Detail-placed search results open on "Fuji" (after `path`, a fixture mode, when given), the keys up: the
+    /// fixture, its window, the search field and the results' view.
+    private func editingDetailResults(_ path: String? = nil) throws -> (Fixture, UIWindow, UISearchTextField, UIView) {
+        let fixture = try boot(regular: true, detailSearch: true)
+        if let path { try fixture.navigate(path) }
+        let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+        try fixture.openQuery("Fuji")
+        wait(for: [shown], timeout: 15)
+        fixture.settle("the keys and the results are in place")
+        return (fixture, try XCTUnwrap(window), fixture.search.controller.searchBar.searchTextField, try XCTUnwrap(fixture.search.results?.viewIfLoaded))
     }
 }
 
+/// A finger's touch at a fixed point of a view, as UIKit hands it to the view and forwards it up the responder chain
+private final class ViewTouch: UITouch {
+    let target: UIView, point: CGPoint
+    init(_ target: UIView, at point: CGPoint) { self.target = target; self.point = point; super.init() }
+    override var view: UIView? { target }
+    override func location(in view: UIView?) -> CGPoint { target.convert(point, to: view) }
+}
+
 /// Runs `body` on each display frame until `stop`, which ends the display link's hold on it.
-private final class EachFrame: NSObject {
+final class SearchFrameSampler: NSObject {
     private let body: () -> Void
     private var link: CADisplayLink?
     init(_ body: @escaping () -> Void) {

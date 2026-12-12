@@ -145,6 +145,29 @@ fn calls_push_derives_aps_environment_and_requires_callincoming_handler() {
         err.contains("grant-calls-push") && err.contains("callincoming"),
         "{err}"
     );
+    // Android (`linux` bake platform) records `device.calls-push`, derives the `Call` service,
+    // and enforces the same root `callincoming` requirement.
+    let mut android = compat(grants);
+    derive(&dir.0, "linux", None, &mut android).unwrap();
+    assert!(
+        android.reach["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["grant"] == "device.calls-push"),
+        "{}",
+        android.reach["rows"]
+    );
+    assert_eq!(
+        android.reach["androidServices"]["call"]["types"],
+        json!(["phoneCall", "microphone"])
+    );
+    let mut android_missing = compat(grants);
+    let android_err = derive(&dir.0, "linux", Some(&plan), &mut android_missing).unwrap_err();
+    assert!(
+        android_err.contains("grant-calls-push") && android_err.contains("callincoming"),
+        "{android_err}"
+    );
 }
 
 // The web popup's moved return (`host.web.authCallback`) is the browser's: the AASA names no webcredentials for it,

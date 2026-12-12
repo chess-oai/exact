@@ -1,6 +1,6 @@
 import { expect, afterAll } from 'bun:test';
 import { EXE } from '../../../scripts/paths.mjs';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { need } from '../../../scripts/coverage.mjs';
@@ -8,6 +8,7 @@ import { grantOrigins } from '../navigation/grant-origins.js';
 import { createTimerScheduler } from '../timer-glue.js';
 import { placeholderImports } from '../stages.mjs';
 import { fileURLToPath } from 'node:url';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const root = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
 const target = resolve(process.env.CARGO_TARGET_DIR ?? resolve(root, 'target'));

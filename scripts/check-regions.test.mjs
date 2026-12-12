@@ -1,6 +1,7 @@
 // LLP 1188 D4: check's `edge` and `hinge`, on the boxes measured on an iPhone Duo (iOS 27.1), open under a side bar.
 import { expect, test } from 'bun:test';
 import { judge, line } from './agent-check.mjs';
+import { clears, regionFindings } from './check-regions.mjs';
 import { byRule } from './verify-findings.mjs';
 
 const OPEN = { x: 0, y: 0, w: 951, h: 669, safe: { x: 0, y: 82, w: 867, h: 553 } };
@@ -307,4 +308,29 @@ test('inline run own background, fixed authored ink matching a system RGBA, and 
   });
   expect(judge({ viewport: OPEN, owners: [OPEN], scheme: 'dark', items: [groupFadedPill] }, null, { host: 'ios' })
     .filter((f) => f.kind === 'contrast')).toEqual([]);
+});
+
+test('judge and region checks skip null layout boxes and preserve partial vis merges (#3195)', () => {
+  const obs = {
+    viewport: OPEN,
+    target: 44,
+    scheme: 'light',
+    owners: [OPEN, { x: null, y: 0, w: 300, h: 600, safe: { x: 0, y: 0, w: 300, h: 600 } }],
+    divisions: [{ x: null, y: 0, w: 20, h: 600 }],
+    items: [
+      { id: 1, control: true, x: null, y: 20, w: 20, h: 20, sized: 'author', owner: 0 },
+      { id: 2, control: true, x: 20, y: 20, w: 50, h: 50, owner: 1 },
+      { id: 3, control: true, x: 20, y: 100, w: 50, h: 50, owner: 0, clip: { x: null, y: 0, w: 50, h: 50 } },
+      // Partial vis merge: only `y` and `h` supplied on vis; keeps finite x/w from the item and reports overlap.
+      { id: 4, control: true, x: 100, y: 100, w: 80, h: 80, owner: 0, vis: { y: 120, h: 40 } },
+      { id: 5, control: true, x: 150, y: 125, w: 60, h: 30, owner: 0 },
+      // Null coordinate inside vis marks the item unavailable rather than coercing to 0.
+      { id: 6, control: true, x: 200, y: 100, w: 12, h: 12, sized: 'author', owner: 0, vis: { y: null, h: 12 } },
+    ],
+  };
+  const findings = judge(obs, null, { host: 'ios' });
+  expect(findings.filter((f) => [1, 2, 6].includes(f.id))).toEqual([]);
+  expect(findings.some((f) => f.kind === 'overlap' && f.id === 4 && f.detail.with === 5)).toBe(true);
+  expect(regionFindings(obs)).toEqual([]);
+  expect(clears(obs, { x: null, y: 0, w: 10, h: 10, owner: 0, room: { bottom: 50 } }, { x: 0, y: 0, w: 10, h: 10 })).toBe(false);
 });

@@ -1329,7 +1329,7 @@ component App
             "history root + inert main",
             false,
             &["go-history", "toggle-busy"],
-            false,
+            true,
         ),
         ("history root TV no search", true, &["go-history"], true),
         (

@@ -454,13 +454,13 @@ fn an_ancestor_that_clips_transforms_or_has_a_border_stops_reach_at_its_padding_
         );
         assert_eq!(terms(&k, 4).reach, reach, "{rows:?}");
     }
-    // 6 takes the band on its top, with a 5-point top border and 42 of padding, so 4 lies at the
-    // band's inner side: 4 reaches up to 6's padding edge, 42, not to the allocation's edge, 47
+    // 6 takes the band on its top, with a 5-point top border and 30 of padding, so 4 lies inside
+    // the band: 4 reaches up to 6's padding edge, 30, not to the allocation's edge, 35
     let rows = column(&[
         (StyleId::SafeAreaIgnore, "container top"),
         (StyleId::BorderWidthTop, "5"),
         (StyleId::BorderStyleTop, "solid"),
-        (StyleId::PaddingTop, "42"),
+        (StyleId::PaddingTop, "30"),
     ]);
     let k = owner_with(
         Some(BAND),
@@ -470,8 +470,8 @@ fn an_ancestor_that_clips_transforms_or_has_a_border_stops_reach_at_its_padding_
         &[],
         None,
     );
-    assert_eq!(frame(&k, 4).1, 47.0);
-    assert_eq!(terms(&k, 4).reach[0], 42.0);
+    assert_eq!(frame(&k, 4).1, 35.0);
+    assert_eq!(terms(&k, 4).reach[0], 30.0);
 }
 
 #[test]
@@ -1494,3 +1494,6 @@ fn the_first_root_takes_no_reach_for_its_colour_where_the_sessions_canvas_paints
 
 #[path = "scroll_terms_cross_tests.rs"]
 mod cross_axis;
+
+#[path = "scroll_terms_below_tests.rs"]
+mod below;

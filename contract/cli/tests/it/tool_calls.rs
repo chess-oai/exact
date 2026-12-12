@@ -345,6 +345,65 @@ fn background_storage_at_the_end_is_uncertain() {
     );
 }
 
+/// LLP 1111 D4: on the host's live clock a call's wait starts as it
+/// arrives and its bound as it dispatches, each as the clock reads then. A
+/// session the system suspended last read its clock before the suspension,
+/// and a call stamped with that reading would count the suspension: an
+/// advance would refuse it `busy` past its wait, and its own commit's
+/// reading would end it `timeout` past its bound. A suspension after it
+/// arrived does count against its wait, whichever step comes next, and an
+/// advance reports the clock as the calls left it.
+#[test]
+fn a_suspension_counts_against_a_calls_wait_only_once_it_has_arrived() {
+    // How long the session was suspended before the call arrived and before
+    // the step that would dispatch it, whether a reply's pump or an advance
+    // steps it, and how it ends.
+    for (before, between, pumped, ends) in [
+        (60_000.0, 0.0, false, ("ok", "applied", "")),
+        (60_000.0, 0.0, true, ("ok", "applied", "")),
+        (0.0, 12_000.0, false, ("refused", "none", "busy")),
+        (0.0, 12_000.0, true, ("refused", "none", "busy")),
+    ] {
+        let (mut r, _) = boot();
+        let wall = std::rc::Rc::new(std::cell::Cell::new(r.now_ms()));
+        let read = wall.clone();
+        r.set_live_clock(Some(Box::new(move || read.get())));
+        wall.set(wall.get() + before);
+        r.call_tool("look", "{}", agent()).unwrap();
+        let arrived = wall.get();
+        wall.set(wall.get() + between);
+        // The advance's cutoff is the host's reading as the call arrived.
+        let reported = match pumped {
+            true => (r.apply_announced().1.map(|e| format!("{e:?}")), r.now_ms()),
+            false => {
+                let a = r.advance_timed(arrived);
+                (a.error.map(|e| format!("{e:?}")), a.now_ms)
+            }
+        };
+        let c = &calls(&r)[0];
+        let case = format!("{before} {between} {pumped}: {c} {}", logs(&r));
+        assert_eq!(reported, (None, r.now_ms()), "{case}");
+        let reason = c["reason"].as_str();
+        let ended = (c["outcome"].as_str(), c["certainty"].as_str(), reason);
+        assert_eq!(ended, (Some(ends.0), Some(ends.1), Some(ends.2)), "{case}");
+        let dispatched = logs(&r).contains("look dispatched");
+        assert_eq!(dispatched, ends.0 == "ok", "{case}");
+    }
+}
+
+/// With no call waiting or running, a plan's tools read no clock: an
+/// advance on a live clock ahead of its cutoff stops the runner's clock at
+/// the cutoff and reports it there.
+#[test]
+fn with_no_call_an_advance_reads_no_clock_for_the_calls() {
+    let (mut r, _) = boot();
+    let cutoff = r.now_ms() + 100.0;
+    r.set_live_clock(Some(Box::new(move || cutoff + 50.0)));
+    let a = r.advance_timed(cutoff);
+    assert!(a.error.is_none(), "{:?} {}", a.error, logs(&r));
+    assert_eq!((a.now_ms, r.now_ms()), (cutoff, cutoff), "{}", logs(&r));
+}
+
 /// LLP 1111 D4: arguments are the action's, exactly; a refusal is `none`.
 #[test]
 fn arguments_that_are_not_the_actions_are_refused() {

@@ -578,18 +578,18 @@ fn raster_demand_follows_the_content_box_fit_and_device_scale() {
     view.requested_scale = 2.;
     view.desired = (764., 200.);
     assert!(
-        !resize_changes_view(header, view, 2.),
+        !resize_changes_view(header, view, 2., SESSION_BYTES),
         "a small resize keeps its size class"
     );
     view.desired = view.requested_for;
     view.requested_fit = ObjectFit::Contain;
     assert!(
-        resize_changes_view(header, view, 2.),
+        resize_changes_view(header, view, 2., SESSION_BYTES),
         "cover replaces the smaller contain raster"
     );
     view.requested_fit = ObjectFit::Cover;
     view.desired = (1100., 200.);
-    assert!(resize_changes_view(header, view, 2.));
+    assert!(resize_changes_view(header, view, 2., SESSION_BYTES));
     assert_eq!(
         drawn_size(header, (4000., 4000.), ObjectFit::ScaleDown, 2.),
         (3200., 1800.)
@@ -603,9 +603,15 @@ fn resize_buckets_and_an_invalid_source_takes_the_accepted_pixels_down() {
     assert!(!resize_changes_decode(
         header,
         (300., 150.),
-        (310.125, 155.0625)
+        (310.125, 155.0625),
+        SESSION_BYTES,
     ));
-    assert!(resize_changes_decode(header, (300., 150.), (700., 350.)));
+    assert!(resize_changes_decode(
+        header,
+        (300., 150.),
+        (700., 350.),
+        SESSION_BYTES,
+    ));
     let mut k = kernel(1);
     let mut images = Images::with_assets(assets());
     images.sync(&k, &k.roots());
@@ -1295,6 +1301,58 @@ fn a_canvas_read_that_leaves_before_its_header_cancels_the_ask() {
         (stats.pinned_bytes, stats.pending_jobs),
         (0, 0),
         "{stats:?}"
+    );
+}
+
+#[test]
+fn switching_pixelated_2800_image_to_auto_at_4x_drops_oversized_bitmap() {
+    use exact_kernel::{ImageRendering, ObjectFit, StyleId, StyleProps};
+    let png = encoded(2800, 2800, [40, 80, 120, 255]);
+    let mut images = Images::with_assets(Assets::selected(
+        PathBuf::new(),
+        Arc::new(move |_| Ok(Some(png.clone()))),
+    ));
+    images.backend.session.set_budget(32 * 1024 * 1024);
+    let mut k = kernel(1);
+    boxed(&mut k, 1, 700., 700., ObjectFit::Fill);
+    let set_rendering = |k: &mut Kernel, mode: ImageRendering| {
+        let mut style = StyleProps::default().with_rows(|rows| {
+            rows.image_rendering = mode;
+        });
+        style.mask.set(StyleId::ImageRendering);
+        k.apply(
+            0,
+            k.epoch() + 1,
+            &[Op::SetStyle {
+                id: 1,
+                patch: Box::new(style),
+            }],
+        )
+        .unwrap();
+    };
+    set_rendering(&mut k, ImageRendering::Pixelated);
+    images.sync_visible(&k, &k.roots(), 4., |_| true);
+    images.wait(SETTLED);
+    assert_eq!(
+        (images.bitmaps[&1].width(), images.bitmaps[&1].height()),
+        (2800, 2800),
+        "pixelated decodes at natural size"
+    );
+
+    // Switching back to auto at 4x (700pt * 4 = 2800px desired, capped at 2048) must
+    // decode 2048x2048 instead of adopting the held 2800x2800 bitmap via covering.
+    set_rendering(&mut k, ImageRendering::Auto);
+    images.sync_visible(&k, &k.roots(), 4., |_| true);
+    images.wait(SETTLED);
+    assert_eq!(
+        (images.bitmaps[&1].width(), images.bitmaps[&1].height()),
+        (2048, 2048),
+        "auto must not stay on a shared bitmap above the 2048 decode cap"
+    );
+    assert!(
+        images.backend.session.stats().pinned_bytes <= 2048 * 2048 * 4,
+        "pinned bytes should drop to the 2048x2048 decode: {:?}",
+        images.backend.session.stats()
     );
 }
 #[path = "budget_wait_tests.rs"]

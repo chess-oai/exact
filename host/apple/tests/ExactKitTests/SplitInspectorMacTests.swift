@@ -15,7 +15,7 @@ final class SplitInspectorMacTests: XCTestCase {
         session?.destroy(); session = nil
     }
 
-    private func boot(_ source: String, sidebar: Bool, size: CGSize = CGSize(width: 1200, height: 600)) throws -> (ExactSession, ExactSidebarController) {
+    private func boot(_ source: String, sidebar: Bool, autosaveName: String? = nil, size: CGSize = CGSize(width: 1200, height: 600)) throws -> (ExactSession, ExactSidebarController) {
         _ = NSApplication.shared
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -37,7 +37,7 @@ final class SplitInspectorMacTests: XCTestCase {
         window.isReleasedWhenClosed = false
         self.window = window
         window.contentView = NSView(frame: NSRect(origin: .zero, size: size))
-        let split = ExactSidebarController(view: view, autosaveName: nil, minimumPageWidth: 320, sidebar: sidebar)
+        let split = ExactSidebarController(view: view, autosaveName: autosaveName, minimumPageWidth: 320, sidebar: sidebar)
         split.install(in: window)
         window.setContentSize(size)
         window.layoutIfNeeded()
@@ -125,6 +125,135 @@ final class SplitInspectorMacTests: XCTestCase {
         XCTAssertFalse(book.isHidden); XCTAssertFalse(book.routeInert)
     }
 
+    /// Beside the inspector's column the window's Back goes from the inspector's route past it and the detail's pushed
+    /// route, to the route beneath, as iOS's Back there goes (the inspector, LLP 1127 §7), and is refused while the
+    /// inspector's route's own Back control is disabled.
+    func testBackBesideTheInspectorGoesBackPastBoth() throws {
+        let source = """
+        routes nav
+          library "/"
+            book "/book/:id"
+            notes "/notes"
+            info "/info"
+        component App
+          action follow(url: string)
+            nav = go(nav, url)
+          action back
+            nav = back(nav)
+          action openNotes
+            nav = push(nav, "/notes")
+          action openInfo
+            nav = push(nav, "/info")
+          view
+            main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%"
+              for e in stack(nav) key=e.id
+                if e.name == "library"
+                  column navigationKey=`${e.id}` navigationSplit="split" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-library"
+                    list flex=1 min-height=0
+                      link href=path("book", "a") testId="row-a"
+                        text "Book A"
+                if e.name == "book"
+                  column navigationKey=`${e.id}` position="absolute" inset=0 testId="route-book"
+                    button press=openNotes testId="open-notes"
+                      text "Notes"
+                if e.name == "notes"
+                  column navigationKey=`${e.id}` position="absolute" inset=0 testId="route-notes"
+                    button press=openInfo testId="open-info"
+                      text "Info"
+                if e.name == "info"
+                  column navigationKey=`${e.id}` navigationPresentation="modal" navigationInspector=true position="absolute" inset=0 testId="route-info"
+                    button id="back" press=back testId="close-info"
+                      text "Close"
+        """
+        let (session, split) = try boot(source, sidebar: true)
+        let navigation = session.presenter.navigationHost
+        let shows = { (testId: String) in session.presenter.views.values.contains { $0.props["testId"] == testId } }
+        settle("the split shows") { navigation.split.active }
+        session.presenter.press(try node("row-a").id)
+        settle("the book is in the detail") { shows("route-book") }
+        session.presenter.press(try node("open-notes").id)
+        settle("the notes are pushed in the detail") { navigation.windowRoute?.pushed == true }
+        session.presenter.press(try node("open-info").id)
+        settle("Info is in the inspector's column") { split.inspectorNode?.props["testId"] == "route-info" }
+        let close = try node("close-info")
+        session.presenter.apply(wireBatch([["op": "props", "id": Int(close.id), "set": ["disabled": "true"]]]))
+        XCTAssertFalse(navigation.canGoBack, "refused while Info's own Back control is disabled")
+        XCTAssertFalse(navigation.goBack())
+        session.presenter.apply(wireBatch([["op": "props", "id": Int(close.id), "set": [:], "clear": ["disabled"]]]))
+        XCTAssertTrue(navigation.canGoBack, "the window's Back goes beside the inspector")
+        XCTAssertTrue(navigation.goBack())
+        settle("past Info and the notes, to the book") {
+            split.inspectorItem == nil && !shows("route-info") && !shows("route-notes") && shows("route-book")
+        }
+    }
+
+    /// Beside the inspector's column, Back is disabled (`canGoBack == false`) when the visit beneath
+    /// the window's pushed route has no router location (a hand-keyed stack), instead of offering Back
+    /// and silently returning false from `goBack()`.
+    func testBackBesideTheInspectorIsDisabledWhenDestinationHasNoRouterLocation() throws {
+        let source = """
+        routes nav
+          library "/"
+            book "/book/:id"
+            notes "/notes"
+            info "/info"
+        component App
+          action follow(url: string)
+            nav = go(nav, url)
+          action back
+            nav = back(nav)
+          action openNotes
+            nav = push(nav, "/notes")
+          action openInfo
+            nav = push(nav, "/info")
+          view
+            main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%"
+              for e in stack(nav) key=e.id
+                if e.name == "library"
+                  column navigationKey=`${e.id}` navigationSplit="split" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-library"
+                    list flex=1 min-height=0
+                      link href=path("book", "a") testId="row-a"
+                        text "Book A"
+                if e.name == "book"
+                  column navigationKey=`${e.id}` position="absolute" inset=0 testId="route-book"
+                    button press=openNotes testId="open-notes"
+                      text "Notes"
+                if e.name == "notes"
+                  column navigationKey=`${e.id}` position="absolute" inset=0 testId="route-notes"
+                    button press=openInfo testId="open-info"
+                      text "Info"
+                if e.name == "info"
+                  column navigationKey=`${e.id}` navigationPresentation="modal" navigationInspector=true position="absolute" inset=0 testId="route-info"
+                    button id="back" press=back testId="close-info"
+                      text "Close"
+        """
+        let (session, split) = try boot(source, sidebar: true)
+        let navigation = session.presenter.navigationHost
+        let shows = { (testId: String) in session.presenter.views.values.contains { $0.props["testId"] == testId } }
+        settle("the split shows") { navigation.split.active }
+        session.presenter.press(try node("row-a").id)
+        settle("the book is in the detail") { shows("route-book") }
+        session.presenter.press(try node("open-notes").id)
+        settle("the notes are pushed in the detail") { navigation.windowRoute?.pushed == true }
+        session.presenter.press(try node("open-info").id)
+        settle("Info is in the inspector's column") { split.inspectorNode?.props["testId"] == "route-info" }
+        XCTAssertTrue(navigation.canGoBack)
+
+        let book = try node("route-book")
+        let routerKey = try XCTUnwrap(book.props["navigationKey"])
+        session.presenter.apply(wireBatch([["op": "props", "id": Int(book.id), "set": ["navigationKey": "hand-keyed-book"]]]))
+        XCTAssertFalse(navigation.canGoBack, "Back is disabled when the destination beneath has no router location")
+        XCTAssertFalse(navigation.goBack())
+        XCTAssertTrue(navigation.backObservation is NSNull)
+
+        session.presenter.apply(wireBatch([["op": "props", "id": Int(book.id), "set": ["navigationKey": routerKey]]]))
+        XCTAssertTrue(navigation.canGoBack, "Back returns once the destination has a router location")
+        XCTAssertTrue(navigation.goBack())
+        settle("past Info and the notes, to the book") {
+            split.inspectorItem == nil && !shows("route-info") && !shows("route-notes") && shows("route-book")
+        }
+    }
+
     /// A `navigationInspector=true` modal route takes precedence over an inline `<aside>` inspector (expanding even if
     /// the inline aside was collapsed) and restores the inline aside and its collapsed state on dismissal.
     func testInspectorRouteTakesPrecedenceOverInlineAsideAndRestoresIt() throws {
@@ -167,6 +296,86 @@ final class SplitInspectorMacTests: XCTestCase {
         split.toggleInspector(nil)
         settle("inline aside returns") { split.inspectorNode?.props["testId"] == "inline-aside" }
         XCTAssertTrue(try XCTUnwrap(split.inspectorItem).isCollapsed, "inline aside restores its collapsed preference")
+    }
+
+    /// Collapsing an aside inspector by dragging its divider records `inspectorHidden`,
+    /// so it stays collapsed after a modal inspector route leaves and on the next launch.
+    func testInspectorCollapsedByDividerStaysHiddenAcrossRouteAndRelaunch() throws {
+        let autosave = "exact-inspector-divider-" + UUID().uuidString
+        let hiddenKey = "Exact Inspector Hidden " + autosave
+        let widthKey = "Exact Inspector Width " + autosave
+        defer {
+            UserDefaults.standard.removeObject(forKey: hiddenKey)
+            UserDefaults.standard.removeObject(forKey: widthKey)
+            UserDefaults.standard.removeObject(forKey: "NSSplitView Subview Frames " + autosave)
+        }
+        let source = """
+        routes nav
+          library "/"
+            book "/book/:id"
+            info "/info"
+        component App
+          action follow(url: string)
+            nav = go(nav, url)
+          action openInfo
+            nav = push(nav, "/info")
+          action back
+            nav = back(nav)
+          view
+            main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%" display="flex" flex-direction="column"
+              for e in stack(nav) key=e.id
+                if e.name == "library"
+                  column navigationKey=`${e.id}` navigationSplit="split" position="absolute" inset=0 display="flex" flex-direction="column" testId="route-library"
+                    list flex=1 min-height=0
+                      link href=path("book", "a") testId="row-a"
+                        text "Book A"
+                if e.name == "book"
+                  row navigationKey=`${e.id}` position="absolute" inset=0 display="flex" testId="route-book"
+                    column flex=1
+                      button press=openInfo testId="open-info"
+                        text "Open Inspector"
+                    aside width=220 testId="inline-aside"
+                      text "Inline Aside"
+                if e.name == "info"
+                  column navigationKey=`${e.id}` navigationPresentation="modal" navigationInspector=true position="absolute" inset=0 testId="route-info"
+                    button id="back" press=back testId="close-info"
+                      text "Close"
+                    text "Modal Inspector"
+        """
+        let (session, split) = try boot(source, sidebar: false, autosaveName: autosave)
+        settle("split opens") { session.presenter.navigationHost.split.active }
+        session.presenter.press(try node("row-a").id)
+        settle("inline aside mounts in inspector") { split.inspectorNode?.props["testId"] == "inline-aside" }
+        let item = try XCTUnwrap(split.inspectorItem)
+        XCTAssertFalse(item.isCollapsed)
+        // Collapse the inspector through the split divider rather than `toggleInspector`.
+        let divider = try XCTUnwrap(split.splitViewItems.indices.dropLast().last { !split.splitViewItems[$0].isCollapsed })
+        split.splitView.setPosition(split.splitView.bounds.maxX, ofDividerAt: divider)
+        split.splitView.layoutSubtreeIfNeeded()
+        XCTAssertTrue(item.isCollapsed, "divider collapse hides the inspector")
+        XCTAssertTrue(UserDefaults.standard.bool(forKey: hiddenKey), "divider collapse persists inspectorHidden")
+
+        // Push a modal inspector route (opens expanded), then dismiss it: aside returns collapsed.
+        session.presenter.press(try node("open-info").id)
+        settle("modal inspector replaces aside") { split.inspectorNode?.props["testId"] == "route-info" }
+        XCTAssertFalse(item.isCollapsed)
+        split.toggleInspector(nil)
+        settle("inline aside returns") { split.inspectorNode?.props["testId"] == "inline-aside" }
+        XCTAssertTrue(item.isCollapsed, "aside returns collapsed after modal inspector dismisses")
+
+        // A fresh controller using the same autosave starts collapsed too.
+        split.release()
+        let relaunched = ExactSidebarController(view: split.exactView, autosaveName: autosave, minimumPageWidth: 320, sidebar: false)
+        relaunched.install(in: try XCTUnwrap(window))
+        window?.layoutIfNeeded()
+        settle("relaunched aside stays collapsed") { relaunched.inspectorNode?.props["testId"] == "inline-aside" }
+        let relaunchedItem = try XCTUnwrap(relaunched.inspectorItem)
+        XCTAssertTrue(relaunchedItem.isCollapsed, "relaunched inspector stays collapsed")
+        // Uncollapsing through AppKit clears `inspectorHidden` again.
+        relaunchedItem.isCollapsed = false
+        relaunched.splitView.layoutSubtreeIfNeeded()
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: hiddenKey), "expanding clears persisted inspectorHidden")
+        relaunched.release()
     }
 }
 #endif

@@ -178,6 +178,8 @@ const APP: &str = r##"component App
     heard = heard + "load;"
   action closed
     heard = heard + "close;"
+  action refused(message: string)
+    heard = heard + "error " + message + ";"
   action reply
     postMessage("one", "guest")
   action hide
@@ -189,7 +191,7 @@ const APP: &str = r##"component App
       button "Before" press=reply testId="before" height=30
       if shown
         box width=200 height=100 border-radius=20 overflow="hidden" testId="clip"
-          iframe id="guest" src=src sandbox="allow-scripts" load=loaded message=got close=closed width=300 height=100 testId="guest"
+          iframe id="guest" src=src sandbox="allow-scripts" load=loaded message=got close=closed error=refused width=300 height=100 testId="guest"
       button "Hide" press=hide testId="hide" height=30
       button "Move" press=move testId="move" height=30
       box position="absolute" top=30 left=150 width=50 height=20 background-color="#00ff00"
@@ -452,37 +454,46 @@ fn a_window_that_cannot_be_seen_is_told() {
     assert_eq!(fake.calls(), vec![Call::Seen(false), Call::Seen(true)]);
 }
 
-/// An engine that is missing, or that stops, leaves every frame empty and
-/// says why once; `tree` calls the frames unavailable, and nothing more is
-/// asked of it.
+/// A web module that cannot be used, or an engine that stops, leaves every
+/// frame empty and says why once, naming which: the module (missing, without
+/// its ABI, or of another ABI) or the engine. `tree` calls the frames
+/// unavailable, each frame hears `error` with why for each `src` it shows,
+/// and nothing more is asked of it.
 #[test]
-fn a_missing_or_failed_engine_says_why_once() {
-    const LINE: &str =
-        "iframe: WPE WebKit is unavailable: not here, so an iframe keeps its box and draws nothing";
+fn an_unusable_module_or_a_failed_engine_says_why_once() {
     let plan = contract::compile(APP).unwrap();
-    let (mut p, _) = Presenter::<()>::boot_with(
-        &plan.encode(),
-        (),
-        (300., 400.),
-        1.,
-        std::path::PathBuf::new(),
-        PainterChoice::Cpu,
-    )
-    .unwrap();
-    p.serve_web_engine(
-        Box::new(|| Err("not here".into())),
-        std::path::PathBuf::new(),
-        true,
-        false,
-    );
-    for _ in 0..3 {
-        p.frame();
-        p.web_turn(true);
+    for why in [
+        "/app/libexact_web.so did not load (cannot open shared object file)",
+        "/app/libexact_web.so has no exact_web_abi",
+        "/app/libexact_web.so has ABI 9, not 1",
+    ] {
+        let (mut p, _) = Presenter::<()>::boot_with(
+            &plan.encode(),
+            (),
+            (300., 400.),
+            1.,
+            std::path::PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        p.serve_web_engine(
+            Box::new(move || Err(why.into())),
+            std::path::PathBuf::new(),
+            true,
+            false,
+        );
+        for _ in 0..3 {
+            p.frame();
+            p.web_turn(true);
+        }
+        let reason = format!("the app's web module cannot be used: {why}");
+        let line = format!("iframe: {reason}, so an iframe keeps its box and draws nothing");
+        let journal = p.host().runner().journal().collect::<Vec<_>>().join("\n");
+        assert_eq!(journal.matches(&line).count(), 1, "{journal}");
+        let tree = exact_painted::agent::handle(&mut p, r#"{"op":"tree"}"#);
+        assert!(tree.contains("\"unavailable\":true"), "{tree}");
+        assert_eq!(heard(&p), format!("error {reason};"));
     }
-    let journal = p.host().runner().journal().collect::<Vec<_>>().join("\n");
-    assert_eq!(journal.matches(LINE).count(), 1, "{journal}");
-    let tree = exact_painted::agent::handle(&mut p, r#"{"op":"tree"}"#);
-    assert!(tree.contains("\"unavailable\":true"), "{tree}");
 
     let (mut p, fake) = boot(1.);
     fake.draw(1, (300, 100), [255, 0, 0, 255], [0, 0, 300, 100]);
@@ -503,7 +514,11 @@ fn a_missing_or_failed_engine_says_why_once() {
     assert!(fake.calls().contains(&Call::Destroy(1)));
     tap(&mut p, "move");
     p.web_turn(true);
+    p.frame();
+    p.web_turn(true);
     assert!(fake.calls().is_empty());
+    let why = "error WPE WebKit is unavailable: its web process ended;";
+    assert_eq!(heard(&p), why.repeat(2));
 }
 
 /// The cursor a guest asks for is the window's over its frame, and only there.
@@ -962,4 +977,58 @@ fn a_one_shot_picture_waits_for_its_frames() {
         false,
     );
     assert!(soon(&mut p), "no engine");
+}
+
+/// A frame in a scroller's row is drawn under each painter, and so is its
+/// next picture: the GPU painters keep a row's recording, made here before
+/// the frame had a picture.
+#[test]
+fn a_frame_in_a_row_is_drawn_under_each_painter() {
+    let plan = contract::compile(
+        r##"component App
+  state items = [1, 2]
+  view
+    column height=200 overflow-y="auto"
+      for i in items key=i
+        box width=200 height=50 border-radius=20 overflow="hidden"
+          iframe src=`https://example.com/${i}` width=200 height=50
+"##,
+    )
+    .unwrap();
+    for choice in [PainterChoice::Cpu, PainterChoice::Gpu, PainterChoice::Ink] {
+        let Ok((mut p, _)) = Presenter::<()>::boot_with(
+            &plan.encode(),
+            (),
+            (300., 200.),
+            1.,
+            std::path::PathBuf::new(),
+            choice,
+        ) else {
+            assert_ne!(choice, PainterChoice::Cpu);
+            continue;
+        };
+        let fake = Fake::default();
+        let engine = fake.clone();
+        p.serve_web_engine(
+            Box::new(move || Ok(Box::new(engine) as Box<dyn Engine>)),
+            std::path::PathBuf::new(),
+            true,
+            false,
+        );
+        p.frame();
+        p.web_turn(true);
+        p.frame();
+        p.web_turn(true);
+        let rgb = |p: &mut Presenter<()>, (x, y)| {
+            let c = p.frame().pixel(x, y).unwrap().demultiply();
+            (c.red(), c.green(), c.blue())
+        };
+        fake.draw(1, (200, 50), [255, 0, 0, 255], [0, 0, 200, 50]);
+        p.web_turn(true);
+        assert_eq!(rgb(&mut p, (100, 25)), (255, 0, 0), "{choice:?}: drawn");
+        assert_ne!(rgb(&mut p, (1, 1)), (255, 0, 0), "{choice:?}: rounded");
+        fake.draw(1, (200, 50), [0, 0, 255, 255], [0, 0, 200, 50]);
+        p.web_turn(true);
+        assert_eq!(rgb(&mut p, (100, 25)), (0, 0, 255), "{choice:?}: redrawn");
+    }
 }

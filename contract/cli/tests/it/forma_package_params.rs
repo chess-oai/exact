@@ -946,6 +946,111 @@ fn a_param_set_out_of_range_is_refused_where_the_design_names_a_package_token() 
     }
 }
 
+/// `unset-param` revealing an out-of-range default reports the declaring source
+/// path (not the package identity) and, for a default declared in `app.forma`
+/// below the removed `params` block, its line after the edit.
+#[test]
+fn unset_param_out_of_range_default_names_source_path_and_post_edit_line() {
+    let dir = app(
+        "pkg-default-out-of-range",
+        "forma t\n\ntheme\n  ink = #111111\n\nparams\n  Card.inset = 20px\n",
+    );
+    package(
+        &dir,
+        "reading",
+        &CARD.replace("\"reading.gap\"", "\"99px\"  range=\"0..24\""),
+        "forma reading\n\ntheme\n  reading.pin = #112233\n",
+    );
+    std::fs::write(
+        dir.join("app.contract"),
+        "use Card from \"@acme/reading\"\ncomponent App\n  view\n    column\n      Card()\n",
+    )
+    .unwrap();
+    let file = dir.join("app.forma");
+    let mut s = Serve::start(&dir, &[]);
+    let op = json!({"op": "unset-param", "name": "Card.inset"});
+    let (out, _) = s.ask(json!({"method": "transaction", "client": "one", "files": {"app.forma": digest(&file)}, "ops": [op]}));
+    assert_eq!(
+        out["error"]["diagnostics"][0]["file"],
+        json!("node_modules/@acme/reading/index.contract"),
+        "{out}"
+    );
+    assert_eq!(
+        out["error"]["diagnostics"][0]["id"],
+        json!("forma-param-range"),
+        "{out}"
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir2 = app(
+        "design-default-post-edit-line",
+        "forma t\n\nparams\n  MapCard.inset = 20px\n\ncomponent MapCard\n  params\n    inset: length = 99px  in 0..24\n",
+    );
+    std::fs::write(
+        dir2.join("app.contract"),
+        "component App\n  view\n    text \"ok\"\n",
+    )
+    .unwrap();
+    let file2 = dir2.join("app.forma");
+    let mut s2 = Serve::start(&dir2, &[]);
+    let op2 = json!({"op": "unset-param", "name": "MapCard.inset"});
+    let (out2, _) = s2.ask(json!({"method": "transaction", "client": "one", "files": {"app.forma": digest(&file2)}, "ops": [op2]}));
+    assert_eq!(
+        out2["error"]["diagnostics"][0]["file"],
+        json!("app.forma"),
+        "{out2}"
+    );
+    // Removing lines 3..5 (`params\n  MapCard.inset = 20px\n\n`) moves `inset` from line 8 to line 5.
+    assert_eq!(out2["error"]["diagnostics"][0]["line"], json!(5), "{out2}");
+    assert_eq!(
+        out2["error"]["diagnostics"][0]["id"],
+        json!("forma-param-range"),
+        "{out2}"
+    );
+    drop(s2);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// A package export whose filename contains a quote resolves in the Forma server
+/// without breaking JSON serialization or exposing internal `param.f…` names.
+#[cfg(not(windows))]
+#[test]
+fn quoted_package_export_path_resolves_param_without_corrupting_json() {
+    let dir = app("pkg-quoted-export", "forma t\n\ntheme\n  ink = #111111\n");
+    let root = dir.join("node_modules/@acme/quoted");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"@acme/quoted","version":"1.0.0","exports":{".":"./qu\"oted.contract"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("qu\"oted.contract"),
+        "component Card\n  params\n    inset: length = \"8px\"\n  view\n    column padding=\"param.inset\"\n      text \"ok\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.contract"),
+        "use Card from \"@acme/quoted\"\ncomponent App\n  view\n    column\n      Card()\n",
+    )
+    .unwrap();
+    let mut s = Serve::start(&dir, &[]);
+    let (resolved, _) = s.ask(json!({"method": "resolve", "token": "Card.inset"}));
+    assert!(resolved.get("ok").is_some(), "{resolved}");
+    let wire = resolved.to_string();
+    assert!(
+        !wire.contains("param.f"),
+        "internal param token leaked: {wire}"
+    );
+    assert!(
+        wire.contains(r#"@acme/quoted/qu\"oted.contract#Card.inset"#),
+        "{wire}"
+    );
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A kept icon's path, read through `exact_runner::icon_of` (stage 14 C2:
 /// the one reader of an `icons` row, which strips an even-odd icon's marker).
 fn icon_path<'a>(plan: &'a exact_plan::Plan, row: &exact_plan::IconsRow) -> &'a str {

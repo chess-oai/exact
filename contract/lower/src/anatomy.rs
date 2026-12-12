@@ -577,7 +577,7 @@ impl Lowerer<'_> {
             self.push(e);
         }
         let design_names = std::cell::LazyCell::new(|| library::design_names(file));
-        for c in &file.components {
+        for (ci, c) in file.components.iter().enumerate() {
             // An exported library component's slot (LLP 1139 D0, D4).
             let library = c
                 .params
@@ -595,7 +595,7 @@ impl Lowerer<'_> {
             // knobs and controls; any component of a library package's host
             // reads.
             if library {
-                let controls = library::control(c);
+                let controls = library::control(c, &self.types.components[ci]);
                 for e in library::literal(c, file, |name| design_names.contains(name))
                     .into_iter()
                     .chain(controls.refused)

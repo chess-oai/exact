@@ -1,0 +1,1963 @@
+[
+ {
+  "name": "fixture html",
+  "input": "<p><b onclick=\"void 0\">R\u00e9sum\u00e9</b> <a href=\"javascript:void(0)\">note</a><script type=\"application/json\">discard</script></p>",
+  "android": {
+   "html": "<p><b>R\u00e9sum\u00e9</b> <a>note</a></p>",
+   "text": "R\u00e9sum\u00e9 note"
+  },
+  "web": "<p><b>R\u00e9sum\u00e9</b> <a>note</a></p>",
+  "apple": "<p><b>R\u00e9sum\u00e9</b> <a>note</a></p>"
+ },
+ {
+  "name": "fixture html-only, hidden body",
+  "input": "<html><body hidden><b>private draft</b></body></html>",
+  "android": {
+   "html": "",
+   "text": ""
+  },
+  "web": "",
+  "apple": ""
+ },
+ {
+  "name": "formatting and a list",
+  "input": "<h1>Title</h1><p>One <em>two</em> <strong>three</strong></p><ul><li>a</li><li>b</li></ul>",
+  "android": {
+   "html": "<h1>Title</h1><p>One <em>two</em> <strong>three</strong></p><ul><li>a</li><li>b</li></ul>",
+   "text": "Title\nOne two three\na\nb"
+  },
+  "web": "<h1>Title</h1><p>One <em>two</em> <strong>three</strong></p><ul><li>a</li><li>b</li></ul>",
+  "apple": "<h1>Title</h1><p>One <em>two</em> <strong>three</strong></p><ul><li>a</li><li>b</li></ul>"
+ },
+ {
+  "name": "implied li and p closes",
+  "input": "<ul><li>a<li>b</ul><p>c<p>d",
+  "android": {
+   "html": "<ul><li>a</li><li>b</li></ul><p>c</p><p>d</p>",
+   "text": "a\nb\nc\nd"
+  },
+  "web": "<ul><li>a</li><li>b</li></ul><p>c</p><p>d</p>",
+  "apple": "<ul><li>a</li><li>b</li></ul><p>c</p><p>d</p>"
+ },
+ {
+  "name": "implied dd and dt closes",
+  "input": "<dl><dt>term<dd>meaning</dl>",
+  "android": {
+   "html": "<dl><dt>term</dt><dd>meaning</dd></dl>",
+   "text": "term\nmeaning"
+  },
+  "web": "<dl><dt>term</dt><dd>meaning</dd></dl>",
+  "apple": "<dl><dt>term</dt><dd>meaning</dd></dl>"
+ },
+ {
+  "name": "a block closes its paragraph",
+  "input": "<p>a<div>b</div>",
+  "android": {
+   "html": "<p>a</p><div>b</div>",
+   "text": "a\nb"
+  },
+  "web": "<p>a</p><div>b</div>",
+  "apple": "<p>a</p><div>b</div>"
+ },
+ {
+  "name": "a block inside an element inside p",
+  "input": "<p><b>a<div>b</div></b></p>",
+  "android": {
+   "refused": "a block inside an element inside <p>"
+  },
+  "web": "<p><b>a</b></p><div><b>b</b></div><p></p>",
+  "apple": "<p><b>a<div>b</div></b></p>"
+ },
+ {
+  "name": "hidden p closed by the next p",
+  "input": "<p hidden>a<p>b",
+  "android": {
+   "html": "<p>b</p>",
+   "text": "b"
+  },
+  "web": "<p>b</p>",
+  "apple": "<p>b</p>"
+ },
+ {
+  "name": "misnested formatting",
+  "input": "<b><p></b>x",
+  "android": {
+   "refused": "</b> does not close the current element"
+  },
+  "web": "<b></b><p><b></b>x</p>",
+  "apple": "<b></b><p>x</p>"
+ },
+ {
+  "name": "hidden span around a paragraph",
+  "input": "<span hidden><p>secret</span>public",
+  "android": {
+   "refused": "</span> does not close the current element"
+  },
+  "web": "",
+  "apple": "public"
+ },
+ {
+  "name": "hidden div",
+  "input": "<div hidden>a</div>b",
+  "android": {
+   "html": "b",
+   "text": "b"
+  },
+  "web": "b",
+  "apple": "b"
+ },
+ {
+  "name": "stray paragraph end",
+  "input": "<p>a<div>b</div></p>",
+  "android": {
+   "refused": "</p> does not close the current element"
+  },
+  "web": "<p>a</p><div>b</div><p></p>",
+  "apple": "<p>a</p><div>b</div>"
+ },
+ {
+  "name": "heading inside a heading",
+  "input": "<h1>a<h2>b</h2></h1>",
+  "android": {
+   "refused": "a heading inside a heading"
+  },
+  "web": "<h1>a</h1><h2>b</h2>",
+  "apple": "<h1>a<h2>b</h2></h1>"
+ },
+ {
+  "name": "link inside a link",
+  "input": "<a href=\"https://a.example\">a<a href=\"https://b.example\">b</a></a>",
+  "android": {
+   "refused": "a link inside a link"
+  },
+  "web": "<a href=\"https://a.example\">a</a><a href=\"https://b.example\">b</a>",
+  "apple": "<a href=\"https://a.example\">a</a><a href=\"https://b.example\">b</a>"
+ },
+ {
+  "name": "script end tag with a space",
+  "input": "<script>x</script >y",
+  "android": {
+   "html": "y",
+   "text": "y"
+  },
+  "web": "y",
+  "apple": "<p>y</p>"
+ },
+ {
+  "name": "script end tag look-alike",
+  "input": "<script>a</scriptx>b</script>c",
+  "android": {
+   "html": "c",
+   "text": "c"
+  },
+  "web": "c",
+  "apple": "<p>c</p>"
+ },
+ {
+  "name": "script with an escape",
+  "input": "<script><!--<script></script>x</script>z",
+  "android": {
+   "refused": "<!-- inside <script>"
+  },
+  "web": "z",
+  "apple": "<p>xz</p>"
+ },
+ {
+  "name": "style",
+  "input": "<style>p{color:red}</style>t",
+  "android": {
+   "html": "t",
+   "text": "t"
+  },
+  "web": "t",
+  "apple": "<p>t</p>"
+ },
+ {
+  "name": "title",
+  "input": "<title>x</title>y",
+  "android": {
+   "html": "y",
+   "text": "y"
+  },
+  "web": "y",
+  "apple": "<p>y</p>"
+ },
+ {
+  "name": "textarea",
+  "input": "<textarea><b>x</b></textarea>",
+  "android": {
+   "html": "",
+   "text": ""
+  },
+  "web": "",
+  "apple": ""
+ },
+ {
+  "name": "noscript",
+  "input": "<noscript><b>x</b></noscript>y",
+  "android": {
+   "refused": "<noscript>"
+  },
+  "web": "<b>x</b>y",
+  "apple": "y"
+ },
+ {
+  "name": "comment",
+  "input": "a<!-- hidden -->b",
+  "android": {
+   "html": "ab",
+   "text": "ab"
+  },
+  "web": "ab",
+  "apple": "<p>ab</p>"
+ },
+ {
+  "name": "abrupt comment",
+  "input": "a<!-->b",
+  "android": {
+   "refused": "an abruptly closed comment"
+  },
+  "web": "ab",
+  "apple": "<p>a</p>"
+ },
+ {
+  "name": "comment closed by --!>",
+  "input": "a<!--x--!>b-->c",
+  "android": {
+   "refused": "a comment closed by --!>"
+  },
+  "web": "ab--&gt;c",
+  "apple": "<p>ab--&gt;c</p>"
+ },
+ {
+  "name": "unterminated comment",
+  "input": "a<!--x",
+  "android": {
+   "refused": "an unterminated comment"
+  },
+  "web": "a",
+  "apple": "<p>a</p>"
+ },
+ {
+  "name": "CDATA",
+  "input": "a<![CDATA[x]]>b",
+  "android": {
+   "refused": "CDATA, a processing instruction or a bogus comment"
+  },
+  "web": "ab",
+  "apple": "<p>ab</p>"
+ },
+ {
+  "name": "CDATA in svg",
+  "input": "<svg><![CDATA[x]]></svg>y",
+  "android": {
+   "refused": "<svg>"
+  },
+  "web": "y",
+  "apple": "y"
+ },
+ {
+  "name": "math",
+  "input": "<math><mi>x</mi></math>y",
+  "android": {
+   "refused": "<math>"
+  },
+  "web": "y",
+  "apple": "y"
+ },
+ {
+  "name": "processing instruction",
+  "input": "a<?php echo 1 ?>b",
+  "android": {
+   "refused": "CDATA, a processing instruction or a bogus comment"
+  },
+  "web": "ab",
+  "apple": "<p>ab</p>"
+ },
+ {
+  "name": "doctype",
+  "input": "<!DOCTYPE html><p>x</p>",
+  "android": {
+   "html": "<p>x</p>",
+   "text": "x"
+  },
+  "web": "<p>x</p>",
+  "apple": "<p>x</p>"
+ },
+ {
+  "name": "href kinds",
+  "input": "<a href=\"https://example.com/?a=1&b=2\">q</a> <a href=\"mailto:a@example.com\">m</a> <a href=\"http:example.com\">h</a> <a href=\"ftp://example.com\">f</a> <a href=\"//example.com\">r</a>",
+  "android": {
+   "html": "<a href=\"https://example.com/?a=1&amp;b=2\">q</a> <a href=\"mailto:a@example.com\">m</a> <a>h</a> <a>f</a> <a>r</a>",
+   "text": "q m h f r"
+  },
+  "web": "<a href=\"https://example.com/?a=1&amp;b=2\">q</a> <a href=\"mailto:a@example.com\">m</a> <a>h</a> <a>f</a> <a>r</a>",
+  "apple": "<a href=\"https://example.com/?a=1&amp;b=2\">q</a> <a href=\"mailto:a@example.com\">m</a> <a>h</a> <a>f</a> <a>r</a>"
+ },
+ {
+  "name": "javascript href",
+  "input": "<a href=javascript:alert(1)>x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href with leading space",
+  "input": "<a href=\" https://example.com\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "first href wins",
+  "input": "<a href=\"javascript:1\" href=\"https://example.com\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "uppercase",
+  "input": "<A HREF='HTTPS://EXAMPLE.COM'>x</A><B>y</B>",
+  "android": {
+   "html": "<a href=\"HTTPS://EXAMPLE.COM\">x</a><b>y</b>",
+   "text": "xy"
+  },
+  "web": "<a href=\"HTTPS://EXAMPLE.COM\">x</a><b>y</b>",
+  "apple": "<a href=\"HTTPS://EXAMPLE.COM\">x</a><b>y</b>"
+ },
+ {
+  "name": "event and style attributes",
+  "input": "<b onclick=\"x\" style=\"color:red\">t</b>",
+  "android": {
+   "html": "<b>t</b>",
+   "text": "t"
+  },
+  "web": "<b>t</b>",
+  "apple": "<b>t</b>"
+ },
+ {
+  "name": "entity-encoded javascript",
+  "input": "<a href=\"&#x6A;avascript:alert(1)\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "entity-encoded https",
+  "input": "<a href=\"https&#58;//example.com\">x</a>",
+  "android": {
+   "html": "<a href=\"https://example.com\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://example.com\">x</a>",
+  "apple": "<a href=\"https://example.com\">x</a>"
+ },
+ {
+  "name": "legacy reference before = in an attribute",
+  "input": "<a href=\"https://example.com/?x=1&copy=2\">x</a>",
+  "android": {
+   "html": "<a href=\"https://example.com/?x=1&amp;copy=2\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://example.com/?x=1&amp;copy=2\">x</a>",
+  "apple": "<a href=\"https://example.com/?x=1&amp;copy=2\">x</a>"
+ },
+ {
+  "name": "character references in text",
+  "input": "&amp; &lt; &copy &copy; &notit &hellip; &#169; &#xA9; &#0; a&b",
+  "android": {
+   "html": "&amp; &lt; \u00a9 \u00a9 \u00acit \u2026 \u00a9 \u00a9 \ufffd a&amp;b",
+   "text": "& < \u00a9 \u00a9 \u00acit \u2026 \u00a9 \u00a9 \ufffd a&b"
+  },
+  "web": "&amp; &lt; \u00a9 \u00a9 \u00acit \u2026 \u00a9 \u00a9 \ufffd a&amp;b",
+  "apple": "<p>&amp; &lt; &amp;copy \u00a9 &amp;notit \u2026 \u00a9 \u00a9  a&amp;b</p>"
+ },
+ {
+  "name": "unknown named reference",
+  "input": "a &notin; b",
+  "android": {
+   "refused": "the character reference &notin;"
+  },
+  "web": "a \u2209 b",
+  "apple": "<p>a \u2209 b</p>"
+ },
+ {
+  "name": "C1 numeric reference",
+  "input": "a &#128; b",
+  "android": {
+   "refused": "a numeric reference to a C1 control"
+  },
+  "web": "a \u20ac b",
+  "apple": "<p>a \u0080 b</p>"
+ },
+ {
+  "name": "NUL",
+  "input": "a\u0000b",
+  "android": {
+   "refused": "NUL"
+  },
+  "web": "ab",
+  "apple": "<p>a b</p>"
+ },
+ {
+  "name": "lone surrogate",
+  "input": "a\ud800b",
+  "android": {
+   "html": "a\ufffdb",
+   "text": "a\ufffdb"
+  },
+  "web": "a\ud800b",
+  "apple": null
+ },
+ {
+  "name": "deep nesting",
+  "input": "<div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div>x</div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div>",
+  "android": {
+   "refused": "more than 256 elements deep"
+  },
+  "web": "<div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div></div><div>x</div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div>",
+  "apple": {
+   "error": "NotAllowedError",
+   "message": "could not sanitize text/html"
+  }
+ },
+ {
+  "name": "table",
+  "input": "<table><thead><tr><th>h1</th><th>h2</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr></tbody></table>",
+  "android": {
+   "html": "<table><thead><tr><th>h1</th><th>h2</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr></tbody></table>",
+   "text": "h1\th2\na\tb"
+  },
+  "web": "<table><thead><tr><th>h1</th><th>h2</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr></tbody></table>",
+  "apple": "<table><thead><tr><th>h1</th><th>h2</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr></tbody></table>"
+ },
+ {
+  "name": "row without a body",
+  "input": "<table><tr><td>a</td></tr></table>",
+  "android": {
+   "html": "<table><tr><td>a</td></tr></table>",
+   "text": "a"
+  },
+  "web": "<table><tbody><tr><td>a</td></tr></tbody></table>",
+  "apple": "<table><tr><td>a</td></tr></table>"
+ },
+ {
+  "name": "text directly in a table",
+  "input": "<table>x<tr><td>a</td></tr></table>",
+  "android": {
+   "refused": "text directly in <table>"
+  },
+  "web": "x<table><tbody><tr><td>a</td></tr></tbody></table>",
+  "apple": "<table>x<tr><td>a</td></tr></table>"
+ },
+ {
+  "name": "cell outside a table",
+  "input": "<td>x</td>y",
+  "android": {
+   "refused": "<td> outside its table part"
+  },
+  "web": "xy",
+  "apple": "<td>x</td>y"
+ },
+ {
+  "name": "table inside a hidden paragraph",
+  "input": "<p hidden>a<table><tr><td>b</td></tr></table>",
+  "android": {
+   "refused": "<table> inside <p>"
+  },
+  "web": "",
+  "apple": "<table><tr><td>b</td></tr></table>"
+ },
+ {
+  "name": "pre keeps its line breaks",
+  "input": "<pre>\nline one\n  two</pre>",
+  "android": {
+   "html": "<pre>line one\n  two</pre>",
+   "text": "line one\n  two"
+  },
+  "web": "<pre>line one\n  two</pre>",
+  "apple": "<pre>\nline one\n  two</pre>"
+ },
+ {
+  "name": "pre starting with two newlines",
+  "input": "<pre>\n\nx</pre>",
+  "android": {
+   "html": "<pre>\n\nx</pre>",
+   "text": "\nx"
+  },
+  "web": "<pre>\nx</pre>",
+  "apple": "<pre>\n\nx</pre>"
+ },
+ {
+  "name": "unknown elements drop their contents",
+  "input": "<font>x</font>y<img src=x alt=z>w<custom-el>c</custom-el>",
+  "android": {
+   "html": "yw",
+   "text": "yw"
+  },
+  "web": "yw",
+  "apple": "yw"
+ },
+ {
+  "name": "containers",
+  "input": "<main><section><article><header>h</header><p>p</p><footer>f</footer></article></section></main>",
+  "android": {
+   "html": "h<p>p</p>f",
+   "text": "h\np\nf"
+  },
+  "web": "h<p>p</p>f",
+  "apple": "h<p>p</p>f"
+ },
+ {
+  "name": "text after the body",
+  "input": "<body>a</body>b",
+  "android": {
+   "refused": "text after the body"
+  },
+  "web": "ab",
+  "apple": "a<p>b</p>"
+ },
+ {
+  "name": "body after text",
+  "input": "x<body hidden>y",
+  "android": {
+   "refused": "<body> after the body starts"
+  },
+  "web": "",
+  "apple": "<p>x</p>y"
+ },
+ {
+  "name": "head",
+  "input": "<html><head><meta charset=\"utf-8\"><title>t</title></head><body><p>b</p></body></html>",
+  "android": {
+   "html": "<p>b</p>",
+   "text": "b"
+  },
+  "web": "<p>b</p>",
+  "apple": "<p>b</p>"
+ },
+ {
+  "name": "head with style",
+  "input": "<html><head><style>b{}</style></head><body>x</body></html>",
+  "android": {
+   "html": "x",
+   "text": "x"
+  },
+  "web": "x",
+  "apple": "x"
+ },
+ {
+  "name": "br and hr",
+  "input": "a<br>b<hr>c",
+  "android": {
+   "html": "a<br>b<hr>c",
+   "text": "a\nb\nc"
+  },
+  "web": "a<br>b<hr>c",
+  "apple": "<p>a<br>b</p><hr>c"
+ },
+ {
+  "name": "end br",
+  "input": "a</br>b",
+  "android": {
+   "refused": "</br>"
+  },
+  "web": "a<br>b",
+  "apple": "<p>ab</p>"
+ },
+ {
+  "name": "literal less-than",
+  "input": "a < b <3 c",
+  "android": {
+   "html": "a &lt; b &lt;3 c",
+   "text": "a < b <3 c"
+  },
+  "web": "a &lt; b &lt;3 c",
+  "apple": "<p>a </p>"
+ },
+ {
+  "name": "nbsp",
+  "input": "a&nbsp;b\u00a0c",
+  "android": {
+   "html": "a&nbsp;b&nbsp;c",
+   "text": "a\u00a0b\u00a0c"
+  },
+  "web": "a&nbsp;b&nbsp;c",
+  "apple": "<p>a\u00a0b\u00a0c</p>"
+ },
+ {
+  "name": "empty",
+  "input": "",
+  "android": {
+   "html": "",
+   "text": ""
+  },
+  "web": "",
+  "apple": ""
+ },
+ {
+  "name": "script end tag folds ASCII case",
+  "input": "<script>discard</ScRiPT><p>visible</p>",
+  "android": {
+   "html": "<p>visible</p>",
+   "text": "visible"
+  },
+  "web": "<p>visible</p>",
+  "apple": "<p>visible</p>"
+ },
+ {
+  "name": "long s does not close script with a later ASCII end tag",
+  "input": "<script>discard</\u017fcript><p>discard this too</p></script><p>visible</p>",
+  "android": {
+   "html": "<p>visible</p>",
+   "text": "visible"
+  },
+  "web": "<p>visible</p>",
+  "apple": "<p>visible</p>"
+ },
+ {
+  "name": "long s does not close script at EOF",
+  "input": "<script>discard</\u017fcript><p>discard this too</p>",
+  "android": {
+   "refused": "an unterminated <script>"
+  },
+  "web": "",
+  "apple": ""
+ },
+ {
+  "name": "long s does not close style at EOF",
+  "input": "<style>discard</\u017ftyle><p>discard this too</p>",
+  "android": {
+   "refused": "an unterminated <style>"
+  },
+  "web": "",
+  "apple": ""
+ },
+ {
+  "name": "href maximum port",
+  "input": "<a href=\"https://example.test:65535/x\">port</a>",
+  "android": {
+   "html": "<a href=\"https://example.test:65535/x\">port</a>",
+   "text": "port"
+  },
+  "web": "<a href=\"https://example.test:65535/x\">port</a>",
+  "apple": "<a href=\"https://example.test:65535/x\">port</a>"
+ },
+ {
+  "name": "href out-of-range port",
+  "input": "<a href=\"https://example.test:65536/x\">port</a>",
+  "android": {
+   "html": "<a>port</a>",
+   "text": "port"
+  },
+  "web": "<a>port</a>",
+  "apple": "<a href=\"https://example.test:65536/x\">port</a>"
+ },
+ {
+  "name": "href empty port",
+  "input": "<a href=\"https://example.test:/x\">port</a>",
+  "android": {
+   "html": "<a href=\"https://example.test:/x\">port</a>",
+   "text": "port"
+  },
+  "web": "<a href=\"https://example.test:/x\">port</a>",
+  "apple": "<a href=\"https://example.test:/x\">port</a>"
+ },
+ {
+  "name": "href scoped IPv6 is invalid",
+  "input": "<a href=\"http://[fe80::1%25eth0]/\">zone</a>",
+  "android": {
+   "html": "<a>zone</a>",
+   "text": "zone"
+  },
+  "web": "<a>zone</a>",
+  "apple": "<a href=\"http://[fe80::1%25eth0]/\">zone</a>"
+ },
+ {
+  "name": "href ordinary IPv6 with a port",
+  "input": "<a href=\"http://[::1]:80/\">v6</a>",
+  "android": {
+   "html": "<a href=\"http://[::1]:80/\">v6</a>",
+   "text": "v6"
+  },
+  "web": "<a href=\"http://[::1]:80/\">v6</a>",
+  "apple": "<a href=\"http://[::1]:80/\">v6</a>"
+ },
+ {
+  "name": "href overflowing IPv4 hex form",
+  "input": "<a href=\"http://0x100000000/\">ipv4</a>",
+  "android": {
+   "html": "<a>ipv4</a>",
+   "text": "ipv4"
+  },
+  "web": "<a>ipv4</a>",
+  "apple": "<a href=\"http://0x100000000/\">ipv4</a>"
+ },
+ {
+  "name": "href invalid IPv4 octal form",
+  "input": "<a href=\"http://09/\">ipv4</a>",
+  "android": {
+   "html": "<a>ipv4</a>",
+   "text": "ipv4"
+  },
+  "web": "<a>ipv4</a>",
+  "apple": "<a href=\"http://09/\">ipv4</a>"
+ },
+ {
+  "name": "plain text keeps pre indentation and final newlines",
+  "input": "<pre>  line\n\n</pre>",
+  "android": {
+   "html": "<pre>  line\n\n</pre>",
+   "text": "  line\n\n"
+  },
+  "web": "<pre>  line\n\n</pre>",
+  "apple": "<pre>  line\n\n</pre>"
+ },
+ {
+  "name": "href port 65537",
+  "input": "<a href=\"https://example.test:65537/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"https://example.test:65537/\">x</a>"
+ },
+ {
+  "name": "href port 99999",
+  "input": "<a href=\"https://example.test:99999/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"https://example.test:99999/\">x</a>"
+ },
+ {
+  "name": "href port with leading zeros past 65535",
+  "input": "<a href=\"https://example.test:0000065536/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"https://example.test:0000065536/\">x</a>"
+ },
+ {
+  "name": "href port with leading zeros within 65535",
+  "input": "<a href=\"https://example.test:00080/\">x</a>",
+  "android": {
+   "html": "<a href=\"https://example.test:00080/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://example.test:00080/\">x</a>",
+  "apple": "<a href=\"https://example.test:00080/\">x</a>"
+ },
+ {
+  "name": "href port past 65535 after a character reference",
+  "input": "<a href=\"https://example.test:&#54;5536/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"https://example.test:65536/\">x</a>"
+ },
+ {
+  "name": "href userinfo and a port past 65535",
+  "input": "<a href=\"https://user:pw@example.test:65536/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"https://user:pw@example.test:65536/\">x</a>"
+ },
+ {
+  "name": "href userinfo and the maximum port",
+  "input": "<a href=\"https://user:pw@example.test:65535/\">x</a>",
+  "android": {
+   "html": "<a href=\"https://user:pw@example.test:65535/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://user:pw@example.test:65535/\">x</a>",
+  "apple": "<a href=\"https://user:pw@example.test:65535/\">x</a>"
+ },
+ {
+  "name": "href IPv6 zone eth0 on loopback",
+  "input": "<a href=\"http://[::1%eth0]/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"http://[::1%eth0]/\">x</a>"
+ },
+ {
+  "name": "href IPv6 zone en0",
+  "input": "<a href=\"http://[fe80::1%en0]/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"http://[fe80::1%en0]/\">x</a>"
+ },
+ {
+  "name": "href IPv6 loopback",
+  "input": "<a href=\"http://[::1]/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://[::1]/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://[::1]/\">x</a>",
+  "apple": "<a href=\"http://[::1]/\">x</a>"
+ },
+ {
+  "name": "href IPv4 within range",
+  "input": "<a href=\"http://192.168.0.1/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://192.168.0.1/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://192.168.0.1/\">x</a>",
+  "apple": "<a href=\"http://192.168.0.1/\">x</a>"
+ },
+ {
+  "name": "pre keeps leading white space in plain text",
+  "input": "<p>a</p><pre>\n  b\n</pre><p>c</p>",
+  "android": {
+   "html": "<p>a</p><pre>  b\n</pre><p>c</p>",
+   "text": "a\n  b\nc"
+  },
+  "web": "<p>a</p><pre>  b\n</pre><p>c</p>",
+  "apple": "<p>a</p><pre>\n  b\n</pre><p>c</p>"
+ },
+ {
+  "name": "href mailto with an authority and port 99999",
+  "input": "<a href=\"mailto://a:99999/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"mailto://a:99999/\">x</a>"
+ },
+ {
+  "name": "href mailto with an authority and a letter port",
+  "input": "<a href=\"mailto://a:x/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href mailto with an empty authority after @",
+  "input": "<a href=\"mailto://@/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"mailto://@/\">x</a>"
+ },
+ {
+  "name": "href mailto with an authority of a port alone",
+  "input": "<a href=\"mailto://:80/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"mailto://:80/\">x</a>"
+ },
+ {
+  "name": "href mailto empty",
+  "input": "<a href=\"mailto:\">x</a>",
+  "android": {
+   "html": "<a href=\"mailto:\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"mailto:\">x</a>",
+  "apple": "<a href=\"mailto:\">x</a>"
+ },
+ {
+  "name": "href IPv4 hex part",
+  "input": "<a href=\"http://0x7f.1/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://0x7f.1/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://0x7f.1/\">x</a>",
+  "apple": "<a href=\"http://0x7f.1/\">x</a>"
+ },
+ {
+  "name": "href IPv4 upper-case hex part",
+  "input": "<a href=\"http://0X7F.1/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://0X7F.1/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://0X7F.1/\">x</a>",
+  "apple": "<a href=\"http://0X7F.1/\">x</a>"
+ },
+ {
+  "name": "href IPv4 with a final dot",
+  "input": "<a href=\"http://1.2.3.4./\">x</a>",
+  "android": {
+   "html": "<a href=\"http://1.2.3.4./\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://1.2.3.4./\">x</a>",
+  "apple": "<a href=\"http://1.2.3.4./\">x</a>"
+ },
+ {
+  "name": "href loopback with a final dot",
+  "input": "<a href=\"http://127.0.0.1./\">x</a>",
+  "android": {
+   "html": "<a href=\"http://127.0.0.1./\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://127.0.0.1./\">x</a>",
+  "apple": "<a href=\"http://127.0.0.1./\">x</a>"
+ },
+ {
+  "name": "href IPv4 octal parts",
+  "input": "<a href=\"http://0300.0250.1.1/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://0300.0250.1.1/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://0300.0250.1.1/\">x</a>",
+  "apple": "<a href=\"http://0300.0250.1.1/\">x</a>"
+ },
+ {
+  "name": "href IPv4 of three parts",
+  "input": "<a href=\"http://1.2.3/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://1.2.3/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://1.2.3/\">x</a>",
+  "apple": "<a href=\"http://1.2.3/\">x</a>"
+ },
+ {
+  "name": "href IPv4 of three parts, last 65535",
+  "input": "<a href=\"http://1.2.65535/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://1.2.65535/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://1.2.65535/\">x</a>",
+  "apple": "<a href=\"http://1.2.65535/\">x</a>"
+ },
+ {
+  "name": "href domain with an empty label",
+  "input": "<a href=\"http://a..b/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://a..b/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://a..b/\">x</a>",
+  "apple": "<a href=\"http://a..b/\">x</a>"
+ },
+ {
+  "name": "href domain with a leading dot",
+  "input": "<a href=\"http://.example.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://.example.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://.example.com/\">x</a>",
+  "apple": "<a href=\"http://.example.com/\">x</a>"
+ },
+ {
+  "name": "href domain of a dot",
+  "input": "<a href=\"http://./\">x</a>",
+  "android": {
+   "html": "<a href=\"http://./\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://./\">x</a>",
+  "apple": "<a href=\"http://./\">x</a>"
+ },
+ {
+  "name": "href domain with a leading hyphen",
+  "input": "<a href=\"http://-a.example/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://-a.example/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://-a.example/\">x</a>",
+  "apple": "<a href=\"http://-a.example/\">x</a>"
+ },
+ {
+  "name": "href domain with an underscore",
+  "input": "<a href=\"http://foo_bar.example/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://foo_bar.example/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://foo_bar.example/\">x</a>",
+  "apple": "<a href=\"http://foo_bar.example/\">x</a>"
+ },
+ {
+  "name": "href userinfo with two @",
+  "input": "<a href=\"http://a@b@example.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://a@b@example.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://a@b@example.com/\">x</a>",
+  "apple": "<a href=\"http://a@b@example.com/\">x</a>"
+ },
+ {
+  "name": "href percent-encoded letter in the host",
+  "input": "<a href=\"http://ex%61mple.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://ex%61mple.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://ex%61mple.com/\">x</a>",
+  "apple": "<a href=\"http://ex%61mple.com/\">x</a>"
+ },
+ {
+  "name": "href percent-encoded dot in the host",
+  "input": "<a href=\"http://example%2ecom/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://example%2ecom/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://example%2ecom/\">x</a>",
+  "apple": "<a href=\"http://example%2ecom/\">x</a>"
+ },
+ {
+  "name": "href percent-encoded IPv4 in hex",
+  "input": "<a href=\"http://%30%78%37%66/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://%30%78%37%66/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://%30%78%37%66/\">x</a>",
+  "apple": "<a href=\"http://%30%78%37%66/\">x</a>"
+ },
+ {
+  "name": "href userinfo and a percent-encoded host",
+  "input": "<a href=\"https://user:pw@ex%61mple.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"https://user:pw@ex%61mple.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://user:pw@ex%61mple.com/\">x</a>",
+  "apple": "<a href=\"https://user:pw@ex%61mple.com/\">x</a>"
+ },
+ {
+  "name": "href percent-encoded host after a character reference",
+  "input": "<a href=\"http://ex&#37;61mple.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://ex%61mple.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://ex%61mple.com/\">x</a>",
+  "apple": "<a href=\"http://ex%61mple.com/\">x</a>"
+ },
+ {
+  "name": "href IDN host",
+  "input": "<a href=\"http://ex\u00e4mple.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://ex\u00e4mple.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://ex\u00e4mple.com/\">x</a>",
+  "apple": "<a href=\"http://ex\u00e4mple.com/\">x</a>"
+ },
+ {
+  "name": "href backslash in the path",
+  "input": "<a href=\"https://example.com/a\\b\">x</a>",
+  "android": {
+   "html": "<a href=\"https://example.com/a\\b\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://example.com/a\\b\">x</a>",
+  "apple": "<a href=\"https://example.com/a\\b\">x</a>"
+ },
+ {
+  "name": "href star in the domain",
+  "input": "<a href=\"http://a*b.example/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://a*b.example/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://a*b.example/\">x</a>",
+  "apple": "<a href=\"http://a*b.example/\">x</a>"
+ },
+ {
+  "name": "href caret, bar and backtick in the path",
+  "input": "<a href=\"https://example.com/a^b|c`d\">x</a>",
+  "android": {
+   "html": "<a href=\"https://example.com/a^b|c`d\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://example.com/a^b|c`d\">x</a>",
+  "apple": "<a href=\"https://example.com/a^b|c`d\">x</a>"
+ },
+ {
+  "name": "href trailing percent",
+  "input": "<a href=\"https://example.com/a%\">x</a>",
+  "android": {
+   "html": "<a href=\"https://example.com/a%\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://example.com/a%\">x</a>",
+  "apple": "<a href=\"https://example.com/a%\">x</a>"
+ },
+ {
+  "name": "href tab inside the path",
+  "input": "<a href=\"https://example.com/a\tb\">x</a>",
+  "android": {
+   "html": "<a href=\"https://example.com/a\tb\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://example.com/a\tb\">x</a>",
+  "apple": "<a href=\"https://example.com/a\tb\">x</a>"
+ },
+ {
+  "name": "href space inside the path",
+  "input": "<a href=\"https://example.com/a b\">x</a>",
+  "android": {
+   "html": "<a href=\"https://example.com/a b\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://example.com/a b\">x</a>",
+  "apple": "<a href=\"https://example.com/a b\">x</a>"
+ },
+ {
+  "name": "href three slashes",
+  "input": "<a href=\"http:///example.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"http:///example.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http:///example.com/\">x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href backslash after the scheme",
+  "input": "<a href=\"http://\\example.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://\\example.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://\\example.com/\">x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href empty host with userinfo",
+  "input": "<a href=\"http://user@/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href punycode label",
+  "input": "<a href=\"http://xn--nxasmq6b.example/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://xn--nxasmq6b.example/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://xn--nxasmq6b.example/\">x</a>",
+  "apple": "<a href=\"http://xn--nxasmq6b.example/\">x</a>"
+ },
+ {
+  "name": "href percent-encoded non-ASCII host",
+  "input": "<a href=\"http://ex%C3%A4mple.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://ex%C3%A4mple.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://ex%C3%A4mple.com/\">x</a>",
+  "apple": "<a href=\"http://ex%C3%A4mple.com/\">x</a>"
+ },
+ {
+  "name": "href port of a letter",
+  "input": "<a href=\"http://example.com:8a/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href decimal host of nine hundred digits",
+  "input": "<a href=\"http://999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"http://999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999/\">x</a>"
+ },
+ {
+  "name": "leading white space before any element",
+  "input": " x",
+  "android": {
+   "html": "x",
+   "text": "x"
+  },
+  "web": "x",
+  "apple": "<p>x</p>"
+ },
+ {
+  "name": "leading white space after meta",
+  "input": "<meta> x",
+  "android": {
+   "html": "x",
+   "text": "x"
+  },
+  "web": "x",
+  "apple": "<p> x</p>"
+ },
+ {
+  "name": "white space after an explicit head",
+  "input": "<head></head> x",
+  "android": {
+   "html": "x",
+   "text": "x"
+  },
+  "web": " x",
+  "apple": "<p> x</p>"
+ },
+ {
+  "name": "hexadecimal reference with no digits",
+  "input": "a&#x;b",
+  "android": {
+   "refused": "a hexadecimal reference with no digits"
+  },
+  "web": "a&amp;#x;b",
+  "apple": "<p>ab</p>"
+ },
+ {
+  "name": "xmp closes an open paragraph",
+  "input": "<p>a<xmp>b</xmp>c",
+  "android": {
+   "html": "<p>a</p>c",
+   "text": "a\nc"
+  },
+  "web": "<p>a</p>c",
+  "apple": "<p>a</p>c"
+ },
+ {
+  "name": "basefont and bgsound are void",
+  "input": "a<basefont>b<bgsound>c",
+  "android": {
+   "html": "abc",
+   "text": "abc"
+  },
+  "web": "abc",
+  "apple": "<p>ab</p>"
+ },
+ {
+  "name": "href valid punycode label",
+  "input": "<a href=\"http://xn--e1afmkfd.example/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://xn--e1afmkfd.example/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://xn--e1afmkfd.example/\">x</a>",
+  "apple": "<a href=\"http://xn--e1afmkfd.example/\">x</a>"
+ },
+ {
+  "name": "href valid punycode label in upper case",
+  "input": "<a href=\"http://XN--E1AFMKFD.example/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://XN--E1AFMKFD.example/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://XN--E1AFMKFD.example/\">x</a>",
+  "apple": "<a href=\"http://XN--E1AFMKFD.example/\">x</a>"
+ },
+ {
+  "name": "href punycode emoji label",
+  "input": "<a href=\"http://xn--ls8h.example/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://xn--ls8h.example/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://xn--ls8h.example/\">x</a>",
+  "apple": "<a href=\"http://xn--ls8h.example/\">x</a>"
+ },
+ {
+  "name": "href invalid punycode label xn--a",
+  "input": "<a href=\"http://xn--a.example/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://xn--a.example/\">x</a>",
+  "apple": "<a>x</a>",
+  "node": "<a>x</a>"
+ },
+ {
+  "name": "href empty punycode label xn--",
+  "input": "<a href=\"http://xn--.example/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://xn--.example/\">x</a>",
+  "apple": "<a>x</a>",
+  "node": "<a>x</a>"
+ },
+ {
+  "name": "href IDN host muenchen",
+  "input": "<a href=\"https://m\u00fcnchen.de/\">x</a>",
+  "android": {
+   "html": "<a href=\"https://m\u00fcnchen.de/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"https://m\u00fcnchen.de/\">x</a>",
+  "apple": "<a href=\"https://m\u00fcnchen.de/\">x</a>"
+ },
+ {
+  "name": "href IDN host in Han",
+  "input": "<a href=\"http://\u4f8b\u5b50.example/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://\u4f8b\u5b50.example/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://\u4f8b\u5b50.example/\">x</a>",
+  "apple": "<a href=\"http://\u4f8b\u5b50.example/\">x</a>"
+ },
+ {
+  "name": "href bidi failure",
+  "input": "<a href=\"http://a\u05d0.example/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>",
+  "node": "<a href=\"http://a\u05d0.example/\">x</a>"
+ },
+ {
+  "name": "href ZWJ outside a joining context",
+  "input": "<a href=\"http://a\u200db.example/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href full-width letters map to ASCII",
+  "input": "<a href=\"http://\uff45xample.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://\uff45xample.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://\uff45xample.com/\">x</a>",
+  "apple": "<a href=\"http://\uff45xample.com/\">x</a>"
+ },
+ {
+  "name": "href soft hyphen is ignored",
+  "input": "<a href=\"http://ex\u00adample.com/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://ex\u00adample.com/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://ex\u00adample.com/\">x</a>",
+  "apple": "<a href=\"http://ex\u00adample.com/\">x</a>"
+ },
+ {
+  "name": "href disallowed code point",
+  "input": "<a href=\"http://a\u2028b.example/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href percent-encoded invalid UTF-8",
+  "input": "<a href=\"http://ex%C3mple.com/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "mailto with a host",
+  "input": "<a href=\"mailto://example.com\">x</a>",
+  "android": {
+   "html": "<a href=\"mailto://example.com\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"mailto://example.com\">x</a>",
+  "apple": "<a href=\"mailto://example.com\">x</a>"
+ },
+ {
+  "name": "mailto with a host and port",
+  "input": "<a href=\"mailto://a:25/\">x</a>",
+  "android": {
+   "html": "<a href=\"mailto://a:25/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"mailto://a:25/\">x</a>",
+  "apple": "<a href=\"mailto://a:25/\">x</a>"
+ },
+ {
+  "name": "mailto with an empty authority",
+  "input": "<a href=\"mailto://\">x</a>",
+  "android": {
+   "html": "<a href=\"mailto://\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"mailto://\">x</a>",
+  "apple": "<a href=\"mailto://\">x</a>"
+ },
+ {
+  "name": "mailto with a backslash in the host",
+  "input": "<a href=\"mailto://a\\b/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "decimal reference with no digits",
+  "input": "R&#D a&#;b a&#",
+  "android": {
+   "html": "R&amp;#D a&amp;#;b a&amp;#",
+   "text": "R&#D a&#;b a&#"
+  },
+  "web": "R&amp;#D a&amp;#;b a&amp;#",
+  "apple": "<p>RD ab a</p>"
+ },
+ {
+  "name": "hexadecimal reference with no digits, upper case",
+  "input": "a&#X;b",
+  "android": {
+   "refused": "a hexadecimal reference with no digits"
+  },
+  "web": "a&amp;#X;b",
+  "apple": "<p>ab</p>"
+ },
+ {
+  "name": "hexadecimal reference with no digits before a letter",
+  "input": "a&#xg",
+  "android": {
+   "html": "a&amp;#xg",
+   "text": "a&#xg"
+  },
+  "web": "a&amp;#xg",
+  "apple": "<p>ag</p>"
+ },
+ {
+  "name": "basefont in head",
+  "input": "<head><basefont></head><body>x</body>",
+  "android": {
+   "html": "x",
+   "text": "x"
+  },
+  "web": "x",
+  "apple": "x"
+ },
+ {
+  "name": "bgsound before the body",
+  "input": "<bgsound> x",
+  "android": {
+   "html": "x",
+   "text": "x"
+  },
+  "web": "x",
+  "apple": ""
+ },
+ {
+  "name": "noframes in head",
+  "input": "<head><noframes>a</noframes></head><body>x</body>",
+  "android": {
+   "html": "x",
+   "text": "x"
+  },
+  "web": "x",
+  "apple": "x"
+ },
+ {
+  "name": "href 633 Hebrew labels past the DNS length",
+  "input": "<a href=\"http://\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0.\u05d0./\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href less-than composed with a long solidus",
+  "input": "<a href=\"http://\u226e/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://\u226e/\">x</a>",
+  "apple": "<a href=\"http://\u226e/\">x</a>"
+ },
+ {
+  "name": "href greater-than composed with a long solidus",
+  "input": "<a href=\"http://\u226f/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://\u226f/\">x</a>",
+  "apple": "<a href=\"http://\u226f/\">x</a>"
+ },
+ {
+  "name": "href percent-encoded less-than before U+0338",
+  "input": "<a href=\"http://%3C\u0338/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"http://%3C\u0338/\">x</a>"
+ },
+ {
+  "name": "href less-than before a percent-encoded U+0338",
+  "input": "<a href=\"http://<%CC%B8/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href composed less-than inside a label",
+  "input": "<a href=\"http://a\u226eb/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://a\u226eb/\">x</a>",
+  "apple": "<a href=\"http://a\u226eb/\">x</a>"
+ },
+ {
+  "name": "href punycode label that decodes to xn--",
+  "input": "<a href=\"http://\u00e9.xn--xn---epa/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href empty punycode label after an IDN",
+  "input": "<a href=\"http://\u00e9.xn--/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href punycode label ending in a hyphen after an IDN",
+  "input": "<a href=\"http://\u00e9.xn--abc-/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href punycode label of ASCII after an IDN",
+  "input": "<a href=\"http://\u00e9.xn--ss-/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href ASCII punycode label failing bidi",
+  "input": "<a href=\"http://9.xn--4dbrk0ce.com/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://9.xn--4dbrk0ce.com/\">x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "mailto with an ideographic space host",
+  "input": "<a href=\"mailto://\u3000\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "mailto with a Cyrillic letter in the host",
+  "input": "<a href=\"mailto://a\u043eb\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"mailto://a\u043eb\">x</a>"
+ },
+ {
+  "name": "mailto with a symbol host",
+  "input": "<a href=\"mailto://\u263a\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"mailto://\u263a\">x</a>"
+ },
+ {
+  "name": "mailto with an astral host",
+  "input": "<a href=\"mailto://\ud840\udc00/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"mailto://\ud840\udc00/\">x</a>"
+ },
+ {
+  "name": "hexadecimal reference with no digits at the end",
+  "input": "a&#x",
+  "android": {
+   "html": "a&amp;#x",
+   "text": "a&#x"
+  },
+  "web": "a&amp;#x",
+  "apple": "<p>a</p>"
+ },
+ {
+  "name": "href bare xn-- after an ideographic full stop",
+  "input": "<a href=\"http://a\u3002xn--/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href bare full-width xn-- after an IDN",
+  "input": "<a href=\"http://\u00e9.\uff58\uff4e--/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href xn with full-width hyphens before an IDN",
+  "input": "<a href=\"http://xn\uff0d\uff0d.\u00e9/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href xn-- with a small roman numeral before an IDN",
+  "input": "<a href=\"http://\u2179n--.\u00e9/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href bare xn-- after a percent-encoded full stop",
+  "input": "<a href=\"http://a%E3%80%82xn--/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a href=\"http://a%E3%80%82xn--/\">x</a>"
+ },
+ {
+  "name": "href valid punycode label before an ideographic full stop",
+  "input": "<a href=\"http://xn--mnchen-3ya\u3002a/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://xn--mnchen-3ya\u3002a/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://xn--mnchen-3ya\u3002a/\">x</a>",
+  "apple": "<a href=\"http://xn--mnchen-3ya\u3002a/\">x</a>"
+ },
+ {
+  "name": "href valid punycode label with a soft hyphen",
+  "input": "<a href=\"http://xn--mnchen-3ya\u00ad.example/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://xn--mnchen-3ya\u00ad.example/\">x</a>",
+  "apple": "<a href=\"http://xn--mnchen-3ya\u00ad.example/\">x</a>"
+ },
+ {
+  "name": "href punycode label with a leading delimiter",
+  "input": "<a href=\"http://\u00e9.xn---a/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href host of 253 letters",
+  "input": "<a href=\"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/\">x</a>",
+  "apple": "<a href=\"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/\">x</a>"
+ },
+ {
+  "name": "href host of 254 letters",
+  "input": "<a href=\"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/\">x</a>",
+  "apple": "<a href=\"http://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/\">x</a>"
+ },
+ {
+  "name": "href xn-- with a capital sharp s",
+  "input": "<a href=\"http://xn--\u1e9ez/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href xn-- with a capital sharp s after a digit",
+  "input": "<a href=\"http://xn--1\u1e9e/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href xn-- with a capital sharp s after an IDN",
+  "input": "<a href=\"http://\u00e9.xn--\u1e9ez/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href full-width x before n-- with a capital sharp s",
+  "input": "<a href=\"http://\uff58n--\u1e9ez/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href valid label before full-width xn-- with a capital sharp s",
+  "input": "<a href=\"http://xn--ssz.\uff58n--\u1e9ez/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a>x</a>",
+  "apple": "<a>x</a>"
+ },
+ {
+  "name": "href full-width xn-- spelling of a valid label",
+  "input": "<a href=\"http://\uff58\uff4e--mnchen-3ya/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://\uff58\uff4e--mnchen-3ya/\">x</a>",
+  "apple": "<a href=\"http://\uff58\uff4e--mnchen-3ya/\">x</a>"
+ },
+ {
+  "name": "href thirty combining marks",
+  "input": "<a href=\"http://a\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301.example/\">x</a>",
+  "android": {
+   "html": "<a href=\"http://a\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301.example/\">x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://a\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301.example/\">x</a>",
+  "apple": "<a href=\"http://a\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301.example/\">x</a>"
+ },
+ {
+  "name": "href thirty-one combining marks",
+  "input": "<a href=\"http://a\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301.example/\">x</a>",
+  "android": {
+   "html": "<a>x</a>",
+   "text": "x"
+  },
+  "web": "<a href=\"http://a\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301.example/\">x</a>",
+  "apple": "<a href=\"http://a\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301\u0301.example/\">x</a>"
+ },
+ {
+  "name": "duplicate html",
+  "input": "<html><html><b>x</b>",
+  "android": {
+   "refused": "<html> after the document starts"
+  },
+  "web": "<b>x</b>",
+  "apple": "<b>x</b>"
+ },
+ {
+  "name": "duplicate hidden html",
+  "input": "<html><html hidden><b>x</b>",
+  "android": {
+   "refused": "<html> after the document starts"
+  },
+  "web": "",
+  "apple": "<b>x</b>"
+ },
+ {
+  "name": "html after head element",
+  "input": "<meta charset=\"utf-8\"><html><b>x</b>",
+  "android": {
+   "refused": "<html> after the document starts"
+  },
+  "web": "<b>x</b>",
+  "apple": "<b>x</b>"
+ },
+ {
+  "name": "doctype after html",
+  "input": "<html><!DOCTYPE html><p>x</p>",
+  "android": {
+   "refused": "a doctype after the document starts"
+  },
+  "web": "<p>x</p>",
+  "apple": "<p>x</p>"
+ },
+ {
+  "name": "duplicate head",
+  "input": "<html><head></head><head></head><b>x</b>",
+  "android": {
+   "refused": "<head> after the document starts"
+  },
+  "web": "<b>x</b>",
+  "apple": "<b>x</b>"
+ },
+ {
+  "name": "head after head element",
+  "input": "<meta charset=\"utf-8\"><head></head><b>x</b>",
+  "android": {
+   "refused": "<head> after the document starts"
+  },
+  "web": "<b>x</b>",
+  "apple": "<b>x</b>"
+ },
+ {
+  "name": "href IPv6 2001:db8::",
+  "input": "<a href=\"http://[2001:db8::]/\">docs</a>",
+  "android": {
+   "html": "<a href=\"http://[2001:db8::]/\">docs</a>",
+   "text": "docs"
+  },
+  "web": "<a href=\"http://[2001:db8::]/\">docs</a>",
+  "apple": "<a href=\"http://[2001:db8::]/\">docs</a>"
+ },
+ {
+  "name": "href IPv6 ::",
+  "input": "<a href=\"http://[::]/\">docs</a>",
+  "android": {
+   "html": "<a href=\"http://[::]/\">docs</a>",
+   "text": "docs"
+  },
+  "web": "<a href=\"http://[::]/\">docs</a>",
+  "apple": "<a href=\"http://[::]/\">docs</a>"
+ },
+ {
+  "name": "href IPv6 1::",
+  "input": "<a href=\"http://[1::]/\">docs</a>",
+  "android": {
+   "html": "<a href=\"http://[1::]/\">docs</a>",
+   "text": "docs"
+  },
+  "web": "<a href=\"http://[1::]/\">docs</a>",
+  "apple": "<a href=\"http://[1::]/\">docs</a>"
+ },
+ {
+  "name": "href IPv6 ::1:",
+  "input": "<a href=\"http://[::1:]/\">docs</a>",
+  "android": {
+   "html": "<a>docs</a>",
+   "text": "docs"
+  },
+  "web": "<a>docs</a>",
+  "apple": "<a href=\"http://[::1:]/\">docs</a>"
+ },
+ {
+  "name": "href IPv6 :::",
+  "input": "<a href=\"http://[:::]/\">docs</a>",
+  "android": {
+   "html": "<a>docs</a>",
+   "text": "docs"
+  },
+  "web": "<a>docs</a>",
+  "apple": "<a href=\"http://[:::]/\">docs</a>"
+ },
+ {
+  "name": "href IPv6 1:::",
+  "input": "<a href=\"http://[1:::]/\">docs</a>",
+  "android": {
+   "html": "<a>docs</a>",
+   "text": "docs"
+  },
+  "web": "<a>docs</a>",
+  "apple": "<a href=\"http://[1:::]/\">docs</a>"
+ }
+]

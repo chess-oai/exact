@@ -100,8 +100,8 @@ extension OwnerBlocks {
         syncAfterTake()
     }
 
-    /// Current owner blocks, side-bar insets, bar items, placeholders, and fitted-sheet metadata
-    /// gathered by the single enumeration shared between `take(shown:)` and `canSkipExactViewFit`.
+    /// Current owner blocks, side-bar insets, bar items, placeholders, fitted-sheet metadata and owner updates
+    /// gathered for `take(shown:)`.
     struct CollectedBlocks {
         var now: [UInt32: (block: HostBlock, placement: BlockPlacement?)] = [:]
         var sideBars: [UInt32: UIEdgeInsets] = [:]
@@ -111,15 +111,17 @@ extension OwnerBlocks {
         var fitUnsettled: [(UInt32, Bool)] = []
         var fitAdopts: [(UInt32, Bool)] = []
         var sampled: [UInt32: OwnerUpdateIOS] = [:]
-        var heldUpdateIDs: Set<UInt32> = []
     }
 
     /// Collects every block source `take(shown:)` publishes (panes, bar items, dialog sheets,
     /// primary and presented routes, cancelled-swipe holds, search results, split placeholders,
-    /// and arrangements). When `forTake` is false, skips fitted-sheet state consumption and
-    /// `fitContentViewport` mutations so `canSkipExactViewFit` stays read-only.
-    func collectBlocks(forTake: Bool) -> CollectedBlocks {
+    /// and arrangements), sampling each owner's update where the walk meets it.
+    func collectBlocks() -> CollectedBlocks {
         var out = CollectedBlocks()
+        let sample = { (id: UInt32, controller: UIViewController, view: UIView) in
+            guard self.samplesOwners else { return }
+            out.sampled[id] = self.sampleOwner(controller: controller, view: view)
+        }
         for pane in presenter.navigation.paneBlocks { out.now[pane.id] = (pane.block, pane.placement) }
         for (id, block) in presenter.navigation.barItemBlocks {
             out.now[id] = (block, nil)
@@ -127,28 +129,34 @@ extension OwnerBlocks {
         }
         for (id, block) in presenter.dialogs.containingBlocks {
             #if os(iOS)
-            if forTake, samplesOwners,
+            if samplesOwners,
                let fitted = presenter.dialogs.fittedPublication(for: id, block: block) {
                 switch fitted {
                 case .waitFirst, .holdLast:
-                    out.heldUpdateIDs.insert(id)
                     if let held = told[id] { out.now[id] = held }
                     if let prev = toldUpdates[id] { out.sampled[id] = prev }
                     continue
                 case .publish(let hostBlock, let unsettled, let adopt):
                     out.now[id] = (hostBlock, nil)
+                    if let update = presenter.dialogs.ownerUpdate(for: id) { out.sampled[id] = update }
                     if let unsettled { out.fitUnsettled.append((id, unsettled)) }
                     if let adopt { out.fitAdopts.append((id, adopt)) }
                     continue
                 }
             }
             #endif
+            if samplesOwners, let update = presenter.dialogs.ownerUpdate(for: id) { out.sampled[id] = update }
             out.now[id] = (block, nil)
         }
-        for (route, view, block, shown, presented) in routes(fitContent: forTake) {
+        for (route, view, block, shown, presented) in routes() {
             let id = route.node.id
+            let hostBlock: HostBlock
+            #if os(iOS)
+            hostBlock = (presented ? presenter.modals.popoverBlock(for: id, size: block.size) : nil) ?? .size(block.size)
+            #else
+            hostBlock = .size(block.size)
+            #endif
             guard shown else {
-                out.heldUpdateIDs.insert(id)
                 if let held = told[id] {
                     out.now[id] = held
                     if samplesOwners, let prev = toldUpdates[id] { out.sampled[id] = prev }
@@ -156,23 +164,24 @@ extension OwnerBlocks {
                     // A retained controller may rejoin below the top after
                     // leaving the stack. Its loaded bounds still own its
                     // content; no placement is claimed while it is offscreen.
-                    out.now[id] = (.size(block.size), nil)
+                    out.now[id] = (hostBlock, nil)
                 }
                 continue
             }
             #if os(iOS)
-            if forTake, presented, samplesOwners,
+            if presented, samplesOwners,
                let fitted = presenter.modals.fittedPublication(for: id, view: view, block: block) {
                 switch fitted {
                 case .waitFirst, .holdLast:
-                    out.heldUpdateIDs.insert(id)
                     if let held = told[id] { out.now[id] = held }
                     if let prev = toldUpdates[id] { out.sampled[id] = prev }
                     continue
                 case .publish(let hostBlock, let unsettled, let adopt):
                     out.now[id] = (hostBlock, nil)
-                    if presenter.navigation.holdsOwnerSample(for: route), let prev = toldUpdates[id] {
-                        out.sampled[id] = prev
+                    if presenter.navigation.holdsOwnerSample(for: route) {
+                        if let prev = toldUpdates[id] { out.sampled[id] = prev }
+                    } else {
+                        sample(id, route, view)
                     }
                     if let unsettled { out.fitUnsettled.append((id, unsettled)) }
                     if let adopt { out.fitAdopts.append((id, adopt)) }
@@ -181,9 +190,11 @@ extension OwnerBlocks {
             }
             if !presented, let insets = sideBars(for: route, in: view) { out.sideBars[id] = insets }
             #endif
-            out.now[id] = (.size(block.size), presented ? nil : placement(of: route, block: block, in: view))
-            if samplesOwners, presenter.navigation.holdsOwnerSample(for: route), let prev = toldUpdates[id] {
-                out.sampled[id] = prev
+            out.now[id] = (hostBlock, presented ? nil : placement(of: route, block: block, in: view))
+            if samplesOwners, presenter.navigation.holdsOwnerSample(for: route) {
+                if let prev = toldUpdates[id] { out.sampled[id] = prev }
+            } else {
+                sample(id, route, view)
             }
         }
         // A cancelled swipe's source leaves its stack for a moment before UIKit puts it back: while its view still shows
@@ -212,6 +223,7 @@ extension OwnerBlocks {
             #if os(iOS)
             if let insets = sideBars(for: placeholder.controller, in: placeholder.view) { out.sideBars[id] = insets }
             #endif
+            sample(id, placeholder.controller, placeholder.view)
             if !toldPlaceholders.contains(id) || placeholder.restyled || placeholder.root.style["display"]?.string == "none" {
                 out.placeholderShows.append((id, true))
             }
@@ -221,8 +233,10 @@ extension OwnerBlocks {
         }
         #if os(iOS)
         if #available(iOS 27.1, *) {
+            let panes = samplesOwners ? presenter.arrangements.shownPanes : [:]
             for (id, pane) in presenter.arrangements.blocks {
                 out.now[id] = pane
+                if let holder = panes[id] { sample(id, holder, holder.view) }
                 guard pane.placement?.rect.isEmpty == false, !ExactEnv.authoredChrome,
                       let tabs = presenter.navigation.tabController, let view = presenter.views[id]?.superview else { continue }
                 let insets = tabs.barInsets(beside: view)
@@ -231,70 +245,6 @@ extension OwnerBlocks {
         }
         #endif
         return out
-    }
-
-    private func hasBlockChanges(_ collected: CollectedBlocks) -> Bool {
-        if !collected.placeholderShows.isEmpty { return true }
-        for (id, entry) in collected.now {
-            if told[id]?.block != entry.block || told[id]?.placement != entry.placement { return true }
-        }
-        if told.keys.contains(where: { collected.now[$0] == nil && presenter.views[$0] != nil }) { return true }
-        if !collected.barItems.subtracting(toldBarItems).isEmpty { return true }
-        if toldBarItems.subtracting(collected.barItems).contains(where: { presenter.views[$0] != nil }) { return true }
-        for id in Set(collected.sideBars.keys).union(toldSideBars.keys) {
-            if collected.sideBars[id] != toldSideBars[id], presenter.views[id] != nil { return true }
-        }
-        return false
-    }
-
-    /// Whether owner bookkeeping has no deferred, unsent, or block-level work that requires
-    /// `ExactView.fitSession` to run a full owner take when all viewport and session outputs are
-    /// unchanged. Derives block checks from the same `collectBlocks(forTake:)` walk `take()` uses.
-    var canSkipExactViewFit: Bool {
-        guard viewChanges == 0, !hasBeforeTake, !hasHeldPublish, pending.isEmpty,
-              awaiting.isEmpty, !revealOwed, !ownerWritesDirty, !hasTouchedNativeTerms,
-              !presenter.modals.inTransition, presenter.modals.routes.isEmpty,
-              !presenter.dialogs.inTransition, presenter.dialogs.containingBlocks.isEmpty,
-              !presenter.navigation.changing, !presenter.navigation.transitioning else { return false }
-        #if os(iOS)
-        if samplesOwners, presenter.modals.hasClearedFitUnsettled || presenter.dialogs.hasClearedFitUnsettled {
-            return false
-        }
-        if let session = presenter.session, session.nativeTargets.count > 0 { return false }
-        #endif
-        if samplesOwners && toldSession == nil { return false }
-        guard toldShown == visibilityClaims(), stacksInPlace().changes.isEmpty else { return false }
-        return !hasBlockChanges(collectBlocks(forTake: false))
-    }
-
-    /// Whether any live, non-held shown owner's last-told `holdsEditor` disagrees with live
-    /// keyboard ownership. Uses the same `forEachShownOwner` enumeration as `take(shown:)`.
-    package var hasStaleHoldsEditor: Bool {
-        guard samplesOwners else { return false }
-        if presenter.keyboardEditor == nil, !toldUpdates.values.contains(where: \.holdsEditor) {
-            return false
-        }
-        var stale = false
-        forEachShownOwner { owner in
-            guard !stale else { return }
-            if (toldUpdates[owner.id]?.holdsEditor ?? false) != presenter.ownsKeyboard(in: owner.view) {
-                stale = true
-            }
-        }
-        return stale
-    }
-
-    /// Refit shown routes that own a content viewport (updating visual-viewport keyboard insets
-    /// and implicit pinned rooms) and publish owner updates when editor ownership changed.
-    package func reconcileEditing() {
-        forEachShownOwner(includingHeld: true) { owner in
-            guard case .route(let route, let view, _) = owner, route.contentViewport != nil else { return }
-            let block = self.block(in: view)
-            if !block.isEmpty { route.fitContentViewport(in: block) }
-        }
-        if hasStaleHoldsEditor {
-            publish()
-        }
     }
 }
 #endif

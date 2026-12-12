@@ -17,8 +17,8 @@ mod icon_button;
 pub(super) mod segment;
 #[path = "text_button.rs"]
 mod text_button;
-use icon_button::material_icon;
-use text_button::{material_button, MaterialButton};
+pub(crate) use icon_button::material_icon;
+pub(crate) use text_button::{material_button, MaterialButton};
 
 pub(crate) fn look(name: &str) -> &'static str {
     exact_kernel::generated::button_style(name).map_or("ua", |s| s.look)
@@ -256,25 +256,25 @@ pub(crate) fn image_size(kernel: &exact_kernel::Kernel, image: &NodeRef<'_>) -> 
     Some(style.font_size * symbol_scale(&face, &rows))
 }
 
-pub(super) struct FaceLayout {
-    pub(super) title: Option<Rc<Paragraph>>,
-    pub(super) subtitle: Option<Rc<Paragraph>>,
-    pub(super) title_style: StyleProps,
-    pub(super) subtitle_style: Option<StyleProps>,
-    pub(super) symbol_style: StyleProps,
-    pub(super) padding: [f32; 4],
-    pub(super) text: (f32, f32),
-    pub(super) symbol: f32,
-    pub(super) symbol_box: (f32, f32),
-    pub(super) symbol_offset: (f32, f32),
-    pub(super) gap: f32,
-    pub(super) column: bool,
-    pub(super) leading: bool,
-    pub(super) width: f32,
-    pub(super) height: f32,
+pub(crate) struct FaceLayout {
+    pub(crate) title: Option<Rc<Paragraph>>,
+    pub(crate) subtitle: Option<Rc<Paragraph>>,
+    pub(crate) title_style: StyleProps,
+    pub(crate) subtitle_style: Option<StyleProps>,
+    pub(crate) symbol_style: StyleProps,
+    pub(crate) padding: [f32; 4],
+    pub(crate) text: (f32, f32),
+    pub(crate) symbol: f32,
+    pub(crate) symbol_box: (f32, f32),
+    pub(crate) symbol_offset: (f32, f32),
+    pub(crate) gap: f32,
+    pub(crate) column: bool,
+    pub(crate) leading: bool,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
 }
 
-pub(super) fn face_layout(
+pub(crate) fn face_layout(
     engine: &mut TextEngine,
     face: &exact_kernel::PressFace,
     rows: &ButtonFaceStyle,

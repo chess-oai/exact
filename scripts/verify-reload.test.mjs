@@ -6,6 +6,7 @@ import { createApp, applyPattern } from '../game/new.mjs';
 import { chromium } from './agent-launch.mjs';
 import { draftFields, refusalsOf, report, savedChanges, selectVerifyFiles } from './verify.mjs';
 import { linuxDevStaleChanges } from './agent-stdio.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 test('an invalid field is a draft even when another record holds its value', () => {
   const field = (testId, value, accessibilityInvalid) => ({ type: 'TextInput', props: { testId, value, accessibilityInvalid } });

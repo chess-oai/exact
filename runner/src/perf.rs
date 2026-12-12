@@ -93,6 +93,9 @@ pub struct Work {
     /// The `for` regions already said to build a long list whole (LLP 1144
     /// D4): each once a session.
     pub long_lists: std::collections::BTreeSet<u32>,
+    /// Calls into the data source that held the UI thread, by source and
+    /// milliseconds, until the module's journal lines are taken.
+    pub(crate) held: Vec<(String, f64)>,
 }
 
 /// Rows a `for` repeats outside a virtualized list from which a development
@@ -149,6 +152,9 @@ pub(crate) fn take(
 pub struct Failures {
     /// Refused answers.
     pub count: u64,
+    /// Of `count`, the test's: failures a hold kept from asks a driver fault
+    /// failed, which a release published (LLP 1103 D5a).
+    pub arranged: u64,
     /// The runner's clock at the first, ms.
     pub first: f64,
     /// The runner's clock at the latest, ms.
@@ -394,7 +400,8 @@ fn streams<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
 }
 
 /// `state.failures` (LLP 1142 D4): how often each resource has been refused,
-/// beside `failed`'s strings, which the test runner prints. Only while measuring.
+/// and how many of those were the test's (`arranged`, when any), beside
+/// `failed`'s strings, which the test runner prints. Only while measuring.
 pub(crate) fn failures<D: DataSource>(runner: &Runner<D>, s: &mut String) {
     let counts = runner.failure_counts();
     if counts.is_empty() {
@@ -406,13 +413,11 @@ pub(crate) fn failures<D: DataSource>(runner: &Runner<D>, s: &mut String) {
             s.push(',');
         }
         quote(name, s);
-        let _ = write!(
-            s,
-            ":{{\"count\":{},\"first\":{},\"last\":{}}}",
-            f.count,
-            num(f.first),
-            num(f.last)
-        );
+        let _ = write!(s, ":{{\"count\":{}", f.count);
+        if f.arranged > 0 {
+            let _ = write!(s, ",\"arranged\":{}", f.arranged);
+        }
+        let _ = write!(s, ",\"first\":{},\"last\":{}}}", num(f.first), num(f.last));
     }
     s.push('}');
 }

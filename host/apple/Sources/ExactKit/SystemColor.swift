@@ -336,7 +336,8 @@ extension NodeView {
     }
     var viewTint: PlatformColor? {
         #if os(iOS) || os(tvOS)
-        return tintColor
+        let share = accentTintShare
+        return share < 1 ? tintColor.withAlphaComponent(tintColor.cgColor.alpha * share) : tintColor
         #else
         return nearestAccent
         #endif
@@ -346,23 +347,72 @@ extension NodeView {
     /// apply again, as UIKit asks of a view that draws in its tint.
     package override func tintColorDidChange() {
         super.tintColorDidChange()
-        tintPadBar()
-        presenter?.controls.tintChanged(self)
+        if field != nil { tintPadBar() }
+        if let presenter, presenter.controlsLoaded, !presenter.controls.controls.isEmpty { presenter.controls.tintChanged(self) }
         // An `svg`'s paints are resolved into its scene's layers.
         if kind == "svg" { presenter?.svg?.reappear(id, dark: drawsDark, clock: presenter?.session?.clock, tint: viewTint) }
-        guard style.values.contains(where: \.namesTint) || inlineText.contains(where: \.namesTint) else { return }
+        // An inherited `AccentColor` may be a line's or a focus ring's colour, though this node
+        // names no tint; a ring with no colour of its own is the tint.
+        if hasDecorationLine { recolorFieldDecorations() }
+        if focusRing != nil { updateFocusRing() }
+        if symbolUsesTint { refreshSymbolLayer() }
+        guard usesTint else { return }
+        // Transient off-window reparenting (UIKit navigation push/pop) and
+        // re-attaching into a window with the same tint/adjustment mode need
+        // not wipe cached text specs or rerun `applyStyle`.
+        if window == nil, paintExtras?.lastTintColor != nil { return }
+        let currentTint = tintColor, currentMode = tintAdjustmentMode
+        if let prev = paintExtras?.lastTintColor, prev.isEqual(currentTint), paintExtras?.lastTintMode == currentMode { return }
         paragraphOwner.invalidateText(); paragraphOwner.setNeedsDisplay()
         applyStyle(style)
+        if window != nil {
+            paintMore.lastTintColor = currentTint
+            paintMore.lastTintMode = currentMode
+        }
         // The picture of a filtered box above it shows its colours
         presenter?.boxFilters?.changed(self)
         // The canvas, which shows the first root's background
         if superview === presenter?.root { presenter?.paintCanvas() }
     }
 
+    /// The share of the inherited UIKit tint carried by an enclosing `accent-color` that names a
+    /// fraction of the tint (`Highlight` -> `0.2`), or `1` at full strength. `applyAccentTint` leaves
+    /// `tintColor` nil for tint-referencing accents (UIKit does not follow a view's tint made from its
+    /// superview's), so tint-resolving properties beneath it scale by this share.
+    package var accentTintShare: Double {
+        if let presenter, presenter.highlightAccentCount == 0 { return 1 }
+        for node in authoredLine {
+            if node.authoredAccentTint != nil { return 1 }
+            guard let row = node.style["accent_color"] else { continue }
+            if let share = row.tintAlpha {
+                if share < 1 { return share }
+                continue
+            }
+            if row.string == "auto" { return 1 }
+        }
+        return 1
+    }
+
+    /// The share of the inherited UIKit tint row `key` draws when it names the tint, scaled by any
+    /// enclosing `accent-color` share (`Highlight`).
+    package func tintShare(for key: String) -> Double? {
+        style[key]?.tintAlpha.map { $0 * accentTintShare }
+    }
+
     /// The node's tint rows, applied where they changed from `old`: its accent (`applyAccentTint`) and
     /// its `-exact-tint-adjustment`, UIKit's `tintAdjustmentMode` (LLP 1077 D19), which UIKit carries down
     func applyTint(from old: NodeStyle) {
-        if old["accent_color"] != style["accent_color"] { applyAccentTint() }
+        if old["accent_color"] != style["accent_color"] {
+            let oldShare = old["accent_color"]?.tintAlpha.flatMap { $0 < 1 ? $0 : nil }
+            let newShare = style["accent_color"]?.tintAlpha.flatMap { $0 < 1 ? $0 : nil }
+            applyAccentTint()
+            if oldShare != newShare, let presenter {
+                for node in presenter.views.values where node === self || node.authoredLine.contains(where: { $0 === self }) {
+                    node.paintExtras?.lastTintColor = nil
+                    node.tintColorDidChange()
+                }
+            }
+        }
         if old["tint_adjustment"] != style["tint_adjustment"] { tintAdjustmentMode = .init(style["tint_adjustment"]) }
     }
 
@@ -383,6 +433,7 @@ extension NodeView {
             guard let self, let row = style["accent_color"], !row.namesTint else { return self?.window?.tintColor ?? .systemBlue }
             return row.channels(dark: traits.userInterfaceStyle == .dark, contrast: drawsHighContrast, elevated: drawsElevated).map { TextEngine.color($0) } ?? .systemBlue
         } : nil
+        paintExtras?.lastTintColor = nil
         tintColor = authoredAccentTint
     }
 
@@ -421,13 +472,7 @@ extension NodeView {
         accentAuthor.flatMap { $0.style["accent_color"]?.key == presenter?.accent.said ? nil : $0 }
     }
 
-    /// The tint this node draws in, as a value for what Exact resolves or bakes for UIKit to keep (a
-    /// view's own tint made from it, a face baked into an image, a native button's configuration):
-    /// its `tintColor`, but undimmed where UIKit dims it (the nearest authored `accent-color` at or
-    /// above it, else the theme's `AccentColor`, else the session's viewport's as UIKit last gave it
-    /// undimmed, else its window's, which UIKit never dims), and out of a window with only UIKit's
-    /// default, the roots' accent, which the window will take (`AppAccent`), else the app's.
-    package var carriedTint: UIColor {
+    private var baseCarriedTint: UIColor {
         if tintAdjustmentMode == .dimmed {
             return accentAuthor?.authoredAccentTint ?? ThemeRoles.color("AccentColor", in: self) ?? (presenter?.viewport as? Viewport)?.restingTint
                 ?? window?.tintColor ?? tintColor
@@ -436,14 +481,33 @@ extension NodeView {
         return presenter?.accent.tint ?? SystemColor.appTint ?? tintColor
     }
 
+    /// The tint this node draws in, as a value for what Exact resolves or bakes for UIKit to keep (a
+    /// view's own tint made from it, a face baked into an image, a native button's configuration):
+    /// its `tintColor`, but undimmed where UIKit dims it (the nearest authored `accent-color` at or
+    /// above it, else the theme's `AccentColor`, else the session's viewport's as UIKit last gave it
+    /// undimmed, else its window's, which UIKit never dims), and out of a window with only UIKit's
+    /// default, the roots' accent, which the window will take (`AppAccent`), else the app's, scaled by
+    /// any enclosing `accent-color` tint share (`Highlight`).
+    package var carriedTint: UIColor {
+        let base = baseCarriedTint
+        let share = accentTintShare
+        return share < 1 ? base.withAlphaComponent(base.cgColor.alpha * share) : base
+    }
+
+    private func carriedTint(for key: String, row: BatchValue) -> UIColor? {
+        guard row.namesTint else { return nil }
+        if key == "accent_color", let share = row.tintAlpha, share < 1 { return baseCarriedTint }
+        return carriedTint
+    }
+
     /// The colour of row `key` by `carriedTint`
     package func carriedChannels(_ key: String, dark: Bool) -> [Double]? {
-        style[key].flatMap { $0.channels(dark: dark, contrast: drawsHighContrast, elevated: drawsElevated, tint: $0.namesTint ? carriedTint : nil) }
+        style[key].flatMap { $0.channels(dark: dark, contrast: drawsHighContrast, elevated: drawsElevated, tint: carriedTint(for: key, row: $0)) }
     }
 
     /// The colour of row `key` by `carriedTint`, in its own space
     package func carriedColor(_ key: String) -> UIColor? {
-        style[key].flatMap { $0.cgColor(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated, tint: $0.namesTint ? carriedTint : nil) }.map { UIColor(cgColor: $0) }
+        style[key].flatMap { $0.cgColor(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated, tint: carriedTint(for: key, row: $0)) }.map { UIColor(cgColor: $0) }
     }
 
     /// The node's `accent-color` by `carriedTint`, for a native button's configuration, which draws
@@ -451,12 +515,13 @@ extension NodeView {
     package var carriedAccent: UIColor? { carriedChannels("accent_color", dark: drawsDark).map { TextEngine.color($0) } }
 
     /// The colour of row `key` for UIKit to draw, nil where it is unset: where it names the tint
-    /// (`AccentColor`, `Highlight`), the tint as UIKit draws it (`SystemColor.tint`), which follows
-    /// the tint of the view it is drawn in and dims with it; else the colour as written.
+    /// (`AccentColor`, `Highlight`), the tint as UIKit draws it (`SystemColor.tint`), scaled by any
+    /// enclosing `accent-color` tint share, which follows the tint of the view it is drawn in and dims
+    /// with it; else the colour as written.
     package func uiColor(_ key: String) -> UIColor? {
         guard let row = style[key] else { return nil }
         guard let share = row.tintAlpha else { return cgColor(key).map { UIColor(cgColor: $0) } }
-        return SystemColor.tint(share)
+        return SystemColor.tint(share * accentTintShare)
     }
 
     /// `uiColor` of the colour this node's author wrote for row `key`; nil where the author wrote none
@@ -467,7 +532,8 @@ extension NodeView {
     /// (`applyAccentTint`)
     package func accentUIColor() -> UIColor? {
         guard let row = style["accent_color"], row.tintAlpha != nil || channels("accent_color", dark: false) != nil else { return nil }
-        return SystemColor.tint(row.tintAlpha ?? 1)
+        let share = row.tintAlpha.map { $0 < 1 ? $0 : accentTintShare } ?? 1
+        return SystemColor.tint(share)
     }
 
     /// The node's `accent-color` for a view in its views that draws in its tint (a progress bar, a
@@ -475,15 +541,20 @@ extension NodeView {
     /// share of the tint (`Highlight`) as UIKit's tint at that share, since UIKit follows no view's
     /// own tint made from the one above it
     package var accentShare: UIColor? {
-        style["accent_color"]?.tintAlpha.flatMap { $0 < 1 ? SystemColor.tint($0) : nil }
+        let share = accentTintShare
+        return share < 1 ? SystemColor.tint(share) : nil
     }
 
     /// The colour of row `key` as a UIKit view's own tint, nil where it is unset or the tint itself,
     /// which the view inherits; else as written, the tint in it by `carriedTint`, since UIKit follows
     /// no view's own tint made from the one above it
     package func ownTintColor(_ key: String) -> UIColor? {
-        guard let row = style[key], row.tintAlpha != 1 else { return nil }
-        return row.cgColor(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated, tint: row.namesTint ? carriedTint : nil).map { UIColor(cgColor: $0) }
+        guard let row = style[key] else { return nil }
+        let effectiveShare = key == "accent_color"
+            ? row.tintAlpha.map { $0 < 1 ? $0 : accentTintShare }
+            : row.tintAlpha.map { $0 * accentTintShare }
+        if effectiveShare == 1 { return nil }
+        return row.cgColor(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated, tint: carriedTint(for: key, row: row)).map { UIColor(cgColor: $0) }
     }
 
     /// The colour of row `key` as a dynamic colour resolves it in `traits`, the tint they carry included

@@ -98,6 +98,9 @@ pub fn reserved(plan: &Plan, body: &mut String, viewport_ahead: bool) -> Result<
                 if source == "exactViewport" {
                     viewport::validate_resource(plan, r)
                         .map_err(|e| format!("resource {resource}: {e:?}"))?;
+                } else if source == "exactPage" {
+                    page::validate_resource(plan, r)
+                        .map_err(|e| format!("resource {resource}: {e:?}"))?;
                 }
                 let baked = plan.bytes(r.initial);
                 if source == "exactDelivery" && !baked.is_empty() {
@@ -545,10 +548,13 @@ component App
         .unwrap()
         .contains("viewport as $viewport"));
 
-    // Gated (`when active` starting false) wrong-typed viewport fields are refused before emit.
+    // Gated (`when active` starting false) wrong-typed viewport fields and
+    // narrow viewport/page enums are refused before emit.
     for wrong in [
         "shape Viewport\n  fullscreen: string\ncomponent App\n  state active = false\n  resource viewport = exactViewport() when active as shape Viewport\n  view\n    text \"wait\"\n",
         "shape Viewport\n  width: string\ncomponent App\n  state active = false\n  resource viewport = exactViewport() when active as shape Viewport\n  view\n    text \"wait\"\n",
+        "shape Viewport\n  pointer: enum<\"fine\">\ncomponent App\n  resource viewport = exactViewport() as shape Viewport\n  view\n    text viewport.pointer\n",
+        "shape Page\n  visibilityState: enum<\"visible\">\ncomponent App\n  resource page = exactPage() as shape Page\n  view\n    text page.visibilityState\n",
     ] {
         let plan = contract::compile(wrong).unwrap();
         let err = reserved(&plan, &mut String::new(), false).unwrap_err();

@@ -688,7 +688,7 @@ impl Surfaces {
         let compat: Value = if updates.is_empty() {
             Value::Null
         } else {
-            serde_json::from_str(compat).unwrap_or(Value::Null)
+            crate::compat_json(compat).unwrap_or(Value::Null)
         };
         for artifact in updates.iter().map(|u| artifact_of(&compat, &u.name)) {
             if !self.attempted.insert(artifact.clone()) {
@@ -1112,11 +1112,19 @@ impl<D: DataSource> Presenter<D> {
     }
     /// Wheel targets the painted canvas itself, not its focused/captured input
     /// owner or a child HUD element. A refused ABI delivery is still consumed.
-    pub(crate) fn surface_wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, at: f64) -> bool {
-        let Some(view) = self
-            .hit(x, y)
-            .filter(|view| self.surfaces.wants_input(*view))
-        else {
+    pub(crate) fn surface_wheel(
+        &mut self,
+        hit: Option<u32>,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        at: f64,
+    ) -> bool {
+        if self.surfaces.canvases.is_empty() {
+            return false;
+        }
+        let Some(view) = hit.filter(|view| self.surfaces.wants_input(*view)) else {
             return false;
         };
         let Some((ox, oy, _, _)) = self.rect_of(view) else {
@@ -1238,6 +1246,9 @@ impl<D: DataSource> Presenter<D> {
         if bit == 8 && self.surfaces.aux & bit == 0 && self.select_mouse_back(down, at) {
             return !down;
         }
+        if bit != 8 && self.surfaces.aux & bit == 0 && self.painted_menu_aux(bit, down, x, y) {
+            return false;
+        }
         let before = self.surfaces.aux;
         self.surfaces.aux = if down { before | bit } else { before & !bit };
         let after = self.surfaces.aux;
@@ -1280,6 +1291,7 @@ impl<D: DataSource> Presenter<D> {
     pub(crate) fn cancel_aux(&mut self, except: Option<u32>, at: f64) {
         let captured = self.surfaces.aux_canvas.take();
         self.surfaces.aux = 0;
+        self.clear_painted_menu_aux();
         if let Some(view) = captured.filter(|v| Some(*v) != except) {
             let (x, y) = self.surfaces.pointer.map_or((0., 0.), |(_, x, y)| (x, y));
             self.send_canvas_pointer(view, "cancel", 0, x, y, at);

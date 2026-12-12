@@ -130,6 +130,24 @@ impl PaintMotion {
         self.apply(kernel, sync, engine, Snap::Still(false), true);
     }
 
+    /// Re-resolve chosen nodes' paint under their current appearance without
+    /// motion, updating pending baselines and snapping owned targets in place
+    /// (e.g. when a bar claims or releases a readout, LLP 1141.004 D3).
+    pub fn snap_nodes(
+        &mut self,
+        kernel: &Kernel,
+        keys: impl IntoIterator<Item = NodeKey>,
+        engine: &mut Engine,
+    ) -> Vec<(u64, Property)> {
+        let (views, session) = (&self.views, self.dark.unwrap_or(false));
+        let sync = kernel.paint_adopt(
+            keys,
+            |key| appearance(kernel, views, key, session),
+            &mut self.owners,
+        );
+        self.apply(kernel, sync, engine, Snap::All(true), true)
+    }
+
     fn apply(
         &mut self,
         kernel: &Kernel,

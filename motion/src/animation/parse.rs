@@ -516,6 +516,7 @@ pub fn value_css(property: Property, v: Value) -> String {
         Property::Opacity | Property::StrokeDashoffset | Property::FontWeight => {
             format!("{}", Shortest(v.x))
         }
+        Property::Visibility => crate::property::visibility_css(v).to_string(),
         Property::FontStretch => format!("{}%", Shortest(v.x)),
         Property::FontVariationSettings => {
             let tag: String = v.axis_tag().to_be_bytes().map(char::from).iter().collect();
@@ -831,7 +832,7 @@ fn length(value: &str) -> Option<f64> {
     exact_num::parse_f64(n.trim()).ok()
 }
 
-/// Parse one list-valued keyframe declaration (`clip-path`).
+/// Parse one list-valued keyframe declaration (`clip-path`, `transform`).
 fn keyframe_list(property: Property, value: &str) -> Result<ListValue, ParseError> {
     let bad = || {
         ParseError::BadValue(format!(
@@ -842,6 +843,9 @@ fn keyframe_list(property: Property, value: &str) -> Result<ListValue, ParseErro
     match property {
         Property::ClipPath => crate::clip::ClipValue::parse(value)
             .map(ListValue::Clip)
+            .ok_or_else(bad),
+        Property::Transform => crate::transform::TransformValue::parse(value)
+            .map(ListValue::Transform)
             .ok_or_else(bad),
         _ => Err(bad()),
     }
@@ -972,6 +976,15 @@ fn keyframe_value(property: Property, value: &str) -> Result<Value, ParseError> 
                     .ok_or_else(bad)?,
             };
             Value::scalar(n)
+        }
+        Property::Visibility => {
+            let v = match word::keyword(value, &["visible", "hidden", "collapse"]) {
+                Some("visible") => crate::property::VISIBILITY_VISIBLE,
+                Some("hidden") => crate::property::VISIBILITY_HIDDEN,
+                Some(_) => crate::property::VISIBILITY_COLLAPSE,
+                None => return Err(bad()),
+            };
+            Value::scalar(v)
         }
         _ => return Err(bad()),
     })

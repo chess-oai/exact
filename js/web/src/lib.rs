@@ -11,6 +11,8 @@ use exact_runner::{
 };
 use sha2::{Digest, Sha256};
 
+mod writes;
+
 fn unavailable(message: impl Into<String>) -> DataError {
     DataError::Unavailable(message.into())
 }
@@ -383,30 +385,7 @@ impl Module {
                 }
             }
         }
-        // Match Hermes's store effects even when the answer subsequently
-        // throws or fails shape checking. Transaction rollback is the runner's.
-        if let Some(writes) = response["writes"].as_array() {
-            for write in writes {
-                let name = write[0]
-                    .as_str()
-                    .ok_or_else(|| unavailable("invalid store write"))?;
-                if let Some(value) = write[1].as_str() {
-                    if write[2].as_bool() == Some(true) {
-                        store.set_durable(name, value)?;
-                    } else {
-                        store.set(name, value)?;
-                    }
-                } else if write[1].is_null() {
-                    if write[2].as_bool() == Some(true) {
-                        store.forget_durable(name)?;
-                    } else {
-                        store.forget(name)?;
-                    }
-                } else {
-                    return Err(unavailable("invalid store value"));
-                }
-            }
-        }
+        writes::apply(store, &response)?;
         if let Some(error) = response["error"].as_str() {
             return Err(unavailable(error));
         }
@@ -1178,6 +1157,7 @@ mod tests {
                 args: &[Value::str("ab")],
                 fetch: None,
                 continuation: Some(1),
+                call: None,
             }],
         );
         assert_eq!(module.waiting.len(), 2);

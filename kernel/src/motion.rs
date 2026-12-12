@@ -25,8 +25,10 @@ mod layout;
 mod looks;
 pub use looks::LookMotion;
 mod paint;
+mod press;
 pub use layout::{layout_presented, LayoutMotion};
 pub use paint::{still, PaintMotion};
+pub use press::{press_timing, presses, writes_press_transition, PressTiming, PRESS_PROPERTIES};
 
 use crate::generated::{
     BoxSizing, Display, InterpolateSize, NodeType, PropId, StyleId, StyleProps,
@@ -145,6 +147,14 @@ pub struct MotionSync {
     /// `None` for an SVG element, `url()`, or a box that is not rendered,
     /// which forgets what moved it.
     pub clips: Vec<(u64, Option<exact_motion::ClipValue>, bool)>,
+    /// Each synced node's `transform` (LLP 1055.000 D5), `none` included, and
+    /// whether the node is new to the engine (created, renewed or booted):
+    /// `None` while the node is not rendered, which cancels an active
+    /// transition (CSS Transitions 2 §3).
+    pub transforms: Vec<(u64, Option<exact_motion::TransformValue>, bool)>,
+    /// Known laid-out box sizes (width, height) in points for nodes whose
+    /// `translate` may run a percentage spring, so rest is tested in points.
+    pub box_sizes: Vec<(u64, (f64, f64))>,
 }
 
 impl MotionSync {
@@ -181,6 +191,9 @@ impl MotionSync {
         engine: &mut Engine,
         first_frame: bool,
     ) -> Result<(), EngineError> {
+        for &(node, size) in &self.box_sizes {
+            engine.set_box_size(node, Some(size));
+        }
         for change in &self.changes {
             debug_assert_eq!(change.property, Property::Translate);
             let mut change = *change;
@@ -220,6 +233,10 @@ impl MotionSync {
             .chain((self.clips.iter()).filter_map(|(node, clip, _)| {
                 clip.as_ref().filter(|c| !c.is_none()).map(|_| *node)
             }))
+            .chain(
+                (self.transforms.iter())
+                    .filter_map(|(node, t, _)| t.as_ref().filter(|t| !t.is_none()).map(|_| *node)),
+            )
             .collect();
         moving.sort_unstable();
         moving
@@ -260,6 +277,9 @@ impl MotionSync {
                 .then_some(*node)
             })
             .collect();
+        for &(node, size) in &self.box_sizes {
+            engine.set_box_size(node, Some(size));
+        }
         for (node, transitions) in &self.transitions {
             engine.set_transitions(*node, transitions.clone())?;
         }
@@ -322,6 +342,9 @@ impl MotionSync {
         for (node, clip, new) in &self.clips {
             engine.observe_clip(*node, clip.clone(), *new);
         }
+        for (node, transform, new) in &self.transforms {
+            engine.observe_transform(*node, transform.clone(), *new);
+        }
         Ok(())
     }
 }
@@ -334,6 +357,27 @@ pub type TimelineRows = (
     Option<bool>,
     Option<(exact_motion::NamedTimeline, [f64; 2])>,
 );
+
+/// Encode CSS `visibility` as its `exact-motion` scalar value.
+pub fn visibility_value(visibility: crate::Visibility) -> Value {
+    let x = match visibility {
+        crate::Visibility::Visible => exact_motion::property::VISIBILITY_VISIBLE,
+        crate::Visibility::Hidden => exact_motion::property::VISIBILITY_HIDDEN,
+        crate::Visibility::Collapse => exact_motion::property::VISIBILITY_COLLAPSE,
+    };
+    Value::scalar(x)
+}
+
+/// Decode an `exact-motion` scalar value back into CSS `visibility`.
+pub fn visibility_from_value(v: Value) -> crate::Visibility {
+    if v.x == exact_motion::property::VISIBILITY_HIDDEN {
+        crate::Visibility::Hidden
+    } else if v.x == exact_motion::property::VISIBILITY_COLLAPSE {
+        crate::Visibility::Collapse
+    } else {
+        crate::Visibility::Visible
+    }
+}
 
 /// The animatable rows of one style, as engine values. CSS's own property
 /// vocabulary: `translate` (two lengths, then two percentages of the box),
@@ -590,8 +634,9 @@ impl Kernel {
     /// moving is the row moving. A native button's is its centre with no size:
     /// the platform draws its chrome at its laid-out size, so only its place
     /// moves (LLP 1069.011 D6). `None` too while it or an ancestor is
-    /// `display: none`: it has no box, and one shown again is first seen, as
-    /// CSS starts no transition from `display: none`.
+    /// `display: none`, or while its last layout left it hidden or never laid
+    /// out: it has no box, and one shown again is first seen, as CSS starts no
+    /// transition from `display: none` (LLP 1063 D6).
     pub fn layout_box(&self, key: NodeKey) -> Option<Value> {
         let node = self.node_by_key(key)?;
         node.style
@@ -599,6 +644,10 @@ impl Kernel {
             .layout_transition
             .matching(Property::Layout)?;
         let arena = self.arena();
+        let flags = arena.flags(key.index);
+        if flags.has(crate::id::NodeFlags::HIDDEN) || flags.has(crate::id::NodeFlags::CREATED) {
+            return None;
+        }
         let mut slot = Some(key.index);
         while let Some(s) = slot {
             if arena.style(s).display == Display::None {
@@ -920,15 +969,15 @@ impl Kernel {
         let mut stack = Vec::new();
         for key in &receipt.display_changed {
             if let Some(node) = self.node_by_key(*key) {
-                stack.extend(node.children());
+                stack.extend(node.children().into_iter().map(|id| (id, false)));
             }
         }
         for key in &receipt.reparented {
             if let Some(node) = self.node_by_key(*key) {
-                stack.push(node.id);
+                stack.push((node.id, true));
             }
         }
-        while let Some(id) = stack.pop() {
+        while let Some((id, reparented)) = stack.pop() {
             let Some(d) = self.node(id) else {
                 continue;
             };
@@ -948,8 +997,20 @@ impl Kernel {
                     sync.clips
                         .push((motion_node(d.key), self.clip_value(&d), false));
                 }
+                if reparented {
+                    sync.changes.push(Change {
+                        node: motion_node(d.key),
+                        property: Property::Visibility,
+                        value: visibility_value(
+                            d.computed_row(StyleId::Visibility, |s| s.visibility),
+                        ),
+                        velocity: None,
+                    });
+                }
+                sync.transforms
+                    .push((motion_node(d.key), self.transform_value(&d), false));
             }
-            stack.extend(d.children());
+            stack.extend(d.children().into_iter().map(|c| (c, reparented)));
         }
         // A list row that showed: the animations below it that waited start
         // (LLP 1055 D13), as a resumed `animation-play-state` starts them.
@@ -1062,6 +1123,17 @@ impl Kernel {
         }
         let clip = node.style.rare.clip_path.motion()?;
         self.rendered(node.key.index).then_some(clip)
+    }
+
+    /// A node's `transform` as a transition or `@keyframes` move it
+    /// (LLP 1055.000 D5): its function list (`none` included) while rendered,
+    /// `None` while hidden or detached (CSS Transitions 2 §3).
+    fn transform_value(
+        &self,
+        node: &crate::kernel::NodeRef<'_>,
+    ) -> Option<exact_motion::TransformValue> {
+        self.rendered(node.key.index)
+            .then(|| node.style.transform.to_motion())
     }
 
     /// Whether `slot` renders: no `display: none` on it or an ancestor, and a
@@ -1181,6 +1253,13 @@ impl Kernel {
                 continue;
             };
             let id = motion_node(key);
+            let flags = self.arena().flags(key.index);
+            if !flags.has(crate::id::NodeFlags::HIDDEN) && !flags.has(crate::id::NodeFlags::CREATED)
+            {
+                let l = self.arena().frame(key.index);
+                sync.box_sizes
+                    .push((id, (f64::from(l.width), f64::from(l.height))));
+            }
             let value = Value::four(
                 node.style.translate.x as f64,
                 node.style.translate.y as f64,
@@ -1212,7 +1291,23 @@ impl Kernel {
             };
             let key = &key;
             let id = motion_node(*key);
-            sync.transitions.push((id, transitions(node.style)));
+            let trans = transitions(node.style);
+            if !new {
+                let flags = self.arena().flags(key.index);
+                let wants_size = !flags.has(crate::id::NodeFlags::HIDDEN)
+                    && !flags.has(crate::id::NodeFlags::CREATED)
+                    && (node.style.translate_percent.x != 0.0
+                        || node.style.translate_percent.y != 0.0
+                        || trans.matching(Property::Translate).is_some_and(|t| {
+                            matches!(t.timing, exact_motion::TimingFunction::Spring(_))
+                        }));
+                if wants_size {
+                    let l = self.arena().frame(key.index);
+                    sync.box_sizes
+                        .push((id, (f64::from(l.width), f64::from(l.height))));
+                }
+            }
+            sync.transitions.push((id, trans));
             for (property, value) in targets(node.style) {
                 let velocity = (property == Property::Translate
                     && node.style.mask.has(StyleId::TranslateVelocity))
@@ -1229,6 +1324,12 @@ impl Kernel {
                     velocity,
                 });
             }
+            sync.changes.push(Change {
+                node: id,
+                property: Property::Visibility,
+                value: visibility_value(node.computed_row(StyleId::Visibility, |s| s.visibility)),
+                velocity: None,
+            });
             // @ref LLP 1055.000 D15 — an unset row still covers `d` with
             // `all 0s`, so clearing it must retain an existing path's curve.
             if node.node_type == NodeType::SvgPath {
@@ -1246,6 +1347,7 @@ impl Kernel {
             let filter = filter_value(&node.style.filter);
             sync.filters.push((id, filter, new));
             sync.clips.push((id, self.clip_value(&node), new));
+            sync.transforms.push((id, self.transform_value(&node), new));
             if node.node_type.is_svg_shape() {
                 let targets = self.svg_targets(*key);
                 // A geometry row that is not a length now (a percentage)

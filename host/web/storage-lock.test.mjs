@@ -164,3 +164,59 @@ test('a queued page retry cannot cross another tab’s protected secret update',
     expect(await stale.locator('script[type="module"][src$="/storage-environment.js"]').count()).toBe(1);
   } finally { await browser.close(); server.stop(true); }
 }, 60_000);
+
+test('readImage retries readClosed when an older worker released its path lock before locks.query()', async () => {
+  const sqlite = resolve(import.meta.dirname, '../../node_modules/@sqlite.org/sqlite-wasm/dist');
+  const workerSource = readFileSync(resolve(import.meta.dirname, 'storage-worker.js'), 'utf8');
+  const injected = workerSource.replace(
+    'async function openPool(sqlite, id) {',
+    'let failNextPool = true;\nasync function openPool(sqlite, id) { if (failNextPool && id === globalThis.__racePool) { failNextPool = false; throw new DOMException("older worker released", "NoModificationAllowedError"); }',
+  );
+  const server = Bun.serve({hostname: '127.0.0.1', port: 0, fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === '/sqlite3.mjs') return new Response(readFileSync(resolve(sqlite, 'index.mjs')), {headers: {'content-type': 'text/javascript'}});
+    if (path === '/sqlite3.wasm') return new Response(readFileSync(resolve(sqlite, 'sqlite3.wasm')), {headers: {'content-type': 'application/wasm'}});
+    if (path === '/storage-worker-race.js') return new Response(injected.replace(
+      'if (op === \'image\') return readImage(sqlite, appId, ...args);',
+      'if (op === \'image\') { globalThis.__racePool = args[1]; return readImage(sqlite, appId, ...args); }',
+    ), {headers: {'content-type': 'text/javascript'}});
+    if (path.endsWith('.js')) return new Response(readFileSync(resolve(import.meta.dirname, path.slice(1))), {headers: {'content-type': 'text/javascript'}});
+    return new Response('<!doctype html>');
+  }});
+  const browser = await suiteBrowser();
+  try {
+    const page = await browser.newPage();
+    await page.goto(`http://127.0.0.1:${server.port}`);
+    const result = await page.evaluate(async () => {
+      const { createFileStore } = await import('/storage-fs.js');
+      const appId = 'image-race-test', dbPath = 'app:/data/r.db';
+      const askWorker = url => {
+        const worker = new Worker(url, {type: 'module'}), replies = new Map();
+        worker.onmessage = ({data}) => replies.get(`${data.client}:${data.id}`)?.(data);
+        return {
+          worker,
+          ask: (client, id, op, args) => new Promise(resolve => {
+            replies.set(`${client}:${id}`, resolve);
+            worker.postMessage({client, id, op, args, appId});
+          }),
+        };
+      };
+      const w1 = askWorker('/storage-worker.js');
+      const opened = await w1.ask(1, 1, 'open', [dbPath]);
+      const created = await w1.ask(1, 2, 'execute', [opened.value, 'CREATE TABLE t(x)', []]);
+      const inserted = await w1.ask(1, 3, 'execute', [opened.value, 'INSERT INTO t VALUES (7)', []]);
+      await w1.ask(1, 4, 'close', [opened.value]);
+      w1.worker.terminate();
+      const { entry } = await createFileStore(appId).databaseEntry(dbPath, true);
+      const w2 = askWorker('/storage-worker-race.js');
+      const reply = await w2.ask(1, 1, 'image', [dbPath, entry.pool]);
+      w2.worker.terminate();
+      const bytes = reply.value instanceof ArrayBuffer ? new Uint8Array(reply.value) : null;
+      const header = bytes && bytes.length >= 15 ? new TextDecoder().decode(bytes.subarray(0, 15)) : null;
+      return { created: created.error ?? null, inserted: inserted.error ?? null, error: reply.error ?? null, size: bytes?.length ?? null, header, locks: await navigator.locks.query() };
+    });
+    expect([result.created, result.inserted, result.error]).toEqual([null, null, null]);
+    expect(result.header).toBe('SQLite format 3');
+    expect(result.locks).toEqual({held: [], pending: []});
+  } finally { await browser.close(); server.stop(true); }
+}, 60_000);

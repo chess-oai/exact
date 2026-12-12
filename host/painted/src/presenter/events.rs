@@ -16,6 +16,7 @@ impl<D: DataSource> Presenter<D> {
     /// A carrier's memory-pressure notification releases idle painter targets.
     pub fn memory_warning(&mut self) {
         self.brush.trim(self.host.runner().page().hidden);
+        self.images.trim_app_files(true);
     }
 
     /// A desktop window's activation preserves the focused allocation for
@@ -26,7 +27,9 @@ impl<D: DataSource> Presenter<D> {
         }
         if !active {
             self.dirty |= self.host.cancel_presses();
-            self.brush.trim(self.host.runner().page().hidden);
+            let hidden = self.host.runner().page().hidden;
+            self.brush.trim(hidden);
+            self.images.trim_app_files(hidden);
             self.window_focus = self
                 .focus
                 .and_then(|id| self.host.kernel().node(id).map(|n| n.key));
@@ -108,14 +111,23 @@ impl<D: DataSource> Presenter<D> {
             return false;
         };
         // A control can be hidden or disabled after the reader bound its callback.
-        if matches!(
+        let interactive = matches!(
             kind,
-            EventKind::Press | EventKind::Change | EventKind::Input | EventKind::Focus
-        ) && (!self.host.retained_action_eligible(key)
-            || !crate::paint::paints(self.host.kernel(), id, None))
+            EventKind::Press
+                | EventKind::Change
+                | EventKind::Input
+                | EventKind::Focus
+                | EventKind::Submit
+                | EventKind::Key
+        );
+        let eligible = self.host.retained_action_eligible(key) && self.host.paints(id);
+        if (interactive || (kind == EventKind::Hover && payload == "true")) && !eligible
+            || (kind == EventKind::Hover && payload == "true" && self.top_inert(id))
         {
             return false;
         }
+        let dismissed =
+            interactive && !self.top_inert(id) && self.dismiss_popovers_for(Some(id), now_ms);
         if matches!(kind, EventKind::Focus | EventKind::Blur) {
             let next = match kind {
                 EventKind::Focus if self.focus_refusal(id).is_none() => Some(id),
@@ -130,7 +142,7 @@ impl<D: DataSource> Presenter<D> {
                     }
                     None
                 }
-                _ => return false,
+                _ => return dismissed,
             };
             if let Some(error) = self.set_focus(next, now_ms) {
                 eprintln!("exact: native module: {error}");
@@ -139,13 +151,21 @@ impl<D: DataSource> Presenter<D> {
             return true;
         }
         if !self.host.runner().handlers_of(id).contains(&kind) {
-            return false;
+            return dismissed;
         }
         let event = match kind {
             EventKind::Press => Event::Press,
             EventKind::Change => Event::Change(payload.into()),
             EventKind::Input => Event::Input(payload.into()),
-            EventKind::Load => Event::Load,
+            EventKind::Hover => Event::Hover(payload == "true"),
+            EventKind::Key => {
+                let Some(key) = exact_runner::KeyboardEvent::parse(&payload) else {
+                    return dismissed;
+                };
+                Event::Key(key)
+            }
+            EventKind::Submit => Event::Submit,
+            EventKind::Load => Event::Load(None),
             EventKind::Message => Event::Message(payload),
             _ => return false,
         };
@@ -179,7 +199,7 @@ impl<D: DataSource> Presenter<D> {
         {
             return false;
         }
-        let dispatched = self.host.dispatch_now(id, Event::Load);
+        let dispatched = self.host.dispatch_now(id, Event::Load(None));
         let committed = self.after_commit();
         if let Some(error) = dispatched.or(committed) {
             self.host.log(error);
@@ -377,9 +397,7 @@ impl<D: DataSource> Presenter<D> {
     /// select; not a link, box, or progress — and kept on a TV remote until an
     /// arrow leaves it).
     pub(crate) fn focus_fixup(&self, id: ViewId) -> bool {
-        self.host
-            .kernel()
-            .focus_lost(id, self.remote(), &self.alert_roots())
+        self.host.focus_lost(id, self.remote(), &self.alert_roots())
     }
 
     /// Between one press's events (a checkbox's click, input and change), a
@@ -457,8 +475,16 @@ impl<D: DataSource> Presenter<D> {
             .and_then(exact_plan::Value::as_str)
             .is_none_or(|name| holder.is_some_and(|n| n.props.str(PropId::Id) == Some(name)));
         if applies {
+            let waiting = self.host.navigation.arriving.is_some()
+                || self.route_focus.pending.is_some()
+                || self.host.has_flights();
             self.host.flights.focus = None;
             self.host.flights.focus_prevent_scroll = false;
+            self.route_focus.pending = None;
+            self.route_focus.arrived = None;
+            if waiting {
+                self.route_focus.blurred = true;
+            }
             self.blur();
         }
     }
@@ -477,13 +503,9 @@ impl<D: DataSource> Presenter<D> {
         }
         let kernel = self.host.kernel();
         let shown = self.alert_roots();
-        let (hidden, inert) = self.host.route_visibility_to(id, &shown);
+        let (hidden, inert, arriving) = self.host.route_visibility_parts(id, &shown);
         if hidden || inert {
             return Some("not rendered");
-        }
-        // A flight's content takes no input until it lands, pointer or key.
-        if self.host.flying(id) {
-            return Some(crate::host::flights::IN_FLIGHT);
         }
         let region = self.host.content_region();
         let content = region.map(|r| r.binding().content);
@@ -495,8 +517,16 @@ impl<D: DataSource> Presenter<D> {
         let skipped_pending = region
             .filter(|r| matches!(self.brush.published_region(r), Ok(Some(_))))
             .map(|r| r.binding().pending);
-        if !crate::paint::paints(kernel, id, None) {
+        if !self.host.paints(id) {
             return Some("not rendered");
+        }
+        if kernel
+            .node(id)
+            .is_some_and(|n| n.node_type.is_svg_element())
+        {
+            if let Some(reason) = self.svg_focus_refusal(id) {
+                return Some(reason);
+            }
         }
         // Paint starts at an open alert's root, independently of its page
         // ancestors. Every inherited eligibility check ends there too.
@@ -517,7 +547,7 @@ impl<D: DataSource> Presenter<D> {
                 return Some("content region is not live");
             }
             if shown.contains(&node.id) {
-                return None;
+                break;
             }
             if node.props.str(PropId::SemanticTag) == Some("dialog")
                 || node.props.str(PropId::Popover).is_some()
@@ -525,6 +555,13 @@ impl<D: DataSource> Presenter<D> {
                 return Some("not rendered");
             }
             at = node.parent.and_then(|parent| kernel.node(parent));
+        }
+        // An arriving route's or flight's content takes no focus until it lands.
+        if arriving {
+            return Some(crate::navigation::ARRIVING);
+        }
+        if self.host.flying(id) {
+            return Some(crate::host::flights::IN_FLIGHT);
         }
         None
     }
@@ -578,10 +615,13 @@ impl<D: DataSource> Presenter<D> {
             Some(id) if !self.focusable(id) => "not focusable",
             Some(id) => {
                 if let Some(reason) = self.focus_refusal(id) {
-                    // A flying node is focused when it lands (`focus_landed`).
-                    if reason == crate::host::flights::IN_FLIGHT {
+                    // A flying or arriving node is focused when it lands (`focus_landed`).
+                    if reason == crate::host::flights::IN_FLIGHT
+                        || reason == crate::navigation::ARRIVING
+                    {
                         self.host.flights.focus = self.host.kernel().node(id).map(|n| n.key);
                         self.host.flights.focus_prevent_scroll = prevent_scroll;
+                        self.route_focus.blurred = false;
                         return None;
                     }
                     self.host.log(format!("focus \"{name}\" refused: {reason}"));
@@ -708,13 +748,30 @@ impl<D: DataSource> Presenter<D> {
             let refused = format!("focus refused: {}", crate::host::flights::IN_FLIGHT);
             return (false, Some(refused));
         }
-        // A focus put on a node supersedes a `focus()` waiting for its node
-        // to land, as the later of two `focus()` calls wins on the web.
+        // An explicit focus move or blur supersedes a `focus()` or route arrival
+        // waiting to land; a blur during an arrival or flight suppresses landing
+        // autofocus until that transition settles.
         if next.is_some() {
             self.host.flights.focus = None;
             self.host.flights.focus_prevent_scroll = false;
+            self.route_focus.pending = None;
+            self.route_focus.blurred = false;
+        } else if service == FocusService::After {
+            let waiting = self.host.navigation.arriving.is_some()
+                || self.route_focus.pending.is_some()
+                || self.host.has_flights();
+            self.host.flights.focus = None;
+            self.host.flights.focus_prevent_scroll = false;
+            self.route_focus.pending = None;
+            self.route_focus.arrived = None;
+            if waiting {
+                self.route_focus.blurred = true;
+            }
         }
         let previous = self.focus;
+        if previous != next {
+            self.route_focus.arrived = None;
+        }
         if previous == next {
             if next.is_none() {
                 self.focus_state.moves = self.focus_state.moves.wrapping_add(1);
@@ -806,6 +863,8 @@ impl<D: DataSource> Presenter<D> {
                     live
                 };
                 if eligible {
+                    let related = if stage == 1 { next } else { previous };
+                    let event = p.host.runner().focus_heard(id, event, related);
                     error = error.or(p.host.dispatch_at(id, event, now_ms));
                     if stage == 0 && previous.is_some_and(|id| p.host.kernel().node(id).is_none()) {
                         detached = Some(
@@ -1025,9 +1084,21 @@ impl<D: DataSource> Presenter<D> {
     pub(crate) fn hover_at(&mut self, at: Option<(f32, f32)>, now_ms: f64) -> Option<String> {
         self.advance_overdue(now_ms);
         self.hover_point = at;
-        let mut under = Vec::new();
+        self.lowered_svg_hover_at = at.map(|_| self.svg_hit_time_s());
         let hit = at.and_then(|(x, y)| self.hit(x, y));
         self.refresh_scrollbar_hover();
+        self.hover_node_within(hit, None, now_ms)
+    }
+
+    /// Update hovered nodes, `:hover` looks, and `hover` handlers for `hit`
+    /// (stopping after `stop` when hovering inside a separate surface or bar).
+    pub(super) fn hover_node_within(
+        &mut self,
+        hit: Option<ViewId>,
+        stop: Option<ViewId>,
+        now_ms: f64,
+    ) -> Option<String> {
+        let mut under = Vec::new();
         // Its `:hover` looks follow the same point, a resting one's too (LLP 1121 D8).
         self.refresh_looks(Some(hit));
         let mut node = hit;
@@ -1039,6 +1110,9 @@ impl<D: DataSource> Presenter<D> {
                 .contains(&EventKind::Hover)
             {
                 under.push(id);
+            }
+            if stop == Some(id) {
+                break;
             }
             node = self.host.kernel().node(id).and_then(|n| n.parent);
         }
@@ -1106,7 +1180,7 @@ impl<D: DataSource> Presenter<D> {
     /// before routing, which makes no contact (`stage_down`); and a touch
     /// the shell says is down on its view, whoever it gave the touch to (a
     /// scroll, a field, a hosted view; [`Presenter::set_touching`]).
-    fn held_down(&self) -> bool {
+    pub(crate) fn held_down(&self) -> bool {
         self.contact.is_some()
             || self.pointer_held.is_some()
             || self.pointer_buttons != 0
@@ -1168,9 +1242,14 @@ impl<D: DataSource> Presenter<D> {
     /// The agent's hover (`tap … hover`, LLP 1012): the pointer to the node's
     /// projected center, as a mouse moved there — never a press.
     pub fn hover(&mut self, id: ViewId) -> Result<String, String> {
-        let (x, y) = self.pointer_target(id, None)?;
-        self.set_pointer_kind(PointerKind::Mouse);
+        self.hover_target(id, None)
+    }
+
+    /// The agent's hover at an optional point in the target's local coordinates.
+    pub fn hover_target(&mut self, id: ViewId, at: Option<(f32, f32)>) -> Result<String, String> {
+        let (x, y) = self.pointer_target(id, at)?;
         self.set_pointer(Some((x, y)));
+        self.set_pointer_kind(PointerKind::Mouse);
         if let Some(error) = self.hover_at(Some((x, y)), self.host.now()) {
             return Err(error);
         }
@@ -1319,14 +1398,16 @@ impl<D: DataSource> Presenter<D> {
         let b = self
             .box_of(id)
             .ok_or_else(|| format!("no view {id} on screen"))?;
+        let svg_overflow = self
+            .host
+            .kernel()
+            .node(id)
+            .is_some_and(|n| super::svg_hit::svg_overflows(&n));
         let (x, y) = match at {
             Some((x, y))
                 if x.is_finite()
                     && y.is_finite()
-                    && x >= 0.
-                    && y >= 0.
-                    && x < b.rect.2
-                    && y < b.rect.3 =>
+                    && (svg_overflow || (x >= 0. && y >= 0. && x < b.rect.2 && y < b.rect.3)) =>
             {
                 (b.rect.0 + x, b.rect.1 + y)
             }
@@ -1358,9 +1439,6 @@ impl<D: DataSource> Presenter<D> {
 
 /// Whether `id` is hidden by CSS `visibility` (inherited) or by
 /// `display: none` on itself or an ancestor, stopping at an open alert's root.
-pub(crate) fn css_hidden(kernel: &exact_kernel::Kernel, id: ViewId, shown: &[ViewId]) -> bool {
-    kernel.css_hidden(id, shown)
-}
 
 #[cfg(test)]
 #[path = "focus_disabled_tests.rs"]

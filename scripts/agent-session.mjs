@@ -6,8 +6,8 @@ import {
   identifyResources,
   identifyInspectedNode,
   identifyLayoutNodes,
-  withRegions,
   nextCommitTasks,
+  answerTimerNote,
   settleBound,
   worldView,
   worldTells,
@@ -43,6 +43,16 @@ import { androidBinary } from './agent-android.mjs';
 import { VIEWPORT, openWeb } from './agent-web.mjs';
 import { openIOS, simulatorOrientation } from './agent-ios.mjs';
 import { sessionInput } from './agent-input.mjs';
+
+// @ref LLP 1123 D10 — the layout regions, `env(-exact-<region>-inset-<edge>)`: the Apple hosts report UIKit's and
+// AppKit's; a host that reports none resolves each to its safe area, which is what its facts then say too.
+const REGIONS = ['safe-area-corners', 'layout-margins', 'layout-margins-corners', 'readable-content', 'readable-content-corners'];
+function withRegions(env) {
+  if (!env || typeof env !== 'object') return env;
+  for (const region of REGIONS) for (const edge of ['top', 'right', 'bottom', 'left']) env[`-exact-${region}-inset-${edge}`] ??= env[`safe-area-inset-${edge}`] ?? 0;
+  return env;
+}
+
 const CLOCK_STEP_MS = 1000,
   CLOCK_BUDGET_MS = 3000,
   CLOCK_SPAN_MS = 600_000,
@@ -103,6 +113,9 @@ export async function open({
   documents,
   url,
   webDist,
+  webPool,
+  planCache,
+  noCache,
   reuse,
   device = false,
   phone: pick,
@@ -256,6 +269,9 @@ export async function open({
                     url,
                     app,
                     webDist,
+                    webPool,
+                    planCache,
+                    noCache,
                     onProcess,
                     reuse,
                     storage,
@@ -594,6 +610,7 @@ export async function open({
       if (node)
         return {
           id: node.id,
+          ...(node.type ? { type: node.type } : {}),
           ...(withHandlers ? { handlers: node.handlers } : {}),
           ...(canvas && node.world ? { world: true } : {}),
         };
@@ -601,7 +618,7 @@ export async function open({
       const owner = colon < 0 ? null : await s.find(text.slice(0, colon), false, false, nodes);
       return owner
         ? { id: owner.id, entity: text.slice(colon + 1) }
-        : (({ id, world }) => ({ id, ...(canvas && world ? { world: true } : {}) }))(
+        : (({ id, type, world }) => ({ id, ...(type ? { type } : {}), ...(canvas && world ? { world: true } : {}) }))(
             await s.find(target, true, true, nodes),
           );
     },
@@ -677,8 +694,7 @@ export async function open({
       // clock it already has otherwise); a seek counts from where it stands. Settle needs no count.
       if (spec !== 'settle' && spec !== 'data' && ['ios', 'host-ios', 'macos', 'host'].includes(carrier.host))
         s.now = (await s.op({ op: 'clock', take: true })).clock;
-      // `data`: the app's data lands (activation, every request in flight, each `then`), the clock unmoved and no timer
-      // fired.
+      // `data` lands requests and runs answer timers due at the current clock.
       if (spec === 'data') {
         const r = await s.op({ op: 'clock', data: true });
         if (Number.isFinite(r.clock)) s.now = Math.max(s.now, r.clock);
@@ -686,10 +702,17 @@ export async function open({
           r.diagnostic =
             r.reason === 'data'
               ? "clock data gave up on the data module's activation at its bound (20 s); logs say why"
-              : 'clock data gave up on requests still in flight at its bound (20 s); state shows them under pending';
-        const soon = r.settled === false ? [] : await nextCommitTasks(s, r.clock);
-        if (soon.length)
-          r.diagnostic = `${soon.map(([name]) => `\`${name}\``).join(', ')} ${soon.length > 1 ? 'are' : 'is'} due a commit later (${soon[0][1]} ms: an \`after(1, …)\`), which a frozen clock reaches only when it moves: \`clock settle\` or \`clock +1\` runs ${soon.length > 1 ? 'them' : 'it'}`;
+              : r.reason === 'answer-timers'
+                ? 'clock data hit its bound while running answer timers due at the current clock (16 rounds or 20 s)'
+                : 'clock data gave up on requests still in flight at its bound (20 s); state shows them under pending';
+        const state = r.settled === false ? await s.state().catch(() => null) : await s.state();
+        const soon = nextCommitTasks(state, r.clock);
+        if (soon.length) {
+          const note = `${soon.map(([name]) => `\`${name}\``).join(', ')} ${soon.length > 1 ? 'are' : 'is'} due a commit later (${soon[0][1]} ms: an \`after(1, …)\`), which a frozen clock reaches only when it moves: \`clock settle\` or \`clock +1\` runs ${soon.length > 1 ? 'them' : 'it'}`;
+          r.diagnostic = r.diagnostic ? `${r.diagnostic}. ${note}` : note;
+        }
+        const timer = answerTimerNote(state, r.clock);
+        if (timer) r.diagnostic = r.diagnostic ? `${r.diagnostic}. ${timer}` : timer;
         return r;
       }
       const req = { op: 'clock' };
@@ -768,14 +791,16 @@ export async function open({
                   ? `clock settle stops at held device requests (${(r.tickets ?? []).map(t => '@' + t).join(' ')}); state shows them under pending; answer with tap @N <choice> or type @N <value>`
                   : r.reason === 'requests'
                     ? 'clock settle gave up on requests still in flight at its bound (20 s native); state shows them under pending, and logs a `request N` with no `fulfil N`'
-                    : r.reason === 'busy'
+                    : r.reason === 'answer-timers'
+                      ? 'clock settle hit its bound while running answer timers due at the current clock (16 rounds or 20 s)'
+                      : r.reason === 'busy'
                       ? `clock settle is held by aria-busy elements (${r.busy.join(', ')}), named by test ID or view ID. ` +
                         '`aria-busy` marks an element as still loading. An indeterminate `progress` (no `value`) implies `aria-busy`. ' +
                         'A closed `dialog` keeps its content mounted, so busy elements inside it count. ' +
                         'Use `layout <id>` to find the element and its source line in a development build.'
                       : `clock settle did not reach quiescence: ${JSON.stringify(r.world ?? r)}; state world:* busy shows moving values and busy reasons; state shows held input; logs shows reload/refusals`;
-      // An `after(1, …)` the settle's last commit armed.
-      const soon = req.settle && r.settled !== false ? await nextCommitTasks(s, r.clock) : [];
+      // An `after(1, …)` the settle's last commit armed, including beside a held device ticket.
+      const soon = req.settle && (r.settled !== false || r.reason === 'device') ? nextCommitTasks(await s.state(), r.clock) : [];
       if (soon.length && round < 16) {
         await this.clock(String(soon[soon.length - 1][1]));
         return this.clock('settle', round + 1);
@@ -835,7 +860,8 @@ export async function open({
     /** The device facts by their web names (LLP 1061 D5; LLP 1069.000 D6), grouped on the wire as LLP 1069.007 D2
      * groups them. `media`: `{"prefers-reduced-motion": "reduce"}`, `"prefers-reduced-transparency"` likewise,
      * `"prefers-contrast": "more"|"less"|"custom"|"no-preference"`, `"prefers-color-scheme": "dark"|"light"` (the
-     * system's; an app's `setScheme` still wins). `page`: `"visibility-state": "visible"|"hidden"` and `frozen`;
+     * system's; an app's `setScheme` still wins), `"pointer": "coarse"|"fine"|"none"`, `"hover": "hover"|"none"`,
+     * `"any-pointer": "none"|"coarse"|"fine"|"coarse fine"`, `"any-hover": "hover"|"none"`. `page`: `"visibility-state": "visible"|"hidden"` and `frozen`;
      * each substitutes a fact and its defined transitions, not process suspension (LLP 1012 §1). Also `online`,
      * `can-share`, `can-share-files`, `can-share-pictures`, `can-open-files` and `has-focus` `"true"|"false"`,
      * `"root-font-size"` in px (what `rem` follows), `"bold-text"` `"true"|"false"` (Apple's Bold Text, refused by
@@ -846,18 +872,11 @@ export async function open({
     async prefer(facts) {
       if (s.held) throw new Error(`a drag's finger is down (${s.held}): only reads and the clock until it lifts`);
       const { media, page, fold, mode, midi, extension } = preferGroups(facts);
-      // The midi and extension groups are the runner's (LLP 1125 §4, LLP 1124 D7), each asked on its own; alone, its
-      // reply is the answer.
-      const replies = {};
-      for (const [k, g] of [
-        ['midi', { midi }],
-        ['extension', extension],
-      ])
-        if (Object.values(g).some(v => Object.keys(v).length)) replies[k] = await s.op({ op: 'prefer', ...g });
-      if (Object.keys(replies).length && ![media, page, fold, mode].some(g => Object.keys(g).length))
-        return replies.extension ?? replies.midi;
+      // The midi and extension groups are the runner's (LLP 1125 §4, LLP 1124 D7), each asked on its own.
+      if (Object.keys(midi).length) return s.op({ op: 'prefer', midi });
+      if (extension.extension || extension.permission) return s.op({ op: 'prefer', ...extension });
       if (Object.hasOwn(page, 'safe-area') && host !== 'web') throw new Error(`prefer safe-area: the ${host} host uses the device's insets; choose web with Chromium to set them`);
-      if (carrier.prefer) return s.tagged(await carrier.prefer(media, page, fold, mode));
+      if (carrier.prefer) return s.tagged(await carrier.prefer(media, page, fold, mode, r => s.tagged(r)));
       return s.op(preferOp(media, page, fold, mode));
     },
     /** Pixels as PNG (second argument true includes the native window), or a canvas carry with `(path, target,

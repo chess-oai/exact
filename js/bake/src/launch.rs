@@ -98,6 +98,44 @@ pub(crate) fn grants(grants: &str, settings: &serde_json::Value) -> Result<(), S
     }
 }
 
+/// Whether `app.json`'s `commands.server` is a checkout fixture server that reads `PORT`
+/// (matching `typescript.mjs` `fixtureBackendSelection`). Watching `PORT` only then keeps
+/// an unrelated launch setting named `PORT` out of `inputs.json` and the reuse key.
+pub(crate) fn watches_port(app: &std::path::Path) -> bool {
+    let Ok(bytes) = std::fs::read(app.join("app.json")) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let Some(argv) = manifest["commands"]["server"]
+        .as_array()
+        .and_then(|items| items.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>())
+    else {
+        return false;
+    };
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    if *first != "bun" && !first.ends_with("/bun") {
+        return false;
+    }
+    let Some(entry) = argv
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, a)| (!a.starts_with('-')).then_some(i))
+    else {
+        return false;
+    };
+    let parts: Vec<_> = argv[entry].split(['/', '\\']).collect();
+    let is_fixture = parts
+        .iter()
+        .take(parts.len().saturating_sub(1))
+        .any(|part| *part == "fixture" || *part == "fixtures");
+    is_fixture && !argv[entry + 1..].contains(&"--port")
+}
+
 #[cfg(test)]
 #[test]
 fn the_module_grants_carry_exactly_the_names_app_json_marks() {

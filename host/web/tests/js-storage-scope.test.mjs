@@ -20,7 +20,7 @@ import { spawnOwned, stopAll } from '../../../scripts/test-children.mjs';
 import { webBuild } from '../../../scripts/verify.mjs';
 import { build as devBuild } from '../../web-js/dev.mjs';
 import { frameLoops } from '../../web-js/dev-gallery.mjs';
-import { developmentStatePrefix, releaseStatePrefix } from '../../web-js/glue.mjs';
+import { developmentSecretPrefix, developmentStatePrefix, releaseAuthReturnKey, releaseSecretPrefix, releaseStatePrefix } from '../../web-js/glue.mjs';
 import { runtimeSource, standIns } from './stand-ins.mjs';
 import { fileURLToPath } from 'node:url';
 
@@ -30,6 +30,14 @@ const REAL = ['rt.js', 'clock.js', 'resources.js', 'tree.js', 'events.js', 'piec
 const root = mkdtempSync(resolve(tmpdir(), 'exact-js-storage-'));
 afterEach(() => stopAll());
 afterAll(() => rmSync(root, { recursive: true, force: true }));
+/** Resolve `rel` strictly inside `dir`, rejecting leading `/`, `..`, backslashes, and NUL bytes. */
+function confinedFile(dir, rel, fallback = '') {
+  let decoded;
+  try { decoded = decodeURIComponent(rel); } catch { return null; }
+  if (decoded.startsWith('/') || decoded.includes('\0') || decoded.includes('\\')) return null;
+  const target = resolve(dir, decoded || fallback);
+  return within(dir, target) && target !== dir ? Bun.file(target) : null;
+}
 /** The development runtime for the app with resolved `appId`, or the unbound source when it is null. */
 function runtime(name, appId) {
   const dir = resolve(root, name), ship = code => appId ? developmentStore(code, appId) : code;
@@ -102,15 +110,15 @@ test('persisted state and the durable store are the app\'s own on a shared origi
   expect(unbound.persist.stored('goal', 2000, 'n')).toBe(1500);
 });
 
-test('every JS-target state key uses one naming function', () => {
+test('every JS-target state and secret key uses one naming function', () => {
   const webJs = resolve(web, '../web-js');
   const files = readdirSync(webJs)
     .filter(f => /\.(?:m?js)$/.test(f) && !f.includes('.test.') && f !== 'glue.mjs')
     .sort();
   const violations = [];
-  const stateArg = node => node?.type === 'Literal' && node.value === 'state'
-    || node?.type === 'TemplateLiteral' && node.expressions.length === 0 && node.quasis[0]?.value?.cooked === 'state';
-  let rtStateCalls = 0;
+  const namedArg = (node, kind) => node?.type === 'Literal' && node.value === kind
+    || node?.type === 'TemplateLiteral' && node.expressions.length === 0 && node.quasis[0]?.value?.cooked === kind;
+  let rtStateCalls = 0, rtSecretCalls = 0;
   for (const file of files) {
     const code = readFileSync(resolve(webJs, file), 'utf8');
     const { program, errors } = parseSync(file, code);
@@ -127,28 +135,38 @@ test('every JS-target state key uses one naming function', () => {
       },
       Literal(node) {
         if (typeof node.value !== 'string') return;
-        if (/exact\.state\.|exact\.app\//.test(node.value)) violations.push(`${file}: literal ${JSON.stringify(node.value)}`);
-        if (file === 'build.mjs' && /\bKept\(\s*['"`]state['"`]\s*\)/.test(node.value)) violations.push(`${file}: generated Kept('state')`);
+        if (/exact\.(?:state|secret)\.|exact\.app\//.test(node.value)) violations.push(`${file}: literal ${JSON.stringify(node.value)}`);
+        if (file === 'build.mjs' && /\bKept\(\s*['"`](?:state|secret)['"`]\s*\)/.test(node.value)) violations.push(`${file}: generated Kept`);
       },
       TemplateElement(node) {
         const text = node.value?.raw ?? '';
-        if (/exact\.state\.|exact\.app\//.test(text)) violations.push(`${file}: template ${JSON.stringify(text)}`);
-        if (file === 'build.mjs' && /\bKept\(\s*['"`]state['"`]\s*\)/.test(text)) violations.push(`${file}: generated Kept('state')`);
+        if (/exact\.(?:state|secret)\.|exact\.app\//.test(text)) violations.push(`${file}: template ${JSON.stringify(text)}`);
+        if (file === 'build.mjs' && /\bKept\(\s*['"`](?:state|secret)['"`]\s*\)/.test(text)) violations.push(`${file}: generated Kept`);
       },
       CallExpression(node) {
         const name = node.callee?.type === 'Identifier' ? node.callee.name : null;
-        if (!name || !keptNames.has(name) || !stateArg(node.arguments?.[0])) return;
-        if (file === 'rt.js') rtStateCalls++;
-        else violations.push(`${file}: ${name}('state')`);
+        if (!name || !keptNames.has(name)) return;
+        for (const kind of ['state', 'secret']) {
+          if (!namedArg(node.arguments?.[0], kind)) continue;
+          if (file === 'rt.js') kind === 'state' ? rtStateCalls++ : rtSecretCalls++;
+          else violations.push(`${file}: ${name}('${kind}')`);
+        }
       },
     }).visit(program);
   }
   expect(violations).toEqual([]);
   expect(rtStateCalls).toBe(1);
+  expect(rtSecretCalls).toBe(1);
   expect(releaseStatePrefix('com.exact.alpha')).toBe('exact.app/com.exact.alpha/state.');
   expect(developmentStatePrefix('abc')).toBe('exact.state.@abc/');
+  expect(releaseSecretPrefix('com.exact.alpha')).toBe('exact.app/com.exact.alpha/secret.');
+  expect(developmentSecretPrefix('abc')).toBe('exact.secret.@abc/');
+  expect(releaseAuthReturnKey('com.exact.alpha')).toBe('exact.app/com.exact.alpha/auth.return');
   expect(() => releaseStatePrefix('')).toThrow();
   expect(() => developmentStatePrefix('')).toThrow();
+  expect(() => releaseSecretPrefix('')).toThrow();
+  expect(() => developmentSecretPrefix('')).toThrow();
+  expect(() => releaseAuthReturnKey('')).toThrow();
 });
 
 test('adding the first rust.data crate during a running JS dev loop rebuilds and reloads', async () => {
@@ -467,8 +485,11 @@ test('development JS builds relocate by app id, isolate ids/variants/release/man
     writeFileSync(resolve(dir, 'app.ts'), `${exportedId ? `export const appId = ${JSON.stringify(exportedId)};\n` : ''}export const grants = "fs.read app:/data\\nfs.write app:/data";\nexport const answer = async (_n: string, args: unknown[], _s: unknown, s: any): Promise<string> => { if (args[0] === "save") { await s.fs.writeFile("app:/data/n.txt", new TextEncoder().encode("saved")); return "saved"; } try { return new TextDecoder().decode(await s.fs.readFile("app:/data/n.txt")); } catch { return "empty"; } };\n`);
     writeFileSync(resolve(dir, 'app.contract'), `component App\n  state tone = "default" persist\n  state mode = "read"\n  resource note = loadNote(mode) as shape string\n  action pick(next: string, scheme: string, lang: string)\n    tone = next\n    setScheme(scheme)\n    setLocale(lang)\n  action save()\n    mode = "save"\n  view\n    column\n      text tone testId="tone"\n      text t("hi") testId="hi"\n      ${id ? 'text t("pad")' : ''}\n      text note testId="note"\n      button "Light" testId="light" press=pick("light", "light", "")\n      button "Dark" testId="dark" press=pick("dark", "dark", "de")\n      button "Save" testId="save" press=save()\n`);
   };
+  const sites = new Set(['one', 'two', 'other', 'variant', 'variant2', 'release', 'alpha', 'alpha-web', 'alpha-web-renamed']);
   const site = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch({ url }) {
-    const m = /^\/([^/]+)\/(.*)$/.exec(new URL(url).pathname), file = m && Bun.file(resolve(distOf(m[1]), m[2] || 'index.html'));
+    const m = /^\/([^/]+)\/(.*)$/.exec(new URL(url).pathname);
+    if (!m || !sites.has(m[1])) return new Response(null, { status: 404 });
+    const file = confinedFile(distOf(m[1]), m[2], 'index.html');
     if (!file || !await file.exists()) return new Response(null, { status: 404 });
     return !m[2] || m[2] === 'index.html' ? new Response((await file.text()).replace('<base href="/">', `<base href="/${m[1]}/">`), { headers: { 'Content-Type': 'text/html' } }) : new Response(file);
   } });
@@ -503,6 +524,9 @@ test('development JS builds relocate by app id, isolate ids/variants/release/man
     const planBuilt = run(['host/web-js/build.mjs', 'starter', '--resolved-app-id', 'com.exact.alpha-web', '--plan', resolve(distOf('alpha-web'), 'app.plan'), '--out', planOut, '--render', 'none'], { ...process.env, EXACT_APP_DIR: alphaWeb });
     expect(planBuilt.exitCode, planBuilt.stdout.toString() + planBuilt.stderr.toString()).toBe(0);
     expect([readFileSync(resolve(planOut, '.gen/main.js'), 'utf8').includes('data.appId = "com.exact.alpha-web";'), readFileSync(resolve(planOut, '.gen/rt.js'), 'utf8').includes(`const DEVELOPMENT_STORE = "${developmentStoreName('com.exact.alpha-web')}";`)]).toEqual([true, true]);
+    for (const badPath of ['/one//etc/passwd', '/one/%2fetc/passwd', '/one/..%2ftwo/index.html', '/flag-alpha/index.html', '/unknown/index.html']) {
+      expect((await fetch(new URL(badPath, site.url))).status, badPath).toBe(404);
+    }
     for (const engine of await drivable(['chromium'])) {
       const context = await (await suiteBrowser(engine)).newContext({ locale: 'en-US' });
       try {
@@ -563,4 +587,153 @@ test('dev builds and preview frames keep symlink selector ids and recover after 
       expect(schemeIn(html)).toBe(wantScheme);
     } finally { await loops.stop(); }
   } finally { rmSync(fixture, { recursive: true, force: true }); }
+}, 300000);
+
+test('release JS apps scope kept secrets, interaction wake, and auth callback return identities by app ID', async () => {
+  const fixture = mkdtempSync(resolve(root, 'release-secrets-'));
+  const apps = [
+    ['alpha', 'com.exact.alpha', 'alpha-tok'],
+    ['alpha-web', 'com.exact.alpha-web', 'beta-tok'],
+  ];
+  const site = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    async fetch({ url }) {
+      const path = new URL(url).pathname;
+      if (path === '/') return new Response('<!doctype html>', { headers: { 'Content-Type': 'text/html' } });
+      for (const [name] of apps) {
+        if (path === `/${name}` || path === `/${name}/`) {
+          const html = await Bun.file(resolve(fixture, name, `dist/${name}/index.html`)).text();
+          return new Response(html.replace('<base href="/">', `<base href="/${name}/dist/">`), {
+            headers: { 'Content-Type': 'text/html' },
+          });
+        }
+        if (path.startsWith(`/${name}/dist/`)) {
+          const file = confinedFile(resolve(fixture, name, 'dist'), path.slice(`/${name}/dist/`.length));
+          return file && await file.exists() ? new Response(file) : new Response(null, { status: 404 });
+        }
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  try {
+    for (const [name, id, tok] of apps) {
+      const dir = resolve(fixture, name), dist = resolve(dir, 'dist');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name, app: { id, name } }));
+      writeFileSync(resolve(dir, 'app.ts'), `export const grants = "secret.keep token\\nauth.session https://idp.example\\nauth.callback https://app.example/.exact/auth/callback";
+export const answer = (src: string, args: unknown[], store: any): string => {
+  if (src === "session") return store.get("token") ?? "signed-out";
+  if (src === "save") { store.set("token", String(args[0])); return store.get("token") ?? ""; }
+  if (src === "clear") { store.forget("token"); return "cleared"; }
+  return "";
+};
+`);
+      writeFileSync(resolve(dir, 'app.contract'), `routes nav
+  root "/" render=build activate=interaction
+  home "/${name}" render=build activate=interaction
+
+component App
+  resource who = session() as shape string
+  mutation saved as shape string
+  action signIn
+    send saved = save("${tok}")
+  action signOut
+    send saved = clear()
+  view
+    column
+      text who testId="who"
+      button "Sign in" testId="signin" press=signIn
+      button "Sign out" testId="signout" press=signOut
+`);
+      const build = Bun.spawn([process.execPath, 'host/web/build.mjs', dir, '--render', 'js', '--out', dist], {
+        cwd: checkout, stdout: 'pipe', stderr: 'pipe',
+      });
+      const [code, out, err] = await Promise.all([
+        build.exited, new Response(build.stdout).text(), new Response(build.stderr).text(),
+      ]);
+      expect(code, out + err).toBe(0);
+      const html = readFileSync(resolve(dist, `${name}/index.html`), 'utf8');
+      expect(html).toContain(`data-secret="${releaseSecretPrefix(id)}"`);
+      expect(html).toContain('data-activate="interaction"');
+      const cb = readFileSync(resolve(dist, '.exact/auth/callback.js'), 'utf8');
+      expect(cb).toContain(JSON.stringify(releaseAuthReturnKey(id)));
+      const jsFiles = readdirSync(dist).filter(f => f.endsWith('.js')).map(f => readFileSync(resolve(dist, f), 'utf8')).join('\n');
+      expect(jsFiles).toContain(releaseAuthReturnKey(id));
+    }
+    for (const engine of await drivable(['chromium'])) {
+      const context = await (await suiteBrowser(engine)).newContext();
+      try {
+        const page = await context.newPage();
+        await page.goto(site.url.href);
+        await page.evaluate(() => {
+          localStorage.setItem('exact.secret.token', 'legacy-secret');
+          sessionStorage.setItem('exact.auth.return', 'legacy-return');
+        });
+        // Neither release app wakes on legacy unscoped `exact.secret.token`.
+        for (const [name] of apps) {
+          await page.goto(new URL(name, site.url).href);
+          await page.waitForTimeout(250);
+          expect(await page.evaluate(() => !!globalThis.exact?.ready), `${engine}/${name}`).toBe(false);
+          expect(await page.getByTestId('who').textContent()).toBe('signed-out');
+        }
+        // Signing in on each app writes only its own scoped secret and leaves the legacy key untouched.
+        for (const [name, , tok] of apps) {
+          await page.goto(new URL(name, site.url).href);
+          await page.getByTestId('signin').click();
+          await page.waitForFunction(want => document.querySelector('[data-testid="who"]')?.textContent === want, tok);
+        }
+        expect(await page.evaluate(([a, b]) => [
+          localStorage.getItem(a + 'token'),
+          localStorage.getItem(b + 'token'),
+          localStorage.getItem('exact.secret.token'),
+        ], [releaseSecretPrefix('com.exact.alpha'), releaseSecretPrefix('com.exact.alpha-web')])).toEqual(['alpha-tok', 'beta-tok', 'legacy-secret']);
+        // Reloading each interaction-activated page wakes automatically on its own scoped secret.
+        for (const [name, , tok] of apps) {
+          await page.goto(new URL(name, site.url).href);
+          await page.waitForFunction(want => document.querySelector('[data-testid="who"]')?.textContent === want, tok);
+        }
+        // Clearing alpha's secret keeps alpha-web's and legacy secrets intact, and alpha no longer wakes automatically.
+        await page.goto(new URL('alpha', site.url).href);
+        await page.waitForFunction(() => document.querySelector('[data-testid="who"]')?.textContent === 'alpha-tok');
+        await page.getByTestId('signout').click();
+        await page.waitForFunction(() => document.querySelector('[data-testid="who"]')?.textContent === 'signed-out');
+        await page.goto(new URL('alpha', site.url).href);
+        await page.waitForTimeout(250);
+        expect(await page.evaluate(() => !!globalThis.exact?.ready)).toBe(false);
+        await page.goto(new URL('alpha-web', site.url).href);
+        await page.waitForFunction(() => document.querySelector('[data-testid="who"]')?.textContent === 'beta-tok');
+        expect(await page.evaluate(() => localStorage.getItem('exact.secret.token'))).toBe('legacy-secret');
+
+        // Each app's auth callback script reads and removes only its own app-scoped return identity.
+        const cbAlpha = readFileSync(resolve(fixture, 'alpha/dist/.exact/auth/callback.js'), 'utf8');
+        const cbBeta = readFileSync(resolve(fixture, 'alpha-web/dist/.exact/auth/callback.js'), 'utf8');
+        await page.goto(site.url.href);
+        const cbResult = await page.evaluate(([kA, kB, codeA, codeB]) => {
+          sessionStorage.setItem('exact.auth.return', 'legacy-return');
+          sessionStorage.setItem(kA, 'id-alpha');
+          sessionStorage.setItem(kB, 'id-beta');
+          const seen = [];
+          const ch = new BroadcastChannel('exact-auth');
+          ch.onmessage = e => seen.push(e.data.identity);
+          const origClose = window.close;
+          window.close = () => {};
+          try {
+            new Function(codeA)();
+            const afterA = [sessionStorage.getItem('exact.auth.return'), sessionStorage.getItem(kA), sessionStorage.getItem(kB)];
+            new Function(codeB)();
+            const afterB = [sessionStorage.getItem('exact.auth.return'), sessionStorage.getItem(kA), sessionStorage.getItem(kB)];
+            return new Promise(r => setTimeout(() => { ch.close(); r({ seen, afterA, afterB }); }, 50));
+          } finally { window.close = origClose; }
+        }, [releaseAuthReturnKey('com.exact.alpha'), releaseAuthReturnKey('com.exact.alpha-web'), cbAlpha, cbBeta]);
+        expect(cbResult.seen).toEqual(['id-alpha', 'id-beta']);
+        expect(cbResult.afterA).toEqual(['legacy-return', null, 'id-beta']);
+        expect(cbResult.afterB).toEqual(['legacy-return', null, null]);
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    site.stop(true);
+    rmSync(fixture, { recursive: true, force: true });
+  }
 }, 300000);

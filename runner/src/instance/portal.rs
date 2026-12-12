@@ -72,9 +72,12 @@ struct Entry {
     /// an svg's `foreignObject`, not a list, a table's or a prose list's
     /// part or a route's projected header.
     holds: bool,
-    /// It is a list; it is a route.
+    /// It is a list; it is a route; it is or lies inside a `<button>` (HTML
+    /// allows only phrasing content inside a button, so no descendant may
+    /// receive moved content, D3).
     list: bool,
     keyed: bool,
+    in_button: bool,
 }
 
 struct Walk<'a> {
@@ -144,15 +147,18 @@ impl Walk<'_> {
                 role.as_deref(),
                 Some("dialog" | "alertdialog" | "tab" | "tabpanel" | "tablist")
             );
-        let bears = (plan.node(n.node).bindings.iter()).any(|b| {
-            let b = plan.binding(b);
-            b.kind == BindingKind::Prop && b.id == PropId::Portal as u16
-        });
+        let link_dest = bound(n, plan, sites, PropId::Href).is_some_and(|v| v.as_str().is_some())
+            || bound(n, plan, sites, PropId::PanelHref).is_some_and(|v| v.as_str().is_some());
+        let button = (own == NodeType::Pressable as u8 && !link_dest)
+            || (own == NodeType::Control as u8 && said(PropId::Type).as_deref() == Some("button"));
+        let in_button = up.is_some_and(|p| p.in_button) || button;
+        let bears = bears(plan, n.node);
         let receives = own == view_type
             && exact_kernel::props::plain_box(tag.as_deref())
             && role.is_none()
             && !keyed
             && !popover
+            && !in_button
             && (parent.is_none() || plain_parent);
         let cells = own == NodeType::List as u8
             || (tag.as_deref() == Some("section") && up.is_some_and(|p| p.list));
@@ -173,6 +179,7 @@ impl Walk<'_> {
                 && !tag.as_deref().is_some_and(holds_parts),
             list: own == NodeType::List as u8,
             keyed,
+            in_button,
         });
         let root = Some(root.unwrap_or(i));
         let Some(list) = n.list() else {
@@ -188,6 +195,14 @@ impl Walk<'_> {
         list.visit_rows(&mut |_, _, row| self.children(&row.roots, Some(i), root, 2));
         self.children(&n.children[split..], Some(i), root, 1);
     }
+}
+
+/// Whether plan node `node` says `portal`, literal or bound.
+pub(super) fn bears(plan: &Plan, node: NodesId) -> bool {
+    (plan.node(node).bindings.iter()).any(|b| {
+        let b = plan.binding(b);
+        b.kind == BindingKind::Prop && b.id == PropId::Portal as u16
+    })
 }
 
 /// HTML's table, description list and prose list containers, whose children
@@ -222,7 +237,7 @@ impl Hidden {
         match self {
             Hidden::Missing => "no element in its app root has that id",
             Hidden::Inside => "that element is this one or inside it",
-            Hidden::Refuses => "that element cannot receive content (a plain box with no role, navigationKey or popover, not a slot of its parent, can)",
+            Hidden::Refuses => "that element cannot receive content (a plain box with no role, navigationKey or popover, not inside a button or a slot of its parent, can)",
             Hidden::Cycle => "the placements make a cycle",
             Hidden::Deep => "the placement would nest past the kernel's depth limit",
             Hidden::Unreachable => "that element is itself hidden",
@@ -254,6 +269,15 @@ impl Tree {
             .collect();
         hidden.sort_unstable();
         hidden
+    }
+
+    /// Each mover placement moves, into a destination (its declaration
+    /// parent included) after that destination's own children or into
+    /// hiding: its place in declaration preorder, and whether it is hidden.
+    pub(crate) fn placed_movers(&self) -> impl Iterator<Item = (ViewId, usize, bool)> + '_ {
+        (self.portals.iter()).flat_map(|portals| {
+            (portals.moved.iter()).map(|(&m, moved)| (m, moved.rank, moved.at.is_none()))
+        })
     }
 
     /// Each mover shown away from its declaration parent or hidden, with

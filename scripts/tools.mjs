@@ -56,6 +56,7 @@ const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const home = (env) => env.HOME ?? env.USERPROFILE ?? homedir();
 const cacheDir = (env = process.env, triple = hostTriple()) => resolve(home(env), '.cache/exact/tools', triple);
 const pin = () => Bun.TOML.parse(readFileSync(resolve(ROOT, 'rust-toolchain.toml'), 'utf8')).toolchain.channel;
+export { pin as pinnedToolchain };
 const short = (commit) => commit?.slice(0, 12) ?? 'an unknown commit';
 
 /** Whether this machine cannot build exact2's Rust: no `cargo`, or not the pinned toolchain (D5). */
@@ -197,14 +198,17 @@ export class RustMissing extends Error {
   }
 }
 
+/** Whether `env` carries developer build flags that prefer a fresh debug compiler over a tool set or lent copy. */
+export const hasDevFlags = (env = process.env) => env.RUSTFLAGS !== undefined || env.CARGO_ENCODED_RUSTFLAGS !== undefined
+  || Object.keys(env).some(key => key.startsWith('CARGO_PROFILE_DEV_') && env[key] !== undefined);
+
 /** The compiler and its set, if any (LLP 1174 D5). A set built here takes precedence over a fresh debug build when
  * it passed the build's committed-sources check and its inputs still match by content. Callers that need unwinding or supply dev
  * build flags take a fresh debug build first.
  * A kept product comes next where the caller has one, then a fetched set where one may run. */
 export function compilerFrom(name, debug, env = process.env, { preferDebug = false, kept, rehash = false } = {}) {
   const local = freshCompiler(debug) ? { path: debug, set: null } : null;
-  if (local && (preferDebug || env.RUSTFLAGS !== undefined || env.CARGO_ENCODED_RUSTFLAGS !== undefined ||
-    Object.keys(env).some(key => key.startsWith('CARGO_PROFILE_DEV_') && env[key] !== undefined))) return local;
+  if (local && (preferDebug || hasDevFlags(env))) return local;
   const built = fromSet(name, 'built', env, { requireVerifiedBuild: !!local, rehash });
   if (built || local) return built ?? local;
   const path = kept?.();
@@ -218,12 +222,12 @@ export function builtContract(env = process.env, { preferDebug = false, debug = 
   return path ? launch(path, [], undefined, env) : null;
 }
 
-export function compilerCargo(verb, env = process.env, targetDir) {
+export function compilerCargo(verb, env = process.env, targetDir, { pkg = 'contract', extra = [] } = {}) {
   const clean = cargoEnvironment(env), channel = pin();
   delete clean.RUSTUP_TOOLCHAIN;
   if (targetDir) clean.CARGO_TARGET_DIR = resolve(ROOT, targetDir);
   else delete clean.CARGO_TARGET_DIR;
-  const args = [`+${channel}`, verb, '-q', '--manifest-path', resolve(ROOT, 'Cargo.toml'), '-p', 'contract'];
+  const args = [`+${channel}`, verb, '-q', '--manifest-path', resolve(ROOT, 'Cargo.toml'), ...extra, ...(pkg ? ['-p', pkg] : [])];
   if (verb === 'run') args.push('--');
   return { ...launch('cargo', args, undefined, clean), pin: channel };
 }

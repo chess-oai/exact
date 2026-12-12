@@ -164,6 +164,30 @@ test('a note-on retracted after the hold handed it is ended after it', async () 
   m.c.restore();
 });
 
+test('handed note-on ids stay until their paired note-off is sent, even past 1 s and 64 notes', async () => {
+  const m = midi({ permission: 'granted' });
+  await settle(); await settle();
+  // Long note on ch 1, note 60 handed at t=0 (1040 ms), paired off held until 5000 ms.
+  m.out.ops([{ op: 'send', id: 1, output: 'out', data: [0x91, 60, 100], at: 40 }, { op: 'send', id: 2, output: 'out', data: [0x81, 60, 0], at: 5000 }]);
+  // Advance past 1 s and hand 70 other note-ons (different note numbers) to exceed the old 64-entry / 1 s eviction.
+  m.c.advance(1500);
+  const others = [];
+  for (let i = 0; i < 70; i++) others.push({ op: 'send', id: 100 + i, output: 'out', data: [0x90, 1 + (i % 60), 100], at: 1510 });
+  m.out.ops(others);
+  m.sent.length = 0;
+  // Stalled retraction arrives 1.5 s late: id 1 must still emit its note-off and id 2 is cancelled.
+  m.out.ops([{ op: 'retract', id: 1 }, { op: 'retract', id: 2 }]);
+  expect(m.sent).toEqual([['out', [0x81, 60, 0], 2500]]);
+  // Once a paired note-off IS sent through the queue, a subsequent stale retract of its note-on sends nothing.
+  m.sent.length = 0;
+  m.out.ops([{ op: 'send', id: 300, output: 'out', data: [0x92, 64, 100], at: 1520 }, { op: 'send', id: 301, output: 'out', data: [0x82, 64, 0], at: 1540 }]);
+  expect(m.sent).toEqual([['out', [0x92, 64, 100], 2520], ['out', [0x82, 64, 0], 2540]]);
+  m.sent.length = 0;
+  m.out.ops([{ op: 'retract', id: 300 }]);
+  expect(m.sent).toEqual([]);
+  m.c.restore();
+});
+
 test('only opened inputs listen; a frame is one delivery, Clock left out', async () => {
   const m = midi({ permission: 'granted' });
   await settle(); await settle();

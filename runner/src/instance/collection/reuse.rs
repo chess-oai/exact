@@ -72,6 +72,8 @@ const REFUSED_STYLES: &[StyleId] = &[
 ];
 
 /// Whether a rebind could carry state of this site's into another item's row.
+/// Its rows are its own and its `@media` blocks'; a state look (`:hover`,
+/// `:active`, `:focus-visible`) holds paint alone, none of it refused.
 fn site_refused(plan: &Plan, node: NodesId) -> bool {
     let row = plan.node(node);
     if row.surface.is_some()
@@ -81,6 +83,7 @@ fn site_refused(plan: &Plan, node: NodesId) -> bool {
     }
     row.bindings
         .iter()
+        .chain(plan.media_for(node).iter().flat_map(|m| m.bindings.iter()))
         .map(|b| plan.binding(b))
         .any(|b| match b.kind {
             BindingKind::Prop => REFUSED_PROPS.iter().any(|p| *p as u16 == b.id),
@@ -206,9 +209,10 @@ fn views(children: &[Child], out: &mut Vec<ViewId>) {
 
 impl Collection {
     /// Mount the rows the window needs and nothing mounted: each rebound
-    /// from a retiring row that admits it, else from a row `kept` past the
-    /// window (farthest first; a limited report keeps them), else built. The
-    /// kept ones left are returned.
+    /// from a retiring row that admits it (one past the window, or one whose
+    /// item a data update took out), else from a row `kept` past the window
+    /// (farthest first; a limited report keeps them), else built. The kept
+    /// ones left are returned.
     ///
     /// With `hold` (the port: a list that travels, its rows rebindable), the
     /// retiring rows left over stay mounted where they are, the [`HOLD`]
@@ -252,8 +256,7 @@ impl Collection {
             if (!needed.is_empty() || hold.is_some()) && self.spare(&mounted) {
                 spares.push(mounted);
             } else {
-                self.retire_row(u, &mounted);
-                gone.push(mounted.wrapper);
+                gone.push(self.unbound(u, &mounted));
             }
         }
         let reusing = self.reusing(u);
@@ -296,15 +299,23 @@ impl Collection {
             let text = Rc::clone(&mounted.ident);
             self.settle_mounted(u, mounted, &text)?;
         }
-        gone.extend(spares.into_iter().map(|m| {
-            self.retire_row(u, &m);
-            m.wrapper
-        }));
+        gone.extend(spares.into_iter().map(|m| self.unbound(u, &m)));
         for id in gone {
             u.ops.push(Op::DestroyView { id });
         }
         Ok(kept)
     }
+    /// Retire a row no rebind took, before it is destroyed. A row whose item
+    /// left the data has its key emptied first ([`views::item_left`]), which
+    /// is how the kernel tells it from a row that scrolled away.
+    fn unbound(&self, u: &mut Update<'_>, mounted: &Mounted) -> ViewId {
+        self.retire_row(u, mounted);
+        if self.index.position(&mounted.ident).is_none() {
+            views::item_left(u, mounted.wrapper);
+        }
+        mounted.wrapper
+    }
+
     /// Whether retiring rows of this list may be rebound in this update.
     pub(super) fn reusing(&self, u: &Update<'_>) -> bool {
         self.reuse.is_some() && u.reuse && !u.discard
@@ -364,7 +375,7 @@ impl Collection {
                         plan.str(s.name),
                     ));
                 }
-                slots.borrow_mut().slots.insert(i, value);
+                super::super::region::write_initializer(u, i, value, &slots, &inner);
             }
         }
         row.slots = Some(slots);

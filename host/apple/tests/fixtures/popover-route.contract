@@ -23,7 +23,7 @@ component App
   view
     main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%"
       for e in stack(nav) key=e.id
-        column navigationKey=`${e.id}` navigationPresentation=(e.name == "pop" ? "popover" : "") navigationPopoverAnchor=(far ? "far-anchor" : "anchor") navigationPopoverAdaptation=(adaptation) navigationPopoverArrows=(arrows) navigationPopoverMargins="12 20" navigationEdgeAttachedInCompactHeight="true" navigationWidthFollowsPreferredContentSize="true" width=(e.name == "pop" ? 240 : 402) height=(e.name == "pop" ? 180 : 874) testId=e.name
+        column navigationKey=`${e.id}` navigationPresentation=(e.name == "pop" ? "popover" : "") navigationPopoverAnchor=(far ? "far-anchor" : "anchor") navigationPopoverAdaptation=(adaptation) navigationPopoverArrows=(arrows) navigationPopoverMargins="12 20" navigationEdgeAttachedInCompactHeight="true" navigationWidthFollowsPreferredContentSize="true" width=(e.name == "pop" ? 240 : 402) height=(e.name == "pop" ? 180 : 874) display="flex" flex-direction="column" testId=e.name
           if e.name == "home"
             // Below the route's own children, where the projection reads only what it watches (#3290)
             column flex-shrink=0
@@ -41,10 +41,15 @@ component App
               button id="far-anchor" testId="far-anchor" press=openFar()
                 text "Far"
           else
-            text "In the popover"
-            button testId="down" press=down()
-              text "Arrow down"
-            button testId="adapt" press=adapt()
-              text "Adapt"
-            button testId="hide-anchor" press=hide()
-              text "Hide the anchor"
+            header
+              text "In the popover" role="heading" aria-level=2
+            scroll flex=1 min-height=0 testId="popover-scroll"
+              column
+                button testId="down" press=down()
+                  text "Arrow down"
+                button testId="adapt" press=adapt()
+                  text "Adapt"
+                button testId="hide-anchor" press=hide()
+                  text "Hide the anchor"
+                column height=300
+                text "End of the popover" testId="popover-end"

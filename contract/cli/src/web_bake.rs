@@ -523,8 +523,8 @@ impl<D: DataSource> DataSource for WebBake<D> {
         self.session.borrow_mut().data.bind(plan);
     }
 
-    fn render_web(&mut self) {
-        self.session.borrow_mut().data.render_web();
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
+        self.session.borrow_mut().data.render_web(render);
     }
 
     fn discard(&mut self, token: u64) {
@@ -618,16 +618,19 @@ impl<D: DataSource> DataSource for WebBake<D> {
         let _ = store.take_read_keys();
         let _ = store.take_written_keys();
         let (reads_before, draws_before, clocks_before, natives_before) = store.observations();
+        let facts_before = store.fact_reads();
         let answer = s.data.answer_for(target, store, source, args);
         let (keys_read, unkeyed_read) = store.take_read_keys();
         let (keys_written, unkeyed_write) = store.take_written_keys();
         let (reads_after, draws_after, clocks_after, natives_after) = store.observations();
+        let facts_after = store.fact_reads();
 
         let direct_clock = clocks_after > clocks_before;
         let direct_entropy = draws_after > draws_before;
         let read_delta = reads_after.saturating_sub(reads_before);
         let non_store = draws_after
             .saturating_sub(draws_before)
+            .saturating_add(facts_after.saturating_sub(facts_before))
             .saturating_add(natives_after.saturating_sub(natives_before));
         let read_store = read_delta > non_store;
         if let Some(site) = site {
@@ -731,6 +734,7 @@ impl<D: DataSource> DataSource for WebBake<D> {
                 Err(DataError::DeferredAtBake {
                     message,
                     warning: false,
+                    fact: facts_after > facts_before,
                 })
             }
             answer => answer,
@@ -979,6 +983,7 @@ pub fn bake_with_options<D: DataSource>(
                     let skip = is_pending
                         || runner.resource_is_placeholder(&name)
                         || runner.resource_draws_entropy(&name)
+                        || runner.resource_reads_fact(&name)
                         || runner.resource_reads_clock(&name)
                         || dated.get(i) == Some(&true)
                         || pass.direct_clock(i)

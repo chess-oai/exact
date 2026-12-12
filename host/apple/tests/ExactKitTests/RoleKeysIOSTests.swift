@@ -85,5 +85,54 @@ final class RoleKeysIOSTests: XCTestCase {
             XCTAssertEqual(p.focusedNode?.props["testId"], expected, "\(backward ? "Shift-Tab" : "Tab") from \(to)")
         }
     }
+
+    /// Arrow-keying in a radio group onto a handlerless native radio tests its
+    /// centre against a pressable ancestor, matching Space on that radio.
+    func testArrowOntoAnOverflowingHandlerlessNativeRadioTestsItsCentre() throws {
+        let p = Presenter()
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: .zero)
+        window.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        window.makeKeyAndVisible()
+        addTeardownBlock { [weak self] in self?.window.isHidden = true }
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        p.buttonFace = { id in
+            var face = ButtonFace()
+            face.title = "R\(id)"
+            return face
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "handlers": ["press"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["accessibilityRole": "radiogroup"], "style": ["appearance": "none"]],
+            ["op": "create", "id": 3, "kind": "control", "props": ["type": "button", "accessibilityRole": "radio", "aria-checked": "true"], "handlers": [], "style": ["appearance": "auto"]],
+            ["op": "create", "id": 4, "kind": "control", "props": ["type": "button", "accessibilityRole": "radio", "aria-checked": "false"], "handlers": [], "style": ["appearance": "auto"]],
+            ["op": "create", "id": 5, "kind": "control", "props": ["type": "button", "accessibilityRole": "radio", "aria-checked": "false"], "handlers": [], "style": ["appearance": "auto"]],
+            ["op": "children", "id": 2, "ids": [3, 4, 5]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 100.0, "h": 140.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 100.0, "h": 140.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 60.0, "h": 40.0],
+            ["op": "frame", "id": 4, "x": 80.0, "y": 44.0, "w": 120.0, "h": 40.0],
+            ["op": "frame", "id": 5, "x": 0.0, "y": 88.0, "w": 60.0, "h": 40.0],
+        ]))
+        p.viewport.layoutIfNeeded()
+        p.controls.roleKeys = { id, key, _ in
+            guard key == "ArrowDown" else { return nil }
+            let next: UInt32 = id == 3 ? 4 : (id == 4 ? 5 : 3)
+            return RoleKeys(json: Data("{\"step\":{\"group\":2,\"role\":\"radiogroup\",\"to\":[\(next)],\"press\":true}}".utf8))
+        }
+        var pressed: [(UInt32, Bool)] = []
+        p.onPress = { [unowned p] id in pressed.append((id, p.pressPoint != nil)) }
+
+        let r1 = try XCTUnwrap(p.views[3]), r2 = try XCTUnwrap(p.views[4])
+        XCTAssertTrue(r1.becomeFirstResponder())
+        XCTAssertTrue(p.controls.roleKey(r1, "ArrowDown", held: ""))
+        XCTAssertTrue(pressed.isEmpty, "radio whose centre (140) overflows outside the pressable ancestor (100) does not press it")
+        XCTAssertTrue(p.controls.roleKey(r2, "ArrowDown", held: ""))
+        XCTAssertEqual(pressed.map(\.0), [1], "radio whose centre (30) lies inside the pressable ancestor presses it")
+        XCTAssertEqual(pressed.map(\.1), [false], "arrow-key press remains eventless")
+    }
 }
 #endif

@@ -4,6 +4,8 @@
 //! (LLP 1115.001.001 §5 Q5). Each test runs in a child process because the look is process-wide.
 use super::*;
 
+#[path = "material_field_tests.rs"]
+mod field_tests;
 #[path = "material_grouped_tests.rs"]
 mod grouped_tests;
 

@@ -67,6 +67,9 @@ final class SplitSearchState {
     /// once the projection has taken its Back, or that of a swipe that is no Back (`splitWillShow`).
     var ending: CarriedAct?
     var pending = false
+    /// A pending projection paused when navigation left this split's tab or the split left its window,
+    /// resumed when the split returns so `FrameClock` does not tick at full rate off-tab.
+    var paused = false
     var draining = false
     var primaryExposed = false
     var detailExposed = false
@@ -326,7 +329,7 @@ extension NavigationHost {
         lastTransition = "completed"
         state.followingResultsBack = pop.returnsToResults
         if pop.steps == 1, pop.origin == pop.source { goBack() }
-        else { goBack(from: pop.origin, to: pop.landing) }
+        else { goBack(from: pop.origin, to: pop.landing, holdOnRefusal: true) }
         state.followingResultsBack = false
         if pop.returnsToResults {
             let returned = selectedKey == pop.landing && presenter.session?.runtime.visitLocation(pop.landing) == location
@@ -347,21 +350,53 @@ extension NavigationHost {
         }
     }
 
+    /// Pause any pending projection when navigation leaves this split's tab or the split leaves its window:
+    /// release carried acts and drop `FrameClock` immediately so the display link stops ticking off-tab,
+    /// recording `paused` so returning to the tab re-projects and settles.
+    func pauseSplitProjection(_ split: SplitIOS) {
+        let state = split.searchState
+        if state.pending || state.detailConcealed || state.pop != nil || FrameClock.shared.wants(state) {
+            state.paused = true
+        }
+        state.pending = false
+        state.releaseActs()
+        FrameClock.shared.drop(state)
+    }
+
+    func didLeaveSplit(_ leaving: SplitIOS) {
+        pauseSplitProjection(leaving)
+    }
+
     /// One wake source rechecks every hold, including a reversal without a delegate
     /// completion and a search dismissal that doesn't send didDismiss.
     func scheduleSplitProjection() {
         guard let split, split.paired else { return }
         let state = split.searchState
+        state.paused = false
         state.pending = true
         if !FrameClock.shared.wants(state) {
             FrameClock.shared.want(state, .navigationReveal, rate: FrameClock.full(on: presenter.viewport.window?.screen)) { [weak self, weak presenter = livePresenter, weak split, weak state] _ in
-                guard let self, presenter != nil, let split, let state, split.searchState === state else { return }
+                guard let self, presenter != nil, let split, let state, split.searchState === state else {
+                    if let state { FrameClock.shared.drop(state) }
+                    return
+                }
                 // Navigation has left the split for another tab's
-                guard self.split === split else { return state.releaseActs() }
+                guard self.split === split else {
+                    pauseSplitProjection(split)
+                    return
+                }
                 drainSplitProjection(split)
             }
-            DispatchQueue.main.async { [weak self, weak presenter = livePresenter, weak split] in
-                guard let self, presenter != nil, let split, self.split === split, split.searchState === state, state.pending else { return }
+            DispatchQueue.main.async { [weak self, weak presenter = livePresenter, weak split, weak state] in
+                guard let self, presenter != nil, let split, let state, split.searchState === state else {
+                    if let state { FrameClock.shared.drop(state) }
+                    return
+                }
+                guard self.split === split else {
+                    pauseSplitProjection(split)
+                    return
+                }
+                guard state.pending else { return }
                 drainSplitProjection(split)
             }
         }
@@ -370,13 +405,11 @@ extension NavigationHost {
     private func drainSplitProjection(_ split: SplitIOS) {
         let state = split.searchState
         guard state.pending, !state.draining, !syncing, !presenter.applying, !Owner.shared.isServingMain,
-              presenter.session?.hasStagedBatches != true else {
+              presenter.session?.hasUnappliedBatches != true else {
             return // The display link retries a pending projection
         }
         if split.controller.viewIfLoaded?.window == nil {
-            state.pending = false
-            state.releaseActs()
-            FrameClock.shared.drop(state) // A later mount resyncs the committed tree
+            pauseSplitProjection(split) // A later mount or tab return resyncs the committed tree
             return
         }
         state.draining = true
@@ -425,10 +458,6 @@ extension NavigationHost {
             state.pending = true
             return false
         }
-        if let results = split.pairedSearch?.results, let root = results.root, let session = presenter.session {
-            results.viewIfLoaded?.layoutIfNeeded()
-            session.rasters?.presentProjection(root, in: session)
-        }
         state.showInstalledDetail()
         FrameClock.shared.drop(state)
         publishSplitSearch()
@@ -459,5 +488,9 @@ extension NavigationHost {
         split.pairedSearch?.results?.publishVisibility()
         presenter.owners.publish()
     }
+}
+#elseif os(tvOS)
+extension NavigationHost {
+    func didLeaveSplit(_ leaving: SplitIOS) {}
 }
 #endif

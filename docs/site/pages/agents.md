@@ -22,9 +22,9 @@ For a website (pages served to a browser), the guide is [Start here: a website w
 
 ## Markdown pages
 
-Add `.md` to a page's URL to get the page as Markdown: `/recipes/money` is `/recipes/money.md`, and the home page is `/index.md`. Each page's HTML names its Markdown with `<link rel="alternate" type="text/markdown">`.
+Add `.md` to a page's URL to get the page as Markdown: `/docs/recipes/money` is `/docs/recipes/money.md`, and the home page is `/index.md`. Each page's HTML names its Markdown with `<link rel="alternate" type="text/markdown">`.
 
-`bun exact.mjs serve dist` (the site's `bun start`) also answers a page's own URL with its Markdown when the request's `Accept` header prefers `text/markdown`: `/recipes/money` then returns the content of `/recipes/money.md`, with `Vary: Accept`. Only `bun run build` writes the `.md` files. When a page is asked for after a source changed, `serve` builds the site again without them. Until `bun run build` runs again, `/recipes/money.md` is not found and `/recipes/money` returns HTML. A static host does not read the header, so add `.md` there.
+`bun exact.mjs serve dist` (the site's `bun start`) also answers a page's own URL with its Markdown when the request's `Accept` header prefers `text/markdown`: `/docs/recipes/money` then returns the content of `/docs/recipes/money.md`, with `Vary: Accept`. Only `bun run build` writes the `.md` files. When a page is asked for after a source changed, `serve` builds the site again without them. Until `bun run build` runs again, `/docs/recipes/money.md` is not found and `/docs/recipes/money` returns HTML. A static host does not read the header, so add `.md` there.
 
 The deployed site reads `Accept` the same way. At a page's canonical URL, `ChatGPT-User`, `Claude-User` and `Perplexity-User` get the Markdown even if the request does not prefer it. Each of these agents fetches one page for a person in a chat. A crawler such as `GPTBot` or `ClaudeBot` gets the HTML by default. Both versions of the page carry `Vary: Accept, User-Agent`. A request whose `Accept` header names only types the site does not serve, such as `application/json`, gets `406 Not Acceptable` with the page's HTML and Markdown URLs. A request with no `Accept` header gets the HTML.
 
@@ -70,7 +70,7 @@ Each page offers six tools to an agent that controls the browser, through [WebMC
 | `list_sections` | `area`, `section` | The sidebar's areas with the names of their sections, or the pages of one area or section, as JSON |
 | `navigate_page` | `path` | Opens the page in the tab. Available while the search dialog is closed. |
 
-Every input is required. An empty `path` means the current page, an empty `section` means the whole page or every section of the area, and an empty `area` lists the areas. Pass a `path` starting with `/`, as in `/recipes/money`, or a URL of these docs, as `llms.txt` writes them. `navigate_page` preserves the URL fragment.
+Every input is required. An empty `path` means the current page, an empty `section` means the whole page or every section of the area, and an empty `area` lists the areas. Pass a `path` starting with `/`, as in `/docs/recipes/money`, or a URL of these docs, as `llms.txt` writes them. `navigate_page` preserves the URL fragment.
 
 A call answers with an object. When `outcome` is `ok`, `value` holds the result as a string. For input the tool cannot answer, such as a path with no page, `outcome` is `failed` and `value` says why. Only `navigate_page` changes what the tab shows.
 
@@ -92,7 +92,7 @@ claude mcp add --transport http exact-docs https://exact.expo.dev/mcp
 | `get_page_markdown` | `path` | The page as Markdown, as its `.md` URL gives it |
 | `get_site_overview` | None | The content of `/llms.txt` |
 
-`path` is a path that starts with `/`, as in `/recipes/money`, or a URL of these docs. For input a tool cannot answer, such as a path with no page, the result has `isError: true` and says why. An unknown tool name gets a JSON-RPC error.
+`path` is a path that starts with `/`, as in `/docs/recipes/money`, or a URL of these docs. For input a tool cannot answer, such as a path with no page, the result has `isError: true` and says why. An unknown tool name gets a JSON-RPC error.
 
 The server's card at `https://exact.expo.dev/mcp/server-card` gives its name, address and protocol versions, in the format of the [MCP Server Card](https://github.com/modelcontextprotocol/ext-server-card) extension. The [agent catalog](#agent-catalog) lists the card.
 

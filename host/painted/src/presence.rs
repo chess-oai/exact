@@ -97,6 +97,29 @@ impl<D: DataSource> Host<D> {
         (error, stopped_on_request, needs_apply)
     }
 
+    /// [`Host::set_intrinsics`], also reporting whether layout moved any box.
+    pub(crate) fn set_intrinsics_changed(
+        &mut self,
+        sizes: impl IntoIterator<Item = (ViewId, Option<(f32, f32)>)>,
+    ) -> (Option<String>, bool) {
+        let mut error = None;
+        let mut changed = false;
+        for (view, size) in sizes {
+            match self.runner.kernel_mut().set_intrinsic_size(view, size) {
+                Ok(owed) => changed |= owed,
+                Err(e) => error = error.or(Some(format!("intrinsic: {e:?}"))),
+            }
+        }
+        let mut laid = false;
+        if changed {
+            match self.layout_unauthored() {
+                Ok(moved) => laid = moved,
+                Err(e) => error = error.or(Some(e)),
+            }
+        }
+        (error, laid)
+    }
+
     /// Lay out again for a host's fact and observe it: a box it moved takes
     /// its place unless it is moving already.
     pub(crate) fn layout_unauthored(&mut self) -> Result<bool, String> {

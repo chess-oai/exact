@@ -1357,7 +1357,7 @@ pub(crate) fn watch_closure(app_dir: &Path, lock: Option<&Path>, watch: &Closure
     let managed = is_managed_build();
     let named = std::env::var_os("EXACT_APP_LOCK");
     for line in watch_closure_lines(app_dir, lock, watch, &out, managed, named.as_deref()) {
-        println!("{line}");
+        crate::cargo_line!("{line}");
     }
 }
 

@@ -11,6 +11,10 @@ pub(crate) const ICU_EN_FILTER_DIGEST: &str =
 pub(crate) const EMPTY_PATCH_SET: &str =
     "sha256-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+pub(crate) fn is_android_target(target: &str) -> bool {
+    target.ends_with("-linux-android") || target.ends_with("-linux-androideabi")
+}
+
 /// Translate Rust target aliases to the exact target identifier carried by
 /// the selected published bundle. The iOS simulator architectures consume the
 /// same universal artifact; the arm64 tvOS simulator uses the publisher's
@@ -178,7 +182,7 @@ pub(crate) fn validate(
         None => None,
     };
 
-    if target.ends_with("-linux-android")
+    if is_android_target(&target)
         && flags
             .iter()
             .any(|flag| flag.as_str() == Some("-DHERMES_ENABLE_INTL=true"))
@@ -215,7 +219,7 @@ fn validate_icu(
     target: &str,
     archives: &[(String, String)],
 ) -> Result<CanonicalIcuReceipt, String> {
-    if !target.ends_with("-unknown-linux-gnu") && !target.ends_with("-linux-android") {
+    if !target.ends_with("-unknown-linux-gnu") && !is_android_target(target) {
         return Err(
             "v2 receipt carries bundled ICU metadata for a target other than Linux or Android"
                 .into(),

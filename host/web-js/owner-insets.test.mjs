@@ -2,10 +2,11 @@
 // `lower-env-in-owner` names computes to the same safe-area inset as the
 // `env()` it replaces, in literal and bound rows.
 import { afterAll, beforeAll, expect } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { engineTests } from '../../scripts/coverage.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 const engines = ['chromium', 'firefox', 'webkit'];

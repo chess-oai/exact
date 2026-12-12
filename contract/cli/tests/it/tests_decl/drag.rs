@@ -158,6 +158,8 @@ fn drag_during_admits_single_reply_expectations_and_refuses_others_by_name() {
         ),
         ("expect disabled \\\"a\\\"", "expect disabled"),
         ("expect enabled \\\"a\\\"", "expect enabled"),
+        ("expect open \\\"a\\\"", "expect open"),
+        ("expect closed \\\"a\\\"", "expect closed"),
         ("expect focused \\\"a\\\"", "expect focused"),
         ("expect refusal \\\"save\\\"", "expect refusal"),
         ("expect sent save times == 1", "expect sent"),

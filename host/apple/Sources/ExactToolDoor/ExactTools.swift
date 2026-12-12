@@ -118,7 +118,7 @@ public enum ExactTools {
     /// plan's. `cancellation` is the caller's. Main thread.
     public static func call(tool: String, args: [String: Any], door: String = "apple", digest: String? = nil,
                             cancellation: Cancellation = Cancellation(), reply: @escaping ([String: Any]) -> Void) {
-        enter(tool, cancellation: cancellation, reply: reply) { cold, hidden in
+        enter(tool, control: false, cancellation: cancellation, reply: reply) { cold, hidden in
             var request: [String: Any] = ["op": "call", "tool": tool, "args": args, "door": door, "cold": cold, "hidden": hidden]
             if let digest { request["digest"] = digest }
             return request
@@ -131,7 +131,7 @@ public enum ExactTools {
     /// generated control intent's `perform()` calls this, while it runs.
     @MainActor public static func press(control kind: String, digest: String, cancellation: Cancellation = Cancellation(),
                              reply: @escaping ([String: Any]) -> Void) {
-        enter("control \(kind)", cancellation: cancellation, reply: reply) { cold, hidden in
+        enter("control \(kind)", control: true, cancellation: cancellation, reply: reply) { cold, hidden in
             ["op": "press", "control": kind, "digest": digest, "cold": cold, "hidden": hidden]
         }
     }
@@ -139,7 +139,7 @@ public enum ExactTools {
     /// Hand the runner `request(cold, hidden)` once a session has booted,
     /// booting one with no view for a call that launched the app, and follow
     /// the call it answers. `name` is the journal's.
-    private static func enter(_ name: String, cancellation: Cancellation, reply: @escaping ([String: Any]) -> Void,
+    private static func enter(_ name: String, control: Bool, cancellation: Cancellation, reply: @escaping ([String: Any]) -> Void,
                               request: @escaping (Bool, Bool) -> [String: Any]) {
         let started = Date()
         let refuse = { (reason: String, message: String) in
@@ -152,8 +152,11 @@ public enum ExactTools {
         }
         let cold = !session.booted || session.firstDrawMs == nil
         #if os(iOS)
+        var markedCold = false
         if cold, UIApplication.shared.applicationState == .background {
             log(session, "tools: \(name) found no session ready; booting one with no view")
+            session.runtime.setColdEntry(control ? 32 : 16)
+            markedCold = true
             boot?()
         }
         #endif
@@ -164,6 +167,9 @@ public enum ExactTools {
                 if Date().timeIntervalSince(started) > bootBound { return refuse("busy", "The app did not start in time.") }
                 return DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: hand)
             }
+            #if os(iOS)
+            if markedCold { session.runtime.setColdEntry(0); markedCold = false }
+            #endif
             let answer = json(session.runtime.ask(exact_tool, text(request(cold, hidden(session)))))
             guard let id = answer["call"] as? Int else {
                 return refuse("unavailable", answer["error"] as? String ?? "The app refused the call.")

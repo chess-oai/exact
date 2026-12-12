@@ -1,10 +1,11 @@
 import { test, expect } from 'bun:test';
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { armArgs, armKey, armSourceKey, armOutput, contentStamp, evictArms, hasIntentSignal, keepRoster, keptRoster, normalizeModuleCacheArgs, packageKeyArgs, probeDigest, rosterRoutes, snapshotSources } from './arms.mjs';
+import { appModuleIncrementalConfig, armArgs, armKey, armSourceKey, armOutput, contentStamp, evictArms, hasIntentSignal, keepRoster, keptRoster, normalizeModuleCacheArgs, packageKeyArgs, prepareIncrementalSwiftDir, probeDigest, rosterRoutes, snapshotSources } from './arms.mjs';
 import { staleModuleCache } from './extensions.mjs';
 import { gathered, nativeIntentModule } from './intents.mjs';
 
@@ -311,41 +312,243 @@ test('workspace relocation keeps module-cache, ObjC, root, app, sound-object, an
     expect(hasIntentSignal([plain], gathered)).toBe(false);
     expect(hasIntentSignal([plain, intent], gathered)).toBe(true);
 
-    // nativeIntentModule hits cache across fresh temporary build dirs and rebases cached t.file paths on hit.
+    // nativeIntentModule hits its cache across each build's own snapshot of the sources (build.mjs `snapshotSources`).
+    // The compiler writes `file` on a type, its properties and their wrappers; a macro's expansion is no path.
     const intentDir = resolve(dir, 'native-intents');
     const bin = resolve(dir, 'libexact_modules.dylib');
     writeFileSync(bin, 'fake-dylib');
-    let invokes = 0;
-    const srcA = resolve(dir, 'tmp-a/User.swift'), srcB = resolve(dir, 'tmp-b/User.swift');
-    mkdirSync(resolve(dir, 'tmp-a'), { recursive: true }); mkdirSync(resolve(dir, 'tmp-b'), { recursive: true });
-    writeFileSync(srcA, 'struct RunIntent {}'); writeFileSync(srcB, 'struct RunIntent {}');
+    const macro = '@__swiftmacro_15ExactAppModules9RunIntentV5title16ComputedPropertyfMp_.swift';
+    let invokes = 0, located = null;
     const fakeRunApple = (_cmd, args) => {
       invokes++;
       const constPath = args[args.indexOf('-emit-const-values-path') + 1];
       expect(constPath).toBeTruthy();
       expect(args.indexOf('-const-gather-protocols-file')).toBeGreaterThan(-1);
       const src = args.find(a => a.endsWith('User.swift'));
-      writeFileSync(constPath, JSON.stringify([{ file: src, mangledTypeName: 'RunIntent', typeName: 'ExactLaunchParts.RunIntent' }]));
+      writeFileSync(constPath, JSON.stringify([{ file: located ?? src, mangledTypeName: 'RunIntent', typeName: 'ExactAppModules.RunIntent', properties: [
+        { label: '_count', file: realpathSync(src), propertyWrappers: [{ type: 'AppIntents.IntentParameter', file: src }] }, { label: 'title', file: macro }] }]));
     };
-    const firstIntent = nativeIntentModule({
-      moduleName: 'ExactAppModules', binary: bin, sources: [srcA],
-      args: ['swiftc', '-module-cache-path', '/tmp/a/cache', '-o', '/tmp/a/out.dylib', srcA],
-      directory: intentDir, swiftc: 'swift-6', runApple: fakeRunApple,
-    });
-    expect(JSON.parse(readFileSync(firstIntent.values, 'utf8'))[0].file).toBe(srcA);
-    const secondIntent = nativeIntentModule({
-      moduleName: 'ExactAppModules', binary: bin, sources: [srcB],
-      args: ['swiftc', '-module-cache-path', '/tmp/b/cache', '-o', '/tmp/b/out.dylib', srcB],
-      directory: intentDir, swiftc: 'swift-6', runApple: fakeRunApple,
-    });
-    expect(JSON.parse(readFileSync(secondIntent.values, 'utf8'))[0].file).toBe(srcB);
+    const snapshot = build => {
+      const src = resolve(dir, build, 'User.swift');
+      mkdirSync(dirname(src), { recursive: true }); writeFileSync(src, 'struct RunIntent {}');
+      return src;
+    };
+    const intentFor = (src, stamp = '') => nativeIntentModule({ moduleName: 'ExactAppModules', binary: bin, sources: [src],
+      args: ['swiftc', '-module-cache-path', resolve(dirname(src), 'cache'), '-o', resolve(dirname(src), 'out.dylib'), src],
+      stamp, directory: intentDir, swiftc: 'swift-6', runApple: fakeRunApple });
+    const files = ({ values }) => {
+      const named = [];
+      JSON.parse(readFileSync(values, 'utf8'), (key, value) => { if (key === 'file') named.push(value); return value; });
+      return named.sort();
+    };
+    const srcA = snapshot('tmp-a'), firstIntent = intentFor(srcA);
+    const template = firstIntent.values.replace(/\.swiftconstvalues$/, '.template.swiftconstvalues');
+    expect(files(firstIntent)).toEqual([srcA, srcA, srcA, macro].sort());
+    expect(readFileSync(template, 'utf8')).not.toContain(dir);
+    rmSync(dirname(srcA), { recursive: true });
+    const srcB = snapshot('tmp-b');
+    expect(files(intentFor(srcB))).toEqual([srcB, srcB, srcB, macro].sort());
     expect(invokes).toBe(1);
-    const stampedIntent = nativeIntentModule({
-      moduleName: 'ExactAppModules', binary: bin, sources: [srcB],
-      args: ['swiftc', '-module-cache-path', '/tmp/b/cache', '-o', '/tmp/b/out.dylib', srcB],
-      stamp: 'pkg-v2', directory: intentDir, swiftc: 'swift-6', runApple: fakeRunApple,
-    });
-    expect(JSON.parse(readFileSync(stampedIntent.values, 'utf8'))[0].file).toBe(srcB);
+    expect(files(intentFor(srcB, 'pkg-v2'))).toEqual([srcB, srcB, srcB, macro].sort());
     expect(invokes).toBe(2);
+    // A template an older Exact wrote kept nested paths into a directory since removed. A template that names a file
+    // by any path, absolute or relative, or by an index past the sources is compiled again.
+    const stale = [nested => { delete nested.__sourceIndex; nested.file = srcA; }, nested => { delete nested.__sourceIndex; nested.file = 'tmp-a/User.swift'; },
+      nested => { nested.__sourceIndex = 1; }];
+    for (const poison of stale) {
+      const cached = JSON.parse(readFileSync(template, 'utf8'));
+      poison(cached[0].properties[0]); writeFileSync(template, JSON.stringify(cached));
+      expect(files(intentFor(srcB))).toEqual([srcB, srcB, srcB, macro].sort());
+      expect(readFileSync(template, 'utf8')).not.toContain('tmp-a');
+    }
+    expect(invokes).toBe(2 + stale.length);
+    // A file that is none of the sources, as a `#sourceLocation` names, serves the build that compiled it and is not
+    // kept: the next build compiles again.
+    located = resolve(dir, 'generated/Intents.swift.gyb');
+    for (const build of [1, 2]) {
+      const placed = intentFor(srcB, 'located');
+      expect(files(placed)).toEqual([located, srcB, srcB, macro].sort());
+      expect(existsSync(placed.values.replace(/\.swiftconstvalues$/, '.template.swiftconstvalues'))).toBe(false);
+      expect(invokes).toBe(2 + stale.length + build);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('snapshotSources preserves mtime of unchanged files and prunes removed ones', () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-snapshot-mtime-'));
+  try {
+    const a = resolve(dir, 'A.swift'), b = resolve(dir, 'B.swift'), out = resolve(dir, 'copies');
+    writeFileSync(a, 'let a = 1\n');
+    writeFileSync(b, 'let b = 2\n');
+    const first = snapshotSources([a, b], out);
+    const past = new Date(Date.now() - 60_000);
+    utimesSync(first.copies[0], past, past);
+    const mtimeBefore = statSync(first.copies[0]).mtimeMs;
+    // Unchanged A keeps its mtime; removed B is pruned from `copies`.
+    const second = snapshotSources([a], out);
+    expect(second.copies).toEqual([first.copies[0]]);
+    expect(statSync(second.copies[0]).mtimeMs).toBe(mtimeBefore);
+    expect(existsSync(first.copies[1])).toBe(false);
+    // Changing A updates the copy.
+    writeFileSync(a, 'let a = 2\n');
+    snapshotSources([a], out);
+    expect(readFileSync(second.copies[0], 'utf8')).toBe('let a = 2\n');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('prepareIncrementalSwiftDir prunes stale artifacts and wipes on stamp change', () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-inc-dir-'));
+  try {
+    const inc = resolve(dir, 'inc');
+    const a = resolve(dir, 'A.swift'), b = resolve(dir, 'B.swift');
+    const stamp1 = { swiftc: 'swift-6.2', sdkName: 'macosx', target: ['-target', 'arm64-apple-macosx14.0'], optimization: '-O', frameworkStamp: '[]', packageStamp: '' };
+    const first = prepareIncrementalSwiftDir(inc, [a, b], stamp1);
+    expect(first.args.slice(0, 3)).toEqual(['-incremental', '-enable-batch-mode', '-output-file-map']);
+    const map1 = JSON.parse(readFileSync(first.mapPath, 'utf8'));
+    expect(map1['']['swift-dependencies']).toBe(resolve(inc, 'master.swiftdeps'));
+    expect(map1[a].object.endsWith('.o')).toBe(true);
+    expect(map1[b].object.endsWith('.o')).toBe(true);
+    // Simulate compiler outputs for A, B, and master.
+    writeFileSync(resolve(inc, 'master.swiftdeps'), 'master');
+    for (const entry of [map1[a], map1[b]]) {
+      writeFileSync(entry.object, 'obj');
+      writeFileSync(entry.dependencies, 'dep');
+      writeFileSync(entry['swift-dependencies'], 'sdep');
+      writeFileSync(entry.object.replace(/\.o$/, '.dia'), 'dia');
+    }
+    // Removing B prunes B's .o/.d/.swiftdeps/.dia while keeping A's and master.swiftdeps.
+    const second = prepareIncrementalSwiftDir(inc, [a], stamp1);
+    expect(existsSync(map1[a].object)).toBe(true);
+    expect(existsSync(resolve(inc, 'master.swiftdeps'))).toBe(true);
+    expect(existsSync(map1[b].object)).toBe(false);
+    expect(existsSync(map1[b].dependencies)).toBe(false);
+    expect(existsSync(map1[b]['swift-dependencies'])).toBe(false);
+    expect(existsSync(map1[b].object.replace(/\.o$/, '.dia'))).toBe(false);
+    // Unchanged map text preserves map file mtime.
+    expect(second.stems.size).toBe(1);
+    // Changing any stamp field (compiler, SDK, target, optimization, framework/package stamp) wipes the directory.
+    const stamp2 = { ...stamp1, optimization: '-Onone' };
+    prepareIncrementalSwiftDir(inc, [a], stamp2);
+    expect(existsSync(map1[a].object)).toBe(false);
+    expect(existsSync(resolve(inc, 'master.swiftdeps'))).toBe(false);
+    // appModuleIncrementalConfig disables incremental mode for production, distribution, or <=1 source.
+    const baseCfg = { production: false, distribution: false, moduleSources: [a, b], linkRoot: dir, sdkName: 'macosx', target: ['-target', 'arm64-apple-macosx14.0'], optimization: '-O', swiftc: 'swift-6', frameworkStamp: '[]', packageStamp: '' };
+    expect(appModuleIncrementalConfig(baseCfg)?.dir).toContain('module-incremental');
+    expect(appModuleIncrementalConfig({ ...baseCfg, production: true })).toBeNull();
+    expect(appModuleIncrementalConfig({ ...baseCfg, distribution: true })).toBeNull();
+    expect(appModuleIncrementalConfig({ ...baseCfg, moduleSources: [a] })).toBeNull();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the app module reads its package stamp only once the packages are placed', async () => {
+  // build.mjs's app-module block, run with placement held: the stamp hashes each placed package dylib, so a read
+  // before placement settles opens a file not yet written (ENOENT on ExactPkg_<package>.dylib for any app with a package).
+  const source = readFileSync(resolve(import.meta.dir, 'build.mjs'), 'utf8');
+  const start = source.indexOf('  let packageFrameworksAdded = false;\n'), endText = 'if (appModuleTask) background.push(appModuleTask);';
+  expect(start).toBeGreaterThan(-1);
+  const body = source.slice(start, source.indexOf(endText, start) + endText.length);
+  let placed = false, release;
+  const stamps = [], armed = [];
+  const env = { packageDir: '/build/packages', background: [], moduleLibraries: [], packageFrameworks: [], ios: true, device: true, tv: false,
+    app: {}, sdk: '/sdk', macTarget: [], modulesBuilt: '/build/libexact_modules.dylib', iosArch: 'arm64', macArch: 'arm64',
+    production: false, distribution: false, moduleSources: ['/a.swift', '/b.swift'], linkRoot: '/link', sdkName: 'iphoneos', swiftc: 'swiftc',
+    packageSources: [], appModuleIncrementalConfig, swiftOptimization: () => '-Onone', moduleTripleFor: () => 'arm64-apple-ios17.0',
+    frameworkStamp: () => 'frameworks', moduleArgs: () => ['swiftc'],
+    placePackages: () => new Promise(accept => { release = () => { placed = true; accept(); }; }),
+    packageStamp: dir => { if (!placed) throw new Error(`ENOENT: no such file or directory, open '${dir}/ExactPkg_alarms.dylib'`); stamps.push(dir); return 'placed'; },
+    arm: (args, sources, built, stamp, own, optional, prepare, options) => () => { armed.push({ stamp, incremental: options.incremental }); return Promise.resolve(true); },
+  };
+  const task = new Function('env', `const {${Object.keys(env).join(',')}} = env; ${body}\nreturn appModuleTask;`)(env);
+  expect(stamps).toEqual([]);
+  release(); await task;
+  expect(stamps.length).toBeGreaterThan(0);
+  expect(armed).toHaveLength(1);
+  expect(armed[0].stamp).toBe('frameworksplaced');
+  expect(armed[0].incremental.stamp.packageStamp).toBe('placed');
+});
+
+test('incremental swiftc module build speeds up one-line edits and drops symbols of deleted files', () => {
+  if (process.platform !== 'darwin') return;
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-inc-swiftc-'));
+  try {
+    const authoredDir = resolve(dir, 'authored');
+    const snapDir = resolve(dir, 'snapshot');
+    const incDir = resolve(dir, 'incremental');
+    const modCache = resolve(dir, 'module-cache');
+    mkdirSync(authoredDir, { recursive: true });
+    // Generate a shared types file + 18 feature files + Entry + Removable (21 files total).
+    let shared = '';
+    for (let i = 0; i < 60; i++) {
+      const n = String(i).padStart(3, '0');
+      shared += `public struct Model${n} {\n  public var a: Int64\n  public var b: Int64\n  public init(_ seed: Int64) { self.a = seed &+ 1; self.b = seed &+ 2 }\n  public var score: Int64 { a &+ b }\n}\n`;
+    }
+    writeFileSync(resolve(authoredDir, 'Shared.swift'), shared);
+    const featureFiles = [];
+    for (let i = 0; i < 18; i++) {
+      const f = String(i).padStart(2, '0'), m = String(i).padStart(3, '0');
+      const file = resolve(authoredDir, `Feature${f}.swift`);
+      writeFileSync(file, `public func feature${f}(_ x: Int64) -> Int64 { Model${m}(x).score &+ 0 }\n`);
+      featureFiles.push(file);
+    }
+    const entryFile = resolve(authoredDir, 'Entry.swift');
+    writeFileSync(entryFile, '@_cdecl("fixture_entry")\npublic func fixtureEntry() -> Int64 {\n  var total: Int64 = 0\n'
+      + Array.from({ length: 18 }, (_, i) => `  total &+= feature${String(i).padStart(2, '0')}(${i})\n`).join('')
+      + '  return total\n}\n');
+    const removableFile = resolve(authoredDir, 'Removable.swift');
+    writeFileSync(removableFile, '@_cdecl("removable_marker")\npublic func removableMarker() -> Int64 { 42 }\n');
+
+    const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
+    const targetArgs = ['-target', `${arch}-apple-macosx14.0`];
+    const swiftcVersion = spawnSync('xcrun', ['--sdk', 'macosx', 'swiftc', '--version'], { encoding: 'utf8' }).stdout ?? '';
+    const stamp = { swiftc: swiftcVersion, sdkName: 'macosx', target: targetArgs, optimization: '-O', frameworkStamp: '[]', packageStamp: '' };
+    const dylib = resolve(dir, 'libexact_modules.dylib');
+    const compile = (authoredFiles) => {
+      const snap = snapshotSources(authoredFiles, snapDir);
+      const inc = prepareIncrementalSwiftDir(incDir, snap.copies, stamp);
+      const t0 = performance.now();
+      const r = spawnSync('xcrun', [
+        '--sdk', 'macosx', 'swiftc',
+        '-module-cache-path', modCache,
+        '-parse-as-library', '-emit-library', '-O', '-swift-version', '5',
+        '-module-name', 'ExactAppModules',
+        ...snap.copies, ...targetArgs, ...inc.args,
+        '-o', dylib,
+      ], { encoding: 'utf8' });
+      const elapsedMs = performance.now() - t0;
+      if (r.status !== 0) throw new Error(`swiftc failed (${r.status}): ${r.stderr}`);
+      return { elapsedMs, snap, inc };
+    };
+    const symbols = () => spawnSync('nm', ['-gU', dylib], { encoding: 'utf8' }).stdout ?? '';
+
+    const allFiles = [resolve(authoredDir, 'Shared.swift'), ...featureFiles, entryFile, removableFile];
+    // 1. Initial build populates incremental directory and exports both symbols.
+    const first = compile(allFiles);
+    const map1 = JSON.parse(readFileSync(first.inc.mapPath, 'utf8'));
+    const sharedObj = map1[first.snap.copies[0]].object;
+    const feature0Obj = map1[first.snap.copies[1]].object;
+    const removableObj = map1[first.snap.copies.at(-1)].object;
+    expect(existsSync(sharedObj)).toBe(true);
+    expect(existsSync(removableObj)).toBe(true);
+    expect(symbols()).toContain('_fixture_entry');
+    expect(symbols()).toContain('_removable_marker');
+
+    // Backdate unchanged object mtimes slightly so we can verify only Feature00.o is rewritten.
+    const past = new Date(Date.now() - 10_000);
+    utimesSync(sharedObj, past, past);
+    const sharedMtimeBefore = statSync(sharedObj).mtimeMs;
+
+    // 2. One-line edit to Feature00.swift: Shared.o stays untouched while Feature00.o rebuilds.
+    writeFileSync(featureFiles[0], 'public func feature00(_ x: Int64) -> Int64 { Model000(x).score &+ 7 }\n');
+    const second = compile(allFiles);
+    expect(statSync(sharedObj).mtimeMs).toBe(sharedMtimeBefore);
+    expect(statSync(feature0Obj).mtimeMs).toBeGreaterThan(sharedMtimeBefore);
+    expect(second.elapsedMs).toBeLessThan(first.elapsedMs);
+
+    // 3. Deleting Removable.swift prunes its .o/.swiftdeps/.d and removes `_removable_marker` from the dylib.
+    const withoutRemovable = allFiles.slice(0, -1);
+    compile(withoutRemovable);
+    expect(existsSync(removableObj)).toBe(false);
+    expect(symbols()).toContain('_fixture_entry');
+    expect(symbols()).not.toContain('_removable_marker');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 60_000);

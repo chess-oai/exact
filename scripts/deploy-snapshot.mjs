@@ -2,7 +2,7 @@
 // (LLP 1030.000 D3, LLP 1091 D10, LLP 1156.006.000 D18).
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { refuse } from './deploy-signing.mjs';
@@ -48,12 +48,13 @@ const generatedBesideApp = (dir) => ['rust-toolchain.toml', '.cargo/config.toml'
  * The roots are explicit so paths such as `assets/dist/a.png` remain source. */
 export function sourcePaths(repo, app, exactRoot) {
   const workspace = canonicalPath(app.workspace ?? app.dir);
-  const dist = ['dist', ...BESIDE.map((name) => `dist.${name}`), `dist.${STAGE}*`]; // what `dist` keeps beside it: beside.mjs
+  const dist = ['dist', ...BESIDE.map((name) => `dist.${name}`)]; // what `dist` keeps beside it: beside.mjs
+  const distParents = [resolve(exactRoot, 'host/web'), app.dir];
   const outputs = [resolve(repo, 'target'), resolve(repo, 'node_modules'),
     resolve(repo, '.agent-skill-sources'), resolve(repo, '.agent-skill-backups'), resolve(repo, '.llp/ship-runs'),
     canonicalPath(app.target ?? resolve(workspace, 'target')), resolve(workspace, 'target'),
     resolve(workspace, 'node_modules'), resolve(app.dir, 'node_modules'), resolve(workspace, '.shells'), resolve(app.dir, '.shells'),
-    resolve(exactRoot, 'target'), resolve(exactRoot, 'node_modules'), resolve(exactRoot, 'llp'), ...dist.map((name) => resolve(exactRoot, 'host/web', name)),
+    resolve(exactRoot, 'target'), resolve(exactRoot, 'node_modules'), resolve(exactRoot, 'llp'),
     resolve(exactRoot, 'host/apple/.build'), resolve(exactRoot, 'host/apple/macos/.build'),
     // What a build of any app writes into the checkout: the Apple batch reader, and Lake's products for `verify`.
     resolve(exactRoot, 'host/apple/Sources/ExactCore/GeneratedBatch.swift'), resolve(exactRoot, 'semantics/.lake')];
@@ -72,10 +73,12 @@ export function sourcePaths(repo, app, exactRoot) {
     for (const entry of readdirSync(parent, { withFileTypes: true })) {
       const dir = resolve(parent, entry.name);
       if (!entry.isDirectory() || !existsSync(resolve(dir, 'app.contract'))) continue;
-      for (const output of ['target', '.shells', 'artifacts', ...dist]) outputs.push(resolve(dir, output));
+      distParents.push(dir);
+      for (const output of ['target', '.shells', 'artifacts']) outputs.push(resolve(dir, output));
     }
   }
-  for (const output of [...app.manifest?.game ? ['target', '.shells', 'artifacts'] : [], ...dist]) outputs.push(resolve(app.dir, output));
+  if (app.manifest?.game) for (const output of ['target', '.shells', 'artifacts']) outputs.push(resolve(app.dir, output));
+  for (const dir of distParents) for (const name of dist) outputs.push(resolve(dir, name));
   const android = resolve(exactRoot, 'host/android');
   outputs.push(...['build', '.gradle', '.kotlin', 'settings-gradle.lockfile'].map(name => resolve(android, name)));
   const crashes = [];
@@ -91,10 +94,20 @@ export function sourcePaths(repo, app, exactRoot) {
   const roots = (paths) => [...new Set(paths.flatMap((path) => [resolve(path), canonicalPath(path)])
     .filter((path) => path !== repo && inside(repo, path))
     .map((path) => unixPath(relative(repo, path))))];
+  // Escape Git pathspec glob metacharacters so literal brackets/wildcards in an app
+  // directory name (e.g. `apps/demo[1]/target`) do not widen exclusions to siblings.
+  const escapeGitGlob = (path) => path.replace(/[\\*?[\]]/g, '\\$&');
+  const dirGlobPatterns = (pairs) => pairs.flatMap(([dir, pattern]) =>
+    roots([resolve(dir, pattern)]).map((path) => {
+      const slash = path.lastIndexOf('/');
+      return slash < 0 ? path : `${escapeGitGlob(path.slice(0, slash))}${path.slice(slash)}`;
+    }));
+  const stagePatterns = [...new Set(dirGlobPatterns(distParents.map((dir) => [dir, `dist.${STAGE}*`])))];
   // A fixed set of patterns keeps accumulated crash reports off Git's command line.
-  const crashPatterns = roots(['hs_err_pid*.log', 'hs_err_pid*.mdmp', 'replay_pid*.log'].map(name => resolve(android, name)));
-  const excludeRoots = (paths) => paths.flatMap(path => [`:(exclude,top,literal)${path}`, `:(exclude,top,glob)${path}/**`]);
+  const crashPatterns = dirGlobPatterns(['hs_err_pid*.log', 'hs_err_pid*.mdmp', 'replay_pid*.log'].map((name) => [android, name]));
+  const excludeRoots = (paths) => paths.flatMap(path => [`:(exclude,top,literal)${path}`, `:(exclude,top,glob)${escapeGitGlob(path)}/**`]);
   const pathspec = ['.', ...excludeRoots(roots(outputs)),
+    ...stagePatterns.flatMap(path => [`:(exclude,top,glob)${path}`, `:(exclude,top,glob)${path}/**`]),
     ...crashPatterns.map(path => `:(exclude,top,glob)${path}`)];
   // The agent's container can hold tracked source alongside its untracked checkouts and bridge links.
   const agentState = [...new Set([repo, workspace, app.dir, exactRoot].map(root => resolve(root, '.claude/worktrees'))
@@ -444,7 +457,8 @@ function stageBridgingLinks(refs, sources, common, stagedRoot) {
 function contractPackageRoots(app, exactRoot, compiler, excludedFor = () => () => false) {
   // Only relative local paths move with the snapshot. Check every install root
   // whose lockfile materializeSnapshot can install before reading packages.
-  for (const { readRoot: root, rootPkg, lock, members } of discoverPackageRoots([exactRoot, app.workspace ?? app.dir, app.dir], (path) => path, excludedFor)) {
+  const packageRoots = discoverPackageRoots([exactRoot, app.workspace ?? app.dir, app.dir], (path) => path, excludedFor);
+  for (const { readRoot: root, rootPkg, lock, members } of packageRoots) {
     validateInstallRootDependencies(root, rootPkg, lock, members);
   }
   const owned = new Set([repoTop(app.dir, 'app source'), repoTop(exactRoot, 'Exact source')]);
@@ -453,6 +467,35 @@ function contractPackageRoots(app, exactRoot, compiler, excludedFor = () => () =
     if (installedContractPackage(app.dir, pkg.root)) continue;
     const repo = repoTop(pkg.root, `Contract package ${pkg.name}`);
     if (!owned.has(repo)) repos.add(repo);
+  }
+  // Local `file:` directory packages (for example, one that only supplies a GPU surface)
+  // are absent from Cargo's and Contract's graphs, yet materializeSnapshot's
+  // `bun install --frozen-lockfile` reads them.
+  const addLocalTarget = (baseDir, relPath) => {
+    if (!relPath || isUnrelocatableLocalPath(relPath)) return;
+    const target = resolve(baseDir, relPath);
+    if (!existsSync(target)) return;
+    const canon = canonicalPath(target);
+    if (!statSync(canon).isDirectory()) return;
+    const probed = spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: canon, encoding: 'utf8' });
+    if (probed.status !== 0 || !probed.stdout.trim()) return;
+    const repo = canonicalPath(probed.stdout.trim());
+    if (!owned.has(repo)) repos.add(repo);
+  };
+  for (const { liveRoot, readRoot, rootPkg, lock, members, isExcluded } of packageRoots) {
+    const installConfig = readBunInstallConfig(readRoot);
+    if (lock?.packages && typeof lock.packages === 'object') {
+      const packages = selectedLockPackages(liveRoot, lock, lockPackageResolutions(lock), installConfig, isExcluded, readRoot);
+      for (const { kind, path } of packages) {
+        if (kind === 'file') addLocalTarget(liveRoot, path);
+      }
+      continue;
+    }
+    if (!rootPkg) continue;
+    for (const relPath of packageLocalSpecs(rootPkg, true, installConfig)) addLocalTarget(liveRoot, relPath);
+    for (const { liveDir, pkg } of members) {
+      for (const relPath of packageLocalSpecs(pkg, false, installConfig)) addLocalTarget(liveDir, relPath);
+    }
   }
   return [...repos].sort().map((cwd) => ({ role: 'contract', cwd }));
 }
@@ -610,13 +653,13 @@ function captureRepository(source, sources, captureRoot, stagedRoot, common, pat
     const ignored = gitText(source.repo, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--',
       ...untrackedPathspec], 'could not inventory ignored source inputs').split('\0').filter(allowed);
     addCapturedPaths(source.repo, env, ignored, true, 'could not capture ignored source inputs');
-    const tree = gitText(source.repo, ['write-tree'], 'could not freeze the captured source tree', { env }).trim();
+    const rawTree = gitText(source.repo, ['write-tree'], 'could not freeze the captured source tree', { env }).trim();
     const status = gitText(source.repo,
-      ['diff-tree', '-r', '--no-commit-id', '--name-status', '-z', '--no-renames', source.commit, tree, '--', ...pathspec],
+      ['diff-tree', '-r', '--no-commit-id', '--name-status', '-z', '--no-renames', source.commit, rawTree, '--', ...pathspec],
       'could not inventory captured changes', { env }).split('\0').filter(Boolean);
     if (status.length % 2 !== 0) refuse(`${source.repo}: malformed captured change inventory`);
     const changes = [];
-    const { absoluteLinks, checkoutLinks, symlinks, linksThroughBridges } = validateCapturedTree(source, sources, env, tree, bridges);
+    const { absoluteLinks, checkoutLinks, symlinks, linksThroughBridges } = validateCapturedTree(source, sources, env, rawTree, bridges);
     for (let index = 0; index < status.length; index += 2) {
       // The bootstrap link is captured and relocated, but its machine-local target is not an authored edit.
       if (!checkoutLinks.has(status[index + 1])) changes.push(`${status[index].padEnd(2)} ${status[index + 1]}`);
@@ -627,14 +670,24 @@ function captureRepository(source, sources, captureRoot, stagedRoot, common, pat
     gitResult(source.repo, ['checkout-index', '--all', '--force', `--prefix=${destination}${sep}`],
       'could not materialize the captured source tree', { env });
     // An absolute link into a captured repository has safe source semantics,
-    // but its literal checkout would point back at the live tree. Relocate it
-    // to the corresponding captured path before any bake can observe it.
-    for (const link of absoluteLinks) {
-      const path = resolve(destination, link.name);
-      const target = resolve(stagedRoot, relative(common, link.originalTarget));
-      if (!inside(destination, path) || !inside(stagedRoot, target)) refuse(`${source.repo}: captured symlink ${link.name} cannot be relocated safely`);
-      rmSync(path);
-      symlinkSync(relative(dirname(path), target) || '.', path);
+    // but its literal checkout would point back at the live tree and vary the
+    // tree digest by machine path. Relocate it to the corresponding captured
+    // relative path on disk and in the private index before hashing.
+    let tree = rawTree;
+    if (absoluteLinks.length) {
+      for (const link of absoluteLinks) {
+        const path = resolve(destination, link.name);
+        const target = resolve(stagedRoot, relative(common, link.originalTarget));
+        if (!inside(destination, path) || !inside(stagedRoot, target)) refuse(`${source.repo}: captured symlink ${link.name} cannot be relocated safely`);
+        const relTarget = relative(dirname(path), target) || '.';
+        rmSync(path);
+        symlinkSync(relTarget, path);
+        const oid = gitText(source.repo, ['hash-object', '-w', '--stdin'],
+          `could not hash relocated symlink ${link.name}`, { env, input: Buffer.from(unixPath(relTarget)) }).trim();
+        gitResult(source.repo, ['update-index', '--cacheinfo', '120000', oid, link.name],
+          `could not update relocated symlink ${link.name}`, { env });
+      }
+      tree = gitText(source.repo, ['write-tree'], 'could not freeze the relocated source tree', { env }).trim();
     }
     return { ...source, tree, pathspec, symlinks, linksThroughBridges,
       workingSha256: sha256(Buffer.from(`exact2 working source tree v3\n${tree}\n`)), changes };
@@ -730,7 +783,7 @@ export function snapshotOf(app, opts, exactRoot) {
   const stable = typeof opts.captureRoot === 'function' ? opts.captureRoot(sourceList) : opts.captureRoot;
   const captureRoot = stable ? stableCaptureRoot(sourceList, stable) : privateCaptureRoot(sourceList);
   const stagedSourceRoot = resolve(captureRoot, 'source');
-  mkdirSync(stagedSourceRoot);
+  mkdirSync(stagedSourceRoot, { recursive: true });
   try {
     const captured = sourceList.map((source) => captureRepository(source, sourceList, captureRoot,
       stagedSourceRoot, common, getSourcePaths(source.repo), bridgePaths));
@@ -765,6 +818,21 @@ export function snapshotOf(app, opts, exactRoot) {
     removePrivateTree(captureRoot);
     throw error;
   }
+}
+
+/** The per-machine cache root for warm deploys when the caller sets no external `CARGO_TARGET_DIR`.
+ * Lives under `~/.cache/exact/deploy` (or `$XDG_CACHE_HOME/exact/deploy`), outside every live repository
+ * so Cargo never walks into a mutable checkout's configuration. The lock needs the real path.
+ * Return null if either path is inside a live repository. */
+export function defaultDeployCache(liveDirs, env = process.env) {
+  const base = env.XDG_CACHE_HOME && isAbsolute(env.XDG_CACHE_HOME)
+    ? env.XDG_CACHE_HOME
+    : resolve(env.HOME ?? homedir(), '.cache');
+  const candidate = resolve(base, 'exact/deploy');
+  const cache = canonicalPath(candidate);
+  const liveRepos = [...new Set(liveDirs.map((dir) => repoTop(dir)))];
+  if (liveRepos.some((repo) => inside(repo, candidate) || inside(repo, cache))) return null;
+  return cache;
 }
 
 function commonParent(paths) {
@@ -809,21 +877,101 @@ function stableCaptureRoot(sources, at) {
 
 /** Directories too, each after its entries: Cargo's scan of a watched
  * directory (`rerun-if-changed=shaders`) reads the directories' own mtimes.
- * `written`: the staged files were generated, so one keeps the live time only with the live bytes. */
-function keepLiveMtimes(repo, staged, written = false) {
+ * `written`: the staged files were generated, so one keeps the live time only with the live bytes.
+ * `liveMtimes`: when `written` is true and the live tree has no copy of a generated file (for instance
+ * `Cargo.lock` or generated shell crates when a `deploy` runs before any dev build), reuse the previous
+ * warm run's mtime when the bytes are unchanged, or stamp a deterministic mtime derived from the live
+ * workspace's newest input so Cargo's fingerprint stays valid across warm deploys. */
+function keepLiveMtimes(repo, staged, written = false, priorMtimes = null) {
   if (!existsSync(staged)) return;
   const walk = (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isDirectory() && !entry.isFile()) continue;
       const path = resolve(dir, entry.name);
       if (entry.isDirectory()) walk(path);
+      const rel = unixPath(relative(staged, path));
+      let stamped = false;
       try {
-        const from = resolve(repo, relative(staged, path)), live = statSync(from);
-        if (entry.isDirectory() ? live.isDirectory() : live.isFile() && (!written || readFileSync(from).equals(readFileSync(path)))) utimesSync(path, live.atime, live.mtime);
+        const from = resolve(repo, rel), live = statSync(from);
+        if (entry.isDirectory() ? live.isDirectory() : live.isFile() && (!written || readFileSync(from).equals(readFileSync(path)))) {
+          utimesSync(path, live.atime, live.mtime);
+          stamped = true;
+        }
       } catch { /* staged only */ }
+      if (!stamped && written && priorMtimes && entry.isFile()) {
+        const prev = priorMtimes.get(rel);
+        if (prev && sha256(readFileSync(path)) === prev.sha256) {
+          utimesSync(path, prev.mtime, prev.mtime);
+          stamped = true;
+        }
+      }
+      // Round newly generated files' mtime to whole milliseconds so the sidecar's
+      // integer ms value matches Cargo's exact mtime check on subsequent warm runs.
+      if (!stamped && written && entry.isFile()) {
+        const ms = Math.trunc(statSync(path).mtimeMs);
+        utimesSync(path, ms / 1000, ms / 1000);
+      }
     }
   };
   walk(staged);
+}
+
+/** Snapshot `{ rel -> { sha256, mtime } }` of every regular file under `dir` so a warm re-capture can
+ * restore the prior mtime of any generated file whose bytes did not change even when no live copy matches. */
+function recordTreeMtimes(dir) {
+  const out = new Map();
+  if (!existsSync(dir)) return out;
+  const walk = (at) => {
+    for (const entry of readdirSync(at, { withFileTypes: true })) {
+      const path = resolve(at, entry.name);
+      if (entry.isDirectory()) { walk(path); continue; }
+      if (!entry.isFile()) continue;
+      try {
+        const st = statSync(path);
+        out.set(unixPath(relative(dir, path)), { sha256: sha256(readFileSync(path)), mtime: st.mtime });
+      } catch { /* vanished */ }
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+/** Read and write the sidecar mtime record kept beside a stable capture root (`<captureRoot>.mtimes.json`)
+ * so `disposeSnapshot` can still remove `captureRoot` while preserving generated-file mtimes across warm runs. */
+function mtimeSidecarPath(captureRoot) { return `${captureRoot}.mtimes.json`; }
+
+function loadPriorMtimes(captureRoot) {
+  const path = mtimeSidecarPath(captureRoot);
+  if (!existsSync(path)) return new Map();
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8'));
+    if (!raw || typeof raw !== 'object') return new Map();
+    const out = new Map();
+    for (const [scope, entries] of Object.entries(raw)) {
+      if (!entries || typeof entries !== 'object') continue;
+      const map = new Map();
+      for (const [rel, rec] of Object.entries(entries)) {
+        if (typeof rec?.sha256 === 'string' && typeof rec?.mtimeMs === 'number') {
+          map.set(rel, { sha256: rec.sha256, mtime: new Date(rec.mtimeMs) });
+        }
+      }
+      out.set(scope, map);
+    }
+    return out;
+  } catch { return new Map(); }
+}
+
+function savePriorMtimes(captureRoot, scopes) {
+  const path = mtimeSidecarPath(captureRoot);
+  const data = {};
+  for (const [scope, dir] of scopes) {
+    const entries = {};
+    for (const [rel, { sha256: digest, mtime }] of recordTreeMtimes(dir)) {
+      entries[rel] = { sha256: digest, mtimeMs: mtime.getTime() };
+    }
+    data[scope] = entries;
+  }
+  try { writeFileSync(path, `${JSON.stringify(data)}\n`); } catch { /* best-effort cache */ }
 }
 
 /** Keep Git discovery and compiler paths inside the private snapshot boundary;
@@ -930,7 +1078,60 @@ export function materializeSnapshot(snapshot, run, app, cache = null) {
   // The closure check passes over a directory with no manifest, so a package workspace the capture did not write is refused.
   for (const made of packageGpu) if (!existsSync(resolve(made, 'Cargo.toml'))) refuse(`${made}: the captured source generated no package GPU workspace there`);
   // At a stable path, a file written with the live workspace's bytes keeps its time, as a captured file does.
-  if (capture.stable) for (const made of workspaces) keepLiveMtimes(resolve(capture.appDir, relative(dir, made)), made, true);
+  // Files generated only in the capture (for example `.exact/shells/Cargo.toml` whose path points into the
+  // capture checkout, or `Cargo.lock` when no dev build ran yet) keep their prior warm-capture mtime when
+  // their bytes are unchanged so Cargo's fingerprint cache stays valid across warm deploys.
+  if (capture.stable) {
+    const prior = loadPriorMtimes(capture.captureRoot);
+    const scopes = [];
+    for (const made of workspaces) {
+      const scope = unixPath(relative(dir, made));
+      keepLiveMtimes(resolve(capture.appDir, scope), made, true, prior.get(scope) ?? null);
+      scopes.push([scope, made]);
+    }
+    if (app.generated) {
+      const beside = generatedBesideApp(dir);
+      const priorBeside = prior.get('__beside__') ?? null;
+      const besideEntries = {};
+      for (const path of beside) {
+        const rel = unixPath(relative(dir, path));
+        let stamped = false;
+        try {
+          const from = resolve(capture.appDir, rel), live = statSync(from);
+          if (live.isFile() && readFileSync(from).equals(readFileSync(path))) {
+            utimesSync(path, live.atime, live.mtime);
+            stamped = true;
+          }
+        } catch { /* staged only */ }
+        const digest = sha256(readFileSync(path));
+        if (!stamped && priorBeside) {
+          const prev = priorBeside.get(rel);
+          if (prev && prev.sha256 === digest) { utimesSync(path, prev.mtime, prev.mtime); stamped = true; }
+        }
+        if (!stamped) {
+          const ms = Math.trunc(statSync(path).mtimeMs);
+          utimesSync(path, ms / 1000, ms / 1000);
+        }
+        besideEntries[rel] = { sha256: digest, mtimeMs: Math.trunc(statSync(path).mtimeMs) };
+      }
+      if (Object.keys(besideEntries).length) {
+        const existing = loadPriorMtimes(capture.captureRoot);
+        const data = {};
+        for (const [scope, map] of existing) {
+          data[scope] = Object.fromEntries([...map.entries()].map(([k, v]) => [k, { sha256: v.sha256, mtimeMs: v.mtime.getTime() }]));
+        }
+        for (const [scope, made] of scopes) {
+          data[scope] = Object.fromEntries([...recordTreeMtimes(made).entries()].map(([k, v]) => [k, { sha256: v.sha256, mtimeMs: v.mtime.getTime() }]));
+        }
+        data.__beside__ = besideEntries;
+        try { writeFileSync(mtimeSidecarPath(capture.captureRoot), `${JSON.stringify(data)}\n`); } catch { /* best-effort cache */ }
+      } else if (scopes.length) {
+        savePriorMtimes(capture.captureRoot, scopes);
+      }
+    } else if (scopes.length) {
+      savePriorMtimes(capture.captureRoot, scopes);
+    }
+  }
   // A game's workspace is one too, written after the install because its graph can name a module package's crate.
   // Preparing it leaves the lock the bake reads: the game's captured lock, or its subset of the captured SDK lock.
   if (manifest.game) inCapture('game/app/shells.mjs', `prepareGame(${JSON.stringify(dir)}, ${JSON.stringify(manifest.game)})`, `${dir}: could not prepare the game's workspace`);

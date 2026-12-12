@@ -160,7 +160,7 @@ package final class RegionTextSource: Sendable {
     package var insets: LineInsets {
         var value = LineInsets()
         value.textIndent = textIndent; value.rtl = direction == 1; value.bases = bases
-        value.edgeStarts = LineInsets.edgeStarts(runs.map { (text: $0.text, start: $0.inlineStart) })
+        (value.edgeStarts, value.spaceEdgeStarts) = LineInsets.collectEdgeStarts(runs.map { (text: $0.text, start: $0.inlineStart) })
         value.cloneSpans = LineInsets.cloneSpans(runs.map { (text: $0.text, clone: $0.cloneEdges) })
         return value
     }

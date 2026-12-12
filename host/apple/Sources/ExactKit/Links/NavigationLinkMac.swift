@@ -94,8 +94,9 @@ package protocol StackSplitting: AnyObject {
     var wanted: Bool { get }
     var onWanted: (() -> Void)? { get set }
     /// What the selected stack shows as a list beside its detail: the root,
-    /// the list's route, the detail the pane shows and the pane's routes.
-    var shownSplit: (root: NodeView, list: NodeView, detail: NodeView?, routes: [NodeView])? { get }
+    /// the primary route, the mounted middle route (for three-column splits),
+    /// the detail the pane shows and the detail pane's routes.
+    var shownSplit: (root: NodeView, list: NodeView, middle: NodeView?, detail: NodeView?, routes: [NodeView])? { get }
     /// Whether the list's header owns the window's title.
     var listOwns: Bool { get }
     /// The window of the controller the owner composed for the split.
@@ -115,6 +116,8 @@ package protocol StackSplitting: AnyObject {
     var emphasizedRow: NodeView? { get }
     /// The list whose row pushes the detail.
     var table: UInt32? { get }
+    /// Whether `id` is a split column's list (primary or middle).
+    func ownsSplitTable(_ id: UInt32) -> Bool
     /// The split's painted list, where `node` is what a click on one of its rows presses.
     func paintedRowList(_ node: NodeView) -> UInt32?
     func authored(_ mounted: [NodeView], in home: NSView) -> [NodeView]
@@ -150,7 +153,7 @@ package protocol SidebarHosting: AnyObject {
     func shows(_ node: NodeView) -> Bool?
     /// Whether the sidebar shows this tablist's tabs: no segmented control is made of it.
     func adopts(_ tablist: NodeView) -> Bool
-    /// Registers the sidebar's source list for `types` while one of its rows declares `springload` (LLP 1094.002 D5)
+    /// Registers the sidebar's source list for `types` while a row hears drags or declares `springload` (LLP 1094.002 D5)
     func syncDragTypes(_ types: [NSPasteboard.PasteboardType])
     #if EXACT_AGENT
     func hides(_ node: NodeView) -> Bool
@@ -313,7 +316,7 @@ package final class NoSplit: StackSplitting {
     package var active: Bool { false }
     package var wanted: Bool { false }
     package var onWanted: (() -> Void)?
-    package var shownSplit: (root: NodeView, list: NodeView, detail: NodeView?, routes: [NodeView])? { nil }
+    package var shownSplit: (root: NodeView, list: NodeView, middle: NodeView?, detail: NodeView?, routes: [NodeView])? { nil }
     package var listOwns: Bool { false }
     package var window: NSWindow? { nil }
     package var liftedPanes: [NSView] { [] }
@@ -324,6 +327,7 @@ package final class NoSplit: StackSplitting {
     package var hasInspector: Bool { false }
     package var emphasizedRow: NodeView? { nil }
     package var table: UInt32? { nil }
+    package func ownsSplitTable(_ id: UInt32) -> Bool { false }
     package func paintedRowList(_ node: NodeView) -> UInt32? { nil }
     package func authored(_ mounted: [NodeView], in home: NSView) -> [NodeView] { mounted }
     package func deselected(_ list: UInt32) {}

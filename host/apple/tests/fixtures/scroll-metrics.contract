@@ -1,0 +1,96 @@
+component App
+  state resizedFeed: number[] = []
+  state feed: number[] = []
+  state feedEvent: number[] = []
+  state feedInside: number[] = []
+  state horiz: number[] = []
+  state horizEvent: number[] = []
+  state horizInside: number[] = []
+  state fit: number[] = []
+  state autoBox: number[] = []
+  state hiddenBox: number[] = []
+  state bordered: number[] = []
+  state vlist: number[] = []
+  state vlistEvent: number[] = []
+  state vlistInside: number[] = []
+  state editor: number[] = []
+  state visNested: number[] = []
+  state popFeed: number[] = []
+  state nones: bool[] = []
+  action onFeedResize(w: number, h: number)
+    resizedFeed = match scrollMetrics("feed") { case some(m) => [m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+  action onFeedScroll(x: number, y: number, e: ScrollEvent)
+    feedEvent = [e.scrollLeft, e.scrollTop, e.scrollWidth, e.scrollHeight, e.clientWidth, e.clientHeight]
+    feedInside = match scrollMetrics("feed") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+  action onHorizScroll(x: number, y: number, e: ScrollEvent)
+    horizEvent = [e.scrollLeft, e.scrollTop, e.scrollWidth, e.scrollHeight, e.clientWidth, e.clientHeight]
+    horizInside = match scrollMetrics("horiz") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+  action onVlistScroll(x: number, y: number, e: ScrollEvent)
+    vlistEvent = [e.scrollLeft, e.scrollTop, e.scrollWidth, e.scrollHeight, e.clientWidth, e.clientHeight]
+    vlistInside = match scrollMetrics("vlist") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+  action openPop
+    showPopover("pop")
+  action closePop
+    hidePopover("pop")
+  action read
+    feed = match scrollMetrics("feed") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    horiz = match scrollMetrics("horiz") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    fit = match scrollMetrics("fit") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    autoBox = match scrollMetrics("auto-box") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    hiddenBox = match scrollMetrics("hidden-box") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    bordered = match scrollMetrics("bordered") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    vlist = match scrollMetrics("vlist") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    editor = match scrollMetrics("editor") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    visNested = match scrollMetrics("vis-nested") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    popFeed = match scrollMetrics("pop-feed") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    nones = [
+      match scrollMetrics("missing") { case some(m) => false, case none => true },
+      match scrollMetrics("disp-none") { case some(m) => false, case none => true },
+      match scrollMetrics("vis-hidden") { case some(m) => false, case none => true },
+      match scrollMetrics("plain") { case some(m) => false, case none => true },
+      match scrollMetrics("clipped") { case some(m) => false, case none => true },
+      match scrollMetrics("pic-auto") { case some(m) => false, case none => true },
+      match scrollMetrics("single") { case some(m) => false, case none => true },
+      match scrollMetrics("rule") { case some(m) => false, case none => true },
+      match scrollMetrics("dlg-feed") { case some(m) => false, case none => true }
+    ]
+  view
+    column width="100%"
+      button "Read" testId="read" press=read
+      button "Open pop" testId="open-pop" press=openPop
+      button "Close pop" testId="close-pop" press=closePop
+      scroll id="feed" testId="feed" width="100%" height=100 scroll=onFeedScroll resize=onFeedResize
+        box width=200 height=600
+      scroll id="horiz" testId="horiz" width=200 height=80 overflow-x="auto" overflow-y="hidden" scroll=onHorizScroll
+        box width=500 height=80 flex-shrink=0
+      scroll id="fit" width=200 height=100
+        box width=200 height=40
+      column id="auto-box" width=200 height=60 overflow-y="auto"
+        box width=200 height=240 flex-shrink=0
+      column id="hidden-box" width=200 height=80 overflow="hidden"
+        box width=200 height=300 flex-shrink=0
+      scroll id="bordered" width=200 height=100 box-sizing="border-box" border-width=10 border-style="solid" overflow="auto"
+        box width=300 height=400 flex-shrink=0
+      list id="vlist" testId="vlist" virtualized=true width=200 height=120 estimated-item-height=40 scroll=onVlistScroll
+        for n in range(4000) key=`r${n}`
+          box height=40
+            text `Row ${n}`
+      textarea id="editor" value="line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16" width=200 height=60
+      scroll id="disp-none" display="none" width=200 height=100
+        box height=300
+      scroll id="vis-hidden" visibility="hidden" width=200 height=100
+        scroll id="vis-nested" visibility="visible" width=100 height=50
+          box width=100 height=150
+      column id="plain" width=200 height=100
+        box height=300
+      column id="clipped" width=200 height=100 overflow="clip"
+        box height=300
+      image id="pic-auto" width=100 height=100 overflow="auto"
+      input id="single" value="single line value long enough" width=120 height=30
+      hr id="rule" overflow="auto"
+      column id="pop" popover="auto" role="dialog" width=220
+        scroll id="pop-feed" width=200 height=100
+          box width=200 height=260
+      dialog id="dlg" role="dialog" width=240
+        scroll id="dlg-feed" width=200 height=100
+          box width=200 height=300

@@ -587,3 +587,23 @@ fn on_a_touch_device_plain_button_arrows_match_linux() {
         );
     }
 }
+
+#[test]
+fn tv_remote_reaches_inline_link_inside_focusable_container() {
+    let source = r#"component App
+  view
+    column width=400 height=300 gap=12 padding=16
+      button "Above" testId="above" width=120 height=40
+      column tabindex=0 testId="holder" width=240 height=40
+        text
+          text "See "
+          text "Docs" href="https://example.com" testId="inline-link"
+      button "Below" testId="below" width=120 height=40
+"#;
+    let mut p = boot_tv(source);
+    p.set_focus(Some(id(&p, "above")), 0.);
+    assert_eq!(arrow(&mut p, "ArrowDown"), "inline-link");
+    assert_eq!(arrow(&mut p, "ArrowDown"), "below");
+    assert_eq!(arrow(&mut p, "ArrowUp"), "inline-link");
+    assert_eq!(arrow(&mut p, "ArrowUp"), "above");
+}

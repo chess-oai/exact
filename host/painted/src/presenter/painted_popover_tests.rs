@@ -283,13 +283,12 @@ component App
     assert!(p.alert_root().is_none());
 }
 
-/// While a native alert (`showModal` or `popover="manual" role="alertdialog"`)
-/// or an in-page painted modal dialog is open, showing a painted non-menu
-/// popover (with or without a `toggle` listener, `auto` or `manual`) is refused
-/// by name before anything closes and before any eager `toggle` runs. A native
-/// menu in the slot does not block it.
+/// While a native modal alert or an in-page painted modal dialog is open,
+/// showing a painted non-menu popover keeps the modal dialog open and stacks
+/// the popover in the page's top layer; a non-modal `popover="auto"
+/// role="alertdialog"` or native menu is replaced as an `auto` popover (#3179).
 #[test]
-fn painted_popover_refused_while_alert_or_modal_is_open() {
+fn painted_popover_stacks_with_alert_or_modal_without_closing_it() {
     let source = r##"component App
   state shown = "closed"
   state closes = 0
@@ -368,7 +367,8 @@ fn painted_popover_refused_while_alert_or_modal_is_open() {
 "##;
     let mut p = boot_windowed(source);
 
-    // 1. Native `showModal` confirmation open in the window slot.
+    // 1. Native `showModal` confirmation open in the window slot: painted
+    // popovers open in the page without closing the modal confirmation.
     tap(&mut p, "ask-confirm");
     assert_eq!(
         p.surface().map(|s| (s.kind, s.node)),
@@ -376,11 +376,8 @@ fn painted_popover_refused_while_alert_or_modal_is_open() {
     );
     show_popover(&mut p, "note");
     assert_eq!(
-        count_journal(
-            &p,
-            "popover \"note\" refused: an alert or a modal dialog is open"
-        ),
-        1,
+        count_journal(&p, "refused"),
+        0,
         "journal: {:?}",
         journal_lines(&p)
     );
@@ -390,22 +387,27 @@ fn painted_popover_refused_while_alert_or_modal_is_open() {
         "confirmation stayed open"
     );
     assert_eq!(slot(&p, "modalClosed"), Some(Value::Number(0.)));
-    assert_eq!(slot(&p, "noteEvents"), Some(Value::Number(0.)));
-    assert_eq!(slot(&p, "shown"), Some(Value::str("closed")));
+    assert_eq!(slot(&p, "noteEvents"), Some(Value::Number(1.)));
+    assert_eq!(slot(&p, "shown"), Some(Value::str("open")));
     assert_eq!(slot(&p, "closes"), Some(Value::Number(0.)));
-    assert!(p.alert_root().is_none());
+    assert_eq!(p.alert_roots(), vec![named(&p, "note")]);
+    assert!(p.top_inert(named(&p, "note")));
 
     show_popover(&mut p, "quiet");
-    assert_eq!(
-        count_journal(
-            &p,
-            "popover \"quiet\" refused: an alert or a modal dialog is open"
-        ),
-        1
-    );
+    assert_eq!(count_journal(&p, "refused"), 0);
     assert_eq!(p.surface().map(|s| s.node), Some(named(&p, "confirm")));
     assert_eq!(slot(&p, "modalClosed"), Some(Value::Number(0.)));
-    assert!(p.alert_root().is_none());
+    assert_eq!(slot(&p, "shown"), Some(Value::str("closed")));
+    assert_eq!(slot(&p, "closes"), Some(Value::Number(1.)));
+    assert_eq!(p.alert_roots(), vec![named(&p, "quiet")]);
+
+    // Back dismisses the newer popover first while keeping the confirmation open.
+    assert!(p.system_back(0.5));
+    p.run_commands(|| ());
+    p.frame();
+    assert!(p.alert_roots().is_empty());
+    assert_eq!(p.surface().map(|s| s.node), Some(named(&p, "confirm")));
+    assert_eq!(slot(&p, "modalClosed"), Some(Value::Number(0.)));
 
     // A `popover="manual"` opens as an in-page manual overlay without closing
     // the open confirmation, and stays inert behind it (#3617).
@@ -424,75 +426,57 @@ fn painted_popover_refused_while_alert_or_modal_is_open() {
     assert!(p.surface().is_none());
     assert_eq!(slot(&p, "modalClosed"), Some(Value::Number(1.)));
 
-    // 2. Native `popover="auto" role="alertdialog"` open in the window slot
-    // (`kind == Alert`, `modal == false`).
+    // 2. Native `popover="auto" role="alertdialog"` (`modal == false`) is an
+    // `auto` popover, so another `popover="auto"` replaces it.
     tap(&mut p, "ask-pop-alert");
     assert_eq!(
         p.surface().map(|s| (s.kind, s.node)),
         Some((top::SurfaceKind::Alert, named(&p, "pop-alert")))
     );
     show_popover(&mut p, "note");
-    assert_eq!(
-        count_journal(
-            &p,
-            "popover \"note\" refused: an alert or a modal dialog is open"
-        ),
-        2
+    assert_eq!(count_journal(&p, "refused"), 0);
+    assert!(
+        p.surface().is_none(),
+        "auto alertdialog popover was replaced"
     );
-    assert_eq!(
-        p.surface().map(|s| s.node),
-        Some(named(&p, "pop-alert")),
-        "popover confirmation stayed open"
-    );
-    assert_eq!(slot(&p, "popAlertClosed"), Some(Value::Number(0.)));
-    assert_eq!(slot(&p, "noteEvents"), Some(Value::Number(0.)));
-    assert!(p.alert_root().is_none());
-
-    show_popover(&mut p, "quiet");
-    assert_eq!(
-        count_journal(
-            &p,
-            "popover \"quiet\" refused: an alert or a modal dialog is open"
-        ),
-        2
-    );
-    assert_eq!(p.surface().map(|s| s.node), Some(named(&p, "pop-alert")));
-    assert_eq!(slot(&p, "popAlertClosed"), Some(Value::Number(0.)));
-    assert!(p.alert_root().is_none());
-
-    hide_popover(&mut p, "pop-alert");
-    assert!(p.surface().is_none());
     assert_eq!(slot(&p, "popAlertClosed"), Some(Value::Number(1.)));
+    assert_eq!(p.alert_roots(), vec![named(&p, "note")]);
+    hide_popover(&mut p, "note");
+    assert!(p.alert_roots().is_empty());
 
-    // 3. Painted modal dialog open in the page (`alert_inert()`).
+    // 3. Painted modal dialog open in the page (`alert_inert()`): painted
+    // popovers open above it without closing the modal dialog.
     tap(&mut p, "ask-painted-modal");
     assert!(p.surface().is_none());
     assert!(p.alert_inert());
     assert_eq!(p.alert_root(), Some(named(&p, "painted-modal")));
 
     tap(&mut p, "modal-open-note");
-    assert_eq!(
-        count_journal(
-            &p,
-            "popover \"note\" refused: an alert or a modal dialog is open"
-        ),
-        3
-    );
+    assert_eq!(count_journal(&p, "refused"), 0);
     assert!(p.alert_inert());
     assert_eq!(p.alert_root(), Some(named(&p, "painted-modal")));
+    assert_eq!(
+        p.alert_roots(),
+        vec![named(&p, "painted-modal"), named(&p, "note")]
+    );
+    assert!(p.top_inert(named(&p, "note")));
     assert_eq!(slot(&p, "paintedClosed"), Some(Value::Number(0.)));
-    assert_eq!(slot(&p, "noteEvents"), Some(Value::Number(0.)));
 
     tap(&mut p, "modal-open-quiet");
-    assert_eq!(
-        count_journal(
-            &p,
-            "popover \"quiet\" refused: an alert or a modal dialog is open"
-        ),
-        3
-    );
+    assert_eq!(count_journal(&p, "refused"), 0);
     assert!(p.alert_inert());
     assert_eq!(p.alert_root(), Some(named(&p, "painted-modal")));
+    assert_eq!(
+        p.alert_roots(),
+        vec![named(&p, "painted-modal"), named(&p, "quiet")]
+    );
+    assert_eq!(slot(&p, "paintedClosed"), Some(Value::Number(0.)));
+
+    // Back closes only the stacked popover, leaving the modal dialog open.
+    assert!(p.system_back(1.5));
+    p.run_commands(|| ());
+    p.frame();
+    assert_eq!(p.alert_roots(), vec![named(&p, "painted-modal")]);
     assert_eq!(slot(&p, "paintedClosed"), Some(Value::Number(0.)));
 
     show_popover(&mut p, "manual-note");
@@ -519,12 +503,11 @@ fn painted_popover_refused_while_alert_or_modal_is_open() {
     assert!(p.surface().is_none(), "menu was replaced");
     assert_eq!(p.alert_root(), Some(named(&p, "note")));
     assert_eq!(slot(&p, "shown"), Some(Value::str("open")));
-    assert_eq!(slot(&p, "noteEvents"), Some(Value::Number(1.)));
 }
 
 /// An unpainted non-menu popover is refused with the amended message; a painted
-/// popover of button rows stays a native menu; an unavailable painted popover
-/// reports a popover refusal rather than a `showModal` refusal.
+/// `role="menu"` popover of button rows stays a native menu; an unavailable
+/// painted popover reports a popover refusal rather than a `showModal` refusal.
 #[test]
 fn unpainted_popover_refused_and_painted_menu_stays_native() {
     let source = r##"component App
@@ -545,7 +528,7 @@ fn unpainted_popover_refused_and_painted_menu_stays_native() {
         text "Inert"
       column id="bare" popover="auto" position="absolute" left=24 top=220 width=200 padding=12
         text "No background written"
-      column id="painted-menu" popover="auto" background-color="#1f2937"
+      column id="painted-menu" popover="auto" role="menu" background-color="#1f2937"
         button press=pick("a") popovertarget="painted-menu" popovertargetaction="hide"
           text "Alpha"
         button press=pick("b") popovertarget="painted-menu" popovertargetaction="hide"
@@ -561,7 +544,7 @@ fn unpainted_popover_refused_and_painted_menu_stays_native() {
     assert_eq!(
         count_journal(
             &p,
-            "popover \"bare\" refused: this host presents an alert-shaped alertdialog (text, one cancel, at most three buttons) and a menu popover (button rows); this host presents an authored dialog or popover only when its author painted its surface (a background colour or image, LLP 1035.001 D11); a chooser, a plain dialog and an unpainted popover that is no menu are not built (LLP 1115.001 D10)"
+            "popover \"bare\" refused: this host presents an alert-shaped alertdialog (text, one cancel, at most three buttons), an authored dialog and a menu popover (button rows); this host presents an authored popover only when its author painted its surface (a background colour or image, LLP 1035.001 D11); a chooser and an unpainted popover that is no menu are not built (LLP 1115.001 D10)"
         ),
         1,
         "journal: {:?}",
@@ -596,11 +579,10 @@ fn unpainted_popover_refused_and_painted_menu_stays_native() {
 }
 
 /// When an alert or modal dialog is open and an initially unpainted popover
-/// activates a background class in its eager `toggle` handler, `present` still
-/// refuses it by name and delivers its closing `toggle` instead of opening it
-/// in the page. When no alert or modal is open, that same popover opens.
+/// activates a background class in its eager `toggle` handler, `present` opens
+/// it in the page while keeping the alert or modal dialog open (#3179).
 #[test]
-fn toggle_painted_popover_refused_when_alert_or_modal_was_open() {
+fn toggle_painted_popover_opens_while_alert_or_modal_is_open() {
     let source = r##"style Painted
   background-color="#1f2937"
 
@@ -659,20 +641,20 @@ component App
     );
     show_popover(&mut p, "lazy-auto");
     assert_eq!(
-        count_journal(
-            &p,
-            "popover \"lazy-auto\" refused: an alert or a modal dialog is open"
-        ),
-        1,
+        count_journal(&p, "refused"),
+        0,
         "journal: {:?}",
         journal_lines(&p)
     );
-    assert!(
-        !p.alert_roots().contains(&named(&p, "lazy-auto")),
-        "lazy-auto must not remain open in the page"
+    assert_eq!(
+        p.surface().map(|s| s.node),
+        Some(named(&p, "confirm")),
+        "confirmation stayed open"
     );
-    assert_eq!(slot(&p, "autoState"), Some(Value::str("closed")));
-    assert_eq!(slot(&p, "autoCloses"), Some(Value::Number(1.)));
+    assert_eq!(p.alert_roots(), vec![named(&p, "lazy-auto")]);
+    assert!(p.top_inert(named(&p, "lazy-auto")));
+    assert_eq!(slot(&p, "autoState"), Some(Value::str("open")));
+    assert_eq!(slot(&p, "autoCloses"), Some(Value::Number(0.)));
 
     // 2. Native confirmation open, then `manual` popover opens in the page
     // without closing the confirmation and stays inert behind it (#3617).
@@ -684,10 +666,7 @@ component App
     );
     show_popover(&mut p, "lazy-manual");
     assert_eq!(
-        count_journal(
-            &p,
-            "popover \"lazy-manual\" refused: an alert or a modal dialog is open"
-        ),
+        count_journal(&p, "refused"),
         0,
         "journal: {:?}",
         journal_lines(&p)
@@ -709,20 +688,18 @@ component App
     assert_eq!(p.alert_root(), Some(named(&p, "painted-modal")));
     show_popover(&mut p, "lazy-auto");
     assert_eq!(
-        count_journal(
-            &p,
-            "popover \"lazy-auto\" refused: an alert or a modal dialog is open"
-        ),
-        1,
+        count_journal(&p, "refused"),
+        0,
         "journal: {:?}",
         journal_lines(&p)
     );
-    assert!(
-        !p.alert_roots().contains(&named(&p, "lazy-auto")),
-        "lazy-auto must not remain open after painted modal"
+    assert_eq!(
+        p.alert_roots(),
+        vec![named(&p, "painted-modal"), named(&p, "lazy-auto")]
     );
-    assert_eq!(slot(&p, "autoState"), Some(Value::str("closed")));
-    assert_eq!(slot(&p, "autoCloses"), Some(Value::Number(1.)));
+    assert!(p.top_inert(named(&p, "lazy-auto")));
+    assert_eq!(slot(&p, "autoState"), Some(Value::str("open")));
+    assert_eq!(slot(&p, "autoCloses"), Some(Value::Number(0.)));
 
     // 4. With no alert or modal open (fresh presenter), the toggle-painted popover opens cleanly.
     let mut p = boot_plan(&plan);
@@ -865,19 +842,20 @@ fn painted_lazy_menu_from_modal_preserves_native_menu_path() {
     assert!(p.top_inert(named(&p, "lazy-manual-menu")));
     assert_eq!(count_journal(&p, "refused"), 0);
 
-    // 4. Painted `role="menu"` that mounts no rows is still refused and never opens in the page.
+    // 4. Painted `role="menu"` that mounts no rows opens as a painted popover
+    // above the painted modal while keeping the modal open (#3179).
     let mut p = boot_plan(&plan);
     tap(&mut p, "ask-painted-modal");
     tap(&mut p, "open-empty-menu");
     assert!(p.surface().is_none());
-    assert!(!p.alert_roots().contains(&named(&p, "empty-menu")));
-    assert_eq!(slot(&p, "emptyOpen"), Some(Value::Bool(false)));
     assert_eq!(
-        count_journal(
-            &p,
-            "popover \"empty-menu\" refused: an alert or a modal dialog is open"
-        ),
-        1,
+        p.alert_roots(),
+        vec![named(&p, "painted-modal"), named(&p, "empty-menu")]
+    );
+    assert_eq!(slot(&p, "emptyOpen"), Some(Value::Bool(true)));
+    assert_eq!(
+        count_journal(&p, "refused"),
+        0,
         "journal: {:?}",
         journal_lines(&p)
     );
@@ -895,34 +873,25 @@ fn painted_lazy_menu_from_modal_preserves_native_menu_path() {
     assert_eq!(slot(&p, "emptyManualOpen"), Some(Value::Bool(true)));
     assert_eq!(count_journal(&p, "refused"), 0);
 
-    // 6. Painted `role="menu"` with no `toggle` listener and no rows keeps an open confirmation intact.
+    // 6. Painted `role="menu"` with no `toggle` listener and no rows opens in
+    // the page while keeping an open confirmation intact.
     let mut p = boot_plan(&plan);
     tap(&mut p, "ask-confirm");
     show_popover(&mut p, "quiet-empty-menu");
     assert_eq!(p.surface().map(|s| s.node), Some(named(&p, "confirm")));
     assert_eq!(slot(&p, "confirmClosed"), Some(Value::Number(0.)));
-    assert_eq!(
-        count_journal(
-            &p,
-            "popover \"quiet-empty-menu\" refused: an alert or a modal dialog is open"
-        ),
-        1
-    );
+    assert_eq!(p.alert_roots(), vec![named(&p, "quiet-empty-menu")]);
+    assert_eq!(count_journal(&p, "refused"), 0);
 
-    // 7. An unroled lazy painted card is still refused early without closing an open confirmation.
+    // 7. An unroled lazy painted card opens in the page while keeping an open confirmation intact.
     let mut p = boot_plan(&plan);
     tap(&mut p, "ask-confirm");
     show_popover(&mut p, "lazy-card");
     assert_eq!(p.surface().map(|s| s.node), Some(named(&p, "confirm")));
     assert_eq!(slot(&p, "confirmClosed"), Some(Value::Number(0.)));
-    assert_eq!(slot(&p, "lazyCardEvents"), Some(Value::Number(0.)));
-    assert_eq!(
-        count_journal(
-            &p,
-            "popover \"lazy-card\" refused: an alert or a modal dialog is open"
-        ),
-        1
-    );
+    assert_eq!(slot(&p, "lazyCardEvents"), Some(Value::Number(1.)));
+    assert_eq!(p.alert_roots(), vec![named(&p, "lazy-card")]);
+    assert_eq!(count_journal(&p, "refused"), 0);
 }
 
 #[test]
@@ -972,3 +941,374 @@ fn surface_json_lists_every_open_painted_popover_and_narrows_to_active_modal() {
     assert_eq!(modal["modal"], true);
     assert_eq!(open_nodes(&modal), vec![dlg]);
 }
+
+/// On Android (and desktop overlays), an author-painted popover without
+/// `role="menu"` / `role="listbox"` opens as the author's card in the page even
+/// when all of its children are buttons, and a popover with text beside a
+/// button never drops the text to become a button-only native menu
+/// (expo/exact#3179). Unpainted button-only popovers and painted `role="menu"`
+/// popovers with menu rows remain native menus.
+#[test]
+fn painted_card_of_buttons_and_text_beside_button_open_in_page() {
+    let source = r##"component App
+  state picked = ""
+  action pick(name: string)
+    picked = name
+  view
+    column width=360 height=640 padding=16 gap=10
+      button popovertarget="button-card" testId="open-button-card" width=180 height=36
+        text "Button card"
+      button popovertarget="text-and-button" testId="open-text-and-button" width=180 height=36
+        text "Text and button"
+      button popovertarget="bare-text-and-button" testId="open-bare-mixed" width=180 height=36
+        text "Bare mixed"
+      button popovertarget="bare-menu" testId="open-bare-menu" width=180 height=36
+        text "Bare menu"
+      button popovertarget="extra-text-menu" testId="open-extra-text-menu" width=180 height=36
+        text "Extra text menu"
+      box contextPopover="context-card" testId="sentence" width=180 height=36
+        text "Long-press sentence"
+      column id="button-card" popover="auto" position="absolute" left=24 top=340 background-color="#1f2937" padding=12 gap=8 width=220 testId="button-card"
+        button press=pick("highlight") popovertarget="button-card" popovertargetaction="hide" testId="card-highlight" height=36
+          text "Highlight"
+        button press=pick("copy") popovertarget="button-card" popovertargetaction="hide" testId="card-copy" height=36
+          text "Copy"
+      column id="text-and-button" popover="auto" background-color="#1f2937" padding=12 gap=8 width=220 testId="text-and-button"
+        text "A word's definition" testId="card-note" color="#ffffff"
+        button press=pick("listen") testId="card-listen" height=36
+          text "Listen"
+      column id="bare-text-and-button" popover="auto"
+        text "Unpainted note" testId="bare-note"
+        button press=pick("bare-ok") popovertarget="bare-text-and-button" popovertargetaction="hide" testId="bare-ok"
+          text "OK"
+      column id="bare-menu" popover="auto"
+        button press=pick("cut") popovertarget="bare-menu" popovertargetaction="hide"
+          text "Cut"
+        hr
+        button press=pick("paste") popovertarget="bare-menu" popovertargetaction="hide"
+          text "Paste"
+      column id="extra-text-menu" popover="auto" role="menu" background-color="#1f2937" padding=12 gap=8 width=220
+        text "Heading" testId="menu-heading" color="#ffffff"
+        text "Second line breaks menu shape" testId="menu-extra" color="#ffffff"
+        button press=pick("extra") testId="menu-extra-btn" height=36
+          text "Act"
+      row id="context-card" popover="auto" background-color="#111827" padding=8 gap=8 width=200 testId="context-card"
+        button press=pick("ctx-a") popovertarget="context-card" popovertargetaction="hide" testId="ctx-a" height=32
+          text "Mark"
+        button press=pick("ctx-b") popovertarget="context-card" popovertargetaction="hide" testId="ctx-b" height=32
+          text "Share"
+"##;
+    let plan = crate::test_plan(source);
+
+    // 1. Windowed (Android): painted card of buttons opens in-page, not native menu.
+    let mut p = boot_plan(&plan);
+    tap(&mut p, "open-button-card");
+    assert!(
+        p.surface().is_none(),
+        "painted card must not open as native menu"
+    );
+    assert_eq!(p.alert_root(), Some(named(&p, "button-card")));
+    assert!(p.rect_of(id(&p, "card-highlight")).is_some());
+    assert!(p.rect_of(id(&p, "card-copy")).is_some());
+    tap(&mut p, "card-copy");
+    assert_eq!(slot(&p, "picked"), Some(Value::str("copy")));
+    assert!(p.alert_root().is_none());
+
+    // 2. Painted contextPopover of buttons opens in-page at the long-press point.
+    let (sx, sy, sw, sh) = p.rect_of(id(&p, "sentence")).unwrap();
+    assert!(p.long_press(sx + sw / 2., sy + sh / 2., 10.));
+    p.run_commands(|| ());
+    p.frame();
+    assert!(
+        p.surface().is_none(),
+        "painted context card must stay in-page"
+    );
+    assert_eq!(p.alert_root(), Some(named(&p, "context-card")));
+    tap(&mut p, "ctx-a");
+    assert_eq!(slot(&p, "picked"), Some(Value::str("ctx-a")));
+
+    // 3. Painted card with text beside a button shows BOTH text and button in-page.
+    tap(&mut p, "open-text-and-button");
+    assert!(
+        p.surface().is_none(),
+        "text beside button is not a native menu"
+    );
+    assert_eq!(p.alert_root(), Some(named(&p, "text-and-button")));
+    assert!(
+        p.rect_of(id(&p, "card-note"))
+            .is_some_and(|r| r.2 > 0. && r.3 > 0.),
+        "text beside button must be laid out and painted"
+    );
+    assert!(
+        p.rect_of(id(&p, "card-listen"))
+            .is_some_and(|r| r.2 > 0. && r.3 > 0.),
+        "button beside text must be laid out and painted"
+    );
+    let names: Vec<String> = p.access_tree().0.into_iter().map(|n| n.name).collect();
+    assert!(
+        names.iter().any(|n| n.contains("A word's definition"))
+            && names.iter().any(|n| n == "Listen"),
+        "both text and button must appear in access tree: {names:?}"
+    );
+    tap(&mut p, "card-listen");
+    assert_eq!(slot(&p, "picked"), Some(Value::str("listen")));
+    assert!(p.system_back(20.));
+    p.run_commands(|| ());
+    p.frame();
+
+    // 4. Unpainted popover with text beside a button is NOT coerced to a button-only menu.
+    tap(&mut p, "open-bare-mixed");
+    assert!(p.surface().is_none());
+    assert!(p.alert_root().is_none());
+    assert_eq!(
+        count_journal(&p, "popover \"bare-text-and-button\" refused"),
+        1
+    );
+
+    // 5. Unpainted button-only popover (with hr) still opens as a native menu.
+    tap(&mut p, "open-bare-menu");
+    assert_eq!(
+        p.surface().map(|s| (s.kind, s.node)),
+        Some((top::SurfaceKind::Menu, named(&p, "bare-menu")))
+    );
+    assert!(p.system_back(30.));
+    p.run_commands(|| ());
+    p.frame();
+
+    // 6. Painted `role="menu"` with a second text row falls back in-page instead of dropping it.
+    tap(&mut p, "open-extra-text-menu");
+    assert!(p.surface().is_none());
+    assert_eq!(p.alert_root(), Some(named(&p, "extra-text-menu")));
+    assert!(p.rect_of(id(&p, "menu-heading")).is_some());
+    assert!(p.rect_of(id(&p, "menu-extra")).is_some());
+    assert!(p.rect_of(id(&p, "menu-extra-btn")).is_some());
+
+    // 7. Desktop overlays also keep painted cards in-page and show both text and button for mixed popovers.
+    let mut p = boot_plan(&plan);
+    p.serve_overlays();
+    p.frame();
+    tap(&mut p, "open-button-card");
+    assert!(p.surface().is_none());
+    assert_eq!(p.alert_root(), Some(named(&p, "button-card")));
+    tap(&mut p, "open-bare-mixed");
+    assert!(p.surface().is_none());
+    assert_eq!(p.alert_root(), Some(named(&p, "bare-text-and-button")));
+    assert!(p.rect_of(id(&p, "bare-note")).is_some());
+    assert!(p.rect_of(id(&p, "bare-ok")).is_some());
+}
+
+/// Outside light-dismiss on an in-page popover waits for a completed tap on
+/// `pointer_up` (matching Chromium / HTML) rather than closing on finger-down,
+/// so starting a scroll or drag leaves the popover open (expo/exact#3179).
+#[test]
+fn outside_press_closes_in_page_popover_only_on_completed_tap() {
+    let source = r##"component App
+  state word = ""
+  state closes = 0
+  state pokes = 0
+  action define(w: string)
+    word = w
+    showPopover("card")
+  action poke
+    pokes = pokes + 1
+  action toggled(event: ToggleEvent)
+    if event.newState == "closed"
+      closes = closes + 1
+  view
+    column width=360 height=640 padding=16 gap=12
+      button popovertarget="card" testId="invoker" width=140 height=36
+        text "Toggle card"
+      button press=define("alpha") testId="word-a" width=140 height=36
+        text "Alpha"
+      button press=define("beta") testId="word-b" width=140 height=36
+        text "Beta"
+      button press=poke testId="poke" width=140 height=36
+        text "Poke"
+      column id="card" popover="auto" toggle=toggled position="absolute" left=24 top=320 width=220 height=80 padding=12 background-color="#1f2937" testId="card"
+        text `Card: ${word}` color="#ffffff" testId="card-text"
+"##;
+    let mut p = boot_windowed(source);
+    p.set_pointer_kind(PointerKind::Touch);
+
+    let center = |p: &mut Presenter<()>, tid: &str| {
+        let view = id(p, tid);
+        let (x, y, w, h) = p.rect_of(view).expect("drawn");
+        (x + w / 2., y + h / 2.)
+    };
+    let card = named(&p, "card");
+
+    // 1. Finger-down outside does NOT close the popover; `pointer_cancel`
+    //    (as Android sends when scrolling takes the touch) keeps it open.
+    tap(&mut p, "word-a");
+    assert_eq!(p.alert_root(), Some(card));
+    let (px, py) = center(&mut p, "poke");
+    p.pointer_down(px, py, 10.).unwrap();
+    p.run_commands(|| ());
+    assert_eq!(
+        p.alert_root(),
+        Some(card),
+        "finger-down outside must not close popover"
+    );
+    assert_eq!(slot(&p, "closes"), Some(Value::Number(0.)));
+    p.pointer_cancel(20.).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    assert_eq!(
+        p.alert_root(),
+        Some(card),
+        "cancelled scroll start must keep popover open"
+    );
+    assert_eq!(slot(&p, "pokes"), Some(Value::Number(0.)));
+
+    // 2. Touch drag past slop outside (even returning to origin before lift)
+    //    keeps the popover open.
+    p.pointer_down(px, py, 30.).unwrap();
+    p.pointer_move(px, py + 40., 40.).unwrap();
+    p.pointer_move(px, py, 50.).unwrap();
+    p.pointer_up(px, py, 60.).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    assert_eq!(
+        p.alert_root(),
+        Some(card),
+        "drag past slop must keep popover open"
+    );
+    assert_eq!(slot(&p, "pokes"), Some(Value::Number(0.)));
+
+    // 3. Android reader touch with non-zero crossing keeps the popover open.
+    p.reader_touch_with_crossing(0, (px, py), "touch", (70., 70.), None)
+        .unwrap();
+    p.reader_touch_with_crossing(2, (px, py + 24.), "touch", (80., 80.), Some(4))
+        .unwrap();
+    p.reader_touch_with_crossing(1, (px, py + 24.), "touch", (90., 90.), Some(4))
+        .unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    assert_eq!(
+        p.alert_root(),
+        Some(card),
+        "reader scroll crossing must keep popover open"
+    );
+
+    // 4. Completed touch tap outside (within slop) closes the popover on up AND
+    //    activates the button underneath.
+    p.pointer_down(px, py, 100.).unwrap();
+    assert_eq!(p.alert_root(), Some(card), "still open on finger-down");
+    p.pointer_up(px + 1., py + 1., 120.).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    assert!(
+        p.alert_root().is_none(),
+        "completed tap outside closes popover"
+    );
+    assert_eq!(slot(&p, "closes"), Some(Value::Number(1.)));
+    assert_eq!(slot(&p, "pokes"), Some(Value::Number(1.)));
+
+    // 5. Completed tap on a second word closes the old opening and re-opens on
+    //    the second word in one tap.
+    tap(&mut p, "word-a");
+    assert_eq!(slot(&p, "word"), Some(Value::str("alpha")));
+    let (bx, by) = center(&mut p, "word-b");
+    p.pointer_down(bx, by, 140.).unwrap();
+    assert_eq!(p.alert_root(), Some(card));
+    p.pointer_up(bx, by, 160.).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    assert_eq!(p.alert_root(), Some(card), "word-b reopened the card");
+    assert_eq!(slot(&p, "word"), Some(Value::str("beta")));
+    // Closing and reopening the same popover in one turn coalesces its queued
+    // toggle task (HTML's popover toggle event coalescing), so closes stays 1.
+    assert_eq!(slot(&p, "closes"), Some(Value::Number(1.)));
+
+    // 6. Completed tap on empty viewport space (`contact == None`) closes on up.
+    p.pointer_down(340., 600., 180.).unwrap();
+    assert_eq!(
+        p.alert_root(),
+        Some(card),
+        "empty-space down must not close yet"
+    );
+    p.pointer_up(340., 600., 200.).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    assert!(
+        p.alert_root().is_none(),
+        "empty-space completed tap closes popover"
+    );
+
+    // 6b. Reader lift-only crossings (`contact == None`) keep the popover open,
+    //     while a sub-slop reader lift (`Some(0)`) still dismisses even past local slop.
+    p.set_pointer_kind(PointerKind::Touch);
+    tap(&mut p, "word-a");
+    assert_eq!(p.alert_root(), Some(card));
+    for (i, crossing) in [4, 32, 64].into_iter().enumerate() {
+        let t = 201. + i as f64 * 4.;
+        p.reader_touch_with_crossing(0, (340., 600.), "touch", (t, t), None)
+            .unwrap();
+        p.reader_touch_with_crossing(1, (340., 624.), "touch", (t + 2., t + 2.), Some(crossing))
+            .unwrap();
+        p.run_commands(|| ());
+        p.frame();
+        assert_eq!(
+            p.alert_root(),
+            Some(card),
+            "reader lift crossing {crossing} must keep popover open"
+        );
+    }
+    p.reader_touch_with_crossing(0, (340., 600.), "touch", (214., 214.), None)
+        .unwrap();
+    p.reader_touch_with_crossing(1, (340., 612.), "touch", (216., 216.), Some(0))
+        .unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    assert!(
+        p.alert_root().is_none(),
+        "sub-slop reader lift (crossing=0) still dismisses popover"
+    );
+
+    // 7. Mouse drag starting inside popover and releasing outside (and vice
+    //    versa) keeps the popover open (HTML `sameTarget`); invoker click
+    //    toggles closed once without double-firing.
+    p.set_pointer_kind(PointerKind::Mouse);
+    tap(&mut p, "word-a");
+    assert_eq!(p.alert_root(), Some(card));
+    let (cx, cy) = center(&mut p, "card");
+    p.pointer_down(cx, cy, 220.).unwrap();
+    p.pointer_move(px, py, 230.).unwrap();
+    p.pointer_up(px, py, 240.).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    assert_eq!(
+        p.alert_root(),
+        Some(card),
+        "drag from inside to outside keeps popover open"
+    );
+
+    p.pointer_down(px, py, 250.).unwrap();
+    p.pointer_move(cx, cy, 260.).unwrap();
+    p.pointer_up(cx, cy, 270.).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    assert_eq!(
+        p.alert_root(),
+        Some(card),
+        "drag from outside to inside keeps popover open"
+    );
+
+    let (ix, iy) = center(&mut p, "invoker");
+    p.pointer_down(ix, iy, 280.).unwrap();
+    assert_eq!(
+        p.alert_root(),
+        Some(card),
+        "invoker down keeps popover open"
+    );
+    p.pointer_up(ix, iy, 300.).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    assert!(
+        p.alert_root().is_none(),
+        "invoker click toggles popover closed once"
+    );
+}
+
+#[path = "painted_popover_stack_tests.rs"]
+mod stack_tests;

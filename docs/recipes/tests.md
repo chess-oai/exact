@@ -30,8 +30,8 @@ test "a duplicate stays a draft and the list survives reload"
 | `rotate <orientation>` | [Turn the iOS simulator](ios-driving.md). |
 | `back` | Cancel a dialog, close a `popover="auto"` (painted) or sheet, pop a route, or return to the first Android tab. |
 | `presence allow` (`cancel`, `fail`, `lockout`, `invalidated`) | Answer the user-presence prompt. |
-| `fail`, `pass`, `hold`, `release fetch` · `drop stream` | Fail · clear · park/release · end streams. |
-| `answer fetch`, `answer stream`, `pass stream`, `answer source` | HTTP (`with 200 {…}`), streams (`event`/`bytes`/`end`/`fail`), or source answers. |
+| `fail`, `pass`, `hold`, `release fetch`/`source` · `drop stream` | Fail · clear · park/release · end streams. |
+| `answer fetch`, `answer stream`, `pass stream`, `answer source` | HTTP (`with 200 {…}`), streams (`event`/`bytes`/`end`/`fail`), sources. |
 | `request POST "/items" {…} as grace expect 409` | Use the [app server](rest-backend.md#where-the-server-lives), empty per test. |
 | `size 390x844`, `at "/item/7#moves"`, `epoch`, `time-zone`, `locale`, `seed`, `before data` | Start a test or file. |
 

@@ -8,7 +8,7 @@
 //! the same atom, and new text is a new key.
 
 use crate::block::B;
-use crate::inline::Out;
+use crate::inline::{decode_destination, destination_chars, AtomLink, Out};
 use crate::{CODE, IMAGE, LINK};
 use std::collections::BTreeMap;
 
@@ -34,6 +34,20 @@ pub enum AtomRole {
     Button,
     /// A link.
     Link,
+    /// A token that only shows: read once as part of the text, no stop of
+    /// its own for a screen reader, and no `atompress`.
+    None,
+}
+
+impl AtomRole {
+    /// The wire spelling of this role (`"button"`, `"link"`, or `"none"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Button => "button",
+            Self::Link => "link",
+            Self::None => "none",
+        }
+    }
 }
 
 /// One declared `atom` kind.
@@ -123,6 +137,7 @@ impl Atoms {
                 };
                 let role = match field("role") {
                     Some("link") => AtomRole::Link,
+                    Some("none") => AtomRole::None,
                     _ => AtomRole::Button,
                 };
                 out.kinds.push(AtomKind {
@@ -194,24 +209,59 @@ pub(crate) struct Found {
     pub default: String,
 }
 
+impl Found {
+    pub(crate) fn label<'a>(&'a self, atoms: &'a Atoms, source: &str) -> &'a str {
+        atoms
+            .face(source)
+            .map(|f| f.label.as_str())
+            .filter(|l| !l.is_empty())
+            .unwrap_or(&self.default)
+    }
+}
+
 /// Whether `dest` has a scheme by RFC 3986 §3.1: a letter, then letters,
 /// digits, `+`, `-`, `.`, then `:`; one letter and `:` before `\` or `/` is
 /// a Windows drive.
-fn has_scheme(dest: &str) -> bool {
-    let b = dest.as_bytes();
-    if !b.first().is_some_and(u8::is_ascii_alphabetic) {
+fn has_scheme(mut dest: impl Iterator<Item = char>) -> bool {
+    if !dest.next().is_some_and(|c| c.is_ascii_alphabetic()) {
         return false;
     }
-    let Some(colon) = b
-        .iter()
-        .position(|c| !(c.is_ascii_alphanumeric() || b"+-.".contains(c)))
-    else {
-        return false;
-    };
-    if b[colon] != b':' {
-        return false;
+    let tail = dest.next();
+    if tail == Some(':') {
+        return !matches!(dest.next(), Some('\\' | '/'));
     }
-    !(colon == 1 && matches!(b.get(2), Some(b'\\' | b'/')))
+    let scheme_char = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+    tail.is_some_and(scheme_char) && dest.find(|&c| !scheme_char(c)) == Some(':')
+}
+
+#[derive(Clone, Copy, Default)]
+struct Destination<'a> {
+    text: &'a str,
+    escapes: bool,
+}
+
+impl Destination<'_> {
+    fn starts_with(self, prefix: &str) -> bool {
+        if self.escapes {
+            let mut chars = destination_chars(self.text, true);
+            prefix
+                .chars()
+                .all(|p| chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&p)))
+        } else {
+            self.text
+                .as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix.as_bytes()))
+        }
+    }
+
+    fn into_string(self) -> String {
+        if self.escapes {
+            decode_destination(self.text).into_owned()
+        } else {
+            self.text.to_owned()
+        }
+    }
 }
 
 fn space_before(source: &str, at: usize, line_start: bool) -> bool {
@@ -231,9 +281,21 @@ fn space_after(source: &str, at: usize) -> bool {
 /// The atoms of one block, from the inline pass's output, best first by the
 /// forms' order: scheme links, relative links, prefix tokens; within a form
 /// the earlier start. None crosses a line break or holds another.
-pub(crate) fn recognize(source: &str, content: &[B], out: &Out, atoms: &Atoms) -> Vec<Found> {
+pub(crate) fn recognize(
+    source: &str,
+    content: &[B],
+    out: &Out,
+    atoms: &Atoms,
+    plain_links: Option<&[AtomLink]>,
+) -> Vec<Found> {
+    let markdown = plain_links.is_none();
+    enum Label<'a> {
+        Link(&'a B),
+        Token(String),
+    }
+    // Ranges keep nested candidates from copying the same text repeatedly.
     // (form order, range, kind, href, default label)
-    let mut candidates: Vec<(u8, B, usize, String, String)> = Vec::new();
+    let mut candidates: Vec<(u8, B, usize, Destination<'_>, Label<'_>)> = Vec::new();
     let relative = atoms
         .kinds
         .iter()
@@ -259,52 +321,69 @@ pub(crate) fn recognize(source: &str, content: &[B], out: &Out, atoms: &Atoms) -
         text.push_str(&source[at..inner.end]);
         text
     };
-    for c in &out.constructs {
-        if c.kind & (LINK | IMAGE) == 0 || !source[c.inner.end..].starts_with("](") {
-            continue;
-        }
-        if source[c.outer.clone()].contains('\n') {
-            continue;
-        }
-        let href = c.href.clone().unwrap_or_default();
-        let lower = href.to_ascii_lowercase();
+    let markdown_links = out.constructs.iter().filter_map(|c| {
+        (c.kind & (LINK | IMAGE) != 0
+            && source[c.inner.end..].starts_with("](")
+            && !source[c.outer.clone()].contains('\n'))
+        .then_some((
+            &c.outer,
+            &c.inner,
+            Destination {
+                text: c.href.as_deref().unwrap_or_default(),
+                escapes: false,
+            },
+        ))
+    });
+    let literal_links = plain_links.unwrap_or_default().iter().map(|link| {
+        (
+            &link.outer,
+            &link.inner,
+            Destination {
+                text: &source[link.destination.clone()],
+                escapes: true,
+            },
+        )
+    });
+    for (outer, inner, href) in markdown_links.chain(literal_links) {
         if let Some(kind) = atoms
             .kinds
             .iter()
-            .position(|k| matches!(&k.form, AtomForm::Scheme(s) if lower.starts_with(s.as_str())))
+            .position(|k| matches!(&k.form, AtomForm::Scheme(s) if href.starts_with(s)))
         {
-            candidates.push((0, c.outer.clone(), kind, href, label_of(&c.inner)));
+            candidates.push((0, outer.clone(), kind, href, Label::Link(inner)));
             continue;
         }
         if let Some(kind) = relative {
-            let whole = &source[c.outer.clone()];
-            if !has_scheme(&href)
+            if space_before(source, outer.start, starts.contains(&outer.start))
+                && space_after(source, outer.end)
                 && !href.starts_with("//")
-                && space_before(source, c.outer.start, starts.contains(&c.outer.start))
-                && space_after(source, c.outer.end)
-                && atoms.faces.contains_key(whole)
+                && !has_scheme(destination_chars(href.text, href.escapes))
+                && atoms.faces.contains_key(&source[outer.clone()])
             {
-                candidates.push((1, c.outer.clone(), kind, href, label_of(&c.inner)));
+                candidates.push((1, outer.clone(), kind, href, Label::Link(inner)));
             }
         }
     }
     // Prefix tokens, outside code, links, images, autolinks, bare URLs and
     // footnote references; inside emphasis, strong and strikethrough too, as
     // the reference finds them in its plain text.
-    let mut excluded: Vec<B> = out
-        .constructs
-        .iter()
-        .filter(|c| c.kind & (CODE | LINK | IMAGE) != 0)
-        .map(|c| c.outer.clone())
-        .collect();
-    excluded.extend(
-        out.marks
-            .iter()
-            .filter(|m| m.flags & LINK != 0)
-            .map(|m| m.range.clone()),
-    );
-    excluded.extend(out.footnotes.iter().map(|(r, _)| r.clone()));
-    excluded.retain(|x| !x.is_empty());
+    let mut excluded = Vec::new();
+    if markdown {
+        excluded.extend(
+            out.constructs
+                .iter()
+                .filter(|c| c.kind & (CODE | LINK | IMAGE) != 0)
+                .map(|c| c.outer.clone()),
+        );
+        excluded.extend(
+            out.marks
+                .iter()
+                .filter(|m| m.flags & LINK != 0)
+                .map(|m| m.range.clone()),
+        );
+        excluded.extend(out.footnotes.iter().map(|(r, _)| r.clone()));
+        excluded.retain(|x| !x.is_empty());
+    }
     let overlaps = |r: &B| excluded.iter().any(|x| x.start < r.end && r.start < x.end);
     for (kind, k) in atoms.kinds.iter().enumerate() {
         let AtomForm::Prefix(chars) = &k.form else {
@@ -331,27 +410,63 @@ pub(crate) fn recognize(source: &str, content: &[B], out: &Out, atoms: &Atoms) -
                 {
                     continue;
                 }
-                candidates.push((2, r, kind, String::new(), default));
+                candidates.push((2, r, kind, Destination::default(), Label::Token(default)));
             }
         }
     }
     candidates.sort_by_key(|c| (c.0, c.1.start));
-    let mut found: Vec<Found> = Vec::new();
-    for (_, range, kind, href, default) in candidates {
+    let mut found = BTreeMap::<usize, Found>::new();
+    for (_, range, kind, href, label) in candidates {
+        // Accepted ranges are disjoint, so only the last start before our end can overlap.
         if found
-            .iter()
-            .any(|f| f.range.start < range.end && range.start < f.range.end)
+            .range(..range.end)
+            .next_back()
+            .is_some_and(|(_, f)| range.start < f.range.end)
         {
             continue;
         }
-        found.push(Found {
-            range,
-            kind,
-            href,
-            default,
-        });
+        let default = match label {
+            Label::Link(inner) if markdown => label_of(inner),
+            Label::Link(inner) => source[inner.clone()].to_owned(),
+            Label::Token(text) => text,
+        };
+        let previous = found.insert(
+            range.start,
+            Found {
+                range,
+                kind,
+                href: href.into_string(),
+                default,
+            },
+        );
+        debug_assert!(previous.is_none());
     }
-    found.sort_by_key(|f| f.range.start);
+    found.into_values().collect()
+}
+
+pub(crate) fn recognize_plain(source: &str, atoms: &Atoms) -> Vec<Found> {
+    if atoms.is_empty() {
+        return Vec::new();
+    }
+    let links = atoms
+        .kinds
+        .iter()
+        .any(|k| !matches!(k.form, AtomForm::Prefix(_)));
+    let mut at = 0;
+    let inline = Out::default();
+    let mut found = Vec::new();
+    for line in source.split_inclusive(['\n', '\r']) {
+        let end = at + line.len();
+        let content = at..at + line.trim_end_matches(['\n', '\r']).len();
+        let links = if links && line.contains("](") {
+            crate::inline::scan_atom_links(source, &content)
+        } else {
+            Vec::new()
+        };
+        found.extend(recognize(source, &[content], &inline, atoms, Some(&links)));
+        at = end;
+    }
+    debug_assert_eq!(at, source.len());
     found
 }
 

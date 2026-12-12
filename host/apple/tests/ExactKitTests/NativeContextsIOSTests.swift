@@ -968,5 +968,61 @@ final class NativeContextsIOSTests: XCTestCase {
         p.apply(wireBatch([["op": "style", "id": 4, "style": ["tint_color": [28, 32, 36, 255]]]]))
         XCTAssertEqual(p.menus.imageKey(of: rowView), symbolKeyUntinted, "symbol imageKey ignores raster tint_color")
     }
+
+    /// Updating `position-area` while an anchored UIKit confirmation popover is
+    /// visible updates `permittedArrowDirections` and `canOverlapSourceViewRect`
+    /// (including logical areas resolved after a document-direction flip and
+    /// clearing back to `"none"`), while an unanchored confirmation stays arrowless.
+    func testPositionAreaChangedWhileOpenReanchorsConfirmationSheetAndKeepsUnanchoredArrowless() throws {
+        let (p, controller, scene) = chooser({ Self.providers })
+        defer { p.menus.reset(); window.isHidden = true }
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["position_area": "left", "position_area_authored": "inline-start"]],
+                           ["op": "children", "id": 2, "ids": [3, 4, 5]],
+                           ["op": "frame", "id": 1, "x": 160.0, "y": 180.0, "w": 80.0, "h": 40.0]]))
+        let source = try XCTUnwrap(p.views[1])
+        XCTAssertEqual(p.menus.activate(source), true)
+        let alert = try XCTUnwrap(controller.presentedViewController as? UIAlertController)
+        let presentation = try XCTUnwrap(alert.popoverPresentationController)
+        XCTAssertEqual(presentation.permittedArrowDirections, .right)
+        XCTAssertFalse(presentation.canOverlapSourceViewRect)
+        guard scene else { throw missing("scene", "a presentation completes only in a scene's window") }
+        settle(p) { !p.menus.inTransition }
+
+        // Flip to right (e.g. inline-start resolved in RTL).
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["position_area": "right", "position_area_authored": "inline-start"]],
+                           ["op": "language", "lang": "ar", "dir": "rtl"]]))
+        XCTAssertEqual(presentation.permittedArrowDirections, .left)
+        XCTAssertFalse(presentation.canOverlapSourceViewRect)
+
+        // Switch to center (arrowless, overlap allowed), then top (down arrow, no overlap), then none (UIKit default .any).
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["position_area": "center"]]]))
+        XCTAssertEqual(presentation.permittedArrowDirections, [])
+        XCTAssertTrue(presentation.canOverlapSourceViewRect)
+
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["position_area": "top"]]]))
+        XCTAssertEqual(presentation.permittedArrowDirections, .down)
+        XCTAssertFalse(presentation.canOverlapSourceViewRect)
+
+        p.apply(wireBatch([["op": "style", "id": 2, "style": [:]]]))
+        XCTAssertEqual(presentation.permittedArrowDirections, .any)
+        XCTAssertFalse(presentation.canOverlapSourceViewRect)
+
+        // Dismiss and reopen unanchored (no source view or bar item): stays arrowless when position-area changes.
+        p.menus.reset()
+        settle(p) { controller.presentedViewController == nil && p.menus.confirmation == nil }
+        let pop = try XCTUnwrap(p.views[2])
+        XCTAssertTrue(p.menus.openConfirmation(from: nil, popover: pop, modal: false, dispatchPress: false))
+        let unanchoredAlert = try XCTUnwrap(controller.presentedViewController as? UIAlertController)
+        let unanchoredPres = try XCTUnwrap(unanchoredAlert.popoverPresentationController)
+        XCTAssertEqual(unanchoredPres.permittedArrowDirections, [])
+        XCTAssertFalse(unanchoredPres.canOverlapSourceViewRect)
+        settle(p) { !p.menus.inTransition }
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["position_area": "top"]]]))
+        XCTAssertEqual(unanchoredPres.permittedArrowDirections, [], "unanchored confirmation must stay arrowless")
+        XCTAssertFalse(unanchoredPres.canOverlapSourceViewRect)
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["position_area": "center"]]]))
+        XCTAssertEqual(unanchoredPres.permittedArrowDirections, [], "unanchored confirmation must stay arrowless for center too")
+        XCTAssertFalse(unanchoredPres.canOverlapSourceViewRect)
+    }
 }
 #endif

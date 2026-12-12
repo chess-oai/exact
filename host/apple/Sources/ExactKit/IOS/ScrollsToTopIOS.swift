@@ -36,6 +36,9 @@ extension Presenter {
 
     /// The scroll view a status-bar tap scrolls, or nil for none.
     func scrollsToTopTarget() -> UIScrollView? {
+        if let results = navigation.splitSearchResultsScroll {
+            return results.allowsVerticalScroll ? results : nil
+        }
         if let route = navigation.activeRouteSurface {
             return navigation.contentScrollView(of: route).flatMap { $0.allowsVerticalScroll ? $0 : nil }
         }

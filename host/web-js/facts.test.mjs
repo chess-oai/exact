@@ -785,20 +785,20 @@ test('anyPointer and anyHover join primary and any-* queries with commit parity 
     R(Resources[0]);
     expect(answers.vp).toEqual(['fine', 'hover', ['fine'], 'hover']);
 
-    // Commit parity: flipping primary (pointer: coarse) + (hover: none) together commits twice,
-    // and an unchanged notification commits once — matching origin/main.
+    // Commit parity with wasm: flipping primary (pointer: coarse) + (hover: none) together commits once,
+    // and an unchanged notification commits nothing.
     const beforePrimary = commits.length;
     setMedia([['(pointer: coarse)', true], ['(hover: none)', true], ['(any-pointer: coarse)', true]]);
     listeners.get('(pointer: coarse)')();
     listeners.get('(hover: none)')();
     const primaryFlipCount = commits.length - beforePrimary;
-    expect(primaryFlipCount).toBe(2);
+    expect(primaryFlipCount).toBe(1);
     expect(answers.vp).toEqual(['coarse', 'none', ['coarse'], 'none']);
 
     const beforePrimaryNoop = commits.length;
     listeners.get('(pointer: coarse)')();
     const primaryNoopCount = commits.length - beforePrimaryNoop;
-    expect(primaryNoopCount).toBe(1);
+    expect(primaryNoopCount).toBe(0);
     expect(answers.vp).toEqual(['coarse', 'none', ['coarse'], 'none']);
 
     // Both with touch primary: flipping (any-pointer: fine) + (any-hover: hover) matches primary commit parity.
@@ -885,7 +885,7 @@ test('any-* media queries subscribe only when a viewport reader declares anyPoin
     return { matches, listeners, rt };
   };
   try {
-    // Primary-only reader: no any-* listeners are registered, keeping mouse->touch at two commits and
+    // Primary-only reader: no any-* listeners are registered, keeping mouse->touch at one commit and
     // secondary touchscreen notifications at zero.
     const primary = await setup('primary', ['pointer', 'hover']);
     expect(primary.listeners.has('(any-pointer: coarse)')).toBe(false);
@@ -895,7 +895,7 @@ test('any-* media queries subscribe only when a viewport reader declares anyPoin
     primary.matches.set('(hover: none)', true);
     primary.listeners.get('(pointer: coarse)')();
     primary.listeners.get('(hover: none)')();
-    expect(primary.rt.commits).toEqual(['viewport', 'viewport']);
+    expect(primary.rt.commits).toEqual(['viewport']);
     expect(primary.rt.answers.vp).toEqual(['coarse', 'none']);
 
     // Declaring either anyPointer or anyHover alone subscribes all three any-* queries.
@@ -1056,4 +1056,87 @@ test('LLP 1123 D17: authored scroll and visibility deliveries caused by geometry
     }
     expect(commits.filter(c => c.why === 'geometry').map(c => c.read.map(([n]) => n))).toEqual([['other']]);
   } finally { Object.assign(globalThis, prior); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('viewport skips unchanged media notifications and commits once when multiple queries flip together', async () => {
+  const queries = new Map();
+  const makeList = (query) => {
+    let entry = queries.get(query);
+    if (!entry) {
+      const listeners = [];
+      entry = {
+        matches: false,
+        listeners,
+        addEventListener: (_, fn) => listeners.push(fn),
+        removeEventListener: (_, fn) => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); },
+        fire() { for (const fn of [...listeners]) fn({ media: query, matches: entry.matches }); },
+      };
+      queries.set(query, entry);
+    }
+    return entry;
+  };
+  const orientation = Object.assign(new EventTarget(), { type: 'portrait-primary', angle: 0 });
+  const prior = pageGlobals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  const windowListeners = new Map();
+  Object.assign(globalThis, {
+    location: { search: '?agent', href: 'http://127.0.0.1/?agent' },
+    document: { createElement: () => ({}), addEventListener() {}, documentElement: { style: { setProperty() {} } }, querySelector: () => null },
+    addEventListener: (type, fn) => { (windowListeners.get(type) ?? windowListeners.set(type, []).get(type)).push(fn); },
+    matchMedia: makeList,
+    screen: { orientation },
+    innerWidth: 420,
+    innerHeight: 900,
+    devicePixelRatio: 2,
+  });
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-facts-dedup-'));
+  try {
+    copyFileSync(resolve(import.meta.dir, 'facts.js'), resolve(dir, 'facts.js'));
+    writeFileSync(resolve(dir, 'navigation.js'), await bundleHostModule(resolve(import.meta.dir, '../..'), 'navigation.js'));
+    writeFileSync(resolve(dir, 'rt.js'), `export const deferForReplacement = () => false;
+      export const data = {}, Sounds = {}, Resources = [{ name: 'v', source: 'exactViewport' }], commits = [];
+      export let refuseNext = false;
+      export const setRefuseNext = v => { refuseNext = v; };
+      export function R(r) { commits.at(-1).snapshot = data.reserved.exactViewport(null, null, r.name); }
+      export const commit = (f, why) => { if (refuseNext) { refuseNext = false; return false; } commits.push({ why, snapshot: null }); f(); return true; };
+      export const Refusal = Error, Kept = kind => 'exact.' + kind + '.', say = () => {};`);
+    const { viewport } = await import(resolve(dir, 'facts.js'));
+    const { commits, setRefuseNext } = await import(resolve(dir, 'rt.js'));
+    viewport({ v: [['prefersColorScheme', 'prefersContrast', 'pointer', 'hover']] });
+
+    // 1. Unchanged media notification and unchanged resize commit nothing.
+    queries.get('(prefers-color-scheme: dark)').fire();
+    for (const fn of windowListeners.get('resize') ?? []) fn();
+    expect(commits).toHaveLength(0);
+
+    // 2. Two queries flipping together commit once, and the single commit sees both new values.
+    queries.get('(prefers-color-scheme: dark)').matches = true;
+    queries.get('(prefers-contrast: more)').matches = true;
+    queries.get('(prefers-color-scheme: dark)').fire();
+    queries.get('(prefers-contrast: more)').fire();
+    expect(commits).toHaveLength(1);
+    expect(commits[0].snapshot).toEqual(['dark', 'more', 'fine', 'hover']);
+
+    // 3. Pointer + hover flipping together also commit once.
+    queries.get('(pointer: coarse)').matches = true;
+    queries.get('(hover: none)').matches = true;
+    queries.get('(pointer: coarse)').fire();
+    queries.get('(hover: none)').fire();
+    expect(commits).toHaveLength(2);
+    expect(commits[1].snapshot).toEqual(['dark', 'more', 'coarse', 'none']);
+
+    // 4. A refused commit does not advance lastFacts, so retrying commits once it succeeds.
+    queries.get('(prefers-color-scheme: dark)').matches = false;
+    setRefuseNext(true);
+    queries.get('(prefers-color-scheme: dark)').fire();
+    expect(commits).toHaveLength(2);
+    queries.get('(prefers-color-scheme: dark)').fire();
+    expect(commits).toHaveLength(3);
+    expect(commits[2].snapshot).toEqual(['light', 'more', 'coarse', 'none']);
+  } finally {
+    for (const [key, descriptor] of prior) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

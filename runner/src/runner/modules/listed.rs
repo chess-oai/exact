@@ -4,10 +4,12 @@
 //! (non-empty distinct `window`, `shortcut`, `pointer`), `sync` is `""`, `request` is `"never"`,
 //! its source is neither built-in nor shared, its declared name is not reserved (`exact:*`, `#`,
 //! empty), settings carry only `origin`, `nameGrants`, `grants`, `unsupported`,
-//! `implementationTargets`, `implementationOverrides`, `owner` and `from` naming itself, and no
-//! other row or view shares its key, sync alias, agent-implementation extension, runner-constructed
-//! name or names it in settings. Boot checks every row under its own name; `decide_listed` decides
-//! every listed call and opens no ticket.
+//! `implementationTargets`, `implementationOverrides`, `owner`, `from` naming itself, an
+//! optional single non-asking `permission` object with `denied` and `whilePrompt`, and on a
+//! live source `raises` (`{"events": [...], "installed": "..."}`), and no other row or view
+//! shares its key, sync alias, agent-implementation extension, runner-constructed name or names
+//! it in settings. Boot checks every row under its own name; `decide_listed` decides every listed
+//! call and opens no ticket.
 
 use super::super::faults::SourceFault;
 use super::super::provenance::Cause;
@@ -24,7 +26,7 @@ use std::collections::BTreeMap;
 const MAX_ISSUED: usize = 256;
 
 /// Compatibility revision of the listed input-origin reader ([`read_listed`]).
-pub const LISTED_INPUT_REVISION: u32 = 1;
+pub const LISTED_INPUT_REVISION: u32 = 3;
 
 /// Input kinds admitted by a listed row (`"origin": {"input": [...]}`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,15 +49,27 @@ impl ListedKinds {
     }
 }
 
+/// How a `module_call_linked` request arrived from the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Issued {
+    /// A Contract read (`Target::Resource`) the runner already admitted once under its ask's cause.
+    Read,
+    /// A Contract listed send (`Target::Mutation` / `Target::Sent`) keeping its ask's cause.
+    Send,
+    /// Data code, an unlisted send, or a forged/replayed call judged under `arriving_data_cause`.
+    Data,
+}
+
 /// Boot-validated listed metadata held on [`Runner`].
 pub(in crate::runner) struct Listed {
     rows: Vec<Option<ListedKinds>>,
+    raises: Vec<bool>,
     any: bool,
     /// The runner's own requests whose dispatch keeps its ask's cause
     /// (`module_call_cause`), by source and body until `append_request`
-    /// numbers them, then by ticket, each taken once.
-    staged: Vec<(String, Vec<u8>, Cause)>,
-    issued: BTreeMap<u64, (Vec<u8>, Cause)>,
+    /// numbers them, then by ticket, each taken once (`bool`: Contract read).
+    staged: Vec<(String, Vec<u8>, Cause, bool)>,
+    issued: BTreeMap<u64, (Vec<u8>, Cause, bool)>,
 }
 
 /// Read `plan.modules[index]` from its stored settings text: `Ok(None)` if unlisted,
@@ -138,6 +152,8 @@ fn read_listed_with(
             "implementationTargets" | "implementationOverrides" => strings(v),
             "owner" => v.is_string(),
             "from" => v.as_str() == Some(decl),
+            "permission" => valid_listed_permission(v, decl),
+            "raises" => !row.send && row.live && valid_raises(v),
             _ => return Err(format!("listed row cannot carry setting `{k}`")),
         };
         if !ok {
@@ -242,8 +258,22 @@ pub(in crate::runner) fn listed_rows(plan: &Plan) -> Result<Listed, RunnerError>
         let msg = "[web-listed-input] listed `origin.input` is unavailable on the web";
         return Err(settings_error(plan, &plan.modules[i], msg.into()));
     }
+    let raises = plan
+        .modules
+        .iter()
+        .zip(&rows)
+        .map(|(r, listed)| {
+            listed.is_some()
+                && !r.send
+                && r.live
+                && serde_json::from_str::<Json>(plan.str(r.substitute))
+                    .ok()
+                    .is_some_and(|v| v["raises"].is_object())
+        })
+        .collect();
     Ok(Listed {
         rows,
+        raises,
         any: first.is_some(),
         staged: Vec::new(),
         issued: BTreeMap::new(),
@@ -252,6 +282,42 @@ pub(in crate::runner) fn listed_rows(plan: &Plan) -> Result<Listed, RunnerError>
 
 fn source_name(plan: &Plan, id: exact_plan::SourcesId) -> Option<&str> {
     plan.sources.get(id.0 as usize).map(|s| plan.str(s.name))
+}
+
+fn valid_raises(v: &Json) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    if obj.len() != 2 || !obj.contains_key("events") || !obj.contains_key("installed") {
+        return false;
+    }
+    let Some(installed) = obj.get("installed").and_then(Json::as_str) else {
+        return false;
+    };
+    if installed.is_empty() {
+        return false;
+    }
+    let Some(events) = obj.get("events").and_then(Json::as_array) else {
+        return false;
+    };
+    if events.is_empty() {
+        return false;
+    }
+    let mut seen = Vec::with_capacity(events.len());
+    for item in events {
+        let Some(name) = item.as_str() else {
+            return false;
+        };
+        if name.is_empty()
+            || name.starts_with("exact:")
+            || name.contains('#')
+            || seen.contains(&name)
+        {
+            return false;
+        }
+        seen.push(name);
+    }
+    true
 }
 
 fn parse_object(raw: &str) -> Result<Json, String> {
@@ -263,6 +329,48 @@ fn parse_object(raw: &str) -> Result<Json, String> {
 
 fn row_key(ext: &str, decl: &str, owner: Option<&str>) -> String {
     owner.map_or_else(|| format!("{ext}.{decl}"), |o| format!("{ext}.{decl}#{o}"))
+}
+
+fn valid_listed_permission(v: &Json, decl: &str) -> bool {
+    let Some(map) = v.as_object() else {
+        return false;
+    };
+    let non_empty = |v: &Json| v.as_str().is_some_and(|s| !s.is_empty());
+    let state = |v: &Json| {
+        v.as_str()
+            .is_some_and(|s| matches!(s, "granted" | "prompt" | "denied"))
+    };
+    let strings = |v: &Json| v.as_array().is_some_and(|a| a.iter().all(Json::is_string));
+    let Some(name) = map.get("name").and_then(Json::as_str) else {
+        return false;
+    };
+    if name.is_empty() || name.ends_with('*') || !map.get("denied").is_some_and(non_empty) {
+        return false;
+    }
+    let Some(while_prompt) = map.get("whilePrompt").and_then(Json::as_object) else {
+        return false;
+    };
+    if !while_prompt.get("error").is_some_and(non_empty)
+        || !while_prompt.iter().all(|(k, v)| match k.as_str() {
+            "error" => non_empty(v),
+            "message" => v.is_string(),
+            _ => false,
+        })
+    {
+        return false;
+    }
+    map.iter().all(|(k, v)| match k.as_str() {
+        "name" | "denied" | "whilePrompt" => true,
+        "status" => v.as_str().is_some_and(|s| !s.is_empty() && s != decl),
+        "field" => non_empty(v),
+        "initial" => {
+            state(v)
+                || v.as_object()
+                    .is_some_and(|m| !m.is_empty() && m.values().all(state))
+        }
+        "targets" | "grants" => strings(v),
+        _ => false,
+    })
 }
 
 fn contains_string(root: &Json, matches: impl Fn(&str) -> bool) -> bool {
@@ -299,9 +407,29 @@ impl<D: DataSource> Runner<D> {
         })
     }
 
+    /// Whether any module row in the plan is a listed live registration source.
+    pub(in crate::runner) fn has_listed_registrations(&self) -> bool {
+        self.listed.any && self.listed.raises.iter().any(|&r| r)
+    }
+
+    /// Whether `source` is a listed live registration source (`"origin": {"input": [...]}`
+    /// with `"raises"`), whose joining resource read keeps the commit's input evidence
+    /// (LLP 1133.002 D14).
+    pub(in crate::runner) fn is_listed_registration_source(&self, source: &str) -> bool {
+        if !self.listed.any {
+            return false;
+        }
+        debug_assert_eq!(self.listed.raises.len(), self.plan.modules.len());
+        self.plan.modules.iter().enumerate().any(|(i, m)| {
+            self.listed.raises[i]
+                && self.plan.str(self.plan.sources[m.source.0 as usize].name) == source
+        })
+    }
+
     /// Stage a Contract forward until `append_request` assigns its ticket:
     /// a listed mutation's, and a registration's read (`declared/desktop.rs`),
-    /// whose dispatch joins the registration under the ask's cause.
+    /// Stage a runner-issued Contract forward so its dispatch (`module_call_cause`)
+    /// keeps its ask's cause instead of falling through to `arriving_data_cause`.
     pub(super) fn stage_listed_forward(
         &mut self,
         row: &ModulesRow,
@@ -309,10 +437,8 @@ impl<D: DataSource> Runner<D> {
         body: &[u8],
         cause: Cause,
     ) {
-        let staged = match target {
-            Target::Mutation(_) | Target::Sent(..) => self.listed_kinds(row).is_some(),
-            Target::Resource(_) => self.registers(row),
-        };
+        let is_read = matches!(target, Target::Resource(_));
+        let staged = is_read || self.listed_kinds(row).is_some();
         if staged {
             let src = self.plan.str(self.plan.sources[row.source.0 as usize].name);
             if self.listed.staged.len() >= MAX_ISSUED {
@@ -320,7 +446,7 @@ impl<D: DataSource> Runner<D> {
             }
             self.listed
                 .staged
-                .push((src.to_owned(), body.to_vec(), cause));
+                .push((src.to_owned(), body.to_vec(), cause, is_read));
         }
     }
 
@@ -329,7 +455,12 @@ impl<D: DataSource> Runner<D> {
         if self.listed.staged.is_empty() {
             return;
         }
-        if let Some(i) = self.listed.staged.iter().rposition(|(_, b, _)| b == body) {
+        if let Some(i) = self
+            .listed
+            .staged
+            .iter()
+            .rposition(|(_, b, _, _)| b == body)
+        {
             self.listed.staged.remove(i);
         }
     }
@@ -345,17 +476,17 @@ impl<D: DataSource> Runner<D> {
         if self.listed.staged.is_empty() {
             return false;
         }
-        let Some(i) = (self.listed.staged.iter()).position(|(s, b, _)| s == source && b == body)
+        let Some(i) = (self.listed.staged.iter()).position(|(s, b, _, _)| s == source && b == body)
         else {
             return false;
         };
-        let (_, body, cause) = self.listed.staged.remove(i);
+        let (_, body, cause, is_read) = self.listed.staged.remove(i);
         self.prune_listed_issued();
         if self.listed.issued.len() >= MAX_ISSUED {
             let oldest = *self.listed.issued.keys().next().expect("non-empty");
             self.listed.issued.remove(&oldest);
         }
-        self.listed.issued.insert(ticket, (body, cause));
+        self.listed.issued.insert(ticket, (body, cause, is_read));
         true
     }
 
@@ -394,12 +525,16 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
-    /// Cause for `module_call_linked`: a runner-issued listed Contract mutation request, or a
-    /// registration's read, keeps its exact bound cause once at dispatch; data-code, forged,
-    /// replayed and other calls fall through to `arriving_data_cause`.
-    pub(super) fn module_call_cause(&mut self, row: &ModulesRow, native: &crate::Request) -> Cause {
+    /// Cause for `module_call_linked`, and whether the call is a runner-issued Contract
+    /// read or listed send: each keeps its exact bound cause once at dispatch; data-code,
+    /// forged, replayed and other calls fall through to `arriving_data_cause`.
+    pub(super) fn module_call_cause(
+        &mut self,
+        row: &ModulesRow,
+        native: &crate::Request,
+    ) -> (Cause, Issued) {
         let ticket = native.mutation_ticket;
-        let issues = self.listed_kinds(row).is_some() || self.registers(row);
+        let issues = !row.send || self.listed_kinds(row).is_some();
         if let (true, Some(t)) = (issues, ticket) {
             self.prune_listed_issued();
             let src = self.plan.str(self.plan.sources[row.source.0 as usize].name);
@@ -413,28 +548,37 @@ impl<D: DataSource> Runner<D> {
                     .listed
                     .issued
                     .get(&t)
-                    .is_some_and(|(body, _)| body.as_slice() == native.body.as_slice())
+                    .is_some_and(|(body, _, _)| body.as_slice() == native.body.as_slice())
             {
                 self.sample();
-                let (_, cause) = self.listed.issued.remove(&t).expect("checked");
-                return cause;
+                let (_, cause, is_read) = self.listed.issued.remove(&t).expect("checked");
+                return (cause, if is_read { Issued::Read } else { Issued::Send });
             }
         }
         let from = ticket.map_or(Cause::none(), |t| self.ticket_cause(t));
-        self.arriving_data_cause().with_input_from(from)
+        (
+            self.arriving_data_cause().with_input_from(from),
+            Issued::Data,
+        )
     }
 
     /// Decide a call to a plain listed row after `admitted()`'s shared checks; opens no ticket.
+    /// A listed registration source judges input evidence once when a reader joins: a refresh
+    /// by an already-joined reader is not judged again, while data code is always refused
+    /// (LLP 1133.002 D14).
     pub(super) fn decide_listed(
         &mut self,
         row: &ModulesRow,
+        args: &Json,
         cause: Cause,
         kinds: ListedKinds,
     ) -> Decision {
         if self.unavailable(row) || self.unsupported_here(row) {
             return Decision::Now(json!({ "error": "NotSupportedError" }));
         }
-        if cause.is_data() || !cause.admits_input(kinds, self.now_ms, self.page.hidden) {
+        let joined = self.registers(row) && self.reader_joined_registration(row, args);
+        if cause.is_data() || (!joined && !cause.admits_input(kinds, self.now_ms, self.page.hidden))
+        {
             let key = self.key(row);
             let origin = cause.origin().word();
             self.log(format!("{key}: refused, person-required ({origin} origin)"));
@@ -442,7 +586,21 @@ impl<D: DataSource> Runner<D> {
             let err = json!({ "error": "NotAllowedError", "message": "person-required" });
             return Decision::Now(err);
         }
+        if let Some(refused) = self.listed_permission(row) {
+            return Decision::Now(refused);
+        }
+        if self.registers(row) && !self.registration_room(row, args) {
+            self.log(format!(
+                "{}: refused, too many open registrations",
+                self.key(row)
+            ));
+            let message = "too many open registrations";
+            return Decision::Now(json!({ "error": "QuotaExceededError", "message": message }));
+        }
         if let Some(value) = self.preferred(row) {
+            if self.registers(row) && super::error_code(&value).is_none() {
+                self.note_registration_reader(row, args);
+            }
             return Decision::Now(value);
         }
         if self.route(row) == Route::Real {
@@ -452,14 +610,33 @@ impl<D: DataSource> Runner<D> {
         Decision::Now(json!({ "error": "NotSupportedError", "message": msg }))
     }
 
+    /// Permission refusal for a listed row's single non-asking permission, checked after input
+    /// evidence without opening a ticket. On `Route::Real` the platform decides unless the drive
+    /// set the permission state explicitly.
+    fn listed_permission(&self, row: &ModulesRow) -> Option<Json> {
+        let sub = self.substitute(row);
+        let permission = &sub["permission"];
+        let name = permission["name"].as_str()?;
+        if self.route(row) == Route::Real && !self.extensions.permission.contains_key(name) {
+            return None;
+        }
+        match self.own_permission_state(name, permission).as_str() {
+            "denied" => Some(json!({ "error": permission["denied"] })),
+            "prompt" => Some(permission["whilePrompt"].clone()),
+            _ => None,
+        }
+    }
+
     /// Scripted `source_answer` hook or `answer source` / `fail source` for a Contract listed call,
     /// consulted only when admission selected `Decision::Forward`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn listed_scripted(
         &mut self,
         row: &ModulesRow,
         decision: &Decision,
         target: Target,
         source: &str,
+        args_json: &Json,
         args: &[Value],
         ty: TypesId,
     ) -> Option<Result<Answer, DataError>> {
@@ -469,12 +646,21 @@ impl<D: DataSource> Runner<D> {
         if let Some(answer) = self
             .seams
             .source_answer
-            .and_then(|f| f(&mut self.data, source, args))
+            .and_then(|f| f(&mut self.data, source, args, ty))
         {
             if let Target::Resource(i) = target {
                 let res = self.plan.str(self.resource_row(i).name).to_owned();
                 self.log(super::super::lines::query(&res, source));
                 self.count_ask(i);
+            }
+            if self.registers(row) {
+                self.note_registration_reader(row, args_json);
+                let json = answer.as_ref().ok().and_then(|v| {
+                    exact_js_value::Shape::from_plan(&self.plan, ty)
+                        .ok()
+                        .and_then(|s| exact_js_value::to_json(v, &s).ok())
+                });
+                self.registration_answered(row, target, json.as_ref());
             }
             return Some(answer.map(Answer::Now));
         }
@@ -486,13 +672,24 @@ impl<D: DataSource> Runner<D> {
             self.count_ask(i);
         }
         self.take_fault_logs();
-        Some(match fault {
-            SourceFault::Fail(msg) => {
-                Err(DataError::Failed(FailureCode::Error, msg, String::new()))
-            }
-            SourceFault::Answer(json) => crate::entry::decode_source_answer(&self.plan, ty, &json)
+        let out = match &fault {
+            SourceFault::Fail(msg) => Err(DataError::Failed(
+                FailureCode::Error,
+                msg.clone(),
+                String::new(),
+            )),
+            SourceFault::Answer(json) => crate::entry::decode_source_answer(&self.plan, ty, json)
                 .map(Answer::Now)
                 .map_err(|e| DataError::Interface(format!("answer source {source}: {e}"))),
-        })
+        };
+        if self.registers(row) {
+            self.note_registration_reader(row, args_json);
+            let answered = match (&fault, &out) {
+                (SourceFault::Answer(json), Ok(_)) => Some(json),
+                _ => None,
+            };
+            self.registration_answered(row, target, answered);
+        }
+        Some(out)
     }
 }

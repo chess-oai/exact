@@ -2,7 +2,26 @@ use super::*;
 
 #[test]
 fn render_faults_isolate_boots_refuse_hold_source_and_adopt_checkpoint() {
-    use crate::render_with_faults_at as render;
+    #[allow(clippy::too_many_arguments)]
+    fn render<D: DataSource + 'static, F: Fn() -> D>(
+        plan: impl Into<exact_runner::Program>,
+        data: &F,
+        viewport: exact_runner::Viewport,
+        location: &str,
+        site: &Site,
+        deadline: Duration,
+        ids: Ids,
+        projection: Projection,
+        now_ms: f64,
+        delivery: &exact_runner::delivery::Delivery,
+        faults: Option<&exact_runner::runner::faults::Faults>,
+        tables: Option<&exact_web::document::NodeTables>,
+    ) -> Result<Rendered, String> {
+        crate::render_with_faults_at(
+            plan, data, viewport, location, site, deadline, ids, projection, now_ms, delivery,
+            faults, tables, None,
+        )
+    }
     use exact_plan::Value;
     use exact_runner::{
         runner::faults::Faults, time::*, Answer, DataError, DataSource, Page, Request, Store,
@@ -872,6 +891,7 @@ fn a_projection_boot_asks_no_fault_row_again() {
     let checkpoint = exact_web::document::checkpoint(&runner, "/");
     let page = crate::Settling {
         runner,
+        ctx: crate::render_ctx(None, "/", None),
         settled: crate::Settled::Deadline,
         checkpoint,
         clocked: false,
@@ -927,6 +947,7 @@ fn a_projection_boot_asks_no_fault_row_again() {
     let cp2 = exact_web::document::checkpoint(&r2, "/");
     let page2 = crate::Settling {
         runner: r2,
+        ctx: crate::render_ctx(None, "/", None),
         settled: crate::Settled::Deadline,
         checkpoint: cp2,
         clocked: false,

@@ -431,9 +431,27 @@ impl Lexer {
                             _ => false,
                         };
                         if !midi_bytes {
+                            let mut message = "a decimal number cannot have leading zeroes; write the decimal value without leading zeroes (10 for decimal ten, 8 for octal 010)".to_string();
+                            // `accent-04` written as one name.
+                            if let [.., Token {
+                                kind: TokenKind::Ident(name),
+                                span: a,
+                            }, Token {
+                                kind: TokenKind::Punct("-"),
+                                span: b,
+                            }] = &out[..]
+                            {
+                                if a.line == span.line
+                                    && a.end_col == b.col
+                                    && b.end_col == span.col
+                                {
+                                    let digits = &trimmed[start..pos];
+                                    message = format!("{message}. A hyphen in a name is followed by a letter, so `{name}-{digits}` is `{name}` minus `{digits}`");
+                                }
+                            }
                             return Err(LexError {
                                 id: "syntax-bad-number",
-                                message: "a decimal number cannot have leading zeroes; write the decimal value without leading zeroes (10 for decimal ten, 8 for octal 010)".into(),
+                                message,
                                 span,
                             });
                         }

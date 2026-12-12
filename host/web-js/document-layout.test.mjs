@@ -396,3 +396,70 @@ component Page
     } finally { server.stop(true); }
   }, {}, {}, renderer);
 }, 180000);
+
+// A server-rendered route with `navigationBar="transparent"` paints its bar clear over its content before
+// JavaScript runs, keeps content at y = 0 with zero jump after adoption and measurement, and paints its
+// ground once the content scrolls under it.
+test('a served transparent route bar is clear over its content before activation and adopts with zero jump', async () => {
+  const source = `routes nav
+  home "/" render=build activate=idle
+
+component Page
+  view
+    main navigationKey=\`\${top(nav).id}\` navigationBack="back" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=\`\${e.id}\` navigationBar="transparent" position="absolute" inset=0 display="flex" flex-direction="column" testId="route"
+          header
+            text "Photo" role="heading" aria-level=1
+          scroll flex=1 min-height=0 testId="scroller"
+            column height=1400 testId="hero"
+              text "Hero"
+`;
+  const engines = await drivable(['chromium', 'webkit']);
+  const read = () => {
+    const route = document.querySelector('[data-testid="route"]');
+    const header = route.querySelector(':scope > header');
+    const scroller = document.querySelector('[data-testid="scroller"]');
+    const hs = getComputedStyle(header), rr = route.getBoundingClientRect(), sr = scroller.getBoundingClientRect();
+    return {
+      clearAttr: header.getAttribute('data-exact-clear'),
+      routeAttr: route.getAttribute('data-exact-bar-route'),
+      bg: hs.backgroundColor,
+      border: hs.borderBottomColor,
+      contentTop: Math.round(sr.top - rr.top),
+      headerHeight: Math.round(header.getBoundingClientRect().height),
+    };
+  };
+  for (const renderer of ['js', 'rust']) await renderedPages(source, async (_, __, dist) => {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+      const path = new URL(req.url).pathname;
+      return new Response(Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1))));
+    } });
+    try {
+      for (const engine of engines) {
+        const suite = await suiteBrowser(engine);
+        try {
+          const still = await suite.newPage({ viewport: { width: 390, height: 844 }, javaScriptEnabled: false }), label = `${renderer} in ${engine}`;
+          await still.goto(server.url.href);
+          const served = await still.evaluate(read);
+          expect([served.clearAttr, served.routeAttr, served.bg, served.border, served.contentTop], label)
+            .toEqual(['ssr', 'ssr', 'rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0)', 0]);
+          expect(served.headerHeight, label).toBeGreaterThan(30);
+
+          const page = await suite.newPage({ viewport: { width: 390, height: 844 } });
+          await page.goto(server.url.href);
+          await page.waitForFunction(() => globalThis.exact?.journal?.some(line => line.endsWith('adopted the document')));
+          await page.waitForFunction(() => document.querySelector('[data-testid="route"] > header')?.getAttribute('data-exact-clear') === '');
+          const adopted = await page.evaluate(read);
+          expect([adopted.clearAttr, adopted.routeAttr, adopted.bg, adopted.border, adopted.contentTop, adopted.headerHeight], label)
+            .toEqual(['', '', 'rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0)', 0, served.headerHeight]);
+
+          await page.evaluate(() => window.scrollTo(0, 200));
+          await page.waitForFunction(() => document.querySelector('[data-testid="route"] > header')?.getAttribute('data-exact-clear') === 'scrolled');
+          const scrolled = await page.evaluate(read);
+          expect(scrolled.bg, label).not.toBe('rgba(0, 0, 0, 0)');
+        } finally { await suite.close(); }
+      }
+    } finally { server.stop(true); }
+  }, {}, {}, renderer);
+}, 180000);

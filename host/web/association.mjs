@@ -2,7 +2,7 @@
 // origin a build deploys gets its files written into the build; every other origin a claim names gets them printed.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { appleComponents, appleCovers, baseIdentity, claimedOrigin, linkClaims, ownPaths, processedId, rawAndroidAppLinks, rawAppleDomains, webAuthCallback } from '../../scripts/links.mjs';
+import { appleComponents, appleCovers, baseIdentity, claimedOrigin, linkClaims, ownPaths, processedId, rawAndroidAppLinks, rawAndroidWebCredentials, rawAppleDomains, webAuthCallback } from '../../scripts/links.mjs';
 
 const HANDLE_ALL_URLS = 'delegate_permission/common.handle_all_urls', LOGIN_CREDS = 'delegate_permission/common.get_login_creds';
 
@@ -36,7 +36,8 @@ export function appleAssociation(app, { webcredentials = false, callbacks = [] }
   webcredentials ||= authOrigins(callbacks, manifest).includes(ownOrigin(app));
   const claim = host && linkClaims(manifest, callbacks).find((c) => c.host === host);
   const raw = !!host && rawAppleDomains(manifest).some((d) => appleCovers(d, host));
-  const components = claim ? appleComponents(claim) : raw ? appleComponents({ scope: '/', exclude: ownPaths(manifest) }) : null;
+  const ownDir = ownPaths(manifest, manifest.host?.web?.base ?? '/')[0];
+  const components = claim ? appleComponents(claim, ownDir) : raw ? appleComponents({ scope: '/', exclude: ownPaths(manifest) }, ownPaths(manifest)[0]) : null;
   if (!team || !(components || webcredentials)) return null;
   return appleFile(manifest, team, { components, clip: true, webcredentials });
 }
@@ -57,15 +58,27 @@ export const androidAssociation = (manifest, relation = LOGIN_CREDS) => ({
     sha256_cert_fingerprints: manifest.host?.android?.certificates ?? [] },
 });
 
+/** One `assetlinks.json` app-to-web grant for `include`-based `asset_statements` credential sharing. */
+export const webCredentialAssociation = (origin) => ({
+  relation: [LOGIN_CREDS],
+  target: { namespace: 'web', site: origin },
+});
+
 /** The deployed origin's `assetlinks.json` statements: `handle_all_urls` for navigation (`handle_links` or raw
- * `host.android.appLinks`) or native auth callbacks, `get_login_creds` for passkeys. The app's filters narrow paths;
+ * `host.android.appLinks`) or native auth callbacks, `get_login_creds` for passkeys or `host.android.webCredentials`
+ * (which also needs the `web` target grant for `include`-based `asset_statements`). The app's filters narrow paths;
  * the file names identities. */
 export function androidStatements(app, { passkeys = false, callbacks = [] } = {}) {
-  const manifest = view(app), host = app.origin ? hostOf(app.origin) : null;
+  const manifest = view(app), host = app.origin ? hostOf(app.origin) : null, own = ownOrigin(app);
   const links = !!host && (linkClaims(manifest).some((c) => c.host === host)
-    || rawAndroidAppLinks(manifest).some((c) => c.host === host)
-    || authOrigins(callbacks, manifest).includes(ownOrigin(app)));
-  return [...(links ? [androidAssociation(manifest, HANDLE_ALL_URLS)] : []), ...(passkeys ? [androidAssociation(manifest)] : [])];
+    || (!!own && rawAndroidAppLinks(manifest).some((c) => c.origin === own))
+    || authOrigins(callbacks, manifest).includes(own));
+  const webCredHere = !!own && rawAndroidWebCredentials(manifest).some((c) => c.origin === own);
+  return [
+    ...(links ? [androidAssociation(manifest, HANDLE_ALL_URLS)] : []),
+    ...(passkeys || webCredHere ? [androidAssociation(manifest)] : []),
+    ...(webCredHere ? [webCredentialAssociation(own)] : []),
+  ];
 }
 
 /** The files every other origin a claim names must serve, `[{ origin, files }]` by origin, each file by its name under
@@ -74,17 +87,26 @@ export function androidStatements(app, { passkeys = false, callbacks = [] } = {}
  * manifest id, `{}` granting its whole origin) whatever `handle_links` says; a raw `applinks:` host the claims do not
  * derive, its Apple file (a wildcard's names the domain Apple fetches it from); a raw `host.android.appLinks` host,
  * its Android `assetlinks.json`. Native auth callback origins also need webcredentials and Android links; passkey RP
- * IDs need webcredentials and Android login credentials in those same files. */
+ * IDs need webcredentials and Android login credentials in those same files; `host.android.webCredentials` hosts need
+ * both the `android_app` and `web` `get_login_creds` statements for `include`-based `asset_statements`. */
 export function elsewhereFiles(app, { callbacks = [], passkeys = [], webManifest = null } = {}) {
-  const manifest = view(app), team = manifest.host?.ios?.team ?? '<host.ios.team>', own = app.origin ? hostOf(app.origin) : null;
+  const manifest = view(app), team = manifest.host?.ios?.team ?? '<host.ios.team>', own = app.origin ? hostOf(app.origin) : null, ownOrig = ownOrigin(app);
   const byOrigin = new Map(), add = (origin, name, file) => { if (!byOrigin.has(origin)) byOrigin.set(origin, {}); byOrigin.get(origin)[name] = file; };
   const addAndroid = (origin, relation) => {
     const existing = byOrigin.get(origin)?.['assetlinks.json'] ?? [];
-    if (!existing.some((s) => s.relation?.includes(relation))) add(origin, 'assetlinks.json', [...existing, androidAssociation(manifest, relation)]);
+    if (!existing.some((s) => s.target?.namespace === 'android_app' && s.relation?.includes(relation))) {
+      add(origin, 'assetlinks.json', [...existing, androidAssociation(manifest, relation)]);
+    }
+  };
+  const addWebCred = (origin) => {
+    const existing = byOrigin.get(origin)?.['assetlinks.json'] ?? [];
+    if (!existing.some((s) => s.target?.namespace === 'web' && s.target?.site === origin && s.relation?.includes(LOGIN_CREDS))) {
+      add(origin, 'assetlinks.json', [...existing, webCredentialAssociation(origin)]);
+    }
   };
   const claims = linkClaims(manifest, callbacks);
   for (const claim of claims.filter((c) => c.host !== own)) {
-    add(claim.origin, 'apple-app-site-association', appleFile(manifest, team, { components: appleComponents(claim), clip: true }));
+    add(claim.origin, 'apple-app-site-association', appleFile(manifest, team, { components: appleComponents(claim, null), clip: true }));
     addAndroid(claim.origin, HANDLE_ALL_URLS);
   }
   const id = processedId(webManifest ? { ...webManifest, app: manifest.app } : manifest);
@@ -96,13 +118,18 @@ export function elsewhereFiles(app, { callbacks = [], passkeys = [], webManifest
   for (const domain of rawAppleDomains(manifest).filter((d) => d.startsWith('applinks:'))) {
     const name = domain.split('?')[0].slice('applinks:'.length), wildcard = name.startsWith('*.'), host = wildcard ? name.slice(2) : name;
     if (derived.has(host) || host === own) continue;
-    add(`https://${host}`, 'apple-app-site-association', appleFile(manifest, team, { components: appleComponents({ scope: '/', exclude: [] }), clip: !wildcard }));
+    add(`https://${host}`, 'apple-app-site-association', appleFile(manifest, team, { components: appleComponents({ scope: '/', exclude: [] }, null), clip: !wildcard }));
   }
   for (const claim of rawAndroidAppLinks(manifest, callbacks)) {
-    if (derived.has(claim.host) || claim.host === own) continue;
+    if (derived.has(claim.host) || claim.origin === ownOrig) continue;
     addAndroid(claim.origin, HANDLE_ALL_URLS);
   }
-  for (const origin of authOrigins(callbacks, manifest).filter((origin) => origin !== ownOrigin(app))) {
+  for (const cred of rawAndroidWebCredentials(manifest)) {
+    if (cred.origin === ownOrig) continue;
+    addAndroid(cred.origin, LOGIN_CREDS);
+    addWebCred(cred.origin);
+  }
+  for (const origin of authOrigins(callbacks, manifest).filter((origin) => origin !== ownOrig)) {
     const existing = byOrigin.get(origin)?.['apple-app-site-association'] ?? {};
     add(origin, 'apple-app-site-association', { ...existing, ...appleFile(manifest, team, { webcredentials: true }) });
     addAndroid(origin, HANDLE_ALL_URLS);
@@ -116,22 +143,22 @@ export function elsewhereFiles(app, { callbacks = [], passkeys = [], webManifest
 }
 
 const formatClaim = (c) => {
-  const prefixes = c.pathPrefixes ?? (c.scope ? [c.scope] : []), exact = c.paths ?? [];
-  if (prefixes.length === 1 && !exact.length) return `${c.host}${prefixes[0] === '/' ? '' : prefixes[0]}`;
-  return `${c.host} (${[...prefixes, ...exact].join(', ')})`;
+  const prefixes = c.pathPrefixes ?? (c.scope ? [c.scope] : []), exact = c.paths ?? [], patterns = c.pathAdvancedPatterns ?? [];
+  if (prefixes.length === 1 && !exact.length && !patterns.length) return `${c.host}${prefixes[0] === '/' ? '' : prefixes[0]}`;
+  return `${c.host} (${[...prefixes, ...exact, ...patterns].join(', ')})`;
 };
 
 /** Writes the deployed origin's link and credential files into `root` and returns the build's lines:
  * what it wrote, what it could not, and each file every other origin must serve. */
 export function writeLinkFiles(root, app, { passkeys = [], callbacks = [], webManifest = null } = {}) {
-  const own = app.origin ? hostOf(app.origin) : null, passkeyHere = passkeys.includes(own);
+  const own = app.origin ? hostOf(app.origin) : null, ownOrig = ownOrigin(app), passkeyHere = passkeys.includes(own);
   writeAppleAssociation(root, app, { webcredentials: passkeyHere, callbacks });
   const manifest = view(app), statements = androidStatements(app, { passkeys: passkeyHere, callbacks }), certificates = manifest.host?.android?.certificates ?? [];
   if (statements.length && certificates.length) {
     mkdirSync(resolve(root, '.well-known'), { recursive: true });
     writeFileSync(resolve(root, '.well-known/assetlinks.json'), JSON.stringify(statements, null, 2) + '\n');
   }
-  const claims = linkClaims(manifest, callbacks), rawAndroid = rawAndroidAppLinks(manifest, callbacks), lines = [];
+  const claims = linkClaims(manifest, callbacks), rawAndroid = rawAndroidAppLinks(manifest, callbacks), rawWebCreds = rawAndroidWebCredentials(manifest), lines = [];
   if (claims.length) {
     const missing = [!manifest.host?.ios?.team && 'host.ios.team (no apple-app-site-association: iOS and macOS verify none)',
       !certificates.length && 'host.android.certificates (no assetlinks.json: Android verifies none)'].filter(Boolean);
@@ -140,8 +167,17 @@ export function writeLinkFiles(root, app, { passkeys = [], callbacks = [], webMa
     const missing = !certificates.length ? '; no host.android.certificates (no assetlinks.json: Android verifies none)' : '';
     lines.push(`links: ${rawAndroid.map(formatClaim).join(', ')} open the Android app${missing}`);
   }
-  const credentials = [passkeyHere && 'passkeys', authOrigins(callbacks, manifest).includes(ownOrigin(app)) && 'auth callbacks'].filter(Boolean);
-  if (credentials.length) lines.push(`${credentials.join(', ')}: ${own}'s association files${manifest.host?.ios?.team ? '' : ' (no host.ios.team: no apple-app-site-association)'}${certificates.length ? '' : ' (no host.android.certificates: no assetlinks.json)'}`);
+  const webCredHere = !!ownOrig && rawWebCreds.some((c) => c.origin === ownOrig);
+  const externalWebCreds = rawWebCreds.filter((c) => c.origin !== ownOrig);
+  const credentials = [passkeyHere && 'passkeys', authOrigins(callbacks, manifest).includes(ownOrig) && 'auth callbacks', webCredHere && 'web credentials'].filter(Boolean);
+  if (credentials.length) {
+    const missingApple = (passkeyHere || authOrigins(callbacks, manifest).includes(ownOrig)) && !manifest.host?.ios?.team ? ' (no host.ios.team: no apple-app-site-association)' : '';
+    const missingAndroid = !certificates.length ? ' (no host.android.certificates: no assetlinks.json)' : '';
+    lines.push(`${credentials.join(', ')}: ${own}'s association files${missingApple}${missingAndroid}`);
+  }
+  if (externalWebCreds.length && !certificates.length) {
+    lines.push(`web credentials: ${externalWebCreds.map((c) => c.host).join(', ')} (no host.android.certificates: assetlinks.json has empty sha256_cert_fingerprints)`);
+  }
   for (const { origin, files } of elsewhereFiles(app, { callbacks, passkeys, webManifest })) {
     for (const [name, file] of Object.entries(files)) lines.push(`links: ${origin} must serve /.well-known/${name} ${JSON.stringify(file)}`);
   }

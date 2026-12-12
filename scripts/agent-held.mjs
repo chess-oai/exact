@@ -2,6 +2,7 @@
 // until state` (rules/DEFERRED.md, "Agent API", 2026-10-26), over the session's own ops (scripts/agent.mjs), so one
 // implementation serves every host.
 import { MalformedOperation } from './agent-keys.mjs';
+import { formatStateField, parseStatePathPrefix } from './agent-test-state.mjs';
 
 // `clock held [<target>…] [<n>s|<n>ms]`: real time passes, the clock frozen, until each held request in flight now
 // (state.pending's `held`, or those named) has had one reply, a server's own timeout answer included, then `clock
@@ -53,36 +54,53 @@ function boundOf(what, words) {
   return { words: unit ? words.slice(0, -1) : words, bound };
 }
 
-const UNTIL = 'clock until state <path> == <literal> within <ms> (the literal is JSON: a string, a number, true, false, null, or a list of them)';
+const UNTIL = 'clock until state <path> == <literal> within <ms> or clock until state.<record> == <literal> within <ms> (the literal is JSON: a string, a number, true, false, null, or a list of them)';
 
-/** `until state <path> == <literal> within <ms>`, read: the path (a state's name, then fields and list indexes), the
- *  literal as written and as JSON, and the bound. */
+/** `until state <path> == <literal> within <ms>` or `until state.<record> == <literal> within <ms>`, read: the path
+ *  (a state's name or top-level reply record, then fields and list indexes), whether it is dotted, the literal as
+ *  written and as JSON, and the bound. */
 function untilSpec(spec) {
-  // The path as an authored test writes it too: a space before a dot (`rows.0 .body`, `grid.0 .1`) is dropped.
-  const m = /^until\s+state\s+(\S+(?:\s+\.\S+)*)\s*==\s*(\S.*?)\s+within\s+(\d+)$/s.exec(spec.trim());
-  if (!m) throw new MalformedOperation(`${UNTIL}, not \`clock ${spec.trim()}\``);
-  const path = m[1].replace(/\s+/g, ''), literal = m[2], bound = Number(m[3]);
+  const trimmed = spec.trim();
+  const head = /^until\s+state(?:(\s*\.)|\s+)/.exec(trimmed);
+  if (!head) throw new MalformedOperation(`${UNTIL}, not \`clock ${trimmed}\``);
+  const dotted = Boolean(head[1]);
+  const parsed = parseStatePathPrefix(trimmed.slice(head[0].length), {
+    allowDotSpaces: true,
+    strictRoot: dotted,
+    allowBrackets: dotted,
+  });
+  if (!parsed) throw new MalformedOperation(`${UNTIL}, not \`clock ${trimmed}\``);
+  const tail = /^\s*==\s*(\S.*?)\s+within\s+(\d+)$/s.exec(trimmed.slice(head[0].length + parsed.end));
+  if (!tail) throw new MalformedOperation(`${UNTIL}, not \`clock ${trimmed}\``);
+  const path = parsed.raw, literal = tail[1], bound = Number(tail[2]);
   let want;
   try { want = JSON.parse(literal); } catch { /* refused below */ }
   const scalar = (v) => v === null || typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v));
   if (want === undefined || !(scalar(want) || (Array.isArray(want) && want.every(scalar)))) throw new MalformedOperation(`${UNTIL}: ${literal} is not one`);
   if (bound < 1 || bound > 3_600_000) throw new MalformedOperation(`${UNTIL}: a bound is 1 ms up to an hour, not ${bound}`);
-  const [name, ...fields] = path.split('.');
-  return { path, literal, want, bound, name, fields };
+  const { root: name, fields } = parsed;
+  const subject = dotted ? `state.${path}` : `state ${path}`, label = dotted ? `state.${path}` : path;
+  return { path, dotted, subject, label, literal, want, bound, name, fields };
 }
 
 const has = (o, k) => o !== null && typeof o === 'object' && Object.hasOwn(o, k);
 const equal = (value, want) => (Array.isArray(want) ? Array.isArray(value) && JSON.stringify(value) === JSON.stringify(want) : value === want);
 
 /** `name`, then `fields`, in a `state` reply as an authored `expect state` reads it: `{value}`, `{missing}` naming the
- *  first absent field, or `{unknown}` with the names there are. */
-function stateAt(record, name, fields, describe) {
-  const bag = { ...record.resources, ...record.derives, ...record.slots };
-  if (!has(bag, name) && !has(record, name)) return { unknown: Object.keys(bag) };
-  let got = has(bag, name) ? bag[name] : record[name], at = name;
+ *  first absent field, `{unknown}` with the declared state names, or `{unknownRecord}` with the reply's top-level keys. */
+function stateAt(record, name, fields, describe, dotted = false) {
+  let got, at;
+  if (dotted) {
+    if (!has(record, name)) return { unknownRecord: Object.keys(record).sort() };
+    got = record[name]; at = `state.${name}`;
+  } else {
+    const bag = { ...record.resources, ...record.derives, ...record.slots };
+    if (!has(bag, name) && !has(record, name)) return { unknown: Object.keys(bag) };
+    got = has(bag, name) ? bag[name] : record[name]; at = name;
+  }
   for (const field of fields) {
     if (!has(got, field)) return { missing: `${at} has no field "${field}" (it is ${describe(got)})` };
-    got = got[field]; at += `.${field}`;
+    got = got[field]; at += formatStateField(field);
   }
   return { value: got };
 }
@@ -93,15 +111,15 @@ function stateAt(record, name, fields, describe) {
 // what has arrived, as an input's end does (`clock` with `land`: the `then`s of answers in, no timer fired), so a
 // protocol's later steps go on meanwhile: Excord's IDENTIFY is sent from a write's `then`, and READY answers it.
 export async function untilClock(s, spec) {
-  const { path, literal, want, bound, name, fields } = untilSpec(spec);
+  const { dotted, subject, label, literal, want, bound, name, fields } = untilSpec(spec);
   // Compared revealed, said masked: a password field's text is never printed (LLP 1156.001 D6). A revealed read says
   // what it misses by kind alone, never by its text.
   const kind = (v) => v === null ? 'null' : Array.isArray(v) ? `a list of ${v.length}` : typeof v === 'object' ? `a record of ${Object.keys(v).join(', ') || 'no fields'}` : `a ${typeof v}`;
   const read = async (reveal = true) => {
     const landed = reveal ? await s.op({ op: 'clock', land: true }) : null;
-    if (landed?.error) throw new Error(`clock until state ${path}: ${landed.error}`);
+    if (landed?.error) throw new Error(`clock until ${subject}: ${landed.error}`);
     const record = await s.op({ op: 'state', reveal });
-    return { ...stateAt(record, name, fields, reveal ? kind : (v) => JSON.stringify(v)?.slice(0, 200)), tasks: record.tasks ?? {} };
+    return { ...stateAt(record, name, fields, reveal ? kind : (v) => JSON.stringify(v)?.slice(0, 200), dotted), tasks: record.tasks ?? {} };
   };
   if (['ios', 'host-ios', 'macos', 'host'].includes(s.carrier.host)) s.now = (await s.op({ op: 'clock', take: true })).clock;
   // Every look races the bound: one that answers past it counts nothing, so a value is never met late.
@@ -114,7 +132,8 @@ export async function untilClock(s, spec) {
     return Promise.race([r, late]).finally(() => clearTimeout(timer));
   };
   let seen = await look();
-  if (seen?.unknown) throw new MalformedOperation(`clock until state ${path}: no state named "${name}" (${seen.unknown.join(', ') || 'none declared'})`);
+  if (seen?.unknownRecord) throw new MalformedOperation(`clock until ${subject}: no record named "${name}" in the state reply (it has: ${seen.unknownRecord.join(', ') || 'none'})`);
+  if (seen?.unknown) throw new MalformedOperation(`clock until ${subject}: no state named "${name}" (${seen.unknown.join(', ') || 'none declared'})`);
   while (!met(seen) && performance.now() < end) {
     await new Promise((ok) => setTimeout(ok, Math.max(0, Math.min(50, end - performance.now()))));
     if (performance.now() >= end) break;
@@ -128,12 +147,12 @@ export async function untilClock(s, spec) {
   const shown = said != null && 'value' in said;
   if (met(seen)) return { clock: s.now, real, until: 'met', ...(shown && { value: said.value }) };
   const last = seen == null ? 'no look answered within the bound'
-    : 'value' in seen ? (shown ? `${path} was ${JSON.stringify(said.value)?.slice(0, 200)}` : `${path} could not be read masked, so its value is not said`)
-    : said?.missing ?? seen.missing ?? `no state named "${name}"`;
+    : 'value' in seen ? (shown ? `${label} was ${JSON.stringify(said.value)?.slice(0, 200)}` : `${label} could not be read masked, so its value is not said`)
+    : said?.missing ?? seen.missing ?? (dotted ? `no record named "${name}"` : `no state named "${name}"`);
   // A task due a commit later (`after(1, …)`) is a step the frozen clock never takes (Excord's `record`, which sends IDENTIFY).
   const soon = Object.entries(seen?.tasks ?? {}).filter(([, at]) => Number.isFinite(at) && at > s.now && at <= s.now + 1).map(([task]) => `\`${task}\``);
   const hint = soon.length ? `; ${soon.join(', ')} ${soon.length > 1 ? 'are' : 'is'} due a commit later (an \`after(1, …)\`), which the frozen clock never reaches: \`clock settle\` or \`clock +1\` before this step runs ${soon.length > 1 ? 'them' : 'it'}` : '';
-  throw new Error(`clock until state ${path} == ${literal} within ${bound}: ${last} after ${real} ms of real time, the clock frozen at ${s.now} ms${hint}`);
+  throw new Error(`clock until ${subject} == ${literal} within ${bound}: ${last} after ${real} ms of real time, the clock frozen at ${s.now} ms${hint}`);
 }
 
 /** A missed target's note on what is still out (`state.pending`): requests `clock data` lands, and held asks, whose
@@ -209,13 +228,14 @@ function pendingOf(st, what) {
  *  is never compared: the literal cannot match a password field's text the session never sees. A miss says the last
  *  value read, masked as read, or that no read answered. */
 async function attachedUntil(s, spec) {
-  const { path, literal, want, bound, name, fields } = untilSpec(spec);
-  const refuseMasked = () => { throw Object.assign(new MalformedOperation(`clock until state ${path}: masked: it holds a password field's value, which an attached session reads only as ${MASKED} and cannot compare`), { reply: { code: 'masked' } }); };
+  const { dotted, subject, label, literal, want, bound, name, fields } = untilSpec(spec);
+  const refuseMasked = () => { throw Object.assign(new MalformedOperation(`clock until ${subject}: masked: it holds a password field's value, which an attached session reads only as ${MASKED} and cannot compare`), { reply: { code: 'masked' } }); };
   if (masks(want)) refuseMasked();
   const w = deadline(s, bound), describe = (v) => JSON.stringify(v)?.slice(0, 200);
-  const look = async () => { const record = await w.read({ op: 'state' }); return record && { ...stateAt(record, name, fields, describe), clock: clockOf(record) }; };
+  const look = async () => { const record = await w.read({ op: 'state' }); return record && { ...stateAt(record, name, fields, describe, dotted), clock: clockOf(record) }; };
   let seen = await look();
-  if (seen?.unknown) throw new MalformedOperation(`clock until state ${path}: no state named "${name}" (${seen.unknown.join(', ') || 'none declared'})`);
+  if (seen?.unknownRecord) throw new MalformedOperation(`clock until ${subject}: no record named "${name}" in the state reply (it has: ${seen.unknownRecord.join(', ') || 'none'})`);
+  if (seen?.unknown) throw new MalformedOperation(`clock until ${subject}: no state named "${name}" (${seen.unknown.join(', ') || 'none declared'})`);
   for (;;) {
     if (seen && 'value' in seen && masks(seen.value)) refuseMasked();
     if (seen && 'value' in seen && equal(seen.value, want)) return { clock: seen.clock, real: w.waited(), until: 'met', value: seen.value };
@@ -225,8 +245,8 @@ async function attachedUntil(s, spec) {
     if (!got) break;
     seen = got;
   }
-  const last = seen == null ? 'no read answered within the bound' : 'value' in seen ? `${path} was ${describe(seen.value)}` : seen.missing ?? `no state named "${name}"`;
-  throw new Error(`clock until state ${path} == ${literal} within ${bound}: ${last} after ${w.waited()} ms of the app's own wall clock${w.ended ? `; it stopped there: ${w.ended}` : ''}`);
+  const last = seen == null ? 'no read answered within the bound' : 'value' in seen ? `${label} was ${describe(seen.value)}` : seen.missing ?? (dotted ? `no record named "${name}"` : `no state named "${name}"`);
+  throw new Error(`clock until ${subject} == ${literal} within ${bound}: ${last} after ${w.waited()} ms of the app's own wall clock${w.ended ? `; it stopped there: ${w.ended}` : ''}`);
 }
 
 /** `clock held [<target>…] [<n>s|<n>ms]`: one reply for each held request in flight at the first read (or each one

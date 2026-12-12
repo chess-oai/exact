@@ -31,8 +31,13 @@ class ForegroundStartTest {
     class RecordingService : ShadowService() {
         val startedTypes = ArrayList<Int>()
         val stoppedIds = ArrayList<Int>()
+        var failNextMask: Int? = null
 
         @Implementation override fun startForeground(id: Int, notification: Notification, foregroundServiceType: Int) {
+            if (failNextMask == foregroundServiceType) {
+                failNextMask = null
+                throw SecurityException("type upgrade refused")
+            }
             startedTypes += foregroundServiceType
             super.startForeground(id, notification, foregroundServiceType)
         }
@@ -269,6 +274,33 @@ class ForegroundStartTest {
             assertEquals(listOf(ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION), recorded(service).startedTypes)
             claim.release()
             assertTrue(shadowOf(service).isForegroundStopped)
+        } finally { service.onDestroy() }
+    }
+
+    @Test fun aRefusedTypeUpgradeKeepsTheLiveCallServiceAndRollsBackTypes() {
+        val info = ServiceInfo().apply {
+            packageName = application.packageName
+            name = ForegroundService.Call::class.java.name
+        }
+        ServiceInfo::class.java.getDeclaredField("mForegroundServiceType").apply { isAccessible = true }
+            .setInt(info, ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        shadowOf(application.packageManager).addOrUpdateService(info)
+        shadowOf(application).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+
+        var lost = false
+        val claim = services.claim("call", setOf("phoneCall"), "app", lost = { lost = true })!!
+        val startIntent = shadowOf(application).nextStartedService!!
+        val service = Robolectric.buildService(ForegroundService.Call::class.java).create().get()
+        try {
+            service.onStartCommand(startIntent, 0, 1)
+            recorded(service).failNextMask =
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            claim.types(setOf("phoneCall", "microphone"))
+            assertFalse("failed upgrade must not tear down the active call service", lost)
+            assertFalse(claim.released)
+            assertEquals(setOf("phoneCall"), claim.types)
+            assertFalse(shadowOf(service).isForegroundStopped)
+            claim.release()
         } finally { service.onDestroy() }
     }
 }

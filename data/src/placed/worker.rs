@@ -136,7 +136,7 @@ impl<D: DataSource + 'static> Placed<D> {
         initial_changes: Option<exact_runner::Changed>,
     ) -> Result<(), DataError> {
         let (jobs, rx) = channel::<Job>();
-        let grants = self.grants.clone();
+        let grants = self.parsed_grants.clone();
         let storage_changed = self.storage_changed.clone();
         let ambient_clock = self.ambient_clock.clone();
         let ambient_entropy = self.ambient_entropy.clone();
@@ -186,6 +186,12 @@ impl<D: DataSource + 'static> Placed<D> {
                                 }
                                 continue;
                             }
+                            Job::SequenceAdvanced(key, order) => {
+                                if let Ok(source) = &mut source {
+                                    source.sequence_advanced(&key, &order);
+                                }
+                                continue;
+                            }
                             Job::Keep {
                                 calls,
                                 snapshot,
@@ -194,26 +200,28 @@ impl<D: DataSource + 'static> Placed<D> {
                                 if let Ok(source) = &mut source {
                                     let decoded: Vec<_> = calls
                                         .iter()
-                                        .filter_map(|((target, name, args), fetch)| {
+                                        .filter_map(|((target, name, args), fetch, call)| {
                                             Some((
                                                 *target,
                                                 name.as_str(),
                                                 decode_args(args).ok()?,
                                                 *fetch,
+                                                *call,
                                             ))
                                         })
                                         .collect();
                                     let view: Vec<_> = decoded
                                         .iter()
-                                        .map(|(target, name, args, fetch)| InFlight {
+                                        .map(|(target, name, args, fetch, call)| InFlight {
                                             target: *target,
                                             source: name,
                                             args,
                                             fetch: *fetch,
                                             continuation: None,
+                                            call: *call,
                                         })
                                         .collect();
-                                    let local = Store::new(&grants, snapshot);
+                                    let local = Store::new_parsed(&grants, snapshot);
                                     source.keep_sent(&local, &view, refused);
                                     if local.clock_reads() > 0 {
                                         ambient_clock.store(true, Ordering::Release);
@@ -233,7 +241,7 @@ impl<D: DataSource + 'static> Placed<D> {
                                 guard,
                                 reply,
                             } => {
-                                let mut local = Store::new(&grants, snapshot);
+                                let mut local = Store::new_parsed(&grants, snapshot);
                                 local.set_facts(facts);
                                 let result = match &mut source {
                                     Ok(source) => source
@@ -262,7 +270,7 @@ impl<D: DataSource + 'static> Placed<D> {
                                 if let (Ok(source), Some((in_flight, snapshot))) =
                                     (&mut source, retirement)
                                 {
-                                    let local = Store::new(&grants, snapshot);
+                                    let local = Store::new_parsed(&grants, snapshot);
                                     forget(source, &local, &in_flight);
                                     if local.clock_reads() > 0 {
                                         ambient_clock.store(true, Ordering::Release);
@@ -313,8 +321,9 @@ impl<D: DataSource + 'static> Placed<D> {
                                 reply,
                             ),
                         };
-                    let mut local = Store::new(&grants, snapshot);
+                    let mut local = Store::new_parsed(&grants, snapshot);
                     local.set_facts(facts);
+                    let first = outcome.is_none();
                     let result = match &mut source {
                         Err(e) => Err(e.clone()),
                         Ok(source) => match instance.as_ref().and_then(|i| i.failure()) {
@@ -324,6 +333,9 @@ impl<D: DataSource + 'static> Placed<D> {
                             }),
                         },
                     };
+                    if first {
+                        envelope::first_turn(&result, &mut local);
+                    }
                     sync_taint(&source, &name);
                     if source.as_mut().is_ok_and(|s| s.take_storage_changed()) {
                         storage_changed.store(true, std::sync::atomic::Ordering::Release);
@@ -340,11 +352,10 @@ impl<D: DataSource + 'static> Placed<D> {
                         Vec::new()
                     };
                     // The envelope carries tokens. Move their independent host work
-                    // out of the module while it is still on its owner thread;
-                    // `dispatch` always sees `store.call() == None`.
+                    // out of the module while it is still on its owner thread,
+                    // keeping the call id on `local` for `dispatch`.
                     if let (Ok(source), Ok(Some(Answer::Later(first)))) = (source.as_mut(), &result)
                     {
-                        local.set_call(None);
                         for request in std::iter::once(first).chain(&more) {
                             if let Some(token) = request.continuation.filter(|token| {
                                 request.is_independent_continuation()
@@ -379,18 +390,25 @@ impl<D: DataSource + 'static> Placed<D> {
 pub(super) fn forget<D: DataSource>(source: &mut D, store: &Store, in_flight: &[Flight]) {
     let decoded: Vec<_> = in_flight
         .iter()
-        .filter_map(|((target, name, args), fetch)| {
-            Some((*target, name.as_str(), decode_args(args).ok()?, *fetch))
+        .filter_map(|((target, name, args), fetch, call)| {
+            Some((
+                *target,
+                name.as_str(),
+                decode_args(args).ok()?,
+                *fetch,
+                *call,
+            ))
         })
         .collect();
     let view: Vec<InFlight<'_>> = decoded
         .iter()
-        .map(|(target, source, args, fetch)| InFlight {
+        .map(|(target, source, args, fetch, call)| InFlight {
             target: *target,
             source,
             args,
             fetch: *fetch,
             continuation: None,
+            call: *call,
         })
         .collect();
     source.forgotten(store, &view);

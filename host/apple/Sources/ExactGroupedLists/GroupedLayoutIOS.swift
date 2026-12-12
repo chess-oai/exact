@@ -20,6 +20,8 @@ final class GroupedLayout: UICollectionViewCompositionalLayout {
     #if DEBUG
     var testWholeInvalidations = 0
     var testTargetedInvalidations = 0
+    /// Every invalidation, UIKit's own included
+    var testInvalidations = 0
     #endif
     /// Each element's heights, by the width it was measured at (`widthKey`)
     private var heights: [Key: [Int: CGFloat]] = [:]
@@ -60,6 +62,9 @@ final class GroupedLayout: UICollectionViewCompositionalLayout {
     }
 
     override func invalidateLayout(with context: UICollectionViewLayoutInvalidationContext) {
+        #if DEBUG
+        testInvalidations &+= 1
+        #endif
         if context.invalidateEverything, !invalidatingAll {
             noteWholeInvalidation()
         }

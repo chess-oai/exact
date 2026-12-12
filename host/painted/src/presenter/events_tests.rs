@@ -122,8 +122,9 @@ fn focus_bubbles_into_within_and_out_of_a_wrapper() {
         "an ancestor listener is no focus stop"
     );
     // The corpus steps (focus-bubble.steps): a click, Tab past the wrapper
-    // onto its first child, moves within and out of it, `focus()`, and the
-    // focused child's removal.
+    // onto its first child, moves within and out of it, `focus()`, the
+    // focused child's removal, and moves to fields with no `id` inside and
+    // outside it, which only `within` tells apart.
     p.tap(before).unwrap();
     p.type_key(before, "Tab", "Tab", true, false).unwrap();
     assert_eq!(p.focus, Some(a), "Tab skips the listening wrapper");
@@ -137,10 +138,14 @@ fn focus_bubbles_into_within_and_out_of_a_wrapper() {
     p.tap(a).unwrap();
     p.type_key(a, "Enter", "Enter", true, false).unwrap();
     assert!(p.host().kernel().node(a).is_none());
+    for target in ["b", "inner", "outer"] {
+        p.tap(id(&p, target)).unwrap();
+    }
     assert_eq!(
         log(&p),
-        "in:a:before;out:a:b;in:b:a;out:b:a;in:a:b;out:a:after;\
-         in:b:;out:b:a;in:a:b;out:a:-;"
+        "in:a:before;out:a:b:within;in:b:a:within;out:b:a:within;in:a:b:within;\
+         out:a:after;in:b:;out:b:a:within;in:a:b:within;out:a:-;\
+         in:b:-;out:b::within;in::b:within;out::;"
     );
 }
 

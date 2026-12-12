@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { bakeHeadLinks, decodeHtmlAttr, stageBakePlans, webCompiler } from './module.mjs';
+import { bakeHeadLinks, decodeHtmlAttr, givenModule, stageBakePlans, webCompiler } from './module.mjs';
 import { sealEnvelope } from '../../scripts/deploy-signing.mjs';
 import { webEnvelope } from '../web/serve.mjs';
 
@@ -229,3 +229,24 @@ ${dimStyle}
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 120_000);
+
+test('givenModule stages external Rust modules into gen once and production --plan reads from the shipped copy', () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-given-mod-'));
+  try {
+    const bake = resolve(dir, 'bake'), gen = resolve(dir, '.gen'), stage = resolve(gen, 'entry-plans');
+    const wasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    mkdirSync(resolve(bake, 'rust/wasm'), { recursive: true });
+    mkdirSync(resolve(stage, 'rust/wasm'), { recursive: true });
+    writeFileSync(resolve(bake, 'rust/wasm/app.module.wasm'), wasm);
+    writeFileSync(resolve(stage, 'rust/wasm/app.module.wasm'), wasm);
+
+    // An external module (dev --plan or --data) is copied once into `gen`, so mutating the source afterwards never changes it.
+    const copied = givenModule(null, bake, false, gen);
+    expect(copied).toBe(resolve(gen, 'given.module.wasm'));
+    writeFileSync(resolve(bake, 'rust/wasm/app.module.wasm'), new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 0, 0]));
+    expect(readFileSync(copied).equals(Buffer.from(wasm))).toBe(true);
+
+    // A module already staged inside `gen` is returned directly without re-copying.
+    expect(givenModule(null, stage, true, gen)).toBe(resolve(stage, 'rust/wasm/app.module.wasm'));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

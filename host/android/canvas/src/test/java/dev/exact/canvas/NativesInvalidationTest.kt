@@ -83,5 +83,21 @@ class NativesInvalidationTest {
         view.invalidate()
         assertTrue("frame 2 invalidation must still mark element dirty", natives.refresh())
         assertEquals(initialDraws + 2, view.draws)
+
+        // Frame 3 after hover places the module at its drawn offset: drawChild must still clear PFLAG_INVALIDATED.
+        val origins = PaintedOrigins().apply { hasHostedViews = true }
+        natives.origins = origins
+        origins.record(null, listOf(PaintedOrigins.Placement(natives.node(1)!!, 120f, 240f)))
+        val props = arrayOf(android.view.MotionEvent.PointerProperties().apply { id = 0; toolType = android.view.MotionEvent.TOOL_TYPE_MOUSE })
+        val coords = arrayOf(android.view.MotionEvent.PointerCoords().apply { x = 140f; y = 260f })
+        val hover = android.view.MotionEvent.obtain(0, 0, android.view.MotionEvent.ACTION_HOVER_ENTER, 1, props, coords, 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_MOUSE, 0)
+        try { natives.dispatchGenericMotionEvent(hover) } finally { hover.recycle() }
+        assertEquals(120f, view.translationX, 0f)
+        assertEquals(240f, view.translationY, 0f)
+        view.invalidate()
+        assertTrue("translated module view must still re-record on invalidate()", natives.refresh())
+        assertEquals(initialDraws + 3, view.draws)
+        val pf3 = pfField.getInt(view)
+        assertEquals("PFLAG_INVALIDATED must stay cleared when translated", 0, pf3 and pflagInvalidated)
     }
 }

@@ -138,6 +138,7 @@ impl Uploads {
     /// Forget the marks under `ticket`: its upload never reached the
     /// network, so asking it again sends nothing twice.
     pub(super) fn unmark(&mut self, ticket: u64) {
+        self.let_go.retain(|&t| t != ticket);
         if self.marks.iter().any(|m| m.end == UploadEnd::Sent(ticket)) {
             Rc::make_mut(&mut self.marks).retain(|m| m.end != UploadEnd::Sent(ticket));
         }
@@ -179,12 +180,10 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn carried_uploads(&self) -> Vec<UploadMark> {
         (self.uploads.marks.iter())
             .map(|m| match m.end {
-                UploadEnd::Sent(t) if self.pending.iter().any(|p| p.ticket == t && p.sent) => {
-                    UploadMark {
-                        end: UploadEnd::Failed(interrupted()),
-                        ..m.clone()
-                    }
-                }
+                UploadEnd::Sent(t) if self.pending.get(t).is_some_and(|p| p.sent) => UploadMark {
+                    end: UploadEnd::Failed(interrupted()),
+                    ..m.clone()
+                },
                 _ => m.clone(),
             })
             .collect()
@@ -205,7 +204,9 @@ impl<D: DataSource> Runner<D> {
 
     /// Whether an upload is in flight for resource `i` (LLP 1016.000 D10).
     pub(super) fn uploading(&self, i: usize) -> bool {
-        (self.pending.iter()).any(|p| p.target == Target::Resource(i) && p.upload)
+        self.pending
+            .for_target(Target::Resource(i))
+            .any(|p| p.upload)
     }
 
     /// Whether resource `i`'s failure is an upload's, at the arguments it holds.
@@ -217,13 +218,18 @@ impl<D: DataSource> Runner<D> {
     /// Whether resource `i`'s current ask is an upload's, in flight, ended or
     /// failed: nothing asks it again at its arguments (D10).
     pub(super) fn upload_stands(&self, i: usize) -> bool {
-        if self.pending.iter().any(|p| p.target == Target::Resource(i)) {
+        if self.pending.has_target(Target::Resource(i)) {
             return self.uploading(i);
         }
         if let Some(failed) = self.resources[i].failed_args.as_ref() {
             match self.upload_at(i, failed) {
                 None => return false,
-                Some(UploadEnd::Failed(_)) => return true,
+                // An upload failure over an earlier non-upload value still lets
+                // a source change settle a new clock-driven identity.
+                Some(UploadEnd::Failed(_)) => {
+                    return (self.resources[i].state.as_ref())
+                        .is_none_or(|s| self.upload_at(i, &s.args).is_some());
+                }
                 // Carried Sent/Answered and aged Gone stand only when the shown state holds a mark.
                 Some(UploadEnd::Sent(_) | UploadEnd::Answered(_) | UploadEnd::Gone) => {}
             }
@@ -276,11 +282,16 @@ impl<D: DataSource> Runner<D> {
             self.uploads.unmark(ticket);
             for i in 0..self.resources.len() {
                 let name = self.plan.str(self.resource_row(i).name);
-                let shows = (self.resources[i].failed_args.as_ref()).is_some_and(|failed| {
-                    let identity = self.upload_identity(i, failed);
-                    left.iter()
-                        .any(|(r, args)| r == name && args[..] == *identity)
-                });
+                let cut_off = self.resources[i]
+                    .failed_why
+                    .as_ref()
+                    .is_some_and(|w| w.reason() == "interrupted");
+                let shows = cut_off
+                    && (self.resources[i].failed_args.as_ref()).is_some_and(|failed| {
+                        let identity = self.upload_identity(i, failed);
+                        left.iter()
+                            .any(|(r, args)| r == name && args[..] == *identity)
+                    });
                 if shows {
                     self.force_refresh(i);
                 }
@@ -400,5 +411,273 @@ mod tests {
         );
         uploads.sent("photo", "upload", &[Value::Number(3.0)], 3);
         assert!(!Rc::ptr_eq(&copy.marks, &uploads.marks) && copy.marks.len() == 2);
+    }
+
+    #[test]
+    fn a_source_change_settles_clock_driven_plain_resource_after_failed_upload_over_non_upload_value(
+    ) {
+        use crate::{
+            Answer, DataError, DataSource, FailureKind, Message, Outcome, Request, ResourceChange,
+            Response, Store,
+        };
+        use exact_kernel::Kernel;
+
+        struct Mixed;
+        impl DataSource for Mixed {
+            fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+                Err(DataError::UnknownSource(source.into()))
+            }
+
+            fn answer(
+                &mut self,
+                _: &mut Store,
+                source: &str,
+                args: &[Value],
+            ) -> Result<Answer, DataError> {
+                assert_eq!(source, "post");
+                let key = args[0].text();
+                let mut req = Request::get(&format!("https://example.test/{key}"));
+                if key.starts_with("upload") {
+                    req.method = "POST".into();
+                    return Ok(Answer::stream(req.upload_progress()));
+                }
+                Ok(Answer::Later(req))
+            }
+
+            fn parse(
+                &mut self,
+                _: &mut Store,
+                _: &str,
+                args: &[Value],
+                outcome: Outcome,
+            ) -> Result<Answer, DataError> {
+                match outcome {
+                    Outcome::Response(_) => Ok(Answer::Now(Value::str(args[0].text()))),
+                    Outcome::Failed { message, .. } => Err(DataError::Unavailable(message)),
+                    _ => Ok(Answer::Now(Value::str("progress"))),
+                }
+            }
+        }
+
+        let plan = contract::compile(
+            r#"component App
+  state key = "read"
+  resource plain = post(performanceNow() < 250 ? key : "fresh") as shape string
+  action set_key(next: string)
+    key = next
+  view
+    text plain
+"#,
+        )
+        .unwrap();
+        let mut r = Runner::boot(
+            plan,
+            Mixed,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+
+        // Fulfill an initial non-upload value.
+        let read = r.take_requests().pop().unwrap();
+        assert!(!read.request.upload_progress);
+        r.fulfill(
+            read.ticket,
+            Outcome::Response(Response {
+                status: 200,
+                headers: vec![],
+                body: vec![],
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.resource("plain"), Some(&Value::str("read")));
+
+        // Start an upload and fail it after it reached the network (UploadEnd::Failed).
+        r.act("set_key", vec![Value::str("upload-1")]).unwrap();
+        let upload = r.take_requests().pop().unwrap();
+        assert!(upload.request.upload_progress);
+        assert!(r
+            .fulfill(upload.ticket, Outcome::Message(Message::upload_start()))
+            .unwrap()
+            .is_none());
+        r.fulfill(
+            upload.ticket,
+            Outcome::Failed {
+                kind: FailureKind::Network,
+                message: "offline".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(r.upload_failed(0));
+        assert_eq!(r.resource("plain"), Some(&Value::str("read")));
+
+        // Before the clock crosses the identity boundary, a source change keeps the failed upload.
+        r.changed(ResourceChange::Source("post")).unwrap();
+        assert!(r.take_requests().is_empty());
+        assert!(r.upload_failed(0));
+
+        // Once performanceNow() moves past the new identity, a source change sends the fresh read.
+        assert!(r.advance(300.0).unwrap().is_empty());
+        assert!(r.changed(ResourceChange::Source("post")).unwrap().is_some());
+        let requests = r.take_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].request.url, "https://example.test/fresh");
+        assert!(requests[0].forced);
+    }
+
+    #[test]
+    fn replaying_ended_upload_keeps_resource_origin_for_later_writes() {
+        use crate::{
+            Answer, DataError, DataSource, Message, Outcome, Overlaid, Request, Response, Store,
+            Write,
+        };
+        use exact_kernel::Kernel;
+
+        struct UploadAndWrite {
+            other_later: bool,
+        }
+        impl DataSource for UploadAndWrite {
+            fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+                Err(DataError::UnknownSource(source.into()))
+            }
+            fn answer(
+                &mut self,
+                _: &mut Store,
+                source: &str,
+                args: &[Value],
+            ) -> Result<Answer, DataError> {
+                match source {
+                    "feed" if args[0].as_str() == Some("u") => Ok(Answer::stream(
+                        Request::post_json("https://example.test/upload", "{}").upload_progress(),
+                    )),
+                    "feed" if self.other_later => {
+                        Ok(Answer::Later(Request::get("https://example.test/other")))
+                    }
+                    "feed" => Ok(Answer::Now(Value::str("other"))),
+                    "save" => Ok(Answer::Later(Request::post_json(
+                        "https://example.test/save",
+                        "{}",
+                    ))),
+                    other => Err(DataError::UnknownSource(other.into())),
+                }
+            }
+            fn parse(
+                &mut self,
+                _: &mut Store,
+                source: &str,
+                _: &[Value],
+                outcome: Outcome,
+            ) -> Result<Answer, DataError> {
+                match source {
+                    "feed" => {
+                        if let Outcome::Response(_) = outcome {
+                            return Ok(Answer::Now(Value::str("uploaded")));
+                        }
+                        Ok(Answer::Now(Value::str("progress")))
+                    }
+                    "save" => Ok(Answer::Now(Value::Bool(true))),
+                    other => Err(DataError::UnknownSource(other.into())),
+                }
+            }
+            fn overlay(
+                &mut self,
+                _: &str,
+                _: &[Value],
+                answer: &Value,
+                writes: &[Write<'_>],
+            ) -> Result<Option<Overlaid>, DataError> {
+                let value = if writes.iter().any(|w| !w.answered) {
+                    Value::str("with-write")
+                } else {
+                    answer.clone()
+                };
+                Ok(Some(Overlaid {
+                    value,
+                    keep: Vec::new(),
+                }))
+            }
+        }
+
+        let plan = contract::compile(
+            r#"component App
+  state key = "u"
+  resource feed = feed(key) as shape string
+  mutation saved as shape bool refreshes feed
+  action pick(next: string)
+    key = next
+  action write
+    send saved = save()
+  view
+    text feed
+"#,
+        )
+        .unwrap();
+        let mut r = Runner::boot(
+            plan,
+            UploadAndWrite { other_later: false },
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+
+        // Finish the upload at key="u".
+        let req = r.take_requests().pop().unwrap();
+        assert!(req.request.upload_progress);
+        assert!(r
+            .fulfill(req.ticket, Outcome::Message(Message::upload_start()))
+            .unwrap()
+            .is_none());
+        r.fulfill(
+            req.ticket,
+            Outcome::Response(Response {
+                status: 200,
+                headers: vec![],
+                body: vec![],
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.resource("feed"), Some(&Value::str("uploaded")));
+        let origin_after_upload = r.resources[0].state.as_ref().unwrap().origin;
+
+        // Switch away to a fresh non-upload answer, then send and land a write while feed's
+        // refresh stays in flight so the landed write is not yet answered.
+        r.act("pick", vec![Value::str("other")]).unwrap();
+        assert_eq!(r.resource("feed"), Some(&Value::str("other")));
+        let origin_at_other = r.resources[0].state.as_ref().unwrap().origin;
+        assert!(origin_at_other >= origin_after_upload);
+        r.data().other_later = true;
+        r.act("write", vec![]).unwrap();
+        let save = r.take_requests().pop().unwrap();
+        r.fulfill(
+            save.ticket,
+            Outcome::Response(Response {
+                status: 200,
+                headers: vec![],
+                body: vec![],
+            }),
+        )
+        .unwrap()
+        .unwrap();
+        let _reconcile = r.take_requests();
+        assert_eq!(r.shown_resource("feed"), Some(&Value::str("with-write")));
+
+        // Returning to "u" replays the upload's ledger entry without advancing origin past the write.
+        r.act("pick", vec![Value::str("u")]).unwrap();
+        assert!(r.take_requests().is_empty());
+        assert_eq!(
+            r.resources[0].state.as_ref().unwrap().origin,
+            origin_at_other,
+            "replayed upload must keep the resource's standing origin, not stamp writes.tick()"
+        );
+        assert_eq!(
+            r.shown_resource("feed"),
+            Some(&Value::str("with-write")),
+            "writes landed after the upload must not count as answered by its replay"
+        );
     }
 }

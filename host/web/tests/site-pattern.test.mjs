@@ -3,9 +3,10 @@
 // with the API's answer then, a change made after the build included. Its API is server.ts, run as `test` runs it
 // (scripts/verify.mjs `startServer`), under this runner's NODE_ENV=test, with which Bun alone would skip .env.local.
 import { test, expect } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../../..');
 const build = resolve(root, 'host/web/build.mjs'), serve = resolve(root, 'host/web/serve.mjs');

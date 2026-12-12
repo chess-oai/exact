@@ -33,7 +33,8 @@ pub(super) fn sandboxed_source<'a>(
     })
 }
 
-/// Native-only props carrying no web DOM representation (LLP 1105 D7, 1035.006.000 D4).
+/// Native-only props carrying no web DOM representation (LLP 1105 D7, 1035.006.000 D4,
+/// 1116.003 D7).
 pub(crate) fn native_only_prop(id: u16) -> bool {
     matches!(
         PropId::from_wire(id),
@@ -54,6 +55,7 @@ pub(crate) fn native_only_prop(id: u16) -> bool {
                 | PropId::TipImage
                 | PropId::TipDone
                 | PropId::DeliveryHold
+                | PropId::KeyboardDoneButton
         )
     )
 }

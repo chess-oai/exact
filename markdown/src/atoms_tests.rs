@@ -90,6 +90,15 @@ fn the_compiled_kinds_and_the_faces_parse() {
         r#"[{"source":"@x","label":"x.png 40%","icon":"","title":"","color":"","backgroundColor":"","direction":"","ariaLabel":"Image attachment, x.png"}]"#,
     );
     assert_eq!(named.faces["@x"].aria_label, "Image attachment, x.png");
+    let passive = Atoms::parse(
+        r#"[{"name":"mention","prefix":"@","role":"none"}]"#,
+        r#"[{"source":"@a","label":"Alice"}]"#,
+    );
+    assert_eq!(passive.kinds[0].role, AtomRole::None);
+    assert_eq!(passive.kinds[0].role.as_str(), "none");
+    let drawn = pieces_with("Hi @a now", &passive);
+    assert_eq!(drawn[1].atom.as_ref().unwrap().role, AtomRole::None);
+    assert_eq!(crate::spoken(&drawn), "Hi Alice now");
 }
 
 #[test]
@@ -351,4 +360,122 @@ fn plain_copy_of_a_selection_reads_it_as_the_whole_source_does() {
     assert_eq!(copy(s, "\u{E000}", "for", &a), "\u{E000} for");
     // Part of an atom copies its label: the reader sees one pill.
     assert_eq!(copy(s, "for", "@a", &a), "for Ada Lovelace");
+}
+
+#[test]
+fn plain_atom_forms_are_recognized_without_markdown_context() {
+    let source = "🐈 `[**quote**](cite:1)`\n```\n@ada [file](./report) \n```\n[site](/elsewhere) [broken\nlabel](cite:2)";
+    let atoms = Atoms::parse(
+        r#"[{"name":"cite","link":"cite:"},{"name":"file","link":"relative"},{"name":"mention","prefix":"@"}]"#,
+        r#"[{"source":"@ada","label":"Ada"},{"source":"[file](./report)","label":"Report"}]"#,
+    );
+    let styled = crate::style_atoms(source, &atoms);
+    assert!(styled.spans.is_empty() && styled.links.is_empty() && styled.paragraphs.is_empty());
+    assert_eq!(
+        styled
+            .atoms
+            .iter()
+            .map(|a| (a.source.as_str(), a.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("[**quote**](cite:1)", "**quote**"),
+            ("@ada", "Ada"),
+            ("[file](./report)", "Report")
+        ]
+    );
+    assert_eq!(styled.atoms[0].range.start, 4);
+    let text: String = crate::atom_pieces(source, &atoms)
+        .into_iter()
+        .map(|piece| piece.text)
+        .collect();
+    assert_eq!(
+        text,
+        "🐈 `**quote**`\n```\nAda Report \n```\n[site](/elsewhere) [broken\nlabel](cite:2)"
+    );
+}
+
+#[test]
+fn nested_plain_links_take_the_winning_spans_and_literal_labels() {
+    let atoms = Atoms::parse(
+        r#"[{"name":"cite","link":"cite:"},{"name":"file","link":"relative"}]"#,
+        r#"[{"source":"[outer [inner](cite:1)](./file)","label":"Outer"}]"#,
+    );
+    let label = format!("{}innermost{}", "[".repeat(1023), "](cite:1)".repeat(1023));
+    let source = format!("[{label}](cite:2) [outer [inner](cite:1)](./file) ");
+    let styled = crate::style_atoms(&source, &atoms);
+    assert_eq!(
+        styled
+            .atoms
+            .iter()
+            .map(|a| a.label.as_str())
+            .collect::<Vec<_>>(),
+        [label.as_str(), "inner"]
+    );
+    assert_eq!(styled.atoms[0].href, "cite:2");
+
+    let dest = format!("{}cite:1{}", "[x](cite:".repeat(4096), ")".repeat(4096));
+    let source = format!("[outer](cite:{dest})");
+    let styled = crate::style_atoms(&source, &atoms);
+    assert_eq!(styled.atoms.len(), 1);
+    assert_eq!(styled.atoms[0].source, source);
+    assert_eq!(styled.atoms[0].href, format!("cite:{dest}"));
+}
+
+#[test]
+fn plain_link_atoms_leave_an_ordinary_backslash_visible() {
+    let atoms = Atoms::parse(r#"[{"name":"cite","link":"cite:"}]"#, "[]");
+    let source = r"\[A\] label](cite\:1\(2\))";
+    let styled = crate::style_atoms(source, &atoms);
+    assert_eq!(styled.atoms.len(), 1);
+    assert_eq!(styled.atoms[0].source, &source[1..]);
+    assert_eq!(styled.atoms[0].href, "cite:1(2)");
+    assert!(style_with(source, None, &atoms).atoms.is_empty());
+}
+
+#[test]
+fn plain_atoms_range_and_selection_keep_markdown_literal() {
+    let atoms = Atoms::parse(
+        r#"[{"name":"mention","prefix":"@"},{"name":"cite","link":"cite:"}]"#,
+        r#"[{"source":"@ada","label":"Ada"},{"source":"[q](cite:1)","label":"Quote"}]"#,
+    );
+    let source = "🐈 *word* @ada [q](cite:1) # h";
+    let mention_start = source[..source.find("@ada").unwrap()]
+        .encode_utf16()
+        .count() as u32;
+    let mention_end = mention_start + "@ada".encode_utf16().count() as u32;
+    let cite_start = source[..source.find("[q](cite:1)").unwrap()]
+        .encode_utf16()
+        .count() as u32;
+    let cite_end = cite_start + "[q](cite:1)".encode_utf16().count() as u32;
+
+    assert_eq!(
+        crate::plain_atoms_range(source, crate::Range::new(0, u32::MAX), &atoms),
+        "🐈 *word* Ada Quote # h"
+    );
+    assert_eq!(
+        crate::plain_atoms_range(source, crate::Range::new(mention_start, cite_end), &atoms),
+        "Ada Quote"
+    );
+    assert_eq!(
+        crate::plain_atoms_range(source, crate::Range::new(3, mention_start + 2), &atoms),
+        "*word* Ada"
+    );
+
+    let on_mention = crate::wire::selection_atoms(
+        source,
+        crate::Range::new(mention_start, mention_end),
+        &atoms,
+    );
+    assert!(on_mention.contains(r#""formats":""#), "{on_mention}");
+    assert!(on_mention.contains(r#""atom":"@ada""#), "{on_mention}");
+    assert!(on_mention.contains(r#""link":"""#), "{on_mention}");
+    assert!(
+        on_mention.contains(r#""unavailable":"bold italic code strike link heading bullet ordered task quote codeblock footnote figure indent outdent toggleTask newline""#),
+        "{on_mention}"
+    );
+
+    let on_cite =
+        crate::wire::selection_atoms(source, crate::Range::new(cite_start, cite_end), &atoms);
+    assert!(on_cite.contains(r#""atom":"[q](cite:1)""#), "{on_cite}");
+    assert!(on_cite.contains(r#""link":"cite:1""#), "{on_cite}");
 }

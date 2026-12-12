@@ -126,10 +126,10 @@ final class NodePool {
     private var claims: [UInt32: NodeView] = [:]
     private var tried = Set<UInt32>()
     private var pendingHideRoots: [NodeView] = []
-    private var pendingClearImages: [CoverageImageView] = []
+    private var pendingClearLayers: [CoverageLayer] = []
 
-    func notePendingClear(_ view: CoverageImageView) {
-        pendingClearImages.append(view)
+    func notePendingClear(_ layer: CoverageLayer) {
+        pendingClearLayers.append(layer)
     }
 
     func hideNewlyParked() {
@@ -144,11 +144,11 @@ final class NodePool {
     }
 
     func finishDeferredClears() {
-        guard !pendingClearImages.isEmpty else { return }
-        for view in pendingClearImages where view.needsDeferredClear {
-            view.clear()
+        guard !pendingClearLayers.isEmpty else { return }
+        for layer in pendingClearLayers where layer.needsDeferredClear {
+            layer.clear()
         }
-        pendingClearImages.removeAll(keepingCapacity: true)
+        pendingClearLayers.removeAll(keepingCapacity: true)
     }
 
     /// Batches applied inside a batch (`Presenter.applying`) neither park
@@ -269,7 +269,7 @@ final class NodePool {
         }
         views.append(view)
         out.append(view.kind); out.append("(")
-        for sub in container.subviews where !(container === view && own(sub)) {
+        for sub in container.subviews where !(container === view && own(sub)) && !(container === view.clipBox && (sub === view.textView || (view.isParagraph && sub === view.vibrancyView))) {
             guard let child = sub as? NodeView, appendShape(child, into: &out, &views, &leaves, &lists, &menuOverlays) else { return false }
         }
         if menuOverlay != nil { menuOverlays.append(view) }
@@ -283,13 +283,17 @@ final class NodePool {
         guard let sv = list.scroll else { return false }
         #if os(tvOS)
         // tvOS has no refresh control.
-        return !sv.isTracking && !sv.isDragging && !sv.isDecelerating && !presenter.collections.correcting
+        return !sv.scrollsItself && !presenter.collections.correcting
+            && !presenter.collections.animating.contains(list.id)
+            && !list.authoredScrollAnimating && !list.followingEndAnimated
             && presenter.elementScrolls.revealing(sv) == nil
             && sv.zoomScale == 1
             && list.pendingScrollTop == nil && list.pendingScrollLeft == nil
             && sv.layer.animationKeys()?.isEmpty ?? true
         #else
-        return !sv.isTracking && !sv.isDragging && !sv.isDecelerating && !presenter.collections.correcting
+        return !sv.scrollsItself && !presenter.collections.correcting
+            && !presenter.collections.animating.contains(list.id)
+            && !list.authoredScrollAnimating && !list.followingEndAnimated
             && presenter.elementScrolls.revealing(sv) == nil
             && sv.refreshControl?.isRefreshing != true && sv.zoomScale == 1
             && list.pendingScrollTop == nil && list.pendingScrollLeft == nil
@@ -439,8 +443,8 @@ final class NodePool {
             && v.field == nil && v.textArea == nil && v.video == nil && v.web == nil && v.metal == nil
             && v.overlay == nil && v.canvasInput == nil
             && idle(v)
-            && v.swipeHold == nil && v.heightHold == nil && v.reorderHold == nil && v.transformHold == nil && v.transformRecognizer == nil
-            && !v.pressed && !v.hasPressContact && (v.gestureRecognizers ?? []).allSatisfy({ ($0 as? PointerRecognizer)?.idle == true || reportingPinchIdle($0) || contextual($0, of: v) || lookAtRest($0, of: v) })
+            && v.swipeHold == nil && v.swipeHandoffTarget == nil && v.panSwipeHold == nil && v.heightHold == nil && v.reorderHold == nil && v.transformHold == nil && v.transformRecognizer == nil
+            && !v.pressed && !v.hasPressContact && !presenter.isTouchedSource(v) && !presenter.fixedOverlay.isLifted(v) && !presenter.fixedOverlay.ownsHolder(for: v) && (v.gestureRecognizers ?? []).allSatisfy({ ($0 as? PointerRecognizer)?.idle == true || reportingPinchIdle($0) || contextual($0, of: v) || lookAtRest($0, of: v) || swipeAtRest($0, of: v) })
             && v.interactions.allSatisfy({ contextual($0, of: v) })
             && v.flowShapes.isEmpty && v.contextTransform.isIdentity
             && v.pendingScrollLeft == nil && v.pendingScrollTop == nil
@@ -457,6 +461,12 @@ final class NodePool {
         #else
         return false
         #endif
+    }
+    /// A swipe or layout-pan recognizer at rest: it follows the node's handlers
+    /// and props, so the next row's create ops keep or remove it cleanly.
+    private func swipeAtRest(_ recognizer: UIGestureRecognizer, of v: NodeView) -> Bool {
+        guard recognizer.state == .possible, recognizer.numberOfTouches == 0 else { return false }
+        return recognizer === v.swipeRecognizer || recognizer === v.discreteSwipe || (recognizer === v.layoutPanRecognizer && v.layoutPanOrigin == nil)
     }
     /// A `:hover` look's recognizer with no pointer over it (LookHoverIOS.swift):
     /// it follows the style, which the next row's create ops set again
@@ -633,7 +643,13 @@ final class NodePool {
         }
         return claims.removeValue(forKey: id).map { rebound($0, id) }
     }
-    private func rebound(_ view: NodeView, _ id: UInt32) -> NodeView { view.rebind(id); return view }
+    private func rebound(_ view: NodeView, _ id: UInt32) -> NodeView {
+        view.rebind(id)
+        #if os(iOS)
+        presenter.menus.context.taken(view)
+        #endif
+        return view
+    }
 
     /// What `layout agree` checks (LLP 1080.001 D2): each parked tree's root,
     /// which must stay hidden, and every view of every parked tree.
@@ -667,6 +683,8 @@ extension NodeView {
         trackIntersections(listening: false)
         holdGone() // a held state goes with its node, parked under its row (HeldState.swift)
         cancelPressContact()
+        retireActiveLayoutPan()
+        handOffPointerContacts()
         pressContact = nil
         scrollEnd?.reset()
         #if os(iOS)
@@ -674,6 +692,7 @@ extension NodeView {
         extras?.reportingIndirectPinch?.resetForRecycle()
         if let scroll = scrollView { PinchLift.clear(for: scroll) }
         #endif
+        extras?.textAX = nil
         if isParagraph { presenter?.forgetParagraph(self) }
         cancelSurfaceControls()
         if isParagraph || cachedTextLayout != nil || textRaster != nil { invalidateText() }
@@ -692,8 +711,12 @@ extension NodeView {
         // image, and `finishReuse` reports its size under the new id.
         buttonRasterView = nil
         if raster != nil { raster = nil }
+        if let il = imageLayer {
+            il.contents = nil
+            il.sublayers?.forEach { $0.contents = nil }
+        }
         imageSource = nil; hasPresenterFrame = false
-        if symbolView == nil { image = nil }
+        if !hasSymbol { image = nil }
         // Its effect is the last row's: the next row's starts afresh (LLP 1077 D12).
         if let leaf = symbolView { SymbolEffectState.of(leaf).endEffect(on: leaf) }
         symbolRefusal = nil
@@ -722,8 +745,10 @@ extension NodeView {
         }
         if bounds.origin != .zero { bounds.origin = .zero }
         if let extras {
-            extras.scrollTerms = nil
-            extras.scrollEventQueued = false
+            extras.swipeDownX = nil; extras.swipeArmed = false; extras.swipeOrigin = 0
+            extras.swipeHandoffTarget = nil; extras.swipeHandoffX = 0
+            extras.panSwipeTarget = nil; extras.panSwipeHold = nil; extras.panSwipeArmed = false
+            extras.layoutPanOrigin = nil; extras.scrollTerms = nil; extras.scrollEventQueued = false
         }
         // Its material goes, whichever ask made it, its children back in the
         // node (LLP 1068 §4.1): the next row's props and style make a new one.
@@ -734,6 +759,8 @@ extension NodeView {
         // `glassGroupAuto` with it: a row recycled onto a numeric group must
         // not report the old one's `auto` (LLP 1053.000.000.000).
         if glassGroupView != nil { props["glassGroup"] = nil; props["glassGroupAuto"] = nil; syncGlassGroup() }
+        // A parked view must not keep `NodeView.regionBars` above zero.
+        if isRegionBar { style["safe_area_bar"] = nil }
         #if os(iOS)
         if portalRelay != nil { props["declaredParent"] = nil; syncPortalRelay() }
         #endif
@@ -743,27 +770,25 @@ extension NodeView {
     func recycleScroll() {
         guard let sv = scroll else { return }
         afterScrollAnimation = nil
+        if let e = extras { e.afterScrollToken &+= 1 }
         authoredScrollAnimating = false
         presenter?.pinnedRoom.forget(sv, node: self)
         resetScrollSnap()
         dropZoom()
         let delegate = sv.delegate
         sv.delegate = nil
-        ScrollInsetsIOS.release(sv)
-        sv.setContentOffset(.zero, animated: false)
-        (sv as? ScrollView)?.clampedLeft = nil // the reset is the new list's place, whatever UIKit clamped before
-        (sv as? ScrollView)?.forgetEnd() // and its end is none, until the new list's is judged
+        sv.resetForRecycle()
         presenter?.elementScrolls.forget(sv)
-        sv.contentSize = .zero
-        (sv as? ScrollView)?.contentShift = .zero
         sv.delegate = delegate
         content = .zero
         contentOrigin = .zero
         if let e = extras {
             e.beforeLayoutScroll = nil; e.hiddenScroll = nil; e.followedScroll = nil
+            e.followsEndAfterInteraction = false; e.followingEndAnimated = false; e.authoredScrollUntil = 0
             e.anchoredScrollTop = nil; e.retainedScrollTop = nil; e.lastScrollEvent = []
             e.readingAnchors.removeAll(); e.activeReadingAnchor = nil; e.scrollAnchor = nil
-            e.pendingScrollTop = nil; e.pendingScrollLeft = nil
+            e.pendingScrollTop = nil; e.pendingScrollLeft = nil; e.pendingScrollTransfer = false
+            e.heldSize = nil; e.toTopBegan = nil; e.scrollWritten = nil
             e.lastScrollAsk = 0
             e.scrollTerms = nil; e.keyboardInset = 0; e.scrollOrigin = 0
         }
@@ -773,7 +798,11 @@ extension NodeView {
     /// its props and handlers run in this batch, before any callback can.
     func rebind(_ newID: UInt32) {
         cancelPressContact()
+        retireActiveLayoutPan()
+        handOffPointerContacts()
         pressContact = nil
+        hasRasterInterest = false
+        paintExtras?.lastTintColor = nil
         id = newID
         incarnation = NodePool.issue()
         scrollEnd?.reset()
@@ -831,7 +860,7 @@ extension NodeView {
     func finishReuse() {
         guard kind == "image" else { return }
         if imageSource?.hasPrefix("symbol:") != true { clearSymbol(); image = nil; return }
-        if symbolView != nil { presenter?.queueIntrinsicSize(self, generation: loadGeneration, image?.size) }
+        if hasSymbol { presenter?.queueIntrinsicSize(self, generation: loadGeneration, image?.size) }
     }
 }
 #endif

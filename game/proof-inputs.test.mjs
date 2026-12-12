@@ -6,6 +6,7 @@ import {resolve, dirname, relative} from 'node:path';
 import {tmpdir} from 'node:os';
 import {agreePins, pinRecorder, copyProofProducts, withProofBuild, buildInputHash, ensureBuildReceipt, ensureLinuxReceipts, pinInputs, proofInputFiles, proofInputReader, proofInputs} from './proof.mjs';
 import {writeFixtureFile} from './tests/proof-helpers.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 test('receipts issued before directory checks rebuild once even when source and artifact digests still match', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'proof-receipt-version-')), receipt = resolve(dir, 'build.sha256');
@@ -1161,3 +1162,33 @@ test('lintGame lints render --lib by default (for proof snapshots) and --all-tar
     expect(() => lintGame(record.src, game, { env })).toThrow('render lints refused');
   } finally { rmSync(dir, {recursive:true, force:true}); }
 }, 120_000);
+
+test('creating build output directories outside the game during a first proof does not trip the input guard', () => {
+  const root = realpathSync(mkdtempSync(resolve(tmpdir(), 'proof-first-worktree-')));
+  const app = resolve(root, 'game/games/sample');
+  const git = (...args) => { const r = spawnSync('git', args, {cwd:root, encoding:'utf8'}); expect(r.status, r.stderr).toBe(0); };
+  try {
+    writeFixtureFile(root, 'Cargo.toml', '[workspace]\n');
+    writeFixtureFile(root, 'host/apple/Package.swift', '// swift-tools-version: 6.0\n');
+    writeFixtureFile(root, 'host/apple/Sources/App.swift', 'struct App {}\n');
+    writeFixtureFile(root, 'host/web/build.mjs', 'export {};\n');
+    writeFixtureFile(app, 'app.contract', 'component App\n  view\n    text "hi"\n');
+    git('init', '-q');
+    git('add', 'Cargo.toml', 'host/apple/Package.swift', 'host/apple/Sources/App.swift', 'host/web/build.mjs', 'game/games/sample/app.contract');
+    const read = proofInputReader(root, app), before = read();
+    // Simulate a first macOS/web proof creating shared build output trees outside the game.
+    writeFixtureFile(root, 'target/debug/stamp', 'cargo');
+    writeFixtureFile(root, 'host/apple/.build/debug/stamp', 'swift');
+    writeFixtureFile(root, 'host/web/dist/app.js', 'web');
+    const after = read();
+    for (const key of ['all', 'gpu', 'host', 'authored', 'authoredState', 'assetState']) expect(after[key]).toBe(before[key]);
+    // Authored edits in those same parent directories still trip the guard.
+    writeFixtureFile(root, 'host/apple/Package.swift', '// swift-tools-version: 6.1\n');
+    expect(read).toThrow('authored proof inputs changed during build');
+    // Transient authored files in nested source directories still trip the guard.
+    const next = proofInputReader(root, app); next();
+    const transient = writeFixtureFile(root, 'host/apple/Sources/Transient.swift', 'struct T {}\n');
+    rmSync(transient);
+    expect(next).toThrow('authored proof inputs changed during build');
+  } finally { rmSync(root, {recursive:true, force:true}); }
+});

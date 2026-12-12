@@ -37,6 +37,7 @@ const schemeLinks = [
   ['https-frag', 'https:#help'],
   ['http-path', 'http:docs.example/help'],
   ['https-path', 'https:/docs.example/help'],
+  ['slash-backslash', '/\\docs.example/guide'],
 ];
 const refused = ['refused', 'javascript:alert(1)'];
 const links = [...destinations, ...references, ...schemeLinks, refused];
@@ -125,12 +126,46 @@ test('relative destinations use the app root without turning a path into an auth
     expect(leavesApp(href, 'https:'), href).toBe(false);
   }
   expect(leavesApp('HTTP:docs.example/help', 'https:')).toBe(true);
+  expect(leavesApp('HTTP:docs.example/help', undefined)).toBe(true);
   expect(leavesApp('https:/docs.example/help', 'http:')).toBe(true);
+  expect(leavesApp('https:/docs.example/help', undefined)).toBe(true);
   expect(leavesApp('https:#help', 'http:')).toBe(false);
+  expect(leavesApp('https:#help', undefined)).toBe(false);
+  expect(leavesApp('http:?tab=b', undefined)).toBe(false);
   const padded = 'https://example.invalid/?' + ' '.repeat(32_768) + 'x';
   expect(cleanURL(' \x00' + padded + '\r\n ')).toBe(padded);
   expect(mountedHref(padded, '/')).toBe(padded);
   expect(leavesApp(padded)).toBe(true);
+});
+
+test('writeLinkHref validates scheme-dependent literals against document.baseURI and linkDestination returns null on invalid URLs', () => {
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevLoc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  try {
+    for (const [base, kept] of [['http://127.0.0.1/', null], ['https://site.invalid/', 'https:#help']]) {
+      const doc = createDocument();
+      doc.baseURI = base;
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: doc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: new URL(base) });
+      const created = doc.createElement('a');
+      writeLinkHref(created, 'https:#help', 'https:#help');
+      expect(created.getAttribute('href'), `create on ${base}`).toBe(kept);
+      const adopted = doc.createElement('a');
+      adopted.setAttribute('href', 'https:#help');
+      writeLinkHref(adopted, 'https:#help', 'https:#help');
+      expect(adopted.getAttribute('href'), `adopt on ${base}`).toBe(kept);
+      if (kept === null) {
+        const bad = doc.createElement('a');
+        Object.defineProperty(bad, 'href', { value: 'https:#help' });
+        expect(linkDestination(bad, '/')).toBeNull();
+      }
+    }
+  } finally {
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else delete globalThis.document;
+    if (prevLoc) Object.defineProperty(globalThis, 'location', prevLoc);
+    else delete globalThis.location;
+  }
 });
 
 test('a srcdoc link keeps its authored reference when the address has no path', () => {
@@ -375,6 +410,31 @@ async function verifyLinks(engine, config) {
       await page.waitForURL(origin + start);
       await page.getByTestId(`page-${name}`).waitFor();
     }
+    // Navigating away and back within the app exercises live creation of `https:#help` on an HTTP page; clicking it
+    // and an injected invalid anchor must not throw `Invalid URL` in either navigation capture handler.
+    await link('static', 'about').click();
+    await page.waitForURL(origin + prefix + '/about');
+    await link('static', 'https-frag').waitFor({ state: 'detached' });
+    await page.goBack();
+    await page.waitForURL(origin + start);
+    await page.getByTestId(`page-${name}`).waitFor();
+    expect(await page.evaluate(() => globalThis.testDocument)).toBe(true);
+    for (const group of ['static', 'bound', 'run']) {
+      const anchor = link(group, 'https-frag');
+      expect(await anchor.getAttribute('href'), `${start} live ${group}-https-frag`).toBeNull();
+      await anchor.click();
+    }
+    await page.getByTestId('kept-query').evaluate(kept => {
+      const bad = document.createElement('a');
+      bad.setAttribute('href', 'https:#help');
+      bad.textContent = 'Injected bad scheme';
+      // Bubble preventDefault runs after both capture handlers (`routes.js` and `router.js`) and stops Chromium from leaving for about:blank#blocked.
+      bad.addEventListener('click', ev => ev.preventDefault());
+      kept.after(bad);
+    });
+    await page.getByText('Injected bad scheme', { exact: true }).click();
+    expect(errors).toEqual([]);
+
     await link('md', 'nbsp-slashes').click();
     await page.waitForURL(origin + prefix + '/%C2%A0//guide/7');
     expect(sameTabPopups).toEqual([]);
@@ -384,6 +444,13 @@ async function verifyLinks(engine, config) {
         ['https:/docs.example/help', 'https://docs.example/help', '_blank', 'external noopener', undefined],
       );
       expect(byName.get(`${group}-http-path`)?.slice(2, 4), `${start} ${group}-http-path target/rel`).toEqual([null, null]);
+      expect(byName.get(`${group}-https-frag`)?.[0] ?? null, `${start} ${group}-https-frag stripped on http`).toBeNull();
+      const sb = byName.get(`${group}-slash-backslash`);
+      if (prefix) {
+        expect(sb, `${start} ${group}-slash-backslash`).toEqual([prefix + '//docs.example/guide', origin + prefix + '//docs.example/guide', null, null, undefined]);
+      } else {
+        expect(sb, `${start} ${group}-slash-backslash`).toEqual(['/\\docs.example/guide', 'http://docs.example/guide', '_blank', 'external noopener', undefined]);
+      }
     }
     for (const label of ['md-nbsp-slashes', 'static-nbsp-slashes']) {
       expect(byName.get(label), `${start} ${label}`).toEqual([prefix + '/%C2%A0//guide/7', origin + prefix + '/%C2%A0//guide/7', null, null, undefined]);
@@ -715,6 +782,62 @@ describe('JS target', () => {
       expect(page.url()).toBe(origin + '/?tab=b');
     });
   }, 30_000);
+
+  engineTest.chromium('without app.origin, http:host/path keeps _blank before activation on HTTPS and matches Rust SSR', async () => {
+    const noOriginDir = join(workspace, 'no-origin');
+    const noOriginDist = join(workspace, 'no-origin-dist');
+    const source = `routes nav
+  home "/" render=build activate=interaction
+
+component App
+  state bound = "http:docs.example/help"
+  view
+    column
+      link href="http:docs.example/help" testId="static-http"
+        text "static-http"
+      link href=bound testId="bound-http"
+        text "bound-http"
+      text
+        text "run-http" href="http:docs.example/help" testId="run-http"
+      text "[md-http](http:docs.example/help)" markup="markdown" testId="md-http"
+`;
+    mkdirSync(noOriginDir, { recursive: true });
+    writeFileSync(join(noOriginDir, 'app.json'), literal({
+      name: 'No origin links',
+      app: { id: 'com.exact.caltrain', name: 'No origin links' },
+      host: { web: { base: '/' } },
+    }));
+    writeFileSync(join(noOriginDir, 'app.contract'), source);
+    const built = await build(noOriginDir, noOriginDist, ['--render', 'js']);
+    expect(built.status, built.stdout + built.stderr).toBe(0);
+    const jsAttrs = anchorAttrs(readFileSync(join(noOriginDist, 'index.html'), 'utf8'));
+    expect(jsAttrs).toEqual([
+      ['http:docs.example/help', '_blank', 'external noopener', null],
+      ['http:docs.example/help', '_blank', 'external noopener', null],
+      ['http:docs.example/help', '_blank', 'external noopener', null],
+      ['http:docs.example/help', '_blank', 'external noopener', null],
+    ]);
+    if (existsSync(renderBin)) {
+      const rust = await run(renderBin, [
+        '--plan', join(noOriginDist, 'app.plan'), '--shell', join(noOriginDist, 'shell.html'), '/',
+      ]);
+      expect(rust.status, rust.stderr).toBe(0);
+      expect(anchorAttrs(JSON.parse(rust.stdout).page)).toEqual(jsAttrs);
+    }
+    await withPage('chromium', { dist: noOriginDist, https: true }, async (context, origin) => {
+      const outside = 'http://docs.example/help';
+      await context.route(outside, route => route.fulfill({ contentType: 'text/html', body: '<p>Outside</p>' }));
+      const page = await context.newPage();
+      await page.goto(origin + '/');
+      expect(await page.evaluate(() => !self.exact?.ready)).toBe(true);
+      const [popup] = await Promise.all([page.waitForEvent('popup'), page.getByTestId('static-http').click()]);
+      try {
+        await popup.getByText('Outside').waitFor();
+        expect(popup.url()).toBe(outside);
+        expect(page.url()).toBe(origin + '/');
+      } finally { await popup.close(); }
+    });
+  }, 120_000);
 
   engineTest.chromium('built app client-rendered anchors preserve non-relative hrefs (realworld)', async () => {
     const rwDist = join(workspace, 'realworld');

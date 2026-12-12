@@ -31,6 +31,7 @@ fn every_hold_on_a_native_firing_releases_it_as_it_ends() {
             .lines()
             .find(|l| {
                 let t = l.trim_start();
+                let t = t.strip_prefix("package ").unwrap_or(t);
                 (t.starts_with("var ") || t.starts_with("private(set) var "))
                     && t.contains(&format!("var {hold} "))
             })

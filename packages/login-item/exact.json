@@ -23,7 +23,7 @@
         "login": "status",
         "partial": true,
         "default": { "available": true, "state": "disabled", "hidden": false, "launchedAtLogin": false },
-        "unsupported": ["web", "linux", "ios", "android", "tvos", "terminal"]
+        "unsupported": ["web", "linux", "ios", "android", "tvos", "watchos", "visionos", "terminal"]
       }
     },
     {
@@ -34,7 +34,7 @@
       "answers": "LoginItemStatus",
       "substitute": {
         "login": "register",
-        "unsupported": ["web", "linux", "ios", "android", "tvos", "terminal"]
+        "unsupported": ["web", "linux", "ios", "android", "tvos", "watchos", "visionos", "terminal"]
       }
     },
     {
@@ -45,7 +45,7 @@
       "answers": "LoginItemStatus",
       "substitute": {
         "login": "unregister",
-        "unsupported": ["web", "linux", "ios", "android", "tvos", "terminal"]
+        "unsupported": ["web", "linux", "ios", "android", "tvos", "watchos", "visionos", "terminal"]
       }
     },
     {
@@ -55,7 +55,7 @@
       "answers": null,
       "substitute": {
         "journal": true,
-        "unsupported": ["web", "linux", "ios", "android", "tvos", "terminal"]
+        "unsupported": ["web", "linux", "ios", "android", "tvos", "watchos", "visionos", "terminal"]
       }
     }
   ]

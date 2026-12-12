@@ -147,6 +147,7 @@ impl<D: DataSource> Presenter<D> {
             hovered: None,
             seen: None,
         }));
+        self.brush.media.draws_frames = true;
         self.serve_web_frames();
     }
 
@@ -164,7 +165,10 @@ impl<D: DataSource> Presenter<D> {
     /// turn.
     pub fn web_turn(&mut self, seen: bool) -> bool {
         let Some(mut driven) = self.frames.driven.take() else {
-            return false;
+            // No engine was served: the frames still hear why they show nothing.
+            let before = stamp(self);
+            self.refuse_web_frames();
+            return stamp(self) != before;
         };
         let changed = driven.turn(self, seen);
         self.frames.driven = Some(driven);
@@ -360,8 +364,10 @@ impl Driven {
                     engine.open(&p.web_engine_data(), &self.assets, self.flags, tell);
                     self.engine = Some(engine);
                 }
+                // The module is the app's own file; WPE WebKit's absence is
+                // told later, by the module it opens.
                 Err(why) => {
-                    unavailable(p, format!("WPE WebKit is unavailable: {why}"));
+                    unavailable(p, format!("the app's web module cannot be used: {why}"));
                     return None;
                 }
             }
@@ -388,9 +394,16 @@ impl Driven {
             let next = (self.inbox.told.lock())
                 .unwrap_or_else(|e| e.into_inner())
                 .pop_front();
-            let Some(heard) = next else { break };
-            told = true;
-            self.apply(p, heard);
+            if let Some(heard) = next {
+                told = true;
+                self.apply(p, heard);
+                continue;
+            }
+            // Then what no web view tells, whose handlers can commit too.
+            p.refuse_web_frames();
+            if self.followed == Some(stamp(p)) {
+                break;
+            }
         }
         self.set_seen(seen);
         self.place(p);
@@ -408,9 +421,9 @@ impl Driven {
 
     /// Makes the engine's frames match the tree: one per live frame, each
     /// showing its frame's `src` and `sandbox`, the rest closed. A changed
-    /// source is a new document under a new number. Refusing a partition
-    /// can commit; the stamp is the tree's before that, so the turn follows
-    /// such a commit.
+    /// source is a new document under a new number. It runs none of the
+    /// app's handlers: a failing engine is only noted, and told at the end
+    /// of the turn.
     fn follow_tree<D: DataSource>(&mut self, p: &mut Presenter<D>) {
         let before = stamp(p);
         self.followed = Some(before);

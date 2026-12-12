@@ -14,53 +14,128 @@
 //! limit (D6).
 
 use exact_runner::local_network::{self, Reach};
-use exact_runner::CallOrigin;
+use exact_runner::{CallOrigin, Request};
 use ibex2::boundary::{HopGate, HostError};
+use ibex2::host::{Bindings, Fetch};
+use std::collections::BTreeSet;
 use std::net::{IpAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-struct Gate(Reach);
+#[derive(Default)]
+pub(super) struct RenderGates {
+    web: Option<Arc<exact_runner::RenderWeb>>,
+    starts: Option<Arc<RenderHttpStarts>>,
+}
 
-impl HopGate for Gate {
-    fn admit(&self, url: &url::Url) -> Result<(), HostError> {
-        let risk = local_network::prompts() && url.host().is_some_and(|h| at_risk(&h, self.0));
-        match self.0.refusal(risk) {
-            None => Ok(()),
-            Some(reason) => Err(HostError::NotAllowed {
-                reason: reason.into(),
-            }),
-        }
+/// Requests with effects admitted by the transport during one render.
+pub struct RenderHttpStarts(Mutex<Option<BTreeSet<u64>>>);
+
+impl RenderHttpStarts {
+    /// Start collecting first-hop admissions.
+    pub fn open() -> Self {
+        Self(Mutex::new(Some(BTreeSet::new())))
+    }
+
+    /// Drain the admissions before publishing more answers.
+    pub fn take(&self) -> BTreeSet<u64> {
+        std::mem::take(self.0.lock().unwrap().as_mut().expect("active render"))
+    }
+
+    /// End the render and collect admissions that raced its last drain.
+    pub fn close(&self) -> BTreeSet<u64> {
+        self.0.lock().unwrap().take().expect("active render")
     }
 }
 
-pub(super) fn admit_cached(request: &exact_runner::Request) -> Result<(), HostError> {
+struct Gate(Reach, Option<String>, Option<(Arc<RenderHttpStarts>, u64)>);
+
+impl HopGate for Gate {
+    fn admit(&self, url: &url::Url) -> Result<(), HostError> {
+        let reason = if self.1.as_deref() == Some(url.origin().ascii_serialization().as_str()) {
+            Some(exact_runner::RENDER_CREDENTIALS_REFUSAL)
+        } else if self.0.origin == CallOrigin::App {
+            None
+        } else {
+            let risk = local_network::prompts() && url.host().is_some_and(|h| at_risk(&h, self.0));
+            self.0.refusal(risk)
+        };
+        if let Some(reason) = reason {
+            return Err(HostError::NotAllowed {
+                reason: reason.into(),
+            });
+        }
+        if let Some((starts, ticket)) = &self.2 {
+            let mut active = starts.0.lock().unwrap();
+            let Some(active) = active.as_mut() else {
+                return Err(HostError::Failed(
+                    "the document render ended before the HTTP request could go out".into(),
+                ));
+            };
+            active.insert(*ticket);
+        }
+        Ok(())
+    }
+}
+
+impl super::Core {
+    /// Bind the active render's [`exact_runner::RenderWeb`] for transport redirect checks.
+    pub fn set_render(&self, render: Option<Arc<exact_runner::RenderWeb>>) {
+        self.shared.render.lock().unwrap().web = render;
+    }
+
+    /// Report unsafe HTTP hops after grant and credential checks.
+    pub fn set_render_http_starts(&self, starts: Option<Arc<RenderHttpStarts>>) {
+        self.shared.render.lock().unwrap().starts = starts;
+    }
+}
+
+fn make_gate(r: &Request, job: Option<(&super::Shared, u64)>) -> Option<Arc<dyn HopGate>> {
+    let (origin, starts) = job.map_or((None, None), |(shared, ticket)| {
+        let render = shared.render.lock().unwrap();
+        let origin = r.fetch.filter(|_| r.continuation.is_none()).and_then(|id| {
+            let rw = render.web.as_ref()?;
+            let hit = rw.same_origin_fetches.lock().unwrap().contains(&id);
+            hit.then(|| rw.origin.clone())?
+        });
+        let starts = render
+            .starts
+            .as_ref()
+            .and_then(|starts| r.is_unsafe_http().then(|| (starts.clone(), ticket)));
+        (origin, starts)
+    });
+    (r.reach.origin != CallOrigin::App || origin.is_some() || starts.is_some())
+        .then(|| Arc::new(Gate(r.reach, origin, starts)) as _)
+}
+
+pub(super) fn admit_cached(request: &Request) -> Result<(), HostError> {
     if request.reach.origin == CallOrigin::App {
         return Ok(());
     }
     let url = url::Url::parse(&request.url).map_err(|e| HostError::Failed(e.to_string()))?;
-    Gate(request.reach).admit(&url)
+    Gate(request.reach, None, None).admit(&url)
 }
 
-/// `fetch`, checked at every hop for `reach`: unchanged for a person's or
-/// the app's own reach, which the rule never refuses.
-pub(super) fn gate_fetch(fetch: ibex2::host::Fetch, reach: Reach) -> ibex2::host::Fetch {
-    match reach.origin {
-        CallOrigin::App => fetch,
-        _ => fetch.with_gate(Arc::new(Gate(reach))),
+/// `fetch`, checked at every hop for `reach` and any active render origin.
+pub(super) fn gate_fetch(f: Fetch, r: &Request, job: Option<(&super::Shared, u64)>) -> Fetch {
+    if let Some(g) = make_gate(r, job) {
+        f.with_gate(g)
+    } else {
+        f
     }
 }
 
-/// `bindings`, their fetch and WebSocket checked for `reach`.
+/// `bindings`, their fetch and WebSocket checked for `reach` and any active render origin.
 pub(super) fn gate_bindings(
-    mut bindings: ibex2::host::Bindings,
-    reach: Reach,
-) -> ibex2::host::Bindings {
-    if reach.origin != CallOrigin::App {
-        let gate: Arc<dyn HopGate> = Arc::new(Gate(reach));
-        bindings.fetch = bindings.fetch.with_gate(gate.clone());
-        bindings.websocket = bindings.websocket.with_gate(gate);
+    mut b: Bindings,
+    r: &Request,
+    s: &super::Shared,
+    ticket: u64,
+) -> Bindings {
+    if let Some(g) = make_gate(r, Some((s, ticket))) {
+        b.fetch = b.fetch.with_gate(g.clone());
+        b.websocket = b.websocket.with_gate(g);
     }
-    bindings
+    b
 }
 
 fn at_risk(host: &url::Host<&str>, reach: Reach) -> bool {

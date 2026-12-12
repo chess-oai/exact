@@ -186,6 +186,43 @@ def call (h : LHost) (f : U64) (stack : Slice Value) (at_ : Usize) (pc : Usize) 
     | .error _ => ok (.Err (.TypeMismatch pc .Call), h)
   | _ => ok (.Err (.Malformed pc), h)
 
+def opOfName : String → Option Op
+  | "Field" => some .Field | "Neg" => some .Neg | "Not" => some .Not
+  | "JumpIfFalse" => some .JumpIfFalse | "JumpIfNone" => some .JumpIfNone
+  | "Unwrap" => some .Unwrap | "Map" => some .Map | "Filter" => some .Filter
+  | "Add" => some .Add | "Sub" => some .Sub | "Mul" => some .Mul
+  | "Div" => some .Div | "Rem" => some .Rem | "Lt" => some .Lt
+  | "Le" => some .Le | "Gt" => some .Gt | "Ge" => some .Ge
+  | "Eq" => some .Eq | "Ne" => some .Ne | "Concat" => some .Concat
+  | "Call" => some .Call | "NativeProps" => some .NativeProps
+  | _ => none
+
+def trapOf (pc : Usize) : Contract.Vm.Trap → Option Trap
+  | .stackUnderflow => some (.StackUnderflow pc)
+  | .typeMismatch s => (opOfName s).map fun op => .TypeMismatch pc op
+  | .unwrapNone => some (.UnwrapNone pc)
+  | .badField => some (.BadField pc 0#u16)
+  | .badScope => some (.BadScope pc 0#u16)
+  | .badParam => some (.BadParam pc 0#u16)
+  | .arity => some (.Arity pc 0#usize)
+  | .writeNotDeclared => some (.WriteNotDeclared pc 0#u32)
+  | .badJump => some (.BadJump pc 0#u32)
+  | .malformed => some (.Malformed pc)
+  | .noResult => some .NoResult
+  | .pending => some (.Pending pc)
+  | .call _ => some (.TypeMismatch pc .Call)
+  | .unsupported _ => some (.Malformed pc)
+  | .outOfFuel => none
+
+def callFn (h : LHost) (f base : U64) (locals : Slice Value) (pc : Usize) :
+    Result ((core.result.Result Value Trap) × LHost) :=
+  match Contract.Vm.evalFn Contract.Vm.maxFnDepth none h.env f.val base.val locals.val h.fx with
+  | .ok (v, fx) => ok (.Ok v, { h with fx })
+  | .error t =>
+    match trapOf pc t with
+    | some t' => ok (.Err t', h)
+    | none => fail .panic
+
 def store (h : LHost) (slot : U64) (v : Value) (pc : Usize) :
     Result ((core.result.Result Unit Trap) × LHost) :=
   match lookup h.env.owned slot with
@@ -240,6 +277,7 @@ def hostInst : machine.Host LHost Value Unit where
   native_props := fun h _ pc => ok (.Err (.TypeMismatch pc .NativeProps), h)
   arity := LHost.arity
   call := LHost.call
+  call_fn := LHost.callFn
   may_write := fun h slot => ok (h.env.writable.contains slot.val)
   store := LHost.store
   command := LHost.command

@@ -47,7 +47,7 @@ final class InlineFrameIOSTests: XCTestCase {
         window.layoutIfNeeded()
         let agent = Agent(session: session), id = NSNumber(value: 3)
         var contexts: [UInt32] = [], presses: [UInt32] = []
-        p.onContextmenu = { contexts.append($0) }
+        p.onClipboard = { id, kind, _ in if kind == 10 { contexts.append(id) } }
         p.onPress = { presses.append($0) }
         let reply = agent.tap(["id": id, "contextmenu": true])
         XCTAssertNil(reply["error"], "\(reply)")
@@ -57,6 +57,68 @@ final class InlineFrameIOSTests: XCTestCase {
         p.views[2]?.props["inert"] = "true"
         XCTAssertNotNil(agent.tap(["id": id, "contextmenu": true])["error"])
         XCTAssertEqual(contexts, [2])
+    }
+
+    func testAccessibilityChildrenSurviveReflowButNotRetargeting() throws {
+        let session = ExactApp.shared.makeSession(label: "inline-ax"), p = session.presenter
+        defer { session.destroy() }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 480, height: 300))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        p.apply(wireBatch([["op": "create", "id": 1, "kind": "text", "style": ["font_size": 16]], ["op": "roots", "ids": [1]]]))
+        let node = try XCTUnwrap(p.views[1])
+        var style = InlineStyle()
+        try style.set("font_size", .number(16))
+        func resize(_ width: Int) {
+            p.apply(wireBatch([["op": "frame", "id": 1, "x": 17, "y": 22, "w": width, "h": 200]]))
+            window.layoutIfNeeded()
+        }
+        func install(_ label: String, _ href: String) {
+            p.applyParagraph(1, [
+                InlineText(id: 2, parent: 1, props: ["text": "Read the earlier fix in pull request twelve", "accessibilityLabel": label, "href": href], style: style, handlers: [], paints: true),
+                InlineText(id: 3, parent: 1, props: ["text": " Next", "href": "/next"], style: style, handlers: [], paints: true),
+            ])
+        }
+        func children() throws -> (UIAccessibilityElement, UIAccessibilityElement, UIAccessibilityElement) {
+            let elements = try XCTUnwrap(node.accessibilityElements as? [UIAccessibilityElement])
+            XCTAssertEqual(elements.count, 3)
+            return (try XCTUnwrap(elements.first), try XCTUnwrap(elements.dropFirst().first), try XCTUnwrap(elements.dropFirst(2).first))
+        }
+        func fragments(_ id: UInt32, element: UIAccessibilityElement) throws -> [CGRect] {
+            let rects = node.inlineRects(try XCTUnwrap(p.inlineText(id)))
+            XCTAssertFalse(rects.isEmpty)
+            let box = rects.reduce(CGRect.null) { $0.union($1) }
+            XCTAssertEqual(element.accessibilityFrame, UIAccessibility.convertToScreenCoordinates(box, in: node))
+            return rects
+        }
+
+        resize(440); install("Earlier fix", "/old")
+        let (para, link, next) = try children()
+        XCTAssertEqual(try fragments(2, element: link).count, 1)
+        let wide = link.accessibilityFrame
+        resize(110)
+        // Read the very same objects before asking UIKit for the children again.
+        XCTAssertGreaterThan(try fragments(2, element: link).count, 1)
+        _ = try fragments(3, element: next)
+        XCTAssertGreaterThan(link.accessibilityFrame.height, wide.height)
+        XCTAssertNotEqual(link.accessibilityFrame, next.accessibilityFrame)
+        install("Earlier fix", "/old")
+        let (p2, l2, n2) = try children()
+        XCTAssertTrue(p2 === para && l2 === link && n2 === next)
+        install("Earlier fix", "/new")
+        XCTAssertFalse(link.accessibilityActivate(), "a stale element must not open the new href")
+        let (p3, retargeted, n3) = try children()
+        XCTAssertTrue(p3 === para && n3 === next); XCTAssertFalse(retargeted === link)
+        install("New name", "/new")
+        let (_, renamed, n4) = try children()
+        XCTAssertFalse(renamed === retargeted); XCTAssertEqual(renamed.accessibilityLabel, "New name")
+        XCTAssertTrue(n4 === next)
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["accessibilityLabel": "Section"]]]))
+        let (renamedPara, l5, n5) = try children()
+        XCTAssertFalse(renamedPara === para); XCTAssertEqual(renamedPara.accessibilityLabel, "Section")
+        XCTAssertTrue(l5 === renamed && n5 === next)
     }
 
     func testLayoutListsTheWrappedRunUnionAfterScroll() throws {
@@ -99,6 +161,89 @@ final class InlineFrameIOSTests: XCTestCase {
                 XCTAssertEqual(try XCTUnwrap(row[key] as? Double), Double(want), accuracy: 0.01)
             }
         }
+    }
+
+    /// Bulk `layout` (`inlineLayout()`) applies `PresentedScrolls.shift` to
+    /// inline runs during an animated scroll, matching targeted `layout`.
+    func testBulkLayoutAppliesPresentedScrollShiftToInlineRuns() throws {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+            throw missing("scene", "a running scroll's presentation layer requires a window in a scene")
+        }
+        let session = ExactApp.shared.makeSession(label: "inline-presented-scroll-ios")
+        defer { session.destroy() }
+        let view = ExactView(session: session), hostVC = UIViewController()
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+        hostVC.view.addSubview(view)
+        defer { window.isHidden = true }
+        XCTAssertNil(session.boot(plan: try InlineFrameFixture.plan(), size: CGSize(width: 600, height: 120)).error)
+        view.frame = CGRect(x: 0, y: 0, width: 600, height: 120)
+        view.layoutIfNeeded()
+
+        let p = session.presenter
+        let run = try XCTUnwrap(p.inlineOwners.keys.compactMap { p.inlineText($0) }.first { $0.props["testId"] == "padded" })
+        let owner = try XCTUnwrap(p.textHost(run.id))
+        let scroller = p.viewport
+        scroller.contentInsetAdjustmentBehavior = .never
+        func until(_ why: String, _ ready: () -> Bool) {
+            let limit = Date(timeIntervalSinceNow: 5)
+            while !ready(), Date() < limit { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01)) }
+            XCTAssertTrue(ready(), why)
+        }
+        until("fixture content exceeds the 120 pt viewport") {
+            scroller.contentSize.height > scroller.bounds.height + 100
+        }
+        let travel = min(CGFloat(120), scroller.contentSize.height - scroller.bounds.height - 10)
+        XCTAssertGreaterThan(travel, 80, "enough vertical scroll range for an animated shift")
+        scroller.setContentOffset(.zero, animated: false)
+
+        let agent = Agent(session: session)
+        func bulkY(_ id: Int) throws -> Double {
+            let rows = try XCTUnwrap(agent.layout()["nodes"] as? [[String: Any]])
+            let row = try XCTUnwrap(rows.first { ($0["id"] as? Int) == id })
+            return try XCTUnwrap(row["y"] as? Double)
+        }
+        func targetedY(_ id: Int) throws -> Double {
+            let reply = agent.layout(["id": id])
+            let node = try XCTUnwrap(reply["node"] as? [String: Any], "\(reply)")
+            let space = try XCTUnwrap(node["space"] as? [String: Any], "\(node)")
+            let viewport = try XCTUnwrap(space["viewport"] as? [String: Any], "\(space)")
+            return try XCTUnwrap(viewport["y"] as? Double, "\(viewport)")
+        }
+        let id = Int(run.id)
+        let startY = try bulkY(id)
+        XCTAssertEqual(startY, try targetedY(id), accuracy: 0.01)
+
+        // Hold an in-flight bounds animation at startBounds while the model sits at +travel.
+        let startBounds = scroller.bounds
+        scroller.contentOffset.y = startBounds.minY + travel
+        let motion = CABasicAnimation(keyPath: "bounds")
+        motion.fromValue = NSValue(cgRect: startBounds)
+        motion.toValue = NSValue(cgRect: scroller.bounds)
+        motion.duration = 10
+        motion.speed = 0
+        motion.timeOffset = 0
+        motion.fillMode = .both
+        motion.isRemovedOnCompletion = false
+        scroller.layer.add(motion, forKey: "inline-test-scroll")
+        defer { scroller.layer.removeAllAnimations() }
+        until("presentation layer holds start offset") {
+            abs((scroller.layer.presentation()?.bounds.minY ?? .nan) - startBounds.minY) < 0.5
+        }
+
+        let shift = PresentedScrolls(p.viewport).shift(of: owner)
+        XCTAssertEqual(shift.y, travel, accuracy: 0.5, "presentation layer trails model offset by \(travel) pt")
+        let animatedTargetedY = try targetedY(id)
+        let animatedBulkY = try bulkY(id)
+        XCTAssertEqual(animatedTargetedY, startY, accuracy: 0.5, "shown inline run stays near start position while animating")
+        XCTAssertEqual(animatedBulkY, animatedTargetedY, accuracy: 0.01, "bulk inlineLayout matches targeted layout during an animated scroll")
+
+        scroller.layer.removeAllAnimations()
+        until("presentation layer lands on model offset") { scroller.layer.presentation()?.bounds == scroller.bounds }
+        let landedBulkY = try bulkY(id)
+        XCTAssertEqual(landedBulkY, startY - Double(travel), accuracy: 0.5)
+        XCTAssertEqual(landedBulkY, try targetedY(id), accuracy: 0.01)
     }
 }
 #endif

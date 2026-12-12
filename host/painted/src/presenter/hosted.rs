@@ -136,6 +136,29 @@ const RTL: i32 = 512;
 /// host requests that keyboard via `EditorInfo.inputType` without installing a
 /// restrictive key listener that strips decimal commas or pasted punctuation.
 const KEYBOARD_HINT: i32 = 1024;
+/// Composed text-decoration flags (own plus propagated in-flow ancestor lines,
+/// base plus active `:hover`/`:focus-visible` looks): underline (bit 11),
+/// line-through (bit 12), 3-bit underline style in bits 13..15, underline
+/// `currentcolor` (bit 16), Material floating label (bit 17), 3-bit line-through
+/// style in bits 18..20, line-through `currentcolor` (bit 21), and an underline
+/// offset (bit 22).
+const DECORATION_UNDERLINE: i32 = 2048;
+const DECORATION_STRIKE: i32 = 4096;
+const DECORATION_STYLE_SHIFT: i32 = 13;
+/// The underline is the field's own `currentcolor`: the reader draws it in
+/// the ink of what the field shows, its value's or its placeholder's.
+const DECORATION_CURRENT_COLOR: i32 = 1 << 16;
+/// Material paints this field's placeholder as its floating label (`paint/material.rs`):
+/// the hosted `EditText` keeps the hint string for TalkBack without drawing a duplicate
+/// placeholder decoration over it.
+const FLOATED_LABEL: i32 = 1 << 17;
+const DECORATION_STRIKE_STYLE_SHIFT: i32 = 18;
+const DECORATION_STRIKE_CURRENT_COLOR: i32 = 1 << 21;
+/// The underline sits at the field's `text-underline-offset` below the
+/// baseline, the look's last word, rather than at the font's position.
+const UNDERLINE_OFFSET: i32 = 1 << 22;
+/// The words of a field's look in [`Presenter::reader_fields`].
+pub(super) const LOOK_WORDS: usize = 23;
 
 /// What the presenter keeps of one field the reader hosts.
 #[derive(Debug, Default, Clone, Copy)]
@@ -182,6 +205,16 @@ pub(super) struct State {
     refused: BTreeSet<ViewId>,
     /// The last statement [`Presenter::reader_fields`] returned.
     last: Vec<i32>,
+}
+
+impl State {
+    pub(super) fn composing_ids(&self) -> impl Iterator<Item = ViewId> + '_ {
+        self.composing.keys().copied()
+    }
+
+    pub(super) fn known_generations(&self) -> impl Iterator<Item = (ViewId, u32)> + '_ {
+        self.known.iter().map(|(&id, k)| (id, k.generation))
+    }
 }
 
 fn bits(v: f32) -> i32 {
@@ -273,20 +306,27 @@ impl<D: DataSource> Presenter<D> {
     /// - the number of the reader's last edit that reached here, and the
     ///   value the app shows as of it (a string: its bytes' count, then
     ///   UTF-8 padded to whole words);
-    /// - its look, eighteen words: what it is (bit 0 a `textarea`, 1 a
+    /// - its look, [`LOOK_WORDS`] words: what it is (bit 0 a `textarea`, 1 a
     ///   password, 2 disabled, 3 read-only, 4 no autocorrect, 5 no
     ///   suggestions, 6 italic, 7 Enter submits, 8 a field that can take
     ///   the focus follows it, 9 right-to-left, 10 `inputmode` is a keyboard
-    ///   hint only on a text field); its keyboard
-    ///   ([`keyboard`]); its capitalization (0 none, 1 sentences, 2 words,
-    ///   3 characters); its enter key (0 unsaid, 1 enter, 2 done, 3 go, 4
-    ///   next, 5 previous, 6 search, 7 send); its `maxlength` (-1 none);
+    ///   hint only on a text field, 11 underline, 12 line-through, 13..15
+    ///   underline style 0 solid / 1 double / 2 dotted / 3 dashed / 4 wavy,
+    ///   16 underline `currentcolor`, 17 Material floating label, 18..20
+    ///   line-through style, 21 line-through `currentcolor`, 22 an underline
+    ///   offset);
+    ///   its keyboard ([`keyboard`]); its capitalization (0 none, 1 sentences,
+    ///   2 words, 3 characters); its enter key (0 unsaid, 1 enter, 2 done,
+    ///   3 go, 4 next, 5 previous, 6 search, 7 send); its `maxlength` (-1 none);
     ///   its alignment (0 start, 1 centre, 2 end); the colours of its
     ///   text, its placeholder, its caret, its handles and its selection
     ///   (ARGB); its font's size in pixels, weight, tracking in ems and
     ///   line height in pixels (0: the font's own) as float bits (the
-    ///   weight a count); and the revision, start and end of the selection
-    ///   a command last set;
+    ///   weight a count); the revision, start and end of the selection
+    ///   a command last set; its underline and line-through decoration
+    ///   colours (ARGB) and thicknesses in pixels (0: `auto`/`from-font`) as
+    ///   float bits; and its `text-underline-offset` in pixels as float bits
+    ///   (0 without bit 22);
     /// - five strings: its placeholder, its `autocomplete`, its font's
     ///   file ([`crate::fields::FieldFace::family`]) and its axes as
     ///   `font-variation-settings` ([`crate::fields::FieldFace::axes`]),
@@ -338,6 +378,7 @@ impl<D: DataSource> Presenter<D> {
             return None;
         }
         self.hosted.last.clone_from(&out);
+        self.sync_field_drafts();
         Some(out)
     }
 
@@ -427,7 +468,7 @@ impl<D: DataSource> Presenter<D> {
         let style = node.computed_style(StyleMask::INHERITED);
         let dark = node.color_scheme_dark().unwrap_or(self.brush.dark);
         let textarea = props.str(PropId::SemanticTag) == Some("textarea");
-        let kind = props.str(PropId::Type).unwrap_or("text");
+        let kind = exact_kernel::control::resolved_input_type(props);
         let disabled = props.bool(PropId::Disabled) == Some(true);
         let off = |id: PropId| matches!(props.str(id), Some("off" | "false"));
         let face = crate::fields::face(
@@ -494,18 +535,95 @@ impl<D: DataSource> Presenter<D> {
         // inherited `color` does not tint it (LLP 1115.001 D9), the node's own does.
         let own = node.style.written.has(StyleId::TextColor);
         let native = node.style.appearance != exact_kernel::Appearance::None;
-        let ink = match (own, native, disabled) {
+        let default_ink = match (own, native, disabled) {
             (true, _, _) | (false, false, _) => None,
             (false, true, true) => role("GrayText"),
             (false, true, false) => role("FieldText"),
         };
-        let ink = ink.unwrap_or_else(|| rgba(node.text_color().resolve(dark)));
+        let shown = self.host.presented(id);
+        let presented = |v| self.host.presented(v);
+        let ink = match default_ink {
+            Some(base) => {
+                // A native field's colour starts at it: only its own motion,
+                // look (including `unset` through the start, LLP 1104 D4), and
+                // press move it.
+                let base = shown
+                    .colors
+                    .color(exact_motion::Property::Color)
+                    .unwrap_or(base);
+                crate::paint::presented::overlay_own_text_color(
+                    kernel,
+                    &node,
+                    &shown,
+                    Some(&presented),
+                    dark,
+                    base,
+                )
+            }
+            None => crate::paint::presented::presented_text_color(
+                kernel,
+                &node,
+                &shown,
+                Some(&presented),
+                dark,
+            ),
+        };
+        let style_code = |s: exact_kernel::TextDecorationStyle| match s {
+            exact_kernel::TextDecorationStyle::Solid => 0,
+            exact_kernel::TextDecorationStyle::Double => 1,
+            exact_kernel::TextDecorationStyle::Dotted => 2,
+            exact_kernel::TextDecorationStyle::Dashed => 3,
+            exact_kernel::TextDecorationStyle::Wavy => 4,
+        };
+        let (underline, strike) = crate::paint::text_decoration::hosted_field_decorations(
+            kernel,
+            &node,
+            &presented,
+            self.brush.dark,
+            scale,
+            face.size,
+        );
+        let (underline_color, underline_thickness, underline_offset) = match underline {
+            Some(stroke) => {
+                what |= DECORATION_UNDERLINE | (style_code(stroke.style) << DECORATION_STYLE_SHIFT);
+                if stroke.color.is_none() {
+                    what |= DECORATION_CURRENT_COLOR;
+                }
+                let font_size = node.computed_row(StyleId::FontSize, |s| s.font_size);
+                let offset =
+                    crate::paint::text_decoration::resolve_underline_offset(kernel, id, font_size);
+                if offset.is_some() {
+                    what |= UNDERLINE_OFFSET;
+                }
+                let offset_px = offset.map_or(0.0, |px| px * scale);
+                (
+                    stroke.color.unwrap_or([0; 4]),
+                    stroke.thickness_px,
+                    offset_px,
+                )
+            }
+            None => ([0; 4], 0.0, 0.0),
+        };
+        let (strike_color, strike_thickness) = match strike {
+            Some(stroke) => {
+                what |=
+                    DECORATION_STRIKE | (style_code(stroke.style) << DECORATION_STRIKE_STYLE_SHIFT);
+                if stroke.color.is_none() {
+                    what |= DECORATION_STRIKE_CURRENT_COLOR;
+                }
+                (stroke.color.unwrap_or([0; 4]), stroke.thickness_px)
+            }
+            None => ([0; 4], 0.0),
+        };
         // Material's field paints its placeholder as its floating label
         // (`paint/material.rs`): the field keeps it as its hint, for
         // TalkBack, and draws it in no colour.
         let floated = native
             && !crate::paint::look::neutral()
             && crate::paint::material::label(&node).is_some();
+        if floated {
+            what |= FLOATED_LABEL;
+        }
         let hint = match floated {
             true => [0; 4],
             false => crate::paint::control::authored_placeholder(node.style, dark)
@@ -522,6 +640,7 @@ impl<D: DataSource> Presenter<D> {
             Some(_) => thinned,
             None => role("Highlight").unwrap_or(thinned),
         };
+        let look_at = out.len();
         out.extend([
             what,
             keyboard(kind, props.str(PropId::InputMode)),
@@ -537,6 +656,18 @@ impl<D: DataSource> Presenter<D> {
             bits(face.line),
         ]);
         out.extend([known.select as i32, known.at.0 as i32, known.at.1 as i32]);
+        out.extend([
+            argb(underline_color),
+            bits(underline_thickness),
+            argb(strike_color),
+            bits(strike_thickness),
+            bits(underline_offset),
+        ]);
+        debug_assert_eq!(
+            out.len() - look_at,
+            LOOK_WORDS,
+            "the reader reads a look this long"
+        );
         requests::string(out, props.str(PropId::Placeholder).unwrap_or(""));
         requests::string(out, props.str(PropId::Autocomplete).unwrap_or(""));
         requests::string(out, &face.family);
@@ -585,6 +716,9 @@ impl<D: DataSource> Presenter<D> {
             self.keyboard_changed();
             return;
         }
+        if focused {
+            self.dismiss_popovers_for(Some(id), now_ms);
+        }
         let next = match focused {
             true if self.focusable(id) => Some(id),
             false if self.focus == Some(id) => None,
@@ -610,7 +744,13 @@ impl<D: DataSource> Presenter<D> {
             self.host.flights.focus_prevent_scroll = false;
             self.hold_input(Some(id));
             match kind {
-                1 => self.touched(),
+                1 => {
+                    self.touched();
+                    if !self.top_inert(id) {
+                        let now = self.host.now();
+                        self.dismiss_popovers_for(Some(id), now);
+                    }
+                }
                 2 => self.key_shows_ring("Unidentified"),
                 _ => {}
             }
@@ -746,6 +886,7 @@ impl<D: DataSource> Presenter<D> {
         let before = self.field_text(id);
         let (own, heard) = (before.clone(), before.clone());
         self.hosted.composing.insert(id, Composing { own, heard });
+        self.sync_field_drafts();
         let start = self.send_composition(id, EventKind::Compositionstart, before, now_ms, true);
         self.run_commands_now();
         let end = match self.field_editable(id) && self.focus == Some(id) {
@@ -882,6 +1023,7 @@ impl<D: DataSource> Presenter<D> {
         let Some(c) = self.hosted.composing.remove(&id) else {
             return (false, None);
         };
+        self.sync_field_drafts();
         self.hosted.refused.insert(id);
         self.send_composition(id, EventKind::Compositionend, c.heard, now_ms, service)
     }

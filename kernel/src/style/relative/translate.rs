@@ -41,6 +41,23 @@ impl TranslateLength {
         initial.is_finite().then_some(Self::Rem { px, rem })
     }
 
+    /// Construct a single non-container viewport axis, collapsing `n == 0` to
+    /// `Points(0.0)` and refusing container units or non-finite values.
+    pub fn viewport(unit: ViewportUnit, n: f64) -> Option<Self> {
+        if unit.is_container() || !n.is_finite() {
+            return None;
+        }
+        let n32 = n as f32 + 0.0;
+        if !n32.is_finite() {
+            return None;
+        }
+        Some(if n32 == 0.0 {
+            Self::Points(0.0)
+        } else {
+            Self::Viewport(unit, n32)
+        })
+    }
+
     /// Whether this axis reads a viewport dimension.
     pub fn reads_viewport(self) -> bool {
         matches!(self, Self::Viewport(..))

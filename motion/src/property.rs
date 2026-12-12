@@ -41,8 +41,10 @@
 //! [`Value`]: the engine's `d` slot holds a transition's progress, 0 to 1,
 //! and the paths at its two ends live beside it ([`crate::path`]).
 //! `filter` is the same (LLP 1003.002): its slot holds a progress, and the
-//! two lists at its ends are [`crate::filter::FilterValue`]s. So is a box's
-//! `clip-path` (LLP 1003.003), whose values are [`crate::clip::ClipValue`]s.
+//! two lists at its ends are [`crate::filter::FilterValue`]s. So are a box's
+//! `clip-path` (LLP 1003.003), whose values are [`crate::clip::ClipValue`]s,
+//! and 2D CSS `transform` (LLP 1055.000 D5), whose values are
+//! [`crate::transform::TransformValue`]s.
 //! A keyframe carries such a value beside its [`Value`]s
 //! ([`crate::animation::Keyframe::lists`]).
 //!
@@ -110,24 +112,32 @@ pub enum Property {
     FontStretch = 25,
     /// One axis of CSS `font-variation-settings` ([`Value::axis`]).
     FontVariationSettings = 26,
+    /// CSS `visibility`: `0` = `visible`, `1` = `hidden`, `2` = `collapse`
+    /// (CSS Transitions 1 §7).
+    Visibility = 27,
     /// The laid-out box in the parent, in points: origin (`x`, `y`) and size
     /// (`z` wide, `w` high) (LLP 1063). Its target is layout's answer,
     /// observed by a host after layout; only a node's `-exact-layout-transition` row
     /// moves it, never `transition`.
-    Layout = 27,
+    Layout = 28,
     /// SVG 2 `d`, a path's data (LLP 1055.000 D15). Its slot's value is a
     /// running transition's progress from one path to the next; the paths
     /// are [`crate::path::PathValue`]s the engine keeps beside it.
-    D = 28,
+    D = 29,
     /// CSS `filter` (LLP 1003.002). Its slot's value is a running
     /// transition's progress from one list to the next; the lists are
     /// [`crate::filter::FilterValue`]s the engine keeps beside it.
-    Filter = 29,
+    Filter = 30,
     /// CSS `clip-path` on a box: `none`, basic shapes or `path()` (LLP 1003.003).
     /// Its slot's value is a running transition's progress from one clip to the
     /// next; the clips are [`crate::clip::ClipValue`]s the engine keeps beside it,
     /// and keyframes carry them in [`crate::animation::Keyframe::lists`].
-    ClipPath = 30,
+    ClipPath = 31,
+    /// CSS 2D `transform` function list (LLP 1055.000 D5). Its slot's value is
+    /// a running transition's progress from one list to the next; the lists are
+    /// [`crate::transform::TransformValue`]s the engine keeps beside it, and
+    /// keyframes carry them in [`crate::animation::Keyframe::lists`].
+    Transform = 32,
 }
 
 /// One row of [`SPECS`].
@@ -226,10 +236,12 @@ const SPECS: [Spec; Property::SLOTS] = [
         "font-variation-settings",
         3,
     ),
+    authored(Property::Visibility, "visibility", 1),
     internal(springing(Property::Layout, "layout", 4)),
     list(Property::D, "d", false),
     list(Property::Filter, "filter", false),
     list(Property::ClipPath, "clip-path", true),
+    list(Property::Transform, "transform", true),
 ];
 
 const _: () = {
@@ -261,9 +273,9 @@ impl Property {
         SPECS[slot as usize].property
     }
 
-    /// Every 4-float [`Value`] property, in wire order (`0..27`).
+    /// Every 4-float [`Value`] property, in wire order (`0..28`).
     /// [`Property::Layout`] and [`Property::LIST`] sit above it.
-    pub const ALL: [Property; 27] = [
+    pub const ALL: [Property; 28] = [
         Property::Translate,
         Property::Scale,
         Property::Rotate,
@@ -291,19 +303,25 @@ impl Property {
         Property::FontWeight,
         Property::FontStretch,
         Property::FontVariationSettings,
+        Property::Visibility,
     ];
 
     /// How many [`Value`] properties sit in [`Property::ALL`].
-    pub const COUNT: usize = 27;
+    pub const COUNT: usize = 28;
 
     /// How many properties the engine has slots for: [`Property::ALL`], then
     /// [`Property::Layout`], then [`Property::LIST`].
-    pub const SLOTS: usize = Property::COUNT + 4;
+    pub const SLOTS: usize = Property::COUNT + 5;
 
     /// The properties whose values live beside a slot that holds a progress:
-    /// a path's `d` (LLP 1055.000 D15), `filter` (LLP 1003.002) and a box's
-    /// `clip-path` (LLP 1003.003).
-    pub const LIST: [Property; 3] = [Property::D, Property::Filter, Property::ClipPath];
+    /// a path's `d` (LLP 1055.000 D15), `filter` (LLP 1003.002), a box's
+    /// `clip-path` (LLP 1003.003), and 2D `transform` (LLP 1055.000 D5).
+    pub const LIST: [Property; 4] = [
+        Property::D,
+        Property::Filter,
+        Property::ClipPath,
+        Property::Transform,
+    ];
 
     /// The paint properties: repainted, never laid out. A native host's
     /// paint pass owns them (LLP 1062 D2): CSS's box colours and
@@ -381,7 +399,7 @@ impl Property {
         Property::transitionable_properties().find(|p| p.name() == name || p.css_name() == name)
     }
 
-    /// From the wire discriminant for a [`Value`] property (`0..27`).
+    /// From the wire discriminant for a [`Value`] property (`0..28`).
     /// [`Property::Layout`] and [`Property::LIST`] are not in [`Property::ALL`].
     pub fn from_wire(value: u8) -> Option<Property> {
         Property::ALL.get(value as usize).copied()
@@ -426,7 +444,8 @@ impl Property {
             | Property::X
             | Property::Y
             | Property::Rx
-            | Property::Ry => Some(Value::scalar(0.0)),
+            | Property::Ry
+            | Property::Visibility => Some(Value::scalar(0.0)),
             _ => None,
         }
     }
@@ -646,8 +665,7 @@ pub fn scale(text: &str) -> Option<Value> {
     }
     let factor = |text: &str| {
         let (n, divisor) = text.strip_suffix('%').map_or((text, 1.0), |n| (n, 100.0));
-        exact_num::parse_f64(n)
-            .ok()
+        crate::transform::parse_css_number(n)
             .map(|n| n / divisor)
             .filter(|n| n.is_finite())
     };
@@ -655,4 +673,60 @@ pub fn scale(text: &str) -> Option<Value> {
     let x = factor(parts.next()?)?;
     let y = parts.next().map_or(Some(x), factor)?;
     parts.next().is_none().then_some(Value::new(x, y))
+}
+
+/// Wire encoding of CSS `visibility: visible` (matches `kernel/tables/schema.json`).
+pub const VISIBILITY_VISIBLE: f64 = 0.0;
+/// Wire encoding of CSS `visibility: hidden`.
+pub const VISIBILITY_HIDDEN: f64 = 1.0;
+/// Wire encoding of CSS `visibility: collapse`.
+pub const VISIBILITY_COLLAPSE: f64 = 2.0;
+
+/// Whether `v` is one of the three CSS `visibility` keywords.
+pub fn valid_visibility(v: Value) -> bool {
+    v.fits(Property::Visibility)
+        && matches!(
+            v.x,
+            VISIBILITY_VISIBLE | VISIBILITY_HIDDEN | VISIBILITY_COLLAPSE
+        )
+}
+
+/// CSS spelling of an encoded `visibility` value.
+pub fn visibility_css(v: Value) -> &'static str {
+    if v.x == VISIBILITY_HIDDEN {
+        "hidden"
+    } else if v.x == VISIBILITY_COLLAPSE {
+        "collapse"
+    } else {
+        "visible"
+    }
+}
+
+/// CSS Transitions 1 §7: a `visibility` transition is interpolable only when
+/// at least one endpoint is `visible`. `hidden` ↔ `collapse` snaps instead.
+pub fn visibility_interpolable(from: Value, to: Value) -> bool {
+    from.x == VISIBILITY_VISIBLE || to.x == VISIBILITY_VISIBLE
+}
+
+/// CSS Transitions 1 §7 / Web Animations 1 visibility interpolation:
+/// when either endpoint is `visible`, `p <= 0` gives `from`, `p >= 1` gives
+/// `to`, and `0 < p < 1` gives `visible`. Between two non-visible values
+/// (`hidden` ↔ `collapse` in `@keyframes`), discrete 50% step (`p < 0.5`).
+pub fn interpolate_visibility(from: Value, to: Value, progress: f64) -> Value {
+    if from.x == to.x {
+        return to;
+    }
+    if visibility_interpolable(from, to) {
+        if progress <= 0.0 {
+            from
+        } else if progress >= 1.0 {
+            to
+        } else {
+            Value::scalar(VISIBILITY_VISIBLE)
+        }
+    } else if progress < 0.5 {
+        from
+    } else {
+        to
+    }
 }

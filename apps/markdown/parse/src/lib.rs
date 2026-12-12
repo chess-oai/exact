@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[path = "../../../../vendor/whatwg/entities.rs"]
 mod entities;
 pub mod html;
 mod inline;

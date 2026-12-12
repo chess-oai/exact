@@ -209,6 +209,8 @@ pub fn scroll_terms(t: &exact_kernel::ScrollTerms, out: &mut String) {
         }
         out.push(']');
     }
+    out.push_str(",\"crossAxisX\":");
+    out.push_str(if t.cross_axis_x { "true" } else { "false" });
     out.push_str(",\"pinnedDepth\":");
     match t.pinned_depth {
         Some(d) => num(f64::from(d)).push_to(out),
@@ -500,16 +502,24 @@ mod tests {
             keyboard: [0.0, 0.0, 300.0, 0.0],
             band_reaches: [true, true, false, true],
             container: [true, false, true, true],
+            cross_axis_x: true,
             pinned_depth: Some(56.0),
         };
         let mut out = String::new();
         scroll_terms(&t, &mut out);
         assert!(out.contains("\"carried\":[null,0,null,null]"), "{out}");
-        assert!(out.ends_with(",\"pinnedDepth\":56}"), "{out}");
+        assert!(
+            out.ends_with(",\"crossAxisX\":true,\"pinnedDepth\":56}"),
+            "{out}"
+        );
 
+        t.cross_axis_x = false;
         t.pinned_depth = None;
         out.clear();
         scroll_terms(&t, &mut out);
-        assert!(out.ends_with(",\"pinnedDepth\":null}"), "{out}");
+        assert!(
+            out.ends_with(",\"crossAxisX\":false,\"pinnedDepth\":null}"),
+            "{out}"
+        );
     }
 }

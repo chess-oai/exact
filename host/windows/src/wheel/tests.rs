@@ -1281,11 +1281,16 @@ fn a_wheel_does_not_overtake_a_timer_made_due_during_its_pre_input_advance() {
 
     let run = |mode: Mode| {
         let services = exact_painted::app::Services::default().marking_acts();
-        let mut config =
-            exact_painted::app::Config::from_bake::<true>(&plan, r#"{"painter":"cpu"}"#, services);
-        config.mark_the_persons_acts();
-        let (mut p, warning) =
-            exact_painted::app::boot_presenter::<()>(&mut config, (160., 80.)).unwrap();
+        let (mut p, warning) = Presenter::boot_with_services(
+            &plan,
+            (),
+            (160., 80.),
+            1.,
+            Default::default(),
+            exact_painted::presenter::PainterChoice::Cpu,
+            services,
+        )
+        .unwrap();
         assert!(warning.is_none(), "{warning:?}");
         let phase = Rc::new(Cell::new(0u8));
         let read = phase.clone();
@@ -1336,14 +1341,8 @@ fn a_wheel_does_not_overtake_a_timer_made_due_during_its_pre_input_advance() {
                 }
             }
         }
-        let log = p
-            .host()
-            .runner()
-            .slot("log")
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let r = p.host().runner();
+        let log = r.slot("log").unwrap().as_str().unwrap().to_owned();
         (log, p.timer_due_ms())
     };
 
@@ -1467,4 +1466,33 @@ fn agent_service_deadline_excludes_virtual_presenter_timers_and_keeps_native_wak
         })
         .collect();
     assert_eq!(counts, vec![1., 1.]);
+}
+
+#[test]
+fn unhandled_cached_image_load_keeps_wheel_service_deadline_idle() {
+    use exact_painted::presenter::PainterChoice;
+    let dir = std::env::temp_dir().join(format!("exact-win-wheel-img-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut encoded = Vec::new();
+    let mut enc = png::Encoder::new(&mut encoded, 1, 1);
+    enc.set_color(png::ColorType::Rgba);
+    enc.write_header()
+        .unwrap()
+        .write_image_data(&[10, 80, 160, 255])
+        .unwrap();
+    std::fs::write(dir.join("a.png"), encoded).unwrap();
+    let plan = contract::compile(
+        "component App\n  view\n    image \"a.png\" alt=\"\" width=16 height=16\n",
+    )
+    .unwrap()
+    .encode();
+    let (mut p, w) =
+        Presenter::boot_with(&plan, (), (160., 80.), 1., dir.clone(), PainterChoice::Cpu).unwrap();
+    assert!(w.is_none(), "{w:?}");
+    let _ = p.frame();
+    let _ = p.wait_images(std::time::Duration::from_secs(5));
+    let _ = p.frame();
+    assert_eq!(service_deadline(&p, None, false), None);
+    let _ = std::fs::remove_dir_all(&dir);
 }

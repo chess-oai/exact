@@ -175,10 +175,14 @@ fn a_growth_the_budget_refused_is_asked_again() {
         "photos:agent-1",
         exact_kernel::ObjectFit::Fill,
     );
-    images.package.want(id, source, (10., 10.), fit, true);
+    images
+        .package
+        .want(id, source, (10., 10.), 1., fit, true, SESSION_BYTES);
     let first = images.package_asks().remove(0);
     images.package_answer(first.ticket, Ok(pixels(10, 10)));
-    images.package.want(id, source, (40., 40.), fit, true);
+    images
+        .package
+        .want(id, source, (40., 40.), 1., fit, true, SESSION_BYTES);
     let grown = images.package_asks().remove(0);
     assert_eq!((grown.width, grown.height), (40, 40));
     images.backend.session.pause();
@@ -186,7 +190,9 @@ fn a_growth_the_budget_refused_is_asked_again() {
         .package_answer(grown.ticket, Ok(pixels(40, 40)))
         .is_empty());
     images.backend.session.resume();
-    images.package.want(id, source, (40., 40.), fit, true);
+    images
+        .package
+        .want(id, source, (40., 40.), 1., fit, true, SESSION_BYTES);
     let again = images.package_asks();
     assert_eq!(
         again
@@ -195,5 +201,145 @@ fn a_growth_the_budget_refused_is_asked_again() {
             .collect::<Vec<_>>(),
         [(40, 40)],
         "asked again at the size the budget refused"
+    );
+}
+
+#[test]
+fn oversized_package_bitmap_emits_error_journals_and_does_not_retry() {
+    let k = kernel(&["photos:huge"]);
+    let mut images = door();
+    images.enable_journal();
+    images.backend.session.set_budget(SESSION_BYTES);
+    let budget = images.backend.session.budget();
+    // 3000×3000 RGBA is 36,000,000 bytes, exceeding SESSION_BYTES (33,554,432) so
+    // reserve_allocation returns Refusal::TooLarge.
+    let roots = k.roots();
+    images.sync(&k, &roots);
+    let ask = images.package_asks().remove(0);
+    let report = images.package_answer(ask.ticket, Ok(pixels(3000, 3000)));
+    assert_eq!(report, [(roots[0], None)]);
+    assert!(!images.bitmaps.contains_key(&roots[0]));
+
+    let expected = format!("too large for the image budget: needs 36000000 bytes, budget {budget}");
+    let events = std::mem::take(&mut images.load_events);
+    assert_eq!(events.len(), 1);
+    let err = events[0]
+        .error
+        .as_deref()
+        .expect("TooLarge emits an error= event");
+    assert!(err.contains(&expected), "unexpected error: {err}");
+    let lines = images.take_journal();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0], format!("image photos:huge: {expected}"));
+
+    // Subsequent syncs do not retry the permanently oversized assignment.
+    images.sync(&k, &roots);
+    assert!(images.package_asks().is_empty());
+    assert!(images.load_events.is_empty());
+    assert!(images.take_journal().is_empty());
+}
+
+#[test]
+fn zoomed_package_picture_asks_at_resting_zoom_caps_ask_and_keeps_natural_size_apart() {
+    let mut k = Kernel::with_monospace();
+    let mut style = exact_kernel::StyleProps::default();
+    style.mask.set(exact_kernel::StyleId::Width);
+    style.mask.set(exact_kernel::StyleId::Height);
+    style.width = exact_kernel::Dimension::Points(200.);
+    style.height = exact_kernel::Dimension::Points(150.);
+    k.apply(
+        0,
+        1,
+        &[
+            Op::CreateView {
+                id: 1,
+                node_type: NodeType::Image,
+            },
+            Op::SetProp {
+                id: 1,
+                prop: PropId::ImageSource,
+                value: "photos:agent-1".into(),
+            },
+            Op::SetStyle {
+                id: 1,
+                patch: Box::new(style),
+            },
+            Op::AttachRoot { id: 1 },
+        ],
+    )
+    .unwrap();
+    k.compute_layout(1, exact_kernel::Offer::definite(400., 400.))
+        .unwrap();
+
+    let mut images = door();
+    let place = |zoom: f32| order::Placement {
+        visible: true,
+        on_screen: true,
+        rank: 1,
+        zoom,
+        shown: order::Shown::None,
+    };
+
+    // At 1× zoom, ask at layout box pixels (200×150) and record explicit natural size 4000×3000.
+    images.sync_placed(&k, &[1], 1., &|_, _| place(1.));
+    let ask1 = images.package_asks().remove(0);
+    assert_eq!((ask1.width, ask1.height), (200, 150));
+    let report1 = images.package_answer_sized(
+        ask1.ticket,
+        Ok(PackagePicture {
+            pixels: pixels(200, 150),
+            natural: Some((4000, 3000)),
+        }),
+    );
+    assert_eq!(report1, [(1, Some((4000., 3000.)))]);
+    assert_eq!(images.bitmaps[&1].natural(), (4000, 3000));
+    assert_eq!(
+        (images.bitmaps[&1].width(), images.bitmaps[&1].height()),
+        (200, 150)
+    );
+
+    // At 4× resting zoom, ask at 4× box pixels (800×600) while keeping natural size 4000×3000.
+    images.sync_placed(&k, &[1], 1., &|_, _| place(4.));
+    let ask4 = images.package_asks().remove(0);
+    assert_eq!((ask4.width, ask4.height), (800, 600));
+    let report4 = images.package_answer_sized(
+        ask4.ticket,
+        Ok(PackagePicture {
+            pixels: pixels(800, 600),
+            natural: Some((4000, 3000)),
+        }),
+    );
+    assert_eq!(report4, [(1, Some((4000., 3000.)))]);
+    assert_eq!(images.bitmaps[&1].natural(), (4000, 3000));
+    assert_eq!(
+        (images.bitmaps[&1].width(), images.bitmaps[&1].height()),
+        (800, 600)
+    );
+
+    // At 20× resting zoom (4000×3000 desired), cap the ask to MAX_ORDINARY_SIDE (2048) preserving aspect ratio.
+    images.sync_placed(&k, &[1], 1., &|_, _| place(20.));
+    let capped = images.package_asks().remove(0);
+    assert_eq!((capped.width, capped.height), (2048, 1536));
+
+    // Even when an extension omits explicit natural size, zooming from 1× to 4× keeps the 1× natural size.
+    let mut images2 = door();
+    images2.sync_placed(&k, &[1], 1., &|_, _| place(1.));
+    let a1 = images2.package_asks().remove(0);
+    assert_eq!(
+        images2.package_answer(a1.ticket, Ok(pixels(200, 150))),
+        [(1, Some((200., 150.)))]
+    );
+    images2.sync_placed(&k, &[1], 1., &|_, _| place(4.));
+    let a4 = images2.package_asks().remove(0);
+    assert_eq!((a4.width, a4.height), (800, 600));
+    assert_eq!(
+        images2.package_answer(a4.ticket, Ok(pixels(800, 600))),
+        [(1, Some((200., 150.)))],
+        "zoomed answer without explicit natural size must not inflate layout's intrinsic size"
+    );
+    assert_eq!(images2.bitmaps[&1].natural(), (200, 150));
+    assert_eq!(
+        (images2.bitmaps[&1].width(), images2.bitmaps[&1].height()),
+        (800, 600)
     );
 }

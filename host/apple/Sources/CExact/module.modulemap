@@ -20,6 +20,10 @@ module CExact {
         header "../../include/exact_canvas.h"
         export *
     }
+    explicit module FrameHealth {
+        header "../../include/exact_frame_health.h"
+        export *
+    }
     module Traces {
         header "../../include/exact_traces.h"
         export *

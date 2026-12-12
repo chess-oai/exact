@@ -95,6 +95,7 @@ function makeEnv(doc, win, root, extras = {}) {
   return {
     window: win, document: doc, root, exact: {}, Portals: null,
     inertAncestor: () => false, suppressPointerClick() {},
+    capturePointer() {}, recapturePointer() {}, holdsPointerCapture: () => false, releaseCapturedPointer() {}, reconcileCapturedClick() {},
     getComputedStyle: () => ({ borderLeftWidth: '0', paddingLeft: '0', borderTopWidth: '0', paddingTop: '0', visibility: 'visible', direction: 'ltr', backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', getPropertyValue: () => '' }),
     addEventListener: (t, fn, o) => win.addEventListener(t, fn, o),
     removeEventListener: (t, fn, o) => win.removeEventListener(t, fn, o),

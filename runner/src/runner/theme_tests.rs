@@ -225,10 +225,9 @@ fn said(r: &Runner<NoData>) -> Vec<String> {
 }
 
 /// A token edited to a value that is no colour leaves the faces that read
-/// it as they were, as a row its parse refuses keeps its value, and the
-/// journal names the face's colour, on that edit and on each read again
-/// while it is none (a mode switch); a colour again sets them, in the
-/// tuple the node is in now.
+/// it as they were, and the journal names the face's colour, on that edit
+/// and on each read again while it is none (a mode switch); a colour again
+/// sets them, in the tuple the node is in now.
 #[test]
 fn a_token_that_is_no_colour_leaves_the_faces_as_they_were() {
     let mut r = painted("no-colour", "ink", "brand", "");
@@ -595,7 +594,7 @@ fn display_mode_and_fullscreen_changes_leave_themed_surface_without_spurious_com
             Some((1280.0, 720.0)),
             None,
             None,
-            Some((crate::viewport::DisplayMode::Fullscreen, 1.0)),
+            Some((crate::viewport::DisplayMode::Fullscreen, Some(1.0))),
             Some(true),
         )
         .unwrap()

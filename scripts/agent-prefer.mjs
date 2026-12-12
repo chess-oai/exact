@@ -4,7 +4,7 @@
 // carrier's own path for them — the browser's emulation through CDP where it
 // has one, the glue's substitute where it does not. agent.mjs re-exports the
 // tables.
-import { checkDisplayMode, checkFold, checkPage, FOLD_EVENT, MAX_FOLD_AXIS } from '../host/web/navigation/environment.js';
+import { checkAnyInput, checkDisplayMode, checkFold, checkPage, FOLD_EVENT, MAX_FOLD_AXIS, mergeAnyInput } from '../host/web/navigation/environment.js';
 import { MalformedOperation } from './agent-keys.mjs';
 /** A root font size as its help writes it (`53px`) or as a number; px is its only unit. */
 const px = (name, value) => name === 'root-font-size' ? String(value).replace(/px$/, '') : value;
@@ -12,7 +12,7 @@ const px = (name, value) => name === 'root-font-size' ? String(value).replace(/p
 /** Every host's display preferences at launch under the agent (LLP 1069.007 D2). */
 export const LAUNCH_MEDIA = { 'prefers-reduced-motion': 'no-preference', 'prefers-reduced-transparency': 'no-preference', 'prefers-color-scheme': 'light', 'prefers-contrast': 'no-preference', 'color-gamut': 'srgb', 'dynamic-range': 'standard' };
 // `visibility-state hidden` and `frozen` substitute page facts and their defined transitions; neither suspends the drive (LLP 1012 §1).
-export const PREFERENCES = { 'display-mode': ['standalone', 'browser', 'fullscreen', 'minimal-ui', 'window-controls-overlay', 'picture-in-picture', 'tabbed'], 'prefers-reduced-motion': ['reduce', 'no-preference'], 'prefers-reduced-transparency': ['reduce', 'no-preference'], 'prefers-contrast': ['more', 'less', 'custom', 'no-preference'], 'prefers-color-scheme': ['dark', 'light'], 'color-gamut': ['srgb', 'p3', 'rec2020'], 'dynamic-range': ['standard', 'high'], pointer: ['coarse', 'fine', 'none'], hover: ['none', 'hover'] }; // `prefer`'s CSS media features and values (the display's two: LLP 1100 D9; the primary input's two, `exactViewport().pointer` and `.hover`: LLP 1132 D10)
+export const PREFERENCES = { 'display-mode': ['standalone', 'browser', 'fullscreen', 'minimal-ui', 'window-controls-overlay', 'picture-in-picture', 'tabbed'], 'prefers-reduced-motion': ['reduce', 'no-preference'], 'prefers-reduced-transparency': ['reduce', 'no-preference'], 'prefers-contrast': ['more', 'less', 'custom', 'no-preference'], 'prefers-color-scheme': ['dark', 'light'], 'color-gamut': ['srgb', 'p3', 'rec2020'], 'dynamic-range': ['standard', 'high'], pointer: ['coarse', 'fine', 'none'], hover: ['none', 'hover'], 'any-pointer': ['none', 'coarse', 'fine', 'coarse fine'], 'any-hover': ['none', 'hover'] }; // `prefer`'s CSS media features and values (the display's two: LLP 1100 D9; primary input: LLP 1132 D10; all inputs: LLP 1069.000 D6)
 export const PAGE_FACTS = { 'screen-reader': ['on', 'off', 'unknown'], frozen: ['true', 'false'], 'visibility-state': ['visible', 'hidden'], online: ['true', 'false'], 'can-share': ['true', 'false'], 'can-share-files': ['true', 'false'], 'can-share-pictures': ['true', 'false'], 'can-open-files': ['true', 'false'], 'iframe-partition': ['true', 'false'], 'has-focus': ['true', 'false'], 'keyboard-navigation': ['true', 'false'], 'bold-text': ['true', 'false'], 'safe-area': ['<top right bottom left in CSS px>'], 'root-font-size': ['<px>'], 'display-scale': ['<device pixels a px>'], 'gpu-tier': ['low', 'mid', 'high'], presented: ['true', 'false'], 'ask-siri': ['available', 'unavailable'] }; // `prefer`'s page group (LLP 1069.000 D2, D3, D6; LLP 1069.007 D2; `has-focus`: #114; `keyboard-navigation`: the Mac's setting, whether Tab reaches every control, LLP 1115.000 D7.2, refused by name on the other hosts; `bold-text`: Apple's Bold Text, which the kernel weights the system font by, LLP 1115.000 D12.3, refused by name elsewhere; `display-scale`: what a hairline is one device pixel of, LLP 1115.000 D10.3; `gpu-tier`: `exactViewport().gpuTier`, `high` from launch, and the rung a world's renderer is made at, LLP 1139.003 D2; `iframe-partition`: `exactPage().iframePartition`, LLP 1020.002 D1; `presented`: `exactPage().presented`, held at the value named, which moves no animation, LLP 1069.000 D6; `ask-siri`: whether UIKit adds Ask Siri to a context menu, set only on the iOS simulator, which never offers it, LLP 1094.000 D10, refused by name elsewhere)
 export const FOLD_FACTS = { posture: ['folded', 'continuous'], segments: ['<cols>x<rows>'], gap: ['<points>'] }; // `prefer`'s fold group (LLP 1078 D7): a host without a fold splits its viewport evenly; one with a fold refuses
 export const MIDI_FACTS = { 'midi.state': ['prompt', 'granted', 'denied', 'unavailable'], 'midi.inputs': ['<name,…>'], 'midi.outputs': ['<name,…>'] }; // `prefer`'s midi group (LLP 1125 §4): what a request finds under the agent — its state (granted unless named) and the ports, by name; a port named no longer is disconnected
@@ -72,6 +72,12 @@ export function preferGroups(facts) {
     }
     if (name === 'midi.state' && MIDI_FACTS['midi.state'].includes(value)) { midi.state = value; continue; }
     if (name === 'midi.inputs' || name === 'midi.outputs') { midi[name.slice(5)] = (Array.isArray(value) ? value : String(value).split(',')).map(n => String(n).trim()).filter(Boolean); continue; }
+    if (name === 'any-pointer' && value !== undefined) {
+      const words = String(value).trim().split(/\s+/).filter(Boolean);
+      const normalized = words.length === 1 && ['none', 'coarse', 'fine'].includes(words[0]) ? words[0]
+        : words.length === 2 && ((words[0] === 'coarse' && words[1] === 'fine') || (words[0] === 'fine' && words[1] === 'coarse')) ? 'coarse fine' : null;
+      if (normalized) { media[name] = normalized; continue; }
+    }
     if ((Object.hasOwn(PREFERENCES, name) ? PREFERENCES[name] : []).includes(value)) media[name] = value;
     else if (name === 'safe-area') {
       const edges = String(value).trim().split(/\s+/);
@@ -95,6 +101,14 @@ export function preferGroups(facts) {
     }
   }
   if (fold.gap != null && fold.cols == null) throw new MalformedOperation('prefer: gap needs segments <cols>x<rows>');
+  const domains = [
+    Object.keys(midi).length && 'midi.*',
+    (extension.extension || extension.permission) && 'permission.*/extension',
+    [media, page, fold, mode].some(g => Object.keys(g).length) && 'media/page/fold/mode',
+  ].filter(Boolean);
+  if (domains.length > 1) {
+    throw new MalformedOperation(`prefer: cannot combine ${domains.join(' with ')} in one command; send them as separate prefer commands`);
+  }
   return { media, page, fold, mode, midi, extension };
 }
 
@@ -170,25 +184,27 @@ export function displayFeatures(width, height, cols, rows, gap) {
   return features;
 }
 
-/** Manage the per-document `display-mode` startup script (LLP 1039 D7), notifying `onMutate` only after a removal or install succeeds. */
-export function displayModeCarrier(call, state, source) {
+/** Manage a per-document startup script for a web substitute fact (LLP 1039 D7, LLP 1069.000 D6), notifying `onMutate` only after a removal or install succeeds. */
+function documentCarrier(call, state, field, source) {
   let script;
   return async (value, onMutate) => {
     if (script) {
       await call('Page.removeScriptToEvaluateOnNewDocument', { identifier: script });
       script = undefined;
-      state.displayMode = null;
+      state[field] = null;
       onMutate?.();
     }
     if (value != null) {
       script = (await call('Page.addScriptToEvaluateOnNewDocument', { source: source(value) })).identifier;
-      state.displayMode = value;
+      state[field] = typeof value === 'object' ? { ...value } : value;
       onMutate?.();
     } else {
-      state.displayMode = null;
+      state[field] = null;
     }
   };
 }
+export const displayModeCarrier = (call, state, source) => documentCarrier(call, state, 'displayMode', source);
+export const anyInputCarrier = (call, state, source) => documentCarrier(call, state, 'anyInput', source);
 
 /** The web carrier's `prefer`. The browser's own emulation (LLP 1061 D5), which replaces its whole list: queries, CSS and the glue's listeners see it.
  * The page group is the glue's own value, told the runner as the page's observer tells it (LLP 1069.000 D6; LLP 1069.007 D5: not CDP).
@@ -230,30 +246,35 @@ export function checkModeInPage(mode) {
   return why ? { error: `prefer mode: ${why}` } : null;
 }
 
-export async function checkWebInputs(page, mode, evalMode, scale, display) {
+export async function checkWebInputs(page, mode, evalMode, scale, display, anyMedia = null, primary = null) {
+  let anyInputPatch = null;
   try {
     if (display != null) checkDisplayMode(display);
+    if (anyMedia) anyInputPatch = checkAnyInput(anyMedia, primary);
     checkPage(page, { devicePixelRatio: scale });
   } catch (e) {
     throw e.malformed ? new MalformedOperation(e.message) : e;
   }
   const bad = Object.keys(mode).length ? await evalMode() : null;
   if (bad?.error) throw bad.malformed ? new MalformedOperation(bad.error) : new Error(bad.error);
+  return anyInputPatch;
 }
 
-export async function finishWebPrefer(pageReply, frame, readMedia, extra = {}) {
-  const applied = e => { throw new Error(`prefer applied, then failed to read back: ${e?.message ?? e}`, { cause: e }); };
-  if (pageReply) await frame().catch(applied);
-  return { media: await readMedia().catch(applied), ...extra };
+const DIRECT_MEDIA_QUERIES = Object.entries(PREFERENCES).filter(([name]) => name !== 'any-pointer' && name !== 'any-hover');
+
+export async function finishWebPrefer(pageReply, frame, readMedia, extra = {}, tag = null) {
+  if (pageReply) await frame();
+  const reply = { media: await readMedia(), ...extra };
+  return tag ? await tag(reply) : reply;
 }
 
-export async function preferWeb({ media, page = {}, fold = {}, mode = {}, emulated, state = {}, carryDisplayMode, call, evaluate, frame, ask, scale = 0 }) {
+export async function preferWeb({ media, page = {}, fold = {}, mode = {}, emulated, state = {}, carryDisplayMode, carryAnyInput, call, evaluate, frame, ask, scale = 0, tag = null }) {
   // LLP 1115.000 D10.3: a browser's scale is fixed when it launches (`EXACT_SCALE=2 bun scripts/agent.mjs web …`: Chrome's own device scale factor). CDP's emulated one moves `devicePixelRatio` and the resolution queries but not the device pixel a border snaps to (Chrome 154: a 0.5px border stays 1px under it), so it is not offered as the scale.
   if (page['display-scale'] != null) { const now = await evaluate('devicePixelRatio'); if (Math.abs(now - page['display-scale']) > 0.01) throw new Error(`prefer: display-scale ${page['display-scale']}: a browser's scale is fixed when it launches, and this one's is ${now}; launch it at another with EXACT_SCALE=${page['display-scale']}`); }
   // Chrome's media emulation ignores `pointer` and `hover`; its touch emulation answers them, together: a touch screen is `coarse` with
   // `none`, the mouse it replaces `fine` with `hover` (Chrome 155), and nothing emulates `pointer: none`.
-  // Chrome takes CDP's `display-mode` emulation and changes nothing, so the glue substitutes that fact (LLP 1039 D7).
-  const { pointer, hover, 'display-mode': display, ...rest } = media;
+  // Chrome takes CDP's `display-mode` emulation and changes nothing, and has no `any-pointer`/`any-hover` emulation, so the glue substitutes them (LLP 1039 D7, LLP 1069.000 D6).
+  const { pointer, hover, 'any-pointer': anyPointer, 'any-hover': anyHover, 'display-mode': display, ...rest } = media;
   const { 'safe-area': edges, ...otherPage } = page;
   const hasTouch = pointer != null || hover != null, hasRest = Object.keys(rest).length > 0;
   const hasFold = Object.keys(fold).length > 0, hasGrid = fold.cols != null || fold.rows != null || fold.gap != null;
@@ -261,6 +282,15 @@ export async function preferWeb({ media, page = {}, fold = {}, mode = {}, emulat
   const touch = pointer != null ? pointer === 'coarse' : hover === 'none';
   if (hasTouch && (pointer === 'none' || (pointer != null && hover != null && touch !== (hover === 'none'))))
     throw new Error(`Chrome prefer cannot emulate ${pointer != null ? `pointer ${pointer}` : ''}${pointer != null && hover != null ? ' with ' : ''}${hover != null ? `hover ${hover}` : ''}: its touch emulation pairs pointer coarse with hover none and pointer fine with hover hover`);
+  const beforeAnyInput = state.anyInput ? { ...state.anyInput } : null;
+  const effectiveTouch = hasTouch ? touch : (state.touch ?? false);
+  const effectivePrimary = { pointer: effectiveTouch ? 'coarse' : 'fine', hover: effectiveTouch ? 'none' : 'hover' };
+  const anyMedia = {};
+  if (anyPointer !== undefined) anyMedia['any-pointer'] = anyPointer;
+  else if (pointer != null && beforeAnyInput?.pointer != null) anyMedia['any-pointer'] = null;
+  if (anyHover !== undefined) anyMedia['any-hover'] = anyHover;
+  else if (hover != null && beforeAnyInput?.hover != null) anyMedia['any-hover'] = null;
+  const hasAnyInput = Object.keys(anyMedia).length > 0;
   const beforeFold = { posture: 'continuous', cols: 1, rows: 1, gap: 0, ...state.fold };
   const v = hasFold ? await evaluate('({ w: innerWidth, h: innerHeight })') : null;
   let checkedFold = null;
@@ -269,12 +299,14 @@ export async function preferWeb({ media, page = {}, fold = {}, mode = {}, emulat
     catch (e) { throw e.malformed ? new MalformedOperation(e.message) : e; }
   }
   const cols = checkedFold?.cols ?? 1, rows = checkedFold?.rows ?? 1, gap = fold.gap != null ? Number(fold.gap) : 0;
-  await checkWebInputs(otherPage, mode, () => evaluate(`(${checkModeInPage})(${JSON.stringify(mode)})`), Number(otherPage['display-scale']) || 1, display);
+  const anyInputPatch = await checkWebInputs(otherPage, mode, () => evaluate(`(${checkModeInPage})(${JSON.stringify(mode)})`), Number(otherPage['display-scale']) || 1, display, hasAnyInput ? anyMedia : null, effectivePrimary);
+  const nextAnyInput = anyInputPatch ? mergeAnyInput(beforeAnyInput, anyInputPatch) : beforeAnyInput;
   const liveDisplay = hasDisplay ? await evaluate("({ has: '__exactDisplayMode' in globalThis, value: globalThis.__exactDisplayMode })") : null;
-  const before = { displayMode: state.displayMode ?? null, liveDisplay, safeArea: state.safeArea, touch: state.touch ?? false, emulated: { ...emulated }, mediaWait: Object.fromEntries(Object.keys(rest).filter(k => Object.hasOwn(emulated, k)).map(k => [k, emulated[k]])), fold: beforeFold };
-  const next = { displayMode: hasDisplay ? display : before.displayMode, safeArea: hasSafeArea ? edges : before.safeArea, touch: hasTouch ? touch : before.touch, emulated: { ...emulated, ...rest }, mediaWait: rest, fold: { posture: fold.posture ?? beforeFold.posture, cols: hasGrid ? cols : beforeFold.cols, rows: hasGrid ? rows : beforeFold.rows, gap: hasGrid ? gap : beforeFold.gap } };
+  const liveAnyInput = hasAnyInput ? await evaluate("({ has: '__exactAnyInput' in globalThis, value: globalThis.__exactAnyInput ? { ...globalThis.__exactAnyInput } : null })") : null;
+  const before = { displayMode: state.displayMode ?? null, liveDisplay, anyInput: beforeAnyInput, liveAnyInput, safeArea: state.safeArea, touch: state.touch ?? false, emulated: { ...emulated }, mediaWait: Object.fromEntries(Object.keys(rest).filter(k => Object.hasOwn(emulated, k)).map(k => [k, emulated[k]])), fold: beforeFold };
+  const next = { displayMode: hasDisplay ? display : before.displayMode, anyInput: nextAnyInput, safeArea: hasSafeArea ? edges : before.safeArea, touch: hasTouch ? touch : before.touch, emulated: { ...emulated, ...rest }, mediaWait: rest, fold: { posture: fold.posture ?? beforeFold.posture, cols: hasGrid ? cols : beforeFold.cols, rows: hasGrid ? rows : beforeFold.rows, gap: hasGrid ? gap : beforeFold.gap } };
   const setFold = patch => { state.fold = { ...beforeFold, ...state.fold, ...patch }; };
-  const applied = { display: false, safeArea: false, touch: false, rest: false, posture: false, metrics: false, features: false };
+  const applied = { display: false, anyInput: false, liveAnyInput: false, safeArea: false, touch: false, rest: false, posture: false, metrics: false, features: false };
   let pageAsked = false;
   const apply = async (target, restoring = false) => {
     const errors = [];
@@ -300,6 +332,27 @@ export async function preferWeb({ media, page = {}, fold = {}, mode = {}, emulat
     if (hasDisplay && restoring && (applied.display || pageAsked) && typeof target.liveDisplay?.has === 'boolean') {
       const { has, value } = target.liveDisplay, lit = value === undefined ? 'undefined' : JSON.stringify(value);
       const changed = await run(() => evaluate(has ? `(!('__exactDisplayMode' in globalThis) || globalThis.__exactDisplayMode !== ${lit}) && (globalThis.__exactDisplayMode = ${lit}, globalThis.dispatchEvent?.(new Event('resize')), true)` : `('__exactDisplayMode' in globalThis) && (delete globalThis.__exactDisplayMode, globalThis.dispatchEvent?.(new Event('resize')), true)`));
+      if (changed) await run(frame);
+    }
+    if (hasAnyInput && carryAnyInput && (!restoring || applied.anyInput)) {
+      await run(
+        () => carryAnyInput(target.anyInput, () => { if (!restoring) applied.anyInput = true; }),
+        () => { if (!restoring) applied.anyInput = true; state.anyInput = target.anyInput ? { ...target.anyInput } : null; },
+      );
+    }
+    if (hasAnyInput && hasTouch && !restoring && target.touch !== before.touch) {
+      // Seed the secondary input substitute before touch emulation flips so the browser's single
+      // media transition commits once with both the new primary and secondary readings.
+      const lit = JSON.stringify(target.anyInput);
+      await run(() => evaluate(target.anyInput != null
+        ? `(globalThis.__exactAnyInput = ${lit}, true)`
+        : `(delete globalThis.__exactAnyInput, true)`), () => { applied.liveAnyInput = true; });
+    }
+    if (hasAnyInput && restoring && (applied.anyInput || applied.liveAnyInput || pageAsked) && typeof target.liveAnyInput?.has === 'boolean') {
+      const { has, value } = target.liveAnyInput, lit = JSON.stringify(value);
+      const changed = await run(() => evaluate(has && value != null
+        ? `(JSON.stringify(globalThis.__exactAnyInput ?? null) !== ${JSON.stringify(lit)}) && (globalThis.__exactAnyInput = ${lit}, globalThis.dispatchEvent?.(new Event('resize')), true)`
+        : `('__exactAnyInput' in globalThis) && (delete globalThis.__exactAnyInput, globalThis.dispatchEvent?.(new Event('resize')), true)`));
       if (changed) await run(frame);
     }
     if (hasSafeArea && (!restoring || applied.safeArea)) {
@@ -367,28 +420,50 @@ export async function preferWeb({ media, page = {}, fold = {}, mode = {}, emulat
     if (errors.length) throw new Error([...new Set(errors.map(e => e?.message ?? String(e)))].join('; '), { cause: errors[0] });
     return foldRequest;
   };
-  let pageReply = null;
+  let pageReply = null, pageCommitted = false;
   try {
     const foldRequest = await apply(next);
-    if (Object.keys(otherPage).length || foldRequest || hasMode || hasDisplay) {
+    const askMedia = { ...(hasDisplay ? { 'display-mode': display } : {}), ...(hasAnyInput ? anyMedia : {}) };
+    if (Object.keys(otherPage).length || foldRequest || hasMode || Object.keys(askMedia).length) {
       pageAsked = true;
-      pageReply = await ask({ op: 'prefer', ...(Object.keys(otherPage).length ? { page: otherPage } : {}), ...(foldRequest ? { fold: foldRequest } : {}), ...(hasMode ? { mode } : {}), ...(hasDisplay ? { media: { 'display-mode': display } } : {}) });
+      pageReply = await ask({ op: 'prefer', ...(Object.keys(otherPage).length ? { page: otherPage } : {}), ...(foldRequest ? { fold: foldRequest } : {}), ...(hasMode ? { mode } : {}), ...(Object.keys(askMedia).length ? { media: askMedia } : {}) });
     }
     if (pageReply?.error) throw new Error(pageReply.error);
+    if (pageReply) pageCommitted = true;
+    const extra = pageReply ? { page: pageReply.page, fold: pageReply.fold, ...(hasMode ? { mode: pageReply.mode } : {}) } : {};
+    if (state.safeArea !== undefined) extra.page = { ...extra.page, 'safe-area': state.safeArea };
+    const reply = await finishWebPrefer(pageReply, frame, () => evaluate(`(() => { const m = Object.fromEntries(${JSON.stringify(DIRECT_MEDIA_QUERIES)}.map(([name, values]) => [name, values.find(v => matchMedia('(' + name + ': ' + v + ')').matches) ?? values.at(-1)])); if (globalThis.__exactDisplayMode) m['display-mode'] = globalThis.__exactDisplayMode; const primaryPtr = m.pointer === 'none' ? 0 : m.pointer === 'coarse' ? 1 : 2, primaryHov = m.hover === 'none' ? 0 : 4, sub = globalThis.__exactAnyInput; const ptr = sub?.pointer != null ? (primaryPtr | sub.pointer) : (primaryPtr | (matchMedia('(any-pointer: coarse)').matches ? 1 : 0) | (matchMedia('(any-pointer: fine)').matches ? 2 : 0)); const hov = sub?.hover != null ? (primaryHov | sub.hover) : (primaryHov | (matchMedia('(any-hover: hover)').matches ? 4 : 0)); m['any-pointer'] = ['none', 'coarse', 'fine', 'coarse fine'][ptr & 3]; m['any-hover'] = hov & 4 ? 'hover' : 'none'; return m; })()`), extra, tag);
+    if (hasAnyInput) state.anyInput = next.anyInput ? { ...next.anyInput } : null;
+    return reply;
   } catch (error) {
+    const rollbackErrors = [];
+    if (pageCommitted) {
+      try {
+        const back = await ask({ op: 'prefer', rollback: true });
+        if (back?.error) rollbackErrors.push(back.error);
+      } catch (re) {
+        rollbackErrors.push(re?.message ?? String(re));
+      }
+    }
     try { await apply(before, true); }
-    catch (re) { throw new Error(`${error.message} (rollback failed: ${re?.message ?? re})`, { cause: error }); }
+    catch (re) { rollbackErrors.push(re?.message ?? String(re)); }
+    if (hasAnyInput && !carryAnyInput) state.anyInput = before.anyInput ? { ...before.anyInput } : null;
+    if (rollbackErrors.length) {
+      throw new Error(`${error.message} (rollback failed: ${[...new Set(rollbackErrors)].join('; ')})`, { cause: error });
+    }
     throw error;
   }
-  const reply = await finishWebPrefer(pageReply, frame, () => evaluate(`({ ...Object.fromEntries(${JSON.stringify(Object.entries(PREFERENCES))}.map(([name, values]) => [name, values.find(v => matchMedia('(' + name + ': ' + v + ')').matches) ?? values.at(-1)])), ...(globalThis.__exactDisplayMode ? { 'display-mode': globalThis.__exactDisplayMode } : {}) })`), pageReply ? { page: pageReply.page, fold: pageReply.fold, ...(hasMode ? { mode: pageReply.mode } : {}) } : {});
-  if (state.safeArea !== undefined) reply.page = { ...reply.page, 'safe-area': state.safeArea };
-  return reply;
 }
 
 export function faultRequest(op, args) {
   if (op === 'hold' || op === 'release') {
+    // LLP 1103 D5a: the native runner keeps the source's results until `release source`.
+    if (args[0] === 'source') {
+      if (args.length !== 2 || !args[1] || /[\0\t\r\n]/.test(args[1])) throw new MalformedOperation(`${op} source <name>`);
+      return { op: 'prefer', faults: { [`${op}Source`]: args[1] } };
+    }
     if (args[0] !== 'fetch' || !args[1] || /[\t\r\n]/.test(args[1])) {
-      throw new MalformedOperation(`${op} fetch <url-prefix> [method <METHOD>]`);
+      throw new MalformedOperation(`${op} fetch <url-prefix> [method <METHOD>] or ${op} source <name>`);
     }
     if (args.length === 2) return { op: 'prefer', faults: { [op]: args[1] } };
     if (args.length === 4 && args[2] === 'method' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(args[3])) {

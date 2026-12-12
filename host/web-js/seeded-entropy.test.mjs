@@ -1,11 +1,12 @@
 import { test, expect, spyOn } from 'bun:test';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { open } from '../../scripts/agent.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { webCompiler } from './module.mjs';
 import { runtimeSource } from '../web/tests/stand-ins.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 test('module-body crypto refuses direct calls, helpers and async continuations before drawing browser entropy', async () => {
   if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');

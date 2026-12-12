@@ -30,19 +30,34 @@ private final class ClockTicks: @unchecked Sendable {
 }
 
 final class SessionClockTimerTests: XCTestCase {
-    func testBareRequestFullscreenNamesTheHostRefusal() throws {
-        let session = ExactApp.shared.makeSession()
+    /// LLP 1069.010: bare `requestFullscreen()` is the window's, so its owner performs or refuses it
+    /// (the Mac app's `ExactWindowCommands`, the iOS app's refusal), as `exitFullscreen()`; with an id it
+    /// stays the video's (LLP 1042 §3).
+    func testBareRequestFullscreenIsTheWindowOwners() throws {
+        final class Owner: ExactSessionDelegate {
+            var commands: [String] = []
+            func exactSession(_ session: ExactSession, command name: String, args: [Any]) { commands.append("\(name) \(args.count)") }
+        }
+        let owner = Owner()
+        let session = ExactApp.shared.makeSession(delegate: owner)
         defer { session.destroy() }
         XCTAssertNil(session.boot(size: CGSize(width: 390, height: 844)).error)
-        session.apply(wireBatch([["op": "command", "name": "requestFullscreen", "args": []]]))
-        #if os(macOS)
-        let reason = "not built on this host yet"
-        #else
-        let reason = "this host has no window"
-        #endif
-        waitFor("window full-screen refusal") {
-            session.agent(#"{"op":"logs","since":0}"#).contains("requestFullscreen refused: \(reason)")
+        session.apply(wireBatch([["op": "command", "name": "requestFullscreen", "args": []],
+                                 ["op": "command", "name": "requestFullscreen", "args": ["clip"]]]))
+        let owned = { owner.commands.filter { $0.hasPrefix("requestFullscreen") } }
+        waitFor("both commands delivered", facts: { "\(owner.commands)" }) {
+            !owned().isEmpty && session.agent(#"{"op":"logs","since":0}"#).contains(#"requestFullscreen \"clip\" refused: no live node with that id"#) // JSON-escaped
         }
+        XCTAssertEqual(owned(), ["requestFullscreen 0"])
+        #if !os(macOS)
+        let embedded = ExactApp.shared.makeSession()
+        defer { embedded.destroy() }
+        XCTAssertNil(embedded.boot(size: CGSize(width: 390, height: 844)).error)
+        embedded.apply(wireBatch([["op": "command", "name": "requestFullscreen", "args": []]]))
+        waitFor("delegate-less bare requestFullscreen refusal") {
+            embedded.agent(#"{"op":"logs","since":0}"#).contains("requestFullscreen refused: this host has no window")
+        }
+        #endif
     }
 
     func testAgentLaunchPlaceDefaultsAndOverrides() {
@@ -211,6 +226,61 @@ final class SessionClockTimerTests: XCTestCase {
         _ = session.runtime.takeHeldCalls()
         session.followOffset()
         waitFor("the refused date, told at the next check") { number("epoch").map { abs($0 - (start + 7_200_000)) < 1000 } ?? false }
+        #endif
+    }
+
+    /// @ref #3888 — on the live clock (`clock == nil`, `launchPlace.epoch == nil`), `epochAtZero`
+    /// is whole Unix milliseconds at boot and after a sleep/clock change, so a gated `after()`
+    /// whose computed delay uses `time.epochAtZero` arms cleanly instead of failing with `TaskInterval`.
+    func testLiveClockEpochAtZeroIsWholeMillisecondsAndArmsComputedAfterDelay() throws {
+        #if os(macOS)
+        defer { ExactSession.machineDate = Date.init }
+        let source = """
+        shape Time
+          epochAtZero: number
+          utcOffset: number
+        component App
+          resource time = exactTime() as shape Time
+          state on = false
+          state fired = 0
+          task later when on key=time.epochAtZero
+            after(86400000 - time.epochAtZero % 86400000, tick)
+          action turnOn
+            on = true
+          action tick
+            fired = fired + 1
+          view
+            column
+              button press=turnOn testId="turn-on"
+                text "Turn on"
+              text `on ${on}` testId="on"
+              text `${time.epochAtZero}` testId="epoch"
+        """
+        let session = ExactSession(app: ExactApp.shared, label: "live-epoch-after", launchPlace: LaunchPlace(environment: [:]))
+        defer { session.destroy() }
+        XCTAssertNil(session.clock, "uses the live Apple clock")
+        XCTAssertNil(session.boot(plan: try TableFixture.plan(source + "\n"), size: CGSize(width: 390, height: 844)).error)
+        func node(_ testId: String) -> UInt32? { session.presenter.views.values.first { $0.props["testId"] as? String == testId }?.id }
+        func text(_ testId: String) -> String? { node(testId).flatMap { session.presenter.views[$0]?.props["text"] as? String } }
+        waitFor("the live epoch") { (text("epoch").flatMap(Double.init) ?? 0) > 0 }
+        let liveEpoch = try XCTUnwrap(text("epoch").flatMap(Double.init))
+        XCTAssertEqual(liveEpoch.truncatingRemainder(dividingBy: 1), 0, "boot epochAtZero is whole milliseconds: \(liveEpoch)")
+        XCTAssertEqual(session.dateNow().epoch.truncatingRemainder(dividingBy: 1), 0, "dateNow() epochAtZero is whole milliseconds")
+
+        let turnOn = try XCTUnwrap(node("turn-on"))
+        session.presenter.onPress?(turnOn)
+        XCTAssertEqual(text("on"), "on true", "arming commit must not be refused with TaskInterval")
+        XCTAssertFalse(session.agent(#"{"op":"logs","since":0}"#).contains("TaskInterval"))
+
+        // A sub-millisecond sleep/clock jump also stays whole milliseconds and re-arms cleanly.
+        ExactSession.machineDate = { Date(timeIntervalSinceNow: 3600.4321) }
+        session.followOffset()
+        waitFor("re-told epoch after sleep") {
+            text("epoch").flatMap(Double.init).map { abs($0 - (liveEpoch + 3_600_000)) < 2000 } ?? false
+        }
+        let shifted = try XCTUnwrap(text("epoch").flatMap(Double.init))
+        XCTAssertEqual(shifted.truncatingRemainder(dividingBy: 1), 0, "post-sleep epochAtZero is whole milliseconds: \(shifted)")
+        XCTAssertFalse(session.agent(#"{"op":"logs","since":0}"#).contains("TaskInterval"))
         #endif
     }
 

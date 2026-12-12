@@ -162,7 +162,8 @@ component App
                   image "symbol:forward-chevron" testId="reporter-grouped-img"
               row
                 text "Tail"
-        // Leading-symbol grouped separator probes verifying painted lead measurement sensitivity.
+        // Leading-symbol grouped separator probes verifying painted lead measurement sensitivity
+        // and RowDisclosure vs unmarked chevron artwork separation.
         column gap=6 width=320
           column testId="frame-sep-leading-star" width=320
             list appearance="auto" testId="fix-sep-leading-star" width=320
@@ -180,6 +181,19 @@ component App
                   text "Item"
                 row testId="tail-sep-leading-chevron-always"
                   text "Tail"
+          column testId="frame-sep-leading-chevron-artwork" width=320
+            list appearance="auto" testId="fix-sep-leading-chevron-artwork" width=320
+              section
+                row gap=8 align-items="center" testId="row-sep-leading-chevron-artwork"
+                  image \`\${"symbol:forward-chevron"}\` testId="img-sep-leading-chevron-artwork"
+                  text "Item"
+                row testId="tail-sep-leading-chevron-artwork"
+                  text "Tail"
+          column testId="frame-noncell-list" width=320
+            list appearance="none" testId="fix-noncell-list" width=320
+              row gap=8 align-items="center" testId="row-noncell-list"
+                text "Item"
+                image "symbol:forward-chevron" testId="img-noncell-list"
 ${fixtureGrid(ROWS.filter((r) => r.context === 'list'), 4, 280, 6)}
 ${fixtureGrid(ROWS.filter((r) => r.context === 'grouped'), 4, 320, 6)}
 ${fixtureGrid(ROWS.filter((r) => r.context === 'outside'), 4, 280, 6)}
@@ -522,13 +536,11 @@ const READ_SNAPSHOT = `(spec) => {
   return { tertiary, rows, probes, extra };
 }`;
 
-// Reference page: remove hidden semantic disclosures outside native buttons so
-// hidden disclosures must leave zero box or separator trace anywhere else.
+// Reference page: remove hidden semantic disclosures everywhere (native buttons included),
+// verifying hidden disclosures leave zero box, button-gap, or separator trace.
 const OMIT_HIDDEN_DISCLOSURES = `() => {
-  const sel = '#exact-root :is(a[href], button, [data-exact-on~="press"], [data-listrows] > *, [data-groupedrowseparator]) img[data-rowdisclosure="semantic"]:not(:is(button, [data-exact-on~="press"]) > :only-child)';
-  for (const img of [...document.querySelectorAll(sel)]) {
-    if (!img.parentElement?.hasAttribute('data-button-style')) img.remove();
-  }
+  const sel = '#exact-root :is(a[href], button, [data-exact-on~="press"], [data-listrows] > *, [data-exact-list] > *, [data-groupedrowseparator]) img[data-rowdisclosure="semantic"]:not([data-groupedrowseparator], :is(button, [data-exact-on~="press"]) > :only-child)';
+  for (const img of [...document.querySelectorAll(sel)]) img.remove();
 }`;
 
 function boxesClose(a, b, eps = 0.5) {
@@ -656,10 +668,11 @@ const SEP_PROBES = [
   { id: 'reporter', context: 'list', frameId: 'frame-reporter', fixId: 'reporter-list', rowId: 'reporter-row', tailId: 'reporter-sized-row' },
   { id: 'sep-leading-star', context: 'grouped', frameId: 'frame-sep-leading-star', fixId: 'fix-sep-leading-star', rowId: 'row-sep-leading-star', tailId: 'tail-sep-leading-star' },
   { id: 'sep-leading-chevron-always', context: 'grouped', frameId: 'frame-sep-leading-chevron-always', fixId: 'fix-sep-leading-chevron-always', rowId: 'row-sep-leading-chevron-always', tailId: 'tail-sep-leading-chevron-always' },
+  { id: 'sep-leading-chevron-artwork', context: 'grouped', frameId: 'frame-sep-leading-chevron-artwork', fixId: 'fix-sep-leading-chevron-artwork', rowId: 'row-sep-leading-chevron-artwork', tailId: 'tail-sep-leading-chevron-artwork' },
 ];
 
 const EXTRA_IDS = [
-  'reporter-literal-img', 'reporter-img', 'reporter-sized-img', 'reporter-grouped-img',
+  'reporter-literal-img', 'reporter-img', 'reporter-sized-img', 'reporter-grouped-img', 'img-noncell-list',
 ];
 
 for (const engine of ['chromium', 'firefox', 'webkit']) {
@@ -835,14 +848,20 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
           expect([phase, sepDiffs]).toEqual([phase, []]);
         }
 
-        // (c) Verify leading-symbol separator probe sensitivity.
+        // (c) Verify leading-symbol separator probe sensitivity, RowDisclosure vs unmarked chevron
+        // artwork lead, and non-cell list row disclosure hiding.
         const starProbe = preSnap.probes['sep-leading-star'];
         const chevProbe = preSnap.probes['sep-leading-chevron-always'];
+        const artProbe = preSnap.probes['sep-leading-chevron-artwork'];
         const starSep = measureSeparator(prePng, starProbe.absRowBox, starProbe.frameBox, starProbe.sepScan, starProbe.sepColor, starProbe.rowGround);
         const chevSep = measureSeparator(prePng, chevProbe.absRowBox, chevProbe.frameBox, chevProbe.sepScan, chevProbe.sepColor, chevProbe.rowGround);
+        const artSep = measureSeparator(prePng, artProbe.absRowBox, artProbe.frameBox, artProbe.sepScan, artProbe.sepColor, artProbe.rowGround);
         const tailSep = measureSeparator(prePng, starProbe.absTailBox, starProbe.frameBox, starProbe.sepScan, starProbe.sepColor, starProbe.rowGround);
-        expect([starSep.height, chevSep.height, tailSep.height, chevProbe.sepLeadPx]).toEqual([1, 1, 0, 0]);
+        expect([starSep.height, chevSep.height, artSep.height, tailSep.height, chevProbe.sepLeadPx]).toEqual([1, 1, 1, 0, 0]);
         expect(starSep.start).toBeGreaterThan(chevSep.start + 15);
+        expect(artSep.start).toBeGreaterThan(chevSep.start + 15);
+        expect([preSnap.extra['img-noncell-list'].disclosure, preSnap.extra['img-noncell-list'].display, preSnap.extra['img-noncell-list'].box.w]).toEqual(['semantic', 'none', 0]);
+        expect([liveSnap.extra['img-noncell-list'].disclosure, liveSnap.extra['img-noncell-list'].display, liveSnap.extra['img-noncell-list'].box.w]).toEqual(['semantic', 'none', 0]);
 
         // (d) Non-regression checks against `origin/main` covering every R4/R5/R6 finding:
         //     pre-activation @media (700 px & 0 px), bound `inherit`, inactive `if false` in

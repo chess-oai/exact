@@ -75,27 +75,36 @@ pub(crate) fn deliver_touch<D: DataSource>(
     ((x, y), r.and(hovered))
 }
 
-/// The mouse, or the pen above the screen, that the reader's view hears
-/// hover apart from its contacts (Android's hover events), and the pointer
-/// icon the view shows for it.
+/// Which Android view owns the resting hover pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoverTarget {
+    Page,
+    Surface(u32),
+    Bar(i32),
+}
+
+/// The mouse, or the pen above the screen, that the reader's views hear
+/// hover apart from their contacts (Android's hover events), and the pointer
+/// icon they show for it.
 #[derive(Default)]
 pub(super) struct Hovering {
-    /// What rests over the view and where in the window, pixels; `None`
-    /// once it left the view, while a press of its own is down, and once a
-    /// pen touched the screen. The view is where the page is placed, so the
-    /// page's point under it changes when the page moves in the window or
-    /// the display's density changes.
-    resting: Option<(PointerKind, (f32, f32))>,
-    /// The `PointerIcon` type the view was last given; `None`: its own.
+    /// What rests over the page or a pane and where in its pixels; `None`
+    /// once it left, while a press of its own is down, and once a pen
+    /// touched the screen. Keeping the target prevents an out-of-order
+    /// cross-window hover exit from clearing a newer window's hover.
+    resting: Option<(HoverTarget, PointerKind, (f32, f32))>,
+    /// Display scale of the last hover/follow turn, for resolving pane points.
+    scale: f32,
+    /// The `PointerIcon` type the views were last given; `None`: their own.
     given: Option<i32>,
-    /// A hover, a contact or a paint came since the view was last asked:
+    /// A hover, a contact or a paint came since the views were last asked:
     /// the pointer, or what is under it, may have moved.
     stale: bool,
 }
 
 impl Hovering {
-    /// The mouse, or a pen above the screen (`pen`), hovers at the window's
-    /// pixels, or left the view (`None`): the presenter hovers the page's
+    /// The mouse, or a pen above the screen (`pen`), hovers the page at the
+    /// window's pixels, or left it (`None`): the presenter hovers the page's
     /// point there ([`Presenter::pointer_hover`]).
     pub(super) fn hover<D: DataSource>(
         &mut self,
@@ -106,8 +115,54 @@ impl Hovering {
         now: f64,
         at_ns: i64,
     ) -> Result<(), String> {
+        self.hover_in(HoverTarget::Page, p, scale, pen, at, now, at_ns)
+    }
+
+    /// A mouse or pen hovering the window of surface `serial`, in pixels from
+    /// its top left, or leaving it (`None`).
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn surface_hover<D: DataSource>(
+        &mut self,
+        p: &mut Presenter<D>,
+        scale: f32,
+        serial: u32,
+        pen: bool,
+        at: Option<(f32, f32)>,
+        now: f64,
+        at_ns: i64,
+    ) -> Result<(), String> {
+        self.hover_in(HoverTarget::Surface(serial), p, scale, pen, at, now, at_ns)
+    }
+
+    /// A mouse or pen hovering bar `which`, in pixels from its top left, or
+    /// leaving it (`None`).
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn bar_hover<D: DataSource>(
+        &mut self,
+        p: &mut Presenter<D>,
+        scale: f32,
+        which: i32,
+        pen: bool,
+        at: Option<(f32, f32)>,
+        now: f64,
+        at_ns: i64,
+    ) -> Result<(), String> {
+        self.hover_in(HoverTarget::Bar(which), p, scale, pen, at, now, at_ns)
+    }
+
+    fn hover_in<D: DataSource>(
+        &mut self,
+        target: HoverTarget,
+        p: &mut Presenter<D>,
+        scale: f32,
+        pen: bool,
+        at: Option<(f32, f32)>,
+        now: f64,
+        at_ns: i64,
+    ) -> Result<(), String> {
         debug_assert!(scale.is_finite() && scale > 0.0);
         debug_assert!(at.is_none_or(|(x, y)| x.is_finite() && y.is_finite()));
+        self.scale = scale;
         let kind = if pen {
             PointerKind::Pen
         } else {
@@ -120,9 +175,99 @@ impl Hovering {
         }
         #[cfg(not(any(target_os = "android", test)))]
         let _ = at_ns;
-        self.resting = at.map(|at| (kind, at));
+        if at.is_none() {
+            // A cross-window exit arriving after the new window's enter must not clear the new target.
+            if self.resting.is_some_and(|(cur, _, _)| cur != target) {
+                return Ok(());
+            }
+            self.resting = None;
+            self.stale = true;
+            return match target {
+                HoverTarget::Page => p.pointer_hover(kind, None, now),
+                #[cfg(any(target_os = "android", test))]
+                HoverTarget::Surface(serial) => p.surface_hover(serial, kind, None, now),
+                #[cfg(any(target_os = "android", test))]
+                HoverTarget::Bar(which) => p.bar_hover(which, kind, None, now),
+                #[cfg(not(any(target_os = "android", test)))]
+                HoverTarget::Surface(_) | HoverTarget::Bar(_) => Ok(()),
+            };
+        }
+        let point = at.unwrap();
+        #[cfg(any(target_os = "android", test))]
+        if let HoverTarget::Surface(serial) = target {
+            if p.surface().map(|s| s.serial) != Some(serial) {
+                return Ok(());
+            }
+        }
+        if let Some((prev, _, _)) = self.resting.filter(|(prev, _, _)| *prev != target) {
+            match prev {
+                HoverTarget::Page => {
+                    let _ = p.hover_at(None, now);
+                }
+                #[cfg(any(target_os = "android", test))]
+                HoverTarget::Surface(serial) => p.clear_surface_hover(serial),
+                #[cfg(any(target_os = "android", test))]
+                HoverTarget::Bar(which) => p.clear_bar_hover(which),
+                #[cfg(not(any(target_os = "android", test)))]
+                HoverTarget::Surface(_) | HoverTarget::Bar(_) => {}
+            }
+        }
+        self.resting = Some((target, kind, point));
         self.stale = true;
-        p.pointer_hover(kind, at.map(|at| page_point(p, scale, at)), now)
+        match target {
+            HoverTarget::Page => p.pointer_hover(kind, Some(page_point(p, scale, point)), now),
+            #[cfg(any(target_os = "android", test))]
+            HoverTarget::Surface(serial) => {
+                p.surface_hover(serial, kind, Some((point.0 / scale, point.1 / scale)), now)
+            }
+            #[cfg(any(target_os = "android", test))]
+            HoverTarget::Bar(which) => {
+                p.bar_hover(which, kind, Some((point.0 / scale, point.1 / scale)), now)
+            }
+            #[cfg(not(any(target_os = "android", test)))]
+            HoverTarget::Surface(_) | HoverTarget::Bar(_) => Ok(()),
+        }
+    }
+
+    /// A surface event ran (`CanvasHost::surface`): clear resting hover on a
+    /// non-mouse press, dismissal or close, and mark the pointer icon stale.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn surface_changed<D: DataSource>(
+        &mut self,
+        p: &mut Presenter<D>,
+        serial: u32,
+        what: i32,
+        tool: i32,
+    ) {
+        self.stale = true;
+        let Some((HoverTarget::Surface(cur), _, _)) = self.resting else {
+            return;
+        };
+        if cur != serial {
+            return;
+        }
+        let clear = (what == 0 && pointer_kind(tool) != PointerKind::Mouse)
+            || what == crate::presenter::top::event::DISMISSED
+            || what == crate::presenter::top::event::REFUSED
+            || p.surface().map(|s| s.serial) != Some(serial);
+        if clear {
+            self.resting = None;
+        }
+    }
+
+    /// A bar touch ran (`CanvasHost::bar`): clear resting hover on a non-mouse
+    /// press and mark the pointer icon stale.
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn bar_changed(&mut self, which: i32, what: i32, tool: i32) {
+        self.stale = true;
+        if what == 0
+            && pointer_kind(tool) != PointerKind::Mouse
+            && self
+                .resting
+                .is_some_and(|(target, _, _)| target == HoverTarget::Bar(which))
+        {
+            self.resting = None;
+        }
     }
 
     /// A contact by `kind`, `action` as [`deliver_touch`]'s, which the
@@ -144,7 +289,10 @@ impl Hovering {
         kind: PointerKind,
         now: f64,
     ) -> Result<(), String> {
-        if self.resting.is_some_and(|(resting, _)| resting == kind) {
+        if self
+            .resting
+            .is_some_and(|(target, resting, _)| target == HoverTarget::Page && resting == kind)
+        {
             self.resting = None;
         }
         self.stale = true;
@@ -178,7 +326,9 @@ impl Hovering {
             self.follow(p, scale);
             return waiting || self.resting.is_some();
         };
-        let Some((resting, _)) = self.resting.filter(|_| kind != PointerKind::Mouse) else {
+        let Some((HoverTarget::Page, resting, _)) =
+            self.resting.filter(|_| kind != PointerKind::Mouse)
+        else {
             return waiting;
         };
         self.stale = true;
@@ -189,24 +339,65 @@ impl Hovering {
     }
 
     /// After a paint, or once a touch let go: the presenter hovers what
-    /// rests over the view at the page's point under it now
-    /// ([`Presenter::pointer_rest`]), else follows its own pointer, an
-    /// agent's ([`Presenter::follow_pointer`]).
+    /// rests over the view or pane under it now ([`Presenter::pointer_rest`]),
+    /// else follows its own pointer, an agent's ([`Presenter::follow_pointer`]).
     pub(super) fn follow<D: DataSource>(&mut self, p: &mut Presenter<D>, scale: f32) {
+        self.scale = scale;
         match self.resting {
-            Some((kind, at)) => p.pointer_rest(kind, page_point(p, scale, at)),
+            Some((HoverTarget::Page, kind, at)) => p.pointer_rest(kind, page_point(p, scale, at)),
+            #[cfg(any(target_os = "android", test))]
+            Some((HoverTarget::Surface(serial), kind, (x, y))) => {
+                let now = p.host().now();
+                if p.surface().map(|s| s.serial) == Some(serial) {
+                    if let Err(e) = p.surface_hover(serial, kind, Some((x / scale, y / scale)), now)
+                    {
+                        p.host_mut().log(e);
+                    }
+                } else {
+                    self.resting = None;
+                    if let Some(e) = p.hover_at(None, now) {
+                        p.host_mut().log(e);
+                    }
+                }
+            }
+            #[cfg(any(target_os = "android", test))]
+            Some((HoverTarget::Bar(which), kind, (x, y))) => {
+                let now = p.host().now();
+                if let Err(e) = p.bar_hover(which, kind, Some((x / scale, y / scale)), now) {
+                    p.host_mut().log(e);
+                }
+            }
+            #[cfg(not(any(target_os = "android", test)))]
+            Some((HoverTarget::Surface(_) | HoverTarget::Bar(_), _, _)) => {}
             None => p.follow_pointer(),
         }
         self.stale = true;
     }
 
-    /// The icon for the view to show, once it differs from what the view
-    /// was last given: `Some(None)` for the view's own.
+    /// The icon for the views to show, once it differs from what they were
+    /// last given: `Some(None)` for the platform's own.
     pub(super) fn icon<D: DataSource>(&mut self, p: &mut Presenter<D>) -> Option<Option<i32>> {
+        if let Some((HoverTarget::Surface(serial), _, _)) = self.resting {
+            if p.surface().map(|s| s.serial) != Some(serial) {
+                self.resting = None;
+                self.stale = true;
+            }
+        }
         if !std::mem::take(&mut self.stale) {
             return None;
         }
-        let icon = p.hover_point().and_then(|(x, y)| icon_at(p, x, y));
+        let scale = if self.scale > 0.0 { self.scale } else { 1.0 };
+        let icon = match self.resting {
+            #[cfg(any(target_os = "android", test))]
+            Some((HoverTarget::Surface(serial), _, (x, y))) => {
+                pointer_icon(p.surface_cursor(serial, (x / scale, y / scale)))
+            }
+            #[cfg(any(target_os = "android", test))]
+            Some((HoverTarget::Bar(which), _, (x, y))) => {
+                pointer_icon(p.bar_cursor(which, (x / scale, y / scale)))
+            }
+            _ => p.hover_point().and_then(|(x, y)| icon_at(p, x, y)),
+        };
         if icon == self.given {
             return None;
         }
@@ -470,6 +661,44 @@ impl<D: DataSource + Default> CanvasHost<D> {
         if let Err(e) = self
             .hovering
             .hover(&mut self.p, self.scale, pen, at, now, at_ns)
+        {
+            self.p.host_mut().log(e);
+        }
+    }
+
+    /// A mouse or pen hovering the window of surface `serial`, in pixels from
+    /// its top left, or leaving it (`left`) ([`Hovering::surface_hover`]).
+    pub fn surface_hover(
+        &mut self,
+        serial: u32,
+        x: f32,
+        y: f32,
+        pen: bool,
+        left: bool,
+        at_ns: i64,
+    ) {
+        let _s = Section::begin(c"exact surface hover");
+        self.end_scroll();
+        let at = (!left).then_some((x, y));
+        let now = self.now();
+        if let Err(e) =
+            self.hovering
+                .surface_hover(&mut self.p, self.scale, serial, pen, at, now, at_ns)
+        {
+            self.p.host_mut().log(e);
+        }
+    }
+
+    /// A mouse or pen hovering bar `which`, in pixels from its top left, or
+    /// leaving it (`left`) ([`Hovering::bar_hover`]).
+    pub fn bar_hover(&mut self, which: i32, x: f32, y: f32, pen: bool, left: bool, at_ns: i64) {
+        let _s = Section::begin(c"exact bar hover");
+        self.end_scroll();
+        let at = (!left).then_some((x, y));
+        let now = self.now();
+        if let Err(e) = self
+            .hovering
+            .bar_hover(&mut self.p, self.scale, which, pen, at, now, at_ns)
         {
             self.p.host_mut().log(e);
         }

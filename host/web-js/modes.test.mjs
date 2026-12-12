@@ -97,10 +97,12 @@ test('a live batch sets each tuple rule on its base, and a stale one asks for th
   // A notice of the design it runs applies nothing; another structure's is refused.
   expect(design({ kind: 'forma-batch', structure: 's0', base: 'd0', design: 'd0', tokens: [] }).live).toBe('applied');
   expect(design({ kind: 'forma-snapshot', structure: 's1', base: null, design: 'd9', tokens: [{ name: 'ink', prop: '--x-ink', css: ['#000', '#000'] }] }).live).toBe('structure');
-  const batch = { kind: 'forma-batch', structure: 's0', base: 'd0', design: 'd1', tokens: [{ name: 'ink', value: '#ff0000ff', slices: [], prop: '--x-ink', css: ['#ff0000ff', '#00ff00ff'] }] };
+  const batch = { kind: 'forma-batch', structure: 's0', base: 'd0', design: 'd1', tokens: [{ name: 'ink', value: '#ff0000ff', slices: [], prop: '--x-ink', css: ['#ff0000ff', '#00ff00ff'], mixProp: '--xm-ink', mixCss: ['color(srgb-linear 2.744 2.744 2.744)', '#00ff00ff'] }] };
   expect(design(batch).live).toBe('applied');
   expect(black.style.map.get('--x-ink')).toBe('#ff0000ff');
   expect(dim.style.map.get('--x-ink')).toBe('#00ff00ff');
+  expect(black.style.map.get('--xm-ink')).toBe('color(srgb-linear 2.744 2.744 2.744)');
+  expect(dim.style.map.get('--xm-ink')).toBe('#00ff00ff');
   // Its accent companion follows, where the token is a colour of its own.
   expect(accent.style.map.get('--exact-accent')).toBe('#00ff00ff');
   // Its base is past now; a snapshot applies whatever this page ran.

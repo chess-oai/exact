@@ -287,9 +287,6 @@ pub struct Engine {
     carried: f64,
     // Keys whose running curve may be pending, for the frame that starts them.
     pending: BTreeSet<(u64, Property)>,
-    // Nodes no presented frame shows yet though they are committed (a batch
-    // the host prepares off screen): what is pending on them waits on.
-    unshown: BTreeSet<u64>,
     // Missing means `all 0s`; an empty list is explicit `none`.
     transitions: BTreeMap<u64, Transitions>,
     slots: slots::Slots,
@@ -347,6 +344,14 @@ pub struct Engine {
     // `Property::ClipPath` slot, and `@keyframes` read the clip as their
     // missing ends (D4).
     clips: BTreeMap<u64, path::Track<crate::clip::ClipValue>>,
+    // Each node's 2D CSS `transform` other than a settled `none`, and its
+    // transition's ends (LLP 1055.000 D5); the progress is the node's
+    // `Property::Transform` slot, and `@keyframes` read the list as their
+    // missing ends.
+    transforms: BTreeMap<u64, path::Track<crate::transform::TransformValue>>,
+    // Known laid-out box sizes (width, height) in points, used to resolve
+    // percentage `translate` springs into points before the rest test.
+    box_sizes: BTreeMap<u64, (f64, f64)>,
     // While true, running transitions present their targets without moving the
     // clock or retiring curves, for a picture or check at rest (LLP 1116.003 D8).
     picture_hold: bool,
@@ -508,6 +513,7 @@ impl Engine {
             && !self.paths.contains_key(&node)
             && !self.filters.contains_key(&node)
             && !self.clips.contains_key(&node)
+            && !self.transforms.contains_key(&node)
             && !self.timelines.names(node)
             && !self.clocks.names(node)
             && none(&self.running)
@@ -516,9 +522,31 @@ impl Engine {
             && none(&self.replaced)
     }
 
+    /// Record a node's laid-out box size in points so percentage `translate`
+    /// springs test rest in points rather than percent.
+    pub fn set_box_size(&mut self, node: u64, size: Option<(f64, f64)>) {
+        match size {
+            Some((w, h)) if w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0 => {
+                self.box_sizes.insert(node, (w, h));
+            }
+            _ => {
+                self.box_sizes.remove(&node);
+            }
+        }
+    }
+
+    pub(super) fn box_size(&self, node: u64) -> Option<(f64, f64)> {
+        self.box_sizes.get(&node).copied().or_else(|| {
+            self.slots
+                .get(&(node, Property::Layout))
+                .map(|slot| (slot.target.z, slot.target.w))
+        })
+    }
+
     /// Forget a node entirely.
     pub fn remove(&mut self, node: u64) {
         self.transitions.remove(&node);
+        self.box_sizes.remove(&node);
         self.layout.remove(&node);
         self.node_dark.remove(&node);
         self.animations.remove(&node);
@@ -529,6 +557,7 @@ impl Engine {
         self.paths.remove(&node);
         self.filters.remove(&node);
         self.clips.remove(&node);
+        self.transforms.remove(&node);
         // A forgotten node's lists present no row ([`Engine::frame`])
         for p in Property::LIST {
             self.dirty.remove(&(node, p));
@@ -570,6 +599,9 @@ impl Engine {
         }
         if property == Property::ClipPath {
             self.clips.remove(&node);
+        }
+        if property == Property::Transform {
+            self.transforms.remove(&node);
         }
         self.dirty.remove(&(node, property));
         self.running.remove(&(node, property));
@@ -651,6 +683,9 @@ impl Engine {
             self.played.remove(&key);
             return Ok(());
         }
+        let box_size = (change.property == Property::Translate)
+            .then(|| self.box_size(change.node))
+            .flatten();
         let Some(slot) = self.slots.get_mut(&key) else {
             self.keep(key, Slot::settled(change.value));
             self.dirty.insert(key);
@@ -673,7 +708,9 @@ impl Engine {
                 slot.set_owner(None);
                 let before = slot.presented();
                 slot.set_target(after);
-                match declaration.filter(|_| !under_animation) {
+                let interpolable = change.property != Property::Visibility
+                    || crate::property::visibility_interpolable(before, after);
+                match declaration.filter(|_| !under_animation && interpolable) {
                     Some(declaration) => {
                         let velocity = change.velocity.unwrap_or(Value::ZERO);
                         let mut running = Running::start(
@@ -684,6 +721,7 @@ impl Engine {
                             now,
                             before,
                             1.0,
+                            box_size,
                         );
                         running.pending = pend;
                         let presented = running.sample(now).value;
@@ -736,10 +774,13 @@ impl Engine {
                         current.velocity
                     }
                 });
+                let interpolable = change.property != Property::Visibility
+                    || crate::property::visibility_interpolable(current.value, after);
                 let Some(declaration) = declaration.filter(|t| {
-                    current.value != after
-                        || inherited != Value::ZERO
-                            && matches!(t.timing, crate::TimingFunction::Spring(_))
+                    interpolable
+                        && (current.value != after
+                            || inherited != Value::ZERO
+                                && matches!(t.timing, crate::TimingFunction::Spring(_)))
                 }) else {
                     slot.set_presented(after);
                     self.running.remove(&key);
@@ -761,6 +802,7 @@ impl Engine {
                     now,
                     adjusted,
                     factor,
+                    box_size,
                 );
                 next.pending = pend;
                 let presented = next.sample(now).value;
@@ -969,6 +1011,24 @@ impl Engine {
             .map(|v| presentation(property, v))
     }
 
+    /// A node's presented `visibility` while a transition or sampled animation
+    /// owns it, as its wire value (`0` = visible, `1` = hidden, `2` = collapse);
+    /// `None` when the committed row shows.
+    pub fn presented_visibility(&self, node: u64) -> Option<f64> {
+        let slot = self.slots.get(&(node, Property::Visibility));
+        let transitioning = slot.is_some_and(|s| s.running().is_some());
+        if transitioning {
+            return (!self.picture_hold).then(|| slot.expect("transitioning slot").presented().x);
+        }
+        if self.lowered_for(node, Property::Visibility) {
+            return None;
+        }
+        let base = slot
+            .map(|s| s.presented())
+            .or_else(|| Property::Visibility.identity())?;
+        self.animated(node, Property::Visibility, base).map(|v| v.x)
+    }
+
     /// The current target of one property.
     pub fn target(&self, node: u64, property: Property) -> Option<Value> {
         self.slots.get(&(node, property)).map(|s| s.target)
@@ -985,8 +1045,13 @@ impl Engine {
     /// or a colour change reads the same at 60 Hz, so a slow breathing
     /// opacity need not hold a 120 Hz display at 120 Hz.
     pub fn spatial(&self) -> bool {
-        let spatial =
-            |p: Property| !p.is_color() && !matches!(p, Property::Opacity | Property::BoxShadow);
+        let spatial = |p: Property| {
+            !p.is_color()
+                && !matches!(
+                    p,
+                    Property::Opacity | Property::BoxShadow | Property::Visibility
+                )
+        };
         self.running.iter().any(|&(_, p)| spatial(p))
             || self
                 .animating

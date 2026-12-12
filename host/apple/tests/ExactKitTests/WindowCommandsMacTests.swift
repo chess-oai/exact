@@ -3,12 +3,25 @@ import AppKit
 import XCTest
 @testable import ExactKit
 
-/// LLP 1069.010: a quit the app holds fades its window and takes it out of
-/// full screen first, `setWindowOpacity(opacity)` and `exitFullscreen()`.
+/// LLP 1069.010: a viewer's F key takes its window into full screen,
+/// `requestFullscreen()`; a quit the app holds fades its window and takes it
+/// out of full screen first, `setWindowOpacity(opacity)` and `exitFullscreen()`.
 @MainActor
 final class WindowCommandsMacTests: XCTestCase {
     private var window: NSWindow?
     override func tearDown() { window?.close(); window = nil }
+
+    /// A window whose full screen is the test's: the mask flips as the toggle
+    /// begins, as AppKit's does (NSWindow.h), and no Space is made.
+    private final class FullScreenWindow: NSWindow {
+        var fullscreen = false
+        var toggles = 0
+        override var styleMask: NSWindow.StyleMask {
+            get { fullscreen ? super.styleMask.union(.fullScreen) : super.styleMask }
+            set { super.styleMask = newValue.subtracting(.fullScreen) }
+        }
+        override func toggleFullScreen(_ sender: Any?) { toggles += 1; fullscreen.toggle() }
+    }
 
     private func shown() -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 320, height: 240), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
@@ -147,6 +160,123 @@ final class WindowCommandsMacTests: XCTestCase {
         XCTAssertTrue(ExactWindowCommands.perform("exitFullscreen", [], on: window) { XCTFail($0) })
         wait(for: [left], timeout: 10)
         XCTAssertFalse(window.styleMask.contains(.fullScreen))
+    }
+
+    /// Bare `requestFullscreen()` has AppKit begin taking the window into its
+    /// full-screen space (a locked session's window server then fails it). A
+    /// window AppKit keeps out of full screen, a hidden one, a minimized one
+    /// and any in an accessory app are refused, each named, and left as they were.
+    func testRequestingFullScreenBeginsAppKitsTransitionOrSaysWhyNot() throws {
+        final class Ends: NSObject, NSWindowDelegate {
+            var ended = false
+            func windowDidEnterFullScreen(_ notification: Notification) { ended = true }
+            func windowDidFailToEnterFullScreen(_ window: NSWindow) { ended = true }
+        }
+        // An XCTest process is no `.regular` app, and AppKit gives only those full screen.
+        let app = NSApplication.shared, policy = app.activationPolicy()
+        app.setActivationPolicy(.regular)
+        defer { app.setActivationPolicy(policy) }
+        let window = shown(), ends = Ends()
+        window.delegate = ends
+        XCTAssertTrue(ExactWindowCommands.perform("requestFullscreen", [], on: window) { XCTFail($0) })
+        XCTAssertTrue(window.styleMask.contains(.fullScreen), "AppKit began the transition")
+        waitFor("the transition ends") { ends.ended }
+        if window.styleMask.contains(.fullScreen) {
+            let left = expectation(forNotification: NSWindow.didExitFullScreenNotification, object: window)
+            window.toggleFullScreen(nil)
+            wait(for: [left], timeout: 10)
+        }
+
+        func made(_ style: NSWindow.StyleMask, panel: Bool = false, _ behavior: NSWindow.CollectionBehavior = []) -> NSWindow {
+            let rect = NSRect(x: 200, y: 200, width: 320, height: 240)
+            let made = panel ? NSPanel(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+                : NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+            made.isReleasedWhenClosed = false
+            made.collectionBehavior = behavior
+            return made
+        }
+        let minimized = made([.titled, .miniaturizable, .resizable])
+        minimized.orderFrontRegardless()
+        minimized.miniaturize(nil)
+        waitFor("the window is in the Dock") { minimized.isMiniaturized }
+        let kept = "AppKit keeps this window out of full screen (its collectionBehavior or style mask)"
+        let cases: [(NSWindow, String)] = [
+            (made([.titled, .resizable], panel: true), kept),
+            (made([.titled, .closable]), kept),
+            (made([.titled, .resizable], [.fullScreenNone]), kept),
+            (made([.titled, .resizable], [.fullScreenAuxiliary]), kept),
+            (made([.titled, .resizable]), "the window is hidden"),
+            (minimized, "the window is minimized"),
+        ]
+        func refused(_ window: NSWindow, _ reason: String) {
+            let frame = window.frame
+            var said: [String] = []
+            XCTAssertTrue(ExactWindowCommands.perform("requestFullscreen", [], on: window) { said.append($0) })
+            XCTAssertEqual(said, ["requestFullscreen refused: \(reason)"])
+            XCTAssertFalse(window.styleMask.contains(.fullScreen), reason)
+            XCTAssertEqual(window.frame, frame, reason)
+        }
+        for (index, (window, reason)) in cases.enumerated() {
+            defer { window.close() }
+            if index < 4 { window.orderFrontRegardless() }
+            refused(window, reason)
+        }
+        app.setActivationPolicy(.accessory)
+        refused(window, "the app is an accessory (a drive's or a menu-bar app), whose windows AppKit keeps out of full screen")
+    }
+
+    /// A window in full screen, or on its way there or out, stays as it is at
+    /// the command that would take it there, as the web's call resolves then.
+    /// AppKit ignores a toggle while it animates, so a command against the
+    /// transition the window's owner holds is refused, named.
+    func testFullScreenCommandsLeaveAWindowOnItsWayAndRefuseToReverseItsTransition() throws {
+        let window = FullScreenWindow(contentRect: NSRect(x: 200, y: 200, width: 320, height: 240), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let session = ExactApp.shared.makeSession(label: "full-screen-commands")
+        let view = ExactView(session: session)
+        window.contentView = view
+        defer { window.close(); session.destroy() }
+        XCTAssertNil(session.boot(size: CGSize(width: 320, height: 240)).error)
+        window.orderFrontRegardless()
+        var said: [String] = []
+        func perform(_ name: String) { XCTAssertTrue(ExactWindowCommands.perform(name, [], on: window) { said.append($0) }) }
+
+        // AppKit can fire `windowWillEnterFullScreen` while `.fullScreen` is still clear.
+        view.holdFullScreenTransition(true, entering: true)
+        XCTAssertFalse(window.styleMask.contains(.fullScreen))
+        perform("requestFullscreen")
+        perform("exitFullscreen")
+        XCTAssertEqual(window.toggles, 0, "entering before mask flip: repeated entry is a no-op and exit is refused")
+        view.holdFullScreenTransition(false)
+
+        perform("requestFullscreen")
+        XCTAssertEqual(window.toggles, 1)
+        view.holdFullScreenTransition(true, entering: true) // `windowWillEnterFullScreen`
+        perform("requestFullscreen")
+        perform("exitFullscreen")
+        view.holdFullScreenTransition(false)
+        perform("requestFullscreen")
+        XCTAssertEqual(window.toggles, 1, "entering or in full screen, it stays")
+        // AppKit can fire `windowWillExitFullScreen` while `.fullScreen` is still set.
+        view.holdFullScreenTransition(true, entering: false)
+        XCTAssertTrue(window.styleMask.contains(.fullScreen))
+        perform("exitFullscreen")
+        perform("requestFullscreen")
+        XCTAssertEqual(window.toggles, 1, "leaving before mask clear: repeated exit is a no-op and entry is refused")
+        view.holdFullScreenTransition(false)
+
+        perform("exitFullscreen")
+        XCTAssertEqual(window.toggles, 2)
+        view.holdFullScreenTransition(true, entering: false) // `windowWillExitFullScreen`
+        perform("exitFullscreen")
+        perform("requestFullscreen")
+        view.holdFullScreenTransition(false)
+        perform("exitFullscreen")
+        XCTAssertEqual(window.toggles, 2, "leaving or out of full screen, it stays")
+        XCTAssertEqual(said, ["exitFullscreen refused: the window is entering full screen",
+                              "exitFullscreen refused: the window is entering full screen",
+                              "requestFullscreen refused: the window is leaving full screen",
+                              "requestFullscreen refused: the window is leaving full screen"])
     }
 }
 #endif

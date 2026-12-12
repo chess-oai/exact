@@ -13,6 +13,9 @@ final class WatchStore {
     private static let floorLimit = 32
     // Nil means every installation is blocked until the durable floor becomes "all".
     private var unrecorded: Set<String>? = []
+    /// Process-local salted digest of the last accepted send per recipient installation.
+    private var acceptedDigests: [String: String] = [:]
+    private var acceptedOrder: [String] = []
     init(bundle: Bundle, watch: Bool) throws {
         guard let config = bundle.object(forInfoDictionaryKey: "ExactWatchSync") as? [String: Any],
               let app = config["app"] as? String, let grants = config["grants"] as? String,
@@ -72,21 +75,31 @@ final class WatchStore {
             }
             clear = decrypted
             let needsRetirement = !candidate.markerRetired || candidate.account1 != nil || candidate.hasLegacy || candidate.hasStaged
+            var stagedDurable = candidate.explicitlyRetired
             if needsRetirement && !candidate.explicitlyRetired {
                 // An authenticated envelope can establish retirement even if the marker write
                 // and Keychain deletion both fail, or its X-Wing key is subsequently lost.
+                // If staging fails, still attempt marker write and Keychain deletion so
+                // format 1 cannot be accepted from the same sender before the retry.
                 do {
                     try stage(data)
+                    stagedDurable = true
                 } catch {
-                    return (.failed, retired)
+                    stagedDurable = false
                 }
             }
             if needsRetirement {
                 let outcome = retire(candidate)
                 switch outcome {
-                case .complete, .markerFailed:
-                    // Keychain deletion succeeded (durably retiring format 1).
+                case .complete:
+                    // Both the retirement marker and Keychain deletion succeeded.
                     retired = true
+                case .markerFailed:
+                    // Keychain deletion succeeded. Require a durable retirement record (marker
+                    // or staged envelope) before importing format 2 so rollback stays distinct
+                    // from Curve25519 key loss.
+                    retired = true
+                    if !stagedDurable { return (.failed, true) }
                 case .deletionFailed, .failed:
                     // Keychain deletion gates format-2 import; marker or staged envelope blocks format 1.
                     return (.failed, true)
@@ -122,9 +135,22 @@ final class WatchStore {
         assert(unrecorded.map { $0.count <= Self.floorLimit && $0.contains(recipient) } ?? true)
     }
 
+    private func recordAccepted(_ digest: String, for recipient: String) {
+        if acceptedDigests[recipient] == nil {
+            if acceptedOrder.count >= Self.floorLimit {
+                let oldest = acceptedOrder.removeFirst()
+                acceptedDigests.removeValue(forKey: oldest)
+            }
+            acceptedOrder.append(recipient)
+        }
+        acceptedDigests[recipient] = digest
+    }
+
     /// Send one snapshot through `hand`, WatchConnectivity's `updateApplicationContext`.
     /// The revision is spent only once the dictionary `hand` receives is known to fit,
-    /// and is given back when `hand` throws: no watch has seen it.
+    /// and is given back when `hand` throws: no watch has seen it. When the selected
+    /// values, format, and recipient key match the last accepted send for this recipient,
+    /// no revision is reserved and `hand` is not called.
     func submit(sender: String, peer: WatchPeer, suite: Bool = WatchEnvelope.format2Available,
                 reportFloor: () -> Void = {}, hand: ([String: Any]) throws -> Void) -> WatchSend.Submitted {
         var snapshotReturned = false
@@ -134,8 +160,11 @@ final class WatchStore {
             fields["suite"] = suite
             fields["publicKey"] = peer.key1?.base64EncodedString()
             fields["publicKey2"] = peer.key2?.base64EncodedString()
-            let envelope = try request("snapshot", fields: fields)
+            fields["acceptedDigest"] = acceptedDigests[peer.installation] ?? ""
+            var envelope = try request("snapshot", fields: fields)
             snapshotReturned = true
+            if envelope["unchanged"] as? Bool == true { return .accepted }
+            let digest = envelope.removeValue(forKey: "digest") as? String
             guard let revision = envelope["revision"] as? NSNumber, let sender = envelope["sender"] as? String else { return .failed }
             let data = try JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys, .withoutEscapingSlashes])
             let context = try Self.context(for: data)
@@ -144,6 +173,7 @@ final class WatchStore {
                 _ = try? request("release", fields: ["revision": revision])
                 return .failed
             }
+            if let digest { recordAccepted(digest, for: peer.installation) }
             return .accepted
         } catch WatchEnvelope.Failure.oversized { return .refused(.oversized) }
         catch WatchEnvelope.Failure.noKey(let floored) {

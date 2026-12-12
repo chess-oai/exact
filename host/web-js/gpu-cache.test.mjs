@@ -287,3 +287,24 @@ work();
   expect(lockHeld(lock)).toBe(false);
   expect(statSync(lock).ino).toBe(inode);
 }, 120_000);
+
+test('web-js build detects a gpu crate with a custom [lib] path and no gpu/src/lib.rs', () => {
+  const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+  dir = mkdtempSync(join(tmpdir(), 'exact-custom-gpu-'));
+  writeFileSync(join(dir, 'app.json'), JSON.stringify({ name: 'Custom GPU', app: { id: 'test.custom-gpu', name: 'Custom GPU' }, host: { web: {} } }));
+  writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    canvas surface=clear() width=20 height=20\n');
+  const build = (extra, envExtra = {}) => spawnSync(process.execPath, [resolve(root, 'host/web-js/build.mjs'), 'custom-gpu', ...extra], {
+    cwd: root, env: { ...process.env, EXACT_APP_DIR: dir, ...envExtra }, encoding: 'utf8',
+  });
+  const withoutGpu = build(['--out', join(dir, 'dist'), '--render', 'none']);
+  expect(withoutGpu.status).not.toBe(0);
+  expect(withoutGpu.stdout + withoutGpu.stderr).toContain('the app has no GPU module');
+
+  mkdirSync(join(dir, 'gpu'), { recursive: true });
+  writeFileSync(join(dir, 'gpu/Cargo.toml'), '[package]\nname = "custom-gpu"\nversion = "0.1.0"\nedition = "2021"\nworkspace = "../.exact/gpu"\n\n[lib]\npath = "custom.rs"\n');
+  writeFileSync(join(dir, 'gpu/custom.rs'), '// custom lib path, no gpu/src/lib.rs\n');
+  const prereq = build(['--prerequisites'], { PATH: '/nonexistent', HOME: dir });
+  expect(prereq.status).not.toBe(0);
+  expect(prereq.stdout + prereq.stderr).toContain('wasm-bindgen');
+  expect(prereq.stdout + prereq.stderr).not.toContain('the app has no GPU module');
+}, 60_000);

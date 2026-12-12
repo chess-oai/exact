@@ -292,17 +292,16 @@ impl Quads {
         w: &World,
         initial: bool,
         next_tick: bool,
-        parent_changed: bool,
+        chains: Option<&crate::world::ParentChanges>,
     ) -> Result<(), RenderError> {
         self.hz = w.hz();
-        self.primitives
-            .feed(w, initial, next_tick, parent_changed)?;
-        feed(w, &mut self.particles, initial, next_tick, parent_changed);
-        feed(w, &mut self.looks, initial, next_tick, parent_changed);
+        self.primitives.feed(w, initial, next_tick, chains)?;
+        feed(w, &mut self.particles, initial, next_tick, chains);
+        feed(w, &mut self.looks, initial, next_tick, chains);
         self.particles
             .retain(|item| item.value.validate_for(w, item.entity));
         if ASSETS {
-            feed(w, &mut self.sprites, initial, next_tick, parent_changed);
+            feed(w, &mut self.sprites, initial, next_tick, chains);
             self.sprites.retain(|item| match item.value.validate() {
                 Ok(()) => true,
                 Err(error) => {
@@ -1149,9 +1148,9 @@ pub(crate) fn feed<T: exact_game::Component + Clone>(
     items: &mut Vec<Item<T>>,
     initial: bool,
     next_tick: bool,
-    parent_changed: bool,
+    chains: Option<&crate::world::ParentChanges>,
 ) {
-    feed_poses(w, items, initial, next_tick, parent_changed, true);
+    feed_poses(w, items, initial, next_tick, chains, true);
 }
 
 pub(crate) fn feed_poses<T: exact_game::Component + Clone>(
@@ -1159,7 +1158,7 @@ pub(crate) fn feed_poses<T: exact_game::Component + Clone>(
     items: &mut Vec<Item<T>>,
     initial: bool,
     next_tick: bool,
-    parent_changed: bool,
+    chains: Option<&crate::world::ParentChanges>,
     visible_only: bool,
 ) {
     let poses = crate::world::scene::PoseRows::new(w);
@@ -1169,7 +1168,7 @@ pub(crate) fn feed_poses<T: exact_game::Component + Clone>(
         items,
         initial,
         next_tick,
-        parent_changed,
+        chains,
         visible_only,
         |e| poses.pose(e),
     );
@@ -1181,7 +1180,7 @@ fn feed_with_pose<T: exact_game::Component + Clone>(
     items: &mut Vec<Item<T>>,
     initial: bool,
     next_tick: bool,
-    parent_changed: bool,
+    chains: Option<&crate::world::ParentChanges>,
     visible_only: bool,
     pose: impl Fn(Entity) -> Option<Transform>,
 ) {
@@ -1203,7 +1202,7 @@ fn feed_with_pose<T: exact_game::Component + Clone>(
             i.poses[0] = i.poses[1];
         }
         i.poses[1] = pose;
-        if initial || poses.snap(i.entity, parent_changed) {
+        if initial || poses.snap_in(i.entity, chains) {
             i.poses[0] = pose;
         }
         i.viewmodel = viewmodels.has(i.entity);

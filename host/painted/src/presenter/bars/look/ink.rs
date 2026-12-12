@@ -10,6 +10,46 @@ use material_colors::{
 pub(super) const TEXT: f32 = 4.5;
 pub(super) const SYMBOL: f32 = 3.0;
 
+/// Whether `-exact-secondary-label` is using the unset Apple-column fallback
+/// (no session override and no host palette report for `dark`).
+pub(in crate::presenter::bars) fn secondary_label_unset(dark: bool) -> bool {
+    exact_kernel::style::roles::role("-exact-secondary-label").is_some_and(|id| {
+        exact_kernel::style::roles::overridden(id).is_none()
+            && exact_kernel::style::roles::reported(exact_kernel::ColorValue::Role(id), dark)
+                .is_none()
+    })
+}
+
+/// Secondary subtitle ink on an authored bar background (LLP 1115.001 D11):
+/// uses the ground scheme's `onSurfaceVariant` while it reads at 4.5:1 with
+/// matching polarity on `ground` (falling through from the unset Apple-column
+/// fallback to Material 3's opaque baseline when no contrast theme, session
+/// override, or host palette supplied `-exact-secondary-label`), else `ink_on`.
+pub(super) fn subtitle_ink_on(ground: [u8; 4]) -> [u8; 4] {
+    let plain = ink_on(ground);
+    let ground_dark = plain[0] == 255;
+    let bg = luminance(ground) + 0.05;
+    let reads = |ink: [u8; 4]| {
+        let fg = luminance(over(ink, ground)) + 0.05;
+        (fg > bg) == ground_dark && fg.max(bg) / fg.min(bg) >= TEXT
+    };
+    let variant = Role::OnSurfaceVariant.color(ground_dark);
+    if reads(variant) {
+        return variant;
+    }
+    if crate::paint::look::contrast().is_none() && secondary_label_unset(ground_dark) {
+        let baseline = if ground_dark {
+            [0xCA, 0xC4, 0xD0, 255]
+        } else {
+            [0x49, 0x45, 0x4F, 255]
+        };
+        if reads(baseline) {
+            return baseline;
+        }
+    }
+    plain
+}
+
 fn rgb([r, g, b, _]: [u8; 4]) -> Rgb {
     Rgb::new(r, g, b)
 }

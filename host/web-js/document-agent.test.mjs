@@ -1,9 +1,10 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
 import { webCompiler } from './module.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 test('navigation waits for unknown status capability', async () => {
   const { pageServer } = await import('./render.mjs');
@@ -27,6 +28,35 @@ test('a kept page is shared across primary inputs unless the plan reads one', as
     await page('/', () => undefined);
     await page('/', name => name === 'sec-ch-ua-mobile' ? '?1' : undefined);
     expect(renders).toBe(readsInput ? 2 : 1);
+  }
+});
+
+test('viewport-varying pages name legacy Viewport-Width in Vary and not Accept-CH', async () => {
+  const { pageServer } = await import('./render.mjs');
+  for (const readsViewport of [false, true]) {
+    const seenWidths = [];
+    const page = pageServer('/unused', { begin: async (location, viewport) => {
+      seenWidths.push(viewport.width);
+      return {
+        policy: 'cached', readsViewport, readsInput: false, canSetStatus: false, head: '<!doctype html>',
+        finish: async () => ({ html: `w=${viewport.width}`, rest: `w=${viewport.width}`, status: 200, policy: 'cached', failed: [], refused: [], location }),
+      };
+    } }, () => {});
+    const buffered = await page('/', name => name === 'viewport-width' ? '500' : undefined);
+    const streamed = await page('/', name => name === 'sec-fetch-dest' ? 'document' : name === 'viewport-width' ? '1200' : undefined);
+    const varyOf = res => res.headers.vary.split(', ');
+    if (readsViewport) {
+      expect(seenWidths).toEqual([500, 1200]);
+      expect(varyOf(buffered)).toContain('Sec-CH-Viewport-Width');
+      expect(varyOf(buffered)).toContain('Viewport-Width');
+      expect(varyOf(streamed)).toContain('Viewport-Width');
+      expect(buffered.headers['accept-ch'].split(', ')).toContain('Sec-CH-Viewport-Width');
+      expect(buffered.headers['accept-ch'].split(', ')).not.toContain('Viewport-Width');
+    } else {
+      expect(varyOf(buffered)).toEqual(['Accept-Encoding']);
+      expect(varyOf(streamed)).toEqual(['Accept-Encoding']);
+      expect(buffered.headers['accept-ch']).toBeUndefined();
+    }
   }
 });
 
@@ -1138,9 +1168,27 @@ component FlowAgent
       return await file.exists() ? new Response(file) : new Response('not found', { status: 404 });
     } });
     browser = await open({ host: 'web', url: server.url.href, size: [420, 900] });
-    // The runs are off the page once the flow paints its fragments, which it loads after first paint.
     const flowed = () => browser.carrier.evaluate('!!document.querySelector(\'[data-testid="prose"] > [data-flow-fragment]\') && !document.querySelector(\'[data-testid="run-a"]\')?.isConnected');
-    for (let at = Date.now(); !await flowed(); await new Promise((r) => setTimeout(r, 50))) if (Date.now() - at > 20000) throw new Error('the paragraph was never flowed');
+    // The first layout read awaits `exact.flowSettle()` and inspects detached flowed inline runs without stale errors.
+    const initialTree = await browser.tree();
+    const proseId = initialTree.nodes.find((n) => n.props.testId === 'prose').id;
+    const runAId = initialTree.nodes.find((n) => n.props.testId === 'run-a').id;
+    const runBId = initialTree.nodes.find((n) => n.props.testId === 'run-b').id;
+    expect(await flowed()).toBe(true);
+    const runALayout = await browser.layout(runAId);
+    expect(runALayout.error).toBeUndefined();
+    expect(runALayout.node.id).toBe(runAId);
+    expect(runALayout.node.parent).toBe(proseId);
+    expect(runALayout.node.space.viewport.w).toBeGreaterThan(0);
+    expect(runALayout.node.space.viewport.h).toBeGreaterThan(0);
+    expect(runALayout.node.space.baseline).toBeGreaterThan(0);
+    expect(runALayout.node.visible).toEqual({ hidden: false, inert: false, inViewport: true, clipped: false });
+    expect(runALayout.node.browser.font_size).toMatch(/px$/);
+    const batchRuns = await browser.carrier.evaluate('exact.agentSettled({ op: "layout", targets: ["run-a", "run-b"] })');
+    expect(batchRuns.details.map((d) => [d.id, d.error ?? null, d.space.viewport.w > 0, d.visible.hidden])).toEqual([
+      [runAId, null, true, false],
+      [runBId, null, true, false],
+    ]);
     const runs = async () => {
       const { nodes } = await browser.tree();
       return ['run-a', 'run-b'].map((id) => nodes.find((n) => n.props.testId === id)).map((n) => [!!n.inactive, !!n.hidden]);

@@ -1,3 +1,4 @@
+import org.gradle.api.tasks.PathSensitivity
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 import org.jetbrains.kotlin.config.KotlinCompilerVersion
 
@@ -36,7 +37,7 @@ android {
             "../../../packages/background-transfer/android", "../../../packages/background-transfer/test/android",
             "../../../packages/browser-automation/android", "../../../packages/browser-automation/test",
             "../../../packages/calendar/android", "../../../packages/calendar/test",
-            "../../../packages/calls/android", "../../../packages/calls/test",
+            "../../../packages/calls/android", "../../../packages/calls/android-push", "../../../packages/calls/test",
             "../../../packages/camera/android", "../../../packages/camera/test",
             "../../../packages/fixtures/camera-calibration/android", "../../../packages/fixtures/camera-calibration/test",
             "../../../packages/clipboard/android", "../../../packages/clipboard/test",
@@ -71,11 +72,35 @@ android {
             "../../../packages/sign-in/android", "../../../packages/sign-in/test/android",
         ))
     }
-    // Robolectric keeps a sandbox for each SDK level and shadow set the tests name, more than
-    // Gradle's default 512 MB worker holds.
+    // Robolectric keeps a sandbox per SDK level and shadow set, and its native graphics
+    // runtime (`libnativeruntime`) holds permanent JNI global refs to loaded classes in
+    // each `SdkSandboxClassLoader`, preventing evicted sandboxes from unloading. Recycle
+    // the worker JVM every 20 test classes so heap and Metaspace stay bounded inside 1 GB
+    // across the full suite.
     testOptions {
         unitTests.isIncludeAndroidResources = true
-        unitTests.all { it.maxHeapSize = "1g" }
+        unitTests.all {
+            it.maxHeapSize = "1g"
+            it.forkEvery = 20L
+            // Files outside this module read by unit tests: invalidate Gradle's cache when any changes.
+            it.inputs.files(
+                "../../painted/src/presenter/requests.rs",
+                "../../painted/tests/fonts/Inter-Regular.ttf",
+                "../../../plan/src/drag_html/cases.json",
+                "../../../scripts/fixtures/space.web.png",
+                "../../../scripts/fixtures/picker/every-tag.jpg",
+                "../../../scripts/fixtures/picker/oriented-gps.jpg",
+                "../../../apps/canvas-gallery/assets/ExposureSansOriginal03-Regular.ttf",
+                "../../../apps/motion-gallery/assets/spin.gif",
+                "../../../host/apple/tests/ExactKitTests/ColorFixtures/p3-orient6.jpg",
+                "../../../host/apple/tests/ExactKitTests/ColorFixtures/p3-16bit-ramp.png",
+                "../../../packages/camera/fixture/clip.mp4",
+                "../../../packages/clipboard/exact.json",
+                "../../../packages/clipboard/test/html-vectors.json",
+                "../../../packages/clipboard/test/ipv6-hosts.json",
+                "../../../vendor/ibex/crates/ibex2/src/transport/testdata/distrusted/trusted-leaf.der",
+            ).withPropertyName("externalTestInputs").withPathSensitivity(PathSensitivity.RELATIVE)
+        }
     }
 }
 

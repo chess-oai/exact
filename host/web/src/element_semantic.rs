@@ -116,10 +116,27 @@ pub(super) fn popover_insets(
     if node.props.str(PropId::Popover).is_none() {
         return;
     }
+    let logical_inset = node
+        .style
+        .inline_relative(exact_kernel::style::sides::Pair::Inset);
     let sides = [
-        (StyleId::Left, "left"),
+        (
+            StyleId::Left,
+            if logical_inset {
+                "inset-inline-start"
+            } else {
+                "left"
+            },
+        ),
         (StyleId::Top, "top"),
-        (StyleId::Right, "right"),
+        (
+            StyleId::Right,
+            if logical_inset {
+                "inset-inline-end"
+            } else {
+                "right"
+            },
+        ),
         (StyleId::Bottom, "bottom"),
     ];
     let said: Vec<&str> = sides
@@ -176,6 +193,7 @@ pub fn attributes_by_data(node_type: NodeType) -> Vec<&'static str> {
         "allow",
         "data-exact-anchor-inset",
         "data-exact-fixed",
+        "data-exact-hidden",
         "data-exact-inset",
         "data-exact-list",
         "data-exact-said",
@@ -248,7 +266,9 @@ pub fn omits_empty(prop: PropId, node_type: NodeType) -> bool {
 
 /// `None` when `(prop, node_type, value)` is omitted on mount/SSR and removed on update.
 pub fn attr_value(prop: PropId, node_type: NodeType, value: &str) -> Option<&str> {
-    (!(value.is_empty() && omits_empty(prop, node_type))).then_some(value)
+    let empty = value.is_empty()
+        || (prop == PropId::AccessibilityRoleDescription && value.trim().is_empty());
+    (!(empty && omits_empty(prop, node_type))).then_some(value)
 }
 
 pub(super) fn datetime_text(n: f64) -> Option<String> {
@@ -265,4 +285,20 @@ pub(super) fn datetime_text(n: f64) -> Option<String> {
         ms / 1000 % 60,
         ms % 1000
     ))
+}
+
+/// A link's `rel`: the author's tokens, then each of `need` it lacks,
+/// compared ASCII case-insensitively as HTML's link types are (links.js
+/// `written` writes the same as a bound `href`, `target` or `rel` changes).
+pub(super) fn link_rel(authored: Option<&str>, need: &[&str]) -> String {
+    let mut tokens: Vec<&str> = authored
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .collect();
+    for want in need {
+        if !tokens.iter().any(|t| t.eq_ignore_ascii_case(want)) {
+            tokens.push(want);
+        }
+    }
+    tokens.join(" ")
 }

@@ -264,7 +264,7 @@ pub fn route_title(src: &impl Source, roots: &[ViewId]) -> Option<String> {
             if let Some(json) = props.get("markupPieces").filter(|_| children.is_empty()) {
                 for piece in super::markup_pieces(json).ok()? {
                     // Markdown line breaks are `<br>`s, which add no textContent.
-                    if piece.flags & 32 != 0 {
+                    if piece.flags & (32 | 128) != 0 {
                         text.push_str(&piece.text);
                     } else {
                         text.extend(piece.text.chars().filter(|&c| c != '\n'));
@@ -827,19 +827,23 @@ impl<D: DataSource> crate::Host<D> {
         });
         let boot = || {
             exact_runner::page::Platform::Web.boot(|| {
-                Runner::boot_checkpoint_linked(
+                let mut runner = Runner::boot_checkpoint_linked(
                     crate::link::runner_links(),
                     exact_runner::ModuleLinks::ALL,
                     plan,
                     data,
-                    crate::host::browser_kernel(),
+                    crate::host::browser_kernel_for(viewport),
                     &checkpoint,
                     sequence,
                     snapshot,
                     delivery,
                     viewport,
                     launch,
-                )
+                )?;
+                // Rendered pages hold every tab panel (`host/render/src/lib.rs`,
+                // LLP 1075.003 §9.14), so build every panel before hashing the first tree.
+                runner.build_every_tab()?;
+                Ok(runner)
             })
         };
         // A checkpoint on its renderer's clock is no clock the page's date
@@ -855,7 +859,11 @@ impl<D: DataSource> crate::Host<D> {
         // The renderer's location: the runtime's only input of its own is its
         // first tree, so a query the app doesn't read adopts the same document.
         // The projection's per-view results serve the first batch too.
-        let (adopted, computed) = match super::project_keeping(&runner, &checkpoint.location) {
+        let (adopted, computed) = match super::project_keeping(
+            &runner,
+            &checkpoint.location,
+            crate::host::current_page_protocol(),
+        ) {
             Ok((doc, computed)) => (
                 digest(plan_bytes, &checkpoint.location, page, &doc.root) == page_digest,
                 computed,

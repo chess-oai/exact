@@ -11,21 +11,25 @@ export function dispatchPressCopy(target, copy, sample) {
   replayedPresses.set(copy, sample);
   try { target.dispatchEvent(copy); } finally { replayedPresses.delete(copy); }
 }
-const FOCUS_STATE = Symbol.for("exact.focusPreventScroll");
+let focusStateKey, dom;
+const focusKey = () => (focusStateKey ??= Symbol.for("exact.focusPreventScroll"));
 const MAX_FOCUS_DEPTH = 64;
 const MAX_ANCESTOR_DEPTH = 1024;
 const propGetter = (proto, name) => (proto ? Object.getOwnPropertyDescriptor(proto, name)?.get ?? null : null);
-const elemMatches = typeof Element === "function" ? Element.prototype.matches : null;
-const elemClientRects = typeof Element === "function" ? Element.prototype.getClientRects : null;
-const htmlFocus = typeof HTMLElement === "function" ? HTMLElement.prototype.focus : null;
-const htmlBlur = typeof HTMLElement === "function" ? HTMLElement.prototype.blur : null;
-const nodeOwnerDoc = typeof Node === "function" ? propGetter(Node.prototype, "ownerDocument") : null;
-const nodeConnected = typeof Node === "function" ? propGetter(Node.prototype, "isConnected") : null;
-const nodeParent = typeof Node === "function" ? propGetter(Node.prototype, "parentNode") : null;
-const nodeTypeGetter = typeof Node === "function" ? propGetter(Node.prototype, "nodeType") : null;
-const elemLocalName = typeof Element === "function" ? propGetter(Element.prototype, "localName") : null;
-const elemShadowRoot = typeof Element === "function" ? propGetter(Element.prototype, "shadowRoot") : null;
-const elemId = typeof Element === "function" ? propGetter(Element.prototype, "id") : null;
+const focusDom = () => (dom ??= {
+  matches: typeof Element === "function" ? Element.prototype.matches : null,
+  clientRects: typeof Element === "function" ? Element.prototype.getClientRects : null,
+  focus: typeof HTMLElement === "function" ? HTMLElement.prototype.focus : null,
+  blur: typeof HTMLElement === "function" ? HTMLElement.prototype.blur : null,
+  ownerDoc: typeof Node === "function" ? propGetter(Node.prototype, "ownerDocument") : null,
+  connected: typeof Node === "function" ? propGetter(Node.prototype, "isConnected") : null,
+  parent: typeof Node === "function" ? propGetter(Node.prototype, "parentNode") : null,
+  nodeType: typeof Node === "function" ? propGetter(Node.prototype, "nodeType") : null,
+  localName: typeof Element === "function" ? propGetter(Element.prototype, "localName") : null,
+  shadowRoot: typeof Element === "function" ? propGetter(Element.prototype, "shadowRoot") : null,
+  id: typeof Element === "function" ? propGetter(Element.prototype, "id") : null,
+  getAttribute: typeof Element === "function" ? Element.prototype.getAttribute : null,
+});
 
 // Read DOM properties through prototypes so named controls inside `<form>` cannot shadow them.
 function readNode(getter, obj, prop) {
@@ -36,44 +40,56 @@ function readNode(getter, obj, prop) {
   return obj[prop];
 }
 
-const ownerDocOf = node => readNode(nodeOwnerDoc, node, "ownerDocument") ?? null;
-const isConnectedOf = node => Boolean(readNode(nodeConnected, node, "isConnected"));
-const parentNodeOf = node => readNode(nodeParent, node, "parentNode") ?? null;
-const nodeTypeOf = node => readNode(nodeTypeGetter, node, "nodeType");
+const ownerDocOf = node => readNode(focusDom().ownerDoc, node, "ownerDocument") ?? null;
+const isConnectedOf = node => Boolean(readNode(focusDom().connected, node, "isConnected"));
+const parentNodeOf = node => readNode(focusDom().parent, node, "parentNode") ?? null;
+const nodeTypeOf = node => readNode(focusDom().nodeType, node, "nodeType");
 const localNameOf = el => {
-  const name = readNode(elemLocalName, el, "localName");
+  const name = readNode(focusDom().localName, el, "localName");
   return typeof name === "string" ? name : "";
 };
-const shadowRootOf = el => readNode(elemShadowRoot, el, "shadowRoot") ?? null;
+const shadowRootOf = el => readNode(focusDom().shadowRoot, el, "shadowRoot") ?? null;
 const idOf = el => {
-  const id = readNode(elemId, el, "id");
+  let exact = null;
+  if (el) {
+    const getAttr = focusDom().getAttribute;
+    if (getAttr) {
+      try { exact = getAttr.call(el, "data-exact-id"); } catch {}
+    } else if (typeof el.getAttribute === "function") {
+      exact = el.getAttribute("data-exact-id");
+    }
+  }
+  if (typeof exact === "string" && exact) return exact;
+  const id = readNode(focusDom().id, el, "id");
   return typeof id === "string" ? id : "";
 };
 
 function matchesSelector(el, selector) {
   if (!el) return false;
-  if (elemMatches) {
-    try { return elemMatches.call(el, selector); } catch {}
+  const fn = focusDom().matches;
+  if (fn) {
+    try { return fn.call(el, selector); } catch {}
   }
   return typeof el.matches === "function" && el.matches(selector);
 }
 
 function clientRectsLength(el) {
   if (!el) return 0;
-  if (elemClientRects) {
-    try { return elemClientRects.call(el).length; } catch {}
+  const fn = focusDom().clientRects;
+  if (fn) {
+    try { return fn.call(el).length; } catch {}
   }
   return typeof el.getClientRects === "function" ? el.getClientRects().length : 0;
 }
 
 function invokeFocus(el, options) {
   if (typeof el.focus === "function") el.focus(options);
-  else if (htmlFocus) htmlFocus.call(el, options);
+  else focusDom().focus?.call(el, options);
 }
 
 function invokeBlur(el) {
   if (typeof el.blur === "function") el.blur();
-  else if (htmlBlur) htmlBlur.call(el);
+  else focusDom().blur?.call(el);
 }
 
 // Run cleanup on a new task rather than a microtask: Blink and WebKit perform a microtask
@@ -310,7 +326,7 @@ function markUnseenBlur(state, target, timeStamp) {
 }
 
 function focusState(doc) {
-  let state = doc[FOCUS_STATE];
+  let state = doc[focusKey()];
   if (state) return state;
   // `focused` is the element focus last moved to and whether the request that moved it
   // there prevented scroll. Requests nest: the innermost pending request whose outgoing
@@ -446,7 +462,7 @@ function focusState(doc) {
     if (focused(state) === target && doc.activeElement !== target) setFocused(state, null);
     noteOutgoing(target, event);
   }, true);
-  return (doc[FOCUS_STATE] = state);
+  return (doc[focusKey()] = state);
 }
 
 /** Focus `el` for a Contract focus command or editor replacement, remembering `preventScroll`. */
@@ -459,7 +475,7 @@ export function focusNode(el, options) {
     invokeFocus(el, options);
     return;
   }
-  const state = doc[FOCUS_STATE] ?? (prevent ? focusState(doc) : null);
+  const state = doc[focusKey()] ?? (prevent ? focusState(doc) : null);
   if (!state || state.pending.length >= MAX_FOCUS_DEPTH || state.calls.length >= MAX_FOCUS_DEPTH) {
     invokeFocus(el, options);
     return;
@@ -538,7 +554,7 @@ export function focusNode(el, options) {
 
 /** Defer an editor replacement until Exact's capture `focus` listener records `el`'s request. */
 export function deferFocusReplace(el, fn) {
-  const doc = ownerDocOf(el), state = doc?.[FOCUS_STATE];
+  const doc = ownerDocOf(el), state = doc?.[focusKey()];
   if (!state || !state.pending.length) return false;
   flushDetached(state);
   if (doc.activeElement !== el || focused(state) === el) return false;
@@ -558,24 +574,29 @@ export function blurNode(id) {
 
 export function focusPreventedScroll(el) {
   if (!el) return false;
-  const doc = ownerDocOf(el), state = doc?.[FOCUS_STATE];
+  const doc = ownerDocOf(el), state = doc?.[focusKey()];
   if (!state) return false;
   flushDetached(state);
   return doc.activeElement === el && focused(state) === el && state.focused.prevent;
 }
+function invokeClick(target) {
+  if (typeof target.click === "function") return target.click();
+  target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }));
+}
+
 export function clickFromInput(target, trusted, sample) {
   if (!trusted) {
-    if (!sample) return target.click();
+    if (!sample) return invokeClick(target);
     let copy;
     const remember = event => { copy = event; replayedPresses.set(copy, sample); };
     target.addEventListener('click', remember, { capture: true, once: true });
-    try { return target.click(); }
+    try { return invokeClick(target); }
     finally {
       target.removeEventListener('click', remember, true);
       if (copy) replayedPresses.delete(copy);
     }
   }
-  if (target.matches(':disabled')) return target.click();
+  if (target.matches(':disabled')) return invokeClick(target);
   // Focus and the browser's default action see the same replay click as before.
   const click = new PointerEvent('click', {
     bubbles: true, cancelable: true, composed: true, pointerId: -1,

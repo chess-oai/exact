@@ -1,7 +1,7 @@
 //! Buttons native by default, with one static admission rule (LLP 1104 D1, D2).
 //! Reuse the explicit native check; a default refusal becomes a bare box.
 
-use crate::{err, tags::AttrTarget, ButtonSite, LowerError, Lowerer};
+use crate::{err, ButtonSite, LowerError, Lowerer};
 use contract_syntax::{Attr, Expr, Node, Span};
 use exact_kernel::StyleId;
 
@@ -9,7 +9,9 @@ use exact_kernel::StyleId;
 /// unmapped `:active` rows stay for their own passes.
 fn rows(a: &Attr) -> Vec<StyleId> {
     let n = a.name.as_str();
-    if crate::states::row_name(n) != n {
+    if contract_syntax::state::state_of(n).is_some_and(|(s, _)| s != "active")
+        || crate::states::row_name(n) != n
+    {
         return Vec::new();
     }
     crate::tags::rows(a)
@@ -172,13 +174,9 @@ pub(crate) fn button_appearance(
             .into_iter()
             .find(|id| crate::fields::disables(*id))
             .map(|id| {
-                let longhand = crate::vocab::attrs()
-                    .into_iter()
-                    .find_map(|(name, target)| {
-                        matches!(target, AttrTarget::Styles(ids) if ids == [id])
-                            .then_some(name.to_string())
-                    })
-                    .expect("a disabling row has a CSS longhand");
+                let longhand = crate::vocab::style_longhand(id)
+                    .expect("a disabling row has a CSS longhand")
+                    .to_string();
                 // The reason names the longhand; the edit, what the author wrote.
                 (longhand, a.name.clone())
             })

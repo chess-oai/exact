@@ -264,12 +264,48 @@ if (process.argv.includes('--stress-url')) {
 // Mutation reply capture and event ordering (#3336): the ceilings match the measured production builds
 // after merging origin/main (61f6d03e71) (LLP 1047.002 D5.1). The commit finishes its command batch before
 // releasing queued sends. View-transition input replay lives in the lazy shared module.
+// Web-bytes cuts and D5.1 tripwire reset on 911c2a693: moved `NAV_ROOTS` local to input-glue.js and gated
+// `backButton` (fixing the cross-chunk navigation retention in video-player), made top-level DOM/TextEncoder
+// descriptors lazy in navigation/ and drag-accept.js, gated `AUTOFOCUS` (focus.js), `DOCUMENTS`/`LISTS`/
+// `TASK_REGIONS` (mount.js, tree.js, rt.js, document.js), `MARKUP_EDITOR` (commands.js), and remaining
+// `SPLITS`/`SHEETS`/`BARS` branches (routes.js). These cuts save 3,048 B on hello (below the prior 11,391 B
+// ceiling), 12,112 / 12,329 B on video-player, and 1,238–1,545 B on starter, realworld, and caltrain. Every
+// ceiling is reset to the measured production size per LLP 1047.002 D5.1, lowering hello and taking in the
+// features landed since e5edfe3b8d (`Origin` provenance #710, `treeWatch` index, sliced adoption and boundary
+// marks, unmarked arm scrubbing, menu focus/hover, share/checkpoint URL normalization, served autofocus /
+// early focus capture, `env(keyboard-inset-*)`, `fitVisualViewport`, keepalive, and reverse-scroller scroll lock).
+// The detail's Back beside a live inspector column goes back past both (navigation/routes.js `appBack`, with one
+// `refusal` it shares with `pressBack`): RealWorld's two rose by 43 and 33 B and Caltrain's by 72 and 58 B. The
+// starter's measured 46 and 36 B smaller, and hello's and the video player's did not change; they do not move.
+// Measured on `origin/main` (10619843c9) against this change. Main was over all ten then, which these do not take in.
+// Web-bytes audit and D5.1 tripwire reset on dba67140b8: gated `LISTS`/`SCROLL_COMMANDS`/`FULLSCREEN_COMMAND` (rt.js,
+// dropping `served-keys.js` and `navigation.js` from hello), `SCROLL_DOCUMENT`/`MENU_ROLES` and list adoption checks
+// (tree.js, mount.js), and dev-only source-fault injection and fault-row checkpoint decoding on `!__exactProduction`
+// (resources.js, page-checkpoint.js). These cuts save 548–987 B across all five entries, lowering hello (-611 B),
+// starter (-104 B), video-player (-137 B) and caltrain (-387 B) below prior ceilings and absorbing the remaining
+// irreducible feature deltas since bf2bf720b6 (nested-commit settling, page-scroll ResizeObserver deferral, reload
+// launch entry-to-visit map, `:target` fragment sync, `data-exact-visit` scroll restore, dynamic native roles,
+// `sameViewportFacts`, app-scoped release secrets, SVG 2 symbol `viewBox`, and batched `syncUndisplayed`).
+// LLP 1213 D1: split stable runtime into its own content-hashed `runtime-<hash>.js` chunk (with modulepreload)
+// for plans >= 2 KiB, cutting repeat-visit transfer after a copy edit by 90.3%–96.5% (entry drops 85%–96%;
+// eager rises ~1.05%–1.76% from brotli cross-file window and ES export boundary; `hello` stays unsplit).
+// Gate `Origin` provenance and `Store` write/peer paths on plans that can reach them:
+// `PROVENANCE` / `TOOL_PROVENANCE` (clock.js) drop unused cause/tool/wake helpers, and
+// `STORE_WRITES` (rt.js, resources.js) drops late store-write commit logic when no data module is linked.
+// `hello` drops 1,218 B (-11.8%), `video-player` eager drops 1,598 B (-3.3%), `starter` eager drops 433 B,
+// `realworld` eager drops 399 B, and `caltrain` entry/eager drop 30 / 380 B; `starter` and `realworld`
+// entry chunks move by +17 and +32 B from runtime chunk filename hash churn alone (LLP 1047.002 D5.1).
+// Gating dev `retainedAnswer` and agent entropy drops all five eager closures (-14 to -236 B); `caltrain`
+// entry moves +13 B from runtime chunk filename hash churn.
+// Web runtime fixes (#2788 media translate, #2778 pointerup/offsets, #2782 link roles, package-call lifecycle, #2292
+// app:/ roots/refresh): starter eager drops 43 B; realworld/caltrain eager rise +76/+45 B and caltrain entry +2 B.
+// Covered route hiding (#4057), advance-refusal preservation, kept-key handles, and commit-parity/permits fixes: net -756 B eager across apps (`caltrain` entry +8 B from chunk-hash churn, eager -87 B; LLP 1047.002 D5.1).
 const JS_TARGET_BYTES = {
-  hello: { target: 14 * 1024, entry: 11391, eager: 11391 },
-  starter: { target: 45 * 1024, entry: 65725, eager: 80052 },
-  realworld: { target: 45 * 1024, entry: 87322, eager: 110488 },
-  'video-player': { target: 17 * 1024, entry: 38355, eager: 46562 },
-  caltrain: { target: 25 * 1024, entry: 83637, eager: 124659 },
+  hello: { target: 14 * 1024, entry: 9054, eager: 9054 },
+  starter: { target: 45 * 1024, entry: 3142, eager: 88140 },
+  realworld: { target: 45 * 1024, entry: 11591, eager: 119007 },
+  'video-player': { target: 17 * 1024, entry: 4868, eager: 45591 },
+  caltrain: { target: 25 * 1024, entry: 10819, eager: 135180 },
 };
 
 const brotli = (b) => brotliCompressSync(b, { params: { [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_SIZE_HINT]: b.length } }).length;

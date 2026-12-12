@@ -273,6 +273,31 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
+    /// Propagate a family row's forced refresh and reconciliation debt to each
+    /// of its listed members in `order`.
+    pub(super) fn propagate_family_refresh(
+        &mut self,
+        family: usize,
+        order: &[usize],
+        waiting: &[usize],
+        force: &mut Vec<usize>,
+        refreshing: &mut Vec<usize>,
+    ) {
+        if force.contains(&family) {
+            for &m in order {
+                if !refreshing.contains(&m) {
+                    refreshing.push(m);
+                    if waiting.binary_search(&m).is_err() {
+                        force.push(m);
+                    }
+                }
+            }
+        }
+        if self.reconciling.contains(&family) {
+            self.owe(order);
+        }
+    }
+
     /// The records showing in resource `i`, in the order an overlay sees
     /// them (LLP 1161.000 D3): those landed, in the order they landed, then
     /// those still out, in send order. Only a parallel mutation's land out
@@ -349,6 +374,12 @@ impl<D: DataSource> Runner<D> {
         origin: u64,
         retired: &mut Retired,
     ) -> crate::held::Held {
+        if self.writes.records.is_empty() {
+            if self.resources[i].overlay.is_some() {
+                self.resources[i].overlay = None;
+            }
+            return answer.clone();
+        }
         let row = self.resource_row(i);
         let source = self.plan.str(row.source).to_string();
         let resource = self.plan.str(row.name).to_string();
@@ -358,7 +389,9 @@ impl<D: DataSource> Runner<D> {
             self.writes_for(i, retired).into_iter().cloned().collect()
         };
         if writes.is_empty() {
-            self.resources[i].overlay = None;
+            if self.resources[i].overlay.is_some() {
+                self.resources[i].overlay = None;
+            }
             return answer.clone();
         }
         let answered = |w: &WriteRecord| w.landed.as_ref().is_some_and(|l| l.at < origin);
@@ -434,5 +467,126 @@ impl<D: DataSource> Runner<D> {
             shown: shown.clone(),
         });
         shown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_kernel::Kernel;
+
+    struct FamilySource {
+        fail_item: bool,
+        version: u32,
+    }
+
+    impl DataSource for FamilySource {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+
+        fn answer(
+            &mut self,
+            _: &mut Store,
+            source: &str,
+            args: &[Value],
+        ) -> Result<Answer, DataError> {
+            match source {
+                "fetchItem" => {
+                    if self.fail_item {
+                        return Err(DataError::Unavailable("item unavailable".into()));
+                    }
+                    self.version += 1;
+                    let id = args[0].as_str().unwrap_or("");
+                    Ok(Answer::Now(Value::str(&format!("{id}:v{}", self.version))))
+                }
+                "save" => Ok(Answer::Later(Request::post_json(
+                    "https://example.test/save",
+                    "{}",
+                ))),
+                other => Err(DataError::UnknownSource(other.into())),
+            }
+        }
+    }
+
+    const APP: &str = r#"component App
+  state ids = ["a", "b"]
+  state denom = 1
+  derive ratio = 1 / denom
+  resource items = fetchItem(id) for id in ids key=id as shape string
+  mutation saved as shape string refreshes items
+  action kick
+    send saved = save()
+  action cancel
+    saved = none
+  action refuse_unrelated
+    denom = 0
+  view
+    column
+      text `${ratio}`
+      for item in items key=item
+        text item
+"#;
+
+    #[test]
+    fn reconciling_list_family_fails_members_cleanly_and_clears_family_row() {
+        // Case 1: member refusal during reconciliation fails the list instead of refusing the commit.
+        {
+            let mut r = Runner::boot(
+                contract::compile(APP).unwrap(),
+                FamilySource {
+                    fail_item: false,
+                    version: 0,
+                },
+                Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+            .unwrap();
+            r.act("kick", vec![]).unwrap();
+            let _ = r.take_requests();
+            r.data().fail_item = true;
+            // Ending the write without landing owes reconciliation on `items`.
+            r.act("cancel", vec![]).expect(
+                "member refusal during reconciliation must fail the list, not refuse cancel",
+            );
+            assert!(
+                r.reconciling.is_empty(),
+                "family reconciliation row must not stay owed after settlement"
+            );
+            assert!(
+                !r.failed_resources().is_empty(),
+                "failed reconciling member must mark the list failed"
+            );
+        }
+
+        // Case 2: members answer cleanly; `reconciling` is cleared so a later unrelated refused commit cannot fail `items`.
+        {
+            let mut r = Runner::boot(
+                contract::compile(APP).unwrap(),
+                FamilySource {
+                    fail_item: false,
+                    version: 0,
+                },
+                Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+            .unwrap();
+            r.act("kick", vec![]).unwrap();
+            let _ = r.take_requests();
+            r.act("cancel", vec![]).unwrap();
+            assert!(
+                r.reconciling.is_empty(),
+                "family reconciliation row must be cleared once members answer"
+            );
+            assert!(r.failed_resources().is_empty());
+            // An unrelated refused commit must leave `items` healthy.
+            assert!(r.act("refuse_unrelated", vec![]).is_err());
+            assert!(
+                r.failed_resources().is_empty(),
+                "unrelated refused commit must not fail a reconciled list family"
+            );
+        }
     }
 }

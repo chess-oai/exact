@@ -769,6 +769,37 @@ fn a_rules_overridden_token_math_is_not_written_back() {
     }
 }
 
+/// Token math (`calc(...)`) inside `:hover` and `:focus-visible` look rows
+/// re-emits CSS `calc()` over the token's `var(--x-...)` instead of leaking
+/// the folded sentinel length.
+#[test]
+fn look_row_token_math_emits_css_calc_over_var() {
+    let plan = contract::compile(
+        "theme\n  gap = \"2px\"\n\ncomponent App\n  state n = 0\n  action go\n    n = n + 1\n  view\n    main\n      view press=go role=\"button\" tabindex=0\n        :hover\n          text-decoration = \"underline\"\n          text-decoration-thickness = \"calc(gap * 2)\"\n        :focus-visible\n          outline = \"calc(gap * 2) solid AccentColor\"\n          outline-offset = \"calc(gap * 2)\"\n        text \"Go\"\n",
+    )
+    .unwrap();
+    let dev = crate::emit::emit(&plan, false, true).unwrap();
+    assert!(
+        dev.css
+            .contains("text-decoration-thickness:calc((var(--x-gap)) * 2)!important;"),
+        "{}",
+        dev.css
+    );
+    assert!(
+        dev.css
+            .contains("outline-width:calc((var(--x-gap)) * 2)!important;"),
+        "{}",
+        dev.css
+    );
+    assert!(
+        dev.css
+            .contains("outline-offset:calc((var(--x-gap)) * 2)!important;"),
+        "{}",
+        dev.css
+    );
+    assert!(!dev.css.contains("1400000"), "{}", dev.css);
+}
+
 /// Issue #3623: a shared field style with `:hover` and `:focus-visible` emits
 /// one look bucket for both `input` and `select`, and an `appearance="none"`
 /// control emits state looks as an author-styled box.

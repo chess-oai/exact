@@ -156,7 +156,7 @@ import { realpathSync, rmSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
-const stage=realpathSync(process.argv[1]);
+const stage=realpathSync.native(process.argv[1]);
 const libraries=resolve(dirname(fileURLToPath(import.meta.resolve(`@typescript/typescript-${process.platform}-${process.arch}/package.json`))),'lib');
 const tsc=resolve(libraries,'tsc');
 const config=resolve(stage,'__exact_tsconfig.json');

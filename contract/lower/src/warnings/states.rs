@@ -16,10 +16,7 @@ use std::collections::BTreeSet;
 /// What each state reads.
 const READS: [(&str, &[&str]); 3] = [
     ("disabled", &["disabled"]),
-    (
-        "checked",
-        &["checked", "aria-checked", "aria-selected", "aria-pressed"],
-    ),
+    ("checked", &crate::states::CHECKED_READS),
     ("active", &["press"]),
 ];
 

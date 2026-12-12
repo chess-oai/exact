@@ -34,9 +34,6 @@ pub struct Gradient {
     pub stops: Vec<Stop>,
     /// `in <space> [<method> hue]`, as written (LLP 1100 D2).
     pub interpolation: Option<exact_color::Interpolation>,
-    /// Schemes (`1` light, `2` dark) defaulting to Oklab from a resolved
-    /// `color-mix()` stop without interning a `Wide` colour (LLP 1095 D10).
-    modern_schemes: u8,
 }
 
 /// A colour stop, positioned.
@@ -186,27 +183,9 @@ pub fn link() {
     let _ = LINKED.set(|css| BackgroundImage::check(css).ok());
 }
 
-thread_local! {
-    static MODERN_LAYERS: std::cell::Cell<[u8; MAX_LAYERS]> =
-        const { std::cell::Cell::new([0; MAX_LAYERS]) };
-}
-
-/// Binds per-layer resolved `color-mix()` scheme masks (`1` light, `2` dark)
-/// for one gradient parse (LLP 1095 D10).
-pub fn with_modern_schemes<T>(masks: [u8; MAX_LAYERS], f: impl FnOnce() -> T) -> T {
-    debug_assert!(masks.iter().all(|&m| m <= 3));
-    struct Guard([u8; MAX_LAYERS]);
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            MODERN_LAYERS.with(|c| c.set(self.0));
-        }
-    }
-    let _guard = Guard(MODERN_LAYERS.with(|c| c.replace(masks)));
-    f()
-}
-
 impl BackgroundImage {
-    /// The row's parse: `None` for anything not drawn. Once linked ([`link`]).
+    /// The row's parse, as every codec's: `None` for anything not drawn.
+    /// Once linked ([`link`]).
     pub fn parse(css: &str) -> Option<Self> {
         #[cfg(not(test))]
         return LINKED.get().and_then(|parse| parse(css));
@@ -216,7 +195,6 @@ impl BackgroundImage {
 
     /// The parse with the reason a value is refused, for the compiler to say.
     pub fn check(css: &str) -> Result<Self, &'static str> {
-        let masks = MODERN_LAYERS.with(|c| c.replace([0; MAX_LAYERS]));
         let css = css.trim();
         if css.eq_ignore_ascii_case("none") {
             return Ok(Self(Vec::new()));
@@ -237,10 +215,15 @@ impl BackgroundImage {
         if calls.len() > MAX_LAYERS {
             return Err("at most four background layers");
         }
-        calls
+        // Every layer parses before any colour takes a slot of the wide
+        // table, which a value refused whole would hold for nothing.
+        let parsed: Vec<Parsed> = calls
             .iter()
-            .enumerate()
-            .map(|(i, c)| one_gradient(c, masks.get(i).copied().unwrap_or(0)))
+            .map(|c| one_gradient(c))
+            .collect::<Result<_, _>>()?;
+        parsed
+            .into_iter()
+            .map(Parsed::admit)
             .collect::<Result<_, _>>()
             .map(Self)
     }
@@ -270,8 +253,7 @@ impl BackgroundImage {
         self.text(ColorText::Css)
     }
 
-    /// The wire form: [`Self::css`], with every reference and per-scheme
-    /// interpolation kept (LLP 1095 D1).
+    /// The wire form: [`Self::css`], with every reference kept (LLP 1095 D1).
     pub fn wire(&self) -> String {
         self.text(ColorText::Wire)
     }
@@ -305,8 +287,104 @@ pub fn refused_function(css: &str) -> Option<&'static str> {
         .map(|(_, why)| *why)
 }
 
+/// A gradient parsed whole, its wide colours not yet interned.
+struct Parsed {
+    repeating: bool,
+    kind: GradientKind,
+    stops: Vec<WrittenStop>,
+    interpolation: Option<exact_color::Interpolation>,
+}
+
+/// A stop as written: its colour, and its position when it has one.
+struct WrittenStop {
+    color: StopColour,
+    at: Option<f32>,
+    unit: StopUnit,
+}
+
+impl Parsed {
+    /// The gradient, its wide colours interned and its positions fixed up
+    /// as CSS does (CSS Images 3 §3.5.3): with no length among them, the
+    /// first defaults to 0%, the last to 100%, a position before an earlier
+    /// one moves up to it, and the rest share their gaps evenly.
+    fn admit(self) -> Result<Gradient, &'static str> {
+        let mut stops = self
+            .stops
+            .into_iter()
+            .map(|s| {
+                Ok(Stop {
+                    color: s.color.admit()?,
+                    at: s.at.unwrap_or(0.0),
+                    unit: s.unit,
+                })
+            })
+            .collect::<Result<Vec<_>, &'static str>>()?;
+        if !stops.iter().any(|s| s.unit == StopUnit::Px) {
+            fix_up(&mut stops);
+        }
+        Ok(Gradient {
+            repeating: self.repeating,
+            kind: self.kind,
+            stops,
+            interpolation: self.interpolation,
+        })
+    }
+}
+
+/// A stop's colour, read and not yet interned.
+#[derive(Clone)]
+enum StopColour {
+    /// A colour the wide table holds no slot for.
+    Ready(ColorValue),
+    /// One it interns, and the text it was read from, whose 8-bit colour
+    /// stands for a legacy one when the table is full.
+    Wide(crate::style::wide::WideValue, String),
+}
+
+const BAD_STOP: &str = "a stop's colour is a CSS colour (hex, `rgb()`, `hsl()`, `hwb()`, a named colour, `transparent`) or `light-dark(a, b)`";
+
+impl StopColour {
+    /// A token is the colour its entry is written as (LLP 1095 D4), so
+    /// `hsl(120 0% 100%)` keeps the hue it gives a gray, as that text
+    /// written out does. A legacy colour as written (`parse_light_dark`
+    /// would take a `light-dark()` of legacy colours as their bytes, losing
+    /// a `none` or a hue) and a modern one wait to be interned; anything
+    /// else is what `parse_light_dark` reads (a role, a reference, a
+    /// profile's colour, a pair of legacy colours: none is a modern colour).
+    fn read(text: &str) -> Option<StopColour> {
+        if let Some(colour) = crate::style::theme::resolved(text, StopColour::read) {
+            return colour;
+        }
+        let wide = crate::style::wide::value;
+        if let Some(value) = wide(text, true).or_else(|| wide(text, false)) {
+            return Some(StopColour::Wide(value, text.into()));
+        }
+        ColorValue::parse_light_dark(text)
+            .or_else(|| Color::parse(text).map(ColorValue::Fixed))
+            .map(StopColour::Ready)
+    }
+
+    /// The colour, interned. A legacy one the full table refuses is its
+    /// 8-bit colour; a modern one is refused.
+    fn admit(self) -> Result<ColorValue, &'static str> {
+        match self {
+            StopColour::Ready(colour) => Ok(colour),
+            StopColour::Wide(value, text) => {
+                let legacy = value.modern == [false; 2];
+                let bytes = || {
+                    ColorValue::parse_light_dark(&text)
+                        .or_else(|| Color::parse(&text).map(ColorValue::Fixed))
+                };
+                (crate::style::wide::admit(value))
+                    .or_else(|| legacy.then(bytes).flatten())
+                    .ok_or(BAD_STOP)
+            }
+        }
+    }
+}
+
 /// One `*-gradient()` call.
-fn one_gradient(css: &str, extra_mask: u8) -> Result<Gradient, &'static str> {
+fn one_gradient(css: &str) -> Result<Parsed, &'static str> {
     let css = css.trim();
     let lower = css.to_ascii_lowercase();
     for (prefix, why) in REFUSED {
@@ -347,33 +425,24 @@ fn one_gradient(css: &str, extra_mask: u8) -> Result<Gradient, &'static str> {
     }
     let first = first || interpolation.is_some();
     let conic = matches!(kind, GradientKind::Conic { .. });
-    let radial = matches!(kind, GradientKind::Radial { .. });
-    let (stops, interpolation, modern_schemes) = stops(
-        &args[usize::from(first)..],
-        conic,
-        radial,
-        interpolation,
-        extra_mask,
-    )?;
-    debug_assert!(
-        modern_schemes <= 2
-            && (interpolation.is_none() || modern_schemes == 0)
-            && (modern_schemes == 0
-                || stops
-                    .iter()
-                    .any(|s| matches!(s.color, ColorValue::LightDark(..))))
-    );
-    Ok(Gradient {
+    let stops = stops(&args[usize::from(first)..], conic)?;
+    if matches!(kind, GradientKind::Radial { .. })
+        && stops
+            .iter()
+            .any(|s| s.unit == StopUnit::Px && s.at.is_some_and(|at| at < 0.0))
+    {
+        return Err("negative radial length stops are not implemented");
+    }
+    Ok(Parsed {
         repeating: lower.starts_with("repeating-linear-gradient"),
         kind,
         stops,
         interpolation,
-        modern_schemes,
     })
 }
 
 impl Gradient {
-    /// Wire text retaining native colour references and per-scheme interpolation.
+    /// Wire text retaining native colour references.
     pub fn wire(&self) -> String {
         self.text(ColorText::Wire)
     }
@@ -432,29 +501,13 @@ impl Gradient {
                 position(&mut out, &at);
             }
         }
-        debug_assert!(self.modern_schemes <= 2);
         if let Some(how) = self.interpolation {
             out.push(' ');
             out.push_str(&how.css());
         }
-        let mark_dark = (self.interpolation.is_none() && matches!(self.modern_schemes, 1 | 2))
-            .then_some(self.modern_schemes == 2);
-        let mark_stop = mark_dark.and_then(|_| {
-            self.stops
-                .iter()
-                .position(|s| matches!(s.color, ColorValue::LightDark(..)))
-        });
-        let mut marked = mark_dark.is_none();
-        for (i, stop) in self.stops.iter().enumerate() {
+        for stop in &self.stops {
             out.push_str(", ");
-            if !marked
-                && mark_stop == Some(i)
-                && mark_scheme_color(&mut out, stop.color, mark_dark.unwrap())
-            {
-                marked = true;
-            } else {
-                color_text(&mut out, stop.color, mode);
-            }
+            color_text(&mut out, stop.color, mode);
             match stop.unit {
                 StopUnit::Auto => {}
                 StopUnit::Percent => {
@@ -465,7 +518,6 @@ impl Gradient {
                 }
             }
         }
-        debug_assert!(marked);
         out.push(')');
         out
     }
@@ -474,7 +526,6 @@ impl Gradient {
     /// change must repaint it.
     pub fn is_scheme_aware(&self) -> bool {
         self.stops.iter().any(|s| s.color.is_scheme_aware())
-            || (self.interpolation.is_none() && matches!(self.modern_schemes, 1 | 2))
     }
 
     /// The stops under an appearance, positions as fractions 0–1, the
@@ -530,9 +581,6 @@ impl Gradient {
         wide: Lookup<'_>,
     ) -> Option<exact_color::Interpolation> {
         self.interpolation.or_else(|| {
-            if self.modern_schemes & (1 << u8::from(dark)) != 0 {
-                return Some(exact_color::Interpolation::OKLAB);
-            }
             let half = |c: ColorValue| match c {
                 ColorValue::Wide(id) => wide(id).map(|w| {
                     let dark = dark && w.dark.is_some();
@@ -803,22 +851,6 @@ fn corner(dx: &(f32, f32), dy: &(f32, f32), pick: fn(f32, f32) -> f32) -> f32 {
 
 fn hex(out: &mut String, c: Color) {
     let _ = write!(out, "#{:08x}", c.0);
-}
-
-fn mark_scheme_color(out: &mut String, color: ColorValue, dark: bool) -> bool {
-    let ColorValue::LightDark(l, d) = color else {
-        return false;
-    };
-    let srgb = |c: Color| {
-        let ch = [c.r(), c.g(), c.b()].map(|v| f64::from(v) / 255.0);
-        exact_color::Wide::new(exact_color::Space::Srgb, ch, f64::from(c.a()) / 255.0).css()
-    };
-    let mut h = String::new();
-    hex(&mut h, if dark { l } else { d });
-    let m = srgb(if dark { d } else { l });
-    let (a, b) = if dark { (h, m) } else { (m, h) };
-    let _ = write!(out, "light-dark({a}, {b})");
-    true
 }
 
 /// Where a value's text goes: the browser, or the wire, which keeps a
@@ -1127,153 +1159,8 @@ fn position(words: &[&str]) -> Result<[Length; 2], &'static str> {
     }
 }
 
-/// Compacts `light-dark()` with one exact-byte `color(srgb …)` arm and one
-/// exact-byte legacy arm into `ColorValue::LightDark` plus a scheme mask
-/// (`1` light, `2` dark), keeping wire round-trips out of the wide table.
-fn compact_stop(text: &str) -> Option<(ColorValue, u8)> {
-    let (a, b) = exact_color::light_dark(text.trim())?;
-    let half = |t: &str| match exact_color::parse(t)? {
-        exact_color::Parsed::Wide(w) => Some((crate::style::wide::exact_srgb8(&w)?, true)),
-        exact_color::Parsed::Legacy(_, w) => Some((crate::style::wide::exact_srgb8(&w)?, false)),
-        exact_color::Parsed::Current => None,
-    };
-    let ((l, lm), (d, dm)) = (half(a)?, half(b)?);
-    (lm ^ dm).then_some((
-        ColorValue::LightDark(l, d),
-        u8::from(lm) | (u8::from(dm) << 1),
-    ))
-}
-
-const BAD_STOP_COLOR: &str = "a stop's colour is a CSS colour (hex, `rgb()`, `hsl()`, `hwb()`, a named colour, `transparent`) or `light-dark(a, b)`";
-
-enum StopColor {
-    Ready(ColorValue, u8),
-    PendingWide {
-        text: String,
-        legacy: bool,
-        modern: [bool; 2],
-    },
-}
-
-/// Matches `wide::parse_written` (`legacy = true`) or `wide::parse_wide`
-/// (`legacy = false`) without allocating a wide-colour table slot yet.
-fn classify_wide(text: &str, legacy: bool) -> Option<StopColor> {
-    let trimmed = text.trim();
-    let arm = |t: &str| match exact_color::parse(t)? {
-        exact_color::Parsed::Wide(_) => Some((true, false)),
-        exact_color::Parsed::Legacy(c, w) => {
-            let srgb = [c.r, c.g, c.b].map(|v| f64::from(v) / 255.0);
-            Some((
-                false,
-                w != exact_color::Wide::new(exact_color::Space::Srgb, srgb, c.a),
-            ))
-        }
-        exact_color::Parsed::Current => None,
-    };
-    let modern = if let Some((a, b)) = exact_color::light_dark(trimmed) {
-        let ((am, au), (bm, bu)) = (arm(a)?, arm(b)?);
-        let wanted = if legacy {
-            !am && !bm && (au || bu)
-        } else {
-            am || bm
-        };
-        wanted.then_some([am, bm])?
-    } else {
-        match (legacy, arm(trimmed)?) {
-            (false, (true, _)) => [true, true],
-            (true, (false, true)) => [false, false],
-            _ => return None,
-        }
-    };
-    Some(StopColor::PendingWide {
-        text: trimmed.to_string(),
-        legacy,
-        modern,
-    })
-}
-
-/// When a layer holds a resolved `color-mix()` (`mask != 0`), keeps a legacy
-/// `light-dark()` stop with fractional alpha in the wide table by marking the
-/// mixed scheme(s) as `color(srgb …)` instead of letting `parse_pair` round
-/// the alpha to 8 bits.
-fn promote_fractional_alpha_pair(text: &str, mask: u8) -> Option<StopColor> {
-    let (a, b) = exact_color::light_dark(text.trim())?;
-    let unrounded_alpha = |t: &str| match exact_color::parse(t)? {
-        exact_color::Parsed::Legacy(_, w) => Some(crate::style::wide::exact_srgb8(&w).is_none()),
-        _ => None,
-    };
-    if !(unrounded_alpha(a)? || unrounded_alpha(b)?) {
-        return None;
-    }
-    let (marked, modern) = mark_scheme_arms(text, mask)?;
-    Some(StopColor::PendingWide {
-        text: marked,
-        legacy: false,
-        modern,
-    })
-}
-
-/// Parses one gradient stop's colour, resolving bound theme entries first so
-/// tokens compact identically to literals and deferring wide-slot interning.
-fn parse_stop(text: &str, compact: bool, extra_mask: u8) -> Option<StopColor> {
-    let start = text.trim_start();
-    if start.starts_with('#') {
-        return Color::parse(text).map(|c| StopColor::Ready(ColorValue::Fixed(c), 0));
-    }
-    if let Some(resolved) = crate::style::theme::resolved(text, |v| parse_stop(v, compact, 0)) {
-        return resolved;
-    }
-    let ready = |c| StopColor::Ready(c, 0);
-    if start.starts_with("-exact-platform-color(") {
-        return crate::style::roles::parse_platform(text).map(ready);
-    }
-    if start
-        .get(..8)
-        .is_some_and(|s| s.eq_ignore_ascii_case("color(--"))
-    {
-        return crate::style::profiled::parse_profiled(text).map(ready);
-    }
-    compact
-        .then(|| compact_stop(text))
-        .flatten()
-        .map(|(c, m)| StopColor::Ready(c, m))
-        .or_else(|| classify_wide(text, true))
-        .or_else(|| {
-            (extra_mask != 0)
-                .then(|| promote_fractional_alpha_pair(text, extra_mask))
-                .flatten()
-        })
-        .or_else(|| crate::style::roles::role(text).map(|r| ready(ColorValue::Role(r))))
-        .or_else(|| ColorValue::parse_pair(text).map(ready))
-        .or_else(|| classify_wide(text, false))
-        .or_else(|| Color::parse(text).map(|c| ready(ColorValue::Fixed(c))))
-}
-
-fn mark_scheme_arms(text: &str, mask: u8) -> Option<(String, [bool; 2])> {
-    debug_assert!((1..=3).contains(&mask));
-    let (a, b) = exact_color::light_dark(text.trim())?;
-    let side = |t: &str, mark: bool| match exact_color::parse(t)? {
-        exact_color::Parsed::Wide(_) => Some((t.to_string(), true)),
-        exact_color::Parsed::Legacy(_, w) if mark => {
-            (w.space == exact_color::Space::Srgb).then(|| (w.css(), true))
-        }
-        exact_color::Parsed::Legacy(..) => Some((t.to_string(), false)),
-        exact_color::Parsed::Current => None,
-    };
-    let ((la, lm), (da, dm)) = (side(a, mask & 1 != 0)?, side(b, mask & 2 != 0)?);
-    Some((format!("light-dark({la}, {da})"), [lm, dm]))
-}
-
-/// Stops with CSS's fix-up (CSS Images 3 §3.5.3): the first defaults to
-/// 0%, the last to 100%, a position before an earlier one moves up to it,
-/// and the rest share their gaps evenly.
-fn stops(
-    args: &[&str],
-    conic: bool,
-    radial: bool,
-    mut interpolation: Option<exact_color::Interpolation>,
-    extra_mask: u8,
-) -> Result<(Vec<Stop>, Option<exact_color::Interpolation>, u8), &'static str> {
+/// The stops as written, each colour read and each position checked.
+fn stops(args: &[&str], conic: bool) -> Result<Vec<WrittenStop>, &'static str> {
     // A conic stop's position may be an angle: its share of the turn.
     let percent = |w: &str| -> Option<f32> {
         if let Some(p) = w.strip_suffix('%') {
@@ -1281,9 +1168,7 @@ fn stops(
         }
         conic.then(|| angle(w)).flatten().map(|deg| deg / 3.6)
     };
-    let compact = interpolation.is_none();
-    let mut authored = Vec::new();
-    let mut total = 0usize;
+    let mut authored: Vec<WrittenStop> = Vec::new();
     for arg in args {
         let words = split_top(arg, ' ');
         let mut split = words.len();
@@ -1296,15 +1181,17 @@ fn stops(
         if split == 0 {
             return Err("colour hints (a lone position between stops) are not implemented");
         }
-        let color =
-            parse_stop(&words[..split].join(" "), compact, extra_mask & 3).ok_or(BAD_STOP_COLOR)?;
+        let color = StopColour::read(&words[..split].join(" ")).ok_or(BAD_STOP)?;
         // LLP 1100 D3: nothing converts a profile's colour, so nothing mixes it.
-        if matches!(color, StopColor::Ready(ColorValue::Profiled(_), _)) {
+        if matches!(color, StopColour::Ready(ColorValue::Profiled(_))) {
             return Err("a color in a profile's space (`color(--name …)`) is drawn by the platform and never mixed: not in a gradient");
         }
-        let mut positions = Vec::with_capacity(words.len().saturating_sub(split).max(1));
         if split == words.len() {
-            positions.push((None, StopUnit::Auto));
+            authored.push(WrittenStop {
+                color: color.clone(),
+                at: None,
+                unit: StopUnit::Auto,
+            });
         }
         for w in &words[split..] {
             let lower = w.to_ascii_lowercase();
@@ -1325,98 +1212,20 @@ fn stops(
             } else {
                 return Err("a conic stop's position is a percentage or an angle");
             };
-            positions.push((Some(n), unit));
-        }
-        total += positions.len();
-        authored.push((color, positions));
-    }
-    if total < 2 {
-        return Err("a gradient needs at least two colour stops");
-    }
-    if total > MAX_STOPS {
-        return Err("a gradient takes at most 64 colour stops");
-    }
-    if radial
-        && authored
-            .iter()
-            .flat_map(|(_, p)| p)
-            .any(|&(at, u)| u == StopUnit::Px && at.unwrap_or(0.0) < 0.0)
-    {
-        return Err("negative radial length stops are not implemented");
-    }
-    let (already, compacted) = authored.iter().fold((0u8, 0u8), |(a, m), (c, _)| match c {
-        StopColor::PendingWide { modern, .. } => {
-            (a | u8::from(modern[0]) | (u8::from(modern[1]) << 1), m)
-        }
-        StopColor::Ready(_, mask) => (a, m | *mask),
-    });
-    let needed = (compacted | (extra_mask & 3)) & !already;
-    let modern_schemes = if interpolation.is_some() || needed == 0 {
-        0
-    } else if (needed | already) == 3 {
-        interpolation = Some(exact_color::Interpolation::OKLAB);
-        0
-    } else if authored
-        .iter()
-        .any(|(c, _)| matches!(c, StopColor::Ready(ColorValue::LightDark(..), _)))
-    {
-        needed
-    } else if let Some((c, _)) = authored
-        .iter_mut()
-        .find(|(c, _)| matches!(c, StopColor::Ready(ColorValue::Fixed(_), _)))
-    {
-        if let StopColor::Ready(ColorValue::Fixed(fixed), _) = *c {
-            *c = StopColor::Ready(ColorValue::LightDark(fixed, fixed), 0);
-        }
-        needed
-    } else {
-        let mut marked = false;
-        for (c, _) in &mut authored {
-            if let StopColor::PendingWide {
-                text,
-                legacy,
-                modern,
-            } = c
-            {
-                if let Some((rewritten, m)) = mark_scheme_arms(text, needed) {
-                    *text = rewritten;
-                    *legacy = false;
-                    *modern = m;
-                    marked = true;
-                    break;
-                }
-            }
-        }
-        if !marked {
-            return Err(BAD_STOP_COLOR);
-        }
-        0
-    };
-    let mut stops = Vec::with_capacity(total);
-    for (color, positions) in authored {
-        let color = match color {
-            StopColor::Ready(c, _) => c,
-            StopColor::PendingWide { text, legacy, .. } => if legacy {
-                crate::style::wide::parse_written(&text)
-                    .or_else(|| ColorValue::parse_pair(&text))
-                    .or_else(|| Color::parse(&text).map(ColorValue::Fixed))
-            } else {
-                crate::style::wide::parse_wide(&text)
-            }
-            .ok_or(BAD_STOP_COLOR)?,
-        };
-        for (at, unit) in positions {
-            stops.push(Stop {
-                color,
-                at: at.unwrap_or(0.0),
+            authored.push(WrittenStop {
+                color: color.clone(),
+                at: Some(n),
                 unit,
             });
         }
     }
-    if !stops.iter().any(|s| s.unit == StopUnit::Px) {
-        fix_up(&mut stops);
+    if authored.len() < 2 {
+        return Err("a gradient needs at least two colour stops");
     }
-    Ok((stops, interpolation, modern_schemes))
+    if authored.len() > MAX_STOPS {
+        return Err("a gradient takes at most 64 colour stops");
+    }
+    Ok(authored)
 }
 
 /// CSS Images 3 §3.4.3, after every position has the same unit.

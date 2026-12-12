@@ -1,8 +1,9 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // LLP 1016.000 D11 on the JS target: a WebSocket, event or byte stream with `exactIdleTimeout` ends as a Timeout when
 // nothing has arrived for that long, in real time. The peer's socket answers `talk` with a message every 100 ms, `once`

@@ -176,9 +176,14 @@ impl Input {
                 now_ms,
                 Some(time),
             ),
-            Pointed::Wheel { lines, x, y } => {
+            Pointed::Wheel {
+                lines,
+                touchpad,
+                x,
+                y,
+            } => {
                 let line = if lines { SCROLL_LINE } else { 1. };
-                self.wheel(presenter, window, (x * line, y * line), now_ms);
+                self.wheel(presenter, window, (x * line, y * line), touchpad, now_ms);
                 Ok(())
             }
             Pointed::Lost => presenter.pointer_lost(now_ms),
@@ -375,14 +380,16 @@ impl Input {
                 )?;
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(dx, dy) => (-dx * SCROLL_LINE, -dy * SCROLL_LINE),
+                let (delta, touchpad) = match delta {
+                    MouseScrollDelta::LineDelta(dx, dy) => {
+                        ((-dx * SCROLL_LINE, -dy * SCROLL_LINE), false)
+                    }
                     MouseScrollDelta::PixelDelta(position) => {
                         let position = position.to_logical::<f32>(window.scale_factor());
-                        (-position.x, -position.y)
+                        ((-position.x, -position.y), true)
                     }
                 };
-                self.wheel(presenter, window, (dx, dy), now_ms);
+                self.wheel(presenter, window, delta, touchpad, now_ms);
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 sync_modifiers(presenter, modifiers.state())
@@ -601,17 +608,32 @@ impl Input {
         &mut self,
         presenter: &mut Presenter<D>,
         window: &Window,
-        (dx, dy): (f32, f32),
+        delta: (f32, f32),
+        touchpad: bool,
         now_ms: f64,
     ) {
         self.previous_click = None;
         if !pointer_mapped(presenter, window) {
             return;
         }
+        self.deliver_wheel(presenter, delta, touchpad, now_ms);
+    }
+
+    fn deliver_wheel<D: DataSource>(
+        &mut self,
+        presenter: &mut Presenter<D>,
+        (dx, dy): (f32, f32),
+        touchpad: bool,
+        now_ms: f64,
+    ) {
         if let Some((x, y)) = self.pointer {
             presenter.person(now_ms, |p| {
                 if !p.web_wheel(x, y, dx, dy) {
-                    p.wheel_at(x, y, dx, dy);
+                    if touchpad {
+                        p.touchpad_at(x, y, dx, dy);
+                    } else {
+                        p.wheel_at(x, y, dx, dy);
+                    }
                 }
             });
         }
@@ -848,6 +870,7 @@ mod tests {
             2,
             Pointed::Wheel {
                 lines: true,
+                touchpad: false,
                 x: 0.,
                 y: 1.
             }
@@ -1333,10 +1356,10 @@ mod tests {
         let (ox, oy, ow, oh) = presenter.rect_of(other).unwrap();
         input.pointer = Some((ox + ow / 2., oy + oh / 2.));
         input
-            .button_in_act(&mut presenter, true, 1, true, 10.)
+            .button_in_act(&mut presenter, true, 1, true, 10., None)
             .unwrap();
         input
-            .button_in_act(&mut presenter, true, 1, false, 11.)
+            .button_in_act(&mut presenter, true, 1, false, 11., None)
             .unwrap();
         let heard = presenter
             .access_tree()
@@ -1384,5 +1407,54 @@ mod tests {
             "{heard}"
         );
         assert_eq!(named(editor).value, "日!あい");
+    }
+
+    #[test]
+    fn wayland_touchpad_frames_rest_at_nearest_while_wheel_frames_flick() {
+        let plan = contract::compile(
+            r#"component App
+  view
+    scroll testId="pager" width=400 height=400 scroll-snap-type="y mandatory"
+      column
+        for i in [0, 1, 2] key=i
+          view width=400 height=400 flex-shrink=0 scroll-snap-align="start"
+"#,
+        )
+        .unwrap();
+        let (mut presenter, error) = Presenter::boot_with(
+            &plan.encode(),
+            (),
+            (400., 400.),
+            1.,
+            Default::default(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        presenter.frame();
+        let pager = view(&presenter, "pager");
+        let mut input = Input {
+            pointer: Some((200., 200.)),
+            ..Default::default()
+        };
+        let mut t = presenter.host().now();
+        // Touchpad nudge (5 x 4 pt = 20 pt) springs back to 0.
+        for _ in 0..5 {
+            t += 8.;
+            presenter.advance(t);
+            input.deliver_wheel(&mut presenter, (0., 4.), true, t);
+        }
+        t += 100.;
+        presenter.advance(t);
+        assert_eq!(presenter.scroll_of(pager).1, 0.);
+        // Mouse wheel fine ticks (5 x 4 pt = 20 pt) advance to page 1 (400).
+        for _ in 0..5 {
+            t += 8.;
+            presenter.advance(t);
+            input.deliver_wheel(&mut presenter, (0., 4.), false, t);
+        }
+        t += 100.;
+        presenter.advance(t);
+        assert_eq!(presenter.scroll_of(pager).1, 400.);
     }
 }

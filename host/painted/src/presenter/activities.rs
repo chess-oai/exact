@@ -8,7 +8,7 @@ use super::*;
 
 /// Whether the bake mapped any activity to Android (`reach.androidActivities`).
 pub(super) fn mapped(compat: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(compat).is_ok_and(|c| {
+    crate::compat_json(compat).is_ok_and(|c| {
         c["reach"]["androidActivities"]
             .as_array()
             .is_some_and(|a| !a.is_empty())

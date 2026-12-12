@@ -9,6 +9,8 @@ import CoreGraphics
 
 /// What the core asks of a presenter's sticky boxes.
 package protocol StickyHosting: AnyObject {
+    /// Whether the session currently tracks no sticky boxes.
+    var isEmpty: Bool { get }
     /// A box's constraint, from its `sticky` op.
     func apply(_ id: UInt32, _ payload: [String: Any])
     func forget(_ id: UInt32)
@@ -26,6 +28,7 @@ package protocol StickyHosting: AnyObject {
 
 /// No sticky boxes.
 package final class NoStickies: StickyHosting {
+    package var isEmpty: Bool { true }
     package init() {}
     package func apply(_ id: UInt32, _ payload: [String: Any]) {}
     package func forget(_ id: UInt32) {}

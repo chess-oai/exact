@@ -4,9 +4,9 @@ import UIKit
 import ExactKit
 
 extension NodeView {
-    /// Restyle a Markdown editor's storage for its text and selection.
+    /// Restyle a Markdown or plain-atom editor's storage for its text and selection.
     func markdownRestyle(selectionMoved: Bool = false) {
-        guard props["markup"] == "markdown", let f = textArea as? TextArea, let t = text, let editor = f.markup as? MarkupEditor, f.markedTextRange == nil else { return }
+        guard usesAtomMarkup, let f = textArea as? TextArea, let t = text, let editor = f.markup as? MarkupEditor, f.markedTextRange == nil else { return }
         var look = MarkupEditor.Look(
             font: { size, weight, family, italic in t.font(size: size, weight: weight, family: family, italic: italic) },
             size: number("font_size", PageFacts.defaultRootFontSize), weight: Int(number("font_weight", 400)), family: Int(number("font_family")),
@@ -17,8 +17,9 @@ extension NodeView {
         look.atoms = markdownAtoms
         look.atoms.hovered = f.hoveredAtom ?? -1
         look.node = self
-        look.paragraphDirs = props["paragraphDirs"] ?? ""
+        look.paragraphDirs = isMarkdown ? (props["paragraphDirs"] ?? "") : ""
         look.rtl = markdownRTL
+        look.alignment = markupAlignment
         if let content = f.textLayoutManager?.textContentManager as? NSTextContentStorage, content.delegate !== editor { content.delegate = editor }
         // A field without the focus shows no block's syntax, while keeping
         // its selection for inline-atom `:checked` styling.
@@ -160,6 +161,10 @@ extension NodeView {
 
     func markdownMenu(_ textView: UITextView, editMenuForTextIn range: NSRange, suggestedActions: [UIMenuElement]) -> UIMenu? {
         guard let f = textView as? TextArea, (f.markup is MarkupEditor) else { return nil }
+        guard isMarkdown else {
+            guard range.length > 0 else { return nil }
+            return UIMenu(children: suggestedActions + [UIAction(title: "Copy Plain Text") { [weak f] _ in f?.copyPlainText() }])
+        }
         var actions: [UIMenuElement] = []
         #if !os(tvOS)
         if f.isEditable, f.markedTextRange == nil {

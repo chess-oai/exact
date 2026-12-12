@@ -50,6 +50,15 @@ mod vnc_auth;
 #[cfg(target_os = "linux")]
 mod window;
 #[cfg(all(test, unix, not(any(target_os = "linux", target_os = "android"))))]
+#[path = "window/bounds.rs"]
+mod window_bounds;
+#[cfg(all(test, unix, not(any(target_os = "linux", target_os = "android"))))]
+#[path = "window/fullscreen.rs"]
+mod window_fullscreen;
+#[cfg(all(test, unix, not(any(target_os = "linux", target_os = "android"))))]
+#[path = "window/pointing.rs"]
+mod window_pointing;
+#[cfg(all(test, unix, not(any(target_os = "linux", target_os = "android"))))]
 #[path = "window/spec.rs"]
 mod window_spec;
 #[cfg(all(test, unix, not(any(target_os = "linux", target_os = "android"))))]
@@ -200,8 +209,7 @@ pub fn run_config<D: DataSource + Default>(config: &mut Config, started: Instant
         let [w, h] = config.output_rotation.size([config.size.0, config.size.1]);
         config.size = (w, h);
         // @ref LLP 1178 D6 — the one display is the headless buffer.
-        let screen = exact_painted::desktop::FullScreen::headless();
-        exact_painted::desktop::install_displays(std::rc::Rc::new(screen));
+        exact_painted::desktop::install_headless_displays();
         return exact_painted::app::run_headless::<D>(config, started, None);
     }
     #[cfg(target_os = "linux")]

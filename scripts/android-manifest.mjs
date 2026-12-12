@@ -42,7 +42,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { resolve } from 'node:path';
 import { grantBeside } from './grant-advice.mjs';
 import { implementationFor, moduleInterfaces } from '../js/bake/src/typescript.mjs';
-import { EXACT_PATHS, androidAuthCallbacks } from './links.mjs';
+import { EXACT_PATHS, androidAuthCallbacks, rawAndroidWebCredentials } from './links.mjs';
 import { mavenRepositoryProblems, normalizeMavenRepositories } from './android-maven.mjs';
 
 /** The broadcasts a package's receiver may name: the boot, the package replaced, the clock and zone, the exact-alarm
@@ -74,6 +74,42 @@ export function extensionFactories(bound) {
     return `        ${JSON.stringify(pkg.extension)} to ${factory},`;
   });
 }
+
+/** Firebase libraries added to `@exact/calls` under `device.calls-push` when `@exact/push` is absent (LLP 1133.033 D12). */
+export const CALLS_PUSH_MAVEN = [
+  'com.google.firebase:firebase-messaging:26.0.1',
+  'com.google.android.gms:play-services-base:18.9.0',
+];
+
+/** Augment `@exact/calls` when `device.calls-push` is active: adds `android-push/` Kotlin sources,
+ * `dev.exact.calls_push=true` meta-data, and—when `@exact/push` is not bound—standalone `CallsPushService` + FCM libs. */
+export function withCallsPush(bound, callsPush) {
+  if (!callsPush) return bound;
+  const hasPush = bound.some(b => b.extension === 'push');
+  return bound.map(b => {
+    if (b.extension !== 'calls') return b;
+    const pushDir = b.dirs?.[0] ? resolve(b.dirs[0], '../android-push') : null;
+    const dirs = pushDir && existsSync(pushDir) && !b.dirs.includes(pushDir) ? [...b.dirs, pushDir] : (b.dirs ?? []);
+    const maven = hasPush ? b.maven : [...new Set([...(b.maven ?? []), ...CALLS_PUSH_MAVEN])];
+    const base = b.manifest ?? {};
+    const metadata = [...(base.metadata ?? []), { name: 'dev.exact.calls_push', value: 'true' },
+      ...(hasPush ? [] : [{ name: 'firebase_messaging_auto_init_enabled', value: 'false' },
+        { name: 'firebase_messaging_installation_id_enabled', value: 'false' }])];
+    const services = hasPush ? base.services
+      : [...(base.services ?? []), { name: 'exact.calls.CallsPushService', actions: ['com.google.firebase.MESSAGING_EVENT'] }];
+    return { ...b, dirs, maven, callsPush: true, manifest: { ...base, ...(services ? { services } : {}), metadata } };
+  });
+}
+
+/** Optional `ExtensionRoster` overrides for host-side `@exact/calls` cold push and FCM token lookup. */
+export const callsRosterOverrides = bound => {
+  const calls = bound.find(b => b.extension === 'calls');
+  if (!calls) return [];
+  return [
+    '    override val callsCarrier: dev.exact.canvas.CallsPushCarrier = exact.calls.CallsCarrier',
+    ...(calls.callsPush ? ['    override val callsPushToken: dev.exact.canvas.CallsPushTokenProvider = exact.calls.CallsFcm'] : []),
+  ];
+};
 
 /** Emitted beside the roster of an APK that defers ML Kit. Google's manual initializer runs once per process. */
 export const mlKitInitializer = bound => defersMlKit(bound) ? ['', `object ExactMlKit {
@@ -116,6 +152,7 @@ export const LIBRARY_SERVICES = new Map([['com.google.firebase.MESSAGING_EVENT',
  * app's default channel and its `exact_notification` drawable, `android-channels.mjs`'). */
 export const METADATA = new Map([
   ['com.google.android.gms.wallet.api.enabled', { value: 'true' }],
+  ['dev.exact.calls_push', { value: 'true' }],
   ['firebase_messaging_auto_init_enabled', { value: 'false' }],
   ['firebase_messaging_installation_id_enabled', { value: 'false' }],
   ['com.google.firebase.messaging.default_notification_channel_id', { value: 'default' }],
@@ -375,7 +412,7 @@ export function androidHostProblems(android, appDir) {
 }
 
 /** Native source comparisons use the app's declarations. The installed names come from Gradle's merge. */
-export function androidHostMetadata({ permissions = [], backupExclude = [], removeProviders = [], callbacks = [], mavenRepositories = [], ...host } = {}) {
+export function androidHostMetadata({ permissions = [], backupExclude = [], removeProviders = [], callbacks = [], mavenRepositories = [], webCredentials = [], ...host } = {}) {
   const excludes = [...new Map(backupExclude.filter(e => !(e?.domain === BUILTIN_BACKUP_EXCLUDE.domain && e?.path === BUILTIN_BACKUP_EXCLUDE.path))
     .map(e => [`${e.domain}\0${e.path}`, { domain: e.domain, path: e.path }])).values()]
     .sort((a, b) => a.domain.localeCompare(b.domain) || a.path.localeCompare(b.path));
@@ -384,6 +421,7 @@ export function androidHostMetadata({ permissions = [], backupExclude = [], remo
     .map(c => ({ role: c.role, class: c.class }))
     .sort((a, b) => a.role.localeCompare(b.role) || a.class.localeCompare(b.class));
   const repos = normalizeMavenRepositories(mavenRepositories);
+  const credentials = rawAndroidWebCredentials({ host: { android: { webCredentials } } }).map(c => c.host);
   return {
     ...host,
     ...(permissions.length ? { permissions: [...new Set(permissions)].sort() } : {}),
@@ -391,6 +429,7 @@ export function androidHostMetadata({ permissions = [], backupExclude = [], remo
     ...(removeProviders.length ? { removeProviders: [...new Set(removeProviders)].sort() } : {}),
     ...(sortedCallbacks.length ? { callbacks: sortedCallbacks } : {}),
     ...(repos.length ? { mavenRepositories: repos } : {}),
+    ...(credentials.length ? { webCredentials: credentials } : {}),
   };
 }
 
@@ -708,6 +747,34 @@ export function withProtocolHandlers(fragment, manifest, distributed = false) {
   return onMainActivity(fragment, [...schemes].flatMap(viewFilter), metadata);
 }
 
+/** Digital Asset Links `asset_statements` string resource for `host.android.webCredentials`, linking the APK back to
+ * each host's `/.well-known/assetlinks.json` for Google Password Manager credential sharing. */
+export function assetStatementsXml(hosts) {
+  const json = JSON.stringify(hosts.map(({ origin }) => ({ include: `${origin}/.well-known/assetlinks.json` })));
+  // Android's string resource parser treats unescaped quotes and apostrophes as syntax characters.
+  const value = escape(json.replaceAll('\\', '\\\\')).replaceAll('&quot;', '\\"').replaceAll("'", "\\'");
+  return `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="exact_asset_statements" translatable="false">${value}</string>\n</resources>\n`;
+}
+
+/** Write generated `asset_statements` string resources when `host.android.webCredentials` is declared and return
+ * `-PassetStatementsResDir=…` (or `[]` when absent). */
+export function assetStatementsArgs(manifest, appBuildDir) {
+  const resDir = resolve(appBuildDir, 'asset-statements/res');
+  rmSync(resDir, { recursive: true, force: true });
+  const hosts = rawAndroidWebCredentials(manifest);
+  if (!hosts.length) return [];
+  mkdirSync(resolve(resDir, 'values'), { recursive: true });
+  writeFileSync(resolve(resDir, 'values/exact_asset_statements.xml'), assetStatementsXml(hosts));
+  return [`-PassetStatementsResDir=${resDir}`];
+}
+
+/** Attach `<meta-data android:name="asset_statements" android:resource="@string/exact_asset_statements" />` when
+ * `host.android.webCredentials` declares web credential hosts. */
+export function withAssetStatements(fragment, hosts = []) {
+  if (!hosts.length) return fragment;
+  return withMetaData(fragment, ['        <meta-data android:name="asset_statements" android:resource="@string/exact_asset_statements" />']);
+}
+
 /** The App Links on the app's activity (LLP 1038 D8): for each claimed host (`androidLinkFilters`), an `autoVerify`
  * https filter, which Android opens in the app once the host's `/.well-known/assetlinks.json` names it, the link's path
  * its location. From Android 15 (API 35) `<uri-relative-filter-group android:allow="false">` leaves each excluded
@@ -718,18 +785,23 @@ export function withProtocolHandlers(fragment, manifest, distributed = false) {
 export function withAppLinks(fragment, filters = []) {
   if (!filters.length) return fragment;
   const group = (allow, data) => [`                <uri-relative-filter-group${allow ? '' : ' android:allow="false"'}>`, `                    <data ${data} />`, '                </uri-relative-filter-group>'];
-  const pathData = (p) => p.endsWith(EXACT_PATHS) ? `android:pathPrefix="${escape(p)}"` : `android:path="${escape(p)}"`;
-  const lines = filters.flatMap(({ host, pathPrefix, pathPrefixes = [], paths = [], exclude, allow, allowPrefixes = [], allowPaths = [] }) => {
+  const pathData = (p, exact) => !exact.has(p) && p.endsWith(EXACT_PATHS) ? `android:pathPrefix="${escape(p)}"` : `android:path="${escape(p)}"`;
+  // Android's XML resource parser unescapes backslashes before PatternMatcher reads the pattern (Android, "<data>").
+  const patternAttr = (p) => `android:pathAdvancedPattern="${escape(p.replaceAll('\\', '\\\\'))}"`;
+  const lines = filters.flatMap(({ host, pathPrefix, pathPrefixes = [], paths = [], pathAdvancedPatterns = [], exclude, excludeExact = [], allow, allowPrefixes = [], allowPaths = [], allowAdvancedPatterns = [] }) => {
+    const exact = new Set(excludeExact);
     const outer = [
       ...(pathPrefix ? [`                <data android:pathPrefix="${escape(pathPrefix)}" />`] : []),
       ...pathPrefixes.map((p) => `                <data android:pathPrefix="${escape(p)}" />`),
       ...paths.map((p) => `                <data android:path="${escape(p)}" />`),
+      ...pathAdvancedPatterns.map((p) => `                <data ${patternAttr(p)} />`),
     ];
     const groups = exclude.length ? [
-      ...exclude.flatMap((p) => group(false, pathData(p))),
+      ...exclude.flatMap((p) => group(false, pathData(p, exact))),
       ...(allow ? group(true, `android:pathPrefix="${escape(allow)}"`) : []),
       ...allowPrefixes.flatMap((p) => group(true, `android:pathPrefix="${escape(p)}"`)),
       ...allowPaths.flatMap((p) => group(true, `android:path="${escape(p)}"`)),
+      ...allowAdvancedPatterns.flatMap((p) => group(true, patternAttr(p))),
     ] : [];
     return [
       '            <intent-filter android:autoVerify="true">',

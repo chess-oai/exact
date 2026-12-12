@@ -16,9 +16,10 @@ import { rustRuntime } from '../web/rust-glue.js';
 import { sealEnvelope } from '../../scripts/deploy-signing.mjs';
 import { rustCards } from '../../scripts/rust.mjs';
 import { webEnvelope } from '../web/serve.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const ROOT = resolve(import.meta.dir, '../..');
-const ABI = 18;
+const ABI = 20;
 const chromeTest = need('chrome', chromium().unavailable);
 
 // Minimal Wasm binary encoder for focused import-table tests (no external wat binary required).
@@ -47,17 +48,17 @@ function encodeUnit() {
   return [...buf];
 }
 function encodeNumberReply(val = 0) {
-  // op 2 reply: abi(4) + kind=2(1) + obs=0(1) + topics=0(4) + draws=0(4) + writes=0(4) + readKeys=(1+4) + writtenKeys=(1+4) + ops=0(4) + over=0(1) + why=""(4) + tag=0(1) + numTag=0(1) + f64(8)
-  const buf = new Uint8Array(47), d = new DataView(buf.buffer);
-  d.setUint32(0, ABI, true); buf[4] = 2; buf[37] = 0; buf[38] = 0;
-  d.setFloat64(39, val, true);
+  // op 2 reply: abi(4) + kind=2(1) + obs=0(1) + topics=0(4) + draws=0(4) + facts=0(4) + writes=0(4) + readKeys=(1+4) + writtenKeys=(1+4) + ops=0(4) + over=0(1) + why=""(4) + tag=0(1) + numTag=0(1) + f64(8)
+  const buf = new Uint8Array(51), d = new DataView(buf.buffer);
+  d.setUint32(0, ABI, true); buf[4] = 2; buf[41] = 0; buf[42] = 0;
+  d.setFloat64(43, val, true);
   return [...buf];
 }
 
 // The closed table, in the order `abiModuleWithImports` imports it (function indices 0..3).
 const HOST_TABLE = [['exact_data', 'random'], ['exact_data', 'agent_seed'], ['exact_clock', 'now'], ['exact_clock', 'epoch']];
 
-// Build a valid ABI 12 Wasm module that imports all 4 closed host functions (or only the first `imported`, defining
+// Build a Wasm module that imports all 4 closed host functions (or only the first `imported`, defining
 // the rest in their places, each answering 0) and:
 // - op 0 -> meta("test.imports", "secret.keep k")
 // - op 1/2 -> unit
@@ -467,9 +468,9 @@ test('host/web/rust-glue.js wires closed 4-import table and refuses overlay ambi
   };
   const callReq = req(3, 'valid');
   const replyLen = runtime.call(id, 0, write(callReq));
-  expect(replyLen).toBe(47);
+  expect(replyLen).toBe(51);
   expect(runtime.read(id, 1024, replyLen)).toBe(0);
-  expect(new DataView(mem.buffer, 1024, replyLen).getFloat64(39, true)).toBe(1250);
+  expect(new DataView(mem.buffer, 1024, replyLen).getFloat64(43, true)).toBe(1250);
 
   // Overlay op 5 calling exact_clock.now fails (returns 0xffffffff).
   const overlayReq = req(5, 'valid');

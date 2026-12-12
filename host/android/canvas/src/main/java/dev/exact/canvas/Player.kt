@@ -111,7 +111,7 @@ internal class Player(private val fonts: Map<Int, Font>) {
     }
     private fun restoreMatrix() { current.set(savedMatrices[--matrixDepth].matrix) }
     private val backdropBounds = RectF()
-    private val backdropInv = Matrix()
+    private val backdropShift = Matrix()
     private val sampleValues = FloatArray(9)
 
     /** A backdrop's blurred node, the stream it was built from, and the shift its bounds are in. */
@@ -227,9 +227,9 @@ internal class Player(private val fonts: Map<Int, Font>) {
             c.save()
             c.setMatrix(here)
             path.rewind(); path.addRoundRect(rect, radii, Path.Direction.CW); c.clipPath(path)
-            here.invert(backdropInv)
-            c.concat(backdropInv)
-            c.translate(built.shiftX - shiftX, built.shiftY - shiftY)
+            // Back to this canvas's own coordinates, shifted by the difference between the two replays.
+            backdropShift.setTranslate(built.shiftX - shiftX, built.shiftY - shiftY)
+            c.setMatrix(backdropShift)
             c.drawRenderNode(built.node)
             c.restore()
             return
@@ -278,15 +278,18 @@ internal class Player(private val fonts: Map<Int, Font>) {
         c.setMatrix(here)
         path.rewind(); path.addRoundRect(savedRect, savedRadii, Path.Direction.CW); c.clipPath(path)
         // Back to this canvas's own coordinates, where the node sits at (l, t).
-        here.invert(backdropInv)
-        c.concat(backdropInv)
+        c.setMatrix(identityMatrix)
         c.drawRenderNode(node)
         c.restore()
     }
 
     /** A filter open in a replay (op 53): the canvas it draws into, its node (null when it draws unfiltered), and
-     * the shift before it. */
-    private class Filtered(val outer: Canvas, val node: android.graphics.RenderNode?, val shiftX: Float, val shiftY: Float, val clipBase: Int = 0, val fallback: RectF? = null) {
+     * the shift before it; where its chain runs in the box's space, the node it runs in and that node's space into
+     * the replay's. */
+    private class Filtered(
+        val outer: Canvas, val node: android.graphics.RenderNode?, val shiftX: Float, val shiftY: Float, val clipBase: Int = 0,
+        val fallback: RectF? = null, val inBox: android.graphics.RenderNode? = null, val boxToReplay: Matrix? = null,
+    ) {
         var parentPlacements: ArrayList<PaintedOrigins.Placement>? = null
     }
     private val filters = ArrayList<Filtered>()
@@ -295,21 +298,37 @@ internal class Player(private val fonts: Map<Int, Font>) {
     /**
      * A box's CSS `filter` (op 53 at [at], LLP 1172.023.001 D1): what follows up to its op 54 is recorded into a node
      * at the region's device bounds whose RenderEffect is the chain, as Compose's `Modifier.blur` is. HWUI runs it on
-     * the GPU and keeps the filtered layer until the node is recorded again. The canvas to draw into next.
+     * the GPU and keeps the filtered layer until the node is recorded again. A chain that runs in the box's space
+     * (op 53's k) runs on a second node over the region in that space, k pixels a unit, which draws the first.
+     * The canvas to draw into next.
      */
     private fun filterOpen(c: Canvas, b: IntBuffer, at: Int): Canvas {
         saveMatrix()
         // Before RenderEffect (Android 12) the box draws unfiltered; exact2 sends no filter there.
         if (android.os.Build.VERSION.SDK_INT < 31) { filters.add(Filtered(c, null, shiftX, shiftY, fallback = layerFallback)); return c }
-        val effect = filterEffect(b, at + 6) ?: run { filters.add(Filtered(c, null, shiftX, shiftY, fallback = layerFallback)); return c }
+        // The chain's space: the box's matrix into device pixels, or k pixels a unit of the box's own.
+        val k = f(b, at + 6)
+        current.getValues(values)
+        val effect = (if (k > 0f) filterEffect(b, at + 7, k, 0f, 0f, k) else filterEffect(b, at + 7, values[0], values[1], values[3], values[4]))
+            ?: run { filters.add(Filtered(c, null, shiftX, shiftY, fallback = layerFallback)); return c }
         rect.set(f(b, at + 2), f(b, at + 3), f(b, at + 2) + f(b, at + 4), f(b, at + 3) + f(b, at + 5))
         current.mapRect(backdropBounds, rect)
         val l = Math.floor(backdropBounds.left.toDouble()).toInt(); val t = Math.floor(backdropBounds.top.toDouble()).toInt()
         val node = android.graphics.RenderNode("exact filter")
         node.setPosition(l, t, Math.ceil(backdropBounds.right.toDouble()).toInt(), Math.ceil(backdropBounds.bottom.toDouble()).toInt())
         node.setClipToBounds(true)
-        node.setRenderEffect(effect)
-        filters.add(Filtered(c, node, shiftX, shiftY, matrixDepth, layerFallback))
+        var inBox: android.graphics.RenderNode? = null
+        var boxToReplay: Matrix? = null
+        if (k > 0f) {
+            inBox = android.graphics.RenderNode("exact filter in box").apply {
+                setPosition(Math.floor(rect.left * k.toDouble()).toInt(), Math.floor(rect.top * k.toDouble()).toInt(),
+                    Math.ceil(rect.right * k.toDouble()).toInt(), Math.ceil(rect.bottom * k.toDouble()).toInt())
+                setClipToBounds(true)
+                setRenderEffect(effect)
+            }
+            boxToReplay = Matrix(current).apply { preScale(1f / k, 1f / k) }
+        } else node.setRenderEffect(effect)
+        filters.add(Filtered(c, node, shiftX, shiftY, matrixDepth, layerFallback, inBox, boxToReplay))
         layerFallback = null
         shiftX += l; shiftY += t
         val inner = node.beginRecording()
@@ -327,56 +346,24 @@ internal class Player(private val fonts: Map<Int, Font>) {
         node.endRecording()
         shiftX = open.shiftX; shiftY = open.shiftY
         val outer = open.outer
-        // The node sits at its device bounds in the replay's own coordinates.
-        outer.save(); matrix.reset(); outer.setMatrix(matrix); outer.drawRenderNode(node); outer.restore()
+        val inBox = open.inBox
+        val boxToReplay = open.boxToReplay
+        outer.save()
+        if (inBox == null || boxToReplay == null) {
+            // The node sits at its device bounds in the replay's own coordinates.
+            matrix.reset(); outer.setMatrix(matrix); outer.drawRenderNode(node)
+        } else if (boxToReplay.invert(matrix)) {
+            // Drawn into the box's space, filtered there, and that drawn back under the box's matrix. exact2 sends
+            // no singular matrix (`canvas/filter.rs`).
+            matrix.postTranslate(-inBox.left.toFloat(), -inBox.top.toFloat())
+            val box = inBox.beginRecording()
+            box.setMatrix(matrix); box.drawRenderNode(node)
+            inBox.endRecording()
+            outer.setMatrix(boxToReplay); outer.drawRenderNode(inBox)
+        }
+        outer.restore()
         outer.setMatrix(current)
         return outer
-    }
-
-    /** Op 53's functions from their count at [at], each over the last's result, in this replay's device space. */
-    @android.annotation.TargetApi(31)
-    private fun filterEffect(b: IntBuffer, at: Int): android.graphics.RenderEffect? {
-        current.getValues(values)
-        val a = values[0]; val c = values[1]; val bk = values[3]; val d = values[4]
-        val sx = Math.hypot(a.toDouble(), bk.toDouble()).toFloat(); val sy = Math.hypot(c.toDouble(), d.toDouble()).toFloat()
-        var effect: android.graphics.RenderEffect? = null
-        var i = at + 1
-        repeat(b.get(at)) {
-            when (b.get(i)) {
-                0 -> { effect = blurEffect(f(b, i + 1) * sx, f(b, i + 2) * sy, effect); i += 3 }
-                1 -> {
-                    effect = colorEffect(android.graphics.ColorMatrixColorFilter(FloatArray(20) { k -> f(b, i + 1 + k) }), effect)
-                    i += 21
-                }
-                else -> {
-                    // A drop shadow: the alpha in the shadow's colour, blurred and moved, under what it shadows.
-                    val s = f(b, i + 1); val dx = f(b, i + 2); val dy = f(b, i + 3)
-                    val tint = android.graphics.PorterDuffColorFilter(b.get(i + 4), android.graphics.PorterDuff.Mode.SRC_IN)
-                    val shadow = android.graphics.RenderEffect.createOffsetEffect(
-                        a * dx + c * dy, bk * dx + d * dy, blurEffect(s * sx, s * sy, colorEffect(tint, effect))!!)
-                    val above = effect ?: android.graphics.RenderEffect.createOffsetEffect(0f, 0f)
-                    effect = android.graphics.RenderEffect.createBlendModeEffect(shadow, above, android.graphics.BlendMode.SRC_OVER)
-                    i += 5
-                }
-            }
-        }
-        return effect
-    }
-
-    @android.annotation.TargetApi(31)
-    private fun colorEffect(f: android.graphics.ColorFilter, input: android.graphics.RenderEffect?) =
-        if (input == null) android.graphics.RenderEffect.createColorFilterEffect(f)
-        else android.graphics.RenderEffect.createColorFilterEffect(f, input)
-
-    /** A Gaussian blur of these sigmas (device pixels) over [input], transparent past its edge as CSS's is. */
-    @android.annotation.TargetApi(31)
-    private fun blurEffect(sx: Float, sy: Float, input: android.graphics.RenderEffect?): android.graphics.RenderEffect? {
-        // Skia's blur takes a radius: sigma = 0.57735 r + 0.5.
-        val rx = ((sx - 0.5f) / 0.57735f).coerceAtLeast(0f); val ry = ((sy - 0.5f) / 0.57735f).coerceAtLeast(0f)
-        if (rx == 0f && ry == 0f) return input
-        val decal = android.graphics.Shader.TileMode.DECAL
-        return if (input == null) android.graphics.RenderEffect.createBlurEffect(rx, ry, decal)
-        else android.graphics.RenderEffect.createBlurEffect(rx, ry, input, decal)
     }
 
     /** A freed picture: nothing of it is kept here. */
@@ -1382,7 +1369,11 @@ internal class Player(private val fonts: Map<Int, Font>) {
                 34 -> i += 10
                 50, 51 -> i += 2 + b.get(i + 1)
                 52 -> {
-                    shared(SharedElements.key(b, i + 1))?.let { s -> c.save(); matrix.setTranslate(-shiftX, -shiftY); c.setMatrix(matrix); c.drawRenderNode(s); c.restore() }
+                    // A shared element's slot: drawn, and placed for what it hosts, as a layer is (op 29).
+                    shared(SharedElements.key(b, i + 1))?.let { s ->
+                        placed(s, -shiftX, -shiftY)
+                        c.save(); matrix.setTranslate(-shiftX, -shiftY); c.setMatrix(matrix); c.drawRenderNode(s); c.restore()
+                    }
                     i += 3
                 }
                 20 -> {

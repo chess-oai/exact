@@ -152,6 +152,9 @@ extension GroupedListView {
     /// where a batch taking every such row home at once moved each back
     /// into the window. Home, a row that does not show has no native cell.
     func collectionView(_ view: UICollectionView, didEndDisplaying cell: UICollectionViewCell, forItemAt path: IndexPath) {
+        #if os(iOS)
+        (cell as? GroupedCell)?.detachSpringLoad()
+        #endif
         for case let row as NodeView in cell.contentView.subviews where carried[row.id] != nil { sendHome(row) }
     }
 

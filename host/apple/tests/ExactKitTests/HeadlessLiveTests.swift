@@ -479,4 +479,105 @@ final class HeadlessLiveTests: XCTestCase {
         XCTAssertEqual(try text("pressed", in: popped), "none")
         XCTAssertEqual(try node("root", in: popped).props["navigationKey"], home)
     }
+
+    /// Re-entering `HeadlessSession` during `Owner.shared.callMain` refuses with `busy` instead of
+    /// trapping via `Owner.unserved()`, and `takeCommands` / `HeadlessWakes.call` defer cleanly.
+    func testHeadlessReentryDuringCallMainDoesNotTrapAndReportsBusy() throws {
+        let s = try session("HEADLESS_LIVE", live: true)
+        defer { s.onWake(nil); s.close() }
+        let snap = try s.snapshot()
+        let fastID = try node("fast", in: snap).id
+
+        var turnError: ExactFailure?
+        var snapError: ExactFailure?
+        var commandsDuringBusy: [HeadlessSession.Command]?
+        var inCallMain = false
+        var wakeRanDuringCallMain = false
+        let wakeDeferred = expectation(description: "wake handler installed during callMain runs once idle")
+
+        Owner.shared.sync {
+            Owner.shared.callMain {
+                inCallMain = true
+                defer { inCallMain = false }
+                do {
+                    _ = try s.press(fastID, at: HeadlessSession.liveNow())
+                    XCTFail("press during Owner.callMain must refuse with busy")
+                } catch let e as ExactFailure {
+                    turnError = e
+                } catch {
+                    XCTFail("unexpected error: \(error)")
+                }
+                do {
+                    _ = try s.snapshot()
+                    XCTFail("snapshot during Owner.callMain must refuse with busy")
+                } catch let e as ExactFailure {
+                    snapError = e
+                } catch {
+                    XCTFail("unexpected error: \(error)")
+                }
+                commandsDuringBusy = s.takeCommands()
+                s.onWake {
+                    wakeRanDuringCallMain = inCallMain
+                    wakeDeferred.fulfill()
+                }
+                // Trigger a wake while owner is still serving main — must defer instead of trapping.
+                s.scrolled(fastID, left: 0, top: 0)
+            }
+        }
+        XCTAssertEqual(turnError?.busy, true, "turn busy refusal must set ExactFailure.busy")
+        XCTAssertEqual(snapError?.busy, true, "snapshot busy refusal must set ExactFailure.busy")
+        XCTAssertEqual(commandsDuringBusy?.isEmpty, true, "takeCommands during busy returns empty instead of trapping")
+        // Verify onWake still works once owner is idle.
+        let replySession = try session("HEADLESS_REPLY", live: true)
+        let module = HeadlessReplyModule()
+        defer { replySession.onWake(nil); replySession.close(); withExtendedLifetime(module) {} }
+        module.install(on: replySession)
+        try replySession.refresh(at: HeadlessSession.liveNow())
+        wait(for: [module.requested], timeout: 5)
+        waitForMainQueue("initial wakes")
+        replySession.onWake { wakeDeferred.fulfill() }
+        try module.complete()
+        wait(for: [wakeDeferred], timeout: 5)
+        XCTAssertFalse(wakeRanDuringCallMain)
+    }
+
+    #if canImport(WidgetKit)
+    /// A C-ABI / owner busy refusal in `LiveModel` leaves armed timers, `failure`, `inactiveNotBefore`,
+    /// and unconsumed `firstFrame()` / `storeChanged()` notifications intact, then drains once idle.
+    @MainActor
+    @available(iOS 17.0, macOS 14.0, visionOS 26.0, *)
+    func testLiveModelBusyRefusalPreservesTimerFailureDeadlineAndPendingNotifications() throws {
+        let s = try session("HEADLESS_LIVE", live: true)
+        let model = try LiveModel(session: s, phase: .active)
+        defer { model.setPhase(.background); s.close() }
+
+        let fastID = try node("fast", in: model.snapshot).id
+        model.press(fastID)
+        XCTAssertTrue(model.hasArmedTimer, "every(250, ...) arms a timer")
+        model.setPhase(.inactive)
+        let timerBefore = model.armedTimerFireDate
+        let deadlineBefore = model.inactiveDeadline
+
+        Owner.shared.sync {
+            Owner.shared.callMain {
+                model.firstFrame()
+                model.storeChanged()
+                model.fireTimer()
+                model.press(fastID)
+
+                XCTAssertNil(model.failure, "busy refusal must not set failure or 1 s failure backoff")
+                XCTAssertTrue(model.hasArmedTimer, "busy refusal must keep the armed timer intact")
+                XCTAssertEqual(model.armedTimerFireDate, timerBefore, "busy refusal must not replace armed timer with 1 s backoff")
+                XCTAssertEqual(model.inactiveDeadline, deadlineBefore, "refused inactive fireTimer must not advance inactiveNotBefore by 60 s")
+                XCTAssertFalse(model.hasShownFirstFrame, "refused firstFrame() must stay unconsumed until owner is idle")
+                XCTAssertTrue(model.hasPendingNotifications, "refused notifications stay queued for retry")
+            }
+        }
+
+        waitFor("deferred LiveModel notifications drain once owner is idle") {
+            MainActor.assumeIsolated { model.hasShownFirstFrame && !model.hasPendingNotifications }
+        }
+        XCTAssertNil(model.failure)
+    }
+    #endif
 }

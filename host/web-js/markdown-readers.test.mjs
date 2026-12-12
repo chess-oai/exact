@@ -1,10 +1,11 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import process from 'node:process';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { builtFile } from './content-names.mjs';
 import { renderer } from './render.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 test('known Markdown is compiled before a hidden reader opens; new content alone loads the parser', async () => {
   const root = resolve(import.meta.dirname, '../..'), dir = mkdtempSync(resolve(root, 'target/markdown-agent-test-'));
@@ -62,10 +63,16 @@ export const answer: Answer = (source, args) => {
     });
     const [status, stdout, stderr] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
     expect({ status, error: status ? stdout + stderr : '' }).toEqual({ status: 0, error: '' });
+    const mdFile = builtFile(dist, 'markdown-data.js');
+    expect(mdFile).toMatch(/^markdown-data-[A-Za-z0-9_-]{8}\.js$/);
+    const mdModule = readFileSync(resolve(dist, mdFile), 'utf8');
+    const mdEntries = JSON.parse(mdModule.replace(/^export default /, '').replace(/;\s*$/, ''));
+    expect(mdEntries.map(([source]) => source)).toContain(body);
     for (const file of ['index.html', 'shell.html']) {
       const html = readFileSync(resolve(dist, file), 'utf8');
-      const data = html.match(/<script type="application\/vnd\.exact\.markdown">(.*?)<\/script>/s)?.[1];
-      expect(JSON.parse(data).map(([source]) => source), file).toContain(body);
+      expect(html, file).not.toContain('<script type="application/vnd.exact.markdown">');
+      expect(html, file).toContain(`<meta name="exact-markdown" content="./${mdFile}">`);
+      expect(html, file).toContain(`<link rel="modulepreload" href="./${mdFile}">`);
       expect(html.match(/<!doctype html>/gi), file).toHaveLength(1);
     }
     expect(network).toBe(0);

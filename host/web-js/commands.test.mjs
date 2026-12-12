@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { webCompiler } from './module.mjs';
 import { hostFixtureFile, glueNode, glueDeclarations } from '../web/tests/glue-fixture.mjs';
@@ -9,6 +9,7 @@ import { drivable, engineTests } from '../../scripts/coverage.mjs';
 import { builtFile } from './content-names.mjs';
 import { engagement, whenRendered } from '../web/engagement.js';
 import { agentParameters, editQuery } from '../web/agent-parameters.js';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const engineTest = await engineTests(['chromium']);
 

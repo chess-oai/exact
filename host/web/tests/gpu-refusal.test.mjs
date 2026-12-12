@@ -213,6 +213,28 @@ test('a browser without WebGPU shows the refusal page in a world\'s box and refu
     await evaluate(`exact.gpu.surface(1,'arena',[]); exact.gpu.settled()`);
     expect(await evaluate(`(() => { const a = document.querySelector('#host > [role=status] a');
       return [document.querySelectorAll('#host > [role=status]').length, !!a, !!a && !a.closest('[inert]'), document.getElementById('label').inert]; })()`)).toEqual([1, true, true, true]);
+    // A host that gains a class with `position` while the refusal overlay is open takes that authored position
+    // (including `static`, which still contains the overlay via `contain: layout`), never stuck on inline `relative`.
+    const classed = await evaluate(`(() => {
+      const style = document.createElement('style');
+      style.textContent = '.moved{position:absolute;top:12px;left:18px}.authored-static{position:static}';
+      document.head.append(style);
+      const h = document.getElementById('host'), s = h.querySelector(':scope > [role=status]');
+      const box = el => { const r = el.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
+      const initial = [h.style.position, getComputedStyle(h).position];
+      h.classList.add('moved');
+      const moved = [getComputedStyle(h).position, box(s), box(h)];
+      h.className = 'authored-static';
+      const keptStatic = [getComputedStyle(h).position, box(s), box(h)];
+      h.className = '';
+      style.remove();
+      return { initial, moved, keptStatic };
+    })()`);
+    expect(classed.initial).toEqual(['', 'relative']);
+    expect(classed.moved[0]).toBe('absolute');
+    expect(classed.moved[1]).toEqual(classed.moved[2]);
+    expect(classed.keptStatic[0]).toBe('static');
+    expect(classed.keptStatic[1]).toEqual(classed.keptStatic[2]);
     // The app's own updates while the page stands, as glue.js applies them: clearing the label's inertness does
     // not re-enable it under the page; the button made inert and the host's position are the app's afterwards.
     expect(await evaluate(`(async () => { const label = document.getElementById('label'), hud = document.getElementById('hud');
@@ -220,7 +242,7 @@ test('a browser without WebGPU shows the refusal page in a world\'s box and refu
       document.getElementById('host').style.position = 'absolute';
       await new Promise(r => setTimeout(r, 0)); return label.inert; })()`)).toBe(true);
     // Destroyed, the page goes, and each child has the app's inertness and the host its position.
-    expect(await evaluate(`exact.gpu.destroy(1), [document.querySelectorAll('#host > [role=status]').length, document.getElementById('label').inert, document.getElementById('hud').inert, document.getElementById('host').style.position]`)).toEqual([0, false, true, 'absolute']);
+    expect(await evaluate(`exact.gpu.destroy(1), [document.querySelectorAll('#host > [role=status]').length, document.getElementById('label').inert, document.getElementById('hud').inert, document.getElementById('host').style.position, document.getElementById('host').hasAttribute('data-gpu-refusal-host')]`)).toEqual([0, false, true, 'absolute', false]);
     expect(globalThis.moduleFetched).toBeUndefined();
     expect(lines.join('\n')).not.toContain('No available adapters');
   }), 120000);

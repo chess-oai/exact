@@ -42,10 +42,12 @@ pub type Data<J> = exact_data::Mixed<J, exact_data::Placed<Backup>>;
 pub const RUST_SOURCES: &[&str] = &["backupNotes"];
 
 /// App composition: the existing TypeScript sources and the Rust backup source.
-pub fn mixed<J: DataSource>(javascript: J, rust: Placement) -> Data<J> {
+/// Under a variant, `base` is the base app's id (`APP_BASE`, LLP 1030.008 D2).
+pub fn mixed<J: DataSource>(javascript: J, rust: Placement, base: Option<&str>) -> Data<J> {
+    let app = javascript.app_id().to_owned();
     exact_data::Mixed::new(
         javascript,
-        exact_data::Placed::new(Backup::default(), rust),
+        exact_data::Placed::new(Backup::default(), rust).named(&app, base),
         &[
             "library",
             "openNote",
@@ -61,10 +63,9 @@ pub fn mixed<J: DataSource>(javascript: J, rust: Placement) -> Data<J> {
     )
     .expect("Fieldnotes sources have distinct owners and the same app identity")
     .with_embedded_rust(|placed| {
-        Ok(exact_data::Placed::new(
-            Backup::default(),
-            placed.given_placement(),
-        ))
+        let app = placed.app_id();
+        let base = (app != APP).then_some(APP);
+        Ok(exact_data::Placed::new(Backup::default(), placed.given_placement()).named(app, base))
     })
 }
 
@@ -226,5 +227,59 @@ impl DataSource for Backup {
             }
             Pending::Write { text, count } => Self::status(store, Ok((text, count))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubJs {
+        app_id: String,
+    }
+    impl DataSource for StubJs {
+        fn app_id(&self) -> &str {
+            &self.app_id
+        }
+        fn grants(&self) -> &str {
+            GRANTS
+        }
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn replacement(&self, _: &[u8], _: &str, _: Vec<u8>) -> Result<Self, DataError> {
+            Ok(Self {
+                app_id: self.app_id.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn mixed_names_rust_for_variant_and_js_only_replacement() {
+        let variant = "com.exact.fieldnotes.beta";
+        let current = mixed(
+            StubJs {
+                app_id: variant.into(),
+            },
+            Placement::Main,
+            Some(APP),
+        );
+        assert_eq!(current.app_id(), variant);
+        let next = current
+            .replacement(&[1], r#"{"kind":"javascript"}"#, vec![2])
+            .expect("JS-only replacement retains embedded Rust under a variant");
+        assert_eq!(next.app_id(), variant);
+    }
+
+    #[test]
+    #[should_panic(expected = "same app identity")]
+    fn mixed_refuses_unrelated_app_identity() {
+        let _ = mixed(
+            StubJs {
+                app_id: "com.example.other".into(),
+            },
+            Placement::Main,
+            None,
+        );
     }
 }

@@ -285,7 +285,7 @@ final class HoverFollowsLayoutMacTests: XCTestCase {
         XCTAssertEqual(log, [], "nothing until the frame")
         p.hoverUnderPointer()
         XCTAssertEqual(log, ["3 false", "4 true"], "the row the fling brought under the pointer")
-        XCTAssertEqual(p.restingPointer(), at)
+        XCTAssertEqual(p.restingPointer()?.point, at)
     }
 }
 #endif

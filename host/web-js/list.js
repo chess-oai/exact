@@ -4,9 +4,10 @@ import { adoptVirtualRowPosition, scrollPadding, syncVirtualRow, syncVirtualRows
 import { inactive } from "./document.js";
 import { rt as runtime, probe } from './rt-link.js';
 import { collectionKey, resolveKey, installReveals } from './list-reveal.js';
-import { sig, effect, scope, end, untracked, write, writeItem, catchUp, owner, onEnd, viewId, reserveViewId, Views, inflight, Before, After, rev, ticket, journal, Resources, Mutations, unadopted, adopting, adoptRow, settled, Refusal, EvaluationTrap, exitView, clock, eq, presentRows, Hooks, poison } from "./rt.js";
+import { sig, effect, scope, ins, end, untracked, write, writeItem, catchUp, owner, onEnd, viewId, reserveViewId, Views, inflight, Before, After, rev, ticket, journal, Resources, Mutations, unadopted, adopting, adoptRow, settled, Refusal, EvaluationTrap, exitView, clock, eq, presentRows, Hooks, poison, passed, changeDue } from "./rt.js";
 import { loadOnce } from '../web/load-once.js';
 import { underflowSlack, syncSlack } from "./list-slack.js";
+import { owesVisibleRange, collectEvents, deliverEvents } from "./list-visible.js";
 import { listKeyText as keyText, servedKeyText } from './served-keys.js';
 
 const loads = {};
@@ -130,13 +131,11 @@ class SizeIndex {
   // Each row's height counts the list's gap after it (index.rs `total_height`).
   get dataExtent() { return this.h.length ? Math.max(0, this.t.sums[1] - this.gap) : this.t.sums[1]; }
   get total() { return this.fixed[0] + this.dataExtent + this.fixed[1]; }
-  /** A new estimate (the gap after a row included) and gap: `kept` and measured/recalled rows keep their sizes
+  /** A new estimate (the gap after a row included) and gap: `kept` (null for all) and measured/recalled rows keep their sizes
    * (adjusted for gap); only unmeasured rows take the estimate. Recalled heights survive estimate changes. */
   resize(est, gap, kept) {
-    const keep = i => kept.has(i) || this.known[i];
+    const keep = i => kept === null || this.known[i] || kept.has(i);
     this.h = this.h.map((h, i) => keep(i) ? (h > 0 ? Math.max(gap, h - this.gap + gap) : 0) : est);
-    this.me = this.me.map((m, i) => keep(i) ? m : 0);
-    this.guess = this.guess.map((g, i) => keep(i) ? g : true); this.known = this.known.map((k, i) => keep(i) ? k : false);
     this.t = tree(this.h, this.me); this.est = est; this.gap = gap;
   }
   // Sufficient bound: every candidate leaf and padding <= H. B >= 1 is
@@ -341,6 +340,7 @@ function reconcileChildren(el, kids, start, limit) {
 }
 
 const Held = new Set(); // collections whose edge waits for their covered route to show (runner/collection.rs `held_edges`)
+const Holding = new Set(); // collections that keep the extent they had until the tree is in place (`hold`)
 class Collection {
   constructor(el, o, own) {
     this.el = el; this.view = viewId(el); this.axis = o.x ? "x" : "y"; this.own = own; this.o = o;
@@ -354,9 +354,10 @@ class Collection {
     const sizes = (o.x ? o.pw : o.ph).filter(n => typeof n === "number" && isFinite(n) && n > 0);
     this.port = sizes.length ? Math.min(...sizes) : null;
     this.bootstrap = o.init ?? Math.max(1, Math.min(BOOTSTRAP_ROWS, Math.min(Math.ceil(BOOTSTRAP_ROWS * ESTIMATED / this.est), o.inRow && this.port ? Math.ceil(this.port / this.est) + 1 : Infinity)));
-    Object.assign(this, { items: [], idents: [], keys: [], dups: new Map(), positionDependentKeys: new Set(), bodyDirty: false, mounted: [], slackSpacer: null, leadSpacer: null, trailSpacer: null, spacers: [], children: [], revision: 0, nextEpoch: 0,
+    Object.assign(this, { items: [], idents: [], keys: [], dups: new Map(), positionDependentKeys: new Set(), bodyDirty: false, mounted: [], slackSpacer: null, leadSpacer: null, trailSpacer: null, spacers: [], children: [], revision: 0, dataGen: 0, nextEpoch: 0,
       zeros: new Set(), geometry: null, correction: null, endSent: NaN, followEnd: false, alignEnd: !o.x && !!read(o.alignEnd), edgeArmed: [true, true], edgeFired: [null, null], startOwed: false, startAsked: false, pending: false, parent: null,
-      kept: new Map(), manual: !!o.manual, restored: false, restoredAt: null, startOffset: 0, inner: [], target: null, scrolling: false, animating: false, portUnknown: false, request: 0, status: null, preview: null, atEnd: !!o.atEnd, opensAtEnd: !!o.atEnd, endTravel: 0, keepKeys: [] });
+      kept: new Map(), manual: !!o.manual, restored: false, restoredAt: null, startOffset: 0, inner: [], target: null, scrolling: false, animating: false, portUnknown: false, request: 0, status: null, preview: null, atEnd: !!o.atEnd, opensAtEnd: !!o.atEnd, endTravel: 0, keepKeys: [],
+      held: null, onVisibleRange: o.range || null, lastVisibleRange: null, visibleRangePending: false });
     this.edges = [o.start, o.end]; this.reach = reachMargin(o.reach);
   }
   syncFixedAX() {
@@ -393,7 +394,7 @@ class Collection {
       revision: this.revision, scrollSequence: g ? g.scroll_sequence : 0, count: this.index.len, totalExtent: this.index.total,
       ...(this.fixed ? { fixed: this.fixedItems() } : {}),
       rows: this.mounted.map(m => ({ view: m.view, root: m.root, index: m.position, start: this.index.prefix(m.position), size: Math.max(0, this.index.h[m.position] - this.gap), epoch: m.epoch, measured: this.index.measured(this.index.order[m.position]) })),
-      pending: this.pending || (this.atEnd && this.index.len > 0) || this.portUnknown || (!!this.target && !this.requestWaits()), correction: this.correction }; // opening, an admitted request, or an unknown port owes another report (into_view.rs `asks_report`)
+      pending: this.pending || this.visibleRangePending || (this.atEnd && this.index.len > 0) || this.portUnknown || (!!this.target && !this.requestWaits()), correction: this.correction }; // opening, an admitted request, or an unknown port owes another report (into_view.rs `asks_report`)
   }
   scrollAnchor() {
     const horizontal = this.axis === "x", i = this.index;
@@ -425,8 +426,8 @@ class Collection {
     // inputs and equal rows do not (mod.rs `rows_answered`, keys by identity, rows by `eq`). Asked only while one is
     // unanswered.
     const answered = this.startAsked && (keysMoved || items.some((item, i) => !eq(item, this.items[i])));
-    const positions = resetMeasurements ? [] : this.changedPositions(items, idents);
-    if (rekeyed) { this.index.replace(idents); this.idents = idents; this.keys = keys; this.dups = dups; }
+    const positions = resetMeasurements ? [] : this.changedPositions(items, idents), total = this.index.total;
+    if (rekeyed) { this.index.replace(idents); this.idents = idents; this.keys = keys; this.dups = dups; this.dataGen++; }
     anchor = this.endListAnchor(old, anchor, bottom);
     anchor = this.committedAnchor?.(anchor, dropAnchor) ?? anchor;
     const moved = rekeyed || positions.length > 0;
@@ -460,10 +461,13 @@ class Collection {
     if (this.edges[0] && this.pageBeforeStart(old)) this.startOwed = true;
     // The request's row left the items: it ends now, where the reader is (into_view.rs `cancel_if_row_left`).
     if (this.target && !this.index.pos.has(this.target.key)) this.end("cancelled");
+    const correction = this.correction;
     if (this.portUnknown) this.correction = null; else this.restore(anchor);
     this.startAtEnd();
+    this.hold(total, correction);
     // Build visible rows now and let the controller fill new overscan within its frame budget
-    try { this.realize(false, { limit: 0 }); } finally { this.instant = false; }
+    try { this.realize(false, { limit: 0 }); } catch (e) { this.unhold(); throw e; } finally { this.instant = false; }
+    this.visibleRangePending = owesVisibleRange(this, find, prefixT);
     const now = this.snapshot();
     if (!previous || previous !== JSON.stringify(now)) this.revision++;
     // The rows' own effects have written their roots' styles by then.
@@ -498,13 +502,43 @@ class Collection {
     const estimate = isFinite(e) && e > 0 ? e : this.estimate, gap = listGap(this.axis === "x", g);
     if (estimate === this.estimate && gap === this.gap) return;
     if (this.preview) this.endPreview();
-    const anchor = this.anchor();
-    const kept = new Set(estimate === this.estimate ? this.index.h.keys() : this.mounted.map(m => m.position));
+    const anchor = this.anchor(), total = this.index.total, correction = this.correction;
+    const kept = estimate === this.estimate ? null : new Set(this.mounted.map(m => m.position));
     this.index.resize(estimate + gap, gap, kept);
     Object.assign(this, { estimate, gap, est: estimate + gap });
     if (this.portUnknown) this.correction = null; else this.restore(anchor);
+    this.hold(total, correction);
     this.realize(false, { limit: 0 });
+    this.visibleRangePending = owesVisibleRange(this, find, prefixT);
     this.revision++;
+  }
+  /** An update or resize that leaves the list a new correction keeps, past its rows, the extent the list had, until
+   * the tree is in place (`releaseHeld`). Rows that leave can make the list end before the port does, and at the next
+   * layout read, whoever makes it (a leaving row's exit or blur handler, another row's effect), the browser would clamp
+   * the port; a write that lengthens the list again before the glue reads the port (rows mounted at their estimate)
+   * would leave that clamp short of the end, where the glue takes it for the reader's scroll and drops or misplaces
+   * the correction. Through the rows' writes it keeps all of `total`, the list's extent before the change, which no
+   * order of removals and arrivals can undercut; once they are in, what they gave up (`emit`). It moves no box before
+   * the list's end, and it goes before the commit's own reads and writes (portals, authored offsets, presence).
+   * `correction`: the list's correction before the change. */
+  hold(total, correction) {
+    if (!this.held && (!this.geometry || this.correction == null || this.correction === correction)) return;
+    if (!this.held) { this.held = Object.assign(this.makeSpacer(), { total }); this.held.el.style.overflowAnchor = "none"; Holding.add(this); }
+    this.sizeHeld(this.held.total);
+    if (!this.held.el.parentNode) this.el.insertBefore(this.held.el, this.fixed?.b ?? null);
+  }
+  sizeHeld(size) {
+    const s = this.held;
+    if (s.size !== size) { s.el.style.setProperty(MAIN[this.axis], num(size) + "px"); s.size = size; }
+  }
+  /** The tree is in place, or the rows' writes gave nothing up: the extent `hold` kept goes. */
+  unhold() {
+    const s = this.held;
+    if (!s) return;
+    Holding.delete(this);
+    this.held = null;
+    s.el.remove();
+    this.children = this.children.filter(k => k !== s.el);
   }
   anchor() { const g = this.geometry; return g && this.index.anchor(this.anchorOffset(g.offset, g.port_main), g.port_main, this.follows()); }
   // ------------------------------------------------ scroll-start: end (start.rs)
@@ -666,7 +700,7 @@ class Collection {
       this.mounted.sort((a, b) => a.position - b.position);
     }
     this.pending = pending;
-    this.emit();
+    this.emit(); for (const m of this.mounted) ins(m.s);
     if (this.preview || this.incoming || this.hidden != null) this.emitPreview();
   }
   distance(p, [top, end]) {
@@ -711,7 +745,7 @@ class Collection {
       globalThis.exact?.rowWork?.(this.el, "rowConstructed");
       onEnd(() => globalThis.exact?.rowWork?.(this.el, "rowRetired"));
       this.o.row(w, m.item, m.index, m.key);
-    }, this.own);
+    }, this.own, false, !served);
     m.s = served ? adoptRow(w, build) : unadopted(build);
     // The document may have painted before adoption; this is the row's live mount.
     if (served && w.hasAttribute("data-exact-await-view")) {
@@ -746,9 +780,27 @@ class Collection {
    * CSS Flexbox lays none around an item that is not displayed (sizing.rs `sync_undisplayed`), and its extent is
    * nothing; shown again, it is measured again. Whether one changed. */
   syncUndisplayed() {
+    if (this.gap <= 0) {
+      let changed = false;
+      for (const m of this.mounted) {
+        if (!m.undisplayed) continue;
+        m.undisplayed = false; m.wrapper.style.display = "flex"; changed = true;
+        this.index.invalidateRow(m.key);
+      }
+      if (!changed) return false;
+      this.visibleRangePending = owesVisibleRange(this, find, prefixT);
+      this.emit(); this.revision++;
+      this.shownAgain?.disconnect();
+      return true;
+    }
+    // Batch all computed-style reads before mutating wrapper display to avoid N interleaved style recalcs.
+    const next = this.mounted.map(m => {
+      const root = m.wrapper.firstElementChild;
+      return !!root && getComputedStyle(root).display === "none";
+    });
     let changed = false;
-    for (const m of this.mounted) {
-      const root = m.wrapper.firstElementChild, none = this.gap > 0 && !!root && getComputedStyle(root).display === "none";
+    for (let i = 0; i < this.mounted.length; i++) {
+      const m = this.mounted[i], none = next[i];
       if (!!m.undisplayed === none) continue;
       m.undisplayed = none; m.wrapper.style.display = none ? "none" : "flex"; changed = true;
       // A row of no extent leaves the window; the list revives it at the estimate when its rows may change (`zeros`).
@@ -756,6 +808,7 @@ class Collection {
       else this.index.invalidateRow(m.key);
     }
     if (!changed) return false;
+    this.visibleRangePending = owesVisibleRange(this, find, prefixT);
     this.emit(); this.revision++;
     // A hidden wrapper's root shown again changes no layout a report would see: its style is watched instead.
     this.shownAgain?.disconnect();
@@ -798,12 +851,19 @@ class Collection {
     if (!usedLead && this.leadSpacer) { this.leadSpacer.el.remove(); this.leadSpacer = null; }
     if (!usedTrail && this.trailSpacer) { this.trailSpacer.el.remove(); this.trailSpacer = null; }
     for (const s of this.spacers.splice(n)) s.el.remove();
-    if (kids.length === this.children.length && kids.every((k, i) => k === this.children[i])) return;
-    // In place, keeping surviving rows stationary (LIS) and leaving `data-exiting` nodes untouched.
-    const el = this.el;
-    const start = this.fixed ? this.fixed.a.nextSibling : (this.slackSpacer ? this.slackSpacer.el.nextSibling : el.firstChild);
-    reconcileChildren(el, kids, start, this.fixed?.b ?? null);
-    this.children = kids;
+    if (this.held) kids.push(this.held.el);
+    if (kids.length !== this.children.length || kids.some((k, i) => k !== this.children[i])) {
+      // In place, keeping surviving rows stationary (LIS) and leaving `data-exiting` nodes untouched.
+      const el = this.el;
+      const start = this.fixed ? this.fixed.a.nextSibling : (this.slackSpacer ? this.slackSpacer.el.nextSibling : el.firstChild);
+      reconcileChildren(el, kids, start, this.fixed?.b ?? null);
+      this.children = kids;
+    }
+    // The rows are in: `hold` keeps what they gave up, so what follows the list stays where it was.
+    if (this.held) {
+      const given = this.held.total - this.index.total;
+      if (given > 0) this.sizeHeld(given); else this.unhold();
+    }
   }
   // ------------------------------------------------ nesting (nest.rs)
   keep(m) {
@@ -983,6 +1043,7 @@ class Collection {
     // The inner part needs the outer row's realized window (into_view.rs `begin_inner`).
     if (inner) { if (this.target) this.target.inner = null; inner.begin(); }
     this.settleStart();
+    this.visibleRangePending = false;
     const now = this.snapshot();
     now.scrollSequence = previous.scrollSequence;
     const slackChanged = Math.abs((this.slackSpacer?.size ?? 0) - prevSlack) > 0.01;
@@ -1012,7 +1073,7 @@ class Collection {
       const m = this.mounted[byView.get(r.view)], key = this.index.order[m.position];
       return this.index.token(key) === m.token && !(noise(this.index, key, m.position, r.size) && (r.size === 0) === this.zeros.has(key));
     };
-    if (f.measurements.some(remeasures) || this.restoredAt || this.atEnd || (this.target && !(this.scrolling && fill.scrolling && !fill.gesture)) || this.pending || this.correction || !this.dims(f) || Math.abs((this.slackSpacer?.size ?? 0) - underflowSlack(this)) > 0.01) return undefined;
+    if (f.measurements.some(remeasures) || this.restoredAt || this.atEnd || (this.target && !(this.scrolling && fill.scrolling && !fill.gesture)) || this.pending || this.visibleRangePending || this.correction || !this.dims(f) || Math.abs((this.slackSpacer?.size ?? 0) - underflowSlack(this)) > 0.01) return undefined;
     const a = this.index.anchor(f.offset, g.port_main, this.followEnd);
     if (!atTarget(a, this.index.restoreAnchor(a, g.port_main), f.offset, this.endSent)) return undefined;
     const pins = this.pins();
@@ -1189,9 +1250,8 @@ class Collection {
     }
     const ready = [0, 1].map(i => reached[i] && this.edgeArmed[i] && !!this.edges[i] && !(i === 0 && this.atEnd));
     const i = ready.indexOf(true);
-    if (i < 0) return null;
-    this.disarm(i);
-    return { first: i, endAfterNoop: ready[0] && ready[1] };
+    const edge = i < 0 ? null : (this.disarm(i), { first: i, endAfterNoop: ready[0] && ready[1] });
+    return collectEvents(this, edge, find, prefixT);
   }
 }
 
@@ -1236,8 +1296,12 @@ export function vl(el, subject, key, row, o) {
   if (o.fixed) {
     let a, b; o.fixed[0](el);
     if (adopting()) {
-      // Each anchor is the served comment where it goes, or one made there for a page served without.
-      const anchor = at => at?.nodeType === 8 ? [at, at.nextSibling] : [el.insertBefore(document.createComment(''), at), at];
+      // Each anchor is the served comment where it goes, or one made there for a page served without. A served `portal`
+      // element before it is passed over, as every cursor does (tree.js `passed`).
+      const anchor = at => {
+        while (at && passed(at)) at = at.nextSibling;
+        return at?.nodeType === 8 ? [at, at.nextSibling] : [el.insertBefore(document.createComment(''), at), at];
+      };
       let at; [a, at] = anchor(el.$n === undefined ? el.firstChild : el.$n);
       while (at && (at.hasAttribute?.('data-listitemkey') || at.hasAttribute?.('data-exact-list-spacer') || at.hasAttribute?.('data-exact-list-slack'))) at = at.nextSibling;
       [b, at] = anchor(at); el.$n = at;
@@ -1246,7 +1310,7 @@ export function vl(el, subject, key, row, o) {
   }
   el.$n = null;
   el.$jump = (name, at) => { if (el[name] !== at) (jumps ??= []).push([c.view, at, name]); };
-  onEnd(() => { Lists.delete(c.view); SelectionLists.delete(el); });
+  onEnd(() => { c.unhold(); Lists.delete(c.view); SelectionLists.delete(el); });
   let first = true, previousInputs;
   if (o.follow) effect(() => { c.followEnd = !!o.follow(); });
   if (typeof o.alignEnd === "function") effect(() => { c.alignEnd = !o.x && !!o.alignEnd(); if (!first) untracked(() => syncSlack(c)); });
@@ -1317,7 +1381,16 @@ const listGap = (row, g) => row && typeof g === "number" && isFinite(g) && g > 0
 /** An option the emitter writes as a function where it is computed and a value where it is literal. */
 const read = v => typeof v === "function" ? v() : v;
 const reveals = installReveals(Lists);
+/** The tree is in place (rt.js `settled`), or a list updated since is about to publish: what each list kept through its
+ * update goes (`hold`), the glue reading the ports either side, before anything else reads layout. */
+function releaseHeld(abort) {
+  if (!Holding.size) return;
+  const held = [...Holding], go = () => { for (const c of held) c.unhold(); };
+  if (!abort && Controller) Controller.releasing(held.map(c => c.view), go); else go();
+}
+Hooks.treeInPlace = releaseHeld;
 function publish() {
+  releaseHeld();
   // As the web host sends `collections`: only when a snapshot changed.
   for (const c of Lists.values()) c.syncFixedAX();
   const snapshots = [...Lists.values()].sort((a, b) => a.view - b.view).map(c => c.snapshot());
@@ -1335,12 +1408,13 @@ function wake() {
     else { const c = d[0]; for (const m of c.mounted) m.epoch = ++c.nextEpoch; c.revision++; }
   }
 }
-// A list whose edge waited under a covered route asks for a report once it
-// shows (runner/collection.rs `release_held_edges`).
+// A list whose events waited under a covered route, or for a due `change()`,
+// asks for a report once it shows and none is due (runner/collection.rs
+// `release_held_edges`).
 function release() {
   for (const c of Held) {
     if (!Lists.has(c.view)) Held.delete(c);
-    else if (!inactive(c.el)) { Held.delete(c); for (const m of c.mounted) m.epoch = ++c.nextEpoch; c.revision++; }
+    else if (!inactive(c.el) && !changeDue()) { Held.delete(c); c.visibleRangePending = owesVisibleRange(c, find, prefixT); for (const m of c.mounted) m.epoch = ++c.nextEpoch; c.revision++; }
   }
 }
 // Lists whose kept rows changed in a commit that left their data alone.
@@ -1416,27 +1490,5 @@ function report(bytes, f, fill) {
   return true;
 }
 function edges(c, edge) {
-  let endAfterNoop = edge.endAfterNoop;
-  // @ref LLP 1010 — a list on a route its stack keeps covered is hidden and
-  // inert: its edge waits, armed, for the route to show (runner/collection.rs).
-  if (inactive(c.el)) {
-    c.rearm(edge.first);
-    if (!Held.has(c)) { Held.add(c); journal.push(`t=${clock.now} ${edge.first ? "reachend" : "reachstart"} view ${c.view} waits: its list is on a covered route; it is offered when the route shows`); }
-    return;
-  }
-  for (const [position, i] of [[0, edge.first], [1, 1]]) {
-    if (position === 1 && (!endAfterNoop || !c.edgeArmed[1])) break;
-    if (position === 1) c.disarm(1);
-    if (i === 1 && Deferred.some(d => d[0] === c)) { c.edgeArmed[1] = true; break; }
-    const before = rev(), since = ticket();
-    const ok = c.edges[i]();
-    if (ok === false) { c.rearm(i); break; }
-    if (position === 0 && edge.endAfterNoop && rev() !== before) {
-      endAfterNoop = false;
-      const targets = [...Resources, ...Mutations].filter(t => (t.ticket ? [t.ticket] : t.tickets ?? []).some(k => k.id > since)); // a parallel mutation's sends too
-      for (let k = Deferred.length - 1; k >= 0; k--) if (Deferred[k][0] === c) Deferred.splice(k, 1);
-      Deferred.push([c, targets]);
-      wake();
-    }
-  }
+  deliverEvents(c, edge, { inactive, changeDue, Held, Lists, Deferred, Resources, Mutations, journal, clock, rev, ticket, wake, publish });
 }

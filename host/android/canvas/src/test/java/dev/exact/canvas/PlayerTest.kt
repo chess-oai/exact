@@ -142,12 +142,13 @@ class PlayerTest {
 
     /** Four materials, the last three under a rotation, a scale and a fractional translation, the third also inside
      * a CSS `filter` (op 53), so a reused node is drawn under a shift other than the one it was built under. */
-    private fun transformedMaterials(): IntArray {
+    private fun transformedMaterials(resetAfterFilter: Boolean = false): IntArray {
         val material = { y: Int -> blur(y) + intArrayOf(2, 0x40FFFFFF) + rect(y) }
         val (cos, sin) = Math.cos(Math.toRadians(10.0)).toFloat() * 1.2f to Math.sin(Math.toRadians(10.0)).toFloat() * 1.2f
         return stackedMaterials(0) + material(10) +
             intArrayOf(1, f(cos), f(sin), f(-sin), f(cos), f(3.5f), f(2.25f)) + material(40) +
-            intArrayOf(53, 8, f(0), f(60), f(200), f(140), 1, 0, f(2), f(2)) + material(70) + intArrayOf(54) +
+            intArrayOf(53, 9, f(0), f(60), f(200), f(140), 0, 1, 0, f(2), f(2)) + material(70) + intArrayOf(54) +
+            (if (resetAfterFilter) identity else intArrayOf()) +
             material(100)
     }
 
@@ -162,7 +163,11 @@ class PlayerTest {
             pixels(page) { it.getPixels(out, 0, 200, 0, 0, 200, 200) }
             return out
         }
-        for ((name, ops) in listOf("stacked" to stackedMaterials(4), "transformed" to transformedMaterials())) {
+        for ((name, ops) in listOf(
+            "stacked" to stackedMaterials(4),
+            "transformed" to transformedMaterials(),
+            "transformed-reset" to transformedMaterials(resetAfterFilter = true),
+        )) {
             val reused = draw(ops, true); val rebuilt = draw(ops, false)
             assertTrue("$name: the materials blurred nothing", reused.toSet().size > 8)
             var worst = 0
@@ -255,7 +260,7 @@ class PlayerTest {
         }
         // Identity color matrix filter at y=40..100 (shifts filter recording origin by y=40).
         val idMatrix = FloatArray(20).apply { this[0] = 1f; this[6] = 1f; this[12] = 1f; this[18] = 1f }
-        val filter = intArrayOf(53, 26, f(0), f(40), f(100), f(60), 1, 1) + idMatrix.map { it.toRawBits() }.toIntArray()
+        val filter = intArrayOf(53, 27, f(0), f(40), f(100), f(60), 0, 1, 1) + idMatrix.map { it.toRawBits() }.toIntArray()
         val clip = intArrayOf(4, f(0), f(40), f(100), f(60)) + IntArray(8)
         val ops = identity + filter + clip + intArrayOf(20, 1, 17, 9, f(10), f(70), 21, 6, 54)
         val page = RenderNode("page").apply { setPosition(0, 0, 100, 100) }
@@ -356,7 +361,7 @@ class PlayerTest {
         val frame = RenderNode("frame").apply { setPosition(0, 0, 200, 100) }
         val root = RenderNode("root")
         val player = Player(emptyMap()).apply { origins = graph; native = { frame } }
-        val blur = intArrayOf(53, 8, 0, f(200), f(300), f(180), 1, 0, f(4), f(4))
+        val blur = intArrayOf(53, 9, 0, f(200), f(300), f(180), 0, 1, 0, f(4), f(4))
         val half = 0.5f.toRawBits()
         val transform = intArrayOf(1, half, 0, 0, half, 0, f(225))
         val draw = intArrayOf(28, 1, 1, 0, 0, f(200), f(100)) + IntArray(9)
@@ -377,7 +382,7 @@ class PlayerTest {
      * the chain as a RenderEffect, and the walkers step over both ops. */
     @Test fun aFilterDrawsItsBoxIntoAnEffectNode() {
         val unchanged = IntArray(20).also { for (k in 0 until 4) it[k * 6] = f(1) }
-        val ops = identity + intArrayOf(53, 26, f(10), f(10), f(40), f(30), 1, 1) + unchanged +
+        val ops = identity + intArrayOf(53, 27, f(10), f(10), f(40), f(30), 0, 1, 1) + unchanged +
             intArrayOf(2, Color.BLUE, f(20), f(20), f(10), f(10)) + IntArray(8) + intArrayOf(54)
         val buffer = IntBuffer.wrap(ops)
         var i = 0
@@ -394,9 +399,26 @@ class PlayerTest {
         assertTrue(node.hasDisplayList())
     }
 
+    /** A chain in the box's space (op 53's k): the box's drawing goes into a node at its device bounds, which a second
+     * node over the region at k pixels a unit draws and carries the chain in; only that second node is drawn here,
+     * under the box's matrix. */
+    @Test fun aFilterInTheBoxsSpaceDrawsItsBoxIntoANodeInThatSpace() {
+        val sheared = intArrayOf(1, f(1), 0, f(0.5f), f(1), 0, 0)
+        val ops = sheared + intArrayOf(53, 9, f(10), f(10), f(40), f(30), f(2), 1, 0, f(2), f(2)) +
+            intArrayOf(2, Color.BLUE, f(20), f(20), f(10), f(10)) + IntArray(8) + intArrayOf(54)
+        val drawn = ArrayList<RenderNode>()
+        val canvas = object : Canvas(Bitmap.createBitmap(120, 120, Bitmap.Config.ARGB_8888)) {
+            override fun drawRenderNode(node: RenderNode) { drawn.add(node) }
+        }
+        Player(emptyMap()).apply { width = 120; height = 120 }.replay(canvas, IntBuffer.wrap(ops), 0, ops.size)
+        val node = drawn.single()
+        assertEquals(listOf(20, 20, 100, 80), listOf(node.left, node.top, node.right, node.bottom))
+        assertTrue(node.hasDisplayList())
+    }
+
     /** A blue 20 × 20 square at (30, 30) on white, through [count] functions [fn] over the region (10, 10, 60, 60). */
     private fun filtered(count: Int, fn: IntArray): Bitmap {
-        val ops = identity + intArrayOf(53, 5 + fn.size, f(10), f(10), f(60), f(60), count) + fn +
+        val ops = identity + intArrayOf(53, 6 + fn.size, f(10), f(10), f(60), f(60), 0, count) + fn +
             intArrayOf(2, Color.BLUE, f(30), f(30), f(20), f(20)) + IntArray(8) + intArrayOf(54)
         val page = RenderNode("page").apply { setPosition(0, 0, 80, 80) }
         val canvas = page.beginRecording()

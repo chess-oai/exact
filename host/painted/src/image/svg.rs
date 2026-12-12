@@ -180,13 +180,14 @@ pub(super) fn resize_changes(
     previous: (f32, f32),
     next_ask: Ask,
     next: (f32, f32),
+    budget: u64,
 ) -> bool {
     if previous_ask == next_ask && previous == next {
         return false;
     }
     let (Ok(before), Ok(after)) = (
-        plan(header, previous, previous_ask, exact_raster::SESSION_BYTES),
-        plan(header, next, next_ask, exact_raster::SESSION_BYTES),
+        plan(header, previous, previous_ask, budget),
+        plan(header, next, next_ask, budget),
     ) else {
         return false;
     };
@@ -241,21 +242,11 @@ pub(super) fn decode(
     scale: f32,
     cancelled: impl Fn() -> bool,
 ) -> Result<Decoded, Refusal> {
-    // No link's query, a CDN's signature, is logged: the source is named cut
-    // at its query (a `data:` one by its media type alone), and the parser's
-    // diagnostics, which quote what the file holds (links and all), are
-    // counted, not quoted (a bundled file's are the compiler's to name, LLP
-    // 1011.001 D5).
-    let data_name;
-    let name = match name.strip_prefix("data:") {
-        Some(rest) => {
-            let kind = &rest[..rest.find([',', ';']).unwrap_or(rest.len())];
-            data_name = format!("data:{kind},\u{2026}");
-            data_name.as_str()
-        }
-        None => super::remote::without_query(name),
-    };
-    let log = |line: String| eprintln!("{}", super::remote::redacted(&line, name));
+    // No credentials, query, fragment, or `data:` payload is logged, and the
+    // parser's diagnostics, which quote what the file holds, are counted, not
+    // quoted (a bundled file's are the compiler's to name, LLP 1011.001 D5).
+    let name = super::journal::journal_source(name);
+    let log = |line: String| eprintln!("{}", super::remote::redacted(&line, &name));
     let text = std::str::from_utf8(bytes).map_err(|_| {
         log(format!("exact: image `{name}`: not UTF-8 text"));
         Refusal::DecodeFailed

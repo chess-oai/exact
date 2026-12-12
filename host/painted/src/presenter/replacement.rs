@@ -297,13 +297,15 @@ impl<D: DataSource> Presenter<D> {
                     .map(|_| ())
             }
             1 => {
-                self.reader.lifting_touch = true;
+                use super::contact::crossing::Slop;
+                self.reader.lifting_slop =
+                    Some(crossing.map_or(Slop::Reader(None), Slop::from_reader));
                 self.reader.height_scroll_release = None;
                 if crossing.is_some_and(|word| word != 0) {
                     self.disarm_plain_press();
                 }
                 let result = self.pointer_up_at(x, y, now, at);
-                self.reader.lifting_touch = false;
+                self.reader.lifting_slop = None;
                 result.map(|_| ())
             }
             2 => self.reader_move(x, y, now, at, crossing),
@@ -313,7 +315,8 @@ impl<D: DataSource> Presenter<D> {
             }
             _ => {
                 let bits = self.pointer_kind.press_bit()
-                    | self.contact_owner().map_or(0, PointerKind::press_bit);
+                    | self.contact_owner().map_or(0, PointerKind::press_bit)
+                    | self.pointer_owner().map_or(0, PointerKind::press_bit);
                 let r = self.pointer_cancel(now);
                 self.buttons_released(bits);
                 r

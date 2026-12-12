@@ -38,9 +38,9 @@ component SheetPageScreen
         scroll flex=1 min-height=0 testId="sheet-page-scroll"
           column padding=16 gap=8
             text "Open the page sheet. Behind it this screen is scaled and inert, and the document keeps its size: the viewport below stays as it was before the sheet opened."
-            button press=remember testId="sheet-page-remember"
+            button press=remember buttonStyle="bordered" align-self="flex-start" testId="sheet-page-remember"
               text "Remember the viewport"
-            button press=open("/safe-areas/sheet-page/sheet") testId="sheet-page-open"
+            button press=open("/safe-areas/sheet-page/sheet") buttonStyle="tinted" align-self="flex-start" testId="sheet-page-open"
               text "Open the page sheet"
             Reading(id="sheet-page-viewport", label="Viewport", value=`${viewport.width} × ${viewport.height}`)
             ExpectWord(id="sheet-page-viewport-kept", says="The viewport is the one remembered before the sheet opened", got=`${viewport.width} × ${viewport.height}`, want=(seen == "" ? "(remember it first)" : seen))

@@ -178,6 +178,16 @@ impl<D: DataSource> Runner<D> {
         self.scrolled.note(&self.kernel, view, left, top);
     }
 
+    /// Note or clear a zoomable scroll container's settled zoom factor.
+    pub fn scroll_zoom(&mut self, view: ViewId, zoom: Option<f64>) {
+        self.scrolled.note_zoom(&self.kernel, view, zoom);
+    }
+
+    /// Replace all noted scroll container zoom factors with the host's live set.
+    pub fn set_scroll_zooms(&mut self, zooms: &[(ViewId, f64)]) {
+        self.scrolled.set_zooms(&self.kernel, zooms);
+    }
+
     /// Where the host last showed a scroll container, or the page (`None`),
     /// in CSS px; zero for one it has noted no offset for.
     pub fn scroll_offset(&self, view: Option<ViewId>) -> (f64, f64) {

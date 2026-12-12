@@ -24,4 +24,51 @@ impl<D: DataSource> Host<D> {
         };
         Some(self.batch_for(&receipts, error.as_deref()))
     }
+
+    pub(super) fn image_hints(
+        &self,
+        id: ViewId,
+        node_type: NodeType,
+        props: &mut exact_kernel::SortedMap<String, String>,
+    ) {
+        if node_type != NodeType::Image {
+            return;
+        }
+        let decoding = element::image_decoding(props.get("decoding").map(String::as_str));
+        let repeated = self
+            .runner
+            .plan_site_of(id)
+            .is_some_and(|site| exact_runner::rows::repeated(self.runner.plan(), site));
+        if decoding != "sync" && repeated {
+            props.insert("loading".into(), "lazy".into());
+        } else {
+            props.remove("loading");
+        }
+        props.insert("decoding".into(), decoding.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wasm_agent_masks_host_sections_payload() {
+        let plan = contract::compile(
+            r#"component App
+  view
+    column
+      input type="password" value="bound-secret"
+"#,
+        )
+        .unwrap();
+        let (host, _) = Host::boot(&plan.encode(), (), Default::default(), "/").unwrap();
+        let reply = host.agent(
+            r#"{"op":"state","passwords":["hunter2"],"mask":{"window":{"title":"hunter2"},"storage":{"store":"bound-secret"},"other":"visible"}}"#,
+        );
+        assert_eq!(
+            reply,
+            r#"{"window":{"title":"•••"},"storage":{"store":"•••"},"other":"visible"}"#
+        );
+    }
 }

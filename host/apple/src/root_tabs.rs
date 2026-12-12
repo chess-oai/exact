@@ -213,10 +213,16 @@ impl<D: DataSource> Host<D> {
             .map_or_else(String::new, |note| {
                 format!(",\"accessoryNote\":{}", serde_json::Value::String(note))
             });
-        let rows_above = if tabs.rows_above.is_empty() {
+        let rows_above: Vec<ViewId> = tabs
+            .rows_above
+            .iter()
+            .copied()
+            .filter(|&id| Some(id) != tabs.accessory)
+            .collect();
+        let rows_above = if rows_above.is_empty() {
             String::new()
         } else {
-            format!(",\"rowsAbove\":[{}]", list(&tabs.rows_above))
+            format!(",\"rowsAbove\":[{}]", list(&rows_above))
         };
         format!(
             "{{\"root\":{root},\"tablist\":{},\"tabs\":[{}],\"panels\":[{}],\"navigation\":[{navigation}],\"unsaid\":{unsaid},\"covered\":{covered}{splits}{footer}{accessory}{note}{rows_above}}}",

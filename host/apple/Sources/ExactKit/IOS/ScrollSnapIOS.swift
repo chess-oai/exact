@@ -20,13 +20,21 @@ extension NodeView {
     package func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint, targetContentOffset: UnsafeMutablePointer<CGPoint>) {
         guard scrollView === self.scrollView else { return }
         var listVelocity = velocity
+        let proposed = targetContentOffset.pointee
         // `scrolldragend` (Charlie, 2026-11-10): UIKit's velocity, points per
         // millisecond and positive as the offset grows, as the web's
         // scrollLeft/scrollTop, and the rest decided below, in those coordinates.
+        // Where a rule here decides the rest (a snap, a sheet's list, a pinch, a
+        // swipe row), UIKit takes it, with an axis the style hides where it is.
+        // Else UIKit's own rest stands: a changed one makes UIKit decelerate to
+        // it exactly, with no bounce at an edge.
         defer {
-            if let sv = scrollView as? ScrollView { listVelocity = sv.constrainDragEnd(&targetContentOffset.pointee, velocity: listVelocity) }
+            var rest = targetContentOffset.pointee
+            if let sv = scrollView as? ScrollView {
+                (rest, listVelocity) = sv.reportedDragEnd(rest, velocity: listVelocity)
+                if targetContentOffset.pointee != proposed { targetContentOffset.pointee = rest }
+            }
             if handlers.contains("scrolldragend"), listVelocity.x.isFinite, listVelocity.y.isFinite {
-                let rest = targetContentOffset.pointee
                 presenter?.scrollDrag(id, (listVelocity, CGPoint(x: rest.x + scrollLeftInset(scrollView), y: rest.y + scrollTopInset(scrollView))))
             }
         }
@@ -114,7 +122,7 @@ extension NodeView {
         let reach = 0.99 / (1 - 0.99), at = scrollView.contentOffset
         var rest = suppressed ? at : snappedOffset(CGPoint(x: at.x + velocity.x * reach, y: at.y + velocity.y * reach), in: scrollView, release: at,
                                   drag: (dragStart(scrollView), velocity))
-        if let sv = scrollView as? ScrollView { velocity = sv.constrainDragEnd(&rest, velocity: velocity) }
+        if let sv = scrollView as? ScrollView { (rest, velocity) = sv.reportedDragEnd(rest, velocity: velocity) }
         // The rule's rest is recorded either way, for a re-snap after layout (`resnap`).
         guard handlers.contains("scrolldragend") else { return }
         presenter?.scrollDrag(id, (velocity, CGPoint(x: rest.x + scrollLeftInset(scrollView), y: rest.y + scrollTopInset(scrollView))))
@@ -187,6 +195,21 @@ extension NodeView {
         }
         guard abs(to.x - at.x) > 0.5 || abs(to.y - at.y) > 0.5, !PixelGrid.same(to, at, in: sv) else { return }
         ScrollView.writingOffset { sv.contentOffset = to }
+    }
+
+    /// CSS Scroll Snap 1 §4.1.2: snap an authored programmatic scroll destination (`scrollLeft` / `scrollTop`)
+    /// along the axes `scroll-snap-type` names (with `release: to` so explicit jumps ignore `scroll-snap-stop: always`).
+    /// An offset Exact carries (`authored == false`) keeps where the reader was without snapping.
+    func snapAuthoredScroll(in sv: UIScrollView, left: Double?, top: Double?, authored: Bool) -> (left: Double?, top: Double?) {
+        let to = scrollTarget(in: sv, left: left, top: top)
+        guard authored else { return (left, top) }
+        if let snapped = snapTarget(to, in: sv, release: to) {
+            return (snapped.x != to.x ? Double(snapped.x + scrollLeftInset(sv)) : left,
+                    snapped.y != to.y ? Double(snapped.y + scrollTopInset(sv)) : top)
+        }
+        if abs(to.x - sv.contentOffset.x) > 0.5 { scrollSnap?.rested[0] = .init() }
+        if abs(to.y - sv.contentOffset.y) > 0.5 { scrollSnap?.rested[1] = .init() }
+        return (left, top)
     }
 
     /// A scroll ended, outside a batch: the re-snap it held, if one is owed.

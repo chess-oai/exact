@@ -14,6 +14,7 @@ import { derInteger, openRemote, remoteArgs, selfSignedCertificate } from './for
 import { formaServer } from './forma-server.mjs';
 import { replaceBuild } from '../host/web/serve.mjs';
 import { fileURLToPath } from 'node:url';
+mkdirSync(join(import.meta.dir, '../target'), { recursive: true });
 
 /** A wire that records what it was asked and answers its own paths. */
 function recordingWire() {

@@ -132,7 +132,9 @@ impl<D: DataSource> Bridge<D> {
         h: &Host<D>,
         wake: Option<(crate::executor::WakeFn, *mut c_void)>,
     ) {
-        if let Some((wake, ctx)) = wake.filter(|_| h.has_request_refusals(true)) {
+        if let Some((wake, ctx)) =
+            wake.filter(|_| h.has_request_refusals(true) || h.runner().has_deferred_replies())
+        {
             wake(ctx);
         }
     }

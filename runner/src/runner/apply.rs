@@ -114,7 +114,11 @@ impl<D: DataSource> Runner<D> {
         let renewed = self.settle_shown(shown, &mut receipt);
         self.tally(&ops, &receipt.touched);
         for note in std::mem::take(&mut self.notes) {
-            self.log(note);
+            if note.contains(" trapped Trap(") {
+                self.alert(note);
+            } else {
+                self.log(note);
+            }
         }
         let arena = self.kernel.arena();
         receipt.renewed = renewed

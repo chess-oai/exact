@@ -12,9 +12,10 @@ use super::*;
 /// viewport (the bake's 390 × 844 unless told) within the deadline (2 s
 /// unless told), and prints one JSON line each: `location`, `notfound`,
 /// `status` (503 when the deadline passed with requests in flight),
-/// `settled`, `robots`, `root` (what `#exact-root` holds), `head` (what
-/// `<head>` holds after the shell's charset and base), `checkpoint`,
-/// `digest`, and with `--shell` the whole `page` ([`page`]), or `error`.
+/// `settled`, `robots`, `root` (what `#exact-root` holds), `held` (the
+/// `portal` holder after it), `head` (what `<head>` holds after the shell's
+/// charset and base), `checkpoint`, `digest`, and with `--shell` the whole
+/// `page` ([`page`]), or `error`.
 /// `--compare` renders each location with a kernel and without one (LLP
 /// 1048.004 D6) and prints `same`, or the first difference (`differs`), or
 /// why the page has no kernel-free render (`direct`) — with `--shell` the
@@ -23,8 +24,9 @@ use super::*;
 /// `.gen/nodes.json` beside it (LLP 1048.007 D4): without either the run
 /// fails, naming the file. The plan rendered must be the one that build
 /// compiled (its `app.plan`, or the plan `build.mjs --plan` was given),
-/// with or without a bake's answers: for any other the run fails, naming
-/// both plans ([`files::same_plan`]).
+/// differing at most in a bake's answers or, when either plan was built
+/// without an `app.json`, in the app it names: for any other the run fails,
+/// naming both plans ([`files::same_plan`]).
 /// `--build` renders every location the plan declares `render=build`
 /// (`exact_web::document::build_locations`) and every page a build route's
 /// `pages=` source lists, and refuses a page whose render drew randomness:
@@ -322,6 +324,7 @@ pub fn main_with<D: DataSource + 'static>(
             &delivery,
             None,
             active_tables,
+            shell.as_deref(),
         )
         .and_then(|rendered| {
             let page = shell
@@ -356,6 +359,7 @@ pub fn main_with<D: DataSource + 'static>(
                 );
                 for (field, value) in [
                     ("root", &rendered.document.root),
+                    ("held", &rendered.document.held),
                     ("head", &rendered.head),
                     ("checkpoint", &rendered.checkpoint),
                     ("digest", &rendered.digest),

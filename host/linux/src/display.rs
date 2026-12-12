@@ -392,11 +392,18 @@ pub fn run<D: DataSource + Default>(config: &mut Config, started: Instant) -> i3
     p.set_live_clock(Some(exact_painted::presenter::wall_since(started)));
     let input = Input::open();
     let clock_set = clock_set::ClockSet::open();
-    // @ref LLP 1132 D10 — a touch screen alone is `pointer: coarse`, `hover: none`.
-    if input.touch_only() {
-        let mut preferences = p.host().runner().viewport().preferences;
-        preferences.pointer = exact_runner::Pointer::Coarse;
-        preferences.hover = exact_runner::Hover::None;
+    // @ref LLP 1069.000 D1, LLP 1132 D10 — primary and secondary pointing capabilities.
+    let (pointer_kind, hover_kind, extra_input) = input.pointing_input();
+    let mut preferences = p.host().runner().viewport().preferences;
+    if (
+        preferences.pointer,
+        preferences.hover,
+        preferences.extra_input,
+    ) != (pointer_kind, hover_kind, extra_input)
+    {
+        preferences.pointer = pointer_kind;
+        preferences.hover = hover_kind;
+        preferences.extra_input = extra_input;
         if let Some(e) = p.set_preferences(preferences) {
             eprintln!("exact: {e}");
         }

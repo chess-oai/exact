@@ -230,6 +230,7 @@ pub(crate) fn boot(
 ) -> Result<Runner<Oracle>, exact_runner::RunnerError> {
     let snapshot = oracle.snapshot();
     let every = oracle.prerendered;
+    let web_host = oracle.web_host;
     let mut launch = oracle.launch.clone();
     // Match the JS target's per-target module answers from the very first boot
     // settle so resources that are unavailable on web (e.g. powerState) use
@@ -241,22 +242,29 @@ pub(crate) fn boot(
         .is_some()
         .then_some((Oracle::web_query as _, Oracle::note_unanswered as _));
     let mut r = exact_runner::time::launching_with(launch, || {
-        Runner::boot_with_delivery_linked(
-            exact_runner::RunnerLinks::ALL,
-            exact_runner::ModuleLinks {
-                source_answer: Some(Oracle::platform_answer),
-                unanswered_source,
-                ..exact_runner::ModuleLinks::ALL
-            },
-            plan,
-            oracle,
-            Kernel::with_monospace(),
-            None,
-            snapshot,
-            Default::default(),
-            Default::default(),
-            "/",
-        )
+        let run = || {
+            Runner::boot_with_delivery_linked(
+                exact_runner::RunnerLinks::ALL,
+                exact_runner::ModuleLinks {
+                    source_answer: Some(Oracle::platform_answer),
+                    unanswered_source,
+                    ..exact_runner::ModuleLinks::ALL
+                },
+                plan,
+                oracle,
+                Kernel::with_monospace(),
+                None,
+                snapshot,
+                Default::default(),
+                Default::default(),
+                "/",
+            )
+        };
+        if web_host {
+            exact_runner::page::Platform::Web.boot(run)
+        } else {
+            run()
+        }
     })?;
     // A module's per-target answers are the web's, as the JS target gives them, not those of the machine the
     // runner was built for: Photo Editor's wallet can pay on macOS and cannot on Linux, so a walk there never
@@ -269,6 +277,7 @@ pub(crate) fn boot(
     if every {
         r.build_every_tab()?;
     }
+    r.observe_module_effects();
     Ok(r)
 }
 
@@ -335,6 +344,13 @@ fn state(r: &mut Runner<Oracle>, plan: &Plan, out: &mut Vec<String>) {
         let args: String = c.args.iter().map(|a| format!(" {}", value(a))).collect();
         out.push(format!("command {}{args}", c.name));
     }
+    for (name, args) in r.take_observed_module_effects() {
+        if let Some(step) = r.data().effect_types.borrow_mut().last_mut() {
+            step.push((name.clone(), args.iter().map(value_type_json).collect()));
+        }
+        let args: String = args.iter().map(|a| format!(" {}", value(a))).collect();
+        out.push(format!("effect {name}{args}"));
+    }
     for id in observed(r) {
         let Some(n) = r.kernel().node(id) else {
             continue;
@@ -377,7 +393,7 @@ pub struct Driver {
 }
 
 fn strip_commands(mut lines: Vec<String>) -> Vec<String> {
-    lines.retain(|l| !l.starts_with("command "));
+    lines.retain(|l| !l.starts_with("command ") && !l.starts_with("effect "));
     lines
 }
 
@@ -451,6 +467,7 @@ impl Driver {
                     }
                 }
                 r.data().command_types.borrow_mut().push(Vec::new());
+                r.data().effect_types.borrow_mut().push(Vec::new());
                 let mut boot_state = Vec::new();
                 state(&mut r, &plan, &mut boot_state);
                 out.extend(boot_state.iter().cloned());
@@ -502,11 +519,12 @@ impl Driver {
         let mut before = std::mem::take(&mut self.last_state);
         let r = self.runner.as_mut().expect("live runner");
         r.data().command_types.borrow_mut().push(Vec::new());
+        r.data().effect_types.borrow_mut().push(Vec::new());
         let mut out = Vec::new();
         let mut due = None;
         let mut journaled = r.journal_start() + r.journal().count();
         if let Some(arrival) = arrival(r, event) {
-            let ((result, receipts), ran) = r.trace_commits(before_input);
+            let (result, receipts, ran) = before_input(r);
             if ran.iter().any(|l| l.starts_with("ran ")) && !r.is_poisoned() {
                 let (block, after) = self.block("due", journaled, &result, receipts, ran, &before);
                 // The due work's commands are printed with it, not carried
@@ -541,6 +559,9 @@ impl Driver {
                     "ok"
                 };
                 ran.push(format!("ran source {source} {outcome}"));
+                if let Err(e) = &result {
+                    ran.push(format!("# {e:?}"));
+                }
             }
         }
         let label = event.label();
@@ -808,15 +829,42 @@ fn input(
 
 /// Apply work due at the input's arrival. The handler can arm more change
 /// actions for the host's next turn, so its receipt ends this delivery.
-fn before_input(r: &mut Runner<Oracle>) -> (Result<(), exact_runner::RunnerError>, usize) {
+fn before_input(
+    r: &mut Runner<Oracle>,
+) -> (Result<(), exact_runner::RunnerError>, usize, Vec<String>) {
     let now = r.now_ms();
     let mut result = Ok(());
     let mut receipts = 0;
     let mut firings = 0;
+    let mut ran = Vec::new();
+    let mut untraced = false;
     loop {
-        let advanced = r.advance_timed(now);
+        let (advanced, step_ran) = r.trace_commits(|r| r.advance_timed(now));
+        let mut traced_firings = 0usize;
+        let mut iter = step_ran.into_iter().peekable();
+        while let Some(line) = iter.next() {
+            if line == OMITTED_COMMIT
+                && iter.peek().map(String::as_str) == Some("untraced configuration moved")
+            {
+                iter.next();
+                untraced = true;
+                continue;
+            }
+            if line.starts_with("ran ") {
+                traced_firings += 1;
+            }
+            ran.push(line);
+        }
         receipts += advanced.receipts.len();
-        firings += advanced.receipts.len() + usize::from(advanced.error.is_some());
+        // A refused queued `next` whose ask fails can also commit the end of
+        // the send (`a refused queued send`), producing both a receipt and an
+        // error for one firing; `trace_commits` records that firing once, as
+        // Lean's `advanceTrace` spends one step.
+        firings += if traced_firings > 0 {
+            traced_firings
+        } else {
+            advanced.receipts.len() + usize::from(advanced.error.is_some())
+        };
         let refused = advanced.error.is_some();
         if let Some(error) = advanced.error {
             let stop = r.is_poisoned()
@@ -841,7 +889,11 @@ fn before_input(r: &mut Runner<Oracle>) -> (Result<(), exact_runner::RunnerError
             break;
         }
     }
-    (result, receipts)
+    if untraced {
+        ran.push(OMITTED_COMMIT.into());
+        ran.push("untraced configuration moved".into());
+    }
+    (result, receipts, ran)
 }
 
 /// Each DOM event gets its own path. A keydown handler can remove the focus
@@ -1039,7 +1091,7 @@ pub(crate) fn apply(
     e: &Event,
 ) -> (Result<(), exact_runner::RunnerError>, usize) {
     if let Some(arrival) = arrival(r, e) {
-        let (due, receipts) = before_input(r);
+        let (due, receipts, _) = before_input(r);
         let (result, more) = input(r, arrival, due);
         return (result, receipts + more);
     }

@@ -22,24 +22,34 @@
 //!   `-exact-background`, `--foreground` as `-exact-label`, `--card` as
 //!   `-exact-secondary-background`, `--border` as `-exact-separator`, and
 //!   `--primary` as `AccentColor`, the tint every host takes from the theme
-//!   (an authored `accent-color` still wins its subtree).
-//! - Tailwind's own blocks (`@theme`, `@theme inline`), which map these
-//!   variables to utilities, are not the source and are not read.
+//!   (an authored `accent-color` still wins its subtree; declined when white
+//!   text over it falls below 3:1 in either scheme, LLP 1116.019 D3).
+//! - Top-level `@theme` blocks (`@theme`, `@theme default`, `@theme static`)
+//!   declare light `:root` values as in Tailwind v4; `@theme inline`,
+//!   `@theme reference`, and nested rules inside `@theme` are counted and
+//!   reported rather than silently dropped.
 
-use super::engine::{self, Decl, Fate, Target};
+use super::engine::{self, Decl, Fate, Target, Weight, WeightedTarget};
 use super::{counted, css_read, forma_name, reconcile, Import, Mapped, Offer, Unmapped};
 use crate::edit::Op;
 use crate::{Design, Diagnostic, Vocab};
 use std::collections::{HashMap, HashSet};
 
-/// Where a block's declarations go: each target its selector list names,
-/// or why none. `dark` is an enclosing `prefers-color-scheme: dark`.
-fn targets(selectors: &[String], dark: bool) -> Result<Vec<Target>, String> {
-    let (mut out, mut refused) = (Vec::new(), None);
+/// Where a block's declarations go: each target its selector list names with
+/// its highest CSS specificity, or why none. `dark` is an enclosing
+/// `prefers-color-scheme: dark`.
+fn targets(selectors: &[String], dark: bool) -> Result<Vec<WeightedTarget>, String> {
+    let (mut out, mut refused): (Vec<WeightedTarget>, Option<String>) = (Vec::new(), None);
     for selector in selectors {
         match target(selector.trim(), dark) {
-            Ok(Some(t)) if !out.contains(&t) => out.push(t),
-            Ok(_) => {}
+            Ok(Some((t, w))) => {
+                if let Some((_, prev)) = out.iter_mut().find(|(have, _)| *have == t) {
+                    *prev = (*prev).max(w);
+                } else {
+                    out.push((t, w));
+                }
+            }
+            Ok(None) => {}
             Err(why) => refused = refused.or(Some(why)),
         }
     }
@@ -53,7 +63,7 @@ fn targets(selectors: &[String], dark: bool) -> Result<Vec<Target>, String> {
 /// One selector: `:root`, `.light`, `html` …, with `.dark` anywhere for the
 /// dark side and a theme class (`.theme-x`, `[data-theme=x]`) for a theme;
 /// `None` for a selector that names neither a root nor a theme.
-fn target(selector: &str, dark: bool) -> Result<Option<Target>, String> {
+fn target(selector: &str, dark: bool) -> Result<Option<WeightedTarget>, String> {
     let (mut theme, mut is_dark, mut rooted) = (None, dark, false);
     for word in selector.split_whitespace() {
         for part in engine::split_compound(word) {
@@ -89,7 +99,7 @@ fn target(selector: &str, dark: bool) -> Result<Option<Target>, String> {
         None if rooted || is_dark => None,
         None => return Ok(None),
     };
-    Ok(Some((theme, is_dark)))
+    Ok(Some(((theme, is_dark), engine::specificity(selector))))
 }
 
 /// One line, spaces collapsed; `currentColor`, which no token can be, is
@@ -168,7 +178,45 @@ fn import_unbounded(
         report(&mut unmapped, "(not read)", &d.prelude, "", why, None);
     }
     for block in blocks {
-        if block.context.iter().any(|p| p.starts_with("@theme")) {
+        if let Some(i) = block
+            .context
+            .iter()
+            .position(|p| p.split_whitespace().next() == Some("@theme"))
+        {
+            let label = block.context.join(" ");
+            let options: Vec<&str> = block.context[i].split_whitespace().skip(1).collect();
+            let nested = block.context.len() > i + 1;
+            let outer = block.context[..i].iter().find(|p| !p.starts_with("@layer"));
+            let unsupported = options
+                .iter()
+                .find(|o| !matches!(**o, "default" | "static"));
+            // `@theme` emits `:root` declarations (specificity (1, 0)); `@theme default`
+            // yields to any explicit `:root` or non-default `@theme` declaration.
+            let weight = if options.contains(&"default") {
+                (0, 0)
+            } else {
+                (1, 0)
+            };
+            for (name, value) in block.decls {
+                source += 1;
+                if nested {
+                    let why = format!(
+                        "inside `{}` within `@theme`, which Tailwind refuses",
+                        block.context[i + 1..].join(" ")
+                    );
+                    report(&mut unmapped, &label, &name, &value, why, None);
+                } else if let Some(cond) = outer {
+                    let why = format!("inside `{cond}`, which no theme block is");
+                    report(&mut unmapped, &label, &name, &value, why, None);
+                } else if let Some(opt) = unsupported {
+                    let why = format!(
+                        "inside `@theme {opt}`, which maps variables to utilities rather than declaring `:root` values"
+                    );
+                    report(&mut unmapped, &label, &name, &value, why, None);
+                } else {
+                    decls.push((label.clone(), name, value, vec![((None, false), weight)]));
+                }
+            }
             continue;
         }
         // The selectors, every nested rule resolved against its parents;
@@ -210,7 +258,7 @@ fn import_unbounded(
     let mut themes: Vec<String> = Vec::new();
     let mut named_themes: HashSet<&str> = HashSet::new();
     for (_, _, _, targets) in &decls {
-        for t in targets {
+        for (t, _) in targets {
             if let Some(theme) = &t.0 {
                 if named_themes.insert(theme) {
                     themes.push(theme.clone());
@@ -282,7 +330,7 @@ fn import_unbounded(
     let mut seen_as: HashMap<&str, Seen> = HashMap::new();
     for ((_, v, x, _), f) in decls.iter().zip(&fates) {
         let e = seen_as.entry(v.as_str()).or_insert((false, None));
-        e.0 |= !matches!(f, Fate::NotColour | Fate::Superseded);
+        e.0 |= !matches!(f, Fate::NotColour | Fate::Superseded | Fate::Outweighed);
         if matches!(f, Fate::NotColour) {
             let k = kinds.other_kind(v, x);
             e.1 = match e.1 {
@@ -325,6 +373,10 @@ fn import_unbounded(
             Fate::Collided(first) => (format!("its name is `{first}`'s ({})", names[first]), None),
             Fate::Superseded => (
                 "declared again later for the same theme block, which wins".to_string(),
+                None,
+            ),
+            Fate::Outweighed => (
+                "overridden by a more specific selector for the same theme block".to_string(),
                 None,
             ),
             Fate::Deep => ("an alias chain longer than 256".to_string(), None),
@@ -434,11 +486,14 @@ struct Kinds<'a> {
 
 impl<'a> Kinds<'a> {
     fn of(decls: &'a [Decl]) -> Kinds<'a> {
-        let last = decls
-            .iter()
-            .enumerate()
-            .map(|(k, (_, v, _, _))| (v.as_str(), k))
-            .collect();
+        let mut best: HashMap<&'a str, (usize, Weight)> = HashMap::new();
+        for (k, (_, v, _, targets)) in decls.iter().enumerate() {
+            let weight = targets.iter().map(|(_, w)| *w).max().unwrap_or((0, 0));
+            if best.get(v.as_str()).is_none_or(|(_, prev)| weight >= *prev) {
+                best.insert(v.as_str(), (k, weight));
+            }
+        }
+        let last = best.into_iter().map(|(v, (k, _))| (v, k)).collect();
         Kinds { decls, last }
     }
 
@@ -549,15 +604,17 @@ fn other_kinds(
     for &var in &vars {
         let own: &[(usize, &'static str)] = &own_of[var];
         let kind = own[0].1;
-        // Each block's winner: the last that sets it.
-        let mut winner: std::collections::BTreeMap<&Target, &str> = Default::default();
+        // Each block's winner: highest specificity, then last in source order.
+        let mut winner: std::collections::BTreeMap<&Target, (Weight, &str)> = Default::default();
         for (i, _) in own {
-            for t in &decls[*i].3 {
-                winner.insert(t, &decls[*i].2);
+            for (t, w) in &decls[*i].3 {
+                if winner.get(t).is_none_or(|(prev, _)| *w >= *prev) {
+                    winner.insert(t, (*w, &decls[*i].2));
+                }
             }
         }
         let get = |theme: &Option<String>, dark: bool| {
-            winner.get(&(theme.clone(), dark)).map(|v| v.trim())
+            winner.get(&(theme.clone(), dark)).map(|(_, v)| v.trim())
         };
         // A theme's sides as CSS reads them, as the colours' are.
         let side = |theme: &Option<String>| {
@@ -709,7 +766,9 @@ fn looks_like_length(v: &str) -> bool {
     ["px", "rem", "em", "%"].iter().any(|u| {
         v.strip_suffix(u)
             .is_some_and(|n| n.trim().parse::<f64>().is_ok())
-    }) || v.starts_with("calc(")
+    }) || v
+        .get(..5)
+        .is_some_and(|head| head.eq_ignore_ascii_case("calc("))
 }
 
 /// The role overrides the mapped tokens mean, each offered alone; none
@@ -734,21 +793,32 @@ fn offers(
         .collect();
     let varying = super::reach::names_reaching(design, &roles, tokens, &varies_here);
     let varies = |name: &str| varying.contains(name);
-    let mut out = Vec::new();
-    for (var, role) in [
+    const ROLE_MAP: [(&str, &str); 5] = [
         ("background", "-exact-background"),
         ("foreground", "-exact-label"),
         ("card", "-exact-secondary-background"),
         ("border", "-exact-separator"),
         ("primary", "AccentColor"),
-    ] {
+    ];
+    let accent_token = forma_name(prefix, &["primary"]);
+    let folded_accent = has(&accent_token)
+        .then(|| super::landing::after(design, tokens, axes, OWNED))
+        .and_then(|post| crate::check_design(post, vocab).ok())
+        .and_then(|f| {
+            f.tokens
+                .iter()
+                .find(|c| c.name == accent_token)
+                .and_then(crate::white_over_token)
+        });
+    let mut out = Vec::new();
+    for (var, role) in ROLE_MAP {
         let token = forma_name(prefix, &[var]);
         if !has(&token) {
             continue;
         }
         let existing = crate::edit::token_index(design, &roles, role)
             .ok()
-            .map(|i| &design.tokens[i]);
+            .map(|i| (i, &design.tokens[i]));
         if varies(&token) {
             out.push(Offer {
                 role: role.into(),
@@ -758,19 +828,59 @@ fn offers(
             });
             continue;
         }
-        if let Some(dial) = existing.and_then(|t| super::orphaned_dial(design, t)) {
+        if let Some(dial) = existing.and_then(|(_, t)| super::orphaned_dial(design, t)) {
             out.push(Offer {
                 role: role.into(),
-                note: Some(format!("not offered: the design's `{}` is the only use of the dial `{dial}`, which rebinding it would leave unused (`forma-dial-inert`)", existing.map_or(role, |t| t.name.value.as_str()))),
+                note: Some(format!("not offered: the design's `{}` is the only use of the dial `{dial}`, which rebinding it would leave unused (`forma-dial-inert`)", existing.map_or(role, |(_, t)| t.name.value.as_str()))),
                 token,
                 ops: Vec::new(),
             });
             continue;
         }
+        // UIKit keeps a prominent button's white label on any tint (LLP 1116.019 D3).
+        if role == "AccentColor" {
+            if let Some((r, dark)) = folded_accent.filter(|(r, _)| *r < 3.0) {
+                let scheme = if dark { "dark" } else { "light" };
+                let shown = (r * 100.0).floor() / 100.0;
+                out.push(Offer {
+                    role: role.into(),
+                    note: Some(format!(
+                        "not offered: `{token}` is {shown:.2}:1 under a prominent button's white label in {scheme} (below 3:1, `forma-contrast`, LLP 1116.019 D3); leave `AccentColor` unsaid or deepen its {scheme} side"
+                    )),
+                    token,
+                    ops: Vec::new(),
+                });
+                continue;
+            }
+        }
         let ops = match existing {
-            Some(t) if t.value.value.trim() == token && t.whens.is_empty() => continue,
+            Some((_, t)) if t.value.value.trim() == token && t.whens.is_empty() => continue,
+            Some((i, t)) if t.meta.iter().any(|(k, _)| k == "scheme") => {
+                // `Op::SetToken` preserves `scheme=fixed`, which fails `forma-scheme-fixed`
+                // on an adaptive theme token; replace the token in place without `scheme=`.
+                let meta = t
+                    .meta
+                    .iter()
+                    .filter(|(k, _)| k != "scheme")
+                    .map(|(k, v)| crate::edit::meta_word(k, v))
+                    .collect();
+                vec![
+                    Op::RemoveToken {
+                        name: t.name.value.clone(),
+                    },
+                    Op::AddToken {
+                        name: t.name.value.clone(),
+                        kind: t.kind.clone(),
+                        value: token.clone(),
+                        meta,
+                        whens: Vec::new(),
+                        comment: None,
+                        before: design.tokens.get(i + 1).map(|n| n.name.value.clone()),
+                    },
+                ]
+            }
             // The role is the token in every mode: its `when` lines go.
-            Some(t) => std::iter::once(Op::SetToken {
+            Some((_, t)) => std::iter::once(Op::SetToken {
                 name: t.name.value.clone(),
                 when: Vec::new(),
                 value: token.clone(),

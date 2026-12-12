@@ -1,7 +1,27 @@
-//! A list's edges: when `reachstart` and `reachend` fire, and how far ahead
-//! of them `reach-margin` and the window's travel lead say (@ref LLP 1145 D4,
-//! LLP 1027.004 D3).
+//! A list's geometric events (`reachstart`, `reachend`, `visiblerangechange`):
+//! offered once a report reaches them, held under a covered route.
 use super::*;
+
+/// Tracks `visiblerangechange` state for a virtualized list.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct VisibleRange {
+    pub(super) handler: bool,
+    /// Last range delivered to the action; `None` until the list first has a port.
+    pub(super) last: Option<(usize, usize)>,
+    /// A data, estimate, or post-layout measurement commit changed the visible
+    /// range since the last delivered report, so the list owes a fresh report.
+    pub(super) pending: bool,
+}
+
+impl VisibleRange {
+    pub(super) fn new(handler: bool) -> Self {
+        Self {
+            handler,
+            last: None,
+            pending: false,
+        }
+    }
+}
 
 /// One side of a `reach-margin`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -247,11 +267,55 @@ impl Collection {
         let row = [0, self.index.len().saturating_sub(1)][i];
         self.edge_fired[i] = self.index.shared_key(row).cloned();
     }
-    /// The edge a report's geometry reached, if armed and handled.
+    /// Half-open `[start, end)` row range currently intersecting the port, or
+    /// `None` before the list has ever had a positive port.
+    pub(super) fn visible_range_now(&self) -> Result<Option<(usize, usize)>, InstanceError> {
+        let Some(g) = &self.geometry else {
+            return Ok(None);
+        };
+        if g.port_main <= 0.0 {
+            return Ok(self.visible_range.last.map(|_| (0, 0)));
+        }
+        let offset = if self.animating {
+            self.view_offset.unwrap_or(g.offset)
+        } else {
+            g.offset
+        };
+        self.index
+            .visible_range(offset, g.port_main)
+            .map(Some)
+            .map_err(index_error)
+    }
+
+    /// Whether `visiblerangechange` is attached and the current visible range
+    /// differs from the last delivered one.
+    pub(super) fn owes_visible_range(&self) -> bool {
+        self.visible_range.handler
+            && self
+                .visible_range_now()
+                .ok()
+                .flatten()
+                .is_some_and(|next| self.visible_range.last != Some(next))
+    }
+
+    /// Mark `visible_range.pending` after a data, sizing, or layout-measurement
+    /// change that moved the visible range on a list that already has a port.
+    pub(super) fn sync_visible_range_pending(&mut self) {
+        self.visible_range.pending = self.owes_visible_range();
+    }
+
+    /// The visible-range change and/or edges a report's geometry raised, if
+    /// armed and handled.
     pub(super) fn edge_event(
         &mut self,
         fill: CollectionFill,
     ) -> Result<Option<CollectionEdges>, InstanceError> {
+        let next_range = if self.visible_range.handler {
+            self.visible_range_now()?
+                .filter(|&next| self.visible_range.last != Some(next))
+        } else {
+            None
+        };
         let reached = self.geometric_edges(fill.velocity)?;
         // A list still opening at its end has not yet measured its end window;
         // suppress `reachstart` until opening settles (short lists still fire
@@ -260,19 +324,31 @@ impl Collection {
             reached[i] && self.edge_armed[i] && self.edge_handlers[i] && !(i == 0 && self.at_end)
         });
         let edge = (0..2).find(|&i| ready[i]);
-        // A build-only report runs no action (LLP 1072 §5): the edge stays
-        // armed and the report is pending, so the next report runs it.
-        if fill.create_only && edge.is_some() {
+        // A build-only report runs no action (LLP 1072 §5): events stay armed
+        // and pending, so the next main-thread report runs them.
+        if fill.create_only && (edge.is_some() || next_range.is_some()) {
             self.pending = true;
+            if next_range.is_some() {
+                self.visible_range.pending = true;
+            }
             return Ok(None);
         }
-        Ok(edge.map(|i| {
+        if edge.is_none() && next_range.is_none() {
+            return Ok(None);
+        }
+        let visible_range = next_range.map(|next| {
+            let prev = self.visible_range.last.replace(next);
+            (prev, next)
+        });
+        let first = edge.map(|i| {
             self.disarm_edge(i);
-            CollectionEdges {
-                first: [EventKind::Reachstart, EventKind::Reachend][i],
-                // End remains armed until an action actually consumes it.
-                end_after_noop: ready[0] && ready[1],
-            }
+            [EventKind::Reachstart, EventKind::Reachend][i]
+        });
+        Ok(Some(CollectionEdges {
+            first,
+            // End remains armed until an action actually consumes it.
+            end_after_noop: edge.is_some() && ready[0] && ready[1],
+            visible_range,
         }))
     }
 }

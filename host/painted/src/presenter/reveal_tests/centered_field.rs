@@ -420,14 +420,15 @@ fn painter_editing_fit_matches_painted_geometry_across_cases() {
 
     let centered_x = f64::from((1080.0_f32 / 2.625 - 308.0) / 2.0);
     let outer_scroll_dx = 3.0_f64 / 2.75;
-    let cases: &[(
-        &str,
+    type Case<'a> = (
+        &'a str,
         f32,
         (f32, f32),
-        Option<(&str, f32)>,
-        &str,
+        Option<(&'a str, f32)>,
+        &'a str,
         EditingFitX,
-    )] = &[
+    );
+    let cases: &[Case<'_>] = &[
         (
             "centered 308 at 2.625x",
             2.625,

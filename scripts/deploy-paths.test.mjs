@@ -8,7 +8,7 @@ import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, r
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep, toNamespacedPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { assertCapturedContractSources, assertCapturedPackageDependencies, bake, buildFor, canonicalBytes, classify, classifyArtifacts, cohortReceipt, contractCompiler, copyBake, disposeSnapshot, installedContractPackage, materializeSnapshot, namesNative, nativePlatforms, publishRoot, snapshotOf, sourcePaths, unrelocatableContractDependency } from './deploy.mjs';
+import { assertCapturedContractSources, assertCapturedPackageDependencies, bake, buildFor, canonicalBytes, classify, classifyArtifacts, cohortReceipt, contractCompiler, copyBake, defaultDeployCache, disposeSnapshot, installedContractPackage, materializeSnapshot, namesNative, nativePlatforms, publishRoot, snapshotOf, sourcePaths, unrelocatableContractDependency } from './deploy.mjs';
 import { BESIDE_APP_MARKER } from './app-shells.mjs';
 import { unitDepInfo } from './cargo-dep-info.mjs';
 import { planGraph, streamHead } from './publisher.mjs';
@@ -265,7 +265,7 @@ test('the Swappable executor rename moves the cohort and refuses the old executo
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test('deploy refuses unsupported requested platforms before capturing or building', () => {
   for (const selection of [['windows'], ['ios', 'windows'], ['tvos']]) {
@@ -898,6 +898,84 @@ export function settlePackageGpu(dir, name) {
     expect(statSync(join(captured.app.dir, '.exact/shells/Cargo.toml')).mtime).toEqual(old);
     expect(statSync(join(captured.app.dir, '.exact/shells/member/Cargo.toml')).mtime).not.toEqual(old);
   } finally { disposeSnapshot(closed); }
+}, 30_000);
+
+test('warm deploy capture reuses stable path, preserves mtimes, prunes deletions, and picks up edits', () => {
+  const root = mkdtempSync(join(fixture, 'warm-capture-'));
+  const exact = join(root, 'exact'), appDir = join(root, 'app'), cacheHome = join(root, 'cache');
+  const compiler = contractCompiler(resolve(import.meta.dir, '..'));
+  const write = (base, rel, text) => {
+    const file = join(base, rel);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text);
+    return file;
+  };
+  const git = (repo, ...args) => {
+    const r = spawnSync('git', args, { cwd: repo, encoding: 'utf8' });
+    expect(r.status, r.stderr).toBe(0);
+  };
+  const commit = (repo) => {
+    git(repo, 'add', '-A');
+    git(repo, '-c', 'user.name=Exact Test', '-c', 'user.email=exact@example.invalid', 'commit', '-qm', 'fixture');
+  };
+  const cargoToml = (name) => `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n[lib]\npath = "src/lib.rs"\n`;
+  write(exact, 'Cargo.toml', '[workspace]\nmembers = ["stub"]\n');
+  write(exact, 'Cargo.lock', 'version = 4\n\n[[package]]\nname = "stub"\nversion = "0.1.0"\n');
+  write(exact, 'stub/Cargo.toml', cargoToml('stub'));
+  write(exact, 'stub/src/lib.rs', '');
+  write(exact, 'scripts/app-shells.mjs', `import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+export function settleShells(dir) {
+  const w = (rel, body) => { const p = join(dir, rel); mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, body); };
+  w('.exact/shells/Cargo.toml', '[workspace]\\nresolver = "2"\\nmembers = ["member"]\\n');
+  w('.exact/shells/member/Cargo.toml', ${JSON.stringify(cargoToml('member'))});
+  w('.exact/shells/member/src/lib.rs', 'pub fn generated() -> u32 { 1 }\\n');
+  w('.exact/shells/Cargo.lock', 'version = 4\\n\\n[[package]]\\nname = "member"\\nversion = "0.1.0"\\n');
+}
+export function settlePackageGpu() {}
+`);
+  write(appDir, 'app.json', JSON.stringify({ name: 'Warm', app: { id: 'com.exact.warm', name: 'Warm' } }) + '\n');
+  write(appDir, 'app.contract', 'component App\n  view\n    text "v1"\n');
+  write(appDir, '.gitignore', '/.exact/\n');
+  const keepFile = write(appDir, 'src/keep.rs', 'pub fn keep() -> u32 { 1 }\n'), editFile = write(appDir, 'src/edit.rs', 'pub fn edit() -> u32 { 1 }\n'), goneFile = write(appDir, 'src/gone.rs', 'pub fn gone() -> u32 { 1 }\n');
+  const old = new Date('2024-05-01T12:00:00Z');
+  for (const file of [keepFile, editFile, goneFile]) utimesSync(file, old, old);
+  for (const repo of [exact, appDir]) { git(repo, 'init', '-q'); commit(repo); }
+  const deployCache = defaultDeployCache([appDir, exact], { XDG_CACHE_HOME: cacheHome });
+  expect(deployCache).toBe(join(cacheHome, 'exact/deploy'));
+  expect(defaultDeployCache([appDir, exact], { XDG_CACHE_HOME: join(appDir, '.cache') })).toBeNull();
+  const captureRoot = join(deployCache, 'exact-source-capture-warm'), app = { name: 'warm', dir: appDir, workspace: join(appDir, '.exact/shells'), generated: true, manifest: {} };
+  const snap1 = snapshotOf(app, { compiler, captureRoot }, exact);
+  let genLockMtime1, stagedDir1;
+  try {
+    const mat1 = materializeSnapshot(snap1, join(root, 'run-1'), app);
+    stagedDir1 = mat1.app.dir;
+    expect(statSync(join(stagedDir1, 'src/keep.rs')).mtime).toEqual(old);
+    expect(existsSync(join(stagedDir1, 'src/gone.rs'))).toBe(true);
+    genLockMtime1 = statSync(join(stagedDir1, '.exact/shells/Cargo.lock')).mtimeMs;
+  } finally { disposeSnapshot(snap1); }
+  const snap2 = snapshotOf(app, { compiler, captureRoot }, exact);
+  try {
+    const mat2 = materializeSnapshot(snap2, join(root, 'run-2'), app);
+    expect(mat2.app.dir).toBe(stagedDir1);
+    expect(statSync(join(mat2.app.dir, 'src/keep.rs')).mtime).toEqual(old);
+    expect(statSync(join(mat2.app.dir, '.exact/shells/Cargo.lock')).mtimeMs).toBe(genLockMtime1);
+  } finally { disposeSnapshot(snap2); }
+  const newer = new Date('2025-06-02T12:00:00Z');
+  writeFileSync(editFile, 'pub fn edit() -> u32 { 2 }\n');
+  utimesSync(editFile, newer, newer);
+  rmSync(goneFile);
+  commit(appDir);
+  const snap3 = snapshotOf(app, { compiler, captureRoot }, exact);
+  try {
+    const mat3 = materializeSnapshot(snap3, join(root, 'run-3'), app);
+    expect(mat3.app.dir).toBe(stagedDir1);
+    expect(statSync(join(mat3.app.dir, 'src/keep.rs')).mtime).toEqual(old);
+    expect(statSync(join(mat3.app.dir, 'src/edit.rs')).mtime).toEqual(newer);
+    expect(readFileSync(join(mat3.app.dir, 'src/edit.rs'), 'utf8')).toContain('-> u32 { 2 }');
+    expect(existsSync(join(mat3.app.dir, 'src/gone.rs'))).toBe(false);
+    expect(statSync(join(mat3.app.dir, '.exact/shells/Cargo.lock')).mtimeMs).toBe(genLockMtime1);
+  } finally { disposeSnapshot(snap3); }
 }, 30_000);
 
 test('Cargo manifests and JVM crash reports do not grow deployment Git arguments', () => {

@@ -23,22 +23,25 @@ package enum PressTranslation {
         #endif
     }
 
-    static func apply(_ style: NodeStyle, to layer: CALayer, ease: PressFeedback, still: Bool) {
+    /// The offset at `ease`'s progress at `now`: moving on its curve, else held.
+    static func apply(_ style: NodeStyle, to layer: CALayer, ease: PressFeedback, still: Bool,
+                      at now: CFTimeInterval = CACurrentMediaTime()) {
         let values = offset(style, bounds: layer.bounds)
-        let settled = still || ease.settled(at: CACurrentMediaTime())
+        let settled = still || ease.settled(at: now)
         if values == [0, 0] || settled && ease.to == 0 { restore(layer); return }
-        let from = settled ? ease.to : ease.from
-        let animation = CABasicAnimation(keyPath: "position")
-        animation.isAdditive = true
-        animation.fromValue = point(values[0] * from, values[1] * from)
-        animation.toValue = point(values[0] * ease.to, values[1] * ease.to)
-        animation.fillMode = .both
-        animation.duration = settled ? .greatestFiniteMagnitude : PressFeedback.duration
-        animation.isRemovedOnCompletion = !settled && ease.to == 0
-        if !settled {
-            animation.beginTime = layer.convertTime(ease.start, from: nil)
-            animation.timingFunction = PressFeedback.timing
+        let animation: CAPropertyAnimation
+        if settled {
+            let held = CABasicAnimation(keyPath: "position")
+            held.fromValue = point(values[0] * ease.to, values[1] * ease.to)
+            held.toValue = held.fromValue
+            held.duration = .greatestFiniteMagnitude
+            animation = held
+        } else {
+            animation = ease.animation("position", on: layer) { point(values[0] * $0, values[1] * $0) }
         }
+        animation.isAdditive = true
+        animation.fillMode = .both
+        animation.isRemovedOnCompletion = !settled && ease.to == 0
         layer.add(animation, forKey: "pressTranslation")
     }
 }
@@ -46,9 +49,9 @@ package enum PressTranslation {
 extension NodeView {
     func refreshPressTranslation(_ style: NodeStyle? = nil) {
         if isNativeButton { refreshNativeActivePresentation(); return }
-        guard pressPaint.ease.from != 0 || pressPaint.ease.to != 0 else { return }
+        guard pressPaint.shift.from != 0 || pressPaint.shift.to != 0 || pressPaint.shift.moves else { return }
         let paintLayer: CALayer? = layer
         guard let paintLayer else { return }
-        PressTranslation.apply(style ?? self.style, to: paintLayer, ease: pressPaint.ease, still: ExactEnv.agentFreezes)
+        PressTranslation.apply(style ?? self.style, to: paintLayer, ease: pressPaint.shift, still: ExactEnv.agentFreezes)
     }
 }

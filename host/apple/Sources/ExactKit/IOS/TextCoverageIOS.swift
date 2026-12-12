@@ -1,4 +1,6 @@
-// Single-color text keeps shape and profiled color separate on UIKit.
+// Single-colour text keeps its shape apart from its colour on UIKit: one
+// 8-bit coverage mask, shared by identical paragraphs, from which each layer
+// draws the glyphs in its colour (LLP 1008 §3, "UIKit text coverage").
 #if os(iOS) || os(tvOS)
 import UIKit
 
@@ -6,15 +8,7 @@ final class TextCoverage {
     let mask: CGImage
     let color: CGColor
     let drawing: TextDrawing?
-    private var cachedTemplate: (scale: CGFloat, image: UIImage)?
     var bytes: Int { mask.bytesPerRow * mask.height }
-
-    func templateImage(scale: CGFloat) -> UIImage {
-        if let cached = cachedTemplate, cached.scale == scale { return cached.image }
-        let made = UIImage(cgImage: mask, scale: scale, orientation: .up).withRenderingMode(.alwaysTemplate)
-        cachedTemplate = (scale, made)
-        return made
-    }
 
     convenience init(_ mask: CGImage, color: CGColor) {
         self.init(mask, color: color, drawing: nil)
@@ -37,16 +31,23 @@ final class TextCoverage {
         return previous === drawing ? self : TextCoverage(mask, drawing: drawing)
     }
 
-    /// Capture copies need public pixels because CALayer values do not describe UIKit's template tint.
+    /// The coverage in its colour filling `rect` of `context`, whose y axis
+    /// points up: the mask's first row is the top
+    func fill(_ rect: CGRect, in context: CGContext) {
+        context.clip(to: rect, mask: mask)
+        context.setFillColor(color)
+        context.fill(rect)
+    }
+
+    /// The coverage painted in its colour as a picture, for what cannot take a
+    /// layer's backing store: a CPU capture (`CoverageLayer.render(in:)`) and a
+    /// context menu's lifted run, which shows part of it (`contentsRect`)
     func painted() -> CGImage? {
         let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
         guard let context = CGContext(data: nil, width: mask.width, height: mask.height, bitsPerComponent: 16,
             bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue |
                 CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder16Little.rawValue) else { return nil }
-        let bounds = CGRect(x: 0, y: 0, width: mask.width, height: mask.height)
-        context.clip(to: bounds, mask: mask)
-        context.setFillColor(color)
-        context.fill(bounds)
+        fill(CGRect(x: 0, y: 0, width: mask.width, height: mask.height), in: context)
         return context.makeImage()
     }
 }
@@ -95,69 +96,105 @@ extension TextRasterJob {
     }
 }
 
-/// UIKit owns the template image's layer and its colorization state.
-final class CoverageImageView: UIImageView {
+/// A paragraph's single-colour text with no child `UIView` (LLP 1171 D7). It
+/// draws its coverage in its colour into a backing store whose format Core
+/// Animation chooses for the drawing (`contentsFormat` `.automatic`): one
+/// colour through an alpha mask used an A8 store on the tested iOS simulator.
+/// The render server colours it in its own gamut as it composites (LLP 1008 §3).
+final class CoverageLayer: InkLayer {
     private(set) var coverage: TextCoverage?
-    private var appliedTint: CGColor?
-    private var shownMask: CGImage?
-    private var shownScale: CGFloat = 0
-    var drawing: TextDrawing? { coverage?.drawing }
-    /// Set while a row parks inside a batch: cleared if the view is not repainted by batch end.
+    /// Set while a row parks inside a batch: cleared if the layer is not repainted by batch end.
     var needsDeferredClear = false
-    /// Set while `CALayer.applyTextCast` owns an HDR cast sublayer for this view's layer.
-    var hasTextCast = false
 
-    init() {
-        super.init(frame: .zero)
-        isUserInteractionEnabled = false
-        isAccessibilityElement = false
-        tintAdjustmentMode = .normal
-        contentMode = .scaleToFill
+    func show(_ coverage: TextCoverage) {
+        needsDeferredClear = false
+        let shown = self.coverage
+        self.coverage = coverage
+        if let shown, shown.mask === coverage.mask, CFEqual(shown.color, coverage.color), contents != nil { return }
+        if contentsFormat != .automatic { contentsFormat = .automatic }
+        setNeedsDisplay()
     }
 
-    required init?(coder: NSCoder) { nil }
+    override func draw(in ctx: CGContext) {
+        guard let coverage else { return }
+        // The y axis up, as `fill` takes it: the mask's first row is the layer's top
+        ctx.translateBy(x: 0, y: bounds.height)
+        ctx.scaleBy(x: 1, y: -1)
+        coverage.fill(bounds, in: ctx)
+    }
 
-    func show(_ coverage: TextCoverage, scale: CGFloat) {
-        needsDeferredClear = false
-        if appliedTint.map({ !CFEqual($0, coverage.color) }) ?? true {
-            appliedTint = coverage.color
-            tintColor = UIColor(cgColor: coverage.color)
-        }
-        self.coverage = coverage
-        if shownMask !== coverage.mask || shownScale != scale {
-            shownMask = coverage.mask
-            shownScale = scale
-            image = coverage.templateImage(scale: scale)
-        }
+    /// A CPU capture (`render(in:)`: a glass's picture, an agent's sample)
+    /// draws a one-colour backing store's colour clipped to sRGB, where the
+    /// render server keeps a wider gamut. Core Animation draws instead a
+    /// detached layer with this one's look and the coverage painted in its
+    /// colour, so the capture reads the ink and changes nothing of it; a layer
+    /// that would show nothing in the capture's clip is not painted.
+    override func render(in ctx: CGContext) {
+        guard let coverage, !isHidden, opacity > 0, reaches(ctx) else { return }
+        let paint = TextRenderMetrics.shared.begin()
+        guard let picture = coverage.painted() else { return }
+        TextRenderMetrics.shared.end(paint, kind: .capturePaint, width: picture.width, height: picture.height,
+            bytes: picture.bytesPerRow * picture.height)
+        let stand = CALayer()
+        stand.frame = bounds
+        (stand.contents, stand.contentsScale, stand.opacity) = (picture, contentsScale, opacity)
+        (stand.shadowColor, stand.shadowOpacity, stand.shadowOffset, stand.shadowRadius, stand.shadowPath) =
+            (shadowColor, shadowOpacity, shadowOffset, shadowRadius, shadowPath)
+        stand.mask = mask?.valueCopy()
+        stand.render(in: ctx)
+    }
+
+    /// Whether the layer can draw within `ctx`'s clip, its shadow included. A
+    /// shadow's blur leaves nothing a pixel shows past three of its radii; its
+    /// reach is bounded in the layer's space and in device space, since Core
+    /// Graphics casts a shadow in device space whatever the transform.
+    private func reaches(_ ctx: CGContext) -> Bool {
+        let clip = ctx.boundingBoxOfClipPath
+        guard shadowOpacity > 0 else { return clip.intersects(bounds) }
+        let dx = abs(shadowOffset.width) + 3 * shadowRadius, dy = abs(shadowOffset.height) + 3 * shadowRadius
+        return clip.intersects(bounds.insetBy(dx: -dx, dy: -dy))
+            || ctx.convertToDeviceSpace(clip).intersects(ctx.convertToDeviceSpace(bounds).insetBy(dx: -dx, dy: -dy))
+    }
+
+    /// A cleared layer keeps no store, though a draw was asked of it before it was cleared
+    override func display() {
+        if coverage == nil { contents = nil } else { super.display() }
     }
 
     func clear() {
         needsDeferredClear = false
-        if shownMask != nil || image != nil { image = nil }
-        shownMask = nil
-        shownScale = 0
         coverage = nil
+        if contents != nil { contents = nil }
     }
 }
 
-/// A UIKit hierarchy for the text's box and the layer that clips its ink and
-/// cast while UIKit resizes the box.
-final class TextBoxView: UIView {
-    private final class LinesView: UIView {
-        override class var layerClass: AnyClass { InkLayer.self }
+extension CoverageLayer: DrawnContents {
+    func drawingCopy() -> CALayer {
+        let copy = CoverageLayer()
+        if let coverage { copy.show(coverage) }
+        return copy
     }
+
+    var drawingInputs: [AnyObject] { coverage.map { [$0.mask, $0.color] } ?? [] }
+}
+
+/// The text's UIKit box and the layers that clip and dissolve its ink and cast.
+final class TextBoxView: UIView {
     override class var layerClass: AnyClass { TextBoxLayer.self }
-    let lines: UIView = LinesView(frame: .zero)
+    let lines = InkLayer()
+    let inks = InkLayer()
     var box: TextBoxLayer { layer as! TextBoxLayer }
 
     init() {
         super.init(frame: .zero)
         isUserInteractionEnabled = false
-        lines.isUserInteractionEnabled = false
-        addSubview(lines)
-        box.lines = lines.layer
+        layer.addSublayer(lines)
+        lines.addSublayer(inks)
+        box.lines = lines
+        box.inks = inks
         box.anchorPoint = .zero
-        lines.layer.anchorPoint = .zero
+        lines.anchorPoint = .zero
+        inks.anchorPoint = .zero
     }
 
     required init?(coder: NSCoder) { nil }

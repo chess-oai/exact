@@ -319,6 +319,137 @@ fn modal_close_requests_fire_cancel_and_honor_prevent_default() {
     }
 }
 
+/// Escape, Back and a backdrop press under `closedby="any"`, each a person's
+/// close request.
+fn close_request(p: &mut Presenter<()>, request: &str) {
+    match request {
+        "Escape" => {
+            let focus = p.focus().unwrap();
+            let reply = agent(p, json!({"op":"type", "id":focus, "key":"Escape"}));
+            assert!(reply.get("error").is_none(), "{reply}");
+        }
+        "back" => assert!(p.system_back(0.)),
+        _ => outside(p),
+    }
+    p.run_commands(|| ());
+    p.frame();
+}
+
+#[test]
+fn a_cancel_action_that_closes_the_dialog_closes_it_once() {
+    for prevented in [false, true] {
+        let shut = if prevented {
+            "    preventDefault()\n    close(\"dialog\")\n"
+        } else {
+            "    close(\"dialog\")\n"
+        };
+        let source = APP
+            .replace("closedby=\"closerequest\"", "closedby=\"any\"")
+            .replace(
+                "    events = `${events}cancel,`\n",
+                &format!("    events = `${{events}}cancel,`\n{shut}"),
+            );
+        let mut p = boot(&source);
+        let mut events = String::new();
+        for (n, request) in ["Escape", "back", "outside"].into_iter().enumerate() {
+            tap(&mut p, "command");
+            close_request(&mut p, request);
+            events.push_str("cancel,close,");
+            assert!(surface(&mut p).is_null(), "{request} {prevented}");
+            assert_eq!(words(&p, "events"), format!("{}:{events}", n + 1));
+            assert_eq!(words(&p, "result"), format!(":{}:0", n + 1));
+        }
+    }
+}
+
+#[test]
+fn a_close_request_behind_due_work_can_still_be_refused() {
+    let source = APP
+        .replace("closedby=\"closerequest\"", "closedby=\"any\"")
+        .replace(
+            "  action cancelled\n",
+            "  action arm\n    armed = armed + 1\n  action tock\n    tocks = tocks + 1\n  action cancelled\n    preventDefault()\n",
+        )
+        .replace(
+            "  state query = \"\"\n",
+            "  state query = \"\"\n  state armed = 0\n  state tocks = 0\n",
+        )
+        .replace(
+            "  view\n",
+            "  task tock when armed > 0 key=armed\n    change(tock)\n  view\n",
+        )
+        .replace(
+            "      text toggles testId=\"toggles\"\n",
+            "      text toggles testId=\"toggles\"\n      text `${tocks}` testId=\"tocks\"\n",
+        )
+        .replace(
+            "          button \"First\" testId=\"first\" press=poke height=30\n",
+            "          button \"First\" testId=\"first\" press=poke height=30\n          button \"Arm\" testId=\"arm\" press=arm height=30\n",
+        );
+    let mut p = boot(&source);
+    tap(&mut p, "command");
+    for (n, request) in ["Escape", "back", "outside"].into_iter().enumerate() {
+        // The press commits `armed`; its `change` action is due, not yet run.
+        p.tap(id(&p, "arm")).unwrap();
+        assert!(
+            p.timer_due_ms().is_some(),
+            "{request}: the change action is due"
+        );
+        assert_eq!(words(&p, "tocks"), n.to_string());
+        close_request(&mut p, request);
+        assert_eq!(words(&p, "tocks"), (n + 1).to_string(), "{request}");
+        assert_eq!(surface(&mut p)["kind"], "dialog", "{request}");
+        assert_eq!(
+            words(&p, "events"),
+            format!("{}:{}", n + 1, "cancel,".repeat(n + 1))
+        );
+    }
+}
+
+#[test]
+fn an_escape_key_handler_arming_a_change_task_still_honors_cancel_prevent_default() {
+    let source = r#"component App
+  state armed = 0
+  state chained = 0
+  state log = ""
+  action onKey(k: string)
+    log = `${log}key,`
+    armed = armed + 1
+  action tock
+    log = `${log}change,`
+    chained = armed
+  action tock2
+    log = `${log}change2,`
+  action cancelled
+    log = `${log}cancel,`
+    preventDefault()
+  action closed
+    log = `${log}close,`
+  task first when armed > 0 key=armed
+    change(tock)
+  task second when chained > 0 key=chained
+    change(tock2)
+  view
+    column padding=8 gap=8 width=400 height=400
+      button "Open" testId="open" command="show-modal" commandfor="dialog" height=30
+      text log testId="log"
+      dialog id="dialog" testId="dialog" closedby="closerequest" cancel=cancelled close=closed
+        column padding=8 gap=8 width=240 height=120
+          input testId="field" key=onKey autofocus=true height=32
+"#;
+    let mut p = boot(source);
+    tap(&mut p, "open");
+    assert_eq!(surface(&mut p)["kind"], "dialog");
+    assert_eq!(p.focus(), Some(id(&p, "field")));
+    close_request(&mut p, "Escape");
+    assert_eq!(
+        surface(&mut p)["kind"],
+        "dialog",
+        "cancel preventDefault keeps dialog open"
+    );
+    assert_eq!(words(&p, "log"), "key,change,change2,cancel,");
+}
+
 const COMPUTED_ALERT: &str = r#"component App
   state dialogRole = "alertdialog"
   state name = ""
@@ -354,6 +485,8 @@ fn closedby_and_a_viewport_capped_scrolling_dialog() {
     assert_eq!(surface(&mut p)["kind"], "dialog");
     tap(&mut p, "done");
     assert_eq!(words(&p, "result"), ":1:0");
+    // HTML sends no close request to a `closedby="none"` dialog: no `cancel`.
+    assert_eq!(words(&p, "events"), "0:close,");
     let mut p = boot(&APP.replace("closedby=\"closerequest\"", "closedby=\"any\""));
     tap(&mut p, "command");
     outside(&mut p);

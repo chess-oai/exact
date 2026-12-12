@@ -3,16 +3,18 @@ import { test, expect, mock } from 'bun:test';
 // A tempo edit committed at a hit's time: the old tempo and the new one round that time to either side of the edit, and
 // the hit still plays once (LLP 1125 D3; the runner's `a_tempo_edit_on_a_hit_plays_it_once`). Whether a row rounds
 // across the edit depends on when its sequence arms, so this file's clock starts at 0 and its rows run in order.
-mock.module('./navigation.js', () => import('../web/navigation.js'));
+const nav = await import('../web/navigation.js');
+mock.module('./navigation.js', () => nav);
 mock.module('./prompt-glue.js', () => ({}));
 mock.module('./alert-message.js', () => ({}));
 mock.module('./menu-rows.js', () => ({}));
 mock.module('./names.js', () => ({ sourceTypes: {} }));
 const document = new EventTarget();
 Object.assign(document, {createElement: () => ({}), querySelector: () => null, visibilityState:'visible', hasFocus: () => true, documentElement:{}});
-const { clock, advance, commit, res } = await import('./rt.js');
+const { clock, advance, commit, res, data, Sounds } = await import('./rt.js');
 const { page } = await import('./facts.js');
 const { install } = await import('./sounds.js');
+const { midi } = await import('./midi.js');
 const { sequence, transport } = await import('./transport.js');
 clock.agent = true;
 install([['hat', 4800, 48000]]);
@@ -65,4 +67,29 @@ test('a sequence armed by freezing stops and cancels its scheduled output in tha
   advance(clock.now + 3000, false);
   expect(exact.sounds.state(true).voices.slice(before)).toEqual(scheduled);
   document.dispatchEvent(new Event('resume'));
+});
+
+test('an edit at the exact beat where a full MIDI queue parked the fill resets skip and re-issues the retracted note', () => {
+  Object.assign(globalThis, {document, addEventListener() {}, getComputedStyle: () => ({fontSize:'16px'})});
+  data.grants = 'device.midi\n';
+  midi({}, true);
+  exact.midi.prefer({ state: 'granted', inputs: [], outputs: ['synth'] });
+  Sounds.midiApply([['requestMIDIAccess', []]]);
+  const t0 = clock.now;
+  // Fill 1023 of 1024 waiting MIDI slots far in the future, leaving 1 slot for beat 0's first note.
+  const flood = [];
+  for (let i = 0; i < 1023; i++) flood.push(0x90, 50, 100);
+  Sounds.midiApply([['sendMIDI', ['synth', flood, t0 + 10000]]]);
+  let on = true, pitch = 60;
+  sequence([[() => on, null, () => [[[1, 0, 100, 'synth', [
+    [0, '', 1, '', pitch, 100, 0, 0.5, ''],
+    [0, '', 1, '', 62, 100, 0, 0.5, ''],
+  ]]], 120, 0, [], '', ''], null, 'parked']]);
+  // Fill parked at t0 with Skip = 1 (note 60 at t0 + 100 took the 1024th slot; note 62 blocked).
+  expect(exact.transport.state().issuedTo).toBe(t0);
+  // Edit at exact t0 retracts note 60 (waiting outside the 50 ms hold); resetting Skip issues replacement note 64 at t0 + 100.
+  commit(() => { pitch = 64; });
+  const active = exact.midi.state(true).sent.filter(m => m.at === t0 + 100 && m.by == null).map(m => m.data);
+  expect(active).toEqual(['90 40 64']);
+  commit(() => { on = false; });
 });

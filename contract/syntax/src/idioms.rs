@@ -165,7 +165,7 @@ pub fn refusal(name: &str) -> Option<String> {
         // @ref LLP 1116.016 D5 — each edit means what the refused form did, or says what differs.
         "localeCompare" => "Contract has no locale order (it would differ by device): `a < b` compares by UTF-16 code unit, as TypeScript's `<` does; an order for people to read is the data source's".into(),
         "normalize" => "`normalize` is not in Contract: for accent-insensitive matching, write `foldAccents(s)` (NFD with nonspacing marks removed, Hangul syllables left as written); compute other normalization in the data source".into(),
-        "floor" | "ceil" | "round" | "sin" | "cos" | "cbrt" => format!(
+        "floor" | "ceil" | "round" | "sin" | "cos" | "cbrt" | "sqrt" | "exp" => format!(
             "write `{name}(n)`: `Math.{name}(n)`, written as a function"
         ),
         "atan2" => "write `atan2(y, x)`: `Math.atan2(y, x)`, written as a function".into(),
@@ -182,7 +182,7 @@ pub fn refusal(name: &str) -> Option<String> {
             "`{name}` is not in Contract (LLP 1088 D2 defers it): pad in the data module, or align with CSS (`text-align`, a fixed `width`)"
         ),
         // Round 2's builders looked for `pow` (LLP 1116.000 D5).
-        "pow" | "sqrt" | "abs" => format!(
+        "pow" | "abs" => format!(
             "`{name}` is not in Contract: `x * x` is a square and `max(x, -x)` a magnitude; compute other maths in the data source and hand the view the result"
         ),
         // LLP 1116.018: repairs changed what an unreadable field shows

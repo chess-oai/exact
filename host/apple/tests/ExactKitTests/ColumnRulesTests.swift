@@ -1,5 +1,6 @@
 import XCTest
 @testable import ExactKit
+import ExactEffects
 #if os(macOS)
 import AppKit
 #else
@@ -8,6 +9,7 @@ import UIKit
 
 /// A multi-column container's rule layer: when it has one, and where its rules are.
 final class ColumnRulesTests: XCTestCase {
+    override class func setUp() { super.setUp(); ExactEffects.install() }
     #if os(macOS)
     private var window: NSWindow?
     override func tearDown() { window?.close(); window = nil; super.tearDown() }
@@ -151,14 +153,14 @@ final class ColumnRulesTests: XCTestCase {
     }
 
     #if !os(macOS)
-    /// A paragraph paints its own text, which its scroller does not move, and its rules stay with the text.
+    /// A paragraph paints its own text, so `overflow: auto`/`scroll` creates no empty `ScrollView`:
+    /// its rules stay in the paragraph's own layer and overflow clips at its box (matching AppKit).
     func testAScrollingParagraphKeepsItsRules() throws {
         let (p, node) = try container(columns: [[0, 10, 56, 140, 1], [72, 10, 56, 140, 1], [144, 10, 56, 140, 1]], scrolls: true, kind: "text")
+        XCTAssertNil(node.scroll, "a paragraph creates no scroll view")
         XCTAssertEqual(ruleLayers(node.layer).count, 1)
-        XCTAssertTrue(ruleLayers(scrollLayer(node)).isEmpty)
-        let before = try ruleFrames(node)
-        try scroll(node, to: CGPoint(x: 32, y: 24))
-        XCTAssertEqual(try ruleFrames(node), before)
+        XCTAssertTrue(node.overflowClips, "overflow: scroll clips the paragraph box")
+        XCTAssertTrue(node.layer.masksToBounds)
         withExtendedLifetime(p) {}
     }
     #endif
@@ -245,13 +247,219 @@ final class ColumnRulesTests: XCTestCase {
             #if os(macOS)
             return node.convertFromLayer(inHost)
             #else
-            return inHost
+            return inHost.offsetBy(dx: -node.laidOutOrigin.x, dy: -node.laidOutOrigin.y)
             #endif
         }
         XCTAssertEqual(try rule(), CGRect(x: 44, y: 10, width: 4, height: 50))
         p.setReach(1, .init(top: 20, left: 0, bottom: 0, right: 0))
+        #if os(macOS)
         XCTAssertEqual(node.bounds.minY, -20, "the reach is above the box")
+        #else
+        XCTAssertEqual(node.laidOutOrigin.y, 20, "the reach is above the box")
+        #endif
+        XCTAssertEqual(try rule(), CGRect(x: 44, y: 10, width: 4, height: 50), "existing rules follow a reach")
         p.apply(wireBatch([["op": "fragments", "id": 1, "columns": [[0, 10, 40, 60, 1], [52, 10, 40, 60, 1]]]]))
         XCTAssertEqual(try rule(), CGRect(x: 44, y: 10, width: 4, height: 60), "new columns under a reach")
     }
+
+    /// Core Animation's back-to-front order among a layer's direct sublayers.
+    private func backToFront(_ layer: CALayer) -> [CALayer] {
+        (layer.sublayers ?? []).enumerated().sorted {
+            ($0.element.zPosition, $0.offset) < ($1.element.zPosition, $1.offset)
+        }.map(\.element)
+    }
+
+    private func assertOrder(_ layers: [CALayer], in host: CALayer, _ message: String) throws {
+        let ordered = backToFront(host)
+        let indices = try layers.map { target in
+            try XCTUnwrap(ordered.firstIndex { $0 === target }, "\(message): missing layer \(target)")
+        }
+        for (a, b) in zip(indices, indices.dropFirst()) {
+            XCTAssertLessThan(a, b, "\(message): got indices \(indices)")
+        }
+    }
+
+    private let sampleGradient: [String: Any] = [
+        "linear": 90.0,
+        "stops": [0.0, 255.0, 0.0, 0.0, 255.0, 1.0, 0.0, 0.0, 255.0, 255.0],
+    ]
+
+    private func syncLayers(_ p: Presenter, _ node: NodeView) {
+        #if os(macOS)
+        window?.displayIfNeeded()
+        node.applyLayerPaint()
+        p.viewport.layoutSubtreeIfNeeded()
+        window?.displayIfNeeded()
+        #else
+        node.layoutIfNeeded()
+        node.layer.displayIfNeeded()
+        #endif
+    }
+
+    /// Restyling `column-rule-style` to `none` and back on a box that already has
+    /// a gradient and border keeps the rules above them and below children; a first
+    /// child joining a box that already has layers lands above all of them.
+    func testNonScrollingRulesStayAboveGradientAndBorderAndBelowChildren() throws {
+        let decorated = shown.merging([
+            "background_image": sampleGradient,
+            "border_width": 2.0,
+            "border_color": [0.0, 0.0, 0.0, 255.0],
+        ]) { _, new in new }
+        let (p, node) = try container(columns: [[0, 0, 40, 80, 1], [52, 0, 40, 80, 1]], style: decorated)
+        syncLayers(p, node)
+        #if os(macOS)
+        let host = try XCTUnwrap(node.layer)
+        #else
+        let host = node.layer
+        #endif
+        let gradient = try XCTUnwrap(node.boxGradient)
+        let border = try XCTUnwrap(node.boxBorder)
+        let firstRules = try XCTUnwrap(rules(node))
+        try assertOrder([gradient, border, firstRules], in: host, "initial box layers")
+
+        // Insert a first child into a box that already has gradient, border, and rules layers.
+        p.apply(wireBatch([
+            ["op": "create", "id": 2, "kind": "view", "props": ["testId": "child-1"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 40.0, "h": 40.0],
+        ]))
+        let child = try XCTUnwrap(p.views[2])
+        syncLayers(p, node)
+        #if os(macOS)
+        let childLayer = try XCTUnwrap(child.layer)
+        #else
+        let childLayer = child.layer
+        #endif
+        try assertOrder([gradient, border, firstRules, childLayer], in: host, "first child above box layers")
+
+        // Toggle `column-rule-style` to `none` and back: rules rejoin above gradient & border, below child.
+        var noneStyle = decorated
+        noneStyle["column_rule_style"] = "none"
+        p.apply(wireBatch([["op": "style", "id": 1, "style": noneStyle]]))
+        XCTAssertNil(rules(node))
+        p.apply(wireBatch([["op": "style", "id": 1, "style": decorated]]))
+        syncLayers(p, node)
+        let secondRules = try XCTUnwrap(rules(node))
+        try assertOrder([gradient, border, secondRules, childLayer], in: host, "restyled rules above gradient/border and below child")
+    }
+
+    /// A clipping box with a shaped-radius border keeps both its border and its
+    /// column rules above its gradient and below its children.
+    func testClippingPartialRadiusBorderAndRulesStayBelowChildren() throws {
+        var style = shown.merging([
+            "overflow_x": "hidden",
+            "overflow_y": "hidden",
+            "background_image": sampleGradient,
+            "border_width": 2.0,
+            "border_color": [0.0, 0.0, 0.0, 255.0],
+            "border_radius_top_left": 10.0,
+        ]) { _, new in new }
+        #if !os(macOS)
+        // iOS uses `CAShapeLayer` (`shapedRadii`) when corner radii differ; macOS uses it for partial corners.
+        style["border_radius_bottom_right"] = 4.0
+        #endif
+        let (p, node) = try container(columns: [[0, 0, 40, 80, 1], [52, 0, 40, 80, 1]], style: style)
+        p.apply(wireBatch([
+            ["op": "create", "id": 2, "kind": "view", "props": ["testId": "clipped-child"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "frame", "id": 2, "x": 4.0, "y": 4.0, "w": 32.0, "h": 32.0],
+        ]))
+        let child = try XCTUnwrap(p.views[2])
+        syncLayers(p, node)
+        #if os(macOS)
+        let host = try XCTUnwrap(node.layer), childLayer = try XCTUnwrap(child.layer)
+        #else
+        let host = node.layer, childLayer = child.layer
+        #endif
+        let gradient = try XCTUnwrap(node.boxGradient)
+        let border = try XCTUnwrap(node.boxBorder)
+        let ruleLayer = try XCTUnwrap(rules(node))
+        try assertOrder([gradient, border, ruleLayer, childLayer], in: host, "partial-radius clipped box")
+
+        // Restyling border and rules after the child is mounted keeps them beneath the child.
+        var toggled = style
+        toggled["column_rule_style"] = "none"
+        toggled["border_width"] = 0.0
+        p.apply(wireBatch([["op": "style", "id": 1, "style": toggled]]))
+        syncLayers(p, node)
+        p.apply(wireBatch([["op": "style", "id": 1, "style": style]]))
+        syncLayers(p, node)
+        let newBorder = try XCTUnwrap(node.boxBorder)
+        let newRules = try XCTUnwrap(rules(node))
+        try assertOrder([gradient, newBorder, newRules, childLayer], in: host, "re-applied partial-radius border and rules below child")
+    }
+
+    /// A negatively ranked child inside an isolating box paints above the box's own
+    /// background, border, and column rules, and below in-flow siblings (CSS 2.1 Appendix E).
+    func testNegativeZIndexChildInIsolatingBoxPaintsAboveBoxLayers() throws {
+        let style = shown.merging([
+            "isolation": "isolate",
+            "background_image": sampleGradient,
+            "border_width": 2.0,
+            "border_color": [0.0, 0.0, 0.0, 255.0],
+        ]) { _, new in new }
+        let (p, node) = try container(columns: [[0, 0, 40, 80, 1], [52, 0, 40, 80, 1]], style: style)
+        p.apply(wireBatch([
+            ["op": "create", "id": 2, "kind": "view", "props": ["testId": "neg"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["testId": "zero"]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 40.0, "h": 40.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 40.0, "h": 40.0],
+            ["op": "rank", "id": 2, "rank": -1],
+        ]))
+        let neg = try XCTUnwrap(p.views[2]), zero = try XCTUnwrap(p.views[3])
+        syncLayers(p, node)
+        #if os(macOS)
+        let host = try XCTUnwrap(node.layer), negLayer = try XCTUnwrap(neg.layer), zeroLayer = try XCTUnwrap(zero.layer)
+        #else
+        let host = node.layer, negLayer = neg.layer, zeroLayer = zero.layer
+        #endif
+        let gradient = try XCTUnwrap(node.boxGradient)
+        let border = try XCTUnwrap(node.boxBorder)
+        let ruleLayer = try XCTUnwrap(rules(node))
+        XCTAssertLessThan(neg.paintZPosition, 0)
+        try assertOrder([gradient, border, ruleLayer, negLayer, zeroLayer], in: host, "negative child over box layers")
+
+        // A box layer added while a negatively ranked child is present inherits the depth below it.
+        var noneStyle = style
+        noneStyle["column_rule_style"] = "none"
+        p.apply(wireBatch([["op": "style", "id": 1, "style": noneStyle]]))
+        p.apply(wireBatch([["op": "style", "id": 1, "style": style]]))
+        syncLayers(p, node)
+        let restoredRules = try XCTUnwrap(rules(node))
+        try assertOrder([gradient, border, restoredRules, negLayer, zeroLayer], in: host, "re-added rules stay under negative child")
+
+        // Clearing the negative rank restores box decoration layers to depth 0.
+        p.apply(wireBatch([["op": "rank", "id": 2, "rank": 0]]))
+        XCTAssertEqual(gradient.zPosition, 0)
+        XCTAssertEqual(border.zPosition, 0)
+        XCTAssertEqual(restoredRules.zPosition, 0)
+        try assertOrder([gradient, border, restoredRules, negLayer, zeroLayer], in: host, "restored rank-0 order")
+    }
+
+    #if os(iOS) || os(tvOS)
+    /// On iOS, a multi-column paragraph with `overflow: auto` must not wrap itself in an empty
+    /// scroll view (matching AppKit's `ownScroller`): it clips its overflow and column rules instead.
+    func testMultiColumnParagraphWithOverflowAutoClipsWithoutScrollView() throws {
+        let p = Presenter()
+        var style = shown
+        style["overflow_x"] = "auto"
+        style["overflow_y"] = "auto"
+        style["column_count"] = 2.0
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "text", "props": ["text": "One two three four five six"]],
+            ["op": "style", "id": 1, "style": style],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 100.0, "h": 40.0],
+            ["op": "columns", "id": 1, "columns": [[0, 0, 40, 40, 1], [52, 0, 40, 40, 1], [104, 0, 40, 40, 1]]],
+            ["op": "roots", "ids": [1]],
+        ]))
+        let node = try XCTUnwrap(p.views[1])
+        XCTAssertNil(node.scroll, "a paragraph with overflow: auto creates no UIScrollView")
+        XCTAssertFalse(node.scrollDormant, "a paragraph is never a dormant scroller")
+        XCTAssertTrue(node.overflowClips, "a paragraph with overflow: auto clips its box")
+        node.needScroll()
+        XCTAssertNil(node.scroll, "needScroll() still creates no UIScrollView for a paragraph")
+        XCTAssertTrue(node.layer.masksToBounds, "the paragraph's layer clips overflow and out-of-bounds column rules")
+    }
+    #endif
 }

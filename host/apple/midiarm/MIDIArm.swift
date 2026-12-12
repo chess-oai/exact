@@ -101,8 +101,8 @@ private final class MIDIArm {
     /// Stop sent at teardown is stamped no earlier.
     private var sounding: [Int64: Double] = [:]
     private var latest: [Int32: Double] = [:]
-    /// The note-ons handed in about the last second, by id. The runner takes
-    /// back only what its own clock has not seen handed, so a retraction
+    /// Handed note-ons kept until a paired note-off is sent, by id. The runner
+    /// takes back only what its own clock has not seen handed, so a retraction
     /// that finds one here lost a race with this thread: the note's off is
     /// sent instead, after it.
     private var handedOns: [UInt64: (uid: Int32, bytes: [UInt8], at: Double)] = [:]
@@ -333,7 +333,6 @@ private final class MIDIArm {
             held.removeFirst()
             hand(first.uid, first.at, first.bytes)
             if first.bytes[0] & 0xF0 == 0x90, first.bytes.count == 3, first.bytes[2] > 0 {
-                if handedOns.count >= 64 { handedOns = handedOns.filter { $0.value.at > now - 1 } }
                 handedOns[first.id] = (first.uid, first.bytes, first.at)
             }
         }
@@ -352,6 +351,11 @@ private final class MIDIArm {
 
     /// One message to CoreMIDI, stamped with its host time.
     private func hand(_ uid: Int32, _ at: Double, _ bytes: [UInt8]) {
+        let s = bytes.first ?? 0
+        if s & 0xF0 == 0x80 || (s & 0xF0 == 0x90 && bytes.count == 3 && bytes[2] == 0) {
+            let offKey = Self.key(uid, bytes)
+            handedOns = handedOns.filter { Self.key($0.value.uid, $0.value.bytes) != offKey || $0.value.at > at }
+        }
         guard let destination = Self.endpoint(uid, .destination) else {
             return say("midi: output \(uid) is not connected; a message to it is dropped")
         }
@@ -380,6 +384,7 @@ private final class MIDIArm {
             self.timer?.cancel()
             if let watchdog = self.watchdog { CFRunLoopTimerInvalidate(watchdog) }
             self.held = []
+            self.handedOns.removeAll()
             if self.client != 0 { MIDIClientDispose(self.client) }
             self.closed = true
             CFRunLoopStop(self.loop)

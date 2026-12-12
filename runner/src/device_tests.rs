@@ -285,6 +285,12 @@ fn window_management_and_screen_recording_are_desktop_lines() {
     assert_eq!(all[0].device.macos, ["NSScreenCaptureUsageDescription"]);
     assert!(all[0].device.web.is_none() && all[0].device.ios.is_empty());
     assert!(device_grants("device.screen-recording").is_err());
+    let all = device_grants("device.accessibility").unwrap();
+    let row = all[0].device;
+    assert!(!row.purpose && !row.tvos && row.web.is_none());
+    assert!(row.ios.is_empty() && row.macos.is_empty() && row.android.is_empty());
+    assert!(matches!(sandbox::device(row), Sandbox::Refused(_)));
+    assert!(device_grants("device.accessibility purpose.ax").is_err());
 }
 
 #[test]
@@ -391,23 +397,24 @@ fn input_kinds_map_manifest_words_to_distinct_bits() {
     );
 }
 
-/// LLP 1133.023 D7a: a registered global shortcut's press is the one
-/// input a registration's grant row names today; no row names `pointer`
-/// until a grant for the pointer monitor exists.
+/// LLP 1133.023 D7a and LLP 1133.025 D3a: registered global shortcuts name
+/// `shortcut` and outside pointer button subscriptions name `pointer`.
 #[test]
-fn only_the_global_shortcuts_line_names_heard_input() {
+fn only_the_global_shortcuts_and_pointer_lines_name_heard_input() {
     assert_eq!(
         heard_input("device.global-shortcuts"),
         Some(Input::Shortcut)
     );
+    assert_eq!(heard_input("device.global-pointer"), Some(Input::Pointer));
     let named: Vec<_> = (DEVICES.iter())
         .filter(|d| d.input.is_some())
         .map(|d| d.name)
         .collect();
-    assert_eq!(named, ["global-shortcuts"]);
+    assert_eq!(named, ["global-shortcuts", "global-pointer"]);
     for line in [
         "",
         "global-shortcuts",
+        "global-pointer",
         "device.global-shortcut",
         "device.login-item",
         "fs.read app:/",

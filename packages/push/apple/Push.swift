@@ -123,29 +123,20 @@ public final class PushModule: NSObject, ExactPackage {
         #endif
     }
 
-    private static let maxProfileBytes = 1024 * 1024
-
     /// The profile's `Entitlements["aps-environment"]`, or production when no file is
     /// there (TestFlight, the App Store). Never inferred from the file's presence,
     /// `ProvisionedDevices` or `get-task-allow`: an Ad Hoc or enterprise profile carries
     /// production.
     static func profileEnvironment(at url: URL) -> String? {
-        guard let handle = FileHandle(forReadingAtPath: url.path) else {
-            var status = stat()
-            return lstat(url.path, &status) != 0 && errno == ENOENT ? "production" : nil
+        switch ExactProvisioningProfile.read(at: url) {
+        case .entitlements(let entitlements): return validEnvironment(entitlements["aps-environment"])
+        case .missing: return "production"
+        case .unreadable: return nil
         }
-        defer { try? handle.close() }
-        return (try? handle.read(upToCount: maxProfileBytes + 1)).flatMap(parseProfileEnvironment)
     }
 
-    /// The profile is a CMS envelope around an XML property list: parse only the bytes
-    /// from `<?xml` to the first `</plist>` after it.
     static func parseProfileEnvironment(_ data: Data) -> String? {
-        guard data.count <= maxProfileBytes, let start = data.range(of: Data("<?xml".utf8)),
-              let end = data.range(of: Data("</plist>".utf8), in: start.upperBound..<data.endIndex),
-              let plist = try? PropertyListSerialization.propertyList(from: data[start.lowerBound..<end.upperBound], format: nil),
-              let entitlements = (plist as? [String: Any])?["Entitlements"] as? [String: Any] else { return nil }
-        return validEnvironment(entitlements["aps-environment"])
+        ExactProvisioningProfile.parse(data).flatMap { validEnvironment($0["aps-environment"]) }
     }
 
     static func validEnvironment(_ value: Any?) -> String? {

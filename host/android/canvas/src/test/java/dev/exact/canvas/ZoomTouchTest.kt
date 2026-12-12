@@ -31,6 +31,7 @@ class ZoomTouchTest {
         /** Each touch exact2 heard: 0 down, 1 up, 2 move, 3 cancel. */
         val touches = ArrayList<Int>()
         var liftCrossing = 0
+        var liftCrossingSample = -1
         /** How far the reader moved each scroller, by id, along each axis. */
         val moved = HashMap<Int, FloatArray>()
         val waits = ArrayList<Long>()
@@ -39,7 +40,7 @@ class ZoomTouchTest {
         @Implementation fun under(x: Float, y: Float, tool: Int, done: (IntArray, Long) -> Unit) { answers.addLast { done(it, 0L) } }
         @Implementation fun touch(action: Int, x: Float, y: Float, tool: Int, waitMs: Long, at: Long, history: MotionEvent?, released: ((IntArray) -> Unit)?, paired: Paired?, crossing: Int, crossingSample: Int): Boolean {
             touches.add(action)
-            if (action == MotionEvent.ACTION_UP) liftCrossing = crossing
+            if (action == MotionEvent.ACTION_UP) { liftCrossing = crossing; liftCrossingSample = crossingSample }
             return false
         }
         @Implementation fun finger(action: Int, id: Int, x: Float, y: Float, tool: Int, at: Long, peer: Int, peerX: Float, peerY: Float, waitMs: Long, paired: Paired?) = false
@@ -126,7 +127,53 @@ class ZoomTouchTest {
         touch(MotionEvent.ACTION_UP, 200f to 300f)
         answer(reply(scroller(1, 0, 500f)))
         assertEquals(listOf(0, 1), thread.touches)
+        assertEquals(Crossing.DISARM, thread.liftCrossing)
+        assertTrue(thread.moved.isEmpty())
+    }
+
+    @Test fun liftCrossingArbitratesOwnedAndUnownedDirectionsAcrossBatch() {
+        val vOnly = scroller(1, 0, 500f, axes = 2)
+        touch(MotionEvent.ACTION_DOWN, 200f to 400f)
+        answer(reply(vOnly).also { it[0] = TouchPolicy.X })
+        touch(MotionEvent.ACTION_UP, 280f to 400f)
+        assertEquals(listOf(0, 1), thread.touches)
+        assertEquals(TouchPolicy.LEFT, thread.liftCrossing)
+        assertTrue(thread.moved.isEmpty())
+
+        setUp()
+        touch(MotionEvent.ACTION_DOWN, 200f to 400f)
+        answer(reply(vOnly).also { it[0] = TouchPolicy.X })
+        touch(MotionEvent.ACTION_UP, 200f to 300f)
+        assertEquals(listOf(0, 1), thread.touches)
+        assertEquals(Crossing.DISARM, thread.liftCrossing)
+        assertTrue(thread.moved.isEmpty())
+
+        setUp()
+        touch(MotionEvent.ACTION_DOWN, 200f to 400f)
+        answer(reply(vOnly))
+        touch(MotionEvent.ACTION_UP, 280f to 400f)
+        assertEquals(listOf(0, 1), thread.touches)
+        assertEquals(Crossing.UNOWNED, thread.liftCrossing)
+        assertTrue(thread.moved.isEmpty())
+
+        // Batched lift: sample 0 crosses unowned X, sample 1 crosses vertical scroller -> DISARM on sample 1.
+        setUp()
+        touch(MotionEvent.ACTION_DOWN, 200f to 400f)
+        answer(reply(vOnly))
+        touch(MotionEvent.ACTION_UP, 140f to 400f, then = 140f to 300f)
+        assertEquals(listOf(0, 1), thread.touches)
+        assertEquals(Crossing.DISARM, thread.liftCrossing)
+        assertEquals(1, thread.liftCrossingSample)
+        assertTrue(thread.moved.isEmpty())
+
+        // Batched lift: sample 0 crosses unowned X, sample 1 crosses claimed vertical DOWN -> DOWN on sample 1.
+        setUp()
+        touch(MotionEvent.ACTION_DOWN, 200f to 400f)
+        answer(reply(vOnly).also { it[0] = TouchPolicy.DOWN })
+        touch(MotionEvent.ACTION_UP, 140f to 400f, then = 140f to 300f)
+        assertEquals(listOf(0, 1), thread.touches)
         assertEquals(TouchPolicy.DOWN, thread.liftCrossing)
+        assertEquals(1, thread.liftCrossingSample)
         assertTrue(thread.moved.isEmpty())
     }
 
@@ -266,6 +313,30 @@ class ZoomTouchTest {
         touch(MotionEvent.ACTION_POINTER_UP, 128f to y0, 412f to y0, index = 1)
         touch(MotionEvent.ACTION_UP, 128f to y0)
         assertEquals(listOf("start 1", "pinch 1", "end 1", "pinched 1"), Host.told)
+    }
+
+    @Test fun aPinchThatCatchesAFlingWaitsForTheScrollerItZooms() {
+        val page = intArrayOf(2, 2, 0, 0, 0, 0, 90000f.toBits(), 0, 0, 400f.toBits(), 800f.toBits())
+        for (lifted in listOf(false, true)) {
+            setUp()
+            touch(MotionEvent.ACTION_DOWN, 200f to 400f)
+            answer(reply(page))
+            for (k in 1..4) touch(MotionEvent.ACTION_MOVE, 200f to 400f - 40f * k)
+            touch(MotionEvent.ACTION_UP, 200f to 240f)
+            Host.told.clear()
+            // Caught over a scroller that zooms, which the fling's own touch was not.
+            touch(MotionEvent.ACTION_DOWN, 100f to 400f)
+            touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 400f, 300f to 400f, index = 1)
+            val pinch = {
+                for (k in 1..6) touch(MotionEvent.ACTION_MOVE, 100f - 10f * k to 400f, 300f + 10f * k to 400f)
+                touch(MotionEvent.ACTION_POINTER_UP, 40f to 400f, 360f to 400f, index = 1)
+                touch(MotionEvent.ACTION_UP, 40f to 400f)
+            }
+            if (lifted) pinch()
+            answer(reply(zoomable, page))
+            if (!lifted) pinch()
+            assertEquals(listOf("pinch 1", "pinched 1"), Host.told.filter { "pinch" in it })
+        }
     }
 
     @Test fun aPinchEndsANestedDragInsideOut() {

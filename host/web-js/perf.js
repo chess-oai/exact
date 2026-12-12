@@ -135,7 +135,7 @@ export function reply(target, tags) {
     const asked = row.retired + row.members().reduce((n, r) => n + (r.asks ?? 0), 0);
     if (asked) resources.push({ name: row.declared, asked });
   }
-  return { ...tags, seq: clock.epoch, plan: globalThis.exact?.plan ?? null, sites, resources, walked, truncated, work: {scope:"session", since:Since, timebase:"runner-clock-ms", counts:Object.fromEntries(["timersPrecise", "timersFrame", "timersUpdate", "timersScrollend", "timersIdle", "timersCap", "frameTasks"].flatMap((name, i) => clock.timerFirings?.[i] ? [[name, clock.timerFirings[i]]] : [])), coverage:"virtual row operations by collection site; browser layout and inherited work are unavailable"} };
+  return { ...tags, seq: clock.epoch, plan: globalThis.exact?.plan ?? null, sites, resources, ...(Resources.retired ? { resourceRetired: { ...Resources.retired } } : {}), walked, truncated, work: {scope:"session", since:Since, timebase:"runner-clock-ms", counts:Object.fromEntries(["timersPrecise", "timersFrame", "timersUpdate", "timersScrollend", "timersIdle", "timersCap", "frameTasks"].flatMap((name, i) => clock.timerFirings?.[i] ? [[name, clock.timerFirings[i]]] : [])), coverage:"virtual row operations by collection site; browser layout and inherited work are unavailable"} };
 }
 
 /** A development page's data answers, watched from before the app starts

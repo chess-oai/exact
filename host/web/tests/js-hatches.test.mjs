@@ -8,6 +8,7 @@ import { afterAll, test, expect } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const dir = mkdtempSync(resolve(tmpdir(), 'exact-js-hatches-'));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -15,6 +16,8 @@ stageHostHelpers(dir);
 writeFileSync(resolve(dir, 'hatches.js'), runtimeSource('hatches.js'));
 writeFileSync(resolve(dir, 'rt.js'), 'export const { onEnd, onMount, journal, clock, viewId, inflight, painted, time, paint, drive } = globalThis.rtStandIn;\n');
 writeFileSync(resolve(dir, 'native.js'), 'export const pageTable = () => { globalThis.pageTables = (globalThis.pageTables ?? 0) + 1; return globalThis.pageModule; };\n');
+// The navigation module's tree watch, real: the container hatches read routes through it.
+writeFileSync(resolve(dir, 'navigation.js'), `export { treeWatch } from ${JSON.stringify(fileURLToPath(new URL('../navigation/watch.js', import.meta.url)))};\n`);
 
 const ends = [], journal = [], clock = { now: 0, epoch: 1, timers: [], agent: true };
 const rt = globalThis.rtStandIn = { onEnd: f => ends.push(f), onMount: f => f(), journal, clock, viewId: e => e.id, inflight: { n: 0 }, painted: () => Promise.resolve(), time() {}, paint() {}, drive() {} };
@@ -198,11 +201,14 @@ test('input replaces an authored field\'s whole value and is journaled by length
   expect(journal.slice(from).join('\n')).not.toContain('Palo');
   // The field's own limit; a type without a selection API; a password's length is not said.
   const short = field('short', { maxLength: 4, onHatch: e => e.input('abcdefgh') });
+  const emoji2 = field('emoji2', { maxLength: 2, onHatch: e => e.input('a😀b') });
+  const emoji3 = field('emoji3', { maxLength: 3, onHatch: e => e.input('a😀b') });
+  const num = field('num', { type: 'number', maxLength: 2, onHatch: e => e.input('12345') });
   const mail = field('mail', { type: 'email', onHatch: e => e.input('a@b.c') });
   const secret = field('secret', { type: 'password', onHatch: e => e.input('hunter2') });
-  for (const f of [short, mail, secret]) await mount(hatches, f);
+  for (const f of [short, emoji2, emoji3, num, mail, secret]) await mount(hatches, f);
   await settled();
-  expect([short.value, mail.value, secret.value]).toEqual(['abcd', 'a@b.c', 'hunter2']);
+  expect([short.value, emoji2.value, emoji3.value, num.value, mail.value, secret.value]).toEqual(['abcd', 'a', 'a😀', '12345', 'a@b.c', 'hunter2']);
   expect(journal.slice(from).some(l => /element secret #\d+: input \(protected, delivery: hatch\)/.test(l))).toBe(true);
   // Refused by name, and counted: not a field, a contenteditable editor, disabled, readonly, over 64 KB.
   const cases = [

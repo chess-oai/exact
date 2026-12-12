@@ -56,7 +56,7 @@ pub(crate) trait Person {
 /// affirmatively, and a launch the driver does not own. Missing or unknown
 /// trust leaves it off (`delivery::production` is false for those too).
 pub(crate) fn admitted(compat: &str, agent_carried: bool) -> Result<(), String> {
-    let json: serde_json::Value = serde_json::from_str(compat).unwrap_or_default();
+    let json: serde_json::Value = exact_painted::compat_json(compat).unwrap_or_default();
     match json.pointer("/embedded/trust").and_then(|t| t.as_str()) {
         _ if agent_carried => Err("a launch the driver owns is never attached to".into()),
         Some("development") => Ok(()),
@@ -690,7 +690,12 @@ fn form(op: &str) -> Option<&'static [(&'static str, Field)]> {
         "state" => &[("id", Field::Count), ("under", Field::Text)],
         "logs" => &[("since", Field::Count), ("all", Field::Flag)],
         "layout" => &[("id", Field::Count), ("plan", Field::Flag)],
-        "perf" => &[("target", Field::Count)],
+        "perf" => &[
+            ("target", Field::Count),
+            ("frames", Field::Flag),
+            ("health", Field::Flag),
+            ("report", Field::Flag),
+        ],
         "screenshot" | "tags" | "grants" => &[],
         _ => return None,
     })
@@ -735,9 +740,6 @@ fn answer<D: DataSource>(
     }
     if op == "clock" {
         return refuse("live-clock", "an attached app keeps its own wall clock: it is never taken, seeked, settled or landed");
-    }
-    if op == "perf" && o.contains_key("frames") {
-        return refuse("unsupported", "perf frames reads a presented-frame history no Linux display keeps for an attached session yet");
     }
     if op == "state" && o.contains_key("reveal") {
         return refuse("masked", "an attached session reads state masked");

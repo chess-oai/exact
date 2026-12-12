@@ -13,7 +13,7 @@
 // exception is a tool control's intent (controls.mjs), which calls the tool
 // door's press directly and so compiles against ExactToolDoor's module once
 // SwiftPM has built it (`swiftPMImports`).
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { existsSync, mkdirSync, rmSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync, cpSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -85,6 +85,8 @@ import Foundation${faces.some(f => Object.values(f.face.parameters ?? {}).some(p
 enum ExactDoor {
     struct Refusal: Error, CustomLocalizedStringResourceConvertible {
         let message: String
+        /// True when the tool's own \`fails when\` fired (not a refusal, timeout, or commit failure).
+        var failed = false
         var localizedStringResource: LocalizedStringResource { "\\(message)" }
     }
 
@@ -102,8 +104,14 @@ enum ExactDoor {
             NotificationCenter.default.post(name: Notification.Name("exact.tools.cancel"), object: body)
         }
         guard answer["outcome"] as? String == "ok" else {
-            let message = answer["message"] as? String ?? ""
-            throw Refusal(message: message.isEmpty ? "\\(tool): \\(answer["outcome"] as? String ?? "failed")" : message)
+            let outcome = answer["outcome"] as? String ?? "failed"
+            let reason = answer["reason"] as? String ?? ""
+            let toolFailed = outcome == "failed" && reason.isEmpty
+            // A tool that failed (\`fails when\`) says why in what it returns; its words beat the door's generic sentence.
+            let rawSaid = toolFailed ? answer["value"] as? String ?? "" : ""
+            let said = rawSaid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : rawSaid
+            let message = said.isEmpty ? answer["message"] as? String ?? "" : said
+            throw Refusal(message: message.isEmpty ? "\\(tool): \\(outcome)" : message, failed: toolFailed)
         }
         return answer
     }
@@ -169,8 +177,8 @@ struct Open${T}: OpenIntent {
   for (const { signature, face } of faces) {
     const T = typeName(signature.name);
     const params = signature.parameters.map(([name, planType]) => ({ name, ...swiftType(planType, face.parameters?.[name]), title: face.parameters?.[name]?.title ?? name,
-      description: face.parameters?.[name]?.description, accept: face.parameters?.[name]?.accept?.map(fileUTI) }));
-    const fields = params.map(p => `    @Parameter(title: ${literal(p.title)}${p.description ? `, description: ${literal(p.description)}` : ''}${p.type === 'IntentFile' ? `, supportedContentTypes: [${p.accept.map(m => `UTType(importedAs: ${literal(m)})`).join(', ')}]` : ''}) var ${p.name}: ${p.type}${p.optional ? '?' : ''}`).join('\n');
+      description: face.parameters?.[name]?.description, prompt: face.parameters?.[name]?.prompt, accept: face.parameters?.[name]?.accept?.map(fileUTI) }));
+    const fields = params.map(p => `    @Parameter(title: ${literal(p.title)}${p.description ? `, description: ${literal(p.description)}` : ''}${p.type === 'IntentFile' ? `, supportedContentTypes: [${p.accept.map(m => `UTType(importedAs: ${literal(m)})`).join(', ')}]` : ''}${p.prompt ? `, requestValueDialog: IntentDialog(${literal(p.prompt)})` : ''}) var ${p.name}: ${p.type}${p.optional ? '?' : ''}`).join('\n');
     const names = new Set(params.map(p => p.name));
     for (const p of params.filter(p => p.type === 'IntentFile')) {
       let name = `${p.name}Path`;
@@ -179,16 +187,23 @@ struct Open${T}: OpenIntent {
     }
     const value = (p) => p.type === 'IntentFile' ? p.imported : p.entity ? `self.${p.name}${p.optional ? '?' : ''}.id` : `self.${p.name}`;
     const args = params.length ? `[${params.map(p => `${literal(p.name)}: ${p.optional ? `${value(p)} as Any? ?? NSNull()` : value(p)}`).join(', ')}]` : '[:]';
+    // A tool that returns a string speaks it (ProvidesDialog) and hands it on to Shortcuts (ReturnsValue<String>).
+    const says = signature.returns === 'string', opensOnFailure = !!face.apple?.openOnFailure;
+    const call = `try await ExactDoor.call(${literal(signature.name)}, ${args}, digest: ${literal(face.digest ?? '')})`;
+    const runCall = opensOnFailure
+      ? `${says ? '        let answer: [String: Any]\n' : ''}        do {\n            ${says ? 'answer =' : '_ ='} ${call}\n        } catch let refusal as ExactDoor.Refusal where refusal.failed {\n            throw needsToContinueInForegroundError("\\(refusal.message)")\n        }\n`
+      : `        ${says ? 'let answer' : '_'} = ${call}\n`;
+    const reply = says
+      ? `        let said = answer["value"] as? String ?? ""\n        return .result(value: said, dialog: "\\(said)")\n`
+      : `        return .result()\n`;
     out.push(`
-struct ${T}: AppIntent {
+struct ${T}: ${opensOnFailure ? 'AppIntent, ForegroundContinuableIntent' : 'AppIntent'} {
     static let title: LocalizedStringResource = ${literal(face.title ?? signature.name)}
     static let description = IntentDescription(${literal(signature.description)})
     static let authenticationPolicy: IntentAuthenticationPolicy = ${authentication(face.apple?.authentication)}
 ${fields}
-    @MainActor func perform() async throws -> some IntentResult {
-${signature.consequence === 'destroys' ? '        try await requestConfirmation()\n' : ''}${params.filter(p => p.type === 'IntentFile').map(p => `        let ${p.imported} = try await ExactDoor.IntentFiles.importFile(self.${p.name}, accept: [${p.accept.map(literal).join(', ')}])\n`).join('')}        _ = try await ExactDoor.call(${literal(signature.name)}, ${args}, digest: ${literal(face.digest ?? '')})
-        return .result()
-    }
+    @MainActor func perform() async throws -> ${says ? 'some IntentResult & ReturnsValue<String> & ProvidesDialog' : 'some IntentResult'} {
+${signature.consequence === 'destroys' ? '        try await requestConfirmation()\n' : ''}${params.filter(p => p.type === 'IntentFile').map(p => `        let ${p.imported} = try await ExactDoor.IntentFiles.importFile(self.${p.name}, accept: [${p.accept.map(literal).join(', ')}])\n`).join('')}${runCall}${reply}    }
 }
 `);
   }
@@ -359,14 +374,43 @@ export function buildIntents({ app, compat, directory, sdkName, sdk, triple, pla
 }
 
 
+/** Calls `visit` on each object in parsed constants: the compiler writes `file` on each type, and on each of its
+ * properties and their property wrappers. */
+function eachObject(value, visit) {
+  if (Array.isArray(value)) for (const item of value) eachObject(item, visit);
+  else if (value !== null && typeof value === 'object') {
+    visit(value);
+    for (const item of Object.values(value)) eachObject(item, visit);
+  }
+}
+
+/** Replaces each `__sourceIndex` in parsed constants with its source's path, and answers whether they name every
+ * file by an index into `sources` or as a macro's expansion (`@__swiftmacro_….swift`, a name and no path). Any other
+ * file cannot be kept in a template: a path into an earlier build's snapshot, which an older Exact left in nested
+ * entries, or a file a `#sourceLocation` names, which may be gone, or resolve elsewhere, by the next build. */
+function placeSources(constants, sources) {
+  let placed = true;
+  eachObject(constants, t => {
+    if ('__sourceIndex' in t) {
+      const index = t.__sourceIndex;
+      if (!Number.isInteger(index) || index < 0 || index >= sources.length) placed = false;
+      t.file = sources[index];
+      delete t.__sourceIndex;
+    } else if (typeof t.file === 'string' && !t.file.startsWith('@__swiftmacro_')) placed = false;
+  });
+  return placed;
+}
+
 /** Gather constants under the shipping module's name and compiler context.
- * The binary, compiler and normalized arguments identify the cached constants. */
+ * The binary, compiler and normalized arguments identify the cached constants. Each build compiles its own
+ * snapshot of the sources in a directory of its own (build.mjs `snapshotSources`), so the cached template names
+ * each source by its index in `sources`. Constants that name any other file serve this build and are not kept. */
 export function nativeIntentModule({ moduleName, binary, sources, args, keyArgs, stamp = '', directory, swiftc, runApple }) {
   const binaries = [binary].flat();
   const sourceIndex = new Map();
   for (let i = 0; i < sources.length; i++) {
-    sourceIndex.set(sources[i], i);
-    try { sourceIndex.set(realpathSync(sources[i]), i); } catch {}
+    if (!isAbsolute(sources[i])) throw new Error(`host/apple: intents: ${moduleName}'s source ${sources[i]} is not an absolute path`);
+    sourceIndex.set(sources[i], i).set(realpathSync(sources[i]), i);
   }
   const normalized = keyArgs ?? normalizeModuleCacheArgs(args).map((a, i) => {
     if (args[i - 1] === '-o') return '<out>';
@@ -378,7 +422,8 @@ export function nativeIntentModule({ moduleName, binary, sources, args, keyArgs,
   const digest = hash.digest('hex').slice(0, 16);
   const dir = resolve(directory, digest), values = resolve(dir, `${moduleName}.swiftconstvalues`), template = resolve(dir, `${moduleName}.template.swiftconstvalues`);
   binary = binaries.length === 1 ? binaries[0] : resolve(dir, `${moduleName}.o`);
-  if (!existsSync(template) || !existsSync(binary)) {
+  let constants = existsSync(template) && existsSync(binary) ? JSON.parse(readFileSync(template, 'utf8')) : null;
+  if (!constants || !placeSources(constants, sources)) {
     mkdirSync(dir, { recursive: true });
     // A typecheck or object compile refuses object inputs, such as a native package's ExactPackage.o that the link takes.
     const object = a => /\.[oa]$/.test(a ?? '');
@@ -387,26 +432,25 @@ export function nativeIntentModule({ moduleName, binary, sources, args, keyArgs,
     // The native build system can leave per-source objects. The extractor takes one binary, so compile a
     // whole-module object in that layout.
     try {
-      const constants = constValueArgs(values, dir);
-      runApple('xcrun', [...checking, '-wmo', ...(binaries.length > 1 ? ['-c', '-o', binary] : ['-typecheck']), ...constants]);
-      const raw = JSON.parse(readFileSync(values, 'utf8'));
-      // Store source indices so relocated cache hits rebase `t.file` to the current checkout's source path.
-      const portable = raw.map(t => {
-        let idx = sourceIndex.get(t.file);
-        if (idx === undefined && t.file) try { idx = sourceIndex.get(realpathSync(t.file)); } catch {}
-        return idx === undefined ? t : { ...t, file: undefined, __sourceIndex: idx };
+      runApple('xcrun', [...checking, '-wmo', ...(binaries.length > 1 ? ['-c', '-o', binary] : ['-typecheck']), ...constValueArgs(values, dir)]);
+      constants = JSON.parse(readFileSync(values, 'utf8'));
+      eachObject(constants, t => {
+        if (typeof t.file !== 'string' || !isAbsolute(t.file)) return;
+        // The compiler names a source as it was given, or by its real path (/private/var for /var).
+        const index = sourceIndex.get(t.file) ?? (existsSync(t.file) ? sourceIndex.get(realpathSync(t.file)) : undefined);
+        if (index === undefined) return;
+        t.__sourceIndex = index;
+        delete t.file;
       });
-      const tmp = `${template}.${process.pid}.tmp`;
-      writeFileSync(tmp, JSON.stringify(portable));
-      renameSync(tmp, template);
+      const portable = JSON.stringify(constants);
+      if (placeSources(constants, sources)) {
+        const tmp = `${template}.${process.pid}.tmp`;
+        writeFileSync(tmp, portable);
+        renameSync(tmp, template);
+      } else rmSync(template, { force: true });
     }
     catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
   }
-  const constants = JSON.parse(readFileSync(template, 'utf8')).map(t => {
-    if (typeof t.__sourceIndex !== 'number') return t;
-    const { __sourceIndex, ...rest } = t;
-    return { ...rest, file: sources[__sourceIndex] };
-  });
   const tmpValues = `${values}.${process.pid}.tmp`;
   writeFileSync(tmpValues, JSON.stringify(constants));
   renameSync(tmpValues, values);

@@ -29,14 +29,36 @@ final class GroupedCell: UICollectionViewListCell {
         updateGripActions()
         #endif
         guard bounds != activeBounds else { return }
+        #if os(iOS)
+        if #available(iOS 27.1, *), bounds.width != activeBounds.width, contentConfiguration is UIListContentConfiguration {
+            Self.redrawWrappingLabels(in: contentView)
+        }
+        #endif
         activeBounds = bounds
         if refreshActiveOnLayout { setNeedsUpdateConfiguration() }
     }
+    #if os(iOS)
+    private static func redrawWrappingLabels(in view: UIView) {
+        for child in view.subviews where !child.isHidden {
+            if let label = child as? UILabel {
+                guard label.numberOfLines != 1 else { continue }
+                // Draw the new wrap before UIKit animates the narrower cell over the old text
+                if label.contentMode != .redraw { label.contentMode = .redraw }
+                label.setNeedsDisplay()
+                label.layer.displayIfNeeded()
+            } else {
+                redrawWrappingLabels(in: child)
+            }
+        }
+    }
+    #endif
     override func layoutMarginsDidChange() {
         super.layoutMarginsDidChange()
         (superview as? GroupedCollectionView)?.marginsChanged()
     }
     var forcedPressed = false { didSet { if forcedPressed != oldValue { setNeedsUpdateConfiguration() } } }
+    /// Its authored active properties in motion (`activePaint`).
+    var activeMotion = ActiveMotion()
     /// The spring-loading cue (`GroupedSpringLoadEffect`), apart from UIKit's own highlight so that neither clears the
     /// other
     var springHighlighted = false { didSet { if springHighlighted != oldValue { setNeedsUpdateConfiguration() } } }
@@ -53,6 +75,23 @@ final class GroupedCell: UICollectionViewListCell {
     private weak var actionGrip: NodeView?
     private(set) weak var reorderControl: UIView?
     private var moveActions: [UIAccessibilityCustomAction] = []
+    /// The reorder control UIKit draws for `grip`. `reorderControl` finds it as an
+    /// accessibility element once UIKit's accessibility runtime loads; before then,
+    /// UIKit's reorder accessory is the interactive `UIControl` outside `contentView`,
+    /// `toggle`, and `detailButton` carrying UIKit's lift recognizer.
+    var drawnReorderControl: UIView? {
+        guard grip != nil else { return nil }
+        if let control = reorderControl, control.isDescendant(of: self), !control.isHidden, control.window != nil,
+           control.bounds.width > 0, control.bounds.height > 0 { return control }
+        let prune: (UIView) -> Bool = { $0 === self.contentView || $0 === self.toggle || $0 === self.detailButton || $0.isHidden }
+        return firstInTree({ view in
+            view !== self && view is UIControl && view.isUserInteractionEnabled
+                && view.gestureRecognizers?.contains(where: { $0 is UILongPressGestureRecognizer || $0 is UIPanGestureRecognizer }) == true
+                ? view : nil
+        }, prune: prune) ?? firstInTree({ view in
+            view !== self && view is UIControl && view.isUserInteractionEnabled ? view : nil
+        }, prune: prune)
+    }
 
     /// UIKit may replace its reorder button on layout. The content, switch and detail
     /// button have their own actions. Only the remaining accessory button moves the row.

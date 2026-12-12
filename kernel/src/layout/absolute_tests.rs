@@ -572,3 +572,326 @@ fn an_item_resized_in_a_row_without_a_baseline_gives_it_none() {
     tree.apply(&[style(3, &[(StyleId::Height, StyleValue::Number(30.0))])]);
     assert_eq!((tree.held(), tree.placed()), (1, 1));
 }
+
+/// Negative-margin crossed-inset auto-height absolute boxes and non-root
+/// `align-self` / `justify-self` placement and sizing match Chromium 159
+/// (CSS Position 3 §4.1, §4.4, §5.1; CSS Box Alignment 3 §5.3).
+#[test]
+fn absolute_negative_margins_and_self_alignment_match_chromium() {
+    let place = |cb_rows: &[(StyleId, StyleValue)],
+                 child_rows: &[(StyleId, StyleValue)],
+                 content_h: Option<f32>| {
+        let mut k = Kernel::with_monospace();
+        let mut ops = vec![
+            Op::CreateView {
+                id: 1,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: 2,
+                node_type: NodeType::View,
+            },
+        ];
+        let mut cb = vec![
+            (StyleId::PositionType, text("relative")),
+            (StyleId::Width, StyleValue::Number(400.0)),
+            (StyleId::Height, StyleValue::Number(600.0)),
+        ];
+        cb.extend_from_slice(cb_rows);
+        ops.push(style(1, &cb));
+        let mut child = vec![(StyleId::PositionType, text("absolute"))];
+        child.extend_from_slice(child_rows);
+        ops.push(style(2, &child));
+        if let Some(h) = content_h {
+            ops.push(Op::CreateView {
+                id: 3,
+                node_type: NodeType::View,
+            });
+            ops.push(style(3, &[(StyleId::Height, StyleValue::Number(h.into()))]));
+            ops.push(Op::SetChildren {
+                id: 2,
+                children: vec![3],
+            });
+        }
+        ops.push(Op::SetChildren {
+            id: 1,
+            children: vec![2],
+        });
+        ops.push(Op::AttachRoot { id: 1 });
+        k.apply(0, 1, &ops).unwrap();
+        k.compute_layout(1, Offer::definite(400.0, 600.0)).unwrap();
+        let f = k.node(2).unwrap().frame;
+        (f.x, f.y, f.width, f.height)
+    };
+
+    // Negative-margin auto-height boxes with crossed insets floor the IMCB at 0
+    // before subtracting margins (Chromium: height 30 at both inset pairs).
+    assert_eq!(
+        place(
+            &[],
+            &[
+                (StyleId::Top, StyleValue::Number(555.0)),
+                (StyleId::Bottom, StyleValue::Number(46.0)),
+                (StyleId::MarginTop, StyleValue::Number(-10.0)),
+                (StyleId::MarginBottom, StyleValue::Number(-20.0)),
+                (StyleId::Width, StyleValue::Number(50.0)),
+            ],
+            None,
+        ),
+        (0.0, 545.0, 50.0, 30.0)
+    );
+    assert_eq!(
+        place(
+            &[],
+            &[
+                (StyleId::Top, StyleValue::Number(570.0)),
+                (StyleId::Bottom, StyleValue::Number(60.0)),
+                (StyleId::MarginTop, StyleValue::Number(-10.0)),
+                (StyleId::MarginBottom, StyleValue::Number(-20.0)),
+                (StyleId::Width, StyleValue::Number(50.0)),
+            ],
+            None,
+        ),
+        (0.0, 560.0, 50.0, 30.0)
+    );
+
+    // Non-root `align-self` between both block insets (`end` => 506, `center` => 493, `start` => 480).
+    for (align, want_y) in [("end", 506.0), ("center", 493.0), ("start", 480.0)] {
+        let (_, y, _, h) = place(
+            &[],
+            &[
+                (StyleId::Top, StyleValue::Number(480.0)),
+                (StyleId::Bottom, StyleValue::Number(14.0)),
+                (StyleId::Height, StyleValue::Number(80.0)),
+                (StyleId::Width, StyleValue::Number(50.0)),
+                (StyleId::AlignSelf, text(align)),
+            ],
+            None,
+        );
+        assert_eq!((y, h), (want_y, 80.0), "align-self: {align}");
+    }
+
+    // Explicit non-stretch `align-self` leaves `height: auto` at content size instead of stretching.
+    assert_eq!(
+        place(
+            &[],
+            &[
+                (StyleId::Top, StyleValue::Number(480.0)),
+                (StyleId::Bottom, StyleValue::Number(14.0)),
+                (StyleId::Width, StyleValue::Number(50.0)),
+                (StyleId::AlignSelf, text("end")),
+            ],
+            Some(20.0),
+        ),
+        (0.0, 566.0, 50.0, 20.0)
+    );
+
+    // Single inset ignores `align-self`; auto margin beats `align-self`.
+    assert_eq!(
+        place(
+            &[],
+            &[
+                (StyleId::Top, StyleValue::Number(480.0)),
+                (StyleId::Height, StyleValue::Number(80.0)),
+                (StyleId::Width, StyleValue::Number(50.0)),
+                (StyleId::AlignSelf, text("end")),
+            ],
+            None,
+        ),
+        (0.0, 480.0, 50.0, 80.0)
+    );
+    assert_eq!(
+        place(
+            &[],
+            &[
+                (StyleId::Top, StyleValue::Number(480.0)),
+                (StyleId::Bottom, StyleValue::Number(14.0)),
+                (StyleId::Height, StyleValue::Number(80.0)),
+                (StyleId::Width, StyleValue::Number(50.0)),
+                (StyleId::MarginTop, StyleValue::Auto),
+                (StyleId::AlignSelf, text("start")),
+            ],
+            None,
+        ),
+        (0.0, 506.0, 50.0, 80.0)
+    );
+
+    // Default overflow alignment shifts an overflowing box back into the containing block (CSS Position 3 §4.4).
+    assert_eq!(
+        place(
+            &[],
+            &[
+                (StyleId::Top, StyleValue::Number(550.0)),
+                (StyleId::Bottom, StyleValue::Number(10.0)),
+                (StyleId::Height, StyleValue::Number(80.0)),
+                (StyleId::Width, StyleValue::Number(50.0)),
+                (StyleId::AlignSelf, text("center")),
+            ],
+            None,
+        ),
+        (0.0, 520.0, 50.0, 80.0)
+    );
+    assert_eq!(
+        place(
+            &[],
+            &[
+                (StyleId::Top, StyleValue::Number(10.0)),
+                (StyleId::Bottom, StyleValue::Number(580.0)),
+                (StyleId::Height, StyleValue::Number(80.0)),
+                (StyleId::Width, StyleValue::Number(50.0)),
+                (StyleId::AlignSelf, text("end")),
+            ],
+            None,
+        ),
+        (0.0, 0.0, 50.0, 80.0)
+    );
+
+    // Explicit `align-self: stretch` beats `aspect-ratio`; `align-self: end` keeps the ratio height.
+    assert_eq!(
+        place(
+            &[],
+            &[
+                (StyleId::Top, StyleValue::Number(0.0)),
+                (StyleId::Bottom, StyleValue::Number(0.0)),
+                (StyleId::Width, StyleValue::Number(100.0)),
+                (StyleId::AspectRatio, StyleValue::Number(2.0)),
+                (StyleId::AlignSelf, text("stretch")),
+            ],
+            None,
+        ),
+        (0.0, 0.0, 100.0, 600.0)
+    );
+    assert_eq!(
+        place(
+            &[],
+            &[
+                (StyleId::Top, StyleValue::Number(0.0)),
+                (StyleId::Bottom, StyleValue::Number(0.0)),
+                (StyleId::Width, StyleValue::Number(100.0)),
+                (StyleId::AspectRatio, StyleValue::Number(2.0)),
+                (StyleId::AlignSelf, text("end")),
+            ],
+            None,
+        ),
+        (0.0, 550.0, 100.0, 50.0)
+    );
+
+    // A flex container's `align-items: end` does not override an absolute child's `align-self: auto`.
+    assert_eq!(
+        place(
+            &[
+                (StyleId::Display, text("flex")),
+                (StyleId::AlignItems, text("end")),
+            ],
+            &[
+                (StyleId::Top, StyleValue::Number(480.0)),
+                (StyleId::Bottom, StyleValue::Number(14.0)),
+                (StyleId::Height, StyleValue::Number(80.0)),
+                (StyleId::Width, StyleValue::Number(50.0)),
+            ],
+            None,
+        ),
+        (0.0, 480.0, 50.0, 80.0)
+    );
+
+    // Inline `justify-self` (not a Contract attribute; exercised on `taffy::Style`)
+    // respects RTL, child `direction`, and safe/unsafe/default overflow clamping.
+    use taffy::{prelude::*, AlignmentSafety, Direction, TaffyTree};
+    let unsafe_end = JustifySelf::END.with_safety(AlignmentSafety::Unsafe);
+    for (cb_dir, child_dir, js, left, right, want_x) in [
+        (
+            Direction::Rtl,
+            Direction::Rtl,
+            JustifySelf::START,
+            10.0,
+            30.0,
+            270.0,
+        ),
+        (
+            Direction::Rtl,
+            Direction::Rtl,
+            JustifySelf::END,
+            10.0,
+            30.0,
+            10.0,
+        ),
+        (
+            Direction::Rtl,
+            Direction::Ltr,
+            JustifySelf::SELF_START,
+            10.0,
+            30.0,
+            10.0,
+        ),
+        (
+            Direction::Rtl,
+            Direction::Ltr,
+            JustifySelf::SELF_END,
+            10.0,
+            30.0,
+            270.0,
+        ),
+        (
+            Direction::Rtl,
+            Direction::Rtl,
+            JustifySelf::END,
+            380.0,
+            10.0,
+            300.0,
+        ),
+        (
+            Direction::Ltr,
+            Direction::Ltr,
+            JustifySelf::SAFE_END,
+            10.0,
+            380.0,
+            10.0,
+        ),
+        (
+            Direction::Ltr,
+            Direction::Ltr,
+            unsafe_end,
+            10.0,
+            380.0,
+            -80.0,
+        ),
+    ] {
+        let mut tree: TaffyTree = TaffyTree::new();
+        let child = tree
+            .new_leaf(taffy::Style {
+                position: Position::Absolute,
+                direction: child_dir,
+                inset: Rect {
+                    left: length(left),
+                    right: length(right),
+                    top: auto(),
+                    bottom: auto(),
+                },
+                size: Size {
+                    width: length(100.0),
+                    height: length(20.0),
+                },
+                justify_self: Some(js),
+                ..taffy::Style::default()
+            })
+            .unwrap();
+        let root = tree
+            .new_with_children(
+                taffy::Style {
+                    display: Display::Block,
+                    position: Position::Relative,
+                    direction: cb_dir,
+                    size: Size {
+                        width: length(400.0),
+                        height: length(600.0),
+                    },
+                    ..taffy::Style::default()
+                },
+                &[child],
+            )
+            .unwrap();
+        tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        let x = tree.layout(child).unwrap().location.x;
+        assert_eq!(x, want_x, "justify-self={js:?} dir={child_dir:?}");
+    }
+}

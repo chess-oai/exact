@@ -101,7 +101,7 @@ impl Content {
         self.texts
             .iter()
             .filter_map(|item| {
-                let Item::Text(p, (x, y), _, source) = item else {
+                let Item::Text(p, (x, y), _, source, _) = item else {
                     return None;
                 };
                 let top = (y - self.offset).max(self.viewport.1);
@@ -118,7 +118,7 @@ impl Content {
         backend.pop_clip();
         backend.push_clip(&Shape::rect(self.viewport), ts);
         for item in &self.texts {
-            if let Item::Text(p, (x, y), color, source) = item {
+            if let Item::Text(p, (x, y), color, source, _) = item {
                 backend.text(
                     engine,
                     p,
@@ -194,7 +194,13 @@ pub(super) fn alert(
                 font_family,
             );
             y += p.height + gap;
-            texts.push(Item::Text(p.clone(), (24., y - p.height - gap), ink, pop));
+            texts.push(Item::Text(
+                p.clone(),
+                (24., y - p.height - gap),
+                ink,
+                pop,
+                None,
+            ));
         }
     }
     let content_height = y + 24.;
@@ -267,6 +273,7 @@ pub(super) fn alert(
             ),
             color,
             row.node,
+            None,
         ));
         targets[i] = Some(Target {
             rect,
@@ -341,7 +348,9 @@ mod tests {
         Plan::Alert {
             font_family: None,
             title: Some("Delete message?".into()),
+            title_node: None,
             title_direction: Direction::Ltr,
+            message_nodes: Vec::new(),
             message_directions: message.split('\n').map(|_| Direction::Ltr).collect(),
             message: Some(message),
             rows: ["Cancel", "Delete", "Keep a copy"]

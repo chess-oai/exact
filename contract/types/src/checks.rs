@@ -1,7 +1,8 @@
 //! Type diagnostics and component checks that require recursive traversal.
 
 use super::{
-    arms, disagree, err, infer, ComponentTypes, Ref, Scope, Shapes, Sink, Ty, TypeError, Types,
+    arms, disagree, err, err_if_unknown, infer, ComponentTypes, Ref, Scope, Shapes, Sink, Ty,
+    TypeError, Types,
 };
 use contract_syntax::{
     Attr, Component, Expr, File, Node, Owner, Span, TypeExpr, UnOp, HOST_COMMANDS,
@@ -178,6 +179,13 @@ pub(super) fn call_arity<P: std::fmt::Display>(
     )
 }
 
+/// Where a list's key goes, for a `key=` written as one where it is not.
+pub const LIST_KEY: &str = "a list's key goes on its `for`: `for item in items key=item.id`";
+
+/// What `key=` is on an element, for one written as a list's key or an id.
+pub const KEY_HANDLER: &str =
+    "on an element `key=` is the key handler (`key=act` calls `action act(key: string)`)";
+
 /// Describe unknown props and declared choices after the first unknown is found.
 pub(super) fn unknown_props(component: &Component, args: &[Attr], span: Span) -> TypeError {
     let mut seen = BTreeSet::new();
@@ -217,15 +225,20 @@ pub(super) fn unknown_props(component: &Component, args: &[Attr], span: Span) ->
         }
         _ => String::new(),
     };
-    TypeError {
-        id: "type-unknown-prop",
-        message: format!(
-            "`{}` has no {noun} {}; {choices}{hint}",
+    let list_key = if unknown.iter().any(|name| name == "`key`") {
+        format!("; {LIST_KEY}")
+    } else {
+        String::new()
+    };
+    TypeError::rejected(
+        "type-unknown-prop",
+        format!(
+            "`{}` has no {noun} {}; {choices}{list_key}{hint}",
             component.name,
             unknown.join(", ")
         ),
         span,
-    }
+    )
 }
 
 impl Shapes {
@@ -243,11 +256,11 @@ impl Shapes {
             .map(|name| format!("`{name}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        TypeError {
-            id: "type-unknown",
-            message: format!("unknown type `{name}`; known named types: {names}"),
+        TypeError::rejected(
+            "type-unknown",
+            format!("unknown type `{name}`; known named types: {names}"),
             span,
-        }
+        )
     }
 
     pub(super) fn unknown_field(&self, shape: &str, field: &str, span: Span) -> TypeError {
@@ -265,11 +278,11 @@ impl Shapes {
         let guess = contract_syntax::suggestion(field, fields.iter().map(|(n, _)| n.as_str()))
             .map(|name| format!("; did you mean `{name}`?"))
             .unwrap_or_default();
-        TypeError {
-            id: "type-unknown-field",
-            message: format!("`{shape}` has no field `{field}`; {hint}{guess}"),
+        TypeError::rejected(
+            "type-unknown-field",
+            format!("`{shape}` has no field `{field}`; {hint}{guess}"),
             span,
-        }
+        )
     }
 }
 
@@ -342,38 +355,81 @@ pub(super) fn check_shape_cycles(file: &File, shapes: &Shapes) -> Result<(), Typ
     Ok(())
 }
 
-/// The lexical scope at each expanded region arm, by tag and arm, whose
-/// subject types now, and whether every region's subject typed. A region
-/// over a list a later write completes (`state items = []`) is skipped,
-/// with all it holds: the view check refuses a list that never types
-/// (@ref LLP 1088 D6's two repros, without its fixed point).
+/// Keep only the paths to the requested arms. A child in one list should
+/// not require inferring the subjects of every other list in the view.
 fn owner_scopes(
     c: &Component,
     ct: &ComponentTypes,
     types: &Types,
+    owners: &[Owner],
 ) -> (BTreeMap<(u32, u8), Scope>, bool) {
+    fn region(node: &Node) -> Option<u32> {
+        match node {
+            Node::When { tag, .. } | Node::Each { tag, .. } | Node::Match { tag, .. } => Some(*tag),
+            _ => None,
+        }
+    }
+
+    let mut needed = std::collections::HashSet::new();
+    for owner in owners {
+        if let Owner::Arm { tag, .. } = *owner {
+            needed.insert(tag);
+        }
+    }
     let mut scopes = BTreeMap::new();
-    let complete = collect_owner_scopes(
-        &c.view,
-        &types.component_scope(c, ct),
-        &types.shapes,
-        &mut scopes,
-    );
+    if needed.is_empty() {
+        return (scopes, true);
+    }
+    // Expanded tags are unique. On leaving a region, all its descendants
+    // have already marked the regions they need.
+    for (node, parent, entering) in Node::walk_events_with(&c.view, None, |node, parent| {
+        [Some(region(node).or(*parent)); 2]
+    }) {
+        if let (false, Some(tag), Some(parent)) = (entering, region(node), parent) {
+            if needed.contains(&tag) {
+                needed.insert(parent);
+            }
+        }
+    }
+
+    let root = std::sync::Arc::new(types.component_scope(c, ct));
+    let mut complete = true;
+    Node::walk_with(&c.view, root, |node, scope| {
+        let Some(tag) = region(node) else {
+            return [Some(scope.clone()), None];
+        };
+        if !needed.contains(&tag) {
+            return [None, None];
+        }
+        // An if binds no name. A match whose subject has not typed
+        // skips both arms until the next pass (LLP 1088 D6).
+        let arms = if matches!(node, Node::When { .. }) {
+            [Some(scope.clone()), Some(scope.clone())]
+        } else {
+            crate::view_frames(node, scope, &types.shapes)
+        };
+        if arms[0].is_none() {
+            complete = false;
+            return [None, None];
+        }
+        for (arm, inner) in arms.iter().enumerate() {
+            if let Some(inner) = inner {
+                scopes.insert((tag, arm as u8), (**inner).clone());
+            }
+        }
+        arms
+    })
+    .for_each(drop);
     (scopes, complete)
 }
 
-/// The scopes of the arms a child's lifted requests are owned by, which
-/// read their arguments and gates there (LLP 1035.005.004 D1).
 pub(super) fn owned_scopes(
     c: &Component,
     ct: &ComponentTypes,
     types: &Types,
     owners: &[Owner],
 ) -> BTreeMap<(u32, u8), Scope> {
-    if !owners.iter().any(|o| matches!(o, Owner::Arm { .. })) {
-        return BTreeMap::new();
-    }
-    owner_scopes(c, ct, types).0
+    owner_scopes(c, ct, types, owners).0
 }
 
 /// Infer each lifted child state's initializer where its instance is
@@ -392,7 +448,7 @@ pub(super) fn infer_owned_state_initializers(
     if owners.iter().all(|o| *o == Owner::Root) {
         return Ok(());
     }
-    let (scopes, complete) = owner_scopes(c, ct, types);
+    let (scopes, complete) = owner_scopes(c, ct, types, owners);
     let mut names: Vec<(String, Ref, Ty)> = c
         .props
         .iter()
@@ -468,72 +524,6 @@ pub(super) fn infer_owned_state_initializers(
         );
     }
     Ok(())
-}
-
-fn collect_owner_scopes(
-    nodes: &[Node],
-    scope: &Scope,
-    shapes: &Shapes,
-    scopes: &mut BTreeMap<(u32, u8), Scope>,
-) -> bool {
-    let mut complete = true;
-    for node in nodes {
-        match node {
-            Node::Element { children, .. } | Node::Use { children, .. } => {
-                complete &= collect_owner_scopes(children, scope, shapes, scopes);
-            }
-            Node::Children { .. } => {}
-            Node::When {
-                tag,
-                then,
-                otherwise,
-                ..
-            } => {
-                scopes.insert((*tag, 0), scope.clone());
-                scopes.insert((*tag, 1), scope.clone());
-                complete &= collect_owner_scopes(then, scope, shapes, scopes);
-                complete &= collect_owner_scopes(otherwise, scope, shapes, scopes);
-            }
-            Node::Each {
-                tag,
-                var,
-                index,
-                list,
-                body,
-                ..
-            } => {
-                let Ok(Ty::List(item)) = infer(list, scope, shapes) else {
-                    complete = false;
-                    continue;
-                };
-                let mut inner = scope.clone();
-                inner.push_each(var, index.as_deref(), *item);
-                scopes.insert((*tag, 0), inner.clone());
-                complete &= collect_owner_scopes(body, &inner, shapes, scopes);
-            }
-            Node::Match {
-                tag,
-                subject,
-                some,
-                none,
-                ..
-            } => {
-                let Ok(Ty::Option(item)) = infer(subject, scope, shapes) else {
-                    complete = false;
-                    continue;
-                };
-                let mut inner = scope.clone();
-                inner.push_region(Some((some.0.clone(), Ref::Bound(0), *item)));
-                scopes.insert((*tag, 0), inner.clone());
-                complete &= collect_owner_scopes(&some.1, &inner, shapes, scopes);
-                let mut none_scope = scope.clone();
-                none_scope.push_region(None);
-                scopes.insert((*tag, 1), none_scope.clone());
-                complete &= collect_owner_scopes(none, &none_scope, shapes, scopes);
-            }
-        }
-    }
-    complete
 }
 
 /// `share(title=, text=, url=, files=)` (LLP 1069.003 D1; LLP 1125 D12):
@@ -756,7 +746,9 @@ pub(super) fn check_command(
                 HOST_COMMANDS.join(", ")
             ),
         };
-        return err("type-unknown-command", message, span);
+        return Err(
+            TypeError::rejected("type-unknown-command", message, span).provisional_if_absent(name)
+        );
     }
     if super::frame_commands::is(name) {
         return super::frame_commands::command_args(name, args, scope, shapes, span);
@@ -767,7 +759,7 @@ pub(super) fn check_command(
     if name == "preventDefault" && !args.is_empty() {
         return err(
             "type-prevent-default",
-            "`preventDefault()` takes no arguments: it prevents the default action of the event that ran this action (a key's, a wheel's scroll, a `contextmenu`'s browser menu, a `beforeunload`'s close, or a dialog's `cancel` on the web's JS target)",
+            "`preventDefault()` takes no arguments: it prevents the default action of the event that ran this action (a key's, a wheel's scroll, a `contextmenu`'s browser menu, a `beforeunload`'s close, or a dialog's `cancel`)",
             span,
         );
     }
@@ -972,8 +964,8 @@ pub(super) fn check_command(
             span,
         );
     }
-    // @ref LLP 1121 D5 — an axis and its value; lowering checks literal
-    // ones against the design's axes.
+    // @ref LLP 1121 D5 — an axis and its value; lowering checks literal and
+    // enum ones against the design's axes.
     if name == "setMode" {
         let [axis, value] = args else {
             return err("type-set-mode", "`setMode(axis, value)` takes an axis of the app's design and one of its values: `setMode(\"dark-style\", \"dim\")`", span);
@@ -1110,11 +1102,10 @@ pub(super) fn check_view(nodes: &[Node], scope: &Scope, shapes: &Shapes, sink: &
             } => {
                 match infer(cond, scope, shapes) {
                     Ok(Ty::Bool) => {}
-                    Ok(_) => sink.push(TypeError {
-                        id: "type-condition",
-                        message: "`if` needs a bool".into(),
-                        span: cond.span(),
-                    }),
+                    Ok(t) => sink.push(
+                        TypeError::rejected("type-condition", "`if` needs a bool", cond.span())
+                            .provisional_if(&t),
+                    ),
                     Err(e) => sink.push(e),
                 }
                 check_view(then, scope, shapes, sink);
@@ -1131,23 +1122,26 @@ pub(super) fn check_view(nodes: &[Node], scope: &Scope, shapes: &Shapes, sink: &
                 let item = match infer(list, scope, shapes) {
                     // `for x in []`: nothing says what `x` would be.
                     Ok(Ty::List(item)) if !item.is_complete() => {
-                        sink.push(TypeError {
-                            id: "type-cannot-infer",
-                            message: format!(
+                        sink.push(TypeError::rejected(
+                            "type-cannot-infer",
+                            format!(
                                 "cannot infer what `{}` holds: `for` needs a typed list, and `[]` shows nothing",
                                 var
                             ),
-                            span: list.span(),
-                        });
+                            list.span(),
+                        ));
                         continue;
                     }
                     Ok(Ty::List(item)) => *item,
                     Ok(lt) => {
-                        sink.push(TypeError {
-                            id: "type-each-list",
-                            message: format!("`for` needs a list, given `{lt}`"),
-                            span: list.span(),
-                        });
+                        sink.push(
+                            TypeError::rejected(
+                                "type-each-list",
+                                format!("`for` needs a list, given `{lt}`"),
+                                list.span(),
+                            )
+                            .provisional_if(&lt),
+                        );
                         continue;
                     }
                     Err(e) => {
@@ -1159,11 +1153,14 @@ pub(super) fn check_view(nodes: &[Node], scope: &Scope, shapes: &Shapes, sink: &
                 inner.push_each(var, index.as_deref(), item);
                 match infer(key, &inner, shapes) {
                     Ok(Ty::String | Ty::Enum(_) | Ty::Number | Ty::Bool) => {}
-                    Ok(kt) => sink.push(TypeError {
-                        id: "type-each-key",
-                        message: format!("a key must be a string, number, or bool, not `{kt}`"),
-                        span: key.span(),
-                    }),
+                    Ok(kt) => sink.push(
+                        TypeError::rejected(
+                            "type-each-key",
+                            format!("a key must be a string, number, or bool, not `{kt}`"),
+                            key.span(),
+                        )
+                        .provisional_if(&kt),
+                    ),
                     Err(e) => sink.push(e),
                 }
                 check_view(body, &inner, shapes, sink);
@@ -1195,11 +1192,14 @@ pub(super) fn check_view(nodes: &[Node], scope: &Scope, shapes: &Shapes, sink: &
                         Some(*item)
                     }
                     Ok(st) => {
-                        sink.push(TypeError {
-                            id: "type-match-subject",
-                            message: format!("`match` needs an option, given `{st}`"),
-                            span: subject.span(),
-                        });
+                        sink.push(
+                            TypeError::rejected(
+                                "type-match-subject",
+                                format!("`match` needs an option, given `{st}`"),
+                                subject.span(),
+                            )
+                            .provisional_if(&st),
+                        );
                         None
                     }
                     Err(e) => {
@@ -1247,7 +1247,8 @@ fn check_attr(a: &Attr, scope: &Scope, shapes: &Shapes) -> Result<(), TypeError>
             match infer(cond, scope, shapes) {
                 Ok(Ty::Bool) => {}
                 Ok(tc) => {
-                    first_error = Some(err(
+                    first_error = Some(err_if_unknown(
+                        &tc,
                         "type-condition",
                         format!("a condition must be a bool, given `{tc}`"),
                         cond.span(),
@@ -1371,7 +1372,11 @@ fn handler_action(
                     scope.component()
                 ),
                 None if shapes.fns.contains_key(name) => {
-                    format!("`{name}` is a `fn`, not an action: {names}")
+                    let key = match attr {
+                        "key" => format!("; {KEY_HANDLER}, and {LIST_KEY}"),
+                        _ => String::new(),
+                    };
+                    format!("`{name}` is a `fn`, not an action: {names}{key}")
                 }
                 None => return None,
             };

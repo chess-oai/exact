@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { engineTests } from '../../scripts/coverage.mjs';
 import { runtimeHarness } from '../web/tests/js-runtime-harness.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const { chromium: test } = await engineTests(['chromium']);
 const source = `routes nav
@@ -205,7 +206,7 @@ test.each(modes)('%s reports typed evaluation outcomes from mounted views and co
     expect(boot.filter(line => line.startsWith('boot:'))).toHaveLength(1);
     expect(takeErrors()).toEqual([]);
     alert(await step('body'), /^refused action \(bigAction\): Trap\(IterationLimit.* in action "bigAction":/);
-    alert(await step('open-empty'), /^refused action \(openEmpty\): Trap\(PathParameter \{ pc: \d+ \}\) in action "openEmpty"$/);
+    alert(await step('open-empty'), /^refused action \(openEmpty\): Trap\(PathParameter \{ pc: \d+ \}\) in action "openEmpty": route "item" parameter "id" cannot be empty, `\.` or `\.\.`$/);
     alert(await step('argument'), /^refused action \(take\): Trap\(IterationLimit.* in site \d+ press argument 1:/);
     alert(await step(p => p.getByTestId('input').fill('x')), /^refused action \(edit\): Trap\(IterationLimit.* in action "edit":/);
     alert(await step('settlement'), /^refused action \(tripDerive\): Trap\(IterationLimit.* in derive "heavy":/);
@@ -319,7 +320,7 @@ bunTest('a commit whose flush poisons still publishes settlement and earlier bin
   ]);
 });
 
-bunTest('a held stream reply whose tree update traps keeps origin/main journal lines and prints one console alert', async () => {
+bunTest('a held stream reply whose tree update traps releases its ticket with the poison reason and prints one console alert', async () => {
   const rtDir = resolve(harness.root, 'web-js-held-reply-poison');
   const { commit, data, effect, journal, res, R, Trap } = await freshBudgetRuntime('held-reply-poison');
   let push;
@@ -331,11 +332,14 @@ bunTest('a held stream reply whose tree update traps keeps origin/main journal l
   commit(() => R(feed.r), 'refresh');
   expect(feed.r.ticket).not.toBeNull();
   const start = journal.length;
-  expect(() => push({ v: 2 })).toThrow(TypeError);
+  expect(() => push({ v: 2 })).not.toThrow();
+  expect(feed.r.ticket).toBeNull();
+  expect(feed.p()).toBe(false);
   expect(journal.slice(start)).toEqual([
     expect.stringMatching(/^t=\S+ message \d+; wall \d+ ms$/),
     expect.stringMatching(/^t=\S+ poisoned: Instance\(Trap\(IterationLimit \{ pc: 5 \}\)\)$/),
-    expect.stringMatching(/^t=\S+ request \d+ \(feed\) failed and is no longer pending: it keeps its last value: null$/),
+    expect.stringMatching(/^t=\S+ request \d+ \(feed\) failed and is no longer pending: it keeps its last value: Trap\(IterationLimit \{ pc: 5 \}\)$/),
+    expect.stringMatching(/^t=\S+ refused a failed request: the runner is poisoned; reload$/),
   ]);
   // In a development build, poison alerts once on console.error and the reply adds no second alert.
   const devDir = resolve(harness.root, 'web-js-held-reply-poison-dev');
@@ -351,14 +355,15 @@ bunTest('a held stream reply whose tree update traps keeps origin/main journal l
     const devFeed = devRt.res('feed', 'stream', () => [], 0, [], 'n', undefined, true);
     devRt.effect(() => { if (devFeed() === 2) throw new devBudget.Trap('IterationLimit', 5); });
     devRt.commit(() => devRt.R(devFeed.r), 'refresh');
-    expect(() => devPush({ v: 2 })).toThrow(TypeError);
+    expect(() => devPush({ v: 2 })).not.toThrow();
+    expect(devFeed.r.ticket).toBeNull();
     expect(seen).toEqual(['exact: poisoned: Instance(Trap(IterationLimit { pc: 5 }))']);
   } finally {
     console.error = origError;
   }
 });
 
-bunTest('a trapped stream reply with an After geometry commit prints one development console alert', async () => {
+bunTest('a trapped stream reply with an After geometry commit keeps its own refusal reason and prints one development console alert', async () => {
   const devDir = resolve(harness.root, 'web-js-reply-geometry-dev');
   cpSync(harness.dir, devDir, { recursive: true });
   writeFileSync(resolve(devDir, 'rt.js'), readFileSync(resolve(harness.dir, 'rt.js'), 'utf8').replace('export const DEVELOPMENT_STORE = null;', 'export const DEVELOPMENT_STORE = "/dev";'));
@@ -375,11 +380,14 @@ bunTest('a trapped stream reply with an After geometry commit prints one develop
     rt.commit(() => rt.R(feed.r), 'refresh');
     geoDirty = true;
     const start = rt.journal.length;
-    expect(() => push({ v: 2 })).toThrow(TypeError);
+    expect(() => push({ v: 2 })).not.toThrow();
+    expect(feed.r.ticket).toBeNull();
+    expect(feed.p()).toBe(false);
     expect(rt.journal.slice(start)).toEqual([
       expect.stringMatching(/^t=\S+ message \d+; wall \d+ ms$/),
       expect.stringMatching(/^t=\S+ refused message feed; wall \d+ ms: Trap\(IterationLimit \{ pc: 5 \}\)$/),
-      expect.stringMatching(/^t=\S+ request \d+ \(feed\) failed and is no longer pending: it keeps its last value: null$/),
+      expect.stringMatching(/^t=\S+ request \d+ \(feed\) failed and is no longer pending: it keeps its last value: Trap\(IterationLimit \{ pc: 5 \}\)$/),
+      expect.stringMatching(/^t=\S+ close stream \d+: its ticket was let go$/),
     ]);
     expect(seen).toEqual([expect.stringMatching(/^exact: refused message feed; wall \d+ ms: Trap\(IterationLimit \{ pc: 5 \}\)$/)]);
   } finally {
@@ -415,10 +423,10 @@ bunTest('a poisoned follow-up releases its unsent ticket and marks the resource 
   expect(prod.feed.r.ticket).toBeNull();
   expect(prod.feed.r.pending.n.v).toBe(false);
   expect(prod.feed.r.failed).toEqual([1]);
-  expect(prod.feed.r.error).toBe('the commit that asked it again was refused: undefined');
+  expect(prod.feed.r.error).toBe('the commit that asked it again was refused: Trap(IterationLimit { pc: 5 })');
   expect(prod.lines).toContainEqual(expect.stringMatching(/poisoned: Instance\(Trap\(IterationLimit \{ pc: 5 \}\)\)$/));
   expect(prod.lines).toContainEqual(expect.stringMatching(/forget ticket 2 \(feed\)$/));
-  expect(prod.lines).toContainEqual(expect.stringMatching(/resource feed failed: the commit that asked it again was refused: undefined$/));
+  expect(prod.lines).toContainEqual(expect.stringMatching(/resource feed failed: the commit that asked it again was refused: Trap\(IterationLimit \{ pc: 5 \}\)$/));
   expect(prod.lines).toContainEqual(expect.stringMatching(/refused the reads a refused commit owed: the runner is poisoned; reload$/));
 
   const devDir = resolve(harness.root, 'web-js-followup-poison-dev');
@@ -606,7 +614,7 @@ test('development adoption mismatch after 4,097 trapping bindings alerts once pe
     expect(bounded.kept.maxLen).toBe(4096);
     expect(bounded.kept.last).toMatch(/site 149999: text trapped$/);
     expect(errors).toHaveLength(4097);
-    expect(errors.at(-1)).toBe('exact: 145904 more alerts omitted during adoption; see journal');
+    expect(errors.at(-1)).toBe('exact: 145904 more alerts omitted during adoption; journal holds only the latest 4096 entries');
     errors.length = 0;
     const survivingFeed = await page.evaluate(async () => {
       const rt = await import('/rt.js');
@@ -676,7 +684,7 @@ component Child
   });
 }, 60_000);
 
-test('a virtualized list keeps its binding onset when a sibling row poisons the reconcile', async () => {
+test('a virtualized list suppresses an uninserted row binding trap when a sibling row poisons, and keeps already-mounted rows', async () => {
   const app = resolve(dir, 'vlist-sibling-app');
   mkdirSync(app);
   writeFileSync(resolve(app, 'app.json'), JSON.stringify(manifest));
@@ -695,8 +703,40 @@ test('a virtualized list keeps its binding onset when a sibling row poisons the 
               text "Never"
 `);
   await buildApp(app, resolve(dir, 'vlist-sibling'), '--render', 'none');
-  await inPage('vlist-sibling', 0, async ({ step, takeErrors }) => {
+  await inPage('vlist-sibling', 0, async ({ page, step, takeErrors }) => {
     const journal = await step('show');
+    expect(await page.getByTestId('vrow-0').count()).toBe(0);
+    const sites = journal.filter(line => line.startsWith('site '));
+    const poisons = journal.filter(line => line.startsWith('poisoned'));
+    expect(sites).toEqual([]);
+    expect(poisons).toEqual([expect.stringMatching(/^poisoned \(show\): Instance\(Trap\(IterationLimit.*when subject:/)]);
+    expect(takeErrors()).toEqual([`exact: ${poisons[0]}`]);
+  });
+
+  // Already-mounted bindings keep their onset when a later virtualized-list sibling row poisons.
+  const mountedApp = resolve(dir, 'vlist-mounted-sibling-app');
+  mkdirSync(mountedApp);
+  writeFileSync(resolve(mountedApp, 'app.json'), JSON.stringify(manifest));
+  writeFileSync(resolve(mountedApp, 'app.contract'), `component App
+  state open = false
+  action show
+    open = true
+  view
+    column
+      button "Show" testId="show" press=show
+      text open ? \`\${range(100000).length}\` : "mounted" testId="mounted-label"
+      list id="vl" virtualized=true height=120 width=200 estimated-item-height=40
+        for item in open ? [0, 1] : [0] key=\`\${item}\`
+          column height=40 testId=\`vrow-\${item}\`
+            text \`row \${item}\` testId=\`vlabel-\${item}\`
+            if item == 1 && range(100000).length > 0
+              text "Never"
+`);
+  await buildApp(mountedApp, resolve(dir, 'vlist-mounted-sibling'), '--render', 'none');
+  await inPage('vlist-mounted-sibling', 0, async ({ page, step, takeErrors }) => {
+    expect(await page.getByTestId('mounted-label').textContent()).toBe('mounted');
+    const journal = await step('show');
+    expect(await page.getByTestId('mounted-label').textContent()).toBe('');
     const sites = journal.filter(line => line.startsWith('site '));
     const poisons = journal.filter(line => line.startsWith('poisoned'));
     expect(sites).toEqual([expect.stringMatching(/^site \d+: text trapped Trap\(IterationLimit.*; unset$/)]);
@@ -727,7 +767,7 @@ component Clock
   await inPage('timer-arg', 0, async ({ page, lines, alert }) => {
     const from = await page.evaluate(() => globalThis.exact.journal.length);
     await page.clock.runFor(150);
-    alert((await lines(from)).filter(line => line.startsWith('refused')), /^refused action \(tick\): Trap\(IterationLimit \{ pc: \d+ \}\)$/);
+    alert((await lines(from)).filter(line => line.startsWith('refused')), /^refused action \(tick\): Trap\(IterationLimit \{ pc: \d+ \}\) in task "beat[^"]*" argument 1: past the 65,536 list steps one evaluation may take$/);
   }, { fakeClock: true });
 
   const preparedApp = resolve(dir, 'prepared-when-app');

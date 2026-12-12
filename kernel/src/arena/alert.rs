@@ -219,6 +219,29 @@ static DIALOG: LazyLock<StyleProps> = LazyLock::new(|| {
     );
     s
 });
+/// Material 3's modal dialog surface on Android (`SurfaceContainerHigh`,
+/// 28 dp corners, 24 dp padding; LLP 1115.001 D10, `top/look.rs`), applied
+/// under authored styles so an unpainted plain `<dialog>` carries the
+/// platform surface while authored styles still win.
+static MATERIAL_DIALOG: LazyLock<StyleProps> = LazyLock::new(|| {
+    rows(&[
+        (StyleId::OverflowX, "auto"),
+        (StyleId::OverflowY, "auto"),
+        (
+            StyleId::BackgroundColor,
+            "-exact-tertiary-grouped-background",
+        ),
+        (StyleId::TextColor, "-exact-label"),
+        (StyleId::PaddingTop, "24"),
+        (StyleId::PaddingRight, "24"),
+        (StyleId::PaddingBottom, "24"),
+        (StyleId::PaddingLeft, "24"),
+        (StyleId::BorderRadiusTopLeft, "28"),
+        (StyleId::BorderRadiusTopRight, "28"),
+        (StyleId::BorderRadiusBottomRight, "28"),
+        (StyleId::BorderRadiusBottomLeft, "28"),
+    ])
+});
 static TEXT: LazyLock<StyleProps> = LazyLock::new(|| {
     rows(&[
         (StyleId::FlexBasis, "100%"),
@@ -390,6 +413,20 @@ impl NodeArena {
                 }
                 return if self.menu_popover(slot) { 18 } else { 0 };
             }
+            metrics::Column::Material => {
+                if !self.has_prop(PropId::SemanticTag) {
+                    return 0;
+                }
+                let props = self.props(slot);
+                return if props.str(PropId::SemanticTag) == Some("dialog")
+                    && props.str(PropId::AccessibilityRole) != Some("alertdialog")
+                    && props.str(PropId::Popover).is_none()
+                {
+                    23
+                } else {
+                    0
+                };
+            }
             metrics::Column::Neutral => {}
             _ => return 0,
         }
@@ -476,6 +513,14 @@ impl NodeArena {
         } else {
             3
         }
+    }
+
+    pub(crate) fn is_mac_menu_popover(&self, slot: u32) -> bool {
+        self.menu_popover(slot)
+    }
+
+    pub(crate) fn is_mac_menu_section_in_popover(&self, slot: u32) -> bool {
+        self.menu_section(slot) && self.parent(slot).is_some_and(|p| self.menu_popover(p))
     }
 
     fn menu_popover(&self, slot: u32) -> bool {
@@ -613,6 +658,7 @@ impl NodeArena {
             18 => Some(&MAC_MENU),
             19 | 21 => Some(&POPOVER_ANCHOR),
             20 | 22 => Some(&RAISED_ANCHOR),
+            23 => Some(&MATERIAL_DIALOG),
             _ => None,
         }
     }
@@ -629,6 +675,7 @@ impl NodeArena {
             &ACTIONS,
             &ACTIONS_FIRST,
             &DIALOG,
+            &MATERIAL_DIALOG,
             &POPOVER,
             &RAISED,
             &MAC_MENU,
@@ -641,12 +688,13 @@ impl NodeArena {
         // the box's `display`, which a default row cannot override
         // (`effective_style`), so the layout leaves it out here (the web says
         // it with `!important`).
-        if self.alert_context(slot) == 8 {
+        let context = self.alert_context(slot);
+        if context == 8 {
             s.display = taffy::Display::None;
             return;
         }
         let content_popover = self.neutral_content_popover(slot);
-        if !content_popover && !self.neutral_alert(slot) && self.alert_context(slot) != 13 {
+        if !content_popover && !self.neutral_alert(slot) && !matches!(context, 13 | 23) {
             return;
         }
         let own = self.style(slot).mask.union(self.style(slot).written);

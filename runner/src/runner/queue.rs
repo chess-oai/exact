@@ -157,7 +157,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     fn queue_request_in_flight(&self, m: usize) -> bool {
-        self.pending.iter().any(|p| p.target == Target::Mutation(m))
+        self.pending.has_target(Target::Mutation(m))
     }
 
     /// A head armed before the host said it holds its modules waits for
@@ -448,7 +448,7 @@ impl<D: DataSource> Runner<D> {
         }
         if let Err(e) = self
             .router_change()
-            .and_then(|_| self.settle(false))
+            .and_then(|_| self.settle_with_mutations_unsynced(false, later.is_some()))
             .and_then(|_| {
                 // As in an action's commit: the request goes out after the
                 // step, and a gate reads it pending.
@@ -620,11 +620,22 @@ impl<D: DataSource> Runner<D> {
         source: &str,
         args: &[Value],
     ) -> Result<super::Answer, DataError> {
+        let send_ty = target
+            .mutation()
+            .map(|m| self.mutation_row(m).ty)
+            .or_else(|| {
+                self.plan
+                    .sources
+                    .iter()
+                    .find(|s| self.plan.str(s.name) == source)
+                    .map(|s| s.ty)
+            });
         if let Some(answer) = (!self.is_listed_source(source))
             .then(|| {
+                let ty = send_ty?;
                 self.seams
                     .source_answer
-                    .and_then(|f| f(&mut self.data, source, args))
+                    .and_then(|f| f(&mut self.data, source, args, ty))
             })
             .flatten()
         {
@@ -813,5 +824,136 @@ impl<D: DataSource> Runner<D> {
         for (_, _, _, request) in later {
             self.discard_request(request);
         }
+    }
+
+    /// The requests the host is to run since the last take (LLP 1016 D2).
+    /// The module's background round goes out here when it has one (LLP
+    /// 1097 D5), and its journal lines come in.
+    pub fn take_requests(&mut self) -> Vec<RequestOut> {
+        self.take_fault_logs();
+        self.take_data_logs();
+        self.arm_background();
+        let mut requests = std::mem::take(&mut self.requests);
+        // A request the app aborted before it was handed out is never sent:
+        // the next pump answers it aborted.
+        requests.retain(|r| !self.module_aborts.contains(&r.ticket));
+        // A stream whose ticket was already let go before handoff has no live
+        // owner left (checked across `pending`, background, tool, module work,
+        // and mapper turns); drop it so the host never opens an unused socket.
+        requests.retain(|r| {
+            if !r.request.stream || self.owns_ticket(r.ticket) {
+                return true;
+            }
+            if r.request.upload_progress {
+                self.uploads.unmark(r.ticket);
+            }
+            false
+        });
+        // Only a live mutation's own native call may carry `mutation_ticket` (`append_request`).
+        self.clear_unowned_mutation_tickets(&mut requests);
+        let mut requests = self.hold_data_timers(requests);
+        self.issue_completions(&mut requests);
+        requests
+    }
+
+    /// The undispatched pending request or mapper turn owning continuation
+    /// `token` (`(is_mapper, key, call)`), so reused tokens after dispatch
+    /// match the new request instead of an already-dispatched earlier one.
+    fn pending_continuation(&self, token: u64) -> Option<(bool, u64, Option<u64>)> {
+        self.pending
+            .iter()
+            .find(|p| p.continuation == Some(token) && !p.continuation_dispatched)
+            .map(|p| (false, p.ticket, p.call))
+            .or_else(|| {
+                self.mapper_turns
+                    .pending_continuation(token)
+                    .map(|(stream, call)| (true, stream, call))
+            })
+    }
+
+    fn mark_continuation_dispatched(&mut self, (mapper, key, _): (bool, u64, Option<u64>)) {
+        if mapper {
+            self.mapper_turns.mark_dispatched(key);
+        } else if let Some(p) = self.pending.get_mut(key) {
+            p.continuation_dispatched = true;
+        }
+    }
+
+    /// The work behind continuation `token` (LLP 1027.002 D3): a host asks
+    /// on this thread, after the commit that handed the request out, so a
+    /// worker's snapshot is the store as committed then.
+    pub fn dispatch_work(&mut self, token: u64) -> Dispatch {
+        self.hear_aborted();
+        // A module request the runner holds for the agent (LLP 1133.002 §6).
+        if let Some(dispatch) = self.module_dispatch(token).or(Self::held_dispatch(token)) {
+            return dispatch;
+        }
+        let owner = self.pending_continuation(token);
+        let call = owner.and_then(|(_, _, call)| call);
+        let dispatch = self.with_source_store(call, |r| r.data.dispatch(token, &r.store));
+        self.worker_dispatched(token, &dispatch);
+        if matches!(dispatch, Dispatch::Run(_)) {
+            if let Some(owner) = owner {
+                self.mark_continuation_dispatched(owner);
+            }
+        }
+        dispatch
+    }
+
+    /// Where this app's long native calls go: the source's own slot, or,
+    /// for a source with none (a Rust source), the runner's. The host
+    /// installs the app module in it (LLP 1067.000 Q6, Q9).
+    pub fn native_slot(&self) -> crate::Native {
+        self.data.native().unwrap_or_else(|| self.native.clone())
+    }
+
+    /// The work behind a long native call ([`Request::is_native`]): hand its
+    /// body to the source's native handler with the reply, on the host's
+    /// worker, which returns at once — the module's own thread answers.
+    pub fn native_work(&mut self, request: &Request) -> Dispatch {
+        // A module request whose reply carries handles: watched as it leaves
+        // the implementation (LLP 1133.009 D6).
+        if let Some(dispatch) = self.handled_work(&request.body) {
+            return dispatch;
+        }
+        // A store's presence call: the host's backend, on the store's own
+        // path, never a module's (LLP 1133.010 D13).
+        if let Some(dispatch) = self.presence_call(&request.body, request.grants.as_deref()) {
+            return dispatch;
+        }
+        // A module's name called from data code: the runner's admission, then
+        // the module (LLP 1133.002 D14).
+        if let Some(dispatch) = self.module_call(request) {
+            return dispatch;
+        }
+        let handler = self.native_slot().handler();
+        let body = request.body.clone();
+        Dispatch::Run(crate::Work::Later(Box::new(move |reply| match handler {
+            Some(handler) => handler(body, reply),
+            None => reply.send(crate::Outcome::Failed {
+                kind: crate::FailureKind::Unsupported,
+                message: "no native module here takes long calls".into(),
+            }),
+        })))
+    }
+
+    /// Work the source held at dispatch and the last commit releases, in
+    /// order, then the waits an answer's timer released (`data_timers.rs`);
+    /// a host asks after every commit and advance.
+    pub fn release_work(&mut self) -> Vec<(u64, Dispatch)> {
+        self.hear_aborted();
+        let mut out = self.data.release(&self.store);
+        for (token, dispatch) in &out {
+            self.worker_dispatched(*token, dispatch);
+            if matches!(dispatch, Dispatch::Run(_)) {
+                if let Some(owner) = self.pending_continuation(*token) {
+                    self.mark_continuation_dispatched(owner);
+                }
+            }
+        }
+        out.extend(self.module_release());
+        // A wait whose answer's timer came due (`data_timers.rs`).
+        out.extend(self.take_woken());
+        out
     }
 }

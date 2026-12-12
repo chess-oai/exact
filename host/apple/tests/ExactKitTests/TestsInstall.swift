@@ -1,4 +1,6 @@
 import ExactComposition
+@testable import ExactFrameHealth
+@testable import ExactKit
 import ExactTestsInstall
 import XCTest
 
@@ -23,4 +25,9 @@ final class TestsInstallTests: XCTestCase {
     func testTheCompositionIsInstalledAsTheBundleLoads() {
         XCTAssertEqual(exact_tests_installed, 1)
     }
+}
+
+extension ExactSession {
+    /// The session's frame health, which the test composition links
+    var health: FrameHealth { frameHealth as! FrameHealth }
 }

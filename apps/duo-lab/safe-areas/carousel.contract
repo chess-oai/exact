@@ -24,4 +24,4 @@ component CarouselScreen
         row gap=12 padding-top=8 padding-bottom=8
           for n in range(12) key=n
             column width="10rem" height="7.5rem" border-radius=12 padding=12 background-color="-exact-secondary-background" justify-content="flex-end" testId=`carousel-card-${n}`
-              text `Card ${n + 1}`
+              text `Card ${n + 1}` font-variant-numeric="tabular-nums"

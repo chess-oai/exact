@@ -140,9 +140,9 @@ public enum DevMenu {
     /// On in every build, a release one too (LLP 1115 D9), unless `EXACT_DEV_MENU=0` at build or launch.
     public static var enabled: Bool { ExactEnv.devMenu ?? true }
     /// The session the menu reloads and describes, and the controller that presents the sheet.
-    nonisolated(unsafe) static weak var session: ExactSession?
-    nonisolated(unsafe) static weak var controller: UIViewController?
-    nonisolated(unsafe) static weak var frameHealthContainer: UIView?
+    nonisolated(unsafe) package static weak var session: ExactSession?
+    nonisolated(unsafe) package static weak var controller: UIViewController?
+    nonisolated(unsafe) package static weak var frameHealthContainer: UIView?
     /// Where a development build's reload without a connection restarts from (`EXACT_DEV_PLAN`, `EXACT_PLAN`), else the baked plan.
     nonisolated(unsafe) static var planPath: String?
 
@@ -206,7 +206,7 @@ public enum DevMenu {
     /// is under way there (UIKit refuses one then, silently); a few tries.
     /// On an iPad, anchored mid-screen with no arrow (a bare action sheet is
     /// refused there).
-    static func present(_ vc: UIViewController) {
+    package static func present(_ vc: UIViewController) {
         pending += 1
         let ticket = pending
         func go(_ attempt: Int) {
@@ -235,7 +235,7 @@ public enum DevMenu {
     /// Where the menu and its alerts present: over whatever the root
     /// controller has presented (a route's sheet, a UIKit sheet), never
     /// refused for it.
-    static var presenter: UIViewController? {
+    package static var presenter: UIViewController? {
         session?.presenter.navigation.finishBootOwner()
         guard var top = controller else { return nil }
         while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
@@ -312,7 +312,7 @@ public enum DevMenu {
 
     #if !os(tvOS)
     /// The share sheet for a saved trace, anchored mid-screen on an iPad.
-    static func share(_ url: URL) {
+    package static func share(_ url: URL) {
         guard controller != nil else { return }
         present(UIActivityViewController(activityItems: [url], applicationActivities: nil))
     }

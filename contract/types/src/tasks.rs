@@ -8,9 +8,19 @@ use std::collections::BTreeSet;
 
 pub(crate) mod sequences;
 
+/// The component's declared name, rather than the program-unique name scoping
+/// may have generated (`Comments__ui`).
+fn declared_name(c: &Component) -> &str {
+    c.params
+        .identity
+        .as_deref()
+        .and_then(|identity| identity.rsplit_once('#'))
+        .map_or(c.name.as_str(), |(_, name)| name)
+}
+
 /// A resource over a list stays at the root, where its request count is explicit.
 pub(crate) fn child_owns(root: &str, child: &Component) -> String {
-    let name = &child.name;
+    let name = declared_name(child);
     let r = child.resources.iter().find(|r| r.each.is_some()).unwrap();
     let example = format!("{}{}", lower_first(name), upper_first(&r.name));
     format!(
@@ -54,14 +64,10 @@ pub(crate) fn reads_own_request(child: &Component) -> Option<TypeError> {
             .iter()
             .find(|r| *r == name)
             .map_or_else(|| format!("`{name}`, which reads a resource"), |r| format!("its resource `{r}`"));
-        Some(TypeError {
-            id: "type-state-reads-request",
-            message: format!(
+        Some(TypeError::rejected("type-state-reads-request", format!(
                 "`state {}` in `{}` reads {request}: a state's initializer runs once, when the instance is made, before its resources are asked, so it would see only the placeholder. Read it in a `derive` or in the view, or set the state from an action that runs once the answer is there",
-                st.name, child.name
-            ),
-            span: st.span,
-        })
+                st.name, declared_name(child)
+            ), st.span))
     })
 }
 
@@ -95,14 +101,10 @@ pub(crate) fn starts_from_request(ex: &Expanded) -> Vec<TypeError> {
                 "resource" => ("its placeholder", ", set the state from an action that runs once the answer is there"),
                 _ => ("`none`", ""),
             };
-            Some(TypeError {
-                id: "type-state-reads-request",
-                message: format!(
+            Some(TypeError::rejected("type-state-reads-request", format!(
                     "`state {}` in `{}` starts from a prop that reads the {kind} `{}` of `{}`: with no `if`, `match` or `for` between the two, they start together, and a state's initializer runs once, before its instance's requests are asked, so it would see only {seen}. Read the prop in a `derive` or in the view{told}, or use `{}` inside an `if` that waits for the answer",
                     shown(&state.name), name(at), shown(request), name(of), name(at)
-                ),
-                span: ex.instances[at as usize].span,
-            })
+                ), ex.instances[at as usize].span))
         })
         .collect()
 }
@@ -134,16 +136,19 @@ pub(crate) fn repeated_owner(
     repeat: contract_syntax::Repeat,
 ) -> TypeError {
     let root = file.components.first().map_or("", |c| c.name.as_str());
-    let name = &u.component;
-    let first = file
-        .components
-        .iter()
-        .find(|c| &c.name == name)
-        .and_then(|c| {
-            c.resources
-                .iter()
-                .find(|r| !contract_syntax::inline::reads_device(r))
-        });
+    let comp = file.components.iter().find(|c| c.name == u.component);
+    let name = file
+        .names
+        .written
+        .get(&u.span)
+        .map(String::as_str)
+        .or_else(|| comp.map(declared_name))
+        .unwrap_or(u.component.as_str());
+    let first = comp.and_then(|c| {
+        c.resources
+            .iter()
+            .find(|r| !contract_syntax::inline::reads_device(r))
+    });
     let around = match repeat {
         contract_syntax::Repeat::Each(at) => {
             format!("a `for` over data (line {})", at.line)
@@ -153,41 +158,31 @@ pub(crate) fn repeated_owner(
             at.line
         ),
     };
-    if let Some(t) = file
-        .components
-        .iter()
-        .find(|c| &c.name == name)
-        .and_then(|c| c.tasks.first())
-    {
-        return TypeError {
-            id: "type-child-resource",
-            message: format!("`{name}` declares `task {}`, and this use is under {around}: each row would start its own task. Use the component in a tab, screen or `if` arm; for a data-sized list, keep the task in `{root}` and pass its values and actions to the rows", t.name),
-            span: u.span,
-        };
+    if let Some(t) = comp.and_then(|c| c.tasks.first()) {
+        return TypeError::rejected("type-child-resource", format!("`{name}` declares `task {}`, and this use is under {around}: each row would start its own task. Use the component in a tab, screen or `if` arm; for a data-sized list, keep the task in `{root}` and pass its values and actions to the rows", t.name), u.span);
     }
-    let Some((r, source)) = first.map(|r| (r.name.as_str(), r.source.as_str())) else {
+    let Some((r, source)) = first.map(|r| {
+        let source = file
+            .modules
+            .iter()
+            .find(|m| m.name == r.source)
+            .map_or(r.source.as_str(), |m| m.declared.as_str());
+        (r.name.as_str(), source)
+    }) else {
         // It owns only mutations (D6): each row would send and run its
         // `then` on its own.
-        let m = (file.components.iter().find(|c| &c.name == name))
+        let m = comp
             .and_then(|c| c.mutations.first())
             .map_or("sent", |m| m.name.as_str());
         let example = format!("{}{}", lower_first(name), upper_first(m));
-        return TypeError {
-            id: "type-child-resource",
-            message: format!(
+        return TypeError::rejected("type-child-resource", format!(
                 "`{name}` declares `mutation {m}`, and this use is under {around}: each row would send `{m}` and run its `then` on its own. A component that owns requests is used where its instances are tabs, screens or `if` arms. Declare the mutation in `{root}` (`mutation {example} as shape …`) and pass each row an action that sends it (docs/contract-for-agents.md, \"A feature's requests\")"
-            ),
-            span: u.span,
-        };
+            ), u.span);
     };
     let example = format!("{}{}", lower_first(name), upper_first(r));
-    TypeError {
-        id: "type-child-resource",
-        message: format!(
+    TypeError::rejected("type-child-resource", format!(
             "`{name}` declares `resource {r}`, and this use is under {around}: each row would ask `{source}` on its own, with nothing here saying how many. A component that owns requests is used where its instances are tabs, screens or `if` arms. For one request per row, declare it in `{root}` over the list, `resource {example} = {source}(x) for x in … key=…`, and pass each row its answer as a prop (docs/contract-for-agents.md, \"A feature's requests\")"
-        ),
-        span: u.span,
-    }
+        ), u.span)
 }
 
 /// A package's component that owns a request to a source or send its own
@@ -200,11 +195,9 @@ pub(crate) fn foreign_source(file: &contract_syntax::File, child: &Component) ->
     use contract_syntax::ModuleKind;
     let package = child.params.package.as_deref()?;
     let own = || file.modules.iter().filter(|m| m.package == package);
-    let reads = |source: &str| {
-        own().any(|m| m.kind == ModuleKind::Source && (m.name == source || m.declared == source))
-    };
-    // A send's declared name without its `use` is the app's data, so only its
-    // name in scope counts.
+    // A name in scope identifies its module uniquely; a bare declared name
+    // without a `use` is the app's data, not the package's own.
+    let reads = |source: &str| own().any(|m| m.kind == ModuleKind::Source && m.name == source);
     let sends = |source: &str| {
         reads(source) || own().any(|m| m.kind == ModuleKind::Send && m.name == source)
     };
@@ -215,9 +208,7 @@ pub(crate) fn foreign_source(file: &contract_syntax::File, child: &Component) ->
         .map(|m| m.name.as_str())
         .collect();
     let written = |span| file.names.written.get(&span).map(String::as_str);
-    let name = (child.params.identity.as_deref())
-        .and_then(|identity| identity.rsplit_once('#'))
-        .map_or(child.name.as_str(), |(_, name)| name);
+    let name = declared_name(child);
     // `kind` and `answers` are what the call needs of a module: a resource
     // reads a source, a `send` a send that answers, a statement one that
     // answers nothing.
@@ -251,13 +242,9 @@ pub(crate) fn foreign_source(file: &contract_syntax::File, child: &Component) ->
         } else {
             "its answer as a prop"
         };
-        TypeError {
-            id: "type-package-source",
-            message: format!(
+        TypeError::rejected("type-package-source", format!(
                 "`{name}` comes from the package `{package}`, and its {what} asks {asked}, {not}: a package's component owns requests only to its own package's sources, which the app grants. {repair} the request in the app and pass `{name}` {passed}"
-            ),
-            span,
-        }
+            ), span)
     };
     if let Some(r) = child.resources.iter().find(|r| {
         !contract_syntax::inline::DEVICE_FACTS.contains(&r.source.as_str()) && !reads(&r.source)
@@ -292,7 +279,7 @@ fn first_send<'a>(
     effects: &BTreeSet<&str>,
 ) -> Option<(Option<&'a str>, &'a str, contract_syntax::Span)> {
     use contract_syntax::Stmt;
-    stmts.iter().find_map(|st| match st {
+    Stmt::walk(stmts).find_map(|st| match st {
         Stmt::Send {
             target,
             source,
@@ -302,13 +289,6 @@ fn first_send<'a>(
         Stmt::Command { name, span, .. } if effects.contains(name.as_str()) && pick(name) => {
             Some((None, name.as_str(), *span))
         }
-        Stmt::If {
-            then, otherwise, ..
-        } => first_send(then, pick, effects).or_else(|| first_send(otherwise, pick, effects)),
-        Stmt::Match { some, none, .. } => {
-            first_send(&some.1, pick, effects).or_else(|| first_send(none, pick, effects))
-        }
-        Stmt::Call { body, .. } => first_send(body, pick, effects),
         _ => None,
     })
 }
@@ -343,16 +323,16 @@ pub(crate) fn check_task(
 ) {
     match infer(&t.timer.0, scope, shapes) {
         Ok(Ty::Number | Ty::Unknown) => {}
-        Ok(ty) if t.is_computed_delay() => sink.push(TypeError {
-            id: "type-task-delay",
-            message: format!("an `after` delay is a number of milliseconds; this one is {ty}"),
-            span: t.timer.0.span(),
-        }),
-        Ok(_) => sink.push(TypeError {
-            id: "type-timer",
-            message: "a task needs a number of milliseconds".into(),
-            span: t.timer.2,
-        }),
+        Ok(ty) if t.is_computed_delay() => sink.push(TypeError::rejected(
+            "type-task-delay",
+            format!("an `after` delay is a number of milliseconds; this one is {ty}"),
+            t.timer.0.span(),
+        )),
+        Ok(_) => sink.push(TypeError::rejected(
+            "type-timer",
+            "a task needs a number of milliseconds",
+            t.timer.2,
+        )),
         Err(e) => sink.push(e),
     }
     check_gate(t.gate.as_ref(), t.key.as_ref(), "task", scope, shapes, sink);
@@ -371,24 +351,20 @@ pub(crate) fn check_gate(
     if let Some(gate) = gate {
         match infer(gate, scope, shapes) {
             Ok(Ty::Bool | Ty::Unknown) => {}
-            Ok(ty) => sink.push(TypeError {
-                id: "type-task-gate",
-                message: gate_message(gate, &ty),
-                span: gate.span(),
-            }),
+            Ok(ty) => sink.push(TypeError::rejected(
+                "type-task-gate",
+                gate_message(gate, &ty),
+                gate.span(),
+            )),
             Err(e) => sink.push(e),
         }
     }
     if let Some(key) = key {
         match infer(key, scope, shapes) {
             Ok(Ty::String | Ty::Enum(_) | Ty::Number | Ty::Bool | Ty::Unknown) => {}
-            Ok(ty) => sink.push(TypeError {
-                id: "type-task-key",
-                message: format!(
+            Ok(ty) => sink.push(TypeError::rejected("type-task-key", format!(
                     "a {what}'s `key=` is a string, number or bool, as a `for` key is; this one is {ty}"
-                ),
-                span: key.span(),
-            }),
+                ), key.span())),
             Err(e) => sink.push(e),
         }
     }

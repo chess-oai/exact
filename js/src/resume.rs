@@ -53,6 +53,11 @@ impl Module {
         args: &[Value],
         outcome: Outcome,
     ) -> Result<Option<Answer>, DataError> {
+        // Code after an `await`, or a stream's mapper: a browser runs either
+        // outside every commit, so what it writes stands (LLP 1146 §2.3).
+        if let Some(store) = store.as_deref_mut() {
+            store.stand_writes();
+        }
         let key = Module::key(target, source, args);
         if let Some(error) = self.retired_reply() {
             return Err(error);
@@ -193,7 +198,7 @@ impl Module {
                 engine,
                 source,
                 reply,
-                self.host.deferring(),
+                self.host.defer_code(),
             ))
         })();
         self.host.store = None;
@@ -389,7 +394,7 @@ impl Module {
                 engine,
                 source,
                 reply,
-                self.host.deferring(),
+                self.host.defer_code(),
             ))
         })();
         self.host.store = None;
@@ -462,5 +467,44 @@ impl Module {
                 )))
             }
         }
+    }
+
+    pub(crate) fn foreign_steps(&mut self) -> u64 {
+        self.engine
+            .as_mut()
+            .and_then(|e| e.call("__exact_foreign_steps", ["", "", ""]).ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    /// Dispatch a native turn overrun as an `error` event on the data module's
+    /// global after the refused turn ends (LLP 1175 D2, #2390). Non-recursive,
+    /// carrying source name and timings only (never arguments or values).
+    pub(crate) fn report_overrun(
+        &mut self,
+        target: Option<Target>,
+        source: &str,
+        overrun: &turn::Overrun,
+        message: &str,
+    ) {
+        if self.host.baking || self.reporting_overrun {
+            return;
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "ownMs": overrun.own_ms,
+            "wallMs": overrun.wall_ms,
+            "budgetMs": overrun.budget_ms,
+            "message": message,
+        })
+        .to_string();
+        self.reporting_overrun = true;
+        self.host.turn = Some(Module::reporter(target, source));
+        let _ = engine.call("__exact_overrun", [source, &payload, ""]);
+        let _ = engine.drain();
+        self.host.turn = None;
+        self.reporting_overrun = false;
     }
 }

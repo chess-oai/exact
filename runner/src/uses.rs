@@ -14,20 +14,21 @@ use exact_kernel::{NodeType, PropId, StyleId};
 use exact_plan::{BindingKind, EventKind, NodesId, Opcode, Plan, Stdlib, StrId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-
 mod apple;
+mod atoms;
 mod value_flow;
 pub use apple::{
-    apple_grant_uses, apple_uses, data_url, image_sources, lays_out_grid,
+    action_prevents_default, apple_grant_uses, apple_uses, data_url,
+    dialog_cancel_prevents_default, image_sources, lays_out_grid, svg_element_uses_focus,
     uses_focus_prevent_scroll, ImageSource,
 };
+pub use atoms::uses_plain_atoms;
 pub(crate) use value_flow::str_can_be;
-
 /// A capability beyond the core, linked into an artifact only when its plan
 /// uses it (LLP 1047 §4's roster, as each one moves behind its seam).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capability {
-    /// `markup="markdown"` text: its source styled as pieces.
+    /// Markdown or inline atoms: text styled as pieces.
     Markdown,
     /// Springs and holds: a `transition` that can be a `-exact-spring()`, and the
     /// gestures that hold a value (a swipe, a height, transform or reorder
@@ -278,11 +279,16 @@ pub enum Capability {
     /// their baked capability set; no wasm artifact links it yet, so one
     /// refuses such a plan at boot (LLP 1047 D6).
     FoldAccents,
+    /// Frame health (LLP 1079.000): the collectors, the developer menu's
+    /// card, the reports and the agent's `perf frames` reads. No plan
+    /// selects it: the Apple bake links it unless the manifest's
+    /// `frame_health` mode is `off`. Native only.
+    FrameHealth,
 }
 
 impl Capability {
     /// Every capability, in bit order.
-    pub const ALL: [Capability; 66] = [
+    pub const ALL: [Capability; 67] = [
         Capability::Markdown,
         Capability::Motion,
         Capability::Collections,
@@ -349,6 +355,7 @@ impl Capability {
         Capability::Calls,
         Capability::ShowFile,
         Capability::FoldAccents,
+        Capability::FrameHealth,
     ];
 
     /// Packed capability names in [`Self::ALL`] order, delimited by `\0`, so
@@ -361,7 +368,8 @@ impl Capability {
         "symbol_palette\0presence\0modules\0tools\0svg\0images\0native_views\0content_regions\0",
         "traces\0controls\0flights\0sticky\0notifications\0host_events\0activities\0wakes\0",
         "wake_lock\0video\0web_views\0sound\0midi\0navigation\0text_selection\0widgets\0",
-        "content_index\0dialogs\0drag_out\0drag_in\0calls\0show_file\0fold_accents"
+        "content_index\0dialogs\0drag_out\0drag_in\0calls\0show_file\0fold_accents\0",
+        "frame_health"
     );
 
     /// The name an entry, a refusal and a report use.
@@ -443,7 +451,8 @@ impl Uses {
         .with(Capability::Dialogs)
         .with(Capability::DragIn)
         .with(Capability::Calls)
-        .with(Capability::ShowFile);
+        .with(Capability::ShowFile)
+        .with(Capability::FrameHealth);
 
     /// The native roster's entries the Mac's core presents itself, which a
     /// macOS set never names: a `dialog` is an entry of the top-layer stack
@@ -523,7 +532,6 @@ impl Uses {
     }
 }
 
-/// The names, comma-separated: `markdown, router`.
 impl fmt::Display for Uses {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, capability) in self.iter().enumerate() {
@@ -607,7 +615,9 @@ fn plan_uses(plan: &Plan, mut uses: Uses) -> Uses {
     for binding in plan.bindings.iter() {
         match binding.kind {
             BindingKind::Prop => match PropId::from_wire(binding.id) {
-                Some(PropId::Markup) if can_be(&binding, &|v| v == "markdown") => {
+                Some(prop @ (PropId::Markup | PropId::Atoms))
+                    if prop == PropId::Atoms || can_be(&binding, &|v| v == "markdown") =>
+                {
                     uses = uses.with(Capability::Markdown);
                 }
                 Some(PropId::HeightDragFor | PropId::TransformDragFor) => {
@@ -669,7 +679,10 @@ fn plan_uses(plan: &Plan, mut uses: Uses) -> Uses {
                 if let Some(style) = StyleId::from_bit(u32::from(binding.id)) {
                     uses = uses.with_style(style);
                 }
-                if StyleId::from_bit(u32::from(binding.id)) == Some(StyleId::BackdropFilter) {
+                if matches!(
+                    StyleId::from_bit(u32::from(binding.id)),
+                    Some(StyleId::BackdropFilter | StyleId::BackdropPartFilter)
+                ) {
                     uses = uses.with(Capability::Backdrop);
                 }
                 if matches!(
@@ -735,6 +748,7 @@ fn plan_uses(plan: &Plan, mut uses: Uses) -> Uses {
             h.event,
             EventKind::Reachstart
                 | EventKind::Reachend
+                | EventKind::Visiblerangechange
                 | EventKind::Reorderdrop
                 | EventKind::Reordertargetchange
         )
@@ -842,8 +856,8 @@ pub fn svg_filters(plan: &Plan) -> bool {
 // Walk each code range once for the capabilities selected by calls and commands.
 fn code_uses(plan: &Plan, mut command_capability: impl FnMut(&str) -> Option<Capability>) -> Uses {
     let mut uses = Uses::NONE;
-    plan.each_code(&mut |code| {
-        for i in crate::vm::instructions(plan.read_code(plan.code(code)).0).flatten() {
+    plan.each_shared(&mut |code| {
+        for i in crate::vm::instructions(plan.read_code(plan.shared(code)).0).flatten() {
             if i.op == Opcode::Call {
                 match Stdlib::from_wire(i.args[0] as u8) {
                     Some(
@@ -993,12 +1007,16 @@ pub fn runs_document_scroll_by(plan: &Plan) -> bool {
     runs_command(plan, |name, argc| name == "scrollBy" && argc == 2)
 }
 
-/// The written ARIA positions and row numbers the plan binds (LLP 1166.001
-/// D3), each name under why a host other than the web refuses it on the
-/// node's tag ([`PropId::aria_number_refusal`]).
-pub fn aria_numbers(plan: &Plan) -> BTreeMap<&'static str, BTreeSet<&'static str>> {
-    let mut numbers = BTreeMap::<_, BTreeSet<_>>::new();
-    // Only a node carries prop rows; a state part or media rule carries styles.
+/// Written ARIA row numbers a native host refuses (box-built grids and rows),
+/// and written ARIA positions/table row numbers graphical native hosts admit
+/// (LLP 1166.001 D3).
+fn scan_aria_numbers(
+    plan: &Plan,
+) -> (
+    BTreeMap<&'static str, BTreeSet<&'static str>>,
+    BTreeSet<&'static str>,
+) {
+    let (mut refused, mut native) = (BTreeMap::<_, BTreeSet<_>>::new(), BTreeSet::new());
     for node in plan.nodes.iter() {
         let rows = || {
             (node.bindings.iter())
@@ -1008,20 +1026,37 @@ pub fn aria_numbers(plan: &Plan) -> BTreeMap<&'static str, BTreeSet<&'static str
         let tag = rows().find(|b| b.id == PropId::SemanticTag as u16);
         let tag = tag.and_then(|b| constant_str(plan, plan.code(b.expr)));
         for prop in rows().filter_map(|b| PropId::from_wire(b.id)) {
-            if let (Some((name, _)), Some(why)) =
-                (prop.aria_number(), prop.aria_number_refusal(tag))
-            {
-                numbers.entry(why).or_default().insert(name);
+            let Some((name, _)) = prop.aria_number() else {
+                continue;
+            };
+            match prop.aria_number_refusal(tag) {
+                Some(why) => {
+                    refused.entry(why).or_default().insert(name);
+                }
+                None => {
+                    native.insert(name);
+                }
             }
         }
     }
-    numbers
+    (refused, native)
 }
 
-/// Refuses on `host`, which is not the web, a plan that binds a written ARIA
-/// position or row number (LLP 1166.001 D3). A native bake refuses such a
-/// plan; this refuses one that reaches the host without a bake, as a
-/// development loop's generation does.
+/// The written ARIA row numbers a native host refuses, each name under its
+/// refusal reason ([`PropId::aria_number_refusal`]).
+pub fn aria_numbers(plan: &Plan) -> BTreeMap<&'static str, BTreeSet<&'static str>> {
+    scan_aria_numbers(plan).0
+}
+
+/// Written ARIA set positions and real-table row numbers the plan binds
+/// (admitted on graphical native hosts; refused on watchOS, and guarded in
+/// native OTA cohorts).
+pub fn native_aria_numbers(plan: &Plan) -> BTreeSet<&'static str> {
+    scan_aria_numbers(plan).1
+}
+
+/// Refuses on `host` a plan that binds box-built grid/row numbers (LLP 1166.001
+/// D3); a native bake refuses them too, and this catches dev-loop reloads.
 pub fn refuse_aria_numbers(plan: &Plan, host: &str) -> Result<(), String> {
     let refusals: Vec<String> = (aria_numbers(plan).iter())
         .map(|(why, names)| {
@@ -1030,10 +1065,10 @@ pub fn refuse_aria_numbers(plan: &Plan, host: &str) -> Result<(), String> {
             format!("{} {verb} unavailable on {host}: {why}", names.join(", "))
         })
         .collect();
-    match refusals.is_empty() {
-        true => Ok(()),
-        false => Err(refusals.join("; ")),
-    }
+    refusals
+        .is_empty()
+        .then_some(())
+        .ok_or_else(|| refusals.join("; "))
 }
 
 fn writes_control_size(plan: &Plan, id: NodesId, bindings: exact_plan::BindingsRange) -> bool {
@@ -1332,10 +1367,10 @@ mod grant_tests {
     fn capability_names_round_trip() {
         const FIRST: &str = Capability::Markdown.name();
         const FORMAT: &str = Capability::Format.name();
-        const LAST: &str = Capability::FoldAccents.name();
+        const LAST: &str = Capability::FrameHealth.name();
         assert_eq!(FIRST, "markdown");
         assert_eq!(FORMAT, "format");
-        assert_eq!(LAST, "fold_accents");
+        assert_eq!(LAST, "frame_health");
         let mut seen = std::collections::HashSet::new();
         for cap in Capability::ALL {
             let name = cap.name();
@@ -1351,149 +1386,4 @@ mod grant_tests {
 }
 
 #[cfg(test)]
-mod window_tests {
-    /// Only an action that runs `startViewTransition()` makes a painted host
-    /// keep its window's drawings; the name in a string does not.
-    #[test]
-    fn a_plan_transitions_its_window_only_when_an_action_runs_the_command() {
-        let plan = |run: &str| {
-            let source = format!(
-                "component A\n  state on = false\n  action go\n    on = !on\n{run}  view\n    text \"startViewTransition\"\n"
-            );
-            contract::compile(&source).unwrap_or_else(|e| panic!("{source}: {e:?}"))
-        };
-        assert!(super::transitions_window(&plan(
-            "    startViewTransition()\n"
-        )));
-        assert!(!super::transitions_window(&plan("")));
-    }
-
-    #[test]
-    fn runs_document_scroll_by_distinguishes_two_argument_form_from_element_form() {
-        let plan = |run: &str| {
-            let source = format!(
-                "component A\n  action go\n    {run}\n  view\n    scroll id=\"port\" height=100\n      text \"scrollBy\"\n"
-            );
-            contract::compile(&source).unwrap_or_else(|e| panic!("{source}: {e:?}"))
-        };
-        assert!(super::runs_document_scroll_by(&plan("scrollBy(0, 200)")));
-        assert!(!super::runs_document_scroll_by(&plan(
-            "scrollBy(\"port\", 0, 200)"
-        )));
-    }
-
-    /// A host other than the web names each written ARIA number with the
-    /// reason for its element; a list's own numbering is no binding.
-    #[test]
-    fn a_written_aria_number_is_refused_by_name_with_its_reason() {
-        let plan = |view: &str| {
-            let source = format!("component A\n  state items = [\"a\"]\n  view\n{view}");
-            contract::compile(&source).unwrap_or_else(|e| panic!("{source}: {e:?}"))
-        };
-        let refused = super::refuse_aria_numbers(
-            &plan("    column\n      table aria-rowcount=9\n      column role=\"grid\" aria-rowcount=9\n        row role=\"row\" aria-rowindex=2\n      text \"A\" role=\"option\" aria-posinset=1\n"),
-            "Apple hosts",
-        )
-        .unwrap_err();
-        let native = exact_kernel::PropId::AccessibilityPosInSet.aria_number_refusal(None);
-        let grid = exact_kernel::PropId::AccessibilityRowCount.aria_number_refusal(None);
-        assert_eq!(
-            refused,
-            format!(
-                "`aria-rowcount`, `aria-rowindex` are unavailable on Apple hosts: {}; `aria-posinset`, `aria-rowcount` are unavailable on Apple hosts: {}",
-                grid.unwrap(),
-                native.unwrap()
-            )
-        );
-        assert_eq!(
-            super::refuse_aria_numbers(
-                &plan("    list virtualized=true role=\"listbox\" height=100\n      for item in items key=item\n        text item role=\"option\"\n"),
-                "Apple hosts",
-            ),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn control_size_predicates_classify_fields_file_and_color_inputs() {
-        let compile = |src: &str| contract::compile(src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
-
-        // `field_uses_control_size` flags select and single-line inputs (direct or @media)
-        // and ignores native buttons, segmented containers, and implied grouped-list switches.
-        for src in [
-            "component A\n  view\n    select -exact-control-size=\"small\"\n      option \"One\"\n",
-            "component A\n  view\n    input -exact-control-size=\"mini\" value=\"\"\n",
-            "component A\n  view\n    select\n      @media (min-width: 600px)\n        -exact-control-size = \"large\"\n      option \"One\"\n",
-            "component A\n  view\n    input type=\"checkbox\" switch -exact-control-size=\"small\" checked=false\n",
-        ] {
-            assert!(super::field_uses_control_size(&compile(src)), "{src}");
-        }
-        assert!(!super::field_uses_control_size(&compile(
-            "component A\n  view\n    column\n      select\n        option \"One\"\n      button \"Go\" appearance=\"auto\" -exact-control-size=\"small\"\n      row role=\"tablist\" -exact-control-size=\"large\"\n        button role=\"tab\" \"A\"\n      row role=\"radiogroup\" -exact-control-size=\"small\"\n        button role=\"radio\" \"A\"\n      list appearance=\"auto\"\n        section\n          row\n            text \"Wi-Fi\"\n            input type=\"checkbox\" switch checked=false aria-label=\"Wi-Fi\"\n"
-        )));
-
-        // `file_input_uses_control_size` flags direct and @media file inputs only.
-        assert!(super::file_input_uses_control_size(&compile(
-            "component A\n  view\n    input type=\"file\" id=\"f\" -exact-control-size=\"large\"\n"
-        )));
-        assert!(super::file_input_uses_control_size(&compile(
-            "component A\n  view\n    input type=\"file\" id=\"f\"\n      @media (min-width: 600px)\n        -exact-control-size = \"small\"\n"
-        )));
-        assert!(!super::file_input_uses_control_size(&compile(
-            "component A\n  view\n    column\n      input type=\"file\" id=\"f\"\n      select -exact-control-size=\"small\"\n        option \"One\"\n      input value=\"\" -exact-control-size=\"mini\"\n"
-        )));
-
-        // `color_input_uses_control_size` flags direct, class/conditional, and @media color
-        // inputs while ignoring unsized color inputs and dynamic text/password inputs.
-        assert!(super::color_input_uses_control_size(&compile(
-            "component A\n  view\n    input type=\"color\" value=\"#000000\" -exact-control-size=\"small\"\n"
-        )));
-        assert!(super::color_input_uses_control_size(&compile(
-            "style Small\n  -exact-control-size = \"small\"\nstyle Plain\n  opacity = 1\ncomponent A\n  state dense = true\n  view\n    input type=\"color\" value=\"#000000\" class=(dense ? Small : Plain)\n"
-        )));
-        assert!(super::color_input_uses_control_size(&compile(
-            "component A\n  view\n    input type=\"color\" value=\"#000000\"\n      @media (min-width: 600px)\n        -exact-control-size = \"large\"\n"
-        )));
-        assert!(!super::color_input_uses_control_size(&compile(
-            "component A\n  state show = false\n  view\n    column\n      input type=\"color\" value=\"#000000\"\n      input type=(show ? \"text\" : \"password\") value=\"\" -exact-control-size=\"small\"\n      input value=\"\" -exact-control-size=\"mini\"\n"
-        )));
-        // Constant-folded input types ignore unreachable `"color"` arms, while reachable ones still flag.
-        assert!(!super::color_input_uses_control_size(&compile(
-            "component A\n  state show = false\n  view\n    column\n      input type=(true ? \"text\" : \"color\") value=\"\" -exact-control-size=\"small\"\n      input type=(show ? (true ? \"text\" : \"color\") : \"password\") value=\"\" -exact-control-size=\"small\"\n"
-        )));
-        assert!(!super::color_input_uses_control_size(&compile(
-            "component A\n  view\n    F(isText=true)\ncomponent F\n  props\n    isText: bool\n  derive useText = isText\n  view\n    input type=(useText ? \"text\" : \"color\") value=\"\" -exact-control-size=\"small\"\n"
-        )));
-        assert!(super::color_input_uses_control_size(&compile(
-            "component A\n  view\n    input type=(false ? \"text\" : \"color\") value=\"#000000\" -exact-control-size=\"small\"\n"
-        )));
-        // Statically inactive `-exact-control-size` clears emit no binding and trigger no refusal or cohort bit.
-        let inactive = compile(
-            "style Small\n  -exact-control-size = \"small\"\nstyle Clear\n  -exact-control-size = \"unset\"\ncomponent A\n  state flag = false\n  view\n    column\n      input type=\"file\" id=\"f1\" -exact-control-size=\"unset\"\n      input type=\"file\" id=\"f2\" -exact-control-size=(false ? \"small\" : \"unset\")\n      input type=\"file\" id=\"f3\" class=Small -exact-control-size=\"unset\"\n      input type=\"file\" id=\"f4\" class=(flag ? Clear : none)\n      input type=\"file\" id=\"f5\"\n        @media (min-width: 600px)\n          -exact-control-size = \"unset\"\n      input type=\"file\" id=\"f6\"\n        @media (min-width: 800px)\n          -exact-control-size = \"large\"\n        @media (min-width: 600px)\n          -exact-control-size = \"unset\"\n      input type=\"file\" id=\"f7\" -exact-control-size=(match some(\"unset\") { case some(x) => x, case none => \"unset\" })\n      input type=\"file\" id=\"f8\" -exact-control-size=(match (flag ? some(\"unset\") : none) { case some(x) => x, case none => \"unset\" })\n      input type=\"file\" id=\"f9\" -exact-control-size=(\"un\" + \"set\")\n      input value=\"\" -exact-control-size=\"unset\"\n      input value=\"\" -exact-control-size=(flag ? \"unset\" : \"\")\n      input type=\"color\" value=\"#000000\" -exact-control-size=\"unset\"\n      select\n        @media (min-width: 600px)\n          -exact-control-size = \"unset\"\n        option \"One\"\n      list appearance=\"auto\"\n        section\n          row\n            text \"Wi-Fi\"\n            input type=\"checkbox\" switch -exact-control-size=\"unset\" checked=false aria-label=\"Wi-Fi\"\n"
-        );
-        assert!(!super::file_input_uses_control_size(&inactive));
-        assert!(!super::color_input_uses_control_size(&inactive));
-        assert!(!super::field_uses_control_size(&inactive));
-        // Partial @media override still leaves `large` active on [600, 800).
-        let partial_file = compile(
-            "component A\n  view\n    input type=\"file\" id=\"f\"\n      @media (min-width: 600px)\n        -exact-control-size = \"large\"\n      @media (min-width: 800px)\n        -exact-control-size = \"unset\"\n"
-        );
-        assert!(super::file_input_uses_control_size(&partial_file));
-        assert!(super::field_uses_control_size(&partial_file));
-        // Clears that override an earlier active size are preserved.
-        let active_clear = compile(
-            "style Clear\n  -exact-control-size = \"unset\"\ncomponent A\n  state flag = false\n  view\n    column\n      select -exact-control-size=\"small\"\n        @media (min-width: 600px)\n          -exact-control-size = \"unset\"\n        option \"One\"\n      list appearance=\"auto\"\n        section\n          row\n            text \"Wi-Fi\"\n            input type=\"checkbox\" switch class=(flag ? Clear : none) checked=false aria-label=\"Wi-Fi\"\n"
-        );
-        assert!(super::field_uses_control_size(&active_clear));
-        assert!(
-            active_clear.media.iter().any(|m| {
-                m.bindings.iter().any(|b| {
-                    let row = active_clear.binding(b);
-                    row.kind == exact_plan::BindingKind::Style
-                        && row.id == exact_kernel::StyleId::ControlSize as u16
-                })
-            }),
-            "@media clear overriding an earlier base size must be preserved"
-        );
-    }
-}
+mod window_tests;

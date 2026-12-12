@@ -10,11 +10,13 @@ use crate::list_api::{
 };
 use exact_kernel::Kernel;
 
+// The list's id is a state's, so that the build leaves its miss to the runner.
 const SOURCE: &str = r#"component App
   state n = 0
+  state target = "feed"
   action jump
     n = n + 1
-    scrollIntoView("feed", "3")
+    scrollIntoView(target, "3")
   view
     column
       button "Go" testId="tap" press=jump

@@ -162,6 +162,54 @@ final class OwnerTests: XCTestCase {
         wait(for: [done], timeout: 5)
     }
 
+    func testOwnerBusyAndWhenIdleTrackQueuedAndFillJobs() {
+        Owner.shared.sync {}
+        XCTAssertFalse(Owner.shared.isBusy)
+        XCTAssertFalse(Owner.shared.hasNonFillWork)
+
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        Owner.shared.post {
+            entered.signal()
+            _ = release.wait(timeout: .now() + 5)
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(Owner.shared.isBusy)
+        XCTAssertTrue(Owner.shared.hasNonFillWork)
+
+        var woke = false
+        let idle = expectation(description: "owner idle after non-fill job")
+        Owner.shared.whenIdle {
+            XCTAssertTrue(Thread.isMainThread)
+            woke = true
+            idle.fulfill()
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+        XCTAssertFalse(woke, "whenIdle waits until the running owner job finishes")
+        release.signal()
+        wait(for: [idle], timeout: 5)
+        XCTAssertTrue(woke)
+        XCTAssertFalse(Owner.shared.isBusy)
+        XCTAssertFalse(Owner.shared.hasNonFillWork)
+
+        // A fill-only job marks `isBusy` without marking `hasNonFillWork` until non-fill work joins.
+        let fillEntered = DispatchSemaphore(value: 0)
+        let fillRelease = DispatchSemaphore(value: 0)
+        Owner.shared.post(isFill: true) {
+            fillEntered.signal()
+            _ = fillRelease.wait(timeout: .now() + 5)
+        }
+        XCTAssertEqual(fillEntered.wait(timeout: .now() + 5), .success)
+        XCTAssertTrue(Owner.shared.isBusy)
+        XCTAssertFalse(Owner.shared.hasNonFillWork)
+        Owner.shared.post { _ = 1 }
+        XCTAssertTrue(Owner.shared.hasNonFillWork, "non-fill work queued behind a fill marks hasNonFillWork")
+        fillRelease.signal()
+        Owner.shared.sync {}
+        XCTAssertFalse(Owner.shared.isBusy)
+        XCTAssertFalse(Owner.shared.hasNonFillWork)
+    }
+
     #if os(macOS)
     func testViewResizeFromAServedCallbackReachesTheRootAfterTheCallback() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

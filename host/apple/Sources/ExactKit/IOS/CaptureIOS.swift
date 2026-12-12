@@ -81,6 +81,7 @@ package enum Capture {
         // overlay's views, which the render would paint regardless of their
         // alpha — so those are hidden for the duration.
         var hidden: [UIView] = []
+        var readbackCanvases: [NodeView] = []
         func hide(_ v: UIView) {
             for s in v.subviews {
                 if let n = s as? NodeView, n.placement != nil, !n.isHidden { n.isHidden = true; hidden.append(n); continue }
@@ -88,7 +89,10 @@ package enum Capture {
                 // drop the layer's cached picture so the render calls `draw`
                 // instead of copying what it drew last time (its placements
                 // are read there too, so the cards of a deck in the sky move).
-                if let n = s as? NodeView, n.kind == "canvas" { n.layer.contents = nil; n.setNeedsDisplay() }
+                if let n = s as? NodeView, n.kind == "canvas" {
+                    n.layer.contents = nil; n.setNeedsDisplay()
+                    readbackCanvases.append(n)
+                }
                 if let n = s as? NodeView, let o = n.overlay, o.alpha == 0, !o.isHidden { o.isHidden = true; hidden.append(o); continue }
                 hide(s)
             }
@@ -110,6 +114,10 @@ package enum Capture {
         }
         UIGraphicsPopContext()
         capturing = false
+        // Drop the CPU-capture backing store that baked the readback into
+        // `n.layer.contents` so live display and subsequent GPU captures redraw
+        // only the node's own box beneath `n.metal`.
+        for n in readbackCanvases { n.layer.contents = nil; n.setNeedsDisplay() }
         for o in hidden { o.isHidden = false }
         (view.layer as? NodeLayer)?.drawnElsewhere = elsewhere
     }

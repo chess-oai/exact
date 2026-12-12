@@ -26,6 +26,8 @@ fn refused_during_expect_name(step: &Step) -> &'static str {
         Step::ExpectDisabled {
             disabled: false, ..
         } => "expect enabled",
+        Step::ExpectOpen { open: true, .. } => "expect open",
+        Step::ExpectOpen { open: false, .. } => "expect closed",
         Step::ExpectFocused { .. } => "expect focused",
         Step::ExpectRefusal { .. } => "expect refusal",
         Step::ExpectSent { .. } => "expect sent",
@@ -53,18 +55,21 @@ fn parse_during_op(op: String, span: Span) -> R<DuringOp> {
                 id: "syntax-expected-step",
                 message: format!("`during` {op:?} must be a single line"),
                 span,
+                related: Vec::new(),
             });
         }
         let tokens = Lexer::tokenize_at(trimmed, span).map_err(|e| SyntaxError {
             id: e.id,
             message: format!("`during` {op:?}: {}", e.message),
             span,
+            related: Vec::new(),
         })?;
         let mut sub = Parser::new(tokens);
         let mut step = sub.step().map_err(|e| SyntaxError {
             id: e.id,
             message: format!("`during` {op:?}: {}", e.message),
             span,
+            related: Vec::new(),
         })?;
         if !matches!(sub.peek_kind(), TokenKind::Eof) {
             return Err(SyntaxError {
@@ -74,6 +79,7 @@ fn parse_during_op(op: String, span: Span) -> R<DuringOp> {
                     describe(sub.peek_kind())
                 ),
                 span,
+                related: Vec::new(),
             });
         }
         step.visit_spans(&mut |s| *s = span);
@@ -83,8 +89,7 @@ fn parse_during_op(op: String, span: Span) -> R<DuringOp> {
             Err(SyntaxError {
                 id: "syntax-expected-step",
                 message: "`during` does not admit `expect layout` `baseline`: baseline comparisons are refused at a drag waypoint".to_string(),
-                span,
-            })
+                span, related: Vec::new() })
         } else {
             Err(SyntaxError {
                 id: "syntax-expected-step",
@@ -92,8 +97,7 @@ fn parse_during_op(op: String, span: Span) -> R<DuringOp> {
                     "`during` does not admit `{}`: only single-reply `expect state`, `expect tree` and `expect text` run at a drag waypoint",
                     refused_during_expect_name(&step)
                 ),
-                span,
-            })
+                span, related: Vec::new() })
         };
     }
     if during_read(&op) {
@@ -104,8 +108,7 @@ fn parse_during_op(op: String, span: Span) -> R<DuringOp> {
         message: format!(
             "`during` {op:?} is not a read, the clock, or an expectation (`tree`, `layout`, `state`, `logs`, `screenshot`, `clock`, `expect state`, `expect tree`, `expect text`)"
         ),
-        span,
-    })
+        span, related: Vec::new() })
 }
 
 impl Parser {
@@ -227,8 +230,7 @@ impl Parser {
                                     message: format!(
                                         "a drag leg takes at most {MOST_DURING_EXPECTS} `during` expectations"
                                     ),
-                                    span: op_span,
-                                });
+                                    span: op_span, related: Vec::new() });
                             }
                             expects += 1;
                         }
@@ -265,8 +267,7 @@ impl Parser {
                         message: format!(
                             "`during \"expect …\"`{at_leg} requires a leg that moves (non-zero dx or dy); stationary legs are refused"
                         ),
-                        span: expect_span,
-                    });
+                        span: expect_span, related: Vec::new() });
                 }
             }
         }
@@ -291,8 +292,7 @@ impl Parser {
                                 message: format!(
                                     "a drag takes at most {MOST_LAYOUT_TARGETS} distinct `expect layout` targets"
                                 ),
-                                span: *span,
-                            });
+                                span: *span, related: Vec::new() });
                         }
                     }
                 }

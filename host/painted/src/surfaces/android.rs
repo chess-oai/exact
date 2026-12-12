@@ -94,7 +94,7 @@ pub(crate) fn prepare(compat: &'static str) {
         .name("exact-gpu-open".into())
         .spawn(move || {
             let done = || PREPARING.store(false, Ordering::Release);
-            let Ok(compat) = serde_json::from_str::<Value>(compat) else {
+            let Ok(compat) = crate::compat_json(compat) else {
                 return done();
             };
             if !gpu_card(&compat, "").is_object() {

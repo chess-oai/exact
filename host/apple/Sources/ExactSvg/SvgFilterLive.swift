@@ -114,8 +114,8 @@ final class SvgFilterLive {
         SvgFilterLive.inFlight += 1
         DispatchQueue.main.async { [weak self] in
             SvgFilterLive.inFlight -= 1
-            self?.kick()
-            if SvgFilterLive.inFlight == 0 { ExactSession.workEndedEverywhere() }
+            let showed = self?.kick() ?? false
+            if SvgFilterLive.inFlight == 0 || showed { ExactSession.workEndedEverywhere(changedScreen: showed) }
         }
     }
 
@@ -197,14 +197,15 @@ final class SvgFilterLive {
     /// Stop drawing (the element is gone).
     func stop() { animate(false); last = nil; pending = nil }
 
-    /// Main thread: start the next draw when none is running.
-    private func kick() {
+    /// Main thread: start the next draw when none is running. Returns true if it showed a picture synchronously.
+    @discardableResult
+    private func kick() -> Bool {
         scheduled = false
-        guard !busy, gpu < 2, let p = pending else { return }
+        guard !busy, gpu < 2, let p = pending else { return false }
         pending = nil
         if p.text {
-            if let (surface, shown) = draw(p) { show(surface, shown) }
-            return
+            if let (surface, shown) = draw(p) { show(surface, shown); return true }
+            return false
         }
         // The queue encodes this draw and is free for the next one while
         // the GPU runs it (two in flight at most); its surface shows when
@@ -217,20 +218,24 @@ final class SvgFilterLive {
                 guard let self else { return }
                 self.busy = false
                 self.gpu += 1
-                if self.pending != nil, self.gpu < 2 { self.kick() }
+                if self.pending != nil, self.gpu < 2, self.kick() {
+                    ExactSession.workEndedEverywhere(changedScreen: true)
+                }
             }
             SvgFilterLive.done.async { [weak self] in
                 started?.wait()
                 DispatchQueue.main.async { [weak self] in
                     SvgFilterLive.inFlight -= 1
-                    defer { if SvgFilterLive.inFlight == 0 { ExactSession.workEndedEverywhere() } }
+                    var showed = false
+                    defer { if SvgFilterLive.inFlight == 0 || showed { ExactSession.workEndedEverywhere(changedScreen: showed) } }
                     guard let self else { return }
                     self.gpu -= 1
-                    if let started { self.show(started.surface, started.shown) }
-                    if self.pending != nil, !self.busy { self.kick() }
+                    if let started { self.show(started.surface, started.shown); showed = true }
+                    if self.pending != nil, !self.busy { showed = self.kick() || showed }
                 }
             }
         }
+        return false
     }
 
     /// Draws encoded and not yet done on the GPU (main thread).

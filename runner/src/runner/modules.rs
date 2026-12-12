@@ -84,6 +84,10 @@ pub(super) use declared::{Numbers, CHOSEN, HYDRATED};
 pub(super) use disclosed::STATED;
 pub(super) use events::EMITTED;
 pub(super) use services::CLAIMED;
+
+/// A host-ordered sequence advanced outside data code (e.g. a native Copy/Cut or `copyText`
+/// advancing Android's clipboard write order, LLP 1133.006 D2): `exact-sequence:<key>:<order>`.
+pub(super) const SEQUENCE: &str = "exact-sequence:";
 use std::sync::{Arc, Mutex};
 use values::{error_code, fill, set_path};
 
@@ -151,8 +155,9 @@ pub(super) struct Extensions {
     /// arguments each last asked with (`bound.rs`).
     pub(super) readers: BTreeMap<String, BTreeMap<usize, String>>,
     /// The argument groups each bound live source's implementation was
-    /// asked for and not yet told are gone.
-    groups: BTreeMap<String, BTreeSet<String>>,
+    /// asked for and not yet told are gone, keeping the exact `Json` values so
+    /// grouped releases avoid lossy float re-parsing.
+    groups: BTreeMap<String, BTreeMap<String, Json>>,
     /// Requests whose reply carries handles, by ticket (`handles.rs`).
     provisional: BTreeMap<u64, handles::Provisional>,
     /// Their replies, as they left the implementation.
@@ -403,7 +408,7 @@ impl<D: DataSource> Runner<D> {
             timeout,
         };
         let out = self
-            .listed_scripted(&row, &decision, target, source, raw, ty)
+            .listed_scripted(&row, &decision, target, source, &args, raw, ty)
             .unwrap_or_else(|| self.module_decided(called, &row, args, decision));
         self.extensions.samples.asking = None;
         out
@@ -479,16 +484,12 @@ impl<D: DataSource> Runner<D> {
 
     /// A call's arguments as JSON: its one options record, by field name.
     fn args_json(&self, row: &ModulesRow, args: &[Value]) -> Json {
-        let source = &self.plan.sources[row.source.0 as usize];
-        let (Some(arg), Some(param)) = (
-            args.first(),
-            self.plan.source_params.get(source.params.start as usize),
-        ) else {
-            return json!({});
-        };
-        (exact_js_value::Shape::from_plan(&self.plan, param.ty).ok())
-            .and_then(|shape| exact_js_value::to_json(arg, &shape).ok())
-            .unwrap_or(json!({}))
+        values::encode_args(&self.plan, row, args).0
+    }
+
+    /// [`Self::args_json`], plus the option names that held a non-finite number.
+    fn args_json_checked(&self, row: &ModulesRow, args: &[Value]) -> (Json, Vec<String>) {
+        values::encode_args(&self.plan, row, args)
     }
 
     /// The request's timeout, ms: the option its declaration's `timeout` names.
@@ -548,7 +549,9 @@ impl<D: DataSource> Runner<D> {
         }
         #[cfg(test)]
         SUBSTITUTE_PARSES.with(|n| n.set(n.get() + 1));
-        let mut sub = serde_json::from_str(self.plan.str(row.substitute)).unwrap_or_default();
+        let mut sub: Json = serde_json::from_str(self.plan.str(row.substitute))
+            .expect("boot validated module settings JSON");
+        debug_assert!(sub.is_object(), "boot validated module settings object");
         self.this_target(&mut sub);
         let sub = std::sync::Arc::new(sub);
         (self.extensions.substitutes.borrow_mut()).insert(key, sub.clone());
@@ -1083,12 +1086,24 @@ impl<D: DataSource> Runner<D> {
     /// A call from data code (LLP 1133.002 D14): a native request whose body
     /// names a module's source or send, `{"extension": …, "source": …,
     /// "args": {…}}`, admitted here as a Contract read or send is, before any
-    /// module. `None` for any other body.
+    /// module. Any body carrying an `extension` key that is not a declared call
+    /// is refused here rather than forwarded to the host. `None` for any other body.
     fn module_call_linked(&mut self, native: &crate::Request) -> Option<Dispatch> {
         let body = &native.body;
         let v: Json = serde_json::from_slice(body).ok()?;
-        let extension = v.get("extension")?.as_str()?;
-        let (declared, send) = super::module_seam::declared_call(&v)?;
+        let raw_extension = v.get("extension")?;
+        if raw_extension == "exact" && v["query"] == "target" {
+            let target = Json::String(self.host_target().to_owned());
+            return Some(Dispatch::Run(Work::Now(Box::new(move || {
+                response(&target)
+            }))));
+        }
+        let (Some(extension), Some((declared, send))) = (
+            raw_extension.as_str().filter(|s| !s.is_empty()),
+            super::module_seam::declared_call(&v),
+        ) else {
+            return Some(super::module_seam::unsupported_call());
+        };
         let owner = v["owner"]
             .as_str()
             .map(|s| format!("#{s}"))
@@ -1114,12 +1129,13 @@ impl<D: DataSource> Runner<D> {
         let (exact, mut args) = self.exact_args(&row, body, &v);
         self.clamp_bounds(&row, &mut args);
         self.resolve_of(&row, &mut args);
-        let cause = self.module_call_cause(&row, native);
+        let (cause, issued) = self.module_call_cause(&row, native);
         self.with_module_grants(native.grants.as_deref(), |this| {
             // A send that answers nothing (LLP 1133.004 D5) settles once done,
             // as does one that lists what it answers (`region_list.rs`).
             if this.is_effect(&row) || this.lists_answer(&row) {
-                return Some(this.effect_call(&row, args, cause));
+                let non_finite = values::wire_non_finite(&v);
+                return Some(this.effect_call(&row, args, &non_finite, cause));
             }
             let held_args = args.clone();
             let timeout = this.timeout(&row, &args);
@@ -1129,7 +1145,13 @@ impl<D: DataSource> Runner<D> {
             this.sampled_ask(&row, &args);
             // The call's request, when its reply carries handles (`handles.rs`).
             let request = this.claim_request(body);
-            let decision = this.admitted(&row, &args, cause, send, timeout);
+            // A Contract read the runner issued was already admitted once under its ask's cause.
+            let decision = match issued {
+                listed::Issued::Read => Decision::Forward,
+                listed::Issued::Send | listed::Issued::Data => {
+                    this.admitted(&row, &args, cause, send, timeout)
+                }
+            };
             let out = match decision {
                 Decision::Forward => {
                     if !send {
@@ -1418,7 +1440,7 @@ impl<D: DataSource> Runner<D> {
             .collect();
         for (token, hold) in gone {
             self.extensions.held.retain(|h| h.token != token);
-            if !self.extensions.held.iter().any(|h| h.hold == hold) {
+            if !self.has_hold_waiter(hold) {
                 self.retire_hold(hold);
             }
         }

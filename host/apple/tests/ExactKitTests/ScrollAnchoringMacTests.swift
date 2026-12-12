@@ -208,6 +208,15 @@ final class ScrollAnchoringMacTests: XCTestCase {
             p.apply(wireBatch(rows(header: 156)))
         }
         XCTAssertEqual(clip.bounds.minY, 250, "resized owner keeps scroll anchoring")
+
+        // Repeated alternating band-only shifts (e.g. auto-hiding fullscreen toolbar) never drift the scroll offset.
+        for step in 0..<10 {
+            let header = step % 2 == 0 ? 48.0 : 106.0
+            p.blocks.applyFromOwners(resizedOwners: []) {
+                p.apply(wireBatch(rows(header: header)))
+            }
+            XCTAssertEqual(clip.bounds.minY, 250, "alternating band-only shift \(step) leaves clip origin unchanged")
+        }
     }
 }
 #endif

@@ -1,8 +1,9 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { runTests } from '../../scripts/agent-test.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // LLP 1146 D2 on the JS target: a store write outside a commit (here a mutation's, after its fetch) asks every store
 // reader again, a failed one included, as the runner's commit after a module turn does. `renew` refreshes nothing, so

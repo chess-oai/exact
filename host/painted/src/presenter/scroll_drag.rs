@@ -264,8 +264,6 @@ impl<D: DataSource> Presenter<D> {
     }
 
     pub(super) fn list_drag_began(&mut self, id: ViewId) -> Option<String> {
-        self.host.reveal_cause = None;
-        self.images.cancel_reveal();
         self.scroll_end_hold(id);
         self.scroll_drag(id, Event::Scrolldragstart)
     }

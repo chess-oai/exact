@@ -215,7 +215,7 @@ impl<D: DataSource> Presenter<D> {
         };
         if node.is_inline_run()
             || node.node_type.is_svg_element()
-            || !crate::paint::paints(kernel, id, None)
+            || !self.host.paints(id)
             || self.host.navigation.visibility_of(kernel, id, false).0
         {
             return false;

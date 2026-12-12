@@ -158,6 +158,33 @@ function fontEdges(font, context, caps = false) {
 // A single paragraph's Prepared stays in wasm after eviction of measurement data.
 export function measurementCache(context) {
   const cache = new Map(); let units = 0, calls = 0;
+  // HTML Canvas replaces ASCII form feed and vertical tab with U+0020 SPACE
+  // while DOM layout paints the font's glyph (collapsed `\f`, and `\v` in
+  // every white-space mode). Probe each control glyph's DOM advance once per
+  // font (cleared alongside `cache` on font load).
+  const probeControl = (font, ch) => {
+    const key = `${font.key}\0ctrl\0${ch}`;
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    let width;
+    if (globalThis.document?.body) {
+      const probe = document.createElement('span');
+      probe.style.cssText = `position:absolute;visibility:hidden;white-space:normal;font:${font.font};letter-spacing:${font.spacing}px`;
+      for (const [k, v] of Object.entries(font.extra)) if (k !== 'lang' && k in probe.style) probe.style[k] = v;
+      if (font.extra.lang) probe.lang = font.extra.lang;
+      document.body.append(probe);
+      probe.textContent = `a${ch}a`;
+      const withChar = probe.getBoundingClientRect().width;
+      probe.textContent = 'aa';
+      width = Math.max(0, withChar - probe.getBoundingClientRect().width);
+      probe.remove();
+    } else {
+      context.font = font.font;
+      width = Math.max(0, context.measureText(ch).width + font.spacing);
+    }
+    cache.set(key, width); units += key.length;
+    return width;
+  };
   return {
     clear() { cache.clear(); units = 0; },
     get calls() { return calls; },
@@ -173,8 +200,26 @@ export function measurementCache(context) {
         context.letterSpacing = `${font.spacing}px`;
         nativeSpacing = px(context.letterSpacing) === font.spacing;
       }
-      const width = Math.max(0, context.measureText(text).width + (nativeSpacing ? 0 : font.spacing * clusters) - correction * emojis);
-      calls++;
+      let rawWidth;
+      if (/[\v\f]/.test(text)) {
+        rawWidth = 0;
+        let nonControlClusters = clusters;
+        for (const part of text.split(/([\v\f])/)) {
+          if (!part) continue;
+          if (part === '\v' || part === '\f') {
+            rawWidth += probeControl(font, part);
+            nonControlClusters = Math.max(0, nonControlClusters - 1);
+          } else {
+            rawWidth += context.measureText(part).width;
+            calls++;
+          }
+        }
+        if (!nativeSpacing) rawWidth += font.spacing * nonControlClusters;
+      } else {
+        rawWidth = context.measureText(text).width + (nativeSpacing ? 0 : font.spacing * clusters);
+        calls++;
+      }
+      const width = Math.max(0, rawWidth - correction * emojis);
       if (key.length <= MAX_CACHE_UNITS) {
         while (cache.size >= MAX_CACHE || units + key.length > MAX_CACHE_UNITS) {
           const first = cache.keys().next().value; units -= first.length; cache.delete(first);
@@ -425,6 +470,7 @@ export function createTextFlow({ views, request, advance, present, admitTimers =
     s.el.style.position = s.position;
     s.el.style.contain = s.contain;
     s.el.style.height = s.height;
+    delete s.el.exactFlowOriginals;
     s.rendered = false;
     s.last = [];
   }
@@ -531,7 +577,10 @@ export function createTextFlow({ views, request, advance, present, admitTimers =
       if (auto && s.info.refusal) return { s, autoHeight: true, skipped: s.info.refusal };
       if (!auto && !definiteHeight(s.el)) return { s, skipped: 'a percentage height is not proven definite; ordinary text retained' };
       if (s.needsSource) {
-        s.original = [...s.el.childNodes]; s.runs = sourceRuns(s.el, mac); s.runEnds = s.runs.map(r => r.end);
+        const hidden = new Set();
+        const scan = n => { for (const child of n.childNodes ?? []) if (child.nodeType === 1) { if (getComputedStyle(child).display === 'none') hidden.add(child); else scan(child); } };
+        scan(s.el);
+        s.original = [...s.el.childNodes]; s.hidden = hidden; s.runs = sourceRuns(s.el, mac); s.runEnds = s.runs.map(r => r.end);
         s.text = s.runs.map(r => r.text).join(''); s.needsSource = false; s.recheck = true;
         s.position = s.el.style.position; s.contain = s.el.style.contain;
       }
@@ -577,7 +626,7 @@ export function createTextFlow({ views, request, advance, present, admitTimers =
         const r = s.runs[i], a = Math.max(start, r.start), b = Math.min(end, r.end);
         const from = lower(s.clusterStarts, a), to = lower(s.clusterStarts, b);
         const raw = s.text.slice(a, b);
-        const whitespace = preserves(snapshot.whiteSpace) ? raw : raw.replace(/[ \t\n\r\f\u0085\u2028\u2029]+/g, ' ');
+        const whitespace = preserves(snapshot.whiteSpace) ? raw : raw.replace(/[ \t\n\r]+/g, ' ');
         const text = whitespace.replace(/[\u00ad\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '');
         total += metrics.measure(r.font, text, to - from, s.emojiPrefix[to] - s.emojiPrefix[from], calibration.get(r.font.key)?.correction || 0);
       }
@@ -610,9 +659,9 @@ export function createTextFlow({ views, request, advance, present, admitTimers =
         let hung = b === end && snapshot.whiteSpace !== 'pre';
         for (const [at, piece] of pieces.reverse()) {
           let text = piece.replace(/[\u00ad\u200b]/g, '');
-          if (!keep) text = text.replace(/[ \t\r\n\f\u0085\u2028\u2029]+/g, ' ');
+          if (!keep) text = text.replace(/[ \t\r\n]+/g, ' ');
           // The spaces a line hangs can lie on both sides of an ignored control.
-          if (hung) { text = text.trimEnd(); hung = !text; }
+          if (hung) { text = text.replace(/[ \t\n\r]+$/, ''); hung = !text; }
           total += metrics.measure(r.font, text, lower(s.clusterStarts, at + piece.length) - lower(s.clusterStarts, at), 0);
         }
       }
@@ -698,6 +747,7 @@ export function createTextFlow({ views, request, advance, present, admitTimers =
       // a static paragraph's authored insets.
       s.el.style.contain = 'layout';
       s.height = s.el.style.height;
+      s.el.exactFlowOriginals = s.original;
       s.rendered = true;
     }
     for (const change of diff.updates) {
@@ -705,6 +755,7 @@ export function createTextFlow({ views, request, advance, present, admitTimers =
       let span = s.pool[i];
       if (!span) {
         span = document.createElement('span'); span.dataset.flowFragment = '';
+        span[Symbol.for('exact.hostHelper')] = true;
         span.style.cssText = 'position:absolute;left:0;top:0;white-space:pre;width:max-content;';
         s.pool[i] = span;
       }
@@ -849,6 +900,8 @@ export function createTextFlow({ views, request, advance, present, admitTimers =
       unpinFlowed(pending);
     },
     facts(id) { return states.get(id)?.facts ?? null; },
+    originals(id) { const s = states.get(id); return s?.rendered ? { nodes: s.original, hidden: s.hidden } : null; },
+    isHidden(el) { for (const s of states.values()) if (s.hidden?.has(el)) return true; return false; },
     reset() {
       unpinAll();
       clock.reset();

@@ -45,8 +45,8 @@ let verifier;
 
 function exactBake() {
   const target = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
-  if (verifier?.target === target) return verifier.binary;
   assertOwnTarget(target, root);
+  if (verifier?.target === target) return verifier.binary;
   const built = spawnSync('cargo', ['build', '--quiet', '--locked', '--offline', '-p', 'exact-bake', '--bin', 'exact-bake',
     '--target-dir', target, '--target', 'host-tuple', '--message-format=json-render-diagnostics'], {
     cwd: root, encoding: 'utf8', maxBuffer: 64 << 20, timeout: 600_000,
@@ -126,11 +126,16 @@ export function verifyHeads(bodies, app, stream, trust, { inputs, keys } = {}) {
 }
 
 /** Prove through `exact-bake verify-head --retired` that an unauthenticated head belongs to another key table (LLP 1156.006.000 D25). */
-export function verifyRetiredHead(tool, headBytes, receiptBytes, app, stream) {
+export function verifyRetiredHead(tool, headBytes, receiptBytes, app, stream, exactInputs = null) {
   const fail = (problem) => ({ retired: false, problem });
   if (typeof tool !== 'string' || !tool || !Buffer.isBuffer(headBytes)) return fail('no retired-head verifier or head bytes');
-  const request = Buffer.from(JSON.stringify({ app: app.id, channel: stream.channel, compatibilityId: stream.compatibilityId, keys: app.manifest.deploy?.signing?.keys ?? {} }));
-  const frames = [['request', request, MAX_REQUEST_BYTES], ['envelope', headBytes, ENVELOPE_BYTES], ['cohort receipt', receiptBytes instanceof Uint8Array ? receiptBytes : Buffer.alloc(0), MAX_REQUEST_BYTES]];
+  const payload = { app: app.id, channel: stream.channel, compatibilityId: stream.compatibilityId, keys: app.manifest.deploy?.signing?.keys ?? {}, ...(isObj(exactInputs) ? { inputs: exactInputs } : {}) };
+  const request = Buffer.from(stringifyExactJson(payload));
+  const chunked = isObj(receiptBytes) && receiptBytes.manifest instanceof Uint8Array && Array.isArray(receiptBytes.chunks);
+  if (chunked && receiptBytes.chunks.length > 64) return fail(`the cohort receipt has ${receiptBytes.chunks.length} chunks; the most is 64`);
+  const receiptFrame = chunked ? receiptBytes.manifest : receiptBytes instanceof Uint8Array ? receiptBytes : Buffer.alloc(0);
+  const chunkFrames = chunked ? receiptBytes.chunks.map((c) => ['cohort receipt chunk', c instanceof Uint8Array ? c : Buffer.alloc(0), MAX_REQUEST_BYTES]) : [];
+  const frames = [['request', request, MAX_REQUEST_BYTES], ['envelope', headBytes, ENVELOPE_BYTES], ['cohort receipt', receiptFrame, MAX_REQUEST_BYTES], ...chunkFrames];
   for (const [name, bytes, max] of frames) if (bytes.length > max) return fail(`the ${name} is ${bytes.length} bytes; the most is ${max}`);
   const r = spawnSync(tool, ['verify-head', '--retired'], { input: Buffer.concat(frames.flatMap(([, bytes]) => frame(bytes))), maxBuffer: 1 << 20, timeout: 60_000 });
   if (r.error || r.status !== 0) return fail((r.error?.message ?? (r.stderr?.toString('utf8').trim() || String(r.signal || r.status))).replace(/^exact-bake verify-head:\s*/, ''));

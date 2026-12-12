@@ -102,7 +102,7 @@ test('the JS loop carries a checkpoint literally across document probes and retr
 }, 180000);
 
 test('replacement generations never repeat through A, B, A and a carried reboot', async () => {
-  const dir = mkdtempSync(resolve(ROOT, 'target/replacement-js-'));
+  mkdirSync(resolve(ROOT, 'target'), { recursive: true }); const dir = mkdtempSync(resolve(ROOT, 'target/replacement-js-'));
   const source = join(dir, 'app.contract');
   const contract = (label, second = false) => `component App
   state kept = 1
@@ -853,7 +853,7 @@ test('the JS loop: an edit stops a young build, leaving dist as it was; a value 
 
 test.skipIf(process.platform === 'win32')("the design reader builds in the scripts' Cargo environment, observes dev flags and rechecks kept inputs by content", async () => {
   mkdirSync(join(ROOT, 'target'), { recursive: true });
-  const dir = mkdtempSync(join(ROOT, 'target/exact-reader-choice-')), app = join(dir, 'app'), target = join(dir, 'cargo');
+  mkdirSync(join(ROOT, 'target'), { recursive: true }); const dir = mkdtempSync(join(ROOT, 'target/exact-reader-choice-')), app = join(dir, 'app'), target = join(dir, 'cargo');
   const name = 'exact-web-js', debug = join(target, 'debug', name), input = join(dir, 'compiler source.rs');
   const fast = join(target, 'host-dev', name), bin = join(dir, 'bin'), started = join(dir, 'started'), release = join(dir, 'release');
   const invoked = join(dir, 'invoked');
@@ -988,14 +988,14 @@ test.skipIf(process.platform === 'win32')('an inspect request retries when the s
     [ "$1" = inspect-table ] || exit 1
     printf '{"plan":"%s","marker":"${marker}"}' "$(/bin/cat "$2")" > "$3"
   `, { mode: 0o755 });
-  const launched = [], inspections = new Set();
+  const launched = [], readers = new Set();
   try {
     writeReader(kept, 'kept');
     writeReader(debug, 'debug');
     const inspectTable = runInNewContext(current + reader + '\ninspectTable', {
       app: { target: dir }, root: dir, stopping: false, process, resolve, readFileSync, rmSync,
       performance: { now: () => 1 }, ownTool: join(dir, 'host-dev'), tool: { path: kept, ready: true },
-      buildTool() {}, inspections, launch, webCompiler: () => launch(debug),
+      buildTool() {}, readers, launch, webCompiler: () => launch(debug),
       webCompilerFrom: () => ({ path: existsSync(kept) ? kept : debug }),
       spawn(cmd, args, options) { launched.push(cmd); return spawn(cmd, args, options); },
     });
@@ -1013,7 +1013,7 @@ test.skipIf(process.platform === 'win32')('an inspect request retries when the s
     rmSync(debug);
     expect(await inspect('third')).toBeNull();
     expect(launched.slice(3)).toEqual([debug, debug]);
-    expect(inspections.size).toBe(0);
+    expect(readers.size).toBe(0);
     writeReader(debug, 'debug');
     expect(await inspect('third')).toBe('debug');
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -1274,7 +1274,7 @@ test("the JS loop: an edit to a copied file: library rebuilds with the library's
 
 
 test('real loops keep their pages while test, verify and agent build the same app privately', async () => {
-  const dir = mkdtempSync(resolve(ROOT, 'target/receipt-entrypoints-')), loops = [];
+  mkdirSync(resolve(ROOT, 'target'), { recursive: true }); const dir = mkdtempSync(resolve(ROOT, 'target/receipt-entrypoints-')), loops = [];
   try {
     const apps = ['one', 'two'].map(name => resolve(dir, name));
     for (const [n, app] of apps.entries()) {

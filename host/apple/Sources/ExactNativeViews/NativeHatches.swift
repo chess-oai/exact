@@ -476,10 +476,10 @@ package let hatchHostTableOff: UnsafeRawPointer = {
 
 
 extension NativeViews {
-    var hasTabHatches: Bool { tabCalls != nil }
+    var hasTabContainerHatch: Bool { hatchesConnected && tabContainerCall != nil }
     /// `tabs` for Exact's tab container (`built`), or its end.
     func tabsHatch(_ controller: AnyObject?, event: UInt32, index: Int = 0) {
-        guard hatchesConnected, let instance, let (tabs, _) = tabCalls else { return }
+        guard hatchesConnected, let instance, let tabs = tabsCall else { return }
         session?.log("hatch tabs: \(["built", "retired", "the router selected tab \(index) in the app's container", "the app's container retired"][Int(min(event, 3))])")
         timedHatch("tabs", event == 0 ? "built" : event == 2 ? "changed" : "ended") {
             tabs(instance, event, controller.map { Unmanaged.passUnretained($0).toOpaque() }, UInt32(index))
@@ -488,7 +488,7 @@ extension NativeViews {
 
     /// Refresh an app-owned container's click targets without rebuilding its stacks
     func tabNodesChanged(_ nodes: [UInt32]) {
-        guard hatchesConnected, let instance, let (_, container) = tabCalls,
+        guard hatchesConnected, let instance, let container = tabContainerCall,
               let json = try? JSONSerialization.data(withJSONObject: ["refresh": true, "nodes": nodes]) else { return }
         timedHatch("tabContainer", "changed") {
             _ = json.withUnsafeBytes { bytes in
@@ -522,7 +522,7 @@ extension NativeViews {
 
     /// `tabContainer`: a container the app owns for these stacks, or nil.
     func tabContainerHatch(names: [String], nodes: [UInt32], selected: Int, controllers: [AnyObject]) -> AnyObject? {
-        guard hatchesConnected, let instance, let (_, container) = tabCalls else { return nil }
+        guard hatchesConnected, let instance, let container = tabContainerCall else { return nil }
         let json = (try? JSONSerialization.data(withJSONObject: ["names": names, "nodes": nodes, "selected": selected])) ?? Data()
         var pointers: [UnsafeMutableRawPointer?] = controllers.map { Unmanaged.passUnretained($0).toOpaque() }
         let made = timedHatch("tabContainer", "built") {
@@ -605,10 +605,11 @@ extension NativeViews {
         connect(module, hatchHostTableOff)
     }
 
-    func connectHatches(_ navigation: HatchNavigationFn, _ route: HatchRouteFn, _ tabs: (HatchTabsFn, HatchTabContainerFn)?,
-                        _ element: HatchElementFn?, _ toolbar: HatchToolbarFn?) {
+    func connectHatches(_ navigation: HatchNavigationFn, _ route: HatchRouteFn, _ tabs: HatchTabsFn?,
+                        _ tabContainer: HatchTabContainerFn?, _ element: HatchElementFn?, _ toolbar: HatchToolbarFn?) {
         hatchCalls = (navigation, route)
-        tabCalls = tabs
+        tabsCall = tabs
+        tabContainerCall = tabContainer
         elementCall = element
         toolbarCall = toolbar
         hatchesConnected = true

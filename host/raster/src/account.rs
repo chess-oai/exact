@@ -1,7 +1,7 @@
 //! An allocation owns this account, never a session, mailbox or payload.
 use crate::{Refusal, Stats};
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Condvar, Mutex, Weak,
 };
 
@@ -66,6 +66,11 @@ pub(crate) struct BudgetAccount {
     pub usage: Mutex<Stats>,
     /// Decoded bytes this session may hold: pinned, cold, retiring, reserved.
     budget: AtomicU64,
+    /// Set when any queued decode in this session parks on budget; cleared once
+    /// a check under the gate lock observes none waiting.
+    pub(crate) budget_wait: AtomicBool,
+    /// Incremented whenever the session is cleared (reset, pause, shutdown).
+    pub(crate) clear_epoch: AtomicU64,
     wake: Weak<Wake>,
 }
 impl BudgetAccount {
@@ -73,6 +78,8 @@ impl BudgetAccount {
         Arc::new(Self {
             usage: Mutex::new(Stats::default()),
             budget: AtomicU64::new(budget),
+            budget_wait: AtomicBool::new(false),
+            clear_epoch: AtomicU64::new(0),
             wake: Arc::downgrade(wake),
         })
     }
@@ -121,6 +128,8 @@ impl BudgetAccount {
         Ok(AllocationReservation {
             charge: AllocationCharge(Arc::new(Allocation {
                 account: self.clone(),
+                bytes: AtomicU64::new(bytes),
+                pins: AtomicUsize::new(0),
                 state: Mutex::new(AllocationState {
                     bytes,
                     resident: false,
@@ -176,6 +185,9 @@ impl AllocationState {
 }
 struct Allocation {
     account: Arc<BudgetAccount>,
+    /// Lock-free mirrors of `state.bytes` and `state.pins`, updated under `state`.
+    bytes: AtomicU64,
+    pins: AtomicUsize,
     state: Mutex<AllocationState>,
 }
 impl Allocation {
@@ -185,6 +197,8 @@ impl Allocation {
         let before = *state;
         state.subtract(&mut usage);
         f(&mut state);
+        self.bytes.store(state.bytes, Ordering::Release);
+        self.pins.store(state.pins, Ordering::Release);
         state.add(&mut usage);
         let capacity = state.bytes < before.bytes
             || (before.pins > 0 && state.pins == 0 && state.cached)
@@ -219,10 +233,20 @@ impl std::fmt::Debug for AllocationCharge {
 }
 impl AllocationCharge {
     pub fn bytes(&self) -> u64 {
-        self.0.state.lock().unwrap().bytes
+        self.0.bytes.load(Ordering::Acquire)
+    }
+    /// Bytes this allocation currently holds in `Stats::retiring_bytes`
+    /// (resident, unpinned and no longer cached).
+    pub fn retiring_bytes(&self) -> u64 {
+        let s = self.0.state.lock().unwrap();
+        if s.resident && s.pins == 0 && !s.cached {
+            s.bytes
+        } else {
+            0
+        }
     }
     pub(crate) fn pins(&self) -> usize {
-        self.0.state.lock().unwrap().pins
+        self.0.pins.load(Ordering::Acquire)
     }
     pub(crate) fn cached(&self, cached: bool) {
         self.0.change(|s| s.cached = cached);

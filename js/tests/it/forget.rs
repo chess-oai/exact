@@ -220,6 +220,7 @@ fn a_refused_commit_puts_back_only_the_first_of_several_equal_calls() {
         args: &[],
         fetch: None,
         continuation: None,
+        call: None,
     };
     m.forgotten(&s, &[back]);
     assert!(m.keep_sent(&s, &[], true).is_empty());

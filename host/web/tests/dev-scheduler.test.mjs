@@ -12,13 +12,14 @@ import {spawn} from 'node:child_process';
 import {createServer} from 'node:http';
 import {watchStaticTrees} from '../serve.mjs';
 import {acceptModuleReply} from '../dev-phase.mjs';
-import {readDevBuilds, cacheBuildInputs, watchDirectoryInputs, watchModuleSources} from '../dev-watch.mjs';
+import {readDevBuilds, createDevBuildsReader, cacheBuildInputs, watchDirectoryInputs, watchModuleSources} from '../dev-watch.mjs';
 import {nativeResourceInventory} from '../../apple/assets.mjs';
 import {cdpBrowser, chromium} from '../../../scripts/agent-launch.mjs';
 import {need} from '../../../scripts/coverage.mjs';
 import { fileURLToPath } from 'node:url';
 import { bundleHostModule } from '../../web-js/glue.mjs';
 import { scriptParts, unreached } from './script-parts.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 const {unavailable}=chromium();
 // A test that edits an app's files and writes them back also puts their
 // times back, so a later test's build-freshness check is not tripped.
@@ -308,7 +309,9 @@ test('static watcher follows immediate creation, in-place edits, and directory r
 test('dev edits clear only their own errors while unrelated failures stay visible', async () => {
   let stream, overlay, envelope, plan, seq=0, swapErrors=[], reloaded=()=>{};
   const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
-  const context={TextEncoder,TextDecoder,URL,URLSearchParams,AbortController,setTimeout,clearTimeout,performance,
+  let discover;
+  const context={TextEncoder,TextDecoder,URL,URLSearchParams,AbortController,AbortSignal,clearTimeout,performance,
+    setTimeout:(fn,ms)=>ms===250?(discover=fn,0):setTimeout(fn,ms),
     console:{error(){}},location:{origin:'http://localhost',href:'http://localhost/',search:''},
     EventSource:class {constructor(){stream=this;}},
     // The app's root never says its first plan committed (`data-boot-ms`), so the client's render report waits (dev.js `watchBuild`).
@@ -326,19 +329,70 @@ test('dev edits clear only their own errors while unrelated failures stay visibl
   const send=message=>stream.onmessage({data:JSON.stringify(message)});
   const settled=async()=>{for(let i=0;i<10;i++)await new Promise(setImmediate);};
   const text=()=>overlay?.textContent??'';
-  const edited=async()=>{
+  const edit=()=>{
     plan=Uint8Array.of(++seq);
     const card={bytes:plan.length,sha256:hash(plan)};
     const dev={epoch:'a'.repeat(32),seq,generation:hash(JSON.stringify({assets:[],plan:card}))};
     envelope={exact:1,app:{id:'fixture'},dev,plan:{...card,url:'/app.plan'}};
+  };
+  const edited=async()=>{
+    edit();
     // The page fetches and hashes the generation before the host takes it, and crypto.subtle's digests
     // resolve on no fixed turn: wait for the host's reload, then the turns in which the page commits it.
     const reload=new Promise(resolve=>{reloaded=resolve;});
-    send({...dev,envelope:'/exact.json'});await reload;await settled();
+    send({...envelope.dev,envelope:'/exact.json'});await reload;await settled();
   };
   send({error:'Rust: unknown speed',source:'gpu'});
   await edited();
   assert.match(text(),/Rust: unknown speed/,'a valid plan does not fix Rust');
+  // A successful compile always reports its source. An unchanged design
+  // sends no batch, and restoring a plan's bytes needs no page reload.
+  let receive;
+  const child={stdout:{on(_,callback){receive=callback;}}};
+  const compiler = {
+    dev:child, me:child, push:send, buffered:'', console:{log(){}}, contractStamp:null, contractTreeStamp:null, contractError:null,
+    contractBytes:()=>'', contractInputsStamp:()=>'', early:null, designSource:null, compiledContract:null,
+    contractReady(){}, clients:new Set(), seq, pending:new Map(), assetsNeedRebuild:false, forma:null, designSnapshot:null,
+    announced:true, hello:()=>'', captureGeneration(){}, sayReady(){}, announcement:()=>envelope.dev,
+    ...unreached('scrubAsks','scrubShown','pushDesign','source','root','releaseMark'),
+  };
+  dev.runIn(dev.between("  let first = true;", "  dev.on('exit'"), compiler);
+  receive('error "broken design"\n');
+  assert.match(text(),/broken design/);
+  receive('source old-design same-contract\n');
+  assert.doesNotMatch(text(),/broken design/);
+  assert.match(text(),/Rust: unknown speed/);
+  receive('error "broken Contract"\n');
+  assert.match(text(),/broken Contract/);
+  receive('source old-design same-contract\n');
+  send({...envelope.dev,seq:++seq});
+  assert.doesNotMatch(text(),/broken Contract/);
+  assert.match(text(),/Rust: unknown speed/);
+  // The stream may have missed the repair. Its hello still names the last
+  // good plan when the compiler is failing.
+  const reconnect = () => dev.runIn(dev.between('    res.write(`data: ${hello(opened', '    for (const [stem, version] of gpuSides)'), {
+    ...compiler, opened:null, write:send,
+    res:{write:line=>stream.onmessage({data:line.slice(6)})}, hello:()=>JSON.stringify({hello:true,...envelope.dev}),
+  });
+  receive('error "missed repair"\n');
+  reconnect();
+  assert.match(text(), /missed repair/);
+  compiler.push = dev.run(dev.declarations("push")+"\nreturn push;", {clients:new Set(),failedPhase(){}}); // offline
+  receive('source old-design same-contract\nerror "new failure"\n');
+  reconnect();
+  assert.doesNotMatch(text(), /missed repair/);
+  assert.match(text(), /new failure/);
+  receive('source old-design same-contract\n');
+  reconnect();
+  assert.doesNotMatch(text(), /new failure/);
+  assert.match(text(), /Rust: unknown speed/);
+  compiler.push({error:'Rust build failed'});
+  compiler.push({error:'GPU build failed',source:'gpu'});
+  reconnect();
+  assert.match(text(),/Rust build failed/);
+  compiler.push(envelope.dev); // Rust restored the same generation while offline.
+  reconnect();
+  assert.doesNotMatch(text(),/Rust build failed/);
   send({error:'Contract: unknown argument'});
   assert.match(text(),/Rust: unknown speed/);
   assert.match(text(),/Contract: unknown argument/);
@@ -346,6 +400,30 @@ test('dev edits clear only their own errors while unrelated failures stay visibl
   assert.match(text(),/Contract: unknown argument/,'a valid GPU module does not fix Contract');
   assert.doesNotMatch(text(),/Rust: unknown speed/);
   await edited();assert.equal(text(),'');
+  const pending=edited();
+  send({error:'newer edit failed'});
+  await pending;
+  assert.match(text(),/newer edit failed/,'the preceding reload finished late');
+  send({...envelope.dev,hello:true});
+  assert.match(text(),/newer edit failed/,'a reconnect repeats the last good build');
+  send(envelope.dev); // The Rust producer announces the same sequence after a repair.
+  assert.equal(text(),'');
+  // Discovery can load a repair before the event stream reconnects.
+  const fetch=context.fetch;
+  for(const repaired of [false,true]){
+    edit();
+    context.fetch=async()=>new Response('',{status:503});
+    send({...envelope.dev,envelope:'/exact.json'});
+    await settled();
+    assert.match(text(),/503/);
+    send({error:'missed save'});
+    if(repaired) edit();
+    const reload=new Promise(resolve=>{reloaded=resolve;});
+    context.fetch=fetch;
+    await discover();await reload;await settled();
+    send({...envelope.dev,hello:true});
+    assert.equal(text().includes('missed save'),!repaired);
+  }
   send({error:'first error',source:'gpu'});send({error:'corrected error',source:'gpu'});
   assert.doesNotMatch(text(),/first error/);assert.match(text(),/corrected error/);
   overlay.onclick();assert.equal(text(),'');
@@ -475,11 +553,12 @@ test('generated game arguments use the resident plan compiler without a host reb
       const source=resolve(app.dir,'app.contract'), skipped=/(^|\\/)(target|dist)(\\/|$)/;
       const builtReceipts=[{binary:{inputs:paths.map(path=>({path})),directories:[{path:resolve(app.dir,'.shells')}],missing:[resolve(app.dir,'missing/config.json')]}}];
       const readinessContracts=new Set(), contractGraph=()=>({files:new Set(),sources:new Set()});
+      const contractGraphReader={current:()=>contractGraph(),refresh:cb=>cb(contractGraph())};
       const rustInputFiles=new Set(),gpuInputs=new Set(),appInputs=new Set(),failedInputs=new Set(),assetTrees=[];
       const typescript=false,portableRust=false,rebuildOn={rust:'save'},changed=new Set(),tuning={paths:new Set()};
       const console={log(){},error(error){throw new Error(error);}},gpuOnly=()=>false;
       const clearTimeout=()=>{},setTimeout=()=>0,rebuild=()=>{};let timer;
-      ${dev.between('const watched=new Map();','\nwatchCompilerInputs();')}
+      ${dev.between('const watched=new Map();','\nwatchCompilerInputs(contractGraphReader.readSync());')}
       watchCompilerInputs();return changed;
     `,{...idleRust(),app,paths:[declaration,rust,manifest,swift,contract],watchDirectoryInputs:(dir,callback)=>{callbacks.set(dir,(_event,name)=>callback(name));return {};},
       watchFile:(path,options,listener)=>{callbacks.set(path,()=>listener({mtimeNs:1n},{mtimeNs:0n}));},unwatchFile:()=>{}});
@@ -543,7 +622,7 @@ function scheduler(game = false) {
     let lastFailed=new Set(), failedInputs=new Set(), failing=false;
     const phases=[],early={phase:(...args)=>phases.push(args)},app={manifest:game?{game:{}}:{},dir:'fixture',workspace:'fixture'};
     const process={execPath:'bun',stdout:{write(){}}},root='.',buildEnv={},resolve=(...parts)=>parts.join('/'),existsSync=()=>false;
-    let hostBuildChild,checked; const push=()=>{},watchCompilerInputs=()=>{};
+    let hostBuildChild,checked; const push=()=>{},watchCompilerInputs=()=>{},refreshCompilerInputs=()=>{};
     const spawn=()=>{calls.push(['check']);checked={};return {stdout:{on(){}},stderr:{on(){}},on(event,fn){checked[event]=fn;}};};
     const gpuOnly = files => files.length && files.every(f=>f==='gpu.rs');
     const produceGpu = files => { building=true; calls.push(['gpu',files]); };
@@ -690,12 +769,13 @@ function compilerWatches(directory, quiet, { inputs = [], directories = [], gpuI
     app: { dir: directory, manifest: {} }, source: resolve(directory, 'app.contract'), skipped,
     builtReceipts: builds ?? [{ binary: { inputs: inputs.map(path => ({ path })), directories: directories.map(path => ({ path })), missing: [] } }],
     readinessContracts: new Set(), contractGraph: () => ({ files: new Set(), sources: new Set() }),
+    contractGraphReader: { current: () => context.contractGraph(), refresh: cb => cb(context.contractGraph()) },
     rustInputFiles: new Set(), gpuInputs: new Set(gpuInputs), appInputs: new Set(appInputs), failedInputs: new Set(), assetTrees: [],
     typescript: false, portableRust: false, producersOnly: false, timer: null, rebuildOn: { rust: 'save' }, changed: new Set(), tuning: { paths: new Set() },
     console: { log() {}, error(message) { throw Error(message); } }, builds: [],
     rebuild() { context.builds.push({ paths: [...context.changed].sort(), gpu: context.isGpuOnly([...context.changed]) }); context.changed.clear(); },
   };
-  dev.runIn(`${dev.between('const gpuOnly =', ';')};\nglobalThis.isGpuOnly = gpuOnly;\n${dev.between('const watched=new Map();', '\nwatchCompilerInputs();')}\nwatchCompilerInputs();\ncompilerInputChanged = path => globalThis.inputInvalidated?.(path);\nglobalThis.close = () => { for (const handle of watched.values()) handle.close(); };`, context);
+  dev.runIn(`${dev.between('const gpuOnly =', ';')};\nglobalThis.isGpuOnly = gpuOnly;\n${dev.between('const watched=new Map();', '\nwatchCompilerInputs(contractGraphReader.readSync());')}\nwatchCompilerInputs();\ncompilerInputChanged = path => globalThis.inputInvalidated?.(path);\nglobalThis.close = () => { for (const handle of watched.values()) handle.close(); };`, context);
   return context;
 }
 
@@ -758,7 +838,7 @@ test('compiler polls omit package tests while retaining explicitly declared test
   const quiet = quietWatches();
   let context;
   try {
-    mkdirSync(tests, { recursive: true }); writeFileSync(resolve(pkg, 'package.json'), '{}');
+    mkdirSync(tests, { recursive: true }); writeFileSync(resolve(pkg, 'package.json'), '{"name":"pkg"}');
     writeFileSync(input, 'before'); writeFileSync(other, 'before');
     context = compilerWatches(directory, quiet, { inputs: [input], directories: [pkg] });
     writeFileSync(other, 'after'); quiet.tick(); quiet.notify();
@@ -783,8 +863,10 @@ test('shallow Contract package entries are polled without filesystem notificatio
   let context;
   try {
     mkdirSync(first); mkdirSync(second);
-    context = { ...quiet.clock, watchModuleSources,
+    const child = {};
+    context = { ...quiet.clock, watchModuleSources, dev: child, child, stopping: false,
       contractGraph: () => ({ sources: [], dirs: [], shallow: [[directory, entry]] }),
+      contractGraphReader: { current: () => context.contractGraph(), refresh: cb => cb(context.contractGraph()) },
       contractSources: new Set(), watches: [], changes: 0,
       moduleChanged(error) { assert.equal(error, undefined, 'entry names are not producer errors'); context.changes++; }, console,
     };
@@ -816,7 +898,7 @@ test('Rust pointer replacement is admitted once without filesystem notifications
       rustOutputWatch: null, rustSourceWatch: null, rustInputFiles: new Set(), rustActive: false, rustDirty: false, timer: null,
       building: false, changed: new Set(), current: {}, currentRustId: '', currentRust: null, seq: 0,
       rustSaved: 0, pending: new Map(), typescript: false, rebuildOn: { rust: 'save' },
-      watchCompilerInputs() {}, captureGeneration() {}, announcement: () => context.currentRustId,
+      watchCompilerInputs() {}, refreshCompilerInputs() {}, captureGeneration() {}, announcement: () => context.currentRustId,
       sayReady() {}, push: id => published.push(id), console: { error: message => errors.push(message) },
     };
     const read = dev.between('function readRustGeneration()', '\nfunction produceRust()');
@@ -867,12 +949,13 @@ test('compiler directories discover and coalesce input changes without filesyste
       builtReceipts: [{ binary: { inputs: [{ path: resolve(swift, 'main.swift') }, { path: directory }],
         directories: [{ path: tree }, { path: optional }], missing: [] } }],
       readinessContracts: new Set(), contractGraph: () => ({ files: new Set(), sources: new Set() }),
+      contractGraphReader: { current: () => context.contractGraph(), refresh: cb => cb(context.contractGraph()) },
       rustInputFiles: new Set(), gpuInputs: new Set(), appInputs: new Set(), failedInputs: new Set(), assetTrees: [],
       typescript: false, portableRust: false, timer: null, rebuildOn: { rust: 'save' }, changed: new Set(), tuning: { paths: new Set() },
       console: { log() {}, error(message) { throw Error(message); } }, gpuOnly: () => false,
       rebuild() { builds.push([...context.changed].sort()); context.changed.clear(); },
     };
-    dev.runIn(`${dev.between('const watched=new Map();', '\nwatchCompilerInputs();')}\nwatchCompilerInputs();\nglobalThis.close = () => { for (const handle of watched.values()) handle.close(); };`, context);
+    dev.runIn(`${dev.between('const watched=new Map();', '\nwatchCompilerInputs(contractGraphReader.readSync());')}\nwatchCompilerInputs();\nglobalThis.close = () => { for (const handle of watched.values()) handle.close(); };`, context);
     let changedAt = 1_800_000_000;
     const edit = (paths, action) => {
       const count = builds.length; action();
@@ -924,11 +1007,12 @@ test('declared source files report in-place edits after inclusion and replacemen
       const source=resolve(app.dir,'app.contract'),skipped=/(^|\\/)(target|dist)(\\/|$)/;
       const builtReceipts=[{binary:{inputs:[{path:main}],directories:[],missing:[]}}];
       const readinessContracts=new Set(), contractGraph=()=>({files:new Set(),sources:new Set()});
+      const contractGraphReader={current:()=>contractGraph(),refresh:cb=>cb(contractGraph())};
       const rustInputFiles=new Set(),gpuInputs=new Set(),appInputs=new Set(),failedInputs=new Set(),assetTrees=[];
       const typescript=false,portableRust=false,rebuildOn={rust:'save'},changed=new Set(),tuning={paths:new Set()};
       const console={log(){},error(message){throw Error(message);}},gpuOnly=()=>true;
       const builds=[],rebuild=()=>{builds.push([...changed]);changed.clear();};let timer;
-      ${dev.between('const watched=new Map();','\nwatchCompilerInputs();')}
+      ${dev.between('const watched=new Map();','\nwatchCompilerInputs(contractGraphReader.readSync());')}
       watchCompilerInputs();
       return {changed,builds,table(path){tuning.paths.add(path);},asset(path){assetTrees.push([path,'assets']);},add(path){gpuInputs.add(path);watchCompilerInputs();},remove(path){gpuInputs.delete(path);watchCompilerInputs();},
         has:path=>watched.has(path),close(){for(const record of watched.values())record.close();}};
@@ -1279,5 +1363,77 @@ test("a resident dev loop admits the native receipts `exact mac` writes to the a
     assert.deepEqual(names(readDevBuilds(app, { EXACT_BAKE_OUTPUT: own })), ['macos:mac', 'web:resident-web']);
     // Without its own folder, the usual one alone.
     assert.deepEqual(names(readDevBuilds(app, {})), ['macos:mac', 'web:usual-web']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('createDevBuildsReader caches receipts by file metadata and cacheBuildInputs skips re-serializing unchanged cached receipts', () => {
+  const root = mkdtempSync(resolve(tmpdir(), 'exact-dev-builds-cache-'));
+  try {
+    const app = { dir: root, target: resolve(root, 'target'), id: 'dev.cache.example' };
+    const usual = bakeOutput(app, {});
+    const own = resolve(root, 'resident-bake');
+    const input = resolve(root, 'native.swift');
+    writeFileSync(input, 'v1');
+    const makeReceipt = (platform, target, sha, inputs = []) => ({
+      version: 1,
+      compat: { id: sha, target, inputs: { app: app.id, platform } },
+      binary: { sha256: sha, inputs, missing: [], directories: [] },
+    });
+    const writeReceipt = (dir, r) => {
+      mkdirSync(dir, { recursive: true });
+      const file = resolve(dir, `${r.compat.inputs.platform}-${r.compat.target}.build.json`);
+      writeFileSync(file, JSON.stringify(r));
+      return file;
+    };
+    const macFile = writeReceipt(usual, makeReceipt('macos', 'aarch64-apple-darwin', 'mac1', [{ path: input }]));
+    writeReceipt(own, makeReceipt('web', 'wasm32-unknown-unknown', 'web1'));
+
+    let reads = 0, serializations = 0, validations = 0;
+    const read = createDevBuildsReader({
+      readFile: (path, enc) => { reads++; return readFileSync(path, enc); },
+    });
+    const validation = cacheBuildInputs(
+      () => { validations++; return []; },
+      value => { serializations++; return JSON.stringify(value); },
+    );
+    const env = { EXACT_BAKE_OUTPUT: own };
+
+    // Cold read: reads both files once, serializes and validates the native receipt once.
+    const first = read(app, env);
+    assert.equal(reads, 2);
+    const firstNative = first.find(r => r.compat.inputs.platform === 'macos');
+    validation.pending(firstNative);
+    assert.equal(serializations, 1);
+    assert.equal(validations, 1);
+
+    // Warm reads across repeated generations and /exact.json requests: zero disk reads, zero re-serializations.
+    const second = read(app, env);
+    assert.equal(reads, 2);
+    assert.equal(second.find(r => r.compat.inputs.platform === 'macos'), firstNative);
+    validation.pending(second.find(r => r.compat.inputs.platform === 'macos'));
+    assert.equal(serializations, 1);
+    assert.equal(validations, 1);
+
+    // Same-size rewrite with restored mtime (ctime changes) invalidates the metadata cache and reloads cleanly.
+    const before = statSync(macFile);
+    writeReceipt(usual, makeReceipt('macos', 'aarch64-apple-darwin', 'mac2', [{ path: input }]));
+    utimesSync(macFile, before.atime, before.mtime);
+    const third = read(app, env);
+    assert.equal(reads, 3);
+    const thirdNative = third.find(r => r.compat.inputs.platform === 'macos');
+    assert.equal(thirdNative.binary.sha256, 'mac2');
+    validation.pending(thirdNative);
+    assert.equal(serializations, 2);
+    assert.equal(validations, 2);
+
+    // Adding a second native target reads only the new file; deleting it evicts it without re-reading others.
+    const iosFile = writeReceipt(usual, makeReceipt('ios', 'aarch64-apple-ios', 'ios1', [{ path: input }]));
+    const fourth = read(app, env);
+    assert.equal(reads, 4);
+    assert.deepEqual(fourth.map(r => r.compat.inputs.platform).sort(), ['ios', 'macos', 'web']);
+    rmSync(iosFile);
+    const fifth = read(app, env);
+    assert.equal(reads, 4);
+    assert.deepEqual(fifth.map(r => r.compat.inputs.platform).sort(), ['macos', 'web']);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

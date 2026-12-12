@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { hostFixtureFile } from '../web/tests/glue-fixture.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 

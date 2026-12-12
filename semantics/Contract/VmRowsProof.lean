@@ -339,4 +339,72 @@ example :
       at49.accounting.calls = 49 := by
   native_decide
 
+/-- A finite `fns` chain in callee-first order: row 0 returns `1`, row `k + 1`
+calls row `k` and adds `1`. -/
+def orderedFnRows : Nat → List Vm.FnRow
+  | 0 => []
+  | n + 1 => orderedFnRows n ++ [{ arity := 0, value := true, body :=
+      if n = 0 then [.num (F64.ofNat 1).bits, .ret]
+      else [.callFn (n - 1) 0, .num (F64.ofNat 1).bits, .add, .ret] }]
+
+/-- `CallFn` executes across both `Vm.run` and `VmRows.run`: arity 0..2 with a
+nonzero caller local base, nested calls up to `maxFnDepth` (33), refusal at
+depth 34 or self-call or out-of-range locals or leaked locals, and shared
+list-step and unsettled-derive accounting through `VmRows`. -/
+example :
+    let f0 : Vm.FnRow := { arity := 2, value := true, body :=
+      [.loadLocal 0, .loadLocal 1, .add, .ret] }
+    let f1 : Vm.FnRow := { arity := 1, value := true, body :=
+      [.loadLocal 0, .bindLocal, .num (F64.ofNat 10).bits, .bindLocal,
+       .callFn 0 1, .dropLocal, .dropLocal, .ret] }
+    let env : Vm.Env := { fns := [f0, f1] }
+    let caller : Code :=
+      [.num (F64.ofNat 100).bits, .bindLocal,
+       .num (F64.ofNat 7).bits, .bindLocal,
+       .callFn 1 1, .dropLocal,
+       .loadLocal 0, .add, .dropLocal, .ret]
+    let depth33Env : Vm.Env := { fns := orderedFnRows 33 }
+    let depth34Env : Vm.Env := { fns := orderedFnRows 34 }
+    let selfEnv : Vm.Env := { fns := [{ arity := 0, value := true, body := [.callFn 0 0, .ret] }] }
+    let leakEnv : Vm.Env := { fns := [{ arity := 0, value := true, body :=
+      [.num (F64.ofNat 1).bits, .bindLocal, .num (F64.ofNat 2).bits, .ret] }] }
+    -- Unsettled derive + Map inside CallFn through VmRows
+    let row0 : Row := { code := [.num (F64.ofNat 5).bits, .ret] }
+    let fRow : Vm.FnRow := { arity := 1, value := true, body :=
+      [.loadLocal 0, .map 3, .loadLocal 1, .loadDerive 0, .add, .ret] }
+    let mapEnv : Vm.Env := { fns := [fRow] }
+    let mapCaller : Code :=
+      [.num (F64.ofNat 1).bits, .num (F64.ofNat 2).bits, .list 2,
+       .bindLocal, .callFn 0 0, .dropLocal, .ret]
+    let mapRep := runReport [some row0] mapCaller mapEnv
+    (match Vm.run caller env with
+      | .ok (.num x, _) => x.bits == (F64.ofNat 117).bits
+      | _ => false) = true ∧
+    (match run [] caller env with
+      | .ok (.num x, _) => x.bits == (F64.ofNat 117).bits
+      | _ => false) = true ∧
+    (match Vm.run [.callFn 32 0, .ret] depth33Env with
+      | .ok (.num x, _) => x.bits == (F64.ofNat 33).bits
+      | _ => false) = true ∧
+    (match run [] [.callFn 32 0, .ret] depth33Env with
+      | .ok (.num x, _) => x.bits == (F64.ofNat 33).bits
+      | _ => false) = true ∧
+    (match Vm.run [.callFn 33 0, .ret] depth34Env with
+      | .error .malformed => true | _ => false) = true ∧
+    (match run [] [.callFn 33 0, .ret] depth34Env with
+      | .error .malformed => true | _ => false) = true ∧
+    (match Vm.run [.callFn 0 0, .ret] selfEnv with
+      | .error .malformed => true | _ => false) = true ∧
+    (match Vm.run [.callFn 0 0, .ret] env with
+      | .error .malformed => true | _ => false) = true ∧
+    (match Vm.run [.callFn 0 0, .ret] leakEnv with
+      | .error .malformed => true | _ => false) = true ∧
+    (match mapRep.outcome with
+      | .ok (.list [.num a, .num b], _) =>
+        a.bits == (F64.ofNat 6).bits && b.bits == (F64.ofNat 7).bits
+      | _ => false) = true ∧
+    mapRep.accounting.calls = 2 ∧
+    mapRep.accounting.listSteps = 2 := by
+  native_decide
+
 end Contract.VmRows

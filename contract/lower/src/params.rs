@@ -450,6 +450,89 @@ impl<'f> Folded<'f> {
     }
 }
 
+fn check_range_values(
+    t: &ParamToken,
+    values: &[exact_forma::Value],
+    low: f64,
+    high: f64,
+    span: Span,
+    errors: &mut Vec<LowerError>,
+) {
+    use exact_forma::{Length, Value};
+    let p = &t.param;
+    let refuse = |id: &'static str, message: String| LowerError { id, message, span };
+    for v in values {
+        // Over base names the design leaves unset, or one bare (stage
+        // 12 B2): each column's px, the first outside said.
+        let based = match (p.kind.as_str(), v) {
+            ("length", Value::Length(l @ (Length::Base(_) | Length::Named(_)))) => {
+                crate::scale::ranged(&l.css())
+            }
+            _ => None,
+        };
+        // One a column doesn't fold: said here too, since the design
+        // server checks params without lowering the theme (round 3,
+        // Astra), and as what it is, not as a unit.
+        if let ("length", Value::Length(l)) = (p.kind.as_str(), v) {
+            if let Some(column) = crate::scale::unfolded(&l.css()) {
+                errors.push(refuse(
+                    "forma-param-range",
+                    format!(
+                        "param `{}` is `{}`, which doesn't fold to a length on {column}: {}",
+                        t.full,
+                        v.css(),
+                        crate::scale::UNFOLDED
+                    ),
+                ));
+                break;
+            }
+        }
+        if let Some(columns) = based {
+            let out = columns
+                .into_iter()
+                // In the kernel's precision: `0.1 × 16` is 1.6 there.
+                .find(|(_, n)| *n < low as f32 || *n > high as f32);
+            if let Some((column, n)) = out {
+                errors.push(refuse(
+                    "forma-param-range",
+                    format!(
+                        "param `{}` is `{}`, {} on {column}, outside its range {}..{}",
+                        t.full,
+                        v.css(),
+                        crate::scale::px(n),
+                        low,
+                        high
+                    ),
+                ));
+                break;
+            }
+            continue;
+        }
+        let n = match (p.kind.as_str(), v) {
+            ("length", Value::Length(Length::Px(n))) => *n,
+            ("length", other) => {
+                errors.push(refuse("forma-range-unit", format!("param `{}` is `{}`: a ranged length is px, so its range is checked at build; a `rem`, `em` or text style is not (D15)", t.full, other.css())));
+                break;
+            }
+            (_, Value::Number(n)) | (_, Value::Duration(n)) => *n,
+            _ => continue,
+        };
+        if n < low || n > high {
+            errors.push(refuse(
+                "forma-param-range",
+                format!(
+                    "param `{}` is {} in a tuple, outside its range {}..{}",
+                    t.full,
+                    v.css(),
+                    low,
+                    high
+                ),
+            ));
+            break;
+        }
+    }
+}
+
 /// [`folded`] over a folding's tokens found by name.
 pub fn folded_in(
     params: &[ParamToken],
@@ -457,7 +540,6 @@ pub fn folded_in(
     overridden: &[(String, Span)],
     written: Option<Span>,
 ) -> Vec<LowerError> {
-    use exact_forma::{Length, Value};
     let mut errors = Vec::new();
     let mut set_by: std::collections::HashMap<&str, &Span> = std::collections::HashMap::new();
     for (token, span) in overridden.iter().rev() {
@@ -475,76 +557,7 @@ pub fn folded_in(
             let Some(token) = folding.tokens.get(t.token.as_str()).copied() else {
                 continue;
             };
-            for v in &token.values {
-                // Over base names the design leaves unset, or one bare (stage
-                // 12 B2): each column's px, the first outside said.
-                let based = match (p.kind.as_str(), v) {
-                    ("length", Value::Length(l @ (Length::Base(_) | Length::Named(_)))) => {
-                        crate::scale::ranged(&l.css())
-                    }
-                    _ => None,
-                };
-                // One a column doesn't fold: said here too, since the design
-                // server checks params without lowering the theme (round 3,
-                // Astra), and as what it is, not as a unit.
-                if let ("length", Value::Length(l)) = (p.kind.as_str(), v) {
-                    if let Some(column) = crate::scale::unfolded(&l.css()) {
-                        errors.push(refuse(
-                            "forma-param-range",
-                            format!(
-                                "param `{}` is `{}`, which doesn't fold to a length on {column}: {}",
-                                t.full,
-                                v.css(),
-                                crate::scale::UNFOLDED
-                            ),
-                        ));
-                        break;
-                    }
-                }
-                if let Some(columns) = based {
-                    let out = columns
-                        .into_iter()
-                        // In the kernel's precision: `0.1 × 16` is 1.6 there.
-                        .find(|(_, n)| *n < low as f32 || *n > high as f32);
-                    if let Some((column, n)) = out {
-                        errors.push(refuse(
-                            "forma-param-range",
-                            format!(
-                                "param `{}` is `{}`, {} on {column}, outside its range {}..{}",
-                                t.full,
-                                v.css(),
-                                crate::scale::px(n),
-                                low,
-                                high
-                            ),
-                        ));
-                        break;
-                    }
-                    continue;
-                }
-                let n = match (p.kind.as_str(), v) {
-                    ("length", Value::Length(Length::Px(n))) => *n,
-                    ("length", other) => {
-                        errors.push(refuse("forma-range-unit", format!("param `{}` is `{}`: a ranged length is px, so its range is checked at build; a `rem`, `em` or text style is not (D15)", t.full, other.css())));
-                        break;
-                    }
-                    (_, Value::Number(n)) | (_, Value::Duration(n)) => *n,
-                    _ => continue,
-                };
-                if n < low || n > high {
-                    errors.push(refuse(
-                        "forma-param-range",
-                        format!(
-                            "param `{}` is {} in a tuple, outside its range {}..{}",
-                            t.full,
-                            v.css(),
-                            low,
-                            high
-                        ),
-                    ));
-                    break;
-                }
-            }
+            check_range_values(t, &token.values, low, high, span, &mut errors);
         }
         if let Some(options) = p.attr("options") {
             for name in options.text().split('|').map(str::trim) {
@@ -591,15 +604,33 @@ pub fn written_ranges(
 ) -> Vec<(u32, u32, LowerError)> {
     let resolver = Resolver::new(params, identities);
     let folds = folds(params, identities, file);
-    // Each ranged line: its index, its param, and its values.
-    let ranged: Vec<(usize, &ParamToken, Vec<&exact_forma::At<String>>)> = design
+    // Each ranged param's first line: its index, its param, and its values.
+    // Later lines for one param are refused as `forma-param-twice` and skipped
+    // by `exact_forma::params::laid`, so probing them would re-check the first
+    // line's value against the duplicate line's span.
+    let mut seen = std::collections::HashSet::new();
+    type EntryValues<'a> = (
+        usize,
+        &'a ParamToken,
+        Vec<(Option<usize>, &'a exact_forma::At<String>)>,
+    );
+    let ranged: Vec<EntryValues<'_>> = design
         .params
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
             let t = resolver.resolve(&entry.name.value).ok()?;
+            if !seen.insert(t.token.as_str()) {
+                return None;
+            }
             let _ = range(&t.param)?;
-            let values = std::iter::once(&entry.value).chain(entry.whens.iter().map(|w| &w.value));
+            let values = std::iter::once((None, &entry.value)).chain(
+                entry
+                    .whens
+                    .iter()
+                    .enumerate()
+                    .map(|(w, wh)| (Some(w), &wh.value)),
+            );
             Some((index, t, values.collect()))
         })
         .collect();
@@ -622,18 +653,11 @@ pub fn written_ranges(
         .map(|n| format!("exact.probe{n}"))
         .find(|stem| !taken(stem))
         .expect("some stem is free");
-    // One value of a line folded in its param's place, the rest of the
-    // design as written: the range errors at it.
-    let probe = |at: &[(usize, &exact_forma::At<String>)]| {
-        let mut probe = design.clone();
-        for (index, v) in at {
-            probe.params[*index].value = (*v).clone();
-            probe.params[*index].whens.clear();
-        }
-        // Each dial read once beside them: a `when` line the probe clears
+    let fold_design = |mut d: exact_forma::Design| {
+        // Each dial read once beside them: a `when` line a probe clears
         // may be a dial's only reader, and a dial moving no token fails the
         // fold (`forma-dial-inert`), which leaves the value unchecked.
-        for (k, d) in design.dials.iter().enumerate() {
+        for (k, dial) in design.dials.iter().enumerate() {
             // A reader's name is under a stem no name of the design starts
             // with, so it never takes an authored token's place. Its kind is
             // written: an untyped token reading a colour dial named `inset`
@@ -643,17 +667,27 @@ pub fn written_ranges(
                 line: u32::MAX - k as u32,
                 col: 1,
             };
-            probe.tokens.push(exact_forma::Token {
+            d.tokens.push(exact_forma::Token {
                 name: at(format!("{stem}.dial{k}")),
-                kind: Some(d.kind.name().to_string()),
-                value: at(d.name.value.clone()),
+                kind: Some(dial.kind.name().to_string()),
+                value: at(dial.name.value.clone()),
                 whens: Vec::new(),
                 meta: Vec::new(),
             });
         }
-        probe = exact_forma::params::laid(&probe, &folds);
-        crate::theme::stand_in_profiles(&mut probe);
-        exact_forma::check_design(probe, vocab).ok()
+        d = exact_forma::params::laid(&d, &folds);
+        crate::theme::stand_in_profiles(&mut d);
+        exact_forma::check_design(d, vocab).ok()
+    };
+    // One value of a line folded in its param's place, the rest of the
+    // design as written: the range errors at it.
+    let probe = |at: &[(usize, &exact_forma::At<String>)]| {
+        let mut probe = design.clone();
+        for (index, v) in at {
+            probe.params[*index].value = (*v).clone();
+            probe.params[*index].whens.clear();
+        }
+        fold_design(probe)
     };
     let errors = |t: &ParamToken, v: &exact_forma::At<String>, folding: &Folded| {
         let span = Span {
@@ -668,8 +702,118 @@ pub fn written_ranges(
             .map(|e| (v.line, v.col, e))
             .collect::<Vec<_>>()
     };
-    let one = |index: usize, t: &ParamToken, v: &exact_forma::At<String>| {
-        probe(&[(index, v)]).map_or(Vec::new(), |f| errors(t, v, &Folded::new(&f)))
+    let errors_for_values =
+        |t: &ParamToken, v: &exact_forma::At<String>, values: &[exact_forma::Value]| {
+            let Some(Ok((low, high))) = range(&t.param) else {
+                return Vec::new();
+            };
+            let span = Span {
+                line: v.line,
+                col: v.col,
+                end_col: v.col,
+                source_id: 0,
+            };
+            let mut found = Vec::new();
+            check_range_values(t, values, low, high, span, &mut found);
+            found
+                .into_iter()
+                .map(|e| (v.line, v.col, e))
+                .collect::<Vec<_>>()
+        };
+    let mut axes: Vec<(&str, Vec<&str>)> = design
+        .axes
+        .iter()
+        .map(|a| {
+            (
+                a.name.value.as_str(),
+                a.values.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    if design.has_contrast() && !axes.iter().any(|(name, _)| *name == "contrast") {
+        axes.push(("contrast", vec!["no-preference", "more"]));
+    }
+    let digits_of = |mut tuple: usize| {
+        let mut out = vec![0; axes.len()];
+        for (i, (_, values)) in axes.iter().enumerate().rev() {
+            let r = values.len().max(1);
+            out[i] = tuple % r;
+            tuple /= r;
+        }
+        out
+    };
+    let holds = |conds: &[(String, String)], digits: &[usize]| {
+        conds.iter().all(|(axis, value)| {
+            axes.iter()
+                .position(|(name, _)| name == axis)
+                .is_some_and(|i| axes[i].1.get(digits[i]).copied() == Some(value.as_str()))
+        })
+    };
+    let selected_when = |whens: &[exact_forma::When], digits: &[usize]| -> Option<usize> {
+        let holding: Vec<usize> = (0..whens.len())
+            .filter(|&i| holds(&whens[i].conds, digits))
+            .collect();
+        let most = holding.iter().map(|&i| whens[i].conds.len()).max()?;
+        holding.into_iter().find(|&i| whens[i].conds.len() == most)
+    };
+    let as_written: std::cell::OnceCell<Option<exact_forma::Folding>> = std::cell::OnceCell::new();
+    // When clearing `when` lines forces a value into an unrelated tuple where
+    // it fails to fold (for example dividing by zero where another `when`
+    // supplies a different value), check the value on the tuples where it
+    // applies instead of silencing range errors.
+    let fallback = |index: usize,
+                    t: &ParamToken,
+                    which: Option<usize>,
+                    v: &exact_forma::At<String>|
+     -> Vec<(u32, u32, LowerError)> {
+        if let Some(folding) = as_written
+            .get_or_init(|| fold_design(design.clone()))
+            .as_ref()
+        {
+            if let Some(checked) = folding.tokens.iter().find(|c| c.name == t.token) {
+                let selected: Vec<exact_forma::Value> = checked
+                    .values
+                    .iter()
+                    .enumerate()
+                    .filter(|&(tuple, _)| {
+                        selected_when(&design.params[index].whens, &digits_of(tuple)) == which
+                    })
+                    .map(|(_, val)| val.clone())
+                    .collect();
+                if !selected.is_empty() {
+                    return errors_for_values(t, v, &selected);
+                }
+            }
+        }
+        let Some(w) = which else {
+            return Vec::new();
+        };
+        let mut scoped = design.clone();
+        scoped.params[index].value = exact_forma::At {
+            value: t.param.default.clone(),
+            ..v.clone()
+        };
+        scoped.params[index].whens = vec![design.params[index].whens[w].clone()];
+        let Some(folding) = fold_design(scoped) else {
+            return Vec::new();
+        };
+        let Some(checked) = folding.tokens.iter().find(|c| c.name == t.token) else {
+            return Vec::new();
+        };
+        let matching: Vec<exact_forma::Value> = checked
+            .values
+            .iter()
+            .enumerate()
+            .filter(|&(tuple, _)| holds(&design.params[index].whens[w].conds, &digits_of(tuple)))
+            .map(|(_, val)| val.clone())
+            .collect();
+        errors_for_values(t, v, &matching)
+    };
+    let one = |index: usize, t: &ParamToken, which: Option<usize>, v: &exact_forma::At<String>| {
+        match probe(&[(index, v)]) {
+            Some(f) => errors(t, v, &Folded::new(&f)),
+            None => fallback(index, t, which, v),
+        }
     };
     // A line whose value names a param, or a token that reads one, folds
     // with what that holds, so each of its values is folded alone; the
@@ -732,11 +876,11 @@ pub fn written_ranges(
     };
     let (alone, together): (Vec<_>, Vec<_>) = ranged
         .iter()
-        .partition(|(_, _, values)| values.iter().any(|v| reads_a_param(v)));
+        .partition(|(_, _, values)| values.iter().any(|(_, v)| reads_a_param(v)));
     let mut out = Vec::new();
     for (index, t, values) in &alone {
-        for v in values {
-            out.extend(one(*index, t, v));
+        for &(which, v) in values {
+            out.extend(one(*index, t, which, v));
         }
     }
     let most = together
@@ -745,24 +889,31 @@ pub fn written_ranges(
         .max()
         .unwrap_or(0);
     for k in 0..most {
-        let at: Vec<(usize, &ParamToken, &exact_forma::At<String>)> = together
+        let at: Vec<(usize, &ParamToken, Option<usize>, &exact_forma::At<String>)> = together
             .iter()
-            .filter_map(|(index, t, values)| Some((*index, *t, *values.get(k)?)))
+            .filter_map(|(index, t, values)| {
+                let &(which, v) = values.get(k)?;
+                Some((*index, *t, which, v))
+            })
             .collect();
         let placed: Vec<(usize, &exact_forma::At<String>)> =
-            at.iter().map(|(i, _, v)| (*i, *v)).collect();
+            at.iter().map(|(i, _, _, v)| (*i, *v)).collect();
         match probe(&placed) {
             Some(folding) => {
                 let folding = Folded::new(&folding);
                 at.iter()
-                    .for_each(|(_, t, v)| out.extend(errors(t, v, &folding)))
+                    .for_each(|(_, t, _, v)| out.extend(errors(t, v, &folding)))
             }
-            // One of several does not fold: each alone, as written (a
-            // value that does not fold is the fold's to say).
+            // One of several does not fold: each alone, falling back to the
+            // tuples where a value applies if its cleared-`when` probe fails.
             None if at.len() > 1 => at
                 .iter()
-                .for_each(|(index, t, v)| out.extend(one(*index, t, v))),
-            None => {}
+                .for_each(|(index, t, which, v)| out.extend(one(*index, t, *which, v))),
+            None => {
+                if let [(index, t, which, v)] = at.as_slice() {
+                    out.extend(fallback(*index, t, *which, v));
+                }
+            }
         }
     }
     // In the lines' order, each line's values in order, as before.

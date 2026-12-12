@@ -1,11 +1,12 @@
 import { test, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { brotliCompressSync, constants } from 'node:zlib';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { webCompiler } from './module.mjs';
 import { builtFile } from './content-names.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 test('a production hello page ships no input chunk and still mounts', async () => {
   if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
@@ -22,6 +23,7 @@ test('a production hello page ships no input chunk and still mounts', async () =
       'data-exact-page-held', 'Math.sqrt(439)', 'deferred tree update', 'thenReply', 'refuseHeld',
       'heldDeadline', 'timerBeforeHeld', 'mutationHeld', '.isHeld',
       'focus events in one drain', 'held focus queue', 'pendingCutoff', '.admitting',
+      'background action', 'refused: hidden page', 'a store write outside a commit',
     ]) {
       expect(entry).not.toContain(text);
     }
@@ -64,7 +66,7 @@ test('the production starter stays within its entry ceiling and its header butto
     } }).length;
     // scripts/metrics.mjs JS_TARGET_BYTES `starter.entry`: the production artifact, compressed as it ships. A copy of
     // that row, which a change to the row changes with it.
-    expect(bytes).toBeLessThanOrEqual(65725);
+    expect(bytes).toBeLessThanOrEqual(3142);
     expect(entry.toString()).not.toContain('focus window');
     expect(entry.toString()).not.toContain('clipboard');
     expect(entry.toString()).not.toContain('vibrate');

@@ -13,6 +13,7 @@ pub struct Counted {
     retired: Vec<(Submission, TextureDesc)>,
     created: usize,
     freed: usize,
+    mips_generated: usize,
 }
 
 fn bytes(d: TextureDesc) -> u64 {
@@ -33,6 +34,7 @@ impl Counted {
             retired: Vec::new(),
             created: 0,
             freed: 0,
+            mips_generated: 0,
         })
     }
     fn report(&mut self, phase: &str) -> u64 {
@@ -95,11 +97,14 @@ impl Device for Counted {
         self.freed += before - self.retired.len();
         Ok(done)
     }
+    fn generate_mips(&mut self, id: TextureId) -> Result<Submission> {
+        self.mips_generated += 1;
+        self.native.generate_mips(id)
+    }
     forward! {
         upload_buffer(buffer: &Buffer, offset: u64, data: &[u8]) -> Result<Submission>;
         upload_texture(id: TextureId, origin: [u32; 2], size: [u32; 2], data: &[u8]) -> Result<Submission>;
         upload_textures(uploads: &[exact_ink::device::TextureUpload]) -> Result<Submission>;
-        generate_mips(id: TextureId) -> Result<Submission>;
         copy_region(source: TextureId, origin: [u32; 2], target: TextureId, dst: [u32; 2], size: [u32; 2]) -> Result<Submission>;
         render(frame: &Frame, target: TextureId, clear: Option<[f64; 4]>) -> Result<Submission>;
         readback(id: TextureId) -> Result<Vec<u8>>;
@@ -327,4 +332,65 @@ fn idle_bitmaps_stay_bounded_drop_with_their_decodes_and_clear_on_trim() {
     ink.finish().unwrap();
     ink.trim(true);
     assert_eq!(report(&mut ink, "hidden trim"), 0);
+}
+
+#[test]
+fn non_minified_bitmaps_skip_mips_and_upgrade_when_minified() {
+    let Some(device) = Counted::open() else {
+        return;
+    };
+    let session = exact_raster::Gate::new().session();
+    let [w, h] = [256u32, 192];
+    let charge = u64::from(w) * u64::from(h) * 4;
+    let reservation = session.reserve_allocation(charge).unwrap();
+    let mut pix = Pixmap::new(w, h).unwrap();
+    pix.fill(tiny_skia::Color::from_rgba8(40, 120, 200, 255));
+    let picture = Arc::new(Bitmap::new(pix, (w, h), reservation.charge()));
+    reservation.commit(charge).unwrap();
+
+    let mut ink = Ink::from_device(Selected::Counted(Box::new(device)));
+    let mips = |ink: &Ink| match &ink.device {
+        Selected::Counted(d) => d.mips_generated,
+        _ => unreachable!(),
+    };
+    // Drawn at >= 0.5x on both axes: no mip chain generated.
+    ink.begin(256., 192., 1.);
+    ink.image(
+        &picture,
+        (0., 0., 200., 150.),
+        &[],
+        Transform::identity(),
+        None,
+        exact_kernel::ImageRendering::Auto,
+    );
+    let out = ink.finish().unwrap();
+    assert_eq!(mips(&ink), 0);
+    assert_eq!(out.pixel(50, 50).unwrap().green(), 120);
+
+    // Drawn at < 0.5x: upgrades to a mipmapped texture once.
+    ink.begin(256., 192., 1.);
+    ink.image(
+        &picture,
+        (0., 0., 64., 48.),
+        &[],
+        Transform::identity(),
+        None,
+        exact_kernel::ImageRendering::Auto,
+    );
+    let out = ink.finish().unwrap();
+    assert_eq!(mips(&ink), 1);
+    assert_eq!(out.pixel(16, 16).unwrap().green(), 120);
+
+    // Drawing full-size again reuses the existing mipmapped texture with no extra upload.
+    ink.begin(256., 192., 1.);
+    ink.image(
+        &picture,
+        (0., 0., 200., 150.),
+        &[],
+        Transform::identity(),
+        None,
+        exact_kernel::ImageRendering::Auto,
+    );
+    let _ = ink.finish().unwrap();
+    assert_eq!(mips(&ink), 1);
 }

@@ -589,7 +589,7 @@ fn a_batch_carries_the_terms_the_reach_and_the_placement_that_changed() {
     // them; with the band gone the scroller's terms go again, reaching nothing, and the box's reach
     // is taken back, while the route's placement, which no band moves, is not sent again
     let plan = contract::compile(
-        "component Page\n  view\n    column\n      box testId=\"route\" width=390 height=844\n        box testId=\"scroller\" height=400 overflow-y=\"scroll\"\n          box height=900\n        box testId=\"fill\" height=363 background-color=\"#336699\"\n",
+        "component Page\n  view\n    column\n      box testId=\"route\" width=390 height=\"100%\"\n        box testId=\"scroller\" height=400 overflow-y=\"scroll\"\n          box height=900\n        box testId=\"fill\" height=363 background-color=\"#336699\"\n",
     )
     .unwrap()
     .encode();

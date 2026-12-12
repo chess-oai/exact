@@ -9,7 +9,7 @@ import { appleRunBinary, appleArtifacts, assertAppleIdentity } from '../host/app
 import { noWindowsHost } from '../host/windows/build.mjs';
 import { phone, phoneBridge, phoneStartupFailure, phoneLaunch, crashReports, displayPictureReply } from '../host/apple/devices.mjs';
 import { resolveApp, executableName, linuxBinary, bakeOutput, bakeTarget, scopeAppTarget } from './app.mjs';
-import { linuxRebuild, macSandboxed, nativeBuild, ownVerb, planOverride, rebuildCommand, refuseBuild } from './agent-build.mjs';
+import { checkedApp, linuxRebuild, macSandboxed, nativeBuild, ownVerb, planOverride, rebuildCommand, refuseBuild } from './agent-build.mjs';
 import { refuseStale, refuseBackendOrigin, refuseBinaryBackend, proofProductChanges, unchecked, packagedBuildChanges, depInfoChanges, depInfoNewer, newerThan, shown, bakedSettingChanges, watchedNewer, linuxPlanBinary } from './agent-launch.mjs';
 import { androidBinary, androidDeploy, apkRecord } from './agent-android.mjs';
 import { iosTouchInput, openTouches, realTap } from '../host/apple/touches.mjs';
@@ -105,10 +105,13 @@ export async function phoneScreenshot({ ask, udid, appId, container, path, windo
 export async function openStdio({ host, plan, world, size, app, appServerUrl, env: extra = {}, session, documents = [], device = false, phone: pick, touch = 'agent', reader, bin: selectedBin, onProcess }) {
   const childEnv = { ...process.env, ...extra };
   reader ??= Boolean(childEnv.EXACT_ANDROID_BIN ? childEnv.EXACT_ANDROID_BIN.endsWith('.apk') : childEnv.EXACT_ANDROID_READER);
-  const a = scopeAppTarget(resolveApp(app), childEnv);
   const linux = host === 'linux', android = host === 'android'; // @ref LLP 1107 — Android: the Linux host on a phone, under adb
   const windows = host === 'windows', portable = linux || windows || android;
   const sample = host === 'host';
+  const a = scopeAppTarget(
+    (!portable && !device && !childEnv.EXACT_MAC_BIN ? checkedApp('macos', app, childEnv.EXACT_BUILD_CHECKED, childEnv, { sample, bin: selectedBin }) : null) ?? resolveApp(app),
+    childEnv,
+  );
   const artifacts = portable ? null : appleArtifacts(a, { destination: device ? 'ios' : 'macos', host: sample, env: childEnv });
   const deviceBundle = device && selectedBin ? resolve(selectedBin) : artifacts?.bundle;
   const bin = selectedBin ?? (windows ? (childEnv.EXACT_WINDOWS_BIN ?? resolve(childEnv.EXACT_WINDOWS_OUTPUT ?? resolve(a.dir, 'dist-windows'), `${executableName(a)}.exe`))
@@ -116,8 +119,8 @@ export async function openStdio({ host, plan, world, size, app, appServerUrl, en
   // The macOS build by its own record (agent-build.mjs, which an app's exact.mjs runs first to build it, or bakes its plan-only edit).
   // What a desktop app is started with, where a launch gives a marked setting (LLP 1153.002 D2): what its freshness reads.
   const macBuild = !portable && !device && !childEnv.EXACT_MAC_BIN ? nativeBuild('macos', a, { sample, checked: childEnv.EXACT_BUILD_CHECKED, launch: childEnv, env: childEnv, built: selectedBin }) : null;
-  if (macBuild && !macBuild.missing) refuseBackendOrigin(macBuild, a);
-  const macPlan = macBuild && !plan && !Object.hasOwn(extra, 'EXACT_PLAN') && !sample ? planOverride('macos', a, macBuild, undefined, childEnv) : null;
+  if (macBuild && !macBuild.missing && !macBuild.checked) refuseBackendOrigin(macBuild, a);
+  const macPlan = macBuild && !plan && !Object.hasOwn(extra, 'EXACT_PLAN') && !sample ? planOverride('macos', a, macBuild, undefined, childEnv, childEnv) : null;
   if (macPlan) plan = macPlan.plan; else if (macBuild) refuseBuild('macos', macBuild, a, { sample });
   const windowsRebuild = () => ownVerb(a, 'windows') ?? `bun host/windows/build.mjs ${a.crate('windows')}`;
   if (windows && !childEnv.EXACT_WINDOWS_BIN && !ownVerb(a, 'windows') && noWindowsHost(a)) throw new Error(noWindowsHost(a));
@@ -264,7 +267,7 @@ export async function openStdio({ host, plan, world, size, app, appServerUrl, en
       });
     };
     return {
-      host, touches, touch, reader: android && bin.endsWith('.apk'), boot: ready.boot, hostLines, gpuMs: () => null, sessions: ready.sessions ?? null, state, plan,
+      host, touches, touch, reader: android && bin.endsWith('.apk'), ...(droid?.serial ? { serial: droid.serial } : {}), boot: ready.boot, hostLines, gpuMs: () => null, sessions: ready.sessions ?? null, state, plan,
       // What input a drive holds down that another session's requests would release in the wrong one.
       holding: () => heldWheel.open ? 'a wheel is held: `tap <target> wheel 0 0 release` lifts it first' : heldButton.held ? 'the mouse button is held: tap up first' : null,
       background: device ? ms => backgroundIOS(lines, ms, a.id, bundle => activateIOS(['devicectl', 'device', 'process', 'launch', '--device', ph.udid], bundle)) : undefined,
@@ -282,7 +285,7 @@ export async function openStdio({ host, plan, world, size, app, appServerUrl, en
         // A contact that went down with `mouse` (a drag's) holds the left button through its phases (review A1).
         // A button's point and the modifiers held, as the request says them.
         const at = opts.at !== undefined ? { at: opts.at } : {}, held = opts.modifiers ? { modifiers: opts.modifiers } : {};
-        const r = phase ? await heldButton.ask(kind, opts, (button) => ask({ op: 'tap', phase: kind, ...(id != null ? { id } : {}), x: opts.x, y: opts.y, dx: opts.dx, dy: opts.dy, ms: opts.ms, ...(opts.virtual ? { virtual: true } : {}), ...held, ...button })) : ['contextmenu', 'dblclick', 'mouse', 'auxclick'].includes(kind) ? await ask({ op: 'tap', id, [kind]: true, ...(kind === 'dblclick' && opts.touch ? { touch: true } : {}), ...at, ...held }) : kind === 'clicks' ? await ask({ op: 'tap', id, clicks: opts.clicks, ...at, ...held }) : kind === 'pinch' ? await ask({ op: 'tap', id, pinch: opts.pinch, at: opts.at }) : kind === 'wheel' && (opts.fling || opts.hold || opts.release) ? await platformWheel(ask, id, opts, heldWheel) : kind === 'wheel' ? await ask({ op: 'tap', id, wheel: opts.wheel, ...(opts.gesture ? { gesture: true } : {}), ...(opts.paced ? { paced: true, ...(opts.plan ? { plan: opts.plan } : {}) } : {}), ...at, ...held }) : ['drop', 'dragenter', 'dragleave'].includes(kind) ? await ask({ op: 'tap', id, [kind]: opts[kind], text: opts.text, url: opts.url, ...(opts.items ? { items: opts.items } : {}), ...(kind === 'dragleave' ? {} : at) }) : kind === 'hover' ? await ask({ op: 'tap', id, hover: true }) : kind === 'press' ? await ask({ op: 'tap', id, ...guest, ...at, ...(opts.modifiers ? { modifiers: opts.modifiers } : {}) }) : kind === 'mediasession' ? await ask({ op: 'tap', id, mediaSession: opts.mediaSession, ...(opts.seconds != null ? { seconds: opts.seconds } : {}) }) : await ask({ op: 'type', id, text: opts.text, ...(opts.clipboard ? { clipboard: opts.clipboard } : {}), ...(opts.files ? { files: opts.files } : {}), ...(opts.image ? { image: opts.image } : {}), ...guest });
+        const r = phase ? await heldButton.ask(kind, opts, (button) => ask({ op: 'tap', phase: kind, ...(id != null ? { id } : {}), x: opts.x, y: opts.y, dx: opts.dx, dy: opts.dy, ms: opts.ms, ...(opts.virtual ? { virtual: true } : {}), ...held, ...button })) : ['contextmenu', 'dblclick', 'mouse', 'auxclick'].includes(kind) ? await ask({ op: 'tap', id, [kind]: true, ...(kind === 'dblclick' && opts.touch ? { touch: true } : {}), ...at, ...held }) : kind === 'clicks' ? await ask({ op: 'tap', id, clicks: opts.clicks, ...at, ...held }) : kind === 'pinch' ? await ask({ op: 'tap', id, pinch: opts.pinch, at: opts.at }) : kind === 'wheel' && (opts.fling || opts.hold || opts.release) ? await platformWheel(ask, id, opts, heldWheel) : kind === 'wheel' ? await ask({ op: 'tap', id, wheel: opts.wheel, ...(opts.gesture ? { gesture: true } : {}), ...(opts.paced ? { paced: true, ...(opts.plan ? { plan: opts.plan } : {}) } : {}), ...at, ...held }) : ['drop', 'dragenter', 'dragleave'].includes(kind) ? await ask({ op: 'tap', id, [kind]: opts[kind], text: opts.text, url: opts.url, ...(opts.items ? { items: opts.items } : {}), ...(kind === 'dragleave' ? {} : at) }) : kind === 'hover' ? await ask({ op: 'tap', id, hover: true, ...at }) : kind === 'press' ? await ask({ op: 'tap', id, ...guest, ...at, ...(opts.modifiers ? { modifiers: opts.modifiers } : {}) }) : kind === 'mediasession' ? await ask({ op: 'tap', id, mediaSession: opts.mediaSession, ...(opts.seconds != null ? { seconds: opts.seconds } : {}) }) : await ask({ op: 'type', id, text: opts.text, ...(opts.clipboard ? { clipboard: opts.clipboard } : {}), ...(opts.files ? { files: opts.files } : {}), ...(opts.image ? { image: opts.image } : {}), ...guest });
         if (kind === 'press' && r.nativeView && touches) return realTap({ ask, touches, id, rel: opts.at, abandon: why => lines.fail(why) });
         // A host's drop refusal stays marked, so that a test step that expects one can tell it from a failure (LLP 1094.002 D6)
         if (r.error) throw Object.assign(new Error(r.error), r.refused === true ? { refused: true } : {});

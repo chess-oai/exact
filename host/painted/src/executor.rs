@@ -89,7 +89,7 @@ fn platform_ua_label() -> &'static str {
 /// Coarse, privacy-preserving default `User-Agent` (`<Name>/<version> (<OS>)`)
 /// derived from the binary's `compat.json` (no device model or OS build ID).
 pub(crate) fn default_user_agent_from_compat(compat: &str) -> String {
-    let receipt: serde_json::Value = serde_json::from_str(compat).unwrap_or_default();
+    let receipt = crate::compat_json(compat).unwrap_or_default();
     let display_name = receipt["embedded"]["displayName"]
         .as_str()
         .map(sanitize_ua_token)
@@ -115,7 +115,7 @@ pub(crate) fn default_user_agent_from_compat(compat: &str) -> String {
 /// Record the app's default `User-Agent` from `compat.json` before portable
 /// transports open requests or WebSockets.
 pub(crate) fn configure_user_agent_from_compat(compat: &str) {
-    let receipt: serde_json::Value = serde_json::from_str(compat).unwrap_or_default();
+    let receipt = crate::compat_json(compat).unwrap_or_default();
     let has_identity = receipt["embedded"]["displayName"]
         .as_str()
         .is_some_and(|s| !s.is_empty())
@@ -289,8 +289,7 @@ impl Executor {
     pub fn run(&self, request: RequestOut, work: Option<Work>) -> Result<(), String> {
         self.core.run_owned(request, work)
     }
-    /// Acknowledge a coalesced wake, including turns used by refusal settlement.
-    pub fn begin_pump(&self) {
+    fn ack_wake(&self) {
         if self.wake_pending.load(Ordering::Acquire) {
             self.wake_pending.swap(false, Ordering::AcqRel);
             let mut bytes = [0; 256];
@@ -300,7 +299,17 @@ impl Executor {
                 }
             }
         }
+    }
+    /// Acknowledge a coalesced wake, including turns used by refusal settlement.
+    pub fn begin_pump(&self) {
+        self.ack_wake();
         self.core.begin_pump();
+    }
+    /// Acknowledge a coalesced wake for one pump turn and defer any trailing
+    /// wake for remaining completions until the returned guard drops.
+    pub fn pump_scope(&self) -> pump::PumpScope {
+        self.ack_wake();
+        self.core.pump_scope()
     }
     #[cfg(test)]
     pub(crate) fn take_wake(&self) -> bool {
@@ -387,7 +396,7 @@ mod launch_preloads {
             return;
         }
         configure_user_agent_from_compat(compat);
-        let receipt: serde_json::Value = serde_json::from_str(compat).unwrap_or_default();
+        let receipt = crate::compat_json(compat).unwrap_or_default();
         let grants = receipt["inputs"]["grantCeiling"]
             .as_str()
             .unwrap_or("")

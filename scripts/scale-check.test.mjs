@@ -283,3 +283,28 @@ test('a terminal step keeps its text whole', async () => {
   expect(terminalVerb('wheel list 3')).toEqual(['wheel', 'list', '3']);
   expect(() => terminalVerb('type field')).toThrow('short of its words');
 });
+
+test('scale-check refuses null box coordinates instead of coercing to zero (#3195)', () => {
+  const layout = {
+    viewport: { w: 320, h: 200 },
+    nodes: [
+      { id: 1, testId: 'bad', x: null, y: 0, w: 40, h: 20 },
+      { id: 2, testId: 'parent', x: 0, y: 0, w: 80, h: 40 },
+      { id: 3, testId: 'badChild', x: null, y: 8, w: 20, h: 20 },
+      { id: 4, testId: 'a', x: 0, y: 0, w: 20, h: 20 },
+      { id: 5, testId: 'b', x: null, y: 0, w: 20, h: 20 },
+    ],
+  };
+  const rows = check('linux', layout, null, {
+    boxes: [
+      { testId: 'bad', height: 20 },
+      { testId: 'parent', child: 'badChild', padding: 0 },
+      { testId: 'parent', between: ['a', 'b'], gap: 0 },
+    ],
+  });
+  expect(rows.map(r => r.ok)).toEqual([false, false, false]);
+  expect(rows[0].why).toContain('#1: the host has no finite rectangle');
+  expect(rows[1].why).toContain('#3: the host has no finite rectangle');
+  expect(rows[2].why).toContain('#5: the host has no finite rectangle');
+  expect(edges(drawn(40, 40, { x: 0, y: 0, w: 1, h: 1 }, 0, red), { x: null, y: 0, w: 20, h: 20 }, red, [255, 255, 255])).toBeNull();
+});

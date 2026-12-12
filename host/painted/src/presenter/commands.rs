@@ -11,6 +11,8 @@ use exact_plan::EventKind;
 use exact_runner::{DataSource, Event};
 
 pub(super) type WindowFullscreen = Box<dyn Fn(bool) -> Result<(), String>>;
+pub(super) type WindowBoundsSetter = Box<dyn Fn([f64; 4], bool) -> Result<(), String>>;
+pub(super) type WindowAspectRatioSetter = Box<dyn Fn(f64) -> Result<(), String>>;
 
 /// An iframe's command: its name, arguments, frame and whether its commit carries an identified
 /// input's lineage.
@@ -23,6 +25,8 @@ type FrameCommand = (
 
 impl<D: DataSource> Presenter<D> {
     pub(super) const COMMAND_DRAIN_PASSES: usize = 16;
+    /// Maximum active settlement passes allowed in one turn before deferring to the next wake.
+    pub const TURN_SETTLE_PASSES: usize = Self::COMMAND_DRAIN_PASSES;
 
     /// Close the carrier's window for a bare `close()`, without asking `beforeunload` again.
     pub fn set_window_closer(&mut self, close: impl Fn() + 'static) {
@@ -52,6 +56,27 @@ impl<D: DataSource> Presenter<D> {
         self.set_window_fullscreen(|_| Err("not built on this host yet".into()));
     }
 
+    /// Place and resize the session's window (`setBounds`, LLP 1178 D1).
+    pub fn set_window_bounds(
+        &mut self,
+        change: impl Fn([f64; 4], bool) -> Result<(), String> + 'static,
+    ) {
+        self.window_bounds = Some(Box::new(change));
+    }
+
+    /// Lock or unlock the session window's content aspect ratio (`setAspectRatio`, LLP 1178 D1).
+    pub fn set_window_aspect_ratio(
+        &mut self,
+        change: impl Fn(f64) -> Result<(), String> + 'static,
+    ) {
+        self.window_aspect_ratio = Some(Box::new(change));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn headless_aspect_ratio(&self) -> Option<f64> {
+        self.headless_aspect_ratio
+    }
+
     /// Run the last commits' commands (LLP 1005 §3): delivery belongs to the
     /// store (LLP 1030 D7); `setScheme` chooses this painter's `light-dark()`
     /// appearance (LLP 1034 D2); anything else is named.
@@ -59,11 +84,15 @@ impl<D: DataSource> Presenter<D> {
         self.run_turn_commands(data);
     }
 
-    /// A command can unblock a timer whose handler issues more commands. A
-    /// hidden launch holds its document as long as passes keep making progress.
-    pub fn settle_hidden_turn(
+    /// Drain work runnable in this turn — immediate executor work (once data is
+    /// active), due timers, eligible wait/idle timers, commands and hatches —
+    /// advancing the cutoff through any later clock sample taken by a callback.
+    /// Decrements `budget` on each active pass and returns `true` once a full
+    /// pass makes no progress, or `false` when `budget` is exhausted.
+    pub fn settle_turn(
         &mut self,
         now: f64,
+        budget: &mut usize,
         data: impl Fn() -> D,
         mut record: impl FnMut(Option<String>),
     ) -> bool {
@@ -71,18 +100,61 @@ impl<D: DataSource> Presenter<D> {
             let runner = p.host.runner();
             (runner.generation(), runner.work_revision())
         };
-        for _ in 0..Self::COMMAND_DRAIN_PASSES {
+        let sampled_now = |p: &Self| now.max(p.host.now()).max(p.host.runner().now_ms());
+        let outer_budget = self.focus_state.drain_budget.take();
+        let mut settled = false;
+        while *budget > 0 {
             let before = revision(self);
-            let (error, timer_yielded) = self.advance_yielding(now);
+            let cutoff = sampled_now(self);
+            let budget_before = *budget;
+            self.focus_state.drain_budget = Some(*budget);
+            let mut did_work = false;
+            if !self.data_activating() {
+                record(self.pump_without_activation(cutoff));
+            }
+            *budget = self.focus_state.drain_budget.unwrap_or(*budget);
+            if *budget == 0 {
+                break;
+            }
+            let advance_at = sampled_now(self);
+            let (error, timer_yielded) = self.advance_yielding(advance_at);
             record(error);
-            let (error, idle_yielded) = self.admit_idle_timer_yielding(now);
-            record(error);
+            did_work |= timer_yielded;
+            *budget = self.focus_state.drain_budget.unwrap_or(*budget);
+            if *budget == 0 {
+                break;
+            }
+            let idle_at = sampled_now(self);
+            // If advancing timers sampled a later time, run any newly-due
+            // ordinary work on the next pass before admitting idle timers.
+            if idle_at == advance_at {
+                let (error, idle_yielded) = self.admit_idle_timer_yielding(idle_at);
+                record(error);
+                did_work |= idle_yielded;
+                *budget = self.focus_state.drain_budget.unwrap_or(*budget);
+                if *budget == 0 {
+                    break;
+                }
+            }
             let ran_commands = self.run_turn_commands(&data);
-            if !timer_yielded && !idle_yielded && !ran_commands && revision(self) == before {
-                return true;
+            did_work |= ran_commands;
+            *budget = self.focus_state.drain_budget.unwrap_or(*budget);
+            self.hatch_turn();
+            let after_cutoff = sampled_now(self);
+            if !did_work
+                && *budget == budget_before
+                && after_cutoff == cutoff
+                && revision(self) == before
+            {
+                settled = true;
+                break;
+            }
+            if *budget == budget_before {
+                *budget = budget.saturating_sub(1);
             }
         }
-        false
+        self.focus_state.drain_budget = outer_budget;
+        settled
     }
 
     fn run_turn_commands(&mut self, mut data: impl FnMut() -> D) -> bool {
@@ -332,9 +404,10 @@ impl<D: DataSource> Presenter<D> {
                 let field = c.args.first().and_then(exact_plan::Value::as_str).unwrap_or("");
                 self.host.log(format!("format \"{field}\" refused: this host edits Markdown as plain source"));
             }
-            // With no shell there is no clipboard or browser; and no
-            // dev menu or window to close on any Linux host, and
-            // no media player (LLP 1042 §8) or floating window (§9): known, and named so.
+            // Without a shell, or a clipboard or URL opener of the host's
+            // own, there is no clipboard or browser; and no dev menu or
+            // window to close on any Linux host, and no media player
+            // (LLP 1042 §8) or floating window (§9): known, and named so.
             name @ ("copyText" | "openURL" | "reload" | "close" | "fastSeek"
             | "load" | "exitPictureInPicture") => {
                 eprintln!("exact: {name} unsupported on the headless/DRM host");
@@ -367,7 +440,11 @@ impl<D: DataSource> Presenter<D> {
             }
             // A window that fades is the Mac's (LLP 1069.010).
             "panel" => self.host.log("panel unsupported: route panels are available on macOS only"),
-            name @ ("setBounds" | "setAspectRatio" | "setWindowAlwaysOnTop" | "setWindowIgnoreMouseEvents") => self.host.log(format!("{name} refused: supported on macOS only")),
+            "setBounds" => self.set_bounds_command(&c.args),
+            "setAspectRatio" => self.set_aspect_ratio_command(&c.args),
+            name @ ("setWindowAlwaysOnTop" | "setWindowIgnoreMouseEvents") => {
+                self.host.log(format!("{name} refused: supported on macOS only"))
+            }
             "setWindowOpacity" => self
                 .host
                 .log("setWindowOpacity refused: the window's opacity is on the Mac host only"),
@@ -389,6 +466,89 @@ impl<D: DataSource> Presenter<D> {
             other => eprintln!("exact: unknown command {other}"),
         }
     }
+
+    fn set_bounds_command(&mut self, args: &[exact_plan::Value]) {
+        let Some((rect, animate)) = parse_bounds_args(args) else {
+            self.host.log(
+                "setBounds refused: expected a finite DOMRect with positive dimensions and an optional boolean",
+            );
+            return;
+        };
+        if !(rect[0] + rect[2]).is_finite() || !(rect[1] + rect[3]).is_finite() {
+            self.host
+                .log("setBounds refused: frame exceeds screen coordinates");
+            return;
+        }
+        if let Some(change) = &self.window_bounds {
+            if let Err(reason) = change(rect, animate) {
+                self.host.log(format!("setBounds refused: {reason}"));
+            }
+        } else if crate::desktop::is_headless_displays() {
+            let (w, h) = (rect[2] as f32, rect[3] as f32);
+            if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+                self.host
+                    .log("setBounds refused: frame exceeds screen coordinates");
+                return;
+            }
+            crate::desktop::set_headless_origin([rect[0], rect[1]]);
+            if let Some(error) = self.resize(w, h) {
+                self.host.log(format!("setBounds refused: {error}"));
+            }
+        } else {
+            self.host
+                .log("setBounds refused: supported on desktop windows only");
+        }
+    }
+
+    fn set_aspect_ratio_command(&mut self, args: &[exact_plan::Value]) {
+        let ratio = match args {
+            [exact_plan::Value::Number(ratio)] if ratio.is_finite() && *ratio >= 0.0 => *ratio,
+            _ => {
+                self.host
+                    .log("setAspectRatio refused: expected a positive ratio or zero to unlock");
+                return;
+            }
+        };
+        if let Some(change) = &self.window_aspect_ratio {
+            if let Err(reason) = change(ratio) {
+                self.host.log(format!("setAspectRatio refused: {reason}"));
+            }
+        } else if crate::desktop::is_headless_displays() {
+            self.headless_aspect_ratio = (ratio > 0.0).then_some(ratio);
+        } else {
+            self.host
+                .log("setAspectRatio refused: supported on desktop windows only");
+        }
+    }
+}
+
+fn parse_bounds_args(args: &[exact_plan::Value]) -> Option<([f64; 4], bool)> {
+    use exact_plan::Value;
+    let animate = match args.len() {
+        1 => false,
+        2 => match args[1] {
+            Value::Bool(flag) => flag,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let Value::Record(fields) = &args[0] else {
+        return None;
+    };
+    if fields.len() != 4 {
+        return None;
+    }
+    let mut rect = [0.0; 4];
+    for (slot, value) in rect.iter_mut().zip(fields.iter()) {
+        let Value::Number(n) = value else {
+            return None;
+        };
+        if !n.is_finite() {
+            return None;
+        }
+        *slot = *n;
+    }
+    (rect[2] > 0.0 && rect[3] > 0.0).then_some((rect, animate))
 }
 
 impl<D: DataSource> Presenter<D> {
@@ -450,6 +610,37 @@ impl<D: DataSource> Presenter<D> {
         let sent = self.host.dispatch_now(view, event);
         if let Some(error) = sent.or(self.after_commit()) {
             self.host.log(error);
+        }
+    }
+
+    /// `copyText(text)` on a host whose shell has a clipboard. On Android,
+    /// reserves the clipboard write sequence synchronously at command time and
+    /// supersedes any awaiting promised package write before queueing the shell
+    /// request (LLP 1133.006 D2).
+    pub(super) fn copy_text(&mut self, args: &[exact_plan::Value]) {
+        match args {
+            [text] if text.is_str() => {
+                if let Some(clipboard) = &mut self.clipboard {
+                    if let Err(error) = clipboard.write_text(text.text()) {
+                        self.host.log(error);
+                    }
+                } else {
+                    #[cfg(target_os = "android")]
+                    let order = super::requests::android::begin_clipboard_write();
+                    #[cfg(not(target_os = "android"))]
+                    let order = 0u64;
+                    if order != 0
+                        && self
+                            .host
+                            .runner_mut()
+                            .sequence_advanced("clipboard:write", &order.to_string())
+                    {
+                        self.release_held_work();
+                    }
+                    self.request(Request::Copy(text.text().to_string(), order));
+                }
+            }
+            _ => self.host.log("copyText requires one string"),
         }
     }
 }

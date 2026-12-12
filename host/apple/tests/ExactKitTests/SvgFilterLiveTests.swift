@@ -77,4 +77,34 @@ class SvgFilterLiveTests: XCTestCase {
             XCTAssertEqual(p.layer.bounds.width, CGFloat(80 + 299 % 17), accuracy: 0.001, "the latest input's place")
         }
     }
+
+    /// A live SVG filter draw that installs a surface notifies `workEnded` with
+    /// `changedScreen: true` so startup clears any pending candidate vsync.
+    func testAShowingSVGPictureNotifiesWorkEndedWithChangedScreen() throws {
+        guard SvgFilterGPU.metal != nil, SvgFilterMetal.shared != nil else { throw missing("metal", "no Metal device or SVG filter library") }
+        let session = ExactApp.shared.makeSession(label: "svg-picture-work-ended")
+        defer { session.destroy() }
+        var observed: [Bool] = []
+        ExactSession.onWorkEndedForTests = { s, changed in
+            if s === session { observed.append(changed) }
+        }
+        defer { ExactSession.onWorkEndedForTests = nil }
+
+        let picture = SvgFilterLive(layer: CALayer())
+        let shape: [String: Any] = ["id": 1, "o": 1, "n": 1, "p": [0, 0, 0, 1, 40, 0, 1, 40, 30, 1, 0, 30, 3],
+                                    "f": [220, 40, 40, 255], "w": 0, "cap": 0, "join": 0, "ml": 4, "rule": 0,
+                                    "dash": [Any](), "ph": 0]
+        let sub: [Float] = [-10, -10, 80, 70]
+        let saturate: [Float] = [1.6, -0.6, -0.1, 0, 0, -0.2, 1.4, -0.1, 0, 0, -0.2, -0.6, 1.9, 0, 0, 0, 0, 0, 1, 0]
+        let program: [Float] = sub + [2] + [0, -1, -3] + sub + [0, 2, 2] + [5, 0, -3] + sub + [0] + saturate
+        picture.update(els: [shape], rect: CGRect(x: -10, y: -10, width: 80, height: 70), w: 160, h: 140, k: 2,
+                       program: program, dark: false, fonts: nil, clock: nil)
+        let end = Date(timeIntervalSinceNow: 10)
+        while (SvgFilterLive.inFlight > 0 || !observed.contains(true)) && Date() < end {
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+        }
+        XCTAssertEqual(SvgFilterLive.inFlight, 0)
+        XCTAssertNotNil(picture.layer.contents, "the picture landed")
+        XCTAssertTrue(observed.contains(true), "an SVG picture that installed pixels must report changedScreen: true")
+    }
 }

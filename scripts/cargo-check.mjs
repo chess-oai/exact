@@ -112,8 +112,12 @@ export function stableLlvmToolsFault(channel, env = process.env, execute = spawn
 
 /** Cargo's unused-patch diagnostics for the patches every outside workspace must carry (LLP 1036.001 D2).
  * Match both package and canonical path; an author's patch with the same name still needs attention.
- * Cargo shares one help block across consecutive unused patches, so keep it if any of them is the author's. */
-export function cargoDiagnosticFilter(write) {
+ * Cargo shares one help block across consecutive unused patches, so keep it if any of them is the author's.
+ * When `onNativeStaticLibs` is provided, capture `rustc --print native-static-libs` notes and omit them from stderr. */
+const NATIVE_STATIC_LIBS_HINT = 'note: link against the following native artifacts when linking against this static library. The order and any duplication can be significant on some platforms';
+const NATIVE_STATIC_LIBS_PREFIX = 'note: native-static-libs:';
+
+export function cargoDiagnosticFilter(write, { onNativeStaticLibs } = {}) {
   const real = path => { try { return realpathSync(path); } catch { return resolve(path); } };
   const required = new Set(Object.entries(Bun.TOML.parse(readFileSync(resolve(ROOT, 'Cargo.toml'), 'utf8')).patch?.['crates-io'] ?? {})
     .map(([name, spec]) => `${name} ${real(resolve(ROOT, spec.path))}`));
@@ -123,9 +127,17 @@ export function cargoDiagnosticFilter(write) {
     '      what is locked in the Cargo.lock file, run `cargo update` to use the new',
     '      version. This may also occur with an optional dependency that is not enabled.',
   ];
-  let pending = '', patches = false, kept = false, help = 0;
+  let pending = '', patches = false, kept = false, help = 0, skipBlank = false;
   const line = text => {
     const plain = text.replace(/\x1b\[[0-9;]*m/g, '').replace(/\r?\n$/, '');
+    if (skipBlank && plain === '') { skipBlank = false; return; }
+    skipBlank = false;
+    if (onNativeStaticLibs && plain === NATIVE_STATIC_LIBS_HINT) { skipBlank = true; return; }
+    if (onNativeStaticLibs && plain.startsWith(NATIVE_STATIC_LIBS_PREFIX)) {
+      onNativeStaticLibs(plain.slice(NATIVE_STATIC_LIBS_PREFIX.length).trim());
+      skipBlank = true;
+      return;
+    }
     const unused = /^warning: patch `(\S+) v\S+ \((.+)\)` was not used in the crate graph$/.exec(plain);
     if (unused) {
       patches = true; help = 0;
@@ -185,7 +197,8 @@ async function streamCargo(args) {
     const handler = () => child.kill(signal);
     process.on(signal, handler); return [signal, handler];
   });
-  const filter = cargoDiagnosticFilter(text => process.stderr.write(text));
+  const nativeLibs = [];
+  const filter = cargoDiagnosticFilter(text => process.stderr.write(text), { onNativeStaticLibs: libs => { nativeLibs.push(libs); } });
   // Whether a build script failed, which the caller cannot read from the stderr this streams (contract-diagnosis.mjs),
   // read from whole lines however the stream splits them
   let partial = '', failed = false;
@@ -201,6 +214,7 @@ async function streamCargo(args) {
     failed ||= buildScriptFailed(partial);
     const { code, signal } = await ended;
     if (failed && (signal || code !== 0)) process.stdout.write(`${BUILD_SCRIPT_FAILED_LINE}\n`);
+    if (!signal && code === 0 && nativeLibs.length) process.stdout.write(`${JSON.stringify({ reason: 'exact-native-static-libs', libs: nativeLibs.join(' ') })}\n`);
     for (const [signal, handler] of handlers) process.off(signal, handler);
     if (signal) process.kill(process.pid, signal); else process.exitCode = code;
   } finally { for (const [signal, handler] of handlers) process.off(signal, handler); }
@@ -567,9 +581,13 @@ export function appleCargo(command, arguments_, options = {}, platform = process
  * before r28 align to 4 KB. */
 export const ANDROID_PAGE_SIZE = '-Clink-arg=-Wl,-z,max-page-size=16384';
 
-/** Compact relative relocations into `.relr.dyn` (supported from API 28; Exact's minSdk is 29), shrinking `.rela.dyn`
- * and speeding up dynamic linking at launch. */
-export const ANDROID_RELR = '-Clink-arg=-Wl,--pack-dyn-relocs=android+relr';
+/** Compact relative relocations into `.relr.dyn`, shrinking `.rela.dyn` and speeding up dynamic linking at launch.
+ * Pass `--use-android-relr-tags` so LLD emits `DT_ANDROID_RELR` tags: Exact's minSdk is 29, API 28 and 29 read only
+ * those (ignoring the standard `DT_RELR` tags added in API 30 and running constructors unrelocated), and every later
+ * Android release keeps reading them
+ * (https://android.googlesource.com/platform/ndk/+/master/docs/BuildSystemMaintainers.md#relr-and-relocation-packing,
+ * https://android.googlesource.com/platform/bionic/+/master/android-changes-for-ndk-developers.md#relative-relocations-relr). */
+export const ANDROID_RELR = '-Clink-arg=-Wl,--pack-dyn-relocs=android+relr,--use-android-relr-tags';
 
 /** C++ exception support for C++ that a build script compiles (`CXXSTDLIB_aarch64_linux_android`, `androidToolchainEnv`):
  * the NDK's libc++_static.a leaves `__cxa_throw` and the `std` exceptions' typeinfo to libc++abi.a, and a shared library
@@ -583,7 +601,7 @@ const ANDROID_CXXABI = '-Clink-arg=-lc++abi';
  * build scripts start, whose linker refuses the argument. Other runs pass through. */
 export function androidCargo(command, arguments_, options = {}) {
   const target = arguments_.find((value, index) => value.startsWith('--target=') || arguments_[index - 1] === '--target')?.replace(/^--target=/, '');
-  if (command !== 'cargo' || !target?.endsWith('-linux-android')) return [command, arguments_, options];
+  if (command !== 'cargo' || !/-linux-android(eabi)?$/.test(target ?? '')) return [command, arguments_, options];
   const environment = { ...(options.env ?? process.env) };
   const add = (value, separator) => [value, ...[ANDROID_PAGE_SIZE, ANDROID_RELR, ANDROID_CXXABI].filter((flag) => !value.split(separator).includes(flag))].filter(Boolean).join(separator);
   if (environment.CARGO_ENCODED_RUSTFLAGS !== undefined) environment.CARGO_ENCODED_RUSTFLAGS = add(environment.CARGO_ENCODED_RUSTFLAGS, '\x1f');

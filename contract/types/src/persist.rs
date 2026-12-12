@@ -55,17 +55,17 @@ pub(crate) fn check(file: &File, types: &Types, expanded: &Expanded, sink: &mut 
     let root = &file.components[0].name;
     for child in file.components.iter().skip(1) {
         for p in &child.persist {
-            sink.push(TypeError {
-                id: "type-persist-child",
-                message: format!(
+            sink.push(TypeError::rejected(
+                "type-persist-child",
+                format!(
                     "only the root's state may say `persist`: `{child}` is a child, whose state \
                      lives as long as each of its instances. Keep the setting in `{root}` as \
                      `state {name} = … persist` and pass it to `{child}` as a prop",
                     child = child.name,
                     name = p.name,
                 ),
-                span: p.span,
-            });
+                p.span,
+            ));
         }
     }
     let Some(ct) = types.components.first() else {
@@ -82,11 +82,7 @@ pub(crate) fn check(file: &File, types: &Types, expanded: &Expanded, sink: &mut 
             continue;
         };
         if let Some(message) = refusal(&p.name, t) {
-            sink.push(TypeError {
-                id: "type-persist-type",
-                message,
-                span: p.span,
-            });
+            sink.push(TypeError::rejected("type-persist-type", message, p.span));
         }
     }
 }

@@ -36,7 +36,8 @@
 use super::Host;
 use crate::navigation::{sheet_of, Presented, RouteBar};
 use exact_kernel::{
-    Appearance, Bar, Display, HeaderShape, HostCover, Kernel, PropId, StyleId, ViewId,
+    Appearance, Bar, Dimension, Display, HeaderShape, HostCover, Kernel, NodeRef, Overflow,
+    PositionType, PropId, RootTabs, StyleId, ViewId, Visibility,
 };
 use exact_plan::EventKind;
 use exact_runner::DataSource;
@@ -65,6 +66,241 @@ fn lifted(kernel: &Kernel, shape: &HeaderShape<ViewId>) -> Vec<ViewId> {
         .chain(shape.kept.iter().copied())
         .collect();
     covered(kernel, shape.header, &kept)
+}
+
+const UNBOUNDED: [f32; 4] = [
+    f32::NEG_INFINITY,
+    f32::NEG_INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+];
+
+fn map_rect(ts: tiny_skia::Transform, [l, t, r, b]: [f32; 4]) -> [f32; 4] {
+    if ts.is_identity() {
+        return [l, t, r, b];
+    }
+    let mut pts = [
+        tiny_skia::Point::from_xy(l, t),
+        tiny_skia::Point::from_xy(r, t),
+        tiny_skia::Point::from_xy(r, b),
+        tiny_skia::Point::from_xy(l, b),
+    ];
+    ts.map_points(&mut pts);
+    let mut min_x = pts[0].x;
+    let mut max_x = pts[0].x;
+    let mut min_y = pts[0].y;
+    let mut max_y = pts[0].y;
+    for p in &pts[1..] {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+fn intersect_rect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+    let l = a[0].max(b[0]);
+    let t = a[1].max(b[1]);
+    let r = a[2].min(b[2]);
+    let bt = a[3].min(b[3]);
+    (r > l && bt > t).then_some([l, t, r, bt])
+}
+
+fn node_clip(node: &NodeRef<'_>, mapped: [f32; 4], clip: [f32; 4]) -> (bool, Option<[f32; 4]>) {
+    let cp = &node.style.rare.clip_path;
+    let (ox, oy) = crate::paint::effective_overflow(node);
+    let clips_x = ox != Overflow::Visible || cp.has_path() || cp.url().is_some();
+    let clips_y = oy != Overflow::Visible || cp.has_path() || cp.url().is_some();
+    if !clips_x && !clips_y {
+        return (false, Some(clip));
+    }
+    let own = [
+        if clips_x {
+            mapped[0]
+        } else {
+            f32::NEG_INFINITY
+        },
+        if clips_y {
+            mapped[1]
+        } else {
+            f32::NEG_INFINITY
+        },
+        if clips_x { mapped[2] } else { f32::INFINITY },
+        if clips_y { mapped[3] } else { f32::INFINITY },
+    ];
+    (clips_y, intersect_rect(own, clip))
+}
+
+/// Accumulated transform and clip rect from `id`'s ancestors in root-to-parent order.
+fn ancestor_space(kernel: &Kernel, id: ViewId) -> Option<(tiny_skia::Transform, [f32; 4])> {
+    let mut chain = Vec::new();
+    let mut cur = kernel.node(id)?.parent;
+    while let Some(p) = cur {
+        chain.push(p);
+        cur = kernel.node(p).and_then(|n| n.parent);
+    }
+    let mut ts = tiny_skia::Transform::identity();
+    let mut clip = UNBOUNDED;
+    for anc_id in chain.into_iter().rev() {
+        let anc = kernel.node(anc_id)?;
+        let f = anc.frame;
+        let presented = crate::paint::Presented::from_node(&anc);
+        if presented.is_singular() {
+            return None;
+        }
+        ts = ts.pre_concat(presented.node_transform(&anc, (f.x, f.y, f.width, f.height)));
+        if crate::paint::space::is_singular_affine(ts) {
+            return None;
+        }
+        let mapped = map_rect(ts, [f.x, f.y, f.x + f.width, f.y + f.height]);
+        clip = node_clip(&anc, mapped, clip).1?;
+    }
+    Some((ts, clip))
+}
+
+/// The lowest visible painted bottom edge of `id` in page coordinates, seeded
+/// with ancestor transforms and clips and honoring CSS containing-block rules,
+/// or `None` when nothing visible paints.
+fn row_bottom(kernel: &Kernel, id: ViewId) -> Option<f32> {
+    let (ts, clip) = ancestor_space(kernel, id)?;
+    row_bottom_walk(kernel, id, ts, clip, false, false, false)
+}
+
+fn row_bottom_walk(
+    kernel: &Kernel,
+    id: ViewId,
+    ts: tiny_skia::Transform,
+    clip: [f32; 4],
+    in_subtree: bool,
+    abs_cb: bool,
+    fixed_cb: bool,
+) -> Option<f32> {
+    let node = kernel.node(id)?;
+    let arena = kernel.arena();
+    if node.node_type.is_metadata()
+        || node.style.display == Display::None
+        || node.props.str(PropId::SemanticTag) == Some("dialog")
+        || kernel.host_block(id).is_some()
+        || arena
+            .slot_of(id)
+            .and_then(|s| arena.cover(s))
+            .is_some_and(HostCover::hides_content)
+    {
+        return None;
+    }
+    let pos = node.layout_position();
+    if in_subtree
+        && ((pos == PositionType::Absolute && !abs_cb) || (pos == PositionType::Fixed && !fixed_cb))
+    {
+        return None;
+    }
+    let f = node.frame;
+    let presented = crate::paint::Presented::from_node(&node);
+    if presented.is_singular() {
+        return None;
+    }
+    let world_ts = ts.pre_concat(presented.node_transform(&node, (f.x, f.y, f.width, f.height)));
+    if crate::paint::space::is_singular_affine(world_ts) {
+        return None;
+    }
+    let mapped = map_rect(world_ts, [f.x, f.y, f.x + f.width, f.y + f.height]);
+    let (clips_y, next_clip) = node_clip(&node, mapped, clip);
+    let visible = node.computed_row(StyleId::Visibility, |s| s.visibility) == Visibility::Visible;
+    let own_bottom = (visible && f.width > 0.0 && f.height > 0.0)
+        .then(|| intersect_rect(mapped, clip).map(|c| c[3]))
+        .flatten();
+    if clips_y && own_bottom.is_some() {
+        return own_bottom;
+    }
+    let Some(child_clip) = next_clip else {
+        return own_bottom;
+    };
+    let next_fixed_cb = fixed_cb || node.is_fixed_containing_block();
+    let next_abs_cb = abs_cb || next_fixed_cb || pos != PositionType::Static;
+    own_bottom
+        .into_iter()
+        .chain(node.children().into_iter().filter_map(|child| {
+            row_bottom_walk(
+                kernel,
+                child,
+                world_ts,
+                child_clip,
+                true,
+                next_abs_cb,
+                next_fixed_cb,
+            )
+        }))
+        .reduce(f32::max)
+}
+
+/// The vertical spacing removed if `list` switches from an in-flow `Room` back
+/// to `display: none` under `Whole`: its non-auto resolved vertical margins
+/// plus one column `row_gap` from its flex parent.
+fn removable_tablist_spacing(kernel: &Kernel, list: &NodeRef<'_>) -> f32 {
+    let margins = kernel.resolved_margins(list.key).unwrap_or([0.0; 4]);
+    let top = if matches!(list.style.margin_top, Dimension::Auto) {
+        0.0
+    } else {
+        margins[0]
+    };
+    let bottom = if matches!(list.style.margin_bottom, Dimension::Auto) {
+        0.0
+    } else {
+        margins[2]
+    };
+    let gap = list
+        .parent
+        .and_then(|p| kernel.node(p))
+        .map_or(0.0, |p| p.style.row_gap.max(0.0));
+    (top + bottom + gap).max(0.0)
+}
+
+/// The room `tabs.tablist` keeps (`HostCover::Room`) so visible rows written
+/// between the panels and the tablist (including `navigationTabAccessory`,
+/// which painted hosts render in the page) rest flush on the navigation bar
+/// instead of behind it, or `None` when `HostCover::Whole` applies
+/// (LLP 1083.000 D4).
+fn bar_room(kernel: &Kernel, tabs: &RootTabs, below: f32, viewport_height: f32) -> Option<f32> {
+    const EPS: f32 = 0.01;
+    if below <= 0.0 || tabs.rows_above.is_empty() {
+        return None;
+    }
+    let end = tabs
+        .rows_above
+        .iter()
+        .filter_map(|&id| row_bottom(kernel, id))
+        .reduce(f32::max)?;
+    let arena = kernel.arena();
+    let current = arena
+        .slot_of(tabs.tablist)
+        .and_then(|slot| arena.cover(slot));
+    let room = match current {
+        Some(HostCover::Room(asked)) => {
+            let laid = kernel.node(tabs.tablist).map_or(0.0, |n| n.frame.height);
+            if (laid - asked).abs() >= 0.5 {
+                return Some(asked);
+            }
+            asked
+        }
+        _ => 0.0,
+    };
+    let bar_top = viewport_height - below;
+    let needed = (room + end - bar_top).clamp(0.0, below);
+    if needed >= EPS {
+        if matches!(current, Some(HostCover::Room(_))) && (needed - room).abs() < EPS {
+            return Some(room);
+        }
+        return Some(needed);
+    }
+    if matches!(current, Some(HostCover::Room(_))) {
+        let list = kernel.node(tabs.tablist)?;
+        let removable = removable_tablist_spacing(kernel, &list);
+        if removable > 0.0 && end + room + removable >= bar_top + EPS {
+            return Some(0.0);
+        }
+    }
+    None
 }
 
 /// The nodes that cover `node` but for `kept`, which stay in the page: the
@@ -102,6 +338,10 @@ impl<D: DataSource> Host<D> {
     pub(crate) fn authored_visibility(&self, id: ViewId) -> (bool, bool) {
         self.navigation
             .visibility_of(self.runner.kernel(), id, false)
+    }
+
+    pub(crate) fn navigation_root_active(&self, id: ViewId) -> bool {
+        self.navigation.root_active(self.runner.kernel(), id)
     }
 
     /// The room a shell's bars take of a route (the top bar from its top
@@ -274,11 +514,16 @@ impl<D: DataSource> Host<D> {
                     .is_some_and(|n| n.style.display != Display::None)
             });
             let below = if found.is_some() { below } else { 0.0 };
-            // A tablist may hold the root's panels: those, and their
-            // routes, stay in the page.
+            let (width, height) = self.viewport();
             if let Some(tabs) = &found {
-                for id in covered(kernel, tabs.tablist, &tabs.panels) {
-                    wanted.insert(id, HostCover::Whole);
+                if let Some(room) = bar_room(kernel, tabs, below, height) {
+                    wanted.insert(tabs.tablist, HostCover::Room(room));
+                } else {
+                    // A tablist may hold the root's panels: those, and their routes,
+                    // stay in the page.
+                    for id in covered(kernel, tabs.tablist, &tabs.panels) {
+                        wanted.insert(id, HostCover::Whole);
+                    }
                 }
             }
             let env = kernel.arena().env();
@@ -287,7 +532,6 @@ impl<D: DataSource> Host<D> {
                 .bars
                 .window_safe
                 .unwrap_or([env.top, env.right, env.bottom, env.left]);
-            let (width, height) = self.viewport();
             let (sheet_margin, _) = crate::presenter::sheet_span(width);
             let sides = |x: f32, end: f32| {
                 (
@@ -435,7 +679,7 @@ impl<D: DataSource> Host<D> {
                 (Some(HostCover::Edges(a)), HostCover::Edges(b)) => {
                     HostCover::Edges(std::array::from_fn(|i| a[i].max(b[i])))
                 }
-                (Some(HostCover::Whole), _) => HostCover::Whole,
+                (Some(cover), _) if cover.hides_content() => *cover,
                 _ => *split,
             };
             wanted.insert(*id, cover);
@@ -443,7 +687,7 @@ impl<D: DataSource> Host<D> {
         // Each route's update carries the band its bars take, which its content root clears
         // (LLP 1123 D2, D3): no cover pads an owner, while what a bar or the shell takes whole and non-owner
         // page chrome (an authored custom tablist under `viewport-fit="auto"`, D1) keep theirs.
-        wanted.retain(|id, cover| *cover == HostCover::Whole || Some(*id) == kept_tablist);
+        wanted.retain(|id, cover| cover.hides_content() || Some(*id) == kept_tablist);
         let bars = &mut self.navigation.bars;
         let band_changed = bars.bands != bands || bars.chrome != chrome;
         bars.routes = routes;
@@ -453,7 +697,7 @@ impl<D: DataSource> Host<D> {
         (bars.root, bars.tabs, bars.stacks, bars.chrome) = (root, tabs, stacks, chrome);
         let before = std::mem::replace(&mut bars.covers, wanted);
         self.navigation.lifted = (self.navigation.bars.covers.iter())
-            .filter(|(_, cover)| **cover == HostCover::Whole)
+            .filter(|(_, cover)| cover.hides_content())
             .map(|(id, _)| *id)
             .collect();
         // Against what the kernel holds, not what it was last told: a node
@@ -513,9 +757,7 @@ impl<D: DataSource> Host<D> {
                         return None;
                     }
                     let kernel = self.runner.kernel();
-                    if kernel.host_block(id).is_none() {
-                        return None;
-                    }
+                    kernel.host_block(id)?;
                     let key = kernel.node(id)?.key;
                     let settled = snap.routes.get(&key)?;
                     if settled.band == band

@@ -963,8 +963,8 @@ test('a device build with entries takes the app\'s and the extension\'s profiles
   const wildcardOnly = refusal([wildcard]);
   assert.match(wildcardOnly, /com.exact.test: "Team wildcard" covers it but none grants the App Group group.com.exact.test, aps-environment \(development on a development profile/);
   assert.match(wildcardOnly, /com.exact.test.widgets: "Team wildcard" covers it but none grants the App Group group.com.exact.test\n/);
-  assert.match(wildcardOnly, /register the App ID com.exact.test with App Groups \(group.com.exact.test\) and Push Notifications, and the App ID com.exact.test.widgets with App Groups \(group.com.exact.test\); then make one development profile for each App ID that includes this phone/);
-  assert.match(refusal([appOnly]), /com.exact.test: provisioned\n  com.exact.test.widgets: no profile covers it\nIn the Apple Developer portal, register the App ID com.exact.test.widgets with App Groups \(group.com.exact.test\) and Keychain Sharing \(the group <prefix>.com.exact.test, or the team's <prefix>.\*\); then make one development profile for each App ID that includes this phone/);
+  assert.match(wildcardOnly, /register the App ID com.exact.test with App Groups \(group.com.exact.test\) and Push Notifications, and register the App ID com.exact.test.widgets with App Groups \(group.com.exact.test\); then make one development profile for each App ID that includes this phone/);
+  assert.match(refusal([appOnly]), /com.exact.test: provisioned\n  com.exact.test.widgets: no profile covers it\nIn the Apple Developer portal, register the App ID com.exact.test.widgets with App Groups \(group.com.exact.test\) and Keychain Sharing \(the group TEAM.com.exact.test, or the team's TEAM.\*\); then make one development profile for each App ID that includes this phone/);
   // The grants: the push environment agrees with the method; HealthKit is the app's alone; the Keychain group is
   // the one both sign (the extension's own App ID's group is no grant of it), or the team wildcard.
   assert.match(refusal([make('App', 'TEAM.com.exact.test', {groups:['group.com.exact.test'], aps:'production'}), extension]), /"App" covers it but none grants aps-environment/);
@@ -987,7 +987,7 @@ test('a device build with entries takes the app\'s and the extension\'s profiles
   assert.equal(entryProfiles({app, udid:'PHONE', installed:[appOnly, make('Wildcard extension', 'TEAM.com.exact.test.widgets', {groups:['group.com.exact.test'], keychain:['TEAM.*']})], named:null}).extension.name, 'Wildcard extension');
   const ownGroup = refusal([appOnly, make('Own group', 'TEAM.com.exact.test.widgets', {groups:['group.com.exact.test'], keychain:['TEAM.com.exact.test.widgets']})]);
   assert.match(ownGroup, /com.exact.test.widgets: "Own group" covers it but none grants the Keychain group TEAM.com.exact.test\n/);
-  assert.match(ownGroup, /register the App ID com.exact.test.widgets with Keychain Sharing \(the group TEAM.com.exact.test, or the team's TEAM.\*\)/);
+  assert.match(ownGroup, /enable Keychain Sharing \(the group TEAM.com.exact.test, or the team's TEAM.\*\) on the App ID com.exact.test.widgets/);
   // The conditions, each named: expiry, this phone, the team, the prefix, the method (before the phone).
   const expired = refusal([wildcard, make('App', 'TEAM.com.exact.test', {groups:['group.com.exact.test'], aps:'development', expires:new Date(Date.now()-day)}), extension]);
   assert.match(expired, /com.exact.test: "Team wildcard" covers it but none grants the App Group group.com.exact.test, aps-environment[\s\S]*?pushes\); "App" is for it but expired on \d{4}-\d\d-\d\d/);

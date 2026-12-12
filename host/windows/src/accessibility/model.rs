@@ -232,6 +232,7 @@ mod tests {
             value: "a🦀e\u{301}".into(),
             hint: "Draft".into(),
             test_id: String::new(),
+            role_description: String::new(),
             action_owner: 1,
             actions: Vec::new(),
         }
@@ -717,6 +718,65 @@ mod tests {
             hide(); // The flyout is dismissed again when it is dropped.
             assert_eq!(closes.get(), 1);
             assert_eq!(crate::tray::exit_status_menu(&mut p, 0., hide), None);
+        });
+    }
+
+    #[test]
+    fn menu_tree_publishes_test_id_as_author_id() {
+        crate::on_desktop_stack(|| {
+            let mut p = open_status_menu(
+                r#"component App
+  view
+    column
+      button id="tray" -exact-menu="status" popovertarget="menu"
+        text "Ember"
+      column id="menu" popover="auto" role="menu" aria-label="Ember"
+        button popovertarget="confirm" testId="ask-first"
+          text "Ask first"
+      column id="confirm" popover="auto" role="alertdialog" aria-label="Keep it?" testId="keep-dialog"
+        text "You can change this later." testId="keep-body"
+        button popovertarget="confirm" popovertargetaction="hide" testId="keep-cancel"
+          text "Cancel"
+"#,
+                false,
+            );
+            let snapshot = MenuSnapshot::default();
+            let menu = p.status_menu().unwrap();
+            assert!(snapshot.refresh(&p, &menu, 1.));
+            let menu_update = snapshot.tree();
+            let ask = menu_update
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Ask first"))
+                .map(|(_, n)| n)
+                .expect("menu item");
+            assert_eq!(ask.author_id(), Some("ask-first"));
+
+            p.status_menu_key("ArrowDown", 0.);
+            p.status_menu_key("Enter", 0.);
+            let alert = p.status_menu().expect("alert");
+            assert!(snapshot.refresh(&p, &alert, 1.));
+            let alert_update = snapshot.tree();
+            let find = |role, label| {
+                alert_update
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.role() == role && n.label() == Some(label))
+                    .map(|(_, n)| n)
+                    .expect("alert node")
+            };
+            assert_eq!(
+                find(Role::AlertDialog, "Keep it?").author_id(),
+                Some("keep-dialog")
+            );
+            assert_eq!(
+                find(Role::Label, "You can change this later.").author_id(),
+                Some("keep-body")
+            );
+            assert_eq!(
+                find(Role::Button, "Cancel").author_id(),
+                Some("keep-cancel")
+            );
         });
     }
 }

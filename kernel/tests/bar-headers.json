@@ -1,0 +1,268 @@
+[
+  {
+    "name": "appearance-none box around plain text is not a bar without a heading",
+    "children": [
+      { "kind": "view", "appearanceNone": true, "children": [{ "kind": "text" }] }
+    ],
+    "bar": false,
+    "items": []
+  },
+  {
+    "name": "appearance-none box around heading is the title",
+    "children": [
+      { "kind": "view", "appearanceNone": true, "children": [{ "kind": "heading" }] },
+      { "id": "add", "kind": "button", "press": true }
+    ],
+    "bar": true,
+    "items": ["add"]
+  },
+  {
+    "name": "appearance-none box around heading plus second heading is not a bar",
+    "children": [
+      { "kind": "view", "appearanceNone": true, "children": [{ "kind": "heading" }] },
+      { "kind": "heading" }
+    ],
+    "bar": false,
+    "items": []
+  },
+  {
+    "name": "appearance-none box around search keeps search out of bar slot",
+    "children": [
+      { "kind": "view", "appearanceNone": true, "children": [{ "kind": "search" }] },
+      { "kind": "search" }
+    ],
+    "bar": true,
+    "items": []
+  },
+  {
+    "name": "appearance-none box around tablist keeps tablist out of bar slot",
+    "children": [
+      { "kind": "view", "appearanceNone": true, "children": [{ "kind": "tablist" }] },
+      { "kind": "tablist" }
+    ],
+    "bar": true,
+    "items": []
+  },
+  {
+    "name": "empty appearance-none box alone is not a bar",
+    "children": [
+      { "kind": "view", "appearanceNone": true }
+    ],
+    "bar": false,
+    "items": []
+  },
+  {
+    "name": "appearance-none box around pressing button still collects the button",
+    "children": [
+      { "kind": "view", "appearanceNone": true, "children": [{ "id": "act", "kind": "button", "press": true }] }
+    ],
+    "bar": true,
+    "items": ["act"]
+  },
+  {
+    "name": "display-none plain text beside a pressing button is ignored",
+    "children": [
+      { "kind": "text", "hidden": true },
+      { "id": "add", "kind": "button", "press": true }
+    ],
+    "bar": true,
+    "items": ["add"]
+  },
+  {
+    "name": "display-none button alone leaves no bar",
+    "children": [
+      { "id": "add", "kind": "button", "press": true, "hidden": true }
+    ],
+    "bar": false,
+    "items": []
+  },
+  {
+    "name": "display-none heading beside one shown heading still leaves one heading",
+    "children": [
+      { "kind": "heading", "hidden": true },
+      { "kind": "heading" },
+      { "id": "add", "kind": "button", "press": true }
+    ],
+    "bar": true,
+    "items": ["add"]
+  },
+  {
+    "name": "display-none wrapper holding a heading is ignored",
+    "children": [
+      { "kind": "view", "hidden": true, "children": [{ "kind": "heading" }] }
+    ],
+    "bar": false,
+    "items": []
+  },
+  {
+    "name": "display-none second search does not make header unplaced",
+    "children": [
+      { "kind": "search" },
+      { "kind": "search", "hidden": true }
+    ],
+    "bar": true,
+    "items": []
+  },
+  {
+    "name": "blockquote box around pressing button is a bar",
+    "children": [
+      { "kind": "view", "tag": "blockquote", "children": [{ "id": "add", "kind": "button", "press": true }] }
+    ],
+    "bar": true,
+    "items": ["add"]
+  },
+  {
+    "name": "ul and li boxes around pressing button are a bar",
+    "children": [
+      {
+        "kind": "view",
+        "tag": "ul",
+        "children": [
+          { "kind": "view", "tag": "li", "children": [{ "id": "add", "kind": "button", "press": true }] }
+        ]
+      }
+    ],
+    "bar": true,
+    "items": ["add"]
+  },
+  {
+    "name": "dl, dt and table boxes around pressing button and empty blockquote spacer are a bar",
+    "children": [
+      { "kind": "view", "tag": "blockquote" },
+      {
+        "kind": "view",
+        "tag": "dl",
+        "children": [
+          { "kind": "view", "tag": "dt", "children": [{ "id": "one", "kind": "button", "press": true }] }
+        ]
+      },
+      {
+        "kind": "view",
+        "tag": "table",
+        "children": [
+          {
+            "kind": "view",
+            "tag": "tr",
+            "children": [
+              { "kind": "view", "tag": "td", "children": [{ "id": "two", "kind": "button", "press": true }] }
+            ]
+          }
+        ]
+      }
+    ],
+    "bar": true,
+    "items": ["one", "two"]
+  },
+  {
+    "name": "view with semanticTag p around pressing button is a bar, text p is not",
+    "children": [
+      { "kind": "view", "tag": "p", "children": [{ "id": "add", "kind": "button", "press": true }] }
+    ],
+    "bar": true,
+    "items": ["add"]
+  },
+  {
+    "name": "text paragraph beside pressing button is not a box without a heading",
+    "children": [
+      { "kind": "text", "tag": "p" },
+      { "id": "add", "kind": "button", "press": true }
+    ],
+    "bar": false,
+    "items": []
+  },
+  {
+    "name": "link with href and no press is a bar item",
+    "children": [
+      { "id": "go", "kind": "link", "href": "/items" }
+    ],
+    "bar": true,
+    "items": ["go"]
+  },
+  {
+    "name": "link with empty href and no press is not a bar item",
+    "children": [
+      { "id": "blank", "kind": "link", "href": "" }
+    ],
+    "bar": false,
+    "items": []
+  },
+  {
+    "name": "link with href holding heading is walked for the title, not an item",
+    "children": [
+      { "id": "title-link", "kind": "link", "href": "/home", "children": [{ "kind": "heading" }] },
+      { "id": "add", "kind": "button", "press": true }
+    ],
+    "bar": true,
+    "items": ["add"]
+  },
+  {
+    "name": "bare button without press, href, or disabled makes headingless header unplaced",
+    "children": [
+      { "id": "inert", "kind": "button" },
+      { "id": "add", "kind": "button", "press": true }
+    ],
+    "bar": false,
+    "items": []
+  },
+  {
+    "name": "disabled button without press is a bar item",
+    "children": [
+      { "id": "off", "kind": "button", "disabled": true }
+    ],
+    "bar": true,
+    "items": ["off"]
+  },
+  {
+    "name": "pressable holding heading is the tap title and yields trailing items",
+    "children": [
+      {
+        "id": "tap",
+        "kind": "button",
+        "press": true,
+        "children": [
+          { "kind": "heading" },
+          { "id": "inner", "kind": "button", "press": true }
+        ]
+      }
+    ],
+    "bar": true,
+    "items": ["inner"]
+  },
+  {
+    "name": "status readout alone makes a headingless header a bar",
+    "children": [
+      { "kind": "status" }
+    ],
+    "bar": true,
+    "items": []
+  },
+  {
+    "name": "popover holding heading and text is skipped as a layer",
+    "children": [
+      { "kind": "popover", "children": [{ "kind": "heading" }, { "kind": "text" }] },
+      { "id": "add", "kind": "button", "press": true }
+    ],
+    "bar": true,
+    "items": ["add"]
+  },
+  {
+    "name": "header with appearance none is never a bar",
+    "headerAppearanceNone": true,
+    "children": [
+      { "kind": "heading" },
+      { "id": "add", "kind": "button", "press": true }
+    ],
+    "bar": false,
+    "items": []
+  },
+  {
+    "name": "route with navigationBar none is never a bar",
+    "navBar": "none",
+    "children": [
+      { "kind": "heading" },
+      { "id": "add", "kind": "button", "press": true }
+    ],
+    "bar": false,
+    "items": []
+  }
+]

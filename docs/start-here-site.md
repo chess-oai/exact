@@ -158,6 +158,11 @@ requests to the manifest's `app.origin`, normalized to its URL origin. Use expli
 `include` for cookie endpoints when `app.origin` is unset; use `credentials: 'omit'`
 for public reads that send no cookies. See [web sessions](recipes/web-sessions.md).
 
+A render can send a public POST that reads settled inputs. The server holds a
+request with effects if its answer has already read a device fact, or if its
+inputs depend on device facts or are still unresolved. Once the render sends a
+request with effects, adoption keeps its answer without asking it again.
+
 A `render=build` page is rendered once at build time, at clock zero (`performanceNow()`
 reads 0, so the page holds no build date) and at the default viewport (390×844), so
 reading `exactViewport()` in a `render=build` route bakes mobile markup into the static HTML

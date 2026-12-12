@@ -58,8 +58,9 @@ pub struct Planned {
     pub synthetic: Vec<(String, Vec<crate::Folded>)>,
     /// Each token of the design file whose folded value changes, named as
     /// the plan's theme row names it (the declared spelling; a synthetic
-    /// token by its expression), with its CSS text per full app tuple: a
-    /// scrub's frame patches the running design's rows from these.
+    /// token by its expression), with its text per full app tuple as the
+    /// plan carries it (`Checked::carried`): a scrub's frame patches the
+    /// running design's rows from these.
     pub values: Vec<(String, Vec<String>)>,
 }
 
@@ -294,7 +295,7 @@ pub fn plan(
                         Some(i) => exprs[i].0.clone(),
                         None => declared.name.value.clone(),
                     };
-                    values.push((name, c.values.iter().map(|v| v.css()).collect()));
+                    values.push((name, c.carried()));
                 }
             }
         }
@@ -503,7 +504,7 @@ fn shape(f: &Folding, retention: Option<&Retention>, vocab: &Vocab) -> String {
         if !kept {
             continue;
         }
-        let varies = t.values.windows(2).any(|w| w[0].css() != w[1].css());
+        let varies = t.carried().windows(2).any(|w| w[0] != w[1]);
         // Each tuple's: whether its value is a role the web draws in the
         // accent (the JS target writes those tuples apart, `--exact-accent`),
         // and a value the plan's structure carries whole (one naming a custom

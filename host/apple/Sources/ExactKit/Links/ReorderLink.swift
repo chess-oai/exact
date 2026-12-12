@@ -81,16 +81,18 @@ package enum ReorderLink {
 }
 
 extension NodeView {
-    /// A box with a reorder target and neither an authored role nor a semantic tag.
+    /// A box with a reorder target and no authored role, either untagged or a
+    /// section/article container (which receives implicit `role="button"` on
+    /// the web via `group-glue.js`; interactive/dialog/table tags keep theirs).
     var isPlainReorderGrip: Bool {
         guard kind == "view", props["reorderFor"]?.isEmpty == false else { return false }
-        return props["accessibilityRole"] == nil && props["semanticTag"] == nil
+        guard props["accessibilityRole"] == nil else { return false }
+        let tag = props["semanticTag"]
+        return tag == nil || tag == "section" || tag == "article"
     }
     /// A grouped grip that takes the keys is a button, as the web host gives it
     /// `role="button"` (`group-glue.js`; LLP 1094 D9). Its handlers and its list
     /// decide, which its own props do not say, so this is asked at each read.
-    /// A box with any semantic tag keeps that tag's semantics here even where
-    /// the web gives it a button role.
     var isReorderAccessibilityButton: Bool {
         guard isPlainReorderGrip, let presenter else { return false }
         #if os(iOS)
@@ -102,6 +104,46 @@ extension NodeView {
 
 #if os(macOS)
 extension NodeView {
+    /// A grouped grip's role, for AppKit's typed and legacy getters alike
+    /// (Core-AAM: a toggle button with `aria-pressed` is `AXCheckBox` / `AXToggle`).
+    var reorderAccessibilityRole: NSAccessibility.Role? {
+        guard isReorderAccessibilityButton else { return nil }
+        return pressedState == nil ? .button : .checkBox
+    }
+    package override func accessibilitySubrole() -> NSAccessibility.Subrole? {
+        if isReorderAccessibilityButton { return pressedState == nil ? nil : .toggle }
+        return super.accessibilitySubrole()
+    }
+    package override func accessibilityValue() -> Any? {
+        if isReorderAccessibilityButton, let pressed = pressedState {
+            return NSNumber(value: pressed == "mixed" ? 2 : pressed == "true" ? 1 : 0)
+        }
+        return super.accessibilityValue()
+    }
+    func appendingReorderAttributes(to names: [NSAccessibility.Attribute]) -> [NSAccessibility.Attribute] {
+        guard isReorderAccessibilityButton else { return names }
+        var out = names
+        if pressedState != nil {
+            if !out.contains(.subrole) { out.append(.subrole) }
+            if !out.contains(.value) { out.append(.value) }
+        }
+        if props["accessibilitySelected"] == "true", !out.contains(.selected) {
+            out.append(.selected)
+        }
+        return out
+    }
+    func reorderAccessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any?? {
+        guard isReorderAccessibilityButton else { return nil }
+        switch attribute {
+        case .role: return .some((pressedState == nil ? NSAccessibility.Role.button : .checkBox).rawValue)
+        case .subrole: return .some(pressedState == nil ? nil : NSAccessibility.Subrole.toggle.rawValue)
+        case .value:
+            guard let pressed = pressedState else { return nil }
+            return .some(NSNumber(value: pressed == "mixed" ? 2 : pressed == "true" ? 1 : 0))
+        case .selected: return .some(props["accessibilitySelected"] == "true")
+        default: return nil
+        }
+    }
     /// A grouped grip's reorder actions (LLP 1094 D9).
     package override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
         // Reading an unset NSView custom-actions property during an AX request

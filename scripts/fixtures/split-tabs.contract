@@ -1,8 +1,10 @@
-// LLP 1127 D19. Library and Browse each keep a directory beside its detail in a regular-width window.
+// LLP 1127 D19. Library and Browse each keep a directory beside its detail in a regular-width window. A book's Info is
+// the split's inspector (the inspector, LLP 1127 §7).
 routes nav
   tab library "/"
     item "/book/:id"
       notes "/book/:id/notes"
+      info "/book/:id/info"
   tab browse "/browse"
     subject "/browse/:id"
   tab profile "/profile"
@@ -17,8 +19,10 @@ component SplitTabs
     nav = select(filed, "browse")
   action follow(url: string)
     nav = go(nav, url)
+  // A press of the selected tab leaves its stack alone, so a reselect's pop to the list is the host's alone, as
+  // UIKit's reselect pops a tab's stack
   action pick(name: string)
-    nav = select(nav, name)
+    nav = nav.tab == name ? nav : select(nav, name)
   view
     main navigationKey=`${top(nav).id}` navigate=follow display="flex" flex-direction="column" width="100%" height="100%"
       column position="relative" flex=1 min-height=0
@@ -41,6 +45,9 @@ component SplitTabs
                   if e.name == "browse"
                     button press=toggleLibrary testId="toggle-library"
                       text "Show or hide Library routes"
+              else if e.name == "info"
+                column navigationKey=`${e.id}` navigationPresentation="modal" navigationInspector=true position="absolute" inset=0 testId="info-page"
+                  text `About ${e.params.id}`
               else
                 column navigationKey=`${e.id}` position="absolute" inset=0
                   header
@@ -48,6 +55,8 @@ component SplitTabs
                   if e.name == "item"
                     link href=path("notes", e.params.id) testId="open-notes"
                       text "Notes"
+                    link href=path("info", e.params.id) testId="open-info"
+                      text "Info"
                   if e.name == "profile"
                     link href="/profile/account" testId="open-account"
                       text "Account"

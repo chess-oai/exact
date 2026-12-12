@@ -34,10 +34,10 @@ const body = `
     <div role="tablist" id="tabs"><button type="button" role="tab" aria-controls="p1" aria-selected="true" data-native data-button-style="bordered" id="tab">Inbox</button></div>
   </main>
   <div id="selection-fixture">
-    <div role="radiogroup" id="group" style="display:flex">${segment('radio', 'chosen', true)}${segment('radio', 'other', false)}</div>
+    <div style="display:flex"><div role="radiogroup" id="group" style="display:flex">${segment('radio', 'chosen', true)}${segment('radio', 'other', false)}</div><div role="radiogroup" style="display:flex"><button type="button" role="radio" aria-checked="true" id="authored-chosen" style="font-size:40px;font-weight:700;padding:0 12px;background-color:rgb(255, 0, 0);border:none"><span data-exact-text id="authored-chosen-label">Week</span></button><button type="button" role="radio" aria-checked="false" id="authored-other" style="font-size:40px;font-weight:700;padding:0 12px;border:none"><span data-exact-text>Month</span></button></div></div>
     <div role="radiogroup" style="display:flex">${segment('radio', 'disabled-chosen', true, 'disabled', '<span style="color:GrayText">Day</span>')}${segment('radio', 'disabled-other', false, 'disabled')}</div>
     <div role="tablist">${segment('tab', 'disabled-content-tab', true, 'disabled')}</div>
-    <div role="tablist" style="display:flex">${segment('tab', 'bar-tab', true, 'aria-controls="inbox"')}${segment('tab', 'disabled-bar-tab', true, 'aria-controls="inbox" disabled')}${segment('tab', 'disabled-other-tab', false, 'aria-controls="inbox" disabled')}</div>
+    <div role="tablist" style="display:flex">${segment('tab', 'bar-tab', true, 'aria-controls="inbox"')}${segment('tab', 'badged-tab', true, 'aria-controls="inbox"', 'Inbox</span><div id="tab-badge"><span data-exact-text id="tab-badge-text">3</span></div><span style="display:none"')}${segment('tab', 'disabled-bar-tab', true, 'aria-controls="inbox" disabled')}${segment('tab', 'disabled-other-tab', false, 'aria-controls="inbox" disabled')}</div>
     <div role="tablist" data-exact-sidebar-tabs>${segment('tab', 'side-tab', true, 'aria-controls="inbox"')}${segment('tab', 'disabled-side-tab', true, 'aria-controls="inbox" disabled')}</div>
     <div role="tabpanel" id="inbox" hidden></div>
   </div>
@@ -173,9 +173,10 @@ check(`a material the host paints honours the person's settings: opaque with Red
   await call('Emulation.setDeviceMetricsOverride', { width: 600, height: 900, deviceScaleFactor: 1, mobile: false });
   const cases = [
     ['chosen', 'SelectedItem', 'SelectedItemText'], ['bar-tab', 'SelectedItem', 'SelectedItemText'], ['side-tab', 'SelectedItem', 'SelectedItemText'],
+    ['authored-chosen', 'SelectedItem', 'SelectedItemText'],
     ['disabled-chosen', 'GrayText', 'Canvas'], ['disabled-content-tab', 'GrayText', 'Canvas'], ['disabled-bar-tab', 'GrayText', 'Canvas'], ['disabled-side-tab', 'GrayText', 'Canvas'],
     // An unselected one has no fill, which is what tells the selected one beside it.
-    ['other', 'Canvas', 'ButtonText'], ['disabled-other', 'Canvas', 'GrayText'], ['disabled-other-tab', 'Canvas', 'GrayText'],
+    ['other', 'Canvas', 'ButtonText'], ['authored-other', 'Canvas', 'ButtonText'], ['disabled-other', 'Canvas', 'GrayText'], ['disabled-other-tab', 'Canvas', 'GrayText'],
   ];
   for (const scheme of ['light', 'dark']) {
     await prefer(call, { 'forced-colors': 'active', 'prefers-color-scheme': scheme });
@@ -201,6 +202,11 @@ check(`a material the host paints honours the person's settings: opaque with Red
     }
     // The look's shadow under the chip is gone with its fill, and the ground its author wrote behind a label.
     expect([scheme, await css(evaluate, 'disabled-chosen', 'boxShadow'), await css(evaluate, 'chosen', 'boxShadow'), await css(evaluate, 'disabled-chosen-label', 'backgroundColor')]).toEqual([scheme, 'none', 'none', 'rgba(0, 0, 0, 0)']);
+    // A selected tab's badge uses an explicit system colour pair (Canvas / CanvasText) instead of system red and white.
+    const badgeBg = await evaluate(`getComputedStyle(document.getElementById('tab-badge')).backgroundColor.match(/[0-9]+/g).map(Number)`);
+    const badgeFg = await evaluate(`getComputedStyle(document.getElementById('tab-badge-text')).color.match(/[0-9]+/g).map(Number)`);
+    const canvasText = await evaluate(`(() => { const p = document.body.appendChild(document.createElement('span')); p.style.forcedColorAdjust = 'none'; p.style.color = 'CanvasText'; const c = getComputedStyle(p).color.match(/[0-9]+/g).map(Number); p.remove(); return c; })()`);
+    expect([scheme, badgeBg, badgeFg]).toEqual([scheme, palette.Canvas, canvasText]);
   }
 }), 60000);
 

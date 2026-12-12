@@ -36,6 +36,12 @@ function refusals(err: any, store: any): string {
 // A reader two answers share: `holder` reads from it first, `userOfBody` next.
 let shareReader: (reader: any) => void = () => {};
 const sharedReader = new Promise<any>((resolve) => { shareReader = resolve; });
+// A cloned response two answers share: `cloneHolder` clones and reads branch 1, `cloneUser` reads branch 2.
+let shareClone: (response: any) => void = () => {};
+const sharedClone = new Promise<any>((resolve) => { shareClone = resolve; });
+// A piped stream two answers share: `pipeHolder` pipes a fetch body, `pipeUser` reads from it.
+let sharePiped: (stream: any) => void = () => {};
+const sharedPiped = new Promise<any>((resolve) => { sharePiped = resolve; });
 // What `laterRead` waits for, released by a probe of "release" after its answer has replied.
 let stash: any;
 let release: () => void = () => {};
@@ -47,7 +53,18 @@ async function statusOnly(origin: string) {
 (globalThis as any).exact = {
   abi: 1,
   appId: "test.network",
-  grants: "net.fetch http:\nfs.read app:/data\nfs.write app:/data\nsecret.keep token\nsecret.keep seen\n",
+  grants: "net.fetch http:\nfs.read app:/data\nfs.write app:/data\nsecret.keep token\nsecret.keep seen\nsecret.keep diary_cache\nsecret.keep plan_cache\n",
+  tools: {
+    async fetchJson(args: any, store: any) {
+      const response = await fetch(`${args.origin}/${args.path}`, {
+        headers: { authorization: `Bearer ${store.get("token") || ""}` },
+      });
+      const data = await response.json();
+      const token = store.get("token") || "";
+      store.set("seen", String(data.value));
+      return { value: String(data.value), token, host: (globalThis as any).exactHost() };
+    },
+  },
   async answer(source: string, args: unknown[], store: any, storage: any) {
     const origin = String(args[0]);
     if (source === "probe") {
@@ -75,6 +92,36 @@ async function statusOnly(origin: string) {
           if (chunk.done) break;
           value += decoder.decode(chunk.value, { stream: true });
         }
+      } else if (mode === "arrayBuffer") {
+        const buf = await response.arrayBuffer();
+        value = new TextDecoder().decode(new Uint8Array(buf));
+      } else if (mode === "bytes") {
+        const bytes = await (response as any).bytes();
+        value = new TextDecoder().decode(bytes);
+      } else if (mode === "blob") {
+        const blob = await response.blob();
+        value = await blob.text();
+      } else if (mode === "forAwait") {
+        const decoder = new TextDecoder();
+        for await (const chunk of response.body as any) {
+          value += decoder.decode(chunk, { stream: true });
+        }
+        value += decoder.decode();
+      } else if (mode === "pipeText") {
+        const reader = (response.body as any).pipeThrough(new (globalThis as any).TextDecoderStream()).getReader();
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          value += chunk.value;
+        }
+      } else if (mode === "pipeGzip") {
+        const decompressed = (response.body as any).pipeThrough(new (globalThis as any).DecompressionStream("gzip"));
+        value = await new Response(decompressed).text();
+      } else if (mode === "clone") {
+        const clone = response.clone();
+        const a = String((await response.json()).value);
+        const b = String((await clone.json()).value);
+        value = `${a}+${b}`;
       } else if (mode === "supersede") {
         try {
           value = String((await response.json()).value);
@@ -88,6 +135,90 @@ async function statusOnly(origin: string) {
       const host = (globalThis as any).exactHost();
       const uuid = (globalThis as any).crypto.randomUUID();
       return { text: `${value}|${token}|${host}|${uuid.length}`, order: mode };
+    }
+    if (source === "prospreLoad") {
+      const path = String(args[1]);
+      const cacheKey = String(args[2]);
+      const response = await fetch(`${origin}/${path}`, {
+        headers: { authorization: `Bearer ${store.get("token") || ""}` },
+      });
+      const body = await response.json();
+      store.set(cacheKey, JSON.stringify(body));
+      const token = store.get("token") || "";
+      const host = (globalThis as any).exactHost();
+      return { text: `${body.value}|${token}|${host}`, order: cacheKey };
+    }
+    if (source === "promiseAllJson") {
+      const [a, b] = await Promise.all([
+        fetch(`${origin}/all/a`).then((r) => r.json()),
+        fetch(`${origin}/all/b`).then((r) => r.json()),
+      ]);
+      const token = store.get("token") || "";
+      store.set("seen", `${a.value}+${b.value}`);
+      return { text: `${a.value}+${b.value}|${token}|${(globalThis as any).exactHost()}`, order: "all" };
+    }
+    if (source === "promiseAllBodies") {
+      // Wait for both headers first so both `.json()` body pulls yield in one turn (`more_for`).
+      const [ra, rb] = await Promise.all([fetch(`${origin}/bodies/a`), fetch(`${origin}/bodies/b`)]);
+      const [a, b] = await Promise.all([ra.json(), rb.json()]);
+      const token = store.get("token") || "";
+      store.set("seen", `${a.value}+${b.value}`);
+      return { text: `${a.value}+${b.value}|${token}|${(globalThis as any).exactHost()}`, order: "bodies" };
+    }
+    if (source === "exclusiveJson") {
+      const value = await store.exclusive("token", async () => {
+        const response = await fetch(`${origin}/exclusive`);
+        const body = await response.json();
+        const prev = store.get("token") || "";
+        store.set("token", String(body.value));
+        return `${prev}->${body.value}|${(globalThis as any).exactHost()}`;
+      });
+      return { text: value, order: "exclusive" };
+    }
+    if (source === "timedJson") {
+      const beforeFetch = args[1] === true;
+      if (beforeFetch) setTimeout(() => {}, 50);
+      const response = await fetch(`${origin}/timedJson/${beforeFetch ? "before" : "after"}`);
+      if (!beforeFetch) setTimeout(() => {}, 50);
+      const body = await response.json();
+      const token = store.get("token") || "";
+      store.set("seen", String(body.value));
+      return { text: `${body.value}|${token}|${(globalThis as any).exactHost()}`, order: "timedJson" };
+    }
+    if (source === "cloneHolder") {
+      const response = await fetch(`${origin}/clone/${args[1]}`);
+      const second = response.clone();
+      shareClone(second);
+      const body = await response.json();
+      return { text: String(body.value), order: "holder" };
+    }
+    if (source === "cloneUser") {
+      const second = await sharedClone;
+      const body = await second.json();
+      const token = store.get("token") || "";
+      store.set("seen", String(body.value));
+      return { text: `${body.value}|${token}|${(globalThis as any).exactHost()}`, order: "cloneUser" };
+    }
+    if (source === "pipeHolder") {
+      const response = await fetch(`${origin}/pipe/${args[1]}`);
+      const piped = (response.body as any).pipeThrough(new (globalThis as any).TextDecoderStream());
+      sharePiped(piped);
+      // Wait on a second request so this holder can be superseded while `pipeUser` reads the piped stream.
+      await fetch(`${origin}/pipeHold/${args[1]}`);
+      return { text: "held", order: "pipeHolder" };
+    }
+    if (source === "pipeUser") {
+      const piped = await sharedPiped;
+      const reader = piped.getReader();
+      let text = "";
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        text += chunk.value;
+      }
+      const token = store.get("token") || "";
+      store.set("seen", text);
+      return { text: `${text}|${token}|${(globalThis as any).exactHost()}`, order: "pipeUser" };
     }
     if (source === "commitOrder") {
       const path = String(args[1]);

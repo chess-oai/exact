@@ -136,6 +136,11 @@ export function notificationServiceProfile({ service, appProfile, udid, entitlem
   }
 }
 
+/** The platform and device requirement App Store Connect validates in each bundle of an upload (errors 90507 and
+ * 90502), as the app's Info.plist says them. */
+const deviceKeys = appInfo => Object.fromEntries(['DTPlatformName', 'UIRequiredDeviceCapabilities']
+  .filter(key => appInfo[key] !== undefined).map(key => [key, appInfo[key]]));
+
 /** The app's Info.plist keys for the claim (`ShareReceive.swift`): its `share_target`, and the group its inbox
  * is in when the extension was built (no group, no inbox). */
 export function shareInfo(app, group = null, platform = 'ios') {
@@ -169,6 +174,7 @@ export function packageShareExtension({ app, bundle, directory, sdk, triple, dev
     CFBundleIdentifier: shareId(app), CFBundleName: 'ExactShare', CFBundleDisplayName: appInfo.CFBundleDisplayName ?? appInfo.CFBundleName ?? app.displayName,
     CFBundleExecutable: 'ExactShare', CFBundlePackageType: 'XPC!', CFBundleInfoDictionaryVersion: '6.0', ...versions,
     ...(!mac ? { UIDeviceFamily: appInfo.UIDeviceFamily } : {}), CFBundleSupportedPlatforms: mac ? ['MacOSX'] : appInfo.CFBundleSupportedPlatforms,
+    ...deviceKeys(appInfo),
     ExactAppGroup: group, ExactAppIdentifier: app.id, ExactShareParams: ['title', 'text', 'url'].filter(k => params[k]), ExactShareMembers: appleShareMembers(target),
     ...(target.apple?.postTitle ? { ExactSharePostTitle: target.apple.postTitle } : {}),
     NSExtension: { NSExtensionPointIdentifier: 'com.apple.share-services', NSExtensionPrincipalClass: principalClass,
@@ -215,7 +221,7 @@ export function packageNotificationService({ service, identity, app, bundle, dir
       CFBundleIdentifier: service.id, CFBundleName: service.name, CFBundleDisplayName: appInfo.CFBundleDisplayName ?? appInfo.CFBundleName ?? app.displayName,
       CFBundleExecutable: service.name, CFBundlePackageType: 'XPC!', CFBundleInfoDictionaryVersion: '6.0', ...versions,
       UIDeviceFamily: appInfo.UIDeviceFamily, CFBundleSupportedPlatforms: appInfo.CFBundleSupportedPlatforms,
-      ...(appInfo.DTPlatformName ? { DTPlatformName: appInfo.DTPlatformName } : {}),
+      ...deviceKeys(appInfo),
       NSExtension: { NSExtensionPointIdentifier: 'com.apple.usernotifications.service', NSExtensionPrincipalClass: service.principalClass },
     }));
     const entitlementPath = resolve(directory, 'notification-service-entitlements.plist'), binary = resolve(extension, service.name);

@@ -8,6 +8,7 @@ import { resolve } from 'node:path';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { engineTests } from '../../../scripts/coverage.mjs';
 import { withLook } from '../look.mjs';
+import { navigationSource } from './glue-fixture.mjs';
 
 const web = resolve(import.meta.dir, '..');
 const engineTest = await engineTests(['chromium', 'webkit']);
@@ -277,18 +278,33 @@ engineTest.webkit('DOM mutations avoid WebKit :has() invalidation stalls while p
         <header><h2>Inspector</h2><button data-button-style="bordered">Close</button></header>
         <div style="height:120px">Body</div>
       </section>
+      <section id="card-sheet" navigationPresentation="modal">
+        <header><h2>Card</h2><button data-button-style="bordered">Done</button></header>
+        <div>Body 1</div>
+        <div>Body 2</div>
+      </section>
+      <section id="ssr-stale" navigationPresentation="modal" data-exact-dialog-frame="box">
+        <div id="ssr-stale-inner" data-exact-dialog-frame="inner"><header><h2>Card</h2></header><div>Body</div></div>
+      </section>
       <div id="rows" role="list" data-listrows="true">
         <div data-exact-list-item><button id="r0" data-exact-on="press">Row 0</button></div>
         <div data-exact-list-item><button id="r1" data-exact-on="press">Row 1</button></div>
         <div data-exact-list-item><button id="r2" data-exact-on="press">Row 2</button></div>
       </div>
-    </div></body></html>`);
+    </div><script type="module">${navigationSource}
+      for (const el of document.querySelectorAll('[navigationPresentation]')) syncDialogFrame(el);
+      window.__synced = true;
+    </script></body></html>`);
+    await page.waitForFunction(() => window.__synced === true);
 
     const wide = await page.evaluate(() => {
       const direct = document.getElementById('direct-dialog');
       const wrapped = document.getElementById('wrapped-dialog');
       const frame = document.getElementById('wrapped-frame');
       const inspector = document.getElementById('inspector-dialog');
+      const card = document.getElementById('card-sheet');
+      const stale = document.getElementById('ssr-stale');
+      const staleInner = document.getElementById('ssr-stale-inner');
       const r0 = document.getElementById('r0'), r1 = document.getElementById('r1');
       const row3 = el => parseFloat(getComputedStyle(el).gridTemplateRows.split(' ')[2]);
       const stacked = [row3(direct), row3(frame)];
@@ -305,6 +321,15 @@ engineTest.webkit('DOM mutations avoid WebKit :has() invalidation stalls while p
       r1.removeAttribute('data-pressed');
       const sepAfter = [getComputedStyle(r0).boxShadow !== 'none', getComputedStyle(r1).boxShadow !== 'none'];
       return {
+        marks: [
+          direct.getAttribute('data-exact-dialog-frame'),
+          wrapped.getAttribute('data-exact-dialog-frame'),
+          frame.getAttribute('data-exact-dialog-frame'),
+          inspector.getAttribute('data-exact-dialog-frame'),
+          card.getAttribute('data-exact-dialog-frame'),
+          stale.getAttribute('data-exact-dialog-frame'),
+          staleInner.getAttribute('data-exact-dialog-frame'),
+        ],
         directFits: getComputedStyle(direct).getPropertyValue('--exact-sheet-stack-fits').trim(),
         wrappedFits: getComputedStyle(wrapped).getPropertyValue('--exact-sheet-stack-fits').trim(),
         wrappedDisplay: getComputedStyle(wrapped).display,
@@ -318,6 +343,7 @@ engineTest.webkit('DOM mutations avoid WebKit :has() invalidation stalls while p
       };
     });
     expect(wide).toEqual({
+      marks: ['route', 'box', 'inner', null, null, null, null],
       directFits: 'route',
       wrappedFits: 'box',
       wrappedDisplay: 'grid',
@@ -332,7 +358,7 @@ engineTest.webkit('DOM mutations avoid WebKit :has() invalidation stalls while p
 
     // Narrow semantics and DOM mutation speed (with both narrow tab-bar and sheet rules active).
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.setContent(`<!doctype html><html><head><style>${sheet}</style></head><body><div id="exact-root" style="--exact-safe-area-inset-bottom:20px">
+    await page.setContent(`<!doctype html><html><head><style>${sheet}</style></head><body><div id="exact-root" style="--exact-safe-area-inset-bottom:20px;--exact-grouped-separator:rgb(128, 128, 128)">
       <div id="tab-nav" navigationKey="1" navigationBack="back">
         <div id="above-bar">Panel</div>
         <div role="tablist"><button role="tab" aria-controls="p1" data-button-style="bordered">Tab</button></div>
@@ -341,8 +367,8 @@ engineTest.webkit('DOM mutations avoid WebKit :has() invalidation stalls while p
         <div id="plain-route" navigationKey="1"><main id="plain-main"></main></div>
       </div>
       <div id="listrows" role="list" data-listrows="true"></div>
-      <section id="modal" navigationPresentation="modal">
-        <div><header><h2>Edit</h2><button data-button-style="bordered">Done</button></header><div id="modal-body"></div></div>
+      <section id="modal" navigationPresentation="modal" data-exact-dialog-frame="box">
+        <div data-exact-dialog-frame="inner"><header><h2>Edit</h2><button data-button-style="bordered">Done</button></header><div id="modal-body"></div></div>
       </section>
     </div></body></html>`);
 
@@ -404,6 +430,112 @@ engineTest.webkit('DOM mutations avoid WebKit :has() invalidation stalls while p
     expect(narrow.routeMs).toBeLessThan(150);
     expect(narrow.listMs).toBeLessThan(100);
     expect(narrow.modalMs).toBeLessThan(150);
+
+    // Full unpruned stylesheet (all grouped-separator, tablist, menu, and dialog rules active):
+    // 2,400-row flat sibling clear + append into either a route or a modal sheet must avoid O(N^2) WebKit `:has()` stalls
+    // (previously >300 ms across dialog, grouped-row, narrow tab-bar, and nested menu rules).
+    await page.setContent(`<!doctype html><html><head><style>${sheet}</style></head><body><div id="exact-root">
+      <div id="plain-nav" navigationKey="1" navigationBack="back">
+        <div id="plain-route" navigationKey="1"><main id="plain-main"><div id="flat-route"></div></main></div>
+      </div>
+      <section id="modal" navigationPresentation="modal" data-exact-dialog-frame="box">
+        <div data-exact-dialog-frame="inner"><header><h2>Edit</h2><button data-button-style="bordered">Done</button></header><div id="flat-modal"></div></div>
+      </section>
+    </div></body></html>`);
+    const flat = await page.evaluate(() => {
+      const buildRows = (n) => {
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < n; i++) {
+          const row = document.createElement('div');
+          row.textContent = `Row ${i}`;
+          frag.appendChild(row);
+        }
+        return frag;
+      };
+      const median = (fn) => {
+        const samples = [];
+        for (let i = 0; i < 3; i++) {
+          const t0 = performance.now();
+          fn();
+          samples.push(performance.now() - t0);
+        }
+        return samples.sort((a, b) => a - b)[1];
+      };
+      const flatRoute = document.getElementById('flat-route');
+      const flatModal = document.getElementById('flat-modal');
+      flatRoute.appendChild(buildRows(2400));
+      flatModal.appendChild(buildRows(2400));
+      void document.body.offsetHeight;
+      const flatPageMs = median(() => { flatRoute.textContent = ''; flatRoute.appendChild(buildRows(2400)); });
+      const flatSheetMs = median(() => { flatModal.textContent = ''; flatModal.appendChild(buildRows(2400)); });
+      return { flatPageMs, flatSheetMs };
+    });
+    expect(flat.flatPageMs).toBeLessThan(60);
+    expect(flat.flatSheetMs).toBeLessThan(60);
+  } finally {
+    await browser.close();
+  }
+}, 60_000);
+
+for (const engine of ['chromium', 'webkit']) engineTest[engine](`grouped separators, narrow unplaced tab bar, and menu checkmarks match without O(N^2) :has() (${engine})`, async () => {
+  const browser = await suiteBrowser(engine);
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, colorScheme: 'light' });
+  const page = await context.newPage();
+  try {
+    await page.setContent(`<!doctype html><html><head><style>${sheet}</style></head><body><div id="exact-root" style="--exact-safe-area-inset-bottom:20px;--exact-grouped-separator:rgb(128, 128, 128)">
+      <div id="card1">
+        <div id="g1" data-groupedrowseparator>Row 1</div>
+        <div id="g2" data-groupedrowseparator>Row 2</div>
+        <div id="g3" data-groupedrowseparator data-exact-hidden style="display:none">Hidden</div>
+      </div>
+      <div id="card2">
+        <div id="h1" data-groupedrowseparator>Row 1</div>
+        <div id="h2" data-groupedrowseparator data-exact-hidden style="display:none">Hidden</div>
+        <div id="h3">Trailing sibling</div>
+      </div>
+      <div id="nav-ok" navigationKey="1" navigationBack="back">
+        <div id="above-ok">Panel</div>
+        <div id="tl-ok" role="tablist"><button role="tab" aria-controls="p1" data-button-style="bordered">Tab</button></div>
+        <dialog></dialog>
+      </div>
+      <div id="nav-after" navigationKey="1" navigationBack="back">
+        <div id="above-after">Panel</div>
+        <div id="tl-after" role="tablist"><button role="tab" aria-controls="p1" data-button-style="bordered">Tab</button></div>
+        <div>Footer</div>
+      </div>
+      <div id="nav-two" navigationKey="1" navigationBack="back">
+        <div role="tablist"><button role="tab" data-button-style="bordered">Seg</button></div>
+        <div id="above-two">Panel</div>
+        <div id="tl-two" role="tablist"><button role="tab" aria-controls="p1" data-button-style="bordered">Tab</button></div>
+      </div>
+      <div role="menu">
+        <button id="m1" data-button-style="plain" aria-checked="true">Checked</button>
+        <div data-exact-list-item><button id="m2" data-button-style="plain" aria-checked="false">Unchecked</button></div>
+        <div data-exact-list-item><button id="m3" aria-checked="true"><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw="><span data-exact-text>Raster</span></button></div>
+        <button id="m4"><div>Custom</div></button>
+      </div>
+    </div></body></html>`);
+
+    const got = await page.evaluate(() => {
+      const hasSep = id => getComputedStyle(document.getElementById(id)).backgroundImage.includes('linear-gradient');
+      const inset = id => getComputedStyle(document.getElementById(id)).getPropertyValue('--exact-safe-area-inset-bottom').trim();
+      const after = id => {
+        const s = getComputedStyle(document.getElementById(id), '::after');
+        return [s.content, s.backgroundColor !== 'rgba(0, 0, 0, 0)'];
+      };
+      return {
+        card1: [hasSep('g1'), hasSep('g2'), hasSep('g3')],
+        card2: [hasSep('h1'), hasSep('h2')],
+        insets: [inset('above-ok'), inset('above-after'), inset('above-two')],
+        menu: ['m1', 'm2', 'm3', 'm4'].map(after),
+      };
+    });
+    expect(got).toEqual({
+      card1: [true, false, false],
+      card2: [true, false],
+      insets: ['0px', '20px', '20px'],
+      menu: [['""', true], ['""', false], ['""', true], ['none', false]],
+    });
   } finally {
     await browser.close();
   }

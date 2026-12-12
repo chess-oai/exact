@@ -23,6 +23,28 @@ open class ExactSessionWindow: NSWindow {
 }
 
 extension NSWindow {
+    /// The autosave name for a named window (`<bundleID>.<name>`), or nil when
+    /// unnamed, scripted, or pinned to a named drive display.
+    package static func namedFrameAutosaveName(bundleID: String?, named: String?, scripted: Bool, pinnedDisplay: Bool) -> String? {
+        guard !scripted, !pinnedDisplay, let named, !named.isEmpty, let bundleID, !bundleID.isEmpty else { return nil }
+        return bundleID + "." + named
+    }
+
+    /// Places a named window from its autosave record when `restoring` is false,
+    /// or binds its autosave name when AppKit state restoration positions it.
+    /// Returns true when the window already has its frame (from autosave or
+    /// restoration) and needs no fallback cascade or centering.
+    @discardableResult
+    package func prepareNamedFrameAutosave(_ name: String?, restoring: Bool) -> Bool {
+        if restoring {
+            if let name { setFrameAutosaveName(name) }
+            return true
+        }
+        guard let name, setFrameUsingName(name) else { return false }
+        setFrameAutosaveName(name)
+        return true
+    }
+
     /// Saves the frame under the window's autosave name and stops autosaving
     /// under it. A window that ends with its session does this before the
     /// session ends: as it closes, and at a quit that leaves it open. The

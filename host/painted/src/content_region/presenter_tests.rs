@@ -4,6 +4,8 @@ use crate::content_region::ContentRegionRegistration;
 use exact_runner::Value;
 use std::time::Instant;
 
+#[path = "claim_tests.rs"]
+mod claim;
 #[path = "clip_motion_tests.rs"]
 mod clip_motion;
 #[path = "fail_backend.rs"]

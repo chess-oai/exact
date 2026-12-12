@@ -935,6 +935,7 @@ component App
             minimum: None,
             readable_width: None,
             corners: Some(WindowCorners {
+                origin: [0.0, 0.0],
                 size: [390.0, 844.0],
                 radii: [62.0, 62.0, 62.0, 62.0],
             }),

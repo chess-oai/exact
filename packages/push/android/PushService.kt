@@ -18,6 +18,7 @@ import android.app.PendingIntent
 import android.graphics.drawable.Icon
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import dev.exact.canvas.CallsPush
 import dev.exact.canvas.Channels
 import dev.exact.canvas.ExtensionContext
 import dev.exact.canvas.PushLocation
@@ -37,13 +38,24 @@ class PushService : FirebaseMessagingService() {
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onNewToken(token: String) {
         val app = applicationContext
-        android.os.Handler(android.os.Looper.getMainLooper()).post { PushModule.rotated(app, token) }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            PushModule.rotated(app, token)
+            CallsPush.tokenRotated(app, token)
+        }
     }
 
     override fun onMessageReceived(message: RemoteMessage) {
         val shown = message.notification ?: run {
+            val app = applicationContext
+            if (CallsPush.isCallPayload(message.data) && CallsPush.isGranted(app)) {
+                val ended = CountDownLatch(1)
+                CallsPush.deliver(app, message.data) { ended.countDown() }
+                try { ended.await(10, TimeUnit.SECONDS) }
+                catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+                return
+            }
             val ended = CountDownLatch(1)
-            val delivery = PushMessage(applicationContext, message.data) { ended.countDown() }
+            val delivery = PushMessage(app, message.data) { ended.countDown() }
             delivery.start()
             try { ended.await(10, TimeUnit.SECONDS) }
             catch (_: InterruptedException) { Thread.currentThread().interrupt() }

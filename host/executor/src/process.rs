@@ -183,6 +183,21 @@ pub(crate) fn home(processes: &Processes) -> std::io::Result<std::path::PathBuf>
     }
 }
 
+/// Home directory for checking whether a `path:` executable overlaps an
+/// `fs.write` grant: when an agent's scratch home failed to create (for
+/// example, a read-only `TMPDIR`), compare against its uncreated candidate
+/// path while keeping the creation error for operations that use the home.
+pub(crate) fn grant_home(processes: &Processes) -> std::io::Result<std::path::PathBuf> {
+    match &processes.agent {
+        Some(facts) if facts.home.is_none() => match super::scratch_home::roots_home() {
+            (Some(path), _) => Ok(path),
+            (None, Some(error)) => Err(error),
+            (None, None) => Err(std::io::Error::from_raw_os_error(2)),
+        },
+        _ => home(processes),
+    }
+}
+
 /// What runs for a program: itself, another executable, or a script.
 pub(crate) enum Ran {
     Real,

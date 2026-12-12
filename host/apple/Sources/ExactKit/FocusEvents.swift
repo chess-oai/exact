@@ -18,8 +18,10 @@ private struct FocusSnapshot {
 }
 
 extension Presenter {
-    /// A bubbling `focusin` or `focusout` at a listening ancestor.
-    var onFocusEvent: ((UInt32, String, String, String?) -> Void)? {
+    /// A bubbling `focusin` or `focusout` at a listening ancestor: the
+    /// listener, the kind, the target's `id`, the related node's, and whether
+    /// the related node is the listener or inside it.
+    var onFocusEvent: ((UInt32, String, String, String?, Bool) -> Void)? {
         get { focusEvents.onEvent }
         set { focusEvents.onEvent = newValue }
     }
@@ -66,11 +68,16 @@ extension Presenter {
 
 final class FocusEvents {
     private weak var presenter: Presenter?
-    var onEvent: ((UInt32, String, String, String?) -> Void)?
+    var onEvent: ((UInt32, String, String, String?, Bool) -> Void)?
     private var current: FocusSnapshot?
-    private var pending: FocusSnapshot?
+    private var pending: FocusSnapshot? {
+        didSet { if (oldValue == nil) != (pending == nil) { Self.owing += pending == nil ? -1 : 1 } }
+    }
+    /// How many presenters owe a `focusout` (`deliverOwed`): an event monitor asks them only then.
+    nonisolated(unsafe) private(set) static var owing = 0
 
     init(_ presenter: Presenter) { self.presenter = presenter }
+    deinit { if pending != nil { Self.owing -= 1 } }
     func reset() { current = nil; pending = nil }
     /// The node that has the focus, as the page was told.
     var focused: UInt32? { current?.node }
@@ -79,6 +86,8 @@ final class FocusEvents {
     private func snapshot(_ id: UInt32) -> FocusSnapshot? {
         guard let presenter, let view = presenter.textHost(id) else { return nil }
         var path: [UInt32] = [], inbound: [UInt32] = [], outbound: [UInt32] = []
+        let svgEntry = presenter.svgFocusItem(id)?.item
+        if svgEntry != nil { path.append(id) }
         var run = presenter.inlineText(id)
         while let current = run {
             path.append(current.id)
@@ -96,20 +105,28 @@ final class FocusEvents {
             // Its authored parent, across a native container's view (LLP 1123 D2)
             cursor = presenter.declaredParent(of: next) ?? presenter.eventParent(of: next)
         }
-        return FocusSnapshot(node: id, name: (presenter.inlineText(id)?.props ?? view.props)["id"] ?? "", path: path, inbound: inbound, outbound: outbound)
+        return FocusSnapshot(node: id, name: svgEntry?.authoredId ?? (presenter.inlineText(id)?.props ?? view.props)["id"] ?? "", path: path, inbound: inbound, outbound: outbound)
     }
 
     private func named(_ state: FocusSnapshot) -> FocusSnapshot {
         guard let presenter, let view = presenter.textHost(state.node) else { return state }
-        return FocusSnapshot(node: state.node, name: (presenter.inlineText(state.node)?.props ?? view.props)["id"] ?? "", path: state.path,
+        let name = presenter.svgFocusItem(state.node)?.item.authoredId ?? (presenter.inlineText(state.node)?.props ?? view.props)["id"] ?? ""
+        return FocusSnapshot(node: state.node, name: name, path: state.path,
                              inbound: state.inbound, outbound: state.outbound)
     }
 
-    private func emit(_ state: FocusSnapshot, entering: Bool, related: String?, afterBlur: Bool = false) {
+    /// `related` is the node focus moves to (`focusout`) or from (`focusin`).
+    /// Each listener's `within` is whether its declaration path (LLP 1013.002
+    /// D1) holds that node as the event reaches it, after the handlers before
+    /// it: a `blur` that removed it leaves it inside nothing, as the DOM's
+    /// `contains` reads it.
+    private func emit(_ state: FocusSnapshot, entering: Bool, related: FocusSnapshot?, afterBlur: Bool = false) {
         guard let presenter else { return }
         let kind = entering ? "focusin" : "focusout"
         let path = entering ? state.inbound : state.outbound
-        presenter.afterBatch { [weak presenter] in
+        // A handler, or the batch this waits for, may renew a list row on the path for another item (`still`).
+        let incarnations = path.map { presenter.textHost($0)?.incarnation }
+        presenter.afterBatch { [weak self, weak presenter] in
             // (A focus a reset moves, a sheet it dismisses giving it back, is the old tree's: never the runtime replacing it.)
             guard let presenter, !presenter.resetting else { return }
             let enclosingStopped = presenter.propagationStopped
@@ -119,8 +136,10 @@ final class FocusEvents {
             // connected ancestors are no longer on that event's path.
             let detached = afterBlur && presenter.textHost(state.node) == nil
             let detachedPath = detached ? Set(state.path.prefix { presenter.textHost($0) == nil }) : []
-            for id in path where detached ? detachedPath.contains(id) : presenter.textHost(id) != nil {
-                Self.allowingFocusScroll { presenter.onFocusEvent?(id, kind, state.name, related) }
+            let reaches = { (id: UInt32, incarnation: UInt64?) in incarnation.map { presenter.textHost(id)?.still($0) == true } ?? false }
+            for (id, incarnation) in zip(path, incarnations) where detached ? detachedPath.contains(id) : reaches(id, incarnation) {
+                let within = related.flatMap { self?.snapshot($0.node) }?.path.contains(id) ?? false
+                Self.allowingFocusScroll { presenter.onFocusEvent?(id, kind, state.name, related?.name, within) }
                 if presenter.propagationStopped { break }
             }
         }
@@ -128,8 +147,14 @@ final class FocusEvents {
 
     private func direct(_ id: UInt32, entering: Bool) {
         presenter?.afterBatch { [weak presenter] in
-            guard let presenter, !presenter.resetting,
-                  (presenter.inlineText(id)?.handlers ?? presenter.views[id]?.handlers ?? []).contains(entering ? "focus" : "blur") else { return }
+            guard let presenter, !presenter.resetting else { return }
+            let handles: Bool
+            if let item = presenter.svgFocusItem(id)?.item {
+                handles = entering ? item.hearsFocus : item.hearsBlur
+            } else {
+                handles = (presenter.inlineText(id)?.handlers ?? presenter.views[id]?.handlers ?? []).contains(entering ? "focus" : "blur")
+            }
+            guard handles else { return }
             Self.allowingFocusScroll { if entering { presenter.onFocus?(id) } else { presenter.onBlur?(id) } }
         }
     }
@@ -151,9 +176,9 @@ final class FocusEvents {
         current = next
         // A node blurred and focused again had no other element on either side.
         let other = old?.node == id ? nil : old
-        if let old { emit(old, entering: false, related: other == nil ? nil : next.name, afterBlur: true) }
+        if let old { emit(old, entering: false, related: other == nil ? nil : next, afterBlur: true) }
         direct(id, entering: true)
-        emit(next, entering: true, related: other?.name)
+        emit(next, entering: true, related: other)
     }
 
     func blur(_ id: UInt32) {
@@ -161,7 +186,9 @@ final class FocusEvents {
         current = nil
         pending = named(old)
         direct(id, entering: false)
-        DispatchQueue.main.async { [weak self] in self?.flush() }
+        // Its `focusout` waits for the focus that comes next in the same responder change, whose
+        // node it names as its related target (`focus`), and goes alone once nothing does.
+        DispatchQueue.main.async { [weak self] in self?.deliverOwed() }
     }
 
     func removed(_ id: UInt32) {
@@ -183,7 +210,10 @@ final class FocusEvents {
         emit(named(old), entering: false, related: nil)
     }
 
-    private func flush() {
+    /// The `focusout` a blur owes when no focus followed it. It follows the `blur` (UI Events
+    /// §3.3.2, "Focus Event Order"), so it goes at the main queue's next turn or before the next
+    /// input event, whichever comes first: AppKit can dispatch a queued event before that turn.
+    func deliverOwed() {
         guard let old = pending else { return }
         pending = nil
         emit(named(old), entering: false, related: nil, afterBlur: true)

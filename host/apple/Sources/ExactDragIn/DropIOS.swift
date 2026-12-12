@@ -173,8 +173,8 @@ final class WindowDrops: NSObject, UIDropInteractionDelegate {
     func moved() {
         for tracker in trackers.allObjects { tracker.wake() }
         guard idle != nil, idleLink == nil else { return }
-        let target = IdleTarget { [weak self] in self?.refind() }
-        let link = CADisplayLink(target: target, selector: #selector(IdleTarget.tick(_:)))
+        let target = OneShotLinkTarget { [weak self] in self?.refind() }
+        let link = CADisplayLink(target: target, selector: #selector(OneShotLinkTarget.tick(_:)))
         link.add(to: .main, forMode: .common)
         idleLink = link
     }
@@ -269,7 +269,6 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
     private weak var presenter: Presenter?
     private(set) weak var drops: WindowDrops?
     lazy var springLoad: SpringLoadIOS? = presenter.map { SpringLoadIOS($0, target: self) }
-    private static let events: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
     /// The agent's drag, a session of its own.
     private static let agent = NSObject()
 
@@ -289,6 +288,7 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
     private var entered: [Node] = []
     /// The `types` JSON of each entered node's visit, so that its `dragleave` carries them (LLP 1094.002 D7)
     private var visitTypes: [Node: String] = [:]
+    private var sentEnters: [Node: DragEnterDelivery] = [:]
     private var last = CGPoint.zero
     /// Bumped by every report: an exit's clear is stale once the drag is
     /// reported again.
@@ -301,8 +301,8 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
     /// cancels its held enter.
     private(set) var waiting: [Node: Int] = [:]
     private var held: Set<Node> = []
-    /// Each field's own text drop while its node declares `drop`, taken off
-    /// it and kept here: UIKit answers `textDropInteraction` only while the
+    /// Each field's own text drop while its node declares `drop` or is not editable,
+    /// taken off it and kept here: UIKit answers `textDropInteraction` only while the
     /// interaction is on the field.
     private let parked = NSMapTable<UIView, UIInteraction>.weakToStrongObjects()
     /// LLP 1094.000 D18, LLP 1094.002 D2: what each node in the chain last heard of
@@ -312,7 +312,7 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
     /// after which no look runs until it is reported again.
     private var heard: [Node: String] = [:]
     private var lookLink: CADisplayLink?
-    private var lookTarget: LookTarget?
+    private var lookTarget: OneShotLinkTarget?
     private(set) var offer = Offer()
     private(set) var hovers = false
     private var exiting = false
@@ -349,6 +349,7 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         let node: Node
         let line: String
         let typesJSON: String
+        var enter: DragEnterDelivery? = nil
     }
 
     /// What a drag offers, read from its items in UIKit's report of it, as a frame's look runs outside one
@@ -438,6 +439,7 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         lookEnded()
         entered = []
         visitTypes = [:]
+        sentEnters = [:]
         waiting = [:]
         held = []
         session = nil
@@ -460,16 +462,14 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         logDropRuleRefusals(in: presenter)
         validateFieldProposals(in: presenter)
         springLoad?.sync()
-        let listens = presenter.views.values.contains {
-            !$0.handlers.isDisjoint(with: Self.events) || $0.props["springload"] != nil
-        }
+        let chrome = presenter.chrome
+        let hasSpringLoad = !chrome.ids("springload").isEmpty
+        let listens = !chrome.dropHandlerIDs.isEmpty || hasSpringLoad
         // Look again at a drag held still while a node hears `dragover` or its answer to the drag can change (LLP 1094.002 D2)
-        hovers = listens && presenter.views.values.contains {
-            $0.handlers.contains("dragover")
-                || $0.props["dropAccept"] != nil
-                || $0.props["dropReject"] != nil
-                || $0.props["springload"] != nil
-        }
+        hovers = listens && (!chrome.dragoverHandlerIDs.isEmpty
+            || !chrome.ids("dropAccept").isEmpty
+            || !chrome.ids("dropReject").isEmpty
+            || hasSpringLoad)
         let window = listens ? presenter.viewport.window.map(WindowDrops.of) : nil
         if window !== drops {
             drops?.handoffIfFollowing(self)
@@ -478,19 +478,24 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
             drops = window
             window?.join(self)
         }
-        guard listens else { return }
+        guard listens else {
+            if parked.count > 0 {
+                for f in (parked.keyEnumerator().allObjects as? [UIView] ?? []) {
+                    if let own = parked.object(forKey: f) { f.addInteraction(own); parked.removeObject(forKey: f) }
+                }
+            }
+            return
+        }
         owe()
         drops?.moved()
         for view in presenter.views.values {
             for field in [view.field as (UIView & UITextDroppable)?, view.textArea].compactMap({ $0 }) {
                 field.textDropDelegate = self
-                if view.handlers.contains("drop"), let own = field.textDropInteraction {
-                    fieldInvalidated(field)
-                    field.removeInteraction(own)
-                    parked.setObject(own, forKey: field)
-                } else if !view.handlers.contains("drop"), let own = parked.object(forKey: field) {
-                    field.addInteraction(own)
-                    parked.removeObject(forKey: field)
+                let park = view.handlers.contains("drop") || Self.editable(view) !== field
+                if park, let own = field.textDropInteraction {
+                    fieldInvalidated(field); field.removeInteraction(own); parked.setObject(own, forKey: field)
+                } else if !park, let own = parked.object(forKey: field) {
+                    field.addInteraction(own); parked.removeObject(forKey: field)
                 }
             }
         }
@@ -524,14 +529,21 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
     }
 
     private func logDropRuleRefusals(in presenter: Presenter) {
-        let liveIds = Set(presenter.views.keys)
-        loggedDropRuleProps = loggedDropRuleProps.filter { liveIds.contains($0.key) }
-        for view in presenter.views.values {
+        let acceptIDs = presenter.chrome.ids("dropAccept")
+        let rejectIDs = presenter.chrome.ids("dropReject")
+        if acceptIDs.isEmpty && rejectIDs.isEmpty {
+            if !loggedDropRuleProps.isEmpty { loggedDropRuleProps.removeAll(keepingCapacity: true) }
+            return
+        }
+        let ids = acceptIDs.union(rejectIDs)
+        if !loggedDropRuleProps.isEmpty { loggedDropRuleProps = loggedDropRuleProps.filter { ids.contains($0.key) && presenter.views[$0.key] != nil } }
+        for id in ids {
+            guard let view = presenter.views[id] else { continue }
             let pair = (view.props["dropAccept"], view.props["dropReject"])
-            guard pair.0 != nil || pair.1 != nil else { loggedDropRuleProps[view.id] = nil; continue }
-            let prev = loggedDropRuleProps[view.id]
+            guard pair.0 != nil || pair.1 != nil else { loggedDropRuleProps[id] = nil; continue }
+            let prev = loggedDropRuleProps[id]
             guard prev?.0 != pair.0 || prev?.1 != pair.1 else { continue }
-            loggedDropRuleProps[view.id] = pair
+            loggedDropRuleProps[id] = pair
             for refusal in DragAccept.rule(of: view.props).refusals { presenter.session?.log(refusal) }
         }
     }
@@ -730,13 +742,10 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         exiting = false
     }
 
-    /// The verdict at `point` for `offer`, asking nothing of the app
     func answer(at point: CGPoint, _ offer: Offer) -> DragAccept.Verdict {
         resolve(at: point, offer: offer).verdict
     }
 
-    /// The leave records this tracker owes the drag it follows, taken now at
-    /// window point `point`.
     func leaving(at point: CGPoint) -> [Node: LeaveRecord] {
         Dictionary(entered.compactMap { node in
             view(node).map {
@@ -823,9 +832,9 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
             guard live else { return settled(false) }
             self.deliver(docs, text, url, types: release.types, items: items, to: release.target, line: release.line, settled: settled)
         }
-        // Send the other entered nodes still in the tree their `dragleave` on this turn, after the loads started
-        if !release.nonOwnerLeaves.isEmpty {
-            leave(release.nonOwnerLeaves)
+        if !release.others.isEmpty {
+            own?.starting()
+            leave(release.others)
         }
     }
 
@@ -1079,7 +1088,6 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         guard let release = release(at: point, offer: agentOffer, expected: nil) else {
             return ["error": "drop: refused: target refused the drag", "refused": true]
         }
-        // Deliver to the taker at once, then send the other nodes their leaves (LLP 1094.002 D3)
         let live = takes(release.target)
         var docs: [String] = []
         if live, release.rule.allowsAnyFile {
@@ -1108,12 +1116,16 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         let (admittedItems, skippedBudget) = DragAccept.filterAndBudgetCustomItems(decoded, reject: release.reject)
         if skippedBudget > 0 { presenter?.session?.log("drop: skipped \(skippedBudget) custom items past the 1 MiB limit") }
         var taken: Bool?
-        if live { deliver(docs, outText, outUrl, types: release.types, items: admittedItems, to: release.target, line: release.line) { taken = $0 } }
+        let settled: (Bool) -> Void = { [weak self] delivered in
+            taken = delivered
+            self?.leave(release.others)
+            if !delivered, let takerLeave = release.takerLeave { self?.leave([takerLeave]) }
+        }
+        if live { deliver(docs, outText, outUrl, types: release.types, items: admittedItems, to: release.target, line: release.line, settled: settled) }
+        else { settled(false) }
         // A drop waiting for the batch being applied is taken as the presenter's other waiting events are
         let delivered = live && taken != false
-        if !release.nonOwnerLeaves.isEmpty { leave(release.nonOwnerLeaves) }
         if !delivered {
-            if self.view(release.target) != nil, let takerLeave = release.takerLeave { leave([takerLeave]) }
             if !live { return ["error": "drop: refused: view \(release.target.id) no longer takes a drop once its `dragenter` ran", "refused": true] }
             return ["error": "drop: refused: no accepted items survived filtering", "refused": true]
         }
@@ -1200,6 +1212,7 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
     }
 
     private static func editable(_ node: NodeView) -> UIView? {
+        guard !node.disabled, !node.inert, node.props["editable"] != "false" else { return nil }
         if let area = node.textArea, area.isEditable { return area }
         if let field = node.field, field.isEnabled { return field }
         return nil
@@ -1216,29 +1229,31 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         for node in before where !now.contains(node) { heard[node] = nil }
         for node in now where !before.contains(node) { heard[node] = nil }
         let enters = next.filter { node, _ in view(node)?.handlers.contains("dragenter") == true && !before.contains(node) }
-        let leaves: [LeaveRecord] = before.filter { !now.contains($0) && held.remove($0) == nil }.compactMap { node in
-            let capturedTypes = visitTypes.removeValue(forKey: node) ?? currentTypesJSON
-            if let existing = taken[node] {
-                return view(node)?.handlers.contains("dragleave") == true ? existing : nil
-            }
-            return view(node).flatMap {
-                $0.handlers.contains("dragleave") ? LeaveRecord(node: node, line: Self.line($0, point), typesJSON: capturedTypes) : nil
-            }
+        let leaves: [LeaveRecord] = before.filter { !now.contains($0) }.compactMap { node in
+            let types = visitTypes.removeValue(forKey: node) ?? currentTypesJSON
+            let enter = sentEnters.removeValue(forKey: node)
+            guard held.remove(node) == nil, let v = view(node), v.handlers.contains("dragleave") else { return nil }
+            var record = taken[node] ?? LeaveRecord(node: node, line: Self.line(v, point), typesJSON: types)
+            record.enter = enter
+            return record
         }
-        // Forget the visit `types` of the nodes that left without a `dragleave` handler too
-        for node in before where !now.contains(node) { visitTypes[node] = nil }
         for (node, line) in enters {
             visitTypes[node] = currentTypesJSON
-            if waiting[node] != nil { held.insert(node) } else { hear(node, 55, line + "\n" + currentTypesJSON) }
+            if waiting[node] != nil { held.insert(node) }
+            else if !hearEnter(node, line + "\n" + currentTypesJSON) {
+                entered.removeAll { $0 == node }
+                visitTypes[node] = nil
+                sentEnters[node] = nil
+            }
         }
-        for node in now where !before.contains(node) {
+        for node in entered where !before.contains(node) {
             if visitTypes[node] == nil { visitTypes[node] = currentTypesJSON }
             if waiting[node] != nil, view(node).map({ !$0.handlers.contains("dragenter") && $0.handlers.contains("dragover") }) == true {
                 held.insert(node)
             }
         }
         if deferLeaves { return leaves }
-        for record in leaves { hear(record.node, 56, record.line + "\n" + record.typesJSON) }
+        leave(leaves)
         return []
     }
 
@@ -1247,6 +1262,7 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         lookEnded()
         if !entered.isEmpty { update(records: [], at: last, leaving: records) }
         visitTypes = [:]
+        sentEnters = [:]
         session = nil
         reporter = nil
         followedSession = nil
@@ -1262,7 +1278,7 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         let reject: [String]
         let types: [String]
         let takerLeave: LeaveRecord?
-        let nonOwnerLeaves: [LeaveRecord]
+        let others: [LeaveRecord]
     }
 
     private func release(at point: CGPoint, offer: Offer, expected: Node?, first: () -> Void = {}) -> Release? {
@@ -1288,7 +1304,7 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
             finish()
             return nil
         }
-        // Hold the leaves of the nodes the release crossed, such as a sibling's, until the reads start (LLP 1094.002 D3)
+        // A synchronous drop runs before the leave of a sibling the release crossed (LLP 1094.002 D3).
         let crossingLeaves = update(records: chain, at: point, deferLeaves: targetSnap != nil)
         heardHeld(at: point, records: chainLines)
         guard let (targetNode, targetLine, rule, reject) = targetSnap else {
@@ -1298,21 +1314,18 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
             finish(records: leaveRecords)
             return nil
         }
-        // Take the leave records after the enters ran: the held crossing leaves and the other nodes'
-        // leaves in the release chain, so that none runs before the reads start
-        let over = entered
-        var nonOwnerLeaves: [LeaveRecord] = crossingLeaves.filter { $0.node != targetNode }
-        var seenNonOwners = Set(nonOwnerLeaves.map(\.node))
+        var others = crossingLeaves.filter { $0.node != targetNode }
         var takerLeave: LeaveRecord?
-        for node in over {
+        for node in entered {
             guard let v = view(node), v.handlers.contains("dragleave") else { continue }
-            let rec = LeaveRecord(node: node, line: chainLines[node] ?? Self.line(v, point), typesJSON: visitTypes[node] ?? offer.typesJSON)
+            let rec = LeaveRecord(node: node, line: chainLines[node] ?? Self.line(v, point), typesJSON: visitTypes[node] ?? offer.typesJSON, enter: sentEnters[node])
             if node == targetNode { takerLeave = rec }
-            else if seenNonOwners.insert(node).inserted { nonOwnerLeaves.append(rec) }
+            else { others.append(rec) }
         }
         turn &+= 1
         entered = []
         visitTypes = [:]
+        sentEnters = [:]
         session = nil
         reporter = nil
         followedSession = nil
@@ -1326,14 +1339,14 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
             reject: reject,
             types: offer.types,
             takerLeave: takerLeave,
-            nonOwnerLeaves: nonOwnerLeaves
+            others: others
         )
     }
 
     private func owe() {
         guard lookLink == nil, session != nil, !exiting, hovers || drops?.hovers == true else { return }
-        let target = LookTarget { [weak self] in self?.look() }
-        let link = CADisplayLink(target: target, selector: #selector(LookTarget.tick(_:)))
+        let target = OneShotLinkTarget { [weak self] in self?.look() }
+        let link = CADisplayLink(target: target, selector: #selector(OneShotLinkTarget.tick(_:)))
         link.add(to: .main, forMode: .common)
         (lookLink, lookTarget) = (link, target)
     }
@@ -1368,8 +1381,9 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         // Give the nodes still in the chain the offer's `types`, which `willAdd` may have changed
         for node in entered { visitTypes[node] = typesJSON }
         departed()
-        let hears = { [unowned self] (node: Node, view: NodeView) in
-            !exiting && entered.contains(node) && !held.contains(node) && !view.inert && !view.disabled && view.handlers.contains("dragover")
+        let hears = { [weak self] (node: Node, view: NodeView) in
+            guard let self else { return false }
+            return !exiting && entered.contains(node) && !held.contains(node) && !view.inert && !view.disabled && view.handlers.contains("dragover")
         }
         for (node, payload) in records where heard[node] != payload {
             if hear(node, 71, payload, still: { hears(node, $0) }) { heard[node] = payload }
@@ -1414,16 +1428,16 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         }
         let typesJSON = visitTypes[node] ?? offer.typesJSON
         visitTypes[node] = typesJSON
-        if view.handlers.contains("dragenter") { hear(node, 55, (record ?? Self.line(view, point)) + "\n" + typesJSON) }
+        if view.handlers.contains("dragenter") { hearEnter(node, (record ?? Self.line(view, point)) + "\n" + typesJSON) }
         if session != nil { owe() }
     }
 
     private func leave(_ records: [LeaveRecord]) {
-        for record in records { hear(record.node, 56, record.line + "\n" + record.typesJSON) }
+        for record in records {
+            hear(record.node, 56, record.line + "\n" + record.typesJSON, leaveAfter: record.enter) { $0.handlers.contains("dragleave") }
+        }
     }
 
-    /// Delivers kind 38 (`drop`) with `[files, text, url, types, items]` (LLP 1094.002 D7); `settled` hears
-    /// whether the runner took it, now or after the batch being applied (`Presenter.drop`)
     private func deliver(
         _ files: [String],
         _ text: String,
@@ -1437,19 +1451,30 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         guard !files.isEmpty || !text.isEmpty || !url.isEmpty || !items.isEmpty, takes(node), view(node) != nil, let presenter,
               let json = DragAccept.dropJSON(files: files, text: text, url: url, types: types, items: items) else { return settled(false) }
         own?.starting()
-        presenter.drop(node.id, line + "\n" + json, settled: settled)
+        presenter.drop(node.id, payload: { line + "\n" + json }, settled: settled)
     }
 
     @discardableResult
-    private func hear(_ node: Node, _ kind: UInt32, _ line: String, still: (NodeView) -> Bool = { _ in true }) -> Bool {
+    private func hearEnter(_ node: Node, _ line: String) -> Bool {
+        let enter = DragEnterDelivery()
+        sentEnters[node] = enter
+        return hear(node, 55, line, enter: enter) { !$0.inert && !$0.disabled && $0.handlers.contains("dragenter") }
+    }
+
+    @discardableResult
+    private func hear(
+        _ node: Node, _ kind: UInt32, _ line: String, enter: DragEnterDelivery? = nil,
+        leaveAfter: DragEnterDelivery? = nil, still: @escaping (NodeView) -> Bool
+    ) -> Bool {
         guard view(node).map(still) == true else { return false }
         own?.starting()
-        return view(node).map(still) == true && presenter?.clipboard(node.id, kind, line) == true
+        guard let view = view(node) else { return false }
+        return presenter?.dragHoverEvent(view, kind, line, enter: enter, leaveAfter: leaveAfter, still: still) == true
     }
 
     private func takes(_ node: Node) -> Bool {
-        guard let view = view(node), view.handlers.contains("drop"), !view.inert, !view.disabled else { return false }
-        return presenter?.session?.admits(node.id) != false
+        guard let view = view(node) else { return false }
+        return view.handlers.contains("drop") && !view.inert && !view.disabled
     }
 
     private func view(_ node: Node) -> NodeView? { presenter?.views[node.id].flatMap { Node($0) == node ? $0 : nil } }
@@ -1464,16 +1489,7 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
     }
 }
 
-private final class IdleTarget: NSObject {
-    let fire: () -> Void
-    init(_ fire: @escaping () -> Void) { self.fire = fire }
-    @objc func tick(_ link: CADisplayLink) {
-        link.invalidate()
-        fire()
-    }
-}
-
-private final class LookTarget: NSObject {
+private final class OneShotLinkTarget: NSObject {
     let fire: () -> Void
     init(_ fire: @escaping () -> Void) { self.fire = fire }
     @objc func tick(_ link: CADisplayLink) {

@@ -29,8 +29,14 @@
 import AppKit
 import UniformTypeIdentifiers
 
-enum FileDrag {
-    static let events: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
+/// A projected native container (such as the macOS sidebar's source list) whose
+/// rows stand for authored `NodeView`s hidden from view hit-testing (LLP 1094.002 D5).
+package protocol SidebarDragTarget: NSView {
+    func dragNode(atWindowPoint point: NSPoint) -> NodeView?
+}
+
+package enum FileDrag {
+    package static let events: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
 
     /// What every Exact drag destination registers for: file URLs, promised
     /// files (Photos', Exact's own), plain text and links.
@@ -45,7 +51,13 @@ enum FileDrag {
         init(_ node: NodeView) { view = ObjectIdentifier(node); renewals = node.renewals }
     }
 
-    struct LeaveRecord { let node: NodeView; let line: String; let renewals: Int; let typesJSON: String }
+    struct LeaveRecord {
+        let node: NodeView
+        let line: String
+        let renewals: Int
+        let typesJSON: String
+        let enter: DragEnterDelivery?
+    }
 
     /// What a drag offers, read from the callback's `NSDraggingInfo` (LLP 1094.002 D1, D4)
     struct Offer {
@@ -83,6 +95,7 @@ enum FileDrag {
     nonisolated(unsafe) private static var entered: [NodeView] = []
     /// The `types` JSON of each entered node's visit, so that its `dragleave` carries them (LLP 1094.002 D7)
     nonisolated(unsafe) private static var visitTypes: [ObjectIdentifier: String] = [:]
+    nonisolated(unsafe) private static var sentEnters: [ObjectIdentifier: DragEnterDelivery] = [:]
     nonisolated(unsafe) private static var last = NSPoint.zero
     /// The window `last` is measured in
     nonisolated(unsafe) private static weak var lastWindow: NSWindow?
@@ -115,7 +128,7 @@ enum FileDrag {
     /// The presenter the drag was last reported over, whose view leaving its window ends it (`left`), over a gap in it too
     nonisolated(unsafe) private static weak var owner: Presenter?
     /// The presenters with a node that hears `dragover` or declares `dropAccept`, `dropReject` or `springload`, for which a frame looks again at a drag held still
-    nonisolated(unsafe) static let hovering = NSHashTable<Presenter>.weakObjects()
+    nonisolated(unsafe) static let hovering = NSHashTable<Presenter>(options: [.weakMemory, .objectPointerPersonality])
     /// The paths, text, link and custom items of the agent's drag held over the window, which a `dragenter` of the same
     /// moves (LLP 1094.000 D18)
     nonisolated(unsafe) static var agentPayload: [[UInt8]]?
@@ -418,9 +431,9 @@ enum FileDrag {
 
     private static func resolve(_ view: NSView, at point: NSPoint, in window: NSWindow?, offer: Offer) -> Resolved {
         let targetView = over(view, at: point)
-        let target = NodeView.dropTarget(targetView)
+        let target = targetView.flatMap(NodeView.dropTarget)
         let (allListeners, underPresenter) = under(point, in: window)
-        let field = fieldView(for: targetView)
+        let field = targetView.flatMap(fieldView)
         let fieldOwnsDrop = field != nil && target.map { $0.textArea === field || $0.field === field } == true
 
         let parsed: (rule: DragAccept.DropAcceptRule, reject: [String], refusals: [String]) =
@@ -491,15 +504,30 @@ enum FileDrag {
     }
 
     /// The view a drag reported to `view` is over.
-    static func over(_ view: NSView, at point: NSPoint) -> NSView {
+    static func over(_ view: NSView, at point: NSPoint) -> NSView? {
+        if view is SidebarDragTarget { return hit(at: point, in: view.window) }
         guard view is DropClipView else { return view }
         return hit(at: point, in: view.window) ?? view
     }
 
-    /// The view under `point` in `window`, a list's row cell for the row.
+    private static func projectedDragView(for view: NSView) -> SidebarDragTarget? {
+        var cur: NSView? = view
+        while let v = cur {
+            if let target = v as? SidebarDragTarget { return target }
+            cur = v.superview
+        }
+        return nil
+    }
+
+    /// The view under `point` in `window`, a list's row cell for the row or a
+    /// sidebar row's authored tab (LLP 1094.002 D5).
     static func hit(at point: NSPoint, in window: NSWindow?) -> NSView? {
         guard let content = window?.contentView, content.bounds.contains(content.convert(point, from: nil)) else { return nil }
-        return TableRowCell.whatIsThere { content.hitTest(content.superview?.convert(point, from: nil) ?? point) }
+        guard let raw = TableRowCell.whatIsThere({ content.hitTest(content.superview?.convert(point, from: nil) ?? point) }) else { return nil }
+        if let projected = projectedDragView(for: raw) {
+            return projected.dragNode(atWindowPoint: point)
+        }
+        return raw
     }
 
     /// The presenter that owns `view`, found with no `NodeView` cast (`scripts/seam-ratchets.mjs` caps them)
@@ -565,14 +593,16 @@ enum FileDrag {
         let record = { (node: NodeView) in records[ObjectIdentifier(node)] ?? node.dragLine(at(node, point, in: window, previous)) }
         let enters = next.filter { node in node.handlers.contains("dragenter") && !before.contains(where: { $0 === node }) }
             .map { ($0, record($0), Shown($0)) }
-        let leaves = before.filter { node in !next.contains(where: { $0 === node }) }.map { node -> (NodeView, String, Shown, String) in
+        let leaves: [LeaveRecord] = before.filter { node in !next.contains(where: { $0 === node }) }.compactMap { node in
             let key = ObjectIdentifier(node)
-            let types = leavingTypes[key] ?? visitTypes.removeValue(forKey: key) ?? currentTypesJSON
-            return (node, record(node), Shown(node), types)
+            let types = visitTypes.removeValue(forKey: key) ?? currentTypesJSON
+            let enter = sentEnters.removeValue(forKey: key)
+            guard held.remove(key) == nil, node.handlers.contains("dragleave") else { return nil }
+            return LeaveRecord(node: node, line: record(node), renewals: node.renewals, typesJSON: leavingTypes[key] ?? types, enter: enter)
         }
-        for node in before where !next.contains(where: { $0 === node }) { visitTypes[ObjectIdentifier(node)] = nil }
         let enterable = { (node: NodeView, shown: Shown) in
-            Shown(node) == shown && !node.inert && !node.disabled && node.handlers.contains("dragenter")
+            Shown(node) == shown && node.presenter?.views[node.id] === node
+                && !node.inert && !node.disabled && node.handlers.contains("dragenter")
         }
         for (node, line, shown) in enters where Shown(node) == shown {
             visitTypes[ObjectIdentifier(node)] = currentTypesJSON
@@ -580,28 +610,27 @@ enum FileDrag {
             guard enterable(node, shown) else { entered.removeAll { $0 === node }; visitTypes[ObjectIdentifier(node)] = nil; continue }
             own?.starting()
             guard enterable(node, shown) else { entered.removeAll { $0 === node }; visitTypes[ObjectIdentifier(node)] = nil; continue }
-            node.presenter?.mouseEvent(node.id, 55, line + "\n" + currentTypesJSON)
+            hearEnter(node, line + "\n" + currentTypesJSON) { enterable($0, shown) }
         }
-        for node in next where !before.contains(where: { $0 === node }) {
+        for node in entered where !before.contains(where: { $0 === node }) {
             let key = ObjectIdentifier(node)
             if visitTypes[key] == nil { visitTypes[key] = currentTypesJSON }
             if waiting[Shown(node)] != nil && !node.handlers.contains("dragenter") && node.handlers.contains("dragover") {
                 held.insert(key)
             }
         }
-        if deferLeaves {
-            return leaves.compactMap { node, line, shown, typesJSON in
-                guard Shown(node) == shown, held.remove(ObjectIdentifier(node)) == nil, node.handlers.contains("dragleave") else { return nil }
-                return LeaveRecord(node: node, line: line, renewals: shown.renewals, typesJSON: typesJSON)
-            }
-        }
-        for (node, line, shown, typesJSON) in leaves where Shown(node) == shown {
-            if held.remove(ObjectIdentifier(node)) != nil || !node.handlers.contains("dragleave") { continue }
+        if deferLeaves { return leaves }
+        for record in leaves {
             own?.starting()
-            guard Shown(node) == shown, node.presenter?.views[node.id] === node, node.handlers.contains("dragleave") else { continue }
-            node.presenter?.mouseEvent(node.id, 56, line + "\n" + typesJSON)
+            leave([record])
         }
         return []
+    }
+
+    private static func hearEnter(_ node: NodeView, _ line: String, still: @escaping (NodeView) -> Bool) {
+        let enter = DragEnterDelivery()
+        sentEnters[ObjectIdentifier(node)] = enter
+        node.presenter?.dragHoverEvent(node, 55, line, enter: enter, still: still)
     }
 
     private static func at(_ node: NodeView, _ point: NSPoint, in window: NSWindow?, _ previous: (NSPoint, NSWindow?)) -> NSPoint {
@@ -629,7 +658,9 @@ enum FileDrag {
         }
         let typesJSON = visitTypes[ObjectIdentifier(node)] ?? offer?.typesJSON ?? "[]"
         visitTypes[ObjectIdentifier(node)] = typesJSON
-        node.presenter?.mouseEvent(node.id, 55, (record ?? node.dragLine(point)) + "\n" + typesJSON)
+        hearEnter(node, (record ?? node.dragLine(point)) + "\n" + typesJSON) {
+            !$0.inert && !$0.disabled && $0.handlers.contains("dragenter")
+        }
     }
 
     static func waits(_ nodes: [Shown]) {
@@ -722,7 +753,7 @@ enum FileDrag {
     /// drag; `[]` when Exact refuses it over a field it owns, such as one whose own node declares `drop`,
     /// and the field then calls no `super`; `nil` when Exact leaves the drag alone, and a field that keeps
     /// its native editing calls `super`.
-    static func moved(_ view: NSView, _ info: NSDraggingInfo) -> NSDragOperation? {
+    package static func moved(_ view: NSView, _ info: NSDraggingInfo) -> NSDragOperation? {
         let liveOffer = inspectOffer(info)
         let point = info.draggingLocation
         let resolved = resolve(view, at: point, in: view.window, offer: liveOffer)
@@ -862,7 +893,7 @@ enum FileDrag {
             own?.starting()
             guard hears(node, shown) else { continue }
             heard[ObjectIdentifier(node)] = payload
-            node.presenter?.mouseEvent(node.id, 71, payload)
+            node.presenter?.dragHoverEvent(node, 71, payload) { hears($0, shown) }
         }
         if let clip = edgeScrollClip { followEditorEdgeScroll(over: hit(at: point, in: window), at: point, offer: liveOffer, continuing: clip) }
     }
@@ -885,7 +916,7 @@ enum FileDrag {
         edgeScrollClock = nil
     }
 
-    static func exited(_ view: NSView, _ info: NSDraggingInfo?) {
+    package static func exited(_ view: NSView, _ info: NSDraggingInfo?) {
         subsetApplied[ObjectIdentifier(view)] = nil
         guard let info, carries(info), sequence == info.draggingSequenceNumber, reporter.map({ $0 === view }) != false else { return }
         turn &+= 1
@@ -903,7 +934,7 @@ enum FileDrag {
     /// promised files still coming; false when Exact owned the target or the field, and refused the drop
     /// or failed it; `nil` when no node claimed it, and a native field may run `super.performDragOperation`
     /// and settle `OwnDrag`.
-    static func perform(_ view: NSView, _ info: NSDraggingInfo) -> Bool? {
+    package static func perform(_ view: NSView, _ info: NSDraggingInfo) -> Bool? {
         turn &+= 1
         lookEnded()
         subsetApplied[ObjectIdentifier(view)] = nil
@@ -915,19 +946,19 @@ enum FileDrag {
         let resolved = resolve(view, at: point, in: view.window, offer: liveOffer)
         let target = resolved.winner
         let line = target?.dragLine(point)
-        let targetRenewals = target?.renewals
+        let targetId = target?.id
+        let targetShown = target.map(Shown.init)
         let now = carried ? resolved.chain : entered
         let records = Dictionary((now + entered).map { (ObjectIdentifier($0), $0.dragLine(at($0, point, in: view.window, previous))) },
                                  uniquingKeysWith: { first, _ in first })
         let renewals = Dictionary(now.map { (ObjectIdentifier($0), $0.renewals) }, uniquingKeysWith: { first, _ in first })
         followOwn(info)
         offer = liveOffer
-        // Hold the leaves of the nodes the release crossed, such as a sibling's, until the drop is delivered
-        // or its promises start, so that the sibling's `dragleave` cannot disable the target first (LLP 1094.002 D3)
-        let crossingLeaves: [LeaveRecord] = carried
+        // A synchronous drop runs before the leave of a sibling the release crossed (LLP 1094.002 D3).
+        let crossed: [LeaveRecord] = carried
             ? update(now, at: point, in: view.window, records: records, renewals: renewals, deferLeaves: target != nil)
             : []
-        guard let target, let line else {
+        guard let target, let line, let id = targetId, let takerShown = targetShown else {
             let capturedTypes = visitTypes
             heldEnters(at: point, records: records)
             ended(records: records, leavingTypes: capturedTypes)
@@ -940,46 +971,33 @@ enum FileDrag {
             return nil
         }
 
-        let id = target.id
         let releaseRule = resolved.rule
         let releaseReject = resolved.reject
         let releaseTypes = liveOffer.types
         let releaseTypesJSON = liveOffer.typesJSON
         heldEnters(at: point, records: records)
 
-        // The held crossing leaves and the other nodes' leaves in the release chain
-        var nonOwnerLeaves: [LeaveRecord] = crossingLeaves.filter { $0.node !== target }
-        var seenNonOwners = Set(nonOwnerLeaves.map { ObjectIdentifier($0.node) })
-        var takerLeave: LeaveRecord?
-        for node in entered where node.handlers.contains("dragleave") {
-            let key = ObjectIdentifier(node)
-            let rec = LeaveRecord(
-                node: node,
-                line: records[key] ?? node.dragLine(point),
-                renewals: node.renewals,
-                typesJSON: visitTypes[key] ?? releaseTypesJSON
-            )
-            if node === target { takerLeave = rec }
-            else if seenNonOwners.insert(key).inserted { nonOwnerLeaves.append(rec) }
-        }
-        let takerShown = Shown(target)
         let own = self.own ?? ownDrag(for: info)
-        ended(dropped: true)
+        let claimed = claim(target, records: records, point: point, typesJSON: releaseTypesJSON)
+        var others = crossed.filter { $0.node !== target } + claimed.others
+        func leaveOthers() {
+            let owed = others
+            others.removeAll()
+            leave(owed)
+        }
 
         // Land `OwnDrag` once for this `loads()`, in the completion's `defer` (LLP 1094.002 D4)
         own?.loads()
-        var landed: Bool?, delayed = false
+        var landed: Bool?, delayed = false, loading = true
         receive(info, rule: releaseRule, reject: releaseReject, for: target.presenter?.session) { files, text, url, items in
+            loading = false
             own?.starting()
-            let live = target.presenter?.views[id] === target && target.renewals == targetRenewals && target.handlers.contains("drop")
+            let live = target.presenter?.views[id] === target && Shown(target) == takerShown && target.handlers.contains("drop")
                 && !target.inert && !target.disabled
             let settled: (Bool) -> Void = { delivered in
                 defer { own?.landed(delivered: delivered) }
-                if !delayed {
-                    // The taker's `drop` ran at once: send the other nodes their leaves after it (LLP 1094.002 D3)
-                    if !nonOwnerLeaves.isEmpty { leave(nonOwnerLeaves) }
-                }
-                if !delivered, let takerLeave {
+                leaveOthers()
+                if !delivered, let takerLeave = claimed.taker {
                     leave([takerLeave])
                 }
                 if delayed { lands([takerShown]) }
@@ -988,18 +1006,20 @@ enum FileDrag {
             if live { target.drop(files, text: text, url: url, types: releaseTypes, items: items, line: line, settled: settled) } else { settled(false) }
         }
         guard let landed else {
-            // Promised files still coming, which `receive` has asked for, or a drop waiting for the batch
-            // being applied: hold the taker in `waiting`, and send the other nodes their leaves on this turn (LLP 1094.002 D3)
             delayed = true
             waits([takerShown])
-            if !nonOwnerLeaves.isEmpty { leave(nonOwnerLeaves) }
+            // Promises start before these leaves. An in-hand payload keeps drop-first order even across a batch.
+            if loading && !others.isEmpty {
+                own?.starting()
+                leaveOthers()
+            }
             return true
         }
         return landed
     }
 
     /// Settles a drop no node claimed on a destination other than a field (`DropClipView`, `NodeView`)
-    static func unclaimedDrop(_ info: NSDraggingInfo) {
+    package static func unclaimedDrop(_ info: NSDraggingInfo) {
         ownDrag(for: info)?.dropped(delivered: false)
     }
 
@@ -1039,7 +1059,7 @@ enum FileDrag {
 
     /// A field's `prepareForDragOperation`: true when Exact takes the drag, false when Exact refuses
     /// it and the field calls no `super`, and `nil` when the field handles it natively
-    static func prepare(_ view: NSView, _ info: NSDraggingInfo) -> Bool? {
+    package static func prepare(_ view: NSView, _ info: NSDraggingInfo) -> Bool? {
         let liveOffer = inspectOffer(info)
         let resolved = resolve(view, at: info.draggingLocation, in: view.window, offer: liveOffer)
         if resolved.verdict == .copy { return true }
@@ -1050,9 +1070,26 @@ enum FileDrag {
     /// Each node hears its `dragleave` while still mounted (`presenter.views[id]`) and
     /// showing the same item (`renewals`) (LLP 1094.002 D3)
     static func leave(_ leaves: [LeaveRecord]) {
-        for rec in leaves where rec.node.presenter?.views[rec.node.id] === rec.node && rec.node.renewals == rec.renewals && rec.node.handlers.contains("dragleave") {
-            rec.node.presenter?.mouseEvent(rec.node.id, 56, rec.line + "\n" + rec.typesJSON)
+        for rec in leaves where rec.node.renewals == rec.renewals {
+            rec.node.presenter?.dragHoverEvent(rec.node, 56, rec.line + "\n" + rec.typesJSON, leaveAfter: rec.enter) {
+                $0.handlers.contains("dragleave")
+            }
         }
+    }
+
+    /// Close the hover chain before running any release action. Only a failed delivery owes the taker's leave.
+    static func claim(
+        _ target: NodeView, records: [ObjectIdentifier: String], point: NSPoint, typesJSON: String
+    ) -> (others: [LeaveRecord], taker: LeaveRecord?) {
+        var others: [LeaveRecord] = [], taker: LeaveRecord?
+        for node in entered where node.handlers.contains("dragleave") {
+            let key = ObjectIdentifier(node)
+            let record = LeaveRecord(node: node, line: records[key] ?? node.dragLine(point),
+                                     renewals: node.renewals, typesJSON: visitTypes[key] ?? typesJSON, enter: sentEnters[key])
+            if node === target { taker = record } else { others.append(record) }
+        }
+        ended(dropped: true)
+        return (others, taker)
     }
 
     // MARK: Reading at release, as `dropAccept` admits (LLP 1094.002 D1, D4)
@@ -1279,11 +1316,12 @@ enum FileDrag {
         let key = ObjectIdentifier(view)
         entered.removeAll { $0 === view }
         visitTypes[key] = nil
+        sentEnters[key] = nil
         held.remove(key)
         waiting = waiting.filter { $0.key.view != key }
     }
 
-    static func ended(_ info: NSDraggingInfo) {
+    package static func ended(_ info: NSDraggingInfo) {
         SpringLoadMac.ended(sequence: info.draggingSequenceNumber)
         savedDragImages[info.draggingSequenceNumber] = nil
         subsetApplied.removeAll()
@@ -1291,7 +1329,7 @@ enum FileDrag {
         ended()
     }
 
-    static func ended(dropped: Bool = false, excluding taker: NodeView? = nil, records: [ObjectIdentifier: String] = [:], leavingTypes: [ObjectIdentifier: String] = [:]) {
+    static func ended(dropped: Bool = false, records: [ObjectIdentifier: String] = [:], leavingTypes: [ObjectIdentifier: String] = [:]) {
         turn &+= 1
         let endedSeq = sequence
         own = nil
@@ -1303,15 +1341,11 @@ enum FileDrag {
         if dropped {
             entered = []
             visitTypes = [:]
-        } else {
-            if let taker {
-                entered.removeAll { $0 === taker }
-                visitTypes[ObjectIdentifier(taker)] = nil
-            }
-            if !entered.isEmpty {
-                update([], at: last, in: lastWindow, records: records, leavingTypes: leavingTypes)
-                visitTypes = [:]
-            }
+            sentEnters = [:]
+        } else if !entered.isEmpty {
+            update([], at: last, in: lastWindow, records: records, leavingTypes: leavingTypes)
+            visitTypes = [:]
+            sentEnters = [:]
         }
     }
 

@@ -4,6 +4,30 @@ use crate::code::{self, Scope};
 use std::fmt::Write as _;
 
 impl Em<'_> {
+    pub(super) fn init_slice_nodes(&mut self) {
+        self.slice_nodes = super::sites::sliceable_nodes(
+            self.plan,
+            self.sites,
+            &self.parts,
+            &self.panels,
+            &self.routes,
+            self.portals,
+            |n| self.answers.status_owner(n),
+        );
+    }
+
+    pub(super) fn take_parts(
+        &mut self,
+        i: u32,
+    ) -> Result<exact_web::host::template::Parts, String> {
+        if i == self.sites.root {
+            self.parts[i as usize].clone()
+        } else {
+            self.parts[i as usize].take()
+        }
+        .ok_or_else(|| "no parts".into())
+    }
+
     pub(super) fn control_site(&mut self, scope: &Scope, i: u32, elem: &str) {
         if scope.frames.iter().any(|f| f.item.is_some())
             && exact_runner::rows::replay_control(
@@ -28,11 +52,22 @@ impl Em<'_> {
         parent: &str,
         scope: &Scope,
     ) -> Result<(), String> {
-        if !self
-            .repeated_nodes
+        let slice = self
+            .slice_nodes
             .get(node as usize)
-            .is_some_and(|shape| shape.repeated || shape.slot.is_some())
-        {
+            .copied()
+            .unwrap_or(false);
+        let shape = self.repeated_nodes.get(node as usize);
+        let repeated = shape.is_some_and(|s| s.repeated);
+        let has_slot = shape.is_some_and(|s| s.slot.is_some());
+        if !repeated && !has_slot {
+            if slice {
+                let sl = self.uses.rt("sl");
+                let _ = write!(self.out, "{sl}({parent},p=>{{");
+                self.node(node, "p", scope)?;
+                self.out.push_str("});");
+                return Ok(());
+            }
             return self.node(node, parent, scope).map(|_| ());
         }
         let saved = std::mem::take(&mut self.out);
@@ -49,11 +84,20 @@ impl Em<'_> {
         let body = if let Some(slot) = slot {
             let frame = self.mount_templates.slot_frame(body);
             format!("{frame}{slot}")
+        } else if slice {
+            let sl = self.uses.rt("sl");
+            format!("{sl}(p,p=>{{{body}}});")
         } else {
             body
         };
-        let mount = self.mount_templates.mount("p", body, Some(parent), None);
-        self.out.push_str(&mount);
+        if slice && has_slot {
+            let sl = self.uses.rt("sl");
+            let mount = self.mount_templates.mount("p", body, Some("p"), None);
+            let _ = write!(self.out, "{sl}({parent},p=>{{{mount}}});");
+        } else {
+            let mount = self.mount_templates.mount("p", body, Some(parent), None);
+            self.out.push_str(&mount);
+        }
         Ok(())
     }
 
@@ -106,29 +150,35 @@ impl Em<'_> {
     }
 
     pub(super) fn attrs_js(&self, i: u32, attrs: &[(String, String)], scope: &Scope) -> String {
-        let mut entries: Vec<String> = attrs
-            .iter()
-            .map(|(k, v)| {
-                format!(
-                    "{}:{}",
-                    serde_json::to_string(k).unwrap(),
-                    scope.operand(serde_json::to_string(v).unwrap())
-                )
-            })
-            .collect();
+        if attrs.is_empty() && !self.site_attrs {
+            return "0".to_string();
+        }
+        let mut out = String::with_capacity(attrs.len() * 32 + 24);
+        out.push('{');
+        for (idx, (k, v)) in attrs.iter().enumerate() {
+            if idx != 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{}:{}",
+                serde_json::to_string(k).unwrap(),
+                scope.operand(serde_json::to_string(v).unwrap())
+            );
+        }
         if self.site_attrs {
-            let site = if self.next_local_element.is_some() {
-                self.site_number(scope, i)
+            if !attrs.is_empty() {
+                out.push(',');
+            }
+            out.push_str("\"data-site\":");
+            if self.next_local_element.is_some() {
+                out.push_str(&self.site_number(scope, i));
             } else {
-                serde_json::to_string(&i.to_string()).unwrap()
-            };
-            entries.push(format!("\"data-site\":{site}"));
+                let _ = write!(out, "\"{i}\"");
+            }
         }
-        if entries.is_empty() {
-            "0".to_string()
-        } else {
-            format!("{{{}}}", entries.join(","))
-        }
+        out.push('}');
+        out
     }
 
     pub(super) fn site_number(&self, scope: &Scope, n: u32) -> String {

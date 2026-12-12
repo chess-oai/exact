@@ -61,11 +61,24 @@ extension ExactSession {
     /// `passwords` is replaced.
     func stateReply(_ request: [String: Any] = [:], via export: (ExactRuntime, Int) -> UInt32 = exact_state) -> String {
         var forward = request
+        forward.removeValue(forKey: "mask")
         forward["passwords"] = Owner.shared.callMain { presenter.passwordEditorTexts }
         guard let data = try? JSONSerialization.data(withJSONObject: forward) else {
             return "{\"error\":\"unencodable state request\"}"
         }
         return runtime.ask(export, String(decoding: data, as: UTF8.self))
+    }
+
+    /// Mask every JSON string value in `sections` (a JSON object the host
+    /// appends to `state`) equal to any live password field's value or editor
+    /// text (LLP 1156.001 D6).
+    func maskStateSections(_ sections: String) -> String {
+        let passwords = Owner.shared.callMain { presenter.passwordEditorTexts }
+        guard let data = try? JSONSerialization.data(withJSONObject: passwords) else {
+            return "{\"error\":\"unencodable state request\"}"
+        }
+        let request = "{\"passwords\":" + String(decoding: data, as: UTF8.self) + ",\"mask\":" + sections + "}"
+        return runtime.ask(exact_state, request)
     }
 
     /// A line for the runner's journal (LLP 1012 §3; LLP 1035.001 D6).

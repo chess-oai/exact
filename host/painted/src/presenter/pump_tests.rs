@@ -417,3 +417,173 @@ component App
     let kept = root.join("share/exact/test.exact.unshown/secrets/token");
     assert_eq!(std::fs::read_to_string(kept).unwrap(), "t1");
 }
+
+#[test]
+fn keyed_family_grid_coalesces_replies_with_no_duplicate_wake() {
+    let make_plan = |count: usize| {
+        let rows = count.div_ceil(18);
+        let src = format!(
+            "component App\n  derive keys = range({count})\n  resource files = reply(k) for k in keys key=k as shape number\n  view\n    column\n      for r in range({rows}) key=r\n        row\n          for c in range(18) key=c\n            text `${{match files.at(r * 18 + c) {{ case some(v) => v, case none => 0 }}}}`\n"
+        );
+        contract::compile(&src).unwrap().encode()
+    };
+
+    for (count, first) in [(18usize, 18usize), (40, 32)] {
+        let source = Replies::new();
+        let clock = source.clock.clone();
+        let (mut p, error) = Presenter::boot_with(
+            &make_plan(count),
+            source,
+            (1080., 720.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        let (seq, layouts) = (p.host.runner().seq(), p.host.layout_calls);
+        assert_eq!(p.pump_with_clock(0., true, || clock.get()), None);
+        assert_eq!(
+            p.host.runner().data_ref().parsed,
+            (0..first).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            p.host.runner().seq() - seq,
+            1,
+            "count={count}: ready keyed-family answers must coalesce into 1 commit"
+        );
+        assert_eq!(p.host.layout_calls - layouts, 1);
+        if first == count {
+            assert!(
+                !p.executor.take_wake(),
+                "count={count}: draining all ready replies must not post a duplicate wake"
+            );
+        } else {
+            assert!(
+                p.executor.take_wake(),
+                "count={count}: remaining replies must post one trailing wake"
+            );
+            let (seq2, layouts2) = (p.host.runner().seq(), p.host.layout_calls);
+            assert_eq!(p.pump_with_clock(0., true, || clock.get()), None);
+            assert_eq!(
+                p.host.runner().data_ref().parsed,
+                (0..count).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                p.host.runner().seq() - seq2,
+                1,
+                "remaining {count}-{first} keyed-family answers must coalesce into 1 commit"
+            );
+            assert_eq!(p.host.layout_calls - layouts2, 1);
+            assert!(
+                !p.executor.take_wake(),
+                "final empty drain must not post a duplicate wake"
+            );
+        }
+    }
+}
+
+#[test]
+fn deferred_launch_documents_settle_sampled_clock_and_connect_hatches_on_display_complete() {
+    use exact_runner::{DataError, Value};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Default)]
+    struct ClockBumpingData {
+        wall_ms: Rc<Cell<f64>>,
+        active: bool,
+    }
+    impl DataSource for ClockBumpingData {
+        fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+            self.wall_ms.set(self.wall_ms.get().max(10.01));
+            match name {
+                "loadConfig" => Ok(Value::str("ok")),
+                _ => Err(DataError::UnknownSource(name.into())),
+            }
+        }
+        fn activate(&mut self) -> Result<(), DataError> {
+            self.active = true;
+            Ok(())
+        }
+        fn ready(&self) -> bool {
+            self.active
+        }
+    }
+
+    thread_local! {
+        static HATCHES_CONNECTED: Cell<u32> = const { Cell::new(0) };
+    }
+    struct CountedHatches;
+    impl Default for CountedHatches {
+        fn default() -> Self {
+            HATCHES_CONNECTED.with(|n| n.set(n.get() + 1));
+            Self
+        }
+    }
+    impl crate::Hatches for CountedHatches {}
+    HATCHES_CONNECTED.with(|n| n.set(0));
+
+    let plan = crate::test_plan(
+        r#"component App
+  resource cfg = loadConfig() as shape string else empty()
+  state focused = "before"
+  state opened = ""
+  action onFocus
+    focused = "after"
+  action moveFocus
+    focus("editor")
+  action open(path: string)
+    opened = focused
+  task target mount
+    after(10, moveFocus)
+  view
+    column
+      input testId="open-file" change=open
+      input id="editor" focus=onFocus
+"#,
+    );
+    let wall_ms = Rc::new(Cell::new(9.99));
+    let data = ClockBumpingData {
+        wall_ms: wall_ms.clone(),
+        active: false,
+    };
+    let (mut p, err) = Presenter::boot_with_fixture_fonts(
+        &plan,
+        data,
+        (200., 100.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(err.is_none(), "{err:?}");
+    let clock = wall_ms.clone();
+    p.set_live_clock(Some(Rc::new(move || clock.get())));
+    p.presents_pictures(true);
+    p.defer_launch_documents(true);
+    p.set_hatches(Some(crate::hatches::install::<CountedHatches>(&[])));
+    p.open_document_when_active("launch.md".into());
+
+    let frame = p.display_frame().expect("first frame");
+    assert!(p.display_complete(&frame));
+    assert_eq!(p.data_state(), 1);
+    assert_eq!(HATCHES_CONNECTED.with(Cell::get), 1);
+    // Deferred launch document stays queued across activation until settle_turn completes.
+    assert!(p.has_pending_launch_documents());
+    assert_eq!(p.host.runner().slot("opened"), Some(&Value::str("")));
+
+    let mut budget = Presenter::<ClockBumpingData>::TURN_SETTLE_PASSES;
+    let mut warnings = Vec::new();
+    assert!(
+        p.settle_turn(9.99, &mut budget, ClockBumpingData::default, |w| {
+            if let Some(w) = w {
+                warnings.push(w);
+            }
+        })
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(p.deliver_next_launch_document());
+    assert!(!p.has_pending_launch_documents());
+    assert_eq!(p.host.runner().slot("opened"), Some(&Value::str("after")));
+}

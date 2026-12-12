@@ -1,8 +1,10 @@
 //! A design token edited while the app runs (LLP 1121 D7, D13): the rows
-//! that read it are set again from their text in their own tuple, with no
-//! tree visited and no binding evaluated; a colour row so set moves no
-//! geometry, so the commit paints. A token that overrides a role sets the
-//! session's overrides too (stage 5), which its host re-presents.
+//! that read it and took their text are set again from it in their own
+//! tuple, with no tree visited and no binding evaluated; a colour row so set
+//! moves no geometry, so the commit paints. An edit that a row refuses, or
+//! that a row refused before read, visits the tree as `setMode` does. A
+//! token that overrides a role sets the session's overrides too (stage 5),
+//! which its host re-presents.
 
 use super::{DataSource, Runner, RunnerError};
 use exact_kernel::{CommitReceipt, Op, StyleProps};
@@ -22,7 +24,10 @@ impl<D: DataSource> Runner<D> {
 
     /// Edit several tokens as [`set_token`](Self::set_token) does one, in
     /// one commit (a live batch, LLP 1121 stage 4). Nothing is set when any
-    /// is refused.
+    /// is refused. When a row refuses its text now, or a row whose text read
+    /// one was refused it before, the commit visits the tree in every tuple,
+    /// as `setMode` does, and the second value counts the refused rows too.
+    /// A row whose colour a full wide table refuses keeps its value.
     pub fn set_tokens(
         &mut self,
         edits: &[(&str, &str, &[&str])],
@@ -70,21 +75,30 @@ impl<D: DataSource> Runner<D> {
         if !roles.is_empty() {
             self.roles().set(&roles);
         }
-        let mut patches: Vec<(exact_kernel::ViewId, Box<StyleProps>)> = Vec::new();
-        let mut set = 0;
         // A retired view is not set: the index forgets it with the rest.
         let kernel = &self.kernel;
-        let mut rows: Vec<_> = self
-            .ids
-            .theme
-            .rows()
-            .filter(|(view, r)| r.tokens & bits != 0 && kernel.node(*view).is_some())
+        let live = |view| kernel.node(view).is_some();
+        let mut rows: Vec<_> = (self.ids.theme.rows())
+            .filter(|(view, r)| r.tokens & bits != 0 && live(*view))
             .collect();
         rows.sort_by_key(|(view, r)| (*view, r.style as u16));
+        // Which text a row takes decides what its node passes on: the text
+        // its children inherit, whether a boundary's implied row stands
+        // under its own (D7). The index keeps texts, not those choices, so
+        // an edit that a row refuses, or that a row refused before read
+        // (which it may take now), visits the tree as `setMode` does: every
+        // themed row is set in its own tuple, and one refused is cleared and
+        // named in the journal. A colour a full wide table refuses is no
+        // such refusal: the row keeps its value, which the table journals
+        // and `apply_live` reports (stage 4).
+        let refused = self.ids.theme.refuses(bits, live);
+        let mut visit = refused > 0;
+        let mut patches: Vec<(exact_kernel::ViewId, Box<StyleProps>)> = Vec::new();
+        let mut set = 0;
         // What each row reads as set again, kept beside what it read.
         let mut reads = Vec::with_capacity(rows.len());
         exact_kernel::style::theme::take_named();
-        for (view, row) in rows {
+        for &(view, row) in rows.iter().filter(|_| refused == 0) {
             let at = match patches.last_mut() {
                 Some((v, p)) if *v == view => p,
                 _ => {
@@ -93,14 +107,25 @@ impl<D: DataSource> Runner<D> {
                 }
             };
             let _tuple = Tuple::new(row.tuple);
+            let full = exact_kernel::style::wide::refusals();
             if crate::bridge::set_plan_style(at, row.style as u16, &row.text, &self.plan).is_ok() {
                 match row.written {
                     true => at.written.set(row.style),
                     false => at.written.clear(row.style),
                 }
                 set += 1;
+            } else if exact_kernel::style::wide::refusals() == full {
+                visit = true;
+                break;
             }
             reads.push((view, row.style, exact_kernel::style::theme::take_named()));
+        }
+        if visit {
+            let set = rows.len() + refused;
+            self.ids.theme.moved = true;
+            let receipt = self.commit_again(Vec::new(), "a token edit")?;
+            self.refresh_surface_colors();
+            return Ok((receipt, set));
         }
         for (view, style, tokens) in reads {
             self.ids.theme.also_read(view, style, tokens);
@@ -131,8 +156,8 @@ impl<D: DataSource> Runner<D> {
         // A Markdown node's faces that read one, read again in their own
         // tuple (LLP 1045.000 D2), as a row is. Faces the edit leaves with a
         // colour that is none, where the faces as set took it, keep their
-        // old value, as a row its parse refuses does, and the journal names
-        // it; a colour the faces as set refused is refused again silently.
+        // old value, and the journal names it; a colour the faces as set
+        // refused is refused again silently.
         let mut faces: Vec<_> = self
             .ids
             .theme

@@ -161,3 +161,51 @@ test.skipIf(process.platform === 'win32')('physicalPath resolves POSIX paths wit
     assert.equal(paths.physicalPath(''), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('checkout Git lookups ignore ambient repository-selection env while keeping Git config controls (#3152)', async () => {
+  const { checkoutLine, commitMismatchWarning } = await import('./app-cli.mjs');
+  const parent = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-git-iso-')));
+  const checkoutRepo = resolve(parent, 'checkout'), appRepo = resolve(parent, 'app');
+  const initRepo = (dir, msg) => {
+    mkdirSync(dir, { recursive: true });
+    const run = (...args) => {
+      const r = spawnSync('git', ['-C', dir, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    run('init', '-q');
+    run('commit', '--allow-empty', '-qm', msg);
+    return run('rev-parse', 'HEAD');
+  };
+  const saved = Object.fromEntries(
+    ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_CONFIG_PARAMETERS'].map(k => [k, process.env[k]]),
+  );
+  try {
+    const checkoutSha = initRepo(checkoutRepo, 'checkout');
+    const appSha = initRepo(appRepo, 'app');
+    assert.notEqual(checkoutSha, appSha);
+    process.env.GIT_DIR = resolve(appRepo, '.git');
+    process.env.GIT_WORK_TREE = appRepo;
+    process.env.GIT_COMMON_DIR = resolve(appRepo, '.git');
+    process.env.GIT_OBJECT_DIRECTORY = resolve(appRepo, '.git/objects');
+    process.env.GIT_CONFIG_PARAMETERS = "'core.abbrev=9'";
+
+    const cleaned = paths.checkoutGitEnv(process.env);
+    assert.equal(cleaned.GIT_DIR, undefined);
+    assert.equal(cleaned.GIT_WORK_TREE, undefined);
+    assert.equal(cleaned.GIT_COMMON_DIR, undefined);
+    assert.equal(cleaned.GIT_OBJECT_DIRECTORY, undefined);
+    assert.equal(cleaned.GIT_CONFIG_PARAMETERS, "'core.abbrev=9'");
+
+    assert.equal(paths.checkoutHead(checkoutRepo), checkoutSha);
+    assert.equal(checkoutLine(checkoutRepo), `Exact checkout: ${checkoutRepo} at ${checkoutSha.slice(0, 9)}`);
+    assert.equal(commitMismatchWarning(checkoutSha, checkoutRepo), null);
+    assert.match(commitMismatchWarning(appSha, checkoutRepo) ?? '', new RegExp(`at ${checkoutSha.slice(0, 9)}`));
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(parent, { recursive: true, force: true });
+  }
+});

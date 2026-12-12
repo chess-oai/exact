@@ -782,7 +782,7 @@ fn change_cycles(c: &Component) -> Vec<AnalyzeError> {
     // `sends` holds the mutations a body sends. Only a send runs a mutation's refreshes and
     // `then`; assigning its result slot writes the slot and nothing more.
     fn effects<'a>(body: &'a [Stmt], out: &mut BTreeSet<&'a str>, sends: &mut BTreeSet<&'a str>) {
-        for s in body {
+        for s in Stmt::walk(body) {
             match s {
                 Stmt::Send { target, .. } => {
                     out.insert(target);
@@ -793,17 +793,6 @@ fn change_cycles(c: &Component) -> Vec<AnalyzeError> {
                 | Stmt::Refresh { target, .. } => {
                     out.insert(target);
                 }
-                Stmt::If {
-                    then, otherwise, ..
-                } => {
-                    effects(then, out, sends);
-                    effects(otherwise, out, sends);
-                }
-                Stmt::Match { some, none, .. } => {
-                    effects(&some.1, out, sends);
-                    effects(none, out, sends);
-                }
-                Stmt::Call { body, .. } => effects(body, out, sends),
                 _ => {}
             }
         }

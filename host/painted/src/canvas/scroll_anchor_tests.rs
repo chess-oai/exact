@@ -20,7 +20,12 @@ fn open_anchor_card_bypasses_grouped_scroll_shift_and_tracks_or_flips() {
     let mut p = boot(&crate::test_plan(source));
     p.serve_overlays();
     paint(&mut p);
-    let list = named(&p, "list");
+    let list = p
+        .host()
+        .kernel()
+        .node_by_key(p.host().kernel().find_by_test_id("list")[0])
+        .unwrap()
+        .id;
     let card = named(&p, "card");
     let mut before_open = Painted::capture(&p).unwrap();
     assert!(before_open.groups.iter().any(|(id, _)| *id == list));
@@ -142,5 +147,72 @@ fn scrolling_paragraph_is_not_grouped_and_repaints_anchored_card_on_canvas() {
     assert!(
         ((at_0.1 - at_12.1) - 12.).abs() < 0.01,
         "card must track scrolling paragraph on Canvas: at_12={at_12:?}, at_0={at_0:?}"
+    );
+}
+
+#[derive(Default)]
+struct FirstPixelLabel {
+    ready: bool,
+}
+impl exact_runner::DataSource for FirstPixelLabel {
+    fn ready(&self) -> bool {
+        self.ready
+    }
+    fn activate(&mut self) -> Result<(), exact_runner::DataError> {
+        self.ready = true;
+        Ok(())
+    }
+    fn query(
+        &mut self,
+        _: &str,
+        _: &[exact_runner::Value],
+    ) -> Result<exact_runner::Value, exact_runner::DataError> {
+        Ok(exact_runner::Value::str("Loaded"))
+    }
+}
+
+#[test]
+fn commit_inside_display_complete_prevents_shifting_pre_commit_picture() {
+    let source = r##"component App
+  resource label = label() as shape string
+  view
+    main width="100%" height="100%"
+      scroll testId="list" width=200 height=200
+        text label testId="label" height=40 flex-shrink=0
+        box height=500 flex-shrink=0
+"##;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        FirstPixelLabel::default(),
+        (200., 200.),
+        1.,
+        Default::default(),
+        PainterChoice::Canvas,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let list = p
+        .host()
+        .kernel()
+        .node_by_key(p.host().kernel().find_by_test_id("list")[0])
+        .unwrap()
+        .id;
+    let painted_epoch = p.host().kernel().epoch();
+    let frame = p.display_frame().unwrap();
+    // First-pixel activation inside `display_complete` commits the resource answer.
+    assert!(p.display_complete(&frame));
+    super::super::FINISHED.with(|f| f.borrow_mut().take());
+    assert_ne!(
+        p.host().kernel().epoch(),
+        painted_epoch,
+        "display_complete must commit newly available data"
+    );
+    let mut painted = Painted::capture(&p).unwrap();
+    let hit = p.reader_under(30., 30., 1.);
+    let rev = hit[5] as u32;
+    assert_eq!(p.reader_scrolled(list, (0., 40.), rev), Some((0., 40.)));
+    assert!(
+        painted.shift(&mut p, None, 1., false).is_none(),
+        "shift must refuse to move a picture painted before display_complete's commit"
     );
 }

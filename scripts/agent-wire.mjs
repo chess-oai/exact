@@ -6,12 +6,15 @@ import { promisify } from 'node:util';
 import { crashSummary } from '../host/apple/devices.mjs';
 import { MalformedOperation } from './agent-keys.mjs';
 
-/** simctl can inherit a console FIFO left by an interrupted launch. Retry that exit once. */
-export function simulatorConsole(spawn, hostLines, onProcess) {
+const STALE_FIFO_ERROR = /Unable to establish FIFO[\s\S]*launch_console[\s\S]*(?:Error 17|File exists)/i;
+const STALE_FIFO_PATH = /Unable to establish FIFO(?: at)?\s+([^\n:]*launch_console-\d+-\d+)/i;
+
+/** simctl can inherit a console FIFO left by an interrupted launch. Clean up its FIFOs on exit and retry that exit once. */
+export function simulatorConsole(spawn, hostLines, onProcess, { onClose, onRetry } = {}) {
   const launch = { process: null, done: false, exited: null, pid: null };
-  let retried = false, output = '';
+  let retried = false, output = '', lineStart = 0;
   const start = () => {
-    launch.done = false; launch.pid = null; output = '';
+    launch.done = false; launch.pid = null; output = ''; lineStart = hostLines.length;
     const child = launch.process = spawn();
     onProcess?.(child);
     for (const stream of [child.stdout, child.stderr]) stream.on('data', data => {
@@ -23,11 +26,19 @@ export function simulatorConsole(spawn, hostLines, onProcess) {
         if (line && !/^com\.exact\.\w+: \d+$/.test(line)) hostLines.push('app: ' + line);
       }
     });
-    launch.exited = new Promise(resolve => child.on('close', (code, signal) => { launch.done = true; resolve({ code, signal }); }));
+    launch.exited = new Promise(resolve => child.on('close', (code, signal) => {
+      launch.done = true;
+      try { onClose?.(child.pid, output); } catch {}
+      resolve({ code, signal });
+    }));
   };
   launch.retry = () => {
-    if (!launch.done || retried || !/Unable to establish FIFO[\s\S]*launch_console[\s\S]*File exists/i.test(output)) return false;
-    retried = true; start(); return true;
+    if (!launch.done || retried || !STALE_FIFO_ERROR.test(output)) return false;
+    retried = true;
+    const fifoPath = STALE_FIFO_PATH.exec(output)?.[1] ?? null;
+    hostLines.length = lineStart;
+    try { onRetry?.(fifoPath, output); } catch {}
+    start(); return true;
   };
   start(); return launch;
 }

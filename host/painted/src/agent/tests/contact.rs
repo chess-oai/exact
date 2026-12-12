@@ -233,7 +233,8 @@ fn a_finger_drag_off_a_button_tracks_to_lift_while_cancelling_the_page_target() 
         assert_eq!(p.pointer_kind(), PointerKind::Mouse);
     }
 
-    // 4) A target removed by a 5 ms task between down and move still finishes cleanly through up.
+    // 4) A pressed child removed by a 5 ms task between down and move keeps its mounted ancestor's
+    // drag alive through pointermove and pointerup while suppressing the removed button's press (#2778).
     let mut p = boot(SOURCE, (400., 300.));
     let (save, arm) = (view(&p, "save"), view(&p, "arm"));
     assert!(
@@ -261,8 +262,12 @@ fn a_finger_drag_off_a_button_tracks_to_lift_while_cancelling_the_page_target() 
     assert_eq!(p.interaction_hold(), None);
     let slots = parse(handle(&mut p, r#"{"op":"state"}"#))["slots"].clone();
     assert_eq!(
-        (slots["held"].as_bool(), slots["log"].as_str()),
-        (Some(false), Some("d:touch;c:touch;"))
+        (
+            slots["count"].as_f64(),
+            slots["held"].as_bool(),
+            slots["log"].as_str()
+        ),
+        (Some(0.), Some(false), Some("d:touch;m:touch;u:touch;"))
     );
     let again = parse(handle(
         &mut p,

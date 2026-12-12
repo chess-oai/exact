@@ -52,6 +52,10 @@ enum Field {
     Time2Digit12Periods,
     Time2Digit23,
     Time2Digit23Periods,
+    WeekdaysShort,
+    WeekdaysNarrow,
+    Months,
+    MonthsShort,
 }
 
 struct Record<'a>(Vec<&'a str>);
@@ -153,7 +157,20 @@ pub(super) fn formatting(
             let style = style(2)?;
             let wall = super::date_wall(args.first()?, num(1)?);
             match (style, wall) {
-                (_, None) if matches!(style, "medium" | "month-year" | "month-day" | "iso") => {
+                (_, None)
+                    if matches!(
+                        style,
+                        "medium"
+                            | "month-year"
+                            | "month-day"
+                            | "weekday"
+                            | "weekday-short"
+                            | "weekday-narrow"
+                            | "month"
+                            | "month-short"
+                            | "iso"
+                    ) =>
+                {
                     String::new()
                 }
                 ("medium", Some(wall)) => date(&r, wall, Field::Medium, Field::MediumNames),
@@ -161,6 +178,11 @@ pub(super) fn formatting(
                     date(&r, wall, Field::MonthYear, Field::MonthYearNames)
                 }
                 ("month-day", Some(wall)) => date(&r, wall, Field::MonthDay, Field::MonthDayNames),
+                ("weekday", Some(wall)) => weekday(&r, wall, Field::Weekdays),
+                ("weekday-short", Some(wall)) => weekday(&r, wall, Field::WeekdaysShort),
+                ("weekday-narrow", Some(wall)) => weekday(&r, wall, Field::WeekdaysNarrow),
+                ("month", Some(wall)) => month(&r, wall, Field::Months),
+                ("month-short", Some(wall)) => month(&r, wall, Field::MonthsShort),
                 // `toISOString`'s, in every locale.
                 ("iso", Some(wall)) => super::date(wall, super::Style::Iso),
                 _ => return None,
@@ -405,6 +427,16 @@ fn fill(r: &Record<'_>, template: &str, wall: f64, names: &str, periods: &str) -
 
 fn date(r: &Record<'_>, wall: f64, template: Field, names: Field) -> String {
     fill(r, r.get(template), wall, r.get(names), "")
+}
+
+fn weekday(r: &Record<'_>, wall: f64, field: Field) -> String {
+    let days = (wall / 86_400_000.0).floor() as i64;
+    r.item(field, (days + 4).rem_euclid(7) as usize).to_owned()
+}
+
+fn month(r: &Record<'_>, wall: f64, field: Field) -> String {
+    let (_, month, _) = civil((wall / 86_400_000.0).floor() as i64);
+    r.item(field, month as usize - 1).to_owned()
 }
 
 /// The short time, or with `two_digit` the two-digit hour's, in the hour

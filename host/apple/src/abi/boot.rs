@@ -5,6 +5,14 @@ use crate::launch_preloads::StoreWatch;
 use exact_runner::DataSource;
 use std::sync::Arc;
 
+/// Decode an optional UTF-8 asset root path passed across the C ABI.
+pub fn asset_root_from_bytes(bytes: &[u8]) -> Option<std::path::PathBuf> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TreeBase {
     Empty,
@@ -23,9 +31,41 @@ pub(super) struct PreparedHost<D: DataSource> {
     pub(super) carried_from: Option<exact_runner::Carried>,
     pub(super) booted_faults: Option<exact_runner::FaultSnapshot>,
     pub(super) geometry: crate::host::LaunchGeometry,
+    pub(super) preferences: exact_runner::Preferences,
+    pub(super) tree_base: TreeBase,
 }
 
 impl<D: DataSource> Bridge<D> {
+    /// A pre-boot location; a live session receives dispatch kind 14 or 72 instead.
+    /// A leading U+0001 marks the manifest's `start_url`, which the routes'
+    /// `launch=` may replace (LLP 1038 D5); a leading NUL an internal launch
+    /// (a named window); any other location is an external entry (LLP 1038 D8).
+    pub fn set_launch_location(&mut self, len: usize) {
+        if self.host.is_some() {
+            return;
+        }
+        let raw = String::from_utf8_lossy(&self.input[..len.min(self.input.len())]);
+        if let Some(start) = raw.strip_prefix('\u{1}') {
+            self.start = Some(start.to_owned());
+        } else if self.launch.is_none() {
+            let (loc, external) = match raw.strip_prefix('\0') {
+                Some(s) => (s.to_owned(), false),
+                None => (raw.into_owned(), true),
+            };
+            self.launch = Some(loc);
+            self.launch_facts.external_launch = external;
+        }
+    }
+
+    /// Where a boot launches: the location a link or window gave, else the
+    /// start (LLP 1038 D5).
+    pub(super) fn launch_location(&self) -> &str {
+        self.launch
+            .as_deref()
+            .or(self.start.as_deref())
+            .unwrap_or("/")
+    }
+
     pub(super) fn install_presence(
         &self,
         host: &mut crate::host::Host<D>,
@@ -44,14 +84,7 @@ impl<D: DataSource> Bridge<D> {
         }
     }
 
-    pub(super) fn replace_host(&mut self, mut host: crate::host::Host<D>, batch: String) -> String {
-        // As the session stands now: the app's module may have been prepared
-        // while this candidate waited to commit.
-        if self.should_hold_modules() {
-            host.runner_mut().hold_modules();
-        } else {
-            host.runner_mut().release_modules();
-        }
+    pub(super) fn replace_host(&mut self, host: crate::host::Host<D>, batch: String) -> String {
         if self.host.is_some() {
             // Bump generation under the lock and signal on the same main-queue
             // path as reads so no outgoing worker can enqueue behind the reset.
@@ -60,6 +93,16 @@ impl<D: DataSource> Bridge<D> {
         self.clear_view_bindings();
         let batch = crate::host::Host::ending(self.host.replace(host), batch);
         self.rebind();
+        // As the session stands now: the app's module may have been prepared
+        // while this candidate waited to commit.
+        let hold = self.should_hold_modules();
+        if let Some(host) = self.host.as_mut() {
+            if hold {
+                host.runner_mut().hold_modules();
+            } else {
+                host.runner_mut().release_modules();
+            }
+        }
         batch
     }
 
@@ -106,7 +149,26 @@ impl<D: DataSource> Bridge<D> {
                 }
             }
         }
+        self.launch_facts.cold_entry = None;
         self.replace_host(host, batch)
+    }
+
+    /// Boot from the input buffer's first `len` bytes (a plan the app
+    /// fetched — the dev loop's restart).
+    pub fn prepare_plan(
+        &mut self,
+        len: usize,
+        data: D,
+        hooks: Hooks,
+        width: f32,
+        height: f32,
+    ) -> u32 {
+        self.prepare_plan_with_delivery(len, data, hooks, width, height, None)
+    }
+
+    /// Where bundled assets resolve on disk, for admission sniffing (`link::missing_in`).
+    pub fn set_asset_root(&mut self, root: Option<std::path::PathBuf>) {
+        self.asset_root = root;
     }
 
     /// Prepare with candidate delivery facts, without publishing them globally.
@@ -286,6 +348,7 @@ impl<D: DataSource> Bridge<D> {
         hooks: Hooks,
         width: f32,
         height: f32,
+        sniff_assets: bool,
     ) -> Result<String, String> {
         data.set_document_owner(self.document_owner);
         if let Some(compat) = self.compat {
@@ -335,8 +398,10 @@ impl<D: DataSource> Bridge<D> {
             .host
             .as_ref()
             .map(|host| host.runner().reboot_sequence());
+        let hold_modules = self.should_hold_modules() || self.bound.is_some();
+        let asset_root = sniff_assets.then_some(()).and(self.asset_root.as_deref());
         match exact_runner::time::launching_with(launch, || {
-            Host::boot_stored_after_decode(
+            Host::boot_stored_after_decode_mode(
                 plan,
                 data,
                 measurer,
@@ -348,12 +413,18 @@ impl<D: DataSource> Bridge<D> {
                 self.compat,
                 self.delivery,
                 None,
-                self.launch.as_deref().unwrap_or("/"),
+                self.launch_location(),
                 self.start_on_frame,
                 self.region,
+                None,
+                None,
                 self.links.clone(),
                 fonts.map(|callback| (callback, fonts_ctx)),
+                asset_root,
                 move |runner| {
+                    if hold_modules {
+                        runner.hold_modules();
+                    }
                     if native_timers {
                         runner.use_native_timers(true);
                         runner.set_live_clock(wall.map(preferences::sampler));
@@ -410,6 +481,7 @@ impl<D: DataSource> Bridge<D> {
                     self.launch_facts.claims = None;
                 }
                 let batch = self.replace_host(host, batch);
+                self.launch_facts.cold_entry = None;
                 self.launch_layout.clear_geometry();
                 self.parked.clear();
                 Ok(batch)

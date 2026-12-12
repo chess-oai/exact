@@ -5,9 +5,11 @@
 //! language), Parley's layout scratch, swash's scaler and the glyph images.
 use super::fonts::{self, Registry};
 use super::*;
+#[cfg(test)]
+use fontique::Blob;
 use fontique::{
-    Attributes, Blob, FontStyle, FontWeight, FontWidth, GenericFamily, QueryFamily, QueryStatus,
-    SourceId, SourceInfo, SourceKind,
+    Attributes, FontStyle, FontWeight, FontWidth, GenericFamily, QueryFamily, QueryStatus,
+    SourceInfo, SourceKind,
 };
 use parley::{FontContext, FontData, LayoutContext};
 use swash::scale::{Render, ScaleContext, Source, StrikeWith};
@@ -359,7 +361,11 @@ impl Catalog {
             fonts::set_generic(c, GenericFamily::UiSansSerif, name);
             fonts::set_generic(c, GenericFamily::UiRounded, name);
         }
-        if let Some(name) = monospace_family(c, &generics.mono) {
+        if let Some(name) = monospace_family(
+            c,
+            &generics.mono,
+            monospace_preference(std::env::consts::OS),
+        ) {
             fonts::set_generic(c, GenericFamily::Monospace, &name);
             fonts::set_generic(c, GenericFamily::UiMonospace, &name);
         }
@@ -408,6 +414,10 @@ impl Catalog {
         // Each declared family: its stack, alias, and faces (weight, italic).
         type Staged = Vec<(u16, bool, fontique::FontInfo)>;
         let mut declared: Vec<(usize, bool, String, Staged)> = Vec::new();
+        // A file read whole (a selected generation's, an APK's) is read, and
+        // decoded when WOFF2, once however many stacks name it.
+        type Read = Option<Result<SourceInfo, exact_woff2::Error>>;
+        let mut read: HashMap<&str, Read> = HashMap::new();
         for (stack_index, stack) in plan.stacks.iter().enumerate() {
             for member_id in stack.members.iter() {
                 let member = plan.stack_member(member_id);
@@ -432,21 +442,30 @@ impl Catalog {
                 let mut failed = false;
                 for face_id in family.faces.iter() {
                     let face = plan.face(face_id);
-                    let source = plan.str(face.source);
+                    let name = plan.str(face.source);
                     // A bundled file is mapped when it shapes, not read whole
                     // at boot; a selected generation's bytes are as verified.
-                    let source = match assets.path(source) {
-                        Some(path) => registry.source(&Arc::from(path.as_path())),
-                        None => match assets.read(source) {
-                            Some(bytes) => SourceInfo::new(
-                                SourceId::new(),
-                                SourceKind::Memory(Blob::new(Arc::new(bytes))),
-                            ),
+                    // A WOFF2 file is read and decoded (LLP 1019 D5).
+                    let source = match assets.path(name) {
+                        Some(path) => registry.declared(&Arc::from(path.as_path())),
+                        None => match read
+                            .entry(name)
+                            .or_insert_with(|| assets.read(name).map(fonts::bytes_source))
+                        {
+                            Some(source) => source.clone(),
                             None => {
                                 failed = true;
                                 break;
                             }
                         },
+                    };
+                    let source = match source {
+                        Ok(source) => source,
+                        Err(e) => {
+                            eprintln!("[Fonts] font source `{name}` is refused: {e}");
+                            failed = true;
+                            break;
+                        }
                     };
                     // One face per declared file; fontique admits it or not
                     // (a face no engine can scale is refused, LLP 1085.000 G2).
@@ -1022,30 +1041,51 @@ fn sans_preference(os: &str) -> &'static [&'static str] {
 /// Otherwise choose a real monospace family before fallback: an absent
 /// `Courier New` on a minimal Linux image could select an oblique face even
 /// for normal code. Font matching within the family then owns style/weight.
-fn monospace_family(c: &mut fontique::Collection, configured: &str) -> Option<String> {
+fn monospace_family(
+    c: &mut fontique::Collection,
+    configured: &str,
+    preferred: &[&str],
+) -> Option<String> {
     if fonts::monospaced(c, configured) {
         return Some(configured.to_owned());
     }
-    [
-        #[cfg(windows)]
-        "Cascadia Mono",
-        #[cfg(windows)]
-        "Consolas",
-        "Noto Sans Mono",
-        "DejaVu Sans Mono",
-        "Liberation Mono",
-        "Menlo",
-        "Monaco",
-        "Courier New",
-    ]
-    .into_iter()
-    .find(|name| fonts::monospaced(c, name))
-    .map(str::to_owned)
-    .or_else(|| {
-        fonts::family_names(c)
-            .into_iter()
-            .find(|name| fonts::monospaced(c, name))
-    })
+    preferred
+        .iter()
+        .find(|name| fonts::monospaced(c, name))
+        .map(|name| name.to_string())
+        .or_else(|| {
+            fonts::family_names(c)
+                .into_iter()
+                .find(|name| fonts::monospaced(c, name))
+        })
+}
+
+/// The families `monospace` prefers on `os` (`std::env::consts::OS`), first
+/// fixed-pitch one present wins. Android's is Droid Sans Mono, the face its
+/// `fonts.xml` names `monospace` (`Typeface.MONOSPACE`); without it the scan
+/// of every family finds Cutive Mono, its `serif-monospace`, first.
+fn monospace_preference(os: &str) -> &'static [&'static str] {
+    match os {
+        "windows" => &[
+            "Cascadia Mono",
+            "Consolas",
+            "Noto Sans Mono",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Menlo",
+            "Monaco",
+            "Courier New",
+        ],
+        "android" => &["Droid Sans Mono", "Noto Sans Mono"],
+        _ => &[
+            "Noto Sans Mono",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Menlo",
+            "Monaco",
+            "Courier New",
+        ],
+    }
 }
 
 impl FamilyChoice {
@@ -1113,6 +1153,7 @@ mod tests {
     use super::*;
 
     const INTER: &[u8] = include_bytes!("../../tests/fonts/Inter-Regular.ttf");
+    const MONO: &[u8] = include_bytes!("../../tests/fonts/JetBrainsMono-Regular.ttf");
 
     #[test]
     fn windows_sans_is_its_ui_font_before_arial() {
@@ -1129,5 +1170,21 @@ mod tests {
         c.register_fonts(Blob::new(Arc::new(INTER.to_vec())), None);
         let sans = sans_family(&mut c, "", &["Segoe UI Variable", "Inter", "Arial"]);
         assert_eq!(sans.as_deref(), Some("Inter"));
+    }
+
+    #[test]
+    fn android_monospace_is_its_system_monospace() {
+        assert_eq!(monospace_preference("android")[0], "Droid Sans Mono");
+        assert_eq!(monospace_preference("windows")[0], "Cascadia Mono");
+        assert_eq!(monospace_preference("linux")[0], "Noto Sans Mono");
+    }
+
+    #[test]
+    fn monospace_is_the_first_fixed_pitch_preference() {
+        let mut c = fonts::empty_collection();
+        c.register_fonts(Blob::new(Arc::new(INTER.to_vec())), None);
+        c.register_fonts(Blob::new(Arc::new(MONO.to_vec())), None);
+        let mono = monospace_family(&mut c, "", &["Inter", "JetBrains Mono"]);
+        assert_eq!(mono.as_deref(), Some("JetBrains Mono"));
     }
 }

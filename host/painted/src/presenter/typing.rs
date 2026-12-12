@@ -9,7 +9,7 @@ impl<D: DataSource> Presenter<D> {
     pub fn type_text(&mut self, id: ViewId, text: &str) -> Result<String, String> {
         if !self.alert_allows(id)
             || self.host.route_visibility(id).1
-            || events::css_hidden(self.host.kernel(), id, &self.alert_roots())
+            || self.host.css_hidden(id, &self.alert_roots())
         {
             return Err(format!("view {id} is hidden or inert"));
         }
@@ -93,7 +93,7 @@ impl<D: DataSource> Presenter<D> {
         if self.focus() != Some(id)
             && self.focusable(id)
             && !self.host.route_visibility(id).1
-            && !events::css_hidden(self.host.kernel(), id, &self.alert_roots())
+            && !self.host.css_hidden(id, &self.alert_roots())
         {
             if let Some(e) = self.set_focus(Some(id), now) {
                 return Err(e);
@@ -237,8 +237,20 @@ impl<D: DataSource> Presenter<D> {
     /// The commands a handler's commits issue, run as the web runs them,
     /// at once, and theirs in turn; 16 rounds bound a handler that loops.
     pub(super) fn run_commands_now(&mut self) {
-        for _ in 0..Self::COMMAND_DRAIN_PASSES {
-            self.run_queued_commands();
+        let limit = self
+            .focus_state
+            .drain_budget
+            .unwrap_or(Self::COMMAND_DRAIN_PASSES);
+        for _ in 0..limit {
+            if self.focus_state.drain_budget == Some(0) {
+                break;
+            }
+            let ran = self.run_queued_commands();
+            if ran {
+                if let Some(budget) = self.focus_state.drain_budget.as_mut() {
+                    *budget = budget.saturating_sub(1);
+                }
+            }
             if self.commands.is_empty() {
                 break;
             }
@@ -554,6 +566,15 @@ impl<D: DataSource> Presenter<D> {
             && (!self.alert_message(id) || self.alert_message_overflows(id))
     }
 
+    /// Whether inline node `id` has a positive painted rectangle held where
+    /// the live tree places it on an attached display.
+    pub(super) fn inline_shown(&self, id: ViewId) -> bool {
+        self.display.allows(self.host.kernel(), id)
+            && self
+                .inline_box(id)
+                .is_some_and(|b| b.rect.2 > 0.0 && b.rect.3 > 0.0)
+    }
+
     /// A focus candidate before radio groups and tablists reduce to one
     /// Tab stop. A TV remote uses every candidate (LLP 1115.001.003 D4).
     /// An authored negative `tabindex` excludes a candidate. `boxed` says
@@ -569,7 +590,7 @@ impl<D: DataSource> Presenter<D> {
         self.focus_refusal(id).is_none()
             && explicit.is_none_or(|i| i >= 0)
             && self.focusable(id)
-            && (boxed.contains(&id) || self.inline_box(id).is_some())
+            && (boxed.contains(&id) || self.inline_shown(id))
     }
 
     /// Tab's default action, HTML's sequential focus navigation (LLP 1088
@@ -601,7 +622,7 @@ impl<D: DataSource> Presenter<D> {
         // other focus is not: that search starts as from no focus.
         let focused = (self.focus).filter(|f| {
             let candidate = boxed.contains(f)
-                || self.inline_box(*f).is_some()
+                || self.inline_shown(*f)
                     && self.inline_block(*f).is_some_and(|b| boxed.contains(&b));
             candidate && !self.tabbable(*f, boxed)
         });
@@ -688,12 +709,15 @@ impl<D: DataSource> Presenter<D> {
     /// stop needs ([`Self::tabbable`]).
     pub(super) fn shown_boxes(&mut self) -> BTreeSet<ViewId> {
         self.boxes();
-        self.boxes
+        let mut shown: BTreeSet<ViewId> = self
+            .boxes
             .iter()
             .filter(|b| b.rect.2 > 0.0 && b.rect.3 > 0.0)
             .filter(|b| self.display.allows(self.host.kernel(), b.id))
             .map(|b| b.id)
-            .collect()
+            .collect();
+        self.collect_shown_svg_elements(&mut shown);
+        shown
     }
 
     /// A key from the display's keyboard: a character, Enter, or Backspace.
@@ -772,6 +796,15 @@ impl<D: DataSource> Presenter<D> {
         if repeat && code == "Select" && self.page_inert() {
             return;
         }
+        // A held Enter or Space chooses a menu's row once, as on Android,
+        // also where the row keeps the menu open.
+        if repeat
+            && matches!(name, "Enter" | " ")
+            && (self.top.open.as_ref()).is_some_and(|open| open.kind == top::SurfaceKind::Menu)
+            && !self.surface_leaves_keys()
+        {
+            return;
+        }
         if self.back_key(name) && self.live_select_list_owner().is_some() {
             if !repeat {
                 self.dismiss_select_or_hint(now_ms);
@@ -805,7 +838,16 @@ impl<D: DataSource> Presenter<D> {
             if let Some(e) = error {
                 eprintln!("exact: {e}");
             }
-            if prevented || self.focus.is_some() {
+            // Run commands the root `key` handler queued (such as `focus(...)`)
+            // before deciding whether the key's default runs from that focus.
+            self.run_commands_now();
+            if prevented {
+                return;
+            }
+            if self.focus.is_some() {
+                if name == "Tab" {
+                    self.key_default(name, code, repeat, now_ms);
+                }
                 return;
             }
             // Then the chord's clipboard event: a selection's `copy` goes
@@ -823,7 +865,7 @@ impl<D: DataSource> Presenter<D> {
             self.remote_key(id, (name, code, repeat), now_ms);
             return;
         }
-        if events::css_hidden(self.host.kernel(), id, &self.alert_roots()) {
+        if self.host.css_hidden(id, &self.alert_roots()) {
             if name == "Tab" {
                 self.key_default(name, code, repeat, now_ms);
             }
@@ -890,6 +932,15 @@ impl<D: DataSource> Presenter<D> {
         }
         // Before Space presses: during a menu's type-ahead it is one more letter.
         if self.type_ahead_key(id, name, now_ms) {
+            return;
+        }
+        if self
+            .host
+            .kernel()
+            .node(id)
+            .is_some_and(|n| n.node_type != NodeType::TextInput)
+            && self.focused_clipboard_key(id, chord, now_ms)
+        {
             return;
         }
         let Some(node) = self.host.kernel().node(id) else {
@@ -970,6 +1021,11 @@ impl<D: DataSource> Presenter<D> {
         for id in &replaced {
             self.chosen.remove(id);
         }
+        for (id, bound) in self.host.values.take_moved() {
+            if let Some((_, at)) = self.chosen.get_mut(&id) {
+                *at = bound;
+            }
+        }
         if !replaced.is_empty() {
             self.sync_field_drafts();
         }
@@ -1012,7 +1068,7 @@ impl<D: DataSource> Presenter<D> {
         if kept.is_some_and(|((typed, bound), node)| {
             *typed == exact_kernel::control::field_value(node.props, bound)
         }) {
-            self.host.values.watch(id, None);
+            self.host.unwatch_value(id);
             self.chosen.remove(&id);
         }
         self.sync_field_drafts();

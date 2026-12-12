@@ -92,3 +92,16 @@ extension NodeView {
         }
     }
 }
+
+extension Presenter {
+    /// Dispatches `cancel` synchronously at `dialog` before dismissal and returns
+    /// whether the handler called `preventDefault()`.
+    package func cancelDialog(_ dialog: NodeView) -> Bool {
+        guard dialog.handlers.contains("cancel"), views[dialog.id] === dialog else { return false }
+        let outer = defaultPrevented
+        defaultPrevented = false
+        defer { defaultPrevented = outer }
+        onCancel?(dialog.id)
+        return defaultPrevented
+    }
+}

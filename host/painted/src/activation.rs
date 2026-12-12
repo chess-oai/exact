@@ -48,17 +48,23 @@ impl<D: DataSource> Host<D> {
         #[cfg(windows)]
         crate::app::boot_phase(c"data-source-ready");
         let result = match self.runner.data_ready() {
-            Ok(Some(receipt)) => match self.commit(
-                &[Timed {
-                    at_ms: self.now_ms,
-                    receipt,
-                }],
-                None,
-            ) {
-                Some(error) => Err(error),
-                None => Ok(true),
-            },
-            Ok(None) => Ok(false),
+            Ok(Some(receipt)) => {
+                self.now_ms = self.now_ms.max(self.runner.now_ms());
+                match self.commit(
+                    &[Timed {
+                        at_ms: self.now_ms,
+                        receipt,
+                    }],
+                    None,
+                ) {
+                    Some(error) => Err(error),
+                    None => Ok(true),
+                }
+            }
+            Ok(None) => {
+                self.now_ms = self.now_ms.max(self.runner.now_ms());
+                Ok(false)
+            }
             Err(error) => Err(format!("data ready: {error:?}")),
         };
         #[cfg(windows)]

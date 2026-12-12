@@ -2,7 +2,7 @@
 //! parser's rewrite where it binds its subject: each case a literal of the
 //! subject's type, and without `else`, the arms covering an `enum` or a
 //! `bool`.
-use super::{err, Ty, TypeError};
+use super::{err, err_if_unknown, Ty, TypeError};
 use contract_syntax::{value_match_cases, value_match_site, Expr, Span};
 
 /// An expression `match`: `name` bound to the subject, around `body`.
@@ -50,7 +50,8 @@ fn value_rules(
         Ty::Bool => Some(vec!["true".into(), "false".into()]),
         Ty::String | Ty::Number => None,
         _ => {
-            return err(
+            return err_if_unknown(
+                subject,
                 "type-match-subject",
                 format!(
                     "`match` on a value needs a string, number, bool or enum, given `{subject}`"
@@ -59,10 +60,17 @@ fn value_rules(
             )
         }
     };
+    let enum_set: Option<std::collections::HashSet<&str>> = match subject {
+        Ty::Enum(e) => Some(e.values.iter().map(String::as_str).collect()),
+        _ => None,
+    };
     for case in cases {
         let fits = match (subject, case) {
-            (Ty::Enum(e), Expr::Str(s, _)) => {
-                if !e.values.contains(s) {
+            (Ty::Enum(_), Expr::Str(s, _)) => {
+                if !enum_set
+                    .as_ref()
+                    .is_some_and(|set| set.contains(s.as_str()))
+                {
                     return err(
                         "type-match-case",
                         format!("{s:?} is not one of `{subject}`"),
@@ -88,10 +96,11 @@ fn value_rules(
     }
     match members {
         Some(members) => {
-            let written: Vec<String> = cases.iter().map(|c| case_text(c)).collect();
+            let written: std::collections::HashSet<String> =
+                cases.iter().map(|c| case_text(c)).collect();
             let missing: Vec<&str> = members
                 .iter()
-                .filter(|m| !written.contains(m))
+                .filter(|m| !written.contains(m.as_str()))
                 .map(String::as_str)
                 .collect();
             if missing.is_empty() {

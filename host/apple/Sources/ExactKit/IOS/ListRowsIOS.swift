@@ -137,17 +137,89 @@ package final class ListRowDependencies {
         var owner: UInt32? { if case .inList(let o, _, _) = self { return o }; return nil }
     }
 
-    let back: String?, byID: Set<String>, readNamed: Set<String>, allInvoked: Set<String>
-    let readWatch: RowWatch, menuWatch: RowWatch, menuNodes: Set<UInt32>, menuLabelNodes: Set<UInt32>
+    /// What the menu pass reads, built when a batch asks whether it may skip that pass, and dropped when menus sync
+    /// during a row fill, which keeps the rest (`invalidateMenus`).
+    final class MenuDependencies {
+        let allInvoked: Set<String>, menuNodes: Set<UInt32>, menuLabelNodes: Set<UInt32>
+        let menuWatch: RowWatch
+        var hasMenus: Bool { !menuNodes.isEmpty }
+        private var listAllMenus: [ObjectIdentifier: Bool] = [:]
+
+        init(_ presenter: Presenter) {
+            let chrome = presenter.chrome, views = presenter.views
+            var allInvoked = Set<String>()
+            for key in ["commandfor", "popovertarget"] {
+                for id in chrome.ids(key) {
+                    guard let invoker = views[id], let name = invoker.props[key], !name.isEmpty else { continue }
+                    allInvoked.insert(name)
+                }
+            }
+            func addNamed(_ names: Set<String>, to set: inout Set<UInt32>) {
+                for name in names {
+                    set.formUnion(chrome.named[name] ?? [])
+                    for runID in chrome.inlineNamed[name] ?? [] { if let host = presenter.textHost(runID) { set.insert(host.id) } }
+                }
+            }
+            // Only menu/dialog/invoker containers read descendant `aria-labelledby`; `contextPopover` and `href` carriers do not.
+            var labelContainers = ["popover", "popovertarget", "commandfor", "tag:dialog", "role:menu"].reduce(into: Set<UInt32>()) { $0.formUnion(chrome.ids($1)) }
+            addNamed(allInvoked, to: &labelContainers)
+            var menuLabels = Set<String>()
+            if !labelContainers.isEmpty {
+                for id in chrome.ids("accessibilityLabelledBy") {
+                    guard let carrier = views[id], let refs = carrier.props["accessibilityLabelledBy"], !refs.isEmpty else { continue }
+                    if presenter.anyAuthoredAncestor(from: carrier, includeSelf: true, { labelContainers.contains($0.id) }) {
+                        menuLabels.formUnion(NodeView.idRefs(refs))
+                    }
+                }
+            }
+            allInvoked.formUnion(menuLabels)
+            var menuLabelNodes = Set<UInt32>()
+            addNamed(menuLabels, to: &menuLabelNodes)
+            var menuNodes = labelContainers
+            menuNodes.formUnion(chrome.ids("contextPopover"))
+            menuNodes.formUnion(chrome.ids("href"))
+            menuNodes.formUnion(presenter.inlineMenuTexts)
+            menuNodes.formUnion(menuLabelNodes)
+            assert(allInvoked.isEmpty || !menuNodes.isEmpty)
+            self.allInvoked = allInvoked; self.menuNodes = menuNodes; self.menuLabelNodes = menuLabelNodes
+            self.menuWatch = RowWatch(menuNodes, presenter: presenter)
+        }
+
+        /// Whether `MenuHost.sync` reads every row of `list`: a popover or dialog scroll,
+        /// a `role="group"` menu section under one, or a list inside an invoker or menu label.
+        func listReadsAllMenus(_ list: NodeView, presenter: Presenter) -> Bool {
+            let key = ObjectIdentifier(list)
+            if let known = listAllMenus[key] { return known }
+            var direct = true
+            let result = menuNodes.contains(list.id) || presenter.anyAuthoredAncestor(from: list) { n in
+                defer { direct = false }
+                return n.props["popovertarget"] != nil || n.props["commandfor"] != nil
+                    || n.props["semanticTag"] == "dialog" || menuLabelNodes.contains(n.id)
+                    || (direct && list.isMenuSection && menuNodes.contains(n.id))
+            }
+            listAllMenus[key] = result
+            return result
+        }
+    }
+
+    let back: String?, byID: Set<String>, readNamed: Set<String>
+    let readWatch: RowWatch
     /// Nodes whose children `firstVerticalScroller` reads, mapped to its remaining depth budget (LLP 1115.000 D11.1).
     let searched: [UInt32: Int]
-    var hasMenus: Bool { !menuNodes.isEmpty }
     var lists: [ObjectIdentifier: Bool] = [:], locs: [UInt32: RowLoc] = [:]
-    private var listAllMenus: [ObjectIdentifier: Bool] = [:]
+    private var cachedMenus: MenuDependencies?
     let scrollers: Set<UInt32>, nestedScrollers: Bool
     #if DEBUG
     package var detachWalkSteps = 0
     #endif
+
+    func invalidateMenus() { cachedMenus = nil }
+    func menus(in presenter: Presenter) -> MenuDependencies {
+        if let cachedMenus { return cachedMenus }
+        let built = MenuDependencies(presenter)
+        cachedMenus = built
+        return built
+    }
 
     /// Read with everything under it: a header's or bottom toolbar's items, a tab's face,
     /// a tablist's segments, the Back control's title, and, by id, a label or a bar item's target.
@@ -159,10 +231,14 @@ package final class ListRowDependencies {
             || (!named.isEmpty && props["id"].map(named.contains) == true)
     }
 
-    static func setsMenuProps(_ p: [String: String], invoked: Set<String>) -> Bool {
+    static func setsStaticMenuProps(_ p: [String: String]) -> Bool {
         p["popover"] != nil || p["popovertarget"] != nil || p["commandfor"] != nil
             || p["contextPopover"] != nil || p["href"] != nil || p["semanticTag"] == "dialog"
-            || p["accessibilityRole"] == "menu" || p["id"].map(invoked.contains) == true
+            || p["accessibilityRole"] == "menu"
+    }
+
+    static func setsMenuProps(_ p: [String: String], invoked: Set<String>) -> Bool {
+        setsStaticMenuProps(p) || p["id"].map(invoked.contains) == true
     }
 
     /// `routeTargets`: the ids routes name an element by, their content scroller (`navigationScroll`) and a
@@ -174,11 +250,10 @@ package final class ListRowDependencies {
         let navigation = presenter.navigation, chrome = presenter.chrome, views = presenter.views
         let back = NavigationBack.name(navigation.container?.props["navigationBack"])
         // Live invoker targets; a route header or bottom-toolbar item reads its target whole (`HeaderShape.Item`).
-        var invoked = Set<String>(), allInvoked = Set<String>()
+        var invoked = Set<String>()
         for key in ["commandfor", "popovertarget"] {
             for id in chrome.ids(key) {
                 guard let invoker = views[id], let name = invoker.props[key], !name.isEmpty else { continue }
-                allInvoked.insert(name)
                 var inBar = false, onRoute = false
                 let ok = presenter.walkAuthoredAncestors(from: invoker) { n in
                     if inBar, n.props["navigationKey"] != nil { onRoute = true; return false }
@@ -194,31 +269,14 @@ package final class ListRowDependencies {
                 for runID in chrome.inlineNamed[name] ?? [] { if let host = presenter.textHost(runID) { set.insert(host.id) } }
             }
         }
-        let menuKeys = ["popover", "popovertarget", "commandfor", "tag:dialog", "role:menu", "contextPopover", "href"]
-        var menuNodes = menuKeys.reduce(into: Set<UInt32>()) { $0.formUnion(chrome.ids($1)) }
-        addNamed(allInvoked, to: &menuNodes)
-        for v in presenter.textViews.values where v.hasInlineContextPopover || v.hasInlineLink { menuNodes.insert(v.id) }
-        // `aria-labelledby` targets that a bar item, tab, segment or menu reads.
-        var readLabels = Set<String>(), menuLabels = Set<String>()
-        let checksMenus = !menuNodes.isEmpty
+        // `aria-labelledby` targets that a bar item, tab, or segment reads.
+        var readLabels = Set<String>()
         for id in chrome.ids("accessibilityLabelledBy") {
             guard let carrier = views[id], let refs = carrier.props["accessibilityLabelledBy"], !refs.isEmpty else { continue }
-            var forRead = false, forMenu = false
-            let ok = presenter.walkAuthoredAncestors(from: carrier, includeSelf: true) { n in
-                if !forRead, Self.readsInside(n.props, back: back, named: invoked) { forRead = true }
-                if checksMenus, !forMenu, menuNodes.contains(n.id) { forMenu = true }
-                return !(forRead && (forMenu || !checksMenus))
+            if presenter.anyAuthoredAncestor(from: carrier, includeSelf: true, { Self.readsInside($0.props, back: back, named: invoked) }) {
+                readLabels.formUnion(NodeView.idRefs(refs))
             }
-            if !ok { forRead = true; forMenu = checksMenus }
-            guard forRead || forMenu else { continue }
-            let names = NodeView.idRefs(refs)
-            if forRead { readLabels.formUnion(names) }
-            if forMenu { menuLabels.formUnion(names) }
         }
-        allInvoked.formUnion(menuLabels)
-        var menuLabelNodes = Set<UInt32>()
-        addNamed(menuLabels, to: &menuLabelNodes)
-        menuNodes.formUnion(menuLabelNodes)
         // Ids the projection finds by without reading inside: `routeTargets` and a header search's `aria-controls`.
         var byID = routeTargets
         for id in chrome.ids("accessibilityControls") {
@@ -231,9 +289,7 @@ package final class ListRowDependencies {
         for name in [back].compactMap({ $0 }) + Array(byID) { read.formUnion(chrome.named[name] ?? []) }
         addNamed(readLabels, to: &read)
         read.formUnion(navigation.routeSurfaces.keys)
-        assert(allInvoked.isEmpty || !menuNodes.isEmpty)
         self.back = back; self.byID = byID; self.readNamed = invoked.union(readLabels)
-        self.allInvoked = allInvoked; self.menuNodes = menuNodes; self.menuLabelNodes = menuLabelNodes
         var searched: [UInt32: Int] = [:]
         for surface in navigation.routeSurfaces.values where (surface.node.props["navigationScroll"] ?? "").isEmpty {
             var readAt: [(UInt32, Int)] = []
@@ -253,7 +309,6 @@ package final class ListRowDependencies {
             }
         }
         self.readWatch = RowWatch(read, presenter: presenter)
-        self.menuWatch = RowWatch(menuNodes, presenter: presenter)
         let pageScrollers = presenter.pageScrollers
         scrollers = pageScrollers
         // Read in the authored tree, where rows are found: a fixed-position scroller is held outside its row.
@@ -276,22 +331,6 @@ package final class ListRowDependencies {
             }
         }
         assert(stack.isEmpty, "flat leaves' parents form a tree")
-    }
-
-    /// Whether `MenuHost.sync` reads every row of `list`: a popover or dialog scroll,
-    /// a `role="group"` menu section under one, or a list inside an invoker or menu label.
-    func listReadsAllMenus(_ list: NodeView, presenter: Presenter) -> Bool {
-        let key = ObjectIdentifier(list)
-        if let known = listAllMenus[key] { return known }
-        var direct = true
-        let result = menuNodes.contains(list.id) || presenter.anyAuthoredAncestor(from: list) { n in
-            defer { direct = false }
-            return n.props["popovertarget"] != nil || n.props["commandfor"] != nil
-                || n.props["semanticTag"] == "dialog" || menuLabelNodes.contains(n.id)
-                || (direct && list.isMenuSection && menuNodes.contains(n.id))
-        }
-        listAllMenus[key] = result
-        return result
     }
 }
 
@@ -329,18 +368,17 @@ extension Presenter {
 
     /// Walks authored `NodeView` ancestors from `start`, stopping when `visit`
     /// returns `false`. Returns `false` if `RowWatch.walkLimit` is reached.
-    fileprivate func walkAuthoredAncestors(from start: NodeView, includeSelf: Bool = false,
-                                           _ visit: (NodeView) -> Bool) -> Bool {
-        if includeSelf, !visit(start) { return true }
-        var up: UIView? = fixedOverlay.authoredParent(of: start) ?? authoredParent(of: start), steps = 0
-        if up === start { up = start.superview }
+    func walkAuthoredAncestors(from start: UIView, includeSelf: Bool = false,
+                               _ visit: (NodeView) -> Bool) -> Bool {
+        var up: UIView? = start, first = true, steps = 0
         while let u = up, steps < RowWatch.walkLimit {
             steps += 1
             let next: UIView?
             if let n = u as? NodeView {
-                if !visit(n) { return true }
+                if (!first || includeSelf), !visit(n) { return true }
                 next = fixedOverlay.authoredParent(of: n) ?? authoredParent(of: n)
             } else { next = authoredParent(of: u) }
+            first = false
             up = next === u ? u.superview : next
         }
         return up == nil
@@ -368,16 +406,6 @@ extension Presenter {
             if match($0) { hit = true; return false }
             return true
         } || hit
-    }
-
-    /// True if `start` sits inside a bar-hosted readout container (`HoldsBarReadout`).
-    private func insideBarReadout(_ start: NodeView) -> Bool {
-        var up = start.superview, steps = 0
-        while let u = up, steps < RowWatch.walkLimit {
-            if u is HoldsBarReadout { return true }
-            up = u.superview; steps += 1
-        }
-        return up != nil
     }
 
     /// Whether `view` is a live direct authored child of `parent`, including lifted views.
@@ -528,15 +556,14 @@ extension Presenter {
             }.compactMap { $0 }.filter { !$0.isEmpty }))
         listRowDependencies = dependencies
         let back = dependencies.back, byID = dependencies.byID, readNamed = dependencies.readNamed
-        let readWatch = dependencies.readWatch, menuWatch = dependencies.menuWatch
-        let hasMenus = dependencies.hasMenus, allInvoked = dependencies.allInvoked, searched = dependencies.searched
+        let readWatch = dependencies.readWatch, searched = dependencies.searched
+        func menuDependencies() -> ListRowDependencies.MenuDependencies { dependencies.menus(in: self) }
         func projected(_ props: [String: String], includingID: Bool = true) -> Bool {
             ListRowDependencies.readsInside(props, back: back, named: readNamed) || props["accessibilityRole"] == "tabpanel"
                 || props["navigationKey"] != nil || props["navigationBack"] != nil
                 || (includingID && props["id"].map(byID.contains) == true)
         }
         let readsInside: (NodeView) -> Bool = { ListRowDependencies.readsInside($0.props, back: back, named: readNamed) }
-        let listReadsAllMenus: (NodeView) -> Bool = { dependencies.listReadsAllMenus($0, presenter: self) }
         func isRowPort(_ list: NodeView) -> Bool { list.kind == "scroll" || (list.kind == "list" && collections.owns(list.id)) }
         var placed: [UInt32: UInt32] = [:], created = Set<UInt32>(), createdProjected = Set<UInt32>()
         for i in batch.ops.indices {
@@ -551,15 +578,20 @@ extension Presenter {
             } else if kind == .create {
                 dependencies.forget(id, flats: flats); created.insert(id)
                 if projected(batch.ops[i].props) { createdProjected.insert(id) } else { createdProjected.remove(id) }
+                if menu, ListRowDependencies.setsStaticMenuProps(batch.ops[i].props) { menu = false }
+            } else if menu, kind == .props, ListRowDependencies.setsStaticMenuProps(batch.ops[i].props) {
+                menu = false
+            } else if menu, kind == .paragraph, batch.ops[i].runs.contains(where: { $0.props["contextPopover"]?.isEmpty == false || $0.props["href"].map(NodeView.hasLinkMenu) == true }) {
+                menu = false
             }
         }
         /// Not a route or the routes' owner, and not inside what the projection reads whole
-        /// or a bar-hosted readout (`HoldsBarReadout`).
+        /// or a bar-hosted readout (`barHosts`).
         func rowsList(_ list: NodeView) -> Bool {
             guard isRowPort(list) else { return false }
             if let known = dependencies.lists[ObjectIdentifier(list)] { return known }
             let ok = !projected(list.props, includingID: false) && navigation.container !== list
-                && !insideBarReadout(list)
+                && !navigation.barHosts(list)
                 && !anyAuthoredAncestor(from: list, readsInside)
             dependencies.lists[ObjectIdentifier(list)] = ok
             return ok
@@ -678,9 +710,10 @@ extension Presenter {
                 guard let list = views[owner] else { return false }
                 guard !menu else {
                     guard isRowPort(list) else { return false }
-                    if !hasMenus { return true }
-                    if menuWatch.holders.contains(id) || listReadsAllMenus(list) { return false }
-                    let s = menuWatch.state(of: list, presenter: self)
+                    let menuReads = menuDependencies()
+                    if !menuReads.hasMenus { return true }
+                    if menuReads.menuWatch.holders.contains(id) || menuReads.listReadsAllMenus(list, presenter: self) { return false }
+                    let s = menuReads.menuWatch.state(of: list, presenter: self)
                     return !s.unindexed && !s.rows.contains(row) && (!rejectPrefix || !s.prefixSet.contains(id))
                 }
                 let s = readWatch.state(of: list, presenter: self)
@@ -714,8 +747,9 @@ extension Presenter {
                              listReadsAll: { !rowsList($0) }, cache: &readDetachCache, dependencies: dependencies)
         }
         func acceptsMenuChild(_ child: UInt32, into parentID: UInt32) -> Bool {
-            !hasMenus || !detaches(child, target: parentID, watch: menuWatch, readsChildren: { dependencies.menuNodes.contains($0.id) },
-                                   listReadsAll: listReadsAllMenus, cache: &menuDetachCache, dependencies: dependencies)
+            let menuReads = menuDependencies()
+            return !menuReads.hasMenus || !detaches(child, target: parentID, watch: menuReads.menuWatch, readsChildren: { menuReads.menuNodes.contains($0.id) },
+                                             listReadsAll: { menuReads.listReadsAllMenus($0, presenter: self) }, cache: &menuDetachCache, dependencies: dependencies)
         }
         /// Whether `op` only echoes a key into a bar's search field (`HeaderSearch`), which the projection otherwise
         /// reads whole with its header: it writes the field's `value` alone, which the bar takes itself once the batch
@@ -775,10 +809,11 @@ extension Presenter {
                 }
                 if menu {
                     if let list {
-                        menu = isRowPort(list) && (!hasMenus || (!listReadsAllMenus(list)
-                            && menuWatch.acceptsListOp(list, op, presenter: self, acceptsTail: { acceptsMenuChild($0, into: id) })))
+                        let menuReads = menuDependencies()
+                        menu = isRowPort(list) && (!menuReads.hasMenus || (!menuReads.listReadsAllMenus(list, presenter: self)
+                            && menuReads.menuWatch.acceptsListOp(list, op, presenter: self, acceptsTail: { acceptsMenuChild($0, into: id) })))
                     } else {
-                        menu = plain(id, menu: true) && (op.op != .children || !hasMenus || op.ids.allSatisfy { acceptsMenuChild($0, into: id) })
+                        menu = plain(id, menu: true) && (op.op != .children || !menuDependencies().hasMenus || op.ids.allSatisfy { acceptsMenuChild($0, into: id) })
                     }
                 }
             case .create, .props:
@@ -790,31 +825,32 @@ extension Presenter {
                     nav = !projected(props) && plain(id, rejectPrefix: prefixMove, reshapes: !op.writesOnly("text", "value"))
                         && !(op.makesVerticalScroller(restyled: views[id]) && inSearchedRows(id))
                 }
-                if menu { menu = plain(id, menu: true, rejectPrefix: prefixMove) && !ListRowDependencies.setsMenuProps(op.props, invoked: allInvoked) }
+                if menu { menu = plain(id, menu: true, rejectPrefix: prefixMove) && !ListRowDependencies.setsMenuProps(op.props, invoked: menuDependencies().allInvoked) }
             case .present:
                 // A fade inside a bar-hosted readout is handled directly by `barHosted.faded` (`NavigationTitleIOS.swift`).
                 if nav {
                     nav = views[id].map { v in
-                        (op.property == "opacity" && insideBarReadout(v))
+                        (op.property == "opacity" && navigation.barHosts(v))
                             || !anyAuthoredAncestor(from: v, includeSelf: true, readsInside)
                     } ?? plain(id, reshapes: false)
                 }
                 if menu, flats.isFlat(id), op.property != "opacity" { menu = plain(id, menu: true) }
             case .layoutPromote:
                 if nav { nav = plain(id) && (op.layoutChildren?.allSatisfy { acceptsReadChild($0.id, into: id) } ?? true) }
-                if menu { menu = plain(id, menu: true) && (!hasMenus || (op.layoutChildren?.allSatisfy { acceptsMenuChild($0.id, into: id) } ?? true)) }
+                if menu { menu = plain(id, menu: true) && (!menuDependencies().hasMenus || (op.layoutChildren?.allSatisfy { acceptsMenuChild($0.id, into: id) } ?? true)) }
             case .style:
                 if nav { nav = plain(id) && !(op.makesVerticalScroller(restyled: views[id]) && inSearchedRows(id)) }
                 if menu { menu = plain(id, menu: true) }
             case .paragraph:
                 if nav { nav = plain(id, reshapes: false) }
                 if menu {
+                    let invoked = menuDependencies().allInvoked
                     menu = plain(id, menu: true) && !op.runs.contains {
                         $0.props["contextPopover"]?.isEmpty == false || $0.props["href"].map(NodeView.hasLinkMenu) == true
-                            || $0.props["id"].map(allInvoked.contains) == true
+                            || $0.props["id"].map(invoked.contains) == true
                     }
                 }
-            case .destroy, .flow, .animations, .layoutHits, .layoutHitsWithdrawn, .svg:
+            case .destroy, .flow, .animations, .layoutHits, .layoutHitsWithdrawn, .svg, .canvas2d, .surface, .surfaceWork, .table, .fragments:
                 let rejectPrefix = op.op == .destroy
                 if nav { nav = plain(id, rejectPrefix: rejectPrefix, reshapes: op.op == .destroy) }
                 if menu { menu = plain(id, menu: true, rejectPrefix: rejectPrefix) }
@@ -831,9 +867,9 @@ extension Presenter {
                     nav = false; menu = false
                 }
             // Each op kind is named so a new one does not compile until placed.
-            case .roots, .renew, .roles, .surface, .surfaceWork, .command, .hold, .region, .router, .title, .language,
-                 .activity, .auth, .presence, .shareAck, .canvas2d, .heightDrag, .transformDrag, .retireMotion,
-                 .reorder, .exit, .flight, .land, .sticky, .fragments, .table, .sound, .midi:
+            case .roots, .renew, .roles, .command, .hold, .region, .router, .title, .language,
+                 .activity, .auth, .presence, .shareAck, .heightDrag, .transformDrag, .retireMotion,
+                 .reorder, .exit, .flight, .land, .sticky, .sound, .midi:
                 nav = false; menu = false
             }
             return (nav, menu)

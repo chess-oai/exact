@@ -14,10 +14,12 @@ test('the JS agent tree lists authored children but not a hatch part as a view',
   const kids = vm.runInNewContext(`const flowed = () => false; ${declaration}; kids`, { viewChildren });
   const child = exact => ({ $exactTree: exact, hasAttribute: () => false });
   const authored = child(true), seal = child(false);
-  const node = { getAttribute: name => name === 'data-hatch' ? 'badge' : null, children: [authored, seal] };
+  const node = { getAttribute: name => name === 'data-hatch' ? 'badge' : null, hasAttribute: () => false, children: [authored, seal] };
   expect(kids(node)).toEqual([authored]);
   node.getAttribute = () => null;
   expect(kids(node)).toEqual([authored, seal]);
+  node.hasAttribute = name => name === 'data-atoms';
+  expect(kids(node)).toEqual([]);
 });
 
 for (const target of ['js', 'wasm']) test(`the ${target} frame tree URL keeps the src attribute's spelling`, () => {
@@ -87,7 +89,6 @@ test('wasm state supplies only live password editors to the runner', () => {
 // A matched request may carry a secret anywhere, so a plain read shows each fixture's count alone (#3518).
 test('wasm state shows the request an answer fetch matched only to a revealed read', () => {
   const f = fixture();
-  f.keyboardInset = () => 0;
   const plain = [{ prefix: 'https://api.test/login', method: 'POST', times: 1 }];
   const revealed = [{ ...plain[0], last: { headers: { 'x-api-key': 'kept' }, body: '{"password":"typed"}' } }];
   f.exact.faults = { fetchesJson: reveal => (reveal ? revealed : plain) };
@@ -219,4 +220,29 @@ this.agent = agent; this.ready = agentInputReady;`, context);
   expect(await first).toEqual({ op: 'tree' });
   expect(context.agent({ op: 'layout' })).toEqual({ op: 'layout' });
   expect(loads).toEqual([['./agent-input.js', 'agentInput']]);
+});
+
+test('the wasm agent state masks host-appended window.title and storage.store against live passwords', () => {
+  const f = fixture();
+  f.views.set(2, Object.assign(new f.HTMLInputElement(), { type: 'password', value: 'hunter2' }));
+  f.views.set(3, Object.assign(new f.HTMLInputElement(), { type: 'password', value: 'pass', exactValue: 'pa\nss' }));
+  f.document.title = 'hunter2';
+  f.location.href = 'http://127.0.0.1/?storage=pass';
+  f.performance.getEntriesByType = () => [{ name: 'http://127.0.0.1/?storage=pass' }];
+  f.ask = () => ({ slots: {} });
+
+  const masked = f.exact.agent({ op: 'state' });
+  expect(masked.window.title).toBe('•••');
+  expect(masked.storage.store).toBe('•••');
+
+  const revealed = f.exact.agent({ op: 'state', reveal: true });
+  expect(revealed.window.title).toBe('hunter2');
+  expect(revealed.storage.store).toBe('pass');
+
+  f.document.title = 'visible';
+  f.location.href = 'http://127.0.0.1/?storage=scratch';
+  f.performance.getEntriesByType = () => [{ name: 'http://127.0.0.1/?storage=scratch' }];
+  const plain = f.exact.agent({ op: 'state' });
+  expect(plain.window.title).toBe('visible');
+  expect(plain.storage.store).toBe('scratch');
 });

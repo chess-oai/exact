@@ -302,3 +302,60 @@ fn a_bordered_rounded_picture_ends_at_the_borders_inner_curve() {
     std::fs::remove_dir_all(dir).unwrap();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A computed symbol that no role or icon token names (an icon the design
+/// does not declare) draws nothing, and the journal says so once for each
+/// source, in the words Apple's and the web's hosts use, however many frames
+/// paint it. A role, an `sf/` name and an empty source say nothing.
+#[test]
+fn a_computed_symbol_that_draws_nothing_is_journalled_once_per_source() {
+    use exact_painted::{presenter::PainterChoice, Presenter};
+    use std::path::PathBuf;
+
+    let source = r#"component App
+  state names = ["paperclipx", "add", "icon.stapler", "sf/paperclipx", "", "paperclipx"]
+  state step = 0
+  action next
+    step = step + 1
+  view
+    column
+      image `symbol:${match names.at(step) { case some(n) => n, case none => "" }}` testId="icon"
+      button "Next" press=next testId="next"
+"#;
+    let (mut p, error) = Presenter::boot_with(
+        &contract::compile(source).unwrap().encode(),
+        (),
+        (400., 400.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let next = p.host().kernel().find_by_test_id("next")[0];
+    let next = p.host().kernel().node_by_key(next).unwrap().id;
+    let said = |p: &mut Presenter<()>| {
+        for _ in 0..3 {
+            p.frame();
+        }
+        p.host()
+            .runner()
+            .journal()
+            .filter(|l| l.contains("unknown symbol role"))
+            .map(|l| l.split_once(' ').unwrap().1.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let refused = |name: &str| format!("image symbol:{name} refused: unknown symbol role");
+    assert_eq!(said(&mut p), [refused("paperclipx")]);
+    for _ in 0..5 {
+        p.tap(next).unwrap();
+    }
+    assert_eq!(
+        said(&mut p),
+        [
+            refused("paperclipx"),
+            refused("icon.stapler"),
+            refused("paperclipx")
+        ]
+    );
+}

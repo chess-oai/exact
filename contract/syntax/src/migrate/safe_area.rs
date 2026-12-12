@@ -105,6 +105,7 @@ fn replacement(attr: &Attr) -> Result<Option<String>, Vec<SyntaxError>> {
             id: "syntax-migrate-safe-area",
             message: format!("cannot rewrite `{}`: {why}", attr.name),
             span: attr.span,
+            related: Vec::new(),
         }])
     };
     let Expr::Str(value, _) = &attr.value else {

@@ -12,6 +12,14 @@ import CExact
 import Foundation
 import UniformTypeIdentifiers
 
+/// Where a launch opened, which a split folded at its first frame shows (LLP 1127 D4).
+package enum OpenedAt {
+    /// The manifest's start location, which no act or link chose.
+    case start
+    /// A place a link or the routes' `launch=` named (LLP 1038 D5).
+    case named
+}
+
 extension ExactSession {
     /// @ref LLP 1038 D8/D11 — pre-boot URLs are launch facts; the adapter consumes development links first.
     @discardableResult public func openURL(_ url: URL) -> Bool {
@@ -47,7 +55,7 @@ extension ExactSession {
             return nil
         }
         // A link a row of a split's list followed is that row's press, which navigates (`Batch.splitPress`)
-        let row = followed ? pressSplitRow.map { SplitPress(row: $0.row, list: $0.list, writesRouter: true) } : nil
+        let row = followed ? pressSplitRow.map { SplitPress(row: $0.row, list: $0.list, writesRouter: true, item: $0.item) } : nil
         if followed { return applyInput { go().map { var batch = $0; batch.splitPress = row; return batch } }.map { $0.error == nil } ?? false }
         guard let batch = go() else { return false }
         apply(batch)
@@ -119,10 +127,14 @@ extension ExactSession {
     nonisolated(unsafe) static var startLocation = ExactEnv.appMetadata["ExactStartURL"] as? String
 
     /// A launch no link started opens at the start location, on either
-    /// boot. A session already booted is not navigated: a restart (the dev
-    /// menu's) boots again at the launch location the bridge keeps.
+    /// boot, unless the routes' `launch=` names a place (LLP 1038 D5). A
+    /// session already booted is not navigated: a restart (the dev menu's)
+    /// boots again at the launch location the bridge keeps.
     func openStartLocation() {
-        if !booted, launchLocation == nil, let start = Self.startLocation { openedAtStartLocation = openIncoming(start, external: false) }
+        if !booted, launchLocation == nil, let start = Self.startLocation {
+            runtime.start(Self.incoming(start))
+            openedAt = .start
+        }
     }
 
     /// Strips `_exact_share` from non-claim incoming URLs so external links
@@ -176,6 +188,7 @@ extension ExactSession {
             if launchLocation == nil {
                 runtime.launch(external ? location : "\0" + location)
                 launchLocation = location
+                openedAt = .named
             } else {
                 pendingLaunchLocations.append(location)
             }

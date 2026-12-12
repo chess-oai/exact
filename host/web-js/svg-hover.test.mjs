@@ -9,6 +9,8 @@ import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { relative, resolve } from 'node:path';
 import { chromium, suiteBrowser } from '../../scripts/agent-launch.mjs';
+import { open } from '../../scripts/agent.mjs';
+import { tapWords } from '../../scripts/agent-keys.mjs';
 import { need } from '../../scripts/coverage.mjs';
 import { webRequestURL } from '../../scripts/origin.mjs';
 import { withLook } from '../web/look.mjs';
@@ -170,6 +172,9 @@ const AGENT_SYMBOL_SOURCE = `theme
   CanvasText = "#111111"
 
 component App
+  state hoverLog = ""
+  action note(tag: string, over: bool)
+    hoverLog = hoverLog == "" ? \`\${tag}\${over ? "+" : "-"}\` : \`\${hoverLog} \${tag}\${over ? "+" : "-"}\`
   view
     main color-scheme="light"
       svg testId="agent-chart" width=80 height=80 viewBox="0 0 80 80"
@@ -177,6 +182,14 @@ component App
           path testId="sym-path" d="M0 0 H40 V40 H0 Z" color="CanvasText" fill="currentColor"
         path testId="ord-path" d="M40 0 H80 V40 H40 Z" color="CanvasText" fill="currentColor"
         use testId="use-agent-sym" href="#sym" x=0 y=0 width=40 height=40
+      svg testId="chart" width=100 height=100 viewBox="0 0 100 100" hover=note("s")
+        g hover=note("g")
+          path d="M10 10 L90 10 L90 90 Z" fill="#2563eb" hover=note("a")
+          path d="M10 10 L10 90 L90 90 Z" fill="#16a34a" hover=note("b")
+      svg testId="overflow-chart" width=100 height=100 overflow="visible" viewBox="0 0 100 100"
+        rect x=80 y=10 width=60 height=80 fill="#2563eb" hover=note("ov")
+      svg testId="clipped-chart" width=100 height=100 overflow="hidden" viewBox="0 0 100 100"
+        rect x=80 y=10 width=60 height=80 fill="#16a34a" hover=note("cl")
 `;
 const SITE_OVERRIDE = '#exact-root #dashboard #chart #label{color:red}path[d]:not(#edit):not(#delete){pointer-events:none}path[d]:first-child,path:not(#s1#s2){pointer-events:none;opacity:0.5}svg[viewBox]:first-child,svg:not(#s1#s2){opacity:0.5}';
 const renderCommand = () => {
@@ -565,16 +578,10 @@ jsTest('pre-activation clicks on a hovered SVG shape replay to its press ancesto
   mkdirSync(nestedOut, { recursive: true });
   const nestedContract = resolve(nestedViews, 'detail.contract');
   writeFileSync(nestedContract, `component Detail\n  state hot = false\n  action enter(h: bool)\n    hot = h\n  view\n    svg width=20 height=20\n      rect width=10 height=10 hover=enter\n`);
-  for (const [host, wantBlocked] of [['macos', true], ['android', false], ['web', false]]) {
+  for (const host of ['macos', 'ios', 'android', 'web']) {
     writeFileSync(resolve(nestedApp, 'app.json'), JSON.stringify({ app: { id: 'test.nested-svg', name: 'Nested' }, host: { [host]: {} } }));
     const r = spawnSync(cmd, ['js', nestedContract, '-o', nestedOut, '--app', nestedApp], { encoding: 'utf8', env });
-    if (wantBlocked) {
-      expect(r.status).not.toBe(0);
-      expect(r.stderr).toContain('lower-svg-pointer-host');
-      expect(r.stderr).toContain(host);
-    } else {
-      expect([r.status, r.stderr]).toEqual([0, '']);
-    }
+    expect([r.status, r.stderr]).toEqual([0, '']);
   }
   const preSrc = resolve(dir, 'pre-click-src'), preDist = resolve(dir, 'pre-click-dist');
   mkdirSync(preSrc, { recursive: true });
@@ -886,6 +893,24 @@ jsTest('pre-activation clicks on a hovered SVG shape replay to its press ancesto
     expect(errors).toEqual([]);
   } finally {
     await agentPage.close();
+  }
+  const driver = await open({ host: 'web', url: agentServer.url, app: agentSrc });
+  try {
+    const rA = await driver.tap(...tapWords(['chart', 'hover', 'at', '70', '30']));
+    expect(rA.error).toBeUndefined();
+    expect((await driver.state()).slots.hoverLog).toBe('s+ g+ a+');
+    const rB = await driver.tap(...tapWords(['chart', 'hover', 'at', '30', '70']));
+    expect(rB.error).toBeUndefined();
+    expect((await driver.state()).slots.hoverLog).toBe('s+ g+ a+ a- b+');
+    // Public session entry point admits visible SVG overflow and refuses misses and clipped overflow.
+    const rOv = await driver.tap(...tapWords(['overflow-chart', 'hover', 'at', '110', '50']));
+    expect(rOv.error).toBeUndefined();
+    expect((await driver.state()).slots.hoverLog).toBe('s+ g+ a+ a- b+ b- g- s- ov+');
+    await expect(driver.tap(...tapWords(['overflow-chart', 'hover', 'at', '110', '95']))).rejects.toThrow();
+    await expect(driver.tap(...tapWords(['clipped-chart', 'hover', 'at', '110', '50']))).rejects.toThrow();
+    expect((await driver.state()).slots.hoverLog).toBe('s+ g+ a+ a- b+ b- g- s- ov+');
+  } finally {
+    await driver.close();
     await new Promise(ok => agentServer.server.close(ok));
   }
 }, 120_000);

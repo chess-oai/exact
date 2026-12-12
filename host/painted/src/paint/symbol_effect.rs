@@ -130,6 +130,17 @@ fn forms(node: &NodeRef<'_>) -> Option<(Option<Form>, Form)> {
     }
 }
 
+/// Whether `node`'s effect multiplies its presented `property` where the
+/// painter draws it: a pulse its opacity, a bounce and a scale its scale. A
+/// reader that played the property would show it without the effect.
+pub(crate) fn composes(node: &NodeRef<'_>, property: exact_motion::Property) -> bool {
+    forms(node).is_some_and(|(_, running)| match property {
+        exact_motion::Property::Opacity => running == Form::Pulsing,
+        exact_motion::Property::Scale => running != Form::Pulsing,
+        _ => false,
+    })
+}
+
 /// What a symbol last showed.
 struct Shown {
     key: NodeKey,

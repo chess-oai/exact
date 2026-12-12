@@ -64,6 +64,11 @@ impl SourceMap {
         &self.sources.consulted
     }
 
+    /// Every source file and its SHA-256 hex digest as compiled.
+    pub fn source_digests(&self) -> Vec<(&std::path::Path, &str)> {
+        self.sources.digested().collect()
+    }
+
     /// A producer compiled a verified copy of the app tree. Restore its original
     /// filenames by relative path, without reading newer source contents. Every
     /// source must belong to the captured tree; a refusal changes no locations.
@@ -114,35 +119,56 @@ impl SourceMap {
             .is_some_and(|rest| rest.trim_start_matches(' ').starts_with('='))
     }
 
-    /// The attribute a base row came from (LLP 1122 D6), `set-row`'s
-    /// address, and its name as written (a shorthand's for an expansion:
-    /// `padding` for `padding_top`).
-    fn written(
+    /// Cached version of written row provenance, avoiding repeated line-table lookups,
+    /// `paint_row` checks, and file-path quoting across identical style-class rows.
+    fn written_cached(
         &self,
         out: &mut Vec<u8>,
         lines: &mut std::collections::HashMap<u32, Vec<usize>>,
+        quoted_files: &[Vec<u8>],
+        cache: &mut std::collections::HashMap<(Span, String), Vec<u8>>,
         origin: &Origin,
     ) {
-        let Some(w) = origin.written().filter(|w| self.written_there(lines, w)) else {
+        let Some(w) = origin.written() else {
             return;
         };
-        out.extend_from_slice(b",\"at\":{");
-        self.at(out, w.span);
-        out.extend_from_slice(b"},\"attr\":");
-        quote(out, &w.name);
-        // A layout row (LLP 1122 D14), which `set-row` refuses by this same
-        // test: said, so a client offers it no edit. The value is empty:
-        // `tags::rows` reads it only for `resize`, a handler when an ident
-        // or call, never a written row.
-        let written = contract_syntax::Attr {
-            name: w.name.clone(),
-            value: contract_syntax::Expr::Str(String::new(), w.span),
-            span: w.span,
-            written: true,
-        };
-        if !crate::paint_row(&written) {
-            out.extend_from_slice(b",\"layout\":true");
+        if let Some(bytes) = cache.get(&(w.span, w.name.clone())) {
+            out.extend_from_slice(bytes);
+            return;
         }
+        let mut buf = Vec::new();
+        if self.written_there(lines, w) {
+            buf.extend_from_slice(b",\"at\":{");
+            self.at_cached(&mut buf, w.span, quoted_files);
+            buf.extend_from_slice(b"},\"attr\":");
+            quote(&mut buf, &w.name);
+            let written = contract_syntax::Attr {
+                name: w.name.clone(),
+                value: contract_syntax::Expr::Str(String::new(), w.span),
+                span: w.span,
+                written: true,
+            };
+            if !crate::paint_row(&written) {
+                buf.extend_from_slice(b",\"layout\":true");
+            }
+        }
+        out.extend_from_slice(&buf);
+        cache.insert((w.span, w.name.clone()), buf);
+    }
+
+    fn at_cached(&self, out: &mut Vec<u8>, span: Span, quoted_files: &[Vec<u8>]) {
+        out.extend_from_slice(b"\"file\":");
+        if let Some(quoted) = quoted_files.get(span.source_id as usize) {
+            out.extend_from_slice(quoted);
+        } else {
+            quote(out, &self.sources.path(span).to_string_lossy());
+        }
+        write!(
+            out,
+            ",\"line\":{},\"col\":{},\"end_col\":{}",
+            span.line, span.col, span.end_col
+        )
+        .unwrap();
     }
 
     fn at(&self, out: &mut Vec<u8>, span: Span) {
@@ -325,6 +351,54 @@ impl SourceMap {
         // all nodes and repeated call chains on the edit-to-plan path.
         let mut out = Vec::with_capacity(self.sites.nodes.len() * 256);
         let mut lines = std::collections::HashMap::new();
+        let quoted_files: Vec<Vec<u8>> = self
+            .sources
+            .paths()
+            .iter()
+            .map(|p| {
+                let mut buf = Vec::new();
+                quote(&mut buf, &p.to_string_lossy());
+                buf
+            })
+            .collect();
+        let quoted_components: Vec<Vec<u8>> = self
+            .sites
+            .instances
+            .iter()
+            .map(|inst| {
+                let mut buf = Vec::new();
+                quote(&mut buf, &inst.component);
+                buf
+            })
+            .collect();
+        // Pre-build each instance's serialized `chain` array once; all nodes
+        // within an instance share the same call chain.
+        let mut chains: Vec<Vec<u8>> = vec![Vec::new(); self.sites.instances.len()];
+        for (idx, inst) in self.sites.instances.iter().enumerate() {
+            let Some(parent) = inst.parent else { continue };
+            let mut chain = Vec::new();
+            chain.push(b'{');
+            self.at_cached(&mut chain, inst.span, &quoted_files);
+            chain.extend_from_slice(b",\"component\":");
+            chain.extend_from_slice(&quoted_components[parent as usize]);
+            chain.push(b'}');
+            let parent_chain = &chains[parent as usize];
+            if !parent_chain.is_empty() {
+                chain.push(b',');
+                chain.extend_from_slice(parent_chain);
+            }
+            chains[idx] = chain;
+        }
+        // When every node's parent is in the same instance or its immediate
+        // lexical parent instance (no slot fills or wrapper-only components),
+        // every node's walk equals its lexical chain so `steps` is always None.
+        let all_lexical = self.sites.nodes.iter().all(|n| match n.parent {
+            None => n.instance == 0 && self.sites.instances[0].parent.is_none(),
+            Some(p) => {
+                let pi = self.sites.nodes[p as usize].instance;
+                pi == n.instance || self.sites.instances[n.instance as usize].parent == Some(pi)
+            }
+        });
         out.extend_from_slice(b"{\"digest\":");
         quote(&mut out, &plan_digest(plan_bytes));
         out.extend_from_slice(b",\"nodes\":[");
@@ -333,32 +407,37 @@ impl SourceMap {
             std::collections::HashMap::<Vec<usize>, usize>::new(),
         );
         // Each instance's copy, as `copies` keys one: its call-site chain (one call expanded twice is one copy).
-        let mut copies = Vec::with_capacity(self.sites.instances.len());
-        let mut copy_ids = std::collections::HashMap::<(Span, usize), usize>::new();
-        for instance in &self.sites.instances {
-            let id = instance.parent.map(|p| {
-                let next = copy_ids.len() + 1;
-                *copy_ids
-                    .entry((instance.span, copies[p as usize]))
-                    .or_insert(next)
-            });
-            copies.push(id.unwrap_or(0));
+        let mut copies = Vec::new();
+        if !all_lexical {
+            copies.reserve(self.sites.instances.len());
+            let mut copy_ids = std::collections::HashMap::<(Span, usize), usize>::new();
+            for instance in &self.sites.instances {
+                let id = instance.parent.map(|p| {
+                    let next = copy_ids.len() + 1;
+                    *copy_ids
+                        .entry((instance.span, copies[p as usize]))
+                        .or_insert(next)
+                });
+                copies.push(id.unwrap_or(0));
+            }
         }
         let (mut walk_steps, mut step_index) = (
             Vec::<Vec<u8>>::new(),
-            std::collections::HashMap::<Vec<u8>, usize>::new(),
+            std::collections::HashMap::<(Span, &str, bool), usize>::new(),
         );
+        // Component copies often have identical bindings. Keep a range into
+        // the output per declaration, since the call chain is already written.
+        let mut bindings =
+            std::collections::HashMap::<Span, (usize, std::ops::Range<usize>)>::new();
+        let mut written_cache = std::collections::HashMap::<(Span, String), Vec<u8>>::new();
         for (i, node) in self.sites.nodes.iter().enumerate() {
             if i != 0 {
                 out.push(b',');
             }
             out.push(b'{');
-            self.at(&mut out, node.span);
+            self.at_cached(&mut out, node.span, &quoted_files);
             out.extend_from_slice(b",\"component\":");
-            quote(
-                &mut out,
-                &self.sites.instances[node.instance as usize].component,
-            );
+            out.extend_from_slice(&quoted_components[node.instance as usize]);
             // The part its element is named as (LLP 1139 D5).
             if let Some(part) = &node.part {
                 out.extend_from_slice(b",\"part\":");
@@ -370,59 +449,62 @@ impl SourceMap {
                 quote(&mut out, identity);
             }
             out.extend_from_slice(b",\"chain\":[");
-            let mut instance = node.instance as usize;
-            let mut first = true;
-            while let Some(parent) = self.sites.instances[instance].parent {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                out.push(b'{');
-                self.at(&mut out, self.sites.instances[instance].span);
-                out.extend_from_slice(b",\"component\":");
-                quote(&mut out, &self.sites.instances[parent as usize].component);
-                out.push(b'}');
-                instance = parent as usize;
-            }
+            out.extend_from_slice(&chains[node.instance as usize]);
             out.push(b']');
             // The chain as a page's walk up its tree meets it, where that differs: a slot's host is a step, a
             // component that only renders another none (stage 15 D3). Written once in `walks`, each node naming
             // its own by index (`walk`): the copies of a component share theirs.
-            if let Some(steps) = self.steps(i, &copies) {
-                // (Each step once in `walk_steps`, each walk a list of their indices: hosts and calls repeat.)
-                let walk: Vec<usize> = steps
-                    .into_iter()
-                    .map(|(call, at, slot)| {
-                        let mut step = Vec::new();
-                        step.push(b'{');
-                        self.at(&mut step, self.sites.instances[call as usize].span);
-                        step.extend_from_slice(b",\"component\":");
-                        quote(&mut step, &self.sites.instances[at as usize].component);
-                        if slot {
-                            step.extend_from_slice(b",\"slot\":true");
-                        }
-                        step.push(b'}');
-                        let next = step_index.len();
-                        *step_index.entry(step.clone()).or_insert_with(|| {
+            if !all_lexical {
+                if let Some(steps) = self.steps(i, &copies) {
+                    // (Each step once in `walk_steps`, each walk a list of their indices: hosts and calls repeat.)
+                    let walk: Vec<usize> = steps
+                        .into_iter()
+                        .map(|(call, at, slot)| {
+                            let call_span = self.sites.instances[call as usize].span;
+                            let at_comp = self.sites.instances[at as usize].component.as_str();
+                            let key = (call_span, at_comp, slot);
+                            if let Some(&idx) = step_index.get(&key) {
+                                return idx;
+                            }
+                            let mut step = Vec::new();
+                            step.push(b'{');
+                            self.at_cached(&mut step, call_span, &quoted_files);
+                            step.extend_from_slice(b",\"component\":");
+                            step.extend_from_slice(&quoted_components[at as usize]);
+                            if slot {
+                                step.extend_from_slice(b",\"slot\":true");
+                            }
+                            step.push(b'}');
+                            let next = walk_steps.len();
                             walk_steps.push(step);
+                            step_index.insert(key, next);
                             next
                         })
-                    })
-                    .collect();
-                let next = walk_index.len();
-                let index = *walk_index.entry(walk.clone()).or_insert_with(|| {
-                    walks.push(walk);
-                    next
-                });
-                write!(out, ",\"walk\":{index}").unwrap();
+                        .collect();
+                    let index = if let Some(&idx) = walk_index.get(&walk) {
+                        idx
+                    } else {
+                        let next = walks.len();
+                        walks.push(walk.clone());
+                        walk_index.insert(walk, next);
+                        next
+                    };
+                    write!(out, ",\"walk\":{index}").unwrap();
+                }
             }
             if let Some(reason) = node.button.as_ref().and_then(|b| b.bare_reason.as_deref()) {
                 out.extend_from_slice(b",\"bare_reason\":");
                 quote(&mut out, reason);
-                out.extend_from_slice(b",\"bindings\":[");
-            } else {
-                out.extend_from_slice(b",\"bindings\":[");
             }
+            out.extend_from_slice(b",\"bindings\":[");
+            if let Some((prev, range)) = bindings.get(&node.span) {
+                let other = &self.sites.nodes[*prev];
+                if node.rows == other.rows && node.looks == other.looks {
+                    out.extend_from_within(range.clone());
+                    continue;
+                }
+            }
+            let start = out.len();
             // Each row once (theme2's 02:46 and 03:18 rulings): its base
             // value's origin and place where a base row writes it (none
             // for a row only a state part writes, a press row among them),
@@ -453,7 +535,13 @@ impl SourceMap {
                 if let Some(origin) = base {
                     out.extend_from_slice(b",\"origin\":");
                     quote(&mut out, &origin.label());
-                    self.written(&mut out, &mut lines, origin);
+                    self.written_cached(
+                        &mut out,
+                        &mut lines,
+                        &quoted_files,
+                        &mut written_cache,
+                        origin,
+                    );
                 }
                 // Each state part's row: its state, origin and where it is written (LLP 1121 D8).
                 for (i, part) in states.iter().enumerate() {
@@ -469,7 +557,7 @@ impl SourceMap {
                     // base row is: it says nowhere.)
                     if !matches!(&**of, Origin::Class(label, _) if label.contains('/')) {
                         out.extend_from_slice(b",\"at\":{");
-                        self.at(&mut out, *span);
+                        self.at_cached(&mut out, *span, &quoted_files);
                         out.push(b'}');
                     }
                     out.push(b'}');
@@ -480,6 +568,7 @@ impl SourceMap {
                 out.push(b'}');
             }
             out.extend_from_slice(b"]}");
+            bindings.insert(node.span, (i, start..out.len()));
         }
         // Each source as compiled (LLP 1122 D5): a reader checks a file it
         // joins against its digest, and fails closed on one that moved.
@@ -530,4 +619,86 @@ impl SourceMap {
 
 fn quote(out: &mut Vec<u8>, value: &str) {
     serde_json::to_writer(out, value).expect("writing JSON into a Vec cannot fail");
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    #[test]
+    fn source_map_json_and_digests_match_across_repeated_and_slot_components() {
+        let src = "\
+style B
+  padding = 8
+  color = \"#ffffff\"
+
+component App
+  view
+    column
+      Frame()
+        Button(label=\"One\")
+        Button(label=\"Two\")
+        Button(label=\"Three\")
+
+component Frame
+  slot
+  view
+    column class=B
+      children
+
+component Button
+  props
+    label: string
+  view
+    button class=B
+      text label
+";
+        let (plan, map) =
+            crate::compile_path_source_all(std::path::Path::new("app.contract"), src, true)
+                .expect("compile");
+        let mut map = map.expect("source map");
+        let bytes = plan.encode();
+        let json_text = map.json(&bytes);
+        let parsed: Value = serde_json::from_str(&json_text).expect("valid JSON");
+        let sources = parsed["sources"].as_array().expect("sources array");
+        let digests = map.source_digests();
+        assert_eq!(sources.len(), digests.len());
+        for (entry, (path, sha)) in sources.iter().zip(digests) {
+            assert_eq!(
+                entry["file"].as_str(),
+                Some(path.to_string_lossy().as_ref())
+            );
+            assert_eq!(entry["sha256"].as_str(), Some(sha));
+        }
+        // Copies share the bindings but keep the location of each call.
+        let buttons: Vec<_> = map
+            .sites
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, site)| site.button.is_some())
+            .map(|(i, _)| i)
+            .collect();
+        let [a, b, c] = buttons[..] else {
+            panic!("expected three buttons")
+        };
+        let nodes = &parsed["nodes"];
+        assert_ne!(nodes[a]["chain"], nodes[b]["chain"]);
+        assert_eq!(nodes[a]["bindings"], nodes[b]["bindings"]);
+        assert!(!nodes[c]["bindings"].as_array().unwrap().is_empty());
+        // A shared declaration span alone cannot establish identical origins.
+        map.sites.nodes[c].rows.clear();
+        let changed: Value = serde_json::from_str(&map.json(&bytes)).unwrap();
+        assert_eq!(changed["nodes"][b], nodes[b]);
+        assert_eq!(changed["nodes"][c]["bindings"], serde_json::json!([]));
+        // Repeated slot-filled calls produce deduplicated walk_steps and valid walks.
+        let walks = parsed["walks"].as_array().expect("slot-filled walks");
+        assert!(!walks.is_empty());
+        let walk_steps = parsed["walk_steps"].as_array().expect("walk_steps");
+        for walk in walks {
+            for idx in walk.as_array().unwrap() {
+                assert!((idx.as_u64().unwrap() as usize) < walk_steps.len());
+            }
+        }
+    }
 }

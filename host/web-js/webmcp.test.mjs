@@ -10,13 +10,13 @@ import { runtimeSource } from '../web/tests/stand-ins.mjs';
 // an `rt.js` and a `held.js` of its own, so each test has a fresh module, as in scheduler.test.mjs.
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 
-async function load(registerTool) {
+async function load(registerTool, waitForToolsUntil) {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-webmcp-'));
   writeFileSync(resolve(dir, 'calls.js'), runtimeSource('calls.js'));
   writeFileSync(resolve(dir, 'rt.js'), `export const clock={now:0,agent:false,timers:[]},data={},After=[],Clocked=[],Resources=[],Mutations=[],Origin={now:()=>'app'},journal=[],say=x=>journal.push(x),order=()=>0,drive=()=>{},time=()=>{},report=f=>({value:f(),pending:false});
 export const Invocation={id:0,pending:new Set()},Writes=null,stood=()=>{};`);
   writeFileSync(resolve(dir, 'held.js'), 'export const Counting=new Set(),heldTickets=()=>[];');
-  globalThis.document = { modelContext: { registerTool } };
+  globalThis.document = { modelContext: registerTool && { registerTool, waitForToolsUntil } };
   globalThis.exact = {};
   const at = name => import(pathToFileURL(resolve(dir, name)).href);
   const [{ tools }, rt, held] = await Promise.all([at('calls.js'), at('rt.js'), at('held.js')]);
@@ -31,6 +31,23 @@ function fake(answer = () => Promise.resolve(undefined)) {
   const registered = [];
   const registerTool = (tool, options) => { const r = { tool, options }; registered.push(r); return answer(r, registered.length); };
   return { registered, registerTool, named: name => registered.filter(r => r.tool.name === name) };
+}
+
+function waits(fail = false) {
+  const asked = [];
+  const waitForToolsUntil = promise => {
+    const wait = { settled: false };
+    asked.push(wait);
+    promise.then(() => { wait.settled = true; });
+    if (fail) throw new TypeError('waitForToolsUntil is not ready');
+  };
+  return { asked, waitForToolsUntil };
+}
+
+function holdHead() {
+  const head = { released: 0 };
+  globalThis.exact.webmcpReady = () => { head.released++; delete globalThis.exact.webmcpReady; };
+  return head;
 }
 
 const face = (doors, extra = {}) => ({ digest: 'd1', doors, ...extra });
@@ -248,6 +265,132 @@ test('a reads tool whose reach sends is not read-only (LLP 1111 D3)', async () =
     });
     await settle();
     expect(browser.registered.map(r => [r.tool.name, r.tool.annotations.readOnlyHint])).toEqual([['look', true], ['search', false]]);
+  } finally {
+    Object.assign(globalThis, old);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('each pass that registers tools asks the agent to wait until they settle, and the first ends the head\'s wait', async () => {
+  const old = { document: globalThis.document, exact: globalThis.exact };
+  const answers = [];
+  const browser = fake(() => new Promise((resolve, reject) => answers.push({ resolve, reject })));
+  const agent = waits();
+  const { dir, tools, rt, settle, commit } = await load(browser.registerTool, agent.waitForToolsUntil);
+  try {
+    const head = holdHead();
+    let open = true;
+    tools({
+      look: [() => () => {}, {}, 'reads', flags, 'Look.', null, null, () => open, face(['web']), null],
+      note: [() => () => {}, {}, 'writes', flags, 'Note.', null, null, null, face(['web']), null],
+      native: [() => () => {}, {}, 'writes', flags, 'Native only.', null, null, null, face(['apple']), null],
+    });
+    await settle();
+    expect(browser.registered.map(r => r.tool.name)).toEqual(['look', 'note']);
+    expect(agent.asked).toEqual([{ settled: false }]);
+    answers[0].resolve();
+    await settle();
+    expect([agent.asked[0].settled, head.released]).toEqual([false, 0]);
+    answers[1].reject(new DOMException('Duplicate tool name', 'InvalidStateError'));
+    await settle();
+    expect([agent.asked[0].settled, head.released, 'webmcpReady' in globalThis.exact]).toEqual([true, 1, false]);
+
+    await commit();
+    open = false;
+    await commit();
+    expect(agent.asked).toHaveLength(1);
+    open = true;
+    await commit();
+    expect(browser.named('look')).toHaveLength(2);
+    expect(agent.asked.map(w => w.settled)).toEqual([true, false]);
+    answers[2].resolve();
+    await settle();
+    expect(agent.asked.map(w => w.settled)).toEqual([true, true]);
+    expect(head.released).toBe(1);
+    expect(rt.journal.filter(l => l.startsWith('webmcp'))).toEqual(['webmcp look: registered', 'webmcp note: refused: InvalidStateError: Duplicate tool name',
+      'webmcp look: withdrawn', 'webmcp look: registered']);
+  } finally {
+    Object.assign(globalThis, old);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a registration that throws is a refusal, and a waitForToolsUntil that throws still ends the head\'s wait', async () => {
+  const old = { document: globalThis.document, exact: globalThis.exact };
+  const unhandled = [], listen = e => unhandled.push(e);
+  process.on('unhandledRejection', listen);
+  const browser = fake(({ tool }) => {
+    if (tool.name === 'look') throw new DOMException('The tool name is invalid', 'InvalidStateError');
+    return tool.name === 'note' ? Promise.reject(new TypeError('No description')) : Promise.resolve();
+  });
+  const agent = waits(true);
+  const { dir, tools, rt, settle, commit } = await load(browser.registerTool, agent.waitForToolsUntil);
+  try {
+    const head = holdHead();
+    tools({
+      look: [() => () => {}, {}, 'reads', flags, 'Look.', null, null, null, face(['web']), null],
+      note: [() => () => {}, {}, 'writes', flags, 'Note.', null, null, null, face(['web']), null],
+      add: [() => () => {}, {}, 'writes', flags, 'Add.', null, null, null, face(['web']), null],
+    });
+    await settle();
+    expect(browser.registered.map(r => r.tool.name)).toEqual(['look', 'note', 'add']);
+    expect([agent.asked.map(w => w.settled), head.released]).toEqual([[true], 1]);
+    expect(rt.journal.filter(l => l.startsWith('webmcp'))).toEqual(['webmcp look: refused: InvalidStateError: The tool name is invalid',
+      'webmcp note: refused: TypeError: No description', 'webmcp add: registered']);
+    await commit();
+    expect(browser.registered).toHaveLength(3);
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.off('unhandledRejection', listen);
+    Object.assign(globalThis, old);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the head\'s wait ends at once without document.modelContext, and after a first pass that offers no tool', async () => {
+  const old = { document: globalThis.document, exact: globalThis.exact };
+  try {
+    {
+      const { dir, tools } = await load(undefined);
+      try {
+        const head = holdHead();
+        tools({ look: [() => () => {}, {}, 'reads', flags, 'Look.', null, null, null, face(['web']), null] });
+        expect([head.released, 'webmcpReady' in globalThis.exact]).toEqual([1, false]);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+    {
+      const browser = fake(), agent = waits();
+      const { dir, tools, settle } = await load(browser.registerTool, agent.waitForToolsUntil);
+      try {
+        const head = holdHead();
+        tools({
+          look: [() => () => {}, {}, 'reads', flags, 'Look.', null, null, () => false, face(['web']), null],
+          native: [() => () => {}, {}, 'writes', flags, 'Native only.', null, null, null, face(['apple']), null],
+        });
+        await settle();
+        expect([browser.registered, agent.asked, head.released, 'webmcpReady' in globalThis.exact]).toEqual([[], [], 1, false]);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+  } finally {
+    Object.assign(globalThis, old);
+  }
+});
+
+test('the head\'s wait covers the tools that the app\'s first commit registers before the queued pass', async () => {
+  const old = { document: globalThis.document, exact: globalThis.exact };
+  const answers = [];
+  const browser = fake(() => new Promise(resolve => answers.push(resolve)));
+  const agent = waits();
+  const { dir, tools, rt, settle } = await load(browser.registerTool, agent.waitForToolsUntil);
+  try {
+    const head = holdHead();
+    tools({ look: [() => () => {}, {}, 'reads', flags, 'Look.', null, null, null, face(['web']), null] });
+    for (const f of rt.After) f();
+    await settle();
+    expect([browser.registered.length, agent.asked, head.released]).toEqual([1, [{ settled: false }], 0]);
+    answers[0]();
+    await settle();
+    expect([agent.asked, head.released, 'webmcpReady' in globalThis.exact]).toEqual([[{ settled: true }], 1, false]);
   } finally {
     Object.assign(globalThis, old);
     rmSync(dir, { recursive: true, force: true });

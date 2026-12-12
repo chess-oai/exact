@@ -70,5 +70,40 @@ extension SplitIOSTests {
             split.controller.isCollapsed && split.nested && !agent.nativeInFlight() && hidden() == [true, true]
         }
     }
+
+    /// Folding an expanded split while an animated detail push has not yet begun lets
+    /// `SplitIOS.finishOwnTransitions` complete the push during adaptation (skipping `willShow`'s
+    /// `showBar`). `splitChanged` must call `showBar(split.detail, ...)` nested so both
+    /// `split.list.isToolbarHidden` and `split.detail.isToolbarHidden` match the pushed route.
+    func testFoldingSplitDuringUnbegunDetailPushUpdatesBothControllersToolbars() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "UIKit places the route toolbar in a window a scene holds") }
+        let session = try boot("BOTTOM_TOOLBAR_SPLIT", size: CGSize(width: 1100, height: 800), width: .regular)
+        let navigation = session.presenter.navigationHost, agent = Agent(session: session), split = try split(session)
+        let hidden = { [split.list.isToolbarHidden, split.detail.isToolbarHidden] }
+
+        until("expanded split") { !split.controller.isCollapsed && !agent.nativeInFlight() }
+
+        try tap(session, "open")
+        until("detail opens beside list with toolbar") { split.detailRoutes.count == 1 && !agent.nativeInFlight() && hidden() == [false, false] }
+        try tap(session, "advance")
+        try tap(session, "advance")
+        until("detail hides its toolbar while list keeps its own") { hidden() == [false, true] && !agent.nativeInFlight() }
+
+        // Start pushing `leaf` (which HAS a bottom toolbar) onto `split.detail`, then fold immediately
+        // before UIKit begins the push transition so `finishOwnTransitions` finishes it inside the fold.
+        try tap(session, "open-leaf")
+        try resize(CGSize(width: 390, height: 844), .compact)
+        window?.updateTraitsIfNeeded()
+        window?.layoutIfNeeded()
+
+        until("folded split settles on leaf with both toolbars shown") {
+            split.controller.isCollapsed && split.nested && split.detailRoutes.count == 2 && !agent.nativeInFlight()
+        }
+        XCTAssertEqual(hidden(), [false, false], "nested leaf's toolbar must show on both list and detail without waiting for another commit")
+        let leafSave = try node(session, "leaf-save")
+        until("UIKit presents leaf-save toolbar item") {
+            if case .success? = navigation.barItem(leafSave) { true } else { false }
+        }
+    }
 }
 #endif

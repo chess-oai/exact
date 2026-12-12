@@ -299,6 +299,7 @@ pub fn revert(old: &Design, new: &Design, now: &Design) -> Revert {
         .rev()
         .map(|(i, t)| (t.name.value.as_str(), i))
         .collect();
+    let old_design = old;
     let old_next = next_present(&old.tokens, &now_tokens);
     let old_positions = axis_positions(&old.axes, &now.axes);
     for edit in all {
@@ -498,10 +499,14 @@ pub fn revert(old: &Design, new: &Design, now: &Design) -> Revert {
                                     .whens
                                     .iter()
                                     .map(|w| {
-                                        (w.conds.clone(), w.value.value.trim().to_string(), None)
+                                        (
+                                            w.conds.clone(),
+                                            w.value.value.trim().to_string(),
+                                            old_design.comment_at(w.line).map(str::to_owned),
+                                        )
                                     })
                                     .collect(),
-                                comment: None,
+                                comment: old_design.comment_at(x.name.line).map(str::to_owned),
                                 before: old_at
                                     .get(edit.name.as_str())
                                     .and_then(|&i| old_next[i])
@@ -564,7 +569,17 @@ pub fn revert(old: &Design, new: &Design, now: &Design) -> Revert {
                                     when: edit.when.clone(),
                                     value: v.clone(),
                                     at: None,
-                                    comment: None,
+                                    comment: if edit.after.is_none() && !edit.when.is_empty() {
+                                        x.and_then(|t| {
+                                            t.whens
+                                                .iter()
+                                                .find(|w| same_conds(&w.conds, &edit.when))
+                                        })
+                                        .and_then(|w| old_design.comment_at(w.line))
+                                        .map(str::to_owned)
+                                    } else {
+                                        None
+                                    },
                                 },
                                 None => Op::UnsetTokenWhen {
                                     name: edit.name.clone(),
@@ -1196,5 +1211,27 @@ mod tests {
             .conflicts
             .iter()
             .any(|c| c.edit.what == What::Dial && c.why.contains("another declaration")));
+    }
+
+    #[test]
+    fn reverting_a_deleted_token_preserves_its_trailing_comments() {
+        let vocab = Vocab::default();
+        let before = "forma t\n\naxes\n  tone = pale | deep\n\ntheme\n  ink = #112233  // artwork\n    when tone=deep: #445566  // night\n  edge = #101010\n";
+        let after = "forma t\n\naxes\n  tone = pale | deep\n\ntheme\n  edge = #101010\n";
+        let r = revert(&d(before), &d(after), &d(after));
+        assert!(r.conflicts.is_empty(), "{:?}", r.conflicts);
+        assert!(
+            matches!(
+                r.ops.as_slice(),
+                [Op::AddToken { name, comment, whens, .. }]
+                    if name == "ink"
+                        && comment.as_deref() == Some("// artwork")
+                        && whens.len() == 1
+                        && whens[0].2.as_deref() == Some("// night")
+            ),
+            "{:?}",
+            r.ops
+        );
+        assert_eq!(apply_all(after, &r.ops, &vocab).unwrap().text, before);
     }
 }

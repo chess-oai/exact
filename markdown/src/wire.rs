@@ -180,6 +180,32 @@ pub fn selection_with(source: &str, range: Range, atoms: &crate::Atoms) -> Strin
             atom = a.source;
         }
     }
+    selection_json(&state, &atom)
+}
+
+/// The toolbar facts for literal text with `atoms` (LLP 1045.000): every
+/// Markdown formatting command is unavailable, and a selection that is exactly
+/// one recognized atom reports its source as `atom` and any link target as
+/// `link`.
+pub fn selection_atoms(source: &str, range: Range, atoms: &crate::Atoms) -> String {
+    let mut state = crate::Selection::literal();
+    let mut atom = String::new();
+    if !atoms.is_empty() && range.start < range.end {
+        if let Some(a) = crate::style_atoms(source, atoms)
+            .atoms
+            .into_iter()
+            .find(|a| a.range == range)
+        {
+            if !a.href.is_empty() {
+                state.link = a.href;
+            }
+            atom = a.source;
+        }
+    }
+    selection_json(&state, &atom)
+}
+
+fn selection_json(state: &crate::Selection, atom: &str) -> String {
     let mut json = String::from("{\"formats\":");
     json_string(&mut json, &state.formats);
     json.push_str(&format!(",\"mixed\":{},\"link\":", state.mixed));
@@ -187,7 +213,7 @@ pub fn selection_with(source: &str, range: Range, atoms: &crate::Atoms) -> Strin
     json.push_str(",\"unavailable\":");
     json_string(&mut json, &state.unavailable);
     json.push_str(",\"atom\":");
-    json_string(&mut json, &atom);
+    json_string(&mut json, atom);
     json.push('}');
     json
 }

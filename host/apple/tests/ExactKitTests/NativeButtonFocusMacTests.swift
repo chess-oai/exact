@@ -182,6 +182,124 @@ final class NativeButtonFocusMacTests: XCTestCase {
         XCTAssertEqual(bare.focusRingMaskBounds, bare.bounds)
     }
 
+    /// A negative `outline-offset` shrinks each axis of the ring's mask on its own (CSS UI 4 §3.4): on
+    /// a 120 × 30 button, -20 points leaves 80 of its width and a point of its height, where an empty
+    /// mask would take AppKit's ring off.
+    func testANegativeOutlineOffsetCollapsingOneAxisKeepsTheRing() throws {
+        let p = try fixture()
+        let bare = try XCTUnwrap(p.views[3])
+        p.apply(wireBatch([["op": "style", "id": 3, "style": ["outline_offset": -20.0]]]))
+        XCTAssertTrue(window.makeFirstResponder(bare))
+        bare.focusVisible = true
+        let ring = NSRect(x: 20, y: 14.5, width: 80, height: 1)
+        XCTAssertEqual(bare.focusRingMaskBounds, ring)
+        XCTAssertEqual(try XCTUnwrap(bare.focusRingOffsetPath(in: bare.bounds)).bounds, ring)
+
+        // A `textarea` uses `exact.fieldFocus`: collapsing height keeps the 160 pt width and 2 * stroke height.
+        p.apply(wireBatch([
+            ["op": "create", "id": 5, "kind": "textarea", "style": ["outline_offset": -20.0]],
+            ["op": "frame", "id": 5, "x": 0, "y": 150, "w": 200, "h": 30],
+            ["op": "children", "id": 1, "ids": [2, 3, 4, 5]],
+        ]))
+        let areaNode = try XCTUnwrap(p.views[5])
+        let area = try XCTUnwrap(areaNode.textArea)
+        XCTAssertTrue(window.makeFirstResponder(area))
+        areaNode.showFieldFocus(true)
+        let fieldRing = try XCTUnwrap(areaNode.layer?.sublayers?.first { $0.name == "exact.fieldFocus" })
+        XCTAssertEqual(fieldRing.frame, CGRect(x: 20, y: 13, width: 160, height: 4))
+    }
+
+    /// A pressable with `backgroundMaterial` and `overflow="hidden"` applies its overflow clip to
+    /// `materialContent`, keeping its own layer unclipped so an outward `:focus-visible outline` shows.
+    func testAMaterialPressableWithOverflowHiddenKeepsAuthoredFocusOutlineUnclipped() throws {
+        let p = try fixture()
+        let focusedOutline: [String: Any] = [
+            "overflow_x": "hidden", "overflow_y": "hidden", "border_radius": 10.0,
+            "outline_style": "solid", "outline_width": 2.0, "outline_color": [255.0, 0, 0, 255],
+            "looks": ["focus_visible": ["outline_style": "solid", "outline_width": 2.0, "outline_color": [255.0, 0, 0, 255]]],
+        ]
+        p.apply(wireBatch([
+            ["op": "create", "id": 10, "kind": "view", "props": ["backgroundMaterial": "ultra-thin"],
+             "handlers": ["press"], "style": focusedOutline],
+            ["op": "frame", "id": 10, "x": 20, "y": 150, "w": 120, "h": 40],
+            ["op": "create", "id": 11, "kind": "view", "style": ["background_color": [0.0, 0, 255, 255]]],
+            ["op": "frame", "id": 11, "x": -10, "y": -10, "w": 140, "h": 60],
+            ["op": "children", "id": 10, "ids": [11]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4, 10]],
+        ]))
+        let node = try XCTUnwrap(p.views[10])
+        let child = try XCTUnwrap(p.views[11])
+        let material = try XCTUnwrap(node.materialView)
+        let content = try XCTUnwrap(node.materialContent)
+        XCTAssertTrue(child.isDescendant(of: material), "both-axis overflow keeps native material hosting")
+        XCTAssertFalse(node.clipsToBounds, "node layer stays unclipped so outward focus outline shows")
+        XCTAssertEqual(node.layer?.masksToBounds, false)
+        XCTAssertEqual(node.layer?.cornerRadius ?? 0, 0, accuracy: 0.001)
+        XCTAssertTrue(content.clipsToBounds, "materialContent carries the overflow clip")
+        XCTAssertEqual(content.layer?.cornerRadius ?? 0, 10, accuracy: 0.001)
+        XCTAssertTrue(window.makeFirstResponder(node))
+        node.focusVisible = true
+        let authored = try XCTUnwrap(node.layer?.sublayers?.first { $0.name == "exact.authoredFocus" } as? CAShapeLayer)
+        let box = try XCTUnwrap(authored.path?.boundingBoxOfPath)
+        XCTAssertLessThan(box.minX, 0)
+        XCTAssertGreaterThan(box.maxX, node.bounds.maxX)
+
+        // Removing the focus outline returns the clip to the node itself.
+        p.apply(wireBatch([["op": "style", "id": 10, "style": ["overflow_x": "hidden", "overflow_y": "hidden", "border_radius": 10.0]]]))
+        XCTAssertTrue(node.clipsToBounds)
+        XCTAssertFalse(content.clipsToBounds)
+    }
+
+    /// Holding `:focus-visible` on an unfocused bare button with only `outline-offset` draws the
+    /// platform focus ring at the authored offset, preserves base `outline="none"`, and removes
+    /// the ring on release.
+    func testHeldFocusVisibleWithOutlineOffsetAloneDrawsAndClearsPlatformRing() throws {
+        defer { MainActor.assumeIsolated { HeldState.letGo(nil) } }
+        let p = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 20, "kind": "button", "props": ["id": "offset-only"],
+             "style": ["looks": ["focus_visible": ["outline_offset": 4.0]]]],
+            ["op": "frame", "id": 20, "x": 20, "y": 150, "w": 120, "h": 36],
+            ["op": "create", "id": 21, "kind": "button", "props": ["id": "offset-base-none"],
+             "style": ["outline_style": "none", "looks": ["focus_visible": ["outline_offset": 4.0]]]],
+            ["op": "frame", "id": 21, "x": 20, "y": 200, "w": 120, "h": 36],
+            ["op": "create", "id": 22, "kind": "button", "props": ["id": "restored"],
+             "style": ["overflow_x": "hidden", "overflow_y": "hidden", "outline_style": "none",
+                       "looks": ["focus_visible": ["outline_style": NSNull()]]]],
+            ["op": "frame", "id": 22, "x": 20, "y": 250, "w": 120, "h": 36],
+            ["op": "children", "id": 1, "ids": [2, 3, 4, 20, 21, 22]],
+        ]))
+        let offsetOnly = try XCTUnwrap(p.views[20])
+        let baseNone = try XCTUnwrap(p.views[21])
+        let restored = try XCTUnwrap(p.views[22])
+
+        XCTAssertNil(offsetOnly.layer?.sublayers?.first { $0.name == "exact.authoredFocus" })
+        XCTAssertEqual(offsetOnly.hold("focus-visible", dropped: nil).held, "focus-visible")
+        let ring = try XCTUnwrap(offsetOnly.layer?.sublayers?.first { $0.name == "exact.authoredFocus" } as? CAShapeLayer)
+        XCTAssertEqual(ring.lineWidth, NodeView.exteriorRing, accuracy: 0.001)
+        let box = try XCTUnwrap(ring.path?.boundingBoxOfPath)
+        let expectedOutset = 4 + NodeView.exteriorRing / 2
+        XCTAssertEqual(box.minX, -expectedOutset, accuracy: 0.01)
+        XCTAssertEqual(box.maxX, offsetOnly.bounds.maxX + expectedOutset, accuracy: 0.01)
+        _ = offsetOnly.hold(nil, dropped: nil)
+        XCTAssertNil(offsetOnly.layer?.sublayers?.first { $0.name == "exact.authoredFocus" })
+
+        XCTAssertEqual(baseNone.hold("focus-visible", dropped: nil).held, "focus-visible")
+        XCTAssertNil(baseNone.layer?.sublayers?.first { $0.name == "exact.authoredFocus" }, "base outline=none suppresses the held platform ring")
+        _ = baseNone.hold(nil, dropped: nil)
+
+        XCTAssertTrue(restored.hasFocusOutline, ":focus-visible outline=unset moves overflow clip off self")
+        XCTAssertFalse(restored.clipsToBounds)
+        XCTAssertEqual(restored.layer?.masksToBounds, false)
+        XCTAssertNotNil(restored.clipBox)
+        XCTAssertEqual(restored.hold("focus-visible", dropped: nil).held, "focus-visible")
+        XCTAssertNotNil(restored.layer?.sublayers?.first { $0.name == "exact.authoredFocus" }, ":focus-visible outline=unset restores the held platform ring")
+        XCTAssertFalse(restored.clipsToBounds)
+        XCTAssertEqual(restored.layer?.masksToBounds, false)
+        _ = restored.hold(nil, dropped: nil)
+        XCTAssertNil(restored.layer?.sublayers?.first { $0.name == "exact.authoredFocus" })
+    }
+
     func testFocusBlurKeyAndCollectionReadsRelayToTheNodeOnce() throws {
         let p = try fixture()
         let first = try XCTUnwrap(p.controls.controls[2] as? NativeButtonMac)

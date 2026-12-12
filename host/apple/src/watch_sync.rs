@@ -20,8 +20,10 @@ const INPUT_LIMIT: usize = LIMIT * 4;
 /// Base64 length of a 1,216-byte X-Wing recipient key (`ceil(1216 / 3) * 4`).
 const PUBLIC_KEY2_B64_LIMIT: usize = 1_624;
 /// Bounded extra room for format-2 selection fields (`publicKey2`, `suite`, `unrecorded`)
-/// so advertising X-Wing never shrinks the `INPUT_LIMIT` budget available to `grants` and `policy`.
-const FORMAT2_REQUEST_BUDGET: usize = PUBLIC_KEY2_B64_LIMIT * 2 + 64;
+/// and the sender's last accepted snapshot digest (`acceptedDigest`) so advertising X-Wing
+/// or deduplicating unchanged sends never shrinks the `INPUT_LIMIT` budget available to
+/// `grants` and `policy`.
+const FORMAT2_REQUEST_BUDGET: usize = PUBLIC_KEY2_B64_LIMIT * 2 + 160;
 
 fn names(policy: &Value, kind: &str) -> Result<Vec<String>, String> {
     let values = policy[kind].as_array().ok_or("invalid watch selection")?;
@@ -188,7 +190,12 @@ fn execute(bytes: &[u8], input: &[u8], seal: Option<Seal>) -> Result<Value, Refu
     let format2_extra = if request["op"].as_str() == Some("snapshot") {
         let suite_extra = usize::from(request.get("suite").is_some()) * 14;
         let unrecorded_extra = usize::from(request.get("unrecorded").is_some()) * 19;
-        key2_extra + suite_extra + unrecorded_extra
+        let accepted_extra = match request.get("acceptedDigest") {
+            None | Some(Value::Null) => 0,
+            Some(Value::String(d)) if d.len() <= 64 => d.len() + 24,
+            _ => return Err(Refusal::Invalid),
+        };
+        key2_extra + suite_extra + unrecorded_extra + accepted_extra
     } else {
         0
     };
@@ -339,6 +346,15 @@ fn snapshot(
             Selection::None { floored } => return Err(Refusal::NoKey { floored }),
         };
         let snapshot = transact(store, plan, grants, request)?;
+        if let Some(accepted) = request.get("acceptedDigest").and_then(Value::as_str) {
+            let digest = snapshot_digest(&snapshot["values"], format, key);
+            if !accepted.is_empty() && accepted == digest {
+                return Ok(json!({"unchanged": true}));
+            }
+            let mut envelope = seal_snapshot(seal, snapshot, recipient, format, key)?;
+            envelope["digest"] = json!(digest);
+            return Ok(envelope);
+        }
         seal_snapshot(seal, snapshot, recipient, format, key)
     };
     // An already observed offer can be recorded even when this send is refused.
@@ -349,6 +365,26 @@ fn snapshot(
     } else {
         send()
     }
+}
+
+fn snapshot_digest(values: &Value, format: u8, key: &str) -> String {
+    static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let salt = SALT.get_or_init(|| {
+        let mut bytes = [0u8; 32];
+        let _ = exact_data::crypto::fill_host_random(&mut bytes);
+        bytes
+    });
+    let canonical = serde_json::to_vec(values).expect("watch values");
+    let mut input = Vec::with_capacity(salt.len() + 1 + key.len() + 1 + canonical.len());
+    input.extend_from_slice(salt);
+    input.push(format);
+    input.extend_from_slice(key.as_bytes());
+    input.push(0);
+    input.extend_from_slice(&canonical);
+    exact_data::crypto::digest(exact_data::crypto::Sha::Sha256, &input)
+        .into_iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn seal_snapshot(

@@ -619,6 +619,32 @@ pub(super) fn exec(
     exec_reply(spec, &stdout, &stderr, code, signal, timed_out)
 }
 
+fn grant_native(shared: &Shared, path: &str) -> Result<PathBuf, String> {
+    if ibex2::stdlib::fs::is_known_folder(path) {
+        return super::storage_roots(&shared.processes)
+            .resolve_known_folder(path)
+            .map_err(|e| e.to_string())
+            .or_else(|err| {
+                if shared
+                    .processes
+                    .agent
+                    .as_ref()
+                    .is_some_and(|facts| facts.home.is_none())
+                {
+                    super::grant_home(&shared.processes).map_err(|e| e.to_string())
+                } else {
+                    Err(err)
+                }
+            });
+    }
+    if let Some(rest) = path.strip_prefix("home:/") {
+        return super::grant_home(&shared.processes)
+            .map(|home| home.join(rest))
+            .map_err(|e| e.to_string());
+    }
+    native(shared, path)
+}
+
 /// The `fs.write` line of the app's grants `app` under which it may write
 /// `path`'s directory entry or `real`, what it names, compared by realized
 /// whole names, using storage's host roots. Where the grants do not parse,
@@ -642,7 +668,7 @@ fn writable(shared: &Shared, app: &str, path: &Path, real: &Path) -> Option<Stri
         // Parsed, so a quoted path with spaces is one path.
         let (namespace, parts) = prefix.components().split_first()?;
         let spelt = format!("{namespace}/{}", parts.join("/"));
-        match native(shared, &spelt) {
+        match grant_native(shared, &spelt) {
             Ok(dir) => (reached.iter().any(|p| p.starts_with(realize(&dir))))
                 .then(|| format!("fs.write {prefix}")),
             Err(e) => Some(format!(

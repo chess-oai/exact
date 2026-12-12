@@ -29,7 +29,7 @@ function client(logic) {
     : codes.get(t) ?? codes.set(t, Array.isArray(t) ? t[0] + code(t[1]) : `{${Object.values(t).map(code).join('')}}`).get(t);
   const value = (w, v, t) => t ? encode(w, v, code(t)) : Array.isArray(v) ? (w.u8(6), w.u32(v.length), v.forEach(x => value(w, x))) : v == null ? w.u8(4) : encode(w, v, typeof v === 'number' ? 'n' : typeof v === 'boolean' ? 'b' : 's');
   const u64 = (w, v) => { w.u32(v >>> 0); w.u32(Math.floor(v / 4294967296)); };
-  const call = fill => {
+  const call = (fill, withImages = false) => {
     const w = writer(); w.u32(ABI); w.u8(5); fill(w);
     const { exports: e, session } = logic, bytes = w.done(), p = e.exact_logic_alloc(bytes.length);
     if (!p && bytes.length) throw new Error(`Rust module refused to allocate ${bytes.length} bytes for draw`);
@@ -40,7 +40,9 @@ function client(logic) {
     const r = reader(new Uint8Array(e.memory.buffer, e.exact_logic_output(session), e.exact_logic_output_len(session)).slice());
     if (r.u32() !== ABI || r.u8() !== 5) throw new Error('expected a draw reply');
     const lists = []; for (let n = r.u32(); n--;) lists.push(r.bytes(r.u32()));
-    return { lists, frame: r.u8() === 1, error: r.u8() ? r.str() : null };
+    const frame = r.u8() === 1, error = r.u8() ? r.str() : null, images = [];
+    if (withImages) for (let n = r.u32() ?? 0; n--;) images.push(r.str());
+    return { lists, frame, error, images };
   };
   return {
     draw: q => call(w => {
@@ -50,8 +52,11 @@ function client(logic) {
       const [time, mounted, cause, width, height, pw, ph, scale] = q.frame;
       w.f64(time); w.f64(mounted); w.u8(cause); w.f64(width); w.f64(height); w.u32(pw); w.u32(ph); w.f64(scale);
       if (q.color) { w.u8(1); for (const c of q.color.slice(0, 3)) w.u8(c); w.f64(q.color[3]); } else w.u8(0);
-      w.u8((q.rtl ? 1 : 0) | (q.p3 ? 2 : 0)); // logic/abi/src/draw.rs: rtl, display-p3
-    }),
+      w.u8((q.rtl ? 1 : 0) | (q.p3 ? 2 : 0) | 8); // logic/abi/src/draw.rs: rtl, display-p3, images
+      const imgs = q.images ?? [];
+      w.u32(imgs.length);
+      for (const [src, [iw, ih]] of imgs) { w.str(src); w.u32(iw); w.u32(ih); }
+    }, true),
     retire: canvas => call(w => { w.u8(1); u64(w, canvas); }),
   };
 }
@@ -110,6 +115,7 @@ export function engine(rt) {
         reply = module.draw({
           canvas: r.lifetime, generation: r.generation, seq, surface: r.c.name, args: r.c.args, types: r.c.types, names: r.c.names,
           frame: [clock.now, r.c.mounted, causes, b.width, b.height, b.w, b.h, b.scale], color, rtl, p3: b.p3,
+          images: [...imageSizes],
         });
       } catch (e) { reply = { lists: [], frame: false, error: String(e?.message ?? e) }; }
       // The lists, 8-aligned in one buffer the glue reads in place.
@@ -120,6 +126,13 @@ export function engine(rt) {
       for (const l of reply.lists) { bytes.set(l, o); at.push([o, l.length]); o += (l.length + 7) & ~7; }
       memory.buffer = bytes.buffer;
       glue.op({ id, lifetime: r.lifetime, generation: r.generation, seq, lists: at });
+      for (const src of reply.images ?? []) {
+        const loaded = x.canvas2dHost?.image?.(JSON.stringify({ canvas: r.lifetime, src }));
+        if (loaded && !imageSizes.has(src)) {
+          const [iw, ih] = JSON.parse(loaded);
+          if (iw > 0 && ih > 0) { imageSizes.set(src, [iw, ih]); r.causes |= IMAGE; soon(); }
+        }
+      }
       r.text = reply.lists.some(hasText);
       r.frames = reply.frame && !reply.error;
       r.draws = (r.draws ?? 0) + 1; r.error = reply.error ?? null;
@@ -171,9 +184,11 @@ export function engine(rt) {
   // again, cause "image". Each pending image is counted in flight.
   let written = '';
   x.writeIn = text => { written = text; return 0; };
-  const images = new Set(), done = new Set();
+  const images = new Set(), done = new Set(), imageSizes = new Map();
   wasm.exact_canvas_image = () => {
-    const [src, , , , asked] = written.split('\0');
+    const [src, w, h, ok, asked] = written.split('\0');
+    if (ok === '1' && +w > 0 && +h > 0) imageSizes.set(src, [+w, +h]);
+    else imageSizes.delete(src);
     done.add(src);
     if (images.delete(src)) inflight.n--;
     const lifetimes = new Set(JSON.parse(asked || '[]'));
@@ -237,7 +252,7 @@ export function engine(rt) {
     pending: !r.draws || !!r.causes, animating: !!r.frames, draws: r.draws ?? 0,
     width: r.backing?.w ?? null, height: r.backing?.h ?? null, scale: r.backing?.scale ?? null, stretch: !!r.backing?.stretch,
     colorSpace: r.backing ? (r.backing.p3 ? 'display-p3' : 'srgb') : null, colorType: r.backing ? (r.backing.float16 ? 'float16' : 'unorm8') : null, error: r.error ?? undrawn, refused: r.refused ?? null }));
-  if (clock.agent && x.advance) { const advance = x.advance; x.advance = (to, wall, stop) => { const r = advance(to, wall, stop); frame(); return r; }; }
+  if (clock.agent && x.advance) { const advance = x.advance; x.advance = (...args) => { const r = advance(...args); frame(); return r; }; }
   const glue = x.canvas2dGlue({
     views: rt.views, now: () => clock.now,
     appURL: path => import(new URL('./picker-glue.js', import.meta.url).href).then(() => x.appURL(path, data.appId)),

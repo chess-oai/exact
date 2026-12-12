@@ -35,6 +35,8 @@ pub struct DocNode {
     pub props: PropList,
     /// Whether its plan site has host-known state looks (LLP 1121 D8).
     pub has_looks: bool,
+    /// Style rows whose current value read a theme token when parsed.
+    pub themed: exact_kernel::StyleMask,
     /// Whether it is a root.
     pub is_root: bool,
     /// The plan node it realizes; `None` for a virtualized list's spacer or
@@ -51,6 +53,8 @@ pub struct DocTree {
     /// The nodes each `id` prop names, in tree order.
     ids: std::collections::HashMap<String, Vec<ViewId>>,
     references: exact_kernel::svg::refs::IdIndex<ViewId>,
+    /// Filtered SVG reference index shared across one document write (`resolve_id_among_cached`).
+    filtered_references: exact_kernel::svg::refs::IdIndex<ViewId>,
     /// Its styles' wide colours, kept from the table's sweep.
     kept: exact_kernel::style::wide::Keep,
 }
@@ -87,12 +91,18 @@ impl DocTree {
     /// Every node, mutably, for the props the runner adds after the fold.
     pub(crate) fn nodes_mut(&mut self) -> &mut [DocNode] {
         self.references.clear();
+        self.filtered_references.clear();
         &mut self.nodes
     }
 
     /// The node `id`.
     pub fn node(&self, id: ViewId) -> Option<&DocNode> {
         self.index.get(&id).map(|i| &self.nodes[*i as usize])
+    }
+
+    /// Whether `id`'s `style` row read a theme token when folded.
+    pub fn row_themed(&self, id: ViewId, style: StyleId) -> bool {
+        self.node(id).is_some_and(|n| n.themed.has(style))
     }
 
     /// The facts a projection reads of node `id`.
@@ -140,17 +150,19 @@ impl DocTree {
                 && n.props.str(PropId::SemanticTag) == Some("dialog")
                 && n.props.str(PropId::AccessibilityRole) == Some("alertdialog")
         };
-        // The neutral surface's starts (`alert_context` 13, 15 and 17): a
-        // plain dialog, and a popover that is no menu on the default surface.
+        // Surface starts (`alert_context` 13, 15, 17, 23): a plain dialog
+        // (neutral or Material), and a neutral non-menu default-surface popover.
         let surface = |n: &DocNode| {
             let role = n.props.str(PropId::AccessibilityRole);
-            neutral
-                && if n.props.str(PropId::Popover).is_some() {
-                    role != Some("menu") && n.props.bool(PropId::DefaultSurface) == Some(true)
-                } else {
-                    n.props.str(PropId::SemanticTag) == Some("dialog")
-                        && role != Some("alertdialog")
-                }
+            if n.props.str(PropId::Popover).is_some() {
+                neutral
+                    && role != Some("menu")
+                    && n.props.bool(PropId::DefaultSurface) == Some(true)
+            } else {
+                matches!(column(), Column::Neutral | Column::Material)
+                    && n.props.str(PropId::SemanticTag) == Some("dialog")
+                    && role != Some("alertdialog")
+            }
         };
         let button = |n: &DocNode| {
             n.node_type == NodeType::Pressable && n.props.str(PropId::Href).is_none()
@@ -220,18 +232,23 @@ impl DocTree {
         )
     }
 
-    /// [`Self::resolve_id`] among the nodes `keep` admits (`Kernel::resolve_id_among`).
-    pub fn resolve_id_among(
+    /// [`Self::resolve_id`] among the nodes `keep` admits, reusing `index` across lookups with one
+    /// consistent filter (`Kernel::resolve_id_among_in`).
+    pub fn resolve_id_among_in(
         &self,
+        index: &exact_kernel::svg::refs::IdIndex<ViewId>,
         from: ViewId,
         id: &str,
-        keep: &dyn Fn(ViewId) -> bool,
+        keep: impl Fn(ViewId) -> bool,
     ) -> Option<ViewId> {
-        let named = self.ids.get(id).into_iter().flatten().copied();
-        exact_kernel::svg::refs::IdIndex::default().resolve(
+        let named = self.ids.get(id)?;
+        if named.is_empty() {
+            return None;
+        }
+        index.resolve_cached_empty(
             id,
             self.node(from).map(|n| n.id),
-            || named.filter(|node| keep(*node)),
+            || named.iter().copied().filter(|node| keep(*node)),
             |node| self.node(node).and_then(|n| n.parent),
             |node| {
                 self.node(node)
@@ -239,6 +256,27 @@ impl DocTree {
                     .flat_map(|n| n.children.iter().copied())
             },
         )
+    }
+
+    /// [`Self::resolve_id_among_in`] using this document's own filtered index across one document
+    /// write whose filter does not vary by reference.
+    pub fn resolve_id_among_cached(
+        &self,
+        from: ViewId,
+        id: &str,
+        keep: impl Fn(ViewId) -> bool,
+    ) -> Option<ViewId> {
+        self.resolve_id_among_in(&self.filtered_references, from, id, keep)
+    }
+
+    /// [`Self::resolve_id`] among the nodes `keep` admits (`Kernel::resolve_id_among`).
+    pub fn resolve_id_among(
+        &self,
+        from: ViewId,
+        id: &str,
+        keep: &dyn Fn(ViewId) -> bool,
+    ) -> Option<ViewId> {
+        self.resolve_id_among_in(&exact_kernel::svg::refs::IdIndex::default(), from, id, keep)
     }
 }
 
@@ -295,7 +333,7 @@ struct Build<'p> {
     doc: DocTree,
     /// Each plan node's rows when every style binding it has reads nothing:
     /// one allocation for all its instances.
-    shared: Vec<Option<Rc<StyleProps>>>,
+    shared: Vec<Option<(Rc<StyleProps>, exact_kernel::StyleMask)>>,
 }
 
 impl Build<'_> {
@@ -355,7 +393,7 @@ impl Build<'_> {
                 exact_kernel::MAX_DEPTH
             )));
         }
-        let (style, props) = self.fold(n)?;
+        let (style, props, themed) = self.fold(n)?;
         let list = match n.list() {
             Some(list) => Some(
                 list.document_children(self.plan)
@@ -387,6 +425,7 @@ impl Build<'_> {
                 .looks
                 .binary_search_by_key(&n.node.0, |look| look.node.0)
                 .is_ok(),
+            themed,
             is_root: parent.is_none(),
             site: Some(n.node),
         });
@@ -464,6 +503,7 @@ impl Build<'_> {
                 style: Rc::new(style),
                 props,
                 has_looks: false,
+                themed: exact_kernel::StyleMask::EMPTY,
                 is_root: false,
                 site: None,
             });
@@ -488,7 +528,10 @@ impl Build<'_> {
 
     /// The node's rows and props, as the kernel holds them after the ops its
     /// bindings' values made (`NodeInst::emit_bindings`).
-    fn fold(&mut self, n: &NodeInst) -> Result<(Rc<StyleProps>, PropList), DocTreeError> {
+    fn fold(
+        &mut self,
+        n: &NodeInst,
+    ) -> Result<(Rc<StyleProps>, PropList, exact_kernel::StyleMask), DocTreeError> {
         let plan = self.plan;
         let row = plan.node(n.node);
         let deps = &self.sites.data.deps;
@@ -500,12 +543,15 @@ impl Build<'_> {
             .flatten();
         let mut props = PropList::new();
         let mut patch = StyleProps::default();
+        let mut themed = exact_kernel::StyleMask::EMPTY;
+        let themed_plan = !plan.theme.is_empty();
         for (i, b) in row.bindings.iter().enumerate() {
             let binding = plan.binding(b);
             let Some(value) = n.emitted(plan, self.sites, i) else {
                 if n.is_trapped(b) && binding.kind == BindingKind::Style && shared.is_none() {
                     if let Some(style) = StyleId::from_bit(binding.id as u32) {
                         patch.clear(exact_kernel::StyleMask::of(style));
+                        themed.clear(style);
                         if binding.written {
                             patch.written.set(style);
                         } else {
@@ -556,6 +602,7 @@ impl Build<'_> {
                 BindingKind::Style if bridge::unsets(binding.id, value) => {
                     if let Some(style) = StyleId::from_bit(binding.id as u32) {
                         patch.clear(exact_kernel::StyleMask::of(style));
+                        themed.clear(style);
                         if binding.written {
                             patch.written.set(style);
                         } else {
@@ -567,6 +614,9 @@ impl Build<'_> {
                     let (family_value, family_id) =
                         bridge::family_binding(plan, Some(&*self.fonts), &binding, value);
                     let styled = if let Some(id) = family_id {
+                        if let Some(style) = StyleId::from_bit(binding.id as u32) {
+                            themed.clear(style);
+                        }
                         bridge::set_runtime_font_style(
                             &mut patch,
                             &binding,
@@ -574,7 +624,22 @@ impl Build<'_> {
                             plan.stacks.len() + self.fonts.borrow().names().len(),
                         )
                     } else {
-                        bridge::set_binding_style(&mut patch, &binding, family_value, plan)
+                        if themed_plan {
+                            exact_kernel::style::theme::take_named();
+                        }
+                        let styled =
+                            bridge::set_binding_style(&mut patch, &binding, family_value, plan);
+                        if themed_plan {
+                            let tokens = exact_kernel::style::theme::take_named();
+                            if let Some(style) = StyleId::from_bit(binding.id as u32) {
+                                if styled.is_ok() && tokens != 0 {
+                                    themed.set(style);
+                                } else {
+                                    themed.clear(style);
+                                }
+                            }
+                        }
+                        styled
                     };
                     if let Ok(style) = styled {
                         if !binding.written {
@@ -618,8 +683,8 @@ impl Build<'_> {
                 }
             }
         }
-        if let Some(style) = shared {
-            return Ok((style, props));
+        if let Some((style, themed)) = shared {
+            return Ok((style, props, themed));
         }
         if !self.defer_media {
             super::media::fold_into_doc(
@@ -629,6 +694,7 @@ impl Build<'_> {
                 self.sites,
                 &self.fonts,
                 &mut patch,
+                &mut themed,
             );
         }
         if !patch.relative.is_empty() {
@@ -649,9 +715,9 @@ impl Build<'_> {
             .map_err(|e| DocTreeError::Refused(format!("view {}: {e:?}", n.view)))?;
         let style = Rc::new(patch);
         if constant {
-            self.shared[n.node.0 as usize] = Some(Rc::clone(&style));
+            self.shared[n.node.0 as usize] = Some((Rc::clone(&style), themed));
         }
-        Ok((style, props))
+        Ok((style, props, themed))
     }
 }
 
@@ -668,4 +734,88 @@ pub(in crate::instance) enum ListChild<'a> {
     /// A mounted row: its wrapper, the wrapper's style and props, and the
     /// row's roots.
     Row(ViewId, StyleProps, exact_kernel::PropList, &'a [Child]),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn doc_tree_filtered_references_reuse_one_index_linearly() {
+        let n = 128u32;
+        let mut doc = DocTree::default();
+        let style = Rc::new(StyleProps::default());
+        let mut push_node =
+            |id: ViewId, parent: Option<ViewId>, children: Vec<ViewId>, elem_id: Option<&str>| {
+                let idx = doc.nodes.len() as u32;
+                doc.index.insert(id, idx);
+                let mut props = PropList::default();
+                if let Some(name) = elem_id {
+                    props.set(
+                        exact_kernel::PropId::Id,
+                        exact_kernel::PropValue::Str(name.into()),
+                    );
+                    doc.ids.entry(name.into()).or_default().push(id);
+                }
+                doc.nodes.push(DocNode {
+                    id,
+                    node_type: NodeType::View,
+                    parent,
+                    children,
+                    style: Rc::clone(&style),
+                    props,
+                    has_looks: false,
+                    themed: exact_kernel::StyleMask::EMPTY,
+                    is_root: parent.is_none(),
+                    site: None,
+                });
+            };
+        let mut root_children = Vec::with_capacity(n as usize + 1);
+        for i in 0..n {
+            root_children.push(10 + i * 3);
+        }
+        let literal = 9000u32;
+        root_children.push(literal);
+        push_node(1, None, root_children, None);
+        doc.roots.push(1);
+        for i in 0..n {
+            let chart = 10 + i * 3;
+            let def = 11 + i * 3;
+            let use_node = 12 + i * 3;
+            push_node(chart, Some(1), vec![def, use_node], None);
+            push_node(def, Some(chart), vec![], Some("shade"));
+            push_node(use_node, Some(chart), vec![], None);
+        }
+        push_node(literal, Some(1), vec![], Some("shade"));
+
+        // Cached resolution across N references scans the N+1 candidates once, not N*(N+1).
+        let calls = Cell::new(0usize);
+        for i in 0..n {
+            let from = 12 + i * 3;
+            assert_eq!(
+                doc.resolve_id_among_cached(from, "shade", |v| {
+                    calls.set(calls.get() + 1);
+                    v == literal
+                }),
+                Some(literal)
+            );
+        }
+        assert_eq!(calls.get(), (n + 1) as usize);
+
+        // `nodes_mut()` clears the filtered cache too, and all-excluded candidates cache empty in O(N).
+        let _ = doc.nodes_mut();
+        let empty_calls = Cell::new(0usize);
+        for i in 0..n {
+            let from = 12 + i * 3;
+            assert_eq!(
+                doc.resolve_id_among_cached(from, "shade", |_| {
+                    empty_calls.set(empty_calls.get() + 1);
+                    false
+                }),
+                None
+            );
+        }
+        assert_eq!(empty_calls.get(), (n + 1) as usize);
+    }
 }

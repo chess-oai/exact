@@ -17,10 +17,13 @@ package final class Owner: @unchecked Sendable {
         let wake: DispatchSemaphore
         /// Whether `jobsAsked` counts it.
         let counted: Bool
-        init(_ body: @escaping () -> Void, wake: DispatchSemaphore = DispatchSemaphore(value: 0), counted: Bool = true) {
+        /// Whether this job is an off-main collection fill slice (LLP 1072 §3).
+        let isFill: Bool
+        init(_ body: @escaping () -> Void, wake: DispatchSemaphore = DispatchSemaphore(value: 0), counted: Bool = true, isFill: Bool = false) {
             self.body = body
             self.wake = wake
             self.counted = counted
+            self.isFill = isFill
         }
     }
     private final class MainCall {
@@ -64,6 +67,11 @@ package final class Owner: @unchecked Sendable {
     package var jobsAsked: UInt64 { lock.withLock { started + UInt64(jobs.count - uncounted + later.count) } }
     /// The job main is waiting on: a call for main wakes it.
     private var mainWaits: Job?
+    /// Whether the owner thread is executing a job, whether that job is a fill
+    /// slice, and main-thread wakes awaiting an empty queue (`whenIdle`).
+    private var running = false
+    private var runningIsFill = false
+    private var idleWaiters: [() -> Void] = []
     private var thread: pthread_t?
     /// Main is running a call the owner waits on (T5): it cannot wait on
     /// the owner. Touched on main only.
@@ -113,6 +121,28 @@ package final class Owner: @unchecked Sendable {
         }
     }
 
+    /// Whether the owner thread is executing a job or has queued jobs waiting.
+    package var isBusy: Bool {
+        lock.withLock { running || !jobs.isEmpty || !later.isEmpty }
+    }
+
+    /// Whether any non-fill job (a timer commit, reply, notice, or another
+    /// session's work) is running or queued on the owner thread.
+    package var hasNonFillWork: Bool {
+        lock.withLock { (running && !runningIsFill) || !later.isEmpty || jobs.contains(where: { !$0.isFill }) }
+    }
+
+    /// Run `body` on main once the owner finishes its current queue (or on the
+    /// next main-queue turn if already idle).
+    package func whenIdle(_ body: @escaping () -> Void) {
+        let idle = lock.withLock { () -> Bool in
+            if !running && jobs.isEmpty && later.isEmpty { return true }
+            idleWaiters.append(body)
+            return false
+        }
+        if idle { DispatchQueue.main.async(execute: body) }
+    }
+
     private func run() {
         while true {
             work.wait()
@@ -120,13 +150,27 @@ package final class Owner: @unchecked Sendable {
             // A notification was posted during an earlier job: it goes first.
             let job = later.isEmpty ? jobs.removeFirst() : later.removeFirst()
             if job.counted { started &+= 1 } else { uncounted -= 1 }
+            running = true
+            runningIsFill = job.isFill
             lock.unlock()
             autoreleasepool { drainOffsets(); job.body?() }
+            var idle: [() -> Void] = []
             lock.lock()
             job.body = nil
             job.done = true
             job.wake.signal()
+            running = false
+            runningIsFill = false
+            if jobs.isEmpty && later.isEmpty && !idleWaiters.isEmpty {
+                idle = idleWaiters
+                idleWaiters.removeAll(keepingCapacity: true)
+            }
             lock.unlock()
+            if !idle.isEmpty {
+                DispatchQueue.main.async {
+                    for wake in idle { wake() }
+                }
+            }
         }
     }
 
@@ -187,9 +231,9 @@ package final class Owner: @unchecked Sendable {
     /// (LLP 1072 T3: the collection fill). What it produces goes back to
     /// main by its own publication. `counted: false` for a read that begins
     /// no work (a metric's): `jobsAsked` leaves it out.
-    package func post(counted: Bool = true, _ body: @escaping () -> Void) {
+    package func post(counted: Bool = true, isFill: Bool = false, _ body: @escaping () -> Void) {
         lock.lock()
-        jobs.append(Job(body, counted: counted))
+        jobs.append(Job(body, counted: counted, isFill: isFill))
         if !counted { uncounted += 1 }
         #if DEBUG
         posts += 1

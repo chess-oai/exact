@@ -57,7 +57,7 @@ final class SwipeOneOpenIOSTests: XCTestCase {
     /// native row (40: content 42, Delete 43), then a painted one (50:
     /// content 52, Delete 53), a button (60), then blank page; below the
     /// page, the screen.
-    private func screen(_ scene: UIWindowScene) throws -> Screen {
+    private func screen(_ scene: UIWindowScene, _ touch: TouchRunner) throws -> Screen {
         ExactGroupedLists.install()
         let p = Presenter()
         let lists = try XCTUnwrap(p.groupedLists as? GroupedListHost)
@@ -118,7 +118,7 @@ final class SwipeOneOpenIOSTests: XCTestCase {
         p.apply(wireBatch(ops))
         lists.lists[1]?.collection.layoutIfNeeded()
         // A touch reaches only a window in front, and one Core Animation has shown.
-        waitFor("the screen is in front", cap: 15) { Agent.frontRefusal(window) == nil }
+        touch.waitForWindow(window)
         CATransaction.flush()
         waitForMainQueue()
         for kind in [Kind.grouped, .native] {
@@ -165,7 +165,7 @@ final class SwipeOneOpenIOSTests: XCTestCase {
         }
         let touch = try TouchRunner(self)
         defer { touch.connection.cancel() }
-        let s = try screen(scene)
+        let s = try screen(scene, touch)
         defer { s.p.reset(); s.window.isHidden = true }
         // After another test's window, the first real swipe on a grouped or
         // projected row can open nothing (QUEUE.md, "The first swipe on a

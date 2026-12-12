@@ -7,7 +7,7 @@
 use exact_js::Module;
 use exact_kernel::Kernel;
 use exact_plan::{Plan, Value};
-use exact_runner::{DataSource, FailureKind, Outcome, Placement, RequestOut, Runner};
+use exact_runner::{DataSource, DueMode, FailureKind, Outcome, Placement, RequestOut, Runner};
 
 const HBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/timers.hbc"));
 const APP: &str = "test.timers";
@@ -272,6 +272,33 @@ fn an_answer_sleeps_until_the_runner_clock_reaches_its_timer() {
     seek(&mut r, 450.);
     assert_eq!(result(&r, "result"), said("a after 450"));
     assert_eq!(r.data_timer_due_ms(), None);
+}
+
+#[test]
+fn clock_data_releases_an_answer_timer_without_rounding_up_the_clock() {
+    let mut r = generated_runner();
+    seek(&mut r, 10.25);
+    r.act("sleep", vec![Value::str("now"), Value::Number(0.)])
+        .unwrap();
+    assert!(pump(&mut r).is_empty());
+    assert!(!r.has_pending(), "a parked timer is not I/O");
+    assert!(r.answer_timer_due_now());
+    assert!(r.land_then().error.is_none());
+    pump(&mut r);
+    assert_eq!(result(&r, "result"), Value::NONE);
+    assert!(r.land_due(DueMode::Data).stopped_on_request);
+    pump(&mut r);
+    assert_eq!(r.now_ms(), 10.25);
+    assert_eq!(result(&r, "result"), said("now after 0"));
+    assert!(!r.answer_timer_due_now());
+
+    r.act("sleep", vec![Value::str("later"), Value::Number(50.)])
+        .unwrap();
+    pump(&mut r);
+    assert!(!r.land_due(DueMode::Data).stopped_on_request);
+    assert_eq!(r.data_timer_due_ms(), Some(61.));
+    seek(&mut r, 61.);
+    assert_eq!(result(&r, "result"), said("later after 50"));
 }
 
 #[test]

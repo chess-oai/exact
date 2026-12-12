@@ -746,6 +746,51 @@ final class CollectionPageBandIOSTests: XCTestCase {
         XCTAssertEqual(row.convert(row.bounds, to: host.view).minY, 120, accuracy: 0.5, "scrolled row stays 20 pt below the 100 pt reservation")
     }
 
+    /// A keyboard inset on a route's page viewport moves no port of the list that is the route's node: the list scrolls
+    /// in its own scroll view, which the write leaves where it is, so where a batch finds the list stays put.
+    func testAnInsetOnARoutesPageViewportMovesNoPortOfItsList() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        let p = Presenter(), page = Viewport(frame: host.view.bounds)
+        host.view.addSubview(page)
+        page.addSubview(p.viewport)
+        p.viewport.frame = page.bounds
+        defer { p.reset(); window.isHidden = true }
+        p.apply(wireBatch([
+            ["op": "collections", "items": [["view": 1, "revision": 1, "scrollSequence": 0, "count": 20,
+                "totalExtent": 1000, "rows": [["view": 2, "root": 2, "epoch": 1]], "correction": NSNull()]]],
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 2, "kind": "view"],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 300.0, "h": 50.0],
+            ["op": "content", "id": 1, "w": 300.0, "h": 1000.0],
+        ]))
+        let node = try XCTUnwrap(p.views[1]), entry = try XCTUnwrap(p.listHost.entries[1])
+        page.documentNode = node
+        page.contentInsetAdjustmentBehavior = .never
+        page.contentSize = CGSize(width: 300, height: 2000)
+        page.contentOffset.y = 300
+        entry.batchStart = 0 // a batch is under way
+        let list = try XCTUnwrap(node.scroll), offset = list.contentOffset
+        // The keyboard rises over the viewport, then goes
+        for amount: CGFloat in [200, 0] {
+            ScrollInsetsIOS.writeImplicitKeyboard(page, in: host.view, amount: amount)
+            XCTAssertEqual(page.adjustedContentInset.bottom, amount, "the keyboard's room on the viewport")
+            XCTAssertEqual(entry.batchStart, 0, "\(amount): the list's port did not move")
+            XCTAssertEqual(list.contentOffset, offset, "\(amount): nor did the list")
+        }
+
+        ScrollInsetsIOS.writeImplicitKeyboard(page, in: host.view, amount: 200)
+        node.toTopBegan = CACurrentMediaTime()
+        page.contentOffset.y = -100
+        XCTAssertEqual(page.contentOffset.y, -100)
+        ScrollInsetsIOS.writeImplicitKeyboard(page, in: host.view, amount: 200)
+        XCTAssertEqual(page.contentOffset.y, 0, "the list's scroll to top cannot hold the page outside its range")
+    }
+
     /// Shrinking a top reservation, releasing `scrollTerms`, hiding a top-reached bar, or shrinking a bottom inset
     /// alongside a -100 row-height shift in the same batch must report the writer's unclamped offset to `portMoved` so
     /// clamping `contentOffset` does not corrupt `entry.batchStart` (LLP 1123 D13, D14).

@@ -241,6 +241,143 @@ fn platform_host_dirs(app_dir: &Path, platform: &str) -> Vec<PathBuf> {
     }
 }
 
+/// Locate the data crate `rust.data.crate` names: first directly beside
+/// `app.json`, else through Cargo's metadata of the app's authored host crate
+/// or enclosing workspace (for apps like `apps/unsaid` and `apps/weather-now`
+/// that borrow another workspace crate via a path dependency).
+pub(crate) fn resolve_named_data_crate(
+    app_dir: &Path,
+    name: &str,
+    platform: &str,
+    host_crate: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(beside) = crate_beside(app_dir, name) {
+        return Some(beside);
+    }
+    let probe_dir = if app_dir.is_dir() {
+        app_dir
+    } else {
+        app_dir.parent().unwrap_or(app_dir)
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(spec) = host_crate {
+        let p = Path::new(spec);
+        if p.join("Cargo.toml").is_file() {
+            candidates.push(p.to_path_buf());
+        } else if p.is_file() && p.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")) {
+            if let Some(parent) = p.parent() {
+                candidates.push(parent.to_path_buf());
+            }
+        }
+    }
+    if std::env::var_os("OUT_DIR").is_some() {
+        if let Some(dir) = std::env::var_os("CARGO_MANIFEST_DIR") {
+            candidates.push(PathBuf::from(dir));
+        }
+    }
+    candidates.extend(platform_host_dirs(app_dir, platform));
+    candidates.push(app_dir.to_path_buf());
+    for kind in [
+        "apple", "ios", "macos", "tvos", "watchos", "android", "linux", "windows", "web",
+    ] {
+        candidates.push(app_dir.join(kind));
+    }
+    // Only fall back to an enclosing workspace when no local crate candidate resolved it,
+    // and never cross a `target/` output directory into an unrelated enclosing checkout.
+    if let Ok(mut cur) = app_dir.canonicalize() {
+        while cur.pop() {
+            if cur.file_name() == Some(std::ffi::OsStr::new("target")) {
+                break;
+            }
+            if cur.join("Cargo.toml").is_file() {
+                candidates.push(cur);
+                break;
+            }
+        }
+    }
+    let mut seen_dirs = HashSet::new();
+    let mut seen_ws = HashSet::new();
+    for cand in candidates {
+        if !cand.join("Cargo.toml").is_file() {
+            continue;
+        }
+        if !seen_dirs.insert(canonical(&cand)) {
+            continue;
+        }
+        let Ok((_, meta)) = metadata(&cand, probe_dir, false, false) else {
+            continue;
+        };
+        if let Some(found) = named_crate_in_metadata(&meta, name, app_dir, platform, host_crate) {
+            return Some(found);
+        }
+        let Some(ws_root) = meta["workspace_root"].as_str().map(Path::new) else {
+            continue;
+        };
+        if !seen_ws.insert(canonical(ws_root)) || !workspace_lock_exists(ws_root) {
+            continue;
+        }
+        if let Ok((_, resolved)) = metadata(&cand, ws_root, true, true) {
+            if let Some(found) =
+                named_crate_in_metadata(&resolved, name, app_dir, platform, host_crate)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn crate_beside(app_dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(app_dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.into_iter().find(|dir| {
+        std::fs::read_to_string(dir.join("Cargo.toml"))
+            .is_ok_and(|text| crate::compat::package_name(&text).as_deref() == Some(name))
+    })
+}
+
+fn named_crate_in_metadata(
+    meta: &Value,
+    name: &str,
+    app_dir: &Path,
+    platform: &str,
+    host_crate: Option<&str>,
+) -> Option<PathBuf> {
+    let local_pkg = |p: &Value| {
+        if !p["source"].is_null() || p["name"].as_str() != Some(name) {
+            return None;
+        }
+        let dir = Path::new(p["manifest_path"].as_str()?).parent()?;
+        dir.join("Cargo.toml").is_file().then(|| dir.to_path_buf())
+    };
+    if let Some(dir) = items(&meta["packages"]).find_map(local_pkg) {
+        return Some(dir);
+    }
+    // Check declared path dependencies on the host package first, then remaining local packages.
+    let host_id = host_package(meta, app_dir, platform, host_crate).map(|(id, _, _)| id);
+    let dep_path = |p: &Value| {
+        items(&p["dependencies"])
+            .filter(|d| d["kind"].as_str() != Some("dev") && d["name"].as_str() == Some(name))
+            .filter_map(|d| d["path"].as_str().map(PathBuf::from))
+            .find(|dir| dir.join("Cargo.toml").is_file())
+    };
+    if let Some(id) = host_id {
+        if let Some(dir) = items(&meta["packages"])
+            .find(|p| p["id"].as_str() == Some(id))
+            .and_then(dep_path)
+        {
+            return Some(dir);
+        }
+    }
+    items(&meta["packages"])
+        .filter(|p| p["source"].is_null())
+        .find_map(dep_path)
+}
+
 #[cfg(test)]
 pub(crate) fn path_crates(dir: &Path) -> Result<(Vec<(String, PathBuf)>, Value), String> {
     let app = dir.parent().unwrap_or(dir);

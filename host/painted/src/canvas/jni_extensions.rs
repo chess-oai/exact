@@ -543,12 +543,17 @@ macro_rules! canvas_jni_extensions {
             _class: jclass,
             id: jint,
             bitmap: jobject,
+            natural_width: jint,
+            natural_height: jint,
             error: jstring,
         ) {
+            let natural = (natural_width > 0 && natural_height > 0)
+                .then_some((natural_width as u32, natural_height as u32));
             let answer = if bitmap.is_null() {
                 Err($crate::canvas::field::text(env, error))
             } else {
                 $crate::canvas::jni::jni_picture::pixels(env, bitmap)
+                    .map(|pixels| $crate::image::PackagePicture { pixels, natural })
                     .ok_or_else(|| "EncodingError".to_owned())
             };
             with(|h| h.picture_answer(id as u32, answer));

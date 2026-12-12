@@ -25,6 +25,9 @@
 // extension's, so the one animation keeps the mirror at the box's edge and at
 // the extension's at every frame.
 #if os(iOS) || os(tvOS)
+#if os(iOS)
+import Accelerate
+#endif
 import CoreImage
 import UIKit
 
@@ -250,8 +253,15 @@ struct MirrorBlurs {
     /// √(a² + b²)), so only the first reads the whole picture. Each is at most four of its pixels to its blur's sigma,
     /// which the layer draws at the picture's size.
     init(_ key: Key) {
-        var images: [CGImage] = [], from = key.source, fromScale: CGFloat = 1, done: CGFloat = 0
         let space = key.source.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        #if os(iOS)
+        if let opaque = Self.opaqueLevels(key, space: space) {
+            self.key = key
+            self.images = opaque
+            return
+        }
+        #endif
+        var images: [CGImage] = [], from = key.source, fromScale: CGFloat = 1, done: CGFloat = 0
         for sigma in key.sigmas {
             let scale = min(fromScale, 4 / max(sigma, 0.001))
             let rest = max(0, sigma * sigma - done * done).squareRoot()
@@ -278,6 +288,84 @@ struct MirrorBlurs {
         let output = input.clampedToExtent().applyingGaussianBlur(sigma: Double(sigma)).cropped(to: extent)
         return context.createCGImage(output, from: extent, format: .RGBA8, colorSpace: space)
     }
+
+    #if os(iOS)
+    private static func opaqueLevels(_ key: Key, space: CGColorSpace) -> [CGImage]? {
+        let source = key.source
+        guard source.bitsPerComponent == 8, space.model == .rgb,
+              [.none, .noneSkipFirst, .noneSkipLast].contains(source.alphaInfo),
+              !isHDRSpace(space), ImageHeadroom.of(source) <= 1 else { return nil }
+        let bitmap = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        guard var format = vImage_CGImageFormat(bitsPerComponent: 8, bitsPerPixel: 32, colorSpace: space, bitmapInfo: bitmap),
+              var from = Buffer(width: source.width, height: source.height),
+              from.read(source, format: &format) else { return nil }
+
+        var fromScale: CGFloat = 1, done: CGFloat = 0
+        var images: [CGImage] = []
+        for sigma in key.sigmas {
+            let scale = min(fromScale, 4 / max(sigma, 0.001))
+            let rest = max(0, sigma * sigma - done * done).squareRoot()
+            guard let level = blurOpaque(from, by: rest * scale, scaledBy: scale / fromScale),
+                  let image = level.image(space: space, bitmap: bitmap) else { return nil }
+            images.append(image)
+            (from, fromScale, done) = (level, scale, sigma)
+        }
+        return images
+    }
+
+    /// Extend edge samples so opaque pictures stay opaque through the last pixel
+    private static func blurOpaque(_ from: Buffer, by sigma: CGFloat, scaledBy scale: CGFloat) -> Buffer? {
+        var input = from
+        if scale < 1 {
+            let width = Int(ceil(CGFloat(from.value.width) * scale))
+            let height = Int(ceil(CGFloat(from.value.height) * scale))
+            guard let resized = Buffer(width: width, height: height),
+                  vImageScale_ARGB8888(&from.value, &resized.value, nil, 0) == kvImageNoError else { return nil }
+            input = resized
+        }
+        guard let output = Buffer(width: Int(input.value.width), height: Int(input.value.height)) else { return nil }
+        let weights = gaussian(sigma), count = UInt32(weights.count)
+        guard vImageSepConvolve_ARGB8888(&input.value, &output.value, nil, 0, 0, weights, count, weights, count,
+                                         0, nil, vImage_Flags(kvImageEdgeExtend)) == kvImageNoError else { return nil }
+        return output
+    }
+
+    private static func gaussian(_ sigma: CGFloat) -> [Float] {
+        guard sigma > 0.01 else { return [1] }
+        let radius = Int(ceil(3 * sigma))
+        let weights = (-radius...radius).map { exp(-Double($0 * $0) / (2 * Double(sigma * sigma))) }
+        let total = weights.reduce(0, +)
+        return weights.map { Float($0 / total) }
+    }
+
+    private final class Buffer {
+        var value = vImage_Buffer()
+
+        init?(width: Int, height: Int) {
+            guard vImageBuffer_Init(&value, vImagePixelCount(height), vImagePixelCount(width), 32, 0) == kvImageNoError else { return nil }
+        }
+
+        deinit { free(value.data) }
+
+        func read(_ image: CGImage, format: inout vImage_CGImageFormat) -> Bool {
+            var imported = value
+            guard vImageBuffer_InitWithCGImage(&imported, &format, nil, image, vImage_Flags(kvImageNoAllocate)) == kvImageNoError else { return false }
+            value = imported
+            return true
+        }
+
+        func image(space: CGColorSpace, bitmap: CGBitmapInfo) -> CGImage? {
+            let owner = Unmanaged.passRetained(self)
+            let byteCount = value.rowBytes * Int(value.height)
+            guard let provider = CGDataProvider(dataInfo: owner.toOpaque(), data: value.data, size: byteCount, releaseData: { info, _, _ in
+                if let info { Unmanaged<Buffer>.fromOpaque(info).release() }
+            }) else { owner.release(); return nil }
+            return CGImage(width: Int(value.width), height: Int(value.height), bitsPerComponent: 8, bitsPerPixel: 32,
+                           bytesPerRow: value.rowBytes, space: space, bitmapInfo: bitmap, provider: provider,
+                           decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        }
+    }
+    #endif
 }
 
 /// Where the box, its content box and its picture are placed in the extension (`ExtensionView.place`), and the

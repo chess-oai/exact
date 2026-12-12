@@ -20,7 +20,7 @@ component App
   action togglePlay
     paused = not paused
   view
-    main navigationKey=`${top(nav).id}` navigationBack="back" display="flex" flex-direction="column"
+    main navigationKey=`${top(nav).id}` navigationBack="back" display="flex" flex-direction="column" height="100%"
       column flex=1 min-height=0 position="relative"
         for t in nav.tabs key=t.name
           column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0
@@ -39,18 +39,17 @@ component App
             text (t.name == "library" ? "Library" : "Search")
 ```
 
-- **Place.** Write the element after every tab panel the tablist links, usually just
-  before the tablist: outside the tablist, the panels and their routes, the sidebar's
-  `footer`, a popover, a `dialog` and a `list`, and as a box, not a run of text, a part
-  of an `svg` or a `select`, or a radio or a tab of its group.
+- **Place.** Write the element after every tab panel the tablist links, in a
+  full-height flex column (`height="100%"`) before the tablist so Android sets it on the
+  bar. It must stay outside the tablist, panels, routes, sidebar `footer`, popovers,
+  `dialog`s and `list`s, and be a box, not a text run, `svg`/`select` part, or radio/tab.
 - **Size.** On iOS the element's box is the accessory's whatever `height` it says, and
-  can be narrower in the bar's place: lay its content out to fit. A background you write paints over
-  UIKit's glass there, so leave it unsaid unless the web needs one.
-- **Show and hide** it with `if` or `display`, and name none (`""`) while it is absent,
-  as the example does, so a development build notes nothing.
-- **Errors.** Where the compiler can prove it, a literal id that names nothing, or an
-  element in a place **Place** rules out, is an error (`lower-tab-accessory`) whose
-  message says what to change. Otherwise, on iOS 26 and later while Exact's own tab
-  container shows the tabs, a development build writes the reason to `logs`. iOS 17
-  to 25 have no accessory: there the element stays where it is written, hidden under
-  the shown tab bar (a known gap, QUEUE.md).
+  can be narrower in the bar's place: lay its content out to fit. A background paints
+  over UIKit's glass, so leave it unsaid unless the web needs one.
+- **Show and hide** it with `if` or `display`, and name none (`""`) while absent so a
+  dev build notes nothing.
+- **Errors.** Where the compiler can prove it, a literal id that names nothing or an
+  element in a place **Place** rules out is an error (`lower-tab-accessory`) whose
+  message says what to change. Otherwise, on iOS 26 and later while Exact's tab
+  container shows, a dev build writes the reason to `logs`. iOS 17 to 25 have no
+  accessory: it stays where written, hidden under the tab bar (a known gap, QUEUE.md).

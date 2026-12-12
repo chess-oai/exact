@@ -278,3 +278,102 @@ fn apple_batch_carries_needs_apply_for_buffered_answer_source_with_change_task()
         Some(&exact_runner::Value::Number(9.0))
     );
 }
+
+#[test]
+fn dialog_cancel_emits_cancelable_prop_and_filters_non_arrival_prevent_default() {
+    let plan = contract::compile(
+        r#"component App
+  state dirty = true
+  state armed = false
+  state log = ""
+  action arm
+    armed = true
+  action onArmed
+    log = `${log}armed;`
+    preventDefault()
+  task react key=armed
+    change(onArmed)
+  action onCancel
+    log = `${log}cancel;`
+    if dirty
+      preventDefault()
+  action allowClose
+    dirty = false
+  action onPassive
+    log = `${log}passive;`
+  view
+    column
+      button testId="arm" press=arm
+        text "Arm"
+      button testId="allow" press=allowClose
+        text "Allow"
+      dialog id="blocking" testId="blocking" cancel=onCancel
+        text "Blocking"
+      dialog id="passive" testId="passive" cancel=onPassive
+        text "Passive"
+"#,
+    )
+    .unwrap()
+    .encode();
+
+    let (feed, mut b) = (Holding(Arc::new(Mutex::new((0, None)))), Bridge::new());
+    let out = b.boot(&plan, feed, Hooks::none(), 320.0, 480.0) as usize;
+    let boot: serde_json::Value = serde_json::from_slice(b.output_bytes(out)).unwrap();
+    // Settle initial `change(onArmed)` at boot before dispatching cancel.
+    b.advance(0.0, 2);
+    let ops = boot["ops"].as_array().unwrap();
+    let blocking = ops
+        .iter()
+        .find(|o| o["op"] == "create" && o["props"]["testId"] == "blocking")
+        .unwrap();
+    let passive = ops
+        .iter()
+        .find(|o| o["op"] == "create" && o["props"]["testId"] == "passive")
+        .unwrap();
+    let arm = ops
+        .iter()
+        .find(|o| o["op"] == "create" && o["props"]["testId"] == "arm")
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap() as u32;
+    let allow = ops
+        .iter()
+        .find(|o| o["op"] == "create" && o["props"]["testId"] == "allow")
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap() as u32;
+    let blocking_id = blocking["id"].as_u64().unwrap() as u32;
+
+    assert_eq!(blocking["props"]["cancelableCancel"], "true");
+    assert!(passive["props"].get("cancelableCancel").is_none());
+
+    let has_prevent = |v: &serde_json::Value| {
+        v["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["op"] == "command" && o["name"] == "preventDefault")
+    };
+
+    // 1. Arriving cancel that calls preventDefault() emits command("preventDefault").
+    let out = b.dispatch(blocking_id, 27, 0, 10.0) as usize;
+    let b1: serde_json::Value = serde_json::from_slice(b.output_bytes(out)).unwrap();
+    assert!(has_prevent(&b1), "{b1}");
+
+    // 2. Arriving cancel that does not call preventDefault() omits command("preventDefault").
+    b.dispatch(allow, 0, 0, 20.0);
+    let out = b.dispatch(blocking_id, 27, 0, 30.0) as usize;
+    let b2: serde_json::Value = serde_json::from_slice(b.output_bytes(out)).unwrap();
+    assert!(!has_prevent(&b2), "{b2}");
+
+    // 3. When a due change() task yields needsApply ahead of cancel and emits preventDefault(),
+    //    the yielded batch strips preventDefault so the host does not falsely veto.
+    b.dispatch(arm, 0, 0, 40.0);
+    let out = b.dispatch(blocking_id, 27, 0, 40.0) as usize;
+    let b3: serde_json::Value = serde_json::from_slice(b.output_bytes(out)).unwrap();
+    assert_eq!(b3["needsApply"], true, "{b3}");
+    assert!(
+        !has_prevent(&b3),
+        "due change's preventDefault must not masquerade as cancel's: {b3}"
+    );
+}

@@ -387,3 +387,90 @@ fn a_key_goes_by_its_deadline_and_is_kept_once_its_characters_went() {
     );
     drop(reader);
 }
+
+#[test]
+fn wayland_wheel_frames_mark_finger_and_continuous_sources_as_touchpad() {
+    let mut wheel = Wheel {
+        distance: (0., 4.),
+        steps: (0, 0),
+        source: Some(wl_pointer::AxisSource::Finger),
+        turned: true,
+    };
+    assert!(matches!(
+        wheel.take(),
+        Some(Pointed::Wheel {
+            lines: false,
+            touchpad: true,
+            x,
+            y,
+        }) if x == 0. && y == 4.
+    ));
+    assert!(wheel.take().is_none(), "frame resets after take");
+
+    let mut continuous = Wheel {
+        distance: (12., -6.),
+        steps: (0, 0),
+        source: Some(wl_pointer::AxisSource::Continuous),
+        turned: true,
+    };
+    assert!(matches!(
+        continuous.take(),
+        Some(Pointed::Wheel {
+            lines: false,
+            touchpad: true,
+            x,
+            y,
+        }) if x == 12. && y == -6.
+    ));
+
+    // A high-resolution wheel without discrete steps stays a wheel (not touchpad).
+    let mut hires_wheel = Wheel {
+        distance: (0., 3.75),
+        steps: (0, 0),
+        source: Some(wl_pointer::AxisSource::Wheel),
+        turned: true,
+    };
+    assert!(matches!(
+        hires_wheel.take(),
+        Some(Pointed::Wheel {
+            lines: false,
+            touchpad: false,
+            x,
+            y,
+        }) if x == 0. && y == 3.75
+    ));
+
+    // A notched wheel with discrete steps goes as lines, never touchpad.
+    let mut notched = Wheel {
+        distance: (0., 15.),
+        steps: (0, 1),
+        source: Some(wl_pointer::AxisSource::Wheel),
+        turned: true,
+    };
+    assert!(matches!(
+        notched.take(),
+        Some(Pointed::Wheel {
+            lines: true,
+            touchpad: false,
+            x,
+            y,
+        }) if x == 0. && y == 1.
+    ));
+
+    // A pre-v5 pointer (no axis_source, no discrete steps) stays a wheel.
+    let mut legacy = Wheel {
+        distance: (0., 15.),
+        steps: (0, 0),
+        source: None,
+        turned: true,
+    };
+    assert!(matches!(
+        legacy.take(),
+        Some(Pointed::Wheel {
+            lines: false,
+            touchpad: false,
+            x,
+            y,
+        }) if x == 0. && y == 15.
+    ));
+}

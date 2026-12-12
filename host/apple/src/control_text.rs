@@ -253,6 +253,7 @@ pub(crate) fn button_measure(
     // missed for every row's button and measured a configured `UIButton` on
     // main again.
     let face = exact_kernel::PressFace {
+        spoken_title: None,
         label: None,
         badge: None,
         item_badge: None,

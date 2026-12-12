@@ -1037,10 +1037,10 @@ test("an import is held as proposals: the tokens as one, each role override apar
   expect(said[0]).toBe('shadcn: 47 source values, 47 mapped, 0 reported');
   await stream.until(e => e.some(x => x.event === 'proposal' && x.client === 'import:shadcn'));
   const held = stream.events.find(x => x.event === 'proposal' && x.client === 'import:shadcn');
-  // 23 colours, `--radius` a length and its derived `lg` (stage 6 H).
-  expect(held.ops.length).toBe(30);
+  // 23 colours, `--radius` a length, its derived `lg`, and 4 role overrides (`AccentColor` declined for dark contrast).
+  expect(held.ops.length).toBe(29);
   expect(held.review.tokens).toBe(25);
-  expect(held.review.offers.map(o => [o.role, o.items])).toEqual([['-exact-background', [25]], ['-exact-label', [26]], ['-exact-secondary-background', [27]], ['-exact-separator', [28]], ['AccentColor', [29]]]);
+  expect(held.review.offers.map(o => [o.role, o.items])).toEqual([['-exact-background', [25]], ['-exact-label', [26]], ['-exact-secondary-background', [27]], ['-exact-separator', [28]], ['AccentColor', []]]);
   expect(held.review.unmapped.map(u => u.name)).toContain('--radius-sm');
   // The overrides left off: the tokens alone, recomputed, then accepted.
   const part = await post({ method: 'accept', client: 'person', proposal: held.proposal, items: [...Array(25).keys()] });
@@ -1273,3 +1273,40 @@ test('a hold reaches its build and follows its site into the build\'s next plan'
   expect(await seen('other')).toEqual([]);
   await forma.close();
 });
+
+test('removing a pinned axis value clears the stale mode from connected builds', async () => {
+  const work = mkdtempSync(join(tmpdir(), 'exact-forma-pin-remove-'));
+  const port = 8809;
+  const gate = developmentGate([{ origin: `http://127.0.0.1:${port}` }], port);
+  let wire;
+  try {
+    writeFileSync(join(work, 'app.contract'), 'component App\n  view\n    text "hi"\n');
+    writeFileSync(join(work, 'app.forma'), 'forma app\n\naxes\n  tone = a | b\n\ntheme\n  ink = #111111\n    when tone=b: #222222\n');
+    wire = formaServer({ appDir: work, log: () => {}, settle: 250 });
+    await wire.ready;
+    const headers = { host: `127.0.0.1:${port}`, 'x-exact-forma-token': wire.token };
+    const post = body => ask(wire, gate, { path: '/__forma', method: 'POST', headers, body: JSON.stringify(body) });
+    const frames = [], s = wire.channel.open(f => frames.push(f));
+    wire.channel.report(JSON.stringify({ nonce: s.nonce, kind: 'register', id: 'web-1', host: 'web', capabilities: ['pin'] }));
+    await ask(wire, gate, { path: '/__forma/events', method: 'POST', headers, body: JSON.stringify({ wait: false, client: 'tool' }) });
+    expect((await post({ method: 'pin', client: 'tool', build: 'web-1', pin: { mode: { tone: 'b' } } })).status).toBe(200);
+    expect(wire.channel.list()[0].pin).toEqual({ mode: { tone: 'b' } });
+
+    const digest = sha(readFileSync(join(work, 'app.forma'), 'utf8'));
+    const written = await post({
+      method: 'transaction',
+      client: 'tool',
+      files: { 'app.forma': digest },
+      ops: [
+        { op: 'unset-token-when', name: 'ink', when: [{ axis: 'tone', value: 'b' }] },
+        { op: 'remove-axis-value', axis: 'tone', value: 'b' },
+      ],
+    });
+    expect(written.status, JSON.stringify(written.body)).toBe(200);
+    expect(wire.channel.list()[0].pin).toBeNull();
+    expect(frames.at(-1)).toMatchObject({ kind: 'pin', pin: null });
+  } finally {
+    await wire?.close();
+    rmSync(work, { recursive: true, force: true });
+  }
+}, WIRE_TEST);

@@ -505,7 +505,7 @@ use call_ids_fixture::CallIds;
 /// meets its own state after (a) a refused refresh asked in between and (b) a
 /// kept request took the newer call's id; for a module (`replaceable`), (c) an
 /// instance replaced between ask and reply fails the old call by name.
-fn drive_call_ids(d: &mut impl DataSource, replaceable: bool) {
+fn drive_call_ids<D: DataSource>(d: &mut D, replaceable: bool) {
     let (mut s, r0, r1) = (Store::default(), Target::Resource(0), Target::Resource(1));
     let now = |v| Answer::Now(Value::str(v));
     let st = |b: &str| Some(Outcome::Storage(b.into()));
@@ -519,59 +519,130 @@ fn drive_call_ids(d: &mut impl DataSource, replaceable: bool) {
     };
     let later = |r: Result<Answer, DataError>| assert!(matches!(r, Ok(Answer::Later(_))));
     // Call `id`'s ask (no outcome) or one of its replies.
-    let mut go = |t, id, src, tag, out| {
+    let go = |d: &mut D, s: &mut Store, t, id, src, tag, out| {
         s.set_call(Some(id));
         let a = [Value::str("http://127.0.0.1/reply"), Value::str(tag)];
         match out {
-            None => d.answer_for(t, &mut s, src, &a),
+            None => d.answer_for(t, s, src, &a),
             Some(o @ Outcome::Response(_)) => d
-                .parse_fetch_for(t, None, &mut s, src, &a, o)
+                .parse_fetch_for(t, None, s, src, &a, o)
                 .map(Option::unwrap),
-            Some(o) => d.parse_for(t, &mut s, src, &a, o),
+            Some(o) => d.parse_for(t, s, src, &a, o),
         }
     };
-    for (id, o) in [(1, None), (1, st("{}")), (2, None), (1, ok("a"))] {
-        later(go(r0, id, "chain", "first", o));
+    let parked = |d: &mut D, s: &mut Store| {
+        s.set_call(None);
+        match d.answer_for(r0, s, "parked", &[]).unwrap() {
+            Answer::Now(v) => v.as_str().unwrap().to_string(),
+            other => panic!("expected parked string, got {other:?}"),
+        }
+    };
+    for (id, o) in [(1, None), (1, st("{}")), (2, None)] {
+        later(go(d, &mut s, r0, id, "chain", "first", o));
     }
-    let v = go(r0, 1, "chain", "first", st("null"));
+    assert_eq!(parked(d, &mut s), "[1, 2]");
+    // Refused refresh drops call 2 while call 1 survives.
+    let args1 = [Value::str("http://127.0.0.1/reply"), Value::str("first")];
+    s.set_call(None);
+    d.forgotten(
+        &s,
+        &[exact_runner::InFlight {
+            target: r0,
+            source: "chain",
+            args: &args1,
+            fetch: None,
+            continuation: None,
+            call: Some(1),
+        }],
+    );
+    assert_eq!(parked(d, &mut s), "[1]");
+    assert_eq!(
+        go(d, &mut s, r0, 2, "chain", "first", st("{}")),
+        Err(DataError::Unavailable("unknown call 2".into()))
+    );
+    later(go(d, &mut s, r0, 1, "chain", "first", ok("a")));
+    let v = go(d, &mut s, r0, 1, "chain", "first", st("null"));
     assert_eq!(v, Ok(now("Resource(0):1:first:a")));
-    // Equal requests: the runner keeps call 3's and gives it call 4's id.
-    assert_eq!(go(r1, 3, "keep", "k1", None), go(r1, 4, "keep", "k2", None));
-    later(go(r1, 4, "keep", "k2", ok("b")));
-    let v = go(r1, 4, "keep", "k2", st("null"));
+    assert_eq!(parked(d, &mut s), "[]");
+    // Equal requests: the runner keeps call 3's and gives it call 4's id; `forgotten` evicts call 3.
+    assert_eq!(
+        go(d, &mut s, r1, 3, "keep", "k1", None),
+        go(d, &mut s, r1, 4, "keep", "k2", None)
+    );
+    assert_eq!(parked(d, &mut s), "[3, 4]");
+    let args4 = [Value::str("http://127.0.0.1/reply"), Value::str("k2")];
+    s.set_call(None);
+    d.forgotten(
+        &s,
+        &[exact_runner::InFlight {
+            target: r1,
+            source: "keep",
+            args: &args4,
+            fetch: None,
+            continuation: None,
+            call: Some(4),
+        }],
+    );
+    assert_eq!(parked(d, &mut s), "[4]");
+    assert_eq!(
+        go(d, &mut s, r1, 3, "keep", "k1", ok("stale")),
+        Err(DataError::Unavailable("unknown call 3".into()))
+    );
+    later(go(d, &mut s, r1, 4, "keep", "k2", ok("b")));
+    let v = go(d, &mut s, r1, 4, "keep", "k2", st("null"));
     assert_eq!(v, Ok(now("Resource(1):4:k2:b")));
+    assert_eq!(parked(d, &mut s), "[]");
     if !replaceable {
         return;
     }
     for o in [None, st("{}")] {
-        later(go(r0, 5, "chain", "pre", o));
+        later(go(d, &mut s, r0, 5, "chain", "pre", o));
     }
     // An answer over the message limit discards the instance.
     assert!(matches!(
-        go(r0, 6, "replace", "", None),
+        go(d, &mut s, r0, 6, "replace", "", None),
         Err(DataError::Interface(_))
     ));
-    let stale = go(r0, 5, "chain", "pre", ok("stale"));
+    let stale = go(d, &mut s, r0, 5, "chain", "pre", ok("stale"));
     assert_eq!(stale, Err(DataError::Unavailable("unknown call 5".into())));
     for o in [None, st("{}"), ok("fresh")] {
-        later(go(r0, 7, "chain", "post", o));
+        later(go(d, &mut s, r0, 7, "chain", "post", o));
     }
-    let v = go(r0, 7, "chain", "post", st("null"));
+    let v = go(d, &mut s, r0, 7, "chain", "post", st("null"));
     assert_eq!(v, Ok(now("Resource(0):7:post:fresh")));
+    // Empty `forgotten` evicts any still-parked call across the seam.
+    later(go(d, &mut s, r0, 8, "chain", "evict", None));
+    assert_eq!(parked(d, &mut s), "[8]");
+    s.set_call(None);
+    d.forgotten(&s, &[]);
+    assert_eq!(parked(d, &mut s), "[]");
+    assert_eq!(
+        go(d, &mut s, r0, 8, "chain", "evict", st("{}")),
+        Err(DataError::Unavailable("unknown call 8".into()))
+    );
 }
 
-struct LocalCallIds(abi::Session<CallIds>);
+struct LocalCallIds {
+    session: abi::Session<CallIds>,
+    fail_forgotten: bool,
+}
 
 impl Default for LocalCallIds {
     fn default() -> Self {
-        Self(abi::Session::new(CallIds::default()))
+        Self {
+            session: abi::Session::new(CallIds::default()),
+            fail_forgotten: false,
+        }
     }
 }
 
 impl Executor for LocalCallIds {
     fn call(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String> {
-        self.0.dispatch(bytes)?;
-        Ok(self.0.output().to_vec())
+        if self.fail_forgotten && bytes.get(4) == Some(&6) {
+            return Err("forgotten trapped".into());
+        }
+        self.session.dispatch(bytes)?;
+        Ok(self.session.output().to_vec())
     }
 }
 
@@ -588,6 +659,23 @@ fn call_ids_survive_the_module_adapter() {
     module.bytes = Some(Vec::new());
     module.executor = Some(Box::<LocalCallIds>::default());
     drive_call_ids(&mut module, true);
+    // A fault during `forgotten` discards and reactivates the module cleanly.
+    let mut failing = LocalCallIds::default();
+    failing.fail_forgotten = true;
+    module.executor = Some(Box::new(failing));
+    let mut store = Store::default();
+    store.set_call(Some(99));
+    let args = [Value::str("http://127.0.0.1/reply"), Value::str("t")];
+    assert!(matches!(
+        module.answer_for(Target::Resource(0), &mut store, "chain", &args),
+        Ok(Answer::Later(_))
+    ));
+    store.set_call(None);
+    module.forgotten(&store, &[]);
+    assert_eq!(
+        module.answer_for(Target::Resource(0), &mut store, "parked", &[]),
+        Ok(Answer::Now(Value::str("[]")))
+    );
 }
 
 #[test]

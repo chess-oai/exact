@@ -698,13 +698,12 @@ final class PresenceIOSTests: XCTestCase {
             p.apply(wireBatch([["op": "present", "id": 2, "property": "layout", "h": 0.0]]))
             XCTAssertNil(card.surface)
             XCTAssertFalse(card.layer.boxMask === surface.clip || card.layer.boxMask === surface.ownClip)
-            if border == 0 {
-                XCTAssertNil(scroll.layer.mask)
-            } else {
-                // A bordered scroller clips to its padding edge once the transition's clip goes
-                let edge = try XCTUnwrap(scroll.layer.mask as? CAShapeLayer)
-                XCTAssertFalse(edge === surface.clip)
-                XCTAssertEqual(edge.path?.boundingBoxOfPath, CGRect(x: 6, y: 6, width: 388, height: 38))
+            card.layer.displayIfNeeded()
+            XCTAssertNil(scroll.layer.mask, "the transition's clip gone, the scroll view clips with its bounds and radius")
+            if border != 0 {
+                // A bordered scroller's scroll view is at its padding box (expo/exact#1947)
+                XCTAssertEqual(scroll.frame, CGRect(x: 6, y: 6, width: 388, height: 38))
+                XCTAssertEqual(scroll.layer.cornerRadius, 14, "the padding edge's radius")
             }
             XCTAssertTrue(scroll.clipsToBounds)
             XCTAssertTrue(card.layer.mask === placementMask, "ending the resize does not end placement")
@@ -760,11 +759,15 @@ final class PresenceIOSTests: XCTestCase {
         p.apply(wireBatch([["op": "present", "id": 2, "property": "layout", "h": 0.0]]))
         XCTAssertTrue(child.superview === scroll.content, "the child must still scroll after the transition")
         XCTAssertTrue(scroll.clipsToBounds)
-        // The bordered scroller clips to its padding edge, the transition's clip gone
-        let edge = try XCTUnwrap(scroll.layer.mask as? CAShapeLayer)
-        XCTAssertFalse(edge === transition)
-        XCTAssertEqual(edge.path?.boundingBoxOfPath, CGRect(x: 6, y: 6, width: 388, height: 38))
-        XCTAssertTrue(card.clipsToBounds, "the laid-out clip returns when the surface ends")
+        // The transition's clip gone, the bordered scroller's scroll view is at its padding box and clips with its
+        // bounds and radius (expo/exact#1947)
+        card.layer.displayIfNeeded()
+        XCTAssertFalse(scroll.layer.mask === transition)
+        XCTAssertNil(scroll.layer.mask)
+        XCTAssertEqual(scroll.frame, CGRect(x: 6, y: 6, width: 388, height: 38))
+        XCTAssertGreaterThan(scroll.layer.cornerRadius, 0)
+        XCTAssertFalse(card.clipsToBounds, "its scroll view at the padding box is its one clip when the surface ends")
+        XCTAssertFalse(card.layer.masksToBounds)
     }
 
     func testRemovingScrollingDuringAResizeRestoresVisibleOverflow() throws {
@@ -808,8 +811,17 @@ final class PresenceIOSTests: XCTestCase {
                 ["op": "present", "id": id, "property": "layout", "h": -100.0],
             ]))
             let node = try XCTUnwrap(p.views[UInt32(id)])
-            let native = try XCTUnwrap(kind == "input" ? node.field : (kind == "textarea" ? node.textArea : node.symbolView))
             let surface = try XCTUnwrap(node.surface)
+            if kind == "image" {
+                let sl = try XCTUnwrap(node.symbolLayer)
+                XCTAssertTrue(sl.superlayer === node.clipBox?.layer, "\(kind) belongs inside the padding-edge clip")
+                XCTAssertTrue(node.clipBox?.layer.mask === surface.clip)
+                XCTAssertFalse(try XCTUnwrap(surface.clip.path).contains(CGPoint(x: 7, y: 7)))
+                p.apply(wireBatch([["op": "present", "id": id, "property": "layout", "h": 0.0]]))
+                XCTAssertTrue(sl.superlayer === node.layer, "native content returns when the surface ends")
+                continue
+            }
+            let native = try XCTUnwrap(kind == "input" ? node.field : node.textArea)
             XCTAssertTrue(native.superview === node.clipBox, "\(kind) belongs inside the padding-edge clip")
             XCTAssertTrue(native.superview?.layer.mask === surface.clip)
             XCTAssertFalse(try XCTUnwrap(surface.clip.path).contains(CGPoint(x: 7, y: 7)))
@@ -862,6 +874,61 @@ final class PresenceIOSTests: XCTestCase {
         // The first row in memory is the top: red there, blue at the bottom.
         XCTAssertEqual(pixel(50, 1), red)
         XCTAssertEqual(pixel(50, h - 2), blue)
+    }
+
+    func testLongPressOnSegmentedTabCarriesPointerPoint() throws {
+        let p = fixture()
+        defer { p.reset() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 30, "kind": "view", "props": ["accessibilityRole": "tablist"]],
+            ["op": "create", "id": 31, "kind": "button", "props": ["accessibilityRole": "tab", "accessibilitySelected": "true"], "handlers": ["press", "contextmenu"]],
+            ["op": "create", "id": 32, "kind": "button", "props": ["accessibilityRole": "tab"], "handlers": ["press", "contextmenu"]],
+            ["op": "create", "id": 33, "kind": "text", "props": ["text": "One"]],
+            ["op": "create", "id": 34, "kind": "text", "props": ["text": "Two"]],
+            ["op": "children", "id": 31, "ids": [33]],
+            ["op": "children", "id": 32, "ids": [34]],
+            ["op": "children", "id": 30, "ids": [31, 32]],
+            ["op": "roots", "ids": [1, 30]],
+            ["op": "frame", "id": 30, "x": 20.0, "y": 40.0, "w": 160.0, "h": 32.0],
+            ["op": "frame", "id": 31, "x": 0.0, "y": 0.0, "w": 80.0, "h": 32.0],
+            ["op": "frame", "id": 32, "x": 80.0, "y": 0.0, "w": 80.0, "h": 32.0],
+        ], segments: [segmented(30, [31, 32])]))
+        let control = try XCTUnwrap(p.segments.control(of: 30))
+        control.layoutIfNeeded()
+        var delivered: [(UInt32, UInt32, String)] = []
+        p.onClipboard = { id, kind, line in delivered.append((id, kind, line)) }
+        p.segmentHost.deliverLongPress(at: CGPoint(x: 120, y: 16), in: control)
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.first?.0, 32)
+        XCTAssertEqual(delivered.first?.1, 10)
+        let fields = (delivered.first?.2 ?? "").split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        XCTAssertGreaterThanOrEqual(fields.count, 9, "\(delivered)")
+        XCTAssertEqual(Double(fields[0]) ?? -1, 40, accuracy: 1.0, "local x in second tab")
+        XCTAssertEqual(Double(fields[7]) ?? -1, 140, accuracy: 1.0, "clientX in viewport")
+        XCTAssertEqual(Double(fields[8]) ?? -1, 56, accuracy: 1.0, "clientY in viewport")
+    }
+
+    func testExitingEdgeEffectBarDetachesItsEdgeInteractionImmediately() throws {
+        guard #available(iOS 26.0, *) else { return }
+        let p = fixture()
+        defer { p.reset() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 10, "kind": "view", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 11, "kind": "view", "props": ["testId": "edge-bar"]],
+            ["op": "children", "id": 1, "ids": [10, 11]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "content", "id": 10, "w": 400.0, "h": 900.0],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 350.0, "w": 400.0, "h": 50.0],
+        ]))
+        let bar = try XCTUnwrap(p.views[11])
+        ControlBars.setBarEdgeEffects([(bar: 11, edge: .bottom, scroller: 10)], in: p)
+        XCTAssertNotNil(bar.edgeInteraction, "live bar holds its scroll edge interaction")
+        p.beginExit(11)
+        XCTAssertNil(bar.edgeInteraction, "exiting bar detaches its edge interaction at once")
+        XCTAssertNil((p.viewport as? Viewport)?.authoredBars[11])
+        p.reachPageEdges()
+        XCTAssertNil(bar.edgeInteraction, "subsequent edge pass keeps exiting bar detached")
     }
 }
 #endif

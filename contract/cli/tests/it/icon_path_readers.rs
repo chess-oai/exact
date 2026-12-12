@@ -172,9 +172,12 @@ fn walked(dir: &Path, out: &mut Vec<PathBuf>) {
         return;
     };
     for e in entries.flatten() {
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
+        if ft.is_dir() {
             if !matches!(
                 name.as_str(),
                 "target"
@@ -191,7 +194,7 @@ fn walked(dir: &Path, out: &mut Vec<PathBuf>) {
             {
                 walked(&path, out);
             }
-        } else if scanned(&name) {
+        } else if ft.is_file() && scanned(&name) {
             out.push(path);
         }
     }

@@ -473,6 +473,46 @@ final class KeyboardNavigationMacTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === p.controls.controls[3])
     }
 
+    /// A batch with a prop in it leaves the loop stale, and the next key that
+    /// is no plain letter rebuilds it. The rebuild asks each node whether it is
+    /// inert, and each ancestor answers once, not once for every node under
+    /// it: counted at the window's content view, which a walk up from any node
+    /// in the page passes. Two hundred pressable boxes twelve boxes deep, one
+    /// made inert by the batch, which takes it out of the loop.
+    func testARebuildAsksEachAncestorWhetherItIsInertOnce() throws {
+        final class Counting: NSView {
+            var reads = 0
+            override var superview: NSView? { reads += 1; return super.superview }
+        }
+        keyboardNavigation(true)
+        _ = NSApplication.shared
+        let p = Presenter()
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.autorecalculatesKeyViewLoop = false
+        let content = Counting(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
+        window.contentView = content
+        p.viewport.frame = content.bounds
+        content.addSubview(p.viewport)
+        let boxes = Array(2...12), pressables = Array(100..<300)
+        var ops: [[String: Any]] = [["op": "create", "id": 1, "kind": "view"], ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 500]]
+        for id in boxes + pressables {
+            ops.append(["op": "create", "id": id, "kind": "view", "handlers": id < 100 ? [] : ["press"]])
+            ops.append(["op": "frame", "id": id, "x": 0, "y": 0, "w": 400, "h": id < 100 ? 500 : 2])
+        }
+        for (parent, child) in zip([1] + boxes, boxes) { ops.append(["op": "children", "id": parent, "ids": [child]]) }
+        ops += [["op": "children", "id": boxes.last!, "ids": pressables], ["op": "roots", "ids": [1]]]
+        p.apply(wireBatch(ops))
+        p.flushKeyViewLoop()
+
+        p.apply(wireBatch([["op": "props", "id": 150, "set": ["inert": "true"]]]))
+        XCTAssertTrue(p.keyViewLoopStale)
+        content.reads = 0
+        p.flushKeyViewLoop()
+        XCTAssertLessThan(content.reads, 10, "the walk reaches the window a few times a rebuild, not once or more for every node")
+        XCTAssertEqual(stops(p), pressables.filter { $0 != 150 }.map(UInt32.init), "the inert box is no stop")
+    }
+
     /// The setting is read at each use: a change in System Settings is the
     /// next Tab's, with no batch in between.
     func testAChangeOfTheSettingIsTheNextTabs() throws {

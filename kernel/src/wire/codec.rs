@@ -32,6 +32,9 @@ const FILTER: u8 = Property::Filter as u8 + 1;
 /// A box's `clip-path` (LLP 1003.003 D1): its property's code, past `filter`'s.
 const CLIP_PATH: u8 = Property::ClipPath as u8 + 1;
 
+/// 2D CSS `transform` (LLP 1055.000 D5): its property's code, past `clip-path`'s.
+const TRANSFORM: u8 = Property::Transform as u8 + 1;
+
 /// Round `n` up to a multiple of 8.
 pub const fn align8(n: usize) -> usize {
     (n + 7) & !7
@@ -375,6 +378,7 @@ impl<'a> Reader<'a> {
                 PATH_D => TransitionProperty::Property(Property::D),
                 FILTER => TransitionProperty::Property(Property::Filter),
                 CLIP_PATH => TransitionProperty::Property(Property::ClipPath),
+                TRANSFORM => TransitionProperty::Property(Property::Transform),
                 p => TransitionProperty::Property(
                     Property::from_wire(p - 1)
                         .filter(|p| *p != Property::ShadowColor)
@@ -767,7 +771,7 @@ mod tests {
         // Recomputed when the schema changes; the digest test prints the value.
         // Apple JSON record and inline style declarations participate (LLP 1172.001 E4),
         // even when the EXWF codec bytes above stay unchanged.
-        assert_eq!(SCHEMA_DIGEST, 0xd68234e318e0531e);
+        assert_eq!(SCHEMA_DIGEST, 0xd21d6d4a47f74c00);
     }
 
     #[test]

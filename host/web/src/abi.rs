@@ -52,6 +52,10 @@ pub struct Bridge<D: DataSource> {
     pan: crate::pan_velocity::PanVelocity,
     /// The page's clock while it owns time, kept for every boot (`clock.rs`)
     live_clock: Option<fn() -> f64>,
+    /// The page's scheme (`"http:"` or `"https:"`), set before boot for slashless links.
+    page_protocol: Option<&'static str>,
+    /// Whether `data_ready` failed module activation on the live host.
+    activation_failed: bool,
     input: Vec<u8>,
     output: Vec<u8>,
 }
@@ -86,6 +90,8 @@ impl<D: DataSource> Bridge<D> {
             links: crate::HostLinks::CORE,
             pan: crate::pan_velocity::PanVelocity::new(),
             live_clock: None,
+            page_protocol: None,
+            activation_failed: false,
             input: Vec::new(),
             output: Vec::new(),
         }
@@ -118,6 +124,15 @@ impl<D: DataSource> Bridge<D> {
     /// Screen orientation for the next boot or resize.
     pub fn set_orientation(&mut self, code: u32) {
         self.preferences.orientation = exact_runner::ScreenOrientation::from_code(code);
+    }
+
+    /// The page's URL protocol for the next boot: 1 `http:`, 2 `https:`, 0 unknown.
+    pub fn set_page_protocol(&mut self, code: u32) {
+        self.page_protocol = match code {
+            1 => Some("http:"),
+            2 => Some("https:"),
+            _ => None,
+        };
     }
 
     /// The page's `update` media feature for the next boot or resize (0 = fast, 1 = slow, 2 = none).
@@ -227,15 +242,22 @@ impl<D: DataSource> Bridge<D> {
             .host
             .as_mut()
             .map_or_else(|| exact_runner::json::error("not booted"), Host::data_ready);
+        if serde_json::from_str::<serde_json::Value>(&batch)
+            .ok()
+            .and_then(|v| v["error"].as_str().map(|s| s.starts_with("module: ")))
+            .unwrap_or(false)
+        {
+            self.activation_failed = true;
+        }
         self.emit(batch)
     }
 
     /// The input concatenates plan, pairing receipt, and browser environment id.
     /// The JS loader prepares that private environment before this synchronous swap.
-    /// Requests in flight refuse it unless `let_go` (the dev loop's, LLP 1007 §6):
+    /// Requests in flight or waiting sends refuse it unless `let_go` (the dev loop's, LLP 1007 §6):
     /// then it boots carrying state as [`Self::boot_plan`] does.
     pub fn boot_module(&mut self, lengths: [usize; 3], admitted: D, let_go: bool) -> u32 {
-        if !let_go && self.requests_pending() != 0 {
+        if !let_go && self.holds_replacement() != 0 {
             return self.refuse(
                 "module replacement waits for in-flight requests to settle; retry the update",
             );
@@ -298,32 +320,35 @@ impl<D: DataSource> Bridge<D> {
             .host
             .as_ref()
             .map(|host| host.runner().reboot_sequence());
-        let booted = exact_runner::time::launching_with(launch_facts, || match checkpoint {
-            Some((digest, page)) => Host::boot_checkpoint_linked(
-                self.links,
-                plan,
-                data,
-                &page,
-                &digest,
-                sequence.as_ref(),
-                snapshot,
-                self.compat,
-                viewport,
-                launch,
-            ),
-            None => Host::boot_linked(
-                self.links,
-                plan,
-                data,
-                sequence.as_ref(),
-                snapshot,
-                self.compat,
-                viewport,
-                launch,
-            ),
+        let booted = crate::host::with_page_protocol(self.page_protocol, || {
+            exact_runner::time::launching_with(launch_facts, || match checkpoint {
+                Some((digest, page)) => Host::boot_checkpoint_linked(
+                    self.links,
+                    plan,
+                    data,
+                    &page,
+                    &digest,
+                    sequence.as_ref(),
+                    snapshot,
+                    self.compat,
+                    viewport,
+                    launch,
+                ),
+                None => Host::boot_linked(
+                    self.links,
+                    plan,
+                    data,
+                    sequence.as_ref(),
+                    snapshot,
+                    self.compat,
+                    viewport,
+                    launch,
+                ),
+            })
         });
         match booted {
             Ok((host, batch)) => {
+                self.activation_failed = false;
                 let batch = Host::ending(self.host.replace(host), batch);
                 self.give_clock();
                 self.emit(batch)
@@ -355,20 +380,23 @@ impl<D: DataSource> Bridge<D> {
                 .rsplit('\n')
                 .next()
                 .is_some_and(|l| !l.is_empty() && l != "/");
-        let booted = exact_runner::time::launching_with(launch_facts, || {
-            Host::boot_linked(
-                self.links,
-                &plan,
-                data,
-                carried.as_ref(),
-                snapshot,
-                self.compat,
-                viewport,
-                launch,
-            )
+        let booted = crate::host::with_page_protocol(self.page_protocol, || {
+            exact_runner::time::launching_with(launch_facts, || {
+                Host::boot_linked(
+                    self.links,
+                    &plan,
+                    data,
+                    carried.as_ref(),
+                    snapshot,
+                    self.compat,
+                    viewport,
+                    launch,
+                )
+            })
         });
         match booted {
             Ok((host, batch)) => {
+                self.activation_failed = false;
                 let batch = Host::ending(self.host.replace(host), batch);
                 self.give_clock();
                 self.emit(batch)
@@ -487,11 +515,13 @@ impl<D: DataSource> Bridge<D> {
     /// Dispatch an event at `now_ms` (the page's clock); `kind` is 0 = press,
     /// 1 = change, 2 = hover in, 3 = hover out, 4 = focus, 5 = blur, 6 = key,
     /// 7 = submit, 8 = load, 9 = message (the payload — a change's text, a
-    /// key's chord with its code, repeat and isComposing (`KeyboardEvent::parse`), or a
-    /// guest message — is the input buffer's first `len` bytes, UTF-8).
+    /// key's chord with its code, repeat and isComposing (`KeyboardEvent::parse`),
+    /// an image's natural size (`width,height`), or a guest message — is the
+    /// input buffer's first `len` bytes, UTF-8).
     /// Kind 43 is `keyup`; 44 is `keycapture`, with the keydown payload.
     /// Kind 45 is `intersect`, `0|1,ratio` (LLP 1005).
-    /// Kinds 46/47 are `focusin`/`focusout`, with target and relatedTarget.
+    /// Kinds 46/47 are `focusin`/`focusout`, with target, relatedTarget and
+    /// whether that is inside the listener (`Event::focus_payload`).
     /// Kind 14 is navigate: one UTF-8 location at the navigation root (LLP 1038 D8).
     /// Kind 20 is pan (`dx,dy`); 28 panrelease (`vx,vy`, px/s; LLP 1057 §10.6).
     /// Kind 23 is a text field's `input`; 24 and 25 a checkbox's `change`
@@ -515,7 +545,6 @@ impl<D: DataSource> Bridge<D> {
             4 => Event::Focus,
             5 => Event::Blur,
             7 => Event::Submit,
-            8 => Event::Load,
             9 => Event::Message(payload),
             11 => Event::Dblclick,
             12 => Event::Swiperight,
@@ -530,8 +559,9 @@ impl<D: DataSource> Bridge<D> {
             // and leave (55, 56), a paste with files (57), an iframe's record (58), an atom's press (59),
             // a left swipe (61), a scroll drag's start (62) and release (63), a drag source's start (69) and end
             // (70), `dragover` (71), `keyboardgeometrychange` (73), and
-            // `compositionstart` and `compositionend` (74, 75) (`Event::of_host_kind`).
-            6 | 10 | 13 | 19 | 20 | 21 | 28..=48 | 50..=59 | 61..=63 | 65 | 69..=71 | 73..=75 => {
+            // `compositionstart` and `compositionend` (74, 75), and a load (8),
+            // an image's with its natural size (`Event::of_host_kind`).
+            6 | 8 | 10 | 13 | 19..=21 | 28..=48 | 50..=59 | 61..=63 | 65 | 69..=71 | 73..=75 => {
                 match Event::of_host_kind(kind, &payload) {
                     Ok(event) => event,
                     Err(error) => return self.refuse(error),
@@ -1202,6 +1232,18 @@ macro_rules! host {
             EXACT_BRIDGE.with(|b| b.borrow().route_matches(len as usize))
         }
 
+        /// Whether `view` is the root route of a three-column split (LLP 1127 D1).
+        #[no_mangle]
+        pub extern "C" fn exact_stack_split_triple(view: u32) -> u32 {
+            EXACT_BRIDGE.with(|b| b.borrow().stack_split_triple(view))
+        }
+
+        /// Whether `view` is the middle column of a three-column split (LLP 1127 D1).
+        #[no_mangle]
+        pub extern "C" fn exact_stack_split_middle(view: u32) -> u32 {
+            EXACT_BRIDGE.with(|b| b.borrow().stack_split_middle(view))
+        }
+
         /// A request's outcome (LLP 1016 D2): `kind` 0 response / 1 network /
         /// 2 refused / 3 unsupported / 4 aborted / 5 storage / 6 captured
         /// surface / 7 restored surface; the input buffer holds
@@ -1263,6 +1305,12 @@ macro_rules! host {
         #[no_mangle]
         pub extern "C" fn exact_set_page(bits: u32) -> u32 {
             EXACT_BRIDGE.with(|b| b.borrow_mut().set_page(bits))
+        }
+
+        /// The page's URL protocol for the next boot: 1 `http:`, 2 `https:`, 0 unknown.
+        #[no_mangle]
+        pub extern "C" fn exact_set_page_protocol(code: u32) {
+            EXACT_BRIDGE.with(|b| b.borrow_mut().set_page_protocol(code));
         }
 
         /// The root font size in CSS pixels (LLP 1069.000 D3); returns the

@@ -38,6 +38,10 @@ fn a_target_override_is_named_for_its_target_and_android_tracks_the_release() {
         "HERMES_LEAN_SYS_DIR_aarch64_linux_android"
     );
     assert_eq!(
+        target_override_variable("armv7-linux-androideabi"),
+        "HERMES_LEAN_SYS_DIR_armv7_linux_androideabi"
+    );
+    assert_eq!(
         target_override_variable("aarch64-apple-ios-sim"),
         "HERMES_LEAN_SYS_DIR_aarch64_apple_ios_sim"
     );

@@ -228,6 +228,7 @@ final class SwipeActionsHost: SwipeActionsHosting {
             // nothing here; one given inside it put it in `reshaped`.
             if let changed, let row = painted.held(owner),
                relabelled.isEmpty || !row.controls.contains(where: { relabelled.contains($0.id) }),
+               !row.controls.contains(where: { changed.contains($0.id) || reshaped?.contains($0.id) == true }),
                !changed.contains(owner.id) || (reshaped?.contains(owner.id) == false && fills(row.body, owner)),
                claimed.insert(row.body.id).inserted {
                 paintedOwners.insert(owner.id)
@@ -264,6 +265,10 @@ final class SwipeActionsHost: SwipeActionsHosting {
                     for child in view.subviews {
                         if let node = child as? NodeView, node.props["id"] == name { found.append(node) }
                         visit(child)
+                    }
+                    for node in presenter.flightHost.flyingChildren(in: view) {
+                        if node.props["id"] == name { found.append(node) }
+                        visit(node)
                     }
                 }
                 visit(owner)

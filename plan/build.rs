@@ -927,10 +927,12 @@ fn main() {
     // And every string the bytecode names: code that pushes a design value's
     // text keeps it. Incomplete code keeps every string and its original id.
     w.push_str(
-        r#"        let mut r = Reader::new(&self.code);
+        r#"        let mut visited = vec![false; self.code.len() + 1];
+        let mut r = Reader::new(&self.code);
         let mut whole = true;
         let mut code_strings = Vec::new();
         'code: while !r.is_empty() {
+            visited[r.position()] = true;
             #[cfg(test)]
             {
                 *visits += 1;
@@ -962,6 +964,131 @@ fn main() {
                 if !ok {
                     whole = false;
                     break 'code;
+                }
+            }
+        }
+        let mut misaligned_strings = Vec::new();
+        if whole {
+            visited[self.code.len()] = true;
+            // Reachable Code ranges starting or ending off the linear pass's
+            // instruction boundaries (e.g. a hand-patched overlapping slice
+            // inside another instruction's literal operand) still contribute
+            // their Str operands. Aligned ranges skip in O(1).
+            let mut misaligned = Vec::new();
+            let mut check_range = |c: Code| {
+                if c.len == 0 {
+                    return;
+                }
+                let start = c.offset as usize;
+                let Some(end) = start.checked_add(c.len as usize) else {
+                    whole = false;
+                    return;
+                };
+                if end > self.code.len() {
+                    whole = false;
+                    return;
+                }
+                if !(visited[start] && visited[end]) {
+                    misaligned.push((start, end));
+                }
+            };
+            self.each_code(&mut check_range);
+            for f in self.fns.iter() {
+                check_range(f.body);
+            }
+            if whole && !misaligned.is_empty() {
+                const LINEAR_CHAIN: u32 = u32::MAX;
+                misaligned.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                misaligned.dedup();
+                let mut extra_chain = vec![0u32; self.code.len() + 1];
+                let mut chain_join: Vec<Option<(usize, u32)>> = vec![None];
+                'ranges: for (start, end) in misaligned {
+                    let chain_id = chain_join.len() as u32;
+                    chain_join.push(None);
+                    let mut pos = start;
+                    while pos < end {
+                        if visited[pos] {
+                            if visited[end] {
+                                chain_join[chain_id as usize] = Some((pos, LINEAR_CHAIN));
+                                break;
+                            }
+                            whole = false;
+                            break 'ranges;
+                        }
+                        let existing = extra_chain[pos];
+                        if existing != 0 {
+                            let mut cur = existing;
+                            let mut reaches_end = false;
+                            while cur != 0 {
+                                if cur == LINEAR_CHAIN {
+                                    reaches_end = visited[end];
+                                    break;
+                                }
+                                if extra_chain[end] == cur {
+                                    reaches_end = true;
+                                    break;
+                                }
+                                let Some((join_at, next)) = chain_join[cur as usize] else {
+                                    break;
+                                };
+                                if end < join_at {
+                                    break;
+                                }
+                                cur = next;
+                            }
+                            if reaches_end {
+                                chain_join[chain_id as usize] = Some((pos, existing));
+                                break;
+                            }
+                            whole = false;
+                            break 'ranges;
+                        }
+                        extra_chain[pos] = chain_id;
+                        #[cfg(test)]
+                        {
+                            *visits += 1;
+                        }
+                        let mut sr = Reader::new(&self.code[pos..end]);
+                        let Some(op) = sr.u8().ok().and_then(Opcode::from_wire) else {
+                            whole = false;
+                            break 'ranges;
+                        };
+                        for operand in op.operands() {
+                            let at = pos + sr.position();
+                            let ok = match operand {
+                                Operand::U8 | Operand::Enum(_) => sr.u8().is_ok(),
+                                Operand::U16 => sr.u16().is_ok(),
+                                Operand::Idx("fns") => {
+                                    sr.u32().is_ok_and(|v| (v as usize) < self.fns.len())
+                                }
+                                Operand::U32 | Operand::Idx(_) => sr.u32().is_ok(),
+                                Operand::F64 => sr.f64().is_ok(),
+                                Operand::Str => match sr.u32() {
+                                    Ok(v) => match values.get_mut(v as usize) {
+                                        Some(value) => {
+                                            *value = false;
+                                            misaligned_strings.push((at, v as usize));
+                                            true
+                                        }
+                                        None => false,
+                                    },
+                                    Err(_) => false,
+                                },
+                            };
+                            if !ok {
+                                whole = false;
+                                break 'ranges;
+                            }
+                        }
+                        pos += sr.position();
+                    }
+                    if pos == end {
+                        if extra_chain[end] == 0 {
+                            extra_chain[end] = chain_id;
+                        } else if extra_chain[end] != chain_id {
+                            chain_join[chain_id as usize] = Some((end, extra_chain[end]));
+                        }
+                    }
                 }
             }
         }
@@ -1047,6 +1174,10 @@ fn main() {
         }
         let _ = writeln!(w, "        }}");
     }
+    let _ = writeln!(
+        w,
+        "        if whole && !misaligned_strings.is_empty() {{ for (at, id) in misaligned_strings {{ w.u32(at as u32); w.string(&self.strings[id]); }} }}"
+    );
     let _ = writeln!(w, "        w.into_vec()");
     let _ = writeln!(w, "    }}");
 

@@ -14,12 +14,14 @@ use crate::HostError;
 use exact_runner::uses::{Capability, Uses};
 use std::cell::Cell;
 
+type MarkupPieces = fn(&str, &str, &str, bool) -> String;
+
 /// The capabilities an artifact links: one registration per capability.
 #[derive(Clone, Copy)]
 pub struct Linked {
     /// Markdown: a source, its `atoms` and its `atomFaces` (LLP 1045.000)
-    /// as the batch's `markupPieces` JSON.
-    pub markup: Option<fn(&str, &str, &str) -> String>,
+    /// as the batch's `markupPieces` JSON. The last argument skips Markdown syntax.
+    pub markup: Option<MarkupPieces>,
     /// Motion: the spring engine a host holds instead of
     /// [`crate::motion::Still`].
     pub motion: Option<fn() -> Box<dyn crate::motion::Motion>>,

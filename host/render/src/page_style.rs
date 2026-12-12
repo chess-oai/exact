@@ -110,7 +110,7 @@ fn vars(css: &str) -> impl Iterator<Item = &str> {
 const ROOT: &str = ":root{";
 
 /// A `:root{…}` rule's declarations, split at the semicolons outside
-/// parentheses, brackets and braces.
+/// comments, strings, parentheses, brackets and braces.
 fn declarations(rule: &str) -> Vec<&str> {
     let body = &rule[ROOT.len()..rule.len() - 1];
     let (mut out, mut depth, mut at, mut quote) = (Vec::new(), 0i32, 0, None);
@@ -125,6 +125,11 @@ fn declarations(rule: &str) -> Vec<&str> {
             None => match c {
                 b'"' | b'\'' => quote = Some(c),
                 b'\\' => i += 1,
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    i = body[i + 2..]
+                        .find("*/")
+                        .map_or(b.len(), |end| i + 2 + end + 1);
+                }
                 b'(' | b'[' | b'{' => depth += 1,
                 b')' | b']' | b'}' => depth -= 1,
                 b';' if depth == 0 => {
@@ -227,5 +232,23 @@ mod tests {
             ":root{--a:red;--b:var(--a);--d:green}p{color:var(--b)}"
         );
         assert_eq!(select(&rules, &tokens(r#"<b class="c9">"#)), ".c9{x:1}");
+    }
+
+    #[test]
+    fn root_declarations_skip_semicolons_inside_comments() {
+        let p = tokens("<p>x</p>");
+        let rules =
+            parse(r#"[["",":root{--a:1 /* ; */;--b:2}",[[]]],["","p{x:var(--b)}",[[]]]]"#).unwrap();
+        assert_eq!(select(&rules, &p), ":root{--b:2}p{x:var(--b)}");
+
+        let rules =
+            parse(r#"[["",":root{--a:1 /* ; \" ( */;--b:2}",[[]]],["","p{x:var(--a)}",[[]]]]"#)
+                .unwrap();
+        assert_eq!(select(&rules, &p), ":root{--a:1 /* ; \" ( */}p{x:var(--a)}");
+
+        assert_eq!(
+            declarations(":root{--a:1 /* ; --b:2}"),
+            vec!["--a:1 /* ; --b:2"]
+        );
     }
 }

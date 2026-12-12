@@ -69,10 +69,12 @@ pub(crate) struct SettledRoute {
     pub(crate) band: [f32; 4],
 }
 
+pub(crate) type OwnerRooms = (Option<(f32, f32, f32)>, f32, (f32, f32));
+
 /// Shell geometry and per-route metadata captured when `apply_owner_updates` last settled owners.
 #[derive(Debug, Clone)]
 pub(crate) struct OwnerSnapshot {
-    pub(crate) rooms: (Option<(f32, f32, f32)>, f32, (f32, f32)),
+    pub(crate) rooms: OwnerRooms,
     pub(crate) tabs_shown: bool,
     pub(crate) window_safe: Option<[f32; 4]>,
     pub(crate) env_safe: [f32; 4],

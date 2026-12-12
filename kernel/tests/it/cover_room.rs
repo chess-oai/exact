@@ -215,3 +215,120 @@ fn a_hidden_tablist_takes_space_only_with_a_room() {
         Some(49.0)
     );
 }
+
+#[test]
+fn root_tabs_rows_above_includes_accessory_and_names_none_after_an_unlinked_tabpanel() {
+    use exact_kernel::{Kernel, PropId, PropValue};
+    let mut k = Kernel::with_monospace();
+    let prop = |id: u32, prop: PropId, value: &str| Op::SetProp {
+        id,
+        prop,
+        value: PropValue::Str(value.into()),
+    };
+    k.apply(
+        1,
+        1,
+        &[
+            Op::CreateView {
+                id: 1,
+                node_type: NodeType::View,
+            },
+            Op::SetStyle {
+                id: 1,
+                patch: Box::new(style(&[
+                    (StyleId::Display, StyleValue::Text("flex".into())),
+                    (StyleId::FlexDirection, StyleValue::Text("column".into())),
+                ])),
+            },
+            Op::CreateView {
+                id: 2,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: 3,
+                node_type: NodeType::View,
+            },
+            Op::SetStyle {
+                id: 3,
+                patch: Box::new(style(&[(StyleId::FlexGrow, StyleValue::Number(1.0))])),
+            },
+            Op::CreateView {
+                id: 4,
+                node_type: NodeType::View,
+            },
+            prop(4, PropId::AccessibilityRole, "tabpanel"),
+            prop(4, PropId::Id, "panel-a"),
+            Op::CreateView {
+                id: 5,
+                node_type: NodeType::View,
+            },
+            prop(5, PropId::Id, "mini"),
+            Op::CreateView {
+                id: 6,
+                node_type: NodeType::View,
+            },
+            prop(6, PropId::AccessibilityRole, "tabpanel"),
+            prop(6, PropId::Id, "orphan-panel"),
+            Op::CreateView {
+                id: 7,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: 8,
+                node_type: NodeType::View,
+            },
+            prop(8, PropId::AccessibilityRole, "tablist"),
+            prop(8, PropId::NavigationTabAccessory, "mini"),
+            Op::CreateView {
+                id: 9,
+                node_type: NodeType::Pressable,
+            },
+            prop(9, PropId::AccessibilityRole, "tab"),
+            prop(9, PropId::AccessibilityControls, "panel-a"),
+            Op::SetChildren {
+                id: 3,
+                children: vec![4],
+            },
+            Op::SetChildren {
+                id: 8,
+                children: vec![9],
+            },
+            Op::SetChildren {
+                id: 1,
+                children: vec![2, 3, 5, 7, 8],
+            },
+        ],
+    )
+    .unwrap();
+    let tabs = k.root_tabs(1).unwrap();
+    assert_eq!(tabs.accessory, Some(5));
+    assert_eq!(tabs.rows_above, vec![5, 7]);
+
+    k.apply(
+        2,
+        1,
+        &[Op::SetChildren {
+            id: 1,
+            children: vec![2, 3, 5, 6, 7, 8],
+        }],
+    )
+    .unwrap();
+    assert!(k.root_tabs(1).unwrap().rows_above.is_empty());
+
+    k.apply(
+        3,
+        1,
+        &[
+            Op::SetChildren {
+                id: 1,
+                children: vec![2, 3, 5, 7, 8],
+            },
+            Op::SetStyle {
+                id: 3,
+                patch: Box::new(style(&[(StyleId::FlexGrow, StyleValue::Number(0.0))])),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(k.root_tabs(1).unwrap().rows_above.is_empty());
+}

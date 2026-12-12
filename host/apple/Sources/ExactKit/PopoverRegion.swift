@@ -14,15 +14,20 @@ extension Presenter {
     /// Native region publications omit top-layer subtrees. Their ordinary
     /// views keep the authored parent as their home for lifting and dismissal.
     func regionPopoverChildren(_ ids: [UInt32], of parent: NodeView) -> [UInt32] {
-        let extra = carrying("popover").filter {
-            $0.props["popoverParent"] == String(parent.id) && !ids.contains($0.id)
-        }.sorted { $0.id < $1.id }
-        return extra.isEmpty ? ids : ids + extra.map(\.id)
+        let hosted = chrome.popovers(forParent: parent.id)
+        guard !hosted.isEmpty else { return ids }
+        let existing = Set(ids)
+        let extra = hosted.filter { !existing.contains($0) && views[$0] != nil }.sorted()
+        return extra.isEmpty ? ids : ids + extra
     }
 
     func attachRegionPopovers() {
-        for pop in carrying("popover") {
-            guard let id = pop.props["popoverParent"].flatMap(UInt32.init), let parent = views[id] else { continue }
+        let hosted = chrome.regionPopoverIDs
+        guard !hosted.isEmpty else { return }
+        for id in hosted.sorted() {
+            guard let pop = views[id],
+                  let parentID = pop.props["popoverParent"].flatMap(UInt32.init),
+                  let parent = views[parentID] else { continue }
             #if os(macOS)
             if menus.owns(pop) { continue }
             #else

@@ -26,12 +26,12 @@ impl Lowerer<'_> {
     pub(super) fn declare_sounds(
         &mut self,
         file: &File,
-        asset_root: Option<&Path>,
+        roots: Roots<'_>,
     ) -> Result<(), LowerError> {
         let Some(first) = file.sounds.first() else {
             return Ok(());
         };
-        let Some(root) = asset_root else {
+        let Some(root) = roots.assets else {
             return err(
                 "lower-sound-path",
                 "a sound source is relative to its app directory; compile this source with `compile_path`",
@@ -43,12 +43,13 @@ impl Lowerer<'_> {
             message: format!("sound asset root `{}` is unreadable: {e}", root.display()),
             span: first.span,
         })?;
+        let real_root = roots.assets_real.and_then(|r| r.canonicalize().ok());
         let mut seen = BTreeSet::new();
         for sound in &file.sounds {
             if !seen.insert(sound.source.as_str()) {
                 continue;
             }
-            let bytes = read(&root, &sound.source, sound.span)?;
+            let bytes = read(&root, real_root.as_deref(), &sound.source, sound.span)?;
             let wav = parse(&bytes).map_err(|why| LowerError {
                 id: "lower-sound-format",
                 message: format!(
@@ -81,7 +82,12 @@ impl Lowerer<'_> {
 
 /// The file's bytes, after `font`'s path rules (`fonts.rs`): a portable
 /// relative path under the app's `assets/`, inside the app directory.
-fn read(root: &Path, source: &str, span: Span) -> Result<Vec<u8>, LowerError> {
+fn read(
+    root: &Path,
+    real_root: Option<&Path>,
+    source: &str,
+    span: Span,
+) -> Result<Vec<u8>, LowerError> {
     let path = Path::new(source);
     let inside = exact_plan::is_portable_asset_path(source)
         && !path.is_absolute()
@@ -113,13 +119,13 @@ fn read(root: &Path, source: &str, span: Span) -> Result<Vec<u8>, LowerError> {
         message: format!("sound source `{source}` is unreadable: {e}"),
         span,
     };
-    let canonical = root
-        .join(path)
-        .canonicalize()
-        .map_err(|e| unreadable(e.to_string()))?;
-    if !canonical.starts_with(root) {
-        return Err(unreadable("it resolves outside the app directory".into()));
-    }
+    let (_, canonical) =
+        crate::icons::resolve_asset_file(root, real_root, path).map_err(|e| match e {
+            crate::icons::AssetFileError::Io(e) => unreadable(e.to_string()),
+            crate::icons::AssetFileError::Outside => {
+                unreadable("it resolves outside the app directory".into())
+            }
+        })?;
     std::fs::read(&canonical).map_err(|e| unreadable(e.to_string()))
 }
 

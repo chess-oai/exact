@@ -82,5 +82,49 @@ final class FoldRouteIOSTests: XCTestCase {
         guard let scene = hostedWindowScene() else { throw missing("scene", "the window's top inset is a scene window's") }
         try routeStartsAtTheLowerSegment(in: scene)
     }
+
+    /// On a hingeless device under iOS 27.1+, `Agent.preferFold` waits for UIKit's hinge interaction
+    /// only on a session's first fold request rather than repeating the 0.3 s wait on every call.
+    func testAgentPreferFoldWaitsForHingeAtMostOncePerSession() throws {
+        let savedOverride = Agent.testHingeWaitOverride
+        let savedPasses = Agent.testHingeWaitPasses
+        defer {
+            Agent.testHingeWaitOverride = savedOverride
+            Agent.testHingeWaitPasses = savedPasses
+        }
+        Agent.testHingeWaitOverride = (available: true, timeout: 0.02)
+        Agent.testHingeWaitPasses = 0
+
+        let first = ExactApp.shared.makeSession(label: "fold-wait-1")
+        let second = ExactApp.shared.makeSession(label: "fold-wait-2")
+        let hinged = ExactApp.shared.makeSession(label: "fold-wait-3")
+        defer { first.destroy(); second.destroy(); hinged.destroy() }
+        for s in [first, second, hinged] { s.presenter.viewport.frame = CGRect(x: 0, y: 0, width: 400, height: 800) }
+
+        let agent = Agent(session: first)
+        let firstReply = agent.prefer(["fold": ["posture": "folded", "cols": 2, "rows": 1]])
+        XCTAssertNil(firstReply["error"], "\(firstReply)")
+        XCTAssertEqual(Agent.testHingeWaitPasses, 1, "first fold prefer waits once")
+
+        let secondReply = agent.prefer(["fold": ["posture": "continuous", "cols": 1, "rows": 1]])
+        XCTAssertNil(secondReply["error"], "\(secondReply)")
+        XCTAssertEqual(Agent.testHingeWaitPasses, 1, "subsequent fold prefer on same Agent does not re-wait")
+
+        let freshAgentReply = Agent(session: first).prefer(["fold": ["posture": "folded", "cols": 2, "rows": 1]])
+        XCTAssertNil(freshAgentReply["error"], "\(freshAgentReply)")
+        XCTAssertEqual(Agent.testHingeWaitPasses, 1, "new Agent on same session does not re-wait")
+
+        let otherSessionReply = Agent(session: second).prefer(["fold": ["posture": "folded", "cols": 2, "rows": 1]])
+        XCTAssertNil(otherSessionReply["error"], "\(otherSessionReply)")
+        XCTAssertEqual(Agent.testHingeWaitPasses, 2, "a different session runs its own first-request wait")
+
+        DispatchQueue.main.async {
+            hinged.presenter.hingeReported = true
+            hinged.presenter.hasFold = true
+        }
+        let hingedReply = Agent(session: hinged).prefer(["fold": ["posture": "folded"]])
+        XCTAssertEqual(Agent.testHingeWaitPasses, 3)
+        XCTAssertTrue((hingedReply["error"] as? String)?.contains("the device decides") == true, "\(hingedReply)")
+    }
 }
 #endif

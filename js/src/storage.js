@@ -103,10 +103,11 @@
         " (a grant covers its path and what is below it, by whole names)"
       );
     }
-    function storageError(message, code) {
+    function storageError(message, code, fact) {
       var error = new Error(message);
       error.kind = "Unavailable";
       error.code = code || storageCode(String(message));
+      if (fact) error.fact = true;
       if (/^NotSupportedError: |^unsupported: no (home|bundle): directory here$/.test(String(message)))
         // no such directory on iOS, tvOS, Android (LLP 1133.007 D6); its code stays "failed", as "unsupported" is a
         // host with no app storage

@@ -329,7 +329,7 @@ fn launched(dir: &Path, expected: &str) {
     for placement in [Placement::Main, Placement::Worker] {
         let mut web = Module::new(bytecode.clone(), APP, GRANTS);
         web.bind(&plan);
-        web.render_web();
+        web.render_web(None);
         let mut web = web.placed(placement);
         web.activate().unwrap();
         let read = match web

@@ -370,9 +370,9 @@ test('a refused commit that fails an owed read leaves nothing owed when it is re
   clock.agent = true;
   try {
     data.answer = source => source === 'twiceCount' ? { v: 1 } : null;
-    let count, fail, broken = true;
+    let count, fail; const broken = sig(true, 'b'); // the app's key, broken until a commit mends it
     commit(() => { count = res('twiceCount', 'twiceCount', () => [], undefined, undefined, 'n', 0); count(); });
-    gated(1000, act(() => {}), 1, 0, () => true, () => (broken && (count() === 99 || count.f()) ? NaN : 1), 'twice');
+    gated(1000, act(() => {}), 1, 0, () => true, () => (broken() && (count() === 99 || count.f()) ? NaN : 1), 'twice');
     data.answer = source => source === 'twiceCount' ? { v: 1 } : { promise: new Promise((_, no) => { fail = no; }) };
     const slot = sig(null), m = mut('twice-write', slot, [count], 'n');
     commit(() => M(m, 'save', [1]));
@@ -382,8 +382,7 @@ test('a refused commit that fails an owed read leaves nothing owed when it is re
     expect(journal.some(l => l.includes('refused the reads a refused commit owed'))).toBe(true);
     expect([count(), count.f()]).toEqual([1, true]);
     const k = sig(0, 'n');
-    broken = false; // the app's key is a key again: commits stand
-    act(() => W(k, 1))();
+    act(() => { W(broken, false); W(k, 1); })(); // the app's key is a key again: commits stand
     expect(k()).toBe(1);
   } finally { clock.agent = false; }
 });
@@ -824,13 +823,12 @@ test('indexOf and split are the web methods, on the caller\'s list steps', async
   expect(B.x_split('a,b', ',', 65534, 6)).toEqual(['a', 'b']);
 });
 
-test('requestFullscreen names the refusal for the window and for a missing video', async () => {
-  const { Hosts, journal } = await import(resolve(dir, 'rt.js'));
-  Hosts.requestFullscreen();
-  expect(journal.at(-1).replace(/^t=\S+ /, '')).toBe('requestFullscreen refused: not built on this host yet');
-  Hosts.requestFullscreen('player');
-  expect(journal.at(-1).replace(/^t=\S+ /, '')).toBe('requestFullscreen: refused: no video with id "player"');
-});
+test('requestFullscreen asks document root, skips repeat entry, journals refusals, and checks video id', async () => {
+  const { Hosts, journal } = await import(resolve(dir, 'rt.js')), saved = globalThis.document, calls = [], last = () => journal.at(-1).replace(/^t=\S+ /, ''), root = { requestFullscreen: () => (calls.push('ok'), Promise.resolve()) };
+  try { globalThis.document = { documentElement: {}, fullscreenElement: null }; Hosts.requestFullscreen(); expect(last()).toBe('requestFullscreen refused: fullscreen API is unavailable');
+    globalThis.document = { documentElement: root, fullscreenElement: null }; Hosts.requestFullscreen(); globalThis.document.fullscreenElement = root; Hosts.requestFullscreen(); expect(calls).toEqual(['ok']);
+    root.requestFullscreen = () => Promise.reject(new TypeError('gesture')); globalThis.document.fullscreenElement = null; Hosts.requestFullscreen(); await Promise.resolve(); expect(last()).toBe('requestFullscreen refused: TypeError'); Hosts.requestFullscreen('player'); expect(last()).toBe('requestFullscreen: refused: no video with id "player"');
+  } finally { globalThis.document = saved; } });
 
 // `@exact/notifications`' web implementation (LLP 1133.004): it asks permission once and posts through the
 // Notification API, now or at `showTrigger` while the page is open; a tag's `closeNotification` takes away a shown or
@@ -1470,14 +1468,14 @@ test('focus handlers stop bubbling while a view transition holds their commit', 
     useShared(); pr({}); await pieces();
     for (const kind of ['focusin', 'focusout']) {
       const listeners = [], heard = [];
-      const inner = { addEventListener: (_, f) => listeners.push(f) };
-      const outer = { addEventListener: (_, f) => listeners.push(f) };
+      const inner = { addEventListener: (_, f) => listeners.push(f), contains: () => false };
+      const outer = { addEventListener: (_, f) => listeners.push(f), contains: () => false };
       on(inner, kind, act(e => { heard.push(e); C('stopPropagation', []); }), onFocusWithin);
       on(outer, kind, act(() => heard.push('outer')), onFocusWithin);
       const ev = { type: kind, target: { id: 'a' }, relatedTarget: { id: 'b' } };
       for (const f of listeners) f(ev);
       expect(typeof globalThis.heldTail).toBe('function');
-      expect(heard).toEqual([['a', 'b']]);
+      expect(heard).toEqual([['a', 'b', false]]);
       expect(ev.$stopped).toBe(true);
       globalThis.heldTail();
     }

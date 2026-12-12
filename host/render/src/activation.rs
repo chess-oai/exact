@@ -110,6 +110,12 @@ impl Inference {
     pub(crate) fn never_waits(&self) -> bool {
         self.kept || self.media.is_none()
     }
+
+    /// Whether the plan offers tools to a browser's agent, so an undeclared
+    /// route never waits for interaction ([`page::preloads_early`]).
+    pub(crate) fn offers_tools(&self) -> bool {
+        self.tools
+    }
 }
 
 pub(crate) fn inference(plan: &Plan, js: bool) -> std::sync::Arc<Inference> {

@@ -74,7 +74,7 @@ final class UpdateRecorder {
             }
         }
         // It counts its own time into the frame it keeps
-        link.addAction(to: .afterUpdateComplete) { [weak self] _, info in self?.completed(at: CACurrentMediaTime(), info) }
+        link.addAction(to: .exactUpdateEnd) { [weak self] _, info in self?.completed(at: CACurrentMediaTime(), info) }
         windowWatch.owner = self
         windowWatch.isUserInteractionEnabled = false
         view.addSubview(windowWatch)

@@ -1,5 +1,5 @@
 // Launch facts shared by the agent CLI, programmatic driver and test runner.
-import { faultPayloadKind, faultPrefixKey, faultPrefixPayload, faultSpecOf, fixtureResponse, fixtureStream, parseFaults } from '../host/web/faults.js';
+import { faultPayloadKind, faultPrefixKey, faultPrefixPayload, faultSpecOf, fixtureResponse, fixtureStream, parseFaults, splitCanonicalNetUrl } from '../host/web/faults.js';
 import { equalJson } from '../host/web-js/declared-values.js';
 import { editQuery } from '../host/web/agent-parameters.js';
 
@@ -26,9 +26,10 @@ export function faultSpec(spec, host = 'web') {
       if (encodedPrefix !== null) { prefix = encodedPrefix; fields[4] = ''; }
     }
     if (!prefix) throw new Error('fail fetch: each fault names a non-empty URL prefix');
+    let kind = 'fetch';
     if (fields[4]) {
       const o = JSON.parse(fields[4]);
-      const kind = faultPayloadKind(o, options);
+      kind = faultPayloadKind(o, options);
       if (kind === 'hold') {
         if (fields[6] !== undefined && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(fields[6])) throw new Error('hold fetch: method must be an HTTP token');
       } else if (kind === 'holdSource') {
@@ -41,7 +42,7 @@ export function faultSpec(spec, host = 'web') {
       }
     }
     if (fields.length > 7 || (fields[5] !== undefined && !/^\d+$/.test(fields[5])) || counts.some((c, i) => !(c === '-' || /^\d+$/.test(c)) && !(i === 3 && /^[01]$/.test(c)))) throw new Error(`fail fetch: an unreadable fault line: ${JSON.stringify(line)}`);
-    if (counts[0] === '0') throw new Error('fail fetch: `times` is a positive integer');
+    if (kind !== 'holdSource' && counts[0] === '0') throw new Error('fail fetch: `times` is a positive integer');
   }
   const out = lines.join('\n'); if (lines.some(l => l.split('\t')[5]) && new TextEncoder().encode(out).length > 65536) throw new Error('answer fetch: launch fixtures exceed 64 KiB'); parseFaults(out, options); return out;
 }
@@ -54,6 +55,7 @@ export function agentPage(address, { facts, storage, env }) {
   if (env?.EXACT_AUTH_FIXTURE) set.push(['authFixture', env.EXACT_AUTH_FIXTURE]);
   if (storage !== undefined) set.push(['storage', storage]);
   if ((env?.EXACT_HATCHES ?? process.env.EXACT_HATCHES) === 'off') set.push(['hatches', 'off']);
+  if (env?.EXACT_AGENT_COLD_CALL === '1') set.push(['coldCall', '1']);
   address.search = editQuery(address.search, set.map(([key]) => key), set);
   address.href = withFaults(address.href, facts.failFetch); return address;
 }
@@ -150,7 +152,8 @@ const faultFailureCount = (f) => f.failureHits ?? (
 );
 
 /** What has failed so far, to compare with an earlier mark (`unarranged`): each resource's refusals (`state.failures`,
- * a development build's) and its latest reason, each send's failure, how often each fault fired, and the journal's cursor. */
+ * a development build's, less its `arranged` ones: kept failures a release published whose own ask a fault failed, LLP
+ * 1103 D5a) and its latest reason, each send's failure, how often each fault fired, and the journal's cursor. */
 export async function failureMark(s) {
   const state = await s.state();
   const journal = (await s.op({ op: 'logs', since: Number.MAX_SAFE_INTEGER }).catch(() => null))?.next ?? 0;
@@ -159,7 +162,7 @@ export async function failureMark(s) {
   const faults = new Map();
   for (const f of list) faults.set(faultMarkKey(f), (faults.get(faultMarkKey(f)) ?? 0) + faultFailureCount(f));
   return {
-    failures: Object.fromEntries(Object.entries(state.failures ?? {}).map(([name, f]) => [name, f.count])),
+    failures: Object.fromEntries(Object.entries(state.failures ?? {}).map(([name, f]) => [name, f.count - (f.arranged ?? 0)])),
     failed: state.failed ?? {},
     mutations: state.mutationFailures ?? {},
     faults: Object.fromEntries(faults),
@@ -202,6 +205,74 @@ export function churnLines(lines) {
   return (Array.isArray(lines) ? lines : []).map(String).filter((l) => / was asked \d+ times in a second/.test(l)).map((l) => l.replace(/^t=\S+\s+/, ''));
 }
 
+const SCHEME_PREFIX = /^[a-z][a-z0-9+.-]*:\/?\/?$/i;
+
+/** Whether an `answer fetch` / `answer stream` rule overrides a leading `fail fetch` prefix
+ * (`longest` in host/web/faults.js): same canonical origin with a longer path (or same path
+ * with a method), a full URL under a scheme-only prefix, or a longer relative path. Never
+ * matches across distinct hosts or ports (such as `:431` vs `:4311`). */
+export function answerCoversFailPrefix(answerPrefix, failPrefix, answerMethod = undefined, pageOrigin = null) {
+  if (typeof answerPrefix !== 'string' || typeof failPrefix !== 'string' || !answerPrefix || !failPrefix) return false;
+  const parsedFail = splitCanonicalNetUrl(failPrefix);
+  const parsedAns = splitCanonicalNetUrl(answerPrefix);
+  if (parsedFail && parsedAns) {
+    const [failOrigin, failRest] = parsedFail;
+    const [ansOrigin, ansRest] = parsedAns;
+    if (ansOrigin !== failOrigin) return false;
+    return ansRest.startsWith(failRest) && (ansRest.length > failRest.length || (ansRest.length === failRest.length && answerMethod != null));
+  }
+  if (!parsedFail && parsedAns && SCHEME_PREFIX.test(failPrefix)) {
+    return parsedAns[0].startsWith(failPrefix.toLowerCase());
+  }
+  if (!parsedFail && !parsedAns && failPrefix.startsWith('/') && answerPrefix.startsWith('/')) {
+    return answerPrefix.startsWith(failPrefix) && (answerPrefix.length > failPrefix.length || (answerPrefix.length === failPrefix.length && answerMethod != null));
+  }
+  if (pageOrigin && !parsedAns && answerPrefix.startsWith('/') && (parsedFail || SCHEME_PREFIX.test(failPrefix))) {
+    const resolvedOrigin = splitCanonicalNetUrl(pageOrigin)?.[0];
+    if (resolvedOrigin) return answerCoversFailPrefix(resolvedOrigin + answerPrefix, failPrefix, answerMethod);
+  }
+  return false;
+}
+
+const flatSteps = (steps) => (steps ?? []).flatMap((st) => (st.op === 'perf' && Array.isArray(st.steps) ? flatSteps(st.steps) : [st]));
+
+/** Per-file tracker for the early `fail fetch` advisory note (#3869):
+ *  - Skips the note when a more specific `answer fetch` / `answer stream` rule covers that
+ *    prefix in the same test (or anywhere in the file, for a file-level `fail fetch` line).
+ *  - Emits any remaining file-level `fail fetch` note at most once per run, while keeping
+ *    per-test leading `fail fetch` notes intact on their own tests. */
+export function createEarlyFetchNote(allTests, { activeIndices = null, resolvePrefix = (p) => p, pageOrigin = null } = {}) {
+  const safeResolve = (prefix) => { try { return resolvePrefix(prefix); } catch { return prefix; } };
+  const answersOf = (steps, resolved) => flatSteps(steps)
+    .filter((st) => st.op === 'answer-fetch' || st.op === 'answer-stream')
+    .map((st) => ({ prefix: resolved ? st.prefix : safeResolve(st.prefix), method: st.method }));
+  const lineCounts = new Map();
+  const fileAnswers = [];
+  for (const [index, t] of (allTests ?? []).entries()) {
+    const seenInTest = new Set();
+    for (const st of flatSteps(t.steps)) {
+      if (st.op === 'fail-fetch' && st.line != null && !seenInTest.has(st.line)) {
+        seenInTest.add(st.line);
+        lineCounts.set(st.line, (lineCounts.get(st.line) ?? 0) + 1);
+      }
+    }
+    fileAnswers.push(...answersOf(t.steps, activeIndices ? activeIndices.has(index) : false));
+  }
+  const notedLines = new Set();
+  return (testSteps, notes) => {
+    const testAnswers = answersOf(testSteps, true);
+    return (st) => {
+      const isFileLevel = st.line != null && (lineCounts.get(st.line) ?? 0) > 1;
+      const answers = isFileLevel ? fileAnswers : testAnswers;
+      if (answers.some((a) => answerCoversFailPrefix(a.prefix, st.prefix, a.method, pageOrigin))) return;
+      const dedupeKey = st.line != null ? `${st.line}\0${faultPrefixKey(st.prefix)}` : null;
+      if (dedupeKey && notedLines.has(dedupeKey)) return;
+      if (dedupeKey) notedLines.add(dedupeKey);
+      notes.push(`line ${st.line}: \`fail fetch ${JSON.stringify(st.prefix)}\` is armed before the app has loaded its data, so every first load to it fails; a client that must sync once before it works offline (Snapback4's) cannot open its data at all. To test going offline after a load, put \`clock data\` before it; a launch with no network is what it tests as written`);
+    };
+  };
+}
+
 /** Leading fault/fixture/hold launch step into `facts.failFetch`. Returns true if handled. */
 export function leadingFaultStep(st, facts, armed, armedSources, early) {
   const add = (line) => { facts.failFetch = [facts.failFetch, line].filter(Boolean).join('\n'); };
@@ -229,6 +300,11 @@ export function leadingFaultStep(st, facts, armed, armedSources, early) {
   }
   if (st.op === 'hold-fetch') {
     add(faultSpecOf([{ family: 'hold', prefix: st.prefix, ...(st.method != null ? { method: st.method } : {}), hits: 0, failureHits: 0, armed: true }]));
+    return true;
+  }
+  // Only the native runner holds a source (LLP 1103 D5a); `sourceHoldRefusal` fails such a test on the web before it launches.
+  if (st.op === 'hold-source') {
+    add(faultSpecOf([{ family: 'holdSource', prefix: st.source, times: null, left: null, hits: 0, failureHits: 0, armed: true }], { allowHoldSource: true }));
     return true;
   }
   return false;
@@ -272,6 +348,13 @@ export async function runFaultStep(st, { s, n, leading, beforeData, loaded, host
       return;
     case 'pass-source':
       await send({ passSource: st.source });
+      return;
+    case 'hold-source':
+      if (n < leading) return;
+      await send({ holdSource: st.source });
+      return;
+    case 'release-source':
+      await send({ releaseSource: st.source });
       return;
     case 'answer-source':
       if (n < leading) return;
@@ -405,4 +488,33 @@ export function listedEntry(state, st) {
   }
   const ref = matched[0]?.ref;
   return Number.isInteger(ref) && ref > 0 ? { ref } : { message: `tap listed ${st.state} ${JSON.stringify(st.key)}: matched entry carries no numeric ref` };
+}
+
+const WEB_ACTION_REFUSAL = /^(?:refused (?:action|commit|host (?:go|back|forward|root)|[^\n]+?\bthen)(?:\s*\([^)]*\))?:|poisoned(?:\s*\([^)]*\))?:)\s*\S/;
+const RUNNER_ACTION_REFUSAL = /^(?:.+ poisoned the runner:|(?:act \S+|[\w-]+ view \d+(?: \([^)]*\))?|(?:native )?timer \d+ \([^)]*\)|frame \d+ \([^)]*\)|ended \([^)]*\)|host \S+|[^\n]+?\bthen \S+) refused: (?!NoHandler\b|UnknownView\b))\s*\S/;
+
+/** Commit refusals and runner poisonings from journal lines (Web JS and Rust runner), stripped of their clock stamps. */
+export function actionRefusals(lines) {
+  const out = [];
+  for (const raw of lines ?? []) {
+    const line = String(raw).replace(/^t=\S+\s+/, '');
+    if (WEB_ACTION_REFUSAL.test(line) || RUNNER_ACTION_REFUSAL.test(line)) out.push(line);
+  }
+  return out;
+}
+
+/** Step operations that can run an action, timer, `then`, or route navigation. */
+export const ACTION_REFUSAL_STEPS = new Set([
+  'tap', 'tap-listed', 'tap-midi', 'drag', 'type', 'key', 'pick', 'authorize', 'presence',
+  'ticket', 'clipboard', 'resize', 'fold', 'rotate', 'keyboard-height', 'await-keyboard',
+  'back', 'clock', 'background', 'scroll', 'reload', 'prefer', 'prefer-extension',
+  'prefer-midi', 'release-fetch', 'release-source', 'session',
+]);
+
+/** Read new journal lines since `cursors`'s position for `s.session`, advance the cursor, and return any action refusals or poisonings. */
+export async function checkStepRefusals(s, cursors, peek) {
+  const since = cursors.get(s.session) ?? 0;
+  const reply = await peek(s, since).catch(() => null);
+  if (reply?.next != null) cursors.set(s.session, reply.next);
+  return actionRefusals(reply?.lines);
 }

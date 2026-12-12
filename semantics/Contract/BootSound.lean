@@ -353,8 +353,8 @@ theorem boot_sound {p : Program} (hp : WellTyped p) (o : Oracle) : OutcomeOK (bo
   next timers ht =>
   split
   · next e he =>
-    exact ofW (settle_strict (o := o) (now := 0) (prev := {}) (force := []) N.resources
-      (settleEnvOK hp (hpres.of _) fun x v hv hx =>
+    exact ofW (settle_strict (o := o) (now := 0) (prev := {}) (force := []) (lateReady := false) N.resources
+      (settleEnvOK_early hp (hpres.of _) fun x v hv hx =>
         (hb x v hv).valTy hp fun hm => by simp [lateNames_lifted hm] at hx) SettledOK.empty) he
   next st hst =>
   have hok := settle_settledOK N.resources SettledOK.empty hst
@@ -377,7 +377,7 @@ theorem boot_sound {p : Program} (hp : WellTyped p) (o : Oracle) : OutcomeOK (bo
   · next e he =>
     split at he
     · exact ofW (settle_strict (o := o) (now := 0) (prev := st) (force := []) (lateReady := true) N.resources
-        (settleEnvOK hp ((hpres.of_keys hkeys).of _) fun _ _ hx _ => hs.valTy hp hx) hok) he
+        (settleEnvOK hp (hpres.of_keys hkeys) hs) hok) he
     · cases he
   next st₂ hst₂ =>
   have hst₂' : SettledOK p st₂ ∧ Complete p st₂ := by

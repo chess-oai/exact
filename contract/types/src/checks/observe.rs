@@ -1,4 +1,4 @@
-use super::{err, infer, Expr, Scope, Shapes, Span, Ty, TypeError};
+use super::{err, err_if_unknown, infer, Expr, Scope, Shapes, Span, Ty, TypeError};
 
 /// Checks `observe(name[, Shape(key=value)[, severity]])`,
 /// `observeAttributes(Shape(key=value))`, `observeError(message[, "TypeName"])` and
@@ -39,7 +39,8 @@ pub(super) fn args(
             ty.is_string()
         };
         if !ok {
-            return err(
+            return err_if_unknown(
+                &ty,
                 "type-observe",
                 format!("{usage}: argument {} is `{ty}`", i + 1),
                 arg.span(),
@@ -78,7 +79,8 @@ fn feedback(args: &[Expr], scope: &Scope, shapes: &Shapes, span: Span) -> Result
             );
         }
         if !ok {
-            return err(
+            return err_if_unknown(
+                &ty,
                 "type-observe",
                 format!("{FEEDBACK}: argument {} is `{ty}`", i + 1),
                 arg.span(),

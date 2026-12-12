@@ -6,6 +6,7 @@
 // offers that scroller here; the runtime's marker makes it the page's unless the app writes or follows its own offsets
 // (host/web-js/document-scroll.js `markDocument`).
 import { barUnderKeys } from "./tab-bar.js";
+import { descendantsWithId, treeWatch } from "./watch.js";
 
 /** Marks the scroller that is the page's in place of an authored `scroll document`. */
 export const PAGE = "data-exact-page-scroller";
@@ -25,19 +26,19 @@ const offers = new Map();
 /** The runtime's marker, which a projection that changed an offer runs again (`projected`), since a projection follows
  * a resize, a fold or a transition's end as well as a commit; and whether one changed since. */
 let marker = null, changed = false;
-/** The offer whose boxes are held, what places them and keeps their room, the room it keeps, and the observer that
- * places them again as they resize. */
-let holding = null, place = null, room = 0, resized = null;
+/** The offer whose boxes are held, what places them and keeps their room, the room it keeps, the observer that
+ * places them again as they resize, and the queued frame that writes the mark and room outside its delivery. */
+let holding = null, place = null, room = 0, resized = null, resizeFrame = 0;
 /** Marks the route held as its scroller's content now ends: within the height the shell gives a route so marked, or
  * past it. That height is the route's `min-height` there, the small viewport's (CSS Values 4), which is less than the
  * window's while a browser's toolbars are retracted, as iPhone Safari's are once the reader scrolls: compared with the
  * window's, content between the two would keep the mark and overflow the route. */
-const fit = () => holding?.route.toggleAttribute(FITS, holding.scroller.getBoundingClientRect().bottom - holding.route.getBoundingClientRect().top < parseFloat(getComputedStyle(holding.route).minHeight) + 1);
+const fit = () => holding && holding.scroller !== holding.route && holding.route.toggleAttribute(FITS, holding.scroller.getBoundingClientRect().bottom - holding.route.getBoundingClientRect().top < parseFloat(getComputedStyle(holding.route).minHeight) + 1);
 /** Each inner scroller's place as it last scrolled, kept once a navigation root is offered for. A resize that ends a
  * split lays the detail column out at the new width before the projection makes its scroller the page's, and the
  * browser moves the column's offset there (WebKit to its end), so the page takes the place the reader left instead. */
 const places = new WeakMap();
-let watching = false;
+let watching = false, noScroller = new WeakMap();
 
 /** The place `el` last scrolled to, or where it is. */
 export const placeOf = (el) => places.get(el) ?? [el.scrollLeft, el.scrollTop];
@@ -57,17 +58,20 @@ export function projected() {
   }
 }
 
-/** Whether `el` is an authored `scroll document`. */
-const authored = (el) => el.getAttribute("data-scrolldocument") === "true";
+/** Whether `el` is an authored `scroll document`, and whether it is off the page. */
+const authored = (el) => el.getAttribute("data-scrolldocument") === "true", offpage = (el) => el.hasAttribute("data-exact-offpage");
 
 /** The scroller a route's bar follows: the one `navigationScroll` names, else the shallowest under the route that
  * scrolls up and down, eight levels at most, outside its popovers and dialogs, which show in the top layer. The page's
  * scroller and an authored `scroll document` are still the route's, though the document scrolls them and the shell
  * lays them out `overflow: visible`; the walk ends at one, so no box inside it is read. */
 export function routeScroller(route) {
-  const scrolls = (el) => el.hasAttribute(PAGE) || authored(el) || /^(auto|scroll)$/.test(getComputedStyle(el).overflowY), named = route.getAttribute("data-navigationscroll");
+  const scrolls = (el) => !offpage(el) && (el.hasAttribute(PAGE) || authored(el) || /^(auto|scroll)$/.test(getComputedStyle(el).overflowY)), named = route.getAttribute("data-navigationscroll");
   if (named) {
-    return [...route.querySelectorAll(`[id="${CSS.escape(named)}"]`)].find(scrolls) ?? null;
+    // Among the document's elements with the id (watch.js), not by a query over the route, which reads every row it
+    // holds. A route out of the document is queried.
+    const own = descendantsWithId(route, named);
+    return own.find(scrolls) ?? null;
   }
   let level = [route];
   for (let depth = 0; depth < 8 && level.length && level.length <= 256; depth++) {
@@ -75,7 +79,7 @@ export function routeScroller(route) {
     if (hit) {
       return hit;
     }
-    level = level.flatMap((el) => getComputedStyle(el).display === "none" ? [] : [...el.children].filter((child) => !child.hasAttribute("popover") && child.localName !== "dialog"));
+    level = level.flatMap((el) => offpage(el) || getComputedStyle(el).display === "none" ? [] : [...el.children].filter((child) => !child.hasAttribute("popover") && child.localName !== "dialog"));
   }
   return null;
 }
@@ -84,7 +88,7 @@ export function routeScroller(route) {
  * route's own is the page's, or an authored `scroll document` on the page. */
 export function contentScroller(route) {
   const scroller = routeScroller(route);
-  return scroller && (scroller.hasAttribute(PAGE) || authored(scroller) && !scroller.hasAttribute("data-exact-offpage")) ? document.scrollingElement : scroller;
+  return scroller && (scroller.hasAttribute(PAGE) || authored(scroller)) ? document.scrollingElement : scroller;
 }
 
 /** `nav`'s selected stack shows `route` alone in the window from `start` pixels in from the window's inline start (a
@@ -100,11 +104,20 @@ export function offerPage(nav, route, start = 0, clear = false, written = NaN) {
   if (!watching) {
     watching = true;
     addEventListener("scroll", (event) => event.target.nodeType === 1 && !event.target.hasAttribute(PAGE) && places.set(event.target, [event.target.scrollLeft, event.target.scrollTop]), { capture: true, passive: true });
-    addEventListener("resize", fit, { passive: true });
+    addEventListener("resize", () => { noScroller = new WeakMap(); fit(); }, { passive: true });
   }
+  marker(1);
+  const was = offers.get(nav);
   // The keys cover the root's bar where it stands in the window, under the route (tab-bar.js), so no route shows alone;
   // one that does fill the window is offered by the first projection after the keys go
-  const scroller = route && !barUnderKeys(nav) && routeScroller(route), was = offers.get(nav);
+  let scroller = null;
+  if (route && !barUnderKeys(nav)) {
+    const root = document.getElementById("exact-root"), gen = root ? treeWatch(root).generation() : null;
+    if (gen === null || noScroller.get(route) !== gen) {
+      scroller = routeScroller(route);
+      if (!scroller && gen !== null) noScroller.set(route, gen);
+    }
+  }
   // A scroller the author marked, `scroll document` or not, is the author's
   if (!scroller || scroller.hasAttribute("data-scrolldocument")) {
     changed ||= !!was;
@@ -183,14 +196,22 @@ function measure(route, scroller, start, clear, written) {
   const w = html.hasAttribute("data-scrolldocument") ? { left: 0, top: 0, right: html.clientWidth, bottom: html.clientHeight } : root.getBoundingClientRect();
   const r = route.getBoundingClientRect(), s = scroller.getBoundingClientRect(), style = getComputedStyle(scroller);
   const header = [...route.children].find((child) => child.localName === "header");
-  const near = (a, b) => Math.abs(a - b) < 1, rtl = getComputedStyle(route).direction === "rtl";
+  const near = (a, b) => Math.abs(a - b) < 1, routeStyle = getComputedStyle(route), rtl = routeStyle.direction === "rtl";
   if (!(near(r.left, w.left + (rtl ? 0 : start)) && near(r.top, w.top) && near(r.right, w.right - (rtl ? start : 0)) && near(r.bottom, w.bottom)
     && near(s.left, r.left) && near(s.right, r.right) && near(s.bottom, r.bottom)
     && style.overflowX !== "scroll" && scroller.scrollWidth <= scroller.clientWidth + 1 && style.scrollSnapType === "none")) {
     return null;
   }
-  const barStyle = header && getComputedStyle(header);
-  let bar = !!header && (barStyle.position === "sticky" || clear && /^(static|relative)$/.test(barStyle.position));
+  const barStyle = header && getComputedStyle(header), self = scroller === route;
+  const ssr = clear === 2 && barStyle?.position === "absolute";
+  let bar = !!header && (barStyle.position === "sticky" || ssr || !!clear && /^(static|relative)$/.test(barStyle.position));
+  if (self && bar) {
+    for (const beside of route.children) {
+      if (beside === header) break;
+      const box = beside.getBoundingClientRect(), position = getComputedStyle(beside).position;
+      if (box.width && box.height && position !== "fixed" && position !== "absolute") return null;
+    }
+  }
   const besides = [];
   for (let a = scroller; a !== route; a = a.parentElement) {
     for (const beside of a.parentElement.children) {
@@ -208,8 +229,8 @@ function measure(route, scroller, start, clear, written) {
     return null;
   }
   // A bar that is not shown has no part in the layout, whatever margin its styles compute
-  const boxed = bar && header.getClientRects().length > 0, margin = boxed ? parseFloat(barStyle.marginBottom) : 0;
-  const flow = boxed ? header.getBoundingClientRect().height + margin : 0, shell = clear && (Number.isNaN(written) ? !margin : margin === -written);
+  const boxed = bar && header.getClientRects().length > 0, margin = boxed ? parseFloat(barStyle.marginBottom) : 0, ssrOver = ssr && !margin;
+  const flow = boxed && !ssrOver ? header.getBoundingClientRect().height + margin : 0, shell = !!clear && (ssrOver || (Number.isNaN(written) ? !margin : margin === -written));
   const under = (el) => bar && el !== header && !!(header.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
   const spot = (el) => ({ top: el.getBoundingClientRect().top - r.top - (under(el) ? flow : 0), under: under(el) });
   const boxes = (bar ? [header, ...besides] : besides).map((el) => {
@@ -225,7 +246,14 @@ function measure(route, scroller, start, clear, written) {
   for (const box of boxes) {
     box.above = sizes(box.top);
   }
-  return { boxes, ...spot(scroller), above: sizes(Infinity), rtl, fits: scroller.scrollHeight <= scroller.clientHeight + 1, bar: bar ? { el: header, margin: shell ? 0 : margin, over: clear ? shell : !margin } : null };
+  const simpleFlow = scroller.parentElement === route
+    && boxes.every((b) => b.el.parentElement === route)
+    && (routeStyle.display === "block" || (routeStyle.display === "flex" && routeStyle.flexDirection === "column" && /^(normal|flex-start|start)$/.test(routeStyle.justifyContent)))
+    && (routeStyle.rowGap === "normal" || (parseFloat(routeStyle.rowGap) || 0) === 0)
+    && (parseFloat(style.marginTop) || 0) === 0;
+  const exactTop = simpleFlow ? (parseFloat(routeStyle.borderTopWidth) || 0) + (parseFloat(routeStyle.paddingTop) || 0) : null;
+  const scrollPadding = ["scroll-padding-top", "scroll-padding-right", "scroll-padding-bottom", "scroll-padding-left"].map((n) => style.getPropertyValue(n));
+  return { boxes, ...spot(scroller), above: sizes(Infinity), rtl, fits: !self && scroller.scrollHeight <= scroller.clientHeight + 1, exactTop, scrollPadding, bar: bar ? { el: header, margin: shell ? 0 : margin, over: clear ? shell : !margin, flow } : null };
 }
 
 /** Holds the boxes of `offer` (null for none) fixed to the window, each at its place under the bar (`--exact-page-top`),
@@ -248,6 +276,10 @@ function hold(offer) {
   holding?.route.removeAttribute(HOLDS);
   holding?.route.removeAttribute(FITS);
   holding?.route.style.removeProperty("--exact-page-room");
+  if (resizeFrame) {
+    (typeof cancelAnimationFrame === "function" ? cancelAnimationFrame : clearTimeout)(resizeFrame);
+    resizeFrame = 0;
+  }
   resized?.disconnect();
   holding = offer;
   place = null;
@@ -256,11 +288,22 @@ function hold(offer) {
     return;
   }
   const { route, scroller, held } = offer;
-  // As the bounded layout had it, with no layout read here; then as the scroller's content resizes, and the window
-  // (`offerPage`). The route is not observed: the mark resizes it, and an observed box that resizes in a delivery for
-  // a box inside it is reported to the window as an error (Resize Observer 1, "deliver resize loop error").
+  // As the bounded layout had it, with no layout read here; then as the scroller's content or a held box resizes, and
+  // the window (`offerPage`). Writing `FITS` or `--exact-page-room` inside a ResizeObserver delivery can resize an
+  // observed `flex: 1` scroller at the same depth (on shrink or when a sibling held bar grows), which the browser
+  // reports to the window as a resize loop error (Resize Observer 1, "deliver resize loop error"), so the observer
+  // applies the update on the next animation frame instead.
   route.toggleAttribute(FITS, held.fits);
-  resized ??= typeof ResizeObserver === "function" ? new ResizeObserver(() => { place ? place(true) : fit(); }) : null;
+  resized ??= typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+    place?.(false, true);
+    if (resizeFrame) return;
+    const schedule = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (f) => setTimeout(f, 0);
+    resizeFrame = schedule(() => {
+      resizeFrame = 0;
+      if (!holding) return;
+      place ? place(true) : fit();
+    });
+  }) : null;
   resized?.observe(scroller);
   if (!held.boxes.length) {
     return;
@@ -272,17 +315,21 @@ function hold(offer) {
     el.style.setProperty("--exact-page-right", held.rtl ? `calc(${start} + ${right}px)` : `${right}px`);
   }
   route.setAttribute(HOLDS, "");
-  route.style.setProperty("--exact-page-room", "0px");
-  place = (checkFit = false) => {
+  place = (checkFit = false, inObserver = false) => {
     // Batch all layout reads before mutating CSS custom properties or `FITS` so one pass avoids write-then-read thrash
     const grown = (above) => above.reduce((by, [el, height]) => by + el.offsetHeight - height, 0);
     const { bar } = held, lift = !bar || offer.clear && bar.over ? 0 : bar.el.getBoundingClientRect().height + bar.margin;
     const at = ({ top, under, above }) => top + (under ? lift : 0) + grown(above);
     const tops = held.boxes.map(at);
     const scrollerRect = scroller.getBoundingClientRect(), routeRect = route.getBoundingClientRect();
-    const minHeight = checkFit ? parseFloat(getComputedStyle(route).minHeight) : NaN;
-    const nextRoom = Math.max(0, room + at(held) - (scrollerRect.top - routeRect.top));
+    const minHeight = checkFit || inObserver ? parseFloat(getComputedStyle(route).minHeight) : NaN;
+    const self = scroller === route, nextRoom = self ? lift : Math.max(0, room + at(held) - (scrollerRect.top - routeRect.top));
     const delta = nextRoom - room;
+    const fits = !self && scrollerRect.bottom + delta - routeRect.top < minHeight + 1;
+    // Inside a ResizeObserver delivery, mutating `--exact-page-room` when the route fits its min-height (before or
+    // after) can resize an observed `flex: 1` scroller at the same depth; defer it to `resizeFrame`, while keeping
+    // tall-page room adjustments synchronous so scroll anchoring settles in the same frame.
+    if (inObserver && (route.hasAttribute(FITS) || fits)) return;
     room = nextRoom;
     held.boxes.forEach(({ el }, i) => {
       const val = `${tops[i]}px`;
@@ -290,9 +337,19 @@ function hold(offer) {
     });
     const roomVal = `${room}px`;
     if (route.style.getPropertyValue("--exact-page-room") !== roomVal) route.style.setProperty("--exact-page-room", roomVal);
-    if (checkFit) route.toggleAttribute(FITS, scrollerRect.bottom + delta - routeRect.top < minHeight + 1);
+    if (checkFit) route.toggleAttribute(FITS, fits);
   };
-  place(false);
+  if (held.exactTop !== null) {
+    // Initial positions follow directly from `measure()`, avoiding a second synchronous layout inside the commit (#3648).
+    const { bar } = held, lift = !bar || offer.clear && bar.over ? 0 : bar.flow;
+    const at0 = ({ top, under }) => top + (under ? lift : 0);
+    room = Math.max(0, at0(held) - held.exactTop);
+    for (const box of held.boxes) box.el.style.setProperty("--exact-page-top", `${at0(box)}px`);
+    route.style.setProperty("--exact-page-room", `${room}px`);
+  } else {
+    route.style.setProperty("--exact-page-room", "0px");
+    place(false);
+  }
   for (const { el } of held.boxes) {
     resized?.observe(el);
   }

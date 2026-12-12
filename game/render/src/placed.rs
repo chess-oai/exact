@@ -92,7 +92,15 @@ impl Placements {
             w.model_revision(),
         );
         let initial = self.stamp.is_none_or(|old| old.0 != next.0);
+        let parent_changed = self.stamp.is_some_and(|old| old.2 != next.2);
+        if initial {
+            self.parents.reset();
+        }
         if w.query::<&Placed>().iter().next().is_none() {
+            if initial || parent_changed {
+                self.parents.begin(w);
+                self.parents.commit();
+            }
             self.items.clear();
             self.claims.clear();
             self.cameras.clear();
@@ -101,34 +109,26 @@ impl Placements {
             self.stamp = Some(next);
             return Ok(());
         }
-        quads::feed(
-            w,
-            &mut self.items,
-            initial,
-            self.stamp.is_none_or(|old| old.1 != next.1),
-            self.stamp.is_some_and(|old| old.2 != next.2),
-        );
+        if initial || parent_changed {
+            self.parents.begin(w);
+        }
+        let chains = parent_changed.then_some(&self.parents);
+        let next_tick = self.stamp.is_none_or(|old| old.1 != next.1);
+        quads::feed(w, &mut self.items, initial, next_tick, chains);
         quads::feed_poses(
             w,
             &mut self.cameras,
             initial,
-            self.stamp.is_none_or(|old| old.1 != next.1),
-            self.stamp.is_some_and(|old| old.2 != next.2),
+            next_tick,
+            chains,
             false, // Visibility filters presentation, never camera selection.
         );
-        let parent_changed = self.stamp.is_some_and(|old| old.2 != next.2);
-        if initial {
-            self.parents.reset();
-        }
-        if initial || parent_changed {
-            self.parents.begin(w);
-        }
         attachments(
             &mut self.attachments,
             w,
             initial,
-            self.stamp.is_none_or(|old| old.1 != next.1),
-            parent_changed.then_some(&self.parents),
+            next_tick,
+            chains,
             initial || self.stamp.is_none_or(|old| old.3 != next.3),
         );
         if initial || parent_changed {

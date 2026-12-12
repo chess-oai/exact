@@ -259,4 +259,103 @@ test('router.js enforces route external=none and fallback= on cold launch and na
   expect(urls(rt.launch('/about?_exact_share=forged', ['/?a=1&_exact_share=forged']))).toEqual(['/?a=1', '/about']);
   expect(urls(rt.launch('/missing?_exact_share=forged', []))).toEqual(['/']);
   expect(rt.journal.at(-1)).toEndWith('router launch refused: no route matches /missing');
+
+  // Stripping a trailing `_exact_share` must not leave a preceding `_exact_share ` for `canonical` to trim back into `_exact_share`.
+  const base = rt.launch('/', []);
+  for (const [input, want] of [
+    ['/about?_exact_share &_exact_share=x', '/about'],
+    ['/about?_exact_share &_exact_share &_exact_share=x', '/about'],
+    ['/about?a=1&_exact_share &_exact_share=x', '/about?a=1'],
+    ['/about?%5Fexact%5Fshare &_exact_share=x', '/about'],
+    ['/about?_exact_share\x01&_exact_share=x', '/about'],
+    ['/about?_exact_share &&_exact_share=x', '/about'],
+    ['/about?_exact_share &_exact_share=x#top', '/about?_exact_share%20'],
+  ]) {
+    expect(topUrl(rt.x_push(base, input)), input).toBe(want);
+  }
+});
+
+test('a link carrying _exact_share to the shown visit scrolls without refusal, on root and mounted builds', async () => {
+  const { applySiteBase } = await import('../../web-js/glue.mjs');
+  for (const siteBase of ['/', '/app/']) {
+    const runDir = mkdtempSync(resolve(tmpdir(), 'exact-js-link-share-'));
+    const saved = ['document', 'location'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+    try {
+      const staged = [...REAL, 'document.js', 'document-scroll.js'];
+      stageRuntime(runDir, staged, { 'navigation.js': { pageSaid: '() => []' } });
+      writeFileSync(resolve(runDir, 'fragment.js'), `const asked = globalThis.fragmentAsked;
+export const arm = (root, op) => asked.push(['arm', op.fragment, op.activation]);
+export const scroll = (root, visit, fragment, log, activation) => asked.push(['scroll', fragment, activation]);
+export const cancel = () => asked.push(['cancel']);`);
+      if (siteBase !== '/') applySiteBase(runDir, resolve(import.meta.dir, '../../web-js'), siteBase, [...staged]);
+      const prefix = siteBase === '/' ? '' : siteBase.slice(0, -1);
+      const clickListeners = [];
+      const rootEl = { contains: () => true };
+      globalThis.location = new URL(`https://app.example${prefix}/item/7`);
+      globalThis.document = {
+        addEventListener(type, fn) { if (type === 'click') clickListeners.push(fn); },
+        getElementById: id => id === 'exact-root' ? rootEl : null,
+        querySelector: () => null,
+      };
+      const asked = globalThis.fragmentAsked = [];
+      const rt = await import(resolve(runDir, 'rt.js'));
+      const { installDocumentScroll } = await import(resolve(runDir, 'document-scroll.js'));
+      installDocumentScroll();
+      await import(resolve(runDir, 'fragment.js'));
+      rt.routes([['home', '/', null, true, false], ['item', '/item/:id', 0, false, false]]);
+      const nav = rt.sig(rt.launch('/item/7#moves'), null, 'nav');
+      rt.router(nav, { apply() {}, connect() {}, activate() {}, project() {}, holdLink() { return null; }, personScrolls: 0 });
+      await until(() => asked.length >= 2);
+      const click = href => {
+        const a = {
+          href: `https://app.example${href}`,
+          dataset: {},
+          target: '',
+          getAttribute: k => k === 'href' ? href : null,
+          hasAttribute: () => false,
+          closest: () => a,
+        };
+        const ev = { target: a, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} };
+        for (const fn of clickListeners) fn(ev);
+        return ev;
+      };
+      const refusals = () => rt.journal.filter(line => line.includes('history: link '));
+
+      // Without a navigate handler, a link carrying `_exact_share` to the shown fragment scrolls again with no refusal.
+      asked.length = 0;
+      click(`${prefix}/item/7?_exact_share=forged#moves`);
+      await until(() => asked.length >= 2);
+      expect(asked, siteBase).toEqual([['arm', 'moves', 2], ['scroll', 'moves', 2]]);
+      expect(refusals(), siteBase).toEqual([]);
+
+      // With a navigate handler that follows the link, it still scrolls without logging a refusal.
+      rt.navigateTo(url => rt.commit(() => rt.W(nav, rt.x_go(nav(), url)), 'navigate'));
+      asked.length = 0;
+      click(`${prefix}/item/7?_exact_share=forged#moves`);
+      await until(() => asked.length >= 2);
+      expect(asked, siteBase).toEqual([['arm', 'moves', 3], ['scroll', 'moves', 3]]);
+      expect(refusals(), siteBase).toEqual([]);
+
+      // When the navigate handler genuinely refuses the same-fragment link, the refusal is journaled.
+      rt.navigateTo(() => {});
+      asked.length = 0;
+      click(`${prefix}/item/7?_exact_share=forged#moves`);
+      await turn();
+      expect(asked, siteBase).toEqual([]);
+      expect(refusals().at(-1), siteBase).toEndWith('history: link "/item/7?_exact_share=forged#moves" refused');
+
+      // On a visit with no fragment, a link carrying `_exact_share` to that same visit is a no-op with no refusal.
+      const beforeRefusals = refusals().length;
+      rt.commit(() => rt.W(nav, rt.x_go(nav(), '/item/7')), 'clear fragment');
+      click(`${prefix}/item/7?_exact_share=forged`);
+      await turn();
+      expect(refusals().length, siteBase).toBe(beforeRefusals);
+    } finally {
+      for (const [name, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+        else delete globalThis[name];
+      }
+      rmSync(runDir, { recursive: true, force: true });
+    }
+  }
 });

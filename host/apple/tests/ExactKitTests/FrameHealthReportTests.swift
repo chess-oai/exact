@@ -2,6 +2,7 @@ import Foundation
 import QuartzCore
 import XCTest
 import CExact
+import CExact.FrameHealth
 #if os(macOS)
 import AppKit
 #else
@@ -9,6 +10,7 @@ import UIKit
 #endif
 @testable import ExactCore
 @testable import ExactKit
+@testable import ExactFrameHealth
 
 final class FrameHealthReportTests: XCTestCase {
     override class func setUp() {
@@ -225,10 +227,10 @@ final class FrameHealthReportTests: XCTestCase {
         defer { session.destroy() }
         session.clock = nil
         XCTAssertNil(session.boot(size: CGSize(width: 390, height: 844)).error)
-        _ = session.frameHealth.setAgentCapture("start")
+        _ = session.health.setAgentCapture("start")
         let done = expectation(description: "owner tick returns and applies on main")
         let frame = (CACurrentMediaTime() - 0.002 - ExactEnv.t0) * 1000
-        session.runtime.tickAsync(now: session.now(), frame: frame, capture: session.frameHealth.captureID) { completion in
+        session.runtime.tickAsync(now: session.now(), frame: frame, capture: session.health.captureID) { completion in
             let batch = completion.batch
             DispatchQueue.main.async {
                 var landed = batch
@@ -238,7 +240,7 @@ final class FrameHealthReportTests: XCTestCase {
             }
         }
         wait(for: [done], timeout: 10)
-        let health = session.frameHealth
+        let health = session.health
         XCTAssertGreaterThan(health.historyStatus().apply_deadlines, 0)
         let events = (0..<UInt32(health.historyStatus().retained)).map { health.hitch($0) }
         let event = try XCTUnwrap(events.first { $0.flags & 4 != 0 })
@@ -257,7 +259,7 @@ final class FrameHealthReportTests: XCTestCase {
         defer { session.destroy() }
         session.clock = nil
         XCTAssertNil(session.boot(size: CGSize(width: 390, height: 844)).error)
-        let health = session.frameHealth
+        let health = session.health
         _ = health.setAgentCapture("start")
         health.agentCaptureUntil = CACurrentMediaTime() - 1
         var captures: [UInt64] = []
@@ -287,7 +289,7 @@ final class FrameHealthReportTests: XCTestCase {
         defer { session.destroy() }
         session.clock = nil
         XCTAssertNil(session.boot(size: CGSize(width: 390, height: 844)).error)
-        let health = session.frameHealth
+        let health = session.health
         _ = health.setAgentCapture("start")
         let now = CACurrentMediaTime()
         health.agentCaptureUntil = now - 1
@@ -313,7 +315,7 @@ final class FrameHealthReportTests: XCTestCase {
         let reply = try XCTUnwrap(JSONSerialization.jsonObject(with: pipe.fileHandleForReading.availableData) as? [String: Any])
         XCTAssertEqual(reply["capture"] as? Bool, true)
         XCTAssertNil(session.sampler)
-        XCTAssertNotNil(session.frameHealth.setAgentCapture("start", duration: .nan)["error"])
+        XCTAssertNotNil(session.health.setAgentCapture("start", duration: .nan)["error"])
     }
 
     /// Measuring the screen, the card's Share gives Exact's frames' report beside the screen's, and each

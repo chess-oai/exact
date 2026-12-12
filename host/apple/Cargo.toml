@@ -31,6 +31,8 @@ exact-plan = { path = "../../plan" }
 exact-route = { path = "../../route" }
 exact-raster = { path = "../raster" }
 exact-svg-file = { path = "../svg-file" }
+# A declared WOFF2 face, decoded for Core Text (LLP 1019 D5).
+exact-woff2 = { path = "../woff2" }
 exact-runner = { path = "../../runner" }
 # The executor for a request that leaves the process (LLP 1016 D2).
 exact-executor = { path = "../executor" }

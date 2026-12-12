@@ -76,7 +76,12 @@ impl GraphBase {
             &self.params,
             &self.loaded_identities,
         );
-        format!("parses {parses}\ntokens {tokens:?}\nrefused {refused:?}\nmotion {motion:?}\npackages unread {unread:?}\n")
+        let vars = contract_lower::var_tokens::Tokens::of(
+            Some(source.text.as_str()),
+            &package_designs,
+            None,
+        );
+        format!("parses {parses}\ntokens {tokens:?}\nrefused {refused:?}\nmotion {motion:?}\nvars {vars:?}\npackages unread {unread:?}\n")
     }
 
     /// The graph from these sources and the design files as they are on disk now: the app's design, its packages'
@@ -259,5 +264,186 @@ impl SourceGraph {
     /// names: the strings tables, its `.json` files, sorted.
     pub fn tables_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         crate::strings::listed(dir)
+    }
+}
+
+/// Build a [`SourceGraph`] directly from an already-loaded `(file, sources)`
+/// pair so callers such as `exact-web-js --dev-reload` do not load and parse
+/// the source graph a second time.
+pub(crate) fn graph_from_loaded(
+    path: &Path,
+    app_root: &Path,
+    file: &File,
+    sources: &Sources,
+    checked_images: Option<Vec<String>>,
+) -> SourceGraph {
+    let root = path
+        .file_name()
+        .map_or_else(|| path.to_path_buf(), |name| app_root.join(name));
+    let root_key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut design_ids: HashSet<u32> = HashSet::new();
+    if let Some(d) = &file.design {
+        design_ids.insert(d.source_id);
+    }
+    for d in &file.package_designs {
+        design_ids.insert(d.source_id);
+    }
+    let mut graph_sources: Vec<Source> = sources
+        .paths
+        .iter()
+        .zip(&sources.origins)
+        .enumerate()
+        .filter(|(i, _)| !design_ids.contains(&(*i as u32)))
+        .map(|(i, (p, origin))| Source {
+            path: if i == 0 { root_key.clone() } else { p.clone() },
+            origin: origin.clone(),
+        })
+        .collect();
+    let (images, missing_images): (Vec<_>, Vec<_>) = checked_images
+        .unwrap_or_else(|| {
+            #[cfg(test)]
+            super::IMAGE_SCANS.with(|count| count.set(count.get() + 1));
+            contract_lower::image_svg_paths(file)
+        })
+        .into_iter()
+        .map(|p| app_root.join(p))
+        .partition(|p| p.is_file());
+    graph_sources.extend(images.into_iter().map(|path| Source {
+        path,
+        origin: Origin::App,
+    }));
+    let package_designs = &file.package_designs;
+    let design_token_count = file
+        .design
+        .as_ref()
+        .map_or(0, |d| contract_lower::params::design_tokens(d).0.len());
+    let all_tokens = contract_lower::params::tokens(file);
+    let comp_count = all_tokens.len().saturating_sub(
+        design_token_count
+            + package_designs
+                .iter()
+                .map(|d| contract_lower::params::design_tokens(d).0.len())
+                .sum::<usize>(),
+    );
+    let params: Vec<_> = all_tokens
+        .iter()
+        .take(comp_count)
+        .cloned()
+        .chain(
+            package_designs
+                .iter()
+                .flat_map(|d| contract_lower::params::design_tokens(d).0),
+        )
+        .collect();
+    let identities: Vec<String> = contract_lower::params::identities(file);
+    let design_file = design_path(&root);
+    let text = match &file.design {
+        Some(d) => Some(d.text.as_str()),
+        None => (!params.is_empty() || !package_designs.is_empty()).then_some("forma app\n"),
+    };
+    let icons: Vec<(PathBuf, Option<Origin>, Option<Origin>)> = text
+        .and_then(|text| exact_forma::parse(text).ok())
+        .and_then(|d| contract_lower::with_package_designs(Some(d), package_designs))
+        .and_then(|mut d| {
+            contract_lower::params::add_to(&mut d, &params, &identities);
+            exact_forma::check_design(d, &contract_lower::forma_vocab()).ok()
+        })
+        .map(|folding| {
+            let app = Some(app_root);
+            let home = |i| contract_lower::icons::Home::of(i, app, package_designs, &params);
+            let all = packages::packages(sources).0;
+            let origin = |i| {
+                let (name, root) = contract_lower::icons::written_in(i, package_designs, &params)?;
+                let root = root.map(Path::new)?;
+                let found = all.iter().find(|p| p.root == root).map(packages::origin);
+                Some(found.unwrap_or_else(|| packages::named(name, root)))
+            };
+            folding
+                .icons
+                .iter()
+                .filter_map(|i| {
+                    let home = home(i);
+                    let path = home.svg(i.svg.as_ref()?)?;
+                    let owner = origin(i);
+                    let origin =
+                        (!home.leaves(&path)).then(|| owner.clone().unwrap_or(Origin::App));
+                    Some((path, origin, owner))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut owners: Vec<Package> = Vec::new();
+    for (_, _, owner) in &icons {
+        if let Some(Origin::Package {
+            name,
+            version,
+            root,
+            manifest,
+        }) = owner
+        {
+            if !owners.iter().any(|p| p.root == *root) {
+                owners.push(Package {
+                    name: name.clone(),
+                    version: version.clone(),
+                    root: root.clone(),
+                    manifest: manifest.clone(),
+                });
+            }
+        }
+    }
+    let (icons, missing): (Vec<_>, Vec<_>) = icons
+        .into_iter()
+        .partition(|(p, o, _)| o.is_some() && p.is_file());
+    let missing = missing.into_iter().map(|(p, ..)| p);
+    let unmade_design = match design_file {
+        Some(path) => {
+            graph_sources.push(Source {
+                path,
+                origin: Origin::App,
+            });
+            None
+        }
+        None => searches_app_design(&root).then(|| root.with_file_name("app.forma")),
+    };
+    let strings = app_root.join("strings");
+    let tables = SourceGraph::tables_in(&strings).unwrap_or_default();
+    graph_sources.extend(tables.into_iter().map(|path| Source {
+        path: path.canonicalize().unwrap_or(path),
+        origin: Origin::App,
+    }));
+    let (designs, unmade) = packages::sources(sources);
+    graph_sources.extend(designs);
+    let missing: Vec<PathBuf> = missing.into_iter().chain(unmade).collect();
+    graph_sources.extend(icons.into_iter().filter_map(|(path, origin, _)| {
+        Some(Source {
+            path,
+            origin: origin?,
+        })
+    }));
+    let manifests: Vec<PathBuf> = owners.iter().map(|p| p.manifest.clone()).collect();
+    let mut consulted: Vec<PathBuf> = sources
+        .consulted
+        .iter()
+        .cloned()
+        .chain(missing)
+        .chain(missing_images)
+        .collect();
+    for m in manifests {
+        if !consulted.contains(&m) {
+            consulted.push(m);
+        }
+    }
+    SourceGraph {
+        sources: graph_sources,
+        packages: sources.packages.clone(),
+        consulted,
+        looked_for: (unmade_design.into_iter())
+            .chain(crate::Manifest::paths_in(app_root))
+            .chain(code_files(app_root))
+            .chain([crate::surface::declaration(app_root)])
+            .collect(),
+        listed: vec![strings],
+        errors: Vec::new(),
+        owners,
     }
 }

@@ -401,7 +401,7 @@ export function editable(row, origin, params = new Map(), unread = false, state 
 
 // The press rows `:active` lowers to (LLP 1121 D8 as amended; contract/lower/src/states.rs ACTIVE_ROWS), each by
 // the row its author wrote under `:active`.
-const AUTHORED = { press_background_color: 'background-color', press_color: 'color', press_opacity_to: 'opacity', press_scale: '-exact-press-scale', press_transition: 'transition' };
+const AUTHORED = { press_background_color: 'background-color', press_color: 'color', press_opacity_to: 'opacity', press_scale: '-exact-press-scale', press_translate: 'translate', press_transition: 'transition' };
 // A map binding as the rungs read it (theme2's 02:46 and 03:18 rulings): one row's base value, its `origin`, `at`, `attr`
 // and `layout`, absent where no base row writes it; and `states`, each state part writing it. `asPart` gives a part's
 // as `{row, origin, state, at}`, `asBase` the base's: never one for the other.

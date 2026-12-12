@@ -8,24 +8,11 @@
 //! declaring identity.
 #![cfg(unix)]
 
-use crate::scratch::Scratch;
+use crate::scratch::{copy_tree, Scratch};
 use std::path::{Path, PathBuf};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let path = entry.unwrap().path();
-        let dest = to.join(path.file_name().unwrap());
-        if path.is_dir() {
-            copy(&path, &dest);
-        } else {
-            std::fs::copy(&path, &dest).unwrap();
-        }
-    }
 }
 
 const CONSUMER: &str = r#"use EmptyState from "@exact/cards"
@@ -51,7 +38,7 @@ fn a_consumer_uses_empty_state_and_the_menu_from_the_packages_and_its_plan_holds
     );
     let _ = std::fs::remove_dir_all(&dir);
     for pkg in ["cards", "lists"] {
-        copy(
+        copy_tree(
             &repo().join("packages").join(pkg),
             &dir.join("node_modules/@exact").join(pkg),
         );

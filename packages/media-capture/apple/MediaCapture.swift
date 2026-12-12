@@ -51,7 +51,7 @@ public final class MediaCaptureModule: ExactPackage, ExactTrackOwner {
     /// capture as a recorder does, until the app cancels the answer. Nil for
     /// a track no session holds. On the main thread.
     public static func holdsCapture(track id: String) -> ExactSubscription? {
-        for m in ProcessCapture.shared.modules where m.tracks[id] != nil {
+        for m in ProcessCapture.shared.modules where m.tracks[id] != nil && m.context.tracks.lookup(id) != nil {
             return try? m.subscribe(id, HatchTap(), start: true, cause: ExactTrackCause("app"))
         }
         return nil
@@ -86,7 +86,7 @@ public final class MediaCaptureModule: ExactPackage, ExactTrackOwner {
         var enabled = true { didSet { for reader in consumers.values { reader.audio?.enabled = enabled } } }
         var label: String, muted = true, muteReason: String? = "idle", readyState = "live"
         var settings: [String: Any] = [:], options: CaptureOptions
-        var consumers: [ObjectIdentifier: (consumer: ExactTrackConsumer, cause: ExactTrackCause, audio: TrackAudioSource?)] = [:]
+        var consumers: [ObjectIdentifier: (consumer: ExactTrackConsumer, cause: ExactTrackCause, start: Bool, audio: TrackAudioSource?)] = [:]
         var active = false, used = false, leased = false, pausedForBackground = false
         /// Why the platform mutes it now, if it does (an interruption, the background).
         var platformMute: String?
@@ -135,6 +135,7 @@ public final class MediaCaptureModule: ExactPackage, ExactTrackOwner {
             t.enabled = args["enabled"] as? Bool ?? true
             // Turning a track back on is a start: it reopens an idle one that has consumers (D6).
             if t.enabled, !t.active, hasAppConsumer(t), context.origin == "app", context.foreground, t.readyState == "live" { activate(t) }
+            process?.updateAdmission()
             announce()
             reply(shape(t))
         case "mediaStreamTrack":
@@ -226,7 +227,8 @@ public final class MediaCaptureModule: ExactPackage, ExactTrackOwner {
         audio?.enabled = t.enabled
         audio?.delivering = t.active && !t.muted && (process == nil || t.leased)
         t.consumers[ObjectIdentifier(consumer)]?.audio?.removeTaps()
-        t.consumers[ObjectIdentifier(consumer)] = (consumer, cause, audio)
+        t.consumers[ObjectIdentifier(consumer)] = (consumer, cause, start, audio)
+        process?.updateAdmission()
         // The app's own call starts the capture, and so does a live recording press the runner admitted (`press`).
         let person = (origin == "app" && context.foreground) || (origin == "press" && start)
         if t.active, !(start && person && process != nil && !t.leased) {
@@ -243,11 +245,29 @@ public final class MediaCaptureModule: ExactPackage, ExactTrackOwner {
             guard let self, let t, let consumer, t.consumers[ObjectIdentifier(consumer)]?.cause === cause else { return }
             t.consumers.removeValue(forKey: ObjectIdentifier(consumer))?.audio?.removeTaps()
             if t.consumers.isEmpty, t.active { self.deactivate(t) }
+            self.process?.updateAdmission()
         }
     }
 
     private func hasAppConsumer(_ track: Track) -> Bool {
         track.consumers.values.contains { $0.cause.origin == "app" && $0.cause.holdsCapture }
+    }
+
+    private func startGrants(_ track: Track) -> [ExactTrackCause] {
+        guard track.readyState == "live", track.enabled else { return [] }
+        return track.consumers.values.compactMap { entry in
+            let allowed = (entry.cause.origin == "app" && context.foreground)
+                || (entry.cause.origin == "press" && entry.start)
+            return allowed ? entry.cause : nil
+        }
+    }
+
+    func activeStartGrants() -> [ExactTrackCause] {
+        tracks.values.filter(\.leased).flatMap(startGrants)
+    }
+
+    private func canHoldClaim(_ track: Track) -> Bool {
+        startGrants(track).contains { $0.holdsCapture }
     }
 
     private func each(_ t: Track, _ f: (ExactTrackConsumer) -> Void) { for c in Array(t.consumers.values) { f(c.consumer) } }
@@ -279,13 +299,15 @@ public final class MediaCaptureModule: ExactPackage, ExactTrackOwner {
     private func activate(_ t: Track) {
         t.active = true; t.used = true
         if let process, !t.leased {
+            t.leased = true
             do {
                 try process.lease(t.options, session: context.audioSession, log: context.log)
-                t.leased = true
                 t.settings = t.options.settings(process.format)
                 t.platformMute = nil
                 context.changed("media-capture.microphoneStatus")
             } catch {
+                t.leased = false
+                process.updateAdmission()
                 context.log("media-capture: \(t.id) did not open: \(error)")
                 t.platformMute = "interrupted"
             }
@@ -305,6 +327,7 @@ public final class MediaCaptureModule: ExactPackage, ExactTrackOwner {
         guard t.leased else { return }
         t.leased = false
         process?.unlease()
+        process?.updateAdmission()
     }
 
     private func end(_ t: Track, _ why: String) {
@@ -325,7 +348,7 @@ public final class MediaCaptureModule: ExactPackage, ExactTrackOwner {
         for t in tracks.values where t.readyState == "live" {
             switch event {
             case "reopening":
-                if t.leased && (!context.foreground || !t.enabled || !hasAppConsumer(t)) { deactivate(t) }
+                if t.leased && !canHoldClaim(t) { deactivate(t) }
                 continue
             case "interrupted": t.platformMute = "interrupted"
             case "opened":
@@ -336,7 +359,7 @@ public final class MediaCaptureModule: ExactPackage, ExactTrackOwner {
             case "resumed", "reopened":
                 if t.platformMute == "interrupted" {
                     t.platformMute = nil
-                    if !t.pausedForBackground && (!context.foreground || !t.enabled || !hasAppConsumer(t)) { deactivate(t); continue }
+                    if !t.pausedForBackground && !canHoldClaim(t) { deactivate(t); continue }
                 }
             case "reset":
                 // A media-services reset: the capture is let go, and nothing records until a start (D7).
@@ -357,6 +380,7 @@ public final class MediaCaptureModule: ExactPackage, ExactTrackOwner {
     /// too, so a drive sees the pause; the lease is then the agent's.
     public func foreground(_ shown: Bool) {
         cameras.foreground(shown)
+        process?.updateAdmission()
         if shown { context.changed("media-capture.microphoneStatus"); context.changed("media-capture.cameraStatus") }
         if shown {
             for t in tracks.values where t.readyState == "live" && !t.active && !t.used && t.enabled && hasAppConsumer(t) {
@@ -719,10 +743,13 @@ final class ProcessCapture: ExactAudioSource {
     private var activeGeneration: UInt64 = 0
     private var pendingReopenGeneration: UInt64?
     private var listeners: [ObjectIdentifier: () -> MediaCaptureModule?] = [:]
-    /// The taps and generation state, read across audio, notification and main threads under the lock.
+    /// The taps, generation state and start admission, read across audio, notification and main threads under the lock.
     private let lock = NSLock()
     private var taps: [Int: (AVAudioPCMBuffer, AVAudioTime) -> Void] = [:]
     private var nextTap = 0
+    private var activeClaim = 0
+    private var admittedGrants: [ExactTrackCause] = []
+    private var tracksAdmission = false
     private var opened = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
     /// The running engine's input format, under the lock: the engine's queue sets it.
     var format: AVAudioFormat {
@@ -745,10 +772,32 @@ final class ProcessCapture: ExactAudioSource {
         options.voiceProcessing || (inCall && !options.echoRefused)
     }
 
-    func listen(_ m: MediaCaptureModule) { listeners[ObjectIdentifier(m)] = { [weak m] in m } }
-    func forget(_ m: MediaCaptureModule) { listeners[ObjectIdentifier(m)] = nil }
+    func listen(_ m: MediaCaptureModule) { listeners[ObjectIdentifier(m)] = { [weak m] in m }; updateAdmission() }
+    func forget(_ m: MediaCaptureModule) { listeners[ObjectIdentifier(m)] = nil; updateAdmission() }
     var modules: [MediaCaptureModule] { listeners.values.compactMap { $0() } }
     private func tell(_ event: String) { for get in Array(listeners.values) { get()?.heard(event) } }
+
+    func updateAdmission() {
+        let active = modules
+        let grants = active.flatMap { $0.activeStartGrants() }
+        lock.lock()
+        tracksAdmission = !active.isEmpty
+        admittedGrants = grants
+        lock.unlock()
+    }
+
+    private func setActiveClaim(_ value: Int) {
+        lock.lock()
+        activeClaim = value
+        lock.unlock()
+    }
+
+    private func admittedOnQueue(claimed: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeClaim == claimed else { return false }
+        return !tracksAdmission || admittedGrants.contains { $0.holdsCapture }
+    }
 
     func tap(_ block: @escaping (AVAudioPCMBuffer, AVAudioTime) -> Void) -> ExactSubscription {
         lock.lock(); nextTap += 1; let id = nextTap; taps[id] = block; lock.unlock()
@@ -766,6 +815,7 @@ final class ProcessCapture: ExactAudioSource {
             let options = leases > 0 ? self.options ?? options : options
             self.log = log
             claims += 1
+            setActiveClaim(claims)
             let current = claims, reopening = leases > 0
             guard let claim = session.claim(mode: options.mode, options: options.categoryOptions, background: options.background,
                                             events: { [weak self] in self?.claimHeard($0, current, reopening: reopening) }) else { throw CaptureError("NotReadableError: the audio session would not activate") }
@@ -778,12 +828,17 @@ final class ProcessCapture: ExactAudioSource {
             }
         }
         leases += 1
+        updateAdmission()
     }
 
     private func claimHeard(_ event: String, _ claimed: Int, reopening: Bool) {
         switch event {
         case "active":
-            if claimed == claims, claim != nil, let options { open(options, claimed, reopening: reopening) }
+            guard claimed == claims, claim != nil else { return }
+            tell("reopening")
+            updateAdmission()
+            guard claimed == claims, claim != nil, leases > 0, let options else { return }
+            open(options, claimed, reopening: reopening)
         case "refused":
             if claimed == claims { failed(CaptureError("NotReadableError: the audio session would not activate")) }
         default: tell(event)
@@ -794,12 +849,23 @@ final class ProcessCapture: ExactAudioSource {
     private func open(_ options: CaptureOptions, _ claimed: Int, reopening: Bool) {
         let log = log
         queue.async { [self] in
+            guard admittedOnQueue(claimed: claimed) else {
+                DispatchQueue.main.async { [self] in
+                    guard claimed == claims, claim != nil else { return }
+                    tell("reopening")
+                    updateAdmission()
+                }
+                return
+            }
             let began = Date()
             let error: Error?
             do { try start(options, log: log); error = nil } catch let e { error = e }
             DispatchQueue.main.async { [self] in
                 guard claimed == claims, claim != nil else { return }
                 if let error { return failed(error) }
+                tell("reopening")
+                updateAdmission()
+                guard claimed == claims, claim != nil, leases > 0 else { return }
                 log("media-capture: capture opened, \(Int(Date().timeIntervalSince(began) * 1000)) ms, \(Int(format.sampleRate)) Hz, \(format.channelCount) ch")
                 tell(reopening ? "reopened" : "opened")
             }
@@ -825,8 +891,10 @@ final class ProcessCapture: ExactAudioSource {
 
     func unlease() {
         leases = max(0, leases - 1)
+        updateAdmission()
         guard leases == 0 else { return }
         claims += 1
+        setActiveClaim(claims)
         letGo()
     }
 
@@ -1003,8 +1071,17 @@ final class ProcessCapture: ExactAudioSource {
         guard leases > 0, let options else { return }
         if defers {
             guard claim != nil else { return }
+            updateAdmission()
             let claimed = claims, log = log
             queue.async { [self] in
+                guard admittedOnQueue(claimed: claimed) else {
+                    DispatchQueue.main.async { [self] in
+                        guard claimed == claims, claim != nil else { return }
+                        tell("reopening")
+                        updateAdmission()
+                    }
+                    return
+                }
                 let began = Date()
                 let error: Error?
                 do {
@@ -1017,6 +1094,9 @@ final class ProcessCapture: ExactAudioSource {
                 DispatchQueue.main.async { [self] in
                     guard claimed == claims, claim != nil else { return }
                     if let error { return failed(error) }
+                    tell("reopening")
+                    updateAdmission()
+                    guard claimed == claims, claim != nil, leases > 0 else { return }
                     log("media-capture: capture reopened, \(Int(Date().timeIntervalSince(began) * 1000)) ms, \(Int(format.sampleRate)) Hz, \(format.channelCount) ch")
                     tell("reopened")
                 }

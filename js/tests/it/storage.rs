@@ -1300,6 +1300,7 @@ fn retired_writes_keep_submission_order_beside_live_targets_and_do_not_cross_unl
                     args: &owner_args,
                     fetch: None,
                     continuation: token(&owner),
+                    call: None,
                 },
                 InFlight {
                     target: Target::Mutation(0),
@@ -1307,6 +1308,7 @@ fn retired_writes_keep_submission_order_beside_live_targets_and_do_not_cross_unl
                     args: &aa,
                     fetch: None,
                     continuation: token(&older),
+                    call: None,
                 },
                 InFlight {
                     target: Target::Mutation(1),
@@ -1314,6 +1316,7 @@ fn retired_writes_keep_submission_order_beside_live_targets_and_do_not_cross_unl
                     args: &cc,
                     fetch: None,
                     continuation: token(&newer),
+                    call: None,
                 },
             ],
         );
@@ -1406,6 +1409,7 @@ fn forgetting_a_shared_waiter_keeps_the_live_answers_store_write() {
             args: &a,
             fetch: request.fetch,
             continuation: request.continuation,
+            call: None,
         }],
     );
     for _ in 0..100 {

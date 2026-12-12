@@ -25,7 +25,7 @@ component PopoverScreen
         scroll flex=1 min-height=0 testId="popover-content-scroll"
           column padding=16 gap=8
             text "Beside its anchor in a regular width, adapted to a sheet in a compact one."
-            button press=back testId="popover-done"
+            button press=back buttonStyle="bordered" align-self="flex-start" testId="popover-done"
               text "Done"
             Reading(id="popover-mode", label="Presentation", value=(adapted ? "sheet (adapted in compact width)" : "popover (regular width)"))
             Reading(id="popover-band", label="Band", value=insetsSaid(chain, 1))
@@ -40,7 +40,7 @@ component PopoverScreen
         scroll flex=1 min-height=0 testId="popover-content-scroll"
           column padding=16 gap=8
             text "A 320×288 popover in every width."
-            button press=back testId="popover-done"
+            button press=back buttonStyle="bordered" align-self="flex-start" testId="popover-done"
               text "Done"
             Reading(id="popover-mode", label="Presentation", value="popover (never adapts)")
             Reading(id="popover-band", label="Band", value=insetsSaid(chain, 1))
@@ -57,8 +57,8 @@ component PopoverScreen
           column padding=16 gap=8
             text "Open a popover from each button. The first adapts to a sheet in a compact width; the second stays a popover."
             row justify-content="space-between"
-              button id="popover-anchor-adapts" press=open("/safe-areas/popover/adapts") testId="popover-open-adapts"
+              button id="popover-anchor-adapts" press=open("/safe-areas/popover/adapts") buttonStyle="tinted" testId="popover-open-adapts"
                 text "Adapts"
-              button id="popover-anchor-stays" press=open("/safe-areas/popover/stays") testId="popover-open-stays"
+              button id="popover-anchor-stays" press=open("/safe-areas/popover/stays") buttonStyle="tinted" testId="popover-open-stays"
                 text "Stays a popover"
             ContentRoot(id="popover-root", name="popover")

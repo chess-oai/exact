@@ -157,7 +157,7 @@ impl Surfaces {
             return Ok(Packs::new());
         }
         let compat =
-            serde_json::from_str(compat).map_err(|e| format!("shader compatibility: {e}"))?;
+            crate::compat_json(compat).map_err(|e| format!("shader compatibility: {e}"))?;
         let mut packs = Packs::new();
         for (artifact, abi) in &self.abis {
             if let Some(pack) = abi.prepare_shaders(&compat, assets)? {

@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { serveBuildTree } from '../web/serve.mjs';
 import { webCompiler } from './module.mjs';
 import { renderer } from './render.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 const kinds = ['pointerdown', 'pointerup', 'pointermove', 'pointercancel'];
@@ -29,6 +30,10 @@ component App
     pressed = pressed + 1
   action note(tag: string, e: PointerEvent)
     trace = \`\${trace} \${tag}:\${e.pointerId}\`
+  action stopFirst(tag: string, e: PointerEvent)
+    trace = \`\${trace} \${tag}:\${e.pointerId}\`
+    if e.pointerId == 30
+      stopPropagation()
   view
     column
 ${kinds.map(kind => `      if top(nav).name == "${kind}"
@@ -40,6 +45,9 @@ ${kinds.map(kind => `      if top(nav).name == "${kind}"
             text "A"
           box pointerdown=note("b-down") pointermove=note("b-move") pointerup=note("b-up") pointercancel=note("b-cancel") testId="pad-b" width=120 height=80 touch-action="none"
             text "B"
+        box pointerdown=note("o-down") pointercancel=note("o-cancel") testId="blur-outer" width=120 height=80 touch-action="none"
+          box pointerdown=note("i-down") pointercancel=stopFirst("i-cancel") testId="blur-inner" width=100 height=60 touch-action="none"
+            text "Inner"
         text trace testId="trace"
       text \`heard=\${heard}, pressed=\${pressed}\` testId="result"
 `);
@@ -134,6 +142,17 @@ test('multi-touch: simultaneous touches on siblings and same node track independ
     });
     await page.waitForFunction(() => (document.querySelector('[data-testid="trace"]')?.textContent ?? '').includes('a-cancel:21'));
     expect((await page.locator('[data-testid="trace"]').textContent()).trim()).toBe('a-down:10 b-down:11 a-up:10 b-move:11 b-up:11 a-down:20 a-down:21 a-cancel:20 a-cancel:21');
+    // Two touches on a nested node + window blur: stopPropagation() on touch 30 stops only touch 30's bubbling,
+    // without dropping touch 31's pointercancel (#2778).
+    await page.evaluate(() => {
+      const inner = document.querySelector('[data-testid="blur-inner"]'), ri = inner.getBoundingClientRect();
+      const fire = (id, x) => inner.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch', pointerId: id, isPrimary: id === 30, button: 0, buttons: 1, clientX: ri.x + x, clientY: ri.y + 10 }));
+      fire(30, 8);
+      fire(31, 24);
+      window.dispatchEvent(new Event('blur'));
+    });
+    await page.waitForFunction(() => (document.querySelector('[data-testid="trace"]')?.textContent ?? '').includes('o-cancel:31'));
+    expect((await page.locator('[data-testid="trace"]').textContent()).trim()).toEndWith('i-down:30 o-down:30 i-down:31 o-down:31 i-cancel:30 i-cancel:31 o-cancel:31');
     expect(errors).toEqual([]);
   } finally { await browser.close(); }
 }, 30000);

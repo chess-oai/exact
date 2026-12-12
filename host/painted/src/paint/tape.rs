@@ -691,7 +691,7 @@ impl Tape {
                     }
                     let at = g.pre_translate(origin.0, origin.1);
                     let ts = at.pre_scale(1.0 / scale.0, 1.0 / scale.1);
-                    if planes != 0 || !b.rows_through() || drawing.dynamic {
+                    if !pin.is_live() || planes != 0 || !b.rows_through() || drawing.dynamic {
                         drawing.replay_live(b, text, ts, live);
                     } else {
                         let near = |a: f32, b: f32| (a - b).abs() <= 1e-4 * b.abs().max(1.0);

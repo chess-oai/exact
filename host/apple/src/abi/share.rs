@@ -1382,4 +1382,38 @@ component App
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn share_receive_preserves_advance_refusal_when_needs_apply_is_also_set() {
+        let source = "routes nav\n  home \"/\"\n  share \"/share\"\ncomponent App\n  state armed1 = false\n  state armed2 = false\n  state seen = 0\n  state bad = 0\n  derive cur = top(nav)\n  action arm1\n    armed1 = true\n  action arm2\n    armed2 = true\n  action boom\n    bad = 1 / 0\n  action bump\n    seen = seen + 1\n  action go(loc: string)\n    nav = go(nav, loc)\n  action back\n    nav = back(nav)\n  task t1 mount\n    after(5, arm1)\n  task t2 mount\n    after(7, boom)\n  task t3 mount\n    after(8, arm2)\n  task c1 when armed1 key=armed1\n    change(bump)\n  task c2 when armed2 key=armed2\n    change(bump)\n  view\n    main navigationKey=`${cur.id}` navigationBack=\"back\" navigate=go testId=\"root\"\n      button \"Tap\" testId=\"tap\" press=bump\n      text `${seen}`\n";
+        let plan = contract::compile(source).unwrap().encode();
+        let mut bridge = Bridge::<NoData>::new();
+        let boot_len = bridge.boot(&plan, NoData, Hooks::none(), 390.0, 844.0);
+        let boot: serde_json::Value =
+            serde_json::from_slice(bridge.output_bytes(boot_len as usize)).unwrap();
+        assert!(boot["error"].is_null(), "{boot}");
+        let (root_id, tap_id) = {
+            let k = bridge.host.as_ref().unwrap().runner().kernel();
+            (
+                k.node_by_key(k.find_by_test_id("root")[0]).unwrap().id,
+                k.node_by_key(k.find_by_test_id("tap")[0]).unwrap().id,
+            )
+        };
+        // Dispatch at t=9: stops at t=5 for `c1`'s change yield, leaving the tap held at t=9.
+        let _ = bridge.dispatch(tap_id, 0, 0, 9.0);
+        // Apply `c1` at t=5; the tap stays held at t=9 with `t2` (refusal at 7) and `t3` (change yield at 8) ahead of it.
+        let _ = bridge.advance(5.0, 0);
+        let req = serde_json::json!({
+            "root": root_id,
+            "target": { "action": "/share", "params": { "text": "t" } },
+            "share": { "v": 1, "text": "hello" }
+        });
+        let reply = call_share(&mut bridge, &req, 10.0);
+        let err = reply["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("NonFinite")
+                && !err.contains("share: deferred until pending work is applied"),
+            "expected advance refusal, not deferred retry message: {reply}"
+        );
+    }
 }

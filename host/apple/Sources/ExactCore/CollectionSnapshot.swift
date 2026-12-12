@@ -9,10 +9,14 @@ package struct CollectionSnapshot {
         package let built: [Double], retire: [Double], reveal: [Double], edges: [Double], margin: [Double]
         package let mask: Int
         package let leadSeconds: Double, maxLead: Double
+        package let visibleRange: [Double]?
+        package let visibleRangeMask: Int
         package init(built: [Double], retire: [Double], reveal: [Double], edges: [Double], margin: [Double],
-                     mask: Int, leadSeconds: Double, maxLead: Double) {
+                     mask: Int, leadSeconds: Double, maxLead: Double,
+                     visibleRange: [Double]? = nil, visibleRangeMask: Int = 0) {
             self.built = built; self.retire = retire; self.reveal = reveal; self.edges = edges; self.margin = margin
             self.mask = mask; self.leadSeconds = leadSeconds; self.maxLead = maxLead
+            self.visibleRange = visibleRange; self.visibleRangeMask = visibleRangeMask
         }
         package func owesEdge(offset: Double, port: Double, velocity: Double) -> Bool {
             let extra = min(abs(velocity) * leadSeconds, maxLead)
@@ -29,6 +33,14 @@ package struct CollectionSnapshot {
         }
         package func owesReveal(offset: Double, port: Double, extent: Double) -> Bool {
             max(0, offset) < reveal[0] || min(extent, max(0, offset) + port) > reveal[1]
+        }
+        package func owesVisibleRange(offset: Double, port: Double, extent: Double, paddingStart: Double, paddingEnd: Double) -> Bool {
+            guard let visibleRange else { return false }
+            let maxOffset = max(-paddingStart, extent + paddingEnd - port)
+            let top = max(-paddingStart, min(offset, maxOffset))
+            let lowOk = (visibleRangeMask & 1 != 0) ? top > visibleRange[0] : top >= visibleRange[0]
+            let highOk = (visibleRangeMask & 2 != 0) ? top < visibleRange[1] : top <= visibleRange[1]
+            return !(lowOk && highOk)
         }
         /// `reach`: the ports past what shows within which the runner keeps
         /// every row at rest, that bound included (a deep window's,

@@ -9,6 +9,7 @@ fn embedded_data() -> ExactEmbeddedData {
     exact_data_host::Storage::new(fieldnotes_data::mixed(
         exact_js_web::Module::new(APP, GRANTS, REVISION).placed(TYPESCRIPT_PLACEMENT),
         RUST_PLACEMENT,
+        APP_BASE,
     ))
 }
 include!(concat!(env!("OUT_DIR"), "/logic.rs"));

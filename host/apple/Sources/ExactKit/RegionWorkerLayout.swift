@@ -71,8 +71,10 @@ package final class RegionWorkerLayout {
         if let cached = viewportLines[index] { return cached }
         let r = metadata.lines[index].range
         let range = CFRange(location: r.location, length: r.length)
+        let active = metadata.insets
         let value = TextEngine.finishedLine(CTTypesetterCreateLine(preparation.typesetter, range), source: preparation.attributed,
-                                            range: range, justify: source.align == 3 ? Double(metadata.offeredWidth - source.insets.at(r.location).width) : nil)
+                                            range: range, justify: source.align == 3 ? Double(metadata.offeredWidth - active.at(r.location).width) : nil,
+                                            insets: active)
         if viewportLines.count < 512 { viewportLines[index] = value }
         return value
     }
@@ -139,20 +141,20 @@ package final class RegionWorkerLayout {
         var lineCount = 0
         let limit = width.isFinite ? Double(width) : Double.greatestFiniteMagnitude
         var plan = width.isFinite ? preparation.breakPlan : LineBreakPlan()
-        let insets = source.insets
+        var insets = source.insets
         let text = attributed.string as NSString
-        func next(_ plan: inout LineBreakPlan, _ start: Int, _ room: Double) -> Int {
+        func next(_ plan: inout LineBreakPlan, _ start: Int, _ room: Double, _ active: LineInsets) -> Int {
             plan.next(typesetter, source: attributed, text: text, start: start, room: room, offerWidth: width,
-                      breakWord: source.overflowWrap != 0, length: length, insets: insets)
+                      breakWord: source.overflowWrap != 0, length: length, insets: active)
         }
-        let keepsZeroWidth = TextEngine.keepsZeroWidth(source: attributed, insets: source.insets)
+        let keepsZeroWidth = TextEngine.keepsZeroWidth(source: attributed, insets: insets)
         func removed(_ line: CTLine, _ room: CGFloat) -> CGFloat {
             TextEngine.uncountedTrailingWidth(line, whiteSpace: source.whiteSpace, source: attributed, room: room,
                                               keepsZeroWidth: keepsZeroWidth)
         }
         // The line `TextEngine.layout` measures and `line(at:)` draws, its rooms placed.
-        func made(_ range: CFRange) -> CTLine {
-            TextEngine.finishedLine(CTTypesetterCreateLine(typesetter, range), source: attributed, range: range, justify: nil)
+        func made(_ range: CFRange, _ active: LineInsets) -> CTLine {
+            TextEngine.finishedLine(CTTypesetterCreateLine(typesetter, range), source: attributed, range: range, justify: nil, insets: active)
         }
         let balanced = source.balance && spec.lineClamp == 0 && width.isFinite && width > 0
             ? plan.balance(limit, length: length, fontSize: source.strut.map { CTFontGetSize($0.value) } ?? 0, justified: spec.align == 3,
@@ -161,8 +163,10 @@ package final class RegionWorkerLayout {
         while start < length {
             if lineCount % 128 == 0 { try beforeMetadata() }
             if spec.lineClamp > 0 && lineCount == spec.lineClamp { break }
+            let isBalancedLine = balanced.map { lineCount < $0.counts.count } ?? false
             var count: Int
             let inset = insets.at(start)
+            let room = limit - Double(inset.width)
             if source.whiteSpace == 2 {
                 count = length - start
             } else if source.whiteSpace == 4 {
@@ -170,12 +174,16 @@ package final class RegionWorkerLayout {
             } else if let balanced, lineCount < balanced.counts.count {
                 count = balanced.counts[lineCount]
             } else {
-                count = next(&plan, start, limit - Double(inset.width))
+                count = next(&plan, start, room, insets)
             }
             if count <= 0 { count = length - start }
-            var line = made(CFRangeMake(start, count))
+            let forceMove = isBalancedLine && balanced.map { lineCount + 1 < $0.counts.count } == true
+            if source.whiteSpace != 2 && source.whiteSpace != 4 {
+                insets.moveSpaceStartIfNeeded(typesetter: typesetter, start: start, end: start + count, length: length,
+                                              room: room, force: forceMove)
+            }
+            var line = made(CFRangeMake(start, count), insets)
             var clamps = false
-            let room = limit - Double(inset.width)
             var natural: CGFloat? // as TextEngine.layout: a too-long word keeps its width
             if spec.lineClamp > 0 && lineCount + 1 == spec.lineClamp
                 && TextEngine.clampsLast(line, start: start, count: count, length: length, width: room) {
@@ -255,12 +263,12 @@ package final class RegionWorkerLayout {
         if compact {
             metadata = RegionParagraph(source: source, sourceSHA256: preparation.sourceSHA256,
                 lines: summaries, inserted: preparation.sourceMap.inserted, baselines: baselines, lineBottoms: lineBottoms,
-                width: CSSLineBox.layoutWidth(maxWidth), height: height, offeredWidth: width)
+                width: CSSLineBox.layoutWidth(maxWidth), height: height, offeredWidth: width, insets: insets)
         } else {
             metadata = try RegionParagraph(source: source, sourceSHA256: preparation.sourceSHA256,
                 lines: lines, baselines: baselines, width: CSSLineBox.layoutWidth(maxWidth), height: height,
                 lineBottoms: lineBottoms, offeredWidth: width, retainHits: retainHits, captureHits: false,
-                attributed: attributed, inserted: preparation.sourceMap.inserted, metadataCheckpoint: beforeMetadata)
+                attributed: attributed, inserted: preparation.sourceMap.inserted, insets: insets, metadataCheckpoint: beforeMetadata)
         }
         return RegionWorkerLayout(source: source, lines: retainHits ? lines : [], baselines: retainHits ? baselines : [],
                                   metadata: metadata, preparation: preparation)

@@ -195,11 +195,7 @@ impl Module {
             return None;
         }
         self.flush();
-        let scale = if out.is_none() {
-            frame.scale * self.render_scale(id)
-        } else {
-            frame.scale
-        };
+        let scale = frame.scale * self.render_scale(id);
         let gpu = self.gpu.as_ref()?;
         let Some(inst) = self.instances.get_mut(&id) else {
             self.error = "no such canvas".into();
@@ -650,6 +646,104 @@ mod tests {
                 [118, 50, 20, 128]
             );
             assert_eq!(module.agent(id, "binds").as_deref(), Some("5"));
+        }
+    }
+
+    #[test]
+    fn readback_applies_surface_render_scale() {
+        struct Scaled {
+            scale: f32,
+            seen_scale: f32,
+        }
+        impl Surface for Scaled {
+            fn bind(&mut self, values: &[Value], _: Option<f64>) -> Result<(), SurfaceError> {
+                if let Some(Value::Number(s)) = values.first() {
+                    self.scale = *s as f32;
+                }
+                Ok(())
+            }
+            fn render_scale(&self) -> f32 {
+                self.scale
+            }
+            fn render(
+                &mut self,
+                frame: &Frame,
+                _: &wgpu::Device,
+                _: &wgpu::Queue,
+                encoder: &mut wgpu::CommandEncoder,
+                view: &wgpu::TextureView,
+                _: wgpu::TextureFormat,
+            ) -> bool {
+                self.seen_scale = frame.scale;
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.,
+                                g: 1.,
+                                b: 0.,
+                                a: 1.,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                false
+            }
+            fn agent(&mut self, _: &str) -> Option<String> {
+                Some(self.seen_scale.to_string())
+            }
+        }
+        static SCALED: Registry = Registry {
+            surfaces: &[("scaled", 1, || {
+                Box::new(Scaled {
+                    scale: 1.0,
+                    seen_scale: 0.0,
+                })
+            })],
+            shaders: &[],
+        };
+        let Some(gpu) = fixture::device_or_skip(fixture::device()) else {
+            return;
+        };
+        let mut module = Module::new(&SCALED);
+        module.set_gpu(gpu);
+        let id = module.create_headless("scaled").unwrap();
+        let frame = Frame {
+            width: 8.,
+            height: 6.,
+            scale: 2.,
+            now_ms: 0.,
+            seekable: true,
+            period_ms: 0.,
+            children_generation: 0,
+            shader_generation: 0,
+            headroom: 1.,
+        };
+        for (render_scale, expected_w, expected_h, expected_scale) in [
+            (0.5, 8u32, 6u32, "1"),
+            (0.25, 4, 3, "0.5"),
+            (1.0, 16, 12, "2"),
+        ] {
+            assert!(module.bind(id, &[Value::Number(render_scale)], None));
+            let len = (expected_w * expected_h * 4) as usize;
+            let mut out = vec![77; len + 4];
+            assert_eq!(module.readback_into(id, &frame, &mut out), Some(false));
+            assert_eq!(module.agent(id, "scale").as_deref(), Some(expected_scale));
+            assert!(out[..len]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 255, 0, 255]));
+            assert_eq!(&out[len..], &[77; 4]);
+            let mut short = vec![77; len - 1];
+            assert!(module.readback_into(id, &frame, &mut short).is_none());
+            let (pixels, _) = module.readback(id, &frame).unwrap();
+            assert_eq!((pixels.width, pixels.height), (expected_w, expected_h));
         }
     }
 }

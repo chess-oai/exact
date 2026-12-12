@@ -53,6 +53,206 @@ pub fn check_test_substitutes(
     check_and_resolve_test_substitutes(path, file, &mut [], compiled)
 }
 
+fn collect_tickets<'a>(
+    steps: &'a [Step],
+    out: &mut Vec<(&'a str, &'a TicketAnswer, contract_syntax::Span)>,
+) {
+    for step in steps {
+        match step {
+            Step::Ticket {
+                target,
+                answer,
+                span,
+            } => out.push((target.as_str(), answer, *span)),
+            Step::Perf { steps, .. } => collect_tickets(steps, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_source_faults<'a>(
+    steps: &'a [Step],
+    out: &mut Vec<(&'static str, &'a str, contract_syntax::Span)>,
+) {
+    for step in steps {
+        match step {
+            Step::FailSource { source, span, .. } => {
+                out.push(("fail source", source.as_str(), *span))
+            }
+            Step::PassSource { source, span, .. } => {
+                out.push(("pass source", source.as_str(), *span))
+            }
+            Step::HoldSource { source, span } => out.push(("hold source", source.as_str(), *span)),
+            Step::ReleaseSource { source, span } => {
+                out.push(("release source", source.as_str(), *span))
+            }
+            Step::Perf { steps, .. } => collect_source_faults(steps, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_sent<'a>(steps: &'a [Step], out: &mut Vec<(&'a str, contract_syntax::Span)>) {
+    for step in steps {
+        match step {
+            Step::ExpectSent { source, span, .. } => out.push((source.as_str(), *span)),
+            Step::Perf { steps, .. } => collect_sent(steps, out),
+            _ => {}
+        }
+    }
+}
+
+type ListedStep<'a> = (
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+    contract_syntax::Span,
+);
+
+fn collect_listed<'a>(steps: &'a [Step], out: &mut Vec<ListedStep<'a>>) {
+    for step in steps {
+        match step {
+            Step::TapListed {
+                state,
+                kind,
+                choice,
+                span,
+                ..
+            } => out.push((state.as_str(), kind.as_deref(), choice.as_deref(), *span)),
+            Step::Perf { steps, .. } => collect_listed(steps, out),
+            _ => {}
+        }
+    }
+}
+
+fn launch_hosts(file: &contract_syntax::File) -> Vec<String> {
+    let mut hosts = Vec::new();
+    if file.tests.iter().all(|t| !t.hosts.is_empty()) {
+        for host in file.tests.iter().flat_map(|t| &t.hosts) {
+            if !hosts.contains(host) {
+                hosts.push(host.clone());
+            }
+        }
+    }
+    hosts
+}
+
+/// Whether checking `file`'s tests requires compiling the app's plan.
+pub(crate) fn file_needs_plan(file: &contract_syntax::File) -> bool {
+    let has_ext = file
+        .launch
+        .iter()
+        .chain(file.tests.iter().flat_map(|t| &t.steps))
+        .any(|s| matches!(s, Step::PreferExtension { .. }));
+    if has_ext {
+        return true;
+    }
+    let mut tickets = Vec::new();
+    let mut faults = Vec::new();
+    let mut sent = Vec::new();
+    let mut listed = Vec::new();
+    collect_source_faults(&file.launch, &mut faults);
+    for test in &file.tests {
+        collect_tickets(&test.steps, &mut tickets);
+        collect_source_faults(&test.steps, &mut faults);
+        collect_sent(&test.steps, &mut sent);
+        collect_listed(&test.steps, &mut listed);
+    }
+    !tickets.is_empty() || !faults.is_empty() || !sent.is_empty() || !listed.is_empty()
+}
+
+/// Check top-level launch `prefer extension` and source fault steps against `plan`.
+pub(crate) fn check_launch_substitutes(
+    plan: &exact_plan::Plan,
+    root: &Path,
+    file: &contract_syntax::File,
+    declarations: &mut std::collections::BTreeMap<String, serde_json::Value>,
+    extra_inputs: &mut Vec<std::path::PathBuf>,
+) -> Result<(), Vec<CompileError>> {
+    let hosts = launch_hosts(file);
+    let mut errors = Vec::new();
+    for step in &file.launch {
+        if let Step::PreferExtension { key, value, span } = step {
+            if let Err(why) = test_substitute(
+                plan,
+                root,
+                key,
+                value.as_deref(),
+                &hosts,
+                declarations,
+                Some(extra_inputs),
+            ) {
+                errors.push(crate::modules::error(
+                    "test-extension-substitute",
+                    format!("prefer extension: {why}"),
+                    *span,
+                ));
+            }
+        }
+    }
+    let mut source_faults = Vec::new();
+    collect_source_faults(&file.launch, &mut source_faults);
+    check_test_source_faults(plan, &source_faults, &mut errors);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Check and resolve substitutes, arrivals, tickets, source faults, sent
+/// assertions, and listed taps for a single test against `plan`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_and_resolve_single_test_substitutes(
+    plan: &exact_plan::Plan,
+    arrivals: &std::collections::BTreeMap<&str, serde_json::Value>,
+    root: &Path,
+    launch: &[Step],
+    raw: &TestDecl,
+    resolved: &mut TestDecl,
+    declarations: &mut std::collections::BTreeMap<String, serde_json::Value>,
+    extra_inputs: &mut Vec<std::path::PathBuf>,
+) -> Result<(), Vec<CompileError>> {
+    let mut errors = Vec::new();
+    for step in &raw.steps {
+        if let Step::PreferExtension { key, value, span } = step {
+            if let Err(why) = test_substitute(
+                plan,
+                root,
+                key,
+                value.as_deref(),
+                &raw.hosts,
+                declarations,
+                Some(extra_inputs),
+            ) {
+                errors.push(crate::modules::error(
+                    "test-extension-substitute",
+                    format!("prefer extension: {why}"),
+                    *span,
+                ));
+            }
+        }
+    }
+    check_launch_arrivals_for_test(arrivals, launch, raw, &mut errors);
+    let mut tickets = Vec::new();
+    let mut source_faults = Vec::new();
+    let mut sent = Vec::new();
+    let mut listed = Vec::new();
+    collect_tickets(&raw.steps, &mut tickets);
+    collect_source_faults(&raw.steps, &mut source_faults);
+    collect_sent(&raw.steps, &mut sent);
+    collect_listed(&raw.steps, &mut listed);
+    check_test_tickets(plan, &tickets, &mut errors);
+    check_test_source_faults(plan, &source_faults, &mut errors);
+    check_test_sent(plan, &sent, &mut errors);
+    check_and_resolve_listed(plan, &listed, std::slice::from_mut(resolved), &mut errors);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 /// Check package substitutes, held tickets, source faults, sent assertions, and
 /// listed-entry taps against the app plan, resolving each `tap listed` step's
 /// `key_field` from the matched package's `substitute.list.key`.
@@ -62,14 +262,7 @@ pub fn check_and_resolve_test_substitutes(
     tests: &mut [TestDecl],
     compiled: Option<&exact_plan::Plan>,
 ) -> Result<(), Vec<CompileError>> {
-    let mut hosts = Vec::new();
-    if file.tests.iter().all(|t| !t.hosts.is_empty()) {
-        for host in file.tests.iter().flat_map(|t| &t.hosts) {
-            if !hosts.contains(host) {
-                hosts.push(host.clone());
-            }
-        }
-    }
+    let hosts = launch_hosts(file);
     let steps: Vec<_> = file
         .launch
         .iter()
@@ -84,69 +277,6 @@ pub fn check_and_resolve_test_substitutes(
             _ => None,
         })
         .collect();
-    fn collect_tickets<'a>(
-        steps: &'a [Step],
-        out: &mut Vec<(&'a str, &'a TicketAnswer, contract_syntax::Span)>,
-    ) {
-        for step in steps {
-            match step {
-                Step::Ticket {
-                    target,
-                    answer,
-                    span,
-                } => out.push((target.as_str(), answer, *span)),
-                Step::Perf { steps, .. } => collect_tickets(steps, out),
-                _ => {}
-            }
-        }
-    }
-    fn collect_source_faults<'a>(
-        steps: &'a [Step],
-        out: &mut Vec<(&'static str, &'a str, contract_syntax::Span)>,
-    ) {
-        for step in steps {
-            match step {
-                Step::FailSource { source, span, .. } => {
-                    out.push(("fail source", source.as_str(), *span))
-                }
-                Step::PassSource { source, span, .. } => {
-                    out.push(("pass source", source.as_str(), *span))
-                }
-                Step::Perf { steps, .. } => collect_source_faults(steps, out),
-                _ => {}
-            }
-        }
-    }
-    fn collect_sent<'a>(steps: &'a [Step], out: &mut Vec<(&'a str, contract_syntax::Span)>) {
-        for step in steps {
-            match step {
-                Step::ExpectSent { source, span, .. } => out.push((source.as_str(), *span)),
-                Step::Perf { steps, .. } => collect_sent(steps, out),
-                _ => {}
-            }
-        }
-    }
-    type ListedStep<'a> = (
-        &'a str,
-        Option<&'a str>,
-        Option<&'a str>,
-        contract_syntax::Span,
-    );
-    fn collect_listed<'a>(steps: &'a [Step], out: &mut Vec<ListedStep<'a>>) {
-        for step in steps {
-            match step {
-                Step::TapListed {
-                    state,
-                    kind,
-                    choice,
-                    span,
-                    ..
-                } => out.push((state.as_str(), kind.as_deref(), choice.as_deref(), *span)),
-                Step::Perf { steps, .. } => collect_listed(steps, out),
-                _ => {}
-            }
-        }
-    }
     let mut ticket_steps = Vec::new();
     let mut source_faults = Vec::new();
     let mut sent_steps = Vec::new();
@@ -178,9 +308,15 @@ pub fn check_and_resolve_test_substitutes(
     let mut errors = Vec::new();
     let mut declarations = std::collections::BTreeMap::new();
     for (key, value, span, hosts) in steps {
-        if let Err(why) =
-            test_substitute(plan, root, key, value.as_deref(), hosts, &mut declarations)
-        {
+        if let Err(why) = test_substitute(
+            plan,
+            root,
+            key,
+            value.as_deref(),
+            hosts,
+            &mut declarations,
+            None,
+        ) {
             errors.push(crate::modules::error(
                 "test-extension-substitute",
                 format!("prefer extension: {why}"),
@@ -200,7 +336,25 @@ pub fn check_and_resolve_test_substitutes(
     }
 }
 
-/// Refuse `fail source` / `pass source` targeting unknown or runner-owned sources.
+/// Whether `source` is an answerless module command (`effect`) or a data-only
+/// module name (`contract: false`, `bytes`, or a handle member). Neither passes
+/// Contract's source-fault hook, and commands record no `state.sent` entry.
+fn module_row_flags(plan: &exact_plan::Plan, source: &str) -> (bool, bool) {
+    let Some(row) = plan.module_named(source) else {
+        return (false, false);
+    };
+    let Ok(sub) = serde_json::from_str::<serde_json::Value>(plan.str(row.substitute)) else {
+        return (false, false);
+    };
+    let effect = row.send && sub["effect"] == true;
+    let data_only = sub["dataOnly"] == true || sub["bytes"] == true || sub["memberOf"].is_string();
+    (effect, data_only)
+}
+
+/// Refuse `fail source` / `pass source` targeting unknown, runner-owned,
+/// answerless module command, or data-only module sources, and `hold source` /
+/// `release source` naming a source no resource reads: only a resource's result
+/// is held (LLP 1103 D5a), so the step would test nothing.
 fn check_test_source_faults(
     plan: &exact_plan::Plan,
     steps: &[(&'static str, &str, contract_syntax::Span)],
@@ -212,27 +366,61 @@ fn check_test_source_faults(
     let mut known: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for s in &plan.sources {
         let name = plan.str(s.name);
-        if !exact_plan::runner_owned_source(name) && !exact_plan::is_geometry_source(name) {
+        let (effect, data_only) = module_row_flags(plan, name);
+        if exact_plan::data_module_source(name) && !effect && !data_only {
             known.insert(name);
         }
     }
+    let mut read: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for r in &plan.resources {
         let name = plan.str(r.source);
-        if !exact_plan::runner_owned_source(name) && !exact_plan::is_geometry_source(name) {
+        if exact_plan::data_module_source(name) {
             known.insert(name);
+            read.insert(name);
         }
     }
     for &(verb, source, span) in steps {
-        if exact_plan::runner_owned_source(source) || exact_plan::is_geometry_source(source) {
+        let holds = verb == "hold source" || verb == "release source";
+        let (effect, data_only) = module_row_flags(plan, source);
+        if !exact_plan::data_module_source(source) {
             let kind = if exact_plan::is_geometry_source(source) {
                 "a geometry fact"
             } else {
                 "a runner-owned source"
             };
+            let done = if holds { "held" } else { "failed" };
             errors.push(crate::modules::error(
                 "test-source-fault",
                 format!(
-                    "`{verb} {source}`: `{source}` is {kind} and cannot be failed; use `prefer` to control host facts"
+                    "`{verb} {source}`: `{source}` is {kind} and cannot be {done}; use `prefer` to control host facts"
+                ),
+                span,
+            ));
+        } else if effect || data_only {
+            let kind = if effect {
+                "an answerless module command"
+            } else {
+                "a data-only module name"
+            };
+            let done = if holds { "held" } else { "failed" };
+            errors.push(crate::modules::error(
+                "test-source-fault",
+                format!(
+                    "`{verb} {source}`: `{source}` is {kind} and cannot be {done}; source faults do not intercept it, so use `prefer extension` or `prefer permission` to control it"
+                ),
+                span,
+            ));
+        } else if holds && known.contains(source) && !read.contains(source) {
+            let readers = if read.is_empty() {
+                String::from("this app's resources read no source")
+            } else {
+                let read: Vec<_> = read.iter().copied().collect();
+                format!("its resources read {}", read.join(", "))
+            };
+            errors.push(crate::modules::error(
+                "test-source-fault",
+                format!(
+                    "`{verb} {source}`: no resource reads `{source}`, and a hold keeps only a resource's result (a mutation's reply is not held); {readers}"
                 ),
                 span,
             ));
@@ -268,6 +456,7 @@ fn check_test_sent(
         .sources
         .iter()
         .map(|s| plan.str(s.name))
+        .filter(|name| !module_row_flags(plan, name).0)
         .chain(plan.resources.iter().map(|r| plan.str(r.source)))
         .collect();
     let mutations: std::collections::BTreeSet<&str> =
@@ -281,12 +470,8 @@ fn check_test_sent(
         )
     };
     for &(source, span) in steps {
-        if plan.module_named(source).is_some_and(|row| {
-            row.send
-                && serde_json::from_str::<serde_json::Value>(plan.str(row.substitute))
-                    .is_ok_and(|sub| sub["effect"] == true)
-        }) {
-            debug_assert!(known.contains(source));
+        if module_row_flags(plan, source).0 {
+            debug_assert!(plan.sources.iter().any(|s| plan.str(s.name) == source));
             errors.push(crate::modules::error(
                 "test-sent-source",
                 format!(
@@ -577,15 +762,11 @@ fn check_test_tickets(
     }
 }
 
-// Leading values reach the package together, including a tag list written after its field.
-fn check_launch_arrivals(
+pub(crate) fn plan_arrivals(
     plan: &exact_plan::Plan,
-    file: &contract_syntax::File,
-    errors: &mut Vec<CompileError>,
-) {
+) -> std::collections::BTreeMap<&str, serde_json::Value> {
     use serde_json::Value;
-    use std::collections::BTreeMap;
-    let mut arrivals = BTreeMap::new();
+    let mut arrivals = std::collections::BTreeMap::new();
     for row in &plan.modules {
         let extension = plan.str(row.extension);
         if !arrivals.contains_key(extension) {
@@ -595,49 +776,72 @@ fn check_launch_arrivals(
             }
         }
     }
+    arrivals
+}
+
+fn check_launch_arrivals_for_test(
+    arrivals: &std::collections::BTreeMap<&str, serde_json::Value>,
+    launch: &[Step],
+    test: &TestDecl,
+    errors: &mut Vec<CompileError>,
+) {
+    use serde_json::Value;
+    if arrivals.is_empty() {
+        return;
+    }
+    let mut initial = std::collections::BTreeMap::new();
+    for step in launch.iter().chain(
+        test.steps
+            .iter()
+            .take_while(|s| contract_syntax::is_launch(s)),
+    ) {
+        if let Step::PreferExtension { key, value, span } = step {
+            match value
+                .as_deref()
+                .and_then(|v| serde_json::from_str::<Value>(v).ok())
+            {
+                Some(v) => {
+                    initial.insert(key.as_str(), (v, *span));
+                }
+                None => {
+                    initial.remove(key.as_str());
+                }
+            }
+        }
+    }
+    for (extension, arrival) in arrivals {
+        let Some(field) = arrival["field"].as_str() else {
+            continue;
+        };
+        let Some((v, span)) = initial.get(format!("{extension}.{field}").as_str()) else {
+            continue;
+        };
+        if let Some(why) =
+            exact_runner::runner::check_arrival_field(extension, field, arrival, v, |k| {
+                initial.get(k).map(|(v, _)| v)
+            })
+        {
+            errors.push(crate::modules::error(
+                "test-extension-substitute",
+                format!("test `{}`: {why}", test.name),
+                *span,
+            ));
+        }
+    }
+}
+
+// Leading values reach the package together, including a tag list written after its field.
+fn check_launch_arrivals(
+    plan: &exact_plan::Plan,
+    file: &contract_syntax::File,
+    errors: &mut Vec<CompileError>,
+) {
+    let arrivals = plan_arrivals(plan);
     if arrivals.is_empty() {
         return;
     }
     for test in &file.tests {
-        let mut initial = BTreeMap::new();
-        for step in file.launch.iter().chain(
-            test.steps
-                .iter()
-                .take_while(|s| contract_syntax::is_launch(s)),
-        ) {
-            if let Step::PreferExtension { key, value, span } = step {
-                match value
-                    .as_deref()
-                    .and_then(|v| serde_json::from_str::<Value>(v).ok())
-                {
-                    Some(v) => {
-                        initial.insert(key.as_str(), (v, *span));
-                    }
-                    None => {
-                        initial.remove(key.as_str());
-                    }
-                }
-            }
-        }
-        for (extension, arrival) in &arrivals {
-            let Some(field) = arrival["field"].as_str() else {
-                continue;
-            };
-            let Some((v, span)) = initial.get(format!("{extension}.{field}").as_str()) else {
-                continue;
-            };
-            if let Some(why) =
-                exact_runner::runner::check_arrival_field(extension, field, arrival, v, |k| {
-                    initial.get(k).map(|(v, _)| v)
-                })
-            {
-                errors.push(crate::modules::error(
-                    "test-extension-substitute",
-                    format!("test `{}`: {why}", test.name),
-                    *span,
-                ));
-            }
-        }
+        check_launch_arrivals_for_test(&arrivals, &file.launch, test, errors);
     }
 }
 
@@ -648,6 +852,7 @@ fn test_substitute(
     value: Option<&str>,
     hosts: &[String],
     declarations: &mut std::collections::BTreeMap<String, serde_json::Value>,
+    extra_inputs: Option<&mut Vec<std::path::PathBuf>>,
 ) -> Result<(), String> {
     let (extension, name) = key.split_once('.').unwrap();
     let value = value
@@ -713,7 +918,11 @@ fn test_substitute(
     let shapes = match declarations.entry(package.to_owned()) {
         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert(crate::declaration::agent_shapes(root, package)?)
+            let (shapes, inputs) = crate::declaration::agent_shapes_with_inputs(root, package)?;
+            if let Some(out) = extra_inputs {
+                out.extend(inputs);
+            }
+            entry.insert(shapes)
         }
     };
     if crate::declaration::agent_value_fits(ty, &value, shapes)? {
@@ -723,70 +932,90 @@ fn test_substitute(
     }
 }
 
-/// Resolve stored fixtures to the app's scopes and check state comparisons against its types.
-pub fn resolve_test_states_path(
-    path: &Path,
-    tests: &mut [TestDecl],
-) -> Result<(), Vec<CompileError>> {
-    use contract_syntax::{StateComparison as C, StateOperand};
-    use contract_types::{Ty, TypeError};
-    fn relations<'a>(steps: &'a [Step], out: &mut Vec<&'a Step>) {
-        for step in steps {
-            match step {
-                Step::ExpectState {
-                    value: StateOperand::State(_),
-                    ..
-                }
-                | Step::ExpectSent {
-                    value: StateOperand::State(_),
-                    ..
-                } => out.push(step),
-                Step::Perf { steps, .. } => relations(steps, out),
-                Step::Drag { during, path, .. } => {
-                    for op in during.iter().chain(path.iter().flat_map(|leg| &leg.during)) {
-                        if let contract_syntax::DuringOp::Expect(step) = op {
-                            relations(std::slice::from_ref(step.as_ref()), out);
-                        }
+/// Cached app type facts used by [`resolve_single_test_states`].
+pub(crate) struct StateTypes {
+    pub(crate) root_types: std::collections::BTreeMap<String, contract_types::Ty>,
+    pub(crate) record_fields:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, contract_types::Ty>>,
+}
+
+fn collect_state_relations<'a>(steps: &'a [Step], out: &mut Vec<&'a Step>) {
+    use contract_syntax::StateOperand;
+    for step in steps {
+        match step {
+            Step::ExpectState {
+                value: StateOperand::State(_),
+                ..
+            }
+            | Step::ExpectSent {
+                value: StateOperand::State(_),
+                ..
+            } => out.push(step),
+            Step::Perf { steps, .. } => collect_state_relations(steps, out),
+            Step::Drag { during, path, .. } => {
+                for op in during.iter().chain(path.iter().flat_map(|leg| &leg.during)) {
+                    if let contract_syntax::DuringOp::Expect(step) = op {
+                        collect_state_relations(std::slice::from_ref(step.as_ref()), out);
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
-    let mut steps = Vec::new();
-    let mut stored = Vec::new();
-    for step in tests.iter_mut().flat_map(|test| &mut test.steps) {
-        match step {
-            Step::Stored { name, window, .. } => stored.push((name, window)),
-            step => relations(std::slice::from_ref(step), &mut steps),
+}
+
+/// Whether checking `tests` needs `(persisted_window, state_types)` from the app.
+pub(crate) fn tests_need_state_checks(tests: &[TestDecl]) -> (bool, bool) {
+    let mut needs_stored = false;
+    let mut relations = Vec::new();
+    for step in tests.iter().flat_map(|t| &t.steps) {
+        if matches!(step, Step::Stored { .. }) {
+            needs_stored = true;
+        } else {
+            collect_state_relations(std::slice::from_ref(step), &mut relations);
         }
     }
-    if steps.is_empty() && (stored.is_empty() || !path.is_file()) {
-        return Ok(());
-    }
+    (needs_stored, !relations.is_empty())
+}
+
+/// Extract root window-persisted state names for `stored` steps.
+pub(crate) fn extract_persisted_window(
+    path: &Path,
+) -> Result<std::collections::BTreeSet<String>, Vec<CompileError>> {
+    let (_, expanded) = property_program(path)?;
+    Ok(expanded
+        .root
+        .persist
+        .iter()
+        .filter(|p| p.window)
+        .map(|p| p.name.clone())
+        .collect())
+}
+
+/// Extract window-persisted names and checked root/record types for state comparisons.
+pub(crate) fn extract_state_facts(
+    path: &Path,
+) -> Result<(std::collections::BTreeSet<String>, StateTypes), Vec<CompileError>> {
+    use contract_types::TypeError;
     let (file, expanded) = property_program(path)?;
-    for (name, window) in stored {
-        *window = expanded
-            .root
-            .persistence(name)
-            .is_some_and(|state| state.window);
-    }
-    if steps.is_empty() {
-        return Ok(());
-    }
+    let persisted_window: std::collections::BTreeSet<String> = expanded
+        .root
+        .persist
+        .iter()
+        .filter(|p| p.window)
+        .map(|p| p.name.clone())
+        .collect();
     let checked = contract_types::check_all(
         &file,
         false,
         contract_lower::tags::style,
-        crate::strings_tables(path.parent().unwrap_or_else(|| Path::new("."))).map_err(
-            |message| {
-                vec![CompileError::from(TypeError {
-                    id: "type-test-state",
-                    message,
-                    span: contract_syntax::Span::point(1, 1),
-                })]
-            },
-        )?,
+        crate::strings_tables(&crate::app_root(path)?).map_err(|message| {
+            vec![CompileError::from(TypeError::rejected(
+                "type-test-state",
+                message,
+                contract_syntax::Span::point(1, 1),
+            ))]
+        })?,
     )
     .map_err(|errors| {
         errors
@@ -798,22 +1027,57 @@ pub fn resolve_test_states_path(
     let scope = checked
         .types
         .component_scope(root, &checked.types.components[0]);
+    let mut root_types = std::collections::BTreeMap::new();
+    for name in root
+        .states
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain(root.derives.iter().map(|d| d.name.as_str()))
+        .chain(root.resources.iter().map(|r| r.name.as_str()))
+        .chain(root.mutations.iter().map(|m| m.name.as_str()))
+    {
+        if let Some((_, ty)) = scope.lookup(name) {
+            root_types
+                .entry(name.to_owned())
+                .or_insert_with(|| ty.clone());
+        }
+    }
+    let record_fields = checked
+        .types
+        .shapes
+        .map
+        .iter()
+        .map(|(shape, fields)| {
+            let mut by_name = std::collections::BTreeMap::new();
+            for (name, ty) in fields {
+                by_name.entry(name.clone()).or_insert_with(|| ty.clone());
+            }
+            (shape.clone(), by_name)
+        })
+        .collect();
+    Ok((
+        persisted_window,
+        StateTypes {
+            root_types,
+            record_fields,
+        },
+    ))
+}
+
+fn check_state_relations(steps: &[&Step], facts: &StateTypes) -> Result<(), Vec<CompileError>> {
+    use contract_syntax::{StateComparison as C, StateOperand};
+    use contract_types::{Ty, TypeError};
     let path_type = |path: &str, span| -> Result<Ty, TypeError> {
-        let bad = || TypeError {
-            id: "type-test-state",
-            message: format!("`state {path}` is not a state path in the app"),
-            span,
+        let bad = || {
+            TypeError::rejected(
+                "type-test-state",
+                format!("`state {path}` is not a state path in the app"),
+                span,
+            )
         };
         let mut parts = path.split('.');
         let name = parts.next().unwrap();
-        if !root.states.iter().any(|s| s.name == name)
-            && !root.derives.iter().any(|d| d.name == name)
-            && !root.resources.iter().any(|r| r.name == name)
-            && !root.mutations.iter().any(|m| m.name == name)
-        {
-            return Err(bad());
-        }
-        let mut ty = scope.lookup(name).ok_or_else(bad)?.1.clone();
+        let mut ty = facts.root_types.get(name).ok_or_else(bad)?.clone();
         for part in parts {
             while let Ty::Option(inner) = ty {
                 ty = *inner;
@@ -821,12 +1085,11 @@ pub fn resolve_test_states_path(
             ty = match &ty {
                 Ty::List(inner) if part.parse::<u32>().is_ok() => *inner.clone(),
                 Ty::List(_) if part == "length" => Ty::Number,
-                Ty::Record(name) => checked
-                    .types
-                    .shapes
-                    .field(name, part)
+                Ty::Record(name) => facts
+                    .record_fields
+                    .get(name)
+                    .and_then(|fields| fields.get(part))
                     .ok_or_else(bad)?
-                    .1
                     .clone(),
                 _ => return Err(bad()),
             };
@@ -860,13 +1123,13 @@ pub fn resolve_test_states_path(
                     C::AtMost => "<=",
                     C::In => "in",
                 };
-                Err(TypeError {
-                    id: "type-test-state",
-                    message: format!(
+                Err(TypeError::rejected(
+                    "type-test-state",
+                    format!(
                         "cannot compare `state {name}` ({left}) {operator} `state {other}` ({right})"
                     ),
-                    span: *span,
-                })
+                    *span,
+                ))
             }
             Step::ExpectSent {
                 source,
@@ -894,13 +1157,13 @@ pub fn resolve_test_states_path(
                     C::AtMost => "<=",
                     C::In => "in",
                 };
-                Err(TypeError {
-                    id: "type-test-state",
-                    message: format!(
+                Err(TypeError::rejected(
+                    "type-test-state",
+                    format!(
                         "cannot compare `sent {source} times` (number) {operator} `state {other}` ({right})"
                     ),
-                    span: *span,
-                })
+                    *span,
+                ))
             }
             _ => unreachable!(),
         };
@@ -913,6 +1176,60 @@ pub fn resolve_test_states_path(
     } else {
         Err(errors)
     }
+}
+
+/// Resolve stored scopes and check state comparisons for one test using cached app facts.
+pub(crate) fn resolve_single_test_states(
+    test: &mut TestDecl,
+    persisted_window: Option<&std::collections::BTreeSet<String>>,
+    state_types: Option<&StateTypes>,
+) -> Result<(), Vec<CompileError>> {
+    let mut relations = Vec::new();
+    for step in &mut test.steps {
+        match step {
+            Step::Stored { name, window, .. } => {
+                if let Some(persisted) = persisted_window {
+                    *window = persisted.contains(name.as_str());
+                }
+            }
+            step => collect_state_relations(std::slice::from_ref(step), &mut relations),
+        }
+    }
+    if relations.is_empty() {
+        return Ok(());
+    }
+    let facts = state_types.expect("state types loaded for state relation checks");
+    check_state_relations(&relations, facts)
+}
+
+/// Resolve stored fixtures to the app's scopes and check state comparisons against its types.
+pub fn resolve_test_states_path(
+    path: &Path,
+    tests: &mut [TestDecl],
+) -> Result<(), Vec<CompileError>> {
+    let mut steps = Vec::new();
+    let mut stored = Vec::new();
+    for step in tests.iter_mut().flat_map(|test| &mut test.steps) {
+        match step {
+            Step::Stored { name, window, .. } => stored.push((name, window)),
+            step => collect_state_relations(std::slice::from_ref(step), &mut steps),
+        }
+    }
+    if steps.is_empty() && (stored.is_empty() || !path.is_file()) {
+        return Ok(());
+    }
+    if steps.is_empty() {
+        let persisted = extract_persisted_window(path)?;
+        for (name, window) in stored {
+            *window = persisted.contains(name.as_str());
+        }
+        return Ok(());
+    }
+    let (persisted, facts) = extract_state_facts(path)?;
+    for (name, window) in stored {
+        *window = persisted.contains(name.as_str());
+    }
+    check_state_relations(&steps, &facts)
 }
 
 /// Check observed suggestions against every write and caller before printing them.
@@ -944,14 +1261,13 @@ pub fn check_suggestions(
 pub fn property_program(
     path: &Path,
 ) -> Result<(contract_syntax::File, contract_syntax::Expanded), Vec<CompileError>> {
-    // A relative path makes the `use` containment check compare a canonical
-    // sibling against a relative root and refuse it as leaving the app directory
-    // (`docs/agent-pitfalls.md`); the device runner passes the test file as typed.
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let path = canonical.as_path();
+    // Canonicalize the parent directory rather than `path` itself: a relative
+    // path still gets a canonical root, and a linked-out entry keeps its
+    // staging directory as `app_root` while `sources::load` admits its real
+    // directory too (LLP 1091 D9).
     let src = crate::read_source(path)?;
-    let root = path.parent().unwrap_or_else(|| Path::new("."));
-    let (file, sources) = crate::sources::load(path, &src, root)?;
+    let root = crate::app_root(path)?;
+    let (file, sources) = crate::sources::load(path, &src, &root)?;
     let expanded = contract_syntax::expand(&file).map_err(|e| sources.resolve(e.into()))?;
     Ok((file, expanded))
 }

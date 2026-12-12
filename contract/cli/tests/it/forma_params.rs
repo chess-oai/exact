@@ -270,3 +270,54 @@ fn contract_fmt_keeps_a_params_section_as_written() {
     );
     assert_eq!(contract_syntax::fmt::format(&formatted).unwrap(), formatted);
 }
+
+#[test]
+fn quoted_profile_color_in_type_token_still_checks_ranged_params() {
+    let src = "component App\n  params\n    p0: number = \"0.5\"  range=\"0..1\"\n  view\n    column opacity=\"param.p0\"\n      text \"x\"\n";
+    let bad =
+        "forma t\n\ntheme\n  type.body: type = 1rem \"color(--brand)\"\n\nparams\n  App.p0 = 2\n";
+    let path = app(
+        "quoted-profile-range-bad",
+        &[("app.contract", src), ("app.forma", bad)],
+    );
+    let errors = contract::compile_path_all(&path, false)
+        .err()
+        .expect("expected compile errors");
+    assert!(
+        errors.iter().any(|e| e.id == "forma-param-range"),
+        "expected forma-param-range, got {errors:?}"
+    );
+
+    let ok =
+        "forma t\n\ntheme\n  type.body: type = 1rem \"color(--brand)\"\n\nparams\n  App.p0 = 0.5\n";
+    let path = app(
+        "quoted-profile-range-ok",
+        &[("app.contract", src), ("app.forma", ok)],
+    );
+    contract::compile_path(&path).unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+#[test]
+fn duplicate_param_line_gets_only_forma_param_twice_not_first_lines_range_error() {
+    let src = "component App\n  params\n    p0: number = \"0.5\"  range=\"0..1\"\n  view\n    column opacity=\"param.p0\"\n      text \"x\"\n";
+    let design = "forma t\n\nparams\n  App.p0 = 2\n  app.contract#App.p0 = 0.5\n";
+    let path = app(
+        "duplicate-param-range",
+        &[("app.contract", src), ("app.forma", design)],
+    );
+    let errors = contract::compile_path_all(&path, false)
+        .err()
+        .expect("expected compile errors");
+    let ranges: Vec<_> = errors
+        .iter()
+        .filter(|e| e.id == "forma-param-range")
+        .collect();
+    let twices: Vec<_> = errors
+        .iter()
+        .filter(|e| e.id == "forma-param-twice")
+        .collect();
+    assert_eq!(ranges.len(), 1, "expected one range error: {errors:?}");
+    assert_eq!(ranges[0].span.line, 4, "{ranges:?}");
+    assert_eq!(twices.len(), 1, "expected one duplicate error: {errors:?}");
+    assert_eq!(twices[0].span.line, 5, "{twices:?}");
+}

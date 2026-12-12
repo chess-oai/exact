@@ -378,13 +378,30 @@ impl Recorder {
         }
     }
 
+    /// Whether `self.clips` is a body's own clip stack rather than the frame's.
+    fn own_clips(&self) -> bool {
+        self.row.is_some() || self.shared.opened() || self.again.is_some()
+    }
+
+    /// Layers opened before the current clip stack began belong to an outer stack.
+    fn layer_base(&self) -> usize {
+        self.row
+            .as_ref()
+            .map_or(0, |r| r.layers)
+            .max(self.shared.layers_base())
+            .max(self.again.as_ref().map_or(0, |a| a.layers))
+    }
+
     /// How many clips lie outside the innermost retained layer or scroll group:
     /// the reader can move either past those clips, so only clips inside the
     /// current rigid frame can permanently hide a drawing.
     fn clips_outside(&self) -> usize {
-        self.layers
-            .clips_outside()
-            .max(self.groups.last().map_or(0, |&(_, depth)| depth))
+        let layers = self.layers.clips_outside(self.layer_base());
+        if self.own_clips() {
+            layers
+        } else {
+            layers.max(self.groups.last().map_or(0, |&(_, depth)| depth))
+        }
     }
 
     fn recording_clips(&self) -> impl Iterator<Item = &Clip> {
@@ -393,6 +410,9 @@ impl Recorder {
 
     /// Whether the drawing's page bounds lie outside a clip in its rigid frame.
     pub(super) fn culled(&self, bounds: Option<Rect4>) -> bool {
+        if self.clipped_out() {
+            return true;
+        }
         let Some(b) = bounds else { return false };
         self.recording_clips()
             .any(|c| c.page.is_some_and(|(r, _)| !overlaps(b, r)))
@@ -412,12 +432,17 @@ impl Recorder {
 
     /// Whether clips within any rigid frame leave nothing at all (two clips
     /// that cannot move relative to each other do not meet: e.g. a scroller on
-    /// an offscreen route). Clips separated by a scroll group boundary can move
-    /// into view relative to one another, so each rigid segment is checked on
+    /// an offscreen route). Clips separated by a scroll group or layer boundary
+    /// can move relative to one another, so each rigid segment is checked on
     /// its own.
     pub(super) fn clipped_out(&self) -> bool {
-        let mut from = self.layers.clips_outside();
-        for &(_, depth) in &self.groups {
+        let mut from = 0;
+        let groups = (!self.own_clips())
+            .then_some(self.groups.as_slice())
+            .into_iter()
+            .flatten()
+            .map(|&(_, depth)| depth);
+        for depth in groups.chain(self.layers.clip_depths(self.layer_base())) {
             let end = depth.min(self.clips.len());
             if end > from && Self::segment_clipped_out(&self.clips[from..end]) {
                 return true;

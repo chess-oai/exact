@@ -36,6 +36,7 @@ engineTest.chromium('a test drags a landmark over a tile, drops it, and expects 
   state shelfEnters = 0
   state shelfLeaves = 0
   state shelfOvers = 0
+  state neg = -1
   action enter(e: DragEvent)
     enters = enters + 1
   action leave(e: DragEvent)
@@ -61,6 +62,8 @@ engineTest.chromium('a test drags a landmark over a tile, drops it, and expects 
     shelfLeaves = shelfLeaves + 1
   action shelfOver(e: DragEvent)
     shelfOvers = shelfOvers + 1
+  action trapLeave(e: DragEvent)
+    leaves = leaves + range(neg).length
   view
     column
       box testId="tile" width=200 height=120 drop=took dropAccept="x-exact/landmark, x-exact/place" dropReject=["held"] dragenter=enter dragleave=leave
@@ -73,6 +76,10 @@ engineTest.chromium('a test drags a landmark over a tile, drops it, and expects 
         box testId="opening" width=100 height=60 drop=took dropAccept=childRule
       column width=200 height=120 dragenter=shelfEntered dragleave=shelfLeft dragover=shelfOver
         box testId="shut" width=100 height=60 drop=took dropAccept="none"
+      box testId="trap-reject" width=200 height=60 drop=took dropAccept="x-exact/landmark, x-exact/place" dropReject=["held"] dragleave=trapLeave
+        text "TrapReject"
+      column width=200 height=60 dragleave=trapLeave
+        box testId="trap-shut" width=100 height=40 drop=took dropAccept="none"
 `);
   writeFileSync(file, `test "a new landmark drops, and a held one is entered and refused"
   tap "tile" dragenter item "x-exact/landmark" "fuji"
@@ -120,6 +127,13 @@ test "the page reads a custom value only at the drop"
   tap "tile" dragenter item "x-exact/place" "p"
   tap "tile" drop item "x-exact/landmark" "fuji"
   expect state taken == "fuji"
+test "a refused step fails when a release dragleave action traps"
+  tap "trap-reject" drop item "x-exact/landmark" "held" refused
+test "a refused step fails when a nodrop release dragleave action traps"
+  tap "trap-shut" drop item "x-exact/landmark" "v" refused
+test "a refused step fails when a held drag dragleave action traps"
+  tap "trap-reject" dragenter item "x-exact/place" "old"
+  tap "bad" drop item "x-exact/landmark" "fuji" refused
 `);
   const root = fileURLToPath(new URL('..', import.meta.url));
   const compiler = join(process.env.CARGO_TARGET_DIR ?? join(root, 'target'), 'debug', 'contract');
@@ -164,6 +178,9 @@ test "the page reads a custom value only at the drop"
     expect(seen[10].filter((e) => e.startsWith('dragover:'))).not.toEqual([]);
     expect(seen[10].filter((e) => e.startsWith('dragover:') && e !== 'dragover:')).toEqual([]);
     expect(seen[10].filter((e) => e.startsWith('drop:'))).toEqual(['drop:fuji']);
+    expect(r.results[11].failures.join('\n')).toContain('took no drop');
+    expect(r.results[12].failures.join('\n')).toContain('took no drop');
+    expect(r.results[13].failures.join('\n')).toContain('took no drop');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

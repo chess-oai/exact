@@ -74,14 +74,21 @@ fn refusal(id: &str, message: String, span: Span) -> CompileError {
     }
 }
 
+fn has_ascii_ci(text: &str, needle: &[u8]) -> bool {
+    text.as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// A length the driver's style reader cannot resolve: `calc()` or `env()`,
 /// which the kernel lays out but the drawn box does not take.
 fn calculated(e: &Expr) -> bool {
+    let has = |s: &str| has_ascii_ci(s, b"calc(") || has_ascii_ci(s, b"env(");
     match e {
-        Expr::Str(s, _) => s.contains("calc(") || s.contains("env("),
-        Expr::Template(parts, _) => parts.iter().any(
-            |p| matches!(p, TemplatePart::Text(s) if s.contains("calc(") || s.contains("env(")),
-        ),
+        Expr::Str(s, _) => has(s),
+        Expr::Template(parts, _) => parts
+            .iter()
+            .any(|p| matches!(p, TemplatePart::Text(s) if has(s))),
         Expr::Ternary(_, a, b, _) => calculated(a) || calculated(b),
         _ => false,
     }
@@ -321,6 +328,28 @@ fn check_stmts(stmts: &[Stmt], errors: &mut Vec<CompileError>) {
     }
 }
 
+/// Verify that `entry.component` is the first component declared in `file`.
+pub(crate) fn check_component(
+    file: &File,
+    path: &std::path::Path,
+    entry: &crate::manifest::WatchEntry,
+) -> Result<(), CompileError> {
+    if file.components.first().map(|c| c.name.as_str()) == Some(entry.component.as_str()) {
+        return Ok(());
+    }
+    Err(CompileError {
+        pass: "watch",
+        id: "watch-component".to_owned(),
+        message: format!(
+            "app.json's watch.component is `{}`, which is not the first component of {}; make it the first, or name the first",
+            entry.component, entry.source
+        ),
+        span: Span::default(),
+        file: Some(path.to_path_buf().into_boxed_path()),
+        related: Box::default(),
+    })
+}
+
 /// Every refusal in a watch entry's file, each with the edit that admits it.
 pub fn check(file: &File) -> Result<(), Vec<CompileError>> {
     let mut errors = Vec::new();
@@ -456,6 +485,18 @@ mod tests {
         assert_eq!(ids(branched), ["watch-image"]);
         let tokened = "component A\n  view\n    column border=\"1px solid accent.fill\" background-image=\"linear-gradient(accent.fill, white)\"\n      column background-image=\"conic-gradient(accent.fill, white)\"\n        text \"hi\"\n";
         assert_eq!(ids(tokened), ["snapshot-gradient"]);
+        // CSS function names match in any ASCII case (#3478).
+        let upper = "component A\n  view\n    column width=\"CALC(100% - 8px)\" padding-top=\"ENV(safe-area-inset-top)\" background-image=\"CONIC-GRADIENT(accent.fill, white)\"\n      column background-image=\"REPEATING-LINEAR-GRADIENT(accent.fill, white)\"\n        column background-image=\"URL(accent.fill)\"\n          text \"hi\"\n";
+        assert_eq!(
+            ids(upper),
+            [
+                "watch-calc",
+                "watch-calc",
+                "snapshot-gradient",
+                "snapshot-gradient",
+                "snapshot-gradient",
+            ]
+        );
     }
 
     /// An app directory holding `files`, removed on drop.
@@ -563,26 +604,21 @@ mod tests {
         let src = "component Root\n  view\n    column role=\"listbox\" aria-label=\"Fruits\"\n      text \"Apple\" role=\"option\" aria-posinset=5 aria-setsize=100\n    column role=\"grid\" aria-rowcount=10\n      row role=\"row\" aria-rowindex=2\n        text \"A\" role=\"gridcell\"\n    table aria-rowcount=10\n      tr aria-rowindex=2\n        td\n          text \"A\"\n";
         let errs = check(&contract_syntax::parse(src).unwrap()).unwrap_err();
         let props: Vec<_> = errs.iter().filter(|e| e.id == "watch-prop").collect();
-        let (owed, boxes) = (
-            "expo/exact#2779",
+        let (watch, boxes) = (
+            "the watch driver does not draw this prop",
             "a grid built from boxes has no row numbers",
         );
         let expected = [
-            ("aria-posinset", owed),
-            ("aria-setsize", owed),
+            ("aria-posinset", watch),
+            ("aria-setsize", watch),
             ("aria-rowcount", boxes),
             ("aria-rowindex", boxes),
-            ("aria-rowcount", owed),
-            ("aria-rowindex", owed),
+            ("aria-rowcount", watch),
+            ("aria-rowindex", watch),
         ];
         assert_eq!(props.len(), expected.len(), "{errs:?}");
         for (e, (name, why)) in props.iter().zip(expected) {
-            assert!(
-                e.message.contains(name)
-                    && e.message.contains(why)
-                    && e.message.contains("label text"),
-                "{e}"
-            );
+            assert!(e.message.contains(name) && e.message.contains(why), "{e}");
         }
     }
 
@@ -744,5 +780,142 @@ component Root
         assert_eq!(ids(split_calc), ["watch-calc"]);
         let split_app = App::new(&[("watch.contract", split_calc)]);
         assert_eq!(split_app.compile("Root"), ["watch-calc"]);
+    }
+
+    #[test]
+    fn build_advised_reads_declared_watch_entry_with_watch_profile_and_warnings() {
+        let header_src = "\
+theme
+  AccentColor = \"#0066cc\"
+routes nav
+  home \"/\"
+component Root
+  state count = 0
+  action go
+    count = count + 1
+  view
+    main navigationKey=`${top(nav).id}`
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}`
+          header
+            text \"Car\" role=\"heading\" aria-level=1
+            progress
+          image \"symbol:sf/tram.fill\" width=16 height=16
+          button press=go
+            text \"Go\"
+";
+        let app = App::new(&[
+            (
+                "app.json",
+                r#"{"name":"W","app":{"id":"dev.exact.w","name":"W"},"host":{"web":{},"ios":{},"macos":{},"android":{}},"watch":{"source":"watch.contract","component":"Root"}}"#,
+            ),
+            ("app.contract", header_src),
+            ("watch.contract", header_src),
+        ]);
+        let watch_path = app.0.join("watch.contract");
+        let advised = crate::compile_path_advised(
+            &watch_path,
+            true,
+            contract_lower::Profile::Web,
+            contract_lower::MAX_WARNINGS,
+        );
+        let (compiled, warnings) = advised.compiled;
+        assert!(
+            compiled.is_ok(),
+            "watch entry builds through compile_path_advised without lower-header-item: {:?}",
+            compiled.err()
+        );
+        let warn_ids: Vec<&str> = warnings.iter().map(|w| w.id.as_str()).collect();
+        for forbidden in [
+            "header-item-left-out",
+            "lower-header-no-bar",
+            "lower-header-unplaced",
+            "forma-unreachable",
+            "style-undrawn",
+            "lower-symbol-platform",
+            "lower-web-unavailable-read",
+        ] {
+            assert!(
+                !warn_ids.contains(&forbidden),
+                "watch entry should not emit {forbidden}: {warnings:#?}"
+            );
+        }
+
+        // The main `app.contract` in the same app still enforces the iOS bar rule
+        // and reports the app's shipped-target warnings.
+        let main_advised = crate::compile_path_advised(
+            &app.0.join("app.contract"),
+            true,
+            contract_lower::Profile::Web,
+            contract_lower::MAX_WARNINGS,
+        );
+        let main_errs: Vec<String> = main_advised
+            .compiled
+            .0
+            .err()
+            .expect("app.contract refuses non-bar header item on iOS")
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert!(
+            main_errs.contains(&"lower-header-item".to_owned()),
+            "{main_errs:?}"
+        );
+        let main_warns: Vec<&str> = main_advised
+            .compiled
+            .1
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect();
+        assert!(
+            main_warns.contains(&"lower-symbol-platform"),
+            "main app still reports non-Apple SF symbol warning: {main_warns:?}"
+        );
+        assert!(
+            main_warns.contains(&"header-item-left-out"),
+            "main app still reports Android/macOS header-item-left-out: {main_warns:?}"
+        );
+
+        // Watch admission (`watch::check`) refuses a `canvas` even through `compile_path_advised`.
+        let bad_canvas = "component Root\n  view\n    canvas width=10\n";
+        let stdin_advised =
+            crate::with_contract_texts(vec![(watch_path.clone(), bad_canvas.to_owned())], || {
+                crate::compile_path_advised(
+                    &watch_path,
+                    true,
+                    contract_lower::Profile::Web,
+                    contract_lower::MAX_WARNINGS,
+                )
+            });
+        let err_ids: Vec<String> = stdin_advised
+            .compiled
+            .0
+            .err()
+            .expect("canvas refused in watch entry")
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(err_ids, ["watch-tag"]);
+
+        // Component mismatch is also refused via `compile_path_advised`.
+        let wrong_root = "component Other\n  view\n    text \"hi\"\n";
+        let mismatch =
+            crate::with_contract_texts(vec![(watch_path.clone(), wrong_root.to_owned())], || {
+                crate::compile_path_advised(
+                    &watch_path,
+                    true,
+                    contract_lower::Profile::Web,
+                    contract_lower::MAX_WARNINGS,
+                )
+            });
+        let mismatch_ids: Vec<String> = mismatch
+            .compiled
+            .0
+            .err()
+            .expect("wrong watch.component refused")
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(mismatch_ids, ["watch-component"]);
     }
 }

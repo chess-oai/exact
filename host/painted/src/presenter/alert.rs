@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 #[path = "alert_anchor.rs"]
 mod anchor_probe;
 mod hint;
+pub(in crate::presenter) use hint::PopoverDown;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Kind {
@@ -129,8 +130,10 @@ impl<D: DataSource> Presenter<D> {
     pub(super) fn dismissible_alert(&self) -> Option<&Open> {
         self.alerts.iter().rev().find(|a| self.is_dismissible(a))
     }
-    pub(super) fn first_dismissible_alert(&self) -> Option<&Open> {
-        self.alerts.iter().find(|a| self.is_dismissible(a))
+    pub(super) fn first_replacing_alert(&self, keep_modal: bool) -> Option<&Open> {
+        self.alerts
+            .iter()
+            .find(|a| self.is_dismissible(a) && !(keep_modal && a.modal))
     }
     pub(super) fn alert_root(&self) -> Option<ViewId> {
         self.active_alert()
@@ -157,7 +160,7 @@ impl<D: DataSource> Presenter<D> {
         (self.shape_surface_open() && (self.modal_surface_open() || !self.hint_holds(id)))
             || !self.alert_allows(id)
     }
-    /// Whether an alert or modal dialog is open, in the window slot or page.
+    #[cfg(test)]
     pub(super) fn alert_or_modal_open(&self) -> bool {
         let slot = self.top.open.as_ref();
         self.alert_inert() || slot.is_some_and(|o| o.kind == top::SurfaceKind::Alert || o.modal)
@@ -172,23 +175,19 @@ impl<D: DataSource> Presenter<D> {
                     && (s.has(BackgroundColor) || s.has(BackgroundImage))
             })
     }
+    /// Authored modal `<dialog>` without `role="alertdialog"`.
+    pub(super) fn plain_dialog(&self, id: Option<ViewId>) -> bool {
+        id.and_then(|id| self.host.kernel().node(id))
+            .is_some_and(|n| {
+                n.props.str(PropId::SemanticTag) == Some("dialog")
+                    && n.props.str(PropId::AccessibilityRole) != Some("alertdialog")
+            })
+    }
     /// Menu-roled popovers may mount rows on their opening `toggle` (#1877).
     pub(super) fn menu_role(&self, id: Option<ViewId>) -> bool {
         id.and_then(|id| self.host.kernel().node(id))
             .and_then(|n| n.props.str(PropId::AccessibilityRole))
             .is_some_and(|r| matches!(r, "menu" | "listbox"))
-    }
-    /// Refuse a painted non-menu popover when an alert or modal dialog blocks it.
-    pub(super) fn block_painted(&mut self, id: Option<ViewId>, name: &str, was: bool) -> bool {
-        let modal_open = was || self.alert_or_modal_open();
-        let windowed = self.has_windows() && !self.desktop_overlays();
-        if !modal_open || !windowed || !self.painted_surface(id, false) {
-            return false;
-        }
-        self.host.log(format!(
-            "popover \"{name}\" refused: an alert or a modal dialog is open"
-        ));
-        true
     }
     pub(super) fn open_holds_key(&self, key: NodeKey, id: ViewId) -> bool {
         let mut at = self.host.kernel().node(id);
@@ -236,7 +235,8 @@ impl<D: DataSource> Presenter<D> {
         if !modal {
             return (PopoverKind::of(&n).is_some()
                 && (!self.neutral_alerts()
-                    || n.props.str(PropId::AccessibilityRole) != Some("menu")))
+                    || n.props.str(PropId::AccessibilityRole) != Some("menu")
+                    || self.anchor_popover(id)))
             .then_some(Kind::Popover);
         }
         if n.props.str(PropId::SemanticTag) != Some("dialog")
@@ -300,7 +300,6 @@ impl<D: DataSource> Presenter<D> {
         }
         let anchor = invoker.and_then(|id| self.anchor_rect(id));
         let pointer = point;
-        let point = point.or_else(|| self.popover_inset_point(Some(key), modal));
         let pop_kind = (!modal).then(|| self.popover_kind(key)).flatten();
         debug_assert!(modal || pop_kind.is_some());
         let hint_anc = matches!(pop_kind, Some(PopoverKind::Hint | PopoverKind::Auto))
@@ -322,8 +321,10 @@ impl<D: DataSource> Presenter<D> {
             self.focus
                 .or(invoker)
                 .and_then(|id| self.host.kernel().node(id).map(|n| n.key))
-        } else if dismissible {
+        } else if modal {
             self.replace_surface(invoker, now)
+        } else if dismissible {
+            self.replace_popover_surface(invoker, now)
         } else {
             None
         };
@@ -394,7 +395,7 @@ impl<D: DataSource> Presenter<D> {
             invoker: invoker_key,
             anchor,
             reading_anchor: false,
-            point: if form { None } else { point },
+            point: if form { None } else { pointer },
             serial,
             key,
             restore,
@@ -442,14 +443,15 @@ impl<D: DataSource> Presenter<D> {
                     .is_some_and(|n| n.frame.width > 0. && n.frame.height > 0.)
             })
             .collect();
-        let autofocus = inside.iter().copied().find(|id| {
-            boxed.contains(id)
-                && self.focusable(*id)
-                && self.focus_refusal(*id).is_none()
+        self.extend_inline_boxes(&inside, &mut boxed);
+        let autofocus = inside.iter().copied().find(|cand| {
+            boxed.contains(cand)
+                && ((*cand == id && dialog) || self.focusable(*cand))
+                && self.focus_refusal(*cand).is_none()
                 && self
                     .host
                     .kernel()
-                    .node(*id)
+                    .node(*cand)
                     .is_some_and(|n| n.props.bool(PropId::Autofocus) == Some(true))
         });
         let error = match autofocus {
@@ -480,6 +482,7 @@ impl<D: DataSource> Presenter<D> {
                 self.host.log(e);
             }
         }
+        self.top.popover_down = None;
         self.queue_toggle(key, true);
         self.report_top_layer();
         self.back_changed();
@@ -640,7 +643,9 @@ impl<D: DataSource> Presenter<D> {
             .iter()
             .enumerate()
             .map(|(u, a)| {
-                let tracks = !a.modal && (a.anchor_flip.is_some() || a.point.is_none());
+                let tracks = !a.modal
+                    && (a.anchor_flip.is_some()
+                        || (self.alert_point(a).is_none() && !self.alert_inset_origin(a)));
                 let blocked = self
                     .invoker_id(a)
                     .filter(|_| tracks)
@@ -654,6 +659,22 @@ impl<D: DataSource> Presenter<D> {
                 self.host.log(e);
                 self.alert_close_key(key, self.host.now());
             }
+        }
+    }
+    /// Whether `open` places at its CSS `viewport_origin` (authored `right`/`bottom` or
+    /// `position-try-fallbacks: none`) rather than point-flipped (`at_point`).
+    fn alert_inset_origin(&self, open: &Open) -> bool {
+        open.anchor_flip.is_none()
+            && open.point.is_none()
+            && self.popover_authored_inset(Some(open.key), open.modal)
+    }
+    /// Context-click point for `open`, or its current computed `left`/`top` inset point.
+    fn alert_point(&self, open: &Open) -> Option<(f32, f32)> {
+        if open.anchor_flip.is_some() || self.alert_inset_origin(open) {
+            None
+        } else {
+            open.point
+                .or_else(|| self.popover_inset_point(Some(open.key), open.modal))
         }
     }
     /// Whether an anchored card's source, if it named one, is still on the
@@ -684,6 +705,8 @@ impl<D: DataSource> Presenter<D> {
         }
         let fresh = !self.display.attached() || self.display.submitting();
         let invoker = self.invoker_id(&self.alerts[idx]);
+        let current_point = self.alert_point(&self.alerts[idx]);
+        let current_inset = self.alert_inset_origin(&self.alerts[idx]);
         let open = &mut self.alerts[idx];
         let follows = open.anchor_flip.is_some();
         if follows && !fresh && open.placed.is_some() {
@@ -691,7 +714,7 @@ impl<D: DataSource> Presenter<D> {
             return Ok(());
         }
         let mut source = initial_source;
-        let wants_anchor = !follows && open.point.is_none();
+        let wants_anchor = !follows && current_point.is_none() && !current_inset;
         if let Some(invoker) =
             invoker.filter(|_| !blocked && !open.modal && (follows && fresh || wants_anchor))
         {
@@ -761,8 +784,12 @@ impl<D: DataSource> Presenter<D> {
                 .map_err(|e| format!("alert title: {e:?}"))?;
         }
         let anchor = self.alerts.iter().find(|a| a.key == key).and_then(|open| {
-            open.anchor
-                .filter(|_| !modal && !follows && open.point.is_none())
+            open.anchor.filter(|_| {
+                !modal
+                    && !follows
+                    && self.alert_point(open).is_none()
+                    && !self.alert_inset_origin(open)
+            })
         });
         if !modal && !follows && (anchor.is_none() || !self.host.kernel().is_top_layer(id)) {
             self.host
@@ -885,10 +912,11 @@ impl<D: DataSource> Presenter<D> {
         let Some(open) = self.alerts.iter().find(|a| a.key == key) else {
             return Ok(());
         };
-        let (serial, above_surface, open_point) = (
+        let (serial, above_surface, open_point, open_inset) = (
             open.serial,
             self.alert_stack(open) == Some(PopoverKind::Hint),
-            open.point,
+            self.alert_point(open),
+            self.alert_inset_origin(open),
         );
         let origin = if let Some(placed) = anchor_placed {
             let x = self
@@ -900,6 +928,11 @@ impl<D: DataSource> Presenter<D> {
                 open.anchor_flip = Some(fresh && placed.flipped);
             }
             (x, placed.y)
+        } else if open_inset {
+            self.host
+                .kernel()
+                .viewport_origin(id, self.viewport)
+                .unwrap_or((0., 0.))
         } else if let Some(point) = open_point {
             top::area::at_point(point, (f.width, f.height), self.viewport)
         } else if let Some(placement) = placement {
@@ -953,6 +986,11 @@ impl<D: DataSource> Presenter<D> {
             offset,
             title,
             scrim,
+            filter: if modal {
+                self.backdrop_filter(id)
+            } else {
+                None
+            },
         };
         if let Some(existing) = self.brush.alerts.iter_mut().find(|p| p.key == key) {
             *existing = picture;
@@ -997,6 +1035,21 @@ impl<D: DataSource> Presenter<D> {
             .mask
             .has(exact_kernel::StyleId::BackdropColor)
             .then(|| crate::paint::rgba(node.style.rare.backdrop_color.resolve(dark)))
+    }
+    /// The author's `::backdrop` filter beneath the modal dialog `id`, drawn
+    /// beneath its scrim (LLP 1035.001 D11).
+    pub(in crate::presenter) fn backdrop_filter(
+        &self,
+        id: ViewId,
+    ) -> Option<exact_kernel::style::BackdropFilter> {
+        let node = self.host.kernel().node(id)?;
+        let filter = &node.style.rare.backdrop_part_filter;
+        (node
+            .style
+            .mask
+            .has(exact_kernel::StyleId::BackdropPartFilter)
+            && !filter.is_none())
+        .then(|| filter.clone())
     }
     /// The platform's dim beneath a modal dialog.
     fn scrim(&self) -> [u8; 4] {
@@ -1216,27 +1269,6 @@ impl<D: DataSource> Presenter<D> {
             }
         })
     }
-    pub(super) fn alert_pointer(&mut self, x: f32, y: f32, now: f64) -> bool {
-        let Some(top) = self.dismissible_alert() else {
-            return false;
-        };
-        let (top_key, top_modal) = (top.key, top.modal);
-        let hit = self.hit(x, y);
-        if top_modal {
-            if hit.is_some_and(|id| self.open_holds_key(top_key, id)) {
-                return false;
-            }
-            if self.alert_light_dismiss() {
-                self.alert_close_request(now);
-            }
-            return true;
-        }
-        let target = hit.and_then(|id| self.popover_hit(id, false, 0, true));
-        if self.alert_light_dismiss() {
-            self.close_popovers_until(target, now);
-        }
-        self.alert_inert() && !hit.is_some_and(|id| self.alert_holds(id))
-    }
     /// Every open top-layer box's root and placement, in open order, split into
     /// those painted below and above the open non-modal shell surface `over`,
     /// plus the index of the frontmost modal dialog.
@@ -1300,6 +1332,7 @@ impl<D: DataSource> Presenter<D> {
     fn anchor_rect(&mut self, id: ViewId) -> Option<Rect4> {
         self.surface_row_rect(id)
             .or_else(|| self.box_of(id).map(|b| b.rect))
+            .or_else(|| self.bar_anchor_rect(id))
     }
     /// The sequential focus order, `(tabindex rank, tree position, view)`
     /// entries already sorted, with an open popover's stops, in their own
@@ -1379,7 +1412,7 @@ impl<D: DataSource> Presenter<D> {
         if modal {
             self.alert_close_request(self.host.now());
         } else {
-            self.alert_close_hints(None, 0, self.host.now());
+            self.close_popovers_until(None, self.host.now());
         }
         let dismissed = (!self.alerts.iter().any(|a| a.serial == serial)).then_some(serial);
         Some(Ok(

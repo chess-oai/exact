@@ -262,12 +262,15 @@ fn call_value(f: Stdlib, args: &[Value], env: &Env<'_>) -> Option<Value> {
         | Stdlib::Flat
         | Stdlib::FoldAccents => return None,
         Stdlib::Floor => Value::Number(num(0)?.floor()),
-        // `Math.sin`, `Math.cos`, `Math.cbrt` and `Math.atan2` through the
-        // pinned `libm`, so every native target computes the same bits (LLP 1003 §7).
+        // `Math.sin`, `Math.cos`, `Math.cbrt`, `Math.atan2` and `Math.exp` through
+        // the pinned `libm`, and IEEE-754 `Math.sqrt`, so every native target
+        // computes the same bits (LLP 1003 §7).
         Stdlib::Sin => Value::Number(exact_motion::math::sin(num(0)?)),
         Stdlib::Cos => Value::Number(exact_motion::math::cos(num(0)?)),
         Stdlib::Cbrt => Value::Number(exact_motion::math::cbrt(num(0)?)),
         Stdlib::Atan2 => Value::Number(exact_motion::math::atan2(num(0)?, num(1)?)),
+        Stdlib::Sqrt => Value::Number(exact_motion::math::sqrt(num(0)?)),
+        Stdlib::Exp => Value::Number(exact_motion::math::exp(num(0)?)),
         // @ref LLP 1102 §3.1, §3.2, §3.4 — `Math.ceil`, `Math.round`, a strict
         // `Number()`, and an age's calendar count.
         Stdlib::Ceil => Value::Number(num(0)?.ceil()),
@@ -861,6 +864,7 @@ mod tests {
             failed_mutations: &[],
             store_dependent_derives: &[],
             store_dependent_resources: (&[][..]).into(),
+            child_derives: None,
         };
         call(f, args, &env)
     }
@@ -1367,5 +1371,64 @@ mod tests {
             fold(&Value::str(&"a".repeat(max + 1))),
             Err(CallError::StringTooLong)
         );
+    }
+
+    /// LLP 1017.003 §Refused (2026-12-09, expo/exact#2786): ECMA-262 §21.3.2.32
+    /// (`Math.sqrt`) and §21.3.2.14 (`Math.exp`) special cases on the runner,
+    /// checked by exact bits so `+0.0` and `-0.0` stay distinct.
+    #[test]
+    fn sqrt_and_exp_match_ecma262_special_cases() {
+        let plan = exact_plan::builder::PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1)
+            .finish()
+            .unwrap();
+        let eval = |f: Stdlib, x: f64| -> f64 {
+            match eval_with(f, &[Value::Number(x)], &plan, None).unwrap() {
+                Value::Number(n) => n,
+                other => panic!("expected number, got {other:?}"),
+            }
+        };
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        for x in [
+            nan,
+            -1.0,
+            -0.0001,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1),
+            -inf,
+        ] {
+            assert!(eval(Stdlib::Sqrt, x).is_nan(), "sqrt({x})");
+        }
+        for (x, want) in [
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (inf, inf),
+            (1.0, 1.0),
+            (4.0, 2.0),
+            (9.0, 3.0),
+            (0.25, 0.5),
+            (2.0, std::f64::consts::SQRT_2),
+            (f64::from_bits(1), f64::from_bits(1).sqrt()),
+            (f64::MAX, f64::MAX.sqrt()),
+        ] {
+            assert_eq!(eval(Stdlib::Sqrt, x).to_bits(), want.to_bits(), "sqrt({x})");
+        }
+        assert!(eval(Stdlib::Exp, nan).is_nan());
+        #[allow(clippy::excessive_precision)]
+        let max_finite_exp = 709.782712893383973096;
+        for (x, want) in [
+            (0.0, 1.0),
+            (-0.0, 1.0),
+            (inf, inf),
+            (-inf, 0.0),
+            (1.0, exact_motion::math::exp(1.0)),
+            (-1.0, exact_motion::math::exp(-1.0)),
+            (max_finite_exp, exact_motion::math::exp(max_finite_exp)),
+            (710.0, inf),
+            (-745.0, exact_motion::math::exp(-745.0)),
+            (-746.0, 0.0),
+            (-1000.0, 0.0),
+        ] {
+            assert_eq!(eval(Stdlib::Exp, x).to_bits(), want.to_bits(), "exp({x})");
+        }
     }
 }

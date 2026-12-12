@@ -89,24 +89,18 @@ fn dispatch_lines<D: DataSource>(
         pending::Delta::FineLines { x, y, counts } => (x, y, counts, true),
         pending::Delta::Pixels(..) => unreachable!("line delta required"),
     };
-    let chain = presenter.scrollers_at(at.0, at.1).chain;
-    let (dx, dy) = notches((-x, -y), counts, &chain, presenter.viewport());
-    if fine {
-        presenter.touchpad_at(at.0, at.1, dx, dy);
-    } else {
-        presenter.wheel_at(at.0, at.1, dx, dy);
-    }
+    presenter.wheel_sized_at(at.0, at.1, fine, |chain, viewport| {
+        notches((-x, -y), counts, chain, viewport)
+    });
 }
 
-// winit gives `WM_MOUSEWHEEL`'s distance in notches (it divides by
-// `WHEEL_DELTA`). A notched wheel sends whole numbers and a precision touchpad
-// mostly fractions, so a fraction is taken for a touchpad's tick and a whole
-// number for a wheel's.
+// winit gives `WM_MOUSEWHEEL`'s distance in notches (dividing by `WHEEL_DELTA`).
+// When the window is focused, `Pending::classify_lines` pairs physical mouse
+// wheels (notched and high-resolution) with winit's `RIM_TYPEMOUSE` raw-input
+// wheel events, keeps whole-notch frames inside an active precision-touchpad
+// run as `FineLines`, and falls back to `whole_lines` otherwise (e.g. unfocused
+// hover-scroll or synthetic `WM_MOUSEWHEEL`).
 // https://learn.microsoft.com/windows/win32/inputdev/wm-mousewheel
-// The message does not say which device sent it: a high-resolution wheel's
-// fractions rest a snapping scroller as a touchpad's do, and a touchpad's tick
-// of exactly a notch is read as a wheel's. Chromium tells the devices apart by
-// reading the touchpad through Direct Manipulation.
 fn whole_lines(x: f32, y: f32) -> bool {
     x.fract() == 0. && y.fract() == 0.
 }
@@ -166,5 +160,7 @@ fn notches(
     )
 }
 
+#[cfg(test)]
+mod source_tests;
 #[cfg(test)]
 mod tests;

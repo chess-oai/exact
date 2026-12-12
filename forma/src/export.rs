@@ -220,9 +220,10 @@ fn rendered(h: Half) -> Wide {
             Some(Parsed::Wide(read)) => read,
             _ => w,
         },
-        // Its 8-bit bytes and alpha byte, as the plan carries it (`#rrggbbaa`),
-        // not the unquantised value.
-        Half::Legacy(c, _) => {
+        // Its 8-bit bytes and alpha byte, as the kernel holds it, not the
+        // unquantised value.
+        legacy => {
+            let (c, _) = legacy.legacy_parts().expect("a legacy colour");
             let mut w = Half::legacy(c).wide();
             w.alpha = (c.a * 255.0).round() / 255.0;
             w

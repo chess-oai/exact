@@ -47,7 +47,7 @@ extension NodeView {
         guard !presenter.tables.feeds.isEmpty else { return false }
         var above = superview
         while let view = above, !(view is NSTableView) {
-            if let cell = view as? TableRowCell { return cell.paintsSelection && cell.backgroundStyle == .emphasized }
+            if let cell = view as? TableRowCell { return cell.backgroundStyle == .emphasized && cell.paintsSelection }
             above = view.superview
         }
         return false
@@ -61,6 +61,7 @@ extension NodeView {
     /// (`applyCssVisibility`), written again with every style. Any other
     /// symbol's glyph is drawn, so one that stopped being a chevron shows.
     package func rowDisclosure(hidden: Bool) {
+        guard presenter?.symbolNodeCount ?? 1 > 0 else { return }
         func walk(_ view: NSView) {
             if let node = view as? NodeView, let leaf = node.symbolView {
                 let chevron = ["chevron.forward", "chevron.right"].contains(node.props["symbolName"] ?? "")

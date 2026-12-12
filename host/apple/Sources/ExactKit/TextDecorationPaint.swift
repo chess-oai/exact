@@ -228,14 +228,21 @@ enum TextDecorationPaint {
                            yUp: Bool, isUnderline: Bool) {
         let width = x1 - x0
         guard width > 0, t > 0, color.alpha > 0 else { return }
+        let clip = ctx.boundingBoxOfClipPath
+        guard !clip.isNull, !clip.isEmpty else { return }
+        let hasClipX = clip.minX.isFinite && clip.maxX.isFinite
+        let clipLeft = hasClipX ? clip.minX : x0
+        let clipRight = hasClipX ? clip.maxX : x1
         ctx.saveGState()
         defer { ctx.restoreGState() }
         let half = t / 2
         switch style {
         case .solid:
+            if hasClipX && (x1 < clipLeft || x0 > clipRight) { return }
             ctx.setFillColor(color)
             ctx.fill(CGRect(x: x0, y: centerY - half, width: width, height: t))
         case .double:
+            if hasClipX && (x1 < clipLeft || x0 > clipRight) { return }
             ctx.setFillColor(color)
             let step = t + max(1, t)
             if isUnderline {
@@ -253,7 +260,11 @@ enum TextDecorationPaint {
             let gap = max(1, 2 * t)
             let pitch = dash + gap
             var x = x0
-            while x < x1 {
+            if hasClipX, clipLeft - dash > x {
+                x += ceil((clipLeft - dash - x) / pitch) * pitch
+            }
+            let limit = hasClipX ? min(x1, clipRight) : x1
+            while x < limit {
                 let w = min(dash, x1 - x)
                 if w > 0 { ctx.fill(CGRect(x: x, y: centerY - half, width: w, height: t)) }
                 x += pitch
@@ -262,11 +273,20 @@ enum TextDecorationPaint {
             ctx.setFillColor(color)
             ctx.clip(to: CGRect(x: x0, y: centerY - half - 1, width: width, height: t + 2))
             if width <= t {
-                ctx.fillEllipse(in: CGRect(x: (x0 + x1) / 2 - half, y: centerY - half, width: t, height: t))
+                let diameter = min(width, t)
+                let radius = diameter / 2
+                let cx = (x0 + x1) / 2
+                if diameter > 0, !hasClipX || (cx + radius >= clipLeft && cx - radius <= clipRight) {
+                    ctx.fillEllipse(in: CGRect(x: cx - radius, y: centerY - radius, width: diameter, height: diameter))
+                }
             } else {
                 let pitch = max(2, 2 * t)
                 var cx = x0 + half
-                while cx - half < x1 {
+                if hasClipX, clipLeft - half > cx {
+                    cx += ceil((clipLeft - half - cx) / pitch) * pitch
+                }
+                let limit = hasClipX ? min(x1, clipRight) : x1
+                while cx - half < limit {
                     ctx.fillEllipse(in: CGRect(x: cx - half, y: centerY - half, width: t, height: t))
                     cx += pitch
                 }
@@ -274,17 +294,24 @@ enum TextDecorationPaint {
         case .wavy:
             let amp = max(1.0, t * 1.25)
             let halfPeriod = max(2.5, 2.5 * amp)
+            let period = 2 * halfPeriod
             let cp = halfPeriod * 0.3634
+            let pad = halfPeriod + t
+            var x = x0
+            if hasClipX, clipLeft - pad > x0 {
+                x = x0 + floor((clipLeft - pad - x0) / period) * period
+            }
+            let limit = hasClipX ? min(x1 + halfPeriod, clipRight + pad) : x1 + halfPeriod
+            guard x < limit else { return }
             ctx.clip(to: CGRect(x: x0, y: centerY - amp - t, width: width, height: (amp + t) * 2))
             ctx.setStrokeColor(color)
             ctx.setLineWidth(t)
             ctx.setLineCap(.round)
             ctx.setLineJoin(.round)
             ctx.beginPath()
-            var x = x0
             var sign: CGFloat = yUp ? 1 : -1
             ctx.move(to: CGPoint(x: x, y: centerY + sign * amp))
-            while x < x1 + halfPeriod {
+            while x < limit {
                 let nx = x + halfPeriod
                 let y0 = centerY + sign * amp
                 let y1 = centerY - sign * amp

@@ -409,3 +409,61 @@ fn a_key_at_a_range_fires_input_then_change_and_nothing_at_a_bound() {
     p.key_down("ArrowRight", p.host.now());
     assert_eq!(log(&p), "i100 c100 ");
 }
+
+/// A select whose `input` action clears its bound value to `""` (with no
+/// such option) or also disables the focused select (triggering `blur` and
+/// bubbling `focusout` before `change`) still runs its `change` action.
+#[test]
+fn a_selects_change_runs_when_input_clears_to_empty_or_disables_focused_select() {
+    let mut cleared = boot(
+        r#"component App
+  state pick = "a"
+  state log = ""
+  action on_input(v: string)
+    pick = ""
+    log = `${log}i:${v} `
+  action on_change(v: string)
+    log = `${log}c:${v} `
+  view
+    column width=300
+      select value=pick input=on_input change=on_change testId="pick"
+        option "A" value="a"
+        option "B" value="b"
+"#,
+    );
+    let pick = named(&cleared, "pick");
+    let reply = cleared.set_control_value(pick, "b").unwrap();
+    assert_eq!(log(&cleared), "i:b c: ");
+    assert!(reply.contains(r#""value":"""#), "{reply}");
+
+    let mut disabled = boot(
+        r#"component App
+  state pick = "none"
+  state off = false
+  state log = ""
+  action on_input(v: string)
+    pick = "none"
+    off = true
+    log = `${log}i:${v} `
+  action on_change(v: string)
+    log = `${log}c:${v} `
+  action on_blur
+    log = `${log}blur `
+  action on_out
+    log = `${log}out `
+  view
+    column width=300 focusout=on_out
+      select value=pick disabled=off input=on_input change=on_change blur=on_blur testId="pick"
+        option "Choose…" value="none" disabled=true
+        option "B" value="b"
+"#,
+    );
+    let pick = named(&disabled, "pick");
+    assert!(disabled
+        .set_focus(Some(pick), disabled.host.now())
+        .is_none());
+    let reply = disabled.set_control_value(pick, "b").unwrap();
+    assert_eq!(log(&disabled), "i:b blur out c:none ");
+    assert_eq!(disabled.focus, None);
+    assert!(reply.contains(r#""value":"none""#), "{reply}");
+}

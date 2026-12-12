@@ -46,19 +46,8 @@ component App
 - **After the name:** `reads`, `writes` or `destroys`; then `additive` (after `writes`: adds,
   never overwrites), `idempotent` (a repeat changes nothing), `closed` (touches only
   the app's data).
-- **Clauses**, in this order: `returns` (a faced tool's is a string, number or bool, else
-  `intents-face-type`), `fails when` (true after the action: `outcome: failed`), `available when`
-  (false: a call is refused, `reason: unavailable`; WebMCP also withdraws the tool, an App
-  Intent does not). An `enum` outside its list: `reason: arguments`.
-- **The face:** a parameter's `entity` names a kind of `intents.entities`. `doors` defaults
-  to `apple`, `android` (AppFunctions: not built yet) and `web`; a `destroys` tool's is
-  `apple` alone.
-- **On the web** a page registers its faced tools with `document.modelContext` once its script
-  runs. A route with no `activate=` that would otherwise wait for the reader is `idle` in an app
-  with a faced tool on the web door, so the tools are registered after load; a route that says
-  `activate=interaction` registers them only when its script starts (the pitfall's triggers).
-  `document.modelContext` exists only in a secure context: `https`, `localhost` or `127.0.0.1`,
-  not a LAN address over `http`. Chrome: `chrome://flags/#enable-webmcp-testing`, or
-  `--enable-features=WebMCP`; without it the page runs as before.
-- **Drive:** `bun exact.mjs agent web 'call addItem {"name":"Milk","aisle":"dairy","quantity":2}'
-  state`; `state.intents` lists the tools and each call's `outcome`. `call` is not a test step.
+- **Clauses**, in order: `returns` (string, number or bool for faced tools, else `intents-face-type`), `fails when` (`outcome: failed`), `available when` (false: `reason: unavailable`; WebMCP withdraws it, App Intents does not). Bad `enum`: `reason: arguments`.
+- **Siri & Shortcuts:** a `string` `returns` speaks via `ProvidesDialog` and returns to Shortcuts; `fails when` speaks its returned string. A parameter's `prompt` sets Siri's question; `apple.systemImage` sets the shortcut's SF Symbol; `apple.openOnFailure: true` offers to open the app on failure.
+- **Face:** parameter `entity` names an `intents.entities` kind; `doors` defaults to `apple`, `android` (not built yet) and `web` (`destroys`: `apple` alone).
+- **Web:** faced tools register with `document.modelContext` (secure contexts: `https`, `localhost`, `127.0.0.1`; Chrome: `--enable-features=WebMCP`). Unset `activate=` defaults to `idle`; `activate=interaction` waits for activation.
+- **Drive:** `bun exact.mjs agent web 'call addItem {"name":"Milk","aisle":"dairy","quantity":2}' state`; `state.intents` lists tools and outcomes.

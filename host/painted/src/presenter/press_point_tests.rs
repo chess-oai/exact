@@ -62,10 +62,10 @@ fn a_popover_opens_at_the_press_and_stays_in_the_window_by_its_edge() {
     assert_eq!((x, y), (30., 8.));
     p.close_surface(200.);
     p.frame();
-    // By the bottom-right corner: held inside the window.
+    // By the bottom-right corner: flips to the start side of the point, inside the window.
     let (x, y, w, h) = click(&mut p, 450., 290., 400.);
     assert!(x + w <= 480. && y + h <= 400., "{x},{y} {w}x{h}");
-    assert_eq!((x, y), (480. - w, 290.));
+    assert_eq!((x, y), (450. - w, 290.));
 }
 
 #[test]

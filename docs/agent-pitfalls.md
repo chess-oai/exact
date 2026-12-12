@@ -13,11 +13,13 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
 
 ## Component calculations
 
-- **A child derive still runs at every read.** Its body is compiled once per
-  use, without caching its value. Keep large calculations in a root derive
-  when readers should share the evaluated result. A binding's failing child
-  calculation unsets that binding; a root derive's failure refuses the commit.
-  (Instance expression tests and the form fixture pair, 2026-11-13.)
+- **A child derive caches per instance, lazily on first read.** Like a root
+  derive, it evaluates at most once per change of what it reads and gets its
+  own evaluation budget (both in views and in the component's actions). Because
+  it evaluates lazily on read rather than during settlement, a failing child
+  derive in a view binding unsets only that binding (and in an action refuses
+  that action), whereas a root derive's failure refuses the commit. Computed
+  prop arguments remain uncached at-read thunks.
 
 ## Layout
 
@@ -144,18 +146,12 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   `commandfor`/`command="close"`), or clear `draft` in the mutation's `then` or the dialog's
   `close` handler. (Feedback `b39da82a`, web and native hosts, 2026-11-19.)
 
-- **A dialog's `::backdrop` refuses `backdrop-filter` and `opacity`.** Symptom: writing
-  `backdrop-filter="blur(8px)"` or `opacity=0.5` inside a `dialog`'s `::backdrop` block
-  fails with `lower-unknown-attr`. Cause: `::backdrop` admits `background-color` alone,
-  with the colour's alpha as its opacity (LLP 1035.001 D11). Fix: set opacity in
-  `::backdrop`'s `background-color` alpha (for example `rgba(0, 0, 0, 0.4)`); for a blurred
-  backdrop, size the `dialog` to the window (`width="100%" height="100%" max-width="100%"
-  max-height="100%" background-color="transparent" border-radius=0`), set `::backdrop`'s
-  `background-color="transparent"`, place the dialog's content in a `view position="relative"
-  z-index=1`, and put `backdrop-filter` on a `view position="absolute" inset=0` beneath it
-  (`contract vocab ::backdrop`). On macOS, `backdrop-filter` samples only its parent's
-  subtree (the transparent `dialog`), so the page outside it stays sharp; use `::backdrop`'s
-  `background-color` to dim there. (#3622, web in Chromium, 2026-12-06.)
+- **A dialog's `::backdrop` refuses `opacity`.** Symptom: writing `opacity=0.5` inside a
+  `dialog`'s `::backdrop` block fails with `lower-unknown-attr`. Cause: the colour's alpha is
+  the backdrop's opacity (LLP 1035.001 D11). Fix: write the alpha in `::backdrop`'s
+  `background-color` (for example `rgba(0, 0, 0, 0.4)`). For a blurred backdrop, write
+  `backdrop-filter` in the same block (`contract vocab ::backdrop`). (#3622, web in Chromium,
+  2026-12-06.)
 
 - **A root with `min-height="100%"` and `overflow-y="auto"` does not scroll itself.**
   `min-height` lets the box grow with its in-flow content (CSS), so it has nothing to
@@ -720,6 +716,14 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   route's in-flow overflow: an ancestor's or the document's stops at a clip or a
   native block, and never moves content that stays in the route's box out of its
   padding. A fitting layout clears suppression.
+- **A `navigationKey` route scrolls on the web but expands to content height and stops
+  scrolling on Android, iOS, macOS, Linux, or Windows.** Cause: the route relies on
+  in-flow flex sizing (such as `position="relative" flex=1 min-height=0`) without
+  `position="absolute"` or a definite `height`. Native hosts lay each active route out
+  in its own block containing block, where `flex` and `flex-grow` with `height: auto`
+  have no effect, while the web still lays it out inside the parent flex container.
+  Fix: write `position="absolute" inset=0` or a definite `height` (such as
+  `height="100%"`) on the route. **Diagnosed:** the compiler warns (`lower-route-flex`).
 - **The root screen has no native bar, and the log says `navigationKey "0" matches no
   route`.** Cause: the list route is keyed by a name (`navigationKey="items"`, as the
   `list-detail` and `rest` patterns key it) while the root names the visit,
@@ -735,7 +739,9 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
 - **A sheet won't swipe down to dismiss.** It springs back (the log says "modal
   dismissal refused: …" and why). Cause: the sheet declares the root's `navigationBack`
   control and it is disabled, or the sheet has `closedby="none"`; a sheet with no such
-  control always swipes down (LLP 1115 D5). (`ModalIOS.swift`, `refusesDismissal`.)
+  control always swipes down (LLP 1115 D5). Each refused attempt runs the route's
+  `cancel=action`, which can open a save-or-discard `alertdialog` over the sheet.
+  (`ModalIOS.swift`, `refusesDismissal`.)
 - **A sheet's swipe down throws away the edit.** Cause: its Cancel is the root's
   `navigationBack` control (`id="back"`, as the examples name it), which a swipe down and
   the agent's `back` press, and this Cancel reverts. Fix: when a swipe down keeps the
@@ -992,7 +998,7 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
 - **A `dialog` with a literal `id` in a shared component or under a `for` fails the build (`lower-duplicate-id`).**
   Cause: tab stacks stay mounted, and a `dialog`'s `id` names one mounted dialog, as HTML `id`s are unique (LLP 1021).
   After component expansion, two `dialog` elements with the same literal `id` not on exclusive arms of one `if` or `match`, or a single literal-`id` `dialog` under a `for` (including a tab's stack `for e in t.stack`), can be mounted twice at once and are refused.
-  Fix: give each dialog its own `id` — pass `id: string` as a prop to a shared component, or under a `for` build it from the row's key such as ``id=`edit-${e.id}` `` and pass that string to `showModal`, `close` and `commandfor` — or move an app-wide `dialog` out of the repetition. Computed `id`s are never refused. (LLP 1021, #3364.)
+  Fix: give each dialog its own `id` — pass `id: string` as a prop to a shared component, or under a `for` build it from the row's key such as ``id=`edit-${e.id}` `` and pass that string to `showModal`, `close` and `commandfor` — or move an app-wide `dialog` out of the repetition. Computed `id`s are never refused; where two mounted elements end up with one, every host takes the first in tree order, as `document.getElementById` does, and an action's command journals the `id`. (LLP 1021, #3364.)
 
 ## Porting a React Native app
 
@@ -1562,10 +1568,11 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   and the character goes to the field that heard the key. (The docs site's
   search, 2026-12-03.) **Candidate diagnostic:** a `key` action that reaches
   `close`, `showModal` or `focus` on a path with no `preventDefault()`.
-- **The browser's menu opens over the app's own on a right-click.** On the web a
-  `contextmenu` action hides the browser's menu only by calling `preventDefault()`,
-  as a DOM listener does; an action that draws its own menu calls it. A
-  `contextPopover` on the node hides the browser's menu without the call. (expo/exact#2778.)
+- **The system's menu opens over the app's own on a right-click.** On the web and
+  macOS, and on Windows over a text field, a `contextmenu` action hides the
+  browser's or the system's menu only by calling `preventDefault()`, as a DOM
+  listener does; an action that draws its own menu calls it. A `contextPopover` on
+  the node hides that menu without the call. (expo/exact#2778.)
 - **A `Meta` shortcut does nothing on Windows.** Every host matches a chord as
   written, and on Windows `Meta` is the Windows key, whose chords the shell takes
   (Win+N is Notification Center), so `"Meta+N"` alone never fires there. List the
@@ -1770,6 +1777,16 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   (Authoring bench, LLP 1087, t2-todo on iOS: about 20 minutes, 2026-10-05.)
 
 ## Driving and testing
+
+- **A screen works under `clock data` but, on a device, reads one resource's
+  placeholder after another has answered.** Sources answer in no fixed order,
+  and a test that waits for all of them never sees the moment between. A view
+  that made a list from `window` once `live.active` was true made it from
+  `window`'s `else empty()` (an `estimated-item-height` of 0) when `live`
+  answered first, and the runner refused it. Reach that state with `hold source
+  feedWindow` leading the test: `window` stays pending in its placeholder while
+  `liveRow` answers, and `release source feedWindow` publishes the kept result
+  (native hosts; [grammar](contract-grammar.md#authored-tests)). (expo/exact#3073.)
 
 - **`bun test` fails on an `@exact/*` import with `Export named '…' not found in module '…/exact.json'`.**
   Capability packages export `./exact.json` from `package.json`, and Exact's build generates their
@@ -2003,7 +2020,8 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   A Windows frame shows `http`, `https`, `data`, `about` and `blob` URLs and pages
   under `assets/` and `deck/`; an `app:/` file, or a URL on `exact.invalid` (where
   Windows serves its frames), fires the frame's `error`, and a `partition` its
-  `navigateerror`.
+  `navigateerror`. Without the WebView2 runtime a frame draws nothing, and its
+  `error` says why.
 
 - **On Linux an `iframe` needs the system's WPE WebKit 2.54 or later.** Debian
   testing (forky) and unstable (sid) package it (`libwpewebkit-2.0-1`); Debian 13
@@ -2011,7 +2029,11 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   frame keeps its box, draws nothing, `tree` calls it `unavailable`, and the
   journal says why once. WebKit's sandbox (bubblewrap) must be allowed to make
   namespaces: in a container with Docker's default confinement the frame is
-  unavailable, and the journal says so. The guest loads on real time: drive it
+  unavailable, and the journal says so. Wherever a frame is unavailable, on
+  Windows too, its `error` fires with the journal's reason where `load` would
+  have: once when it mounts and again for each new `src`, whether or not it is
+  displayed. Handle `error=` to show a fallback instead of waiting for a `load`
+  that will not come. The guest loads on real time: drive it
   with `clock +N real`, not `clock settle`. The agent's `tap` and `type` act on the
   app, never on the guest; only the person's own pointer and keys reach it, and
   a press in a frame gives it the keyboard (Tab leaves a frame but does not
@@ -2498,7 +2520,10 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   Until then `getTools()` is empty. Leave `activate` unsaid on such a route: in an app with a faced
   tool on the web door, an undeclared route whose page would wait for the reader activates `idle`
   instead, and registers its tools once the page has loaded and is idle. (Exact Bistro, a WebMCP
-  demo site, 2026-11-12.)
+  demo site, 2026-11-12.) From Chrome 160 an agent may read a page's tools before `load`. An
+  `idle` page asks it, from its head, to wait until its tools register (at most 10 s, with
+  `document.modelContext.waitForToolsUntil`); an `interaction` page asks nothing, so an agent that
+  reads early finds no tools. (Exact Docs, 2026-12-10.)
 
 - **A Rust `else source()` row that cannot answer deterministically at build fails the web build.** The
   page loads a Rust module after its first frame, so the web build asks a fresh module session for `/`,
@@ -2936,11 +2961,13 @@ once, then reports it again only after its valid bindings disappear and return. 
   so manual `top`/`left` coordinates on the menu box are overridden or drift. Anchor
   the menu via `popovertarget` on its trigger button instead of explicit offsets.
 
-- **A `:hover` rule can override `:checked` or active button styling.** When a `:hover`
-  background or color shares specificity with (or follows) a selected/checked state, it
-  paints over the active state while the pointer stays on the control. Narrow hover
-  selectors with `:not(:checked)` or `:not([aria-pressed="true"])`, or omit custom
-  hover paint on platform controls.
+- **A `:hover` look paints over `:checked` while the pointer stays on the control.**
+  Because `:hover` composes over the base (which `:checked` folds into) and Contract
+  refuses compound or negated state parts such as `:hover:not(:checked)` (LLP 1121 D8),
+  express "hover unless selected" by choosing between two elements or a face child with
+  `if`/`else` (a conditional `class=` refuses arms whose `:hover` or `:focus-visible`
+  looks differ, `lower-state-class`, while working for base, `:checked`, `:disabled`,
+  or `:active` rows); omit custom hover paint on platform controls.
 
 - **Same-origin absolute `href` links open outside the router unless `target="_self"` is set.**
   A `link` with an `http(s)://` URL opens externally by default even on the same origin.

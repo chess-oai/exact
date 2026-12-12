@@ -13,6 +13,7 @@ component GlassPress
   state glassy = false
   state seen = false
   state groupShown = false
+  state faded = false
   action reveal
     revealed = true
   action makeGlass
@@ -21,6 +22,8 @@ component GlassPress
     seen = true
   action showGroup
     groupShown = true
+  action toggleFade
+    faded = not faded
   action add(k: string)
     added = added + k + ";"
   action addOn(k: string, on: bool)
@@ -83,3 +86,15 @@ component GlassPress
         text "Show"
       button press=showGroup testId="on-group"
         text "Group"
+      button press=toggleFade testId="on-fade"
+        text "Fade"
+      button press=toggleFade aria-label="Standalone glass" buttonStyle="glass" testId="standalone-glass-btn" opacity=(faded ? 0 : 1) pointer-events=(faded ? "none" : "auto") transition="opacity 200ms linear"
+        image "symbol:list"
+      button press=toggleFade aria-label="Standalone prominent glass" buttonStyle="prominent-glass" testId="standalone-prominent-btn" opacity=(faded ? 0 : 1) transition="opacity 200ms linear"
+        image "symbol:list"
+      box width=48 height=48 backgroundMaterial="glass" testId="standalone-glass-box" opacity=(faded ? 0 : 1) transition="opacity 200ms linear"
+      row testId="standalone-glass-ancestor" opacity=(faded ? 0 : 1) transition="opacity 200ms linear"
+        button press=toggleFade aria-label="Nested glass" buttonStyle="glass"
+          image "symbol:list"
+      button press=toggleFade buttonStyle="bordered" testId="standalone-bordered-btn" opacity=(faded ? 0 : 1) transition="opacity 200ms linear"
+        text "Bordered"

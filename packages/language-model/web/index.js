@@ -109,7 +109,7 @@ export function implementation({ changed, agent, now, foreground, log, invoke })
   // ---------------------------------------------------------------- sessions and turns
   const windowOf = s => agent ? agentWindow : s.window;
   const turnCost = t => (t.input == null ? 0 : cost(t.input)) + (t.reply == null ? 0 : cost(t.reply))
-    + t.calls.reduce((n, c) => n + cost(c.arguments + (c.result ?? '')), 0);
+    + t.calls.reduce((n, c) => n + cost((c.fullArguments ?? c.arguments) + (c.fullResult ?? c.result ?? '')), 0);
   const counted = s => (s.system == null ? 0 : cost(s.system)) + s.toolCost + s.turns.reduce((n, t) => n + turnCost(t), 0);
   const usage = s => s.platform?.contextUsage ?? s.platform?.inputUsage ?? counted(s);
   /** Evict the oldest whole turns until `extra` more fits (D6); false when even then it does not. */
@@ -160,11 +160,15 @@ export function implementation({ changed, agent, now, foreground, log, invoke })
     s.stale = true;
     s.creating = null;
   }
-  /** `session` becomes `s`'s browser session: its overflow marks `s`, and its window is `s`'s. */
+  /** `session` becomes `s`'s browser session: its overflow marks `s` and any active response, and its window is `s`'s. */
   function adoptPlatform(s, session) {
     s.platform = session;
     s.stale = false;
-    session.addEventListener?.('contextoverflow', () => { s.overflowed = true; });
+    session.addEventListener?.('contextoverflow', () => {
+      if (s.platform !== session) return;
+      s.overflowed = true;
+      if (s.responding) s.responding.overflowed = true;
+    });
     const window = session.contextWindow ?? session.inputQuota;
     if (window) s.window = window;
   }

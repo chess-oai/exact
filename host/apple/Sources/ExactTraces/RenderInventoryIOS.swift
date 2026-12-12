@@ -47,7 +47,6 @@ extension FrameSampler {
             guard !read.isHidden, shown > 0, layer.mask.map({ !$0.bounds.isEmpty }) ?? true else { return }
             mounted += 1
             let node = (layer.delegate as? NodeView).map { $0.props["testId"] ?? $0.props["id"].map { "#\($0)" } ?? "node \($0.id)" } ?? node
-            let inContent = inContent || (content != nil && layer === content)
             let rect = read === layer ? layer.convert(layer.bounds, to: root) : read.convert(read.bounds, to: root.presentation() ?? root)
             let visible = rect.intersection(clip)
             let drawn = !visible.isNull && visible.width > 0 && visible.height > 0
@@ -82,8 +81,10 @@ extension FrameSampler {
             let inner = read.masksToBounds ? clip.intersection(rect) : clip
             // A material's own layers (its backdrop, tint and overlays) are the material; its content view is the app's
             let contentView = material ? effect?.contentView.layer : nil
+            let atScroller = content != nil && layer === content
             for sublayer in layer.sublayers ?? [] {
-                walk(sublayer, node: node, inContent: inContent, clip: inner, opacity: shown,
+                let childInContent = inContent || (atScroller && scroller.map { isScrolledChild(sublayer, of: $0) } == true)
+                walk(sublayer, node: node, inContent: childInContent, clip: inner, opacity: shown,
                      inMaterial: inMaterial || (material && sublayer !== contentView))
             }
         }
@@ -147,6 +148,29 @@ extension FrameSampler {
     static let backdropClass: AnyClass? = nil
     static let portalClass: AnyClass? = nil
     #endif
+
+    /// Whether a direct sublayer of `scroller` scrolls with its content rather than staying pinned to its port
+    /// (UIKit's scroll edge effects, scroll indicators, a collection's background, a refresh control).
+    private static func isScrolledChild(_ sublayer: CALayer, of scroller: UIScrollView) -> Bool {
+        if let exact = scroller as? ScrollView, let content = exact.content { return sublayer === content.layer }
+        guard let view = sublayer.delegate as? UIView else { return true }
+        #if !os(tvOS)
+        if view is UIRefreshControl { return false }
+        #endif
+        if let collection = scroller as? UICollectionView {
+            if view === collection.backgroundView { return false }
+            return view is UICollectionReusableView || Bundle(for: type(of: view)) != uikitBundle
+        }
+        if let table = scroller as? UITableView {
+            if view === table.backgroundView { return false }
+            if view === table.tableHeaderView || view === table.tableFooterView { return true }
+        }
+        if Bundle(for: type(of: view)) != uikitBundle { return true }
+        return type(of: view) == UIView.self || view is UIVisualEffectView || view is UIImageView
+            || view is UILabel || view is UIControl || view is UIStackView || view is UIScrollView
+            || view is UICollectionReusableView || view is UITableViewCell || view is UITableViewHeaderFooterView
+    }
+    private static let uikitBundle = Bundle(for: UIScrollView.self)
 
     /// Whether `layer` is a backdrop or a portal layer, where this build can tell
     static func privateKinds(_ layer: CALayer) -> [String] {

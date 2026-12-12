@@ -350,49 +350,6 @@ final class TextRasterMacTests: XCTestCase {
         XCTAssertEqual(drawnIn(), engine.namespace, "so does a batch")
     }
 
-    /// A staged batch's paragraphs are drawn offstage before its reveal and
-    /// are outside the presenter's table meanwhile (`StagePlan`). A new text
-    /// namespace between its slices, or before the reveal's batch, draws
-    /// them again too.
-    func testAStagedBatchsParagraphsDrawAgainInANewTextNamespace() throws {
-        let boxes = FilteredBoxes(), make = BoxFilterLink.makeSet
-        BoxFilterLink.makeSet = { boxes }
-        defer { BoxFilterLink.makeSet = make }
-        let minimum = StagePlan.minimumOps
-        StagePlan.minimumOps = 10
-        defer { StagePlan.minimumOps = minimum }
-        let p = fixture(), engine = session.text
-        let rows = Array(UInt32(10)..<UInt32(16))
-        let ops: [[String: Any]] = rows.flatMap { id -> [[String: Any]] in [
-            ["op": "create", "id": id, "kind": "text", "props": ["text": "Row \(id)"]],
-            ["op": "frame", "id": id, "x": 0.0, "y": Double(id) * 20, "w": 20.0, "h": 20.0],
-        ] } + [["op": "children", "id": 1, "ids": [2, 3] + rows]]
-        let plan = try XCTUnwrap(p.stagePlan(wireBatch(ops)), "the batch is staged")
-        while !plan.preparedAll { p.prepare(plan, until: .infinity) }
-        let staged = rows.compactMap { plan.made[$0] }
-        XCTAssertEqual(staged.count, rows.count)
-        XCTAssertTrue(staged.allSatisfy { p.views[$0.id] == nil && !$0.canRasterText }, "AppKit draws them, outside the table")
-        // The namespace of the layout AppKit last drew each with.
-        func drawnIn(_ node: NodeView) -> Int? { node.displayIfNeeded(); return node.cachedTextLayout?.namespace }
-        XCTAssertTrue(staged.allSatisfy { drawnIn($0) == engine.namespace })
-
-        // Between slices, the session holds the plan (`ExactSession.stages`).
-        boxes.changes = []
-        session.stage = plan
-        engine.installPictureFonts([[(false, "monospace")]])
-        p.refreshVisibleText()
-        session.stage = nil
-        XCTAssertTrue(staged.allSatisfy { boxes.told($0) && drawnIn($0) == engine.namespace }, "a text pass draws them again")
-
-        boxes.changes = []
-        engine.installPictureFonts([[(false, "serif")]])
-        p.revealing = plan
-        p.apply(plan.reveal())
-        p.revealing = nil
-        XCTAssertTrue(staged.allSatisfy { boxes.told($0) && drawnIn($0) == engine.namespace }, "so does the reveal's batch")
-        XCTAssertTrue(staged.allSatisfy { p.views[$0.id] === $0 })
-    }
-
     /// A plan's commit replaces the session's engine and keeps its nodes. A
     /// fresh engine never takes its predecessor's namespace, so the released
     /// engine's late worker cannot take the replacement's job for its own.
@@ -539,6 +496,28 @@ final class TextRasterMacTests: XCTestCase {
         XCTAssertEqual(reused, 98, "only the first two labels need rasterization")
         XCTAssertEqual(RegionTextExecutor.queue.operationCount, queued, "cache hits submit no worker jobs")
         XCTAssertGreaterThan(scroll.contentView.bounds.minY, 0)
+    }
+
+    func testSmallPlainSDRTextSkipsParagraphSpecWhileHDRTextComputesHeadroom() throws {
+        let p = fixture()
+        let node = try XCTUnwrap(p.views[2])
+        node.dropTextRaster()
+        node.invalidateText()
+        node.frame.size = CGSize(width: 20, height: 20)
+        XCTAssertNil(node.cachedTextSpec)
+        XCTAssertTrue(node.textIsSmall)
+        XCTAssertFalse(node.wantsUpdateLayer)
+        XCTAssertNil(node.cachedTextSpec, "plain SDR textIsSmall skips building paragraphSpec()")
+
+        // Applying an HDR wide color clears cached headroom and promotes the label out of textIsSmall.
+        p.apply(wireBatch([[
+            "op": "style", "id": 2,
+            "style": ["text_color": ["c": [255.0, 255.0, 255.0, 255.0],
+                                     "cs": [["s": "srgb-linear", "v": [2.0, 2.0, 2.0, 1.0]]]]],
+        ]]))
+        XCTAssertGreaterThan(node.paragraphHeadroom(drawing: true), 1)
+        XCTAssertFalse(node.textIsSmall)
+        XCTAssertTrue(node.canRasterText)
     }
 }
 #endif

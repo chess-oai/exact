@@ -1207,6 +1207,7 @@ public final class ExactTracks {
         var changed = false
         for (key, old) in bindings where old.fact != next[key.tag]?[key.id]?[key.prop] {
             old.cause.revoke()
+            slots[key]?.presentation?.show(nil)
             bindings[key] = nil
             changed = true
         }
@@ -1266,6 +1267,7 @@ public final class ExactTracks {
         bindings.removeAll()
         for slot in slots.values { slot.retire()?.cancel() }
         slots.removeAll()
+        entries.removeAll()
     }
 
     /// The first matching presentation subscribes. Replacing it only changes where the node draws its reader.
@@ -1314,18 +1316,23 @@ public final class ExactTracks {
     }
 
     public init() {}
-    public func add(_ entry: ExactTrackEntry) { entries[entry.id] = entry }
+    public func add(_ entry: ExactTrackEntry) {
+        guard !ended else { return }
+        entries[entry.id] = entry
+    }
     public func lookup(_ id: String) -> ExactTrackEntry? { entries[id] }
     public func remove(_ id: String) { entries[id] = nil }
     public var all: [ExactTrackEntry] { Array(entries.values) }
     /// `consumer` joins track `id`, through its owner.
     public func subscribe(_ id: String, _ consumer: ExactTrackConsumer, start: Bool, origin: String = "app") throws -> ExactSubscription {
+        guard !ended else { throw ExactTrackError("NotFoundError") }
         applyBindings()
         guard let entry = entries[id], let owner = entry.owner else { throw ExactTrackError("NotFoundError") }
         return try owner.subscribe(id, consumer, start: start, cause: ExactTrackCause(origin))
     }
     /// `observer` watches track `id`, through its owner, taking no lease.
     public func observe(_ id: String, _ observer: ExactTrackConsumer) throws -> ExactSubscription {
+        guard !ended else { throw ExactTrackError("NotFoundError") }
         applyBindings()
         guard let entry = entries[id], let owner = entry.owner else { throw ExactTrackError("NotFoundError") }
         return try owner.observe(id, observer)
@@ -1431,6 +1438,31 @@ public final class ExactAudioSession {
     /// calls' session.
     public func callAudio(_ active: Bool) {
         _ = claimFn(active ? "call-activated" : "call-deactivated", [], false, { _ in })
+    }
+}
+
+/// Bounded reader for Apple's CMS-wrapped XML provisioning profiles (`embedded.mobileprovision` / `embedded.provisionprofile`).
+public enum ExactProvisioningProfile {
+    public static let maxBytes = 1024 * 1024
+    public enum ReadResult { case entitlements([String: Any]), missing, unreadable }
+
+    public static func read(at url: URL) -> ReadResult {
+        guard let handle = FileHandle(forReadingAtPath: url.path) else {
+            var status = stat()
+            return lstat(url.path, &status) != 0 && errno == ENOENT ? .missing : .unreadable
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxBytes + 1),
+              let entitlements = parse(data) else { return .unreadable }
+        return .entitlements(entitlements)
+    }
+
+    public static func parse(_ data: Data) -> [String: Any]? {
+        guard data.count <= maxBytes, let start = data.range(of: Data("<?xml".utf8)),
+              let end = data.range(of: Data("</plist>".utf8), in: start.upperBound..<data.endIndex),
+              let plist = try? PropertyListSerialization.propertyList(from: data[start.lowerBound..<end.upperBound], format: nil),
+              let entitlements = (plist as? [String: Any])?["Entitlements"] as? [String: Any] else { return nil }
+        return entitlements
     }
 }
 

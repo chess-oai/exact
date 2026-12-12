@@ -95,7 +95,9 @@ impl NodeArena {
             }
             _ => {
                 if let Some(text) = self.props[s].str(PropId::Text) {
-                    let shown = if self.markup(slot) == crate::text::Markup::Markdown {
+                    let shown = if self.markup(slot) == crate::text::Markup::Markdown
+                        || self.has_atoms(slot)
+                    {
                         text.into()
                     } else {
                         rows.hyphens.shown(crate::text::case::shown(
@@ -174,6 +176,7 @@ impl NodeArena {
         let hyphens = self.computed_source(slot, StyleId::Hyphens).hyphens;
         if self.node_types[slot as usize] != NodeType::Text
             || self.markup(slot) == crate::text::Markup::Markdown
+            || self.has_atoms(slot)
         {
             return Some(text.into());
         }
@@ -233,15 +236,58 @@ impl NodeArena {
         }
     }
 
+    /// Whether `leaf` or any ancestor up to and including `root` has `aria-hidden="true"`.
+    fn aria_hidden_within(&self, mut leaf: u32, root: u32) -> bool {
+        loop {
+            if self.props(leaf).bool(PropId::AccessibilityElementsHidden) == Some(true) {
+                return true;
+            }
+            if leaf == root {
+                return false;
+            }
+            let Some(parent) = self.parent(leaf) else {
+                return false;
+            };
+            leaf = parent;
+        }
+    }
+
     /// [`crate::NodeRef::read_runs`] of the paragraph at `slot`.
     pub(crate) fn read_runs(&self, slot: u32) -> Vec<Cow<'_, str>> {
+        self.collect_runs(slot, false)
+    }
+
+    /// Spoken words of the paragraph at `slot`: [`Self::read_runs`] with every
+    /// `aria-hidden` run (or run inside an `aria-hidden` ancestor) omitted.
+    pub(crate) fn spoken_runs(&self, slot: u32) -> Vec<Cow<'_, str>> {
+        self.collect_runs(slot, true)
+    }
+
+    fn collect_runs(&self, slot: u32, omit_aria_hidden: bool) -> Vec<Cow<'_, str>> {
         let (mut runs, mut leaves) = (Vec::new(), Vec::new());
         self.text_runs(slot, &mut runs);
         self.text_leaves(slot, &mut leaves);
         runs.into_iter()
             .zip(leaves)
             .map(|(run, leaf)| {
+                if omit_aria_hidden && self.aria_hidden_within(leaf, slot) {
+                    return "".into();
+                }
                 if run.inline.is_none() {
+                    let markdown = self.markup(leaf) == crate::text::Markup::Markdown;
+                    let atoms = self.has_atoms(leaf);
+                    if markdown || atoms {
+                        let markup_atoms = self.markup_atoms(leaf);
+                        if let Some(plain) = crate::text::read_markup(
+                            &run.text,
+                            markdown,
+                            markup_atoms.kinds,
+                            markup_atoms.faces,
+                            omit_aria_hidden,
+                        ) {
+                            return Cow::Owned(plain);
+                        }
+                    }
                     return run.text;
                 }
                 let props = self.props(leaf);
@@ -254,5 +300,87 @@ impl NodeArena {
                 props.str(PropId::AccessibilityLabel).unwrap_or("").into()
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_runs_flatten_inline_children() {
+        let mut arena = NodeArena::new();
+        let p = arena.alloc(1, NodeType::Text).unwrap();
+        let r1 = arena.alloc(2, NodeType::Text).unwrap();
+        let r2 = arena.alloc(3, NodeType::Text).unwrap();
+        arena.set_children(p, vec![r1, r2]);
+        arena.set_parent(r1, Some(p));
+        arena.set_parent(r2, Some(p));
+        arena.set_prop(r1, PropId::Text, "Hello ".into());
+        arena.set_prop(r2, PropId::Text, "world".into());
+        arena.style_mut(r2).font_size = 20.0;
+        let mut runs = Vec::new();
+        arena.text_runs(p, &mut runs);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text, "Hello ");
+        assert_eq!(runs[1].text, "world");
+        assert_eq!(runs[1].style.font_size, 20.0);
+        assert!(arena.is_inline_run(r1));
+        assert_eq!(arena.measure_owner(r2), p);
+        // An own `text` prop suppresses the children.
+        arena.set_prop(p, PropId::Text, "override".into());
+        let mut runs = Vec::new();
+        arena.text_runs(p, &mut runs);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "override");
+    }
+
+    #[test]
+    fn read_runs_and_press_face_read_markdown_through_linked_reader() {
+        fn stub_reader(
+            source: &str,
+            markdown: bool,
+            _kinds: &str,
+            _faces: &str,
+            spoken: bool,
+        ) -> String {
+            if markdown {
+                let plain = source.replace("**", "");
+                if spoken && plain == "Save (S)" {
+                    return "Save".into();
+                }
+                return plain;
+            }
+            source.to_owned()
+        }
+        crate::text::link_markup_reader(stub_reader);
+
+        let mut arena = NodeArena::new();
+        let button = arena.alloc(1, NodeType::Pressable).unwrap();
+        let label = arena.alloc(2, NodeType::Text).unwrap();
+        arena.set_children(button, vec![label]);
+        arena.set_parent(label, Some(button));
+        arena.set_prop(label, PropId::Markup, "markdown".into());
+        arena.set_prop(label, PropId::Text, "**Save**".into());
+
+        // `text_runs` keeps raw Markdown source for measure and paint.
+        let mut runs = Vec::new();
+        arena.text_runs(label, &mut runs);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "**Save**");
+
+        // `read_runs`, `spoken_runs`, and `press_face` read plain display text.
+        assert_eq!(arena.read_runs(label), vec![Cow::Borrowed("Save")]);
+        assert_eq!(arena.spoken_runs(label), vec![Cow::Borrowed("Save")]);
+        let face = arena.press_face(button).unwrap();
+        assert!(face.fits);
+        assert_eq!(face.title.as_deref(), Some("Save"));
+        assert_eq!(face.spoken_title, None);
+
+        // Spoken overrides propagate when spoken text differs from drawn text.
+        arena.set_prop(label, PropId::Text, "**Save** (S)".into());
+        let face = arena.press_face(button).unwrap();
+        assert_eq!(face.title.as_deref(), Some("Save (S)"));
+        assert_eq!(face.spoken_title.as_deref(), Some("Save"));
     }
 }

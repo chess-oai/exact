@@ -63,8 +63,16 @@ thread_local! {
 /// [`named`] for `plan` asked once and kept while the guard lives: an emit
 /// asks it once a bound row (`measures::map`, `map_name`).
 pub fn keep(plan: &Plan) -> Kept {
-    let names = reads(plan);
-    Kept(KEPT.with(|k| k.replace(Some((plan as *const Plan as usize, names)))))
+    let at = plan as *const Plan as usize;
+    let names = KEPT
+        .with(|k| {
+            k.borrow()
+                .as_ref()
+                .filter(|(p, _)| *p == at)
+                .map(|(_, v)| v.clone())
+        })
+        .unwrap_or_else(|| reads(plan));
+    Kept(KEPT.with(|k| k.replace(Some((at, names)))))
 }
 
 /// [`keep`]'s guard: what was kept before, restored.
@@ -119,10 +127,12 @@ fn reads(plan: &Plan) -> Vec<&'static str> {
             arms[b.0 as usize] = arm;
         }
     }
+    let mut seen =
+        std::collections::HashSet::<(exact_plan::Code, Option<exact_plan::ArmsId>)>::new();
     for (b, arm) in plan.bindings.iter().zip(arms) {
         let length = b.kind == BindingKind::Style
             && StyleId::from_bit(u32::from(b.id)).is_some_and(reads_length);
-        if !length {
+        if !length || !seen.insert((b.expr, arm)) {
             continue;
         }
         match returns(plan, plan.code(b.expr), arm) {
@@ -150,15 +160,30 @@ fn reads(plan: &Plan) -> Vec<&'static str> {
 /// that never uses it (B2 round 1, theme2: a release unchanged by the
 /// scale). Asked of the codec itself, with `1px`.
 pub fn reads_length(id: StyleId) -> bool {
-    use exact_kernel::style::theme::{admits, Kind};
-    if !admits(Kind::Length, id) {
-        return false;
-    }
-    let mut probe = exact_kernel::StyleProps::default();
-    probe
-        .set_dynamic(id, &exact_kernel::StyleValue::Text("1px".into()))
-        .is_ok()
-        && probe.mask.has(id)
+    static LENGTH_ROWS: std::sync::OnceLock<exact_kernel::StyleMask> = std::sync::OnceLock::new();
+    let mask = LENGTH_ROWS.get_or_init(|| {
+        use exact_kernel::style::theme::{admits, Kind};
+        exact_kernel::style::link_all();
+        let mut mask = exact_kernel::StyleMask::EMPTY;
+        for bit in 0..exact_kernel::StyleId::COUNT {
+            let Some(style) = StyleId::from_bit(bit as u32) else {
+                continue;
+            };
+            if !admits(Kind::Length, style) {
+                continue;
+            }
+            let mut probe = exact_kernel::StyleProps::default();
+            if probe
+                .set_dynamic(style, &exact_kernel::StyleValue::Text("1px".into()))
+                .is_ok()
+                && probe.mask.has(style)
+            {
+                mask.set(style);
+            }
+        }
+        mask
+    });
+    mask.has(id)
 }
 
 /// `text` trimmed as the page's lookup trims it (JavaScript's

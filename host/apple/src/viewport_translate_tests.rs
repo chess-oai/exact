@@ -72,7 +72,8 @@ fn boot_vp(p: &[u8], h: f32, mode: u8, ps: &[Patch<'_>]) -> (Host<NoData>, Strin
         Ok(())
     };
     let (mut host, batch) = Host::boot_stored_after_decode_mode(
-        b, NoData, m, ll, vp, None, e, None, None, None, None, "/", f, r, l, None, lk, None, i,
+        b, NoData, m, ll, vp, None, e, None, None, None, None, "/", f, r, l, None, lk, None, None,
+        i,
     )
     .unwrap();
     host.commit_boot();
@@ -80,7 +81,7 @@ fn boot_vp(p: &[u8], h: f32, mode: u8, ps: &[Patch<'_>]) -> (Host<NoData>, Strin
 }
 fn view_at(h: &mut Host<NoData>, s: Option<(f32, f32)>, (ins, sz): ViewOpt, at: f64) -> String {
     let (sc, o, at) = (Some(s), Default::default(), Some(at));
-    h.set_view_at(sc, ins, None, sz, None, None, None, &[], &[], o, at)
+    h.set_view_at(sc, ins, None, sz, None, None, None, None, &[], &[], o, at)
 }
 fn ops(b: &str) -> Vec<Json> {
     parse(b)["ops"].as_array().unwrap().clone()
@@ -100,7 +101,15 @@ fn looks(h: &Host<NoData>, b: &str, n: &str) -> (Vec<String>, Json) {
     let f = |o: &Json| o["id"] == v && ks.iter().any(|k| o["op"] == *k);
     let mut seen = Vec::from_iter(ops(b).into_iter().filter(f).map(|o| o.to_string()));
     seen.sort();
-    (seen, parse(&h.mirror[&v].style))
+    let mirror = h.mirror.get(&v).map(|m| m.style.as_ref()).unwrap_or("");
+    (
+        seen,
+        if mirror.is_empty() {
+            Json::Null
+        } else {
+            parse(mirror)
+        },
+    )
 }
 fn tr_y(h: &Host<NoData>, v: u32, tgt: bool) -> f64 {
     let k = motion_node(h.runner.kernel().node(v).unwrap().key);
@@ -264,7 +273,7 @@ fn table_a_and_b_match_origin_main_and_twin_px() {
         let got_vp = json!([h.viewport.0, h.viewport.1, vp.width, vp.height]);
         assert!(slots(&h) == row["slots"] && got_vp == row["viewport"]);
         // A screen that restates runs due timers before it, as a wider one does
-        // (`set_view_at`): its runner sees origin/main's widening cell
+        // (`set_view_at`): its runner sees the widening cell
         let want = if vc == 3 { parse(snap[cell - 16]) } else { row };
         assert!(want["runner_clock"] == h.runner.now_ms() && want["host_clock"] == h.now_ms);
         let eq = |(i, r): (_, &String)| pick(&batch_rec(r)) == pick(&want["batches"][i]);
@@ -430,31 +439,13 @@ fn consumers_keyframes_svg_paint_and_native_regions() {
             // One session at a time: `present` binds no roles (`QUEUE.md`)
             let twin = run(&scene(true, 0, anim), &[], false);
             assert_eq!(twin.0[9].1["text_color"], json!([255, 0, 0, 255]));
-            // With its background and its parent's fill settled, `inh` shows no paint of
-            // its own and keeps the parent's white, which the twin's commit re-sends as
-            // its rows' red (`QUEUE.md`): one style op more, and white from then on
-            let (mut want, mut want_later) = (twin.0.clone(), twin.1.clone());
-            // The twin's commit walks `par`'s settled white into `kid` and paints
-            // `kid`'s own red back over it in one batch (`present_colors`'s walk,
-            // `QUEUE.md`); the restate re-sends `par` alone and leaves `kid` be
-            want[9].0.retain(|o| !o.contains(r#""op":"style""#));
-            if anim == 1 && t0 == 100. {
-                let white = json!([255, 255, 255, 255]);
-                want[2].1["text_color"] = white.clone();
-                want_later[2].1["text_color"] = white;
-                let op =
-                    json!({"id": parse(&want[2].0[0])["id"], "op": "style", "style": want[2].1});
-                want[2].0.push(op.to_string());
-                want[2].0.sort();
-            }
             // A screen-only change is the twin's resize only at the pane's width
             for screen in [false, true].into_iter().filter(|s| !s || w == 400.) {
                 let (now, later, r) = run(&scene(false, 0, anim), &ps, screen);
                 let at = format!("anim {anim}, at {t1}, screen {screen}");
                 let end = 10 - usize::from(screen);
-                assert_eq!(now[..end], want[..end], "{at}");
-                // A pressed view's re-send at its region's promotion is slice 2 (`QUEUE.md`)
-                assert_eq!(later[1..end], want_later[1..end], "{at} + 600");
+                assert_eq!(now[..end], twin.0[..end], "{at}");
+                assert_eq!(later[..end], twin.1[..end], "{at} + 600");
                 let pending = anim == 1 || w > 400.;
                 assert!(r == twin.2 && r.1 .0 == 300. && r.0[0].is_empty() == pending);
             }
@@ -707,5 +698,74 @@ fn rem_translate_and_press_translate_follow_root_font_size() {
     assert_eq!(
         style_of(&scaled, sw).unwrap()["press_translate"],
         json!([20, 12])
+    );
+}
+
+#[test]
+fn authored_viewport_translate_and_press_follow_resize() {
+    let plan = compile(
+        r#"component App
+  action go
+    let x = 1
+  view
+    column width="100%" height="100%"
+      view press=go testId="card" width=40 height=40 translate="1rem 50vh"
+        :active
+          translate = "5vw 10dvh"
+"#,
+    );
+    let (mut h, boot) = boot_vp(&plan, 200., 0, &[]);
+    let card = id(&h, "card");
+    assert_eq!(presents(&boot, card), vec![(16., 100.)]);
+    assert_eq!(
+        style_of(&boot, card).unwrap()["press_translate"],
+        json!([20, 20])
+    );
+    let taller = view_at(&mut h, Some((800., 600.)), (None, None), 100.);
+    assert_eq!(presents(&taller, card), vec![(16., 300.)]);
+    assert_eq!(
+        style_of(&taller, card).unwrap()["press_translate"],
+        json!([40, 60])
+    );
+    let scaled = h.set_root_font_size(24.);
+    assert_eq!(presents(&scaled, card), vec![(24., 300.)]);
+}
+
+#[test]
+fn native_content_region_restates_press_translate_in_pending_and_current() {
+    let plan = compile(
+        r#"component App
+  action go
+    let x = 1
+  view
+    column width="100%" height="100%"
+      view id="o" width="100%" height=200 overflow="hidden"
+        view id="c" width="100%" height="100%"
+          text "hello"
+          button "R" testId="rbtn" height=20 press=go
+            :active
+              translate="0px 10vh"
+        text id="p" "Loading"
+"#,
+    );
+    // Boot in native content region mode: region starts pending (unpromoted).
+    let (mut h, _) = boot_vp(&plan, 200., 2, &[]);
+    let rbtn = id(&h, "rbtn");
+    // Restate while the native content region is still pending, then promote.
+    let _ = view_at(&mut h, Some((400., 600.)), (None, None), 100.);
+    let promoted = settle_region(&mut h);
+    assert_eq!(
+        style_of(&promoted, rbtn).unwrap()["press_translate"],
+        json!([0, 60]),
+        "pending region must promote with restated press_translate: {promoted}"
+    );
+    // Now the region is current: restate again and verify the current region updates.
+    let res = view_at(&mut h, Some((400., 800.)), (None, None), 200.);
+    let updated = settle_region(&mut h);
+    let current_style = style_of(&updated, rbtn).or_else(|| style_of(&res, rbtn));
+    assert_eq!(
+        current_style.unwrap()["press_translate"],
+        json!([0, 80]),
+        "current region must rebuild with restated press_translate: res={res} updated={updated}"
     );
 }

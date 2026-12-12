@@ -99,7 +99,7 @@ export function workspaceManifest(root) {
 export function keptProducts({ root, cache: name, env, tools = [], skip = [], label }) {
   if (typeof Bun === 'undefined') return () => ({ find: () => null, keep: () => false, keepAgain: () => null });
   const cache = resolve(env.HOME ?? homedir(), '.cache/exact', name);
-  const reads = () => Object.entries(env).filter(([k]) => READS.test(k)).sort();
+  const reads = (spec) => Object.entries(env).filter(([k]) => READS.test(k) && (!spec?.toolchain || k !== 'RUSTUP_TOOLCHAIN')).sort();
   // Every configuration file Cargo would read for a build in the checkout: each
   // ancestor's `.cargo/config` and `.cargo/config.toml`, then Cargo's home's.
   const ancestors = []; for (let dir = root; ; dir = dirname(dir)) { ancestors.push(dir); if (dirname(dir) === dir) break; }
@@ -109,11 +109,11 @@ export function keptProducts({ root, cache: name, env, tools = [], skip = [], la
   const group = (spec) => {
     const toolchain = spec.toolchain ? [`+${spec.toolchain}`] : [];
     if (!rustcs.has(spec.toolchain)) rustcs.set(spec.toolchain, spawnSync('rustc', [...toolchain, '-vV'], { cwd: root, env, encoding: 'utf8' }).stdout);
-    return sha(JSON.stringify([1, spec.crate, ...(spec.group ?? []), rustcs.get(spec.toolchain), closure(spec.crate), workspaceManifest(root), configs.map(text), reads(), tools])).slice(0, 24);
+    return sha(JSON.stringify([1, spec.crate, ...(spec.group ?? []), rustcs.get(spec.toolchain), closure(spec.crate), workspaceManifest(root), configs.map(text), reads(spec), tools])).slice(0, 24);
   };
   /** What a checkout that took an entry saw of its inputs: while that is unchanged, the search is not repeated. */
   const glance = (kept, spec) => sha(JSON.stringify([[spec.crate, spec.group ?? [], spec.toolchain ?? null], kept.files.map(([file]) => seen(resolve(root, file))), kept.env.map(([k]) => env[k] ?? null),
-    ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml'].map(file => seen(resolve(root, file))), configs.map(seen), seen(resolve(env.RUSTUP_HOME ?? resolve(homedir(), '.rustup'), 'settings.toml')), reads(), tools]));
+    ['Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml'].map(file => seen(resolve(root, file))), configs.map(seen), seen(resolve(env.RUSTUP_HOME ?? resolve(homedir(), '.rustup'), 'settings.toml')), reads(spec), tools]));
   /** The product's inputs from Cargo's dep-info, relative to the checkout; `null` when one is outside it. */
   const inputs = (spec) => {
     const line = (text(spec.depInfo) ?? '').split('\n').find(l => l.includes(': '));

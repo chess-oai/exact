@@ -58,7 +58,7 @@ extension MenuHost {
     }
 
     package func isConfirmation(_ pop: NodeView) -> Bool {
-        pop.props["popover"] != nil && pop.props["accessibilityRole"] == "alertdialog"
+        pop.popoverKind != nil && pop.popoverKind != .hint && pop.props["accessibilityRole"] == "alertdialog"
     }
     /// A chooser shows as a popover
     func closes(_ row: NodeView, _ pop: NodeView) -> Bool { presenter?.invocation(of: row)?.closes(pop, modally: false) ?? false }
@@ -99,7 +99,8 @@ extension MenuHost {
     /// and enablement as presented. A reused row given another provider
     /// ends the menu rather than dispatching under its old title.
     func valid(_ owner: Confirmation) -> Bool {
-        guard let source = owner.source, let pop = owner.popover, invokes(source, pop, requiringTarget: owner.invoked, bubbled: owner.bubbled), isConfirmation(pop),
+        guard let source = owner.source, let pop = owner.popover, invokes(source, pop, requiringTarget: owner.invoked, bubbled: owner.bubbled),
+              pop.platformMayDismiss, isConfirmation(pop),
               presentation(of: pop) == owner.presentation else { return false }
         return owner.actions.allSatisfy { presented(owner, $0) }
     }
@@ -122,7 +123,7 @@ extension MenuHost {
             item.owner = row
             item.target = self
             item.representedObject = Choice(owner, index)
-            item.state = row.props["accessibilityChecked"] == "true" ? .on : .off
+            item.state = row.menuItemState
             item.isEnabled = entry.enabled
             item.image = image(of: row)
             // A destructive action reads red, as NSAlert's does; dimmed when it cannot be chosen.

@@ -544,3 +544,30 @@ fn a_transition_added_inside_a_block_plays() {
     let mid = layout(&host.tick(500.0), box_id).expect("it moves");
     assert_ne!(mid[2], 0.0, "its width grows over the second: {mid:?}");
 }
+
+/// LLP 1063 D6: showing a `display: none` box and turning its layout
+/// transition on in the same commit treats it as first seen rather than
+/// growing it from a zero-size box at its parent's origin.
+#[test]
+fn showing_a_hidden_box_with_layout_transition_in_one_commit_does_not_grow_from_zero() {
+    let mut host = boot_source(
+        "component App\n  state shown = false\n  state wide = false\n  action reveal\n    shown = true\n  action widen\n    wide = true\n  view\n    column\n      button \"Reveal\" press=reveal testId=\"reveal\"\n      button \"Widen\" press=widen testId=\"widen\"\n      view testId=\"box\" display=(shown ? \"flex\" : \"none\") width=(wide ? 220 : 120) height=50 -exact-layout-transition=(shown ? \"1s linear\" : \"none\")\n",
+    );
+    let box_id = view(&host, "box").unwrap();
+    let reveal = host.dispatch_at(view(&host, "reveal").unwrap(), Event::Press, 0.0);
+    let mid = host.tick(500.0);
+    for batch in [&reveal, &mid] {
+        assert!(
+            layout(batch, box_id).is_none_or(|v| v == [0.0; 4]),
+            "shown box must not grow from zero: {batch}"
+        );
+    }
+
+    // Once visible, a subsequent size change animates as usual.
+    let _ = host.dispatch_at(view(&host, "widen").unwrap(), Event::Press, 1000.0);
+    let mid_wide = layout(&host.tick(1500.0), box_id).expect("later resize moves");
+    assert!(
+        (mid_wide[2] + 50.0).abs() < 1e-3,
+        "halfway from 120 to 220: {mid_wide:?}"
+    );
+}

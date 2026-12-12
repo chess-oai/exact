@@ -13,6 +13,7 @@ pub type Wall = std::rc::Rc<dyn Fn() -> f64>;
 pub(super) struct LiveClock {
     wall: Option<Wall>,
     wheel_time: Option<f64>,
+    hit_time_s: Option<f64>,
 }
 
 impl LiveClock {
@@ -27,6 +28,9 @@ impl LiveClock {
     }
     pub(super) fn wheel_time(&self) -> Option<f64> {
         self.wheel_time
+    }
+    pub(super) fn hit_time_s(&self) -> Option<f64> {
+        self.hit_time_s
     }
 }
 
@@ -54,7 +58,13 @@ impl<D: DataSource> Presenter<D> {
             || self.stage_moving();
         let pass_before = self.host.kernel().layout_stamp().2;
         let height_before = self.host.height_owner();
+        let vis_before = self.host.visibility_generation;
         let (layout, paint) = self.host.tick_effects(now_ms);
+        if self.host.visibility_generation != vis_before {
+            if let Some(error) = self.blur_disabled_now() {
+                self.host.log(error);
+            }
+        }
         if layout {
             self.note_motion_layout(pass_before, self.host.height_owner().or(height_before));
         }
@@ -82,10 +92,21 @@ impl<D: DataSource> Presenter<D> {
         self.settle_wheel_zooms();
         self.step_glides(now_ms);
         self.step_zooms(now_ms);
+        self.settle_stage_shift(self.host.now());
         if let Some(error) = self.deliver_scroll_ends() {
             self.host.log(error);
         }
         self.dirty |= paint || animating || (display && self.host.canvas_wants_frame());
+        if let Some(error) = self.focus_landed() {
+            self.host.log(error);
+        }
+        if !self.dirty
+            && self
+                .lowered_svg_hover_due_ms()
+                .is_some_and(|due| due <= self.live_time().unwrap_or_else(|| self.host.now()))
+        {
+            self.follow_pointer();
+        }
     }
 
     /// Android's painted loop: defer an ordinary timer behind a waiting paint,
@@ -141,7 +162,9 @@ impl<D: DataSource> Presenter<D> {
         }
         self.release_overdue();
         // Asked on every turn: a replaced reader ends flights with no tick after.
-        self.focus_landed();
+        if let Some(error) = self.focus_landed() {
+            self.host.log(error);
+        }
         date_error.or(error)
     }
 
@@ -210,16 +233,46 @@ impl<D: DataSource> Presenter<D> {
         release_overdue: bool,
     ) -> (Option<String>, bool, bool) {
         let (needs_apply, focus_yield) = (advanced.needs_apply, self.host.has_focus_yield());
+        let committed = !advanced.receipts.is_empty() || advanced.error.is_some();
         let (e, paint) = self.host.advanced(advanced);
         self.dirty |= paint || extra_dirty;
-        if release_overdue {
-            self.release_overdue();
-        }
-        let after = self.finish_commit();
+        let released = release_overdue && self.release_overdue();
+        let idle = self.host.acts.settling
+            && !committed
+            && !paint
+            && !extra_dirty
+            && !released
+            && !focus_yield
+            && self.focus_state.pending.is_none()
+            && !self.owes_before_input();
+        let after = if idle {
+            // A sequence's own wake queues sounds with no commit.
+            self.host.drain_outputs();
+            None
+        } else {
+            self.finish_commit()
+        };
         if focus_yield || self.focus_state.pending.is_some() {
             self.finish_removed_commit();
         }
         (e.or(after), needs_apply, focus_yield)
+    }
+
+    /// Whether a commit's finish has something to do that the next input can observe, though no
+    /// commit landed: hand out the runner's work, ask again what waits parked, report a list's
+    /// rest, deliver what came into view, move the focus, or step a drag.
+    fn owes_before_input(&mut self) -> bool {
+        self.host.runner().has_host_work()
+            || !self.parked.is_empty()
+            || self.collection.pending() && !self.collection.hold
+            || !self.host.runner_mut().intersect_due().is_empty()
+            || self.host.flights.landed
+            || self.autofocus_waits()
+            || self
+                .focus
+                .is_some_and(|id| self.focus_fixup(id) || self.in_hidden_mover(id))
+            || (self.group.is_some() || self.arrange.is_some())
+            || self.drag_over_window()
     }
 
     fn finish_advance_tail(&mut self) -> Option<String> {
@@ -252,6 +305,35 @@ impl<D: DataSource> Presenter<D> {
         if done.is_none() {
             self.host.log(Self::fire_limit_error());
         }
+    }
+
+    /// Drain overdue work up to `now_ms` before a dialog's `cancel` action, even under
+    /// `defer_recovery`, advancing the cutoff as a live clock moves so `Event::Cancel` runs
+    /// directly rather than being held behind a due `change()` task.
+    pub(super) fn drain_due_for_cancel(&mut self, now_ms: f64) -> f64 {
+        let mut cutoff = now_ms.max(self.host.now());
+        if !cutoff.is_finite() {
+            return cutoff;
+        }
+        let done = self.step_budgeted(|p| {
+            let before = cutoff;
+            if !p.host.runner().timer_due_ms().is_some_and(|d| d <= cutoff) {
+                return Some(());
+            }
+            let (error, yielded) = p.not_the_persons(|p| p.advance_yielding(cutoff));
+            let failed = error.is_some();
+            if let Some(error) = error {
+                p.host.log(error);
+            }
+            cutoff = cutoff.max(p.host.now());
+            let more = yielded
+                || (cutoff > before && p.host.runner().timer_due_ms().is_some_and(|d| d <= cutoff));
+            (!more || failed || p.host.runner().is_poisoned()).then_some(())
+        });
+        if done.is_none() {
+            self.host.log(Self::fire_limit_error());
+        }
+        cutoff
     }
 
     /// A key's target is the focus left by the preceding input and any due timers.
@@ -415,20 +497,33 @@ impl<D: DataSource> Presenter<D> {
 
     /// The `then`s an agent's input settled, the clock unmoved (LLP 1012 §2).
     pub fn land_then(&mut self) -> (f64, Option<String>) {
+        let (clock, error, _) = self.land_clock(false);
+        (clock, error)
+    }
+
+    pub(crate) fn land_clock(&mut self, data: bool) -> (f64, Option<String>, bool) {
         for _ in 0..=64 {
             let mut needs_apply = false;
+            let mut landing = false;
             let (landed, err) = self.clock_steps(false, |p| {
-                let a = p.host.runner_mut().land_then();
+                let runner = p.host.runner_mut();
+                let a = if data {
+                    runner.land_due(exact_runner::DueMode::Data)
+                } else {
+                    runner.land_then()
+                };
                 needs_apply = a.needs_apply;
+                landing = a.stopped_on_request;
                 (p.host.advanced(a).0, false, needs_apply)
             });
             if err.is_some() || !needs_apply {
-                return (landed, err);
+                return (landed, err, landing);
             }
         }
         (
             self.host.now(),
             Some("clock land exceeded 64 apply yields".into()),
+            false,
         )
     }
 
@@ -453,6 +548,18 @@ impl<D: DataSource> Presenter<D> {
         let previous = self.live_clock.wheel_time.replace(at_ms);
         let out = f(self);
         self.live_clock.wheel_time = previous;
+        out
+    }
+
+    /// Run `f` with hit-time sampling of reader-played transforms anchored at `now_ms`.
+    pub(super) fn with_hit_time<T>(&mut self, now_ms: f64, f: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = now_ms
+            .is_finite()
+            .then(|| self.live_clock.hit_time_s.replace(now_ms / 1000.0));
+        let out = f(self);
+        if let Some(prev) = previous {
+            self.live_clock.hit_time_s = prev;
+        }
         out
     }
 
@@ -494,8 +601,6 @@ impl<D: DataSource> Presenter<D> {
     pub(super) fn give_clock(&mut self) {
         self.clock_generation = self.clock_generation.wrapping_add(1);
         self.host.flights.enabled = self.brush.backend() == "canvas";
-        self.brush
-            .set_box_transform(self.host.box_transform_enabled());
         // Without a live clock the rule stays as the boot or a takeover left it.
         if self.live_clock.is_some() {
             self.dirty |= self.host.frame_clock(self.presents);
@@ -576,12 +681,17 @@ impl<D: DataSource> Presenter<D> {
             return (None, false);
         }
         let pending = self.host.runner().waits();
-        if pending.frame.held || pending.update.held || pending.scrollend.held {
-            self.admit_timer_waits(now, false);
+        let wait_error = if pending.frame.held || pending.update.held || pending.scrollend.held {
+            self.admit_timer_waits(now, false)
+        } else {
+            None
+        };
+        if wait_error.is_some() || self.host.runner().now_ms() > now {
+            return (wait_error, false);
         }
         let waits = self.host.runner().waits();
         if !waits.idle.held {
-            return (None, false);
+            return (wait_error, false);
         }
         let idle = exact_runner::IdleObservation {
             scrolling: !self.timers_hidden && self.scroll_activity(),
@@ -616,15 +726,16 @@ impl<D: DataSource> Presenter<D> {
                 .reduce(f64::min),
         };
         if !idle.allows(now) {
-            return (None, false);
+            return (wait_error, false);
         }
         let batch = self
             .host
             .runner_mut()
             .release_waits(exact_runner::WaitKinds::IDLE, now);
         let (result, needs_apply, _) = self.finish_advanced(batch.advanced, false, false);
-        self.idle_timer_retry = result.is_none() && self.host.runner().waits().idle.held;
-        (result, needs_apply)
+        let error = wait_error.or(result);
+        self.idle_timer_retry = error.is_none() && self.host.runner().waits().idle.held;
+        (error, needs_apply)
     }
 
     /// Schedule another turn without waiting for a deadline or reply.

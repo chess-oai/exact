@@ -64,7 +64,7 @@ extension MenuHost {
         }
         // Undecided till it has a size: its region is told before it is laid out
         guard !popover.bounds.isEmpty else { return nil }
-        guard !entry.substitutesMenu, entry.ancestor == nil, !popover.isHidden, popover.props["popover"] != "manual",
+        guard !entry.substitutesMenu, entry.ancestor == nil, !popover.isHidden, entry.stack != nil,
               popover.props["accessibilityRole"] != "menu", !Self.edits(popover),
               let presenter, let window = presenter.viewport.window, layer.window === window, KeysCover.shows(layer),
               let opener = entry.source.flatMap({ presenter.views[$0] }), opener.glassBody != nil,
@@ -136,7 +136,7 @@ final class KeysCover {
               editor.isFirstResponder, presenter.keyboardEditor === editor,
               menus?.lifts(entry) == true, entry.popover === popover,
               entry.source.flatMap({ presenter.views[$0] }) === opener, opener.incarnation == openerIncarnation,
-              popover.props["popover"] != "manual", popover.props["accessibilityRole"] != "menu", !MenuHost.edits(popover),
+              entry.stack != nil, popover.props["accessibilityRole"] != "menu", !MenuHost.edits(popover),
               let sample = KeyboardSampleIOS.existing(in: window)?.sample, sample.docked, Self.near(sample.frame, frame),
               KeyboardWindow.showing(sample.frame, over: window) === keys else { return false }
         return keys.alpha == (isLaid ? 0 : 1)

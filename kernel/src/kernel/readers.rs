@@ -73,8 +73,14 @@ pub(crate) struct Readers {
 
 impl Readers {
     /// Record what `slot`'s own style, now `style` and before `old`, reads
-    /// and declares.
-    pub(crate) fn update(&mut self, slot: u32, old: &StyleProps, style: &StyleProps) {
+    /// and declares, together with its state looks' container-unit reads.
+    pub(crate) fn update(
+        &mut self,
+        slot: u32,
+        old: &StyleProps,
+        style: &StyleProps,
+        looks: &[(u8, StyleProps)],
+    ) {
         let differs = |id| {
             old.mask.has(id) != style.mask.has(id)
                 || style.mask.has(id) && old.get(id) != style.get(id)
@@ -103,6 +109,7 @@ impl Readers {
                 .iter_specs()
                 .any(|(_, spec)| spec.is_container());
         }
+        container |= looks_read_container(looks);
         let (declaring, capture_components) = if style.mask.has(StyleId::SafeAreaProperties) {
             let own = owner::declarations(style);
             // A capture of a native target's insets reads them where it is declared
@@ -145,6 +152,17 @@ impl Readers {
         };
         put(&mut self.declaring, slot, declaring);
         put(&mut self.observing, slot, capture_components != 0);
+    }
+
+    /// Update `slot`'s container-reader membership after its state looks change.
+    pub(crate) fn update_looks(
+        &mut self,
+        slot: u32,
+        style: &StyleProps,
+        looks: &[(u8, StyleProps)],
+    ) {
+        let container = style_reads_container(style) || looks_read_container(looks);
+        put(&mut self.container, slot, container);
     }
 
     pub(crate) fn forget(&mut self, slot: u32) {
@@ -523,6 +541,26 @@ impl Changes {
         }
         Some(names)
     }
+}
+
+fn style_reads_container(style: &StyleProps) -> bool {
+    for id in style.mask.intersect(owner::calc_rows()).iter() {
+        let row = style.get(id);
+        if calc::reads_plain_container(&row) || calc::in_row(row).any(|c| c.reads_container()) {
+            return true;
+        }
+    }
+    !style.relative.is_empty()
+        && style
+            .relative
+            .iter_specs()
+            .any(|(_, spec)| spec.is_container())
+}
+
+fn looks_read_container(looks: &[(u8, StyleProps)]) -> bool {
+    looks.iter().any(|(_, p)| {
+        !p.relative.is_empty() && p.relative.iter_specs().any(|(_, spec)| spec.is_container())
+    })
 }
 
 #[cfg(test)]

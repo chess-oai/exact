@@ -377,3 +377,160 @@ fn keyboard_inset_lengths_travel_the_wire() {
         assert_eq!(resolved, want, "{text}");
     }
 }
+
+/// Updating `SessionUpdate::keyboard` before `update_owner` under `overlays-content`
+/// must not wipe owner observation readouts, so `var(--exact-keyboard-inset-bottom)`
+/// readers inside an owner still owe a layout and update immediately.
+#[test]
+fn session_keyboard_inset_preserves_owner_observation_invalidation() {
+    use exact_kernel::{BlockAxis, HostBlock, OwnerUpdate};
+
+    let mut kernel = Kernel::with_monospace();
+    let mut root_style = StyleProps::default();
+    root_style
+        .set_dynamic(StyleId::Width, &StyleValue::Text("100%".into()))
+        .unwrap();
+    root_style
+        .set_dynamic(StyleId::Height, &StyleValue::Text("100%".into()))
+        .unwrap();
+    let mut route_style = StyleProps::default();
+    route_style
+        .set_dynamic(StyleId::Width, &StyleValue::Text("100%".into()))
+        .unwrap();
+    route_style
+        .set_dynamic(StyleId::Height, &StyleValue::Text("100%".into()))
+        .unwrap();
+    route_style
+        .set_dynamic(StyleId::Display, &StyleValue::Text("flex".into()))
+        .unwrap();
+    route_style
+        .set_dynamic(StyleId::FlexDirection, &StyleValue::Text("column".into()))
+        .unwrap();
+    route_style
+        .set_dynamic(
+            StyleId::JustifyContent,
+            &StyleValue::Text("flex-end".into()),
+        )
+        .unwrap();
+    let mut probe_style = StyleProps::default();
+    probe_style
+        .set_dynamic(
+            StyleId::PaddingBottom,
+            &StyleValue::Text("var(--exact-keyboard-inset-bottom, 5px)".into()),
+        )
+        .unwrap();
+    let mut inner_style = StyleProps::default();
+    inner_style
+        .set_dynamic(StyleId::Height, &StyleValue::Number(20.0))
+        .unwrap();
+    let ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        },
+        Op::SetStyle {
+            id: 1,
+            patch: Box::new(root_style),
+        },
+        Op::CreateView {
+            id: 2,
+            node_type: NodeType::View,
+        },
+        Op::SetStyle {
+            id: 2,
+            patch: Box::new(route_style),
+        },
+        Op::CreateView {
+            id: 3,
+            node_type: NodeType::View,
+        },
+        Op::SetStyle {
+            id: 3,
+            patch: Box::new(probe_style),
+        },
+        Op::CreateView {
+            id: 4,
+            node_type: NodeType::View,
+        },
+        Op::SetStyle {
+            id: 4,
+            patch: Box::new(inner_style),
+        },
+        Op::SetChildren {
+            id: 3,
+            children: vec![4],
+        },
+        Op::SetChildren {
+            id: 2,
+            children: vec![3],
+        },
+        Op::SetChildren {
+            id: 1,
+            children: vec![2],
+        },
+        Op::AttachRoot { id: 1 },
+    ];
+    kernel.apply(0, 1, &ops).unwrap();
+    kernel
+        .set_host_block(
+            2,
+            Some(HostBlock {
+                tactic: Default::default(),
+                width: BlockAxis::Is(400.0),
+                height: BlockAxis::Is(800.0),
+            }),
+        )
+        .unwrap();
+    kernel
+        .update_session(SessionUpdate {
+            keyboard: KeyboardReport::Dismissed,
+            keyboard_policy: Some(KeyboardPolicy::OverlaysContent),
+            ..Default::default()
+        })
+        .unwrap();
+    kernel
+        .update_owner(
+            2,
+            OwnerUpdate {
+                band: Some([0.0; 4]),
+                keyboard: KeyboardReport::Dismissed,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    kernel
+        .compute_layout(1, Offer::definite(400.0, 800.0))
+        .unwrap();
+    assert!((kernel.node(3).unwrap().frame.height - 20.0).abs() < 0.5);
+
+    let shown = KeyboardReport::Shown(Keyboard {
+        frame: [0.0, 540.0, 400.0, 260.0],
+        docked: true,
+    });
+    let session_owed = kernel
+        .update_session(SessionUpdate {
+            keyboard: shown,
+            keyboard_policy: Some(KeyboardPolicy::OverlaysContent),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!session_owed);
+    let owner_owed = kernel
+        .update_owner(
+            2,
+            OwnerUpdate {
+                band: Some([0.0; 4]),
+                keyboard: shown,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        owner_owed,
+        "owner keyboard update must still owe layout after session keyboard_inset update"
+    );
+    kernel
+        .compute_layout(1, Offer::definite(400.0, 800.0))
+        .unwrap();
+    assert!((kernel.node(3).unwrap().frame.height - 280.0).abs() < 0.5);
+}

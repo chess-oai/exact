@@ -126,11 +126,89 @@ fn the_accessibility_sizes_are_ios_bodies_of_28_and_more() {
     assert_eq!(shown(&r), "large", "primed before boot");
     r.set_root_font_size(33.0).unwrap();
     assert_eq!(shown(&r), "large", "told again");
+    badge_wraps_at_ax5_under_ios_metrics();
     screen_reader_and_rotation();
     set_column(Column::Web);
     let mut r = boot();
     r.set_root_font_size(40.0).unwrap();
     assert_eq!(shown(&r), "standard", "no such fact on the web");
+}
+
+/// Issue #3985: under iOS AX5 Dynamic Type (53 pt body, 43 pt caption1), a
+/// wide `Badge` wraps inside its 370 pt padded row across every branch rather
+/// than overflowing a 402 pt viewport.
+fn badge_wraps_at_ax5_under_ios_metrics() {
+    use exact_kernel::{NodeType, Offer};
+    let dir = Scratch::new(format!("exact2-ax5-badge-{}", std::process::id()));
+    let path = dir.join("app.contract");
+    std::fs::write(
+        &path,
+        r#"use Badge from "exact:content"
+component App
+  view
+    column testId="root" width=402 padding=16 gap=12 box-sizing="border-box"
+      row testId="orange" gap=8 align-items="center"
+        Badge(label="Awaiting courier pickup", tint=some("-exact-system-orange"))
+      row testId="accent" gap=8 align-items="center"
+        Badge(label="Awaiting courier pickup", tint=some("AccentColor"))
+      row testId="neutral" gap=8 align-items="center"
+        Badge(label="Awaiting courier pickup", tint=none)
+      row testId="red" gap=8 align-items="center"
+        Badge(label="Awaiting courier pickup", tint=some("-exact-system-red"))
+      row testId="word" gap=8 align-items="center"
+        Badge(label="Supercalifragilisticexpialidocious", tint=some("-exact-system-blue"))
+"#,
+    )
+    .unwrap();
+    let plan = contract::bake(contract::compile_path(&path).unwrap(), NoData).unwrap();
+    let mut kernel = Kernel::with_monospace();
+    kernel.set_root_font_size(53.0).unwrap();
+    let mut r = Runner::boot(plan, NoData, kernel, Default::default(), "/").unwrap();
+    for contrast in [
+        exact_runner::Contrast::NoPreference,
+        exact_runner::Contrast::Custom,
+    ] {
+        r.set_preferences(exact_runner::Preferences {
+            contrast,
+            ..Default::default()
+        })
+        .unwrap();
+        let k = r.kernel_mut();
+        let root = k.node_by_key(k.find_by_test_id("root")[0]).unwrap().id;
+        k.compute_layout(root, Offer::definite(402.0, 2400.0))
+            .unwrap();
+        let k = r.kernel();
+        for id in ["orange", "accent", "neutral", "red", "word"] {
+            let row = k.node_by_key(k.find_by_test_id(id)[0]).unwrap();
+            let outer = k.node(row.children()[0]).unwrap();
+            let cap = k.node(outer.children()[0]).unwrap();
+            let label = k.node(*cap.children().last().unwrap()).unwrap();
+            assert_eq!(label.node_type, NodeType::Text);
+            assert!(
+                outer.frame.width <= 370.5 && cap.frame.width <= 370.5,
+                "{contrast:?} {id}: overflows 370 pt row: outer={:?} cap={:?}",
+                outer.frame,
+                cap.frame
+            );
+            assert!(
+                label.frame.x >= cap.frame.x
+                    && label.frame.x + label.frame.width <= cap.frame.x + cap.frame.width + 0.5
+                    && label.frame.height > 60.0,
+                "{contrast:?} {id}: did not wrap inside capsule: cap={:?} label={:?}",
+                cap.frame,
+                label.frame
+            );
+            if id == "accent" && contrast == exact_runner::Contrast::NoPreference {
+                let tint = k.node(cap.children()[0]).unwrap();
+                assert!(
+                    (tint.frame.height - cap.frame.height).abs() <= 0.5,
+                    "tint overlay matches wrapped capsule height: tint={:?} cap={:?}",
+                    tint.frame,
+                    cap.frame
+                );
+            }
+        }
+    }
 }
 
 fn screen_reader_and_rotation() {

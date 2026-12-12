@@ -121,3 +121,142 @@ pub(super) fn mark_sites<S: Source>(
         }
     }
 }
+
+/// Mirror `routes.js` `isDialogFrame`: a modal/popover route (or its single wrapper child) whose
+/// first rendered child is an unauthored heading+button `header` with at most one non-layer sibling.
+fn is_dialog_frame<S: Source>(src: &S, children: &[ViewId], sites: &SortedSet<ViewId>) -> bool {
+    let mut visible = children
+        .iter()
+        .copied()
+        .filter(|&c| src.facts(c).is_some_and(|n| !n.node_type.is_metadata()));
+    let Some(first) = visible.next() else {
+        return false;
+    };
+    let Some(first_node) = src.facts(first) else {
+        return false;
+    };
+    if first_node.props.str(PropId::SemanticTag) != Some("header") {
+        return false;
+    }
+    if sites.contains(&first)
+        || first_node.style.appearance == exact_kernel::Appearance::None
+        || site_header(src, first)
+    {
+        return false;
+    }
+    let (mut has_heading, mut has_button) = (false, false);
+    for child in src.children(first).iter().copied() {
+        let Some(n) = src.facts(child) else {
+            continue;
+        };
+        if n.node_type.is_metadata() {
+            continue;
+        }
+        let tag = super::tag_of(&n, false);
+        let is_heading = matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            || n.props.str(PropId::AccessibilityRole) == Some("heading");
+        if is_heading {
+            has_heading = true;
+        } else if tag == "button" {
+            has_button = true;
+        } else {
+            return false;
+        }
+    }
+    if !has_heading || !has_button {
+        return false;
+    }
+    let mut bodies = 0u32;
+    for sibling in visible {
+        let Some(n) = src.facts(sibling) else {
+            continue;
+        };
+        if n.props.str(PropId::SemanticTag) == Some("dialog")
+            || n.props.get(PropId::Popover).is_some()
+        {
+            continue;
+        }
+        bodies += 1;
+        if bodies > 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Mark a route with `navigationBar="transparent"` and its first live child `<header>` (when not
+/// drawn as written) so server-rendered pages paint the bar clear over its content before the
+/// runtime measures `--exact-bar-height` (`routes.js` `clearBar`, `neutral.css`). Returns the
+/// attribute value for `data-exact-bar-route` (`"ssr"` unless the header wrote `margin-bottom`,
+/// else `""`) and records the same mark for the header's `data-exact-clear`.
+pub(super) fn mark_clear_bar<S: Source>(
+    src: &S,
+    node: &NodeFacts<'_>,
+    children: &[ViewId],
+    sites: &SortedSet<ViewId>,
+    clear_bars: &mut SortedMap<ViewId, &'static str>,
+) -> Option<&'static str> {
+    if node.props.str(PropId::NavigationKey).is_none()
+        || node.props.str(PropId::NavigationBack).is_some()
+        || node.props.str(PropId::NavigationBar) != Some("transparent")
+    {
+        return None;
+    }
+    let first = children
+        .iter()
+        .copied()
+        .find(|&c| src.facts(c).is_some_and(|n| !n.node_type.is_metadata()))?;
+    let header = src.facts(first)?;
+    if header.props.str(PropId::SemanticTag) != Some("header")
+        || sites.contains(&first)
+        || (header.style.written.has(exact_kernel::StyleId::Appearance)
+            && header.style.appearance == exact_kernel::Appearance::None)
+        || site_header(src, first)
+    {
+        return None;
+    }
+    let value = if header
+        .style
+        .written
+        .has(exact_kernel::StyleId::MarginBottom)
+    {
+        ""
+    } else {
+        "ssr"
+    };
+    clear_bars.insert(first, value);
+    Some(value)
+}
+
+/// Mark modal/popover routes with `data-exact-dialog-frame` (`route` or `box` + `inner` on the
+/// wrapper child) on SSR pages, matching `navigation/routes.js` `syncDialogFrame` (#3648).
+pub(super) fn mark_dialog_frame<S: Source>(
+    src: &S,
+    id: ViewId,
+    node: &NodeFacts<'_>,
+    children: &[ViewId],
+    sites: &SortedSet<ViewId>,
+    frames: &mut SortedMap<ViewId, &'static str>,
+) {
+    if !matches!(
+        node.props.str(PropId::NavigationPresentation),
+        Some("modal" | "popover")
+    ) {
+        return;
+    }
+    if is_dialog_frame(src, children, sites) {
+        frames.insert(id, "route");
+        return;
+    }
+    let first = children
+        .iter()
+        .copied()
+        .find(|&c| src.facts(c).is_some_and(|n| !n.node_type.is_metadata()));
+    if let Some(box_id) = first {
+        let box_children = src.children(box_id);
+        if is_dialog_frame(src, &box_children, sites) {
+            frames.insert(id, "box");
+            frames.insert(box_id, "inner");
+        }
+    }
+}

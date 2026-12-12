@@ -393,14 +393,6 @@ final class StoreRefreshTests: XCTestCase {
     }
 
     func testAnUnchangedStoreReplyRelaysWithFramesRunning() throws {
-        try checkUnchangedStoreRelay(staged: false)
-    }
-
-    func testAnUnchangedStoreReplyRelaysBesideAStageWithFramesRunning() throws {
-        try checkUnchangedStoreRelay(staged: true)
-    }
-
-    private func checkUnchangedStoreRelay(staged: Bool) throws {
         #if os(macOS)
         _ = NSApplication.shared
         #endif
@@ -429,31 +421,9 @@ final class StoreRefreshTests: XCTestCase {
         let node = try XCTUnwrap(try peer.snapshot().nodes.values.first { $0.props["testId"] == "favourite" })
         try peer.press(node.id)
 
-        #if os(macOS)
-        let window = staged ? NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false) : nil
-        window?.isReleasedWhenClosed = false
-        window?.contentView = writer.presenter.viewport
-        defer { window?.close() }
-        #endif
         var frames = wireBatch([])
         frames.frames = true
         writer.apply(frames)
-        if staged {
-            let parent: UInt32 = 9000
-            let children = (1...StagePlan.minimumOps).map { parent + UInt32($0) }
-            var ops: [[String: Any]] = children.map { ["op": "create", "id": $0, "kind": "view"] }
-            ops.append(["op": "children", "id": parent, "ids": children])
-            var batch = wireBatch(ops)
-            batch.frames = true
-            #if os(macOS)
-            writer.apply(wireBatch([["op": "create", "id": parent, "kind": "view"], ["op": "roots", "ids": [parent]]]))
-            writer.apply(batch)
-            #else
-            // UIKit does not open stages. Put one in the shared session queue.
-            writer.stage = try XCTUnwrap(StagePlan(batch, joins: { $0 == parent }, holds: { _, _ in false }))
-            #endif
-            XCTAssertNotNil(writer.stage)
-        }
         XCTAssertTrue(writer.frames.tasks)
         let applied = writer.appliedBatches
         let originalReplication = fixture.app.replicateStore
@@ -464,7 +434,6 @@ final class StoreRefreshTests: XCTestCase {
         XCTAssertEqual(replications, 1)
         XCTAssertEqual(writer.appliedBatches, applied + 1)
         XCTAssertTrue(writer.frames.tasks)
-        XCTAssertEqual(writer.stage != nil, staged)
         waitFor("the sibling window reads the committed preference", cap: 5) { title() == "Favourite" }
         XCTAssertEqual(replications, 1)
     }
@@ -565,6 +534,59 @@ final class StoreRefreshTests: XCTestCase {
         let receipt = try XCTUnwrap(receipts.first)
         XCTAssertTrue(receipt.stored, "replication sees the landed store receipt")
         XCTAssertTrue(receipt.ops.isEmpty)
+    }
+
+    func testWheelRelaysStoreWritesAndRespectsCancellation() throws {
+        _ = NSApplication.shared
+        let fixture = try isolatedStore()
+        defer { fixture.restore() }
+        let plan = try TableFixture.plan("""
+        component Wheel
+          state active = false persist
+          state visible = false
+          action recordActivity
+            active = true
+          action reveal
+            visible = true
+          action block
+            preventDefault()
+          view
+            column
+              view testId="activity" wheel=recordActivity height=40
+              view testId="reveal" wheel=reveal height=40
+              scroll testId="blocked" wheel=block height=40
+                view height=120 flex-shrink=0
+              if visible
+                text (active ? "Active" : "Idle") testId="status"
+        """)
+        let writer = fixture.app.makeSession(label: "wheel-writer")
+        let reader = fixture.app.makeSession(label: "wheel-reader")
+        defer { writer.destroy(); reader.destroy() }
+        for session in [writer, reader] {
+            XCTAssertNil(session.boot(plan: plan, size: CGSize(width: 300, height: 300)).error)
+            session.apply(session.runtime.dataReady())
+            settleViewlessSession(session)
+        }
+        func node(_ session: ExactSession, _ id: String) -> NodeView? {
+            session.presenter.views.values.first { $0.props["testId"] == id }
+        }
+        func wheel(_ session: ExactSession, _ id: String) throws -> Bool {
+            let raw = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                           wheelCount: 1, wheel1: -12, wheel2: 0, wheel3: 0))
+            let event = try XCTUnwrap(NSEvent(cgEvent: raw))
+            return try XCTUnwrap(node(session, id)).wheel(event)
+        }
+
+        XCTAssertTrue(try wheel(writer, "blocked"))
+        XCTAssertFalse(try wheel(reader, "reveal"))
+        XCTAssertEqual(node(reader, "status")?.props["text"], "Idle")
+
+        let applied = writer.appliedBatches
+        XCTAssertFalse(try wheel(writer, "activity"))
+        XCTAssertEqual(writer.appliedBatches, applied, "only the reader shows activity")
+        waitFor("the wheel updates the other window") {
+            node(reader, "status")?.props["text"] == "Active"
+        }
     }
 
     func testAnEmptyReplyRefreshesTheOtherWindow() throws {

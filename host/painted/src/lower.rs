@@ -13,22 +13,40 @@
 //! layer cannot show depends on the values: a turned SVG element (its
 //! transform is its scene's), a stroked circle (its stroke would scale), a
 //! filter, mask, clip or blend, a paint server, a `light-dark()` keyframe, a
-//! drag timeline. Anything else is sampled as before.
+//! press, look or symbol effect composed over the value, a run inside a
+//! paragraph, or a canvas or a box turned, moved in depth or
+//! filtered around it (the recorder opens it no layer: `lower_playable.rs`),
+//! for its transform a box around it that shears, reflects or scales
+//! unevenly, or for a scale one that turns (the reader turns and scales a
+//! layer along the screen's axes), for
+//! keyframes a `backdrop-filter` on it or in it (a layer holds no
+//! backdrop), or a timeline the reader cannot follow. Anything else is
+//! sampled as before, and a node held back by what a commit, a placement, a
+//! claim or a transition's end changes is lowered once it can be
+//! (`lower_timeline.rs`).
 
 use super::Host;
 #[cfg(any(target_os = "android", test))]
 use crate::paint::Presented;
 use exact_kernel::motion::MotionSync;
-use exact_kernel::svg::Paint;
-use exact_kernel::{Dimension, NodeKey, NodeType};
+#[cfg(any(target_os = "android", test))]
+use exact_kernel::Dimension;
+use exact_kernel::{NodeKey, NodeType};
 #[cfg(any(target_os = "android", test))]
 use exact_motion::{Easing, StepPosition};
 use exact_motion::{PlayedCurve, PlayedTransition, Property, Value};
 use exact_runner::DataSource;
 
+#[path = "lower_hit.rs"]
+mod hit;
+#[path = "lower_playable.rs"]
+mod playable;
 #[cfg(test)]
 #[path = "lower_tests.rs"]
 mod tests;
+#[path = "lower_timeline.rs"]
+pub(crate) mod timeline;
+use playable::playable;
 
 /// Set in a layer key ([`spinner_layer`]): Material's indeterminate
 /// indicator a `progress` draws, apart from the node's own layer.
@@ -131,6 +149,16 @@ pub const LOWER_COLOR: u8 = 32;
 /// live dragged transform.
 pub const LOWER_DRAG_TRANSFORM: u8 = 64;
 
+/// A track's time source on the wire: the engine's clock (op 33)…
+#[cfg(any(target_os = "android", test))]
+const MODE_CLOCK: u32 = 0;
+/// …a local time held…
+#[cfg(any(target_os = "android", test))]
+const MODE_HELD: u32 = 1;
+/// …or a scroller's offset (LLP 1057.003 D5).
+#[cfg(any(target_os = "android", test))]
+const MODE_SCROLL: u32 = 2;
+
 /// Track property codes on the wire.
 const OPACITY: u32 = 0;
 const TX: u32 = 1;
@@ -174,16 +202,37 @@ impl<D: DataSource> Host<D> {
         // engine every frame, to compare.
         self.lower_colors =
             self.lowering && !std::env::var("EXACT_LOWER_COLOR").is_ok_and(|v| v == "0");
+        self.rows_off = std::env::var("EXACT_ROWS").is_ok_and(|v| v == "0");
+    }
+
+    /// A test's lowering, on or off, with rows on, whatever the environment
+    /// booted: off moves each lowered node back to the engine; on lowers
+    /// what syncs from here.
+    #[cfg(test)]
+    pub(crate) fn pin_lowering(&mut self, on: bool) {
+        if !on {
+            for node in std::mem::take(&mut self.lowered).into_keys() {
+                self.engine.set_node_sampled(node, true);
+            }
+            self.held.clear();
+            self.awaited.clear();
+        }
+        self.lowering = on;
+        self.lower_colors = on;
+        self.rows_off = false;
+        (self.engine).set_lowered_properties(if on { &LOWERED } else { &[] });
     }
 
     /// Per node a sync set animations on: whether the reader can play them
-    /// all, else the engine samples them; what it plays, kept by node.
+    /// all, else the engine samples them; what it plays, kept by node. Then
+    /// what the commit changed around the others ([`Host::relower`]).
     pub(super) fn lower_eligibility(&mut self, sync: &MotionSync) {
         if !self.lowering {
             return;
         }
         for node in &sync.removed {
             self.lowered_changed.remove(node);
+            self.held.remove(node);
             self.drag_layers.remove(node);
             self.drag_retiring.remove(node);
             self.drag_springs.remove(node);
@@ -191,91 +240,90 @@ impl<D: DataSource> Host<D> {
                 self.lowered_epoch += 1;
             }
         }
-        // A sibling can make an unchanged animation part of a rasterized SVG.
-        // Return ownership without replacing its play or restarting its phase.
-        let reclaim: Vec<_> = self
-            .lowered
-            .keys()
-            .copied()
-            .filter(|node| {
-                let props: Vec<_> = self
-                    .engine
-                    .animation_plays(*node)
-                    .iter()
-                    .flat_map(|p| p.animation.keyframes.properties())
-                    .collect();
-                self.engine.timeline_bound(*node)
-                    || self
-                        .runner
-                        .kernel()
-                        .node_by_key(exact_kernel::motion::node_key(*node))
-                        .is_none_or(|n| !playable(self.runner.kernel(), &n, &props))
-            })
-            .collect();
-        for node in reclaim {
-            self.engine.set_node_sampled(node, true);
-            self.lowered.remove(&node);
-            self.lowered_epoch += 1;
-            self.lowered_changed.insert(node, self.lowered_epoch);
+        // A binding the sync changed moves the plays (onto the clock, or off it).
+        for (node, ..) in &sync.timelines {
+            if self.lowered.contains_key(node) {
+                self.lowered_epoch += 1;
+                self.lowered_changed.insert(*node, self.lowered_epoch);
+            }
         }
         for (node, animations) in &sync.animations {
-            let key = NodeKey {
-                index: *node as u32,
-                generation: (*node >> 32) as u32,
-            };
             let props = animations.properties();
             // The reader plays each animation over the node's own value: an
             // undeclared end reads it, never the animation below.
-            let playable = !props.is_empty()
-                && !self.spatial_rotation(*node)
+            let own = !props.is_empty()
                 && !animations.stacks()
                 && props.iter().all(|p| LOWERED.contains(p))
                 && !animations
                     .0
                     .iter()
-                    .any(|a| a.keyframes.0.iter().any(|f| !f.dark.is_empty()))
-                && !self.engine.timeline_bound(*node)
-                && self.runner.kernel().node_by_key(key).is_some_and(|n| {
-                    n.props.str(exact_kernel::PropId::SharedElement).is_none()
-                        && playable(self.runner.kernel(), &n, &props)
-                });
-            self.engine.set_node_sampled(*node, !playable);
-            let mask = if playable { mask(&props) } else { 0 };
-            let old = if mask == 0 {
-                self.lowered.remove(node)
+                    .any(|a| a.keyframes.0.iter().any(|f| !f.dark.is_empty()));
+            let mask = if own { mask(&props) } else { 0 };
+            let lowered = mask != 0 && self.lowerable(*node, mask);
+            self.engine.set_node_sampled(*node, !lowered);
+            if mask != 0 && !lowered {
+                self.held.insert(*node, mask);
             } else {
+                self.held.remove(node);
+            }
+            let old = if lowered {
                 self.lowered.insert(*node, mask)
+            } else {
+                self.lowered.remove(node)
             };
             // Tracks change with the plays: a new start, a pause.
-            if old.is_some() || mask != 0 {
+            if old.is_some() || lowered {
                 self.lowered_epoch += 1;
                 self.lowered_changed.insert(*node, self.lowered_epoch);
             }
         }
+        // A sibling can make an unchanged animation part of a rasterized SVG,
+        // and take it out again.
+        self.relower(std::iter::empty());
     }
 
-    /// Reclaim lowered animations whose `animation-timeline` was bound by
-    /// `place_timelines()` during `layout()` (LLP 1156.008.001 B6).
-    pub(crate) fn reclaim_timeline_bound(&mut self) -> bool {
-        if !self.lowering || self.lowered.is_empty() {
-            return false;
-        }
-        let reclaim: Vec<_> = self
-            .lowered
-            .keys()
-            .copied()
-            .filter(|node| self.engine.timeline_bound(*node))
+    /// Whether the reader can play what it would play of `node`, as far as
+    /// what a commit changes without its animations goes: the node and its
+    /// tree. A layer's backdrop is what the layer drew before it (op 42), so
+    /// a node that reads its backdrop, or holds one that does, stays with
+    /// the engine.
+    fn still_playable(&self, node: u64) -> bool {
+        let props: Vec<_> = (self.engine.animation_plays(node).iter())
+            .flat_map(|p| p.animation.keyframes.properties())
             .collect();
-        if reclaim.is_empty() {
-            return false;
+        let kernel = self.runner.kernel();
+        !self.spatial_rotation(node)
+            && (kernel.node_by_key(exact_kernel::motion::node_key(node))).is_some_and(|n| {
+                n.props.str(exact_kernel::PropId::SharedElement).is_none()
+                    && !has_backdrop_filter(kernel, &n)
+                    && playable(kernel, &self.engine, &n, &props)
+            })
+    }
+
+    /// What the screen shows of `id`, for an agent's reads: its
+    /// [`Self::presented`] values, with an opacity the reader plays read
+    /// where the engine has it (LLP 1057.003 D5: Rust's reads stay
+    /// authoritative). `presented` keeps a played transition's target, and a
+    /// lowered animation's base, for the recording. A running transition is
+    /// above the animations, as `Engine::frame` composes them. An opacity the
+    /// reader eases past 0 or 1 shows at that end, as the layer's alpha does.
+    pub(crate) fn shown(&self, id: exact_kernel::ViewId) -> crate::paint::Presented {
+        let mut shown = self.presented(id);
+        let Some(node) = (self.runner.kernel().node(id)).map(|n| node_u64(n.key)) else {
+            return shown;
+        };
+        let played = if (self.engine.transition_ends(node, Property::Opacity)).is_some() {
+            self.played_value(node, Property::Opacity, self.engine.sample_time())
+        } else if (self.lowered.get(&node)).is_some_and(|m| m & LOWER_OPACITY != 0) {
+            let under = Value::scalar(f64::from(shown.opacity));
+            self.engine.animated(node, Property::Opacity, under)
+        } else {
+            None
+        };
+        if let Some(v) = played {
+            shown.opacity = (v.x as f32).clamp(0.0, 1.0);
         }
-        for node in reclaim {
-            self.engine.set_node_sampled(node, true);
-            self.lowered.remove(&node);
-            self.lowered_epoch += 1;
-            self.lowered_changed.insert(node, self.lowered_epoch);
-        }
-        true
+        shown
     }
 
     /// The [`Presented::lowered`] bits of a node: what its reader plays.
@@ -647,7 +695,7 @@ impl<D: DataSource> Host<D> {
             self.engine.transition_ends(node, prop).is_some_and(|t| {
                 t.waits
                     && (prop != Property::Rotate || exact_motion::rotation::planar(t.from, t.to))
-            }) && playable(self.runner.kernel(), &n, &[prop])
+            }) && playable(self.runner.kernel(), &self.engine, &n, &[prop])
         };
         if drag_mask & LOWER_DRAG_TRANSFORM != 0
             && (check(Property::Translate) || check(Property::Scale) || check(Property::Rotate))
@@ -672,15 +720,17 @@ impl<D: DataSource> Host<D> {
             && n.props.str(exact_kernel::PropId::SharedElement).is_none()
             && n.style.mix_blend_mode == exact_kernel::MixBlendMode::Normal
             && !has_own_backdrop(n)
-            && (property != Property::Opacity
-                || single_flat_paint(
-                    kernel,
-                    n,
-                    self.runner
-                        .handlers_of(n.id)
-                        .contains(&exact_plan::EventKind::Press),
-                ))
-            && playable(kernel, n, &[property])
+            && (property != Property::Opacity || self.fades_whole(n))
+            && playable(kernel, &self.engine, n, &[property])
+    }
+
+    /// Whether the reader shows an opacity of `n` that rests between 0 and 1
+    /// (a drag's, a scroll's) as CSS's group opacity: its layer's alpha
+    /// applies to each draw (`Layers.kt` leaves overlapping rendering off),
+    /// which is the group's only for one flat paint.
+    pub(super) fn fades_whole(&self, n: &exact_kernel::NodeRef<'_>) -> bool {
+        let press = (self.runner.handlers_of(n.id)).contains(&exact_plan::EventKind::Press);
+        single_flat_paint(self.runner.kernel(), n, press)
     }
 
     fn drag_layer_eligible(&self, node: u64, property: Property) -> bool {
@@ -691,31 +741,49 @@ impl<D: DataSource> Host<D> {
         })
     }
 
+    /// Whether an awaited transition or engine-sampled ancestor animation is
+    /// still running (and not played by the reader).
+    pub(super) fn awaited_active(&self, node: u64, property: Property) -> bool {
+        playable::engine_running(&self.engine, node, property)
+    }
+
     /// Hand the reader every transition it can play (opacity, translate,
     /// scale, rotate of a node it can layer): the engine presents their
     /// targets from now on and the reader moves the layer. Before the
     /// presentation, so the painter draws the target. Ended or reclaimed
-    /// tracks go.
-    pub(super) fn play_transitions(&mut self) {
+    /// tracks go. Returns whether any played track started, ended or was
+    /// reclaimed.
+    pub(super) fn play_transitions(&mut self) -> bool {
         if !self.lowering {
-            return;
+            return false;
         }
         let now = self.engine.now();
-        // Reclaim tracks when a blend, spatial box, press or look needs
-        // the engine's sampled presentation (LLP 1121 D8).
-        for (node, t) in &self.played {
-            let Some(n) = self
-                .runner
-                .kernel()
-                .node_by_key(exact_kernel::motion::node_key(*node))
-            else {
-                continue;
-            };
-            for (property, _) in t {
-                if !playable(self.runner.kernel(), &n, &[*property]) || self.spatial_rotation(*node)
-                {
-                    self.engine.reclaim_played(*node, *property);
+        // Reclaim tracks when a blend, spatial box, press, look or ancestor
+        // engine-sampled transform needs the engine's sampled presentation
+        // (LLP 1121 D8). Repeat until fixed point so reclaiming a parent
+        // transition also reclaims dependent child tracks in the same frame.
+        loop {
+            let mut reclaimed = false;
+            for (node, t) in &self.played {
+                let Some(n) = self
+                    .runner
+                    .kernel()
+                    .node_by_key(exact_kernel::motion::node_key(*node))
+                else {
+                    continue;
+                };
+                for (property, _) in t {
+                    if self.engine.is_played(*node, *property)
+                        && (!playable(self.runner.kernel(), &self.engine, &n, &[*property])
+                            || self.spatial_rotation(*node))
+                    {
+                        self.engine.reclaim_played(*node, *property);
+                        reclaimed = true;
+                    }
                 }
+            }
+            if !reclaimed {
+                break;
             }
         }
         let mut ended = Vec::new();
@@ -764,7 +832,7 @@ impl<D: DataSource> Host<D> {
             let key = exact_kernel::motion::node_key(node);
             let layered = self.runner.kernel().node_by_key(key).is_some_and(|n| {
                 n.props.str(exact_kernel::PropId::SharedElement).is_none()
-                    && playable(self.runner.kernel(), &n, &[property])
+                    && playable(self.runner.kernel(), &self.engine, &n, &[property])
                     && recolors(&n, property)
             });
             if !layered {
@@ -819,19 +887,42 @@ impl<D: DataSource> Host<D> {
                 self.row_dirty.node(exact_kernel::motion::node_key(node));
             }
         }
+        changed
     }
 
-    // A transition back to Z can still paint a spatial frame. Check both
-    // ends so a delay or a zero-angle first frame cannot hand off a fade.
+    // A transition or keyframe animation that turns about another axis than z,
+    // or interpolates between opposite z axes (quaternion slerp rather than
+    // scalar angle lerp), cannot be played as a 2D `rotationZ` track.
     fn spatial_rotation(&self, node: u64) -> bool {
         let spatial = |v: Value| v.y != 0.0 || v.z != 0.0;
-        self.engine
+        if self
+            .engine
             .value(node, Property::Rotate)
             .is_some_and(spatial)
             || self
                 .engine
                 .transition_ends(node, Property::Rotate)
                 .is_some_and(|t| spatial(t.from) || spatial(t.to))
+        {
+            return true;
+        }
+        let under = self
+            .engine
+            .target(node, Property::Rotate)
+            .unwrap_or(Value::ZERO);
+        self.engine.animation_plays(node).iter().any(|play| {
+            let a = &play.animation;
+            if !a.keyframes.properties().contains(&Property::Rotate) {
+                return false;
+            }
+            let track = a
+                .keyframes
+                .track(Property::Rotate, under, play.dark, &a.easing);
+            track.iter().any(|(_, _, v)| spatial(*v))
+                || track
+                    .windows(2)
+                    .any(|w| !exact_motion::rotation::planar(w[0].2, w[1].2))
+        })
     }
 
     /// Sample the reader's curve before a hold takes it. The painter and
@@ -875,7 +966,6 @@ impl<D: DataSource> Host<D> {
 
     /// Bumped whenever a lowered node's plays may have changed: the reader's
     /// tracks are encoded again only then.
-    #[cfg(any(target_os = "android", test))]
     pub(crate) fn lowered_epoch(&self) -> u64 {
         self.lowered_epoch
     }
@@ -891,18 +981,22 @@ impl<D: DataSource> Host<D> {
     }
 
     /// A lowered node's tracks for its reader, as words: per animation and
-    /// property (a translation is two, x and y), `[property, start, hold?,
-    /// hold, delay, duration, iterations, direction, fill, easing…, frames,
-    /// (offset, value, easing…)…]` with every number an `f32`'s bits, the
-    /// keyframes with CSS's implicit ones from the underlying `base`. Easing:
-    /// `0` none (the animation's), `1` cubic + 4, `2` steps + count +
-    /// position, `3` linear() + n + n pairs. Empty when nothing is lowered.
+    /// property (a translation is two, x and y), `[property, start, mode,
+    /// hold, delay, duration, iterations, direction, fill, scroll…, easing…,
+    /// frames, (offset, value, easing…)…]` with every number an `f32`'s bits,
+    /// the keyframes with CSS's implicit ones from the underlying `base`. Mode:
+    /// `0` the clock, `1` held at `hold`, `2` its scroller's offset
+    /// ([`timeline::ScrollTrack`]'s seven words) where `groups`, the rows the
+    /// stream the words go with places, are its scroller's. Easing: `0` none
+    /// (the animation's), `1` cubic + 4, `2` steps + count + position, `3`
+    /// linear() + n + n pairs. Empty when nothing is lowered.
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn layer_tracks(
         &self,
         key: NodeKey,
         base: &Presented,
         reference: (f32, f32),
+        groups: &[(exact_kernel::ViewId, (f32, f32))],
     ) -> Vec<u32> {
         let mut out = Vec::new();
         if self.lowered_mask(key) == 0 {
@@ -935,6 +1029,8 @@ impl<D: DataSource> Host<D> {
         // it, `playable`) is in the recording and the layer's base already:
         // never a reader track too, beside a transition a sibling lowered.
         let sampled = self.engine.node_sampled(node_u64(key));
+        let scroll = self.scroll_track(node_u64(key), groups);
+        let bound = self.timeline_scroller(node_u64(key)).is_some();
         for play in self
             .engine
             .animation_plays(node_u64(key))
@@ -964,19 +1060,36 @@ impl<D: DataSource> Host<D> {
                     _ => continue,
                 };
                 let track = a.keyframes.track(p, underlying, play.dark, &a.easing);
+                let follows = scroll.as_ref().filter(|_| play.follows_timeline());
                 for &(code, axis) in axes {
                     out.push(code);
-                    f(&mut out, play.start);
-                    // A play that waits for its present (LLP 1003.001 D9) holds
-                    // the local time it began at until the present moves it.
-                    let hold = play.hold.or(play.pending.map(|begin| begin - play.start));
-                    out.push(hold.is_some() as u32);
-                    f(&mut out, hold.unwrap_or(0.0));
+                    match follows {
+                        // Its scroller's offset is its time: no start, no hold.
+                        Some(_) => out.extend([0, MODE_SCROLL, 0]),
+                        None => {
+                            f(&mut out, play.start);
+                            // A play that waits for its present (LLP 1003.001
+                            // D9) holds the local time it began at until the
+                            // present moves it. One a scroller seeks holds, in
+                            // a stream that does not place the scroller, the
+                            // time the engine has at the offset Rust paints.
+                            let hold = play.hold.or(play.pending.map(|begin| begin - play.start));
+                            debug_assert!(
+                                !(bound && play.follows_timeline()) || hold.is_some(),
+                                "a scroller seeks its plays"
+                            );
+                            out.push(hold.map_or(MODE_CLOCK, |_| MODE_HELD));
+                            out.push(hold.map_or(0.0, |t| held_time(a, t)).to_bits());
+                        }
+                    }
                     f(&mut out, a.delay);
                     f(&mut out, a.duration);
                     f(&mut out, a.iterations);
                     out.push(a.direction as u32);
                     out.push(a.fill as u32);
+                    if let Some(s) = follows {
+                        s.words(&mut out);
+                    }
                     easing(&mut out, Some(&a.easing));
                     out.push(track.len() as u32);
                     for (offset, e, v) in &track {
@@ -1278,6 +1391,59 @@ fn f(out: &mut Vec<u32>, v: f64) {
     out.push((v as f32).to_bits());
 }
 
+/// The time a held track of `a` carries, where the engine holds `a` at local
+/// time `t`. The reader takes the phase from the times as the `f32`s op 31
+/// carries them, and `t` as an `f32` can land across an end of the active
+/// interval from the engine's `t`, where a fill, or its absence, shows
+/// another value. So the time sent is the nearest inside the reader's
+/// stretch for the engine's phase. Within a phase the value moves with the
+/// time by as little as the time moves, but for a jump `Animation::jumps`
+/// names.
+#[cfg(any(target_os = "android", test))]
+fn held_time(a: &exact_motion::Animation, t: f64) -> f32 {
+    // Unresolved: no effect, for both.
+    if t.is_nan() {
+        return f32::NAN;
+    }
+    let [before, after] = wire_interval(a);
+    let held = t as f32;
+    match a.phase(t) {
+        exact_motion::Phase::Before => held.min(below(before)),
+        exact_motion::Phase::Active => held.max(at_or_above(before)).min(below(after)),
+        exact_motion::Phase::After => held.max(at_or_above(after)),
+    }
+}
+
+/// `a`'s active interval as the reader computes it, from the times as the
+/// `f32`s op 31 carries.
+pub(super) fn wire_interval(a: &exact_motion::Animation) -> [f64; 2] {
+    let wire = |v: f64| f64::from(v as f32);
+    let active = exact_motion::Animation::active_for(wire(a.duration), wire(a.iterations));
+    exact_motion::Animation::interval(wire(a.delay), active)
+}
+
+/// The greatest `f32` below `x`.
+#[cfg(any(target_os = "android", test))]
+fn below(x: f64) -> f32 {
+    let y = x as f32;
+    if f64::from(y) < x {
+        y
+    } else {
+        y.next_down()
+    }
+}
+
+/// The least `f32` at or above `x`.
+#[cfg(any(target_os = "android", test))]
+fn at_or_above(x: f64) -> f32 {
+    let y = x as f32;
+    if f64::from(y) >= x {
+        y
+    } else {
+        y.next_up()
+    }
+}
+
 #[cfg(any(target_os = "android", test))]
 fn easing(out: &mut Vec<u32>, e: Option<&Easing>) {
     let cubic = |out: &mut Vec<u32>, c: [f64; 4]| {
@@ -1313,97 +1479,6 @@ fn easing(out: &mut Vec<u32>, e: Option<&Easing>) {
     }
 }
 
-/// Whether the reader can show these animated properties of `n` as CSS
-/// does: a box's transform and opacity; an SVG element's opacity; a filled
-/// circle's radius as a scale about its centre.
-fn playable(
-    kernel: &exact_kernel::Kernel,
-    n: &exact_kernel::NodeRef<'_>,
-    props: &[Property],
-) -> bool {
-    // What the host paints over the node's own (a press, a look: LLP 1061 D7,
-    // LLP 1121 D8) is composed where the engine samples, so it stays there.
-    if props.iter().any(|p| crate::host::press::paints_over(n, *p)) {
-        return false;
-    }
-    if exact_kernel::svg::in_blended_scene(kernel, n) {
-        return false;
-    }
-    if props.contains(&Property::Opacity) && in_header(kernel, n) {
-        return false;
-    }
-    let s = n.style;
-    let svg = n.node_type.is_svg_element();
-    let served = |p: &Paint| matches!(p, Paint::Url(..));
-    let turns = props
-        .iter()
-        .any(|p| matches!(p, Property::Translate | Property::Scale | Property::Rotate));
-    if (!svg || turns) && exact_kernel::motion::rotation_needs_sampling(s)
-        || !svg && s.translate_z != 0.0
-    {
-        return false;
-    }
-    if svg {
-        // The scene keeps an animated element's transform in parts about its
-        // origin; a non-scaling stroke would scale, a clip or effect would not
-        // move, and a blend reads the backdrop, which a layer does not hold.
-        let moves = props
-            .iter()
-            .any(|p| matches!(p, Property::Cx | Property::Cy));
-        if !s.filter.is_none()
-            || s.mix_blend_mode != exact_kernel::MixBlendMode::Normal
-            || s.rare.svg_mask.url().is_some()
-            || s.rare.clip_path.url().is_some()
-            || s.rare.clip_path.has_path()
-            || served(&s.fill)
-            || served(&s.stroke)
-            || (turns && s.vector_effect == exact_kernel::VectorEffect::NonScalingStroke)
-        {
-            return false;
-        }
-        let point = |d: Dimension| matches!(d, Dimension::Points(_));
-        // A circle's centre is a translation of its drawing, when its centre
-        // is a length; not with a turn (two pivots).
-        if moves
-            && (n.node_type != NodeType::SvgCircle
-                || turns
-                || !point(s.cx.clone())
-                || !point(s.cy.clone()))
-        {
-            return false;
-        }
-        // A radius scales the whole drawing: a fill alone. A dash offset is one
-        // stroked path's phase; the two in one layer would scale the dash.
-        if props.contains(&Property::R) {
-            return n.node_type == NodeType::SvgCircle
-                && !turns
-                && matches!(s.stroke, Paint::None)
-                && !props.contains(&Property::StrokeDashoffset)
-                && matches!(s.r, Dimension::Points(r) if r > 0.0);
-        }
-        if props.contains(&Property::StrokeDashoffset) {
-            return !turns && n.node_type.is_svg_shape() && !matches!(s.stroke, Paint::None);
-        }
-        return true;
-    }
-    !props.contains(&Property::R)
-}
-
-/// Whether an element is inside a `<header>` (LLP 1075.003 §9.10): a projected
-/// top app bar paints its heading and subtitle at their sampled opacity, so
-/// transitions and keyframes inside `<header>` stay sampled rather than
-/// lowering to a page layer the bar hides.
-fn in_header(kernel: &exact_kernel::Kernel, n: &exact_kernel::NodeRef<'_>) -> bool {
-    let mut up = n.parent;
-    while let Some(a) = up.and_then(|id| kernel.node(id)) {
-        if a.props.str(exact_kernel::PropId::SemanticTag) == Some("header") {
-            return true;
-        }
-        up = a.parent;
-    }
-    false
-}
-
 fn has_active_transform_motion(
     played: &std::collections::HashMap<u64, Vec<(Property, exact_motion::PlayedTransition)>>,
     engine: &exact_motion::Engine,
@@ -1412,45 +1487,12 @@ fn has_active_transform_motion(
     played.get(&node).is_some_and(|t| {
         t.iter()
             .any(|(p, _)| matches!(p, Property::Translate | Property::Scale | Property::Rotate))
-    }) || [Property::Translate, Property::Scale, Property::Rotate]
-        .into_iter()
-        .any(|p| engine.is_active(node, p))
-}
-
-#[cfg(test)]
-mod timeline_reclaim_tests {
-    use crate::{presenter::PainterChoice, Presenter};
-    use std::path::PathBuf;
-
-    #[test]
-    fn reclaim_timeline_bound_clears_lowered_mask_after_layout_binds_scroll_timeline() {
-        const SRC: &str = r#"keyframes fade
-  from opacity=0.2
-  to opacity=1
-component App
-  view
-    scroll width=200 height=200
-      box testId="target" width=100 height=400 animation-name="fade" animation-duration="1s" animation-timeline="scroll()"
-"#;
-        let (mut p, error) = Presenter::boot_with(
-            &crate::test_plan(SRC),
-            (),
-            (200., 200.),
-            1.,
-            PathBuf::new(),
-            PainterChoice::Cpu,
-        )
-        .unwrap();
-        assert!(error.is_none(), "{error:?}");
-        p.host_mut().lowering = true;
-        let key = p.host().kernel().find_by_test_id("target")[0];
-        // Even if an animation was optimistically lowered before layout bound its scroll timeline,
-        // `reclaim_timeline_bound()` reclaims it so Rust samples the timeline-driven value.
-        let node = ((key.generation as u64) << 32) | (key.index as u64);
-        assert!(p.host().engine.timeline_bound(node));
-        p.host_mut().lowered.insert(node, 1);
-        p.host_mut().engine.set_node_sampled(node, false);
-        assert!(p.host_mut().reclaim_timeline_bound());
-        assert_eq!(p.host().lowered_mask(key), 0);
-    }
+    }) || [
+        Property::Translate,
+        Property::Scale,
+        Property::Rotate,
+        Property::Transform,
+    ]
+    .into_iter()
+    .any(|p| engine.is_active(node, p))
 }

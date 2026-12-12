@@ -130,12 +130,12 @@ def roster : List String :=
    "endsWith", "slice", "replaceAll", "toLowerCase", "concat", "indexOf", "split",
    "elementFromPoint", "parseNumber", "ceil", "round", "calendarDiff",
    "toFixed", "formatDecimal", "formatDay", "sin", "cos", "sum", "sortBy", "toUpperCase", "range",
-   "flat", "cbrt", "atan2", "foldAccents"]
+   "flat", "cbrt", "atan2", "foldAccents", "sqrt", "exp"]
 
 /-- A roster entry's result type. -/
 def rosterTy (f : String) (args : List STy) : STy :=
   if f = "performanceNow" ∨ f = "length" ∨ f = "floor" ∨ f = "ceil" ∨ f = "round" ∨ f = "max" ∨ f = "min"
-    ∨ f = "indexOf" ∨ f = "sin" ∨ f = "cos" ∨ f = "cbrt" ∨ f = "atan2" ∨ f = "sum" then .number
+    ∨ f = "indexOf" ∨ f = "sin" ∨ f = "cos" ∨ f = "cbrt" ∨ f = "atan2" ∨ f = "sqrt" ∨ f = "exp" ∨ f = "sum" then .number
   else if f = "isEmpty" ∨ f = "includes" ∨ f = "startsWith" ∨ f = "endsWith" then .bool
   else if f = "toString" ∨ f = "trim" ∨ f = "encodeURIComponent" ∨ f = "join"
     ∨ f = "replaceAll" ∨ f = "toLowerCase" ∨ f = "toUpperCase" ∨ f = "foldAccents" ∨ f = "formatTime" ∨ f = "formatDate" ∨ f = "formatNumber"

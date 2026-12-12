@@ -28,7 +28,78 @@ final class GroupedInsetsIOSTests: GroupedListFixture {
         _ = try card(["list_insets_reference": "none"])
         XCTAssertEqual(layout.configuration.contentInsetsReference, .none)
         _ = try card([:])
-        XCTAssertEqual(layout.configuration.contentInsetsReference, .automatic)
+        XCTAssertEqual(layout.configuration.contentInsetsReference, GroupedCollectionView.defaultLayoutInsetsReference)
+    }
+
+    /// LLP 1123 D15: a grouped list that names no `list_insets_reference` keeps UIKit's default
+    /// `UICollectionViewCompositionalLayoutConfiguration().contentInsetsReference` (`.safeArea`),
+    /// matching a hand-built inset-grouped `UICollectionView` on initial mount and after clearing an override.
+    func testUnnamedGroupedListMatchesHandBuiltDefaultContentInsetsReference() throws {
+        let p = presenter(inController: true) { self.model() }
+        defer { window.isHidden = true }
+        let root = try XCTUnwrap(window.rootViewController)
+        root.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 24, bottom: 0, right: 24)
+        let exact = try list(p).collection
+        let exactLayout = try XCTUnwrap(exact.collectionViewLayout as? UICollectionViewCompositionalLayout)
+
+        let defaultRef = UICollectionViewCompositionalLayoutConfiguration().contentInsetsReference
+        XCTAssertEqual(defaultRef, .safeArea, "UIKit's compositional layout configuration defaults to .safeArea")
+        XCTAssertEqual(GroupedCollectionView.defaultLayoutInsetsReference, defaultRef)
+        XCTAssertEqual(exactLayout.configuration.contentInsetsReference, defaultRef)
+
+        func makeReference(reference: UIContentInsetsReference?) -> (UICollectionView, UICollectionViewDiffableDataSource<Int, Int>) {
+            let config = UICollectionViewCompositionalLayoutConfiguration()
+            if let reference { config.contentInsetsReference = reference }
+            let layout = UICollectionViewCompositionalLayout(sectionProvider: { _, env in
+                .list(using: UICollectionLayoutListConfiguration(appearance: .insetGrouped), layoutEnvironment: env)
+            }, configuration: config)
+            let cv = UICollectionView(frame: exact.frame, collectionViewLayout: layout)
+            let reg = UICollectionView.CellRegistration<UICollectionViewListCell, Int> { cell, _, _ in
+                var content = cell.defaultContentConfiguration()
+                content.text = "Row"
+                cell.contentConfiguration = content
+            }
+            let ds = UICollectionViewDiffableDataSource<Int, Int>(collectionView: cv) { view, path, item in
+                view.dequeueConfiguredReusableCell(using: reg, for: path, item: item)
+            }
+            root.view.addSubview(cv)
+            var snap = NSDiffableDataSourceSnapshot<Int, Int>()
+            snap.appendSections([0]); snap.appendItems([1])
+            ds.applySnapshotUsingReloadData(snap)
+            return (cv, ds)
+        }
+
+        let (handDefault, dsDefault) = makeReference(reference: nil)
+        let (handSafeArea, dsSafeArea) = makeReference(reference: .safeArea)
+        let (handAutomatic, dsAutomatic) = makeReference(reference: .automatic)
+        defer {
+            _ = (dsDefault, dsSafeArea, dsAutomatic)
+            handDefault.removeFromSuperview()
+            handSafeArea.removeFromSuperview()
+            handAutomatic.removeFromSuperview()
+        }
+        window.layoutIfNeeded()
+        exact.layoutIfNeeded()
+        handDefault.layoutIfNeeded()
+        handSafeArea.layoutIfNeeded()
+        handAutomatic.layoutIfNeeded()
+
+        let exactCell = try cell(p, 10)
+        let defaultCell = try XCTUnwrap(handDefault.cellForItem(at: IndexPath(item: 0, section: 0)))
+        let safeAreaCell = try XCTUnwrap(handSafeArea.cellForItem(at: IndexPath(item: 0, section: 0)))
+        let automaticCell = try XCTUnwrap(handAutomatic.cellForItem(at: IndexPath(item: 0, section: 0)))
+        XCTAssertEqual(safeAreaCell.frame.minX, defaultCell.frame.minX, accuracy: 0.5)
+        XCTAssertEqual(automaticCell.frame.minX, defaultCell.frame.minX, accuracy: 0.5)
+        XCTAssertEqual(exactCell.frame.minX, defaultCell.frame.minX, accuracy: 0.5,
+                       "exact \(exactCell.frame) vs hand-built default \(defaultCell.frame)")
+        XCTAssertEqual(exactCell.frame.width, defaultCell.frame.width, accuracy: 0.5,
+                       "exact \(exactCell.frame) vs hand-built default \(defaultCell.frame)")
+
+        // Setting an explicit reference and clearing it restores the same shared default.
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["overflow_y": "scroll", "list_insets_reference": "none"]]]))
+        XCTAssertEqual(exactLayout.configuration.contentInsetsReference, .none)
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["overflow_y": "scroll"]]]))
+        XCTAssertEqual(exactLayout.configuration.contentInsetsReference, defaultRef)
     }
 
     /// LLP 1123 D13, D15: the side clearance D14's writer allows a list (`BandConsumer.allow`) insets its cards

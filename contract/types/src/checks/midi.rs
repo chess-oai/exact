@@ -2,7 +2,7 @@
 //! D7). A literal `data` is held to MIDI 1.0 here; a computed one is the
 //! runner's to drop and journal.
 
-use super::{err, infer, Scope, Shapes, Ty, TypeError};
+use super::{err, err_if_unknown, infer, Scope, Shapes, Ty, TypeError};
 use contract_syntax::{Expr, Span, UnOp};
 
 const SEND: &str = "`sendMIDI(output, [144, 60, 100], at=performanceNow() + 100)` (144 is 0x90, a note-on on channel 1): an output's `id` from `exactMIDI().outputs`, the bytes of one or more whole MIDI 1.0 messages (no running status, no SysEx), then `at=` (runner milliseconds, now if left out) by name";
@@ -33,8 +33,10 @@ pub(super) fn args(
         }
         _ => return err("type-send-midi", SEND, span),
     };
-    if !infer(output, scope, shapes)?.is_string() {
-        return err(
+    let ot = infer(output, scope, shapes)?;
+    if !ot.is_string() {
+        return err_if_unknown(
+            &ot,
             "type-send-midi",
             format!("the output is a string, its `id`: {SEND}"),
             output.span(),

@@ -12,6 +12,31 @@ import ExactKit
 /// its items trailing (`exact_kernel::bars`). iOS does not paint the
 /// header; the web and the agent do (LLP 1021 D4's one presentation).
 struct HeaderShape: Equatable {
+    /// The box a bar button's author gave it, which the bar draws its face in:
+    /// the border box (the item's control) and the border and padding between
+    /// it and the content box the face fills (LLP 1115: the author's geometry wins).
+    struct FaceBox: Equatable {
+        let size: CGSize
+        let insets: UIEdgeInsets
+        /// The box the face fills: the border box less its border and padding, never negative.
+        var content: CGSize {
+            CGSize(width: max(0, size.width - insets.left - insets.right),
+                   height: max(0, size.height - insets.top - insets.bottom))
+        }
+        /// The border box centred on the item's frame, which UIKit gives no frame of that size.
+        func frame(in item: CGRect) -> CGRect {
+            CGRect(x: item.midX - size.width / 2, y: item.midY - size.height / 2, width: size.width, height: size.height)
+        }
+        /// Where a `face`-sized image sits in `item`: centred in the content box its insets leave.
+        func faceFrame(_ face: CGSize, in item: CGRect) -> CGRect {
+            let box = frame(in: item)
+            return CGRect(x: box.minX + insets.left + (content.width - face.width) / 2,
+                          y: box.minY + insets.top + (content.height - face.height) / 2,
+                          width: face.width, height: face.height)
+        }
+        var key: String { "\(size.width)x\(size.height):\(insets.top),\(insets.right),\(insets.bottom),\(insets.left)" }
+    }
+
     struct Item: Equatable {
         let id: UInt32, title: String, symbol: String?, label: String?, disabled: Bool, accessibilityDisabled: Bool
         /// The button's `testId`: the item's `accessibilityIdentifier`, so
@@ -22,6 +47,9 @@ struct HeaderShape: Equatable {
         /// badge: a shape holding a text or a symbol), when the button has
         /// one: the item's image, in the box's own colours and corners.
         let badge: BadgeFace?
+        /// The box its author gave the button, which the face fills: a replaced
+        /// header has no frame to give it (LLP 1115).
+        let faceBox: FaceBox?
         /// A dot or string badge beside the item's face (`UIBarButtonItem.badge`
         /// on iOS 26+ and `composite(onto:)` before 26 when size and full-round shape
         /// are unsaid; overlay at `frame(in:)` on iOS when authored; #2489, #3417).
@@ -80,6 +108,10 @@ struct HeaderShape: Equatable {
         /// the item's title in it, so its glass fits those words. Nil is
         /// UIKit's bar title font.
         let font: UIFont?
+        /// `font` written into `UIBarButtonItem.titleTextAttributes`: pre-stepped
+        /// under Bold Text on iOS so UIKit's own bar-label step does not step the
+        /// kernel-stepped system weight a second time.
+        let barFont: UIFont?
         let active: NativeButtonState
         let activeTitleColor: BatchValue?
         var supportsActiveColor: Bool { symbol == nil && !hasPaintedFace && !hosted }
@@ -115,7 +147,53 @@ struct HeaderShape: Equatable {
             let traits = button.presenter?.session?.view?.traitCollection ?? button.traitCollection
             return ButtonConfigurationIOS.font(titleFont(traits), rows: rows)
         }
+
+        /// UIKit steps a system font written to a bar item's `titleTextAttributes` under Bold Text
+        /// (`100→200, 200→300, 300→400, 400→600, 500→700, 600→800, 700+→900`), after the kernel
+        /// (and `titleFont`) already stepped it once. Pre-step down so the bar draws the target
+        /// weight instead of double-stepping it. Non-system fonts and intermediate variation weights
+        /// are not stepped by UIKit and pass through unchanged.
+        static func barAttributeFont(_ font: UIFont, traits: UITraitCollection) -> UIFont {
+            guard traits.legibilityWeight == .bold,
+                  font.familyName == UIFont.systemFont(ofSize: font.pointSize).familyName else { return font }
+            let weight = TextEngine.controlWeight(font), size = font.pointSize
+            let adjusted: Int? = switch weight {
+            case 200: 100
+            case 300: 200
+            case 400: 300
+            case 500: 501 // 1 unit off named medium so UIKit draws ~500 instead of stepping 500→700
+            case 600: 400
+            case 700: 500
+            case 800: 600
+            case 900: 700
+            default: nil
+            }
+            guard let adjusted else { return font }
+            return TextEngine.cssWeight(adjusted, size: size) { UIFont.systemFont(ofSize: size, weight: TextEngine.namedWeight($0)) }
+        }
         #endif
+
+        /// The box a bar button's face fills, when its author wrote both a width
+        /// and a height: the border box (the button's control) and the border and
+        /// padding per edge, which a header the bar replaces has no frame to give
+        /// (LLP 1115: the author's geometry wins).
+        static func faceBox(_ button: NodeView) -> FaceBox? {
+            guard button.wrote("width"), button.wrote("height"),
+                  let width = button.style["width"]?.number, let height = button.style["height"]?.number else { return nil }
+            let border = button.number("border_width")
+            let insets = UIEdgeInsets(
+                top: button.number("border_width_top", border) + button.number("padding_top"),
+                left: button.number("border_width_left", border) + button.number("padding_left"),
+                bottom: button.number("border_width_bottom", border) + button.number("padding_bottom"),
+                right: button.number("border_width_right", border) + button.number("padding_right"))
+            // A border box's width and height include its border and padding; a content box's are its own.
+            let box = button.style["box_sizing"]?.string == "border-box"
+            let size = box
+                ? CGSize(width: width, height: height)
+                : CGSize(width: width + insets.left + insets.right, height: height + insets.top + insets.bottom)
+            return FaceBox(size: CGSize(width: min(max(size.width, 0), BadgeFace.maximumWidth),
+                                        height: min(max(size.height, 0), BadgeFace.maximumHeight)), insets: insets)
+        }
 
         init(_ button: NodeView, hosted: Bool = false, actionable: Bool = true, usesNativeBadge: Bool = Self.usesNativeBarBadge) {
             var symbol: String?, text = "", ink: (NodeView, String)?
@@ -174,7 +252,9 @@ struct HeaderShape: Equatable {
             self.hosted = hosted
             self.actionable = actionable
             self.springload = button.props["springload"] == "true"
-            badge = button.isNativeButton || hosted ? nil : BadgeFace(button)
+            let authoredBox = Self.faceBox(button)
+            badge = button.isNativeButton || hosted ? nil : BadgeFace(button, container: authoredBox?.content)
+            faceBox = badge == nil ? nil : authoredBox
             itemBadge = hosted || badge != nil ? nil : face?.itemBadge.flatMap { BarItemBadge(native: $0, on: button) } ?? customBadge?.1
             self.usesNativeBadge = usesNativeBadge
             pressed = hosted ? nil : button.props["accessibilityPressed"].flatMap { ["true", "false", "mixed"].contains($0) ? $0 : nil }
@@ -186,15 +266,25 @@ struct HeaderShape: Equatable {
             hasPaintedFace = badge != nil
             #endif
             let invocation = button.presenter?.invocation(of: button)
+            #if os(iOS)
+            if hosted {
+                menu = button.presenter?.menus.hostedBarPresentation(of: button) == .menu
+            } else {
+                menu = invocation.map { $0.opensPopover && button.presenter?.menus.pullsDown($0.target) == true } == true
+            }
+            #else
             menu = invocation.map { $0.opensPopover && button.presenter?.menus.pullsDown($0.target) == true } == true
-            menuTitle = menu ? invocation?.target.props["accessibilityLabel"] ?? "" : ""
+            #endif
+            menuTitle = menu ? invocation?.target.menuTitle ?? "" : ""
             menuOrder = menu ? button.props["menuOrder"] ?? "" : ""
             self.symbol = symbol
             title = text
             let readoutOnly = hosted && !actionable
-            let contentName = readoutOnly || face != nil ? "" : button.exposedContent(naming: true)
+            let contentName = readoutOnly ? "" : (face.map { $0.accessibleTitle ?? "" } ?? button.exposedContent(naming: true))
             nameIncludesBadge = !hosted && face == nil && button.authoredLabel == nil && customBadge != nil
-            label = readoutOnly ? nil : button.authoredLabel ?? face?.label ?? (contentName.isEmpty ? nil : contentName)
+            let authored = button.authoredLabel ?? face?.label
+            let allHiddenText = !text.isEmpty && contentName.isEmpty && symbol == nil
+            label = readoutOnly ? nil : authored ?? (contentName.isEmpty ? (allHiddenText ? "" : nil) : contentName)
             // An inert button is no enabled item, as in the page.
             disabled = button.disabled || button.inert
             accessibilityDisabled = button.ariaUnavailable
@@ -205,8 +295,12 @@ struct HeaderShape: Equatable {
             #if os(tvOS)
             // tvOS's bar title font is not measured: its own stays.
             font = nil
+            barFont = nil
             #else
-            font = Self.authoredTitleFont(face, of: button)
+            let authoredFont = Self.authoredTitleFont(face, of: button)
+            font = authoredFont
+            let fontTraits = button.presenter?.session?.view?.traitCollection ?? button.traitCollection
+            barFont = authoredFont.map { Self.barAttributeFont($0, traits: fontTraits) }
             #endif
             // The platform's tint unless the author said otherwise (LLP
             // 1115.000 D2): a `color` written on the symbol, else on the title's
@@ -247,9 +341,9 @@ struct HeaderShape: Equatable {
         var source: String {
             if hosted {
                 if actionable {
-                    return "hosted-action:\(toolbarGroup.map(String.init) ?? ""):\(id):\(testId ?? ""):\(disabled):\(accessibilityDisabled):\(springload):\(menu):\(menuTitle):\(menuOrder):\(label ?? ""):\(title)"
+                    return "\(face):\(disabled):\(accessibilityDisabled):\(springload)"
                 }
-                return "hosted:\(toolbarGroup.map(String.init) ?? ""):\(id):\(testId ?? "")"
+                return face
             }
             return "\(face):\(disabled):\(accessibilityDisabled):\(springload)"
         }
@@ -261,13 +355,18 @@ struct HeaderShape: Equatable {
         }
         /// `source` but for whether the item is enabled.
         var face: String {
-            if hosted { return source }
+            if hosted {
+                if actionable {
+                    return "hosted-action:\(toolbarGroup.map(String.init) ?? ""):\(id):\(testId ?? ""):\(menu):\(menuTitle):\(menuOrder):\(label ?? ""):\(title)"
+                }
+                return "hosted:\(toolbarGroup.map(String.init) ?? ""):\(id):\(testId ?? "")"
+            }
             #if os(tvOS)
             let paintedFace = badge?.source ?? dot?.source ?? ""
             #else
             let paintedFace = badge?.source ?? ""
             #endif
-            return "\(toolbarGroup.map(String.init) ?? ""):\(id):\(title):\(symbol ?? ""):\(label ?? ""):\(nameIncludesBadge):\(prominent):\(ownGlass):\(paintedFace):\(itemBadge?.source ?? ""):\(pressed ?? ""):\(menu):\(menuTitle):\(menuOrder):\(tint ?? []):\(followsTint):\(accent.map { "\(ObjectIdentifier($0))" } ?? ""):\(font.map { "\($0.fontName) \($0.pointSize) \(TextEngine.controlWeight($0))" } ?? ""):\(testId ?? ""):\(activeSignature)"
+            return "\(toolbarGroup.map(String.init) ?? ""):\(id):\(title):\(symbol ?? ""):\(label ?? ""):\(nameIncludesBadge):\(prominent):\(ownGlass):\(paintedFace):\(faceBox?.key ?? ""):\(itemBadge?.source ?? ""):\(usesCompositedBadge ? darkScheme : false):\(pressed ?? ""):\(menu):\(menuTitle):\(menuOrder):\(tint ?? []):\(followsTint):\(accent.map { "\(ObjectIdentifier($0))" } ?? ""):\(barFont.map { "\($0.fontName) \($0.pointSize) \(TextEngine.controlWeight($0))" } ?? ""):\(testId ?? ""):\(activeSignature)"
         }
         func hasSameImage(as other: Item) -> Bool {
             #if os(tvOS)
@@ -277,13 +376,26 @@ struct HeaderShape: Equatable {
                 || (usesCompositedBadge && (itemBadge != other.itemBadge || darkScheme != other.darkScheme)) {
                 return false
             }
-            return symbol == other.symbol && badge == other.badge
+            return symbol == other.symbol && badge == other.badge && faceBox == other.faceBox
         }
         func image(dimmed: Bool) -> UIImage? {
             #if os(tvOS)
             if let dot { return dot.image(dimmed: dimmed) }
             #endif
-            if let badge { return badge.image(dimmed: dimmed) }
+            if let badge {
+                let face = badge.image(dimmed: dimmed)
+                // The item's control is the button's authored border box, and its face sits in
+                // the content box the border and padding leave: UIKit's glass capsule fits the
+                // authored box (LLP 1115). An authored box with no extent draws no face.
+                guard let faceBox else { return face }
+                guard faceBox.size.width > 0, faceBox.size.height > 0 else { return UIImage() }
+                // The face already fills the whole box only when no inset moves it.
+                if faceBox.insets == .zero, faceBox.size == face.size { return face }
+                return UIGraphicsImageRenderer(size: faceBox.size).image { _ in
+                    guard face.size.width > 0, face.size.height > 0 else { return }
+                    face.draw(in: faceBox.faceFrame(face.size, in: CGRect(origin: .zero, size: faceBox.size)))
+                }.withRenderingMode(.alwaysOriginal)
+            }
             guard let base = symbol.flatMap({ FaceSymbol.image($0, points: FaceSymbol.barItemPoints) }) else { return nil }
             if usesCompositedBadge, let itemBadge {
                 let iconTint = accent ?? SystemColor.tint(1)
@@ -294,7 +406,8 @@ struct HeaderShape: Equatable {
         #if os(iOS)
         func paintBadge(for frame: CGRect, visibleBounds: CGRect, traits: UITraitCollection,
                         dimmed: Bool, rtl: Bool, barTint: UIColor?, buttonAccent: UIColor?,
-                        restingBarTint: UIColor? = nil) -> (image: UIImage, frame: CGRect)? {
+                        restingBarTint: UIColor? = nil, sharedBackground: Bool = false,
+                        wrapsLongCount: Bool = BarItemBadge.wrapsNativeBarBadge) -> (image: UIImage, frame: CGRect)? {
             guard paintsAuthoredBadge, let itemBadge else { return nil }
             let dark = traits.userInterfaceStyle == .dark
             let tintSource = accent ?? buttonAccent ?? (usesNativeBadge || !dimmed ? barTint : restingBarTint)
@@ -307,9 +420,13 @@ struct HeaderShape: Equatable {
                 UITraitCollection(userInterfaceLevel: traits.userInterfaceLevel),
             ])
             let badgeTint = tintSource?.resolvedColor(with: resolveTraits)
+            let glyphSize = !usesNativeBadge
+                ? symbol.flatMap { FaceSymbol.image($0, points: FaceSymbol.barItemPoints)?.size }
+                : nil
             return itemBadge.paint(for: frame, visibleBounds: visibleBounds, tint: badgeTint,
                                    dimmed: dimmed, dark: dark, rtl: rtl, scale: traits.displayScale,
-                                   usesSystemBadge: usesNativeBadge)
+                                   usesSystemBadge: usesNativeBadge, sharedBackground: sharedBackground,
+                                   glyphSize: glyphSize, wrapsLongCount: wrapsLongCount)
         }
         #endif
         private var activeSignature: String {
@@ -322,6 +439,15 @@ struct HeaderShape: Equatable {
     let family: Int?
     let heading: NodeView?
     package let title: String
+
+    /// A tablist supplies its own title view. Without a heading, name the
+    /// navigation item from this route so UIKit needn't announce its class.
+    /// Keep the heading itself separate for back history (§9.8, #4145).
+    func itemTitle(in route: RouteController) -> String {
+        guard segments != nil, heading == nil, let head = route.node.props["headTitle"],
+              !head.unicodeScalars.allSatisfy(\.properties.isWhitespace) else { return title }
+        return head
+    }
     let level: Int
     let leading: [Item], trailing: [Item]
     /// The header's `input type="search"`, if it has one: the item's
@@ -355,37 +481,21 @@ struct HeaderShape: Equatable {
         let back = NavigationBack.name(back)
         // What is header-shaped is the kernel's rule, read over this route's views (`HeaderRule`, LLP 1115.001 D11).
         guard let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: projected) else { return nil }
-        // Every role the header rule assigns can remain authored. In
-        // particular the title's tap target is not one of its bar items.
         let buttons = rule.items + rule.unseen
-        let roles = buttons + rule.hosted + [rule.heading, rule.tap, rule.search, rule.segments].compactMap { $0 }
-        let dragEvents: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
-        let interactiveSegments: Bool = rule.segments.map { seg in
-            guard !seg.hiddenWhole else { return false }
-            let tabs = HeaderShape.titleTabs(seg)
-            return (!seg.cssVisibilityHidden && (seg.props["springload"] != nil || !seg.handlers.isDisjoint(with: dragEvents)))
-                || tabs.contains { !$0.hiddenWhole && !$0.cssVisibilityHidden && ($0.props["springload"] != nil || !$0.handlers.isDisjoint(with: dragEvents)) }
-        } ?? false
-        let keeps = { (node: NodeView) in
-            (node.wrote("appearance") && node.style["appearance"]?.string == "none")
-                || (interactiveSegments && node === rule.segments)
+        let authored: [NodeView]
+        let authoredBack: Bool
+        if projected {
+            let (roles, keptNodes) = Self.authoredNodes(for: rule)
+            authored = keptNodes
+            authoredBack = Self.hasVisibleAuthoredBack(roles: roles, authored: keptNodes, back: back)
+        } else {
+            authored = []
+            authoredBack = false
         }
-        // Any other element its author keeps (a text, a box) stays in the page
-        // too, and is not the title's: the outermost such in the header,
-        // outside the bar's own parts (a tab that keeps its look is still
-        // the tablist's).
-        let parts = buttons + rule.hosted + [rule.heading, rule.search, rule.segments].compactMap { $0 }
-        func kept(in node: NodeView) -> [NodeView] {
-            Item.shown(node).flatMap { child -> [NodeView] in
-                if parts.contains(where: { $0 === child }) { return [] }
-                return keeps(child) ? [child] : kept(in: child)
-            }
-        }
-        let authored = projected ? roles.filter(keeps) + kept(in: rule.header).filter { node in !roles.contains { $0 === node } } : []
         self.authored = authored
         // In the authored tree: an element the bar lifted is still inside what keeps it.
         let projects = { (node: NodeView) in !authored.contains { Self.inside(node, $0) } }
-        authoredBack = back != nil && roles.contains { $0.props["id"] == back && !projects($0) }
+        self.authoredBack = authoredBack
         let heading = rule.heading.flatMap { projects($0) ? $0 : nil }, titleProjects = heading != nil
         self.heading = heading
         #if os(tvOS)
@@ -451,6 +561,163 @@ struct HeaderShape: Equatable {
         let hostedIds = Set(hosted.map(ObjectIdentifier.init))
         placed = ([rule.heading].compactMap { $0 } + buttons.filter { !hostedIds.contains(ObjectIdentifier($0)) } + [search, tablist, wrapper].compactMap { $0 }
                   + (HeaderShape.presented(group, segments: segments)?.placed ?? [])).filter(projects)
+    }
+
+    private static let dragEvents: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
+
+    private static func isInteractiveSegments(_ seg: NodeView) -> Bool {
+        guard !seg.hiddenWhole else { return false }
+        let tabs = HeaderShape.titleTabs(seg)
+        return (!seg.cssVisibilityHidden && (seg.props["springload"] != nil || !seg.handlers.isDisjoint(with: dragEvents)))
+            || tabs.contains { !$0.hiddenWhole && !$0.cssVisibilityHidden && ($0.props["springload"] != nil || !$0.handlers.isDisjoint(with: dragEvents)) }
+    }
+
+    /// The roles `rule` assigns and the elements that stay authored in the header
+    /// (`appearance: none`, or an interactive tablist that declares `springload` or drag handlers).
+    private static func authoredNodes(for rule: HeaderRule) -> (roles: [NodeView], authored: [NodeView]) {
+        // Every role the header rule assigns can remain authored. In
+        // particular the title's tap target is not one of its bar items.
+        let buttons = rule.items + rule.unseen
+        let roles = buttons + rule.hosted + [rule.heading, rule.tap, rule.search, rule.segments].compactMap { $0 }
+        let interactiveSegments = rule.segments.map(isInteractiveSegments) ?? false
+        let keeps = { (node: NodeView) in
+            (node.wrote("appearance") && node.style["appearance"]?.string == "none")
+                || (interactiveSegments && node === rule.segments)
+        }
+        // Any other element its author keeps (a text, a box) stays in the page
+        // too, and is not the title's: the outermost such in the header,
+        // outside the bar's own parts (a tab that keeps its look is still
+        // the tablist's).
+        let parts = buttons + rule.hosted + [rule.heading, rule.search, rule.segments].compactMap { $0 }
+        func kept(in node: NodeView) -> [NodeView] {
+            Item.shown(node).flatMap { child -> [NodeView] in
+                if parts.contains(where: { $0 === child }) { return [] }
+                return keeps(child) ? [child] : kept(in: child)
+            }
+        }
+        let authored = roles.filter(keeps) + kept(in: rule.header).filter { node in !roles.contains { $0 === node } }
+        return (roles, authored)
+    }
+
+    private static func holdsShownHeading(_ node: NodeView) -> Bool {
+        for child in node.authoredChildNodes {
+            guard child.style["display"]?.string != "none",
+                  child.props["popover"] == nil,
+                  child.props["semanticTag"] != "dialog" else { continue }
+            if child.isHeading || holdsShownHeading(child) { return true }
+        }
+        return false
+    }
+
+    /// Mirrors `kernel/src/bars.rs` `Walk::walk` role boundaries when `<header>` opts out
+    /// as a whole or `HeaderRule` returns `nil` (for example, multiple headings): omits
+    /// `appearance: none` search/tablist nodes from bar roles, assigns only the first non-kept
+    /// tablist and first heading-wrapping `tap`, never descends into leaf roles, and ignores
+    /// non-role text/box nodes so heading-count or header-appearance edits never flip `authoredBack`.
+    private static func containsAuthoredNamedBack(
+        _ node: NodeView,
+        named back: String,
+        headerOptedOut: Bool,
+        descendantOptedOut: Bool,
+        seenSearch: inout Bool,
+        seenSegments: inout Bool,
+        seenTap: inout Bool
+    ) -> Bool {
+        for child in node.authoredChildNodes {
+            let f = HeaderRule.facts(child, back: back)
+            guard f & (HeaderRule.Fact.hidden | HeaderRule.Fact.layer) == 0 else { continue }
+            let childDescendantOptedOut = descendantOptedOut || (f & HeaderRule.Fact.authored != 0)
+            let childOptedOut = headerOptedOut || childDescendantOptedOut
+            let isVisibleBack = (f & HeaderRule.Fact.back != 0) && !child.hiddenWhole
+            if f & HeaderRule.Fact.heading != 0 {
+                if childOptedOut && isVisibleBack { return true }
+                continue
+            }
+            if f & HeaderRule.Fact.search != 0 {
+                if !childDescendantOptedOut && !seenSearch {
+                    seenSearch = true
+                    if headerOptedOut && isVisibleBack { return true }
+                }
+                continue
+            }
+            if f & HeaderRule.Fact.tablist != 0 {
+                if !childDescendantOptedOut && !seenSegments {
+                    seenSegments = true
+                    if (headerOptedOut || isInteractiveSegments(child)) && isVisibleBack { return true }
+                }
+                continue
+            }
+            let hasPress = f & HeaderRule.Fact.press != 0
+            let hasCommands = f & HeaderRule.Fact.commands != 0
+            let hasHrefButton = (f & HeaderRule.Fact.button != 0) && (f & HeaderRule.Fact.href != 0)
+            let isDisabledButton = f & HeaderRule.Fact.disabled != 0
+            let isStatus = f & HeaderRule.Fact.status != 0
+            var cachedHasHeading: Bool?
+            func hasHeading() -> Bool {
+                if let cached = cachedHasHeading { return cached }
+                let value = holdsShownHeading(child)
+                cachedHasHeading = value
+                return value
+            }
+            if hasPress || hasCommands || (hasHrefButton && !hasHeading()) || (isDisabledButton && !hasHeading()) {
+                if !seenTap && hasPress && hasHeading() {
+                    seenTap = true
+                    if childOptedOut && isVisibleBack { return true }
+                    if containsAuthoredNamedBack(child, named: back, headerOptedOut: headerOptedOut,
+                                                 descendantOptedOut: childDescendantOptedOut,
+                                                 seenSearch: &seenSearch, seenSegments: &seenSegments, seenTap: &seenTap) { return true }
+                } else if childOptedOut && isVisibleBack {
+                    return true
+                }
+                continue
+            }
+            if isStatus && !hasHeading() {
+                if childOptedOut && isVisibleBack { return true }
+                continue
+            }
+            if containsAuthoredNamedBack(child, named: back, headerOptedOut: headerOptedOut,
+                                         descendantOptedOut: childDescendantOptedOut,
+                                         seenSearch: &seenSearch, seenSegments: &seenSegments, seenTap: &seenTap) { return true }
+        }
+        return false
+    }
+
+    private static func hasVisibleAuthoredBack(
+        roles: [NodeView],
+        authored: [NodeView],
+        back: String?
+    ) -> Bool {
+        guard let back else { return false }
+        return roles.contains { node in
+            node.props["id"] == back
+                && !node.hiddenWhole
+                && authored.contains { Self.inside(node, $0) }
+        }
+    }
+
+    /// Whether `route`'s header keeps the named Back control authored, evaluated
+    /// independently of `navigationBar="none"` and `navigationHatch` `showsBar` so
+    /// hidden-to-shown transitions never flap `canGoBack` or `hidesBackButton`.
+    /// Runs `HeaderRule` first on headers it recognizes so visibility flips use the
+    /// exact same role/subtree rules as `HeaderShape.init`, falling back to a direct
+    /// opt-out scan only when `<header>` opts out as a whole or `HeaderRule` returns nil.
+    static func hasAuthoredBack(of route: NodeView, back: String?, backIsUIKits: Bool) -> Bool {
+        guard let back = NavigationBack.name(back),
+              let header = route.childNodes.first,
+              header.props["semanticTag"] == "header",
+              header.style["display"]?.string != "none" else { return false }
+        let optedOutHeader = HeaderRule.keepsAuthoredHeader(route)
+        if !optedOutHeader,
+           let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false) {
+            let (roles, authored) = Self.authoredNodes(for: rule)
+            return Self.hasVisibleAuthoredBack(roles: roles, authored: authored, back: back)
+        }
+        var seenSearch = false
+        var seenSegments = false
+        var seenTap = false
+        return containsAuthoredNamedBack(header, named: back, headerOptedOut: optedOutHeader,
+                                         descendantOptedOut: false,
+                                         seenSearch: &seenSearch, seenSegments: &seenSegments, seenTap: &seenTap)
     }
 
     /// Whether `node` is `box` or inside it in the authored tree, where an

@@ -16,15 +16,6 @@ pub(super) fn check(
     list_rows: &BTreeMap<(Span, u32), DragRow>,
     out: &mut Vec<LowerError>,
 ) {
-    if !view.walk().any(|node| {
-        node.element().is_some_and(|(_, _, attrs)| {
-            attrs
-                .iter()
-                .any(|a| matches!(a.name.as_str(), "heightDragFor" | "transformDragFor"))
-        })
-    }) {
-        return;
-    }
     let mut seen = BTreeSet::new();
     let mut height_seen = BTreeSet::new();
     let mut path = Vec::new();
@@ -249,7 +240,9 @@ impl StaticStyle {
         if unknown.has(StyleId::Translate) {
             this.nonzero_relative_translate = false;
         }
-        let boxed = crate::box_transform::lower(tag, false, rows).ok().flatten();
+        let boxed = crate::box_transform::lower(tag, false, rows, &[])
+            .ok()
+            .flatten();
         let attrs = boxed.as_deref().unwrap_or(rows);
         for attr in attrs {
             if contract_syntax::state::state_of(&attr.name).is_some()

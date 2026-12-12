@@ -145,5 +145,5 @@ component ArrangementPane
       column
         for i in range(150) key=i
           column gap=4 padding="16px 20px" background-color=((i + 1) % 2 == 0 ? stripe : band) testId=`${name}-row-${i + 1}`
-            text `${label} ${rowNumber(i + 1)}` font="-exact-body"
+            text `${label} ${rowNumber(i + 1)}` font="-exact-body" font-variant-numeric="tabular-nums"
             text "Scroll this pane independently." font="-exact-subheadline" color="-exact-secondary-label"

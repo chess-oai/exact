@@ -262,19 +262,21 @@ impl Table {
                 if pattern.len() != parts.len() {
                     continue;
                 }
-                let mut params = self.empty_params();
                 let matched = pattern.iter().zip(&parts).all(|(segment, value)| {
-                    if let Some(name) = segment.strip_prefix(':') {
-                        if value.is_empty() {
-                            return false;
-                        }
-                        params.insert(name.to_owned(), decode(value, false));
-                        true
+                    if segment.starts_with(':') {
+                        !value.is_empty()
                     } else {
                         segment == value
                     }
                 });
                 if matched {
+                    // Built for the matching row only: it allocates every name in the table.
+                    let mut params = self.empty_params();
+                    for (segment, value) in pattern.iter().zip(&parts) {
+                        if let Some(name) = segment.strip_prefix(':') {
+                            params.insert(name.to_owned(), decode(value, false));
+                        }
+                    }
                     return Some((i, params));
                 }
             }

@@ -12,25 +12,12 @@
 //! is exported too, its trailing control in its slot.
 #![cfg(unix)]
 
-use crate::scratch::Scratch;
+use crate::scratch::{copy_tree, Scratch};
 use crate::source::{boxed, NoData};
 use std::path::{Path, PathBuf};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let path = entry.unwrap().path();
-        let dest = to.join(path.file_name().unwrap());
-        if path.is_dir() {
-            copy(&path, &dest);
-        } else {
-            std::fs::copy(&path, &dest).unwrap();
-        }
-    }
 }
 
 const CONSUMER: &str = r#"use Avatar, VerifiedBadge from "@exact/cards"
@@ -51,7 +38,7 @@ fn consumer(tag: &str, source: &str) -> Scratch {
         std::env::temp_dir().join(format!("exact2-cards-exports-{tag}-{}", std::process::id())),
     );
     let _ = std::fs::remove_dir_all(&dir);
-    copy(
+    copy_tree(
         &repo().join("packages/cards"),
         &dir.join("node_modules/@exact/cards"),
     );

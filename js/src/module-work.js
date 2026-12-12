@@ -22,13 +22,71 @@
     var discarded = []; // steps of answers let go before their turn, run with no store
     var tearingDown = false;
     var adopted = 0; // adopted fetches in flight
+    var seqWatchers = new Map(); // sequence key -> Set<{ fn, owner, release }>
+    var seqByCall = new Map(); // call -> Set<release>
     function waiting() {
       var n = 0;
       ready.forEach(function (steps) {
         n += steps.length;
       });
+      seqWatchers.forEach(function (set) {
+        set.forEach(function (entry) {
+          if (entry.owner && hooks.live(entry.owner)) n++;
+        });
+      });
       return n;
     }
+    // Watch an external sequence (such as Android's clipboard write order, LLP 1133.006 D2)
+    // so an awaiting call stays parked until the sequence advances and rejects immediately.
+    global.__exact_sequence_watch = function (key, fn) {
+      if (typeof key !== "string" || typeof fn !== "function") return function () {};
+      var owner = hooks.current ? hooks.current() : null;
+      var set = seqWatchers.get(key);
+      if (!set) {
+        set = new Set();
+        seqWatchers.set(key, set);
+      }
+      var active = true;
+      var entry = { fn: fn, owner: owner, release: null };
+      function release() {
+        if (!active) return;
+        active = false;
+        set.delete(entry);
+        if (!set.size) seqWatchers.delete(key);
+        if (owner) {
+          var owned = seqByCall.get(owner);
+          if (owned) {
+            owned.delete(release);
+            if (!owned.size) seqByCall.delete(owner);
+          }
+        }
+        note();
+      }
+      entry.release = release;
+      set.add(entry);
+      if (owner) {
+        var owned = seqByCall.get(owner);
+        if (!owned) {
+          owned = new Set();
+          seqByCall.set(owner, owned);
+        }
+        owned.add(release);
+      }
+      note();
+      return release;
+    };
+    global.__exact_sequence_advanced = function (key, order) {
+      var set = seqWatchers.get(key);
+      if (!set || !set.size) return "";
+      var list = Array.from(set);
+      for (var i = 0; i < list.length; i++) {
+        try {
+          list[i].fn(order);
+        } catch (_) {}
+      }
+      if (hooks.readyAll) hooks.readyAll();
+      return "1";
+    };
     // What may still settle an answer waiting on module work, for the executor.
     function note() {
       if (routing) host(22, "state", JSON.stringify({ outstanding: adopted + waiting() }));
@@ -49,11 +107,18 @@
             s();
           });
           note();
+        } else if (!t && seqWatchers.size) {
+          note();
         }
       },
       // Finish readied storage chains when no further answer turn can run
       teardown: function () {
         tearingDown = true;
+        seqWatchers.forEach(function (set) {
+          Array.from(set).forEach(function (entry) {
+            entry.release();
+          });
+        });
         ready.forEach(function (steps) {
           steps.forEach(function (s) {
             discarded.push(s);
@@ -91,6 +156,12 @@
       // the let-go chain runs with no store, and stop counting as
       // outstanding. How many moved.
       forgot: function (call) {
+        var owned = seqByCall.get(call);
+        if (owned) {
+          Array.from(owned).forEach(function (release) {
+            release();
+          });
+        }
         var steps = ready.get(call);
         if (!steps) return 0;
         ready.delete(call);

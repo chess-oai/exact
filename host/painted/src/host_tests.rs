@@ -517,18 +517,32 @@ fn an_app_keeps_a_secret_across_a_relaunch_outside_the_agent() {
         .any(|(name, _)| name == "supabase.session"));
 }
 
-/// A development loop's generation reaches the host without a bake, so boot
-/// and the dev reload, which boots the same way, refuse a written ARIA
-/// number by name, as the bake would (LLP 1166.001 D3).
+/// Set positions and real-table row numbers boot on painted hosts; box-built
+/// grid row numbers are still refused by name, as the bake refuses them
+/// (LLP 1166.001 D3).
 #[test]
 fn a_written_aria_number_is_refused_at_boot() {
-    let plan = contract::compile(
-        "component A\n  view\n    column role=\"listbox\"\n      text \"Apple\" role=\"option\" aria-posinset=4 aria-setsize=10\n",
+    let native = contract::compile(
+        "component A\n  view\n    column\n      table aria-rowcount=100\n        tr aria-rowindex=40\n          td\n            text \"Row 40\"\n      column role=\"listbox\" aria-label=\"Fruits\"\n        text \"Apple\" role=\"option\" aria-posinset=4 aria-setsize=10\n",
+    )
+    .unwrap()
+    .encode();
+    assert!(Host::boot(
+        &native,
+        (),
+        Box::new(exact_kernel::MonospaceMeasurer::default()),
+        300.,
+        200.,
+    )
+    .is_ok());
+
+    let grid = contract::compile(
+        "component A\n  view\n    column role=\"grid\" aria-rowcount=100\n      row role=\"row\" aria-rowindex=4\n        text \"Cell\" role=\"gridcell\"\n",
     )
     .unwrap()
     .encode();
     let refused = Host::boot(
-        &plan,
+        &grid,
         (),
         Box::new(exact_kernel::MonospaceMeasurer::default()),
         300.,
@@ -536,7 +550,7 @@ fn a_written_aria_number_is_refused_at_boot() {
     )
     .map(|_| ());
     let host = std::env::consts::OS;
-    let says = format!("`aria-posinset`, `aria-setsize` are unavailable on the {host} host: native reporting of a written position or count is not built yet");
+    let says = format!("`aria-rowcount`, `aria-rowindex` are unavailable on the {host} host: a native host presents only a real `table`");
     assert!(
         matches!(&refused, Err(HostError::Unsupported(why)) if why.starts_with(&says)),
         "{refused:?}"

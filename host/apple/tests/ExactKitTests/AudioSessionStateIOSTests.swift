@@ -916,5 +916,169 @@ final class AudioSessionStateIOSTests: XCTestCase {
         XCTAssertEqual(fake.calls.filter { $0 == "configure" || $0 == "activate" }, ["configure"])
         AudioSession.playerWent(ObjectIdentifier(player))
     }
+
+    func testDeferredCapturePublishesStateOnlyAfterBackendSucceedsAndDoesNotSkipConcurrentHoldOnFailure() throws {
+        let holder = NSObject()
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        fake.onCall = { name in
+            if name == "activate" { entered.signal(); _ = release.wait(timeout: .now() + 5) }
+        }
+        fake.failure = "activate"
+
+        var heard: [UInt32] = []
+        var failures = 0
+        let settled = expectation(description: "failed deferred capture reports 6")
+        let id = AudioSession.claimCapture(mode: .measurement, options: [.defaultToSpeaker], background: true, deferred: true,
+                                           failure: { _ in failures += 1 }) { code in
+            heard.append(code)
+            if code == 6 { settled.fulfill() }
+        }
+        XCTAssertNotEqual(id, 0)
+        XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+        // Before `setActive(true)` returns, confirmed state must NOT be marked active optimistically.
+        XCTAssertFalse(AudioSession.isActive, "deferred capture must not mark session active before backend succeeds")
+        XCTAssertNil(AudioSession.lastActivatedConfiguration)
+
+        // Release the blocked failing activation and wait for its completion on main.
+        fake.onCall = nil
+        release.signal()
+        wait(for: [settled], timeout: 5)
+        XCTAssertEqual(failures, 1)
+        XCTAssertEqual(heard, [6])
+        XCTAssertFalse(AudioSession.isActive)
+        XCTAssertNil(AudioSession.lastActivatedConfiguration)
+
+        // A second deferred capture joining after failure (while first is still held) must hear 6, not 5.
+        let joinedRefused = expectation(description: "joining deferred claim hears 6 while session is inactive")
+        var joinedHeard: [UInt32] = []
+        let second = AudioSession.claimCapture(mode: .measurement, options: [.defaultToSpeaker], background: false, deferred: true) { code in
+            joinedHeard.append(code)
+            if code == 6 { joinedRefused.fulfill() }
+        }
+        wait(for: [joinedRefused], timeout: 5)
+        XCTAssertEqual(joinedHeard, [6])
+
+        // Releasing both captures restores resting, and a subsequent hold activates cleanly.
+        AudioSession.releaseCapture(id)
+        AudioSession.releaseCapture(second)
+        AudioSession.configuration = .init("playback")
+        fake.calls = []
+        try AudioSession.hold(ObjectIdentifier(holder))
+        XCTAssertTrue(AudioSession.isActive)
+        XCTAssertEqual(AudioSession.appliedConfiguration, .init("playback"))
+        XCTAssertEqual(AudioSession.lastActivatedConfiguration, .init("playback"))
+        XCTAssertEqual(fake.calls.filter { $0 == "configure" || $0 == "activate" }, ["configure", "activate"])
+        AudioSession.release(ObjectIdentifier(holder))
+    }
+
+    func testSupersededFailedDeferredActivationDoesNotClobberNewerActiveSession() throws {
+        let holder = NSObject()
+        AudioSession.configuration = .init("playback-mix")
+        let failedOnQueue = DispatchSemaphore(value: 0)
+        fake.failure = "activate"
+        fake.onCall = { name in
+            if name == "activate" {
+                // Signal right as the failing activation runs; `releaseCapture` + `hold` below execute on main
+                // before the stale `DispatchQueue.main.async` completion block runs on the next run-loop turn.
+                failedOnQueue.signal()
+            }
+        }
+        var firstHeard: [UInt32] = []
+        var firstFailures = 0
+        let first = AudioSession.claimCapture(mode: .measurement, options: [.defaultToSpeaker], background: false, deferred: true,
+                                              failure: { _ in firstFailures += 1 }) { firstHeard.append($0) }
+        XCTAssertEqual(failedOnQueue.wait(timeout: .now() + 5), .success)
+        fake.onCall = nil
+
+        // Supersede the failed deferred capture BEFORE its main-thread completion executes:
+        // release the capture and activate a sound hold synchronously on main.
+        AudioSession.releaseCapture(first)
+        try AudioSession.hold(ObjectIdentifier(holder))
+        XCTAssertTrue(AudioSession.isActive)
+        XCTAssertEqual(AudioSession.appliedConfiguration, .init("playback-mix"))
+        XCTAssertEqual(AudioSession.lastActivatedConfiguration, .init("playback-mix"))
+
+        // Drain the main queue so the stale failed completion block runs.
+        let drained = expectation(description: "main queue drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 5)
+
+        XCTAssertEqual(firstFailures, 1)
+        XCTAssertEqual(firstHeard, [], "released capture must not receive event 6")
+        // The newer active sound session must remain intact (no stale wipe of active/applied/activatedConfiguration).
+        XCTAssertTrue(AudioSession.isActive, "stale failed completion must not clear active")
+        XCTAssertEqual(AudioSession.appliedConfiguration, .init("playback-mix"), "stale failed completion must not clear applied")
+        XCTAssertEqual(AudioSession.lastActivatedConfiguration, .init("playback-mix"), "stale failed completion must not clear activatedConfiguration")
+
+        // A second hold must skip both configure and activate because the confirmed state was preserved.
+        fake.calls = []
+        try AudioSession.hold(ObjectIdentifier(holder))
+        XCTAssertEqual(fake.calls, [])
+        AudioSession.release(ObjectIdentifier(holder))
+    }
+
+    func testDeferredCaptureCancelledBeforeQueueRunsTouchesNothingAndCallSupersedesActivation() throws {
+        // Hold `AudioSession.queue` with a barrier block so `claimCapture(deferred: true)` is queued behind it.
+        let holdQueue = DispatchSemaphore(value: 0)
+        let queueBlocked = DispatchSemaphore(value: 0)
+        AudioSession.queue.async {
+            queueBlocked.signal()
+            _ = holdQueue.wait(timeout: .now() + 5)
+        }
+        XCTAssertEqual(queueBlocked.wait(timeout: .now() + 5), .success)
+
+        // Case 1: release before the deferred block starts on `queue` — skips setCategory and setActive completely.
+        fake.calls = []
+        let cancelled = AudioSession.claimCapture(mode: .measurement, options: [.defaultToSpeaker], background: false, deferred: true) { _ in
+            XCTFail("released capture must not receive events")
+        }
+        AudioSession.queue.async { } // no-op to keep ordering clear
+        // Release while `holdQueue` is released right after marking cancelled.
+        let releaseDone = expectation(description: "cancelled release settled")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { holdQueue.signal() }
+        AudioSession.releaseCapture(cancelled)
+        DispatchQueue.main.async { releaseDone.fulfill() }
+        wait(for: [releaseDone], timeout: 5)
+        XCTAssertFalse(fake.calls.contains("activate"), "cancelled deferred capture must never activate AVAudioSession")
+        XCTAssertEqual(fake.storedCategory, .ambient)
+
+        // Case 2: `claimCall` supersedes a queued deferred capture before it runs — never activates over CallKit.
+        let holdQueue2 = DispatchSemaphore(value: 0)
+        let queueBlocked2 = DispatchSemaphore(value: 0)
+        AudioSession.queue.async {
+            queueBlocked2.signal()
+            _ = holdQueue2.wait(timeout: .now() + 5)
+        }
+        XCTAssertEqual(queueBlocked2.wait(timeout: .now() + 5), .success)
+
+        fake.calls = []
+        var captureHeard: [UInt32] = []
+        let captureWoke = expectation(description: "capture under call hears 5")
+        let capture = AudioSession.claimCapture(mode: .measurement, options: [.defaultToSpeaker], background: false, deferred: true) { code in
+            captureHeard.append(code)
+            if code == 5 { captureWoke.fulfill() }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { holdQueue2.signal() }
+        let call = AudioSession.claimCall(video: false) { _ in }
+        wait(for: [captureWoke], timeout: 5)
+        XCTAssertFalse(fake.calls.contains("activate"), "call-superseded deferred capture must never call setActive(true)")
+        XCTAssertEqual(fake.storedCategory, .playAndRecord)
+        XCTAssertEqual(fake.storedMode, .voiceChat)
+        XCTAssertEqual(captureHeard, [5])
+        AudioSession.releaseCapture(capture)
+        AudioSession.releaseCall(call)
+    }
+
+    func testFailedSpeechActivationRestoresRestingInsteadOfLeavingPlaybackStranded() {
+        AudioSession.configuration = .init("ambient")
+        fake.failure = "activate"
+        let id = AudioSession.claimSpeech(type: "playback") { _ in }
+        XCTAssertEqual(id, 0)
+        XCTAssertNil(AudioSession.spoken)
+        XCTAssertFalse(AudioSession.isActive)
+        XCTAssertEqual(fake.storedCategory, .ambient, "failed speech activation restores resting category")
+        XCTAssertEqual(fake.storedMode, .default)
+    }
 }
 #endif

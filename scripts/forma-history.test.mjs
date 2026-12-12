@@ -314,8 +314,8 @@ test('history reads three design commits as token edits; a revert applies, is re
     const imported = await call({ method: 'import', client: 'design-tool:ada', kind: 'shadcn', source: css, name: 'globals.css' });
     expect(imported.status, JSON.stringify(imported)).toBe(200);
     expect(imported.ok.client).toBe('design-tool:ada');
-    // 23 colours, `--radius` a length and its derived `lg` (LLP 1121 stage 6 H).
-    expect(imported.ok.ops).toHaveLength(30);
+    // 23 colours, `--radius` a length and its derived `lg`, plus 4 offered role ops (`AccentColor` is reported in `review.offers` as declined for dark contrast, LLP 1116.019 D3).
+    expect(imported.ok.ops).toHaveLength(29);
     expect(imported.ok.review).toMatchObject({ importer: 'shadcn', counted: { source: 47, mapped: 47, reported: 0 }, tokens: 25 });
     expect(imported.ok.review.offers.map(o => o.role)).toEqual(['-exact-background', '-exact-label', '-exact-secondary-background', '-exact-separator', 'AccentColor']);
     expect(readFileSync(join(repo, 'app.forma'), 'utf8')).toBe(V1.replace('#000000', '#121212'));
@@ -475,3 +475,15 @@ test("history reads a .contract commit's state rows, and a revert undoes them, l
     rmSync(repo, { recursive: true, force: true });
   }
 }, 600_000);
+
+test('reverting a committed token deletion preserves its trailing comment in the proposed add-token', async () => {
+  const before = 'forma t\n\ntheme\n  ink = #112233  // artwork\n  edge = #101010\n';
+  const after = 'forma t\n\ntheme\n  edge = #101010\n';
+  await paramHistory(before, after, async ({ call, commit, read }) => {
+    const held = await call({ method: 'revert', commit });
+    expect(held.status, JSON.stringify(held)).toBe(200);
+    expect(held.ok.ops).toMatchObject([{ op: { op: 'add-token', name: 'ink', value: '#112233', comment: '// artwork' } }]);
+    expect((await call({ method: 'accept', proposal: held.ok.proposal })).status).toBe(200);
+    expect(read()).toBe(before);
+  });
+}, 120_000);

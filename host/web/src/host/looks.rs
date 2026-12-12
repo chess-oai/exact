@@ -15,7 +15,18 @@ pub fn declarations(
     css: impl Fn(&StyleProps) -> String,
 ) -> Vec<(u8, String)> {
     (looks.iter())
-        .map(|(state, look)| (*state, css(look)))
+        .map(|(state, look)| {
+            let mut decls = css(look);
+            // `clears::push` omits `outline-style:unset` for bare nodes so static `outline="unset"`
+            // never hides the UA `:focus-visible` ring; `:focus-visible` rewrites it to `revert!important`.
+            if *state == exact_kernel::LOOK_FOCUS_VISIBLE
+                && look.written.has(StyleId::OutlineStyle)
+                && !look.mask.has(StyleId::OutlineStyle)
+            {
+                decls.push_str("outline-style:unset;");
+            }
+            (*state, decls)
+        })
         .filter(|(_, css)| !css.is_empty())
         .collect()
 }
@@ -31,19 +42,120 @@ pub fn rules(at: &str, looks: &[(u8, String)]) -> String {
         let (shadow, own): (Vec<_>, Vec<_>) = css
             .split_terminator(';')
             .partition(|row| row.trim_start().starts_with("box-shadow:"));
-        let mut rows: String = own.into_iter()
-            .map(|row| match row.strip_prefix("scale:") {
-                Some(scale) => format!("--exact-scale:{scale}!important;scale:calc(var(--exact-scale,1) * var(--exact-press-factor,1))!important;"),
-                None => format!("{row}!important;"),
-            })
-            .collect();
+        let mut invalid_outline = String::new();
+        let mut rows = String::new();
+        let mut held_rows = String::new();
+        let mut has_solid_outline = false;
+        let mut has_outline_style = false;
+        let mut wrote_offset = false;
+        let mut held_differs = false;
+        for row in &own {
+            let trimmed = row.trim_start();
+            if let Some(scale) = trimmed.strip_prefix("scale:") {
+                let decl = format!(
+                    "--exact-scale:{scale}!important;scale:calc(var(--exact-scale,1) * var(--exact-press-factor,1))!important;"
+                );
+                rows.push_str(&decl);
+                held_rows.push_str(&decl);
+            } else if *state == exact_kernel::LOOK_FOCUS_VISIBLE
+                && trimmed == "outline-offset:unset"
+            {
+                // `outline-offset` is only written in `:focus-visible`, so omitting `unset`
+                // keeps the platform stylesheet's offset (`2px`, `-2px`, `0`) intact.
+            } else if *state == exact_kernel::LOOK_FOCUS_VISIBLE
+                && matches!(
+                    trimmed,
+                    "outline-style:unset" | "outline-width:unset" | "outline-color:unset"
+                )
+            {
+                // `outline-style` is not inherited, so CSS `unset` resolves to `initial` (`none`);
+                // `revert` restores the browser's focus ring over a base `outline="none"`, and
+                // the companion rule below restores Exact's invalid-field focus ring (`index.html`).
+                // On a held unfocused node (`[data-exact-held~=focus-visible]`), `revert` consults
+                // the browser's unfocused state (`none`), so give the held rule the platform ring.
+                let prop = trimmed.split_once(':').expect("colon").0;
+                if prop == "outline-style" {
+                    has_outline_style = true;
+                }
+                write!(rows, "{prop}:revert!important;").expect("a String");
+                let held_decl = match prop {
+                    "outline-style" => "outline-style:auto!important;",
+                    "outline-width" => "outline-width:1px!important;",
+                    _ => "outline-color:AccentColor!important;outline-color:-webkit-focus-ring-color!important;",
+                };
+                held_rows.push_str(held_decl);
+                held_differs = true;
+                let invalid_val = match prop {
+                    "outline-style" => "solid",
+                    "outline-width" => "2px",
+                    _ => "var(--exact-system-red)",
+                };
+                write!(invalid_outline, "{prop}:{invalid_val}!important;").expect("a String");
+            } else {
+                if trimmed == "outline-style:solid" {
+                    has_solid_outline = true;
+                    has_outline_style = true;
+                } else if trimmed.starts_with("outline-style:") {
+                    has_outline_style = true;
+                } else if trimmed.starts_with("outline-offset:") {
+                    wrote_offset = true;
+                }
+                write!(rows, "{row}!important;").expect("a String");
+                write!(held_rows, "{row}!important;").expect("a String");
+            }
+        }
         // A hover look is the whole hover, as `:active` is the whole press: it
         // replaces the neutral look's unsaid wash on this node, and a bar
         // button's dim (neutral.css, LLP 1129), and no image of the author's.
         if *state == LOOK_HOVER {
-            rows.push_str("--exact-hover-wash:none!important;--exact-hover-dim:1!important;");
+            let clear = "--exact-hover-wash:none!important;--exact-hover-dim:1!important;";
+            rows.push_str(clear);
+            held_rows.push_str(clear);
         }
-        holding(&mut out, *state, at, &rows, str::to_string);
+        // Bare controls restore `outline: revert; outline-offset: 2px` in
+        // index.html; an authored solid `:focus-visible outline` without an
+        // explicit `outline-offset` (including when cleared with `unset`)
+        // starts at CSS's initial `0px`, not that 2px.
+        if *state == exact_kernel::LOOK_FOCUS_VISIBLE && has_solid_outline && !wrote_offset {
+            rows.push_str("outline-offset:0px!important;");
+            held_rows.push_str("outline-offset:0px!important;");
+        }
+        if !rows.is_empty() {
+            if held_differs {
+                // Emit the held rule before real `:focus-visible` (equal specificity) so a
+                // really-focused element keeps `revert!important`, while an unfocused held
+                // element shows the platform ring without moving keyboard focus.
+                write!(
+                    out,
+                    "{at}[data-exact-held~=focus-visible]{ENABLED}{{{held_rows}}}{at}:focus-visible{ENABLED}{{{rows}}}",
+                )
+                .expect("a String");
+            } else {
+                holding(&mut out, *state, at, &rows, str::to_string);
+            }
+        }
+        // When `:focus-visible` restyles `outline-offset` alone, an unfocused held element
+        // receives neither UA `:focus-visible` nor `index.html`'s bare-control `outline: revert`.
+        // Apply the platform ring (and invalid-field ring) non-`!important` at one `#exact-root`
+        // specificity so it beats `all: unset` and `#exact-root [data-native]` while yielding to
+        // any authored `outline="none"` (`#exact-root#exact-root` / inline).
+        if *state == exact_kernel::LOOK_FOCUS_VISIBLE && wrote_offset && !has_outline_style {
+            let held = format!(
+                "#exact-root {at}[data-exact-held~=focus-visible]:not(:focus-visible){ENABLED}"
+            );
+            write!(
+                out,
+                "{held}{{{HELD_PLATFORM_OUTLINE}}}{held}{INVALID_FIELD}{{{HELD_INVALID_OUTLINE}}}",
+            )
+            .expect("a String");
+        }
+        if !invalid_outline.is_empty() {
+            // Match `index.html`'s invalid-field focus ring selector (LLP 1116.005 D8),
+            // which `revert!important` above otherwise discards as an author-origin rule.
+            holding(&mut out, *state, at, &invalid_outline, |owner| {
+                format!("{owner}{INVALID_FIELD}")
+            });
+        }
         if !shadow.is_empty() {
             // A grouped section owns the state, including hover over its
             // header, but casts on the card. `each` may wrap the section.
@@ -100,12 +212,28 @@ pub fn colour_below(at: &str, looks: &[(u8, String)], below: impl Fn(&str) -> St
     out
 }
 
+/// A disabled box says `disabled` (a bool's text; none, or "false", is enabled).
+const ENABLED: &str = ":not(:disabled,[disabled]:not([disabled=\"false\"]))";
+const INVALID_FIELD: &str = ":is(input[data-native],:is(textarea,div:where(.exact-plain-atom-editor))[data-native],input[data-exact-field],select:not([multiple]))[aria-invalid=\"true\"]";
+const HELD_PLATFORM_OUTLINE: &str = "outline-style:auto;outline-width:1px;outline-color:AccentColor;outline-color:-webkit-focus-ring-color;";
+const HELD_INVALID_OUTLINE: &str =
+    "outline-style:solid;outline-width:2px;outline-color:var(--exact-system-red);";
+
+/// Companion rules emitted after a `@media` rule containing `outline-style:revert;` so an
+/// unfocused held node (`[data-exact-held~=focus-visible]`) gets the platform ring (and an
+/// invalid field keeps Exact's invalid-field ring on both held and real `:focus-visible`) at
+/// the same specificity as `selector`, via `:where(...)`, so any later `@media` `outline="none"`
+/// still wins in cascade order.
+pub fn media_outline_revert_rules(cond: &str, selector: &str) -> String {
+    format!(
+        "@media {cond}{{{selector}:where([data-exact-held~=focus-visible]:not(:focus-visible){ENABLED}){{{HELD_PLATFORM_OUTLINE}}}{selector}:where(:is([data-exact-held~=focus-visible],:focus-visible){ENABLED}{INVALID_FIELD}){{{HELD_INVALID_OUTLINE}}}}}"
+    )
+}
+
 /// `rows` as look `state`'s rule on what `selector` makes of each selector
 /// of the element `at` selects while the state holds (that selector itself,
 /// for the element's own rule).
 fn holding(out: &mut String, state: u8, at: &str, rows: &str, selector: impl Fn(&str) -> String) {
-    // A disabled box says `disabled` (a bool's text; none, or "false", is enabled).
-    let on = ":not(:disabled,[disabled]:not([disabled=\"false\"]))";
     match state {
         // A held state (LLP 1122 D8, `data-exact-held`) is the state's own
         // rule, whatever the pointer (the input glue's `hold`).
@@ -113,15 +241,15 @@ fn holding(out: &mut String, state: u8, at: &str, rows: &str, selector: impl Fn(
             out,
             "@media (any-hover:hover){{{}{{{rows}}}}}{}{{{rows}}}",
             selector(&format!(
-                ":where(html:not([data-exact-input=touch])) {at}:hover{on}"
+                ":where(html:not([data-exact-input=touch])) {at}:hover{ENABLED}"
             )),
-            selector(&format!("{at}[data-exact-held~=hover]{on}")),
+            selector(&format!("{at}[data-exact-held~=hover]{ENABLED}")),
         ),
         _ => write!(
             out,
             "{},{}{{{rows}}}",
-            selector(&format!("{at}:focus-visible{on}")),
-            selector(&format!("{at}[data-exact-held~=focus-visible]{on}")),
+            selector(&format!("{at}:focus-visible{ENABLED}")),
+            selector(&format!("{at}[data-exact-held~=focus-visible]{ENABLED}")),
         ),
     }
     .expect("a String");
@@ -305,5 +433,193 @@ mod tests {
             "the rules add no transition: {css}"
         );
         assert!(rules("x", &[]).is_empty(), "no looks, no rule");
+    }
+
+    #[test]
+    fn looks_emit_text_decoration_and_focus_visible_outline() {
+        use exact_kernel::{StyleId, StyleValue, LOOK_FOCUS_VISIBLE};
+        let mut hover = StyleProps::default();
+        for (id, text) in [
+            (StyleId::TextDecorationLine, "underline"),
+            (StyleId::TextDecorationStyle, "wavy"),
+            (StyleId::TextDecorationColor, "#cc0000"),
+            (StyleId::TextDecorationThickness, "2px"),
+        ] {
+            hover
+                .set_dynamic(id, &StyleValue::Text(text.into()))
+                .unwrap();
+        }
+        let mut focus_no_offset = StyleProps::default();
+        for (id, text) in [
+            (StyleId::OutlineStyle, "solid"),
+            (StyleId::OutlineWidth, "2px"),
+            (StyleId::OutlineColor, "#0066cc"),
+        ] {
+            focus_no_offset
+                .set_dynamic(id, &StyleValue::Text(text.into()))
+                .unwrap();
+        }
+        let mut focus_with_offset = focus_no_offset.clone();
+        focus_with_offset
+            .set_dynamic(StyleId::OutlineOffset, &StyleValue::Text("4px".into()))
+            .unwrap();
+
+        let css = rules(
+            "[data-view=\"9\"]",
+            &declarations(
+                &[(LOOK_HOVER, hover), (LOOK_FOCUS_VISIBLE, focus_no_offset)],
+                |l| crate::css::css_text(l, &[]).0,
+            ),
+        );
+        for decl in [
+            "text-decoration-line:underline!important;",
+            "text-decoration-style:wavy!important;",
+            "text-decoration-color:rgba(204,0,0,1)!important;",
+            "text-decoration-thickness:2px!important;",
+            "outline-style:solid!important;",
+            "outline-width:2px!important;",
+            "outline-color:rgba(0,102,204,1)!important;",
+            "outline-offset:0px!important;",
+        ] {
+            assert!(css.contains(decl), "missing `{decl}` in {css}");
+        }
+
+        let offset_css = rules(
+            "[data-view=\"10\"]",
+            &declarations(&[(LOOK_FOCUS_VISIBLE, focus_with_offset)], |l| {
+                crate::css::css_text(l, &[]).0
+            }),
+        );
+        assert!(
+            offset_css.contains("outline-offset:4px!important;"),
+            "{offset_css}"
+        );
+        assert!(
+            !offset_css.contains("outline-offset:0px!important;"),
+            "{offset_css}"
+        );
+
+        let mut focus_unset = StyleProps::default();
+        for id in [
+            StyleId::OutlineWidth,
+            StyleId::OutlineStyle,
+            StyleId::OutlineColor,
+        ] {
+            focus_unset.written.set(id);
+        }
+        let unset_css = rules(
+            "[data-view=\"11\"]",
+            &declarations(&[(LOOK_FOCUS_VISIBLE, focus_unset)], |l| {
+                crate::css::css_text(l, &[]).0
+            }),
+        );
+        for decl in [
+            "outline-style:revert!important;",
+            "outline-width:revert!important;",
+            "outline-color:revert!important;",
+            "outline-style:auto!important;",
+            "outline-width:1px!important;",
+            "outline-color:AccentColor!important;outline-color:-webkit-focus-ring-color!important;",
+            "[aria-invalid=\"true\"]{",
+            "outline-style:solid!important;",
+            "outline-width:2px!important;",
+            "outline-color:var(--exact-system-red)!important;",
+        ] {
+            assert!(unset_css.contains(decl), "missing `{decl}` in {unset_css}");
+        }
+        assert!(
+            unset_css.find("[data-exact-held~=focus-visible]").unwrap()
+                < unset_css.find(":focus-visible").unwrap(),
+            "held focus rule precedes real :focus-visible so real focus keeps revert: {unset_css}"
+        );
+        assert!(!unset_css.contains("outline-style:unset"), "{unset_css}");
+
+        // Clearing `outline-offset` with `unset` beside a solid outline still zeroes the bare
+        // control's 2px platform offset, matching omitting `outline-offset`.
+        let mut focus_solid_unset_offset = StyleProps::default();
+        for (id, text) in [
+            (StyleId::OutlineStyle, "solid"),
+            (StyleId::OutlineWidth, "2px"),
+            (StyleId::OutlineColor, "#cc0000"),
+        ] {
+            focus_solid_unset_offset
+                .set_dynamic(id, &StyleValue::Text(text.into()))
+                .unwrap();
+        }
+        focus_solid_unset_offset.written.set(StyleId::OutlineOffset);
+        let unset_offset_css = rules(
+            "[data-view=\"12\"]",
+            &declarations(&[(LOOK_FOCUS_VISIBLE, focus_solid_unset_offset)], |l| {
+                crate::css::css_text(l, &[]).0
+            }),
+        );
+        assert!(
+            unset_offset_css.contains("outline-offset:0px!important;"),
+            "solid outline with cleared outline-offset must emit 0px: {unset_offset_css}"
+        );
+        assert!(
+            !unset_offset_css.contains("outline-offset:unset"),
+            "{unset_offset_css}"
+        );
+
+        // Offset-only `:focus-visible` gives held unfocused elements the platform ring (and
+        // invalid-field ring) non-`!important` so explicit `outline="none"` still wins.
+        let mut focus_offset_only = StyleProps::default();
+        focus_offset_only
+            .set_dynamic(StyleId::OutlineOffset, &StyleValue::Text("4px".into()))
+            .unwrap();
+        let offset_only_css = rules(
+            "[data-view=\"13\"]",
+            &declarations(&[(LOOK_FOCUS_VISIBLE, focus_offset_only)], |l| {
+                crate::css::css_text(l, &[]).0
+            }),
+        );
+        assert!(
+            offset_only_css.contains(
+                "#exact-root [data-view=\"13\"][data-exact-held~=focus-visible]:not(:focus-visible)"
+            ),
+            "{offset_only_css}"
+        );
+        assert!(
+            offset_only_css.contains("outline-style:auto;outline-width:1px;"),
+            "{offset_only_css}"
+        );
+        assert!(
+            offset_only_css
+                .contains("[aria-invalid=\"true\"]{outline-style:solid;outline-width:2px;"),
+            "{offset_only_css}"
+        );
+
+        // `:hover` `currentcolor` decoration uses `--exact-decoration-current` (resolved to
+        // placeholder ink on empty fields by `neutral.css`/`markup-editor.js`, else `currentcolor`).
+        let mut hover_current = StyleProps::default();
+        hover_current
+            .set_dynamic(
+                StyleId::TextDecorationLine,
+                &StyleValue::Text("underline".into()),
+            )
+            .unwrap();
+        hover_current
+            .set_dynamic(
+                StyleId::TextDecorationColor,
+                &StyleValue::Text("currentcolor".into()),
+            )
+            .unwrap();
+        let current_css = rules(
+            "[data-view=\"14\"]",
+            &declarations(&[(LOOK_HOVER, hover_current)], |l| {
+                crate::css::css_text(l, &[]).0
+            }),
+        );
+        assert!(
+            current_css.contains(
+                "text-decoration-color:var(--exact-decoration-current,currentcolor)!important;"
+            ),
+            "{current_css}"
+        );
+        assert!(
+            !css.contains("--exact-decoration-current"),
+            "explicit decoration color must not reference --exact-decoration-current: {css}"
+        );
     }
 }

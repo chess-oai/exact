@@ -17,7 +17,11 @@ fn right_to_left_leads_to_the_strings_table() {
 #[test]
 fn host_safe_area_custom_properties_look_up_the_safe_area_concept() {
     for name in [
+        "--exact-safe-area-inset-top",
         "--exact-safe-area-inset-bottom",
+        "--exact-safe-area-inset-left",
+        "--exact-safe-area-inset-right",
+        "--exact-owner-safe-area-inset-top",
         "--exact-owner-safe-area-inset-bottom",
     ] {
         let out = stdout(&vocab(&[name]));

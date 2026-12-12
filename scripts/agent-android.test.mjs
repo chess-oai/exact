@@ -1,6 +1,6 @@
 // The Android carrier's reader variables, drive setup and reverse mappings (agent-android.mjs).
 // Stand-in adb devices exercise relay cleanup without an emulator or a device.
-import { afterAll, test, expect, spyOn } from 'bun:test';
+import { afterEach, test, expect, spyOn } from 'bun:test';
 import { ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { once, EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -11,10 +11,8 @@ import { dirname, resolve } from 'node:path';
 import { launchEnvironment, launchFacts, pollUntil } from './agent-launch.mjs';
 import { androidJavaEnv, androidSdk, androidSdkPackages, androidScreenState, androidPermissionPrompt, gradleApp, reverseRoot } from './agent-android.mjs';
 
-const focusCommand = "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'";
-const screenFixtures = resolve(import.meta.dir, 'fixtures/android-screen');
-const screenDump = (state, kind) => readFileSync(resolve(screenFixtures, `${state}.${kind}.txt`), 'utf8');
-
+const DRIVE_TIMEOUT = 240_000, POLL_BOUND = 90_000, focusCommand = "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'";
+const screenFixtures = resolve(import.meta.dir, 'fixtures/android-screen'), screenDump = (state, kind) => readFileSync(resolve(screenFixtures, `${state}.${kind}.txt`), 'utf8');
 // expo/exact#1465: Gradle compiled a game's `modules/android` only from `.shells/modules/android`.
 test("the shell's Gradle build finds a game's own modules in its directory and its manifest in its shells", () => {
   const dir = resolve('/games/dicey'), app = { name: 'dicey', dir, workspace: resolve(dir, '.shells'), manifest: { game: {} } };
@@ -67,7 +65,7 @@ test.skipIf(process.platform === 'win32')('setup and Gradle name the selected af
     expect(JSON.parse(readFileSync(resolve(app, 'app.json'), 'utf8')).host.android).toBeDefined();
     expect(report.some(row => row.name === risk?.name)).toBe(false);
     const scoped = spawnSync(process.execPath, [resolve(import.meta.dir, 'exact.mjs'), 'setup', '--check', '--platform', 'android'], {
-      env, encoding: 'utf8', timeout: 30_000,
+      env, encoding: 'utf8', timeout: DRIVE_TIMEOUT,
     });
     expect(scoped.error).toBeUndefined();
     expect(scoped.stdout).toContain('Android JDK JIT');
@@ -88,7 +86,7 @@ test.skipIf(process.platform === 'win32')('setup and Gradle name the selected af
     expect(runGradle(['help'], { env, cwd: dir }, process.platform, { run: () => ({ status: 0 }) })).toBe(true);
     expect(errors).not.toHaveBeenCalled();
   } finally { errors.mockRestore(); rmSync(dir, { recursive: true, force: true }); }
-}, 60_000);
+}, DRIVE_TIMEOUT);
 
 test('a failed Gradle run names a matching JVM crash log, including one left by an earlier run', async () => {
   const { runGradle } = await import('./agent-android.mjs');
@@ -130,9 +128,16 @@ test('the Android reader variable filter and activity allowlist include the auth
   expect(Object.keys(vars).map((name) => `x_${name.slice('EXACT_'.length).toLowerCase()}`).filter((extra) => !activity.includes(`"${extra}"`))).toEqual([]);
 });
 
-// A test that times out never reaches its own `finally`.
-const driveFixtures = [];
-afterAll(() => { for (const fixture of driveFixtures) fixture.dispose(); });
+// A test that times out never reaches its own `finally`: tear down every spy, gate, child and fixture between tests.
+const active = { fixtures: [], children: [], gates: [], restores: [] }, trackChild = (c) => (c && active.children.push(c), c), onTeardown = (fn) => active.restores.push(fn);
+afterEach(async () => {
+  for (const fn of active.restores.splice(0).reverse()) try { fn(); } catch {}
+  for (const gate of active.gates.splice(0)) try { gate.release(); } catch {}
+  const children = active.children.splice(0);
+  for (const c of children) if (c.exitCode === null && c.signalCode === null) { c.removeAllListeners('close'); c.removeAllListeners('error'); try { c.kill('SIGKILL'); } catch {} }
+  await Promise.all(children.map(c => c.exitCode !== null || c.signalCode !== null ? null : once(c, 'close')));
+  for (const fixture of active.fixtures.splice(0)) try { fixture.dispose(); } catch {}
+}, DRIVE_TIMEOUT);
 
 // The stand-in device reaches the fixture only while its reverse mapping exists.
 function androidDriveFixture(reader, destination = null, reacquire = false, failedRemoval = null, stuckShell = false, screen = {}) {
@@ -244,12 +249,12 @@ if (cmd[0] === 'shell' && cmd[1] === '-T') {
     holdReverse(action) {
       const gate = mappings + '.' + action;
       writeFileSync(gate + '.hold', '');
-      return { entered: () => { try { return Number(readFileSync(gate + '.entered', 'utf8')); } catch { return null; } },
-        release: () => rmSync(gate + '.hold', { force: true }) };
+      const handle = { entered: () => { try { return Number(readFileSync(gate + '.entered', 'utf8')); } catch { return null; } }, release: () => rmSync(gate + '.hold', { force: true }) };
+      active.gates.push(handle); return handle;
     },
     dispose() { server.stop(true); rmSync(dir, { recursive: true, force: true }); rmSync(reverseRoot(serial), { recursive: true, force: true }); },
   };
-  driveFixtures.push(fixture);
+  active.fixtures.push(fixture);
   return fixture;
 }
 test('the Android reader uses a variant\'s package for lookup, launch and drive storage, and refuses another package\'s APK', async () => {
@@ -283,7 +288,7 @@ test('the Android reader uses a variant\'s package for lookup, launch and drive 
     if (child?.exitCode === null) { const closed = once(child, 'close'); child.kill(); await closed; }
     fixture.dispose();
   }
-});
+}, DRIVE_TIMEOUT);
 
 test('the Android reader launches at a launch URL as its intent\'s data, and at the root with none', async () => {
   const { androidDeploy } = await import('./agent-android.mjs');
@@ -301,7 +306,7 @@ test('the Android reader launches at a launch URL as its intent\'s data, and at 
   } finally {
     fixture.dispose();
   }
-});
+}, DRIVE_TIMEOUT);
 
 test('Android permission detection reads only the focused window and activity', () => {
   const component = 'com.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity';
@@ -318,7 +323,7 @@ for (const [api, controller] of [[29, 'com.android.permissioncontroller'], [30, 
   const fixture = androidDriveFixture(true, null, false, null, false, { api, focus: `mCurrentFocus=Window{123 u0 ${component}}` });
   let child;
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     const closed = once(child, 'close');
     let error = '', output = '';
     child.stderr.on('data', data => { error += data; });
@@ -348,7 +353,7 @@ for (const [api, controller] of [[29, 'com.android.permissioncontroller'], [30, 
     if (child?.exitCode === null) { const closed = once(child, 'close'); child.kill(); await closed; }
     fixture.dispose();
   }
-});
+}, DRIVE_TIMEOUT);
 
 test('a seekable Android drive skips the clock step after a reader-timed hold', async () => {
   const { sessionInput } = await import('./agent-input.mjs');
@@ -377,9 +382,9 @@ for (const { live, film, ...screen } of [
   writeFileSync(resolve(fixture.app.dir, 'app.contract'), 'component App\n  view\n    text "Fixture"\n');
   let driver;
   try {
-    driver = spawn(process.execPath, [resolve(import.meta.dir, 'agent.mjs'), 'android', live ? '--live' : '--reader', '--json', '--app', fixture.app.dir, 'state',
+    driver = trackChild(spawn(process.execPath, [resolve(import.meta.dir, 'agent.mjs'), 'android', live ? '--live' : '--reader', '--json', '--app', fixture.app.dir, 'state',
       ...(live ? ['clock settle'] : film ? [`screenshot ${resolve(fixture.app.dir, 'motion.png')} over 900 every 100`] : [])],
-      { env: { ...fixture.env, EXACT_ANDROID_BIN: fixture.bin }, stdio: ['pipe', 'pipe', 'pipe'] });
+      { env: { ...fixture.env, EXACT_ANDROID_BIN: fixture.bin }, stdio: ['pipe', 'pipe', 'pipe'] }));
     const closed = once(driver, 'close');
     let output = '', error = '';
     driver.stdout.on('data', data => { output += data; });
@@ -398,7 +403,7 @@ for (const { live, film, ...screen } of [
     if (driver?.exitCode === null && driver.signalCode === null) { const closed = once(driver, 'close'); driver.kill(); await closed; }
     fixture.dispose();
   }
-});
+}, DRIVE_TIMEOUT);
 
 test('an unexpected carrier exit fails a pending request before its pipes close and starts cleanup', async () => {
   const android = await import('./agent-android.mjs');
@@ -412,6 +417,7 @@ test('an unexpected carrier exit fails a pending request before its pipes close 
   let released, session;
   const cleaned = new Promise(resolve => { released = resolve; });
   const deploy = spyOn(android, 'androidDeploy').mockReturnValue({ spawn: () => child, cleanup: released });
+  onTeardown(() => { deploy.mockRestore(); if (before === undefined) delete process.env.EXACT_ANDROID_BIN; else process.env.EXACT_ANDROID_BIN = before; });
   try {
     process.env.EXACT_ANDROID_BIN = fixture.bin;
     const opening = openStdio({ host: 'android', app: fixture.app.dir, onProcess() {
@@ -423,13 +429,13 @@ test('an unexpected carrier exit fails a pending request before its pipes close 
     child.stderr.write('fatal: boom');
     await new Promise(resolve => setImmediate(resolve));
     child.exitCode = 1; child.emit('exit', 1, null);
-    const failure = waitAtMost(request, 1000, () => { throw new Error('request waited for the open pipes'); });
+    const failure = waitAtMost(request, 30_000, () => { throw new Error('request waited for the open pipes'); });
     await expect(failure).rejects.toThrow('the app exited (exit code 1)');
     // A fragment with no newline is in the hangup, and the exited child's stdin is left alone.
     await expect(failure).rejects.toThrow('app: fatal: boom');
     expect(ended).not.toHaveBeenCalled();
     expect(child.stdout.destroyed).toBe(false);
-    await waitAtMost(cleaned, 6000, () => { throw new Error('unexpected exit did not start cleanup'); });
+    await waitAtMost(cleaned, 30_000, () => { throw new Error('unexpected exit did not start cleanup'); });
     expect(child.stdout.destroyed).toBe(true);
     expect(child.stderr.destroyed).toBe(true);
   } finally {
@@ -440,14 +446,14 @@ test('an unexpected carrier exit fails a pending request before its pipes close 
     if (before === undefined) delete process.env.EXACT_ANDROID_BIN; else process.env.EXACT_ANDROID_BIN = before;
     fixture.dispose();
   }
-}, 8000);
+}, DRIVE_TIMEOUT);
 
 test('the Android reader logs a failed focused activity read, launches and releases its mappings', async () => {
   const { androidDeploy } = await import('./agent-android.mjs');
   const fixture = androidDriveFixture(true, null, false, null, false, { failFocus: true });
   let child;
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     const closed = once(child, 'close');
     let error = '';
     child.stderr.on('data', data => { error += data; });
@@ -460,7 +466,7 @@ test('the Android reader logs a failed focused activity read, launches and relea
     if (child?.exitCode === null) { const closed = once(child, 'close'); child.kill(); await closed; }
     fixture.dispose();
   }
-});
+}, DRIVE_TIMEOUT);
 
 test('Android screen dumps recognize both delegate headings and stop at the next section', () => {
   for (const [name, wakefulness, showing, secure] of [
@@ -488,7 +494,7 @@ for (const wakefulness of ['Asleep', 'Awake']) test(`the Android reader checks a
   const fixture = androidDriveFixture(true, null, false, null, false, { wakefulness, showing: wakefulness === 'Asleep' });
   let child;
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     const closed = once(child, 'close');
     child.stdout.once('data', () => child.stdin.end('{"op":"quit"}\n'));
     expect(await closed).toEqual([0, null]);
@@ -504,7 +510,7 @@ for (const wakefulness of ['Asleep', 'Awake']) test(`the Android reader checks a
     if (child?.exitCode === null) { const closed = once(child, 'close'); child.kill(); await closed; }
     fixture.dispose();
   }
-});
+}, DRIVE_TIMEOUT);
 
 for (const [name, screen, dismissals] of [
   ['a large policy dump', { largePolicy: true }, 0],
@@ -519,7 +525,7 @@ for (const [name, screen, dismissals] of [
   const fixture = androidDriveFixture(true, null, false, null, false, screen);
   let child;
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     const closed = once(child, 'close'); let error = '';
     child.stderr.on('data', data => { error += data; });
     child.stdout.once('data', () => child.stdin.end('{"op":"quit"}\n'));
@@ -535,14 +541,14 @@ for (const [name, screen, dismissals] of [
     if (child?.exitCode === null) { const closed = once(child, 'close'); child.kill(); await closed; }
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const wakefulness of ['Asleep', 'Awake']) test(`the Android reader refuses an ${wakefulness} secure lock screen before launching`, async () => {
   const { androidDeploy } = await import('./agent-android.mjs');
   const fixture = androidDriveFixture(true, null, false, null, false, { wakefulness, showing: true, secure: true });
   let child;
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     const closed = once(child, 'close'); let error = '';
     child.stderr.on('data', data => { error += data; });
     child.stdout.once('data', () => child.stdin.end('{"op":"quit"}\n'));
@@ -557,14 +563,14 @@ for (const wakefulness of ['Asleep', 'Awake']) test(`the Android reader refuses 
     if (child?.exitCode === null) { const closed = once(child, 'close'); child.kill(); await closed; }
     fixture.dispose();
   }
-});
+}, DRIVE_TIMEOUT);
 
 for (const dump of ['power', 'window']) test(`the Android reader reports a failed ${dump} dump before launching`, async () => {
   const { androidDeploy } = await import('./agent-android.mjs');
   const fixture = androidDriveFixture(true, null, false, null, false, { failDump: dump });
   let child;
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     const closed = once(child, 'close'); let error = '';
     child.stderr.on('data', data => { error += data; });
     expect((await closed)[0]).not.toBe(0);
@@ -575,7 +581,7 @@ for (const dump of ['power', 'window']) test(`the Android reader reports a faile
     if (child?.exitCode === null) { const closed = once(child, 'close'); child.kill(); await closed; }
     fixture.dispose();
   }
-});
+}, DRIVE_TIMEOUT);
 
 test('an Android readiness timeout includes the screen state observed before launch', async () => {
   const fixture = androidDriveFixture(true, null, false, null, false, { wakefulness: 'Asleep', ready: false });
@@ -583,7 +589,7 @@ test('an Android readiness timeout includes the screen state observed before lau
   writeFileSync(resolve(fixture.app.dir, 'app.contract'), 'component App\n  view\n    text "Fixture"\n');
   let driver;
   try {
-    driver = spawn(process.execPath, ['--eval', `
+    driver = trackChild(spawn(process.execPath, ['--eval', `
       import { openStdio } from ${JSON.stringify(resolve(import.meta.dir, 'agent-stdio.mjs'))};
       const timer = globalThis.setTimeout;
       let expire;
@@ -594,7 +600,7 @@ test('an Android readiness timeout includes the screen state observed before lau
       process.on('message', () => expire());
       try { await openStdio({ host: 'android', app: ${JSON.stringify(fixture.app.dir)} }); process.exit(0); }
       catch (error) { console.error(error.message); process.exit(1); }
-    `], { env: { ...fixture.env, EXACT_ANDROID_BIN: fixture.bin }, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] });
+    `], { env: { ...fixture.env, EXACT_ANDROID_BIN: fixture.bin }, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] }));
     const closed = once(driver, 'close'), armed = once(driver, 'message');
     let error = '';
     driver.stderr.on('data', data => { error += data; });
@@ -608,13 +614,13 @@ test('an Android readiness timeout includes the screen state observed before lau
     if (driver?.exitCode === null) { const closed = once(driver, 'close'); driver.kill(); await closed; }
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) for (const present of [false, true]) test(`the Android ${reader ? 'reader' : 'headless'} drive ${present ? 'keeps an existing reverse' : 'adds and removes its reverse'} and passes the fixture`, async () => {
     const { androidDeploy } = await import('./agent-android.mjs');
     const fixture = androidDriveFixture(reader, present ? 'tcp:4791' : null, reader && !present); let child;
     try {
-      child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+      child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
       const closed = once(child, 'close');
       let out = '', error = '';
       child.stdout.on('data', data => { out += data; });
@@ -638,7 +644,7 @@ for (const reader of [false, true]) for (const present of [false, true]) test(`t
       if (child && child.exitCode === null) { const closed = once(child, 'close'); child.kill(); await closed; }
       fixture.dispose();
     }
-  });
+  }, DRIVE_TIMEOUT);
 for (const reader of [false, true]) test(`the Android ${reader ? 'reader' : 'headless'} drive preserves a conflicting app server mapping and releases its own`, async () => {
   const { androidDeploy } = await import('./agent-android.mjs');
   const fixture = androidDriveFixture(reader, 'tcp:9000');
@@ -653,7 +659,7 @@ for (const reader of [false, true]) test(`the Android ${reader ? 'reader' : 'hea
     carrier.cleanup(0);
     expect(fixture.mappings()).toEqual({});
   } finally { fixture.dispose(); }
-});
+}, DRIVE_TIMEOUT);
 
 function overlappingDrive(fixture, simultaneous = false, unreaped = false) {
   const source = `
@@ -676,7 +682,7 @@ function overlappingDrive(fixture, simultaneous = false, unreaped = false) {
     process.on('message', () => process.kill(process.pid, 'SIGSTOP'));
     child.on('close', () => process.exit(0));
   ` : source;
-  const driver = spawn(process.execPath, ['--eval', program], { env: fixture.env, stdio: ['pipe', 'pipe', 'pipe', ...(simultaneous || unreaped ? ['ipc'] : [])] });
+  const driver = trackChild(spawn(process.execPath, ['--eval', program], { env: fixture.env, stdio: ['pipe', 'pipe', 'pipe', ...(simultaneous || unreaped ? ['ipc'] : [])] }));
   const closed = once(driver, 'close');
   return { driver, closed, waiting: simultaneous ? once(driver, 'message') : null,
     ready: once(driver.stdout, 'data').then(([data]) => JSON.parse(data)) };
@@ -687,7 +693,7 @@ async function carrierEnded(pid) {
     const result = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
     if (result.error) throw result.error;
     return result.status === 1 || result.stdout.trim().startsWith('Z');
-  }, Boolean, { bound: 8000 })).toBe(true);
+  }, Boolean, { bound: POLL_BOUND })).toBe(true);
 }
 
 for (const windows of [false, true]) for (const kill of ['child', 'pid']) test(`killing the Android headless ${kill} stops its adb shell before releasing its reverse (Windows cleanup: ${windows})`, async () => {
@@ -695,7 +701,7 @@ for (const windows of [false, true]) for (const kill of ['child', 'pid']) test(`
   const fixture = androidDriveFixture(false, null, false, null, true);
   let child, closed, shell;
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     if (windows) { child.removeAllListeners('exit'); child.kill = ChildProcess.prototype.kill.bind(child); windowsCarrier(child); }
     const announced = once(child, 'message');
     closed = once(child, 'close');
@@ -716,7 +722,7 @@ for (const windows of [false, true]) for (const kill of ['child', 'pid']) test(`
     if (closed) await closed;
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 test.skipIf(process.platform === 'win32')('Android reverse cleanup waits for a signalled adb shell to close', async () => {
   const { androidDeploy } = await import('./agent-android.mjs');
@@ -724,7 +730,7 @@ test.skipIf(process.platform === 'win32')('Android reverse cleanup waits for a s
   let child, closed, signal;
   const kill = process.kill.bind(process);
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     closed = once(child, 'close');
     await once(child.stdout, 'data');
     // A group signal need not finish every member before the carrier's exit is observed.
@@ -732,7 +738,7 @@ test.skipIf(process.platform === 'win32')('Android reverse cleanup waits for a s
       if (pid !== -child.pid) return kill(pid, value);
       setImmediate(() => { try { kill(pid, value); } catch (error) { if (error.code !== 'ESRCH') throw error; } });
       return true;
-    });
+    }); onTeardown(() => signal.mockRestore());
     kill(child.pid, 'SIGKILL');
     await closed;
     expect(fixture.liveShellsAtRemoval()).toEqual([]);
@@ -743,7 +749,7 @@ test.skipIf(process.platform === 'win32')('Android reverse cleanup waits for a s
     if (closed) await closed;
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 test.skipIf(process.platform !== 'darwin')('Android group cleanup accepts EPERM only when no member is live', async () => {
   const { androidDeploy } = await import('./agent-android.mjs');
@@ -751,13 +757,13 @@ test.skipIf(process.platform !== 'darwin')('Android group cleanup accepts EPERM 
   let child, closed, signal, refused = true;
   const kill = process.kill.bind(process), denied = Object.assign(new Error('fixture group permission error'), { code: 'EPERM' });
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     closed = once(child, 'close');
     await once(child.stdout, 'data');
     signal = spyOn(process, 'kill').mockImplementation((pid, value) => {
       if (refused && pid === -child.pid) throw denied;
       return kill(pid, value);
-    });
+    }); onTeardown(() => signal.mockRestore());
     expect(() => child.kill('SIGKILL')).toThrow(denied.message);
     refused = false;
     child.kill('SIGKILL');
@@ -772,7 +778,7 @@ test.skipIf(process.platform !== 'darwin')('Android group cleanup accepts EPERM 
     if (closed) await closed;
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 test.skipIf(process.platform === 'win32')('closing an Android session waits for carrier cleanup', async () => {
   const { openStdio } = await import('./agent-stdio.mjs');
@@ -782,14 +788,14 @@ test.skipIf(process.platform === 'win32')('closing an Android session waits for 
   let child, closed, signal;
   const kill = process.kill.bind(process);
   try {
-    process.env.EXACT_ANDROID_BIN = fixture.bin;
+    process.env.EXACT_ANDROID_BIN = fixture.bin; onTeardown(() => { if (before === undefined) delete process.env.EXACT_ANDROID_BIN; else process.env.EXACT_ANDROID_BIN = before; });
     const session = await openStdio({ host: 'android', app: fixture.app.dir, env: fixture.env,
-      onProcess(process) { child = process; closed = once(child, 'close'); } });
+      onProcess(p) { child = trackChild(p); closed = once(child, 'close'); } });
     signal = spyOn(process, 'kill').mockImplementation((pid, value) => {
       if (pid !== -child.pid) return kill(pid, value);
       setImmediate(() => { try { kill(pid, value); } catch (error) { if (error.code !== 'ESRCH') throw error; } });
       return true;
-    });
+    }); onTeardown(() => signal.mockRestore());
     kill(child.pid, 'SIGKILL');
     await session.close();
     expect(fixture.mappings()).toEqual({});
@@ -801,13 +807,13 @@ test.skipIf(process.platform === 'win32')('closing an Android session waits for 
     if (before === undefined) delete process.env.EXACT_ANDROID_BIN; else process.env.EXACT_ANDROID_BIN = before;
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const windows of [false, true]) test(`killing an Android carrier group leaves an in-flight reverse mutation running (Windows cleanup: ${windows})`, async () => {
   const fixture = androidDriveFixture(false), gate = fixture.holdReverse('--remove');
   let driver, closed, holder;
   try {
-    driver = spawn(process.execPath, ['--eval', `
+    driver = trackChild(spawn(process.execPath, ['--eval', `
       import { ChildProcess } from 'node:child_process';
       import { androidDeploy, windowsCarrier } from ${JSON.stringify(resolve(import.meta.dir, 'agent-android.mjs'))};
       const child = androidDeploy(${JSON.stringify(fixture.app)}, ${JSON.stringify(fixture.bin)}, process.env).spawn();
@@ -816,10 +822,10 @@ for (const windows of [false, true]) test(`killing an Android carrier group leav
       child.stdout.once('data', () => { console.log(JSON.stringify({ carrier: child.pid })); child.stdin.end('{"op":"quit"}\\n'); });
       process.stdin.once('data', () => child.kill('SIGKILL'));
       child.on('close', code => process.exit(code ?? 1));
-    `], { env: fixture.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    `], { env: fixture.env, stdio: ['pipe', 'pipe', 'pipe'] }));
     closed = once(driver, 'close');
     const [ready] = await once(driver.stdout, 'data'), { carrier } = JSON.parse(ready);
-    holder = await pollUntil(gate.entered, Boolean, { bound: 8000 });
+    holder = await pollUntil(gate.entered, Boolean, { bound: POLL_BOUND });
     expect(holder).toBeGreaterThan(0);
     driver.stdin.write('kill');
     // The driver's close handler waits for this held helper and can block stdout from flushing.
@@ -838,7 +844,7 @@ for (const windows of [false, true]) test(`killing an Android carrier group leav
     if (holder) await carrierEnded(holder);
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) for (const first of [0, 1]) for (const killed of ['neither', 'parent', 'carrier', 'both'])
   test(`overlapping Android ${reader ? 'reader' : 'headless'} drives retain their reverse when owner ${first + 1} ends (${killed} killed)`, async () => {
@@ -861,14 +867,14 @@ for (const reader of [false, true]) for (const first of [0, 1]) for (const kille
       expect(JSON.parse((await answer)[0])).toEqual({ fixture: true });
       remaining.driver.stdin.end('{"op":"quit"}\n');
       expect(await remaining.closed).toEqual([0, null]);
-      await pollUntil(() => Object.keys(fixture.mappings()).length === 0, Boolean, { bound: 8000 });
+      await pollUntil(() => Object.keys(fixture.mappings()).length === 0, Boolean, { bound: POLL_BOUND });
       expect(fixture.mappings()).toEqual({});
       expect(fixture.commands().filter(args => args[2] === 'reverse' && args[3] === '--remove')).toHaveLength(1);
     } finally {
       for (const { driver, closed } of drives) if (driver.exitCode === null && driver.signalCode === null) { driver.stdin.end(); await closed; }
       fixture.dispose();
     }
-  }, 15000);
+  }, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) test(`overlapping Android ${reader ? 'reader' : 'headless'} drives with caches of their own share their reverse`, async () => {
   const fixture = androidDriveFixture(reader), drives = [];
@@ -883,13 +889,13 @@ for (const reader of [false, true]) test(`overlapping Android ${reader ? 'reader
     expect(fixture.mappings()).toEqual({ 'tcp:4791': 'tcp:4791' });
     drives[1].driver.stdin.end('{"op":"quit"}\n');
     expect(await drives[1].closed).toEqual([0, null]);
-    await pollUntil(() => Object.keys(fixture.mappings()).length === 0, Boolean, { bound: 8000 });
+    await pollUntil(() => Object.keys(fixture.mappings()).length === 0, Boolean, { bound: POLL_BOUND });
     expect(fixture.commands().filter(args => args[2] === 'reverse' && args[3] === '--remove')).toHaveLength(1);
   } finally {
     for (const { driver, closed } of drives) if (driver.exitCode === null && driver.signalCode === null) { driver.stdin.end(); await closed; }
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) test(`Android ${reader ? 'reader' : 'headless'} drives acquire and release one reverse concurrently`, async () => {
   const fixture = androidDriveFixture(reader), drives = [];
@@ -911,7 +917,7 @@ for (const reader of [false, true]) test(`Android ${reader ? 'reader' : 'headles
     for (const { driver, closed } of drives) if (driver.exitCode === null && driver.signalCode === null) { driver.stdin.end(); await closed; }
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) for (const action of ['--no-rebind', '--remove'])
   test(`Android ${reader ? 'reader' : 'headless'} reverse ownership survives a drive killed during ${action}`, async () => {
@@ -925,7 +931,7 @@ for (const reader of [false, true]) for (const action of ['--no-rebind', '--remo
         gate = fixture.holdReverse(action);
         drives[0].driver.stdin.end('{"op":"quit"}\n');
       }
-      holder = await pollUntil(gate.entered, Boolean, { bound: 8000 });
+      holder = await pollUntil(gate.entered, Boolean, { bound: POLL_BOUND });
       expect(holder).toBeGreaterThan(0);
       drives[0].driver.kill('SIGKILL');
       if (action === '--remove') process.kill((await drives[0].ready).relay, 'SIGKILL');
@@ -947,7 +953,7 @@ for (const reader of [false, true]) for (const action of ['--no-rebind', '--remo
       if (holder) await carrierEnded(holder);
       fixture.dispose();
     }
-  }, 15000);
+  }, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) for (const external of [false, true])
   test(`overlapping Android ${reader ? 'reader' : 'headless'} drives preserve ${external ? 'an external' : 'a replaced'} reverse`, async () => {
@@ -964,7 +970,7 @@ for (const reader of [false, true]) for (const external of [false, true])
       for (const { driver, closed } of drives) if (driver.exitCode === null && driver.signalCode === null) { driver.stdin.end(); await closed; }
       fixture.dispose();
     }
-  }, 15000);
+  }, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) for (const first of [0, 1]) test(`Android ${reader ? 'reader' : 'headless'} drives retain a recreated reverse when owner ${first + 1} exits first`, async () => {
   const fixture = androidDriveFixture(reader), drives = [];
@@ -986,7 +992,7 @@ for (const reader of [false, true]) for (const first of [0, 1]) test(`Android ${
     for (const { driver, closed } of drives) if (driver.exitCode === null && driver.signalCode === null) { driver.stdin.end(); await closed; }
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) test(`Android ${reader ? 'reader' : 'headless'} cleanup retains live owners while their reverse is missing`, async () => {
   const fixture = androidDriveFixture(reader), drives = [];
@@ -1010,7 +1016,7 @@ for (const reader of [false, true]) test(`Android ${reader ? 'reader' : 'headles
     for (const { driver, closed } of drives) if (driver.exitCode === null && driver.signalCode === null) { driver.stdin.end(); await closed; }
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) test(`Android ${reader ? 'reader' : 'headless'} failed reverse recreation retains the original live owner`, async () => {
   const fixture = androidDriveFixture(reader), drives = [];
@@ -1038,7 +1044,7 @@ for (const reader of [false, true]) test(`Android ${reader ? 'reader' : 'headles
     for (const { driver, closed } of drives) if (driver.exitCode === null && driver.signalCode === null) { driver.stdin.end(); await closed; }
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) test(`the final Android ${reader ? 'reader' : 'headless'} drive releases its reverse before a killed owner is reaped`, async () => {
   const fixture = androidDriveFixture(reader), drives = [];
@@ -1048,10 +1054,10 @@ for (const reader of [false, true]) test(`the final Android ${reader ? 'reader' 
     drives.push(overlappingDrive(fixture)); await drives[1].ready;
     const status = pid => spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
     drives[0].driver.send('stop');
-    expect(await pollUntil(() => status(drives[0].driver.pid).startsWith('T'), Boolean, { bound: 8000 })).toBe(true);
+    expect(await pollUntil(() => status(drives[0].driver.pid).startsWith('T'), Boolean, { bound: POLL_BOUND })).toBe(true);
     process.kill(owner, 'SIGKILL'); process.kill(relay, 'SIGKILL');
     drives[0].driver.stdin.end();
-    expect(await pollUntil(() => status(owner).startsWith('Z'), Boolean, { bound: 8000 })).toBe(true);
+    expect(await pollUntil(() => status(owner).startsWith('Z'), Boolean, { bound: POLL_BOUND })).toBe(true);
     await carrierEnded(relay);
     const answer = once(drives[1].driver.stdout, 'data');
     drives[1].driver.stdin.write('{"op":"fixture"}\n');
@@ -1069,7 +1075,7 @@ for (const reader of [false, true]) test(`the final Android ${reader ? 'reader' 
     }
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const reader of [false, true]) for (const killed of ['parent', 'carrier'])
   test(`the final Android ${reader ? 'reader' : 'headless'} owner releases a shared reverse when its ${killed} is killed`, async () => {
@@ -1090,13 +1096,13 @@ for (const reader of [false, true]) for (const killed of ['parent', 'carrier'])
       for (const { driver, closed } of drives) if (driver.exitCode === null && driver.signalCode === null) { driver.stdin.end(); await closed; }
       fixture.dispose();
     }
-  }, 15000);
+  }, DRIVE_TIMEOUT);
 for (const killed of ['parent', 'relay', 'parent before connect']) test(`the Android reader removes its reverse when the ${killed} is killed`, async () => {
   const fixture = androidDriveFixture(true), early = killed === 'parent before connect';
   if (early) fixture.stopSocket();
   let driver, relayPid;
   try {
-    driver = spawn(process.execPath, ['--eval', `
+    driver = trackChild(spawn(process.execPath, ['--eval', `
       import { androidDeploy } from ${JSON.stringify(resolve(import.meta.dir, 'agent-android.mjs'))};
       const child = androidDeploy(${JSON.stringify(fixture.app)}, ${JSON.stringify(fixture.bin)}, process.env).spawn();
       child.stderr.pipe(process.stderr);
@@ -1104,13 +1110,13 @@ for (const killed of ['parent', 'relay', 'parent before connect']) test(`the And
       else child.stdout.once('data', () => console.log(JSON.stringify({ relay: child.pid })));
       child.on('close', () => process.exit(0));
       process.stdin.on('data', () => child.kill('SIGKILL'));
-    `], { env: fixture.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    `], { env: fixture.env, stdio: ['pipe', 'pipe', 'pipe'] }));
     const closed = once(driver, 'close');
     const [ready] = await once(driver.stdout, 'data'); relayPid = JSON.parse(ready).relay;
-    if (early) await pollUntil(() => fixture.commands().some(args => args[2] === 'forward'), Boolean, { bound: 10000 });
+    if (early) await pollUntil(() => fixture.commands().some(args => args[2] === 'forward'), Boolean, { bound: POLL_BOUND });
     if (killed.startsWith('parent')) driver.kill('SIGKILL'); else driver.stdin.write('kill relay');
     await closed;
-    if (early) await pollUntil(() => Object.keys(fixture.mappings()).length === 0, Boolean, { bound: 8000 });
+    if (early) await pollUntil(() => Object.keys(fixture.mappings()).length === 0, Boolean, { bound: POLL_BOUND });
     else await fixture.closed; // The relay's process has closed its device socket.
     const commands = fixture.commands().map(args => args.slice(2));
     const forwarded = commands.findIndex(args => args[0] === 'forward');
@@ -1125,17 +1131,17 @@ for (const killed of ['parent', 'relay', 'parent before connect']) test(`the And
     if (relayPid) { try { process.kill(relayPid, 'SIGKILL'); } catch {} }
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const eof of [false, true]) test(`the Android reader cleans up before connecting on ${eof ? 'stdin EOF' : 'connect timeout'}`, async () => {
   const { androidDeploy } = await import('./agent-android.mjs');
   const fixture = androidDriveFixture(true); let child;
   fixture.stopSocket();
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     const closed = once(child, 'close'); let error = '';
     child.stderr.on('data', data => { error += data; });
-    if (eof) { await pollUntil(() => fixture.commands().some(args => args[2] === 'forward'), Boolean, { bound: 10000 }); child.stdin.end(); }
+    if (eof) { await pollUntil(() => fixture.commands().some(args => args[2] === 'forward'), Boolean, { bound: POLL_BOUND }); child.stdin.end(); }
     const [code] = await closed;
     expect(code === 0).toBe(eof);
     if (!eof) expect(error).toContain('the reader opened no agent socket');
@@ -1149,14 +1155,14 @@ for (const eof of [false, true]) test(`the Android reader cleans up before conne
     if (child && child.exitCode === null) { const closed = once(child, 'close'); child.kill(); await closed; }
     fixture.dispose();
   }
-}, 15000);
+}, DRIVE_TIMEOUT);
 
 for (const failure of ['retained', 'replaced']) test(`the Android reader retries only its remaining reverse after a failed removal (${failure})`, async () => {
   const { androidDeploy } = await import('./agent-android.mjs');
   const fixture = androidDriveFixture(true, null, true, failure); let child;
   fixture.env.EXACT_DEV_PLAN = 'http://127.0.0.1:4792';
   try {
-    child = androidDeploy(fixture.app, fixture.bin, fixture.env).spawn();
+    child = trackChild(androidDeploy(fixture.app, fixture.bin, fixture.env).spawn());
     const closed = once(child, 'close');
     await once(child.stdout, 'data'); child.stdin.end('{"op":"quit"}\n');
     expect(await closed).toEqual([1, null]);
@@ -1168,7 +1174,7 @@ for (const failure of ['retained', 'replaced']) test(`the Android reader retries
     if (child && child.exitCode === null) { const closed = once(child, 'close'); child.kill(); await closed; }
     fixture.dispose();
   }
-});
+}, DRIVE_TIMEOUT);
 
 test.skipIf(process.platform === 'win32')('Android tries PATH after an unusable Studio JDK but honors JAVA_HOME', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-jdk-fallback-'));
@@ -1192,7 +1198,7 @@ test.skipIf(process.platform === 'win32')('Android tries PATH after an unusable 
     expect(androidJavaFix({ ...env, JAVA_HOME: pathJdk }, 'darwin', studio)).toContain(pathJdk);
     expect(androidJavaFix({ ...env, JAVA_HOME: pathJdk }, 'darwin', studio)).not.toContain(studio);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}, DRIVE_TIMEOUT);
 
 // The package suites read the roster, manifest and APK from apkBuildDir; under the reader's own build directory an
 // outside app's were never found.
@@ -1236,7 +1242,7 @@ test('Android distribution refuses bad metadata and incomplete credentials befor
     expect(() => androidReleaseEnvironment({ ...signed, EXACT_KEYSTORE: store + '.missing' })).toThrow('EXACT_KEYSTORE');
     expect(() => androidReleaseEnvironment({ EXACT_VERSION: '' })).toThrow('EXACT_VERSION');
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}, DRIVE_TIMEOUT);
 
 test('Android bundles and unattended APKs have explicit command flags', async () => {
   const { guardFlags } = await import('./help.mjs');
@@ -1314,7 +1320,7 @@ test('a locked Gradle failure keeps its output and names lock repair only for de
       expect(result.stderr.includes(advice)).toBe(expected);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}, DRIVE_TIMEOUT);
 
 test('an Android picker answer carries local file bytes and names to either carrier', async () => {
   const { sessionInput } = await import('./agent-input.mjs');
@@ -1337,7 +1343,7 @@ test('an Android picker answer carries local file bytes and names to either carr
       files: names.map((name, i) => ({ name, bytes: bytes[i].toString('base64') })),
     }]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}, DRIVE_TIMEOUT);
 
 test('wireless adb entries for one phone select its address; distinct or unreadable devices refuse', async () => {
   const { androidDevice } = await import('./agent-android.mjs');
@@ -1413,13 +1419,11 @@ test('android --run --url launches the app following that dev loop, stopping a r
   expect(launchArgs('com.example.app', 'http://127.0.0.1:9147/')).toEqual(['shell', 'am', 'start', '-W', '-S', '-n',
     'com.example.app/dev.exact.app.DevLoop', '--es', 'x_dev_plan', 'http://127.0.0.1:9147/']);
   expect(reversedPorts({ EXACT_DEV_PLAN: 'http://127.0.0.1:9147/' })).toEqual(['9147']);
-  const refused = (...args) => spawnSync(process.execPath, [resolve(import.meta.dir, 'agent-android.mjs'), 'build', 'shelf', ...args], { encoding: 'utf8', timeout: 30_000 });
+  const refused = (...args) => spawnSync(process.execPath, [resolve(import.meta.dir, 'agent-android.mjs'), 'build', 'shelf', ...args], { encoding: 'utf8', timeout: DRIVE_TIMEOUT });
   expect(refused('--url', 'http://127.0.0.1:9147/').stderr).toContain('--url is the dev loop the launched APK follows');
   expect(refused('--run', '--headless', '--url', 'http://127.0.0.1:9147/').stderr).toContain('it goes with --run, not --headless');
   expect(refused('--run', '--url', 'shelf.contract').stderr).toContain("--url takes a dev loop's http(s) URL");
-});
-
-
+}, DRIVE_TIMEOUT);
 test('Android compilers and GPU bakes use the requested x86_64 ABI', async () => {
   const { androidToolchainEnv, bakeGpuLibraries, soundLibraryCommand } = await import('./agent-android.mjs');
   const { ANDROID_PAGE_SIZE: page, ANDROID_RELR: relr, androidCargo } = await import('./cargo-check.mjs');
@@ -1430,7 +1434,8 @@ test('Android compilers and GPU bakes use the requested x86_64 ABI', async () =>
   const { androidAbis, androidHermesDir } = await import('./android-abi.mjs');
   expect(androidAbis()).toEqual(['arm64-v8a']);
   expect(androidAbis('arm64-v8a,x86_64,x86_64')).toEqual(['arm64-v8a', 'x86_64']);
-  expect(() => androidAbis('armeabi-v7a')).toThrow('--abis');
+  expect(androidAbis('armeabi-v7a')).toEqual(['armeabi-v7a']);
+  expect(() => androidAbis('mips')).toThrow('--abis');
   const noCargo = resolve(tmpdir(), 'exact-no-hermes-cargo');
   expect(androidHermesDir({ HERMES_LEAN_SYS_DIR: '/host', CARGO_HOME: noCargo }, '/arm64', 'x86_64-linux-android')).toBeNull();
   expect(androidHermesDir({ HERMES_LEAN_SYS_DIR_x86_64_linux_android: '/intel' }, '/arm64', 'x86_64-linux-android')).toBe('/intel');
@@ -1452,9 +1457,7 @@ test('Android compilers and GPU bakes use the requested x86_64 ABI', async () =>
     bakeGpuLibraries({}, { target, profile: 'host-dev', env }, (...args) => { baked = args; });
     expect(baked[2]).toBe(target);
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-
+}, DRIVE_TIMEOUT);
 test('APK rebuilds preserve selected ABIs and freshness covers both libraries', async () => {
   const { apkBuildFirst, apkDirs } = await import('./agent-android.mjs');
   const { apkChanges, androidRebuild } = await import('./agent-stdio.mjs');

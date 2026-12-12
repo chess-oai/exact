@@ -40,8 +40,7 @@ if (import.meta.main && process.argv[2] === 'see') {
 }
 if (import.meta.main && process.argv[2] === 'status' && !process.argv.includes('--help')) {
   const {readStatus, formatStatus} = await import('../game/status.mjs');
-  const {resolve} = await import('node:path');
-  console.log(formatStatus(readStatus(resolve(process.argv[3] ?? '.'))));
+  await writeFd(1, `${formatStatus(readStatus(resolve(process.argv[3] ?? '.')))}\n`);
   process.exit(0);
 }
 if (import.meta.main) launcherRuns();
@@ -52,16 +51,16 @@ import { stableLlvmToolsFault } from './cargo-check.mjs';
 import { basename, delimiter, dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { webCompilesRust } from './app-shells.mjs';
-import { grantAdvice } from './grant-advice.mjs';
-import { checkoutPath, contractLauncherEnv, launcherRuns, linkCheckout, modulesMissing, modulesRefusal, physicalPath, writeStream } from './paths.mjs';
+import { packageGrantAdvice } from './grant-advice.mjs';
+import { checkoutPath, contractLauncherEnv, launcherRuns, linkCheckout, modulesMissing, modulesRefusal, parseManifest, physicalPath, writeFd, writeFdSync, writeStream } from './paths.mjs';
 import { installedFileDependencies } from './file-dependencies.mjs';
-import { addOutside, installIn, outsideSpecifier } from './package-manager.mjs';
+import { addOutside, installIn, oneModulePerCall, outsideSpecifier } from './package-manager.mjs';
 import { builtContract, compilerCargo, contractTool, hostTriple, launch, prebuildCompilerSpawn, prebuiltWebTools, rustMissing, sweepCompilerTarget } from './tools.mjs';
-export { grantAdvice, grantLines } from './grant-advice.mjs';
+export { grantAdvice, grantLines, packageGrantAdvice } from './grant-advice.mjs';
 const { cargoEnvironment, appleExecutableName, HERMES_INSTALLER, hermesBundle, hermesTarget, pathFrom, readManifest, resolveApp, WEB_TOOLCHAIN, webToolchainEnv } = await import('./app.mjs');
 const { applyPattern, createApp, createGame, patternList, rustApp, UNCACHED_CRATES, wireSnapback } = await import('../game/new.mjs');
 const { contractBuildInput, gameDefaults, prepareContractGame, sdkFetch } = await import('../game/app/shells.mjs');
-const { HOST_SDKS, HOST_SWIFT, appleSdkName, developerDir, xcodeRefusal } = await import('../host/apple/devices.mjs');
+const { HOST_SDKS, HOST_SWIFT, appleSdkName, developerDir, xcodeFirstLaunch, xcodeRefusal } = await import('../host/apple/devices.mjs');
 const { appleArtifacts, assertAppleIdentity } = await import('../host/apple/build.mjs');
 const { builtAppMatches, jsTargetBuild } = await import('../host/web/serve.mjs');
 const { signRelease } = await import('../host/apple/assets.mjs');
@@ -71,7 +70,6 @@ const { androidLockCommand, usesHermes, crateManifest, androidSdk, androidSdkPac
 const { hermesAndroidBundle } = await import('./hermes-android.mjs');
 const { guardFlags, helpText } = await import('./help.mjs');
 const { checkWarningLine, checkWarnings, contractHelpRequested, contractSourceDir, dirTargetsWeb, lockApp, targetsWeb, typeDiagnostics } = await import('./app-cli.mjs');
-const { backendOrigin, literalBackendOrigin } = await import('../js/bake/src/typescript.mjs');
 // Snapback's client (snapback4/) is optional: a checkout without it builds every app that does not mount it.
 const snapbackDevice = existsSync(new URL('../snapback4/web/device-build.mjs', import.meta.url)) ? await import('../snapback4/web/device-build.mjs') : null;
 const { generate: gameVocabulary } = await import('../game/vocab.mjs');
@@ -537,7 +535,7 @@ export function sdkReport(env = process.env, { only = null, device = false, tv =
     const built = inXcode('xcodebuild', ['-version']), version = built.status === 0 ? built.stdout.trim().split('\n')[0] : '';
     const need = HOST_SDKS[platform], refused = !version
       ? (built.stderr?.trim() || built.stdout?.trim() || built.error?.message || null)
-      : swift ? xcodeRefusal(sdkName, inXcode, developer) : null;
+      : xcodeFirstLaunch(inXcode) ?? (swift ? xcodeRefusal(sdkName, inXcode, developer) : null);
     rows.push(row('Xcode', version ? `${version} (${developer})` : developer, swift ? `${platform} SDK ${need}+, Swift ${HOST_SWIFT}+` : 'Xcode.app', !!version && !refused,
       refused ?? `install Xcode${swift ? ` ${need} or later` : ''}, then sudo xcode-select -s /path/to/Xcode.app (or set DEVELOPER_DIR to its Contents/Developer)`, 'macOS and iOS'));
   }
@@ -895,7 +893,7 @@ export const standardModules = (root = ROOT) => readdirSync(resolve(root, 'packa
  *  this checkout, as an app consumes exact2 by path, so the module never differs from the SDK it compiles against. */
 export function add(args, say = console.log) {
   const [module, name] = args.filter(a => !a.startsWith('--')), short = String(module ?? '').replace(/^@exact\//, '');
-  const standard = standardModules();
+  const standard = standardModules(); oneModulePerCall(args, standard, ROOT, !!process.env.EXACT_APP_DIR);
   if (!standard.includes(short) && !outsideSpecifier(module)) throw new Error(`add: ${module ? `no standard module ${module}` : 'name a module'}; exact2's are ${standard.join(', ')} (bun exact.mjs add geolocation), and another package is a directory or a registry name with its scope or version (bun exact.mjs add ../maplibre-exact)`);
   if (!name && !process.env.EXACT_APP_DIR) throw new Error('add: name the app (bun scripts/exact.mjs add geolocation <app>), or run bun exact.mjs add in it');
   const app = resolveApp(name), at = resolve(app.dir, 'package.json'), manifest = readJsonFile(at);
@@ -906,8 +904,8 @@ export function add(args, say = console.log) {
   if (manifest.dependencies?.[key] !== spec) writeFileSync(at, JSON.stringify({ ...manifest, dependencies: { ...manifest.dependencies, [key]: spec } }, null, 2) + '\n');
   const { manager, installed } = installIn(app.dir, `add: ${key} is in its package.json`, !args.includes('--no-install'));
   if (retargeted && installed) installedFileDependencies(app.dir);
-  const grants = readJsonFile(resolve(ROOT, 'packages', short, 'exact.json'))?.grants ?? [];
-  say(`add: ${key} is ${spec}${installed ? '' : `, not installed: run ${manager} install`}. Name what you use: use … from "${key}" in app.contract, or import from it in app.ts${grants.length ? `; and in app.ts grant ${grantAdvice(grants)} (bun exact.mjs docs a capability that asks permission)` : ''}.`);
+  const advice = packageGrantAdvice(readJsonFile(resolve(ROOT, 'packages', short, 'exact.json')));
+  say(`add: ${key} is ${spec}${installed ? '' : `, not installed: run ${manager} install`}. Name what you use: use … from "${key}" in app.contract, or import from it in app.ts${advice ? `; and in app.ts ${advice}` : ''}.`);
   const maven = readJsonFile(resolve(ROOT, 'packages', short, 'android/exact.json'))?.maven ?? [];
   if (maven.length) say(`For Android, after importing the package, run: ${androidLockCommand(app)}`);
 }
@@ -921,7 +919,7 @@ export function hatch(args, say = console.log) {
   const names = args.filter(a => !a.startsWith('--')), word = scope === 'element' ? names.shift() : null;
   if (scope === 'element' && !/^[a-z][a-z0-9-]*$/.test(word ?? '')) throw new Error('hatch: name a word, a lowercase letter followed by lowercase letters, digits or "-" (exact hatch avatar), or --app, or --window');
   const app = resolveApp(names[0]), dir = app.dir, manifestPath = resolve(dir, 'app.json');
-  const manifest = existsSync(manifestPath) ? app.manifest : {}, raw = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {};
+  const manifest = existsSync(manifestPath) ? app.manifest : {}, raw = existsSync(manifestPath) ? parseManifest(readFileSync(manifestPath, 'utf8')) : {};
   const title = String(manifest.app?.name ?? manifest.name ?? app.name).replace(/[\r\n\u2028\u2029]+/g, ' ');
   const camel = (word ?? scope).replace(/-([a-z])/g, (_, c) => c.toUpperCase()).replaceAll('-', '_'), Camel = camel[0].toUpperCase() + camel.slice(1);
   const wrote = [], todo = [];
@@ -1284,8 +1282,8 @@ const TOPICS = {
   font: 'Recipe: app.json, assets and modules', image: 'Recipe: app.json, assets and modules',
   deploy: 'Recipe: porting an app, a release build, splitting the work',
   accessibility: 'Native views: accessibility', strings: 'Recipe: app.json, assets and modules',
-  list: 'Recipe: list rows: search, swipe, filter and long-press', swipe: 'Recipe: list rows: search, swipe, filter and long-press', midi: 'MIDI: `exactMIDI`, `sendMIDI`, `midimessage`',
-  'sign-in provider': 'Sign-in providers (`@exact/oauth`)', transition: 'Recipe: motion', storage: 'Recipe: files, SQLite and grants', 'text overflow': 'Porting a React Native app',
+  list: 'Recipe: list rows: search, swipe, filter and long-press', swipe: 'Recipe: list rows: search, swipe, filter and long-press', menu: 'Recipe: list rows: search, swipe, filter and long-press', midi: 'MIDI: `exactMIDI`, `sendMIDI`, `midimessage`',
+  'sign-in provider': 'Sign-in providers (`@exact/oauth`)', transition: 'Recipe: motion', 'exit animation': 'Recipe: motion', storage: 'Recipe: files, SQLite and grants', 'text overflow': 'Porting a React Native app',
 };
 
 const STOP = new Set(['a', 'an', 'and', 'by', 'for', 'in', 'it', 'its', 'of', 'on', 'or', 'the', 'to', 'you']);
@@ -1353,9 +1351,8 @@ export function docs(words, say = console.log) {
   units.sort((a, b) => b.score - a.score);
   const at = (f, line) => `${f.shown}:${line + 1}`;
   const [{ f, h, titled }] = units;
-  // The paragraph or list item (outside a fence: from the blank line before it) where a word is first mentioned; none
-  // when only the heading holds them.
-  let from = titled ? -1 : f.lines.findIndex((line, i) => i > h.from && i < h.own && res.some(re => mentions(line, f.kinds[i], re)));
+  // The paragraph or list item (outside a fence: from the blank line before it) where every word, the phrase, or any word is first mentioned; none when only the heading holds them.
+  let from = titled ? -1 : [(l, k) => res.every(re => mentions(l, k, re)), together && ((l, k) => mentions(l, k, together)), (l, k) => res.some(re => mentions(l, k, re))].reduce((a, p) => (a < 0 && p ? f.lines.findIndex((l, i) => i > h.from && i < h.own && p(l, f.kinds[i])) : a), -1);
   const whole = from < 0;
   let end = Math.min(h.to, h.from + SECTION_LINES), where = '';
   if (whole) from = h.from;
@@ -1371,14 +1368,14 @@ export function docs(words, say = console.log) {
 }
 async function main(argv) {
   const [verb, name, ...rest] = argv;
-  if (verb === 'tamber') { console.error('exact: rename the tamber verb to forma: use `exact forma`'); return process.exit(2); }
-  if (!verb || verb === '--help' || verb === '-h' || verb === 'help') return console.log(USAGE);
-  if (verb !== 'contract' && argv.some(arg => arg === '--help' || arg === '-h')) return console.log(helpText(verb, { all: argv.includes('all') }) ?? USAGE);
+  if (verb === 'tamber') { writeFdSync(2, 'exact: rename the tamber verb to forma: use `exact forma`\n'); return process.exit(2); }
+  if (!verb || verb === '--help' || verb === '-h' || verb === 'help') return writeFd(1, `${USAGE}\n`);
+  if (verb !== 'contract' && argv.some(arg => arg === '--help' || arg === '-h')) return writeFd(1, `${helpText(verb, { all: argv.includes('all') }) ?? USAGE}\n`);
   if (verb === 'game' && name === 'vocab') return import('../game/vocab.mjs').then(m => m.main(rest));
   if (verb === 'status' || verb === 'web' && rest.includes('--ready')) {
     const {readStatus, formatStatus, waitReady} = await import('../game/status.mjs');
     const dir = name ? resolve(name) : process.cwd();
-    if (verb === 'status') return console.log(formatStatus(readStatus(dir)));
+    if (verb === 'status') return writeFd(1, `${formatStatus(readStatus(dir))}\n`);
     const row = await waitReady(dir, {timeout:Number(rest.includes('--timeout') ? rest[rest.indexOf('--timeout') + 1] : 600)});
     return console.log(`READY ${row.url}`);
   }
@@ -1437,6 +1434,7 @@ async function main(argv) {
   if (verb === 'backend') {
     const dir = resolve(name), parent = resolve(dir, '..');
     const source = readFileSync(resolve(dir, 'app.ts'), 'utf8');
+    const { backendOrigin, literalBackendOrigin } = await import('../js/bake/src/typescript.mjs');
     const origin = backendOrigin(dir) ?? literalBackendOrigin(source, (await import('rolldown/utils')).parseSync);
     if (!origin) throw new Error('exact backend: app.ts needs a literal const origin (bun exact.mjs snapback --port N writes it)');
     const url = new URL(origin);
@@ -1458,12 +1456,13 @@ async function main(argv) {
     console.log(wireSnapback(dir, { port: port < 0 ? null : args[port + 1] ?? '', online: args.includes('--online') ? true : null, artifactOnly: args.includes('--artifact-only'), rebuild: args.includes('--rebuild') }));
     app.manifest = readManifest(dir, basename(dir));
     const updated = readFileSync(resolve(dir, 'app.ts'), 'utf8');
+    const { backendOrigin, literalBackendOrigin } = await import('../js/bake/src/typescript.mjs');
     const nextOrigin = backendOrigin(dir) ?? literalBackendOrigin(updated, (await import('rolldown/utils')).parseSync);
     await snapbackDevice.devicePreflight(app, nextOrigin ? [nextOrigin] : []);
     return;
   }
   if (verb === 'dev') { if (!name) { console.error('exact dev: name an app (exact list)'); process.exit(2); } const r = spawnSync(process.execPath, [resolve(ROOT, 'host/web/dev.mjs'), '--app', name, ...rest], { stdio: 'inherit' }); process.exit(r.status ?? 1); }
-  if (!['run', 'install', 'uninstall', 'release', 'appstore'].includes(verb)) { console.error(`exact: no verb ${verb}\n\n${USAGE}`); process.exit(2); }
+  if (!['run', 'install', 'uninstall', 'release', 'appstore'].includes(verb)) { writeFdSync(2, `exact: no verb ${verb}\n\n${USAGE}\n`); process.exit(2); }
   if (!name) { console.error(`exact ${verb}: name an app (exact list)`); process.exit(2); }
   // An app outside the repository (EXACT_APP_DIR, or a path): a bare `run` of one that names no native platform runs
   // its web loop, on any OS; otherwise the Mac is named the first time (LLP 1153 D1.2).
@@ -1495,5 +1494,5 @@ async function main(argv) {
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try { await main(process.argv.slice(2)); }
-  catch (e) { console.error(`exact: ${e.message}`); process.exit(1); }
+  catch (e) { writeFdSync(2, `exact: ${e.message}\n`); process.exit(1); }
 }

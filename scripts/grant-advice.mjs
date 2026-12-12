@@ -56,3 +56,28 @@ export function grantAdvice(grants, table) {
   const all = grantLines(grants, table).map(one);
   return all.length > 1 ? `one of ${all.join('; ')}` : all[0];
 }
+
+/** Where a package's names split across separate grants outside its top-level list,
+ *  name which calls each grant line admits (e.g. `@exact/global-shortcuts`). */
+export function packageGrantAdvice(declaration, table) {
+  const top = declaration?.grants ?? [];
+  const entries = (declaration?.names ?? []).filter((e) => e.source || e.send);
+  const extra = entries.some(
+    (e) => Array.isArray(e.grants) && e.grants.some((g) => !top.includes(g)),
+  );
+  if (!extra) {
+    return top.length ? `grant ${grantAdvice(top, table)} (bun exact.mjs docs a capability that asks permission)` : '';
+  }
+  const byGrant = new Map();
+  for (const entry of entries) {
+    const own = Array.isArray(entry.grants) ? entry.grants : top;
+    if (!own.length) continue;
+    const line = grantAdvice(own, table);
+    const calls = byGrant.get(line) ?? [];
+    calls.push(entry.source ?? entry.send);
+    byGrant.set(line, calls);
+  }
+  return [...byGrant]
+    .map(([line, calls]) => `grant ${line} for ${calls.join(' or ')}`)
+    .join(', and ');
+}

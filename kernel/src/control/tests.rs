@@ -11,8 +11,12 @@ fn bound_field_value_follows_the_field_type() {
         ("input", Some("text"), raw, stripped),
         ("input", Some("search"), raw, stripped),
         ("input", Some("tel"), raw, stripped),
-        ("input", Some("url"), raw, stripped),
-        ("input", Some("email"), raw, stripped),
+        ("input", Some("url"), raw, "abcd"),
+        ("input", Some("email"), raw, "abcd"),
+        ("input", Some("url"), "\t\u{c} a b \u{c}\t", "a b"),
+        ("input", Some("email"), "\t\u{c} a b \u{c}\t", "a b"),
+        ("input", Some("url"), "a b", "a b"),
+        ("input", Some("email"), "a b", "a b"),
         ("input", Some("password"), raw, stripped),
         ("input", Some("number"), raw, raw),
         ("input", None, stripped, stripped),
@@ -37,6 +41,106 @@ fn bound_field_value_follows_the_field_type() {
         bound_field_value(&PropList::default()),
         std::borrow::Cow::Borrowed("")
     ));
+}
+
+#[test]
+fn html_floating_point_number_validation_matches_spec() {
+    for good in [
+        "0", "-0", "42", "-3.14", ".5", "-.5", "1e5", "1E+5", "1.5e-2",
+    ] {
+        assert!(is_valid_floating_point_number(good), "{good:?}");
+    }
+    for bad in [
+        "", "+1", "1.", ".", "-", " 1", "1 ", "1e", "1e+", "abc", "NaN", "Infinity", "1e500",
+    ] {
+        assert!(!is_valid_floating_point_number(bad), "{bad:?}");
+    }
+}
+
+#[test]
+fn invalid_input_type_falls_back_to_text_per_html() {
+    let raw = "a\nb\r\nc";
+    for kind in [
+        None,
+        Some("text"),
+        Some("TEXT"),
+        Some("unknown"),
+        Some("datetime"),
+        Some(""),
+    ] {
+        let mut props = PropList::default();
+        props.set(PropId::SemanticTag, "input".into());
+        props.set(PropId::Value, raw.into());
+        props.set(PropId::Maxlength, PropValue::Int(4));
+        if let Some(kind) = kind {
+            props.set(PropId::Type, kind.into());
+        }
+        assert_eq!(resolved_input_type(&props), "text", "{kind:?}");
+        assert!(is_text_input_type(&props), "{kind:?}");
+        assert!(has_text_selection_api(&props), "{kind:?}");
+        assert!(is_plain_text_input_type(&props), "{kind:?}");
+        assert_eq!(bound_field_value(&props), "abc", "{kind:?}");
+        assert_eq!(text_maxlength(&props), Some(4), "{kind:?}");
+        assert_eq!(limit_text(&props, "abcdef"), "abcd", "{kind:?}");
+    }
+
+    // `email` is a text input (strips line breaks, honours maxlength) without selection API.
+    let mut email = PropList::default();
+    email.set(PropId::Type, "email".into());
+    email.set(PropId::Value, raw.into());
+    email.set(PropId::Maxlength, PropValue::Int(5));
+    assert!(is_text_input_type(&email));
+    assert!(is_plain_text_input_type(&email));
+    assert!(!has_text_selection_api(&email));
+    assert_eq!(bound_field_value(&email), "abc");
+    assert_eq!(text_maxlength(&email), Some(5));
+
+    // `password` has maxlength, line-break stripping, and selection API, but is not plain text.
+    let mut password = PropList::default();
+    password.set(PropId::Type, "password".into());
+    password.set(PropId::Value, raw.into());
+    password.set(PropId::Maxlength, PropValue::Int(5));
+    assert!(is_text_input_type(&password));
+    assert!(has_text_selection_api(&password));
+    assert!(!is_plain_text_input_type(&password));
+    assert_eq!(bound_field_value(&password), "abc");
+    assert_eq!(text_maxlength(&password), Some(5));
+
+    // Non-text HTML input types keep their value verbatim and ignore maxlength/selection API.
+    for kind in [
+        "number",
+        "color",
+        "date",
+        "time",
+        "datetime-local",
+        "hidden",
+        "range",
+        "checkbox",
+        "radio",
+        "file",
+        "month",
+        "week",
+    ] {
+        let mut props = PropList::default();
+        props.set(PropId::Type, kind.into());
+        props.set(PropId::Value, raw.into());
+        props.set(PropId::Maxlength, PropValue::Int(2));
+        assert_eq!(resolved_input_type(&props), kind, "{kind}");
+        assert!(!is_text_input_type(&props), "{kind}");
+        assert!(!has_text_selection_api(&props), "{kind}");
+        assert!(!is_plain_text_input_type(&props), "{kind}");
+        assert_eq!(bound_field_value(&props), raw, "{kind}");
+        assert_eq!(text_maxlength(&props), None, "{kind}");
+        assert_eq!(limit_text(&props, "abcdef"), "abcdef", "{kind}");
+    }
+
+    // `bound_value` preserves raw values for non-TextInput controls like `<select>` while
+    // treating `<input type="select">` (an invalid input type) as text.
+    let mut select = PropList::default();
+    select.set(PropId::Type, "select".into());
+    select.set(PropId::Value, raw.into());
+    assert_eq!(bound_value(NodeType::Control, &select), raw);
+    assert_eq!(bound_value(NodeType::TextInput, &select), "abc");
 }
 
 fn select() -> Kernel {

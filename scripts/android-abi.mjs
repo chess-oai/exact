@@ -9,7 +9,13 @@ import { ANDROID_MIN_API as API, hermesAndroidBundle } from './hermes-android.mj
 import { linkedBakeBlobs, matchesBakeCard } from './linked-plan.mjs';
 
 export const ANDROID_TARGET = 'aarch64-linux-android';
-export const ANDROID_ABIS = { 'arm64-v8a': ANDROID_TARGET, x86_64: 'x86_64-linux-android' };
+export const ANDROID_ABIS = {
+  'arm64-v8a': ANDROID_TARGET,
+  x86_64: 'x86_64-linux-android',
+  'armeabi-v7a': 'armv7-linux-androideabi',
+};
+/** The NDK names armv7's clang `armv7a-linux-androideabi<API>-clang`, not the Rust triple. */
+export const ndkClangPrefix = (target) => target === 'armv7-linux-androideabi' ? 'armv7a-linux-androideabi' : target;
 /** Production Cargo profiles for Android (LLP 1047.001 D9): speed (`release`), `balanced` and `size`. */
 export const ANDROID_RELEASE_PROFILES = ['release', 'balanced', 'size'];
 /** Development APKs can replace their bake. A signed release can request the same layout for one build. */
@@ -32,7 +38,7 @@ export function androidProduction(app, flagValue = undefined) {
 }
 export function androidAbis(value = 'arm64-v8a') {
   const abis = [...new Set(value.split(','))];
-  if (abis.some(abi => !Object.hasOwn(ANDROID_ABIS, abi))) throw new Error('--abis takes arm64-v8a, x86_64, or arm64-v8a,x86_64');
+  if (abis.some(abi => !Object.hasOwn(ANDROID_ABIS, abi))) throw new Error('--abis takes arm64-v8a, x86_64, armeabi-v7a, or a comma-separated list');
   return abis;
 }
 const ANDROID_LEGACY_LOCALES = { id: 'in', he: 'iw', yi: 'ji' };
@@ -82,14 +88,15 @@ export function androidToolchainEnv(env = process.env, platform = process.platfo
   }
   const windows = platform === 'win32', script = windows ? '.cmd' : '', exe = windows ? '.exe' : '';
   const bin = resolve(ndk, 'toolchains/llvm/prebuilt', { darwin: 'darwin-x86_64', win32: 'windows-x86_64' }[platform] ?? 'linux-x86_64', 'bin');
-  const cc = resolve(bin, `${target}${API}-clang${script}`), linker = resolve(bin, `${target}${linkApi}-clang${script}`);
+  const clang = ndkClangPrefix(target);
+  const cc = resolve(bin, `${clang}${API}-clang${script}`), linker = resolve(bin, `${clang}${linkApi}-clang${script}`);
   for (const tool of [cc, linker]) if (!existsSync(tool)) throw new Error(`the NDK at ${ndk} has no ${basename(tool)}`);
   // The pinned bundle is named only against a developer's HERMES_LEAN_SYS_DIR: hermes-lean-sys checks a bundle it finds
   // itself against the pin's digest, and takes a named one as it is.
   const key = target.replaceAll('-', '_'), local = target === ANDROID_TARGET ? hermesAndroidBundle() : null;
   const hermes = env[`HERMES_LEAN_SYS_DIR_${key}`] || local || (env.HERMES_LEAN_SYS_DIR === undefined ? null : androidHermesDir(env, local, target));
   return { ...cargoEnvironment(env), ANDROID_NDK_HOME: ndk, [`CARGO_TARGET_${key.toUpperCase()}_LINKER`]: linker, [`CC_${key}`]: cc,
-    [`CXX_${key}`]: resolve(bin, `${target}${API}-clang++${script}`), [`AR_${key}`]: resolve(bin, `llvm-ar${exe}`),
+    [`CXX_${key}`]: resolve(bin, `${clang}${API}-clang++${script}`), [`AR_${key}`]: resolve(bin, `llvm-ar${exe}`),
     // Match Hermes's static C++ runtime; c++_shared would need another library in the APK.
     [`CXXSTDLIB_${key}`]: 'c++_static', ...(hermes ? { [`HERMES_LEAN_SYS_DIR_${key}`]: hermes } : {}) };
 }
@@ -143,7 +150,7 @@ export function stageAndroidBake(out, jniLibs, toolchain, target, widgets, name,
   const library = resolve(jniLibs, name);
   const wrapper = toolchain[`CC_${target.replaceAll('-', '_')}`];
   const clang = resolve(wrapper, '..', process.platform === 'win32' ? 'clang.exe' : 'clang');
-  const args = [`--target=${target}${API}`, '-shared', '-nostdlib', '-Wl,-z,max-page-size=16384',
+  const args = [`--target=${ndkClangPrefix(target)}${API}`, '-shared', '-nostdlib', '-Wl,-z,max-page-size=16384',
     `-Wl,-soname,${name}`, '-x', 'assembler', '-', '-o', library];
   const snapshot = mkdtempSync(resolve(jniLibs, '.bake-'));
   try {
@@ -165,7 +172,7 @@ export function stageAndroidBake(out, jniLibs, toolchain, target, widgets, name,
 /** The optional sound arm: a separate ELF, never linked into libexactcanvas. */
 export function soundLibraryCommand(library, env, target = ANDROID_TARGET) {
   const mixer = resolve(import.meta.dir, '../host/apple/soundarm'), arm = resolve(import.meta.dir, '../host/android/soundarm');
-  const cc = env[`CC_${target.replaceAll('-', '_')}`], wrapper = /((?:aarch64|x86_64)-linux-android\d+)-clang\.cmd$/i.exec(cc);
+  const cc = env[`CC_${target.replaceAll('-', '_')}`], wrapper = /((?:aarch64|x86_64)-linux-android\d+|armv7a-linux-androideabi\d+)-clang\.cmd$/i.exec(cc);
   // spawnSync cannot execute an NDK .cmd wrapper without a shell.
   const compiler = wrapper ? [cc.replace(wrapper[0], 'clang.exe'), `--target=${wrapper[1]}`] : [cc];
   return [...compiler, '-std=gnu11', '-O2', '-fPIC', '-shared', '-Wall', '-Wextra', '-Werror',

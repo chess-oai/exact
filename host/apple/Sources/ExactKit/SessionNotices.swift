@@ -211,26 +211,74 @@ extension ExactSession {
         }
     }
 
+    /// The viewport a boot or a replacement lays out at: `explicit`, else the view's, except that while the
+    /// Mac view owes the runtime its window's display mode, the extent the runtime holds, which goes with the
+    /// mode it holds. The window's extent and mode then reach the new runner in one commit (`ExactView.fit`).
+    func targetViewportSize(_ explicit: CGSize?) -> CGSize {
+        #if os(macOS)
+        if let view {
+            assert(!view.transitionHeld, "a runner booted during a held full-screen transition")
+            if view.modePending, let committed = committedViewportSize { return committed }
+        }
+        #endif
+        return explicit ?? presenter.viewportSize
+    }
+
+    /// The view's current laid-out extent once a held boot or reload resumes, falling back to the
+    /// extent the runtime last committed when the view is collapsed, or the caller's size without a view.
+    func currentViewportSize(fallback: CGSize?) -> CGSize? {
+        guard view != nil else { return fallback }
+        let current = presenter.viewportSize
+        if current.width > 0, current.height > 0 { return current }
+        return committedViewportSize ?? fallback
+    }
+
+    public func resize(_ size: CGSize) {
+        guard booted, state != .destroyed else { return }
+        #if os(macOS)
+        if let view {
+            view.resize(to: size)
+            return
+        }
+        #endif
+        let batch = runtime.resize(width: size.width, height: size.height)
+        if !batch.refused && !batch.held && !batch.busy { committedViewportSize = size }
+        apply(batch)
+    }
+
+    @discardableResult
+    package func reportInsets(top: CGFloat, right: CGFloat, bottom: CGFloat, left: CGFloat) -> Bool {
+        guard booted, state != .destroyed else { return false }
+        let batch = runtime.insets(top: top, right: right, bottom: bottom, left: left)
+        apply(batch)
+        return !batch.refused && !batch.held && !batch.busy
+    }
+
     /// What changed of the view (`Runtime.ViewChange`); the window's size is what every viewport unit resolves against everywhere (LLP 1075.003 §9.11).
     /// `fold`: a fold on the kernel's grid whose rects go with the change (a keyboard's), kept as `segments` keeps one. True where the runtime refused the change whole (`Batch.refused`).
-    @discardableResult func view(_ change: Runtime.ViewChange, fold: ViewportFold? = nil) -> Bool {
+    /// `taken` hears whether the runtime took the change, before its batch applies.
+    @discardableResult func view(_ change: Runtime.ViewChange, fold: ViewportFold? = nil, taken: (Bool) -> Void = { _ in }) -> Bool {
         var change = change; change.segments = fold?.rects
         guard booted, state != .destroyed, !change.isEmpty else { return false }
-        if let screen = change.screen { screenSize = screen }
         let batch = runtime.view(change)
         let refused = batch.refused || batch.held || batch.busy
+        if !refused {
+            if let screen = change.screen { screenSize = screen }
+            if let size = change.size { committedViewportSize = size }
+        }
+        taken(!refused)
         let kbRefused = refused || batch.error != nil
-        if let fold, batch.error == nil { presenter.fold = fold }
+        if let fold, !refused && batch.error == nil { presenter.fold = fold }
         #if os(iOS) || os(tvOS)
         let blocksOnly = change.screen == nil && change.insets == nil && change.regions == nil
             && change.size == nil && change.segments == nil && change.keyboard == nil && change.aspectFit == nil
         if blocksOnly {
             presenter.owners.applyFromOwners(resizedOwners: presenter.owners.takenResizedOwners) { applyUnlessEmpty(batch, scrolled: true, resized: false) }
         } else {
-            applyUnlessEmpty(batch, scrolled: true, resized: change.size != nil)
+            applyUnlessEmpty(batch, scrolled: true, resized: !refused && change.size != nil)
         }
         #else
-        applyUnlessEmpty(batch, scrolled: true, resized: change.size != nil)
+        applyUnlessEmpty(batch, scrolled: true, resized: !refused && change.size != nil)
         #endif
         if let kb = change.keyboard { recordKeyboardCommit(Double(kb), refused: kbRefused) }
         return refused

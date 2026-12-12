@@ -407,8 +407,8 @@ fn a_logical_box_property_names_its_physical_longhands() {
             "`padding-block` is not admitted: write `padding-top` and `padding-bottom`",
         ),
         (
-            "inset-inline=0",
-            "`inset-inline` is not admitted: write `left` and `right` in a left-to-right flow",
+            "inset-block=0",
+            "`inset-block` is not admitted: write `top` and `bottom`",
         ),
     ] {
         let src = format!("component App\n  view\n    column {attr}\n      text \"a\"\n");

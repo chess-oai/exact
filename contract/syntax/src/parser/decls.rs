@@ -316,6 +316,7 @@ impl Parser {
                 "a task needs `every(ms, action)`, `every(frame, action)` or `after(ms, action)`"
                     .into(),
             span,
+            related: Vec::new(),
         })?;
         let literal_delay = is_literal_delay(&timer.0);
         Ok(Task {
@@ -384,6 +385,7 @@ impl Parser {
                         id: "syntax-type-depth",
                         message: format!("types nest more than {MAX_TYPE_NESTING} levels deep"),
                         span,
+                        related: Vec::new(),
                     });
                 }
                 (TypeExpr::Option(Box::new(inner), span), depth)
@@ -399,6 +401,7 @@ impl Parser {
                         id: "syntax-type-depth",
                         message: format!("types nest more than {MAX_TYPE_NESTING} levels deep"),
                         span,
+                        related: Vec::new(),
                     });
                 }
                 self.edits.push(crate::migrate::Edit::new(span, span, ""));
@@ -409,6 +412,7 @@ impl Parser {
                     id: "syntax-list-type",
                     message: format!("write `{inner}[]`: a list type is `T[]`, as in TypeScript"),
                     span,
+                    related: Vec::new(),
                 });
                 (TypeExpr::List(Box::new(inner), span), depth)
             }
@@ -423,6 +427,7 @@ impl Parser {
                     id: "syntax-type-depth",
                     message: format!("types nest more than {MAX_TYPE_NESTING} levels deep"),
                     span: open,
+                    related: Vec::new(),
                 });
             }
             ty = TypeExpr::List(Box::new(ty), span);

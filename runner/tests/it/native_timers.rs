@@ -202,3 +202,24 @@ fn a_refused_native_callback_rolls_back_writes_but_spends_the_firing() {
         .journal()
         .any(|line| line.contains("native timer") && line.contains("refused")));
 }
+
+/// A change action a native timer's commit made due is the first work due
+/// after a later commit moved the clock past it, and lands without the timer
+/// turn a posted advance would take (LLP 1092 D14).
+#[test]
+fn a_change_a_native_timer_made_due_lands_first_after_the_clock_moves_on() {
+    let (mut r, time) =
+        boot("  task x mount\n    after(30, first)\n  task c key=a\n    change(second)");
+    assert_eq!(r.land_due(exact_runner::DueMode::First).receipts.len(), 1);
+    assert_eq!(count(&r, "b"), 1.0);
+    let timer = r.native_timers()[0].clone();
+    time.set(60.0);
+    let fired = r.fire_native_timer(timer.index, timer.generation, 60.0);
+    assert_eq!((fired.receipts.len(), count(&r, "a")), (1, 1.0));
+    // A commit before the host lands it, such as a list's report, reads the clock
+    time.set(90.0);
+    r.act("rekey", vec![]).unwrap();
+    assert_eq!((r.now_ms(), count(&r, "b")), (90.0, 1.0));
+    assert_eq!(r.land_due(exact_runner::DueMode::First).receipts.len(), 1);
+    assert_eq!(count(&r, "b"), 2.0);
+}

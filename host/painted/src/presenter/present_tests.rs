@@ -45,6 +45,7 @@ fn display_of(source: &str) -> Presenter<()> {
     .unwrap();
     exact_runner::page::set_awaits_present(previous);
     assert!(error.is_none(), "{error:?}");
+    p.host.pin_lowering(false);
     p.presents_pictures(true);
     p.set_live_clock(Some(Rc::new(|| 0.)));
     p.frame();
@@ -328,6 +329,7 @@ component App
         .unwrap();
         exact_runner::page::set_awaits_present(prev);
         assert!(err.is_none(), "{err:?}");
+        p.host.pin_lowering(false);
         p.presents_pictures(true);
         let c = clock.clone();
         p.set_live_clock(Some(Rc::new(move || c.get())));

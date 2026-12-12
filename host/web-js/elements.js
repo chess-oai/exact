@@ -1,3 +1,4 @@
+import { naturalSize, completeFailed } from "../web/symbol-geometry.js";
 // One activation button per click; authored writes and reentrant click() keep their order.
 let Invokers = new Map();
 const invocationAttrs = new Set(["popovertarget", "commandfor"]);
@@ -92,15 +93,16 @@ export function assetUrl(tag, k, v, e) {
   return out;
 }
 
-// An image's `load` and `error` (LLP 1011 §2) as HTML `<img>` fires them, once per source, the error with its message (glue.js `imageEvents`); a symbol fires neither. A tinted raster paints
+// An image's `load` and `error` (LLP 1011 §2) as HTML `<img>` fires them, once per source, the load with its `ImageLoadEvent` and the error with its message (glue.js `imageEvents`); a symbol fires neither. A tinted raster paints
 // through its CSS mask, a CORS fetch, and is fetched in CORS mode itself (element_symbol.rs `image_marks`): from an origin that sends no CORS headers it fails, and a probe outside CORS mode says whether the file is there, for the message. One whose author chose another mode loads, and a CORS probe says whether its mask does. An adopted page's image may have settled before this attached.
 const IMAGE_ERROR = "the image did not load", CORS_ERROR = "a tinted image from another origin needs CORS (Access-Control-Allow-Origin)", Probes = new Map(), srcOf = e => e.$why != null ? `why:${e.$why}` : e.currentSrc, verdictKey = (e, src) => `${e.$srcGen ?? 0}\0${e.getAttribute("src") ?? ""}\0${e.getAttribute("data-exact-picture") ?? ""}\0${e.getAttribute("data-app-src") ?? ""}\0${src}`; // `$why`: a package picture's refusal (pictures.js), which an image's `error` says
 export function imageEvent(e, kind, f, inflight, onMount = g => g(), onEnd = () => {}) {
   let gone = false, timer = null;
   const probe = (src, cors) => { const key = `${cors}\0${src}`; return Probes.get(key) ?? (inflight.n++, Probes.set(key, new Promise(ok => { Object.assign(new Image(), cors ? { crossOrigin: "anonymous" } : {}, { onload: () => ok(true), onerror: () => ok(false) }).src = src; }).finally(() => inflight.n--)).get(key)); };
-  const settle = failed => { const src = srcOf(e), key = verdictKey(e, src); if (gone || !e.isConnected || e.$appPending || (!failed && !e.getAttribute("src")) || e.hasAttribute("data-symbol-path") || e.$settled?.[kind] === key) return; const cors = e.crossOrigin === "anonymous", away = e.hasAttribute("data-exact-tinted") && e.$why == null && !/^(data|blob):/.test(src) && new URL(src, location.href).origin !== location.origin; (away && failed === cors ? probe(src, !cors) : Promise.resolve(null)).then(probed => { const ok = !failed && probed !== false; if (gone || verdictKey(e, srcOf(e)) !== key || !e.isConnected || e.$appPending || (e.$settled ??= {})[kind] === key) return; e.$settled[kind] = key; if (ok ? kind === "load" : kind === "error") ok ? f() : f(failed && !probed ? (e.$why ?? IMAGE_ERROR) : CORS_ERROR); }); };
-  const ready = () => { if (!gone && !e.$appPending && e.complete && e.getAttribute("src")) settle(!e.naturalWidth); };
+  const settle = failed => { const src = srcOf(e), key = verdictKey(e, src); if (gone || !e.isConnected || e.$appPending || (!failed && !e.getAttribute("src")) || e.hasAttribute("data-symbol-path") || e.$settled?.[kind] === key) return; const cors = e.crossOrigin === "anonymous", away = e.hasAttribute("data-exact-tinted") && e.$why == null && !/^(data|blob):/.test(src) && new URL(src, location.href).origin !== location.origin; (away && failed === cors ? probe(src, !cors) : Promise.resolve(null)).then(probed => { const ok = !failed && probed !== false; if (gone || verdictKey(e, srcOf(e)) !== key || !e.isConnected || e.$appPending || (e.$settled ??= {})[kind] === key) return; e.$settled[kind] = key; if (ok ? kind === "load" : kind === "error") ok ? f(naturalSize(e)) : f(failed && !probed ? (e.$why ?? IMAGE_ERROR) : CORS_ERROR); }); };
+  const caughtUp = () => { const key = verdictKey(e, srcOf(e)); completeFailed(e).then(failed => { if (verdictKey(e, srcOf(e)) === key) settle(failed); }); };
+  const ready = () => { if (!gone && !e.$appPending && e.complete && e.getAttribute("src")) caughtUp(); };
   (e.$appReady ??= new Set()).add(ready);
   onEnd(() => { gone = true; clearTimeout(timer); e.$appReady?.delete(ready); });
-  e.addEventListener("load", () => settle(false)); e.addEventListener("error", () => settle(true)); onMount(() => { if (!gone && !e.$appPending && e.complete && e.getAttribute("src")) timer = setTimeout(() => !gone && !e.$appPending && e.complete && e.getAttribute("src") && settle(!e.naturalWidth)); });
+  e.addEventListener("load", () => settle(false)); e.addEventListener("error", () => settle(true)); onMount(() => { if (!gone && !e.$appPending && e.complete && e.getAttribute("src")) timer = setTimeout(() => !gone && !e.$appPending && e.complete && e.getAttribute("src") && caughtUp()); });
 }

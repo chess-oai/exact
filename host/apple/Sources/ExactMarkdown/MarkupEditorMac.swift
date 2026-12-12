@@ -5,7 +5,7 @@ import ExactKit
 
 extension NodeView {
     func markdownRestyle(selectionMoved: Bool = false) {
-        guard props["markup"] == "markdown", let f = textArea as? TextArea, let editor = f.markup as? MarkupEditor, let t = text,
+        guard usesAtomMarkup, let f = textArea as? TextArea, let editor = f.markup as? MarkupEditor, let t = text,
               !f.hasMarkedText(), let storage = f.textStorage else { return }
         var look = MarkupEditor.Look(
             font: { size, weight, family, italic in t.font(size: size, weight: weight, family: family, italic: italic) },
@@ -19,8 +19,9 @@ extension NodeView {
         look.node = self
         look.lineScale = f.pixelScale ?? 1
         look.atoms.emphasized = f.window?.isKeyWindow ?? true
-        look.paragraphDirs = props["paragraphDirs"] ?? ""
+        look.paragraphDirs = isMarkdown ? (props["paragraphDirs"] ?? "") : ""
         look.rtl = markdownRTL
+        look.alignment = markupAlignment
         if let content = f.textContentStorage, content.delegate !== editor { content.delegate = editor }
         // A field without the focus shows no block's syntax, while keeping
         // its selection for inline-atom `:checked` styling.

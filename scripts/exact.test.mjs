@@ -235,12 +235,9 @@ test.skipIf(!tools)('release preserves baked GPU signatures and rejects changed 
   assert.throws(() => signingOrder(app, compat), /baked code.*digest/);
 }), 60000);
 
+const run = (command, args) => childProcess.execFileSync(command, args, { encoding: 'utf8' });
+
 test.skipIf(!tools)('signed GPU framework upgrades refresh metadata before archive capture', () => inDir(dir => {
-  const run = (command, args) => {
-    const result = spawnSync(command, args, { encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout;
-  };
   const app = { dir, id: 'test.gpu', manifest: {} }, name = 'ExactGpu';
   const source = resolve(dir, 'gpu.c'), product = resolve(dir, 'gpu.dylib');
   writeFileSync(source, 'int gpu_fixture(void){return 42;}\n');
@@ -302,21 +299,18 @@ test.skipIf(!tools)('GPU archives hash the signed framework binary, including de
   writeFileSync(source, 'int gpu_fixture(void){return 42;}\n');
   for (const name of ['ExactGpu', 'ExactGpu_title_sky']) {
     const product = resolve(dir, `${name}.dylib`);
-    const cc = spawnSync('xcrun', ['--sdk', 'iphonesimulator', 'clang', '-target', 'arm64-apple-ios17.0-simulator', '-dynamiclib', source, '-o', product], { encoding: 'utf8' });
-    assert.equal(cc.status, 0, cc.stderr);
+    run('xcrun', ['--sdk', 'iphonesimulator', 'clang', '-target', 'arm64-apple-ios17.0-simulator', '-dynamiclib', source, '-o', product]);
     const options = { app, framework: name, platform: 'iPhoneSimulator' };
     const signed = signedGpuProduct(product, options);
     assert.equal(signed, resolve(dir, 'signed/frameworks', `${name}.dylib`, `${name}.framework`, name));
     const hash = () => createHash('sha256').update(readFileSync(signed)).digest('hex');
     const digest = hash();
     digests.set(name, digest);
-    const info = spawnSync('plutil', ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', resolve(dirname(signed), 'Info.plist')], { encoding: 'utf8' });
-    assert.equal(info.stdout.trim(), `test.gpu.${name.toLowerCase().replaceAll('_', '-')}`);
-    const installName = spawnSync('otool', ['-D', signed], { encoding: 'utf8' });
-    assert.equal(installName.status, 0, installName.stderr);
-    assert.ok(installName.stdout.includes(`@rpath/${name}.framework/${name}`));
-    const verify = spawnSync('codesign', ['--verify', '--deep', '--strict', dirname(signed)], { encoding: 'utf8' });
-    assert.equal(verify.status, 0, verify.stderr);
+    const info = run('plutil', ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', resolve(dirname(signed), 'Info.plist')]);
+    assert.equal(info.trim(), `test.gpu.${name.toLowerCase().replaceAll('_', '-')}`);
+    const installName = run('otool', ['-D', signed]);
+    assert.ok(installName.includes(`@rpath/${name}.framework/${name}`));
+    run('codesign', ['--verify', '--deep', '--strict', dirname(signed)]);
     assert.equal(signedGpuProduct(product, options), signed);
     assert.equal(hash(), digest, 'a warm build preserves the baked bytes');
     const otherProduct = resolve(dir, `other-${name}.dylib`);
@@ -324,25 +318,21 @@ test.skipIf(!tools)('GPU archives hash the signed framework binary, including de
     const other = signedGpuProduct(otherProduct, { ...options, app: { ...app, id: 'test.other' } });
     assert.notEqual(other, signed, 'apps sharing a Cargo output directory keep separate signed frameworks');
     assert.equal(hash(), digest);
-    const packaged = resolve(dir, 'Payload', 'Fixture.app', 'Frameworks');
-    mkdirSync(packaged, { recursive: true });
+    const packaged = resolve(dir, 'Payload/Fixture.app/Frameworks');
     const capture = resolve(dir, 'capture');
     const captured = resolve(capture, `${name}.framework`, name);
     cpSync(dirname(signed), dirname(captured), { recursive: true });
     rmSync(captured);
     captureAppleProduct({ products: [{ path: signed, bytes: statSync(signed).size, sha256: digest }] }, signed, captured);
     const artifact = { built: `${name}.dylib`, load: name === 'ExactGpu' ? 'libexact_gpu.dylib' : 'libexact_gpu_title_sky.dylib', framework: name };
-    const embed = resolve(dir, 'embed');
-    mkdirSync(embed, { recursive: true });
-    copyAppleGpuProducts(capture, embed, [artifact], true);
-    assert.equal(createHash('sha256').update(readFileSync(resolve(embed, `${name}.framework`, name))).digest('hex'), digest);
-    assert.equal(spawnSync('codesign', ['--verify', '--deep', '--strict', resolve(embed, `${name}.framework`)]).status, 0);
-    assertArchiveFrameworks(embed);
-    copyAppleGpuProducts(capture, packaged, [artifact], true);
-    assertArchiveFrameworks(packaged);
-    assert.equal(createHash('sha256').update(readFileSync(resolve(packaged, `${name}.framework`, name))).digest('hex'), digest);
-    const copied = spawnSync('codesign', ['--verify', '--deep', '--strict', resolve(packaged, `${name}.framework`)], { encoding: 'utf8' });
-    assert.equal(copied.status, 0, copied.stderr);
+    for (const output of [resolve(dir, 'embed'), packaged]) {
+      mkdirSync(output, { recursive: true });
+      copyAppleGpuProducts(capture, output, [artifact], true);
+      assertArchiveFrameworks(output);
+      const framework = resolve(output, `${name}.framework`);
+      assert.equal(createHash('sha256').update(readFileSync(resolve(framework, name))).digest('hex'), digest);
+      run('codesign', ['--verify', '--deep', '--strict', framework]);
+    }
     const development = signedGpuProduct(product);
     assert.equal(development, resolve(dir, 'signed', `${name}.dylib`));
     assert.notEqual(createHash('sha256').update(readFileSync(development)).digest('hex'), digest);
@@ -357,12 +347,10 @@ test.skipIf(!tools)('GPU archives hash the signed framework binary, including de
   }
   const bundle = resolve(dir, 'Payload/Fixture.app');
   writeFileSync(resolve(dir, 'main.c'), 'int main(void){return 0;}\n');
-  const cc = spawnSync('xcrun', ['--sdk', 'iphonesimulator', 'clang', '-target', 'arm64-apple-ios17.0-simulator', resolve(dir, 'main.c'), '-o', resolve(bundle, 'Fixture')], { encoding: 'utf8' });
-  assert.equal(cc.status, 0, cc.stderr);
+  run('xcrun', ['--sdk', 'iphonesimulator', 'clang', '-target', 'arm64-apple-ios17.0-simulator', resolve(dir, 'main.c'), '-o', resolve(bundle, 'Fixture')]);
   writeFileSync(resolve(bundle, 'Info.plist'), plist('Fixture').replace('</dict>', '<key>CFBundleIdentifier</key><string>test.gpu</string><key>CFBundlePackageType</key><string>APPL</string></dict>'));
-  assert.equal(spawnSync('codesign', ['--force', '--sign', '-', '--timestamp=none', bundle]).status, 0);
-  const verify = spawnSync('codesign', ['--verify', '--deep', '--strict', bundle], { encoding: 'utf8' });
-  assert.equal(verify.status, 0, verify.stderr);
+  run('codesign', ['--force', '--sign', '-', '--timestamp=none', bundle]);
+  run('codesign', ['--verify', '--deep', '--strict', bundle]);
   for (const [name, digest] of digests)
     assert.equal(createHash('sha256').update(readFileSync(resolve(bundle, 'Frameworks', `${name}.framework`, name))).digest('hex'), digest, 'the final app seal preserves the baked GPU bytes');
 }), 60000);
@@ -1260,12 +1248,12 @@ test("setup's Cargo crates row fails on a registry without exact2's locked crate
 }, 60_000);
 
 test.skipIf(process.platform === 'win32')("the setup report's Rust row and exact contract name another's cargo, rustup's rustc working", async () => {
-  const { sdkReport } = await import('./exact.mjs');
-  const { freshCompiler } = await import('../host/web-js/module.mjs');
+  const [{ sdkReport }, { freshCompiler }, { hostTriple }] = await Promise.all([import('./exact.mjs'), import('../host/web-js/module.mjs'), import('./tools.mjs')]);
   const pin = Bun.TOML.parse(readFileSync(resolve(import.meta.dir, '../rust-toolchain.toml'), 'utf8')).toolchain.channel;
   inDir((brew) => {
     writeFileSync(resolve(brew, 'cargo'), `#!/bin/sh\necho 'error: no such command: \`+${pin}\`' >&2\nexit 101\n`, { mode: 0o755 });
-    const proxy = resolve(brew, 'proxy'); mkdirSync(proxy);
+    const proxy = resolve(brew, 'proxy'), rustup = resolve(brew, '.rustup');
+    mkdirSync(proxy); mkdirSync(resolve(rustup, 'toolchains', `${pin}-${hostTriple()}`), { recursive: true });
     for (const tool of ['cargo', 'rustup', 'rustc']) writeFileSync(resolve(proxy, tool), `#!/bin/sh\necho '${tool} ${pin}'\n`, { mode: 0o755 });
     const env = { ...process.env, PATH: `${brew}:${proxy}:${process.env.PATH}` };
     assert.equal(spawnSync(resolve(proxy, 'cargo'), [`+${pin}`, '--version'], { env }).status, 0);
@@ -1274,9 +1262,9 @@ test.skipIf(process.platform === 'win32')("the setup report's Rust row and exact
     assert.equal(rust.ok, false);
     assert.equal(rust.fix, fault);
     // `exact contract` reaches Cargo only where this checkout's compiler is not fresh and no tool set matches; a HOME
-    // with no sets leaves the checkout's own build to decide (LLP 1174 D5).
+    // with no sets and a stubbed pinned toolchain leaves the checkout's own build to decide (LLP 1174 D5).
     const compiler = resolve(import.meta.dir, '../target/debug', 'contract');
-    const vocab = spawnSync(process.execPath, [resolve(import.meta.dir, 'exact.mjs'), 'contract', 'vocab', 'button'], { env: { ...env, HOME: brew }, encoding: 'utf8' });
+    const vocab = spawnSync(process.execPath, [resolve(import.meta.dir, 'exact.mjs'), 'contract', 'vocab', 'button'], { env: { ...env, HOME: brew, RUSTUP_HOME: rustup, EXACT_TOOLS_ORIGIN: 'none' }, encoding: 'utf8' });
     if (freshCompiler(compiler)) assert.equal(vocab.status, 0, vocab.stderr);
     else {
       assert.equal(vocab.status, 101);

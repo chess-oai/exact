@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // The agent's `layout` reports each scroller's range beside its offset (LLP 1012 `rx`/`ry`), in `nodes` and in
 // `layout <target>`'s scroll chain: a scroller that hides `overflow-x` keeps the programmatic range the browser gives

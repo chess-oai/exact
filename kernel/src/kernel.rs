@@ -226,6 +226,18 @@ impl<'a> NodeRef<'a> {
                 .any(|start| start.mask.has(id))
     }
 
+    /// The row `id` supplied by the highest-priority platform start at this
+    /// node, or `None` when no start applies or `id` was explicitly written.
+    pub fn start_row<T>(&self, id: StyleId, read: impl FnOnce(&StyleProps) -> T) -> Option<T> {
+        if self.style.written.has(id) {
+            return None;
+        }
+        self.arena
+            .style_starts(self.slot)
+            .find(|start| start.mask.has(id))
+            .map(read)
+    }
+
     /// Whether an author declaration chooses this row, including an explicit
     /// CSS clear that inherits or uses the initial value (LLP 1115.000 D2).
     /// `style.written` is this node's declarations alone; an inherited row
@@ -396,6 +408,7 @@ pub struct Kernel {
     measurer: Box<dyn TextMeasurer>,
     pub(crate) selectors: SelectorIndex,
     epoch: u64,
+    shared_element_epoch: u64,
     incarnation: u64,
     provisional_layouts: u64,
     /// The layouts made whose frames and observations stand.
@@ -407,6 +420,9 @@ pub struct Kernel {
     restyled: crate::id::IdSet<NodeKey>,
     receipts: VecDeque<RetainedReceipt>,
     document_commit: Option<Box<txn::DocumentCommit>>,
+    document_commit_shared_elements: bool,
+    document_commit_values: Vec<(NodeKey, String)>,
+    value_revisions: crate::id::IdMap<NodeKey, u64>,
     region: Option<crate::region::RegionState>,
     region_leases: crate::region::RegionLeases,
     /// A kernel with layout on demand builds the engine only when a layout
@@ -445,9 +461,18 @@ impl Kernel {
         !self.arena.scaled.is_empty()
     }
 
-    /// Whether a descendant has a non-identity scale row.
-    pub fn has_scaled_descendant(&self, key: NodeKey) -> bool {
-        self.has_matching_scaled_descendant(key, |s| s.scale.x != 1.0 || s.scale.y != 1.0)
+    /// Whether any live node has a non-identity `scale`, `translate_z` or box `transform` list.
+    pub fn has_overflow_transform(&self) -> bool {
+        !self.arena.scaled.is_empty()
+            || !self.arena.translated_z.is_empty()
+            || !self.arena.transform_lists.is_empty()
+    }
+
+    /// Whether a descendant has a non-identity `scale`, `translate_z` or box `transform` list.
+    pub fn has_transformed_descendant(&self, key: NodeKey) -> bool {
+        self.arena.holds_below(&self.arena.scaled, key)
+            || self.arena.holds_below(&self.arena.translated_z, key)
+            || self.arena.holds_below(&self.arena.transform_lists, key)
     }
 
     /// For every live node whose X or Y layout position comes from a containing block rather than
@@ -479,7 +504,6 @@ impl Kernel {
     }
 
     /// The engine tree, mutably.
-    #[cfg(test)]
     pub(crate) fn tree_mut(&mut self) -> &mut LayoutTree {
         engine(&mut self.layout)
     }
@@ -514,6 +538,7 @@ impl Kernel {
             measurer,
             selectors: SelectorIndex::new(),
             epoch: 0,
+            shared_element_epoch: 0,
             incarnation: 1,
             provisional_layouts: 0,
             layouts: 0,
@@ -521,6 +546,9 @@ impl Kernel {
             restyled: Default::default(),
             receipts: VecDeque::new(),
             document_commit: None,
+            document_commit_shared_elements: false,
+            document_commit_values: Vec::new(),
+            value_revisions: Default::default(),
             region: None,
             region_leases: Default::default(),
             on_demand: true,
@@ -778,9 +806,11 @@ impl Kernel {
             self.mirror();
             engine(&mut self.layout).reset_size_cache_counts();
             let slot = self.layout_root_slot(root, offer)?;
-            for (i, sample) in presented.iter().enumerate() {
+            self.tree_mut().height_slots.clear();
+            for sample in presented {
                 self.validate_presented_height(slot, *sample)?;
-                if presented[..i].iter().any(|p| p.node == sample.node) {
+                let slots = &mut self.tree_mut().height_slots;
+                if slots.insert(sample.node, None).is_some() {
                     return Err(LayoutError::DuplicatePresentedHeight(sample.node).into());
                 }
             }
@@ -789,6 +819,7 @@ impl Kernel {
             engine(&mut self.layout).present_heights(&self.arena, presented);
             // The root, then each subtree a host gave a block (LLP 1115.002 D8.2) or aspect-fit guide (LLP 1123 D16)
             let offer = self.root_offer(slot, offer);
+            self.seed_new_observers(slot);
             let first = self.lay_out_roots(slot, offer);
             // Measure every observation again after a pass that failed, whose frames no receipt names
             if first.is_err() {
@@ -828,6 +859,73 @@ impl Kernel {
         out
     }
 
+    /// Pre-seed newly mounted non-hidden observers from an already-settled sibling in the same
+    /// container or list (matching `components`) before the first `lay_out_roots` pass, so virtualized
+    /// list fills settle in round 0 without forcing a second full `lay_out_roots` pass.
+    fn seed_new_observers(&mut self, root: u32) {
+        if self.arena.readers.observers.is_empty() || self.arena.observations.inputs.is_empty() {
+            return;
+        }
+        let scope = |arena: &NodeArena, s: u32| -> Option<u32> {
+            let parent = arena.parent(s)?;
+            if area::scroll_view(arena, parent) {
+                return Some(parent);
+            }
+            if let Some(grand) = arena.parent(parent) {
+                if area::scroll_view(arena, grand) {
+                    return Some(grand);
+                }
+            }
+            Some(parent)
+        };
+        let mut unseeded: Vec<(u32, u32, crate::style::calc::Components)> = Vec::new();
+        for s in self.arena.readers.observers.iter() {
+            if self.arena.observations.inputs.contains_key(&s)
+                || self.arena.observations.has_readout(s)
+                || !self.arena.is_live(s)
+                || self.arena.flags(s).has(NodeFlags::HIDDEN)
+                || !observe::within(&self.arena, s, root)
+            {
+                continue;
+            }
+            if let (Some(container), Some(&components)) =
+                (scope(&self.arena, s), self.arena.readers.observed.get(&s))
+            {
+                unseeded.push((s, container, components));
+            }
+        }
+        if unseeded.is_empty() {
+            return;
+        }
+        let mut seeds: crate::id::IdMap<(u32, crate::style::calc::Components), observe::Observed> =
+            crate::id::IdMap::default();
+        for (&s, &input) in &self.arena.observations.inputs {
+            if !self.arena.is_live(s) || self.arena.flags(s).has(NodeFlags::HIDDEN) {
+                continue;
+            }
+            if let (Some(container), Some(&components)) =
+                (scope(&self.arena, s), self.arena.readers.observed.get(&s))
+            {
+                seeds.entry((container, components)).or_insert(input);
+            }
+        }
+        if seeds.is_empty() {
+            return;
+        }
+        let mut seeded = Vec::new();
+        for (s, container, components) in unseeded {
+            if let Some(&input) = seeds.get(&(container, components)) {
+                self.arena.observations.inputs.insert(s, input);
+                seeded.push(s);
+            }
+        }
+        if !seeded.is_empty() {
+            let captured = readers::Readers::captured(&mut self.arena, &seeded);
+            self.restyle_readers(&seeded);
+            self.restyle_readers(&captured);
+        }
+    }
+
     fn layout_root_slot(&self, root: ViewId, offer: Offer) -> Result<u32, KernelError> {
         if self.region.is_some() {
             return Err(
@@ -857,12 +955,16 @@ impl Kernel {
                 actual: p.epoch,
             });
         }
+        self.validate_height_owner(root, p.node)
+    }
+
+    fn validate_height_owner(&self, root: u32, node: NodeKey) -> Result<(), LayoutError> {
         let slot = self
             .arena
-            .resolve(p.node)
-            .ok_or(LayoutError::UnknownPresentedNode(p.node))?;
+            .resolve(node)
+            .ok_or(LayoutError::UnknownPresentedNode(node))?;
         if slot != root && !self.arena.is_ancestor(root, slot) {
-            return Err(LayoutError::PresentedHeightOutsideRoot(p.node));
+            return Err(LayoutError::PresentedHeightOutsideRoot(node));
         }
         let style = self.arena.style(slot);
         let supported = match style.height {
@@ -870,15 +972,10 @@ impl Kernel {
             Dimension::Auto => style.box_sizing == BoxSizing::BorderBox,
             _ => false,
         };
-        if self.arena.in_paragraph(slot) || !supported {
-            return Err(LayoutError::UnsupportedPresentedHeight(p.node));
-        }
-        let mut ancestor = Some(slot);
-        while let Some(s) = ancestor {
-            if self.arena.style(s).display == Display::None {
-                return Err(LayoutError::UnsupportedPresentedHeight(p.node));
-            }
-            ancestor = self.arena.parent(s);
+        let mut ancestors = std::iter::successors(Some(slot), |&s| self.arena.parent(s));
+        let hidden = |s| self.arena.style(s).display == Display::None;
+        if !supported || self.arena.in_paragraph(slot) || ancestors.any(hidden) {
+            return Err(LayoutError::UnsupportedPresentedHeight(node));
         }
         Ok(())
     }
@@ -946,14 +1043,9 @@ impl Kernel {
         Ok(true)
     }
 
-    /// Whether any live node has a hairline row.
+    /// Whether any live node has a hairline row (on its own style or a state look).
     pub fn has_hairlines(&self) -> bool {
-        use crate::style::relative::Unit;
-        let arena = &self.arena;
-        (arena.relative.all.iter()).any(|slot| {
-            let rows = &arena.style(slot).relative;
-            rows.iter().any(|(_, unit, _)| unit == Unit::Hairline)
-        })
+        self.arena.has_hairlines()
     }
 
     /// The display's scale, as last set (LLP 1115.000 D10.3).
@@ -1058,6 +1150,58 @@ impl Kernel {
             .collect()
     }
 
+    /// Of `views`, the one first in tree order (preorder from the roots in
+    /// attach order): the one `document.getElementById` finds among them.
+    /// A view under no root comes after every attached one, and a view the
+    /// kernel does not hold after those, the lowest id first in each.
+    /// `None` only for no views; one view alone is answered without a walk.
+    pub fn first_in_tree_order(&self, views: impl IntoIterator<Item = ViewId>) -> Option<ViewId> {
+        let mut views = views.into_iter();
+        let first = views.next()?;
+        let Some(second) = views.next() else {
+            return Some(first);
+        };
+        [first, second]
+            .into_iter()
+            .chain(views)
+            .min_by_key(|&view| {
+                let path = self.arena.slot_of(view).map(|slot| self.tree_path(slot));
+                let rank = match path {
+                    Some(Some(_)) => 0,
+                    Some(None) => 1,
+                    None => 2,
+                };
+                (rank, path.flatten(), view)
+            })
+    }
+
+    /// Whether `key`'s node is in the tree: a root, or under one.
+    pub fn in_tree(&self, key: NodeKey) -> bool {
+        (self.arena.resolve(key)).is_some_and(|slot| self.tree_path(slot).is_some())
+    }
+
+    /// Where `slot` stands in the tree: its root's place among the roots,
+    /// then its place among each parent's children down to it, which order
+    /// as preorder does (an ancestor's path is a prefix of its
+    /// descendants'). `None` for a slot under no root.
+    fn tree_path(&self, slot: u32) -> Option<Vec<usize>> {
+        let mut path = Vec::new();
+        let mut at = slot;
+        while let Some(parent) = self.arena.parent(at) {
+            let place = self.arena.child_index(at);
+            debug_assert_eq!(self.arena.children(parent).get(place), Some(&at));
+            path.push(place);
+            assert!(
+                path.len() < self.arena.slot_count(),
+                "a parent chain has no cycle"
+            );
+            at = parent;
+        }
+        path.push(self.arena.roots().iter().position(|&root| root == at)?);
+        path.reverse();
+        Some(path)
+    }
+
     /// Every node carrying `test_id`, in structural tree order.
     pub fn find_by_test_id(&self, test_id: &str) -> Vec<NodeKey> {
         let mut hits = crate::sorted::SlotSet::default();
@@ -1115,6 +1259,9 @@ impl Kernel {
     /// Destroy every node and bump the incarnation. Keys minted before never resolve again.
     pub fn reset(&mut self) {
         self.document_commit = None;
+        self.document_commit_shared_elements = false;
+        self.document_commit_values.clear();
+        self.value_revisions.clear();
         self.region = None;
         self.arena.reset();
         self.layout =
@@ -1127,6 +1274,7 @@ impl Kernel {
         self.focus_watch = Default::default();
         self.incarnation += 1;
         self.epoch += 1;
+        self.shared_element_epoch += 1;
         self.wide_changed();
     }
 
@@ -1150,6 +1298,7 @@ impl Kernel {
             measurer,
             selectors,
             epoch: self.epoch,
+            shared_element_epoch: self.shared_element_epoch,
             incarnation: self.incarnation,
             provisional_layouts: self.provisional_layouts,
             layouts: self.layouts,
@@ -1157,6 +1306,9 @@ impl Kernel {
             restyled: self.restyled.clone(),
             receipts: VecDeque::new(),
             document_commit: None,
+            document_commit_shared_elements: false,
+            document_commit_values: Vec::new(),
+            value_revisions: self.value_revisions.clone(),
             region: None,
             region_leases: Default::default(),
             on_demand: self.on_demand,

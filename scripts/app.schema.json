@@ -311,7 +311,7 @@
     },
     "link": {
       "type": "array",
-      "items": { "enum": ["markdown", "motion", "collections", "drag", "surfaces", "router", "format", "materials", "backdrop", "share", "documents", "picker", "timelines", "text_transform", "effects", "animations", "gradients", "grid", "geometry", "segments", "dataset", "tabs", "grouped_lists", "io", "transitions", "media_picker", "auth_session", "numerals", "dates", "sqlite", "tips", "shadows", "corners", "rotate", "text_stroke", "symbol_palette", "presence", "modules", "tools", "svg", "images", "native_views", "content_regions", "traces", "controls", "flights", "sticky", "notifications", "host_events", "activities", "wakes", "wake_lock", "video", "web_views", "sound", "midi", "navigation", "text_selection", "widgets", "content_index", "dialogs", "drag_out", "drag_in", "calls", "show_file", "fold_accents"] },
+      "items": { "enum": ["markdown", "motion", "collections", "drag", "surfaces", "router", "format", "materials", "backdrop", "share", "documents", "picker", "timelines", "text_transform", "effects", "animations", "gradients", "grid", "geometry", "segments", "dataset", "tabs", "grouped_lists", "io", "transitions", "media_picker", "auth_session", "numerals", "dates", "sqlite", "tips", "shadows", "corners", "rotate", "text_stroke", "symbol_palette", "presence", "modules", "tools", "svg", "images", "native_views", "content_regions", "traces", "controls", "flights", "sticky", "notifications", "host_events", "activities", "wakes", "wake_lock", "video", "web_views", "sound", "midi", "navigation", "text_selection", "widgets", "content_index", "dialogs", "drag_out", "drag_in", "calls", "show_file", "fold_accents", "frame_health"] },
       "uniqueItems": true,
       "description": "Capabilities a native production build links ahead of use (LLP 1047 D8; LLP 1047.001). Otherwise the composition contains what the plan and grants use: auth.session selects auth_session, sqlite.open selects sqlite, and secret.keep with a presence policy selects presence. Adding a grant changes compatibility and requires a new binary even if its capability was linked ahead. Apple, Linux and Windows development builds link every capability except media_picker, auth_session, numerals and tips, which follow use. Android builds (development and production) link fold_accents only when the baked main plan or an Android home-screen (system*) widget calls foldAccents, or link names fold_accents; an APK built without it refuses a later plan that uses foldAccents until rebuilt. Names are the runner's (exact_runner::Capability::name)."
     },
@@ -667,7 +667,8 @@
                     "description": { "type": "string", "minLength": 1, "description": "What the parameter means and what it takes, for a caller choosing a value: App Intents' parameter description, the input schema's description on the web." },
                     "entity": { "type": "string", "minLength": 1, "description": "A kind of intents.entities: the system offers that kind's entries, and passes the entry's id." },
                     "accept": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 }, "description": "Required for file: accepted MIME types from document-utis.json, excluding directories." },
-                    "type": { "enum": ["integer", "file"], "description": "integer asks for a whole number; file takes an IntentFile on a string parameter through the apple door." }
+                    "type": { "enum": ["integer", "file"], "description": "integer asks for a whole number; file takes an IntentFile on a string parameter through the apple door." },
+                    "prompt": { "type": "string", "minLength": 1, "description": "What Siri asks for the value when the caller gave none (App Intents' requestValueDialog), e.g. \"What did you eat?\". Apple door only." }
                   }
                 }
               },
@@ -676,7 +677,9 @@
                 "additionalProperties": false,
                 "properties": {
                   "phrases": { "type": "array", "items": { "type": "string", "pattern": "\\$\\{applicationName\\}" }, "description": "App Shortcuts phrases; each names ${applicationName}." },
-                  "authentication": { "enum": ["required", "local", "always"], "description": "Who may run it on a locked device (D10). Defaults to required." }
+                  "authentication": { "enum": ["required", "local", "always"], "description": "Who may run it on a locked device (D10). Defaults to required." },
+                  "systemImage": { "type": "string", "minLength": 1, "description": "The SF Symbol of its App Shortcut in Shortcuts and Spotlight. Defaults to app." },
+                  "openOnFailure": { "type": "boolean", "description": "When the tool fails (`fails when`), Siri says what it returned (or the fallback message) and offers to open the app (`ForegroundContinuableIntent`), e.g. to sign in. Defaults to false." }
                 }
               },
               "doors": {
@@ -1054,7 +1057,7 @@
             },
             "urlSchemes": {"type": "array", "description": "Custom schemes whose URLs open as app locations. Use protocol_handlers for a template.", "items": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9+.-]*$"}},
             "appLinks": {
-              "description": "Raw Android App Links per concrete host (LLP 1038 D8, 2026-12-02), the Android counterpart of `host.ios.associatedDomains` for hosts outside `handle_links: \"preferred\"`. Each entry names a concrete hostname and origin-relative `pathPrefixes` (trailing `/`, or `/` for the whole host) and/or exact `paths`. Refused beside `handle_links: \"not-preferred\"` or for a host `handle_links: \"preferred\"` already claims.",
+              "description": "Raw Android App Links per concrete host (LLP 1038 D8, 2026-12-02), the Android counterpart of `host.ios.associatedDomains` for hosts outside `handle_links: \"preferred\"`. Each entry names a concrete hostname and origin-relative `pathPrefixes` (trailing `/`, or `/` for the whole host), exact `paths`, and/or `pathAdvancedPatterns` (Android `PATTERN_ADVANCED_GLOB`, API 26+). Refused beside `handle_links: \"not-preferred\"` or for a host `handle_links: \"preferred\"` already claims.",
               "type": "array",
               "minItems": 1,
               "items": {
@@ -1064,9 +1067,16 @@
                 "properties": {
                   "host": { "type": "string", "minLength": 1 },
                   "pathPrefixes": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
-                  "paths": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+                  "paths": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+                  "pathAdvancedPatterns": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
                 }
               }
+            },
+            "webCredentials": {
+              "description": "Web hosts whose saved passwords the Android app shares through Google Password Manager and Digital Asset Links (the Android counterpart of `webcredentials:<host>` in `host.ios.associatedDomains`). Each entry is a concrete bare hostname; Exact emits `<meta-data android:name=\"asset_statements\" android:resource=\"@string/exact_asset_statements\" />` referencing each host's `/.well-known/assetlinks.json` and includes `delegate_permission/common.get_login_creds` in generated and printed `assetlinks.json` files.",
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 }
             },
             "painter": {"enum": ["ink"], "description": "Opt into ink (LLP 1149 D12); absent: the current painter, with `EXACT_PAINTER` overriding the choice, and ink refused until its Vulkan presenter is implemented."},
             "minimumOS": { "description": "The oldest Android the app runs on, as \"12\"; never below 10. Below 12 the APK carries the reader's Android 10 and 11 code (host/android/README.md, \"Android 10 and 11\"); at 12 or later it carries none.",
@@ -1269,7 +1279,7 @@
         },
         "phased": {"type": "object", "additionalProperties": {"type": "boolean"}},
         "store": {
-          "description": "Per platform (web, macos, ios, linux, windows, android), whether an installed app has an update store: \"0\" links none, so every change ships as a new binary; \"A\" links the store, so signed plans and assets update over the air (LLP 1030 D4). The web host links none, so its can only be \"0\". Android's reads \"0\" when absent (every other native platform's reads \"A\"); at \"A\" the APK links the store and takes signed plans, assets and TypeScript modules, never native code (LLP 1030.006). `exact new` writes the web's; a native verb writes its platform's the first time it runs (LLP 1153 D1). Signed TypeScript and Rust module delivery isn't implemented.",
+          "description": "Per platform (web, macos, ios, linux, windows, android), whether an installed app has an update store: \"0\" links none, so every change ships as a new binary; \"A\" links the store, so signed plans, assets and TypeScript modules (Hermes bytecode, including mixed apps whose embedded Rust owns no Contract sources) update over the air on iOS, macOS (Developer ID), Android and Linux, and signed Rust modules (`rust.module.package`) update on Apple and Linux (LLP 1030 D4; LLP 1030.007). Paired delivery of both a TypeScript module and a replaceable Rust module (or Rust-owned Contract sources beside `app.ts`) isn't implemented and requires \"0\". The web host links none, so its can only be \"0\". `exact appstore` always bakes \"0\" for Mac App Store builds (App Review Guideline 2.4.5(vii); LLP 1030.005 D3). Android's reads \"0\" when absent (every other native platform's reads \"A\"); at \"A\" the APK takes signed plans, assets and TypeScript modules, never native code (LLP 1030.006). `exact new` writes the web's; a native verb writes its platform's the first time it runs (LLP 1153 D1).",
           "type": "object",
           "additionalProperties": {"type": "string", "enum": ["0", "A"]}
         },

@@ -362,8 +362,8 @@ export async function repack(args) {
     const ent = resolve(work, 'entitlements.plist');
     writeFileSync(ent, entitled);
     if (widgets) {
-      const group = JSON.parse(tool('plutil', ['-convert', 'json', '-o', '-', ent]).stdout)['keychain-access-groups'][0];
-      tool('plutil', ['-insert', 'ExactKeychainAccessGroup', '-string', group, infoPath]);
+      const group = JSON.parse(tool('plutil', ['-convert', 'json', '-o', '-', ent]).stdout)['keychain-access-groups']?.[0];
+      if (group) tool('plutil', ['-insert', 'ExactKeychainAccessGroup', '-string', group, infoPath]);
       tool('plutil', ['-insert', 'ExactWidgetTypeScript', '-bool', String(existsSync(resolve(app.dir, 'app.ts'))), infoPath]);
       // ExactCore's Info.plist takes the app's versions and device capabilities (packageWidgets): the base's stands
       // only while its minimum OS and capabilities are the base app's, and takes this app's versions.

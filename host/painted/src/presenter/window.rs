@@ -26,27 +26,125 @@ use super::*;
 mod keyboard;
 
 impl<D: DataSource> Presenter<D> {
-    /// Publish the size, scale, display mode and title-bar area of one native window frame.
+    /// Settle any timers due at or before `at_ms` before adopting `at_ms` as a
+    /// geometry commit's timestamp, so due timers observe the pre-resize state
+    /// and start their transitions at their own due times.
+    pub(super) fn geometry_clock(&mut self, at_ms: Option<f64>) -> Option<f64> {
+        let t = at_ms.filter(|t| t.is_finite())?;
+        if self.host.acts.sync_dispatch > 0 || self.host.acts.settling {
+            return None;
+        }
+        if t > self.host.now() && self.host.timer_due_ms().is_some_and(|due| due <= t) {
+            if let Some(error) = self.settling(|p| p.settle(t)) {
+                self.host.log(error);
+            }
+        }
+        Some(t)
+    }
+
+    /// Resize the viewport (and optionally update display scale atomically),
+    /// returning `(committed, error)` so post-commit layout errors stay
+    /// distinct from pre-commit refusals.
+    pub(crate) fn resize_scaled_at(
+        &mut self,
+        width: f32,
+        height: f32,
+        scale: Option<f32>,
+        at_ms: Option<f64>,
+    ) -> (bool, Option<String>) {
+        if let Some(s) = scale {
+            if !s.is_finite() || s <= 0.0 {
+                return (
+                    false,
+                    Some("display scale must be finite and positive".into()),
+                );
+            }
+        }
+        let at_ms = if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            self.geometry_clock(at_ms)
+        } else {
+            None
+        };
+        #[cfg(target_os = "android")]
+        let prev_scale = self.brush.scale;
+        #[cfg(target_os = "android")]
+        let density_changed = scale.is_some_and(|s| {
+            let changed = self.text.borrow_mut().set_advance_density(s);
+            if changed {
+                self.host.runner_mut().kernel_mut().remeasure_text();
+            }
+            changed
+        });
+        match self.host.resize_scaled_at(width, height, scale, at_ms) {
+            crate::host::ViewOutcome::Refused(error) => {
+                #[cfg(target_os = "android")]
+                if density_changed {
+                    self.text.borrow_mut().set_advance_density(prev_scale);
+                    self.host.runner_mut().kernel_mut().remeasure_text();
+                }
+                (false, Some(error))
+            }
+            crate::host::ViewOutcome::Unchanged => (false, None),
+            crate::host::ViewOutcome::Committed(layout_err) => {
+                if let Some(s) = scale {
+                    self.dirty |= self.brush.scale != s;
+                    self.brush.scale = s;
+                }
+                let finish_err = self.finish_resize(width, height);
+                (true, layout_err.or(finish_err))
+            }
+        }
+    }
+
+    /// Publish the size, scale, display mode, full-screen state and title-bar area of one native window frame.
     pub fn set_window_display(
+        &mut self,
+        viewport: (f32, f32),
+        scale: f32,
+        mode: exact_runner::viewport::DisplayMode,
+        fullscreen: bool,
+        area: Option<exact_kernel::Rect>,
+    ) -> Option<String> {
+        let at_ms = self.live_time();
+        self.set_window_display_at(viewport, scale, mode, fullscreen, area, at_ms)
+            .1
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn set_window_display_at(
         &mut self,
         (width, height): (f32, f32),
         scale: f32,
         mode: exact_runner::viewport::DisplayMode,
+        fullscreen: bool,
         area: Option<exact_kernel::Rect>,
-    ) -> Option<String> {
+        at_ms: Option<f64>,
+    ) -> (bool, Option<String>) {
         if !scale.is_finite() || scale <= 0.0 {
-            return Some("display scale must be finite and positive".into());
+            return (
+                false,
+                Some("display scale must be finite and positive".into()),
+            );
         }
+        let at_ms = if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+            self.geometry_clock(at_ms)
+        } else {
+            None
+        };
         let area_changed = self.host.kernel().env().titlebar_area != area;
-        if let Some(error) = self
+        match self
             .host
-            .set_window_display(width, height, scale, mode, area)
+            .set_window_display_at(width, height, scale, mode, fullscreen, area, at_ms)
         {
-            return Some(error);
+            crate::host::ViewOutcome::Refused(error) => (false, Some(error)),
+            crate::host::ViewOutcome::Unchanged => (false, None),
+            crate::host::ViewOutcome::Committed(layout_err) => {
+                self.dirty |= area_changed || self.brush.scale != scale;
+                self.brush.scale = scale;
+                let finish_err = self.finish_resize(width, height);
+                (true, layout_err.or(finish_err))
+            }
         }
-        self.dirty |= area_changed || self.brush.scale != scale;
-        self.brush.scale = scale;
-        self.finish_resize(width, height)
     }
 
     pub(super) fn finish_resize(&mut self, width: f32, height: f32) -> Option<String> {
@@ -59,7 +157,11 @@ impl<D: DataSource> Presenter<D> {
         if geometry_changed {
             self.collection.advance_all();
         }
-        self.after_commit()
+        let error = self.after_commit();
+        if error.is_none() {
+            return self.retry_pending_device();
+        }
+        error
     }
 }
 
@@ -118,6 +220,8 @@ enum Keyboard {
 pub(super) struct State {
     pub(super) status_bar: status_bar::State,
     pub(super) window: Option<Window>,
+    /// Pending display scale from a refused window report, retried with the window.
+    pub(super) pending_scale: Option<f32>,
     pub(super) feature: Option<folding::Feature>,
     pub(super) has_hinge: bool,
     /// The page's frame in the window as last fitted.
@@ -173,26 +277,27 @@ impl<D: DataSource> Presenter<D> {
         self.window.has_hinge |= self.window.feature.is_some();
     }
 
-    /// Update display scale before [`Presenter::set_window`] lays out the page at the new window size.
-    #[cfg(any(target_os = "android", test))]
-    pub(crate) fn set_scale(&mut self, scale: f32) -> Option<String> {
-        if !scale.is_finite() || scale <= 0.0 {
-            return Some("display scale must be finite and positive".into());
-        }
-        #[cfg(target_os = "android")]
-        if self.text.borrow_mut().set_advance_density(scale) {
-            self.host.runner_mut().kernel_mut().remeasure_text();
-        }
-        self.brush.scale = scale;
-        self.dirty = true;
-        crate::desktop::surface(self.viewport, scale, self.pointer);
-        self.images.fit(self.viewport, scale);
-        self.host.set_display_scale(f64::from(scale))
-    }
-
     /// The shell's window and its insets, whenever either changes: the page
     /// is laid out in it again ([`Presenter::fit_window`]).
     pub fn set_window(&mut self, window: Window) -> Option<String> {
+        let at_ms = self.live_time();
+        self.set_window_at(window, None, at_ms).1
+    }
+
+    pub(super) fn set_window_at(
+        &mut self,
+        window: Window,
+        scale: Option<f32>,
+        at_ms: Option<f64>,
+    ) -> (bool, Option<String>) {
+        if let Some(s) = scale {
+            if !s.is_finite() || s <= 0.0 {
+                return (
+                    false,
+                    Some("display scale must be finite and positive".into()),
+                );
+            }
+        }
         let finite = |v: &[f32]| v.iter().all(|x| x.is_finite() && *x >= 0.0);
         if !(window.size.0 > 0.0 && window.size.1 > 0.0)
             || !finite(&[window.size.0, window.size.1])
@@ -200,13 +305,20 @@ impl<D: DataSource> Presenter<D> {
                 .iter()
                 .all(|side| finite(side))
         {
-            return Some(format!("window refused: {window:?}"));
+            return (false, Some(format!("window refused: {window:?}")));
         }
         self.window.window = Some(window);
+        if let Some(s) = scale {
+            self.window.pending_scale = (s != self.brush.scale).then_some(s);
+        }
         // A window that lays nothing out still changes what each owner reads of it, its keyboard first (D7)
         let synced = self.window.owner_syncs;
-        let error = self.fit_window();
-        self.sync_owners_after(synced, error)
+        let (committed, error) = self.fit_window_at(at_ms);
+        let error = self.sync_owners_after(synced, error);
+        if error.is_none() {
+            return (committed, self.retry_pending_device());
+        }
+        (committed, error)
     }
 
     /// The window the shell last told, if it has told one.
@@ -271,7 +383,14 @@ impl<D: DataSource> Presenter<D> {
     /// either; nothing happens when the page already fits, or on a host
     /// whose shell told no window.
     pub fn fit_window(&mut self) -> Option<String> {
-        let window = self.window.window?;
+        let at_ms = self.live_time();
+        self.fit_window_at(at_ms).1
+    }
+
+    pub(crate) fn fit_window_at(&mut self, at_ms: Option<f64>) -> (bool, Option<String>) {
+        let Some(window) = self.window.window else {
+            return (false, None);
+        };
         let (cover, policy) = self.window_policy();
         let overscan = self.tv_margin(window.size);
         let safe: [f32; 4] =
@@ -342,9 +461,7 @@ impl<D: DataSource> Presenter<D> {
         let moved = self.window.keyboard != keyboard;
         let bands_moved = self.brush.bands != bands;
         let synced = self.window.owner_syncs;
-        self.dirty |= self.window.frame != Some(frame) || moved || bands_moved;
-        self.brush.bands = bands;
-        self.window.frame = Some(frame);
+        let scale = self.window.pending_scale.filter(|&s| s != self.brush.scale);
         // The size, the insets and the keyboard's overlap in one commit (LLP
         // 1039 D9): a reader of `height` and `keyboardHeight` never sees the
         // keys without the viewport they shrank, nor a rotation's insets
@@ -363,53 +480,65 @@ impl<D: DataSource> Presenter<D> {
                 })
                 .unwrap_or_default()
         });
-        let mut error = self.fit_view(
+        let (committed, mut error) = self.fit_view_at(
             size,
+            scale,
             env,
             session_band,
             (window_safe, whole_auto),
             moved.then_some(keyboard),
             segments,
+            at_ms,
+            frame,
+            bands,
         );
-        if error.is_none() {
+        if committed || error.is_none() {
+            self.dirty |= self.window.frame != Some(frame) || moved || bands_moved;
+            self.brush.bands = bands;
+            self.window.frame = Some(frame);
             self.window.keyboard = keyboard;
             self.did_accept_keyboard_overlap(keyboard);
             if bands_moved && self.window.owner_syncs == synced {
                 self.sync_owners();
             }
-        }
-        // The shell's bars take their room of the page as it is now placed.
-        error = error.or(self.fit_bars());
-        // The field being edited stays above the keyboard, or the frame
-        // whose page has the keyboard, as Apple's hosts reveal a frame whose
-        // field became first responder. Where a picture is shown, the boxes
-        // a reveal goes by are that picture's, painted before the keyboard
-        // rose: the field is kept in view once the page has been painted in
-        // its new viewport.
-        let guest = (self.window.guest)
-            .filter(|&(id, key, session)| self.live_frame(id, key, session))
-            .map(|(id, ..)| id);
-        if let Some(field) = guest.or(self.focus).filter(|_| rose) {
-            match self.display.attached() {
-                true => self.window.reveal = Some(field),
-                false => self.keep_in_view(field, reveal::Cause::InsetAdjustment),
+            // The shell's bars take their room of the page as it is now placed.
+            error = error.or(self.fit_bars());
+            // The field being edited stays above the keyboard, or the frame
+            // whose page has the keyboard, as Apple's hosts reveal a frame whose
+            // field became first responder. Where a picture is shown, the boxes
+            // a reveal goes by are that picture's, painted before the keyboard
+            // rose: the field is kept in view once the page has been painted in
+            // its new viewport.
+            let guest = (self.window.guest)
+                .filter(|&(id, key, session)| self.live_frame(id, key, session))
+                .map(|(id, ..)| id);
+            if let Some(field) = guest.or(self.focus).filter(|_| rose) {
+                match self.display.attached() {
+                    true => self.window.reveal = Some(field),
+                    false => self.keep_in_view(field, reveal::Cause::InsetAdjustment),
+                }
             }
         }
-        error
+        (committed, error)
     }
 
     /// The host told what changed of the view (`Host::set_view`), and the
     /// presenter follows a new size as [`Presenter::resize`] does; nothing
     /// when nothing changed.
-    fn fit_view(
+    #[allow(clippy::too_many_arguments)]
+    fn fit_view_at(
         &mut self,
         size: Option<(f32, f32)>,
+        scale: Option<f32>,
         insets: [f32; 4],
         session_band: [f32; 4],
         bar_safe: ([f32; 4], bool),
         keyboard: Option<f32>,
         segments: Option<folding::Segments>,
-    ) -> Option<String> {
+        at_ms: Option<f64>,
+        frame: [f32; 4],
+        bands: [f32; 4],
+    ) -> (bool, Option<String>) {
         let env = self.host.kernel().env();
         let bars = self.host.bars();
         let insets_moved = [env.top, env.right, env.bottom, env.left] != insets
@@ -420,31 +549,70 @@ impl<D: DataSource> Presenter<D> {
             s.fold != self.host.runner().viewport().fold
                 || s.rects.as_ref().map_or(&[][..], |r| &r[..]) != env.segments
         });
-        if size.is_none() && keyboard.is_none() && !insets_moved && segments.is_none() {
-            return None;
+        if size.is_none()
+            && scale.is_none()
+            && keyboard.is_none()
+            && !insets_moved
+            && segments.is_none()
+        {
+            self.window.pending_scale = None;
+            return (false, None);
         }
+        let at_ms = self.geometry_clock(at_ms);
+        #[cfg(target_os = "android")]
+        let prev_scale = self.brush.scale;
+        #[cfg(target_os = "android")]
+        let density_changed = scale.is_some_and(|s| {
+            let changed = self.text.borrow_mut().set_advance_density(s);
+            if changed {
+                self.host.runner_mut().kernel_mut().remeasure_text();
+            }
+            changed
+        });
         let segments = segments.map(|s| (s.fold, s.rects.map(Vec::from).unwrap_or_default()));
-        match self.host.set_window_view(
+        let layout_err = match self.host.set_window_view_at(
             size,
+            scale,
             Some(insets),
             Some(session_band),
             Some(bar_safe),
             keyboard,
             segments,
+            at_ms,
         ) {
-            Ok(false) => return None,
-            Ok(true) => {}
-            Err(e) => return Some(e),
-        }
+            crate::host::ViewOutcome::Unchanged => {
+                self.window.pending_scale = None;
+                return (false, None);
+            }
+            crate::host::ViewOutcome::Committed(err) => err,
+            crate::host::ViewOutcome::Refused(e) => {
+                #[cfg(target_os = "android")]
+                if density_changed {
+                    self.text.borrow_mut().set_advance_density(prev_scale);
+                    self.host.runner_mut().kernel_mut().remeasure_text();
+                }
+                return (false, Some(e));
+            }
+        };
         // A cover can move content without changing the kernel's commit epoch.
         self.dirty = true;
+        self.window.pending_scale = None;
+        self.brush.bands = bands;
+        self.window.frame = Some(frame);
+        if let Some(s) = scale {
+            self.brush.scale = s;
+        }
         if let Some(size) = size {
             self.field_reveal = true;
             self.viewport = size;
-            self.images.fit(self.viewport, self.brush.scale);
             self.collection.advance_all();
         }
-        self.after_commit()
+        if size.is_some() || scale.is_some() {
+            crate::desktop::surface(self.viewport, self.brush.scale, self.pointer);
+            self.images.fit(self.viewport, self.brush.scale);
+        }
+        let after = self.after_commit();
+        (true, layout_err.or(after))
     }
 
     /// After a picture is shown: the field a keyboard rose under is kept in
@@ -461,10 +629,10 @@ impl<D: DataSource> Presenter<D> {
         }
     }
 
-    /// A keyboard inset will move the field only after its new port is shown.
+    /// A keyboard inset or deferred `scrollIntoView` waits for its target's picture.
     #[cfg(target_os = "linux")]
     pub(super) fn reveal_waits_for_picture(&self) -> bool {
-        self.window.reveal.is_some()
+        self.window.reveal.is_some() || !self.pending_scroll_reveals.is_empty()
     }
 
     /// The reader's or the host's web view for iframe `id` took the
@@ -478,6 +646,10 @@ impl<D: DataSource> Presenter<D> {
         focused: bool,
     ) {
         if focused && self.live_frame(id, key, session) {
+            if !self.top_inert(id) {
+                let now = self.host.now();
+                self.dismiss_popovers_for(Some(id), now);
+            }
             self.window.guest = Some((id, key, session));
             // Focused while the keyboard is already up (moving from a field to the frame's).
             if self.window.keyboard > 0.0 {
@@ -553,6 +725,17 @@ impl<D: DataSource> Presenter<D> {
         self.window
             .frame
             .map_or((0.0, 0.0), |frame| (frame[0], frame[1]))
+    }
+
+    /// The software keyboard's top edge in page coordinates when open, or `None` when closed.
+    pub(super) fn keyboard_top_in_page(&self) -> Option<f32> {
+        if self.window.keyboard <= 0.0 {
+            return None;
+        }
+        Some(match self.window_policy().1 {
+            Keyboard::Overlays => (self.viewport.1 - self.window.keyboard).max(0.0),
+            Keyboard::ResizesContent | Keyboard::ResizesVisual => self.viewport.1,
+        })
     }
 
     /// `layout.env`'s insets (LLP 1012 §1): the four safe-area insets the

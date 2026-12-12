@@ -213,7 +213,7 @@ fn report<D: DataSource>(p: &mut Presenter<D>, carried: Carried, at_ms: f64) {
 /// grid, in ms on the host's clock (`Instant` reads `QueryPerformanceCounter`,
 /// as DWM's times are); `(now_ms, 1000 / 60)` where DWM gives no timing.
 #[allow(unsafe_code)]
-fn vblank_grid(now_ms: f64) -> (f64, f64) {
+pub(super) fn vblank_grid(now_ms: f64) -> (f64, f64) {
     use windows_sys::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
     use windows_sys::Win32::System::Performance::{
         QueryPerformanceCounter, QueryPerformanceFrequency,

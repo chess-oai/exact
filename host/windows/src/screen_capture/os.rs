@@ -99,14 +99,16 @@ pub(super) fn capture_gdi(r: [i32; 4], (w, h): (u32, u32)) -> Result<Vec<u8>, Fa
         if image.memory.is_null() {
             return Err(failure("CreateCompatibleDC"));
         }
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let mut bits = null_mut();

@@ -20,7 +20,8 @@ mod now_tests;
 /// as a string, or as an option (`NONE`, `SOME:<s>`), `BAD_SHAPE` as a number,
 /// or `OVERRUN` as a turn over its budget; `feed` answers at once while `now` or
 /// `fail_now` is set and watches `watch_topic` when set. `post_get` POSTs then
-/// GETs on `NEXT:<id>`; `stream` and `upload` stream. `observe` answers at once
+/// GETs on `NEXT:<id>`, and takes its first failed turn while `recover` is set
+/// as `NEXT:retry`; `stream` and `upload` stream. `observe` answers at once
 /// and records its joined arguments in `observed`. `cache` and `peek` read
 /// `token` when asked, and `cache` writes it when answered, as does a body
 /// ending in `!`. `open` answers at once whether `token` is unwritten; once it
@@ -35,6 +36,7 @@ struct Fixture {
     in_flight: Option<usize>,
     watch_topic: Option<&'static str>,
     catch_timeout: bool,
+    recover: bool,
     held_source: Option<&'static str>,
     overlay_writes: bool,
     timer_fired: usize,
@@ -129,6 +131,9 @@ impl DataSource for Fixture {
                 kind: FailureKind::Timeout,
                 ..
             } if self.catch_timeout => return Ok(Answer::Now(Value::str("caught-timeout"))),
+            Outcome::Failed { .. } if source == "post_get" && std::mem::take(&mut self.recover) => {
+                "NEXT:retry".to_owned()
+            }
             Outcome::Response(r) if r.body == b"OVERRUN" => {
                 return Err(DataError::Overrun("over its budget".into()))
             }
@@ -1259,6 +1264,183 @@ fn clocks_race_timers_baked_standins_and_reload_without_the_source() {
         Err(other) => panic!("expected Data::Unavailable naming `s`, got {other:?}"),
         Ok(_) => panic!("expected boot refusal for later-answering placeholder"),
     }
+}
+
+/// A refused second step must never erase an earlier
+/// committed POST's `replay_unsafe` flag across subsequent overrun checks,
+/// checkpoint emission, or `hold source` / `release source` publication.
+#[test]
+fn refused_second_step_preserves_prior_committed_post_replay_unsafe() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        OverrunStep3,
+        LandWithFact,
+        KeptWithFact,
+    }
+    struct MultiStep {
+        mode: Mode,
+        step: u8,
+        creates: usize,
+    }
+    impl DataSource for MultiStep {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            self.step = 1;
+            self.creates += 1;
+            Ok(Answer::Later(Request::post_json(
+                "https://example.test/create",
+                "{}",
+            )))
+        }
+        fn parse(
+            &mut self,
+            store: &mut Store,
+            _: &str,
+            _: &[Value],
+            outcome: Outcome,
+        ) -> Result<Answer, DataError> {
+            match (self.step, self.mode) {
+                (1, _) => {
+                    self.step = 2;
+                    Ok(Answer::Later(Request::post_json(
+                        "https://example.test/notify",
+                        "{}",
+                    )))
+                }
+                (2, Mode::OverrunStep3) => {
+                    assert!(matches!(
+                        outcome,
+                        Outcome::Failed {
+                            kind: FailureKind::Refused,
+                            ..
+                        }
+                    ));
+                    self.step = 3;
+                    Ok(Answer::Later(Request::get("https://example.test/status")))
+                }
+                (2, Mode::LandWithFact | Mode::KeptWithFact) => {
+                    assert!(matches!(
+                        outcome,
+                        Outcome::Failed {
+                            kind: FailureKind::Refused,
+                            ..
+                        }
+                    ));
+                    store.observe_fact();
+                    Ok(Answer::Now(Value::str("created-without-notify")))
+                }
+                (3, Mode::OverrunStep3) => Err(DataError::Overrun("budget exceeded".into())),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    let plan = || {
+        contract::compile(
+            "component App\n  resource order = order() as shape string\n  view\n    text order\n",
+        )
+        .unwrap()
+    };
+
+    // Case 1: step 1 POST commits, step 2 POST is refused at admission, step 3 GET overruns.
+    // Must NOT schedule an overrun re-ask that replays step 1's POST.
+    let mut r = Runner::boot(
+        plan(),
+        MultiStep {
+            mode: Mode::OverrunStep3,
+            step: 0,
+            creates: 0,
+        },
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let step1 = r.take_requests();
+    assert_eq!(step1.len(), 1);
+    r.fulfill(step1[0].ticket, reply("created")).unwrap();
+    let step2 = r.take_requests();
+    assert_eq!(step2.len(), 1);
+    r.refuse_request(step2[0].ticket, "busy", true);
+    let (t2, o2) = r.take_request_refusal(true).expect("ordered refusal");
+    assert_eq!(t2, step2[0].ticket);
+    r.fulfill(t2, o2).unwrap();
+    let step3 = r.take_requests();
+    assert_eq!(step3.len(), 1);
+    assert_eq!(step3[0].request.method, "GET");
+    let _ = r.fulfill(step3[0].ticket, reply("status"));
+    assert!(
+        r.pending().is_empty(),
+        "step 3 overrun after step 1 POST must fail without scheduling a re-ask wait: {:?}",
+        r.pending()
+    );
+    assert_eq!(r.data_ref().creates, 1);
+
+    // Case 2: step 1 POST commits, step 2 POST is refused at admission, catch reads a device fact
+    // and answers Now. Checkpoint must NOT put it in `open` (would replay step 1's POST).
+    let mut r = Runner::boot(
+        plan(),
+        MultiStep {
+            mode: Mode::LandWithFact,
+            step: 0,
+            creates: 0,
+        },
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let step1 = r.take_requests();
+    r.fulfill(step1[0].ticket, reply("created")).unwrap();
+    let step2 = r.take_requests();
+    r.refuse_request(step2[0].ticket, "busy", true);
+    let (t2, o2) = r.take_request_refusal(true).expect("ordered refusal");
+    r.fulfill(t2, o2).unwrap();
+    let cp = r.document_checkpoint("/");
+    assert!(
+        cp.open.is_empty(),
+        "landed answer after step 1 POST + refused step 2 + fact read must not enter checkpoint.open: {:?}",
+        cp
+    );
+
+    // Case 3: same as Case 2, but held under `hold source` and published by `release_source`.
+    let faults = Faults::default();
+    faults.hold_source("order").unwrap();
+    let mut r = crate::time::launching_with(
+        crate::time::Launch {
+            faults: Some(faults.spec()),
+            ..crate::time::Launch::NONE
+        },
+        || {
+            Runner::boot(
+                plan(),
+                MultiStep {
+                    mode: Mode::KeptWithFact,
+                    step: 0,
+                    creates: 0,
+                },
+                Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+        },
+    )
+    .unwrap();
+    let step1 = r.take_requests();
+    r.fulfill(step1[0].ticket, reply("created")).unwrap();
+    let step2 = r.take_requests();
+    r.refuse_request(step2[0].ticket, "busy", true);
+    let (t2, o2) = r.take_request_refusal(true).expect("ordered refusal");
+    r.fulfill(t2, o2).unwrap();
+    assert_eq!(r.release_source("order").unwrap().receipts.len(), 1);
+    let cp = r.document_checkpoint("/");
+    assert!(
+        cp.open.is_empty(),
+        "released kept answer after step 1 POST must keep replay_unsafe and stay out of checkpoint.open: {:?}",
+        cp
+    );
 }
 
 #[test]

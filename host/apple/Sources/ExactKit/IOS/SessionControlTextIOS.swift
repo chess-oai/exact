@@ -31,6 +31,18 @@ extension ExactSession {
     }
     func controlTextChanged() {
         guard state != .destroyed else { return }
+        // A callback main serves for the owner can tell the owner nothing (LLP 1072 T5): defer so the caches stay
+        // unupdated until the main queue's next turn, when the runtime can hear the changed traits.
+        if Owner.shared.isServingMain {
+            guard !controlTextOwed else { return }
+            controlTextOwed = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                controlTextOwed = false
+                controlTextChanged()
+            }
+            return
+        }
         let traits = view?.traitCollection ?? presenter.viewport.traitCollection
         let fields = fieldChrome.configure(traits), buttons = buttonMeasurements.configure(traits, in: view ?? presenter.viewport)
         let segments = segmentedMeasurements.configure(traits, in: view ?? presenter.viewport)

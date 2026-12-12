@@ -6,7 +6,8 @@ import { buildingServer } from '../../game/dev.mjs';
 import { bundleHostModule } from '../web-js/glue.mjs';
 import { checkWebPlanBuffers } from '../web-js/module.mjs';
 import { acceptModuleReply, designBatch, failedPhase, phased, phasedAsync, scrubBatch } from './dev-phase.mjs';
-import { cacheBuildInputs, readDevBuilds as readBuilds, nativeWatchPaths, watchDirectoryInputs, watchModuleSources } from './dev-watch.mjs';
+import { classifyDevGeneration, createBakeGraphReader } from './dev-advisory.mjs';
+import { cacheBuildInputs, createContractGraphReader, createDevBuildsReader, nativeWatchPaths, watchDirectoryInputs, watchModuleSources } from './dev-watch.mjs';
 import { directoryInputNames } from '../../scripts/cargo-dep-info.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 let tuning = null;
@@ -16,7 +17,7 @@ import { canonicalBytes, classifyArtifacts, cohortReceipt, sealEnvelope } from '
 import { filesystem } from '../../scripts/filesystem.mjs';
 import { allowHostArgs, developmentGate, installBrowserOrigins, LOCAL_IOS_INSTALL_ENDPOINT } from '../../scripts/install-page.mjs';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, unwatchFile, watchFile, writeSync } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { basename, dirname, relative, resolve } from 'node:path';
 import { slashRelative, within } from '../../scripts/paths.mjs';
 import { rustPackage, rustOutput, rustInputs, rustCards } from '../../scripts/rust.mjs';
 import { currentGpuModules, gpuView } from '../../scripts/app-shells.mjs';
@@ -28,8 +29,9 @@ import { guardFlags } from '../../scripts/help.mjs';
 import { webPortRange } from '../../scripts/agent-launch.mjs';
 import { developmentOpenPage, localInstaller } from './local-install.mjs';
 import { attachDevControls, createLaunchGate, parseDevLaunchFlags } from './dev-keys.mjs';
-import { childTreeOptions, claimDevLoop, runBuildTree, startupBuilds, stopBuildTree } from './dev-startup.mjs';
-import { loopWebDist } from '../../scripts/web-build.mjs';
+import { childTreeOptions, claimDevLoop, injectWasmDevScripts, runBuildTree, startupBuilds, stopBuildTree } from './dev-startup.mjs';
+import { loopWebDist, requireWebOutput, resolveOutputParent, webBuildPath } from '../../scripts/web-build.mjs';
+import { foreignBeside } from './generations.mjs';
 import { designPath, frameOnlyByTool, formaServer } from '../../scripts/forma-server.mjs';
 import { pluginOnLoopback, remoteArgs } from '../../scripts/forma-remote.mjs'; import { openRemoteCanvas } from '../../scripts/forma-canvas.mjs';
 import { designDigest, patchDesign } from '../../scripts/forma-patch.mjs';
@@ -44,6 +46,7 @@ const arg = (name, fallback) => { const i = argv.indexOf(name); return i >= 0 ? 
 // The dev wasm links every capability (LLP 1047 D7): a new plan that adds
 // one restarts in place, never waiting on a wasm rebuild.
 const buildEnv = {...developmentBuildEnv(),EXACT_UPDATE_TRUST:'development',EXACT_WEB_LINK:'all'};
+if (process.env.EXACT_WEB_DIST) { const out = webBuildPath(process.cwd(), process.env.EXACT_WEB_DIST), path = resolveOutputParent(out.path), foreign = foreignBeside(path); requireWebOutput({ arg: out.arg, path }); if (foreign) { console.error(foreign); process.exit(2); } }
 let app, appDesign;
 try { app = resolveApp(arg('--app', undefined)); appDesign = designPath(app.dir); } catch (e) { console.error(e.message); process.exit(2); }
 if ((app.manifest.host?.web?.base ?? '/') !== '/') { console.error('host.web.base: the web/native development loop requires /; use web-build --out dist and serve dist, which rebuilds on edits'); process.exit(2); }
@@ -244,7 +247,7 @@ applyShaderTreeChange(app, resolve(dist,'shaders'), candidate => { for (const [n
 const clients = new Set();
 let seq = 0;
 const pending = new Map(); // seq -> { saved, ready }
-const push = (data) => { if (data.error) { failedPhase(data.error); push.refused = true; } else if (data.generation) push.refused = false; for (const res of clients) res.write(`data: ${JSON.stringify(data)}\n\n`); };
+const push = (data) => { if (data.error) { failedPhase(data.error); if (!data.source) push.refused = data.error; } else if (data.generation) push.refused = null; for (const res of clients) res.write(`data: ${JSON.stringify(data)}\n\n`); };
 // The live table (LLP 1121 stage 4): a value-only design edit publishes no
 // plan; its batch goes to every build, and its snapshot is kept for a build
 // that connects (or missed a batch) until the next plan.
@@ -524,7 +527,7 @@ function captureGeneration(reuseCurrentAssets = false, tableUpdate = null) {
 
 // A ready line waits for the server to listen ([::1] too) and its doors to open: a test or an agent connects on it.
 let dev = null; let announced = false, listening = false; const readyLines = [], sayReady = line => { if (listening) console.log(line); else readyLines.push(line); };
-let contractStamp, contractTreeStamp, compiledContract; const readinessContracts = new Set([source]);
+let contractStamp, contractTreeStamp, compiledContract, contractError = null; const readinessContracts = new Set([source]);
 const contractBytes = () => { try { return createHash('sha256').update(readFileSync(source)).digest('hex'); } catch { return null; } };
 const contractInputsStamp = () => createHash('sha256').update([...readinessContracts].sort().map(path => { try { return path + ':' + readFileSync(path); } catch { return path + ':missing'; } }).join('\0')).digest('hex');
 function contractReady(compiled = compiledContract) { contractStamp = compiled; contractTreeStamp = contractInputsStamp(); early?.phase('contract', compiled === contractBytes() ? 'ready' : 'build'); }
@@ -553,8 +556,16 @@ function startCompiler() {
     buffered = lines.pop();
     for (const line of lines) {
       const [kind, ...rest] = line.split(' ');
-      if (kind === 'source') { designSource = rest[0] === '-' ? null : rest[0]; compiledContract = rest[1]; } // the design bytes the build compiled (LLP 1122 D5; the patch gate)
-      else if (kind === 'scrubbed') {
+      if (kind === 'source') {
+        designSource = rest[0] === '-' ? null : rest[0]; // LLP 1122 D5
+        compiledContract = rest[1];
+        // A successful build can restore the running plan or send no design batch.
+        if (contractError) {
+          contractError = null;
+          contractReady();
+          push({ error: null, source: 'contract' });
+        }
+      } else if (kind === 'scrubbed') {
         let reply;
         try { reply = JSON.parse(rest.slice(1).join(' ')); } catch { reply = { error: 'an unreadable scrub reply' }; }
         scrubAsks.get(rest[0])?.(reply);
@@ -582,7 +593,8 @@ function startCompiler() {
         let error = rest.join(' ');
         try { error = JSON.parse(error); } catch { /* a plain message */ }
         console.log(`error: ${error}`);
-        push({ error });
+        contractError = error;
+        push({ error, source: 'contract' });
       }
     }
   });
@@ -605,48 +617,13 @@ function compilerExited(code) {
   });
 }
 let moduleWatch = null, moduleTimer = null, moduleRun = 0, moduleStage = null, moduleSaved = 0;
-/** The Contract sources the app reads from packages (LLP 1091 D10), and
- * the directories to watch for them: each package's root, and the nearest
- * existing directory of a file resolution looked for and did not find. */
-function contractGraph() {
-  const r = spawnSync('cargo', ['run', '-q', '-p', 'contract', '--', 'sources', resolve(app.dir, 'app.contract')], { cwd: root, env: toolingEnv, encoding: 'utf8' });
-  const nearest = (path) => { while (!existsSync(path) && dirname(path) !== path) path = dirname(path); return path; };
-  try {
-    const graph = JSON.parse(r.stdout);
-    const files = new Set([...graph.sources.filter(s => s.origin === 'package').map(s => s.path), ...graph.consulted]);
-    // A file looked for and not found: its nearest existing directory, but
-    // only inside a package or a node_modules — never the app or above it.
-    // A consulted manifest's directory is a package even when resolution
-    // then refused it.
-    // Either separator: `contract sources` prints the platform's paths.
-    const under = (d, root) => { const r = relative(root, d); return r === '' || (!r.startsWith('..') && !isAbsolute(r)); };
-    const inside = d => graph.packages.some(p => under(d, p.root)) || /(^|[\\/])node_modules([\\/]|$)/.test(d)
-      || graph.consulted.some(c => basename(c) === 'package.json' && dirname(c) === d);
-    // Watched where they really are: a watch root that is a link is refused.
-    const real = d => { try { return realpathSync(d); } catch { return d; } };
-    const dirs = new Set([...graph.packages.map(p => p.root), ...graph.consulted.map(c => nearest(dirname(c))).filter(inside)].map(real));
-    // One entry of a directory: where a node_modules not made yet would be
-    // (its making is an install), and an install that is a link (its
-    // retargeting is an edit no file inside sees).
-    const shallow = new Map();
-    for (const c of graph.consulted) {
-      const match = [...c.matchAll(/[\\/]node_modules[\\/]/g)].pop();
-      if (match) {
-        const parent = c.slice(0, match.index);
-        if (!existsSync(resolve(parent, 'node_modules')) && existsSync(parent)) shallow.set(`${parent}\0node_modules`, [parent, 'node_modules']);
-      }
-      // Every link on the way to it — the install, a linked node_modules,
-      // a linked scope — is one entry of its directory.
-      for (let dir = dirname(c); dirname(dir) !== dir; dir = dirname(dir)) {
-        try { if (lstatSync(dir).isSymbolicLink()) shallow.set(`${dirname(dir)}\0${basename(dir)}`, [dirname(dir), basename(dir)]); } catch {}
-      }
-    }
-    // Every source and every path resolution looked at: a hidden import not
-    // made yet, or a link whose target is elsewhere, is scanned by its path.
-    const sources = new Set([...graph.sources.filter(s => isAbsolute(s.path)).map(s => s.path), ...graph.consulted]);
-    return { files, dirs, shallow: [...shallow.values()], sources };
-  } catch { return { files: new Set(), dirs: new Set(), shallow: [], sources: new Set() }; }
-}
+const contractGraphReader = createContractGraphReader({
+  contractPath: () => resolve(app.dir, 'app.contract'),
+  root,
+  env: toolingEnv,
+  spawnOptions: childTreeOptions({}),
+  stopChild: stopBuildTree,
+});
 async function startModuleCompiler() {
   const built = await phasedAsync(`the module producer (exact-js-bake --profile ${HOST_DEV}; the first run takes a few minutes)`, 'cargo', ['build', '-q', '--profile', HOST_DEV, '-p', 'exact-js-bake'], { cwd: root, env: toolingEnv }, child => { dev = child; });
   if (stopping || dev !== built.child) return;
@@ -743,7 +720,7 @@ async function startModuleCompiler() {
         push(announcement());
       } catch (error) { early?.phase('typescript','failed'); console.error(error.message); push({ error: error.message }); }
       finally {
-        // A failed generation still names the packages to watch for its fix.
+        // Refresh package watches off the turn so `push(announcement())` flushes immediately.
         watchPackages();
         if (request) rmSync(request.stage, { recursive: true, force: true });
         active = null; moduleStage = null;
@@ -765,7 +742,7 @@ async function startModuleCompiler() {
   };
   // The declarations the producer writes beside app.ts are its output, not a source.
   // A Contract source the compile read is an input even in a dot directory.
-  const contractSources = new Set(contractGraph().sources);
+  const contractSources = new Set(contractGraphReader.current().sources);
   // A source, or a directory on the way to one: the scan descends into it.
   const contractInput = path => contractSources.has(path) || [...contractSources].some(s => s.startsWith(path + '/') || s.startsWith(path + '\\'));
   const dotInput = name => /^\.exact(?:[\\/]backend-origin)?$|^\.env(?:\.local)?$/.test(name); // the backend selection, and the settings' files (LLP 1153 D4)
@@ -779,8 +756,8 @@ async function startModuleCompiler() {
   // And the Contract packages it uses, wherever installed (a package's own
   // dot directories are its sources too; only its node_modules is not).
   const packageDirs = new Set();
-  const watchPackages = () => {
-    const graph = contractGraph();
+  const applyPackageWatches = (graph) => {
+    if (dev !== child || stopping) return;
     for (const source of graph.sources) contractSources.add(source);
     for (const dir of graph.dirs) {
       if (packageDirs.has(dir) || !existsSync(dir)) continue;
@@ -801,6 +778,8 @@ async function startModuleCompiler() {
       } catch (error) { console.error(`cannot watch ${dir}: ${error.message}`); }
     }
   };
+  const watchPackages = () => contractGraphReader.refresh(applyPackageWatches);
+  applyPackageWatches(contractGraphReader.current());
   watchPackages();
   moduleWatch = { get error() { return watches.find(w => w.error)?.error ?? null; }, close() { for (const w of watches) w.close(); } };
   if (moduleWatch.error) { console.error(moduleWatch.error.message); push({error:moduleWatch.error.message}); }
@@ -827,7 +806,7 @@ function readRustGeneration() {
   try { captureGeneration(true); } catch (error) { currentRust = previous; throw error; }
   currentRustId = id;
   rustInputFiles = new Set(rustInputs(app, buildEnv, {reloadOnly:true}));
-  watchCompilerInputs();
+  refreshCompilerInputs();
   pending.set(seq, {saved:rustSaved || Date.now(),ready:Date.now()});
   push(announcement());
   sayReady(`Rust generation ${id.slice(0,12)} ready; restart with carry`);
@@ -851,7 +830,7 @@ function drainBuilds() {
         else {
           lastFailed = new Set(files); push({error:output});
           for (const [, name] of output.matchAll(/^\s*--> (.+?):\d+:\d+\s*$/gm)) { const path = [root, app.workspace].map(base => resolve(base,name)).find(existsSync); if (path) failedInputs.add(path); }
-          watchCompilerInputs(); if (changed.size) drainBuilds();
+          refreshCompilerInputs(); if (changed.size) drainBuilds();
         }
       });
     } else if (gpuOnly(files)) void produceGpu(files); else rebuildNow(files);
@@ -941,6 +920,7 @@ const stop = () => shutdown ??= (async () => {
   stopping = true; clearTimeout(timer);
   const owned = [dev, rustChild, gpuBuildChild, hostBuildChild]; dev = rustChild = gpuBuildChild = hostBuildChild = null;
   const exits = owned.map(stopBuildTree);
+  contractGraphReader.close();
   tuning?.close(); killCompiler();
   // The design server lets go of its lock before this exits.
   exits.push(forma?.close(), doors?.close(), controls?.stop());
@@ -1075,6 +1055,7 @@ function pushAssets() {
 // Classification follows the actual producers. Native builds remain frozen
 // until rebuilt; changed compiler inputs are reported as pending, never as
 // a guessed target or compatibility id. @ref LLP 1030 D3; 1030.000 D5.
+const readBuilds = createDevBuildsReader();
 let builtReceipts=readBuilds(app,buildEnv);
 const nativeValidation = cacheBuildInputs(pendingBuildInputs);
 let nativeWatchSignature = null, compilerWatchesReady = false;
@@ -1103,31 +1084,27 @@ const nativeRefusals = () => builtReceipts.filter(r => r.compat.inputs.platform 
   const changes = nativePending.get(r.compat.target + '/' + r.compat.inputs.platform) ?? [];
   return changes.length ? [`${r.compat.inputs.platform} ${r.compat.target}: the installed build will not take this generation until it is rebuilt and relaunched (${changes.slice(0, 3).join(', ')} changed since it was built)`] : [];
 });
+const nativeGraphFor = createBakeGraphReader({ root, app, env: toolingEnv, profile: HOST_DEV });
 function classifyGeneration(planBytes, assets) {
   if (currentModule || currentRust) return ['plan/module/assets: development candidate; each client verifies its admitted module identity and grants (not signed deployment classification)', ...nativeRefusals()];
-  const web=JSON.parse(readFileSync(graphPath,'utf8'));
-  const candidate=developmentCandidate(web,{sha256:createHash('sha256').update(planBytes).digest('hex'),bytes:planBytes.length},assets,shaderDigests);
-  const lines=[];
-  for(const platform of ['web','macos','ios','linux']) {
-    const receipts=platform==='web'?[web]:builtReceipts.filter(r=>r.compat.inputs.platform===platform);
-    if(!receipts.length){lines.push(`${platform}: unbuilt; no actual target/grants receipt`);continue;}
-    for(const build of receipts) {
-      const cohort=platform==='web'?previousWeb:cohortReceipt(build);
-      const changes=platform==='web'?[]:nativePending.get(build.compat.target+'/'+platform)??[];
-      const checked=classifyArtifacts({...candidate,binary:build.binary,pendingInputs:changes},cohort);
-      if(platform==='web')lines.push(`web: origin; ${checked.binary?'new program, reload':'plan/assets, restart with carry'}`);
-      else lines.push(`${platform} ${build.compat.target} ${build.compat.id.slice(0,8)}: ${checked.bundle?'bundle candidate':checked.missing.join('; ')}${changes.length?`; binary inputs changed (${changes.slice(0,3).join(', ')}); rebuild to complete classification`:''}`);
-      lines.push(...checked.warnings);
-    }
-  }
-  return lines;
+  const web = JSON.parse(readFileSync(graphPath, 'utf8'));
+  return classifyDevGeneration({
+    web,
+    previousWeb,
+    planBytes,
+    assets,
+    shaderDigests,
+    builtReceipts,
+    nativePending,
+    graphFor: nativeGraphFor,
+  });
 }
 function classifyRebuild() {
   refreshNativePending();
   const web=JSON.parse(readFileSync(graphPath,'utf8'));
   const check=classifyArtifacts(web,previousWeb);
   previousWeb=cohortReceipt(web);
-  watchCompilerInputs();
+  refreshCompilerInputs();
   return [`web: actual binary inputs ${check.binary?'changed':'unchanged'}; cohort ${web.compat.id}`, ...builtReceipts.filter(r=>r.compat.inputs.platform!=='web').map(r=>`${r.compat.inputs.platform}: ${nativePending.get(r.compat.target+'/'+r.compat.inputs.platform)?.length?'binary inputs changed; rebuild the actual target':'loaded inputs unchanged'} (${r.compat.target})`)];
 }
 const watched=new Map();
@@ -1135,7 +1112,7 @@ let compilerInputChanged = () => {}, compilerContracts;
 let compilerInputFiles = new Set(), compilerInputTrees = [], compilerMissingInputs = [], swiftSourceDirectories = new Set(), resourceDirectories = new Set();
 const optionalRoots = () => ['assets', 'deck', 'gpu', 'gpu/shaders'].map(root => existsSync(resolve(app.dir, root)) ? 1 : 0).join('');
 let optionalRootsSeen = optionalRoots();
-function watchCompilerInputs(contract = contractGraph()) {
+function watchCompilerInputs(contract = contractGraphReader.current()) {
   // Poll file and directory-entry metadata: saves, replacements and new paths
   // remain visible when filesystem notifications are lost or coalesced.
   // Package Contract and GPU files are inputs wherever they are installed,
@@ -1208,7 +1185,11 @@ function watchCompilerInputs(contract = contractGraph()) {
     }catch(error){console.error(`cannot watch ${target}: ${error.message}`);}
   }
 }
-watchCompilerInputs();
+function refreshCompilerInputs() {
+  watchCompilerInputs(contractGraphReader.current());
+  contractGraphReader.refresh(graph => watchCompilerInputs(graph));
+}
+watchCompilerInputs(contractGraphReader.readSync());
 compilerInputChanged = path => nativeValidation.invalidate(path);
 compilerWatchesReady = true;
 if (app.manifest.game) {
@@ -1242,7 +1223,7 @@ function rebuildNow(files) {
       for (const {directory} of gpuVersions.values()) rmSync(directory, {recursive:true,force:true});
       gpuVersions.clear(); gpuSides.clear(); failedInputs.clear(); readGpuInputs();
       if (tuning) await tuning.reload();
-      watchCompilerInputs();
+      refreshCompilerInputs();
       program = programIdentity();
       rustPending = false;
       startCompiler();
@@ -1259,7 +1240,7 @@ function rebuildNow(files) {
         const path = [root, app.workspace].map(base => resolve(base, named)).find(existsSync);
         if (path) failedInputs.add(path);
       }
-      watchCompilerInputs();
+      refreshCompilerInputs();
       // A Rust generation the producer replied with while this build was
       // pending was skipped; the old wasm stays, so it is admitted now.
       if (portableRust && existsSync(resolve(rustOutput(app), 'current'))) try { readRustGeneration(); } catch (error) { console.error(error.message); push({ error: error.message }); }
@@ -1306,7 +1287,7 @@ async function produceGpuArtifact(files, { stem, kind, module }) {
     // than silently pairing exports from one build with another build's wasm.
     const own = [...gpuVersions].filter(([, side]) => side.stem === stem);
     for (const [version, side] of own.slice(0, Math.max(0, own.length - 3))) { rmSync(side.directory, {recursive:true,force:true}); gpuVersions.delete(version); }
-    readGpuInputs(profile, [stem]); watchCompilerInputs();
+    readGpuInputs(profile, [stem]); refreshCompilerInputs();
     const ms = Date.now() - start;
     gpuTimings.set(gpuVersion, { ms, start });
     console.log(`gpu: rebuilt in ${ms} ms (cargo ${compiled-start} ms, bindgen ${Date.now()-compiled} ms); swap pushed`);
@@ -1413,6 +1394,9 @@ const serve = async (req, res) => {
     opened = forma?.channel.open(write, { sequence: () => current?.seq }) ?? (servedAs != null ? await relayChannel(`http://127.0.0.1:${servedAs}`, write, 250, () => res.end()) : null);
     if (gone) { opened?.close(); return; }
     res.write(`data: ${hello(opened?.nonce)}\n\n`);
+    // A reconnect may have missed a repair and another failure.
+    if (compiledContract || contractError) write({ error: contractError, source: 'contract' });
+    if (push.refused !== undefined) write({ error: push.refused, source: 'build' });
     for (const [stem, version] of gpuSides) res.write(`data: ${JSON.stringify({gpu:version, ...(stem === 'gpu' ? {} : {module:stem.slice(4)})})}\n\n`);
     // A build that connects learns the design to run; one that runs another
     // fetches the snapshot (/__dev/design).
@@ -1465,7 +1449,7 @@ const serve = async (req, res) => {
     // The page's first boot is the current generation, named here for
     // dev.js to fetch (LLP 1007 §6), never app.wasm's older baked plan.
     const first = current ? `<meta name="exact-dev-generation" content="${JSON.stringify(announcement()).replace(/[&"<>]/g, c => `&#${c.charCodeAt(0)};`)}">\n` : '';
-    if (index) body = body.toString().replace('<script type="module" src="./glue.js"></script>', `${first}<script type="module" src="./glue.js"></script>\n<script type="module" src="./dev.js"></script>`);
+    if (index) body = injectWasmDevScripts(body.toString(), first);
     body = installer.page(found.route, body, access);
     sendDevBody(req, res, found.route, body, { 'content-type': webContentType(found.route), ...(index ? { vary: 'Accept' } : {}) }, sendStaticBody, status);
   } catch { try { res.writeHead(404); res.end(); } catch { /* mid-write */ } }

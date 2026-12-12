@@ -16,7 +16,8 @@
 //   `background-sync` reads so (Chromium; `registerSync` is then
 //   `NotAllowedError`), `granted` where it reads anything else, and `unknown`
 //   where the browser has no such permission. `periodic` is false, and
-//   `registerPeriodicSync` is `NotSupportedError`.
+//   `registerPeriodicSync` is `unsupported` on the web, so the page runtime
+//   does not call it here (LLP 1133.004 D5).
 
 const KEY = 'exact.background.sync';
 const BACKOFF = 5 * 60_000, LONGEST = 60 * 60_000, ATTEMPTS = 3;
@@ -100,7 +101,6 @@ export function implementation({ changed, wakes, log }) {
       if (!r?.firing) schedule();
       return null;
     },
-    async registerPeriodicSync() { return { error: 'NotSupportedError' }; },
     async unregisterPeriodicSync() { return null; },
     async syncTags() { return [...tags.keys()].map(tag => ({ tag, minInterval: null, lastRun: null })); },
     async periodicSyncTags() { return []; },

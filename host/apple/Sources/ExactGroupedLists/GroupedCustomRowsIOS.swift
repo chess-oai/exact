@@ -119,6 +119,10 @@ extension GroupedListView {
         look?.press?.listRow = false
     }
 
+    private static func isAccessory(_ node: NodeView) -> Bool {
+        node.kind == "image" && (node.props["rowDisclosure"] != nil || node.props["symbolName"] == "checkmark")
+    }
+
     /// The row's first shown child when it is the sheet's leading symbol: a
     /// `symbol:` image no accessory names, sized and fitted by the sheet,
     /// so an image whose size or fit its author wrote at all, or one a
@@ -127,7 +131,7 @@ extension GroupedListView {
     private func leadingSymbol(of row: NodeView) -> NodeView? {
         let first = row.container.subviews.lazy.compactMap { $0 as? NodeView }.first { $0.style["display"]?.string != "none" }
         guard let image = first, image.kind == "image", (image.props["imageSource"] ?? "").hasPrefix("symbol:"),
-              !["chevron.forward", "chevron.right", "checkmark"].contains(image.props["symbolName"] ?? ""),
+              !Self.isAccessory(image),
               image.style["object_fit"]?.string == "contain", !["object_fit", "width", "height"].contains(where: image.wrote) else { return nil }
         return image
     }
@@ -147,9 +151,8 @@ extension GroupedListView {
         let body = row.props["swipeContent"].flatMap { swipeBody(of: row, named: $0) } ?? row
         var content = body.contentBox()
         let shown = body.container.subviews.compactMap { $0 as? NodeView }.filter { $0.style["display"]?.string != "none" }
-        let accessories = ["chevron.forward", "chevron.right", "checkmark"]
         if leadingSymbol(of: body) === shown.first,
-           let after = shown.dropFirst().first(where: { !($0.kind == "image" && accessories.contains($0.props["symbolName"] ?? "")) }) {
+           let after = shown.dropFirst().first(where: { !Self.isAccessory($0) }) {
             let text = body.container.convert(after.frame, to: body)
             if collection.effectiveUserInterfaceLayoutDirection == .rightToLeft {
                 content.size.width = max(0, text.maxX - content.minX)

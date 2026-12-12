@@ -240,20 +240,36 @@ impl<D: DataSource> Runner<D> {
             let Some(node) = self.kernel.node(view) else {
                 continue;
             };
-            let mut cur = node.parent;
-            while let Some(at) = cur {
-                for row in ROWS {
-                    let inherits = !node.style.mask.has(row.id())
-                        || self
+            for row in ROWS {
+                let inherits = !node.style.mask.has(row.id())
+                    || self
+                        .text_axes
+                        .moving
+                        .get(&(view, row))
+                        .is_some_and(|m| m.inherited);
+                if !inherits || node.starts(row.id()) {
+                    continue;
+                }
+                let mut cur = node.parent;
+                while let Some(at) = cur {
+                    let Some(anc) = self.kernel.node(at) else {
+                        break;
+                    };
+                    if changed.contains(&(at, row)) {
+                        rows.insert((view, row));
+                        break;
+                    }
+                    let anc_owns = anc.style.mask.has(row.id())
+                        && !self
                             .text_axes
                             .moving
-                            .get(&(view, row))
+                            .get(&(at, row))
                             .is_some_and(|m| m.inherited);
-                    if inherits && changed.contains(&(at, row)) {
-                        rows.insert((view, row));
+                    if anc_owns || anc.starts(row.id()) {
+                        break;
                     }
+                    cur = anc.parent;
                 }
-                cur = self.kernel.node(at).and_then(|n| n.parent);
             }
         }
         let rows = rows
@@ -423,14 +439,131 @@ impl<D: DataSource> Runner<D> {
                     return read(node.style, row);
                 }
             }
-            // A platform control's start stops inheritance (LLP 1104 D4).
-            if node.starts(row.id()) {
-                break;
+            // A platform control's or bar item's start stops inheritance (LLP 1104 D4, LLP 1141.004 D3).
+            if let Some(started) = node.start_row(row.id(), |s| read(s, row)) {
+                return started;
             }
             own = true;
             cur = node.parent.and_then(|p| self.kernel.node(p));
         }
         read(&StyleProps::default(), row)
+    }
+
+    /// Claim or release `view` as a navigation bar item (LLP 1141.004 D3),
+    /// ending any in-flight inherited font-row move its bar start stops or
+    /// releases at once.
+    pub fn set_bar_item(&mut self, view: ViewId, item: bool) -> Result<bool, RunnerError> {
+        (self.seams.text_axes).set_bar_item(self, view, item)
+    }
+
+    fn set_bar_item_linked(&mut self, view: ViewId, item: bool) -> Result<bool, RunnerError> {
+        if self.links.text_axes.is_none() || self.text_axes.moving.is_empty() {
+            return Ok(self.kernel.set_bar_item(view, item)?);
+        }
+        let before = self
+            .kernel
+            .node(view)
+            .map(|n| ROWS.map(|r| n.start_row(r.id(), |s| read(s, r))));
+        let changed = self.kernel.set_bar_item(view, item)?;
+        if !changed {
+            return Ok(false);
+        }
+        let after = self
+            .kernel
+            .node(view)
+            .map(|n| ROWS.map(|r| n.start_row(r.id(), |s| read(s, r))));
+        let (Some(before), Some(after)) = (before, after) else {
+            return Ok(true);
+        };
+        let moved: [bool; 3] = std::array::from_fn(|i| before[i] != after[i]);
+        if !moved.iter().any(|&m| m) {
+            return Ok(true);
+        }
+        let Some(bar) = self.kernel.node(view) else {
+            return Ok(true);
+        };
+        let affected: Vec<(ViewId, Row)> = self
+            .text_axes
+            .moving
+            .iter()
+            .filter_map(|(&(id, row), moving)| {
+                let row_idx = ROWS.iter().position(|r| *r == row)?;
+                if !moving.inherited || !moved[row_idx] {
+                    return None;
+                }
+                if id != view {
+                    let bar_owns = bar.style.mask.has(row.id())
+                        && !self
+                            .text_axes
+                            .moving
+                            .get(&(view, row))
+                            .is_some_and(|m| m.inherited);
+                    if bar_owns {
+                        return None;
+                    }
+                }
+                let mut cur = Some(id);
+                while let Some(at) = cur {
+                    if at == view {
+                        return Some((id, row));
+                    }
+                    let node = self.kernel.node(at)?;
+                    if at != id {
+                        let owns = node.style.mask.has(row.id())
+                            && !self
+                                .text_axes
+                                .moving
+                                .get(&(at, row))
+                                .is_some_and(|m| m.inherited);
+                        if owns {
+                            return None;
+                        }
+                    }
+                    if node.starts(row.id()) {
+                        return None;
+                    }
+                    cur = node.parent;
+                }
+                None
+            })
+            .collect();
+        let mut ops = Vec::new();
+        for (id, row) in affected {
+            let keyframed = self.text_axes.engine.as_ref().is_some_and(|engine| {
+                let p = row.property();
+                match row {
+                    Row::Axes => self.text_axes.keyframed.get(&id).is_some_and(|tags| {
+                        tags.iter()
+                            .any(|t| !engine.animation_plays(axis_key(id, *t)).is_empty())
+                    }),
+                    _ => engine
+                        .animation_plays(key(id))
+                        .iter()
+                        .any(|play| play.animation.keyframes.properties().contains(&p)),
+                }
+            });
+            if keyframed {
+                continue;
+            }
+            let Some(moving) = self.text_axes.moving.remove(&(id, row)) else {
+                continue;
+            };
+            self.rest_text_axis(id, row, &moving.target);
+            if let Some(node) = self.kernel.node(id) {
+                if node.style.mask.has(row.id()) {
+                    ops.push(Op::ClearStyle {
+                        id,
+                        mask: mask_of(row),
+                        written: node.style.written.has(row.id()),
+                    });
+                }
+            }
+        }
+        if !ops.is_empty() {
+            self.batch += 1;
+            self.kernel.apply(0, self.batch, &ops)?;
+        }
+        Ok(true)
     }
 
     /// Forget a destroyed view's rows and axes.
@@ -524,6 +657,15 @@ impl<D: DataSource> super::seams::TextAxes<D> for LinkedTextAxes {
     fn tick(&self, r: &mut Runner<D>) -> Result<Option<CommitReceipt>, RunnerError> {
         r.tick_text_axes_linked()
     }
+
+    fn set_bar_item(
+        &self,
+        r: &mut Runner<D>,
+        view: ViewId,
+        item: bool,
+    ) -> Result<bool, RunnerError> {
+        r.set_bar_item_linked(view, item)
+    }
 }
 
 /// Feed one row's change to the engine: whether the runner now presents
@@ -551,7 +693,7 @@ fn moves(
         (Shown::Number(was), Shown::Number(now)) => {
             let node = key(view);
             let seen = engine.value(node, property).is_some();
-            if !starts && !seen {
+            if (!starts || was == now) && !seen {
                 return false;
             }
             if !seen {
@@ -566,7 +708,7 @@ fn moves(
                 .map(|(t, _)| *t)
                 .filter(|t| engine.value(axis_key(view, *t), property).is_some())
                 .collect();
-            if !starts && seen.is_empty() {
+            if (!starts || was == now) && seen.is_empty() {
                 return false;
             }
             // Different axes are a discrete step: no transition runs.

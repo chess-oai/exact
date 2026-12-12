@@ -679,20 +679,43 @@ fn a_styled_plan_is_the_same_for_every_target() {
 #[test]
 fn apple_map_style_props_follow_the_interface_enum_declaration() {
     let (mt, mts) = ("apple.mapType", "standard|satellite|hybrid|mutedStandard");
-    let cond = "(on ? \"satellite\" : \"hybrid\")";
     for (st, name, val, want) in [
         ("", mt, "\"roadmap\"", mts),
         ("", "apple.emphasisStyle", "\"bold\"", "default|muted"),
         ("  state k = \"satellite\"\n", mt, "k", ""),
-        ("  state on = true\n", mt, cond, ""),
+        (
+            "  state on = true\n",
+            mt,
+            "(on ? \"satellite\" : \"roadmap\")",
+            mts,
+        ),
+        (
+            "  state on = true\n  state k = \"satellite\"\n",
+            mt,
+            "(on ? k : \"hybrid\")",
+            mts,
+        ),
     ] {
         let src = format!("component App\n{st}  view\n    column\n      exact-map testId=\"board\" latitude=37.8 longitude=-122.4 {name}={val}\n");
         let err = maps_app("maps-bad", &src, false).compile().unwrap_err();
         let ok = |e: &contract::CompileError| {
-            e.id == "contract-view-prop" && e.message.contains(name) && e.message.contains(want)
+            e.id == "contract-view-prop"
+                && e.message.contains(name)
+                && e.message.contains(want)
+                && e.span.end_col - e.span.col == name.len() as u32
         };
         assert!(err.iter().any(ok), "{err:?}");
     }
+    let cond_src = "component App\n  state on = true\n  action flip\n    on = !on\n  view\n    column\n      exact-map testId=\"board\" latitude=37.8 longitude=-122.4 apple.mapType=(on ? \"satellite\" : \"hybrid\") apple.emphasisStyle=(on ? some(\"muted\") : none)\n      button testId=\"flip\" press=flip\n        text \"Flip\"\n";
+    let mut r = boot(&maps_app("maps-cond", cond_src, false));
+    assert_eq!(props(&r)["apple.mapType"], "satellite");
+    assert_eq!(props(&r)["apple.emphasisStyle"], "muted");
+    let key = r.kernel().find_by_test_id("flip")[0];
+    let btn = r.kernel().node_by_key(key).unwrap().id;
+    r.dispatch(btn, Event::Press).unwrap();
+    assert_eq!(props(&r)["apple.mapType"], "hybrid");
+    assert!(props(&r).get("apple.emphasisStyle").is_none());
+
     let dyn_src = "component App\n  state k: option<enum<\"standard\", \"satellite\">> = some(\"satellite\")\n  action clear\n    k = none\n  view\n    column\n      exact-map testId=\"board\" latitude=37.8 longitude=-122.4 apple.mapType=k\n      button testId=\"clear\" press=clear\n        text \"Clear\"\n";
     let mut r = boot(&maps_app("maps-dyn", dyn_src, false));
     assert_eq!(props(&r)["apple.mapType"], "satellite");
@@ -714,12 +737,22 @@ fn android_map_style_props_follow_the_interface_declaration() {
         assert_eq!(p["android.mapId"], "8e0a97af9386fef");
     }
     let (mt, mts) = ("android.mapType", "normal|satellite|hybrid|terrain");
-    let cond = "(on ? \"satellite\" : \"hybrid\")";
     for (st, name, val, want) in [
         ("", mt, "\"roadmap\"", mts),
         ("", mt, "\"mutedStandard\"", mts),
         ("  state k = \"satellite\"\n", mt, "k", ""),
-        ("  state on = true\n", mt, cond, ""),
+        (
+            "  state on = true\n",
+            mt,
+            "(on ? \"satellite\" : \"mutedStandard\")",
+            mts,
+        ),
+        (
+            "  state on = true\n  state k = \"satellite\"\n",
+            mt,
+            "(on ? k : \"hybrid\")",
+            mts,
+        ),
         ("", "android.mapId", "42", ""),
     ] {
         let src = format!("component App\n{st}  view\n    column\n      exact-map testId=\"board\" latitude=37.8 longitude=-122.4 {name}={val}\n");
@@ -727,10 +760,20 @@ fn android_map_style_props_follow_the_interface_declaration() {
             .compile()
             .unwrap_err();
         let ok = |e: &contract::CompileError| {
-            e.id == "contract-view-prop" && e.message.contains(name) && e.message.contains(want)
+            e.id == "contract-view-prop"
+                && e.message.contains(name)
+                && e.message.contains(want)
+                && e.span.end_col - e.span.col == name.len() as u32
         };
         assert!(err.iter().any(ok), "{name}={val}: {err:?}");
     }
+    let cond_src = "component App\n  state on = true\n  action flip\n    on = !on\n  view\n    column\n      exact-map testId=\"board\" latitude=37.8 longitude=-122.4 android.mapType=(on ? \"satellite\" : \"hybrid\")\n      button testId=\"flip\" press=flip\n        text \"Flip\"\n";
+    let mut r = boot(&maps_app("maps-android-cond", cond_src, false));
+    assert_eq!(props(&r)["android.mapType"], "satellite");
+    let key = r.kernel().find_by_test_id("flip")[0];
+    let btn = r.kernel().node_by_key(key).unwrap().id;
+    r.dispatch(btn, Event::Press).unwrap();
+    assert_eq!(props(&r)["android.mapType"], "hybrid");
     let dyn_src = "component App\n  state mt: option<enum<\"normal\", \"satellite\", \"hybrid\", \"terrain\">> = some(\"satellite\")\n  state mid: option<string> = some(\"8e0a97af9386fef\")\n  action clear\n    mt = none\n    mid = none\n  view\n    column\n      exact-map testId=\"board\" latitude=37.8 longitude=-122.4 android.mapType=mt android.mapId=mid\n      button testId=\"clear\" press=clear\n        text \"Clear\"\n";
     let mut r = boot(&maps_app("maps-android-dyn", dyn_src, false));
     assert_eq!(props(&r)["android.mapType"], "satellite");
@@ -804,6 +847,66 @@ component App
                 .compile()
                 .is_err(),
             "{bad}"
+        );
+    }
+}
+
+#[test]
+fn lean_omits_declared_package_view_navigation_key_prop() {
+    let app = App::new(
+        "lean-nav-key",
+        r#"component App
+  state selected = "a"
+  action pick(name: string)
+    selected = name
+  view
+    main navigationKey=selected navigationBack="back"
+      row role="tablist"
+        button "A" role="tab" aria-controls="panel-a" aria-selected=(selected == "a") press=pick("a") testId="tab-a"
+        button "B" role="tab" aria-controls="panel-b" aria-selected=(selected == "b") press=pick("b") testId="tab-b"
+      column role="tabpanel" id="panel-a"
+        column navigationKey="a"
+          text "first" testId="first"
+      column role="tabpanel" id="panel-b"
+        pin-board testId="board" latitude=37.8 navigationKey="a"
+"#,
+    );
+    let mut declaration: serde_json::Value = serde_json::from_str(INTERFACE).unwrap();
+    declaration["views"]["pin-board"]["props"]["navigationKey"] = json!("option<string>");
+    std::fs::write(
+        app.0.join("node_modules/@fixture/pinboard/exact.json"),
+        declaration.to_string(),
+    )
+    .unwrap();
+
+    // The runner sends `navigationKey` to the module alone, so `panel-b` waits at boot.
+    let r = boot(&app);
+    assert!(
+        r.kernel().find_by_test_id("board").is_empty(),
+        "panel-b should not open at boot"
+    );
+
+    let entry = app.0.join("app.contract");
+    for (label, emitted) in [
+        ("flat", contract::lean::lean_path(&entry, "nav").unwrap()),
+        (
+            "components",
+            contract::lean::lean_components_path(&entry, "nav").unwrap(),
+        ),
+    ] {
+        let board = emitted
+            .find(r#"(.element "pin-board""#)
+            .unwrap_or_else(|| panic!("{label}: missing pin-board element:\n{emitted}"));
+        let tail = &emitted[board..];
+        let end = tail.find("[] [])").unwrap_or(tail.len());
+        let element = &tail[..end];
+        assert!(
+            !element.contains(r#"("navigationKey""#),
+            "{label}: declared package prop `navigationKey` must not reach Contract.Tabs:\n{element}"
+        );
+        assert!(
+            element.contains(r#"("testId", (.str "board"))"#),
+            "{label}: box attributes remain on pin-board:\n{element}"
         );
     }
 }

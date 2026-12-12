@@ -87,9 +87,10 @@ fn an_over_long_replacement_clears_a_size_from_a_header() {
 #[test]
 fn a_package_picture_retires_in_flight_asks_on_hide_and_emits_one_load_when_drawn() {
     let mut k = hidden("photos:agent-1");
-    let mut size = StyleProps::default();
-    size.width = exact_kernel::Dimension::Points(20.);
-    size.height = exact_kernel::Dimension::Points(15.);
+    let mut size = StyleProps::default().with_rows(|rows| {
+        rows.width = exact_kernel::Dimension::Points(20.);
+        rows.height = exact_kernel::Dimension::Points(15.);
+    });
     size.mask.set(StyleId::Width);
     size.mask.set(StyleId::Height);
     k.apply(
@@ -660,8 +661,9 @@ fn show(k: &mut Kernel, value: Display) {
 }
 
 fn display(value: Display) -> Box<StyleProps> {
-    let mut style = StyleProps::default();
-    style.display = value;
+    let mut style = StyleProps::default().with_rows(|rows| {
+        rows.display = value;
+    });
     style.mask.set(StyleId::Display);
     Box::new(style)
 }

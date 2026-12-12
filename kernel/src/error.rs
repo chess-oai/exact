@@ -651,6 +651,11 @@ pub enum StyleValueError {
     BadAnchorInset {
         style: StyleId,
     },
+    /// A `color-mix()` built at run time names a platform colour (LLP 1095
+    /// D10, [`crate::style::color_mix::PLATFORM_OPERAND`]).
+    PlatformColorMix {
+        style: StyleId,
+    },
     /// Not a CSS `rotate` (LLP 1077 D8).
     BadRotateAxis {
         style: StyleId,

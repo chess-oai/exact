@@ -51,6 +51,8 @@ structure Body where
   sourceOwner : Option (Nat × Nat) := none
   /-- The row's derive-table index. -/
   row : Option Nat := none
+  /-- Captured prefix arguments of a lifted child action, evaluated in `sourceOwner`. -/
+  captures : List Expr := []
   deriving Inhabited
 
 /-- What the difftest reads from the plan. -/
@@ -70,6 +72,8 @@ structure PlanInfo where
   resources : List (String × Option (Nat × Nat)) := []
   /-- Every mutation: its name and slot. -/
   mutations : List (String × Nat) := []
+  /-- Shared function bodies (`fns` table): `(arity, value, hex body)`. -/
+  fns : List (Nat × Bool × String) := []
   bodies : List Body := []
   deriving Inhabited
 
@@ -116,8 +120,8 @@ def layout (p : Program) (pi : PlanInfo) : Layout :=
 and mutations from the configuration, no region instance in force (an
 owned slot has none), every derive and resource as settled, nothing in
 flight, every resource current unless idle. -/
-def vmEnv (p : Program) (pi : PlanInfo) (c : Config) (params : List Value) (writes : List Nat) :
-    Vm.Env :=
+def vmEnv (p : Program) (pi : PlanInfo) (c : Config) (params : List Value) (writes : List Nat)
+    (fns : List Vm.FnRow := []) : Vm.Env :=
   { slots := pi.slots.map fun (n, owned) =>
       if owned.isSome then Option.none
       else if isRootState p n then lookup n c.slots else Option.some .unit
@@ -126,8 +130,8 @@ def vmEnv (p : Program) (pi : PlanInfo) (c : Config) (params : List Value) (writ
     resources := pi.resources.map fun (name, _) => lookup name c.settled.resources
     currentResources := pi.resources.map fun (name, _) => !(c.settled.idle.contains name)
     params, now := c.now, writable := writes
-    mutationSlots := pi.mutations.map (·.2), routes := p.routes,
-    strings := p.strings }
+    mutationSlots := pi.mutations.map (·.2), routes := p.routes, web := p.web,
+    strings := p.strings, fns }
 
 def semEnv (p : Program) (c : Config) : Contract.Env :=
   { prog := p, slots := c.slots, derives := c.settled.derives,
@@ -136,8 +140,8 @@ def semEnv (p : Program) (c : Config) : Contract.Env :=
 /-- The VM environment at a rendered instance. A child's resources live in
 its recorded rows rather than the root settlement, just as its slots do. -/
 def vmEnvAt (p : Program) (pi : PlanInfo) (c : Config) (rows : List RowId)
-    (params : List Value) (writes : List Nat) : Vm.Env :=
-  let root := vmEnv p pi c params writes
+    (params : List Value) (writes : List Nat) (fns : List Vm.FnRow := []) : Vm.Env :=
+  let root := vmEnv p pi c params writes fns
   let rowValues := rowSlots c.store rows
   { root with
     resources := (pi.resources.zip root.resources).map fun ((name, _), value) =>
@@ -318,6 +322,68 @@ def judge (what : String) (vm : Except Trap (Value × Vm.Effects))
     ({ t with diverge := t.diverge + 1 },
       [s!"DIVERGE {what}: vm traps {trapText e} / semantics {Observe.value w} {showFx gx}"])
 
+/-- Expand `.callFn` instructions inline (rebasing locals and forward jump/callback
+offsets) so `structural` can compare shared `CallFn` code against `Contract.Lower`'s
+inline reference. -/
+def expandFnCalls (fns : List Vm.FnRow) (code : Code) : Option Code :=
+  if !code.any (fun | .callFn _ _ => true | _ => false) then
+    .some code
+  else
+    go (Vm.maxFnDepth + 1) 0 code
+where
+  go : Nat → Nat → Code → Option Code
+    | 0, _, _ => .none
+    | fuel + 1, shift, ins => do
+      let n := ins.length
+      let mut pieces : Array Code := Array.mkEmpty n
+      let mut starts : Array Nat := Array.mkEmpty (n + 1)
+      let mut total := 0
+      for i in ins do
+        starts := starts.push total
+        let piece ← match i with
+          | .callFn fnIdx base =>
+            match fns[fnIdx]? with
+            | .some row =>
+              if !row.value then .none else
+              let body := match row.body.reverse with
+                | .ret :: rest => rest.reverse
+                | _ => row.body
+              go fuel (shift + base) body
+            | .none => .none
+          | .loadLocal k => .some [.loadLocal (shift + k)]
+          | other => .some [other]
+        total := total + piece.length
+        if total > 4096 then .none
+        pieces := pieces.push piece
+      starts := starts.push total
+      let mut out : Array Vm.Instr := Array.mkEmpty total
+      for idx in [:n] do
+        match ins[idx]? with
+        | .some (.jump off) =>
+          let tgt ← starts[idx + 1 + off]?
+          let next ← starts[idx + 1]?
+          out := out.push (.jump (tgt - next))
+        | .some (.jumpIfFalse off) =>
+          let tgt ← starts[idx + 1 + off]?
+          let next ← starts[idx + 1]?
+          out := out.push (.jumpIfFalse (tgt - next))
+        | .some (.jumpIfNone off) =>
+          let tgt ← starts[idx + 1 + off]?
+          let next ← starts[idx + 1]?
+          out := out.push (.jumpIfNone (tgt - next))
+        | .some (.map off) =>
+          let tgt ← starts[idx + 1 + off]?
+          let next ← starts[idx + 1]?
+          out := out.push (.map (tgt - next))
+        | .some (.filter off) =>
+          let tgt ← starts[idx + 1 + off]?
+          let next ← starts[idx + 1]?
+          out := out.push (.filter (tgt - next))
+        | _ =>
+          for instr in pieces[idx]! do
+            out := out.push instr
+      .some out.toList
+
 /-- The first instruction where two bodies differ. -/
 def structural (rust lean : Code) : Option String :=
   let rec go : Nat → Code → Code → Option String
@@ -344,6 +410,10 @@ def check (p : Program) (o : Oracle) (events : List Observe.ScriptEvent) (pi : P
     let (bytes, owner) ← row
     let code ← (decode pool (unhex bytes)).toOption
     pure { code, owner }
+  let fnRows : List Vm.FnRow := pi.fns.map fun (arity, value, bytes) =>
+    match decode pool (unhex bytes) with
+    | .ok body => { arity, value, body }
+    | .error _ => { arity, value := false, body := [] }
   let mut t : Tally := {}
   let mut out : Array String := #[]
   if !pi.regionRosterMatches then
@@ -399,7 +469,8 @@ def check (p : Program) (o : Oracle) (events : List Observe.ScriptEvent) (pi : P
           t := { t with refused := t.refused + 1 }
           out := out.push s!"REFUSED {what}: {why}"
         | .ok lc =>
-          match structural code lc with
+          let compared := (expandFnCalls fnRows code).getD code
+          match structural compared lc with
           | .none => t := { t with same := t.same + 1 }
           | .some d =>
             t := { t with differ := t.differ + 1 }
@@ -418,7 +489,7 @@ def check (p : Program) (o : Oracle) (events : List Observe.ScriptEvent) (pi : P
                 let env := Env.withOwned { semEnv p cfg with rows := rowSlots cfg.store owner.rows }
                 let sem := eval Contract.fuel env false owner.locals source
                 for (reader, readerIndex) in (contexts.filter (isReaderOf owner)).zipIdx do
-                  let venv := { vmEnvAt p pi cfg reader.rows [] [] with frames := reader.frames }
+                  let venv := { vmEnvAt p pi cfg reader.rows [] [] fnRows with frames := reader.frames }
                   for ((call, expected), probe) in (readerCalls row reader.frames).zipIdx do
                     let vm := VmRows.run executableRows call venv reader.regions (1 <<< 22)
                       reader.stores (pi.slots.map (·.2)) (pi.resources.map (·.2)) reader.arms
@@ -441,27 +512,51 @@ def check (p : Program) (o : Oracle) (events : List Observe.ScriptEvent) (pi : P
           match p.actions.find? (·.name == b.name) with
           | .none => pure ()
           | .some a =>
-            for s in [0, 1] do
-              let args := a.params.map fun (_, ty) => sample p s ty
-              -- An action runs in a row instance of every region: each
-              -- owned slot holds a value of its type, on both sides.
-              let rows := p.states.filterMap fun st =>
-                if st.owner.isSome then Option.some (st.name, sample p s st.ty) else Option.none
-              let venv := vmEnv p pi cfg args b.writes
-              let slots := (pi.slots.zip venv.slots).map fun ((n, owned), v) =>
-                if owned.isSome then lookup n rows else v
-              let venv := { venv with slots }
-              let vm := VmRows.run executableRows code venv
-              let ls : Locals := ((a.params.map (·.1)).zip args).reverse
-              let sem := (exec Contract.fuel { env with rows } ls a.body {}).map fun fx => (Value.unit, lowerFx L fx)
-              let (t', ls') := judge s!"{what} cfg{k} args{s}" vm sem t
-              t := t'
-              out := out ++ ls'.toArray
+            if b.sourceOwner.isSome || !b.captures.isEmpty then
+              match liveContexts p pi cfg.store with
+              | .error why =>
+                t := { t with diverge := t.diverge + 1 }
+                out := out.push s!"DIVERGE {what} cfg{k}: instance walk failed: {Observe.why why}"
+              | .ok contexts =>
+                let owners := contexts.filter (·.owner == b.sourceOwner)
+                for (owner, ownerIndex) in owners.zipIdx do
+                  let env := Env.withOwned { semEnv p cfg with rows := rowSlots cfg.store owner.rows }
+                  match b.captures.mapM (eval Contract.fuel env false owner.locals) with
+                  | .error _ => pure ()
+                  | .ok capVals =>
+                    let authored := a.params.drop b.captures.length
+                    for s in [0, 1] do
+                      let args := capVals ++ authored.map fun (_, ty) => sample p s ty
+                      let venv := { vmEnvAt p pi cfg owner.rows args b.writes fnRows with frames := owner.frames }
+                      let vm := VmRows.run executableRows code venv owner.regions (1 <<< 22)
+                        owner.stores (pi.slots.map (·.2)) (pi.resources.map (·.2)) owner.arms
+                      let ls : Locals := ((a.params.map (·.1)).zip args).reverse
+                      let sem := (exec Contract.fuel env ls a.body {}).map fun fx => (Value.unit, lowerFx L fx)
+                      let (t', ls') := judge s!"{what} cfg{k} instance{ownerIndex} args{s}" vm sem t
+                      t := t'
+                      out := out ++ ls'.toArray
+            else
+              for s in [0, 1] do
+                let args := a.params.map fun (_, ty) => sample p s ty
+                -- An action runs in a row instance of every region: each
+                -- owned slot holds a value of its type, on both sides.
+                let rows := p.states.filterMap fun st =>
+                  if st.owner.isSome then Option.some (st.name, sample p s st.ty) else Option.none
+                let venv := vmEnv p pi cfg args b.writes fnRows
+                let slots := (pi.slots.zip venv.slots).map fun ((n, owned), v) =>
+                  if owned.isSome then lookup n rows else v
+                let venv := { venv with slots }
+                let vm := VmRows.run executableRows code venv
+                let ls : Locals := ((a.params.map (·.1)).zip args).reverse
+                let sem := (exec Contract.fuel { env with rows } ls a.body {}).map fun fx => (Value.unit, lowerFx L fx)
+                let (t', ls') := judge s!"{what} cfg{k} args{s}" vm sem t
+                t := t'
+                out := out ++ ls'.toArray
         | _ =>
           match exprOf p b with
           | .none => pure ()
           | .some e =>
-            let vm := VmRows.run executableRows code (vmEnv p pi cfg [] [])
+            let vm := VmRows.run executableRows code (vmEnv p pi cfg [] [] fnRows)
             let sem := (eval Contract.fuel env false [] e).map fun v => (v, ({} : Vm.Effects))
             let (t', ls') := judge s!"{what} cfg{k}" vm sem t
             t := t'

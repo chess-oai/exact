@@ -1,15 +1,12 @@
 //! The authored slice of CSS `anchor()` popover block insets (LLP 1021 D2).
 use crate::{err, LowerError};
-use contract_checking::Checking;
 use contract_syntax::{media::base_attr, Attr, Expr, Span, StyleDecl};
-use contract_types::Checked as CheckedProgram;
 use exact_kernel::{
     position_try::anchor::{names_anchor, plain_inset, AnchorInset},
     StyleId, StyleValue,
 };
 use exact_plan::{BindingKind, BindingsRow};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 
@@ -33,11 +30,21 @@ pub(crate) struct Checked {
 
 fn inset(name: &str) -> bool {
     let name = base_attr(name);
-    name == "inset" || SIDES.contains(&name)
+    matches!(
+        name,
+        "inset" | "inset-inline" | "inset-inline-start" | "inset-inline-end"
+    ) || SIDES.contains(&name)
+}
+
+fn unwrap_typed(mut value: &Expr) -> &Expr {
+    while let Expr::Typed(inner, _, _) = value {
+        value = inner;
+    }
+    value
 }
 
 fn literal_query(a: &Attr) -> bool {
-    inset(&a.name) && matches!(&a.value, Expr::Str(text, _) if names_anchor(text))
+    inset(&a.name) && matches!(unwrap_typed(&a.value), Expr::Str(text, _) if names_anchor(text))
 }
 
 fn refusal_error(a: &Attr, reason: &str) -> LowerError {
@@ -48,68 +55,15 @@ fn refusal_error(a: &Attr, reason: &str) -> LowerError {
     }
 }
 
-/// Spans of inset attributes whose unexpanded authored value is not a string
-/// literal; used only for `Profile::Terminal`, where the admission pass runs
-/// before component expansion.
-pub(crate) fn non_literal_insets(checked: &CheckedProgram<'_>) -> BTreeSet<Span> {
-    let checking = Checking::new(checked);
-    let mut out = BTreeSet::new();
-    for component in 0..checked.file.components.len() {
-        for visit in checking.authored(component).structure().walk() {
-            let Some((_, _, attrs)) = visit.element() else {
-                continue;
-            };
-            for a in attrs {
-                if inset(&a.name) && !matches!(a.value, Expr::Str(..)) {
-                    out.insert(a.span);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Refuse non-literal inset expressions (templates or other folded values)
-/// that folded into literal `anchor()` queries, removing them from `folded`
-/// so remaining attributes and children still check. On `Profile::Terminal`,
-/// `non_literal` also refuses literals substituted by component expansion.
-pub(crate) fn filter_folded(
-    authored: &[Attr],
-    folded: &mut Cow<'_, [Attr]>,
-    non_literal: &BTreeSet<Span>,
-) -> Vec<LowerError> {
-    debug_assert_eq!(authored.len(), folded.len());
-    let mut errors = Vec::new();
-    let mut skip = Vec::new();
-    for (i, (a, f)) in authored.iter().zip(folded.iter()).enumerate() {
-        if (!matches!(a.value, Expr::Str(..)) || non_literal.contains(&a.span)) && literal_query(f)
-        {
-            errors.push(refusal_error(a, "a bound value"));
-            skip.push(i);
-        }
-    }
-    if !skip.is_empty() {
-        let kept = folded
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !skip.contains(i))
-            .map(|(_, a)| a.clone())
-            .collect();
-        *folded = Cow::Owned(kept);
-    }
-    errors
+fn is_none(value: &Expr) -> bool {
+    matches!(unwrap_typed(value), Expr::None(_))
 }
 
 /// Refuse an `anchor()` query that reached plain inset validation (a literal
 /// branch inside a conditional or bound expression, or an unbuilt literal
 /// checked directly by lint).
 pub(crate) fn refuse_value(a: &Attr, span: Span) -> Result<(), LowerError> {
-    // A query an inline `enum<…>` prop was given stays an ordinary inset, as
-    // it was before its literal was checked (`filter_folded` leaves it too).
-    if matches!(a.value, Expr::Typed(..)) {
-        return Ok(());
-    }
-    if !matches!(a.value, Expr::Str(..)) {
+    if !matches!(unwrap_typed(&a.value), Expr::Str(..)) {
         return err(
             "lower-anchor-inset",
             format!(
@@ -141,7 +95,7 @@ pub(crate) fn style(a: &Attr) -> Result<(), LowerError> {
 
 /// The cold anchor row and canonical CSS spelling an admitted literal block inset lowers into.
 pub(crate) fn row(a: &Attr) -> Option<(StyleId, &'static str)> {
-    let Expr::Str(value, _) = &a.value else {
+    let Expr::Str(value, _) = unwrap_typed(&a.value) else {
         return None;
     };
     let parsed = AnchorInset::parse(value)?;
@@ -223,7 +177,10 @@ pub(crate) fn check(
             out.skip.push(i);
             continue;
         }
-        if matches!(name, "left" | "right") {
+        if matches!(
+            name,
+            "left" | "right" | "inset-inline" | "inset-inline-start" | "inset-inline-end"
+        ) {
             out.errors.push(refusal_error(a, "inline-axis placement"));
             out.skip.push(i);
             continue;
@@ -233,7 +190,7 @@ pub(crate) fn check(
             out.skip.push(i);
             continue;
         }
-        let Expr::Str(value, _) = &a.value else {
+        let Expr::Str(value, _) = unwrap_typed(&a.value) else {
             out.errors.push(refusal_error(a, "a bound value"));
             out.skip.push(i);
             continue;
@@ -261,7 +218,7 @@ pub(crate) fn check(
         .iter()
         .rev()
         .find(|a| a.name == "popover")
-        .is_none_or(|a| matches!(a.value, Expr::None(_)))
+        .is_none_or(|a| is_none(&a.value))
     {
         out.errors.push(refusal_error(
             query,
@@ -308,9 +265,8 @@ pub(crate) fn check(
             }
             continue;
         }
-        let literal =
-            |word: &str| matches!(&a.value, Expr::Str(v, _) if v.trim().eq_ignore_ascii_case(word));
-        let none = matches!(a.value, Expr::None(_));
+        let literal = |word: &str| matches!(unwrap_typed(&a.value), Expr::Str(v, _) if v.trim().eq_ignore_ascii_case(word));
+        let none = is_none(&a.value);
         let reason = match name {
             "position-area" if conditional => "combining position-area with anchor()",
             "position-area" if !std::mem::replace(&mut seen_area, true) && !none => {
@@ -473,8 +429,11 @@ fn check_accompanying(attrs: &[Attr], is_substituted: &impl Fn(&Expr) -> bool, o
 }
 
 fn plain(row: StyleId, value: &Expr) -> bool {
+    let value = unwrap_typed(value);
+    if matches!(value, Expr::None(_)) {
+        return true;
+    }
     match value {
-        Expr::None(_) => true,
         Expr::Str(text, _) => {
             if let Some((kind, values)) = crate::theme::measure_values(text) {
                 return kind == exact_forma::Kind::Length

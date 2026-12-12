@@ -68,7 +68,7 @@ final class SwipeRoutesIOSTests: XCTestCase {
         view.layoutIfNeeded()
         let s = Screen(session: session, window: window, touch: touch)
         waitFor("the rows are laid out", cap: 15) { (try? s.frame(.painted)).map { $0.height > 0 } ?? false }
-        waitFor("the screen is in front", cap: 15) { Agent.frontRefusal(window) == nil }
+        touch.waitForWindow(window)
         CATransaction.flush()
         waitForMainQueue()
         // After another test's window, the first real swipe on a projected

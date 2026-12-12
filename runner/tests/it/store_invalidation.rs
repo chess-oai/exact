@@ -948,3 +948,183 @@ component App
         ["b"]
     );
 }
+
+#[test]
+fn a_worker_get_uses_the_current_token_before_dispatch() {
+    use exact_runner::{Dispatch, HostWork, Work};
+
+    struct Worker {
+        turn: u64,
+        immediate: bool,
+        post: bool,
+    }
+    impl HostWork for Worker {}
+    impl DataSource for Worker {
+        fn grants(&self) -> &str {
+            "secret.keep token\nsecret.keep unrelated\nnet.fetch https://example.test"
+        }
+
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            if self.post {
+                let mut request = Request::get("https://example.test/write").held();
+                request.method = "POST".into();
+                return Ok(Answer::Later(request));
+            }
+            Ok(self.next_turn())
+        }
+
+        fn parse(
+            &mut self,
+            store: &mut Store,
+            _: &str,
+            _: &[Value],
+            outcome: Outcome,
+        ) -> Result<Answer, DataError> {
+            let Outcome::Response(response) = outcome else {
+                panic!("{outcome:?}");
+            };
+            if self.post && response.status == 201 {
+                return Ok(self.next_turn());
+            }
+            store.observe_secret_read("token");
+            let token = String::from_utf8(response.body).unwrap();
+            if token == "old" {
+                store.set("token", "derived-from-old").unwrap();
+            }
+            if self.immediate {
+                return Ok(Answer::Now(Value::str(&token)));
+            }
+            Ok(Answer::Later(Request::get(&format!(
+                "https://example.test/{token}"
+            ))))
+        }
+
+        fn dispatch(&mut self, _: u64, store: &Store) -> Dispatch {
+            let token = store.get("token").unwrap().to_owned();
+            Dispatch::Run(Work::Now(Box::new(move || ok(&token))))
+        }
+    }
+    impl Worker {
+        fn next_turn(&mut self) -> Answer {
+            self.turn += 1;
+            Answer::Later(Request::source_turn::<Self>(self.turn))
+        }
+    }
+
+    let plan = contract::compile(
+        "component App
+  state active = false
+  resource content = read() when active as shape string
+  mutation ordinary as shape string
+  mutation concurrent as shape string parallel
+  action readContent
+    active = true
+  action sendOrdinary
+    send ordinary = read()
+  action sendConcurrent
+    send concurrent = read()
+  view
+    text content
+",
+    )
+    .unwrap();
+    let snapshot = |token: &str, other: &str| {
+        vec![
+            ("token".into(), token.as_bytes().to_vec()),
+            ("unrelated".into(), other.as_bytes().to_vec()),
+        ]
+    };
+    for (action, changed, immediate, post) in [
+        ("readContent", false, false, false),
+        ("readContent", true, false, false),
+        ("readContent", true, true, false),
+        ("sendOrdinary", true, false, false),
+        ("sendConcurrent", true, false, false),
+        ("readContent", true, false, true),
+    ] {
+        let mut runner = Runner::boot_stored(
+            plan.clone(),
+            Worker {
+                turn: 0,
+                immediate,
+                post,
+            },
+            Kernel::with_monospace(),
+            snapshot("old", "first"),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let run = |runner: &mut Runner<Worker>, request: &exact_runner::RequestOut| {
+            let Dispatch::Run(Work::Now(turn)) =
+                runner.dispatch_work(request.request.continuation.unwrap())
+            else {
+                panic!("worker turn was not dispatched");
+            };
+            turn()
+        };
+        runner.act(action, vec![]).unwrap();
+        if post {
+            let write = runner.take_requests().pop().unwrap();
+            assert_eq!(write.request.method, "POST");
+            assert!(write.request.is_held());
+            runner
+                .fulfill(
+                    write.ticket,
+                    Outcome::Response(Response {
+                        status: 201,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    }),
+                )
+                .unwrap();
+        }
+        let request = runner.take_requests().pop().unwrap();
+        let outcome = run(&mut runner, &request);
+        let token = if changed { "new" } else { "old" };
+        runner
+            .store_changed(
+                snapshot(token, "second"),
+                exact_plan::PersistScope::App,
+                None,
+            )
+            .unwrap();
+        runner.fulfill(request.ticket, outcome).unwrap();
+        let mut queued = runner.take_requests();
+        if post || action != "readContent" {
+            assert!(
+                queued.is_empty(),
+                "{action} sent a stale request: {queued:?}"
+            );
+            assert_eq!(runner.store().get("token").unwrap(), "new");
+            assert!(!runner.holds(request.ticket));
+            assert!(runner
+                .journal()
+                .any(|line| line.contains("a worker read a secret that changed")));
+            continue;
+        }
+        assert_eq!(queued.len(), 1);
+        if changed {
+            assert_eq!(runner.store().get("token").unwrap(), "new");
+            let replacement = queued.pop().unwrap();
+            assert!(replacement.request.source_turn, "{replacement:?}");
+            let outcome = run(&mut runner, &replacement);
+            runner.fulfill(replacement.ticket, outcome).unwrap();
+            queued = runner.take_requests();
+        }
+        if immediate {
+            assert_eq!(runner.resource("content"), Some(&Value::str("new")));
+            assert!(queued.is_empty());
+            continue;
+        }
+        assert_eq!(queued.len(), 1);
+        assert_eq!(
+            queued[0].request.url,
+            format!("https://example.test/{token}")
+        );
+    }
+}

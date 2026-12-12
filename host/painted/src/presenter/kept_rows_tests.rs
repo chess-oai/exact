@@ -776,6 +776,21 @@ fn a_pressed_split_section_records_its_body_rows_again() {
 "#,
             0,
         ),
+        (
+            r#"component App
+  state presses = 0
+  action go
+    presses = presses + 1
+  view
+    column testId="section" width=200 height=100 overflow-y="auto" press=go color="red"
+      :active
+        color = "blue"
+      text "Heading" position="sticky" top=0 width=200 height=20
+      text "First" width=200 height=30
+      text "Second" width=200 height=30
+"#,
+            2,
+        ),
     ] {
         let plan = crate::test_plan(source);
         let (mut p, error) = Presenter::boot_with_fixture_fonts(
@@ -801,10 +816,112 @@ fn a_pressed_split_section_records_its_body_rows_again() {
         assert!(p.pointer_down(x + 10., y + 30., 0.).unwrap());
         // The body text takes the section's `:active` color: First, and Third
         // and Fourth in the section split within it; in either clipped
-        // section, First and Second. The scroller's `:active` background is
-        // in none of its rows.
+        // section or a scroller with `:active color`, First and Second. A
+        // scroller's `:active` background is in none of its rows.
         assert_eq!(heard.borrow().begun.len() - before, recorded, "{source}");
     }
+}
+
+#[test]
+fn a_pressed_scroller_repaints_its_kept_rows_in_the_inherited_active_color() {
+    let plan = crate::test_plan(
+        r##"component App
+  state presses = 0
+  action go
+    presses = presses + 1
+  view
+    column testId="list" width=200 height=120 overflow-y="auto" press=go background-color="#ffffff" color="#ff0000"
+      :active
+        color = "#0000ff"
+      text "MMMM" width=200 height=40 font-size=28 flex-shrink=0
+      box width=200 height=200 flex-shrink=0
+"##,
+    );
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &plan,
+        (),
+        (200., 120.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let Some(ink) = crate::test_device(crate::ink::Ink::new()) else {
+        return;
+    };
+    p.reader_replaced(Box::new(ink));
+    let resting = p.frame();
+    let has_red = |px: &tiny_skia::Pixmap| {
+        px.pixels()
+            .iter()
+            .any(|p| p.red() > 180 && p.green() < 60 && p.blue() < 60)
+    };
+    let has_blue = |px: &tiny_skia::Pixmap| {
+        px.pixels()
+            .iter()
+            .any(|p| p.blue() > 180 && p.red() < 60 && p.green() < 60)
+    };
+    assert!(has_red(&resting) && !has_blue(&resting));
+    assert!(p.pointer_down(20., 20., 0.).unwrap());
+    p.clock(200.);
+    let pressed = p.frame();
+    assert!(
+        has_blue(&pressed) && !has_red(&pressed),
+        "pressed scroller's kept row must repaint text in inherited :active color"
+    );
+    p.pointer_up(20., 20., 200.).unwrap();
+    p.clock(500.);
+    let released = p.frame();
+    assert!(
+        has_red(&released) && !has_blue(&released),
+        "released scroller's kept row must return to resting color"
+    );
+}
+
+#[test]
+fn a_scrollers_background_transition_does_not_rerecord_its_kept_rows() {
+    let plan = crate::test_plan(
+        r##"component App
+  state dark = false
+  task flip mount
+    after(100, go)
+  action go
+    dark = true
+  view
+    column testId="list" width=200 height=120 overflow-y="auto" background-color=(dark ? "#222222" : "#ffffff") transition="background-color 200ms linear"
+      text "First" width=200 height=40 flex-shrink=0
+      text "Second" width=200 height=40 flex-shrink=0
+      box width=200 height=200 flex-shrink=0
+"##,
+    );
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &plan,
+        (),
+        (200., 120.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let heard = Rc::new(RefCell::new(Heard::default()));
+    p.reader_replaced(Box::new(Keeps {
+        heard: heard.clone(),
+        row: 0,
+    }));
+    p.frame();
+    let before = heard.borrow().begun.len();
+    assert!(before >= 2);
+    p.clock(100.);
+    p.frame();
+    p.clock(200.);
+    p.frame();
+    assert_eq!(
+        heard.borrow().begun.len(),
+        before,
+        "background-color transition on scroller must not re-record its kept rows"
+    );
 }
 
 #[test]

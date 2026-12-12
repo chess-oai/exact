@@ -86,6 +86,7 @@ impl Request {
             module: None,
             http: HttpScheduling::Independent { max_response_bytes },
             continuation: None,
+            source_turn: false,
             independent_continuation: None,
             fetch_body_pull: None,
             local: false,

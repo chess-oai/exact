@@ -92,6 +92,8 @@ package protocol VideoPlaying: AnyObject {
     func layout()
     /// The platform player (`AVPlayer`), for an element hatch.
     var platform: AnyObject? { get }
+    /// The player's view, which the node's clip box holds where it has one (`syncClipBox`).
+    var platformView: MediaPlatformView? { get }
     var isFullscreen: Bool { get }
     func togglePlayPause()
     /// `fastSeek(id, seconds)` and `load(id)` (`Presenter.mediaCommand`).

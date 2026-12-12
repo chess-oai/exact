@@ -76,7 +76,7 @@ impl Kernel {
                     fallback[1] = Some(id);
                 }
                 if fallback[0].is_none()
-                    && arena.observations.scroll_max(arena, slot, false) > f64::from(tolerance)
+                    && arena.observations.scroll_max(self, slot, false) > f64::from(tolerance)
                 {
                     fallback[0] = Some(id);
                 }

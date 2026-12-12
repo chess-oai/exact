@@ -10,7 +10,7 @@ internal class Crossing private constructor(
     val dy: Float,
     val sideways: Boolean,
     val tie: Boolean,
-    private val unowned: Boolean = false,
+    private val overrideWord: Int = 0,
 ) {
     val dxSign get() = signOf(dx)
     val dySign get() = signOf(dy)
@@ -29,19 +29,22 @@ internal class Crossing private constructor(
     }
 
     val word: Int get() =
-        if (unowned) UNOWNED
+        if (overrideWord != 0) overrideWord
         else directionMask().takeIf { it != 0 }?.let { it or (if (tie || dx.isNaN() || dy.isNaN()) 16 else 0) } ?: axis
 
     fun unowned(): Crossing {
         check(directionMask() != 0)
-        return Crossing(sampleIndex, dx, dy, sideways, tie, unowned = true)
+        return Crossing(sampleIndex, dx, dy, sideways, tie, overrideWord = UNOWNED)
     }
+
+    fun disarm(): Crossing = Crossing(sampleIndex, dx, dy, sideways, tie, overrideWord = DISARM)
 
     fun wordAt(sample: Int): Int = if (sampleIndex == sample) word else 0
 
     companion object {
         // Native.touch's crossing word, independently of the Native.under claim word.
         const val UNOWNED = 1 shl 5
+        const val DISARM = 1 shl 6
 
         fun of(originX: Float, originY: Float, x: Float, y: Float, slop: Float): Crossing? =
             of(originX, originY, slop, 1, { x }, { y })
@@ -128,6 +131,36 @@ internal data class TouchPolicy(val flags: Int) {
             return if (across) DECIDE_HORIZONTAL else DECIDE_VERTICAL
         }
         return DECIDE_WATCH
+    }
+
+    /** Arbitrate a lift crossing across the batch with Rule P without starting a scroll. */
+    fun decideLift(
+        first: Crossing,
+        openAxes: Int,
+        slop: Float,
+        hasX: Boolean,
+        hasY: Boolean,
+        hasSheet: Boolean,
+        nextSample: (start: Int, axes: Int) -> Crossing?,
+    ): Crossing {
+        var axes = openAxes
+        var unowned: Crossing? = null
+        var sample: Crossing? = first
+        while (sample != null) {
+            val h = sample.sampleIndex
+            for (attempt in 0..1) {
+                val c = sample.onAxes(axes, slop) ?: break
+                when (decideScroll(c, hasX, hasY, hasSheet)) {
+                    DECIDE_THEIRS -> return c
+                    DECIDE_HORIZONTAL, DECIDE_VERTICAL -> return c.disarm()
+                }
+                if (c.directionMask() == 0 || !c.dx.isFinite() || !c.dy.isFinite()) break
+                if (unowned == null) unowned = c.unowned()
+                axes = axes and c.axis.inv()
+            }
+            sample = nextSample(h + 1, axes)
+        }
+        return unowned ?: first
     }
 
     /** Hosted axes can keep yieldable claims. A view that keeps the drag also gets it over a sheet (LLP 1133.008 D8). */

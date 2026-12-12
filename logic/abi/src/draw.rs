@@ -8,31 +8,37 @@
 //! surface name, arguments (a value list), authored names (a string list),
 //! the frame (time, mounted, cause bits, width, height, pixel width and
 //! height, scale), the canvas node's `currentColor` (`u8` flag, then r, g,
-//! b as `u8` and alpha as `f64`) and a final `u8` of flags. Bit 0 is `rtl`,
-//! bit 1 is `display-p3` and bit 2 means the host reads the draw's notes.
+//! b as `u8` and alpha as `f64`) and a `u8` of flags. Bit 0 is `rtl`,
+//! bit 1 is `display-p3`, bit 2 means the host reads the draw's notes, and
+//! bit 3 means the host exchanges image handles (the request appends a count
+//! of decoded `(src, width, height)` entries, and the reply appends a count
+//! of image handle strings the draw asked for).
 //!
 //! A reply (op 5) carries the lists (a count, then bytes each), a `u8` that
 //! is 1 to request another frame and 0 otherwise, and a `u8` indicating a
 //! throw, followed by its message if present. If request bit 2 is set, the
-//! draw's notes (a count, then strings) follow the throw. Retirement replies
-//! carry a zero list count and two zero bytes.
+//! draw's notes (a count, then strings) follow the throw; if request bit 3 is
+//! set, the requested image handles (a count, then strings) follow. Retirement
+//! replies carry a zero list count and two zero bytes.
 
 use super::{bytes, end, error, finish, header, read_bytes, reader};
 use exact_plan::{bytes::Reader, Value};
 use exact_runner::exact_canvas::{
-    font::Estimate, Causes, Context2d, Env, Frame, ImageSlot, RawMetrics, Rgba, TextEngine, TextRun,
+    font::Estimate, Causes, Context2d, Env, Frame, ImageSlot, Images, RawMetrics, Rgba, TextEngine,
+    TextRun,
 };
 use exact_runner::{DataSource, DrawReply, DrawRequest, Drawn};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 /// The draw export's version: 2 keeps the recorders in the session and
-/// returns the draw's notes to a host that asks.
+/// returns the draw's notes and image requests to a host that asks.
 pub const DRAW_ABI: u32 = 2;
 
 const NOTES: u8 = 1 << 2;
+const IMAGES: u8 = 1 << 3;
 const TEXT_NOTED: u8 = 1;
 const IMAGE_NOTED: u8 = 2;
 const TEXT_ESTIMATE: &str =
@@ -47,9 +53,9 @@ const IMAGE_UNAVAILABLE: &str =
 #[derive(Default)]
 struct Recorders(Vec<(u64, u32, Context2d, u8)>);
 
-/// The module's text engine. No platform text engine or image table crosses
-/// this seam (LLP 1056 D8, D9), so it measures as [`Estimate`] does and
-/// records that a draw asked, for the reply to say.
+/// The module's text engine. No platform text engine crosses this seam
+/// (LLP 1056 D8), so it measures as [`Estimate`] does and records that a
+/// draw asked, for the reply to say.
 #[derive(Default)]
 struct TrackedEstimate(AtomicBool);
 
@@ -57,6 +63,28 @@ impl TextEngine for TrackedEstimate {
     fn measure(&self, run: &TextRun<'_>) -> RawMetrics {
         self.0.store(true, Ordering::Relaxed);
         Estimate.measure(run)
+    }
+}
+
+/// Host-supplied decoded image sizes for one draw, recording every handle the
+/// draw asked for so the host can decode missing handles and renew `app:/`
+/// subscriptions.
+struct DrawImages {
+    known: Vec<(String, (u32, u32))>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Images for DrawImages {
+    fn size(&self, _canvas: u64, src: &str) -> Option<(u32, u32)> {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        if !asked.iter().any(|s| s == src) {
+            asked.push(src.to_string());
+        }
+        drop(asked);
+        self.known
+            .iter()
+            .find(|(s, (w, h))| s == src && *w > 0 && *h > 0)
+            .map(|(_, size)| *size)
     }
 }
 
@@ -201,6 +229,19 @@ impl<D: DataSource> super::Session<D> {
         let flags = r.u8().map_err(error)?;
         let (rtl, p3) = (flags & 1 == 1, flags & 2 == 2);
         let wants_notes = flags & NOTES != 0;
+        let wants_images = flags & IMAGES != 0;
+        let known_images = if wants_images {
+            (0..r.count().map_err(error)?)
+                .map(|_| {
+                    Ok((
+                        r.string().map_err(error)?,
+                        (r.u32().map_err(error)?, r.u32().map_err(error)?),
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            Vec::new()
+        };
         end(&r)?;
         let recorders = self
             .recorders
@@ -221,7 +262,16 @@ impl<D: DataSource> super::Session<D> {
         }
         let (_, _, ctx, noted) = slot;
         let text = wants_notes.then(|| Arc::new(TrackedEstimate::default()));
-        let images = ImageSlot::default();
+        let draw_images = wants_images.then(|| {
+            Arc::new(DrawImages {
+                known: known_images,
+                asked: Mutex::new(Vec::new()),
+            })
+        });
+        let images: ImageSlot = match &draw_images {
+            Some(table) => Arc::new(Mutex::new(Some(table.clone() as Arc<dyn Images>))),
+            None => ImageSlot::default(),
+        };
         ctx.set_env(Env {
             canvas,
             text: text
@@ -284,7 +334,8 @@ impl<D: DataSource> super::Session<D> {
                 *noted |= TEXT_NOTED;
                 reply.notes.push(TEXT_ESTIMATE.into());
             }
-            if *noted & IMAGE_NOTED == 0
+            if !wants_images
+                && *noted & IMAGE_NOTED == 0
                 && images.lock().unwrap_or_else(|e| e.into_inner()).is_some()
             {
                 *noted |= IMAGE_NOTED;
@@ -293,6 +344,13 @@ impl<D: DataSource> super::Session<D> {
             w.u32(reply.notes.len() as u32);
             for note in &reply.notes {
                 w.string(note);
+            }
+        }
+        if let Some(table) = draw_images {
+            let asked = table.asked.lock().unwrap_or_else(|e| e.into_inner());
+            w.u32(asked.len() as u32);
+            for src in asked.iter() {
+                w.string(src);
             }
         }
         self.output = finish(w)?;

@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { chromium, suiteBrowser, webkitHome } from '../../scripts/agent-launch.mjs';
 import * as playwright from 'playwright-core';
 import { engineTests } from '../../scripts/coverage.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // A render has no launch locale: it reads the base table, whose name and direction are the page's `lang` and `dir`
 // (LLP 1060 D4), as the native render host writes them (host/render/src/page.rs). The manifest's `lang` is the page's
@@ -64,6 +65,72 @@ for (const [name, manifest, files, lang, dir, text] of CASES) test(`a JavaScript
       expect(html).not.toMatch(/<link\b[^>]*rel="modulepreload"[^>]*href="\.?\/app\.js"/);
     }
   });
+}, 60000);
+
+// A no-table `--plan` follows the plan's `manifest_lang()` on `<html>`, matching `exactPage().lang`
+// even when the app manifest or shell HTML declares a different language (#2794).
+test('a JavaScript render of a no-table --plan follows the plan manifest_lang over a differing shell', async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(import.meta.dir, '../..');
+  const compiler = resolve(process.env.CARGO_TARGET_DIR ?? resolve(root, 'target'), 'debug', process.platform === 'win32' ? 'contract.exe' : 'contract');
+  const work = mkdtempSync(resolve(root, 'target/render-plan-lang-test-'));
+  try {
+    const source = `shape Page
+  lang: string
+  dir: string
+
+routes nav
+  home "/" render=build
+
+component App
+  resource page = exactPage() as shape Page
+  view
+    main
+      text \`\${page.lang}|\${page.dir}\` testId="hello"
+`;
+    for (const [label, planManifestLang, hostLang, shellLang, wantLang] of [
+      ['default-en plan against pt-BR shell', undefined, 'pt-BR', 'pt-BR', 'en'],
+      ['pt-BR plan against en shell', 'pt-BR', 'en', 'en', 'pt-BR'],
+    ]) {
+      const srcDir = resolve(work, label.replace(/\W+/g, '-') + '-src');
+      const hostDir = resolve(work, label.replace(/\W+/g, '-') + '-host');
+      mkdirSync(srcDir, { recursive: true });
+      mkdirSync(hostDir, { recursive: true });
+      writeFileSync(resolve(srcDir, 'app.json'), JSON.stringify({
+        name: 'Plan Lang', app: { id: 'test.plan-lang', name: 'Plan Lang' }, host: { web: {} },
+        ...(planManifestLang ? { lang: planManifestLang } : {}),
+      }));
+      writeFileSync(resolve(srcDir, 'app.contract'), source);
+      const planOut = resolve(srcDir, 'app.plan');
+      const compiled = Bun.spawnSync([compiler, 'build', resolve(srcDir, 'app.contract'), '-o', planOut], { cwd: root });
+      expect(compiled.exitCode, compiled.stderr.toString()).toBe(0);
+
+      writeFileSync(resolve(hostDir, 'app.json'), JSON.stringify({
+        name: 'Plan Lang', lang: hostLang, app: { id: 'test.plan-lang', name: 'Plan Lang' }, host: { web: {} },
+      }));
+      const dist = resolve(hostDir, 'dist');
+      const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', 'plan-lang', '--plan', planOut, '--out', dist, '--render', 'js'], {
+        cwd: root, env: { ...process.env, EXACT_APP_DIR: hostDir }, stdout: 'pipe', stderr: 'pipe',
+      });
+      const [status, stdout, stderr] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
+      expect({ label, status, error: status ? stdout + stderr : '' }).toEqual({ label, status: 0, error: '' });
+
+      const built = readFileSync(resolve(dist, 'index.html'), 'utf8');
+      expect([opening(built), said(built)], label).toEqual([`<html lang="${wantLang}" dir="ltr">`, `${wantLang}|ltr`]);
+
+      // Even if shell.html carries a different `<html lang>` attribute, streamed and buffered SSR follow the plan.
+      const shellPath = resolve(dist, 'shell.html');
+      const differingShell = readFileSync(shellPath, 'utf8').replace(/<html[^>]*>/, `<html lang="${shellLang}">`);
+      writeFileSync(shellPath, differingShell);
+      const page = pageServer(dist, undefined, () => {});
+      const streamed = await page('/', h => ({ 'sec-fetch-dest': 'document' })[h]);
+      expect(streamed.body).toBeInstanceOf(ReadableStream);
+      const flushed = await new Response(streamed.body).text();
+      expect([opening(flushed), said(flushed)], `${label} streamed`).toEqual([`<html lang="${wantLang}" dir="ltr">`, `${wantLang}|ltr`]);
+      const whole = await page('/?whole', () => undefined);
+      expect([opening(whole.body), said(whole.body)], `${label} buffered`).toEqual([`<html lang="${wantLang}" dir="ltr">`, `${wantLang}|ltr`]);
+    }
+  } finally { rmSync(work, { recursive: true, force: true }); }
 }, 60000);
 
 test('a request page with strings is kept unless its source draws a random number', async () => {
@@ -525,3 +592,48 @@ engineTest.chromium('under the agent a page past its language deadline waits for
     } finally { release.resolve(); await browser.close(); server.stop(true); }
   });
 }, 60000);
+
+test('languageHead clears exact.ready when its entry import rejects so a later interaction can retry', async () => {
+  const root = resolve(import.meta.dir, '../..');
+  const stage = mkdtempSync(resolve(root, 'target/language-head-test-'));
+  const saved = Object.fromEntries(['document', 'localStorage', 'navigator', 'exact', 'performance'].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]));
+  try {
+    for (const file of ['language-assets.js', 'fetch-table.js']) {
+      writeFileSync(resolve(stage, file), readFileSync(resolve(import.meta.dir, file)));
+    }
+    writeFileSync(resolve(stage, 'sha256.js'), readFileSync(resolve(import.meta.dir, '../web/sha256.js')));
+    writeFileSync(resolve(stage, 'strings.js'), 'export const LocaleSlot = "#locale";\n');
+    writeFileSync(resolve(stage, 'rt.js'), 'export const Chosen = null, strings = () => {}, locale = () => "en", commit = () => {}, stood = () => {}, say = () => {}, inflight = { n: 0 }, journal = [], resolvedLocale = () => "en", W = 0, R = 0, Resources = [];\n');
+    writeFileSync(resolve(stage, 'mount.js'), 'export const adoptAll = () => {}, checkpoint = () => null;\n');
+    const { languageHead } = await import(resolve(stage, 'language-assets.js'));
+    const style = {
+      props: new Map(),
+      getPropertyValue: k => style.props.get(k)?.[0] ?? '',
+      getPropertyPriority: k => style.props.get(k)?.[1] ?? '',
+      setProperty: (k, v, p = '') => style.props.set(k, [v, p]),
+    };
+    let onReady;
+    globalThis.exact = {};
+    globalThis.localStorage = { getItem: () => '"de"' };
+    globalThis.navigator = { language: 'en-US' };
+    globalThis.document = {
+      baseURI: 'file://' + stage + '/',
+      documentElement: { lang: 'en', dir: 'ltr', inert: false, style },
+      head: { append() {} },
+      createElement: () => ({}),
+      addEventListener: (name, fn) => { if (name === 'DOMContentLoaded') onReady = fn; },
+    };
+    languageHead([['en', null], ['de', null]], 'exact.state.#locale', './missing-entry-never-exists.js');
+    expect(typeof onReady).toBe('function');
+    onReady();
+    expect(globalThis.exact.ready).toBeDefined();
+    await Promise.resolve(globalThis.exact.ready).catch(() => {});
+    await new Promise(r => setTimeout(r, 0));
+    expect(globalThis.exact.ready).toBeUndefined();
+    expect(globalThis.document.documentElement.inert).toBe(false);
+    expect(globalThis.exact.journal.some(line => line.includes('adoption failed:'))).toBe(true);
+  } finally {
+    for (const [k, d] of Object.entries(saved)) { if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]; }
+    rmSync(stage, { recursive: true, force: true });
+  }
+});

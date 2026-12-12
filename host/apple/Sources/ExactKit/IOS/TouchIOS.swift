@@ -36,6 +36,7 @@ public final class ExactWindow: UIWindow {
         // press's focus handoff of the session it lands in before anything
         // hears it (PressHandoffIOS); one landing in none, every session's.
         for touch in event.allTouches ?? [] where event.type == .touches && touch.phase == .began {
+            Presenter.noteTouchDown(touch)
             let sessions = ExactApp.shared.sessions
             let owners = touch.view.map { view in sessions.filter { $0.presenter.mounts(view) } } ?? []
             for session in owners.isEmpty ? sessions : owners { session.presenter.supersedePress() }
@@ -459,7 +460,11 @@ extension Agent {
     func keyboardBox() -> CGRect? {
         #if os(iOS)
         guard let container = presenter.keyboardContainer, presenter.keyboardGuideTop(in: container) != nil else { return nil }
-        let frame = (container as? ExactView)?.keyboardGuideFrame ?? container.keyboardLayoutGuide.layoutFrame
+        // Aim at the same keyboard the agent reports, falling back to the local guide until a sample is available
+        let sampled = container.window.flatMap { window in
+            KeyboardSampleIOS.existing(in: window)?.sample.map { container.convert($0.frame, from: window) }
+        }
+        let frame = sampled ?? (container as? ExactView)?.keyboardGuideFrame ?? container.keyboardLayoutGuide.layoutFrame
         let vp = presenter.viewport, r = container.convert(frame, to: vp)
         return r.offsetBy(dx: -vp.pageOrigin.x, dy: -vp.pageOrigin.y)
         #else

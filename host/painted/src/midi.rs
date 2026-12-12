@@ -8,7 +8,7 @@ use exact_runner::{DataSource, Timed};
 
 impl<D: DataSource> Host<D> {
     /// Hand Android its sound operations; MIDI has no executor here.
-    pub(super) fn drain_outputs(&mut self) {
+    pub(crate) fn drain_outputs(&mut self) {
         self.sound.take(self.runner.take_sounds());
         drop(self.runner.take_midi());
     }

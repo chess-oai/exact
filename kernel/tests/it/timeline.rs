@@ -107,6 +107,12 @@ fn the_rows_are_css_text_and_refuse_what_is_not_their_grammar() {
         (StyleId::AnimationTimeline, "view(20%)", "view(20%)"),
         (StyleId::AnimationRange, "0px", "0px normal"),
         (StyleId::AnimationRange, "0% 100%", "normal"),
+        (StyleId::AnimationRange, "10px 10px", "10px 10px"),
+        (
+            StyleId::AnimationRange,
+            "exit 0% exit 0%",
+            "exit 0% exit 0%",
+        ),
         (
             StyleId::AnimationRange,
             "exit -100% exit 0%",
@@ -135,8 +141,6 @@ fn the_rows_are_css_text_and_refuse_what_is_not_their_grammar() {
         (StyleId::DragTimeline, "--dismiss y x"),
         (StyleId::AnimationTimeline, "scroll(far)"),
         (StyleId::AnimationTimeline, "--a, --b"),
-        (StyleId::AnimationRange, "10px 10px"),
-        (StyleId::AnimationRange, "exit 0% exit 0%"),
         (StyleId::AnimationRange, "exit 1em"),
         (StyleId::AnimationRange, "-300 300px"),
         (StyleId::TimelineScope, "--a --b"),

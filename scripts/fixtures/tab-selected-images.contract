@@ -1,0 +1,27 @@
+// Two image-only tabs whose raster names a selected picture beside it: one
+// keeps its own colours, one takes the bar's tint. UIKit's bar draws the
+// unselected picture in `image` and the selected one in `selectedImage`, so
+// its Liquid Glass selection can cross-fade between them. The last tab is the
+// search tab, so a phone builds the bar from `UITab`s (LLP 1141.002 D2).
+routes nav
+  tab outline "/"
+  tab tinted "/tinted"
+  tab find "/find"
+
+component TabSelectedImages
+  action pick(name: string)
+    nav = select(nav, name)
+  view
+    main navigationKey=`${top(nav).id}` testId="app" width="100%" height="100%" display="flex" flex-direction="column"
+      column flex=1 min-height=0 position="relative"
+        for t in nav.tabs key=t.name
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0
+            for e in t.stack key=e.id
+              column navigationKey=`${e.id}` testId=`route-${e.name}` position="absolute" inset=0
+                text e.name
+      row role="tablist" testId="tabs"
+        button role="tab" aria-controls="panel-outline" aria-selected=(nav.tab == "outline") press=pick("outline") testId="tab-outline" flex=1 aria-label="Outline"
+          image "assets/tab-outline.png" selected-image="assets/tab-outline-selected.png" -exact-symbol-rendering="multicolor"
+        button role="tab" aria-controls="panel-tinted" aria-selected=(nav.tab == "tinted") press=pick("tinted") testId="tab-tinted" flex=1 aria-label="Tinted"
+          image "assets/tab-tinted.png" selected-image="assets/tab-tinted-selected.png"
+        button role="tab" rel="search" aria-controls="panel-find" aria-selected=(nav.tab == "find") press=pick("find") testId="tab-find" flex=1 aria-label="Search"

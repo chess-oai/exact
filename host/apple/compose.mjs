@@ -925,12 +925,17 @@ function swiftRun(args, cwd) {
 export function lockSwiftPackages(app) {
   const cache = { snapshots: new Map(), manifests: new Map(), traitChecks: [] };
   const graph = appSwiftPackageGraph(app, [], undefined, cache);
-  if (!graph.length) return null;
+  const lock = resolve(app.dir, 'Package.resolved');
+  if (!graph.length) {
+    if (!existsSync(lock)) return null;
+    rmSync(lock);
+    return `${lock}: removed (no Swift packages)`;
+  }
   const dir = resolve(swiftRoot(app), 'resolve');
   mkdirSync(resolve(dir, 'Sources'), { recursive: true });
   writeFileSync(resolve(dir, 'Sources/Resolve.swift'), 'public enum ExactResolve {}\n');
   writeFileSync(resolve(dir, 'Package.swift'), swiftManifest(graph, 'ExactResolve', graph));
-  const lock = resolve(app.dir, 'Package.resolved'), generated = resolve(dir, 'Package.resolved');
+  const generated = resolve(dir, 'Package.resolved');
   const remote = graph.some(p => p.url);
   if (remote && existsSync(lock)) copyFileSync(lock, generated);
   if (!remote) rmSync(generated, { force: true });

@@ -4,7 +4,9 @@
 use exact_kernel::{NodeRef, NodeType, StyleId, StyleMask, StyleProps};
 use exact_plan::{NodesId, Plan};
 use exact_runner::bridge;
-use exact_web::host::template::{button_size_words, is_native_button, mark_padding, Parts};
+use exact_web::host::template::{
+    button_size_words, is_native_button, mark_padding, media_face_rows, Parts,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 
@@ -74,17 +76,20 @@ impl Table {
                 if decls.is_empty() {
                     continue;
                 }
+                let selector = format!("#exact-root#exact-root [data-exact-media=\"{id}\"]");
                 if in_use {
                     let use_sel = crate::svg_use::SELECTOR;
                     let _ = write!(
                         out,
-                        "@media {cond}{{#exact-root#exact-root [data-exact-media=\"{id}\"],{use_sel}[data-exact-media=\"{id}\"]{{{decls}}}}}"
+                        "@media {cond}{{{selector},{use_sel}[data-exact-media=\"{id}\"]{{{decls}}}}}"
                     );
                 } else {
-                    let _ = write!(
-                        out,
-                        "@media {cond}{{#exact-root#exact-root [data-exact-media=\"{id}\"]{{{decls}}}}}"
-                    );
+                    let _ = write!(out, "@media {cond}{{{selector}{{{decls}}}}}");
+                }
+                if decls.contains("outline-style:revert;") {
+                    out.push_str(&exact_web::host::template::media_outline_revert_rules(
+                        cond, &selector,
+                    ));
                 }
                 if *is_root {
                     let canvas = crate::canvas::rule(decls);
@@ -98,36 +103,36 @@ impl Table {
     }
 }
 
-/// Whether node `i` has any dynamic binding (excluding text-only when `only_text`) or `@media` rule.
-pub(crate) fn has_dynamic_or_media(plan: &Plan, i: usize, only_text: bool) -> bool {
-    !plan.media_for(NodesId(i as u32)).is_empty()
-        || plan
-            .nodes
-            .get(i)
-            .unwrap()
-            .bindings
-            .iter()
-            .map(|b| plan.binding(b))
-            .any(|b| {
-                crate::style::literal(plan, plan.code(b.expr)).is_none()
-                    && !(only_text
-                        && b.kind == exact_plan::BindingKind::Prop
-                        && b.id == exact_kernel::PropId::Text as u16)
-                    && (only_text || b.kind == exact_plan::BindingKind::Style)
-            })
+/// Style rows that write the same CSS property in a `@media` cascade
+/// (`Top`/`AnchorTop` -> `top`, `Bottom`/`AnchorBottom` -> `bottom`).
+fn cascade_peer(style: StyleId) -> Option<StyleId> {
+    match style {
+        StyleId::Top => Some(StyleId::AnchorTop),
+        StyleId::AnchorTop => Some(StyleId::Top),
+        StyleId::Bottom => Some(StyleId::AnchorBottom),
+        StyleId::AnchorBottom => Some(StyleId::Bottom),
+        _ => None,
+    }
+}
+
+fn same_cascade_row(a: StyleId, b: StyleId) -> bool {
+    a == b || cascade_peer(a) == Some(b)
 }
 
 /// Populate `parts.media` for plan node `node_idx` from `plan.media`, lowering each rule's
-/// literal style rows through `exact_web::css::css_text_relative` (preserving theme sentinels
-/// for `modes.rs` substitution and explicit CSS-wide keywords like `unset`).
+/// literal style rows through `exact_web::css::css_text_relative_media` (preserving theme sentinels
+/// for `modes.rs` substitution, explicit CSS-wide keywords like `unset`, and press-timing rows
+/// for the node's `:active` press properties).
 ///
-/// A native button's rule also says each size or padding word its rows write, a clear included,
-/// as `--exact-said-<word>: ;`. neutral.css reads that token as it reads the marks `element.rs`
-/// writes for a literal row: an attribute cannot follow the window's width.
+/// A native button's rule also carries its semantic face layout tokens (`media_face_rows`) and
+/// says each size or padding word its rows write, a clear included, as `--exact-said-<word>: ;`.
+/// neutral.css reads that token as it reads the marks `element.rs` writes for a literal row: an
+/// attribute cannot follow the window's width.
 pub(crate) fn populate(
     plan: &Plan,
     node_idx: usize,
     node: NodeRef<'_>,
+    bound_press: StyleMask,
     parts: &mut Parts,
 ) -> Result<(), String> {
     let rows = plan.media_for(NodesId(node_idx as u32));
@@ -135,6 +140,14 @@ pub(crate) fn populate(
         return Ok(());
     }
     let native_button = is_native_button(node.node_type, node.props);
+    let mut node_press = bound_press;
+    for (id, _) in exact_web::css::PRESS_ROWS {
+        if node.style.mask.has(id)
+            && (id != StyleId::PressScale || exact_web::css::press_composes(node.style))
+        {
+            node_press.set(id);
+        }
+    }
     let fonts = exact_web::host::template::font_names(plan);
     let keyframes = bridge::keyframes(plan);
     for m in rows {
@@ -151,6 +164,9 @@ pub(crate) fn populate(
                 let style = StyleId::from_bit(row.id as u32);
                 if let Some(style) = style {
                     patch.clear(StyleMask::of(style));
+                    if let Some(peer) = cascade_peer(style) {
+                        patch.clear(StyleMask::of(peer));
+                    }
                 }
                 if let Some(style) =
                     style.filter(|s| exact_web::css::browserless_form(*s).is_none())
@@ -158,14 +174,17 @@ pub(crate) fn populate(
                     // An empty value clears as `unset` does: a declaration
                     // with no value is invalid, and the browser drops it.
                     let kw = (v.as_str().map(str::trim)).filter(|kw| !kw.is_empty());
-                    clears.retain(|(c, _)| *c != style);
+                    clears.retain(|(c, _)| !same_cascade_row(*c, style));
                     clears.push((style, kw.unwrap_or("unset").to_string()));
                 }
                 style
             } else {
                 let style = bridge::set_binding_style(&mut patch, &row, &v, plan)
                     .map_err(|e| format!("node {node_idx}: `@media` style error: {e:?}"))?;
-                clears.retain(|(c, _)| *c != style);
+                if let Some(peer) = cascade_peer(style) {
+                    patch.clear(StyleMask::of(peer));
+                }
+                clears.retain(|(c, _)| !same_cascade_row(*c, style));
                 Some(style)
             };
             if let Some(style) = style.filter(|_| native_button && row.written) {
@@ -174,7 +193,8 @@ pub(crate) fn populate(
         }
         let _ = keyframes.resolve(&mut patch.animation);
         let _ = keyframes.resolve(&mut patch.rare.exit_animation);
-        let (mut css, skipped) = exact_web::css::css_text_relative(&patch, &fonts);
+        let (mut css, skipped) =
+            exact_web::css::css_text_relative_media(&patch, &fonts, node_press);
         // A rule's forms with no browser counterpart are warned for with the node's own (LLP 1123 D17)
         (parts.skipped).extend(
             (skipped.into_iter())
@@ -194,6 +214,7 @@ pub(crate) fn populate(
         {
             css.push_str("--exact-touch-floor:initial;");
         }
+        let cleared_ids: Vec<StyleId> = clears.iter().map(|(style, _)| *style).collect();
         for (style, _) in &clears {
             patch.written.set(*style);
         }
@@ -202,16 +223,36 @@ pub(crate) fn populate(
                 StyleId::ControlSize | StyleId::ControlCornerStyle => {
                     css.push_str(&crate::style::clear_css(style, false, false));
                 }
+                StyleId::Scale if node_press.has(StyleId::PressScale) => {
+                    css.push_str("--exact-scale:1;--exact-scale-y:1;");
+                }
                 _ => {
                     let property = exact_web::css::inline_side(&patch, style)
                         .map_or_else(|| crate::style::css_property(style), String::from);
-                    let _ = write!(css, "{property}:{kw};");
+                    let value = match style {
+                        // `outline-style: unset` computes to `none` and hides the UA `:focus-visible`
+                        // ring; `revert` restores the browser's ring over a base `outline="none"`.
+                        StyleId::OutlineStyle => "revert",
+                        StyleId::TextDecorationColor => {
+                            "var(--exact-decoration-current,currentcolor)"
+                        }
+                        _ => kw.as_str(),
+                    };
+                    let _ = write!(css, "{property}:{value};");
+                    if style == StyleId::ObjectFit {
+                        css.push_str("--exact-tint-size:100% 100%;");
+                    }
+                    if style == StyleId::Transition && !node_press.is_empty() {
+                        css.push_str("--exact-press-timing:initial;");
+                    }
                 }
             }
         }
         if native_button {
+            media_face_rows(&patch, &cleared_ids, &mut css);
             for word in button_size_words(written) {
-                let _ = write!(css, "--exact-said-{word}: ;");
+                let value = if word == "max-width" { "anywhere" } else { " " };
+                let _ = write!(css, "--exact-said-{word}:{value};");
             }
         }
         parts.media.push((m.to_css(), css));
@@ -219,59 +260,135 @@ pub(crate) fn populate(
     Ok(())
 }
 
-/// Appends to each bare button's `@media` rules the copies of their inline
-/// padding that a checked menu's mark column reads (`mark_padding`), as its
-/// class carries them, and projects `font-size` on `select`/`input` controls
-/// that declare `-exact-control-size` (clamping authored sizes to
+/// Rewrites each `dst` custom-property copy in `css` to match the final `src`
+/// declaration after `modes.rs` substitutes `var()` into `calc()` expressions.
+/// When `append_missing` is true, appends copies that were not yet present.
+/// When `skip_wide` is true, leaves CSS-wide clears (`unset`/`initial`/…) alone
+/// so an unregistered custom property keeps its explicit `initial` reset.
+fn refresh_copies(css: &mut String, pairs: &[(&str, &str)], append_missing: bool, skip_wide: bool) {
+    let mut updated = Vec::new();
+    for &(src, dst) in pairs {
+        if let Some(value) = css
+            .split(';')
+            .rev()
+            .find_map(|decl| decl.strip_prefix(src))
+            .filter(|v| {
+                !skip_wide
+                    || !matches!(
+                        v.trim(),
+                        "unset" | "initial" | "inherit" | "revert" | "revert-layer"
+                    )
+            })
+        {
+            updated.push((dst, value.to_string()));
+        }
+    }
+    if updated.is_empty() {
+        return;
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut seen = vec![false; updated.len()];
+    for decl in css.split_inclusive(';') {
+        if let Some((i, (dst, value))) = updated
+            .iter()
+            .enumerate()
+            .find(|(_, (dst, _))| decl.starts_with(dst))
+        {
+            seen[i] = true;
+            out.push_str(dst);
+            out.push_str(value);
+            out.push(';');
+        } else {
+            out.push_str(decl);
+        }
+    }
+    if append_missing {
+        for (is_seen, (dst, value)) in seen.into_iter().zip(updated) {
+            if !is_seen {
+                out.push_str(dst);
+                out.push_str(&value);
+                out.push(';');
+            }
+        }
+    }
+    *css = out;
+}
+
+/// Refreshes bare buttons' inline padding copies (for a checked menu's mark
+/// column, `mark_padding`) on both their base class and `@media` rules, keeps
+/// native buttons' `--exact-button-*-gap` copies in sync with rewritten gap
+/// declarations, and projects `font-size` on `select`/`input` controls that
+/// declare `-exact-control-size` (clamping authored sizes to
 /// `--exact-control-floor` and yielding implied sizes to
 /// `--exact-control-size-used`, LLP 1069.011.001 D8, LLP 1104 D3). Runs after
-/// a development build writes its tokens' `var()`s (`modes.rs`).
+/// `modes.rs` writes its tokens' `var()`s.
 pub(crate) fn mark(plan: &Plan, parts: &mut [Option<Parts>]) {
+    const MARK_PADDING: [(&str, &str); 3] = [
+        ("padding-left:", "--exact-padding-left:"),
+        ("padding-right:", "--exact-padding-right:"),
+        ("padding-inline-start:", "--exact-padding-inline-start:"),
+    ];
+    const BUTTON_GAP: [(&str, &str); 2] = [
+        ("row-gap:", "--exact-button-row-gap:"),
+        ("column-gap:", "--exact-button-column-gap:"),
+    ];
     debug_assert_eq!(plan.nodes.len(), parts.len(), "one part per node");
     for (i, (node, p)) in plan.nodes.iter().zip(parts).enumerate() {
-        if let Some(part) = p.as_mut() {
-            if matches!(part.tag.as_str(), "input" | "select")
-                && exact_web::css::control_size::has_control_size(plan, NodesId(i as u32))
-            {
-                let written_font = node
-                    .bindings
-                    .iter()
-                    .map(|b| plan.binding(b))
-                    .filter(|b| {
-                        b.kind == exact_plan::BindingKind::Style
-                            && b.id == StyleId::FontSize as u16
-                            && crate::style::binding_literal(plan, b).is_some()
-                    })
-                    .last()
-                    .is_some_and(|b| b.written);
-                part.css = exact_web::css::control_size::control_font_size(&part.css, written_font);
+        let Some(part) = p.as_mut() else {
+            continue;
+        };
+        if matches!(part.tag.as_str(), "input" | "select")
+            && exact_web::css::control_size::has_control_size(plan, NodesId(i as u32))
+        {
+            let written_font = node
+                .bindings
+                .iter()
+                .map(|b| plan.binding(b))
+                .filter(|b| {
+                    b.kind == exact_plan::BindingKind::Style
+                        && b.id == StyleId::FontSize as u16
+                        && crate::style::binding_literal(plan, b).is_some()
+                })
+                .last()
+                .is_some_and(|b| b.written);
+            part.css = exact_web::css::control_size::control_font_size(&part.css, written_font);
+            for (_, decls) in &mut part.media {
+                *decls = exact_web::css::control_size::clamp_font_size(decls);
+            }
+        }
+        match NodeType::from_wire(node.node_type) {
+            Some(NodeType::Pressable) => {
+                refresh_copies(&mut part.css, &MARK_PADDING, true, false);
                 for (_, decls) in &mut part.media {
-                    *decls = exact_web::css::control_size::clamp_font_size(decls);
+                    let copies = mark_padding(decls);
+                    let start = copies.contains("--exact-padding-inline-start:");
+                    let both = copies.contains("--exact-padding-left:")
+                        && copies.contains("--exact-padding-right:");
+                    // A rule names its pair's sides one way (`exact_web::css::inline_side`).
+                    debug_assert!(!(start && both), "{decls}");
+                    decls.push_str(&copies);
+                    // neutral.css reads a physical side's copy before the logical
+                    // start's, so a rule voids the copies of the other form that the
+                    // class or an earlier rule wrote. A logical start then holds in
+                    // either direction, and a clear of both physical sides leaves the
+                    // mark the sheet's padding, as the same clear alone does.
+                    if start {
+                        decls.push_str(
+                            "--exact-padding-left:initial;--exact-padding-right:initial;",
+                        );
+                    }
+                    if both {
+                        decls.push_str("--exact-padding-inline-start:initial;");
+                    }
                 }
             }
-        }
-        if NodeType::from_wire(node.node_type) != Some(NodeType::Pressable) {
-            continue;
-        }
-        for (_, decls) in p.iter_mut().flat_map(|p| &mut p.media) {
-            let copies = mark_padding(decls);
-            let start = copies.contains("--exact-padding-inline-start:");
-            let both = copies.contains("--exact-padding-left:")
-                && copies.contains("--exact-padding-right:");
-            // A rule names its pair's sides one way (`exact_web::css::inline_side`).
-            debug_assert!(!(start && both), "{decls}");
-            decls.push_str(&copies);
-            // neutral.css reads a physical side's copy before the logical
-            // start's, so a rule voids the copies of the other form that the
-            // class or an earlier rule wrote. A logical start then holds in
-            // either direction, and a clear of both physical sides leaves the
-            // mark the sheet's padding, as the same clear alone does.
-            if start {
-                decls.push_str("--exact-padding-left:initial;--exact-padding-right:initial;");
+            Some(NodeType::Control) if part.props.contains_key("data-button-style") => {
+                refresh_copies(&mut part.css, &BUTTON_GAP, false, true);
+                for (_, decls) in &mut part.media {
+                    refresh_copies(decls, &BUTTON_GAP, false, true);
+                }
             }
-            if both {
-                decls.push_str("--exact-padding-inline-start:initial;");
-            }
+            _ => {}
         }
     }
 }
@@ -670,6 +787,38 @@ component App
     }
 
     #[test]
+    fn media_outline_unset_emits_revert_and_decoration_color_unset_uses_decoration_current() {
+        let plan = contract::compile(
+            r##"component App
+  action go
+    let x = 0
+  view
+    column
+      button "Go" appearance="none" outline="none" text-decoration-color="#0000ff" press=go
+        @media (min-width: 600px)
+          outline="unset"
+          text-decoration-color="unset"
+"##,
+        )
+        .unwrap();
+        let css = crate::emit::emit(&plan, false, false).unwrap().css;
+        let media = &css[css.find("@media (min-width:600px)").expect(&css)..];
+        assert!(media.contains("outline-style:revert;"), "{media}");
+        assert!(
+            media.contains(
+                "[data-exact-media=\"1\"]:where([data-exact-held~=focus-visible]:not(:focus-visible)"
+            ),
+            "held focus-visible companion rule missing: {media}"
+        );
+        assert!(media.contains("outline-style:auto;"), "{media}");
+        assert!(!media.contains("outline-style:unset"), "{media}");
+        assert!(
+            media.contains("text-decoration-color:var(--exact-decoration-current,currentcolor);"),
+            "{media}"
+        );
+    }
+
+    #[test]
     fn media_control_size_clear_and_medium_project_custom_properties() {
         let plan = contract::compile(
             r#"component App
@@ -699,5 +848,309 @@ component App
             media.contains("--exact-control-font-size:1rem;--exact-touch-floor:initial;"),
             "medium must set 1rem and clear touch-floor: {media}"
         );
+    }
+
+    #[test]
+    fn native_button_media_emits_face_layout_rows_and_resets_base_overrides() {
+        let plan = contract::compile(
+            r#"component App
+  view
+    column
+      button testId="to-column"
+        @media (min-width: 900px)
+          flex-direction="column"
+          gap=4
+          text-align="left"
+          white-space="nowrap"
+        image "symbol:star"
+        text "Star"
+      button testId="to-row" flex-direction="column" white-space="nowrap" text-align="left" gap=6
+        @media (min-width: 900px)
+          flex-direction="row"
+          white-space="normal"
+          text-align="unset"
+          gap="unset"
+        image "symbol:star"
+        text "Star"
+"#,
+        )
+        .unwrap();
+        let css = crate::emit::emit(&plan, false, false).unwrap().css;
+        let media = &css[css.find("@media (min-width:900px)").expect(&css)..];
+        let mut rules = media.split("@media (min-width:900px)").skip(1);
+        let to_column = rules.next().expect("to-column rule");
+        for needle in [
+            "flex-direction:column;",
+            "--exact-button-leading-areas:\"image\" \"space\" \"title\";",
+            "--exact-button-trailing-areas:\"title\" \"space\" \"image\";",
+            "--exact-button-row-gap:4px;--exact-button-row-space:\"\";",
+            "--exact-button-column-gap:4px;--exact-button-column-space:\"\";",
+            "--exact-button-space-height:var(--exact-button-row-gap,1em);",
+            "--exact-button-stacked:1;",
+            "--exact-button-align:start;",
+            "--exact-button-title-min:0px;",
+        ] {
+            assert!(to_column.contains(needle), "missing {needle}: {to_column}");
+        }
+        let to_row = rules.next().expect("to-row rule");
+        for needle in [
+            "flex-direction:row;",
+            "--exact-button-leading-areas:\"image space title\";",
+            "--exact-button-stacked:initial;",
+            "--exact-button-title-min:initial;",
+            "--exact-button-align:initial;",
+            "--exact-button-row-gap:initial;--exact-button-row-space:\" \";",
+            "--exact-button-column-gap:initial;--exact-button-column-space:\" \";",
+        ] {
+            assert!(to_row.contains(needle), "missing {needle}: {to_row}");
+        }
+    }
+
+    #[test]
+    fn bare_button_class_mark_padding_and_native_gap_follow_rewritten_token_math() {
+        let dev_plan = contract::compile(
+            "theme\n  gutter = \"12px\"\n\ncomponent App\n  view\n    column\n      button appearance=\"none\" padding-left=\"calc(gutter * 2)\"\n        text \"Item\"\n      button gap=\"calc(gutter * 2)\"\n        @media (min-width: 900px)\n          gap=\"calc(gutter * 3)\"\n        image \"symbol:star\"\n        text \"Star\"\n",
+        )
+        .unwrap();
+        for (dev, twice, thrice) in [
+            (false, "24px", "36px"),
+            (
+                true,
+                "calc((var(--x-gutter)) * 2)",
+                "calc((var(--x-gutter)) * 3)",
+            ),
+        ] {
+            let css = crate::emit::emit(&dev_plan, false, dev).unwrap().css;
+            assert!(
+                css.contains(&format!("padding-left:{twice};")),
+                "dev={dev}: {css}"
+            );
+            assert!(
+                css.contains(&format!("--exact-padding-left:{twice};")),
+                "dev={dev}: {css}"
+            );
+            assert!(
+                css.contains(&format!("--exact-button-row-gap:{twice};")),
+                "dev={dev}: {css}"
+            );
+            assert!(
+                css.contains(&format!("--exact-button-row-gap:{thrice};")),
+                "dev={dev}: {css}"
+            );
+            assert!(
+                !css.contains("1400000") && !css.contains("700000"),
+                "sentinel leaked in dev={dev}: {css}"
+            );
+        }
+        let dir =
+            std::env::temp_dir().join(format!("exact-web-js-mark-padding-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("app.forma"),
+            "forma t\n\naxes\n  density = compact | cozy\n\ntheme\n  gutter = 8px\n    when density=cozy: 16px\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("app.contract"),
+            "component App\n  view\n    button appearance=\"none\" padding-left=\"calc(gutter * 2)\"\n      text \"Item\"\n",
+        )
+        .unwrap();
+        let varying_plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let css = crate::emit::emit(&varying_plan, false, false).unwrap().css;
+        assert!(
+            css.contains("--exact-padding-left:calc((var(--x-gutter)) * 2);"),
+            "{css}"
+        );
+        assert!(!css.contains("1400000") && !css.contains("700000"), "{css}");
+    }
+
+    #[test]
+    fn media_transition_on_pressable_emits_press_timing_and_preserves_base_cascade() {
+        let plan = contract::compile(
+            r#"component App
+  state on = false
+  action go
+    on = not on
+  view
+    column
+      button appearance="none" testId="media-only" press=go
+        :active
+          translate="0px 5px"
+        @media (min-width: 900px)
+          transition="translate 280ms linear"
+        text "Media only"
+      button appearance="none" testId="override" press=go transition="translate 180ms ease-in"
+        :active
+          translate="0px 5px"
+        @media (min-width: 600px)
+          transition="translate 320ms linear"
+        @media (min-width: 900px)
+          transition=""
+        @media (min-width: 1200px)
+          transition="none"
+        text "Override"
+      button appearance="none" testId="bound" press=go
+        :active
+          translate=(on ? "0px 5px" : "0px 2px")
+        @media (min-width: 900px)
+          transition="translate 240ms ease"
+        text "Bound"
+"#,
+        )
+        .unwrap();
+        let out = crate::emit::emit(&plan, false, false).unwrap();
+        assert!(
+            out.css
+                .contains(r#"--exact-press-timing:{"translate":[280.0,0.0,"linear"]};"#),
+            "media-only missing press timing:\n{}",
+            out.css
+        );
+        assert!(
+            out.css
+                .contains(r#"--exact-press-timing:{"translate":[180.0,0.0,"ease-in"]};"#),
+            "base timing must stay in class stylesheet when @media overrides it:\n{}",
+            out.css
+        );
+        assert!(
+            !out.js
+                .contains(r#"--exact-press-timing:{\"translate\":[180.0,0.0,\"ease-in\"]}"#),
+            "base timing must not lift inline above @media:\n{}",
+            out.js
+        );
+        assert!(
+            out.css
+                .contains(r#"--exact-press-timing:{"translate":[320.0,0.0,"linear"]};"#),
+            "media override missing press timing:\n{}",
+            out.css
+        );
+        assert!(
+            out.css.contains("--exact-press-timing:initial;"),
+            "media unset must clear press timing:\n{}",
+            out.css
+        );
+        assert!(
+            out.css.contains("--exact-press-timing:{};"),
+            "media none must emit empty press timing:\n{}",
+            out.css
+        );
+        assert!(
+            out.css
+                .contains(r#"--exact-press-timing:{"translate":[240.0,0.0,"ease"]};"#),
+            "bound :active press row must emit @media press timing:\n{}",
+            out.css
+        );
+        // Media transition patches must not clobber unmentioned base translate axes.
+        let media = &out.css[out.css.find("@media ").expect(&out.css)..];
+        assert!(
+            !media.contains("--exact-translate-x:0px;"),
+            "media transition must not overwrite base translate axes:\n{media}"
+        );
+    }
+
+    #[test]
+    fn media_object_fit_unset_resets_tint_size() {
+        let plan = contract::compile(
+            r#"component App
+  view
+    image "assets/a.png" -exact-tint-color="currentcolor" object-fit="cover" width=16 height=16 alt=""
+      @media (min-width: 900px)
+        object-fit="unset"
+"#,
+        )
+        .unwrap();
+        let out = crate::emit::emit(&plan, false, false).unwrap();
+        let media = &out.css[out.css.find("@media ").expect(&out.css)..];
+        assert!(
+            media.contains("object-fit:unset;--exact-tint-size:100% 100%;"),
+            "media object-fit=unset must reset --exact-tint-size:\n{media}"
+        );
+    }
+
+    #[test]
+    fn media_clear_before_later_row_or_anchor_inset_does_not_win() {
+        // Button clear followed by shorthand padding lets the later padding win.
+        let button_plan = contract::compile(
+            r#"component App
+  view
+    button
+      @media (min-width: 900px)
+        padding-top="unset"
+        padding=8
+      text "Go"
+"#,
+        )
+        .unwrap();
+        let button_css = crate::emit::emit(&button_plan, false, false).unwrap().css;
+        let media = &button_css[button_css
+            .find("@media (min-width:900px)")
+            .expect(&button_css)..];
+        assert!(media.contains("padding-top:8px;"), "{media}");
+        assert!(!media.contains("padding-top:unset"), "{media}");
+
+        // Clear after shorthand padding keeps the later clear.
+        let reverse_plan = contract::compile(
+            r#"component App
+  view
+    button
+      @media (min-width: 900px)
+        padding=8
+        padding-top="unset"
+      text "Go"
+"#,
+        )
+        .unwrap();
+        let reverse_css = crate::emit::emit(&reverse_plan, false, false).unwrap().css;
+        let rev_media = &reverse_css[reverse_css
+            .find("@media (min-width:900px)")
+            .expect(&reverse_css)..];
+        assert!(rev_media.contains("padding-top:unset;"), "{rev_media}");
+        assert!(!rev_media.contains("padding-top:8px;"), "{rev_media}");
+
+        // Multiple shorthand/longhand clear-before-row pairs in `@media` keep authored order.
+        let pairs_plan = contract::compile(
+            r#"component App
+  view
+    column
+      @media (min-width: 900px)
+        margin-left="unset"
+        margin=12
+        border-top-width="unset"
+        border="1px solid #111111"
+        row-gap="unset"
+        gap=10
+      text "a"
+"#,
+        )
+        .unwrap();
+        let pairs_css = crate::emit::emit(&pairs_plan, false, false).unwrap().css;
+        let pairs_media = &pairs_css[pairs_css
+            .find("@media (min-width:900px)")
+            .expect(&pairs_css)..];
+        assert!(pairs_media.contains("margin-left:12px;"), "{pairs_media}");
+        assert!(
+            pairs_media.contains("border-top-width:1px;"),
+            "{pairs_media}"
+        );
+        assert!(pairs_media.contains("row-gap:10px;"), "{pairs_media}");
+        assert!(
+            !pairs_media.contains("unset"),
+            "earlier clears must be overridden by later shorthand rows:\n{pairs_media}"
+        );
+
+        // Cascade peer (`Top`/`AnchorTop`, `Bottom`/`AnchorBottom`) resolves clears in authored order.
+        assert!(super::same_cascade_row(
+            exact_kernel::StyleId::Top,
+            exact_kernel::StyleId::AnchorTop
+        ));
+        assert!(super::same_cascade_row(
+            exact_kernel::StyleId::Bottom,
+            exact_kernel::StyleId::AnchorBottom
+        ));
+        assert!(!super::same_cascade_row(
+            exact_kernel::StyleId::Top,
+            exact_kernel::StyleId::Bottom
+        ));
     }
 }

@@ -33,7 +33,7 @@ impl Checks {
     /// The cadence `compat.json`'s `delivery` names: `activate` and
     /// `checkInterval` (seconds), as the bake records them.
     pub fn from_compat(compat: &str) -> Self {
-        let delivery = serde_json::from_str::<serde_json::Value>(compat)
+        let delivery = crate::compat_json(compat)
             .ok()
             .and_then(|v| v.get("delivery").cloned())
             .unwrap_or_default();
@@ -474,5 +474,59 @@ mod presenter_tests {
         );
         assert!(!p.reader_drew());
         assert_eq!(log.lock().unwrap().blessed, 1);
+    }
+
+    #[test]
+    fn compat_readers_survive_a_literal_raw_value_sentinel_key() {
+        let compat = r#"{
+            "inputs": {
+                "app": "com.example.raw",
+                "keys": {
+                    "$serde_json::private::RawValue": { "public": "abc" }
+                },
+                "capabilities": {
+                    "openUrlSchemes": ["myapp"]
+                },
+                "fileHandlers": [
+                    { "name": "Notes", "accept": { "text/markdown": [".md"] } }
+                ]
+            },
+            "embedded": {
+                "displayName": "RawTest",
+                "version": "2.3"
+            },
+            "delivery": {
+                "checkInterval": 120,
+                "activate": "immediate"
+            },
+            "reach": {
+                "androidActivities": ["timer"]
+            }
+        }"#;
+        // Guard the premise: plain `serde_json::Value` fails under workspace `raw_value`.
+        assert!(serde_json::from_str::<serde_json::Value>(compat).is_err());
+
+        let parsed = crate::compat_json(compat).expect("literal compat parse");
+        assert_eq!(parsed["inputs"]["app"], "com.example.raw");
+
+        let mut checks = super::Checks::from_compat(compat);
+        assert!(checks.immediate);
+        assert_eq!(checks.interval_ms, 120_000.0);
+        assert_eq!(
+            checks.foreground(true, 1000.0),
+            super::Asks {
+                check: true,
+                activate: false
+            }
+        );
+        assert!(checks.tick(121_000.0));
+
+        let types = crate::presenter::file_dialog::declared_types(compat).unwrap();
+        assert_eq!(types.len(), 1);
+        assert_eq!(types[0].name.as_deref(), Some("Notes"));
+        assert_eq!(types[0].suffixes, vec![".md"]);
+
+        assert!(crate::presenter::activities::mapped(compat));
+        assert!(crate::executor::default_user_agent_from_compat(compat).starts_with("RawTest/2.3 "));
     }
 }

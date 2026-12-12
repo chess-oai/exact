@@ -197,6 +197,16 @@ impl<D: DataSource> Presenter<D> {
         })
     }
 
+    /// Whether the active range contact moved past slop as a drag rather than
+    /// a stationary mouse click.
+    pub(super) fn range_drag_moved(&self, at: (f32, f32)) -> bool {
+        self.range_drag.as_ref().is_some_and(|d| {
+            d.following
+                && (self.contact_is_direct()
+                    || super::contact::crossing::Crossing::of(d.origin, &[at], self.slop).is_some())
+        })
+    }
+
     /// A key at a focused range: Chromium's `RangeInputType` steps by
     /// `step` (by a hundredth of the span under `step="any"`), PageUp and
     /// PageDown by the larger of that and a tenth of the span, Home and End

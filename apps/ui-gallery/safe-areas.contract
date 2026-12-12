@@ -1,10 +1,6 @@
 // The Safe areas section (LLP 1123): a screen's safe area is the container's it is in, as UIKit gives each view
 // controller its own.
 
-style SafeHeading
-  font-size=16
-  font-weight=700
-  padding-top=18
 style SafeNote
   font-size=13
   color="-exact-secondary-label"
@@ -20,6 +16,11 @@ style SafeCard
 style SafeStrip
   position="absolute"
   background-color="light-dark(#ff950040, #ff9f0a59)"
+style PaneContent
+  padding=16
+  padding-left="calc(var(--exact-owner-safe-area-inset-left, var(--exact-safe-area-inset-left)) + 16px)"
+  padding-right="calc(var(--exact-owner-safe-area-inset-right, var(--exact-safe-area-inset-right)) + 16px)"
+  row-gap=12
 style SafeButtons
   flex-direction="row"
   flex-wrap="wrap"
@@ -37,6 +38,7 @@ component InsetReadout
   props
     label: string
     id: string
+    inRow: bool
   state top = 0
   state right = 0
   state bottom = 0
@@ -47,7 +49,7 @@ component InsetReadout
     left = edge == "left" ? round(w) : left
     right = edge == "right" ? round(w) : right
   view
-    column class=SafeCard position="relative" testId=`readout-${id}`
+    column class=(inRow ? none : SafeCard) position="relative" row-gap=(inRow ? 2 : none) flex=(inRow ? 1 : none) min-width=(inRow ? 0 : none) testId=`readout-${id}`
       text label font-size=13 font-weight=600
       text `Safe area: top ${top} · right ${right} · bottom ${bottom} · left ${left}` class=SafeNumbers testId=`inset-${id}`
       column position="absolute" top=0 left=0 width=0 height=0 overflow="hidden" visibility="hidden" aria-hidden=true
@@ -64,78 +66,121 @@ component HostNote
       text "On iOS, UIKit's container sets these numbers, as the label says. This host lays out its own bars, so its numbers can differ." class=SafeNote testId="safe-host-note"
 
 component InsetMarks
+  props
+    name: string
   view
-    column position="absolute" inset=0 pointer-events="none" aria-hidden=true z-index=10 testId="inset-marks"
-      column class=SafeStrip top=0 left=0 right=0 height="var(--exact-safe-area-inset-top)" testId="strip-top"
-      column class=SafeStrip bottom=0 left=0 right=0 height="var(--exact-safe-area-inset-bottom)" testId="strip-bottom"
-      column class=SafeStrip top=0 bottom=0 left=0 width="var(--exact-safe-area-inset-left)"
-      column class=SafeStrip top=0 bottom=0 right=0 width="var(--exact-safe-area-inset-right)"
+    column position="absolute" inset=0 -exact-safe-area-ignore="container" pointer-events="none" aria-hidden=true z-index=10 --mark-top="var(--exact-safe-area-inset-top)" --mark-bottom="var(--exact-safe-area-inset-bottom)" testId=`inset-marks${name}`
+      column class=SafeStrip top=0 left=0 right=0 height="var(--exact-safe-area-inset-top)" testId=`strip-top${name}`
+      column class=SafeStrip bottom=0 left=0 right=0 height="var(--exact-safe-area-inset-bottom)" testId=`strip-bottom${name}`
+      column class=SafeStrip top="var(--mark-top)" bottom="var(--mark-bottom)" left=0 width="var(--exact-safe-area-inset-left)" testId=`strip-left${name}`
+      column class=SafeStrip top="var(--mark-top)" bottom="var(--mark-bottom)" right=0 width="var(--exact-safe-area-inset-right)" testId=`strip-right${name}`
+
+shape HingeRect
+  x: number
+  y: number
+  width: number
+  height: number
+shape HingeRegion
+  kind: string
+  active: bool
+  frame: option<HingeRect>
+shape HingeGeometry
+  frame: option<HingeRect>
+  regions: option<HingeRegion[]>
+
+component ArrangedPanes
+  props
+    host: string
+  resource geometry = exactGeometry("safe-route-panes", "window") as shape HingeGeometry
+  derive marks = match geometry.frame { case some(box) => match geometry.regions { case some(regions) => regions.filter(region => region.active and region.kind == "division").map(region => hingeInBox(region.frame, box)), case none => [] }, case none => [] }
+  derive hinges = marks.filter(mark => mark.width > 0 and mark.height > 0)
+  view
+    row arrangement="split" flex=1 min-height=0 testId="safe-panes"
+      column height="100%" flex=1 position="relative" -exact-safe-area-ignore="container" testId="safe-pane-primary"
+        InsetMarks(name="-primary")
+        scroll id="safe-scroll-panes" flex=1 min-height=0 overflow-x="hidden"
+          column class=PaneContent
+            HostNote(host=host)
+            InsetReadout(label="Primary pane", id="primary", inRow=false)
+            text "Orange marks each pane’s safe-area insets. Purple marks the hinge when the inner display is partially folded." class=SafeNote
+            for hinge in hinges key=`${hinge.x},${hinge.y}`
+              text `Hinge: ${round(min(hinge.width, hinge.height))} pt` class=SafeNumbers testId="hinge-width"
+      column height="100%" flex=1 position="relative" -exact-safe-area-ignore="container" testId="safe-pane-secondary"
+        InsetMarks(name="-secondary")
+        scroll id="safe-pane-secondary-scroll" flex=1 min-height=0 overflow-x="hidden"
+          column class=PaneContent
+            InsetReadout(label="Secondary pane", id="secondary", inRow=false)
+    for mark in hinges key=`${mark.x},${mark.y}`
+      column position="absolute" left=mark.x top=mark.y width=mark.width height=mark.height background-color="light-dark(#af52de80, #bf5af280)" pointer-events="none" aria-hidden=true z-index=11 testId="hinge-mark"
+
+component SafeRow
+  props
+    title: string
+    detail: string
+    target: string
+    anchor: string
+    open: action
+  view
+    button id=(anchor != "" ? anchor : `safe-item-${target}`) press=open(target) testId=`safe-open-${target}`
+      column gap=2 flex=1 min-width=0
+        text title
+        text detail color="-exact-secondary-label"
+      image "symbol:forward-chevron"
 
 component SafeAreasIndex
   props
     host: string
     open: action
   view
-    column row-gap=6 testId="safe-areas-index"
-      text "How the screen's container sets its safe area." font="-exact-subheadline" color="-exact-secondary-label" padding-bottom=8 testId="intro-safe-areas"
-      InsetReadout(label="This page", id="index")
-      text "Beside a sidebar that floats over the page, as on an iPad or an open iPhone Duo, the page's leading inset is the sidebar's width." class=SafeNote
-      text "On iOS a screen's safe area is its container's, as UIKit gives each view controller its own: the bars above and below it, and the sheet, popover or cover it is presented in. Each screen starts inside its content root, so a box inside it reads 0 for var(--exact-safe-area-inset-top) unless the screen ignores that edge with -exact-safe-area-ignore; var(--exact-owner-safe-area-inset-top) reads the container's own inset, while env(safe-area-inset-top) is the window's. Most scenarios show their container's numbers, and a presented one that ignores its container also marks them as orange strips." class=SafeNote padding-top=4
+    list id="gallery-safe-areas" testId="gallery" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 width="100%"
+      section
+        header
+          text "This page"
+        row testId="safe-areas-index"
+          InsetReadout(label="Container safe area", id="index", inRow=true)
+        footer
+          text "Each screen's safe area comes from its container. Beside a floating sidebar, the leading inset is the sidebar's width." testId="intro-safe-areas"
 
-      text "Bars" role="heading" aria-level=2 class=SafeHeading
-      text "A pushed screen's top inset is the status bar and the navigation bar; a toolbar, or a search field UIKit carries to the bottom, adds to its bottom inset." class=SafeNote
-      column class=SafeButtons
-        button press=open("large-title") testId="safe-open-large-title"
-          text "Navigation bar"
-        button press=open("transparent-bar") testId="safe-open-transparent-bar"
-          text "Transparent bar"
-        button press=open("search") testId="safe-open-search"
-          text "Search in the bar"
-        button press=open("toolbar") testId="safe-open-toolbar"
-          text "Toolbar"
+      section
+        header
+          text "Bars"
+        SafeRow(title="Navigation bar", detail="Large title collapses on scroll; top inset tracks the bar.", target="large-title", anchor="", open=open)
+        SafeRow(title="Transparent bar", detail="The picture extends behind the bar. The caption clears the title.", target="transparent-bar", anchor="", open=open)
+        SafeRow(title="Search in the bar", detail="Search field sits in the bar or moves to the bottom on iOS.", target="search", anchor="", open=open)
+        SafeRow(title="Toolbar", detail="Bottom toolbar adds its height to the screen's bottom inset.", target="toolbar", anchor="", open=open)
 
-      text "Scrolling, lists and the keyboard" role="heading" aria-level=2 class=SafeHeading
-      text "A scroller that meets the bars takes them as its content inset: its first row rests below the bar and scrolls under it. A list insets its rows from a reference UIKit chooses. The keyboard covers the screen's foot without changing its safe area." class=SafeNote
-      column class=SafeButtons
-        button press=open("scroll") testId="safe-open-scroll"
-          text "Scroll view"
-        button press=open("list") testId="safe-open-list"
-          text "List insets"
-        button press=open("keyboard") testId="safe-open-keyboard"
-          text "Keyboard"
+      section
+        header
+          text "Scrolling, lists and keyboard"
+        SafeRow(title="Scroll view", detail="Scroller adopts bar insets and toggles soft or hard edge effects.", target="scroll", anchor="", open=open)
+        SafeRow(title="List insets", detail="Compare how far the grouped rows sit from the sides of the screen.", target="list", anchor="", open=open)
+        SafeRow(title="Keyboard", detail="Software keyboard resizes the page without changing its safe area.", target="keyboard", anchor="", open=open)
 
-      text "Presentations" role="heading" aria-level=2 class=SafeHeading
-      text presentationsNote(host) class=SafeNote
-      column class=SafeButtons
-        button press=open("cover") testId="safe-open-cover"
-          text "Full-screen cover"
-        button press=open("sheet") testId="safe-open-sheet"
-          text "Sheet"
-        button press=open("form") testId="safe-open-form"
-          text "Form sheet"
-        button press=open("page") testId="safe-open-page"
-          text "Page sheet"
-        button press=open("fitted") testId="safe-open-fitted"
-          text "Fitted sheet"
-        button press=open("edge") testId="safe-open-edge"
-          text "Edge-attached sheet"
-        button press=open("inspector") testId="safe-open-inspector"
-          text "Inspector"
-      text "In a compact width on iOS the first popover adapts to a sheet and the second stays a popover; Android shows both as sheets." class=SafeNote padding-top=4
-      column class=SafeButtons justify-content="space-between"
-        button id="safe-anchor-start" press=open("popover-start") testId="safe-open-popover-start"
-          text "Adapt to sheet"
-        button id="safe-anchor-end" press=open("popover-end") testId="safe-open-popover-end"
-          text "Keep popover"
+      section
+        header
+          text "Presentations"
+        SafeRow(title="Full-screen cover", detail="Ignores container insets, marks safe areas in orange, and hides system bars.", target="cover", anchor="", open=open)
+        SafeRow(title="Sheet", detail="Medium and large detents; insets follow sheet height and rotation.", target="sheet", anchor="", open=open)
+        SafeRow(title="Form sheet", detail="Centered card on wide screens; full-width sheet when compact.", target="form", anchor="", open=open)
+        SafeRow(title="Page sheet", detail="Spans an upright iPad's width and keeps that width when rotated.", target="page", anchor="", open=open)
+        SafeRow(title="Fitted sheet", detail="Sizes its height to fit content and resizes live as rows change.", target="fitted", anchor="", open=open)
+        SafeRow(title="Edge-attached sheet", detail="Stays attached to the bottom edge in compact height when rotated.", target="edge", anchor="", open=open)
+        SafeRow(title="Inspector", detail="Opens as a side column when wide and adapts to a sheet when narrow.", target="inspector", anchor="", open=open)
+        footer
+          text presentationsNote(host)
 
-      text "Panes and tabs" role="heading" aria-level=2 class=SafeHeading
-      text "Two arranged panes each have the safe area of the edges they meet. A tab bar adds clearance on the edge where UIKit places it: the bottom on a phone, a side where the bar stands vertically. UI Gallery has no tab bar; Duo Lab, whose screens are tabs, shows one." class=SafeNote
-      column class=SafeButtons
-        button press=open("panes") testId="safe-open-panes"
-          text "Arranged panes"
+      section
+        header
+          text "Popovers"
+        SafeRow(title="Adapt to sheet", detail="Popover in wide windows; adapts to a sheet in compact width.", target="popover-start", anchor="safe-anchor-start", open=open)
+        SafeRow(title="Keep popover", detail="Stays a popover even in compact width.", target="popover-end", anchor="safe-anchor-end", open=open)
 
-      text "More in Duo Lab" role="heading" aria-level=2 class=SafeHeading
-      text "A box's own safe area where a bar covers only part of it, safe-area padding, extra insets, authored bars and moving edges are exercised in Duo Lab." class=SafeNote testId="safe-more"
+      section
+        header
+          text "Panes"
+        SafeRow(title="Arranged panes", detail="See each pane’s safe area and the hinge when the inner display folds.", target="panes", anchor="", open=open)
+        footer
+          text "More edge cases — partial bar overlap, tab bars, extra insets and authored bars — live in Duo Lab." testId="safe-more"
 
 component SafeAreaScenario
   props
@@ -152,9 +197,16 @@ component SafeAreaScenario
   state fittedRows = 2
   state draft = ""
   state query = ""
+  state composerContentHeight = 44
+  derive composerPadding = 8
+  derive composerHeight = composerContentHeight + 2 * composerPadding
   derive popover = scenario == "popover-start" or scenario == "popover-end"
+  derive nativeAdaptivePopover = scenario == "popover-start" and host == "ios"
+  derive platformInsets = host == "ios" and (popover or scenario == "form" or scenario == "page" or scenario == "edge")
+  derive fixedPopover = popover and not nativeAdaptivePopover
   derive fitted = scenario == "fitted"
   derive sheet = scenario == "sheet" or scenario == "form" or scenario == "page" or fitted or scenario == "edge" or scenario == "inspector" or popover
+  derive inlineTitle = sheet and scenario != "inspector"
   // Arranged panes are UIKit's only outside a split's column, so they are presented over the gallery
   derive panes = scenario == "panes"
   derive presented = scenario == "cover" or sheet or panes
@@ -163,7 +215,7 @@ component SafeAreaScenario
   // the Mac's inspector column clears the window's toolbar in its header
   derive inFlowTop = host == "web" and popover or host == "macos" and scenario == "inspector"
   derive title = scenario == "large-title" ? "Navigation bar" : scenario == "transparent-bar" ? "Transparent bar" : scenario == "search" ? "Search" : scenario == "toolbar" ? "Toolbar" : scenario == "scroll" ? "Scroll view" : scenario == "list" ? "List insets" : scenario == "keyboard" ? "Keyboard" : scenario == "cover" ? "Full-screen cover" : scenario == "sheet" ? "Sheet" : scenario == "form" ? "Form sheet" : scenario == "page" ? "Page sheet" : fitted ? "Fitted sheet" : scenario == "edge" ? "Edge-attached sheet" : scenario == "inspector" ? "Inspector" : popover ? "Popover" : panes ? "Arranged panes" : "No such scenario"
-  derive how = scenario == "sheet" ? (host == "ios" ? "Drag the sheet between its medium and large heights, or turn the phone, and watch the numbers follow." : host == "android" ? "Drag the sheet between its medium and large heights; its top inset stays its grabber's band." : host == "macos" ? "On the Mac a sheet is as tall as its content; a phone's medium and large heights do not apply." : "On a phone the sheet has a medium and a large height; the browser opens it at the first, or at its tallest in a short window.") : fitted ? "Sized to fit its content instead of a fixed detent; add or remove rows below to watch the sheet resize." : scenario == "edge" ? "On an iPhone, turn it: in a compact height the sheet stays attached to the bottom edge." : scenario == "form" or scenario == "page" ? "On an iPad in a regular width a form sheet is a centered card and a page sheet spans the width of an upright iPad, keeping that width when it turns; on an iPhone both are sheets." : scenario == "inspector" ? "In a wide window on iOS 26 and later the inspector is a column beside the page; in a narrow one it is a sheet." : scenario == "popover-start" ? "In a compact width on iOS this popover adapts to a sheet; Android shows it as a sheet, and other hosts as a popover where they have one." : popover ? "In a compact width on iOS this popover stays a popover; Android shows it as a sheet, and other hosts as a popover where they have one." : ""
+  derive how = scenario == "sheet" ? (host == "ios" ? "Drag the sheet between its medium and large heights, or turn the phone, and watch the numbers follow." : host == "android" ? "Drag the sheet between its medium and large heights; its top inset stays its grabber's band." : host == "macos" ? "On the Mac a sheet is as tall as its content; a phone's medium and large heights do not apply." : "On a phone the sheet has a medium and a large height; the browser opens it at the first, or at its tallest in a short window.") : scenario == "edge" ? "On an iPhone, turn it: in a compact height the sheet stays attached to the bottom edge." : scenario == "form" or scenario == "page" ? "On an iPad in a regular width a form sheet is a centered card and a page sheet spans the width of an upright iPad, keeping that width when it turns; on an iPhone both are sheets." : scenario == "inspector" ? "In a wide window on iOS 26 and later the inspector is a column beside the page; in a narrow one it is a sheet." : scenario == "popover-start" ? "In a compact width on iOS this popover adapts to a sheet; Android shows it as a sheet, and other hosts as a popover where they have one." : popover ? "In a compact width on iOS this popover stays a popover; Android shows it as a sheet, and other hosts as a popover where they have one." : ""
   derive rows = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].filter(n => query == "" or rowLabel(n, host != "ios").toLowerCase().includes(query.toLowerCase()))
   action toggleBars()
     hideBars = not hideBars
@@ -174,19 +226,23 @@ component SafeAreaScenario
   action tap()
     taps = taps + 1
   action moreFitted()
-    fittedRows = min(8, fittedRows + 2)
+    fittedRows = fittedRows + 2
   action fewerFitted()
     fittedRows = max(0, fittedRows - 2)
   action write(value: string)
     draft = value
+  action dismissKeyboard()
+    blur("safe-message")
+  action measureComposer(width: number, height: number)
+    composerContentHeight = height
   action search(value: string)
     query = value
   view
-    column navigationKey=navigationId navigationPresentation=(scenario == "cover" or panes ? "fullscreen" : popover ? "popover" : sheet ? "modal" : "") navigationBar=(authoredHeader or scenario == "cover" ? "none" : scenario == "transparent-bar" ? "transparent" : "auto") navigationDetent=(scenario == "sheet" or scenario == "edge" ? "medium large" : "") navigationGrabber=(scenario == "sheet" or scenario == "edge" or fitted ? "visible" : "") navigationSizing=(scenario == "form" ? "form" : scenario == "page" ? "page" : fitted ? "fitted" : "") navigationEdgeAttachedInCompactHeight=(scenario == "edge" ? "true" : "") navigationInspector=(scenario == "inspector") navigationPopoverAnchor=(scenario == "popover-end" ? "safe-anchor-end" : "safe-anchor-start") navigationPopoverAdaptation=(scenario == "popover-end" ? "none" : "sheet") navigationScroll=`safe-scroll-${scenario}` -exact-safe-area-ignore=(scenario == "cover" or sheet and not authoredHeader and not fitted ? "container" : panes ? "container left right" : scenario == "transparent-bar" ? "container top" : none) system-bars-hidden=(scenario == "cover" and hideBars) position="absolute" inset=(popover or fitted ? none : 0) width=(popover ? 320 : none) height=(popover ? 260 : none) display="flex" flex-direction="column" background-color=(scenario == "cover" ? "light-dark(#d1e9ff, #0b2540)" : "light-dark(#ffffff, #000000)") aria-label=title testId=`safe-${scenario}`
+    column id=`safe-route-${scenario}` navigationKey=navigationId navigationPresentation=(scenario == "cover" or panes ? "fullscreen" : popover ? "popover" : sheet ? "modal" : "") navigationBar=(authoredHeader or scenario == "cover" ? "none" : scenario == "transparent-bar" ? "transparent" : "auto") navigationDetent=(scenario == "sheet" or scenario == "edge" ? "medium large" : "") navigationGrabber=(scenario == "sheet" or scenario == "edge" or fitted ? "visible" : "") navigationSizing=(scenario == "form" ? "form" : scenario == "page" ? "page" : fitted ? "fitted" : "") navigationEdgeAttachedInCompactHeight=(scenario == "edge" ? "true" : "") navigationInspector=(scenario == "inspector") navigationPopoverAnchor=(scenario == "popover-end" ? "safe-anchor-end" : "safe-anchor-start") navigationPopoverAdaptation=(scenario == "popover-end" ? "none" : "sheet") navigationScroll=`safe-scroll-${scenario}` -exact-safe-area-ignore=(scenario == "cover" or panes or sheet and not authoredHeader and not platformInsets ? "container" : scenario == "transparent-bar" ? "container top" : none) system-bars-hidden=(scenario == "cover" and hideBars) position="absolute" inset=(fixedPopover or fitted ? none : 0) width=(fixedPopover ? 320 : none) height=(fixedPopover ? 260 : none) display="flex" flex-direction="column" background-color=(scenario == "cover" ? "light-dark(#d1e9ff, #0b2540)" : "light-dark(#ffffff, #000000)") aria-label=title testId=`safe-${scenario}`
       if scenario != "cover"
         // The web's bar pads its top by the route's inset inside its own box, so it takes no fixed height
         header testId="safe-bar" display="flex" align-items="center" column-gap=12 height=(scenario == "transparent-bar" and host != "web" ? "56px" : none) box-sizing="border-box" padding-top=(inFlowTop ? (host == "web" ? "calc(var(--exact-safe-area-inset-top) + 6px)" : "var(--exact-safe-area-inset-top)") : none)
-          text title role="heading" aria-level=1
+          text title role="heading" aria-level=(inlineTitle ? 2 : 1)
           if scenario == "search"
             input type="search" value=query input=search placeholder="Filter the rows" aria-label="Filter the rows" testId="safe-search-field"
           if authoredHeader and not presented
@@ -195,15 +251,15 @@ component SafeAreaScenario
           if presented
             button press=back autofocus=true testId="safe-done"
               text "Done"
-      if scenario == "cover" or sheet and not authoredHeader and not fitted
-        InsetMarks()
+      if scenario == "cover" or fitted or scenario == "popover-start" or sheet and not authoredHeader
+        InsetMarks(name="")
       if not pushed and not presented
         text "UI Gallery has no scenario by this name." padding=16 class=SafeNote testId="safe-unknown"
       if scenario == "toolbar"
         scroll id=`safe-scroll-${scenario}` flex=1 min-height=0 testId="safe-scroll"
           column padding=16 row-gap=12
             HostNote(host=host)
-            InsetReadout(label="This screen's safe area", id=scenario)
+            InsetReadout(label="This screen's safe area", id=scenario, inRow=false)
             text (host == "ios" ? "UIKit's toolbar adds its height to the bottom inset." : "UIKit adds a toolbar's height to the bottom inset; where the toolbar is laid out in the screen's flow, as on the web, the inset leaves it out.") class=SafeNote
             text (taps == 0 ? "The toolbar's button has not been pressed." : `The toolbar's button was pressed ${taps} ${taps == 1 ? "time" : "times"}.`) class=SafeNote font-variant-numeric="tabular-nums" testId="safe-toolbar-taps"
             for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] key=n
@@ -217,10 +273,11 @@ component SafeAreaScenario
         scroll id=`safe-scroll-${scenario}` flex=1 min-height=0 width="100%" -exact-scroll-edge-effect-style=(edgeHard ? "top hard" : "top soft") testId="safe-scroll"
           column padding-left=16 padding-right=16 row-gap=12 padding-top=12
             HostNote(host=host)
-            InsetReadout(label=(scenario == "scroll" ? "The route's insets, which UIKit adds to the content inset of a scroller that meets the bars" : scenario == "search" ? "The route's insets: on iOS the search field is the navigation bar's, or UIKit's at the bottom" : "The route's insets: on iOS the window's top plus the navigation bar, and a large title where UIKit shows one"), id=scenario)
+            InsetReadout(label=(scenario == "scroll" ? "The route's insets, which UIKit adds to the content inset of a scroller that meets the bars" : scenario == "search" ? "The route's insets: on iOS the search field is the navigation bar's, or UIKit's at the bottom" : "The route's insets: on iOS the window's top plus the navigation bar, and a large title where UIKit shows one"), id=scenario, inRow=false)
             if scenario == "scroll" and host == "ios"
-              button press=toggleEdge testId="safe-edge"
-                text (edgeHard ? "A soft top edge (iOS 26 and later)" : "A hard top edge (iOS 26 and later)")
+              button press=toggleEdge buttonStyle="tinted" align-self="flex-start" testId="safe-edge"
+                text (edgeHard ? "Use soft edge" : "Use hard edge")
+              text "The top-edge effect is available on iOS 26 and later." class=SafeNote
             for n in rows key=n
               column class=Stripe background-color=(n % 2 == 0 ? "light-dark(#f2f2f7, #1c1c1e)" : "transparent") testId=`safe-row-${n}`
                 text rowLabel(n, host != "ios")
@@ -229,10 +286,10 @@ component SafeAreaScenario
       if scenario == "transparent-bar"
         scroll id=`safe-scroll-${scenario}` flex=1 min-height=0 width="100%" testId="safe-scroll"
           column height=320 padding-top="calc(var(--exact-safe-area-inset-top) + 8px)" padding-left=16 padding-right=16 justify-content="flex-start" background-image="repeating-linear-gradient(135deg, #5ac8fa 0px, #5ac8fa 16px, #007aff 16px, #007aff 32px)" testId="safe-hero"
-            text (authoredHeader ? "This host lays its header out above the picture; on iOS the picture starts under the bar" : "The picture starts under the bar; this caption starts below it, padded by the top inset") color="#ffffff" background-color="#000000b3" padding=8 border-radius=8 align-self="flex-start" font-weight=600
+            text (authoredHeader ? "On this platform the header sits above the picture. On iOS the picture extends behind the bar." : "The picture extends behind the transparent bar. The top inset keeps this caption clear of the title.") color="#ffffff" background-color="#000000b3" padding=8 border-radius=8 align-self="flex-start" font-weight=600
           column padding=16 row-gap=12
             HostNote(host=host)
-            InsetReadout(label="The screen clears none of its top, so the picture pads by the inset", id=scenario)
+            InsetReadout(label="The caption uses this screen's top inset for clearance", id=scenario, inRow=false)
             for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] key=n
               column class=Stripe
                 text `Row ${n}`
@@ -241,75 +298,80 @@ component SafeAreaScenario
           if host == "ios"
             section
               header
-                text "The list's insets reference"
+                text "Where should the rows start?"
               for choice in ["automatic", "safe-area", "layout-margins", "none"] key=choice
                 button press=refer(choice) aria-current=(reference == choice ? "true" : "false") testId=`safe-reference-${choice}`
-                  text (choice == "automatic" ? "UIKit's choice" : choice == "safe-area" ? "The safe area" : choice == "layout-margins" ? "The layout margins" : "No reference inset")
+                  text (choice == "automatic" ? "System default" : choice == "safe-area" ? "Safe area" : choice == "layout-margins" ? "Layout margins" : "List edges")
+                  text (choice == "automatic" ? "Let iOS choose where to measure from." : choice == "safe-area" ? "Measure from the area clear of system bars and cutouts." : choice == "layout-margins" ? "Measure from the list's alignment guides." : "Measure from the list's own edges.")
+                  if reference == choice
+                    image "symbol:checkmark" aria-hidden=true
+              footer
+                text "Rotate the phone and compare the example rows. Some choices align in portrait."
           section
             header
-              text "Rows"
+              text "Example rows"
             for n in [1, 2, 3, 4, 5, 6, 7, 8] key=n
               row
-                text `Row ${n}: turn the phone to see its sides`
+                text `Row ${n}`
       if scenario == "keyboard"
-        scroll id=`safe-scroll-${scenario}` flex=1 min-height=0 testId="safe-scroll"
+        // The transcript reaches the keyboard's band on iOS. Reserve the composer in addition to the system inset.
+        scroll id=`safe-scroll-${scenario}` flex=1 min-height=0 scrollFollowEnd=true keyboardDismissMode="interactive" -exact-keyboard-dismiss-padding=(host == "ios" ? `${composerHeight}px` : none) -exact-scroll-content-inset=(host == "ios" ? `0px 0px ${composerHeight}px` : none) testId="safe-scroll"
           column padding=16 row-gap=12
             HostNote(host=host)
-            InsetReadout(label="The keyboard is not the screen's safe area", id=scenario)
-            text (host == "macos" ? "A Mac's keyboard covers nothing, so the overlap reads 0." : host == "web" ? "With a software keyboard the browser shrinks what shows of the page over the keys, and the page keeps its size: the composer keeps its place at the page's foot, and the browser may scroll what shows to the field. A hardware keyboard covers nothing." : "With a docked software keyboard UI Gallery's page resizes for the keys, so the composer stays above them; a hardware keyboard covers nothing, and the overlap reads 0.") class=SafeNote
+            InsetReadout(label="Container safe area", id=scenario, inRow=false)
+            text (host == "ios" ? "The docked keyboard moves the composer up. Messages scroll behind the keys." : host == "web" ? "A software keyboard shrinks the visible part of the page. The browser can scroll the composer into view." : "The overlap reads 0 when a hardware keyboard is in use.") class=SafeNote
             text `Keyboard overlap: ${round(keyboardHeight)}` class=SafeNumbers testId="safe-keyboard-height"
             for n in [1, 2, 3, 4, 5, 6, 7, 8] key=n
-              text (n % 2 == 0 ? `A reply, ${n}` : `A message, ${n}`) padding=10 border-radius=12 background-color=(n % 2 == 0 ? "light-dark(#e5e5ea, #2c2c2e)" : "light-dark(#d1e9ff, #0b2540)") align-self=(n % 2 == 0 ? "flex-start" : "flex-end")
-        row role="toolbar" toolbarPlacement="keyboard" padding-bottom=(host == "web" ? "var(--exact-safe-area-inset-bottom)" : none) padding-left=(host == "web" ? "max(16px, var(--exact-safe-area-inset-left))" : none) padding-right=(host == "web" ? "max(16px, var(--exact-safe-area-inset-right))" : none)
-          input value=draft input=write placeholder="Type a message" aria-label="Message" flex=1 testId="safe-message"
-          button press=write("")
-            text "Clear"
+              text (n % 2 == 0 ? `A reply, ${n}` : `A message, ${n}`) padding=10 border-radius=12 background-color=(n % 2 == 0 ? "light-dark(#e5e5ea, #2c2c2e)" : "light-dark(#d1e9ff, #0b2540)") align-self=(n % 2 == 0 ? "flex-start" : "flex-end") testId=`safe-message-row-${n}`
+        row role="toolbar" toolbarPlacement="keyboard" position=(host == "ios" ? "absolute" : "relative") bottom=0 left=0 right=0 z-index=1 align-items="flex-end" gap=8 padding-top=composerPadding padding-bottom=(host == "web" ? `calc(${composerPadding}px + var(--exact-safe-area-inset-bottom))` : composerPadding) padding-left=(host == "web" ? "max(16px, var(--exact-safe-area-inset-left))" : "16px") padding-right=(host == "web" ? "max(16px, var(--exact-safe-area-inset-right))" : "16px") resize=measureComposer testId="safe-keyboard-composer"
+          row flex=1 min-width=0 min-height=44 border-radius=22 backgroundMaterial="glass" testId="safe-composer-pill"
+            textarea id="safe-message" appearance="none" value=draft input=write autofocus=(host == "ios") placeholder="Message" aria-label="Message" rows=1 field-sizing="content" flex=1 min-width=0 min-height=44 max-height=116 box-sizing="border-box" padding="11px 16px" line-height="22px" border-width=0 background-color="transparent" testId="safe-message"
+          button press=dismissKeyboard buttonStyle="glass" width=44 height=44 flex-shrink=0 -exact-corner-style="capsule" aria-label="Dismiss keyboard" testId="safe-dismiss-keyboard"
+            image "symbol:close"
       if scenario == "cover"
-        scroll id=`safe-scroll-${scenario}` flex=1 min-height=0 -exact-safe-area-ignore="container left right" box-sizing="border-box" padding-left="calc(var(--exact-safe-area-inset-left) + 16px)" padding-right="calc(var(--exact-safe-area-inset-right) + 16px)" testId="safe-scroll"
-          column row-gap=12 padding-top="calc(var(--exact-safe-area-inset-top) + 12px)" padding-bottom="var(--exact-safe-area-inset-bottom)"
-            text "Full-screen cover" role="heading" aria-level=1 font-size=28 font-weight=700
+        scroll id=`safe-scroll-${scenario}` flex=1 min-height=0 -exact-safe-area-ignore="container" overscroll-behavior-y="none" box-sizing="border-box" padding-left="calc(var(--exact-owner-safe-area-inset-left, var(--exact-safe-area-inset-left)) + 16px)" padding-right="calc(var(--exact-owner-safe-area-inset-right, var(--exact-safe-area-inset-right)) + 16px)" testId="safe-scroll"
+          column row-gap=12 padding-top="calc(var(--exact-owner-safe-area-inset-top, var(--exact-safe-area-inset-top)) + 12px)" padding-bottom="calc(var(--exact-owner-safe-area-inset-bottom, var(--exact-safe-area-inset-bottom)) + 12px)"
+            row gap=12 align-items="center"
+              button press=back autofocus=true buttonStyle="gray" width=44 height=44 -exact-corner-style="capsule" aria-label="Back" testId="safe-cover-back"
+                image "symbol:back"
+              text "Full-screen cover" role="heading" aria-level=1 font-size=28 font-weight=700 flex=1
             text (host == "ios" ? "It covers the window, so its safe area is the window's: the status bar, the camera's housing and the home indicator. Its background reaches the glass, and what it holds pads by the inset." : (host == "android" ? "It covers the page, which Android fits inside the system bars, so its numbers read 0." : (host == "macos" ? "On the Mac it covers the window's content, the sidebar beside the page too, so its safe area is the window's: the title bar at its top. What it holds pads by the inset." : "It covers the window, so its safe area is the window's, as the host reports it; what it holds pads by the inset."))) class=SafeNote
             HostNote(host=host)
-            InsetReadout(label="Its safe area", id=scenario)
-            column class=SafeButtons
-              if host == "ios"
-                button press=toggleBars testId="safe-hide-bars"
-                  text (hideBars ? "Show the system bars" : "Hide the system bars")
-              button press=back autofocus=true testId="safe-done"
-                text "Done"
+            InsetReadout(label="Its safe area", id=scenario, inRow=false)
+            if host == "ios"
+              button press=toggleBars buttonStyle="tinted" align-self="flex-start" testId="safe-hide-bars"
+                text (hideBars ? "Show system bars" : "Hide system bars")
       if fitted
-        column padding=16 row-gap=12 testId="safe-fitted-body"
-          HostNote(host=host)
-          InsetReadout(label="Its safe area", id=scenario)
-          text presentationNote(host, scenario) class=SafeNote
-          text how class=SafeNote
-          column class=SafeButtons
-            button press=moreFitted testId="safe-fitted-more"
-              text "More rows"
-            button press=fewerFitted testId="safe-fitted-fewer"
-              text "Fewer rows"
-          for n in range(fittedRows) key=n
-            column class=Stripe background-color=(n % 2 == 0 ? "light-dark(#f2f2f7, #1c1c1e)" : "transparent") testId=`safe-fitted-row-${n + 1}`
-              text `Fitted row ${n + 1}`
+        scroll id="safe-scroll-fitted" flex=1 min-height=0 overflow-x="hidden" testId="safe-scroll"
+          column padding=16 padding-left=(host == "ios" ? "calc(var(--exact-owner-safe-area-inset-left) + 16px)" : none) padding-right=(host == "ios" ? "calc(var(--exact-owner-safe-area-inset-right) + 16px)" : none) row-gap=12 testId="safe-fitted-body"
+            HostNote(host=host)
+            InsetReadout(label="Its safe area", id=scenario, inRow=false)
+            text presentationNote(host, scenario) class=SafeNote
+            text "Orange marks the safe area. The sheet grows with its rows until it reaches its maximum height. Add more rows to scroll." class=SafeNote
+            column class=SafeButtons
+              button press=moreFitted testId="safe-fitted-more"
+                text "More rows"
+              button press=fewerFitted testId="safe-fitted-fewer"
+                text "Fewer rows"
+            for n in range(fittedRows) key=n
+              column class=Stripe background-color=(n % 2 == 0 ? "light-dark(#f2f2f7, #1c1c1e)" : "transparent") testId=`safe-fitted-row-${n + 1}`
+                text `Fitted row ${n + 1}`
       if sheet and not fitted
         // A browser's sheet clears its foot with a bottom border; a browser's popover and the native hosts inset or pad it,
         // the popover zeroing that border so it clears the foot once should it fall back to a narrow sheet
-        scroll id=`safe-scroll-${scenario}` flex=1 min-height=0 -exact-safe-area-ignore=(authoredHeader ? none : "container left right") box-sizing="border-box" padding-left=(authoredHeader ? none : "var(--exact-safe-area-inset-left)") padding-right=(authoredHeader ? none : "var(--exact-safe-area-inset-right)") border-bottom=(host == "web" and popover ? "0px solid transparent" : none) testId="safe-scroll"
-          column padding-left=16 padding-right=16 padding-top=(authoredHeader or inFlowTop ? "16px" : "calc(var(--exact-safe-area-inset-top) + 16px)") padding-bottom=(authoredHeader or host == "web" and not popover ? "16px" : "calc(var(--exact-safe-area-inset-bottom) + 16px)") row-gap=12
+        scroll id=`safe-scroll-${scenario}` flex=1 min-height=0 -exact-safe-area-ignore=(authoredHeader or platformInsets ? none : "container left right") box-sizing="border-box" padding-left=(authoredHeader or platformInsets ? none : "var(--exact-safe-area-inset-left)") padding-right=(authoredHeader or platformInsets ? none : "var(--exact-safe-area-inset-right)") border-bottom=(host == "web" and popover ? "0px solid transparent" : none) testId="safe-scroll"
+          column padding-left=16 padding-right=16 padding-top=(authoredHeader or inFlowTop or platformInsets ? "16px" : "calc(var(--exact-safe-area-inset-top) + 16px)") padding-bottom=(authoredHeader or platformInsets or host == "web" and not popover ? "16px" : "calc(var(--exact-safe-area-inset-bottom) + 16px)") row-gap=12
             HostNote(host=host)
-            InsetReadout(label="Its safe area", id=scenario)
+            InsetReadout(label="Its safe area", id=scenario, inRow=false)
             text presentationNote(host, scenario) class=SafeNote
             text how class=SafeNote
       if panes
-        row arrangement="split" flex=1 min-height=0 testId="safe-panes"
-          scroll id=`safe-scroll-${scenario}` height="100%" flex=1 testId="safe-pane-primary"
-            column padding=16 padding-left="calc(var(--exact-safe-area-inset-left) + 16px)" padding-right="calc(var(--exact-safe-area-inset-right) + 16px)" row-gap=12
-              HostNote(host=host)
-              InsetReadout(label="Read in the primary pane", id="primary")
-              text "UIKit arranges the two panes on iOS 27.1 and later, each with the safe area of the edges it meets, and on a closed iPhone Duo shows the primary pane alone. Elsewhere CSS lays them out side by side, and both read this screen's numbers." class=SafeNote
-          scroll id="safe-pane-secondary-scroll" height="100%" flex=1 testId="safe-pane-secondary"
-            column padding=16 padding-left="calc(var(--exact-safe-area-inset-left) + 16px)" padding-right="calc(var(--exact-safe-area-inset-right) + 16px)" row-gap=12
-              InsetReadout(label="Read in the secondary pane", id="secondary")
+        ArrangedPanes(host=host)
+
+fn hingeInBox(frame: option<HingeRect>, box: HingeRect): HingeRect = match frame {
+  case some(band) => HingeRect(x=max(band.x, box.x) - box.x, y=max(band.y, box.y) - box.y, width=min(band.x + band.width, box.x + box.width) - max(band.x, box.x), height=min(band.y + band.height, box.y + box.height) - max(band.y, box.y)),
+  case none => HingeRect(x=0, y=0, width=0, height=0)
+}
 
 fn rowLabel(n: number, plain: bool): string = plain ? `Row ${n}` : n == 1 ? "The first row rests below the bar" : n == 20 ? "The last row rests above the home indicator" : `Row ${n}`
 

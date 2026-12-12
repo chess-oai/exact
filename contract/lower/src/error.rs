@@ -189,9 +189,12 @@ pub(crate) fn err<T>(
     })
 }
 
+const _: () = assert!(contract_syntax::MAX_SITE_DEPTH == exact_plan::MAX_SITE_DEPTH);
+
 /// Map a plan validation failure at the end of lowering to its diagnostic.
-/// Over-limit counts take `lower-plan-too-large` with actionable advice; any
-/// other failure stays `lower-invalid-plan`.
+/// Over-limit counts take `lower-plan-too-large` and acyclic over-depth sites
+/// take `lower-site-depth`, both with actionable advice; any other failure
+/// stays `lower-invalid-plan`.
 pub(crate) fn plan_error(error: exact_plan::PlanError, span: Span) -> LowerError {
     match &error {
         exact_plan::PlanError::BadCount { table, count }
@@ -203,6 +206,15 @@ pub(crate) fn plan_error(error: exact_plan::PlanError, span: Span) -> LowerError
                 span,
             }
         }
+        exact_plan::PlanError::SiteTooDeep {
+            depth: Some(_), ..
+        } => LowerError {
+            id: "lower-site-depth",
+            message: format!(
+                "{error}. Flatten deeply nested wrappers or component uses, or replace a long `if` / `else if` chain with `match`"
+            ),
+            span,
+        },
         _ => LowerError {
             id: "lower-invalid-plan",
             message: error.to_string(),
@@ -606,14 +618,40 @@ mod tests {
             "{truncated}"
         );
 
-        let other = plan_error(
+        let too_deep = plan_error(
             PlanError::SiteTooDeep {
                 table: "nodes",
                 row: 256,
+                depth: Some(257),
             },
             span,
         );
-        assert_eq!(other.id, "lower-invalid-plan");
-        assert!(other.message.contains("SiteTooDeep"), "{other}");
+        assert_eq!(too_deep.id, "lower-site-depth");
+        assert!(
+            too_deep
+                .message
+                .contains("view sites nest 257 levels deep (at `nodes` row 256), over the limit of 256 (MAX_SITE_DEPTH)"),
+            "{too_deep}"
+        );
+        assert!(
+            too_deep.message.contains("Flatten deeply nested"),
+            "{too_deep}"
+        );
+
+        let cycle = plan_error(
+            PlanError::SiteTooDeep {
+                table: "nodes",
+                row: 0,
+                depth: None,
+            },
+            span,
+        );
+        assert_eq!(cycle.id, "lower-invalid-plan");
+        assert!(
+            cycle
+                .message
+                .contains("site parent links form a cycle at `nodes` row 0"),
+            "{cycle}"
+        );
     }
 }

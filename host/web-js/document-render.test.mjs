@@ -204,13 +204,12 @@ component Rows
     } });
     let browser;
     try {
-      browser = await open({ host: 'web', url: server.url.href + '?kind=b' });
-      const journal = await browser.carrier.evaluate('globalThis.exact.journal');
-      expect([renderer, await browser.carrier.evaluate(rows), journal.some(l => /abandoned/.test(l))]).toEqual([renderer, 'b1b2', true]);
-      await browser.close(); browser = null;
-      browser = await open({ host: 'web', url: server.url.href });
-      const kept = await browser.carrier.evaluate('globalThis.exact.journal');
-      expect([renderer, await browser.carrier.evaluate(rows), kept.some(l => l.endsWith('adopted the document'))]).toEqual([renderer, 'a1a2b1b2', true]);
+      for (const [query, want, adopted] of [['?kind=b', 'b1b2', false], ['?kind=z', '', false], ['', 'a1a2b1b2', true]]) {
+        browser = await open({ host: 'web', url: server.url.href + query });
+        const journal = await browser.carrier.evaluate('globalThis.exact.journal');
+        expect([renderer, query, await browser.carrier.evaluate(rows), adopted ? journal.some(l => l.endsWith('adopted the document')) : journal.some(l => /abandoned/.test(l))]).toEqual([renderer, query, want, true]);
+        await browser.close(); browser = null;
+      }
     } finally { await browser?.close(); server.stop(true); }
   }, {}, {}, renderer);
 }, 180000);
@@ -327,7 +326,7 @@ component Home
 }, 180000);
 
 test('the render context reports UTC independently of the machine zone', async () => {
-  const dir = mkdtempSync(resolve(import.meta.dir, '../../target/place-render-test-'));
+  mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true }); const dir = mkdtempSync(resolve(import.meta.dir, '../../target/place-render-test-'));
   try {
     mkdirSync(resolve(dir, '.gen'));
     writeFileSync(resolve(dir, '.gen/page-style.json'), '[]');
@@ -679,7 +678,7 @@ component Bars
 // without moving.
 test('pages rendered ahead of time scroll the selected route before they adopt, and adopt without moving', async () => {
   if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
-  const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/prerender-scroll-test-')), servers = {};
+  const root = resolve(import.meta.dir, '../..'); mkdirSync(resolve(root, 'target'), { recursive: true }); const dir = mkdtempSync(resolve(root, 'target/prerender-scroll-test-')), servers = {};
   try {
     const source = resolve(dir, 'app.contract');
     writeFileSync(source, `routes nav
@@ -1488,12 +1487,13 @@ component App
 `, async (_, html, dist) => {
     const { pageServer } = await import('./render.mjs');
     const page = pageServer(dist, undefined, () => {});
-    const at = async headers => { const r = await page('/', name => headers[name]); return [/>(\w+ (?:fine|coarse) \w+)</.exec(Buffer.from(r.body).toString())?.[1], r.headers['accept-ch']?.includes('Sec-CH-Viewport-Width')]; };
+    const at = async headers => { const r = await page('/', name => headers[name]); return [/>(\w+ (?:fine|coarse) \w+)</.exec(Buffer.from(r.body).toString())?.[1], r.headers['accept-ch']?.includes('Sec-CH-Viewport-Width') && !r.headers['accept-ch']?.split(', ').includes('Viewport-Width') && r.headers.vary?.split(', ').includes('Viewport-Width')]; };
     const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15';
     const phone = 'Mozilla/5.0 (Linux; Android 11; moto g power (2022)) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
     expect(await at({ 'user-agent': mac })).toEqual(['wide fine hover', true]);
     expect(await at({ 'user-agent': phone, 'sec-ch-ua-mobile': '?1' })).toEqual(['narrow coarse none', true]);
     expect(await at({ 'user-agent': mac, 'sec-ch-viewport-width': '500' })).toEqual(['narrow fine hover', true]);
+    expect(await at({ 'user-agent': mac, 'viewport-width': '500' })).toEqual(['narrow fine hover', true]);
     expect(await at({})).toEqual(['narrow fine hover', true]);
   });
 }, 60000);

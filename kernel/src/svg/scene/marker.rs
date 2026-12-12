@@ -357,6 +357,7 @@ impl Resolver<'_, '_> {
             blend: 0,
             isolate: false,
             instance: true,
+            bounding_box_cursor: None,
             kind: Kind::Viewport {
                 rect: (0.0, 0.0, w, h),
                 view: Some(view),

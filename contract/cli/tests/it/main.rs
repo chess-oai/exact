@@ -17,6 +17,7 @@ mod app_icon;
 mod aria;
 mod aria_numbers;
 mod aria_option_bool;
+mod aria_states;
 mod arrangement;
 mod aspect_fit;
 mod asset_paths;
@@ -58,6 +59,7 @@ mod collection_into_view_wait;
 mod collection_nest;
 mod collection_reuse;
 mod collection_start;
+mod collection_visible_range;
 mod color_scheme;
 mod color_spaces;
 mod compose;
@@ -77,6 +79,7 @@ mod decorations;
 mod delete_rows;
 mod delivery;
 mod desktop;
+mod desktop_accessibility;
 mod device;
 mod devices;
 mod diagnostic_edits;
@@ -92,6 +95,7 @@ mod duo_lab;
 mod duplicate_dialog_id;
 mod entropy;
 mod enum_prop_literals;
+mod expr_depth;
 mod fetch_faults;
 mod first;
 mod fixed_beside;
@@ -140,6 +144,7 @@ mod forma_serve_shadow_columns;
 mod forma_serve_slots;
 mod forma_set_param;
 mod forma_shadows;
+mod forma_shorthands;
 mod forma_type;
 mod forma_var;
 mod forma_walk_cache;
@@ -168,6 +173,7 @@ mod height_binding;
 mod history_swipe;
 mod icon_forms;
 mod icon_path_readers;
+mod image_load;
 mod inference_order;
 mod inline_image;
 mod inline_sides;
@@ -291,6 +297,7 @@ mod repair_keeps;
 mod replacement_place;
 mod replacement_tree;
 mod return_presses;
+mod route_flex;
 mod route_parts;
 mod routeless_header;
 mod routes;
@@ -330,6 +337,7 @@ mod stack_depth;
 mod stack_split;
 mod state_looks;
 mod state_parts;
+mod state_parts_outline;
 mod status_bar;
 mod store_update;
 mod strings;
@@ -351,6 +359,7 @@ mod tab_accessory;
 mod tab_panel_children;
 mod tables;
 mod target_names;
+mod test_cache;
 mod tests_decl;
 mod tests_layout;
 mod tests_name;
@@ -366,6 +375,7 @@ mod tips;
 mod tool_calls;
 mod top_layer_inheritance;
 mod transform_binding;
+mod transform_motion;
 mod transient_resources;
 mod trim;
 mod typescript;
@@ -394,3 +404,49 @@ mod window_commands;
 mod window_management;
 mod windows_shortcuts;
 mod zoom;
+
+/// This thread's CPU time on Unix (`CLOCK_THREAD_CPUTIME_ID`), or wall time elsewhere:
+/// excludes wait for a core when the suite runs alongside other builds.
+pub(crate) struct ThreadCpu {
+    #[cfg(unix)]
+    start: std::time::Duration,
+    #[cfg(not(unix))]
+    start: std::time::Instant,
+}
+
+impl ThreadCpu {
+    pub(crate) fn start() -> Self {
+        Self {
+            #[cfg(unix)]
+            start: Self::now(),
+            #[cfg(not(unix))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    pub(crate) fn elapsed(&self) -> std::time::Duration {
+        #[cfg(unix)]
+        {
+            Self::now().saturating_sub(self.start)
+        }
+        #[cfg(not(unix))]
+        {
+            self.start.elapsed()
+        }
+    }
+
+    #[cfg(unix)]
+    fn now() -> std::time::Duration {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a valid `timespec` for `clock_gettime` to fill.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) },
+            0,
+            "this thread's CPU clock"
+        );
+        std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+}

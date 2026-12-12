@@ -727,6 +727,36 @@ impl Kernel {
         self.region = saved.region;
         self.arena.spend_text_revisions(&trial);
     }
+
+    /// Committed border box and resolved margins for `view` when it is already
+    /// cleanly laid out in `block`, avoiding a trial layout copy.
+    pub fn laid_block_measure(&self, view: ViewId, block: HostBlock) -> Option<BlockMeasure> {
+        let slot = self.arena.slot_of(view)?;
+        if self.arena.flags(slot).has(NodeFlags::HIDDEN) {
+            return None;
+        }
+        let held = self.arena.blocks.held(slot)?;
+        if held.block != block {
+            return None;
+        }
+        let node = self.arena.taffy(slot)?;
+        let tree = self.layout.as_deref().and_then(LayoutMirror::tree_ref)?;
+        if tree.is_dirty(node) {
+            return None;
+        }
+        let l = tree.layout(node);
+        let clear = held.cleared;
+        Some(BlockMeasure {
+            used: used_in(
+                crate::kernel::keyboard::above_keys(&self.arena, slot, block),
+                clear,
+                &l,
+            ),
+            origin: (clear[3] + l.location.x, clear[0] + l.location.y),
+            border: (l.size.width, l.size.height),
+            margin: [l.margin.top, l.margin.right, l.margin.bottom, l.margin.left],
+        })
+    }
 }
 
 /// Saved kernel state held while a host probe runs against a trial layout copy

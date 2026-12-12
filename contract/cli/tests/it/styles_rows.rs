@@ -1142,14 +1142,6 @@ component App
 "#,
         ),
         (
-            "template-folded anchor",
-            r#"component App
-  view
-    column
-      column popover="auto" top=`anchor(bottom)`
-"#,
-        ),
-        (
             "inline run under p",
             "component App\n  view\n    column\n      p\n        text \"Card\" popover=\"auto\" top=\"anchor(bottom)\"\n",
         ),
@@ -1337,10 +1329,10 @@ component App
         "component App\n  view\n    column\n      column popover=\"auto\" left=14 right=14 top=\"anchor(bottom)\"\n",
     )
     .unwrap();
-    // Web-only and painted manifests (Linux, Windows, Android): no style-undrawn warning.
+    // All graphical targets (web, Apple, and painted) place literal block anchor() insets: no style-undrawn warning.
     for manifest in [
         r#"{"app":{"id":"com.example.anchor","name":"T"},"host":{"web":{}}}"#,
-        r#"{"app":{"id":"com.example.anchor","name":"T"},"host":{"linux":{},"windows":{},"android":{}}}"#,
+        r#"{"app":{"id":"com.example.anchor","name":"T"},"host":{"ios":{},"tvos":{},"macos":{},"linux":{},"windows":{},"android":{},"web":{}}}"#,
     ] {
         std::fs::write(dir.join("app.json"), manifest).unwrap();
         let (res, warnings) = contract::compile_path_all_warned(&app, false);
@@ -1350,31 +1342,5 @@ component App
             "{manifest}: {warnings:?}"
         );
     }
-    // Cross-platform manifest: emits LLP 1159.000 `style-undrawn` from schema `hosts`
-    // for ios, tvos, macos (not web, linux, windows, or android).
-    std::fs::write(
-        dir.join("app.json"),
-        r#"{"app":{"id":"com.example.anchor","name":"T"},"host":{"web":{},"ios":{},"tvos":{},"linux":{},"android":{},"macos":{},"windows":{}}}"#,
-    )
-    .unwrap();
-    let (res, warnings) = contract::compile_path_all_warned(&app, false);
-    assert!(res.is_ok(), "{:?}", res.err());
-    let host_warns: Vec<_> = warnings
-        .iter()
-        .filter(|w| w.id == "style-undrawn")
-        .collect();
-    assert_eq!(host_warns.len(), 1, "{warnings:?}");
-    let msg = &host_warns[0].message;
-    for host in ["ios", "tvos", "macos"] {
-        assert!(msg.contains(host), "missing {host} in {msg}");
-    }
-    assert!(
-        msg.contains("contract vocab top")
-            && !msg.contains("host.web")
-            && !msg.contains("linux")
-            && !msg.contains("windows")
-            && !msg.contains("android"),
-        "unexpected message: {msg}"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }

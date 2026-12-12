@@ -168,14 +168,20 @@ pub fn run(file: &Path, options: &Options) -> Result<bool, String> {
         .flat_map(|(test_file, tests)| tests.iter().map(move |t| (test_file, t)))
         .collect();
     let mut scripts = crate::side_by_side(authored.len() + 1, jobs, |i| match authored.get(i) {
-        Some((test_file, t)) => {
-            crate::script::test_case(&show(test_file), &source, Some(&file), t, Some(&plan))
-        }
-        None => Ok(crate::explore_with(
+        Some((test_file, t)) => crate::script::test_case_for_host(
+            &show(test_file),
+            &source,
+            Some(&file),
+            t,
+            Some(&plan),
+            options.js,
+        ),
+        None => Ok(crate::explore_for_host(
             &show(&file),
             &source,
             Some(&file),
             Some(&plan),
+            options.js,
         )),
     });
     let explore = scripts.pop().expect("the explore script")?;

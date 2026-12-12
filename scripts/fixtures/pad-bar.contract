@@ -2,10 +2,11 @@
 // Unit-converter's shape: a large-title header over a grouped list whose
 // FROM section holds a decimal field that asks for ± and Done (a negative
 // `min`, `enterkeyhint="done"`) and a Swap button under it, low enough that
-// the keys would cover them, then a TO section. Focused, the field and its
-// section stay above the keyboard's top, the accessory bar's included; the
-// bar paints no band of its own, and what shows behind it is the list's
-// background, not the canvas's (PadBarIOSTests).
+// the keys would cover them, then a TO section. Focused, the field's row
+// stays above the keyboard's top, the accessory bar's included, and Swap
+// stays under the keys, as in UIKit's list; the bar paints no band of its
+// own, and what shows behind it is the list's background, not the canvas's
+// (PadBarIOSTests).
 routes nav
   convert "/"
 

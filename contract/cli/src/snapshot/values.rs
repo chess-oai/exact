@@ -72,9 +72,11 @@ fn parsed_color(s: &str) -> bool {
 /// kind the leaf draws: never conic, repeating or an image.
 fn unparsed_gradient(s: &str) -> bool {
     exact_kernel::gradient::BackgroundImage::check(s).is_err()
-        && !["conic-gradient", "repeating-", "url("]
-            .iter()
-            .any(|k| s.contains(k))
+        && !["conic-gradient", "repeating-", "url("].iter().any(|k| {
+            s.as_bytes()
+                .windows(k.len())
+                .any(|w| w.eq_ignore_ascii_case(k.as_bytes()))
+        })
 }
 fn radius(e: &Expr) -> bool {
     match e {

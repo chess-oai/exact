@@ -168,13 +168,14 @@
   global.exactHost = function exactHost() {
     answerOnly("exactHost()");
     var kind = host(12, "host", "");
-    if (kind === undefined) throw storageError("exactHost() is unavailable during bake", "bake");
+    if (kind === undefined) throw storageError("exactHost() is unavailable during bake", "bake", true);
     return kind;
   };
   global.exactProcess = function exactProcess() {
     answerOnly("exactProcess()");
     var id = host(12, "process", "");
-    if (id === undefined) throw storageError("exactProcess() is unavailable during bake", "bake");
+    if (id === undefined) throw storageError("exactProcess() is unavailable during bake", "bake", true);
+    if (id === "render") throw storageError("exactProcess() is unavailable during render", "render", true);
     return Object.freeze({ id: id });
   };
   // Host work an answer waits on that is neither a fetch nor storage (the
@@ -250,6 +251,7 @@
   var work = global.__exact_module_work({
     host: host,
     route: moduleWide,
+    current: function () { return currentCall; }, readyAll: readyAll,
     live: function (c) {
       return !!c && c !== background && !c.stream && !c.module && c.status === "pending" && !c.replied && !c.letGo;
     },
@@ -474,6 +476,7 @@
     secretEffect: function (call) {
       storeEnv.secretEffect(call);
     },
+    storageError: function (m, c, f) { return storageError(m, c, f); },
   });
   delete global.__exact_fetch;
   var request = fetches.request,
@@ -481,7 +484,7 @@
     withdrawFetches = fetches.withdrawFetches;
 
   // Signing in through the system browser (auth.js).
-  global.__exact_auth({ host: host, answerOnly: answerOnly });
+  global.__exact_auth({ host: host, answerOnly: answerOnly, storageError: function (m, c, f) { return storageError(m, c, f); } });
   delete global.__exact_auth;
 
   var calls = new Map(), gcOwed = false, owedStamp = null;

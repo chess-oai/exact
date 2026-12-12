@@ -16,6 +16,7 @@ import { webCompiler } from './module.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { drivable } from '../../scripts/coverage.mjs';
 import { warmRustRenderer } from './rendered-pages.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.ttf': 'font/ttf', '.wasm': 'application/wasm' };

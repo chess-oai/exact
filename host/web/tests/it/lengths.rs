@@ -136,6 +136,96 @@ component App
 }
 
 #[test]
+fn resize_updates_viewport_translate_spring_target_and_rolls_back_refused_resize() {
+    let spring_frames = |batch: &str| -> Option<(Vec<f64>, Vec<f64>)> {
+        let json: serde_json::Value = serde_json::from_str(batch).unwrap();
+        let vals = json["ops"]
+            .as_array()?
+            .iter()
+            .find(|op| op["op"] == "animate" && op["property"] == "translate")?["values"]
+            .as_array()?;
+        let first = vals
+            .first()?
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_f64())
+            .collect();
+        let last = vals
+            .last()?
+            .as_array()?
+            .iter()
+            .filter_map(|v| v.as_f64())
+            .collect();
+        Some((first, last))
+    };
+    // 1. Without exactViewport(): resize still restates viewport translate and lowers the spring.
+    let plan = contract::compile(
+        r#"
+component App
+  view
+    main
+      view testId="card" width=40 height=40 translate="0 50vh" transition="translate -exact-spring(400, 40, 1)"
+"#,
+    )
+    .unwrap();
+    exact_web::link(exact_web_capabilities::ALL);
+    let (mut host, boot) = Host::boot(
+        &plan.encode(),
+        NoData,
+        exact_runner::Viewport::sized(400.0, 200.0),
+        "/",
+    )
+    .unwrap();
+    // CSS keeps authored `50vh` and boot adopts 100px with no boot animation.
+    assert!(boot.contains("translate:0px 50vh;"), "{boot}");
+    assert_eq!(spring_frames(&boot), None, "{boot}");
+    assert_eq!(host.runner().kernel().viewport_basis(), (400.0, 200.0));
+
+    // Refused resize leaves viewport_basis unchanged and starts no spring.
+    let refused = host.resize(exact_runner::Viewport::sized(-10.0, 600.0), 100.0);
+    assert!(refused.contains("error"), "{refused}");
+    assert_eq!(host.runner().kernel().viewport_basis(), (400.0, 200.0));
+    assert_eq!(spring_frames(&refused), None, "{refused}");
+
+    // Valid resize 400x200 -> 400x600 lowers spring frames 100 -> 300 on y.
+    let taller = host.resize(exact_runner::Viewport::sized(400.0, 600.0), 200.0);
+    let (first, last) = spring_frames(&taller).expect("spring lowered on resize");
+    assert_eq!((first[0], first[1]), (0.0, 100.0), "{taller}");
+    assert_eq!((last[0], last[1]), (0.0, 300.0), "{taller}");
+
+    // Same height (width only 400 -> 800): `50vh` target unchanged, no spurious spring.
+    let _ = host.advance(2500.0);
+    let wider = host.resize(exact_runner::Viewport::sized(800.0, 600.0), 2600.0);
+    assert_eq!(spring_frames(&wider), None, "{wider}");
+
+    // 2. With exactViewport(): static `0 50vh` beside a viewport-driven sibling still restates once.
+    let vp_plan = contract::compile(
+        r#"
+shape Viewport
+  height: number
+component App
+  resource vp = exactViewport() as shape Viewport
+  view
+    main
+      text `${vp.height}` testId="label"
+      view testId="card" width=40 height=40 translate="0 50vh" transition="translate -exact-spring(400, 40, 1)"
+"#,
+    )
+    .unwrap();
+    let (mut vp_host, _) = Host::boot(
+        &vp_plan.encode(),
+        NoData,
+        exact_runner::Viewport::sized(400.0, 200.0),
+        "/",
+    )
+    .unwrap();
+    let grown = vp_host.resize(exact_runner::Viewport::sized(400.0, 600.0), 100.0);
+    let (first, last) = spring_frames(&grown).expect("spring lowered alongside exactViewport()");
+    assert_eq!((first[0], first[1]), (0.0, 100.0), "{grown}");
+    assert_eq!((last[0], last[1]), (0.0, 300.0), "{grown}");
+}
+
+#[test]
 fn the_document_declares_every_owner_env_property() {
     use exact_kernel::style::env::{owner_name, Edge, Region, SegmentVar, ENV_NAMES};
     use std::collections::BTreeSet;

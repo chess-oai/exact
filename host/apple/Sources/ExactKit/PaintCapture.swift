@@ -45,6 +45,8 @@ extension Capture {
                 }
             }
         }
+        // Each clip box copied so far, by the node it clips.
+        var clipped: [ObjectIdentifier: NodeView] = [:]
         func picture(_ image: CGImage, in bounds: CGRect) -> CALayer {
             let layer = CALayer()
             layer.frame = bounds
@@ -52,8 +54,16 @@ extension Capture {
             return layer
         }
         #endif
+        func ownerNode(_ child: CALayer) -> NodeView? {
+            guard let view = owners[ObjectIdentifier(child)] else { return nil }
+            #if os(macOS)
+            if let holder = view as? FrameScaleHolder { return holder.owner }
+            #endif
+            return view as? NodeView
+        }
         func copy(_ source: CALayer, inheritedFlip: Bool = false, inheritedScale: CGFloat = 2) -> CALayer {
-            source.displayIfNeeded()
+            // Drawn contents give the copy its inputs, so the capture can leave the live store pending
+            if !(source is DrawnContents) { source.displayIfNeeded() }
             // Start with the model: presentation does not yet contain writes
             // in the current transaction, even on a layer animating another key.
             let values = source
@@ -79,17 +89,26 @@ extension Capture {
             // nothing at a fractional device scale (a page zoom) until it is
             // laid out again, however often it draws.
             let redrawn: (image: CGImage, box: CGRect)? = {
-                guard let node = owners[ObjectIdentifier(source)] as? NodeView else { return nil }
+                guard let view = owners[ObjectIdentifier(source)] else { return nil }
+                // AppKit tints template NSImageViews on their backing layers rather than
+                // their bitmap contents; redraw via public AppKit drawing so captures keep
+                // symbol tinting without reading undocumented CALayer keys.
+                if let imageView = view as? NSImageView,
+                   imageView.image?.isTemplate == true || imageView.contentTintColor != nil {
+                    return Capture.imageViewPicture(imageView, scale: scale).map { ($0, imageView.bounds) }
+                }
+                guard view is NodeView || view is FrameScaleHolder || view is FrameClipView else { return nil }
                 let stores = (source.sublayers ?? []).filter(Capture.borrowsBackingStore)
                 guard Capture.borrowsBackingStore(source) || !stores.isEmpty else { return nil }
                 // Out to whole device pixels, so the picture is not resampled into its box.
-                let ink = stores.reduce(node.bounds) { $0.union($1.frame) }
+                let ink = stores.reduce(view.bounds) { $0.union($1.frame) }
                 let pixels = CGRect(x: ink.minX * scale, y: ink.minY * scale, width: ink.width * scale, height: ink.height * scale)
                     .insetBy(dx: 0.001, dy: 0.001).integral
                 let box = CGRect(x: pixels.minX / scale, y: pixels.minY / scale, width: pixels.width / scale, height: pixels.height / scale)
-                return Capture.drawing(of: node, in: box, scale: scale).map { ($0, box) }
+                return Capture.drawing(of: view, in: box, scale: scale).map { ($0, box) }
             }()
-            let ownStore = redrawn != nil && Capture.borrowsBackingStore(source)
+            let redrawnImageView = redrawn != nil && owners[ObjectIdentifier(source)] is NSImageView
+            let ownStore = redrawn != nil && (redrawnImageView || Capture.borrowsBackingStore(source))
             var drawn = redrawn.map { picture($0.image, in: $0.box) }
             if let shadow = Capture.shadowPicture(of: layer, flipped: flipped, scale: scale) {
                 layer.contents = shadow
@@ -110,7 +129,7 @@ extension Capture {
             // own fill/gradient layers. Authored 3D transforms stay intact.
             let owner = owners[ObjectIdentifier(source)]
             #if os(macOS)
-            var children = branches[ObjectIdentifier(source)] ?? []
+            var children = redrawnImageView ? [] : (branches[ObjectIdentifier(source)] ?? [])
             // The CPU renderer cannot replay glass content portals. Paint
             // its public content view above the copied effect layers.
             if #available(macOS 26, *),
@@ -132,9 +151,9 @@ extension Capture {
             #endif
             let childSet = Set(children.map(ObjectIdentifier.init))
             let replacements = Set(children.flatMap { child -> [ObjectIdentifier] in
-                guard let node = owners[ObjectIdentifier(child)] as? NodeView else { return [] }
+                guard let node = ownerNode(child) else { return [] }
                 #if os(macOS)
-                let mirrors = [node.boxFilter?.picture, node.shadowStand]
+                let mirrors = [node.boxFilter?.picture, node.shadowStand, node.backdropStand]
                 #else
                 let mirrors = [node.boxFilter?.picture]
                 #endif
@@ -145,7 +164,7 @@ extension Capture {
             // Own contents and decorations first: shadow casters, fills,
             // text rasters, Canvas 2D pictures. Each view branch is below.
             #if os(macOS)
-            let redrawnStore = { (sub: CALayer) in redrawn != nil && Capture.borrowsBackingStore(sub) }
+            let redrawnStore = { (sub: CALayer) in redrawn != nil && (redrawnImageView || Capture.borrowsBackingStore(sub)) }
             #else
             let redrawnStore = { (_: CALayer) in false }
             #endif
@@ -167,29 +186,49 @@ extension Capture {
                 layer.addSublayer(copy(sub, inheritedFlip: flipped, inheritedScale: scale))
             }
             #if os(macOS)
-            if let node = owner as? NodeView {
-                // Metal and remote WebKit layers do not render into a CPU
-                // context. Keep their existing readback/snapshot providers.
+            // Metal and remote WebKit layers do not render into a CPU context.
+            // Keep their existing readback/snapshot providers, in the layer
+            // that holds those views: the node's clip box, where it has one,
+            // so that its clip applies to them as it does on screen. A node
+            // is copied before its clip box, a child view of it.
+            var pictured = owner as? NodeView
+            if let node = pictured, let box = node.clipBox {
+                clipped[ObjectIdentifier(box)] = node
+                pictured = nil
+            } else if pictured == nil, let owner {
+                pictured = clipped[ObjectIdentifier(owner)]
+            }
+            if let node = pictured {
                 if node.kind == "canvas", let image = node.canvases?.readback(view: node)?.cgImage {
                     layer.addSublayer(picture(image, in: node.bounds))
                 }
-                if !node.cssVisibilityHidden, let image = web[ObjectIdentifier(node)]?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                if node.frameHolder == nil, !node.cssVisibilityHidden, let image = web[ObjectIdentifier(node)]?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
                     layer.addSublayer(picture(image, in: node.bounds))
                 }
+            } else if let clip = owner as? FrameClipView, let node = clip.owner,
+                      !node.cssVisibilityHidden, let image = web[ObjectIdentifier(node)]?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                layer.addSublayer(picture(image, in: clip.bounds))
+            } else if let holder = owner as? FrameScaleHolder, holder.clipView == nil, let node = holder.owner,
+                      !node.cssVisibilityHidden, let image = web[ObjectIdentifier(node)]?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                layer.addSublayer(picture(image, in: holder.bounds))
             }
             #endif
             for child in children where !behind.contains(where: { $0 === child }) {
                 #if os(macOS)
-                // A backdrop box's shadow stands beside it to escape the
-                // backdrop clip. It keeps the box's place among siblings.
-                if let node = owners[ObjectIdentifier(child)] as? NodeView,
-                   let stand = node.shadowStand, stand.superlayer === source {
-                    layer.addSublayer(copy(stand, inheritedFlip: flipped, inheritedScale: scale))
+                // A backdrop box's shadow stand and a held iframe's backdrop stand
+                // sit directly below the node's layer in its superlayer.
+                if let node = owners[ObjectIdentifier(child)] as? NodeView {
+                    if let stand = node.shadowStand, stand.superlayer === source {
+                        layer.addSublayer(copy(stand, inheritedFlip: flipped, inheritedScale: scale))
+                    }
+                    if let stand = node.backdropStand, stand.superlayer === source {
+                        layer.addSublayer(copy(stand, inheritedFlip: flipped, inheritedScale: scale))
+                    }
                 }
                 #endif
                 // A filtered node's picture already includes its subtree.
                 // Drawing the masked source too would duplicate it.
-                if let node = owners[ObjectIdentifier(child)] as? NodeView, let filter = node.boxFilter,
+                if let node = ownerNode(child), let filter = node.boxFilter,
                    filter.picture.superlayer === source {
                     layer.addSublayer(copy(filter.picture, inheritedFlip: flipped, inheritedScale: scale))
                 } else { layer.addSublayer(copy(child, inheritedFlip: flipped, inheritedScale: scale)) }
@@ -228,7 +267,7 @@ extension Capture {
     /// the top. AppKit's context for a bitmap of `box.size` points keeps a
     /// shadow's offset and blur in points, as a view's backing store does;
     /// a bare `CGContext` takes them in device pixels.
-    static func drawing(of node: NodeView, in box: CGRect, scale: CGFloat) -> CGImage? {
+    static func drawing(of view: NSView, in box: CGRect, scale: CGFloat) -> CGImage? {
         let width = Int((box.width * scale).rounded()), height = Int((box.height * scale).rounded())
         guard width > 0, height > 0,
               let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
@@ -237,18 +276,42 @@ extension Capture {
         rep.size = box.size
         guard let bitmap = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
         let ctx = bitmap.cgContext
-        if node.isFlipped { ctx.translateBy(x: 0, y: box.height); ctx.scaleBy(x: 1, y: -1) }
+        if view.isFlipped { ctx.translateBy(x: 0, y: box.height); ctx.scaleBy(x: 1, y: -1) }
         ctx.translateBy(x: -box.minX, y: -box.minY)
         let redrawing = redrawingBackingStore
         redrawingBackingStore = true
         NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: node.isFlipped)
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: view.isFlipped)
         // AppKit draws a view under its effective appearance; outside its
         // display pass the current one is the app's, so a dynamic colour
         // would resolve for the app rather than the window.
-        node.effectiveAppearance.performAsCurrentDrawingAppearance { node.draw(box) }
+        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.draw(box) }
         NSGraphicsContext.restoreGraphicsState()
         redrawingBackingStore = redrawing
+        bitmap.flushGraphics()
+        return rep.cgImage
+    }
+
+    /// Public AppKit capture for a tinted or template `NSImageView`, preserving
+    /// its tint and symbol configuration without reading undocumented layer keys.
+    static func imageViewPicture(_ view: NSImageView, scale: CGFloat) -> CGImage? {
+        let box = view.bounds
+        let width = Int((box.width * scale).rounded()), height = Int((box.height * scale).rounded())
+        guard width > 0, height > 0,
+              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: width * 4, bitsPerPixel: 32)?.retagging(with: .sRGB) else { return nil }
+        rep.size = box.size
+        guard let bitmap = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        let ctx = bitmap.cgContext
+        if view.isFlipped { ctx.translateBy(x: 0, y: box.height); ctx.scaleBy(x: 1, y: -1) }
+        ctx.translateBy(x: -box.minX, y: -box.minY)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: view.isFlipped)
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            view.cell?.draw(withFrame: box, in: view)
+        }
+        NSGraphicsContext.restoreGraphicsState()
         bitmap.flushGraphics()
         return rep.cgImage
     }

@@ -4,7 +4,7 @@ import { compareWithFreshBuild, frameDifferences, placed, treeDifference } from 
 const reply = (
   boxes,
   spaces,
-  { scale = 2, origins = {}, sizes = {}, spaceOwners, spacers = {}, anchors = {}, stickies = {}, stickyRules = {} } = {},
+  { scale = 2, origins = {}, sizes = {}, spaceOwners, spacers = {}, anchors = {}, stickies = {}, stickyRules = {}, timelines = {} } = {},
 ) => ({
   scale,
   boxes,
@@ -16,6 +16,7 @@ const reply = (
   anchors,
   stickies,
   stickyRules,
+  timelines,
 });
 const allIn = (ids, space = 1) => Object.fromEntries(ids.map((id) => [id, space]));
 
@@ -106,6 +107,18 @@ test('a box a fresh build places elsewhere is named once, by its outermost node,
   expect(frameDifferences(before, moved).map((l) => l.split(' is at')[0])).toEqual(['info-list']);
 });
 
+test('a fold can move the document head without moving any content', () => {
+  const capture = (y, title = 'Sections', row = 82) => placed({ nodes: [
+    { id: 1, parent: null, type: 'View', props: {} },
+    { id: 2, parent: 1, type: 'Head', props: { headTitle: title } },
+    { id: 3, parent: 1, type: 'View', props: { testId: 'results' } },
+  ] }, reply({ 1: [0, 0, 547, 635], 2: [0, y, 0, 0], 3: [0, row, 547, 553] }, allIn([1, 2, 3])));
+  const folded = capture(24);
+  expect(frameDifferences(folded, capture(82))).toEqual([]);
+  expect(treeDifference(folded.nodes, capture(82, 'Results').nodes)).not.toBeNull();
+  expect(frameDifferences(folded, capture(82, 'Sections', 84)).map(line => line.split(' is at')[0])).toEqual(['results']);
+});
+
 test('a rebuild that shows another tree is told apart from one that shows the same', () => {
   const empty = reply({}, {});
   const tree = (editing) => ({ nodes: [
@@ -150,7 +163,7 @@ test('fresh-build comparison fails when a boxes reply omits required maps or per
   expect(() => placed(tree, { boxes })).toThrow('boxes: invalid scale');
   expect(() => placed(tree, { scale: 0, boxes })).toThrow('boxes: invalid scale');
   expect(() => placed(tree, { scale: 2, boxes })).toThrow('boxes: missing origins map');
-  for (const map of ['sizes', 'spaces', 'spaceOwners', 'spacers', 'anchors', 'stickies', 'stickyRules']) {
+  for (const map of ['sizes', 'spaces', 'spaceOwners', 'spacers', 'anchors', 'stickies', 'stickyRules', 'timelines']) {
     const incomplete = reply(boxes, spaces);
     delete incomplete[map];
     expect(() => placed(tree, incomplete)).toThrow(`boxes: missing ${map} map`);
@@ -887,4 +900,95 @@ test('sticky boxes and their descendants compare at the translation expected by 
 
   // A 20-point offset in the transformed footer's local space can cancel 40 points in the scroller.
   expect(frameDifferences(capture(152, 220, 48), capture(112, 220, 88))).toEqual([]);
+});
+
+test("a scroll or view timeline's consumer and what is under it are compared only where its scroller stands at the same offset", () => {
+  const tree = { nodes: [
+    { id: 1, parent: null, type: 'ScrollView', props: { testId: 'page' } },
+    { id: 2, parent: 1, type: 'View', props: { testId: 'sky' } },
+    { id: 3, parent: 2, type: 'View', props: { testId: 'layer' } },
+    { id: 4, parent: 3, type: 'Text', props: { testId: 'cloud' } },
+    { id: 5, parent: 1, type: 'Text', props: { testId: 'row' } },
+  ] };
+  const spaces = { 1: 1, 2: 2, 3: 2, 4: 2, 5: 2 };
+  const capture = (offset, layerTop, { cloudLeft = 20, rowTop = 400 } = {}) => placed(tree, reply({
+    1: [0, 0, 402, 874],
+    2: [0, 0, 402, 400],
+    3: [0, layerTop, 402, 400],
+    4: [cloudLeft, layerTop + 30, 80, 20],
+    5: [0, rowTop, 402, 54],
+  }, spaces, { spaceOwners: { 1: null, 2: 1 }, timelines: offset === null ? {} : { 3: offset } }));
+  const names = (lines) => lines.map((l) => l.split(' is at')[0]);
+  const fresh = capture(0, 0);
+
+  // Scrolled 420 points, the layer is drawn 140 lower, and its text with it.
+  expect(frameDifferences(capture(420, 140), fresh)).toEqual([]);
+  // What no timeline places is still compared.
+  expect(names(frameDifferences(capture(420, 140, { rowTop: 420 }), fresh))).toEqual(['row']);
+  // At the same offset the consumer and its text are held to the fresh build.
+  expect(names(frameDifferences(capture(0, 140), fresh))).toEqual(['layer']);
+  expect(names(frameDifferences(capture(0, 0, { cloudLeft: 60 }), fresh))).toEqual(['cloud']);
+  // A timeline placed in one capture alone is another offset.
+  expect(frameDifferences(capture(null, 140), fresh)).toEqual([]);
+
+  expect(() => placed(tree, reply({}, {}, { timelines: { 3: null } }))).toThrow('boxes: invalid timeline offset for #3');
+  expect(() => placed(tree, reply({}, {}, { timelines: { 9: 0 } }))).toThrow('boxes: invalid timeline offset for #9');
+});
+
+test('a refused rebuild retries until it applies, skips with a note if refusal persists, and still fails on malformed or transport errors', async () => {
+  const tree = { nodes: [{ id: 1, parent: null, type: 'View', props: {} }, { id: 2, parent: 1, type: 'Text', props: {} }] };
+  const boxes = reply({ 1: [0, 0, 390, 844], 2: [0, 10, 390, 20] }, allIn([1, 2]));
+  const held = "rebuild: the running plan did not boot again with the app's state";
+
+  const compare = async (onRebuild) => {
+    let rebuilds = 0;
+    const session = {
+      clock: async () => ({ settled: true }),
+      op: async ({ op }) => {
+        if (op === 'tree') return tree;
+        if (op === 'boxes') return boxes;
+        if (op === 'state') return { keyboard: { visible: false } };
+        if (op === 'rebuild') return onRebuild(++rebuilds);
+        return {};
+      },
+    };
+    const notes = [], failures = [];
+    jest.useFakeTimers();
+    try {
+      let settled = false;
+      const compared = compareWithFreshBuild(session, 'search', notes, failures).finally(() => { settled = true; });
+      for (let steps = 0; !settled && steps < 40; steps++) {
+        for (let ticks = 0; !settled && jest.getTimerCount() === 0 && ticks < 32; ticks++) await Promise.resolve();
+        if (!settled) jest.advanceTimersByTime(100);
+      }
+      await compared;
+    } finally {
+      jest.useRealTimers();
+    }
+    return { notes, failures, rebuilds };
+  };
+
+  // Thrown host error reply (as `operationReply` throws): retries until applied.
+  expect(await compare((n) => {
+    if (n <= 3) throw Object.assign(new Error(`rebuild: ${held}`), { reply: { error: held } });
+    return { rebuilt: true };
+  })).toEqual({ notes: [], failures: [], rebuilds: 4 });
+
+  // Persistent thrown host error reply becomes a documented skip note, not a failure.
+  expect(await compare(() => {
+    throw Object.assign(new Error(`rebuild: ${held}`), { reply: { error: held } });
+  })).toEqual({ notes: [`not compared with a fresh build: ${held}`], failures: [], rebuilds: 21 });
+
+  // Direct `{ error }` reply object also skips cleanly once retries expire.
+  expect(await compare(() => ({ error: held })))
+    .toEqual({ notes: [`not compared with a fresh build: ${held}`], failures: [], rebuilds: 21 });
+
+  // Malformed or transport errors fail immediately without retrying.
+  expect(await compare(() => {
+    throw Object.assign(new Error('rebuild: bad'), { malformed: true, reply: { malformed: true, error: 'bad' } });
+  })).toEqual({ notes: [], failures: ['search: the comparison with a fresh build: rebuild: bad'], rebuilds: 1 });
+
+  expect(await compare(() => {
+    throw new Error('carrier closed');
+  })).toEqual({ notes: [], failures: ['search: the comparison with a fresh build: carrier closed'], rebuilds: 1 });
 });

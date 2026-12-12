@@ -14,12 +14,15 @@ use exact_runner::{
 
 pub mod draw;
 mod export;
+mod forgotten;
 #[cfg(all(target_arch = "wasm32", getrandom_backend = "custom"))]
 mod random;
 pub mod sources;
 
+pub use forgotten::forgotten_request;
+
 /// Seam version, independent of the plan format version.
-pub const ABI: u32 = 18;
+pub const ABI: u32 = 20;
 /// Maximum request or response bytes, enforced on both sides.
 pub const MAX_MESSAGE: usize = exact_runner::MAX_HOST_WORK_BYTES;
 
@@ -1053,6 +1056,7 @@ fn read_http(r: &mut Reader<'_>, tag: u8) -> Result<Request, String> {
             HttpScheduling::Ordered
         },
         continuation: None,
+        source_turn: false,
         independent_continuation: None,
         fetch_body_pull: None,
         local: false,
@@ -1135,6 +1139,7 @@ pub fn call_reply(data: &[u8], store: &mut Store) -> Result<Answer, DataError> {
             .map(|_| r.string().map_err(error))
             .collect::<Result<Vec<_>, _>>()?;
         let entropy = r.u32().map_err(error)?;
+        let facts = r.u32().map_err(error)?;
         let count = r.count().map_err(error)?;
         let mut writes = Vec::new();
         for _ in 0..count {
@@ -1197,6 +1202,7 @@ pub fn call_reply(data: &[u8], store: &mut Store) -> Result<Answer, DataError> {
             observed,
             topics,
             entropy,
+            facts,
             writes,
             (read_keys, unkeyed_read),
             (written_keys, unkeyed_write),
@@ -1208,6 +1214,7 @@ pub fn call_reply(data: &[u8], store: &mut Store) -> Result<Answer, DataError> {
         observed,
         topics,
         entropy,
+        facts,
         writes,
         (read_keys, unkeyed_read),
         (written_keys, unkeyed_write),
@@ -1227,9 +1234,8 @@ pub fn call_reply(data: &[u8], store: &mut Store) -> Result<Answer, DataError> {
     for topic in &topics {
         store.observe_topic(topic);
     }
-    for _ in 0..entropy {
-        store.observe_entropy();
-    }
+    store.observe_entropy_draws(entropy as usize);
+    store.observe_fact_reads(facts as usize);
     for (name, value, durable) in writes {
         match (value, durable) {
             (Some(value), false) => store.set(&name, &value)?,
@@ -1280,7 +1286,7 @@ impl<D: DataSource> Session<D> {
         let op = r.u8().map_err(error)?;
         let mut w = header(match op {
             0 => 0,
-            1 | 2 => 1,
+            1 | 2 | 6 => 1,
             3 | 4 => 2,
             5 => 3,
             _ => return Err("unknown logic operation".into()),
@@ -1362,9 +1368,9 @@ impl<D: DataSource> Session<D> {
                     Some(name) => Err(exact_runner::StoreError::Locked(name).into()),
                     None => result,
                 };
-                // A read beyond its draws: each draw counts a read, and the
-                // draws cross apart below (LLP 1069.005 D2)
-                w.u8(u8::from(store.reads() > store.entropy_draws()));
+                // Facts and draws cross separately from the nameless read flag.
+                let (draws, facts) = (store.entropy_draws(), store.fact_reads());
+                w.u8(u8::from(store.reads() > draws.saturating_add(facts)));
                 let (read_keys, unkeyed_read) = store.take_read_keys();
                 let (written_keys, unkeyed_write) = store.take_written_keys();
                 debug_assert!(read_keys.len() <= Store::MAX_OBSERVED_KEYS);
@@ -1374,7 +1380,8 @@ impl<D: DataSource> Session<D> {
                 for topic in &topics {
                     w.string(topic);
                 }
-                w.u32(store.entropy_draws() as u32);
+                w.u32(u32::try_from(draws).map_err(error)?);
+                w.u32(u32::try_from(facts).map_err(error)?);
                 let writes = store.take_writes();
                 w.u32(writes.len() as u32);
                 for write in writes {
@@ -1454,6 +1461,10 @@ impl<D: DataSource> Session<D> {
                     }
                 }
             }
+            6 => {
+                forgotten::dispatch(&mut self.data, &mut r)?;
+                encode_result(&mut w, Ok(Answer::Now(Value::Unit)));
+            }
             _ => unreachable!(),
         }
         self.output = finish(w)?;
@@ -1461,6 +1472,8 @@ impl<D: DataSource> Session<D> {
     }
 }
 
+#[cfg(test)]
+mod forgotten_tests;
 #[cfg(test)]
 mod observation_tests;
 #[cfg(test)]

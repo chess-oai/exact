@@ -156,14 +156,29 @@ fn outside(v: &exact_forma::Value, vocab: &exact_forma::Vocab) -> String {
         Length::Base(r) => r.fold(&named),
         _ => None,
     };
-    let text = |n: f64| Length::Px(n).css();
+    let size_outside = |l: &Length| match l {
+        Length::Capped(style, cap) => named(style).map(|n| {
+            format!(
+                "min({}, {})",
+                Length::Rem(n / 16.0).css(),
+                Length::Px(*cap).css()
+            )
+        }),
+        _ => px(l).map(|n| Length::Px(n).css()),
+    };
     match v {
-        Value::Length(l) => px(l).map_or_else(|| v.css(), text),
-        Value::Type(t) => match px(&t.size) {
-            Some(n) => {
-                let mut sized = t.clone();
-                sized.size = Length::Px(n);
-                sized.css()
+        Value::Length(l) => size_outside(l).unwrap_or_else(|| v.css()),
+        Value::Type(t) => match size_outside(&t.size) {
+            Some(size) => {
+                let mut out: Vec<String> = Vec::new();
+                out.extend(t.style.clone());
+                out.extend(t.weight.map(|w| w.to_string()));
+                out.push(match &t.leading {
+                    Some(l) => format!("{size}/{l}"),
+                    None => size,
+                });
+                out.extend(t.family.clone());
+                out.join(" ")
             }
             None => v.css(),
         },

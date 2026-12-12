@@ -6,9 +6,11 @@
 //! colour arithmetic, so host libm rounding cannot change Forma's IR or digests.
 //! Cubes use explicit multiplication rather than `powi`'s unspecified precision.
 
+mod color_mix;
 mod function;
 mod mix;
 mod named;
+pub use color_mix::color_mix;
 pub use function::{function_args, light_dark};
 pub use mix::{hue_arc, mix, HueMethod, Interpolation, MixSpace};
 
@@ -154,6 +156,18 @@ pub enum Parsed {
 
 /// Parse a CSS colour, or `None` when it is not one.
 pub fn parse(input: &str) -> Option<Parsed> {
+    read(input, true)
+}
+
+/// [`parse`] without the clamps CSS Color 4 puts on a modern colour's
+/// lightness and chroma as it is parsed: the components a relative colour
+/// keeps (CSS Color 5 §4), which a fold writes in its space's own syntax
+/// (`oklab(from white 1.4 0 0)` as `oklab(1.4 0 0)`).
+pub fn parse_unclamped(input: &str) -> Option<Parsed> {
+    read(input, false)
+}
+
+fn read(input: &str, clamped: bool) -> Option<Parsed> {
     let s = trim(input).to_ascii_lowercase();
     if s == "currentcolor" {
         return Some(Parsed::Current);
@@ -173,7 +187,7 @@ pub fn parse(input: &str) -> Option<Parsed> {
         // `rgb (…)` is an identifier and a block, not a function (CSS Syntax 3 §4.3.4).
         let name = &s[..open];
         let body = s[open + 1..].strip_suffix(')')?;
-        if let Some(wide) = wide(name, body) {
+        if let Some(wide) = wide(name, body, clamped) {
             return Some(Parsed::Wide(wide));
         }
         return legacy(name, body).map(|(c, w)| Parsed::Legacy(c, w));
@@ -365,7 +379,9 @@ fn component(t: &str) -> Option<Arg> {
         ("turn", 360.0),
     ] {
         if let Some(v) = t.strip_suffix(unit) {
-            return number(v).map(|v| Arg::Angle(v * per_degree));
+            // In degrees, finite too: `1e308turn` is no hue.
+            let degrees = number(v).map(|v| v * per_degree);
+            return degrees.filter(|d| d.is_finite()).map(Arg::Angle);
         }
     }
     number(t).map(Arg::Num)
@@ -559,7 +575,7 @@ pub(crate) fn hwb(h: f64, w: f64, b: f64) -> (f64, f64, f64) {
     (f(r), f(g), f(bl))
 }
 
-fn wide(name: &str, body: &str) -> Option<Wide> {
+fn wide(name: &str, body: &str, clamped: bool) -> Option<Wide> {
     let (space, body) = match name {
         "lab" => (Space::Lab, body),
         "lch" => (Space::Lch, body),
@@ -590,12 +606,14 @@ fn wide(name: &str, body: &str) -> Option<Wide> {
         };
     }
     match space {
-        Space::Lab | Space::Lch => v[0] = v[0].clamp(0.0, 100.0),
-        Space::Oklab | Space::Oklch => v[0] = v[0].clamp(0.0, 1.0),
+        Space::Lab | Space::Lch if clamped => v[0] = v[0].clamp(0.0, 100.0),
+        Space::Oklab | Space::Oklch if clamped => v[0] = v[0].clamp(0.0, 1.0),
         _ => {}
     }
     if polar {
-        v[1] = v[1].max(0.0);
+        if clamped {
+            v[1] = v[1].max(0.0);
+        }
         v[2] = v[2].rem_euclid(360.0);
     }
     let mut missing = [false; 4];

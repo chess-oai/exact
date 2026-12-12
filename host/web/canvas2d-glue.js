@@ -72,7 +72,7 @@ class Replayer {
     // Assigning the bitmap's size clears it and resets the context (HTML).
     el.width = op.w; el.height = op.h;
     this.ctx = el.getContext("2d", settings);
-    this.base = op.scale; this.author = [1, 0, 0, 1, 0, 0]; this.plain = true; this.stack = []; this.objects = new Map(); this.srcs = new Map();
+    this.base = op.scale; this.author = [1, 0, 0, 1, 0, 0]; this.plain = true; this.stack = []; this.objects = new Map(); this.srcs = new Map(); this.fill = this.stroke = null;
     this.scratch = new Path2D();
     this.ctx.setTransform(this.base, 0, 0, this.base, 0, 0);
   }
@@ -96,9 +96,21 @@ class Replayer {
     return p;
   }
   image(id) { const src = this.srcs.get(id); const entry = src === undefined ? null : images.get(src); return entry?.ok ? entry.el : null; }
+  style(id) {
+    const p = this.objects.get(id);
+    if (!p?.repeat) return p ?? "transparent";
+    const el = this.image(p.image);
+    if (p.el !== el) { p.el = el; p.pat = el && this.ctx.createPattern(el, p.repeat); if (p.m) p.pat?.setTransform(p.m); }
+    return p.pat ?? "transparent";
+  }
+  sync() {
+    if (this.fill != null) this.ctx.fillStyle = this.style(this.fill);
+    if (this.stroke != null) this.ctx.strokeStyle = this.style(this.stroke);
+  }
   apply(view) {
     if (view.byteLength < 8 || view.getUint32(0, true) !== MAGIC || view.getUint32(4, true) !== 1) return false;
     const ctx = this.ctx;
+    this.sync();
     let n = new Float64Array(64);
     // A `display-p3` canvas's colours are Display P3 bytes.
     const rgba = this.p3 ? (i) => `color(display-p3 ${n[i] / 255} ${n[i + 1] / 255} ${n[i + 2] / 255} / ${n[i + 3]})` : (i) => colorText(n[i], n[i + 1], n[i + 2], n[i + 3]);
@@ -119,18 +131,16 @@ class Replayer {
       else for (let i = 0; i < count; i++) k[i] = view.getFloat64(at + i * 8, true);
       at += count * 8;
       switch (code) { // numbers: a jump table, where names compare one by one
-        case 1: /* save */ this.stack.push(this.author); ctx.save(); break;
-        case 2: /* restore */ if (this.stack.length) { this.setAuthor(this.stack.pop()); ctx.restore(); } break;
+        case 1: /* save */ this.stack.push([this.author, this.fill, this.stroke]); ctx.save(); break;
+        case 2: /* restore */ if (this.stack.length) { const [m, f, s] = this.stack.pop(); this.setAuthor(m); this.fill = f; this.stroke = s; ctx.restore(); this.sync(); } break;
         case 3: /* reset */
-          this.stack.length = 0; this.setAuthor([1, 0, 0, 1, 0, 0]); this.scratch = new Path2D();
+          this.stack.length = 0; this.fill = this.stroke = null; this.setAuthor([1, 0, 0, 1, 0, 0]); this.scratch = new Path2D();
           if (ctx.reset) ctx.reset(); else this.el.width = this.el.width;
           ctx.setTransform(this.base, 0, 0, this.base, 0, 0);
           break;
         case 4: /* setTransform */ this.setAuthor([k[0], k[1], k[2], k[3], k[4], k[5]]); break;
-        case 10: /* fillColor */ ctx.fillStyle = rgba(0); break;
-        case 12: /* strokeColor */ ctx.strokeStyle = rgba(0); break;
-        case 11: /* fillGradient */ case 36: /* fillPattern */ ctx.fillStyle = this.objects.get(k[0]) ?? "transparent"; break;
-        case 13: /* strokeGradient */ case 37: /* strokePattern */ ctx.strokeStyle = this.objects.get(k[0]) ?? "transparent"; break;
+        case 10: case 11: case 36: /* fillColor / fillGradient / fillPattern */ this.fill = code === 36 ? k[0] : null; ctx.fillStyle = code === 10 ? rgba(0) : this.style(k[0]); break;
+        case 12: case 13: case 37: /* strokeColor / strokeGradient / strokePattern */ this.stroke = code === 37 ? k[0] : null; ctx.strokeStyle = code === 12 ? rgba(0) : this.style(k[0]); break;
         case 14: /* lineWidth */ ctx.lineWidth = k[0]; break;
         case 15: /* lineCap */ ctx.lineCap = CAPS[k[0]]; break;
         case 16: /* lineJoin */ ctx.lineJoin = JOINS[k[0]]; break;
@@ -149,9 +159,13 @@ class Replayer {
         case 31: /* radialGradient */ this.objects.set(k[0], ctx.createRadialGradient(k[1], k[2], k[3], k[4], k[5], k[6])); break;
         case 33: /* conicGradient */ this.objects.set(k[0], ctx.createConicGradient(k[1], k[2], k[3])); break;
         case 32: /* colorStop */ this.objects.get(k[0])?.addColorStop(k[1], rgba(2)); break;
-        case 70: /* image */ this.srcs.set(k[0], textOf(k, 1, count)); break;
-        case 34: /* pattern */ { const el = this.image(k[1]); this.objects.set(k[0], el ? ctx.createPattern(el, REPEAT[k[2]]) : null); break; }
-        case 35: /* patternTransform */ this.objects.get(k[0])?.setTransform({ a: k[1], b: k[2], c: k[3], d: k[4], e: k[5], f: k[6] }); break;
+        case 70: /* image */ this.srcs.set(k[0], textOf(k, 1, count)); this.sync(); break;
+        case 34: /* pattern */ this.objects.set(k[0], { image: k[1], repeat: REPEAT[k[2]] }); break;
+        case 35: /* patternTransform */ {
+          const p = this.objects.get(k[0]);
+          if (p?.repeat) { p.m = { a: k[1], b: k[2], c: k[3], d: k[4], e: k[5], f: k[6] }; p.pat?.setTransform(p.m); }
+          break;
+        }
         case 40: /* beginPath */ ctx.beginPath(); break;
         case 41: /* moveTo */ ctx.moveTo(k[0], k[1]); break;
         case 42: /* lineTo */ ctx.lineTo(k[0], k[1]); break;

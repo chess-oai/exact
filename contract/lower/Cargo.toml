@@ -30,6 +30,10 @@ exact-num = { path = "../../num" }
 exact-color = { path = "../../color" }
 # The build's one design evaluator (LLP 1121 D2): `theme` and `app.forma`.
 exact-forma = { path = "../../forma" }
+# Markdown link detection for header subtitles and readouts (LLP 1045 D2).
+exact-markdown = { path = "../../markdown" }
+# A WOFF2 face's axes are its decoded font's (LLP 1019 D5).
+exact-woff2 = { path = "../../host/woff2" }
 
 # CLDR script direction is baked per table; no locale data ships in a host.
 icu_locale = "2.3"

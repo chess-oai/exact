@@ -181,6 +181,26 @@ final class FieldSelectionMacTests: XCTestCase {
         XCTAssertEqual(p.fieldSelections.reported(2, editor.string)?.direction, "none")
     }
 
+    func testShiftArrowsKeepTheScriptsAnchorAcrossFocus() throws {
+        let p = presenter()
+        let editor = try XCTUnwrap(p.views[2]?.textArea)
+        p.fieldSelections.setSelectionRange(["editor", 1, 3, "backward"])
+        window.makeFirstResponder(editor)
+        editor.moveLeftAndModifySelection(nil)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 3))
+        XCTAssertEqual(selects, ["2 hello 1-3 backward", "2 hello 0-3 backward"])
+
+        p.fieldSelections.setSelectionRange(["editor", 1, 3, "backward"])
+        editor.moveRightAndModifySelection(nil)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 2, length: 1))
+        XCTAssertEqual(selects.last, "2 hello 2-3 backward")
+
+        p.fieldSelections.setSelectionRange(["editor", 2, 3, "forward"])
+        editor.moveRightAndModifySelection(nil)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 2, length: 2))
+        XCTAssertEqual(selects.last, "2 hello 2-4 forward")
+    }
+
     func testAnInputsFieldEditorTakesTheScriptsRangeNotItsSelectAll() throws {
         let p = presenter()
         let field = try XCTUnwrap(p.views[3]?.field)

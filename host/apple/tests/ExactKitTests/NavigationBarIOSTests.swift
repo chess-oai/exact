@@ -147,6 +147,7 @@ final class NavigationBarIOSTests: XCTestCase {
         XCTAssertEqual(p.documentHost.frame, full, "the returning route takes back the area the keyboard covered")
         XCTAssertEqual(p.viewportSize, full.size)
         XCTAssertNil(p.keyboardTop)
+        until("the returning route to take back its full size once the keys are down") { returning.node.laidOutBox.size == returningSize }
     }
 
     func testBackGestureEligibilityDoesNotDismissTheEditorsKeyboard() throws {
@@ -349,6 +350,17 @@ final class NavigationBarIOSTests: XCTestCase {
         // as in the native reference; interruptible animators retain willShow focus.
         if legacy { p.focusNode(target) }
         app.interaction.update(0.35)
+        let view = try XCTUnwrap(session.view)
+        // Where the keys show across the window, in a handoff and once a cancelled pop gives the source's editor its keys
+        // back, a route's content root ends where a view pinned to UIKit's keyboard guide's top ends, at the guide's y.
+        // The guide can keep the x of keys that left sideways, and the window's sample then spans the window (LLP 1123 D7).
+        func rootEndsAtKeys(_ route: RouteController, _ step: String) {
+            let rootBottom = { route.node.convert(route.node.laidOutBox, to: view).maxY }
+            waitFor(step, cap: 5,
+                    facts: { "root bottom \(rootBottom()), UIKit's guide \(view.keyboardLayoutGuide.layoutFrame)" }) {
+                abs(rootBottom() - view.keyboardLayoutGuide.layoutFrame.minY) < 0.5
+            }
+        }
         if decision == "retain" {
             XCTAssertTrue(outgoing.isFirstResponder)
             XCTAssertEqual(source.node.laidOutBox.size, occupiedSize, "the outgoing editor keeps its keyboard allocation during the swipe")
@@ -358,24 +370,10 @@ final class NavigationBarIOSTests: XCTestCase {
             settle("the screen's explicit resignation to clear avoidance") { p.keyboardInset == 0 && returning.node.laidOutBox.size == returningSize }
             XCTAssertFalse(p.hasKeyboardEditor)
         } else {
-            let view = try XCTUnwrap(session.view)
             settle("the destination's editor to take the keyboard") { destination.isFirstResponder && p.keyboardInset > 0 }
             XCTAssertEqual(p.viewportSize, full, "a focus handoff leaves the native container's size unchanged")
             XCTAssertNil(p.pendingFocusNode, "the focus request is delivered during the transition")
-            let rootBottom = { returning.node.convert(returning.node.laidOutBox, to: view).maxY }
-            if legacy {
-                // With an animator that is not interruptible UIKit leaves the keyboard guide beside the window until
-                // editing ends (measured on the iPhone Duo, iOS 27.1: the guide at x 466 of a 466-point window while the
-                // notification's end frame is at x 0), so the keys occupy none of the route (LLP 1123 D7)
-                waitFor("UIKit's guide to rest beside the window", cap: 5) { view.keyboardLayoutGuide.layoutFrame.minX >= view.bounds.maxX - 0.5 }
-                let safeBottom = returning.view.convert(CGPoint(x: 0, y: returning.view.bounds.maxY - returning.view.safeAreaInsets.bottom), to: view).y
-                XCTAssertEqual(rootBottom(), safeBottom, accuracy: 0.5, "the content root follows UIKit's guide, which lies beside the route")
-            } else {
-                // The route's content root ends at the keys (LLP 1123 D3, D7)
-                waitFor("the returning route's content root to end at the keys", cap: 5) {
-                    abs(rootBottom() - view.keyboardLayoutGuide.layoutFrame.minY) < 0.5
-                }
-            }
+            rootEndsAtKeys(returning, "the returning route's content root to end at the keys during the pop")
         }
         // The cancel's own end anchors what follows: the pop must report itself cancelled (one that completed
         // instead fails here), the stack unchanged, then the source's responder and keyboard as they were.
@@ -385,6 +383,7 @@ final class NavigationBarIOSTests: XCTestCase {
         settle("the cancelled pop to return to its source") { nav.transitionCoordinator == nil && nav.viewControllers.count == 3 }
         guard nav.viewControllers.count == 3 else { return }
         settle("the source's focus claim to win after cancellation") { outgoing.isFirstResponder && p.keyboardInset > 0 }
+        rootEndsAtKeys(source, "the source route's content root to end at the keys after the cancelled pop")
         app.interactive = false
         app.usesAnimator = false
         // A zero inset can precede did-hide: the pop's keyboard is down, did-hide come, before the next fixture replaces
@@ -395,6 +394,7 @@ final class NavigationBarIOSTests: XCTestCase {
         settle("the native pop to finish") { nav.transitionCoordinator == nil && nav.viewControllers.count == 2 }
         if decision == "handoff" {
             settle("the returning editor to keep the keyboard") { destination.isFirstResponder && p.keyboardInset > 0 }
+            rootEndsAtKeys(returning, "the returning route's content root to end at the keys after the native pop")
         } else {
             settle("the returning screen to have no keyboard") { !p.hasKeyboardEditor && p.keyboardInset == 0 && returning.node.bounds.size == full }
         }

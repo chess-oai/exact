@@ -1,5 +1,5 @@
 //! Edge-case tests for the painted host's content owners (`owners.rs` and `bars.rs`).
-use super::super::bars::tests::{barred, tap, Nothing};
+use super::super::bars::tests::{barred, tap, text, Nothing};
 use super::super::*;
 use exact_kernel::HostCover;
 
@@ -790,4 +790,81 @@ fn navigation_sizing_fitted_runs_fitted_sheet_transaction() {
         (height - 204.0).abs() < 2.0 && top > 650.0,
         "expected fitted sheet height ~204, got top={top} height={height}"
     );
+}
+
+/// A route that reaches under its top bar (`-exact-safe-area-ignore="container top"`) leaves its scroller there, inset by
+/// the bar's room, so its picture places the content at the claim's displacement of the CSS offset (LLP 1123 D14).
+/// Turning the phone wraps the cards two to a row, and scroll anchoring corrects the offset. The picture that paints the
+/// correction acknowledges it, so the presenter's offset is the one shown: the reveal of a button below the fold scrolls
+/// down to it, and the tap lands on it (#3817).
+#[test]
+fn a_claimed_scrollers_anchored_offset_is_acknowledged_after_a_turn() {
+    let source = r#"routes nav
+  home "/"
+component App
+  state said = "nothing"
+  action release
+    said = "released"
+  action back
+    nav = back(nav)
+  view
+    main viewport-fit="cover" navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` -exact-safe-area-ignore="container top" position="absolute" inset=0
+          header
+            text "Window" role="heading" aria-level=1
+          scroll testId="port" flex=1 min-height=0
+            column padding=22 padding-top="calc(22px + var(--exact-safe-area-inset-top))"
+              row flex-wrap="wrap" gap=18
+                column flex="1 1 340px" height=500
+                column flex="1 1 340px" height=500
+                column flex="1 1 340px" height=500
+                button press=release testId="unlock" flex="1 1 340px" height=48
+                  text "Remove the request"
+      text said testId="said"
+"#;
+    let (mut p, _) = barred(source);
+    let present = |p: &mut Presenter<Nothing>| {
+        let frame = p.display_frame().expect("a picture");
+        assert!(p.display_complete(&frame));
+    };
+    present(&mut p);
+    let (port, unlock) = (id_of(&p, "port"), id_of(&p, "unlock"));
+    // The painted offset (the claim's displacement) and the CSS offset of the last picture.
+    let shown = |p: &mut Presenter<Nothing>| {
+        let b = p.box_of(port).expect("the scroller is painted");
+        let claim = *b.claim.expect("the scroller is claimed");
+        assert!(
+            claim.insets[0] > claim.reach[0],
+            "inset past its reach: {claim:?}"
+        );
+        (b.scroll.unwrap().1, claim.offset(b.scroll.unwrap()).1)
+    };
+    assert_eq!(p.scroll_to(port, (0., 734.)), Some((0., 734.)));
+    present(&mut p);
+    assert_eq!(shown(&mut p).1, 734.);
+    let turned = Window {
+        size: (916., 412.),
+        bars: [24., 0., 24., 0.],
+        ..PHONE
+    };
+    assert_eq!(p.set_window(turned), None);
+    present(&mut p);
+    let (painted, offset) = shown(&mut p);
+    assert!(offset < 734., "anchoring corrected the offset: {offset}");
+    assert_eq!(
+        p.scroll_of(port).1,
+        offset,
+        "the picture painted at {painted} acknowledges it"
+    );
+    let below = p.rect_of(unlock).unwrap();
+    assert!(below.1 >= p.viewport.1, "below the fold: {below:?}");
+    p.reveal(unlock).unwrap();
+    present(&mut p);
+    assert!(
+        p.scroll_of(port).1 > offset,
+        "the reveal scrolls down to it"
+    );
+    tap(&mut p, "unlock").unwrap();
+    assert_eq!(text(&p, "said"), "released");
 }

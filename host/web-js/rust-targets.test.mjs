@@ -7,6 +7,7 @@ import { patchLines } from '../../scripts/app.mjs';
 import { need } from '../../scripts/coverage.mjs';
 import { hostFixtureFile } from '../web/tests/glue-fixture.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const chromeTest = need('chrome', chromium().unavailable);
 
@@ -676,16 +677,18 @@ test('the page refuses a call id past u64 rather than repeat one', async () => {
   expect(newCall).toThrow('the page has used every u64 call id');
 });
 
-chromeTest('development build call ids survive refused refresh, kept fetch and module replacement', async () => {
+chromeTest('development build call ids survive refused refresh, kept fetch, unmount and module replacement', async () => {
   const wasmPath = resolve(fixture, 'target/wasm32-unknown-unknown/debug/logic_call_id_fixture.wasm');
   await withDevApp(`component App
   state tag = "first"
   state ktag = "k1"
   state div = 1
+  state show = true
   resource item = chain("/reply", tag) as shape string else empty()
   resource kept = keep("/keep", ktag) as shape string else empty()
   resource g = guard(1 / div) as shape string else empty()
   mutation kick as shape string
+  mutation snap as shape string
   action rr
     refresh item
     div = 0
@@ -694,6 +697,10 @@ chromeTest('development build call ids survive refused refresh, kept fetch and m
   action kr
     ktag = "k3"
     div = 0
+  action hide
+    show = false
+  action inspect
+    send snap = parked()
   action rep
     send kick = replace()
   action fr
@@ -701,35 +708,75 @@ chromeTest('development build call ids survive refused refresh, kept fetch and m
     refresh item
   view
     column
-      text \`\${item}|\${kept}|\${g}|\${match failure(item) { case some(f) => f.message, case none => "" }}\` testId="s"
+      text \`\${item}|\${kept}|\${g}|\${match failure(item) { case some(f) => f.message, case none => "" }}|\${match snap { case some(v) => v, case none => "" }}\` testId="s"
+      if show
+        Child()
       button "RR" testId="rr" press=rr
       button "KS" testId="ks" press=ks
       button "KR" testId="kr" press=kr
+      button "Hide" testId="hide" press=hide
+      button "Inspect" testId="inspect" press=inspect
       button "Rep" testId="rep" press=rep
       button "Fr" testId="fr" press=fr
+component Child
+  resource leaf = keep("/leaf", "c1") as shape string else empty()
+  view
+    text leaf
 `, {
     build: { wasmPath, appId: 'test.callids', appName: 'CallIds', pkg: 'logic-call-id-fixture' },
-    onFetch: (_, p, q) => (p === '/reply' || p === '/keep') ? new Promise(d => q.push(p, d)) : null,
+    onFetch: (_, p, q) => (p === '/reply' || p === '/keep' || p === '/leaf') ? new Promise(d => q.push(p, d)) : null,
   }, async ({ page, server, queue }) => {
     const click = id => page.getByTestId(id).click();
     const waitId = async (re, idx) => {
       await page.waitForFunction(s => new RegExp(s).test(document.querySelector('[data-testid="s"]')?.textContent ?? ''), re, { timeout: 10_000 });
       return Number((await page.getByTestId('s').textContent()).split('|')[idx].split(/[: ]/).find(x => /^\d+$/.test(x)));
     };
+    const readParked = async () => {
+      await click('inspect');
+      await page.waitForFunction(() => /\|\[[^\]]*\]$/.test(document.querySelector('[data-testid="s"]')?.textContent ?? ''), null, { timeout: 10_000 });
+      return JSON.parse((await page.getByTestId('s').textContent()).split('|')[4]);
+    };
     await page.goto(server.url.href);
-    await queue.waitForCount(2);
-    await click('rr'); queue.replyExact('/reply', 'a'); // (a) refused refresh asks item before g traps
+    await queue.waitForCount(3);
+    const bootParked = await readParked();
+    expect(bootParked.length).toBe(3);
+    // (a) refused refresh asks item before g traps: forgotten immediately evicts the refused call id.
+    await click('rr');
+    expect(await readParked()).toEqual(bootParked);
+    queue.replyExact('/reply', 'a');
     const firstId = await waitId('^Resource\\(0\\):\\d+:first:a\\|', 0);
-    await click('ks'); await click('kr'); // (b) standing keep + refused keep
+    // (b) unmount Child: forgotten evicts Child's parked call while keeping kept's call.
+    await click('hide');
+    const afterHide = await readParked();
+    expect(afterHide.length).toBe(1);
+    const keptBefore = afterHide[0];
+    // (c) standing keep moves kept to a newer call id (evicting the old one); refused keep evicts the refused one.
+    await click('ks');
+    const afterKeep = await readParked();
+    expect(afterKeep.length).toBe(1);
+    expect(afterKeep[0]).toBeGreaterThan(keptBefore);
+    await click('kr');
+    expect(await readParked()).toEqual(afterKeep);
     expect(queue.waiters.filter(w => w.call === '/keep').length).toBe(1);
     queue.replyExact('/keep', 'b');
     const keptId = await waitId('\\|Resource\\(1\\):\\d+:k2:b\\|', 1);
-    expect(keptId).toBeGreaterThan(firstId + 2);
-    await click('fr'); await queue.waitForCount(3); // (c) replacement between ask and reply
+    expect(keptId).toBe(afterKeep[0]);
+    expect(await readParked()).toEqual([]);
+    // (d) equal-argument refresh supersedes in-flight item and evicts the superseded call id.
+    await click('fr'); await queue.waitForCount(4);
+    const firstFr = await readParked();
+    expect(firstFr.length).toBe(1);
+    await click('fr'); await queue.waitForCount(5);
+    const secondFr = await readParked();
+    expect(secondFr.length).toBe(1);
+    expect(secondFr[0]).toBeGreaterThan(firstFr[0]);
+    // (e) replacement between ask and reply fails the stale call and keeps call ids monotonic.
     await click('rep'); queue.replyExact('/reply', 'stale');
-    const oldId = await waitId('\\|unknown call \\d+$', 3);
-    expect(oldId).toBeGreaterThan(keptId + 1);
-    await click('fr'); await queue.waitForCount(4); queue.replyExact('/reply', 'new');
+    queue.replyExact('/reply', 'stale2');
+    const oldId = await waitId('\\|unknown call \\d+\\|', 3);
+    expect(oldId).toBe(secondFr[0]);
+    await click('fr'); await queue.waitForCount(6); queue.replyExact('/reply', 'new');
     expect(await waitId('^Resource\\(0\\):\\d+:after:new\\|', 0)).toBeGreaterThan(oldId);
+    expect(await readParked()).toEqual([]);
   });
 }, 60_000);

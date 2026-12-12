@@ -4,9 +4,9 @@
 // bidirectional reserved-group denylist; no overlapping groups across distinct repository URLs; and
 // non-empty merged `maven` coordinates.
 
-import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { checkoutGit } from './paths.mjs';
 
 export const APP_ANDROID_LOCK_COMMAND = 'bun exact.mjs android --write-locks';
 
@@ -31,10 +31,10 @@ export function androidDependencyNotice(dir, checkout, previous, current) {
   if (validPrevious && validCurrent) {
     // Plumbing `diff-tree` compares commit trees by OID without pathspecs or porcelain diff drivers,
     // and `--git-dir=.git` keeps an SDK copy without `.git` from silently reading an enclosing repo.
-    const diff = spawnSync(
-      'git',
-      ['-C', checkout, '--git-dir=.git', '--no-replace-objects', 'diff-tree', '-r', '--no-renames', '--name-only', '-z', `${previous}^{commit}`, `${current}^{commit}`],
-      { encoding: 'utf8', timeout: 5_000, maxBuffer: 64 << 20, env: { ...process.env, GIT_NO_LAZY_FETCH: '1' } },
+    const diff = checkoutGit(
+      checkout,
+      ['--git-dir=.git', '--no-replace-objects', 'diff-tree', '-r', '--no-renames', '--name-only', '-z', `${previous}^{commit}`, `${current}^{commit}`],
+      { timeout: 5_000, maxBuffer: 64 << 20, extraEnv: { GIT_NO_LAZY_FETCH: '1' } },
     );
     if (diff.status === 0) changed = diff.stdout.split('\0').some(isAndroidDependencyPath);
   }

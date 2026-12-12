@@ -157,6 +157,7 @@ final class HeaderMacTests: XCTestCase {
         XCTAssertEqual(button.contentTintColor?.alphaComponent, 0)
         XCTAssertEqual(button.image?.isTemplate, false, "the symbol carries its own blue")
         face.rows = ButtonFaceRows(["symbol": ["tint_color": [0, 0, 255, 255]]])
+        p.controls.faceChanged(14)
         p.toolbar.sync()
         XCTAssertNil(button.contentTintColor, "unsaid title ink remains AppKit's")
         XCTAssertNil(button.attributedTitle.attribute(.foregroundColor, at: 0, effectiveRange: nil))
@@ -504,22 +505,6 @@ final class HeaderMacTests: XCTestCase {
         XCTAssertEqual(window.title, "Library")
         XCTAssertEqual(identifiers(), [back, "exact.command.11", "exact.command.13", "exact.command.14"])
         q.toolbar.detach()
-    }
-
-    /// A box a staged batch is preparing under the header is outside the
-    /// committed tree (LLP 1072 T13): the bar reads the header without it.
-    func testABoxHeldByAStagedBatchIsNoPartOfTheBar() throws {
-        let p = fixture(extra: view(16, "image", ["imageSource": "assets/logo.png"]) + [children(10, [11, 12, 13, 14, 16])])
-        let publication = StagePlan.Publication()
-        try node(p, 16).stage = .preparing(publication)
-        XCTAssertTrue(p.toolbar.attach(to: window))
-        XCTAssertEqual(window.title, "Library")
-        XCTAssertEqual(identifiers(), [back, "exact.command.11", "exact.command.13", "exact.command.14"])
-        // Revealed, it is a picture the bar has no place for.
-        publication.committed = true
-        p.toolbar.sync()
-        XCTAssertEqual(identifiers(), [back])
-        p.toolbar.detach()
     }
 
     /// Issue #364: a header of buttons and no heading is the bar with no

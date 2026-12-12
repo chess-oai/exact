@@ -50,6 +50,11 @@ const page = '<meta name="viewport" content="width=device-width, initial-scale=1
   for (const id of ['sheet', 'pushed', 'over', 'full']) {
     document.querySelector('#' + id + ' #back').addEventListener('click', () => { events.push('back:' + id); popTop(); });
   }
+  for (const id of ['sheet', 'over', 'full', 'noback']) {
+    document.getElementById(id).addEventListener('cancel', (e) => {
+      if (e.target === e.currentTarget) events.push('cancel:' + id);
+    });
+  }
   window.box = (id) => {
     const el = document.getElementById(id);
     el.getAnimations().forEach((a) => a.finish());
@@ -91,9 +96,13 @@ async function inChrome(test) {
       await call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x2, y: y2, buttons: 1 });
       await call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x2, y: y2, button: 'left', buttons: 0, clickCount: 1 });
     };
+    const key = async (name) => {
+      const code = name === 'Escape' ? 27 : 0;
+      for (const type of ['keyDown', 'keyUp']) await call('Input.dispatchKeyEvent', { type, key: name, code: name, windowsVirtualKeyCode: code });
+    };
     await size(390, 844);
     await readyPage(cdp, sessionId, `http://127.0.0.1:${server.address().port}/`);
-    await test({ evaluate, size, click, drag });
+    await test({ evaluate, size, click, drag, key });
   } finally {
     await suite.close();
     server.close();
@@ -146,17 +155,17 @@ check('closedby="none", disabled navigationBack, drag-out, drag-in, right-click,
   await click(outX, outY, 'right');
   expect(await evaluate(`[stack, events]`)).toEqual([['1', '2'], []]);
 
-  // closedby="none" refuses outside dismissal.
+  // closedby="none" refuses outside dismissal and fires cancel on the modal route.
   await evaluate(`document.getElementById('sheet').setAttribute('closedby', 'none')`);
   await click(outX, outY);
-  expect(await evaluate(`[stack, events]`)).toEqual([['1', '2'], []]);
-  await evaluate(`document.getElementById('sheet').removeAttribute('closedby')`);
+  expect(await evaluate(`[stack, events]`)).toEqual([['1', '2'], ['cancel:sheet']]);
+  await evaluate(`events = []; document.getElementById('sheet').removeAttribute('closedby')`);
 
-  // Disabled navigationBack control refuses outside dismissal.
+  // Disabled navigationBack control refuses outside dismissal and fires cancel on the modal route.
   await evaluate(`document.querySelector('#sheet #back').disabled = true`);
   await click(outX, outY);
-  expect(await evaluate(`[stack, events]`)).toEqual([['1', '2'], []]);
-  await evaluate(`document.querySelector('#sheet #back').disabled = false`);
+  expect(await evaluate(`[stack, events]`)).toEqual([['1', '2'], ['cancel:sheet']]);
+  await evaluate(`events = []; document.querySelector('#sheet #back').disabled = false`);
 
   // Fullscreen presentation never closes on outside click.
   await evaluate(`events = []; openStack(['1', '5'])`);
@@ -192,11 +201,53 @@ check('open popover or modal dialog takes the first outside click; stacked sheet
   await click(195, Math.round(over.y / 2));
   expect(await evaluate(`[stack, events]`)).toEqual([['1', '2'], ['back:over']]);
 
-  // Route pushed inside a modal sheet: clicking outside dismisses the whole sheet, unless the sheet is closedby="none".
+  // Route pushed inside a modal sheet: clicking outside dismisses the whole sheet, unless the sheet is closedby="none" (which fires cancel on the modal).
   await evaluate(`events = []; document.getElementById('sheet').setAttribute('closedby', 'none'); openStack(['1', '2', '3'])`);
   await click(195, 40);
-  expect(await evaluate(`[stack, events]`)).toEqual([['1', '2', '3'], []]);
-  await evaluate(`document.getElementById('sheet').removeAttribute('closedby')`);
+  expect(await evaluate(`[stack, events]`)).toEqual([['1', '2', '3'], ['cancel:sheet']]);
+  await evaluate(`events = []; document.getElementById('sheet').removeAttribute('closedby')`);
   await click(195, 40);
   expect(await evaluate(`[stack, events]`)).toEqual([['1'], ['back:pushed', 'back:sheet']]);
+}), 60000);
+
+check('Escape over a shadowed <form popover> and chooser Cancel visibility follow HTML reflected popover mode', () => inChrome(async ({ evaluate, size, key }) => {
+  await size(390, 844);
+  // #3617: a <form popover="auto|hint"> with <input name="popover"> shadows form.popover,
+  // yet Escape over a sheet dismisses only the popover; "bogus" reflects as "manual" and lets Escape close the sheet.
+  for (const [mode, blocksSheet] of [['auto', true], ['hint', true], ['bogus', false]]) {
+    const setup = await evaluate(`(() => {
+      events = []; openStack(['1', '2']);
+      const f = document.createElement('form');
+      f.id = 'shadow-form'; f.setAttribute('popover', ${JSON.stringify(mode)});
+      const inp = document.createElement('input'); inp.name = 'popover';
+      f.append(inp); document.getElementById('sheet').append(f);
+      f.showPopover();
+      document.getElementById('inside-btn').focus();
+      return [f.popover === inp, f.matches(':popover-open')];
+    })()`);
+    expect(setup, mode).toEqual([true, true]);
+    await key('Escape');
+    const got = await evaluate(`[document.getElementById('shadow-form').matches(':popover-open'), stack, events]`);
+    expect(got, mode).toEqual(blocksSheet ? [false, ['1', '2'], []] : [true, ['1'], ['back:sheet']]);
+    await evaluate(`document.getElementById('shadow-form').remove()`);
+  }
+
+  // #3617: chooser Cancel button is hidden only for light-dismiss reflected modes ("", "auto", "hint"),
+  // and stays visible for "manual" and invalid attribute values like "bogus" or " auto ".
+  await evaluate(`openStack(['1'])`);
+  for (const [attr, shown] of [['', false], ['auto', false], ['AUTO', false], ['hint', false], ['manual', true], ['MANUAL', true], ['bogus', true], [' auto ', true]]) {
+    const res = await evaluate(`(() => {
+      const c = document.createElement('div');
+      c.setAttribute('role', 'alertdialog');
+      c.setAttribute('popover', ${JSON.stringify(attr)});
+      const act = document.createElement('button'); act.setAttribute('data-exact-on', 'press'); act.textContent = 'Delete';
+      const cancel = document.createElement('button'); cancel.id = 'test-cancel'; cancel.textContent = 'Cancel';
+      c.append(act, cancel); document.getElementById('exact-root').append(c);
+      c.showPopover({ source: document.getElementById('home-btn') });
+      const out = [c.hasAttribute('data-exact-chooser'), cancel.getClientRects().length > 0];
+      c.remove();
+      return out;
+    })()`);
+    expect(res, `popover=${JSON.stringify(attr)}`).toEqual([true, shown]);
+  }
 }), 60000);

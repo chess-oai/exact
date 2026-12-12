@@ -33,4 +33,4 @@ component ExtendScreen
         scroll flex=1 min-height=0 overflow-x="auto" overflow-y="hidden" testId="sa-extend-list"
           row gap=8 padding=8
             for n in [1, 2, 3, 4, 5, 6, 7, 8] key=n
-              text `Item ${n}` padding=8 background-color="Canvas" testId=`sa-extend-item-${n}`
+              text `Item ${n}` font-variant-numeric="tabular-nums" padding=8 background-color="Canvas" testId=`sa-extend-item-${n}`

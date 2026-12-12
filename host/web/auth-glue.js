@@ -16,7 +16,8 @@
 const BOUND_MS = 10 * 60 * 1000; // no callback within this: cancelled (D4 item 4)
 const POLL_MS = 250;
 let live = null; // this tab's one armed session
-const LOGOUT_IDENTITY = 'exact.auth.return';
+const RELEASE_AUTH_RETURN = null;
+const LOGOUT_IDENTITY = RELEASE_AUTH_RETURN ?? 'exact.auth.return';
 const randomHex = length => Array.from(crypto.getRandomValues(new Uint8Array(length)), b => b.toString(16).padStart(2, '0')).join('');
 const popupName = () => 'exact-auth-' + randomHex(12);
 const reservations = () => ((globalThis.exact ??= {}).authReservations ??= new Map());

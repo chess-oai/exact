@@ -285,4 +285,54 @@ fn sanitize_share_id_param_strips_forged_and_keeps_live_tokens() {
         sanitize_share_id_param(" /share?_exact_\rshare=LIVE12345678 ", |_| false),
         "/share"
     );
+    // Stripping a trailing pair must not expose a preceding `_exact_share ` for `canonical` to trim back into `_exact_share`.
+    for (input, want) in [
+        ("/about?_exact_share &_exact_share=x", "/about"),
+        (
+            "/about?_exact_share &_exact_share &_exact_share=x",
+            "/about",
+        ),
+        ("/about?a=1&_exact_share &_exact_share=x", "/about?a=1"),
+        ("/about?%5Fexact%5Fshare &_exact_share=x", "/about"),
+        ("/about?_exact_share\x01&_exact_share=x", "/about"),
+        ("/about?_exact_share &&_exact_share=x", "/about"),
+        (
+            "/about?_exact_share &_exact_share=x#top",
+            "/about?_exact_share #top",
+        ),
+    ] {
+        let stripped = sanitize_share_id_param(input, |_| false);
+        assert_eq!(stripped, want, "input: {input:?}");
+        let canon = exact_route::canonical(&stripped);
+        let entry = exact_route::Entry {
+            id: 0,
+            name: "about".into(),
+            url: canon.clone(),
+            tab: "home".into(),
+            params: Default::default(),
+            fragment: String::new(),
+        };
+        assert_eq!(
+            exact_route::search_param(&entry, SHARE_ID_PARAM),
+            "",
+            "canonicalized {canon:?} from {input:?}"
+        );
+        if let Some((_, query)) = canon.split_once('?') {
+            for pair in query.split('&').filter(|p| !p.is_empty()) {
+                let (k, _) = pair.split_once('=').unwrap_or((pair, ""));
+                assert_ne!(
+                    form_decode(k),
+                    SHARE_ID_PARAM,
+                    "canonicalized {canon:?} retained bare {SHARE_ID_PARAM} key from {input:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        sanitize_share_id_param(
+            "/about?_exact_share=LIVE12345678&_exact_share &_exact_share=FORGED",
+            |t| t == "LIVE12345678"
+        ),
+        "/about?_exact_share=LIVE12345678"
+    );
 }

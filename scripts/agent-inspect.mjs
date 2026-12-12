@@ -234,7 +234,7 @@ const TABLE_ELEMENTS = /^(table|caption|thead|tbody|tfoot|tr|th|td|dl|dt|dd)$/;
  * only when its field is present (not null); strings are JSON-quoted.
  *
  *   tree    generation G · epoch E · incarnation I · clock C ms · N nodes
- *           {"  " × depth}{Type}#{id} [<{element}>, a table's or a description list's] [{testId}] hatch="…" "{text}" value="…" label="…" checked=true|false [focused] [hidden]|[inactive] ({handlers, comma-separated})
+ *           {"  " × depth}{Type}#{id} [<{element}>, a table's or a description list's] [{testId}] hatch="…" "{text}" value="…" label="…" checked=true|false [open]|[closed] [focused] [hidden]|[inactive] ({handlers, comma-separated})
  *           `[hidden]` under a route the host does not show (inactive too), `[inactive]` under one only a sheet covers
  *           an iframe adds url="…" loading=true|false, a partitioned one partition="…", one that
  *           reported a navigation at="…" title="…" (LLP 1020.002 §10), and `[guest]` outline lines; a node whose drag
@@ -254,7 +254,7 @@ const TABLE_ELEMENTS = /^(table|caption|thead|tbody|tfoot|tr|th|td|dl|dt|dd)$/;
  *           a contact's phase reads `tap {phase}`, a held request's answer `answered @{ticket} "{choice}"`, a reply with
  *           an error or `delivery: unsupported` `tap`|`type`, never `tapped`|`typed`; a delivered input whose answers did
  *           not land keeps its verb and says `landing failed: …`
- *   perf    {target} — seq [A..]B · clock [X..]Y ms · incarnation I [· partial: N walked]
+ *   perf    {target} — seq [A..]B · clock [X..]Y ms · incarnation I [· partial: what the bound reached leaves out]
  *           one row per site: component, file:line (or `site N`), then each counter the host has
  *   perf frames  period P ms (source) · presented N · late L · missed M [· overruns O] · segments S, the window's
  *           percentiles, then one line per late frame; `virtual clock: no frame was presented`
@@ -281,7 +281,7 @@ export function render(op, r, how = {}) {
       for (const n of r.nodes) {
         const depth = Math.max(0, n.depth - rootDepth);
         const p = n.props ?? {};
-        lines.push(`${'  '.repeat(depth)}${n.type}#${n.id}${TABLE_ELEMENTS.test(p.semanticTag ?? '') ? ` <${p.semanticTag}>` : ''}${p.testId != null ? ` [${p.testId}]` : ''}${p.hatch != null ? ` hatch=${q(p.hatch)}` : ''}${p.text != null ? ` ${q(p.text)}` : ''}${p.value != null ? ` value=${q(p.value)}` : ''}${p.accessibilityLabel != null ? ` label=${q(p.accessibilityLabel)}` : ''}${p.checked != null ? ` checked=${p.checked}` : ''}${n.focused ? " [focused]" : ""}${n.hidden ? " [hidden]" : n.inactive ? " [inactive]" : ""}${n.unshown ? " [not in the iOS bar: hidden in the app]" : ""}${n.world ? ` world{${n.world.name}} · ${n.world.entities} entities · tick ${n.world.tick}` : ""}${n.status != null ? ` status ${q(n.status)}` : ""}${n.handlers?.length ? ` (${n.handlers.join(', ')})` : ''}${n.url != null ? ` url=${q(n.url)} loading=${n.loading}` : ''}${n.partition != null ? ` partition=${q(n.partition)}` : ''}${n.navigation ? ` at=${q(n.navigation.url)} title=${q(n.navigation.title)}` : ''}${pictureInPictureNote(n.pictureInPicture)}${dragNote(n)}`);
+        lines.push(`${'  '.repeat(depth)}${n.type}#${n.id}${TABLE_ELEMENTS.test(p.semanticTag ?? '') ? ` <${p.semanticTag}>` : ''}${p.testId != null ? ` [${p.testId}]` : ''}${p.hatch != null ? ` hatch=${q(p.hatch)}` : ''}${p.text != null ? ` ${q(p.text)}` : ''}${p.value != null ? ` value=${q(p.value)}` : ''}${p.accessibilityLabel != null ? ` label=${q(p.accessibilityLabel)}` : ''}${p.checked != null ? ` checked=${p.checked}` : ''}${n.open === true ? " [open]" : n.open === false ? " [closed]" : ""}${n.focused ? " [focused]" : ""}${n.hidden ? " [hidden]" : n.inactive ? " [inactive]" : ""}${n.unshown ? " [not in the iOS bar: hidden in the app]" : ""}${n.world ? ` world{${n.world.name}} · ${n.world.entities} entities · tick ${n.world.tick}` : ""}${n.status != null ? ` status ${q(n.status)}` : ""}${n.handlers?.length ? ` (${n.handlers.join(', ')})` : ''}${n.url != null ? ` url=${q(n.url)} loading=${n.loading}` : ''}${n.partition != null ? ` partition=${q(n.partition)}` : ''}${n.navigation ? ` at=${q(n.navigation.url)} title=${q(n.navigation.title)}` : ''}${pictureInPictureNote(n.pictureInPicture)}${dragNote(n)}`);
         for (const g of n.guest ?? []) lines.push(`${'  '.repeat(depth + g.depth + 1)}[guest] ${g.tag}${g.id != null ? `#${g.id}` : ''}${g.testId != null ? ` [${g.testId}]` : ''}${g.text != null ? ` ${q(g.text)}` : ''}`);
       }
       return lines.join('\n');
@@ -477,6 +477,23 @@ function renderNode(n, why = '') {
 /** The counters a `perf` site row may carry, in the order they print (LLP 1079 D1). */
 const COUNTERS = ['instances', 'created', 'retired', 'evaluated', 'unchanged', 'authored', 'inherited', 'moved', 'rowConstructed', 'rowRebound', 'rowRetired'];
 
+/** A `perf` read lists the `PERF_SITES` lowest-numbered sites and walks at most `PERF_VIEWS` views (LLP 1079 D2;
+ * runner/src/perf.rs, host/web-js/perf.js). What a truncated read reached: `sites`, the highest site it listed past
+ * the site bound, or exactly 500 when the walk stopped too; `views`, a walk that stopped; `unknown`, neither shown;
+ * and `gaps`, whether it may have left out a site below `sites`, which a difference then counts only where the first
+ * read listed it. A whole page's read (no `target`) whose walk stops leaves only `instances` low, since both hosts
+ * list every site with work after it; a view's leaves a site placed under it past the walk (a portal, a moved view)
+ * out, as an unknown bound may. */
+export const PERF_SITES = 500, PERF_VIEWS = 20000;
+export function perfBounds(r) {
+  const sites = r.truncated && r.sites?.length >= PERF_SITES ? Math.max(...r.sites.map(x => x.site)) : null, views = !!r.truncated && r.walked >= PERF_VIEWS;
+  const unknown = !!r.truncated && sites == null && !views;
+  return { sites, views, unknown, gaps: unknown || (views && r.target != null) };
+}
+/** What a read reached, in words, for a refusal: the bound `b` names, else the walk. */
+export const perfBoundsText = (b, walked) => [...(b.sites != null ? [`listed ${PERF_SITES} sites, a read's most`] : []),
+  ...(b.views ? [`walked ${PERF_VIEWS} views, a read's most`] : [])].join(' and ') || `was partial (${walked} walked)`;
+
 /** `perf [<target>] [during "<op>" …]` and `perf frames [live <ms>] [late <n>]`
  * (LLP 1079 D2, D4). `during` reads, drives each quoted op through `step`, reads
  * again, and subtracts: the delta belongs to the driver, a read changes nothing.
@@ -644,7 +661,8 @@ export async function perfOp(s, args, line, step) {
     if (after.tick < before.tick || after.restarted !== before.restarted) throw Error('perf world: world restarted between reads');
     return {...after, from:{tick:before.tick, incarnation:before.incarnation, generation:before.generation, spanTicks:before.spanTicks}};
   }
-  return perfDelta(before, await s.perf(target));
+  // The whole page has no narrower target: its difference covers what the reads list.
+  return perfDelta(before, await s.perf(target), { partial: target === undefined });
 }
 
 // Session-wide work counters omitted by both hosts while still zero
@@ -656,18 +674,22 @@ const ZERO_OMITTED_WORK = new Set([
 /** Two `perf` reads' difference, site by site. Refused by name when they
  * describe different runs: another plan, another incarnation, or counters
  * that went backwards (a runner that restarted in place). A first read that
- * was partial is refused too, unless `partial`: then the difference covers
- * the sites both reads list and says `truncated`, and its resource asks and
- * session work, which no bound of the read touches, are whole. */
+ * was partial is refused too, naming the bound it reached, unless `partial`:
+ * then the difference says `truncated` and `bounds`. A read keeps the
+ * lowest-numbered sites, so it covers every site up to the lowest one either
+ * read cut at (`bounds.sites`): one the first read did not list below that
+ * had done no work. Its resource asks and session work, which no bound
+ * touches, are whole, and only `instances` reads the walk. */
 export function perfDelta(a, b, { partial = false } = {}) {
   if (!a.plan || !b.plan) throw Error('perf: a read names no plan; no difference is defined');
   // A bounded first read leaves sites out: their whole lifetime would read as new work.
-  if (a.truncated && !partial) throw Error(`perf: the first read was partial (${a.walked} walked); name a narrower target`);
+  if (a.truncated && !partial) throw Error(`perf: the first read ${perfBoundsText(perfBounds(a), a.walked)}; name a narrower target`);
   if (a.plan !== b.plan) throw Error(`perf: the plan changed between the reads (${a.plan?.slice(0, 12)} → ${b.plan?.slice(0, 12)}); no difference is defined`);
   if (a.generation !== b.generation) throw Error(`perf: generation ${a.generation} → ${b.generation} between the reads; no difference is defined`);
   if (a.incarnation !== b.incarnation) throw Error(`perf: incarnation ${a.incarnation} → ${b.incarnation} between the reads; no difference is defined`);
   if (b.seq < a.seq) throw Error(`perf: seq went back (${a.seq} → ${b.seq}): the runner restarted between the reads`);
-  const before = new Map(a.sites.map(x => [x.site, x])), covered = x => !a.truncated || before.has(x.site);
+  const [first, second] = [perfBounds(a), perfBounds(b)], cut = Math.min(first.sites ?? Infinity, second.sites ?? Infinity);
+  const before = new Map(a.sites.map(x => [x.site, x])), covered = x => x.site <= cut && (!first.gaps || before.has(x.site));
   const sites = b.sites.filter(covered).map(x => {
     const was = before.get(x.site), d = { ...x };
     for (const k of COUNTERS.slice(1)) if (typeof x[k] === 'number') {
@@ -721,8 +743,21 @@ export function perfDelta(a, b, { partial = false } = {}) {
   const rows = read => { const by = new Map(); for (const r of read.resources ?? []) { const k = r.member ?? r.name, was = by.get(k); by.set(k, was ? { ...was, asked: was.asked + r.asked } : r); } return by; };
   const asked = rows(a);
   const resources = b.resources && [...rows(b)].map(([k, r]) => ({ ...r, asked: r.asked - (asked.get(k)?.asked ?? 0) })).filter(r => r.asked > 0);
-  // `walked`: the truncated read's, which is the one a refusal names (agent-test.mjs `perfExpectation`).
-  return { ...b, ...counted, sites, handlers, ...(resources ? { resources } : {}), truncated: !!(a.truncated || b.truncated), walked: a.truncated ? a.walked : b.walked, from: { seq: a.seq, clock: a.clock } };
+  // Asks of list members removed inside the window live in `resourceRetired` rather than in either read's live rows.
+  if (resources && (a.resourceRetired || b.resourceRetired)) {
+    const total = (read, name) => (read.resourceRetired?.[name] ?? 0) + (read.resources ?? []).reduce((n, r) => n + (r.name === name ? r.asked : 0), 0);
+    for (const name of new Set([...Object.keys(a.resourceRetired ?? {}), ...Object.keys(b.resourceRetired ?? {})])) {
+      const live = resources.reduce((n, r) => n + (r.name === name ? r.asked : 0), 0);
+      const removed = total(b, name) - total(a, name) - live;
+      if (removed > 0) resources.push({ name, asked: removed });
+    }
+  }
+  // `walked`: the truncated read's, or the greater when both were truncated (a first read can truncate on retired sites).
+  const walked = a.truncated && b.truncated
+    ? (a.walked != null && b.walked != null ? Math.max(a.walked, b.walked) : (a.walked ?? b.walked))
+    : a.truncated ? a.walked : b.walked;
+  const bounds = { sites: Number.isFinite(cut) ? cut : null, views: first.views || second.views, unknown: first.unknown || second.unknown, gaps: first.gaps || second.gaps };
+  return { ...b, ...counted, sites, handlers, ...(resources ? { resources } : {}), truncated: !!(a.truncated || b.truncated), bounds, walked, from: { seq: a.seq, clock: a.clock } };
 }
 
 function renderHatchPerf(r) {
@@ -848,7 +883,11 @@ export function renderPerf(r) {
       + (CONTINUOUS.has(h.event) && h.dispatched >= CONTINUOUS_FROM && h.committed * 10 >= h.dispatched * 9
         ? `\n    each ${h.event} event changed the tree, and each was a runner turn the main thread waited on`
         : ''));
-  return [`${r.target ?? 'every root'} — seq ${span(r.from?.seq, r.seq)} · clock ${span(r.from?.clock, r.clock)} ms · incarnation ${r.incarnation}${r.truncated ? ` · partial: ${r.walked} walked` : ''}${unmapped ? ` · source unavailable: ${unmapped.source?.reason ?? 'no development source map'}` : ''}`,
+  // What a bounded read leaves out (`perfBounds`): the sites past the last it lists, in plan order, and whole `instances`.
+  const bounds = r.truncated ? r.bounds ?? perfBounds(r) : null, last = bounds?.sites != null && r.sites.find(x => x.site === bounds.sites);
+  const partial = bounds ? ` · partial: ${[bounds.sites != null && `a read lists ${PERF_SITES} sites, so sites after ${last ? where(last) : `site ${bounds.sites}`} in plan order ${bounds.views ? 'may be' : 'are'} left out`,
+    bounds.views && `a read walks ${PERF_VIEWS} views, so \`instances\` counts only those${bounds.gaps && !bounds.unknown ? ', and a site reached past them may be left out' : ''}`, bounds.unknown && `${r.walked} walked`].filter(Boolean).join('; ')}` : '';
+  return [`${r.target ?? 'every root'} — seq ${span(r.from?.seq, r.seq)} · clock ${span(r.from?.clock, r.clock)} ms · incarnation ${r.incarnation}${partial}${unmapped ? ` · source unavailable: ${unmapped.source?.reason ?? 'no development source map'}` : ''}`,
     pad(head), ...rows.map(pad), ...(handlers.length ? ['handlers', ...handlers] : []), ...(r.resources?.length ? ['resources asked', ...r.resources.map(x => `  ${x.name}: ${x.asked}`)] : []), ...['work', 'hostWork'].filter(k => r[k]).map(k => r[k].unmeasured ? `${k}: ${r[k].unmeasured}` : r[k].measured === false && r[k].since == null ? `${k}: no host work measured` : `${k}${r[k].measured === false ? ' (counting stopped; totals until then)' : ''} (${r[k].scope}, since ${r[k].since ?? 'unmeasured'} ${r[k].timebase}): ${Object.entries(r[k].counts ?? {}).map(([n,v]) => `${n}=${v}`).join(' ')}`)].join('\n');
 }
 
@@ -870,7 +909,8 @@ export async function readTrace(file, locate = () => [], plan = null) {
   const maps = sourceMapReaders([...(plan ? planLocators(plan) : []), ...(t.map ? [] : locate(t.identity?.app))]);
   if (t.map) maps.add(t.map);
   await maps.refresh();
-  const perf = t.perf && !t.perf.error ? { target: 'every root', ...t.perf } : null;
+  // A trace's read is the whole page's: no target (`renderPerf` prints `every root`).
+  const perf = t.perf && !t.perf.error ? { target: null, ...t.perf } : null;
   const digest = perf?.plan ?? t.plan;
   for (const site of [...(perf?.sites ?? []), ...(perf?.handlers ?? [])]) { const n = { planDigest: digest, site: site.site }; maps.attach(n); site.source = n.sourceMap; }
   const out = { ...t, perf };
@@ -1259,12 +1299,22 @@ export async function stateOp(s, args) {
   return args.length === 1 && has(reply, 'slots') && holds(reply) ? lookup(reply) : reply;
 }
 
-/** The tasks due within 1 ms of `now`, `[name, at]`, soonest first: an `after(1, …)` an input or an answer armed, the web's
- * `setTimeout(f, 0)`, which runs a commit after the one that armed it. A frozen clock reaches it only when it moves, so
- * `clock settle` runs it as part of settling and `clock data`, which fires no timer, names it (euxy FRICTION 7). */
-export async function nextCommitTasks(session, now) {
-  const tasks = Object.entries((await session.state())?.tasks ?? {});
+/** Authored tasks due within 1 ms of `now`, `[name, at]`, soonest first.
+ * `clock settle` runs them and `clock data` names them. */
+export function nextCommitTasks(state, now) {
+  const tasks = Object.entries(state?.tasks ?? {});
   return tasks.filter(([, at]) => Number.isFinite(at) && at > now && at <= now + 1).sort((a, b) => a[1] - b[1]);
+}
+
+/** An answer whose only wait is a timer names that deadline in state.pending. */
+export function answerTimerNote(state, now = state?.clock) {
+  if (!Number.isFinite(now)) return '';
+  return (state?.pending ?? []).filter(p => Number.isFinite(p.timer)).map(p => {
+    const ms = p.timer - now;
+    return ms > 0
+      ? `\`${p.name}\` waits on an answer timer due in ${ms} ms. Run \`clock +${ms}\` or \`clock settle\` to fire it.`
+      : `\`${p.name}\` waits on an answer timer due now. Run \`clock data\` to fire it.`;
+  }).join(' ');
 }
 
 /** `clock settle`'s reply when tasks are still due a commit later after its 16 rounds: not settled, and which. */
@@ -1350,15 +1400,6 @@ export function worldView(session, name) {
     },
     hold: (code, ms) => session.type(name, {key:code, for:ms}),
   };
-}
-
-// @ref LLP 1123 D10 — the layout regions, `env(-exact-<region>-inset-<edge>)`: the Apple hosts report UIKit's and
-// AppKit's; a host that reports none resolves each to its safe area, which is what its facts then say too.
-const REGIONS = ['safe-area-corners', 'layout-margins', 'layout-margins-corners', 'readable-content', 'readable-content-corners'];
-export function withRegions(env) {
-  if (!env || typeof env !== 'object') return env;
-  for (const region of REGIONS) for (const edge of ['top', 'right', 'bottom', 'left']) env[`-exact-${region}-inset-${edge}`] ??= env[`safe-area-inset-${edge}`] ?? 0;
-  return env;
 }
 
 /** A world's look frame as text (LLP 1127.000): its tells, its draws, or why an entity is or is not drawn. */
@@ -1447,8 +1488,7 @@ export async function lookPicture(s, path, target, view = {}) {
 /** A presented box, including a layout-only node read from its logical layout. */
 export async function layoutBox(s, id, layout) {
   const box = layout.nodes.find(n => n.id === id);
-  if (box) return box;
-  if (!['ios', 'host-ios'].includes(s.host)) return undefined;
-  const node = (await s.layout(id)).node;
-  return node?.native?.layoutOnly === true ? node.space?.viewport : undefined;
+  const raw = box ?? (['ios', 'host-ios'].includes(s.host) ? await s.layout(id).then(({ node }) => (node?.native?.layoutOnly === true ? node.space?.viewport : undefined)) : undefined);
+  if (!raw) return undefined;
+  return readBox(raw) ?? (boxCoords(raw)?.some(v => typeof v === 'number' && Number.isNaN(v)) ? raw : readBox(raw, id));
 }

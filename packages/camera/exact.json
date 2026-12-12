@@ -105,6 +105,7 @@
           "macos",
           "linux",
           "tvos",
+          "watchos",
           "windows",
           "terminal"
         ]
@@ -138,6 +139,7 @@
           "macos",
           "linux",
           "tvos",
+          "watchos",
           "windows",
           "terminal"
         ]

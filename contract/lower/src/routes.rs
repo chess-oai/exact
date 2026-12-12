@@ -192,8 +192,16 @@ impl Lowerer<'_> {
     }
 }
 
+/// The app's launch location, `launch=` on `routes <slot>` (LLP 1038 D5):
+/// the router slot's initializer, which the runner reads only for a launch
+/// nothing named.
+pub(crate) fn launch(routes: &contract_syntax::RoutesDecl) -> Option<&contract_syntax::Attr> {
+    routes.fields.iter().find(|f| f.name == "launch")
+}
+
 /// Table-level external-entry defaults on `routes <slot>` (LLP 1038 D2/D8):
 /// `external=link|none` (undeclared `link`) and optional `fallback=<route>`.
+/// `launch=` is the router's initializer, not a policy (LLP 1038 D5).
 fn routes_header_policy(
     routes: &contract_syntax::RoutesDecl,
 ) -> Result<ExternalRoutePolicy<'_>, LowerError> {
@@ -219,6 +227,8 @@ fn routes_header_policy(
                 fallback = Some((name, field.span));
                 continue;
             }
+            // @ref LLP 1038 D5 — the router's initializer, lowered with the root's states.
+            ("launch", _) => continue,
             ("external", _) => {
                 "`external` is a word: link or none (write `external=none`, not a quoted string)"
                     .to_owned()
@@ -228,7 +238,7 @@ fn routes_header_policy(
                     .to_owned()
             }
             (other, _) => format!(
-                "a `routes` header has no field `{other}`: it takes `external=` and `fallback=`"
+                "a `routes` header has no field `{other}`: it takes `external=`, `fallback=` and `launch=`"
             ),
         };
         return err("lower-route-field", refusal, field.span);

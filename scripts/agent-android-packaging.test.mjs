@@ -429,6 +429,18 @@ test.skipIf(process.platform !== 'darwin' || !releaseJavaEnv ||
     const unchecked = run(['--offline', '-PunavailableWindow', ':app:checkMavenLock']);
     expect(unchecked.status).toBe(1);
     expect(unchecked.stderr).toContain('androidx.window:window:999.0.0');
+    // Writing locks with backgroundPlayback (androidTestImplementation androidx.test:runner:1.5.0) must keep
+    // debugAndroidTestRuntimeClasspath consistent with debugRuntimeClasspath so strict checkMavenLock accepts it.
+    const playbackManifest = resolve(dir, 'playback.json'), playbackLockPath = resolve(dir, 'playback.lockfile');
+    writeFileSync(playbackManifest, JSON.stringify({ app: { id: 'dev.exact.locks', name: 'Locks' }, audio_session: 'playback' }));
+    const playbackArgs = ['-Pvideo=1', `-PvideoBuildDir=${dir}/video`, `-PappManifest=${playbackManifest}`, `-PmavenLock=${playbackLockPath}`];
+    const playbackWrite = run([...playbackArgs, ':app:checkMavenLock', '--write-locks']);
+    expect(playbackWrite.status, playbackWrite.stdout + playbackWrite.stderr).toBe(0);
+    const playbackLock = readFileSync(playbackLockPath, 'utf8');
+    expect(playbackLock).not.toContain('androidx.annotation:annotation:1.2.0=');
+    expect(playbackLock).toMatch(/androidx\.annotation:annotation:1\.9\.1=.*debugAndroidTestRuntimeClasspath/);
+    const playbackCheck = run([...playbackArgs, ':app:checkMavenLock']);
+    expect(playbackCheck.status, playbackCheck.stdout + playbackCheck.stderr).toBe(0);
   } finally { rmSync(dir, {recursive:true, force:true}); }
 }, 400000);
 
@@ -619,17 +631,24 @@ test.skipIf(!releaseJavaEnv || !androidSdkPackages().every(pkg => existsSync(res
 
       const fixtureRepo = resolve(dir, 'fixture-repo');
       const fixtureRepoUri = pathToFileURL(fixtureRepo).href.replaceAll("'", '%27');
-      const fixtureRepoInit = resolve(dir, 'fixture-repo.gradle');
-      writeFileSync(fixtureRepoInit, `beforeSettings { s ->
+      const writeRepoInit = (file, depUris) => writeFileSync(file, `beforeSettings { s ->
+        s.pluginManagement.repositories.clear()
         s.pluginManagement.repositories.maven { url = uri('${fixtureRepoUri}') }
-        s.dependencyResolutionManagement.repositories.maven { url = uri('${fixtureRepoUri}') }
+        // Register after all init.d scripts load so test-owned repositories run after any inherited settingsEvaluated mirror.
+        gradle.settingsEvaluated { evaluated ->
+          evaluated.dependencyResolutionManagement.repositories.clear()
+          ${depUris.map(u => `evaluated.dependencyResolutionManagement.repositories.maven { url = uri('${u}') }`).join('\n          ')}
+        }
       }`);
+      const fixtureRepoInit = resolve(dir, 'fixture-repo.gradle');
+      writeRepoInit(fixtureRepoInit, [fixtureRepoUri]);
       const warmHome = releaseJavaEnv.GRADLE_USER_HOME || resolve(homedir(), '.gradle');
       const privateWrapperDists = resolve(dir, 'wrapper-dists');
       seedPrivateWrapperDists(privateWrapperDists, resolve(warmHome, 'wrapper/dists'));
-      const freshHome = () => {
+      const freshHome = ({ inheritInit = false } = {}) => {
         const home = mkdtempSync(resolve(tmpdir(), 'exact-gradle-locks-'));
-        for (const kept of ['gradle.properties', 'init.gradle', 'init.gradle.kts', 'init.d']) {
+        const keptFiles = inheritInit ? ['gradle.properties', 'init.gradle', 'init.gradle.kts', 'init.d'] : ['gradle.properties'];
+        for (const kept of keptFiles) {
           const src = resolve(warmHome, kept);
           if (existsSync(src)) cpSync(src, resolve(home, kept), { recursive: true });
         }
@@ -651,11 +670,11 @@ test.skipIf(!releaseJavaEnv || !androidSdkPackages().every(pkg => existsSync(res
         writeFileSync(resolve(appDir, 'app.json'), JSON.stringify({ app: { id: 'dev.exact.locks', name: 'Locks' } }));
         return appDir;
       };
-      const runGradle = async (appDir, gradleHome, tasks, { offline = true, aapt2Version = '', aapt2Override = '' } = {}) => {
+      const runGradle = async (appDir, gradleHome, tasks, { offline = true, repoInit = fixtureRepoInit, aapt2Version = '', aapt2Override = '' } = {}) => {
         const proc = Bun.spawn([
           gradleCmd, ...gradlePrefix, '--gradle-user-home', gradleHome, `-Dgradle.user.home=${gradleHome}`,
           '--no-watch-fs', '--no-daemon', '--console=plain',
-          ...(offline ? ['--offline', ...(existsSync(fixtureRepo) ? ['-I', fixtureRepoInit] : [])] : []),
+          ...(offline ? ['--offline', ...(existsSync(fixtureRepo) ? ['-I', repoInit] : [])] : []),
           '-Papp=locks', '-PapplicationId=dev.exact.locks', '-PappName=Locks', `-PappDir=${appDir}`,
           `-PappBuildDir=${appDir}/app`, `-PcanvasBuildDir=${appDir}/canvas`,
           `-PvideoBuildDir=${appDir}/video`, `-PwidgetsBuildDir=${appDir}/widgets`,
@@ -695,7 +714,7 @@ test.skipIf(!releaseJavaEnv || !androidSdkPackages().every(pkg => existsSync(res
       if (!first || first.status !== 0) {
         // Seed the local Maven fixture through Gradle so proxies and mirrors in gradle.properties or init
         // scripts are honoured, then run every compared write offline against it with no live upstream requests.
-        const seedHome = freshHome();
+        const seedHome = freshHome({ inheritInit: true });
         const appSeed = makeApp('seed');
         rmSync(placed, { force: true });
         const seed = await runGradle(appSeed, seedHome, [':app:processReleaseResources', '--write-locks', '--write-verification-metadata', 'sha256'], { offline: false });
@@ -826,8 +845,12 @@ test.skipIf(!releaseJavaEnv || !androidSdkPackages().every(pkg => existsSync(res
       );
       const altRepoInit = resolve(dir, 'alt-repo.gradle');
       const altRepoUri = pathToFileURL(altRepo).href.replaceAll("'", '%27');
-      writeFileSync(altRepoInit, `beforeSettings { s ->
-        s.dependencyResolutionManagement.repositories.maven { url = uri('${altRepoUri}') }
+      writeRepoInit(altRepoInit, [altRepoUri, fixtureRepoUri]);
+      // Simulate an inherited settingsEvaluated mirror init script clearing repositories; test-owned repoInit must win.
+      mkdirSync(resolve(home1, 'init.d'), { recursive: true });
+      writeFileSync(resolve(home1, 'init.d/mirror.gradle'), `settingsEvaluated { s ->
+        s.dependencyResolutionManagement.repositories.clear()
+        s.dependencyResolutionManagement.repositories.maven { url = uri('https://mirror.invalid/maven') }
       }`);
       appendGradleProperty(home1, 'android.aapt2FromMavenOverride=/nonexistent/aapt2');
       for (const [label, selector] of [['alt-version', altVersion], ['bracketed-version', `[${altVersion}]`]]) {
@@ -835,8 +858,8 @@ test.skipIf(!releaseJavaEnv || !androidSdkPackages().every(pkg => existsSync(res
         rmSync(placed, { force: true });
         const altWrite = await runGradle(
           appAlt, home1,
-          ['-I', altRepoInit, ':app:processReleaseResources', '--write-locks', '--write-verification-metadata', 'sha256'],
-          { aapt2Version: selector },
+          [':app:processReleaseResources', '--write-locks', '--write-verification-metadata', 'sha256'],
+          { repoInit: altRepoInit, aapt2Version: selector },
         );
         expect(altWrite.status, altWrite.stdout + altWrite.stderr).toBe(0);
         const compsAlt = aapt2Components(readFileSync(placed, 'utf8'));

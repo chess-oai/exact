@@ -100,9 +100,29 @@ enum TitleBarAreaMac {
     static func takesRelease(of event: NSEvent, at view: NodeView) -> Bool {
         guard taken !== event, let window = view.window, event.type == .leftMouseDown, event.clickCount == 2,
               inTitleBand(event, window),
-              view.dblclickListener != nil || region(at: view, event: event, titleGround: false)?.drag == false else { return false }
+              view.dblclickListener != nil || region(at: view, event: event, titleGround: false)?.drag == false
+                || pressableInTitleBand(at: view, event: event) else { return false }
         taken = event
         return true
+    }
+
+    /// Whether a double click at `view` hits a painted pressable (or link/SVG target)
+    /// that declares no drag region: it takes the second click's release itself so both
+    /// clicks press it instead of running the title bar's double-click action (LLP 1039 D8).
+    private static func pressableInTitleBand(at view: NodeView, event: NSEvent) -> Bool {
+        var cur: NodeView? = view
+        while let node = cur {
+            if let value = node.style["app_region"]?.string { return value != "drag" }
+            if !node.disabled, !node.inert {
+                if node.pressable { return true }
+                if node === view {
+                    if node.presenter?.svg?.target(node.id, at: node.local(event.locationInWindow)) != nil { return true }
+                    if node.isParagraph, node.inlineTarget(at: node.local(event.locationInWindow), handler: "press") != nil { return true }
+                }
+            }
+            cur = node.presenter?.fixedOverlay.authoredParent(of: node) ?? node.nodeSuperview
+        }
+        return false
     }
     /// The button's moves and its release, from the queue to `view`, as the window would send them.
     /// With the button up and no release queued, something else took it, and nothing is waited for.
@@ -187,9 +207,14 @@ extension TitleBarAreaMac {
 
 extension ExactSession {
     /// The title-bar area (`TitleBarAreaMac`): x, y, width, height, or none.
-    public func titlebarArea(_ rect: [CGFloat]?) {
-        guard booted, state != .destroyed else { return }
-        apply(runtime.titlebarArea(rect))
+    public func titlebarArea(_ rect: [CGFloat]?) { _ = reportTitlebarArea(rect) }
+
+    @discardableResult
+    package func reportTitlebarArea(_ rect: [CGFloat]?) -> Bool {
+        guard booted, state != .destroyed else { return false }
+        let batch = runtime.titlebarArea(rect)
+        apply(batch)
+        return !batch.refused && !batch.held && !batch.busy
     }
 }
 #endif

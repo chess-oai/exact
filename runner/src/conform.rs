@@ -81,6 +81,70 @@ impl Conformed {
     }
 }
 
+/// Refuse a closed-domain fact field whose declared `enum<...>` omits any
+/// keyword the host can answer. Open `string` (no enum members) and non-string
+/// types are skipped so callers' normal type checks report wrong kinds.
+pub(crate) fn check_enum_answers(
+    plan: &Plan,
+    resource: &str,
+    source: &str,
+    record_ty: TypesId,
+    answers: impl Fn(&str) -> Option<(bool, &'static [&'static str])>,
+) -> Result<(), crate::RunnerError> {
+    let record = plan.type_(record_ty);
+    if record.kind != TypeKind::Record {
+        return Ok(());
+    }
+    for f in record.fields.iter() {
+        let field = plan.field(f);
+        let name = plan.str(field.name);
+        let Some((list, allowed)) = answers(name) else {
+            continue;
+        };
+        let item_ty = if list {
+            let ty = plan.type_(field.ty);
+            if ty.kind != TypeKind::List {
+                continue;
+            }
+            let Some(elem) = ty.elem else {
+                continue;
+            };
+            elem
+        } else {
+            field.ty
+        };
+        let ty = plan.type_(item_ty);
+        if ty.kind != TypeKind::String || ty.fields.is_empty() {
+            continue;
+        }
+        let missing: Vec<&str> = allowed
+            .iter()
+            .copied()
+            .filter(|answer| !Value::str(answer).conforms(plan, item_ty))
+            .collect();
+        if !missing.is_empty() {
+            let words = |items: &[&str]| {
+                items
+                    .iter()
+                    .map(|item| format!("{item:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(crate::RunnerError::Shape {
+                resource: resource.to_string(),
+                why: format!(
+                    "{}.{name}: enum omits host answer{} {} ({source}.{name} can answer {})",
+                    plan.str(record.name),
+                    if missing.len() == 1 { "" } else { "s" },
+                    words(&missing),
+                    words(allowed),
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Where a value that does not conform to `ty` first differs from it: a
 /// path from the value's root and what was there, the refusal's `why`
 /// (LLP 1101.002 §0 P9). Only asked once a value is refused.

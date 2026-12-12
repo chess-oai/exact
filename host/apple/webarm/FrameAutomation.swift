@@ -147,6 +147,9 @@ final class FrameAutomation {
     private final class Messages: NSObject, WKScriptMessageHandlerWithReply {
         let queue: ScriptMessageQueue
         private var flushing: [ObjectIdentifier: WKWebView] = [:]
+        // Keeps the frame id a turn began with even if the 50 ms deadline delivers an earlier post
+        // and the callback renames the element before the turn's next post arrives.
+        private var turnContexts: [(start: ScriptMessageQueue.Start, context: String)] = []
         let handler = "_message" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
         private struct Capability {
             let channel: String
@@ -227,6 +230,7 @@ final class FrameAutomation {
             views.removeAllObjects()
             issued.removeAll()
             flushing.removeAll()
+            turnContexts.removeAll()
             deliver = nil
         }
 
@@ -236,6 +240,7 @@ final class FrameAutomation {
             // WebKit discards queued callbacks when their view dies. Session close can
             // release the view even if its renderer never services the flush.
             let id = ObjectIdentifier(view)
+            turnContexts.removeAll { $0.start.view == id }
             flushing[id] = view
             view.evaluateJavaScript("void 0", in: nil, in: world) { [weak self] _ in
                 self?.flushing.removeValue(forKey: id)
@@ -255,14 +260,25 @@ final class FrameAutomation {
             defer { replyHandler(nil, nil) }
             guard parts.count == 4, let channel = issued[parts[0]]?.channel, UUID(uuidString: parts[1]) != nil else { return }
             let start = ScriptMessageQueue.Start(handler: handler, view: ObjectIdentifier(view), turn: parts[2])
-            if parts[3].isEmpty { return queue.publish(start) }
+            if parts[3].isEmpty {
+                turnContexts.removeAll { $0.start == start }
+                return queue.publish(start)
+            }
             guard parts[3].utf8.count <= Automations.limit else { return }
             guard view === current, let arm, !arm.invalidated, arm.built === view else {
                 deliver?(["retiredPost": true])
                 return
             }
+            let context: String
+            if let existing = turnContexts.first(where: { $0.start == start }) {
+                context = existing.context
+            } else {
+                context = arm.element
+                if turnContexts.count == 64 { turnContexts.removeFirst() }
+                turnContexts.append((start, context))
+            }
             let origin = WebArm.spelled(message.frameInfo.securityOrigin)
-            let source = ["realm": FrameAutomation.realmId(route, parts[1], origin), "origin": origin, "context": arm.element]
+            let source = ["realm": FrameAutomation.realmId(route, parts[1], origin), "origin": origin, "context": context]
             queue.admit(start, ["channel": channel, "json": parts[3], "source": source]) { [self] in deliver?($0) }
         }
     }

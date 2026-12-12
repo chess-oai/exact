@@ -114,27 +114,36 @@ extension NavigationHost {
     /// expanded and showing its empty detail controller (LLP 1127 D17).
     func syncSplitPlaceholder(_ columns: SplitIOS) {
         let rootRoute = columns.list.stackRoutes.first as? RouteController
+        let midRoute = columns.supplementaryRoutes.first
         let wants = !ExactEnv.authoredChrome
             && !columns.controller.isCollapsed
             && columns.detail.topViewController === columns.empty
-        guard wants, let rootRoute, let box = splitPlaceholderNode(of: rootRoute, in: columns) else {
+        guard wants else {
+            columns.empty.releasePlaceholder()
+            return
+        }
+        if let midRoute, let box = splitPlaceholderNode(of: midRoute, rulePlaceholder: columns.rule?.middleSplit?.placeholder, in: columns) {
+            columns.empty.bind(box, owner: midRoute)
+            return
+        }
+        guard let rootRoute, let box = splitPlaceholderNode(of: rootRoute, rulePlaceholder: columns.rule?.placeholder, in: columns) else {
             columns.empty.releasePlaceholder()
             return
         }
         columns.empty.bind(box, owner: rootRoute)
     }
 
-    private func splitPlaceholderNode(of root: RouteController, in columns: SplitIOS) -> NodeView? {
-        if let id = columns.rule?.placeholder, let node = presenter.views[id],
+    private func splitPlaceholderNode(of owner: RouteController, rulePlaceholder: UInt32?, in columns: SplitIOS) -> NodeView? {
+        if let id = rulePlaceholder, let node = presenter.views[id],
            node.props["navigationSplit"] == "placeholder" {
             return node
         }
-        if let mounted = columns.empty.root, columns.empty.owner === root,
+        if let mounted = columns.empty.root, columns.empty.owner === owner,
            presenter.views[mounted.id] === mounted, mounted.props["navigationSplit"] == "placeholder" {
             return mounted
         }
         for id in presenter.chrome.ids("navigationSplit:placeholder") {
-            guard let node = presenter.views[id], node.superview === root.node.container else { continue }
+            guard let node = presenter.views[id], node.superview === owner.node.container else { continue }
             return node
         }
         return nil
@@ -170,8 +179,21 @@ extension NavigationHost {
         }
     }
 
-    func clearPlaceholderRestyled() {
-        for columns in allSplits { columns.empty.restyled = false }
+    func clearPlaceholderRestyled() -> [UInt32] {
+        var cleared: [UInt32] = []
+        for columns in allSplits where columns.empty.restyled {
+            columns.empty.restyled = false
+            if let id = columns.empty.root?.id { cleared.append(id) }
+        }
+        return cleared
+    }
+
+    func restorePlaceholderRestyled(_ ids: [UInt32]) {
+        guard !ids.isEmpty else { return }
+        let set = Set(ids)
+        for columns in allSplits where columns.empty.root.map({ set.contains($0.id) }) == true {
+            columns.empty.restyled = true
+        }
     }
 
     func placeholderRouteKey(containing view: UIView) -> String? {
@@ -215,7 +237,7 @@ extension NavigationHost {
         #if os(iOS)
         if !ExactEnv.authoredChrome, allSplits.contains(where: { $0.settlesExpanded }) {
             for node in presenter.carrying("rowDisclosure") where node.props["rowDisclosure"] == "semantic" {
-                if showsAsSidebar(node) { wanted.insert(node.id) }
+                if keepsSelection(node) { wanted.insert(node.id) }
             }
         }
         #endif

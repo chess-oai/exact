@@ -65,7 +65,7 @@ def settleOwned (fuel : Nat) (o : Oracle) (env : Env) (ls : Locals) (owner : Nat
           | .none => pure true
           | .some g => do pure ((← eval fuel env' false ls g) matches .bool true)
         if !isOpen then
-          let v := (lookup r.name s).getD (placeholderValue env.prog r)
+          let v := (lookup r.name s).getD (placeholderValue env.prog r env.resources)
           if !conforms env.prog v r.ty then throw (.refused s!"resource `{r.name}` of the wrong shape")
           if (lookup r.name s).isNone || (lookup (ownedArgs r.name) s).isSome then changed := true
           s := (putSlot s r.name v).filter (·.1 != ownedArgs r.name)

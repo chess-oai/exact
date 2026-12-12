@@ -79,9 +79,10 @@ extension Presenter {
     func unansweredContextMenu(at point: NSPoint, from start: NSView?, in window: NSWindow) -> Bool {
         guard contextUnanswered(start), let down = Self.keyboardClick(.rightMouseDown, at: point, in: window),
               let up = Self.keyboardClick(.rightMouseUp, at: point, in: window) else { return false }
-        let found = keyboardMenu(for: down, in: window)
+        let found = keyboardMenu(for: down, in: window), incarnation = keyTarget(found?.0)?.incarnation
         RunLoop.main.perform(inModes: [.common]) { [weak self] in
-            guard let self else { return }
+            // A list may renew the view for another item before then: its menu was the old item's.
+            guard let self, self.keyTarget(found?.0)?.incarnation == incarnation else { return }
             if let (view, menu) = found { return NSMenu.popUpContextMenu(menu, with: down, for: view) }
             let past = self.session?.view ?? self.viewport
             past.rightMouseDown(with: down)
@@ -200,11 +201,12 @@ extension Presenter {
         }
         let windowPoint = converted(to: node.window)
         let local = node.local(windowPoint), box = node.contentBox(), client = self.client(converted(to: viewport.window))
-        // A secondary click's menu is that button's; a Control-click's and a key's, the primary's.
+        // A secondary click's menu is that button's, a Control-click's is the primary's, and a key's or AXShowMenu's has none (-1).
+        let button = click == nil ? -1 : (click?.type == .rightMouseDown ? 2 : 0)
         let sample = PointerSample(x: Double(local.x - box.minX), y: Double(local.y - box.minY),
                                    buttons: 0, pressure: 0, type: "mouse", id: 1,
                                    clientX: Double(client.x), clientY: Double(client.y),
-                                   button: click?.type == .rightMouseDown ? 2 : 0, isPrimary: false)
+                                   button: button, isPrimary: false)
         return node.dispatchContextMenu(at: node.convert(windowPoint, from: nil), sample: sample,
                                         bubbled: source.map { $0 !== node } ?? false, click: click)
     }
@@ -328,8 +330,8 @@ extension NodeView {
         if canvasInput?.pointer(event, phase: "up") == true { return }
         if presenter?.mouseChain.up(event) == true { return }
         presenter?.collections.releaseInteractionLater()
-        let double = dblclickTarget(event)
-        defer { dispatchDblclick(double) }
+        let double = dblclickTarget(event), doubleIncarnation = double?.incarnation
+        defer { if let double, let doubleIncarnation, double.still(doubleIncarnation) { dispatchDblclick(double) } }
         if let target = svgPressed {
             svgPressed = nil
             // The element has no view of its own: the `svg`'s view stands for it.
@@ -348,10 +350,10 @@ extension NodeView {
             return
         }
         if selectsText { presenter?.selection.end(self, event: event); return }
-        guard !disabled else { pressed = false; return }
+        guard !disabled, !isHiddenOrHasHiddenAncestor else { pressed = false; return }
         guard pressed else { (chain?.responder(from: self, event: event) ?? (chain == nil ? nextResponder : nil))?.mouseUp(with: event); return }
         pressed = false
-        if pressInside(event.locationInWindow) {
+        if presenter?.views[id] === self, pressInside(event.locationInWindow) {
             let canvas = inputCanvas, ownerWindow = window
             presenter?.menus.activating(from: presenter?.mouseChain.pressSource ?? self, pressing: self) {
                 presenter?.press(id, held: KeyCodes.held(event.modifierFlags), click: event, input: $0)
@@ -360,22 +362,84 @@ extension NodeView {
         }
     }
 
+    /// DOM's order on a Mac: the secondary button's `pointerdown`, then the
+    /// `contextmenu` at its point, on the button's down (studio diary R22).
+    /// A canvas that wants input takes the pointer as well; the node's own
+    /// `contextmenu` still runs (review b5-b 2), and then no system menu opens.
+    /// An action that did not call `preventDefault()` on a node with no
+    /// `contextPopover` leaves the click to the view's or responders' menu
+    /// without firing any ancestor's authored `contextmenu` (LLP 1021 §5.1).
+    func handleRightMouseDown(with event: NSEvent, forward: (NSEvent) -> Void) {
+        if presenter?.unpreventedContextEvent === event {
+            forward(event)
+            return
+        }
+        pointerPressed(event)
+        let endKeeping = keepingFocus(for: event)
+        defer { endKeeping() }
+        let canvas = canvasInput?.pointer(event, phase: "down") == true
+        if inlineContextMenu(event) { return }
+        if presenter?.unpreventedContextEvent !== event,
+           dispatchContextMenu(at: convert(event.locationInWindow, from: nil), sample: pointerSample(event), click: event) { return }
+        if presenter?.unpreventedContextEvent === event {
+            defer { if presenter?.unpreventedContextEvent === event { presenter?.unpreventedContextEvent = nil } }
+            if !canvas { passUnpreventedContextClick(event, forward: forward) }
+            return
+        }
+        guard !canvas else { return }
+        if bubbleContextMenu(event) { return }
+        if presenter?.unpreventedContextEvent === event {
+            defer { if presenter?.unpreventedContextEvent === event { presenter?.unpreventedContextEvent = nil } }
+            passUnpreventedContextClick(event, forward: forward)
+            return
+        }
+        forward(event)
+    }
+
+    /// Offer an unprevented secondary click to views strictly below `self`
+    /// whose `menu(for:)` waited on an ancestor's `contextmenu`, then fall
+    /// through to `self` and the responder chain.
+    private func passUnpreventedContextClick(_ event: NSEvent, forward: (NSEvent) -> Void) {
+        if let content = window?.contentView,
+           let hit = content.hitTest(content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow),
+           hit !== self, hit.isDescendant(of: self) {
+            var current: NSView? = hit
+            while let view = current, view !== self {
+                if !(view is NSControl), let menu = view.menu(for: event) {
+                    NSMenu.popUpContextMenu(menu, with: event, for: view)
+                    return
+                }
+                current = view.superview
+            }
+        }
+        forward(event)
+    }
+
     /// Whether its own `contextmenu` or `contextPopover` answers a context request.
     var answersContextMenu: Bool { handlers.contains("contextmenu") || props["contextPopover"]?.isEmpty == false }
 
     /// The context action runs before the menu is read, for pointer and
     /// keyboard alike. A context action cannot leak its preventDefault to
     /// another input; keydown cancellation was handled before this default.
+    /// On a secondary click (`click != nil`), an action that did not call
+    /// `preventDefault()` on a node with no `contextPopover` leaves the click
+    /// to the view's or responders' menu (LLP 1021 §5.1).
     func dispatchContextMenu(at point: NSPoint, sample: PointerSample, bubbled: Bool = false, click: NSEvent? = nil) -> Bool {
         guard let presenter, presenter.views[id] === self, !formDisabled, !(bubbled ? authoredInert : inert) else { return false }
-        let action = handlers.contains("contextmenu"), menu = props["contextPopover"]?.isEmpty == false
-        let outer = presenter.defaultPrevented
+        let action = handlers.contains("contextmenu"), hadMenu = props["contextPopover"]?.isEmpty == false
+        guard action || hadMenu else { return false }
+        let outer = presenter.defaultPrevented, incarnation = incarnation
         presenter.defaultPrevented = false
         defer { presenter.defaultPrevented = outer }
         if action { presenter.mouseEvent(id, 10, sample.line(primary: false)) }
+        let prevented = presenter.defaultPrevented
+        let menu = still(incarnation) && props["contextPopover"]?.isEmpty == false
         // In the browser this ancestor's popover opens behind the modal, inert.
         if menu, !inert { presenter.menus.context(self, at: point, click: click) }
-        return action || menu
+        guard click != nil else { return true }
+        if prevented || menu { return true }
+        presenter.unpreventedContextEvent = click
+        return false
     }
 
     /// AppKit keeps the ordinary responder chain; only a lifted view's
@@ -386,9 +450,11 @@ extension NodeView {
         guard let presenter, let parent = presenter.pointerParent(of: self), parent !== superview else { return false }
         var next: NSView? = parent
         while let view = next {
-            if let node = view as? NodeView,
-               node.dispatchContextMenu(at: node.convert(Self.point(event, in: node.window), from: nil),
-                                        sample: node.pointerSample(event), bubbled: true, click: event) { return true }
+            if let node = view as? NodeView {
+                if node.dispatchContextMenu(at: node.convert(Self.point(event, in: node.window), from: nil),
+                                            sample: node.pointerSample(event), bubbled: true, click: event) { return true }
+                if presenter.unpreventedContextEvent === event { return false }
+            }
             next = presenter.pointerParent(of: view)
         }
         return presenter.declaredParent(of: self) != nil
@@ -465,7 +531,7 @@ extension NodeView {
         let local = self.local(point), client = presenter.client(point)
         let sample = PointerSample(x: Double(local.x - first.minX), y: Double(local.y - first.minY),
                                    buttons: 0, pressure: 0, type: "mouse", id: 1,
-                                   clientX: Double(client.x), clientY: Double(client.y), isPrimary: false)
+                                   clientX: Double(client.x), clientY: Double(client.y), button: -1, isPrimary: false)
         return dispatchInlineContextMenu(target, at: convert(point, from: nil), sample: sample)
     }
 
@@ -486,12 +552,20 @@ extension NodeView {
     /// (this view's space), as `dispatchContextMenu` sends a node's.
     private func dispatchInlineContextMenu(_ run: InlineText, at point: NSPoint, sample: PointerSample, click: NSEvent? = nil) -> Bool {
         guard let presenter, presenter.views[id] === self, inlineAnswersContextMenu(run.id) else { return false }
-        let outer = presenter.defaultPrevented
+        let action = run.handlers.contains("contextmenu"), hadMenu = run.props["contextPopover"]?.isEmpty == false
+        guard action || hadMenu else { return false }
+        let outer = presenter.defaultPrevented, incarnation = incarnation
         presenter.defaultPrevented = false
         defer { presenter.defaultPrevented = outer }
-        if run.handlers.contains("contextmenu") { presenter.mouseEvent(run.id, 10, sample.line(primary: false)) }
-        if run.props["contextPopover"]?.isEmpty == false { presenter.menus.context(self, at: point, run: run.id, click: click) }
-        return true
+        if action { presenter.mouseEvent(run.id, 10, sample.line(primary: false)) }
+        let prevented = presenter.defaultPrevented
+        let menu = still(incarnation) && !presenter.inlineInert(run.id)
+            && presenter.inlineText(run.id)?.props["contextPopover"]?.isEmpty == false
+        if menu { presenter.menus.context(self, at: point, run: run.id, click: click) }
+        guard click != nil else { return true }
+        if prevented || menu { return true }
+        presenter.unpreventedContextEvent = click
+        return false
     }
 
     // Any button holds the pointer, as in a browser (review b5-b 1): the
@@ -516,6 +590,26 @@ extension NodeView {
         if canvasInput?.pointer(event, phase: "up") != true { super.otherMouseUp(with: event) }
     }
 
+    package override func scrollWheel(with event: NSEvent) {
+        // A canvas that wants input scrolls itself; the nodes' `wheel` is
+        // still heard (review b5-b 2).
+        if canvasInput?.wheel(event) == true { _ = wheel(event); return }
+        let incarnation = incarnation
+        guard presenter?.mouseDrags.transform.scroll(self, event: event) != true, !wheel(event) else { return }
+        // Unheard, the wheel goes on up the scroll chain, which CSS Overscroll Behavior §3 forms
+        // from the box under the pointer through its containing blocks, never through a box that
+        // only lies beneath it. From a box straight inside a scroller's document view, the next
+        // step is that document view. `NSView`'s own forwarding would first hit-test each sibling
+        // beneath the box (in a list, every mounted row before it) and pass the wheel to one that
+        // takes the point. A box a handler just renewed, and every other step (out of a
+        // `position: fixed` box, on from the document view), keep AppKit's forwarding.
+        if still(incarnation), let document = superview, nextResponder === document, (document.superview as? NSClipView)?.documentView === document {
+            document.scrollWheel(with: event)
+        } else {
+            super.scrollWheel(with: event)
+        }
+    }
+
     /// `wheel` at this node and its ancestors, once per event however many
     /// of the views on the way pass it up, until a handler stops its
     /// propagation; true when a handler prevented its default, and the
@@ -532,8 +626,9 @@ extension NodeView {
             next = presenter.pointerParent(of: view)
         }
         var prevented = false
+        let incarnations = path.map(\.incarnation) // a handler may renew one further up (`still`)
         presenter.propagating {
-            for node in path where presenter.views[node.id] === node {
+            for (node, incarnation) in zip(path, incarnations) where node.still(incarnation) {
                 presenter.defaultPrevented = false
                 presenter.mouseEvent(node.id, 37, node.wheelLine(event))
                 prevented = prevented || presenter.defaultPrevented
@@ -577,8 +672,12 @@ extension NodeView {
         let wanted = types ?? (presenter?.registeredDragTypes.isEmpty == false ? presenter!.registeredDragTypes : FileDrag.baseTypes)
         if wants, !clipped {
             if registeredDraggedTypes != wanted { registerForDraggedTypes(wanted) }
+            presenter?.dragIndex.registeredNodes.insert(id)
         } else if !registeredDraggedTypes.isEmpty {
             unregisterDraggedTypes()
+            presenter?.dragIndex.registeredNodes.remove(id)
+        } else {
+            presenter?.dragIndex.registeredNodes.remove(id)
         }
     }
 
@@ -621,12 +720,15 @@ extension NodeView {
         settled: @escaping (Bool) -> Void
     ) {
         guard let presenter, let session = presenter.session else { return settled(false) }
-        let docs = Self.droppedDocuments(urls, accepts: { ExactDocuments.accepts($0) && !FileDrag.isStaged($0) },
-                                         keep: { session.keepDocument($0, noting: true) }, mint: { session.mintHanded($0, "drop") })
-        if docs.isEmpty, !urls.isEmpty { session.log("drop: no file could be opened") }
-        guard !docs.isEmpty || !text.isEmpty || !url.isEmpty || !items.isEmpty,
-              let json = DragAccept.dropJSON(files: docs, text: text, url: url, types: types, items: items) else { return settled(false) }
-        presenter.drop(id, line + "\n" + json, settled: settled)
+        presenter.drop(id, payload: { [weak session] in
+            guard let session else { return nil }
+            let docs = Self.droppedDocuments(urls, accepts: { ExactDocuments.accepts($0) && !FileDrag.isStaged($0) },
+                                             keep: { session.keepDocument($0, noting: true) }, mint: { session.mintHanded($0, "drop") })
+            if docs.isEmpty, !urls.isEmpty { session.log("drop: no file could be opened") }
+            guard !docs.isEmpty || !text.isEmpty || !url.isEmpty || !items.isEmpty,
+                  let json = DragAccept.dropJSON(files: docs, text: text, url: url, types: types, items: items) else { return nil }
+            return line + "\n" + json
+        }, settled: settled)
     }
 
     /// The handles of dropped `urls`. A file of a type the manifest declares

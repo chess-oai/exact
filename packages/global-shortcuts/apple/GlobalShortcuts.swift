@@ -1,6 +1,7 @@
-// @exact/global-shortcuts on macOS (LLP 1133.025 D3): a chord registered
+// @exact/global-shortcuts on macOS (LLP 1133.025 D3, D3a): a chord registered
 // system-wide with Carbon's `RegisterEventHotKey` while something reads it,
-// and modifier shortcuts heard by a `.flagsChanged` monitor.
+// modifier shortcuts heard by a `.flagsChanged` monitor, and listen-only
+// outside pointer button edges heard by an AppKit global mouse monitor.
 // The app's composed module calls it outside the agent; under the agent the
 // runner's substitute answers, unless the drive binds it.
 //
@@ -23,13 +24,21 @@ public final class GlobalShortcutsModule: ExactPackage {
     /// moves to new keys reads both until the runner releases the old ones.
     private var reading: Set<Reading> = []
     private struct Reading: Hashable { let id: String; let keys: String }
+    /// The active `globalPointer` monitor for this session and its registration
+    /// number (LLP 1133.025 D3a). AppKit excludes events delivered to this app.
+    private var pointerMonitor: Any?
+    private var pointerRegistration: UInt64?
 
     public init(context: ExactPackageContext) { self.context = context }
 
     public func later(_ name: String, _ args: [String: Any], preferred: Any?, reply: @escaping ([String: Any]) -> Void) {
-        // The registration this read is of, which each of its presses names
+        // The registration this read is of, which each of its events names
         // (LLP 1133.002 D14); the host sets it for this call only.
         let registration = context.registration
+        if name == "globalPointer" {
+            onMain { [self] in startPointer(registration: registration, reply: reply) }
+            return
+        }
         DispatchQueue.main.async { [self] in
             let keys = args["keys"] as? String ?? ""
             switch name {
@@ -58,8 +67,13 @@ public final class GlobalShortcutsModule: ExactPackage {
     }
 
     /// No reader asks with these arguments any longer: this session's
-    /// reading of that chord for that id ends.
+    /// reading of that chord or outside pointer registration ends.
     public func release(_ name: String, args: [String: Any]) {
+        if name == "globalPointer" {
+            let registration = context.registration
+            onMain { [self] in stopPointer(registration: registration) }
+            return
+        }
         guard name == "globalShortcut", let id = args["id"] as? String, let keys = args["keys"] as? String else { return }
         DispatchQueue.main.async { [self] in
             guard reading.remove(Reading(id: id, keys: keys)) != nil else { return }
@@ -68,8 +82,12 @@ public final class GlobalShortcutsModule: ExactPackage {
         }
     }
 
-    /// No reader of `globalShortcut` is left in this session.
+    /// No reader of `name` is left in this session.
     public func release(_ name: String) {
+        if name == "globalPointer" {
+            onMain { [self] in stopPointer(registration: nil) }
+            return
+        }
         guard name == "globalShortcut" else { return }
         DispatchQueue.main.async { [self] in releaseAll() }
     }
@@ -80,10 +98,93 @@ public final class GlobalShortcutsModule: ExactPackage {
     }
 
     public func destroy(_ done: @escaping () -> Void) {
-        DispatchQueue.main.async { [self] in
+        onMain { [self] in
+            stopPointer(registration: nil)
             releaseAll()
             done()
         }
+    }
+
+    // MARK: Outside pointer buttons (LLP 1133.025 D3a)
+
+    private static let pointerMask: NSEvent.EventTypeMask = [
+        .leftMouseDown, .leftMouseUp,
+        .rightMouseDown, .rightMouseUp,
+        .otherMouseDown, .otherMouseUp,
+    ]
+
+    private func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
+    private func startPointer(registration: UInt64?, reply: @escaping ([String: Any]) -> Void) {
+        if let registration, let current = pointerRegistration, registration < current {
+            reply(["error": "AbortError", "message": "stale registration"])
+            return
+        }
+        if pointerMonitor == nil {
+            guard let monitor = NSEvent.addGlobalMonitorForEvents(matching: Self.pointerMask, handler: { [weak self] event in
+                self?.deliverPointer(event)
+            }) else {
+                pointerRegistration = nil
+                context.log("global-shortcuts: globalPointer: monitor unavailable")
+                reply(["listening": false])
+                return
+            }
+            pointerMonitor = monitor
+            context.log("global-shortcuts: globalPointer: listening")
+        }
+        if let registration { pointerRegistration = registration }
+        reply(["listening": true])
+    }
+
+    private func stopPointer(registration: UInt64?) {
+        if let registration, let current = pointerRegistration, registration != current {
+            return
+        }
+        if let monitor = pointerMonitor {
+            NSEvent.removeMonitor(monitor)
+            pointerMonitor = nil
+            context.log("global-shortcuts: globalPointer: released")
+        }
+        pointerRegistration = nil
+    }
+
+    private func deliverPointer(_ event: NSEvent) {
+        guard pointerMonitor != nil, let (name, detail) = Self.pointerEdge(event) else { return }
+        context.emit(name, [detail], registration: pointerRegistration)
+    }
+
+    /// Maps an AppKit button event to its event name and `GlobalPointerEvent`
+    /// fields in LLP 1178 D2 screen coordinates. Returns `nil` for non-button events.
+    static func pointerPoint(_ cgLocation: CGPoint?, locationInWindow: NSPoint, primaryTop: CGFloat) -> CGPoint {
+        cgLocation ?? CGPoint(x: locationInWindow.x, y: primaryTop - locationInWindow.y)
+    }
+
+    static func pointerEdge(_ event: NSEvent, primaryTop: CGFloat = ExactScreenGeometry.primaryTop) -> (String, [String: Any])? {
+        let name: String
+        let button: Int
+        switch event.type {
+        case .leftMouseDown: (name, button) = ("globalpointerdown", 0)
+        case .leftMouseUp: (name, button) = ("globalpointerup", 0)
+        case .rightMouseDown: (name, button) = ("globalpointerdown", 2)
+        case .rightMouseUp: (name, button) = ("globalpointerup", 2)
+        case .otherMouseDown: (name, button) = ("globalpointerdown", event.buttonNumber == 2 ? 1 : event.buttonNumber)
+        case .otherMouseUp: (name, button) = ("globalpointerup", event.buttonNumber == 2 ? 1 : event.buttonNumber)
+        default: return nil
+        }
+        let point = pointerPoint(event.cgEvent?.location, locationInWindow: event.locationInWindow, primaryTop: primaryTop)
+        let flags = event.modifierFlags
+        return (name, [
+            "screenX": Double(point.x),
+            "screenY": Double(point.y),
+            "button": button,
+            "altKey": flags.contains(.option),
+            "ctrlKey": flags.contains(.control),
+            "metaKey": flags.contains(.command),
+            "shiftKey": flags.contains(.shift),
+            "timeStamp": event.timestamp * 1000.0,
+        ])
     }
 
     fileprivate func shortcut(_ event: String, keys: String, id: String, registration: UInt64?) {

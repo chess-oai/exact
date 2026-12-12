@@ -34,17 +34,12 @@ pub(crate) struct ActionNode {
     swipe_policy: Option<(exact_kernel::TouchAction, Option<exact_motion::Transition>)>,
 }
 impl ActionNode {
-    pub(crate) fn swipe_matches(
-        &self,
-        node: &NodeRef<'_>,
-        kernel: &Kernel,
-        box_transform: bool,
-    ) -> bool {
+    pub(crate) fn swipe_matches(&self, node: &NodeRef<'_>, kernel: &Kernel) -> bool {
         self.swipe_policy
             .as_ref()
             .is_some_and(|(touch, transition)| {
                 *touch == node.style.touch_action
-                    && Presented::from_node_with(node, box_transform) == Presented::IDENTITY
+                    && Presented::from_node(node) == Presented::IDENTITY
                     && node
                         .style
                         .transition
@@ -63,7 +58,6 @@ impl ActionNode {
         scene: &Scene<'_>,
         actions: &mut RegionActions<'_>,
         budget: &mut ActionBudget,
-        box_transform: bool,
     ) -> Result<Self, String> {
         let mut slot = |kind| -> Result<ActionSlot, String> {
             let slot = match (actions.capture)(node.key, kind) {
@@ -82,7 +76,7 @@ impl ActionNode {
         let swipe_policy = ([&swipe, &swipe_left]
             .iter()
             .any(|s| matches!(s, ActionSlot::Bound(_)))
-            && Presented::from_node_with(node, box_transform) == Presented::IDENTITY
+            && Presented::from_node(node) == Presented::IDENTITY
             && !node.children().iter().any(|id| {
                 scene
                     .kernel
@@ -231,7 +225,6 @@ impl ScrollBounds {
         collection_max: Option<f32>,
         presented: &dyn Fn(ViewId) -> Presented,
         transformed_presented: &std::collections::BTreeSet<ViewId>,
-        box_transform: bool,
     ) -> Self {
         let axes = effective_overflow(node);
         let client = Self::client_size(kernel, node);
@@ -242,13 +235,8 @@ impl ScrollBounds {
         {
             return Self::empty(axes, client);
         }
-        let (min_x, min_y, width, height) = super::space::content_extent_with(
-            node,
-            kernel,
-            presented,
-            transformed_presented,
-            box_transform,
-        );
+        let (min_x, min_y, width, height) =
+            super::space::content_extent_with(node, kernel, presented, transformed_presented);
         // A claimed scroller's range is its content and its insets past its reached scrollport (LLP 1123 D14)
         let ([t, r, b, l], [it, ir, ib, il]) = presented(node.id)
             .scroll
@@ -338,6 +326,8 @@ struct NodePaint {
     pointer_hit: bool,
     visible: bool,
     scrollbar: bool,
+    hit_slop: Option<Box<[f32; 4]>>,
+    is_svg: bool,
     paint: BoxPaint,
     payload: Payload,
     opacity: f32,
@@ -345,6 +335,9 @@ struct NodePaint {
     axes: (Overflow, Overflow),
     css_clip: exact_kernel::clip::ClipPath,
     scroll: Option<(f32, f32)>,
+    /// A scroller's claim when captured (LLP 1123 D14), which its range in `Picture::scroll` includes. Replay paints at
+    /// it while a later layout's claim waits for its own picture.
+    claim: Option<crate::safe_area::ScrollClaim>,
     action: ActionNode,
 }
 impl NodePaint {
@@ -358,7 +351,6 @@ pub(super) struct Picture {
     nodes: Vec<NodePaint>,
     scroll: Rc<BTreeMap<NodeKey, ScrollBounds>>,
     dark: bool,
-    box_transform: bool,
     scale: u32,
     incarnation: Rc<()>,
     owner: ViewId,
@@ -372,6 +364,9 @@ impl Picture {
     pub(super) fn belongs_to(&self, region: &crate::content_region::ContentRegionState) -> bool {
         Rc::ptr_eq(&self.incarnation, region.incarnation())
     }
+    pub(super) fn matches_scale(&self, scale: f32) -> bool {
+        self.scale == scale.to_bits()
+    }
     pub(super) fn publication(&self) -> &Rc<RegionPublication> {
         &self.publication
     }
@@ -381,16 +376,15 @@ impl Picture {
     pub(super) fn capture(
         painter: &mut Painter,
         scene: &Scene<'_>,
+        offsets: &BTreeMap<ViewId, (f32, f32)>,
         region: &crate::content_region::ContentRegionState,
         publication: &Rc<RegionPublication>,
         collection_limits: &BTreeMap<ViewId, f32>,
         actions: &mut RegionActions<'_>,
     ) -> Result<Rc<Self>, String> {
-        let box_transform = painter.box_transform_enabled();
         if let Some(p) = &painter.region_picture {
             if p.matches(publication)
                 && p.dark == painter.dark
-                && p.box_transform == box_transform
                 && p.scale == painter.scale.to_bits()
                 && p.motion == painter.region_motion
             {
@@ -402,9 +396,7 @@ impl Picture {
         // actions it captured and their identity: a press or a swipe begun
         // on it goes on across the pixels and outlines it takes again.
         let kept = (painter.region_picture.as_ref())
-            .filter(|p| {
-                p.matches(publication) && p.belongs_to(region) && p.box_transform == box_transform
-            })
+            .filter(|p| p.matches(publication) && p.belongs_to(region))
             .cloned();
         if publication.frames().len() > exact_kernel::region::REGION_NODES {
             return Err("content mounted node limit".into());
@@ -440,7 +432,6 @@ impl Picture {
                         collection_limits.get(&node.id).copied(),
                         scene.presented,
                         scene.transformed_presented,
-                        box_transform,
                     ),
                 );
             }
@@ -494,9 +485,11 @@ impl Picture {
             let geometry = paint.geometry(paint_rect(frame, (0., 0.)));
             let axes = effective_overflow(&node);
             let clips = axes.0 != Overflow::Visible || axes.1 != Overflow::Visible;
-            let scroll_offset = scroll
-                .contains_key(&node.key)
-                .then(|| scene.scroll.get(&id).copied().unwrap_or_default());
+            let claim = (scene.presented)(id).scroll;
+            let scroll_offset = scroll.get(&node.key).map(|bounds| {
+                let offset = bounds.clamp(offsets.get(&id).copied().unwrap_or_default());
+                claim.unwrap_or_default().displacement(offset)
+            });
             let opacity = (scene.presented)(id).opacity.clamp(0., 1.);
             if !opacity.is_finite() {
                 return Err("nonfinite content opacity".into());
@@ -524,7 +517,13 @@ impl Picture {
                             .paragraph()
                             .ok_or("intrinsic answer cannot paint final content")?;
                         let palette = native.palette(painter.dark).to_vec();
-                        let inline = inline_frame::Captured::new(scene.kernel, &node, p, &palette);
+                        let inline = inline_frame::Captured::new(
+                            scene.kernel,
+                            Some(scene.presented),
+                            &node,
+                            p,
+                            &palette,
+                        );
                         // The accepted source's opacities, except where the
                         // engine presents another (an animation, a transition,
                         // a press look), which the live painter shows too.
@@ -547,7 +546,13 @@ impl Picture {
                             })
                             .collect();
                         let groups = inline_opacity::Groups::new(node.id, &chains);
-                        let backgrounds = text_backgrounds(scene.kernel, &node, painter.dark, None);
+                        let backgrounds = text_backgrounds(
+                            scene.kernel,
+                            Some(scene.presented),
+                            &node,
+                            painter.dark,
+                            None,
+                        );
                         let mut commands = Vec::new();
                         groups.visit(&mut |paint| match paint {
                             inline_opacity::Paint::Begin(index, alpha) => {
@@ -571,9 +576,18 @@ impl Picture {
                                     ),
                                 ));
                             }
-                            inline_opacity::Paint::Text(range) => commands.push(TextCommand::Ink(
-                                painter.capture_text_ink(scene.kernel, p, &palette, None, range),
-                            )),
+                            inline_opacity::Paint::Text(range) => {
+                                commands.push(TextCommand::Ink(painter.capture_text_ink(
+                                    scene.kernel,
+                                    p,
+                                    &palette,
+                                    None,
+                                    range,
+                                    Some(scene.presented),
+                                    // A region is painted in the frame's scheme.
+                                    painter.dark,
+                                )))
+                            }
                             inline_opacity::Paint::End(_, alpha) => {
                                 commands.push(TextCommand::End(alpha))
                             }
@@ -656,7 +670,7 @@ impl Picture {
                     budget.keep(action)?;
                     action.clone()
                 }
-                None => ActionNode::capture(&node, scene, actions, &mut budget, box_transform)?,
+                None => ActionNode::capture(&node, scene, actions, &mut budget)?,
             };
             if let Payload::Text(_, Some(inline), _) = &payload {
                 let mut views: Vec<ViewId> = inline.views().collect();
@@ -677,13 +691,7 @@ impl Picture {
                             budget.keep(action)?;
                             action.clone()
                         }
-                        None => ActionNode::capture(
-                            &inline_node,
-                            scene,
-                            actions,
-                            &mut budget,
-                            box_transform,
-                        )?,
+                        None => ActionNode::capture(&inline_node, scene, actions, &mut budget)?,
                     };
                     inline_actions.insert(view, inline_action);
                 }
@@ -696,14 +704,17 @@ impl Picture {
                 pointer_hit: node
                     .computed_row(exact_kernel::StyleId::PointerEvents, |s| s.pointer_events)
                     != exact_kernel::PointerEvents::None,
-                visible: super::paints(scene.kernel, id, None),
+                visible: super::visibility::paints_with(scene.kernel, scene.presented, id, None),
                 scrollbar: node.style.scrollbar_width != exact_kernel::ScrollbarWidth::None,
+                hit_slop: super::fragments::node_hit_slop(scene.kernel, &node),
+                is_svg: node.node_type == NodeType::Svg,
                 paint,
                 payload,
                 opacity,
                 axes,
                 css_clip,
                 scroll: scroll_offset,
+                claim,
                 action,
             });
             commands.push(Command::Enter(i));
@@ -719,7 +730,6 @@ impl Picture {
             nodes,
             scroll: Rc::new(scroll),
             dark: painter.dark,
-            box_transform,
             scale: painter.scale.to_bits(),
             incarnation: region.incarnation().clone(),
             owner: scene
@@ -739,12 +749,6 @@ pub(super) struct Published {
     pub selection: Option<(Rc<RegionPublication>, exact_kernel::Frame)>,
 }
 impl Painter {
-    pub(crate) fn box_transform_enabled(&self) -> bool {
-        !cfg!(target_os = "android") && self.backend.name() != "canvas" && self.box_transform
-    }
-    pub(crate) fn set_box_transform(&mut self, enabled: bool) {
-        self.box_transform = enabled;
-    }
     pub(crate) fn retained_action_node(
         &self,
         region: &crate::content_region::ContentRegionState,
@@ -821,7 +825,6 @@ impl Painter {
             collection_max,
             presented,
             transformed_presented,
-            self.box_transform_enabled(),
         )
     }
     pub(super) fn validate_region_presentation(
@@ -889,9 +892,11 @@ pub(super) struct Replay<'a> {
     nodes: Vec<Resolved>,
 }
 impl<'a> Replay<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         picture: &'a Picture,
         scene: &Scene<'_>,
+        offsets: &BTreeMap<ViewId, (f32, f32)>,
         origin: exact_kernel::Frame,
         content: NodeKey,
         viewport: (f32, f32),
@@ -959,11 +964,7 @@ impl<'a> Replay<'a> {
                             }
                             moving += 1;
                             if moving > 1
-                                || !n.action.swipe_matches(
-                                    &node,
-                                    scene.kernel,
-                                    picture.box_transform,
-                                )
+                                || !n.action.swipe_matches(&node, scene.kernel)
                                 || !(actions.motion)(n.key, &picture.action_identity)
                                 || !p.translate.0.is_finite()
                                 || !p.translate.1.is_finite()
@@ -1025,14 +1026,17 @@ impl<'a> Replay<'a> {
                     if !finite {
                         return Err("nonfinite content paint geometry".into());
                     }
-                    let scroll = n.scroll.map(|old| {
-                        let current = scene
-                            .kernel
-                            .node_by_key(n.key)
-                            .map(|node| scene.scroll.get(&node.id).copied().unwrap_or_default())
-                            .unwrap_or(old);
-                        picture.scroll[&n.key].clamp(current)
-                    });
+                    let scroll = n
+                        .scroll
+                        .map(|captured| match scene.kernel.node_by_key(n.key) {
+                            Some(node) => {
+                                let offset = offsets.get(&node.id).copied().unwrap_or_default();
+                                let offset = picture.scroll[&n.key].clamp(offset);
+                                n.claim.unwrap_or_default().displacement(offset)
+                            }
+                            // A removed scroller keeps the offset its capture clamped.
+                            None => captured,
+                        });
                     if scroll.is_some_and(|s| !s.0.is_finite() || !s.1.is_finite()) {
                         return Err("nonfinite content scroll".into());
                     }
@@ -1121,6 +1125,8 @@ impl<'a> Replay<'a> {
                             pointer_hit: n.pointer_hit,
                             visible: n.visible,
                             masked: false,
+                            hit_slop: n.hit_slop.clone(),
+                            is_svg: n.is_svg,
                             projective: None,
                             affine: Some((parent, g.outer.rect)),
                             unpress: None,
@@ -1129,7 +1135,7 @@ impl<'a> Replay<'a> {
                             rect: bbox(parent, g.outer.rect),
                             clip,
                             scroll: r.scroll,
-                            claim: None,
+                            claim: n.claim.map(Box::new),
                         });
                     }
                     if n.opacity <= 0. {
@@ -1180,7 +1186,14 @@ impl<'a> Replay<'a> {
                             }
                         }
                         Payload::Svg(s) => {
-                            painter.paint_svg(s, n.clips(), n.paint.content_shape(g), parent);
+                            let focus = painter.svg_focus_target(walk);
+                            painter.paint_svg(
+                                s,
+                                n.clips(),
+                                n.paint.content_shape(g),
+                                parent,
+                                focus,
+                            );
                         }
                         Payload::Text(p, inline, commands) => {
                             let origin = (g.content.0 - sx, g.content.1 - sy);
@@ -1295,6 +1308,8 @@ mod hit_tests {
                 pointer_hit: true,
                 visible: true,
                 masked: false,
+                hit_slop: None,
+                is_svg: false,
                 id: 1,
                 rect: bbox(ts, rect),
                 clip: None,

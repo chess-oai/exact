@@ -268,13 +268,15 @@ extension DatesIOSTests {
 
     /// UIKit drops a presentation from a controller being dismissed, untold, and from one whose
     /// container is, though that controller is not itself being dismissed: an empty date there
-    /// opens no calendar, and its targets hear the end.
+    /// opens no calendar, its targets hear the end, and the field blurs instead of keeping focus.
     func testAnEmptyDateInASheetBeingDismissedOpensNoCalendar() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", Self.actions) }
-        let (p, window) = try emptyDates(scene, [])
-        defer { window.rootViewController?.dismiss(animated: false); window.isHidden = true }
-        let picker = try XCTUnwrap(p.controls.controls[2] as? BoundDatePicker), home = try XCTUnwrap(p.viewport.superview)
+        let (p, window) = try emptyDates(scene, ["focus"])
+        defer { (p.onFocus, p.onBlur) = (nil, nil); window.rootViewController?.dismiss(animated: false); window.isHidden = true }
+        let picker = try XCTUnwrap(p.controls.controls[3] as? BoundDatePicker), owner = try XCTUnwrap(p.views[3]), home = try XCTUnwrap(p.viewport.superview)
         var log: [String] = []
+        p.onFocus = { log.append("focus \($0)") }
+        p.onBlur = { log.append("blur \($0)") }
         for (event, name) in [(UIControl.Event.editingDidBegin, "began"), (.editingDidEnd, "ended")] {
             picker.addAction(UIAction { _ in log.append(name) }, for: event)
         }
@@ -289,9 +291,52 @@ extension DatesIOSTests {
             XCTAssertEqual(content.isBeingDismissed, !contained, "a controller in a navigation controller is not itself being dismissed")
             XCTAssertFalse(picker.openEmpty(), "\(sheet)")
             XCTAssertNil(picker.emptyPopover)
-            XCTAssertEqual(log, ["began", "ended"])
+            XCTAssertFalse(owner.isFirstResponder, "a refused calendar presentation must not leave the field focused")
+            XCTAssertEqual(log, ["focus 3", "began", "blur 3", "ended"])
             waitFor("the sheet to close") { window.rootViewController?.presentedViewController == nil }
             home.addSubview(p.viewport)
+        }
+        // Also when the controller is already presenting another controller.
+        let blocker = UIViewController()
+        window.rootViewController?.present(blocker, animated: false)
+        waitFor("the blocker to present") { blocker.presentingViewController != nil && !blocker.isBeingPresented }
+        log.removeAll()
+        XCTAssertFalse(picker.openEmpty(), "a presenting controller cannot open the calendar")
+        XCTAssertNil(picker.emptyPopover)
+        XCTAssertFalse(owner.isFirstResponder, "a presenting blocker must not leave the field focused")
+        XCTAssertEqual(log, ["focus 3", "began", "blur 3", "ended"])
+    }
+
+    /// Closing a filled date, time, or datetime picker's compact popover sends `.editingDidEnd`
+    /// and blurs the field, without disturbing focus moved elsewhere before it closed.
+    func testClosingAFilledDateBlursTheField() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", Self.actions) }
+        for (kind, value) in [("date", "2026-11-12"), ("time", "14:30"), ("datetime-local", "2026-11-12T14:30")] {
+            let (p, window) = try emptyDates(scene, ["focus"], type: kind)
+            defer { (p.onFocus, p.onBlur) = (nil, nil); window.isHidden = true }
+            p.apply(wireBatch([
+                ["op": "props", "id": 2, "set": ["value": value]],
+                ["op": "props", "id": 3, "set": ["value": value]],
+            ]))
+            let picker = try XCTUnwrap(p.controls.controls[3] as? BoundDatePicker)
+            let owner = try XCTUnwrap(p.views[3]), other = try XCTUnwrap(p.views[2])
+            XCTAssertFalse(picker.empty)
+            var log: [String] = []
+            p.onFocus = { log.append("focus \($0)") }
+            p.onBlur = { log.append("blur \($0)") }
+            picker.sendActions(for: .editingDidBegin)
+            XCTAssertTrue(owner.isFirstResponder, "\(kind) takes focus when opened")
+            XCTAssertEqual(log, ["focus 3"], kind)
+            picker.sendActions(for: .editingDidEnd)
+            XCTAssertFalse(owner.isFirstResponder, "\(kind) resigns focus when closed")
+            XCTAssertEqual(log, ["focus 3", "blur 3"], kind)
+            // If focus moved to another control before `.editingDidEnd`, closing the old picker does not blur the new one.
+            log.removeAll()
+            picker.sendActions(for: .editingDidBegin)
+            other.becomeFirstResponder()
+            picker.sendActions(for: .editingDidEnd)
+            XCTAssertTrue(other.isFirstResponder, "\(kind) must not blur another focused control")
+            XCTAssertEqual(log, ["focus 3", "blur 3", "focus 2"], kind)
         }
     }
 
@@ -492,7 +537,7 @@ extension DatesIOSTests {
         XCTAssertEqual(rgb(picker.emptyCalendar?.tintColor, in: picker), tint, "and one taken away gives back the tint")
         picker.dismissEmptyPopover()
         waitForPopover(picker, open: false)
-        XCTAssertEqual(log, ["focus 3", "began", "3 \(today) act", "changed", "ended", "blur 3"])
+        XCTAssertEqual(log, ["focus 3", "began", "3 \(today) act", "changed", "blur 3", "ended"])
 
         log.removeAll()
         p.apply(wireBatch([["op": "props", "id": 3, "set": ["value": ""]]]))
@@ -501,12 +546,12 @@ extension DatesIOSTests {
         XCTAssertNil(picker.emptySelection?.selectedDate)
         picker.dismissEmptyPopover()
         waitForPopover(picker, open: false)
-        XCTAssertEqual(log, ["focus 3", "began", "ended", "blur 3"])
+        XCTAssertEqual(log, ["focus 3", "began", "blur 3", "ended"])
 
         // Disabled or hidden as it opens, the calendar closes once it has opened.
         // Hidden, the field gives up its focus at once (CssVisibility.swift).
         for (take, give, heard) in [
-            (["op": "props", "id": 3, "set": ["disabled": "true"]], ["op": "props", "id": 3, "clear": ["disabled"]], ["ended", "blur 3"]),
+            (["op": "props", "id": 3, "set": ["disabled": "true"]], ["op": "props", "id": 3, "clear": ["disabled"]], ["blur 3", "ended"]),
             (["op": "style", "id": 3, "style": ["visibility": "hidden"]], ["op": "style", "id": 3, "style": [:]], ["blur 3", "ended"]),
         ] as [([String: Any], [String: Any], [String])] {
             log.removeAll()
@@ -521,7 +566,7 @@ extension DatesIOSTests {
         p.onFocus = { _ in p.apply(wireBatch([["op": "props", "id": 3, "set": ["disabled": "true"]]])) }
         XCTAssertFalse(picker.openEmpty(), "a focus handler that disables the field keeps its calendar closed")
         XCTAssertNil(picker.emptyPopover)
-        XCTAssertEqual(log, ["began", "ended"])
+        XCTAssertEqual(log, ["began", "blur 3", "ended"])
     }
 
     /// The calendar shows what an inline `UIDatePicker` with the same
@@ -547,13 +592,26 @@ extension DatesIOSTests {
         func month(_ view: UICalendarView) -> [Int?] {
             [view.visibleDateComponents.era, view.visibleDateComponents.year, view.visibleDateComponents.month]
         }
-        // The device's locale, which Exact leaves on the picker, and four a device may have; where the locale names a
-        // calendar, the device's calendar is that one. A hatch's other calendar is not followed (QUEUE.md).
-        for identifier in [nil, "en_US", "th_TH@calendar=buddhist", "en_GB", "en_GB@calendar=gregorian"] {
+        // The device's locale, four locales a device may have, and hatch overrides of `calendar` and `timeZone`.
+        let configs: [(locale: String?, calendar: Calendar?, zone: TimeZone?)] = [
+            (nil, nil, DateValue.utc),
+            ("en_US", nil, DateValue.utc),
+            ("th_TH@calendar=buddhist", Locale(identifier: "th_TH@calendar=buddhist").calendar, DateValue.utc),
+            ("en_GB", nil, DateValue.utc),
+            ("en_GB@calendar=gregorian", Locale(identifier: "en_GB@calendar=gregorian").calendar, DateValue.utc),
+            ("en_US", Calendar(identifier: .japanese), DateValue.utc),
+            ("en_US", Calendar(identifier: .buddhist), DateValue.utc),
+            (nil, Calendar(identifier: .japanese), DateValue.utc),
+            ("en_US", nil, TimeZone(identifier: "America/Los_Angeles")),
+            ("en_US", nil, TimeZone(identifier: "Asia/Tokyo")),
+            ("en_US", nil, nil),
+        ]
+        for config in configs {
             for bounds in [[:], ["min": "2027-02-15", "max": "2027-03-10"], ["min": "2027-02-15"], ["max": "2025-06-30"]] {
-                let row = "\(identifier ?? "device") \(bounds)"
-                picker.locale = identifier.map { Locale(identifier: $0) }
-                picker.calendar = identifier.flatMap { $0.contains("@calendar=") ? Locale(identifier: $0).calendar : nil }
+                let row = "\(config.locale ?? "device") cal=\(String(describing: config.calendar?.identifier)) tz=\(config.zone?.identifier ?? "nil") \(bounds)"
+                picker.locale = config.locale.map { Locale(identifier: $0) }
+                picker.calendar = config.calendar
+                picker.timeZone = config.zone
                 p.apply(wireBatch([["op": "props", "id": 2, "set": bounds, "clear": ["min", "max"].filter { bounds[$0] == nil }]]))
                 for attempt in 1...2 {
                     let today = try wallToday()
@@ -573,6 +631,7 @@ extension DatesIOSTests {
                     XCTAssertEqual(ours.calendar.identifier, theirs.calendar.identifier, row)
                     XCTAssertEqual(ours.calendar.firstWeekday, theirs.calendar.firstWeekday, row)
                     XCTAssertEqual(ours.locale.identifier, theirs.locale.identifier, row)
+                    XCTAssertEqual(ours.timeZone, theirs.timeZone, row)
                     XCTAssertEqual(ours.availableDateRange, theirs.availableDateRange, row)
                     XCTAssertEqual(month(ours), month(theirs), row)
                     XCTAssertEqual(words(ours, in: ours).sorted(), words(theirs, in: theirs).sorted(), row)
@@ -580,6 +639,23 @@ extension DatesIOSTests {
                 }
             }
         }
+        picker.timeZone = DateValue.utc
+        picker.calendar = nil
+        picker.locale = Locale(identifier: "en_US")
+        // Hatch timeZone also governs day selection/display for values straddling UTC midnight.
+        let pacific = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
+        picker.timeZone = pacific
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["value": ""], "clear": ["min", "max"]]]))
+        XCTAssertTrue(picker.openEmpty())
+        waitForPopover(picker, open: true)
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["value": "2027-03-01"]]]))
+        // 2027-03-01T00:00:00Z is 2027-02-28 16:00 PST, so the Pacific calendar highlights Feb 28.
+        let selectedPacific = try XCTUnwrap(picker.emptySelection?.selectedDate)
+        XCTAssertEqual([selectedPacific.year, selectedPacific.month, selectedPacific.day], [2027, 2, 28])
+        picker.dismissEmptyPopover()
+        waitForPopover(picker, open: false)
+        picker.timeZone = DateValue.utc
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["value": ""]]]))
         // UIKit's own picker throws for a `max` before `min`, and for a `min` after `.distantFuture`, where its unbounded
         // range ends. Exact's calendar offers `min` alone for the first, and for the second the days to the web's last.
         for (bounds, last) in [(["min": "2027-03-10", "max": "2027-02-15"], "2027-03-10"), (["min": "5000-01-01"], "275760-09-13")] {
@@ -644,7 +720,7 @@ extension DatesIOSTests {
             XCTAssertEqual(rgb(picker.emptyPopover?.shown.view.tintColor, in: shown), [0, 128, 0, 255], "and so does its Done")
             picker.dismissEmptyPopover()
             waitForPopover(picker, open: false)
-            XCTAssertEqual(log, ["focus 3", "began", "ended", "blur 3"], "\(kind) closed untouched writes nothing")
+            XCTAssertEqual(log, ["focus 3", "began", "blur 3", "ended"], "\(kind) closed untouched writes nothing")
             XCTAssertTrue(picker.empty)
 
             log.removeAll()
@@ -652,7 +728,7 @@ extension DatesIOSTests {
             waitForPopover(picker, open: true)
             try done()
             waitForPopover(picker, open: false)
-            XCTAssertEqual(log, ["focus 3", "began", "3 \(value) act", "changed", "ended", "blur 3"], kind)
+            XCTAssertEqual(log, ["focus 3", "began", "3 \(value) act", "changed", "blur 3", "ended"], kind)
             XCTAssertFalse(picker.empty)
             XCTAssertFalse(picker.openEmpty(), "a filled \(kind) opens UIKit's picker")
             let hit = try XCTUnwrap(picker.hitTest(CGPoint(x: picker.bounds.midX, y: picker.bounds.midY), with: nil))
@@ -665,7 +741,7 @@ extension DatesIOSTests {
             try XCTUnwrap(picker.emptyPicker).setDate(try XCTUnwrap(DateValue.parse(kind, turned)), animated: false)
             try done()
             waitForPopover(picker, open: false)
-            XCTAssertEqual(log, ["focus 3", "began", "3 \(turned) act", "changed", "ended", "blur 3"], "\(kind): Done writes the time turned to")
+            XCTAssertEqual(log, ["focus 3", "began", "3 \(turned) act", "changed", "blur 3", "ended"], "\(kind): Done writes the time turned to")
 
             // With `max` before `min`, a time's range wraps at midnight, and a datetime has no value.
             log.removeAll()
@@ -685,13 +761,13 @@ extension DatesIOSTests {
                 XCTAssertTrue(try turn("23:30"))
                 try done()
                 waitForPopover(picker, open: false)
-                XCTAssertEqual(log, ["focus 3", "began", "3 23:30 act", "changed", "ended", "blur 3"], "Done writes a time after `min`")
+                XCTAssertEqual(log, ["focus 3", "began", "3 23:30 act", "changed", "blur 3", "ended"], "Done writes a time after `min`")
             } else {
                 XCTAssertFalse(item.isEnabled, "Done is off")
                 try done()
                 picker.dismissEmptyPopover()
                 waitForPopover(picker, open: false)
-                XCTAssertEqual(log, ["focus 3", "began", "ended", "blur 3"], "and a datetime takes no value")
+                XCTAssertEqual(log, ["focus 3", "began", "blur 3", "ended"], "and a datetime takes no value")
             }
         }
     }
@@ -906,6 +982,152 @@ extension DatesIOSTests {
             waitForPopover(shown, open: false)
             XCTAssertEqual(values, [value], "\(row): opened again, Done writes its bounds' time")
         }
+    }
+
+    /// What a hatch sets on a date picker (`minimumDate`, `maximumDate`, `isEnabled`) or another native
+    /// control (`isEnabled`) survives a batch that writes none of it, here an ancestor's accent.
+    /// The author's own `min`, `max` and `disabled` still replace it (LLP 1115: what the author writes wins).
+    func testAHatchsBoundsAndEnabledStateSurviveAnAncestorsAccentAndYieldToTheAuthor() throws {
+        let p = Presenter(), window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        defer { window.isHidden = true }
+        p.viewport.frame = window.bounds; window.addSubview(p.viewport); window.makeKeyAndVisible()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "control", "props": ["type": "date", "value": "2026-06-15"], "style": [:]],
+            ["op": "create", "id": 3, "kind": "control", "props": ["type": "checkbox", "accessibilityRole": "switch", "checked": "true"], "style": [:]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 400],
+            ["op": "frame", "id": 2, "x": 20, "y": 20, "w": 240, "h": 44],
+            ["op": "frame", "id": 3, "x": 20, "y": 80, "w": 60, "h": 44],
+        ]))
+        let picker = try XCTUnwrap(p.controls.controls[2] as? BoundDatePicker)
+        let toggle = try XCTUnwrap(p.controls.controls[3] as? UISwitch)
+        let day = { (text: String) in try XCTUnwrap(DateValue.parse("date", text)) }
+        picker.minimumDate = try day("2026-01-10")
+        picker.maximumDate = try day("2026-12-20")
+        picker.isEnabled = false
+        toggle.isEnabled = false
+        let orange: [String: Any] = ["accent_color": [255, 149, 0, 255]]
+        p.apply(wireBatch([
+            ["op": "style", "id": 1, "style": orange],
+            ["op": "style", "id": 2, "style": orange],
+            ["op": "style", "id": 3, "style": orange],
+        ]))
+        XCTAssertEqual(picker.minimumDate, try day("2026-01-10"))
+        XCTAssertEqual(picker.maximumDate, try day("2026-12-20"))
+        XCTAssertFalse(picker.isEnabled)
+        XCTAssertFalse(toggle.isEnabled)
+        p.apply(wireBatch([
+            ["op": "props", "id": 2, "set": ["min": "2026-03-01", "disabled": "true"]],
+            ["op": "props", "id": 3, "set": ["disabled": "false"]],
+        ]))
+        XCTAssertEqual(picker.minimumDate, try day("2026-03-01"), "an authored minimum replaces the hatch's")
+        XCTAssertEqual(picker.maximumDate, try day("2026-12-20"), "and leaves the maximum, which it did not write")
+        XCTAssertTrue(toggle.isEnabled, "an explicit `disabled=false` overrides the hatch's disabled state")
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["max": "2026-06-30"], "clear": ["min", "disabled"]]]))
+        XCTAssertNil(picker.minimumDate, "removing the authored minimum clears it")
+        XCTAssertEqual(picker.maximumDate, try day("2026-06-30"))
+        XCTAssertTrue(picker.isEnabled, "the author's change to `disabled` decides it again")
+    }
+
+    /// Changing a date, time, or datetime-local input's bound `value` from empty or
+    /// another value remeasures the picker to the same width as a fresh build of that value.
+    func testProgrammaticDateTimeAndDatetimeValueChangesRemeasureToFreshWidth() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        defer { window.isHidden = true }
+        window.makeKeyAndVisible()
+
+        func freshSize(kind: String, value: String) throws -> CGSize {
+            let p = Presenter()
+            p.viewport.frame = window.bounds
+            window.addSubview(p.viewport)
+            defer { p.viewport.removeFromSuperview() }
+            var reported: CGSize?
+            p.onIntrinsic = { sizes in
+                for (id, size) in sizes where id == 2 { reported = size }
+            }
+            p.apply(wireBatch([
+                ["op": "create", "id": 1, "kind": "view"],
+                ["op": "create", "id": 2, "kind": "control", "props": ["type": kind, "value": value], "style": [:]],
+                ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+                ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 400],
+                ["op": "frame", "id": 2, "x": 20, "y": 20, "w": 240, "h": 44],
+            ]))
+            window.layoutIfNeeded()
+            p.controls.reportMeasured()
+            return try XCTUnwrap(reported, "fresh \(kind) \(value) reports an intrinsic size")
+        }
+
+        let cases: [(String, String, String)] = [
+            ("date", "", "2026-12-06"),
+            ("date", "", "2026-09-28"),
+            ("date", "2026-12-10", "2026-12-06"),
+            ("date", "2026-05-01", "2026-09-28"),
+            ("time", "", "01:05"),
+            ("time", "12:55", "01:05"),
+            ("time", "01:05", "12:55"),
+            ("datetime-local", "", "2026-12-06T01:05"),
+            ("datetime-local", "2026-09-28T12:55", "2026-05-01T01:05"),
+        ]
+        XCTAssertNotEqual(
+            try freshSize(kind: "date", value: "2026-12-06").width,
+            try freshSize(kind: "date", value: "2026-09-28").width,
+            "narrow and wide dates must measure distinctly so empty->value exercises a width change on any calendar day"
+        )
+        for (kind, initial, next) in cases {
+            let expected = try freshSize(kind: kind, value: next)
+            let p = Presenter()
+            p.viewport.frame = window.bounds
+            window.addSubview(p.viewport)
+            defer { p.viewport.removeFromSuperview() }
+            var reported: CGSize?
+            p.onIntrinsic = { sizes in
+                for (id, size) in sizes where id == 2 { reported = size }
+            }
+            p.apply(wireBatch([
+                ["op": "create", "id": 1, "kind": "view"],
+                ["op": "create", "id": 2, "kind": "control", "props": ["type": kind, "value": initial], "style": [:]],
+                ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+                ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 400],
+                ["op": "frame", "id": 2, "x": 20, "y": 20, "w": 240, "h": 44],
+            ]))
+            window.layoutIfNeeded()
+            p.controls.reportMeasured()
+            let picker = try XCTUnwrap(p.controls.controls[2] as? BoundDatePicker)
+
+            p.apply(wireBatch([["op": "props", "id": 2, "set": ["value": next]]]))
+            window.layoutIfNeeded()
+            p.controls.reportMeasured()
+
+            XCTAssertEqual(reported, expected, "\(kind): \(initial) -> \(next) reported size must match fresh build")
+            XCTAssertEqual(picker.frame.size, expected, "\(kind): \(initial) -> \(next) picker frame must match fresh build")
+        }
+
+        // A user pick whose action leaves `value` unwritten also remeasures immediately.
+        let expectedPick = try freshSize(kind: "date", value: "2026-12-06")
+        let p = Presenter()
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        defer { p.viewport.removeFromSuperview() }
+        var reported: CGSize?
+        p.onIntrinsic = { sizes in
+            for (id, size) in sizes where id == 2 { reported = size }
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "control", "props": ["type": "date", "value": "2026-09-28"], "handlers": ["input", "change"], "style": [:]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 400],
+            ["op": "frame", "id": 2, "x": 20, "y": 20, "w": 240, "h": 44],
+        ]))
+        window.layoutIfNeeded()
+        p.controls.reportMeasured()
+        let picker = try XCTUnwrap(p.controls.controls[2] as? BoundDatePicker)
+        picker.setDate(try XCTUnwrap(DateValue.parse("date", "2026-12-06")), animated: false)
+        p.controls.dateChanged(picker)
+        p.controls.reportMeasured()
+        XCTAssertEqual(reported, expectedPick, "dateChanged without a bound rewrite must still remeasure")
+        XCTAssertEqual(picker.frame.size, expectedPick, "dateChanged without a bound rewrite must resize picker frame")
     }
 }
 #endif

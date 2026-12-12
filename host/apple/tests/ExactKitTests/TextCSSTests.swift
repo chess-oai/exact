@@ -434,6 +434,51 @@ final class TextCSSTests: XCTestCase {
         XCTAssertEqual(drawn(700), 600, "700 matches the 600 face, drawn at its declared weight")
     }
 
+    /// LLP 1019 D5: a declared WOFF2 face draws as the font it compresses,
+    /// and a WOFF2 file that does not decode (here a collection) leaves its
+    /// family absent.
+    func testADeclaredWOFF2FaceIsTheFontItCompresses() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../../")
+        let fixture = { (name: String) in try Data(contentsOf: root.appendingPathComponent("host/woff2/fixtures/\(name)").standardized) }
+        let ttf = try fixture("DejaVuSans-Hi.ttf"), woff2 = try fixture("DejaVuSans-Hi.woff2")
+        var collection = woff2
+        collection.replaceSubrange(4..<8, with: Data("ttcf".utf8))
+        let names = ["face.ttf", "face.woff2", "pair.woff2"]
+        let files = [names[0]: ttf, names[1]: woff2, names[2]: collection]
+        let engine = TextEngine(resolve: { _ in nil }, read: { files[$0] })
+        let text = Array(("Face" + names.joined()).utf8)
+        text.withUnsafeBufferPointer { bytes in
+            var at = 4
+            var faces = names.enumerated().map { i, name -> ExactFontFace in
+                var face = ExactFontFace()
+                face.family = bytes.baseAddress; face.family_len = 4
+                face.source = bytes.baseAddress! + at; face.source_len = name.utf8.count
+                at += name.utf8.count
+                face.stack = UInt16(8 + i); face.weight = 400; face.weight_max = 400
+                face.stretch_min = 1000; face.stretch_max = 1000; face.italic = 0
+                return face
+            }
+            faces.withUnsafeMutableBufferPointer { rows in
+                var catalog = ExactFontCatalog()
+                catalog.faces = UnsafePointer(rows.baseAddress); catalog.count = rows.count
+                engine.install(TextEngine.FontCatalog(catalog))
+            }
+        }
+        func font(_ stack: Int) -> CTFont { engine.font(size: 32, weight: 400, family: stack, italic: false) as CTFont }
+        func advances(_ stack: Int) -> [CGSize] {
+            let f = font(stack)
+            let characters = Array("Hi éÅ".utf16), count = characters.count
+            var glyphs = [CGGlyph](repeating: 0, count: count), sizes = [CGSize](repeating: .zero, count: count)
+            XCTAssertTrue(CTFontGetGlyphsForCharacters(f, characters, &glyphs, count))
+            _ = CTFontGetAdvancesForGlyphs(f, .horizontal, glyphs, &sizes, count)
+            return sizes
+        }
+        XCTAssertEqual(engine.catalog[9]?.count, 1, "the WOFF2 face registers")
+        XCTAssertEqual(CTFontCopyPostScriptName(font(9)) as String, CTFontCopyPostScriptName(font(8)) as String)
+        XCTAssertEqual(advances(9), advances(8))
+        XCTAssertNil(engine.catalog[10], "a WOFF2 collection leaves its family absent")
+    }
+
     func testInlineOpticalSizingSurvivesEitherKeyOrder() throws {
         let settings = #""font_variation_settings":[["opsz",20]]"#
         let axis = FontAxis(tag: 0x6f70737a, value: 20)

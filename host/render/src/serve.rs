@@ -13,7 +13,9 @@
 //! panics, is a 500 and the server keeps serving. Each render prints one
 //! line: location, status, time, answers, pending and bytes.
 //! Successful `cached` pages are also kept at the origin for their public
-//! lifetime, bounded to 64 locations and 32 MiB. Other routes render fresh.
+//! lifetime, bounded to 64 locations and 32 MiB, and for their
+//! `stale-while-revalidate` window after it: a page past its lifetime is
+//! sent at once while one render replaces it. Other routes render fresh.
 
 use crate::encode::{self, Accepts, Variants};
 use crate::files::{asset_shaped, percent_decode};
@@ -34,6 +36,9 @@ use std::time::{Duration, Instant};
 mod faults;
 #[path = "serve_files.rs"]
 mod files;
+#[path = "serve_kept.rs"]
+mod kept;
+use kept::{refresh, render_kept, stale, Render};
 
 #[path = "deferred.rs"]
 pub(crate) mod deferred;
@@ -122,6 +127,14 @@ struct Shared {
     /// What of the viewport the plan reads (LLP 1048.006).
     reads: crate::viewport::Reads,
     pages: Mutex<VecDeque<CachedPage>>,
+    /// The kept pages (target and class) a render is replacing in the
+    /// background: one at a time each, at most `renders` in all. A drain
+    /// waits for them.
+    refreshing: Mutex<std::collections::HashSet<(String, String)>>,
+    /// The server's drain flag ([`Stopper`]): no refresh starts once it is set.
+    stop: Arc<AtomicBool>,
+    /// The renders' shared HTTP cache, a background refresh's too.
+    http_cache: exact_executor::SharedHttpCache,
     checkpoints: Checkpoints,
     best: Arc<crate::best::Compressor>,
     variants: Variants,
@@ -264,10 +277,12 @@ impl Server {
             .map(|to| format!("/{to}"))
             .collect();
         let auth_callback = crate::files::auth_callback(&serve.dist);
+        let stop = Arc::new(AtomicBool::new(false));
         Ok(Server {
             listener,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: stop.clone(),
             shared: Shared {
+                stop,
                 serve,
                 plan: plan.into(),
                 delivery,
@@ -276,6 +291,8 @@ impl Server {
                 page_headers,
                 reads,
                 pages: Mutex::new(VecDeque::new()),
+                refreshing: Mutex::default(),
+                http_cache: exact_executor::SharedHttpCache::new(),
                 checkpoints: Checkpoints::default(),
                 best: Arc::default(),
                 variants,
@@ -312,13 +329,11 @@ impl Server {
         // Closing a connection waits on its peer: one thread does that for
         // every connection, and no worker or accept loop does (crate::linger).
         let closing = crate::linger::Linger::start()?;
-        let http_cache = exact_executor::SharedHttpCache::new();
         for _ in 0..shared.serve.renders.max(1) {
             let (shared, waiting, stop) = (shared.clone(), waiting.clone(), self.stop.clone());
             let closer = closing.closer();
-            let http_cache = http_cache.clone();
             std::thread::spawn(move || {
-                crate::executor::set_http_cache(http_cache);
+                crate::executor::set_http_cache(shared.http_cache.clone());
                 let (state, ready) = &*waiting;
                 let mut answered = None;
                 // Its first render's realm, before any request.
@@ -428,7 +443,10 @@ impl Server {
         let until = Instant::now() + shared.serve.deadline * 2 + Duration::from_secs(10);
         while Instant::now() < until {
             let state = waiting.0.lock().unwrap();
-            if state.0.is_empty() && state.1 == renders {
+            if state.0.is_empty()
+                && state.1 == renders
+                && shared.refreshing.lock().unwrap().is_empty()
+            {
                 break;
             }
             drop(state);
@@ -601,7 +619,7 @@ const HEAD: Duration = Duration::from_secs(5);
 /// open for the client's next request ([`idle`]); the worker closes it.
 fn handle<D: DataSource + 'static>(
     mut stream: TcpStream,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     data: fn() -> D,
 ) -> (TcpStream, bool) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -690,7 +708,7 @@ fn encoded(response: &mut Response, encoding: &'static str, body: Vec<u8>) {
 /// left out. A page at its deadline stays: it exists, and asks to be read
 /// again. Renders run `--renders` at a time.
 fn indexed<D: DataSource + 'static>(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     data: fn() -> D,
     locations: Vec<String>,
 ) -> Vec<String> {
@@ -849,7 +867,7 @@ fn read_request(stream: &mut TcpStream, within: Duration) -> Result<Request, ()>
 
 fn respond<D: DataSource + 'static>(
     request: &Request,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     data: fn() -> D,
     early: Option<&mut TcpStream>,
 ) -> Response {
@@ -939,10 +957,14 @@ fn respond<D: DataSource + 'static>(
         .as_deref()
         .filter(|_| !request.cdn && request.accepts.dcb());
     let class = shared.reads.class(&request.hints, shared.serve.viewport);
+    let lifetime = shared.serve.lifetime;
     let against;
     {
         let mut pages = shared.pages.lock().unwrap();
-        pages.retain(|page| page.created.elapsed() < shared.serve.lifetime);
+        // Kept for its lifetime and the `stale-while-revalidate` window its
+        // header gives after it, which is as long.
+        let now = Instant::now();
+        pages.retain(|page| now.duration_since(page.created) < lifetime.saturating_mul(2));
         let page = if request.revalidate {
             None
         } else {
@@ -952,12 +974,28 @@ fn respond<D: DataSource + 'static>(
         };
         let Some(page) = page else {
             drop(pages);
-            return render_kept(request, policy, notfound, wanted, shared, data, early);
+            return render_kept(
+                request,
+                policy,
+                notfound,
+                wanted,
+                shared,
+                data,
+                Render::Request(early),
+            );
         };
-        let response = page
-            .response
-            .clone()
-            .header("Age", page.created.elapsed().as_secs().to_string());
+        let age = now.duration_since(page.created);
+        let response = if age < lifetime {
+            page.response
+                .clone()
+                .header("Age", age.as_secs().to_string())
+        } else {
+            refresh(request, policy, notfound, page, shared, data);
+            stale(
+                page.response.clone(),
+                lifetime.saturating_mul(2).saturating_sub(age),
+            )
+        };
         let dictionary = wanted.and_then(|hash| match page.pairs.get(hash) {
             Some(made) => Some(Err(made.clone())),
             None => pages
@@ -973,91 +1011,6 @@ fn respond<D: DataSource + 'static>(
     }
     let (response, hash, dictionary) = against;
     pair(response, &hash, &dictionary, request, shared)
-}
-
-/// A miss on a kept route: render, keep the page, and send it as the other
-/// kept pages go.
-fn render_kept<D: DataSource + 'static>(
-    request: &Request,
-    policy: Option<RenderPolicy>,
-    notfound: bool,
-    wanted: Option<&str>,
-    shared: &Shared,
-    data: fn() -> D,
-    early: Option<&mut TcpStream>,
-) -> Response {
-    // Render without holding the cache lock. A concurrent miss may render too;
-    // it never delays an unrelated route or holds a module realm in the cache.
-    let unconditional = Request {
-        method: request.method.clone(),
-        target: request.target.clone(),
-        if_none_match: None,
-        revalidate: true,
-        no_store: false,
-        accepts: request.accepts,
-        cdn: request.cdn,
-        dictionary: None,
-        navigate: request.navigate && request.if_none_match.is_none(),
-        keep: request.keep,
-        hints: request.hints,
-        faults: request.faults.clone(),
-    };
-    let mut response = document(&unconditional, policy, notfound, shared, data, early);
-    // Keep no page sent `no-store`, such as one whose render drew randomness
-    let unkept = response
-        .headers
-        .iter()
-        .any(|(name, value)| *name == "Cache-Control" && value == "no-store");
-    if response.status != 200 || response.body.len() > MAX_CACHE_BYTES || unkept {
-        if response.status == 200 && identity(&response, request) {
-            response.status = 304;
-        }
-        return response;
-    }
-    let hash = {
-        use sha2::{Digest, Sha256};
-        exact_data::envelope::base64(&Sha256::digest(&response.body))
-    };
-    let dictionary = {
-        let mut pages = shared.pages.lock().unwrap();
-        let class = shared.reads.class(&request.hints, shared.serve.viewport);
-        pages.retain(|page| page.target != request.target || page.class != class);
-        while pages.len() >= MAX_CACHED_PAGES || over(&pages, response.body.len()) {
-            pages.pop_front();
-        }
-        // This response goes out compressed as it is sent; later hits get the
-        // best, made here once, off every request's path.
-        let best = Arc::new(OnceLock::new());
-        shared.best.make(&best, response.body.clone());
-        let dictionary = wanted.and_then(|wanted| {
-            (wanted == hash).then(|| response.body.clone()).or_else(|| {
-                pages
-                    .iter()
-                    .find(|kept| kept.hash == wanted)
-                    .map(|kept| kept.response.body.clone())
-            })
-        });
-        pages.push_back(CachedPage {
-            target: request.target.clone(),
-            class,
-            created: Instant::now(),
-            response: Response {
-                streamed: false,
-                ..response.clone()
-            },
-            best,
-            hash: hash.clone(),
-            pairs: HashMap::new(),
-        });
-        dictionary
-    };
-    if response.streamed {
-        return response;
-    }
-    match dictionary {
-        Some(dictionary) => pair(response, &hash, &dictionary, request, shared),
-        None => plain(response, None, request),
-    }
 }
 
 /// Say that a kept page may be a dictionary for the site's next documents
@@ -1322,6 +1275,7 @@ fn document<D: DataSource + 'static>(
             &shared.delivery,
             faults.as_ref(),
             shared.js.then_some(&shared.tables),
+            Some(&shared.shell),
         )
         .and_then(|rendered| {
             let html = match &flush {

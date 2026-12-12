@@ -28,9 +28,9 @@ package struct Invocation {
         self.target === target && action == (modally && target.props["semanticTag"] == "dialog" ? .close : .hide)
     }
 
-    /// What an `id` names in the session: a view, or an element that has
-    /// none (a run of a paragraph), which no command acts on.
-    enum Named { case view(NodeView), element }
+    /// What an `id` names in the session: a view, or an inline run of a
+    /// paragraph (accepted as a popover `source`, refused as a command target).
+    enum Named { case view(NodeView), run(UInt32) }
 
     /// `nil` when `source` is not a button or invokes nothing. `element`
     /// finds what an `id` names, `nil` when nothing does.
@@ -67,10 +67,78 @@ package struct Invocation {
 
 extension Presenter {
     /// What `source` invokes now, resolving names among this session's views
-    /// (the lowest id among several with one `id`, as `aria-*` references do)
-    /// and then its paragraphs' named runs.
+    /// and its paragraphs' named runs (`named`).
     package func invocation(of source: NodeView) -> Invocation? {
-        Invocation(of: source, element: invocationElement)
+        Invocation(of: source, element: named)
+    }
+
+    /// What an `id` names, as `document.getElementById` finds it (the
+    /// kernel's `invocation::element`): of the views and paragraph runs that
+    /// carry it, the first in tree order (`carriers(_:all:)`). An image in a
+    /// paragraph's text (LLP 1011.002) is a view and a run both: one element,
+    /// a view. Carriers under no root, as a leaving view is, come after the
+    /// rest, the lowest id first. An `option` and a native button's face are
+    /// drawn by their control and reach this host as neither (`option_part`
+    /// in host/apple/src), so the `id` one carries is not seen: only a shared
+    /// `id` can tell (LLP 1021 §4).
+    func named(_ name: String) -> Invocation.Named? {
+        let viewIDs = chrome.named[name] ?? [], runIDs = chrome.inlineNamed[name] ?? []
+        let view = { (id: UInt32) in self.views[id].map(Invocation.Named.view) }
+        if runIDs.isSubset(of: viewIDs), viewIDs.count < 2 { return viewIDs.first.flatMap(view) }
+        if viewIDs.isEmpty, runIDs.count == 1, let only = runIDs.first { return .run(only) }
+        guard let first = carriers(name, all: false).first ?? viewIDs.union(runIDs).min() else { return nil }
+        return viewIDs.contains(first) ? view(first) : .run(first)
+    }
+
+    /// The views and paragraph runs under a root that carry `name` as their
+    /// `id`, in tree order (`ChromeIndex.walk`): a paragraph's runs in their
+    /// order, which places its images among its text. Only the first unless `all`.
+    private func carriers(_ name: String, all: Bool) -> [UInt32] {
+        let carriers = chrome.carriers(name), owners = Set(carriers.compactMap { inlineOwners[$0]?.owner })
+        var found: [UInt32] = [], seen = Set<UInt32>()
+        chrome.walk { id in
+            if carriers.contains(id), seen.insert(id).inserted { found.append(id) }
+            if owners.contains(id) {
+                for run in views[id]?.inlineText ?? [] where carriers.contains(run.id) && seen.insert(run.id).inserted { found.append(run.id) }
+            }
+            return !all && !found.isEmpty
+        }
+        return found
+    }
+
+    /// The view an `id` names (`named`); nil when it names a run, or nothing.
+    package func element(named name: String) -> NodeView? {
+        guard case .view(let view)? = named(name) else { return nil }
+        return view
+    }
+
+    /// The popover source an `id` names (`exact_kernel::invocation::source`):
+    /// a view, or an inline run together with its paragraph host.
+    package func popoverSource(named name: String) -> (view: NodeView, run: UInt32?)? {
+        switch named(name) {
+        case .view(let view): return (view, nil)
+        case .run(let id):
+            guard let host = textHost(id) else { return nil }
+            return (host, id)
+        case nil: return nil
+        }
+    }
+
+    /// The journal's line when an action's `command` names `name` and more
+    /// than one element under a root carries that `id`
+    /// (`invocation::duplicate_note`).
+    func duplicateNote(_ command: String, _ name: String) -> String? {
+        guard chrome.carriers(name).count > 1 else { return nil }
+        let count = carriers(name, all: true).count
+        return count > 1 ? "\(command) \"\(name)\": \(count) elements have that id; it names the first in tree order" : nil
+    }
+
+    /// Says in the journal which of a command's `id`s, its target's and its
+    /// `source`'s, more than one element carries (`duplicateNote`).
+    func noteSharedIDs(_ command: String, _ args: [Any]) {
+        for (index, label) in [command, "\(command) source"].enumerated() where index < args.count {
+            if let name = args[index] as? String, let note = duplicateNote(label, name) { session?.log(note) }
+        }
     }
 
     #if !os(macOS)
@@ -82,22 +150,14 @@ extension Presenter {
         }
         guard source.isButton else { return false }
         if let name = source.props["commandfor"], !name.isEmpty {
-            if invocationElement(name) != nil { return false }
+            if named(name) != nil { return false }
             if ["show-popover", "toggle-popover"].contains(source.props["command"].map(Invocation.asciiLowercased) ?? "") { return true }
         }
-        guard let name = source.props["popovertarget"], !name.isEmpty, invocationElement(name) == nil else { return false }
+        guard let name = source.props["popovertarget"], !name.isEmpty, named(name) == nil else { return false }
         return source.props["popovertargetaction"].map(Invocation.asciiLowercased) != "hide"
     }
     #endif
 
-    private func invocationElement(_ name: String) -> Invocation.Named? {
-        if let view = chrome.named[name]?.min().flatMap({ views[$0] }) { return .view(view) }
-        let run = inlineOwners.values.contains { location in
-            guard let runs = views[location.owner]?.inlineText, runs.indices.contains(location.index) else { return false }
-            return runs[location.index].props["id"] == name
-        }
-        return run ? .element : nil
-    }
 }
 
 
@@ -129,16 +189,27 @@ extension Presenter {
         return nil
     }
 
-    func dispatchPressHandler(_ id: UInt32, from original: NodeView?) {
+    func dispatchPressHandler(_ id: UInt32, from original: NodeView?, at point: CGPoint? = nil, bubbled: Bool = false) {
         if let original, original.isButton, !original.handlers.contains("press") {
-            if let listener = buttonPressListener(above: original) { onPress?(listener.id) }
+            let check = point ?? (bubbled ? nil : buttonAncestorCentre(of: original))
+            if let listener = buttonPressListener(above: original, at: check, pointer: point != nil) { onPress?(listener.id) }
         } else { onPress?(id) }
+    }
+
+    private func buttonAncestorCentre(of source: NodeView) -> CGPoint? {
+        #if os(macOS)
+        return nil
+        #else
+        guard source.isNativeButton, source.window != nil, !source.bounds.isEmpty, !source.isHiddenOrHiddenAncestor,
+              segments.control(of: source.id) == nil else { return nil }
+        return source.drawnPoint(CGPoint(x: source.bounds.midX, y: source.bounds.midY))
+        #endif
     }
 
     /// A button's click reaches a handler above it even when the button owns
     /// its invocation, through a `portal` mover's declaration (LLP 1013.002
     /// D1). Invocation ownership stays with the originating button.
-    func buttonPressListener(above source: NodeView, at point: CGPoint? = nil) -> NodeView? {
+    func buttonPressListener(above source: NodeView, at point: CGPoint? = nil, pointer: Bool = false) -> NodeView? {
         var child: KeyPlatformView = source, crossed = false, declared = false
         func parent(of view: KeyPlatformView) -> KeyPlatformView? {
             if let parent = declaredParent(of: view) { declared = true; return parent }
@@ -155,7 +226,14 @@ extension Presenter {
             // Past a declaration, inertness is the shown tree's, which the hit read (LLP 1013.002 D1).
             guard !node.disabled, declared || !node.authoredInert else { return nil }
             if node.handlers.contains("press") {
-                if let point, !crossed, !node.bounds.contains(node.local(point)) { return nil }
+                if let point, !crossed {
+                    #if os(macOS)
+                    let inside = pointer ? node.pressInside(point) : node.bounds.contains(node.local(point))
+                    #else
+                    let inside = pointer ? node.pressInside(at: point) : node.bounds.contains(node.local(point))
+                    #endif
+                    if !inside { return nil }
+                }
                 return node
             }
         }
@@ -165,40 +243,38 @@ extension Presenter {
 
 extension ExactSession {
     func wireFieldAndKeyEvents() {
-        presenter.fieldSelections.onChange = { [unowned self] id, value, selection in admit(id) {
-            withRevealSource(.textInput) {
-                let batch = runtime.fieldEvent(id, 52, selection.payload(value), now: now())
+        presenter.fieldSelections.onChange = { [unowned self] id, value, selection in
+            let batch = runtime.fieldEvent(id, 52, selection.payload(value), now: now())
+            #if os(macOS)
+            if presenter.views[id]?.fieldComposing != true {
+                applyAppKitEvent(batch)
+                return
+            }
+            #endif
+            apply(batch)
+        }
+        presenter.onInput = { [unowned self] id, value in resumeAct(presenter.fieldSelections.takeEditAct(id)) {
+            if let edit = presenter.fieldSelections.input(id), let selection = presenter.fieldSelections.reported(id, value) {
                 #if os(macOS)
-                if presenter.views[id]?.fieldComposing != true {
-                    applyAppKitEvent(batch)
-                    return
-                }
+                let unlessEmpty = clock == nil && !ExactEnv.agentFreezes
+                    && !edit.isComposing && presenter.views[id]?.fieldComposing == false
+                #else
+                let unlessEmpty = false
                 #endif
-                apply(batch)
-            }
+                applyInput(runtime.fieldEvent(id, 54, edit.payload(value, selection), now: now()), unlessEmpty: unlessEmpty)
+            } else { applyInput(runtime.input(id, value, selection: presenter.fieldSelections.reported(id, value), now: now())) }
         } }
-        presenter.onInput = { [unowned self] id, value in admit(id) { resumeAct(presenter.fieldSelections.takeEditAct(id)) {
-            withRevealSource(.textInput) {
-                if let edit = presenter.fieldSelections.input(id), let selection = presenter.fieldSelections.reported(id, value) {
-                    #if os(macOS)
-                    let unlessEmpty = clock == nil && !ExactEnv.agentFreezes && stage == nil
-                        && !edit.isComposing && presenter.views[id]?.fieldComposing == false
-                    #else
-                    let unlessEmpty = false
-                    #endif
-                    applyInput(runtime.fieldEvent(id, 54, edit.payload(value, selection), now: now()), unlessEmpty: unlessEmpty)
-                } else { applyInput(runtime.input(id, value, selection: presenter.fieldSelections.reported(id, value), now: now())) }
-            }
-        } } }
         presenter.fieldSelections.onBeforeInput = { [unowned self] id, value, selection, edit in
-            withRevealSource(.textInput) {
-                applyInput(runtime.fieldEvent(id, 53, edit.payload(value, selection), now: now()), at: id, unlessEmpty: true)
-            }
+            applyInput(runtime.fieldEvent(id, 53, edit.payload(value, selection), now: now()), at: id, unlessEmpty: true)
+        }
+        presenter.fieldSelections.onCompositionStart = { [unowned self] id, value in
+            applyInput(runtime.fieldEvent(id, 74, value, now: now()), at: id)
+        }
+        presenter.fieldSelections.onCompositionEnd = { [unowned self] id, value in
+            applyInput(runtime.fieldEvent(id, 75, value, now: now()), at: id)
         }
         presenter.onKey = { [unowned self] id, press in
-            withRevealSource(.key) {
-                applyInput(runtime.key(id, press.payload, up: press.up, capture: press.capture, now: now()), at: id, unlessEmpty: !press.up)
-            }
+            applyInput(runtime.key(id, press.payload, up: press.up, capture: press.capture, now: now()), at: id, unlessEmpty: !press.up)
         }
     }
 
@@ -211,10 +287,9 @@ extension ExactSession {
     /// before it (a published reply or tick) and a timer due after it carry
     /// none: their glass is drawn at once. So do events the app's own script
     /// can cause as well as a person: focus, a selection, a scroll, a
-    /// dialog's close and a popover's `toggle`. Beside a staged batch the
-    /// input on `id` is admitted as `admit` says (LLP 1072 T13).
-    /// A text event can skip presentation when AppKit already reflects the edit
-    /// and the app produced no view changes or commands.
+    /// dialog's close and a popover's `toggle`.
+    /// A native edit or wheel event can skip presentation if the app leaves
+    /// the view and its schedule unchanged.
     // Input without a touch hit test still installs ownership before its runner call.
     package func applyInput(_ input: @autoclosure () -> Batch, at id: UInt32? = nil, unlessEmpty: Bool = false) {
         applyInput(at: id, unlessEmpty: unlessEmpty) { input() }
@@ -232,7 +307,6 @@ extension ExactSession {
             return applied
         }
         #endif
-        guard admits(id) else { refuseAct(); return nil }
         showBudgetWarning(nil)
         #if os(iOS)
         presenter.navigation.finishBootOwner()
@@ -254,13 +328,13 @@ extension ExactSession {
     /// beside it, from work due before it or from its own action, leaves it taken, as a DOM `drop` whose listener
     /// throws is followed by no `dragleave`.
     func deliverDrop(_ id: UInt32, _ line: String) -> Bool {
-        guard let batch = withRevealSource(.drop, { applyInput(at: id) { runtime.clipboard(id, 38, line, now: now()) } }) else { return false }
+        guard let batch = applyInput(at: id, { runtime.clipboard(id, 38, line, now: now()) }) else { return false }
         return !batch.refused && !batch.busy && !batch.held
     }
 
     /// The row of a split's list the press being sent is, which its batch carries (`Batch.splitPress`,
     /// SplitMac.swift); iOS's split leaves its selection to UIKit.
-    var pressSplitRow: (row: UInt32, list: UInt32)? {
+    var pressSplitRow: (row: UInt32, list: UInt32, item: SplitItem?)? {
         #if os(macOS)
         presenter.pressSplitRow
         #else

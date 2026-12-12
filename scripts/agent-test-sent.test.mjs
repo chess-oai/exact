@@ -3,11 +3,14 @@
 // `fail source` retries, `prefer platform`, and `reload`.
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { driveStore } from './agent-launch.mjs';
+import { resolveApp } from './app.mjs';
 import { runTests, sentExpectation } from './agent-test.mjs';
 import { engineTests } from './coverage.mjs';
+mkdirSync(join(import.meta.dir, '../target'), { recursive: true });
 
 const engineTest = await engineTests(['chromium']);
 
@@ -38,6 +41,46 @@ test('sentExpectation handles times, paths, unsent sources, and scalar-vs-list h
 
   const missingField = sentExpectation(state, { source: 'save', path: '1.nope', comparison: 'equal', value: 1 });
   expect(missingField?.message).toContain('has no field "nope"');
+});
+
+test('sentExpectation masks revealed password values and requests reveal only when masked (LLP 1156.001 D6)', () => {
+  const masked = {
+    slots: { pw: '•••', ok: 'plain' },
+    derives: {},
+    resources: {},
+    sent: { login: { times: 1, last: ['•••', { token: '•••' }] } },
+  };
+  const revealed = {
+    slots: { pw: 'hunter2', ok: 'plain' },
+    derives: {},
+    resources: {},
+    sent: { login: { times: 1, last: ['hunter2', { token: 'hunter2' }] } },
+  };
+
+  expect(sentExpectation(masked, { source: 'login', path: '0', comparison: 'equal', value: 'hunter2' })).toEqual({ needsReveal: true });
+  expect(sentExpectation(masked, { source: 'login', path: '1.token', comparison: 'equal', value: 'other' })).toEqual({ needsReveal: true });
+  expect(sentExpectation(masked, { source: 'login', path: '0', comparison: 'equal', state: 'pw' })).toEqual({ needsReveal: true });
+  expect(sentExpectation(masked, { source: 'login', times: true, comparison: 'equal', value: 1 })).toBeUndefined();
+
+  expect(sentExpectation(revealed, { source: 'login', path: '0', comparison: 'equal', value: 'hunter2' }, { revealed: true })).toBeUndefined();
+  expect(sentExpectation(revealed, { source: 'login', path: '0', comparison: 'equal', state: 'pw' }, { revealed: true })).toBeUndefined();
+
+  for (const [step, expectedMsg] of [
+    [{ source: 'login', path: '0', comparison: 'equal', value: 'wrong' }, 'sent login.0 is a string, expected "wrong"'],
+    [{ source: 'login', path: '1.token', comparison: 'equal', value: 'wrong' }, 'sent login.1.token is a string, expected "wrong"'],
+    [{ source: 'login', path: '0', comparison: 'equal', state: 'ok' }, 'sent login.0 is a string, expected == state ok (a string)'],
+    [{ source: 'login', comparison: 'equal', value: ['wrong'] }, 'sent login is a list of 2, expected ["wrong"]'],
+    [{ source: 'login', path: '0.nested', comparison: 'equal', value: 1 }, 'sent login.0 has no field "nested" (it is a string)'],
+    [{ source: 'login', path: '0', comparison: 'equal', state: 'pw.nested' }, 'pw has no field "nested" (it is a string)'],
+  ]) {
+    const res = sentExpectation(revealed, step, { revealed: true });
+    expect(res?.message).toBe(expectedMsg);
+    expect(res?.message).not.toContain('hunter2');
+  }
+
+  // An unrevealed masked state still fails directly when unmasking cannot change the answer (e.g. empty string),
+  // without leaking plaintext.
+  expect(sentExpectation(masked, { source: 'login', path: '0', comparison: 'equal', value: '' })?.message).toBe('sent login.0 is "•••", expected ""');
 });
 
 engineTest.chromium('expect sent works end-to-end on web-js with fail source retries, records, prefer platform, and reload', async () => {
@@ -123,6 +166,10 @@ test "macos filename differs under prefer platform"
     const result = await runTests({ host: 'web', file, app: dir });
     expect(result.passed, result.results.flatMap(r => r.failures).join('\n')).toBe(2);
     expect(result.failed).toBe(0);
+    // Web test runs remove each throwaway store's `<base>-locks/<store>` directory with its profile.
+    const locks = `${driveStore(resolveApp(dir), 'test').base}-locks`;
+    const leftover = existsSync(locks) ? readdirSync(locks).filter(n => n.startsWith(`test.r${process.pid}-`)) : [];
+    expect(leftover).toEqual([]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

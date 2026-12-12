@@ -182,6 +182,15 @@ impl Executor {
     pub fn begin_pump(&self) {
         self.core.begin_pump();
     }
+    /// Acknowledge a coalesced wake for one pump turn without per-drain wakes.
+    pub fn begin_pump_batch(&self) {
+        self.core.begin_pump_batch();
+    }
+    /// End a pump turn started by [`Self::begin_pump_batch`], waking once if
+    /// ready completions still remain.
+    pub fn end_pump_batch(&self) {
+        self.core.end_pump_batch();
+    }
     /// Take the next ready outcome; remaining outcomes schedule another wake.
     pub fn drain(&self) -> Vec<(u64, Outcome, Option<CompletionTiming>)> {
         self.core.drain()
@@ -252,6 +261,12 @@ pub trait Io {
     fn again(&self, request: &RequestOut) -> Result<(), String>;
     /// [`Executor::begin_pump`].
     fn begin_pump(&self);
+    /// [`Executor::begin_pump_batch`].
+    fn begin_pump_batch(&self) {
+        self.begin_pump();
+    }
+    /// [`Executor::end_pump_batch`].
+    fn end_pump_batch(&self) {}
     /// [`Executor::drain`].
     fn drain(&self) -> Vec<(u64, Outcome, Option<CompletionTiming>)>;
     /// [`Executor::notify`].
@@ -306,6 +321,12 @@ impl Io for Executor {
     }
     fn begin_pump(&self) {
         Executor::begin_pump(self)
+    }
+    fn begin_pump_batch(&self) {
+        Executor::begin_pump_batch(self)
+    }
+    fn end_pump_batch(&self) {
+        Executor::end_pump_batch(self)
     }
     fn drain(&self) -> Vec<(u64, Outcome, Option<CompletionTiming>)> {
         Executor::drain(self)

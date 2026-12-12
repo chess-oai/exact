@@ -12,6 +12,7 @@ mod fmt;
 mod import;
 mod import_kinds;
 mod import_pen;
+mod import_shadcn;
 mod limits;
 mod limits_counts;
 mod limits_sweep;

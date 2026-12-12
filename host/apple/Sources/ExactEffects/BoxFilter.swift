@@ -73,6 +73,9 @@ final class BoxFilter: BoxFilterEffect {
     /// The box casts its filter as a layer shadow: nothing to draw.
     var casts: Bool { caster != nil }
     var snapshots: Bool { opacity == nil && !casts }
+    private static let allCorners: CACornerMask = [
+        .layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner, .layerMinXMaxYCorner,
+    ]
     private static let queue = DispatchQueue(label: "exact.box-filter", qos: .userInteractive)
 
     init() {
@@ -162,6 +165,7 @@ final class BoxFilter: BoxFilterEffect {
             // as CSS clips a filter's result.
             if picture.mask != nil { picture.mask = nil }
             if box.mask !== clip { box.mask = clip }
+            if caster !== box { uncast() }
             (dark ? shadow.dark : shadow.light).cast(on: box)
             caster = box
             return
@@ -185,9 +189,14 @@ final class BoxFilter: BoxFilterEffect {
         // Out to whole device pixels: over a fraction of one the box is drawn
         // resampled and shifted by it, and a moving blur's region changes
         // every frame, so its picture would wobble (LLP 1003.002 D8).
-        let (left, top) = (floor((b.minX + CGFloat(program[0])) * scale), floor((b.minY + CGFloat(program[1])) * scale))
-        let right = ceil((b.maxX + CGFloat(program[0]) + CGFloat(program[2])) * scale)
-        let bottom = ceil((b.maxY + CGFloat(program[1]) + CGFloat(program[3])) * scale)
+        // Include an unclipped outer `ShadowCaster` so filters with zero
+        // outset (such as `grayscale()` or `opacity()`) capture outer shadows too.
+        var sourceBox = b
+        let outerShadow = !box.masksToBounds ? box.sublayers?.first(where: { $0 is ShadowCaster }) as? ShadowCaster : nil
+        if let outerShadow { sourceBox = sourceBox.union(outerShadow.frame) }
+        let (left, top) = (floor((sourceBox.minX + CGFloat(program[0])) * scale), floor((sourceBox.minY + CGFloat(program[1])) * scale))
+        let right = ceil((sourceBox.maxX + CGFloat(program[0]) + CGFloat(program[2])) * scale)
+        let bottom = ceil((sourceBox.maxY + CGFloat(program[1]) + CGFloat(program[3])) * scale)
         let region = CGRect(x: left / scale, y: top / scale, width: (right - left) / scale, height: (bottom - top) / scale)
         let extent = FilterExtent.extent(region, k: scale, seen: nil, limit: FilterExtent.budget / 24)
         // The tree reads as drawn, over the same region: the drawing stands.
@@ -218,11 +227,29 @@ final class BoxFilter: BoxFilterEffect {
         ctx.translateBy(x: -rect.minX, y: -rect.minY)
         // The box as it shows unfiltered: without the mask that hides it
         // (or its clip, which the picture takes), at its own opacity (the
-        // picture's).
-        let (mask, opacity) = (box.mask, box.opacity)
+        // picture's). `CALayer.render(in:)` rounds every corner of a layer's
+        // `cornerRadius` and ignores `maskedCorners`, so where the picture
+        // carries the outline mask, clear a partial radius for the draw.
+        box.displayIfNeeded()
+        let (mask, opacity, cornerRadius) = (box.mask, box.opacity, box.cornerRadius)
+        let clearPartialRadius = clip != nil && box.masksToBounds && cornerRadius > 0 && box.maskedCorners != Self.allCorners
+        var clearedSublayers: [(CALayer, CGFloat)] = []
+        if clearPartialRadius {
+            box.cornerRadius = 0
+            for sub in box.sublayers ?? [] where sub.delegate == nil && sub.cornerRadius > 0
+                && sub.maskedCorners == box.maskedCorners && sub.bounds == box.bounds {
+                clearedSublayers.append((sub, sub.cornerRadius))
+                sub.cornerRadius = 0
+            }
+        }
         box.mask = nil
         box.opacity = 1
+        outerShadow?.drawShadows(in: ctx, scale: CGFloat(w) / rect.width)
         box.render(in: ctx)
+        if clearPartialRadius {
+            box.cornerRadius = cornerRadius
+            for (sub, radius) in clearedSublayers { sub.cornerRadius = radius }
+        }
         box.mask = mask
         box.opacity = opacity
         guard let source = ctx.makeImage() else { clear(); return }

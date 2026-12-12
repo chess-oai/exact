@@ -103,7 +103,7 @@ fn two_prepared_sessions_keep_live_hosts_when_one_valid_viewport_layout_fails() 
     for bridge in [&mut a, &mut b] {
         assert_running(bridge);
         bridge.input_write(&good);
-        let n = bridge.prepare_plan(good.len(), NoData, Hooks::none(), 390.0, 844.0);
+        let n = bridge.prepare_plan(good.len(), NoData, Hooks::none(), 500.0, 844.0);
         assert_batch(bridge, n, "\"error\":null");
     }
     for bridge in [&mut a, &mut b] {

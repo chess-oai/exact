@@ -46,6 +46,41 @@ impl Glides {
     pub(super) fn target(&self, id: ViewId) -> Option<(f32, f32)> {
         self.running.get(&id).map(|g| g.to)
     }
+    /// Which axes the running glide on `id` is animating.
+    pub(super) fn moving_axes(&self, id: ViewId) -> (bool, bool) {
+        self.running
+            .get(&id)
+            .map_or((false, false), |g| (g.from.0 != g.to.0, g.from.1 != g.to.1))
+    }
+    /// Shift an axis the running glide on `id` is not animating so an
+    /// orthogonal wheel scroll keeps the glide landing cleanly.
+    pub(super) fn shift_idle_axis(
+        &mut self,
+        id: ViewId,
+        moved_x: bool,
+        moved_y: bool,
+        to: (f32, f32),
+    ) -> bool {
+        let Some(g) = self.running.get_mut(&id) else {
+            return false;
+        };
+        let glides_x = g.from.0 != g.to.0;
+        let glides_y = g.from.1 != g.to.1;
+        if (moved_x && glides_x) || (moved_y && glides_y) {
+            return false;
+        }
+        if moved_x {
+            g.from.0 = to.0;
+            g.to.0 = to.0;
+            g.last.0 = to.0;
+        }
+        if moved_y {
+            g.from.1 = to.1;
+            g.to.1 = to.1;
+            g.last.1 = to.1;
+        }
+        true
+    }
     /// `id` glides from `from` to `to`, starting at `now`, replacing (and
     /// so retargeting from where it is) a glide it had.
     pub(super) fn begin(

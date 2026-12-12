@@ -1,11 +1,14 @@
 // Canvas child placement and CSS composition (LLP 1014 D5, LLP 1133.039 D8).
 // A surface's fade of a placed child rides a custom property no author writes,
 // and one rule multiplies it into the child's picture without taking over the
-// author's `opacity`, `mask` or animations. The rule outranks the shell's
-// (`all: unset` / `all: revert`) and yields to the author's (`#exact-root#exact-root`
-// or inline), so an author's own `filter` wins: the web's known difference.
+// author's `opacity`, `mask` or animations. Placed children also receive
+// `position: relative` through a matching rule so `z-index` applies to
+// ordinary in-flow children without overriding an authored `position` class.
+// Both rules outrank the shell's (`all: unset` / `all: revert`) and yield to
+// the author's (`#exact-root#exact-root` or inline), so an author's own
+// `filter` or `position` wins: the web's known difference.
 export const PLACEMENT_OPACITY = "--exact-placement-opacity";
-export const placementStyle = `#exact-root#exact-root :where([style*="${PLACEMENT_OPACITY}"]){filter:opacity(var(${PLACEMENT_OPACITY}))}`;
+export const placementStyle = `#exact-root#exact-root :where([style*="${PLACEMENT_OPACITY}"]){filter:opacity(var(${PLACEMENT_OPACITY}))}#exact-root#exact-root :where([data-gpu-placed]){position:relative}`;
 
 // A homography maps child-local points to canvas points. CSS adds the child's
 // kernel offset after its transform, so subtract that offset in homogeneous space.
@@ -22,6 +25,7 @@ function placementOpacity(el, factor) {
 export function restoreChild(row) {
   if (!row.original) return;
   placementOpacity(row.el, 1);
+  row.el.removeAttribute?.("data-gpu-placed");
   Object.assign(row.el.style, row.original.style);
   row.el.inert = row.original.inert;
   delete row.el.exactPlaced;
@@ -79,9 +83,8 @@ export function placeChildren(entry, module) {
     if (outcome === 0) { restoreChild(row); continue; }
     if (!row.original) {
       row.original = {
-        style: Object.fromEntries(["transform", "transformOrigin", "zIndex", "visibility", "position"].map(k => [k, el.style[k]])),
+        style: Object.fromEntries(["transform", "transformOrigin", "zIndex", "visibility"].map(k => [k, el.style[k]])),
         inert: el.inert,
-        staticPosition: getComputedStyle(el).position === "static",
       };
       el.exactPlaced = true;
     }
@@ -90,11 +93,11 @@ export function placeChildren(entry, module) {
     // Read only for a child the surface places and shows; a module without the export fades nothing.
     const opacity = outcome === 2 ? 1 : module.gpu_placement_opacity?.(entry.id, i);
     placementOpacity(el, Number.isFinite(opacity) ? Math.max(0, Math.min(1, opacity)) : 1);
-    if (outcome === 2) continue;
+    if (outcome === 2) { el.removeAttribute?.("data-gpu-placed"); continue; }
     const [x, y] = row.frame;
     el.style.transformOrigin = "0 0";
-    // Relative positioning makes z-index apply to ordinary block children too.
-    if (row.original.staticPosition) el.style.position = "relative";
+    // Relative positioning via `placementStyle` makes z-index apply to ordinary block children without beating authored classes.
+    el.setAttribute?.("data-gpu-placed", "");
     el.style.transform = `matrix3d(${[h[0] - x * h[6], h[3] - y * h[6], 0, h[6], h[1] - x * h[7], h[4] - y * h[7], 0, h[7], 0, 0, 1, 0, h[2] - x * h[8], h[5] - y * h[8], 0, h[8]].join(",")})`;
     // The authored clip-path is kept, and restored, once a placement has cut the child.
     const clip = clipPath(h, row.frame[2], row.frame[3]);

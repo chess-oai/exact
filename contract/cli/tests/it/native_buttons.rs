@@ -123,6 +123,7 @@ fn its_face_is_its_children_read_live() {
         r.kernel().press_face(b).unwrap(),
         PressFace {
             title: Some("Send".into()),
+            spoken_title: None,
             subtitle: None,
             placement: exact_kernel::ButtonImagePlacement::Leading,
             symbol: Some("send".into()),
@@ -667,6 +668,7 @@ fn every_button_has_a_face_custom_or_native() {
         face("custom"),
         Some(PressFace {
             title: Some("Save".into()),
+            spoken_title: None,
             subtitle: None,
             placement: exact_kernel::ButtonImagePlacement::Leading,
             symbol: Some("send".into()),

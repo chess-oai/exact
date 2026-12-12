@@ -402,20 +402,21 @@ fn an_image_can_appear_disappear_and_reappear_after_image_free_commits() {
 }
 
 /// Each source is read off the commit and heard as HTML's `<img>` hears it:
-/// a file, a `data:` URL and a source with no file the app names load; what
-/// the terminal does not read errs with the reason, and a FIFO or a device
-/// is refused rather than waited on or read without end.
+/// a file, a `data:` URL and a source with no file the app names load, with
+/// the picture's size in pixels as their `ImageLoadEvent`; what the terminal
+/// does not read errs with the reason, and a FIFO or a device is refused
+/// rather than waited on or read without end.
 #[cfg(unix)]
 #[test]
 fn an_images_source_is_resolved_bounded_and_heard() {
     let dir = std::env::temp_dir().join(format!("terminal-image-sources-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let png = dir.join("one.png");
-    let mut encoder = png::Encoder::new(std::fs::File::create(&png).unwrap(), 1, 1);
+    let mut encoder = png::Encoder::new(std::fs::File::create(&png).unwrap(), 2, 1);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().unwrap();
-    writer.write_image_data(&[20, 40, 60]).unwrap();
+    writer.write_image_data(&[20, 40, 60, 20, 40, 60]).unwrap();
     writer.finish().unwrap();
     let fifo = dir.join("fifo.png");
     let _ = std::fs::remove_file(&fifo);
@@ -433,7 +434,7 @@ fn an_images_source_is_resolved_bounded_and_heard() {
         ("text", dir.join("missing.png").display().to_string()),
     ];
     let mut source = String::from(
-        "component App\n  state said = \"\"\n  state n = 0\n  action bump\n    n = n + 1\n  action heard(name: string)\n    said = `${said}${name} loaded\\n`\n  action erred(name: string, message: string)\n    said = `${said}${name}: ${message}\\n`\n  view\n    column\n      text said white-space=\"pre-line\"\n",
+        "component App\n  state said = \"\"\n  state n = 0\n  action bump\n    n = n + 1\n  action heard(name: string, e: ImageLoadEvent)\n    said = `${said}${name} loaded ${e.naturalWidth}x${e.naturalHeight}\\n`\n  action erred(name: string, message: string)\n    said = `${said}${name}: ${message}\\n`\n  view\n    column\n      text said white-space=\"pre-line\"\n",
     );
     for (name, src) in &sources {
         source.push_str(&format!(
@@ -454,10 +455,10 @@ fn an_images_source_is_resolved_bounded_and_heard() {
         said,
         [
             "app: the terminal host has no app directories",
-            "data loaded",
+            "data loaded 1x1",
             "device: not a regular file",
             "fifo: not a regular file",
-            "file loaded",
+            "file loaded 2x1",
             "relative: no app directory to resolve a relative source against",
             "remote: the terminal host does not download images",
             "text: No such file or directory (os error 2)",

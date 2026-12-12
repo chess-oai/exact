@@ -1,7 +1,8 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // The date is the reader's device's (LLP 1039 D1): a page the JS renderer makes reads the unknown date, never the
 // data module's answer, and its checkpoint leaves the source for the reader's runtime to ask, as the runner's does.

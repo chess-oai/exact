@@ -611,10 +611,9 @@ fn computed_timer_refusals_name_gated_after_for_computed_delays() {
         "analyze-task-gate-clock"
     );
 
-    // Timer-free components, unrelated children beside a root computed-delay
-    // task, and `slot` components beside an unused or root computed-delay task
-    // keep all captures unchanged; pruned computed-delay components still type
-    // unbound sibling curried captures when any action of the instance is bound.
+    // A lifted action takes only the captures it reads, with or without a
+    // computed delay; an unbound sibling's curried captures are still typed when
+    // any action of the instance is bound.
     let sibling = "component App\n  state n = 0\n  action note(x: number)\n    n = x\n  view\n    Child(label=\"ok\", tell=note(42))\ncomponent Child\n  props\n    label: string\n    tell: action\n  state k = 0\n  action fire\n    tell()\n  action mark\n    k = k + 1\n  view\n    button label press=mark testId=\"m\"\n";
     let plan = contract::compile(sibling).unwrap();
     let mark = plan
@@ -622,7 +621,7 @@ fn computed_timer_refusals_name_gated_after_for_computed_delays() {
         .iter()
         .find(|a| plan.str(a.name).starts_with("mark#"))
         .unwrap();
-    assert_eq!(mark.params.len, 2);
+    assert_eq!(mark.params.len, 0);
     let with_root_delay = sibling.replace(
         "  action note(x: number)\n",
         "  state ms = 250\n  action bump\n    n = n + 1\n  task retry when n == 0\n    after(ms, bump)\n  action note(x: number)\n",
@@ -659,7 +658,7 @@ fn computed_timer_refusals_name_gated_after_for_computed_delays() {
         .iter()
         .find(|a| root_slot_plan.str(a.name).starts_with("mark#"))
         .unwrap();
-    assert_eq!(root_slot_mark.params.len, 2);
+    assert_eq!(root_slot_mark.params.len, 0);
 
     // When a pruned `slot` component enclosing a computed-delay child has no
     // bound or called action at all, `type-cannot-infer` is still reported.

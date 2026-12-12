@@ -146,7 +146,7 @@ impl Painter {
 
     /// This frame as a drawing of its own, as the walk drew it: the page's
     /// colour, each root with the kept drawings among them and its stage,
-    /// then the sheets, a dragged ghost and the alert.
+    /// then the sheets, the alert and a dragged ghost.
     fn keep_window(&mut self, walk: &mut Walk<'_, '_>, page: (f64, f64), last: Option<ViewId>) {
         let refer = self.backend.rows_through();
         let roots = walk.scene.roots.to_vec();
@@ -165,8 +165,8 @@ impl Painter {
             painter.replay_kept(walk, &kept, roots.len(), space);
             painter.flush_fixed(walk);
             painter.paint_sheets(walk);
-            painter.paint_ghost(walk);
             painter.paint_alert(walk);
+            painter.paint_ghost(walk);
         });
         self.window.keep(tape);
     }

@@ -26,27 +26,69 @@ use contract_syntax::state::{state_attr, state_of};
 use contract_syntax::BinOp;
 
 /// The rows a runner-known state takes, as written (a `border-color` is its
-/// sides').
-const RUNNER_ROWS: [&str; 6] = [
+/// sides', a `text-decoration` its four longhands).
+const RUNNER_ROWS: [&str; 11] = [
     "background-color",
     "color",
     "border-color",
     "opacity",
     "box-shadow",
     "-exact-tint-color",
+    "text-decoration",
+    "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-color",
+    "text-decoration-thickness",
 ];
 
-/// The rows `:hover` and `:focus-visible` take. Their `color` reaches the
-/// subtree as the node's own does (a descendant that writes its own keeps
-/// it); the web and Apple show it, and Linux's looks paint the box alone.
-const HOST_ROWS: [&str; 6] = [
-    "scale",
-    "background-color",
-    "color",
-    "border-color",
-    "opacity",
-    "box-shadow",
-];
+/// Author-facing rows admitted in a host-known state (`:hover` or
+/// `:focus-visible`), derived from `kernel/tables/schema.json` through
+/// [`exact_kernel::look_rows_for`] so the compiler keeps no second table
+/// (LLP 1121 D8).
+fn host_rows(state: &str) -> Vec<&'static str> {
+    use exact_kernel::{StyleId::*, LOOK_FOCUS_VISIBLE, LOOK_HOVER};
+    let kind = match state {
+        "hover" => LOOK_HOVER,
+        "focus-visible" => LOOK_FOCUS_VISIBLE,
+        _ => return Vec::new(),
+    };
+    let mask = exact_kernel::look_rows_for(kind);
+    let mut out = Vec::new();
+    let mut push = |name: &'static str| {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    };
+    for id in exact_kernel::StyleId::ALL {
+        if !mask.has(id) {
+            continue;
+        }
+        match id {
+            BackgroundColor => push("background-color"),
+            Opacity => push("opacity"),
+            BorderColorTop | BorderColorRight | BorderColorBottom | BorderColorLeft => {
+                push("border-color");
+            }
+            BoxShadow => push("box-shadow"),
+            Scale => push("scale"),
+            TextColor => push("color"),
+            TextDecorationLine => {
+                push("text-decoration");
+                push("text-decoration-line");
+            }
+            TextDecorationStyle => push("text-decoration-style"),
+            TextDecorationColor => push("text-decoration-color"),
+            TextDecorationThickness => push("text-decoration-thickness"),
+            OutlineStyle | OutlineWidth | OutlineColor => push("outline"),
+            OutlineOffset => push("outline-offset"),
+            other => unreachable!(
+                "schema look row `{}` has no state-part attribute mapping",
+                other.name()
+            ),
+        }
+    }
+    out
+}
 
 /// The rows `:active` takes, and the press paint's row each lowers to: the
 /// press's colour reaches the subtree, so `color` is one (LLP 1061 D7).
@@ -150,13 +192,118 @@ pub(crate) fn active_target(row: &str) -> Option<tags::AttrTarget> {
     Some(tags::AttrTarget::Styles(rows))
 }
 
-/// The attribute name to resolve style rows for: keeps `:active` where
-/// [`active_target`] maps it to press rows, and strips any other `:state` or `@media` qualifier.
-pub(crate) fn row_name(name: &str) -> &str {
-    match state_of(name) {
-        Some(("active", row)) if active_target(row).is_some() => name,
-        _ => contract_syntax::media::base_attr(name),
+/// Target for a state-qualified attribute whose rows differ from the bare
+/// attribute's (`:active` press paint rows, and `:focus-visible` `outline` /
+/// `outline-offset`).
+pub(crate) fn state_target(name: &str) -> Option<tags::AttrTarget> {
+    match state_of(name)? {
+        ("active", row) => active_target(row),
+        ("focus-visible", "outline") => Some(tags::AttrTarget::Shorthand),
+        ("focus-visible", "outline-offset") => Some(tags::AttrTarget::Styles(&[
+            exact_kernel::StyleId::OutlineOffset,
+        ])),
+        _ => None,
     }
+}
+
+/// On a bare node, `outline` and `outline-style` admit only `none` (and clears
+/// per `StyleValue::text_unsets`, LLP 1104 D6); authored focus rings
+/// (`<width> solid <color>`) belong in `:focus-visible`.
+pub(crate) fn refuse_bare_outline(
+    a: &Attr,
+    rows: &[StyleId],
+    value: &str,
+    span: Span,
+) -> Result<(), LowerError> {
+    if rows.contains(&StyleId::OutlineStyle) && a.name != ":focus-visible outline" {
+        if exact_kernel::style::StyleValue::text_unsets(value, StyleId::OutlineStyle) {
+            return Ok(());
+        }
+        let trimmed = value.trim();
+        if !trimmed.eq_ignore_ascii_case("none") {
+            return err(
+                "lower-attr-value",
+                format!(
+                    "`{}=\"{value}\"`: on an element itself, `outline` and `outline-style` accept only `none` (LLP 1104 D6); write an authored focus ring inside `:focus-visible` (e.g. `outline = \"2px solid AccentColor\"`)",
+                    a.name
+                ),
+                span,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The attribute name to resolve style rows for: keeps state qualifiers that
+/// [`state_target`] maps differently, and strips any other `:state` or `@media` qualifier.
+pub fn row_name(name: &str) -> &str {
+    if state_target(name).is_some() {
+        name
+    } else {
+        contract_syntax::media::base_attr(name)
+    }
+}
+
+/// The attributes `:checked` reads: the node is checked while any of them holds.
+pub(crate) const CHECKED_READS: [&str; 4] =
+    ["checked", "aria-checked", "aria-selected", "aria-pressed"];
+
+/// A state attribute's literal as the condition it is: an ARIA boolean's
+/// `"true"`/`"false"` its bool, and `aria-checked`/`aria-pressed` checked only
+/// as `"true"` (`"mixed"`, like any other word, does not match `:checked`).
+fn condition_literal(name: &str, value: Expr) -> Expr {
+    let value = match tags::attr(name) {
+        Some(tags::AttrTarget::Prop(prop)) => {
+            values::aria_bool_literal(name, prop, &value).unwrap_or(value)
+        }
+        _ => value,
+    };
+    match (name, value) {
+        ("aria-checked" | "aria-pressed", Expr::Str(s, span)) => Expr::Bool(s == "true", span),
+        (_, value) => value,
+    }
+}
+
+/// The conditions the runner-known `state` (`disabled` or `checked`) reads on
+/// a node whose own attributes are `attrs`, one for each attribute it reads
+/// that the node writes: the literal it is (`Some`), or `None` where it is
+/// computed. The state holds while any of them does. `None` for a state the
+/// host tracks.
+fn conditions<'a>(
+    state: &str,
+    attrs: &'a [Attr],
+) -> Option<impl Iterator<Item = Option<bool>> + 'a> {
+    let reads: &'static [&'static str] = match state {
+        "disabled" => &["disabled"],
+        "checked" => &CHECKED_READS,
+        _ => return None,
+    };
+    Some(reads.iter().filter_map(|&name| {
+        let a = attrs.iter().rev().find(|a| a.name == name)?;
+        Some(match condition_literal(name, a.value.clone()) {
+            Expr::Bool(holds, _) => Some(holds),
+            _ => None,
+        })
+    }))
+}
+
+/// Whether the runner-known `state` (`disabled` or `checked`) can hold on a
+/// node whose own attributes are `attrs`: some attribute the state reads is
+/// written, and not as a literal `false`. A state that cannot hold folds to
+/// the base, so its part's rows never show. Any other state is the host's to
+/// track, and may hold.
+pub fn may_hold(state: &str, attrs: &[Attr]) -> bool {
+    conditions(state, attrs).is_none_or(|mut c| c.any(|holds| holds != Some(false)))
+}
+
+/// Whether the runner-known `state` (`disabled` or `checked`) holds on a node
+/// whose own attributes are `attrs` whatever its data: some attribute the
+/// state reads is written as a literal that holds. Each longhand its part
+/// writes then always shows over what it folds over (`disabled ? D :
+/// (checked ? C : B)`), which never does. A state the host tracks never
+/// always holds.
+pub fn always_holds(state: &str, attrs: &[Attr]) -> bool {
+    conditions(state, attrs).is_some_and(|mut c| c.any(|holds| holds == Some(true)))
 }
 
 pub(crate) fn transition_shorthand_hint(state: &str, row: &str) -> Option<&'static str> {
@@ -182,6 +329,14 @@ const SIDES: [&str; 4] = [
     "border-right-color",
     "border-bottom-color",
     "border-left-color",
+];
+
+/// The four text-decoration longhands, in [`shorthands::rows`] order.
+const DECORATIONS: [&str; 4] = [
+    "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-color",
+    "text-decoration-thickness",
 ];
 
 /// A node's attributes with its state parts folded.
@@ -215,9 +370,9 @@ pub(crate) struct Folded {
 /// metric the compiler writes), and each `:disabled` or `:checked` part
 /// folded over it, at its row.
 #[derive(Clone, Debug, Default)]
-pub struct Fold {
-    pub base: Option<(Span, String)>,
-    pub parts: Vec<(&'static str, Span)>,
+pub(crate) struct Fold {
+    pub(crate) base: Option<(Span, String)>,
+    pub(crate) parts: Vec<(&'static str, Span)>,
 }
 
 /// Whether a row `name` (as written) is one `state` takes, a side's colour
@@ -231,7 +386,7 @@ fn admitted(name: &str, state: &str) -> bool {
     match state {
         "disabled" | "checked" => RUNNER_ROWS.contains(&name),
         "active" => ACTIVE_ROWS.iter().any(|(r, _)| *r == name),
-        _ => HOST_ROWS.contains(&name),
+        _ => host_rows(state).contains(&name),
     }
 }
 
@@ -245,9 +400,12 @@ pub(crate) fn refusal(state: &str, row: &Attr, values: bool) -> Option<LowerErro
         let rows: Vec<&str> = match state {
             "disabled" | "checked" => RUNNER_ROWS.to_vec(),
             "active" => ACTIVE_ROWS.iter().map(|(r, _)| *r).collect(),
-            _ => HOST_ROWS.to_vec(),
+            _ => host_rows(state),
         };
         let why = match (state, row.name.as_str()) {
+            (state, "outline" | "outline-offset") if state != "focus-visible" => {
+                " and `outline` and `outline-offset` belong to `:focus-visible` only; use `border-color` or `box-shadow` in other states (LLP 1104 D6, LLP 1121 D8)".to_string()
+            }
             ("active", "border-color" | "box-shadow") => {
                 " and is the host's press, whose paint draws no border or shadow yet (LLP 1061 D7)"
                     .to_string()
@@ -296,35 +454,48 @@ pub(crate) fn refusal(state: &str, row: &Attr, values: bool) -> Option<LowerErro
 
 /// The row a state part's `row` is checked as: `:active`'s press paint row
 /// for its colours and scale (not inherited, as the fold lowers them), its
-/// `opacity` as `opacity` (the press's absolute target, checked alike), any
-/// other state's row itself.
+/// `opacity` as `opacity` (the press's absolute target, checked alike),
+/// `:focus-visible`'s `outline` and `outline-offset` as their state-qualified
+/// names, and any other state's row itself.
 pub(crate) fn checked_as(state: &str, row: &str) -> String {
-    if state == "active" && row != "opacity" {
-        contract_syntax::state::state_attr(":active", row)
+    if (state == "active" && row != "opacity")
+        || (state == "focus-visible" && matches!(row, "outline" | "outline-offset"))
+    {
+        contract_syntax::state::state_attr(&format!(":{state}"), row)
     } else {
         row.to_string()
     }
 }
 
-/// `row`'s value split into its longhands: a `border-color` its four
-/// sides' (a computed list refused, as on the node), anything else itself.
+/// `row`'s value split into its longhands: `border-color` into its four sides,
+/// `text-decoration` into its four longhands, anything else itself.
 fn longhands(row: &Attr) -> Result<Vec<(String, Expr)>, LowerError> {
-    if row.name != "border-color" {
-        return Ok(vec![(row.name.clone(), row.value.clone())]);
+    if row.name == "border-color" {
+        let sides = shorthands::sides("border-color", &row.value)?
+            .unwrap_or_else(|| vec![row.value.clone(); 4]);
+        return Ok(SIDES
+            .iter()
+            .zip(sides)
+            .map(|(s, v)| (s.to_string(), v))
+            .collect());
     }
-    let sides = shorthands::sides("border-color", &row.value)?
-        .unwrap_or_else(|| vec![row.value.clone(); 4]);
-    Ok(SIDES
-        .iter()
-        .zip(sides)
-        .map(|(s, v)| (s.to_string(), v))
-        .collect())
+    if row.name == "text-decoration" {
+        let mut out = Vec::with_capacity(DECORATIONS.len());
+        for (i, name) in DECORATIONS.iter().enumerate() {
+            out.push((
+                (*name).to_string(),
+                shorthands::component(&row.value, "text-decoration", i)?,
+            ));
+        }
+        return Ok(out);
+    }
+    Ok(vec![(row.name.clone(), row.value.clone())])
 }
 
 /// The authored base's value for longhand `l`: the last written attribute of
 /// `base` that writes it, a shorthand's part for it (`border-color`,
-/// `border`, `border-top` …), with that attribute's index; `None` where no
-/// authored row writes it (leaving any implied sheet or tag row underneath).
+/// `border`, `border-top` …, `text-decoration`), with that attribute's index;
+/// `None` where no authored row writes it (leaving any implied sheet or tag row underneath).
 fn base_of(base: &[Attr], l: &str) -> Result<Option<(Expr, usize)>, LowerError> {
     let mut out = None;
     for (i, a) in base.iter().enumerate() {
@@ -333,6 +504,12 @@ fn base_of(base: &[Attr], l: &str) -> Result<Option<(Expr, usize)>, LowerError> 
         }
         if a.name == l {
             out = Some((a.value.clone(), i));
+            continue;
+        }
+        if let Some(part) = DECORATIONS.iter().position(|d| *d == l) {
+            if a.name == "text-decoration" {
+                out = Some((shorthands::component(&a.value, "text-decoration", part)?, i));
+            }
             continue;
         }
         let Some(side) = SIDES.iter().position(|s| *s == l) else {
@@ -532,7 +709,6 @@ impl<'a> Lowerer<'a> {
         class_len: usize,
         class_spans: &std::collections::BTreeSet<Span>,
         scope: &Scope,
-        locals: u16,
     ) -> Result<Option<Folded>, LowerError> {
         // Each part's row, and whether its class wrote it (by span, so
         // earlier rewrites that shift `class_len` keep attribution intact).
@@ -640,24 +816,16 @@ impl<'a> Lowerer<'a> {
         let disabled = written("disabled");
         let mut checked: Option<Expr> = None;
         if parts.iter().any(|(s, ..)| *s == "checked") {
-            for name in ["checked", "aria-checked", "aria-selected", "aria-pressed"] {
+            for name in CHECKED_READS {
                 let Some(v) = written(name) else { continue };
-                let v = match tags::attr(name) {
-                    Some(tags::AttrTarget::Prop(prop)) => {
-                        values::aria_bool_literal(name, prop, &v).unwrap_or(v)
-                    }
-                    _ => v,
-                };
+                let v = condition_literal(name, v);
                 let v = match (name, crate::controls::without_ascriptions(&v)) {
-                    ("aria-pressed", Expr::Str(s, sp)) => Expr::Bool(s == "true", *sp),
                     (_, Expr::Bool(..)) => v,
                     ("aria-checked" | "aria-selected" | "aria-pressed", Expr::None(sp)) => {
                         Expr::Bool(false, *sp)
                     }
                     ("aria-checked" | "aria-selected" | "aria-pressed", _) => {
-                        let mut asm = Asm::new();
-                        let mut locals = locals;
-                        match expr::compile(self, &mut asm, &v, scope, &mut locals)? {
+                        match expr::probe_type(self, &v, scope)? {
                             Ty::Bool => v,
                             Ty::Option(inner) if matches!(*inner, Ty::Bool | Ty::Unknown) => {
                                 let sp = v.span();
@@ -668,7 +836,7 @@ impl<'a> Lowerer<'a> {
                                     sp,
                                 )
                             }
-                            _ if name == "aria-pressed" => Expr::Binary(
+                            _ if matches!(name, "aria-checked" | "aria-pressed") => Expr::Binary(
                                 BinOp::Eq,
                                 v.clone().into(),
                                 Expr::Str("true".into(), v.span()).into(),
@@ -700,9 +868,10 @@ impl<'a> Lowerer<'a> {
                     }
                 };
                 for (l, v) in longhands(row)? {
-                    rows.retain(|r| r.name != l);
+                    let name = checked_as(state, &l);
+                    rows.retain(|r| r.name != name);
                     rows.push(Attr {
-                        name: l,
+                        name,
                         value: v,
                         ..row.clone()
                     });

@@ -1,9 +1,22 @@
 {
   "kind": "interface",
   "name": "@exact/global-shortcuts",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "grants": ["device.global-shortcuts"],
   "shapes": {
+    "GlobalPointer": {
+      "listening": "bool"
+    },
+    "GlobalPointerEvent": {
+      "screenX": "number",
+      "screenY": "number",
+      "button": "number",
+      "altKey": "bool",
+      "ctrlKey": "bool",
+      "metaKey": "bool",
+      "shiftKey": "bool",
+      "timeStamp": "number"
+    },
     "GlobalShortcut": {
       "id": "string",
       "keys": "string",
@@ -41,7 +54,7 @@
           "key": "id",
           "tap": { "event": "globalshortcut", "releaseEvent": "globalshortcutup", "releaseTargets": ["macos"], "keep": true, "args": ["id", { "id": "id", "keys": "keys" }] }
         },
-        "unsupported": ["web", "linux", "ios", "android", "tvos", "terminal"]
+        "unsupported": ["web", "linux", "ios", "android", "tvos", "watchos", "visionos", "terminal"]
       }
     },
     {
@@ -52,7 +65,7 @@
       "answers": "GlobalShortcutCheck",
       "substitute": {
         "shortcut": "check",
-        "unsupported": ["web", "linux", "ios", "android", "tvos", "terminal"]
+        "unsupported": ["web", "linux", "ios", "android", "tvos", "watchos", "visionos", "terminal"]
       }
     },
     {
@@ -64,9 +77,25 @@
         "partial": true,
         "default": { "available": true, "releaseEvents": false },
         "targets": { "macos": { "releaseEvents": true } },
-        "unsupported": ["web", "linux", "ios", "android", "tvos", "terminal"]
+        "unsupported": ["web", "linux", "ios", "android", "tvos", "watchos", "visionos", "terminal"]
       }
     },
+    {
+      "source": "globalPointer",
+      "live": true,
+      "origin": { "input": ["window", "shortcut"] },
+      "grants": ["device.global-pointer"],
+      "answers": "GlobalPointer",
+      "raises": {
+        "events": ["globalpointerdown", "globalpointerup"],
+        "installed": "listening"
+      },
+      "substitute": {
+        "unsupported": ["web", "linux", "ios", "android", "tvos", "watchos", "visionos", "terminal"]
+      }
+    },
+    { "event": "globalpointerdown", "on": "root", "raised": "emit", "args": ["GlobalPointerEvent"], "hold": 64 },
+    { "event": "globalpointerup", "on": "root", "raised": "emit", "args": ["GlobalPointerEvent"], "hold": 64 },
     { "event": "globalshortcut", "on": "root", "raised": "activation", "args": ["string", "GlobalShortcutEvent"], "hold": 16 },
     { "event": "globalshortcutup", "on": "root", "raised": "activation", "args": ["string", "GlobalShortcutEvent"], "hold": 16 }
   ]

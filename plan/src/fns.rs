@@ -10,8 +10,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 
-/// Maximum `fns` rows entered by one execution of a row (matches `MAX_FN_EXPANSIONS`).
-pub const MAX_FN_ENTRIES: u64 = 4096;
+/// Maximum `fns` rows entered by one execution of a row (matches the runner's
+/// 65,536 single-evaluation call and list-step ceiling, LLP 1005 §4 / LLP 1090).
+pub const MAX_FN_ENTRIES: u64 = 65_536;
 
 /// Maximum `fns` call nesting depth (depths 0..=32 of `MAX_FN_DEPTH`, so 33 rows deep).
 pub const MAX_FN_DEPTH: u64 = 33;

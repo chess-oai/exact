@@ -1,7 +1,10 @@
 //! Action bodies (LLP 1017 P2): statements through every branch, and the
 //! block-scoped, immutable `let` locals of LLP 1035.005.000 D2.
 
-use super::{calls, checks, err, infer, ComponentTypes, Ref, Scope, Shapes, Sink, Ty, TypeError};
+use super::{
+    calls, checks, err, err_if_unknown, infer, ComponentTypes, Ref, Scope, Shapes, Sink, Ty,
+    TypeError, Types,
+};
 use contract_syntax::{Action, Component, Expr, Span, Stmt};
 
 /// The `let`s a block sees: those in force (declared above, in it or a
@@ -39,31 +42,74 @@ impl<'c> Names<'c> {
             actions: first(&mut c.actions.iter().map(|a| a.name.as_str())),
         }
     }
-}
 
-/// Check an action's body, recording each statement's refusal and moving
-/// on. A lifted action's `let` may spell a root name its child never saw.
-pub(super) fn check_body(
-    action: &Action,
-    scope: &Scope,
-    names: &Names<'_>,
-    ct: &mut ComponentTypes,
-    shapes: &Shapes,
-    bindings: &calls::Bindings<'_>,
-    sink: &mut Sink,
-) -> Vec<usize> {
-    let mut cx = Cx {
-        c: names.c,
-        names,
-        ct,
-        shapes,
-        sink,
-        lifted: action.name.contains('#'),
-        bindings,
-        written: Vec::new(),
-    };
-    cx.block(&action.body, scope, &Lets::default());
-    cx.written
+    /// Keep only the slot types inferred from writes. The final pass checks
+    /// every body with the settled types and reports its diagnostics.
+    pub(super) fn probe_writes(&self, ct: &mut ComponentTypes, types: &Types) -> bool {
+        let mut probe = ct.clone();
+        let mut scope = types.component_scope(self.c, &probe);
+        self.check_actions(
+            &mut scope,
+            &mut probe,
+            &types.shapes,
+            None,
+            &mut Sink::default(),
+        );
+        let changed = probe.slots != ct.slots;
+        ct.slots = probe.slots;
+        changed
+    }
+
+    // A probe keeps only assignments. A complete value type cannot change
+    // on unification. Still check invalid action values whose arity can change.
+    fn can_refine(&self, action: &Action, ct: &ComponentTypes) -> bool {
+        calls::any_statement(&action.body, |stmt| {
+            let Stmt::Assign { target, .. } = stmt else {
+                return false;
+            };
+            self.states.get(target.as_str()).is_some_and(|&i| {
+                !ct.slots[i].is_complete() || calls::contains_action(&ct.slots[i])
+            })
+        })
+    }
+
+    pub(super) fn check_actions(
+        &self,
+        scope: &mut Scope,
+        ct: &mut ComponentTypes,
+        shapes: &Shapes,
+        bindings: Option<&calls::Bindings<'_>>,
+        sink: &mut Sink,
+    ) {
+        let empty = Default::default();
+        for (ai, action) in self.c.actions.iter().enumerate() {
+            if bindings.is_none() && !self.can_refine(action, ct) {
+                continue;
+            }
+            let params = action.params.iter().enumerate().map(|(i, p)| {
+                (
+                    p.name.clone(),
+                    Ref::Param(i as u32),
+                    ct.actions[ai][i].clone(),
+                )
+            });
+            scope.push(params.collect());
+            scope.enter_action();
+            let mut cx = Cx {
+                c: self.c,
+                names: self,
+                ct,
+                shapes,
+                sink,
+                lifted: action.name.contains('#'),
+                bindings: bindings.unwrap_or(&empty),
+                written: Vec::new(),
+            };
+            cx.block(&action.body, scope, &Lets::default());
+            scope.pop();
+            scope.retype_written(self.c, cx.ct, &cx.written);
+        }
+    }
 }
 
 struct Cx<'c, 's> {
@@ -316,17 +362,42 @@ impl Cx<'_, '_> {
                 otherwise,
                 ..
             } => {
-                match infer(cond, scope, shapes) {
-                    Ok(Ty::Bool) => {}
-                    Ok(_) => self.sink.push(TypeError {
-                        id: "type-condition",
-                        message: "`if` needs a bool".into(),
-                        span: cond.span(),
-                    }),
-                    Err(e) => self.sink.push(e),
+                // Unwind `else if` and value-`match` chains iteratively so
+                // long chains stay off the call stack.
+                let (mut cond, mut then, mut otherwise) =
+                    (cond, then.as_slice(), otherwise.as_slice());
+                loop {
+                    match infer(cond, scope, shapes) {
+                        Ok(Ty::Bool) => {}
+                        Ok(t) => self.sink.push(
+                            TypeError::rejected("type-condition", "`if` needs a bool", cond.span())
+                                .provisional_if(&t),
+                        ),
+                        Err(e) => self.sink.push(e),
+                    }
+                    self.block(then, scope, lets);
+                    let [next @ Stmt::If {
+                        cond: next_cond,
+                        then: next_then,
+                        otherwise: next_otherwise,
+                        ..
+                    }] = otherwise
+                    else {
+                        self.block(otherwise, scope, lets);
+                        break;
+                    };
+                    if let Some(e) = read_too_early(next, scope, lets) {
+                        self.sink.push(e);
+                        break;
+                    }
+                    if let Some(e) = calls::called_for_value(next, scope, self.shapes) {
+                        self.sink.push(e);
+                        break;
+                    }
+                    cond = next_cond;
+                    then = next_then.as_slice();
+                    otherwise = next_otherwise.as_slice();
                 }
-                self.block(then, scope, lets);
-                self.block(otherwise, scope, lets);
             }
             Stmt::Match {
                 subject,
@@ -336,7 +407,8 @@ impl Cx<'_, '_> {
             } => {
                 let ts = infer(subject, scope, shapes)?;
                 let Ty::Option(inner) = ts else {
-                    return err(
+                    return err_if_unknown(
+                        &ts,
                         "type-match-subject",
                         format!("`match` needs an option, given `{ts}`"),
                         subject.span(),
@@ -387,13 +459,15 @@ fn read_too_early(stmt: &Stmt, scope: &Scope, lets: &Lets<'_>) -> Option<TypeErr
     }
     reads.into_iter().find_map(|(name, span)| {
         let (_, at) = lets.later.iter().find(|(n, _)| *n == name)?;
-        scope.lookup(name).is_none().then(|| TypeError {
-            id: "type-let-before-declaration",
-            message: format!(
-                "`{name}` is read before the `let` on line {} declares it: a local is visible only to the statements after it",
-                at.line
-            ),
-            span,
+        scope.lookup(name).is_none().then(|| {
+            TypeError::rejected(
+                "type-let-before-declaration",
+                format!(
+                    "`{name}` is read before the `let` on line {} declares it: a local is visible only to the statements after it",
+                    at.line
+                ),
+                span,
+            )
         })
     })
 }
@@ -421,6 +495,7 @@ fn assign_error(
     span: Span,
     shapes: &Shapes,
 ) -> Result<(), TypeError> {
+    let target = contract_syntax::inline::calls::shown(target);
     err(
         "type-assign",
         format!(
@@ -430,4 +505,48 @@ fn assign_error(
         ),
         span,
     )
+}
+
+#[test]
+fn probes_only_follow_writes_to_unsettled_slots() {
+    let source = r#"component App
+  state count = 0
+  state copy = none
+  state value = none
+  action increment
+    count = count + 1
+  action saveCopy
+    save()
+  action save
+    if count > 0
+      copy = value
+  action selectItem(item)
+    value = some(item)
+  view
+    button "Select" press=selectItem(42)
+"#;
+    let file = contract_syntax::parse(source).unwrap();
+    let expanded = contract_syntax::inline::calls::expand_file(&file).0;
+    let c = &expanded.components[0];
+    let names = Names::new(c);
+    let pending = Ty::Option(Box::new(Ty::Unknown));
+    let ct = ComponentTypes {
+        slots: vec![Ty::Number, pending.clone(), pending],
+        ..Default::default()
+    };
+    assert!(!names.can_refine(&c.actions[0], &ct));
+    assert!(!names.can_refine(&c.actions[1], &ct));
+    assert!(names.can_refine(&c.actions[2], &ct));
+
+    let checked = crate::check(&file, |_| false).unwrap();
+    let settled = &checked.types.components[0];
+    assert_eq!(settled.slots[1], Ty::Option(Box::new(Ty::Number)));
+    assert!(!names.can_refine(&c.actions[2], settled));
+
+    // The final pass still checks the assignment skipped by every probe.
+    let invalid = contract_syntax::parse(&source.replace("count + 1", "false")).unwrap();
+    assert_eq!(
+        crate::check(&invalid, |_| false).err().unwrap().id,
+        "type-assign"
+    );
 }

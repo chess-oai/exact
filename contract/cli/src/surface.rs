@@ -13,6 +13,7 @@ pub(super) fn arguments(
     app_root: &Path,
 ) -> Result<Option<BTreeMap<String, Vec<String>>>, CompileError> {
     let path = declaration(app_root);
+    crate::observe_file(&path);
     let refusal = |message| CompileError {
         pass: "analyze",
         id: "analyze-surface-declaration".into(),
@@ -53,7 +54,9 @@ pub(super) fn arguments(
 /// it drives; empty without one. It feeds a warning only, so an unreadable
 /// file is none.
 pub(super) fn keys(app_root: &Path) -> BTreeMap<String, BTreeMap<String, Vec<String>>> {
-    std::fs::read(app_root.join(".shells/keys.json"))
+    let path = app_root.join(".shells/keys.json");
+    crate::observe_file(&path);
+    std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -75,10 +78,19 @@ pub(super) fn newer_rust_than(app_root: &Path, declaration: &str) -> Option<std:
             return;
         };
         for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
-            if path.is_dir() {
-                newest(&path, best);
-            } else if path.extension().is_some_and(|e| e == "rs") || path.ends_with("Cargo.toml") {
+            if ft.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !(name.starts_with('.') || name == "target" || name == "node_modules") {
+                    newest(&path, best);
+                }
+            } else if ft.is_file()
+                && (path.extension().is_some_and(|e| e == "rs") || path.ends_with("Cargo.toml"))
+            {
                 if let Ok(at) = entry.metadata().and_then(|m| m.modified()) {
                     if best.as_ref().is_none_or(|(t, _)| at > *t) {
                         *best = Some((at, path));
@@ -169,8 +181,14 @@ pub(super) fn fact_shape(
                 });
             }
         }
-        if source == exact_runner::viewport::SOURCE {
-            exact_runner::viewport::validate_resource(plan, row)?;
+        match source {
+            exact_runner::viewport::SOURCE => exact_runner::viewport::validate_resource(plan, row)?,
+            exact_runner::page::SOURCE => exact_runner::page::validate_resource(plan, row)?,
+            exact_runner::transport::SOURCE => {
+                exact_runner::transport::validate_resource(plan, row)?;
+            }
+            exact_runner::midi::SOURCE => exact_runner::midi::Midi::validate_resource(plan, row)?,
+            _ => {}
         }
     }
     Ok(())

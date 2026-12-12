@@ -4,6 +4,7 @@ import QuartzCore
 import XCTest
 import ExactCore
 @testable import ExactKit
+@testable import ExactFrameHealth
 
 /// Runs `change` at each display link callback, counting them.
 private final class Ticker: NSObject {
@@ -171,7 +172,7 @@ final class FrameHealthIOSTests: XCTestCase {
         XCTAssertEqual(health.snapshot().generation, generation)
     }
 
-    private final class CardTouch: UITouch {
+    final class CardTouch: UITouch {
         var point: CGPoint
         var time: TimeInterval = 1
         init(_ point: CGPoint) { self.point = point; super.init() }
@@ -384,7 +385,7 @@ final class FrameHealthIOSTests: XCTestCase {
         overlay.setVisible(true)
         overlay.layoutIfNeeded()
         // In a window of its own above the app's, never key, so it stays above whatever the app presents later
-        let cardWindow = try XCTUnwrap(overlay.window as? FrameHealthWindow)
+        let cardWindow = try XCTUnwrap(overlay.window as? ApparatusWindow)
         XCTAssertTrue(cardWindow.windowScene === window.windowScene)
         XCTAssertGreaterThan(cardWindow.windowLevel, window.windowLevel)
         XCTAssertFalse(cardWindow.isKeyWindow)
@@ -804,7 +805,7 @@ final class FrameHealthIOSTests: XCTestCase {
             RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         }
         XCTAssertEqual(overlay.screenFrames, 6)
-        // Under the app's sustained updates, the card's reads and Details' changing rows go out with them, adding none
+        // The app's sustained updates are still the only frames, even while the card changes its Details rows
         func sustained() -> (ticks: Int, frames: Int) {
             let ticker = Ticker {
                 dot.position.x += 1
@@ -1413,6 +1414,13 @@ final class FrameHealthIOSTests: XCTestCase {
         let demand = FrameHealth(policy: .onDemand)
         defer { demand.destroy() }
         XCTAssertEqual(DevMenuController.frameHealth(demand, container: true).title, "Frame Health")
+        // A build that links no frame health shows the same row, and says why: the app turned it off, or a host that
+        // embeds Exact links no ExactFrameHealth
+        let turnedOff = DevMenuController.frameHealth(NoFrameHealth(mode: "off"), container: true)
+        XCTAssertEqual([turnedOff.title, turnedOff.unavailable?.title], ["Frame Health Disabled", "Frame Health Is Off"])
+        let unlinked = DevMenuController.frameHealth(NoFrameHealth(mode: nil), container: true)
+        XCTAssertEqual(unlinked.title, "Frame Health Disabled")
+        XCTAssertTrue(unlinked.unavailable?.message.contains("ExactFrameHealth.install()") == true, "it says what an embedder links")
     }
 
     /// Record Frames sits above Save Trace where the build links recordings, unchecked until a recording runs, and

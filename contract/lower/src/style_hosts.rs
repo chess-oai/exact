@@ -53,13 +53,18 @@ fn sets(row: StyleId, value: &Expr) -> bool {
 }
 
 /// Every undrawn row, once a row, scope and reason, naming each target.
-pub(crate) fn undrawn(view: &View<'_>, styles: &[StyleDecl], out: &mut Vec<LowerError>) {
+pub(crate) fn undrawn(
+    view: &View<'_>,
+    styles: &[StyleDecl],
+    constants: &crate::keyframes::Context<'_>,
+    out: &mut Vec<LowerError>,
+) {
     let targets = crate::icons::shipped();
     if !targets.iter().any(|t| column(&t.name).is_some()) {
         return;
     }
     let mut found: Vec<Found> = Vec::new();
-    for (node, in_svg) in view.walk_with(false, |node, in_svg| {
+    for (node, scope, in_svg) in view.scoped_with(false, |node, _, in_svg, _| {
         match node.element().map(|(tag, _, _)| tag) {
             Some("svg") => true,
             Some("foreignObject") => false,
@@ -70,7 +75,13 @@ pub(crate) fn undrawn(view: &View<'_>, styles: &[StyleDecl], out: &mut Vec<Lower
             // The `svg` element and `foreignObject` itself are SVG elements;
             // boxes inside `foreignObject` are boxes again.
             let here = in_svg || tag == "svg" || tag == "foreignObject";
-            let scope = if here { "svg" } else { "box" };
+            let scope_name = if here { "svg" } else { "box" };
+            let mut folded = std::borrow::Cow::Borrowed(attrs);
+            let ctx = constants.with_borrowed_scope(&scope);
+            crate::values::fold_attr_templates(&mut folded, &|e, string_only| {
+                ctx.template_constant(e, string_only)
+            });
+            let attrs = folded.as_ref();
             let node_rows = Rows::of(attrs, styles);
             for a in node_rows.all().filter(|a| a.written) {
                 for row in crate::tags::rows(a)
@@ -82,14 +93,8 @@ pub(crate) fn undrawn(view: &View<'_>, styles: &[StyleDecl], out: &mut Vec<Lower
                     {
                         continue;
                     }
-                    if row == StyleId::Transform
-                        && scope == "box"
-                        && crate::box_transform::lowers_to_rows(tag, node_rows.all(), a)
-                    {
-                        continue;
-                    }
                     for entry in vocab::style_hosts(row) {
-                        if !entry.none || entry.on.is_some_and(|on| on != scope) {
+                        if !entry.none || entry.on.is_some_and(|on| on != scope_name) {
                             continue;
                         }
                         for target in targets
@@ -144,58 +149,72 @@ pub(crate) fn undrawn(view: &View<'_>, styles: &[StyleDecl], out: &mut Vec<Lower
     }
 }
 
-/// Targets that do not yet honour `:active transition`, and what a press does there.
-/// Delete this row when the Apple hosts take `press_transition` (LLP 1061 D7, #3306).
-const ACTIVE_TRANSITION_UNHONOURED: [(&[&str], &str); 1] = [(
-    &["ios", "macos", "tvos", "watchos"],
-    "an authored press takes 120 ms both ways there, whatever `transition` says, until the Apple hosts honour authored press timing (LLP 1061 D7)",
-)];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contract_checking::Checking;
 
-/// Warn once per `:active transition` declaration when the app ships targets
-/// that do not yet honour it (LLP 1061 D7, #3306).
-pub(crate) fn active_transition(view: &View<'_>, styles: &[StyleDecl], out: &mut Vec<LowerError>) {
-    let targets = crate::icons::shipped();
-    let clauses: Vec<String> = ACTIVE_TRANSITION_UNHONOURED
-        .iter()
-        .filter_map(|(hosts, what)| {
-            let matched: Vec<String> = targets
-                .iter()
-                .filter(|t| hosts.contains(&t.name.as_str()))
-                .map(|t| t.described())
-                .collect();
-            (!matched.is_empty()).then(|| format!("on {}: {what}", matched.join(" and ")))
-        })
-        .collect();
-    if clauses.is_empty() {
-        return;
-    }
-    let style = |name: &str| {
-        styles
-            .iter()
-            .find(|s| s.name == name)
-            .map(|s| s.attrs.as_slice())
-    };
-    let mut spans = std::collections::BTreeSet::new();
-    for node in view.walk() {
-        let Some((_, _, attrs)) = node.element() else {
-            continue;
+    #[test]
+    fn undrawn_folds_constant_templates_for_unset_and_anchor_rows() {
+        let dir =
+            std::env::temp_dir().join(format!("exact-style-hosts-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("app.json"),
+            r#"{"app":{"id":"dev.test.sh","name":"SH"},"host":{"ios":{}}}"#,
+        )
+        .unwrap();
+        crate::icons::clear(Some(&dir));
+
+        let run = |src: &str| {
+            let file = contract_syntax::parse(src).unwrap();
+            let checked = contract_types::check(&file, crate::tags::style).unwrap();
+            let checking = Checking::new(&checked);
+            let view = checking.expanded();
+            let constants = crate::keyframes::Context::checked(&checked);
+            let mut out = Vec::new();
+            undrawn(&view, &checked.file.styles, &constants, &mut out);
+            out
         };
-        // An empty string writes an empty list and makes the press-in immediate.
-        spans.extend(
-            crate::class::state_row_sources(attrs, ":active transition", &style)
-                .into_iter()
-                .filter(|a| a.written && !matches!(&a.value, Expr::None(_)))
-                .map(|a| a.span),
+
+        // Constant template folding resolves `${mode}` to "normal" (unset -> no warning) vs
+        // "multiply" (undrawn on ios box -> one warning).
+        let normal = "component App\n  view\n    column\n      Card(mode=\"normal\")\ncomponent Card\n  props\n    mode: string\n  view\n    box mix-blend-mode=`${mode}` width=20 height=20\n";
+        assert!(
+            run(normal).is_empty(),
+            "folded normal template must not warn"
         );
-    }
-    let summary = clauses.join("; ");
-    for span in spans {
-        out.push(LowerError {
-            id: "active-transition-host",
-            message: format!(
-                "`transition` in `:active` is not yet honoured everywhere this app ships: {summary}"
-            ),
-            span,
-        });
+        let mult = normal.replace("mode=\"normal\"", "mode=\"multiply\"");
+        let warns = run(&mult);
+        assert_eq!(warns.len(), 1, "{warns:?}");
+        assert_eq!(warns[0].id, "style-undrawn");
+
+        // Constant template anchor() inset folds to AnchorTop and respects `inset` override.
+        let anchor_src = "component App\n  view\n    column\n      Card(side=\"bottom\")\ncomponent Card\n  props\n    side: string\n  view\n    column\n      column popover=\"auto\" left=14 right=14 top=`anchor(${side})`\n      column popover=\"auto\" left=14 right=14 top=`anchor(${side})` inset=10\n";
+        let file = contract_syntax::parse(anchor_src).unwrap();
+        let checked = contract_types::check(&file, crate::tags::style).unwrap();
+        let checking = Checking::new(&checked);
+        let view = checking.expanded();
+        let constants = crate::keyframes::Context::checked(&checked);
+        let mut winning = Vec::new();
+        for (node, scope, _) in view.scoped_with((), |_, _, _, _| ()) {
+            if let Some((_, _, attrs)) = node.element() {
+                let mut folded = std::borrow::Cow::Borrowed(attrs);
+                let ctx = constants.with_borrowed_scope(&scope);
+                crate::values::fold_attr_templates(&mut folded, &|e, s| {
+                    ctx.template_constant(e, s)
+                });
+                let attrs = folded.as_ref();
+                for a in attrs {
+                    if crate::tags::rows(a).contains(&StyleId::AnchorTop) {
+                        winning.push(crate::anchor_inset::is_winning_side(attrs, a));
+                    }
+                }
+            }
+        }
+        assert_eq!(winning, [true, false]);
+
+        crate::icons::clear(None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

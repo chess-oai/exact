@@ -21,6 +21,7 @@ import dev.exact.canvas.Cause
 import dev.exact.canvas.ExtensionContext
 import dev.exact.canvas.ExtensionInvokeTest.Host
 import dev.exact.canvas.Extensions
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertNull
@@ -51,9 +52,9 @@ class AndroidReadTest {
 
     @After fun leave() { Extensions.front = { null } }
 
-    private fun read(name: String): JSONObject {
+    private fun read(name: String, args: JSONObject = JSONObject()): JSONObject {
         lateinit var result: JSONObject
-        module.later(name, JSONObject()) { result = it }
+        module.later(name, args) { result = it }
         shadowOf(Looper.getMainLooper()).idle()
         return result
     }
@@ -176,5 +177,28 @@ class AndroidReadTest {
         }
         assertNull(uriText(app, uri, 100, true, CancellationSignal(), SystemClock.uptimeMillis() + 1000))
         assertEquals(1L, provider.opened.count)
+    }
+
+    @Test fun readTypesFiltersInlineTextValidatesOptionsAndHonorsFocusAndAgentClipboard() {
+        board.setPrimaryClip(ClipData.newPlainText(null, "é".repeat((1 shl 19) + 1)))
+        assertEquals("DataError", read("read").getString("error"))
+        assertEquals("[]", read("read", JSONObject().put("types", JSONArray().put("image/png"))).getJSONArray("exact:answer").toString())
+        assertEquals("[]", read("read", JSONObject().put("types", JSONArray())).getJSONArray("exact:answer").toString())
+        assertEquals("[]", read("read", JSONObject().put("types", JSONArray().put("text/html"))).getJSONArray("exact:answer").toString())
+
+        for (bad in listOf(
+            JSONObject().put("types", JSONObject.NULL),
+            JSONObject().put("types", "image/png"),
+            JSONObject().put("types", JSONArray().put(123)),
+            JSONObject().put("types", JSONArray().put(true)),
+            JSONObject().put("types", JSONArray().put("text/plain").put(JSONObject.NULL)),
+        )) {
+            assertEquals("TypeError", read("read", bad).getString("error"))
+        }
+
+        // Unfocused read with types: [] still refuses NotAllowedError.
+        window.windowFocusChanged(false)
+        assertEquals("NotAllowedError", read("read", JSONObject().put("types", JSONArray())).getString("error"))
+        window.windowFocusChanged(true)
     }
 }

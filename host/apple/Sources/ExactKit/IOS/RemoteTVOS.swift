@@ -15,6 +15,9 @@
 import UIKit
 
 extension NodeView {
+    @available(tvOS 18.0, *)
+    package override var isTransparentFocusItem: Bool { style["pointer_events"]?.string == "none" }
+
     /// An explicit negative `tabindex` is no remote stop, as it is no Tab
     /// stop (LLP 1088 D7.3); the remote's order stays UIKit's geometry.
     package override var canBecomeFocused: Bool {
@@ -148,6 +151,20 @@ extension Presenter {
         guard let key = focusKey else { return nil }
         return views.values.first { $0.props["testId"] == key && $0.window != nil && $0.remoteFocusOwner.canBecomeFocused }?.remoteFocusOwner
     }
+
+    /// The deepest node and view holding UIKit's focus engine focus on tvOS (#4040).
+    var remoteFocusedItem: (node: NodeView, view: UIView)? {
+        guard let focused = session?.view?.window.flatMap({ UIFocusSystem.focusSystem(for: $0)?.focusedItem }) as? UIView else { return nil }
+        if let (id, control) = controls.controls.first(where: { focused.isDescendant(of: $0.value) }),
+           let owner = views[id] {
+            return (owner, control)
+        }
+        var deepest: NodeView?
+        for node in views.values where focused.isDescendant(of: node) {
+            if deepest == nil || node.isDescendant(of: deepest!) { deepest = node }
+        }
+        return deepest.map { ($0, focused) }
+    }
 }
 
 extension ExactView {
@@ -195,7 +212,13 @@ final class FocusGuides {
             guides[id] = (node, guide)
         }
         let window = presenter.session?.view?.window
-        update(window.flatMap { UIFocusSystem.focusSystem(for: $0)?.focusedItem } as? UIView)
+        let focused = window.flatMap { UIFocusSystem.focusSystem(for: $0)?.focusedItem }
+        update(focused as? UIView)
+        // When a batch mounts the first focusable controls into a window with no
+        // focused item (initial boot or after a loading view), ask UIKit to land focus (#4040).
+        if focused == nil, let window, let view = presenter.session?.view {
+            UIFocusSystem.focusSystem(for: window)?.requestFocusUpdate(to: view)
+        }
     }
 
     /// `view` took the focus: each guide around it remembers it.

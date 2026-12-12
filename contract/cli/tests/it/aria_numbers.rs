@@ -526,8 +526,8 @@ fn a_row_number_is_written_on_a_table_a_grid_and_a_row() {
     }
 }
 
-/// The terminal reports neither, and says why: a grid built from boxes will
-/// never be a native table, while a real table's numbers are owed.
+/// The terminal reports neither, and says why: a grid built from boxes has
+/// no native table, and the terminal has no accessibility tree.
 #[test]
 fn the_terminal_refuses_a_row_number_with_the_reason_for_its_element() {
     let table = terminal_errors(
@@ -535,7 +535,7 @@ fn the_terminal_refuses_a_row_number_with_the_reason_for_its_element() {
         "component App\n  view\n    table aria-rowcount=100\n      tr aria-rowindex=40\n        td\n          text \"A\"\n",
     );
     for name in ["aria-rowcount", "aria-rowindex"] {
-        let says = format!("`{name}` is refused on terminal: native reporting of a written position or count is not built yet (expo/exact#2779)");
+        let says = format!("`{name}` is refused on terminal: the terminal has no accessibility tree to report a written position or count");
         assert!(table.contains(&says), "{table}");
     }
     assert!(table.contains("lower-row-number-host"), "{table}");
@@ -547,6 +547,16 @@ fn the_terminal_refuses_a_row_number_with_the_reason_for_its_element() {
         let says = format!("`{name}` is refused on terminal: a native host presents only a real `table` as a table");
         assert!(grid.contains(&says), "{grid}");
     }
+    let set = terminal_errors(
+        "set-positions-terminal",
+        "component App\n  view\n    column role=\"listbox\" aria-label=\"Fruits\"\n      text \"Apple\" role=\"option\" aria-posinset=5 aria-setsize=100\n",
+    );
+    for name in ["aria-posinset", "aria-setsize"] {
+        let says =
+            format!("`{name}` is refused on terminal: the terminal has no accessibility tree");
+        assert!(set.contains(&says), "{set}");
+    }
+    assert!(set.contains("lower-set-position-host"), "{set}");
 }
 
 #[test]

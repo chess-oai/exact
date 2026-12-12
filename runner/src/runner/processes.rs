@@ -20,6 +20,10 @@ pub(in crate::runner) struct Processes {
     pub(super) clock: Option<Arc<dyn WorkClock>>,
     /// Each child stream's facts as its messages told them, by ticket.
     children: std::collections::BTreeMap<u64, ChildState>,
+    /// Live child stream tickets mapped to their owning target (pruned against
+    /// `self.pending` before settlement so live child rows activate individually,
+    /// independently of retained diagnostics in `children`).
+    live: std::collections::BTreeMap<u64, Target>,
     /// The arguments of each resource a tool, a wake or the device asked a
     /// child of: while it ran, or when its start was refused. Asked again
     /// with them, by any origin, the resource keeps what it has, or its
@@ -27,9 +31,16 @@ pub(in crate::runner) struct Processes {
     refused: Refused,
 }
 
-/// [`Processes`]'s refused arguments, by resource, for a commit's
-/// checkpoint.
+/// [`Processes`]'s refused arguments, by resource.
 pub(in crate::runner) type Refused = Vec<(Target, Vec<Value>)>;
+
+/// Rollback state for [`Processes`]: refused arguments, live child tickets,
+/// and child stream records.
+pub(in crate::runner) struct Saved {
+    refused: Refused,
+    live: std::collections::BTreeMap<u64, Target>,
+    children: std::collections::BTreeMap<u64, ChildState>,
+}
 
 /// The refusal a host never sees: a program from any origin but the app's.
 const PERSON_REQUIRED: &str =
@@ -167,14 +178,72 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
-    /// The refused arguments, for a commit's checkpoint.
-    pub(in crate::runner) fn refused_saved(&self) -> Refused {
-        self.processes.refused.clone()
+    /// Prune live child tickets that have left `self.pending`, leaving
+    /// diagnostics in `self.processes.children` intact.
+    pub(in crate::runner) fn prune_live_children(&mut self) {
+        if !self.processes.live.is_empty() {
+            let pending = &self.pending;
+            self.processes
+                .live
+                .retain(|t, _| pending.contains_ticket(*t));
+        }
     }
 
-    /// A refused commit's: the refused arguments as it found them.
-    pub(in crate::runner) fn refused_restore(&mut self, saved: Refused) {
-        self.processes.refused = saved;
+    /// Resource rows that currently own a live child stream or refused child
+    /// arguments and must be settled individually in sparse mode.
+    pub(in crate::runner) fn active_process_resource_rows(
+        &self,
+    ) -> impl Iterator<Item = usize> + '_ {
+        self.processes
+            .live
+            .values()
+            .chain(self.processes.refused.iter().map(|(t, _)| t))
+            .filter_map(|t| match *t {
+                Target::Resource(r) => Some(r),
+                Target::Mutation(_) | Target::Sent(..) => None,
+            })
+    }
+
+    #[cfg(debug_assertions)]
+    pub(in crate::runner) fn live_children_in_sync(&self) -> bool {
+        let live = &self.processes.live;
+        let children = &self.processes.children;
+        let all_live_present = live.iter().all(|(&t, &target)| {
+            children.contains_key(&t)
+                && self
+                    .pending
+                    .iter_unchecked()
+                    .any(|p| p.ticket == t && p.target == target)
+        });
+        let all_pending_tracked = self
+            .pending
+            .iter_unchecked()
+            .filter(|p| children.contains_key(&p.ticket))
+            .all(|p| live.get(&p.ticket) == Some(&p.target));
+        all_live_present && all_pending_tracked
+    }
+
+    /// The refused arguments, live child tickets, and child stream records,
+    /// for a commit's checkpoint.
+    pub(in crate::runner) fn refused_saved(&self) -> Saved {
+        Saved {
+            refused: self.processes.refused.clone(),
+            live: self.processes.live.clone(),
+            children: self.processes.children.clone(),
+        }
+    }
+
+    /// A refused commit's: the refused arguments, live child tickets, and child
+    /// stream records as it found them.
+    pub(in crate::runner) fn refused_restore(&mut self, saved: Saved) {
+        self.processes.refused = saved.refused;
+        self.processes.live = saved.live;
+        self.processes.children = saved.children;
+    }
+
+    #[cfg(test)]
+    pub(in crate::runner) fn set_refused(&mut self, refused: Refused) {
+        self.processes.refused = refused;
     }
 
     /// Read-only check matching [`Self::keeps_resource`]: whether a refresh
@@ -270,8 +339,9 @@ impl<D: DataSource> Runner<D> {
     /// was asked with.
     fn child_of(&self, target: Target) -> Option<(u64, Vec<Value>)> {
         let children = &self.processes.children;
-        (self.pending.iter())
-            .find(|p| p.target == target && children.contains_key(&p.ticket))
+        self.pending
+            .for_target(target)
+            .find(|p| children.contains_key(&p.ticket))
             .map(|p| (p.ticket, p.args.clone()))
     }
 
@@ -294,14 +364,14 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// A child stream asked for: its program, for `state.streams`.
-    pub(in crate::runner) fn note_child(&mut self, ticket: u64, request: &Request) {
+    pub(in crate::runner) fn note_child(&mut self, ticket: u64, target: Target, request: &Request) {
         if !(request.is_process() && request.stream) {
             return;
         }
         let program = crate::process::summary(&request.body).1.unwrap_or_default();
-        let held: Vec<u64> = self.pending.iter().map(|p| p.ticket).collect();
+        let pending = &self.pending;
         let children = &mut self.processes.children;
-        children.retain(|t, _| held.contains(t));
+        children.retain(|t, _| pending.contains_ticket(*t));
         children.insert(
             ticket,
             ChildState {
@@ -309,6 +379,10 @@ impl<D: DataSource> Runner<D> {
                 ..ChildState::default()
             },
         );
+        self.processes
+            .live
+            .retain(|t, _| pending.contains_ticket(*t));
+        self.processes.live.insert(ticket, target);
     }
 
     /// What one outcome of a child stream tells of it: its messages.

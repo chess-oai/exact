@@ -1,11 +1,9 @@
 // A setting a launch may give (LLP 1153.002), as the producers build for it: the grant line a host answers a name for,
 // and the stage's launch module that asks for the values first. The native bake copies it beside `__exact_config.mjs`
 // (typescript.mjs), which imports it (js/bake/src/resident.rs `LAUNCH`); the web build and the scripts import it here.
-import { existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
-
-// A path as the disk names it, as typescript.mjs's `physicalId`.
-const physicalId=id=>{ if (!isAbsolute(id)) return id; try { return realpathSync.native(id); } catch { return id; } };
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { canonicalPath } from './__exact_env.mjs';
 
 /** The declaration of the binding app.ts exports as `grants`, as `staticFacts` reads it. */
 export function grantsDeclaration(body) {
@@ -65,10 +63,10 @@ const topLevelNames=body=>new Set(body.flatMap(statement=>{
  * `__exact_launch` beside it, whatever else would resolve there (an app's
  * `__exact_launch.tsx`, which resolution tries first; the bake refuses any). */
 export function launchSource(stage) {
-  stage=realpathSync.native(stage);
+  stage=canonicalPath(stage);
   const module=join(stage,'__exact_launch.ts');
   return { name:'exact-launch-module', resolveId(source, importer) {
-    return importer && !importer.startsWith('\0') && source.startsWith('.') && resolve(dirname(physicalId(importer)),source)===join(stage,'__exact_launch') ? module : null;
+    return importer && !importer.startsWith('\0') && source.startsWith('.') && canonicalPath(resolve(dirname(canonicalPath(importer)),source))===join(stage,'__exact_launch') ? module : null;
   } };
 }
 const LAUNCH_IMPORT="import './__exact_launch';\n";

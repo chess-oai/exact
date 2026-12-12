@@ -8,26 +8,34 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pruneStaleConsoleFifos } from '../host/apple/devices.mjs';
+import { writeFd } from './paths.mjs';
 
 const here = resolve(import.meta.dir, 'measure-scale');
 const [what, ...rest] = process.argv.slice(2);
 const at = name => { const i = rest.indexOf(name); return i < 0 ? undefined : rest[i + 1]; };
-const run = (cmd, args, options = {}) => {
+class RunExit extends Error { constructor(code) { super(); this.code = code; } }
+const run = async (cmd, args, options = {}) => {
   const r = spawnSync(cmd, args, { encoding: 'utf8', ...options });
-  if (r.status !== 0 && !options.allowFail) { process.stderr.write(r.stdout + r.stderr); process.exit(r.status ?? 1); }
+  if (r.status !== 0 && !options.allowFail) {
+    await writeFd(2, `${r.stdout ?? ''}${r.stderr ?? ''}`);
+    throw new RunExit(r.status ?? 1);
+  }
   return r.stdout ?? '';
 };
 const work = mkdtempSync(join(tmpdir(), 'exact-measure-scale-'));
+let exitCode = 0;
 try {
   if (what === 'mac') {
-    run('swiftc', ['-O', join(here, 'mac.swift'), '-o', join(work, 'measure-mac')]);
-    process.stdout.write(run(join(work, 'measure-mac'), []));
+    await run('swiftc', ['-O', join(here, 'mac.swift'), '-o', join(work, 'measure-mac')]);
+    await writeFd(1, await run(join(work, 'measure-mac'), []));
   } else if (what === 'ios') {
     const udid = at('--udid');
-    if (!udid) { console.error('usage: bun scripts/measure-scale.mjs ios --udid <simulator>'); process.exit(2); }
-    const app = join(work, 'Measure.app');
-    mkdirSync(app);
-    writeFileSync(join(app, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
+    if (!udid) { await writeFd(2, 'usage: bun scripts/measure-scale.mjs ios --udid <simulator>\n'); exitCode = 2; }
+    else {
+      const app = join(work, 'Measure.app');
+      mkdirSync(app);
+      writeFileSync(join(app, 'Info.plist'), `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>com.exact.measure-scale</string><key>CFBundleExecutable</key><string>Measure</string>
@@ -37,22 +45,29 @@ try {
 <key>UILaunchScreen</key><dict/><key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
 </dict></plist>
 `);
-    run('xcrun', ['-sdk', 'iphonesimulator', 'swiftc', '-parse-as-library', '-target', 'arm64-apple-ios17.0-simulator', '-O', join(here, 'ios.swift'), '-o', join(app, 'Measure')]);
-    run('codesign', ['-s', '-', '--force', app]);
-    const wasOff = run('xcrun', ['simctl', 'list', 'devices']).split('\n').some(l => l.includes(udid) && l.includes('(Shutdown)'));
-    if (wasOff) { run('xcrun', ['simctl', 'boot', udid]); run('xcrun', ['simctl', 'bootstatus', udid, '-b']); }
-    try {
-      run('xcrun', ['simctl', 'install', udid, app]);
-      const out = run('xcrun', ['simctl', 'launch', '--console-pty', '--terminate-running-process', udid, 'com.exact.measure-scale'], { allowFail: true });
-      process.stdout.write(out.split('\n').filter(l => /^(os|measure|done)\b/.test(l)).join('\n') + '\n');
-      run('xcrun', ['simctl', 'uninstall', udid, 'com.exact.measure-scale'], { allowFail: true });
-    } finally {
-      if (wasOff) run('xcrun', ['simctl', 'shutdown', udid], { allowFail: true });
+      await run('xcrun', ['-sdk', 'iphonesimulator', 'swiftc', '-parse-as-library', '-target', 'arm64-apple-ios17.0-simulator', '-O', join(here, 'ios.swift'), '-o', join(app, 'Measure')]);
+      await run('codesign', ['-s', '-', '--force', app]);
+      const wasOff = (await run('xcrun', ['simctl', 'list', 'devices'])).split('\n').some(l => l.includes(udid) && l.includes('(Shutdown)'));
+      if (wasOff) { await run('xcrun', ['simctl', 'boot', udid]); await run('xcrun', ['simctl', 'bootstatus', udid, '-b']); }
+      try {
+        await run('xcrun', ['simctl', 'install', udid, app]);
+        pruneStaleConsoleFifos(udid);
+        const out = await run('xcrun', ['simctl', 'launch', '--console-pty', '--terminate-running-process', udid, 'com.exact.measure-scale'], { allowFail: true });
+        await writeFd(1, out.split('\n').filter(l => /^(os|measure|done)\b/.test(l)).join('\n') + '\n');
+        await run('xcrun', ['simctl', 'uninstall', udid, 'com.exact.measure-scale'], { allowFail: true });
+      } finally {
+        pruneStaleConsoleFifos(udid);
+        if (wasOff) await run('xcrun', ['simctl', 'shutdown', udid], { allowFail: true });
+      }
     }
   } else {
-    console.error('usage: bun scripts/measure-scale.mjs mac | ios --udid <simulator>');
-    process.exit(2);
+    await writeFd(2, 'usage: bun scripts/measure-scale.mjs mac | ios --udid <simulator>\n');
+    exitCode = 2;
   }
+} catch (error) {
+  if (error instanceof RunExit) exitCode = error.code;
+  else throw error;
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
+if (exitCode) process.exit(exitCode);

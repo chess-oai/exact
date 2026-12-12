@@ -42,7 +42,7 @@ extension Spec {
     var shadowReach: (left: CGFloat, right: CGFloat) {
         var left: CGFloat = 0, right: CGFloat = 0
         for shadow in runs.map(\.shadow) + [hdrShadow] {
-            guard let s = shadow, TextEngine.isShadow(s) else { continue }
+            guard let s = shadow, TextEngine.isVisibleShadow(s) else { continue }
             // As `TextRunShadow.reach`: a Gaussian of σ = blur / 2 is spent by 3σ.
             let spread = s[2] * 1.5 + 1
             left = max(left, spread - s[0]); right = max(right, spread + s[0])
@@ -56,7 +56,7 @@ extension Spec {
     var shadowRows: (up: CGFloat, down: CGFloat) {
         var up: CGFloat = 0, down: CGFloat = 0
         for shadow in runs.map(\.shadow) + [hdrShadow] {
-            guard let s = shadow, TextEngine.isShadow(s) else { continue }
+            guard let s = shadow, TextEngine.isVisibleShadow(s) else { continue }
             let spread = s[2] * 1.5 + 1
             up = max(up, spread - s[1]); down = max(down, spread + s[1])
         }
@@ -67,6 +67,13 @@ extension Spec {
 extension TextEngine {
     /// A `text-shadow`: offset x, y, blur, then a colour as `color` takes it.
     static func isShadow(_ s: [Double]) -> Bool { s.count == 7 || s.count == 12 }
+
+    /// A well-formed `text-shadow` whose colour has non-zero alpha.
+    static func isVisibleShadow(_ s: [Double]) -> Bool {
+        if s.count == 7 { return s[6] > 0 }
+        if s.count == 12 { return ((0...2).contains(Int(s[7])) ? s[11] : s[6]) > 0 }
+        return false
+    }
 
     static func shadowColor(_ s: [Double]) -> CGColor { color(Array(s[3...])).cgColor }
 }
@@ -103,7 +110,7 @@ final class TextRunShadow: NSObject {
         var out = CGRect.null
         var seen: [TextRunShadow] = []
         for run in CTLineGetGlyphRuns(line) as! [CTRun] {
-            guard let s = of(run), !seen.contains(s) else { continue }
+            guard let s = of(run), s.color.alpha > 0, !seen.contains(s) else { continue }
             seen.append(s)
             // A Gaussian of σ = blur / 2 is spent by 3σ.
             let spread = s.blur * 1.5 + 1

@@ -1,5 +1,7 @@
 //! Drags from outside the app over the displayed tree: files, plain text and
 //! a link (LLP 1069.010 D1, LLP 1094.001 D1).
+mod hover;
+
 use super::*;
 use exact_kernel::NodeKey;
 use exact_plan::EventKind;
@@ -73,9 +75,11 @@ pub(super) struct DragIn {
     /// The last pending drop's number, kept across a new plan so that no
     /// copy that arrives late lands on a drop of the new one.
     last: u32,
-    /// While a drop is released behind earlier ones (`drop_released_behind`),
+    /// While a drop is released behind earlier ones (`claim_drop_behind`),
     /// the newest of them: what is queued meanwhile waits for them to land.
     behind: Option<u32>,
+    /// An adapter is securing the pending reads. No release callback may run yet.
+    claiming: bool,
     /// Whether the drag is the platform's, which the host reports: only it
     /// scrolls a scroller it is held near (LLP 1094.000 D15), not the
     /// agent's `dragenter`, which holds still until the next step.
@@ -124,7 +128,16 @@ pub(super) struct DragIn {
 struct Member {
     key: NodeKey,
     entered: bool,
+    heard: bool,
+    exit: Option<ExitVisit>,
     over: Option<Over>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ExitVisit {
+    view: ViewId,
+    root: NodeKey,
+    record: Record,
 }
 
 /// What a drag offers: whether it carries files, which decides whether an
@@ -169,6 +182,9 @@ struct Sent {
     drop: Option<u32>,
     after: Option<u32>,
     record: Option<Record>,
+    retiring: Option<ExitVisit>,
+    /// A release can close a visit already heard even while earlier drops hold other enters.
+    release_leave: bool,
 }
 
 impl DragIn {
@@ -198,38 +214,50 @@ impl DragIn {
             drop,
             after: self.behind,
             record: None,
+            retiring: None,
+            release_leave: false,
         });
     }
 
     /// `key` heard no enter of the drag under way, or of pending drop
     /// `drop`, after all, so it hears no leave of that one either; another's
     /// is still owed.
-    fn unentered(&mut self, key: NodeKey, drop: Option<u32>) {
-        let chain = match drop {
-            None => Some(&mut self.chain),
+    fn unentered(&mut self, key: NodeKey, drop: Option<u32>, mut discard: impl FnMut(ViewId)) {
+        let visit = match drop {
+            None => self.chain.iter_mut().find(|m| m.key == key),
             Some(id) => self
                 .pending
                 .iter_mut()
                 .find(|p| p.id == id)
-                .map(|p| &mut p.chain),
+                .and_then(|p| p.visit.as_mut())
+                .filter(|m| m.key == key),
         };
-        for m in chain.into_iter().flatten().filter(|m| m.key == key) {
-            m.entered = false;
+        if let Some(visit) = visit {
+            visit.entered = false;
         }
-        self.outbox
-            .retain(|s| !(s.key == key && s.drop == drop && s.kind == EventKind::Dragleave));
+        self.outbox.retain(|s| {
+            let canceled = s.key == key && s.drop == drop && s.kind == EventKind::Dragleave;
+            if let Some(exit) = s.retiring.filter(|_| canceled) {
+                discard(exit.view);
+            }
+            !canceled
+        });
     }
 }
 
-/// Whether `sent` waits for a drop in `pending` to land.
+/// A synchronous drop can hold its own leaves even while other drops are pending.
 fn waits(pending: &[Pending], sent: &Sent) -> bool {
     sent.after
         .is_some_and(|after| pending.iter().any(|p| p.id <= after))
+        || (sent.kind == EventKind::Dragleave
+            && sent
+                .drop
+                .is_some_and(|id| pending.iter().any(|p| p.id == id && p.synchronous)))
 }
 
 /// A drop released before its items arrived: its target (none once the
-/// target is a new mount, LLP 1078), its record as at the release, and the
-/// chain it was over, which hears a leave if the drop is not delivered.
+/// target is a new mount, LLP 1078), its release record and the taker's
+/// hover visit. Only the taker can still be owed a leave (LLP 1094.001 D2).
 struct Pending {
     id: u32,
     target: Option<NodeKey>,
@@ -238,10 +266,8 @@ struct Pending {
     client: (f64, f64),
     point: (f32, f32),
     held: KeyModifiers,
-    chain: Vec<Member>,
-    /// Each chain node's offsets and viewport point at the release, which
-    /// the failed drop's leave carries.
-    records: Vec<(NodeKey, Record)>,
+    visit: Option<Member>,
+    synchronous: bool,
 }
 
 /// A record's offsets and viewport point, `None` for a node with no box.
@@ -340,6 +366,11 @@ impl<D: DataSource> Presenter<D> {
     /// Windows marks it (`DROPEFFECT_SCROLL`).
     pub fn drag_scrolls(&self) -> bool {
         self.drag_edge().is_some()
+    }
+
+    /// Whether a drag is over the window.
+    pub(super) fn drag_over_window(&self) -> bool {
+        self.drag_in.over
     }
 
     /// Whether a drag needs a frame: it is held near an edge, or the last
@@ -539,7 +570,7 @@ impl<D: DataSource> Presenter<D> {
     pub fn drag_dropped(&mut self, point: (f32, f32), held: KeyModifiers) {
         self.drag_at(point, held);
         self.drag_ended();
-        self.drag_take_records();
+        self.drag_take_records(true);
         self.drag_flush();
     }
 
@@ -553,34 +584,56 @@ impl<D: DataSource> Presenter<D> {
         held: KeyModifiers,
         dropped: &Dropped,
     ) -> Option<ViewId> {
-        let id = self.drop_released(point, held)?;
-        self.drop_landed(id, dropped)
+        self.dropped_lift(point, held, dropped, None)
+    }
+
+    /// Deliver an in-hand payload, including one from a drag the app started.
+    pub fn dropped_lift(
+        &mut self,
+        point: (f32, f32),
+        held: KeyModifiers,
+        dropped: &Dropped,
+        lift: Option<u32>,
+    ) -> Option<ViewId> {
+        self.drop_now(point, held, dropped, lift).taken()
+    }
+
+    fn drop_now(
+        &mut self,
+        point: (f32, f32),
+        held: KeyModifiers,
+        dropped: &Dropped,
+        lift: Option<u32>,
+    ) -> Landing {
+        let Some(id) = self.release_drop(point, held, lift, true) else {
+            return Landing::Missed;
+        };
+        self.drop_landing(id, dropped)
     }
 
     /// Release the drag at `point` while the drops pending now are about to
     /// land, as a second drop on Linux ends their wait (LLP 1094.001 D8):
-    /// this drop's target, record and chain are taken now, as
-    /// `drop_released` takes them, but its enters, and all that is queued
-    /// after them, wait for those drops to land, so their actions cannot
-    /// clear what this drag drew.
-    pub fn drop_released_behind(
+    /// this drop's target and records are taken now. New enters wait for those
+    /// drops to land so their actions cannot clear what this drag drew.
+    pub fn claim_drop_behind(
         &mut self,
         point: (f32, f32),
         held: KeyModifiers,
         lift: Option<u32>,
     ) -> Option<u32> {
         self.drag_in.behind = self.drag_in.pending.iter().map(|p| p.id).max();
-        let id = self.drop_released_lift(point, held, lift);
+        let id = self.claim_drop(point, held, lift);
         self.drag_in.behind = None;
         id
     }
 
     /// Release the drag at `point` before its items arrive, as Android's
     /// copies do (LLP 1094.001 D2): the innermost node that takes a drop
-    /// there, its record and the chain under the drag become the drop's,
-    /// which `drop_landed` delivers, and the enters this drag waited for are
-    /// heard. All of it is decided before any handler runs. The drop's
-    /// number, or None, and the drag ends, when nothing takes it.
+    /// there and its record become the drop's, which `drop_landed` delivers.
+    /// The release sends any held enters and closes every visit but the
+    /// taker's. The target and records are decided before any handler runs.
+    /// Returns None when nothing takes the drop.
+    #[cfg(test)]
     pub fn drop_released(&mut self, point: (f32, f32), held: KeyModifiers) -> Option<u32> {
         self.drop_released_lift(point, held, None)
     }
@@ -588,13 +641,49 @@ impl<D: DataSource> Presenter<D> {
     /// [`Presenter::drop_released`] of a drag the host's drop side knows as
     /// the app's own lift `lift` (LLP 1094.000 D16), whose end then waits
     /// for this drop to land.
+    #[cfg(test)]
     pub fn drop_released_lift(
         &mut self,
         point: (f32, f32),
         held: KeyModifiers,
         lift: Option<u32>,
     ) -> Option<u32> {
-        let hit = self.drag_at(point, held);
+        let id = self.claim_drop(point, held, lift);
+        self.finish_drop_release();
+        id
+    }
+
+    /// Capture the release so the adapter can secure the reads before running its handlers.
+    pub fn claim_drop(
+        &mut self,
+        point: (f32, f32),
+        held: KeyModifiers,
+        lift: Option<u32>,
+    ) -> Option<u32> {
+        assert!(
+            !self.drag_in.claiming,
+            "drop release is already being claimed"
+        );
+        self.drag_in.claiming = true;
+        self.release_drop(point, held, lift, false)
+    }
+
+    /// Run release handlers once the adapter has requested the reads.
+    pub fn finish_drop_release(&mut self) {
+        // A plan replacement resets the tracker while an adapter is obtaining its read grant.
+        if std::mem::take(&mut self.drag_in.claiming) {
+            self.drag_flush();
+        }
+    }
+
+    fn release_drop(
+        &mut self,
+        point: (f32, f32),
+        held: KeyModifiers,
+        lift: Option<u32>,
+        synchronous: bool,
+    ) -> Option<u32> {
+        let hit = self.drag_point(point, held);
         let found = self.drop_target(hit).and_then(|t| {
             let key = self.host.kernel().node(t)?.key;
             let record = self.pointer_record(t, point.0, point.1, -1, 0)?;
@@ -604,36 +693,61 @@ impl<D: DataSource> Presenter<D> {
                 (record.client_x, record.client_y),
             ))
         });
+        // Geometry can dispatch a caret reveal that renews a queued view.
+        let crossing_start = self.drag_in.outbox.len();
+        self.drag_crossings(self.drag_chain(hit));
         let Some((target, offsets, client)) = found else {
             self.drag_ended();
-            self.drag_take_records();
+            self.drag_take_records(true);
             self.drag_flush();
             return None;
         };
         self.drag_in.over = false;
         self.drag_edge_ended();
         let mut chain = std::mem::take(&mut self.drag_in.chain);
-        // A failed drop's leaves carry the release's records, taken with the rest
-        let records = chain.iter().map(|m| m.key).collect::<Vec<_>>();
-        let records = records
-            .into_iter()
-            .map(|key| (key, self.drag_record(key, point)))
-            .collect();
         self.drag_in.last += 1;
         let id = self.drag_in.last;
-        // The release's own enters are this drop's now, as its chain is
-        for sent in self.drag_in.outbox.iter_mut() {
+        let crossings = self.drag_in.outbox.split_off(crossing_start);
+        // A release can cross a sibling since the last hover. Its leave is part of the release too.
+        for sent in &mut self.drag_in.outbox {
             if sent.drop.is_none() && chain.iter().any(|m| m.key == sent.key) {
                 sent.drop = Some(id);
             }
         }
+        let (enters, leaves): (Vec<_>, Vec<_>) = crossings
+            .into_iter()
+            .partition(|sent| sent.kind == EventKind::Dragenter);
+        self.drag_in
+            .outbox
+            .extend(enters.into_iter().map(|mut sent| {
+                sent.drop = Some(id);
+                sent
+            }));
         for m in chain.iter_mut().filter(|m| !m.entered) {
             m.entered = true;
             self.drag_in
                 .send(m.key, EventKind::Dragenter, (point, held), Some(id));
         }
+        self.drag_in
+            .outbox
+            .extend(leaves.into_iter().map(|mut sent| {
+                sent.drop = Some(id);
+                sent
+            }));
+        let mut visit = None;
+        for mut m in chain {
+            if m.key == target {
+                debug_assert!(visit.is_none());
+                if let Some(exit) = m.exit.take() {
+                    self.host.runner_mut().discard_drag_visit(exit.view);
+                }
+                visit = Some(m);
+            } else {
+                self.drag_send_leave(m, (point, held), Some(id));
+            }
+        }
         // Its enters and leaves are measured now, though a drop it is released behind may hold their delivery
-        self.drag_take_records();
+        self.drag_take_records(true);
         let target = Some(target);
         self.lift_drops(id, lift);
         self.drag_in.pending.push(Pending {
@@ -643,19 +757,20 @@ impl<D: DataSource> Presenter<D> {
             client,
             point,
             held,
-            chain,
-            records,
+            visit,
+            synchronous,
         });
-        self.drag_flush();
+        if synchronous {
+            self.drag_flush();
+        }
         Some(id)
     }
 
     /// The items of pending drop `id` arrived: its files, each a `Picked`
     /// record whose `path` is a minted `doc:` handle, its text and its link go
     /// to its target if that is still the same node and still takes a drop,
-    /// which ends the drag with no leave; otherwise, or when nothing arrived,
-    /// the chain it was over hears a leave. A drag still under way then hears
-    /// the enters it waited for at the nodes under it now. The target, when
+    /// which closes its visit. A failed delivery leaves only the taker's
+    /// visit. A newer drag can then enter the taker. Returns the target when
     /// delivered.
     pub fn drop_landed(&mut self, id: u32, dropped: &Dropped) -> Option<ViewId> {
         self.drop_landing(id, dropped).taken()
@@ -731,6 +846,7 @@ impl<D: DataSource> Presenter<D> {
             .and_then(|key| self.host.kernel().node_by_key(key).map(|n| n.id))
             .filter(|&t| {
                 self.pointer_node(t, &[EventKind::Drop]) == Some(t)
+                    && !self.top_inert(t)
                     && !self.brush.region_blocks_action(t)
             });
         let files = match target {
@@ -751,24 +867,23 @@ impl<D: DataSource> Presenter<D> {
                     dropped.url.clone(),
                 )
         });
-        // The failed drop's leaves go first, ahead of what a drop released
-        // behind it holds: they can change what the drag still under way is
-        // over
-        if delivered.is_none() {
-            for m in pending.chain.iter().filter(|m| m.entered).rev() {
-                self.drag_in.outbox.push_front(Sent {
-                    key: m.key,
-                    kind: EventKind::Dragleave,
-                    point: pending.point,
-                    held: pending.held,
-                    drop: Some(id),
-                    after: None,
-                    record: pending
-                        .records
-                        .iter()
-                        .find(|(key, _)| *key == m.key)
-                        .map(|(_, r)| *r),
-                });
+        // A failed delivery closes the taker's visit before a newer enter can draw its hover.
+        if let Some(visit) = pending.visit.filter(|m| m.entered && delivered.is_none()) {
+            let leave = Sent {
+                key: visit.key,
+                kind: EventKind::Dragleave,
+                point: pending.point,
+                held: pending.held,
+                drop: Some(id),
+                after: None,
+                record: Some(Some((pending.offsets, pending.client))),
+                retiring: None,
+                release_leave: false,
+            };
+            if pending.synchronous {
+                self.drag_in.outbox.push_back(leave);
+            } else {
+                self.drag_in.outbox.push_front(leave);
             }
         }
         self.drag_flush();
@@ -837,12 +952,24 @@ impl<D: DataSource> Presenter<D> {
         for source in drag.lifting.iter_mut().filter(|s| keys.contains(&s.key)) {
             source.renewed = true;
         }
-        drag.chain.retain(|m| !keys.contains(&m.key));
-        drag.outbox.retain(|s| !keys.contains(&s.key));
+        drag.chain.retain(|m| {
+            let renewed = keys.contains(&m.key);
+            if let Some(exit) = m.exit.filter(|_| renewed) {
+                self.host.runner_mut().discard_drag_visit(exit.view);
+            }
+            !renewed
+        });
+        drag.outbox.retain(|s| {
+            let renewed = keys.contains(&s.key);
+            if let Some(exit) = s.retiring.filter(|_| renewed) {
+                self.host.runner_mut().discard_drag_visit(exit.view);
+            }
+            !renewed
+        });
         for pending in &mut drag.pending {
-            pending.chain.retain(|m| !keys.contains(&m.key));
             if pending.target.is_some_and(|k| keys.contains(&k)) {
                 pending.target = None;
+                pending.visit = None;
             }
         }
     }
@@ -953,12 +1080,9 @@ impl<D: DataSource> Presenter<D> {
             let miss = format!(
                 "view {id} took no drop: nothing under it declares `drop`, or none of its files could be opened"
             );
-            let drop = self
-                .drop_released(point, held)
-                .ok_or_else(|| miss.clone())?;
             // The landing says whether the target the release chose refused the drop, taking none once its
             // `dragenter` ran, before any of the release's leaves could change that (LLP 1094.002 D6)
-            match self.drop_landing(drop, &dropped) {
+            match self.drop_now(point, held, &dropped, None) {
                 Landing::Taken(target) => target,
                 Landing::Refused => {
                     return Ok(serde_json::json!({"error": format!("drop: refused: the target under view {id} takes no drop once its `dragenter` ran"), "refused": true}).to_string());
@@ -1013,324 +1137,6 @@ impl<D: DataSource> Presenter<D> {
     fn drag_hit(&mut self, point: (f32, f32)) -> Option<ViewId> {
         self.hit(point.0, point.1)
             .filter(|id| !self.brush.region_blocks_action(*id))
-    }
-
-    /// `hit` and its listener ancestors that hear `dragenter`, `dragover`
-    /// or `dragleave`, innermost first.
-    fn drag_chain(&self, hit: Option<ViewId>) -> Vec<NodeKey> {
-        let mut chain = Vec::new();
-        let mut at = hit;
-        while let Some(node) = at.and_then(|id| self.pointer_node(id, &HOVER)) {
-            let kernel = self.host.kernel();
-            let Some(key) = kernel.node(node).map(|n| n.key) else {
-                break;
-            };
-            chain.push(key);
-            at = self.listener_parent(kernel, node);
-        }
-        chain
-    }
-
-    /// The drag is at `point`: its chain there is recorded and its enters
-    /// and leaves queued, before any is sent. What it hit there.
-    fn drag_at(&mut self, point: (f32, f32), held: KeyModifiers) -> Option<ViewId> {
-        self.drag_in.over = true;
-        self.drag_in.point = point;
-        self.drag_in.held = held;
-        let hit = self.drag_hit(point);
-        let chain = self.drag_chain(hit);
-        self.drag_crossings(chain);
-        self.drag_in.edge = if self.drag_in.native {
-            self.drag_edge_at(point)
-        } else {
-            None
-        };
-        if self.drag_in.edge.is_none() {
-            self.drag_in.edge_clock = None;
-        }
-        hit
-    }
-
-    /// The innermost node that takes a drop over `hit`.
-    fn drop_target(&self, hit: Option<ViewId>) -> Option<ViewId> {
-        self.pointer_node(hit?, &[EventKind::Drop])
-    }
-
-    /// The drag is over `keys`, innermost first: a node it left will hear a
-    /// leave if it heard an enter, and one it came over an enter, unless a
-    /// pending drop is over that node, whose enter then waits for the drop
-    /// to land (LLP 1094.001 D2).
-    fn drag_crossings(&mut self, keys: Vec<NodeKey>) {
-        let previous = std::mem::take(&mut self.drag_in.chain);
-        let pending = &self.drag_in.pending;
-        let chain: Vec<Member> = keys
-            .into_iter()
-            .map(|key| {
-                let before = previous.iter().find(|m| m.key == key);
-                let was = before.is_some_and(|m| m.entered);
-                let waits = pending.iter().any(|p| p.chain.iter().any(|m| m.key == key));
-                Member {
-                    key,
-                    entered: was || !waits,
-                    // A node still under the drag keeps its visit, and what it last heard
-                    over: before.and_then(|m| m.over),
-                }
-            })
-            .collect();
-        let (point, held) = (self.drag_in.point, self.drag_in.held);
-        for m in previous
-            .iter()
-            .filter(|m| m.entered && !chain.iter().any(|n| n.key == m.key))
-        {
-            self.drag_in
-                .send(m.key, EventKind::Dragleave, (point, held), None);
-        }
-        for m in chain
-            .iter()
-            .filter(|m| m.entered && !previous.iter().any(|p| p.key == m.key && p.entered))
-        {
-            self.drag_in
-                .send(m.key, EventKind::Dragenter, (point, held), None);
-        }
-        self.drag_in.chain = chain;
-    }
-
-    /// The drag dropped where no node took it: the nodes under it that
-    /// waited for a pending drop hear their enter, then every one its leave.
-    fn drag_ended(&mut self) {
-        self.drag_in.over = false;
-        self.drag_edge_ended();
-        let (point, held) = (self.drag_in.point, self.drag_in.held);
-        let chain = std::mem::take(&mut self.drag_in.chain);
-        for m in chain.iter().filter(|m| !m.entered) {
-            self.drag_in
-                .send(m.key, EventKind::Dragenter, (point, held), None);
-        }
-        for m in &chain {
-            self.drag_in
-                .send(m.key, EventKind::Dragleave, (point, held), None);
-        }
-    }
-
-    /// Send the queued enters and leaves in order, each to a node still the
-    /// one it was decided for: a handler that renews, disables or hides one
-    /// runs before the next is sent. An enter goes only to a node that still
-    /// hears drags and has a box, and one that does not then hears no leave
-    /// either.
-    fn drag_flush(&mut self) {
-        // Every record this flush sends is taken before any of its handlers runs, since one may move what the next
-        // measures
-        let mut taken = 0;
-        while let Some(sent) = self.drag_in.outbox.get(taken) {
-            if waits(&self.drag_in.pending, sent) {
-                break;
-            }
-            if sent.record.is_none() {
-                let record = self.drag_record(sent.key, sent.point);
-                self.drag_in.outbox[taken].record = Some(record);
-            }
-            taken += 1;
-        }
-        loop {
-            let DragIn {
-                outbox, pending, ..
-            } = &mut self.drag_in;
-            let Some(sent) = outbox.pop_front_if(|sent| !waits(pending, sent)) else {
-                break;
-            };
-            let Some(id) = self.host.kernel().node_by_key(sent.key).map(|n| n.id) else {
-                continue;
-            };
-            let enter = sent.kind == EventKind::Dragenter;
-            // Checked again as it goes: a node an earlier handler hid has no box now
-            let boxed = self
-                .pointer_record(id, sent.point.0, sent.point.1, -1, 0)
-                .is_some();
-            let heard = boxed
-                && (!enter || self.pointer_node(id, &HOVER) == Some(id))
-                && self.drag_event(id, sent.kind, sent.record.flatten(), sent.held);
-            if enter && !heard {
-                self.drag_in.unentered(sent.key, sent.drop);
-            }
-            // An enter of the drag under way that went out, a held one included, owes the frame's look
-            if enter && heard && sent.drop.is_none() {
-                self.drag_owes_look();
-            }
-        }
-    }
-
-    /// A frame of the drag (LLP 1094.000 D18): the `dragover` records owed
-    /// and the queued enters' and leaves' records are all taken before any
-    /// handler runs, then the enters and leaves go out, then each node still
-    /// in the chain, still entered and still hearing `dragover` hears its
-    /// record when it differs from the last it heard on this visit.
-    fn drag_look(&mut self) {
-        let looked = self.drag_in.look;
-        let records = self.drag_overs_owed();
-        self.drag_flush();
-        // The enters this frame sent were looked at with it
-        if looked {
-            self.drag_in.look = false;
-        }
-        self.drag_overs_send(records);
-    }
-
-    /// The look's records: each node in the chain that is entered or about
-    /// to be, and hears `dragover`, at the latest point, with the host's
-    /// answer for it from the saved offer. None unless a look is owed.
-    fn drag_overs_owed(&mut self) -> Vec<(NodeKey, Over)> {
-        if !std::mem::take(&mut self.drag_in.look) || !self.drag_in.over || self.drag_in.paused {
-            return Vec::new();
-        }
-        let (point, held) = (self.drag_in.point, self.drag_in.held);
-        let hit = self.drag_hit(point);
-        let target = self.drop_target(hit);
-        // An Android field keeps a drag that carries no file, unless its own node takes drops (LLP 1094.001 D5)
-        let kept = !self.drag_in.offer.files
-            && cfg!(target_os = "android")
-            && hit.is_some_and(|hit| self.field_keeps_at(hit, point));
-        let members: Vec<NodeKey> = self
-            .drag_in
-            .chain
-            .iter()
-            .filter(|m| m.entered)
-            .map(|m| m.key)
-            .collect();
-        let mut records = Vec::new();
-        for key in members {
-            let Some(id) = self.host.kernel().node_by_key(key).map(|n| n.id) else {
-                continue;
-            };
-            if self.pointer_node(id, &[EventKind::Dragover]) != Some(id) {
-                continue;
-            }
-            let Some(record) = self.pointer_record(id, point.0, point.1, -1, 0) else {
-                continue;
-            };
-            let over = Over {
-                offset: (record.offset_x, record.offset_y),
-                client: (record.client_x, record.client_y),
-                held,
-                copy: self.drag_in.offer.copy && target == Some(id) && !kept,
-            };
-            records.push((key, over));
-        }
-        records
-    }
-
-    /// Each record goes to its node if it is still entered (its enter went
-    /// out, and no pending drop holds it), still hears `dragover` and heard
-    /// a different one last, each checked as it goes, so an action that
-    /// disables an ancestor or replaces a row stops that node's.
-    fn drag_overs_send(&mut self, records: Vec<(NodeKey, Over)>) {
-        for (key, over) in records {
-            let queued = self.drag_in.outbox.iter().any(|s| s.key == key);
-            let member = self
-                .drag_in
-                .chain
-                .iter()
-                .find(|m| m.key == key && m.entered);
-            if queued || member.is_none_or(|m| m.over == Some(over)) {
-                continue;
-            }
-            let Some(id) = self.host.kernel().node_by_key(key).map(|n| n.id) else {
-                continue;
-            };
-            // Checked again as it goes: a node an earlier handler hid has no box now, though its record was taken
-            let point = self.drag_in.point;
-            if self.pointer_node(id, &[EventKind::Dragover]) != Some(id)
-                || self.pointer_record(id, point.0, point.1, -1, 0).is_none()
-            {
-                continue;
-            }
-            if let Some(member) = self.drag_in.chain.iter_mut().find(|m| m.key == key) {
-                member.over = Some(over);
-            }
-            let data = DropEvent {
-                offset_x: over.offset.0,
-                offset_y: over.offset.1,
-                client_x: over.client.0,
-                client_y: over.client.1,
-                held: over.held,
-                files: Vec::new(),
-                text: String::new(),
-                url: String::new(),
-                drop_effect: if over.copy {
-                    exact_runner::DropEffect::Copy
-                } else {
-                    exact_runner::DropEffect::None
-                },
-                types: Vec::new(),
-                items: Vec::new(),
-            };
-            if let Some(error) = self.pointer_dispatch(
-                id,
-                EventKind::Dragover,
-                Event::Dragover(data),
-                self.pointer_now(),
-            ) {
-                self.host.log(error);
-            }
-        }
-    }
-
-    /// Every queued enter and leave not yet measured is measured now: a
-    /// release's, before any of its handlers runs, though a drop it is
-    /// released behind may hold their delivery.
-    fn drag_take_records(&mut self) {
-        for at in 0..self.drag_in.outbox.len() {
-            let (key, point, taken) = {
-                let sent = &self.drag_in.outbox[at];
-                (sent.key, sent.point, sent.record.is_some())
-            };
-            if !taken {
-                let record = self.drag_record(key, point);
-                self.drag_in.outbox[at].record = Some(record);
-            }
-        }
-    }
-
-    /// `key`'s offsets and viewport point at `point` as laid out now.
-    fn drag_record(&mut self, key: NodeKey, point: (f32, f32)) -> Record {
-        let id = self.host.kernel().node_by_key(key).map(|n| n.id)?;
-        let r = self.pointer_record(id, point.0, point.1, -1, 0)?;
-        Some(((r.offset_x, r.offset_y), (r.client_x, r.client_y)))
-    }
-
-    /// Send an enter or a leave, which carry no data (LLP 1094.001 D1), to
-    /// `id`, its offsets and viewport point as `drag_flush` took them, with
-    /// `held`; false when it had no box to take a record from.
-    fn drag_event(
-        &mut self,
-        id: ViewId,
-        kind: EventKind,
-        record: Option<((f64, f64), (f64, f64))>,
-        held: KeyModifiers,
-    ) -> bool {
-        let Some((offset, client)) = record else {
-            return false;
-        };
-        let data = DropEvent {
-            offset_x: offset.0,
-            offset_y: offset.1,
-            client_x: client.0,
-            client_y: client.1,
-            held,
-            files: Vec::new(),
-            text: String::new(),
-            url: String::new(),
-            drop_effect: exact_runner::DropEffect::None,
-            types: Vec::new(),
-            items: Vec::new(),
-        };
-        let event = match kind {
-            EventKind::Dragenter => Event::Dragenter(data),
-            _ => Event::Dragleave(data),
-        };
-        if let Some(error) = self.pointer_dispatch(id, kind, event, self.pointer_now()) {
-            self.host.log(error);
-        }
-        true
     }
 
     /// Send pending drop `drop` to `target` with what arrived, at the record it had at its release.

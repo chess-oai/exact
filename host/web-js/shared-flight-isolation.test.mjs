@@ -3,11 +3,12 @@
 // swapping an arm whose `sharedElement` cannot pair leaves the running view transition alone,
 // while a genuine nested handoff or Back interrupts it.
 import { expect, beforeAll, afterAll } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { webCompiler } from './module.mjs';
 import { engineTests } from '../../scripts/coverage.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const engineTest = await engineTests(['chromium']);
 

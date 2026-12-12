@@ -37,6 +37,7 @@ pub(super) fn told(words: &[i32]) -> Told {
         let (value, next) = string(words, next);
         let (hint, next) = string(words, next);
         let (test_id, next) = string(words, next);
+        let (role_description, next) = string(words, next);
         let mut at_action = next + 1;
         let actions = (0..words[next])
             .map(|_| {
@@ -70,6 +71,7 @@ pub(super) fn told(words: &[i32]) -> Told {
             value,
             hint,
             test_id,
+            role_description,
             action_owner: w[2] as ViewId,
             actions,
         });

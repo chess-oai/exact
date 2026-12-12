@@ -76,8 +76,8 @@ test('a list replacing a focused route fills after its ancestor focusout commits
   })()`);
   expect(result.windows).toEqual(Array(2).fill({port:780, filled:true, focused:false}));
   expect(result.events).toEqual(['one', 'two'].flatMap(route => [
-    {kind:'focusin', event:['link-' + route, null], attached:true},
-    {kind:'focusout', event:['link-' + route, null], attached:true},
+    {kind:'focusin', event:['link-' + route, null, false], attached:true},
+    {kind:'focusout', event:['link-' + route, null, false], attached:true},
   ]));
 }, 60_000);
 

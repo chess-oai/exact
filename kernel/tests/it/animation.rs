@@ -507,12 +507,12 @@ fn scale_presence_follows_row_changes_removal_and_reset() {
         )
         .unwrap();
         assert_eq!(k.has_scale(), scaled);
-        assert_eq!(k.has_scaled_descendant(root), scaled);
-        assert!(!k.has_scaled_descendant(k.node(2).unwrap().key));
+        assert_eq!(k.has_scroll_transform_descendant(root), scaled);
+        assert!(!k.has_scroll_transform_descendant(k.node(2).unwrap().key));
     }
     k.apply(0, 5, &[Op::DestroyView { id: 2 }]).unwrap();
     assert!(!k.has_scale());
-    assert!(!k.has_scaled_descendant(root));
+    assert!(!k.has_scroll_transform_descendant(root));
     let mut patch = StyleProps::default();
     patch
         .set_dynamic(StyleId::Scale, &StyleValue::Text("2".into()))
@@ -527,9 +527,68 @@ fn scale_presence_follows_row_changes_removal_and_reset() {
     )
     .unwrap();
     assert!(k.has_scale());
-    assert!(!k.has_scaled_descendant(root));
+    assert!(!k.has_scroll_transform_descendant(root));
     k.reset();
     assert!(!k.has_scale());
+}
+
+/// A box's and an outer `svg`'s `transform` list makes it a transformed descendant, as a scale
+/// does; inner SVG elements' (`is_svg_element()`) belong to their SVG scene and do not (LLP 1055.000 D5).
+#[test]
+fn transformed_descendants_follow_box_transform_lists() {
+    let transform = |id, value: &str| {
+        let mut patch = StyleProps::default();
+        patch
+            .set_dynamic(StyleId::Transform, &StyleValue::Text(value.into()))
+            .unwrap();
+        Op::SetStyle {
+            id,
+            patch: Box::new(patch),
+        }
+    };
+    let mut k = Kernel::with_monospace();
+    let created = [
+        NodeType::View,
+        NodeType::View,
+        NodeType::Svg,
+        NodeType::SvgRect,
+    ];
+    let mut ops: Vec<Op> = (1..)
+        .zip(created)
+        .map(|(id, node_type)| Op::CreateView { id, node_type })
+        .collect();
+    ops.extend([
+        Op::SetChildren {
+            id: 1,
+            children: vec![2, 3],
+        },
+        Op::SetChildren {
+            id: 3,
+            children: vec![4],
+        },
+        Op::AttachRoot { id: 1 },
+        transform(4, "skewX(20)"),
+    ]);
+    k.apply(0, 1, &ops).unwrap();
+    let root = k.node(1).unwrap().key;
+    assert!(!k.has_transformed_descendant(root));
+    // An outer `svg` viewport's `transform` is tracked as a transformed descendant.
+    k.apply(0, 2, &[transform(3, "translate(120,0)")]).unwrap();
+    assert!(k.has_transformed_descendant(root));
+    k.apply(0, 3, &[transform(3, "none")]).unwrap();
+    assert!(!k.has_transformed_descendant(root));
+    for (batch, value, listed) in [
+        (4, "skewX(20deg)", true),
+        (5, "none", false),
+        (6, "matrix(1, 0, 0, 1, 0, 0)", true),
+    ] {
+        k.apply(0, batch, &[transform(2, value)]).unwrap();
+        assert_eq!(k.has_transformed_descendant(root), listed, "{value}");
+        assert_eq!(k.has_scroll_transform_descendant(root), listed, "{value}");
+        assert!(!k.has_transformed_descendant(k.node(2).unwrap().key));
+    }
+    k.apply(0, 7, &[Op::DestroyView { id: 2 }]).unwrap();
+    assert!(!k.has_transformed_descendant(root));
 }
 
 /// `clip-path` keyframes (expo/exact#3616) travel under tag 30 with a typed
@@ -567,7 +626,7 @@ fn clip_keyframes_round_trip_and_malformed_payloads_are_refused() {
         w.animations(&row("to{clip-path:none}"));
         let mut bytes = w.into_vec();
         assert_eq!(bytes.pop(), Some(0), "kind 0, `none`");
-        assert_eq!(bytes.last(), Some(&30), "tag 30, `clip-path`");
+        assert_eq!(bytes.last(), Some(&31), "tag 31, `clip-path`");
         bytes
     };
     let read = |payload: &[u8]| Reader::new(&[&prefix[..], payload].concat()).animations();
@@ -624,4 +683,297 @@ fn clip_keyframes_round_trip_and_malformed_payloads_are_refused() {
     }
     assert!(read(&rounded(5.)).is_ok(), "a corner of 5px");
     assert!(read(&circle(&length(0.))).is_ok(), "a radius of 0");
+}
+
+#[test]
+fn visibility_keyframes_round_trip_and_invalid_values_are_refused() {
+    exact_kernel::style::link_all();
+    let row = |body: &str| {
+        let rule = Keyframes::parse(body).unwrap();
+        let mut a = Animations::parse("v 250ms linear forwards").unwrap();
+        assert!(a.resolve(|_| Some(&rule)).is_empty());
+        a
+    };
+    let good = row("from{visibility:visible}50%{visibility:collapse}to{visibility:hidden}");
+    assert_eq!(through_the_wire(&good), good);
+
+    // Corrupt a visibility scalar from 1.0 (`hidden`) to 3.0 -> InvalidVisibility.
+    let mut w = Writer::new();
+    w.animations(&row("to{visibility:hidden}"));
+    let mut bad = w.into_vec();
+    let tail = bad.len() - 4;
+    bad[tail..].copy_from_slice(&3.0f32.to_le_bytes());
+    assert_eq!(
+        Reader::new(&bad).animations(),
+        Err(exact_kernel::DecodeError::InvalidAnimation(
+            AnimationError::InvalidVisibility
+        ))
+    );
+}
+
+#[test]
+fn svg_scene_respects_animated_visibility_and_child_override() {
+    use exact_kernel::svg::scene::{self, Kind, Present};
+    use exact_kernel::{Dimension, NodeKey, PropId, PropValue, Visibility};
+    use exact_motion::{Property, Value};
+    struct Override(NodeKey, Value);
+    impl Present for Override {
+        fn value(&self, key: NodeKey, p: Property) -> Option<Value> {
+            (key == self.0 && p == Property::Visibility).then_some(self.1)
+        }
+    }
+    let rect_style = |vis: Option<Visibility>| {
+        let mut s = StyleProps::default();
+        s.width = Dimension::Points(20.0);
+        s.height = Dimension::Points(20.0);
+        s.mask.set(StyleId::Width);
+        s.mask.set(StyleId::Height);
+        if let Some(v) = vis {
+            s.visibility = v;
+            s.mask.set(StyleId::Visibility);
+        }
+        Box::new(s)
+    };
+    let mut k = Kernel::with_monospace();
+    k.apply(
+        0,
+        1,
+        &[
+            Op::CreateView {
+                id: 1,
+                node_type: NodeType::Svg,
+            },
+            Op::SetProp {
+                id: 1,
+                prop: PropId::ViewBox,
+                value: PropValue::Str("0 0 100 100".into()),
+            },
+            Op::CreateView {
+                id: 2,
+                node_type: NodeType::SvgGroup,
+            },
+            Op::CreateView {
+                id: 3,
+                node_type: NodeType::SvgRect,
+            },
+            Op::SetStyle {
+                id: 3,
+                patch: rect_style(None),
+            },
+            Op::CreateView {
+                id: 4,
+                node_type: NodeType::SvgRect,
+            },
+            Op::SetStyle {
+                id: 4,
+                patch: rect_style(Some(Visibility::Visible)),
+            },
+            Op::SetChildren {
+                id: 2,
+                children: vec![3, 4],
+            },
+            Op::SetChildren {
+                id: 1,
+                children: vec![2],
+            },
+            Op::AttachRoot { id: 1 },
+        ],
+    )
+    .unwrap();
+    let g_key = k.node(2).unwrap().key;
+    let svg = k.node(1).unwrap();
+    let hidden_override = Override(g_key, Value::scalar(1.0));
+    let resolved = scene::resolve(&k, &svg, (0., 0., 100., 100.), &hidden_override, false);
+    let Kind::Group(children) = &resolved.items[0].kind else {
+        panic!("expected group");
+    };
+    let Kind::Shape(inherited) = &children[0].kind else {
+        panic!("expected shape");
+    };
+    let Kind::Shape(explicit) = &children[1].kind else {
+        panic!("expected shape");
+    };
+    assert!(
+        !inherited.visible,
+        "child inherits parent group's animated hidden visibility"
+    );
+    assert!(
+        explicit.visible,
+        "explicit visibility=visible overrides hidden parent"
+    );
+}
+
+/// `transform` keyframes (LLP 1055.000 D5) travel under tag 32 with a typed
+/// 2D function list, and `transition` carries `transform` under code 33:
+/// every function kind round-trips, and counts past the bound, unknown kinds,
+/// or non-finite arguments are refused at wire decode.
+#[test]
+fn transform_keyframes_and_transitions_round_trip_and_refuse_malformed() {
+    use exact_kernel::DecodeError;
+    use exact_motion::{Property, Transitions, MAX_TRANSFORM_FUNCTIONS};
+    exact_kernel::style::link_all();
+
+    let tr = Transitions::parse("transform 250ms ease-out, opacity 500ms linear").unwrap();
+    let mut w = Writer::new();
+    w.transitions(&tr);
+    let tr_bytes = w.into_vec();
+    let decoded = Reader::new(&tr_bytes).transitions().unwrap();
+    assert_eq!(decoded, tr);
+    assert!(decoded.matching(Property::Transform).is_some());
+
+    let row = |frames: &str| {
+        let rule = Keyframes::parse(frames).unwrap();
+        let mut row = Animations::parse("k 1s linear").unwrap();
+        assert!(row.resolve(|_| Some(&rule)).is_empty());
+        row
+    };
+    for transform in [
+        "none",
+        "skewX(-3deg) scaleY(1.125)",
+        "translate(10px, -20px) rotate(45deg) scale(2, 0.5) skewY(12deg) skew(5deg, -8deg)",
+        "matrix(1, 0.25, -0.5, 1.5, 12, -8)",
+    ] {
+        let row = row(&format!(
+            "from{{transform:none}}to{{transform:{transform};opacity:0.5}}"
+        ));
+        assert_eq!(through_the_wire(&row), row, "{transform}");
+    }
+    let awning = row("from{transform:none}to{transform:skewX(-3deg) scaleY(1.06)}");
+    assert_eq!(
+        through_the_wire(&awning).0[0].keyframes.css(),
+        awning.0[0].keyframes.css()
+    );
+
+    // Bytes up to tag 32 for `to{transform:none}`.
+    let prefix = {
+        let mut w = Writer::new();
+        w.animations(&row("to{transform:none}"));
+        let mut bytes = w.into_vec();
+        assert_eq!(bytes.pop(), Some(0), "len 0, `none`");
+        assert_eq!(bytes.last(), Some(&32), "tag 32, `transform`");
+        bytes
+    };
+    let read = |payload: &[u8]| Reader::new(&[&prefix[..], payload].concat()).animations();
+    assert!(read(&[0]).is_ok());
+    let f32s = |v: &[f32]| v.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+    let refused = [
+        (
+            vec![(MAX_TRANSFORM_FUNCTIONS + 1) as u8],
+            "count past bound",
+        ),
+        (vec![1, 7], "unknown function kind 7"),
+        (
+            [&[1, 3][..], &f32s(&[f32::NAN])].concat(),
+            "non-finite rotate arg",
+        ),
+        (
+            [&[1, 4][..], &f32s(&[f32::INFINITY])].concat(),
+            "infinite skewX arg",
+        ),
+        (
+            [&[1, 0][..], &f32s(&[1., 0., 0., 1., f32::NEG_INFINITY, 0.])].concat(),
+            "infinite matrix arg",
+        ),
+    ];
+    for (payload, why) in refused {
+        assert_eq!(read(&payload), Err(DecodeError::BadAnimation), "{why}");
+    }
+}
+
+/// `Kernel::motion_sync` drives `transform` transitions, cancels them when an
+/// ancestor hides the node, and updates stacking via `paint_order`.
+#[test]
+fn transform_motion_sync_transitions_and_cancels_on_hide() {
+    use exact_kernel::motion::motion_node;
+    use exact_motion::{Engine, Property, TransformFn, TransformValue};
+    exact_kernel::style::link_all();
+
+    let mut k = Kernel::with_monospace();
+    let mut e = Engine::new();
+    let mut p_init = StyleProps::default();
+    p_init
+        .set_dynamic(
+            StyleId::Transition,
+            &StyleValue::Text("transform 1s linear".into()),
+        )
+        .unwrap();
+    let r1 = k
+        .apply(
+            0,
+            1,
+            &[
+                Op::CreateView {
+                    id: 1,
+                    node_type: NodeType::View,
+                },
+                Op::CreateView {
+                    id: 2,
+                    node_type: NodeType::View,
+                },
+                Op::AttachRoot { id: 1 },
+                Op::SetChildren {
+                    id: 1,
+                    children: vec![2],
+                },
+                Op::SetStyle {
+                    id: 2,
+                    patch: Box::new(p_init),
+                },
+            ],
+        )
+        .unwrap();
+    k.motion_sync(&r1).apply(&mut e).unwrap();
+    let node = motion_node(k.node(2).unwrap().key);
+    assert!(
+        exact_kernel::paint_order::own(k.arena(), k.node(2).unwrap().key.index).stacks,
+        "transition: transform stacks at rest (LLP 1083.000 D3)"
+    );
+
+    // Move `transform` from `none` to `skewX(-4deg) scaleY(1.25)`.
+    let mut p_move = StyleProps::default();
+    p_move
+        .set_dynamic(
+            StyleId::Transform,
+            &StyleValue::Text("skewX(-4deg) scaleY(1.25)".into()),
+        )
+        .unwrap();
+    let r2 = k
+        .apply(
+            0,
+            2,
+            &[Op::SetStyle {
+                id: 2,
+                patch: Box::new(p_move),
+            }],
+        )
+        .unwrap();
+    k.motion_sync(&r2).apply(&mut e).unwrap();
+    assert!(e.is_active(node, Property::Transform));
+    e.advance(0.5).unwrap();
+    let _ = e.frame();
+    assert_eq!(
+        e.presented_transform(node),
+        Some(TransformValue(vec![
+            TransformFn::SkewX(-2.0),
+            TransformFn::Scale(1.0, 1.125),
+        ]))
+    );
+
+    // Hiding the parent cancels the active transform transition.
+    let mut hide = StyleProps::default();
+    hide.set_dynamic(StyleId::Display, &StyleValue::Text("none".into()))
+        .unwrap();
+    let r3 = k
+        .apply(
+            0,
+            3,
+            &[Op::SetStyle {
+                id: 1,
+                patch: Box::new(hide),
+            }],
+        )
+        .unwrap();
+    k.motion_sync(&r3).apply(&mut e).unwrap();
+    assert!(!e.is_active(node, Property::Transform));
+    assert_eq!(e.presented_transform(node), None);
 }

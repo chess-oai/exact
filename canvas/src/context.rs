@@ -257,7 +257,7 @@ pub(crate) struct Inner {
     /// Gradients, patterns and images share one id space.
     pub(crate) next_id: u32,
     /// Image handles given an id in this generation.
-    pub(crate) image_ids: Vec<(String, u32)>,
+    pub(crate) image_ids: std::collections::HashMap<String, u32>,
     /// Each pattern's image handle.
     pub(crate) patterns: Vec<(u32, String)>,
     pub(crate) env: Env,

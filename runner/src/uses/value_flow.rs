@@ -180,6 +180,14 @@ impl<'a> Analyzer<'a, '_> {
     /// Returns `None` if every reachable path traps before `Return`, or
     /// `Some(v)` summarizing all reachable returned values.
     fn eval_body(&mut self, body: &'a [u8]) -> Option<AbsVal<'a>> {
+        self.eval_body_with_locals(body, Vec::new())
+    }
+
+    fn eval_body_with_locals(
+        &mut self,
+        body: &'a [u8],
+        locals: Vec<AbsVal<'a>>,
+    ) -> Option<AbsVal<'a>> {
         let mut instructions = Vec::new();
         for item in crate::vm::instructions(body) {
             let Ok(inst) = item else {
@@ -195,7 +203,10 @@ impl<'a> Analyzer<'a, '_> {
         }
 
         let mut states: Vec<Option<State<'a>>> = vec![None; instructions.len()];
-        states[0] = Some(State::default());
+        states[0] = Some(State {
+            stack: Vec::new(),
+            locals,
+        });
         let mut returned: Option<AbsVal<'a>> = None;
 
         for idx in 0..instructions.len() {
@@ -303,7 +314,40 @@ impl<'a> Analyzer<'a, '_> {
                     });
                     continue;
                 }
-                Opcode::CallFn => return Some(AbsVal::Any),
+                Opcode::CallFn => {
+                    let fn_idx = a0 as usize;
+                    let base = ins.args[1] as usize;
+                    let value = if fn_idx >= self.plan.fn_count()
+                        || self.depth >= MAX_DERIVE_DEPTH
+                        || self.visits >= MAX_DERIVE_VISITS
+                    {
+                        Some(AbsVal::Any)
+                    } else {
+                        let row = self.plan.fn_row(exact_plan::FnsId(fn_idx as u32));
+                        let arity = row.arity as usize;
+                        match base
+                            .checked_add(arity)
+                            .filter(|&end| end <= st.locals.len())
+                        {
+                            Some(end) => {
+                                let args = st.locals[base..end].to_vec();
+                                self.depth += 1;
+                                self.visits += 1;
+                                let out =
+                                    self.eval_body_with_locals(self.plan.shared(row.body), args);
+                                self.depth -= 1;
+                                out
+                            }
+                            None => return Some(AbsVal::Any),
+                        }
+                    };
+                    let Some(value) = value else {
+                        continue;
+                    };
+                    if !push_val(&mut st.stack, value) {
+                        return Some(AbsVal::Any);
+                    }
+                }
                 Opcode::LoadDerive => {
                     let Some(value) = self.eval_derive(a0 as usize) else {
                         continue;

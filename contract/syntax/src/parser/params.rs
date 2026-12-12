@@ -56,6 +56,7 @@ impl Parser {
                         ATTRIBUTES.join(", ")
                     ),
                     span: at,
+                    related: Vec::new(),
                 });
             }
             if attrs.iter().any(|a| a.name == attr) {
@@ -63,6 +64,7 @@ impl Parser {
                     id: "syntax-duplicate-declaration",
                     message: format!("param `{name}` says `{attr}` twice"),
                     span: at,
+                    related: Vec::new(),
                 });
             }
             self.expect_punct("=")?;

@@ -33,6 +33,7 @@ package final class TextArea: NSTextView {
     /// A selection the app sets is going in (`NodeView.showSelection`): it
     /// is no press's, whatever `pressing` says.
     var settingScriptSelection = false
+    var backwardRange: NSRange?
     /// The app set the selection during the press (a select on focus): the
     /// press's end keeps it where the app put it.
     var scriptedDuringPress = false
@@ -59,15 +60,30 @@ package final class TextArea: NSTextView {
     /// Its inline atoms' and task checkboxes' accessibility elements, which the field's host lists
     /// after the field, and the window and colour changes their attachments are drawn again for.
     var atomElements: [AtomElement] = []
+    var hasAtoms = false
     var taskElements: [TaskElement] = []
     var atomLook: (window: ObjectIdentifier?, tokens: [NSObjectProtocol]) = (nil, [])
     /// Where the atom under the pointer starts, and the tracking that finds it, while a kind has `:hover` paint.
     package var hoveredAtom: Int?
     var atomHover: (AnyObject, NSTrackingArea)?
     // A pill or task box is its element where assistive technology points (`atomElement(atScreen:)`).
-    package override func accessibilityHitTest(_ point: NSPoint) -> Any? { atomElement(atScreen: point) ?? super.accessibilityHitTest(point) }
+    package override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        guard owner?.held != true else { return nil }
+        return atomElement(atScreen: point) ?? super.accessibilityHitTest(point)
+    }
     // A press on a pill or task box goes to `AtomCatcher`; the arrow over one, as over a token.
-    package override func hitTest(_ point: NSPoint) -> NSView? { atomHit(point) ?? super.hitTest(point) }
+    package override func hitTest(_ point: NSPoint) -> NSView? {
+        guard owner?.held != true else { return nil }
+        return atomHit(point) ?? super.hitTest(point)
+    }
+    package override var acceptsFirstResponder: Bool {
+        guard owner?.held != true else { return false }
+        return super.acceptsFirstResponder
+    }
+    package override var canBecomeKeyView: Bool {
+        guard owner?.held != true else { return false }
+        return super.canBecomeKeyView
+    }
     package override func resetCursorRects() { super.resetCursorRects(); addAtomCursorRects() }
     // Attachments are pictures drawn for one appearance: drawn again for another.
     package override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); if markup != nil { owner?.restyleMarkup() } }
@@ -75,13 +91,13 @@ package final class TextArea: NSTextView {
         clicked = nil
         if window == nil { flushDeferredBlur() }
         super.viewDidMoveToWindow()
-        observeAtomLook(!atomElements.isEmpty || !taskElements.isEmpty)
+        observeAtomLook(hasAtoms || !taskElements.isEmpty)
     }
     // A new width rewraps the text: attachment frames, tooltips and cursor rectangles follow.
     package override func setFrameSize(_ size: NSSize) {
         let rewraps = size.width != frame.width
         super.setFrameSize(size)
-        if rewraps, !atomElements.isEmpty || !taskElements.isEmpty { atomsChanged() }
+        if rewraps, hasAtoms || !taskElements.isEmpty { atomsChanged() }
     }
     // Typed text never takes a link's, atom's or task's marks from the character before the caret.
     package override var typingAttributes: [NSAttributedString.Key: Any] {
@@ -94,7 +110,8 @@ package final class TextArea: NSTextView {
         guard let owner else { return super.focusRingMaskBounds }
         if !owner.isNativeTextControl { return convert(owner.focusRingMaskBounds, from: owner) }
         guard let scroll = owner.textAreaScroll else { return uncovered(super.focusRingMaskBounds) }
-        return uncovered(convert(scroll.bounds, from: scroll))
+        let mask = scroll.focusRingMaskBounds
+        return mask.isEmpty ? .zero : convert(mask, from: scroll)
     }
     package override func drawFocusRingMask() {
         guard let owner else { super.drawFocusRingMask(); return }
@@ -111,6 +128,10 @@ package final class TextArea: NSTextView {
         NSGraphicsContext.restoreGraphicsState()
     }
     package override var textContainerOrigin: NSPoint { nativeOrigin ?? super.textContainerOrigin }
+    private var mappingMouse = false
+    package override func convert(_ point: NSPoint, from view: NSView?) -> NSPoint {
+        spaceConverted(point, from: view, owner: owner, mapping: mappingMouse) { super.convert($0, from: $1) }
+    }
     // A press reaches the node and its ancestors as a web textarea's does
     // (`tracksPointer`); the selection is AppKit's tracking.
     package override func mouseDown(with event: NSEvent) {
@@ -125,9 +146,13 @@ package final class TextArea: NSTextView {
             inMouseDown = false
             if markup != nil { pressEnded(event) }
         }
-        guard let owner else { return super.mouseDown(with: tracked) }
-        guard let fields = owner.presenter?.fieldSelections else { return owner.tracksPointer(event) { super.mouseDown(with: tracked) } }
-        fields.pressing(owner, event) { owner.tracksPointer(event) { super.mouseDown(with: tracked) } }
+        let track = {
+            let prev = self.mappingMouse; self.mappingMouse = true; defer { self.mappingMouse = prev }
+            super.mouseDown(with: tracked)
+        }
+        guard let owner else { return track() }
+        guard let fields = owner.presenter?.fieldSelections else { return owner.tracksPointer(event, track) }
+        fields.pressing(owner, event) { owner.tracksPointer(event, track) }
     }
     /// The character a single click was on, where it was drawn as the click
     /// ended (before the restyle that showed its block's syntax), and its
@@ -143,7 +168,13 @@ package final class TextArea: NSTextView {
               event.timestamp >= clicked.timestamp,
               event.timestamp - clicked.timestamp <= NSEvent.doubleClickInterval * TimeInterval(event.clickCount - 1),
               let now = drawnOrigin(clicked.character), now != clicked.drawn else { return event }
-        let at = NSPoint(x: event.locationInWindow.x + now.x - clicked.drawn.x, y: event.locationInWindow.y + now.y - clicked.drawn.y)
+        let at: NSPoint
+        if let owner, owner.usesSpacePointerMap(for: self) {
+            let flat = owner.convert(owner.local(event.locationInWindow), to: nil)
+            at = owner.drawnPoint(owner.convert(NSPoint(x: flat.x + now.x - clicked.drawn.x, y: flat.y + now.y - clicked.drawn.y), from: nil))
+        } else {
+            at = NSPoint(x: event.locationInWindow.x + now.x - clicked.drawn.x, y: event.locationInWindow.y + now.y - clicked.drawn.y)
+        }
         return NSEvent.mouseEvent(with: event.type, location: at, modifierFlags: event.modifierFlags, timestamp: event.timestamp,
                                   windowNumber: event.windowNumber, context: nil, eventNumber: event.eventNumber,
                                   clickCount: event.clickCount, pressure: event.pressure) ?? event
@@ -151,7 +182,8 @@ package final class TextArea: NSTextView {
     /// The end of the press `event` began: its block's syntax shows.
     func pressEnded(_ event: NSEvent) {
         if event.clickCount == 1 {
-            let character = window.map { characterIndex(for: $0.convertPoint(toScreen: event.locationInWindow)) } ?? NSNotFound
+            let at = owner?.flatWindowPoint(for: event.locationInWindow, in: self) ?? event.locationInWindow
+            let character = window.map { characterIndex(for: $0.convertPoint(toScreen: at)) } ?? NSNotFound
             clicked = drawnOrigin(character).map { (character, $0, event.timestamp, event.windowNumber) }
         }
         let scripted = scriptedDuringPress, edited = editedDuringPress, keyMoved = keyMovedDuringPress
@@ -258,7 +290,7 @@ package final class TextArea: NSTextView {
         }
         guard let event = NSApp.currentEvent, event.window === window else { return false }
         if event.type == .leftMouseDragged { return true }
-        return event.type == .leftMouseDown && !isMousePoint(convert(event.locationInWindow, from: nil), in: visibleRect)
+        return event.type == .leftMouseDown && !isMousePoint(convert(owner?.flatWindowPoint(for: event.locationInWindow, in: self) ?? event.locationInWindow, from: nil), in: visibleRect)
     }
     private func deferBlurRestyle() {
         guard let markup else { return }
@@ -338,7 +370,7 @@ package final class TextArea: NSTextView {
     /// The current event if it is a press in the field.
     private var pressHere: NSEvent? {
         guard let event = NSApp.currentEvent, event.type == .leftMouseDown, event.window === window,
-              isMousePoint(convert(event.locationInWindow, from: nil), in: visibleRect) else { return nil }
+              isMousePoint(convert(owner?.flatWindowPoint(for: event.locationInWindow, in: self) ?? event.locationInWindow, from: nil), in: visibleRect) else { return nil }
         return event
     }
     /// `focus` as the web fires it: when the editor takes the focus, not at
@@ -506,6 +538,15 @@ package final class TextArea: NSTextView {
     /// AppKit posts no change while text is marked: the owner hears each one
     /// here, and a commit's steps as one (`settlingComposition`).
     package override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let markedText = (string as? NSAttributedString)?.string ?? string as? String ?? ""
+        if !hasMarkedText(), markedText.isEmpty, self.selectedRange().length == 0,
+           replacementRange.location == NSNotFound || replacementRange.length == 0 {
+            if let owner { owner.finishCompositionIfEnded(text: self.string) }
+            return
+        }
+        if !hasMarkedText(), !markedText.isEmpty {
+            guard owner?.presenter?.fieldSelections.beginComposition(owner) ?? true else { return }
+        }
         // A composition that starts over a range holding hidden source first
         // deletes what that range shows, as the editor deletes it, and then
         // composes at the resulting caret. The deletion's `input` callback may
@@ -650,9 +691,22 @@ package final class TextArea: NSTextView {
         guard let owner else { super.unmarkText(); return }
         owner.settlingComposition(self) { super.unmarkText() }
         // A commit that changes no text posts no change: paint held back
-        // while it was marked catches up here, and a `direction` that came meanwhile.
+        // while it was marked catches up here, along with a `direction` or decoration that came meanwhile.
+        owner.restyleMarkup()
         owner.restyleDecorations()
         owner.applyBaseDirection(to: self)
+        owner.applyTextAreaDecoration()
+    }
+    package override func insertText(_ string: Any, replacementRange: NSRange) {
+        // AppKit clears `markedRange` before asking `shouldChangeText` for the
+        // committing candidate; keep the composing flag active through `super`
+        // so `beforeinput`/`input` stay `insertCompositionText` and precede `compositionend`.
+        if hasMarkedText(), let selections = owner?.presenter?.fieldSelections {
+            selections.withComposition(owner) { super.insertText(string, replacementRange: replacementRange) }
+        } else {
+            super.insertText(string, replacementRange: replacementRange)
+        }
+        if !hasMarkedText(), let owner { owner.finishCompositionIfEnded(text: self.string) }
     }
 
     /// Tab and Shift-Tab move the focus, the Markdown editor's too, as the
@@ -670,7 +724,7 @@ package final class TextArea: NSTextView {
     /// Return: the app's `beforeinput` first, then the Markdown editor's
     /// list continuation, else a line break (LLP 1045 D6).
     package override func insertNewline(_ sender: Any?) {
-        guard isEditable, markup != nil, !hasMarkedText(), let owner else { super.insertNewline(sender); return }
+        guard isEditable, markup != nil, !hasMarkedText(), let owner, owner.isMarkdown else { super.insertNewline(sender); return }
         let line = {
             if !owner.formatMarkup("newline"), self.markup == nil, owner.textArea === self, self.isEditable {
                 super.insertNewline(sender)
@@ -695,7 +749,7 @@ package final class TextArea: NSTextView {
            NodeView.commandKey(event) == "c" {
             copyPlainText(nil); return true
         }
-        if markup != nil, isEditable, !hasMarkedText(),
+        if markup != nil, owner?.isMarkdown == true, isEditable, !hasMarkedText(),
            event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command {
             switch NodeView.commandKey(event) {
             case "b": return owner?.formatMarkup("bold") == true
@@ -730,7 +784,7 @@ package final class TextArea: NSTextView {
 
     @objc package func copyPlainText(_ sender: Any?) {
         guard markup != nil, selectedRange().length > 0,
-              let plain = MarkdownLink.installed?.plain(string, range: selectedRange(), atoms: owner?.props["atoms"] ?? "", faces: owner?.props["atomFaces"] ?? "", spoken: false) else { return }
+              let plain = MarkdownLink.installed?.plain(string, range: selectedRange(), atoms: owner?.props["atoms"] ?? "", faces: owner?.props["atomFaces"] ?? "", plain: owner?.isMarkdown != true, spoken: false) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(plain, forType: .string)
     }
@@ -755,13 +809,20 @@ package final class TextArea: NSTextView {
     package override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         decorations?.drawLines(in: self)
+        if !string.isEmpty, let owner, let lines = owner.fieldDrawnLines(currentColor: owner.fieldInk, force: markup != nil) {
+            drawFieldLines(lines)
+        }
         if string.isEmpty, !placeholder.isEmpty {
             let origin = textContainerOrigin
             let rect = NSRect(x: origin.x, y: origin.y, width: textContainer?.containerSize.width ?? bounds.width, height: bounds.height - origin.y)
+            let placeholderInk = placeholderColor ?? (owner?.isNativeTextControl == true ? ThemeRoles.color("placeholder", in: self, or: NSColor.placeholderTextColor) : (textColor ?? SystemColor.canvasText).withAlphaComponent(0.3))
             var attributes: [NSAttributedString.Key: Any] = [
                 .font: font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize),
-                .foregroundColor: placeholderColor ?? (owner?.isNativeTextControl == true ? ThemeRoles.color("placeholder", in: self, or: NSColor.placeholderTextColor) : (textColor ?? SystemColor.canvasText).withAlphaComponent(0.3)),
+                .foregroundColor: placeholderInk,
             ]
+            if let owner {
+                attributes.merge(owner.fieldDecorationAttributes(currentColor: placeholderInk)) { _, next in next }
+            }
             // Its lines are typed text's lines, by the line height typing takes.
             let style = (typingAttributes[.paragraphStyle] as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
             // A Markdown editor's placeholder sits at its first line's start
@@ -779,6 +840,11 @@ package final class TextArea: NSTextView {
             }
             attributes[.paragraphStyle] = style
             drawingAntialiased(owner?.drawsAntialiased == true) { (placeholder as NSString).draw(in: rect, withAttributes: attributes) }
+            if let lines = owner?.fieldDrawnLines(currentColor: placeholderInk), let context = NSGraphicsContext.current?.cgContext,
+               let font = attributes[.font] as? NSFont {
+                let shown = NSAttributedString(string: placeholder, attributes: attributes)
+                lines.stroke(FieldLines.segments(of: shown, in: rect, wraps: true), font: font, in: context)
+            }
         }
     }
 }
@@ -897,7 +963,7 @@ extension NodeView {
     func writeValue(_ value: String, into f: NSTextView, heldFilter: Bool? = nil) {
         let filtered = heldFilter ?? (presenter?.fieldSelections.inputSource == id && fieldIsTextEntry)
         if f.string.utf16.elementsEqual(value.utf16) { pendingValue = nil; return }
-        if f.hasMarkedText() { pendingFiltered = filtered; pendingValue = value; return }
+        if f.hasMarkedText() || presenter?.fieldSelections.holdsCompositionValue(self) == true { pendingFiltered = filtered; pendingValue = value; return }
         let direction = filtered ? presenter?.fieldSelections.current(self).direction : nil
         pendingValue = nil
         writingValue = true
@@ -928,12 +994,14 @@ extension NodeView {
         (f as? TextArea)?.clearClicked()
         (f as? TextArea)?.markup?.bookmark = f.selectedRange()
         restyleMarkup()
+        if f === textArea { applyTextAreaDecoration() }
     }
     func configureMarkup() {
         guard let f = textArea as? TextArea else { return }
-        if props["markup"] == "markdown" {
+        if usesAtomMarkup {
             if f.markup == nil {
                 f.markup = MarkdownLink.installed?.editor()
+                applyTextAreaDecoration()
                 claimEditorReveal()
             }
         } else if let editor = f.markup, !f.hasMarkedText() {
@@ -944,6 +1012,7 @@ extension NodeView {
             f.markup = nil
             clearEditorReveal()
             applyBaseDirection(to: f) // the field's own, which the editor's plain look does not say
+            applyTextAreaDecoration()
             f.atomsChanged()
         }
     }
@@ -973,12 +1042,12 @@ extension NodeView {
         f.drawAntialiased(drawsAntialiased)
         let native = isNativeTextControl && !fieldInCell
         textAreaScroll?.borderType = native ? .bezelBorder : .noBorder
-        textAreaScroll?.focusRingType = native && !outlineNone ? .default : .none
+        textAreaScroll?.focusRingType = native && !outlineNone && !authoredFocusOutline ? .default : .none
         textAreaScroll?.drawsBackground = native
         textAreaScroll?.backgroundColor = ThemeRoles.color("Field", in: self, or: .controlBackgroundColor)
         f.drawsBackground = native
         f.backgroundColor = ThemeRoles.color("Field", in: self, or: .textBackgroundColor)
-        f.focusRingType = outlineNone ? .none : native ? .default : .exterior
+        f.focusRingType = outlineNone || authoredFocusOutline ? .none : native ? .default : .exterior
         restyleFieldFocus()
         f.textContainerInset = native ? FieldChromeCache.textareaInset(for: effectiveAppearance, scale: pixelScale ?? 1) : .zero
         let paragraph = NSMutableParagraphStyle()
@@ -992,8 +1061,39 @@ extension NodeView {
         if isNativeTextControl { attributes[.kern] = number("letter_spacing") }
         f.textStorage?.addAttributes(attributes, range: NSRange(location: 0, length: (f.string as NSString).length))
         f.typingAttributes.merge(attributes) { _, authored in authored }
+        applyTextAreaDecoration()
         restyleMarkup()
+        f.needsDisplay = true
         layoutTextArea()
+    }
+    /// Apply or clear composed `text-decoration-*` on a `textarea`: plain fields update
+    /// storage and typing attributes (preserving selection and skipping marked IME text),
+    /// while Markdown editors keep their storage attributes intact and redraw in `draw(_:)`.
+    func applyTextAreaDecoration() {
+        guard let f = textArea, !f.hasMarkedText() else { return }
+        if (f as? TextArea)?.markup != nil {
+            f.needsDisplay = true
+            return
+        }
+        if drawsFieldLines { f.needsDisplay = true }
+        let wanted = fieldDecorationAttributes(currentColor: fieldInk)
+        let full = NSRange(location: 0, length: (f.string as NSString).length)
+        let typingMatches = Self.sameFieldDecoration(f.typingAttributes, wanted)
+        let storageMatches = f.textStorage.map { Self.attributedMatchesFieldDecoration($0, wanted) } ?? true
+        guard !typingMatches || !storageMatches else { return }
+        let selected = f.selectedRange()
+        if let storage = f.textStorage, full.length > 0 {
+            storage.beginEditing()
+            for key in Self.fieldDecorationKeys { storage.removeAttribute(key, range: full) }
+            if !wanted.isEmpty { storage.addAttributes(wanted, range: full) }
+            storage.endEditing()
+        }
+        for key in Self.fieldDecorationKeys { f.typingAttributes.removeValue(forKey: key) }
+        if !wanted.isEmpty { f.typingAttributes.merge(wanted) { _, next in next } }
+        if f.selectedRange() != selected, NSMaxRange(selected) <= full.length {
+            f.setSelectedRange(selected)
+        }
+        f.needsDisplay = true
     }
     func layoutTextArea() {
         guard let f = textArea, let scroller = textAreaScroll else { return }
@@ -1031,19 +1131,23 @@ extension NodeView {
         // What AppKit says of the app's own value going in, or of a
         // composition's commit in its steps, is not typing.
         if !disabled, !writingValue { typedText(f.string) }
+        if !writingValue, !f.hasMarkedText() { presenter?.fieldSelections.finishComposition(self, value: f.string) }
         if !writingValue { applyHeldValue(to: f) }
         configureMarkup()
         restyleMarkup()
         applyBaseDirection(to: f) // an undo brings back the attributes of the text it restores
+        applyTextAreaDecoration()
         publishMarkupSelection()
     }
     package func textDidBeginEditing(_ notification: Notification) {
         presenter?.collections.pinsChanged()
         publishMarkupSelection(force: true)
     }
-    /// A person's selection beside a hidden link destination (LLP 1045 D5).
     package func textView(_ textView: NSTextView, willChangeSelectionFromCharacterRange old: NSRange, toCharacterRange new: NSRange) -> NSRange {
-        guard let f = textView as? TextArea, let editor = f.markup, let storage = f.textStorage else { return new }
+        guard let f = textView as? TextArea else { return new }
+        if let range = f.backwardRange { return range }
+        // A person's selection beside a hidden link destination (LLP 1045 D5).
+        guard let editor = f.markup, let storage = f.textStorage else { return new }
         let edited = f.markupLength != storage.length
         f.markupLength = storage.length
         guard !edited, !editor.applying, !editor.styling, !f.changingText, !f.placingCaret, !f.hasMarkedText(),
@@ -1072,6 +1176,7 @@ extension NodeView {
         leavingFocus {
             showFieldFocus(false)
             textAreaScroll?.noteFocusRingMaskChanged()
+            presenter?.fieldSelections.endCompositionBeforeBlur(self, value: textArea?.string ?? "")
             presenter?.commitEdit(id, textArea?.string ?? "", change: handlers.contains("change"))
             presenter?.blur(id)
         }
@@ -1129,10 +1234,19 @@ extension NSTextView {
 /// `controlTextDidEndEditing`, which AppKit sends whenever the editor leaves.
 /// Its cell serves the node's ARIA attributes (`FieldCell`, Accessibility.swift).
 final class Field: NSTextField {
-    override func mouseDown(with event: NSEvent) { pressingField(delegate, event, self) { super.mouseDown(with: event) } }
+    private var mappingMouse = false
+    override func convert(_ point: NSPoint, from view: NSView?) -> NSPoint {
+        spaceConverted(point, from: view, owner: fieldOwner, mapping: mappingMouse) { super.convert($0, from: $1) }
+    }
+    override func mouseDown(with event: NSEvent) {
+        pressingField(delegate, event, self) {
+            let prev = mappingMouse; mappingMouse = true; defer { mappingMouse = prev }
+            super.mouseDown(with: event)
+        }
+    }
     /// A `type="number"` input's node: the field is AppKit's stepper (incrementor) to accessibility.
     var numberOwner: NodeView? {
-        guard let node = delegate as? NodeView, node.props["type"]?.lowercased() == "number" else { return nil }
+        guard let node = fieldOwner, node.props["type"]?.lowercased() == "number" else { return nil }
         return node
     }
     /// AppKit serves the field's protocol role and its cell's legacy attributes.
@@ -1165,7 +1279,16 @@ final class Field: NSTextField {
 /// `cut` or `paste` before it happens, for the node or an ancestor that
 /// hears one.
 final class FieldEditor: NSTextView {
-    override func mouseDown(with event: NSEvent) { pressingField(owner, event, self) { super.mouseDown(with: event) } }
+    private var mappingMouse = false
+    override func convert(_ point: NSPoint, from view: NSView?) -> NSPoint {
+        spaceConverted(point, from: view, owner: owner, mapping: mappingMouse) { super.convert($0, from: $1) }
+    }
+    override func mouseDown(with event: NSEvent) {
+        pressingField(owner, event, self) {
+            let prev = mappingMouse; mappingMouse = true; defer { mappingMouse = prev }
+            super.mouseDown(with: event)
+        }
+    }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { NodeView.countsFirstMouse(event) || super.acceptsFirstMouse(for: event) }
     override func insertTab(_ sender: Any?) {
         owner?.presenter?.flushKeyViewLoop()
@@ -1212,6 +1335,7 @@ final class FieldEditor: NSTextView {
                 MainActor.assumeIsolated {
                     guard let editor, let manager = note.object as? UndoManager, manager === editor.undoManager, let owner = editor.owner else { return }
                     owner.applyBaseDirection(to: editor)
+                    owner.applyFieldEditorDecoration(to: editor)
                 }
             })
         }
@@ -1219,7 +1343,9 @@ final class FieldEditor: NSTextView {
     }
     private var undoObservers: [NSObjectProtocol] = []
     deinit { undoObservers.forEach(NotificationCenter.default.removeObserver) }
-    var owner: NodeView? { (delegate as? NSTextField)?.delegate as? NodeView }
+    var owner: NodeView? { (delegate as? NSTextField)?.fieldOwner }
+    // Keep `FieldEditor` without a `draw(_:)` override so AppKit retains TextKit 2
+    // (`textLayoutManager != nil`); custom field decoration lines draw in `EditorLinesView`.
     override func readSelection(from pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
         guard owner?.props["type"]?.lowercased() == "number" else {
             return super.readSelection(from: pasteboard, type: type)
@@ -1230,14 +1356,23 @@ final class FieldEditor: NSTextView {
         return true
     }
     override func insertText(_ string: Any, replacementRange: NSRange) {
+        let wasMarked = hasMarkedText()
+        defer { if !hasMarkedText(), let owner { owner.finishCompositionIfEnded(text: self.string) } }
+        let commit: (Any) -> Void = { text in
+            if wasMarked, let selections = self.owner?.presenter?.fieldSelections {
+                selections.withComposition(self.owner) { super.insertText(text, replacementRange: replacementRange) }
+            } else {
+                super.insertText(text, replacementRange: replacementRange)
+            }
+        }
         guard owner?.props["type"]?.lowercased() == "number",
               let text = (string as? NSAttributedString)?.string ?? string as? String else {
-            super.insertText(string, replacementRange: replacementRange); return
+            commit(string); return
         }
-        let range = replacementRange.location == NSNotFound ? (hasMarkedText() ? markedRange() : selectedRange()) : replacementRange
+        let range = replacementRange.location == NSNotFound ? (wasMarked ? markedRange() : selectedRange()) : replacementRange
         let filtered = NumberStepping.insertion(text, in: self.string, range: range)
-        if !text.isEmpty, filtered.isEmpty, !hasMarkedText() { return }
-        super.insertText(filtered, replacementRange: replacementRange)
+        if !text.isEmpty, filtered.isEmpty, !wasMarked { return }
+        commit(filtered)
     }
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
         guard super.shouldChangeText(in: affectedCharRange, replacementString: replacementString) else { return false }
@@ -1245,6 +1380,15 @@ final class FieldEditor: NSTextView {
         return owner.presenter?.fieldSelections.shouldEdit(owner, range: affectedCharRange, replacement: replacementString ?? "", marked: hasMarkedText()) ?? true
     }
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        let markedText = (string as? NSAttributedString)?.string ?? string as? String ?? ""
+        if !hasMarkedText(), markedText.isEmpty, self.selectedRange().length == 0,
+           replacementRange.location == NSNotFound || replacementRange.length == 0 {
+            if let owner { owner.finishCompositionIfEnded(text: self.string) }
+            return
+        }
+        if !hasMarkedText(), !markedText.isEmpty {
+            guard owner?.presenter?.fieldSelections.beginComposition(owner) ?? true else { return }
+        }
         if let selections = owner?.presenter?.fieldSelections {
             selections.withComposition(owner) { super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange) }
         } else { super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange) }
@@ -1264,15 +1408,22 @@ final class FieldEditor: NSTextView {
 final class SecureField: NSSecureTextField {
     override func mouseDown(with event: NSEvent) {
         // AppKit's secure editor is its own, not the session's `FieldEditor`:
-        // a press while editing is taken here and handed to it.
+        // a press while editing is taken here and handed to it. Under a layer
+        // transform, track clicks and drags through the node's plane so
+        // `NSSecureTextView` never reads untransformed mouseUp/drag coordinates.
+        if let owner = fieldOwner, owner.usesSpacePointerMap(for: self) {
+            return pressingField(delegate, event, currentEditor() ?? self) { trackTransformedPress(event, owner: owner) }
+        }
         if let editor = currentEditor() { return pressingField(delegate, event, editor) { editor.mouseDown(with: event) } }
         pressingField(delegate, event, self) { super.mouseDown(with: event) }
     }
     override func hitTest(_ point: NSPoint) -> NSView? {
         let hit = super.hitTest(point)
         // A Control-click is a menu's: AppKit asks the hit view, the editor.
-        guard let down = NSApp.currentEvent, down.type == .leftMouseDown, !down.modifierFlags.contains(.control),
-              let editor = currentEditor() as? NSView, hit === editor || hit?.isDescendant(of: editor) == true else { return hit }
+        guard let editor = currentEditor() as? NSView, hit === editor || hit?.isDescendant(of: editor) == true else { return hit }
+        if let owner = fieldOwner, owner.usesSpacePointerMap(for: self),
+           NSApp.currentEvent?.modifierFlags.contains(.control) != true { return self }
+        guard let down = NSApp.currentEvent, down.type == .leftMouseDown, !down.modifierFlags.contains(.control) else { return hit }
         return self
     }
     // Editing, it has the focus already: the window's click must not begin it again.
@@ -1283,8 +1434,9 @@ final class SecureField: NSSecureTextField {
     override func drawFocusRingMask() { if !drawBareFieldMask(self) { super.drawFocusRingMask() } }
 }
 extension NSTextField {
+    var fieldOwner: NodeView? { delegate as? NodeView }
     var comboOwner: NodeView? {
-        guard let node = delegate as? NodeView, node.props["accessibilityRole"] == "combobox" else { return nil }
+        guard let node = fieldOwner, node.props["accessibilityRole"] == "combobox" else { return nil }
         return node
     }
     func comboboxAttribute(_ attribute: NSAccessibility.Attribute) -> Any? {
@@ -1299,44 +1451,22 @@ extension NSTextField {
 }
 /// A native search input's field (`SearchFieldCell`, NativeFieldsMac.swift).
 final class SearchField: NSSearchField {
-    override func mouseDown(with event: NSEvent) { pressingField(delegate, event, self) { super.mouseDown(with: event) } }
+    private var mappingMouse = false
+    override func convert(_ point: NSPoint, from view: NSView?) -> NSPoint {
+        spaceConverted(point, from: view, owner: fieldOwner, mapping: mappingMouse) { super.convert($0, from: $1) }
+    }
+    override func mouseDown(with event: NSEvent) {
+        pressingField(delegate, event, self) {
+            let prev = mappingMouse; mappingMouse = true; defer { mappingMouse = prev }
+            super.mouseDown(with: event)
+        }
+    }
     override func accessibilityRole() -> NSAccessibility.Role? {
         comboOwner != nil ? .comboBox : cell?.accessibilityRole() ?? super.accessibilityRole()
     }
     override class var cellClass: AnyClass? { get { SearchFieldCell.self } set {} }
     override func becomeFirstResponder() -> Bool { focused(delegate) { super.becomeFirstResponder() } }
-}
-private func bareFieldMask(_ field: NSTextField) -> NSRect? {
-    guard let owner = field.delegate as? NodeView, !owner.isNativeTextControl else { return nil }
-    return field.convert(owner.bounds, from: owner)
-}
-private func drawBareFieldMask(_ field: NSTextField) -> Bool {
-    guard let owner = field.delegate as? NodeView, !owner.isNativeTextControl else { return false }
-    let origin = field.convert(NSPoint.zero, from: owner)
-    NSGraphicsContext.saveGraphicsState()
-    (AffineTransform(translationByX: origin.x, byY: origin.y) as NSAffineTransform).concat()
-    owner.roundedPath(in: owner.bounds).fill()
-    NSGraphicsContext.restoreGraphicsState()
-    return true
-}
-/// An input's press, from its field or its editor (`tracksPointer`).
-private func pressingField(_ owner: Any?, _ event: NSEvent, _ editor: NSView, _ track: () -> Void) {
-    guard let node = owner as? NodeView else { return track() }
-    if node.pressesUntracked(editor, event) { return }
-    guard let fields = node.presenter?.fieldSelections else { return node.tracksPointer(event, track) }
-    fields.pressing(node, event) { node.tracksPointer(event, track) }
-}
-/// The field editor selects the whole value as it takes a field, which is
-/// no `select` of the person's; a selection a script set while the field
-/// had no focus is shown instead (x2apps codeedit #2).
-private func focused(_ delegate: NSTextFieldDelegate?, _ become: () -> Bool) -> Bool {
-    let owner = delegate as? NodeView, selections = owner?.presenter?.fieldSelections
-    let ok = selections?.quietly(become) ?? become()
-    if ok, let owner { selections?.focused(owner) }
-    if ok { owner?.showFieldFocus(true) }
-    // The window's one field editor still has the last field's checking.
-    if ok, let owner, let editor = owner.field?.currentEditor() as? NSTextView { owner.styleFieldEditor(editor) }
-    if ok, let owner { owner.presenter?.focus(owner.id) }
-    return ok
+    override var focusRingMaskBounds: NSRect { uncovered(bareFieldMask(self) ?? super.focusRingMaskBounds) }
+    override func drawFocusRingMask() { if !drawBareFieldMask(self) { super.drawFocusRingMask() } }
 }
 #endif

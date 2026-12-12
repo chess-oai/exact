@@ -1396,6 +1396,8 @@ fn cbrt_and_atan2_compile_evaluate_and_hint_math_idioms() {
   derive infs = `${1 / atan2(1, 1 / 0)} ${1 / atan2(-1, 1 / 0)} ${atan2(1, -1 / 0)} ${atan2(-1, -1 / 0)} ${atan2(1 / 0, 1)} ${atan2(-1 / 0, 1)} ${atan2(1 / 0, 1 / 0)} ${atan2(1 / 0, -1 / 0)} ${atan2(-1 / 0, 1 / 0)} ${atan2(-1 / 0, -1 / 0)}`
   derive nans = `${atan2(0 / 0, 1)} ${atan2(1, 0 / 0)} ${atan2(0 / 0, 0 / 0)}`
   derive oklch = `${cbrt(0.125)} ${atan2(0.05, -0.05)}`
+  derive sq = `${sqrt(9)} ${sqrt(0.25)} ${1 / sqrt(0)} ${1 / sqrt(-0)} ${sqrt(-1)} ${sqrt(1 / 0)} ${sqrt(-1 / 0)} ${sqrt(0 / 0)}`
+  derive ex = `${exp(0)} ${exp(-0)} ${exp(1 / 0)} ${1 / exp(-1 / 0)} ${exp(710)} ${1 / exp(-746)} ${exp(0 / 0)} ${exp(1)}`
   view
     column
       text `${c} ${neg} ${zeros}` testId="cbrt"
@@ -1406,6 +1408,8 @@ fn cbrt_and_atan2_compile_evaluate_and_hint_math_idioms() {
       text infs testId="infs"
       text nans testId="nans"
       text oklch testId="oklch"
+      text sq testId="sq"
+      text ex testId="ex"
 "#;
     let plan = contract::compile(src).unwrap();
     let r = Runner::boot(
@@ -1436,6 +1440,15 @@ fn cbrt_and_atan2_compile_evaluate_and_hint_math_idioms() {
     );
     assert_eq!(shown(&r, "nans"), "NaN NaN NaN");
     assert_eq!(shown(&r, "oklch"), format!("0.5 {pi34}"));
+    assert_eq!(
+        shown(&r, "sq"),
+        "3 0.5 Infinity -Infinity NaN Infinity NaN NaN"
+    );
+    let e1 = exact_motion::math::exp(1.0);
+    assert_eq!(
+        shown(&r, "ex"),
+        format!("1 1 Infinity Infinity Infinity Infinity NaN {e1}")
+    );
 
     for (expr, id, needle) in [
         ("Math.cbrt(27)", "syntax-method-call", "write `cbrt(n)`"),
@@ -1444,18 +1457,36 @@ fn cbrt_and_atan2_compile_evaluate_and_hint_math_idioms() {
             "syntax-method-call",
             "write `atan2(y, x)`",
         ),
+        ("Math.sqrt(9)", "syntax-method-call", "write `sqrt(n)`"),
+        ("Math.exp(1)", "syntax-method-call", "write `exp(n)`"),
         (
             "cbrt(\"8\")",
             "type-argument",
             "argument 1 of `cbrt` expects `number`",
         ),
+        (
+            "sqrt(\"9\")",
+            "type-argument",
+            "argument 1 of `sqrt` expects `number`",
+        ),
+        (
+            "exp(\"1\")",
+            "type-argument",
+            "argument 1 of `exp` expects `number`",
+        ),
         ("atan2(1)", "type-arity", "`atan2` takes 2"),
         ("atan2(1, 2, 3)", "type-arity", "`atan2` takes 2"),
-        ("sqrt(4)", "type-refused-idiom", "`sqrt` is not in Contract"),
+        ("sqrt(1, 2)", "type-arity", "`sqrt` takes 1"),
+        ("exp()", "type-arity", "`exp` takes 1"),
         (
-            "exp(1)",
+            "pow(2, 3)",
+            "type-refused-idiom",
+            "`pow` is not in Contract",
+        ),
+        (
+            "tan(1)",
             "type-unknown-function",
-            "`exp` is not in the stdlib roster",
+            "`tan` is not in the stdlib roster",
         ),
     ] {
         let bad = format!("component A\n  derive x = {expr}\n  view\n    text `${{x}}`\n");

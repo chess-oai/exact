@@ -14,6 +14,8 @@ pub struct CallFacts {
     pub call: Option<u64>,
     /// [`Store::web_callback`].
     pub web_callback: Option<String>,
+    /// [`Store::app_origin`].
+    pub app_origin: bool,
 }
 
 impl Store {
@@ -24,6 +26,7 @@ impl Store {
             epoch_at_zero: self.epoch_at_zero,
             call: self.call(),
             web_callback: self.web_callback.clone(),
+            app_origin: self.app_origin(),
         }
     }
 
@@ -33,5 +36,6 @@ impl Store {
         self.epoch_at_zero = facts.epoch_at_zero;
         self.set_call(facts.call);
         self.web_callback = facts.web_callback;
+        self.set_app_origin(facts.app_origin);
     }
 }

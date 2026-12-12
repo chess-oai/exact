@@ -1,10 +1,26 @@
 use crate::{DerivesRow, Opcode, Operand, Plan, PlanError};
 
 impl Plan {
-    /// The body and owner behind an at-read derive load; settled loads stay values.
+    /// The body and owner behind any unsettled derive load (cached child derive
+    /// or uncached argument thunk); settled root loads stay opaque values.
     /// Static readers use this accessor before interpreting a load as an opaque value.
     pub fn unsettled_body(&self, index: u32) -> Option<&DerivesRow> {
         self.derives.get(index as usize).filter(|row| row.unsettled)
+    }
+
+    /// The body and owner behind an uncached at-read executable row (`unsettled && !cached`),
+    /// which evaluates in its caller's budget at every read.
+    pub fn at_read_body(&self, index: u32) -> Option<&DerivesRow> {
+        self.derives
+            .get(index as usize)
+            .filter(|row| row.unsettled && !row.cached)
+    }
+
+    /// The body and owner behind a cached per-instance child derive (`unsettled && cached`).
+    pub fn cached_body(&self, index: u32) -> Option<&DerivesRow> {
+        self.derives
+            .get(index as usize)
+            .filter(|row| row.unsettled && row.cached)
     }
 
     /// Follow a body consisting of one at-read load. Shape readers receive
@@ -15,11 +31,14 @@ impl Plan {
     ) -> (&'a [u8], Option<Option<crate::ArmsId>>) {
         let mut owner = None;
         for _ in 0..64 {
-            let Some(row) = self.executable_alias(code) else {
+            if let Some(row) = self.executable_alias(code) {
+                code = self.code(row.body);
+                owner = Some(row.owner);
+            } else if let Some(body) = self.fn_alias(code) {
+                code = body;
+            } else {
                 break;
-            };
-            code = self.code(row.body);
-            owner = Some(row.owner);
+            }
         }
         (code, owner)
     }
@@ -32,6 +51,18 @@ impl Plan {
             .then(|| self.unsettled_body(u32::from_le_bytes([*a, *b, *c, *d])))?
     }
 
+    fn fn_alias(&self, code: &[u8]) -> Option<&[u8]> {
+        let [op, a, b, c, d, _b0, _b1, ret] = code else {
+            return None;
+        };
+        if *op != Opcode::CallFn as u8 || *ret != Opcode::Return as u8 {
+            return None;
+        }
+        let id = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+        let row = self.fns.get(id)?;
+        (row.value && row.arity == 0).then(|| self.shared(row.body))
+    }
+
     /// Resolve an executable alias in the frames its owner can read.
     pub fn read_code_in<'a, 'f, T>(
         &'a self,
@@ -42,13 +73,23 @@ impl Plan {
         let mut code = code;
         let mut frames = frames;
         let mut calls = 0;
-        while let Some(row) = self.executable_alias(code) {
-            calls += 1;
-            if calls > 64 {
-                return None;
+        loop {
+            if let Some(row) = self.executable_alias(code) {
+                calls += 1;
+                if calls > 64 {
+                    return None;
+                }
+                frames = self.owner_frames(frames, row.owner, &region)?;
+                code = self.code(row.body);
+            } else if let Some(body) = self.fn_alias(code) {
+                calls += 1;
+                if calls > 64 {
+                    return None;
+                }
+                code = body;
+            } else {
+                break;
             }
-            frames = self.owner_frames(frames, row.owner, &region)?;
-            code = self.code(row.body);
         }
         Some((code, frames))
     }
@@ -138,6 +179,13 @@ impl Plan {
                         table: "derives",
                         row: i as u32,
                         field: "owner",
+                    });
+                }
+                if row.cached {
+                    return Err(PlanError::BadReference {
+                        table: "derives",
+                        row: i as u32,
+                        field: "cached",
                     });
                 }
                 continue;
@@ -236,5 +284,27 @@ mod tests {
                 Err(PlanError::DeriveOrder { row: 0, .. })
             ));
         }
+    }
+
+    #[test]
+    fn settled_derives_refuse_cached_flag() {
+        let mut b = PlanBuilder::new(0, 1);
+        let ty = b.primitive(TypeKind::Number);
+        let code = b.constant(&Value::Number(1.0));
+        let row = b.derive("d", ty, code);
+        b.set_derive_cached(row, None);
+        let mut plan = b.finish().unwrap();
+        assert!(plan.cached_body(row.0).is_some());
+        assert!(plan.at_read_body(row.0).is_none());
+        assert!(plan.unsettled_body(row.0).is_some());
+        plan.derives[0].unsettled = false;
+        assert!(matches!(
+            plan.validate(),
+            Err(PlanError::BadReference {
+                table: "derives",
+                row: 0,
+                field: "cached",
+            })
+        ));
     }
 }

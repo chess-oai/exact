@@ -462,6 +462,8 @@ final class AgentReplyTests: XCTestCase {
         XCTAssertTrue(spacerMap.isEmpty)
         let stickyMap = try XCTUnwrap(boxes["stickies"] as? [String: [String: Any]])
         XCTAssertTrue(stickyMap.isEmpty)
+        let timelineMap = try XCTUnwrap(boxes["timelines"] as? [String: Any])
+        XCTAssertTrue(timelineMap.isEmpty)
         let anchorMap = try XCTUnwrap(boxes["anchors"] as? [String: [Any]])
         let stageId = try XCTUnwrap(behindIds["stage"])
         let spineId = try XCTUnwrap(behindIds["spine"])
@@ -1050,7 +1052,6 @@ final class AgentReplyTests: XCTestCase {
         var landingCallbackRuns = 0
         session.onApplyForTests = { _ in
             landingCallbackRuns += 1
-            XCTAssertNil(session.stage)
             XCTAssertTrue(session.pending.isEmpty)
             XCTAssertFalse(session.hasPublished())
             let refused = try! self.dispatch(agent, ["op": "layout", "targets": ["row"]])
@@ -1073,7 +1074,6 @@ final class AgentReplyTests: XCTestCase {
             directCallbackRuns += 1
             XCTAssertFalse(session.landing)
             XCTAssertTrue(session.insideApply)
-            XCTAssertNil(session.stage)
             XCTAssertTrue(session.pending.isEmpty)
             XCTAssertFalse(session.hasPublished())
             let refused = try! self.dispatch(agent, ["op": "layout", "targets": ["row"]])
@@ -1099,22 +1099,85 @@ final class AgentReplyTests: XCTestCase {
         let back = try rowTop()
         XCTAssertEqual(back.id, first)
         XCTAssertEqual(back.top, resting.top, accuracy: 0.5)
+    }
 
-        #if os(macOS)
-        // Under the platform's timing the press's batch stages, and the read reveals it first. An occluded window
-        // would make the page hidden, which stages at once (`stagesAtOnce`); one ordered out counts for nothing.
-        let minimumOps = StagePlan.minimumOps
-        StagePlan.minimumOps = 5
-        defer { StagePlan.minimumOps = minimumOps }
-        windows.last?.orderOut(nil)
-        session.clock = nil
-        session.apply(session.runtime.press(swap, now: session.now()))
-        XCTAssertNotNil(session.stage, "the press's batch stages")
-        let revealed = try rowTop()
-        XCTAssertNil(session.stage)
-        XCTAssertEqual(revealed.id, second)
-        XCTAssertEqual(revealed.top - resting.top, 140, accuracy: 0.5)
-        #endif
+    @MainActor
+    func testEncodeReplyPreservesCallerNonFiniteKeyAndWritesDiagnosticUnderUnusedKey() throws {
+        // Direct collision: caller's top-level `nonFinite` survives untouched.
+        let reply: [String: Any] = ["nonFinite": ["record": 1], "box": [0, 0, Double.nan, 10]]
+        let decoded = try decode(try XCTUnwrap(Agent.encodeReply(reply)))
+        XCTAssertEqual((decoded["nonFinite"] as? [String: Any])?["record"] as? Int, 1)
+        let box = try XCTUnwrap(decoded["box"] as? [Any])
+        XCTAssertEqual(box.count, 4)
+        XCTAssertTrue(box[2] is NSNull)
+        let diag = try XCTUnwrap(decoded["nonFinite_2"] as? [String: Any])
+        XCTAssertEqual(diag["reason"] as? String, Agent.nonFiniteReason)
+        XCTAssertEqual(pathStrings(try XCTUnwrap(diag["paths"] as? [[Any]])), ["box.2"])
+        XCTAssertEqual(diag["more"] as? Int, 0)
+        XCTAssertEqual(diag["counts"] as? [String: Int], ["box": 1])
+
+        // Occupied fallback keys keep incrementing until an unused key is found.
+        let chained: [String: Any] = [
+            "nonFinite": ["record": 1],
+            "nonFinite_2": "occupied",
+            "box": [Double.infinity],
+        ]
+        let chainedDecoded = try decode(try XCTUnwrap(Agent.encodeReply(chained)))
+        XCTAssertEqual((chainedDecoded["nonFinite"] as? [String: Any])?["record"] as? Int, 1)
+        XCTAssertEqual(chainedDecoded["nonFinite_2"] as? String, "occupied")
+        let chainedDiag = try XCTUnwrap(chainedDecoded["nonFinite_3"] as? [String: Any])
+        XCTAssertEqual(pathStrings(try XCTUnwrap(chainedDiag["paths"] as? [[Any]])), ["box.0"])
+
+        // A non-finite scalar inside the caller's own `nonFinite` field is sanitized in place without losing the field.
+        let nestedCollision: [String: Any] = ["nonFinite": ["metric": Double.nan, "ok": 7]]
+        let nestedDecoded = try decode(try XCTUnwrap(Agent.encodeReply(nestedCollision)))
+        let callerField = try XCTUnwrap(nestedDecoded["nonFinite"] as? [String: Any])
+        XCTAssertTrue(callerField["metric"] is NSNull)
+        XCTAssertEqual(callerField["ok"] as? Int, 7)
+        let nestedDiag = try XCTUnwrap(nestedDecoded["nonFinite_2"] as? [String: Any])
+        XCTAssertEqual(pathStrings(try XCTUnwrap(nestedDiag["paths"] as? [[Any]])), ["nonFinite.metric"])
+        XCTAssertEqual(nestedDiag["counts"] as? [String: Int], ["nonFinite": 1])
+
+        // End-to-end `AgentLink.hostState` on `op: "state"`: caller's `nonFinite` survives alongside a sibling NaN.
+        let (session, agent, _) = try boot("AGENT_PERSPECTIVE_PLAIN")
+        defer { session.destroy() }
+        AgentLink.install()
+        let savedHostState = AgentLink.hostState
+        AgentLink.hostState = { ["nonFinite": ["record": 1], "probe": Double.nan] }
+        defer { AgentLink.hostState = savedHostState }
+        let state = try dispatch(agent, ["op": "state"])
+        XCTAssertEqual((state["nonFinite"] as? [String: Any])?["record"] as? Int, 1)
+        XCTAssertTrue(state["probe"] is NSNull)
+        let stateDiag = try XCTUnwrap(state["nonFinite_2"] as? [String: Any])
+        XCTAssertEqual(stateDiag["reason"] as? String, Agent.nonFiniteReason)
+        XCTAssertEqual(pathStrings(try XCTUnwrap(stateDiag["paths"] as? [[Any]])), ["probe"])
+        XCTAssertEqual(stateDiag["counts"] as? [String: Int], ["probe": 1])
+    }
+
+    @MainActor
+    func testSaveTraceSanitizesPerspectiveBehindEyeLayout() throws {
+        let savedMeasured = FrameSampler.measured
+        FrameSampler.measured = true
+        defer { FrameSampler.measured = savedMeasured }
+
+        let (behindSession, _, _) = try boot("AGENT_PERSPECTIVE_BEHIND")
+        defer { behindSession.destroy() }
+        let behindUrl = try behindSession.saveTrace().get()
+        defer { try? FileManager.default.removeItem(at: behindUrl) }
+        let behindTrace = try decode(try Data(contentsOf: behindUrl))
+        XCTAssertNotNil(behindTrace["layout"])
+        let behindReport = try nonFiniteReport(in: behindTrace)
+        XCTAssertFalse(behindReport.paths.isEmpty)
+        XCTAssertGreaterThan(behindReport.counts["layout"] ?? 0, 0)
+        XCTAssertTrue(behindReport.paths.allSatisfy { ($0.first as? String) == "layout" })
+
+        let (plainSession, _, _) = try boot("AGENT_PERSPECTIVE_PLAIN")
+        defer { plainSession.destroy() }
+        let plainUrl = try plainSession.saveTrace().get()
+        defer { try? FileManager.default.removeItem(at: plainUrl) }
+        let plainTrace = try decode(try Data(contentsOf: plainUrl))
+        XCTAssertNotNil(plainTrace["layout"])
+        XCTAssertNil(plainTrace[Agent.nonFiniteKey])
     }
 }
 #endif

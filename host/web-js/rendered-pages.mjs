@@ -8,7 +8,8 @@ import { webCompiler } from './module.mjs';
 // The start tags of `page` that repeat an attribute, which is a parse error: the parser keeps the first and drops
 // the rest. Comments and the contents of scripts and styles are no tags.
 export function repeatedAttributes(page) {
-  const tags = page.replace(/<!--[^]*?-->|<(script|style)\b[^]*?<\/\1>/g, '').match(/<[a-z][^\s>]*(?:\s+[^\s=>]+(?:=(?:"[^"]*"|'[^']*'|[^\s>]*))?)*\s*>/gi) ?? [];
+  const stripped = page.replace(/<!--[^]*?-->|(<(script|style)\b(?:"[^"]*"|'[^']*'|[^>])*>)[^]*?<\/\2\s*>/gi, (_, open) => open ?? '');
+  const tags = stripped.match(/<[a-z][^\s>]*(?:\s+[^\s=>]+(?:=(?:"[^"]*"|'[^']*'|[^\s>]*))?)*\s*>/gi) ?? [];
   return tags.filter(tag => {
     const names = [...tag.matchAll(/\s([^\s=>]+)(?:=(?:"[^"]*"|'[^']*'|[^\s>]*))?/g)].map(([, name]) => name.toLowerCase());
     return new Set(names).size !== names.length;

@@ -1,10 +1,11 @@
 import { test, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createApp } from '../game/new.mjs';
 import { chromium } from './agent-launch.mjs';
 import * as verify from './verify.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 test('alert ends use each host\'s presented state and keep one finding', async () => {
   for (const [host, state] of [

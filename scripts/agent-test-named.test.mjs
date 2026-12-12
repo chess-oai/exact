@@ -40,4 +40,17 @@ test('A text with a value speaks for what it holds, and a text that draws nothin
   // A failure names the texts that were joined, not the run the valued text holds.
   expect(textExpectation(nodes, 'row', 'x')?.message).toBe('text of "row" is "x!", expected "x" (joined from its descendants: "x" + "!"; to assert one, give that text its own testId)');
   expect(nodeNamed(nodes, 'run')?.id).toBe(3);
+
+  // A runner row whose joined children happen to equal its `value` still lists its contributors,
+  // while a Control reading `checked` does not list descendant texts it did not join.
+  const valued = [
+    { id: 1, depth: 0, type: 'View', props: { testId: 'valued-row', value: 'x!' } },
+    { id: 2, depth: 1, type: 'Text', props: { text: 'x' } },
+    { id: 3, depth: 1, type: 'Text', props: { text: '!' } },
+    { id: 4, depth: 0, type: 'Control', props: { testId: 'toggle', checked: true } },
+    { id: 5, depth: 1, type: 'Text', props: { text: 'On' } },
+    { id: 6, depth: 1, type: 'Text', props: { text: '!' } },
+  ];
+  expect(textExpectation(valued, 'valued-row', 'y')?.message).toBe('text of "valued-row" is "x!", expected "y" (joined from its descendants: "x" + "!"; to assert one, give that text its own testId)');
+  expect(textExpectation(valued, 'toggle', 'false')?.message).toBe('text of "toggle" is "true", expected "false"');
 });

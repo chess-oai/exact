@@ -349,7 +349,7 @@ impl<D: DataSource> Runner<D> {
                 h.node.is_none_or(|id| kernel.node(id).is_some())
                     && (!h.request
                         || (!announced.is_superseded(h.ticket)
-                            && pending.iter().any(|p| p.ticket == h.ticket)))
+                            && pending.contains_ticket(h.ticket)))
             });
         self.device_holds = live;
         for hold in gone {

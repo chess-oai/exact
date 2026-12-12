@@ -1190,9 +1190,7 @@ test('a variant builds every native shell in the base workspace without rewritin
     const times = () => ['.stamp.json', 'Cargo.toml', 'Cargo.lock', 'web/src/lib.rs', 'linux/src/main.rs', 'android/src/lib.rs']
       .map(file => statSync(resolve(initial.workspace, file), { bigint: true }).mtimeNs);
     const wroteAt = times();
-    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ ...base, host: { web: {} } }));
     assert.equal(ensureShells(dir, { ...variant }).wrote, false);
-    writeFileSync(resolve(dir, 'app.json'), JSON.stringify(base));
     assert.equal(ensureShells(dir).wrote, false);
     assert.deepEqual(times(), wroteAt);
     namePlatform(dir, 'windows');
@@ -1201,6 +1199,8 @@ test('a variant builds every native shell in the base workspace without rewritin
     assert.equal(saved.variant, undefined);
     assert.equal(ensureShells(dir).wrote, true);
     assert.match(readFileSync(resolve(initial.workspace, 'windows/src/main.rs'), 'utf8'), /run_baked.*"Field Notes"/);
+    const stale = ensureShells(dir, variant);
+    assert.deepEqual([stale.wrote, stale.crates.includes('windows')], [false, true]);
     assert.equal(ensureShells(dir, readManifest(dir, 'notes')).wrote, false);
   } finally {
     if (EXACT_VARIANT === undefined) delete process.env.EXACT_VARIANT; else process.env.EXACT_VARIANT = EXACT_VARIANT;

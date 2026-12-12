@@ -4,7 +4,7 @@ use super::rgba;
 use crate::text::backgrounds::{InlineBackground, InlineBorder, InlinePaint};
 use crate::text::markup::QUIET;
 use crate::text::{Paragraph, RunPaint};
-use exact_kernel::{Kernel, NodeRef, NodeType, PropId, StyleId};
+use exact_kernel::{Kernel, NodeRef, NodeType, PropId, StyleId, ViewId};
 
 pub(super) fn focus_fragments(
     kernel: &Kernel,
@@ -77,11 +77,22 @@ pub(crate) fn text_palette(
     reveal: Option<exact_kernel::ViewId>,
     out: &mut Vec<RunPaint>,
 ) {
+    text_palette_presented(kernel, None, node, dark, reveal, out);
+}
+
+pub(crate) fn text_palette_presented(
+    kernel: &Kernel,
+    presented: Option<&dyn Fn(exact_kernel::ViewId) -> super::Presented>,
+    node: &NodeRef<'_>,
+    dark: bool,
+    reveal: Option<exact_kernel::ViewId>,
+    out: &mut Vec<RunPaint>,
+) {
     let _accent = super::accent_scope(node);
     if node.props.str(PropId::Text).is_some() {
         // A hidden run keeps its advance and paints no glyphs. The ghost's
         // `reveal` is `revealed`, so a label the wrapper hid still draws.
-        let color = if super::paints(kernel, node.id, reveal) {
+        let color = if super::visibility::paints_opt(kernel, presented, node.id, reveal) {
             rgba(node.text_color().resolve(dark))
         } else {
             [0, 0, 0, 0]
@@ -96,7 +107,7 @@ pub(crate) fn text_palette(
                 continue;
             };
             if child.node_type == NodeType::Text && child.is_shown_run() {
-                text_palette(kernel, &child, dark, reveal, out);
+                text_palette_presented(kernel, presented, &child, dark, reveal, out);
             } else if child.inline_box().is_some() {
                 // An image's run (LLP 1011.002): a box, no glyphs.
                 out.push(RunPaint {
@@ -115,17 +126,20 @@ pub(crate) fn text_palette(
 /// own are its box's, painted with the box.
 pub(super) fn text_backgrounds(
     kernel: &Kernel,
+    presented: Option<&dyn Fn(exact_kernel::ViewId) -> super::Presented>,
     node: &NodeRef<'_>,
     dark: bool,
     reveal: Option<exact_kernel::ViewId>,
 ) -> Vec<Option<InlineBackground>> {
     let mut out = Vec::new();
-    collect_backgrounds(kernel, node, None, false, dark, reveal, &mut out);
+    collect_backgrounds(kernel, presented, node, None, false, dark, reveal, &mut out);
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_backgrounds(
     kernel: &Kernel,
+    presented: Option<&dyn Fn(exact_kernel::ViewId) -> super::Presented>,
     node: &NodeRef<'_>,
     inherited: Option<InlineBackground>,
     has_clone: bool,
@@ -224,7 +238,7 @@ fn collect_backgrounds(
                 let child_clone = has_clone
                     || child.style.rare.box_decoration_break
                         == exact_kernel::BoxDecorationBreak::Clone;
-                let own = super::paints(kernel, child.id, reveal)
+                let own = super::visibility::paints_opt(kernel, presented, child.id, reveal)
                     .then(|| own(&child))
                     .flatten()
                     .map(|mut own| {
@@ -235,7 +249,16 @@ fn collect_backgrounds(
                         own
                     });
                 let background = own.or_else(|| inherited.clone());
-                collect_backgrounds(kernel, &child, background, child_clone, dark, reveal, out);
+                collect_backgrounds(
+                    kernel,
+                    presented,
+                    &child,
+                    background,
+                    child_clone,
+                    dark,
+                    reveal,
+                    out,
+                );
             }
         }
     }
@@ -276,6 +299,25 @@ pub(super) fn own_presented_color(
     moving
 }
 
+fn moving_color_of(
+    node: &NodeRef<'_>,
+    presented: &dyn Fn(ViewId) -> super::presented::Presented,
+) -> Option<[u8; 4]> {
+    if let Some(c) = presented(node.id)
+        .colors
+        .color(exact_motion::Property::Color)
+    {
+        return Some(c);
+    }
+    let source = node.source_of(StyleId::TextColor)?;
+    if source == node.id {
+        return None;
+    }
+    presented(source)
+        .colors
+        .color(exact_motion::Property::Color)
+}
+
 fn moving_color(walk: &super::Walk<'_, '_>, node: &NodeRef<'_>) -> Option<[u8; 4]> {
     // The node's own animation first; else whoever it inherits `color` from.
     if node
@@ -288,26 +330,24 @@ fn moving_color(walk: &super::Walk<'_, '_>, node: &NodeRef<'_>) -> Option<[u8; 4
             .colors
             .color(exact_motion::Property::Color);
     }
-    let source = node.source_of(StyleId::TextColor)?;
-    (walk.scene.presented)(source)
-        .colors
-        .color(exact_motion::Property::Color)
+    moving_color_of(node, walk.scene.presented)
 }
 
 /// The press colour a text shows (LLP 1061 D7), and how far: the nearest
 /// node from it up to where its `color` comes from (that node included)
 /// whose `:active` sets `color`, as CSS's `color` reaches a
 /// subtree. A text with a colour of its own takes only its own press's.
-fn pressed_ink(
-    walk: &super::Walk<'_, '_>,
+fn pressed_ink_of(
+    kernel: &exact_kernel::Kernel,
     node: &NodeRef<'_>,
+    presented: &dyn Fn(ViewId) -> super::presented::Presented,
     dark: bool,
 ) -> Option<([u8; 4], f32)> {
     let source = node.source_of(StyleId::TextColor);
     let mut at = Some(node.id);
-    while let Some(n) = at.and_then(|id| walk.scene.kernel.node(id)) {
+    while let Some(n) = at.and_then(|id| kernel.node(id)) {
         if n.style.mask.has(StyleId::PressColor) {
-            let progress = (walk.scene.presented)(n.id).press_color;
+            let progress = presented(n.id).press_color;
             if progress != 0.0 {
                 return Some((rgba(n.style.press_color.resolve(dark)), progress));
             }
@@ -318,6 +358,14 @@ fn pressed_ink(
         at = n.parent;
     }
     None
+}
+
+fn pressed_ink(
+    walk: &super::Walk<'_, '_>,
+    node: &NodeRef<'_>,
+    dark: bool,
+) -> Option<([u8; 4], f32)> {
+    pressed_ink_of(walk.scene.kernel, node, walk.scene.presented, dark)
 }
 
 /// The paragraph's run colours with presented ones applied, run by run. A
@@ -354,7 +402,12 @@ pub(super) fn presented_text_colors(
     // After presented colours and Markdown's expansion: a hidden run's ink
     // stays clear, including a colour animation on that run.
     for run in palette.iter_mut() {
-        if !super::paints(walk.scene.kernel, run.source, walk.reveal) {
+        if !super::visibility::paints_with(
+            walk.scene.kernel,
+            walk.scene.presented,
+            run.source,
+            walk.reveal,
+        ) {
             run.color = [0, 0, 0, 0];
         }
     }

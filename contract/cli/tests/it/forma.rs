@@ -585,6 +585,35 @@ fn a_role_override_has_one_value_and_a_pin_names_the_designs_axes() {
         contract::compile_path(&path).unwrap_err().id,
         "forma-role-axis"
     );
+    // One colour, as the hosts are given it in each scheme, is one value,
+    // carried as the default's: written two ways, or a mode under the dark
+    // scheme that gives the default's own colour.
+    for (axis, default, night, carried) in [
+        (
+            "",
+            "rgb(0 136 255 / 0.5)",
+            "rgb(0 136 255 / 50%)",
+            "rgb(0 136 255 / 0.5)",
+        ),
+        ("", "#ff0000", "hsl(0 100% 50%)", "#ff0000ff"),
+        ("", "hsl(120 0% 100%)", "#ffffff", "hsl(120 0% 100%)"),
+        ("  under scheme=dark", "#000000", "#000000", "#000000ff"),
+    ] {
+        std::fs::write(
+            path.with_file_name("app.forma"),
+            format!("forma t\n\naxes\n  palette = paper | night{axis}\n\ntheme\n  CanvasText = {default}\n    when palette=night: {night}\n"),
+        )
+        .unwrap();
+        let plan = contract::compile_path(&path).unwrap();
+        let row = (plan.theme.iter())
+            .find(|t| plan.str(t.name).eq_ignore_ascii_case("canvastext"))
+            .unwrap();
+        assert_eq!(
+            (plan.str(row.value), row.slices.len),
+            (carried, 0),
+            "{night}"
+        );
+    }
     for pin in [
         "dark-style=grey",
         "contrast=high",

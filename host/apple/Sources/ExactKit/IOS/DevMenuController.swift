@@ -33,7 +33,7 @@ final class DevMenuController: UITableViewController {
         tableView.estimatedRowHeight = 56
         tableView.cellLayoutMarginsFollowReadableWidth = true
         tableView.accessibilityIdentifier = "exact.host.dev-menu"
-        cardObserver = NotificationCenter.default.addObserver(forName: FrameHealthOverlay.visibilityChanged, object: nil, queue: .main) {
+        cardObserver = NotificationCenter.default.addObserver(forName: FrameHealthLink.visibilityChanged, object: nil, queue: .main) {
             [weak self] _ in self?.rebuild()
         }
         rebuild()
@@ -70,13 +70,13 @@ final class DevMenuController: UITableViewController {
     }
 
     /// The one frame-health command: checked while the card shows, dimmed where the card cannot read, with a tap that says why
-    static func frameHealth(_ health: FrameHealth?, container: Bool) -> Command {
+    static func frameHealth(_ health: (any FrameHealthHosting)?, container: Bool) -> Command {
         let visible = health?.hudVisible ?? false
         let unavailable = !container ? (title: "Frame Health Is Unavailable",
             message: "This app's host gives the developer menu no place for the frame-health card. A host that embeds Exact passes a container view as frameHealthContainer to DevMenu.install.")
             : health?.unavailableExplanation
         return Command(title: unavailable == nil ? "Frame Health" : "Frame Health Disabled", symbol: "waveform.path.ecg",
-            action: { DevMenu.frameHealthOverlay()?.setVisible(!visible) }, unavailable: unavailable, checked: unavailable == nil && visible)
+            action: { FrameHealthLink.showCard?(!visible) }, unavailable: unavailable, checked: unavailable == nil && visible)
     }
 
     override func numberOfSections(in tableView: UITableView) -> Int { groups.count }

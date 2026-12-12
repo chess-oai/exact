@@ -12,7 +12,7 @@ package struct HostBlock: Equatable {
     /// a container sizes to the content, measured as a region with the box's
     /// own percentages there cyclic (`BlockAxis::Content`, LLP 1123 D7).
     package enum Axis: Equatable {
-        case size(CGFloat), fill(CGFloat), atMost(CGFloat), fit(CGFloat), region(CGFloat), content(CGFloat), stretch(CGFloat)
+        case size(CGFloat), fill(CGFloat), atMost(CGFloat), fit(CGFloat), region(CGFloat), content(CGFloat), stretch(CGFloat), inset(CGFloat, CGFloat)
         fileprivate var wire: (length: CGFloat, policy: CGFloat) {
             switch self {
             case .size(let length): (length, 0)
@@ -22,6 +22,19 @@ package struct HostBlock: Equatable {
             case .region(let length): (length, 3)
             case .content(let length): (length, 5)
             case .stretch(let length): (length, 6)
+            case .inset(let basis, _): (basis, 7)
+            }
+        }
+        fileprivate static func fromWire(length: CGFloat, room: CGFloat, policy: UInt32) -> Axis {
+            switch policy {
+            case 0: .size(length)
+            case 2: .fit(length)
+            case 3: .region(length)
+            case 4: .fill(length)
+            case 5: .content(length)
+            case 6: .stretch(length)
+            case 7: .inset(length, room)
+            default: .atMost(length)
             }
         }
     }
@@ -99,9 +112,15 @@ extension Runtime {
         }
         for (view, shown) in shows { append([view, shown ? 14 : 15, 0, 0, 0, 0]) }
         for (view, block) in blocks {
-            let width = block?.width.wire, height = block?.height.wire
-            let lengths = [width?.length ?? 0, height?.length ?? 0, width?.policy ?? 0, height?.policy ?? 0].map { Float($0).bitPattern }
-            append([view, block == nil ? 5 : 4] + lengths + (block.map { [$0.tactic.sides] } ?? []))
+            if let block, case .inset(let basis, let room) = block.height {
+                let width = block.width.wire
+                append([view, 35, Float(width.length).bitPattern, Float(basis).bitPattern, Float(room).bitPattern,
+                        Float(width.policy).bitPattern, Float(7.0).bitPattern, block.tactic.sides, 0])
+            } else {
+                let width = block?.width.wire, height = block?.height.wire
+                let lengths = [width?.length ?? 0, height?.length ?? 0, width?.policy ?? 0, height?.policy ?? 0].map { Float($0).bitPattern }
+                append([view, block == nil ? 5 : 4] + lengths + (block.map { [$0.tactic.sides] } ?? []))
+            }
         }
         for (view, placement) in placements {
             guard let placement else {
@@ -139,6 +158,50 @@ extension Runtime {
             return HostBlock.Measurement(used: CGSize(width: f(0), height: f(1)),
                                          box: PositionArea.Measured(size: CGSize(width: f(2), height: f(3)),
                                               margins: PositionArea.Margins(top: f(4), right: f(5), bottom: f(6), left: f(7))))
+        }
+    }
+
+    /// Border-box placement, block and flip state for a block-`anchor()` popover
+    /// (`exact_measure_block` with policy 8, LLP 1021 D2).
+    package struct AnchorPlacement: Equatable {
+        package var origin: CGPoint
+        package var size: CGSize
+        package var block: HostBlock
+        package var flipped: Bool
+    }
+
+    /// Evaluates `exact_kernel::position_try::anchor::place` and the card's
+    /// viewport inline origin for `view` against `source` in `viewport`.
+    func placeAnchorPopover(_ view: UInt32, source: CGRect?, viewport: CGSize, flipped: Bool) -> AnchorPlacement? {
+        on(busy: nil) {
+            var payload = Data(capacity: 32)
+            let putU32 = { (w: UInt32) in withUnsafeBytes(of: w.littleEndian) { payload.append(contentsOf: $0) } }
+            let putF32 = { (v: CGFloat) in putU32(Float(v).bitPattern) }
+            if let source {
+                putU32(1)
+                putF32(source.origin.x); putF32(source.origin.y)
+                putF32(source.size.width); putF32(source.size.height)
+            } else {
+                putU32(0); putF32(0); putF32(0); putF32(0); putF32(0)
+            }
+            putF32(viewport.width); putF32(viewport.height)
+            putU32(flipped ? 1 : 0)
+            let written = write(payload)
+            let len = exact_measure_block(rt, view, 0, 0, 8, UInt32(written), 0)
+            guard len == 44, let out = UnsafeRawPointer(exact_out(rt)) else { return nil }
+            let u = { (i: Int) in UInt32(littleEndian: out.loadUnaligned(fromByteOffset: 4 * i, as: UInt32.self)) }
+            let f = { (i: Int) in CGFloat(Float(bitPattern: u(i))) }
+            let block = HostBlock(
+                width: HostBlock.Axis.fromWire(length: f(4), room: 0, policy: u(5)),
+                height: HostBlock.Axis.fromWire(length: f(6), room: f(7), policy: u(8)),
+                tactic: HostBlock.Tactic(sides: u(9))
+            )
+            return AnchorPlacement(
+                origin: CGPoint(x: f(0), y: f(1)),
+                size: CGSize(width: f(2), height: f(3)),
+                block: block,
+                flipped: u(10) != 0
+            )
         }
     }
 

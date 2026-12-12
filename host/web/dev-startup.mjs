@@ -134,3 +134,7 @@ export function claimDevLoop(dir, target) {
   url(null);
   return {url, close};
 }
+
+/** Insert the wasm dev loop's generation meta and dev.js around either glue.js or an interaction-activated document-glue.js. */
+export const injectWasmDevScripts = (html, first) =>
+  html.replace(/<script type="module" src="\.\/(?:document-)?glue\.js"><\/script>/, tag => `${first}${tag}\n<script type="module" src="./dev.js"></script>`);

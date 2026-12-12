@@ -925,10 +925,14 @@ fn the_system_back_activates_an_authored_back_control_as_a_press_does() {
     assert_eq!(open(&p).as_deref(), Some("dpm"));
 }
 
+/// Escape, Back (the page's, and Android's for the window) and a press on
+/// the backdrop are close requests the `cancel` refuses; a shell that already
+/// dismissed the window cannot be refused. The shell sends every press on the
+/// backdrop, which is a request only while `closedby` is `any` now.
 #[test]
 fn a_shell_dismissal_fires_cancel_but_cannot_keep_the_window_open() {
-    let source = APP.replace("  state said", "  state events = \"\"\n  action cancelled\n    preventDefault()\n    events = `${events}cancel,`\n  action closed\n    events = `${events}close,`\n  state said")
-        .replace("dialog id=\"dpm\"", "dialog cancel=cancelled close=closed id=\"dpm\"")
+    let source = APP.replace("  state said", "  state events = \"\"\n  state refuse = true\n  state by = \"closerequest\"\n  action allow\n    refuse = false\n  action cancelled\n    if refuse\n      preventDefault()\n    by = \"any\"\n    events = `${events}cancel,`\n  action closed\n    events = `${events}close,`\n  state said")
+        .replace("dialog id=\"dpm\"", "dialog cancel=cancelled close=closed closedby=by id=\"dpm\"")
         .replace("text said testId=\"said\"", "text events testId=\"events\"\n      text said testId=\"said\"");
     let (mut p, error) = Presenter::boot_with_fixture_fonts(
         &crate::test_plan(&source),
@@ -941,30 +945,42 @@ fn a_shell_dismissal_fires_cancel_but_cannot_keep_the_window_open() {
     .unwrap();
     assert!(error.is_none(), "{error:?}");
     p.serve_windows(Box::new(Nothing));
+    let events = |p: &Presenter<()>| {
+        let node = p.host.kernel().node(id(p, "events")).unwrap();
+        node.text_runs()
+            .iter()
+            .map(|r| &*r.text)
+            .collect::<String>()
+    };
     invoke(&mut p, "open-dpm");
     let serial = p.surface().unwrap().serial;
+    assert!(!p.surface_outside());
+    p.surface_tool(serial, top::event::OUTSIDE, (0., 0.), 0, 0.);
+    p.run_commands(|| ());
+    assert_eq!(events(&p), "", "not a close request");
     p.key_down("Escape", 0.);
-    assert_eq!(p.surface().unwrap().serial, serial);
+    assert!(p.surface_outside(), "the cancel widened closedby");
     assert!(p.system_back(0.));
+    assert_eq!(p.dispatched_back(5, serial, 0.), 1);
+    p.surface_tool(serial, top::event::OUTSIDE, (0., 0.), 0, 0.);
+    p.run_commands(|| ());
     assert_eq!(p.surface().unwrap().serial, serial);
     p.surface_tool(serial, top::event::DISMISSED, (0., 0.), 0, 0.);
     p.run_commands(|| ());
     assert!(p.surface().is_none());
     assert_eq!(p.focus(), Some(id(&p, "open-dpm")));
-    let events = p
-        .host
-        .kernel()
-        .node(id(&p, "events"))
-        .unwrap()
-        .text_runs()
-        .iter()
-        .map(|r| &*r.text)
-        .collect::<String>();
-    assert_eq!(events, "cancel,cancel,cancel,close,");
+    assert_eq!(events(&p), "cancel,".repeat(5) + "close,");
     invoke(&mut p, "open-dpm");
     let reopened = p.surface().unwrap().serial;
     p.surface_tool(serial, top::event::DISMISSED, (0., 0.), 0, 0.);
     assert_eq!(p.surface().unwrap().serial, reopened);
+    // Unrefused, the backdrop's request closes the window.
+    p.host.runner_mut().act("allow", vec![]).unwrap();
+    assert!(p.after_commit().is_none());
+    p.surface_tool(reopened, top::event::OUTSIDE, (0., 0.), 0, 0.);
+    p.run_commands(|| ());
+    assert!(p.surface().is_none());
+    assert_eq!(events(&p), "cancel,".repeat(5) + "close,cancel,close,");
 }
 
 /// LLP 1021 D2: a row of the shell's menu chosen by a touch hears where the
@@ -1253,19 +1269,20 @@ component App
 
     p.tap(id(&p, "show-card")).unwrap();
     p.run_commands(|| ());
+    let card = {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_id("card")[0]).unwrap().id
+    };
     assert_eq!(p.alert_root(), Some(dialog), "the dialog stays open");
-    assert_eq!(
-        p.host().runner().slot("cardOpen"),
-        Some(&Value::Bool(false))
-    );
+    assert_eq!(p.alert_roots(), vec![dialog, card]);
+    assert_eq!(p.host().runner().slot("cardOpen"), Some(&Value::Bool(true)));
     assert_eq!(
         p.host().runner().slot("cardToggles"),
-        Some(&Value::Number(2.))
+        Some(&Value::Number(1.))
     );
     assert!(
-        (p.host().runner().journal())
-            .any(|l| l.contains("popover \"card\" refused: an alert or a modal dialog is open")),
-        "the card is refused by name"
+        !(p.host().runner().journal()).any(|l| l.contains("popover \"card\" refused")),
+        "the painted card opens above the modal without refusal"
     );
 
     p.tap(id(&p, "choose")).unwrap();
@@ -1274,13 +1291,18 @@ component App
     assert_eq!(shown.kind, SurfaceKind::Menu);
     let titles: Vec<&str> = shown.plan.rows().map(|r| r.title.as_str()).collect();
     assert_eq!(titles, vec!["Apple"]);
+    assert_eq!(
+        p.alert_roots(),
+        vec![dialog],
+        "the dialog stays open under the menu"
+    );
     assert!(!(p.host().runner().journal()).any(|l| l.contains("popover \"list\" refused")));
 }
 
 /// On Android a painted popover's `toggle` handler runs before its shape is
 /// read even when it already holds a row: a handler that replaces the row
-/// with text leaves a card, which opens from the page and is refused by name
-/// under a modal dialog, which stays open (LLP 1035.001 D11).
+/// with text leaves a card, which opens from the page and also opens above a
+/// modal dialog while keeping the dialog open (LLP 1035.001 D11, #3179).
 #[test]
 fn a_painted_popovers_toggle_handler_runs_before_its_rows_make_it_a_menu() {
     let source = r##"component App
@@ -1338,12 +1360,12 @@ fn a_painted_popovers_toggle_handler_runs_before_its_rows_make_it_a_menu() {
     p.tap(id(&p, "define-in-dialog")).unwrap();
     p.run_commands(|| ());
     assert_eq!(p.alert_root(), Some(dialog), "the dialog stays open");
+    assert_eq!(p.alert_roots(), vec![dialog, card]);
     assert!(p.surface().is_none(), "no menu replaces the dialog");
-    assert_eq!(p.host().runner().slot("defined"), Some(&Value::Bool(false)));
+    assert_eq!(p.host().runner().slot("defined"), Some(&Value::Bool(true)));
     assert!(
-        (p.host().runner().journal())
-            .any(|l| l.contains("popover \"card\" refused: an alert or a modal dialog is open")),
-        "the card is refused by name"
+        !(p.host().runner().journal()).any(|l| l.contains("popover \"card\" refused")),
+        "no refusal logged"
     );
 }
 
@@ -1458,3 +1480,6 @@ fn eager_popover_toggle_preserves_replacement_order_and_revalidates_after_blur()
     );
     assert_eq!(p.host().runner().slot("open"), Some(&Value::Bool(false)));
 }
+
+#[path = "top_invocation_shared_id_tests.rs"]
+mod shared_id;

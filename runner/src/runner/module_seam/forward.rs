@@ -55,10 +55,12 @@ impl<D: DataSource> Runner<D> {
     /// one made before the data source is ready does (`unsent`, or its
     /// queue) and goes out with `data_ready`. A name with no implementation
     /// on this target, or one whose list the runner keeps, is the
-    /// substitute's either way and does not wait. Apple loads the app's
-    /// native module and binds its extensions in the main-thread turn after
-    /// first pixel (`prepareAppModule`, LLP 1067.000 D8). The hold ends at
-    /// the first of `bind_extensions`, `release_modules` and `data_ready`.
+    /// substitute's either way and does not wait; nor does a statement on a
+    /// target it is unsupported on, which does nothing either way (LLP
+    /// 1133.004 D5). Apple loads the app's native module and binds its
+    /// extensions in the main-thread turn after first pixel
+    /// (`prepareAppModule`, LLP 1067.000 D8). The hold ends at the first of
+    /// `bind_extensions`, `release_modules` and `data_ready`.
     pub fn hold_modules(&mut self) {
         let m = self.seams.modules;
         m.hold_modules(self);
@@ -817,6 +819,12 @@ impl<D: DataSource> Runner<D> {
         self.seams.modules.registrations_live(self)
     }
 
+    /// Release open `"raises"` registrations on bound routes as this runner ends.
+    pub(in crate::runner) fn release_dropped_registrations(&mut self) {
+        let m = self.seams.modules;
+        m.release_dropped_registrations(self)
+    }
+
     /// A refused commit's: the module readers as it found them.
     pub(in crate::runner) fn readers_restore(&mut self, saved: Readers) {
         let m = self.seams.modules;
@@ -855,5 +863,17 @@ impl<D: DataSource> Runner<D> {
     /// area (LLP 1133.025 D4).
     pub fn places_status_items(&self) -> bool {
         matches!(self.host_target(), "macos" | "windows")
+    }
+
+    /// Record committed module effects for [`Self::take_observed_module_effects`].
+    pub fn observe_module_effects(&mut self) {
+        let m = self.seams.modules;
+        m.observe_module_effects(self)
+    }
+
+    /// Drain committed module effects recorded since the last call.
+    pub fn take_observed_module_effects(&mut self) -> Vec<(String, Vec<Value>)> {
+        let m = self.seams.modules;
+        m.take_observed_module_effects(self)
     }
 }

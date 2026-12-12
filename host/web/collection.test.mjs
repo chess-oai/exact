@@ -271,9 +271,9 @@ test('collection read reuse: eligible nested correction alone reads geometry, la
     reads.clear();f.controller.commit([s]);const repeated={top:f.port.scrollTop,reads:[...reads.counts]};
     f.port.scrollTop=260;reads.clear();f.controller.commit([f.snapshot('3',{correction:{scrollSequence:seq,offset:180}})]);
     return {eligible,repeated,newer:{top:f.port.scrollTop,reads:[...reads.counts]}};})()`);
-  expect(result.eligible).toEqual({top:200,reads:[2,2,0,0]});
-  expect(result.repeated).toEqual({top:200,reads:[1,1,0,0]});
-  expect(result.newer).toEqual({top:260,reads:[1,1,0,0]});
+  expect(result.eligible).toEqual({top:200,reads:[1,1,0,0]});
+  expect(result.repeated).toEqual({top:200,reads:[0,0,0,0]});
+  expect(result.newer).toEqual({top:260,reads:[0,0,0,0]});
 });
 // Review B5: an absolute correction planned before the port resized in the same commit still lands (Apple's
 // and Linux's rule): the composer shrinks back after a send while the list follows its end.

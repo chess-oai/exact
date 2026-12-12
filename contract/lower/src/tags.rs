@@ -389,7 +389,7 @@ pub fn prop_ty(prop: PropId) -> PropTy {
 /// Whether an attribute sets style rows.
 pub fn style(name: &str) -> bool {
     // A state part's row (`:disabled opacity`, LLP 1121 D8) or `@media` row is the row it is.
-    let name = contract_syntax::media::base_attr(name);
+    let name = crate::states::row_name(name);
     matches!(
         attr(name),
         Some(AttrTarget::Styles(_) | AttrTarget::Flex | AttrTarget::Shorthand)
@@ -419,8 +419,8 @@ pub fn rows(a: &contract_syntax::Attr) -> Vec<StyleId> {
 
 /// Look up an attribute.
 pub fn attr(name: &str) -> Option<AttrTarget> {
-    if let Some(("active", row)) = contract_syntax::state::state_of(name) {
-        return crate::states::active_target(row);
+    if let Some(target) = crate::states::state_target(name) {
+        return Some(target);
     }
     if let Some(target) = crate::style_names::lookup(name) {
         return Some(target);
@@ -466,7 +466,7 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         // seek moves when the platform gives none.
         "metadata" => AttrTarget::MediaMetadata,
         "decorations" => AttrTarget::Prop(PropId::Decorations),
-        // LLP 1045.000 D3: a Markdown node's atom kinds and faces (the
+        // LLP 1045.000 D3: a text node or textarea's atom kinds and faces (the
         // lowerer's `bind_atoms` and `bind_atom_faces` read them first).
         "atoms" => AttrTarget::Prop(PropId::Atoms),
         "atomFaces" => AttrTarget::Prop(PropId::AtomFaces),
@@ -544,6 +544,7 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "intersect" => AttrTarget::Handler("intersect"),
         "intersect-margin" => AttrTarget::Prop(p("intersectMargin")),
         "reachend" => AttrTarget::Handler("reachend"),
+        "visiblerangechange" => AttrTarget::Handler("visiblerangechange"),
         "swiperight" | "swipeleft" | "swipe" | "swipe-direction" => swipe::attr(name)?,
         "refresh" => AttrTarget::Handler("refresh"),
         "scroll" => AttrTarget::Handler("scroll"),
@@ -676,7 +677,7 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "contextPopover" | "contextPreview" => AttrTarget::Prop(p(name)),
         // @ref LLP 1035.006.000 D1, D2 — a tip over the element, and whether its lesson is done.
         "tip" | "tipMessage" | "tipImage" | "tipDone" => AttrTarget::Prop(p(name)),
-        "emojiPicker" => AttrTarget::Prop(p("emojiPicker")),
+        "emojiPicker" | "keyboardDoneButton" => AttrTarget::Prop(p(name)),
         "backgroundMaterial" => AttrTarget::Prop(p("backgroundMaterial")),
         "glassGroup" => AttrTarget::Prop(p("glassGroup")),
         "glassInteractive" => AttrTarget::Prop(p("glassInteractive")),
@@ -713,6 +714,8 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "autocomplete" => AttrTarget::Prop(p("autocomplete")),
         // An image's accessible name by HTML's spelling (feed F1).
         "alt" => AttrTarget::Prop(p("accessibilityLabel")),
+        // The picture a tab bar draws for an `image` in a tab's face while its tab is selected.
+        "selected-image" => AttrTarget::Prop(p("selectedImage")),
         "autocapitalize" => AttrTarget::Prop(p("autocapitalize")),
         "autocorrect" => AttrTarget::Prop(p("autocorrect")),
         "spellcheck" => AttrTarget::Prop(p("spellcheck")),
@@ -797,6 +800,9 @@ pub fn attr(name: &str) -> Option<AttrTarget> {
         "commandfor" => AttrTarget::Prop(p("commandfor")),
         "command" => AttrTarget::Prop(p("command")),
         "aria-checked" => AttrTarget::Prop(p("accessibilityChecked")),
+        "aria-multiselectable" => AttrTarget::Prop(p("accessibilityMultiselectable")),
+        "aria-readonly" => AttrTarget::Prop(p("accessibilityReadOnly")),
+        "aria-roledescription" => AttrTarget::Prop(p("accessibilityRoleDescription")),
         // @ref LLP 1039 D6 — vertical tablists retain authored layout.
         "aria-orientation" => AttrTarget::Prop(p("accessibilityOrientation")),
         "aria-controls" => AttrTarget::Prop(p("accessibilityControls")), // LLP 1075.003 §3.7: a tab names its tabpanel.

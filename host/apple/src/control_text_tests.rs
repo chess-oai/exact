@@ -319,6 +319,104 @@ fn running_session_chrome_failure_keeps_updates_but_withholds_staged_geometry() 
 }
 
 #[test]
+fn provisional_field_layout_retry_reemits_withheld_plain_and_viewport_translates() {
+    let source = r#"component App
+  state moved = false
+  action moveIt
+    moved = true
+  view
+    column width="100%" height="100%"
+      input testId="field" aria-label="field"
+      view testId="px" width=40 height=40 translate=(moved ? "0px 35px" : "0px 0px")
+      view testId="vh" width=40 height=40 translate=(moved ? "0px 50vh" : "0px 0px")
+"#;
+    let plan = contract::compile(source).unwrap().encode();
+    let failure = std::rc::Rc::new(std::cell::Cell::new(false));
+    let (mut host, _) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(CachedChrome {
+            failure: Some(failure.clone()),
+            ..Default::default()
+        }),
+        400.,
+        200.,
+    )
+    .unwrap();
+    let native = field(&host, "field");
+    let px = field(&host, "px");
+    let vh = field(&host, "vh");
+    // Fail chrome measurement while triggering both a font change (provisional
+    // layout) and moving both plain px and viewport vh translates.
+    failure.set(true);
+    let moved = host.runner_mut().act("moveIt", vec![]).unwrap();
+    let resized_font = host
+        .runner_mut()
+        .kernel_mut()
+        .apply(
+            0,
+            10,
+            &[exact_kernel::Op::SetStyle {
+                id: native,
+                patch: Box::new({
+                    let mut s = exact_kernel::StyleProps::default();
+                    s.set_dynamic(
+                        exact_kernel::StyleId::FontSize,
+                        &exact_kernel::StyleValue::Number(31.),
+                    )
+                    .unwrap();
+                    s
+                }),
+            }],
+        )
+        .unwrap();
+    let provisional: serde_json::Value = serde_json::from_str(&host.commit_into(
+        &[
+            exact_runner::Timed {
+                at_ms: 0.,
+                receipt: moved,
+            },
+            exact_runner::Timed {
+                at_ms: 0.,
+                receipt: resized_font,
+            },
+        ],
+        None,
+        crate::batch::Batch::new(),
+    ))
+    .unwrap();
+    assert_eq!(provisional["layoutProvisional"], true, "{provisional}");
+    let has_present = |v: &serde_json::Value, id: u32, y: f64| {
+        v["ops"].as_array().unwrap().iter().any(|op| {
+            op["op"] == "present"
+                && op["id"] == id
+                && op["property"] == "translate"
+                && op["y"].as_f64().is_some_and(|got| (got - y).abs() < 1e-3)
+        })
+    };
+    assert!(
+        !provisional["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["op"] == "present" && op["property"] == "translate"),
+        "provisional failure must withhold geometry presents: {provisional}"
+    );
+    // Once chrome measurement succeeds, the retry must re-emit both withheld translates.
+    failure.set(false);
+    let settled: serde_json::Value = serde_json::from_str(&host.resize(400., 200.)).unwrap();
+    assert!(settled["error"].is_null(), "{settled}");
+    assert!(
+        has_present(&settled, px, 35.),
+        "plain px translate must be re-emitted on retry: {settled}"
+    );
+    assert!(
+        has_present(&settled, vh, 100.),
+        "viewport vh translate must be re-emitted on retry: {settled}"
+    );
+}
+
+#[test]
 fn resolved_button_geometry_has_one_measurement_and_presentation_payload() {
     use exact_kernel::{ButtonMeasure, ButtonMeasureRequest, Dimension, StyleId};
     use std::{cell::RefCell, rc::Rc};

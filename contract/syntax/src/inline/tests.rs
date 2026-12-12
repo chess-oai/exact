@@ -167,6 +167,33 @@ fn call_count(e: &Expr, wanted: &str) -> usize {
 }
 
 #[test]
+fn prop_sharing_follows_a_deep_clock_dependency_without_recursing() {
+    let mut source = String::from("fn stamp(): number = performanceNow()\ncomponent App\n");
+    for i in 0..2048 {
+        source.push_str(&format!("  derive time{i} = 1 + time{}\n", i + 1));
+    }
+    source.push_str(
+        r#"  derive time2048 = stamp()
+  view
+    Cell(value=time0 + 1)
+component Cell
+  props
+    value: number
+  view
+    text `${value}/${value}`
+"#,
+    );
+    let file = crate::parse(&source).unwrap();
+    let view = super::inline(&file).unwrap();
+    let reads = crate::Node::walk(&view)
+        .flat_map(crate::Node::exprs)
+        .flat_map(Expr::walk)
+        .filter(|e| matches!(e, Expr::Ident(name, _) if name == "time0"))
+        .count();
+    assert_eq!(reads, 2);
+}
+
+#[test]
 fn prop_sharing_keeps_handlers_and_clock_readers_inline() {
     let file = crate::parse(
         r#"fn stamp(): number = performanceNow()
@@ -225,7 +252,9 @@ component Cell
     };
     assert!(matches!(&args[0], Expr::Binary(BinOp::Add, a, b, _)
         if matches!(**a, Expr::Binary(BinOp::Mul, ..)) && matches!(**b, Expr::Binary(BinOp::Mul, ..))));
-    assert!(expressions.iter().any(|e| matches!(e, Expr::Let { .. })));
+    assert!(expressions
+        .iter()
+        .any(|e| e.walk().any(|e| matches!(e, Expr::Let { .. }))));
     let clock = expressions
         .iter()
         .find(|e| call_count(e, "performanceNow") > 0)
@@ -245,6 +274,7 @@ fn expansion_refuses_a_file_without_a_component() {
             id: "analyze-no-component",
             message: "a file needs a component".into(),
             span: Span::point(1, 1),
+            related: Vec::new(),
         };
         assert_eq!(super::expand(&file).unwrap_err(), expected);
         assert_eq!(super::expand_mapped(&file).unwrap_err(), expected);
@@ -588,6 +618,28 @@ fn prop_sharing_keeps_the_prop_as_its_value() {
 }
 
 #[test]
+fn sparse_prop_reads_bind_only_repeated_names_in_lexical_order() {
+    let span = Span::default();
+    let names = (0..512).map(|i| format!("p{i}")).collect();
+    let reads = [511, 7, 20, 511, 20].map(|i| Expr::Ident(format!("p{i}"), span));
+    let list = Expr::List(reads.into(), span);
+    let shared = super::derives::share_props(&list, &names);
+    let mut expr = &shared;
+    for expected in ["p20", "p511"] {
+        let Expr::Let {
+            name, value, body, ..
+        } = expr
+        else {
+            panic!("{shared:?}");
+        };
+        assert_eq!(name, expected);
+        assert_eq!(**value, Expr::Ident(expected.into(), span));
+        expr = body;
+    }
+    assert_eq!(expr, &list);
+}
+
+#[test]
 fn a_shared_derive_is_evaluated_exactly_where_its_readers_evaluated_it() {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let (mut shared, mut traps) = (0, 0);
@@ -721,13 +773,23 @@ component Editor
     text draft
 ";
     let unnamed = src.replace(" navigationBack=\"back\"", "");
+    let templated = src.replace("column role=kind", "column role=`tab${\"panel\"}`");
+    let prop_template = src
+        .replace("Panel(kind=\"tabpanel\"", "Panel(kind=\"panel\"")
+        .replace("column role=kind", "column role=`tab${kind}`");
     let later = unnamed.replacen(
         "    main navigationKey=`${top(nav).id}`\n      for t in nav.tabs key=t.name\n        Panel",
         "    column\n      main navigationKey=`${top(nav).id}`\n        for t in nav.tabs key=t.name\n          Panel",
         1,
     );
     assert_ne!(later, unnamed);
-    for (source, panel_arms) in [(src, 1), (&unnamed, 1), (&later, 0)] {
+    for (source, panel_arms) in [
+        (src, 1),
+        (&unnamed, 1),
+        (&templated, 1),
+        (&prop_template, 1),
+        (&later, 0),
+    ] {
         let file = crate::parse(source).unwrap();
         let plain = super::expand(&file).unwrap();
         let (typed, errors) = super::expand_typed(&file);
@@ -850,30 +912,223 @@ fn child_task_computed_delay_resolves_derives_and_substitutes_props() {
     );
 }
 
+/// Every lifted action takes only the captures it reads, so a component's
+/// handlers do not carry its whole prop list at each use (expo/exact#3935).
 #[test]
-fn empty_body_same_component_callee_receives_captures_when_not_pruned() {
+fn lifted_actions_take_only_the_captures_they_read() {
     let parsed = crate::parse(
-        "component App\n  view\n    Child(x=1)\ncomponent Child\n  props\n    x: number\n  action noop\n  action go\n    noop()\n  view\n    button \"go\" press=go\n",
+        "component App\n  state n = 0\n  view\n    Child(x=n, y=n + 1)\n    Child(x=n * 2, y=n)\ncomponent Child\n  props\n    x: number\n    y: number\n  state seen = 0\n  action noop\n  action go\n    noop()\n    seen = y\n  view\n    button \"go\" press=go\n",
     )
     .unwrap();
     let expanded = super::expand(&parsed).unwrap();
-    let noop = expanded
-        .root
-        .actions
-        .iter()
-        .find(|a| a.name.starts_with("noop#"))
-        .unwrap();
-    let go = expanded
-        .root
-        .actions
-        .iter()
-        .find(|a| a.name.starts_with("go#"))
-        .unwrap();
-    assert_eq!(noop.params.len(), 1);
-    let crate::Stmt::Call { action, args, .. } = &go.body[0] else {
-        panic!("expected call to noop, got {:?}", go.body);
+    let actions = |prefix: &str| -> Vec<_> {
+        (expanded.root.actions.iter())
+            .filter(|a| a.name.starts_with(prefix))
+            .collect()
     };
-    assert_eq!(action, &noop.name);
-    assert_eq!(args.len(), 1, "empty-body callee must receive its capture");
-    assert!(matches!(&args[0], crate::Expr::Ident(n, _) if n == &noop.params[0].name));
+    let (noops, gos) = (actions("noop#"), actions("go#"));
+    assert_eq!((noops.len(), gos.len()), (2, 2));
+    for (noop, go) in noops.iter().zip(&gos) {
+        assert!(noop.params.is_empty(), "{:?}", noop.params);
+        assert_eq!(go.params.len(), 1, "only `y` is read: {:?}", go.params);
+        let crate::Stmt::Call { action, args, .. } = &go.body[0] else {
+            panic!("expected call to noop, got {:?}", go.body);
+        };
+        assert_eq!(action, &noop.name);
+        assert!(args.is_empty());
+    }
+}
+
+#[test]
+fn forwarded_fills_restore_each_callers_providers() {
+    let file = crate::parse(
+        r#"component App
+  provide
+    label = "app"
+  view
+    Frame()
+      Label()
+component Frame
+  provide
+    label = "frame"
+  slot
+  view
+    Twice()
+      Label()
+      children
+      Label()
+component Twice
+  provide
+    label = "twice"
+  slot
+  view
+    column
+      children
+      Label()
+      children
+component Label
+  inject
+    label: string
+  view
+    text label
+"#,
+    )
+    .unwrap();
+    let view = super::inline(&file).unwrap();
+    let labels: Vec<_> = crate::Node::walk(&view)
+        .flat_map(crate::Node::exprs)
+        .filter_map(|e| match e {
+            Expr::Str(s, _) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        ["frame", "app", "frame", "twice", "frame", "app", "frame"]
+    );
+}
+
+#[test]
+fn slot_name_taken_attaches_both_lines_and_merges_without_duplicates() {
+    // Two colliding names against `provide`, plus a fill rendered at two
+    // `children` nodes (must not duplicate related entries).
+    let src = "\
+component App
+  provide
+    a = \"app\"
+    b = \"app\"
+  view
+    Twice()
+      Group()
+
+component Twice
+  slot
+  view
+    column
+      children
+      children
+
+component Group
+  slot
+    a = \"own\"
+    b = \"own\"
+    c = \"own\"
+  view
+    children
+";
+    let file = crate::parse(src).unwrap();
+    let (_, errors) = super::expand_all(&file, false);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let err = &errors[0];
+    assert_eq!(err.id, "syntax-slot-name-taken");
+    assert_eq!(err.span.line, 7);
+    let pairs: Vec<(u32, &str)> = err
+        .related
+        .iter()
+        .map(|r| (r.span.line, r.note.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (18, "`Group`'s `slot` lists `a` here"),
+            (3, "`App`'s `provide` supplies `a` here"),
+            (19, "`Group`'s `slot` lists `b` here"),
+            (4, "`App`'s `provide` supplies `b` here"),
+        ]
+    );
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("18:5: `Group`'s `slot` lists `a` here"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("3:5: `App`'s `provide` supplies `a` here"),
+        "{rendered}"
+    );
+
+    // A wrapper reached under two different suppliers merges both names and
+    // keeps every colliding `slot` line and supplier.
+    let merged_src = "\
+component App
+  view
+    column
+      SupplyA()
+      SupplyB()
+
+component SupplyA
+  provide
+    a = \"from-a\"
+  view
+    Wrap()
+
+component SupplyB
+  slot
+    b = \"from-b\"
+  view
+    children
+
+component Wrap
+  view
+    Group()
+
+component Group
+  slot
+    a = \"own\"
+    b = \"own\"
+  view
+    children
+";
+    let merged_src = merged_src.replace("SupplyB()", "SupplyB()\n        Wrap()");
+    let file = crate::parse(&merged_src).unwrap();
+    let (_, errors) = super::expand_all(&file, false);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let err = &errors[0];
+    assert_eq!(err.id, "syntax-slot-name-taken");
+    assert!(err.message.contains("lists `a`, `b`"), "{err}");
+    let pairs: Vec<(u32, &str)> = err
+        .related
+        .iter()
+        .map(|r| (r.span.line, r.note.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (26, "`Group`'s `slot` lists `a` here"),
+            (10, "`SupplyA`'s `provide` supplies `a` here"),
+            (27, "`Group`'s `slot` lists `b` here"),
+            (16, "`SupplyB`'s `slot` supplies `b` here"),
+        ]
+    );
+}
+
+#[test]
+fn lifted_actions_share_component_names_but_not_local_bindings() {
+    let parsed = crate::parse(
+        "component App
+  view
+    Panel(value=3)
+
+component Panel
+  props
+    value: number
+  state seen = 0
+  action first
+    let temp = 1
+    seen = temp
+  action local(value: number)
+    seen = value
+  action read
+    seen = value
+  action relay(value: number)
+    read()
+  view
+    button \"Relay\" press=relay(4)
+",
+    )
+    .unwrap();
+    let expanded = super::expand(&parsed).unwrap();
+    // A parameter hides the prop only in its own body. The action
+    // that relay calls still captures the prop.
+    let counts: Vec<_> = expanded.action_captures.iter().map(Vec::len).collect();
+    assert_eq!(counts, [0, 0, 1, 1]);
 }

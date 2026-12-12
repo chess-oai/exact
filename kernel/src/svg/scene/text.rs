@@ -9,8 +9,8 @@
 
 use super::{cascade, Resolver, ShapePaint};
 use crate::generated::{
-    DominantBaseline, NodeType, PropId, StrokeLinecap, StrokeLinejoin, StyleProps, TextAnchor,
-    Visibility,
+    Cursor, DominantBaseline, NodeType, PointerEvents, PropId, StrokeLinecap, StrokeLinejoin,
+    StyleProps, TextAnchor, Visibility,
 };
 use crate::id::ViewId;
 use crate::kernel::NodeRef;
@@ -33,7 +33,7 @@ impl TextItem {
     /// Each character is taken as at most an em and a half wide and each
     /// glyph within an em and a half of its baseline, whatever the anchor
     /// and baseline, so the region is larger than the box, never smaller.
-    pub(super) fn reach(&self) -> super::Rect4 {
+    pub fn reach(&self) -> super::Rect4 {
         // Where a chunk can start on each axis, as a range: one that
         // continues from the last can start wherever that one could end.
         let (mut x, mut y) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
@@ -113,6 +113,30 @@ pub struct TextRun {
     pub join: StrokeLinejoin,
     /// `stroke-miterlimit`.
     pub miter: f32,
+    /// `pointer-events` in this run's instance (LLP 1055.000 D17).
+    pub pointer_events: PointerEvents,
+    /// Computed `cursor` in this run's instance (LLP 1055.000 D17).
+    pub cursor: Cursor,
+    /// `visibility: visible`.
+    pub visible: bool,
+    /// Whether `fill` and `stroke` are other than `none`.
+    pub painted: (bool, bool),
+}
+
+impl TextRun {
+    /// Whether this run takes pointer hits under SVG 2 `pointer-events`
+    /// (tested against the run's character cells).
+    pub fn takes_hit(&self) -> bool {
+        use PointerEvents::*;
+        let painted = self.painted.0 || self.painted.1;
+        match self.pointer_events {
+            None => false,
+            Auto | VisiblePainted => self.visible && painted,
+            VisibleFill | VisibleStroke | Visible => self.visible,
+            Painted => painted,
+            Fill | Stroke | All | BoundingBox => true,
+        }
+    }
 }
 
 /// The first number of an SVG length list, against `basis`.
@@ -161,6 +185,9 @@ impl Resolver<'_, '_> {
         // A leading space never shows: the chunk starts trimmed.
         let mut space = true;
         self.runs(node, style, vp, &mut chunks, &mut space, true);
+        if self.budget.over().is_some() {
+            return None;
+        }
         for chunk in &mut chunks {
             if let Some(last) = chunk.runs.iter_mut().rev().find(|r| !r.text.is_empty()) {
                 if last.text.ends_with(' ') {
@@ -269,6 +296,13 @@ impl Resolver<'_, '_> {
             cap: style.stroke_linecap,
             join: style.stroke_linejoin,
             miter: style.stroke_miterlimit.max(1.0),
+            pointer_events: style.pointer_events,
+            cursor: style.cursor,
+            visible: !hidden,
+            painted: (
+                !matches!(style.fill, Paint::None),
+                !matches!(style.stroke, Paint::None),
+            ),
         };
         if let Some(text) = node.props.str(PropId::Text) {
             let text = collapse(text, space);
@@ -284,6 +318,9 @@ impl Resolver<'_, '_> {
                 .push(run(String::new()));
         }
         for child in node.children() {
+            if !self.budget.cost(super::budget::ITEM) {
+                return;
+            }
             let Some(c) = self.kernel.node(child) else {
                 continue;
             };

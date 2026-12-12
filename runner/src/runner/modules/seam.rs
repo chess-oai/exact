@@ -588,6 +588,10 @@ impl<D: DataSource> Modules<D> for LinkedModules {
         r.registrations_live_linked()
     }
 
+    fn release_dropped_registrations(&self, r: &mut Runner<D>) {
+        r.release_dropped_registrations_linked()
+    }
+
     fn readers_restore(&self, r: &mut Runner<D>, saved: Readers) {
         r.extensions.readers = saved.asking;
         r.registrations_restore(saved.registrations);
@@ -595,5 +599,21 @@ impl<D: DataSource> Modules<D> for LinkedModules {
 
     fn retarget(&self, r: &mut Runner<D>) {
         r.retarget_linked()
+    }
+
+    fn observe_module_effects(&self, r: &mut Runner<D>) {
+        r.extensions
+            .declared
+            .observed_effects
+            .get_or_insert_with(Vec::new);
+    }
+
+    fn take_observed_module_effects(&self, r: &mut Runner<D>) -> Vec<(String, Vec<Value>)> {
+        r.extensions
+            .declared
+            .observed_effects
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 }

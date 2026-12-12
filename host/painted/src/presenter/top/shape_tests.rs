@@ -407,3 +407,72 @@ fn menu_items_read_native_faces_and_stacked_custom_texts() {
         );
     }
 }
+
+#[test]
+fn menu_rows_strip_markdown_syntax_whether_face_fits_or_not() {
+    let source = r##"component App
+  state n = 0
+  action go
+    n = n + 1
+  view
+    column width=300 height=200
+      column id="menu" popover="auto" role="menu"
+        button id="direct" appearance="none" press=go
+          text "**Save**" markup="markdown"
+        button id="wrapped" appearance="none" press=go
+          row
+            text "**Save**" markup="markdown"
+"##;
+    let (p, error) = crate::Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(source),
+        (),
+        (300., 200.),
+        1.,
+        std::path::PathBuf::new(),
+        crate::presenter::PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let kernel = p.host().kernel();
+    for id in ["direct", "wrapped"] {
+        let node = kernel.node_by_key(kernel.find_by_id(id)[0]).unwrap();
+        assert_eq!(p.menu_row(&node).title, "Save", "{id}");
+    }
+}
+
+#[test]
+fn custom_menu_button_keeps_nested_column_text_before_direct_text() {
+    let source = r#"component App
+  state n = 0
+  action go
+    n = n + 1
+  view
+    column width=300 height=200
+      column id="menu" popover="auto" role="menu"
+        button id="mixed" appearance="none" press=go
+          column
+            text "First"
+          text "Second"
+        button id="reversed" appearance="none" press=go
+          text "First"
+          column
+            text "Second"
+"#;
+    let (p, error) = crate::Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(source),
+        (),
+        (300., 200.),
+        1.,
+        std::path::PathBuf::new(),
+        crate::presenter::PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let kernel = p.host().kernel();
+    for id in ["mixed", "reversed"] {
+        let node = kernel.node_by_key(kernel.find_by_id(id)[0]).unwrap();
+        let item = p.menu_row(&node);
+        assert_eq!(item.title, "First Second", "{id}");
+        assert_eq!(item.menu_name(), "First Second", "{id}");
+    }
+}

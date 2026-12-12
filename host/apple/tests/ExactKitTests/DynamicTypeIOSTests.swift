@@ -198,5 +198,41 @@ final class DynamicTypeIOSTests: XCTestCase {
         XCTAssertGreaterThan(ax2, 48 * 1.5)
         XCTAssertGreaterThan(ax5, ax2, "and the largest setting grows again")
     }
+
+    func testControlTextChangedWhileServingOwnerDefersToNextMainTurn() throws {
+        let session = ExactApp.shared.makeSession(label: "control-text-serving-main")
+        defer { session.destroy() }
+        let view = ExactView(session: session)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 600))
+        window.addSubview(view)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        view.traitOverrides.preferredContentSizeCategory = .large
+        view.layoutIfNeeded()
+        session.primeControlText()
+        let beforeTraits = view.traitCollection
+
+        // Change Dynamic Type category while main is serving the owner so the trait callback sees `isServingMain`.
+        var owedInside = false
+        var cacheUnchangedInside = false
+        Owner.shared.sync {
+            Owner.shared.callMain {
+                XCTAssertTrue(Owner.shared.isServingMain)
+                view.traitOverrides.preferredContentSizeCategory = .accessibilityExtraLarge
+                view.updateTraitsIfNeeded()
+                session.controlTextChanged()
+                owedInside = session.controlTextOwed
+                cacheUnchangedInside = !session.fieldChrome.configure(beforeTraits)
+            }
+        }
+        XCTAssertTrue(owedInside, "must defer while main serves the owner instead of consuming the cache update")
+        XCTAssertTrue(cacheUnchangedInside, "cache stayed at .large while main served the owner")
+        let deadline = Date().addingTimeInterval(2)
+        while session.controlTextOwed, Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertFalse(session.controlTextOwed, "deferred call ran on the next main turn")
+        XCTAssertFalse(session.fieldChrome.configure(view.traitCollection), "fieldChrome cache took the deferred trait change")
+    }
 }
 #endif

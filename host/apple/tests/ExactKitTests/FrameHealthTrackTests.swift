@@ -7,6 +7,7 @@ import AppKit
 #endif
 @testable import ExactCore
 @testable import ExactKit
+@testable import ExactFrameHealth
 
 /// `perf frames track` (exact.frame-health.track/1): an agent's bounded, leased scroll track, fed only from the
 /// host's existing scroll callbacks, read in pages that fit #1141's 4000-byte envelope.
@@ -33,10 +34,10 @@ final class FrameHealthTrackTests: XCTestCase {
     func testTheTrackIsOffByDefaultAndAllocatesOnlyWhenLeased() {
         let session = ExactApp.shared.makeSession(label: "track-off")
         defer { session.destroy() }
-        XCTAssertNil(session.frameHealth.track, "no track unless an agent leases one")
+        XCTAssertNil(session.health.track, "no track unless an agent leases one")
         let scroll = scroller()
-        for _ in 0..<100 { session.frameHealth.trackScrolled(scroll) }
-        XCTAssertNil(session.frameHealth.track, "the feed with no track is a nil check")
+        for _ in 0..<100 { session.health.trackScrolled(scroll) }
+        XCTAssertNil(session.health.track, "the feed with no track is a nil check")
     }
 
     func testTheRingKeeps4096RowsAndPagesLoseAndRepeatNone() throws {
@@ -262,6 +263,22 @@ final class FrameHealthTrackTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    /// A build that links no frame health answers each of the agent's `perf frames` reads as a collector that is off.
+    func testWithoutTheFamilyEveryFrameHealthReadIsCollectionDisabled() throws {
+        let link = FrameHealthLink.make
+        FrameHealthLink.make = nil
+        let session = ExactApp.shared.makeSession(label: "no-frame-health")
+        FrameHealthLink.make = link
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(size: CGSize(width: 400, height: 800)).error)
+        XCTAssertTrue(session.frameHealth is NoFrameHealth)
+        let agent = Agent(session: session)
+        for read: [String: Any] in [["health": true], ["capture": "start"], ["track": "start", "node": 1], ["report": true]] {
+            let reply = try ask(agent, read.merging(["op": "perf", "frames": true]) { $1 })
+            XCTAssertEqual(reply["error"] as? String ?? reply["reason"] as? String, "collection-disabled", "\(read)")
+        }
+    }
+
     func testTheEmittedTrackPageIncludesTagsWithinItsBudget() throws {
         let session = ExactApp.shared.makeSession(label: "track-tags")
         defer { session.destroy() }
@@ -269,7 +286,7 @@ final class FrameHealthTrackTests: XCTestCase {
         let now = CACurrentMediaTime(), scroll = scroller()
         let track = FrameHealthTrack(node: 7, scroller: scroll, now: now, durationMs: 120_000, maximumFramesPerSecond: 120)
         for i in 0..<5000 { track.record(Double(i), phase: "d", at: now + Double(i) / 120) }
-        session.frameHealth.track = track
+        session.health.track = track
         let reply = try ask(Agent(session: session), ["op": "perf", "frames": true, "track": "read"])
         for key in ["generation", "epoch", "incarnation", "clock"] { XCTAssertNotNil(reply[key], key) }
         XCTAssertEqual((reply["rows"] as? [[Any]])?.first?[3] as? Int, 90400)
@@ -365,11 +382,11 @@ final class FrameHealthTrackTests: XCTestCase {
         XCTAssertEqual(started["track"] as? Bool, true, "\(started)")
         XCTAssertNil(session.sampler, "the legacy sampler stays off")
         XCTAssertEqual(try ask(agent, ["op": "perf", "frames": true, "track": "start", "node": 3])["error"] as? String, "no-scroller")
-        XCTAssertTrue(session.frameHealth.track?.tracks(sv) == true, "a failed start leaves the leased track as it was")
+        XCTAssertTrue(session.health.track?.tracks(sv) == true, "a failed start leaves the leased track as it was")
         for node: Any in [-1, 4_294_967_296, 1e20, "2"] {
             XCTAssertEqual(try ask(agent, ["op": "perf", "frames": true, "track": "start", "node": node])["error"] as? String, "no-scroller", "\(node)")
         }
-        XCTAssertTrue(session.frameHealth.track?.tracks(sv) == true, "malformed ids are refused and leave the track")
+        XCTAssertTrue(session.health.track?.tracks(sv) == true, "malformed ids are refused and leave the track")
         _ = try ask(agent, ["op": "perf", "frames": true, "track": "start", "node": 2, "durationMs": 10_000])
         sv.setContentOffset(CGPoint(x: 0, y: 1500), animated: true)
         until(3) { sv.contentOffset.y >= 1499 && !sv.isDecelerating }
@@ -386,7 +403,7 @@ final class FrameHealthTrackTests: XCTestCase {
         XCTAssertFalse(intervals.isEmpty)
         XCTAssertLessThan(intervals.sorted()[intervals.count / 2], 50_000, "frame-spaced, not a timer's")
         XCTAssertNotNil(try ask(agent, ["op": "perf", "frames": true, "track": "stop"])["rows"])
-        XCTAssertNil(session.frameHealth.track)
+        XCTAssertNil(session.health.track)
     }
     #endif
 

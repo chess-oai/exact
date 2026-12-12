@@ -346,9 +346,10 @@ theorem case_each (ih : AllOk fuel) {fl : Bool} {l ps body cl tl cb tb}
 /-! ## `pending`, `failed`, `failure` and the roster -/
 
 theorem stdlib_now {e₁ e₂ : Contract.Env} {f vs} (h : e₁.now = e₂.now)
-    (hr : e₁.prog.routes = e₂.prog.routes) (hs : e₁.prog.strings = e₂.prog.strings) :
+    (hr : e₁.prog.routes = e₂.prog.routes) (hw : e₁.prog.web = e₂.prog.web)
+    (hs : e₁.prog.strings = e₂.prog.strings) :
     stdlib e₁ f vs = stdlib e₂ f vs := by
-  unfold stdlib routing; rw [h, hr, hs]
+  unfold stdlib routing; rw [h, hr, hw, hs]
 
 /-- What a call evaluates by, with its name a variable (so that a literal
 name never meets the unifier). -/
@@ -633,7 +634,8 @@ theorem case_stdlib (ih : AllOk fuel) {name args ca ts} (hfd : p.fns.find? (·.n
         | .error e => .error (.call e) := by
     intro vs hl
     rw [← hl, ← stdlib_now (e₁ := callEnv venv) (by simp [callEnv, hx.quiet.now])
-      (by simp [callEnv, hx.quiet.routes]) (by simp [callEnv, hx.quiet.strings])]
+      (by simp [callEnv, hx.quiet.routes]) (by simp [callEnv, hx.quiet.web])
+      (by simp [callEnv, hx.quiet.strings])]
     simp only [Vm.exec, popN_ok]
     cases stdlib (callEnv venv) name vs <;> rfl
   refine ⟨fun v hv => ?_, fun hh => ?_⟩

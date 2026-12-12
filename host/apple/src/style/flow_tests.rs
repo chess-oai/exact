@@ -31,6 +31,77 @@ fn backdrop_filters_cross_to_swift_in_order_and_clear_to_none() {
     }
 }
 
+/// A box's and an outer `svg`'s `transform` list crosses as its matrix
+/// `[a, b, c, d, e, f]` in `f64`, a singular one as the zero matrix and `none`
+/// not at all; SVG child elements' (`is_svg_element()`) stay in the SVG scene (LLP 1055.000 D5).
+#[test]
+fn a_boxs_transform_list_crosses_as_its_matrix() {
+    use exact_kernel::{Kernel, MonospaceMeasurer, Op};
+    let shear = 20f64.to_radians().tan();
+    // Invertible: its determinant, about 1e-8, is zero once rounded to `f32`.
+    let thin = "rotate(45deg) scaleY(0.00000001) rotate(45deg)";
+    for (css, matrix) in [
+        ("skewX(20deg)", Some([1.0, 0.0, shear, 1.0, 0.0, 0.0])),
+        (
+            "translate(5px, -4px) scaleY(2)",
+            Some([1.0, 0.0, 0.0, 2.0, 5.0, -4.0]),
+        ),
+        (thin, None),
+        ("matrix(1, 2, 2, 4, 0, 0)", Some([0.0; 6])),
+        ("skew(45deg, 45deg)", Some([0.0; 6])),
+        ("none", None),
+    ] {
+        let mut style = StyleProps::default();
+        style
+            .set_dynamic(StyleId::Transform, &StyleValue::Text(css.into()))
+            .unwrap();
+        style.written.set(StyleId::Transform);
+        let matrix = if css == thin {
+            Some(style.transform.matrix_f64())
+        } else {
+            matrix
+        };
+        let mut kernel = Kernel::new(Box::new(MonospaceMeasurer::default()));
+        let types = [NodeType::View, NodeType::Svg, NodeType::SvgRect];
+        for (id, node_type) in (1..).zip(types) {
+            let patch = Box::new(style.clone());
+            let ops = [Op::CreateView { id, node_type }, Op::SetStyle { id, patch }];
+            kernel.apply(0, id.into(), &ops).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_str(&style_json_for(&kernel.node(id).unwrap(), &Env::default()).0)
+                    .unwrap();
+            let sent = json.get("transform").map(|m| {
+                let m: Vec<f64> = m
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_f64().unwrap())
+                    .collect();
+                <[f64; 6]>::try_from(m).unwrap()
+            });
+            let written = json["written"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|w| w == "transform");
+            match node_type {
+                NodeType::View | NodeType::Svg => {
+                    assert_eq!(
+                        (sent, written),
+                        (matrix, matrix.is_some()),
+                        "{css} on {node_type:?}"
+                    )
+                }
+                _ => assert_eq!((sent, written), (None, false), "{css} on {node_type:?}"),
+            }
+        }
+        if css == thin {
+            let m = matrix.unwrap();
+            assert!((m[0] * m[3] - m[1] * m[2]).abs() > 1e-9, "{m:?}");
+        }
+    }
+}
+
 #[test]
 fn exclusion_rows_wait_for_resolved_shape_batches() {
     let mut s = StyleProps::default();

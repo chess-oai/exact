@@ -23,8 +23,9 @@
 // Only a glass whose node holds its children in it, turned in no direction,
 // not mirrored (view geometry cannot draw a negative scale), not flying and
 // with no shadow (the node's layer draws one) goes this way; any other keeps
-// the layer transform. An ancestor's transform between the glass and its
-// group is not seen.
+// the layer transform. An intermediate 2D affine ancestor between the glass
+// and its group is carried upright into the glass's geometry and compensated
+// on the glass node's layer so material, content and hits stay aligned.
 #if os(macOS)
 import AppKit
 
@@ -198,45 +199,101 @@ final class GlassFollower: CALayer {
 }
 
 extension NodeView {
-    /// The node's translate, scale about `transform-origin` and layout
-    /// transition offset, from its bounds to its superview's frame space,
-    /// when its glass takes them by geometry; else nil.
-    var glassGeometry: CGAffineTransform? {
-        guard groupedGlass, !layerOwnsTransform, layer?.anchorPoint == .zero else { return nil }
+    /// Composite transform of intermediate ancestors between `self` and
+    /// `groupView`, in `self`'s local coordinates (`C · A⁻¹`), where `C`
+    /// applies intermediate layer transforms (`ascend(..., includeSelf: false)`)
+    /// and `A` is AppKit view geometry. Returns `.identity` when both match,
+    /// the zero matrix when singular, and `nil` when projective or placed.
+    private func glassAncestorLocalTransform(in groupView: NSView) -> CGAffineTransform? {
+        guard placedAncestor == nil else { return nil }
+        func probe(_ map: (NSPoint) -> NSPoint) -> CGAffineTransform {
+            let o = map(.zero), x = map(NSPoint(x: 1, y: 0)), y = map(NSPoint(x: 0, y: 1))
+            return CGAffineTransform(a: x.x - o.x, b: x.y - o.y, c: y.x - o.x, d: y.y - o.y, tx: o.x, ty: o.y)
+        }
+        let c = probe { ascend($0, to: groupView, includeSelf: false) }, a = probe { convert($0, to: groupView) }
+        if c == a { return .identity }
+        // A projective (perspective) ancestor fails the parallelogram law; a
+        // non-finite one fails the comparison.
+        let far = ascend(NSPoint(x: 1, y: 1), to: groupView, includeSelf: false), affine = NSPoint(x: 1, y: 1).applying(c)
+        guard abs(far.x - affine.x) < 1e-4, abs(far.y - affine.y) < 1e-4 else { return nil }
+        if c.a * c.d - c.b * c.c == 0 { return CGAffineTransform(a: 0, b: 0, c: 0, d: 0, tx: 0, ty: 0) }
+        guard a.a * a.d - a.b * a.c != 0 else { return nil }
+        let local = c.concatenating(a.inverted())
+        return [local.a, local.b, local.c, local.d, local.tx, local.ty].allSatisfy(\.isFinite) ? local : nil
+    }
+
+    /// Whether any intermediate ancestor between this glass and its group transforms its layer.
+    var hasGlassAncestorTransform: Bool {
+        nearestGlassGroupView().map { glassAncestorLocalTransform(in: $0) != .identity } ?? false
+    }
+
+    private func ownGlassTransform() -> CGAffineTransform {
         let shown = glassFollower?.presented ?? (translate, scale)
         // Scaled to nothing, or through it as it plays, the glass's frame is empty.
         let shownScale = CGPoint(x: max(0, shown.scale.x), y: max(0, shown.scale.y))
         let lift = presenter?.reorders.lifts(id) == true ? translate : .zero
         let origin = transformOriginPoint, shift = shown.translate
-        return CGAffineTransform(translationX: shift.x - lift.x + layoutOffset.x + origin.x, y: shift.y - lift.y + layoutOffset.y + origin.y)
-            .scaledBy(x: shownScale.x, y: shownScale.y).translatedBy(x: -origin.x, y: -origin.y)
+        var g = CGAffineTransform(translationX: shift.x - lift.x + layoutOffset.x + origin.x, y: shift.y - lift.y + layoutOffset.y + origin.y)
+            .scaledBy(x: shownScale.x, y: shownScale.y)
+        // A `transform` list's translation and scale, its shear left out
+        // (`transformMatrix`); `groupedGlass` admits no list that turns or
+        // mirrors the box.
+        if let m = listMatrix { g = Self.upright(m).concatenating(g) }
+        return g.translatedBy(x: -origin.x, y: -origin.y)
+    }
+
+    /// The node's translate, scale about `transform-origin`, layout transition
+    /// offset and any intermediate ancestor transform, from its bounds to its
+    /// superview's frame space, when its glass takes them by geometry; else nil.
+    var glassGeometry: CGAffineTransform? {
+        guard !layerOwnsTransform, layer?.anchorPoint == .zero, let anc = groupedGlassAncestor() else { return nil }
+        let g = ownGlassTransform()
+        return anc.isIdentity ? g : Self.upright(g.concatenating(anc))
     }
 
     /// Whether transform routing (`glassFollower` presence) disagrees with current `groupedGlass` eligibility.
     var glassRoutingChanged: Bool { groupedGlass != (glassFollower != nil) }
 
-    /// Applies press scale on the node's layer conjugated about the current drawn origin of its grouped glass.
+    /// Applies press scale on the node's layer conjugated about the current
+    /// drawn origin of its grouped glass, cancelling any intermediate ancestor
+    /// layer transform already absorbed into `glassGeometry`.
     func applyGlassPress() {
         guard let geometry = glassGeometry, let layer else { return }
         let drawnOrigin = transformOriginPoint.applying(geometry), factor = pressFactor
-        let pressed = CGAffineTransform(translationX: drawnOrigin.x, y: drawnOrigin.y).scaledBy(x: factor, y: factor)
+        var target = CGAffineTransform(translationX: drawnOrigin.x, y: drawnOrigin.y).scaledBy(x: factor, y: factor)
             .translatedBy(x: -drawnOrigin.x, y: -drawnOrigin.y)
-        if !CATransform3DIsAffine(layer.transform) || layer.affineTransform() != pressed { layer.setAffineTransform(pressed) }
+        let anc = groupedGlassAncestor() ?? .identity
+        glassCancelsAncestor = !anc.isIdentity
+        if !anc.isIdentity {
+            let det = anc.a * anc.d - anc.b * anc.c
+            target = det != 0 && det.isFinite ? target.concatenating(anc.inverted()) : .identity
+        }
+        if !CATransform3DIsAffine(layer.transform) || layer.affineTransform() != target { layer.setAffineTransform(target) }
     }
 
-    /// A glass in a group that can take the box's transform by geometry, whatever the transform now is.
-    private var groupedGlass: Bool {
+    /// The intermediate ancestor transform when this glass in a group can take
+    /// its box transform by geometry; else nil.
+    private func groupedGlassAncestor() -> CGAffineTransform? {
         guard #available(macOS 26.0, *), let glass = materialView as? NSGlassEffectView, glassIsolation == nil,
               glass.superview === self, let content = materialContent, glass.contentView === content, baseContainer === content,
               subviews.count == 1, subviews[0] === glass,
               !isSurfaceControl, kind != "text", textRaster == nil, readerParagraph == nil, image == nil,
               web == nil, video == nil, layer?.contents == nil,
-              !clipsToBounds, clipPath == nil, style["mask_image"] == nil, boxFilter == nil,
+              !clipsToBounds, !materialClipsContent, clipPath == nil, style["mask_image"] == nil, boxFilter == nil,
               surface == nil || (!hasBoxPaint && shadowColor == nil),
               rotate == 0, scale.x >= 0, scale.y >= 0, !standsInSpace, flightLook == nil, shadowCaster == nil, insetCaster == nil,
-              nearestGlassGroup() != nil else { return false }
-        return true
+              listMatrix.map({ let u = Self.upright($0); return u.b == 0 && u.c == 0 && u.a >= 0 && u.d >= 0 }) ?? true,
+              let groupView = nearestGlassGroupView(),
+              let anc = glassAncestorLocalTransform(in: groupView) else { return nil }
+        if !anc.isIdentity {
+            let u = Self.upright(anc)
+            guard u.b == 0, u.c == 0, u.a >= 0, u.d >= 0 else { return nil }
+        }
+        return anc
     }
+
+    /// A glass in a group that can take the box's transform by geometry, whatever the transform now is.
+    private var groupedGlass: Bool { groupedGlassAncestor() != nil }
 
     /// A grouped glass plays its translate and scale animations on a follower
     /// it samples, not on its layer; any other box on its layer. Decided

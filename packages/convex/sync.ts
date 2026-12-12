@@ -423,13 +423,21 @@ export class Sync {
   }
 
   private dispatch(kind: 'Mutation' | 'Action', requestId: number, message: Frame, deliver: (frames: Frame[]) => void): { frames: Frame[]; outcome: Promise<Outcome> } {
-    const guarded = this.unconfirmed(), frames = guarded ? [this.authenticate(), message] : [message];
-    try { deliver(frames); }
-    catch (e) {
-      // A turn that may not send: nothing is in flight.
-      if (guarded) { this.identities.pop(); this.identitiesAt.pop(); }
-      throw e;
+    const guarded = this.unconfirmed();
+    const frames: Frame[] = [];
+    if (guarded) {
+      const auth = this.authenticate();
+      try { deliver([auth]); }
+      catch (e) {
+        // A turn that may not send, or a full socket buffer before `Authenticate`: nothing is in flight.
+        this.identities.pop(); this.identitiesAt.pop();
+        throw e;
+      }
+      frames.push(auth);
     }
+    // Once `Authenticate` is staged, a throw while sending `message` (e.g. a full buffer) leaves it in flight.
+    deliver([message]);
+    frames.push(message);
     const behind = this.identities.length - 1;
     const outcome = new Promise<Outcome>(settle => this.requests.set(requestId, { kind, behind, era: this.era, frame: message, settle }));
     return { frames, outcome };

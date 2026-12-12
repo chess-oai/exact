@@ -74,6 +74,19 @@ test('a brace in a comment is no rule boundary', () => {
   }
 });
 
+test('a semicolon inside a :root comment is no declaration boundary', () => {
+  const p = tokens('<p>x</p>');
+  expect(select(analyze(':root{--a:1 /* ; */;--b:2}p{x:var(--b)}'), p)).toBe(':root{--b:2}p{x:var(--b)}');
+  expect(select(analyze(':root{--a:1 /* ; " ( */;--b:2}p{x:var(--a)}'), p)).toBe(':root{--a:1 /* ; " ( */}p{x:var(--a)}');
+  expect(select([['', ':root{--a:1 /* ; --b:2}', [[]]], ['', 'p{x:var(--a)}', [['t:p']]]], p)).toBe(':root{--a:1 /* ; --b:2}p{x:var(--a)}');
+});
+
+test('CSS var() matching is ASCII case-insensitive in page-style', () => {
+  const sheet = ':root{--a:1;--b:VAR(--a);--c:2}p{x:Var(--b)}';
+  expect(select(analyze(sheet), tokens('<p>x</p>'))).toBe(':root{--a:1;--b:VAR(--a)}p{x:Var(--b)}');
+  expect(select(analyze(':root{--a:1;--b:2}'), tokens('<p style="color:VAR(--a)">x</p>'))).toBe(':root{--a:1}');
+});
+
 // A site that renders its pages holds the build's analyzed sheet. Without it a page would carry the whole sheet, so
 // no page renders, and the error names the file.
 test('a renderer needs the analyzed sheet', async () => {

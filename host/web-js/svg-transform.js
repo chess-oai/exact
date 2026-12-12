@@ -41,9 +41,9 @@ export function svgTransform(v) {
     else if (name === "scaley" && n === 1) f = `scale(1, ${num(a[0])})`;
     else if (name === "rotate" && n === 1) f = `rotate(${ang(a[0])}deg)`;
     else if (name === "rotate" && n === 3) { const [x, y] = [num(a[1]), num(a[2])]; f = `translate(${x}px, ${y}px) rotate(${ang(a[0])}deg) translate(${-x}px, ${-y}px)`; }
-    else if ((name === "skewx" || name === "skew") && n === 1) f = `skewX(${ang(a[0])}deg)`;
+    else if (name === "skewx" && n === 1) f = `skewX(${ang(a[0])}deg)`;
     else if (name === "skewy" && n === 1) f = `skewY(${ang(a[0])}deg)`;
-    else if (name === "skew" && n === 2) f = `skew(${ang(a[0])}deg, ${ang(a[1])}deg)`;
+    else if (name === "skew" && (n === 1 || n === 2)) f = `skew(${ang(a[0])}deg, ${n === 2 ? ang(a[1]) : 0}deg)`;
     if (!f || f.includes("NaN") || out.length >= 32) return null;
     out.push(f);
   }

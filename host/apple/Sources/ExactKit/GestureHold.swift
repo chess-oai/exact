@@ -83,6 +83,14 @@ struct SwipeDisplacement {
         let position = origin + displacement
         return abs(position) <= Gesture.knee ? position : (position < 0 ? -1 : 1) * (Gesture.knee + (abs(position) - Gesture.knee) * Gesture.resistance)
     }
+    /// A one-sided swipe's displacement held to its side of rest, and how far the finger went past rest the
+    /// other way, which the swipe hands to a pan around it (`NodeView.handleSwipe`).
+    func clamped(_ displacement: Double, right: Bool, left: Bool) -> (own: Double, excess: Double) {
+        let position = origin + displacement
+        if right && !left && position < 0 { return (-origin, position) }
+        if left && !right && position > 0 { return (-origin, position) }
+        return (displacement, 0)
+    }
     func velocity(displacement: Double, fingerVelocity: Double) -> Double {
         fingerVelocity * (abs(origin + displacement) > Gesture.knee ? Gesture.resistance : 1)
     }
@@ -199,7 +207,8 @@ final class SwipeHold {
     /// Whether a release now, presented at `displacement`'s value, runs an action.
     func armed(_ displacement: Double) -> Bool {
         let (right, left) = directions
-        return SwipeRecognition.armed(mapping.value(displacement), right: right, left: left)
+        let (own, _) = mapping.clamped(displacement, right: right, left: left)
+        return SwipeRecognition.armed(mapping.value(own), right: right, left: left)
     }
     func cancelIfInputIneligible() {
         if !ended && !inputEligible { cancel() }
@@ -215,13 +224,14 @@ final class SwipeHold {
             if !finishing { cancel() }
             return false
         }
-        self.displacement = displacement
+        let (right, left) = directions
+        let (own, _) = mapping.clamped(displacement, right: right, left: left)
+        self.displacement = own
         if let time { self.time = time }
-        let value = mapping.value(displacement)
+        let value = mapping.value(own)
         let batch = session.runtime.holdUpdate(primary.token, x: value, y: primary.y, now: session.now(), at: at)
         session.apply(batch)
         guard batch.error == nil, live else { return false }
-        let (right, left) = directions
         let progress = SwipeRecognition.progress(value, right: right, left: left)
         let caught = SwipeRecognition.progress(primary.x, right: right, left: left)
         for (hold, base, property) in indicators {
@@ -243,15 +253,17 @@ final class SwipeHold {
             scheduleDelivery(); return
         }
         finishing = true
+        let (right, left) = directions
+        let (own, excess) = mapping.clamped(displacement, right: right, left: left)
         // Apply the last pointer sample before checking eligibility for action.
-        let lifted = Gesture.liftSamples(moved: displacement != self.displacement,
+        let lifted = Gesture.liftSamples(moved: own != self.displacement,
                                          dt: time.flatMap { t in self.time.map { t - $0 } } ?? .infinity)
-        let updated = lifted ? move(displacement, time: time) : live && inputEligible
+        let updated = lifted ? move(own, time: time) : live && inputEligible
         guard let session else { ended = true; return }
-        if updated && !cancel && fingerVelocity?.isFinite != false && armed(displacement),
+        if updated && !cancel && fingerVelocity?.isFinite != false && armed(own),
            live, inputEligible, let view {
             let id = view.id, now = session.now()
-            session.applyInput(session.runtime.swipe(id, mapping.value(displacement) > 0 ? .right : .left, now: now), at: id)
+            session.applyInput(session.runtime.swipe(id, mapping.value(own) > 0 ? .right : .left, now: now), at: id)
         }
         ended = true
         session.retireInputHold(self)
@@ -259,7 +271,8 @@ final class SwipeHold {
         if session.generation == generation && !session.runtime.destroyed {
             let refused = cancel || !updated || !inputEligible
             if let fingerVelocity {
-                let velocity = mapping.velocity(displacement: displacement, fingerVelocity: fingerVelocity)
+                let rawVelocity = excess != 0 ? 0 : fingerVelocity
+                let velocity = mapping.velocity(displacement: own, fingerVelocity: rawVelocity)
                 session.apply(session.runtime.holdEnd(primary.token, cancel: refused || !velocity.isFinite, vx: velocity.isFinite ? velocity : 0, now: session.now()))
             } else {
                 session.apply(session.runtime.holdEnd(primary.token, cancel: refused, measured: true, now: session.now(), at: at))

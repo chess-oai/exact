@@ -88,7 +88,7 @@ pub(crate) struct Refused {
 /// Scan `args`.
 pub(crate) fn scan(args: Vec<String>) -> Result<Line, Refused> {
     let mut line = Line::default();
-    let mut words = args.into_iter();
+    let mut words = args.into_iter().peekable();
     let mut literal = false;
     let refuse = |line: &Line, message: String| Refused {
         json: line.json,
@@ -127,12 +127,37 @@ pub(crate) fn scan(args: Vec<String>) -> Result<Line, Refused> {
     Ok(line)
 }
 
+/// The `--` flag names the host reserves (D3), beside `-h` and `--`.
+const HOST_FLAGS: &[&str] = &[
+    "print",
+    "json",
+    "help",
+    "inline",
+    "fullscreen",
+    "drive",
+    "color",
+    "columns",
+    "timeout",
+    "size",
+];
+
+fn is_host_flag(word: &str) -> bool {
+    if matches!(word, "-h" | "--") {
+        return true;
+    }
+    let Some(rest) = word.strip_prefix("--") else {
+        return false;
+    };
+    let name = rest.split_once('=').map_or(rest, |(name, _)| name);
+    HOST_FLAGS.contains(&name)
+}
+
 /// Take one flag into `line`: `Some` refusal, else `None` (a word that is
 /// not a flag is left for the caller).
 fn flag(
     line: &mut Line,
     word: &str,
-    rest: &mut impl Iterator<Item = String>,
+    rest: &mut std::iter::Peekable<impl Iterator<Item = String>>,
     literal: &mut bool,
 ) -> Option<String> {
     let Some(name) = word.strip_prefix("--") else {
@@ -216,7 +241,9 @@ fn flag(
             None
         }
         _ => {
-            let value = inline.or_else(|| rest.next()).unwrap_or_default();
+            let value = inline
+                .or_else(|| rest.next_if(|next| !is_host_flag(next)))
+                .unwrap_or_default();
             line.query.push((
                 exact_route::encode_uri_component(name),
                 exact_route::encode_uri_component(&value),
@@ -271,7 +298,8 @@ mod tests {
         assert!(l.json);
         assert_eq!(l.color, Some(Color::Depth(ColorDepth::Monochrome)));
         assert_eq!(l.location(), "/done");
-        // A query flag takes the next word, even one that starts with `-`.
+        // A query flag takes the next word, even one that starts with `-`,
+        // unless that word is a host flag or `--`.
         assert_eq!(location(&["--q", "-x"]), "/?q=-x");
         assert_eq!(location(&["/a#top", "--q", "1"]), "/a?q=1#top");
         assert!(line(&["--columns", "wide"]).is_err());
@@ -287,6 +315,64 @@ mod tests {
         assert!(line(&["--print=yes"]).is_err());
         assert!(line(&[""]).is_err());
         assert!(line(&["-h"]).unwrap().help);
+    }
+
+    #[test]
+    fn bare_query_flags_do_not_consume_host_flags() {
+        let l = line(&["--speed", "--json"]).unwrap();
+        assert!(l.json);
+        assert_eq!(l.location(), "/?speed=");
+
+        let l = line(&["--scenario", "--print"]).unwrap();
+        assert!(l.print);
+        assert_eq!(l.location(), "/?scenario=");
+
+        let l = line(&["--speed", "--help"]).unwrap();
+        assert!(l.help);
+        assert_eq!(l.location(), "/?speed=");
+
+        let l = line(&["--speed", "-h"]).unwrap();
+        assert!(l.help);
+        assert_eq!(l.location(), "/?speed=");
+
+        let l = line(&["--speed", "--", "/tmp/milk"]).unwrap();
+        assert_eq!(l.location(), "/%2Ftmp%2Fmilk?speed=");
+        assert_eq!(location(&["--speed", "--"]), "/?speed=");
+
+        let l = line(&["--speed", "--columns", "100"]).unwrap();
+        assert_eq!(l.columns, Some(100));
+        assert_eq!(l.location(), "/?speed=");
+
+        let l = line(&["--speed", "--color=never", "--timeout=5"]).unwrap();
+        assert_eq!(l.color, Some(Color::Depth(ColorDepth::Monochrome)));
+        assert_eq!(l.timeout, Some(5.0));
+        assert_eq!(l.location(), "/?speed=");
+
+        let l = line(&["--speed", "--size", "40x12", "--fullscreen"]).unwrap();
+        assert_eq!(l.size, Some((40, 12)));
+        assert_eq!(l.mode, Some(Mode::Fullscreen));
+        assert_eq!(l.location(), "/?speed=");
+
+        let l = line(&["--speed", "--inline"]).unwrap();
+        assert_eq!(l.mode, Some(Mode::Inline));
+        assert_eq!(l.location(), "/?speed=");
+
+        let l = line(&["--speed", "--drive", "print"]).unwrap();
+        assert_eq!(l.drive, Some(vec!["print".into()]));
+        assert_eq!(l.location(), "/?speed=");
+
+        // Malformed host flag after a bare query flag is still refused.
+        assert!(line(&["--speed", "--print=yes"]).is_err());
+
+        // Explicit `=` passes any literal, including a host flag name.
+        let l = line(&["--speed=--json"]).unwrap();
+        assert!(!l.json);
+        assert_eq!(l.location(), "/?speed=--json");
+
+        // A query value followed by a host flag keeps both.
+        let l = line(&["--speed", "2", "--json"]).unwrap();
+        assert!(l.json);
+        assert_eq!(l.location(), "/?speed=2");
     }
 
     #[test]

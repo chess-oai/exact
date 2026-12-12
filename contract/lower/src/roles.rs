@@ -793,12 +793,18 @@ pub(crate) fn number_refusal(
         _ => (&SET_ITEM_ROLES, None),
     };
     let host = match l.profile {
-        Profile::Terminal => Some("terminal"),
-        Profile::Watch => Some("watchOS"),
+        Profile::Terminal => Some((
+            "terminal",
+            "the terminal has no accessibility tree to report a written position or count; put it in the text",
+        )),
+        Profile::Watch => Some((
+            "watchOS",
+            "the watch driver does not report written ARIA positions or row counts; put it in the label text",
+        )),
         Profile::Web => None,
     };
-    if let Some(host) = host {
-        let why = p.aria_number_refusal(Some(tag))?;
+    if let Some((host, fallback)) = host {
+        let why = p.aria_number_refusal(Some(tag)).unwrap_or(fallback);
         let id = ["lower-set-position-host", "lower-row-number-host"][usize::from(table.is_some())];
         return refuse(id, format!("`{name}` is refused on {host}: {why}"));
     }
@@ -846,6 +852,208 @@ pub(crate) fn number_refusal(
         return refuse(id, msg);
     }
     check_aria_number_value(p, a).err()
+}
+
+/// The WAI-ARIA 1.3 roles that take `aria-multiselectable`.
+const MULTISELECTABLE_ROLES: [&str; 5] = ["listbox", "tree", "grid", "treegrid", "tablist"];
+
+/// The WAI-ARIA 1.3 roles that take `aria-readonly`.
+const READONLY_ROLES: [&str; 14] = [
+    "checkbox",
+    "columnheader",
+    "combobox",
+    "grid",
+    "gridcell",
+    "listbox",
+    "radiogroup",
+    "rowheader",
+    "searchbox",
+    "slider",
+    "spinbutton",
+    "switch",
+    "textbox",
+    "treegrid",
+];
+
+/// Whether `name` is present in `attrs` and not a literal empty/whitespace string.
+fn has_non_empty_attr(attrs: &[Attr], name: &str) -> bool {
+    last(attrs, name).is_some_and(|a| {
+        !matches!(crate::controls::without_ascriptions(&a.value), Expr::Str(s, _) if s.trim().is_empty())
+    })
+}
+
+/// Whether `tag` with `attrs` has a concrete HTML-AAM implicit role (other than
+/// `generic`, `none` or `presentation`).
+fn has_implicit_semantic_role(tag: &str, attrs: &[Attr]) -> bool {
+    let named = || {
+        has_non_empty_attr(attrs, "aria-label")
+            || has_non_empty_attr(attrs, "aria-labelledby")
+            || has_non_empty_attr(attrs, "title")
+    };
+    match tag {
+        "main" | "header" | "nav" | "footer" | "article" | "aside" | "dialog" | "hr" | "p"
+        | "strong" | "em" | "blockquote" | "ul" | "ol" | "list" | "li" | "time" | "button"
+        | "link" | "textarea" | "input" | "select" | "option" | "progress" | "svg" | "table"
+        | "caption" | "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "dt" | "dd" => true,
+        // HTML-AAM: `<section>` is a `region` only when named; otherwise `generic`.
+        "section" => named(),
+        // HTML-AAM: `<img>` is `img` unless decorative (`alt=""` with no other accessible name).
+        "image" => {
+            last(attrs, "alt").is_none_or(|a| {
+                !matches!(crate::controls::without_ascriptions(&a.value), Expr::Str(s, _) if s.is_empty())
+            }) || named()
+        }
+        _ => false,
+    }
+}
+
+/// Literal value checks for `aria-roledescription` (shared with unused-component lint).
+pub(crate) fn check_aria_state_value(prop: PropId, a: &Attr) -> Result<(), LowerError> {
+    if prop != PropId::AccessibilityRoleDescription {
+        return Ok(());
+    }
+    if every_literal(&a.value, |s| s.trim().is_empty()) {
+        return err(
+            "lower-attr-value",
+            "`aria-roledescription` takes a non-empty string",
+            a.span,
+        );
+    }
+    for leaf in contract_checking::value_leaves(&a.value) {
+        if let Expr::Str(s, sp) = crate::controls::without_ascriptions(leaf) {
+            if !s.is_empty() && s.trim().is_empty() {
+                let at = [*sp, a.span][usize::from(std::ptr::eq(leaf, &a.value))];
+                return err(
+                    "lower-attr-value",
+                    "`aria-roledescription` takes a non-empty string (whitespace alone is ignored by assistive technology)",
+                    at,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Role and literal-value refusals for `aria-checked="mixed"`, `aria-multiselectable`,
+/// `aria-readonly` and `aria-roledescription` on an expanded element.
+pub(crate) fn aria_state_refusal(
+    tag: &str,
+    input_switch: bool,
+    attrs: &[Attr],
+    a: &Attr,
+) -> Option<LowerError> {
+    let folded: Constant<'_> = &|_, _| None;
+    match a.name.as_str() {
+        "aria-checked" => {
+            let mixed_span = contract_checking::value_leaves(&a.value).find_map(|leaf| {
+                matches!(crate::controls::without_ascriptions(leaf), Expr::Str(s, _) if s == "mixed")
+                    .then(|| [leaf.span(), a.span][usize::from(std::ptr::eq(leaf, &a.value))])
+            })?;
+            let implicit_binary = || -> Option<&'static str> {
+                if tag != "input" {
+                    return None;
+                }
+                let kind = settled(attrs, "type", folded);
+                let t = kind.as_ref().and_then(text)?;
+                if t.eq_ignore_ascii_case("radio") {
+                    Some("radio")
+                } else if t.eq_ignore_ascii_case("checkbox") && input_switch {
+                    Some("switch")
+                } else {
+                    None
+                }
+            };
+            let forbidden = match last(attrs, "role") {
+                None => implicit_binary(),
+                Some(r) => contract_checking::value_leaves(&r.value).find_map(|leaf| {
+                    let s = text(leaf)?;
+                    if s.trim().is_empty() {
+                        return implicit_binary();
+                    }
+                    applied(s).filter(|r| matches!(*r, "radio" | "menuitemradio" | "switch"))
+                }),
+            }?;
+            err::<()>(
+                "lower-attr-value",
+                format!(
+                    "`aria-checked=\"mixed\"` is refused on `{forbidden}`: a `{forbidden}` takes only `true` or `false`"
+                ),
+                mixed_span,
+            )
+            .err()
+        }
+        "aria-multiselectable" => {
+            let ok = last(attrs, "role").is_some_and(|r| {
+                every_literal(&r.value, |s| {
+                    applied(s).is_some_and(|role| MULTISELECTABLE_ROLES.contains(&role))
+                })
+            });
+            (!ok).then(|| {
+                LowerError {
+                    id: "lower-aria-role",
+                    message: format!(
+                        "`aria-multiselectable` is admitted only on an element with a literal `role` of {}",
+                        words(&MULTISELECTABLE_ROLES)
+                    ),
+                    span: a.span,
+                }
+            })
+        }
+        "aria-readonly" => {
+            if matches!(tag, "input" | "textarea") {
+                return Some(LowerError {
+                    id: "lower-aria-role",
+                    message: format!(
+                        "`aria-readonly` is refused on `{tag}`: write HTML's `readonly` instead"
+                    ),
+                    span: a.span,
+                });
+            }
+            let implicit = matches!(tag, "select" | "th");
+            let ok = match last(attrs, "role") {
+                None => implicit,
+                Some(r) => every_literal(&r.value, |s| {
+                    if s.trim().is_empty() {
+                        implicit
+                    } else {
+                        applied(s).is_some_and(|role| READONLY_ROLES.contains(&role))
+                    }
+                }),
+            };
+            (!ok).then(|| LowerError {
+                id: "lower-aria-role",
+                message: format!(
+                    "`aria-readonly` is admitted only on a `select`, a `th`, or an element with a literal `role` of {}; on `input` and `textarea` write `readonly`",
+                    words(&READONLY_ROLES)
+                ),
+                span: a.span,
+            })
+        }
+        "aria-roledescription" => {
+            let implicit = has_implicit_semantic_role(tag, attrs);
+            let has_role = match last(attrs, "role") {
+                None => implicit,
+                Some(r) => every_literal(&r.value, |s| {
+                    if s.trim().is_empty() {
+                        implicit
+                    } else {
+                        applied(s).is_some_and(|role| {
+                            !matches!(role, "none" | "presentation" | "generic")
+                        })
+                    }
+                }),
+            };
+            if !has_role {
+                return Some(LowerError {
+                    id: "lower-aria-role",
+                    message: "`aria-roledescription` is admitted only on an element that has a semantic role: an element with a literal `role` other than `none`, `presentation` or `generic`, or a semantic HTML tag (a `section` needs `aria-label`, `aria-labelledby` or `title`; a decorative `image` with `alt=\"\"` has no role)".into(),
+                    span: a.span,
+                });
+            }
+            check_aria_state_value(PropId::AccessibilityRoleDescription, a).err()
+        }
+        _ => None,
+    }
 }
 
 /// `a`, `b` or `c`, each in backticks.

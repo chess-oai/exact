@@ -122,5 +122,181 @@ final class FocusFixupMacTests: XCTestCase {
             withExtendedLifetime(row) {}
         }
     }
+
+    /// `focusedNode` reads window responders once per attached window (not once per
+    /// mounted view), preserving the smallest live session node ID across unordered,
+    /// ordered-out, and closed-but-retained windows.
+    func testFocusedNodeReadsWindowRespondersAcrossUnorderedOrderedOutAndClosedWindows() throws {
+        let p = try fixture(navigation: true)
+        let first = try XCTUnwrap(p.views[2]), next = try XCTUnwrap(p.views[3]), other = try XCTUnwrap(p.views[4])
+
+        // Unordered panel (never ordered front): moving a node into it still registers the window.
+        let panel = NSWindow(contentRect: window.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        defer { panel.close() }
+        panel.contentView?.addSubview(other)
+        XCTAssertTrue(window.makeFirstResponder(p.keyView(of: first)))
+        XCTAssertTrue(panel.makeFirstResponder(p.keyView(of: other)))
+        XCTAssertTrue(p.focusedNode === first, "smallest live node ID wins across windows")
+
+        // Ordered-out and closed-but-retained windows still report their live first responder.
+        window.orderOut(nil)
+        XCTAssertTrue(p.focusedNode === first)
+        XCTAssertTrue(window.makeFirstResponder(p.keyView(of: next)))
+        XCTAssertTrue(p.focusedNode === next)
+        p.apply(wireBatch([["op": "destroy", "id": 3]]))
+        XCTAssertTrue(p.focusedNode === other, "destroying lower-ID focus falls through to unordered panel")
+
+        panel.close()
+        XCTAssertTrue(p.focusedNode === other, "closed-but-retained window keeps its live responder")
+        XCTAssertTrue(panel.makeFirstResponder(nil))
+        XCTAssertNil(p.focusedNode)
+
+        // Responder walk runs once per window, not once per mounted view.
+        final class Responder: NSView {
+            var walks = 0
+            override var acceptsFirstResponder: Bool { true }
+            override var superview: NSView? { walks += 1; return super.superview }
+        }
+        let responder = Responder(frame: .zero)
+        window.contentView?.addSubview(responder)
+        XCTAssertTrue(window.makeFirstResponder(responder))
+        responder.walks = 0
+        XCTAssertNil(p.focusedNode)
+        XCTAssertEqual(responder.walks, 1, "one walk from the window's responder")
+    }
+    /// A blur no focus follows owes its `focusout` until the main queue's next turn. A key or a
+    /// press AppKit dispatches first, from its queue, now hears it after that `focusout`, which
+    /// follows the `blur` (UI Events §3.3.2), and it comes once. Each event here is dispatched in
+    /// the turn of the blur, as a queued one is. The focus moved from one field straight to
+    /// another still pairs them: one `focusout`, naming the field the focus went to. One a
+    /// `focusout` handler's own blur owes goes before the key too.
+    func testAnOwedFocusoutGoesBeforeTheNextKeyOrPress() throws {
+        _ = NSApplication.shared
+        clicksArriveAsInTheKeyWindow()
+        let session = ExactApp.shared.makeSession(label: "owed-focusout")
+        defer { session.destroy() }
+        let p = session.presenter
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = ExactView(session: session)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "handlers": ["key", "focusout", "pointerdown"]],
+            ["op": "create", "id": 2, "kind": "input", "props": ["id": "a", "value": ""], "handlers": ["blur"]],
+            ["op": "create", "id": 3, "kind": "input", "props": ["id": "b", "value": ""]],
+            ["op": "children", "id": 1, "ids": [2, 3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 200],
+            ["op": "frame", "id": 2, "x": 10, "y": 10, "w": 200, "h": 30],
+            ["op": "frame", "id": 3, "x": 10, "y": 50, "w": 200, "h": 30]]))
+        window.makeKeyAndOrderFront(nil)
+        var heard: [String] = []
+        p.onFocusEvent = { _, kind, target, related, _ in if kind == "focusout" { heard.append("focusout \(target)>\(related ?? "-")") } }
+        p.onBlur = { heard.append("blur \($0)") }
+        p.onKey = { _, press in heard.append("key \(press.chord)") }
+        p.onPointer = { _, kind, _ in if kind == .down { heard.append("pointerdown") } }
+        func focusA() throws {
+            XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(p.views[2]?.field)))
+            waitForMainQueue()
+            heard = []
+        }
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                 context: nil, characters: "b", charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11))
+        try focusA()
+        window.makeFirstResponder(nil)
+        NSApp.sendEvent(key)
+        XCTAssertEqual(heard, ["blur 2", "focusout a>-", "key b"])
+        waitForMainQueue()
+        XCTAssertEqual(heard, ["blur 2", "focusout a>-", "key b"], "the focusout came once")
+
+        // The page's ground, below both fields.
+        try focusA()
+        window.makeFirstResponder(nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            NSApp.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: NSPoint(x: 250, y: 20), modifierFlags: [], timestamp: 0,
+                                                             windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)))
+        }
+        XCTAssertEqual(heard, ["blur 2", "focusout a>-", "pointerdown"])
+
+        try focusA()
+        XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(p.views[3]?.field)))
+        NSApp.sendEvent(key)
+        waitForMainQueue()
+        XCTAssertEqual(heard, ["blur 2", "focusout a>b", "key b"])
+
+        // A `focusout` handler that focuses the other field and blurs it owes that field's `focusout`
+        // in turn, and it too goes before the key.
+        try focusA()
+        p.onFocusEvent = { [unowned window] _, kind, target, related, _ in
+            guard kind == "focusout" else { return }
+            heard.append("focusout \(target)>\(related ?? "-")")
+            if target == "a", let b = p.views[3]?.field { window?.makeFirstResponder(b); window?.makeFirstResponder(nil) }
+        }
+        window.makeFirstResponder(nil)
+        NSApp.sendEvent(key)
+        XCTAssertEqual(heard, ["blur 2", "focusout a>-", "focusout b>-", "key b"])
+    }
+
+    /// The same owed `focusout` goes first before a pinch (in the pinch's own turn), before
+    /// a key another session's monitor routes to that session's page (two sessions side by side,
+    /// the second first in the window so it has the page's keys; each order of their monitors),
+    /// and before the release of the driver's key, whose down's handler blurred the field.
+    func testAnOwedFocusoutGoesBeforeAPinchAnotherSessionsKeyAndTheDriversRelease() throws {
+        _ = NSApplication.shared
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 600, height: 200))
+        window.contentView = content
+        var heard: [String] = []
+        func page(_ label: String, at x: CGFloat) -> (ExactSession, ExactView) {
+            let session = ExactApp.shared.makeSession(label: label)
+            let view = ExactView(session: session)
+            view.frame = NSRect(x: x, y: 0, width: 300, height: 200)
+            let p = session.presenter
+            p.apply(wireBatch([
+                ["op": "create", "id": 1, "kind": "view", "handlers": ["key", "keyup", "focusout"]],
+                ["op": "create", "id": 2, "kind": "input", "props": ["id": label, "value": ""]],
+                ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+                ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 200],
+                ["op": "frame", "id": 2, "x": 10, "y": 10, "w": 200, "h": 30]]))
+            p.onFocusEvent = { _, kind, target, _, _ in if kind == "focusout" { heard.append("focusout \(target)") } }
+            p.onKey = { _, press in heard.append("\(label) key\(press.up ? "up" : "") \(press.chord)") }
+            return (session, view)
+        }
+        let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                 context: nil, characters: "b", charactersIgnoringModifiers: "b", isARepeat: false, keyCode: 11))
+        func focus(_ session: ExactSession) throws {
+            XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(session.presenter.views[2]?.field)))
+            waitForMainQueue()
+            heard = []
+        }
+        for firstMonitor in ["b", "a"] {
+            let (a, viewA) = page("a", at: 300), (b, viewB) = page("b", at: 0)
+            defer { a.destroy(); b.destroy(); viewA.removeFromSuperview(); viewB.removeFromSuperview() }
+            // Each view installs its monitor as it comes into the window; `b` stays the first subview.
+            if firstMonitor == "b" { content.addSubview(viewB); content.addSubview(viewA) }
+            else { content.addSubview(viewA); content.addSubview(viewB, positioned: .below, relativeTo: viewA) }
+            window.makeKeyAndOrderFront(nil)
+
+            try focus(a)
+            window.makeFirstResponder(nil)
+            // AppKit routes a pinch the test makes to no view (the driver calls `magnify(with:)` itself),
+            // so the check is the monitor's: the `focusout` comes in the pinch's own turn.
+            NSApp.sendEvent(try XCTUnwrap(Agent.magnifyEvent(at: NSPoint(x: 550, y: 20), in: window, delta: 0.1, phase: 1)))
+            XCTAssertEqual(heard, ["focusout a"], "a pinch, monitor \(firstMonitor) first")
+
+            try focus(a)
+            window.makeFirstResponder(nil)
+            NSApp.sendEvent(key)
+            XCTAssertEqual(heard, ["focusout a", "b key b"], "another session's key, monitor \(firstMonitor) first")
+
+            try focus(a)
+            a.presenter.onKey = { [unowned window] _, press in
+                heard.append("a key\(press.up ? "up" : "") \(press.chord)")
+                if !press.up { window?.makeFirstResponder(nil) }
+            }
+            _ = a.agentInstance.type(["id": 2, "key": "b"])
+            XCTAssertEqual(heard, ["a key b", "focusout a", "a keyup b"], "the driver's key, monitor \(firstMonitor) first")
+        }
+    }
 }
 #endif

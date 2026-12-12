@@ -14,8 +14,9 @@ test "the keyboard screen's list ends at the safe area with the keys down" on io
 test "the keyboard screen's content root ends at the keys" on ios
   at "/safe-areas/keyboard"
   clock settle
-  type "sa-keyboard-field" "hi"
-  clock settle
+  tap "sa-keyboard-show"
+  await keyboard overlap
+  expect focused "sa-keyboard-field"
   expect text "sa-keyboard-content-verdict" == "as expected"
   expect text "sa-keyboard-list-verdict" == "as expected"
   expect layout "sa-keyboard-field" bottom <= layout "sa-keyboard-list" bottom
@@ -24,20 +25,15 @@ test "the keyboard screen's content root ends at the keys" on ios
 
 test "each column of the resizes-content screen ends where it says" on ios
   at "/safe-areas/keyboard-resize"
-  clock settle
-  expect text "sa-resize-content-verdict" == "as expected"
-  expect text "sa-resize-columns-verdict" == "as expected"
-  type "sa-resize-field" "hi"
-  clock settle
+  await keyboard overlap
+  expect focused "sa-resize-field"
   expect text "sa-resize-content-verdict" == "as expected"
   expect text "sa-resize-columns-verdict" == "as expected"
 
 test "the tracking screen's composer rests on the keys" on ios
   at "/safe-areas/keyboard-tracking"
-  clock settle
-  expect text "sa-tracking-field-verdict" == "as expected"
-  type "sa-tracking-field" "hi"
-  clock settle
+  await keyboard overlap
+  expect focused "sa-tracking-field"
   expect text "sa-tracking-docked-verdict" == "as expected"
   expect text "sa-tracking-field-verdict" == "as expected"
   expect text "sa-tracking-near-verdict" == "as expected"
@@ -45,13 +41,16 @@ test "the tracking screen's composer rests on the keys" on ios
 
 test "the composer, the pane and the controls lie in the content root" on ios
   at "/safe-areas/composer"
-  clock settle
+  await keyboard overlap
+  expect focused "sa-composer-field"
   expect text "sa-composer-controls-verdict" == "as expected"
   expect text "sa-composer-pane-verdict" == "as expected"
   expect text "sa-composer-list-verdict" == "as expected"
   expect text "sa-composer-composer-verdict" == "as expected"
-  type "sa-composer-field" "hi"
-  clock settle
+  tap "sa-composer-mine"
+  expect focused "sa-composer-field"
+  tap "sa-composer-send"
+  expect focused "sa-composer-field"
   expect text "sa-composer-composer-verdict" == "as expected"
   expect text "sa-composer-list-verdict" == "as expected"
 

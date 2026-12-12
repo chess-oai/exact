@@ -26,9 +26,9 @@ export async function searchDuo({ root, compile, plans, open, pose, settle, chec
     const scrolled = async () => (await session.layout('results-list')).node.space.window.y - (await session.layout('tail-2')).node.space.window.y;
     const initial = await scrolled();
     check((await session.state()).keyboard.visible, 'search: the keys show before the drag');
-    // A person's short drag, held before it lifts so the list does not coast: the first result stays in view, as a tap
-    // on one out of view would scroll it back first
-    const dragged = await session.tap('results-list', { drag: { from: [120, 220], dx: 0, dy: -40, over: 300, hold: 300 } });
+    // Scroll past the grouped list’s top padding, which disappears in the detail column. A shorter drag leaves
+    // the row’s position out of reach there even at the top. Keep the first result visible so tapping it won’t scroll.
+    const dragged = await session.tap('results-list', { drag: { from: [120, 220], dx: 0, dy: -58, over: 300, hold: 300 } });
     check(dragged.delivery === 'platform', 'search: UIKit receives the drag on the results');
     await settle(session);
     const offset = await scrolled();

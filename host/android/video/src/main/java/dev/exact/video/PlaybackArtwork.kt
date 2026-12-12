@@ -21,6 +21,7 @@ import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val MAX_ARTWORK_BYTES = 4 * 1024 * 1024
 private val reads = MoreExecutors.listeningDecorator(Executors.newFixedThreadPool(2))
@@ -56,14 +57,27 @@ class PlaybackArtwork(private val context: Context) : BitmapLoader {
                 }
                 connection.connectTimeout = 8000
                 connection.readTimeout = 8000
+                connection.setRequestProperty("Connection", "close")
+                val cancelled = AtomicBoolean(false)
                 val task = reads.submit<ByteArray> {
                     try {
-                        connection.inputStream.use { readArtwork(it) }
+                        if (cancelled.get()) throw InterruptedIOException()
+                        val stream = connection.inputStream
+                        if (cancelled.get()) {
+                            connection.disconnect()
+                            throw InterruptedIOException()
+                        }
+                        stream.use { readArtwork(it) }
                     } finally {
                         connection.disconnect()
                     }
                 }
-                task.addListener({ if (task.isCancelled) connection.disconnect() }, disconnects)
+                task.addListener({
+                    if (task.isCancelled) {
+                        cancelled.set(true)
+                        connection.disconnect()
+                    }
+                }, disconnects)
                 task
             }
             else -> reads.submit<ByteArray> {

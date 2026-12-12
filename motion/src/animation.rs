@@ -15,7 +15,7 @@
 //! is the appearance the animation started under, as Chrome resolves a rule
 //! once.
 
-use crate::easing::{Easing, EasingError};
+use crate::easing::{Easing, EasingError, JUMP_WIDTH};
 use crate::property::{Property, Value};
 
 mod parse;
@@ -113,6 +113,8 @@ impl FillMode {
 pub enum ListValue {
     /// A box's `clip-path` (LLP 1003.003 D2, D4).
     Clip(crate::clip::ClipValue),
+    /// A 2D CSS `transform` list (LLP 1055.000 D5).
+    Transform(crate::transform::TransformValue),
 }
 
 impl ListValue {
@@ -120,6 +122,7 @@ impl ListValue {
     pub fn property(&self) -> Property {
         match self {
             ListValue::Clip(_) => Property::ClipPath,
+            ListValue::Transform(_) => Property::Transform,
         }
     }
 
@@ -127,6 +130,7 @@ impl ListValue {
     pub fn validate_keyframe(&self) -> Result<(), AnimationError> {
         match self {
             ListValue::Clip(c) => c.validate_keyframe(),
+            ListValue::Transform(t) => t.validate_keyframe(),
         }
     }
 
@@ -134,6 +138,7 @@ impl ListValue {
     pub fn to_css(&self) -> String {
         match self {
             ListValue::Clip(c) => c.to_css(),
+            ListValue::Transform(t) => t.to_css(),
         }
     }
 
@@ -141,6 +146,15 @@ impl ListValue {
     pub fn as_clip(&self) -> Option<&crate::clip::ClipValue> {
         match self {
             ListValue::Clip(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The inner [`crate::transform::TransformValue`], if this is a `transform`.
+    pub fn as_transform(&self) -> Option<&crate::transform::TransformValue> {
+        match self {
+            ListValue::Transform(t) => Some(t),
+            _ => None,
         }
     }
 }
@@ -282,6 +296,10 @@ pub enum AnimationError {
     /// A keyframe's `clip-path` with a negative radius, an empty polygon,
     /// or a path that does not begin with a move.
     InvalidClip,
+    /// A keyframe's `visibility` is not `visible`, `hidden` or `collapse`.
+    InvalidVisibility,
+    /// A `transform` list in a keyframe exceeded [`crate::MAX_TRANSFORM_FUNCTIONS`].
+    TooManyTransformFunctions,
     /// An animation reached an artifact that does not link CSS animations
     /// ([`crate::link_animations`]); its plan is refused at boot (LLP 1047 D6).
     Unlinked,
@@ -345,6 +363,14 @@ impl std::fmt::Display for AnimationError {
             ),
             AnimationError::InvalidClip => f.write_str(
                 "a keyframe `clip-path` is a basic shape with nonnegative radii, or a path that begins with a move",
+            ),
+            AnimationError::InvalidVisibility => {
+                f.write_str("a keyframe `visibility` is `visible`, `hidden` or `collapse`")
+            }
+            AnimationError::TooManyTransformFunctions => write!(
+                f,
+                "a keyframe `transform` holds at most {} functions",
+                crate::MAX_TRANSFORM_FUNCTIONS
             ),
             AnimationError::Unlinked => {
                 f.write_str("CSS animations are not linked into this artifact (LLP 1047 D6)")
@@ -467,6 +493,9 @@ impl Keyframes {
                 }
                 if !v.fits(*p) {
                     return Err(AnimationError::ValueShape);
+                }
+                if *p == Property::Visibility && !crate::property::valid_visibility(*v) {
+                    return Err(AnimationError::InvalidVisibility);
                 }
                 // `box-shadow` is one declaration: its geometry and colour
                 // are set together or not at all (LLP 1062 D9).
@@ -644,10 +673,16 @@ impl Animation {
 
     /// The active duration: duration × iteration count (0 when either is 0).
     pub fn active_duration(&self) -> f64 {
-        if self.duration == 0.0 || self.iterations == 0.0 {
+        Self::active_for(self.duration, self.iterations)
+    }
+
+    /// The active duration of `iterations` of `duration`: their product, 0
+    /// when either is 0.
+    pub fn active_for(duration: f64, iterations: f64) -> f64 {
+        if duration == 0.0 || iterations == 0.0 {
             0.0
         } else {
-            self.duration * self.iterations
+            duration * iterations
         }
     }
 
@@ -657,11 +692,54 @@ impl Animation {
         (self.delay + self.active_duration()).max(0.0)
     }
 
+    /// Whether its value jumps, or nearly, between its start and its end,
+    /// where a reader that rounds its times, keyframe offsets and `linear()`
+    /// stops to `f32`s can show a value the engine does not:
+    /// - two keyframes of a property whose easing moves the value its change
+    ///   over less than `JUMP_WIDTH` (2⁻¹⁰) of progress, times how many
+    ///   durations its delay and active duration span (at least 1; for a
+    ///   negative delay with backwards fill, also scaled by `(|delay| / end).max(1)`
+    ///   so before-phase `f32` end-time rounding stays within budget). A step
+    ///   easing moves it over none, as does a curve where its input stands
+    ///   still ([`Easing::narrowest`]); a zero duration or endless
+    ///   iterations span no finite number;
+    /// - a keyframe between two where the easing before it does not end at
+    ///   1, or the one after it does not start at 0 (`linear(0, 0)`);
+    /// - a list-valued property, which may not interpolate;
+    /// - an iteration that starts over rather than turning back;
+    /// - a delay that ends with no backwards fill before it.
+    ///
+    /// A jump between equal values counts.
+    pub fn jumps(&self) -> bool {
+        let mut span = (self.delay.abs() + self.active_duration()) / self.duration;
+        if self.delay < 0.0 && self.fill.backwards() {
+            let end = self.end_time();
+            if end > 0.0 {
+                span *= (self.delay.abs() / end).max(1.0);
+            }
+        }
+        if !span.is_finite() {
+            return true;
+        }
+        let least = JUMP_WIDTH * span.max(1.0);
+        let narrow = |p: Property| {
+            let track = self.keyframes.track(p, Value::ZERO, false, &self.easing);
+            (track.windows(2)).any(|w| (w[1].0 - w[0].0) * w[0].1.narrowest() < least)
+                || (track.windows(3))
+                    .any(|w| w[0].1.progress(1.0) != 1.0 || w[1].1.progress(0.0) != 0.0)
+        };
+        let properties = self.keyframes.properties();
+        self.keyframes.0.iter().any(|f| !f.lists.is_empty())
+            || properties.contains(&Property::Visibility)
+            || properties.into_iter().any(narrow)
+            || self.iterations > 1.0
+                && matches!(self.direction, Direction::Normal | Direction::Reverse)
+            || self.delay > 0.0 && !self.fill.backwards()
+    }
+
     /// The phase at local time `t` (Web Animations §4.5.8, positive rate).
     pub fn phase(&self, t: f64) -> Phase {
-        let end = self.end_time();
-        let before = self.delay.min(end).max(0.0);
-        let after = (self.delay + self.active_duration()).min(end).max(0.0);
+        let [before, after] = Self::interval(self.delay, self.active_duration());
         if t < before {
             Phase::Before
         } else if t >= after {
@@ -669,6 +747,14 @@ impl Animation {
         } else {
             Phase::Active
         }
+    }
+
+    /// The local times an animation's active interval runs from and to, for
+    /// its `delay` and its `active` duration: Web Animations 1's
+    /// before-active and active-after boundary times (§4.5.8, positive rate).
+    pub fn interval(delay: f64, active: f64) -> [f64; 2] {
+        let end = (delay + active).max(0.0);
+        [delay.min(end).max(0.0), (delay + active).min(end).max(0.0)]
     }
 
     /// The directed progress at local time `t`, or `None` when the animation
@@ -844,10 +930,10 @@ impl Animation {
         }
         let local = (p - a.0) / span;
         let eased = a.1.progress_from(local, before);
-        if property == Property::Rotate {
-            crate::rotation::interpolate(a.2, b.2, eased)
-        } else {
-            a.2.lerp(b.2, eased)
+        match property {
+            Property::Rotate => crate::rotation::interpolate(a.2, b.2, eased),
+            Property::Visibility => crate::property::interpolate_visibility(a.2, b.2, eased),
+            _ => a.2.lerp(b.2, eased),
         }
     }
 
@@ -917,6 +1003,22 @@ impl Animation {
             ListValue::as_clip,
             crate::clip::ClipValue::interpolable,
             crate::clip::ClipValue::lerp,
+        )
+    }
+
+    /// Sample 2D `transform` at local time `t` over `underlying`, or `None`
+    /// when this animation does not affect `transform` then.
+    pub fn sample_transform(
+        &self,
+        t: f64,
+        underlying: &crate::transform::TransformValue,
+    ) -> Option<crate::transform::TransformValue> {
+        self.sample_list(
+            t,
+            underlying,
+            ListValue::as_transform,
+            crate::transform::TransformValue::interpolable,
+            crate::transform::TransformValue::lerp,
         )
     }
 }

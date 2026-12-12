@@ -129,7 +129,7 @@
 use super::{Layout, LayoutInput, LayoutOutput, NodeId, RequestedAxis, RunMode, SizingMode, StaticPosition};
 use crate::CheapCloneStr;
 use crate::debug::debug_log;
-use crate::geometry::{AbsoluteAxis, Line, Point, Size};
+use crate::geometry::{AbsoluteAxis, Line, Point, Rect, Size};
 use crate::style::{AvailableSpace, CalcHandle, CoreStyle};
 #[cfg(feature = "flexbox")]
 use crate::style::{FlexboxContainerStyle, FlexboxItemStyle};
@@ -223,6 +223,15 @@ pub trait LayoutPartialTree: TraversePartialTree {
     #[inline(always)]
     fn set_grid_origin(&mut self, node_id: NodeId, origin: Point<f32>) {
         let _ = (node_id, origin);
+    }
+
+    /// EXACT PATCH 101: a scroll container's in-flow bounds as its final layout padded them at
+    /// their end (patch 67), in its padding box's frame: the edges its in-flow children's margin
+    /// boxes reach with its padding, before their relative offsets, from `Rect::ZERO`. Its
+    /// scrollable overflow is these and its children's contributions.
+    #[inline(always)]
+    fn set_inflow_bounds(&mut self, node_id: NodeId, bounds: Rect<f32>) {
+        let _ = (node_id, bounds);
     }
 
     /// EXACT PATCH 30: a multi-column container's `min-height` and `max-height` as its final

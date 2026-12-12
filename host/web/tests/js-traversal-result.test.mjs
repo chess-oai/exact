@@ -56,3 +56,63 @@ test('a traversal to the fragment shown reaches the history before a view transi
     globalThis.requestAnimationFrame = page.requestAnimationFrame;
   }
 });
+
+test('x_open answers a matching Back/Forward traversal with a rebinding receipt and redirects otherwise', async () => {
+  const page = { document: globalThis.document, requestAnimationFrame: globalThis.requestAnimationFrame };
+  globalThis.document = { addEventListener() {}, getElementById: () => null, querySelector: () => null };
+  globalThis.requestAnimationFrame = f => setTimeout(f, 0);
+  const held = globalThis.heldTails = [], applied = [];
+  try {
+    const rt = await import(resolve(dir, 'rt.js'));
+    (await import(resolve(dir, 'document-scroll.js'))).installDocumentScroll();
+    rt.routes([
+      ['sections', '/', null, true, false],
+      ['demo', '/demo/:section', 0, false, false],
+      ['safe', '/demo/:section/:scenario', 1, false, false],
+    ]);
+    const nav = rt.sig(rt.launch('/demo/safe-areas/toolbar'), null, 'nav');
+    const history = { traversing: null, apply: op => applied.push(op), connect() {}, activate() {}, project() {}, holdLink() { return null; }, personScrolls: 0 };
+    rt.router(nav, history);
+    const openRoute = rt.act(url => rt.W(nav, rt.x_open(nav(), url)));
+    const initial = rt.x_stack(nav()).map(e => e[0]);
+    expect(initial).toEqual([0, 1, 2]);
+    // Non-traversal open replaces /demo/safe-areas/toolbar with /demo/typography (no traversed receipt).
+    openRoute('/demo/typography');
+    const typoId = rt.x_top(nav())[0];
+    expect(rt.x_stack(nav()).map(e => [e[0], e[2]])).toEqual([[0, '/'], [typoId, '/demo/typography']]);
+    expect(applied.at(-1).traversed).toBeUndefined();
+    // Back traversal answered by x_open rebuilds the dropped visits and emits a rebinding receipt.
+    const back = { delivery: 21, from: typoId, visit: 2, tab: 'sections', url: '/demo/safe-areas/toolbar', beneath: [[0, '/'], [1, '/demo/safe-areas']] };
+    history.traversing = { record: back, ua: false };
+    rt.withTraversal(back, () => openRoute('/demo/safe-areas/toolbar'));
+    history.traversing = null;
+    const afterBack = rt.x_stack(nav()).map(e => e[0]);
+    expect(applied.at(-1).traversed).toEqual({
+      delivery: 21,
+      top: afterBack[2],
+      rebound: [[1, afterBack[1]], [2, afterBack[2]]],
+    });
+    // Forward traversal back to /demo/typography rebinds typoId cleanly.
+    const forward = { delivery: 22, from: afterBack[2], visit: typoId, tab: 'sections', url: '/demo/typography', beneath: [[0, '/']] };
+    history.traversing = { record: forward, ua: false };
+    rt.withTraversal(forward, () => openRoute('/demo/typography'));
+    history.traversing = null;
+    const afterForward = rt.x_top(nav())[0];
+    expect(applied.at(-1).traversed).toEqual({
+      delivery: 22,
+      top: afterForward,
+      rebound: [[typoId, afterForward]],
+    });
+    // Redirecting to a different URL during a traversal emits no traversed receipt.
+    const redirect = { delivery: 23, from: afterForward, visit: afterBack[2], tab: 'sections', url: '/demo/safe-areas/toolbar', beneath: [[0, '/'], [afterBack[1], '/demo/safe-areas']] };
+    history.traversing = { record: redirect, ua: false };
+    rt.withTraversal(redirect, () => openRoute('/demo/hdr'));
+    history.traversing = null;
+    expect(applied.at(-1).url).toBe('/demo/hdr');
+    expect(applied.at(-1).traversed).toBeUndefined();
+    for (const tail of held) tail();
+  } finally {
+    globalThis.document = page.document;
+    globalThis.requestAnimationFrame = page.requestAnimationFrame;
+  }
+});

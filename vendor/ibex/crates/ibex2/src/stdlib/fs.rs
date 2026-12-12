@@ -1045,7 +1045,10 @@ fn is_file_at(dir: &std::fs::File, name: &std::ffi::OsStr) -> bool {
         )
     };
     // SAFETY: fstatat returned 0, so it filled `stat`.
-    got == 0 && unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFREG
+    #[allow(clippy::unnecessary_cast)]
+    let regular = got == 0
+        && (unsafe { stat.assume_init() }.st_mode as libc::mode_t) & libc::S_IFMT == libc::S_IFREG;
+    regular
 }
 
 /// Whether the link `name` in `dir` is one this process's user can have made

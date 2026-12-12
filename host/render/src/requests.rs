@@ -1,9 +1,14 @@
 //! A settle's requests: handed to the executor, and an app's aborts answered.
 use super::{Executor, Settled};
 use super::{Ids, Projection, Rendered};
-use exact_runner::{DataSource, Dispatch, FailureKind, Outcome, RequestOut, Runner, RunnerError};
+use exact_executor::RenderHttpStarts;
+use exact_runner::{
+    DataSource, Dispatch, FailureKind, Outcome, RenderHttpPolicy as Policy, RequestOut, Runner,
+    RunnerError,
+};
 use exact_web::document::Site;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// [`crate::render_with`], with a fixed render timestamp in milliseconds since the
@@ -24,18 +29,47 @@ pub fn render_with_at<D: DataSource + 'static, F: Fn() -> D>(
 ) -> Result<Rendered, String> {
     super::render_with_faults_at(
         plan, data, viewport, location, site, deadline, ids, projection, now_ms, delivery, None,
-        None,
+        None, None,
     )
 }
 
+fn defer<D: DataSource>(r: &Runner<D>, x: &Executor, h: &mut Held, ticket: u64) {
+    let cancel: Vec<_> = r
+        .sibling_tickets(ticket)
+        .into_iter()
+        .filter(|&t| {
+            h.gated_fetches.remove(&t);
+            h.waiting.remove(&t);
+            h.ruled.remove(&t);
+            h.parked.retain(|_, r| r.ticket != t);
+            h.refused.insert(t) && t != ticket
+        })
+        .collect();
+    x.cancel(&cancel);
+}
+
+fn skip_deferred<D: DataSource>(r: &Runner<D>, x: &Executor, h: &mut Held, t: u64) -> bool {
+    if !h.refused.contains(&t) && r.ticket_deferred_by_queued(t) {
+        defer(r, x, h, t);
+    }
+    h.refused.contains(&t)
+}
+
 fn hand_out<D: DataSource>(runner: &mut Runner<D>, executor: &Executor, held: &mut Held) {
-    executor.forget(|ticket| runner.holds(ticket));
+    executor.forget(|ticket| runner.holds(ticket) && !held.refused.contains(&ticket));
     // Of the uploads it let go, which had begun to go out (LLP 1016.000 D10).
     let started = executor.let_go_started(|ticket| runner.holds(ticket));
     runner.uploads_started(&started);
     lift(runner, executor, held);
-    for r in runner.take_requests() {
-        runner.record_render_request(&r);
+    let mut pending = Vec::new();
+    let queued: Vec<_> = std::mem::take(&mut held.waiting)
+        .into_values()
+        .chain(runner.take_requests())
+        .collect();
+    for r in queued {
+        if !runner.holds(r.ticket) {
+            continue;
+        }
         // A deadline out of range, or a keepalive Fetch would not send, is refused alike on every host, device work
         // too: the executor refuses it at admission, before a fixture, and its refusal is the source's to shape.
         if r.request
@@ -43,33 +77,40 @@ fn hand_out<D: DataSource>(runner: &mut Runner<D>, executor: &Executor, held: &m
             .or(r.request.keepalive_refusal())
             .is_some()
         {
+            runner.record_render_request(&r);
             held.ruled.insert(r.ticket, r.request.is_ordered());
             run(runner, executor, held, r, Dispatch::Missing);
             continue;
         }
-        // Device capabilities: the environment has none; nor may a long poll run on other work (LLP 1016.000
-        // D8). Each keeps its placeholder for the client to ask.
-        if r.request.surface.is_some()
-            || r.request.storage.is_some()
-            || r.request.long_poll_refusal().is_some()
-        {
-            held.refused.insert(r.ticket);
-            continue;
+        pending.push((runner.render_http_policy(&r), r));
+    }
+    for (policy, r) in &pending {
+        if *policy == Policy::Defer {
+            defer(runner, executor, held, r.ticket);
         }
-        if r.request.is_share_ack() {
+    }
+    for (policy, r) in pending {
+        if held.refused.contains(&r.ticket) {
+            continue;
+        } else if r.request.is_share_ack() {
             let _ = exact_runner::share_ack::arm(runner, &r, false);
-            continue;
-        }
-        let dispatch = if let Some(fault) = runner.fault_dispatch(&r) {
-            fault
+        } else if policy == Policy::Wait {
+            held.waiting.insert(r.ticket, r);
         } else {
-            match r.request.continuation {
-                Some(token) => runner.dispatch_work(token),
-                None if r.request.is_native() => runner.native_work(&r.request),
-                None => Dispatch::Missing,
+            runner.record_render_request(&r);
+            if r.request.fetch.is_some() && !r.request.stream {
+                held.gated_fetches.insert(r.ticket);
             }
-        };
-        run(runner, executor, held, r, dispatch);
+            let dispatch =
+                runner
+                    .fault_dispatch(&r)
+                    .unwrap_or_else(|| match r.request.continuation {
+                        Some(t) => runner.dispatch_work(t),
+                        None if r.request.is_native() => runner.native_work(&r.request),
+                        None => Dispatch::Missing,
+                    });
+            run(runner, executor, held, r, dispatch);
+        }
     }
     for (token, dispatch) in runner.release_work() {
         if let Some(r) = held.parked.remove(&token) {
@@ -86,13 +127,15 @@ fn hand_out<D: DataSource>(runner: &mut Runner<D>, executor: &Executor, held: &m
 /// dispatched on this thread, after that commit (LLP 1027.002 D3), and one
 /// its source holds waits for a later release.
 #[derive(Default)]
-struct Held {
+pub(super) struct Held {
     /// Held by their source until a later commit releases them.
     parked: BTreeMap<u64, RequestOut>,
+    waiting: BTreeMap<u64, RequestOut>,
     /// Refused by the environment: the resource keeps its placeholder.
     refused: BTreeSet<u64>,
     /// Turned away at the executor's limits: the render is busy.
     busy: BTreeSet<u64>,
+    gated_fetches: BTreeSet<u64>,
     /// Refused by a rule every host applies, until the executor's admission
     /// refuses them: whether each is ordered.
     ruled: BTreeMap<u64, bool>,
@@ -163,12 +206,16 @@ fn run<D: DataSource>(
 pub(super) fn settle_aborts<D: DataSource>(
     runner: &mut Runner<D>,
     executor: &Executor,
+    held: &mut Held,
 ) -> Result<bool, RunnerError> {
     runner.collect_aborts();
     let mut aborted = false;
     while let Some((ticket, outcome)) = runner.take_aborted_answer() {
-        runner.fulfill_measured(ticket, outcome, None)?;
-        aborted = true;
+        if !skip_deferred(runner, executor, held, ticket) {
+            runner.fulfill_measured(ticket, outcome, None)?;
+            aborted = true;
+            break;
+        }
     }
     executor.cancel(&runner.take_explicit_aborts());
     Ok(aborted)
@@ -193,10 +240,39 @@ fn settle_with_clock<D: DataSource>(
     executor: &Executor,
     deadline: Instant,
     clock: impl Fn() -> Instant,
+    next: impl FnMut() -> Option<super::pump::Completion>,
+) -> Result<Settled, RunnerError> {
+    let starts = Arc::new(RenderHttpStarts::open());
+    executor.set_render_http_starts(Some(starts.clone()));
+    let result = pump_render(runner, executor, &starts, deadline, clock, next);
+    for ticket in starts.close() {
+        runner.record_render_dispatch(ticket);
+    }
+    if matches!(result, Ok(Settled::Deadline)) {
+        let tickets: Vec<_> = runner
+            .pending()
+            .into_iter()
+            .map(|(_, ticket)| ticket)
+            .collect();
+        executor.cancel(&tickets);
+    }
+    executor.set_render_http_starts(None);
+    result
+}
+
+fn pump_render<D: DataSource>(
+    runner: &mut Runner<D>,
+    executor: &Executor,
+    starts: &RenderHttpStarts,
+    deadline: Instant,
+    clock: impl Fn() -> Instant,
     mut next: impl FnMut() -> Option<super::pump::Completion>,
 ) -> Result<Settled, RunnerError> {
     let mut held = Held::default();
     loop {
+        for ticket in starts.take() {
+            runner.record_render_dispatch(ticket);
+        }
         hand_out(runner, executor, &mut held);
         // A share acknowledgement's answer, and a refusal by rule, as a host
         // settles them: an ordered refusal once the ordered work admitted
@@ -207,8 +283,10 @@ fn settle_with_clock<D: DataSource>(
             else {
                 break;
             };
-            runner.fulfill_measured(ticket, outcome, None)?;
-            settled_now = true;
+            if !skip_deferred(runner, executor, &mut held, ticket) {
+                runner.fulfill_measured(ticket, outcome, None)?;
+                settled_now = true;
+            }
             if clock() >= deadline {
                 return Ok(Settled::Deadline);
             }
@@ -219,13 +297,16 @@ fn settle_with_clock<D: DataSource>(
                 return Ok(Settled::Deadline);
             }
         }
-        if settled_now || settle_aborts(runner, executor)? {
+        if settled_now || settle_aborts(runner, executor, &mut held)? {
             if clock() >= deadline {
                 return Ok(Settled::Deadline);
             }
             continue;
         }
-        if let Some(settled) = completion(runner, &held) {
+        if let Some(settled) = completion(runner, &held, true) {
+            for ticket in std::mem::take(&mut held.waiting).into_keys() {
+                defer(runner, executor, &mut held, ticket);
+            }
             return Ok(settled);
         }
         executor.begin_pump();
@@ -233,23 +314,28 @@ fn settle_with_clock<D: DataSource>(
         let mut taken = false;
         loop {
             // An open stream's first value can complete the render (LLP 1162 D3).
-            if let Some(settled) = completion(runner, &held) {
+            if let Some(settled) = completion(runner, &held, false) {
                 return Ok(settled);
             }
             let Some((ticket, outcome, timing)) = pump.take(&mut next) else {
                 break;
             };
+            for ticket in starts.take() {
+                runner.record_render_dispatch(ticket);
+            }
             taken = true;
-            if matches!(
-                outcome,
+            if skip_deferred(runner, executor, &mut held, ticket) {
+                continue;
+            }
+            let creds = held.gated_fetches.remove(&ticket);
+            match &outcome {
                 Outcome::Failed {
                     kind: FailureKind::Refused,
-                    ..
+                    message,
+                } if !(creds && message.contains(exact_runner::RENDER_CREDENTIALS_REFUSAL)) => {
+                    defer(runner, executor, &mut held, ticket);
                 }
-            ) {
-                held.refused.insert(ticket);
-            } else {
-                runner.fulfill_measured(ticket, outcome, timing)?;
+                _ => _ = runner.fulfill_measured(ticket, outcome, timing)?,
             }
             if clock() >= deadline {
                 return Ok(Settled::Deadline);
@@ -265,7 +351,7 @@ fn settle_with_clock<D: DataSource>(
     }
 }
 
-fn completion<D: DataSource>(runner: &Runner<D>, held: &Held) -> Option<Settled> {
+fn completion<D: DataSource>(runner: &Runner<D>, held: &Held, wait: bool) -> Option<Settled> {
     runner
         .pending()
         .iter()
@@ -277,6 +363,7 @@ fn completion<D: DataSource>(runner: &Runner<D>, held: &Held) -> Option<Settled>
         .all(|(_, t)| {
             held.refused.contains(t)
                 || held.busy.contains(t)
+                || (wait && held.waiting.contains_key(t))
                 || runner.is_reask_wait(*t)
                 || runner.is_open_stream(*t)
         })

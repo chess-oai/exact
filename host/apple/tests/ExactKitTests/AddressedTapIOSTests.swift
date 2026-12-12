@@ -897,5 +897,45 @@ final class AddressedTapIOSTests: XCTestCase {
         whole.removeFromSuperview()
         XCTAssertLessThan(Date().timeIntervalSince(started), 1, "matched in polynomial time")
     }
+
+    /// #3366: iOS `tree --ax` classifies names past 200 characters with ECMAScript whitespace rules.
+    func testAxNameTrimmingPast200CharactersMatchesECMAScriptWhitespace() throws {
+        let p = Presenter()
+        let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+        let w = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        w.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        w.rootViewController = UIViewController()
+        w.makeKeyAndVisible()
+        self.window = w
+        p.viewport.frame = w.bounds
+        w.rootViewController?.view.addSubview(p.viewport)
+        let bom = String(repeating: "\u{FEFF}", count: 201)
+        let nel = String(repeating: "\u{0085}", count: 201)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "button", "handlers": ["press"], "props": ["testId": "bom"]],
+            ["op": "create", "id": 3, "kind": "button", "handlers": ["press"], "props": ["testId": "nel"]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 100.0, "h": 44.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 50.0, "w": 100.0, "h": 44.0],
+        ]))
+        // Assign directly to avoid Foundation's `JSONSerialization` stripping a leading UTF-8 BOM in `wireBatch`.
+        p.views[2]?.props["accessibilityLabel"] = bom
+        p.views[3]?.props["accessibilityLabel"] = nel
+        p.syncAccessibility()
+        XCTAssertEqual(p.views[2]?.accessibilityLabel?.count, 201)
+        XCTAssertEqual(p.views[3]?.accessibilityLabel?.count, 201)
+        let ax = p.axElements(roots: [p.viewport])
+        let items = try XCTUnwrap(ax["elements"] as? [[String: Any]])
+        let bomEl = try XCTUnwrap(items.first { ($0["id"] as? UInt32) == 2 })
+        XCTAssertEqual(bomEl["name"] as? String, "", "201 U+FEFF chars are ECMAScript whitespace -> empty")
+        XCTAssertNil(bomEl["nameTruncated"], "empty whitespace-only name must not set nameTruncated")
+        let nelEl = try XCTUnwrap(items.first { ($0["id"] as? UInt32) == 3 })
+        XCTAssertEqual(nelEl["name"] as? String, String(repeating: "\u{0085}", count: 199) + "…",
+                       "201 U+0085 chars are non-ECMAScript-whitespace -> truncated")
+        XCTAssertEqual(nelEl["nameTruncated"] as? Bool, true)
+    }
 }
 #endif

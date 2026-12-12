@@ -64,11 +64,13 @@ impl<D: super::DataSource> super::Presenter<D> {
         binding: exact_runner::ReorderBinding,
         now: f64,
     ) -> bool {
+        let event_ms = self.contact_event_ms(Some(now)).unwrap_or(now);
         let Some(mut contact) = self.contact.take() else {
             return false;
         };
         match self.begin_arrange(binding, now) {
-            Ok(Some(held)) => {
+            Ok(Some(mut held)) => {
+                self.seed_arrange_velocity(&mut held, event_ms);
                 contact.hold = Some(held);
                 contact.origin = contact.position;
                 contact.candidate = Some(super::Candidate::Arrange(binding));

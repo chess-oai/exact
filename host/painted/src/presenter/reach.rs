@@ -239,6 +239,8 @@ impl<D: DataSource> Presenter<D> {
         if changed.is_empty() {
             return false;
         }
+        // The reader follows no claimed scroller's timelines.
+        self.host.relower(std::iter::empty());
         for &(_, key, _, _) in &changed {
             self.repaint_reach(key, true);
         }

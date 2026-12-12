@@ -16,13 +16,14 @@
 // (document-glue.js). Where no head sets a title it is the selected route's
 // header's heading, else the app's name (navigation.js `pageTitle`, both web
 // targets': LLP 1115.000 D4.1).
-import { unselected, unselectedForHead, pageTitle, pageSaid, panelsOf, viewChildren, overPage, fitVisualViewport, onVisualViewport, refreshPreparedLinkHrefs } from "./navigation.js";
+import { unselected, unselectedForHead, pageTitle, pageSaid, panelsOf, viewChildren, overPage, fitVisualViewport, onVisualViewport, refreshPreparedLinkHrefs, syncDialogFrame } from "./navigation.js";
 import { Hooks } from "./tree.js";
 import { rt as Link, probe } from "./rt-link.js";
 import { syncThemeColor } from "./theme-color.js";
+const THEME_COLOR = true;
 import { headTags } from "./head-tags.js";
 import { canonical } from "./route-pattern.js";
-import { scope, mounted, owner, onEnd, adopting, unadopted, end, stood, PrepareTasks, routeAt, launchLocation, say, After, useTraversal, pressFeedback, withTraversal } from "./rt.js";
+import { scope, mounted, owner, onEnd, adopting, unadopted, end, stood, PrepareTasks, TASK_REGIONS, routeAt, launchLocation, say, After, Paint, useTraversal, pressFeedback, withTraversal } from "./rt.js";
 
 /** The active head's fields by prop name (`headTitle` …): what a renderer
  * reads (render.mjs), and the agent's `state.head`. */
@@ -95,6 +96,7 @@ export function head(t, fields, effect, after) {
 }
 /** Whether `e` lies under a route or a tabpanel its navigation root leaves unselected (runner/src/head.rs `inactive`). */
 export function inactive(e) { for (let p = e.parentNode; p; p = p.parentNode) if (p.hasAttribute?.("navigationBack") && unselected(p).some(off => off.contains(e))) return true; return false; }
+let ThemeColorSynced = false;
 function publish() {
   const root = document.getElementById("exact-root"), live = [], next = {}, depth = {};
   // Each active head with its place: its own and each ancestor's position
@@ -113,11 +115,18 @@ function publish() {
     depth[k] = at.length; next[k] = k === "headStatus" ? v : String(v);
   }
   if (JSON.stringify(next) === JSON.stringify(Head)) return;
+  const prevThemeColor = THEME_COLOR ? (Head.headThemeColor ?? null) : null;
   for (const k in Head) delete Head[k];
   Object.assign(Head, next);
   Title = undefined;
   pageTitle(Head.headTitle ?? null);
-  syncThemeColor(Head.headThemeColor ?? null);
+  if (THEME_COLOR) {
+    const nextThemeColor = Head.headThemeColor ?? null;
+    if (!ThemeColorSynced || nextThemeColor !== prevThemeColor) {
+      ThemeColorSynced = true;
+      syncThemeColor(nextThemeColor);
+    }
+  }
 }
 // The manifest's origin, which the build writes (build.mjs), and a mounted build's `siteHref` (site.js).
 const ORIGIN = null;
@@ -133,6 +142,12 @@ function keepTags() {
   Title = title; Address = address;
   writeTags(headTags({ description: Head.headDescription, robots: Head.headRobots, canonical: Head.headCanonical, image: Head.headImage }, title, name, address, ORIGIN, MOUNTED), Object.keys(Head).length);
 }
+/** Publish any `head` mounted outside a commit (an adoption slice) without re-running commit hooks. */
+export function syncHead() {
+  if (!Heads.size) return;
+  publish();
+  keepTags();
+}
 /** `fs` among what a commit runs after its tree, before `keepTags`, which reads what they set. */
 function before(after, ...fs) {
   const at = after.indexOf(keepTags);
@@ -144,18 +159,23 @@ function before(after, ...fs) {
  * a tag whose value alone differs is rewritten in place, so a head that still says what the page was served with is
  * not written at all. */
 function writeTags(tags, said) {
-  const head = document.head, own = [...head.querySelectorAll("[data-exact-head]")], value = key => key === "rel" ? "href" : "content";
+  const head = document.head, own = [...head.querySelectorAll("[data-exact-head]")];
   if (!own.length && !said) return;
   const at = tags.map(([key, name]) => own.find(e => e.getAttribute(key) === name));
   if (own.length === tags.length && own.every(e => at.includes(e))) {
-    tags.forEach(([key, , v], i) => { if (at[i].getAttribute(value(key)) !== v) at[i].setAttribute(value(key), v); });
+    tags.forEach(([key, , v], i) => {
+      const attr = key === "rel" ? "href" : "content";
+      if (at[i].getAttribute(attr) !== v) at[i].setAttribute(attr, v);
+    });
     return;
   }
   const next = own.length ? own.at(-1).nextSibling : head.querySelector('meta[name="viewport"]')?.nextSibling ?? null;
   for (const e of own) e.remove();
   for (const [key, name, v] of tags) {
     const e = document.createElement(key === "rel" ? "link" : "meta");
-    e.setAttribute(key, name); e.setAttribute(value(key), v); e.setAttribute("data-exact-head", "");
+    e.setAttribute(key === "rel" ? "rel" : key === "property" ? "property" : "name", name);
+    e.setAttribute(key === "rel" ? "href" : "content", v);
+    e.setAttribute("data-exact-head", "");
     head.insertBefore(e, next);
   }
 }
@@ -202,13 +222,22 @@ export function markRoutes(root) {
     const stacks = (panels.length ? panels : [nav]).map(p => viewChildren(p).filter(r => r.hasAttribute("navigationKey")));
     const at = stacks.findIndex(routes => routes.some(r => r.getAttribute("navigationKey") === key));
     if (at < 0) continue;
-    const mark = (e, hidden, inert) => { if (hidden) e.style.setProperty("visibility", "hidden"); if (inert) e.setAttribute("inert", ""); };
+    const mark = (e, hidden, inert) => {
+      if (hidden) {
+        e.style.setProperty("visibility", "hidden");
+        e.setAttribute("data-exact-route-hidden", "");
+      }
+      if (inert) e.setAttribute("inert", "");
+    };
     panels.forEach((p, i) => mark(p, i !== at, i !== at));
     stacks.forEach((routes, i) => {
       const shown = i === at ? routes.findIndex(r => r.getAttribute("navigationKey") === key) : routes.length - 1;
       const sheet = overPage(routes[shown]);
       const beneath = routes.findLastIndex((r, j) => j < shown && !overPage(r));
-      routes.forEach((r, j) => mark(r, j !== shown && !(sheet && j >= beneath && j < shown), j !== shown));
+      routes.forEach((r, j) => {
+        mark(r, j !== shown && !(sheet && j >= beneath && j < shown), j !== shown);
+        if (r.hasAttribute("navigationPresentation")) syncDialogFrame(r);
+      });
     });
   }
 }
@@ -238,47 +267,107 @@ const Waiting = new Map();
 const WaitingRoutes = new Map();
 let Every = false;
 export const panelBuildsNow = () => Every || !!globalThis.__exactRender || adopting();
+const openOne = (pick, map, unadopt, seq, runWith) => {
+  const list = pick();
+  if (!list.length) return false;
+  const [e, els] = list[0];
+  const w = map.get(e);
+  if (!w) return true;
+  map.delete(e);
+  if (unadopt) e.removeAttribute('data-exact-unbuilt');
+  if (dead(w.up)) return true;
+  const build = () => {
+    if (TASK_REGIONS && w.prepared && !dead(w.prepared.s)) {
+      refreshPreparedLinkHrefs(w.prepared.shell);
+      e.append(...w.prepared.shell.childNodes);
+      Paint?.list(e);
+      mounted(w.prepared.s);
+    } else {
+      const go = () => scope(() => w.build(e), w.up);
+      if (unadopt) unadopted(go); else go();
+    }
+  };
+  if (globalThis.__exactCommitTraps !== false) {
+    let by;
+    for (const el of els) if (el?.$tabSeq === seq) { by = el.$tabBy ?? null; break; }
+    if (by === undefined && w.seq === seq) by = w.by ?? null;
+    if (by !== undefined) { runWith(by, build); return true; }
+  }
+  build();
+  return true;
+};
+/** Build each waiting panel its root now selects, and each deferred route now visible. */
+function openDeferred(seq, runWith) {
+  // Re-evaluate after each open so a reentrant switch inside mount/build hooks does not open a stale selection.
+  while (Tabs.openPanels?.(seq, runWith) || Tabs.openRoutes?.(seq, runWith));
+}
+function prepareMap(map, pick, unadopt) {
+  for (let open = pick(true); open.length; open = pick(true)) {
+    const [e] = open[0], waiting = map.get(e);
+    if (!waiting) continue;
+    if (dead(waiting.up)) { map.delete(e); continue; }
+    const shell = e.cloneNode(false);
+    const run = () => scope(() => waiting.build(shell), waiting.up, true);
+    const s = unadopt ? unadopted(run) : run();
+    waiting.prepared = { shell, s };
+    const keep = () => {};
+    keep.refused = () => {
+      if (map.get(e) === waiting && waiting.prepared?.s === s) {
+        waiting.prepared = null;
+        if (!s.gone) end(s);
+      }
+    };
+    stood(keep);
+  }
+}
+/** Validate a newly selected panel's or route's tasks before publishing the selection. */
+function prepareDeferred() {
+  if (!TASK_REGIONS || !PrepareTasks) return;
+  Tabs.preparePanels?.();
+  Tabs.prepareRoutes?.();
+}
+let PickPanels = null, PickRoutes = null;
 /** What a commit runs for deferred panels and routes: installed by the first `tp` or `rc`. */
-export const Tabs = { open: null, prepare: null, waitingShared: null };
-const installDeferred = () => {
+export const Tabs = { open: null, prepare: null };
+const defer = (map, e, build, sh) => {
   Tabs.open = openDeferred;
-  Tabs.prepare = prepareDeferred;
-  Tabs.waitingShared = waitingDeferred;
+  if (TASK_REGIONS) Tabs.prepare = prepareDeferred;
+  map.set(e, globalThis.__exactCommitTraps !== false ? { build, up: owner(), prepared: null, sh, by: Tabs.by?.() ?? null, seq: Tabs.seq ?? 0 } : { build, up: owner(), prepared: null, sh });
+  onEnd(() => map.delete(e));
 };
 /** Panel `e` waits; `build` makes its contents, in the scope in force here, when it is first selected. */
 export function tp(e, build, sh) {
-  installDeferred();
   Every = panelBuildsNow();
   if (Every) return scope(() => build(e), owner());
-  Waiting.set(e, { build, up: owner(), prepared: null, sh });
-  onEnd(() => Waiting.delete(e));
+  PickPanels = toOpen;
+  Tabs.openPanels = (seq, runWith) => openOne(toOpen, Waiting, false, seq, runWith);
+  if (TASK_REGIONS) Tabs.preparePanels = () => prepareMap(Waiting, toOpen, false);
+  defer(Waiting, e, build, sh);
 }
 /** Route `e` waits while covered on `render=build` (LLP 1038), and stays deferred through adoption until revealed. */
 export function rc(e, build, sh) {
+  const hold = () => {
+    PickRoutes = toOpenRoutes;
+    Tabs.openRoutes = (seq, runWith) => openOne(toOpenRoutes, WaitingRoutes, true, seq, runWith);
+    if (TASK_REGIONS) Tabs.prepareRoutes = () => prepareMap(WaitingRoutes, toOpenRoutes, true);
+    defer(WaitingRoutes, e, build, sh);
+  };
   if (globalThis.__exactRender) {
     const pages = globalThis.__exactPages;
     const route = pages ? routeAt(launchLocation()) : -1;
     if (!pages || (pages[route]?.[0] ?? 'build') !== 'build') return scope(() => build(e), owner());
-    installDeferred();
     e.setAttribute('data-exact-unbuilt', '');
-    WaitingRoutes.set(e, { build, up: owner(), prepared: null, sh });
-    onEnd(() => WaitingRoutes.delete(e));
-    return;
+    return hold();
   }
-  if (adopting()) {
-    if (!e.hasAttribute('data-exact-unbuilt')) return scope(() => build(e), owner());
-    installDeferred();
-    WaitingRoutes.set(e, { build, up: owner(), prepared: null, sh });
-    onEnd(() => WaitingRoutes.delete(e));
-    return;
-  }
+  if (adopting() && e.hasAttribute('data-exact-unbuilt')) return hold();
   return scope(() => build(e), owner());
 }
-function waitingDeferred(overrides, leaving) {
+export function waitingDeferred(overrides, leaving) {
   if (!Waiting.size && !WaitingRoutes.size) return null;
   const out = [];
-  for (const [map, list] of [[Waiting, toOpen(false, overrides, leaving)], [WaitingRoutes, toOpenRoutes(false, overrides, leaving)]]) {
-    for (const e of list) {
+  for (const [map, pick] of [[Waiting, PickPanels], [WaitingRoutes, PickRoutes]]) {
+    if (!pick) continue;
+    for (const [e] of pick(false, overrides, leaving)) {
       const w = map.get(e);
       if (!w || dead(w.up)) continue;
       const sh = Link.sharedRegions ? (w.sh ?? 0) : 1;
@@ -290,76 +379,23 @@ function waitingDeferred(overrides, leaving) {
 /** Whether `e` is a panel whose tab has never been selected: the agent's `unopened`. */
 export const unopened = e => Waiting.has(e);
 const dead = s => { for (; s; s = s.up) if (s.gone) return true; return false; };
-/** Build each waiting panel its root now selects, and each deferred route now visible. */
-function openDeferred() {
-  // Re-evaluate after each open so a reentrant switch inside mount/build hooks does not open a stale selection.
-  for (;;) {
-    const open = toOpen();
-    if (open.length) {
-      const e = open[0], waiting = Waiting.get(e);
-      if (!waiting) continue;
-      Waiting.delete(e);
-      if (dead(waiting.up)) continue;
-      if (waiting.prepared && !dead(waiting.prepared.s)) {
-        refreshPreparedLinkHrefs(waiting.prepared.shell);
-        e.append(...waiting.prepared.shell.childNodes);
-        mounted(waiting.prepared.s);
-      } else scope(() => waiting.build(e), waiting.up);
-      continue;
-    }
-    const routes = toOpenRoutes();
-    if (!routes.length) break;
-    const e = routes[0], waiting = WaitingRoutes.get(e);
-    if (!waiting) continue;
-    WaitingRoutes.delete(e);
-    e.removeAttribute('data-exact-unbuilt');
-    if (dead(waiting.up)) continue;
-    if (waiting.prepared && !dead(waiting.prepared.s)) {
-      refreshPreparedLinkHrefs(waiting.prepared.shell);
-      e.append(...waiting.prepared.shell.childNodes);
-      mounted(waiting.prepared.s);
-    } else unadopted(() => scope(() => waiting.build(e), waiting.up));
-  }
-}
-/** Validate a newly selected panel's or route's tasks before publishing the selection. */
-function prepareDeferred() {
-  if (!PrepareTasks) return;
-  for (const [map, pick, unadopt] of [[Waiting, () => toOpen(true), false], [WaitingRoutes, () => toOpenRoutes(true), true]]) {
-    for (let open = pick(); open.length; open = pick()) {
-      const e = open[0], waiting = map.get(e);
-      if (!waiting) continue;
-      if (dead(waiting.up)) { map.delete(e); continue; }
-      const shell = e.cloneNode(false);
-      const run = () => scope(() => waiting.build(shell), waiting.up, true);
-      const s = unadopt ? unadopted(run) : run();
-      waiting.prepared = { shell, s };
-      const keep = () => {};
-      keep.refused = () => {
-        if (map.get(e) === waiting && waiting.prepared?.s === s) {
-          waiting.prepared = null;
-          if (!s.gone) end(s);
-        }
-      };
-      stood(keep);
-    }
-  }
-}
+const readAttr = (e, name, preparing, overrides) => {
+  const map = overrides?.get(e);
+  if (map?.has(name)) return map.get(name);
+  const f = preparing && e.$taskProps?.[name];
+  if (!f) return e.getAttribute(name);
+  const v = !globalThis.__exactProduction ? probe(f) : f();
+  return v == null ? null : String(v);
+};
 function toOpenRoutes(preparing = false, overrides = null, leaving = null) {
   if (!WaitingRoutes.size) return [];
-  const read = (e, name) => {
-    const map = overrides?.get(e);
-    if (map?.has(name)) return map.get(name);
-    const f = preparing && e.$taskProps?.[name];
-    if (!f) return e.getAttribute(name);
-    const v = !globalThis.__exactProduction ? probe(f) : f();
-    return v == null ? null : String(v);
-  };
+  const read = (e, name) => readAttr(e, name, preparing, overrides);
   const open = [];
   for (const [e, w] of WaitingRoutes) {
     if (preparing && w.prepared) continue;
     let root = e.parentElement;
     while (root && !root.hasAttribute("navigationKey")) root = root.parentElement;
-    if (!root?.hasAttribute("navigationBack")) { open.push(e); continue; }
+    if (!root?.hasAttribute("navigationBack")) { open.push([e, [e]]); continue; }
     const panels = panelsOf(root);
     const stacks = (panels.length ? panels : [root]).map(p => viewChildren(p).filter(r => !leaving?.(r) && r.hasAttribute("navigationKey")));
     let sIdx = -1, rIdx = -1;
@@ -367,29 +403,23 @@ function toOpenRoutes(preparing = false, overrides = null, leaving = null) {
       const j = stacks[i].indexOf(e);
       if (j >= 0) { sIdx = i; rIdx = j; break; }
     }
-    if (sIdx < 0) { open.push(e); continue; }
+    if (sIdx < 0) { open.push([e, [e, root]]); continue; }
     const key = read(root, "navigationKey");
     const at = stacks.findIndex(routes => routes.some(r => read(r, "navigationKey") === key));
-    if (at < 0) { open.push(e); continue; }
+    if (at < 0) { open.push([e, [e, root]]); continue; }
     if (sIdx !== at) continue;
     const routes = stacks[at];
     const shown = routes.findIndex(r => read(r, "navigationKey") === key);
     const sheet = overPage(routes[shown]);
     const beneath = routes.findLastIndex((r, j) => j < shown && !overPage(r));
-    const split = read(e, "navigationSplit") === "split";
-    if (rIdx === shown || (sheet && rIdx >= beneath && rIdx < shown) || (split && rIdx < shown)) open.push(e);
+    const split = read(e, "navigationSplit");
+    const asksSplit = split === "split" || /^[1-9]\d{0,5}$/.test(split ?? "");
+    if (rIdx === shown || (sheet && rIdx >= beneath && rIdx < shown) || (asksSplit && rIdx < shown)) open.push([e, [e, root]]);
   }
   return open;
 }
 function toOpen(preparing = false, overrides = null, leaving = null) {
-  const read = (e, name) => {
-    const map = overrides?.get(e);
-    if (map?.has(name)) return map.get(name);
-    const f = preparing && e.$taskProps?.[name];
-    if (!f) return e.getAttribute(name);
-    const v = !globalThis.__exactProduction ? probe(f) : f();
-    return v == null ? null : String(v);
-  };
+  const read = (e, name) => readAttr(e, name, preparing, overrides);
   const made = e => !Waiting.has(e) || (preparing && Waiting.get(e).prepared);
   const contents = e => preparing ? Waiting.get(e)?.prepared?.shell ?? e : e;
   const open = [], roots = new Set();
@@ -399,16 +429,22 @@ function toOpen(preparing = false, overrides = null, leaving = null) {
     while (root && !root.hasAttribute("navigationKey")) root = root.parentElement;
     if (!root?.hasAttribute("navigationBack")) root = null;
     const panels = root ? panelsOf(root) : [];
-    if (!panels.includes(e)) { open.push(e); continue; }
+    if (!panels.includes(e)) { open.push([e, [e, root]]); continue; }
     if (roots.has(root)) continue;
     roots.add(root);
     const key = read(root, "navigationKey");
     // A panel holds the key once this runtime built it: an adopted page's
     // waiting panel already shows its rendered routes, which only `build` wires.
     if (panels.some(p => made(p) && viewChildren(contents(p)).some(r => !leaving?.(r) && read(r, "navigationKey") === key))) continue;
-    const named = [...root.getElementsByTagName("*")].filter(t => read(t, "aria-selected") === "true").map(t => read(t, "aria-controls")).filter(Boolean);
-    const waiting = panels.filter(p => !made(p)), chosen = waiting.find(p => { const id = read(p, "id"); return id && named.includes(id); }) ?? waiting[0];
-    if (chosen) open.push(chosen);
+    const tabs = [...root.getElementsByTagName("*")].filter(t => read(t, "aria-selected") === "true" && read(t, "aria-controls"));
+    const waiting = panels.filter(p => !made(p));
+    let tab = null;
+    const chosen = waiting.find(p => {
+      const id = read(p, "id");
+      tab = id ? tabs.find(t => read(t, "aria-controls") === id) ?? null : null;
+      return !!tab;
+    }) ?? waiting[0];
+    if (chosen) open.push([chosen, [tab, chosen, root]]);
   }
   return open;
 }

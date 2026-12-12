@@ -135,16 +135,31 @@ export function serverEntry(dir) {
  * sources or files make is another build's. `why` says there is no address for such a page, which opens whatever
  * selection and discovery find: no build here, or their refusal. */
 export function requestServer(dir, env = process.env, served = null) {
-  const none = served && readIn(dir, 'app.ts') !== null && !(appSourceInputs(dir) && finished(served));
+  const marker = served ? finished(served) : null;
+  const hasAppTs = readIn(dir, 'app.ts') !== null;
+  const none = served && !(marker && (!hasAppTs || appSourceInputs(dir)));
   try {
-    const chosen = none && env.EXACT_BACKEND_ORIGIN == null ? null : backendOrigin(dir, env);
+    if (served) {
+      if (env.EXACT_BACKEND_ORIGIN != null) {
+        const chosen = backendOrigin(dir, env);
+        return { url: chosen && onThisMachine(chosen) ? chosen.replace(/\/+$/, '') : null };
+      }
+      if (none) return { url: null, why: "this app has no build here to read its server's address from" };
+      if (Object.hasOwn(marker, 'backendOrigin')) {
+        if (typeof marker.backendOrigin === 'string') {
+          return { url: onThisMachine(marker.backendOrigin) ? marker.backendOrigin.replace(/\/+$/, '') : null };
+        }
+        return { url: hasAppTs ? serverUrl(dir, env) : null };
+      }
+      if (!hasAppTs) return { url: null };
+    }
+    const chosen = backendOrigin(dir, env);
     if (chosen && onThisMachine(chosen)) return { url: chosen.replace(/\/+$/, '') };
-    if (none) return { url: null, why: "this app has no build here to read its server's address from" };
-    return { url: serverUrl(dir) };
+    return { url: serverUrl(dir, env) };
   } catch (e) { if (!served) throw e; return { url: null, why: e.message }; }
 }
 function finished({ dist, id }) {
-  try { const marker = JSON.parse(readFileSync(resolve(dist, '.exact-build.json'), 'utf8')); return marker.exactBuild === 1 && marker.app?.id === id; } catch { return false; }
+  try { const marker = JSON.parse(readFileSync(resolve(dist, '.exact-build.json'), 'utf8')); return marker.exactBuild === 1 && marker.app?.id === id ? marker : null; } catch { return null; }
 }
 
 // The app's settings as `appServer` read them: the server listens where the build calls it, as Bun's .env loading may not.

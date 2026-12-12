@@ -548,4 +548,54 @@ class ScrollingTest {
         ))
         assertEquals(Scrolling.IDLE, modeField.getInt(f.scrolling))
     }
+
+    @Test fun transformedScrollerIndicatorUsesAnimationMatrixAndClipsToViewportClip() {
+        val f = Fixture(2)
+        f.down(); f.under(f.reply(0)); f.told(2); f.indicate()
+        val bar = requireNotNull(f.scroller().bar)
+        assertNull(bar.animationMatrix)
+        assertFalse(bar.hasClip)
+
+        // skewX(45deg) about local (0, 0) placed at (20, 20), local size 100×200, clipped to [0, 0, 250, 250].
+        f.scrolling.told(intArrayOf(
+            1f.toBits(),
+            1, 2 or Scrolling.PORT_FLAG or Scrolling.TRANSFORM_FLAG, 0,
+            0, 0, 0, 0, 0, 500f.toBits(), 0, 0,
+            // bounding box port (x, y, w, h)
+            20f.toBits(), 20f.toBits(), 230f.toBits(), 200f.toBits(),
+            // TRANSFORM_WORDS: localW, localH, sx, kx, ox, ky, sy, oy, clipX, clipY, clipW, clipH
+            100f.toBits(), 200f.toBits(),
+            1f.toBits(), 1f.toBits(), 20f.toBits(),
+            0f.toBits(), 1f.toBits(), 20f.toBits(),
+            0f.toBits(), 0f.toBits(), 250f.toBits(), 250f.toBits(),
+        ), 1L)
+
+        // Bar uses local height (200) and places its strip along the sheared right edge via setAnimationMatrix.
+        assertEquals(200, bar.height)
+        assertEquals(200, bar.extentY)
+        assertEquals(0f, bar.translationX, 0f)
+        assertEquals(0f, bar.translationY, 0f)
+        val m = requireNotNull(bar.animationMatrix)
+        val edge = floatArrayOf(bar.width.toFloat(), 0f, bar.width.toFloat(), 200f)
+        m.mapPoints(edge)
+        // Local top-right (100, 0) -> (120, 20); bottom-right (100, 200) -> (320, 220).
+        assertEquals(120f, edge[0], 1e-3f)
+        assertEquals(20f, edge[1], 1e-3f)
+        assertEquals(320f, edge[2], 1e-3f)
+        assertEquals(220f, edge[3], 1e-3f)
+        assertTrue("viewport clip mapped into local clipPath", bar.hasClip)
+        assertFalse(bar.clipPath.isEmpty)
+
+        // Returning upright (statement without TRANSFORM_FLAG) clears animationMatrix and clipPath.
+        f.scrolling.told(intArrayOf(
+            1f.toBits(),
+            1, 2 or Scrolling.PORT_FLAG, 0,
+            0, 0, 0, 0, 0, 500f.toBits(), 0, 0,
+            20f.toBits(), 20f.toBits(), 100f.toBits(), 200f.toBits(),
+        ), 2L)
+        assertNull(bar.animationMatrix)
+        assertFalse(bar.hasClip)
+        assertEquals(20f + 100f - bar.width, bar.translationX, 1e-3f)
+        assertEquals(20f, bar.translationY, 1e-3f)
+    }
 }

@@ -1,0 +1,56 @@
+component App
+  state selected = "a"
+  state start = 1
+  action pick(name: string)
+    selected = name
+  action bump
+    start = start + 1
+  view
+    main navigationKey=selected navigationBack="back"
+      button "bump" press=bump testId="bump"
+      row role="tablist"
+        button "A" role="tab" aria-controls="panel-a" aria-selected=(selected == "a") press=pick("a") testId="tab-a"
+        button "B" role="tab" aria-controls="panel-b" aria-selected=(selected == "b") press=pick("b") testId="tab-b"
+        button "C" role="tab" aria-controls="panel-c" aria-selected=(selected == "c") press=pick("c") testId="tab-c"
+      column role="tabpanel" id="panel-a" testId="panel-a"
+        column navigationKey="a"
+          text "first" testId="first"
+      column role=`tab${"panel"}` id="panel-b" testId="panel-b"
+        Counter(start=start)
+      Panel(suffix="panel")
+
+component Panel
+  props
+    suffix: string
+  view
+    column role=`tab${suffix}` id="panel-c" testId="panel-c"
+      column navigationKey="c"
+        text "third" testId="third"
+
+component Counter
+  props
+    start: number
+  state n = start
+  action inc
+    n = n + 1
+  view
+    column navigationKey="b"
+      button "inc" press=inc testId="inc"
+      text `${n}` testId="count"
+
+test "a tab panel with a constant template role waits for first selection"
+  expect tree has "first"
+  expect tree has "panel-b"
+  expect tree missing "count"
+  expect tree missing "third"
+  tap "bump"
+  tap "tab-b"
+  expect text "count" == "2"
+  expect tree missing "third"
+  tap "inc"
+  tap "tab-a"
+  tap "bump"
+  tap "tab-b"
+  expect text "count" == "3"
+  tap "tab-c"
+  expect tree has "third"

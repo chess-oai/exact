@@ -471,7 +471,7 @@ fn fullscreen_updates_device_and_readers_and_set_view_leaves_it_alone() {
             Some((1280.0, 800.0)),
             None,
             None,
-            Some((exact_runner::viewport::DisplayMode::Fullscreen, 2.0)),
+            Some((exact_runner::viewport::DisplayMode::Fullscreen, Some(2.0))),
             None,
         )
         .unwrap()
@@ -494,7 +494,7 @@ fn fullscreen_updates_device_and_readers_and_set_view_leaves_it_alone() {
             Some((900.0, 600.0)),
             None,
             None,
-            Some((exact_runner::viewport::DisplayMode::Standalone, 1.0)),
+            Some((exact_runner::viewport::DisplayMode::Standalone, Some(1.0))),
             None,
         )
         .unwrap()

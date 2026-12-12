@@ -14,7 +14,7 @@
 // dialog, a menu or a popover (host/web-js/build.mjs `dialogs.flag`). A page
 // rendered ahead loads either when it activates, so a menu may already be
 // open.
-import { inertAncestor, knowsPopoverOpen, live, navigation, openPopover, popoverSource, routeInactive, menuItemSelector, syncMenuItem } from "./navigation.js";
+import { inertAncestor, knowsPopoverOpen, live, navigation, openPopover, popoverSource, routeInactive, menuItemSelector, menuRowFocusable, syncMenuItem } from "./navigation.js";
 
 // Written false on the JS target when the plan has no menu, tablist or chooser (glue.mjs `stageHostGlue`, LLP 1047.002 D4.2).
 const ROVING = true;
@@ -66,20 +66,31 @@ function act(row, menu, clicked) {
 }
 
 function menuItems(scope) {
-  if (scope.matches(menuItemSelector)) syncMenuItem(scope);
-  for (const el of scope.querySelectorAll(menuItemSelector)) syncMenuItem(el);
+  if (Element.prototype.matches.call(scope, menuItemSelector)) syncMenuItem(scope);
+  for (const el of Element.prototype.querySelectorAll.call(scope, menuItemSelector)) syncMenuItem(el);
 }
 
 /** Installs the rule on the document, once. */
 function menuRows() {
   if (globalThis.exactMenuRows) return;
   globalThis.exactMenuRows = true;
+  // Prototype accessors so `<form>` controls named after DOM properties cannot shadow them.
+  const isConnectedOf = Object.getOwnPropertyDescriptor(Node.prototype, "isConnected")?.get;
+  const nodeTypeOf = Object.getOwnPropertyDescriptor(Node.prototype, "nodeType")?.get;
+  const popoverOf = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "popover")?.get;
+  const connected = el => !!(el && (isConnectedOf ? isConnectedOf.call(el) : el.isConnected));
+  const hasAttr = (el, name) => Element.prototype.hasAttribute.call(el, name);
+  const removeAttr = (el, name) => Element.prototype.removeAttribute.call(el, name);
+  const matches = (el, sel) => Element.prototype.matches.call(el, sel);
+  const contains = (a, b) => Node.prototype.contains.call(a, b);
+  const checkVis = (el, opts) => Element.prototype.checkVisibility.call(el, opts);
+  const hidePop = el => HTMLElement.prototype.hidePopover.call(el);
   menuItems(document.documentElement);
   // What a commit adds or re-roles, as it lands: a row added to a menu, a box that becomes a menu, a link losing its `href`.
   const items = new MutationObserver(records => {
     for (const r of records) {
       if (r.type === "attributes") menuItems(r.target);
-      else for (const n of r.addedNodes) if (n.nodeType === Node.ELEMENT_NODE && n.isConnected) menuItems(n);
+      else for (const n of r.addedNodes) if ((nodeTypeOf ? nodeTypeOf.call(n) : n.nodeType) === Node.ELEMENT_NODE && connected(n)) menuItems(n);
     }
     items.takeRecords();
   });
@@ -99,9 +110,11 @@ function menuRows() {
   }, true);
   // An open popover belongs to the screen of the control that opened it (its `beforetoggle` source, navigation.js
   // `popoverSource`), as UIKit dismisses a menu with the screen that presented it: when that control leaves the page
-  // or is no longer shown (its route popped, or switched away from), the popover closes. HTML ties a popover's life to
-  // its own element only, so this is the one place that says it; while any is open, each frame looks. A popover
-  // removed while open is dismissed there too, since HTML's removing steps hide it with no `toggle`.
+  // or is no longer shown (its route popped, or switched away from), the popover closes. One whose own show hid that
+  // control, by closing the popover that held it, stays open, as in HTML and on macOS (MenusMac.swift `showNow`).
+  // HTML ties a popover's life to its own element only, so this is the one place that says it; while any is open,
+  // each frame looks. A popover removed while open is dismissed there too, since HTML's removing steps hide it with no
+  // `toggle`.
   // A page with no navigation root is a document (LLP 1115.000 D4.3), and a browser's load of another page shows no
   // open popover: when the page moves to another path, the popovers a light dismiss closes (`auto` and `hint`, a menu
   // among them) close, whatever opened them. A `manual` one is closed by its own controls alone, and a move to
@@ -114,7 +127,7 @@ function menuRows() {
   const path = url => url.split(/[?#]/)[0].replace(/(?!^)\/+$/, "");
   const served = location.pathname;
   const page = () => navigation.entry ? path(navigation.entry.url) : null;
-  const dismissable = pop => pop.popover === "auto" || pop.popover === "hint"; // a dialog's `popover` is null
+  const dismissable = pop => { const mode = popoverOf ? popoverOf.call(pop) : pop.popover; return mode === "auto" || mode === "hint"; }; // a dialog's `popover` is null
   const left = (pop, at) => {
     const seen = pages.get(pop), was = seen === null ? path(navigation.canonical(served)) : seen;
     if (at === null) return false;
@@ -133,34 +146,60 @@ function menuRows() {
   // colors) never waits: its highlight is the browser's ring, which Firefox does not turn on for a key that moves
   // no focus.
   let focused = document.activeElement, keyboard;
-  addEventListener("keydown", () => { keyboard = true; }, true);
+  addEventListener("keydown", e => {
+    keyboard = true;
+    // A pointer-opened quiet menu has no highlighted row yet: Enter and Space choose nothing until a row is highlighted.
+    if (!e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && e.key !== "Process" && !e.metaKey && !e.ctrlKey && !e.altKey
+        && (e.key === "Enter" || e.key === " ") && e.target instanceof Element) {
+      const menu = Element.prototype.closest.call(e.target, '[popover][role="menu"][data-exact-quiet]');
+      if (menu && contains(menu, e.target) && !matches(e.target, "input, textarea, select, [contenteditable]")) e.preventDefault();
+    }
+  }, true);
   addEventListener("pointerdown", () => { keyboard = false; }, true);
   addEventListener("click", e => { if (e.isTrusted && e.detail === 0) keyboard = true; }, true);
   const quietOpening = () => !(keyboard ?? document.activeElement?.matches(":focus-visible")) && !matchMedia("(forced-colors: active)").matches;
   addEventListener("focusin", e => {
     if (e.target === focused) return; // the window coming back focuses the same element again
     focused = e.target;
-    for (const pop of opened.keys()) pop.removeAttribute("data-exact-quiet");
+    for (const pop of opened.keys()) removeAttr(pop, "data-exact-quiet");
   }, true);
-  const usable = el => el?.isConnected && !el.matches(":disabled")
-    && el.closest('[aria-disabled="true"], [aria-disabled="false"]')?.getAttribute("aria-disabled") !== "true"
-    && !inertAncestor(el) && el.checkVisibility({ visibilityProperty: true });
+  const usable = el => connected(el) && !matches(el, ":disabled")
+    && Element.prototype.closest.call(el, '[aria-disabled="true"], [aria-disabled="false"]')?.getAttribute("aria-disabled") !== "true"
+    && !inertAncestor(el) && checkVis(el, { visibilityProperty: true });
   const claimOf = pop => { const c = globalThis.exact?.menuArrow?.get(pop); return c && c.opened === pop.exactOpened ? c : null; };
+  // Each popover being shown from a source still shown, until its show has opened it: what that show closes fires
+  // its `beforetoggle` first. One whose show hid its source, by closing a popover holding it, is spared that loss
+  // (`kept`).
+  const showing = new Map(), spared = new WeakSet();
   addEventListener("beforetoggle", e => {
     const menu = e.target;
+    if (e.newState === "open") {
+      spared.delete(menu);
+      const source = e.source;
+      if (source && sourceShown(source, menu)) {
+        showing.set(menu, source);
+        setTimeout(() => { if (showing.get(menu) === source) showing.delete(menu); }); // a show its checks refused
+      }
+    } else {
+      showing.delete(menu);
+      for (const [pop, source] of showing) {
+        if (openPopover(pop)) showing.delete(pop);
+        else if (contains(menu, source)) { spared.add(pop); showing.delete(pop); }
+      }
+    }
     if (e.newState === "open" && dismissable(menu)) pages.set(menu, page()); // as it opens: its `toggle` can come after the page has moved
-    if (!menu.matches('[popover][role="menu"]')) return;
+    if (!matches(menu, '[popover][role="menu"]')) return;
     if (e.newState === "open") {
       if (ROVING) globalThis.exact?.menuArrow?.delete(menu);
       focus.set(menu, { before: document.activeElement, source: e.source, quiet: quietOpening() });
     } else {
       const state = focus.get(menu);
-      if (state) state.restore = menu.contains(document.activeElement);
+      if (state) state.restore = contains(menu, document.activeElement);
     }
   }, true);
   const menuFocus = (menu, open) => {
     if (!open) {
-      menu.removeAttribute("data-exact-quiet");
+      removeAttr(menu, "data-exact-quiet");
       if (ROVING) globalThis.exact?.menuArrow?.delete(menu);
     }
     const state = focus.get(menu);
@@ -172,26 +211,32 @@ function menuRows() {
       // An authored autofocus or focus handler owns the focus it set while the menu opened;
       // for an arrow opening, enter only while the original invoker still holds focus.
       if (ROVING && claim) {
-        if (!claim.isTop() || at !== claim.invoker || menu.contains(at)) return;
+        if (!claim.isTop() || at !== claim.invoker || contains(menu, at)) return;
         state.before = claim.invoker;
-      } else if (menu.contains(at) || ![document.body, state.before, state.source].includes(at)) return;
-      const items = [...menu.querySelectorAll('button, a[href], [role^="menuitem"]')];
-      const eligible = el => el.closest('[role="menu"]') === menu && usable(el);
-      const row = ROVING && claim?.end === -1 ? items.findLast(eligible) : items.find(eligible);
+      } else if (contains(menu, at) || ![document.body, state.before, state.source].includes(at)) return;
+      const items = Element.prototype.querySelectorAll.call(menu, 'button, a[href], [role^="menuitem"]');
+      const eligible = el => Element.prototype.closest.call(el, '[role="menu"]') === menu && usable(el) && menuRowFocusable(el);
+      const rev = ROVING && claim?.end === -1;
+      let row = null;
+      for (let i = rev ? items.length - 1 : 0; rev ? i >= 0 : i < items.length; i += rev ? -1 : 1) {
+        const candidate = items[i];
+        if (!eligible(candidate)) continue;
+        candidate.focus({ preventScroll: true });
+        if (document.activeElement !== at) { row = candidate; break; }
+      }
       if (row) {
-        row.focus({ preventScroll: true });
         if (ROVING && claim && document.activeElement === row) claim.reveal(menu, row);
-        menu.toggleAttribute("data-exact-quiet", !(ROVING && claim) && state.quiet && document.activeElement === row && row.matches("button[data-button-style]"));
+        Element.prototype.toggleAttribute.call(menu, "data-exact-quiet", !(ROVING && claim) && state.quiet && document.activeElement === row && matches(row, "button[data-button-style]"));
       } else {
-        state.tabindex = menu.getAttribute("tabindex");
+        state.tabindex = Element.prototype.getAttribute.call(menu, "tabindex");
         if (state.tabindex === null) menu.tabIndex = -1;
         menu.focus({ preventScroll: true });
       }
     } else {
       focus.delete(menu);
-      if (state.tabindex === null) menu.removeAttribute("tabindex");
+      if (state.tabindex === null) removeAttr(menu, "tabindex");
       // Light dismissal can already have focused another control; leave that focus where it landed.
-      if (!state.restore || at !== document.body && !menu.contains(at)) return;
+      if (!state.restore || at !== document.body && !contains(menu, at)) return;
       for (const target of [state.source, state.before]) {
         if (!usable(target)) continue;
         target.focus({ preventScroll: true });
@@ -204,33 +249,41 @@ function menuRows() {
   // context menu, which the Mac opens on a button without highlighting it. A popover hidden and shown again from
   // another button in one task fires a single `toggle`, open to open, which moves the mark; a button two open popovers
   // marked keeps it until both close.
-  const marks = (pop, source) => source.matches("button") && !pop.matches('[style*="--exact-context-x"]');
+  const marks = (pop, source) => matches(source, "button") && !matches(pop, '[style*="--exact-context-x"]');
   const forget = pop => {
     const source = opened.get(pop);
     opened.delete(pop);
-    if (source && ![...opened].some(([p, s]) => s === source && marks(p, s))) source.removeAttribute("data-exact-open");
+    if (source && ![...opened].some(([p, s]) => s === source && marks(p, s))) removeAttr(source, "data-exact-open");
   };
   // An anchor-inset popover stays open while its source stays live in an active route
   // (authored `visibility: hidden`, `display: none`, or `inert` do not dismiss it);
-  // ordinary popovers keep the existing visibility check.
+  // ordinary popovers keep the existing visibility check, under which a source in a popover closed and still drawn
+  // for its exit (navigation/dismissal.js) is hidden.
   const sourceShown = (source, pop) => {
-    if (!pop.hasAttribute("data-exact-anchor-inset")) {
-      return source.checkVisibility({ visibilityProperty: true });
+    if (!hasAttr(pop, "data-exact-anchor-inset")) {
+      const leaving = Element.prototype.closest.call(source, "[popover][data-exact-dismissing]:not(dialog)");
+      return checkVis(source, { visibilityProperty: true }) && !(leaving && !openPopover(leaving));
     }
-    return source.isConnected && live(source) && !routeInactive(source);
+    return connected(source) && live(source) && !routeInactive(source);
+  };
+  // One spared the hiding its own show caused still closes when its source is removed or leaves its route, and
+  // closes as any other once its source has shown again.
+  const kept = (source, pop) => {
+    if (sourceShown(source, pop)) { spared.delete(pop); return true; }
+    return spared.has(pop) && connected(source) && live(source) && !routeInactive(source);
   };
   let sweeping = false;
   const sweep = () => {
     const at = page();
     for (const [pop, source] of opened) {
-      if (!pop.isConnected || !openPopover(pop)) {
+      if (!connected(pop) || !openPopover(pop)) {
         const state = focus.get(pop);
         // Removal resets activeElement to body before the sweep can read it.
-        if (state) state.restore ??= pop.contains(focused);
+        if (state) state.restore ??= contains(pop, focused);
         menuFocus(pop, false);
         forget(pop);
-      } else if (source && !sourceShown(source, pop) || left(pop, at)) {
-        pop.hidePopover(); // its `toggle` forgets it
+      } else if (source && !kept(source, pop) || left(pop, at)) {
+        hidePop(pop); // its `toggle` forgets it
       }
     }
     sweeping = opened.size > 0;
@@ -250,19 +303,42 @@ function menuRows() {
   // and a menu takes the focus now if it is still where the menu opened.
   for (const pop of knowsPopoverOpen() ? document.querySelectorAll("[popover]:popover-open") : []) {
     const at = document.activeElement ?? document.body;
-    const source = popoverSource(pop) ?? (pop.id && [at.getAttribute("popovertarget"), at.getAttribute("commandfor")].includes(pop.id) ? at : null);
+    const source = popoverSource(pop) ?? (pop.id && [Element.prototype.getAttribute.call(at, "popovertarget"), Element.prototype.getAttribute.call(at, "commandfor")].includes(pop.id) ? at : null);
     const claim = ROVING ? claimOf(pop) : null;
     pages.set(pop, page());
     // Wait for the browser's queued opening `toggle` so focusing a row that closes the menu never coalesces `closed->open`.
     if (ROVING && claim?.pending) {
-      if (pop.matches('[role="menu"]')) focus.set(pop, { before: pop.contains(at) ? claim.invoker : at, source, quiet: false });
+      if (matches(pop, '[role="menu"]')) focus.set(pop, { before: contains(pop, at) ? claim.invoker : at, source, quiet: false });
       continue;
     }
-    if (pop.matches('[role="menu"]') && (ROVING && claim ? at === claim.invoker : at === document.body || at === source))
+    if (matches(pop, '[role="menu"]') && (ROVING && claim ? at === claim.invoker : at === document.body || at === source))
       focus.set(pop, { before: ROVING && claim ? claim.invoker : at, source, quiet: ROVING && claim ? false : quietOpening() });
     else if (ROVING) globalThis.exact?.menuArrow?.delete(pop);
     toggled(pop, true, source);
   }
+  // Bridge menu arrow navigation before after-paint input-glue.js installs (`exact.strayClick`), so pressing
+  // ArrowDown/ArrowUp/Home/End inside a menu that woke a rendered page moves focus immediately instead of dropping.
+  if (ROVING) document.addEventListener("keydown", e => {
+    if (globalThis.exact?.strayClick || e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.key === "Process" || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (!/^(Arrow(Up|Down)|Home|End)$/.test(e.key)) return;
+    const el = e.target, root = document.getElementById("exact-root");
+    if (!(el instanceof Element) || !root || !contains(root, el) || matches(el, "input, textarea, select, [contenteditable]")) return;
+    const menu = Element.prototype.closest.call(el, '[role="menu"]');
+    if (!menu || !contains(root, menu)) return;
+    const all = [...Element.prototype.querySelectorAll.call(menu, 'button, a[href], [role^="menuitem"]')].filter(n => Element.prototype.closest.call(n, '[role="menu"]') === menu);
+    const ok = all.filter(n => usable(n) && menuRowFocusable(n));
+    const quiet = hasAttr(menu, "data-exact-quiet");
+    if (!quiet && !all.includes(el)) return;
+    const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+    const rows = all.filter(n => n === el || ok.includes(n));
+    const next = quiet ? ok.at(e.key === "ArrowDown" || e.key === "Home" ? 0 : -1)
+      : step ? rows[(rows.indexOf(el) + step + rows.length) % rows.length]
+      : e.key === "Home" ? ok[0] ?? el : ok.at(-1) ?? el;
+    if (!next) return;
+    e.preventDefault();
+    if (next !== el) next.focus();
+    if (document.activeElement === next) removeAttr(menu, "data-exact-quiet");
+  });
 }
 
 (globalThis.exact ??= {}).menuRows = menuRows;

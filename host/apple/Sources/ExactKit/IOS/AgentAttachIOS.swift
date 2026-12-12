@@ -128,9 +128,9 @@ final class AttachSurface {
             return
         }
         guard let scene = window?.windowScene, let appWindow = window else { return }
-        let overlay = FrameHealthWindow(windowScene: scene)
-        // The card's root controller: it defers the status bar, the orientations and the home indicator to the app.
-        let root = FrameHealthWindowController()
+        let overlay = ApparatusWindow(windowScene: scene)
+        // The root controller defers the status bar, the orientations and the home indicator to the app.
+        let root = ApparatusWindowController()
         overlay.rootViewController = root
         overlay.windowLevel = .alert + 1
         overlay.backgroundColor = .clear

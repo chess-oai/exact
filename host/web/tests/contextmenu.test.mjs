@@ -168,21 +168,19 @@ async function drive(s, target, openFresh) {
   await click('right-click', 'names', 'names;', true, 'named');
   // The focus action that one's `focus()` runs is another event's: its `preventDefault()` leaves the menu alone.
   await click('right-click', 'moves', 'moves;probed;', false);
-  // A `change()` task due as the menu arrives runs first. On the JS target the menu runs synchronously after it and
-  // only its own `preventDefault()` hides the browser's menu; on wasm, `change()` yields before the menu runs, so the
-  // listener cannot answer in time and prevents the browser's menu (LLP 1021 §5.1).
-  await click('right-click', 'late', 'sneak;late;', target === 'wasm');
+  // A `change()` task due as the menu arrives runs first on both targets; then the menu runs synchronously inside its
+  // DOM listener so only its own `preventDefault()` hides the browser's menu (LLP 1021 §5.1, #2778).
+  await click('right-click', 'late', 'sneak;late;', false);
   await click('right-click', 'chained', 'changed;chained;', true);
-  await click('right-click', 'refocus', target === 'wasm' ? 'refocused;refocus;probed;' : 'refocused;probed;refocus;', true);
+  await click('right-click', 'refocus', 'refocused;probed;refocus;', true);
   // A held `pointerdown` that called `preventDefault()` on the same node runs before the menu without canceling it.
   await click('right-click', 'inherits', 'primed;grab;inherits;', false);
-  // When a due `change()` removes the node before its menu runs, the detached node's action never runs (`alive` on JS).
-  await click('right-click', 'vanish', 'gone;', target === 'wasm');
+  // When a due `change()` removes the node before its menu runs, the detached node's action never runs and leaves the browser's menu.
+  await click('right-click', 'vanish', 'gone;', false);
   // A `dblclick` action's `preventDefault()` (Messages' `select` is bound to both) prevents what was already prevented.
   await click('double-click', 'claims', 'double;', true);
-  // A container's disabled attribute suppresses neither its context action nor its popover. The wasm host does not
-  // run the action yet (QUEUE), so the controls are the JS target's.
-  const controls = target === 'JS' ? ['check', 'switch', 'radio', 'range', 'date', 'time'] : [];
+  // A container's disabled attribute suppresses neither its context action nor its popover on either target.
+  const controls = ['check', 'switch', 'radio', 'range', 'date', 'time'];
   for (const id of controls) await click('right-click', id, 'row;', false);
   // A Control-click is the Mac's secondary click, which Chrome sends as `contextmenu` there (the range's own down
   // moves its value first, as Chrome's does).
@@ -487,6 +485,128 @@ component OwnExit
     return { held: held(), claimed, anims };
   });
   expect(r4).toEqual({ held: 1, claimed: true, anims: ['fade'] });
+
+  // 5. Behind a due `change()` task (no held batch), cancelable inputs (`keydown`, `wheel`, `beforeinput`, `paste`,
+  //    `pointerdown`) answer synchronously inside their DOM listeners for both `preventDefault()` and
+  //    `stopPropagation()`, while a `change()` task's own `preventDefault()` never cancels the arriving event (#2778).
+  const duePlan = compileFixture(`component DueCancelable
+  state armed = 0
+  state dropTarget = false
+  state showTarget = true
+  state log = ""
+  action arm
+    armed = armed + 1
+  action armDrop
+    dropTarget = true
+    armed = armed + 1
+  action sneak
+    log = \`\${log}sneak;\`
+    preventDefault()
+    if dropTarget
+      dropTarget = false
+      showTarget = false
+  task watch when armed > 0 key=armed
+    change(sneak)
+  action outerKey(k: string)
+    log = \`\${log}outerKey;\`
+  action innerKey(k: string)
+    log = \`\${log}innerKey;\`
+    preventDefault()
+    stopPropagation()
+  action listenKey(k: string)
+    log = \`\${log}listenKey;\`
+  action outerWheel(e: WheelEvent)
+    log = \`\${log}outerWheel;\`
+  action innerWheel(e: WheelEvent)
+    log = \`\${log}innerWheel;\`
+    preventDefault()
+    stopPropagation()
+  action onBefore(e: InputEvent)
+    log = \`\${log}before;\`
+    preventDefault()
+  action onPaste(e: ClipboardEvent)
+    log = \`\${log}paste;\`
+    preventDefault()
+  action outerDown(e: PointerEvent)
+    log = \`\${log}outerDown;\`
+  action innerDown(e: PointerEvent)
+    log = \`\${log}innerDown;\`
+    preventDefault()
+    stopPropagation()
+  view
+    column gap=8 padding=8
+      button "Arm" press=arm testId="arm"
+      button "ArmDrop" press=armDrop testId="armDrop"
+      box key=outerKey wheel=outerWheel pointerdown=outerDown testId="outer"
+        if showTarget
+          button "Inner" key=innerKey wheel=innerWheel pointerdown=innerDown paste=onPaste testId="inner"
+        button "Listen" key=listenKey testId="listen"
+        input value="abc" aria-label="Field" beforeinput=onBefore testId="field"
+      text log testId="log"
+`, 'due-cancelable');
+  const r5 = await runPage(duePlan, {}, async (page) => {
+    return page.evaluate(() => {
+      const arm = () => document.querySelector('[data-testid="arm"]').click();
+      const inner = document.querySelector('[data-testid="inner"]');
+      const listen = document.querySelector('[data-testid="listen"]');
+      const field = document.querySelector('[data-testid="field"]');
+
+      arm();
+      inner.focus();
+      const k = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'a', code: 'KeyA' });
+      inner.dispatchEvent(k);
+
+      arm();
+      listen.focus();
+      const kListen = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'b', code: 'KeyB' });
+      listen.dispatchEvent(kListen);
+
+      arm();
+      const w = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 12 });
+      inner.dispatchEvent(w);
+
+      arm();
+      field.focus();
+      const bi = new InputEvent('beforeinput', { bubbles: true, cancelable: true, inputType: 'insertText', data: 'z' });
+      field.dispatchEvent(bi);
+
+      arm();
+      inner.focus();
+      const dt = new DataTransfer();
+      dt.setData('text/plain', 'hi');
+      const p = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
+      inner.dispatchEvent(p);
+
+      arm();
+      const pd = new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, buttons: 1, pointerType: 'mouse', isPrimary: true });
+      inner.dispatchEvent(pd);
+
+      document.querySelector('[data-testid="armDrop"]').click();
+      const dropped = new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 12 });
+      inner.dispatchEvent(dropped);
+
+      return {
+        key: k.defaultPrevented,
+        listenKey: kListen.defaultPrevented,
+        wheel: w.defaultPrevented,
+        beforeinput: bi.defaultPrevented,
+        paste: p.defaultPrevented,
+        pointerdown: pd.defaultPrevented,
+        dropped: dropped.defaultPrevented,
+        log: document.querySelector('[data-testid="log"]').textContent,
+      };
+    });
+  });
+  expect(r5).toEqual({
+    key: true,
+    listenKey: false,
+    wheel: true,
+    beforeinput: true,
+    paste: true,
+    pointerdown: true,
+    dropped: false,
+    log: 'sneak;innerKey;sneak;listenKey;outerKey;sneak;innerWheel;sneak;before;sneak;paste;sneak;innerDown;sneak;outerWheel;',
+  });
 }, 240000);
 
 // The helper both targets call: real HTML popover methods, including omitted
@@ -551,4 +671,51 @@ check('wasm popover and focus commands preserve authored order', async () => {
     }, { navigation, commands, dispatch });
     expect(result).toEqual(['first', 'trigger']);
   } finally { await browser.close(); }
+}, 60000);
+
+check('wasm input-glue mouse delivers contextmenu, dblclick and wheel on a disabled container while keeping disabled refusal on drops and form controls', async () => {
+  const browser = await suiteBrowser();
+  const server = createServer((req, res) => {
+    const name = req.url.slice(1);
+    const allowed = ['input-glue.js', 'navigation.js', 'shortcut-keys.js', 'dom-intrinsics.js', 'drag-in.js', 'drag-accept.js', 'page-drag.js', 'prompt-glue.js', 'alert-message.js', 'grant-admission.js'];
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><div id="exact-root"><div id="box" disabled style="width:80px;height:40px"></div><button id="btn" disabled>Off</button></div>');
+      return;
+    }
+    if (!allowed.includes(name)) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'text/javascript' });
+    res.end(readFileSync(resolve(ROOT, 'host/web', name)));
+  });
+  await new Promise(ok => server.listen(0, '127.0.0.1', ok));
+  try {
+    const page = await browser.newPage();
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    const got = await page.evaluate(async () => {
+      const { createInputHandlers } = await import('/input-glue.js');
+      const root = document.getElementById('exact-root');
+      const box = document.getElementById('box'), btn = document.getElementById('btn');
+      const handlers = createInputHandlers({ root, views: new Map(), retiredViews: new WeakSet(), ready: () => true, inertAncestor: () => false, editMenu: () => false, dispatch() {} });
+      const fired = [];
+      const fire = (kind) => { fired.push(kind); return true; };
+      for (const el of [box, btn]) {
+        for (const kind of ['contextmenu', 'dblclick', 'wheel']) {
+          el.addEventListener(kind, e => handlers.mouse(el, kind, e, fire));
+        }
+      }
+      box.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      box.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      box.dispatchEvent(new WheelEvent('wheel', { deltaX: 0, deltaY: 40, bubbles: true, cancelable: true }));
+      handlers.mouse(box, 'dragenter', { target: box, clientX: 0, clientY: 0, exactLine: '0,0', exactTypes: [] }, fire);
+      handlers.mouse(box, 'drop', { target: box, clientX: 0, clientY: 0, preventDefault() {}, stopPropagation() {}, dataTransfer: { types: [], items: [], files: [] } }, fire);
+      btn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      btn.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+      btn.dispatchEvent(new WheelEvent('wheel', { deltaX: 0, deltaY: 40, bubbles: true, cancelable: true }));
+      return fired;
+    });
+    expect(got).toEqual([10, 11, 37]);
+  } finally {
+    await browser.close();
+    server.close();
+  }
 }, 60000);

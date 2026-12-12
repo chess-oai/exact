@@ -126,6 +126,91 @@ final class BoxLayerIOSTests: XCTestCase {
         XCTAssertTrue(path.contains(CGPoint(x: 1.5, y: 1.5)), "the 4-point corner keeps nearly all")
     }
 
+    /// One radius on some corners and none on the others (a grouped list's first row) clips the children with the
+    /// clip layer's radius over its masked corners and no mask: a mask keeps the size it was built at while a resize
+    /// animates the row. `applyStyle` builds the mask before the layer displays the new style, and the display pass
+    /// builds it again from the corners `applyBoxLayer` gives the layer: a mask comes for corners the radius does not
+    /// say and for a box too short for the radius, and goes when the radius says them.
+    func testOneRadiusOnSomeCornersClipsWithTheLayersRadiusAndNoMask() {
+        for shadowed in [false, true] {
+            var plain: NodeStyle = ["overflow_x": "clip", "overflow_y": "clip", "background_color": white]
+            // An outer shadow puts the clip on a clip box
+            if shadowed { plain["box_shadow"] = [["o": [0, 2], "b": 12, "s": 0, "c": [0, 0, 0, 51]]] }
+            var rounded = plain
+            rounded["border_radius_top_left"] = 18; rounded["border_radius_top_right"] = 18
+            var differing = rounded; differing["border_radius_top_right"] = 4
+            var dashed = rounded
+            dashed["border_width"] = 2; dashed["border_color_top"] = blue
+            for side in ["top", "right", "bottom", "left"] { dashed["border_style_" + side] = "dashed" }
+            var bevelled = rounded; bevelled["corner_shape"] = [0, 0, 0, 0]
+            var continuous = rounded; continuous["corner_shape"] = ["apple", "apple", "apple", "apple"]
+            let n = node(plain, size: CGSize(width: 264, height: 57))
+            let clip = n.clipBox?.layer ?? n.layer
+            XCTAssertEqual(n.clipBox != nil, shadowed)
+            func masked() -> Bool { (n.clipBox?.layer.mask ?? n.layer.mask) is CAShapeLayer }
+            for (style, mask, why) in [(rounded, false, "a radius that arrives in a later style"), (differing, true, "corners that differ"),
+                                       (rounded, false, "one radius again"), (dashed, true, "a drawn box, whose layer has no radius"),
+                                       (bevelled, true, "a corner shape the layer cannot draw"), (continuous, false, "Apple's curve, the layer's own"),
+                                       (rounded, false, "one radius")] {
+                n.applyStyle(style)
+                n.layer.displayIfNeeded()
+                XCTAssertEqual(masked(), mask, "\(why), shadowed: \(shadowed)")
+            }
+            XCTAssertTrue(clip.masksToBounds)
+            XCTAssertEqual(clip.cornerRadius, 18)
+            XCTAssertEqual(clip.maskedCorners, [.layerMinXMinYCorner, .layerMaxXMinYCorner])
+            n.frame.size.height = 30
+            n.setNeedsLayout(); n.layoutIfNeeded()
+            XCTAssertTrue(masked(), "past half the shorter side as soon as the box is laid out, shadowed: \(shadowed)")
+            n.layer.displayIfNeeded()
+            XCTAssertTrue(masked(), "and once the layer displays, shadowed: \(shadowed)")
+        }
+    }
+
+    /// The clip layer's radius follows a resize that changes it: a transparent row that grows back past twice its
+    /// radius, and a percentage radius on a box that shrinks. Its mask goes when the radius says the corners again.
+    func testTheClipLayersRadiusFollowsAResize() {
+        let row = node(["overflow_x": "clip", "overflow_y": "clip", "border_radius_top_left": 18, "border_radius_top_right": 18],
+                       size: CGSize(width: 264, height: 57))
+        var percent: NodeStyle = ["overflow_x": "clip", "overflow_y": "clip"]
+        percent["border_radius_top_left"] = ["pct": 20]; percent["border_radius_top_right"] = ["pct": 20]
+        let square = node(percent, size: CGSize(width: 100, height: 100))
+        XCTAssertEqual(square.layer.cornerRadius, 20)
+        func resize(_ n: NodeView, _ size: CGSize) {
+            n.frame.size = size
+            n.setNeedsLayout(); n.layoutIfNeeded(); n.layer.displayIfNeeded()
+        }
+        resize(row, CGSize(width: 264, height: 30))
+        XCTAssertEqual(row.layer.cornerRadius, 0, "past half the shorter side")
+        XCTAssertTrue(row.layer.mask is CAShapeLayer)
+        resize(row, CGSize(width: 264, height: 57))
+        XCTAssertEqual(row.layer.cornerRadius, 18, "within it again")
+        XCTAssertNil(row.layer.mask)
+        resize(square, CGSize(width: 80, height: 80))
+        XCTAssertEqual(square.layer.cornerRadius, 16, "20% of the new size")
+        XCTAssertNil(square.layer.mask)
+    }
+
+    /// A flight writes its own radius over all four of a flying image's corners (`FlightsIOS.swift`), whatever the
+    /// style rounds: the mask stays where that radius does not say the style's corners.
+    func testALayerRadiusThatDoesNotSayTheCornersKeepsTheMask() {
+        var style: NodeStyle = ["overflow_x": "clip", "overflow_y": "clip", "background_color": white,
+                                "border_radius_top_left": 18, "border_radius_top_right": 18]
+        let n = node(style, size: CGSize(width: 264, height: 57))
+        XCTAssertNil(n.layer.mask)
+        let all: CACornerMask = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner, .layerMinXMaxYCorner]
+        n.layer.maskedCorners = all
+        n.applyBoxMask()
+        XCTAssertTrue(n.layer.mask is CAShapeLayer, "the radius rounds the corners the style leaves square")
+        style["border_radius_bottom_right"] = 18; style["border_radius_bottom_left"] = 18
+        style["corner_shape"] = [0, 0, 0, 0]
+        n.applyStyle(style)
+        n.layer.displayIfNeeded()
+        n.layer.cornerRadius = 18; n.layer.maskedCorners = all
+        n.applyBoxMask()
+        XCTAssertTrue(n.layer.mask is CAShapeLayer, "the radius cannot draw a bevel")
+    }
+
     func testVideoPercentageRadiusUsesTheContentEdgeAndClears() throws {
         var style: NodeStyle = ["padding_left": 10, "padding_top": 10, "padding_right": 10, "padding_bottom": 10]
         for corner in ["top_left", "top_right", "bottom_right", "bottom_left"] {
@@ -825,8 +910,9 @@ final class BoxLayerIOSTests: XCTestCase {
 
     /// A scroller's children are its scroll view's, so its radius reaches them as the scroll view's corner
     /// (expo/exact#1442): one radius over the corners that have one, on Apple's continuous curve where the style
-    /// asks, following the style, the box's size and a reach past the box. Under a border the clip is the padding
-    /// edge's, a mask that stays over the box as the scroll view scrolls and comes back after a layout transition.
+    /// asks, following the style, the box's size and a reach past the box. Under a border the scroll view sits at the
+    /// padding box (expo/exact#1947) and clips with its bounds and the padding edge's radius, again after a layout
+    /// transition; an edge its layer can't say is a mask that stays over the box as the scroll view scrolls.
     /// A zoomed scroller keeps its zoom. Corners that differ leave the scroll view square, and so does a box whose
     /// own layer clips.
     func testAScrollersRadiusClipsItsContent() throws {
@@ -886,9 +972,9 @@ final class BoxLayerIOSTests: XCTestCase {
             scroll.contentOffset.y = offset
             at = try shot()
             XCTAssertEqual(scroll.contentOffset.y, offset)
-            XCTAssertEqual(scroll.layer.mask?.position, scroll.bounds.origin, "the mask is over the box, scrolled by \(offset)")
-            XCTAssertNil(scroll.layer.mask?.animationKeys(), "and is there at once")
-            XCTAssertEqual(scroll.layer.cornerRadius, 0, "no radius of a layer the size of the border box is the padding edge")
+            XCTAssertEqual(scroll.frame, CGRect(x: 8, y: 8, width: 104, height: 104), "the scroll view is at the padding box")
+            XCTAssertNil(scroll.layer.mask, "no mask moves with it, scrolled by \(offset)")
+            XCTAssertEqual(scroll.layer.cornerRadius, 16, "the padding edge's radius")
             XCTAssertEqual(at(60, 60), red)
             XCTAssertEqual(at(14, 14), red, "the child reaches the padding edge's curve, scrolled by \(offset)")
             borderOverGround(at(10, 10), "and stops there, so a translucent border shows the ground in its corner, scrolled by \(offset)")
@@ -896,9 +982,8 @@ final class BoxLayerIOSTests: XCTestCase {
             XCTAssertEqual(at(3, 3), clear)
         }
         scroll.contentOffset.y = 0
-        let edge = try XCTUnwrap(scroll.layer.mask)
         node.layoutResize = CGSize(width: 0, height: 20); node.applyTransform(); node.applySurface()
-        XCTAssertFalse(scroll.layer.mask === edge, "a layout transition's surface masks the scroll view at its own size")
+        XCTAssertNotNil(scroll.layer.mask, "a layout transition's surface masks the scroll view at its own size")
         for offset: CGFloat in [0, 40] {
             scroll.contentOffset.y = offset
             scroll.layoutIfNeeded()
@@ -915,13 +1000,16 @@ final class BoxLayerIOSTests: XCTestCase {
         scroll.contentOffset.y = 0
         scroll.layoutIfNeeded()
         node.layoutResize = .zero; node.applyTransform(); node.applySurface()
-        XCTAssertTrue(scroll.layer.mask === edge, "and the padding edge is back when it ends")
+        XCTAssertNil(scroll.layer.mask, "and its bounds and radius clip again when it ends")
+        XCTAssertEqual(scroll.layer.cornerRadius, 16)
+        XCTAssertTrue(scroll.clipsToBounds)
         borderOverGround(try shot()(10, 10), "after a layout transition")
 
-        // Removing border-radius while keeping a border keeps the rectangular padding-edge mask.
+        // Removing border-radius while keeping a border: the scroll view's bounds are the square padding edge.
         p.apply(wireBatch([look(["border_width": 8.0, "border_color_top": [0, 255, 0, 128]])]))
         at = try shot()
-        XCTAssertNotNil(scroll.layer.mask, "a square bordered scroller still clips to its padding edge")
+        XCTAssertNil(scroll.layer.mask, "a square bordered scroller clips with its bounds")
+        XCTAssertEqual(scroll.layer.cornerRadius, 0)
         borderOverGround(at(4, 60), "translucent border keeps showing ground after radius removal")
         XCTAssertEqual(at(10, 60), red, "child shows inside square padding edge")
         XCTAssertTrue(node.hitTest(CGPoint(x: 4, y: 60), with: nil) === scroll, "under square border is scroll view's")
@@ -955,8 +1043,9 @@ final class BoxLayerIOSTests: XCTestCase {
         // One hidden axis (`clipsItself`) with a border still clips scrolled content to its padding edge.
         p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 8.0, "border_color_top": [0, 255, 0, 128]], x: "hidden")]))
         at = try shot()
-        XCTAssertTrue(node.clipsToBounds)
-        XCTAssertNotNil(scroll.layer.mask, "self-clipping border box still clips scrolled content to its padding edge")
+        XCTAssertFalse(node.clipsToBounds, "its scroll view at the padding box is its one clip")
+        XCTAssertEqual(scroll.frame, CGRect(x: 8, y: 8, width: 104, height: 104), "self-clipping border box still clips scrolled content to its padding edge")
+        XCTAssertNil(scroll.layer.mask)
         borderOverGround(at(4, 60), "hidden/auto border keeps child out from under border")
         XCTAssertTrue(node.hitTest(CGPoint(x: 4, y: 60), with: nil) === scroll)
         XCTAssertEqual(scroll.zoomScale, 1, "a scroller that scrolls one axis has no zoom")
@@ -1044,10 +1133,10 @@ final class BoxLayerIOSTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(node.scroll).layer.mask)
     }
 
-    /// The padding edge's mask cuts UIKit's scroll indicators too, which lie at the scroll view's edge, over the
-    /// border (expo/exact#1442). They keep inside the edge by the border's widths, on both axes, over whatever
-    /// insets they had, and go back when the border goes; D14's writer, which writes the insets whole, adds the
-    /// widths. So under a transparent border each indicator's ink shows, inside the padding edge.
+    /// UIKit's scroll indicators lie at the scroll view's edge (expo/exact#1442). A bordered scroller's scroll view
+    /// sits at its padding box (expo/exact#1947), so they are inside the padding edge with the insets they had, on
+    /// both axes, under a mask too and through a layout transition, and D14's writer adds no floor. So under a
+    /// transparent border each indicator's ink shows, inside the padding edge.
     func testAScrollersIndicatorsKeepInsideItsPaddingEdge() throws {
         // Below the screen's top band, whose depth UIKit would add to the vertical indicator's insets.
         let p = Presenter(), window = UIWindow(frame: CGRect(x: 0, y: 200, width: 200, height: 200))
@@ -1106,8 +1195,9 @@ final class BoxLayerIOSTests: XCTestCase {
 
         // An 8 point transparent border: the padding box is 104 points square from (8, 8).
         p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 8.0])]))
-        insets(UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8), "the border's widths more, on both")
-        let edge = try XCTUnwrap((scroll.layer.mask as? CAShapeLayer)?.path), padding = CGRect(x: 8, y: 8, width: 104, height: 104)
+        insets(.zero, "none more at the padding box")
+        let padding = CGRect(x: 8, y: 8, width: 104, height: 104)
+        let edge = BorderPaint.roundedRect(padding, Array(repeating: CGSize(width: 16, height: 16), count: 4))
         for offset in [CGPoint.zero, CGPoint(x: 140, y: 140), CGPoint(x: 280, y: 280)] {
             scroll.contentOffset = offset
             bars = try indicators()
@@ -1119,7 +1209,7 @@ final class BoxLayerIOSTests: XCTestCase {
         let at = try shot()
         for (name, bar) in [("vertical", bars.vertical), ("horizontal", bars.horizontal)] {
             for corner in [CGPoint(x: bar.minX, y: bar.minY), CGPoint(x: bar.maxX, y: bar.minY), CGPoint(x: bar.maxX, y: bar.maxY), CGPoint(x: bar.minX, y: bar.maxY)] {
-                XCTAssertTrue(edge.contains(corner), "the \(name) indicator is inside the padding edge's mask: \(bar)")
+                XCTAssertTrue(edge.contains(corner), "the \(name) indicator is inside the padding edge: \(bar)")
             }
             let ink = at(CGPoint(x: bar.midX, y: bar.midY))
             XCTAssertNotEqual(ink, red, "the \(name) indicator's ink shows over the child at \(bar)")
@@ -1131,12 +1221,12 @@ final class BoxLayerIOSTests: XCTestCase {
 
         // Borders of other widths, and a layout transition, which masks at the same edge.
         p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 4.0, "border_width_left": 16.0])]))
-        insets(UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 4), "the new widths")
+        insets(.zero, "the new widths, masked at the padding box")
         node.layoutResize = CGSize(width: 0, height: 20); node.applyTransform(); node.applySurface()
-        insets(UIEdgeInsets(top: 4, left: 16, bottom: 4, right: 4), "kept through a layout transition")
+        insets(.zero, "kept through a layout transition")
         let surfaceMask = try XCTUnwrap(scroll.layer.mask)
         p.apply(wireBatch([look(["border_radius": 24.0, "border_width": 2.0, "border_width_top": 12.0, "border_width_right": 6.0])]))
-        insets(UIEdgeInsets(top: 12, left: 2, bottom: 2, right: 6), "new widths while the surface owns the mask")
+        insets(.zero, "new widths while the surface owns the mask")
         XCTAssertTrue(scroll.layer.mask === surfaceMask)
         p.apply(wireBatch([look(["border_radius": 24.0])]))
         insets(.zero, "the border removed while the surface owns the mask")
@@ -1144,7 +1234,8 @@ final class BoxLayerIOSTests: XCTestCase {
         during.verticalIndicator = [5, 0, 7, 0]; during.horizontalIndicator = [0, 9, 0, 3]
         ScrollInsetsIOS.write(scroll, in: window, terms: .init(), rows: during)
         let bare = (vertical: scroll.verticalScrollIndicatorInsets, horizontal: scroll.horizontalScrollIndicatorInsets)
-        /// What D14's writer writes under a padding mask: each inset at least the mask's depth on its edge.
+        /// What D14's writer writes under a padding mask: each inset at least the mask's depth on its edge, none at
+        /// the padding box.
         func floored(_ written: UIEdgeInsets) -> UIEdgeInsets {
             let mask = scroll.paddingInset
             return UIEdgeInsets(top: max(written.top, mask.top), left: max(written.left, mask.left),
@@ -1180,6 +1271,73 @@ final class BoxLayerIOSTests: XCTestCase {
         bars = try indicators()
         XCTAssertGreaterThan(bars.vertical.maxX, 112, "the indicators are back at the box's edge")
         XCTAssertGreaterThan(bars.horizontal.maxY, 112)
+    }
+
+    /// A drawn box (for example one with a dashed border) sets no layer `cornerRadius`, so
+    /// clipping overflow with four equal circular radii builds a uniform rounded mask outline
+    /// instead of clipping children square, while keeping that outline off flying views.
+    func testDrawnBoxWithFourEqualRadiiClipsChildrenRoundedAndSkipsMaskInFlight() throws {
+        let p = Presenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        let dashed: [String: Any] = [
+            "background_color": [255, 255, 255, 255],
+            "border_radius": 32.0,
+            "border_width": 2.0,
+            "border_color_top": [0, 0, 0, 255],
+            "border_style_top": "dashed", "border_style_right": "dashed",
+            "border_style_bottom": "dashed", "border_style_left": "dashed",
+            "overflow_x": "hidden", "overflow_y": "hidden",
+        ]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [0, 255, 0, 255]]],
+            ["op": "create", "id": 2, "kind": "view", "style": dashed],
+            ["op": "create", "id": 3, "kind": "view", "style": ["background_color": [255, 0, 0, 255]]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 200.0, "h": 200.0],
+            ["op": "frame", "id": 2, "x": 20.0, "y": 20.0, "w": 120.0, "h": 120.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 120.0, "h": 120.0],
+        ]))
+        let root = try XCTUnwrap(p.views[1])
+        let box = try XCTUnwrap(p.views[2])
+        window.layoutIfNeeded()
+        box.layer.displayIfNeeded()
+        XCTAssertTrue(box.boxDrawn, "dashed border is drawn in draw(_:)")
+        XCTAssertEqual(box.layer.cornerRadius, 0, "drawn box leaves layer.cornerRadius at 0")
+        XCTAssertNotNil(box.layer.mask, "four equal radii on a drawn overflow-clipping box get a rounded mask")
+
+        func rgb(at point: CGPoint) throws -> [Int] {
+            let bitmap = try XCTUnwrap(Bitmap.blank(width: 200, height: 200))
+            Capture.draw(root, scale: 1, into: bitmap)
+            let bytes = try XCTUnwrap(bitmap.bytes).assumingMemoryBound(to: UInt8.self)
+            let offset = (Int(point.y) * bitmap.bytesPerRow) + Int(point.x) * 4
+            return [Int(bytes[offset]), Int(bytes[offset + 1]), Int(bytes[offset + 2])]
+        }
+        // Inside the clipped corner of the 120x120 box at (20,20) with r=32: (22,22) lies outside the arc.
+        XCTAssertEqual(try rgb(at: CGPoint(x: 22, y: 22)), [0, 255, 0], "corner outside rounded radius is clipped to background")
+        XCTAssertEqual(try rgb(at: CGPoint(x: 80, y: 80)), [255, 0, 0], "center shows red child")
+
+        // With an outer shadow (`clipBox != nil`), the mask clips `clipBox.layer`.
+        var shadowed = dashed
+        shadowed["box_shadow"] = [["o": [0, 4], "b": 8, "s": 0, "c": [0, 0, 0, 80]]]
+        p.apply(wireBatch([["op": "style", "id": 2, "style": shadowed]]))
+        window.layoutIfNeeded()
+        box.layer.displayIfNeeded()
+        let clipBox = try XCTUnwrap(box.clipBox)
+        XCTAssertEqual(clipBox.layer.cornerRadius, 0)
+        XCTAssertNotNil(clipBox.layer.mask, "shadowed drawn box clips its clipBox rounded")
+
+        // While flying, a uniform-corner outline stays off so the flight's own radius owns the corners.
+        box.flightLook = FlightLook(image: box.bounds, contentClip: box.bounds)
+        XCTAssertNil(box.shapedOutline(), "flight keeps uniform outline off")
+        box.flightLook = nil
+        XCTAssertNotNil(box.shapedOutline(), "after flight ends, uniform outline returns")
     }
 }
 #endif

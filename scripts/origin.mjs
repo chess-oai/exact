@@ -95,7 +95,8 @@ export function webRequestURL(target) {
       const decoded = decodeURIComponent(segment);
       if (decoded === '..' || decoded === '.' && segment !== '.') return null;
     }
-    return new URL(target, 'http://exact.invalid');
+    const stripped = target.replace(/^[\x00-\x20]+|[\t\n\r]/g, '');
+    return new URL(stripped.startsWith('//') ? '/.' + stripped : target, 'http://exact.invalid');
   } catch { return null; }
 }
 
@@ -147,7 +148,10 @@ export function acceptsHTML(accept = '', { wildcard = false } = {}) {
 }
 /** Whether a decoded path is the server's own, never an app location: one with a dot-leading segment, or the dev
  * server's `/__dev`. */
-export const reservedPath = (path) => path.split('/').some(part => part.startsWith('.')) || path === '/__dev' || path.startsWith('/__dev/');
+export const reservedPath = (path) => {
+  const collapsed = path.replace(/\/+/g, '/');
+  return path.split('/').some(part => part.startsWith('.')) || collapsed === '/__dev' || collapsed.startsWith('/__dev/');
+};
 /** Whether a path that names no file is the app's document. A navigation
  * (`acceptsHTML`) to one whose last segment has a dot is too, unless that
  * is a file's extension and no declared route matches it. */

@@ -116,6 +116,9 @@ pub fn sheet_of(kinds: &[Presented], index: usize) -> Option<usize> {
         .filter(|i| kinds[*i] == Presented::Sheet)
 }
 
+/// Why a node inside an arriving route takes no focus until the entrance lands.
+pub(crate) const ARRIVING: &str = "in an arriving route";
+
 /// Hidden and inert, respectively, for each direct route child, `kinds`
 /// saying how each is presented. A route that shows what it sits over (a
 /// sheet, a route pushed inside one, a full-screen route with an authored
@@ -478,6 +481,19 @@ impl Navigation {
         lifted: bool,
         roots: &[ViewId],
     ) -> (bool, bool) {
+        let (hidden, inert, arriving) = self.visibility_with(kernel, id, lifted, roots, &[]);
+        (hidden, inert || arriving)
+    }
+
+    /// Like [`Navigation::visibility_to`], keeping an arriving route's temporary
+    /// inertness separate from permanent inertness so `focus()` can wait for it.
+    pub(crate) fn visibility_parts(
+        &self,
+        kernel: &Kernel,
+        id: ViewId,
+        lifted: bool,
+        roots: &[ViewId],
+    ) -> (bool, bool, bool) {
         self.visibility_with(kernel, id, lifted, roots, &[])
     }
 
@@ -486,6 +502,37 @@ impl Navigation {
     /// push covers, while it slides out).
     pub(crate) fn hidden_but(&self, kernel: &Kernel, id: ViewId, shown: &[ViewId]) -> bool {
         self.visibility_with(kernel, id, true, &[], shown).0
+    }
+
+    /// Whether navigation root `id` is active in the tree: not hidden or
+    /// inactivated by an enclosing route, closed popover, lifted bar,
+    /// arriving route, or `display: none`. Authored `inert` on the root or an
+    /// ancestor does not drop Back/navigation delivery (only pressing controls).
+    pub(crate) fn root_active(&self, kernel: &Kernel, id: ViewId) -> bool {
+        let mut at = Some(id);
+        let mut in_shown = false;
+        while let Some(id) = at {
+            let Some(node) = kernel.node(id) else {
+                return false;
+            };
+            if node.style.display == exact_kernel::Display::None {
+                return false;
+            }
+            let (hidden, route_inert) = self
+                .split
+                .visibility(id)
+                .unwrap_or_else(|| self.routes.get(&id).copied().unwrap_or_default());
+            let popover = self.popovers && node.props.str(PropId::Popover).is_some();
+            let open = self.shown_popovers.contains(&id);
+            let closed = popover && !open && !in_shown;
+            in_shown |= popover && open;
+            let gone = closed || self.lifted.contains(&id);
+            if hidden || route_inert || gone || Some(id) == self.arriving {
+                return false;
+            }
+            at = node.parent;
+        }
+        true
     }
 
     /// [`Navigation::hidden_but`] for many nodes of one unchanging tree: each
@@ -571,11 +618,11 @@ impl Navigation {
         lifted: bool,
         roots: &[ViewId],
         shown: &[ViewId],
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         if self.climb_free(kernel, lifted) {
-            return (false, false);
+            return (false, false, false);
         }
-        let mut result = (false, false);
+        let mut result = (false, false, false);
         let mut at = Some(id);
         // Whether the climb has passed a shown popover, which a closed one
         // above it does not hide: the menu a shell shows in its own window,
@@ -596,10 +643,8 @@ impl Navigation {
             // What a shell's bar stands for shows in the bar, not the page.
             let gone = closed || lifted && self.lifted.contains(&id);
             result.0 |= hidden || gone;
-            result.1 |= inert
-                || gone
-                || Some(id) == self.arriving
-                || node.props.bool(PropId::Inert) == Some(true);
+            result.1 |= inert || gone || node.props.bool(PropId::Inert) == Some(true);
+            result.2 |= Some(id) == self.arriving;
             if roots.contains(&id) {
                 break;
             }

@@ -61,11 +61,12 @@ pub(super) fn resource_arg_deps(plan: &Plan) -> Vec<Vec<usize>> {
 
         let mut seen_slots = vec![false; n_slots];
         let mut seen_derives = vec![false; n_derives];
+        let mut seen_fns = vec![false; plan.fn_count()];
         let mut head = 0usize;
         while head < queue.len() {
             let code = queue[head];
             head += 1;
-            for ins in exact_runner::vm::instructions(plan.read_code(plan.code(code)).0)
+            for ins in exact_runner::vm::instructions(plan.read_code(plan.shared(code)).0)
                 .map_while(Result::ok)
             {
                 let idx = ins.args[0] as usize;
@@ -77,6 +78,10 @@ pub(super) fn resource_arg_deps(plan: &Plan) -> Vec<Vec<usize>> {
                     Opcode::LoadDerive if idx < n_derives && !seen_derives[idx] => {
                         seen_derives[idx] = true;
                         queue.push(plan.derives[idx].body);
+                    }
+                    Opcode::CallFn if idx < seen_fns.len() && !seen_fns[idx] => {
+                        seen_fns[idx] = true;
+                        queue.push(plan.fn_row(exact_plan::FnsId(idx as u32)).body);
                     }
                     Opcode::LoadResource
                     | Opcode::PendingResource
@@ -133,6 +138,7 @@ pub(super) fn any_resource_reads_router(plan: &Plan) -> bool {
     let mut queue: Vec<Code> = Vec::new();
     let mut seen_slots = vec![false; n_slots];
     let mut seen_derives = vec![false; n_derives];
+    let mut seen_fns = vec![false; plan.fn_count()];
 
     for row in &plan.resources {
         push_resource_exprs(plan, row, &mut queue);
@@ -142,8 +148,8 @@ pub(super) fn any_resource_reads_router(plan: &Plan) -> bool {
     while head < queue.len() {
         let code = queue[head];
         head += 1;
-        for ins in
-            exact_runner::vm::instructions(plan.read_code(plan.code(code)).0).map_while(Result::ok)
+        for ins in exact_runner::vm::instructions(plan.read_code(plan.shared(code)).0)
+            .map_while(Result::ok)
         {
             let idx = ins.args[0] as usize;
             match ins.op {
@@ -155,6 +161,10 @@ pub(super) fn any_resource_reads_router(plan: &Plan) -> bool {
                 Opcode::LoadDerive if idx < n_derives && !seen_derives[idx] => {
                     seen_derives[idx] = true;
                     queue.push(plan.derives[idx].body);
+                }
+                Opcode::CallFn if idx < seen_fns.len() && !seen_fns[idx] => {
+                    seen_fns[idx] = true;
+                    queue.push(plan.fn_row(exact_plan::FnsId(idx as u32)).body);
                 }
                 _ => {}
             }
@@ -227,13 +237,14 @@ pub(super) fn any_rust_resource_has_device_input(
     }
     let mut seen_slots = vec![false; n_slots];
     let mut seen_derives = vec![false; n_derives];
+    let mut seen_fns = vec![false; plan.fn_count()];
     let mut seen_res = vec![false; n_res];
     let mut head = 0usize;
     while head < queue.len() {
         let code = queue[head];
         head += 1;
-        for ins in
-            exact_runner::vm::instructions(plan.read_code(plan.code(code)).0).map_while(Result::ok)
+        for ins in exact_runner::vm::instructions(plan.read_code(plan.shared(code)).0)
+            .map_while(Result::ok)
         {
             let idx = ins.args[0] as usize;
             match ins.op {
@@ -251,6 +262,10 @@ pub(super) fn any_rust_resource_has_device_input(
                 Opcode::LoadDerive if idx < n_derives && !seen_derives[idx] => {
                     seen_derives[idx] = true;
                     queue.push(plan.derives[idx].body);
+                }
+                Opcode::CallFn if idx < seen_fns.len() && !seen_fns[idx] => {
+                    seen_fns[idx] = true;
+                    queue.push(plan.fn_row(exact_plan::FnsId(idx as u32)).body);
                 }
                 Opcode::LoadResource
                 | Opcode::PendingResource
@@ -347,12 +362,13 @@ pub(super) fn any_rust_gate_or_each_uses_transcendental(
     }
     let mut seen_slots = vec![false; plan.slots.len()];
     let mut seen_derives = vec![false; plan.derives.len()];
+    let mut seen_fns = vec![false; plan.fn_count()];
     let mut head = 0usize;
     while head < queue.len() {
         let code = queue[head];
         head += 1;
-        for ins in
-            exact_runner::vm::instructions(plan.read_code(plan.code(code)).0).map_while(Result::ok)
+        for ins in exact_runner::vm::instructions(plan.read_code(plan.shared(code)).0)
+            .map_while(Result::ok)
         {
             let idx = ins.args[0] as usize;
             match ins.op {
@@ -364,10 +380,16 @@ pub(super) fn any_rust_gate_or_each_uses_transcendental(
                     seen_derives[idx] = true;
                     queue.push(plan.derives[idx].body);
                 }
+                Opcode::CallFn if idx < seen_fns.len() && !seen_fns[idx] => {
+                    seen_fns[idx] = true;
+                    queue.push(plan.fn_row(exact_plan::FnsId(idx as u32)).body);
+                }
                 Opcode::Call
                     if matches!(
                         Stdlib::from_wire(idx as u8),
-                        Some(Stdlib::Sin | Stdlib::Cos | Stdlib::Cbrt | Stdlib::Atan2)
+                        Some(
+                            Stdlib::Sin | Stdlib::Cos | Stdlib::Cbrt | Stdlib::Atan2 | Stdlib::Exp
+                        )
                     ) =>
                 {
                     return true;

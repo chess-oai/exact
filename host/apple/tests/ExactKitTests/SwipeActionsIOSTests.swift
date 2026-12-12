@@ -3,6 +3,7 @@ import UIKit
 import XCTest
 @testable import ExactKit
 @testable import ExactCollections
+@testable import ExactFlights
 
 /// A native swipe row (LLP 1008 §9) costs no table and no scroll view at rest:
 /// batches leave its content in the owner, clipped, where the authored scroll
@@ -369,6 +370,58 @@ final class SwipeActionsIOSTests: XCTestCase {
         XCTAssertTrue(row.superview === cell.contentView, "the content is the cell's")
         turn()
         XCTAssertTrue(row.superview === owner, "and goes home once released")
+    }
+
+    /// A painted swipe row whose control is lifted into the flight overlay must still refresh its
+    /// VoiceOver `accessibilityCustomActions` when that control's `disabled` state or label changes.
+    func testAPaintedSwipeRowUpdatesVoiceOverActionsWhileControlFlies() throws {
+        ExactFlights.install()
+        let p = fixture()
+        let body = try XCTUnwrap(p.views[3])
+        let painted: NodeStyle = ["appearance": "none", "written": ["appearance"]]
+        var paint = BatchOp(op: .style, nodeID: 4); paint.style = painted
+        var both = BatchOp(op: .props, nodeID: 1); both.props = ["swipeTrailing": "delete archive"]
+        var content = BatchOp(op: .content, nodeID: 1); content.w = 480; content.h = 80
+        apply(p, [
+            create(5, "button", props: ["id": "archive", "accessibilityLabel": "Archive"], style: painted),
+            create(6, "view", props: ["testId": "flight-src"]),
+            children(2, [3, 4, 5, 6]), paint, both, frame(2, 0, 480, 80), frame(5, 390, 90, 80), frame(6, 0, 90, 80), content,
+        ])
+        let offered = { body.accessibilityCustomActions?.map(\.name) ?? [] }
+        XCTAssertEqual(offered(), ["Delete", "Archive"])
+
+        // Lift control 4 ("delete") into an in-page flight so its superview is no longer inside owner 1.
+        p.apply(wireBatch([
+            ["op": "flight", "id": 4, "from": 6],
+            ["op": "present", "id": 4, "property": "flight", "x": 0.5, "y": 0.0, "w": 0.0, "h": 0.0],
+        ]))
+        let deleteControl = try XCTUnwrap(p.views[4])
+        XCTAssertNotNil(p.flightHost.slot(of: deleteControl), "control 4 has a flight slot")
+        XCTAssertFalse(deleteControl.isDescendant(of: try XCTUnwrap(p.views[1])), "control 4 is lifted into the flight layer")
+
+        // Changing label while flying updates the custom action name.
+        var relabel = BatchOp(op: .props, nodeID: 4); relabel.props = ["accessibilityLabel": "Remove"]
+        apply(p, [relabel])
+        XCTAssertEqual(offered(), ["Remove", "Archive"], "label change while control flies updates VoiceOver actions")
+
+        // Disabling while flying removes the custom action immediately.
+        var disable = BatchOp(op: .props, nodeID: 4); disable.props = ["disabled": "true"]
+        apply(p, [disable])
+        XCTAssertEqual(offered(), ["Archive"], "disabling while control flies removes the VoiceOver action")
+
+        p.flightHost.land(4)
+    }
+
+    /// `scrollElementIntoView` wakes a `scrollDormant` swipe row's scroll view so a control sitting past the
+    /// row's trailing edge is scrolled into view instead of staying clipped.
+    func testScrollIntoViewWakesDormantSwipeRowToRevealTrailingControl() throws {
+        let p = fixture()
+        let owner = try XCTUnwrap(p.views[1])
+        XCTAssertNil(owner.scroll, "the swipe row starts without a scroll view")
+        XCTAssertTrue(owner.scrollDormant)
+        p.scrollElementIntoView(["delete", "nearest", "nearest", "instant"])
+        let scroll = try XCTUnwrap(owner.scroll, "reveal wakes the dormant scroll view")
+        XCTAssertEqual(scroll.contentOffset.x, 90, accuracy: 0.5, "the trailing delete button scrolls into view")
     }
 }
 #endif

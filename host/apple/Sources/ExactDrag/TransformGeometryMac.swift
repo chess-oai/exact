@@ -4,11 +4,11 @@ import ExactKit
 
 extension NodeView {
     package func transformDragModel() -> TransformDragPosition? {
-        guard scale.x == scale.y else { return nil }
+        guard scale.x == scale.y, style["transform"] == nil else { return nil }
         return TransformDragPosition(x: Double(translate.x), y: Double(translate.y), scale: Double(scale.x))
     }
     package func transformDragPresentation() -> TransformDragPosition? {
-        guard rotate == 0, let layer else { return nil }
+        guard rotate == 0, style["transform"] == nil, let layer else { return nil }
         // The render tree's copy only while Core Animation runs a curve on it;
         // otherwise it may not have caught up with the last presented frame
         // (a pinch caught right after another read the one before).
@@ -25,12 +25,12 @@ extension Presenter {
         var ancestor: NSView? = handle
         while let view = ancestor {
             if view !== target {
-                if let node = view as? NodeView, node.translate != .zero || node.scale != CGPoint(x: 1, y: 1) || node.rotate != 0 { return nil }
+                if let node = view as? NodeView, node.translate != .zero || node.scale != CGPoint(x: 1, y: 1) || node.rotate != 0 || node.style["transform"] != nil { return nil }
                 if let layer = view.layer {
                     if !layer.affineTransform().isIdentity || !(layer.presentation()?.affineTransform().isIdentity ?? true) { return nil }
                     if (layer.animationKeys() ?? []).contains(where: { $0.contains("transform") || $0.contains("position") || $0.contains("bounds") }) { return nil }
                 }
-            } else if target.rotate != 0 { return nil }
+            } else if target.rotate != 0 || target.style["transform"] != nil { return nil }
             ancestor = view.superview
         }
         return TransformGeometryFacts(targetBounds: target.bounds, targetFrame: target.frame,

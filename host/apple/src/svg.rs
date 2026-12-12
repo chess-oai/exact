@@ -14,16 +14,22 @@
 
 #[path = "svg_bin.rs"]
 mod svg_bin;
+#[cfg(test)]
+#[path = "svg_focus_tests.rs"]
+mod svg_focus_tests;
+#[path = "svg_json.rs"]
+mod svg_json;
+
+pub(crate) use svg_json::path_json;
+use svg_json::{affine_json, clip_json, item_text, paint_json, serde_json_string, text_json};
 
 use super::svg_lower::{specs, specs_in, transition_specs};
 use crate::batch::Batch;
 use crate::style::num;
 use exact_kernel::id::{IdMap, IdSet};
 use exact_kernel::motion::motion_node;
-use exact_kernel::svg::scene::{content_box, Clip, Item, Kind, Shape, ShapePaint, TextItem};
-use exact_kernel::svg::server::{Server, ServerKind, Spread};
+use exact_kernel::svg::scene::{content_box, Item, Kind, Shape, ShapePaint};
 use exact_kernel::svg::transform::{self as tf, Affine};
-use exact_kernel::svg::{Path, Seg};
 use exact_kernel::{ColorValue, Dimension, Kernel, NodeKey, NodeRef, NodeType, StyleProps, ViewId};
 use exact_motion::{Engine, Property, Value};
 use std::fmt::Write as _;
@@ -116,8 +122,11 @@ pub(crate) struct SvgState {
     played: IdSet<ViewId>,
     /// Each played transition's spec and the transition it was made for.
     pub(crate) played_specs: std::collections::BTreeMap<(u64, usize), super::svg_lower::PlayedSpec>,
-    /// SVG elements with a press handler (LLP 1055.000 D17).
+    /// SVG elements with press, hover, focus or blur handlers (LLP 1055.000 D17).
     pressable: IdSet<ViewId>,
+    hoverable: IdSet<ViewId>,
+    focusable: IdSet<ViewId>,
+    blurrable: IdSet<ViewId>,
     /// Whether a `foreignObject` was met: its boxes are then looked for
     /// (LLP 1055.000 D13, refused on this host).
     foreign: bool,
@@ -246,12 +255,26 @@ impl SvgState {
         self.dirty.extend(affected);
     }
 
-    /// Whether an SVG element handles presses; its scene says so.
-    pub(crate) fn handlers(&mut self, id: ViewId, press: bool) {
-        if press {
-            self.pressable.insert(id);
-        } else {
-            self.pressable.remove(&id);
+    /// Whether an SVG element handles presses, hover, focus or blur; its scene says so.
+    pub(crate) fn handlers(
+        &mut self,
+        id: ViewId,
+        press: bool,
+        hover: bool,
+        focus: bool,
+        blur: bool,
+    ) {
+        for (set, on) in [
+            (&mut self.pressable, press),
+            (&mut self.hoverable, hover),
+            (&mut self.focusable, focus),
+            (&mut self.blurrable, blur),
+        ] {
+            if on {
+                set.insert(id);
+            } else {
+                set.remove(&id);
+            }
         }
     }
 
@@ -265,6 +288,9 @@ impl SvgState {
     /// Forget a destroyed node; `true` when it was an SVG element (no view).
     pub(crate) fn destroyed(&mut self, id: ViewId) -> bool {
         self.pressable.remove(&id);
+        self.hoverable.remove(&id);
+        self.focusable.remove(&id);
+        self.blurrable.remove(&id);
         self.played.remove(&id);
         self.sent.remove(&id);
         self.resized.remove(&id);
@@ -384,9 +410,16 @@ impl SvgState {
                 }
             }
             if batch.is_binary() {
-                if let Some(bytes) =
-                    svg_bin::try_encode_simple(&resolved, engine, &self.pressable, bx)
-                {
+                if let Some(bytes) = svg_bin::try_encode_simple(
+                    kernel,
+                    &resolved,
+                    engine,
+                    &self.pressable,
+                    &self.hoverable,
+                    &self.focusable,
+                    &self.blurrable,
+                    bx,
+                ) {
                     let encoded = SentScene::Simple(bytes);
                     if self.sent.get(&root).is_none_or(|(s, _)| *s != encoded) {
                         if let SentScene::Simple(ref bytes) = encoded {
@@ -397,7 +430,14 @@ impl SvgState {
                     continue;
                 }
             }
-            let scene = serialize(&resolved, engine, &self.pressable, bx);
+            let handlers = Handlers {
+                kernel: Some(kernel),
+                press: &self.pressable,
+                hover: &self.hoverable,
+                focus: &self.focusable,
+                blur: &self.blurrable,
+            };
+            let scene = serialize(&resolved, engine, handlers, bx);
             let encoded = SentScene::Json(scene);
             if self.sent.get(&root).is_none_or(|(s, _)| *s != encoded) {
                 if let SentScene::Json(ref scene) = encoded {
@@ -524,10 +564,27 @@ pub(crate) fn image_scene(
 ) -> Result<String, String> {
     let engine = Engine::new();
     let resolved = exact_kernel::svg::scene::resolve(kernel, node, bx, &Sampled(&engine), false);
+    let empty = IdSet::default();
+    let handlers = Handlers {
+        kernel: None,
+        press: &empty,
+        hover: &empty,
+        focus: &empty,
+        blur: &empty,
+    };
     match resolved.over {
         Some(limit) => Err(limit.to_string()),
-        None => Ok(serialize(&resolved, &engine, &IdSet::default(), bx)),
+        None => Ok(serialize(&resolved, &engine, handlers, bx)),
     }
+}
+
+#[derive(Clone, Copy)]
+struct Handlers<'a> {
+    kernel: Option<&'a Kernel>,
+    press: &'a IdSet<ViewId>,
+    hover: &'a IdSet<ViewId>,
+    focus: &'a IdSet<ViewId>,
+    blur: &'a IdSet<ViewId>,
 }
 
 /// `{"box":[x,y,w,h],"t":[a,b,c,d,e,f]|null,"els":[…]}`: `t` null renders
@@ -536,7 +593,7 @@ pub(crate) fn image_scene(
 fn serialize(
     resolved: &exact_kernel::svg::Scene,
     engine: &Engine,
-    press: &IdSet<ViewId>,
+    handlers: Handlers<'_>,
     bx: (f32, f32, f32, f32),
 ) -> String {
     let mut s = String::new();
@@ -559,11 +616,12 @@ fn serialize(
     s.push_str(",\"els\":");
     items(
         engine,
-        press,
+        handlers,
         &resolved.items,
         resolved.view.unwrap_or(tf::IDENTITY),
         &mut s,
         Role::Item,
+        false,
     );
     s.push('}');
     s
@@ -576,6 +634,12 @@ struct Sampled<'e>(&'e Engine);
 
 impl exact_kernel::svg::scene::Present for Sampled<'_> {
     fn value(&self, key: NodeKey, p: Property) -> Option<Value> {
+        if p == Property::Visibility {
+            return self
+                .0
+                .presented_visibility(motion_node(key))
+                .map(Value::scalar);
+        }
         self.0.sampled_value(motion_node(key), p)
     }
     fn path(&self, key: NodeKey) -> Option<exact_motion::PathValue> {
@@ -584,19 +648,15 @@ impl exact_kernel::svg::scene::Present for Sampled<'_> {
     fn filter(&self, key: NodeKey) -> Option<exact_motion::FilterValue> {
         self.0.presented_filter(motion_node(key))
     }
-}
-
-fn affine_json(t: Affine, s: &mut String) {
-    let _ = write!(
-        s,
-        "[{},{},{},{},{},{}]",
-        num(t[0]),
-        num(t[1]),
-        num(t[2]),
-        num(t[3]),
-        num(t[4]),
-        num(t[5])
-    );
+    fn transform(&self, key: NodeKey) -> Option<[f32; 6]> {
+        self.0.presented_transform(motion_node(key)).map(|t| {
+            if t.is_singular() {
+                [0.0; 6]
+            } else {
+                t.matrix_f32()
+            }
+        })
+    }
 }
 
 /// How an item is written: as itself, or as a piece of a marked shape
@@ -612,11 +672,12 @@ enum Role {
 
 fn items(
     engine: &Engine,
-    press: &IdSet<ViewId>,
+    handlers: Handlers<'_>,
     list: &[Item],
     parent_ctm: Affine,
     s: &mut String,
     parent: Role,
+    in_shadow: bool,
 ) {
     s.push('[');
     for (i, item) in list.iter().enumerate() {
@@ -628,7 +689,7 @@ fn items(
             (Role::Marked, _) => Role::Marker,
             _ => Role::Item,
         };
-        element(engine, press, item, parent_ctm, s, role);
+        element(engine, handlers, item, parent_ctm, s, role, in_shadow);
     }
     s.push(']');
 }
@@ -637,11 +698,12 @@ fn items(
 /// `paint-order`: the group takes the shape's opacity, transform and clip.
 fn marked(
     engine: &Engine,
-    press: &IdSet<ViewId>,
+    handlers: Handlers<'_>,
     item: &Item,
     shape: &Shape,
     parent_ctm: Affine,
     s: &mut String,
+    in_shadow: bool,
 ) {
     let part = |fill: bool, stroke: bool, salt: u64| {
         let mut sh = shape.clone();
@@ -661,6 +723,7 @@ fn marked(
             blend: 0,
             isolate: false,
             instance: false,
+            bounding_box_cursor: None,
             kind: Kind::Shape(Box::new(sh)),
         }
     };
@@ -684,26 +747,38 @@ fn marked(
     }
     let group = Item {
         kind: Kind::Group(children),
+        bounding_box_cursor: None,
         ..item.clone()
     };
-    element(engine, press, &group, parent_ctm, s, Role::Marked);
+    element(
+        engine,
+        handlers,
+        &group,
+        parent_ctm,
+        s,
+        Role::Marked,
+        in_shadow,
+    );
 }
 
 /// A filtered item (LLP 1055.000 D14) as a group standing for it (its
 /// opacity, transform, clip and mask) whose picture is an island: `"fl"`
 /// holds the filter region, points per user unit `k`, the chain as numbers
 /// `p` (`Filter::encode`), and the element without its effects `c`.
+#[allow(clippy::too_many_arguments)]
 fn filtered(
     engine: &Engine,
-    press: &IdSet<ViewId>,
+    handlers: Handlers<'_>,
     item: &Item,
     filter: &exact_kernel::svg::filter::Filter,
     parent_ctm: Affine,
     s: &mut String,
+    in_shadow: bool,
 ) {
     let group = Item {
         kind: Kind::Group(Vec::new()),
         filter: None,
+        bounding_box_cursor: None,
         ..item.clone()
     };
     let inner = Item {
@@ -718,7 +793,15 @@ fn filtered(
         ..item.clone()
     };
     let mut head = String::new();
-    element(engine, press, &group, parent_ctm, &mut head, Role::Item);
+    element(
+        engine,
+        handlers,
+        &group,
+        parent_ctm,
+        &mut head,
+        Role::Item,
+        in_shadow,
+    );
     // The group's object, reopened for the island.
     head.pop();
     s.push_str(&head);
@@ -750,11 +833,12 @@ fn filtered(
     s.push_str(",\"c\":");
     items(
         engine,
-        press,
+        handlers,
         std::slice::from_ref(&inner),
         item.ctm,
         s,
         Role::Item,
+        in_shadow || item.instance,
     );
     s.push_str("}}");
 }
@@ -764,25 +848,27 @@ fn filtered(
 /// animations `a`, then what it draws.
 fn element(
     engine: &Engine,
-    press: &IdSet<ViewId>,
+    handlers: Handlers<'_>,
     item: &Item,
     parent_ctm: Affine,
     s: &mut String,
     role: Role,
+    in_shadow: bool,
 ) {
     if let Some(filter) = &item.filter {
-        return filtered(engine, press, item, filter, parent_ctm, s);
+        return filtered(engine, handlers, item, filter, parent_ctm, s, in_shadow);
     }
     if let (Role::Item, Kind::Shape(shape)) = (role, &item.kind) {
         if !shape.markers.is_empty() {
-            return marked(engine, press, item, shape, parent_ctm, s);
+            return marked(engine, handlers, item, shape, parent_ctm, s, in_shadow);
         }
     }
     let key = motion_node(item.key);
     let opacity = item.opacity as f64;
     let _ = write!(s, "{{\"id\":{},\"o\":{}", item.uid, num(item.opacity));
     // @ref LLP 1055.000 D17 — the presenter hits it: its node, whether it
-    // takes presses, and what `pointer-events` reads.
+    // takes presses or hover, and what `pointer-events` reads. Shadow content
+    // inside a `<use>` retargets events to the `<use>` itself (LLP 1055.000 D8).
     let _ = write!(s, ",\"n\":{}", item.id);
     // @ref LLP 1055.000 D19 — `mix-blend-mode` and `isolation`.
     if item.blend != 0 {
@@ -791,8 +877,60 @@ fn element(
     if item.isolate {
         s.push_str(",\"iso\":1");
     }
-    if press.contains(&item.id) {
-        s.push_str(",\"h\":1");
+    if !in_shadow && matches!(role, Role::Item | Role::Marked) {
+        let press = handlers.press.contains(&item.id);
+        let focus = handlers.focus.contains(&item.id);
+        let blur = handlers.blur.contains(&item.id);
+        if press {
+            s.push_str(",\"h\":1");
+        }
+        if handlers.hover.contains(&item.id) {
+            s.push_str(",\"hv\":1");
+        }
+        let node = handlers.kernel.and_then(|k| k.node(item.id));
+        let visible = node.as_ref().is_none_or(|n| {
+            n.computed_row(exact_kernel::StyleId::Visibility, |st| st.visibility)
+                == exact_kernel::Visibility::Visible
+        });
+        if visible {
+            if focus {
+                s.push_str(",\"fc\":1");
+            }
+            if blur {
+                s.push_str(",\"blh\":1");
+            }
+            let tab_index = node.as_ref().and_then(|n| {
+                n.props.get(exact_kernel::PropId::TabIndex).and_then(|v| {
+                    v.as_int()
+                        .or_else(|| v.as_str().and_then(|t| t.parse::<i64>().ok()))
+                })
+            });
+            if let Some(ti) = tab_index {
+                let _ = write!(s, ",\"ti\":{ti}");
+            }
+            if press || focus || blur || tab_index.is_some() {
+                if let Some(n) = node.as_ref() {
+                    if let Some(eid) = n
+                        .props
+                        .str(exact_kernel::PropId::Id)
+                        .filter(|v| !v.is_empty())
+                    {
+                        let _ = write!(s, ",\"eid\":{}", serde_json_string(eid));
+                    }
+                    if let Some(tid) = n
+                        .props
+                        .str(exact_kernel::PropId::TestId)
+                        .filter(|v| !v.is_empty())
+                    {
+                        let _ = write!(s, ",\"tid\":{}", serde_json_string(tid));
+                    }
+                }
+                let label = item_text(item);
+                if !label.is_empty() {
+                    let _ = write!(s, ",\"lb\":{}", serde_json_string(&label));
+                }
+            }
+        }
     }
     if role == Role::Marker
         || matches!(&item.kind, Kind::Shape(sh) if sh.pointer_events == exact_kernel::PointerEvents::None)
@@ -893,16 +1031,18 @@ fn element(
         s.push_str(",\"m\":");
         affine_json(item.ctm, s);
         s.push_str(",\"c\":");
-        items(engine, press, &mask.items, item.ctm, s, Role::Item);
+        items(engine, handlers, &mask.items, item.ctm, s, Role::Item, true);
         s.push('}');
     }
+    let child_shadow = in_shadow || item.instance;
     match &item.kind {
         Kind::Group(children) => {
             let specs = specs(engine, key, &[Property::Opacity], &|_| {
                 (Value::scalar(opacity), 1.0)
             });
+            bounding_box_json(item, role, s);
             let _ = write!(s, ",\"g\":1,\"a\":{specs},\"c\":");
-            items(engine, press, children, item.ctm, s, role);
+            items(engine, handlers, children, item.ctm, s, role, child_shadow);
         }
         Kind::Viewport {
             rect,
@@ -913,6 +1053,7 @@ fn element(
             let specs = specs(engine, key, &[Property::Opacity], &|_| {
                 (Value::scalar(opacity), 1.0)
             });
+            bounding_box_json(item, role, s);
             let _ = write!(
                 s,
                 ",\"g\":1,\"vp\":[{},{},{},{}],\"clip\":{},\"a\":{specs},\"t\":",
@@ -932,18 +1073,19 @@ fn element(
             match view {
                 Some(v) => items(
                     engine,
-                    press,
+                    handlers,
                     children,
                     tf::mul(item.ctm, *v),
                     s,
                     Role::Item,
+                    child_shadow,
                 ),
                 None => s.push_str("[]"),
             }
         }
         Kind::Shape(shape) => shape_json(
             engine,
-            press,
+            handlers,
             key,
             opacity,
             item,
@@ -955,6 +1097,7 @@ fn element(
             let specs = specs(engine, key, &[Property::Opacity], &|_| {
                 (Value::scalar(opacity), 1.0)
             });
+            bounding_box_json(item, role, s);
             let _ = write!(s, ",\"a\":{specs},\"tx\":");
             text_json(text, s);
         }
@@ -962,10 +1105,25 @@ fn element(
     s.push('}');
 }
 
+/// A container's or `text`'s own bounding-box hit (`pointer-events:
+/// bounding-box`): the presenter tests the union of its descendants' object
+/// bounding boxes after them, and hits it with this cursor.
+fn bounding_box_json(item: &Item, role: Role, s: &mut String) {
+    if role != Role::Item {
+        return;
+    }
+    if let Some(cursor) = item.bounding_box_cursor {
+        s.push_str(",\"gbb\":1");
+        if cursor != exact_kernel::Cursor::Auto {
+            let _ = write!(s, ",\"cu\":\"{}\"", cursor.name());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shape_json(
     engine: &Engine,
-    press: &IdSet<ViewId>,
+    handlers: Handlers<'_>,
     key: u64,
     opacity: f64,
     item: &Item,
@@ -1020,7 +1178,7 @@ fn shape_json(
                 affine_json(tf::mul(place, pattern.transform), s);
                 s.push_str(",\"c\":");
                 let at = tf::mul(item.ctm, pattern.transform);
-                items(engine, press, &pattern.items, at, s, Role::Item);
+                items(engine, handlers, &pattern.items, at, s, Role::Item, true);
                 s.push('}');
             }
             None => paint_json(local(paint.as_ref()).as_ref(), s),
@@ -1029,8 +1187,38 @@ fn shape_json(
     // @ref LLP 1055.000 D17 — which paints take hits, as `pointer-events`
     // reads them: a set fill that draws nothing (an empty gradient) still
     // does, so the presenter cannot tell from the paints above.
-    if let Some((fill, stroke)) = shape.hit_paints() {
-        let _ = write!(s, ",\"hp\":[{},{}]", fill as u8, stroke as u8);
+    match shape.hit_paints() {
+        Some((fill, stroke)) => {
+            let _ = write!(s, ",\"hp\":[{},{}]", fill as u8, stroke as u8);
+        }
+        None if shape.non_scaling => {
+            // A non-scaling-stroke shape bakes `item.ctm` into `"p"`; carry
+            // its untransformed local bounds and inverse CTM so `bounding-box`
+            // hit tests stay in local user space.
+            s.push_str(",\"hp\":[0,0,1]");
+            if let (Some((x, y, w, h)), Some(inv)) = (shape.path.bounds(), tf::invert(item.ctm)) {
+                let _ = write!(
+                    s,
+                    ",\"bb\":[{},{},{},{},{},{},{},{},{},{}]",
+                    num(x),
+                    num(y),
+                    num(w),
+                    num(h),
+                    num(inv[0]),
+                    num(inv[1]),
+                    num(inv[2]),
+                    num(inv[3]),
+                    num(inv[4]),
+                    num(inv[5]),
+                );
+            } else {
+                s.push_str(",\"bb\":[]");
+            }
+        }
+        None => s.push_str(",\"hp\":[0,0,1]"),
+    }
+    if shape.cursor != exact_kernel::Cursor::Auto {
+        let _ = write!(s, ",\"cu\":\"{}\"", shape.cursor.name());
     }
     if shape.order != [0, 1, 2] {
         let _ = write!(
@@ -1045,11 +1233,12 @@ fn shape_json(
     };
     if drawn(&shape.fill) || drawn(&shape.stroke) {
         // Gradients are drawn at the scale the shape shows at.
-        let m = item.ctm;
+        let m = item.ctm.map(f64::from);
+        let scale = (m[0] * m[3] - m[1] * m[2]).abs().sqrt() as f32;
         let _ = write!(
             s,
             ",\"cs\":{}",
-            num((m[0] * m[3] - m[1] * m[2]).abs().sqrt())
+            num(if scale.is_finite() { scale } else { 0.0 })
         );
     }
     let dash: Vec<String> = shape.dash.iter().map(|v| num(*v)).collect();
@@ -1150,278 +1339,6 @@ fn path_spec(engine: &Engine, key: u64) -> Option<String> {
         values.join(","),
         u8::from(keys.discrete)
     ))
-}
-
-/// A gradient: `{"lg":[x1,y1,x2,y2]}` or `{"rg":[cx,cy,r,fx,fy,fr]}`, its
-/// stops `"st":[[offset, colour],…]` (colours as `paint_json` writes them,
-/// the paint's opacity folded in), spread `"sp"` (0 pad, 1 reflect, 2
-/// repeat) and `"t"`, gradient space to the shape's user space.
-fn server_json(server: &Server, opacity: f32, s: &mut String) {
-    s.push('{');
-    match server.kind {
-        ServerKind::Linear { x1, y1, x2, y2 } => {
-            let _ = write!(
-                s,
-                "\"lg\":[{},{},{},{}]",
-                num(x1),
-                num(y1),
-                num(x2),
-                num(y2)
-            );
-        }
-        ServerKind::Radial {
-            cx,
-            cy,
-            r,
-            fx,
-            fy,
-            fr,
-        } => {
-            let _ = write!(
-                s,
-                "\"rg\":[{},{},{},{},{},{}]",
-                num(cx),
-                num(cy),
-                num(r),
-                num(fx),
-                num(fy),
-                num(fr)
-            );
-        }
-    }
-    s.push_str(",\"st\":[");
-    for (i, stop) in server.stops.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        let _ = write!(s, "[{},", num(stop.offset));
-        let paint = ShapePaint {
-            color: stop.color,
-            opacity: stop.opacity * opacity,
-            server: None,
-            pattern: None,
-        };
-        paint_json(Some(&paint), s);
-        s.push(']');
-    }
-    let _ = write!(
-        s,
-        "],\"sp\":{},\"t\":",
-        match server.spread {
-            Spread::Pad => 0,
-            Spread::Reflect => 1,
-            Spread::Repeat => 2,
-        }
-    );
-    affine_json(server.transform, s);
-    s.push('}');
-}
-
-/// SVG text (LLP 1055.000 D11): `[{"x","y","an","bl","runs":[{"t","dx",
-/// "dy","fs","fw","ff","it","ls","f","s","w","cap","join","ml"},…]},…]`,
-/// shaped by the presenter with its own fonts.
-fn text_json(text: &TextItem, s: &mut String) {
-    s.push('[');
-    for (i, chunk) in text.chunks.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        let opt = |v: Option<f32>| v.map_or("null".to_string(), num);
-        let _ = write!(
-            s,
-            "{{\"x\":{},\"y\":{},\"an\":{},\"bl\":{},\"runs\":[",
-            opt(chunk.x),
-            opt(chunk.y),
-            chunk.anchor as u8,
-            chunk.baseline as u8
-        );
-        for (j, run) in chunk.runs.iter().enumerate() {
-            if j > 0 {
-                s.push(',');
-            }
-            s.push_str("{\"t\":");
-            let _ = write!(s, "{}", serde_json_string(&run.text));
-            let _ = write!(
-                s,
-                ",\"dx\":{},\"dy\":{},\"fs\":{},\"fw\":{},\"ff\":{},\"it\":{},\"ls\":{},\"f\":",
-                num(run.dx),
-                num(run.dy),
-                num(run.style.font_size),
-                run.style.font_weight,
-                run.style.font_family,
-                (run.style.font_style != exact_kernel::FontStyle::Normal) as u8,
-                num(run.style.letter_spacing)
-            );
-            paint_json(run.fill.as_ref(), s);
-            s.push_str(",\"s\":");
-            paint_json(run.stroke.as_ref(), s);
-            let _ = write!(
-                s,
-                ",\"w\":{},\"cap\":{},\"join\":{},\"ml\":{}}}",
-                num(run.width),
-                run.cap as u8,
-                run.join as u8,
-                num(run.miter)
-            );
-        }
-        s.push_str("]}");
-    }
-    s.push(']');
-}
-
-/// A JSON string literal.
-fn serde_json_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// A clip: `{"s":[[path, evenodd],…],"n":clip|null}`, its shapes' union
-/// intersected with `n` (LLP 1055.000 D10).
-fn clip_json(clip: &Clip, s: &mut String) {
-    s.push_str("{\"s\":[");
-    for (i, shape) in clip.shapes.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push('[');
-        path_json(Some(&shape.path), s);
-        let _ = write!(s, ",{}]", shape.even_odd as u8);
-    }
-    s.push_str("],\"n\":");
-    match &clip.then {
-        Some(t) => clip_json(t, s),
-        None => s.push_str("null"),
-    }
-    s.push('}');
-}
-
-pub(crate) fn path_json(path: Option<&Path>, s: &mut String) {
-    s.push('[');
-    let mut first = true;
-    let mut push = |s: &mut String, vals: &[f32]| {
-        for v in vals {
-            if !first {
-                s.push(',');
-            }
-            first = false;
-            s.push_str(&num(*v));
-        }
-    };
-    for seg in path.map_or(&[][..], |p| p.0.as_slice()) {
-        match *seg {
-            Seg::Move(x, y) => push(s, &[0.0, x, y]),
-            Seg::Line(x, y) => push(s, &[1.0, x, y]),
-            Seg::Cubic(a, b, c, d, x, y) => push(s, &[2.0, a, b, c, d, x, y]),
-            Seg::Close => push(s, &[3.0]),
-        }
-    }
-    s.push(']');
-}
-
-/// Paint as the presenter's colour: `null` for none; the paint's opacity
-/// folded into alpha. A `light-dark()` pair stays a pair, resolved by the
-/// presenter.
-fn paint_json(paint: Option<&ShapePaint>, s: &mut String) {
-    let Some(paint) = paint else {
-        return s.push_str("null");
-    };
-    if let Some(server) = &paint.server {
-        return server_json(server, paint.opacity, s);
-    }
-    let a = |alpha: u8| ((alpha as f32) * paint.opacity).round() as u8;
-    if let ColorValue::Profiled(id) = paint.color {
-        if let Some(p) = exact_kernel::style::profiled::profiled(id) {
-            return crate::style::push_profiled(s, &p, paint.opacity);
-        }
-    }
-    // LLP 1100 D2: a colour in its own space paints in that space.
-    if let ColorValue::Wide(id) = paint.color {
-        if let Some(w) = exact_kernel::style::wide::wide(id) {
-            s.push_str("{\"cs\":[");
-            let faded = |mut h: exact_color::Wide| {
-                h.alpha *= f64::from(paint.opacity);
-                h
-            };
-            crate::style::push_wide(s, faded(w.light));
-            if let Some(d) = w.dark {
-                s.push(',');
-                crate::style::push_wide(s, faded(d));
-            }
-            s.push_str("]}");
-            return;
-        }
-    }
-    // LLP 1116.001 D2: the tint crosses as a reference, so the presenter
-    // resolves it by the svg view's own tint (the nearest `accent-color`),
-    // the reported pair its fallback: UIKit's inherited tint, and on the Mac
-    // the nearest authored accent up the view chain (LLP 1115.000 D3.4).
-    if let ColorValue::Role(id) = paint.color {
-        if paint.pattern.is_none()
-            && exact_kernel::style::roles::follows_accent(id, cfg!(target_os = "macos"))
-        {
-            s.push_str("{\"sys\":\"@tint");
-            if paint.opacity < 1.0 {
-                let _ = write!(s, "/{}", paint.opacity.max(0.0));
-            }
-            s.push_str("\",\"c\":");
-            let pair = ColorValue::LightDark(paint.color.resolve(false), paint.color.resolve(true));
-            paint_json(
-                Some(&ShapePaint {
-                    color: pair,
-                    ..paint.clone()
-                }),
-                s,
-            );
-            s.push('}');
-            return;
-        }
-    }
-    // LLP 1095 D1: a reference paints what the presenter reported; a new
-    // report rebuilds the scene.
-    let color = match paint.color {
-        c @ (ColorValue::Role(_)
-        | ColorValue::Platform(_)
-        | ColorValue::Wide(_)
-        | ColorValue::Moving(..)
-        | ColorValue::Profiled(_)) => ColorValue::LightDark(c.resolve(false), c.resolve(true)),
-        c => c,
-    };
-    match color {
-        ColorValue::Fixed(c) => {
-            let _ = write!(s, "[{},{},{},{}]", c.r(), c.g(), c.b(), a(c.a()));
-        }
-        ColorValue::LightDark(l, d) => {
-            let _ = write!(
-                s,
-                "[[{},{},{},{}],[{},{},{},{}]]",
-                l.r(),
-                l.g(),
-                l.b(),
-                a(l.a()),
-                d.r(),
-                d.g(),
-                d.b(),
-                a(d.a())
-            );
-        }
-        ColorValue::Role(_)
-        | ColorValue::Platform(_)
-        | ColorValue::Wide(_)
-        | ColorValue::Moving(..)
-        | ColorValue::Profiled(_) => s.push_str("null"),
-    }
 }
 
 /// A node's own unlowered value for a row, for tests and state.

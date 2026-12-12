@@ -25,8 +25,8 @@ fn sprites_emitters_and_placed_children_hide_and_reveal_without_resetting_state(
             .state
             .births
             .resize(births, Default::default());
-        crate::quads::feed::<Sprite>(&w, &mut sprites, false, false, false);
-        crate::quads::feed::<Emitter>(&w, &mut emitters, false, false, false);
+        crate::quads::feed::<Sprite>(&w, &mut sprites, false, false, None);
+        crate::quads::feed::<Emitter>(&w, &mut emitters, false, false, None);
         placements.feed(&w).unwrap();
         placements.headless(glam::Vec2::splat(200.), 1.);
         assert_eq!(sprites.len(), usize::from(visible));
@@ -38,11 +38,16 @@ fn sprites_emitters_and_placed_children_hide_and_reveal_without_resetting_state(
         assert_eq!(w.get::<Emitter>(e).unwrap().state.births.len(), births);
         assert!(!w.is_visible(camera)); // Still selected by headless placements.
     }
+    let mut parents = crate::world::ParentChanges::default();
+    parents.begin(&w);
+    parents.commit();
     let hidden = w.spawn((Transform::default(), Visible(false)));
     w.insert(e, Parent(hidden));
     w.propagate();
-    crate::quads::feed::<Sprite>(&w, &mut sprites, false, false, true);
-    crate::quads::feed::<Emitter>(&w, &mut emitters, false, false, true);
+    parents.begin(&w);
+    crate::quads::feed::<Sprite>(&w, &mut sprites, false, false, Some(&parents));
+    crate::quads::feed::<Emitter>(&w, &mut emitters, false, false, Some(&parents));
+    parents.commit();
     placements.feed(&w).unwrap();
     placements.headless(glam::Vec2::splat(200.), 1.);
     assert!(sprites.is_empty() && emitters.is_empty());

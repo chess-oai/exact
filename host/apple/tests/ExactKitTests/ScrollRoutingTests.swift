@@ -744,5 +744,177 @@ final class ScrollRoutingTests: XCTestCase {
         XCTAssertEqual(list.contentView.bounds.minY, line)
         XCTAssertEqual(scroll.contentView.bounds.minY, 10)
     }
+
+    /// A wheel no box hears goes on up the scroll chain of the box under the pointer, through
+    /// its containing blocks (CSS Overscroll Behavior §3), as Chrome scrolls it. From a box
+    /// straight inside a scroller's document view it goes to the document view, without
+    /// AppKit's hit test of each sibling beneath the box: plain views beneath the rows up to
+    /// the one under the pointer count those tests, and the window's own hit test meets that
+    /// row first. A box over a sibling nested scroller scrolls its own scroller, not the one
+    /// beneath; a box in the nested scroller scrolls that one; sideways deltas go to a
+    /// horizontal scroller in a vertical one and the rest chains on; a `position: fixed` box
+    /// keeps AppKit's forwarding, which gives the wheel to what lies beneath; a prevented
+    /// wheel scrolls nothing; and a box its handler removes passes the wheel on to nothing.
+    func testAWheelNoBoxHearsGoesUpTheScrollChainOfTheBoxUnderThePointer() throws {
+        _ = NSApplication.shared
+        final class Counter: NSView {
+            var tests = 0
+            override func hitTest(_ point: NSPoint) -> NSView? { tests += 1; return nil }
+        }
+        let session = ExactApp.shared.makeSession(label: "wheel-chain")
+        defer { session.destroy() }
+        let p = session.presenter
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        defer { window.close() }
+        let rows = Array(0..<8)
+        var ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "scroll", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 3, "kind": "scroll", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 10, "kind": "scroll", "style": ["overflow_x": "scroll"]],
+            ["op": "create", "id": 9, "kind": "view", "props": ["fixedHost": "block:1:2"]],
+            ["op": "roots", "ids": [1]],
+            ["op": "children", "id": 1, "ids": [2, 9]],
+            ["op": "children", "id": 2, "ids": rows.map { 100 + $0 } + [3, 4, 10]],
+            ["op": "children", "id": 3, "ids": [7, 8]], ["op": "children", "id": 4, "ids": [5]], ["op": "children", "id": 5, "ids": [6]],
+            ["op": "children", "id": 10, "ids": [11]], ["op": "children", "id": 11, "ids": [12]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 400],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 300, "h": 400],
+            ["op": "content", "id": 2, "w": 300, "h": 2000],
+            ["op": "frame", "id": 3, "x": 0, "y": 160, "w": 300, "h": 80],
+            ["op": "content", "id": 3, "w": 300, "h": 800],
+            ["op": "frame", "id": 7, "x": 0, "y": 0, "w": 300, "h": 800],
+            ["op": "frame", "id": 8, "x": 200, "y": 10, "w": 80, "h": 20],
+            ["op": "frame", "id": 4, "x": 20, "y": 170, "w": 150, "h": 40],
+            ["op": "frame", "id": 5, "x": 0, "y": 0, "w": 150, "h": 40],
+            ["op": "frame", "id": 6, "x": 10, "y": 10, "w": 100, "h": 20],
+            ["op": "frame", "id": 10, "x": 0, "y": 250, "w": 300, "h": 60],
+            ["op": "content", "id": 10, "w": 900, "h": 60],
+            ["op": "frame", "id": 11, "x": 0, "y": 0, "w": 900, "h": 60],
+            ["op": "frame", "id": 12, "x": 10, "y": 10, "w": 100, "h": 20],
+            ["op": "frame", "id": 9, "x": 150, "y": 30, "w": 100, "h": 30]]
+        for id in [4, 5, 6, 7, 8, 11, 12] { ops.insert(["op": "create", "id": id, "kind": "view"], at: 0) }
+        for r in rows {
+            ops = [["op": "create", "id": 100 + r, "kind": "view", "handlers": ["press"]], ["op": "create", "id": 200 + r, "kind": "view"],
+                    ["op": "create", "id": 300 + r, "kind": "view", "handlers": ["press"]],
+                    ["op": "children", "id": 100 + r, "ids": [200 + r]], ["op": "children", "id": 200 + r, "ids": [300 + r]],
+                    ["op": "frame", "id": 100 + r, "x": 0, "y": r * 20, "w": 300, "h": 20],
+                    ["op": "frame", "id": 200 + r, "x": 0, "y": 0, "w": 300, "h": 20],
+                    ["op": "frame", "id": 300 + r, "x": 10, "y": 2, "w": 100, "h": 16]] + ops
+        }
+        p.apply(wireBatch(ops))
+        window.orderFrontRegardless()
+        window.layoutIfNeeded()
+        let outer = try XCTUnwrap(p.views[2]?.scroll), nested = try XCTUnwrap(p.views[3]?.scroll), sideways = try XCTUnwrap(p.views[10]?.scroll)
+        let document = try XCTUnwrap(outer.documentView)
+        var counters: [Counter] = []
+        for r in 0...5 {
+            let counter = Counter(frame: document.bounds)
+            document.addSubview(counter, positioned: .below, relativeTo: try XCTUnwrap(p.views[UInt32(100 + r)]))
+            counters.append(counter)
+        }
+        // Window points from the layout above: the page is 400 points tall and starts at the top.
+        func at(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: x, y: 400 - y) }
+        func hits(_ point: NSPoint, inside id: UInt32) -> Bool {
+            guard let box = p.views[id], let hit = window.contentView?.hitTest(point) else { return false }
+            return hit === box || hit.isDescendant(of: box)
+        }
+        func wheel(at point: NSPoint, dx: Double = 0, dy: Double = 10) -> [CGFloat] {
+            for sv in [outer, nested, sideways] { sv.contentView.scroll(to: .zero); sv.reflectScrolledClipView(sv.contentView) }
+            XCTAssertTrue(atOnce { Agent.wheel([(0, dx, dy)], gesture: false, at: point, in: window, flags: []) })
+            return [outer.contentView.bounds.minY, nested.contentView.bounds.minY, sideways.contentView.bounds.minX]
+        }
+        let row = at(60, 110), box = at(80, 190), nestedContent = at(250, 220), inNested = at(240, 180), sidewaysBox = at(60, 270), fixed = at(200, 45)
+        for (point, id) in [(row, UInt32(305)), (box, 6), (nestedContent, 7), (inNested, 8), (sidewaysBox, 12), (fixed, 9)] {
+            XCTAssertTrue(hits(point, inside: id), "\(point) hits #\(id)")
+        }
+        for counter in counters { counter.tests = 0 }
+        XCTAssertEqual(wheel(at: row), [10, 0, 0], "a row's box: its list")
+        XCTAssertEqual(counters.map(\.tests), [0, 0, 0, 0, 0, 0], "no sibling beneath the row was hit-tested")
+        XCTAssertEqual(wheel(at: box), [10, 0, 0], "a box over a sibling nested scroller: its own scroller")
+        XCTAssertEqual(wheel(at: nestedContent), [0, 10, 0], "the nested scroller's content")
+        XCTAssertEqual(wheel(at: inNested), [0, 10, 0], "a box in the nested scroller")
+        XCTAssertEqual(wheel(at: sidewaysBox, dx: 10, dy: 0), [0, 0, 10], "sideways: the horizontal scroller")
+        XCTAssertEqual(wheel(at: sidewaysBox), [10, 0, 0], "down over the horizontal scroller: the one around it")
+        XCTAssertTrue(p.views[9]?.superview is FixedHolder, "the fixed box is lifted over the rows")
+        XCTAssertEqual(wheel(at: fixed), [10, 0, 0], "a fixed box: AppKit gives it to the row beneath")
+
+        var heard: [UInt32] = [], prevent = true, remove = false
+        p.onClipboard = { [unowned p] id, kind, _ in
+            guard kind == 37 else { return }
+            heard.append(id)
+            if prevent { p.defaultPrevented = true }
+            if remove { p.apply(wireBatch([["op": "destroy", "id": 6], ["op": "destroy", "id": 5], ["op": "destroy", "id": 4], ["op": "children", "id": 2, "ids": rows.map { 100 + $0 } + [3, 10]]])) }
+        }
+        p.views[4]?.handlers = ["wheel"]
+        XCTAssertEqual(wheel(at: box), [0, 0, 0], "prevented")
+        XCTAssertEqual(heard, [4])
+        heard = []; prevent = false; remove = true
+        p.views[6]?.handlers = ["wheel"]
+        XCTAssertEqual(wheel(at: box), [0, 0, 0], "a box its handler removed takes the wheel no further")
+        XCTAssertEqual(heard, [6], "nor does its old parent hear it")
+        XCTAssertNil(p.views[6])
+    }
+
+    /// A scroller with `overflow-x: hidden` and reversed horizontal overflow (`row-reverse` or `direction: rtl`)
+    /// still shifts its document by `-contentOrigin.x` so programmatic `scrollLeft` reaches the negative overflow.
+    func testReversedHiddenAxisShiftsDocumentForScriptScroll() throws {
+        _ = NSApplication.shared
+        let p = Presenter()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        defer { window.close() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "scroll",
+             "style": ["overflow_x": "hidden", "overflow_y": "auto", "direction": "rtl"]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 200, "h": 120],
+            ["op": "content", "id": 1, "w": 500, "h": 400, "x": -300, "y": 0],
+        ]))
+        let node = try XCTUnwrap(p.views[1]), sv = try XCTUnwrap(node.scroll), doc = try XCTUnwrap(sv.documentView)
+        XCTAssertFalse(sv.scrollsX)
+        XCTAssertTrue(sv.scrollsY)
+        XCTAssertEqual(sv.contentShift.x, 300, accuracy: 0.5, "reversed hidden X axis shifts document")
+        XCTAssertEqual(doc.bounds.origin.x, -300, accuracy: 0.5)
+        XCTAssertEqual(sv.contentView.bounds.minX, 300, accuracy: 0.5, "starts at scrollLeft = 0")
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["scrollLeft": "-120"]]]))
+        XCTAssertEqual(sv.contentView.bounds.minX, 180, accuracy: 0.5, "script scrollLeft reaches reversed hidden overflow")
+        XCTAssertEqual(sv.contentView.bounds.minX - sv.contentShift.x - sv.scrollRange.minX, -120, accuracy: 0.5)
+    }
+
+    /// While AppKit runs a scroll gesture on a `ChainingScrollView`, `RangeClipView` holds any axis whose style
+    /// hides scrolling (`!scrollsX` / `!scrollsY`), while programmatic writes through `writingOffset` still land.
+    func testAppKitLiveScrollHoldsHiddenAxisOriginWhileAllowingScriptWrites() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let sv = scroller()
+        sv.scrollsX = false
+        sv.scrollsY = true
+        sv.documentView = FlippedView(frame: NSRect(x: 0, y: 0, width: 500, height: 600))
+        window.contentView = sv
+        sv.layoutSubtreeIfNeeded()
+        // A script sets scrollLeft on the hidden X axis first.
+        ChainingScrollView.writingOffset { sv.contentView.scroll(to: NSPoint(x: 75, y: 0)) }
+        XCTAssertEqual(sv.contentView.bounds.origin.x, 75, accuracy: 0.5)
+        // During AppKit's live scroll, diagonal deltas move Y and leave the hidden X axis at 75.
+        sv.liveScrolling = true
+        defer { sv.liveScrolling = false }
+        let constrained = sv.contentView.constrainBoundsRect(NSRect(x: 140, y: 120, width: 200, height: 200))
+        XCTAssertEqual(constrained.origin.x, 75, accuracy: 0.5, "constrainBoundsRect holds hidden X")
+        XCTAssertEqual(constrained.origin.y, 120, accuracy: 0.5, "constrainBoundsRect allows scrolling Y")
+        sv.contentView.scroll(to: NSPoint(x: 140, y: 120))
+        XCTAssertEqual(sv.contentView.bounds.origin.x, 75, accuracy: 0.5, "scroll(to:) holds hidden X during live scroll")
+        XCTAssertEqual(sv.contentView.bounds.origin.y, 120, accuracy: 0.5, "scroll(to:) moves Y during live scroll")
+        sv.contentView.setBoundsOrigin(NSPoint(x: 10, y: 160))
+        XCTAssertEqual(sv.contentView.bounds.origin.x, 75, accuracy: 0.5, "setBoundsOrigin holds hidden X during live scroll")
+        XCTAssertEqual(sv.contentView.bounds.origin.y, 160, accuracy: 0.5, "setBoundsOrigin moves Y during live scroll")
+        // A host write through `writingOffset` still moves the hidden X axis even during live scrolling.
+        ChainingScrollView.writingOffset { sv.contentView.scroll(to: NSPoint(x: 40, y: 160)) }
+        XCTAssertEqual(sv.contentView.bounds.origin.x, 40, accuracy: 0.5, "writingOffset lands on hidden X")
+    }
 }
 #endif

@@ -443,6 +443,12 @@ pub trait Backend {
     fn rows(&self) -> bool {
         false
     }
+    /// Whether a scroller that scrolls only across keeps rows too, as one
+    /// that scrolls down does: a reader that moves a row group on either
+    /// axis can then move a carousel without a paint.
+    fn sideways_rows(&self) -> bool {
+        false
+    }
     /// Whether what this backend draws is replayed on a display's pixels,
     /// box by box: the painter then draws each box on whole pixels
     /// (`Painter::drawn`).
@@ -480,6 +486,18 @@ pub trait Backend {
     }
     /// Whether a retained row's recording already names this native element.
     fn row_names_native(&self, _row: u32, _id: ViewId) -> bool {
+        false
+    }
+    /// Whether a retained row's recording names any native element matching `pred(id, kind, props, len)`.
+    fn row_has_native(
+        &self,
+        _row: u32,
+        _pred: &dyn Fn(ViewId, u32, &[u32], usize) -> bool,
+    ) -> bool {
+        false
+    }
+    /// Whether the current clip stack leaves nothing visible in any rigid segment.
+    fn clipped_out(&self) -> bool {
         false
     }
     /// Whether an existing recording may stay in cache while fully clipped,
@@ -538,6 +556,11 @@ pub trait Backend {
     /// colour (a `color` or `background-color` transition): it keeps the
     /// drawing.
     fn layer_recolored(&mut self) {}
+    /// Whether this backend lowers animated layers (`layer_begin` accepts
+    /// them), so geometry walks preserve reader-played hit chains.
+    fn supports_layers(&self) -> bool {
+        false
+    }
     /// A node its reader animates (`crate::host::lower`): what follows, to
     /// [`Backend::layer_end`], is its layer `key`, moved and faded about
     /// `pivot` in `ts`'s space. Percentage translations use the width and height

@@ -28,13 +28,11 @@ final class TextUpdateIOSTests: XCTestCase {
         let red = drawing(.red)
         node.textRasterKey = key; node.textRasterReady = false
         node.showTextRaster(red, for: key)
-        let ink = try XCTUnwrap(node.textRasterLayer, "one-colour ink is drawn by its own layer")
-        XCTAssertNil(ink.sublayers, "one-colour ink is one layer, as a label is")
-        XCTAssertNil(ink.mask, "no mask")
-        let coverageView = try XCTUnwrap(ink.delegate as? CoverageImageView)
-        XCTAssertTrue(coverageView.isDescendant(of: node), "UIKit owns the coverage view")
-        XCTAssertFalse(coverageView.isUserInteractionEnabled, "text keeps its authored input target")
-        XCTAssertFalse(coverageView.isAccessibilityElement, "the authored paragraph owns accessibility")
+        let ink = try XCTUnwrap(node.textRasterLayer as? CoverageLayer, "one-colour ink is drawn by its own bare layer")
+        XCTAssertNil(ink.sublayers, "one-colour ink has no sublayers")
+        XCTAssertNil(ink.delegate, "no child UIView owns the coverage layer")
+        XCTAssertTrue(node.subviews.isEmpty, "single-colour text mounts zero child UIViews")
+        XCTAssertTrue(ink.superlayer === node.layer)
         ink.displayIfNeeded()
         var shown = displayed(ink)
         XCTAssertTrue(shown.contains([255, 0, 0, 255]), "red glyphs")
@@ -55,7 +53,7 @@ final class TextUpdateIOSTests: XCTestCase {
         node.textRasterReady = false
         node.showTextRaster(TextRasterImage(try XCTUnwrap(context.makeImage()), frame: node.bounds, covered: node.bounds, headroom: 0), for: key)
         let pixels = try XCTUnwrap(node.textRasterLayer)
-        XCTAssertFalse(pixels.delegate is CoverageImageView, "pixels are shown by a plain ink layer")
+        XCTAssertFalse(pixels is CoverageLayer, "pixels are shown by a plain ink layer")
         XCTAssertNil(ink.superlayer, "switching kinds removes the previous ink")
         XCTAssertEqual(displayed(pixels)[0], [0, 0, 0, 255])
         node.textRasterReady = false

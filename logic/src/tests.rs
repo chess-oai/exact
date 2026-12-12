@@ -240,7 +240,8 @@ pub(crate) fn wasm_with_contract(call: &str, stateless: bool) -> Vec<u8> {
     });
     let answer = encoded(2, |w| {
         w.u8(1);
-        // No topic, no draw of randomness.
+        // No topics, entropy draws or device facts.
+        w.u32(0);
         w.u32(0);
         w.u32(0);
         w.u32(1);
@@ -599,7 +600,8 @@ fn wasm_closed_host_imports_work_and_enforce_bounds_overlay_and_taint() {
     let answer = encoded(2, |w| {
         w.u8(0); // store not read
         w.u32(0); // no topics
-        w.u32(0); // no abi draws (host-side taint must still catch ambient calls)
+        w.u32(0); // no ABI draws (host-side taint must still catch ambient calls)
+        w.u32(0); // no device facts
         w.u32(0); // no writes
         w.u8(0); // unkeyed_read
         w.u32(0); // no read_keys

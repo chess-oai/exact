@@ -5,11 +5,13 @@ use super::*;
 use exact_kernel::{CommitReceipt, LayoutReceipt, NodeKey, WrapFlow};
 use std::collections::BTreeSet;
 
-/// Text-field carets and neutral value-field rings can lie outside flow damage.
+/// Text-field carets, neutral value-field rings and SVG shape rings can lie
+/// outside flow damage.
 pub(super) fn field_focus_ink(kernel: &Kernel, focus: Option<ViewId>) -> bool {
     focus.is_some_and(|id| {
         kernel.node(id).is_some_and(|node| {
             node.node_type == NodeType::TextInput
+                || node.node_type.is_svg_element()
                 || (look::neutral() && super::control::value_field(&node))
         })
     })

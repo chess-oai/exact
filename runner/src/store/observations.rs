@@ -174,6 +174,7 @@ impl Store {
     pub fn observe_any_secret_read(&self) {
         self.reads.set(self.reads.get() + 1);
         *self.secret_reads.borrow_mut() = StoreReadSet::All;
+        self.turn_read(None);
     }
 
     /// Granted secret names read since the last take.
@@ -184,6 +185,7 @@ impl Store {
     pub(super) fn record_secret_read(&self, name: &str) {
         debug_assert!(self.is_granted(name));
         self.secret_reads.borrow_mut().record(name);
+        self.turn_read(Some(name));
     }
 
     pub(super) fn secret_name(name: &str) -> Option<&str> {
@@ -195,8 +197,23 @@ impl Store {
 
     pub(super) fn mark_changed(&mut self, name: &str, rev: u64) {
         debug_assert!(!Self::runner_owned(name));
-        let prev = self.changed_at.insert(name.to_owned(), rev);
-        self.undo_changed.push((name.to_owned(), prev));
+        debug_assert!(rev > 0);
+        let id = *self
+            .granted_index
+            .get(name)
+            .expect("changed secret must be in granted_index");
+        let prev = self.changed_at[id];
+        if prev == rev {
+            return;
+        }
+        if prev > 0 {
+            let removed = self.changed_by_rev.remove(&(prev, id));
+            debug_assert!(removed);
+        }
+        self.changed_at[id] = rev;
+        let inserted = self.changed_by_rev.insert((rev, id));
+        debug_assert!(inserted);
+        self.undo_changed.push((id, prev));
     }
 
     /// Whether any secret name in `reads` changed after `since_rev`.
@@ -208,10 +225,26 @@ impl Store {
         match reads {
             StoreReadSet::None => false,
             StoreReadSet::All => true,
-            StoreReadSet::Names(names) => names
-                .iter()
-                .any(|name| self.changed_at.get(name).copied().unwrap_or(0) > since_rev),
+            StoreReadSet::Names(names) => names.iter().any(|name| {
+                self.secret_id(name)
+                    .is_some_and(|id| self.changed_at[id] > since_rev)
+            }),
         }
+    }
+
+    /// Dense root-granted secret IDs whose values changed after `since_rev`.
+    pub(crate) fn changed_ids_since(&self, since_rev: u64) -> impl Iterator<Item = usize> + '_ {
+        debug_assert!(since_rev <= self.revision);
+        self.changed_by_rev
+            .range((
+                std::ops::Bound::Excluded((since_rev, usize::MAX)),
+                std::ops::Bound::Unbounded,
+            ))
+            .map(|&(_, id)| {
+                #[cfg(test)]
+                super::count_changed_scan_step();
+                id
+            })
     }
 }
 

@@ -71,6 +71,11 @@ impl BlockTactic {
             .then_some(Self(sides))
     }
 
+    /// Physical side indices (`top, right, bottom, left`) after this tactic's flips.
+    pub fn sides(self) -> [u8; 4] {
+        self.0
+    }
+
     pub(crate) fn apply(self, style: &mut taffy::style::Style) {
         let m = style.margin;
         let margins = [m.top, m.right, m.bottom, m.left];

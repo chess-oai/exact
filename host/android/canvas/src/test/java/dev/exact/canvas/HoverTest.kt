@@ -1,6 +1,9 @@
 package dev.exact.canvas
 
 import android.app.Activity
+import android.content.Context
+import android.graphics.Matrix
+import android.graphics.RenderNode
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.PointerIcon
@@ -8,6 +11,7 @@ import android.view.View
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.widget.FrameLayout
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -21,6 +25,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadow.api.Shadow
+import java.io.File
 
 /**
  * A mouse or a touchpad over the page with no button down, or a pen above it ([Hover], LLP 1055.000 D17), its hover
@@ -40,6 +45,12 @@ class HoverTest {
         @Implementation fun __constructor__(hwbuf: Boolean, fast: Boolean, priority: Int, intent: (String) -> String?) {}
         @Implementation fun hover(x: Float, y: Float, pen: Boolean, left: Boolean, at: Long) {
             told.add((if (pen) "pen " else "") + if (left) "left" else "${x.toInt()},${y.toInt()}")
+        }
+        @Implementation fun surfaceHover(serial: Int, x: Float, y: Float, pen: Boolean, left: Boolean, at: Long) {
+            told.add("s$serial " + (if (pen) "pen " else "") + if (left) "left" else "${x.toInt()},${y.toInt()}")
+        }
+        @Implementation fun barHover(which: Int, x: Float, y: Float, pen: Boolean, left: Boolean, at: Long) {
+            told.add("b$which " + (if (pen) "pen " else "") + if (left) "left" else "${x.toInt()},${y.toInt()}")
         }
         @Implementation fun touching(on: Boolean, tool: Int) {}
         @Implementation fun running(on: Boolean) {}
@@ -209,5 +220,155 @@ class HoverTest {
         hover(MotionEvent.ACTION_HOVER_MOVE, 200f, 300f)
         hover(MotionEvent.ACTION_HOVER_EXIT, 200f, 300f)
         assertEquals(listOf("10,10", "200,300", "left"), thread.told)
+    }
+
+    @Test fun aPaneForwardsMouseTouchpadAndPenHoverAndRespectsTalkBack() {
+        val manager = shadowOf(activity.getSystemService(AccessibilityManager::class.java))
+        manager.setEnabled(true)
+        manager.setTouchExplorationEnabled(true)
+        val paneTold = ArrayList<String>()
+        val pane = Pane(
+            activity, HashMap(), { _, _, _, _ -> }, null,
+            hover = { x, y, pen, left, _ ->
+                paneTold.add((if (pen) "pen " else "") + if (left) "left" else "${x.toInt()},${y.toInt()}")
+            },
+        )
+        pane.access = Access(pane).also {
+            it.told(Access.Told(AccessTest.statement(listOf(AccessTest.Said(1, 0, Access.BUTTON, "Rename")))))
+        }
+        // Center pane inside a backdrop FrameLayout, mirroring an alert Dialog window.
+        val backdrop = FrameLayout(activity).apply {
+            addView(pane, FrameLayout.LayoutParams(200, 120).apply { leftMargin = 50; topMargin = 80 })
+        }
+        activity.setContentView(backdrop)
+        val exactly = { px: Int -> View.MeasureSpec.makeMeasureSpec(px, View.MeasureSpec.EXACTLY) }
+        backdrop.measure(exactly(400), exactly(400))
+        backdrop.layout(0, 0, 400, 400)
+
+        fun send(action: Int, x: Float, y: Float, source: Int = InputDevice.SOURCE_MOUSE, buttons: Int = 0, tool: Int = toolOf(source)) =
+            event(action, x, y, source, buttons, tool) { backdrop.dispatchGenericMotionEvent(it) }
+
+        val entered = {
+            manager.sentAccessibilityEvents.filter { it.eventType == AccessibilityEvent.TYPE_VIEW_HOVER_ENTER }
+        }
+        // Finger exploration is TalkBack's alone.
+        send(MotionEvent.ACTION_HOVER_ENTER, 60f, 90f, InputDevice.SOURCE_TOUCHSCREEN)
+        send(MotionEvent.ACTION_HOVER_EXIT, 60f, 90f, InputDevice.SOURCE_TOUCHSCREEN)
+        assertEquals(emptyList<String>(), paneTold)
+        assertEquals(listOf("[Rename]"), entered().map { it.text.toString() })
+
+        // Mouse enters pane (local 10,10), moves inside, presses down (exit with button ignored), then re-enters and leaves onto backdrop.
+        send(MotionEvent.ACTION_HOVER_ENTER, 60f, 90f)
+        assertEquals("[Rename]", entered().last().text.toString())
+        send(MotionEvent.ACTION_HOVER_MOVE, 110f, 130f)
+        send(MotionEvent.ACTION_HOVER_EXIT, 110f, 130f, buttons = MotionEvent.BUTTON_PRIMARY)
+        assertEquals(listOf("10,10", "60,50"), paneTold)
+        send(MotionEvent.ACTION_HOVER_ENTER, 110f, 130f)
+        // As `ViewGroup.dispatchHoverEvent` does, moving onto backdrop sends the outside move before the exit.
+        send(MotionEvent.ACTION_HOVER_MOVE, 10f, 10f)
+        assertEquals(listOf("10,10", "60,50", "60,50", "-40,-70", "left"), paneTold)
+
+        // Touchpad hovers as mouse; pen hovers as pen and always exits on touchdown even with button held.
+        paneTold.clear()
+        send(MotionEvent.ACTION_HOVER_ENTER, 70f, 100f, tool = MotionEvent.TOOL_TYPE_FINGER)
+        send(MotionEvent.ACTION_HOVER_EXIT, 70f, 100f, tool = MotionEvent.TOOL_TYPE_FINGER)
+        send(MotionEvent.ACTION_HOVER_ENTER, 80f, 110f, InputDevice.SOURCE_STYLUS)
+        send(MotionEvent.ACTION_HOVER_EXIT, 80f, 110f, InputDevice.SOURCE_STYLUS, MotionEvent.BUTTON_STYLUS_PRIMARY)
+        assertEquals(listOf("20,20", "left", "pen 30,30", "pen left"), paneTold)
+
+        // PointerIcon forwarded via Hover.panes updates the Pane's resolved icon.
+        view.hover.panes = { pane.pointerIcon = it }
+        view.hover.show(PointerIcon.TYPE_HAND)
+        assertEquals(
+            icon(PointerIcon.TYPE_HAND),
+            event(MotionEvent.ACTION_HOVER_MOVE, 70f, 100f, InputDevice.SOURCE_MOUSE) { backdrop.onResolvePointerIcon(it, 0) },
+        )
+        view.hover.show(-1)
+        assertNull(event(MotionEvent.ACTION_HOVER_MOVE, 70f, 100f, InputDevice.SOURCE_MOUSE) { backdrop.onResolvePointerIcon(it, 0) })
+    }
+
+    @Test fun moduleAndHatchViewsHearHoverAndShowPointerIconAtTheirDrawnBounds() {
+        val moduleHover = ArrayList<String>()
+        val hatchHover = ArrayList<String>()
+        lateinit var moduleView: View
+        lateinit var hatchView: View
+        val module = object : NativeModule {
+            override fun create(context: Context, props: JSONObject) = View(context).apply {
+                isClickable = true
+                pointerIcon = icon(PointerIcon.TYPE_GRAB)
+                setOnHoverListener { _, e ->
+                    moduleHover.add("${MotionEvent.actionToString(e.actionMasked)} ${e.x.toInt()},${e.y.toInt()}")
+                    false
+                }
+                moduleView = this
+            }
+            override fun update(view: View, props: JSONObject) {}
+        }
+        val natives = Natives(activity, { File(".") }, mapOf("probe" to module))
+        natives.hatched = { _, ctx ->
+            View(ctx).apply {
+                isClickable = true
+                pointerIcon = icon(PointerIcon.TYPE_CROSSHAIR)
+                setOnHoverListener { _, e ->
+                    hatchHover.add("${MotionEvent.actionToString(e.actionMasked)} ${e.x.toInt()},${e.y.toInt()}")
+                    false
+                }
+                hatchView = this
+            }
+        }
+        val origins = PaintedOrigins().apply { hasHostedViews = true }
+        natives.origins = origins
+        natives.ensure(2, 2, 100, 60, """{"module":"probe","props":"{}"}""", 0)
+        natives.ensure(5, 5, 80, 50, "{}", 0)
+
+        root.removeAllViews()
+        root.addView(natives, FrameLayout.LayoutParams(400, 800))
+        root.addView(view, FrameLayout.LayoutParams(400, 800))
+        layOut()
+
+        // Draw module at (120, 240) and hatch at (20, 420), away from their (0, 0) layout origin.
+        origins.record(
+            null,
+            listOf(
+                PaintedOrigins.Placement(natives.node(2)!!, 120f, 240f),
+                PaintedOrigins.Placement(natives.node(5)!!, 20f, 420f),
+            ),
+        )
+        // Exact2 returns -1 (null icon) over hosted views so Android resolves the hosted view's own icon.
+        view.hover.show(-1)
+
+        // At laid-out (0, 0) neither hosted view hears hover or resolves its PointerIcon.
+        hover(MotionEvent.ACTION_HOVER_ENTER, 10f, 10f)
+        assertTrue("module must not hear hover at layout origin", moduleHover.isEmpty())
+        assertTrue("hatch must not hear hover at layout origin", hatchHover.isEmpty())
+        assertNull(shown(10f, 10f))
+
+        // Over the module's drawn bounds (120..220, 240..300): hears local (20, 20) and shows GRAB.
+        hover(MotionEvent.ACTION_HOVER_MOVE, 140f, 260f)
+        assertEquals(listOf("ACTION_HOVER_ENTER 20,20", "ACTION_HOVER_MOVE 20,20"), moduleHover)
+        assertEquals(icon(PointerIcon.TYPE_GRAB), shown(140f, 260f))
+
+        // Over the hatch's drawn bounds (20..100, 420..470): module exits, hatch enters at local (25, 15) and shows CROSSHAIR.
+        hover(MotionEvent.ACTION_HOVER_MOVE, 45f, 435f)
+        assertTrue(moduleHover.last().startsWith("ACTION_HOVER_EXIT"))
+        assertEquals(listOf("ACTION_HOVER_ENTER 25,15", "ACTION_HOVER_MOVE 25,15"), hatchHover)
+        assertEquals(icon(PointerIcon.TYPE_CROSSHAIR), shown(45f, 435f))
+
+        // Under CSS scale(0.5) at (120, 240) (matrix postConcat scales origin to (60, 120), size 50x30): (80, 130) -> local (40, 20).
+        moduleHover.clear()
+        val half = Matrix().apply { setScale(0.5f, 0.5f) }
+        origins.record(null, listOf(PaintedOrigins.Placement(natives.node(2)!!, 120f, 240f, matrix = half)))
+        hover(MotionEvent.ACTION_HOVER_MOVE, 80f, 130f)
+        assertEquals(listOf("ACTION_HOVER_ENTER 40,20", "ACTION_HOVER_MOVE 40,20"), moduleHover)
+        assertEquals(icon(PointerIcon.TYPE_GRAB), shown(80f, 130f))
+        // Past scaled width (120 > 110) is outside the module.
+        assertNull(shown(120f, 130f))
+
+        // Hidden module moves off-window and stops matching hover/PointerIcon.
+        natives.ensure(2, 2, 100, 60, """{"module":"probe","props":"{}"}""", 0, hidden = true)
+        hover(MotionEvent.ACTION_HOVER_MOVE, 80f, 130f)
+        assertNull(shown(80f, 130f))
+        assertTrue(moduleView.translationX < -10000f)
+        assertTrue(hatchView.translationX < -10000f)
     }
 }

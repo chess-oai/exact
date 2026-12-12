@@ -3,11 +3,27 @@
 use super::{style, value_js, Em};
 use crate::code::{self, Scope};
 use exact_kernel::{PropId, StyleId};
-use exact_plan::{BindingKind, NodesId};
+use exact_plan::{BindingKind, EventKind, NodesId};
 use exact_runner::instance::Input;
 use std::fmt::Write as _;
 
 impl Em<'_> {
+    pub(super) fn list_event_slot(event: EventKind) -> Option<usize> {
+        match event {
+            EventKind::Reachstart => Some(0),
+            EventKind::Reachend => Some(1),
+            EventKind::Visiblerangechange => Some(2),
+            _ => None,
+        }
+    }
+
+    pub(super) fn list_event_refusal(event: EventKind) -> String {
+        match event {
+            EventKind::Visiblerangechange => contract::collection_visible_range_refusal().into(),
+            _ => contract::collection_edge_refusal(event.name()),
+        }
+    }
+
     pub(super) fn virtualized(&self, i: u32) -> Result<bool, String> {
         let plan = self.plan;
         let row = plan.node(NodesId(i));
@@ -43,7 +59,7 @@ impl Em<'_> {
         i: u32,
         parent: &str,
         scope: &Scope,
-        edges: &[String; 2],
+        edges: &[String; 3],
     ) -> Result<(), String> {
         let (split, region) = self.collection_region(i)?;
         let children = self.sites.of_node(i);
@@ -118,6 +134,13 @@ impl Em<'_> {
                     Some(r) => format!("{r}.p()"),
                     None => continue,
                 },
+                Input::CurrentResource(i) if plan.resources[i].owner.is_none() => {
+                    format!("r_{i}.c()")
+                }
+                Input::CurrentResource(i) => match owned_resource(i) {
+                    Some(r) => format!("{r}.c()"),
+                    None => continue,
+                },
                 Input::PendingMutation(i) if plan.mutations[i].owner.is_none() => {
                     format!("[m_{i}.p(),m_{i}.e()]")
                 }
@@ -168,7 +191,7 @@ impl Em<'_> {
         &mut self,
         i: u32,
         scope: &Scope,
-        edges: &[String; 2],
+        edges: &[String; 3],
     ) -> Result<String, String> {
         let plan = self.plan;
         let (mut ph, mut pw) = (Vec::new(), Vec::new());
@@ -184,10 +207,40 @@ impl Em<'_> {
         let mut keep = "void 0".to_string();
         let mut gap = "void 0".to_string();
         let mut align_end = "!1".to_string();
+        let mut steps: Vec<String> = Vec::new();
+        let mut next = 0usize;
         let bindings = plan.node(NodesId(i)).bindings;
         for b in bindings.iter().map(|b| plan.binding(b)) {
-            let value = match style::literal(plan, plan.code(b.expr)) {
-                Some(v) => value_js(&v),
+            let is_option = match b.kind {
+                BindingKind::Style => matches!(
+                    b.id,
+                    id if id == StyleId::Height as u16
+                        || id == StyleId::MaxHeight as u16
+                        || id == StyleId::Width as u16
+                        || id == StyleId::MaxWidth as u16
+                        || id == StyleId::Display as u16
+                        || id == StyleId::ScrollBehavior as u16
+                        || id == StyleId::AlignContent as u16
+                        || id == StyleId::ColumnGap as u16
+                ),
+                BindingKind::Prop => matches!(
+                    b.id,
+                    id if id == PropId::EstimatedItemHeight as u16
+                        || id == PropId::EstimatedItemWidth as u16
+                        || id == PropId::ScrollFollowEnd as u16
+                        || id == PropId::InitialItemCount as u16
+                        || id == PropId::ScrollStart as u16
+                        || id == PropId::ReachMargin as u16
+                        || id == PropId::KeepMounted as u16
+                        || id == PropId::ScrollRestoration as u16
+                ),
+            };
+            if !is_option {
+                continue;
+            }
+            let literal = style::literal(plan, plan.code(b.expr));
+            let value = match &literal {
+                Some(v) => value_js(v),
                 None => code::expression(
                     plan,
                     plan.code(b.expr),
@@ -212,22 +265,42 @@ impl Em<'_> {
                 )
                 .map_err(|x| format!("node {i}: {x}"))?,
             };
+            let computed = literal.is_none();
+            let mut push = |expr: String, invoke: bool| -> String {
+                if !computed {
+                    return expr;
+                }
+                let name = format!("$o{next}");
+                next += 1;
+                if invoke {
+                    steps.push(format!("const {name}={expr};{name}();"));
+                } else {
+                    steps.push(format!("const {name}={expr};"));
+                }
+                name
+            };
             match b.kind {
                 BindingKind::Style
                     if b.id == StyleId::Height as u16 || b.id == StyleId::MaxHeight as u16 =>
                 {
-                    ph.push(value)
+                    ph.push(push(value, false))
                 }
                 BindingKind::Style
                     if b.id == StyleId::Width as u16 || b.id == StyleId::MaxWidth as u16 =>
                 {
-                    pw.push(value)
+                    pw.push(push(value, false))
                 }
                 BindingKind::Style if b.id == StyleId::Display as u16 => {
-                    x = format!("({value})===\"flex\"")
+                    let v = push(value, false);
+                    x = format!("({v})===\"flex\"")
+                }
+                BindingKind::Style if b.id == StyleId::ScrollBehavior as u16 => {
+                    if computed {
+                        steps.push(format!("{value};"));
+                    }
                 }
                 BindingKind::Style if b.id == StyleId::AlignContent as u16 => {
-                    align_end = match style::literal(plan, plan.code(b.expr)) {
+                    align_end = match literal {
                         Some(v) => {
                             if matches!(v.as_str(), Some("end" | "flex-end")) {
                                 "!0".to_string()
@@ -235,48 +308,61 @@ impl Em<'_> {
                                 "!1".to_string()
                             }
                         }
-                        None => {
-                            format!("()=>{{const v={value};return v===\"end\"||v===\"flex-end\"}}")
-                        }
+                        None => push(
+                            format!("()=>{{const v={value};return v===\"end\"||v===\"flex-end\"}}"),
+                            true,
+                        ),
                     };
                 }
                 BindingKind::Prop
                     if b.id == PropId::EstimatedItemHeight as u16
                         || b.id == PropId::EstimatedItemWidth as u16 =>
                 {
-                    est = format!("()=>{value}")
+                    est = push(format!("()=>{value}"), true)
                 }
                 BindingKind::Style if b.id == StyleId::ColumnGap as u16 => {
-                    gap = format!("()=>{value}")
+                    gap = push(format!("()=>{value}"), true)
                 }
                 BindingKind::Prop if b.id == PropId::ScrollFollowEnd as u16 => {
-                    follow = format!("()=>{value}")
+                    follow = push(format!("()=>{value}"), true)
                 }
-                BindingKind::Prop if b.id == PropId::InitialItemCount as u16 => init = value,
+                BindingKind::Prop if b.id == PropId::InitialItemCount as u16 => {
+                    init = push(value, false)
+                }
                 BindingKind::Prop if b.id == PropId::ScrollStart as u16 => {
-                    at_end = format!("({value})===\"end\"")
+                    let v = push(value, false);
+                    at_end = format!("({v})===\"end\"")
                 }
                 // @ref LLP 1145 D4 — a literal; list.js reads it as the runner does.
-                BindingKind::Prop if b.id == PropId::ReachMargin as u16 => reach = value,
+                BindingKind::Prop if b.id == PropId::ReachMargin as u16 => {
+                    reach = push(value, false)
+                }
                 // @ref LLP 1010 §6.11 — the keys of the rows it keeps mounted.
                 BindingKind::Prop if b.id == PropId::KeepMounted as u16 => {
-                    keep = format!("()=>{value}")
+                    keep = push(format!("()=>{value}"), true)
                 }
                 BindingKind::Prop if b.id == PropId::ScrollRestoration as u16 => {
-                    manual = format!("({value})===\"manual\"")
+                    let v = push(value, false);
+                    manual = format!("({v})===\"manual\"")
                 }
                 _ => {}
             }
         }
         let site = scope.operand(format!("\"{i}\""));
-        Ok(format!(
-            "{{x:{x},ph:[{}],pw:[{}],est:{est},gap:{gap},init:{init},atEnd:{at_end},follow:{follow},alignEnd:{align_end},manual:{manual},reach:{reach},keep:{keep},start:{},end:{},site:{site},animations:{}}}",
+        let obj = format!(
+            "{{x:{x},ph:[{}],pw:[{}],est:{est},gap:{gap},init:{init},atEnd:{at_end},follow:{follow},alignEnd:{align_end},manual:{manual},reach:{reach},keep:{keep},start:{},end:{},range:{},site:{site},animations:{}}}",
             ph.join(","),
             pw.join(","),
             edges[0],
             edges[1],
+            edges[2],
             !plan.keyframes.is_empty()
-        ))
+        );
+        Ok(if steps.is_empty() {
+            obj
+        } else {
+            format!("(()=>{{{}return {obj}}})()", steps.join(""))
+        })
     }
 }
 
@@ -298,14 +384,69 @@ mod tests {
         let out = crate::emit::emit(&contract::compile(source).unwrap(), false, false).unwrap();
         assert!(out.js.contains("alignEnd:!0"), "{}", out.js);
         assert!(
-            out.js
-                .contains("alignEnd:()=>{const v=(s_0()?\"flex-end\":\"start\");return v===\"end\"||v===\"flex-end\"}"),
+            out.js.contains(
+                "const $o0=()=>{const v=(s_0()?\"flex-end\":\"start\");return v===\"end\"||v===\"flex-end\"};$o0();"
+            ) && out.js.contains("alignEnd:$o0"),
             "{}",
             out.js
         );
         assert!(
             !out.js.contains("align-content"),
             "virtualized list must not emit raw or dynamic align-content CSS: {}",
+            out.js
+        );
+    }
+
+    #[test]
+    fn computed_list_options_evaluate_in_plan_binding_order_including_scroll_behavior() {
+        let mut plan = contract::compile(
+            "component App\n  state bad = -1\n  view\n    list virtualized=true height=200 scroll-behavior=\"smooth\" scroll-restoration=\"manual\" estimated-item-height=40 opacity=(range(bad).length)\n      for x in [1, 2] key=x\n        text `${x}`\n",
+        )
+        .unwrap();
+        let trap = plan
+            .bindings
+            .iter()
+            .find(|b| {
+                b.kind == exact_plan::BindingKind::Style
+                    && b.id == exact_kernel::StyleId::Opacity as u16
+            })
+            .expect("opacity binding holding trap expression")
+            .expr;
+        let targets = [
+            (
+                exact_plan::BindingKind::Style,
+                exact_kernel::StyleId::ScrollBehavior as u16,
+            ),
+            (
+                exact_plan::BindingKind::Prop,
+                exact_kernel::PropId::ScrollRestoration as u16,
+            ),
+            (
+                exact_plan::BindingKind::Prop,
+                exact_kernel::PropId::EstimatedItemHeight as u16,
+            ),
+        ];
+        for b in plan.bindings.to_mut().iter_mut() {
+            if targets.contains(&(b.kind, b.id)) {
+                b.expr = trap;
+            }
+        }
+        let out = crate::emit::emit(&plan, false, false).unwrap();
+        let sb = out
+            .js
+            .find("list option scroll-behavior")
+            .expect("scroll-behavior option evaluated");
+        let sr = out
+            .js
+            .find("list option scrollRestoration")
+            .expect("scroll-restoration option evaluated");
+        let eh = out
+            .js
+            .find("list option estimatedItemHeight")
+            .expect("estimated-item-height option evaluated");
+        assert!(
+            sb < sr && sr < eh,
+            "expected plan binding order: {}",
             out.js
         );
     }

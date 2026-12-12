@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { focusController } from './navigation/focus.js';
 import { placeReporter, timeReporter, launchLocation, shortcutKeyboard } from './navigation/environment.js';
 import { backButton } from './input-glue.js';
-import { viewBox, layoutBoxes, scrollRange } from './agent-input.js';
+import { flowRun, viewBox, layoutBoxes, scrollRange } from './agent-input.js';
 import { faultOperationError } from './agent-parameters.js';
 
 // Like http-body/request-refusal.test.mjs, run the actual glue with host doubles.
@@ -33,7 +33,7 @@ export function fixture(agentMode = true) {
     state, outline, logs, textflow: null, flowLoading: null, flowContexts: [], flowDue: null, flowLanding: false, flowFrames: false, flowWaits: [], flowTolerance: 0, present() {}, lists: new Map(),
     Date: class extends Date { static now() { return 123; } }, performance: { now: () => 10 }, TextEncoder, Uint8Array,
     HTMLInputElement: class {}, HTMLTextAreaElement: class {}, HTMLIFrameElement: class {}, HTMLVideoElement: class {}, HTMLMediaElement: class {},
-    foldBits: () => 0 /* no fold posture (LLP 1078 D6) */,
+    foldBits: () => 0 /* no fold posture (LLP 1078 D6) */, keyboardInset: () => 0,
     document: { activeElement: null, body: {}, querySelector: () => null, getElementById: () => null, documentElement: { scrollWidth: 0, clientWidth: 0, scrollHeight: 0, clientHeight: 0 } }, // boot's last plan's theme: none; a page with nothing to scroll
     innerWidth: 300, innerHeight: 200, devicePixelRatio: 1, scrollX: 0, scrollY: 0,
     routeFlags: () => () => 0, INHERITED_CSS: {}, getComputedStyle: () => ({}), inertAncestor: () => false,
@@ -55,11 +55,12 @@ export function fixture(agentMode = true) {
     localStorage: { length: 0 }, sessionStorage: { length: 0 }, // a page with nothing stored
     wasm: { exact_in: () => 0, exact_plan: () => 1, exact_out: () => 0, exact_store() {},
       exact_requests_pending: () => context.requestsPending,
+      exact_answer_timer_due: () => 0,
       exact_set_screen_reader: () => {},
       exact_plan_fonts: () => '[]', exact_boot: () => '{"ops":[],"timers":true}',
       exact_boot_plan: () => '{"ops":[],"timers":true}', exact_advance: () => '{"ops":[],"clock":16}' },
     devAssets: null, bootAttempt: 0, encoder: new TextEncoder(), location: { pathname: '/', search: '', href: 'https://fixture.invalid/' }, URL,
-    focus: focusController({ ready: () => true, elements: () => [], inert: () => false }), loadGpuIfNeeded() {}, afterPaint: fn => context.requestAnimationFrame(() => context.requestAnimationFrame(fn)), writeIn: value => value, send() {}, messageViews: new Set(), markupModule: null, decorationsModule: null, liveTimeModule: null,
+    focus: focusController({ ready: () => true, elements: () => [], inert: () => false }), loadGpuIfNeeded() {}, afterPaint: fn => context.requestAnimationFrame(() => context.requestAnimationFrame(fn)), writeIn: value => value, send() {}, sendBatch: (...args) => { context.send(...args); return { timers: false, batch: {} }; }, syncViewportFit() {}, messageViews: new Set(), markupModule: null, decorationsModule: null, liveTimeModule: null,
     prepareFonts: async () => [], commitFonts() {}, releaseAssets() {}, appRootFontSize() {} /* no app root rule to drop (LLP 1069.000 D3) */, incarnation: 0,
     // Ordinary boot tests model an already-loaded post-paint scheduler.
     timerFactory: () => ({ update() { events.push('ticker'); }, dispose() {} }),
@@ -86,7 +87,7 @@ export function fixture(agentMode = true) {
   context.gpuInPlay = () => Boolean(context.gpuLoading || context.exact?.gpu || context.exact?.pendingSurfaces?.length);
   context.gpuLoading = null;
   context.frameSampler = null;
-  vm.runInContext(`let toldOffset = null; const folded = () => false; /* no folded text here (LLP 1007.001) */ const backButton = ${backButton}; const viewBox = ${viewBox}; const layoutBoxes = ${layoutBoxes}; const scrollRange = ${scrollRange}; Object.assign(host, { backButton, viewBox, layoutBoxes, scrollRange });\n` + glueDeclarations(source, ['POST_BOUND', 'followOffset', 'shownValue', 'heldNamed', 'ModuleStopped', 'StageNotLoaded', 'guardedExports', 'stopModule', 'storeName', 'pageEntries']) + '\n' + ['nodeDetail', 'agentInputReady', 'agent', 'agentNow', 'agentReply', 'settleGpu', 'gpuPendingReply', 'agentSettled', 'tagged', 'clock', 'startClock', 'mutate', 'boot', 'restoreStore', 'bootNow', 'reportColors'].map(declaration).join('\n') + '\n' + publicObject, context);
+  vm.runInContext(`let toldOffset = null; const folded = () => false; /* no folded text here (LLP 1007.001) */ const backButton = ${backButton}; const flowRun = ${flowRun}; const viewBox = ${viewBox}; const layoutBoxes = ${layoutBoxes}; const scrollRange = ${scrollRange}; Object.assign(host, { backButton, flowRun, viewBox, layoutBoxes, scrollRange });\n` + glueDeclarations(source, ['POST_BOUND', 'followOffset', 'shownValue', 'heldNamed', 'ModuleStopped', 'StageNotLoaded', 'guardedExports', 'stopModule', 'storeName', 'pageEntries']) + '\n' + ['nodeDetail', 'agentInputReady', 'agent', 'agentNow', 'agentReply', 'settleGpu', 'gpuPendingReply', 'agentSettled', 'tagged', 'clock', 'startClock', 'mutate', 'boot', 'restoreStore', 'bootNow', 'reportColors'].map(declaration).join('\n') + '\n' + publicObject, context);
   context.reportPlace = placeReporter(new URLSearchParams(agentMode ? 'agent=1' : ''), context);
   context.reportTime = timeReporter(new URLSearchParams(agentMode ? 'agent=1' : ''), context);
   return context;

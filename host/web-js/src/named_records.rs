@@ -1,6 +1,6 @@
 //! The props whose records the runner's bridge sends as named JSON, written
 //! the same way on the JS target: a textarea's decorations (LLP 1114.007)
-//! and a Markdown node's atom faces (LLP 1045.000 D2), each through its
+//! and the faces on a `text` or `textarea` with `atoms` (LLP 1045.000 D2), each through its
 //! rt.js converter, a face's colours through the build's colour map as a
 //! bound colour row's are.
 

@@ -1104,3 +1104,29 @@ fn bare_exact_role_overrides_round_trip_through_dtcg_export_and_reimport() {
     );
     assert_eq!(hex_in(&after, "light", &["-exact-background"]), "#00ff00");
 }
+
+#[test]
+fn math_type_tokens_export_as_lossy_px_and_round_trip_unchanged() {
+    let design = "forma t\n\ntheme\n  type.section: type = max(23px, 1.3529rem)/1.2174 \"Some Family\"\n  type.capped: type = min(-exact-subheadline, 31px)/1.2 system-ui\n";
+    let (text, doc) = exported(design);
+    let light = &doc["modifiers"]["mode"]["contexts"]["light"][0];
+    assert_eq!(
+        light["type"]["section"]["$value"]["fontSize"],
+        serde_json::json!({"value": 23.0, "unit": "px"})
+    );
+    assert_eq!(
+        light["type"]["section"]["$extensions"]["exact"]["lossy"],
+        "max(23px, 1.3529rem)"
+    );
+    assert_eq!(
+        light["type"]["capped"]["$value"]["fontSize"],
+        serde_json::json!({"value": 14.0, "unit": "px"})
+    );
+    assert_eq!(
+        light["type"]["capped"]["$extensions"]["exact"]["lossy"],
+        "min(-exact-subheadline, 31px)"
+    );
+    let import = reimport(&text, std::slice::from_ref(&text), design, &vocab()).unwrap();
+    assert!(import.ops.is_empty(), "{:?}", import.ops);
+    assert!(import.unmapped.is_empty(), "{:?}", import.unmapped);
+}

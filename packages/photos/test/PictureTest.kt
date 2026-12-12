@@ -47,7 +47,13 @@ class PictureTest {
             @JvmStatic @Implementation fun underAgent(name: String) = false
             @JvmStatic @Implementation fun changed(topic: String) {}
             @JvmStatic @Implementation fun pictureChanged(source: String, revoked: Boolean) {}
-            @JvmStatic @Implementation fun picture(id: Int, bitmap: android.graphics.Bitmap?, error: String?) {
+            @JvmStatic @Implementation fun picture(
+                id: Int,
+                bitmap: android.graphics.Bitmap?,
+                naturalWidth: Int,
+                naturalHeight: Int,
+                error: String?,
+            ) {
                 pictureReplies += id to error
                 onPictureReply?.invoke(id, error)
             }

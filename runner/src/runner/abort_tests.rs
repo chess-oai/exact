@@ -137,7 +137,7 @@ fn a_request_a_refused_commit_retires_again_is_recorded_once() {
     r.dispatch(hold, Event::Press).unwrap();
     assert_eq!(r.take_requests().len(), 1);
     // A refused commit retires the request, then puts it back, again and again.
-    let held = r.pending[0].clone();
+    let held = r.pending.iter().next().expect("pending request").clone();
     for _ in 0..300 {
         r.note_retired(&held);
     }

@@ -111,7 +111,7 @@ function makeDeployCaptured(root, app, origin, overrides = {}) {
     channelOrigin: () => 'memory://origin', openOrigin: () => origin, nativePlatforms: () => ['linux'],
     loadSigner, namesNative: () => true,
     bake: () => root, bakeJs: () => root, readBundle: () => null, readBuilds: () => [],
-    buildFor: () => null, holdBundles() {}, rustPackage: () => false, resolve,
+    buildFor: () => null, linuxBin: () => 'fixture-linux', holdBundles() {}, rustPackage: () => false, resolve,
     sealedSourceEnv: (_, env) => env, writeAppleBatchReader() {},
     streams, streamCandidates: async () => [], classify, renderTable, streamBundle,
     resolveKeysDir, verifyMarksWritable, publishRoot: async () => ({ kind: 'origin', action: 'published' }), publishStream,

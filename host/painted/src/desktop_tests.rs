@@ -389,3 +389,95 @@ fn numbered_activations_are_bounded_and_purged_by_number() {
         Some(ACTIVATIONS_MAX as u64 + 1)
     );
 }
+
+#[test]
+fn get_window_bounds_reads_display_service_and_reports_invalid_state_or_not_supported() {
+    use crate::desktop::{
+        clear_displays, install_displays, install_headless_displays, Displays, Pointer, Screens,
+        WindowBounds, WindowBoundsError,
+    };
+
+    struct StubDisplays(Result<WindowBounds, WindowBoundsError>);
+    impl Displays for StubDisplays {
+        fn screens(&self) -> Screens {
+            Screens {
+                screens: Vec::new(),
+                current: 0,
+            }
+        }
+        fn pointer(&self) -> Option<Pointer> {
+            None
+        }
+        fn window_bounds(&self) -> Result<WindowBounds, WindowBoundsError> {
+            self.0
+        }
+        fn watch_displays(&self, _: &str, _: Box<dyn Fn() + Send>) {}
+        fn unwatch_displays(&self, _: &str) {}
+    }
+
+    let plan = crate::test_plan("component App\n  view\n    text \"Bounds\"\n");
+    let (mut p, _) = Presenter::boot_with(
+        &plan,
+        Nothing,
+        (400., 300.),
+        1.,
+        std::path::PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    p.serve_packages(vec![Entry::of::<window_management::WindowManagement>(
+        "window-management",
+    )]);
+    let req = json!({"extension": "window-management", "send": "getWindowBounds", "args": {}});
+
+    // Without any display service installed, returns NotSupportedError.
+    clear_displays();
+    let none = call(&mut p, req.clone());
+    assert_eq!(none["error"], "NotSupportedError", "{none}");
+
+    // Active window returns outer frame in CSS pixels.
+    install_displays(Rc::new(StubDisplays(Ok(WindowBounds {
+        screen_x: 12.5,
+        screen_y: 24.0,
+        outer_width: 480.0,
+        outer_height: 302.0,
+    }))));
+    let ok = call(&mut p, req.clone());
+    assert_eq!(
+        ok,
+        json!({
+            "screenX": 12.5,
+            "screenY": 24.0,
+            "outerWidth": 480.0,
+            "outerHeight": 302.0,
+        })
+    );
+
+    // No active window (for example hidden keepRunning session) returns InvalidStateError.
+    install_displays(Rc::new(StubDisplays(Err(WindowBoundsError::InvalidState(
+        "getWindowBounds needs a session window",
+    )))));
+    let hidden = call(&mut p, req.clone());
+    assert_eq!(hidden["error"], "InvalidStateError", "{hidden}");
+
+    // Wayland positioning restriction returns NotSupportedError with reason.
+    install_displays(Rc::new(StubDisplays(Err(WindowBoundsError::NotSupported(
+        "Wayland does not expose global window position",
+    )))));
+    let wayland = call(&mut p, req.clone());
+    assert_eq!(wayland["error"], "NotSupportedError", "{wayland}");
+
+    // Headless display service reflects the presenter's viewport and updates after setBounds.
+    install_headless_displays();
+    let headless = call(&mut p, req);
+    assert_eq!(
+        headless,
+        json!({
+            "screenX": 0.0,
+            "screenY": 0.0,
+            "outerWidth": 400.0,
+            "outerHeight": 300.0,
+        })
+    );
+    clear_displays();
+}

@@ -2,6 +2,11 @@
 #if os(iOS) || os(tvOS)
 import UIKit
 
+extension UIView {
+    @objc var hasKeyboardFocusRing: Bool { false }
+    @objc func restoreKeyboardFocusRing() {}
+}
+
 extension NodeView {
     /// CSS `outline-style: none` (LLP 1104 D6): Exact's ring stays off a
     /// focused button, pressable or `tabindex` box, whose author draws the
@@ -13,6 +18,72 @@ extension NodeView {
         #else
         style["outline_style"]?.string == "none"
         #endif
+    }
+    /// Authored `:focus-visible outline` (`outline-style: solid`, LLP 1104 D6, LLP 1121 D8).
+    /// tvOS keeps its remote focus effect unchanged.
+    var authoredFocusOutline: Bool {
+        #if os(tvOS)
+        false
+        #else
+        style["outline_style"]?.string == "solid"
+        #endif
+    }
+    /// Paint or remove this node's focus ring layer from the current presented `style`
+    /// (called without mutating `lookState`, so restyles never recurse).
+    func updateFocusRing() {
+        #if os(tvOS)
+        let showRing = (focusVisible || holds("focus-visible")) && !disabled && !isNativeTextControl && !outlineNone
+        #else
+        // An authored outline or offset rings a text control too, whose editor holds the focus
+        // (`pressPaint.focusShown`) while this view does not.
+        let authoredRing = authoredFocusOutline || style["outline_offset"] != nil
+        let showRing = (focusVisible || holds("focus-visible") || (authoredRing && pressPaint.focusShown))
+            && !disabled && !outlineNone && (authoredRing || !isNativeTextControl)
+        #endif
+        guard showRing else {
+            focusRing?.removeFromSuperlayer()
+            focusRing = nil
+            return
+        }
+        let ring = focusRing ?? CAShapeLayer()
+        ring.fillColor = nil
+        #if os(tvOS)
+        // Across a room the ring stands clear of the content: outside the box, padded and rounded.
+        ring.path = UIBezierPath(roundedRect: clipsToBounds ? bounds.insetBy(dx: 2, dy: 2) : bounds.insetBy(dx: -10, dy: -5), cornerRadius: 12).cgPath
+        // tvOS tints white; the ring must read across a room.
+        ring.strokeColor = UIColor.systemBlue.cgColor
+        ring.lineWidth = 4
+        #else
+        if authoredFocusOutline {
+            let width = CGFloat(style["outline_width"]?.number ?? 3)
+            let offset = CGFloat(style["outline_offset"]?.number ?? 0)
+            guard width > 0, let path = BorderPaint.outlinePath(style: style, in: bounds, outset: offset + width / 2, minSide: width) else {
+                focusRing?.removeFromSuperlayer()
+                focusRing = nil
+                return
+            }
+            ring.path = path
+            ring.lineWidth = width
+            ring.strokeColor = cgColor("outline_color") ?? cgColor("text_color") ?? SystemColor.canvasText.resolvedColor(with: traitCollection).cgColor
+        } else if let offset = style["outline_offset"]?.number {
+            let width: CGFloat = 3
+            guard let path = BorderPaint.outlinePath(style: style, in: bounds, outset: CGFloat(offset) + width / 2, minSide: width) else {
+                focusRing?.removeFromSuperlayer()
+                focusRing = nil
+                return
+            }
+            ring.path = path
+            ring.lineWidth = width
+            ring.strokeColor = tintColor.cgColor
+        } else {
+            ring.path = roundedPath(in: bounds.insetBy(dx: 1.5, dy: 1.5), inset: 1.5).cgPath
+            ring.strokeColor = tintColor.cgColor
+            ring.lineWidth = 3
+        }
+        #endif
+        ring.zPosition = 1
+        if ring.superlayer !== layer { layer.addSublayer(ring) }
+        focusRing = ring
     }
     /// UIKit's field for an `input`.
     func makeField() {
@@ -56,7 +127,13 @@ extension NodeView {
         #endif
         f.tintColor = fieldTint
         if emojiPickerChanged, f.isFirstResponder { f.reloadInputViews() }
-        if let value { writeValue(value, into: f) }
+        if let value {
+            #if os(iOS)
+            if headerSearch != nil { f.text = value } else { writeValue(value, into: f) }
+            #else
+            writeValue(value, into: f)
+            #endif
+        }
         applyPlaceholder(f); applyFieldName(f)
         // The web's `type` and `inputmode`, as UIKit spells them.
         let type = props["type"] ?? "text"
@@ -101,9 +178,11 @@ extension NodeView {
         // the web's keyboard stays its own.
         f.returnKeyType = NodeView.returnKey(props["enterKeyHint"], unsaid: type == "search" ? .search : .done)
         f.isEnabled = !disabled
+        if disabled, f.isFirstResponder { f.resignFirstResponder() }
         if headerField != nil { presenter?.menus.promptInputChanged(self, value: value) }
         if isNativeTextControl { styleNativeField() }
         updateNumberStepper() // the platform's stepping control for `type="number"` (LLP 1116.007 D4)
+        (f as? TextField)?.showFieldLines() // under its new value, placeholder or bullets
     }
     /// Whether a `type="number"` field takes only whole numbers, so the
     /// number pad, with no decimal point, serves it (LLP 1116.019 D5): its
@@ -131,7 +210,37 @@ extension NodeView {
         styleNativeField()
         updateNumberStepper() // `appearance` may have changed (LLP 1116.007 D4)
         applyFieldDirection()
+        applyFieldDecoration()
     }
+    }
+    /// Apply or clear composed `text-decoration-*` on this `input`'s `UITextField`,
+    /// preserving selection and skipping while IME text is marked (`unmarkText` / `fieldChanged` catch up).
+    package func applyFieldDecoration() {
+        guard let f = field, f.markedTextRange == nil else { return }
+        (f as? TextField)?.showFieldLines()
+        let wanted = fieldDecorationAttributes(currentColor: fieldInk)
+        guard !Self.sameFieldDecoration(f.defaultTextAttributes, wanted) else { return }
+        let update = {
+            let savedSelection = f.selectedTextRange
+            var defaults = f.defaultTextAttributes
+            for key in Self.fieldDecorationKeys { defaults.removeValue(forKey: key) }
+            defaults[.underlineStyle] = 0
+            defaults[.strikethroughStyle] = 0
+            defaults.merge(wanted) { _, next in next }
+            f.defaultTextAttributes = defaults
+            if f.isEditing {
+                var typing = f.typingAttributes ?? [:]
+                for key in Self.fieldDecorationKeys { typing.removeValue(forKey: key) }
+                typing[.underlineStyle] = 0
+                typing[.strikethroughStyle] = 0
+                typing.merge(wanted) { _, next in next }
+                f.typingAttributes = typing
+            }
+            if let savedSelection, f.selectedTextRange != savedSelection {
+                f.selectedTextRange = savedSelection
+            }
+        }
+        if let selections = presenter?.fieldSelections { selections.quietly(update) } else { update() }
     }
     /// The node's `direction` as the text's base, at its side (LLP 1001 §1),
     /// in its field and in the one standing in for it (a search bar's, an
@@ -243,7 +352,6 @@ extension NodeView {
         field.tintColor = fieldTint
         if isNativeTextControl {
             field.defaultTextAttributes[.kern] = number("letter_spacing")
-            showFocusRing(false)
         }
         layoutField()
     }

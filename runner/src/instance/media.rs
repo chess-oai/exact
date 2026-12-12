@@ -35,11 +35,13 @@ pub(super) fn fold_into_doc(
     sites: &super::SiteIndex,
     fonts: &std::cell::RefCell<bridge::RuntimeFonts>,
     patch: &mut StyleProps,
+    themed: &mut StyleMask,
 ) {
     let media_rows = plan.media_for(node);
     if media_rows.is_empty() {
         return;
     }
+    let themed_plan = !plan.theme.is_empty();
     for m in media_rows {
         if !m.matches(viewport_width) {
             continue;
@@ -58,6 +60,7 @@ pub(super) fn fold_into_doc(
             if matches!(value, Value::Option(None)) || bridge::unsets(binding.id, &value) {
                 if let Some(style) = StyleId::from_bit(binding.id as u32) {
                     patch.clear(StyleMask::of(style));
+                    themed.clear(style);
                     if binding.written && !matches!(value, Value::Option(None)) {
                         patch.written.set(style);
                     } else {
@@ -69,6 +72,9 @@ pub(super) fn fold_into_doc(
             let (family_value, family_id) =
                 bridge::family_binding(plan, Some(fonts), &binding, &value);
             let styled = if let Some(id) = family_id {
+                if let Some(style) = StyleId::from_bit(binding.id as u32) {
+                    themed.clear(style);
+                }
                 bridge::set_runtime_font_style(
                     patch,
                     &binding,
@@ -76,7 +82,21 @@ pub(super) fn fold_into_doc(
                     plan.stacks.len() + fonts.borrow().names().len(),
                 )
             } else {
-                bridge::set_binding_style(patch, &binding, family_value, plan)
+                if themed_plan {
+                    exact_kernel::style::theme::take_named();
+                }
+                let styled = bridge::set_binding_style(patch, &binding, family_value, plan);
+                if themed_plan {
+                    let tokens = exact_kernel::style::theme::take_named();
+                    if let Some(style) = StyleId::from_bit(binding.id as u32) {
+                        if styled.is_ok() && tokens != 0 {
+                            themed.set(style);
+                        } else {
+                            themed.clear(style);
+                        }
+                    }
+                }
+                styled
             };
             if let Ok(style) = styled {
                 if !binding.written {

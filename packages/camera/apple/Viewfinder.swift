@@ -152,6 +152,7 @@ final class Viewfinder: NSObject, ExactPackageView {
     func blank() {
         observation = nil
         rotation = nil
+        preview?.session = nil
         preview?.removeFromSuperlayer()
         preview = nil
         picture?.removeFromSuperlayer()

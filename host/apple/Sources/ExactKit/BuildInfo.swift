@@ -27,7 +27,7 @@ extension ExactEnv {
         ?? UserDefaults.standard.object(forKey: "ExactDevMenu") as? Bool
 }
 
-enum BuildInfo {
+package enum BuildInfo {
     /// The menu's first lines, from a bundle's info dictionary, `now` for the
     /// build's age. A key the build did not stamp (an older build, a test
     /// host) is left out, never guessed.
@@ -67,7 +67,7 @@ enum BuildInfo {
     }
 
     /// The hardware model (`iPhone17,1`, `Mac16,10`) and the OS it runs.
-    static func device() -> String {
+    package static func device() -> String {
         var size = 0
         let name = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"].map { "\($0) (simulator)" } ?? {
             #if os(macOS)

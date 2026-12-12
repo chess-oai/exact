@@ -7,6 +7,9 @@
 // poll within the hosts' limits and keeps an answer until it is
 // acknowledged; a report's fields typed, and its body read safely.
 import { expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { buildChannel, relayChannel, serveCommands, serveReport, streamFrame, BEHIND } from './forma-builds.mjs';
 
 const stream = (channel, sources) => {
@@ -843,4 +846,34 @@ test('polled outlines coalesce to the newest state, and oversized ordinary comma
   expect(read()).toEqual([{ kind: 'outline', clear: true }]);
   channel.broadcast({ kind: 'custom-command', payload: 'x'.repeat(129 * 1024) });
   expect(read()).toBe(null);
+});
+
+test('pruneModes clears stale mode pins while preserving surviving mode values and other facts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-forma-prune-'));
+  const file = join(dir, 'app.forma');
+  try {
+    writeFileSync(file, 'forma t\naxes\n  tone = a | b\n  density = default | compact\n');
+    const channel = buildChannel();
+    const onlyRemoved = stream(channel), withScheme = stream(channel), surviving = stream(channel);
+    register(channel, onlyRemoved.nonce, 'b1');
+    register(channel, withScheme.nonce, 'b2');
+    register(channel, surviving.nonce, 'b3');
+    channel.pin('tool', 'b1', { mode: { tone: 'b' } });
+    channel.pin('tool', 'b2', { scheme: 'dark', mode: { tone: 'b', density: 'compact' } });
+    channel.pin('tool', 'b3', { mode: { tone: 'a' } });
+    const beforeSurviving = surviving.frames.length;
+
+    writeFileSync(file, 'forma t\naxes\n  tone = a\n  density = default | compact\n');
+    channel.pruneModes(file);
+
+    const byId = Object.fromEntries(channel.list().map(b => [b.id, b.pin]));
+    expect(byId.b1).toBeNull();
+    expect(byId.b2).toEqual({ scheme: 'dark', mode: { density: 'compact' } });
+    expect(byId.b3).toEqual({ mode: { tone: 'a' } });
+    expect(onlyRemoved.frames.at(-1)).toMatchObject({ kind: 'pin', pin: null });
+    expect(withScheme.frames.at(-1)).toMatchObject({ kind: 'pin', pin: { scheme: 'dark', mode: { density: 'compact' } } });
+    expect(surviving.frames.length).toBe(beforeSurviving);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

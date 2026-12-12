@@ -28,6 +28,20 @@ final class HeadlessSessionTests: XCTestCase {
         XCTAssertEqual(before.utcOffset, -480)
         XCTAssertEqual(after.utcOffset, -420)
         XCTAssertEqual(after.epochAtZero, before.epochAtZero)
+        let fractional = SessionFacts(
+            displayScale: 1,
+            preferences: [],
+            date: Date(timeIntervalSince1970: 1_796_802_509.4759766),
+            clock: 150.37966665,
+            timeZone: zone
+        )
+        XCTAssertEqual(fractional.epochAtZero.truncatingRemainder(dividingBy: 1), 0)
+        XCTAssertEqual(fractional.epochAtZero, 1_796_802_509_326)
+        // Round-tripping whole ms through Date(timeIntervalSince1970: ms / 1000) keeps exact ms.
+        for ms in [2.0, 1_767_225_600_001.0, 1_796_802_509_475.0] {
+            let rt = SessionFacts(displayScale: 1, preferences: [], date: Date(timeIntervalSince1970: ms / 1000), clock: 0, timeZone: zone)
+            XCTAssertEqual(rt.epochAtZero, ms)
+        }
     }
     func testPlanLayoutsWithoutAView() throws {
         let plan = try fixturePlan("HEADLESS")
@@ -229,7 +243,7 @@ private final class MarkdownExpansion: TextPresentation {
     func checkpoint() -> () -> Void { {} }
     func controlFont(_ engine: TextEngine, size: CGFloat, weight: Int, family: Int, italic: Bool) -> PlatformFont? { nil }
     func measure(_ engine: TextEngine, _ request: ExactMeasureRequest) -> ExactMetrics? { nil }
-    func markdown(_ engine: TextEngine, source: Run, lineHeightRatio: Double?, atoms: String, faces: String, rtl: Bool) -> [Run]? {
+    func markdown(_ engine: TextEngine, source: Run, lineHeightRatio: Double?, atoms: String, faces: String, rtl: Bool, plain: Bool) -> [Run]? {
         expansions += 1
         var run = source; run.text = source.text.replacingOccurrences(of: "**", with: ""); return [run]
     }

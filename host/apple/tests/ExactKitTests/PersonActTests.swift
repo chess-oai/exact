@@ -50,6 +50,18 @@ final class PersonActTests: XCTestCase {
             XCTAssertGreaterThan(settled(), ran, "it ends once nothing holds the work")
         }
     }
+
+    /// An act's end that changes nothing is not presented.
+    func testAnActEndThatChangesNothingIsNotPresented() throws {
+        try withFixture(marked: false) { session, settled, _ in
+            _ = settled()
+            var applied = 0
+            session.onApplyForTests = { _ in applied += 1 }
+            defer { session.onApplyForTests = nil }
+            session.personAct {}
+            XCTAssertEqual(applied, 0, "an act's end that changes nothing is not presented")
+        }
+    }
 }
 
 extension XCTestCase {

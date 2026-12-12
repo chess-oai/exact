@@ -79,7 +79,7 @@ package final class NoShare: ShareHosting {
             }
             return
         }
-        session.apply(batch, barrier: true)
+        session.apply(batch)
     }
     package func cancelShareAck(_ session: ExactSession, ticket: UInt64) {}
     package func reconcileAfterBoot(_ session: ExactSession) {}

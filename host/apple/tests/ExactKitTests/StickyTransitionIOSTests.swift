@@ -5,6 +5,8 @@ import XCTest
 @testable import ExactSticky
 
 final class StickyTransitionIOSTests: XCTestCase {
+    /// The move plays in Core Animation, added over a model that holds its
+    /// target and the sticky offset, which scrolling changes meanwhile.
     func testAPinnedBoxKeepsItsPlacementWhileTranslatingAndScrolling() throws {
         let session = ExactApp.shared.makeSession(label: "sticky-transition")
         defer { session.destroy() }
@@ -25,13 +27,17 @@ final class StickyTransitionIOSTests: XCTestCase {
         session.apply(session.runtime.press(go.id, now: 100))
         session.apply(session.runtime.tick(now: 112, frame: 116))
         session.apply(session.runtime.tick(now: 612, frame: 616))
-        XCTAssertEqual(pinned.translate.x, 50, accuracy: 0.01, "the presenter receives the visible translation")
-        XCTAssertEqual(pinned.transform.tx, 50, accuracy: 0.01)
+        XCTAssertEqual(pinned.translate.x, 100, accuracy: 0.01, "the model holds the target")
+        XCTAssertEqual(pinned.transform.tx, 100, accuracy: 0.01)
         XCTAssertEqual(pinned.transform.ty, 100, accuracy: 0.01)
-        XCTAssertFalse((pinned.layer.animationKeys() ?? []).contains { $0.contains("transform.translation") })
+        let move = try XCTUnwrap(pinned.layer.animationKeys()?.first { $0.contains("transform.translation.x") }.flatMap { pinned.layer.animation(forKey: $0) as? CAKeyframeAnimation })
+        XCTAssertTrue(move.isAdditive)
+        XCTAssertEqual((move.values?.first as? NSNumber)?.doubleValue ?? .nan, -100, accuracy: 0.01, "its offset from the target")
+        XCTAssertEqual((move.values?.last as? NSNumber)?.doubleValue ?? .nan, 0, accuracy: 0.01)
         scroll.contentOffset.y = 140
         p.stickies.scrolled(port.id)
         XCTAssertEqual(pinned.transform.ty, 140, accuracy: 0.01, "placement can change during the transition")
+        XCTAssertNotNil(pinned.layer.animation(forKey: try XCTUnwrap(pinned.layer.animationKeys()?.first { $0.contains("transform.translation.x") })))
         session.apply(session.runtime.tick(now: 1116, frame: 1120))
         XCTAssertEqual(pinned.transform.tx, 100, accuracy: 0.01)
         XCTAssertEqual(pinned.transform.ty, 140, accuracy: 0.01)

@@ -79,6 +79,7 @@ pub(crate) fn render_js<D: DataSource + 'static, F: Fn() -> D>(
             let rewrite = runtime_style_of(js);
             let writing = Writing {
                 location,
+                origin: site.origin,
                 js_target: true,
                 style: Some(&rewrite),
                 sink: None,
@@ -116,6 +117,7 @@ pub(crate) fn render_js<D: DataSource + 'static, F: Fn() -> D>(
             data,
             viewport,
             location,
+            crate::render_ctx(site.origin, location, Some(shell)),
             deadline,
             true,
             crate::render_time(),
@@ -135,7 +137,18 @@ pub(crate) fn render_js<D: DataSource + 'static, F: Fn() -> D>(
                 boot.controls.clear();
             }
             let rendered = crate::with_kernel(
-                plan, data, page, &why, viewport, location, site, deadline, delivery, None, tables,
+                plan,
+                data,
+                page,
+                &why,
+                viewport,
+                location,
+                site,
+                deadline,
+                delivery,
+                None,
+                tables,
+                Some(shell),
             )?;
             let late = late(rendered.activate);
             let body = crate::page::body_js(shell, js, &rendered, late, false, checkpoints);
@@ -188,6 +201,7 @@ pub(crate) fn render_js<D: DataSource + 'static, F: Fn() -> D>(
         lang: runner.page_lang().into(),
         dir: runner.direction().into(),
         root: String::new(),
+        held: String::new(),
         viewport_fit: first(exact_kernel::PropId::ViewportFit),
         interactive_widget: first(exact_kernel::PropId::InteractiveWidget),
         head: tree.head(),
@@ -230,6 +244,7 @@ pub(crate) fn render_js<D: DataSource + 'static, F: Fn() -> D>(
             runner,
             Writing {
                 location,
+                origin: site.origin,
                 js_target: true,
                 style: Some(&rewrite),
                 sink: Some(&mut sink),
@@ -252,6 +267,7 @@ pub(crate) fn render_js<D: DataSource + 'static, F: Fn() -> D>(
     let close = body_close_js(
         shell,
         js,
+        &document.held,
         &digest,
         activate,
         &wake,
@@ -278,6 +294,7 @@ pub(crate) fn render_js<D: DataSource + 'static, F: Fn() -> D>(
             wake,
             runtime_form: true,
             chooses_scheme: exact_runner::uses::chooses_scheme(plan),
+            persisted_state: crate::persisted_state(plan),
             drew,
         },
         body,

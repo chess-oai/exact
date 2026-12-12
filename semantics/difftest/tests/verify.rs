@@ -62,16 +62,15 @@ fn stable(output: &str, pid: u32) -> String {
         .join("\n")
 }
 
-/// The runner's phases take `DIFFTEST_JOBS` threads; every walk's seed is
-/// drawn before any walk runs and results are taken in script order.
+/// The search and its SDK receipt stay the same across thread counts and working directories.
 #[test]
 fn verify_prints_the_same_search_on_one_thread_and_on_four() {
-    let dir = std::env::temp_dir().join(format!("difftest-verify-jobs-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("jobs");
     std::fs::write(dir.join("app.contract"), APP).unwrap();
     std::fs::write(dir.join("app.test.contract"), TESTS).unwrap();
-    let run = |jobs: &str| {
+    let run = |jobs: &str, cwd: &std::path::Path| {
         let child = Command::new(env!("CARGO_BIN_EXE_difftest"))
+            .current_dir(cwd)
             .arg("verify")
             .arg(dir.join("app.contract"))
             .args(["--runner-only", "--walks", "4", "--steps", "24"])
@@ -91,15 +90,10 @@ fn verify_prints_the_same_search_on_one_thread_and_on_four() {
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
     };
-    let (one, four) = (run("1"), run("4"));
-    let _ = std::fs::remove_dir_all(&dir);
+    let one = run("1", &TempDir::new("cwd"));
+    let four = run("4", std::path::Path::new("."));
     // The search ran: its walks, their stored variants, and findings.
-    assert!(
-        one.1.contains(" 14 search scripts; "),
-        "{}\n{}",
-        one.1,
-        one.2
-    );
+    assert!(one.1.contains(" 14 search scripts; "), "{one:?}");
     assert!(!one.1.contains("; 0 findings; "), "{}", one.1);
     assert_eq!(one, four);
 }

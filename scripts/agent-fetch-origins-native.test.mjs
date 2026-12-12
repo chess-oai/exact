@@ -265,7 +265,7 @@ test('EXACT_MAC_BIN reads embedded compat from executable or ExactCore.framework
         },
         jsonLines: (r, w, lines) => r === w ? ({
           next: async () => ({ ready: true }),
-          ask: async (req) => req?.op === 'boxes' ? { scale: 2, boxes: {}, origins: {}, sizes: {}, spaces: {}, spaceOwners: {}, spacers: {}, anchors: {}, stickies: {}, stickyRules: {} } : req?.op === 'tree' ? { nodes: [] }
+          ask: async (req) => req?.op === 'boxes' ? { scale: 2, boxes: {}, origins: {}, sizes: {}, spaces: {}, spaceOwners: {}, spacers: {}, anchors: {}, stickies: {}, stickyRules: {}, timelines: {} } : req?.op === 'tree' ? { nodes: [] }
             : req?.op === 'state' ? { mutationRequests: 0, slots: { ready: true } } : { clock: 0, lines: [] },
           fail() {},
         }) : realJsonLines(r, w, lines),
@@ -330,7 +330,7 @@ test('EXACT_MAC_BIN reads embedded compat from executable or ExactCore.framework
       const seen = [];
       const fakeSession = (host) => ({
         host, now: 0,
-        op: async (req) => req?.op === 'boxes' ? { scale: 2, boxes: {}, origins: {}, sizes: {}, spaces: {}, spaceOwners: {}, spacers: {}, anchors: {}, stickies: {}, stickyRules: {} } : req?.op === 'tree' ? { nodes: [] } : { clock: 0, lines: [] },
+        op: async (req) => req?.op === 'boxes' ? { scale: 2, boxes: {}, origins: {}, sizes: {}, spaces: {}, spaceOwners: {}, spacers: {}, anchors: {}, stickies: {}, stickyRules: {}, timelines: {} } : req?.op === 'tree' ? { nodes: [] } : { clock: 0, lines: [] },
         clock: async () => ({}),
         state: async () => ({ mutationRequests: 0, slots: { ready: true } }),
         logs: async () => ({ lines: [] }),

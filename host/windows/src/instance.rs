@@ -21,7 +21,7 @@
 /// is the namespace's separator, so none is kept.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn key(compat: &str, name: &str) -> String {
-    let id = serde_json::from_str::<serde_json::Value>(compat)
+    let id = exact_painted::compat_json(compat)
         .ok()
         .and_then(|c| c["inputs"]["app"].as_str().map(str::to_owned))
         .filter(|id| !id.is_empty())

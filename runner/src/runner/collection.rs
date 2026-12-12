@@ -10,7 +10,10 @@ impl<D: DataSource> Runner<D> {
     /// The edges a report on list `view` reached, offered to its handlers
     /// once each, start before end ([`Runner::collection_feedback_filled`]):
     /// a person's act's dispatches where `act` says its report is one (LLP
-    /// 1123 D6), and bare where the edge was held or deferred.
+    /// 1123 D6), and bare where the edge was held or deferred. They wait
+    /// while the list's route is covered, and while a change action is due,
+    /// which may move the list: its next report offers them from where the
+    /// action left it (LLP 1092 D14).
     pub(super) fn collection_edges_linked(
         &mut self,
         view: ViewId,
@@ -18,91 +21,190 @@ impl<D: DataSource> Runner<D> {
         act: bool,
         result: &mut Advanced,
     ) {
-        let edge = match Some(edges) {
-            Some(edges) if self.inactive(view) => {
-                let tree = self.tree.as_mut().expect("booted");
-                tree.rearm_collection_edge(view, edges.first);
-                if !self.held_edges.contains(&view) {
-                    self.held_edges.push(view);
-                    let name = if edges.first == EventKind::Reachstart {
-                        "reachstart"
-                    } else {
-                        "reachend"
+        let covered = self.inactive(view);
+        if covered || self.change_due_by(self.now_ms) {
+            let tree = self.tree.as_mut().expect("booted");
+            if let Some((prev, _)) = edges.visible_range {
+                tree.restore_visible_range(view, prev);
+            }
+            if let Some(first) = edges.first {
+                tree.rearm_collection_edge(view, first);
+            }
+            if !self.held_edges.contains(&view) {
+                self.held_edges.push(view);
+                if covered {
+                    let name = match (edges.visible_range.is_some(), edges.first) {
+                        (_, Some(EventKind::Reachstart)) => "reachstart",
+                        (_, Some(EventKind::Reachend)) => "reachend",
+                        (true, None) => "visiblerangechange",
+                        _ => unreachable!("collection event"),
                     };
                     self.log(format!(
                         "{name} view {view} waits: its list is on a covered route; it is offered when the route shows"
                     ));
                 }
-                None
             }
-            edge => edge,
-        };
-        if let Some(edges) = edge {
-            let mut end_after_noop = edges.end_after_noop;
-            for (position, event) in [edges.first, EventKind::Reachend].into_iter().enumerate() {
-                if position == 1
-                    && (!end_after_noop
-                        || !self
+            return;
+        }
+        let mut pending_edge = edges.first;
+        if let Some((prev, next)) = edges.visible_range {
+            let gen_before = self
+                .tree
+                .as_ref()
+                .expect("booted")
+                .collection_data_generation(view);
+            let shown = !self.page.hidden;
+            let dispatch = |r: &mut Self| r.arrived(|r| r.dispatch_visible_range(view, next));
+            let dispatched = match act && shown {
+                true => self.as_cause(super::provenance::Cause::person_act(), |r| {
+                    r.in_act(dispatch)
+                }),
+                false => self.as_shown(shown, dispatch),
+            };
+            match dispatched {
+                Ok(receipt) => {
+                    result.receipts.push(Timed {
+                        at_ms: self.now_ms,
+                        receipt,
+                    });
+                    if let Some(first) = pending_edge {
+                        let gen_after = self
                             .tree
-                            .as_mut()
+                            .as_ref()
                             .expect("booted")
-                            .take_collection_end(view))
-                {
-                    break;
-                }
-                // Geometry can keep arriving while an async answer is retained.
-                // Do not let that old answer supersede the first edge's request.
-                if event == EventKind::Reachend
-                    && self.deferred_edges.iter().any(|(v, _)| *v == view)
-                {
-                    self.tree
-                        .as_mut()
-                        .expect("booted")
-                        .rearm_collection_edge(view, event);
-                    break;
-                }
-                let first_ticket = self.next_ticket;
-                let shown = !self.page.hidden;
-                let edge = |r: &mut Self| r.arrived(|r| r.dispatch_edge(view, event));
-                let dispatched = match act && shown {
-                    true => {
-                        self.as_cause(super::provenance::Cause::person_act(), |r| r.in_act(edge))
-                    }
-                    false => self.as_shown(shown, edge),
-                };
-                match dispatched {
-                    Ok((receipt, changed)) => {
-                        result.receipts.push(Timed {
-                            at_ms: self.now_ms,
-                            receipt,
-                        });
-                        if position == 0 && edges.end_after_noop && changed {
-                            end_after_noop = false;
-                            let targets = self
-                                .pending
-                                .iter()
-                                .filter(|p| p.ticket >= first_ticket)
-                                .map(|p| p.target)
-                                .collect();
-                            self.deferred_edges.retain(|(v, _)| *v != view);
-                            self.deferred_edges.push((view, targets));
-                            if let Err(error) = self.wake_deferred_edges() {
-                                self.poison();
-                                result.error = Some(error);
-                                break;
+                            .collection_data_generation(view);
+                        if gen_after.is_none() {
+                            pending_edge = None;
+                        } else if self.inactive(view) || self.change_due_by(self.now_ms) {
+                            let tree = self.tree.as_mut().expect("booted");
+                            tree.rearm_collection_edge(view, first);
+                            if !self.held_edges.contains(&view) {
+                                self.held_edges.push(view);
                             }
+                            pending_edge = None;
+                        } else if gen_after != gen_before {
+                            let tree = self.tree.as_mut().expect("booted");
+                            tree.rearm_collection_edge(view, first);
+                            if let Err(error) = tree.wake_collection_edge(view) {
+                                self.poison();
+                                result.error = Some(error.into());
+                                return;
+                            }
+                            pending_edge = None;
                         }
                     }
-                    Err(error) => {
-                        if let Some(tree) = self.tree.as_mut() {
-                            tree.rearm_collection_edge(view, event);
+                }
+                Err(error) => {
+                    if let Some(tree) = self.tree.as_mut() {
+                        tree.restore_visible_range(view, prev);
+                        if let Some(first) = pending_edge {
+                            tree.rearm_collection_edge(view, first);
                         }
-                        result.error = Some(error);
-                        break;
                     }
+                    result.error = Some(error);
+                    return;
                 }
             }
         }
+        let Some(first) = pending_edge else {
+            return;
+        };
+        let mut end_after_noop = edges.end_after_noop;
+        for (position, event) in [first, EventKind::Reachend].into_iter().enumerate() {
+            if position == 1
+                && (!end_after_noop
+                    || !self
+                        .tree
+                        .as_mut()
+                        .expect("booted")
+                        .take_collection_end(view))
+            {
+                break;
+            }
+            // Geometry can keep arriving while an async answer is retained.
+            // Do not let that old answer supersede the first edge's request.
+            if event == EventKind::Reachend && self.deferred_edges.iter().any(|(v, _)| *v == view) {
+                self.tree
+                    .as_mut()
+                    .expect("booted")
+                    .rearm_collection_edge(view, event);
+                break;
+            }
+            let first_ticket = self.next_ticket;
+            let shown = !self.page.hidden;
+            let edge = |r: &mut Self| r.arrived(|r| r.dispatch_edge(view, event));
+            let dispatched = match act && shown {
+                true => self.as_cause(super::provenance::Cause::person_act(), |r| r.in_act(edge)),
+                false => self.as_shown(shown, edge),
+            };
+            match dispatched {
+                Ok((receipt, changed)) => {
+                    result.receipts.push(Timed {
+                        at_ms: self.now_ms,
+                        receipt,
+                    });
+                    if position == 0 && edges.end_after_noop && changed {
+                        end_after_noop = false;
+                        let targets = self
+                            .pending
+                            .iter()
+                            .filter(|p| p.ticket >= first_ticket)
+                            .map(|p| p.target)
+                            .collect();
+                        self.deferred_edges.retain(|(v, _)| *v != view);
+                        self.deferred_edges.push((view, targets));
+                        if let Err(error) = self.wake_deferred_edges() {
+                            self.poison();
+                            result.error = Some(error);
+                            break;
+                        }
+                    }
+                }
+                Err(error) => {
+                    if let Some(tree) = self.tree.as_mut() {
+                        tree.rearm_collection_edge(view, event);
+                    }
+                    result.error = Some(error);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Runner-only `visiblerangechange` dispatch: evaluates captured leading
+    /// arguments in the list's scope and appends `(start, end)`.
+    pub(super) fn dispatch_visible_range(
+        &mut self,
+        view: ViewId,
+        range: (usize, usize),
+    ) -> Result<CommitReceipt, RunnerError> {
+        let name = "visiblerangechange";
+        let mut what = format!("{name} view {view} ({}..{})", range.0, range.1);
+        let was_poisoned = self.poisoned;
+        let result = (|| {
+            let (node, frames) = self.find(view).ok_or(RunnerError::UnknownView(view))?;
+            let handler = self
+                .plan
+                .node(node)
+                .handlers
+                .iter()
+                .map(|h| self.plan.handler(h))
+                .find(|h| h.event == EventKind::Visiblerangechange)
+                .cloned()
+                .ok_or(RunnerError::NoHandler { view, event: name })?;
+            let action = handler.action;
+            let _ = write!(what, " ({})", self.plan.str(self.plan.action(action).name));
+            let mut args = Vec::new();
+            for (k, a) in handler.args.iter().enumerate() {
+                let code = self.plan.arg(a).expr;
+                args.push(self.eval_argument(code, &frames, (view, node, name, k))?);
+            }
+            args.push(Value::Number(range.0 as f64));
+            args.push(Value::Number(range.1 as f64));
+            self.run_action(action, args, &frames)
+        })();
+        self.log_outcome(&what, &result, was_poisoned);
+        result
     }
 
     /// Runner-only collection events use the same action transaction and journal
@@ -149,14 +251,15 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// After an ordinary commit: a list whose edge waited under a covered
-    /// route asks its host for a report once the route shows, which offers
-    /// the edge it reaches then.
+    /// route, or for a due change action, asks its host for a report once
+    /// the route shows and none is due, which offers the edge it reaches then.
     pub(super) fn release_held_edges_linked(&mut self) -> Result<(), RunnerError> {
+        let change_due = self.change_due_by(self.now_ms);
         for view in std::mem::take(&mut self.held_edges) {
             if !self.tree.as_ref().expect("booted").has_collection(view) {
                 continue;
             }
-            if self.inactive(view) {
+            if change_due || self.inactive(view) {
                 self.held_edges.push(view);
             } else {
                 self.tree
@@ -176,7 +279,7 @@ impl<D: DataSource> Runner<D> {
             if !tree.has_collection(view) {
                 continue;
             }
-            if self.pending.iter().any(|p| targets.contains(&p.target)) {
+            if targets.iter().any(|&t| self.pending.has_target(t)) {
                 self.deferred_edges.push((view, targets));
             } else {
                 tree.wake_collection_edge(view)?;

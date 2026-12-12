@@ -1161,3 +1161,105 @@ fn a_header_its_author_made_sticky_is_said_so() {
     let layout = k.node(3).unwrap().layout_position();
     assert_eq!((said(&k), layout), (true, crate::PositionType::Sticky));
 }
+
+#[test]
+fn grouped_separator_reads_row_disclosure_instead_of_chevron_symbol_name() {
+    let lead_for = |disclosure: Option<&str>, symbol: &str| {
+        let mut k = Kernel::with_monospace();
+        let mut ops = vec![
+            Op::CreateView {
+                id: 1,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: 2,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: 3,
+                node_type: NodeType::Image,
+            },
+            Op::CreateView {
+                id: 4,
+                node_type: NodeType::Text,
+            },
+            Op::CreateView {
+                id: 5,
+                node_type: NodeType::View,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: PropId::GroupedRowSeparator,
+                value: true.into(),
+            },
+            Op::SetProp {
+                id: 3,
+                prop: PropId::ImageSource,
+                value: symbol.into(),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: PropId::Text,
+                value: "Item".into(),
+            },
+            Op::SetProp {
+                id: 5,
+                prop: PropId::GroupedRowSeparator,
+                value: true.into(),
+            },
+            style(
+                1,
+                &[
+                    (StyleId::Display, "flex"),
+                    (StyleId::FlexDirection, "column"),
+                    (StyleId::Width, "320"),
+                ],
+                false,
+            ),
+            style(
+                2,
+                &[
+                    (StyleId::Display, "flex"),
+                    (StyleId::FlexDirection, "row"),
+                    (StyleId::PaddingLeft, "16"),
+                    (StyleId::ColumnGap, "12"),
+                ],
+                false,
+            ),
+            style(3, &[(StyleId::Width, "24"), (StyleId::Height, "24")], false),
+            style(5, &[(StyleId::Height, "44")], false),
+            Op::SetChildren {
+                id: 2,
+                children: vec![3, 4],
+            },
+            Op::SetChildren {
+                id: 1,
+                children: vec![2, 5],
+            },
+            Op::AttachRoot { id: 1 },
+        ];
+        if let Some(mode) = disclosure {
+            ops.push(Op::SetProp {
+                id: 3,
+                prop: PropId::RowDisclosure,
+                value: mode.into(),
+            });
+        }
+        k.apply(0, 1, &ops).unwrap();
+        k.compute_layout(1, crate::Offer::definite(320.0, 200.0))
+            .unwrap();
+        k.grouped_separator(2).unwrap().rect.x
+    };
+    // An unmarked forward-chevron artwork is eligible as a leading symbol and insets the separator past it.
+    let unmarked = lead_for(None, "symbol:forward-chevron");
+    // A marked disclosure (semantic or always) is never a leading symbol, so the separator starts at the row's inset.
+    let semantic = lead_for(Some("semantic"), "symbol:forward-chevron");
+    let always = lead_for(Some("always"), "symbol:forward-chevron");
+    let check = lead_for(None, "symbol:checkmark");
+    assert!(
+        unmarked > semantic + 15.0,
+        "unmarked={unmarked} semantic={semantic}"
+    );
+    assert_eq!(semantic, always);
+    assert_eq!(semantic, check);
+}

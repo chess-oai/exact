@@ -144,11 +144,22 @@ impl<D: DataSource> Runner<D> {
 
     /// The module's journal lines (LLP 1097 D8), into the journal; its
     /// `console` lines also queued for the host (LLP 1027.009 D2).
+    /// Then the calls that held the UI thread since ([`Runner::source_turn`]),
+    /// each but one whose executor said so itself: a line of its stands in
+    /// for one call of its source.
     pub(super) fn take_data_logs(&mut self) {
         self.hear_aborted();
         self.take_reports();
+        let mut held = std::mem::take(&mut self.ids.work.held);
         for line in self.data.take_logs() {
+            let said = (held.iter()).position(|(source, _)| super::lines::says_held(&line, source));
+            if let Some(i) = said {
+                held.remove(i);
+            }
             self.journal_module_line(line);
+        }
+        for (source, ms) in held {
+            self.log(super::lines::held(ms, &source));
         }
     }
 

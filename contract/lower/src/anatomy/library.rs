@@ -604,11 +604,37 @@ pub(crate) struct Controls {
     pub buttons: Vec<LowerError>,
 }
 
+fn is_bool_ty(ty: &contract_types::Ty) -> bool {
+    matches!(ty, contract_types::Ty::Bool)
+        || matches!(
+            ty,
+            contract_types::Ty::Option(inner) if matches!(inner.as_ref(), contract_types::Ty::Bool)
+        )
+}
+
+/// `names` and every name a derive in `derives` among them reads, transitively.
+fn expand_derives(derives: &[contract_syntax::Binding], names: &mut Vec<String>) {
+    let mut i = 0;
+    while i < names.len() {
+        if let Some(d) = derives.iter().find(|d| d.name == names[i]) {
+            let mut read = Vec::new();
+            super::reads(&d.expr, &mut Vec::new(), true, &mut read);
+            for r in read {
+                if !names.contains(&r) {
+                    names.push(r);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 /// The controls of library component `c` (`lower-library-control`, D6).
-pub(crate) fn control(c: &Component) -> Controls {
+pub(crate) fn control(c: &Component, ct: &contract_types::ComponentTypes) -> Controls {
     let mut out = Controls::default();
     walk_controls(&c.view, &c.name, &mut out);
-    let states: Vec<&str> = c
+    debug_assert_eq!(c.derives.len(), ct.derives.len());
+    let mut states: Vec<&str> = c
         .props
         .iter()
         .chain(&c.injects)
@@ -622,6 +648,27 @@ pub(crate) fn control(c: &Component) -> Controls {
         })
         .map(|p| p.name.as_str())
         .collect();
+    // A bool derive named for a state (such as `derive on = groupValue == value`)
+    // is judged too, unless it already aliases another state checked here.
+    let derive_states: Vec<(&str, &Expr)> = c
+        .derives
+        .iter()
+        .zip(&ct.derives)
+        .filter(|(d, ty)| STATES.contains(&d.name.as_str()) && is_bool_ty(ty))
+        .map(|(d, _)| (d.name.as_str(), &d.expr))
+        .collect();
+    for &(name, expr) in &derive_states {
+        let mut reads = Vec::new();
+        super::reads(expr, &mut Vec::new(), true, &mut reads);
+        expand_derives(&c.derives, &mut reads);
+        let aliases_state = reads.iter().any(|r| {
+            r != name
+                && (states.iter().any(|s| s == r) || derive_states.iter().any(|(d, _)| d == r))
+        });
+        if !aliases_state && !states.contains(&name) {
+            states.push(name);
+        }
+    }
     let mut labels = std::collections::HashMap::new();
     texts_by_id(&c.view, &mut Vec::new(), &mut labels);
     let cx = Buttons {
@@ -695,19 +742,7 @@ struct Buttons<'a> {
 impl Buttons<'_> {
     /// `names` and every name a derive among them reads, transitively.
     fn expand(&self, names: &mut Vec<String>) {
-        let mut i = 0;
-        while i < names.len() {
-            if let Some(d) = self.derives.iter().find(|d| d.name == names[i]) {
-                let mut read = Vec::new();
-                super::reads(&d.expr, &mut Vec::new(), true, &mut read);
-                for r in read {
-                    if !names.contains(&r) {
-                        names.push(r);
-                    }
-                }
-            }
-            i += 1;
-        }
+        expand_derives(self.derives, names);
     }
     /// The names `e` reads as a look: inside a `?:` or `match`, or inside one
     /// a derive it names holds (`opacity=fade` where `derive fade = (selected

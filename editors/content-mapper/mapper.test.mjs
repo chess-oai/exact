@@ -2,6 +2,7 @@ import { test, expect } from 'bun:test';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { open } from './test/lsp.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // TypeScript 7.1's own `tsc` (content mappers are new in 7.1): `EXACT_TSC71` names it. Without it these tests say so and pass.
 const tsc = process.env.EXACT_TSC71, root = resolve(import.meta.dir, '../..');
@@ -173,5 +174,34 @@ test('a file an app uses has the errors of the text the editor holds, not of the
     // And an unsaved repair of a file saved with an error has none.
     writeFileSync(f, broken);
     expect(errors(row)).toEqual([]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a declared watch entry and a file only it uses are built with the watch profile and watch admission', async () => {
+  const bin = process.env.EXACT_CONTRACT ?? resolve(root, 'target/debug/contract');
+  if (!existsSync(bin)) { console.log('skipped: no contract binary'); return; }
+  const { transform } = await import('./mapper.js');
+  const dir = mkdtempSync(resolve(root, 'target/content-mapper-test-'));
+  writeFileSync(resolve(dir, 'app.json'), JSON.stringify({
+    name: 'WatchMapper',
+    app: { id: 'test.watch-mapper', name: 'WatchMapper' },
+    host: { apple: { bundleId: 'test.watch-mapper', ios: {} } },
+    watch: { source: 'watch.contract', component: 'Watch' },
+  }));
+  writeFileSync(resolve(dir, 'app.contract'), 'component App\n  view\n    text "Phone"\n');
+  const tile = 'component Tile\n  props\n    label: string\n  view\n    text label\n';
+  const watch = 'use Tile from "./tile.contract"\ncomponent Watch\n  view\n    column\n      header\n        text "Watch"\n        text "Now"\n      Tile(label="Ready")\n';
+  writeFileSync(resolve(dir, 'tile.contract'), tile);
+  writeFileSync(resolve(dir, 'watch.contract'), watch);
+  try {
+    const errors = (file, text) => transform(file, text, { contract: bin }).diagnostics;
+    // Watch header is accepted under Profile::Watch even though app.json ships iOS, and the helper builds via watch.contract.
+    expect(errors(resolve(dir, 'watch.contract'), watch)).toEqual([]);
+    expect(errors(resolve(dir, 'tile.contract'), tile)).toEqual([]);
+    // Watch admission runs on unsaved edits in both the watch entry and a component only it uses.
+    const badWatch = watch.replace('      Tile(label="Ready")', '      canvas width=10 height=10');
+    expect(errors(resolve(dir, 'watch.contract'), badWatch).map(d => d.messageText).join('\n')).toContain('canvas');
+    const badTile = tile.replace('text label', 'canvas width=10 height=10');
+    expect(errors(resolve(dir, 'tile.contract'), badTile).map(d => d.messageText).join('\n')).toContain('canvas');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -87,5 +87,40 @@ final class ContextMenuShapeMacTests: XCTestCase {
             }
         }
     }
+
+    /// A context menu asked for on a source that a list renews for another
+    /// item (LLP 1078) before it opens does not open: the new item asked for none.
+    func testAContextMenuAskedForBeforeItsSourceIsRenewedDoesNotOpen() throws {
+        let p = presenter(), window = try XCTUnwrap(windows.last)
+        defer { p.menus.reset() }
+        // Pin's row gains an icon box: not menu-shaped, it opens as a popover.
+        p.apply(wireBatch([["op": "create", "id": 30, "kind": "view"], ["op": "frame", "id": 30, "x": 0, "y": 0, "w": 16, "h": 16],
+                           ["op": "children", "id": 4, "ids": [30, 13]]]))
+        let source = try XCTUnwrap(p.views[1]), pop = try XCTUnwrap(p.views[2])
+        window.orderFrontRegardless()
+        p.menus.context(source, at: .zero)
+        p.renew(1)
+        var finished = false
+        RunLoop.main.perform(inModes: [.common]) { finished = true }
+        let deadline = Date(timeIntervalSinceNow: 5)
+        while !finished && Date() < deadline { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
+        XCTAssertTrue(finished)
+        XCTAssertFalse(p.menus.isOpen(pop))
+    }
+
+    /// A source a list renews for another item (LLP 1078) closes the popover
+    /// it opened, as its destroy would: the new item opened nothing.
+    func testAPopoverClosesWhenItsSourceIsRenewed() throws {
+        let p = presenter(), window = try XCTUnwrap(windows.last)
+        defer { p.menus.reset() }
+        p.apply(wireBatch([["op": "create", "id": 20, "kind": "view", "props": ["popover": "manual", "id": "card"]],
+                           ["op": "children", "id": 9, "ids": [1, 2, 20]], ["op": "frame", "id": 20, "x": 200, "y": 0, "w": 100, "h": 40]]))
+        let source = try XCTUnwrap(p.views[1]), card = try XCTUnwrap(p.views[20])
+        window.orderFrontRegardless()
+        p.menus.show(card, from: source)
+        XCTAssertTrue(p.menus.isOpen(card))
+        p.renew(1)
+        XCTAssertFalse(p.menus.isOpen(card), "the old item's popover closes")
+    }
 }
 #endif

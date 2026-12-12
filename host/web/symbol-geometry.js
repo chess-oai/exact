@@ -1,6 +1,13 @@
+// SVG 2 §8.2 viewBox (exact_kernel::object::parse_view_box): four decimal `<number>`s separated by
+// ASCII whitespace and/or a single comma, finite in single precision with positive width and height.
+const VB_NUM = '([+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:[eE][+-]?\\d+)?)';
+const VB_SEP = '(?:[\\t\\n\\f\\r ]+(?:,[\\t\\n\\f\\r ]*)?|,[\\t\\n\\f\\r ]*)';
+const VIEW_BOX = new RegExp(`^[\\t\\n\\f\\r ]*${VB_NUM}${VB_SEP}${VB_NUM}${VB_SEP}${VB_NUM}${VB_SEP}${VB_NUM}[\\t\\n\\f\\r ]*$`);
 export function symbolBox(text) {
-  const box = text.trim().split(/[\s,]+/).map(Number);
-  return box.length === 4 && box.every(Number.isFinite) && box[2] > 0 && box[3] > 0 ? box : [0, 0, 24, 24];
+  const m = typeof text === 'string' ? VIEW_BOX.exec(text) : null;
+  const box = m && m.slice(1).map(s => +s || 0);
+  return box && box.every(n => Number.isFinite(Math.fround(n))) && Math.fround(box[2]) > 0 && Math.fround(box[3]) > 0
+    ? box : [0, 0, 24, 24];
 }
 
 // A path-only template uses one em along the longer side of its viewBox.
@@ -113,10 +120,11 @@ export function tintFits(el) {
   want('mask-size', rasterMaskSize[fit], cs.maskSize, fit === 'scale-down' ? cs.getPropertyValue('--exact-tint-fit').trim() || 'contain' : undefined);
   want('mask-position', CSS.supports('object-position', position) ? position : '50% 50%', cs.maskPosition);
   if (fit !== 'scale-down') return [fit, writes];
-  if (!el.complete) { el.addEventListener('load', () => tintFit(el), { once: true }); return [fit, writes]; }
+  if (!el.complete) { el.addEventListener('load', tintOnLoad, { once: true }); return [fit, writes]; }
   want('--exact-tint-fit', fitsContentBox(cs, el.naturalWidth, el.naturalHeight) ? 'auto' : 'contain');
   return [fit, writes];
 }
+const tintOnLoad = ({ currentTarget: el }) => tintFit(el);
 export function tintFit(el) {
   for (const [name, value] of tintFits(el)[1]) el.style.setProperty(name, value);
 }
@@ -135,4 +143,18 @@ export function tintPass(rasters, scaleDown) {
     for (const [name, value] of writes) el.style.setProperty(name, value);
     if (fit === 'scale-down') scaleDown.add(el); else scaleDown.delete(el);
   }
+}
+
+// An image's natural size as its `load` hands it, the `ImageLoadEvent` (LLP 1011 §2): HTML's `naturalWidth` and
+// `naturalHeight`, or, where the browser gives 0 on an axis (an SVG whose own size is 0 there), the size layout gave
+// its content box, which `width` and `height` read.
+export function naturalSize(img) {
+  return img.naturalWidth && img.naturalHeight ? [img.naturalWidth, img.naturalHeight] : [img.width, img.height];
+}
+
+// Whether an image already complete when its listeners attached had failed. A broken image and a loaded picture whose
+// own width is 0 (an SVG) both have a `naturalWidth` of 0; HTML's `decode()` resolves for the picture and rejects for
+// the broken one.
+export function completeFailed(img) {
+  return img.naturalWidth ? Promise.resolve(false) : img.decode().then(() => false, () => true);
 }

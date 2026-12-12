@@ -662,16 +662,15 @@ impl Backend for Ink {
         rendering: exact_kernel::ImageRendering,
     ) {
         self.observe_transform(ts);
+        let dev = self.device_transform(ts);
         let size = if rendering == exact_kernel::ImageRendering::Auto {
-            images::sampling_size(
-                [image.width(), image.height()],
-                dst,
-                self.device_transform(ts),
-            )
+            images::sampling_size([image.width(), image.height()], dst, dev)
         } else {
             [image.width(), image.height()]
         };
-        let result = self.images.bitmap(&mut self.device, image, size);
+        let mipmapped =
+            rendering == exact_kernel::ImageRendering::Auto && images::minified(size, dst, dev);
+        let result = self.images.bitmap(&mut self.device, image, size, mipmapped);
         if let Some(texture) = self.accept(result) {
             self.picture(texture, dst, clips, ts, tint, (rendering, size));
         }

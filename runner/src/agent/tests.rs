@@ -111,3 +111,41 @@ fn source_hold_wire_reads_first_faults_and_validates_args() {
     let sib = r#"{"op":"prefer","faults":{},"other":{"release":"/old"}}"#;
     assert!(release_fetch(&mut r, sib).is_none() && !handle(&r, sib).contains("error"));
 }
+
+#[test]
+fn tree_reports_open_for_popovers_and_dialogs_and_omits_it_elsewhere() {
+    let p = contract::compile(
+        "component App\n  view\n    column testId=\"page\"\n      column id=\"menu\" popover=\"manual\" testId=\"menu\"\n        text \"item\" testId=\"item\"\n      dialog id=\"dlg\" testId=\"dlg\"\n        text \"hi\"\n",
+    )
+    .unwrap();
+    let (k, d) = (exact_kernel::Kernel::with_monospace(), Default::default());
+    let mut r = Runner::boot(p, (), k, d, "/").unwrap();
+    let open_of = |r: &Runner<()>, tid: &str| -> Option<bool> {
+        let tree: serde_json::Value = serde_json::from_str(&handle(r, r#"{"op":"tree"}"#)).unwrap();
+        let node = tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["props"]["testId"] == tid)
+            .unwrap();
+        node.get("open").and_then(serde_json::Value::as_bool)
+    };
+    assert_eq!(open_of(&r, "page"), None);
+    assert_eq!(open_of(&r, "item"), None);
+    assert_eq!(open_of(&r, "menu"), Some(false));
+    assert_eq!(open_of(&r, "dlg"), Some(false));
+    let id_of = |r: &Runner<()>, tid: &str| {
+        let k = r.kernel();
+        k.node_by_key(k.find_by_test_id(tid)[0]).unwrap().id
+    };
+    let (menu, dlg) = (id_of(&r, "menu"), id_of(&r, "dlg"));
+    r.top_layer(&[menu]);
+    assert_eq!(open_of(&r, "menu"), Some(true));
+    assert_eq!(open_of(&r, "dlg"), Some(false));
+    r.top_layer(&[menu, dlg]);
+    assert_eq!(open_of(&r, "menu"), Some(true));
+    assert_eq!(open_of(&r, "dlg"), Some(true));
+    r.top_layer(&[]);
+    assert_eq!(open_of(&r, "menu"), Some(false));
+    assert_eq!(open_of(&r, "dlg"), Some(false));
+}

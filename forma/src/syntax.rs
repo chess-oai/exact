@@ -31,9 +31,15 @@ pub struct Design {
     /// (`post.contract#PostButton.radius`) or its short one
     /// (`PostButton.radius`), with a token's value and `when` lines.
     pub params: Vec<Token>,
+    /// Trailing `//` comments by 1-based line number, preserved on revert.
+    pub line_comments: std::collections::BTreeMap<u32, String>,
 }
 
 impl Design {
+    /// Trailing `//` comment on 1-based `line`, if any.
+    pub(crate) fn comment_at(&self, line: u32) -> Option<&str> {
+        self.line_comments.get(&line).map(String::as_str)
+    }
     /// Whether any token or param in this design varies by `when contrast=more:` (LLP 1121 D5).
     pub fn has_contrast(&self) -> bool {
         self.tokens.iter().chain(&self.params).any(|t| {
@@ -155,6 +161,13 @@ pub struct When {
 pub fn parse(src: &str) -> Result<Design, Vec<Diagnostic>> {
     let (lines, mut errors) = lex::lines(src);
     let mut design = Design::default();
+    for l in &lines {
+        if let Some(c) = &l.comment {
+            design
+                .line_comments
+                .insert(l.line, c.trim_end().to_string());
+        }
+    }
     let mut rest = lines.as_slice();
     match rest.first() {
         Some(l) if l.indent == 0 && l.text.starts_with("forma ") => {

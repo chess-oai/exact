@@ -137,7 +137,7 @@ for (const target of ['js', 'wasm', 'wasm-reload']) for (const agent of [false, 
         const noop = () => {}, services = {
           views, root, pieces, retiredViews: new WeakSet(), presence: {}, listSelection: null,
           prepareContexts: noop, followedScrolls: new Map(), arrange: { destroy: noop, reset: noop }, motion: { destroy: noop, reset: noop },
-          forgetList: noop, followScroll: noop, messageFrames: new Set(), sheetLeaves: () => false,
+          forgetList: noop, followScroll: noop, messageFrames: new Set(), sheetLeaves: () => false, dismissalLeaves: () => false,
           messageViews: new Set(), dropSurface: noop, agentKeepsStore: false,
           navigation: { project: noop, reset: noop }, log: noop, refreshSymbols: noop, pendingScrolls: new Map(),
           collections: { restyled: noop, reset: noop }, syncLists: noop, focusAutofocus: noop,

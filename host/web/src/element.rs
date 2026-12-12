@@ -14,7 +14,7 @@ mod sized;
 mod svg;
 #[path = "element_symbol.rs"]
 pub(super) mod symbol;
-pub use button_css::{button_size_words, is_native_button, mark_padding};
+pub use button_css::{button_size_words, is_native_button, mark_padding, media_face_rows};
 use exact_kernel::svg::Paint;
 use exact_kernel::SortedMap;
 use exact_kernel::{Kernel, NodeFacts, NodeRef, NodeType, PropId, PropValue, StyleId};
@@ -22,8 +22,8 @@ pub use semantic::{
     as_popover_position, attr_value, attributes_by_data, image_decoding, omits_empty, tab_stop,
     tags_by_data,
 };
-pub(super) use svg::svg_props;
 pub use svg::{attribute_rows, svg_props_of};
+pub(super) use svg::{rewrite_svg_urls, svg_authored_id, svg_props, svg_refs};
 
 /// How a projection finds the element an SVG reference names: the kernel's
 /// `resolve_id`, or a tree's own (LLP 1055.000 D3). The answer is the view
@@ -439,30 +439,7 @@ pub(super) fn in_button(kernel: &Kernel, node: &NodeRef<'_>) -> bool {
     false
 }
 
-/// A link's `rel`: the author's tokens, then each of `need` it lacks,
-/// compared ASCII case-insensitively as HTML's link types are (links.js
-/// `written` writes the same as a bound `href`, `target` or `rel` changes).
-pub(super) fn link_rel(authored: Option<&str>, need: &[&str]) -> String {
-    let mut tokens: Vec<&str> = authored
-        .unwrap_or_default()
-        .split_ascii_whitespace()
-        .collect();
-    for want in need {
-        if !tokens.iter().any(|t| t.eq_ignore_ascii_case(want)) {
-            tokens.push(want);
-        }
-    }
-    tokens.join(" ")
-}
-
 /// The element for a node wherever it is: its type, refined by `semanticTag`.
-/// A URL that leaves the app: an absolute `http(s)` one, or scheme-relative.
-/// A path, or a relative URL, stays in it (the native hosts' rule).
-pub fn leaves_app(href: &str) -> bool {
-    let h = href.trim_start().to_ascii_lowercase();
-    h.starts_with("http:") || h.starts_with("https:") || h.starts_with("//")
-}
-
 fn element(node: &NodeFacts<'_>) -> &'static str {
     if node.node_type == NodeType::TextInput
         && node.props.str(PropId::SemanticTag) == Some("textarea")
@@ -658,6 +635,15 @@ pub fn css_style_of<'a>(
     resolve: Resolve<'_>,
     node: &NodeFacts<'a>,
 ) -> std::borrow::Cow<'a, exact_kernel::StyleProps> {
+    css_style_with_rows(&|from, _, id| resolve(from, id), node)
+}
+
+/// [`css_style_of`], passing each reference's [`StyleId`] so a document can fall back to the
+/// template's static target only for a literal row.
+pub(crate) fn css_style_with_rows<'a>(
+    resolve: &dyn Fn(exact_kernel::ViewId, StyleId, &str) -> Option<exact_kernel::ViewId>,
+    node: &NodeFacts<'a>,
+) -> std::borrow::Cow<'a, exact_kernel::StyleProps> {
     let as_attributes = attribute_rows(node.node_type);
     let url = |p: &Paint| matches!(p, Paint::Url(..));
     let browser_row = semantic::browser_row(node);
@@ -695,53 +681,7 @@ pub fn css_style_of<'a>(
         mask.set(row);
     }
     style.clear(mask);
-    // @ref LLP 1055.000 D10 — a clipPath by the id the page gives it.
-    if let Some(target) = style
-        .rare
-        .clip_path
-        .url()
-        .and_then(|id| resolve(node.id, id))
-    {
-        if let Some(c) = exact_kernel::clip::ClipPath::parse(&format!("url(#{})", dom_id(target))) {
-            style.rare.clip_path = c;
-        }
-    }
-    // @ref LLP 1055.000 D14 — a filter by the id the page gives it.
-    for f in style.filter.0.iter_mut() {
-        if let exact_kernel::svg::filter::FilterFn::Url(id) = f {
-            if let Some(target) = resolve(node.id, id) {
-                *id = dom_id(target).into();
-            }
-        }
-    }
-    // @ref LLP 1055.000 D10 — a mask by the id the page gives it.
-    if let Some(target) = style
-        .rare
-        .svg_mask
-        .url()
-        .and_then(|id| resolve(node.id, id))
-    {
-        style.rare.svg_mask = exact_kernel::svg::MarkerRef(Some(dom_id(target).into()));
-    }
-    // @ref LLP 1055.000 D9 — a marker by the id the page gives it.
-    let rows = &mut *style.ordinary;
-    for marker in [
-        &mut rows.marker_start,
-        &mut rows.marker_mid,
-        &mut rows.marker_end,
-    ] {
-        if let Some(target) = marker.url().and_then(|id| resolve(node.id, id)) {
-            *marker = exact_kernel::svg::MarkerRef(Some(dom_id(target).into()));
-        }
-    }
-    // @ref LLP 1055.000 D3 — a paint server by the id the page gives it.
-    for paint in [&mut rows.fill, &mut rows.stroke] {
-        if let Paint::Url(id, fallback) = paint {
-            if let Some(target) = resolve(node.id, id) {
-                *paint = Paint::Url(dom_id(target).into(), *fallback);
-            }
-        }
-    }
+    rewrite_svg_urls(resolve, node.id, &mut style);
     std::borrow::Cow::Owned(style)
 }
 
@@ -752,8 +692,8 @@ fn dom_id(view: exact_kernel::ViewId) -> String {
     format!("x{view}")
 }
 
-pub(super) fn props_for(node: &NodeRef<'_>) -> SortedMap<String, String> {
-    props_of(&node.facts())
+pub(super) fn props_for(node: &NodeRef<'_>, protocol: Option<&str>) -> SortedMap<String, String> {
+    props_of_with_protocol(&node.facts(), protocol)
 }
 
 pub(super) fn router_press(props: &mut SortedMap<String, String>, writes: Option<bool>) {
@@ -766,6 +706,13 @@ pub(super) fn router_press(props: &mut SortedMap<String, String>, writes: Option
 
 /// [`props_for`], from a node's facts.
 pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
+    props_of_with_protocol(node, None)
+}
+
+pub(crate) fn props_of_with_protocol(
+    node: &NodeFacts<'_>,
+    protocol: Option<&str>,
+) -> SortedMap<String, String> {
     let mut out = SortedMap::new();
     // A live `time` the runner formatted shows that text; its children are
     // the fallback for a host that cannot (docs/reference.md, Live time):
@@ -807,21 +754,25 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
     {
         out.insert("data-exact-text".into(), String::new());
     }
-    // A `markup="markdown"` text node paints its source as pieces the page
-    // builds into spans (LLP 1045 D3, D4): the same expansion the native
-    // hosts measure and paint, as one JSON value, never as HTML. Markdown is
-    // a linked capability (LLP 1047 D3): boot admitted this plan only if the
-    // artifact links it.
+    // The browser builds a text node's Markdown or atom pieces into DOM
+    // from JSON (LLP 1045 D4). Boot requires the linked renderer (LLP 1047 D3).
+    let plain = node.props.str(PropId::Markup) != Some("markdown");
+    let atoms = node.props.str(PropId::Atoms);
     let markup = (node.node_type == NodeType::Text
-        && node.props.str(PropId::Markup) == Some("markdown")
-        && !node.is_inline_run())
+        && if plain {
+            atoms.is_some()
+        } else {
+            !node.is_inline_run()
+        })
     .then_some(crate::link::linked().markup)
     .flatten();
     // LLP 1045.000 D2: the faces with their paint as the CSS a pill takes.
     let faces = crate::css::atom_faces(node.props.str(PropId::AtomFaces).unwrap_or(""));
     if let (Some(pieces), Some(source)) = (markup, node.props.str(PropId::Text)) {
-        let atoms = node.props.str(PropId::Atoms).unwrap_or("");
-        out.insert("markupPieces".into(), pieces(source, atoms, &faces));
+        out.insert(
+            "markupPieces".into(),
+            pieces(source, atoms.unwrap_or(""), &faces, plain),
+        );
     }
     for (id, value) in node.props.iter() {
         if markup.is_some() && id == PropId::Text {
@@ -866,7 +817,7 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::Markup => "markup",
             PropId::Decorations => "data-decorations",
             PropId::DecorationStyles => "data-decoration-styles",
-            // LLP 1045.000: a Markdown node's atom kinds, paint and faces.
+            // LLP 1045.000: an atom reader or editor's kinds, paint and faces.
             PropId::Atoms => "data-atoms",
             PropId::AtomStyles => "data-atom-styles",
             PropId::AtomFaces => "data-atom-faces",
@@ -937,6 +888,7 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::SwipeTrailing => "swipeTrailing",
             PropId::Destructive => "data-destructive",
             PropId::EmojiPicker => "emojiPicker",
+            PropId::KeyboardDoneButton => continue,
             PropId::BackgroundMaterial => "backgroundMaterial",
             // LLP 1053.000.000 D1: written, read by no rule, drawn nowhere.
             PropId::GlassGroup => "glassGroup",
@@ -1064,6 +1016,9 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::Commandfor => "commandfor",
             PropId::Command => "command",
             PropId::AccessibilityChecked => "aria-checked",
+            PropId::AccessibilityMultiselectable => "aria-multiselectable",
+            PropId::AccessibilityReadOnly => "aria-readonly",
+            PropId::AccessibilityRoleDescription => "aria-roledescription",
             PropId::AccessibilitySelected => "aria-selected",
             PropId::AccessibilityExpanded => "aria-expanded",
             PropId::AccessibilityPressed => "aria-pressed",
@@ -1341,6 +1296,11 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
     if node.style.position_type == exact_kernel::PositionType::Fixed {
         out.insert("data-exact-fixed".into(), String::new());
     }
+    if node.style.display == exact_kernel::Display::None
+        && semantic::browser_row(node) != Some(StyleId::Display)
+    {
+        out.insert("data-exact-hidden".into(), String::new());
+    }
     // A `<button>` submits a form unless it says otherwise; a `button` never does.
     if element(node) == "button" {
         out.get_or_insert_with("type".into(), || "button".into());
@@ -1364,22 +1324,41 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
         let need: &[&str] = match out.get("target").map(String::as_str) {
             Some(t) if t.eq_ignore_ascii_case("_blank") => &["noopener"],
             Some(_) => &[],
-            None if out.get("href").is_some_and(|h| leaves_app(h)) => {
+            None if out.get("href").is_some_and(|h| {
+                super::document::navigable_for(h, protocol)
+                    && super::document::leaves_app_for(&super::document::mounted_href(h), protocol)
+            }) =>
+            {
                 out.insert("target".into(), "_blank".into());
                 &["external", "noopener"]
             }
             None => &[],
         };
         if !need.is_empty() {
-            let rel = link_rel(out.get("rel").map(String::as_str), need);
+            let rel = semantic::link_rel(out.get("rel").map(String::as_str), need);
             out.insert("rel".into(), rel);
         }
     }
     // A role the element already has natively is left off (ARIA in HTML:
     // authors should not restate it). Its accessibility is the element's own.
-    let implicit =
-        super::roles::implicit_role(element(node), |name| out.get(name).map(String::as_str));
-    if implicit.is_some() && out.get("role").map(String::as_str) == implicit {
+    // A `link` without `href` renders as `<button>`, so an authored `role="button"`
+    // overrides its tag's role and stays written; an authored `role="link"` on a
+    // modal route root or reorder grip stays written so host role projection does
+    // not overwrite it (#2782).
+    let implicit = super::roles::implicit_role_from_props(element(node), &out, protocol);
+    let authored_link = node.props.str(PropId::SemanticTag) == Some("link");
+    let keeps_link = implicit == Some("link")
+        && authored_link
+        && (node.props.str(PropId::ReorderFor).is_some()
+            || matches!(
+                node.props.str(PropId::NavigationPresentation),
+                Some("modal" | "fullscreen" | "popover")
+            ));
+    if implicit.is_some()
+        && out.get("role").map(String::as_str) == implicit
+        && !(implicit == Some("button") && authored_link)
+        && !keeps_link
+    {
         out.remove("role");
     }
     out

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 const HBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/network.hbc"));
 const MODULE_GRANTS: &str =
-    "net.fetch http:\nfs.read app:/data\nfs.write app:/data\nsecret.keep token\nsecret.keep seen\n";
+    "net.fetch http:\nfs.read app:/data\nfs.write app:/data\nsecret.keep token\nsecret.keep seen\nsecret.keep diary_cache\nsecret.keep plan_cache\n";
 const LIMIT: Duration = Duration::from_secs(30);
 const SHAPE: &str = "shape Result\n  text: string\n  order: string\n";
 

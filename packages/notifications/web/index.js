@@ -61,6 +61,7 @@ export function implementation({ changed, activation, emit, foreground, log = ()
       if (permission !== 'granted') return { error: 'NotAllowedError' };
       close(options.tag);
       const at = options.showTrigger;
+      if (typeof at === 'number' && !Number.isFinite(at)) return { error: 'TypeError' };
       if (at == null || at <= Date.now()) return post(options);
       // Re-armed past setTimeout's 2^31 ms ceiling.
       const wait = () => {

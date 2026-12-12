@@ -23,8 +23,7 @@ impl Parser {
                         return Err(SyntaxError {
                             id: "syntax-keyframe-selector",
                             message: "a keyframe is one line, its selector then its values: `50% opacity=0.5 rotate=\"-2deg\"`".into(),
-                            span: token.span,
-                        })
+                            span: token.span, related: Vec::new() })
                     }
                     other => {
                         return Err(SyntaxError {
@@ -33,16 +32,14 @@ impl Parser {
                                 "a keyframe starts with `from`, `to` or a percentage (`50%`), found {}",
                                 describe(&other)
                             ),
-                            span: token.span,
-                        })
+                            span: token.span, related: Vec::new() })
                     }
                 };
                 if !(0.0..=100.0).contains(&offset) {
                     return Err(SyntaxError {
                         id: "syntax-keyframe-selector",
                         message: format!("a keyframe selector is between 0% and 100%, not {offset}%"),
-                        span: token.span,
-                    });
+                        span: token.span, related: Vec::new() });
                 }
                 selectors.push(offset);
                 if !p.eat_punct(",") {
@@ -82,15 +79,13 @@ impl Parser {
                     return Err(SyntaxError {
                         id: "contract-keyframe-literal",
                         message: format!("`{aname}` in `keyframes {name}` must be a literal or a function of literals: keyframes are constant"),
-                        span: aspan,
-                    });
+                        span: aspan, related: Vec::new() });
                 }
                 if attrs.iter().any(|a: &Attr| a.name == aname) {
                     return Err(SyntaxError {
                         id: "syntax-duplicate-attr",
                         message: format!("attribute `{aname}` appears twice in one keyframe"),
-                        span: aspan,
-                    });
+                        span: aspan, related: Vec::new() });
                 }
                 attrs.push(Attr {
                     name: aname,

@@ -141,7 +141,75 @@ impl std::fmt::Display for EasingError {
     }
 }
 
+/// The least stretch of progress over which a value may move its change
+/// ([`crate::Animation::jumps`]), times how many durations a play's delay
+/// and active duration span together, at least 1. A reader that carries a
+/// play's times and keyframe offsets as `f32`s computes a progress within
+/// 2⁻²¹ of the engine's for each duration so spanned, which in a stretch
+/// this wide moves the value by at most 2⁻¹¹ of its change. Its easing
+/// takes the other 2⁻¹¹. It solves a curve for its input as the engine
+/// does, to within 10⁻⁷, from control points rounded to `f32`s: the two
+/// inputs are within 2⁻²¹. A `linear()` whose stops, so rounded, would
+/// stray further has no stretch ([`Easing::narrowest`]). So the reader's
+/// value is within 2⁻¹⁰ of each change of the engine's: inside the 10⁻³ it
+/// keeps to the engine (LLP 1057.003 D5).
+pub(crate) const JUMP_WIDTH: f64 = 1.0 / 1024.0;
+
 impl Easing {
+    /// The narrowest stretch of its input over which its output would move
+    /// by 1, at most 1: the reciprocal of its steepest slope. 0 for a step
+    /// easing, and for a curve whose input stands still where its output
+    /// moves (`cubic-bezier(1, 0, 0, 1)` at its middle). For `linear()`, the
+    /// least of two stops' spacing over the change in output between them,
+    /// among its stops and among them rounded to `f32`s, as a reader
+    /// receives them. It is 0 where the rounded stops' output strays from
+    /// theirs by more than half of [`JUMP_WIDTH`]: beyond the outer stops
+    /// the line through them goes on, and a rounding that turns the line
+    /// moves its output more the further it goes.
+    pub fn narrowest(&self) -> f64 {
+        match self {
+            Easing::Steps { .. } => 0.0,
+            Easing::PiecewiseLinear(stops) => {
+                let wire: Vec<LinearStop> = (stops.iter())
+                    .map(|s| LinearStop {
+                        input: f64::from(s.input as f32),
+                        output: f64::from(s.output as f32),
+                    })
+                    .collect();
+                let narrowest = stretch(stops).min(stretch(&wire));
+                // Where neither jumps (`narrowest` is not 0), both are lines
+                // between and beyond their inputs: they differ most at an
+                // input of either, or at 0 or 1.
+                let strays = (stops.iter().chain(&wire).map(|s| s.input))
+                    .chain([0.0, 1.0])
+                    .any(|x| {
+                        let reached = |stop| x >= stop;
+                        (piecewise(stops, x, reached) - piecewise(&wire, x, reached)).abs()
+                            > JUMP_WIDTH / 2.0
+                    });
+                if strays {
+                    0.0
+                } else {
+                    narrowest
+                }
+            }
+            _ => self.curve().map_or(1.0, |c| (1.0 / steepest(c)).min(1.0)),
+        }
+    }
+
+    /// A cubic Bézier's control points, `[x1, y1, x2, y2]`, the keywords'
+    /// as CSS Easing 1 §2.3.1 names them; `None` for any other easing.
+    fn curve(&self) -> Option<[f64; 4]> {
+        Some(match self {
+            Easing::Ease => [0.25, 0.1, 0.25, 1.0],
+            Easing::EaseIn => [0.42, 0.0, 1.0, 1.0],
+            Easing::EaseOut => [0.0, 0.0, 0.58, 1.0],
+            Easing::EaseInOut => [0.42, 0.0, 0.58, 1.0],
+            Easing::CubicBezier { x1, y1, x2, y2 } => [*x1, *y1, *x2, *y2],
+            Easing::Linear | Easing::Steps { .. } | Easing::PiecewiseLinear(_) => return None,
+        })
+    }
+
     /// Check every rule the evaluator relies on. Validated once, at the
     /// boundary; after that `progress` may assume the shape.
     pub fn validate(&self) -> Result<(), EasingError> {
@@ -277,13 +345,16 @@ impl Easing {
         let x = input.clamp(0.0, 1.0);
         match self {
             Easing::Linear => x,
-            Easing::Ease => bezier(0.25, 0.1, 0.25, 1.0, x),
-            Easing::EaseIn => bezier(0.42, 0.0, 1.0, 1.0, x),
-            Easing::EaseOut => bezier(0.0, 0.0, 0.58, 1.0, x),
-            Easing::EaseInOut => bezier(0.42, 0.0, 0.58, 1.0, x),
-            Easing::CubicBezier { x1, y1, x2, y2 } => bezier(*x1, *y1, *x2, *y2, x),
             Easing::Steps { count, position } => steps(*count, *position, x, before),
             Easing::PiecewiseLinear(stops) => piecewise(stops, x, |stop| x >= stop),
+            Easing::Ease
+            | Easing::EaseIn
+            | Easing::EaseOut
+            | Easing::EaseInOut
+            | Easing::CubicBezier { .. } => {
+                let [x1, y1, x2, y2] = self.curve().expect("a cubic Bézier has control points");
+                bezier(x1, y1, x2, y2, x)
+            }
         }
     }
 }
@@ -309,6 +380,98 @@ fn bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
     }
     let t = solve_bezier_t(x1, x2, x);
     bezier_axis(y1, y2, t)
+}
+
+/// The steepest slope of a cubic Bézier easing, the greatest |dy/dx| along
+/// it; infinite where its input stands still while its output moves. Over
+/// the curve's parameter both derivatives are quadratics, so the slope is a
+/// ratio of two. A root they share at an end cancels, and the ratio's
+/// extremes are at the ends or where its own derivative is 0, whose
+/// numerator is a quadratic too.
+fn steepest([x1, y1, x2, y2]: [f64; 4]) -> f64 {
+    debug_assert!((0.0..=1.0).contains(&x1) && (0.0..=1.0).contains(&x2));
+    // With x1 and x2 in [0, 1] the input never falls. Between the ends it
+    // stands still only where (x2 - x1)² = x1·(1 - x2): x1 = 1 and x2 = 0,
+    // at the middle.
+    if x1 == 1.0 && x2 == 0.0 {
+        return f64::INFINITY;
+    }
+    // A third of each derivative, as Bernstein coefficients of degree `n`.
+    let (mut dx, mut dy, mut n) = ([x1, x2 - x1, 1.0 - x2], [y1, y2 - y1, 1.0 - y2], 2);
+    // An end where the input stands still: the output must too, and their
+    // root there cancels. Each pass lowers the degree.
+    while n > 0 && (dx[0] == 0.0 || dx[n] == 0.0) {
+        let start = dx[0] == 0.0;
+        if dy[if start { 0 } else { n }] != 0.0 {
+            return f64::INFINITY;
+        }
+        let k = n as f64;
+        for c in [&mut dx, &mut dy] {
+            for i in 0..n {
+                // Divided by t, or by 1 - t: degree n - 1's coefficients.
+                c[i] = match start {
+                    true => c[i + 1] * k / (i + 1) as f64,
+                    false => c[i] * k / (n - i) as f64,
+                };
+            }
+            c[n] = 0.0;
+        }
+        n -= 1;
+    }
+    debug_assert!(dx[0] > 0.0 && dx[n] > 0.0, "the input climbs at both ends");
+    // In Bernstein form, which is exact at the ends, where the power form's
+    // sums can cancel to the wrong sign.
+    let bernstein = |b: [f64; 3], t: f64| {
+        let s = 1.0 - t;
+        match n {
+            2 => s * s * b[0] + 2.0 * s * t * b[1] + t * t * b[2],
+            1 => s * b[0] + t * b[1],
+            _ => b[0],
+        }
+    };
+    let slope = |t: f64| {
+        let input = bernstein(dx, t);
+        // An input that climbs too slowly for an `f64` to show it.
+        if input <= 0.0 {
+            return f64::INFINITY;
+        }
+        bernstein(dy, t).abs() / input
+    };
+    let power = |b: [f64; 3]| match n {
+        2 => [b[2] - 2.0 * b[1] + b[0], 2.0 * (b[1] - b[0]), b[0]],
+        1 => [0.0, b[1] - b[0], b[0]],
+        _ => [0.0, 0.0, b[0]],
+    };
+    let ([a, b, c], [d, e, f]) = (power(dy), power(dx));
+    // Where the slope turns: its derivative's numerator, Y'·X - Y·X' for
+    // the output's quadratic Y and the input's X, whose cubic terms cancel.
+    let (q2, q1, q0) = (a * e - b * d, 2.0 * (a * f - c * d), b * f - c * e);
+    let turns = if q2 == 0.0 {
+        [(q1 != 0.0).then(|| -q0 / q1), None]
+    } else {
+        let discriminant = q1 * q1 - 4.0 * q2 * q0;
+        if discriminant < 0.0 {
+            [None, None]
+        } else {
+            // Both roots without cancellation: q adds the root's term of
+            // -q1's sign to -q1, and the roots are q / q2 and q0 / q.
+            let q = -0.5 * (q1 + q1.signum() * discriminant.sqrt());
+            [Some(q / q2), (q != 0.0).then(|| q0 / q)]
+        }
+    };
+    (turns.into_iter().flatten())
+        .filter(|t| (0.0..=1.0).contains(t))
+        .map(slope)
+        .fold(slope(0.0).max(slope(1.0)), f64::max)
+}
+
+/// The narrowest spacing of two `linear()` stops divided by the change in
+/// output between them, at most 1; 0 where two at one input differ.
+fn stretch(stops: &[LinearStop]) -> f64 {
+    (stops.windows(2))
+        .filter(|w| w[0].output != w[1].output)
+        .map(|w| (w[1].input - w[0].input) / (w[1].output - w[0].output).abs())
+        .fold(1.0, f64::min)
 }
 
 fn bezier_axis(c1: f64, c2: f64, t: f64) -> f64 {

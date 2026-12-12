@@ -103,6 +103,7 @@ class LibraryTest {
             var updatedPending: Int? = null
             var deletedUri: Uri? = null
             var writtenFile: java.io.File? = null
+            var openHandler: ((Uri, String) -> android.os.ParcelFileDescriptor?)? = null
         }
         private fun validate(projection: Array<String>?) {
             lastProjection = projection
@@ -128,6 +129,7 @@ class LibraryTest {
             return Uri.withAppendedPath(uri, "42")
         }
         override fun openFile(uri: Uri, mode: String): android.os.ParcelFileDescriptor? {
+            openHandler?.let { return it(uri, mode) }
             val file = writtenFile ?: return null
             return android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_WRITE or android.os.ParcelFileDescriptor.MODE_CREATE or android.os.ParcelFileDescriptor.MODE_TRUNCATE)
         }
@@ -162,6 +164,7 @@ class LibraryTest {
         Media.updatedPending = null
         Media.deletedUri = null
         Media.writtenFile = null
+        Media.openHandler = null
     }
 
     private fun assets(args: JSONObject = JSONObject()): JSONObject {
@@ -566,5 +569,232 @@ class LibraryTest {
             assertEquals("agent-2", changeRow.getString("id"))
             assertEquals(true, changeRow.isNull("contentVersion"))
         }
+    }
+
+    private fun writeExifJpeg(
+        file: java.io.File,
+        latDms: String? = null,
+        latRef: String? = null,
+        lonDms: String? = null,
+        lonRef: String? = null,
+        alt: String? = null,
+        altRef: String? = null,
+    ): java.io.File {
+        file.parentFile?.mkdirs()
+        val bmp = android.graphics.Bitmap.createBitmap(4, 4, android.graphics.Bitmap.Config.ARGB_8888)
+        java.io.FileOutputStream(file).use { out ->
+            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
+        }
+        if (latDms != null || lonDms != null || alt != null) {
+            val exif = android.media.ExifInterface(file.path)
+            if (latDms != null) exif.setAttribute(android.media.ExifInterface.TAG_GPS_LATITUDE, latDms)
+            if (latRef != null) exif.setAttribute(android.media.ExifInterface.TAG_GPS_LATITUDE_REF, latRef)
+            if (lonDms != null) exif.setAttribute(android.media.ExifInterface.TAG_GPS_LONGITUDE, lonDms)
+            if (lonRef != null) exif.setAttribute(android.media.ExifInterface.TAG_GPS_LONGITUDE_REF, lonRef)
+            if (alt != null) exif.setAttribute(android.media.ExifInterface.TAG_GPS_ALTITUDE, alt)
+            if (altRef != null) exif.setAttribute(android.media.ExifInterface.TAG_GPS_ALTITUDE_REF, altRef)
+            exif.saveAttributes()
+        }
+        return file
+    }
+
+    /** #3689: ExifLocation parses double-precision DMS coordinates, optional signed altitude, and rejects bad values. */
+    @Test fun exifLocationParsesDoublePrecisionCoordinatesAndAltitude() {
+        val sf = ExifLocation.parse("37/1,46/1,2964/100", "N", "122/1,25/1,984/100", "W", "155/10", "0")!!
+        assertEquals(37.7749, sf.latitude, 1e-6)
+        assertEquals(-122.4194, sf.longitude, 1e-6)
+        assertEquals(15.5, sf.altitude!!, 1e-6)
+
+        val deadSea = ExifLocation.parse("31/1,33/1,3240/100", "n", "35/1,28/1,2352/100", "e", "4305/10", "1")!!
+        assertEquals(31.559, deadSea.latitude, 1e-5)
+        assertEquals(35.4732, deadSea.longitude, 1e-5)
+        assertEquals(-430.5, deadSea.altitude!!, 1e-6)
+
+        val noRefAlt = ExifLocation.parse("33/1,52/1,768/100", "S", "151/1,12/1,3348/100", "E", "42/1", null)!!
+        assertEquals(-33.8688, noRefAlt.latitude, 1e-5)
+        assertEquals(151.2093, noRefAlt.longitude, 1e-5)
+        assertEquals(42.0, noRefAlt.altitude!!, 1e-6)
+
+        val zero = ExifLocation.parse("0/1,0/1,0/1", "S", "0/1,0/1,0/1", "W", "0/1", "1")!!
+        assertEquals(0.0, zero.latitude, 0.0)
+        assertEquals(0.0, zero.longitude, 0.0)
+        assertEquals(0.0, zero.altitude!!, 0.0)
+        assertEquals(false, java.lang.Double.doubleToRawLongBits(zero.latitude) < 0)
+        assertEquals(false, java.lang.Double.doubleToRawLongBits(zero.longitude) < 0)
+        assertEquals(false, java.lang.Double.doubleToRawLongBits(zero.altitude) < 0)
+
+        // Out-of-bounds, missing ref, bad denominator, or missing tag return null.
+        assertEquals(null, ExifLocation.parse("91/1,0/1,0/1", "N", "0/1,0/1,0/1", "E", null, null))
+        assertEquals(null, ExifLocation.parse("0/1,0/1,0/1", "N", "181/1,0/1,0/1", "E", null, null))
+        assertEquals(null, ExifLocation.parse("37/1,46/1,2964/100", "X", "122/1,25/1,984/100", "W", null, null))
+        assertEquals(null, ExifLocation.parse("37/0,46/1,2964/100", "N", "122/1,25/1,984/100", "W", null, null))
+        assertEquals(null, ExifLocation.parse(null, "N", "122/1,25/1,984/100", "W", null, null))
+    }
+
+    /** #3689: MediaStore photoAssets reads EXIF GPS via setRequireOriginal when ACCESS_MEDIA_LOCATION is held,
+     * skips opening other apps' photos without it, reads the app's own photos without it, and survives fallback errors. */
+    @Test fun mediaStorePhotoAssetsReadsExifLocationWithAccessMediaLocationAndOwnership() {
+        val app = RuntimeEnvironment.getApplication()
+        val dir = java.io.File(app.cacheDir, "photos-loc-test")
+        val sfFile = writeExifJpeg(
+            java.io.File(dir, "sf.jpg"),
+            latDms = "37/1,46/1,2964/100", latRef = "N",
+            lonDms = "122/1,25/1,984/100", lonRef = "W",
+            alt = "155/10", altRef = "0",
+        )
+        val deadFile = writeExifJpeg(
+            java.io.File(dir, "dead.jpg"),
+            latDms = "31/1,33/1,3240/100", latRef = "N",
+            lonDms = "35/1,28/1,2352/100", lonRef = "E",
+            alt = "4305/10", altRef = "1",
+        )
+        val noAltFile = writeExifJpeg(
+            java.io.File(dir, "syd.jpg"),
+            latDms = "33/1,52/1,768/100", latRef = "S",
+            lonDms = "151/1,12/1,3348/100", lonRef = "E",
+        )
+        val plainFile = writeExifJpeg(java.io.File(dir, "plain.jpg"))
+        val filesById = mapOf("101" to sfFile, "102" to deadFile, "103" to noAltFile, "104" to plainFile)
+        fun makeRows() = arrayOf(
+            mapOf(
+                MediaStore.Images.Media._ID to 101L, MediaStore.Images.Media.WIDTH to 4, MediaStore.Images.Media.HEIGHT to 4,
+                MediaStore.Images.Media.ORIENTATION to 0, MediaStore.Images.Media.DATE_TAKEN to 1781197624000L,
+                MediaStore.Images.Media.DATE_ADDED to 1781197624L, MediaStore.Images.Media.OWNER_PACKAGE_NAME to "com.other.camera",
+                MediaStore.Images.Media.MIME_TYPE to "image/jpeg", MediaStore.Images.Media.DISPLAY_NAME to "sf.jpg",
+                MediaStore.Images.Media.DATE_MODIFIED to 1781197624L, MediaStore.MediaColumns.IS_FAVORITE to 0,
+                MediaStore.MediaColumns.GENERATION_MODIFIED to 1L,
+            ),
+            mapOf(
+                MediaStore.Images.Media._ID to 102L, MediaStore.Images.Media.WIDTH to 4, MediaStore.Images.Media.HEIGHT to 4,
+                MediaStore.Images.Media.ORIENTATION to 0, MediaStore.Images.Media.DATE_TAKEN to 1781197623000L,
+                MediaStore.Images.Media.DATE_ADDED to 1781197623L, MediaStore.Images.Media.OWNER_PACKAGE_NAME to app.packageName,
+                MediaStore.Images.Media.MIME_TYPE to "image/jpeg", MediaStore.Images.Media.DISPLAY_NAME to "dead.jpg",
+                MediaStore.Images.Media.DATE_MODIFIED to 1781197623L, MediaStore.MediaColumns.IS_FAVORITE to 0,
+                MediaStore.MediaColumns.GENERATION_MODIFIED to 2L,
+            ),
+            mapOf(
+                MediaStore.Images.Media._ID to 103L, MediaStore.Images.Media.WIDTH to 4, MediaStore.Images.Media.HEIGHT to 4,
+                MediaStore.Images.Media.ORIENTATION to 0, MediaStore.Images.Media.DATE_TAKEN to 1781197622000L,
+                MediaStore.Images.Media.DATE_ADDED to 1781197622L, MediaStore.Images.Media.OWNER_PACKAGE_NAME to "com.other.camera",
+                MediaStore.Images.Media.MIME_TYPE to "image/jpeg", MediaStore.Images.Media.DISPLAY_NAME to "syd.jpg",
+                MediaStore.Images.Media.DATE_MODIFIED to 1781197622L, MediaStore.MediaColumns.IS_FAVORITE to 0,
+                MediaStore.MediaColumns.GENERATION_MODIFIED to 3L,
+            ),
+            mapOf(
+                MediaStore.Images.Media._ID to 104L, MediaStore.Images.Media.WIDTH to 4, MediaStore.Images.Media.HEIGHT to 4,
+                MediaStore.Images.Media.ORIENTATION to 0, MediaStore.Images.Media.DATE_TAKEN to 1781197621000L,
+                MediaStore.Images.Media.DATE_ADDED to 1781197621L, MediaStore.Images.Media.OWNER_PACKAGE_NAME to "com.other.camera",
+                MediaStore.Images.Media.MIME_TYPE to "image/jpeg", MediaStore.Images.Media.DISPLAY_NAME to "plain.jpg",
+                MediaStore.Images.Media.DATE_MODIFIED to 1781197621L, MediaStore.MediaColumns.IS_FAVORITE to 0,
+                MediaStore.MediaColumns.GENERATION_MODIFIED to 4L,
+            ),
+        )
+        Media.answer = { p -> Media.project(p, *makeRows()) }
+
+        // 1. Without ACCESS_MEDIA_LOCATION: only owned photo (102) is opened; others return null without opening.
+        val openedWithoutPerm = ArrayList<Uri>()
+        Media.openHandler = { uri, _ ->
+            openedWithoutPerm += uri
+            val file = filesById[uri.lastPathSegment]!!
+            android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+        val withoutPerm = assets().getJSONArray("assets")
+        assertEquals(4, withoutPerm.length())
+        assertEquals(listOf("102"), openedWithoutPerm.map { it.lastPathSegment })
+        assertEquals(true, withoutPerm.getJSONObject(0).isNull("location"))
+        val ownLoc = withoutPerm.getJSONObject(1).getJSONObject("location")
+        assertEquals(31.559, ownLoc.getDouble("latitude"), 1e-4)
+        assertEquals(35.4732, ownLoc.getDouble("longitude"), 1e-4)
+        assertEquals(-430.5, ownLoc.getDouble("altitude"), 1e-3)
+        assertEquals(true, withoutPerm.getJSONObject(2).isNull("location"))
+        assertEquals(true, withoutPerm.getJSONObject(3).isNull("location"))
+
+        // 2. With ACCESS_MEDIA_LOCATION: setRequireOriginal is used and all 3 geotagged photos return location.
+        shadowOf(app.packageManager).getInternalMutablePackageInfo(app.packageName).requestedPermissions =
+            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.ACCESS_MEDIA_LOCATION)
+        shadowOf(app).grantPermissions(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.ACCESS_MEDIA_LOCATION)
+        val openedWithPerm = ArrayList<Uri>()
+        Media.openHandler = { uri, _ ->
+            openedWithPerm += uri
+            val file = filesById[uri.lastPathSegment]!!
+            android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+        val withPerm = assets().getJSONArray("assets")
+        assertEquals(4, withPerm.length())
+        assertEquals(true, openedWithPerm.all { it.getQueryParameter("requireOriginal") == "1" })
+        val sfLoc = withPerm.getJSONObject(0).getJSONObject("location")
+        assertEquals(37.7749, sfLoc.getDouble("latitude"), 1e-4)
+        assertEquals(-122.4194, sfLoc.getDouble("longitude"), 1e-4)
+        assertEquals(15.5, sfLoc.getDouble("altitude"), 1e-3)
+        val sydLoc = withPerm.getJSONObject(2).getJSONObject("location")
+        assertEquals(-33.8688, sydLoc.getDouble("latitude"), 1e-4)
+        assertEquals(151.2093, sydLoc.getDouble("longitude"), 1e-4)
+        assertEquals(true, sydLoc.isNull("altitude"))
+        assertEquals(true, withPerm.getJSONObject(3).isNull("location"))
+
+        // 3. When setRequireOriginal throws UnsupportedOperationException, owned photo falls back to plain uri
+        // while other apps' photos return null without failing the page.
+        Media.openHandler = { uri, _ ->
+            if (uri.getQueryParameter("requireOriginal") == "1") throw UnsupportedOperationException("no original")
+            val file = filesById[uri.lastPathSegment]!!
+            android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
+        }
+        val fallback = assets().getJSONArray("assets")
+        assertEquals(4, fallback.length())
+        assertEquals(true, fallback.getJSONObject(0).isNull("location"))
+        assertEquals(31.559, fallback.getJSONObject(1).getJSONObject("location").getDouble("latitude"), 1e-4)
+        assertEquals(true, fallback.getJSONObject(2).isNull("location"))
+        assertEquals(true, fallback.getJSONObject(3).isNull("location"))
+    }
+
+    /** #3689: AgentLibrary extracts EXIF GPS coordinates on added photos and returns null when absent. */
+    @Test fun agentLibraryExtractsExifLocationOnAddedPhotos() {
+        val app = RuntimeEnvironment.getApplication()
+        Host.isAgent = true
+        val ctx = ExtensionContext(app, "photos")
+        val mod = PhotosModule(ctx)
+        val lib = ReflectionHelpers.callInstanceMethod<AgentLibrary>(mod, "getLibrary")
+        lib.access = "full"
+        lib.assets.add(AgentLibrary.Asset("agent-1", tinyPngBytes(), 1, 1, 1781197620000.0, false, "image/png", "agent-1.png"))
+        val sfFile = ctx.file("app:/tmp/agent-sf.jpg")!!
+        writeExifJpeg(
+            sfFile,
+            latDms = "37/1,46/1,2964/100", latRef = "N",
+            lonDms = "122/1,25/1,984/100", lonRef = "W",
+            alt = "155/10", altRef = "0",
+        )
+        fun call(name: String, args: JSONObject): JSONObject {
+            var out: JSONObject? = null
+            mod.later(name, args, null, Cause("app")) { out = it }
+            return out!!
+        }
+        val tok = call("photoChanges", JSONObject()).getString("token")
+        val id = call("addToPhotoLibrary", JSONObject().put("path", "app:/tmp/agent-sf.jpg")).getString("asset")
+        val list = call("photoAssets", JSONObject().put("limit", 10)).getJSONArray("assets")
+        val addedRow = list.getJSONObject(0)
+        assertEquals(id, addedRow.getString("id"))
+        assertEquals(37.7749, addedRow.getJSONObject("location").getDouble("latitude"), 1e-4)
+        assertEquals(-122.4194, addedRow.getJSONObject("location").getDouble("longitude"), 1e-4)
+        assertEquals(15.5, addedRow.getJSONObject("location").getDouble("altitude"), 1e-3)
+        assertEquals(true, list.getJSONObject(1).isNull("location"))
+
+        val chRow = call("photoChanges", JSONObject().put("since", tok)).getJSONArray("added").getJSONObject(0)
+        assertEquals(id, chRow.getString("id"))
+        assertEquals(37.7749, chRow.getJSONObject("location").getDouble("latitude"), 1e-4)
+    }
+
+    /** #3030: AgentLibrary.add allocates monotonic ids past the highest loaded fixture even when earlier fixtures are missing. */
+    @Test fun agentLibraryAddStartsPastHighestLoadedFixtureNumber() {
+        val app = RuntimeEnvironment.getApplication()
+        val lib = AgentLibrary(app.assets) { n ->
+            if (n == 6) tinyPngBytes() else throw java.io.IOException("missing fixture $n")
+        }
+        lib.access = "full"
+        assertEquals(listOf("agent-6"), lib.assets.map { it.id })
+        val added1 = lib.add(tinyPngBytes(), 100.0) { _, _ -> true }
+        val added2 = lib.add(tinyPngBytes2(), 200.0) { _, _ -> true }
+        assertEquals("agent-7", added1?.id)
+        assertEquals("agent-8", added2?.id)
+        assertEquals(listOf("agent-6", "agent-7", "agent-8"), lib.assets.map { it.id })
     }
 }

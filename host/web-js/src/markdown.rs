@@ -74,12 +74,22 @@ fn initial(plan: &Plan, (resource, steps): &(usize, Vec<Step>)) -> Option<String
 impl Em<'_> {
     pub(super) fn markdown(&mut self, node: u32, e: &str, f: &str, code: &[u8]) {
         // Atom faces and their platform views remain runtime bindings.
-        if self.plan.node(NodesId(node)).bindings.iter().any(|b| {
-            let b = self.plan.binding(b);
-            b.kind == BindingKind::Prop && b.id == PropId::Atoms as u16
-        }) {
+        let props = || {
+            self.plan
+                .node(NodesId(node))
+                .bindings
+                .iter()
+                .map(|b| self.plan.binding(b))
+                .filter(|b| b.kind == BindingKind::Prop)
+        };
+        if props().any(|b| b.id == PropId::Atoms as u16) {
+            let plain = !props()
+                .filter(|b| b.id == PropId::Markup as u16)
+                .last()
+                .and_then(|b| style::literal(self.plan, self.plan.code(b.expr)))
+                .is_some_and(|v| v.as_str() == Some("markdown"));
             let md = self.uses.rt("md");
-            let _ = write!(self.out, "{md}({e},{f},false);");
+            let _ = write!(self.out, "{md}({e},{f},false,{plain});");
             return;
         }
         let path = resource_path(self.plan, code, self.plan.node(NodesId(node)).arm, 0);
@@ -90,7 +100,7 @@ impl Em<'_> {
             self.uses.markdown_paths.insert(path);
         }
         let prepared = source.map(|source| {
-            let pieces = exact_web_capabilities::markdown::pieces(&source, "", "");
+            let pieces = exact_web_capabilities::markdown::pieces(&source, "", "", false);
             self.uses
                 .share('m', serde_json::to_string(&(source, pieces)).unwrap())
         });

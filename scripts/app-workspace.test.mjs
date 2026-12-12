@@ -15,6 +15,7 @@ import { receiptChanges } from './agent-launch.mjs';
 import { pinned } from './test-workspace.mjs';
 import { need, notApplicable } from './coverage.mjs';
 import { spawnSync as appleSpawnSync } from '../host/apple/toolchain.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 // These cases run cargo (the filesystem tool, bakes, locks). A shell whose PATH
 // omits rustup's bin directory still finds it there; without cargo, say so.
@@ -812,6 +813,22 @@ test('a worktree whose target resolves into another checkout is refused', async 
     assert.throws(() => contractCompiler(lane), /another checkout of this repository/);
     mkdirSync(resolve(root, 'private'));
     assertOwnTarget(resolve(root, 'private'), lane);
+    // Missing target directories inside another checkout (and dangling symlinks pointing there) are refused too.
+    assert.throws(() => assertOwnTarget(resolve(main, 'new-target/nested'), lane), /another checkout of this repository/);
+    symlinkSync(resolve(main, 'missing-target'), resolve(lane, 'dangling-target'));
+    assert.throws(() => assertOwnTarget(resolve(lane, 'dangling-target'), lane), /another checkout of this repository/);
+    assertOwnTarget(resolve(root, 'private-missing/sub'), lane);
+    // Cargo's build.build-dir (from env or .cargo/config.toml) is checked the same way.
+    const { scopeAppTarget } = await import('./sweep.mjs');
+    assert.throws(() => assertOwnTarget(resolve(root, 'private'), lane, { CARGO_BUILD_BUILD_DIR: resolve(main, 'missing-build') }), /build directory .* another checkout of this repository/);
+    assert.throws(() => scopeAppTarget({ dir: lane, target: resolve(root, 'private') }, { CARGO_BUILD_BUILD_DIR: resolve(main, 'missing-build') }), /build directory .* another checkout of this repository/);
+    mkdirSync(resolve(lane, '.cargo'), { recursive: true });
+    writeFileSync(resolve(lane, '.cargo/config.toml'), '[build]\nbuild-dir = "../main/cfg-build"\n');
+    assert.throws(() => assertOwnTarget(resolve(root, 'private'), lane, {}), /build directory .* another checkout of this repository/);
+    writeFileSync(resolve(lane, '.cargo/config.toml'), '[build]\nbuild-dir = "{workspace-root}/own-build"\n');
+    assertOwnTarget(resolve(root, 'private'), lane, {});
+    writeFileSync(resolve(lane, '.cargo/config.toml'), '[build]\ntarget-dir = "../main/cfg-target"\n');
+    assert.throws(() => assertOwnTarget(resolve(root, 'private'), lane, {}), /target directory .* another checkout of this repository/);
   } finally {
     if (previousTarget === undefined) delete process.env.CARGO_TARGET_DIR; else process.env.CARGO_TARGET_DIR = previousTarget;
     rmSync(root, { recursive: true, force: true });
@@ -1167,7 +1184,7 @@ test('a gpu/ crate that is not the app\'s GPU module is named, not skipped', asy
     };
     assert.equal(app('field-log-gpu', ['data', 'gpu']).hasGpu, true);
     assert.throws(() => app('my-app-gpu', ['data', 'gpu']).hasGpu, /gpu[/\\]Cargo\.toml: \[package\] name is "my-app-gpu"; it must be "<prefix>-gpu" \(here "field-log-gpu"\), the app's resolved crate prefix followed by "-gpu", because the module's library is found by that name$/);
-    assert.throws(() => app('field-log-gpu', ['data']).hasGpu, /gpu\/Cargo\.toml \(field-log-gpu\) is not a member of the app's Cargo workspace: add "gpu" to its members$/);
+    assert.throws(() => app('field-log-gpu', ['data']).hasGpu, /gpu[/\\]Cargo\.toml \(field-log-gpu\) is not a member of the app's Cargo workspace: add "gpu" to its members$/);
   } finally {
     if (was === undefined) delete process.env.EXACT_APP_DIR; else process.env.EXACT_APP_DIR = was;
     rmSync(scratch, { recursive: true, force: true });
@@ -1440,3 +1457,31 @@ test('rust.data generates host crates over the data crate, composed with app.ts 
     assert.match(read('web/build.rs'), /exact_js_bake::build\(/);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }, 180_000);
+
+test('ensureShells with a saved Mac variant keeps a Linux platform added by namePlatform (#1590)', async () => {
+  const { ensureShells, namePlatform } = await import('./app-shells.mjs');
+  const { readManifest } = await import('./app.mjs');
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-stale-variant-')));
+  const { EXACT_VARIANT, EXACT_VARIANT_APP } = process.env;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({
+      name: 'Notes', app: { id: 'dev.example.notes', name: 'Notes' },
+      host: { macos: {} }, variants: { dev: { idSuffix: '.dev', name: 'Notes Dev' } },
+    }));
+    process.env.EXACT_VARIANT = 'dev';
+    process.env.EXACT_VARIANT_APP = dir;
+    const saved = readManifest(dir, 'notes');
+    const first = ensureShells(dir, saved);
+    assert.deepEqual(first.crates, ['web', 'apple']);
+    namePlatform(dir, 'linux');
+    assert.deepEqual(ensureShells(dir).crates, ['web', 'apple', 'linux']);
+    const after = ensureShells(dir, saved);
+    assert.equal(after.wrote, false);
+    assert.deepEqual(after.crates, ['web', 'apple', 'linux']);
+    assert.equal(existsSync(resolve(first.workspace, 'linux/Cargo.toml')), true);
+  } finally {
+    if (EXACT_VARIANT === undefined) delete process.env.EXACT_VARIANT; else process.env.EXACT_VARIANT = EXACT_VARIANT;
+    if (EXACT_VARIANT_APP === undefined) delete process.env.EXACT_VARIANT_APP; else process.env.EXACT_VARIANT_APP = EXACT_VARIANT_APP;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);

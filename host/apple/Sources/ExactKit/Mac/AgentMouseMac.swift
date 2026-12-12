@@ -9,7 +9,52 @@
 #if os(macOS)
 import AppKit
 
+// A queued NSEvent can be returned through a different wrapper. The agent's
+// negative event number marks this click; window and preserved CG nanoseconds
+// bind the release without relying on object identity or Double round trips.
+struct AgentMouseRelease {
+    nonisolated(unsafe) private static var sequence: Int32 = 0
+    private let number: Int
+    private let window: Int
+    private let timestamp: CGEventTimestamp
+
+    static func nextEventNumber() -> Int {
+        precondition(Thread.isMainThread)
+        sequence = sequence == Int32.max ? 1 : sequence + 1
+        return -Int(sequence)
+    }
+    init?(_ event: NSEvent) {
+        guard event.type == .leftMouseUp, event.eventNumber < 0,
+              let cg = event.cgEvent else { return nil }
+        number = event.eventNumber
+        window = event.windowNumber
+        timestamp = cg.timestamp
+    }
+    func matches(_ event: NSEvent) -> Bool {
+        event.type == .leftMouseUp && event.eventNumber == number
+            && event.windowNumber == window && event.cgEvent?.timestamp == timestamp
+    }
+    func takeQueued(from app: NSApplication) -> NSEvent? {
+        precondition(Thread.isMainThread)
+        guard let pending = app.nextEvent(matching: .leftMouseUp, until: .distantPast,
+                                          inMode: .default, dequeue: false),
+              matches(pending) else { return nil }
+        guard let taken = app.nextEvent(matching: .leftMouseUp, until: .distantPast,
+                                        inMode: .default, dequeue: true) else { return nil }
+        // Revalidate the dequeued wrapper too. If the queue changed between
+        // reads, restore that event without sending a foreign release.
+        guard matches(taken) else { app.postEvent(taken, atStart: true); return nil }
+        return taken
+    }
+}
+
 extension Agent {
+    /// Parse finite `[x, y]` local `at` coordinates from a tap request.
+    static func pointAt(_ req: [String: Any]) -> CGPoint? {
+        guard let raw = req["at"] as? [Double], raw.count == 2, raw.allSatisfy(\.isFinite) else { return nil }
+        return CGPoint(x: raw[0], y: raw[1])
+    }
+
     /// Agent coordinates are relative to the page viewport, including a node
     /// shown in a popover or sheet. AppKit takes points in the receiving window.
     func pointerPoint(_ point: CGPoint, in window: NSWindow) -> NSPoint {
@@ -219,5 +264,50 @@ final class PacedWheel: NSObject {
         timer?.invalidate(); timer = nil
         if PacedWheel.playing === self { PacedWheel.playing = nil }
     }
+}
+
+open class ExactAgentWindow: ExactSessionWindow, DrivenOcclusion {
+    private(set) static var pointerEvent: NSEvent?
+
+    /// An inactive process cannot make its window key. AppKit checks the target
+    /// window's key state when a native table receives a primary button event.
+    static func sendPointerEvent(_ event: NSEvent) {
+        let previous = pointerEvent
+        pointerEvent = event
+        defer { pointerEvent = previous }
+        NSApp.sendEvent(event)
+    }
+
+    public override var isKeyWindow: Bool { (!NSApp.isActive && self === Self.pointerEvent?.window) || super.isKeyWindow }
+
+    /// WebKit reads this public AppKit property when deciding whether to run a
+    /// page's frames and timers. At the driver's reserved level, a covered window
+    /// and its sheets still have live pages; their window-server order never changes.
+    public override var occlusionState: NSWindow.OcclusionState {
+        drivenOcclusion(super.occlusionState)
+    }
+
+    package var physicalOcclusionState: NSWindow.OcclusionState { super.occlusionState }
+}
+
+/// A window whose covered WebKit guests can keep drawing at the driven level.
+package protocol DrivenOcclusion: AnyObject {
+    var physicalOcclusionState: NSWindow.OcclusionState { get }
+}
+
+extension NSWindow {
+    func drivenOcclusion(_ actual: NSWindow.OcclusionState) -> NSWindow.OcclusionState {
+        var parent: NSWindow = self
+        while let over = parent.sheetParent { parent = over }
+        guard parent.level == .agentBehind, isVisible, !isMiniaturized, !NSApp.isHidden else { return actual }
+        return actual.union(.visible)
+    }
+}
+extension Agent {
+    /// Whether this process's windows sit at `NSWindow.Level.agentBehind`: a drive
+    /// on the agent's clock, not activated. Under `--timing platform` the clock and
+    /// presentation are the platform's, which a covered window does not get, so its
+    /// window is ordered in front.
+    public static let windowsBehind = ExactEnv.agentFreezes && !activated
 }
 #endif

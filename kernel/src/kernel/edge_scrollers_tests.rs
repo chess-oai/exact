@@ -168,4 +168,21 @@ fn top_layer_popover_and_hidden_navigation_scroll_targets_do_not_register() {
     .unwrap();
     lay_out(&mut k);
     assert_eq!(registered(&k), [None, None]);
+
+    // A closed `<dialog>` holding a scroller before the owner's real scroller
+    // (even with an authored `display: flex`) is not laid out and never steals
+    // the owner's top or bottom edge registration or receives edge reach margins.
+    let mut k = owner_with(
+        Some(BAND),
+        &[],
+        &[(3, vec![(StyleId::Display, "flex")]), (5, scroller(&[]))],
+        &[(3, 4, scroller(&[]))],
+        &[],
+        None,
+    );
+    k.apply(0, 9, &[prop(3, crate::PropId::SemanticTag, "dialog")])
+        .unwrap();
+    lay_out(&mut k);
+    assert_eq!(registered(&k), [Some(5), Some(5)]);
+    assert!(k.scroll_terms(k.arena.key(slot(&k, 4))).is_none());
 }

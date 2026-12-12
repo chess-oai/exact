@@ -126,3 +126,45 @@ fn a_popover_route_keeps_its_presentation() {
         "a bound presentation is written as it is: {js}"
     );
 }
+
+/// LLP 1127 D1: recognized three-column split roots and middle routes emit
+/// live stack-row markers (`$st`, `$sm`); two-column and non-split plans emit
+/// neither.
+#[test]
+fn triple_split_emits_stack_row_markers_only_for_recognized_three_column_splits() {
+    let triple = contract::compile(
+        "routes nav\n  dashboard \"/\"\n    work \"/work\"\n      detail \"/work/:id\"\n    settings \"/settings\"\n  notfound\ncomponent App\n  view\n    main navigationKey=`${top(nav).id}` navigationBack=\"back\"\n      for e in stack(nav) key=e.id\n        if e.name == \"dashboard\"\n          column navigationKey=`${e.id}` navigationSplit=\"240\"\n            text \"Dashboard\"\n        else if e.name == \"work\"\n          column navigationKey=`${e.id}` navigationSplit=\"280\"\n            text \"Work\"\n        else if e.name == \"settings\"\n          column navigationKey=`${e.id}`\n            text \"Settings\"\n        else\n          column navigationKey=`${e.id}`\n            text \"Detail\"\n",
+    )
+    .unwrap();
+    let out = crate::emit::emit(&triple, false, false).unwrap();
+    assert!(!out.navigation.contains(&"SPLITS"), "{:?}", out.navigation);
+    assert!(out.js.contains(".$st="), "expected root marker: {}", out.js);
+    assert!(
+        out.js.contains(".$sm=[")
+            && out.js.contains("\"work\"")
+            && out.js.contains("\"dashboard\""),
+        "expected middle marker for work/dashboard: {}",
+        out.js
+    );
+    assert!(
+        !out.js.contains(",\"settings\",\"dashboard\"]"),
+        "non-asking sibling must not carry middle marker: {}",
+        out.js
+    );
+
+    let double = contract::compile(
+        "routes nav\n  dashboard \"/\"\n    work \"/work\"\n  notfound\ncomponent App\n  view\n    main navigationKey=`${top(nav).id}` navigationBack=\"back\"\n      for e in stack(nav) key=e.id\n        if e.name == \"dashboard\"\n          column navigationKey=`${e.id}` navigationSplit=\"split\"\n            text \"Dashboard\"\n        else\n          column navigationKey=`${e.id}`\n            text \"Work\"\n",
+    )
+    .unwrap();
+    let out = crate::emit::emit(&double, false, false).unwrap();
+    assert!(
+        !out.js.contains(".$st="),
+        "double split root marker: {}",
+        out.js
+    );
+    assert!(
+        !out.js.contains(".$sm="),
+        "double split middle marker: {}",
+        out.js
+    );
+}

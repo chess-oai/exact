@@ -319,6 +319,7 @@ impl Running {
         now: f64,
         reversing_adjusted_start: Value,
         reversing_shortening: f64,
+        box_size: Option<(f64, f64)>,
     ) -> Running {
         Self::start_with(
             declaration,
@@ -331,7 +332,7 @@ impl Running {
                 if property == Property::Rotate {
                     config.settle_time(-crate::rotation::distance(from, to), velocity.x)
                 } else {
-                    settle_time(config, displacement, velocity)
+                    settle_time(config, property, displacement, velocity, box_size)
                 }
             },
         )
@@ -465,31 +466,27 @@ impl Running {
         let now = self.pending.unwrap_or(now);
         let mut out = match &self.curve {
             Curve::Easing { easing, duration } => {
-                let elapsed = now - self.start;
-                if elapsed < 0.0 {
+                if now < self.start {
                     running_sample(self.from, Value::ZERO, false)
-                } else if elapsed >= *duration {
+                } else if now >= self.end_time() {
                     running_sample(self.to, Value::ZERO, true)
                 } else {
+                    let elapsed = now - self.start;
                     let progress = easing.progress(elapsed / duration);
                     self.sample_active_easing(easing, progress, elapsed, *duration, 1.0)
                 }
             }
             Curve::Spring {
-                config,
-                velocity,
-                settle,
+                config, velocity, ..
             } => {
                 if now < self.start {
                     running_sample(self.from, *velocity, false)
+                } else if now >= self.end_time() {
+                    running_sample(self.to, Value::ZERO, true)
                 } else {
                     let elapsed = now - self.start;
                     let (value, speed) = self.spring_sample(config, *velocity, elapsed);
-                    if elapsed >= *settle {
-                        running_sample(self.to, Value::ZERO, true)
-                    } else {
-                        running_sample(value, speed, false)
-                    }
+                    running_sample(value, speed, false)
                 }
             }
         };
@@ -525,10 +522,12 @@ impl Running {
     }
 
     fn interpolate(&self, progress: f64) -> Value {
-        if self.property == Property::Rotate {
-            crate::rotation::interpolate_axis(self.from, self.to, progress)
-        } else {
-            self.from.lerp(self.to, progress)
+        match self.property {
+            Property::Rotate => crate::rotation::interpolate_axis(self.from, self.to, progress),
+            Property::Visibility => {
+                crate::property::interpolate_visibility(self.from, self.to, progress)
+            }
+            _ => self.from.lerp(self.to, progress),
         }
     }
 
@@ -834,7 +833,34 @@ fn scalar_progress(from: f64, to: f64, current: f64) -> f64 {
 
 /// Seconds until a spring released at `displacement` with `velocity`
 /// settles: the latest of its components' settle times on the sample grid.
-fn settle_time(config: &SpringConfig, displacement: Value, velocity: Value) -> f64 {
+/// For a `translate` whose box size is known, percentage components resolve
+/// against the box so the rest test runs in points rather than percent.
+fn settle_time(
+    config: &SpringConfig,
+    property: Property,
+    displacement: Value,
+    velocity: Value,
+    box_size: Option<(f64, f64)>,
+) -> f64 {
+    if property == Property::Translate {
+        if let Some((width, height)) = box_size {
+            let axes = [
+                (
+                    displacement.x + displacement.z * (width / 100.0),
+                    velocity.x + velocity.z * (width / 100.0),
+                ),
+                (
+                    displacement.y + displacement.w * (height / 100.0),
+                    velocity.y + velocity.w * (height / 100.0),
+                ),
+            ];
+            return axes
+                .into_iter()
+                .filter(|&(d, v)| d != 0.0 || v != 0.0)
+                .map(|(d, v)| config.settle_time(d, v))
+                .fold(0.0, f64::max);
+        }
+    }
     let (d, v) = (displacement.components(), velocity.components());
     (0..4)
         .filter(|&i| d[i] != 0.0 || v[i] != 0.0)

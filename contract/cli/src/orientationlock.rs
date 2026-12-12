@@ -68,7 +68,7 @@ pub(super) fn check(file: &File, app_root: Option<&Path>) -> Result<(), Vec<Comp
     if found.is_empty() {
         return Ok(());
     }
-    let manifest = match app_root.filter(|root| root.join("app.json").is_file()) {
+    let manifest = match app_root.filter(|root| crate::observed_is_file(&root.join("app.json"))) {
         Some(root) => Some(
             Manifest::read(root)
                 .map_err(|message| vec![refusal("app-manifest", message, Span::default())])?,

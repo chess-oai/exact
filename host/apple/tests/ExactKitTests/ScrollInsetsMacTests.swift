@@ -82,7 +82,23 @@ final class ScrollInsetsMacTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(scroll.verticalScroller).frame.minY, band, accuracy: 0.01, "the scroller clears the band alone")
         XCTAssertEqual(scrollTop(), start, accuracy: 0.5, "CSS scrollTop kept")
         ScrollInsetsMac.write(scroll, in: owner, terms: .init(), rows: .init())
-        XCTAssertEqual(scrollTop(), start, accuracy: 0.5, "and kept as the authored inset goes")
+        XCTAssertTrue(scroll.automaticallyAdjustsContentInsets, "AppKit takes over as the authored inset goes")
+        XCTAssertTrue(NSEdgeInsetsEqual(scroll.scrollerInsets, NSEdgeInsetsZero))
+        XCTAssertEqual(scrollTop(), start, accuracy: 0.5, "the handoff keeps CSS scrollTop")
+
+        window.toolbar = NSToolbar(identifier: "inset-test")
+        owner.layoutSubtreeIfNeeded()
+        scroll.tile()
+        let withToolbar = owner.safeAreaInsets.top
+        XCTAssertGreaterThan(withToolbar, band)
+        XCTAssertEqual(scroll.contentInsets.top, withToolbar, accuracy: 0.01, "AppKit follows the toolbar without a write")
+        XCTAssertEqual(try XCTUnwrap(scroll.verticalScroller).frame.minY, withToolbar, accuracy: 0.01)
+        XCTAssertEqual(scrollTop(), start, accuracy: 0.5, "adding the toolbar keeps CSS scrollTop")
+        window.toolbar = nil
+        owner.layoutSubtreeIfNeeded()
+        scroll.tile()
+        XCTAssertEqual(scroll.contentInsets.top, band, accuracy: 0.01)
+        XCTAssertEqual(scrollTop(), start, accuracy: 0.5, "removing the toolbar keeps CSS scrollTop")
 
         // A list that follows its end and rests there rests at its new end
         node.props["scrollFollowEnd"] = "true"
@@ -90,6 +106,7 @@ final class ScrollInsetsMacTests: XCTestCase {
         scroll.contentView.scroll(to: NSPoint(x: 0, y: end()))
         scroll.reflectScrolledClipView(scroll.contentView)
         ScrollInsetsMac.write(scroll, in: owner, terms: .init(keyboard: [0, 0, 200, 0]), rows: .init())
+        XCTAssertFalse(scroll.automaticallyAdjustsContentInsets, "an Exact obstruction takes back the insets")
         XCTAssertEqual(scroll.contentInsets.bottom, 200, accuracy: 0.01)
         XCTAssertEqual(scroll.contentView.bounds.origin.y, end(), accuracy: 0.5, "at its end under the keyboard")
     }

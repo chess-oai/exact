@@ -90,7 +90,7 @@ test('macOS drive rebuilds give the Apple builder its Cargo target and name the 
   `);
 });
 
-test('iOS drive rebuilds name the setting the simulator launch receives', () => {
+test('iOS drive rebuilds preserve a separately given plain setting alongside SIMCTL_CHILD_*', () => {
   checkSpawns(['API_TOKEN', 'SESSION'], `
     process.env.API_TOKEN = 'build-only';
     process.env.SESSION = 'from-shell';
@@ -102,7 +102,7 @@ test('iOS drive rebuilds name the setting the simulator launch receives', () => 
     assert.equal(calls[0].env.API_TOKEN, 'build-only');
     assert.equal(calls[0].env.SESSION, 'from-shell');
     assert.equal(calls[0].env.SIMCTL_CHILD_SESSION, 'from-launch');
-    assert.equal(calls[0].env.EXACT_LAUNCH_OMIT, 'SESSION');
+    assert.equal(calls[0].env.EXACT_LAUNCH_OMIT, undefined);
   `);
 });
 
@@ -138,7 +138,7 @@ test.each(['macos', 'windows'])('a %s drive rebuild keeps launch settings under 
 
 test.each([
   ['macOS --run', ['--run'], 'development', 'API_TOKEN,CARGO_TARGET_DIR'],
-  ['iOS simulator', ['--ios'], 'development', 'API_TOKEN'],
+  ['iOS simulator', ['--ios'], 'development', ''],
   ['--release', ['--release'], 'development', ''],
   ['--distribution', ['--distribution'], 'development', ''],
   ['--appstore', ['--appstore'], 'development', ''],
@@ -191,6 +191,82 @@ test.each(['macos', 'ios'])('a plan-only %s bake names omissions only when bakin
     assert.ok(isDeepStrictEqual(calls[0].env, bakeTool.options().env), 'Cargo received a different environment');
     assert.equal(calls[1].env.CARGO_TARGET_DIR, resolve(dir, 'target'));
     assert.equal(calls[1].env.API_TOKEN, 'from-shell');
-    assert.equal(calls[1].env.EXACT_LAUNCH_OMIT, platform === 'macos' ? 'API_TOKEN,CARGO_TARGET_DIR' : 'API_TOKEN');
+    assert.equal(calls[1].env.EXACT_LAUNCH_OMIT, platform === 'macos' ? 'API_TOKEN,CARGO_TARGET_DIR' : undefined);
   `);
+});
+
+test('Windows driveBuildEnv strips inherited lowercase EXACT_LAUNCH_OMIT under production trust', () => {
+  const app = { manifest: { env: [launch('API_TOKEN')] } };
+  const built = driveBuildEnv(app, { API_TOKEN: 'from-shell', exact_launch_omit: 'API_TOKEN' }, {}, { windows: true });
+  assert.equal(Object.keys(built).some(k => k.toUpperCase() === 'EXACT_LAUNCH_OMIT'), false);
+  assert.equal(built.API_TOKEN, 'from-shell');
+});
+
+test('planOverride does not reuse an override baked with an empty env value after the variable is unset', async () => {
+  const { createHash } = await import('node:crypto');
+  const { mkdirSync, utimesSync, writeFileSync: write } = await import('node:fs');
+  const { dirname } = await import('node:path');
+  const { appleArtifacts } = await import('../host/apple/build.mjs');
+  const { overrideDir, planOverride, planSources } = await import('./agent-build.mjs');
+  const { redactSetting } = await import('../js/bake/src/__exact_env.mjs');
+  withApp([launch('API_TOKEN')], dir => {
+    write(resolve(dir, '.env'), 'API_TOKEN=from-dotenv\n');
+    const app = resolveApp(dir), paths = appleArtifacts(app);
+    const receipt = resolve(paths.products, 'receipt.json');
+    mkdirSync(dirname(receipt), { recursive: true });
+    write(receipt, JSON.stringify({ target: paths.target, build: { trust: 'development' } }));
+    const odir = overrideDir('macos', app);
+    mkdirSync(odir, { recursive: true });
+    const receiptSha = createHash('sha256').update(JSON.stringify({ target: paths.target, build: { trust: 'development' } })).digest('hex');
+    write(resolve(odir, 'app.plan'), 'plan');
+    write(resolve(odir, 'app.hbc'), 'hbc');
+    write(resolve(odir, 'app.module.json'), JSON.stringify({ env: { API_TOKEN: redactSetting({ value: '', source: 'environment', launch: true }) } }));
+    const contractPath = resolve(dir, 'app.contract');
+    write(resolve(odir, 'override.json'), JSON.stringify({ version: 1, receipt: receiptSha, sources: planSources(app), changed: [contractPath] }));
+    const state = { receipt, changed: [contractPath], missing: false };
+    const baseEnv = { ...process.env };
+    delete baseEnv.API_TOKEN;
+    // While API_TOKEN="" is set, launch provides it so override is reusable.
+    assert.ok(planOverride('macos', app, state, undefined, { ...baseEnv, API_TOKEN: '' }, { API_TOKEN: '' }));
+    // Once API_TOKEN is unset, .env gives from-dotenv instead of "", so the override must not be reused.
+    assert.equal(planOverride('macos', app, state, undefined, baseEnv, {}), null);
+  });
+});
+
+test('build-linux names launch omissions in development and clears them in production', async () => {
+  const { copyFileSync, mkdirSync, readFileSync, writeFileSync: write } = await import('node:fs');
+  const { delimiter } = await import('node:path');
+  const exactRoot = resolve(import.meta.dir, '..');
+  withApp([launch('API_TOKEN')], dir => {
+    mkdirSync(resolve(dir, 'linux/src'), { recursive: true });
+    write(resolve(dir, 'linux/Cargo.toml'), '[package]\nname = "launch-probe-linux"\nversion = "0.1.0"\nedition = "2021"\n');
+    write(resolve(dir, 'linux/src/main.rs'), 'fn main() {}\n');
+    const patch = (name, sub) => `${name} = { path = ${JSON.stringify(resolve(exactRoot, 'vendor', sub))} }`;
+    write(resolve(dir, 'Cargo.toml'), `[workspace]\nmembers = ["linux"]\nresolver = "2"\n[patch.crates-io]\n${patch('accesskit_windows', 'accesskit-windows')}\n${patch('taffy', 'taffy')}\n${patch('parley', 'parley')}\n${patch('fontique', 'fontique')}\n${patch('wgpu-hal', 'wgpu-hal')}\n`);
+    write(resolve(dir, 'Cargo.lock'), 'version = 4\n');
+    copyFileSync(resolve(exactRoot, 'rust-toolchain.toml'), resolve(dir, 'rust-toolchain.toml'));
+    const tools = resolve(dir, 'bin'), record = resolve(dir, 'cargo-env.json');
+    mkdirSync(tools);
+    write(resolve(tools, 'cargo'), `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+if (process.argv[2] === 'metadata') { console.log(JSON.stringify({ packages: [] })); process.exit(0); }
+writeFileSync(${JSON.stringify(record)}, JSON.stringify({ EXACT_LAUNCH_OMIT: process.env.EXACT_LAUNCH_OMIT ?? null, API_TOKEN: process.env.API_TOKEN ?? null }));
+process.exit(1);
+`, { mode: 0o755 });
+    const runLinux = extra => spawnSync(process.execPath, ['scripts/build-linux.mjs', dir], {
+      cwd: exactRoot, encoding: 'utf8',
+      env: { ...process.env, PATH: tools + delimiter + process.env.PATH, EXACT_APP_DIR: dir, CARGO_TARGET_DIR: resolve(dir, 'target'), EXACT_BUN_LOADED: '', API_TOKEN: 'from-shell', ...extra },
+    });
+    runLinux({ EXACT_UPDATE_TRUST: 'development' });
+    assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')), { EXACT_LAUNCH_OMIT: 'API_TOKEN', API_TOKEN: 'from-shell' });
+    runLinux({ EXACT_UPDATE_TRUST: 'production', EXACT_LAUNCH_OMIT: 'API_TOKEN' });
+    assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')), { EXACT_LAUNCH_OMIT: null, API_TOKEN: 'from-shell' });
+  });
+});
+
+test('hermes-android formatSpawnFailure reports spawn error, signal, and exit status', async () => {
+  const { formatSpawnFailure } = await import('./hermes-android.mjs');
+  assert.match(formatSpawnFailure('tar failed', { error: new Error('spawn ENOENT') }), /tar failed \(spawn ENOENT\)/);
+  assert.match(formatSpawnFailure('tar failed', { signal: 'SIGKILL' }), /tar failed \(signal SIGKILL\)/);
+  assert.match(formatSpawnFailure('tar failed', { status: 2 }), /tar failed \(exit 2\)/);
 });

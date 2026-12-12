@@ -33,7 +33,7 @@ component NativeViewsScreen
           header
             text "Insets reference"
           for r in ["automatic", "none", "safe-area", "layout-margins", "readable-content"] key=r
-            button press=choose(r) aria-pressed=(reference == r) testId=`sa-native-reference-${r}`
+            button press=choose(r) role="radio" aria-checked=(reference == r) testId=`sa-native-reference-${r}`
               text r
           footer
             text "The rows inset from the region chosen; on the closed iPhone Duo the safe area's 84 points beside the strip show the difference."
@@ -50,5 +50,4 @@ component NativeViewsScreen
           row
             iframe src="/frames/safe-area.html" height=160 flex=1 testId="sa-native-web"
       // The text area stands on the route's foot, where it reaches; inside the list the list's inset would take the band
-      // exact-accept lower-list-beside-fixed
       textarea id="sa-native-area" value=note input=write aria-label="Note" height=88 padding=12 background-color="-exact-secondary-background" testId="sa-native-area"

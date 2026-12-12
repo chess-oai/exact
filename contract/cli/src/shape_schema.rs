@@ -18,27 +18,13 @@ pub(crate) fn tool_inputs(file: &mut File, shapes: &HashMap<String, ShapeDecl>) 
         shapes: &HashMap<String, ShapeDecl>,
         out: &mut Vec<Value>,
     ) {
-        for stmt in body {
-            let args = match stmt {
-                Stmt::Send { source, args, .. } if source == &module.name => args,
-                Stmt::If {
-                    then, otherwise, ..
-                } => {
-                    walk(then, module, shapes, out);
-                    walk(otherwise, module, shapes, out);
-                    continue;
-                }
-                Stmt::Match { some, none, .. } => {
-                    walk(&some.1, module, shapes, out);
-                    walk(none, module, shapes, out);
-                    continue;
-                }
-                Stmt::Call { body, .. } => {
-                    walk(body, module, shapes, out);
-                    continue;
-                }
-                _ => continue,
+        for stmt in Stmt::walk(body) {
+            let Stmt::Send { source, args, .. } = stmt else {
+                continue;
             };
+            if source != &module.name {
+                continue;
+            }
             let named = |args: &[Expr], name: &str| {
                 args.iter().find_map(|arg| match arg {
                     Expr::NamedArg(n, value, _) if n == name => Some(value.as_ref().clone()),

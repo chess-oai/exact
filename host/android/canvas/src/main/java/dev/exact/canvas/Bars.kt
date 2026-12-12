@@ -3,6 +3,7 @@ package dev.exact.canvas
 import android.graphics.Bitmap
 import android.graphics.fonts.Font
 import android.view.Gravity
+import android.view.PointerIcon
 import android.view.View
 import android.widget.FrameLayout
 import java.nio.IntBuffer
@@ -46,10 +47,21 @@ internal class Bars(
     private val panes = arrayOf(pane(activity, TOP), pane(activity, BOTTOM))
 
     private fun pane(activity: ExactActivity, which: Int): Pane {
-        val pane = Pane(activity, faces, { action, x, y, tool -> Exact.bar(which, action, x, y, tool) }, null, picture)
+        val pane = Pane(
+            activity, faces,
+            { action, x, y, tool -> Exact.bar(which, action, x, y, tool) },
+            null,
+            picture,
+            { x, y, pen, left, at -> Hover.bar(which, x, y, pen, left, at) },
+        )
         pane.visibility = View.INVISIBLE
         layer.addView(pane, FrameLayout.LayoutParams(0, 0).apply { gravity = Gravity.TOP or Gravity.LEFT })
         return pane
+    }
+
+    /** Show exact2's resolved [PointerIcon] on the bar panes. */
+    fun pointerIcon(icon: PointerIcon?) {
+        for (pane in panes) pane.pointerIcon = icon
     }
 
     /** exact2's statement of its bars ([Native.bars]). */

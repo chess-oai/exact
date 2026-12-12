@@ -273,13 +273,12 @@ fn declared_view(
 
 /// The nearest `package.json` above `app_root`: its `dependencies`' names.
 pub(crate) fn dependencies(app_root: &Path) -> Vec<String> {
-    let Some(text) = app_root
+    let Some(json) = app_root
         .ancestors()
-        .find_map(|dir| std::fs::read_to_string(dir.join("package.json")).ok())
+        .find_map(|dir| read(&dir.join("package.json")))
     else {
         return Vec::new();
     };
-    let json: Value = serde_json::from_str(&text).unwrap_or_default();
     (json["dependencies"].as_object())
         .map(|deps| deps.keys().cloned().collect())
         .unwrap_or_default()
@@ -290,7 +289,7 @@ pub(crate) fn package_dir(app_root: &Path, name: &str) -> Option<PathBuf> {
     app_root
         .ancestors()
         .map(|a| a.join("node_modules").join(name))
-        .find(|candidate| candidate.join("package.json").is_file())
+        .find(|candidate| crate::observed_is_file(&candidate.join("package.json")))
 }
 
 pub(crate) fn is_exact_json(path: &str) -> bool {
@@ -349,6 +348,73 @@ pub(crate) fn export<'a>(exports: &'a Value, key: &str) -> Option<&'a str> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime_sec: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+fn json_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, (FileStamp, Value)>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, (FileStamp, Value)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 pub(crate) fn read(path: &Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    if crate::sources::parse_cache::disabled() {
+        return serde_json::from_str(&crate::observed_read_to_string(path).ok()?).ok();
+    }
+    crate::observe_file(path);
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let stamp = FileStamp::of(&meta);
+    let racy_safe = stamp
+        .mtime
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age >= std::time::Duration::from_secs(2));
+    if racy_safe {
+        if let Ok(guard) = json_cache().lock() {
+            if let Some((prev, value)) = guard.get(path) {
+                if *prev == stamp {
+                    return Some(value.clone());
+                }
+            }
+        }
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    if let Ok(mut guard) = json_cache().lock() {
+        if guard.len() >= 512 && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (stamp, value.clone()));
+    }
+    Some(value)
 }

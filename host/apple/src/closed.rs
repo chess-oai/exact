@@ -61,28 +61,32 @@ pub(in crate::host) fn fixed_frame_parent(
     }
 }
 
-pub(in crate::host) fn fixed_props(
+/// What `fixedHost` / `fixedHidden` depend on, compared without allocation across layouts.
+pub(in crate::host) type FixedState = (Option<exact_kernel::FixedContainingBlock>, ViewId, bool);
+
+pub(in crate::host) fn fixed_state(
     node: &exact_kernel::NodeRef<'_>,
     kernel: &exact_kernel::Kernel,
-) -> (Option<String>, Option<String>) {
+) -> FixedState {
+    let cb = node.fixed_containing_block();
+    let hidden = cb.is_some()
+        && kernel
+            .arena()
+            .flags(node.key.index)
+            .has(exact_kernel::NodeFlags::HIDDEN);
+    (cb, node.parent.unwrap_or(0), hidden)
+}
+
+pub(in crate::host) fn fixed_props_from(state: FixedState) -> (Option<String>, Option<String>) {
     use exact_kernel::FixedContainingBlock as Cb;
-    let parent = node.parent.unwrap_or(0);
-    let host = match node.fixed_containing_block() {
+    let (cb, parent, hidden) = state;
+    let host = match cb {
         Some(Cb::Viewport) => Some(format!("viewport:{parent}")),
         Some(Cb::Block(cb)) => Some(format!("block:{cb}:{parent}")),
         Some(Cb::Ancestor(cb)) => Some(format!("cb:{cb}:{parent}")),
         None => None,
     };
-    let hidden = host
-        .as_ref()
-        .filter(|_| {
-            kernel
-                .arena()
-                .flags(node.key.index)
-                .has(exact_kernel::NodeFlags::HIDDEN)
-        })
-        .map(|_| "true".into());
-    (host, hidden)
+    (host, hidden.then(|| "true".into()))
 }
 
 pub(in crate::host) fn fixed_elsewhere(node: &exact_kernel::NodeRef<'_>, owner: ViewId) -> bool {

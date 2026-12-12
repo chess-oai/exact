@@ -210,7 +210,7 @@ final class ContextMenuMacTests: XCTestCase {
         ]))
         try XCTUnwrap(windows.last).orderFrontRegardless()
         var heard: [UInt32] = [], pressed: [UInt32] = []
-        p.onClipboard = { id, kind, _ in if kind == 10 { heard.append(id) } }
+        p.onClipboard = { id, kind, _ in if kind == 10 { p.defaultPrevented = true; heard.append(id) } }
         p.onPress = { pressed.append($0) }
         for request: [String: Any] in [["id": NSNumber(value: 81), "contextmenu": true], ["id": NSNumber(value: 81), "modifiers": "Control"]] {
             let reply = agent.tap(request)
@@ -271,7 +271,7 @@ final class ContextMenuMacTests: XCTestCase {
         while !heard.contains("pick 4") && Date() < deadline { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
         XCTAssertTrue(tracked)
         XCTAssertEqual(heard, ["key ContextMenu", "context", "pick 4"])
-        XCTAssertEqual(sample.prefix(5).compactMap(Double.init), [60, 15, 0, 0, 0])
+        XCTAssertEqual(sample.prefix(5).compactMap(Double.init), [60, 15, -1, 0, 0])
         XCTAssertEqual(sample.dropFirst(7).prefix(2).compactMap(Double.init), [80, 35])
     }
 
@@ -532,7 +532,10 @@ final class ContextMenuMacTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(source))
         var heard = 0, prevent = true
         p.onKey = { _, _ in p.defaultPrevented = prevent }
-        p.onClipboard = { _, _, _ in heard += 1; p.defaultPrevented = true }
+        p.onClipboard = { _, _, line in
+            XCTAssertEqual(line.components(separatedBy: ",")[2], "-1", "keyboard context menu has no mouse button pressed")
+            heard += 1; p.defaultPrevented = true
+        }
         XCTAssertTrue(p.routeKey(contextKey(window), focused: true))
         XCTAssertEqual(heard, 0, "a key handler cancelled the default")
         prevent = false
@@ -774,14 +777,14 @@ final class ContextMenuMacTests: XCTestCase {
         // menu raises, so it is asked only where it offers show menu.
         if try offered(links[0]).contains("AXShowMenu") { XCTAssertTrue(links[0].accessibilityPerformShowMenu()) }
         XCTAssertEqual(heard, [1, 82])
-        XCTAssertEqual(samples.first?.prefix(5).compactMap(Double.init), [60, 15, 0, 0, 0], "the node's middle, no button held")
+        XCTAssertEqual(samples.first?.prefix(5).compactMap(Double.init), [60, 15, -1, 0, 0], "the node's middle, no button pressed")
         XCTAssertEqual(samples.first?.dropFirst(7).prefix(2).compactMap(Double.init), [80, 35])
         let rect = links[0].accessibilityFrame(), window = try XCTUnwrap(windows.last)
         let middle = p.client(window.convertFromScreen(NSRect(x: rect.midX, y: rect.midY, width: 0, height: 0)).origin)
         if samples.count > 1 {
             XCTAssertEqual(Double(samples[1][7]) ?? 0, Double(middle.x), accuracy: 1, "the run's middle")
             XCTAssertEqual(Double(samples[1][8]) ?? 0, Double(middle.y), accuracy: 1)
-            XCTAssertEqual(samples[1][3...4].compactMap(Double.init), [0, 0])
+            XCTAssertEqual(samples[1][2...4].compactMap(Double.init), [-1, 0, 0])
         }
         p.apply(wireBatch([["op": "props", "id": 1, "set": ["disabled": "true"]]]))
         XCTAssertEqual(try offered(source), ["AXPress"], "a disabled node hears no contextmenu")
@@ -840,7 +843,7 @@ final class ContextMenuMacTests: XCTestCase {
         if try offered(list).contains("AXShowMenu") { XCTAssertTrue(list.accessibilityPerformShowMenu()) }
         if try offered(docs).contains("AXShowMenu") { XCTAssertTrue(docs.accessibilityPerformShowMenu()) }
         XCTAssertEqual(heard, [20, 8, 102])
-        XCTAssertEqual(samples.first?.prefix(5).compactMap(Double.init), [60, 20, 0, 0, 0], "the button's middle in its row, no button held")
+        XCTAssertEqual(samples.first?.prefix(5).compactMap(Double.init), [60, 20, -1, 0, 0], "the button's middle in its row, no button pressed")
         XCTAssertEqual(samples.first?.dropFirst(7).prefix(2).compactMap(Double.init), [240, 40])
         // The run's middle, where Chrome's request lands on an inline element.
         func middle(_ element: NSAccessibilityElement) -> NSPoint {
@@ -850,7 +853,7 @@ final class ContextMenuMacTests: XCTestCase {
         for (sample, element) in zip(samples.dropFirst(), [list, docs]) where sample.count > 7 {
             XCTAssertEqual(Double(sample[7]) ?? 0, Double(middle(element).x), accuracy: 1, "the run's middle")
             XCTAssertEqual(Double(sample[8]) ?? 0, Double(middle(element).y), accuracy: 1)
-            XCTAssertEqual(sample[3...4].compactMap(Double.init), [0, 0])
+            XCTAssertEqual(sample[2...4].compactMap(Double.init), [-1, 0, 0])
         }
         // The ContextMenu key at the focused link run takes the same walk.
         heard = []; samples = []
@@ -858,6 +861,7 @@ final class ContextMenuMacTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(key))
         XCTAssertTrue(p.routeKey(contextKey(window), focused: true))
         XCTAssertEqual(heard, [102], "the span run's, as on the web")
+        XCTAssertEqual(samples.first?[2...4].compactMap(Double.init), [-1, 0, 0])
         XCTAssertEqual(Double(samples.first?[7] ?? "") ?? 0, Double(middle(docs).x), accuracy: 1)
         // The key at a link run whose paragraph answers runs the paragraph's
         // at the run's middle, as Chrome's at the focused element's box (it
@@ -1114,6 +1118,7 @@ final class ContextMenuMacTests: XCTestCase {
         var heard: [String] = [], sample: [String] = []
         p.onClipboard = { id, kind, line in
             guard kind == 10 else { return }
+            p.defaultPrevented = true
             heard.append("contextmenu \(id)")
             sample = line.components(separatedBy: ",")
         }

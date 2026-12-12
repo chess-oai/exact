@@ -24,10 +24,13 @@ final class TitleRowTapMacTests: XCTestCase {
           state below = 0
           state doubles = 0
           state painted = 0
+          state plain = 0
           action pressTop
             top = top + 1
           action pressPainted
             painted = painted + 1
+          action pressPlain
+            plain = plain + 1
           action pressBelow
             below = below + 1
           action double
@@ -40,6 +43,7 @@ final class TitleRowTapMacTests: XCTestCase {
                 box dblclick=double testId="listener" width=120 height=30 align-items="center" justify-content="center"
                   box testId="inside" width=40 height=20
                 box app-region="no-drag" testId="fixed" width=24 height=22
+                box press=pressPlain testId="painted-plain" width=40 height=20 background-color="-exact-fill"
                 box app-region="no-drag" press=pressPainted testId="painted" width=40 height=20 background-color="#34a853"
                 button press=pressTop testId="right"
                   text `right ${top}`
@@ -173,33 +177,55 @@ final class TitleRowTapMacTests: XCTestCase {
         XCTAssertNil(reply["error"], "\(reply)", line: line)
     }
 
-    func testAHeldContactRefusesAMoveFromUnderEitherTitleBar() throws {
+    private func waitForMovingRegion(_ window: NSWindow, at point: NSPoint, expected: Bool) -> Bool {
+        let end = Date().addingTimeInterval(2)
+        repeat {
+            window.displayIfNeeded()
+            if TitleBarAreaMac.movingRegion(of: window) != nil,
+               TitleBarAreaMac.windowServerMoves(window, at: point) == expected { return true }
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        } while Date() < end
+        return TitleBarAreaMac.movingRegion(of: window) != nil && TitleBarAreaMac.windowServerMoves(window, at: point) == expected
+    }
+
+    func testAHeldContactRefusesAMoveFromPlainBoxAndAllowsNoDragUnderEitherTitleBar() throws {
         for overlay in [false, true] {
             let (window, session) = try mount(overlay: overlay)
             defer { window.close(); session.destroy() }
+            let plain = try node("painted-plain", in: session)
             let painted = try node("painted", in: session)
-            let middle = center(painted)
+            let plainMiddle = center(plain)
+            let paintedMiddle = center(painted)
             // AppKit computes the moving region when it displays the window.
-            let end = Date().addingTimeInterval(2)
-            repeat {
-                window.displayIfNeeded()
-                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
-            } while !TitleBarAreaMac.windowServerMoves(window, at: middle) && Date() < end
+            XCTAssertTrue(waitForMovingRegion(window, at: plainMiddle, expected: true), "overlay \(overlay): plain painted box stays in the moving region")
             guard TitleBarAreaMac.movingRegion(of: window) != nil else {
                 throw XCTSkip("AppKit keeps no record of the region that moves the window in the form read here")
             }
 
             XCTAssertFalse(TitleBarAreaMac.windowServerMoves(window, at: center(try node("left", in: session))), "the platform's button is a control, out of the region")
+            XCTAssertFalse(TitleBarAreaMac.windowServerMoves(window, at: paintedMiddle), "overlay \(overlay): an app-region=no-drag box is excluded from the moving region")
+
+            // Hit testing still reaches the painted no-drag box, never the invisible cutout control behind the page.
+            let frame = try XCTUnwrap(window.contentView?.superview)
+            let hit = try XCTUnwrap(frame.hitTest(paintedMiddle))
+            XCTAssertTrue(hit === painted || hit.isDescendant(of: painted), "overlay \(overlay): hit \(hit), not \(painted)")
 
             let agent = session.agentInstance
-            step(agent, "down", ["id": Int(painted.id)])
-            XCTAssertTrue(painted.pressed)
+            // A painted box with no `app-region="no-drag"` still refuses a drag under the title bar.
+            step(agent, "down", ["id": Int(plain.id)])
+            XCTAssertTrue(plain.pressed)
             let refused = agent.tap(["phase": "move", "dx": 12])
             XCTAssertEqual(refused["refused"] as? String, "window-drag", "overlay \(overlay), \(refused)")
             XCTAssertNotNil(refused["error"])
-            XCTAssertFalse(painted.pressed)
+            XCTAssertFalse(plain.pressed)
             step(agent, "up")
-            XCTAssertEqual(try paintedPresses(session), 0, "the release presses nothing, as after a person's drag moved the window")
+            XCTAssertEqual(try presses("plain", in: session), 0, "the release presses nothing, as after a person's drag moved the window")
+
+            // An `app-region="no-drag"` box under either title bar takes its own held drag.
+            step(agent, "down", ["id": Int(painted.id)])
+            XCTAssertTrue(painted.pressed)
+            step(agent, "move", ["dx": 12])
+            step(agent, "up")
 
             let below = try node("painted-below", in: session)
             XCTAssertLessThan(center(below).y, window.contentLayoutRect.maxY)
@@ -351,6 +377,10 @@ final class TitleRowTapMacTests: XCTestCase {
         let fixed = try node("fixed")
         let fixedPoint = fixed.convert(NSPoint(x: fixed.bounds.midX, y: fixed.bounds.midY), to: nil)
         XCTAssertTrue(TitleBarAreaMac.takesRelease(of: try event(.leftMouseDown, at: fixedPoint, clicks: 2), at: fixed))
+        let plain = try node("painted-plain")
+        let plainPoint = plain.convert(NSPoint(x: plain.bounds.midX, y: plain.bounds.midY), to: nil)
+        XCTAssertTrue(TitleBarAreaMac.takesRelease(of: try event(.leftMouseDown, at: plainPoint, clicks: 2), at: plain),
+                      "a painted pressable that declares no region takes its second click's release too")
         XCTAssertEqual(window.frame, frame)
         XCTAssertFalse(window.isMiniaturized)
 

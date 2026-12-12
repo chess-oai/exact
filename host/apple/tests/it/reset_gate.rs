@@ -174,14 +174,7 @@ fn held_calls(sources: &Path) -> BTreeMap<String, String> {
                 .min_by_key(|f| f.body.1 - f.body.0)
         };
         let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-        for guard in [
-            "holds()",
-            "enter()",
-            "post(done:",
-            "post(count:",
-            "post(layout:",
-            "post(prepare:",
-        ] {
+        for guard in ["holds()", "enter()"] {
             for at in find_all(&src, guard) {
                 if at > 0 && ident(src[at - 1]) {
                     continue;
@@ -198,6 +191,34 @@ fn held_calls(sources: &Path) -> BTreeMap<String, String> {
                 {
                     held.entry(f.sig.clone())
                         .or_insert(format!("{where_}: {guard}"));
+                }
+            }
+        }
+        // Any `Runtime.post` or `Runtime.postWithTopLayer` call with a `done:`
+        // completion holds the runtime regardless of which optional leading
+        // parameters (`count:`, `layout:`, `isFill:`, `prepare:`) are passed.
+        for call in ["post(", "postWithTopLayer("] {
+            for at in find_all(&src, call) {
+                if at > 0 && ident(src[at - 1]) {
+                    continue;
+                }
+                if at > 0 && src[at - 1] == b'.' && !src[..at].ends_with(b"self.") {
+                    continue;
+                }
+                let open = at + call.len() - 1;
+                let shut = close(&src, open, b'(', b')');
+                let args = &src[open..=shut.min(src.len() - 1)];
+                if !find_all(args, "done:")
+                    .into_iter()
+                    .any(|i| i == 0 || !ident(args[i - 1]))
+                {
+                    continue;
+                }
+                if let Some(f) = innermost(at).filter(|f| {
+                    !f.sig.starts_with("post(") && !f.sig.starts_with("postWithTopLayer(")
+                }) {
+                    held.entry(f.sig.clone())
+                        .or_insert(format!("{where_}: {call}done:)"));
                 }
             }
         }
@@ -336,6 +357,12 @@ fn the_scan_reads_each_holding_form_and_no_other() {
     package func later(_ calls: [(Runtime) -> Batch], done: @escaping (Batch) -> Void) { post(count: calls.count, done: done) { calls[$0](self) } }
     package func pump(now: Double, done: @escaping (Batch) -> Void) { post(prepare: capture, done: done) { read(exact_pump(rt, now)) } }
     package func still(now: Double, done: @escaping (Batch) -> Void) { post(layout: true, done: done) { read(exact_tick(rt)) } }
+    package func fill(_ bytes: Data, done: @escaping (Batch) -> Void) { post(isFill: true, done: done) { read(exact_fill(rt)) } }
+    package func postWithTopLayer(caller: String = #function, layout: Bool = false, done: @escaping (Batch) -> Void, _ body: @escaping () -> Batch) {
+        post(caller: caller, layout: layout, done: done) { _ in body() }
+    }
+    package func covered(done: @escaping (Batch) -> Void) { postWithTopLayer(layout: true, done: done) { read(exact_covers(rt)) } }
+    package func unguarded(_ req: Int) -> Int { post(req) }
     package func generic<T>(_ x: T) -> Batch {
         return self.on {
             read(exact_g(rt))
@@ -372,6 +399,8 @@ extension ExactSession {
         [
             "admitted()",
             "controlTextChanged()",
+            "covered(done:)",
+            "fill(_:done:)",
             "frame(now:)",
             "generic(_:)",
             "later(_:done:)",

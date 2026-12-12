@@ -634,8 +634,8 @@ chromeTest('focus blur during flush or route projection keeps FIFO order and fre
 
       // Disabling focused field A whose blur calls focus("B") must deliver focusout A before focus B / focusin B.
       const box = rt.h(root, 'div', 0, { id: 'focus-box' }, 0);
-      rt.on(box, 'focusin', rt.act(ev => { ancestorFocused = true; focusOrder.push(`focusin ${ev[0]}`); }, ['{s?s}']), rt.onFocusWithin);
-      rt.on(box, 'focusout', rt.act(ev => { ancestorFocused = false; focusOrder.push(`focusout ${ev[0]}`); }, ['{s?s}']), rt.onFocusWithin);
+      rt.on(box, 'focusin', rt.act(ev => { ancestorFocused = true; focusOrder.push(`focusin ${ev[0]}`); }, ['{s?sb}']), rt.onFocusWithin);
+      rt.on(box, 'focusout', rt.act(ev => { ancestorFocused = false; focusOrder.push(`focusout ${ev[0]}`); }, ['{s?sb}']), rt.onFocusWithin);
       fieldA = rt.h(box, 'input', 0, { id: 'A' }, 0);
       rt.P(fieldA, 'disabled', () => (disabledA() ? 'true' : 'false'));
       rt.on(fieldA, 'blur', rt.act(() => { focusOrder.push('blur A'); rt.C('focus', ['B']); }), rt.onFocus);

@@ -383,7 +383,7 @@ fn symbols(
         matches.extend(elements::lookup(sources, filters.unwrap_or_default(), file));
     };
     let visit = filters.map(|_| &mut collect as sources::ViewVisitor<'_>);
-    let loaded = sources::load_partial_with(path, &src, &root, &mut refused, visit, None);
+    let loaded = sources::load_partial_with(path, &src, &root, None, &mut refused, visit, None);
     let (file, sources) = match loaded {
         Ok(loaded) => loaded,
         Err(all) => {
@@ -978,9 +978,26 @@ impl<'a> Resolver<'a> {
                     otherwise,
                     ..
                 } => {
-                    self.expr(cond);
-                    self.stmts(then);
-                    self.stmts(otherwise);
+                    let (mut cond, mut then, mut otherwise) =
+                        (cond, then.as_slice(), otherwise.as_slice());
+                    loop {
+                        self.expr(cond);
+                        self.stmts(then);
+                        if let [Stmt::If {
+                            cond: nc,
+                            then: nt,
+                            otherwise: no,
+                            ..
+                        }] = otherwise
+                        {
+                            cond = nc;
+                            then = nt.as_slice();
+                            otherwise = no.as_slice();
+                        } else {
+                            self.stmts(otherwise);
+                            break;
+                        }
+                    }
                 }
                 Stmt::Match {
                     subject,

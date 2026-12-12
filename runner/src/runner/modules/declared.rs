@@ -16,7 +16,8 @@
 //!   `launch` names the launch flag that hands a relaunched app one entry.
 //! - **An app's list** (`"scope": "app"`), with a due time, the person's
 //!   choices and `update` (LLP 1133.030 D12 item 2): `app_list.rs`.
-//! - **Checks** every route holds a call to (`"checks"`, LLP 1133.030 D2):
+//! - **Checks** every supported route holds a call to (`"checks"`, LLP
+//!   1133.030 D2; skipped on a target a send's declaration leaves out):
 //!   exactly `one` of some options, an instant option `after` now, options
 //!   at least a `min`, options `nonEmpty`, each refused with its `error`.
 //! - **An entry that changes** (`update.rs`, LLP 1133.033 D21): a list's
@@ -30,8 +31,12 @@
 //!   session of the app reads, as two documents of one web app share one
 //!   badge.
 //!
-//! Outside the agent a bound implementation takes the call, and journals
-//! its own outcome; a data-code call settles from its reply.
+//! On a target a send's declaration leaves out (`declared_unsupported_here`),
+//! the call does nothing on every route without waiting for its module to
+//! bind, notes the absence once per name and target in the journal (never as
+//! a refusal), and answers `NotSupportedError` to data code. Otherwise,
+//! outside the agent a bound implementation takes the call and journals its
+//! own outcome, and a data-code call settles from its reply.
 
 use super::super::provenance::Cause;
 use super::super::{CommitReceipt, DataSource, Runner, RunnerError};
@@ -97,6 +102,24 @@ pub(in crate::runner) struct Declared {
     login_launch: Option<bool>,
     /// The alternate icon the session shows, none for the primary (`app_icon.rs`).
     app_icon: Option<String>,
+    /// Answerless sends already noted as unsupported in this session, keyed by
+    /// `(declared_name, target)` (bounded by `plan.modules.len()` per target).
+    noted_unsupported: std::collections::BTreeSet<(String, String)>,
+    /// Committed module effects kept for differential observation (`observe_module_effects`).
+    pub(super) observed_effects: Option<Vec<(String, Vec<Value>)>>,
+}
+
+impl Declared {
+    pub(super) fn has_hold(&self, hold: u64) -> bool {
+        self.held.iter().any(|h| h.hold == hold)
+    }
+
+    pub(super) fn held_for<'a>(&'a self, permission: &'a str) -> impl Iterator<Item = u64> + 'a {
+        self.held
+            .iter()
+            .filter(move |h| h.permission == permission)
+            .map(|h| h.hold)
+    }
 }
 
 /// One entry of a keyed list.
@@ -179,6 +202,13 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn run_module_effects_linked(&mut self, effects: Vec<(ModulesRow, Vec<Value>)>) {
         let cause = self.cause();
         for (row, args) in effects {
+            if let Some(observed) = &mut self.extensions.declared.observed_effects {
+                let name = self
+                    .plan
+                    .str(self.plan.sources[row.source.0 as usize].name)
+                    .to_owned();
+                observed.push((name, args.clone()));
+            }
             if self.extensions.declared.modules_held && self.waits_for_binding(&row) {
                 self.log(super::super::lines::unsent(
                     self.plan.str(row.declared),
@@ -195,9 +225,12 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// Whether a bind can change what answers `row`: it has an
-    /// implementation on this target, and the runner does not keep its list.
+    /// implementation on this target, the runner does not keep its list,
+    /// and it is not a statement declared unsupported on this target.
     pub(super) fn waits_for_binding(&self, row: &ModulesRow) -> bool {
-        self.implementation_here(row) && !self.kept_by_runner(row)
+        self.implementation_here(row)
+            && !self.kept_by_runner(row)
+            && !(self.is_effect(row) && self.declared_unsupported_here(row))
     }
 
     /// End the hold and make the statements that waited, each under the
@@ -211,10 +244,10 @@ impl<D: DataSource> Runner<D> {
     }
 
     fn run_module_effect(&mut self, row: &ModulesRow, args: &[Value], cause: Cause) {
-        let mut args = self.args_json(row, args);
+        let (mut args, non_finite) = self.args_json_checked(row, args);
         self.clamp_bounds(row, &mut args);
         self.resolve_of(row, &mut args);
-        let _ = self.module_effect(row, args, None, cause);
+        let _ = self.module_effect(row, args, &non_finite, None, cause);
     }
 
     /// One call of a send that answers nothing, from Contract (`reply`
@@ -223,27 +256,42 @@ impl<D: DataSource> Runner<D> {
         &mut self,
         row: &ModulesRow,
         args: Json,
+        non_finite: &[String],
         reply: Option<Arc<Mutex<Pending>>>,
         cause: Cause,
     ) -> Effect {
         let declared = self.plan.str(row.declared).to_owned();
-        // The grants, origin and foreground every call is held to (LLP
-        // 1133.002 D14), before anything else; a grant matched by value
-        // fails with its own code.
-        if let Err((code, why)) = self.value_grants(row, &args) {
-            self.log(format!("{}: refused, {why}", self.key(row)));
-            return Effect::Now(json!({ "error": code, "message": why }));
-        }
-        if let Some((refused, why)) = self.undeclared_refusal(row, &args) {
-            self.log(format!("{}: refused, {why}", self.key(row)));
+        // The member, person, grant, origin and foreground rules every call
+        // is held to (LLP 1133.002 D14), before anything else.
+        if let Some(refused) = self.admit_prefix(row, cause) {
             return Effect::Now(refused);
         }
-        if let Err(why) = self.admit(row, &args, cause) {
+        // Where the declaration leaves this target out, the call does nothing
+        // whatever its arguments name (LLP 1133.004 D5).
+        let absent = self.is_effect(row) && self.declared_unsupported_here(row);
+        if let Err((err, why, person)) = self.admit_gate(row, &args, cause, absent) {
             self.log(format!("{}: refused, {why}", self.key(row)));
-            let message = why
-                .starts_with("person-required")
-                .then_some("person-required");
-            return Effect::Now(json!({ "error": "NotAllowedError", "message": message }));
+            if person {
+                self.call_person_required();
+            }
+            return Effect::Now(err);
+        }
+        // A send that answers nothing does nothing on a target its declaration
+        // leaves out, on every route, noted once per name and target (LLP
+        // 1133.004 D5).
+        if absent {
+            let target = self.host_target().to_owned();
+            if self
+                .extensions
+                .declared
+                .noted_unsupported
+                .insert((declared.clone(), target.clone()))
+            {
+                self.log(format!(
+                    "{declared}: not supported on {target}, where each call does nothing"
+                ));
+            }
+            return Effect::Now(json!({ "error": "NotSupportedError" }));
         }
         if self.host_target() == "android" && self.substitute(row)["list"]["androidGroups"] == true
         {
@@ -254,7 +302,7 @@ impl<D: DataSource> Runner<D> {
                 return Effect::Now(json!({ "error": "TypeError", "message": message }));
             }
         }
-        if let Some(refusal) = self.effect_refusal(row, &args) {
+        if let Some(refusal) = self.effect_refusal(row, &args, non_finite) {
             self.log(format!(
                 "{declared}: refused: {}",
                 refusal["error"].as_str().unwrap_or_default()
@@ -327,7 +375,7 @@ impl<D: DataSource> Runner<D> {
                 None => Effect::Now(Json::Null),
             };
         }
-        let said = self.say_person_required(row, true, cause);
+        let said = self.say_person_required(row, &args, true, cause);
         // The permission that settles the call: its own, or one it requires.
         let sub = self.substitute_for(row, &args);
         let permission = &sub["permission"];
@@ -379,29 +427,40 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
-    /// Why a call of `row` with `args` is refused before its permission:
-    /// a target the name does not exist on (under the agent), a declared
-    /// check, or an `update` with nothing in the state it changes.
-    fn effect_refusal(&self, row: &ModulesRow, args: &Json) -> Option<Json> {
+    /// Why a call of `row` with `args` is refused before its permission: a
+    /// target the send cannot run on (an answering send's, or one where the
+    /// app binds another implementation over this name's), a declared check,
+    /// or an `update` with nothing in the state it changes.
+    fn effect_refusal(&self, row: &ModulesRow, args: &Json, non_finite: &[String]) -> Option<Json> {
         let real = self.route(row) != super::Route::Substitute;
-        if !real && self.unsupported_here(row) {
+        if self.unsupported_here(row) {
+            debug_assert!(
+                !(self.is_effect(row) && self.declared_unsupported_here(row)),
+                "answerless sends declared unsupported here return before effect_refusal"
+            );
             return Some(json!({ "error": "NotSupportedError" }));
         }
         let now = self.time.epoch_at_zero + self.now_ms;
         let sub = self.substitute(row);
+        let is_non_finite = |o: &str| non_finite.iter().any(|k| k == o);
         for check in sub["checks"].as_array().into_iter().flatten() {
             let given = |o: &Json| o.as_str().map(|o| &args[o]).filter(|v| !v.is_null());
+            let present = |o: &Json| {
+                o.as_str()
+                    .is_some_and(|o| !args[o].is_null() || is_non_finite(o))
+            };
             let names = |k: &str| check[k].as_array().cloned().unwrap_or_default();
             let fails = if check["one"].is_array() {
-                names("one").iter().filter(|o| given(o).is_some()).count() != 1
-            } else if check["after"].is_string() {
-                given(&check["after"])
-                    .and_then(Json::as_f64)
-                    .is_some_and(|t| t <= now)
+                names("one").iter().filter(|o| present(o)).count() != 1
+            } else if let Some(after) = check["after"].as_str() {
+                is_non_finite(after) || args[after].as_f64().is_some_and(|t| t <= now)
             } else if let Some(min) = check["min"].as_object() {
                 (min.iter()).any(|(o, m)| {
-                    let v = args[o.as_str()].as_f64();
-                    v.zip(m.as_f64()).is_some_and(|(v, m)| v < m)
+                    is_non_finite(o)
+                        || args[o.as_str()]
+                            .as_f64()
+                            .zip(m.as_f64())
+                            .is_some_and(|(v, m)| v < m)
                 })
             } else {
                 (names("nonEmpty").iter())
@@ -411,6 +470,9 @@ impl<D: DataSource> Runner<D> {
                 return Some(json!({ "error": check["error"] }));
             }
         }
+        if sub["list"]["at"].as_str().is_some_and(is_non_finite) {
+            return Some(json!({ "error": "TypeError" }));
+        }
         if real {
             return None;
         }
@@ -419,9 +481,17 @@ impl<D: DataSource> Runner<D> {
 
     /// A data-code call of a send that answers nothing, substituted: it
     /// settles once the effect is done or refused.
-    pub(super) fn effect_call(&mut self, row: &ModulesRow, args: Json, cause: Cause) -> Dispatch {
+    pub(super) fn effect_call(
+        &mut self,
+        row: &ModulesRow,
+        args: Json,
+        non_finite: &[String],
+        cause: Cause,
+    ) -> Dispatch {
         let slot = Arc::new(Mutex::new(Pending::default()));
-        if let Effect::Now(answer) = self.module_effect(row, args, Some(slot.clone()), cause) {
+        if let Effect::Now(answer) =
+            self.module_effect(row, args, non_finite, Some(slot.clone()), cause)
+        {
             return Dispatch::Run(Work::Now(Box::new(move || response(&answer))));
         }
         Dispatch::Run(Work::Later(Box::new(move |reply| {
@@ -681,8 +751,33 @@ impl<D: DataSource> Runner<D> {
             .collect()
     }
 
+    /// Apply a permission ticket's tap choice (`allow`, `deny`, or a declared
+    /// choice such as `limited`). Returns `false` when the tap dismissed the
+    /// prompt instead of settling the permission.
+    pub(super) fn apply_permission_choice(
+        &mut self,
+        row: &ModulesRow,
+        name: &str,
+        choice: &str,
+    ) -> bool {
+        let chosen = self.permission_named(row, name)["choices"][choice].is_object();
+        // The access the request asked (`asks`, LLP 1133.018 D13 item 3).
+        let asked = self.asked_line(row);
+        match choice {
+            "allow" => self.set_permission_asked(name, "granted", "allow", asked.as_deref()),
+            "deny" => self.set_permission(name, "denied"),
+            // A grant of less than all (`limited`, LLP 1133.019 D11 item 3).
+            choice if chosen => {
+                self.set_permission_asked(name, "granted", choice, asked.as_deref())
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// The agent answered `hold`: an effect held on it is done or refused.
-    /// False when the hold is no effect's.
+    /// False when the hold is no effect's (or when a dismissed shared hold
+    /// still has non-effect waiters to fail).
     pub(super) fn effect_answered(&mut self, hold: u64, answer: &HoldAnswer) -> bool {
         let Some(h) = self
             .extensions
@@ -695,26 +790,21 @@ impl<D: DataSource> Runner<D> {
         };
         let row = self.module_row(&h.source);
         let name = h.permission.clone();
-        match answer {
-            HoldAnswer::Choice(c) if c == "allow" => self.set_permission(&name, "granted"),
-            HoldAnswer::Choice(c) if c == "deny" => self.set_permission(&name, "denied"),
-            _ => {
-                let at = self
-                    .extensions
-                    .declared
-                    .held
-                    .iter()
-                    .position(|h| h.hold == hold);
-                let h = self
-                    .extensions
-                    .declared
-                    .held
-                    .remove(at.expect("found above"));
-                let code = self.permission_named(&row, &h.permission)["denied"].clone();
-                self.finish_effect(h, json!({ "error": code }));
+        if let HoldAnswer::Choice(c) = answer {
+            if self.apply_permission_choice(&row, &name, c) {
+                return true;
             }
         }
-        true
+        let (mine, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.extensions.declared.held)
+            .into_iter()
+            .partition(|h| h.hold == hold);
+        self.extensions.declared.held = keep;
+        for h in mine {
+            let row = self.module_row(&h.source);
+            let code = self.permission_named(&row, &h.permission)["denied"].clone();
+            self.finish_effect(h, json!({ "error": code }));
+        }
+        !self.extensions.held.iter().any(|h| h.hold == hold)
     }
 
     /// Permission `name` became `state`: its held effects are done
@@ -805,6 +895,9 @@ impl<D: DataSource> Runner<D> {
                 out.insert(state.to_owned(), Json::Array(entries));
             }
             if let Some(state) = sub["set"]["state"].as_str() {
+                if self.declared_unsupported_here(row) {
+                    continue;
+                }
                 let key = self.value_key(row, state);
                 let value = if sub["set"]["scope"] == "app" {
                     (app.as_ref()).and_then(|a| {
@@ -1209,5 +1302,96 @@ fn whole(value: &mut Json) {
         Json::Object(map) => map.values_mut().for_each(whole),
         Json::Array(items) => items.iter_mut().for_each(whole),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+#[path = "declared_tests.rs"]
+mod declared_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DataError;
+    use exact_kernel::{Kernel, NodeType};
+    use exact_plan::{builder::PlanBuilder, TypeKind, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NotificationsGrant;
+    impl DataSource for NotificationsGrant {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            Ok(Value::Unit)
+        }
+        fn grants(&self) -> &str {
+            "device.notifications purpose.badge"
+        }
+    }
+
+    #[test]
+    fn bound_unsupported_command_returns_not_supported_before_checks() {
+        let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+        let unit = b.primitive(TypeKind::Unit);
+        let source = b.source("setAppBadge", &[], unit);
+        let sub = json!({
+            "unsupported": ["android", "linux", "tvos", "windows", "terminal"],
+            "checks": [{ "min": { "contents": 0 }, "error": "TypeError" }],
+            "set": { "state": "badge", "scope": "app", "from": "contents", "zero": null }
+        });
+        b.module(
+            source,
+            ("notifications", "setAppBadge"),
+            "device.notifications",
+            true,
+            false,
+            "never",
+            "",
+            &sub.to_string(),
+        );
+        b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+        let plan = b.finish().unwrap();
+        let mut runner = Runner::boot(
+            plan,
+            NotificationsGrant,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let row = runner.plan.modules[0].clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        runner.native_slot().set(Some(Arc::new(move |_, reply| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            reply.send(Outcome::Response(crate::request::Response {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            }));
+        })));
+        runner.set_module_target("android");
+
+        // Substituted route: unsupported_here beats checks.
+        let sub_out = runner.effect_refusal(&row, &json!({ "contents": -1 }), &[]);
+        assert_eq!(sub_out, Some(json!({ "error": "NotSupportedError" })));
+
+        // Bound route: unsupported_here also beats checks and never invokes the handler.
+        runner.bind_extensions(&["notifications"], &[]);
+        assert!(matches!(runner.route(&row), super::super::Route::Real));
+        let bound_out = runner.effect_refusal(&row, &json!({ "contents": -1 }), &[]);
+        assert_eq!(bound_out, Some(json!({ "error": "NotSupportedError" })));
+        let effect =
+            runner.module_effect(&row, json!({ "contents": -1 }), &[], None, Cause::none());
+        assert!(matches!(
+            effect,
+            super::Effect::Now(ref v) if v["error"] == "NotSupportedError"
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // On a supported target (ios), checks still refuse TypeError on the bound route.
+        runner.set_module_target("ios");
+        assert_eq!(
+            runner.effect_refusal(&row, &json!({ "contents": -1 }), &[]),
+            Some(json!({ "error": "TypeError" }))
+        );
     }
 }

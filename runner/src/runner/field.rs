@@ -355,7 +355,7 @@ impl<D: DataSource> Runner<D> {
         if !text && !self.valued_control(edit.view) {
             return None;
         }
-        let old = exact_kernel::control::bound_field_value(node.props);
+        let old = exact_kernel::control::bound_value(node.node_type, node.props);
         if edit.typed.as_ref().and_then(Value::as_str) == Some(old.as_ref()) {
             return None;
         }

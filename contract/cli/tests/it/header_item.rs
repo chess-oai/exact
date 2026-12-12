@@ -756,6 +756,31 @@ fn a_text_that_presses_or_follows_a_link_is_no_subtitle_and_in_no_readout() {
             "this text, which presses or follows a link,",
         ),
         (
+            "subtitle-markdown-link",
+            format!(r#"{HEADING}|text "[Details](/details)" markup="markdown""#),
+            "this text, which presses or follows a link,",
+        ),
+        (
+            "subtitle-markdown-template-link",
+            format!("{HEADING}|text `[Details](/details/${{on}})` markup=\"markdown\""),
+            "this text, which presses or follows a link,",
+        ),
+        (
+            "subtitle-markdown-plain",
+            format!(r#"{HEADING}|text "**Bold** status" markup="markdown""#),
+            "",
+        ),
+        (
+            "subtitle-markdown-code-link",
+            format!(r#"{HEADING}|text "`[Details](/details)`" markup="markdown""#),
+            "",
+        ),
+        (
+            "subtitle-plain-brackets",
+            format!(r#"{HEADING}|text "[Details](/details)""#),
+            "",
+        ),
+        (
             "subtitle-runs",
             format!("{HEADING}|p|  em \"On\"|  text \" time\""),
             "",
@@ -835,6 +860,16 @@ fn a_text_that_presses_or_follows_a_link_is_no_subtitle_and_in_no_readout() {
             "a text that presses or follows a link in a readout",
         ),
         (
+            "readout-markdown-link",
+            format!(r#"{HEADING}|{readout}|  text "[Retry](/retry)" markup="markdown""#),
+            "a text that presses or follows a link in a readout",
+        ),
+        (
+            "readout-itself-markdown-link",
+            format!(r#"{HEADING}|text "[Retry](/retry)" role="status" markup="markdown""#),
+            "a text that presses or follows a link in a readout",
+        ),
+        (
             "readout-hidden-run-link",
             format!("{HEADING}|{readout}|  p|    text \"Offline\"|    {hidden_link}"),
             "",
@@ -862,5 +897,201 @@ fn a_text_that_presses_or_follows_a_link_is_no_subtitle_and_in_no_readout() {
             errors.iter().all(|e| e.starts_with(refusal)),
             "{name}: {errors:?}"
         );
+    }
+}
+
+/// A glass row around the heading is still the title's box: the bar draws its
+/// surface, the sized image before the heading and the heading. The compiler
+/// admits it, and the iOS bridge projects the whole pill as the title view.
+#[test]
+fn a_glass_row_around_the_heading_is_the_bar() {
+    let parts = r#"row press=go backgroundMaterial="glass" border-radius=22 height=44 padding="0 14px 0 6px" display="flex" flex-direction="row" align-items="center" gap=8|  image "symbol:sf/checkmark.seal.fill" width=32 height=32|  text "Studio" role="heading" aria-level=2"#;
+    assert_eq!(said("glass-title-row", parts), (vec![], vec![]));
+}
+
+#[test]
+fn mac_native_tab_with_badge_is_a_title_tab_and_non_button_disabled_role_is_not_an_item() {
+    let mac = "\"macos\": {}";
+    let native_badged = format!(
+        "{HEADING}|row role=\"tablist\"|  button role=\"tab\" press=go testId=\"item\"|    text \"One\"|    column background-color=\"red\"|      text \"3\"|  button role=\"tab\" press=go|    text \"Two\""
+    );
+    let (kinds, left_out) = items_and_left_out(warned_header(
+        "mac-native-badged-tab",
+        mac,
+        "",
+        "",
+        &indent_header(&native_badged, 12),
+    ));
+    assert_eq!(kinds, vec![NodeType::Control]);
+    assert!(left_out.is_empty(), "{left_out:?}");
+
+    let custom_badged = format!(
+        "{HEADING}|row role=\"tablist\"|  button role=\"tab\" appearance=\"none\" press=go testId=\"item\"|    text \"One\"|    column background-color=\"red\"|      text \"3\"|  button role=\"tab\" press=go|    text \"Two\""
+    );
+    let (kinds, left_out) = items_and_left_out(warned_header(
+        "mac-custom-badged-tab",
+        mac,
+        "",
+        "",
+        &indent_header(&custom_badged, 12),
+    ));
+    assert_eq!(kinds, vec![NodeType::Pressable]);
+    assert!(
+        left_out.iter().any(
+            |m| m.contains("a tablist that is not two or more tabs each showing a title alone")
+        ),
+        "{left_out:?}"
+    );
+
+    let symbol_tab = format!(
+        "{HEADING}|row role=\"tablist\"|  button role=\"tab\" press=go testId=\"item\"|    image \"symbol:add\"|    text \"One\"|  button role=\"tab\" press=go|    text \"Two\""
+    );
+    let (_, left_out) = items_and_left_out(warned_header(
+        "mac-symbol-tab",
+        mac,
+        "",
+        "",
+        &indent_header(&symbol_tab, 12),
+    ));
+    assert!(
+        left_out.iter().any(
+            |m| m.contains("a tablist that is not two or more tabs each showing a title alone")
+        ),
+        "{left_out:?}"
+    );
+
+    let radio = format!(r#"{HEADING}|button role="radio" disabled=true|  text "Option""#);
+    let (_, mac_warnings) = compile_header("mac-disabled-radio", mac, &indent_header(&radio, 12));
+    assert!(
+        mac_warnings
+            .iter()
+            .any(|(id, _)| id == "header-item-left-out"),
+        "{mac_warnings:?}"
+    );
+    let (ios_errors, ios_warnings) =
+        compile_header("ios-disabled-radio", IOS, &indent_header(&radio, 12));
+    assert!(ios_errors.is_empty(), "{ios_errors:?}");
+    assert!(
+        ios_warnings
+            .iter()
+            .any(|(id, _)| id == "lower-header-unplaced"),
+        "{ios_warnings:?}"
+    );
+
+    for (name, role) in [
+        ("disabled-default-button", ""),
+        ("disabled-explicit-button", " role=\"button\""),
+    ] {
+        let btn = format!("{HEADING}|button{role} disabled=true|  text \"Saved\"");
+        let (errors, warnings) = compile_header(name, mac, &indent_header(&btn, 12));
+        assert!(
+            errors.is_empty() && warnings.is_empty(),
+            "{name}: {errors:?} {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn readout_choices_are_checked_as_if_each_arm_were_taken() {
+    let compile_readout = |name: &str, body: &str| {
+        let dir = crate::scratch::Scratch::new(format!(
+            "exact-readout-choice-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::write(
+            dir.join("app.json"),
+            format!(
+                r#"{{"app":{{"id":"test.readout.{name}","name":"Readout"}},"host":{{{IOS}}}}}"#
+            ),
+        )
+        .unwrap();
+        let src = format!(
+            "routes nav
+  home \"/\"
+component App
+  state on = true
+  state opt: option<string> = some(\"x\")
+  action go
+    on = !on
+  view
+    main navigationKey=`${{top(nav).id}}`
+      for e in stack(nav) key=e.id
+        column navigationKey=`${{e.id}}`
+          header
+            text \"Home\" role=\"heading\"
+            row role=\"status\"
+{body}
+          text \"Body\"
+"
+        );
+        std::fs::write(dir.join("app.contract"), src).unwrap();
+        contract::compile_path_all_warned(&dir.at("app.contract"), false)
+            .0
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| (e.id, e.message))
+            .collect::<Vec<_>>()
+    };
+
+    // Button, picture, link, and second progress inside `if` / `match` arms refuse with `lower-header-item`.
+    for (name, body, needle) in [
+        (
+            "readout-if-button",
+            "              if on\n                button press=go\n                  text \"Go\"",
+            "a button",
+        ),
+        (
+            "readout-match-button",
+            "              match opt\n                case some(v)\n                  text v\n                case none\n                  button press=go\n                    text \"Retry\"",
+            "a button",
+        ),
+        (
+            "readout-if-picture",
+            "              if on\n                image \"photo.png\"",
+            "this `image`",
+        ),
+        (
+            "readout-if-link-text",
+            "              if on\n                text \"Open\" href=\"/next\"",
+            "a text that presses or follows a link",
+        ),
+        (
+            "readout-two-progress-with-if",
+            "              progress\n              if on\n                progress",
+            "a second `progress`",
+        ),
+        (
+            "readout-two-progress-in-arm",
+            "              if on\n                progress\n                progress",
+            "a second `progress`",
+        ),
+    ] {
+        let errors = compile_readout(name, body);
+        assert!(
+            errors
+                .iter()
+                .any(|(id, m)| id == "lower-header-item" && m.contains(needle)),
+            "{name}: expected lower-header-item ({needle}), got {errors:?}"
+        );
+    }
+
+    // One `progress` in each exclusive arm of `if`/`else` or `match` is allowed.
+    for (name, body) in [
+        (
+            "readout-exclusive-progress",
+            "              if on\n                progress\n              else\n                progress",
+        ),
+        (
+            "readout-match-progress",
+            "              match opt\n                case some(v)\n                  progress\n                  text v\n                case none\n                  progress",
+        ),
+        (
+            "readout-if-symbol",
+            "              if on\n                image \"symbol:star\"",
+        ),
+    ] {
+        let errors = compile_readout(name, body);
+        assert!(errors.is_empty(), "{name}: {errors:?}");
     }
 }

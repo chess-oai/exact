@@ -40,8 +40,7 @@ impl Parser {
                 message: format!(
                     "this expression is more than {MAX_TREE_DEPTH} operations deep: split it into `derive`s"
                 ),
-                span,
-            });
+                span, related: Vec::new() });
         }
         Ok(())
     }
@@ -210,6 +209,7 @@ impl Parser {
                         crate::idioms::method_fix(&field)
                     ),
                     span,
+                    related: Vec::new(),
                 });
             }
             self.built(self.last, span)?;
@@ -304,8 +304,7 @@ impl Parser {
                         "{}, so it names no shape or function",
                         super::names::reserved_message(&w).replace("; choose another name", "")
                     ),
-                    span,
-                })
+                    span, related: Vec::new() })
             }
             TokenKind::Ident(w) => match w.as_str() {
                 "true" => Ok(Expr::Bool(true, span)),
@@ -366,8 +365,7 @@ impl Parser {
                     message: format!(
                         "`{w}` is reserved in Contract (it shapes an expression), so it is not a value"
                     ),
-                    span,
-                }),
+                    span, related: Vec::new() }),
                 _ => {
                     if self.eat_punct("(") {
                         let start = self.pos - 2;
@@ -375,7 +373,7 @@ impl Parser {
                         if (crate::idioms::is_method(&w) || w == "length") && !args.is_empty() {
                             let message = crate::idioms::method_form(&w, &args);
                             let edits = self.method_edits(start, &w, args.len());
-                            self.free.push((w.clone(), SyntaxError { id: "syntax-method-form", message, span }, edits, self.in_block));
+                            self.free.push((w.clone(), SyntaxError { id: "syntax-method-form", message, span, related: Vec::new() }, edits, self.in_block));
                         }
                         self.built(self.last, span)?;
                         Ok(Expr::Call(w, args, span))
@@ -399,8 +397,7 @@ impl Parser {
                 Err(SyntaxError {
                     id: "syntax-expected-expression",
                     message: format!("expected an expression, found {}{hint}", describe(&other)),
-                    span,
-                })
+                    span, related: Vec::new() })
             }
         }
     }
@@ -449,8 +446,7 @@ impl Parser {
             return Err(SyntaxError {
                 id: "syntax-callback-view",
                 message: "a callback returns one value, not a view node: repeat children with `for x in xs key=x.id` under their parent".into(),
-                span: body.span(),
-            });
+                span: body.span(), related: Vec::new() });
         }
         self.built(self.last, span)?;
         Ok(Expr::Arrow {
@@ -474,6 +470,7 @@ impl Parser {
                         source_id: span.source_id,
                         ..Span::point(span.line, span.col + 1 + pos as u32)
                     },
+                    related: Vec::new(),
                 })?;
                 text.push(decoded);
                 pos += 1 + len;
@@ -489,6 +486,7 @@ impl Parser {
                 id: "syntax-unterminated-template-expr",
                 message: "`${` never closes`}`".into(),
                 span,
+                related: Vec::new(),
             })?;
             if !text.is_empty() {
                 parts.push(TemplatePart::Text(std::mem::take(&mut text)));
@@ -523,8 +521,7 @@ impl Parser {
                     span: Span {
                         source_id: span.source_id,
                         ..Span::point(span.line, lexed + (rest.len() - rest.trim_start().len()) as u32)
-                    },
-                });
+                    }, related: Vec::new() });
             }
             // A template fragment ends at its closing brace, not the next file
             // line. In particular, `${}` must report that brace's position.
@@ -594,6 +591,7 @@ fn check_state_literal(value: &mut Expr) -> R<()> {
                         id: "syntax-expected-step",
                         message: format!("`expect state`: field `{name}` is given twice"),
                         span: *span,
+                        related: Vec::new(),
                     });
                 }
                 check_state_literal(value)?;
@@ -605,9 +603,9 @@ fn check_state_literal(value: &mut Expr) -> R<()> {
 }
 
 fn state_literal_error(span: Span) -> SyntaxError {
-    SyntaxError {
-        id: "syntax-expected-step",
-        message: "`expect state` compares a literal or `state <path>`; literals are numbers, strings, bools, `none`, `some(literal)`, lists, or shapes with literal fields".into(),
+    SyntaxError::new(
+        "syntax-expected-step",
+        "`expect state` compares a literal or `state <path>`; literals are numbers, strings, bools, `none`, `some(literal)`, lists, or shapes with literal fields",
         span,
-    }
+    )
 }

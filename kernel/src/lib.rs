@@ -129,7 +129,7 @@ pub use transform::{
     TransformDragBounds,
 };
 pub use txn::{CommitReceipt, Exit, MAX_DEPTH};
-pub use wire::{look_rows, FrameBuilder, Op, LOOK_FOCUS_VISIBLE, LOOK_HOVER};
+pub use wire::{look_rows, look_rows_for, FrameBuilder, Op, LOOK_FOCUS_VISIBLE, LOOK_HOVER};
 
 pub use region::{
     ContentRegion, RegionArtifact, RegionFrame, RegionInputs, RegionLayoutReceipt,

@@ -480,13 +480,69 @@ let updateQueries;
 const updates = () => updateQueries ??= ["(update: slow)", "(update: none)"].map(q => globalThis.matchMedia?.(q));
 export const UPDATES = ["fast", "slow", "none"];
 export const updateCode = () => updates()[1]?.matches ? 2 : updates()[0]?.matches ? 1 : 0;
-// @ref LLP 1069.000 D1 — `any-pointer` (bit 0 coarse, bit 1 fine) and `any-hover` (bit 2 hover) ride beside the full facts word.
+// @ref LLP 1069.000 D1, D6 — `any-pointer` (bit 0 coarse, bit 1 fine) and `any-hover` (bit 2 hover) ride beside the full facts word.
+export const ANY_POINTERS = ["none", "coarse", "fine", "coarse fine"];
 let anyInputQueries;
 const anyInputs = () => anyInputQueries ??= ["(any-pointer: coarse)", "(any-pointer: fine)", "(any-hover: hover)"].map(q => globalThis.matchMedia?.(q));
+function parseAnyPointer(value) {
+  if (value === null) return null;
+  const words = typeof value === "string" ? value.trim().split(/\s+/).filter(Boolean) : [];
+  if (words.length === 1 && words[0] === "none") return 0;
+  if (words.length === 1 && words[0] === "coarse") return 1;
+  if (words.length === 1 && words[0] === "fine") return 2;
+  if (words.length === 2 && ((words[0] === "coarse" && words[1] === "fine") || (words[0] === "fine" && words[1] === "coarse"))) return 3;
+  throw Object.assign(new Error(`prefer: any-pointer: ${value} is not an any-pointer value`), { malformed: true });
+}
+function parseAnyHover(value) {
+  if (value === null) return null;
+  if (value === "none") return 0;
+  if (value === "hover") return 4;
+  throw Object.assign(new Error(`prefer: any-hover: ${value} is not an any-hover value`), { malformed: true });
+}
+export function checkAnyInput(media, primary = null) {
+  const hasPointer = Boolean(media && Object.hasOwn(media, "any-pointer"));
+  const hasHover = Boolean(media && Object.hasOwn(media, "any-hover"));
+  if (!hasPointer && !hasHover) return null;
+  if (!primary) {
+    const p = preferences();
+    primary = { pointer: p & 64 ? "none" : p & 32 ? "coarse" : "fine", hover: p & 128 ? "none" : "hover" };
+  }
+  const primaryPtr = primary.pointer === "none" ? 0 : primary.pointer === "coarse" ? 1 : 2;
+  const primaryHov = primary.hover === "none" ? 0 : 4;
+  const pointer = hasPointer ? parseAnyPointer(media["any-pointer"]) : undefined;
+  if (hasPointer && pointer !== null && (pointer & primaryPtr) !== primaryPtr) {
+    throw new Error(`prefer: any-pointer ${ANY_POINTERS[pointer]}: must include the primary pointer (${primary.pointer})`);
+  }
+  const hover = hasHover ? parseAnyHover(media["any-hover"]) : undefined;
+  if (hasHover && hover === 0 && primaryHov !== 0) {
+    throw new Error("prefer: any-hover none: cannot be none while the primary input hovers");
+  }
+  return { hasPointer, pointer, hasHover, hover };
+}
+export function mergeAnyInput(current, patch) {
+  const next = { ...(current ?? {}) };
+  if (patch.hasPointer) {
+    if (patch.pointer == null) delete next.pointer;
+    else next.pointer = patch.pointer;
+  }
+  if (patch.hasHover) {
+    if (patch.hover == null) delete next.hover;
+    else next.hover = patch.hover;
+  }
+  return next.pointer == null && next.hover == null ? null : next;
+}
+export function preferAnyInput(next) {
+  if (next == null) delete globalThis.__exactAnyInput;
+  else globalThis.__exactAnyInput = { ...next };
+}
 export function anyInputCode(p = preferences()) {
   const [coarse, fine, hover] = anyInputs();
   const primary = p & 64 ? 0 : p & 32 ? 1 : 2;
-  return primary | (coarse?.matches ? 1 : 0) | (fine?.matches ? 2 : 0) | (!(p & 128) || hover?.matches ? 4 : 0);
+  const primaryHover = p & 128 ? 0 : 4;
+  const sub = globalThis.__exactAnyInput;
+  const ptr = sub?.pointer != null ? (primary | sub.pointer) : (primary | (coarse?.matches ? 1 : 0) | (fine?.matches ? 2 : 0));
+  const hov = sub?.hover != null ? (primaryHover | sub.hover) : (primaryHover | (hover?.matches ? 4 : 0));
+  return ptr | hov;
 }
 /** A phone-sized screen (its short side under 600 CSS px): the GPU tier's class when the adapter says nothing it knows, and never `high` (LLP 1139.003 D2). */ export const handheld = (platform = globalThis) => Math.min(platform.screen?.width ?? Infinity, platform.screen?.height ?? Infinity) < 600;
 export function screenOrientation() {
@@ -591,11 +647,13 @@ export function preparePrefer(req, readBefore, root, checkFoldSize = true) {
   const display = req.media?.["display-mode"] ?? undefined, foldReq = req.fold ? (Object.keys(req.fold).length ? req.fold : null) : undefined;
   if (req.page) checkPage(req.page);
   if (display != null) checkDisplayMode(display);
+  const anyInputPatch = checkAnyInput(req.media);
+  const anyInput = anyInputPatch ? mergeAnyInput(globalThis.__exactAnyInput ?? null, anyInputPatch) : undefined;
   const nextFold = foldReq !== undefined ? checkFold(foldReq, checkFoldSize) : undefined;
   const read = req.page ? readBefore() : null;
   const page = read ? Object.fromEntries(Object.keys(req.page).filter((k) => k !== "display-scale" && Object.hasOwn(read, k)).map((k) => [k, read[k]])) : undefined;
-  const before = { page, font: req.page?.["root-font-size"] !== undefined && root ? snapshotRootFont(root) : null, fold: req.fold ? (globalThis.exact?.foldSubstitute ? { ...globalThis.exact.foldSubstitute } : null) : undefined, display: display != null ? ("__exactDisplayMode" in globalThis ? globalThis.__exactDisplayMode : null) : undefined };
-  return { display, foldReq, nextFold, before };
+  const before = { page, font: req.page?.["root-font-size"] !== undefined && root ? snapshotRootFont(root) : null, fold: req.fold ? (globalThis.exact?.foldSubstitute ? { ...globalThis.exact.foldSubstitute } : null) : undefined, display: display != null ? ("__exactDisplayMode" in globalThis ? globalThis.__exactDisplayMode : null) : undefined, anyInput: anyInputPatch ? (globalThis.__exactAnyInput ? { ...globalThis.__exactAnyInput } : null) : undefined };
+  return { display, anyInput, foldReq, nextFold, before };
 }
 /** Observe changes to `:root`'s computed `font-size` — from browser settings, stylesheets, or direct DOM writes —
  * including sub-pixel changes (10000rem amplifies 1 ULP of f32 at 16px past Blink's 1/64 px LayoutUnit quantum,
@@ -642,8 +700,11 @@ export function watchRootFontSize(changed, platform = globalThis) {
 // LLP 1069.000 D2/D6: pack page facts; agent preferences replace browser readings except display scale.
 // Picture sharing is agent-only; persisted pageshow events count back/forward cache restores.
 export function pageReporter(agent, platform = globalThis) {
+  const coldCall = AGENT_ADMITTED && agent && (() => {
+    try { return launchURL(platform).searchParams.get("coldCall") === "1"; } catch { return false; }
+  })();
   const facts = {
-    "visibility-state": "visible",
+    "visibility-state": coldCall ? "hidden" : "visible",
     frozen: false,
     online: true,
     "can-share": true,
@@ -851,7 +912,7 @@ export function placeReporter(params, platform = globalThis) {
 export function timeReporter(params, platform = globalThis) {
   return (elapsed) => {
     if (!(AGENT_ADMITTED && ["", "1"].includes(params.get("agent")))) {
-      return [platform.Date.now() - elapsed, -new platform.Date().getTimezoneOffset()];
+      return [Math.max(0, Math.floor(platform.Date.now() - elapsed)), -new platform.Date().getTimezoneOffset() || 0];
     }
     const epoch = Number(params.get("epoch") ?? Date.UTC(2026, 0, 1));
     if (!Number.isSafeInteger(epoch) || epoch < 0) {

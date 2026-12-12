@@ -4,6 +4,7 @@
 // host crate and the web's module build over (D2).
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { parseManifest } from './paths.mjs';
 
 /** Names the starter's data/src/lib.rs already uses, and Rust's own: a source type of one of these would not compile. */
 const TAKEN = new Set(['Self', 'Value', 'DataError', 'DataSource', 'ContractValue', 'Greeting', 'Option', 'Result', 'Some', 'None', 'Ok', 'Err', 'String', 'Vec', 'Box']);
@@ -99,7 +100,7 @@ export function writeRustApp(dir, crate, title) {
   rmSync(resolve(dir, 'app.ts'));
   const view = resolve(dir, 'app.contract');
   writeFileSync(view, readFileSync(view, 'utf8').replace('app.ts answers what it asks for.', 'data/src/lib.rs answers what it asks for.'));
-  const { lib, type } = rustNames(crate, title), manifest = resolve(dir, 'app.json'), json = JSON.parse(readFileSync(manifest, 'utf8'));
+  const { lib, type } = rustNames(crate, title), manifest = resolve(dir, 'app.json'), json = parseManifest(readFileSync(manifest, 'utf8'));
   json.rust = { ...json.rust, data: { crate: `${crate}-data`, type: `${lib}::${type}` } };
   writeFileSync(manifest, JSON.stringify(json, null, 2) + '\n');
   for (const [path, text] of Object.entries(rustSources(crate, title))) {

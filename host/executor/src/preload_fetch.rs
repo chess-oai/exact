@@ -307,7 +307,7 @@ fn start_indices(
             Some(fetch) => fetch.with_grants(grants),
             None => lane.endow(grants).fetch,
         };
-        let fetch = reach::gate_fetch(fetch, request.reach);
+        let fetch = reach::gate_fetch(fetch, &request, None);
         let transport = Arc::new(fetch.blocking_adapter(workers.clone()));
         let visited = Mutex::new(vec![request.url.clone()]);
         let timeout = request.timeout_ms;

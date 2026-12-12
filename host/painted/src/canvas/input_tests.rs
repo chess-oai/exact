@@ -1133,3 +1133,318 @@ fn encode_pointer_icon_keeps_zero_for_unchanged_and_encodes_hidden_cursor() {
     assert_eq!(super::encode_pointer_icon(Some(Some(0))), super::ICON_HIDE);
     assert_eq!(super::encode_pointer_icon(Some(Some(1002))), 1002);
 }
+
+#[test]
+fn hover_follows_a_grouped_scroll_of_svg_slices() {
+    let source = r##"component App
+  state over = "none"
+  action setTop(h: bool)
+    over = h ? "top" : (over == "top" ? "none" : over)
+  action setBottom(h: bool)
+    over = h ? "bottom" : (over == "bottom" ? "none" : over)
+  view
+    scroll testId="list" width=200 height=120
+      svg width=200 height=180 viewBox="0 0 200 180" flex-shrink=0
+        rect x=0 y=0 width=200 height=60 fill="#e00" hover=setTop cursor="pointer"
+        rect x=0 y=60 width=200 height=60 fill="#0e0" hover=setBottom cursor="crosshair"
+      box height=200 flex-shrink=0
+"##;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        (),
+        (200., 120.),
+        1.,
+        Default::default(),
+        PainterChoice::Canvas,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let paint = |p: &mut Presenter<()>| {
+        let frame = p.display_frame().unwrap();
+        assert!(p.display_complete(&frame));
+    };
+    paint(&mut p);
+    let list = view_id(&p, "list");
+    let mut painted = super::super::scroll::Painted::capture(&p).unwrap();
+    assert!(painted.groups.iter().any(|(id, _)| *id == list));
+    p.reader_under(30., 30., 1.);
+
+    let mut hovering = Hovering::default();
+    hovering
+        .hover(&mut p, 1., false, Some((30., 30.)), 1., 1_000_000)
+        .unwrap();
+    assert_eq!(slot_str(&p, "over"), "top");
+    assert_eq!(hovering.icon(&mut p), Some(Some(1002)));
+
+    assert_eq!(p.reader_scrolled(list, (0., 60.), 0), Some((0., 60.)));
+    assert!(
+        painted.shift(&mut p, None, 1., false).is_none(),
+        "scroll-only shift must not bypass hover tracking while a pointer rests in the viewport"
+    );
+    paint(&mut p);
+    hovering.follow(&mut p, 1.);
+    assert_eq!(slot_str(&p, "over"), "bottom");
+    assert_eq!(hovering.icon(&mut p), Some(Some(1007)));
+
+    hovering
+        .hover(&mut p, 1., false, None, 2., 2_000_000)
+        .unwrap();
+    assert_eq!(slot_str(&p, "over"), "none");
+    paint(&mut p);
+    let mut painted = super::super::scroll::Painted::capture(&p).unwrap();
+    assert_eq!(p.reader_scrolled(list, (0., 20.), 0), Some((0., 20.)));
+    assert!(
+        painted.shift(&mut p, None, 1., false).is_some(),
+        "scroll-only shift must resume after hover exit clears hover_point"
+    );
+}
+
+struct TestSurfacePainter;
+
+impl crate::presenter::top::SurfacePainter for TestSurfacePainter {
+    fn record(
+        &mut self,
+        _size: (f32, f32),
+        scale: f32,
+        paint: &mut dyn FnMut(&mut dyn crate::paint::Backend),
+    ) -> Vec<u32> {
+        let mut r = super::super::Recorder::for_surface();
+        r.scale = scale;
+        paint(&mut r);
+        std::mem::take(&mut r.ops)
+    }
+}
+
+#[test]
+fn surface_menu_and_alert_hover_updates_cursor_handlers_and_material_state_layer() {
+    let source = r##"component App
+  state log = ""
+  action note(s: string)
+    log = log == "" ? s : `${log} ${s}`
+  action onMenu(h: bool)
+    note(h ? "m+" : "m-")
+  action onAlert(h: bool)
+    note(h ? "a+" : "a-")
+  action noop
+    let _ = 0
+  view
+    column width=360 height=640
+      button "Open menu" popovertarget="m" testId="open-menu" cursor="grab"
+      column id="m" popover="auto" role="menu" cursor="help"
+        button "Rename" testId="rename" cursor="pointer" hover=onMenu press=noop
+        button "Locked" testId="locked" cursor="not-allowed" disabled=true press=noop
+      button "Open alert" commandfor="dlg" command="show-modal" testId="open-alert"
+      dialog id="dlg" role="alertdialog" aria-label="Confirm" closedby="any"
+        text "Proceed?"
+        button "OK" testId="ok" cursor="pointer" hover=onAlert press=noop commandfor="dlg" command="close"
+        button "Cancel" commandfor="dlg" command="close"
+"##;
+    let scale = 2.0_f32;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        (),
+        (360., 640.),
+        scale,
+        Default::default(),
+        PainterChoice::Canvas,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.serve_requests();
+    p.serve_windows(Box::new(TestSurfacePainter));
+    p.frame();
+    p.tell_shell();
+    let _ = p.take_requests();
+
+    let mut hovering = Hovering::default();
+    let open_menu = view_id(&p, "open-menu");
+    p.tap(open_menu).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    p.tell_shell();
+    let _ = p.take_requests();
+
+    let shown = p.surface().expect("menu open");
+    let serial = shown.serial;
+    let r0 = shown.targets[0].rect;
+    let r1 = shown.targets[1].rect;
+    let at_r0 = ((r0.0 + r0.2 / 2.) * scale, (r0.1 + r0.3 / 2.) * scale);
+    let at_r1 = ((r1.0 + r1.2 / 2.) * scale, (r1.1 + r1.3 / 2.) * scale);
+    let at_pad = (2. * scale, 2. * scale);
+
+    // Hovering enabled menu row lights Material state layer, fires hover(+), and sets HAND cursor.
+    let rev_before = p.surface().unwrap().revision;
+    hovering
+        .surface_hover(&mut p, scale, serial, false, Some(at_r0), 1., -1)
+        .unwrap();
+    assert_eq!(hovering.icon(&mut p), Some(Some(HAND)));
+    assert_eq!(slot_str(&p, "log"), "m+");
+    assert!(
+        p.surface().unwrap().revision > rev_before,
+        "hovering a menu row must bump surface revision for Material 8% state layer"
+    );
+    p.tell_shell();
+    assert!(
+        p.take_requests().is_some(),
+        "hovering a menu row must queue updated surface picture"
+    );
+
+    // Out-of-order page exit after entering the popup window must not clear the menu hover.
+    hovering.hover(&mut p, scale, false, None, 2., -1).unwrap();
+    assert_eq!(hovering.icon(&mut p), None);
+    assert_eq!(slot_str(&p, "log"), "m+");
+
+    // Disabled row reports its authored `not-allowed` cursor (`TYPE_NO_DROP = 1012`).
+    hovering
+        .surface_hover(&mut p, scale, serial, false, Some(at_r1), 3., -1)
+        .unwrap();
+    assert_eq!(hovering.icon(&mut p), Some(Some(1012)));
+    assert_eq!(slot_str(&p, "log"), "m+ m-");
+
+    // Container padding falls back to the menu container's `help` cursor (`TYPE_HELP = 1003`).
+    hovering
+        .surface_hover(&mut p, scale, serial, false, Some(at_pad), 4., -1)
+        .unwrap();
+    assert_eq!(hovering.icon(&mut p), Some(Some(1003)));
+
+    // Leaving the menu resets cursor to platform default (-1 / Some(None)).
+    hovering
+        .surface_hover(&mut p, scale, serial, false, None, 5., -1)
+        .unwrap();
+    assert_eq!(hovering.icon(&mut p), Some(None));
+
+    // Re-enter and dismiss the menu: closing resets the pointer icon.
+    hovering
+        .surface_hover(&mut p, scale, serial, false, Some(at_r0), 6., -1)
+        .unwrap();
+    assert_eq!(hovering.icon(&mut p), Some(Some(HAND)));
+    p.surface_tool(
+        serial,
+        crate::presenter::top::event::DISMISSED,
+        (0., 0.),
+        0,
+        7.,
+    );
+    hovering.surface_changed(&mut p, serial, crate::presenter::top::event::DISMISSED, 0);
+    assert!(p.surface().is_none());
+    assert_eq!(hovering.icon(&mut p), Some(None));
+
+    // Alert dialog in its own window hovers buttons, shows cursor, and resets on leave.
+    p.frame();
+    let open_alert = view_id(&p, "open-alert");
+    p.tap(open_alert).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+    let dlg = p.surface().expect("alert open");
+    let dlg_serial = dlg.serial;
+    let ok_id = view_id(&p, "ok");
+    let ok = dlg
+        .targets
+        .iter()
+        .find(|t| t.node == ok_id)
+        .expect("OK button target")
+        .rect;
+    let at_ok = ((ok.0 + ok.2 / 2.) * scale, (ok.1 + ok.3 / 2.) * scale);
+    hovering
+        .surface_hover(&mut p, scale, dlg_serial, false, Some(at_ok), 8., -1)
+        .unwrap();
+    assert_eq!(hovering.icon(&mut p), Some(Some(HAND)));
+    assert!(slot_str(&p, "log").ends_with("a+"));
+    hovering
+        .surface_hover(&mut p, scale, dlg_serial, false, None, 9., -1)
+        .unwrap();
+    assert_eq!(hovering.icon(&mut p), Some(None));
+    assert!(slot_str(&p, "log").ends_with("a+ a-"));
+}
+
+#[test]
+fn bar_pane_hover_updates_cursor_handlers_and_material_state_layer() {
+    let source = r##"component App
+  state log = ""
+  action onBar(h: bool)
+    log = log == "" ? (h ? "b+" : "b-") : `${log} ${h ? "b+" : "b-"}`
+  action noop
+    let _ = 0
+  view
+    main navigationKey="home" navigationBack="" width="100%" height="100%"
+      column navigationKey="home"
+        header
+          h1 "Inbox"
+          button "Search" testId="search" cursor="pointer" hover=onBar press=noop
+        text "Body"
+"##;
+    let scale = 2.0_f32;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        (),
+        (360., 640.),
+        scale,
+        Default::default(),
+        PainterChoice::Canvas,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    assert!(p.serve_bars(Box::new(TestSurfacePainter)).is_none());
+    p.frame();
+    let _ = p.reader_bars(scale);
+
+    let btn = p.bars().0.expect("top bar").targets[0].rect;
+    let at_btn = ((btn.0 + btn.2 / 2.) * scale, (btn.1 + btn.3 / 2.) * scale);
+
+    let mut hovering = Hovering::default();
+    hovering
+        .bar_hover(
+            &mut p,
+            scale,
+            crate::presenter::bars::TOP,
+            false,
+            Some(at_btn),
+            1.,
+            -1,
+        )
+        .unwrap();
+    assert_eq!(hovering.icon(&mut p), Some(Some(HAND)));
+    assert_eq!(slot_str(&p, "log"), "b+");
+    assert!(
+        p.reader_bars(scale).is_some(),
+        "hovering a bar button must repaint the bar with its hover state layer"
+    );
+
+    hovering
+        .bar_hover(
+            &mut p,
+            scale,
+            crate::presenter::bars::TOP,
+            false,
+            None,
+            2.,
+            -1,
+        )
+        .unwrap();
+    assert_eq!(hovering.icon(&mut p), Some(None));
+    assert_eq!(slot_str(&p, "log"), "b+ b-");
+    assert!(p.reader_bars(scale).is_some());
+
+    // A finger press on the bar clears the resting hover and resets the pointer icon.
+    hovering
+        .bar_hover(
+            &mut p,
+            scale,
+            crate::presenter::bars::TOP,
+            false,
+            Some(at_btn),
+            3.,
+            -1,
+        )
+        .unwrap();
+    assert_eq!(hovering.icon(&mut p), Some(Some(HAND)));
+    p.bar_tool(
+        crate::presenter::bars::TOP,
+        0,
+        (btn.0 + btn.2 / 2., btn.1 + btn.3 / 2.),
+        1,
+        4.,
+    );
+    hovering.bar_changed(crate::presenter::bars::TOP, 0, 1);
+    assert_eq!(hovering.icon(&mut p), Some(None));
+}

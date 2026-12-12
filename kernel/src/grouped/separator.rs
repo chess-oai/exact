@@ -7,7 +7,9 @@
 //! that draws the sheet reads it here; the web's sheet, which keeps no
 //! kernel, draws the same line in CSS (`host/web/index.html`).
 
-use crate::generated::{BoxSizing, Direction, Display, Overflow, PropId, StyleId, Visibility};
+use crate::generated::{
+    BoxSizing, Direction, Display, NodeType, Overflow, PropId, StyleId, Visibility,
+};
 use crate::id::{Frame, ViewId};
 use crate::kernel::{Kernel, NodeRef};
 use crate::style::{metrics, ColorValue, StyleValue};
@@ -132,12 +134,8 @@ impl Kernel {
     /// accessory.
     fn after_symbol(&self, row: &NodeRef<'_>) -> Option<(f32, f32)> {
         let accessory = |n: &NodeRef<'_>| {
-            super::apple_symbol(n).is_some_and(|s| {
-                matches!(
-                    s.as_str(),
-                    "chevron.forward" | "chevron.right" | "checkmark"
-                )
-            })
+            (n.node_type == NodeType::Image && n.props.str(PropId::RowDisclosure).is_some())
+                || super::apple_symbol(n).is_some_and(|s| s == "checkmark")
         };
         let mut shown = row
             .children()

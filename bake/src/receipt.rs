@@ -77,7 +77,7 @@ pub(crate) fn emit(
         "EXACT_GPU_DEVELOPMENT",
         "EXACT_GPU_WEB_PRODUCTS",
     ] {
-        println!("cargo:rerun-if-env-changed={name}");
+        crate::cargo_line!("cargo:rerun-if-env-changed={name}");
     }
     let mut plan_bytes = std::fs::read(out.join("app.plan")).map_err(|e| {
         format!("the app bake must write OUT_DIR/app.plan before compatibility_id: {e}")
@@ -180,9 +180,14 @@ pub(crate) fn emit(
             "eventRecordFields",
             "compositionEvents",
             "dropAcceptEndings",
+            "unbakedSourceFallbacks",
             "listedInput",
             "forgetState",
             "fieldControlSize",
+            "documentScrollBy",
+            "svgShapeFocus",
+            "dialogCancelPreventDefault",
+            "plainAtoms",
         ] {
             let value = &entry_graph["artifacts"][0]["requires"][key];
             if !value.is_null() {
@@ -278,7 +283,7 @@ pub(crate) fn emit(
             serde_json::from_str(&products).map_err(|e| format!("EXACT_GPU_WEB_PRODUCTS: {e}"))?;
         let mut declared = Declared::new();
         for path in paths {
-            println!("cargo:rerun-if-changed={}", path.display());
+            crate::cargo_line!("cargo:rerun-if-changed={}", path.display());
             let bytes =
                 std::fs::read(&path).map_err(|e| format!("GPU product {}: {e}", path.display()))?;
             declare(&path, &bytes, &mut declared)?;
@@ -306,7 +311,7 @@ pub(crate) fn emit(
                 compat.embedded["genesis"] = json!(false);
             }
             exact_update_trust::ProductionInput::Receipt(path) => {
-                println!("cargo:rerun-if-changed={}", path.display());
+                crate::cargo_line!("cargo:rerun-if-changed={}", path.display());
                 let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                 apply_release(compat, &raw, &plan_bytes)?;
             }
@@ -367,8 +372,8 @@ pub(crate) fn asset_cards(
     platform: &str,
 ) -> Result<(Vec<Value>, Option<String>), String> {
     let gate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/filesystem.mjs");
-    println!("cargo:rerun-if-changed={}", gate.display());
-    println!(
+    crate::cargo_line!("cargo:rerun-if-changed={}", gate.display());
+    crate::cargo_line!(
         "cargo:rerun-if-changed={}",
         gate.with_file_name("texture-families.mjs").display()
     );
@@ -418,7 +423,7 @@ pub(crate) fn asset_cards(
     exact_update::check_asset_names(cards.iter().filter_map(|c| c["name"].as_str()))
         .map_err(|e| format!("bake asset gate: {e}"))?;
     let outputs = watch::bake_outputs(out);
-    println!("cargo:rerun-if-env-changed=EXACT_ASSET_ROOTS");
+    crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_ASSET_ROOTS");
     let declared = std::env::var("EXACT_ASSET_ROOTS").ok();
     let roots = ["assets", "deck"]
         .into_iter()
@@ -438,7 +443,7 @@ pub(crate) fn asset_cards(
         );
     let paths = roots.collect::<std::collections::BTreeSet<_>>();
     for path in paths {
-        println!("cargo:rerun-if-changed={}", path.display());
+        crate::cargo_line!("cargo:rerun-if-changed={}", path.display());
     }
     let family = inventory["family"].as_str().map(str::to_owned);
     Ok((cards, family))
@@ -506,7 +511,7 @@ fn stage_rust_bundle(
     let receipt_path = directory.join("app.module.json");
     let module_path = directory.join(filename);
     for path in [&receipt_path, &module_path] {
-        println!("cargo:rerun-if-changed={}", path.display());
+        crate::cargo_line!("cargo:rerun-if-changed={}", path.display());
     }
     let receipt = read_rust_artifact(&receipt_path, 1 << 20)?;
     let module = read_rust_artifact(&module_path, 32 << 20)?;
@@ -757,6 +762,7 @@ pub fn plan_graph_entry(
     }
     if let Some(c) = check_platform {
         crate::compat::check_control_size(app, c, [&plan])?;
+        crate::compat::refuse_unrun_commands([&plan], c, target)?;
     }
     crate::web_only::check(app, p, target, [&plan])?;
     let mut inputs = inputs.clone();
@@ -817,7 +823,7 @@ fn apply_android_permissions(
             .filter(|p| p.exists())
             .chain(files)
         {
-            println!("cargo:rerun-if-changed={}", path.display());
+            crate::cargo_line!("cargo:rerun-if-changed={}", path.display());
         }
     }
     graph["artifacts"][0]["requires"]["androidPermissions"] = json!(permissions);
@@ -1031,8 +1037,45 @@ fn artifact_graph(
     {
         requires.insert("fieldControlSize".into(), json!(true));
     }
+    if matches!(platform, "ios" | "macos" | "tvos" | "apple")
+        && !target.contains("android")
+        && !target.contains("watchos")
+        && exact_runner::uses::runs_document_scroll_by(plan)
+    {
+        requires.insert("documentScrollBy".into(), json!(true));
+    }
+    if (platform != "web" || target.contains("android"))
+        && !target.contains("watchos")
+        && exact_runner::uses::svg_element_uses_focus(plan)
+    {
+        requires.insert("svgShapeFocus".into(), json!(true));
+    }
+    if matches!(platform, "ios" | "macos" | "tvos" | "apple")
+        && !target.contains("android")
+        && !target.contains("watchos")
+        && exact_runner::uses::dialog_cancel_prevents_default(plan)
+    {
+        requires.insert("dialogCancelPreventDefault".into(), json!(true));
+    }
+    if matches!(platform, "ios" | "macos" | "tvos" | "apple")
+        && !target.contains("android")
+        && !target.contains("watchos")
+        && exact_runner::uses::uses_plain_atoms(plan)
+    {
+        requires.insert("plainAtoms".into(), json!(true));
+    }
     if crate::drop_accept_endings::required(plan, platform, target) {
         requires.insert("dropAcceptEndings".into(), json!(true));
+    }
+    if let Some(formats) = crate::font_formats::required(plan, platform, target) {
+        requires.insert("fontFormats".into(), formats);
+    }
+    // @ref LLP 1048.003 D6 — an older runner cannot boot an empty source fallback.
+    if plan.resources.iter().any(|r| {
+        r.placeholder
+            .is_some_and(|id| plan.resources[id.0 as usize].initial.len == 0)
+    }) {
+        requires.insert("unbakedSourceFallbacks".into(), json!(true));
     }
     if crate::compat::check_listed_input(platform, [(artifact_name(plan), plan)])? {
         requires.insert(
@@ -1389,7 +1432,7 @@ type Declared = std::collections::BTreeMap<String, (Vec<String>, String)>;
 /// belongs to this app and cohort, which the loader checks before opening it.
 /// The surfaces it declares the arguments of go into `declared`.
 fn gpu_product(path: &Path, declared: &mut Declared) -> Result<(String, String), String> {
-    println!("cargo:rerun-if-changed={}", path.display());
+    crate::cargo_line!("cargo:rerun-if-changed={}", path.display());
     let bytes = std::fs::read(path).map_err(|e| format!("GPU product {}: {e}", path.display()))?;
     let name = declare(path, &bytes, declared)?;
     Ok((name, code_digest(&bytes)))
@@ -1417,40 +1460,7 @@ fn declare(path: &Path, bytes: &[u8], declared: &mut Declared) -> Result<String,
 /// compiles before this bake reads the Contract, so the two disagree only
 /// when a source changed in between; at run time the canvas would fail to
 /// bind.
-fn surface_arguments(plan: &exact_plan::Plan, declared: &Declared) -> Result<(), String> {
-    let arguments = declared
-        .iter()
-        .map(|(surface, (names, _))| (surface.clone(), names.clone()))
-        .collect();
-    let missing = exact_plan::surface_arguments::undeclared(plan, &arguments);
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let each = missing.iter().map(|found| {
-        use exact_plan::surface_arguments::Undeclared;
-        let surface = found.surface();
-        let (names, product) = &declared[surface];
-        let has = if names.is_empty() { "none".to_owned() } else { names.join(", ") };
-        match found {
-            Undeclared::Name { argument, .. } => format!("canvas surface `{surface}` passes `{argument}`, which the GPU product {product} does not declare (it declares {has})"),
-            Undeclared::Arity { passed, .. } => format!("canvas surface `{surface}` passes {passed} values by position, and the GPU product {product} declares {} argument{} ({has})", names.len(), if names.len() == 1 { "" } else { "s" }),
-        }
-    });
-    Err(format!(
-        "{}: a source changed after the GPU product compiled and before the Contract bake read it (an edit while the build ran); build again",
-        each.collect::<Vec<_>>().join("; ")
-    ))
-}
-
-/// Whether `plan` binds `compositionstart=` or `compositionend=`.
-pub(crate) fn binds_composition(plan: &exact_plan::Plan) -> bool {
-    plan.handlers.iter().any(|h| {
-        matches!(
-            h.event,
-            exact_plan::EventKind::Compositionstart | exact_plan::EventKind::Compositionend
-        )
-    })
-}
+pub(crate) use launch::{binds_composition, surface_arguments};
 
 fn hash(bytes: &[u8]) -> String {
     exact_update::sha256_hex(bytes)

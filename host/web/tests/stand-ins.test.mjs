@@ -27,7 +27,7 @@ test('a staged loader shares a pending promise and retries a refused load', asyn
 });
 
 test('every web host import in the JS runtime has a real helper or a complete stand-in', () => {
-  for (const file of readdirSync(webJs).filter(file => file.endsWith('.js'))) {
+  for (const file of readdirSync(webJs).filter(file => file.endsWith('.js') && !file.endsWith('.test.js'))) {
     const source = readFileSync(resolve(webJs, file), 'utf8');
     const imports = parseSync(file, source).program.body.filter(entry => entry.type === 'ImportDeclaration'
       && /^\.\.\/web\/(?:[\w-]+\/)*[\w-]+\.js$/.test(entry.source.value));
@@ -135,4 +135,46 @@ test('a page that serves only some modules takes only their imports, under a def
   expect(glue.glueImports(source, text.replace('const tools = {};', ''), ['./tools.js'])).toEqual({ names: ['tools'], code: "import * as tools from './tools.js';" });
   expect(glue.glueImports(source, text, ['./driver.js', './tools.js']).names).toEqual(['fallback', 'driver']);
   expect(glue.glueImports(source, 'export default class { run() { return driver; } }').names).toEqual(['driver']);
+});
+
+test('stand-ins cover export *, import *, and default + named sibling imports through Bun module loading', async () => {
+  const rtDir = mkdtempSync(resolve(tmpdir(), 'exact-standin-rt-'));
+  const agentDir = mkdtempSync(resolve(tmpdir(), 'exact-standin-agent-'));
+  const givenDir = mkdtempSync(resolve(tmpdir(), 'exact-standin-given-'));
+  try {
+    // rt.js does `export * from './router.js'` and `import * as Ov from './overlay.js'`.
+    fixtures.stageRuntime(rtDir, ['rt.js']);
+    const rtMod = await import(resolve(rtDir, 'rt.js'));
+    for (const name of ['routes', 'launch', 'carryRouter', 'x_searchParam', 'x_sharedFiles', 'Names']) {
+      expect(typeof rtMod[name], `rt.js re-export ${name}`).toBe('function');
+    }
+    const overlayStub = await import(resolve(rtDir, 'overlay.js'));
+    expect(typeof overlayStub.accept).toBe('function');
+    expect(typeof overlayStub.land).toBe('function');
+    expect(typeof overlayStub.Writes).toBe('function');
+
+    // agent.js does `import names, { types, sourceTypes } from './names.js'` and `import * as perf from './perf.js'`.
+    fixtures.stageRuntime(agentDir, ['agent.js']);
+    const agentMod = await import(resolve(agentDir, 'agent.js'));
+    expect(typeof agentMod.install).toBe('function');
+    const namesStub = await import(resolve(agentDir, 'names.js'));
+    expect(typeof namesStub.default).toBe('function');
+    expect(typeof namesStub.types).toBe('function');
+    expect(typeof namesStub.sourceTypes).toBe('function');
+    const perfStub = await import(resolve(agentDir, 'perf.js'));
+    expect(typeof perfStub.pf).toBe('function');
+    expect(typeof perfStub.reply).toBe('function');
+
+    // `given` supports default exports alongside named overrides.
+    fixtures.stageRuntime(givenDir, ['agent.js'], { 'names.js': { default: '["alpha"]', types: '["text"]' } });
+    const givenNames = await import(resolve(givenDir, 'names.js'));
+    expect(givenNames.default).toEqual(['alpha']);
+    expect(givenNames.types).toEqual(['text']);
+    expect(typeof givenNames.sourceTypes).toBe('function');
+    expect(typeof (await import(resolve(givenDir, 'agent.js'))).install).toBe('function');
+  } finally {
+    rmSync(rtDir, { recursive: true, force: true });
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(givenDir, { recursive: true, force: true });
+  }
 });

@@ -104,6 +104,20 @@ fn a_package_shell_reports_no_app_module_and_its_refusal_rejects() {
     }
 }
 
+/// The native prelude defines neither `document` nor `WorkerGlobalScope`: a development bake serving several hosts
+/// reads either as a browser, where a clipboard write's precondition refuses nothing (expo/exact#1588 part 1).
+#[test]
+fn the_native_prelude_defines_no_browser_globals() {
+    let root = Root::new();
+    let mut m = root.module();
+    m.activate().unwrap();
+    let mut store = Store::new(GRANTS, []);
+    assert_eq!(
+        super::storage::call(&mut m, &mut store, "browser-globals", ""),
+        "undefined|undefined"
+    );
+}
+
 /// A module that takes no long calls answers `native.later` through `call`.
 #[test]
 fn native_later_without_a_handler_answers_now() {
@@ -333,4 +347,102 @@ fn a_worker_native_call_marks_the_main_store() {
     };
     assert_eq!(super::storage::text(value), "worker:\"hi\"");
     assert_eq!(store.observations(), (1, 0, 0, 1));
+}
+
+#[test]
+fn clipboard_write_order_gates_origin_and_paths_before_calling_host() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let host_calls = Arc::new(AtomicUsize::new(0));
+    let seen = host_calls.clone();
+    let root = Root::new();
+    let mut module = root.module();
+    let native = module.native().unwrap();
+    native.sync(
+        [("clipboard.writeOrder".into(), None)]
+            .into_iter()
+            .collect(),
+    );
+    native.host_call(Some(Arc::new(move |_| {
+        let n = seen.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(format!(r#"{{"order":"{n}"}}"#).into_bytes())
+    })));
+    module.activate().unwrap();
+    let mut store = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
+
+    // App origin with granted path (`GRANTS` grants `fs.read app:/data`): reaches host and reserves.
+    store.set_app_origin(true);
+    let ok_args = args(
+        "clipboard-order",
+        r#"{"waiting":true,"paths":["app:/data/pic.png"]}"#,
+    );
+    let Answer::Now(v) = module.answer(&mut store, "work", &ok_args).unwrap() else {
+        panic!("expected synchronous answer");
+    };
+    assert_eq!(super::storage::text(v), r#"{"order":"1"}"#);
+    assert_eq!(host_calls.load(Ordering::SeqCst), 1);
+
+    // Tool/non-app origin: skipped before calling host so no sequence ticket is taken.
+    store.set_app_origin(false);
+    let Answer::Now(v) = module.answer(&mut store, "work", &ok_args).unwrap() else {
+        panic!("expected synchronous answer");
+    };
+    assert_eq!(super::storage::text(v), r#"{"skip":true}"#);
+    assert_eq!(host_calls.load(Ordering::SeqCst), 1);
+
+    // App origin with ungranted or malformed path: skipped before calling host.
+    store.set_app_origin(true);
+    for bad in [
+        r#"{"waiting":false,"paths":["app:/cache/denied.png"]}"#,
+        r#"{"waiting":false,"paths":["../escape.png"]}"#,
+        r#"{"waiting":false,"paths":["app:/data"]}"#,
+    ] {
+        let a = args("clipboard-order", bad);
+        let Answer::Now(v) = module.answer(&mut store, "work", &a).unwrap() else {
+            panic!("expected synchronous answer");
+        };
+        assert_eq!(super::storage::text(v), r#"{"skip":true}"#, "{bad}");
+    }
+    assert_eq!(host_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn sequence_advanced_wakes_and_aborts_parked_never_promise() {
+    let root = Root::new();
+    let mut module = root.module();
+    module.activate().unwrap();
+    let mut store = Store::new(GRANTS, Vec::<(String, Vec<u8>)>::new());
+    let target = exact_runner::Target::Mutation(0);
+    let a = args("sequence-wait", "1");
+
+    // Start awaiting a never-settling promise watched on `clipboard:write`: parks as `Dispatch::Held`.
+    let Answer::Later(req) = module.answer_for(target, &mut store, "work", &a).unwrap() else {
+        panic!("expected parked waiting call");
+    };
+    let token = req.continuation.expect("continuation token");
+    assert!(matches!(
+        module.dispatch(token, &store),
+        exact_runner::Dispatch::Held
+    ));
+
+    // Same order does not wake; newer order wakes immediately and settles cleanly.
+    assert!(module.sequence_advanced("clipboard:write", "2"));
+    let released = module.release(&store);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].0, token);
+    assert!(matches!(released[0].1, exact_runner::Dispatch::Again));
+    let Answer::Now(v) = module
+        .parse_for(
+            target,
+            &mut store,
+            "work",
+            &a,
+            exact_runner::Dispatch::again_outcome(),
+        )
+        .unwrap()
+    else {
+        panic!("expected settled answer after sequence advance");
+    };
+    assert_eq!(super::storage::text(v), "superseded:2");
+    assert!(!module.sequence_advanced("clipboard:write", "3"));
 }

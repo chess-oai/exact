@@ -28,6 +28,7 @@ import { resolve } from 'node:path';
 import { decodePng } from '../../scripts/png.mjs';
 import { chromium } from '../../scripts/agent-launch.mjs';
 import { HOST_DEV, cargoEnvironment } from '../../scripts/app.mjs';
+import { writeStream } from '../../scripts/paths.mjs';
 import { fileURLToPath } from 'node:url';
 
 const here = resolve(fileURLToPath(new URL('.', import.meta.url)));
@@ -218,8 +219,8 @@ async function timelinesParity() {
         if (!(Math.abs(got - value) <= 1e-3)) wrong.push(`${sample.scroller}@${sample.at} ${name}: wasm ${got}, js ${value}`);
       }
     }
-    for (const w of wrong) console.error(`  ${w}`);
-    console.log(`timelines: the wasm target ${wrong.length ? `disagrees on ${wrong.length} samples` : 'shows every sample the JS target does'}`);
+    if (wrong.length) await writeStream(process.stderr, wrong.map(w => `  ${w}\n`).join(''));
+    await writeStream(process.stdout, `timelines: the wasm target ${wrong.length ? `disagrees on ${wrong.length} samples` : 'shows every sample the JS target does'}\n`);
     if (wrong.length) process.exit(1);
   }
   const check = spawnSync('cargo', ['test', '-q', '-p', 'exact-web', '--lib', 'parity::timelines'], { cwd: root, stdio: 'inherit' });
@@ -275,7 +276,7 @@ async function paintParity() {
 
 async function browserParity() {
   const cases = run(['cases']);
-  if (cases.status !== 0) { console.error(cases.stderr); process.exit(1); }
+  if (cases.status !== 0) { await writeStream(process.stderr, `${cases.stderr ?? ''}\n`); process.exit(1); }
   const html = readFileSync(resolve(here, 'parity.html'));
   const server = createServer((req, res) => {
     if (req.url.startsWith('/cases.json')) { res.writeHead(200, { 'content-type': 'application/json' }); res.end(cases.stdout); return; }
@@ -312,15 +313,15 @@ async function browserParity() {
   let text = await render();
   if (!text || /^error /m.test(text)) text = await render();
   server.close();
-  if (!text || /^error /m.test(text)) { console.error('the page did not finish:\n' + text.slice(0, 500)); process.exit(1); }
+  if (!text || /^error /m.test(text)) { await writeStream(process.stderr, `the page did not finish:\n${text.slice(0, 500)}\n`); process.exit(1); }
   const lines = text.trim().split('\n');
   const browser = lines.find((l) => l.startsWith('browser '))?.slice(8) ?? 'unknown browser';
   const header = run(['header', `${new Date().toISOString().slice(0, 10)}, ${browser}`]).stdout;
   const fixture = resolve(here, 'tests/fixtures/browser-motion.txt');
   writeFileSync(fixture, header + lines.filter((l) => l.startsWith('sample ')).join('\n') + '\n');
-  console.log(`recorded ${lines.filter((l) => l.startsWith('sample ')).length} samples from ${browser} → host/web/tests/fixtures/browser-motion.txt`);
   const check = run(['check', fixture]);
-  process.stdout.write(check.stdout);
+  await writeStream(process.stdout, `recorded ${lines.filter((l) => l.startsWith('sample ')).length} samples from ${browser} → host/web/tests/fixtures/browser-motion.txt\n${check.stdout ?? ''}`);
+  if (check.stderr) await writeStream(process.stderr, check.stderr);
   process.exit(check.status ?? 1);
 
 }

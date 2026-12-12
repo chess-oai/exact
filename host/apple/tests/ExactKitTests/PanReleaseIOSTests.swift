@@ -477,6 +477,106 @@ final class PanReleaseIOSTests: XCTestCase {
         XCTAssertFalse(PinchLift.consume(for: scroll))
     }
 
+    /// A pair that lifts cleanly from a route's page viewport leaves the page where it is, as it leaves the session's
+    /// viewport: the route controller, the page's delegate, consumes the lift as `ScrollPump` does.
+    func testAPinchLiftedFromARoutesPageViewportFlingsItNowhere() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        let (session, page) = try pinchRoute(in: window)
+        defer { session.destroy(); window.isHidden = true }
+        page.contentOffset.y = 400
+        let lift = PinchLift()
+        PinchLift.attach(lift, to: page)
+        lift.endPair(scrolls: [page])
+        let proposed = CGPoint(x: 0, y: 900)
+        var rest = proposed
+        page.delegate?.scrollViewWillEndDragging?(page, withVelocity: CGPoint(x: 0, y: 3), targetContentOffset: &rest)
+        XCTAssertEqual(rest, page.contentOffset, "the delegate replaces the proposed target with the current offset")
+
+        // A nested scroller can handle the pinch's drag, so the page only sees the next drag
+        let leftover = PinchLift()
+        PinchLift.attach(leftover, to: page)
+        leftover.endPair(scrolls: [page])
+        page.delegate?.scrollViewWillBeginDragging?(page)
+        rest = proposed
+        page.delegate?.scrollViewWillEndDragging?(page, withVelocity: CGPoint(x: 0, y: 3), targetContentOffset: &rest)
+        XCTAssertEqual(rest, proposed, "the next drag keeps UIKit's proposed target")
+    }
+
+    func testHostedPinchPansARouteAndReleasesWithoutFlingingIt() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "real touches reach UIKit") }
+        guard ProcessInfo.processInfo.environment["EXACT_TOUCH_PORT"] != nil else {
+            throw missing("touch", "injected fingers pan the route during the pinch")
+        }
+        let touch = try TouchRunner(self)
+        let window = UIWindow(windowScene: scene)
+        let (session, page) = try pinchRoute(in: window)
+        defer { session.destroy(); window.isHidden = true; window.rootViewController = nil; window.windowScene = nil }
+        touch.waitForWindow(window)
+        page.setContentOffset(CGPoint(x: 0, y: 400), animated: false)
+        let before = page.contentOffset.y
+        var releaseOffset: CGFloat?
+        session.presenter.onClipboard = { id, kind, _ in
+            if id == 3, kind == 68 { releaseOffset = page.contentOffset.y }
+        }
+        defer { session.presenter.onClipboard = nil }
+
+        let (x, y) = (window.bounds.midX, window.bounds.midY)
+        let startY = y + 60, endY = y - 80
+        let fingers: [[String: Any]] = try [-1.0, 1.0].map { side in
+            ["screen": try fixed(CGPoint(x: x + side * 45, y: startY), in: window), "press": 0.05,
+             "path": [["to": try fixed(CGPoint(x: x + side * 90, y: endY), in: window), "over": 0.2, "hold": 0.0]]]
+        }
+        let gesture: [String: Any] = [
+            "op": "fingers", "fingers": fingers,
+            "display": [Double(window.screen.bounds.width), Double(window.screen.bounds.height)],
+        ]
+        XCTAssertEqual(try touch.ask(gesture)["done"] as? Bool, true)
+        waitFor("the route's pinch release", cap: 5) { releaseOffset != nil }
+        let release = try XCTUnwrap(releaseOffset)
+        XCTAssertGreaterThan(release, before + 40, "the pinch moves the page before release")
+        waitFor("the page to rest", cap: 5) { !page.isTracking && !page.isDragging && !page.isDecelerating }
+        XCTAssertEqual(page.contentOffset.y, release, accuracy: 2, "the page stays where the pinch released it")
+
+        let child = try XCTUnwrap(session.presenter.views[3])
+        child.handlers.remove("pinchrelease")
+        page.setContentOffset(CGPoint(x: 0, y: before), animated: false)
+        XCTAssertEqual(try touch.ask(gesture)["done"] as? Bool, true)
+        waitFor("the unhandled drag to rest", cap: 5) { !page.isTracking && !page.isDragging && !page.isDecelerating }
+        XCTAssertGreaterThan(page.contentOffset.y, before + (startY - endY) + 20,
+                             "without a pinch handler the page coasts beyond the fingers' travel")
+    }
+
+    private func pinchRoute(in window: UIWindow) throws -> (ExactSession, UIScrollView) {
+        let session = ExactApp.shared.makeSession(label: "pinch-route")
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        let view = ExactView(session: session)
+        view.frame = host.view.bounds
+        host.view.addSubview(view)
+        view.layoutIfNeeded()
+        let size = host.view.bounds.size
+        let contentHeight = size.height + 1_000
+        session.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "props": ["navigationKey": "home", "navigationBack": "back"], "style": ["overflow_y": "auto"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["navigationKey": "home", "navigationBar": "none"]],
+            ["op": "create", "id": 3, "kind": "view", "handlers": ["pinchrelease"]],
+            ["op": "children", "id": 2, "ids": [3]], ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": size.width, "h": size.height],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": size.width, "h": size.height],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": size.width, "h": contentHeight],
+            ["op": "content", "id": 2, "w": size.width, "h": contentHeight],
+        ]))
+        view.layoutIfNeeded()
+        do {
+            return (session, try XCTUnwrap(session.presenter.navigation.activeRouteSurface?.contentViewport))
+        } catch {
+            session.destroy()
+            window.isHidden = true
+            throw error
+        }
+    }
+
     private func hostedPinchSurface(_ scene: UIWindowScene, touch: TouchRunner) throws -> (UIWindow, Presenter, ScrollView, () -> [(UInt32, Double, Double, Double)], () -> Void) {
         let p = Presenter()
         let window = UIWindow(windowScene: scene), host = UIViewController()
@@ -645,6 +745,102 @@ final class PanReleaseIOSTests: XCTestCase {
         let childReleases = events.filter { $0.kind == 68 }
         XCTAssertEqual(childReleases.count, 1, "\(events)")
         XCTAssertEqual(try XCTUnwrap(childReleases.first, "\(events)").scale, 2.0, accuracy: 0.15, "\(events)")
+    }
+
+    func testSwipeDisplacementClampsOneSidedExcess() {
+        let m = SwipeDisplacement(base: 0)
+        let (own, excess) = m.clamped(-45, right: true, left: false)
+        XCTAssertEqual(own, 0, accuracy: 1e-9)
+        XCTAssertEqual(excess, -45, accuracy: 1e-9)
+        let (ownLeft, excessLeft) = m.clamped(30, right: false, left: true)
+        XCTAssertEqual(ownLeft, 0, accuracy: 1e-9)
+        XCTAssertEqual(excessLeft, 30, accuracy: 1e-9)
+        let (ownRight, excessRight) = m.clamped(40, right: true, left: false)
+        XCTAssertEqual(ownRight, 40, accuracy: 1e-9)
+        XCTAssertEqual(excessRight, 0, accuracy: 1e-9)
+    }
+
+    /// A swipe that ends with its excess handed to the pan around it (`handleSwipe`) releases that pan with the
+    /// finger's velocity and lets go of it.
+    func testASwipeHandedToItsListsPanReleasesThatPanWithTheFingersVelocity() throws {
+        let p = Presenter()
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "handlers": ["pan", "panrelease"], "style": ["touch_action": "pan-left pan-y"]],
+            ["op": "create", "id": 2, "kind": "view", "handlers": ["swiperight"], "style": ["touch_action": "pan-y"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 360.0, "h": 300.0],
+            ["op": "frame", "id": 2, "x": 40.0, "y": 40.0, "w": 200.0, "h": 60.0],
+        ]))
+        window.makeKeyAndVisible()
+        let child = try XCTUnwrap(p.views[2])
+        var log: [String] = []
+        p.onPan = { id, dx, dy in log.append("pan \(id) \(dx) \(dy)") }
+        p.onPanRelease = { id, vx, vy in log.append("release \(id) \(vx) \(vy)") }
+        // The swipe right came back 35 points past rest, which the list's pan took
+        let pan = Pan()
+        pan.speed = CGPoint(x: -420, y: 0)
+        child.swipeHandoffTarget = p.views[1]
+        child.swipeHandoffX = -35
+        pan.phase = .ended; pan.moved = CGPoint(x: -35, y: 0)
+        child.handleSwipe(pan)
+        XCTAssertEqual(log, ["release 1 -420.0 0.0"])
+        XCTAssertNil(child.swipeHandoffTarget)
+        XCTAssertEqual(child.swipeHandoffX, 0)
+    }
+
+    /// Synthetic `tap … drag` matches UIKit's pan admission: a drag mostly along an axis a scroller
+    /// hides or has no range on moves nothing (`scrolledBy: [0, 0]`), while an along-axis drag scrolls.
+    func testSyntheticScrollDragRefusesOffAxisAndNoRangeDrags() throws {
+        let session = ExactApp.shared.makeSession(label: "synthetic-drag-admit-\(UUID().uuidString)")
+        defer { session.destroy() }
+        let p = session.presenter
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        window.rootViewController = UIViewController()
+        p.viewport.frame = window.bounds
+        window.rootViewController?.view.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["overflow_x": "hidden", "overflow_y": "auto"]],
+            ["op": "create", "id": 2, "kind": "view"],
+            ["op": "create", "id": 3, "kind": "view", "style": ["overflow_x": "auto", "overflow_y": "auto"]],
+            ["op": "create", "id": 4, "kind": "view"],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "roots", "ids": [1, 3]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 200.0, "h": 200.0],
+            ["op": "content", "id": 1, "w": 200.0, "h": 800.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 200.0, "h": 800.0],
+            ["op": "frame", "id": 3, "x": 200.0, "y": 0.0, "w": 200.0, "h": 200.0],
+            ["op": "content", "id": 3, "w": 200.0, "h": 800.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 0.0, "w": 200.0, "h": 800.0],
+        ]))
+        let vertical = try XCTUnwrap(p.views[1]?.scroll)
+        let twoAxis = try XCTUnwrap(p.views[3]?.scroll)
+        let agent = Agent(session: session)
+
+        // Mostly horizontal (-150, -60) on overflow-y: auto moves nothing (hidden x axis).
+        var reply = agent.tap(["id": 1, "scrollDrag": [-150.0, -60.0], "ms": 0.0])
+        XCTAssertNil(reply["error"], "\(reply)")
+        XCTAssertEqual(reply["scrolledBy"] as? [Double], [0.0, 0.0])
+        XCTAssertEqual(vertical.contentOffset.y, 0, accuracy: 0.5)
+
+        // Mostly horizontal (-150, -60) on overflow: auto with zero horizontal range also moves nothing.
+        reply = agent.tap(["id": 3, "scrollDrag": [-150.0, -60.0], "ms": 0.0])
+        XCTAssertNil(reply["error"], "\(reply)")
+        XCTAssertEqual(reply["scrolledBy"] as? [Double], [0.0, 0.0])
+        XCTAssertEqual(twoAxis.contentOffset.y, 0, accuracy: 0.5)
+
+        // Mostly vertical (-40, -150) scrolls vertically as expected.
+        reply = agent.tap(["id": 1, "scrollDrag": [-40.0, -150.0], "ms": 0.0])
+        XCTAssertNil(reply["error"], "\(reply)")
+        let moved = try XCTUnwrap(reply["scrolledBy"] as? [Double])
+        XCTAssertEqual(moved[0], 0, accuracy: 0.5)
+        XCTAssertGreaterThan(moved[1], 100)
+        XCTAssertGreaterThan(vertical.contentOffset.y, 100)
     }
 
 }

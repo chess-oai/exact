@@ -1,10 +1,11 @@
-import { expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import { expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { captureWebProducts, cargoContractReads, changedContractReads, contractReadReceipt, loopWebDist, privateNativeBuild, privateWebBuild, siteSourceMap } from './web-build.mjs';
+import { captureWebProducts, cargoContractReads, changedContractReads, containsPath, contractReadReceipt, firstSegmentUnder, loopWebDist, privateNativeBuild, privateWebBuild, siteSourceMap, WEB_OUTPUT_MARK, webOutputRefusal } from './web-build.mjs';
 import { appleArtifacts } from '../host/apple/build.mjs';
 import { buildFirst, failureSummary, nativeBuild, planOverride } from './agent-build.mjs';
 import { oneScheme, webBuildFailure } from './app-cli.mjs';
@@ -12,8 +13,28 @@ import { BESIDE_APP_MARKER, generatedPin } from './app-shells.mjs';
 import { linkedBakeDir } from './linked-plan.mjs';
 import { bakeTarget, buildBake, pendingBuildInputs, resolveApp } from './app.mjs';
 import { pinned } from './test-workspace.mjs';
-import { receiptChanges, webChanges, webInputDigests, webInputPresent } from './agent-launch.mjs';
+import { receiptChanges, shown, webChanges, webInputDigests, webInputPresent, webInputs } from './agent-launch.mjs';
 import { replaceBuild } from '../host/web/serve.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
+
+test('a full web input scan takes regular files from directory entries without probing each one', () => {
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-web-scan-')));
+  const app = { dir: resolve(dir, 'app'), manifest: {} };
+  const dep = resolve(dir, 'dep'), source = resolve(dep, 'lib.rs'), nested = resolve(dep, 'nested');
+  try {
+    mkdirSync(app.dir);
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(source, '');
+    writeFileSync(resolve(nested, 'Cargo.toml'), '');
+    const stat = spyOn(fs, 'statSync'), exists = spyOn(fs, 'existsSync');
+    try {
+      expect(webInputs(app, true, -Infinity, [dep]).shared).toEqual([shown(source)]);
+      expect(stat).not.toHaveBeenCalledWith(source);
+      expect(exists).not.toHaveBeenCalledWith(resolve(source, 'Cargo.toml'));
+      expect(webInputs(app, true, Infinity, [dep]).shared).toEqual([]);
+    } finally { stat.mockRestore(); exists.mockRestore(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
 
 // A recorded input in a tree the build copies whole is still one only when no part of its path from the tree's root is a
 // link, as the copy requires; elsewhere the build reads through links.
@@ -40,6 +61,31 @@ test("a failed build's summary keeps the compiler's first error", () => {
   const tail = ['  Compiling app', '  Finished preparing', '  Running compiler'];
   expect(webBuildFailure(['earlier output', ...tail, ''].join('\r\n'))).toEqual(tail);
   expect(webBuildFailure('')).toEqual([]);
+  // Rolldown's refusals are said by their headlines, not only its count (it colours them even when piped; #3899).
+  const red = (code) => `\x1b[31m[${code}] \x1b[0m`, unresolved = (m) => `Could not resolve './${m}' in .gen/language-assets.js`;
+  const rolldown = [
+    'error: Build failed with 3 errors:', '',
+    `${red('UNRESOLVED_IMPORT')}${unresolved('strings.js')}`, '   \x1b[38;5;246m╭─[\x1b[0m .gen/language-assets.js:3:28 ]', '   │', '',
+    `${red('UNRESOLVED_IMPORT')}${unresolved('mount.js')}`, '   │', '',
+    `${red('UNRESOLVED_IMPORT')}${unresolved('fetch-table.js')}`, '   ╰───', '', '', 'Bun v1.4.2 (macOS arm64)',
+  ].join('\n');
+  expect(webBuildFailure(rolldown)).toEqual([[
+    'error: Build failed with 3 errors:',
+    `[UNRESOLVED_IMPORT] ${unresolved('strings.js')}`,
+    `[UNRESOLVED_IMPORT] ${unresolved('mount.js')}`,
+    `[UNRESOLVED_IMPORT] ${unresolved('fetch-table.js')}`,
+  ].join('\n')]);
+  const rolldownPlugin = [
+    'error: Build failed with 1 error:', '',
+    '[plugin exact-mounts] /app/entry.js:1:1',
+    'Error: mount target missing',
+    '    at load (/exact/host/web-js/build.mjs:1:1)', '', 'Bun v1.4.2 (macOS arm64)',
+  ].join('\n');
+  expect(webBuildFailure(rolldownPlugin)).toEqual([[
+    'error: Build failed with 1 error:',
+    '[plugin exact-mounts] /app/entry.js:1:1',
+    'Error: mount target missing',
+  ].join('\n')]);
   // A native build: from the first when the tail would leave it out.
   const many = Array.from({ length: 12 }, (_, i) => error(i + 1, 'type-unknown-name', `unknown name \`n${i}\``)).join('\n');
   expect(failureSummary(`app: the bake failed:\n${many}\n`, { host: 'macos', code: 1, log: 'x.log' })).toStartWith(error(1, 'type-unknown-name', 'unknown name `n0`'));
@@ -177,6 +223,52 @@ test("a web root's source map names each file by its source's home, else its bas
   expect(site.derives.map(d => d.at.file)).toEqual(['theme.forma (3)', 'theme.forma (3)']);
   const unplaced = map => JSON.stringify(map, (key, value) => (key === 'file' ? '' : value));
   expect(unplaced(site)).toBe(unplaced(compiled));
+});
+
+test('siteSourceMap fast path matches canonical compact maps and falls back on non-canonical JSON; contractReadReceipt reads plan-sources.json when fresh', () => {
+  const at = (file, line) => ({ file, line, col: 3, end_col: 12, component: 'Button' });
+  const canonical = {
+    digest: 'a'.repeat(64),
+    nodes: [
+      { ...at('/tmp/my "app"/a.contract', 2), bindings: [{ row: 'color', origin: 'class', class: 'B', at: at('/tmp/my "app"/styles.contract', 4) }] },
+      { ...at('/tmp/other/a.contract', 5), bindings: [] },
+    ],
+    sources: [
+      { file: '/tmp/my "app"/a.contract', sha256: '1'.repeat(64) },
+      { file: '/tmp/other/a.contract', sha256: '2'.repeat(64) },
+      { file: '/tmp/my "app"/styles.contract', sha256: '3'.repeat(64), home: 'styles.contract' },
+    ],
+    slots: [],
+    derives: [],
+    resources: [],
+    actions: [],
+  };
+  const compact = JSON.stringify(canonical);
+  const pretty = JSON.stringify(canonical, null, 2);
+  const fastOut = siteSourceMap(Buffer.from(compact));
+  const fallbackOut = siteSourceMap(Buffer.from(pretty));
+  expect(fastOut).toBe(fallbackOut);
+  expect(JSON.parse(fastOut).sources.map(s => s.file)).toEqual(['a.contract', 'a.contract (2)', 'styles.contract']);
+
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-plan-sources-'));
+  try {
+    writeFileSync(resolve(dir, 'app.plan.map.json'), compact);
+    const fromMap = contractReadReceipt(dir);
+    writeFileSync(resolve(dir, 'plan-sources.json'), JSON.stringify([
+      ['/tmp/my "app"/a.contract', '1'.repeat(64)],
+      ['/tmp/other/a.contract', '2'.repeat(64)],
+      ['/tmp/my "app"/styles.contract', '3'.repeat(64)],
+      ['exact:builtin', '4'.repeat(64)],
+    ]));
+    expect(contractReadReceipt(dir)).toEqual(fromMap);
+    // A stale plan-sources.json older than app.plan.map.json is ignored in favor of the map.
+    writeFileSync(resolve(dir, 'plan-sources.json'), JSON.stringify([['/stale.contract', 'f'.repeat(64)]]));
+    const stale = new Date(Date.now() - 60_000);
+    utimesSync(resolve(dir, 'plan-sources.json'), stale, stale);
+    expect(contractReadReceipt(dir)).toEqual(fromMap);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test.each(['asset edit', 'asset deletion', 'Cargo alias', 'loop fallback', 'loop deletion'])('%s stays a Contract input', kind => {
@@ -445,8 +537,22 @@ test.each(['ios', 'macos'])('repeated private %s drives reuse a validated build'
     await drive();
     await drive(false, 0, variant);
     expect(builds).toBe(beforeSwitch + 1);
-    // A stale build baked for another backend than the drive selects is not kept: its check would refuse it.
+    // Fresh, plan-only-stale, and native-stale seeds baked for another backend are all treated as cache misses (#1313).
     writeFileSync(resolve(dir, 'app.ts'), "export const origin = 'http://127.0.0.1:4400';\n");
+    for (const checkInDrive of [false, true]) {
+      const freshMismatch = privateNativeBuild(base, 'agent'); outputs.push(freshMismatch);
+      Object.assign(process.env, freshMismatch.env);
+      await freshMismatch.seed(host, { checkInDrive });
+      expect(nativeBuild(host, base).missing).toBe(true);
+    }
+    writeFileSync(resolve(dir, 'app.contract'), 'component App\n  text "Plan stale mismatch"\n');
+    const planLater = new Date(Date.now() + 240_000); utimesSync(resolve(dir, 'app.contract'), planLater, planLater);
+    for (const checkInDrive of [false, true]) {
+      const planMismatch = privateNativeBuild(base, 'agent'); outputs.push(planMismatch);
+      Object.assign(process.env, planMismatch.env);
+      await planMismatch.seed(host, { checkInDrive });
+      expect(nativeBuild(host, base).missing).toBe(true);
+    }
     writeFileSync(source, 'native source for the selected backend');
     said = [];
     const owned = privateNativeBuild(base, 'agent'); outputs.push(owned);
@@ -534,12 +640,14 @@ test('paired module capture includes bytecode named only by the embedded receipt
 test('JS Rust producers generate privately and read grants and host imports from their captured module', async () => {
   const { copyBytes } = await import('../host/web-js/glue.mjs');
   const source = readFileSync(resolve(import.meta.dir, '../host/web-js/build.mjs'), 'utf8');
-  const start = source.indexOf('if (rustLinked) {\n  mkdirSync');
+  const start = source.indexOf('if (rustLinked) {\n');
+  expect(start).toBeGreaterThan(-1);
   const body = source.slice(start, source.indexOf('// The granted secrets:', start));
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-js-rust-owner-')), out = resolve(dir, 'out'), gen = resolve(out, '.gen');
   try {
     let read, inspected;
-    const env = { resolve, mkdirSync, copyBytes,
+    const shippedWasm = resolve(out, 'rust/wasm/app.module.wasm');
+    const env = { resolve, mkdirSync, copyBytes, shippedWasm, rustSourcesSha: null, app: 'test',
       rustLinked: true, devReload: true, production: false, devLogic: [], out, ts: false,
       normalizeGrants: () => ({ entries: [] }),
       builtModule() {
@@ -550,7 +658,7 @@ test('JS Rust producers generate privately and read grants and host imports from
       moduleHostImports(path) { inspected = [path, readFileSync(path, 'utf8')]; return { loader: 'rust-data.js', clock: false, sha256: 'captured' }; },
     };
     await new Function('env', `return (async () => {const {${Object.keys(env).join(',')}} = env; let moduleStorage, rustGrants, rustHost, rustGrantSet; ${body}})();`)(env);
-    expect(read).toEqual([resolve(out, 'rust/wasm/app.module.wasm'), 'captured']);
+    expect(read).toEqual([shippedWasm, 'captured']);
     expect(inspected).toEqual(read);
     expect(env.devLogic).toEqual([['rust', 'captured']]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -760,6 +868,37 @@ test('a failed type check keeps its error in a form no pattern knows', () => {
     .toEqual(['warning: one', `Command failed: tsc --noEmit\napp.ts: the staged origin is not a string\nerror: app: app.ts failed the type check every host's build runs`]);
 });
 
+test('webBuildFailure keeps TypeScript errors in files whose names start with warning', () => {
+  const first = "warnings.ts(1,2): error TS2322: Type 'string' is not assignable to type 'number'.";
+  const second = "warning: a.ts(3,4): error TS2322: Type 'boolean' is not assignable to type 'number'.";
+  const note = 'note: check tsconfig';
+  const closing = "error: app: app.ts failed the type check every host's build runs";
+  const stderr = ['warning: real warning', first, second, note, closing].join('\n');
+  expect(webBuildFailure(stderr)).toEqual([
+    'warning: real warning',
+    [first, second, note, closing].join('\n'),
+  ]);
+});
+
+test('webBuildFailure preserves multiline TS diagnostic continuations before trailing notes', () => {
+  const ts2322 = [
+    "app.ts(10,3): error TS2322: Type '{ a: string; }' is not assignable to type '{ a: number; }'.",
+    "  Types of property 'a' are incompatible.",
+    "    Type 'string' is not assignable to type 'number'.",
+  ];
+  const note1 = "note: 'node:fs' is Node's built-in: a data module runs on Hermes and in the browser.";
+  const note2 = "note: Result<…> and Args<…> take a source's name: 'items'";
+  const closing = "error: app: app.ts failed the type check every host's build runs";
+  expect(webBuildFailure(['app.contract.d.ts: updated', ...ts2322, '', note1, note2, closing].join('\n'))).toEqual([
+    'app.contract.d.ts: updated',
+    [...ts2322, note1, note2, closing].join('\n'),
+  ]);
+  // Without a closing type-check failure, an unrelated note does not pull earlier progress lines.
+  expect(webBuildFailure(['unrelated progress line', 'note: heads up', 'error: build failed'].join('\n'))).toEqual([
+    ['note: heads up', 'error: build failed'].join('\n'),
+  ]);
+});
+
 // LLP 1156.006.000 D4: a built app.js past 8 MiB is said, with the compiler's plan code by component when it gave it.
 test('a large built app.js warns with where its size came from', async () => {
   const { APP_JS_WARN_BYTES, sizeWarning } = await import('../host/web-js/module.mjs');
@@ -781,4 +920,209 @@ test('the launch size report counts UTF-8 spans and leaves unmapped code unassig
     const report = entrySizeReport({ code: '// banner\né😀!END\nunmapped', fileName: 'app.js', map }, realpathSync(out));
     expect(report.split('\n').slice(2)).toEqual(['  22 B  (unmapped)', '  6 B  app.js', '  1 B  rt.js']);
   } finally { rmSync(out, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === 'win32')('web output cleanup refuses a symlink swapped in after the ownership check without touching its target', () => {
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-web-swap-')));
+  const modulePath = resolve(import.meta.dir, 'web-build.mjs');
+  try {
+    for (const when of ['before-open', 'mid-cleanup']) {
+      const dist = resolve(dir, `dist-${when}`), foreign = resolve(dir, `foreign-${when}`), moved = resolve(dir, `moved-${when}`);
+      mkdirSync(dist);
+      writeFileSync(resolve(dist, WEB_OUTPUT_MARK), '');
+      writeFileSync(resolve(dist, 'a.txt'), 'a');
+      writeFileSync(resolve(dist, 'b.txt'), 'b');
+      mkdirSync(foreign);
+      writeFileSync(resolve(foreign, 'keep.txt'), 'precious');
+      const probe = spawnSync(process.execPath, ['-e', `
+        import { mock } from 'bun:test';
+        import * as fs from 'node:fs';
+        const { openSync, renameSync, rmSync, symlinkSync } = fs;
+        const [dist, foreign, moved, when, mod] = process.argv.slice(1);
+        let swapped = false;
+        const swap = () => {
+          if (swapped) return;
+          swapped = true;
+          renameSync(dist, moved);
+          symlinkSync(foreign, dist);
+        };
+        mock.module('node:fs', () => ({ ...fs,
+          openSync(p, flags, mode) {
+            if (when === 'before-open' && p === dist) swap();
+            return openSync(p, flags, mode);
+          },
+          rmSync(p, options) {
+            if (when === 'mid-cleanup' && p.startsWith(dist + '/') && !p.endsWith('/.exact-web-output')) swap();
+            return rmSync(p, options);
+          },
+        }));
+        const { prepareWebOutput } = await import(mod);
+        prepareWebOutput({ arg: 'dist', path: dist });
+      `, dist, foreign, moved, when, modulePath], { encoding: 'utf8', timeout: 5000 });
+      expect(probe.status, `${when}: ${probe.stderr}`).toBe(2);
+      expect(probe.stderr, when).toContain('--out dist is a symbolic link; name the directory itself');
+      expect(readFileSync(resolve(foreign, 'keep.txt'), 'utf8')).toBe('precious');
+      expect(existsSync(resolve(foreign, WEB_OUTPUT_MARK))).toBe(false);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === 'win32')('web output check walks 18 chained links past 4,096 bytes and preserves raw non-UTF-8 link targets', () => {
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-web-deep-')));
+  try {
+    const dist = resolve(dir, 'dist');
+    mkdirSync(dist);
+    writeFileSync(resolve(dist, WEB_OUTPUT_MARK), '');
+    writeFileSync(resolve(dist, 'app.plan'), 'plan');
+
+    // 1. 18 short relative symlinks into 240-byte directories (> 4,320 bytes canonical path):
+    // external chain is allowed without ENAMETOOLONG; chain ending inside dist is refused.
+    const seg = 's'.repeat(240);
+    const makeChain = (name, leafTarget) => {
+      const leafDir = resolve(dir, `${name}-leaf`);
+      mkdirSync(leafDir);
+      if (leafTarget) symlinkSync(leafTarget, resolve(leafDir, 'app.plan'));
+      else writeFileSync(resolve(leafDir, 'app.plan'), 'outside-plan');
+      let inner = leafDir;
+      for (let i = 18; i >= 1; i--) {
+        const outer = resolve(dir, `${name}-wrap-${i}`);
+        mkdirSync(outer);
+        renameSync(inner, resolve(outer, seg));
+        symlinkSync(i === 18 ? `${seg}/app.plan` : `${seg}/l${i + 1}`, resolve(outer, `l${i}`));
+        inner = outer;
+      }
+      const rootDir = resolve(dir, name);
+      renameSync(inner, rootDir);
+      return resolve(rootDir, 'l1');
+    };
+    const outsideChain = makeChain('ext', null);
+    const insideChain = makeChain('in', resolve(dist, 'app.plan'));
+    expect(webOutputRefusal({ arg: 'dist', path: dist }, { '--plan': { arg: 'ext/l1', path: outsideChain } })).toBeNull();
+    expect(webOutputRefusal({ arg: 'dist', path: dist }, { '--plan': { arg: 'in/l1', path: insideChain } })).toBe('--plan in/l1 is inside --out dist');
+
+    // 2. Non-UTF-8 (0xff) link target: kept as raw bytes, never decoded to U+FFFD.
+    // On Linux where a raw 0xff directory symlink can exist, pointing it at dist is refused as inside;
+    // on macOS APFS where 0xff entries cannot exist, a decoy U+FFFD symlink to dist is NOT conflated with 0xff,
+    // and an unreadable non-UTF-8 lookup fails closed when containment cannot be shown.
+    symlinkSync(dist, resolve(dir, '\ufffd'));
+    const rawTarget = Buffer.concat([Buffer.from([0xff]), Buffer.from('/app.plan')]);
+    const badLink = resolve(dir, 'bad-utf8.plan');
+    symlinkSync(rawTarget, badLink);
+    let createdRawAlias = false;
+    try {
+      symlinkSync(dist, Buffer.concat([Buffer.from(dir + '/'), Buffer.from([0xff])]));
+      createdRawAlias = true;
+    } catch { /* macOS APFS rejects non-UTF-8 directory entries with EILSEQ */ }
+    const refusal = webOutputRefusal({ arg: 'dist', path: dist }, { '--plan': { arg: 'bad-utf8.plan', path: badLink } });
+    if (createdRawAlias) {
+      expect(refusal).toBe('--plan bad-utf8.plan is inside --out dist');
+    } else {
+      // Raw 0xff lookup misses (ENOENT on APFS) instead of following the decoy U+FFFD symlink into dist.
+      expect(refusal).toBeNull();
+      // Simulate an OS alias named 0xff pointing to dist (as Linux allows) and an EILSEQ readlinkat error (fail closed).
+      const failClosed = spawnSync(process.execPath, ['-e', `
+        import { mock } from 'bun:test';
+        import * as ffi from 'bun:ffi';
+        import { constants as os } from 'node:os';
+        import { symlinkSync } from 'node:fs';
+        import { resolve } from 'node:path';
+        import assert from 'node:assert/strict';
+        const [dir, dist, link, mod] = process.argv.slice(1);
+        const origDlopen = ffi.dlopen;
+        let fakeErrno = null;
+        mock.module('bun:ffi', () => ({ ...ffi,
+          dlopen(lib, defs) {
+            const opened = origDlopen(lib, defs);
+            if (!opened.symbols.readlinkat) return opened;
+            const origReadlinkat = opened.symbols.readlinkat;
+            const errnoName = process.platform === 'darwin' ? '__error' : '__errno_location';
+            const origErrno = opened.symbols[errnoName];
+            const fakeErrnoBuf = new Int32Array(1);
+            return { ...opened, symbols: { ...opened.symbols,
+              [errnoName]() {
+                if (fakeErrno !== null) {
+                  fakeErrnoBuf[0] = fakeErrno;
+                  return ffi.ptr(fakeErrnoBuf);
+                }
+                return origErrno();
+              },
+              readlinkat(dirfd, namePtr, outPtr, size) {
+                fakeErrno = null;
+                const bytes = new Uint8Array(ffi.toArrayBuffer(namePtr, 0, 2));
+                if (bytes[0] === 0xff && bytes[1] === 0) {
+                  const target = Buffer.from('dist');
+                  new Uint8Array(ffi.toArrayBuffer(outPtr, 0, target.length)).set(target);
+                  return BigInt(target.length);
+                }
+                if (bytes[0] === 0xfe && bytes[1] === 0) {
+                  fakeErrno = os.errno.EILSEQ ?? os.errno.EACCES;
+                  return -1n;
+                }
+                return origReadlinkat(dirfd, namePtr, outPtr, size);
+              },
+            } };
+          },
+        }));
+        const { webOutputRefusal } = await import(mod);
+        assert.equal(
+          webOutputRefusal({ arg: 'dist', path: dist }, { '--plan': { arg: 'bad-utf8.plan', path: link } }),
+          '--plan bad-utf8.plan is inside --out dist',
+        );
+        const errLink = resolve(dir, 'err-utf8.plan');
+        symlinkSync(Buffer.concat([Buffer.from([0xfe]), Buffer.from('/app.plan')]), errLink);
+        const errRefusal = webOutputRefusal({ arg: 'dist', path: dist }, { '--plan': { arg: 'err-utf8.plan', path: errLink } });
+        assert.ok(errRefusal && errRefusal.includes('could not be checked against --out dist'), String(errRefusal));
+      `, dir, dist, badLink, resolve(import.meta.dir, 'web-build.mjs')], { encoding: 'utf8', timeout: 5000 });
+      expect(failClosed.status, failClosed.stderr).toBe(0);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('containsPath and firstSegmentUnder compare ancestor identities in case-sensitive and case-insensitive Windows directories', () => {
+  const modulePath = resolve(import.meta.dir, 'web-build.mjs');
+  const probe = spawnSync(process.execPath, ['-e', `
+    import { mock } from 'bun:test';
+    import * as fs from 'node:fs';
+    import path from 'node:path';
+    import assert from 'node:assert/strict';
+    const win = path.win32;
+    const node = (ino) => ({ dev: 1n, ino, isDirectory: () => true });
+    let appIno = 100n, upperIno = 200n, upperExists = true;
+    const lookup = p => {
+      if (p === 'C:\\\\') return node(1n);
+      if (p === 'C:\\\\work') return node(10n);
+      if (p === 'C:\\\\work\\\\App') return node(appIno);
+      if (p === 'C:\\\\work\\\\APP') return upperExists ? node(upperIno) : null;
+      return null;
+    };
+    mock.module('node:fs', () => ({ ...fs,
+      statSync(p) {
+        const e = lookup(p);
+        if (!e) { const err = new Error('ENOENT'); err.code = 'ENOENT'; throw err; }
+        return e;
+      },
+    }));
+    const { containsPath, firstSegmentUnder } = await import(process.argv[1]);
+    // 1. Case-sensitive Windows directory: C:\\work\\App and C:\\work\\APP are distinct existing directories.
+    assert.equal(containsPath('C:\\\\work\\\\APP', 'C:\\\\work\\\\App', win), false);
+    assert.equal(firstSegmentUnder('C:\\\\work\\\\App', 'C:\\\\work\\\\APP', win), null);
+    assert.equal(firstSegmentUnder('C:\\\\work\\\\App', 'C:\\\\work\\\\APP\\\\site', win), null);
+    assert.equal(containsPath('C:\\\\work', 'C:\\\\work\\\\App', win), true);
+    // 2. Case-sensitive Windows directory where C:\\work\\APP does not yet exist.
+    upperExists = false;
+    assert.equal(containsPath('C:\\\\work\\\\APP', 'C:\\\\work\\\\App', win), false);
+    assert.equal(firstSegmentUnder('C:\\\\work\\\\App', 'C:\\\\work\\\\APP', win), null);
+    assert.equal(firstSegmentUnder('C:\\\\work\\\\App', 'C:\\\\work\\\\APP\\\\site', win), null);
+    // 3. Case-insensitive NTFS: App and APP share an inode.
+    upperExists = true; upperIno = appIno;
+    assert.equal(containsPath('C:\\\\work\\\\APP', 'C:\\\\work\\\\App', win), true);
+    assert.equal(firstSegmentUnder('C:\\\\work\\\\App', 'C:\\\\work\\\\APP', win), '');
+    assert.equal(firstSegmentUnder('C:\\\\work\\\\App', 'C:\\\\work\\\\APP\\\\site', win), 'site');
+    assert.equal(firstSegmentUnder('C:\\\\work\\\\App', 'C:\\\\work\\\\APP\\\\dist\\\\v1', win), 'dist');
+    // 4. Identity-less volume (ino === 0n) falls back conservatively to within().
+    appIno = 0n; upperIno = 0n;
+    assert.equal(containsPath('C:\\\\work\\\\APP', 'C:\\\\work\\\\App', win), true);
+    assert.equal(firstSegmentUnder('C:\\\\work\\\\App', 'C:\\\\work\\\\APP\\\\site', win), 'site');
+  `, modulePath], { encoding: 'utf8', timeout: 5000 });
+  expect(probe.status, probe.stderr).toBe(0);
 });

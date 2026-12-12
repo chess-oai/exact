@@ -22,7 +22,7 @@ export const HOST_WEB_GLUE = [
   'auth-glue.js', 'storage-environment.js', 'http-body.js', 'faults.js', 'address-space.js',
   // The scroll to a location's fragment, at its first (router.js; LLP 1153 D5).
   'fragment.js',
-  'drag-accept.js', 'drag-out.js', 'drag-input.js', 'drag-in.js', 'page-drag.js',
+  'dom-intrinsics.js', 'drag-accept.js', 'drag-out.js', 'drag-input.js', 'drag-in.js', 'page-drag.js',
 ];
 
 export const releaseStatePrefix = appId => {
@@ -35,6 +35,21 @@ export const developmentStatePrefix = digest => {
   return `exact.state.@${digest}/`;
 };
 
+export const releaseSecretPrefix = appId => {
+  if (typeof appId !== 'string' || !appId) throw new Error('releaseSecretPrefix requires a non-empty app ID');
+  return `exact.app/${encodeURIComponent(appId)}/secret.`;
+};
+
+export const developmentSecretPrefix = digest => {
+  if (typeof digest !== 'string' || !digest) throw new Error('developmentSecretPrefix requires a non-empty digest');
+  return `exact.secret.@${digest}/`;
+};
+
+export const releaseAuthReturnKey = appId => {
+  if (typeof appId !== 'string' || !appId) throw new Error('releaseAuthReturnKey requires a non-empty app ID');
+  return `exact.app/${encodeURIComponent(appId)}/auth.return`;
+};
+
 export function bindRuntimeConstants(dir, bindings) {
   for (const [file, name, value] of bindings) {
     if (!value) continue;
@@ -43,6 +58,34 @@ export function bindRuntimeConstants(dir, bindings) {
     if (!source.includes(declaration)) throw new Error(`${file}: missing runtime constant ${name}`);
     writeFileSync(path, source.replace(declaration, () => `const ${name} = ${JSON.stringify(value)};`));
   }
+}
+
+// modules.js's substitute forms by the sub keys a module row declares one with (sheets.js, devices.js, arrival.js, reach.js).
+const MODULE_FORMS = [['PAYMENT_SHEETS', ['asks']], ['DEVICES', ['device', 'devices']], ['ARRIVALS', ['arrival', 'stops']], ['REACH', ['index', 'shortcuts']]];
+
+/** The modules.js forms no row of the plan's `$modules` call declares, from `program`, the plan's parse: the call's
+ * first argument is the compiler's whole row list (facts.rs `module_rows`), each row an array whose element 2 is its
+ * substitute (`sub`). Only that element's keys count, at any depth; a row's other elements (an `answersWidget`
+ * source's readers, under a computed key) and string values never do. None for a plan that calls no `$modules`. */
+export function unusedModuleForms(program) {
+  let rows = null;
+  const find = node => {
+    if (rows || !node || typeof node !== 'object') return;
+    if (node.type === 'CallExpression' && node.callee?.type === 'Identifier' && node.callee.name === '$modules') { rows = node.arguments[0]; return; }
+    for (const k in node) if (k !== 'start' && k !== 'end') find(node[k]);
+  };
+  find(program);
+  if (rows?.type !== 'ObjectExpression') return [];
+  const declared = new Set();
+  const keys = node => {
+    if (node?.type === 'ObjectExpression') for (const p of node.properties) {
+      if (p.type !== 'Property') continue;
+      if (!p.computed) declared.add(p.key.type === 'Identifier' ? p.key.name : p.key.value);
+      keys(p.value);
+    } else if (node?.type === 'ArrayExpression') node.elements.forEach(keys);
+  };
+  for (const p of rows.properties) if (p.type === 'Property' && p.value.type === 'ArrayExpression') keys(p.value.elements[2]);
+  return MODULE_FORMS.filter(([, words]) => !words.some(w => declared.has(w))).map(([name]) => name);
 }
 
 /** `code`, the source of `file`, with each constant in `names` that it declares true written false, so the bundler
@@ -54,6 +97,37 @@ export function writeFalse(code, file, names) {
     code = code.replace(said, `${name} = false`);
   }
   return code;
+}
+
+export const NOOP_THEME_COLOR = '// Generated: theme-color.js can write nothing on this page (LLP 1047.002 D5.1).\nexport function syncThemeColor() {}\n';
+
+/** Whether `theme-color.js` can write no `<meta name="theme-color">` on this page (LLP 1047.002 D5.1): no head
+ * declares `themeColor`, no external writer can mount one, and either the shell carries a manifest `theme_color`
+ * (Level 2 never yields to the root canvas) or nothing sets `--exact-root-background`. */
+export function themeColorInert({ otherWriter, plan, planCss, planPath, production, stagedBake, manifest, webThemeColors, webHead }) {
+  if (otherWriter || plan.includes('"headThemeColor":')) return false;
+  const hasManifest = planPath
+    ? production && stagedBake.links.some(l => /^<meta\b[^>]*\bname="\s*theme-color\s*"/i.test(l))
+    : webThemeColors(manifest).length > 0;
+  if (hasManifest) return true;
+  return !plan.includes('--exact-root-background') && !planCss.includes('--exact-root-background') && !webHead(manifest).includes('--exact-root-background');
+}
+
+/** Generate `main.js`'s boot-wait lines, omitting statically absent wait slots and single-use closures. */
+export function mainBootWaits({ faces, documents, production, hasMd, languages, once, pictures }) {
+  const base = [faces && 'fonts', documents && 'sheet', documents && 'answers', !production && 'seeded', hasMd && 'mdData'].filter(Boolean);
+  const hasAhead = once.length || pictures;
+  const all = [...base, !languages && hasAhead && 'prepared'].filter(Boolean);
+  const readyGuards = [...base.filter(n => n !== 'fonts'), !languages && hasAhead && 'prepared', languages && 'inLanguage'].filter(Boolean);
+  const langOuter = [documents && 'answers', !production && 'seeded', hasMd && 'mdData'].filter(Boolean);
+  const langInner = [faces && 'fonts', documents && 'sheet', 'module'].filter(Boolean);
+  return [
+    ...(languages ? [`const aheadOf = ${hasAhead ? `waits => ahead([${once}], waits)` : '() => null'};`] : hasAhead ? [`const prepared = ahead([${once}], [${base}]);`] : []),
+    ...(!faces && readyGuards.length ? [`if (${readyGuards.join(' || ')}) { exact.ready = new Promise((r, j) => { booted = r; bootFailed = j; });${production ? '' : ' clock.agent = agentMode();'} }`] : []),
+    languages
+      ? `const go = (f, module) => { const waits = Promise.all([${langOuter.join(', ')}${langOuter.length ? ', ' : ''}Promise.race([Promise.all([${langInner.join(', ')}]), exact.languageLaunch.deadline])]); return (aheadOf([waits]) ?? waits).then(() => inLanguage(f)).catch(e => { bootFailed?.(e); const l = exact.languageLaunch; l?.finish(); l?.report('adoption failed: ' + e, document.documentElement.lang); throw e; }); };`
+      : all.length ? `const waits = [${all}].filter(Boolean), go = f => waits.length ? Promise.all(waits).then(f).catch(e => { bootFailed?.(e); }) : f();` : 'const go = f => f();',
+  ];
 }
 
 /** Copy the file or directory at `from` to `to` as files this build wrote: their bytes, never their mode. `cpSync`
@@ -114,7 +188,7 @@ export const localImports = text => text.replace(/(\b(?:from|import)\s*\(?\s*)([
 // reads storage-environment.js, so it ships in base, not only with storage.
 const WEB_HOST_GROUPS = {
   base: ['load-once.js', 'glue.js', 'navigation.js', 'audio-session.js', 'frame-messages.js', 'frame-navigation.js', 'textflow-glue.js', 'timer-glue.js', 'timer-waits-glue.js', 'timer-observations.js', 'input-glue.js', 'shortcut-keys.js', 'agent-input.js',
-    'http-body.js', 'grant-admission.js', 'faults.js', 'address-space.js', 'media-glue.js', 'drag-accept.js', 'drag-out.js', 'drag-in.js', 'page-drag.js', 'list-selection.js', 'markup-editor.js', 'atoms.js', 'decorations.js', 'live-time-glue.js', 'document-glue.js',
+    'http-body.js', 'grant-admission.js', 'faults.js', 'address-space.js', 'media-glue.js', 'dom-intrinsics.js', 'drag-accept.js', 'drag-out.js', 'drag-in.js', 'page-drag.js', 'list-selection.js', 'markup-editor.js', 'atoms.js', 'decorations.js', 'live-time-glue.js', 'document-glue.js',
     'motion-glue.js', 'touch-action.js', 'group-glue.js', 'collection-glue.js', 'canvas2d-glue.js', 'presence-glue.js', 'picker-glue.js',
     'documents-glue.js', 'storage-environment.js', 'auth-glue.js', 'image-glue.js', 'geometry-glue.js', 'resize-glue.js', 'intersect-glue.js', 'sound-glue.js', 'midi-glue.js', 'prompt-glue.js', 'alert-message.js', 'wakelock-glue.js', 'orientationlock-glue.js', 'menu-rows.js', 'fragment.js'],
   module: ['module-glue.js', 'module-worker.js', 'module-binary.js', 'module-prelude.js', 'agent-stream.js'],
@@ -181,20 +255,21 @@ export async function bundleModuleGlue(root, file, { production, minify = true }
 
 /** Bundle one host entry; the wasm glue keeps navigation as its other shipped module. `unused`: the navigation
  * behaviours the page leaves out (navigation.flag; LLP 1047.002 D2.1). */
-export async function bundleHostModule(root, name, { grants = false, production = false, unused = [], packageViews = false, hrefBase = '/' } = {}) {
+export async function bundleHostModule(root, name, { grants = false, production = false, unused = [], packageViews = false, hrefBase = '/', releaseState = null } = {}) {
   const web = resolve(root, 'host/web');
   const externals = name === 'glue.js' ? ['navigation.js'] : name === 'gpu-glue.js' ? ['gpu-jobs.js', 'picker-glue.js'] : grants ? ['grant-admission.js'] : [];
   const { rolldown } = await import('rolldown'), { gateAgent } = production ? await import('./agent-gate.mjs') : {};
   const bundle = await rolldown({
     input: resolve(web, name),
     tsconfig: false,
-    transform: { define: { HAS_PACKAGE_VIEWS: String(Boolean(packageViews)), PACKAGE_VIEW_OWNERS: JSON.stringify(packageViews || {}), EXACT_HREF_BASE: JSON.stringify(hrefBase) } },
+    transform: { define: { HAS_PACKAGE_VIEWS: String(Boolean(packageViews)), PACKAGE_VIEW_OWNERS: JSON.stringify(packageViews || {}), EXACT_HREF_BASE: JSON.stringify(hrefBase), EXACT_RELEASE_STATE: JSON.stringify(releaseState) } },
     treeshake: name === 'gpu-glue.js' || name === 'gpu-modules.js',
     optimization: { inlineConst: false },
     plugins: [{
       name: 'host-module-boundary',
       transform(code, id) {
-        if (id.endsWith('/host/web/navigation/routes.js')) code = writeFalse(code, 'host/web/navigation/routes.js', unused);
+        if (id.endsWith('/host/web/navigation/routes.js')) code = writeFalse(code, 'host/web/navigation/routes.js', unused.filter(k => k !== 'SCROLL_LOCK'));
+        if (id.endsWith('/host/web/navigation/scroll.js') && unused.includes('SCROLL_LOCK')) code = writeFalse(code, 'host/web/navigation/scroll.js', ['SCROLL_LOCK']);
         return production ? gateAgent(code, id) : code;
       },
       resolveId(source, importer) {
@@ -214,12 +289,12 @@ export async function bundleHostModule(root, name, { grants = false, production 
 }
 
 /** Build the host files consumed by the wasm build, servers and bare-plan fixtures. */
-export async function buildHostGlue(root, { production = false, packageViews = false, out = resolve(root, 'target/web-host') } = {}) {
+export async function buildHostGlue(root, { production = false, packageViews = false, out = resolve(root, 'target/web-host'), releaseState = null } = {}) {
   mkdirSync(out, { recursive: true });
   const stage = mkdtempSync(resolve(out, '.build-'));
   try {
     for (const name of HOST_ENTRIES) {
-      writeFileSync(resolve(stage, name), await bundleHostModule(root, name, { production, packageViews }));
+      writeFileSync(resolve(stage, name), await bundleHostModule(root, name, { production, packageViews, releaseState }));
     }
     // The shipped grant-admission.js asks navigation.js for every name: one it lacks unlinks each importer at run time.
     const names = Object.keys(await import(resolve(root, 'host/web/grant-admission.js')));
@@ -238,8 +313,10 @@ export async function buildHostGlue(root, { production = false, packageViews = f
 }
 
 /** Specialize the staged runtime's URL boundaries for a non-root `siteBase` (`/sub/`). */
-export function applySiteBase(gen, here, siteBase, runtime) {
-  writeFileSync(resolve(gen, 'site.js'), readFileSync(resolve(here, 'site.js'), 'utf8').replace('__EXACT_SITE_BASE__', JSON.stringify(siteBase)));
+export function applySiteBase(gen, here, siteBase, runtime, io = null) {
+  const read = io ? f => io.read(f) : f => readFileSync(resolve(gen, f), 'utf8');
+  const write = io ? (f, s) => io.write(f, s) : (f, s) => writeFileSync(resolve(gen, f), s);
+  write('site.js', readFileSync(resolve(here, 'site.js'), 'utf8').replace('__EXACT_SITE_BASE__', JSON.stringify(siteBase)));
   runtime.push('site.js');
   const edits = [
     ['rt.js', "export { animationClocks, launchVisits } from './navigation.js';", `export { animationClocks } from './navigation.js';
@@ -260,16 +337,19 @@ export { canonical };`],
     ['router.js', 'const url = t && canonical(t.url)', 'const url = t && canonical(appLocation(t.url))'],
     ['router.js', '[...t.beneath.slice(held), [t.visit, url]]', '[...t.beneath.slice(held).map(([id, u]) => [id, u == null ? u : appLocation(u)]), [t.visit, url]]'],
     ['router.js', 'map(d => [d.url, d.tab])', 'map(d => [siteLocation(d.url), d.tab])'],
+    ['router.js', 'const mapLaunched = list => list;', 'const mapLaunched = list => list?.map(e => e && { ...e, url: siteLocation(e.url), under: e.under.map(siteLocation) });'],
+    ['router.js', 'projected(top[0], top[5] ? `${top[2]}#${top[5]}` : top[2])', 'projected(top[0], siteLocation(top[5] ? `${top[2]}#${top[5]}` : top[2]))'],
+    ['router.js', 'sampleBefore(top_(r)[0], top_(r)[2])', 'sampleBefore(top_(r)[0], siteLocation(top_(r)[2]))'],
     ['router.js', 'linkDestination(a, shown[2])', 'linkDestination(a, siteLocation(shown[2]))'],
     ['router.js', 'm = matchRoute(canonical(to))', 'm = matchRoute(canonical(appLocation(to)))'],
-    ['router.js', 'canonical(to) === shown?.[2]', 'canonical(appLocation(to)) === shown?.[2]'],
+    ['router.js', 'canonical(stripShareIdParam(to)) === shown?.[2]', 'canonical(stripShareIdParam(appLocation(to))) === shown?.[2]'],
     ['router.js', 'const target = to + url.hash;', 'const target = appLocation(to + url.hash);'],
     ['elements.js', readFileSync(resolve(here, 'elements.js'), 'utf8').match(/let Release;[\s\S]*? : v;/)[0], `export { siteAsset as releaseAsset } from './site.js';`],
     ['document.js', 'const MOUNTED = null;', `import { siteHref as MOUNTED } from './site.js';`],
   ];
   for (const [file, from, to] of edits) {
-    const path = resolve(gen, file), source = readFileSync(path, 'utf8');
+    const source = read(file);
     if (!source.includes(from)) throw new Error(`${file} has no URL boundary to mount: ${from}`);
-    writeFileSync(path, source.replace(from, to));
+    write(file, source.replace(from, to));
   }
 }

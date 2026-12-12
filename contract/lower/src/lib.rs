@@ -54,11 +54,13 @@ mod headings;
 mod icon_svg;
 pub mod icons;
 mod identity;
+pub mod inputs;
 mod intersect;
 mod keyframes;
 mod lint;
 mod live_time;
 mod logical_sides;
+mod lower_cache;
 mod media;
 mod media_rules;
 mod menu_rows;
@@ -92,7 +94,7 @@ mod shorthands;
 mod sites;
 mod sounds;
 mod spelling;
-mod states;
+pub mod states;
 mod stmts;
 mod strings;
 mod style_hosts;
@@ -115,6 +117,7 @@ mod values;
 pub mod var_tokens;
 pub mod warning_rank;
 pub use shorthands::style_values;
+pub use theme::{is_declared_token, length_token_values, with_lint_scope};
 pub mod vocab;
 mod warnings;
 mod zero_size;
@@ -134,6 +137,7 @@ pub use sites::{ButtonSite, Declared, NodeSite, Origin, Sites, SourceOutput, Wri
 pub use states::PRESS_OPACITY_TO;
 pub use swipe_rows::expand_row_deletes;
 pub use theme::{names_tokens_outside_views, vocab as forma_vocab};
+pub use values::TemplateFolder;
 
 pub use theme::packages::{
     join_package_designs, package_band_line, package_line, package_references, package_unband,
@@ -149,7 +153,7 @@ pub use warnings::{warnings, WarningSelection, MAX_WARNINGS};
 
 use contract_analyze::Analysis;
 use contract_syntax::{Attr, Expr, File, FnDecl, Node, Owner, Span};
-use contract_types::{Checked, EventRecordFields, Ref, Scope, Ty, Types};
+use contract_types::{Checked, EventRecordFields, Scope, Ty, Types};
 use exact_kernel::{NodeType, StyleId};
 use exact_plan::asm::Asm;
 use exact_plan::builder::PlanBuilder;
@@ -213,7 +217,7 @@ pub(crate) struct Lowerer<'a> {
     sites: Option<Sites>,
     text_styles: Option<&'a mut warnings::TextStyles>,
     pub types: &'a Types,
-    sharing: sharing::Sharing,
+    sharing: sharing::Sharing<'a>,
     pub root: &'a contract_syntax::Component,
     file: &'a File,
     checked: &'a Checked<'a>,
@@ -238,9 +242,6 @@ pub(crate) struct Lowerer<'a> {
     pub actions: Vec<exact_plan::ActionsId>,
     /// The file's `style` declarations, by name (LLP 1017 P6).
     pub styles: BTreeMap<String, Vec<Attr>>,
-    /// Unexpanded non-literal inset spans, populated only for `Profile::Terminal`:
-    /// a terminal draws no `anchor()` and its admission pass reads the file before expansion.
-    non_literal_insets: std::collections::BTreeSet<Span>,
     /// Literal decoration rows and the aliases visible to each source file.
     pub decorations: BTreeMap<String, serde_json::Value>,
     pub decoration_scopes: BTreeMap<u32, Vec<(String, String)>>,
@@ -265,8 +266,8 @@ pub(crate) struct Lowerer<'a> {
     /// Each font file whose faces' weights `declare_fonts` read from it, as
     /// it was then (the design server's write check, `theme::rows`).
     font_files: Vec<theme::rows::FontFile>,
-    /// Inline `fn` expansion depth and work budget (the type pass refuses cycles).
-    pub fn_budget: expr::FnBudget,
+    /// Shared `Plan.fns` lowering cache and structural bounds (LLP 1005 §§1, 4).
+    pub fn_lowering: expr::FnLowering<'a>,
     panel_action: Option<exact_plan::ActionsId>,
     /// Tags' fixed row values already built (`Lowerer::fixed`).
     fixed: BTreeMap<(bool, &'static str), Code>,
@@ -333,6 +334,9 @@ pub(crate) struct Lowerer<'a> {
     host_transforms: std::collections::BTreeSet<(Span, u32)>,
     /// First displayed style span per conditional-class state refusal site.
     state_class_spans: BTreeMap<(u32, u32, u32, String), Span>,
+    /// Synthetic token fold refusals (`(span, id, backticked subject)`) already
+    /// reported in `declare_theme`, so literal-word fallback does not repeat them.
+    pub(crate) refused_synthetic: Vec<(Span, &'static str, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -385,8 +389,9 @@ pub fn lower_all(
         }]);
     }
     let mut var_tokens = var_tokens::FileTokens::new(checked.file);
-    let (carried, fallbacks) = var_tokens::carry(checked, &mut var_tokens);
-    let checked = carried.as_ref().unwrap_or(checked);
+    let (carried, fallbacks, var_refusals) = var_tokens::carry(checked, &mut var_tokens);
+    let carried_checked = carried.as_ref().map(|c| c.as_checked(checked.file));
+    let checked = carried_checked.as_ref().unwrap_or(checked);
     let pruned = prune::prune_checked(checked);
     let lifted = panels::lift_checked(checked, pruned);
     let checked = lifted.as_ref().unwrap_or(checked);
@@ -398,6 +403,7 @@ pub fn lower_all(
             bundled::check(&checking.expanded(), root)
         })
         .unwrap_or_default();
+    asset_errors.extend(var_refusals);
     asset_errors.extend(tags::id_refusals(checked));
     asset_errors.extend(menus::duplicate_dialog_ids(checked));
     let mut text_styles = warnings::TextStyles::new();
@@ -513,11 +519,6 @@ fn lower_with_sites(
         mutation_names: root_names::first(root.mutations.iter().map(|m| m.name.as_str())),
         actions: Vec::new(),
         styles: BTreeMap::new(),
-        non_literal_insets: if profile == Profile::Terminal {
-            anchor_inset::non_literal_insets(checked)
-        } else {
-            Default::default()
-        },
         decorations: BTreeMap::new(),
         decoration_scopes: file.decoration_scopes.clone(),
         atoms: BTreeMap::new(),
@@ -529,7 +530,7 @@ fn lower_with_sites(
             .zip(&shared)
             .map(|(f, body)| (f.name.as_str(), (f, body)))
             .collect(),
-        fn_budget: expr::FnBudget::default(),
+        fn_lowering: expr::FnLowering::default(),
         svg_depth: 0,
         in_dl_group: false,
         element_children: false,
@@ -550,6 +551,7 @@ fn lower_with_sites(
         bar_context: false,
         host_transforms: Default::default(),
         state_class_spans: BTreeMap::new(),
+        refused_synthetic: Vec::new(),
         arm_scopes: BTreeMap::new(),
         declaration_arms: prune::declaration_arms(ex),
         font_stacks: BTreeMap::new(),
@@ -611,8 +613,8 @@ fn lower_body(
     let root_types = &types.components[0];
     let params = params::tokens(file);
     theme::set_shown(params.clone());
-    l.declare_fonts(file, roots.assets)?;
-    l.declare_sounds(file, roots.assets)?;
+    l.declare_fonts(file, roots)?;
+    l.declare_sounds(file, roots)?;
     // Bound before any style is parsed, the profiles first: an entry may be
     // a profile's colour.
     let _profiles = l.declare_color_profiles(file);
@@ -623,6 +625,7 @@ fn lower_body(
         roots,
         params,
     );
+    let _style_cache = lower_cache::scope();
     // The design server's build: what it reads is known (`retention_only`).
     if theme::retained::stops_at_retention() {
         return Err(Vec::new());
@@ -726,6 +729,10 @@ fn lower_body(
             l.b.set_slot_init(l.slots[i], code);
         }
     }
+    if let Some(launch) = file.routes.as_ref().and_then(routes::launch) {
+        let code = l.expr_code(&launch.value, &scope, 0)?;
+        l.b.set_slot_init(l.slots[0], code);
+    }
     for (i, d) in root.derives.iter().enumerate() {
         let code = l.expr_code(&d.expr, &scope, 0)?;
         l.b.set_derive_body(l.derives[i], code);
@@ -764,27 +771,7 @@ fn lower_body(
         l.b.set_resource_args(row, range);
         l.b.set_resource_placeholder(l.resources[i], row);
     }
-    for (i, a) in root.actions.iter().enumerate() {
-        let mut inner = scope.clone();
-        inner.push(
-            a.params
-                .iter()
-                .enumerate()
-                .map(|(pi, p)| {
-                    (
-                        p.name.clone(),
-                        Ref::Param(pi as u32),
-                        root_types.actions[i][pi].clone(),
-                    )
-                })
-                .collect(),
-        );
-        let mut asm = Asm::new();
-        let mut locals = 0u16;
-        l.block(&mut asm, &a.body, &inner, &mut locals)?;
-        let code = l.b.code(asm);
-        l.b.set_action_body(l.actions[i], code);
-    }
+    l.lower_actions(ex, root_types, &scope, false)?;
     for (i, m) in root.mutations.iter().enumerate() {
         let mode = match m.mode {
             contract_syntax::MutationMode::Newest => exact_plan::MutationMode::Newest,
@@ -859,6 +846,7 @@ fn lower_body(
     }
     l.host_transforms = tags::host_transform_recipients(l, view);
     l.nodes(view, None, None, &scope, 0, None)?;
+    l.lower_actions(ex, root_types, &scope, true)?;
     if !l.errors.is_empty() {
         // Row slots name regions a refused element may not have lowered.
         return Err(Vec::new());
@@ -1230,6 +1218,20 @@ impl<'a> Lowerer<'a> {
                 a.span,
             );
         }
+        if a.name == "selected-image" {
+            if tag != "image" {
+                return err(
+                    "lower-attr-tag",
+                    format!("`selected-image` belongs to `image`, not `{tag}`: it is the picture a tab bar draws for that image while its tab is selected"),
+                    a.span,
+                );
+            }
+            // A tab's selected picture is a bundled raster the platform decodes
+            // as an image, so a symbol, an SVG or a remote URL names none.
+            if let Some(error) = bundled::selected_image_refusal(&a.name, &a.value) {
+                return Err(error);
+            }
+        }
         if a.name == "decoding" && tag != "image" {
             return err(
                 "lower-attr-tag",
@@ -1312,22 +1314,10 @@ impl<'a> Lowerer<'a> {
             }
         }
         match target {
-            tags::AttrTarget::Shorthand => self.bind_shorthand(a, scope, locals, font, bindings)?,
-            tags::AttrTarget::Flex => {
-                for (index, row) in [StyleId::FlexGrow, StyleId::FlexShrink, StyleId::FlexBasis]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let value = values::flex_component(&a.value, index)?;
-                    let component = Attr { value, ..a.clone() };
-                    let (code, ty) = self.typed_code(&component.value, scope, locals)?;
-                    if index < 2 && ty.is_string() {
-                        return err("lower-attr-type", "a computed `flex` must be a number, a literal CSS shorthand or a choice of literal shorthands; for a computed basis write the longhands, as in `flex-grow=1 flex-shrink=1 flex-basis=w`", a.span);
-                    }
-                    self.check_style(&component, &[row], &ty, font, scope)?;
-                    bindings.push(style_row(row, code, a.written));
-                }
+            tags::AttrTarget::Shorthand => {
+                self.bind_shorthand(a, scope, locals, font, bindings, whole)?
             }
+            tags::AttrTarget::Flex => self.bind_flex(a, scope, locals, font, bindings, whole)?,
             tags::AttrTarget::Styles(rows) => {
                 let fallback = values::fallback_tokens(a, rows)?;
                 let unchanged_fallback = matches!(fallback, std::borrow::Cow::Borrowed(_));
@@ -1352,21 +1342,16 @@ impl<'a> Lowerer<'a> {
                 }
                 // CSS's one-to-four-value box shorthands: a binding a side.
                 if values::four_sided(rows) {
-                    shorthands::computed_list(self, scope, &a.name, &a.value)?;
-                    if let Some(sides) = shorthands::sides(&a.name, &a.value)? {
-                        for (&row, value) in rows.iter().zip(sides) {
-                            let (code, ty) = self.typed_code(&value, scope, locals)?;
-                            let side = Attr { value, ..a.clone() };
-                            self.check_style(&side, &[row], &ty, font, scope)?;
-                            bindings.push(style_row(row, code, a.written));
-                        }
+                    let authored_ok =
+                        whole && unchanged_fallback && a.written && !a.name.starts_with("::");
+                    if self.bind_four_sided(a, rows, scope, locals, font, bindings, authored_ok)? {
                         return Ok(());
                     }
                 }
                 // @ref LLP 1121 D3 — a duration or easing token is written into its `transition` or
                 // `animation` before the codec reads it (the loader wrote a literal's in; this is an
                 // expansion's), and a length token into grid tracks.
-                let written = rows
+                let motion_written = rows
                     .iter()
                     .any(|r| {
                         matches!(
@@ -1386,28 +1371,45 @@ impl<'a> Lowerer<'a> {
                             &crate::theme::motion_tokens(),
                         )
                     })
-                    .flatten()
-                    .or_else(|| values::grid_tokens(a, rows).map(|g| vec![g]));
-                let a = written.as_ref().map_or(a, |m| &m[0]);
+                    .flatten();
+                let grid_written = motion_written
+                    .is_none()
+                    .then(|| values::grid_tokens(a, rows).map(|g| vec![g]))
+                    .flatten();
+                let authored_map = grid_written
+                    .as_ref()
+                    .map(|_| theme::authored_literals_in(&a.value));
+                let orig = a;
+                let a = motion_written
+                    .as_ref()
+                    .or(grid_written.as_ref())
+                    .map_or(a, |m| &m[0]);
                 let (code, ty) = self.typed_code(&a.value, scope, locals)?;
-                let pressed = rows
-                    .contains(&StyleId::PressTranslate)
-                    .then(|| crate::lint::press_translation_arms(a, self.root, scope));
-                values::check_whole_style_value(
+                let pressed = (rows.contains(&StyleId::PressTranslate)
+                    && !matches!(a.value, Expr::Str(..)))
+                .then(|| crate::lint::press_translation_arms(a, self.root, scope));
+                let authored_ok = whole
+                    && unchanged_fallback
+                    && motion_written.is_none()
+                    && pressed.is_none()
+                    && orig.written
+                    && !orig.name.starts_with("::");
+                let mut errs = Vec::new();
+                values::check_style_all(
                     pressed.as_ref().unwrap_or(a),
                     rows,
                     &ty,
                     font,
                     scope,
                     &self.types.shapes,
-                    || {
-                        whole
-                            && unchanged_fallback
-                            && written.is_none()
-                            && pressed.is_none()
-                            && self.is_authored_whole(a)
-                    },
-                )?;
+                    authored_map.as_ref(),
+                    &|s, raw| authored_ok && self.is_authored_literal(s, raw),
+                    &mut errs,
+                );
+                if !errs.is_empty() {
+                    self.errors.extend(errs);
+                    return Ok(());
+                }
                 for &row in rows {
                     bindings.push(style_row(row, code, a.written));
                 }

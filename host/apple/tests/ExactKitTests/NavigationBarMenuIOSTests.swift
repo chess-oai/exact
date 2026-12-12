@@ -114,6 +114,52 @@ extension NavigationBarIOSTests {
         try tap(CGPoint(x: row.box.midX, y: row.box.midY))
         waitFor("a pick closes it", cap: 5) { self.toggles(session).hasSuffix("open>closed;") && rowShown() == nil && !menus.isOpen(pop) }
     }
+
+    /// LLP 1021 D3 (#3815): a bar item opening a `role="menu"` popover with a
+    /// leading bare `text` row stays a UIKit bar pull-down titled by that text,
+    /// updates live when the text changes, and logs a clear reason if a second
+    /// non-menu row collapses it to a painted popover.
+    func testABarPullDownAcceptsALeadingTextTitleAndLogsOtherNonMenuRows() throws {
+        let session = try fixture("bar-menu-leading-text", module: false)
+        let p = session.presenter
+        let pop = try XCTUnwrap(p.carrying("popover").first { $0.props["id"] == "bar-menu" })
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
+        func barItem() -> UIBarButtonItem? {
+            (nav.topViewController?.navigationItem.leftBarButtonItems ?? []).first { $0.accessibilityLabel == "More" }
+        }
+        let existingChildren = pop.childNodes.map { Int($0.id) }
+        let headingID = 900_001, extraID = 900_002
+        p.apply(wireBatch([
+            ["op": "props", "id": Int(pop.id), "set": ["accessibilityLabel": ""]],
+            ["op": "create", "id": headingID, "kind": "text", "props": ["text": "alice@example.com"]],
+            ["op": "children", "id": Int(pop.id), "ids": [headingID] + existingChildren],
+        ]))
+        XCTAssertTrue(pop.menuShaped)
+        XCTAssertTrue(p.menus.pullsDown(pop))
+        until("bar item shows leading text as UIMenu title") { barItem()?.menu?.title == "alice@example.com" }
+
+        p.apply(wireBatch([["op": "props", "id": headingID, "set": ["text": "bob@example.com"]]]))
+        until("bar item updates UIMenu title when leading text changes") { barItem()?.menu?.title == "bob@example.com" }
+
+        // Adding a second plain text row collapses the menu and logs the failing row.
+        p.apply(wireBatch([
+            ["op": "create", "id": extraID, "kind": "text", "props": ["text": "Extra row"]],
+            ["op": "children", "id": Int(pop.id), "ids": [headingID, extraID] + existingChildren],
+        ]))
+        XCTAssertFalse(pop.menuShaped)
+        XCTAssertFalse(p.menus.pullsDown(pop))
+        until("bar item drops UIMenu when shape fails") { barItem()?.menu == nil }
+        let journal = session.agent(#"{"op":"logs","since":0}"#)
+        XCTAssertTrue(
+            journal.contains("menu `bar-menu` paints as a popover") && journal.contains("Extra row"),
+            "expected dev-log note naming Extra row, got: \(journal)"
+        )
+
+        // Removing the extra row restores UIKit's pull-down menu.
+        p.apply(wireBatch([["op": "children", "id": Int(pop.id), "ids": [headingID] + existingChildren]]))
+        XCTAssertTrue(pop.menuShaped)
+        until("bar item restores UIMenu") { barItem()?.menu?.title == "bob@example.com" }
+    }
 }
 
 private typealias MenuRow = Agent.MenuRow

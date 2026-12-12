@@ -5,6 +5,7 @@ import { connect } from 'node:net';
 import { resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
 import { fixtures } from './model.ts';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // Build first: `bun host/web/build.mjs messages` and
 // `cargo build --profile host-dev -p messages-linux`.

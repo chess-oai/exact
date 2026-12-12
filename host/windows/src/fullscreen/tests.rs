@@ -1,6 +1,9 @@
 use super::*;
 use std::cell::Cell;
 
+#[path = "edge_tests.rs"]
+mod edge_tests;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Placement {
     rect: [i32; 4],
@@ -17,6 +20,7 @@ struct Window {
     accept: Cell<bool>,
     stale_enter_bounds: Cell<bool>,
     enter_ignores_target: Cell<bool>,
+    enter_lands_on: Cell<Option<[i32; 4]>>,
     refit_fails: Cell<bool>,
     refit_ignores_target: Cell<bool>,
     restore_fails: Cell<bool>,
@@ -79,7 +83,10 @@ impl Platform for Window {
             .update(|(enter, leave, refit)| (enter + 1, leave, refit));
         let expected = self.resolved_target(target);
         if self.accept.get() {
-            let actual = if self.enter_ignores_target.get() {
+            let actual = if let Some(landed) = self.enter_lands_on.get() {
+                self.monitor.set(landed);
+                landed
+            } else if self.enter_ignores_target.get() {
                 self.monitor.get()
             } else {
                 self.monitor.set(expected);
@@ -160,6 +167,7 @@ fn window(accept: bool) -> Window {
         accept: Cell::new(accept),
         stale_enter_bounds: Cell::new(false),
         enter_ignores_target: Cell::new(false),
+        enter_lands_on: Cell::new(None),
         refit_fails: Cell::new(false),
         refit_ignores_target: Cell::new(false),
         restore_fails: Cell::new(false),
@@ -396,105 +404,6 @@ fn monitor_geometry_change_refits_active_full_screen_without_exiting() {
     assert_eq!(window.calls.get(), (3, 3, 3));
 }
 
-#[test]
-fn restored_normal_rect_preserves_logical_client_size_across_dpi_changes() {
-    let standard_96 = [8, 31, 8, 8];
-    let standard_144 = [12, 46, 12, 12];
-    let overlay_96 = [8, 0, 8, 8];
-    let overlay_144 = [12, 0, 12, 12];
-
-    // Normal 800x600 client at 100% (96 DPI), changed to 150% (144 DPI) while full screen.
-    let saved_96 = [100, 100, 100 + 816, 100 + 639];
-    let logical = captured_client_logical(saved_96, Some([800, 600]), standard_96, 96);
-    assert_eq!(logical, Some((800.0, 600.0)));
-    let restored_150 = restored_normal_rect(
-        saved_96,
-        96,
-        logical,
-        144,
-        standard_144,
-        Some([0, 0, 1920, 1008]),
-        (0.0, 0.0),
-    );
-    // Clamped up to stay above the 150% taskbar while keeping exact 1200x900 physical client
-    // (800x600 CSS pixels).
-    assert_eq!(restored_150, [100, 50, 100 + 1224, 1008]);
-    assert_eq!(
-        (
-            restored_150[2] - restored_150[0] - (standard_144[0] + standard_144[2]),
-            restored_150[3] - restored_150[1] - (standard_144[1] + standard_144[3]),
-        ),
-        (1200, 900)
-    );
-
-    // Same-DPI exit keeps the exact saved outer rectangle untouched.
-    assert_eq!(
-        restored_normal_rect(
-            saved_96,
-            96,
-            logical,
-            96,
-            standard_96,
-            Some([0, 0, 1920, 1032]),
-            (0.0, 0.0),
-        ),
-        saved_96
-    );
-
-    // Scaling back down 150% -> 100% returns to exact 800x600 physical client.
-    let logical_150 = captured_client_logical(restored_150, Some([1200, 900]), standard_144, 144);
-    let restored_100 = restored_normal_rect(
-        restored_150,
-        144,
-        logical_150,
-        96,
-        standard_96,
-        Some([0, 0, 1920, 1032]),
-        (0.0, 0.0),
-    );
-    assert_eq!(
-        (
-            restored_100[2] - restored_100[0] - (standard_96[0] + standard_96[2]),
-            restored_100[3] - restored_100[1] - (standard_96[1] + standard_96[3]),
-        ),
-        (800, 600)
-    );
-
-    // Enabled window-controls-overlay keeps zero top margin when reconstructing at 150%.
-    let saved_overlay = [100, 100, 100 + 816, 100 + 608];
-    let logical_overlay = captured_client_logical(saved_overlay, Some([800, 600]), overlay_96, 96);
-    let restored_overlay = restored_normal_rect(
-        saved_overlay,
-        96,
-        logical_overlay,
-        144,
-        overlay_144,
-        Some([0, 0, 1920, 1008]),
-        (0.0, 0.0),
-    );
-    assert_eq!(
-        (
-            restored_overlay[2] - restored_overlay[0] - (overlay_144[0] + overlay_144[2]),
-            restored_overlay[3] - restored_overlay[1] - (overlay_144[1] + overlay_144[3]),
-        ),
-        (1200, 900)
-    );
-
-    // Maximized window capture derives logical size from rcNormalPosition minus normal margins.
-    let maximized_logical = captured_client_logical(saved_96, None, standard_96, 96);
-    assert_eq!(maximized_logical, Some((800.0, 600.0)));
-
-    // Top taskbar shifts workspace coordinates so work area starts at the monitor's origin.
-    assert_eq!(
-        workspace_work_area([0, 0, 1920, 1080], [0, 48, 1920, 1080]),
-        [0, 0, 1920, 1032]
-    );
-    assert_eq!(
-        workspace_work_area([0, 0, 1920, 1080], [60, 0, 1920, 1080]),
-        [0, 0, 1860, 1080]
-    );
-}
-
 fn boot_presenter(source: &str, marked: bool) -> Presenter<()> {
     let plan = contract::compile(source).unwrap().encode();
     let services = if marked {
@@ -502,11 +411,16 @@ fn boot_presenter(source: &str, marked: bool) -> Presenter<()> {
     } else {
         exact_painted::app::Services::default()
     };
-    let mut config = exact_painted::app::Config::from_bake::<true>(&plan, "{}", services);
-    if marked {
-        config.mark_the_persons_acts();
-    }
-    let (p, error) = exact_painted::app::boot_presenter(&mut config, (800., 600.)).unwrap();
+    let (p, error) = Presenter::boot_with_services(
+        &plan,
+        (),
+        (800., 600.),
+        1.,
+        Default::default(),
+        exact_painted::presenter::PainterChoice::Cpu,
+        services,
+    )
+    .unwrap();
     assert!(error.is_none(), "{error:?}");
     p
 }
@@ -1422,4 +1336,78 @@ component App
         .unwrap()
         .is_some());
     assert_eq!(hero(&p), after_press + 16.);
+}
+
+#[test]
+fn fullscreen_fact_publishes_atomically_and_rolls_back_on_refusal() {
+    let mut h = SyncHarness::new(
+        r#"shape V
+  width: number
+  displayMode: string
+  fullscreen: bool
+component App
+  resource v = exactViewport() as shape V
+  view
+    text `${v.width}|${v.displayMode}|${v.fullscreen}` testId="out"
+"#,
+        window(true),
+    );
+    let label = |p: &Presenter<()>| {
+        let k = p.host().kernel();
+        let node = k.node_by_key(k.find_by_test_id("out")[0]).unwrap();
+        node.props
+            .str(exact_kernel::PropId::Text)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let device_fs = |h: &mut SyncHarness| {
+        #[cfg(not(windows))]
+        let reply = crate::window_agent::answer_window(
+            &mut h.p,
+            r#"{"op":"state"}"#,
+            h.scale as f32,
+            h.fullscreen.reported_fullscreen(),
+        );
+        #[cfg(windows)]
+        let reply = crate::window::agent::answer_window(
+            &mut h.p,
+            r#"{"op":"state"}"#,
+            h.scale as f32,
+            h.fullscreen.reported_fullscreen(),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        (
+            parsed["device"]["fullscreen"].as_bool().unwrap(),
+            parsed["windows"][0]["fullScreen"].as_bool().unwrap(),
+        )
+    };
+    assert_eq!(label(&h.p), "800|standalone|false");
+    assert_eq!(device_fs(&mut h), (false, false));
+
+    assert!(!h.sync(Some(true), UpdateSource::Command, 1.));
+    assert_eq!(label(&h.p), "1920|fullscreen|true");
+    assert_eq!(device_fs(&mut h), (true, true));
+
+    assert!(!h.sync(Some(false), UpdateSource::Command, 2.));
+    assert_eq!(label(&h.p), "800|standalone|false");
+    assert_eq!(device_fs(&mut h), (false, false));
+
+    let mut trapped = SyncHarness::new(
+        r#"shape V
+  fullscreen: bool
+component App
+  resource v = exactViewport() as shape V
+  action noop
+    let _ = 0
+  task watch key=v.fullscreen ? 0 / 0 : 1
+    after(1000, noop)
+  view
+    text (v.fullscreen ? "full" : "win") testId="out"
+"#,
+        window(true),
+    );
+    assert!(trapped.sync(Some(true), UpdateSource::Command, 1.));
+    assert!(!trapped.p.host().runner().viewport().preferences.fullscreen);
+    assert_eq!(label(&trapped.p), "win");
+    assert_eq!(device_fs(&mut trapped), (false, false));
 }

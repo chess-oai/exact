@@ -141,6 +141,27 @@ package enum GroupedListsLink {
     /// The row and part of a grouped list's cell that a view is in.
     package static var part: ((UIView?) -> [String: Any]?)?
 }
+extension Presenter {
+    /// Lays out any grouped list inside `route` that still needs layout for `nodes`, so a custom
+    /// row created or re-homed while its route was covered sits in its cell before geometry is read.
+    package func materializeGrouped(_ nodes: some Sequence<NodeView>, in route: UIView) {
+        for node in nodes {
+            guard let scroller = groupedLists?.scroller(for: node.id),
+                  scroller.layer.needsLayout(), scroller.isDescendant(of: route) else { continue }
+            scroller.layoutIfNeeded()
+        }
+    }
+
+    /// The zoom source or landing node named `name` inside `route`, laying out any grouped list
+    /// holding it that still needs layout before reading its frame.
+    package func zoomNode(named name: String, in route: NodeView, includeRoot: Bool) -> NodeView? {
+        let matching = views.values.filter { $0.props["id"] == name }
+        materializeGrouped(matching, in: route)
+        return matching.filter {
+            $0.window != nil && ((includeRoot && $0 === route) || $0.isDescendant(of: route))
+        }.min(by: { $0.id < $1.id })
+    }
+}
 #endif
 
 #if os(iOS)

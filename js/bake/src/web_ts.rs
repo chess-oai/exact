@@ -55,8 +55,12 @@ fn encode_error(err: DataError) -> Json {
         DataError::UnknownSource(m) => json!({"kind": "err", "variant": "unknown", "message": m}),
         DataError::BadArguments(m) => json!({"kind": "err", "variant": "bad_args", "message": m}),
         DataError::Unavailable(m) => json!({"kind": "err", "variant": "unavailable", "message": m}),
-        DataError::DeferredAtBake { message, warning } => {
-            json!({"kind": "err", "variant": "deferred", "message": message, "warning": warning})
+        DataError::DeferredAtBake {
+            message,
+            warning,
+            fact,
+        } => {
+            json!({"kind": "err", "variant": "deferred", "message": message, "warning": warning, "fact": fact})
         }
         DataError::Interface(m) => json!({"kind": "err", "variant": "interface", "message": m}),
         DataError::Failed(code, message, reason) => json!({
@@ -149,7 +153,7 @@ pub(super) fn run(script: &Path, plan_path: &Path) -> ExitCode {
                 Err(error) => json!({"ok": false, "error": error}),
             },
             Some("render_web") => {
-                module.render_web();
+                module.render_web(None);
                 json!({"ok": true})
             }
             Some("discard") => {
@@ -257,6 +261,7 @@ fn handle_answer(module: &mut exact_js::Module, req: &Json) -> Json {
     store.set_call(req["call"].as_u64());
 
     let (reads_0, draws_0, clocks_0, natives_0) = store.observations();
+    let facts_0 = store.fact_reads();
     let (result, timed_out) = module.with_deadline(DEADLINE, |m| match target {
         Some(target) => m.answer_for(target, &mut store, source, &args),
         None => m.answer(&mut store, source, &args),
@@ -269,6 +274,7 @@ fn handle_answer(module: &mut exact_js::Module, req: &Json) -> Json {
         });
     }
     let (reads_1, draws_1, clocks_1, natives_1) = store.observations();
+    let facts_1 = store.fact_reads();
     let writes: Vec<Json> = store
         .take_writes()
         .into_iter()
@@ -298,6 +304,7 @@ fn handle_answer(module: &mut exact_js::Module, req: &Json) -> Json {
         draws_1.saturating_sub(draws_0),
         clocks_1.saturating_sub(clocks_0),
         natives_1.saturating_sub(natives_0),
+        facts_1.saturating_sub(facts_0),
     ]);
     body["writes"] = json!(writes);
     body["readKeys"] = json!(read_keys);

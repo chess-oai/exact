@@ -420,6 +420,8 @@ final class AccessibilityClientMacTests: XCTestCase {
         p.syncAccessibility()
         XCTAssertEqual(client.notifications().map(\.name), ["AXMenuOpened"])
 
+        p.apply(wireBatch([["op": "props", "id": 12, "set": ["accessibilityChecked": "mixed"]]]))
+        XCTAssertEqual(try XCTUnwrap(client.attributes(of: "pin", keys))["AXMenuItemMarkChar"], "-", "a mixed menuitemcheckbox shows AppKit's mixed mark")
         p.apply(wireBatch([["op": "props", "id": 12, "set": ["accessibilityChecked": "false"]]]))
         XCTAssertNil(try XCTUnwrap(client.attributes(of: "pin", keys))["AXMenuItemMarkChar"], "an unchecked row has no mark")
         p.apply(wireBatch([["op": "props", "id": 10, "clear": ["accessibilityRole"]], ["op": "props", "id": 11, "clear": ["accessibilityRole"]]]))
@@ -441,6 +443,20 @@ final class AccessibilityClientMacTests: XCTestCase {
         XCTAssertEqual(group["AXRoleDescription"], "group")
         XCTAssertEqual(group["AXDescription"], "large-grid.png, zoomable image")
         XCTAssertEqual(group["AXHelp"], "Use Enter to toggle zoom.")
+    }
+
+    func testAuthoredRoleDescriptionOverridesAppKitsAXRoleDescription() throws {
+        let p = try fixture([
+            ["op": "create", "id": 10, "kind": "view",
+             "props": ["semanticTag": "section", "accessibilityLabel": "Intro", "accessibilityRoleDescription": "slide", "testId": "slide"]],
+            ["op": "children", "id": 1, "ids": [2, 10]],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 40.0, "w": 200.0, "h": 150.0],
+        ])
+        let client = AXClient()
+        let slide = try XCTUnwrap(client.attributes(of: "slide", ["AXRole", "AXSubrole", "AXRoleDescription", "AXDescription"]))
+        XCTAssertEqual(slide, ["AXRole": "AXGroup", "AXSubrole": "AXLandmarkRegion", "AXRoleDescription": "slide", "AXDescription": "Intro"])
+        p.apply(wireBatch([["op": "props", "id": 10, "clear": ["accessibilityRoleDescription"]]]))
+        XCTAssertEqual(try XCTUnwrap(client.attributes(of: "slide", ["AXRoleDescription"]))["AXRoleDescription"], "region")
     }
 
     /// VoiceOver lands on the element the opening commit's `focus()`

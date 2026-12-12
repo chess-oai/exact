@@ -52,7 +52,9 @@ fn fixture(parent: &str, dialog: &str) -> Runner<NoData> {
 fn structural_reads_mark_only_the_first_candidate_even_when_all_are_refused() {
     use std::cell::RefCell;
     thread_local! { static FIRST: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) }; }
-    let r = fixture("", "");
+    // Closed dialogs carry NodeFlags::HIDDEN after 5d4b9ec05d, so give a second live
+    // matching node outside the closed dialogs to exercise the non-first candidate path.
+    let r = fixture(r#"id="wrapper" data-paint="accent""#, "");
     for value in ["missing", "accent", "accent"] {
         let hits = data_matches(
             r.kernel(),

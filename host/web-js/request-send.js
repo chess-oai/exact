@@ -11,7 +11,7 @@ export function sendRequest(t, land, out, data, inflight, say) {
       if (t.closed) return;
       if (t.waiting && !(more && t.upload)) { t.waiting = false; counted(t, inflight); } // an upload is in flight until its reply
       // A render's unavailable storage or visitor leaves the source pending for adoption (LLP 1048.000 D9).
-      if (o.refused) { t.refused = o.refused; if (globalThis.__exactRender) notifySettle(); return; }
+      if (o.refused) { t.refused = o.refused; globalThis.__exactHttpChanged?.(); if (globalThis.__exactRender) notifySettle(); return; }
       t.elapsed = Math.max(0, Math.round(performance.now() - started));
       if (more) { const ms = o.streamed ?? [o]; t.messages += o.messages ?? ms.length; t.coalesced += ms.reduce((n, m) => n + (m.coalesced ?? 0), 0); o.more = true; } else { Open.delete(t); longPollEnded(t); }
       say(`${more ? "message" : "reply"} ${t.id}; wall ${t.elapsed} ms`); land(o);
@@ -41,13 +41,13 @@ export function sendRequest(t, land, out, data, inflight, say) {
       (t.stream ? t.stream(o => settle(o, true), t.ctl, () => ({ args: t.args, call: t.madeBy, generation: t.generation })) : data.fetch(t.req, streamed, t.ctl)).then(o => settle(o, false), e => settle({ failed: 1, message: String(e?.message ?? e) }, false));
     };
     if (t.stream || t.req?.stream || t.req?.cancel) open();
-    else if (t.req) data.fetch(t.req, undefined, { active: () => t.held() && !t.r?.gone }).then(done, failed);
+    else if (t.req) data.fetch(t.req, undefined, { active: () => t.held() && !t.r?.gone, renderTicket: globalThis.__exactRender ? t : null }).then(done, failed);
     else {
       // An answer in flight that opens its stream in a later turn (ts-data.js `late`) opens it here; its promise is no
       // longer the answer.
       t.late = open;
       if (globalThis.__exactRender) trackAnswer(t);
-      t.promise.then(v => t.stream || done({ v }), e => t.stream || done(globalThis.__exactRender && e?.renderDeferred
+      t.promise.then(v => t.stream || done({ v }), e => t.stream || done(globalThis.__exactRender && e?.renderDeferred && !t.call?.replayUnsafe
         ? { refused: e.message } : { error: String(e?.message ?? e), code: failureCode(e), reason: failureReason(e) }));
     }
   });

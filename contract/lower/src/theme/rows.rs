@@ -337,7 +337,7 @@ pub(crate) fn grouped(attrs: Vec<Said>) -> Rows {
                 order,
                 index,
             };
-            let is_whole = authored_whole && matches!(a.value, Expr::Str(..));
+            let is_whole = authored_whole;
             let k = (
                 crate::box_transform::attr_key(&a.value),
                 mode,
@@ -379,13 +379,13 @@ pub(crate) fn grouped(attrs: Vec<Said>) -> Rows {
             let alike = whole.entry(k).or_default();
             let same = |r: &Row| {
                 r.attr.value == a.value
-                    && r.whole == (authored_whole && matches!(a.value, Expr::Str(..)))
+                    && r.whole == authored_whole
                     && r.computed.as_ref().map(|(t, _)| t) == computed.as_ref().map(|(t, _)| t)
             };
             match alike.iter().copied().find(|&i| same(&out[i])) {
                 Some(i) => out[i].places.push(place),
                 None => {
-                    let is_whole = authored_whole && matches!(a.value, Expr::Str(..));
+                    let is_whole = authored_whole;
                     alike.push(out.len());
                     out.push(Row {
                         attr: a,
@@ -422,7 +422,7 @@ pub(crate) fn grouped(attrs: Vec<Said>) -> Rows {
                 order,
                 index,
             };
-            let is_whole = authored_whole && plain;
+            let is_whole = authored_whole;
             let k = (a.name.clone(), plain, is_whole, key, node);
             match at.get(&k) {
                 Some(&i) => out[i].places.push(place),
@@ -507,9 +507,13 @@ fn cleared(v: &Expr) -> bool {
 /// Longhand `index` of shorthand or `flex` row `a`, by the build's own
 /// expansion (`bind_shorthand`'s `component`, the Flex arm's).
 pub(super) fn component_of(a: &Attr, index: usize) -> Result<Expr, LowerError> {
+    component_of_checked(a, index, false)
+}
+
+fn component_of_checked(a: &Attr, index: usize, whole: bool) -> Result<Expr, LowerError> {
     match crate::tags::attr_valued(&a.name, &a.value) {
         Some(crate::tags::AttrTarget::Flex) => crate::values::flex_component(&a.value, index),
-        _ => crate::shorthands::component(&a.value, &a.name, index),
+        _ => crate::shorthands::component_checked(&a.value, &a.name, index, &|_, _| whole),
     }
 }
 
@@ -542,12 +546,28 @@ fn judge_expanded(
     uses: &[crate::FontUse],
     scope: &contract_types::Scope,
     shapes: &contract_types::Shapes,
+    whole: bool,
 ) -> Result<bool, LowerError> {
+    let authored_map = super::authored_literals_in(&a.value);
+    let mut errs = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        let value = component_of(a, index)?;
+        let value = component_of_checked(a, index, whole)?;
         let component = Attr { value, ..a.clone() };
         let ty = literal_ty(&component.value);
-        crate::values::check_style_value(&component, &[*row], &ty, uses, scope, shapes)?;
+        crate::values::check_style_all(
+            &component,
+            &[*row],
+            &ty,
+            uses,
+            scope,
+            shapes,
+            Some(&authored_map),
+            &|_, _| whole,
+            &mut errs,
+        );
+    }
+    if let Some(e) = super::reconcile_split_errors(a, errs).into_iter().next() {
+        return Err(e);
     }
     Ok(true)
 }
@@ -978,6 +998,7 @@ fn judged(
     let mut declared: std::collections::HashSet<String> =
         params.iter().map(|p| p.token.clone()).collect();
     super::whole::note_design_names(&mut declared, original);
+    let var_declared = declared.clone();
     super::whole::set_known(super::whole::KnownTokens {
         state: super::whole::DesignState::Present,
         declared: Some(declared),
@@ -1010,6 +1031,7 @@ fn judged(
                 &shapes,
                 check_transforms,
                 &resolved_icons,
+                &var_declared,
                 &mut tx_cache,
             )
             .map_err(|(e, pre)| (super::shown_errors(vec![e]).remove(0), pre))
@@ -1031,9 +1053,11 @@ fn judge(
     shapes: &contract_types::Shapes,
     check_transforms: bool,
     resolved_icons: &std::collections::HashSet<&str>,
+    var_declared: &std::collections::HashSet<String>,
     tx_cache: &mut std::collections::HashMap<usize, bool>,
 ) -> Result<bool, (LowerError, bool)> {
-    let (a, fonts) = (&r.attr, r.fonts.as_ref());
+    let rewritten = super::row_index::rewrite_attr(&r.attr, var_declared);
+    let (a, fonts) = (rewritten.as_ref(), r.fonts.as_ref());
     // A `font-family` lowering can't read stops its element before any
     // row, and every element inside it.
     let unread = |f: &Fonts| crate::fonts::font_use(&f.declared.fonts, &f.attrs).is_err();
@@ -1081,7 +1105,7 @@ fn judge(
             .map_err(|e| (e, false));
     }
     if let Some(rows) = expanded(a).filter(|_| r.computed.is_none()) {
-        return judge_expanded(a, &rows, &uses, scope, shapes).map_err(|e| (e, false));
+        return judge_expanded(a, &rows, &uses, scope, shapes, r.whole).map_err(|e| (e, false));
     }
     let rows = crate::tags::rows(a);
     let mut leaves = Vec::new();
@@ -1104,7 +1128,7 @@ fn judge(
 
 /// The tables [`bind`] and the params set, as they were before a check,
 /// put back when it ends: the design server's thread keeps no check's.
-struct Kept {
+pub(super) struct Kept {
     shown: super::ShownParams,
     params: Vec<crate::params::ParamToken>,
     measures: Vec<(String, forma::Kind, Vec<String>)>,
@@ -1116,7 +1140,7 @@ struct Kept {
 }
 
 impl Kept {
-    fn take() -> Kept {
+    pub(super) fn take() -> Kept {
         Kept {
             shown: super::take_shown(),
             params: super::PARAMS.with(|c| std::mem::take(&mut *c.borrow_mut())),
@@ -1200,8 +1224,8 @@ mod tests {
             k.state == super::super::whole::DesignState::NotLoaded && k.declared.is_none()
         }));
         assert_eq!(crate::scale::declared(), vec!["kept".to_string()]);
-        // Removing a dotted length token refuses the ordinary row as `forma-unknown-token`,
-        // while a conditional arm stays `lower-attr-value` as `contract build` reports it.
+        // Removing a dotted length token refuses an authored row as `forma-unknown-token`,
+        // while a non-authored row stays `lower-attr-value` as `contract build` reports it.
         let before = forma::parse("forma t\n\ntheme\n  space.row = 10px\n").unwrap();
         let after = forma::parse("forma t\n\ntheme\n  ink = #111111\n").unwrap();
         let after_folded = forma::check_design(after.clone(), &super::super::vocab()).unwrap();

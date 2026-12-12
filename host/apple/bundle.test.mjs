@@ -151,7 +151,7 @@ const linkTools = {
   'ld64.lld': runnable([...new Set(sdkLinkers), ...homebrew('ld64.lld', 'lld')]),
   'llvm-ar': runnable([appleToolchain.appleLLVMTool('llvm-ar'), ...homebrew('llvm-ar', 'llvm')]),
   'llvm-nm': runnable([appleToolchain.appleLLVMTool('llvm-nm'), ...homebrew('llvm-nm', 'llvm')]),
-  clang: runnable(['clang']),
+  clang: runnable([appleToolchain.appleLLVMTool('clang'), ...homebrew('clang', 'llvm'), 'clang']),
 };
 const missingLinkTools = Object.keys(linkTools).filter(tool => !linkTools[tool]);
 need('Darwin link tools', missingLinkTools.length && `need runnable ${missingLinkTools.join(', ')} from the Darwin Swift SDK and LLVM, or Homebrew LLVM on macOS.`)(

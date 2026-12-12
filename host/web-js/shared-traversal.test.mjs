@@ -3,11 +3,12 @@
 // mirror judges the traversal at once, from the router's settled value (LLP 1007 §4). The browser
 // animating the traversal itself (`hasUAVisualTransition`), or reduced motion, cuts.
 import { test, expect, beforeAll, afterAll } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { open } from '../../scripts/agent.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // Each route's content is mounted only while it is on top, so a pair leaves and arrives in one commit.
 const SOURCE = `routes nav

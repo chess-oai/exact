@@ -60,6 +60,36 @@ test('the share inbox requires an App Group profile for each bundle and one cert
   expect(choose([parent], { app: webOnly })).toEqual({ app: parent });
   const nativeOnly = { ...app, manifest: { share_target: { action: '/receive', hosts: ['ios', 'android'] } } };
   expect(choose([parent, share], { app: nativeOnly })).toEqual({ app: parent, share });
+
+  // An installed explicit share profile with another prefix and no App Group already exists in the portal
+  // and must not instruct developers to register that App ID again.
+  const otherPrefixShare = { ...share, name: 'LegacyShare', appId: `OLD.${id}.share`, prefix: 'OLD', groups: [] };
+  let message = '';
+  try { choose([parent, otherPrefixShare]); } catch (e) { message = e.message; }
+  expect(message).toContain(`has the App ID prefix OLD, not TEAM`);
+  expect(message).not.toContain(`register the App ID ${id}.share`);
+
+  // A matching-prefix explicit share profile lacking App Groups asks to enable the capability, not register.
+  message = '';
+  try { choose([parent, { ...share, groups: [] }]); } catch (e) { message = e.message; }
+  expect(message).toContain(`enable App Groups (${group}) on the App ID ${id}.share`);
+  expect(message).not.toContain(`register the App ID ${id}.share`);
+
+  // When a rejected profile precedes the matching profile, Keychain refusal names the matching profile's prefix.
+  const widgetApp = { id, manifest: { widgets: [{ kind: 'card', families: ['systemSmall'] }] } };
+  const expiredOldApp = { ...parent, name: 'OldApp', appId: `OLD.${id}`, prefix: 'OLD', expires: new Date('2000-01-01'), keychain: [] };
+  const fitAppNoKeychain = { ...parent, name: 'FitApp', keychain: [] };
+  message = '';
+  try { choose([expiredOldApp, fitAppNoKeychain], { app: widgetApp }); } catch (e) { message = e.message; }
+  expect(message).toContain(`the Keychain group TEAM.${id}`);
+  expect(message).not.toContain(`OLD.${id}`);
+
+  const expiredOldWidget = { ...profile('.widgets', ['A']), name: 'OldWidget', appId: `OLD.${id}.widgets`, prefix: 'OLD', expires: new Date('2000-01-01'), keychain: [] };
+  const fitWidgetNoKeychain = { ...profile('.widgets', ['A']), name: 'FitWidget', keychain: [] };
+  message = '';
+  try { choose([owner, expiredOldWidget, fitWidgetNoKeychain], { app: widgetApp }); } catch (e) { message = e.message; }
+  expect(message).toContain(`the Keychain group TEAM.${id}`);
+  expect(message).not.toContain(`OLD.${id}`);
 });
 
 // LLP 1133.024 D4, D6 (amended 2026-11-15): an extension compiles one presentation, so an app that declares none
@@ -71,7 +101,8 @@ test.skipIf(process.platform !== 'darwin')("the share extension compiles the pre
     const bundle = resolve(dir, JSON.stringify([apple ?? null, params]).replace(/\W+/g, '-'));
     let sources, defines;
     mkdirSync(bundle);
-    writeFileSync(resolve(bundle, 'Info.plist'), plistFile({ CFBundleVersion: '1', UIDeviceFamily: [1], CFBundleSupportedPlatforms: ['iPhoneSimulator'] }));
+    writeFileSync(resolve(bundle, 'Info.plist'), plistFile({ CFBundleVersion: '1', UIDeviceFamily: [1], CFBundleSupportedPlatforms: ['iPhoneOS'],
+      DTPlatformName: 'iphoneos', UIRequiredDeviceCapabilities: ['arm64'] }));
     const extension = packageShareExtension({
       app: { id: 'dev.exact.presentation', displayName: 'Fixture', manifest: { share_target: { action: '/share', params, ...(apple ? { apple } : {}) } } },
       bundle, directory: resolve(bundle, 'build'), sdk: '/sdk', triple: 'fixture', group: 'group.dev.exact.presentation', entitlements: plistFile({}), sign() {},
@@ -92,6 +123,9 @@ test.skipIf(process.platform !== 'darwin')("the share extension compiles the pre
     const unsaid = packaged(), compose = packaged({ presentation: 'compose' }), confirmation = packaged({ presentation: 'confirmation' });
     expect(unsaid.sources).toEqual(['ShareInbox.swift', 'ShareViewController.swift']);
     expect(unsaid.principal).toBe('ExactShareViewController');
+    // App Store Connect validates both in every bundle of an upload (90507, 90502).
+    expect(unsaid.info).toContain('<key>DTPlatformName</key><string>iphoneos</string>');
+    expect(unsaid.info).toMatch(/<key>UIRequiredDeviceCapabilities<\/key>\s*<array>\s*<string>arm64<\/string>/);
     expect(compose).toEqual(unsaid);
     expect(confirmation.sources).toEqual(['ShareInbox.swift', 'ShareConfirmation.swift']);
     expect(confirmation.principal).toBe('ExactShareConfirmationViewController');

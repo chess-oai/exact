@@ -78,16 +78,21 @@ extension SplitIOS {
     }
 
     /// Applies the split's D15 column width, min/max, display mode, and behavior controls from
-    /// `node` (the root route projecting the split). Returns whether any UIKit property changed.
+    /// `node` (the root route projecting the split), plus numeric `navigationSplit` widths from the
+    /// root and (in a three-column split) mounted middle route when the explicit width attribute is unsaid.
+    /// Returns whether any UIKit property changed.
     @discardableResult
-    func applyControls(from node: NodeView?) -> Bool {
+    func applyControls(from node: NodeView?, middle: NodeView? = nil) -> Bool {
         var changed = false
 
-        func own(_ name: String, _ write: (String?) -> Bool) {
-            let value = Self.trimmedProp(node, name)
+        func own(_ name: String, value: String?, _ write: (String?) -> Bool) {
             guard value != nil || controls.owned.contains(name) else { return }
             if write(value) { changed = true }
             if value == nil { controls.owned.remove(name) } else { controls.owned.insert(name) }
+        }
+
+        func own(_ name: String, _ write: (String?) -> Bool) {
+            own(name, value: Self.trimmedProp(node, name), write)
         }
 
         func writeWidth(
@@ -137,10 +142,16 @@ extension SplitIOS {
             return true
         }
 
-        own("navigationPrimaryColumnWidth") {
+        let primaryWidthRaw = Self.trimmedProp(node, "navigationPrimaryColumnWidth")
+            ?? rule?.width.map { String(Int($0)) }
+        let suppWidthRaw = Self.trimmedProp(node, "navigationSupplementaryColumnWidth")
+            ?? Self.trimmedProp(middle, "navigationSupplementaryColumnWidth")
+            ?? (triple ? rule?.middleSplit?.width.map { String(Int($0)) } : nil)
+
+        own("navigationPrimaryColumnWidth", value: primaryWidthRaw) {
             writeWidth($0, width: \.preferredPrimaryColumnWidth, fraction: \.preferredPrimaryColumnWidthFraction)
         }
-        own("navigationSupplementaryColumnWidth") {
+        own("navigationSupplementaryColumnWidth", value: suppWidthRaw) {
             writeWidth($0, width: \.preferredSupplementaryColumnWidth, fraction: \.preferredSupplementaryColumnWidthFraction)
         }
         own("navigationPrimaryColumnMinWidth") { writeLimit($0, \.minimumPrimaryColumnWidth) }

@@ -59,13 +59,31 @@
   // the same (`formatKey`) is made once; each `new` is still an object
   // of its own, which the prototype's methods read through to the one made
   // (`shared`; the prelude's guarded `format` and `formatToParts` too).
+  // Apple's Hermes also prints `hour12: false` as `00:05` (`h23`, ECMA-402
+  // 2024) while reporting ECMA-402 2023's `h24` in `resolvedOptions().hourCycle`.
   function dates(guard) {
     var Engine = global.Intl && global.Intl.DateTimeFormat;
-    if (!guard || !Engine) return;
-    var proto = Engine.prototype, apply = Reflect.apply, made = new Map(), shared = new WeakMap();
+    if (!Engine) return;
+    var proto = Engine.prototype, apply = Reflect.apply, made = new Map(), shared = new WeakMap(), falseHour12 = new WeakSet();
     var engineOf = function (format) { return shared.get(format) || format; };
-    guard.engineOf(engineOf);
+    if (guard) guard.engineOf(engineOf);
+    var engineResolved = proto.resolvedOptions;
+    var probeH24 = null;
+    var hour12FalseReportsH24 = function () {
+      if (probeH24 === null) {
+        try {
+          var probeFormat = new Engine("en-US", { hour: "numeric", minute: "2-digit", hour12: false, timeZone: "UTC" });
+          probeH24 = apply(engineResolved, probeFormat, []).hourCycle === "h24" && /^0?0[:.]05$/.test(probeFormat.format(Date.UTC(2020, 0, 1, 0, 5)));
+        } catch (e) { probeH24 = false; }
+      }
+      return probeH24;
+    };
+    var hasHour12False = function (options) {
+      if (options === null || typeof options !== "object") return false;
+      return options.hour12 !== undefined && !options.hour12;
+    };
     var madeFor = function (prefix, locales, options) {
+      if (!guard) return null;
       var key = formatKey(locales, options);
       // An omitted zone is the system's at construction (ECMA-402
       // CreateDateTimeFormat); argument equality cannot establish that it stayed.
@@ -74,18 +92,35 @@
       if (!format) {
         if (made.size >= 64) made.clear();
         made.set(prefix + key, (format = new Engine(locales, options)));
+        if (hasHour12False(options)) falseHour12.add(format);
       }
       return format;
     };
-    ["resolvedOptions", "formatRange", "formatRangeToParts"].forEach(function (name) {
-      var method = proto[name];
-      if (typeof method !== "function") return;
-      Object.defineProperty(proto, name, { writable: true, configurable: true, value: { [name]: function () { return apply(method, engineOf(this), arguments); } }[name] });
-    });
+    if (typeof engineResolved === "function") {
+      Object.defineProperty(proto, "resolvedOptions", {
+        writable: true, configurable: true,
+        value: function resolvedOptions() {
+          var target = engineOf(this), r = apply(engineResolved, target, arguments);
+          if (r && r.hourCycle === "h24" && falseHour12.has(target) && hour12FalseReportsH24()) r.hourCycle = "h23";
+          return r;
+        },
+      });
+    }
+    if (guard) {
+      ["formatRange", "formatRangeToParts"].forEach(function (name) {
+        var method = proto[name];
+        if (typeof method !== "function") return;
+        Object.defineProperty(proto, name, { writable: true, configurable: true, value: { [name]: function () { return apply(method, engineOf(this), arguments); } }[name] });
+      });
+    }
     // Reading `arguments` keeps the constructor's and methods' `length` 0, as ECMA-402's.
     var DateTimeFormat = function DateTimeFormat() {
       var locales = arguments[0], options = arguments[1], format = madeFor("", locales, options);
-      if (!format) return new.target ? Reflect.construct(Engine, [locales, options], new.target) : Engine(locales, options);
+      if (!format) {
+        var created = new.target ? Reflect.construct(Engine, [locales, options], new.target) : Engine(locales, options);
+        if (hasHour12False(options)) falseHour12.add(created);
+        return created;
+      }
       var own = Object.create(new.target ? new.target.prototype : proto);
       shared.set(own, format);
       return own;
@@ -94,6 +129,7 @@
     DateTimeFormat.supportedLocalesOf = Engine.supportedLocalesOf;
     Object.defineProperty(proto, "constructor", { value: DateTimeFormat, writable: true, configurable: true });
     Object.defineProperty(global.Intl, "DateTimeFormat", { value: DateTimeFormat, writable: true, configurable: true });
+    if (!guard) return;
     // A Date's `toLocaleDateString`, `toLocaleTimeString` and
     // `toLocaleString` are a DateTimeFormat's `format` whose options gain
     // the method's default fields when they name none of its kind

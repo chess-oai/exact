@@ -7,6 +7,8 @@ pub(crate) struct Picture {
     pub serial: u32,
     pub above_surface: bool,
     pub scrim: Option<[u8; 4]>,
+    /// The modal dialog's `::backdrop` filter beneath its scrim (LLP 1035.001 D11).
+    pub filter: Option<exact_kernel::style::BackdropFilter>,
     pub offset: (f32, f32),
     pub title: Option<(Rc<Paragraph>, Rect4, crate::text::RunPaint)>,
 }
@@ -40,12 +42,13 @@ impl Painter {
             let Some(node) = walk.scene.kernel.node_by_key(alert.key) else {
                 continue;
             };
+            let window = Shape::rect((0., 0., self.viewport.0, self.viewport.1));
+            if let Some(filter) = &alert.filter {
+                self.backend
+                    .backdrop_filter(&window, filter, Transform::identity());
+            }
             if let Some(scrim) = alert.scrim {
-                self.backend.fill(
-                    &Shape::rect((0., 0., self.viewport.0, self.viewport.1)),
-                    scrim,
-                    Transform::identity(),
-                );
+                self.backend.fill(&window, scrim, Transform::identity());
             }
             walk.dialog = Some(node.id);
             // Lifted out of its ancestors, it keeps their scheme.

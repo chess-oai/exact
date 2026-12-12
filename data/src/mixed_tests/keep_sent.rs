@@ -29,6 +29,7 @@ fn an_ordered_child_keeps_sent_replies_without_restoring_refused_turns() {
             args: &[],
             fetch: None,
             continuation: Some(101),
+            call: None,
         },
         InFlight {
             target: Target::Mutation(1),
@@ -36,6 +37,7 @@ fn an_ordered_child_keeps_sent_replies_without_restoring_refused_turns() {
             args: &[],
             fetch: None,
             continuation: None,
+            call: None,
         },
     ];
     assert_eq!(mixed.keep_sent(&store, &let_go, true), [None, None]);

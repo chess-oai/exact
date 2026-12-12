@@ -157,6 +157,47 @@ pub(crate) fn use_headless_agent_secrets() -> bool {
         && !crate::canvas::secrets::is_attached()
 }
 
+/// Monotonic store revision file beside an app's persistent data root, matching
+/// Apple's `widget-store-generation` (LLP 1126 D8, #3539) so Android widgets
+/// keep their last timeline across offline app visits when the store did not change.
+pub(crate) const WIDGET_STORE_GENERATION: &str = "widget-store-generation";
+
+/// On Android each app has its own `XDG_DATA_HOME = <filesDir>/data`, so placing
+/// the counter directly in `<filesDir>/data/widget-store-generation` lets the
+/// widget process read it from `context.filesDir` without duplicating `app_id`.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn android_widget_store_generation_path(root: &std::path::Path) -> PathBuf {
+    let base = root
+        .parent()
+        .filter(|p| p.file_name() == Some(std::ffi::OsStr::new("exact")))
+        .and_then(std::path::Path::parent)
+        .unwrap_or(root);
+    base.join(WIDGET_STORE_GENERATION)
+}
+
+pub(crate) fn bump_widget_store_generation(root: &std::path::Path) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "android")]
+    let target = android_widget_store_generation_path(root);
+    #[cfg(not(target_os = "android"))]
+    let target = root.join(WIDGET_STORE_GENERATION);
+    let Some(dir) = target.parent() else { return };
+    let next = std::fs::read_to_string(&target)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_add(1);
+    let tmp = dir.join(format!(
+        ".{WIDGET_STORE_GENERATION}.{}.tmp",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, next.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &target);
+        let _ = exact_data::secrets::sync_directory_chain(dir);
+    }
+}
+
 struct SecretFiles(ibex2::secrets::FileStore, PathBuf);
 impl exact_data::secrets::Backend for SecretFiles {
     fn read(&self, name: &str) -> Result<Option<String>, String> {
@@ -168,7 +209,11 @@ impl exact_data::secrets::Backend for SecretFiles {
             None => ibex2::secrets::SecretStore::forget(&self.0, name),
         }
         .map_err(|error| error.to_string())?;
-        exact_data::secrets::sync_directory_chain(&self.1)
+        exact_data::secrets::sync_directory_chain(&self.1)?;
+        if let Some(root) = self.1.parent() {
+            bump_widget_store_generation(root);
+        }
+        Ok(())
     }
 }
 
@@ -420,6 +465,7 @@ impl StoreWrites {
         };
         let namespace = secret_namespace(roots);
         let mut errors = Vec::new();
+        let mut wrote_any = false;
         self.0.retain(|name, pending| {
             let result = stores
                 .as_ref()
@@ -470,9 +516,15 @@ impl StoreWrites {
                 }
                 true
             } else {
+                wrote_any = true;
                 false
             }
         });
+        if wrote_any {
+            if let Ok(Some((root, _))) = roots {
+                bump_widget_store_generation(root);
+            }
+        }
         errors
     }
 }

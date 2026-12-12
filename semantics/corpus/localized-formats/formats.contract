@@ -16,6 +16,7 @@ component App
   derive money = `${formatNumber(1234.5 * k, "currency", "EUR")} ${formatNumber(-0.005 * k, "currency", "EUR")} ${formatNumber(999999 * k, "currency", "JPY")} ${formatNumber(1234.5 * k, "currency", "CHF")}`
   derive compact = `${formatNumber(1234.5 * k, "compact")} ${formatNumber(-0.005 * k, "compact")} ${formatNumber(999999 * k, "compact")} ${formatNumber(1e12 * k, "compact")}`
   derive dates = `${formatDate(now, -420, "medium")} / ${formatDate(now, -420, "month-year")} / ${formatDate(now, -420, "iso")} / ${formatTime(now, -420, "short")} | ${formatDate(now - 86400000 * 40, 120, "medium")} / ${formatTime(now - 86400000 * 40, 120, "short")} | ${formatDate(-62135596800000, 0, "medium")} / ${formatDate(-62135596800000, 0, "month-year")}`
+  derive fields = `${formatDate(now, -420, "weekday")} / ${formatDate(now, -420, "weekday-short")} / ${formatDate(now, -420, "weekday-narrow")} / ${formatDate(now, -420, "month")} / ${formatDate(now, -420, "month-short")} | ${formatDate("2026-09-21", 0, "month-short")} / ${formatDate("2026-09-21", 0, "month-day")}`
   derive days = `${formatDay(now, now, -420, "day-time")} / ${formatDay(now - 86400000, now, -420, "day")} / ${formatDay(now - 86400000, now, -420, "list")} / ${formatDay(now - 86400000 * 3, now, -420, "list")} / ${formatDay(now + 86400000, now, -420, "day-time")} / ${formatDay(now - 86400000 * 9, now, -420, "list")} / ${formatDay(now - 86400000 * 9, now, -420, "day")}`
   derive sections = `${formatDay(now, now, -420, "section")} / ${formatDay(now - 86400000 * 3, now, -420, "section")} / ${formatDay(now + 86400000 * 3, now, -420, "section")} / ${formatDay(now - 86400000 * 9, now, -420, "section")} / ${formatDay(now - 86400000 * 400, now, -420, "section")}`
   derive bad = `[${formatNumber(1 / z, "decimal")}${formatNumber(1 / z, "compact")}][${formatDate(now, 1081, "medium")}${formatTime(0 / 0, 0, "short")}][${formatDay(0 / 0, now, 0, "day")}]`
@@ -34,6 +35,7 @@ component App
       text money testId="money"
       text compact testId="compact"
       text dates testId="dates"
+      text fields testId="fields"
       text days testId="days"
       text sections testId="sections"
       text bad testId="bad"
@@ -49,6 +51,7 @@ test "formats"
   expect text "money" == "1.234,50 € -0,01 € 999.999 ¥ 1.234,50 CHF"
   expect text "compact" == "1234 -0,005 999.999 1 Bio."
   expect text "dates" == "11.10.2026 / Oktober 2026 / 2026-10-11 / 16:42 | 02.09.2026 / 01:42 | 01.01.1 / Januar 1"
+  expect text "fields" == "Sonntag / So / S / Oktober / Okt | Sep / 21. Sept."
   expect text "days" == "Heute, 16:42 / Gestern / Gestern / Donnerstag / Morgen, 16:42 / 02.10.26 / 02.10.2026"
   expect text "sections" == "Heute / Donnerstag / Mittwoch / Fr. 2. Okt. / Sa. 6. Sept. 2025"
   expect text "bad" == "[][][]"

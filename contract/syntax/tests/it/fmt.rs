@@ -524,3 +524,43 @@ component A
 ";
     assert_eq!(preserved(src), src);
 }
+
+#[test]
+fn dotted_platform_attributes_keep_tight_equals_and_full_spans() {
+    let src = "component App\n  view\n    exact-map latitude=37.8 longitude=-122.4 zoom=12 apple.mapType = \"satellite\" apple.emphasisStyle = \"muted\"\n";
+    let formatted = preserved(src);
+    assert!(
+        formatted.contains("apple.mapType=\"satellite\""),
+        "expected tight `=` on platform attribute:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("apple.emphasisStyle=\"muted\""),
+        "expected tight `=` on wrapped platform attribute:\n{formatted}"
+    );
+    assert!(
+        !formatted.contains("apple.mapType =") && !formatted.contains("apple.emphasisStyle ="),
+        "unexpected spaces around `=`:\n{formatted}"
+    );
+    // Long lines (>100 columns) wrap platform attributes cleanly onto continuation lines.
+    assert!(
+        formatted
+            .contains("\n      apple.mapType=\"satellite\"\n      apple.emphasisStyle=\"muted\"\n"),
+        "expected wrapped continuation lines for platform attributes:\n{formatted}"
+    );
+
+    // Parsed attribute spans and duplicate-attribute diagnostics cover the full `platform.key`.
+    let short = "component App\n  view\n    exact-map apple.mapType=\"satellite\"\n";
+    let parsed = contract_syntax::parse(short).unwrap();
+    let contract_syntax::Node::Element { attrs, .. } = &parsed.components[0].view[0] else {
+        panic!("expected element");
+    };
+    let span = attrs[0].span;
+    assert_eq!(span.end_col - span.col, "apple.mapType".len() as u32);
+    let dup = "component App\n  view\n    exact-map apple.mapType=\"satellite\" apple.mapType=\"hybrid\"\n";
+    let err = contract_syntax::parse(dup).unwrap_err();
+    assert_eq!(err.id, "syntax-duplicate-attr");
+    assert_eq!(
+        err.span.end_col - err.span.col,
+        "apple.mapType".len() as u32
+    );
+}

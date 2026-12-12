@@ -158,6 +158,7 @@ pub fn prepare_with(
             program,
             oracle,
             events: script::lean_events(events, data.as_ref()),
+            web_host: case.web_host,
         },
     })
 }
@@ -328,6 +329,7 @@ pub fn clone_case(c: &leanrun::LeanCase) -> leanrun::LeanCase {
         program: c.program.clone(),
         oracle: c.oracle.clone(),
         events: c.events.clone(),
+        web_host: c.web_host,
     }
 }
 
@@ -691,6 +693,7 @@ pub(crate) fn fold_due(lines: &[String]) -> Vec<String> {
         .unwrap_or(lines.len());
     let mut out = lines[..first].to_vec();
     let mut commands = Vec::new();
+    let mut effects = Vec::new();
     for step in chunks(lines) {
         if is_due(step) {
             commands = step
@@ -698,15 +701,28 @@ pub(crate) fn fold_due(lines: &[String]) -> Vec<String> {
                 .filter(|l| l.starts_with("command "))
                 .cloned()
                 .collect();
+            effects = step
+                .iter()
+                .filter(|l| l.starts_with("effect "))
+                .cloned()
+                .collect();
             continue;
         }
-        let at = step
+        let cmd_at = step
             .iter()
-            .position(|l| l.starts_with("command ") || l.starts_with("view "))
+            .position(|l| {
+                l.starts_with("command ") || l.starts_with("effect ") || l.starts_with("view ")
+            })
             .unwrap_or(step.len());
-        out.extend_from_slice(&step[..at]);
+        let eff_at = step
+            .iter()
+            .position(|l| l.starts_with("effect ") || l.starts_with("view "))
+            .unwrap_or(step.len());
+        out.extend_from_slice(&step[..cmd_at]);
         out.append(&mut commands);
-        out.extend_from_slice(&step[at..]);
+        out.extend_from_slice(&step[cmd_at..eff_at]);
+        out.append(&mut effects);
+        out.extend_from_slice(&step[eff_at..]);
     }
     out
 }
@@ -971,6 +987,16 @@ pub fn explore_with(
     path: Option<&Path>,
     plan: Option<&exact_plan::Plan>,
 ) -> Scripted {
+    explore_for_host(name, source, path, plan, false)
+}
+
+pub(crate) fn explore_for_host(
+    name: &str,
+    source: &str,
+    path: Option<&Path>,
+    plan: Option<&exact_plan::Plan>,
+    web_host: bool,
+) -> Scripted {
     let mut events = Vec::new();
     let probe = Case {
         seed: None,
@@ -980,12 +1006,14 @@ pub fn explore_with(
         path: path.map(Path::to_path_buf),
         stored: false,
         prerendered: false,
+        web_host,
         launch: Default::default(),
         answers: Vec::new(),
     };
     let plan = plan_of(&probe, plan).ok();
     if let Some(plan) = &plan {
-        let oracle = oracle::Oracle::new(plan, seed_of(name));
+        let mut oracle = oracle::Oracle::new(plan, seed_of(name));
+        oracle.web_host = web_host;
         let (lines, _) = observe::run(plan.clone(), oracle, &[]);
         let ids: Vec<String> = lines
             .iter()
@@ -1375,5 +1403,82 @@ mod tests {
             compare(rust_due, extra_before_boundary),
             Verdict::Diverge { at: 2, .. }
         ));
+    }
+
+    #[test]
+    fn module_effects_observe_separately_from_host_commands_and_fold_due() {
+        let source = "\
+use setContentIndex, ContentDescription from \"@exact/search-index\"
+use setAppShortcuts, ShortcutItem from \"@exact/quick-actions\"
+
+component App
+  state done = false
+  state n = 1
+  state d = 1
+  action sync
+    copyText(\"due\")
+    setContentIndex(kind=\"due\", entries=[])
+  action press
+    copyText(\"press\")
+    setAppShortcuts(shortcuts=[])
+    done = true
+  action broken
+    setContentIndex(kind=\"never\", entries=[])
+    n = n / (d - 1)
+  task watch when not done key=done
+    change(sync)
+  view
+    column
+      button \"Go\" press=press testId=\"go\"
+      button \"Break\" press=broken testId=\"break\"
+
+test \"due and press\"
+  tap \"go\"
+
+test \"refused after due\"
+  tap \"break\"
+";
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../corpus/actions/shelf-module-effects.contract");
+        let scripts = script::scripted("module effects", source, Some(&path)).unwrap();
+        let observe = |s: &script::Scripted| {
+            let plan = compile(&s.case).unwrap();
+            let oracle = oracle::Oracle::for_case(&plan, &s.case);
+            observe::run(plan, oracle, &s.case.events).0
+        };
+        let lines = observe(&scripts[0]);
+        let steps = chunks(&lines);
+        assert_eq!(steps[1][0], "== due");
+        assert!(steps[1].contains(&"command copyText \"due\"".into()));
+        assert!(steps[1].contains(&"effect setContentIndex {[],\"due\",none}".into()));
+        assert!(!steps[1]
+            .iter()
+            .any(|l| l.starts_with("command setContentIndex")));
+        assert!(steps[2].contains(&"command copyText \"press\"".into()));
+        assert!(steps[2].contains(&"effect setAppShortcuts {[]}".into()));
+        assert!(!steps[2]
+            .iter()
+            .any(|l| l.starts_with("effect setContentIndex")));
+        let folded = fold_due(&lines);
+        let step = chunks(&folded)[1];
+        let cmds: Vec<&str> = step
+            .iter()
+            .filter(|l| l.starts_with("command ") || l.starts_with("effect "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            cmds,
+            [
+                "command copyText \"due\"",
+                "command copyText \"press\"",
+                "effect setContentIndex {[],\"due\",none}",
+                "effect setAppShortcuts {[]}",
+            ]
+        );
+        // A refused handler after due effects moves nothing untraced and emits no effect.
+        let broken = observe(&scripts[1]);
+        let broken_steps = chunks(&broken);
+        assert!(!broken_steps[2].iter().any(|l| l.starts_with("effect ")));
+        assert!(!broken_steps[2].iter().any(|l| l == observe::OMITTED_COMMIT));
     }
 }

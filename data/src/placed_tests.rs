@@ -392,6 +392,7 @@ fn a_coalesced_retirement_still_lets_go_what_an_earlier_one_did() {
         args: &args,
         fetch: None,
         continuation: Some(replacement),
+        call: None,
     }];
     placed.forgotten(&store, &in_flight);
     // B is dispatched; its turn is not queued yet when a second
@@ -455,6 +456,7 @@ fn a_key_both_coalesced_retirements_keep_stays_in_flight() {
             args: &args,
             fetch: None,
             continuation: Some(continuation),
+            call: None,
         }]
     };
     let mut turns = Vec::new();
@@ -602,6 +604,7 @@ fn a_turn_not_yet_handed_over_survives_a_retirement_that_keeps_its_call() {
         args: &args,
         fetch: None,
         continuation: None,
+        call: None,
     }];
     placed.forgotten(&empty, &in_flight);
     let mut replies = Vec::new();
@@ -655,7 +658,7 @@ fn coalesced_retirements_let_go_what_retiring_each_in_order_does() {
                     };
                     let live: Vec<Key> = view
                         .iter()
-                        .map(|((t, s, a), _)| (Some(*t), s.clone(), a.concat()))
+                        .map(|((t, s, a), _, _)| (Some(*t), s.clone(), a.concat()))
                         .collect();
                     parked.retain(|(id, k)| {
                         let keep = live.contains(k);
@@ -678,7 +681,8 @@ fn coalesced_retirements_let_go_what_retiring_each_in_order_does() {
                 Job::Keep { .. }
                 | Job::KeptReply { .. }
                 | Job::SendReplacers(..)
-                | Job::Changes(_) => {
+                | Job::Changes(_)
+                | Job::SequenceAdvanced(..) => {
                     unreachable!("this fixture queues only ordinary turns")
                 }
             }
@@ -706,7 +710,7 @@ fn coalesced_retirements_let_go_what_retiring_each_in_order_does() {
                         .iter()
                         .filter(|_| next(2) == 0)
                         .cloned()
-                        .map(|call| (call, None))
+                        .map(|call| (call, None, None))
                         .collect();
                     coalesced.forgotten((view.clone(), Vec::new()));
                     // In order: each its own marker, never merged.
@@ -1335,6 +1339,7 @@ fn held_turns_go_in_order_and_after_a_discarded_or_let_go_turn() {
             args: &[],
             fetch: None,
             continuation: Some(b),
+            call: None,
         }],
     );
     let released = placed.release(&store);
@@ -1369,6 +1374,14 @@ fn a_lone_worker_s_order_survives_let_go_newcomers_and_kept_replies() {
     );
     let tokens =
         |released: Vec<(u64, Dispatch)>| released.iter().map(|(t, _)| *t).collect::<Vec<_>>();
+    let flight = |target, continuation| InFlight {
+        target,
+        source: "bump",
+        args: &[],
+        fetch: None,
+        continuation,
+        call: None,
+    };
 
     // An untargeted call is running; letting other calls go does not end it.
     let (mut placed, mut store) = fresh();
@@ -1376,16 +1389,7 @@ fn a_lone_worker_s_order_survives_let_go_newcomers_and_kept_replies() {
     let b = started(&mut placed, &mut store, Some(m1));
     let running = placed.dispatch(tool, &store);
     assert!(matches!(placed.dispatch(b, &store), Dispatch::Held));
-    placed.forgotten(
-        &store,
-        &[InFlight {
-            target: m1,
-            source: "bump",
-            args: &[],
-            fetch: None,
-            continuation: Some(b),
-        }],
-    );
+    placed.forgotten(&store, &[flight(m1, Some(b))]);
     assert!(
         tokens(placed.release(&store)).is_empty(),
         "the tool still holds the Store"
@@ -1419,25 +1423,7 @@ fn a_lone_worker_s_order_survives_let_go_newcomers_and_kept_replies() {
     let b = started(&mut placed, &mut store, Some(m1));
     let running = placed.dispatch(a, &store);
     assert!(matches!(placed.dispatch(b, &store), Dispatch::Held));
-    placed.forgotten(
-        &store,
-        &[
-            InFlight {
-                target: m0,
-                source: "bump",
-                args: &[],
-                fetch: None,
-                continuation: Some(a),
-            },
-            InFlight {
-                target: m1,
-                source: "bump",
-                args: &[],
-                fetch: None,
-                continuation: None,
-            },
-        ],
-    );
+    placed.forgotten(&store, &[flight(m0, Some(a)), flight(m1, None)]);
     let outcome = send(running).recv_timeout(Duration::from_secs(5)).unwrap();
     placed
         .parse_for(m0, &mut store, "bump", &[], outcome)

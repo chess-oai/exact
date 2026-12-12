@@ -56,6 +56,24 @@ impl<D: DataSource> Bridge<D> {
         )
     }
 
+    /// Whether `view` is the root route of a three-column split stack (LLP 1127 D1).
+    pub fn stack_split_triple(&self, view: u32) -> u32 {
+        u32::from(
+            self.host
+                .as_ref()
+                .is_some_and(|host| host.runner().stack_split_triple(view)),
+        )
+    }
+
+    /// Whether `view` is the middle column of a three-column split stack (LLP 1127 D1).
+    pub fn stack_split_middle(&self, view: u32) -> u32 {
+        u32::from(
+            self.host
+                .as_ref()
+                .is_some_and(|host| host.runner().stack_split_middle(view)),
+        )
+    }
+
     /// `exact_dispatch_traversal`: a press or a navigate, as
     /// [`Bridge::dispatch`] decodes them, whose own action takes the
     /// traversal stamped after its payload (LLP 1038 §3, D7); the batch that
@@ -102,5 +120,77 @@ impl<D: DataSource> Bridge<D> {
                 .map(|pair| Some((id(&pair[0])?, pair[1].as_str().map(str::to_owned))))
                 .collect::<Option<_>>()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Bridge;
+    use exact_kernel::PropId;
+    use exact_runner::{DataError, DataSource, Value};
+
+    struct NoData;
+    impl DataSource for NoData {
+        fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(name.into()))
+        }
+    }
+
+    #[test]
+    fn bridge_reports_triple_split_root_and_middle_views() {
+        crate::link::link_for_tests();
+        let source = "\
+routes nav
+  dashboard \"/\"
+    work \"/work\"
+      detail \"/work/:id\"
+    settings \"/settings\"
+  notfound
+component App
+  view
+    main navigationKey=`${top(nav).id}` navigationBack=\"back\"
+      for e in stack(nav) key=e.id
+        if e.name == \"dashboard\"
+          column navigationKey=`${e.id}` navigationSplit=\"split\" testId=\"route-dashboard\"
+            text \"Dashboard\"
+        else if e.name == \"work\"
+          column navigationKey=`${e.id}` navigationSplit=\"280\" testId=\"route-work\"
+            text \"Work\"
+        else if e.name == \"settings\"
+          column navigationKey=`${e.id}` testId=\"route-settings\"
+            text \"Settings\"
+        else
+          column navigationKey=`${e.id}` testId=\"route-detail\"
+            text \"Detail\"
+";
+        let plan = contract::compile(source).unwrap().encode();
+        let mut bridge: Bridge<NoData> = Bridge::new();
+        assert_eq!(bridge.stack_split_triple(0), 0);
+        assert_eq!(bridge.stack_split_middle(0), 0);
+
+        bridge.set_links(crate::HostLinks::ALL);
+        bridge.boot(&plan, NoData, 1280.0, 800.0, "/work/42");
+        let view_by_test_id = |b: &Bridge<NoData>, id: &str| {
+            let k = b.host.as_ref().unwrap().runner().kernel();
+            (0..=512u32)
+                .find(|&v| k.node(v).and_then(|n| n.props.str(PropId::TestId)) == Some(id))
+                .unwrap_or_else(|| panic!("missing testId {id}"))
+        };
+        let dashboard = view_by_test_id(&bridge, "route-dashboard");
+        let work = view_by_test_id(&bridge, "route-work");
+        let detail = view_by_test_id(&bridge, "route-detail");
+
+        assert_eq!(bridge.stack_split_triple(dashboard), 1);
+        assert_eq!(bridge.stack_split_middle(dashboard), 0);
+        assert_eq!(bridge.stack_split_triple(work), 0);
+        assert_eq!(bridge.stack_split_middle(work), 1);
+        assert_eq!(bridge.stack_split_triple(detail), 0);
+        assert_eq!(bridge.stack_split_middle(detail), 0);
+
+        bridge.boot(&plan, NoData, 1280.0, 800.0, "/settings");
+        let dashboard = view_by_test_id(&bridge, "route-dashboard");
+        let settings = view_by_test_id(&bridge, "route-settings");
+        assert_eq!(bridge.stack_split_triple(dashboard), 1);
+        assert_eq!(bridge.stack_split_middle(settings), 0);
     }
 }

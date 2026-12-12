@@ -120,7 +120,8 @@ fn one_activity_plan_has_all_placements_and_no_refresh() {
     );
     check_refreshes(&entries, &mut ()).unwrap();
     let app = crate::compile(&src).unwrap();
-    assert_eq!(source_plan(&entries, &app).unwrap().encode(), app.encode());
+    let declared: &exact_plan::Plan = &source_plan(&entries, &app).unwrap();
+    assert!(std::ptr::eq(declared, &app));
 }
 
 #[test]
@@ -712,6 +713,81 @@ component Activity
     assert!(
         errors.iter().any(|e| e.id == "snapshot-manifest"),
         "{errors:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nested_contract_entry_reads_owning_app_strings_and_ignores_invalid_sibling_manifest() {
+    let dir = std::env::temp_dir().join(format!(
+        "exact-nested-strings-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("views")).unwrap();
+    std::fs::create_dir_all(dir.join("strings")).unwrap();
+    // Invalid stray `views/app.json` missing `app.id` must be ignored in favour of owning `app.json`.
+    std::fs::write(dir.join("views/app.json"), r#"{"lang":"fr"}"#).unwrap();
+    // Relative `use` import stays anchored to `views/`.
+    std::fs::write(
+        dir.join("views/part.contract"),
+        "component Badge\n  view\n    text t(\"hello\")\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("views/detail.contract"),
+        "use Badge from \"./part.contract\"\nshape Page\n  lang: string\n  dir: string\ncomponent Detail\n  resource page = exactPage() as shape Page\n  view\n    column\n      text `${page.lang}|${page.dir}` testId=\"facts\"\n      Badge()\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("strings/ar.json"), r#"{"hello":"مرحبا"}"#).unwrap();
+    std::fs::write(
+        dir.join("app.json"),
+        json!({
+            "app": { "id": "test.nested.strings", "name": "Nested Strings" },
+            "lang": "pt-BR",
+            "strings": { "base": "ar" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (plan, _) =
+        crate::compile_path_in_app_with_warnings(&dir.join("views/detail.contract"), &dir, false)
+            .0
+            .expect(
+                "nested entry compiles with owning strings and ignores invalid sibling app.json",
+            );
+    assert_eq!(plan.app_id, "test.nested.strings");
+    assert_eq!(plan.manifest_lang(), "pt-BR");
+    struct NoData;
+    impl exact_runner::DataSource for NoData {
+        fn query(
+            &mut self,
+            source: &str,
+            _: &[exact_runner::Value],
+        ) -> Result<exact_runner::Value, exact_runner::DataError> {
+            Err(exact_runner::DataError::UnknownSource(source.into()))
+        }
+    }
+    let runner = exact_runner::Runner::boot(
+        plan,
+        NoData,
+        exact_kernel::Kernel::with_monospace(),
+        exact_runner::Viewport::sized(320.0, 200.0),
+        "/",
+    )
+    .unwrap();
+    let facts = runner.kernel().find_by_test_id("facts")[0];
+    assert_eq!(
+        runner
+            .kernel()
+            .node_by_key(facts)
+            .unwrap()
+            .props
+            .str(exact_kernel::PropId::Text),
+        Some("ar|rtl")
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

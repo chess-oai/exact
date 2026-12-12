@@ -138,14 +138,32 @@ pub(crate) fn with_mods(name: &'static str, mods: u16) -> Key {
 
 /// A text key with modifiers. The protocol sends the unshifted key with
 /// Shift as a modifier, so Shift alone capitalizes a letter. Other
-/// combinations keep every modifier in the chord.
+/// combinations keep every modifier in the chord with a lower-case ASCII
+/// letter so kitty, xterm modifyOtherKeys, legacy ESC, and driven chords
+/// agree on `e.key`.
 pub(crate) fn text_with_mods(c: char, mods: u16) -> Key {
     match mods {
         1 => Key::Char(c.to_ascii_uppercase()),
         0 => Key::Char(c),
         4 => Key::Ctrl(c.to_ascii_lowercase()),
-        m => Key::Chord(chord_words(m) + c.encode_utf8(&mut [0; 4])),
+        m => Key::Chord(chord_words(m) + c.to_ascii_lowercase().encode_utf8(&mut [0; 4])),
     }
+}
+
+/// The key an xterm `modifyOtherKeys` sequence (`CSI 27 ; m ; code ~`) names,
+/// with modifiers, or `None` for a non-printable control code it does not map.
+fn modify_other_key(code: u16, mods: u16) -> Option<Key> {
+    let name = match code {
+        8 | 127 => "Backspace",
+        9 => "Tab",
+        13 => "Enter",
+        27 => "Escape",
+        n => {
+            let c = char::from_u32(n as u32).filter(|c| !c.is_control())?;
+            return Some(text_with_mods(c, mods));
+        }
+    };
+    Some(with_mods(name, mods))
 }
 
 /// The key a kitty keyboard protocol key number names, with modifiers, or
@@ -211,9 +229,11 @@ impl Perform for Decoder {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
-        // ESC followed by a key: Alt+key in the legacy encoding.
+        // ESC followed by a key: Alt+key in the legacy encoding. An ASCII
+        // uppercase letter carries Shift so `ESC B` matches `Alt+Shift+B`.
         if intermediates.is_empty() && self.paste.is_none() && byte.is_ascii_graphic() {
-            self.key(Key::Chord(format!("Alt+{}", byte as char)));
+            let mods = if byte.is_ascii_uppercase() { 3 } else { 2 };
+            self.key(text_with_mods(byte as char, mods));
         }
     }
 
@@ -269,6 +289,12 @@ impl Perform for Decoder {
                 3 => self.key(with_mods("Delete", mods)),
                 5 => self.key(with_mods("PageUp", mods)),
                 6 => self.key(with_mods("PageDown", mods)),
+                // xterm modifyOtherKeys (`CSI 27 ; m ; code ~`).
+                27 if intermediates.is_empty() && p.len() >= 3 => {
+                    if let Some(k) = modify_other_key(p[2], mods) {
+                        self.key(k);
+                    }
+                }
                 _ => {}
             },
             // The kitty keyboard protocol: a code point and its modifiers.
@@ -393,7 +419,7 @@ pub fn flush_escape(decoder: &mut Decoder, now: f64) -> Vec<Input> {
         Some(due) if now >= due => {
             decoder.escape = None;
             if std::mem::take(&mut decoder.escape_o) {
-                return vec![Input::Key(Key::Chord("Alt+O".into()))];
+                return vec![Input::Key(text_with_mods('o', 3))];
             }
             vec![Input::Key(Key::Named("Escape"))]
         }
@@ -1021,11 +1047,65 @@ mod tests {
         assert_eq!(decode(&mut p, &mut d, b"\x1bO", 200.0), vec![]);
         assert_eq!(
             flush_escape(&mut d, 200.0 + ESC_WAIT_MS),
-            vec![Input::Key(Key::Chord("Alt+O".into()))]
+            vec![Input::Key(Key::Chord("Alt+Shift+o".into()))]
         );
         assert_eq!(
             decode(&mut p, &mut d, b"A", 300.0),
             vec![Input::Key(Key::Char('A'))]
+        );
+    }
+
+    #[test]
+    fn legacy_esc_uppercase_modify_other_keys_and_driven_meta_shift_agree() {
+        let key = |bytes: &[u8]| match &keys(bytes)[..] {
+            [Input::Key(k)] => Some(k.clone()),
+            [] => None,
+            other => panic!("{bytes:?}: {other:?}"),
+        };
+        // Legacy ESC + uppercase letter decodes as Alt+Shift+<lower>.
+        assert_eq!(key(b"\x1bB"), Some(Key::Chord("Alt+Shift+b".into())));
+        assert_eq!(key(b"\x1bb"), Some(Key::Chord("Alt+b".into())));
+        assert_eq!(
+            crate::cli::key_of("Alt+Shift+B"),
+            Some(Key::Chord("Alt+Shift+b".into()))
+        );
+        // xterm modifyOtherKeys (`CSI 27 ; m ; code ~`).
+        assert_eq!(
+            key(b"\x1b[27;2;13~"),
+            Some(Key::Chord("Shift+Enter".into()))
+        );
+        assert_eq!(
+            key(b"\x1b[27;5;13~"),
+            Some(Key::Chord("Control+Enter".into()))
+        );
+        assert_eq!(key(b"\x1b[27;2;9~"), Some(Key::BackTab));
+        assert_eq!(key(b"\x1b[27;5;9~"), Some(Key::Chord("Control+Tab".into())));
+        assert_eq!(
+            key(b"\x1b[27;4;66~"),
+            Some(Key::Chord("Alt+Shift+b".into()))
+        );
+        assert_eq!(
+            key(b"\x1b[27;6;66~"),
+            Some(Key::Chord("Control+Shift+b".into()))
+        );
+        assert_eq!(
+            key(b"\x1b[27;10;79~"),
+            Some(Key::Chord("Shift+Meta+o".into()))
+        );
+        assert_eq!(
+            key(b"\x1b[27;5;8~"),
+            Some(Key::Chord("Control+Backspace".into()))
+        );
+        assert_eq!(
+            key(b"\x1b[27;5;127~"),
+            Some(Key::Chord("Control+Backspace".into()))
+        );
+        assert_eq!(key(b"\x1b[27;5;105~"), Some(Key::Ctrl('i')));
+        // Driven Meta+Shift+O matches a real kitty press (`e.key == "o"`).
+        assert_eq!(crate::cli::key_of("Meta+Shift+O"), key(b"\x1b[111;10u"));
+        assert_eq!(
+            crate::cli::key_of("Meta+Shift+O").unwrap().chord(),
+            "Shift+Meta+o"
         );
     }
 

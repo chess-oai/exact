@@ -163,3 +163,116 @@ fn ancestor_pan_cannot_claim_past_the_scroll_boundary() {
         assert_eq!(under.claims, claims);
     }
 }
+
+#[test]
+fn transformed_scroller_emits_local_port_matrix_and_clip_and_clears_when_upright() {
+    let source = r#"component App
+  state mode = 0
+  action skew
+    mode = 1
+  action rotate
+    mode = 2
+  action upright
+    mode = 0
+  view
+    box width=300 height=300 overflow="hidden"
+      scroll testId="sc" position="absolute" left=20 top=20 width=100 height=160 transform-origin="0 0" transform=(mode == 1 ? "skewX(45deg)" : mode == 2 ? "rotate(10deg)" : "none")
+        box width=100 height=400
+      button testId="skew" press=skew
+        text "S"
+      button testId="rot" press=rotate
+        text "R"
+      button testId="up" press=upright
+        text "U"
+"#;
+    let mut p = boot(source);
+    let sc = id(&p, "sc");
+    let scale = 2.0_f32;
+    let decode_tf = |words: &[i32]| -> Option<[f32; TRANSFORM_WORDS]> {
+        let s = statements(words).find(|s| s[0] as ViewId == sc)?;
+        if s[1] & TRANSFORM == 0 {
+            return None;
+        }
+        let start = s.len() - TRANSFORM_WORDS;
+        let mut out = [0.0_f32; TRANSFORM_WORDS];
+        for (dst, &w) in out.iter_mut().zip(&s[start..]) {
+            *dst = f32::from_bits(w as u32);
+        }
+        Some(out)
+    };
+
+    // Upright scroller emits no TRANSFORM record.
+    p.reader_under(60. * scale, 60. * scale, scale);
+    let initial = p.reader_scrollers(&[], scale).unwrap();
+    assert!(
+        decode_tf(&initial).is_none(),
+        "upright scroller stays compact"
+    );
+
+    // Skewed scroller (`skewX(45deg)` about local (0, 0) at (20, 20), clipped to 300×300).
+    let click = |p: &mut Presenter<()>, name: &str| {
+        let k = id(p, name);
+        assert!(p
+            .host
+            .dispatch_at(k, exact_runner::Event::Press, 0.)
+            .is_none());
+        p.after_commit();
+        let _ = p.frame();
+    };
+    click(&mut p, "skew");
+    let skewed = p.reader_scrollers(&[], scale).expect("transform statement");
+    let tf = decode_tf(&skewed).expect("skewed TRANSFORM record");
+    // [localW, localH, sx, kx, ox, ky, sy, oy, clipX, clipY, clipW, clipH]
+    assert!(
+        (tf[0] - 200.0).abs() < 1e-3 && (tf[1] - 320.0).abs() < 1e-3,
+        "local size: {tf:?}"
+    );
+    assert!(
+        (tf[2] - 1.0).abs() < 1e-4 && (tf[3] - 1.0).abs() < 1e-4,
+        "skewX(45deg) linear: {tf:?}"
+    );
+    assert!(
+        (tf[4] - 40.0).abs() < 1e-3 && (tf[7] - 40.0).abs() < 1e-3,
+        "origin px: {tf:?}"
+    );
+    assert!(
+        tf[5].abs() < 1e-4 && (tf[6] - 1.0).abs() < 1e-4,
+        "skewX(45deg) row2: {tf:?}"
+    );
+    assert!(
+        (tf[8] - 0.0).abs() < 1e-3
+            && (tf[9] - 0.0).abs() < 1e-3
+            && (tf[10] - 600.0).abs() < 1e-3
+            && (tf[11] - 600.0).abs() < 1e-3,
+        "viewport clip px: {tf:?}"
+    );
+    assert_eq!(
+        p.reader_scrollers(&[], scale),
+        None,
+        "unchanged transform does not re-emit"
+    );
+
+    // Rotated scroller (`rotate(10deg)`).
+    click(&mut p, "rot");
+    let rotated = p.reader_scrollers(&[], scale).expect("rotated statement");
+    let rtf = decode_tf(&rotated).expect("rotated TRANSFORM record");
+    let (s10, c10) = 10.0_f32.to_radians().sin_cos();
+    assert!(
+        (rtf[2] - c10).abs() < 1e-4 && (rtf[3] + s10).abs() < 1e-4,
+        "rotate row1: {rtf:?}"
+    );
+    assert!(
+        (rtf[5] - s10).abs() < 1e-4 && (rtf[6] - c10).abs() < 1e-4,
+        "rotate row2: {rtf:?}"
+    );
+
+    // Returning upright emits a statement without TRANSFORM so the reader clears its animation matrix.
+    click(&mut p, "up");
+    let cleared = p
+        .reader_scrollers(&[], scale)
+        .expect("upright clear statement");
+    assert!(
+        decode_tf(&cleared).is_none(),
+        "cleared TRANSFORM flag when upright again"
+    );
+}

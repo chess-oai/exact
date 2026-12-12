@@ -231,5 +231,22 @@ final class BoxMotionMacTests: XCTestCase {
             }
         }
     }
+
+    func testApplyPresentOnlyMatchesFullApplyForRuntimePresentTick() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "box-motion-present-only")
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(plan: try Self.plan.get(), size: CGSize(width: 400, height: 1200)).error)
+        let target = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "backdrop-keyframes" })
+        var tick = wireBatch([
+            ["op": "present", "id": Int(target.id), "property": "translate", "x": 24, "y": 8],
+            ["op": "present", "id": Int(target.id), "property": "opacity", "x": 0.5],
+        ])
+        tick.controlReads = [:]
+        XCTAssertTrue(session.presenter.applyPresentOnly(tick, languageChanged: false))
+        XCTAssertEqual(target.translatePx.x, 24, accuracy: 0.001)
+        XCTAssertEqual(target.translatePx.y, 8, accuracy: 0.001)
+        XCTAssertEqual(target.alphaValue, 0.5, accuracy: 0.001)
+    }
 }
 #endif

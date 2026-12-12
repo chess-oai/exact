@@ -24,16 +24,29 @@ theorem ask_legit (o : Oracle) (src : String) (args : List Value) (r : String) :
             · exact ⟨trivial, by simp⟩
             · exact ⟨trivial, by simp⟩
 
-/-- What settlement's evaluations need: the derives and resources are
-typed in a scope `G`, and an environment of the slots and any well-typed
-settled values satisfies `EnvOK` for `G`. -/
-structure SettleHyps (p : Program) (G : Scope) (slots : List (String × Value)) (now : F64) : Prop where
+/-- What settlement's evaluations need: derives are typed in `settleScope`,
+active root resources in `resourceScope`, and an environment of the slots
+and any well-typed settled values satisfies `EnvOK` for each scope used. -/
+structure SettleHyps (p : Program) (slots : List (String × Value)) (now : F64) (lateReady : Bool) : Prop where
   prog : ProgOK p
-  derives : ∀ d ∈ p.derives, ∃ t, HasTy p G [] d.body t ∧ t.le d.ty = true
-  resources : ∀ r ∈ p.resources, ∃ ts, ResTy p G r ts
-  gates : ∀ r ∈ p.resources, ∀ g, r.gate = .some g → ∃ u, HasTy p G [] g u
-  env : ∀ st : Settled, SettledOK p st →
-    EnvOK p G { prog := p, slots, derives := st.derives, resources := st.resources, now, idle := st.idle }
+  derives : ∀ d ∈ p.derives, ∃ t, HasTy p (settleScope p) [] d.body t ∧ t.le d.ty = true
+  resources : ∀ r ∈ p.resources, r.owner = .none → (lateReady = true ∨ r.late = false) →
+    ∃ ts, ResTy p (resourceScope p r) r ts
+  eachRoot : ∀ r ∈ p.resources, r.each.isSome = true → r.owner = .none ∧ r.late = false
+  gates : ∀ r ∈ p.resources, r.owner = .none → (lateReady = true ∨ r.late = false) →
+    ∀ g, r.gate = .some g → ∃ u, HasTy p (resourceScope p r) [] g u
+  envEarly : ∀ st : Settled, SettledOK p st →
+    EnvOK p (settleScope p) { prog := p, slots, derives := st.derives, resources := st.resources, now, idle := st.idle }
+  envLate : lateReady = true → ∀ st : Settled, SettledOK p st →
+    EnvOK p (lateSettleScope p) { prog := p, slots, derives := st.derives, resources := st.resources, now, idle := st.idle }
+
+theorem SettleHyps.envFor {p slots now lateReady} (HH : SettleHyps p slots now lateReady)
+    {r : ResourceDecl} (hl : lateReady = true ∨ r.late = false) {st : Settled} (hs : SettledOK p st) :
+    EnvOK p (resourceScope p r) { prog := p, slots, derives := st.derives, resources := st.resources, now, idle := st.idle } := by
+  unfold resourceScope
+  split
+  · next hrl => exact HH.envLate (hl.resolve_right (by simp [hrl])) st hs
+  · exact HH.envEarly st hs
 
 theorem SettledOK.addDerive {p : Program} {st : Settled} {d : DeriveDecl} {v : Value} (h : SettledOK p st)
     (hd : d ∈ p.derives) (hv : conforms p v d.ty = true) :
@@ -55,9 +68,9 @@ theorem SettledOK.addResource {p : Program} {st : Settled} {r : ResourceDecl} {v
     obtain ⟨rfl, rfl⟩ := hx
     exact ⟨r, hr, rfl, hv⟩
 
-theorem SettledOK.addIdle {p : Program} {st : Settled} {r : ResourceDecl} {v : Value} {a}
+theorem SettledOK.addIdle {p : Program} {st : Settled} {r : ResourceDecl} {v : Value} {a ph}
     (h : SettledOK p st) (hr : r ∈ p.resources) (hv : conforms p v r.ty = true) :
-    SettledOK p { st with resources := st.resources ++ [(r.name, v)], idle := a } :=
+    SettledOK p { st with resources := st.resources ++ [(r.name, v)], idle := a, placeholders := ph } :=
   h.addResource (a := st.args) hr hv
 
 /-- A resource's `when` holds, does not, or fails only legitimately. -/
@@ -120,9 +133,9 @@ theorem settleEach_good {p : Program} {o : Oracle} {env : Env} {r : ResourceDecl
   · next xs => exact settleEachGo_good hp henv hargs hkey xs [] [] hv
   · trivial
 
-theorem settle_pass_good {p : Program} {o : Oracle} {slots now prev force lateReady} {G : Scope} {H : Prop}
+theorem settle_pass_good {p : Program} {o : Oracle} {slots now prev force lateReady} {H : Prop}
     (hN : distinct (p.resources.map (·.name)) = true)
-    (hH : H → SettleHyps p G slots now) (hprev : SettledOK p prev) :
+    (hH : H → SettleHyps p slots now lateReady) (hprev : SettledOK p prev) :
     ∀ n st, SettledOK p st →
       GoodW (fun e => (H → Legit e) ∧ e ≠ .pending) (SettledOK p) (settle.pass p o slots now prev force lateReady n st)
   | 0, _, _ => by simp [settle.pass, GoodW, Legit]
@@ -141,7 +154,7 @@ theorem settle_pass_good {p : Program} {o : Oracle} {slots now prev force lateRe
           refine ⟨fun hHy => ?_, by unfold unfit; split <;> simp⟩
           have HH := hH hHy
           obtain ⟨t, ht, hle⟩ := HH.derives d hd
-          have := eval_sound_ty (n := fuel) HH.prog (HH.env s.1 hs) LocalsOK.nil ht
+          have := eval_sound_ty (n := fuel) HH.prog (HH.envEarly s.1 hs) LocalsOK.nil ht
           rw [hv] at this
           simp only [GoodR] at this
           rw [unfit_typed (typed_of_valTy v (ValTy.mono this hle))]
@@ -153,7 +166,7 @@ theorem settle_pass_good {p : Program} {o : Oracle} {slots now prev force lateRe
         refine ⟨fun hHy => ?_, hne⟩
         have HH := hH hHy
         obtain ⟨t, ht, -⟩ := HH.derives d hd
-        have := eval_sound_ty (n := fuel) HH.prog (HH.env s.1 hs) LocalsOK.nil ht
+        have := eval_sound_ty (n := fuel) HH.prog (HH.envEarly s.1 hs) LocalsOK.nil ht
         rw [he] at this
         exact this
     refine GoodW.bind (forIn_goodW (fun s : Settled × Bool × Bool => SettledOK p s.1) _ _ _ hs ?_)
@@ -174,9 +187,10 @@ theorem settle_pass_good {p : Program} {o : Oracle} {slots now prev force lateRe
           simp only [bind, Except.bind, throw, throwThe, MonadExceptOf.throw, GoodW]
           refine ⟨fun hHy => ?_, hne⟩
           have HH := hH hHy
-          obtain ⟨ts, ht⟩ := HH.resources r hr
+          obtain ⟨hown, hrl⟩ := HH.eachRoot r hr (by simp [heach])
+          obtain ⟨ts, ht⟩ := HH.resources r hr hown (.inr hrl)
           have := settleEach_good (o := o) (prev := ((prev.args.find? (·.1 == r.name)).map (·.2)).getD [])
-            (forced := force.contains r.name) HH.prog (HH.env s.1 hs) ht heach
+            (forced := force.contains r.name) HH.prog (HH.envFor (.inr hrl) hs) ht heach
           rw [herr] at this
           exact this
       rename_i heach
@@ -188,12 +202,18 @@ theorem settle_pass_good {p : Program} {o : Oracle} {slots now prev force lateRe
         have HH := hH hHy
         split at he
         · cases he
-        have := gateOpen_good (r := r) HH.prog (HH.env s.1 hs) (HH.gates r hr)
-        rw [he] at this
-        exact this
+        · next hskip =>
+          have hown : r.owner = .none := by cases ho : r.owner <;> simp_all
+          have hl : lateReady = true ∨ r.late = false := by cases lateReady <;> cases hrl : r.late <;> simp_all
+          have := gateOpen_good (r := r) HH.prog (HH.envFor hl hs) (HH.gates r hr hown hl)
+          rw [he] at this
+          exact this
       · split
-        · simp [bind, Except.bind, throw, throwThe, MonadExceptOf.throw, GoodW, Legit]
-        · next hc => exact hs.addIdle hr (by simpa using hc)
+        · exact hs
+        · split
+          · simp [bind, Except.bind, throw, throwThe, MonadExceptOf.throw, GoodW, Legit]
+          · next hc => exact hs.addIdle hr (by simpa using hc)
+      next hgate =>
       split
       · next args hargs =>
         split
@@ -218,9 +238,15 @@ theorem settle_pass_good {p : Program} {o : Oracle} {slots now prev force lateRe
         simp only [bind, Except.bind, throw, throwThe, MonadExceptOf.throw, GoodW]
         refine ⟨fun hHy => ?_, hne⟩
         have HH := hH hHy
-        obtain ⟨ts, ht⟩ := HH.resources r hr
+        have hskip : (r.owner.isSome || (r.late && !lateReady)) = false := by
+          cases hcond : (r.owner.isSome || (r.late && !lateReady))
+          · rfl
+          · simp [hcond] at hgate
+        have hown : r.owner = .none := by cases ho : r.owner <;> simp_all
+        have hl : lateReady = true ∨ r.late = false := by cases lateReady <;> cases hrl : r.late <;> simp_all
+        obtain ⟨ts, ht⟩ := HH.resources r hr hown hl
         simp only [ResTy, heach] at ht
-        have := evalList_sound_ty (n := fuel) HH.prog (HH.env s.1 hs) LocalsOK.nil ht
+        have := evalList_sound_ty (n := fuel) HH.prog (HH.envFor hl hs) LocalsOK.nil ht
         rw [he] at this
         exact this
     dsimp only
@@ -236,9 +262,9 @@ values of their declared types (`SettledOK`, which needs no hypothesis:
 the runtime checks every value it settles); and when the slots are well
 typed for the scope the derives and resources are typed in (`SettleHyps`),
 it fails only legitimately: never a type error, never an unbound name. -/
-theorem settle_good {p : Program} {o : Oracle} {slots now prev force lateReady} {G : Scope} {H : Prop}
+theorem settle_good {p : Program} {o : Oracle} {slots now prev force lateReady} {H : Prop}
     (hN : distinct (p.resources.map (·.name)) = true)
-    (hH : H → SettleHyps p G slots now) (hprev : SettledOK p prev) :
+    (hH : H → SettleHyps p slots now lateReady) (hprev : SettledOK p prev) :
     GoodW (fun e => (H → Legit e) ∧ e ≠ .pending) (SettledOK p) (settle p o slots now prev force lateReady) :=
   settle_pass_good hN hH hprev _ _ SettledOK.empty
 
@@ -246,19 +272,18 @@ theorem settle_settledOK {p : Program} {o : Oracle} {slots now prev force lateRe
     (hN : distinct (p.resources.map (·.name)) = true) (hprev : SettledOK p prev)
     (h : settle p o slots now prev force lateReady = .ok st) : SettledOK p st := by
   have := settle_good (o := o) (slots := slots) (now := now) (force := force) (lateReady := lateReady)
-    (G := []) (H := False) hN
-    (fun h => h.elim) hprev
+    (H := False) hN (fun h => h.elim) hprev
   rw [h] at this; exact this
 
-theorem settle_legit {p : Program} {o : Oracle} {slots now prev force lateReady} {G : Scope}
-    (hN : distinct (p.resources.map (·.name)) = true) (hH : SettleHyps p G slots now) (hprev : SettledOK p prev) :
+theorem settle_legit {p : Program} {o : Oracle} {slots now prev force lateReady}
+    (hN : distinct (p.resources.map (·.name)) = true) (hH : SettleHyps p slots now lateReady) (hprev : SettledOK p prev) :
     GoodR (SettledOK p) (settle p o slots now prev force lateReady) :=
   GoodR.of_goodW ((settle_good (H := True) hN (fun _ => hH) hprev).mono (fun _ h => h.1 trivial) (fun _ h => h))
 
 /-- Settlement fails only legitimately and never `pending` (it waits on
 those). -/
-theorem settle_strict {p : Program} {o : Oracle} {slots now prev force lateReady} {G : Scope}
-    (hN : distinct (p.resources.map (·.name)) = true) (hH : SettleHyps p G slots now) (hprev : SettledOK p prev) :
+theorem settle_strict {p : Program} {o : Oracle} {slots now prev force lateReady}
+    (hN : distinct (p.resources.map (·.name)) = true) (hH : SettleHyps p slots now lateReady) (hprev : SettledOK p prev) :
     GoodW Strict (SettledOK p) (settle p o slots now prev force lateReady) :=
   (settle_good (H := True) hN (fun _ => hH) hprev).mono (fun _ h => ⟨h.1 trivial, h.2⟩) (fun _ h => h)
 

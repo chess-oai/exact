@@ -281,10 +281,10 @@ pub fn process_id(seed: Option<u64>) -> String {
         .clone()
 }
 
-/// This OS process's opaque identity for a Rust data source, marking an
-/// external read so answers that read it are never baked.
+/// This OS process's opaque identity for a Rust data source, marking a
+/// device-fact read so answers that read it are never baked (LLP 1069.005 D2).
 pub fn process_identity(store: &mut Store) -> String {
-    store.observe_external_read();
+    store.observe_fact();
     process_id(platform::agent_seed())
 }
 
@@ -425,6 +425,17 @@ mod tests {
         assert_eq!(
             format_uuid(std::array::from_fn(|i| i as u8)),
             "00010203-0405-4607-8809-0a0b0c0d0e0f"
+        );
+    }
+
+    #[test]
+    fn process_identity_counts_as_a_fact_read_only() {
+        let mut store = Store::new("", []);
+        let id = process_identity(&mut store);
+        assert_eq!(id.len(), 36);
+        assert_eq!(
+            (store.reads(), store.fact_reads(), store.entropy_draws()),
+            (1, 1, 0)
         );
     }
 }

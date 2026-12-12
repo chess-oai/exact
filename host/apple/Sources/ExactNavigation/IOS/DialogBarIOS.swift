@@ -31,6 +31,8 @@ import ExactKit
 protocol BarItemStore: AnyObject {
     var barPresses: [BarPress] { get set }
     var barItemsMade: [UInt32: (item: HeaderShape.Item, bar: UIBarButtonItem, press: BarPress, menuFrom: UInt64?)] { get set }
+    var barItemDimmed: [UInt32: Bool] { get set }
+    var dirtyBarItems: Set<UInt32> { get set }
     var barSpaces: [UInt32: UIBarButtonItem] { get set }
     var navigationController: UINavigationController? { get }
     #if EXACT_INSPECT
@@ -50,6 +52,8 @@ class ProjectedBarItems: BarItemStore {
     weak var controller: UIViewController?
     var barPresses: [BarPress] = []
     var barItemsMade: [UInt32: (item: HeaderShape.Item, bar: UIBarButtonItem, press: BarPress, menuFrom: UInt64?)] = [:]
+    var barItemDimmed: [UInt32: Bool] = [:]
+    var dirtyBarItems: Set<UInt32> = []
     var barSpaces: [UInt32: UIBarButtonItem] = [:]
     #if EXACT_INSPECT
     var itemNodes: [ObjectIdentifier: UInt32] = [:]
@@ -66,6 +70,7 @@ final class DialogBar: ProjectedBarItems {
     /// The tint last given the bar: the dialog's own accent.
     var tint: UIColor?
     let titleInk = NavigationTitleInk()
+    let faceTint = BarFaceTintView()
 }
 
 extension HeaderShape {
@@ -120,11 +125,17 @@ extension NavigationHost {
         }
         let kept = dialogBars[dialog.id].flatMap { $0.controller === controller ? $0 : nil }
         let bar = kept ?? DialogBar(controller)
-        if kept == nil { titleInk(nav) }
+        if kept == nil {
+            titleInk(nav)
+            bar.faceTint.changed = { [weak self, weak presenter = livePresenter, weak bar] in
+                if presenter != nil, let bar { self?.retintBarFaces(in: bar) }
+            }
+        }
+        if bar.faceTint.superview !== nav.navigationBar { nav.navigationBar.addSubview(bar.faceTint) }
         dialogBars[dialog.id] = bar
         func barSource(_ key: (HeaderShape.Item) -> String) -> BarSource {
             BarSource(bar: .header, authored: [], placed: shape.placed.map(\.id), header: shape.header.id, heading: shape.heading?.id, title: shape.title, level: shape.level,
-                      leading: shape.leading.map(key), trailing: shape.trailing.map(key), group: shape.group?.source ?? "", canGoBack: false)
+                      leading: shape.leading.map(key), trailing: shape.trailing.map(key), group: shape.group?.source ?? "", canGoBack: false, pushed: false, authoredBack: false)
         }
         let item = controller.navigationItem
         let source = barSource(\.source)
@@ -132,7 +143,7 @@ extension NavigationHost {
             bar.source = source
             let faces = barSource(\.face)
             // An item that only turned enabled or disabled changes on its kept item.
-            if !(bar.faces == faces && enable(shape, in: bar)) {
+            if !(bar.faces == faces && enable(shape, in: bar) == .applied) {
                 bar.faces = faces
                 item.title = shape.title
                 item.largeTitleDisplayMode = shape.level == 1 ? .always : .never
@@ -140,6 +151,7 @@ extension NavigationHost {
                 let leading = barItems(shape.leading, bar), trailing = barItems(Array(shape.trailing.reversed()), bar)
                 let ids = Set((shape.leading + shape.trailing).map(\.id))
                 bar.barItemsMade = bar.barItemsMade.filter { ids.contains($0.key) }
+                bar.barItemDimmed = bar.barItemDimmed.filter { ids.contains($0.key) }
                 bar.barSpaces = bar.barSpaces.filter { ids.contains($0.key) }
                 let animated = controller.viewIfLoaded?.window != nil && !ExactEnv.agentFreezes
                 if !Self.same(item.leftBarButtonItems, leading) { item.setLeftBarButtonItems(leading, animated: animated) }
@@ -147,12 +159,20 @@ extension NavigationHost {
                 BarBadgeOverlay.invalidate(in: nav.navigationBar, prepare: (leading + trailing).contains { ($0 as? BadgeBarItem)?.paintBadge != nil })
             }
         }
+        let drawnTitle = shape.group?.hasSpokenDifference == true
         if #available(iOS 26.0, *) {
-            let subtitle = shape.group?.subtitle
+            let subtitle = drawnTitle ? nil : shape.group?.subtitle
             if subtitle != bar.subtitle {
                 if item.subtitle == bar.subtitle { item.subtitle = subtitle }
                 bar.subtitle = subtitle
             }
+        }
+        if drawnTitle, let group = shape.group {
+            let view = (item.titleView as? HeaderTitleView) ?? HeaderTitleView(host: self)
+            view.update(group, title: shape.title, ink: shape.heading?.ownUIColor("text_color") ?? .label)
+            if item.titleView !== view { item.titleView = view }
+        } else if item.titleView is HeaderTitleView {
+            item.titleView = nil
         }
         // The dialog's accent is its bar's tint, as a route's is (`showBar`); nil, the sheet's.
         if bar.tint !== dialog.ownAccent {
@@ -181,6 +201,7 @@ extension NavigationHost {
     /// shows in the page again, and the item holds nothing of it.
     func endDialogBar(_ dialog: NodeView) {
         guard let bar = dialogBars.removeValue(forKey: dialog.id) else { return }
+        bar.faceTint.removeFromSuperview()
         if let controller = bar.controller {
             let item = controller.navigationItem
             item.leftBarButtonItems = nil

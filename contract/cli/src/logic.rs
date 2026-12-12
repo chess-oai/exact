@@ -522,11 +522,18 @@ fn names_wide_colors() -> bool {
             return false;
         };
         entries.flatten().any(|e| {
+            let Ok(ft) = e.file_type() else {
+                return false;
+            };
             let p = e.path();
-            if p.is_dir() {
-                return scan(&p);
+            if ft.is_dir() {
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                return !(name.starts_with('.') || name == "target" || name == "node_modules")
+                    && scan(&p);
             }
-            p.extension().is_some_and(|x| x == "rs")
+            ft.is_file()
+                && p.extension().is_some_and(|x| x == "rs")
                 && std::fs::read_to_string(&p).is_ok_and(|s| {
                     // Inside string literals only: the odd pieces between
                     // quotes on a line.
@@ -694,7 +701,8 @@ pub fn web_linked(plan: &exact_plan::Plan, inputs: &serde_json::Value) -> String
             | Capability::DragIn
             | Capability::Calls
             | Capability::ShowFile
-            | Capability::FoldAccents => {}
+            | Capability::FoldAccents
+            | Capability::FrameHealth => {}
         }
     }
     entry
@@ -726,6 +734,7 @@ pub fn apple_linked(uses: exact_runner::Uses, host: &str) -> String {
         (Capability::Svg, "svg_exports"),
         (Capability::ContentRegions, "content_region_exports"),
         (Capability::Surfaces, "canvas_exports"),
+        (Capability::FrameHealth, "frame_health_exports"),
     ] {
         if uses.has(capability) {
             entry.push_str(&format!("{apple}::{group}!();\n"));
@@ -995,6 +1004,11 @@ mod tests {
         assert!(
             markdown.contains("::exact_apple::markup_exports!();"),
             "{markdown}"
+        );
+        let health = super::apple_linked(Uses::NONE.with(Capability::FrameHealth), "exact_apple");
+        assert!(
+            health.contains("::exact_apple::frame_health_exports!();"),
+            "{health}"
         );
         let presence = Uses::NONE.with_grants("secret.keep token user-presence optional");
         for host in ["exact_apple", "exact_apple_update"] {

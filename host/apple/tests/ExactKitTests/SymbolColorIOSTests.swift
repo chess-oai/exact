@@ -36,19 +36,21 @@ final class SymbolColorIOSTests: XCTestCase {
     }
     private func assertInk(_ p: Presenter, _ id: UInt32, _ expected: [Double], _ message: String = "",
                            file: StaticString = #filePath, line: UInt = #line) throws {
-        let node = try XCTUnwrap(p.views[id]), view = try XCTUnwrap(node.symbolView)
+        let node = try XCTUnwrap(p.views[id])
+        XCTAssertTrue(node.hasSymbol, "node \(id) draws a symbol", file: file, line: line)
         node.layoutSymbol()
+        let frame = node.symbolView?.frame ?? node.symbolLayer?.frame ?? node.bounds
         // An SF Symbol keeps ink outside its CGImage; compare its rendering with a native twin.
         let color = UIColor(red: expected[0] / 255, green: expected[1] / 255, blue: expected[2] / 255, alpha: expected[3] / 255)
         let reference = UIImageView(image: try XCTUnwrap(node.image).withTintColor(color, renderingMode: .alwaysOriginal))
-        reference.frame = view.frame
-        reference.contentMode = view.contentMode
+        reference.frame = frame
+        reference.contentMode = .scaleAspectFit
         let base = SymbolMeasure.configuration(points: node.number("font_size", 17), weight: node.number("font_weight", 400))
         reference.preferredSymbolConfiguration = node.style["symbol_rendering"]?.string == "hierarchical"
             ? base.applying(UIImage.SymbolConfiguration(hierarchicalColor: color)) : base
-        view.superview?.addSubview(reference)
+        (node.symbolView?.superview ?? node).addSubview(reference)
         defer { reference.removeFromSuperview() }
-        for (got, want) in zip(try symbolInkChannels(view), try symbolInkChannels(reference)) {
+        for (got, want) in zip(try symbolInkChannels(node), try symbolInkChannels(reference)) {
             XCTAssertEqual(got, want, accuracy: 2, message, file: file, line: line)
         }
     }
@@ -87,19 +89,17 @@ final class SymbolColorIOSTests: XCTestCase {
                            (4, true, ["text_color": pink, "symbol_rendering": "hierarchical"]),
                            (5, true, ["text_color": pink, "symbol_rendering": "palette", "symbol_palette": [Any]()])])
         for id: UInt32 in [2, 3, 4] {
-            let view = try XCTUnwrap(p.views[id]?.symbolView), state = SymbolEffectState.of(view)
-            XCTAssertNotNil(state.inkSource, "symbol \(id) was inked")
-            XCTAssertTrue(view.image === state.inkSource, "symbol \(id) is drawn as configured")
-            let tint = try XCTUnwrap(view.tintColor?.resolvedColor(with: view.traitCollection))
+            let node = try XCTUnwrap(p.views[id]), layer = try XCTUnwrap(node.symbolLayer)
+            XCTAssertNil(node.symbolView, "static symbol \(id) renders in SymbolLayer without a UIImageView")
+            XCTAssertNotNil(layer.contents, "symbol \(id) rendered pixels")
+            let tint = try XCTUnwrap(layer.resolvedTint?.resolvedColor(with: node.traitCollection))
             var (r, g, b, a) = (CGFloat(0), CGFloat(0), CGFloat(0), CGFloat(0))
             XCTAssertTrue(tint.getRed(&r, green: &g, blue: &b, alpha: &a))
             for (got, want) in zip([r, g, b, a].map { Double($0 * 255) }, [173.0, 20, 87, 255]) {
-                XCTAssertEqual(got, want, accuracy: 1, "symbol \(id)'s view is tinted the written colour")
+                XCTAssertEqual(got, want, accuracy: 1, "symbol \(id)'s resolved tint is the written colour")
             }
         }
-        XCTAssertFalse(try XCTUnwrap(p.views[5]?.symbolView).image === SymbolEffectState.of(try XCTUnwrap(p.views[5]?.symbolView)).inkSource,
-                       "an empty palette's symbol is inked")
-        try assertInk(p, 5, [173, 20, 87, 255], "in the written colour")
+        try assertInk(p, 5, [173, 20, 87, 255], "an empty palette's symbol is inked in the written colour")
     }
 
     func testComputedSymbolColorsInASnapshot() throws {
@@ -227,7 +227,8 @@ final class SymbolColorIOSTests: XCTestCase {
         let green = [0.0, 200.0, 0.0, 255.0]
         for id: UInt32 in [400, 303] { try assertInk(p, id, green, "\(id): a page symbol takes its written green") }
         let written = UIImage.SymbolConfiguration(hierarchicalColor: try XCTUnwrap(p.views[400]?.symbolInk))
-        XCTAssertTrue(try XCTUnwrap(p.views[400]?.symbolView?.preferredSymbolConfiguration).isEqual(try XCTUnwrap(p.views[400]?.symbolView?.preferredSymbolConfiguration).applying(written)), "the image view configures hierarchical ink")
+        let pageConfig = try XCTUnwrap(p.views[400]?.symbolView?.preferredSymbolConfiguration ?? p.views[400]?.symbolLayer?.resolvedConfiguration)
+        XCTAssertTrue(pageConfig.isEqual(pageConfig.applying(written)), "the symbol configures hierarchical ink")
         for owner: UInt32 in [100, 200] {
             let control = try XCTUnwrap(p.views[owner]?.subviews.first { $0 is UISegmentedControl } as? UISegmentedControl, "\(owner) projects")
             XCTAssertEqual(control.numberOfSegments, 2)
@@ -247,8 +248,21 @@ func symbolInkChannels(_ view: UIImageView, original: Bool = false) throws -> [D
     view.layoutIfNeeded()
     let source = original ? try XCTUnwrap(view.image?.cgImage) : nil
     let scale = max(1, view.traitCollection.displayScale)
-    let w = source?.width ?? Int(ceil(view.bounds.width * scale))
-    let h = source?.height ?? Int(ceil(view.bounds.height * scale))
+    return try symbolInkChannels(layer: view.layer, bounds: view.bounds, scale: scale, source: source)
+}
+
+func symbolInkChannels(_ node: NodeView, original: Bool = false) throws -> [Double] {
+    node.layoutIfNeeded()
+    if let view = node.symbolView { return try symbolInkChannels(view, original: original) }
+    let layer = try XCTUnwrap(node.symbolLayer, "node draws a symbol")
+    let source = original ? try XCTUnwrap(layer.renderedImage?.cgImage) : nil
+    let scale = max(1, node.window?.screen.scale ?? node.traitCollection.displayScale)
+    return try symbolInkChannels(layer: layer, bounds: layer.bounds, scale: scale, source: source)
+}
+
+private func symbolInkChannels(layer: CALayer, bounds: CGRect, scale: CGFloat, source: CGImage?) throws -> [Double] {
+    let w = source?.width ?? max(1, Int(ceil(bounds.width * scale)))
+    let h = source?.height ?? max(1, Int(ceil(bounds.height * scale)))
     var bytes = [UInt8](repeating: 0, count: w * h * 4)
     let context = try XCTUnwrap(CGContext(data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
         space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -258,7 +272,7 @@ func symbolInkChannels(_ view: UIImageView, original: Bool = false) throws -> [D
         context.draw(source, in: CGRect(x: 0, y: 0, width: w, height: h))
     } else {
         context.scaleBy(x: scale, y: scale)
-        view.layer.render(in: context)
+        layer.render(in: context)
     }
     let at = try XCTUnwrap(stride(from: 0, to: bytes.count, by: 4).max { bytes[$0 + 3] < bytes[$1 + 3] })
     let alpha = Double(bytes[at + 3])

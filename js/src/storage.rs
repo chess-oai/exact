@@ -318,6 +318,19 @@ pub(crate) fn admit_read_range(grants: &GrantSet, path: &str) -> Result<Option<S
     Ok(Some("ok".into()))
 }
 
+/// Whether `path` is a plain `app:/` file path admitted by `grants` for `fs.read`
+/// (LLP 1133.006 D2, LLP 1133.009 D10 item 4): matches `runner::modules::admit`
+/// so synchronous clipboard write-order reservation refuses ungranted paths
+/// before taking a sequence ticket.
+pub(crate) fn admit_app_read(grants: &GrantSet, path: &str) -> bool {
+    exact_runner::storage::parse_app_path(path).is_ok()
+        && ibex2::boundary::admit(
+            grants,
+            &ibex2::grant::Operation::FsRead { path: path.into() },
+        )
+        .is_ok()
+}
+
 /// The kept files atomic writes from one module are replacing, by the
 /// token the prelude holds until each write settles. Owned by `HostState`
 /// so unloading or retiring a runtime closes every directory handle and

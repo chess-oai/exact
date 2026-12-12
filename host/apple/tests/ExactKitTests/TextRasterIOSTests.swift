@@ -1190,7 +1190,7 @@ final class TextRasterIOSTests: XCTestCase {
         p.apply(wireBatch([["op": "props", "id": 2, "set": ["text": "Plain text"]]]))
         p.paintVisibleText()
         p.textRasters.settleVisible([node])
-        XCTAssertTrue(node.textRasterLayer?.delegate is CoverageImageView, "single-color text should switch to CoverageImageView")
+        XCTAssertTrue(node.textRasterLayer is CoverageLayer, "single-color text should switch to CoverageLayer")
         XCTAssertNil(node.textBoxLayer, "single-color text after parked InkLayer should drop TextBoxLayer")
     }
 }

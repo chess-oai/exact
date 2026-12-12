@@ -72,22 +72,60 @@ fn signal(child: &std::process::Child, signal: i32) {
     assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
 }
 
+/// A precompiled wide list whose bytes exceed a pipe's buffer (~285 KiB) while
+/// laying out far fewer nodes than `long_list(6000)` in debug builds so
+/// `--timeout` never expires before the child begins writing under CPU load.
+#[cfg(unix)]
+fn wide_plan(name: &str, rows: usize) -> (crate::Temp, PathBuf) {
+    let pad = ".".repeat(800);
+    let source = format!(
+        "component App\n  state rows = range({rows})\n  view\n    column height=\"100%\"\n      scroll flex=1 min-height=0\n        for r in rows key=r\n          text `row ${{r}} {pad}`\n"
+    );
+    let dir = crate::Temp::dir(format!("exact-command-line-{}-{name}", std::process::id()));
+    let plan_path = dir.join("app.plan");
+    let plan = contract::compile_terminal(&source).unwrap();
+    std::fs::write(&plan_path, plan.encode()).unwrap();
+    (dir, plan_path)
+}
+
 /// A child writing a long list, its first rows read (so it has booted and
 /// its handlers are in), then left to fill the pipe and block.
 #[cfg(unix)]
 fn writing(name: &str, timeout: &str) -> (std::process::Child, Instant) {
-    let path = entry(name, &long_list(6000));
+    let (_dir, path) = wide_plan(name, 350);
     let started = Instant::now();
-    let mut child = spawn_blocked(&path, &["--print", "--timeout", timeout]);
+    let mut child = spawn_blocked(
+        &path,
+        &["--print", "--columns", "1000", "--timeout", timeout],
+    );
     let mut first = [0; 4096];
-    child
-        .stdout
-        .as_mut()
-        .unwrap()
-        .read_exact(&mut first)
-        .unwrap();
+    if let Err(err) = child.stdout.as_mut().unwrap().read_exact(&mut first) {
+        let mut stderr = String::new();
+        let _ = child.stderr.take().unwrap().read_to_string(&mut stderr);
+        let status = child.wait().ok();
+        panic!(
+            "child did not write initial pipe bytes ({name}, --timeout {timeout}, elapsed {:?}, status {status:?}): {err}\nstderr: {stderr}",
+            started.elapsed()
+        );
+    }
     std::thread::sleep(Duration::from_millis(300));
     (child, started)
+}
+
+/// Wait for a blocked child to exit while keeping its stdout unread so the pipe
+/// stays full until a watchdog forces exit; then drain stdout.
+#[cfg(unix)]
+fn wait_blocked(mut child: std::process::Child, from: Instant) -> (i32, String, Duration) {
+    let status = child.wait().unwrap();
+    let took = from.elapsed();
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    (status.code().unwrap_or(-1), out, took)
 }
 
 /// Wait for `child`, reading its stdout to the end; its status code and
@@ -392,12 +430,10 @@ fn a_timeout_runs_beforeunload_and_waits_a_second_for_busy_nodes() {
 #[cfg(unix)]
 #[test]
 fn a_timeout_during_a_blocked_write_is_forced_at_the_grace() {
-    let (child, started) = writing("blocked-timeout", "1");
-    // The deadline counts from the process's start, a moment after this.
-    std::thread::sleep(Duration::from_millis(5000).saturating_sub(started.elapsed()));
-    let (code, out, took) = finish(child, started);
+    let (child, started) = writing("blocked-timeout", "2");
+    let (code, out, took) = wait_blocked(child, started);
     assert_eq!(code, 124, "{took:?}, {} bytes", out.len());
-    assert!(took >= Duration::from_secs(3), "{took:?}");
+    assert!(took >= Duration::from_secs(4), "{took:?}");
 }
 
 /// SIGTERM with stdout blocked and no deadline: forced at receipt plus 2 s.
@@ -406,16 +442,25 @@ fn a_timeout_during_a_blocked_write_is_forced_at_the_grace() {
 #[cfg(unix)]
 #[test]
 fn a_signal_during_a_blocked_write_is_forced_at_the_grace() {
-    for timeout in ["0", "1"] {
+    for timeout in ["0", "2"] {
         let (child, started) = writing(&format!("blocked-signal-{timeout}"), timeout);
         // With a deadline, after it: the timeout is recorded first.
-        std::thread::sleep(Duration::from_millis(1100).saturating_sub(started.elapsed()));
+        if timeout != "0" {
+            std::thread::sleep(Duration::from_millis(2150).saturating_sub(started.elapsed()));
+        }
         let sent = Instant::now();
         signal(&child, libc::SIGTERM);
-        std::thread::sleep(Duration::from_millis(2600));
-        let (code, _, _) = finish(child, started);
+        let (code, _, took) = wait_blocked(child, started);
         assert_eq!(code, 143, "--timeout {timeout}");
-        assert!(sent.elapsed() >= Duration::from_secs(2));
+        if timeout == "0" {
+            assert!(
+                sent.elapsed() >= Duration::from_secs(2),
+                "{:?}",
+                sent.elapsed()
+            );
+        } else {
+            assert!(took >= Duration::from_secs(4), "{took:?}");
+        }
     }
 }
 
@@ -439,20 +484,96 @@ fn a_signal_between_rows_cuts_the_list_short() {
     assert!(!rest.contains("row 5999 "), "the list ran to its end");
 }
 
+/// A timeout that already elapsed while the entry compiled ends the run
+/// before boot (and before `--help`), never booting the entry or running
+/// `beforeunload`.
+#[test]
+fn an_expired_timeout_during_compile_exits_124_without_booting() {
+    let source = "component App\n  state stopped = false\n  action stop\n    stopped = true\n  view\n    column beforeunload=stop\n      text (stopped ? \"stopped\" : \"working\") aria-busy=true\n";
+    let path = entry("compile-timeout", source);
+
+    let out = run(&path, &["--print", "--timeout", "0.000001"]);
+    assert_eq!(out.status.code(), Some(124), "{}", text(&out.stderr));
+    assert!(
+        out.stdout.is_empty(),
+        "entry must not boot or run beforeunload: {:?}",
+        text(&out.stdout)
+    );
+
+    let out = run(&path, &["--json", "--timeout", "0.000001"]);
+    assert_eq!(out.status.code(), Some(124), "{}", text(&out.stderr));
+    let body = json(&out);
+    assert_eq!(
+        body,
+        serde_json::json!({"exit": {"status": 124, "reason": "timeout", "head": null}})
+    );
+
+    let help = run(&todo(), &["--print", "--help", "--timeout", "0.000001"]);
+    assert_eq!(help.status.code(), Some(124), "{}", text(&help.stderr));
+    assert!(help.stdout.is_empty(), "{:?}", text(&help.stdout));
+}
+
+/// Read bytes one at a time until a line equals `want`, leaving any later
+/// bytes in the pipe unread.
+#[cfg(unix)]
+fn read_until_line(stream: &mut impl Read, want: &str) {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => panic!("pipe closed before line {want:?}"),
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    if line == want.as_bytes() {
+                        return;
+                    }
+                    line.clear();
+                } else {
+                    line.push(byte[0]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("reading pipe for {want:?}: {e}"),
+        }
+    }
+}
+
 /// A second SIGINT forces the exit at once, with the first's status; so does
-/// SIGTERM after SIGINT.
+/// SIGTERM after SIGINT. Waits for shutdown output produced by the first
+/// signal before sending the second, then awaits exit with the pipe unread so
+/// neither signal races and a host ignoring the second signal blocks until the
+/// 2 s watchdog.
 #[cfg(unix)]
 #[test]
 fn a_second_signal_exits_at_once_with_the_first_status() {
+    let pad = ".".repeat(800);
+    // 250 wide rows (~200 KB) exceed a pipe's buffer while laying out quickly
+    // in debug builds so stdout blocks well before the 2 s signal watchdog.
+    let source = format!(
+        "component App\n  state stopped = false\n  state rows = range(250)\n  action stop\n    stopped = true\n  view\n    column height=\"100%\" beforeunload=stop\n      column role=\"log\"\n        text \"ready\" id=\"ready\"\n        if not stopped\n          text \"waiting\" id=\"waiting\" aria-busy=true\n      if stopped\n        text \"stopping\"\n        for r in rows key=r\n          text `row ${{r}} {pad}`\n"
+    );
     for second in [libc::SIGINT, libc::SIGTERM] {
-        let (child, _) = writing(&format!("twice-{second}"), "0");
-        let sent = Instant::now();
+        let path = entry(&format!("twice-{second}"), &source);
+        let mut child = spawn_blocked(&path, &["--print", "--columns", "1000", "--timeout", "0"]);
+        let mut stdout = child.stdout.take().unwrap();
+        // Wait for the settled log row so handlers are installed in the loop.
+        read_until_line(&mut stdout, "ready");
+        let first_sent = Instant::now();
         signal(&child, libc::SIGINT);
-        std::thread::sleep(Duration::from_millis(100));
+        // Wait for shutdown output caused by SIGINT before sending the second
+        // signal, leaving the 250-row tail unread so stdout blocks.
+        read_until_line(&mut stdout, "stopping");
+        let second_sent = Instant::now();
         signal(&child, second);
-        let (code, _, took) = finish(child, sent);
-        assert_eq!(code, 130);
-        assert!(took < Duration::from_millis(1900), "{took:?}");
+        let status = child.wait().unwrap();
+        let after_second = second_sent.elapsed();
+        let total = first_sent.elapsed();
+        drop(stdout);
+        assert_eq!(status.code(), Some(130), "second={second}");
+        assert!(
+            after_second < Duration::from_millis(500) && total < Duration::from_millis(1800),
+            "second={second} took {after_second:?} after second ({total:?} total; must exit before 2 s watchdog)"
+        );
     }
 }
 
@@ -504,4 +625,33 @@ fn help_names_the_flags() {
         .unwrap();
     child.stdin.take().unwrap().write_all(b"").unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+/// Issue #3984: a query flag with no value leaves its parameter empty and
+/// lets the following host flag (`--json`, `--print`, `--help`) take effect,
+/// while `--flag=--json` passes `--json` as the value.
+#[test]
+fn bare_query_flag_before_host_flag_keeps_host_flag() {
+    let source = "routes nav\n  home \"/\"\ncomponent App\n  derive speed = searchParam(top(nav), \"speed\")\n  derive scenario = searchParam(top(nav), \"scenario\")\n  view\n    column\n      text `speed=${speed} scenario=${scenario}`\n";
+    let path = entry("bare-query", source);
+
+    let out = run(&path, &["--speed", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let state = json(&out);
+    assert_eq!(state["derives"]["speed"], "");
+    assert_eq!(state["navigation"]["url"], "/?speed=");
+
+    let out = run(&path, &["--scenario", "--print"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "speed= scenario=\n");
+
+    let out = run(&path, &["--speed=--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "speed=--json scenario=\n");
+
+    let out = run(&path, &["--speed", "2", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let state = json(&out);
+    assert_eq!(state["derives"]["speed"], "2");
+    assert_eq!(state["navigation"]["url"], "/?speed=2");
 }

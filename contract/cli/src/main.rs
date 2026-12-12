@@ -631,68 +631,18 @@ fn tests(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match contract_syntax::parse(&src) {
-        Ok(file) => {
-            let app = match test_program(std::path::Path::new(input), selected) {
-                Ok(app) => app,
-                Err(why) => {
-                    // Plain drive steps can also be compiled without an app.
-                    use contract_syntax::{StateOperand, Step};
-                    fn needs_program(step: &Step) -> bool {
-                        match step {
-                            Step::PreferExtension { .. }
-                            | Step::FailSource { .. }
-                            | Step::PassSource { .. }
-                            | Step::ExpectSent { .. }
-                            | Step::TapListed { .. }
-                            | Step::ExpectState {
-                                value: StateOperand::State(_),
-                                ..
-                            } => true,
-                            Step::Perf { steps, .. } => steps.iter().any(needs_program),
-                            Step::Drag { during, path, .. } => during
-                                .iter()
-                                .chain(path.iter().flat_map(|leg| &leg.during))
-                                .any(|op| {
-                                    matches!(op, contract_syntax::DuringOp::Expect(s) if needs_program(s))
-                                }),
-                            _ => false,
-                        }
-                    }
-                    if selected.is_some()
-                        || !file.properties.is_empty()
-                        || file
-                            .launch
-                            .iter()
-                            .chain(file.tests.iter().flat_map(|t| &t.steps))
-                            .any(needs_program)
-                    {
-                        eprintln!("{input}: {why}");
-                        return ExitCode::from(1);
-                    }
-                    let tests = contract::tests_with_defaults(file.tests, &file.launch);
-                    println!("{}", contract::authored_json(&tests, &[]));
-                    return ExitCode::SUCCESS;
-                }
-            };
-            let mut t = contract::tests_with_defaults(file.tests.clone(), &file.launch);
-            let substitutes =
-                contract::check_and_resolve_test_substitutes(&app, &file, &mut t, None);
-            let mut p = file.properties;
-            let properties = if p.is_empty() {
-                Ok(())
-            } else {
-                contract::resolve_properties_path(&app, &mut p)
-            };
-            let states = contract::resolve_test_states_path(&app, &mut t);
-            let errors: Vec<_> = properties
-                .err()
-                .into_iter()
-                .flatten()
-                .chain(states.err().into_iter().flatten())
-                .chain(substitutes.err().into_iter().flatten())
-                .collect();
-            if !errors.is_empty() {
+    if let Ok(app) = test_program(std::path::Path::new(input), selected) {
+        return match contract::test_cache::compile_test_file(
+            std::path::Path::new(input),
+            &src,
+            &app,
+            selected.is_some(),
+        ) {
+            Ok(output) => {
+                println!("{output}");
+                ExitCode::SUCCESS
+            }
+            Err(errors) => {
                 for e in errors {
                     if e.file.is_some() {
                         eprintln!("{e}");
@@ -700,9 +650,51 @@ fn tests(args: &[String]) -> ExitCode {
                         eprintln!("{input}:{e}");
                     }
                 }
+                ExitCode::from(1)
+            }
+        };
+    }
+    match contract_syntax::parse(&src) {
+        Ok(file) => {
+            let why = test_program(std::path::Path::new(input), selected).unwrap_err();
+            // Plain drive steps can also be compiled without an app.
+            use contract_syntax::{StateOperand, Step};
+            fn needs_program(step: &Step) -> bool {
+                match step {
+                    Step::PreferExtension { .. }
+                    | Step::FailSource { .. }
+                    | Step::PassSource { .. }
+                    | Step::HoldSource { .. }
+                    | Step::ReleaseSource { .. }
+                    | Step::ExpectSent { .. }
+                    | Step::TapListed { .. }
+                    | Step::ExpectState {
+                        value: StateOperand::State(_),
+                        ..
+                    } => true,
+                    Step::Perf { steps, .. } => steps.iter().any(needs_program),
+                    Step::Drag { during, path, .. } => during
+                        .iter()
+                        .chain(path.iter().flat_map(|leg| &leg.during))
+                        .any(|op| {
+                            matches!(op, contract_syntax::DuringOp::Expect(s) if needs_program(s))
+                        }),
+                    _ => false,
+                }
+            }
+            if selected.is_some()
+                || !file.properties.is_empty()
+                || file
+                    .launch
+                    .iter()
+                    .chain(file.tests.iter().flat_map(|t| &t.steps))
+                    .any(needs_program)
+            {
+                eprintln!("{input}: {why}");
                 return ExitCode::from(1);
             }
-            println!("{}", contract::authored_json(&t, &p));
+            let tests = contract::tests_with_defaults(file.tests, &file.launch);
+            println!("{}", contract::authored_json(&tests, &[]));
             ExitCode::SUCCESS
         }
         Err(e) => {

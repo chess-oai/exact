@@ -21,7 +21,7 @@ impl<D: DataSource> Presenter<D> {
         if !self.host.may_open_act() {
             return f(self);
         }
-        if let Some(error) = self.settle(now_ms) {
+        if let Some(error) = self.settling(|p| p.settle(now_ms)) {
             self.host.log(error);
         }
         self.host.open_act();
@@ -72,25 +72,29 @@ impl<D: DataSource> Presenter<D> {
         // Only a change the presenter installed renews: a refused size or scale changes nothing
         let (before, ends) = ((self.viewport, self.brush.scale), self.host.may_open_act());
         if !ends {
-            return self.resize_scaled(width, height, scale);
+            return self
+                .resize_scaled_at(width, height, Some(scale), Some(now_ms))
+                .1;
         }
         self.host.renew_at_end(true);
-        let out = self.resize_scaled(width, height, scale);
-        match (self.viewport, self.brush.scale) != before {
+        let (committed, out) = self.resize_scaled_at(width, height, Some(scale), Some(now_ms));
+        match committed && (self.viewport, self.brush.scale) != before {
             true => self.end_act(now_ms),
             false => self.host.renew_at_end(false),
         }
         out
     }
 
-    /// The window's size, scale, display mode or title-bar area changed by the person or the
-    /// system, as [`Self::person_changed`] says: no change, or a refused update, renews nothing.
+    /// The window's size, scale, display mode, full-screen state or title-bar area changed by the
+    /// person or the system, as [`Self::person_changed`] says: no change, or a refused update,
+    /// renews nothing.
     pub fn person_window_display(
         &mut self,
         now_ms: f64,
         viewport: (f32, f32),
         scale: f32,
         mode: exact_runner::viewport::DisplayMode,
+        fullscreen: bool,
         area: Option<exact_kernel::Rect>,
     ) -> Option<String> {
         let state = |p: &Self| {
@@ -98,16 +102,20 @@ impl<D: DataSource> Presenter<D> {
                 p.viewport,
                 p.brush.scale,
                 p.host.runner().viewport().preferences.display_mode,
+                p.host.runner().viewport().preferences.fullscreen,
                 p.host.kernel().env().titlebar_area,
             )
         };
         let (before, ends) = (state(self), self.host.may_open_act());
         if !ends {
-            return self.set_window_display(viewport, scale, mode, area);
+            return self
+                .set_window_display_at(viewport, scale, mode, fullscreen, area, Some(now_ms))
+                .1;
         }
         self.host.renew_at_end(true);
-        let out = self.set_window_display(viewport, scale, mode, area);
-        match out.is_none() && state(self) != before {
+        let (committed, out) =
+            self.set_window_display_at(viewport, scale, mode, fullscreen, area, Some(now_ms));
+        match committed && state(self) != before {
             true => self.end_act(now_ms),
             false => self.host.renew_at_end(false),
         }
@@ -130,25 +138,23 @@ impl<D: DataSource> Presenter<D> {
         if ends {
             self.host.renew_at_end(true);
         }
-        let mut error = None;
-        let scale_changed = scale.is_some_and(|s| s.is_finite() && s > 0.0 && s != before.2);
-        if let Some(s) = scale.filter(|_| scale_changed) {
-            error = self.set_scale(s);
+        if scale.is_some_and(|s| !s.is_finite() || s <= 0.0) {
+            if ends {
+                self.host.renew_at_end(false);
+            }
+            return Some("display scale must be finite and positive".into());
         }
+        let next_scale = scale.filter(|&s| s != before.2);
         self.folding_feature(fold.0, fold.1, fold.2);
-        let epoch = self.host.kernel().epoch();
-        error = error.or(self.set_window(window));
-        // Re-layout when scale changed while point dimensions and insets happened to match
-        if scale_changed && self.host.kernel().epoch() == epoch {
-            let (w, h) = self.viewport;
-            error = error.or(self.resize(w, h));
-        }
+        let (committed, error) = self.set_window_at(window, next_scale, Some(now_ms));
         if ends {
-            let changed = scale_changed
-                || self.window.feature != before.1
-                || before.0.is_some_and(|prev| {
-                    (prev.size, prev.bars, prev.cutout) != (window.size, window.bars, window.cutout)
-                });
+            let changed = committed
+                && (self.brush.scale != before.2
+                    || self.window.feature != before.1
+                    || before.0.is_some_and(|prev| {
+                        (prev.size, prev.bars, prev.cutout)
+                            != (window.size, window.bars, window.cutout)
+                    }));
             match changed {
                 true => self.end_act(now_ms),
                 false => self.host.renew_at_end(false),
@@ -190,7 +196,7 @@ impl<D: DataSource> Presenter<D> {
     /// dispatches among it, lands first through the presenter's own path with the commands it
     /// issues, and the end follows their effects.
     fn end_act(&mut self, now_ms: f64) {
-        let settled = self.settle(now_ms);
+        let settled = self.settling(|p| p.settle(now_ms));
         // (on a live clock the act's commits sample later times, and the end follows the last)
         let now_ms = now_ms.max(self.host.runner().now_ms());
         self.collections_end_act();
@@ -201,7 +207,7 @@ impl<D: DataSource> Presenter<D> {
         if let Some((mut advanced, ended)) = closed {
             loop {
                 let again = advanced.needs_apply && !ended.load(Ordering::Relaxed);
-                error = error.or(self.apply_advance(now_ms, advanced));
+                error = error.or(self.settling(|p| p.apply_advance(now_ms, advanced)));
                 self.run_commands_now();
                 if !again {
                     break;
@@ -217,6 +223,15 @@ impl<D: DataSource> Presenter<D> {
         }
     }
 
+    /// Run `f`, which advances the runner around an act's input, leaving an advance that commits nothing for
+    /// the `after_commit` every act ends with: each one finished is a whole pass of refinement and layout.
+    pub(super) fn settling<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.host.acts.settling, true);
+        let out = f(self);
+        self.host.acts.settling = was;
+        out
+    }
+
     /// Advance to `now_ms`, then land what the work since made due, until nothing waits that is
     /// due by then or by the latest time a commit since took on a live clock, and no command
     /// waits, applying each batch the runner yields and running the commands it issues. Only the
@@ -224,7 +239,7 @@ impl<D: DataSource> Presenter<D> {
     /// them, is the timer's own work and runs at the timer loop's next turn, as does work left at
     /// the bound. What the presenter dispatches in applying a batch is no act's; a command runs as
     /// its issuing commit's.
-    fn settle(&mut self, now_ms: f64) -> Option<String> {
+    pub(super) fn settle(&mut self, now_ms: f64) -> Option<String> {
         let mut error = None;
         let mut cutoff = now_ms;
         for turn in 0..SETTLE_TURNS {

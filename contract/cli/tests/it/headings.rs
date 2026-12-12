@@ -178,9 +178,15 @@ fn font_inherit_clears_every_font_longhand() {
     for row in [
         StyleId::FontStyle,
         StyleId::FontWeight,
+        StyleId::FontStretch,
         StyleId::FontSize,
         StyleId::LineHeight,
         StyleId::FontFamily,
+        StyleId::FontVariationSettings,
+        StyleId::FontOpticalSizing,
+        StyleId::FontFeatureSettings,
+        StyleId::FontVariantNumeric,
+        StyleId::FontVariantLigatures,
     ] {
         assert!(
             node.style.written.has(row) && !node.style.mask.has(row),
@@ -190,6 +196,51 @@ fn font_inherit_clears_every_font_longhand() {
     }
     assert_eq!(number(&r, "reset", StyleId::FontSize), 20.0);
     assert_eq!(number(&r, "reset", StyleId::FontWeight), 600.0);
+    // `font="inherit"` clears `font-variant-numeric` and `font-variant-ligatures`
+    // set by a class so the element inherits the enclosing block's values.
+    let src = "style Digits\n  font-variant-numeric=\"tabular-nums\"\n  font-variant-ligatures=\"none\"\ncomponent App\n  view\n    column font-variant-numeric=\"normal\" font-variant-ligatures=\"common-ligatures\"\n      text testId=\"kept\" class=Digits \"123\"\n      text testId=\"cleared\" class=Digits font=\"inherit\" \"123\"\n";
+    let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));
+    let r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let mut rows = exact_kernel::StyleMask::EMPTY;
+    rows.set(StyleId::FontVariantNumeric);
+    rows.set(StyleId::FontVariantLigatures);
+    let kept = r
+        .kernel()
+        .node_by_key(r.kernel().find_by_test_id("kept")[0])
+        .unwrap();
+    assert_eq!(
+        kept.computed_style(rows).font_variant_numeric,
+        exact_kernel::FontVariantNumeric::TabularNums.keyword_bits()
+    );
+    assert_eq!(
+        kept.computed_style(rows).font_variant_ligatures,
+        exact_kernel::FontVariantLigatures::bits("none").unwrap()
+    );
+    let cleared = r
+        .kernel()
+        .node_by_key(r.kernel().find_by_test_id("cleared")[0])
+        .unwrap();
+    for row in [StyleId::FontVariantNumeric, StyleId::FontVariantLigatures] {
+        assert!(
+            cleared.style.written.has(row) && !cleared.style.mask.has(row),
+            "{row:?}"
+        );
+    }
+    assert_eq!(
+        cleared.computed_style(rows).font_variant_numeric,
+        exact_kernel::FontVariantNumeric::Normal.keyword_bits()
+    );
+    assert_eq!(
+        cleared.computed_style(rows).font_variant_ligatures,
+        exact_kernel::FontVariantLigatures::CommonLigatures.keyword_bits()
+    );
     // The longhand alone, as a reset also writes it.
     let src = "component App\n  view\n    column font-family=\"Georgia\"\n      button testId=\"field\" font-family=\"inherit\" \"Sort\"\n";
     let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));

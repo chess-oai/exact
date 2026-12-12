@@ -17,7 +17,6 @@ final class CollectionRecords {
     }
     struct Run {
         var start: CGFloat, end: CGFloat
-        var first: Int, last: Int
     }
     struct Coverage {
         var start: CGFloat, end: CGFloat
@@ -43,7 +42,6 @@ final class CollectionRecords {
     var eligibleUnacknowledged: [CollectionMeasurement] = []
     var measurementCross: Double?
     var runs: [Run] = []
-    var spans: [(index: Int, span: ClosedRange<CGFloat>?)] = []
     var regular = true
     var mean: CGFloat = 0
     /// Geometric order determines coverage and padding, independently of row order.
@@ -117,7 +115,6 @@ final class CollectionRecords {
         measurements.removeAll(keepingCapacity: true)
         unacknowledged.removeAll(keepingCapacity: true)
         runs.removeAll(keepingCapacity: true)
-        spans.removeAll(keepingCapacity: true)
         regular = true
         var previous: CGFloat?
         var incomplete = false
@@ -166,16 +163,14 @@ final class CollectionRecords {
                 measurements.append(m)
                 if !CollectionHost.acknowledges(row, m) { unacknowledged.append(m) }
             }
-            spans.append((row.index, record.span))
             guard let span = record.span else { regular = false; continue }
             if let previous, span.lowerBound < previous { regular = false }
             previous = span.upperBound
             total += span.upperBound - span.lowerBound; count += 1
             if let last = runs.last, span.lowerBound <= last.end + 0.5 {
                 runs[runs.count - 1].end = max(last.end, span.upperBound)
-                runs[runs.count - 1].last = row.index
             } else {
-                runs.append(Run(start: span.lowerBound, end: span.upperBound, first: row.index, last: row.index))
+                runs.append(Run(start: span.lowerBound, end: span.upperBound))
             }
         }
         mean = count > 0 ? total / CGFloat(count) : 0
@@ -218,25 +213,18 @@ final class CollectionRecords {
         changed = incomplete || fixedPending
         port = nil
     }
-    func reach(from edge: CGFloat, forward: Bool) -> (edge: CGFloat, index: Int?) {
-        if regular {
-            let run = forward ? runs.first { $0.start <= edge + 0.5 && $0.end >= edge }
-                : runs.last { $0.end >= edge - 0.5 && $0.start <= edge }
-            return (forward ? run?.end ?? edge : run?.start ?? edge, forward ? run?.last : run?.first)
-        }
-        var reached = edge, index: Int?
+    /// How far the covered run at `edge` reaches toward `forward`'s end, and whether it reaches the list's end there.
+    /// The run is the coverage's (`covers`), so the fixed lead and trail cover with the rows they adjoin.
+    func reach(from edge: CGFloat, forward: Bool) -> (edge: CGFloat, end: Bool) {
+        guard let coverage else { return (edge, false) }
         if forward {
-            for row in spans {
-                guard let span = row.span, span.lowerBound <= reached + 0.5, span.upperBound >= reached else { continue }
-                reached = span.upperBound; index = row.index
-            }
-        } else {
-            for row in spans.reversed() {
-                guard let span = row.span, span.upperBound >= reached - 0.5, span.lowerBound <= reached else { continue }
-                reached = span.lowerBound; index = row.index
-            }
+            let start = coverage.first ? max(edge, coverage.start) : edge
+            guard let run = coverage.runs.first(where: { $0.lowerBound <= start + 0.5 && $0.upperBound >= start }) else { return (edge, false) }
+            return (run.upperBound, coverage.last && run.upperBound >= coverage.end - 0.5)
         }
-        return (reached, index)
+        let start = coverage.last ? min(edge, coverage.end) : edge
+        guard let run = coverage.runs.last(where: { $0.upperBound >= start - 0.5 && $0.lowerBound <= start }) else { return (edge, false) }
+        return (run.lowerBound, coverage.first && run.lowerBound <= coverage.start + 0.5)
     }
 
 }

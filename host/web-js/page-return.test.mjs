@@ -1348,3 +1348,131 @@ button "ReplacePush" press=replaceAndPush position="fixed" top=0 left=0 testId="
     expect([engine, await settled()]).toEqual([engine, ['/redirected', 450]]);
   });
 }, 120000);
+
+// A top-only stack keyed by `e.name` (named routes) rebuilds its scroller on Back and Forward; both document-scroll.js
+// and fragment.js match visits via `data-exact-visit` while keeping `navigationKey` for view selection.
+chromeTest('named routes restore document scroll on Back and Forward when the scroller is rebuilt', async () => {
+  const source = `routes nav
+  home "/" render=build activate=idle
+    detail "/detail" render=build activate=idle
+
+component App
+  action open
+    nav = push(nav, path("detail"))
+  action openMid
+    nav = push(nav, "/detail#mid")
+  action back
+    nav = back(nav)
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=top(nav).name navigationBack="back" navigate=follow width="100%" height="100%"
+      for e in stack(nav).slice(-1) key=e.id
+        column navigationKey=e.name position="absolute" inset=0
+          scroll document flex=1 min-height=0 testId=\`scroll-\${e.name}\`
+            text e.name testId="page"
+            column height=800
+            text "Mid" id="mid"
+            column height=2200
+      button "Open" press=open position="fixed" top=0 right=0 testId="open"
+      button "Mid" press=openMid position="fixed" top=0 left=0 testId="open-mid"
+`;
+  await drive(source, { engines: BOTH, restorations: RESTORATIONS }, async ({ page, engine, restoration, settled, scrolled, press }) => {
+    await scrolled(500);
+    await press('open');
+    await page.waitForURL('**/detail');
+    expect([engine, restoration, await settled()]).toEqual([engine, restoration, ['/detail', 0]]);
+    await scrolled(700);
+    await page.goBack();
+    await page.waitForFunction(() => location.pathname === '/', null, { timeout: 5000 });
+    expect([engine, restoration, await settled()]).toEqual([engine, restoration, ['/', 500]]);
+    await page.goForward();
+    await page.waitForFunction(() => location.pathname === '/detail', null, { timeout: 5000 });
+    expect([engine, restoration, await settled()]).toEqual([engine, restoration, ['/detail', 700]]);
+    await page.goBack();
+    await page.waitForFunction(() => location.pathname === '/', null, { timeout: 5000 });
+    await settled();
+    await press('open-mid');
+    await page.waitForFunction(() => location.pathname + location.hash === '/detail#mid', null, { timeout: 5000 });
+    const midTop = await settled(() => Math.round(document.getElementById('mid')?.getBoundingClientRect().top ?? -999));
+    expect([engine, restoration, Math.abs(midTop) <= 2]).toEqual([engine, restoration, true]);
+  });
+}, 120000);
+
+// A kept scroller shown again by a return merges its own place into Return.place so leaving while the return waits
+// keeps that place for a later return; showing a kept scroller without a return drops Own so a later return does not
+// jump back to an earlier offset.
+chromeTest('a kept scroller return left while waiting keeps its own place, and a non-return re-show drops Own', () => withHeldData(async (files, data) => {
+  const source = app({
+    stack: 'stack(nav)',
+    members: `resource note = note(top(nav).name) as shape string else empty()
+state showFeed = true
+state fresh = false
+action toggleFeed
+  showFeed = not showFeed
+action open
+  nav = push(nav, path("detail"))
+action toMid
+  nav = push(nav, "/#mid")
+action rebuild
+  fresh = true`,
+    follow: `if url == "/"
+  showFeed = true
+nav = go(nav, url)`,
+    content: `if e.name == "home"
+  if not fresh
+    scroll document=showFeed flex=1 min-height=0 display=(showFeed ? "block" : "none") testId="home-feed"
+      text note testId="note"
+      column height=700
+      text "Mid" id="mid"
+      column height=(note == "home" ? 1300 : 10)
+    if not showFeed
+      scroll document flex=1 min-height=0 testId="home-alt"
+        column height=900
+  if fresh
+    scroll document flex=1 min-height=0 testId="home-fresh"
+      text note testId="note-fresh"
+      column height=2000
+if e.name == "detail"
+  scroll document flex=1 min-height=0 testId="detail-scroll"
+    text note testId="detail-note"
+    column height=1200`,
+    fixed: `button "Toggle" press=toggleFeed position="fixed" top=0 left=0 testId="toggle"
+button "Open" press=open position="fixed" top=0 left=80 testId="open"
+button "Mid" press=toMid position="fixed" top=0 left=150 testId="mid-btn"
+button "Fresh" press=rebuild position="fixed" top=0 right=0 testId="fresh"`,
+  });
+  await drive(source, { files, ready: tall }, async ({ page, engine, scrolled, press }) => {
+    // 1. Showing a kept scroller again without a return drops Own so a later same-visit Back uses the entry's place.
+    await scrolled(600);
+    await press('toggle');
+    await page.waitForFunction(() => !!document.querySelector('[data-testid="home-alt"]'), null, { timeout: 5000 });
+    await press('toggle');
+    await page.waitForFunction(() => !document.querySelector('[data-testid="home-alt"]') && scrollY === 600, null, { timeout: 5000 });
+    await scrolled(150);
+    await press('mid-btn');
+    await page.waitForFunction(() => location.hash === '#mid', null, { timeout: 5000 });
+    await page.goBack();
+    await page.waitForFunction(() => location.pathname === '/' && !location.hash && scrollY === 150, null, { timeout: 5000 }).catch(() => {});
+    expect([engine, 'non-return', await page.evaluate(() => [location.pathname, location.hash, scrollY])]).toEqual([engine, 'non-return', ['/', '', 150]]);
+
+    // 2. Leave Home while its kept scroller's return waits for data: sample() keeps the kept scroller's own place (480)
+    // instead of the entry's prior place (0 from home-alt), so a later return with a rebuilt scroller lands at 480.
+    await scrolled(480);
+    await press('toggle');
+    await page.waitForFunction(() => !!document.querySelector('[data-testid="home-alt"]'), null, { timeout: 5000 });
+    await scrolled(0);
+    await press('open');
+    await page.waitForFunction(() => location.pathname === '/detail' && document.querySelector('[data-testid="detail-note"]')?.textContent === 'detail', null, { timeout: 5000 });
+    data.hold();
+    await page.goBack();
+    await page.waitForFunction(() => location.pathname === '/' && document.documentElement.scrollHeight < 1000, null, { timeout: 5000 });
+    await page.goForward();
+    await page.waitForFunction(() => location.pathname === '/detail', null, { timeout: 5000 });
+    await press('fresh');
+    data.release();
+    await page.goBack();
+    await page.waitForFunction(() => location.pathname === '/' && !!document.querySelector('[data-testid="home-fresh"]') && scrollY === 480, null, { timeout: 5000 }).catch(() => {});
+    expect([engine, 'waiting-kept', await page.evaluate(() => [location.pathname, scrollY])]).toEqual([engine, 'waiting-kept', ['/', 480]]);
+  });
+}), 120000);

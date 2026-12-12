@@ -4,6 +4,9 @@
 //! at. Android's reader aims its fling with them ([`Presenter::reader_snaps`],
 //! `Scrolling.kt`'s `snapRest`); a desktop wheel snaps here (`wheel.rs`).
 //! Apple's is `host/apple/Sources/ExactKit/ScrollSnap.swift`.
+mod carry;
+
+use self::carry::AreaLayout;
 use super::reveal::Geometry;
 use super::*;
 use exact_kernel::id::IdSet;
@@ -34,6 +37,44 @@ struct AxisLayout {
     release: Option<(f32, f32)>,
     absent: Option<Stamp>,
     preferred: Option<ViewId>,
+    // What the areas were read from, when they were read from the last paint.
+    layout: Option<AreaLayout>,
+}
+
+/// The nodes that declare a snap area of `node` along an axis: each with its
+/// alignment, whether a snap stops at it, and its `scroll-margin` there. A
+/// nested scroll container captures its own.
+fn area_nodes(
+    kernel: &exact_kernel::Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    vertical: bool,
+) -> Vec<(ViewId, SnapAlign, bool, [f32; 2])> {
+    let mut found = Vec::new();
+    let mut walk: Vec<ViewId> = node.children();
+    while let Some(c) = walk.pop() {
+        let Some(n) = kernel.node(c) else { continue };
+        if n.style.display == Display::None {
+            continue;
+        }
+        if let Some(align) = n.style.scroll_snap_align.along(vertical) {
+            let m = &n.style.rare;
+            let grow = if vertical {
+                [&m.scroll_margin_top, &m.scroll_margin_bottom]
+            } else {
+                [&m.scroll_margin_left, &m.scroll_margin_right]
+            }
+            .map(|d| d.at_basis(&kernel.env_of(c), 0.0));
+            let stop = n.style.scroll_snap_stop == exact_kernel::ScrollSnapStop::Always;
+            found.push((c, align, stop, grow));
+        }
+        let (ox, oy) = effective_overflow(&n);
+        // `hidden` is a scroll container; `clip` is not (CSS Overflow 3 §3.1).
+        let owns = |o| matches!(o, Overflow::Scroll | Overflow::Auto | Overflow::Hidden);
+        if !owns(ox) && !owns(oy) {
+            walk.extend(n.children());
+        }
+    }
+    found
 }
 
 impl AxisLayout {
@@ -45,6 +86,7 @@ impl AxisLayout {
             clamped: None,
             release: None,
             absent: None,
+            layout: None,
         }
     }
 
@@ -58,12 +100,20 @@ impl AxisLayout {
         self.area_at(self.before_clamp(current))
     }
 
+    fn rested_for(&self, current: f32, rank: impl Fn(ViewId) -> usize) -> Option<(ViewId, f32)> {
+        self.area_at_for(self.before_clamp(current), rank)
+    }
+
     fn area_at(&self, at: f32) -> Option<(ViewId, f32)> {
+        self.area_at_for(at, |_| usize::MAX)
+    }
+
+    fn area_at_for(&self, at: f32, rank: impl Fn(ViewId) -> usize) -> Option<(ViewId, f32)> {
         self.snap
             .areas
             .iter()
             .filter(|a| a.id != 0 && at >= a.from - 0.5 && at <= a.to + 0.5)
-            .min_by_key(|a| Some(a.id) != self.preferred)
+            .min_by_key(|a| (rank(a.id), Some(a.id) != self.preferred))
             .map(|a| (a.id, at))
     }
 }
@@ -462,14 +512,7 @@ impl<D: DataSource> Presenter<D> {
                 if !owns(x) && !owns(y) {
                     return None;
                 }
-                let mut at = Some(node);
-                while let Some(n) = at {
-                    if n.style.display == Display::None {
-                        return None;
-                    }
-                    at = n.parent.and_then(|id| kernel.node(id));
-                }
-                Some(node.id)
+                self.displayed(node.id).then_some(node.id)
             })
             .collect()
     }
@@ -490,7 +533,20 @@ impl<D: DataSource> Presenter<D> {
                         .node(id)
                         .is_some_and(|n| n.style.scroll_snap_type.mandatory())
                         || axis.rested(if vertical { at.1 } else { at.0 }).is_some())
+                    && self.drawn(id)
             })
+    }
+
+    /// Whether neither `id` nor anything around it is `display: none`.
+    fn displayed(&self, id: ViewId) -> bool {
+        let kernel = self.host.kernel();
+        std::iter::successors(kernel.node(id), |n| kernel.node(n.parent?))
+            .all(|n| n.style.display != Display::None)
+    }
+
+    /// Whether a paint draws `id`. A scroller it does not draw has no boxes to read.
+    fn drawn(&self, id: ViewId) -> bool {
+        !self.host.route_hidden_but(id, &self.stage_shows()) && self.displayed(id)
     }
 
     /// Read the new picture's boxes before drawing it. Input still addresses the
@@ -527,9 +583,27 @@ impl<D: DataSource> Presenter<D> {
             let model = self.snap_model_target(id);
             let at = model.unwrap_or_else(|| self.scroll_of(id));
             let current = if vertical { at.1 } else { at.0 };
+            let focus = self.focus;
+            let focus_rank = |area: ViewId| -> usize {
+                let Some(mut cur) = focus else {
+                    return usize::MAX;
+                };
+                let kernel = self.host.kernel();
+                let mut depth = 0usize;
+                loop {
+                    if cur == area {
+                        return depth;
+                    }
+                    let Some(parent) = kernel.node(cur).and_then(|n| n.parent) else {
+                        return usize::MAX;
+                    };
+                    cur = parent;
+                    depth += 1;
+                }
+            };
             let rested = old
                 .filter(|_| model.is_none())
-                .and_then(|a| a.rested(current));
+                .and_then(|a| a.rested_for(current, focus_rank));
             if rested.is_none()
                 && !self
                     .host
@@ -561,10 +635,9 @@ impl<D: DataSource> Presenter<D> {
                     next.0 = to;
                 }
             }
-            self.snap_layout.axes.insert(
-                (id, vertical),
-                AxisLayout::new(stamp, snap, rested.map(|r| r.0)),
-            );
+            let mut axis = AxisLayout::new(stamp, snap, rested.map(|r| r.0));
+            axis.layout = self.painted_area_layout(id, vertical);
+            self.snap_layout.axes.insert((id, vertical), axis);
         }
         for (id, to) in moves {
             let from = self.scroll_of(id);
@@ -647,9 +720,9 @@ impl<D: DataSource> Presenter<D> {
                         .axes
                         .get(&(id, vertical))
                         .and_then(|a| a.preferred);
-                    self.snap_layout
-                        .axes
-                        .insert((id, vertical), AxisLayout::new(stamp, snap, preferred));
+                    let mut axis = AxisLayout::new(stamp, snap, preferred);
+                    axis.layout = self.painted_area_layout(id, vertical);
+                    self.snap_layout.axes.insert((id, vertical), axis);
                 }
             }
         }
@@ -695,29 +768,7 @@ impl<D: DataSource> Presenter<D> {
             r.scroll_padding_bottom.clone(),
             r.scroll_padding_left.clone(),
         ];
-        // The area walk: a nested scroll container captures its own areas.
-        let mut found = Vec::new();
-        let mut walk: Vec<ViewId> = node.children();
-        while let Some(c) = walk.pop() {
-            let Some(n) = kernel.node(c) else { continue };
-            if let Some(align) = n.style.scroll_snap_align.along(vertical) {
-                let m = &n.style.rare;
-                let grow = if vertical {
-                    [&m.scroll_margin_top, &m.scroll_margin_bottom]
-                } else {
-                    [&m.scroll_margin_left, &m.scroll_margin_right]
-                }
-                .map(|d| d.at_basis(&kernel.env_of(c), 0.0));
-                let stop = n.style.scroll_snap_stop == exact_kernel::ScrollSnapStop::Always;
-                found.push((c, align, stop, grow));
-            }
-            let (ox, oy) = effective_overflow(&n);
-            // `hidden` is a scroll container; `clip` is not (CSS Overflow 3 §3.1).
-            let owns = |o| matches!(o, Overflow::Scroll | Overflow::Auto | Overflow::Hidden);
-            if !owns(ox) && !owns(oy) {
-                walk.extend(n.children());
-            }
-        }
+        let found = area_nodes(kernel, &node, vertical);
         let mandatory = kind.mandatory();
         let limits = self.collection_scroll_limits();
         let bounds = if geometry == Geometry::Current {
@@ -823,20 +874,25 @@ impl<D: DataSource> Presenter<D> {
     }
 
     fn wheel_snap_preempted(&self, id: ViewId) -> bool {
-        let inside = |node| node == id || self.is_inside(node, id);
         self.pending_model_scroll(id).is_some()
             || self.gliding(id)
             || self.zoom_animating(id)
             || self.scroll_held(id)
-            || self
-                .control_contact
-                .is_some_and(|(node, _, _)| inside(node))
             || self.brush.scrollbars.drag.is_some_and(|(key, _, _)| {
                 self.host
                     .kernel()
                     .node_by_key(key)
                     .is_some_and(|n| n.id == id)
             })
+    }
+
+    /// A plain press inside the scroller defers settlement until release so a
+    /// click without a drag never drops a pending snap run or yanks under the
+    /// held pointer.
+    fn wheel_snap_paused(&self, id: ViewId) -> bool {
+        let inside = |node| node == id || self.is_inside(node, id);
+        self.control_contact
+            .is_some_and(|(node, _, _)| inside(node))
             || !self.reader_dragging()
                 && [self.contact_hit(), self.pointer_held]
                     .into_iter()
@@ -912,7 +968,7 @@ impl<D: DataSource> Presenter<D> {
     pub(crate) fn wheel_snap_due(&self) -> Option<f64> {
         self.wheel_snap
             .iter()
-            .filter(|(&id, w)| self.wheel_snap_valid(id, w))
+            .filter(|(&id, w)| self.wheel_snap_valid(id, w) && !self.wheel_snap_paused(id))
             .map(|(_, w)| w.due)
             .reduce(f64::min)
     }
@@ -984,7 +1040,8 @@ impl<D: DataSource> Presenter<D> {
         if fine.0 || fine.1 {
             let due = self.wheel_now() + WHEEL_SNAP_QUIET_MS;
             let act = self.host.in_act();
-            let next = match active {
+            let glide_axes = self.glides.moving_axes(id);
+            let mut next = match active {
                 Some(w) => WheelSnap {
                     key,
                     start: (
@@ -1044,6 +1101,22 @@ impl<D: DataSource> Presenter<D> {
                     act,
                 },
             };
+            // Stopping a glide on one snapping axis because a fine tick arrived
+            // on the other must keep the interrupted axis in the pending settle.
+            if axes.0 && glide_axes.0 && !next.moved.0 {
+                next.moved.0 = true;
+                next.touchpad.0 = true;
+                next.start.0 = rests.0;
+                next.min.0 = rests.0;
+                next.max.0 = rests.0;
+            }
+            if axes.1 && glide_axes.1 && !next.moved.1 {
+                next.moved.1 = true;
+                next.touchpad.1 = true;
+                next.start.1 = rests.1;
+                next.min.1 = rests.1;
+                next.max.1 = rests.1;
+            }
             self.wheel_snap.insert(id, next);
             (rests, true)
         } else if let Some(mut w) = active.filter(|_| !snapped_notch) {
@@ -1077,7 +1150,7 @@ impl<D: DataSource> Presenter<D> {
                 self.wheel_snap.remove(&id);
                 continue;
             }
-            if w.due > self.wheel_now() {
+            if self.wheel_snap_paused(id) || w.due > self.wheel_now() {
                 continue;
             }
             let at = self.scroll_of(id);

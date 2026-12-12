@@ -2,6 +2,7 @@
 // foot, a box an arrangement can take (ContentOwnersIOSTests).
 routes nav
   start "/"
+  row "/row"
 
 component OwnerPanes
   view
@@ -10,8 +11,19 @@ component OwnerPanes
         column navigationKey=`${e.id}` testId="route" position="absolute" inset=0 display="flex" flex-direction="column"
           header
             text "Panes" role="heading" aria-level=2
-          column testId="panes" flex=1 min-height=0 display="flex" flex-direction="row"
-            for pane in ["first", "second"] key = pane
-              scroll testId=`pane-${pane}` flex=1 min-width=0 min-height=0 height="100%" overflow-x="hidden"
-                text `${pane} top` testId=`${pane}-top`
-                column height=1600
+          if e.name == "row"
+            row flex=1 min-height=0 display="flex" flex-direction="row"
+              column testId="rail" width=120 min-height=0 display="flex" flex-direction="column" justify-content="flex-end"
+                button testId="rail-bottom"
+                  text "Save"
+              column testId="row-panes" flex=1 min-width=0 min-height=0 display="flex" flex-direction="row"
+                for pane in ["first", "second"] key = pane
+                  scroll testId=`row-pane-${pane}` flex=1 min-width=0 min-height=0 height="100%" overflow-x="hidden"
+                    text `${pane} top` testId=`row-${pane}-top`
+                    column height=1600
+          else
+            column testId="panes" flex=1 min-height=0 display="flex" flex-direction="row"
+              for pane in ["first", "second"] key = pane
+                scroll testId=`pane-${pane}` flex=1 min-width=0 min-height=0 height="100%" overflow-x="hidden"
+                  text `${pane} top` testId=`${pane}-top`
+                  column height=1600

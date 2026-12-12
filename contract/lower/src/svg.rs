@@ -7,7 +7,8 @@
 //! `keyframes Name` lowers to one plan row of CSS text; `animation` and its
 //! longhands lower to one `animation` row per node, composed here; an SVG
 //! element may sit only in an `svg` or `g`, takes only what applies to it,
-//! and handles `press` and `hover` on rendering elements (LLP 1055.000 D17).
+//! and handles `press`, `hover`, `focus`, `blur` and `tabindex` on rendering
+//! elements (LLP 1055.000 D17).
 
 use crate::{err, tags, values, LowerError, Lowerer};
 use contract_syntax::{Attr, BinOp, Expr, File, Span, TemplatePart};
@@ -412,7 +413,7 @@ impl Lowerer<'_> {
                         errors.push(LowerError {
                             id: "lower-keyframe-property",
                             message: format!(
-                                "`{}` cannot animate: keyframes take opacity, translate, scale, rotate, clip-path, stroke-dashoffset, r, cx, cy, x, y, rx, ry, color, background-color, border-color and its sides, -exact-tint-color, box-shadow, fill, stroke, font-weight, font-stretch, font-variation-settings and animation-timing-function (LLP 1055.000 D6, D15; LLP 1062 D9; LLP 1019 §13 D10; LLP 1003.003 D4)",
+                                "`{}` cannot animate: keyframes take opacity, translate, scale, rotate, transform, clip-path, stroke-dashoffset, r, cx, cy, x, y, rx, ry, color, background-color, border-color and its sides, -exact-tint-color, box-shadow, fill, stroke, font-weight, font-stretch, font-variation-settings and animation-timing-function (LLP 1055.000 D5, D6, D15; LLP 1062 D9; LLP 1019 §13 D10; LLP 1003.003 D4)",
                                 a.name
                             ),
                             span: a.span,
@@ -464,6 +465,26 @@ impl Lowerer<'_> {
                             });
                             continue;
                         }
+                    };
+                    let value = if a.name == "transform" {
+                        match crate::box_transform::validate_literal(&value) {
+                            Ok(normalized) => normalized.unwrap_or(value),
+                            Err(clause) => {
+                                ok = false;
+                                errors.push(LowerError {
+                                    id: "lower-keyframes",
+                                    message: format!(
+                                        "`transform=\"{value}\"` in `keyframes {}`: {}; here {clause}",
+                                        decl.name,
+                                        crate::vocab::BOX_TRANSFORM_REFUSAL
+                                    ),
+                                    span: a.span,
+                                });
+                                continue;
+                            }
+                        }
+                    } else {
+                        value
                     };
                     let hint = crate::style_names::renamed_token(&value, rows)
                         .map(|(old, new)| format!("`{old}` is spelled `{new}` (LLP 1081)"))
@@ -872,7 +893,7 @@ fn check_svg_attrs_with(
         }
         if a.name == "clip-path"
             && !element
-            && matches!(&a.value, Expr::Str(v, _) if v.trim_start().starts_with("url("))
+            && matches!(&a.value, Expr::Str(v, _) if v.trim_start().get(..4).is_some_and(|head| head.eq_ignore_ascii_case("url(")))
         {
             return err(
                 "lower-attr-value",
@@ -1368,5 +1389,23 @@ pub(crate) fn animation_reason(e: &exact_kernel::StyleValueError, value: &Expr) 
             Animations::parse(t).err().map(|e| e.to_string())
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod clip_case_tests {
+    #[test]
+    fn uppercase_url_clip_path_on_box_is_refused_with_svg_message() {
+        let src = "component App\n  view\n    box clip-path=\"URL(#mask)\"\n";
+        let file = contract_syntax::parse(src).unwrap();
+        let checked = contract_types::check(&file, crate::tags::style).unwrap();
+        let analysis = contract_analyze::check(&checked).unwrap();
+        let err = crate::lower(&checked, &analysis, None).unwrap_err();
+        assert_eq!(err.id, "lower-attr-value");
+        assert!(
+            err.message.contains("clips SVG elements"),
+            "{}",
+            err.message
+        );
     }
 }

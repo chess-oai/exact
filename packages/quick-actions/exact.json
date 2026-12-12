@@ -35,20 +35,20 @@
       "send": "setAppShortcuts",
       "options": { "shortcuts": "ShortcutItem[]" },
       "answers": null,
-      "substitute": { "shortcuts": "set", "unsupported": ["web", "linux", "tvos"] }
+      "substitute": { "shortcuts": "set", "unsupported": ["web", "linux", "tvos", "watchos", "visionos", "terminal"] }
     },
     {
       "send": "clearAppShortcuts",
       "options": {},
       "answers": null,
-      "substitute": { "shortcuts": "clear", "unsupported": ["web", "linux", "tvos"] }
+      "substitute": { "shortcuts": "clear", "unsupported": ["web", "linux", "tvos", "watchos", "visionos", "terminal"] }
     },
     {
       "send": "requestPinShortcut",
       "origin": "app",
       "options": { "shortcut": "ShortcutItem" },
       "answers": "PinShortcutResult",
-      "substitute": { "shortcuts": "pin", "unsupported": ["web", "linux", "windows", "ios", "macos", "tvos"] }
+      "substitute": { "shortcuts": "pin", "unsupported": ["web", "linux", "windows", "ios", "macos", "tvos", "watchos", "visionos", "terminal"] }
     }
   ]
 }

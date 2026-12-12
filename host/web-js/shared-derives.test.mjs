@@ -185,7 +185,7 @@ for (const stateful of [false, true]) {
     if (stateful) source = source.replace('  derive label', '  state suffix = "!"\n  derive label').replace('value + "!"', 'value + suffix');
     await pageFor(source, async (page, js) => {
       // The wrapper belongs to the owning arm, before its deeper when arm.
-      expect(js).toMatch(/(?:p|\(p\))=>\{(?:const \$a\d+=\{\};)?const d_L\d+_\d+=\$atRead\(\$budget=>/);
+      expect(js).toMatch(/(?:p|\(p\))=>\{(?:const \$a\d+=\{\};)?const d_L\d+_\d+=childMemo\(\(\)=>/);
       expect(await page.locator('#exact-root').textContent()).toContain('first!');
       expect(await page.locator('#exact-root').textContent()).toContain('a!');
       await page.getByTestId('change').click();
@@ -257,7 +257,7 @@ test('a compiled row call limit names its LoadDerive pc', async () => {
   await pageFor(readFileSync(resolve(corpus, 'call-limit.contract'), 'utf8'), async page => {
     const logs = await page.evaluate(async () => [...(await import('/rt.js')).journal]);
     const traps = logs.filter(line => line.includes(' trapped ')).map(line => line.replace(/^t=\S+ /, ''));
-    expect(traps).toEqual(['site 0: text trapped Trap(CallLimit { pc: 19 }): past the 65,536 derive calls one evaluation may take; unset']);
+    expect(traps).toEqual(['site 0: text trapped Trap(CallLimit { pc: 10 }): past the 65,536 derive calls one evaluation may take; unset']);
     expect(await page.getByTestId('last').textContent()).toBe('');
   });
 }, 60000);
@@ -963,4 +963,173 @@ component App
     await page.getByTestId('detail-body').waitFor({ state: 'detached' });
     expect(await page.getByTestId('home-name').textContent()).toBe('on home');
   }, ['--sites', '--dev-reload']);
+}, 60000);
+
+test('issue #2783: child derives cache across repeated action and view reads without trapping', async () => {
+  const source = `component Repro
+  state n = 25000
+  action shrink
+    n = 30
+  view
+    column
+      button "Shrink" testId="shrink" press=shrink
+      Counter(n=n)
+
+component Counter
+  props
+    n: number
+  state out = 0
+  derive total = range(n).filter(i => i % 3 == 0).length
+  action once
+    out = total
+  action thrice
+    out = total + total + total
+  view
+    column
+      button "Read once" testId="once" press=once
+      button "Read three times" testId="thrice" press=thrice
+      text \`\${out}\` testId="out"
+`;
+  await pageFor(source, async (page, js) => {
+    expect(js).toContain('childMemo(');
+    expect(js).not.toContain('$atRead(');
+    expect(js.split('x_range(')).toHaveLength(2);
+
+    const consoleErrors = [];
+    page.on('console', msg => { if (msg.type() === 'error') consoleErrors.push(msg.text()); });
+
+    expect(await page.getByTestId('out').textContent()).toBe('0');
+    await page.getByTestId('once').click();
+    expect(await page.getByTestId('out').textContent()).toBe('8334');
+    await page.getByTestId('thrice').click();
+    expect(await page.getByTestId('out').textContent()).toBe('25002');
+
+    await page.getByTestId('shrink').click();
+    await page.getByTestId('once').click();
+    expect(await page.getByTestId('out').textContent()).toBe('10');
+    await page.getByTestId('thrice').click();
+    expect(await page.getByTestId('out').textContent()).toBe('30');
+
+    const logs = await page.evaluate(async () => [...(await import('/rt.js')).journal]);
+    expect(logs.filter(line => line.includes('refused') || line.includes('trapped'))).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+}, 60000);
+
+test('child derives inside if arms and for rows cache per instance and recover after traps', async () => {
+  const source = `shape Entry
+  id: string
+  n: number
+
+component App
+  state show = false
+  state hiddenN = -1
+  state trapN = 5
+  state rows = [Entry(id="r1", n=25000), Entry(id="r2", n=24000)]
+  action showArm
+    hiddenN = 25000
+    show = true
+  action breakTrap
+    trapN = -1
+  action restoreTrap
+    trapN = 5
+  action shrinkSecond
+    rows = rows.map(r => r.id == "r2" ? Entry(id="r2", n=30) : r)
+  view
+    column
+      button "Show" testId="show" press=showArm
+      button "Break" testId="break" press=breakTrap
+      button "Restore" testId="restore" press=restoreTrap
+      button "ShrinkSecond" testId="shrink-second" press=shrinkSecond
+      if show
+        RowCounter(id="arm", n=hiddenN)
+      for row in rows key=row.id
+        RowCounter(id=row.id, n=row.n)
+      Trapper(n=trapN)
+
+component RowCounter
+  props
+    id: string
+    n: number
+  state out = 0
+  derive total = range(n).filter(i => i % 3 == 0).length
+  action thrice
+    out = total + total + total
+  view
+    column
+      text \`\${total} \${total} \${total}\` testId=\`view-\${id}\`
+      text \`\${out}\` testId=\`out-\${id}\`
+      button "Thrice" testId=\`thrice-\${id}\` press=thrice
+
+component Trapper
+  props
+    n: number
+  derive count = range(n).length
+  view
+    text \`\${count}\` testId="trap-count"
+`;
+  await pageFor(source, async page => {
+    expect(await page.getByTestId('view-r1').textContent()).toBe('8334 8334 8334');
+    expect(await page.getByTestId('view-r2').textContent()).toBe('8000 8000 8000');
+    expect(await page.getByTestId('trap-count').textContent()).toBe('5');
+
+    await page.getByTestId('thrice-r1').click();
+    await page.getByTestId('thrice-r2').click();
+    expect(await page.getByTestId('out-r1').textContent()).toBe('25002');
+    expect(await page.getByTestId('out-r2').textContent()).toBe('24000');
+
+    await page.getByTestId('show').click();
+    expect(await page.getByTestId('view-arm').textContent()).toBe('8334 8334 8334');
+    await page.getByTestId('thrice-arm').click();
+    expect(await page.getByTestId('out-arm').textContent()).toBe('25002');
+
+    await page.getByTestId('shrink-second').click();
+    expect(await page.getByTestId('view-r2').textContent()).toBe('10 10 10');
+    await page.getByTestId('thrice-r2').click();
+    expect(await page.getByTestId('out-r2').textContent()).toBe('30');
+
+    await page.getByTestId('break').click();
+    expect(await page.getByTestId('trap-count').textContent()).toBe('');
+    await page.getByTestId('restore').click();
+    expect(await page.getByTestId('trap-count').textContent()).toBe('5');
+
+    const logs = await page.evaluate(async () => [...(await import('/rt.js')).journal]);
+    expect(logs.filter(line => line.includes('refused'))).toEqual([]);
+  });
+}, 60000);
+
+test('sibling arms bind action reads to their own derived values after a remount', async () => {
+  const arms = Array.from({ length: 16 }, (_, i) => `      if show
+        Counter(n=base + ${i})`).join('\n');
+  await pageFor(`component App
+  state show = true
+  state base = 1
+  action toggle
+    show = !show
+  view
+    column
+      button "Toggle" press=toggle testId="toggle"
+${arms}
+
+component Counter
+  props
+    n: number
+  state count = 1
+  derive total = n + count
+  derive next = total + 1
+  action step
+    count = next
+  view
+    button press=step testId=n.toString()
+      text total.toString()
+`, async page => {
+    const first = page.getByTestId('1'), last = page.getByTestId('16');
+    await last.click();
+    expect(await last.textContent()).toBe('34');
+    expect(await first.textContent()).toBe('2');
+    await page.getByTestId('toggle').click();
+    await last.waitFor({ state: 'detached' });
+    await page.getByTestId('toggle').click();
+    expect(await last.textContent()).toBe('17');
+  });
 }, 60000);

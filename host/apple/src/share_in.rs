@@ -96,6 +96,9 @@ impl<D: DataSource> Host<D> {
         // or a prior held step fails, commit its receipts and keep the inbox untouched
         // so Swift applies the batch and retries without deleting or duplicating the share.
         let pre = self.runner.advance_timed(self.now_ms);
+        if let Some(err) = pre.error {
+            return (self.commit(&pre.receipts, Some(format!("{err:?}"))), None);
+        }
         if pre.needs_apply || pre.stopped_on_request {
             return (
                 self.commit(
@@ -104,9 +107,6 @@ impl<D: DataSource> Host<D> {
                 ),
                 None,
             );
-        }
-        if let Some(err) = pre.error {
-            return (self.commit(&pre.receipts, Some(format!("{err:?}"))), None);
         }
         let mut receipts = pre.receipts;
         if inbox.is_some() {
@@ -346,8 +346,8 @@ impl<D: DataSource> Host<D> {
         self.commit(&receipts, error)
     }
 
-    /// Revokes any bound launch and file tokens for `id` (e.g. when a staged
-    /// landing batch was dropped across a carried reload before reveal).
+    /// Revokes any bound launch and file tokens for `id` (e.g. when a landing
+    /// batch was dropped by a carried reload before it applied).
     pub fn revoke_share(&mut self, id: &str, now_ms: f64) -> String {
         self.now_ms = now_ms.max(self.now_ms);
         let mut receipts = Vec::new();
@@ -366,7 +366,7 @@ impl<D: DataSource> Host<D> {
     fn share_temp_dir(&mut self) -> std::path::PathBuf {
         self.app_roots()
             .map(|[_, _, temporary]| temporary)
-            .unwrap_or_else(|| crate::picker::roots()[2].clone())
+            .unwrap_or_else(|| crate::picker::roots_for(self.runner.data_ref().app_id())[2].clone())
     }
 
     fn land(

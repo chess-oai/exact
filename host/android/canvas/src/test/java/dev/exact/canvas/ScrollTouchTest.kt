@@ -542,6 +542,17 @@ class ScrollTouchTest {
         assertEquals(listOf("start 1", "move 1"), Host.told.takeLast(2))
     }
 
+    @Test fun aFingerThatCatchesAFlingDragsAndFlingsBeforeItsAnswer() {
+        // The list hears its snap areas, and has none.
+        down(400f); answer(reply(scroller(1, 0f, max = 100000f)) + IntArray(13) + intArrayOf(8, 0, 0, 0, 0))
+        move(380f); move(340f); move(300f); up(300f)
+        down(400f); Host.told.clear()
+        move(380f); move(340f); move(300f); up(300f)
+        assertEquals(listOf("start 1", "move 1", "move 1", "move 1", "end 1 flings"), Host.told)
+        answer(reply(scroller(1, 0f, max = 100000f)))
+        assertTrue("a late answer leaves the fling alone", view.scrolling().timerActive)
+    }
+
     @Test fun aDragLetGoOfStillRestsWhereItIs() {
         down(400f); answer(reply(scroller(1, 0f)))
         move(380f); move(340f)

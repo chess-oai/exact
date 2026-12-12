@@ -59,6 +59,35 @@ final class ScrollTimelineTests: XCTestCase {
         XCTAssertEqual(card.translatePx.x, 50, accuracy: 1e-3, "another scroller moves nothing it does not drive")
     }
 
+    #if os(macOS)
+    func testScrollingPastAFadeMovesTheContextPreviewWithoutPresentingAgain() throws {
+        let app = try TableFixture(count: 0, table: false, source: """
+        keyframes fade
+          from opacity=0
+          to opacity=1
+        component App
+          view
+            column width=300 height=400
+              column testId="rows" overflow-y="auto" height=200
+                view testId="fade" height=100 flex-shrink=0 animation="fade 1s linear both" animation-timeline="scroll()" animation-range="0px 12px"
+                view id="source" height=20 flex-shrink=0
+                view height=400 flex-shrink=0
+              column testId="panel" position="absolute" width=100 height=20
+                view contextTarget="source" height=20
+        """)
+        defer { app.close() }
+        let panel = try app.node("panel"), fade = try app.node("fade")
+        try scroll(app.list, to: CGPoint(x: 0, y: 20))
+        XCTAssertEqual(fade.alphaValue, 1, accuracy: 1e-3)
+        let passes = app.session.appliedBatches, top = panel.frame.minY
+        try scroll(app.list, to: CGPoint(x: 0, y: 40))
+        XCTAssertEqual(app.session.appliedBatches, passes)
+        XCTAssertEqual(panel.frame.minY, top - 20, accuracy: 1e-3)
+        try scroll(app.list, to: CGPoint(x: 0, y: 6))
+        XCTAssertEqual(fade.alphaValue, 0.5, accuracy: 1e-3)
+    }
+    #endif
+
     /// Sets `scroller`'s offset as a person's scroll does, in CSS px from its content's start; the platform calls
     /// its scroll callback before this returns.
     private func scroll(_ scroller: NodeView, to offset: CGPoint) throws {

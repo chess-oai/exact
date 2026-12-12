@@ -54,6 +54,21 @@ impl<D: DataSource> Host<D> {
         self.commit_into(receipts, error, Batch::new())
     }
 
+    pub(super) fn commit_event(
+        &mut self,
+        receipts: &[Timed],
+        error: Option<String>,
+        strip_prevent: bool,
+        needs_apply: bool,
+    ) -> String {
+        let mut batch = Batch::new();
+        batch.needs_apply = needs_apply;
+        let (mut batch, error) = self.commit_tree_inner(receipts, error, batch, strip_prevent);
+        let arrange = self.arrange_after_commit(&mut batch);
+        self.group_after_commit(&mut batch);
+        self.commit_finish(batch, error.or(arrange))
+    }
+
     pub(super) fn commit_into(
         &mut self,
         receipts: &[Timed],
@@ -72,7 +87,17 @@ impl<D: DataSource> Host<D> {
         &mut self,
         receipts: &[Timed],
         error: Option<String>,
+        batch: Batch,
+    ) -> (Batch, Option<String>) {
+        self.commit_tree_inner(receipts, error, batch, false)
+    }
+
+    fn commit_tree_inner(
+        &mut self,
+        receipts: &[Timed],
+        error: Option<String>,
         mut batch: Batch,
+        strip_prevent: bool,
     ) -> (Batch, Option<String>) {
         let _roles = self.runner.bind_roles(); // Its own, crossing (LLP 1121 stage 5).
         let height_target_error = self.apply_receipts(receipts, &mut batch, true);
@@ -128,6 +153,9 @@ impl<D: DataSource> Host<D> {
         let commands = self.runner.take_commands();
         if !self.holds_told.quit_drain {
             for c in commands {
+                if strip_prevent && c.name == "preventDefault" {
+                    continue;
+                }
                 batch.command(&c.name, &c.args, c.source);
             }
         }
@@ -171,7 +199,12 @@ impl<D: DataSource> Host<D> {
         let mut omitted_gone = IdSet::default();
         let mut omitted_owners = IdSet::default();
         let mut omitted_unknown_owner = false;
+        // A box whose transform carried overflow was destroyed or lost it: the
+        // scrollers it left, which its new parent chain does not reach, re-measure.
+        let mut lost_transform = false;
         let mut handlers = Vec::new();
+        let mut touched_emit = Vec::new();
+        let mut reconcile_fields = Vec::new();
         for t in receipts {
             let r = &t.receipt;
             // Flights capture their leavers before an exit takes them
@@ -182,11 +215,14 @@ impl<D: DataSource> Host<D> {
             }
             for key in &r.destroyed {
                 if let Some(id) = self.keys.remove(key) {
+                    lost_transform |= self.mirror.get(&id).is_some_and(|m| m.overflow_transform);
                     self.ranks.remove(&id);
                     self.flat.potentials.remove(&id);
                     self.flat.paths.remove(&id);
                     self.paint.runs.remove(&id);
                     self.paint.opacities.remove(&id);
+                    self.paint.visibilities.remove(&id);
+                    self.paint.run_visibilities.remove(&id);
                     if let Some((owner, _)) = self.inline_runs.remove(&id) {
                         self.dirty_paragraphs.insert(owner);
                     } else if self.svg.destroyed(id) {
@@ -225,15 +261,18 @@ impl<D: DataSource> Host<D> {
             for key in &r.touched {
                 if let Some(node) = self.runner.kernel().node_by_key(*key) {
                     let id = node.id;
-                    self.update_node(id, node.paragraph_stamp(), batch);
+                    let had = self.mirror.get(&id).is_some_and(|m| m.overflow_transform);
+                    if self.prepare_touched_node(id, node.paragraph_stamp(), batch)
+                        && !touched_emit.contains(&id)
+                    {
+                        touched_emit.push(id);
+                    }
+                    lost_transform |=
+                        had && !self.mirror.get(&id).is_some_and(|m| m.overflow_transform);
                 }
             }
-            if let Some(node) = r
-                .reconcile_field
-                .and_then(|k| self.runner.kernel().node_by_key(k))
-            {
-                let value = exact_kernel::control::bound_field_value(node.props);
-                batch.props(node.id, &[("value", value.into_owned())], &[]);
+            if let Some(k) = r.reconcile_field {
+                reconcile_fields.push(k);
             }
         }
         let empty_owners = IdSet::default();
@@ -289,14 +328,19 @@ impl<D: DataSource> Host<D> {
                 }
             }
             self.emit_children(id, batch);
+            if lost_transform {
+                self.queue_ancestor_scrollers(id);
+            }
         }
         for id in std::mem::take(&mut self.flat.parents) {
             if self.runner.kernel().node(id).is_some() {
                 self.emit_children(id, batch);
+                if lost_transform {
+                    self.queue_ancestor_scrollers(id);
+                }
             }
         }
         self.refresh_flat_paths();
-        self.emit_paragraphs(batch);
         let roots = self.runner.roots();
         if roots != self.roots {
             self.roots = roots.clone();
@@ -355,9 +399,27 @@ impl<D: DataSource> Host<D> {
                 (drag.reconcile_transforms)(self, batch);
             }
         }
-        self.repaint_renewed(&repaint, batch);
         let seek = self.engine.advance(self.engine_time(self.now_ms));
         debug_assert!(seek.is_ok(), "the clock never runs backwards here");
+        for id in touched_emit {
+            self.emit_updated_node(id, None, batch);
+        }
+        self.emit_paragraphs(batch);
+        for key in reconcile_fields {
+            if let Some(node) = self.runner.kernel().node_by_key(key) {
+                // A textarea is sent its value as written: the Markdown editor
+                // keeps its source's CR (LLP 1045), matching `paragraph.rs`.
+                let value = if node.node_type == NodeType::TextInput
+                    && node.props.str(PropId::SemanticTag) == Some("textarea")
+                {
+                    node.props.str(PropId::Value).unwrap_or("").to_owned()
+                } else {
+                    exact_kernel::control::bound_value(node.node_type, node.props).into_owned()
+                };
+                batch.props(node.id, &[("value", value)], &[]);
+            }
+        }
+        self.repaint_renewed(&repaint, batch);
         height_target_error
     }
 
@@ -403,6 +465,7 @@ impl<D: DataSource> Host<D> {
 
     /// Persist, then the presentation after every commit in the batch.
     pub(super) fn commit_finish(&mut self, mut batch: Batch, error: Option<String>) -> String {
+        let _roles = self.runner.bind_roles(); // Its own (LLP 1121 stage 5).
         self.persist();
         self.emit_language(&mut batch);
         if let Some(drag) = self.turn.drag {
@@ -421,6 +484,7 @@ impl<D: DataSource> Host<D> {
         error: Option<String>,
         error_prefix: Option<&str>,
     ) -> (String, bool) {
+        let _roles = self.runner.bind_roles(); // Its own (LLP 1121 stage 5).
         self.persist();
         self.emit_language(&mut batch);
         if let Some(drag) = self.turn.drag {
@@ -428,5 +492,65 @@ impl<D: DataSource> Host<D> {
         }
         self.present(&mut batch, false);
         self.finish_checked(batch, error, error_prefix, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_kernel::MonospaceMeasurer;
+    use exact_runner::{DataError, Event};
+
+    struct NoData;
+    impl DataSource for NoData {
+        fn query(
+            &mut self,
+            source: &str,
+            _: &[exact_plan::Value],
+        ) -> Result<exact_plan::Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+    }
+
+    #[test]
+    fn reconciled_textarea_keeps_raw_cr_and_crlf_while_input_strips_line_breaks() {
+        let app = "component App\n  state body = \"a\\u{000D}\\nb\\u{000D}c\"\n  state line = \"x\\u{000D}\\ny\"\n  action ignore(next: string)\n    body = body\n    line = line\n  view\n    column\n      textarea value=body input=ignore testId=\"ta\"\n      input value=line input=ignore testId=\"inp\"\n";
+        let plan = contract::compile(app).unwrap().encode();
+        let (mut host, _) = Host::boot(
+            &plan,
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            300.0,
+            200.0,
+        )
+        .unwrap();
+        let view = |host: &Host<NoData>, test_id: &str| {
+            let k = host.runner.kernel();
+            k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
+        };
+        let ta = view(&host, "ta");
+        let inp = view(&host, "inp");
+
+        let ta_batch: serde_json::Value =
+            serde_json::from_str(&host.dispatch(ta, Event::Input("edited".into()))).unwrap();
+        let ta_value = ta_batch["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|op| op["op"] == "props" && op["id"] == ta)
+            .and_then(|op| op["set"]["value"].as_str());
+        assert_eq!(ta_value, Some("a\r\nb\rc"));
+
+        let inp_batch: serde_json::Value =
+            serde_json::from_str(&host.dispatch(inp, Event::Input("edited".into()))).unwrap();
+        let inp_value = inp_batch["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|op| op["op"] == "props" && op["id"] == inp)
+            .and_then(|op| op["set"]["value"].as_str());
+        assert_eq!(inp_value, Some("xy"));
     }
 }

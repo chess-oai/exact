@@ -228,8 +228,10 @@ fn an_hdr_surface_gets_an_extended_target_and_its_hosts_headroom() {
         let config = m.instances[&srgb].config.as_ref().unwrap();
         assert_eq!((config.width, config.height), (size, size * 3 / 2));
         let (capture, _) = m.readback(srgb, &f).unwrap();
-        assert_eq!((capture.width, capture.height), (16, 24));
-        assert!(capture.at(8, 12)[..3].iter().all(|c| c.abs_diff(188) <= 1));
+        assert_eq!((capture.width, capture.height), (size, size * 3 / 2));
+        assert!(capture.at(size / 2, size * 3 / 4)[..3]
+            .iter()
+            .all(|c| c.abs_diff(188) <= 1));
     }
     drop(m);
     drop(layers);

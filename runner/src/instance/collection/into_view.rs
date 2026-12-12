@@ -375,6 +375,7 @@ impl Collection {
     /// waits for the reader's scroll rides the scroll's reports.
     pub(super) fn asks_report(&self) -> bool {
         self.pending
+            || self.visible_range.pending
             || (self.at_end && self.index.len() > 0)
             || self.port_unknown
             || (self.target.is_some() && !self.request_waits())

@@ -191,20 +191,36 @@ theorem StoreOK.applyRowWrites {p : Program} {rows : List RowId} :
         exact h _ _ hm'
     · exact h
 
-/-- What settlement reads, in an environment whose root slots outside
-`lifted p` are present and of their types: `EnvOK` for `settleScope p`. -/
-theorem settleEnvOK {p : Program} (hp : WellTyped p) {slots : List (String × Value)} {now : F64}
+/-- What boot's first settlement reads, in an environment whose root slots outside
+`lifted p` are present and of their types: `SettleHyps` with `lateReady = false`. -/
+theorem settleEnvOK_early {p : Program} (hp : WellTyped p) {slots : List (String × Value)} {now : F64}
     (hpres : ∀ x, lifted p x = false → ((∃ st ∈ p.states, st.name = x ∧ st.owner = .none) ∨
       ∃ m ∈ p.mutations, m.name = x) → x ∈ slots.map (·.1))
     (hslots : ∀ x v, (x, v) ∈ slots → lifted p x = false → ValTy p v (slotTy p x)) :
-    SettleHyps p (settleScope p) slots now := by
-  refine ⟨⟨hp.fns, hp.routeShapes⟩, fun d hd => ?_, fun r hr => (hp.resources r hr).imp fun _ h => h.1,
-    hp.resourceGates, fun st hst => ?_⟩
-  · exact hp.derives d hd
+    SettleHyps p slots now false := by
+  refine ⟨⟨hp.fns, hp.routeShapes⟩, fun d hd => hp.derives d hd,
+    fun r hr hown _ => (hp.resources r hr hown).imp fun _ h => h.1, hp.resourceEachRoot,
+    fun r hr hown _ => hp.resourceGates r hr hown, fun st hst => ?_, fun h => nomatch h⟩
   have := envOKE_gen (E := Legit) (L := lifted p)
     (env := { prog := p, slots, derives := st.derives, resources := st.resources, now, idle := st.idle })
     hp (fun _ h _ => h) rfl hpres hslots RowsOK.nil hst (.inl trivial)
   exact ⟨this.1, fun x t hx => GoodR.of_goodW (this.2.1 x t hx)⟩
+
+/-- What settlement reads once the late slots exist: `SettleHyps` with `lateReady = true`. -/
+theorem settleEnvOK {p : Program} (hp : WellTyped p) {slots : List (String × Value)} {now : F64}
+    (hpres : SlotsPresent p slots) (hs : SlotsOK p slots) :
+    SettleHyps p slots now true := by
+  refine ⟨⟨hp.fns, hp.routeShapes⟩, fun d hd => hp.derives d hd,
+    fun r hr hown _ => (hp.resources r hr hown).imp fun _ h => h.1, hp.resourceEachRoot,
+    fun r hr hown _ => hp.resourceGates r hr hown, fun st hst => ?_, fun _ st hst => ?_⟩
+  · have := envOKE_gen (E := Legit) (L := lifted p)
+      (env := { prog := p, slots, derives := st.derives, resources := st.resources, now, idle := st.idle })
+      hp (fun _ h _ => h) rfl (hpres.of _) (fun _ _ hx _ => hs.valTy hp hx) RowsOK.nil hst (.inl trivial)
+    exact ⟨this.1, fun x t hx => GoodR.of_goodW (this.2.1 x t hx)⟩
+  · have := envOKE_gen (E := Legit) (L := ownedState p)
+      (env := { prog := p, slots, derives := st.derives, resources := st.resources, now, idle := st.idle })
+      hp (fun _ h _ => h) rfl (hpres.of _) (fun _ _ hx _ => hs.valTy hp hx) RowsOK.nil hst (.inl trivial)
+    exact ⟨this.1, fun x t hx => GoodR.of_goodW (this.2.1 x t hx)⟩
 
 /-- Settle and render against well-typed slots: settlement fails only
 legitimately (never `pending`) and settles well-typed values, every derive
@@ -221,7 +237,7 @@ theorem update_good {p : Program} (hp : WellTyped p) {o slots store now prev for
   cases hst : settle p o slots now prev force with
   | error e =>
     have := settle_strict (o := o) (now := now) (force := force) (lateReady := true) N.resources
-      (settleEnvOK hp (hpres.of _) (fun _ _ hx _ => hs.valTy hp hx)) hprev
+      (settleEnvOK hp hpres hs) hprev
     rw [hst] at this; exact this
   | ok st =>
     have hok := settle_settledOK N.resources hprev hst

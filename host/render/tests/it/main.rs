@@ -298,6 +298,32 @@ component Home
         .unwrap();
         assert!(batch.contains("\"adopted\":true"), "{location}: {batch}");
     }
+    // Two-tab render=build page rendered with Ids::Runtime must also adopt on wasm.
+    let tabbed = contract::compile(
+        "routes nav\n  tab first \"/\" render=build\n  tab second \"/second\" render=build\ncomponent App\n  view\n    main navigationBack=\"back\" navigationKey=top(nav).name\n      row role=\"tablist\"\n        for t in nav.tabs key=t.name\n          button role=\"tab\" aria-controls=`panel-${t.name}`\n            text t.name\n      for t in nav.tabs key=t.name\n        column role=\"tabpanel\" id=`panel-${t.name}`\n          for e in t.stack key=e.id\n            column navigationKey=e.name\n              text `tab ${e.name}`\n",
+    )
+    .unwrap();
+    let rendered_tabs = render(
+        &tabbed,
+        || Blog::new(Post::Soon),
+        Default::default(),
+        "/",
+        &SITE,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let (_, tab_batch) = exact_web::Host::boot_checkpoint(
+        &tabbed.encode(),
+        Blog::new(Post::Soon),
+        &rendered_tabs.checkpoint,
+        &rendered_tabs.digest,
+        Vec::new(),
+        None,
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert!(tab_batch.contains("\"adopted\":true"), "{tab_batch}");
     let js = exact_render::render_with_at(
         &plan,
         &|| Blog::new(Post::Soon),

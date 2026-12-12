@@ -1,8 +1,8 @@
 // Unit tests for expo/exact#1850 verify ios speedups and scoped-run honesty.
 import { expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, resolve } from 'node:path';
 import { compiledHingeHelper } from './duo/hinge.mjs';
 import { beginContentSizeLeg, LARGEST, largestText, report } from './verify.mjs';
 import { simulatorTempDirectory } from '../host/apple/devices.mjs';
@@ -122,7 +122,7 @@ test('holdAccessibilityRuntime holds AX across overlapping holders, restores onl
 
 test('an accessibility hold takes the setting as it finds it when no holder is live and a record says it was on', async () => {
   const udid = `test-stale-ax-hold-${process.pid}`, temp = simulatorTempDirectory();
-  const record = resolve(temp, `exact-held-accessibility-${udid}.json`);
+  const record = resolve(homedir(), '.cache/exact/simulator-accessibility', `${udid}.json`);
   const key = 'ApplicationAccessibilityEnabled', calls = [];
   let enabled = false;
   const run = async (_, args) => {
@@ -132,7 +132,8 @@ test('an accessibility hold takes the setting as it finds it when no holder is l
     return { status: 0, out: '', err: '' };
   };
   try {
-    writeFileSync(record, JSON.stringify({ before: '1' }));
+    mkdirSync(dirname(record), { recursive: true });
+    writeFileSync(record, JSON.stringify({ appOnly: true, [key]: '1' }));
     const hold = await holdAccessibilityRuntime(udid, { enabled: true, run });
     const heldSetting = enabled;
     await hold.release();

@@ -53,6 +53,20 @@ open class LabelledSegmentedControl: UISegmentedControl {
         super.layoutSubviews()
         labelSegments()
     }
+    #if DEBUG
+    /// Snapshot captured when this control first joins a window so fast tests can verify segments,
+    /// selection, and frame were already configured before UIKit saw the control in a window.
+    package private(set) var firstWindowMount: (segments: Int, selected: Int, frame: CGRect, autoresizing: UIView.AutoresizingMask)?
+    open override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            assert(numberOfSegments > 0, "LabelledSegmentedControl entered a window before its segments were populated")
+            if firstWindowMount == nil {
+                firstWindowMount = (numberOfSegments, selectedSegmentIndex, frame, autoresizingMask)
+            }
+        }
+    }
+    #endif
     /// UIKit's own answer is being read for labelling (`placedElements`).
     private var labelling = false
     private func labelSegments() {

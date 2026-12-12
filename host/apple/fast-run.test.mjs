@@ -92,25 +92,47 @@ test('tryFastSimulatorRun handles live reuse, checks moduleRefusal on TS edits, 
     });
     expect(tsRefused).toEqual({ handled: false, reason: 'app.ts changed its grants' });
 
-    // 3. Standalone plan-only edit stages override into simulator container and passes SIMCTL_CHILD_EXACT_PLAN.
+    // 3. Standalone plan-only edit stages the kept override's plan into the simulator container and passes SIMCTL_CHILD_EXACT_PLAN.
     launches.length = 0;
+    const staged = [];
     const standalone = await tryFastSimulatorRun({
       app, dev, args: ['--ios', '--run'],
       launchEnv: {},
       install: () => {}, installedCheck: () => true, bootSim: () => dev,
-      stagePlan: () => '/sim-data/tmp/exact-plan/app.plan',
+      stagePlan: (_udid, _id, plan) => (staged.push(plan), '/sim-data/tmp/exact-plan/app.plan'),
       launchFn: async (_d, _id, env) => { launches.push(env); return { pid: 11 }; },
       agentLaunchModule: fakeAgentLaunch,
       agentBuildModule: {
         nativeBuild: () => ({ built: builtBundle, receipt: receiptFile, changed: ['app.contract'], missing: false }),
         planSource: () => true,
         buildRefusal: () => null,
-        makeOverride: async () => ({ made: '/target/plan/app.plan' }),
+        makeOverride: async () => ({ made: true }),
+        overrideDir: () => '/target/plan',
       },
       log: () => {},
     });
     expect(standalone.handled).toBe(true);
+    expect(staged).toEqual(['/target/plan/app.plan']);
     expect(launches[0]).toEqual({ SIMCTL_CHILD_EXACT_PLAN: '/sim-data/tmp/exact-plan/app.plan' });
+
+    // 3b. A Rust data crate's Contract-only edit is checked by its bake even beside a live dev loop: the bake refuses
+    // a plan whose shapes the linked crate did not compile, and the run falls back to a build.
+    writeFileSync(receiptFile, JSON.stringify({ build: { trust: 'development', compat: { inputs: { dataCrate: {} } } } }));
+    const rustRefused = await tryFastSimulatorRun({
+      app, dev, args: ['--ios', '--run'],
+      launchEnv: { EXACT_DEV_PLAN: 'http://127.0.0.1:8765/' },
+      install: () => {}, installedCheck: () => true, bootSim: () => dev,
+      agentLaunchModule: fakeAgentLaunch,
+      agentBuildModule: {
+        nativeBuild: () => ({ built: builtBundle, receipt: receiptFile, changed: ['app.contract'], missing: false }),
+        planSource: () => true,
+        buildRefusal: () => null,
+        makeOverride: async () => ({ refusal: 'the Contract changed the Rust app-data generates from it (shapes.rs), which only a build compiles' }),
+      },
+      log: () => {},
+    });
+    expect(rustRefused).toEqual({ handled: false, reason: 'the Contract changed the Rust app-data generates from it (shapes.rs), which only a build compiles' });
+    writeFileSync(receiptFile, JSON.stringify({ build: { trust: 'development' } }));
 
     // 4. Widget contract change bypasses fast reuse so PlugIns/ExactWidgets.appex/plans/*.plan refreshes (LLP 1156.008.000 D6.8).
     const widgetApp = { ...app, manifest: { widgets: [{ kind: 'card', source: 'widget.contract' }] } };
@@ -127,5 +149,37 @@ test('tryFastSimulatorRun handles live reuse, checks moduleRefusal on TS edits, 
       log: () => {},
     });
     expect(widgetChange).toEqual({ handled: false, reason: 'widget contracts changed' });
+
+    // 5. A changed SOURCE_DATE_EPOCH bypasses fast reuse so the bundle is restamped.
+    writeFileSync(receiptFile, JSON.stringify({ built: '1970-01-01T00:00:01.000Z', build: { trust: 'development' } }));
+    const unchangedBuild = {
+      nativeBuild: () => ({ built: builtBundle, receipt: receiptFile, changed: [], missing: false }),
+      planSource: () => true,
+      buildRefusal: () => null,
+    };
+    const epochChanged = await tryFastSimulatorRun({
+      app, dev, args: ['--ios', '--run'],
+      launchEnv: {},
+      env: { SOURCE_DATE_EPOCH: '2' },
+      install: () => {}, installedCheck: () => true, bootSim: () => dev,
+      agentLaunchModule: fakeAgentLaunch,
+      agentBuildModule: unchangedBuild,
+      log: () => {},
+    });
+    expect(epochChanged).toEqual({ handled: false, reason: 'SOURCE_DATE_EPOCH changed' });
+
+    launches.length = 0;
+    const epochMatched = await tryFastSimulatorRun({
+      app, dev, args: ['--ios', '--run'],
+      launchEnv: {},
+      env: { SOURCE_DATE_EPOCH: '1' },
+      install: () => {}, installedCheck: () => true, bootSim: () => dev,
+      launchFn: async (_d, _id, env) => { launches.push(env); return { pid: 12 }; },
+      agentLaunchModule: fakeAgentLaunch,
+      agentBuildModule: unchangedBuild,
+      log: () => {},
+    });
+    expect(epochMatched.handled).toBe(true);
+    expect(launches).toEqual([{}]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

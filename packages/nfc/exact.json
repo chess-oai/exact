@@ -120,6 +120,12 @@
           "tvos": {
             "available": false
           },
+          "watchos": {
+            "available": false
+          },
+          "visionos": {
+            "available": false
+          },
           "windows": {
             "available": false
           },
@@ -165,6 +171,8 @@
         "unsupported": [
           "macos",
           "tvos",
+          "watchos",
+          "visionos",
           "windows",
           "linux"
         ]
@@ -211,6 +219,8 @@
         "unsupported": [
           "macos",
           "tvos",
+          "watchos",
+          "visionos",
           "windows",
           "linux"
         ]
@@ -244,6 +254,8 @@
         "unsupported": [
           "macos",
           "tvos",
+          "watchos",
+          "visionos",
           "windows",
           "linux"
         ]
@@ -307,6 +319,8 @@
           "android",
           "macos",
           "tvos",
+          "watchos",
+          "visionos",
           "windows",
           "linux"
         ]
@@ -332,6 +346,8 @@
           "android",
           "macos",
           "tvos",
+          "watchos",
+          "visionos",
           "windows",
           "linux"
         ]
@@ -359,6 +375,8 @@
           "ios",
           "macos",
           "tvos",
+          "watchos",
+          "visionos",
           "windows",
           "linux"
         ]
@@ -374,6 +392,8 @@
           "ios",
           "macos",
           "tvos",
+          "watchos",
+          "visionos",
           "windows",
           "linux"
         ]

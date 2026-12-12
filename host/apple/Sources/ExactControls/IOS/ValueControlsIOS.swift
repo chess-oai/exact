@@ -242,8 +242,11 @@ extension ControlHost {
         // range's intrinsic width on every host (`ControlKind::default_size`):
         // what the node falls back to where that has nothing to resolve against.
         if control is UISlider { return CGSize(width: 129, height: ceil(control.intrinsicContentSize.height)) }
-        // A compact date picker sizes by Auto Layout, not before it lays out.
+        // A compact date picker sizes by Auto Layout, not before it lays out
+        // its formatted label for the current date.
         if control is UIDatePicker {
+            control.setNeedsLayout()
+            control.layoutIfNeeded()
             let s = control.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
             return CGSize(width: ceil(s.width), height: ceil(s.height))
         }

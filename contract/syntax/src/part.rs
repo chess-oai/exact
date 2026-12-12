@@ -10,7 +10,8 @@ pub fn part_attr(part: &str, property: &str) -> String {
 /// [`part_attr`]`("::placeholder", "color")`.
 pub const PLACEHOLDER_COLOR: &str = "::placeholder color";
 
-/// [`part_attr`]`("::backdrop", "background-color")` (LLP 1035.001 D11).
+/// [`part_attr`]`("::backdrop", "background-color")` (LLP 1035.001 D11), which
+/// `backdrop-filter` joins as `::backdrop backdrop-filter`.
 pub const BACKDROP_COLOR: &str = "::backdrop background-color";
 
 /// A route's entrance and exit (LLP 1013.001 D1): CSS's

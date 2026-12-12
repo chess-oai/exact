@@ -31,6 +31,7 @@ test('a row shows its float as the plan wrote it, a length at most 3 decimals, a
     { name: 'scale', value: 2 ** -96, source: 'authored' },
     { name: 'stroke_opacity', value: Math.fround(1e-10), source: 'authored' },
     { name: 'translate_percent', value: [Math.fround(33.33333), 0], source: 'authored' },
+    { name: 'press_translate', value: [0, Math.fround(2.00625)], source: 'authored', state: 'active' },
   ]).rows;
   const shown = Object.fromEntries(rows.map(r => [r.name, r.value]));
   expect(shown['font-size']).toBe('19.7');
@@ -53,6 +54,7 @@ test('a row shows its float as the plan wrote it, a length at most 3 decimals, a
   expect(shown.scale).toBe('1.2621775e-29');
   expect(shown['stroke-opacity']).toBe('1e-10');
   expect(shown['translate-percent']).toBe('[33.33333,0]');
+  expect(shown[':active translate']).toBe('[0,2.006]');
   // What an edit starts from and sends is the source's text, not the rounded number shown.
   expect(rows.find(r => r.name === 'padding-top').editText).toBe('1.000390625rem');
 });

@@ -3,7 +3,72 @@
 //! shape, the core's `absent_is_none`); a permission's state written into a
 //! status at its path (`set_path`).
 
-use serde_json::{Map, Value as Json};
+use exact_plan::{ModulesRow, Plan, Value};
+use serde_json::{json, Map, Value as Json};
+
+/// Whether `value` contains any non-finite `Value::Number` (`NaN`, `±Infinity`).
+pub(super) fn has_non_finite_number(value: &Value) -> bool {
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Number(n) if !n.is_finite() => return true,
+            Value::Option(Some(inner)) => stack.push(inner),
+            Value::List(items) | Value::Record(items) => stack.extend(items.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A Contract module call's options record as JSON, plus the top-level option
+/// names that carried a non-finite number (so a single non-finite field does
+/// not drop the rest of the record to `{}` and checks still see it was given).
+pub(super) fn encode_args(plan: &Plan, row: &ModulesRow, args: &[Value]) -> (Json, Vec<String>) {
+    let source = &plan.sources[row.source.0 as usize];
+    let (Some(arg), Some(param)) = (
+        args.first(),
+        plan.source_params.get(source.params.start as usize),
+    ) else {
+        return (json!({}), Vec::new());
+    };
+    let Ok(shape) = exact_js_value::Shape::from_plan(plan, param.ty) else {
+        return (json!({}), Vec::new());
+    };
+    if let (Value::Record(values), exact_js_value::Shape::Record(fields)) = (arg, &shape) {
+        if values.len() == fields.len() {
+            let mut map = Map::with_capacity(fields.len());
+            let mut non_finite = Vec::new();
+            for ((name, field_shape), value) in fields.iter().zip(values.iter()) {
+                match exact_js_value::to_json(value, field_shape) {
+                    Ok(v) => {
+                        map.insert(name.clone(), v);
+                    }
+                    Err(_) => {
+                        if has_non_finite_number(value) {
+                            non_finite.push(name.clone());
+                        }
+                        map.insert(name.clone(), Json::Null);
+                    }
+                }
+            }
+            return (Json::Object(map), non_finite);
+        }
+    }
+    let json = exact_js_value::to_json(arg, &shape).unwrap_or(json!({}));
+    (json, Vec::new())
+}
+
+/// Top-level option names marked non-finite by a generated data-code binding
+/// before `JSON.stringify` turned them into `null`.
+pub(super) fn wire_non_finite(body: &Json) -> Vec<String> {
+    body["exact:nonFinite"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Json::as_str)
+        .map(str::to_owned)
+        .collect()
+}
 
 /// The code of an error answer, `{"error": "POSITION_UNAVAILABLE"}`, which
 /// may say more in a `message`.

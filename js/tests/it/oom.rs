@@ -354,6 +354,7 @@ fn heap_oom_keeps_tool_ownership_after_unrelated_forgotten() {
             args: &[],
             fetch: new.fetch,
             continuation: new.continuation,
+            call: None,
         }],
     );
     let work = r.dispatch_work(token);

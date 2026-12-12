@@ -15,11 +15,12 @@ use exact_runner::{
 #[derive(Default)]
 struct Leaf {
     changed: bool,
+    render_origin: Option<String>,
 }
 
 impl DataSource for Leaf {
     fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
-        Ok(Value::Unit)
+        Ok(Value::str(self.render_origin.as_deref().unwrap_or("")))
     }
 
     fn answer_for(
@@ -58,6 +59,10 @@ impl DataSource for Leaf {
 
     fn note_storage_changed(&mut self) {
         self.changed = true;
+    }
+
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
+        self.render_origin = render.and_then(|r| r.url.clone());
     }
 
     fn take_storage_changed(&mut self) -> bool {
@@ -99,6 +104,15 @@ impl DataSource for Leaf {
 exact_logic::configured!(Configured, Leaf, || Swappable::off(Leaf::default()));
 
 fn forwards(name: &str, mut source: impl DataSource) {
+    source.render_web(Some(std::sync::Arc::new(exact_runner::RenderWeb {
+        url: Some("https://site.test/p".into()),
+        ..Default::default()
+    })));
+    assert_eq!(
+        source.query("set", &[]),
+        Ok(Value::str("https://site.test/p")),
+        "{name} forwards render_web"
+    );
     source.note_storage_changed();
     let changed = source.take_storage_changed();
     let kept = source.keeps_sent(7) && !source.keeps_sent(8);

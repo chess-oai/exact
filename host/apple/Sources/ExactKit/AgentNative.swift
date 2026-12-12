@@ -295,13 +295,13 @@ extension Agent {
 
     /// A snapshot joins the runner's tree and tags to the presenter's views, so the presenter must have applied every
     /// batch the runner made before the read. `drainAll` ran before this request, but `drainLaunch` and
-    /// `waitUntilReady` can turn the run loop after it, and a batch can stage or be published meanwhile: the read
+    /// `waitUntilReady` can turn the run loop after it, and a batch can wait or be published meanwhile: the read
     /// drains again first. A read served during an active landing or apply cannot finish that batch first, and owner
     /// work finishing during the read can publish a newer batch; in either case the presenter shows an older commit
     /// than the reply's tags, so the reply is refused.
     private var presenterBehindRunner: Bool {
         session.landing || session.insideApply || session.isApplyingPresentation
-            || session.stage != nil || !session.pending.isEmpty || session.hasPublished()
+            || !session.pending.isEmpty || session.hasPublished()
     }
 
     private func presented(_ read: () -> [String: Any]) -> [String: Any] {
@@ -311,7 +311,7 @@ extension Agent {
         }
         session.drainForRead()
         guard !presenterBehindRunner else { return ["error": behind] }
-        let reply = read()
+        let reply = showingHeldMotion(read)
         guard reply["error"] == nil, reply["malformed"] == nil, presenterBehindRunner else { return reply }
         return ["error": behind]
     }
@@ -457,4 +457,96 @@ extension Agent {
                 "source": "UIScrollView.bounds"]
     }
     #endif
+
+    /// Reads one top-level object field from a JSON object without asking `JSONSerialization`
+    /// to parse sibling fields (such as runner `slots` carrying 309-digit float literals like `1e308`).
+    static func topLevelJSONObjectField(_ key: String, in json: String) -> [String: Any]? {
+        let bytes = Array(json.utf8)
+        let target = Array(key.utf8)
+        let count = bytes.count
+        var i = 0
+        func skipWS() {
+            while i < count {
+                let b = bytes[i]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { i += 1 } else { break }
+            }
+        }
+        func skipString() -> Range<Int>? {
+            guard i < count, bytes[i] == 0x22 else { return nil }
+            let start = i
+            i += 1
+            while i < count {
+                let b = bytes[i]
+                if b == 0x5C {
+                    i += 2
+                    if i > count { return nil }
+                } else if b == 0x22 {
+                    i += 1
+                    return start..<i
+                } else {
+                    i += 1
+                }
+            }
+            return nil
+        }
+        func skipValue() -> Range<Int>? {
+            skipWS()
+            guard i < count else { return nil }
+            let start = i
+            let b = bytes[i]
+            if b == 0x22 { return skipString() }
+            if b == 0x7B || b == 0x5B {
+                var depth = 0
+                while i < count {
+                    let c = bytes[i]
+                    if c == 0x22 {
+                        guard skipString() != nil else { return nil }
+                        continue
+                    }
+                    if c == 0x7B || c == 0x5B { depth += 1 }
+                    else if c == 0x7D || c == 0x5D {
+                        depth -= 1
+                        if depth == 0 { i += 1; return start..<i }
+                    }
+                    i += 1
+                }
+                return nil
+            }
+            while i < count {
+                let c = bytes[i]
+                if c == 0x2C || c == 0x7D || c == 0x5D || c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D { break }
+                i += 1
+            }
+            return i > start ? start..<i : nil
+        }
+        skipWS()
+        guard i < count, bytes[i] == 0x7B else { return nil }
+        i += 1
+        var matched: Range<Int>?
+        while true {
+            skipWS()
+            if i < count, bytes[i] == 0x7D { break }
+            guard let keyRange = skipString() else { return nil }
+            skipWS()
+            guard i < count, bytes[i] == 0x3A else { return nil }
+            i += 1
+            guard let valueRange = skipValue() else { return nil }
+            let inner = bytes[(keyRange.lowerBound + 1)..<(keyRange.upperBound - 1)]
+            let isMatch: Bool
+            if inner.contains(0x5C) {
+                let decoded = (try? JSONSerialization.jsonObject(with: Data(bytes[keyRange]), options: .fragmentsAllowed)) as? String
+                isMatch = decoded == key
+            } else {
+                isMatch = inner.elementsEqual(target)
+            }
+            if isMatch { matched = valueRange }
+            skipWS()
+            guard i < count else { return nil }
+            if bytes[i] == 0x2C { i += 1 }
+            else if bytes[i] == 0x7D { break }
+            else { return nil }
+        }
+        guard let matched else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(bytes[matched]))) as? [String: Any]
+    }
 }

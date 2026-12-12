@@ -43,10 +43,15 @@ enum PositionArea {
     static func of(_ popover: NodeView) -> String { popover.style["position_area"]?.string ?? "none" }
     /// The authored area identity for placement history: the logical keyword when
     /// the kernel resolved one (`position_area_authored`), the physical keyword
-    /// when authored physically, or `""` when unauthored.
-    static func authoredKey(area: String?, authored: String?) -> String { authored ?? area ?? "" }
+    /// when authored physically, or `block-end span-inline-end` (the UA default)
+    /// when unauthored.
+    static func authoredKey(area: String?, authored: String?) -> String { authored ?? area ?? "block-end span-inline-end" }
     static func authoredKey(_ popover: NodeView) -> String {
         authoredKey(area: popover.style["position_area"]?.string, authored: popover.style["position_area_authored"]?.string)
+    }
+    private static func effectiveKey(_ area: String, authored: String?) -> String {
+        guard let authored else { return area }
+        return authored.isEmpty ? "block-end span-inline-end" : authored
     }
     /// The popover's margins as the kernel resolved them: points; `auto`
     /// (and a percentage, which the host never sees resolved) is 0, as CSS
@@ -75,7 +80,7 @@ enum PositionArea {
 
     /// The current option belongs to this opening, like the open state.
     struct History {
-        var area: String? = nil, fallbacks = "", size = CGSize.zero, margins = Margins(), mode = 1
+        var area: String? = nil, resolved: String? = nil, fallbacks = "", size = CGSize.zero, margins = Margins(), mode = 1
         var choice = 0
         /// The anchor's scroll when its option was chosen (`place`): CSS's remembered scroll offset;
         /// and a scrolling page's own then, where that option is aligned against its start edges.
@@ -96,13 +101,18 @@ enum PositionArea {
     static func origin(_ area: String, authored: String? = nil, anchor: CGRect, size: CGSize, margins: Margins = .init(),
                        fallbacks: String = "none", overflow: Overflow = .fixed, rtl: Bool = false,
                        history: inout History, in bounds: CGRect) -> CGPoint {
-        let key = authored ?? area
-        // A change of `position`, authored area, fallback list, margins or size is a
+        let key = effectiveKey(area, authored: authored)
+        // A change of `position`, area, fallback list, margins or size is a
         // fallback-sensitive change (§6.5.1); changing only the containing block's
-        // direction keeps the selected option and re-evaluates it in the new direction.
-        if history.area != key || history.fallbacks != fallbacks || history.size != size || history.margins != margins
+        // direction or making the effective default explicit in its physical twin
+        // keeps the selected option and re-evaluates it.
+        let sameArea = history.area == key || history.resolved == area
+        if !sameArea || history.fallbacks != fallbacks || history.size != size || history.margins != margins
             || history.mode != overflow.mode {
-            history = History(area: key, fallbacks: fallbacks, size: size, margins: margins, mode: overflow.mode)
+            history = History(area: key, resolved: area, fallbacks: fallbacks, size: size, margins: margins, mode: overflow.mode)
+        } else {
+            history.area = key
+            history.resolved = area
         }
         let axes = axes(area)
         struct Option { var point: CGPoint, box: CGRect, x: Int, y: Int }
@@ -173,10 +183,14 @@ enum PositionArea {
                       in bounds: CGRect, measure: (CGSize, HostBlock.Tactic) -> Measured) -> Placement {
         // As `origin`'s, its size the box's in the whole block: a box that grows or shrinks starts again.
         let whole = measure(bounds.size, .none).size
-        let key = authored ?? area
-        if history.area != key || history.fallbacks != fallbacks || history.size != whole || history.margins != margins
+        let key = effectiveKey(area, authored: authored)
+        let sameArea = history.area == key || history.resolved == area
+        if !sameArea || history.fallbacks != fallbacks || history.size != whole || history.margins != margins
             || history.mode != overflow.mode {
-            history = History(area: key, fallbacks: fallbacks, size: whole, margins: margins, mode: overflow.mode)
+            history = History(area: key, resolved: area, fallbacks: fallbacks, size: whole, margins: margins, mode: overflow.mode)
+        } else {
+            history.area = key
+            history.resolved = area
         }
         if history.scroll == nil { history.pageScroll = pageScroll }
         let remembered = history.scroll ?? scroll

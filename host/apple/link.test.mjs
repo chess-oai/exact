@@ -13,12 +13,13 @@ import { resolveApp } from '../../scripts/app.mjs';
 import { receiptChanges } from '../../scripts/agent-launch.mjs';
 import { need, notApplicable } from '../../scripts/coverage.mjs';
 import { appleArtifacts } from './build.mjs';
-import { appleComposition, assertCapabilityFrameworks, assertLinkedSdk, compiledTargets, deploymentTargets, iosSimulatorTarget, loadedDylibs, recordMinimumOS } from './link.mjs';
+import { assertCapabilityFrameworks, assertLinkedSdk, compiledTargets, deploymentTargets, iosSimulatorTarget, loadedDylibs, recordMinimumOS } from './link.mjs';
 import { composedModule, moduleSeam, moduleLibraryLinkArgs, systemFrameworks, packageCompiler, rosterProbe, rosterProbeMain, lockSwiftPackages } from './compose.mjs';
 import { placeMacDylibs } from './bundle.mjs';
 import { keepRoster, keptRoster, probeDigest } from './arms.mjs';
 import { writeDataKeys } from './data-keys.mjs';
 import { appleImplementations } from '../../js/bake/src/typescript.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 test.skipIf(process.platform !== 'darwin')('static SwiftPM XCFrameworks have one owner across app Swift and implementations', async () => {
   useXcode();
@@ -951,28 +952,6 @@ test('package frameworks retain category-only dependencies and weak-link APIs ne
   assert.deepEqual(systemFrameworks(packages, 'macos', '14.0'), ['-Xlinker', '-weak_framework', '-Xlinker', 'FoundationModels']);
 });
 
-test('production links the baked set; development links costly frameworks by use (LLP 1047.001.000 E, F)', () => {
-  const graph = { uses: ['markdown', 'picker'] };
-  const baked = linked => ({ inputs: { linked } });
-  const auth = { inputs: { linked: ['auth_session', 'media_picker', 'numerals', 'tips'] }, reach: { auth: { sessions: true } } };
-  assert.deepEqual(appleComposition(graph, true, [], baked(graph.uses)), { link: 'markdown,picker', products: ['ExactMarkdown', 'ExactPickers'] });
-  assert.deepEqual(appleComposition({ uses: [] }, true, [], baked([])), { link: 'none', products: [] });
-  assert.deepEqual(appleComposition(graph, true, [], baked([...graph.uses, 'auth_session'])).products, ['ExactMarkdown', 'ExactPickers', 'ExactAuthSession']);
-  assert.deepEqual(appleComposition(graph, false).products, ['ExactGroupedLists', 'ExactMarkdown', 'ExactCollections', 'ExactSurfaces', 'ExactDrag', 'ExactPickers', 'ExactPresence', 'ExactEffects', 'ExactSvg', 'ExactImages', 'ExactNativeViews', 'ExactControls', 'ExactFlights', 'ExactSticky', 'ExactNotifications', 'ExactHostEventMailbox', 'ExactActivities', 'ExactWakeCarriers', 'ExactGradients', 'ExactTraces', 'ExactWakeLock', 'ExactContentRegions', 'ExactVideo', 'ExactWebViews', 'ExactSound', 'ExactMIDI', 'ExactAnimations', 'ExactNavigation', 'ExactTextSelection', 'ExactWidgetPublication', 'ExactToolDoor', 'ExactIndexMirror', 'ExactDialogs', 'ExactSharing', 'ExactDragOut', 'ExactDragIn']);
-  assert.deepEqual(appleComposition(graph, false, [], auth).products,
-    ['ExactGroupedLists', 'ExactMarkdown', 'ExactCollections', 'ExactSurfaces', 'ExactDrag', 'ExactPickers', 'ExactAuthSession', 'ExactPresence', 'ExactEffects', 'ExactSvg', 'ExactImages', 'ExactNativeViews', 'ExactControls', 'ExactFlights', 'ExactSticky', 'ExactNotifications', 'ExactHostEventMailbox', 'ExactActivities', 'ExactWakeCarriers', 'ExactGradients', 'ExactTraces', 'ExactWakeLock', 'ExactContentRegions', 'ExactVideo', 'ExactWebViews', 'ExactSound', 'ExactMIDI', 'ExactAnimations', 'ExactNavigation', 'ExactTextSelection', 'ExactWidgetPublication', 'ExactToolDoor', 'ExactIndexMirror', 'ExactDialogs', 'ExactSharing', 'ExactDragOut', 'ExactDragIn']);
-  assert.deepEqual(appleComposition({ uses: ['picker', 'media_picker'] }, false, [], auth).products,
-    ['ExactGroupedLists', 'ExactMarkdown', 'ExactCollections', 'ExactSurfaces', 'ExactDrag', 'ExactPickers', 'ExactMediaPicker', 'ExactAuthSession', 'ExactPresence', 'ExactEffects', 'ExactSvg', 'ExactImages', 'ExactNativeViews', 'ExactControls', 'ExactFlights', 'ExactSticky', 'ExactNotifications', 'ExactHostEventMailbox', 'ExactActivities', 'ExactWakeCarriers', 'ExactGradients', 'ExactTraces', 'ExactWakeLock', 'ExactContentRegions', 'ExactVideo', 'ExactWebViews', 'ExactSound', 'ExactMIDI', 'ExactAnimations', 'ExactNavigation', 'ExactTextSelection', 'ExactWidgetPublication', 'ExactToolDoor', 'ExactIndexMirror', 'ExactDialogs', 'ExactSharing', 'ExactDragOut', 'ExactDragIn']);
-  assert.equal(appleComposition(graph, false, ['auth_session']).products.includes('ExactAuthSession'), true);
-  // Numerals, TipKit, SwiftUI and QuickLook cost every launch: linked in development too only by use.
-  for (const [use, prod] of [['numerals', 'ExactNumerals'], ['tips', 'ExactTips'], ['show_file', 'ExactShowFile']]) {
-    assert.deepEqual([appleComposition({ uses: [use] }, false).products.includes(prod), appleComposition(graph, false).products.includes(prod)], [true, false]);
-  }
-  assert.deepEqual(appleComposition({ uses: ['share'] }, true, [], baked(['share'])).products, ['ExactSharing']);
-  assert.deepEqual(appleComposition({ uses: ['share', 'show_file'] }, true, [], baked(['share', 'show_file'])).products, ['ExactSharing', 'ExactShowFile']);
-  assert.deepEqual([appleComposition(undefined, false).link, appleComposition(graph, true).link], ['all', 'all']);
-});
-
 // The production hello bake that `metrics.mjs --long` measures (`IOS_HELLO_BYTES`), when one is on disk:
 // `EXACT_UPDATE_TRUST=production EXACT_UPDATE_GENESIS=1 bun host/apple/build.mjs hello-apple --ios`.
 const helloBake = () => {
@@ -980,21 +959,6 @@ const helloBake = () => {
   if (!existsSync(clients)) return [];
   return readdirSync(clients).map((d) => join(clients, d, 'com.exact.hello/ios-simulator/aarch64-apple-ios-sim/embedded/production/standalone/Hello.dSYM/Contents/Resources/DWARF/Hello')).filter(existsSync);
 };
-test('presence links its Swift backend by grants or ahead in production and stays available in development', () => {
-  const baked = linked => ({ inputs: { linked } });
-  assert.deepEqual(appleComposition({ uses: ['io', 'presence'] }, true, [], baked(['io', 'presence'])),
-    { link: 'io,presence', products: ['ExactPresence'] });
-  assert.deepEqual(appleComposition({ uses: ['io'] }, true, [], baked(['io'])).products, []);
-  assert.deepEqual(appleComposition({ uses: [] }, true, ['presence'], baked(['presence'])).products, ['ExactPresence']);
-  assert.ok(appleComposition({ uses: [] }, false).products.includes('ExactPresence'));
-});
-
-test('production Swift follows the baked linked set when the grant ceiling is unknown', () => {
-  const compat = { inputs: { grantCeiling: null, linked: ['io', 'presence', 'auth_session'] } };
-  assert.deepEqual(appleComposition({ uses: [] }, true, [], compat),
-    { link: 'io,presence,auth_session', products: ['ExactAuthSession', 'ExactPresence'] });
-});
-
 test.skipIf(process.platform !== 'darwin' || helloBake().length === 0)('hello links no presence backend without a presence grant', () => {
   for (const symbols of helloBake()) {
     const names = spawnSync('nm', [symbols], { encoding: 'utf8', maxBuffer: 1 << 28 }).stdout;

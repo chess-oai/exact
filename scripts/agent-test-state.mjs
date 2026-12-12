@@ -19,11 +19,64 @@ export function needsReveal(got, exp, step, limit) {
   return masked(got) || (step.state !== undefined && masked(exp));
 }
 
-/** Resolve a dotted state path without formatting any value on failure. */
+const PLAIN_SEG = /^(?:[A-Za-z_$][\w$-]*|\d+)$/;
+
+/** Format one path segment for error messages (`.field` or `["key"]`). */
+export const formatStateField = (field) => (PLAIN_SEG.test(field) ? `.${field}` : `[${JSON.stringify(field)}]`);
+
+/** Scan `<root>` followed by `.field`, `.index`, or `["json-key"]` segments from the start of `text`. */
+export function parseStatePathPrefix(text, { allowDotSpaces = false, strictRoot = false, allowBrackets = true } = {}) {
+  const rootRe = strictRoot ? /^[A-Za-z_$][\w$-]*/ : /^[^\s.[\]=!<>]+/;
+  const rm = rootRe.exec(text);
+  if (!rm) return null;
+  const root = rm[0], fields = [];
+  let i = root.length, raw = root;
+  while (i < text.length) {
+    let j = i;
+    if (allowDotSpaces) while (j < text.length && /\s/.test(text[j])) j++;
+    if (text[j] === '.') {
+      const rest = text.slice(j + 1);
+      const sm = (strictRoot ? /^(?:[A-Za-z_$][\w$-]*|\d+)/ : /^[^\s.[\]=!<>]+/).exec(rest);
+      if (!sm) return null;
+      fields.push(sm[0]);
+      raw += `.${sm[0]}`;
+      i = j + 1 + sm[0].length;
+      continue;
+    }
+    if (allowBrackets && text[i] === '[') {
+      if (text[i + 1] !== '"') return null;
+      let k = i + 2;
+      while (k < text.length && text[k] !== '"') {
+        if (text[k] === '\\') k++;
+        k++;
+      }
+      if (k >= text.length || text[k] !== '"' || text[k + 1] !== ']') return null;
+      let key;
+      try { key = JSON.parse(text.slice(i + 1, k + 1)); } catch { return null; }
+      if (typeof key !== 'string') return null;
+      fields.push(key);
+      raw += `[${text.slice(i + 1, k + 1)}]`;
+      i = k + 2;
+      continue;
+    }
+    break;
+  }
+  return { root, fields, end: i, raw };
+}
+
+/** Parse a full `expect state` path (`name` with optional leading `.` for reply records). */
+export function parseStatePath(name) {
+  const record = name.startsWith('.');
+  const body = record ? name.slice(1) : name;
+  const parsed = parseStatePathPrefix(body, { strictRoot: record, allowBrackets: record });
+  if (!parsed || parsed.end !== body.length) return { record, root: '', fields: [] };
+  return { record, root: parsed.root, fields: parsed.fields };
+}
+
+/** Resolve a dotted/bracketed state path without formatting any value on failure. */
 export function resolveStatePath(state, name) {
   assert(state && typeof state === 'object' && !Array.isArray(state) && typeof name === 'string' && name.length > 0, 'invalid state path lookup');
-  const record = name.startsWith('.');
-  const [root, ...fields] = (record ? name.slice(1) : name).split('.');
+  const { record, root, fields } = parseStatePath(name);
   const bag = record ? state : { ...state.resources, ...state.derives, ...state.slots };
   if (!root || !Object.hasOwn(bag, root)) {
     return record
@@ -35,7 +88,7 @@ export function resolveStatePath(state, name) {
     if (value === null || typeof value !== 'object' || !Object.hasOwn(value, field)) {
       return { ok: false, kind: 'field', path, field, value };
     }
-    value = value[field]; path += `.${field}`;
+    value = value[field]; path += formatStateField(field);
   }
   return { ok: true, value };
 }

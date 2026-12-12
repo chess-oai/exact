@@ -1265,6 +1265,22 @@ mod tests {
         );
         let spans = "<tspan dx=\"1\"/>".repeat(100);
         doubling("empty text spans", &format!("<text>{spans}</text>"), "");
+        // Non-rendering `defs` and bypassed `switch` children multiplied by `use`.
+        let many_defs = "<defs/>".repeat(2_000);
+        let many_uses = "<use href=\"#s\"/>".repeat(2_000);
+        check(
+            "clipped defs under use",
+            format!("<svg {NS} viewBox=\"0 0 10 10\"><defs><clipPath id=\"c\"><rect width=\"5\" height=\"5\"/></clipPath><g id=\"s\" clip-path=\"url(#c)\"><rect width=\"5\" height=\"5\"/>{many_defs}</g></defs>{many_uses}</svg>"),
+            Some(Limit::Expansion),
+        );
+        let bypassed: String = (0..2_000)
+            .map(|i| format!("<rect id=\"b{i}\" width=\"1\" height=\"1\"/>"))
+            .collect();
+        check(
+            "bypassed switch children under use",
+            format!("<svg {NS} viewBox=\"0 0 10 10\"><defs><switch id=\"s\"><rect width=\"5\" height=\"5\"/>{bypassed}</switch></defs>{many_uses}</svg>"),
+            Some(Limit::Expansion),
+        );
         // An icon with a drop shadow, a pattern and a few uses is none of these.
         check(
             "ordinary icon",

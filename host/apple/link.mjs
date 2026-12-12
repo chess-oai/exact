@@ -2,7 +2,8 @@
 // targets it compiles and links for, and the SDK its executable records, with the
 // device launch link of LLP 1047.001.001.
 import { experimental, spawnSync } from './toolchain.mjs';
-import { existsSync, readFileSync, writeFileSync, mkdirSync, rmSync, cpSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, cpSync, statSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { compatHasTypescript, scanEmbeddedCompat, singleEmbeddedCompat } from '../../js/bake/src/__exact_env.mjs';
 
@@ -129,9 +130,13 @@ export function appleComposition(graph, production, ahead = [], compat = null, d
     || String(compat?.inputs?.grantCeiling ?? '').split('\n').some((line) => /^device\.calls(?:-push)?(?:\s|$)/.test(line.trim()));
   const byUse = production ? compat?.inputs?.linked
     : Array.isArray(uses) ? [...uses, ...ahead, ...(compat?.reach?.auth?.sessions === true ? ['auth_session'] : []), ...(callsGranted ? ['calls'] : [])] : null;
-  const link = !Array.isArray(byUse) ? 'all'
+  // Frame health follows the bake's set in development too, which leaves it out where app.json says `"mode": "off"`
+  // (LLP 1079.000 §5.1)
+  const off = compat?.inputs?.linked?.includes('frame_health') === false;
+  const names = SWIFT_CAPABILITIES.map(([name]) => name).filter((name) => !off || name !== 'frame_health');
+  const link = !Array.isArray(byUse) ? (off ? names.join(',') : 'all')
     : production ? [...new Set(byUse)].join(',') || 'none'
-    : SWIFT_CAPABILITIES.map(([name]) => name).filter((name) => !BY_USE_IN_DEVELOPMENT.includes(name) || byUse.includes(name)).join(',');
+    : names.filter((name) => !BY_USE_IN_DEVELOPMENT.includes(name) || byUse.includes(name)).join(',');
   const linked = (name) => link === 'all' || link.split(',').includes(name);
   const products = SWIFT_CAPABILITIES.filter(([name]) => name === 'animations' ? PLAYED.some(linked) : linked(name)).map(([, product]) => product);
   return { link, products };
@@ -309,4 +314,201 @@ export function rebuildArgs(args, dir = process.env.EXACT_APP_DIR) {
   const ios = ['--ios', '--device', '--tvos'].some((flag) => args.includes(flag));
   const rest = args.filter((a) => a !== '--ios' && !(a.endsWith('-apple') && !a.startsWith('-')));
   return [`(cd ${quote(dir)} && bun exact.mjs ${ios ? 'ios' : 'mac'}`, ...rest.map(quote)].join(' ') + ')';
+}
+
+// Libraries and frameworks Darwin's linker driver and Package.swift's ExactCore
+// always link; omitting them avoids redundant linker flags while keeping every
+// extra system framework or dynamic library a Rust staticlib requires (#3921).
+const BASE_NATIVE_LIBS = new Set(['System', 'c', 'm', 'objc', 'c++']);
+const BASE_NATIVE_FRAMEWORKS = new Set(['CoreFoundation', 'Foundation', 'CoreGraphics', 'ImageIO']);
+const SAFE_NATIVE_NAME = /^[A-Za-z0-9_.+-]+$/;
+
+function tokenizeNativeStaticLibs(text) {
+  const tokens = [];
+  let token = '', quote = null, started = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < text.length) { token += text[++i]; continue; }
+      if (ch === quote) { quote = null; continue; }
+      token += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch; started = true;
+    } else if (/\s/.test(ch)) {
+      if (started) { tokens.push(token); token = ''; started = false; }
+    } else {
+      token += ch; started = true;
+    }
+  }
+  if (started) tokens.push(token);
+  return tokens;
+}
+
+/** Parse `rustc --print native-static-libs` output into deduplicated Apple linker flags.
+ * Only validated system framework and `-l` library flags pass through; baseline
+ * Darwin/ExactCore libraries are dropped, and strong references supersede weak ones. */
+export function parseNativeStaticLibs(raw) {
+  const lines = Array.isArray(raw) ? raw : [raw];
+  const entries = [], seen = new Map();
+  const record = (kind, name, weak) => {
+    if (!name || !SAFE_NATIVE_NAME.test(name)) return;
+    if (kind === 'framework' ? BASE_NATIVE_FRAMEWORKS.has(name) : BASE_NATIVE_LIBS.has(name)) return;
+    const key = `${kind}:${name}`, existing = seen.get(key);
+    if (existing !== undefined) {
+      if (!weak) entries[existing].weak = false;
+      return;
+    }
+    seen.set(key, entries.length);
+    entries.push({ kind, name, weak });
+  };
+  for (const line of lines) {
+    if (typeof line !== 'string' || !line.trim()) continue;
+    const tokens = tokenizeNativeStaticLibs(line);
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if ((t === '-framework' || t === '-weak_framework') && i + 1 < tokens.length) {
+        record('framework', tokens[++i], t === '-weak_framework');
+      } else if (t === '-l' && i + 1 < tokens.length) {
+        record('lib', tokens[++i], false);
+      } else if (t === '-weak-l' && i + 1 < tokens.length) {
+        record('lib', tokens[++i], true);
+      } else if (t.startsWith('-weak-l') && t.length > 7) {
+        record('lib', t.slice(7), true);
+      } else if (t.startsWith('-l') && t.length > 2) {
+        record('lib', t.slice(2), false);
+      }
+    }
+  }
+  return entries.flatMap(({ kind, name, weak }) =>
+    kind === 'framework' ? [weak ? '-weak_framework' : '-framework', name] : [`${weak ? '-weak-l' : '-l'}${name}`]);
+}
+
+/** Fallback extraction from Cargo `build-script-executed` `linked_libs` when rustc did not emit `native-static-libs`. */
+export function nativeStaticLibsFromBuilders(builders = []) {
+  const tokens = [];
+  for (const builder of builders) {
+    for (const raw of builder?.libraries ?? []) {
+      const entry = String(raw).trim();
+      if (!entry) continue;
+      const eq = entry.indexOf('=');
+      if (eq < 0) { tokens.push(`-l${entry}`); continue; }
+      const spec = entry.slice(0, eq), name = entry.slice(eq + 1);
+      const [kind, mods = ''] = spec.split(':');
+      if (kind === 'framework') tokens.push(mods.includes('+weak') ? '-weak_framework' : '-framework', name);
+      else if (kind === 'dylib' || (kind === 'static' && mods.includes('-bundle'))) tokens.push(`-l${name}`);
+    }
+  }
+  return parseNativeStaticLibs(tokens.join(' '));
+}
+
+/** Extract `native-static-libs` from Cargo JSON messages (streamed or `--message-format=json`) and optional stderr. */
+export function extractNativeStaticLibs(messages = [], stderr = '') {
+  const lines = [];
+  for (const m of messages) {
+    if (m?.reason === 'exact-native-static-libs' && typeof m.libs === 'string') lines.push(m.libs);
+    else if (m?.reason === 'compiler-message' && m.message?.level === 'note' && typeof m.message?.message === 'string' && m.message.message.startsWith('native-static-libs:')) {
+      lines.push(m.message.message.slice('native-static-libs:'.length));
+    }
+  }
+  if (typeof stderr === 'string' && stderr) {
+    for (const raw of stderr.split(/\r?\n/)) {
+      const plain = raw.replace(/\x1b\[[0-9;]*m/g, '').trim();
+      const match = /^note:\s*native-static-libs:\s*(.*)$/.exec(plain);
+      if (match) lines.push(match[1]);
+    }
+  }
+  return { found: lines.length > 0, flags: parseNativeStaticLibs(lines) };
+}
+
+export const nativeStaticLibsPath = archive => `${archive}.native-libs.json`;
+const archiveDigest = archive => existsSync(archive) ? createHash('sha256').update(readFileSync(archive)).digest('hex') : null;
+
+/** Read cached `native-static-libs` for `archive` when its sidecar matches the archive's SHA-256. */
+export function readNativeStaticLibs(archive, sha256 = null) {
+  const path = nativeStaticLibsPath(archive);
+  if (!existsSync(path)) return null;
+  try {
+    const doc = JSON.parse(readFileSync(path, 'utf8'));
+    if (!Array.isArray(doc?.flags) || typeof doc?.sha256 !== 'string') return null;
+    const expected = sha256 ?? archiveDigest(archive);
+    return expected && doc.sha256 === expected ? parseNativeStaticLibs(doc.flags.join(' ')) : null;
+  } catch { return null; }
+}
+
+/** Persist `flags` beside `archive`, keyed by the archive's SHA-256. */
+export function writeNativeStaticLibs(archive, sha256, flags) {
+  if (!archive || !sha256) return;
+  const path = nativeStaticLibsPath(archive), tmp = `${path}.${process.pid}.tmp`;
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(tmp, JSON.stringify({ sha256, flags }) + '\n');
+  renameSync(tmp, path);
+}
+
+/** Resolve and cache an Apple staticlib archive's native linker flags. */
+export function resolveArchiveNativeLibs({ archive, sha256 = null, messages = [], stderr = '', builders = [] }) {
+  const digest = sha256 ?? archiveDigest(archive);
+  const extracted = extractNativeStaticLibs(messages, stderr);
+  if (extracted.found) {
+    writeNativeStaticLibs(archive, digest, extracted.flags);
+    return extracted.flags;
+  }
+  const cached = readNativeStaticLibs(archive, digest);
+  if (cached !== null) return cached;
+  return nativeStaticLibsFromBuilders(builders);
+}
+
+/** Run a staticlib Cargo compile and return its cached/extracted Apple native linker flags.
+ * Re-links the staticlib once if a cached archive has no diagnostic replay and no matching sidecar. */
+export function captureArchiveNativeLibs(archive, runCompile) {
+  const parse = result => (result.stdout ?? '').split('\n').filter(Boolean).flatMap(line => {
+    try { return [JSON.parse(line)]; } catch { return []; }
+  });
+  let result = runCompile(), messages = parse(result);
+  let extracted = extractNativeStaticLibs(messages, result.stderr ?? '');
+  let digest = archiveDigest(archive);
+  if (!extracted.found && digest && readNativeStaticLibs(archive, digest) === null && messages.some(m => m.reason === 'compiler-artifact' && m.fresh && m.filenames?.some(f => basename(f) === basename(archive)))) {
+    rmSync(archive, { force: true });
+    result = runCompile();
+    messages = parse(result);
+    extracted = extractNativeStaticLibs(messages, result.stderr ?? '');
+    digest = archiveDigest(archive);
+  }
+  if (extracted.found) {
+    writeNativeStaticLibs(archive, digest, extracted.flags);
+    return extracted.flags;
+  }
+  return readNativeStaticLibs(archive, digest) ?? nativeStaticLibsFromBuilders(messages.filter(m => m.reason === 'build-script-executed').map(m => ({ libraries: m.linked_libs })));
+}
+
+/** Drop a package library's own link name (`appleLinkArgs` supplies its framework separately) and
+ * clang's compiler runtime (`clang_rt.*`): a `cc` build script names it for the C compiler's own
+ * link, it lives in clang's resource directory, which is not on the linker's search path, and the
+ * Swift driver already links the runtime the target needs. */
+export function filterAppleRustLinkFlags(flags = [], library = null) {
+  const skip = library?.link ?? null;
+  const keep = (name) => name !== skip && !name.startsWith('clang_rt.');
+  const out = [];
+  for (let i = 0; i < flags.length; i++) {
+    const flag = flags[i];
+    if ((flag === '-framework' || flag === '-weak_framework') && i + 1 < flags.length) {
+      const name = flags[++i];
+      if (name !== skip) out.push(flag, name);
+    } else if (flag.startsWith('-weak-l')) {
+      if (keep(flag.slice(7))) out.push(flag);
+    } else if (flag.startsWith('-l')) {
+      if (keep(flag.slice(2))) out.push(flag);
+    }
+  }
+  return out;
+}
+
+/** Linker arguments for `swift build` / `swiftc` from an Apple staticlib's native requirements. */
+export function appleRustLinkArgs(flags = [], library = null) {
+  return filterAppleRustLinkFlags(flags, library).flatMap(flag => ['-Xlinker', flag]);
+}
+
+/** `OTHER_LDFLAGS` override for `xcodebuild build-for-testing` when a Rust staticlib needs extra Apple libraries. */
+export function appleXcodeLinkSetting(flags = [], library = null) {
+  const filtered = filterAppleRustLinkFlags(flags, library);
+  return filtered.length ? [`OTHER_LDFLAGS=$(inherited) ${filtered.join(' ')}`] : [];
 }

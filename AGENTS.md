@@ -263,6 +263,9 @@ section binds (`rules/RULES.md`, "Agents").
 - Optional capability is a separate artifact loaded on demand (the GPU module) or another
   executor (the browser, for motion on the web) — never a cargo feature on a core crate.
   Each crate depends on strictly less than the one above it; there is no build matrix.
+- **Major-version docs cutover:** `docs/site/constants/versions.ts` records `CURRENT_DOCS_VERSION`,
+  which `docs/site/tools/gen.ts` checks against root `package.json`'s `name`. Before or right after
+  replacing `docs/` for a new major version, run `bun --cwd docs/site run snapshot-version <old> --from-git --next <new>` (see `docs/site/AGENTS.md`).
 
 The Snapback client (`snapback4/`) is not in this repository, and Exact works without it: an app that
 asks for Snapback is told the client is missing. A checkout that has it there uses published

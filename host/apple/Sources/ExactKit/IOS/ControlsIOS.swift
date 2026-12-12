@@ -29,6 +29,10 @@ package final class ControlHost: NSObject {
     package var appliedRange: [UInt32: String] = [:]
     /// Value controls whose `value` a batch wrote and that have not shown it (`valueWritten`).
     package var writtenValues: Set<UInt32> = []
+    /// The author's `disabled` last written into each control other than a native button; a new control has none
+    /// and is enabled. It is written again only when it changes, so a hatch's `isEnabled` holds through a batch
+    /// that leaves `disabled` alone.
+    private var appliedDisabled: [UInt32: String] = [:]
     /// The value control whose own event is being sent, and whether a batch
     /// wrote its `value` meanwhile (`deliver`).
     package var delivering: (id: UInt32, wrote: Bool)?
@@ -100,7 +104,14 @@ package final class ControlHost: NSObject {
     private func dropControl(_ id: UInt32) {
         guard let old = controls.removeValue(forKey: id) else { return }
         old.removeFromSuperview()
-        if old is NativeButtonIOS { presenter.menus.kept.syncOwed = true }
+        if let button = old as? NativeButtonIOS {
+            presenter.menus.kept.syncOwed = true
+            #if os(iOS)
+            if button.popover != nil || presenter.views[id]?.props["popovertarget"] != nil { presenter.nativeControlMenusOwed = true }
+            #else
+            if presenter.views[id]?.props["popovertarget"] != nil { presenter.nativeControlMenusOwed = true }
+            #endif
+        }
     }
 
     /// The control the node shows, made (or remade, when its kind changes).
@@ -115,6 +126,9 @@ package final class ControlHost: NSObject {
             kinds[node.id] = kind
             #if os(iOS)
             presenter.menus.adoptNativeMenu(kept, of: node)
+            if kept.popover != nil || node.props["popovertarget"] != nil { presenter.nativeControlMenusOwed = true }
+            #else
+            if node.props["popovertarget"] != nil { presenter.nativeControlMenusOwed = true }
             #endif
             presenter.menus.kept.syncOwed = true
             return kept
@@ -124,9 +138,12 @@ package final class ControlHost: NSObject {
         menus.removeValue(forKey: node.id)
         appliedRange.removeValue(forKey: node.id)
         writtenValues.remove(node.id)
+        appliedDisabled.removeValue(forKey: node.id)
         let made: UIControl
-        if kind == "button" { made = makeNativeButton(node); presenter.menus.kept.syncOwed = true } // LLP 1069.011
-        else { made = family.make(kind, for: node) }
+        if kind == "button" {
+            made = makeNativeButton(node); presenter.menus.kept.syncOwed = true // LLP 1069.011
+            if node.props["popovertarget"] != nil { presenter.nativeControlMenusOwed = true }
+        } else { made = family.make(kind, for: node) }
         made.tag = Int(node.id)
         // Its natural size follows text size, weight and scale, which no batch says.
         MainActor.assumeIsolated {
@@ -167,11 +184,14 @@ package final class ControlHost: NSObject {
         #if os(iOS)
         presenter.menus.parkNativeMenu(id)
         #endif
+        if let button = controls[id] as? NativeButtonIOS {
+            button.isEnabled = button.written?.disabled != "true"
+        }
         controls.removeValue(forKey: id)
         reported.removeValue(forKey: id); faces.removeValue(forKey: id); kinds.removeValue(forKey: id)
         menus.removeValue(forKey: id); selectMenus.removeValue(forKey: id); radioGroups.removeValue(forKey: id)
         lastRange.removeValue(forKey: id); appliedRange.removeValue(forKey: id)
-        picked.removeValue(forKey: id); writtenValues.remove(id)
+        picked.removeValue(forKey: id); writtenValues.remove(id); appliedDisabled.removeValue(forKey: id)
     }
 
     /// Whether a native button's control could not show: it is in a closed
@@ -220,9 +240,17 @@ package final class ControlHost: NSObject {
         let hidden = currentHiddenCovers()
         let hasClosedBoxes = !presenter.chrome.ids("popover").isEmpty || !presenter.chrome.ids("tag:dialog").isEmpty
         var memo: [ObjectIdentifier: Bool] = [:]
-        if waiting.contains(where: { presenter.views[$0].map { !unshown($0, hiddenCovers: hidden, checkClosedBoxes: hasClosedBoxes, memo: &memo) } ?? false }) {
-            sync(contents: false)
+        let waking = waiting.filter { presenter.views[$0].map { !unshown($0, hiddenCovers: hidden, checkClosedBoxes: hasClosedBoxes, memo: &memo) } ?? false }
+        guard !waking.isEmpty else { return }
+        sync(contents: false)
+        #if os(iOS)
+        if waking.contains(where: { id in
+            guard let node = presenter.views[id] else { return false }
+            return node.props["popovertarget"] != nil || node.props["commandfor"] != nil
+        }) {
+            presenter.menus.sync()
         }
+        #endif
     }
 
     /// Asks for the face of `id` again at its next read.
@@ -290,6 +318,7 @@ package final class ControlHost: NSObject {
             appliedRange.removeValue(forKey: id)
             picked.removeValue(forKey: id)
             writtenValues.remove(id)
+            appliedDisabled.removeValue(forKey: id)
         }
         var sizes: [(UInt32, CGSize?)] = []
         for owner in owners {
@@ -307,7 +336,11 @@ package final class ControlHost: NSObject {
             if let b = control as? NativeButtonIOS { configureNative(b, owner, accent: owner.carriedAccent) }
             else { family.configure(control, owner, checked: owner.props["checked"].map { $0 == "true" }) }
             if !(control is NativeButtonIOS) {
-                assign(control, \.isEnabled, !owner.disabled)
+                let disabled = owner.props["disabled"]
+                if appliedDisabled[owner.id] != disabled {
+                    appliedDisabled[owner.id] = disabled
+                    assign(control, \.isEnabled, !owner.disabled)
+                }
                 assign(control, \.accessibilityLabel, owner.controlLabel)
                 // An authored label replaces UIKit's title on a pop-up button, so expose the chosen option as its value.
                 if owner.props["type"] == "select" { assign(control, \.accessibilityValue, selectValue(for: owner)) }
@@ -463,6 +496,7 @@ package final class ControlHost: NSObject {
         lastRange.removeAll()
         appliedRange.removeAll()
         writtenValues.removeAll()
+        appliedDisabled.removeAll()
         picked.removeAll()
         faces.removeAll()
     }

@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { androidAdb, androidSdk } from '../../scripts/agent-android.mjs';
+import { pickedPaths } from '../../scripts/agent-keys.mjs';
 import { open } from '../../scripts/agent.mjs';
 import { decodePng } from '../../scripts/png.mjs';
 import { contractTool } from '../../scripts/tools.mjs';
@@ -85,7 +86,7 @@ export async function pickAndWait(session, file, { timeoutMs = 30000, pollMs = 1
   if (!tapReply || tapReply.error || tapReply.refused || tapReply.landError || tapReply.delivery === 'unsupported') {
     throw new Error(`tap choose failed for ${file}: ${JSON.stringify(tapReply)}`);
   }
-  const pickReply = await session.type('@pick', file);
+  const pickReply = await session.type('@pick', `${file}\n`);
   if (
     !pickReply ||
     pickReply.error ||
@@ -201,16 +202,47 @@ test('pickAndWait rejects failed driver replies and stale previous picks', async
     { photo: 'app:/tmp/picked/3-picked.heic', status: 'loaded', err: '' },
   ];
   let idx = 0;
+  const typed = [];
   const settled = await pickAndWait(
     {
       state: async () => ({ slots: sequence[Math.min(idx++, sequence.length - 1)] }),
       tap: async () => ({ tapped: 1, delivery: 'activation' }),
-      type: async () => ({ capability: 'pick', answered: 'value', delivery: 'substituted' }),
+      type: async (target, value) => {
+        typed.push([target, value]);
+        return { capability: 'pick', answered: 'value', delivery: 'substituted' };
+      },
     },
     'photo-free.heic',
     { timeoutMs: 500, pollMs: 1 },
   );
   expect(settled).toEqual({ photo: 'app:/tmp/picked/3-picked.heic', status: 'loaded', err: '' });
+  expect(typed).toEqual([['@pick', 'photo-free.heic\n']]);
+});
+
+test('pickAndWait sends newline-delimited paths so spaces stay intact', async () => {
+  const spacedPath = '/tmp/exact heif dir/my photo 1.heic';
+  const typed = [];
+  let reads = 0;
+  const settled = await pickAndWait(
+    {
+      state: async () => ({
+        slots:
+          reads++ === 0
+            ? { photo: '', status: 'idle', err: '' }
+            : { photo: 'app:/tmp/picked/1-picked.heic', status: 'loaded', err: '' },
+      }),
+      tap: async () => ({ tapped: 1, delivery: 'activation' }),
+      type: async (target, value) => {
+        typed.push([target, value]);
+        return { capability: 'pick', answered: 'value', delivery: 'substituted' };
+      },
+    },
+    spacedPath,
+    { timeoutMs: 500, pollMs: 1 },
+  );
+  expect(settled).toEqual({ photo: 'app:/tmp/picked/1-picked.heic', status: 'loaded', err: '' });
+  expect(typed).toEqual([['@pick', `${spacedPath}\n`]]);
+  expect(pickedPaths(typed[0][1])).toEqual([spacedPath]);
 });
 
 test('androidAdb reuses Android SDK lookup across env vars and platforms', () => {

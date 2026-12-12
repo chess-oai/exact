@@ -4,6 +4,21 @@
 use super::*;
 
 impl Images {
+    pub(super) fn sync_loaded(&mut self) {
+        if !self.loaded_dirty {
+            return;
+        }
+        self.loaded_dirty = false;
+        self.loaded = self
+            .views
+            .iter()
+            .filter_map(|(id, view)| {
+                self.bitmaps
+                    .get(id)
+                    .map(|b| (view.displayed_source.clone(), b.natural()))
+            })
+            .collect();
+    }
     /// Pending work, including capacity waits; this is not an animation request.
     pub fn pending(&self) -> bool {
         self.pending_work(false)
@@ -38,7 +53,7 @@ impl Images {
                 && match v
                     .source_id
                     .as_ref()
-                    .and_then(|source| self.backend.prepared(source.id))
+                    .and_then(|source| source.prepared_if_live())
                 {
                     Some(Prepared::Ready(_)) => {
                         v.visible
@@ -162,23 +177,106 @@ impl Images {
                     )
             })
     }
+    /// Bytes of pictures released by [`Self::release_parked`] that are still in
+    /// `retiring_bytes` because a scene or renderer cache holds them until the
+    /// next paint (`frame_submitted`).
+    pub(super) fn returning_released_bytes(&mut self) -> u64 {
+        if self.returning_bitmaps.is_empty() {
+            return 0;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut bytes = 0u64;
+        self.returning_bitmaps.retain(|weak| {
+            let Some(bitmap) = weak.upgrade() else {
+                return false;
+            };
+            if seen.insert(Arc::as_ptr(&bitmap) as usize) {
+                bytes = bytes.saturating_add(bitmap.retiring_bytes());
+            }
+            true
+        });
+        bytes
+    }
+    /// Submits a view's decode. On Windows, when the preferred DCT key for a
+    /// baseline JPEG misses the cache, checks for an already-resident streamed
+    /// thumbnail before queueing a fresh decode that could park on budget.
+    pub(super) fn request_view_decode(
+        &mut self,
+        demand: &mut Demand,
+        decode: &mut png_decode::DecodePlan,
+    ) -> (Result<RequestId, Refusal>, bool) {
+        #[cfg(windows)]
+        if let Some(streamed) = decode.streamed() {
+            let (asked, let_go_pref) = self.request_cached_before_parts(*demand);
+            if asked != Err(Refusal::Stale) {
+                return (asked, let_go_pref);
+            }
+            let mut streamed_demand = *demand;
+            streamed_demand.key.variant = streamed.storage();
+            streamed_demand.cost = streamed.cost;
+            let (asked, let_go_streamed) = self.request_cached_before_parts(streamed_demand);
+            if asked.is_ok() {
+                *demand = streamed_demand;
+                *decode = streamed;
+                return (asked, let_go_pref || let_go_streamed);
+            }
+            let (asked, let_go_req) = self.request_before_parts(*demand);
+            return (asked, let_go_pref || let_go_streamed || let_go_req);
+        }
+        #[cfg(not(windows))]
+        let _ = decode;
+        self.request_before_parts(*demand)
+    }
+    /// On Windows, when a parked DCT baseline-JPEG view's streamed variant has
+    /// landed in the cache (e.g. decoded by another view), attach to that
+    /// resident picture immediately instead of waiting or downsizing.
+    #[cfg(windows)]
+    pub(super) fn take_cached_streamed(
+        &mut self,
+        id: ViewId,
+        old_request: RequestId,
+        header: png_decode::Header,
+        demand: Demand,
+        reports: &mut Vec<Report>,
+    ) -> Option<bool> {
+        let streamed = png_decode::DecodePlan::of_key(header, &demand.key)
+            .ok()?
+            .streamed()?;
+        let mut streamed_demand = demand;
+        streamed_demand.key.variant = streamed.storage();
+        streamed_demand.cost = streamed.cost;
+        let (asked, let_go) = self.request_cached_before_parts(streamed_demand);
+        let request = asked.ok()?;
+        self.backend.forget(old_request);
+        self.reveal.forget_staged(old_request);
+        if let Some(view) = self.views.get_mut(&id) {
+            view.request = Some((request, streamed.full()));
+            view.requested_demand = Some(streamed_demand);
+            view.refusal = None;
+        }
+        if let Some(lease) = self.backend.session.take_ready(request) {
+            self.accept_lease(id, request, lease, reports);
+        }
+        Some(let_go)
+    }
     /// Part (3) of the budget-wait rule (LLP 1010 §6.3) for the parked views
     /// `waiting` names, most urgent first: releases their old pictures, least
     /// urgent first, until one can run, and none if all would not let one.
     /// Whether a second pass of the poll may ask for something else.
     pub(super) fn release_parked(&mut self, waiting: &[(ViewId, png_decode::Header, u64)]) -> bool {
+        let returning = self.returning_released_bytes();
         let (session, views) = (&self.backend.session, &self.views);
         let holds = |free| {
             (waiting.iter()).any(|&(id, h, peak)| peak <= free || view_fits(h, &views[&id], free))
         };
         let (stats, budget) = (session.stats(), session.budget());
-        let held = stats.pinned_bytes + stats.retiring_bytes;
+        // Released pictures still held by a scene or renderer cache return
+        // their retiring bytes at the next paint: credit them so another view
+        // is not blanked for nothing.
+        let held = (stats.pinned_bytes + stats.retiring_bytes).saturating_sub(returning);
         let free_after = |returned: u64| budget.saturating_sub(held.saturating_sub(returned));
-        // A release before a pending paint that a renderer still holds returns
-        // its bytes at that paint: another now would blank a view for nothing.
-        let unpainted = stats.retiring_bytes > 0 && !self.posters_changed.is_empty();
         let picture = |id| {
-            let lease = views[id].lease.as_ref().filter(|_| !unpainted)?;
+            let lease = views[id].lease.as_ref()?;
             let bitmap = lease.payload::<Arc<Bitmap>>();
             Some(Arc::as_ptr(bitmap.expect("a view's lease is its picture")))
         };
@@ -210,8 +308,16 @@ impl Images {
         };
         for &id in released.iter().flat_map(|(_, group)| group) {
             let view = self.views.get_mut(&id).unwrap();
+            let released_bitmap = view
+                .lease
+                .as_ref()
+                .and_then(|l| l.payload::<Arc<Bitmap>>())
+                .cloned();
             (view.lease, view.size_reported) = (None, false);
             self.bitmaps.remove(&id);
+            if let Some(bitmap) = released_bitmap {
+                self.returning_bitmaps.push(Arc::downgrade(&bitmap));
+            }
             self.posters_changed.push(id);
         }
         true
@@ -266,5 +372,33 @@ impl Images {
                 .wait_timeout_while(lock, duration, |revision| *revision == seen)
                 .unwrap(),
         );
+    }
+    /// Raster-only counters; encoded resolver caches and GPU driver memory differ.
+    pub fn diagnostics(&self) -> serde_json::Value {
+        let s = self.stats();
+        let g = Gate::process().stats();
+        let mut reasons = BTreeMap::<String, usize>::new();
+        for reason in self.views.values().filter_map(|v| v.refusal) {
+            *reasons.entry(format!("{reason:?}")).or_default() += 1;
+        }
+        let waiting = self
+            .views
+            .values()
+            .filter(|v| {
+                v.request.is_some_and(|(id, _)| {
+                    self.backend.session.status(id) == Some(RequestStatus::WaitingBudget)
+                })
+            })
+            .count();
+        serde_json::json!({"residentBytes":s.resident_bytes,"reservedBytes":s.reserved_bytes,
+            "pinnedBytes":s.pinned_bytes,"coldBytes":s.cold_bytes,"retiringBytes":s.retiring_bytes,
+            "peakBytes":s.peak_bytes,"running":s.running,"processRunning":g.running,
+            "ready":s.ready,"deliveryCells":s.delivery_cells,"pendingJobs":s.pending_jobs,
+            "subscribers":s.subscribers,"coldEntries":s.cold_entries,"sourceEntries":self.backend.sources(),
+            "remoteFetches":self.backend.downloads.as_ref().map_or(0, |d| d.fetches.load(std::sync::atomic::Ordering::Relaxed)),
+            "remoteCacheBytes":self.backend.downloads.as_ref().map_or(0, |d| d.cached_bytes()),
+            "liveDiagnostics":self.loaded.len(),"deferred":self.deferred,
+            "budgetWaits":waiting,"refusalReasons":reasons,
+            "refused":self.views.values().filter(|v| v.refusal.is_some()).count()})
     }
 }

@@ -9,19 +9,22 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { cdpBrowser, chromium } from '../../../scripts/agent-launch.mjs';
 import { need } from '../../../scripts/coverage.mjs';
+import { compilerCargo } from '../../../scripts/tools.mjs';
 import { builtFile } from '../../web-js/content-names.mjs';
 import { webCompiler } from '../../web-js/module.mjs';
 import { hostFixtureFile } from './glue-fixture.mjs';
 import { runtimeSource, stageHostHelpers } from './stand-ins.mjs';
 import { runtimeHarness } from './js-runtime-harness.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const { unavailable } = chromium(), chromeTest = need('chrome', unavailable);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const READ_BYTES = 12_582_900;
 
-const built = spawnSync('cargo', ['build', '-q', '-p', 'exact-web-js'], { cwd: ROOT, encoding: 'utf8' });
+const cargo = compilerCargo('build', process.env, process.env.CARGO_TARGET_DIR, { pkg: 'exact-web-js' });
+const built = spawnSync(cargo.cmd, cargo.pre, { cwd: ROOT, env: cargo.env, encoding: 'utf8' });
 if (built.status !== 0) throw new Error(built.stderr || 'grant normalizer build failed');
-const normalizer = resolve(process.env.CARGO_TARGET_DIR || resolve(ROOT, 'target'), `debug/exact-web-js${process.platform === 'win32' ? '.exe' : ''}`);
+const normalizer = resolve(ROOT, process.env.CARGO_TARGET_DIR || 'target', `debug/exact-web-js${process.platform === 'win32' ? '.exe' : ''}`);
 function normalized(spec) {
   const scratch = mkdtempSync(resolve(tmpdir(), 'exact-grants-')), input = resolve(scratch, 'grants.txt');
   writeFileSync(input, spec);
@@ -89,40 +92,26 @@ test('documents-glue and storage-request serve ranged reads on doc:/ including >
     bigBytes.set(new TextEncoder().encode('HEAD'), 0);
     bigBytes.set(new TextEncoder().encode('TAIL!!'), READ_BYTES + 4);
     let bigModified = 1_700_000_000_000;
-    const bigHandle = {
-      kind: 'file', name: 'rom.gba',
-      async queryPermission() { return 'granted'; },
-      async getFile() { return new File([bigBytes], 'rom.gba', { lastModified: bigModified }); },
+    let wholeReads = 0;
+    const { mint } = globalThis.exact.documents;
+    const queryPermission = async () => 'granted';
+    const handle = (name, getFile) => ({ kind: 'file', name, getFile, queryPermission });
+    const folder = (name, child) => {
+      const get = kind => async n => {
+        if (n !== child?.name) throw new DOMException(n, 'NotFoundError');
+        if (child.kind !== kind) throw new DOMException(n, 'TypeMismatchError');
+        return child;
+      };
+      return { kind: 'directory', name, queryPermission, getFileHandle: get('file'), getDirectoryHandle: get('directory') };
     };
-    const subFile = {
-      kind: 'file', name: 'child.txt',
-      async queryPermission() { return 'granted'; },
-      async getFile() { return new File(['hello-world'], 'child.txt', { lastModified: 1_700_000_000_123 }); },
-    };
-    const subDir = {
-      kind: 'directory', name: 'sub',
-      async queryPermission() { return 'granted'; },
-      async getFileHandle(n) { if (n === 'child.txt') return subFile; throw new DOMException(n, 'NotFoundError'); },
-      async getDirectoryHandle(n) { throw new DOMException(n, 'NotFoundError'); },
-      async *entries() { yield ['child.txt', subFile]; },
-    };
-    const folderHandle = {
-      kind: 'directory', name: 'chosen',
-      async queryPermission() { return 'granted'; },
-      async getFileHandle(n) { if (n === 'sub') throw new DOMException(n, 'TypeMismatchError'); throw new DOMException(n, 'NotFoundError'); },
-      async getDirectoryHandle(n) { if (n === 'sub') return subDir; throw new DOMException(n, 'NotFoundError'); },
-      async *entries() { yield ['sub', subDir]; },
-    };
-    const eisdirFolderHandle = {
-      kind: 'directory', name: 'EISDIR-backups',
-      async queryPermission() { return 'granted'; },
-      async getFileHandle(n) { throw new DOMException(n, 'NotFoundError'); },
-      async getDirectoryHandle(n) { throw new DOMException(n, 'NotFoundError'); },
-      async *entries() {},
-    };
-    const docFile = globalThis.exact.documents.mint(bigHandle);
-    const docFolder = globalThis.exact.documents.mint(folderHandle);
-    const docEisdirFolder = globalThis.exact.documents.mint(eisdirFolderHandle);
+    const docFile = mint(handle('rom.gba', async () => {
+      const file = new File([bigBytes], 'rom.gba', { lastModified: bigModified });
+      file.arrayBuffer = () => { wholeReads++; return bigBytes.buffer; };
+      return file;
+    }));
+    const child = handle('child.txt', async () => new File(['hello-world'], 'child.txt'));
+    const docFolder = mint(folder('chosen', folder('sub', child)));
+    const docEisdirFolder = mint(folder('EISDIR-backups'));
     const docRoot = docFile.slice(0, docFile.lastIndexOf('/'));
     const grants = normalized('fs.read doc:/');
     const fs = globalThis.exact.documents.files(grants);
@@ -156,12 +145,7 @@ test('documents-glue and storage-request serve ranged reads on doc:/ including >
 
     // A picked File with negative lastModified (-1) round-trips `{ expect: await fs.stat(path) }`.
     let negModified = -1;
-    const negHandle = {
-      kind: 'file', name: 'old.bin',
-      async queryPermission() { return 'granted'; },
-      async getFile() { return new File(['OLD!'], 'old.bin', { lastModified: negModified }); },
-    };
-    const negDoc = globalThis.exact.documents.mint(negHandle);
+    const negDoc = mint(handle('old.bin', async () => new File(['OLD!'], 'old.bin', { lastModified: negModified })));
     const negStat = await fs.stat(negDoc);
     expect(negStat.modifiedMs).toBe(-1);
     expect(decode(await fs.readRange(negDoc, 0, 4, { expect: negStat }))).toBe('OLD!');
@@ -170,7 +154,11 @@ test('documents-glue and storage-request serve ranged reads on doc:/ including >
 
     // Rust storage-request.js on doc:/
     const requests = createStorageRequests('test.range', grants);
-    const run = async (args) => JSON.parse(new TextDecoder().decode(await requests.run(JSON.stringify({ version: 1, op: 'fs.readRange', args }))));
+    const run = async (args, op = 'fs.readRange') => JSON.parse(decode(await requests.run(JSON.stringify({ version: 1, op, args }))));
+    expect(await run({ path: docFile }, 'fs.readFile')).toEqual({ error: 'storage result exceeds its byte limit' });
+    expect(wholeReads).toBe(0);
+    expect((await fs.readFile(docFile)).byteLength).toBe(bigBytes.length);
+    expect(wholeReads).toBe(1);
     const tail = await run({ path: docFile, position: READ_BYTES + 4, length: 6 });
     expect(atob(tail.base64)).toBe('TAIL!!');
     expect((await run({ path: docFile, position: 0, length: 0, expect: stat })).error).toStartWith('document ECHANGED: ');
@@ -211,6 +199,7 @@ test('memoryFile reuses one immutable File snapshot across readRange calls and r
   const RealFile = globalThis.File;
   const constructed = [];
   class CountingFile extends RealFile {
+    arrayBuffer() { throw new Error('append must not read the previous file'); }
     constructor(bits, name, options) {
       super(bits, name, options);
       constructed.push({ name, size: this.size });
@@ -398,12 +387,23 @@ test('web wasm storage.js bridges readRange, enforces grants and cap before agen
   noStore.dispose();
 });
 
-test('web JS ts-data.js enforces readRange validation, overlay, grants, cap before agent no-store ENOENT, and known folders', async () => {
+function storageRuntime(key = null) {
   const { dir } = runtimeHarness();
   const stub = (file, text) => writeFileSync(resolve(dir, file), text);
   stub('storage-environment.js', readFileSync(resolve(ROOT, 'host/web/storage-environment.js'), 'utf8')
     .replace('export function storageKey(', 'export function _unusedStorageKey(')
-    + '\nexport const storageKey = () => null;\n');
+    + `\nexport const storageKey = () => ${JSON.stringify(key)};\n`);
+  const tsDataSrc = "import './ts-link.js';\n" + runtimeSource('ts-data.js')
+    .replace("'__APP_TS__'", JSON.stringify(resolve(dir, 'app.mjs')))
+    .replace('__AUTH_IMPORT__', '')
+    .replace('__AUTH_INSTALL__', '')
+    .replace("'__FETCH_MODULE__'", "'./ts-fetch.js'");
+  writeFileSync(resolve(dir, 'ts-data.js'), tsDataSrc);
+  return { dir, stub };
+}
+
+test('web JS ts-data.js enforces readRange validation, overlay, grants, cap before agent no-store ENOENT, and known folders', async () => {
+  const { dir, stub } = storageRuntime();
   stub('storage-fs.js', `export * from ${JSON.stringify(resolve(ROOT, 'host/web/storage-fs.js'))};\n`);
   stub('grant-admission.js', `export * from ${JSON.stringify(resolve(ROOT, 'host/web/grant-admission.js'))};\n`);
   stub('admission-data.js', `export const tsGrantSet = ${JSON.stringify(normalized('fs.read app:/data'))};\n`);
@@ -423,12 +423,6 @@ test('web JS ts-data.js enforces readRange validation, overlay, grants, cap befo
       if (op === 'capture') { globalThis.__rangeStorage = storage; return 'captured'; }
       return 'idle';
     }`);
-  const tsDataSrc = "import './ts-link.js';\n" + runtimeSource('ts-data.js')
-    .replace("'__APP_TS__'", JSON.stringify(resolve(dir, 'app.mjs')))
-    .replace('__AUTH_IMPORT__', '')
-    .replace('__AUTH_INSTALL__', '')
-    .replace("'__FETCH_MODULE__'", "'./ts-fetch.js'");
-  writeFileSync(resolve(dir, 'ts-data.js'), tsDataSrc);
 
   const page = globalThis.document;
   globalThis.document = { querySelector: () => null, getElementById: () => ({}) };
@@ -464,11 +458,7 @@ test('web JS ts-data.js enforces readRange validation, overlay, grants, cap befo
 });
 
 test('web JS ts-data.js with empty grants and no scratch store rejects readRange as denied without agent journaling', async () => {
-  const { dir } = runtimeHarness();
-  const stub = (file, text) => writeFileSync(resolve(dir, file), text);
-  stub('storage-environment.js', readFileSync(resolve(ROOT, 'host/web/storage-environment.js'), 'utf8')
-    .replace('export function storageKey(', 'export function _unusedStorageKey(')
-    + '\nexport const storageKey = () => null;\n');
+  const { dir, stub } = storageRuntime();
   stub('grant-admission.js', `export * from ${JSON.stringify(resolve(ROOT, 'host/web/grant-admission.js'))};\n`);
   stub('admission.js', `export { hasGrant, coversPath } from './grant-admission.js';
     export const createSecretFacade = () => ({ read: false });
@@ -485,12 +475,6 @@ test('web JS ts-data.js with empty grants and no scratch store rejects readRange
       if (op === 'unknown') return storage.fs.readRange('app:/unknown/game.zip', 0, 1).then(() => 'ok', e => e.kind + ':' + e.code);
       return 'idle';
     }`);
-  const tsDataSrc = "import './ts-link.js';\n" + runtimeSource('ts-data.js')
-    .replace("'__APP_TS__'", JSON.stringify(resolve(dir, 'app.mjs')))
-    .replace('__AUTH_IMPORT__', '')
-    .replace('__AUTH_INSTALL__', '')
-    .replace("'__FETCH_MODULE__'", "'./ts-fetch.js'");
-  writeFileSync(resolve(dir, 'ts-data.js'), tsDataSrc);
 
   const page = globalThis.document;
   globalThis.document = { querySelector: () => null, getElementById: () => ({}) };
@@ -536,14 +520,11 @@ test('web wasm storage.js with empty grants rejects readRange as denied before v
 });
 
 test('web JS ts-data.js forwards readRange, snapshots expect at call time, preserves ECHANGED, and guards SSR', async () => {
-  const { dir } = runtimeHarness();
-  const stub = (file, text) => writeFileSync(resolve(dir, file), text);
-  stub('storage-environment.js', readFileSync(resolve(ROOT, 'host/web/storage-environment.js'), 'utf8')
-    .replace('export function storageKey(', 'export function _unusedStorageKey(')
-    + "\nexport const storageKey = () => 'test.js.live';\n");
+  const { dir, stub } = storageRuntime('test.js.live');
   stub('grant-admission.js', `export * from ${JSON.stringify(resolve(ROOT, 'host/web/grant-admission.js'))};\n`);
-  stub('admission-data.js', `export const tsGrantSet = ${JSON.stringify(normalized('fs.read app:/data'))};\n`);
+  stub('admission-data.js', `export const tsGrantSet = ${JSON.stringify(normalized('fs.read app:/data\nfs.write app:/data'))};\n`);
   stub('storage-fs.js', `export const createFileSystem = () => ({
+    writeFile: async (_, data) => [data.buffer.byteLength, ...data],
     readRange: async (path, position, length, options) => {
       if (options?.expect && options.expect.size !== 10)
         throw Object.assign(new Error('filesystem: ECHANGED: ' + path), { kind: 'Unavailable', code: 'ECHANGED' });
@@ -598,12 +579,6 @@ test('web JS ts-data.js forwards readRange, snapshots expect at call time, prese
       if (op === 'capture') { globalThis.__liveStorage = storage; return 'captured'; }
       return 'idle';
     }`);
-  const tsDataSrc = "import './ts-link.js';\n" + runtimeSource('ts-data.js')
-    .replace("'__APP_TS__'", JSON.stringify(resolve(dir, 'app.mjs')))
-    .replace('__AUTH_IMPORT__', '')
-    .replace('__AUTH_INSTALL__', '')
-    .replace("'__FETCH_MODULE__'", "'./ts-fetch.js'");
-  writeFileSync(resolve(dir, 'ts-data.js'), tsDataSrc);
 
   const page = globalThis.document;
   globalThis.document = { querySelector: () => null, getElementById: () => ({}) };
@@ -623,6 +598,10 @@ test('web JS ts-data.js forwards readRange, snapshots expect at call time, prese
     // Stream mapper parity with native Hermes: bad args reject TypeError with no journal line;
     // valid args reject Unavailable and journal storage refused.
     expect(await ask('capture')).toBe('captured');
+    const bytes = new Uint8Array([0, 1, 2, 3]);
+    const written = globalThis.__liveStorage.fs.writeFile('app:/data/x', bytes.subarray(1, 3));
+    bytes.fill(9);
+    expect(await written).toEqual([2, 1, 2]);
     const beforeMapper = rt.journal.length;
     answering.mapperCall = { settled: true };
     try {

@@ -9,6 +9,22 @@ pub(super) fn key(rust: bool, target: Option<Target>, source: &str, args: &[Valu
     (rust, target, source.to_string(), bytes)
 }
 
+pub(super) struct ResetCall<'a>(&'a Store, Option<u64>);
+
+impl<'a> ResetCall<'a> {
+    pub(super) fn set(store: &'a Store, call: Option<u64>) -> Self {
+        let prior = store.call();
+        store.set_call(call);
+        Self(store, prior)
+    }
+}
+
+impl Drop for ResetCall<'_> {
+    fn drop(&mut self) {
+        self.0.set_call(self.1);
+    }
+}
+
 pub(super) fn recorded_key(recorded: &Recorded) -> Key {
     match recorded {
         Recorded::WorkerTurn { key, .. } => key.clone(),
@@ -31,13 +47,22 @@ pub(super) fn recorded_key(recorded: &Recorded) -> Key {
 
 /// The store a child is called with: `store`'s entries its `grants` admit,
 /// its facts, and the id of the call being made.
-pub(super) fn child_store(grants: &str, store: &Store, call: Option<u64>) -> Store {
-    let mut local = Store::new(grants, envelope::snapshot(store, grants));
+pub(super) fn child_store_parsed(
+    grants: &exact_runner::ParsedGrants,
+    store: &Store,
+    call: Option<u64>,
+) -> Store {
+    let mut local = Store::new_parsed(grants, envelope::snapshot_parsed(store, grants));
     local.set_facts(exact_runner::CallFacts {
         call,
         ..store.facts()
     });
     local
+}
+
+#[cfg(test)]
+pub(super) fn child_store(grants: &str, store: &Store, call: Option<u64>) -> Store {
+    child_store_parsed(&exact_runner::ParsedGrants::parse(grants), store, call)
 }
 
 impl<J: DataSource, R: DataSource> Mixed<J, R> {
@@ -207,8 +232,7 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
             token,
             child: None,
         });
-        let grants = self.javascript.grants();
-        let mut local = child_store(grants, store, None);
+        let mut local = child_store_parsed(&self.child_grants[0], store, None);
         let result = self
             .javascript
             .module_delivery(&mut local, kept, outcome)
@@ -278,6 +302,31 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
             }
         }
         report
+    }
+
+    /// Record an ordered member's call; it runs at dispatch, one turn at a
+    /// time per set, against the store as committed then.
+    pub(super) fn record(
+        &mut self,
+        set: usize,
+        k: Key,
+        recorded: Recorded,
+    ) -> Result<Answer, DataError> {
+        let instance = self.generations[k.0 as usize].clone();
+        let token = self.token()?;
+        let fetch = match &recorded {
+            Recorded::Resume { fetch, .. } => *fetch,
+            _ => None,
+        };
+        self.recorded.insert(token, (set, recorded));
+        self.stages
+            .entry((k, fetch))
+            .or_default()
+            .push_back(Stage::Turn(token));
+        let mut request = Request::source_turn::<crate::host_work::OrderedTurn>(token);
+        request.fetch = fetch;
+        request.module = instance;
+        Ok(Answer::Later(request))
     }
 
     pub(super) fn child_answer(
@@ -479,6 +528,7 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
                                         Recorded::WorkerTurn {
                                             key: call_key.clone(),
                                             child,
+                                            call: store.call(),
                                         },
                                     ),
                                 );
@@ -498,17 +548,17 @@ impl<J: DataSource, R: DataSource> Mixed<J, R> {
                                 .or_default()
                                 .push_back(stage);
                             if let Some(target) = target {
-                                for fetch in self
+                                for (fetch, continuation) in self
                                     .more
                                     .get(&target)
                                     .into_iter()
                                     .flatten()
-                                    .map(|r| r.fetch)
+                                    .map(|r| (r.fetch, r.continuation))
                                 {
                                     self.stages
                                         .entry((call_key.clone(), fetch))
                                         .or_default()
-                                        .push_back(Stage::Yielded(None));
+                                        .push_back(Stage::Yielded(continuation));
                                 }
                             }
                             Ok(Some(answer))
@@ -570,6 +620,7 @@ mod tests {
             epoch_at_zero: 7.,
             call: Some(1),
             web_callback: Some("https://app.example/oauth/callback".into()),
+            app_origin: true,
         });
         let child = child_store("", &store, Some(2));
         assert_eq!(

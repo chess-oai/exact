@@ -227,7 +227,8 @@ fn a_drop_released_behind_another_takes_its_target_first_and_hears_its_enter_aft
     p.drag_over(point, held);
     let first = p.drop_released(point, held).unwrap();
     p.drag_over(point, held);
-    let second = p.drop_released_behind(point, held, None).unwrap();
+    let second = p.claim_drop_behind(point, held, None).unwrap();
+    p.finish_drop_release();
     assert_eq!(
         log(&p),
         "enter, ",
@@ -249,7 +250,8 @@ fn a_failed_drop_leaves_before_one_released_behind_it_enters() {
     p.drag_over(point, held);
     let first = p.drop_released(point, held).unwrap();
     p.drag_over(point, held);
-    let second = p.drop_released_behind(point, held, None).unwrap();
+    let second = p.claim_drop_behind(point, held, None).unwrap();
+    p.finish_drop_release();
     assert_eq!(p.drop_landed(first, &Dropped::default()), None);
     assert_eq!(log(&p), "enter, leave, enter, ");
     assert!(p.drop_landed(second, &text("second")).is_some());
@@ -1371,4 +1373,14 @@ fn drop_landing_journals_omitted_vanished_and_relative_paths_alongside_survivors
             .any(|l| l.contains("relative.txt") && l.contains("could not be opened")),
         "{logs:?}"
     );
+}
+
+#[test]
+fn an_acts_input_finds_the_drag_over_the_window_owed_its_search() {
+    let mut p = booted("component App\n  view\n    column width=300 height=200\n");
+    p.host.mark_inputs();
+    p.drag_in.over = true;
+    p.drag_in.native = true;
+    let at = p.host.now() + 16.;
+    assert!(p.person(at, |p| p.drag_in.committed.is_some()));
 }

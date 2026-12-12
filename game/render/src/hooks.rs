@@ -545,6 +545,7 @@ pub(crate) struct Poses {
     tick: Option<u64>,
     generation: u64,
     parent_revision: u64,
+    parents: crate::world::ParentChanges,
 }
 impl Poses {
     pub fn track(&mut self, entities: &[Entity], world: &World) {
@@ -561,13 +562,20 @@ impl Poses {
     }
     pub fn sync(&mut self, world: &World) {
         let poses = std::cell::LazyCell::new(|| crate::world::scene::PoseRows::new(world));
-        let reset = self.generation != world.presentation_generation();
+        let initial = self.tick.is_none() || self.generation != world.presentation_generation();
         self.generation = world.presentation_generation();
         let parent_revision = world.revision::<exact_game::Parent>();
-        let parent_changed = self.parent_revision != parent_revision;
+        let parent_changed = !initial && self.parent_revision != parent_revision;
         self.parent_revision = parent_revision;
         let next = self.tick != Some(world.tick());
         self.tick = Some(world.tick());
+        if initial {
+            self.parents.reset();
+        }
+        if initial || parent_changed {
+            self.parents.begin(world);
+        }
+        let chains = parent_changed.then_some(&self.parents);
         self.entries.retain_mut(|(e, pair)| {
             let Some(pose) = poses.pose(*e) else {
                 return false;
@@ -576,11 +584,14 @@ impl Poses {
                 pair[0] = pair[1];
             }
             pair[1] = pose;
-            if reset || poses.snap(*e, parent_changed) {
+            if initial || poses.snap_in(*e, chains) {
                 pair[0] = pose;
             }
             true
         });
+        if initial || parent_changed {
+            self.parents.commit();
+        }
     }
     fn at(&self, e: Entity, alpha: f32) -> Option<Mat4> {
         let (_, pair) = self.entries.iter().find(|(id, _)| *id == e)?;
@@ -622,6 +633,46 @@ mod pose_tests {
         for (i, &e) in entities.iter().enumerate() {
             assert_eq!(poses.at(e, 0.5).unwrap().w_axis.x, i as f32);
         }
+    }
+
+    #[test]
+    fn hook_poses_snap_only_the_edited_parent_chain() {
+        struct Moving;
+        impl exact_game::Game for Moving {
+            const ID: &'static str = "hook-parent-chain";
+            type Args = ();
+            fn setup(w: &mut World, _: &()) {
+                let root = w.spawn_named("root", Transform::default());
+                w.spawn_named("free", Transform::default());
+                w.spawn_named("child", (Transform::default(), exact_game::Parent(root)));
+                w.spawn_named("other", Transform::default());
+            }
+            fn tick(w: &mut World, _: &exact_game::Input, _: &()) {
+                for name in ["free", "child"] {
+                    w.require_mut::<Transform>(name).position.x += 10.;
+                }
+            }
+        }
+        let mut sim = exact_game::Sim::<Moving>::new(()).unwrap();
+        let free = sim.world().named("free").unwrap();
+        let child = sim.world().named("child").unwrap();
+        let root = sim.world().named("root").unwrap();
+        let other = sim.world().named("other").unwrap();
+        let mut poses = Poses::default();
+        poses.track(&[free, child], sim.world());
+        poses.sync(sim.world());
+        // Edit an unrelated entity's Parent and advance one tick: neither tracked entity snaps.
+        sim.world_mut().insert(other, exact_game::Parent(root));
+        sim.run(20.);
+        poses.sync(sim.world());
+        assert_eq!(poses.at(free, 0.5).unwrap().w_axis.x, 5.);
+        assert_eq!(poses.at(child, 0.5).unwrap().w_axis.x, 5.);
+        // Reparenting `child` itself snaps `child` while `free` keeps interpolating.
+        sim.world_mut().remove::<exact_game::Parent>(child);
+        sim.run(20.);
+        poses.sync(sim.world());
+        assert_eq!(poses.at(free, 0.5).unwrap().w_axis.x, 15.);
+        assert_eq!(poses.at(child, 0.5).unwrap().w_axis.x, 20.);
     }
 }
 

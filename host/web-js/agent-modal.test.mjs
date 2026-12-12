@@ -158,8 +158,8 @@ component RenderedSheet
     countOnly = countOnly + 1
   action clean
     dirty = false
-  action explicitClose
-    close("sheet")
+  action explicitClose(id: string)
+    close(id)
   action goDetail
     nav = push(nav, "/detail")
   action onBlur
@@ -172,28 +172,28 @@ component RenderedSheet
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=\`\${e.id}\`
-            button "Open" id="open" command="show-modal" commandfor="sheet"
-            button "Open count" id="open-count" command="show-modal" commandfor="count-sheet"
-            button "Open plain" id="open-plain" command="show-modal" commandfor="plain-exit"
-            button "Open no exit" id="open-no-exit" command="show-modal" commandfor="no-exit"
+            button "Open" id="open" command="show-modal" commandfor=\`sheet-\${e.id}\`
+            button "Open count" id="open-count" command="show-modal" commandfor=\`count-sheet-\${e.id}\`
+            button "Open plain" id="open-plain" command="show-modal" commandfor=\`plain-exit-\${e.id}\`
+            button "Open no exit" id="open-no-exit" command="show-modal" commandfor=\`no-exit-\${e.id}\`
             button "Mark no exit" id="mark-no-exit" press=markNoExitDirty
             button "Mark dirty" id="mark-dirty" press=markDirty
-            button "Open reopen" id="open-reopen" command="show-modal" commandfor="reopen-sheet"
+            button "Open reopen" id="open-reopen" command="show-modal" commandfor=\`reopen-sheet-\${e.id}\`
             text \`\${reopens}\` id="reopens"
-            button "Explicit close" id="explicit-close" press=explicitClose
+            button "Explicit close" id="explicit-close" press=explicitClose(\`sheet-\${e.id}\`)
             text \`\${cancels}:\${blurs}:\${closes}\` id="counts"
-            dialog id="sheet" closedby="any" cancel=onCancel close=onClose animation="enter 10s linear both" -exact-exit-animation="fade 10s linear both"
-              button "Close" id="close" command="close" commandfor="sheet"
+            dialog id=\`sheet-\${e.id}\` testId="sheet" closedby="any" cancel=onCancel close=onClose animation="enter 10s linear both" -exact-exit-animation="fade 10s linear both"
+              button "Close" id="close" command="close" commandfor=\`sheet-\${e.id}\`
               button "Clean" id="clean" press=clean
               button "Go" id="go" press=goDetail
               input id="field" blur=onBlur
-            dialog id="count-sheet" closedby="any" cancel=onCountOnly close=onClose -exact-exit-animation="fade 10s linear both"
+            dialog id=\`count-sheet-\${e.id}\` testId="count-sheet" closedby="any" cancel=onCountOnly close=onClose -exact-exit-animation="fade 10s linear both"
               text "Count only"
-            dialog id="plain-exit" closedby="any" close=onClose -exact-exit-animation="fade 10s linear both"
+            dialog id=\`plain-exit-\${e.id}\` testId="plain-exit" closedby="any" close=onClose -exact-exit-animation="fade 10s linear both"
               text "Plain exit"
-            dialog id="no-exit" closedby="any" cancel=onNoExitCancel close=onClose
+            dialog id=\`no-exit-\${e.id}\` testId="no-exit" closedby="any" cancel=onNoExitCancel close=onClose
               text "No exit"
-            dialog id="reopen-sheet" closedby="any" cancel=onReopenCancel -exact-exit-animation="fade 10s linear both"
+            dialog id=\`reopen-sheet-\${e.id}\` testId="reopen-sheet" closedby="any" cancel=onReopenCancel -exact-exit-animation="fade 10s linear both"
               button "Stay" id="reopen-stay"
               input id="reopen-field"
         else
@@ -408,6 +408,8 @@ test.each(['tap', 'pan', 'reveal', 'pointer', 'hover', 'wheel', 'check', 'contex
     } else if (input === 'drop') {
       expect(await browser.carrier.evaluate(`(() => {
         const target = document.querySelector('[data-testid="drop"]'), dataTransfer = new DataTransfer();
+        // Script-created DataTransfers default to effectAllowed="none" (HTML §6.10.2).
+        Object.defineProperty(dataTransfer, 'effectAllowed', { value: 'all' });
         dataTransfer.items.add(new File(['hello'], 'note.txt', { type: 'text/plain' }));
         return ['dragover', 'drop'].map(type => {
           const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer });
@@ -419,6 +421,8 @@ test.each(['tap', 'pan', 'reveal', 'pointer', 'hover', 'wheel', 'check', 'contex
       // The inert drop zone declines (no copy effect, non-file drags uncancelled, drops stays 1) while the page drop guard cancels file navigation.
       expect(await browser.carrier.evaluate(`(() => {
         const target = document.querySelector('[data-testid="drop"]'), files = new DataTransfer(), text = new DataTransfer();
+        Object.defineProperty(files, 'effectAllowed', { value: 'all' });
+        Object.defineProperty(text, 'effectAllowed', { value: 'all' });
         target.inert = true; files.items.add(new File(['hello'], 'note.txt', { type: 'text/plain' }));
         text.setData('text/plain', 'hello');
         Object.defineProperty(files, 'dropEffect', { writable: true, value: 'move' });
@@ -703,8 +707,9 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
       } finally { await p.close(); }
     }
     // A custom element constructed while a commit prepares a branch: a clean dialog's cancel action moves focus to a
-    // field whose focus action calls preventDefault(), and the dialog closes; a key action's commit requests a dirty
-    // dialog's close, which joins that commit, cancels neither the key nor the close, and plays the exit.
+    // field whose focus action calls preventDefault(), and the dialog closes while the focus action's writes land; a
+    // key action's commit requests a dirty dialog's close, which joins that commit, lands its writes, cancels neither
+    // the key nor the close, and plays the exit.
     for (const [mode, tag, ctor, run] of [
       ['clean-focus', 'x-focus-probe', () => document.querySelector('#stay')?.focus(), async p => {
         await p.emulateMedia({ reducedMotion: 'reduce' });
@@ -713,10 +718,17 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
           let focusFired = false, prevented = null;
           document.querySelector('#stay').addEventListener('focus', () => { focusFired = true; });
           const s = document.querySelector('#sheet');
+          const before = document.querySelector('#side').textContent.split(':');
           s.addEventListener('cancel', e => { prevented = e.defaultPrevented; });
           window.__swapDiv = true;
           s.requestClose();
-          return { open: s.open, prevented, focusFired };
+          const after = document.querySelector('#side').textContent.split(':');
+          return {
+            open: s.open, prevented, focusFired,
+            cancels: document.querySelector('#cancels').textContent,
+            focusDelta: Number(after[1]) - Number(before[1]),
+            order: after[3],
+          };
         });
       }],
       ['nested-close', 'x-close-probe', () => document.querySelector('#sheet')?.requestClose(), async p => {
@@ -725,13 +737,22 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
           window.__swapDiv = true;
           const ev = new KeyboardEvent('keydown', { key: 'F2', bubbles: true, cancelable: true });
           document.querySelector('#stay').dispatchEvent(ev);
-          return { keyPrevented: ev.defaultPrevented, open: document.querySelector('#sheet').open, dismissing: document.querySelector('#sheet').getAttribute('data-exact-dismissing') };
+          const after = document.querySelector('#side').textContent.split(':');
+          return {
+            keyPrevented: ev.defaultPrevented,
+            open: document.querySelector('#sheet').open,
+            dismissing: document.querySelector('#sheet').getAttribute('data-exact-dismissing'),
+            cancels: document.querySelector('#cancels').textContent,
+            order: after[3],
+          };
         });
       }],
     ]) {
       await withExitPage(browser, server.url.href, async p => {
         const res = await run(p);
-        expect(res, mode).toEqual(mode === 'clean-focus' ? { open: false, prevented: false, focusFired: true } : { keyPrevented: false, open: true, dismissing: 'play' });
+        expect(res, mode).toEqual(mode === 'clean-focus'
+          ? { open: false, prevented: false, focusFired: true, cancels: 'Cancel 1', focusDelta: 1, order: 'd,' }
+          : { keyPrevented: false, open: true, dismissing: 'play', cancels: 'Cancel 1', order: 'd,' });
       }, false, new Function(`customElements.define('${tag}', class extends HTMLElement { constructor() { super(); (${ctor})(); } }); const orig = Document.prototype.createElement; Document.prototype.createElement = function(t, o) { if (window.__swapDiv && t === 'div') { window.__swapDiv = false; return orig.call(this, '${tag}'); } return orig.call(this, t, o); };`));
     }
     // Earlier target listener registration order is preserved (bubble phase, not capture).
@@ -751,6 +772,7 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
     // across first and reopened Escapes, preserves earlier page close(id) and stopImmediatePropagation exits, and plays
     // clean exits synchronously.
     const rendered = await fixture('rendered');
+    const sheetSel = '[data-testid="sheet"]';
     {
       let releaseCss;
       rendered.setHoldCss(new Promise(r => { releaseCss = r; }));
@@ -759,42 +781,42 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
         await p.goto(rendered.server.url.href, { waitUntil: 'domcontentloaded' });
         await p.waitForFunction(() => document.querySelector('link[rel="stylesheet"][media="not all"]') !== null);
         await p.locator('#open').click();
-        expect(await p.evaluate(() => document.querySelector('#sheet').open)).toBe(true);
+        expect(await p.evaluate(sel => document.querySelector(sel).open, sheetSel)).toBe(true);
         releaseCss();
         rendered.setHoldCss(null);
         await p.waitForFunction(() => globalThis.exact?.ready === true);
-        await p.evaluate(async () => {
-          const d = document.querySelector('#sheet'), a = d.getAnimations()[0];
+        await p.evaluate(async sel => {
+          const d = document.querySelector(sel), a = d.getAnimations()[0];
           if (a) a.currentTime = 9000;
           await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
           window.__animStarts = 0;
           window.__released = 0;
           (globalThis.exact.timelineReleasers ??= []).push(() => window.__released++);
           d.addEventListener('animationstart', () => window.__animStarts++);
-        });
+        }, sheetSel);
         await p.keyboard.press('Escape');
         await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-        const firstVeto = await p.evaluate(() => {
-          const d = document.querySelector('#sheet'), a = d.getAnimations()[0];
+        const firstVeto = await p.evaluate(sel => {
+          const d = document.querySelector(sel), a = d.getAnimations()[0];
           return { open: d.open, dismissing: d.hasAttribute('data-exact-dismissing'), animName: a?.animationName, time: a?.currentTime ?? 0, opacity: Number(getComputedStyle(d).opacity), animStarts: window.__animStarts, released: window.__released, counts: document.querySelector('#counts').textContent };
-        });
+        }, sheetSel);
         expect(firstVeto).toMatchObject({ open: true, dismissing: false, animName: 'enter', animStarts: 0, released: 0, counts: '1:0:0' });
         expect(firstVeto.time).toBeGreaterThanOrEqual(9000);
         expect(firstVeto.opacity).toBeGreaterThanOrEqual(0.9);
         await p.locator('#close').click();
-        await p.locator('#sheet').evaluate(el => el.getAnimations().forEach(a => a.finish()));
+        await p.locator(sheetSel).evaluate(el => el.getAnimations().forEach(a => a.finish()));
         await p.waitForFunction(() => document.querySelector('#counts').textContent === '1:0:1');
         await p.locator('#open').click();
-        await p.evaluate(async () => {
-          const d = document.querySelector('#sheet');
+        await p.evaluate(async sel => {
+          const d = document.querySelector(sel);
           d.getAnimations().forEach(a => a.finish());
           await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
           window.__animStarts = 0;
           window.__released = 0;
-        });
+        }, sheetSel);
         await p.keyboard.press('Escape');
         await p.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
-        expect(await p.evaluate(() => ({ open: document.querySelector('#sheet').open, dismissing: document.querySelector('#sheet').hasAttribute('data-exact-dismissing'), opacity: getComputedStyle(document.querySelector('#sheet')).opacity, animStarts: window.__animStarts, released: window.__released, counts: document.querySelector('#counts').textContent }))).toEqual({ open: true, dismissing: false, opacity: '1', animStarts: 0, released: 0, counts: '2:0:1' });
+        expect(await p.evaluate(sel => ({ open: document.querySelector(sel).open, dismissing: document.querySelector(sel).hasAttribute('data-exact-dismissing'), opacity: getComputedStyle(document.querySelector(sel)).opacity, animStarts: window.__animStarts, released: window.__released, counts: document.querySelector('#counts').textContent }), sheetSel)).toEqual({ open: true, dismissing: false, opacity: '1', animStarts: 0, released: 0, counts: '2:0:1' });
       } finally { rendered.setHoldCss(null); await p.close(); }
     }
     // Pre-adopted dialog: earlier page cancel listener calling close(id) still closes when authored cancel vetoes,
@@ -807,25 +829,25 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
         await p.goto(rendered.server.url.href, { waitUntil: 'domcontentloaded' });
         await p.waitForFunction(() => document.querySelector('link[rel="stylesheet"][media="not all"]') !== null);
         await p.locator('#open').click();
-        if (mode === 'early-close') await p.evaluate(() => document.querySelector('#sheet').addEventListener('cancel', () => document.querySelector('#explicit-close').click()));
+        if (mode === 'early-close') await p.evaluate(sel => document.querySelector(sel).addEventListener('cancel', () => document.querySelector('#explicit-close').click()), sheetSel);
         releaseCss();
         rendered.setHoldCss(null);
         await p.waitForFunction(() => globalThis.exact?.ready === true);
         if (mode === 'clean-exit') await p.locator('#clean').click();
         await p.keyboard.press('Escape');
-        expect(await p.evaluate(() => ({ open: document.querySelector('#sheet').open, dismissing: document.querySelector('#sheet').getAttribute('data-exact-dismissing') })), mode).toEqual({ open: true, dismissing: 'play' });
-        await p.locator('#sheet').evaluate(el => el.getAnimations().forEach(a => a.finish()));
-        await p.waitForFunction(() => !document.querySelector('#sheet').open && document.querySelector('#counts').textContent === '1:0:1');
+        expect(await p.evaluate(sel => ({ open: document.querySelector(sel).open, dismissing: document.querySelector(sel).getAttribute('data-exact-dismissing') }), sheetSel), mode).toEqual({ open: true, dismissing: 'play' });
+        await p.locator(sheetSel).evaluate(el => el.getAnimations().forEach(a => a.finish()));
+        await p.waitForFunction(sel => !document.querySelector(sel).open && document.querySelector('#counts').textContent === '1:0:1', sheetSel);
       } finally { rendered.setHoldCss(null); await p.close(); }
     }
     // A pre-adopted dialog runs its action in its own place among the cancel listeners, after a page listener added
     // before adoption, which marks the draft dirty first; the exit, whether or not it can play, comes after the action.
     // The same Event dispatched again runs the action again, as it would a page's listener.
     for (const [label, openId, sheetId, markId, reducedMotion, clean, style] of [
-      ['no exit', '#open-no-exit', '#no-exit', '#mark-no-exit', 'no-preference', false, null],
-      ['reduced motion', '#open', '#sheet', '#mark-dirty', 'reduce', true, null],
-      ['exit', '#open', '#sheet', '#mark-dirty', 'no-preference', true, null],
-      ['exit with no keyframes', '#open', '#sheet', '#mark-dirty', 'no-preference', true, 'none'],
+      ['no exit', '#open-no-exit', '[data-testid="no-exit"]', '#mark-no-exit', 'no-preference', false, null],
+      ['reduced motion', '#open', sheetSel, '#mark-dirty', 'reduce', true, null],
+      ['exit', '#open', sheetSel, '#mark-dirty', 'no-preference', true, null],
+      ['exit with no keyframes', '#open', sheetSel, '#mark-dirty', 'no-preference', true, 'none'],
     ]) {
       let releaseCss;
       rendered.setHoldCss(new Promise(r => { releaseCss = r; }));
@@ -864,9 +886,9 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
     // can refuse comes after it with the exit behind it, as on a dialog whose action was bound before it opened: neither
     // runs, and the browser closes the dialog. A counting action is bound as main binds it, after the exit, which plays.
     for (const [label, openId, sheetId, passive, expected] of [
-      ['veto', '#open', '#sheet', false, { stopped: true, open: false, dismissing: null, counts: '0:0:1' }],
-      ['count-active', '#open-count', '#count-sheet', false, { stopped: true, open: true, dismissing: 'play', counts: '0:0:0' }],
-      ['count-passive', '#open-count', '#count-sheet', true, { stopped: true, open: true, dismissing: 'play', counts: '0:0:0' }],
+      ['veto', '#open', sheetSel, false, { stopped: true, open: false, dismissing: null, counts: '0:0:1' }],
+      ['count-active', '#open-count', '[data-testid="count-sheet"]', false, { stopped: true, open: true, dismissing: 'play', counts: '0:0:0' }],
+      ['count-passive', '#open-count', '[data-testid="count-sheet"]', true, { stopped: true, open: true, dismissing: 'play', counts: '0:0:0' }],
     ]) {
       let releaseCss;
       rendered.setHoldCss(new Promise(r => { releaseCss = r; }));
@@ -897,25 +919,25 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
       try {
         await p.goto(rendered.server.url.href, { waitUntil: 'domcontentloaded' });
         await p.waitForFunction(() => document.querySelector('link[rel="stylesheet"][media="not all"]') !== null);
-        expect(await p.evaluate(() => {
-          const d = document.querySelector('#sheet');
+        expect(await p.evaluate(sel => {
+          const d = document.querySelector(sel);
           d.addEventListener('beforetoggle', e => e.preventDefault(), { once: true });
           document.querySelector('#open').click();
           return d.open;
-        })).toBe(false);
+        }, sheetSel)).toBe(false);
         releaseCss();
         rendered.setHoldCss(null);
         await p.waitForFunction(() => globalThis.exact?.ready === true);
         await p.locator('#open').click();
-        await p.evaluate(() => {
-          document.querySelector('#sheet').addEventListener('cancel', e => { window.__dp = e.defaultPrevented; });
-        });
+        await p.evaluate(sel => {
+          document.querySelector(sel).addEventListener('cancel', e => { window.__dp = e.defaultPrevented; });
+        }, sheetSel);
         await p.keyboard.press('Escape');
-        await p.evaluate(async () => {
-          document.querySelector('#sheet').getAnimations().forEach(a => a.finish());
+        await p.evaluate(async sel => {
+          document.querySelector(sel).getAnimations().forEach(a => a.finish());
           await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-        });
-        expect(await p.evaluate(() => ({ open: document.querySelector('#sheet').open, dismissing: document.querySelector('#sheet').getAttribute('data-exact-dismissing'), dp: window.__dp, counts: document.querySelector('#counts').textContent }))).toEqual({ open: true, dismissing: null, dp: true, counts: '1:0:0' });
+        }, sheetSel);
+        expect(await p.evaluate(sel => ({ open: document.querySelector(sel).open, dismissing: document.querySelector(sel).getAttribute('data-exact-dismissing'), dp: window.__dp, counts: document.querySelector('#counts').textContent }), sheetSel)).toEqual({ open: true, dismissing: null, dp: true, counts: '1:0:0' });
       } finally { rendered.setHoldCss(null); await p.close(); }
     }
     // Pre-adopted dialog with suppressed exit animation lets a later page cancel listener veto and preserves native requestClose(returnValue).
@@ -931,19 +953,19 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
         rendered.setHoldCss(null);
         await p.waitForFunction(() => globalThis.exact?.ready === true);
         await p.locator('#clean').click();
-        await p.evaluate(() => {
-          const d = document.querySelector('#sheet');
+        await p.evaluate(sel => {
+          const d = document.querySelector(sel);
           d.style.setProperty('animation', 'none', 'important');
           d.addEventListener('cancel', e => { window.__late = { openInside: d.open, dpBefore: e.defaultPrevented }; e.preventDefault(); }, { once: true });
-        });
+        }, sheetSel);
         await p.keyboard.press('Escape');
         await p.waitForFunction(() => document.querySelector('#counts').textContent === '1:0:0');
-        expect(await p.evaluate(() => ({ open: document.querySelector('#sheet').open, late: window.__late, counts: document.querySelector('#counts').textContent }))).toEqual({ open: true, late: { openInside: true, dpBefore: false }, counts: '1:0:0' });
-        expect(await p.evaluate(() => {
-          const d = document.querySelector('#sheet');
+        expect(await p.evaluate(sel => ({ open: document.querySelector(sel).open, late: window.__late, counts: document.querySelector('#counts').textContent }), sheetSel)).toEqual({ open: true, late: { openInside: true, dpBefore: false }, counts: '1:0:0' });
+        expect(await p.evaluate(sel => {
+          const d = document.querySelector(sel);
           d.requestClose('discard');
           return { open: d.open, rv: d.returnValue };
-        })).toEqual({ open: false, rv: 'discard' });
+        }, sheetSel)).toEqual({ open: false, rv: 'discard' });
       } finally { rendered.setHoldCss(null); await p.close(); }
     }
     // A pre-adopted dialog's action, asked before its exit, closes and reopens the dialog (its focus() reaches a page
@@ -960,18 +982,18 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
         rendered.setHoldCss(null);
         await p.waitForFunction(() => globalThis.exact?.ready === true);
         await p.evaluate(() => {
-          const d = document.querySelector('#reopen-sheet');
+          const d = document.querySelector('[data-testid="reopen-sheet"]');
           document.querySelector('#reopen-field').addEventListener('focus', () => { d.close(); d.showModal(); }, { once: true });
         });
         await p.keyboard.press('Escape');
         expect(await p.evaluate(() => {
-          const d = document.querySelector('#reopen-sheet');
+          const d = document.querySelector('[data-testid="reopen-sheet"]');
           return { open: d.open, dismissing: d.getAttribute('data-exact-dismissing'), reopens: document.querySelector('#reopens').textContent };
         })).toEqual({ open: true, dismissing: null, reopens: '1' });
       } finally { rendered.setHoldCss(null); await p.close(); }
     }
     // Reopening a dialog without a veto binding keeps requestDialogExit ahead of page stopImmediatePropagation listeners.
-    for (const [openId, sheetId] of [['#open-plain', '#plain-exit'], ['#open-count', '#count-sheet']]) {
+    for (const [openId, sheetId] of [['#open-plain', '[data-testid="plain-exit"]'], ['#open-count', '[data-testid="count-sheet"]']]) {
       const p = await browser.newPage({ viewport: { width: 390, height: 844 } });
       try {
         await p.goto(rendered.server.url.href);
@@ -999,15 +1021,15 @@ chromeTest('Escape goes where the browser sends it and only dialog cancel refuse
         await p.waitForFunction(() => globalThis.exact?.ready === true);
         await p.locator('#open').click();
         await p.locator('#clean').click();
-        const handed = await p.evaluate(() => {
+        const handed = await p.evaluate(sel => {
           document.querySelector('#go').click();
           document.querySelector('#field').focus();
-          const s = document.querySelector('#sheet'), seen = [];
+          const s = document.querySelector(sel), seen = [];
           s.style.setProperty('--exact-exit-animation', 'none');
           s.addEventListener('cancel', e => seen.push(e.defaultPrevented));
           s.requestClose();
           return { open: s.open, seen };
-        });
+        }, sheetSel);
         expect(handed).toEqual({ open: false, seen: [false] });
         await p.waitForFunction(() => document.querySelector('#counts').textContent === '1:1:1');
       } finally { await p.close(); }

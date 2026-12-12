@@ -45,7 +45,17 @@ package enum LiftTarget {
         let rtl = cell.effectiveUserInterfaceLayoutDirection == .rightToLeft
         let edges = UIEdgeInsets(top: inset.top, left: rtl ? inset.trailing : inset.leading,
                                  bottom: inset.bottom, right: rtl ? inset.leading : inset.trailing)
-        return UIBezierPath(roundedRect: cell.bounds.inset(by: edges), cornerRadius: ground.cornerRadius)
+        let rect = cell.bounds.inset(by: edges)
+        let radius = min(ground.cornerRadius, min(rect.width, rect.height) / 2)
+        guard radius > 0 else { return UIBezierPath(rect: rect) }
+        // On iOS 26+, a sidebar cell's background view draws its corner radius with
+        // `UICornerConfiguration.fixed(radius:)` (matching `CGPath(roundedRect:)` at `r`),
+        // whereas `UIBezierPath(roundedRect:cornerRadius:)` expands past `min(w, h) / 2 / 1.5286648`
+        // into a full capsule (e.g., 26 pt on a 69-pt row).
+        if radius * 1.5286648 > min(rect.width, rect.height) / 2 {
+            return UIBezierPath(cgPath: CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        }
+        return UIBezierPath(roundedRect: rect, cornerRadius: radius)
     }
 
     /// How a node its clip path shapes lifts, for its context menu and its drag alike (LLP 1021 §5.1, LLP 1094.000

@@ -198,6 +198,12 @@ impl<B: Brush> Layout<B> {
         self.data.clone_spans = spans;
     }
 
+    /// Zero advance and drop glyphs for preserved CR (`\r`) and FF (`\u{c}`)
+    /// clusters before breaking lines or computing content widths.
+    pub fn zero_preserved_controls(&mut self) {
+        self.data.zero_preserved_controls();
+    }
+
     /// Returns line breaker to compute lines for the layout.
     pub fn break_lines(&mut self) -> BreakLines<'_, B> {
         unjustify(&mut self.data);

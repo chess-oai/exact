@@ -379,3 +379,26 @@ fn interactive_budget_reports_geometry_feedback_without_alerting_before_renewal(
     looping.resize(50, 8);
     assert_eq!(alerts(&looping), 1, "alert fires once per spent budget");
 }
+
+#[test]
+fn terminal_boot_refuses_plain_atoms_in_a_web_plan() {
+    let source =
+        "atom mention prefix=\"@\"\ncomponent App\n  view\n    text \"@ada \" atoms=\"mention\"\n";
+    let plan = contract::compile(source).unwrap();
+    let Err(error) = Host::boot(plan, (), Mode::Fullscreen, 80, 24) else {
+        panic!("terminal boot admitted plain atoms");
+    };
+    assert!(
+        error.contains("`atoms`") && error.contains("terminal"),
+        "{error}"
+    );
+    let markdown = source.replace("atoms=", "markup=\"markdown\" atoms=");
+    assert!(Host::boot(
+        contract::compile(&markdown).unwrap(),
+        (),
+        Mode::Fullscreen,
+        80,
+        24
+    )
+    .is_ok());
+}

@@ -33,9 +33,11 @@ public final class ExactSidebarController: NSSplitViewController {
     private(set) weak var footer: NodeView?
     private(set) weak var footerPane: BlockView?
     private var removeFooter: (() -> Void)?
+    let middle: SplitMiddle
     let detail: SplitDetail
     let sidebarItem: NSSplitViewItem?
     let pageItem: NSSplitViewItem
+    private(set) var middleItem: NSSplitViewItem?
     private(set) var inspectorItem: NSSplitViewItem?
     /// What Exact last wrote to each item from the element that projects it (`SplitItemsMac.swift`).
     let itemControls = SplitItemControls()
@@ -90,6 +92,7 @@ public final class ExactSidebarController: NSSplitViewController {
         exactView = exact
         self.list = list
         self.page = page
+        middle = SplitMiddle(presenter: exact.session.presenter)
         detail = SplitDetail(presenter: exact.session.presenter)
         sidebarItem = list.map { NSSplitViewItem(sidebarWithViewController: $0) }
         pageItem = NSSplitViewItem(viewController: page)
@@ -131,6 +134,7 @@ public final class ExactSidebarController: NSSplitViewController {
         NSLayoutConstraint.deactivate(pins)
         pins = contentPins(exactView, in: page.view, cover: cover)
         NSLayoutConstraint.activate(pins)
+        middle.pin(cover: cover)
         detail.pin(cover: cover)
         pinInspector()
         pinRouteCover()
@@ -395,14 +399,18 @@ public final class ExactSidebarController: NSSplitViewController {
                                 placement: presenter.navigationHost.split.placement(of: node, in: pane))
     }
 
+    private func recordInspectorHidden(_ hidden: Bool) {
+        inspectorHidden = hidden
+        if let key = inspectorHiddenKey { UserDefaults.standard.set(hidden, forKey: key) }
+    }
+
     public override func toggleInspector(_ sender: Any?) {
         guard !contentCovered, let item = inspectorItem else { return }
         if inspectorRouteDriven, let route = inspectorNode {
             _ = exactView.session.presenter.navigationHost.dismiss(route)
             return
         }
-        inspectorHidden = !item.isCollapsed
-        if let key = inspectorHiddenKey { UserDefaults.standard.set(inspectorHidden, forKey: key) }
+        recordInspectorHidden(!item.isCollapsed)
         if inspectorHidden, let width = inspectorItem?.viewController.view.frame.width, width > 0 {
             inspectorWidth = width
             if let key = inspectorWidthKey { UserDefaults.standard.set(width, forKey: key) }
@@ -421,6 +429,11 @@ public final class ExactSidebarController: NSSplitViewController {
 
     // MARK: A list and its detail (LLP 1115.002 D4)
 
+    /// AppKit's sidebar minimum width (measured, LLP 1115.002 §1), also used as
+    /// the leading column's minimum when a three-column stack splits without a tab sidebar.
+    static let sidebarMinimum: CGFloat = 144
+    /// Default primary column width for a three-column split when no width is authored.
+    static let triplePrimaryWidth: CGFloat = 220
     /// AppKit's minimum for a content list's column (measured, LLP 1115.002
     /// §1: `NSSplitViewItem(contentListWithViewController:)`, 200 points at
     /// holding priority 255), given to the page's pane while it is a list's
@@ -437,41 +450,108 @@ public final class ExactSidebarController: NSSplitViewController {
     static let detailMinimum: CGFloat = 320
     /// Whether the detail's pane shows beside the list's column.
     private(set) var splits = false
+    /// Whether the current split is a three-column stack (`Runner::stack_split_triple`, LLP 1127 D1).
+    private(set) var tripleSplit = false
     private var authoredWidth: CGFloat?
-    /// Last laid-out list state: width AppKit actually gave, wanted width asked for, list+detail span, and split width.
-    private var listPlacement: (placed: CGFloat, asked: CGFloat, span: CGFloat, splitWidth: CGFloat)?
-    /// Active divider press: whether it hit `listDivider`, mouse-down identity, split width, resize-blocked event, and dragged width.
-    private var dividerTrack: (list: Bool, windowNumber: Int, downTime: TimeInterval, splitWidth: CGFloat, blockedEvent: NSEvent?, draggedWidth: CGFloat?)?
+    private var authoredMiddleWidth: CGFloat?
+    private struct ListPlacement {
+        var placed: CGFloat
+        var asked: CGFloat
+        var middlePlaced: CGFloat?
+        var middleAsked: CGFloat?
+        var span: CGFloat
+        var splitWidth: CGFloat
+    }
+    /// Last laid-out split columns state: widths AppKit actually gave, wanted widths asked for, columns span, and split width.
+    private var listPlacement: ListPlacement?
+    /// Active divider press: tracked divider index (`primaryDivider` or `listDivider`), mouse-down identity, split width, resize-blocked event, and dragged width.
+    private var dividerTrack: (divider: Int?, windowNumber: Int, downTime: TimeInterval, splitWidth: CGFloat, blockedEvent: NSEvent?, draggedWidth: CGFloat?)?
     private var dividerRects: [Int: NSRect] = [:]
     private var placing = false
-    /// The divider between the list's column and the detail's pane.
-    var listDivider: Int { sidebarItem == nil ? 0 : 1 }
+    /// The divider right after the primary/page column.
+    var primaryDivider: Int { sidebarItem == nil ? 0 : 1 }
+    /// The divider between the list column (page in 2-column, middle in 3-column) and the detail pane.
+    var listDivider: Int { primaryDivider + (middleItem == nil ? 0 : 1) }
+    /// Where the middle column's route is shown in a three-column split.
+    var middlePane: BlockView { middle.loadViewIfNeeded(); return middle.pane }
     /// Where the detail's routes are shown.
     var detailPane: BlockView { detail.loadViewIfNeeded(); return detail.pane }
     var listColumnWidth: CGFloat { page.view.frame.width }
+    var middleWidth: CGFloat { middleItem != nil ? middle.view.frame.width : 0 }
     var detailWidth: CGFloat { splits ? detail.view.frame.width : 0 }
+    private var primaryMinimum: CGFloat { tripleSplit ? Self.sidebarMinimum : Self.listMinimum }
     private var widthKey: String? { autosave.map { "Exact Split List Width " + $0 } }
+    private var middleWidthKey: String? { autosave.map { "Exact Split Middle Width " + $0 } }
     private var wantedListWidth: CGFloat {
         let chosen = view.window.flatMap { exactView.session.presenter.navigationHost.split.windowListWidth(in: $0) } ?? persistedWidth
-        return max(Self.listMinimum, chosen ?? authoredWidth ?? Self.listWidth)
+        let fallback = tripleSplit ? Self.triplePrimaryWidth : Self.listWidth
+        return max(primaryMinimum, chosen ?? authoredWidth ?? fallback)
+    }
+    private var wantedMiddleWidth: CGFloat {
+        let chosen = view.window.flatMap { exactView.session.presenter.navigationHost.split.windowMiddleWidth(in: $0) } ?? persistedMiddleWidth
+        return max(Self.listMinimum, chosen ?? authoredMiddleWidth ?? Self.listWidth)
+    }
+
+    /// Whether the window is wide enough to hold a trailing inspector column beside the active panes without squeezing below minimums.
+    func canFitInspector(minWidth: CGFloat, splits: Bool, triple: Bool, hasMiddle: Bool) -> Bool {
+        guard let window = view.window else { return true }
+        let available = window.contentLayoutRect.width
+        guard available > 0 else { return true }
+        let divider = splitView.dividerThickness
+        let sidebar = sidebarItem?.isCollapsed == false ? Self.sidebarMinimum : 0
+        let columns: CGFloat
+        if splits {
+            let primary = triple ? Self.sidebarMinimum : Self.listMinimum
+            let middle = hasMiddle ? Self.listMinimum + divider : 0
+            columns = sidebar + primary + divider + middle + Self.detailMinimum
+        } else {
+            columns = sidebar + max(Self.detailMinimum, minimumPageWidth)
+        }
+        return available + 0.5 >= columns + divider + minWidth
     }
 
     /// Show the detail's pane beside the page, which is then the list's
     /// column, `width` wide (nil: the person's, else the rule's); or with
-    /// `on` false take the pane away, and the page has the window. `empty`:
-    /// the pane shows no route, and says so.
-    func split(_ on: Bool, width: CGFloat?, empty: Bool) {
+    /// `on` false take the pane away, and the page has the window. When
+    /// `hasMiddle` is true, insert an AppKit content-list column between the
+    /// primary and detail panes (LLP 1127 D1). `empty`: the detail pane shows
+    /// no route, and says so.
+    func split(_ on: Bool, triple: Bool = false, width: CGFloat?, middle hasMiddle: Bool = false, middleWidth: CGFloat? = nil, empty: Bool) {
         loadViewIfNeeded()
         detail.show(empty: on && empty)
+        let wantMiddle = on && hasMiddle
         authoredWidth = on ? width : nil
+        authoredMiddleWidth = wantMiddle ? middleWidth : nil
+        let structureChanged = on != splits || detailItem.isCollapsed == on
+            || (on && triple) != tripleSplit || (middleItem != nil) != wantMiddle
         // AppKit may restore the native divider after the initial collapse.
-        if on != splits || detailItem.isCollapsed == on {
+        if structureChanged {
             splits = on
+            tripleSplit = on && triple
             placing = true
             defer { placing = false }
             let none = NSSplitViewItem.unspecifiedDimension
-            pageItem.minimumThickness = on ? Self.listMinimum : minimumPageWidth > 0 ? minimumPageWidth : none
-            pageItem.holdingPriority = on ? .init(255) : .defaultLow
+            if wantMiddle, middleItem == nil {
+                let item = NSSplitViewItem(contentListWithViewController: middle)
+                item.minimumThickness = Self.listMinimum
+                item.maximumThickness = none
+                item.holdingPriority = .init(255)
+                item.canCollapse = false
+                middleItem = item
+                middle.pin(cover: exactView.underlapsChrome)
+                let saved = splitView.autosaveName
+                if sidebarItem == nil { splitView.autosaveName = nil }
+                insertSplitViewItem(item, at: primaryDivider + 1)
+                if sidebarItem == nil { splitView.autosaveName = saved }
+            } else if !wantMiddle, let item = middleItem {
+                middleItem = nil
+                let saved = splitView.autosaveName
+                if sidebarItem == nil { splitView.autosaveName = nil }
+                removeSplitViewItem(item)
+                if sidebarItem == nil { splitView.autosaveName = saved }
+            }
+            pageItem.minimumThickness = on ? primaryMinimum : minimumPageWidth > 0 ? minimumPageWidth : none
+            pageItem.holdingPriority = on ? .init(wantMiddle ? 260 : 255) : .defaultLow
             detailItem.minimumThickness = on ? Self.detailMinimum : none
             detailItem.isCollapsed = !on
             listPlacement = nil
@@ -479,7 +559,8 @@ public final class ExactSidebarController: NSSplitViewController {
             if view.window != nil { splitView.layoutSubtreeIfNeeded() }
         }
         guard on, view.window != nil else { return }
-        if listPlacement?.asked != wantedListWidth { placeList() }
+        let middleMismatch = wantMiddle && listPlacement?.middleAsked != wantedMiddleWidth
+        if listPlacement?.asked != wantedListWidth || middleMismatch { placeList() }
     }
 
     fileprivate func observeWindowMinimum(_ window: NSWindow?) {
@@ -495,17 +576,17 @@ public final class ExactSidebarController: NSSplitViewController {
         if let window { sync(window, ()) } else { splitMinimumWidth.isActive = false }
     }
 
-    /// Arranged subviews for list and detail; child frames lag during `NSSplitView` resize notifications.
-    private var splitColumns: (list: NSView, detail: NSView)? {
+    /// Arranged subviews for primary, optional middle, and detail; child frames lag during `NSSplitView` resize notifications.
+    private var splitColumns: (primary: NSView, middle: NSView?, detail: NSView)? {
         let arranged = splitView.arrangedSubviews
-        return arranged.indices.contains(listDivider + 1) ? (arranged[listDivider], arranged[listDivider + 1]) : nil
+        guard arranged.indices.contains(listDivider + 1) else { return nil }
+        return (arranged[primaryDivider], middleItem == nil ? nil : arranged[listDivider], arranged[listDivider + 1])
     }
 
-    /// Places the list's column when the wanted width changes, or when a squeezed column has room again.
+    /// Places the split columns when wanted widths change, or when squeezed columns have room again.
     private func placeList() {
         guard splits, !placing, dividerTrack == nil, !configuringInspector,
               view.window != nil, splitView.bounds.width > 0 else { return }
-        let want = wantedListWidth
         placing = true
         defer {
             placing = false
@@ -513,26 +594,61 @@ public final class ExactSidebarController: NSSplitViewController {
         }
         splitView.layoutSubtreeIfNeeded()
         guard let columns = splitColumns else { return }
-        let current = columns.list.frame.width, span = current + columns.detail.frame.width
+        let wantPrimary = wantedListWidth
+        let rtl = splitView.userInterfaceLayoutDirection == .rightToLeft
+        if let middleView = columns.middle {
+            let curPrimary = columns.primary.frame.width, curMiddle = middleView.frame.width
+            let span = curPrimary + curMiddle + columns.detail.frame.width
+            guard span > 0 else { return }
+            let wantMiddle = wantedMiddleWidth
+            let targetPrimary = min(wantPrimary, max(primaryMinimum, span - Self.listMinimum - Self.detailMinimum))
+            let targetMiddle = min(wantMiddle, max(Self.listMinimum, span - targetPrimary - Self.detailMinimum))
+            if let prior = listPlacement, prior.asked == wantPrimary, prior.middleAsked == wantMiddle,
+               let priorMiddle = prior.middlePlaced,
+               !(curPrimary < targetPrimary - 0.25 && (span > prior.span + 0.25 || curPrimary < prior.placed - 0.25)),
+               !(curMiddle < targetMiddle - 0.25 && (span > prior.span + 0.25 || curMiddle < priorMiddle - 0.25)) {
+                let keptPrimary = min(max(prior.placed, curPrimary), max(targetPrimary, curPrimary))
+                let keptMiddle = min(max(priorMiddle, curMiddle), max(targetMiddle, curMiddle))
+                let squeezed = curPrimary < wantPrimary - 0.25 || curMiddle < wantMiddle - 0.25
+                listPlacement = ListPlacement(placed: keptPrimary, asked: wantPrimary, middlePlaced: keptMiddle, middleAsked: wantMiddle,
+                                              span: squeezed ? min(prior.span, span) : span, splitWidth: splitView.bounds.width)
+                return
+            }
+            if abs(curPrimary - targetPrimary) > 0.25 || abs(curMiddle - targetMiddle) > 0.25 {
+                let primaryFrame = columns.primary.frame
+                let start = rtl ? splitView.bounds.maxX - primaryFrame.maxX : primaryFrame.minX
+                splitView.setPosition(start + targetPrimary, ofDividerAt: primaryDivider)
+                splitView.layoutSubtreeIfNeeded()
+                splitView.setPosition(start + targetPrimary + splitView.dividerThickness + targetMiddle, ofDividerAt: listDivider)
+                splitView.layoutSubtreeIfNeeded()
+            }
+            let placedPrimary = columns.primary.frame.width, placedMiddle = middleView.frame.width
+            listPlacement = ListPlacement(placed: placedPrimary, asked: wantPrimary, middlePlaced: placedMiddle, middleAsked: wantMiddle,
+                                          span: placedPrimary + placedMiddle + columns.detail.frame.width, splitWidth: splitView.bounds.width)
+            return
+        }
+        let current = columns.primary.frame.width, span = current + columns.detail.frame.width
         guard span > 0 else { return }
-        let target = min(want, max(Self.listMinimum, span - Self.detailMinimum))
-        if let prior = listPlacement, prior.asked == want,
+        let target = min(wantPrimary, max(primaryMinimum, span - Self.detailMinimum))
+        if let prior = listPlacement, prior.asked == wantPrimary, prior.middleAsked == nil,
            !(current < target - 0.25 && (span > prior.span + 0.25 || current < prior.placed - 0.25)) {
             // Keep the last placement's span while squeezed and placed width while below target so small steps accumulate.
             let keptPlaced = min(max(prior.placed, current), max(target, current))
-            let keptSpan = current < want - 0.25 ? min(prior.span, span) : span
-            listPlacement = (keptPlaced, want, keptSpan, splitView.bounds.width)
+            let keptSpan = current < wantPrimary - 0.25 ? min(prior.span, span) : span
+            listPlacement = ListPlacement(placed: keptPlaced, asked: wantPrimary, middlePlaced: nil, middleAsked: nil,
+                                          span: keptSpan, splitWidth: splitView.bounds.width)
             return
         }
         if abs(current - target) > 0.25 {
             // In RTL, AppKit measures `setPosition` from the split view's leading (right) edge.
-            let list = columns.list.frame
-            let start = splitView.userInterfaceLayoutDirection == .rightToLeft ? splitView.bounds.maxX - list.maxX : list.minX
-            splitView.setPosition(start + target, ofDividerAt: listDivider)
+            let list = columns.primary.frame
+            let start = rtl ? splitView.bounds.maxX - list.maxX : list.minX
+            splitView.setPosition(start + target, ofDividerAt: primaryDivider)
             splitView.layoutSubtreeIfNeeded()
         }
-        let placed = columns.list.frame.width
-        listPlacement = (placed, want, placed + columns.detail.frame.width, splitView.bounds.width)
+        let placed = columns.primary.frame.width
+        listPlacement = ListPlacement(placed: placed, asked: wantPrimary, middlePlaced: nil, middleAsked: nil,
+                                      span: placed + columns.detail.frame.width, splitWidth: splitView.bounds.width)
     }
 
     fileprivate func trackSplitMouseDown(_ event: NSEvent, perform: () -> Void) {
@@ -542,30 +658,40 @@ public final class ExactSidebarController: NSSplitViewController {
             perform()
             return
         }
-        let hitList = dividerRects[listDivider]?.contains(splitView.convert(event.locationInWindow, from: nil)) == true
-        if event.clickCount == 2, hitList {
-            setChosen(nil, persist: true)
+        let point = splitView.convert(event.locationInWindow, from: nil)
+        let hitMiddle = middleItem != nil && dividerRects[listDivider]?.contains(point) == true
+        let hitPrimary = !hitMiddle && dividerRects[primaryDivider]?.contains(point) == true
+        if event.clickCount == 2, hitMiddle || hitPrimary {
+            if hitMiddle { setChosenMiddle(nil, persist: true) } else { setChosen(nil, persist: true) }
             placeList()
             return
         }
-        let before = splitColumns?.list.frame.width ?? page.view.frame.width
-        dividerTrack = (hitList, event.windowNumber, event.timestamp, splitView.bounds.width, nil, nil)
+        let tracked: Int? = hitMiddle ? listDivider : (hitPrimary ? primaryDivider : nil)
+        let before = hitMiddle ? (splitColumns?.middle?.frame.width ?? middle.view.frame.width)
+            : (splitColumns?.primary.frame.width ?? page.view.frame.width)
+        dividerTrack = (tracked, event.windowNumber, event.timestamp, splitView.bounds.width, nil, nil)
         perform()
         let dragged = dividerTrack?.draggedWidth
         dividerTrack = nil
         guard splits else { return }
-        guard hitList, let after = dragged, abs(after - before) > 0.01 else {
+        guard let tracked, let after = dragged, abs(after - before) > 0.01 else {
             placeList()
             return
         }
-        assert(after >= Self.listMinimum)
-        setChosen(after, persist: true)
+        if tracked == listDivider && middleItem != nil {
+            assert(after >= Self.listMinimum)
+            setChosenMiddle(after, persist: true)
+        } else {
+            assert(after >= primaryMinimum)
+            setChosen(after, persist: true)
+        }
         listPlacement = nil
         placeList()
     }
 
-    /// Width persisted from a pointer drag of the list divider, read once from defaults.
+    /// Widths persisted from pointer drags of the primary and middle dividers, read once from defaults.
     private lazy var persistedWidth: CGFloat? = widthKey.flatMap { UserDefaults.standard.object(forKey: $0) as? Double }.map { CGFloat($0) }
+    private lazy var persistedMiddleWidth: CGFloat? = middleWidthKey.flatMap { UserDefaults.standard.object(forKey: $0) as? Double }.map { CGFloat($0) }
 
     private func setChosen(_ width: CGFloat?, persist: Bool) {
         if persist, let widthKey {
@@ -577,45 +703,107 @@ public final class ExactSidebarController: NSSplitViewController {
         exactView.session.presenter.navigationHost.split.setWindowListWidth(persist && widthKey != nil ? nil : width, in: window)
     }
 
+    private func setChosenMiddle(_ width: CGFloat?, persist: Bool) {
+        if persist, let middleWidthKey {
+            persistedMiddleWidth = width
+            if let width { UserDefaults.standard.set(Double(width), forKey: middleWidthKey) }
+            else { UserDefaults.standard.removeObject(forKey: middleWidthKey) }
+        }
+        guard let window = view.window else { return }
+        exactView.session.presenter.navigationHost.split.setWindowMiddleWidth(persist && middleWidthKey != nil ? nil : width, in: window)
+    }
+
     /// The inspector's divider moved: keep its width across collapses and launches. The list column is never
     /// persisted from here because `NSSplitViewDidResizeSubviewsNotification` names the divider for resize and
     /// layout events too (`NSSplitView.h`); a list-divider move at an unchanged split width and span is kept for
     /// this window only so assistive-technology moves survive later widening without writing defaults.
     public override func splitViewDidResizeSubviews(_ notification: Notification) {
         super.splitViewDidResizeSubviews(notification)
-        if !configuringInspector, let item = inspectorItem, !item.isCollapsed,
-           let divider = inspectorDivider, notification.userInfo?["NSSplitViewDividerIndex"] as? Int == divider {
-            let width = item.viewController.view.frame.width
-            if width > 0 {
-                inspectorWidth = width
-                if let key = inspectorWidthKey { UserDefaults.standard.set(width, forKey: key) }
+        if !configuringInspector, let item = inspectorItem {
+            if !inspectorRouteDriven, item.isCollapsed != inspectorHidden {
+                recordInspectorHidden(item.isCollapsed)
+            }
+            if !item.isCollapsed,
+               let divider = inspectorDivider, notification.userInfo?["NSSplitViewDividerIndex"] as? Int == divider {
+                let width = item.viewController.view.frame.width
+                if width > 0 {
+                    inspectorWidth = width
+                    if let key = inspectorWidthKey { UserDefaults.standard.set(width, forKey: key) }
+                }
             }
         }
         guard splits, !placing, !configuringInspector, let columns = splitColumns else { return }
         defer { exactView.session.presenter.toolbar.fitListSeparator() }
+        let movedDivider = notification.userInfo?["NSSplitViewDividerIndex"] as? Int
         if var track = dividerTrack {
             let widthChanged = abs(splitView.bounds.width - track.splitWidth) > 0.01
             track.splitWidth = splitView.bounds.width
             if widthChanged { track.blockedEvent = NSApp.currentEvent }
-            if track.list, !widthChanged, let event = NSApp.currentEvent, event.type == .leftMouseDragged,
+            if let tracked = track.divider, !widthChanged, let event = NSApp.currentEvent, event.type == .leftMouseDragged,
                event !== track.blockedEvent, event.windowNumber == track.windowNumber, event.timestamp >= track.downTime,
-               notification.userInfo?["NSSplitViewDividerIndex"] as? Int == listDivider,
-               columns.list.frame.width >= Self.listMinimum {
-                track.draggedWidth = columns.list.frame.width
+               movedDivider == tracked {
+                if tracked == listDivider, let middleView = columns.middle, middleView.frame.width >= Self.listMinimum {
+                    track.draggedWidth = middleView.frame.width
+                } else if tracked == primaryDivider, columns.primary.frame.width >= primaryMinimum {
+                    track.draggedWidth = columns.primary.frame.width
+                }
             }
             dividerTrack = track
             return
         }
         guard let prior = listPlacement, abs(splitView.bounds.width - prior.splitWidth) <= 0.01 else { return }
-        let current = columns.list.frame.width, span = current + columns.detail.frame.width
+        let curPrimary = columns.primary.frame.width
+        let curMiddle = columns.middle?.frame.width
+        let span = curPrimary + (curMiddle ?? 0) + columns.detail.frame.width
         if abs(span - prior.span) > 0.25 {
             placeList()
-        } else if notification.userInfo?["NSSplitViewDividerIndex"] as? Int == listDivider,
-                  abs(current - prior.placed) > 0.25, current >= Self.listMinimum {
-            setChosen(current, persist: false)
-            listPlacement = (current, current, span, prior.splitWidth)
+        } else if let middleView = columns.middle, movedDivider == listDivider,
+                  let priorMiddle = prior.middlePlaced, abs(middleView.frame.width - priorMiddle) > 0.25,
+                  middleView.frame.width >= Self.listMinimum {
+            setChosenMiddle(middleView.frame.width, persist: false)
+            listPlacement = ListPlacement(placed: curPrimary, asked: prior.asked, middlePlaced: middleView.frame.width,
+                                          middleAsked: middleView.frame.width, span: span, splitWidth: prior.splitWidth)
+        } else if movedDivider == primaryDivider, abs(curPrimary - prior.placed) > 0.25, curPrimary >= primaryMinimum {
+            setChosen(curPrimary, persist: false)
+            listPlacement = ListPlacement(placed: curPrimary, asked: curPrimary, middlePlaced: curMiddle,
+                                          middleAsked: prior.middleAsked, span: span, splitWidth: prior.splitWidth)
         }
     }
+}
+
+/// The middle column's pane in a three-column split (LLP 1127 D1): holds the
+/// supplementary list route in a containing block of its size, on the page's ground.
+final class SplitMiddle: NSViewController {
+    let pane = BlockView(frame: .zero)
+    private let ground: SplitGround
+    private var pins: [NSLayoutConstraint] = []
+
+    init(presenter: Presenter) {
+        ground = SplitGround(presenter: presenter)
+        super.init(nibName: nil, bundle: nil)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    override func loadView() {
+        let view = NSView()
+        ground.frame = view.bounds
+        ground.autoresizingMask = [.width, .height]
+        ground.sync()
+        view.addSubview(ground)
+        pane.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(pane)
+        self.view = view
+        pin(cover: false)
+    }
+
+    func pin(cover: Bool) {
+        guard isViewLoaded else { return }
+        NSLayoutConstraint.deactivate(pins)
+        pins = contentPins(pane, in: view, cover: cover)
+        NSLayoutConstraint.activate(pins)
+    }
+
+    func groundChanged() { if isViewLoaded { ground.sync() } }
 }
 
 /// The detail's pane: a view that holds the routes shown beside the list,
@@ -828,20 +1016,31 @@ final class SidebarList: NSViewController, NSTableViewDataSource, NSTableViewDel
     }
 
     func syncDragTypes(_ types: [NSPasteboard.PasteboardType]) {
-        let wants = !types.isEmpty && rows.indices.contains { host.tabNode(at: $0)?.props["springload"] != nil }
+        let wants = !types.isEmpty && rows.indices.contains { host.tabWantsDrag(at: $0) }
         let desired = wants ? types : []
         guard desired != registeredTypes else { return }
         registeredTypes = desired
         if desired.isEmpty { table.unregisterDraggedTypes() } else { table.registerForDraggedTypes(desired) }
     }
 
-    // MARK: AppKit's spring loading on sidebar rows (LLP 1094.002 D5)
+    // MARK: AppKit's drop and spring loading on sidebar rows (LLP 1094.002 D5)
+
+    /// The authored tab behind the row under `point` (in window coordinates), or
+    /// `nil` in a gap between rows, outside the table's visible rect, or while covered.
+    func rowNode(atWindowPoint point: NSPoint) -> (row: Int, node: NodeView)? {
+        guard !table.covered, !table.isHiddenOrHasHiddenAncestor else { return nil }
+        let local = table.convert(point, from: nil)
+        guard table.visibleRect.contains(local) else { return nil }
+        let row = table.row(at: local)
+        guard row >= 0 else { return nil }
+        let cell = table.frameOfCell(atColumn: 0, row: row)
+        guard local.y >= cell.minY, local.y <= cell.maxY else { return nil }
+        guard let node = host.tabNode(at: row) else { return nil }
+        return (row, node)
+    }
 
     private func eligibleRow(for info: NSDraggingInfo) -> (row: Int, node: NodeView)? {
-        guard !table.covered else { return nil }
-        let local = table.convert(info.draggingLocation, from: nil)
-        let row = table.row(at: local)
-        guard row >= 0, let node = host.tabNode(at: row),
+        guard let (row, node) = rowNode(atWindowPoint: info.draggingLocation),
               node.props["springload"] == "true",
               !node.disabled, !node.formDisabled, !node.inert else { return nil }
         if node.handlers.contains("drop"), !host.acceptsDrag(node, info) { return nil }
@@ -960,17 +1159,33 @@ private final class SidebarSplitView: NSSplitView {
     }
 }
 
-/// The source list's table, which takes no keyboard while a full-screen route covers it
-/// and passes AppKit's spring-loading callbacks to `SidebarList` (LLP 1094.002 D5).
-private final class SidebarTable: NSTableView, NSSpringLoadingDestination {
+/// The source list's table, which takes no keyboard while a full-screen route covers it,
+/// resolves projected sidebar rows to their authored tabs for `FileDrag`, and passes
+/// AppKit's drop and spring-loading callbacks to `FileDrag` and `SidebarList` (LLP 1094.002 D5).
+private final class SidebarTable: NSTableView, NSSpringLoadingDestination, SidebarDragTarget {
     var covered = false
     weak var springList: SidebarList?
 
+    func dragNode(atWindowPoint point: NSPoint) -> NodeView? {
+        springList?.rowNode(atWindowPoint: point)?.node
+    }
+
     override var acceptsFirstResponder: Bool { !covered && super.acceptsFirstResponder }
     override func becomeFirstResponder() -> Bool { !covered && super.becomeFirstResponder() }
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { [] }
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { [] }
-    override func draggingEnded(_ sender: NSDraggingInfo) { springList?.springLoadingEnded(sender) }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { FileDrag.moved(self, sender) ?? [] }
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { FileDrag.moved(self, sender) ?? [] }
+    override func draggingExited(_ sender: NSDraggingInfo?) { FileDrag.exited(self, sender) }
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool { FileDrag.prepare(self, sender) == true }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if let result = FileDrag.perform(self, sender) { return result }
+        FileDrag.unclaimedDrop(sender)
+        return false
+    }
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {}
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        springList?.springLoadingEnded(sender)
+        FileDrag.ended(sender)
+    }
 
     func springLoadingEntered(_ draggingInfo: NSDraggingInfo) -> NSSpringLoadingOptions {
         springList?.springLoadingUpdate(draggingInfo) ?? []
@@ -989,11 +1204,35 @@ private final class SidebarTable: NSTableView, NSSpringLoadingDestination {
     }
 }
 
+/// A sidebar row's title field when its spoken text differs from its drawn string
+/// (for example, an `aria-hidden` inline run). Overrides `accessibilityValue` and
+/// `accessibilityLabel` so VoiceOver never reads the hidden run.
+private final class SidebarTitleField: NSTextField {
+    var spokenTitle: String?
+    override func accessibilityValue() -> String? { spokenTitle ?? super.accessibilityValue() }
+    override func accessibilityLabel() -> String? { spokenTitle ?? super.accessibilityLabel() }
+}
+
+/// A row's badge cell: exposes the spoken count when it differs from the drawn title.
+private final class SidebarBadgeCell: NSButtonCell {
+    override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
+        if let badge = controlView as? SidebarBadge, let spoken = badge.spokenTitle,
+           attribute == .title || attribute == .description {
+            return spoken
+        }
+        return super.accessibilityAttributeValue(attribute)
+    }
+}
+
 /// A row's badge: AppKit's own badge button, which draws a count in a
 /// source list (secondary at rest, the selection's colour in a selected
 /// row). It shows; it takes no click.
 private final class SidebarBadge: NSButton {
+    override class var cellClass: AnyClass? { get { SidebarBadgeCell.self } set {} }
+    var spokenTitle: String?
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func accessibilityTitle() -> String? { spokenTitle ?? super.accessibilityTitle() }
+    override func accessibilityLabel() -> String? { spokenTitle ?? super.accessibilityLabel() }
 }
 
 /// A row: the cell's own image view and text field, with no frame and no
@@ -1035,9 +1274,18 @@ final class SidebarCell: NSTableCellView {
 
     init(_ row: SidebarRow) {
         super.init(frame: .zero)
-        let title = NSTextField(labelWithString: row.face.title)
+        let title = SidebarTitleField(labelWithString: row.face.title)
         title.lineBreakMode = .byTruncatingTail
         title.isEnabled = !row.face.disabled
+        if row.face.spokenTitle != row.face.title {
+            if row.face.spokenTitle.isEmpty {
+                title.setAccessibilityElement(false)
+                title.setAccessibilityHidden(true)
+            } else {
+                title.spokenTitle = row.face.spokenTitle
+                title.setAccessibilityLabel(row.face.spokenTitle)
+            }
+        }
         addSubview(title)
         textField = title
         if let name = row.face.base, let symbol = FaceSymbol.image(name) {
@@ -1050,7 +1298,18 @@ final class SidebarCell: NSTableCellView {
             let badge = SidebarBadge(title: count, target: nil, action: nil)
             badge.bezelStyle = .badge
             badge.refusesFirstResponder = true
-            badge.setAccessibilityRole(.staticText)
+            if row.face.spokenBadge != count {
+                if let spoken = row.face.spokenBadge, !spoken.isEmpty {
+                    badge.spokenTitle = spoken
+                    badge.setAccessibilityRole(.staticText)
+                    badge.setAccessibilityLabel(spoken)
+                } else {
+                    badge.setAccessibilityElement(false)
+                    badge.setAccessibilityHidden(true)
+                }
+            } else {
+                badge.setAccessibilityRole(.staticText)
+            }
             badge.translatesAutoresizingMaskIntoConstraints = false
             addSubview(badge)
             NSLayoutConstraint.activate([badge.trailingAnchor.constraint(equalTo: trailingAnchor), badge.centerYAnchor.constraint(equalTo: centerYAnchor)])

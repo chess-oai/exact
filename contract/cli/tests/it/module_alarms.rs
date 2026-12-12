@@ -393,8 +393,9 @@ fn a_permission_that_requires_another_asks_both_required_first() {
     );
 }
 
-/// D14: on a target the module marks absent, the substitute answers as
-/// production does, `available` false and `NotSupportedError`.
+/// D14, LLP 1133.004 D5: on a target the module marks absent, the status reads
+/// `available` false and an answerless send does nothing and notes once in the
+/// journal without a refusal.
 #[test]
 fn an_absent_target_answers_absence() {
     let app = App::new("absent");
@@ -407,10 +408,10 @@ fn an_absent_target_answers_absence() {
         "{status}"
     );
     r.act("start", Vec::new()).unwrap();
+    r.act("start", Vec::new()).unwrap();
     pump(&mut r);
-    assert!(
-        logs(&r).contains("setChime: refused: NotSupportedError"),
-        "{}",
-        logs(&r)
-    );
+    let journal = logs(&r);
+    let note = "setChime: not supported on web, where each call does nothing";
+    assert_eq!(journal.matches(note).count(), 1, "{journal}");
+    assert!(!journal.contains("refused"), "{journal}");
 }

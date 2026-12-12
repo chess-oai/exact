@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 

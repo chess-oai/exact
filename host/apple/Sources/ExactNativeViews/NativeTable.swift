@@ -123,6 +123,7 @@ final class NativeTable {
         // can take (LLP 1075.003.000.001 §4.3); an older module names none.
         let hatches = roster.removeValue(forKey: "hatches")
         let hatchWords = (hatches?["words"] as? [String]).map(Set.init)
+        let declaresTabContainer = hatches?["tabContainer"] as? Bool
         let extensions = roster.removeValue(forKey: "extensions")?["names"] as? [String] ?? []
         let asksOnLine = roster.removeValue(forKey: "facts")?["onLine"] as? String == "asks"
         guard let create = pointer(16), let view = pointer(24), let set = pointer(32), let destroy = pointer(48),
@@ -152,7 +153,7 @@ final class NativeTable {
         }
         if size >= 168 {
             loaded.tabsHatch = pointer(144).map { unsafeBitCast($0, to: HatchTabsFn.self) }
-            loaded.tabContainerHatch = pointer(152).map { unsafeBitCast($0, to: HatchTabContainerFn.self) }
+            loaded.tabContainerHatch = declaresTabContainer == false ? nil : pointer(152).map { unsafeBitCast($0, to: HatchTabContainerFn.self) }
             loaded.platformController = pointer(160).map { unsafeBitCast($0, to: ViewFn.self) }
         }
         if size >= 176 { loaded.elementHatch = pointer(168).map { unsafeBitCast($0, to: HatchElementFn.self) } }

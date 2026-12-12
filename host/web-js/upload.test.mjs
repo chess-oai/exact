@@ -1,6 +1,6 @@
 import { hostFixtureFile } from '../web/tests/glue-fixture.mjs';
 import { test, expect } from 'bun:test';
-import { cpSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -8,6 +8,7 @@ import { open } from '../../scripts/agent.mjs';
 import { webCompiler } from './module.mjs';
 import { localImports } from './glue.mjs';
 import { runtimeSource, stageHostHelpers } from '../web/tests/stand-ins.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // LLP 1016.000 D10, end to end on the web JS target: an app downloads a file
 // into its store (`exactBodyTo`), then uploads it as a resource's stream with
@@ -68,15 +69,15 @@ export function answer(name: string, args: any[]): any {
   if (name === 'upload' && args[0]) return fetch(${JSON.stringify(origin)} + '/upload', {
     method: 'POST', exactBodyFrom: 'app:/data/big.bin', exactUploadProgress: true,
     exactStream: (e: any) => e.type === 'progress' ? 'progress ' + e.loaded + '/' + e.total + ' ' + e.lengthComputable : e.type === 'load' ? 'load ' + e.status + ' ' + e.data : e.type + ' ' + e.kind + ' ' + e.message,
-  } as RequestInit);
+  });
   if (name === 'bytes' && args[0]) return fetch(${JSON.stringify(origin)} + '/upload', {
     method: 'POST', body: new Uint8Array(65536).fill(7), exactUploadProgress: true,
     exactStream: (e: any) => e.type === 'load' ? 'load ' + e.status + ' ' + e.data : e.type,
-  } as RequestInit);
+  });
   if (name === 'broken' && args[0]) return fetch(${JSON.stringify(origin)} + '/fail', {
     method: 'POST', exactUploadProgress: true,
     exactStream: (e: any) => { if (e.type === 'load' && e.status >= 500) throw new Error('the upload failed'); return e.type; },
-  } as RequestInit);
+  });
   return name === 'upload' || name === 'bytes' || name === 'broken' ? 'idle' : '';
 }
 `);

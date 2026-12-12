@@ -594,14 +594,14 @@ fn tag(text: &str) -> Option<Tag> {
             match bytes.get(at)? {
                 quote @ (b'"' | b'\'') => {
                     let close = at + 1 + text[at + 1..].find(*quote as char)?;
-                    value = decode(&text[at + 1..close]);
+                    value = decode(&text[at + 1..close]).into_owned();
                     at = close + 1;
                 }
                 _ => {
                     let end = text[at..]
                         .find([' ', '\t', '\n', '\r', '\x0c', '>'])
                         .map_or(text.len(), |offset| at + offset);
-                    value = decode(&text[at..end]);
+                    value = decode(&text[at..end]).into_owned();
                     at = end;
                 }
             }

@@ -100,10 +100,11 @@ pub(crate) fn newly_refused(now: &[String], set: &[String]) -> Vec<String> {
     now.iter().filter(|t| !set.contains(t)).cloned().collect()
 }
 
-/// Every row that read a token, by view and row (D7's index): what a
-/// token's new value sets again, with no tree visited and no binding
-/// evaluated. The row and look maps allocate on first insertion. Checkpoints
-/// share them until they change.
+/// Every row that read a token and took its text, by view and row (D7's
+/// index): what a token's new value sets again, with no tree visited and no
+/// binding evaluated, unless a row refuses it (`Runner::set_tokens`). The
+/// row and look maps allocate on first insertion. Checkpoints share them
+/// until they change.
 #[derive(Debug, Default, Clone)]
 pub struct ThemeIndex {
     rows: Option<Rc<HashMap<(ViewId, u16), ThemedRow>>>,
@@ -114,6 +115,11 @@ pub struct ThemeIndex {
     faces: std::collections::HashMap<ViewId, ThemedFaces>,
     /// Each field's decoration declarations that read a token, likewise.
     pub(crate) decorations: std::collections::HashMap<ViewId, ThemedDecorations>,
+    /// Each row whose text read a token and was refused, by view, row and
+    /// whether a boundary implied it: the tokens it read. An edit of one
+    /// may make the row take its text, which changes what its node passes
+    /// on, so it visits the tree (`Runner::set_tokens`).
+    refused: std::collections::HashMap<(ViewId, u16, bool), u64>,
     /// The window's app tuple (`setMode`), which a visit starts in.
     pub window: u32,
     /// The window's tuple moved since a visit last started: the next one
@@ -205,6 +211,24 @@ impl ThemeIndex {
             .map(|table| &table.resolved)
     }
 
+    /// `view`'s `style`, from its binding or a boundary (`implied`), was
+    /// refused a text that read `tokens`; none when it took it, or read none.
+    pub(super) fn refused(&mut self, view: ViewId, style: StyleId, implied: bool, tokens: u64) {
+        let key = (view, style as u16, implied);
+        match tokens {
+            0 => self.refused.remove(&key),
+            _ => self.refused.insert(key, tokens),
+        };
+    }
+
+    /// How many rows `live` says are shown were refused a text that read
+    /// one of `tokens`.
+    pub(crate) fn refuses(&self, tokens: u64, live: impl Fn(ViewId) -> bool) -> usize {
+        (self.refused.iter())
+            .filter(|((view, ..), read)| *read & tokens != 0 && live(*view))
+            .count()
+    }
+
     /// `view`'s `style` reads no token now.
     pub(super) fn drop_row(&mut self, view: ViewId, style: StyleId) {
         let key = (view, style as u16);
@@ -235,6 +259,7 @@ impl ThemeIndex {
         }
         self.faces.retain(|view, _| live(*view));
         self.decorations.retain(|view, _| live(*view));
+        self.refused.retain(|(view, ..), _| live(*view));
     }
 
     /// Each node's state looks that read a token, by view.
@@ -510,8 +535,12 @@ impl super::NodeInst {
         u.ids.theme.faces.remove(&self.view);
     }
 
-    /// Binding `i` set `style`'s row from `text`: kept beside its token when
-    /// the parse read one (`ok`, the row took it), else forgotten.
+    /// Binding `i` set `style`'s row from `text` (`ok`): kept beside the
+    /// tokens the parse read, else forgotten. A text the row refused that
+    /// read one is read again when the tuple moves, and its tokens kept, as
+    /// the token's value in another tuple, or after an edit, may be one the
+    /// row takes (a mix over a token that is a platform colour in one mode,
+    /// LLP 1095 D10).
     pub(super) fn index(
         &mut self,
         u: &mut super::Update<'_>,
@@ -521,16 +550,18 @@ impl super::NodeInst {
         ok: bool,
     ) {
         let tokens = exact_kernel::style::theme::take_named();
-        let named = tokens != 0 && ok;
         let Some(style) = StyleId::from_bit(binding.id as u32) else {
             return;
         };
         self.colour_moved |= INHERITED.contains(&style);
-        self.themed.set(i, named, ok);
+        self.themed.set(i, tokens != 0, ok);
         if !ok {
             self.unimply(style);
         }
-        match named {
+        u.ids
+            .theme
+            .refused(self.view, style, false, if ok { 0 } else { tokens });
+        match ok && tokens != 0 {
             true => u.ids.theme.put(
                 self.view,
                 ThemedRow {
@@ -551,6 +582,7 @@ impl super::NodeInst {
         self.colour_moved |= INHERITED.contains(&style);
         self.themed.set(i, false, false);
         u.ids.theme.drop_row(self.view, style);
+        u.ids.theme.refused(self.view, style, false, 0);
         self.unimply(style);
     }
 
@@ -582,6 +614,7 @@ impl super::NodeInst {
                 if let Some(implied) = self.rare.as_mut().and_then(|r| r.implied.as_mut()) {
                     implied[k] = None;
                 }
+                u.ids.theme.refused(view, style, true, 0);
                 continue;
             }
             let mut want = u.theme.inherited[k].clone();
@@ -594,6 +627,8 @@ impl super::NodeInst {
                 exact_kernel::style::theme::take_named();
                 let set = crate::bridge::set_plan_style(p, style as u16, text, plan);
                 let tokens = exact_kernel::style::theme::take_named();
+                let refused = if set.is_ok() { 0 } else { tokens };
+                u.ids.theme.refused(view, style, true, refused);
                 if set.is_ok() {
                     u.ids.theme.put(
                         view,
@@ -612,6 +647,8 @@ impl super::NodeInst {
                 // Refused in this tuple: the text is left unset, so the next
                 // visit parses it again, and a row it implied before goes.
                 want = None;
+            } else {
+                u.ids.theme.refused(view, style, true, 0);
             }
             if implied[k].is_some() {
                 let mut mask = exact_kernel::StyleMask::default();
@@ -677,5 +714,107 @@ mod tests {
         theme.retain(&|view| view != 2);
         assert!(theme.look(2).is_none());
         assert!(checkpoint.look(2).is_some());
+    }
+
+    #[test]
+    fn hosted_readout_with_color_scheme_keeps_bar_label_color() {
+        use crate::{DataError, DataSource, Runner};
+        use exact_kernel::{ColorValue, ControlFont, FontStyle, HostBlock, HostCover, Kernel};
+
+        struct Empty;
+        impl DataSource for Empty {
+            fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+                unreachable!()
+            }
+        }
+
+        const APP: &str = r#"theme
+  ink="light-dark(#22221b, #d4d1c9)"
+  accent="light-dark(#4a5a3a, #a2b585)"
+
+component App
+  view
+    column
+      header testId="hdr" color="ink"
+        row testId="readout" color-scheme="dark"
+          text "Count" testId="label"
+        row testId="nested"
+          row color-scheme="dark"
+            text "Nested" testId="nested-label"
+        row testId="authored" color-scheme="dark" color="accent"
+          text "Authored" testId="authored-label"
+"#;
+        let plan = contract::compile(APP).unwrap();
+        let mut r = Runner::boot(
+            plan,
+            Empty,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+
+        let view_of = |r: &Runner<Empty>, id: &str| {
+            let k = r.kernel();
+            k.node_by_key(k.find_by_test_id(id)[0]).unwrap().id
+        };
+        let hdr = view_of(&r, "hdr");
+        let readout = view_of(&r, "readout");
+        let label_view = view_of(&r, "label");
+        let nested = view_of(&r, "nested");
+        let nested_label = view_of(&r, "nested-label");
+        let authored = view_of(&r, "authored");
+        let authored_label = view_of(&r, "authored-label");
+
+        let mut env = r.kernel().env().clone();
+        env.bar_item_font = Some(ControlFont {
+            family: "system-ui".into(),
+            family_id: 0,
+            size: 17.0,
+            weight: 500,
+            style: FontStyle::Normal,
+        });
+        r.kernel_mut().set_env(env).unwrap();
+        r.kernel_mut()
+            .set_host_cover(hdr, Some(HostCover::Bar))
+            .unwrap();
+        let block = HostBlock {
+            tactic: Default::default(),
+            width: exact_kernel::BlockAxis::AtMost(300.0),
+            height: exact_kernel::BlockAxis::AtMost(44.0),
+        };
+        for item in [readout, nested, authored] {
+            r.kernel_mut().set_host_block(item, Some(block)).unwrap();
+            r.set_bar_item(item, true).unwrap();
+        }
+
+        let bar_label = ColorValue::Role(
+            exact_kernel::style::roles::role("-exact-label").expect("schema role"),
+        );
+        let color_of = |r: &Runner<Empty>, view| r.kernel().node(view).unwrap().text_color();
+
+        assert_eq!(
+            color_of(&r, label_view),
+            bar_label,
+            "hosted readout writing color-scheme must take the bar's label colour, not the header's implied ink"
+        );
+        assert_eq!(
+            color_of(&r, nested_label),
+            bar_label,
+            "mode boundary inside a hosted readout must also keep the bar's label colour"
+        );
+        assert_ne!(
+            color_of(&r, authored_label),
+            bar_label,
+            "authored color on a hosted readout must win over the bar's label colour"
+        );
+
+        // Unhosting restores the header's implied dark-mode ink token colour.
+        r.set_bar_item(readout, false).unwrap();
+        assert_ne!(
+            color_of(&r, label_view),
+            bar_label,
+            "unhosting a readout restores the header's implied token colour"
+        );
     }
 }

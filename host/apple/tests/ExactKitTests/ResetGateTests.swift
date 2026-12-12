@@ -281,10 +281,10 @@ final class ResetGateTests: XCTestCase {
         let field = try id(session, "field")
         let (held, replays, _) = held(session) {
             _ = session.runtime.focus(field, now: session.now())
-            _ = session.runtime.focusEvent(field, entering: true, target: "field", related: nil, now: session.now())
+            _ = session.runtime.focusEvent(field, entering: true, target: "field", related: nil, within: false, now: session.now())
             _ = session.runtime.blur(field, now: session.now())
         }
-        XCTAssertEqual(held, ["focus(_:now:)", "focusEvent(_:entering:target:related:now:)", "blur(_:now:)"])
+        XCTAssertEqual(held, ["focus(_:now:)", "focusEvent(_:entering:target:related:within:now:)", "blur(_:now:)"])
         XCTAssertEqual(replays, [])
     }
 

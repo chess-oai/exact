@@ -1140,6 +1140,8 @@ fn router_format_round_trips_and_checks_semantic_links() {
         ("cbrt", vec!["number"], "number"),
         ("atan2", vec!["number", "number"], "number"),
         ("foldAccents", vec!["string"], "string"),
+        ("sqrt", vec!["number"], "number"),
+        ("exp", vec!["number"], "number"),
     ] {
         let f = Stdlib::from_name(name).unwrap();
         assert_eq!(f.params(), params);

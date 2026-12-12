@@ -25,6 +25,9 @@ package struct CssAnimation {
     /// Each key holds to the next (`kCAAnimationDiscrete`): a `steps()` a
     /// path plays as whole paths (LLP 1003.003 D7).
     let discrete: Bool
+    /// Added over the layer's model (`isAdditive`): a transition's move is its
+    /// offset from the target, over what else places the box (LLP 1055.001 §3).
+    let additive: Bool
     /// The local time an authored pause holds it at, in seconds.
     let held: Double?
 
@@ -40,6 +43,7 @@ package struct CssAnimation {
         track = LoweredTrack.shared(spec)
         duration = num(spec["d"]); repeatCount = num(spec["n"]); fill = Int(num(spec["fill"]))
         start = num(spec["s"]); delay = num(spec["dl"]); discrete = num(spec["m"]) == 1
+        additive = num(spec["add"]) == 1
         held = (spec["h"] as? NSNumber)?.doubleValue
     }
 
@@ -62,12 +66,13 @@ final class LoweredTrack {
         (self.values, self.keyTimes, self.timing) = (NSArray(array: values), keyTimes, timing)
     }
 
-    /// What lowering reads: the key path, values, key times and curves.
+    /// What lowering reads: the key path, values, key times and curves, or
+    /// the spring and its keyframes.
     private struct Key: Hashable {
         let parts: [Any?]
         let hash: Int
         init(_ spec: [String: Any]) {
-            parts = [spec["k"], spec["v"], spec["t"], spec["c"]]
+            parts = [spec["k"], spec["v"], spec["t"], spec["c"], spec["sp"], spec["f"]]
             var h = Hasher()
             for part in parts { CssAnimations.digest(part, into: &h) }
             hash = h.finalize()

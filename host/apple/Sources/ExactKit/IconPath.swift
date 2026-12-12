@@ -51,15 +51,16 @@ private final class InkedPathEntry: NSObject {
     init(mask: CGImage, image: UIImage) { self.mask = mask; self.image = image }
 }
 
-private enum InkedPathCache {
-    static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
-    static let maxBitmapBytes = 1024 * 1024
-    static let images: NSCache<InkedPathKey, InkedPathEntry> = {
+enum InkedPathCache {
+    fileprivate static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    fileprivate static let maxBitmapBytes = 1024 * 1024
+    fileprivate static let images: NSCache<InkedPathKey, InkedPathEntry> = {
         let cache = NSCache<InkedPathKey, InkedPathEntry>()
         cache.countLimit = 256
         cache.totalCostLimit = 4 * 1024 * 1024
         return cache
     }()
+    static func clear() { images.removeAllObjects() }
 }
 
 extension NodeView {
@@ -93,6 +94,7 @@ extension NodeView {
     }
 
     func layoutSymbol() {
+        if let layer = symbolLayer { layoutSymbolLayer(layer); return }
         guard let leaf = symbolView else { return }
         let content = contentBox()
         // Set the leaf's frame only where the glyph is placed: an interim frame is a change to the image view's

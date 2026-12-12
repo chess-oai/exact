@@ -2,9 +2,34 @@
 import Foundation
 
 package enum TextInputLimit {
+    /// HTML Living Standard §4.10.5's known `<input>` `type` keywords; any absent
+    /// or unrecognized value falls back to `"text"`.
+    private static let knownTypes: Set<String> = [
+        "hidden", "text", "search", "tel", "url", "email", "password",
+        "date", "month", "week", "time", "datetime-local",
+        "number", "range", "color", "checkbox", "radio", "file",
+        "submit", "image", "reset", "button",
+    ]
+
+    package static func resolvedType(_ props: [String: String]) -> String {
+        guard let raw = props["type"]?.lowercased(), knownTypes.contains(raw) else { return "text" }
+        return raw
+    }
+
+    package static func isTextEntry(_ props: [String: String]) -> Bool {
+        ["text", "search", "url", "tel", "email", "password"].contains(resolvedType(props))
+    }
+
+    package static func isPlainText(_ props: [String: String]) -> Bool {
+        ["text", "search", "url", "tel", "email"].contains(resolvedType(props))
+    }
+
+    package static func hasSelectionAPI(_ props: [String: String]) -> Bool {
+        ["text", "search", "url", "tel", "password"].contains(resolvedType(props))
+    }
+
     static func maximum(_ props: [String: String]) -> Int? {
-        let type = (props["type"] ?? "text").lowercased()
-        guard props["semanticTag"] == "textarea" || ["text", "search", "email", "url", "tel", "password"].contains(type),
+        guard props["semanticTag"] == "textarea" || isTextEntry(props),
               let value = props["maxlength"].flatMap(Int.init), value >= 0 else { return nil }
         return value
     }
@@ -44,9 +69,11 @@ final class TextInputFormatter: Formatter {
     required init?(coder: NSCoder) { super.init(coder: coder) }
     override func string(for obj: Any?) -> String? { obj as? String }
     // The formatter otherwise turns attributedStringValue back into plain
-    // text, dropping the native field's authored kern (LLP 1104 D3).
+    // text, dropping the native field's authored kern (LLP 1104 D3) and any
+    // field's text-decoration attributes.
     override func attributedString(for obj: Any, withDefaultAttributes attrs: [NSAttributedString.Key: Any]? = nil) -> NSAttributedString? {
-        guard let owner, owner.isNativeTextControl, let value = string(for: obj) else { return nil }
+        guard let owner, owner.pageField == nil, let value = string(for: obj) else { return nil }
+        guard owner.isNativeTextControl || !owner.fieldDecorationAttributes(currentColor: owner.fieldInk).isEmpty else { return nil }
         return NSAttributedString(string: value, attributes: (attrs ?? [:]).merging(owner.fieldTextAttributes) { _, authored in authored })
     }
     override func getObjectValue(_ obj: AutoreleasingUnsafeMutablePointer<AnyObject?>?, for string: String, errorDescription error: AutoreleasingUnsafeMutablePointer<NSString?>?) -> Bool {

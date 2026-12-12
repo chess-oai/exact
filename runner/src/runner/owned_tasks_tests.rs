@@ -704,3 +704,217 @@ component Candidate
     report(&mut r, inner, 640., 100., None);
     assert!(r.kernel().node(pinned).is_none());
 }
+
+/// Settling a gone owned row or gone list member clears `fact_reader`,
+/// `fact_evaluated`, `secret_reads`, and `reads_known` alongside `store_reader`
+/// so `store_changed` never accumulates dead rows in `refresh_next` (expo/exact#3597).
+#[test]
+fn gone_owned_row_and_list_member_clear_fact_and_secret_reads_on_store_change() {
+    let src = r#"
+component App
+  state show = true
+  state items = ["a"]
+  state tick = 0
+  resource eachRow = readMember(item) for item in items key=item as shape string
+  action hide
+    show = false
+    items = []
+  action bump
+    tick = tick + 1
+  view
+    column
+      if show
+        Child()
+      text `${eachRow.join(",")}:${tick}`
+
+component Child
+  resource owned = readOwned() as shape string
+  view
+    text owned
+"#;
+    #[derive(Default)]
+    struct Reader;
+    impl DataSource for Reader {
+        fn grants(&self) -> &str {
+            "secret.keep token\n"
+        }
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(
+            &mut self,
+            store: &mut Store,
+            source: &str,
+            _: &[Value],
+        ) -> Result<Answer, DataError> {
+            match source {
+                "readOwned" | "readMember" => {
+                    let _ = store.get("token");
+                    Ok(Answer::Now(Value::str("v")))
+                }
+                _ => Err(DataError::UnknownSource(source.into())),
+            }
+        }
+    }
+
+    let plan = contract::compile(src).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        Reader,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let owned_i = r
+        .resources
+        .iter()
+        .position(|row| row.owned.is_some())
+        .expect("owned row");
+    let member_i = r
+        .resources
+        .iter()
+        .position(|row| row.member.is_some())
+        .expect("list member row");
+    assert!(r.asks_on_store_change(owned_i) && r.asks_on_store_change(member_i));
+
+    r.act("hide", vec![]).unwrap();
+    // Simulate a late reply on a gone row setting `secret_reads` (e.g. a held child reply),
+    // followed by its settlement, then a subsequent `store_changed`.
+    for i in [owned_i, member_i] {
+        r.resources[i].store_reader = true;
+        r.resources[i].fact_reader = true;
+        r.resources[i].secret_reads = crate::StoreReadSet::Names(vec!["token".into()]);
+        r.resources[i].reads_known = true;
+        r.note_reply_reader_dirty(i);
+    }
+    r.act("bump", vec![]).unwrap();
+    for i in [owned_i, member_i] {
+        assert!(
+            !r.resources[i].store_reader
+                && !r.resources[i].fact_reader
+                && !r.asks_on_store_change(i),
+            "gone row {i} must clear store_reader, fact_reader, secret_reads and reads_known"
+        );
+    }
+    r.store_changed(
+        vec![("token".into(), b"1".to_vec())],
+        exact_plan::PersistScope::App,
+        None,
+    )
+    .unwrap();
+    assert!(
+        r.refresh_next.is_empty(),
+        "gone rows must not accumulate in refresh_next: {:?}",
+        r.refresh_next
+    );
+}
+
+#[test]
+fn owned_task_gate_and_key_may_read_cached_child_derive() {
+    let src = r#"component App
+  state open = false
+  action show
+    open = true
+  view
+    column
+      button press=show testId="show"
+        text "Show"
+      if open
+        Detail(active=true)
+
+component Detail
+  props
+    active: bool
+  state ticks = 0
+  derive shouldPoll = active and ticks == 0
+  derive pollKey = `${ticks}:${shouldPoll}`
+  task poll when shouldPoll key=pollKey
+    after(50, bump)
+  action bump
+    ticks = ticks + 1
+  view
+    text `${ticks}` testId="ticks"
+"#;
+    let plan = contract::compile(src).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        Data::default(),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    r.act("show", vec![]).unwrap();
+    let armed = r.timers.iter().any(|t| t.owner.is_some() && t.armed);
+    assert!(
+        armed,
+        "child task gated on cached derive should arm without borrowing panic"
+    );
+    let (row, saved) = r.tree.as_ref().unwrap().save_storage().pop().unwrap();
+    let (_, copies) = crate::instance::count_allocations(|| saved.derives.clone());
+    assert_eq!(copies, 0, "a checkpoint should share the cached derives");
+    r.advance(60.0).unwrap();
+    let gate = |owner: &vm::Owned| {
+        owner
+            .derives
+            .as_ref()
+            .unwrap()
+            .values()
+            .any(|entry| entry.value == Value::Bool(true))
+    };
+    assert!(gate(&saved));
+    assert!(!gate(&row.borrow()));
+    let kernel = r.kernel();
+    let key = kernel.find_first_by_test_id("ticks").unwrap();
+    let node = kernel.node_by_key(key).unwrap();
+    assert_eq!(node.props.str(exact_kernel::PropId::Text), Some("1"));
+}
+
+#[test]
+fn unchanged_owned_rows_skip_resource_checkpoint_copies() {
+    let mut rows = String::new();
+    for i in 0..32 {
+        rows.push_str(&format!("      Row(id={i})\n"));
+    }
+    let src = format!(
+        r#"component App
+  state count = 0
+  action bump
+    count = count + 1
+  view
+    column
+      text `${{count}}` testId="count"
+{rows}
+component Row
+  props
+    id: number
+  resource value = mirror(id) as shape number
+  task tick mount
+    every(1000, noop)
+  action noop
+    let _ = id
+  view
+    text `${{value}}`
+"#
+    );
+    let plan = contract::compile(&src).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        Data::default(),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    // Commit an unrelated root state write: all 32 owned resource rows are unchanged,
+    // so `reconcile_owned` must not trigger any `ResourceTable` undo-log copies.
+    r.act("bump", vec![]).unwrap();
+    super::each::scale_tests::reset_work();
+    r.act("bump", vec![]).unwrap();
+    let copies = super::each::scale_tests::take_checkpoint_copies();
+    assert_eq!(
+        copies, 0,
+        "unchanged owned resource rows should trigger 0 checkpoint copies, got {copies}"
+    );
+}

@@ -48,8 +48,9 @@ impl EditMenu {
 impl<D: DataSource> Presenter<D> {
     /// A secondary click's context menu on hosts without a native text-editing
     /// menu (Linux). Authored `contextmenu` handlers bubble with cancellation
-    /// and `stopPropagation`; if uncanceled, the nearest `contextPopover` opens
-    /// at `point`.
+    /// and `stopPropagation`; the nearest `contextPopover` opens at `point`
+    /// unless the node is inert, while `preventDefault()` suppresses only the
+    /// host's default menu.
     pub fn context_menu_at_point(&mut self, point: (f32, f32)) {
         if self.shape_surface_open() {
             return;
@@ -194,10 +195,10 @@ impl<D: DataSource> Presenter<D> {
 
     /// Dispatch authored `contextmenu` handlers and `contextPopover` for `id`,
     /// reporting whether the native text-editing default menu is still needed.
-    /// A `mouse` click's handlers get the pointer's record: `point` from each
-    /// listener's own box, the secondary button released and none held (DOM's
-    /// `button` 2, `buttons` 0). A key's, and a listener's with no box, get
-    /// the record the runner gives a menu asked for with no point.
+    /// Handlers get `point` from each listener's own content box (or `(0, 0)`
+    /// offsets with the viewport point when a listener has no painted box, such
+    /// as a `visibility="hidden"` inline ancestor): DOM `button` 2 for a
+    /// secondary click and 0 for the keyboard menu key, with `buttons` 0.
     fn context_menu_default(&mut self, id: ViewId, point: (f32, f32), mouse: bool) -> bool {
         self.defer_role_recovery(|p| p.context_menu_default_inner(id, point, mouse))
     }
@@ -233,13 +234,24 @@ impl<D: DataSource> Presenter<D> {
             }
             at = node.parent;
         }
-        // Each record is the click's as it was made: an earlier handler may
-        // move or hide a later listener.
+        // Each record is captured at `point` before handlers run: an earlier
+        // handler may move or hide a later listener.
         let path: Vec<_> = path
             .into_iter()
             .map(|(key, view)| {
-                let record = mouse.then(|| self.pointer_record(view, point.0, point.1, 2, 0));
-                (key, record.flatten())
+                let record = if mouse {
+                    self.pointer_record_or_client(view, point.0, point.1, 2, 0)
+                } else {
+                    self.pointer_record_with_contact_or_client(
+                        view,
+                        point.0,
+                        point.1,
+                        0,
+                        0,
+                        (PointerKind::Mouse, 1, false),
+                    )
+                };
+                (key, record)
             })
             .collect();
         let mut prevented = false;
@@ -260,20 +272,25 @@ impl<D: DataSource> Presenter<D> {
                 break;
             }
         }
-        if prevented || self.top_inert(id) {
+        if self.top_inert(id) || self.host.route_visibility(id).1 {
             return false;
         }
         if let Some((invoker_key, name)) = popover {
             if let Some(invoker) = self.host.kernel().node_by_key(invoker_key) {
-                self.present(
-                    self.element(&name),
-                    &name,
-                    Some(invoker.id),
-                    Some(point),
-                    top::SurfaceOpen::Popover,
-                    now,
-                );
+                if !self.top_inert(invoker.id) && !self.host.route_visibility(invoker.id).1 {
+                    self.present(
+                        self.element(&name),
+                        &name,
+                        Some(invoker.id),
+                        Some(point),
+                        top::SurfaceOpen::Popover,
+                        now,
+                    );
+                }
             }
+            return false;
+        }
+        if prevented {
             return false;
         }
         self.input_live(key) && self.menu_field(id)
@@ -700,10 +717,12 @@ mod tests {
         assert!(p.surface().is_some());
         p.dismiss_surface(2.);
 
-        // preventDefault suppresses contextPopover.
+        // preventDefault hides only the host's default menu, so contextPopover still opens.
         let at = center(&mut p, "canceler");
         p.context_menu_at_point(at);
         assert_eq!(log_val(&p), "CPSXP");
+        assert!(p.surface().is_some());
+        p.dismiss_surface(3.);
         assert!(p.surface().is_none());
 
         // Disabled node stops the context-menu walk.
@@ -714,7 +733,64 @@ mod tests {
     }
 
     #[test]
-    fn a_clicks_contextmenu_carries_its_point_from_each_listener_and_a_keys_carries_none() {
+    fn preventing_contextmenu_keeps_context_popover_unless_inert_and_hides_edit_menu() {
+        let source = r#"component App
+  state makeInert = false
+  state seen = 0
+  action prevent
+    seen = seen + 1
+    preventDefault()
+  action preventAndInert
+    seen = seen + 1
+    makeInert = true
+    preventDefault()
+  view
+    column width=300 height=240
+      box testId="live" width=120 height=40 contextmenu=prevent contextPopover="menu"
+      box testId="inert-box" inert=makeInert width=120 height=40 contextmenu=preventAndInert contextPopover="menu"
+      input testId="field" value="hello" width=120 height=40 contextmenu=prevent
+      column id="menu" popover="auto" role="menu"
+        button "Item" press=prevent
+"#;
+        let (mut p, error) = Presenter::boot_with_fixture_fonts(
+            &crate::test_plan(source),
+            (),
+            (300., 240.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.serve_overlays();
+        p.frame();
+        let center = |p: &mut Presenter<()>, name: &str| {
+            let k = p.host.kernel();
+            let id = k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id;
+            let (x, y, w, h) = p.rect_of(id).unwrap();
+            (x + w / 2., y + h / 2.)
+        };
+
+        // Preventing contextmenu on a live node still opens its contextPopover.
+        let at = center(&mut p, "live");
+        assert!(p.edit_menu_at(at).is_none());
+        assert!(p.surface().is_some());
+        p.dismiss_surface(1.);
+        assert!(p.surface().is_none());
+
+        // Preventing contextmenu on a field with no contextPopover suppresses the host edit menu.
+        let at = center(&mut p, "field");
+        assert!(p.edit_menu_at(at).is_none());
+        assert!(p.surface().is_none());
+
+        // Making the node inert in contextmenu keeps its contextPopover shut.
+        let at = center(&mut p, "inert-box");
+        assert!(p.edit_menu_at(at).is_none());
+        assert!(p.surface().is_none());
+    }
+
+    #[test]
+    fn contextmenu_carries_its_point_from_each_listener_for_clicks_and_keys() {
         let source = r#"component App
   state log = ""
   state gone = false
@@ -747,15 +823,21 @@ mod tests {
         };
         let (target, outer) = (view(&p, "target"), view(&p, "outer"));
         let (x, y, w, h) = p.rect_of(target).unwrap();
+        let key_at = (x, y + h);
         let at = (x + w / 2., y + h / 2.);
         let (ox, oy, ..) = p.rect_of(outer).unwrap();
         p.set_focus(Some(target), 0.);
         assert!(p.context_menu_key("ContextMenu", "ContextMenu", false));
         p.context_menu_at_point(at);
-        // The click's inner handler hides the outer listener, which still
-        // hears the click's record, from the box it had.
+        // Both the keyboard menu key (at bottom-left of target) and the click
+        // pass their points; the click's inner handler hides the outer
+        // listener, which still hears the click's record from its prior box.
         let want = format!(
-            "inner 0@0,0 outer 0@0,0 inner 2@{},{} outer 2@{},{} ",
+            "inner 0@{},{} outer 0@{},{} inner 2@{},{} outer 2@{},{} ",
+            key_at.0,
+            key_at.1,
+            key_at.0 - ox - 10.,
+            key_at.1 - oy - 10.,
             at.0,
             at.1,
             at.0 - ox - 10.,
@@ -766,6 +848,42 @@ mod tests {
             Some(want.as_str())
         );
         assert!(p.rect_of(outer).is_none(), "the outer listener is hidden");
+    }
+
+    #[test]
+    fn secondary_click_on_visible_word_keeps_viewport_point_for_hidden_inline_listener() {
+        let source = r#"component App
+  state seen = ""
+  action onMenu(e: PointerEvent)
+    seen = `${e.button}@${e.clientX},${e.clientY}/${e.offsetX},${e.offsetY}`
+  view
+    column width=360 height=240 padding=24
+      text
+        text visibility="hidden" contextmenu=onMenu
+          text "Visible" testId="word" visibility="visible"
+"#;
+        let (mut p, error) = Presenter::boot_with_fixture_fonts(
+            &crate::test_plan(source),
+            (),
+            (360., 240.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.frame();
+        let k = p.host.kernel();
+        let word = k.node_by_key(k.find_by_test_id("word")[0]).unwrap().id;
+        let (x, y, w, h) = p.rect_of(word).unwrap();
+        let at = (x + w / 2., y + h / 2.);
+        assert!(at.0 > 0. && at.1 > 0., "word rect must be away from origin");
+        p.context_menu_at_point(at);
+        let want = format!("2@{},{}/0,0", at.0, at.1);
+        assert_eq!(
+            p.host.runner().slot("seen").and_then(|v| v.as_str()),
+            Some(want.as_str())
+        );
     }
 
     #[test]

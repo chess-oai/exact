@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn a_refused_line_is_named_with_its_reason() {
         let reach = bake(
-            "process.spawn path:t3\nfs.read home:/Documents\nenv.read login:PATH\ndevice.health-read purpose.h",
+            "process.spawn path:t3\nfs.read home:/Documents\nenv.read login:PATH\ndevice.health-read purpose.h\ndevice.accessibility",
             PLAIN,
             "{}",
         );
@@ -176,7 +176,7 @@ mod tests {
             .iter()
             .map(|r| r.as_str().unwrap())
             .collect();
-        assert_eq!(refusals.len(), 4, "{refusals:?}");
+        assert_eq!(refusals.len(), 5, "{refusals:?}");
         assert_eq!(
             refusals[0],
             "`process.spawn path:t3`: the Mac App Store sandbox runs no program outside the app's bundle"
@@ -184,6 +184,10 @@ mod tests {
         assert!(refusals[1].starts_with("`fs.read home:/Documents`: "));
         assert!(refusals[2].contains("login shell"));
         assert!(refusals[3].contains("HealthKit"));
+        assert_eq!(
+            refusals[4],
+            "`device.accessibility`: cross-app accessibility requires an unsandboxed macOS app"
+        );
     }
 
     #[test]

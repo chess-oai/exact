@@ -57,10 +57,12 @@ impl<D: DataSource> Host<D> {
         let batch = batch.alerts(self.runner.take_alerts());
         let batch = batch.landing(self.runner.data_timer_landing());
         let mut out = batch.finish(due, self.runner.wants_frames(), self.runner.now_ms(), error);
-        if self.runner.take_contextmenu_prevented() == Some(false) {
+        // The arriving `contextmenu`'s or dialog `cancel`'s answer, which its DOM listener
+        // reads before its dispatch ends, even when the page holds the batch.
+        if let Some(prevented) = self.runner.take_arrival_prevented() {
             debug_assert!(out.ends_with('}'));
             out.pop();
-            out.push_str(",\"menu\":\"open\"}");
+            out.push_str(&format!(",\"prevented\":{prevented}}}"));
         }
         if self.runner.timer_tolerance_ms() > 0.0 {
             out.pop();

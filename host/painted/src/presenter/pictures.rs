@@ -144,6 +144,16 @@ impl<D: DataSource> Presenter<D> {
     /// The shell's answer to picture request `id`: its pixels, RGBA
     /// premultiplied, or the implementation's error. Whether it waited.
     pub fn picture_answered(&mut self, id: u32, answer: Result<tiny_skia::Pixmap, String>) -> bool {
+        self.picture_answered_sized(id, answer.map(crate::image::PackagePicture::from))
+    }
+
+    /// The shell's answer to picture request `id`, carrying natural dimensions
+    /// apart from the returned pixels when known.
+    pub fn picture_answered_sized(
+        &mut self,
+        id: u32,
+        answer: Result<crate::image::PackagePicture, String>,
+    ) -> bool {
         let Some(&Waiting::Picture { generation, ticket }) = self.requests.waiting.get(&id) else {
             return false;
         };
@@ -152,7 +162,7 @@ impl<D: DataSource> Presenter<D> {
             return false;
         }
         let reports = (self.images)
-            .package_answer(ticket, answer.map_err(crate::image::PackageError::Failed));
+            .package_answer_sized(ticket, answer.map_err(crate::image::PackageError::Failed));
         self.apply_reports(reports);
         true
     }

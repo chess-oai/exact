@@ -294,9 +294,9 @@ impl<D: DataSource> Presenter<D> {
 
     fn after_field_input(&mut self, id: ViewId) -> Option<String> {
         let outer = self.filtering_field;
-        if (self.host.kernel().node(id))
-            .is_some_and(|n| exact_kernel::control::is_text_input_type(n.props))
-        {
+        if (self.host.kernel().node(id)).is_some_and(|n| {
+            n.node_type == NodeType::TextInput && exact_kernel::control::is_text_input_type(n.props)
+        }) {
             self.filtering_field = Some(id);
         }
         let error = self.after_commit();
@@ -338,11 +338,9 @@ impl<D: DataSource> Presenter<D> {
 
     fn has_selection_api(&self, id: ViewId) -> bool {
         self.host.kernel().node(id).is_some_and(|node| {
-            node.props.str(PropId::SemanticTag) == Some("textarea")
-                || matches!(
-                    node.props.str(PropId::Type).unwrap_or("text"),
-                    "text" | "search" | "url" | "tel" | "password"
-                )
+            node.node_type == NodeType::TextInput
+                && (node.props.str(PropId::SemanticTag) == Some("textarea")
+                    || exact_kernel::control::has_text_selection_api(node.props))
         })
     }
 
@@ -732,7 +730,6 @@ impl<D: DataSource> Presenter<D> {
         let result = (|| {
             let id = self.text_field(name)?;
             let node = self.host.kernel().node(id).ok_or("no live field")?;
-            let textarea = node.props.str(PropId::SemanticTag) == Some("textarea");
             if node.props.str(PropId::Markup) == Some("markdown") {
                 return Err("this host edits Markdown as plain source");
             }
@@ -792,13 +789,7 @@ impl<D: DataSource> Presenter<D> {
                 _ => return Err("invalid selectionMode"),
             };
             let next = String::from_utf16_lossy(&[&value[..start], &units, &value[end..]].concat());
-            let next = field_value(node.props, &next);
-            let next = if !textarea && node.props.str(PropId::Type) == Some("url") {
-                next.trim_matches([' ', '\t', '\n', '\r', '\u{c}'])
-                    .to_owned()
-            } else {
-                next.into_owned()
-            };
+            let next = field_value(node.props, &next).into_owned();
             let selection = FieldSelection::clamped(
                 f64::from(a),
                 f64::from(b),
@@ -818,7 +809,7 @@ impl<D: DataSource> Presenter<D> {
         let bound = self.bound_text(id);
         self.mark_field(id, &next, selection, true);
         self.ime_commanded(id, &next, selection);
-        self.host.values.watch(id, Some(bound.clone()));
+        self.host.watch_value(id);
         self.chosen.insert(id, (next.clone(), bound.clone()));
         self.sync_field_drafts();
         if self
@@ -1033,7 +1024,7 @@ impl<D: DataSource> Presenter<D> {
         self.mark_field(id, &next, after, false);
         self.ime_edited(id, &next);
         self.hosted_heard(id, &next);
-        self.host.values.watch(id, Some(bound.clone()));
+        self.host.watch_value(id);
         // The input handler sees the edited field. An unchanged binding
         // must not reset its selection while that handler commits.
         self.chosen.insert(id, (next.clone(), bound.clone()));

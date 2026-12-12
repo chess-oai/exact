@@ -34,8 +34,24 @@ mod crossing_tests;
 mod flow_tests;
 mod kept;
 #[cfg(test)]
+mod kept_tests;
+#[cfg(test)]
 mod negative_rows;
-use kept::kept_geometry;
+pub use kept::Shown;
+use kept::{clip_json, kept_geometry};
+
+/// `thickness` with a percentage resolved to points against `font_size`, the
+/// decorating box's own (CSS Text Decoration 4 §2.4); any other unchanged.
+pub(crate) fn thickness_of_font(
+    thickness: exact_kernel::style::TextDecorationThickness,
+    font_size: f32,
+) -> exact_kernel::style::TextDecorationThickness {
+    use exact_kernel::style::TextDecorationThickness::{Length, Percent};
+    match thickness {
+        Percent(p) => Length(font_size * p / 100.0),
+        other => other,
+    }
+}
 
 /// A row this host does not lower (and why).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,12 +230,11 @@ fn style_json_rows_into(
             RowValue::ShapeOutside(_) => false, // LLP 1043.000 M3
             // The kernel's own (LLP 1123 D5): the lengths that read them are sent resolved
             RowValue::SafeAreaProperties(_) => false,
-            RowValue::AnchorInset(_) => {
-                skipped.push(Skipped {
-                    row: id,
-                    reason: "anchor insets are not wired on Apple hosts yet",
-                });
-                false
+            RowValue::AnchorInset(v) => {
+                out.push('"');
+                out.push_str(v.css());
+                out.push('"');
+                true
             }
             // Layout only (LLP 1053 G1): the kernel sizes the box, except
             // projected bar badge boxes whose host reads their aspect ratio.
@@ -514,10 +529,32 @@ fn style_json_rows_into(
             | RowValue::TimelineScope(_)
             | RowValue::TimelineName(_)
             | RowValue::ViewTimelineInset(_) => false,
+            // @ref LLP 1055.000 D5 — a box's `transform` list as its matrix
+            // `[a, b, c, d, e, f]`, which the presenter composes after the
+            // box's `scale`. A singular one crosses as the zero matrix: the
+            // box draws nothing and takes no press (CSS Transforms 1 §6).
+            // In `f64`, as the kernel tests hits: rounding to `f32` can make
+            // an invertible matrix singular.
+            RowValue::Transform(list) if !list.0.is_empty() => {
+                let m = match list.is_singular() {
+                    true => [0.0; 6],
+                    false => list.matrix_f64(),
+                };
+                debug_assert!(m.iter().all(|v| v.is_finite()), "{m:?}");
+                out.push('[');
+                for (i, v) in m.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{v}");
+                }
+                out.push(']');
+                true
+            }
+            RowValue::Transform(_) => false, // `none`
             // @ref LLP 1055 D4/D7 — the `svg` scene and CA specs carry these.
             RowValue::Paint(_)
             | RowValue::DashArray(_)
-            | RowValue::Transform(_)
             | RowValue::PaintOrder(_)
             | RowValue::Marker(_) => false,
             // A route's own entrance or exit (LLP 1013.001): only that it
@@ -894,38 +931,6 @@ pub fn style_json_for(node: &NodeRef<'_>, env: &Env) -> (String, Vec<Skipped>) {
     style_json_presented(node, env, &Shown::default())
 }
 
-/// Presented paint over the rows while it moves (LLP 1055.000 D6, LLP
-/// 1062): one slot per [`Property::PAINT`], and the `filter` a transition
-/// moves (LLP 1003.002 D8); `None` shows the row.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Shown {
-    paint: [Option<exact_motion::Value>; Property::PAINT.len()],
-    /// The presented `filter`.
-    pub filter: Option<exact_kernel::svg::filter::FilterList>,
-    /// The presented `clip-path` the engine samples (LLP 1003.003 D7).
-    pub clip: Option<exact_kernel::clip::ClipPath>,
-}
-
-impl Shown {
-    /// The presented value of one paint property.
-    pub fn get(&self, property: Property) -> Option<exact_motion::Value> {
-        let i = Property::PAINT.iter().position(|p| *p == property)?;
-        self.paint[i]
-    }
-
-    /// Whether anything is presented over the rows.
-    pub fn moving(&self) -> bool {
-        self.paint.iter().any(Option::is_some) || self.filter.is_some() || self.clip.is_some()
-    }
-
-    /// Set one paint property's presented value.
-    pub fn set(&mut self, property: Property, value: Option<exact_motion::Value>) {
-        if let Some(i) = Property::PAINT.iter().position(|p| *p == property) {
-            self.paint[i] = value;
-        }
-    }
-}
-
 pub(crate) fn fixed(v: exact_motion::Value) -> ColorValue {
     // LLP 1100 D2: Oklab motion keeps its gamut frame by frame.
     if v.oklab {
@@ -936,9 +941,17 @@ pub(crate) fn fixed(v: exact_motion::Value) -> ColorValue {
     ColorValue::Fixed(exact_kernel::Color(u32::from_be_bytes([r, g, b, a])))
 }
 
-/// The presented colour, background, tint, shadow and filter over
-/// `computed`'s rows.
+/// The presented colour, background, tint, shadow, filter, clip and visibility
+/// over `computed`'s rows.
 fn paint_over(computed: &mut StyleProps, shown: &Shown) {
+    if let Some(v) = shown.visibility {
+        computed.visibility = v;
+        if v == exact_kernel::Visibility::Visible {
+            computed.mask.clear(StyleId::Visibility);
+        } else {
+            computed.mask.set(StyleId::Visibility);
+        }
+    }
     if let Some(f) = &shown.filter {
         computed.filter = f.clone();
         computed.mask.set(StyleId::Filter);
@@ -1006,6 +1019,9 @@ fn says_moving_color(node: &NodeRef<'_>) -> bool {
 pub fn restyle_presented(last: &str, env: &Env, shown: &Shown, own: bool) -> String {
     let mut paint = StyleProps::default();
     paint_over(&mut paint, shown);
+    if shown.visibility.is_some() {
+        paint.mask.set(StyleId::Visibility);
+    }
     for (p, id) in [
         (Property::BorderTopColor, StyleId::BorderColorTop),
         (Property::BorderRightColor, StyleId::BorderColorRight),
@@ -1029,9 +1045,12 @@ pub fn restyle_presented(last: &str, env: &Env, shown: &Shown, own: bool) -> Str
     let taken: Vec<_> = over.iter().map(|e| key(e)).collect();
     // A colour the motion now paints is no longer the system colour it was
     // (LLP 1077 D13): its row leaves `system_colors`, the others stay.
+    let drop_transform = shown.transform.is_some();
     let kept = entries(if last.is_empty() { "{}" } else { last })
         .into_iter()
-        .filter(|e| !taken.contains(&key(e)))
+        .filter(|e| {
+            !taken.contains(&key(e)) && !(drop_transform && e.starts_with("\"transform\":"))
+        })
         .filter_map(|e| {
             match e
                 .strip_prefix("\"system_colors\":{")
@@ -1049,6 +1068,9 @@ pub fn restyle_presented(last: &str, env: &Env, shown: &Shown, own: bool) -> Str
         });
     let over = over.into_iter().map(str::to_string);
     let mut rows: Vec<String> = kept.chain(over).collect();
+    if let Some(t) = shown.transform.as_ref().filter(|t| !t.is_none()) {
+        rows.push(format!("\"transform\":{}", kept::transform_matrix_json(t)));
+    }
     if own && shown.get(Property::Color).is_some() {
         match rows.iter_mut().find(|e| e.starts_with("\"written\":[")) {
             Some(w) if !w.contains("\"text_color\"") => {
@@ -1100,7 +1122,7 @@ pub fn style_json_presented(
     env: &Env,
     shown: &Shown,
 ) -> (String, Vec<Skipped>) {
-    style_json_shown(node, env, shown, true, None)
+    style_json_with_shown(node, env, shown, true, None)
 }
 
 /// [`style_json_presented`] with `shown` an ancestor's moving `color`,
@@ -1110,20 +1132,10 @@ pub fn style_json_inherited(
     env: &Env,
     shown: &Shown,
 ) -> (String, Vec<Skipped>) {
-    style_json_shown(node, env, shown, false, None)
+    style_json_with_shown(node, env, shown, false, None)
 }
 
-/// [`style_json_for`] with `press_translate` for the node's resolved `:active
-/// translate`.
-pub(crate) fn style_json_holding_press(
-    node: &NodeRef<'_>,
-    env: &Env,
-    press_translate: exact_kernel::Vec2,
-) -> (String, Vec<Skipped>) {
-    style_json_shown(node, env, &Shown::default(), true, Some(press_translate))
-}
-
-fn style_json_shown(
+pub(crate) fn style_json_with_shown(
     node: &NodeRef<'_>,
     env: &Env,
     shown: &Shown,
@@ -1196,13 +1208,16 @@ fn style_json_shown(
     }
     // PlaceholderColor's and BackdropColor's initial payloads are unread
     // sentinels; absence selects the platform's placeholder colour or dim,
-    // including after a clear. So for the pressed paint: a cleared row is no
+    // including after a clear. So for OutlineStyle's initial `none`: absence
+    // keeps the platform's focus ring, and only an authored `none` takes it
+    // off (LLP 1104 D6). So for the pressed paint: a cleared row is no
     // pressed look (LLP 1061 D7). And for ControlSize and the edge effect's
     // style and hidden edges: unset rows stay absent so only authored values
     // cross (LLP 1069.011.001 D8, LLP 1123 D14).
     static UNWRITTEN_SENTINELS: std::sync::LazyLock<StyleMask> = std::sync::LazyLock::new(|| {
         StyleMask::of(StyleId::PlaceholderColor)
             .union(StyleMask::of(StyleId::BackdropColor))
+            .union(StyleMask::of(StyleId::OutlineStyle))
             .union(StyleMask::of(StyleId::ControlSize))
             .union(StyleMask::of(StyleId::ScrollEdgeEffectSoft))
             .union(StyleMask::of(StyleId::ScrollEdgeEffectHard))
@@ -1212,6 +1227,15 @@ fn style_json_shown(
     computed.mask = computed
         .mask
         .union(computed.written.minus(*UNWRITTEN_SENTINELS));
+    // An SVG child element's `transform` belongs to its SVG scene (LLP 1055 D4),
+    // while an outer `svg` viewport transforms its box like any other element.
+    // When `shown.transform` overrides the box's transform, suppress the static row.
+    if node.node_type.is_svg_element() || shown.transform.is_some() {
+        computed.mask.clear(StyleId::Transform);
+        if node.node_type.is_svg_element() {
+            computed.written.clear(StyleId::Transform);
+        }
+    }
     computed.mask.set(StyleId::TextColor);
     // `normal` is the surrounding scheme, which a view has when it is sent
     // none: a hosted readout's, the bar's (LLP 1141.004 D3).
@@ -1260,6 +1284,10 @@ fn style_json_shown(
             computed.mask.set(id);
         }
     }
+    // A box sends no `font_size`: its percentage thickness crosses resolved.
+    let font_size = node.computed_row(StyleId::FontSize, |s| s.font_size);
+    computed.rare.text_decoration_thickness =
+        thickness_of_font(computed.rare.text_decoration_thickness, font_size);
     // `currentcolor` (feed F1) is the presented `color`, as a side's is.
     let current = computed.text_color;
     computed.background_color = Some(computed.background_color.unwrap_or(current));
@@ -1284,6 +1312,7 @@ fn style_json_shown(
         first = false;
     }
     crate::looks::push_looks(&mut json, &mut first, node, env, current);
+    crate::press::push_timing(&mut json, &mut first, node);
     let (x, y) = effective_overflow(node);
     if x != Overflow::Visible || y != Overflow::Visible {
         let name = |o: Overflow| match o {
@@ -1370,6 +1399,15 @@ fn style_json_shown(
             }
         }
     }
+    if !node.node_type.is_svg_element() {
+        if let Some(t) = shown.transform.as_ref().filter(|t| !t.is_none()) {
+            if !first {
+                json.push(',');
+            }
+            json.push_str("\"transform\":");
+            json.push_str(&kept::transform_matrix_json(t));
+        }
+    }
     json.push('}');
     (json, skipped)
 }
@@ -1412,35 +1450,4 @@ pub fn num(n: f32) -> String {
     let mut s = String::new();
     push_num(&mut s, n);
     s
-}
-
-/// A clip path as the host reads it (`ClipGeometry`): a basic shape's name and
-/// its length pairs [px, percent], which the host resolves at the box's size,
-/// or a path's absolute commands; with its fill rule.
-fn clip_json(p: &exact_kernel::clip::ClipPath, out: &mut String) {
-    let rule = match p.rule() {
-        exact_kernel::FillRule::Evenodd => "evenodd",
-        exact_kernel::FillRule::Nonzero => "nonzero",
-    };
-    if let Some((shape, values)) = p.shape_data() {
-        let values = values.iter().map(|n| num(*n)).collect::<Vec<_>>().join(",");
-        let _ = write!(
-            out,
-            "{{\"shape\":\"{shape}\",\"values\":[{values}],\"rule\":\"{rule}\"}}"
-        );
-        return;
-    }
-    let commands: Vec<_> = p
-        .commands()
-        .iter()
-        .map(|(command, values)| {
-            let values = values.iter().map(|n| num(*n)).collect::<Vec<_>>().join(",");
-            format!("[\"{command}\",[{values}]]")
-        })
-        .collect();
-    let _ = write!(
-        out,
-        "{{\"rule\":\"{rule}\",\"commands\":[{}]}}",
-        commands.join(",")
-    );
 }

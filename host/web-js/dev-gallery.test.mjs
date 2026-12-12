@@ -9,7 +9,7 @@
 // the repo's), with an id of its own, so the gallery's cache is its own.
 import { afterEach, expect, test } from 'bun:test';
 import { spawnOwned, stopAll } from '../../scripts/test-children.mjs';
-import { spawnSync } from 'node:child_process';
+import { processCommands } from '../../scripts/processes.mjs';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -137,12 +137,11 @@ test('the gallery: made only once a page asks through the gate, its own build, s
   rmSync(cache, { recursive: true, force: true });
 }, 900_000);
 
-/** The gallery's processes running now (its generator or its build), by pid. Every command line on a busy machine
- * is megabytes (1.7 MB over 5,557 processes), and `spawnSync`'s default 1 MiB ends `ps` before it lists the newest. */
+/** The gallery's processes running now (its generator or its build), by pid. */
 function galleryProcesses(cache) {
-  const listed = spawnSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 64 << 20 });
-  if (listed.status !== 0) throw new Error(`ps did not list the processes: ${listed.error?.message ?? listed.stderr}`);
-  return listed.stdout.split('\n').filter((l) => l.includes(cache) && !l.includes('ps -axo')).map((l) => Number(l.trim().split(/\s+/)[0])).filter(Boolean);
+  return processCommands()
+    .filter(({ command }) => command.includes(cache) && !command.includes('ps -axo'))
+    .map(({ pid }) => pid);
 }
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 

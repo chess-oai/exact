@@ -25,7 +25,7 @@ component VerticalBarScreen
       scroll flex=1 min-height=0 testId="vertical-bar-scroll"
         column padding=16 gap=8
           text "On the iPhone Duo the bars may stand in a vertical bar at one side. Turn it off and on, and change which compresses first, the bar's items or the tab bar. The content root clears the bar on whichever side it stands."
-          button press=toggle testId="vertical-bar-toggle"
+          button press=toggle buttonStyle=(disabled ? "filled" : "tinted") aria-pressed=disabled align-self="flex-start" testId="vertical-bar-toggle"
             text (disabled ? "Allow the vertical bar" : "Disable the vertical bar")
           Reading(id="vertical-bar-behavior", label="Vertical bar", value=(disabled ? "disabled" : "automatic"))
           Reading(id="vertical-bar-compression", label="Compression", value=compression)

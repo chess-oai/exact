@@ -60,10 +60,8 @@ fn identity_from(compat: &str) -> Option<Identity> {
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
     let module = match tail {
         Some(module) => module,
-        None => serde_json::from_str::<serde_json::Value>(compat)
-            .ok()?
-            .get("module")?
-            .clone(),
+        None => exact_runner::delivery::member(compat, "module")
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())?,
     };
     let leak = |text: &str| -> &'static str { Box::leak(text.to_owned().into_boxed_str()) };
     let surfaces: Vec<(&'static str, usize)> = module["canvasSurfaces"]
@@ -202,6 +200,8 @@ mod tests {
         assert_eq!(identity.canvas_surfaces, &[("jar", 6)]);
         let elsewhere = r#"{"module":{"app":"b","canvasSurfaces":[],"grants":""},"id":"cd"}"#;
         assert_eq!(identity_from(elsewhere).expect("an identity").app, "b");
+        let with_sentinel = r#"{"inputs":{"keys":{"$serde_json::private::RawValue":{"public":"abc"}}},"module":{"app":"c","canvasSurfaces":[],"grants":""},"id":"ef"}"#;
+        assert_eq!(identity_from(with_sentinel).expect("an identity").app, "c");
         assert!(identity_from(r#"{"id":"ab"}"#).is_none());
     }
 }

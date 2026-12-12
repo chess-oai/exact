@@ -1280,3 +1280,137 @@ fn overflowing_line_height_uses_the_font_content_area() {
     assert!(p.first_baseline.is_finite());
     assert_eq!(p.height, f32::MAX);
 }
+
+#[test]
+fn plain_paragraph_control_characters_match_chrome_and_textflow() {
+    let mut e = engine(DEJAVU, "DejaVu Sans");
+    let line_count = |e: &mut TextEngine, text: &str, ws: WhiteSpace, width: Option<f32>| {
+        e.paragraph(&spec(text, ws), width).lines().lines.len()
+    };
+    let plain_w = e
+        .paragraph(&spec("aaabbb", WhiteSpace::PreWrap), None)
+        .width;
+    let plain_glyphs = e
+        .paragraph(&spec("aaabbb", WhiteSpace::PreWrap), None)
+        .lines()
+        .glyphs
+        .len();
+
+    // 1. Preserved CR and FF have zero advance, zero glyphs, and open no break.
+    for control in ['\r', '\u{c}'] {
+        let joined = format!("aaa{control}bbb");
+        for ws in [WhiteSpace::PreWrap, WhiteSpace::Pre] {
+            let p = e.paragraph(&spec(&joined, ws), Some(0.0));
+            assert_eq!(p.lines().lines.len(), 1, "{ws:?} {control:?}");
+            assert!(
+                (p.width - plain_w).abs() < 0.01,
+                "{ws:?} {control:?}: {} vs {plain_w}",
+                p.width
+            );
+            assert_eq!(
+                p.lines().glyphs.len(),
+                plain_glyphs,
+                "{ws:?} {control:?} must emit no glyph"
+            );
+            let min = e.measure(&spec(&joined, ws), AxisOffer::MinContent);
+            let max = e.measure(&spec(&joined, ws), AxisOffer::MaxContent);
+            assert!((min.width - plain_w).abs() < 0.01, "{ws:?} {control:?}");
+            assert!((max.width - plain_w).abs() < 0.01, "{ws:?} {control:?}");
+        }
+        // Beside preserved spaces, trailing ignored controls hang with spaces.
+        assert_eq!(
+            line_count(
+                &mut e,
+                &format!("aaa {control}bbb"),
+                WhiteSpace::PreWrap,
+                Some(0.0)
+            ),
+            2
+        );
+        assert_eq!(
+            line_count(
+                &mut e,
+                &format!("aaa {control} bbb"),
+                WhiteSpace::PreWrap,
+                Some(0.0)
+            ),
+            2
+        );
+        assert_eq!(
+            line_count(
+                &mut e,
+                &format!("aaa {control}"),
+                WhiteSpace::PreWrap,
+                Some(0.0)
+            ),
+            1
+        );
+        let spaced = e.paragraph(
+            &spec(&format!("aaa {control} bbb"), WhiteSpace::PreWrap),
+            Some(0.0),
+        );
+        let aaa_w = e
+            .paragraph(&spec("aaa", WhiteSpace::PreWrap), None)
+            .lines()
+            .lines[0]
+            .w;
+        assert!(
+            (spaced.lines().lines[0].w - aaa_w).abs() < 0.01,
+            "hanging spaces around preserved {control:?} do not add to line width: got {} vs {aaa_w}",
+            spaced.lines().lines[0].w,
+        );
+    }
+
+    // 2. Collapsed CR acts as a space; collapsed FF and VT in any mode open no break.
+    for ws in [WhiteSpace::Normal, WhiteSpace::PreLine] {
+        assert_eq!(line_count(&mut e, "aaa\rbbb", ws, Some(0.0)), 2, "{ws:?}");
+        assert_eq!(
+            line_count(&mut e, "aaa\u{c}bbb", ws, Some(0.0)),
+            1,
+            "{ws:?}"
+        );
+        assert_eq!(
+            line_count(&mut e, "aaa\u{b}bbb", ws, Some(0.0)),
+            1,
+            "{ws:?}"
+        );
+    }
+    assert_eq!(
+        line_count(&mut e, "aaa\u{b}bbb", WhiteSpace::PreWrap, Some(0.0)),
+        1
+    );
+
+    // 3. NEL, U+2028, and U+2029 are soft-break opportunities, never forced breaks.
+    for sep in ['\u{85}', '\u{2028}', '\u{2029}'] {
+        let text = format!("aaa{sep}bbb");
+        assert_eq!(
+            line_count(&mut e, &text, WhiteSpace::Pre, Some(0.0)),
+            1,
+            "Pre must not break at {sep:?}"
+        );
+        for ws in [WhiteSpace::Normal, WhiteSpace::PreLine, WhiteSpace::PreWrap] {
+            assert_eq!(
+                line_count(&mut e, &text, ws, Some(500.0)),
+                1,
+                "{ws:?} wide must not force break at {sep:?}"
+            );
+            assert_eq!(
+                line_count(&mut e, &text, ws, Some(0.0)),
+                2,
+                "{ws:?} narrow wraps after {sep:?}"
+            );
+        }
+    }
+
+    // 4. U+001C..=U+001E are not paragraph breaks.
+    for sep in ['\u{1c}', '\u{1d}', '\u{1e}'] {
+        let text = format!("aaa{sep}bbb");
+        for ws in [WhiteSpace::Normal, WhiteSpace::Pre, WhiteSpace::PreWrap] {
+            assert_eq!(
+                line_count(&mut e, &text, ws, Some(500.0)),
+                1,
+                "{ws:?} must not force break at {sep:?}"
+            );
+        }
+    }
+}

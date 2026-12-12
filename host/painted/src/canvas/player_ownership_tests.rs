@@ -322,6 +322,41 @@ fn staged_sheet(placed: Option<&str>) {
             solid_ink_at(&ops, 140., 140.),
             "the stage paints the sheet's ink where it places the sheet"
         );
+        let (_, picture) = painter
+            .composites
+            .pictures
+            .iter()
+            .find(|(id, _)| *id == canvas)
+            .expect("composite canvas picture");
+        assert!(
+            picture.pixels().iter().all(|p| p.alpha() == 0),
+            "a staged sheet must not also draw its ink into the composite canvas's picture"
+        );
+    } else if placed == Some("child") {
+        assert!(
+            solid_ink_at(&ops, 140., 140.),
+            "the stage paints the sheet's ink where it places the sheet"
+        );
+        let mut at = 0;
+        let mut picture_has_ink = false;
+        while at < ops.len() {
+            if matches!(ops[at], IMAGE | IMAGE_RRECT) {
+                picture_has_ink |= with_pending(|pictures| {
+                    let Some(Picture::Canvas(picture)) = pictures.get(&ops[at + 1]) else {
+                        return false;
+                    };
+                    picture.pixels().iter().any(|pixel| {
+                        [pixel.alpha(), pixel.red(), pixel.green(), pixel.blue()]
+                            == INK.to_be_bytes()
+                    })
+                });
+            }
+            at = end(&ops, at).unwrap();
+        }
+        assert!(
+            !picture_has_ink,
+            "a staged sheet under a placed child must not draw its ink into the child's picture"
+        );
     }
     let records = frames.records(&ops);
     let (radio, map) = (id(&p, "radio"), id(&p, "map"));
@@ -511,4 +546,247 @@ component App
             assert!(lifted);
         }
     }
+}
+
+#[test]
+fn a_pinned_row_sees_players_inside_its_shared_element() {
+    use crate::paint::stage::Item;
+    let mut frames = MediaFrames::default();
+    let mut p = phone(
+        r#"component App
+  state selected = "home"
+  action open
+    selected = "sheet"
+  action back
+    selected = "home"
+  view
+    main navigationKey=selected navigationBack="back" width="100%" height="100%"
+      column navigationKey="home" position="absolute" inset=0
+        button "Open" press=open testId="open"
+      column navigationKey="sheet" navigationPresentation="modal" position="absolute" inset=0 testId="sheet"
+        button "Close" press=back testId="close"
+        list height=140
+          column height=100 testId="row"
+            column sharedElement="card" width=80 height=80
+              audio "assets/row.mp3" controls=true width=40 height=40 paused=false testId="row-radio"
+              test-map width=30 height=30 testId="map"
+          text "Another row" height=40
+"#,
+    );
+    let sheet = id(&p, "sheet");
+    let key = p.host().kernel().node(sheet).unwrap().key;
+    let (row_radio, map) = (id(&p, "row-radio"), id(&p, "map"));
+    let row_key = p.host().kernel().node(id(&p, "row")).unwrap().key;
+    frames.frame(&mut p);
+    tap(&mut p, "open");
+    let opened = p.stage_settles_at().unwrap();
+    p.tick(opened);
+    let shown = frames.frame(&mut p);
+    sized(once(&shown, row_radio), (40., 40.));
+    sized(once(&shown, map), (30., 30.));
+    let row = p
+        .brush
+        .retained_row_id(row_key)
+        .expect("open sheet keeps its row");
+    // Also verify Recorder::row_names_native directly traverses shared::SET.
+    let mut rec = Recorder::new();
+    rec.begin(200., 200., 1.);
+    rec.row_begin(1, (0., 0.), None);
+    let shared = crate::paint::SharedElement {
+        key: 7,
+        rect: (0., 0., 80., 60.),
+        radius: 0.,
+        opacity: 1.,
+        transform: Transform::identity(),
+        crop: None,
+        image: None,
+        fit: 0,
+        content: (0., 0., 80., 60.),
+    };
+    assert!(rec.shared_begin(&shared));
+    rec.native(
+        row_radio,
+        NativeKind::Video,
+        &Shape::rect((0., 0., 40., 40.)),
+        Transform::identity(),
+        "{}",
+        false,
+    );
+    rec.shared_end();
+    assert_eq!(rec.row_end((0., 0., 80., 60.)), 1);
+    assert!(rec.row_names_native(1, row_radio));
+    assert!(!rec.row_names_native(1, map));
+
+    tap(&mut p, "close");
+    let settled = p.stage_settles_at().unwrap();
+    let mut at = p.host().now();
+    while at < settled {
+        p.tick(at);
+        let closing = frames.frame(&mut p);
+        assert!(p
+            .brush
+            .stage
+            .sheets
+            .iter()
+            .any(|item| matches!(item, Item::Taped(taped, _) if *taped == key)));
+        assert!(frames.drawn.contains(&row));
+        sized(once(&closing, row_radio), (40., 40.));
+        sized(once(&closing, map), (30., 30.));
+        at += 16.;
+    }
+    p.tick(settled);
+    let done = frames.frame(&mut p);
+    boxless(once(&done, row_radio), false);
+    assert!(once(&done, map).held);
+}
+
+#[test]
+fn retained_row_and_collapsed_list_cull_media_by_their_own_clips() {
+    let mut frames = MediaFrames::default();
+    let mut p = boot(
+        r#"component App
+  state paused = true
+  state open = false
+  action play
+    paused = false
+  action toggle
+    open = !open
+  view
+    column
+      button "Play" press=play testId="play"
+      button "Toggle" press=toggle testId="toggle"
+      list height=160
+        column height=300 testId="in-row"
+          column height=(open ? 100 : 0) flex-shrink=0 overflow="hidden"
+            box height=20 flex-shrink=0
+            audio "assets/row-collapsed.mp3" controls=true width=60 height=40 flex-shrink=0 paused=paused testId="row-collapsed"
+            video "assets/row-collapsed.mp4" width=60 height=40 flex-shrink=0 testId="row-collapsed-video"
+          column height=(open ? 100 : 10) flex-shrink=0 overflow="hidden"
+            box height=20 flex-shrink=0
+            audio "assets/row-below.mp3" controls=true width=60 height=40 flex-shrink=0 paused=paused testId="row-below"
+            video "assets/row-below.mp4" width=60 height=40 flex-shrink=0 testId="row-below-video"
+          column sharedElement="card" width=80 height=90 flex-shrink=0
+            column height=(open ? 90 : 0) flex-shrink=0 overflow="hidden"
+              audio "assets/shared-collapsed.mp3" controls=true width=60 height=40 flex-shrink=0 paused=paused testId="shared-collapsed"
+              video "assets/shared-collapsed.mp4" width=60 height=40 flex-shrink=0 testId="shared-collapsed-video"
+      column height=(open ? 120 : 0) flex-shrink=0 overflow="hidden"
+        list height=120
+          column height=90 testId="collapsed-list-row"
+            audio "assets/list-collapsed.mp3" controls=true width=60 height=40 flex-shrink=0 paused=paused testId="list-collapsed"
+            video "assets/list-collapsed.mp4" width=60 height=40 flex-shrink=0 testId="list-collapsed-video"
+"#,
+        PainterChoice::Canvas,
+    );
+    let audios = [
+        id(&p, "row-collapsed"),
+        id(&p, "row-below"),
+        id(&p, "shared-collapsed"),
+        id(&p, "list-collapsed"),
+    ];
+    let videos = [
+        id(&p, "row-collapsed-video"),
+        id(&p, "row-below-video"),
+        id(&p, "shared-collapsed-video"),
+        id(&p, "list-collapsed-video"),
+    ];
+    let check_culled = |records: &[NativeRecord], paused| {
+        for v in videos {
+            assert!(
+                !records.iter().any(|r| r.id == v),
+                "culled video {v} must be released: {records:?}"
+            );
+        }
+        for a in audios {
+            boxless(once(records, a), paused);
+        }
+    };
+    check_culled(&frames.frame(&mut p), true);
+    tap(&mut p, "play");
+    check_culled(&frames.frame(&mut p), false);
+    tap(&mut p, "toggle");
+    let shown = frames.frame(&mut p);
+    for id in audios.into_iter().chain(videos) {
+        sized(once(&shown, id), (60., 40.));
+    }
+    tap(&mut p, "toggle");
+    check_culled(&frames.frame(&mut p), false);
+}
+
+#[test]
+fn a_pinned_rows_player_hears_paused_change_during_closing_tape() {
+    use crate::paint::stage::Item;
+    let mut frames = MediaFrames::default();
+    let mut p = phone(
+        r#"component App
+  state selected = "home"
+  state paused = false
+  action open
+    selected = "sheet"
+    paused = false
+  action back
+    selected = "home"
+    paused = true
+  view
+    main navigationKey=selected navigationBack="back" width="100%" height="100%"
+      column navigationKey="home" position="absolute" inset=0
+        button "Open" press=open testId="open"
+      column navigationKey="sheet" navigationPresentation="modal" position="absolute" inset=0 testId="sheet"
+        button "Close" press=back testId="close"
+        audio "assets/sheet.mp3" paused=paused testId="radio"
+        list height=140
+          column height=80 testId="row"
+            audio "assets/row.mp3" controls=true width=40 height=40 paused=paused testId="row-radio"
+            test-map width=30 height=30 testId="map"
+          text "Another row" height=40
+"#,
+    );
+    let sheet = id(&p, "sheet");
+    let key = p.host().kernel().node(sheet).unwrap().key;
+    let (radio, row_radio, map) = (id(&p, "radio"), id(&p, "row-radio"), id(&p, "map"));
+    let row_key = p.host().kernel().node(id(&p, "row")).unwrap().key;
+    frames.frame(&mut p);
+    tap(&mut p, "open");
+    let opened = p.stage_settles_at().unwrap();
+    p.tick(opened);
+    let shown = frames.frame(&mut p);
+    boxless(once(&shown, radio), false);
+    let row_audio = once(&shown, row_radio);
+    sized(row_audio, (40., 40.));
+    assert_eq!(row_audio.props["paused"], false);
+    sized(once(&shown, map), (30., 30.));
+    let row = p
+        .brush
+        .retained_row_id(row_key)
+        .expect("open sheet keeps its row");
+
+    // Closing the sheet also pauses audio: the pinned row releases at once so
+    // the row's player hears paused=true on the first closing frame.
+    tap(&mut p, "close");
+    let settled = p.stage_settles_at().unwrap();
+    let now = p.host().now();
+    assert!(now < settled);
+    let closing = frames.frame(&mut p);
+    assert!(p
+        .brush
+        .stage
+        .sheets
+        .iter()
+        .any(|item| matches!(item, Item::Taped(taped, _) if *taped == key)));
+    assert!(
+        !frames.drawn.contains(&row),
+        "stale pinned row must not ROW_DRAW"
+    );
+    assert!(
+        frames.freeing_rows.contains(&row),
+        "stale pinned row must ROW_FREE on the first closing frame"
+    );
+    boxless(once(&closing, radio), true);
+    boxless(once(&closing, row_radio), true);
+    assert!(once(&closing, map).held);
+
+    p.tick(settled);
+    let after = frames.frame(&mut p);
+    boxless(once(&after, radio), true);
+    boxless(once(&after, row_radio), true);
+    assert!(once(&after, map).held);
 }

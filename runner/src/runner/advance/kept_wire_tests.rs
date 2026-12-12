@@ -751,7 +751,7 @@ fn reused_resource_clears_reconciling_after_scripted_answer_source() {
         r.fulfill(q.ticket, reply("NUM:2")).unwrap();
     }
     // Refused process arguments force `keeps_resource` to reuse `a` without asking.
-    r.refused_restore(vec![(Target::Resource(0), vec![Value::str("a")])]);
+    r.set_refused(vec![(Target::Resource(0), vec![Value::str("a")])]);
     let ok = r#"{"op":"prefer","faults":{"answerSource":"feed","value":3}}"#;
     assert!(!crate::agent::handle(&r, ok).contains("error"));
     assert!(r.land_then().error.is_none());
@@ -1026,7 +1026,7 @@ fn scripted_answer_source_keeps_retained_resource_ticket_live() {
     let mut r = boot(plan.clone(), Fixture::default());
     let sent = r.take_requests();
     let t = ticket(&sent, "a");
-    r.refused_restore(vec![(Target::Resource(0), vec![Value::str("a")])]);
+    r.set_refused(vec![(Target::Resource(0), vec![Value::str("a")])]);
 
     let answer = r#"{"op":"prefer","faults":{"answerSource":"feed","value":"scripted"}}"#;
     assert!(!crate::agent::handle(&r, answer).contains("error"));
@@ -1044,7 +1044,7 @@ fn scripted_answer_source_keeps_retained_resource_ticket_live() {
     let sent = r.take_requests();
     let t = ticket(&sent, "a");
     assert!(!crate::agent::handle(&r, answer).contains("error"));
-    r.refused_restore(vec![(Target::Resource(0), vec![Value::str("a")])]);
+    r.set_refused(vec![(Target::Resource(0), vec![Value::str("a")])]);
     assert!(r.land_then().error.is_none());
     assert!(r.holds(t) && r.has_pending());
     assert!(r.pending().iter().any(|(_, id)| *id == t));
@@ -1072,7 +1072,7 @@ fn scripted_answer_source_keeps_retained_resource_ticket_live() {
     let t = ticket(&sent, "a");
     let mut child_req = Request::post_json(crate::PROCESS_URL, r#"{"op":"spawn","program":"cat"}"#);
     child_req.stream = true;
-    r.note_child(t, &child_req);
+    r.note_child(t, Target::Resource(0), &child_req);
     assert!(!crate::agent::handle(&r, answer).contains("error"));
     assert!(r.holds(t) && r.streams().iter().any(|(_, id, _)| *id == t));
     assert!(r.land_then().error.is_none());

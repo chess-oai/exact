@@ -266,6 +266,13 @@ final class SidebarHost {
         presenter.acceptsDrag(node, info)
     }
 
+    func tabWantsDrag(at row: Int) -> Bool {
+        guard let node = tabNode(at: row) else { return false }
+        return node.props["springload"] != nil
+            || presenter.nodeTakesDrag(node)
+            || shown.map { presenter.nodeTakesDrag($0.tablist) } == true
+    }
+
     // MARK: The agent
 
     /// The driver's tap on an authored tab the sidebar stands for: pressed

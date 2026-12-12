@@ -8,6 +8,7 @@ import { main, open } from './agent.mjs';
 import { sessionInput } from './agent-input.mjs';
 import { tapWords } from './agent-keys.mjs';
 import { launchFacts } from './agent-launch.mjs';
+mkdirSync(join(import.meta.dir, '../target'), { recursive: true });
 
 test('authored tap points reach the session and report the line that failed', () => {
   const target = 'reader pad';
@@ -475,4 +476,219 @@ test('tap resolves whole testId/id before <node>/<part>, then label/text, and na
     assert.deepEqual(inputs.map(([id, kind]) => [id, kind]), [[4, 'press']]);
     assert.equal(asks.some(r => r.op === 'tap' && r.part != null), false);
   }
+});
+
+test('hover at <x> <y> forwards the explicit point (including candidate SVG overflow) and rejects out-of-box points on non-SVG views', async () => {
+  const box = { x: 10, y: 20, w: 100, h: 100 }, viewport = { w: 320, h: 480 };
+  const svgNode = { id: 5, depth: 0, type: 'Svg', props: { testId: 'chart' } };
+  const slashSvgNode = { id: 7, depth: 0, type: 'Svg', props: { testId: 'charts/donut' } };
+  const boxNode = { id: 6, depth: 0, type: 'View', props: { testId: 'card' } };
+  for (const host of ['web', 'macos', 'ios', 'linux', 'android', 'windows']) {
+    const calls = [];
+    const carrier = {
+      host, browser: 'chrome', launchFacts: launchFacts({}), reset() {}, close() {},
+      async ask(req) {
+        if (req.op === 'layout') return { nodes: [{ id: 5, ...box }, { id: 6, ...box }, { id: 7, ...box }], viewport };
+        return req.op === 'clock' ? { clock: 0 } : { nodes: [svgNode, boxNode, slashSvgNode] };
+      },
+      async input(id, kind, opts) { calls.push([id, kind, opts.at]); return { tapped: id, hover: true, at: opts.at }; },
+      async reveal() { return { scrolled: false }; },
+    };
+    const s = await open({ reuse: carrier });
+    s.landed = async r => r;
+    const [target, opts] = tapWords(['chart', 'hover', 'at', '70', '30']);
+    const reply = await s.tap(target, opts);
+    assert.equal(reply.hover, true, host);
+    // Candidate SVG overflow point inside viewport passes through to host hit testing.
+    const over = await s.tap(...tapWords(['chart', 'hover', 'at', '110', '50']));
+    assert.equal(over.hover, true, host);
+    // A slash-containing SVG testId resolved through `partTap` keeps `type: 'Svg'` for overflow hover and press.
+    const slashHover = await s.tap(...tapWords(['charts/donut', 'hover', 'at', '110', '50']));
+    assert.equal(slashHover.hover, true, host);
+    const slashPress = await s.tap(...tapWords(['charts/donut', 'at', '110', '50']));
+    assert.equal(slashPress.tapped, 7, host);
+    assert.deepEqual(
+      calls,
+      [[5, 'hover', [70, 30]], [5, 'hover', [110, 50]], [7, 'hover', [110, 50]], [7, 'press', [110, 50]]],
+      host,
+    );
+    // Non-SVG views still reject out-of-box points up front; out-of-viewport points still reject on SVG.
+    await assert.rejects(() => s.tap('card', { hover: true, at: [100, 30] }), /hover at must be inside the target box/, host);
+    await assert.rejects(() => s.tap('chart', { hover: true, at: [400, 30] }), /outside the 320×480 viewport/, host);
+  }
+  // Real stdio carrier wire forwarding: `{ op: 'tap', id, hover: true, at }` reaches the host process intact.
+  const dir = mkdtempSync(join(import.meta.dir, '..', 'target', 'hover-at-stdio-'));
+  const bin = join(dir, 'fake-host.mjs');
+  const prevBin = process.env.EXACT_LINUX_BIN;
+  try {
+    writeFileSync(join(dir, 'app.json'), JSON.stringify({ name: 'hover-stdio', app: { id: 'test.hover-stdio', name: 'Hover Stdio' } }));
+    writeFileSync(join(dir, 'app.contract'), 'component App\n  view\n    text "hi"\n');
+    writeFileSync(bin, `#!${process.execPath}
+import { createInterface } from 'node:readline';
+console.log(JSON.stringify({ ready: true }));
+for await (const line of createInterface({ input: process.stdin })) {
+  const req = JSON.parse(line);
+  if (req.op === 'tree') console.log(JSON.stringify({ nodes: [{ id: 5, depth: 0, type: 'Svg', props: { testId: 'chart' } }] }));
+  else if (req.op === 'layout') console.log(JSON.stringify({ nodes: [{ id: 5, x: 10, y: 20, w: 100, h: 100 }], viewport: { w: 320, h: 480 } }));
+  else if (req.op === 'state') console.log(JSON.stringify({ slots: {}, mutationRequests: 0 }));
+  else if (req.op === 'clock') console.log(JSON.stringify({ clock: 0 }));
+  else if (req.op === 'tap') console.log(JSON.stringify({ tapped: req.id, hover: req.hover, receivedAt: req.at ?? null }));
+  else console.log(JSON.stringify({ ok: true }));
+}
+`, { mode: 0o755 });
+    process.env.EXACT_LINUX_BIN = bin;
+    const s = await open({ host: 'linux', app: dir });
+    try {
+      const reply = await s.tap(...tapWords(['chart', 'hover', 'at', '70', '30']));
+      assert.equal(reply.hover, true);
+      assert.deepEqual(reply.receivedAt, [70, 30]);
+    } finally {
+      await s.close();
+    }
+    // Real iOS carrier wire forwarding (`scripts/agent-ios.mjs`): `hover` includes `at` on the socket wire.
+    const iosCheck = spawnSync(process.execPath, ['--eval', `
+      import assert from 'node:assert/strict';
+      import { mock } from 'bun:test';
+      import { EventEmitter } from 'node:events';
+      import { mkdirSync, writeFileSync } from 'node:fs';
+      import { dirname, resolve } from 'node:path';
+      import * as net from 'node:net';
+      import * as devices from './host/apple/devices.mjs';
+      import * as builds from './host/apple/build.mjs';
+      import * as launch from './scripts/agent-launch.mjs';
+      import * as wire from './scripts/agent-wire.mjs';
+      import * as touches from './host/apple/touches.mjs';
+      import * as assets from './host/apple/assets.mjs';
+      import { resolveApp } from './scripts/app.mjs';
+      const dir = ${JSON.stringify(dir)}, app = resolveApp(dir);
+      const paths = builds.appleArtifacts(app, { destination: 'ios-simulator' });
+      mkdirSync(paths.bundle, { recursive: true });
+      mkdirSync(dirname(resolve(paths.products, 'receipt.json')), { recursive: true });
+      writeFileSync(resolve(paths.products, 'receipt.json'), JSON.stringify({ target: paths.target, started: new Date(Date.now() + 60000).toISOString(), build: { trust: 'development' } }));
+      const sent = [];
+      mock.module('node:net', () => ({ ...net, connect() { const s = new EventEmitter(); s.end = () => s.emit('close'); queueMicrotask(() => s.emit('connect')); return s; } }));
+      mock.module('./scripts/agent-launch.mjs', () => ({ ...launch, receiptChanges: () => [], exclusiveIOS: (_u, _i, fn) => fn() }));
+      mock.module('./host/apple/devices.mjs', () => ({ ...devices,
+        simulator: () => ({ udid: 'SIM', name: 'Sim', state: 'Booted' }),
+        bootSimulator: async () => ({ udid: 'SIM', name: 'Sim', bootedHere: false }),
+        withSoftwareKeyboard: (_d, fn) => fn(), showSimulator() {}, crashWatch: () => () => [],
+        keepInstalledRelease: () => ({ install: false }),
+        simulatorAppContainer: () => dir,
+        simulatorLaunch: () => ({ pid: 1 }),
+      }));
+      mock.module('./host/apple/assets.mjs', () => ({ ...assets, simulatorAssetRoot: d => d }));
+      mock.module('./host/apple/touches.mjs', () => ({ ...touches, withAccessibilityRuntime: (_u, _e, fn) => fn() }));
+      mock.module('./scripts/agent-wire.mjs', () => ({ ...wire,
+        simulatorConsole: () => ({ done: false, retry: () => false, exited: Promise.resolve(0), process: { kill() {} } }),
+        jsonLines: () => ({ next: async () => ({ ready: true }), ask: async (req) => (sent.push(req), { tapped: req.id, hover: true }), fail() {} }),
+      }));
+      const { openIOS } = await import('./scripts/agent-ios.mjs');
+      const carrier = await openIOS({ app: dir });
+      try {
+        await carrier.input(5, 'hover', { hover: true, at: [70, 30] });
+        await carrier.input(5, 'hover', { hover: true });
+      } finally {
+        await carrier.close();
+      }
+      assert.deepEqual(sent.filter(r => r.op === 'tap'), [
+        { op: 'tap', id: 5, hover: true, at: [70, 30] },
+        { op: 'tap', id: 5, hover: true },
+      ]);
+    `], { cwd: join(import.meta.dir, '..'), encoding: 'utf8', timeout: 30_000 });
+    assert.equal(iosCheck.status, 0, iosCheck.stderr || iosCheck.stdout || iosCheck.error?.message);
+  } finally {
+    if (prevBin === undefined) delete process.env.EXACT_LINUX_BIN; else process.env.EXACT_LINUX_BIN = prevBin;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tap "midi" at 40 30 taps the view named midi instead of sending MIDI bytes', async () => {
+  const calls = [];
+  const s = { close() {}, async tap(...args) { calls.push(args); return {}; } };
+  await main(['web', 'tap "midi" at 40 30'], { open: async () => s });
+  await main(['web', 'tap midi at 40 30'], { open: async () => s });
+  await main(['web', 'tap midi "at" 90 3c 64'], { open: async () => s });
+  assert.deepEqual(calls, [
+    ['midi', { at: [40, 30] }],
+    ['midi', { at: [40, 30] }],
+    [null, { midi: { input: 'at', data: [0x90, 0x3c, 0x64] } }],
+  ]);
+  await assert.rejects(() => main(['web', 'tap "midi" keys 90 3c 64'], { open: async () => s }), (e) => e.malformed === true);
+});
+
+test('out-of-bounds positioned drop and dragenter name their own form instead of a press', async () => {
+  for (const host of ['web', 'macos', 'ios']) {
+    const inputs = [];
+    const carrier = {
+      async input(...args) { inputs.push(args); return { delivery: 'platform' }; },
+      async reveal() { return { scrolled: false }; },
+    };
+    const s = {
+      host, now: 0,
+      async target() { return { id: 4, type: 'View' }; },
+      async layout() { return { viewport: { w: 400, h: 400 }, nodes: [{ id: 4, x: 20, y: 20, w: 80, h: 40 }] }; },
+      async op() { return {}; },
+      async tagged(r) { return r; },
+      async landed(r) { return r; },
+    };
+    Object.assign(s, sessionInput(s, { carrier, host, timing: 'agent', touch: 'agent', app: {} }));
+    await assert.rejects(() => s.tap('zone', { drop: ['a.txt'], at: [-1, 0] }), /drop at must be inside the target box/);
+    await assert.rejects(() => s.tap('zone', { dragenter: [], text: 'hi', at: [80, 10] }), /dragenter at must be inside the target box/);
+    assert.deepEqual(inputs, []);
+    await s.tap('zone', { drop: ['a.txt'], at: [10, 10] });
+    assert.equal(inputs.length, 1);
+  }
+});
+
+test('an entity tap checks an explicit point against its screen box and hits there', async () => {
+  const ops = [], inputs = [];
+  const carrier = {
+    async input(...args) { inputs.push(args); return { delivery: 'platform' }; },
+    async reveal() { return { scrolled: false }; },
+  };
+  const s = {
+    host: 'web', now: 0,
+    async target() { return { id: 9, entity: 'cube' }; },
+    async op(req) {
+      ops.push(req);
+      if (req.op === 'layout' && req.world) return { hit: { id: 'cube-1', name: 'cube' } };
+      if (req.op === 'layout') return { entity: { id: 'cube-1', visible: { inFrustum: true, behindCamera: false }, screen: { x: 100, y: 50, w: 40, h: 20 } } };
+      return {};
+    },
+    async tagged(r) { return r; },
+    async landed(r) { return r; },
+  };
+  Object.assign(s, sessionInput(s, { carrier, host: 'web', timing: 'agent', touch: 'agent', app: {} }));
+  await assert.rejects(() => s.tap('scene:cube', { at: [-1, 0] }), /a press at must be inside the target box/);
+  await assert.rejects(() => s.tap('scene:cube', { at: [40, 10] }), /a press at must be inside the target box/);
+  assert.deepEqual(inputs, []);
+  const reply = await s.tap('scene:cube', { at: [10, 8] });
+  assert.deepEqual(reply.at, [110, 58]);
+  assert.deepEqual(ops.filter((r) => r.world), [{ op: 'layout', id: 9, world: true, x: 110, y: 58 }]);
+  assert.deepEqual(inputs[0], [9, 'down', { x: 110, y: 58 }]);
+});
+
+test('a hatch part tap refuses an explicit point before aiming or clicking', async () => {
+  const calls = [];
+  const nodes = [{ id: 1, depth: 0, type: 'View', props: { testId: 'panel' } }];
+  const carrier = {
+    host: 'web', browser: 'chrome', launchFacts: launchFacts({}), reset() {}, close() {},
+    async ask(req) {
+      if (req.op === 'tree') return { nodes };
+      if (req.op === 'clock') return { clock: 0 };
+      calls.push(['op', req]);
+      return {};
+    },
+    async input(...args) { calls.push(['input', ...args]); return {}; },
+    async reveal() { calls.push(['reveal']); return { scrolled: false }; },
+  };
+  const s = await open({ reuse: carrier });
+  Object.assign(s, sessionInput(s, { carrier, host: 'web', timing: 'agent', touch: 'agent', app: {} }));
+  for (const at of [[-1, 0], [5, 5]]) {
+    await assert.rejects(
+      () => s.tap('panel/button', { at }),
+      (e) => e.malformed === true && /panel\/button is a part, which the host aims at its middle/.test(e.message),
+    );
+  }
+  assert.deepEqual(calls, []);
 });

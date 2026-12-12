@@ -254,8 +254,12 @@ fn import_unbounded(
             unmapped.push(report(format!("its token is `{first}`'s ({name})"), None));
             continue;
         }
-        let folds =
-            !shown.is_empty() && super::unfolded(&shown).is_none() && !shown.contains("var(");
+        let folds = !shown.is_empty()
+            && super::unfolded(&shown).is_none()
+            && !shown
+                .as_bytes()
+                .windows(4)
+                .any(|w| w.eq_ignore_ascii_case(b"var("));
         match folds {
             true => {
                 mapped += 1;

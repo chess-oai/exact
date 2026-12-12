@@ -257,7 +257,6 @@ fn a_row_outside_its_grammar_is_refused_by_name() {
         ),
         ("animation-timeline=\"scroll(far)\"", "animation-timeline"),
         ("animation-timeline=\"--a, --b\"", "animation-timeline"),
-        ("animation-range=\"0% 0%\"", "animation-range"),
         ("animation-range=\"exit 1em\"", "animation-range"),
         ("scroll-timeline-name=\"cols\"", "scroll-timeline-name"),
         ("scroll-timeline-axis=\"z\"", "scroll-timeline-axis"),

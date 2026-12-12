@@ -96,10 +96,11 @@ test('a request body bounds only a file the app wrote, which IndexedDB reads who
       const written = await store.blob('app:/data/written', '', 8, 'exactBodyFrom', true).catch(e => e.code);
       const recorded = (await store.blob('app:/data/recorded.mp4', '', 8, 'exactBodyFrom', true)).blob.size;
       const image = await store.blob('app:/data/recorded.mp4', '', 8).catch(e => e.code);
-      return { written, recorded, image };
+      IDBObjectStore.prototype.get = IDBObjectStore.prototype.getKey = () => { throw new Error('realpath read the whole file'); };
+      return { written, recorded, image, path: await store.realpath('app:/data//written') };
     } finally { store.close(); }
   });
-  expect(result).toEqual({ written: 'too-large', recorded: 9, image: 'too-large' });
+  expect(result).toEqual({ written: 'too-large', recorded: 9, image: 'too-large', path: 'app:/data/written' });
 }, 60_000);
 
 test('a rename onto the other kind of entry is EISDIR or ENOTDIR, as rename(2) answers natively', async () => {
@@ -139,19 +140,29 @@ test('putBlob falls back to ArrayBuffer when IndexedDB refuses Blob puts, keepin
         blobPutAttempts++;
         if (failMode === 'blob') throw new DOMException('Error preparing Blob/File data to be stored in object store', 'UnknownError');
         if (failMode === 'quota') throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        if (failMode === 'abort-once') throw new DOMException('transient abort', 'AbortError');
       }
       return originalPut.call(this, value, ...rest);
     };
     const store = createFileStore('webkit-private-fallback');
     try {
       const payload = new Uint8Array([1, 2, 3, 4]);
+      const nine = new Uint8Array(9).fill(7);
       await store.putBlob('app:/cache/typed.png', new File([payload], 'a.png', { type: 'image/png' }));
       await store.putBlob('app:/cache/untyped.png', new Blob([payload]));
+      await store.putBlob('app:/cache/picked-large.bin', new File([nine], 'big.bin', { type: 'application/octet-stream' }));
+      await store.writeFile('app:/cache/written-large.bin', nine);
       await store.copyFile('app:/cache/typed.png', 'app:/cache/copied.png');
+      await store.copyFile('app:/cache/picked-large.bin', 'app:/cache/copied-large.bin');
       await store.appendFile('app:/cache/typed.png', new Uint8Array([5]));
+      await store.appendFile('app:/cache/picked-large.bin', new Uint8Array([8]));
       const typed = await store.blob('app:/cache/typed.png', 'application/octet-stream');
       const untyped = await store.blob('app:/cache/untyped.png', 'image/webp');
       const copied = await store.blob('app:/cache/copied.png', '');
+      const pickedBody = (await store.blob('app:/cache/picked-large.bin', '', 8, 'exactBodyFrom', true)).blob.size;
+      const copiedBody = (await store.blob('app:/cache/copied-large.bin', '', 8, 'exactBodyFrom', true)).blob.size;
+      const pickedImage = await store.blob('app:/cache/picked-large.bin', '', 8).catch(e => e.code);
+      const writtenBody = await store.blob('app:/cache/written-large.bin', '', 8, 'exactBodyFrom', true).catch(e => e.code);
       const refused = await store.putBlob('app:/cache/refused.png', new Blob([payload]), () => new Error('stopped')).then(() => 'ok', e => e.message);
       // QuotaExceededError must never trigger fallback on a fresh store.
       failMode = 'quota';
@@ -161,14 +172,32 @@ test('putBlob falls back to ArrayBuffer when IndexedDB refuses Blob puts, keepin
         await quotaStore.putBlob('app:/cache/q.png', new Blob([payload]));
       } catch (e) { quotaErr = e.message; }
       finally { quotaStore.close(); }
+      // A transient AbortError must neither fall back to bytes nor latch `noBlobs` for later puts.
+      failMode = 'abort-once';
+      const abortStore = createFileStore('webkit-abort-check');
+      let abortErr, attemptsAfterAbort = 0;
+      try {
+        const before = blobPutAttempts;
+        try { await abortStore.putBlob('app:/cache/a.png', new Blob([payload])); }
+        catch (e) { abortErr = e.message; }
+        failMode = 'ok';
+        await abortStore.putBlob('app:/cache/a.png', new Blob([payload]));
+        attemptsAfterAbort = blobPutAttempts - before;
+      } finally { abortStore.close(); }
       return {
         blobPutAttempts,
         typedBytes: Array.from(new Uint8Array(await typed.blob.arrayBuffer())),
         typedType: typed.blob.type,
         untypedType: untyped.blob.type,
         copiedType: copied.blob.type,
+        pickedBody,
+        copiedBody,
+        pickedImage,
+        writtenBody,
         refused,
         quotaErr,
+        abortErr,
+        attemptsAfterAbort,
       };
     } finally {
       IDBObjectStore.prototype.put = originalPut;
@@ -176,13 +205,19 @@ test('putBlob falls back to ArrayBuffer when IndexedDB refuses Blob puts, keepin
     }
   });
   expect(result).toEqual({
-    blobPutAttempts: 2,
+    blobPutAttempts: 4,
     typedBytes: [1, 2, 3, 4, 5],
     typedType: 'image/png',
     untypedType: 'image/webp',
     copiedType: 'image/png',
+    pickedBody: 10,
+    copiedBody: 9,
+    pickedImage: 'too-large',
+    writtenBody: 'too-large',
     refused: 'stopped',
     quotaErr: 'Quota exceeded',
+    abortErr: 'transient abort',
+    attemptsAfterAbort: 2,
   });
 }, 60_000);
 
@@ -205,10 +240,21 @@ webkit('a picked File is stored in a WebKit session that refuses a Blob', async 
     });
     const store = createFileStore('webkit-ephemeral');
     try {
+      const nine = new Uint8Array(9).fill(7);
       await store.putBlob('app:/cache/picked.png', new File([new Uint8Array([1, 2, 3, 4])], 'picked.png', { type: 'image/png' }));
+      await store.putBlob('app:/cache/picked-large.bin', new File([nine], 'big.bin', { type: 'application/octet-stream' }));
+      await store.writeFile('app:/cache/written-large.bin', nine);
       const { blob } = await store.blob('app:/cache/picked.png', 'application/octet-stream');
-      return { refusal, bytes: Array.from(new Uint8Array(await store.readFile('app:/cache/picked.png'))), type: blob.type };
+      const pickedBody = (await store.blob('app:/cache/picked-large.bin', '', 8, 'exactBodyFrom', true)).blob.size;
+      const writtenBody = await store.blob('app:/cache/written-large.bin', '', 8, 'exactBodyFrom', true).catch(e => e.code);
+      return {
+        refusal,
+        bytes: Array.from(new Uint8Array(await store.readFile('app:/cache/picked.png'))),
+        type: blob.type,
+        pickedBody,
+        writtenBody,
+      };
     } finally { store.close(); }
   }, undefined, 'webkit');
-  expect(result).toEqual({ refusal: 'UnknownError', bytes: [1, 2, 3, 4], type: 'image/png' });
+  expect(result).toEqual({ refusal: 'UnknownError', bytes: [1, 2, 3, 4], type: 'image/png', pickedBody: 9, writtenBody: 'too-large' });
 }, 60_000);

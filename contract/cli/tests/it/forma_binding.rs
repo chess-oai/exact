@@ -406,3 +406,43 @@ fn the_token_union_follows_exports() {
         "{types}"
     );
 }
+
+/// A bound mix spelt as one the source writes reads that mix's folded token
+/// (LLP 1121 D3), as the source's row does. An edit of `surface` in the
+/// design moves both, and a mix spelt apart, which the runner makes (LLP
+/// 1095 D10): the batch from the build before to the build after carries
+/// the token's new fold (#3188).
+#[test]
+fn a_design_edit_moves_a_bound_mix_spelt_as_the_sources() {
+    let view = "component App
+  state tint = \"#5a6a6f\"
+  view
+    column
+      box testId=\"source\" background-color=\"color-mix(in srgb, #5a6a6f 9%, surface)\"
+      box testId=\"bound\" background-color=`color-mix(in srgb, ${tint} 9%, surface)`
+      box testId=\"apart\" background-color=`color-mix(in srgb, ${tint} 9%,  surface)`
+";
+    let plan = |name: &str, surface: &str| {
+        let dir = Scratch::new(format!("exact2-binding-{name}-{}", std::process::id()));
+        let design = format!("forma t\n\ntheme\n  surface = {surface}\n");
+        std::fs::write(dir.join("app.forma"), design).unwrap();
+        std::fs::write(dir.join("app.contract"), view).unwrap();
+        let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        plan
+    };
+    let (white, black) = (plan("spelt-a", "#ffffff"), plan("spelt-b", "#000000"));
+    let mut r = booted(white.clone());
+    let shape = design::shape(&white);
+    let batch = design::batch(&shape, &design::tokens(&white), &design::tokens(&black)).unwrap();
+    r.apply_live(&batch).unwrap();
+    let rebuilt = booted(black);
+    let row = |r: &Runner<Source>, test| {
+        super::forma::row(r, test, exact_kernel::StyleId::BackgroundColor)
+    };
+    let want = row(&rebuilt, "source");
+    for test in ["source", "bound", "apart"] {
+        assert_eq!(row(&rebuilt, test), want, "{test}");
+        assert_eq!(row(&r, test), want, "{test}");
+    }
+}

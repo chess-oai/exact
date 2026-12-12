@@ -7,14 +7,6 @@ import CoreGraphics
 /// bitmap keeps what sRGB can't hold; a `float16` one is half floats.
 final class Canvas2DSpaceTests: XCTestCase {
     override class func setUp() { super.setUp(); ExactSurfaces.install() } // LLP 1047.001 D4
-    private func list(_ records: [(Canvas2DOp, [Double])]) -> Data {
-        var d = Data()
-        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
-        func f64(_ v: Double) { withUnsafeBytes(of: v.bitPattern.littleEndian) { d.append(contentsOf: $0) } }
-        u32(0x4432_4345); u32(1)
-        for (op, n) in records { u32(op.rawValue); u32(UInt32(n.count)); n.forEach(f64) }
-        return d
-    }
 
     /// The bitmap's centre pixel in extended linear sRGB.
     private func centre(_ image: CGImage) throws -> [Double] {
@@ -29,8 +21,16 @@ final class Canvas2DSpaceTests: XCTestCase {
 
     private func paint(_ space: Canvas2DSpace, _ records: [(Canvas2DOp, [Double])]) throws -> CGImage {
         let r = Canvas2DReplayer(width: 4, height: 4, scale: 1, lifetime: 1, generation: 0, space: space)
-        XCTAssertTrue(r.apply(list(records)))
+        XCTAssertTrue(r.apply(Canvas2DCaptureTests.list(records)))
         return try XCTUnwrap(r.image())
+    }
+
+    func testConicMidpointMixesRedAndBlue() throws {
+        let image = try paint(.srgb8, [
+            (.conicGradient, [1, 0, 4, 0.5]), (.colorStop, [1, 0, 255, 0, 0, 1]),
+            (.colorStop, [1, 1, 0, 0, 255, 1]), (.fillGradient, [1]), (.fillRect, [0, 0, 4, 4]),
+        ])
+        XCTAssertEqual(Array(Canvas2DCaptureTests.rgba(image, 4, 4).prefix(4)), [128, 0, 128, 255])
     }
 
     func testMultiplyOverprintDrawsInCanvas2D() throws {

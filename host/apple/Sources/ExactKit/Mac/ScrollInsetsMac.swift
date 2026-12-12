@@ -3,9 +3,10 @@ import AppKit
 import ExactCore
 
 /// D14's writer on AppKit (LLP 1123): a scroller's content and scroller insets from the kernel's
-/// terms (`ScrollTerms`), its authored rows and its held terms, with its owner's band. AppKit makes
-/// no adjustment of its own once the writer turns `automaticallyAdjustsContentInsets` off, so *P* is
-/// 0: the content inset on each edge is the authored and held terms and the occupied depth, the
+/// terms (`ScrollTerms`), its authored rows and its held terms, with its owner's band. A box scroller
+/// whose own AppKit safe area supplies its entire clearance leaves the content inset to AppKit.
+/// For other scrollers the writer turns `automaticallyAdjustsContentInsets` off, so *P* is 0:
+/// the content inset on each edge is the authored and held terms and the occupied depth, the
 /// larger of the container and keyboard terms, less what a native layout clears itself there. AppKit
 /// insets both scrollers by the content inset and one `scrollerInsets` beyond it, so the writer writes
 /// there what puts each scroller where the indicator rule does: on each edge the indicator insets of
@@ -100,15 +101,22 @@ package struct ScrollInsetsMac: Equatable {
         objc_getAssociatedObject(scroll, &claimKey) as? Claim
     }
 
+    /// Detect a native safe-area change even when the owner's projected band did not move.
+    package static func matchesPlatformBand(_ scroll: NSScrollView, _ band: [CGFloat]) -> Bool {
+        let half = 0.5 / max(scroll.pixelScale ?? scroll.window?.backingScaleFactor ?? 1, 1)
+        return near(scroll.safeAreaInsets, band, half) && near(scroll.contentInsets, band, half)
+    }
+
     /// Write D14's insets to `scroll`, a scroller of the owner whose view is `owner`, claiming it at the
-    /// first: AppKit's adjustment off, then its content and scroller insets, each skipped within half a
-    /// device pixel. It keeps CSS `scrollTop` and `scrollLeft` as they were before the writes, or the
-    /// end of a list that keeps its end (`scrollStart="end"`, `scrollFollowEnd`) and rested there. Out
+    /// first. It uses AppKit's adjustment where that supplies the whole inset, otherwise it writes the
+    /// content and scroller insets, each skipped within half a device pixel. It keeps CSS `scrollTop`
+    /// and `scrollLeft` as they were before the writes, or the end of a list that keeps its end
+    /// (`scrollStart="end"`, `scrollFollowEnd`) and rested there. Out
     /// of a window, or out of `owner`, the band is unavailable (D9) and nothing is written.
     package static func write(_ scroll: NSScrollView, in owner: NSView, terms: ScrollTerms, rows: Rows,
                               held: [CGFloat] = [0, 0, 0, 0], consumed: [CGFloat] = [0, 0, 0, 0],
                               band precomputed: [CGFloat]? = nil) {
-        guard scroll.window != nil, scroll.isDescendant(of: owner) else { return }
+        guard let window = scroll.window, scroll.isDescendant(of: owner) else { return }
         let claim = claim(of: scroll) ?? {
             let made = Claim(scroll)
             objc_setAssociatedObject(scroll, &claimKey, made, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -127,9 +135,26 @@ package struct ScrollInsetsMac: Equatable {
         let placed = [zoom.top, zoom.right, zoom.bottom, zoom.left]
         let clip = (scroll as? ChainingScrollView)?.clipInsets ?? NSEdgeInsetsZero
         let mask = [clip.top, clip.right, clip.bottom, clip.left]
-        let next = insets(terms: terms, rows: rows, held: (0..<4).map { held[$0] + placed[$0] }, band: precomputed ?? band(of: scroll, in: owner),
+        let band = precomputed ?? band(of: scroll, in: owner)
+        let held = (0..<4).map { held[$0] + placed[$0] }
+        let next = insets(terms: terms, rows: rows, held: held, band: band,
                           consumed: consumed, verticalSide: side, mask: mask)
         keepingOffset(scroll) {
+            // AppKit applies its safe area to both content and tracks. Keep scoped terms manual even at zero,
+            // since a change to AppKit's safe area can precede an owner update.
+            if window.styleMask.contains(.fullSizeContentView), let box = scroll as? ChainingScrollView,
+               box.zoom == nil, !box.allowsMagnification, rows == Rows(),
+               terms.container.allSatisfy({ $0 }), terms.bandReaches.allSatisfy({ $0 }),
+               terms.reserved.allSatisfy({ $0 == nil }), terms.carried.allSatisfy({ $0 == nil }),
+               terms.bandExtra.allSatisfy({ $0 == nil }), terms.keyboard.allSatisfy({ $0 == 0 }),
+               [held, consumed, mask].allSatisfy({ $0.allSatisfy { $0 == 0 } }),
+               near(scroll.safeAreaInsets, band, $0) {
+                if !scroll.automaticallyAdjustsContentInsets { scroll.automaticallyAdjustsContentInsets = true }
+                if near(scroll.contentInsets, next.content, $0) {
+                    if !NSEdgeInsetsEqual(scroll.scrollerInsets, NSEdgeInsetsZero) { scroll.scrollerInsets = NSEdgeInsetsZero }
+                    return
+                }
+            }
             if scroll.automaticallyAdjustsContentInsets { scroll.automaticallyAdjustsContentInsets = false }
             if !near(scroll.contentInsets, next.content, $0) { scroll.contentInsets = edgeInsets(next.content) }
             if !near(scroll.scrollerInsets, next.scrollers, $0) { scroll.scrollerInsets = edgeInsets(next.scrollers) }

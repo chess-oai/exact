@@ -9,12 +9,13 @@ use crate::failure::Failure;
 use crate::held::Held;
 
 /// What a held resource's ask ended with: a shape-checked value (with any
-/// staged sampled-source cursor) or a failure.
+/// staged sampled-source cursor) or a failure, and whether a driver fault
+/// failed one of the ask's own requests or `fail source` failed it.
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug))]
 pub(in crate::runner) enum Kept {
     Value(Held, Option<f64>),
-    Failure(Failure),
+    Failure(Failure, bool),
 }
 
 impl<D: DataSource> Runner<D> {
@@ -30,15 +31,19 @@ impl<D: DataSource> Runner<D> {
     fn push_kept(&mut self, label: &str, mut req: PendingReq, end: Kept) {
         let what = match end {
             Kept::Value(..) => "answer",
-            Kept::Failure(_) => "failure",
+            Kept::Failure(..) => "failure",
         };
         self.log(format!(
             "{label}: its {what} is kept while {} is held (ticket {})",
             req.source, req.ticket
         ));
+        let target = req.target;
         req.module_again = Some(self.store.revision());
         req.kept = Some(end);
         self.pending.push(req);
+        if let Target::Resource(i) = target {
+            self.mark_member_dirty(i);
+        }
     }
 
     /// Keeps `end`, the end of ask `p`, which has left `pending` with its
@@ -49,7 +54,7 @@ impl<D: DataSource> Runner<D> {
     /// fails. The hold counts the result once the commit that keeps it stands.
     pub(in crate::runner) fn keep_end(&mut self, p: PendingReq, end: Kept) -> u64 {
         debug_assert!(self.should_keep(&p) && p.kept.is_none());
-        debug_assert!(p.reask_at.is_none() || matches!(end, Kept::Failure(_)));
+        debug_assert!(p.reask_at.is_none() || matches!(end, Kept::Failure(..)));
         debug_assert!(
             p.write.is_none()
                 && p.stream_meta.is_none()
@@ -60,8 +65,10 @@ impl<D: DataSource> Runner<D> {
         self.next_ticket += 1;
         self.restamp_kept(p.ticket, ticket);
         let label = format!("request {} ({})", p.ticket, self.target_name(p.target));
+        let replay_unsafe = p.is_replay_unsafe();
         let mut req = PendingReq::new(ticket, p.target, p.source, p.args, p.origin, p.launch);
         (req.inspection_generation, req.ask_again) = (p.inspection_generation, p.ask_again);
+        req.replay_unsafe = replay_unsafe;
         self.push_kept(&label, req, end);
         self.sync_pending_flags();
         ticket
@@ -96,10 +103,21 @@ impl<D: DataSource> Runner<D> {
         let pending = &self.pending;
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.kept_handles)
             .into_iter()
-            .partition(|(t, _)| !pending.iter().any(|p| p.ticket == *t));
+            .partition(|(t, _)| !pending.contains_ticket(*t));
         self.kept_handles = kept;
         for (_, handles) in gone {
             self.dispose(handles, "its kept result was let go");
+        }
+    }
+
+    /// A driver fault failed request `ticket`, as the fault table counts a
+    /// failure: a failure its ask ends with, in this turn or a later one, is
+    /// the test's when a release publishes it (LLP 1146 D4). Marked where the
+    /// runner dispatches the request or ends it, since an immediate fixture's
+    /// failure is counted on a transport thread that knows no ask.
+    pub(in crate::runner) fn fault_failed(&mut self, ticket: u64) {
+        if let Some(p) = self.pending.get_mut(ticket) {
+            p.faulted = true;
         }
     }
 
@@ -153,13 +171,9 @@ impl<D: DataSource> Runner<D> {
         if !self.faults.source_held(source) {
             return Ok(());
         }
-        let resource = self.target_name(Target::Resource(i));
-        let why = format!(
-            "hold source {source}: {resource} was answered at once, which this runner does not keep yet"
-        );
-        Err(RunnerError::Data {
-            resource,
-            error: DataError::Unavailable(why),
+        Err(RunnerError::HeldAtOnce {
+            source: source.to_string(),
+            resource: self.target_name(Target::Resource(i)),
         })
     }
 
@@ -215,27 +229,35 @@ impl<D: DataSource> Runner<D> {
     /// through `release_failed`.
     fn publish_kept(&mut self, ticket: u64) -> Result<Option<CommitReceipt>, RunnerError> {
         // An earlier publication retired it (new arguments, an unmount).
-        let Some(pos) = self.pending.iter().position(|p| p.ticket == ticket) else {
+        let Some(p) = self.pending.get(ticket) else {
             return Ok(None);
         };
-        let target = self.pending[pos].target;
-        let kept = self.pending[pos].kept.clone().expect("a kept ask");
+        let target = p.target;
+        let kept = p.kept.clone().expect("a kept ask");
         let handles = (self.kept_handles.iter().position(|(t, _)| *t == ticket))
             .map(|at| self.kept_handles.remove(at).1);
         debug_assert!(handles.is_none() || matches!(kept, Kept::Value(..)));
         let answering = std::mem::replace(&mut self.churn.answering, true);
         let out = self.arrived(|r| match kept {
-            Kept::Failure(why) => r.release_failed_as_asked(ticket, target, why),
-            Kept::Value(value, cursor) => r.land_reply(pos, "its kept answer", handles, |r, p| {
-                let Target::Resource(i) = target else {
-                    unreachable!("only a resource's result is kept")
-                };
-                if let Some(seq) = cursor {
-                    r.sample_cursor(i, Some(seq));
+            Kept::Failure(why, arranged) => {
+                let out = r.release_failed_as_asked(ticket, target, why);
+                if let (true, Target::Resource(i)) = (arranged, target) {
+                    r.count_arranged(i);
                 }
-                let named = (r.target_name(target), r.resource_row(i).ty);
-                r.land_answer(p, value.read(&r.plan), named, false, false, 1)
-            }),
+                out
+            }
+            Kept::Value(value, cursor) => {
+                r.land_reply(ticket, "its kept answer", handles, |r, p| {
+                    let Target::Resource(i) = target else {
+                        unreachable!("only a resource's result is kept")
+                    };
+                    if let Some(seq) = cursor {
+                        r.sample_cursor(i, Some(seq));
+                    }
+                    let named = (r.target_name(target), r.resource_row(i).ty);
+                    r.land_answer(p, value.read(&r.plan), named, false, false, 1)
+                })
+            }
         });
         self.churn.answering = answering;
         out
@@ -251,6 +273,7 @@ impl<D: DataSource> Drop for Runner<D> {
         if !std::thread::panicking() {
             self.pending.clear();
             self.dispose_let_go_handles();
+            self.release_dropped_registrations();
         }
     }
 }

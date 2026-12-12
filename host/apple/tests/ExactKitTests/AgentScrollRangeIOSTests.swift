@@ -55,9 +55,10 @@ final class AgentScrollRangeIOSTests: XCTestCase {
         try XCTUnwrap((reply["nodes"] as? [[String: Any]])?.first { $0["id"] as? Int == id }, "\(reply)")
     }
 
-    /// A scroller as wide as its content, which no wheel moves sideways (`overflow-x` is not set), still has the
-    /// sideways range its side insets give it, 42 points each: `rx` reports it, where the wheel's `sx` cannot.
-    func testASideInsetIsARangeTheWheelCannotShow() throws {
+    /// A scroller whose content runs 300 points past its side, which no wheel moves sideways (`overflow-x` is not set),
+    /// still has that sideways range for a script: `rx` reports it, where the wheel's `sx` cannot. Its side insets add
+    /// none once the content fits.
+    func testARangeOnlyAScriptScrollsIsOneTheWheelCannotShow() throws {
         let (agent, p) = mounted([
             ["op": "create", "id": 1, "kind": "view"],
             ["op": "create", "id": 2, "kind": "view", "style": ["overflow_y": "scroll"]],
@@ -65,23 +66,119 @@ final class AgentScrollRangeIOSTests: XCTestCase {
             ["op": "children", "id": 1, "ids": [2]], ["op": "children", "id": 2, "ids": [3]], ["op": "roots", "ids": [1]],
             ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 800.0],
             ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 400.0, "h": 600.0],
-            ["op": "content", "id": 2, "w": 400.0, "h": 1200.0],
-            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 400.0, "h": 44.0],
+            ["op": "content", "id": 2, "w": 700.0, "h": 1200.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 700.0, "h": 44.0],
         ])
         let sv = try XCTUnwrap(p.views[2]?.scroll)
-        sv.contentInset = UIEdgeInsets(top: 0, left: 42, bottom: 0, right: 42)
-        XCTAssertEqual(sv.contentSize.width, sv.bounds.width, "the content fits the scroller's width")
         let i = sv.adjustedContentInset
-        XCTAssertGreaterThanOrEqual(i.left + i.right, 84)
         var scroller = try node(agent.layout(), 2)
         let rx = try XCTUnwrap(scroller["rx"] as? Double), ry = try XCTUnwrap(scroller["ry"] as? Double)
-        XCTAssertEqual(rx, Double(i.left + i.right), accuracy: 0.01, "the side insets are its sideways range: \(scroller)")
+        XCTAssertEqual(rx, 300, accuracy: 0.01, "the content's overflow is its sideways range: \(scroller)")
         XCTAssertEqual(ry, Double(sv.contentSize.height + i.top + i.bottom - sv.bounds.height), accuracy: 0.01, "\(scroller)")
         let sx = scroller["sx"] as? Double
         Agent.scroll(from: sv, dx: 400, dy: 0)
         scroller = try node(agent.layout(), 2)
         XCTAssertEqual(scroller["sx"] as? Double, sx, "the wheel takes no sideways step here")
         XCTAssertEqual(scroller["rx"] as? Double, rx, "and the range is as it was")
+        // Content that fits takes no range from side insets, which clear a band at rest (LLP 1123 D14)
+        p.apply(wireBatch([["op": "content", "id": 2, "w": 400.0, "h": 1200.0]]))
+        sv.contentInset = UIEdgeInsets(top: 0, left: 42, bottom: 0, right: 42)
+        scroller = try node(agent.layout(), 2)
+        XCTAssertEqual(scroller["rx"] as? Double, 0, "the side insets are no sideways range: \(scroller)")
+    }
+
+    /// Content that fits an axis its scroller hides is never longer than the scroller along it, even where the content
+    /// runs a pixel past the scroll view on the grid and negative insets leave a port longer than the scroller. An
+    /// adjustment UIKit makes only while the content is longer than the scroll view (`.scrollableAxes`, and
+    /// `.automatic` but down a controller's content scroller) leaves a shorter port, so content past the scroller would
+    /// switch it on and off at each fit.
+    func testFittingContentIsNoLongerThanItsScrollerUnderNegativeInsets() throws {
+        let (_, p) = mounted([
+            ["op": "create", "id": 1, "kind": "view"], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 800.0],
+        ])
+        // Each scroller starts 0.6 of a device pixel past a pixel's edge, and it and its content are 0.6 of a pixel
+        // longer than whole pixels, so its scroll view snaps a pixel shorter than its content at any scale
+        let px = 0.6 / Double(p.gridScale)
+        p.apply(wireBatch([
+            ["op": "create", "id": 2, "kind": "view", "style": ["overflow_x": "hidden", "overflow_y": "scroll"]],
+            ["op": "create", "id": 3, "kind": "view", "style": ["overflow_x": "scroll", "overflow_y": "hidden"]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "frame", "id": 2, "x": px, "y": 0.0, "w": 400.0 + px, "h": 600.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 600.0 + px, "w": 400.0, "h": 100.0 + px],
+        ]))
+        p.viewport.layoutIfNeeded()
+        for (id, vertical, inset) in [(2, false, UIEdgeInsets(top: 0, left: -20, bottom: 0, right: 0)), (3, true, UIEdgeInsets(top: -20, left: 0, bottom: 0, right: 0))] {
+            let node = try XCTUnwrap(p.views[UInt32(id)]), sv = try XCTUnwrap(node.scroll)
+            sv.contentInset = inset
+            p.apply(wireBatch([["op": "content", "id": id, "w": vertical ? 2000.0 : 400.0 + px, "h": vertical ? 100.0 + px : 1200.0]]))
+            let fit = node.contentFit(sv, vertical: vertical), i = sv.adjustedContentInset
+            let length = vertical ? sv.bounds.height : sv.bounds.width, insets = vertical ? i.top + i.bottom : i.left + i.right
+            XCTAssertTrue(fit.fits && fit.raw > length && insets < 0, "the content fits, runs past the scroller on the grid, and the insets are negative: \(fit), \(length), \(i)")
+            XCTAssertLessThanOrEqual(vertical ? sv.contentSize.height : sv.contentSize.width, length, "UIKit sees no overflow along the axis node \(id) hides")
+        }
+    }
+
+    /// A row list whose rows fit its height, which it does not scroll, has no range down under a bottom inset: its
+    /// content ends with the port the inset leaves, whatever height it had before.
+    func testARowListHasNoRangeDownUnderABottomInset() throws {
+        let (agent, p) = mounted([
+            ["op": "collections", "items": [["view": 2, "axis": "x", "revision": 1, "scrollSequence": 0, "count": 20, "totalExtent": 2000,
+                "rows": [["view": 3, "root": 3, "epoch": 1]], "correction": NSNull()]]],
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "list", "style": ["overflow_x": "scroll", "overflow_y": "hidden"]],
+            ["op": "create", "id": 3, "kind": "view"],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "children", "id": 2, "ids": [3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 800.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 600.0, "w": 400.0, "h": 200.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 100.0, "h": 200.0],
+            ["op": "content", "id": 2, "w": 2000.0, "h": 200.0],
+        ])
+        let sv = try XCTUnwrap(p.views[2]?.scroll)
+        XCTAssertTrue(p.collections.owns(2))
+        sv.contentSize.height = sv.bounds.height
+        sv.contentInset.bottom = 34
+        let list = try node(agent.layout(), 2)
+        XCTAssertEqual(list["ry"] as? Double, 0, "the bottom inset is no range down: \(list)")
+    }
+
+    /// A horizontal collection whose vertical axis also scrolls holds its size during a scroll to the top,
+    /// preserving any queued held height and applying the latest width and height once released.
+    func testAHorizontalCollectionFitRespectsAHeldSize() throws {
+        let (_, p) = mounted([
+            ["op": "collections", "items": [["view": 2, "axis": "x", "revision": 1, "scrollSequence": 0, "count": 20, "totalExtent": 2000,
+                "rows": [["view": 3, "root": 3, "epoch": 1]], "correction": NSNull()]]],
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "list", "style": ["overflow_x": "scroll", "overflow_y": "scroll"]],
+            ["op": "create", "id": 3, "kind": "view"],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "children", "id": 2, "ids": [3]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 800.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 600.0, "w": 400.0, "h": 200.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 100.0, "h": 600.0],
+            ["op": "content", "id": 2, "w": 2000.0, "h": 600.0],
+        ])
+        let node = try XCTUnwrap(p.views[2]), sv = try XCTUnwrap(node.scroll)
+        XCTAssertTrue(p.collections.owns(2))
+        XCTAssertTrue(sv.allowsVerticalScroll)
+        sv.contentSize = CGSize(width: 2000, height: 600)
+        // Overshoot above the top during a scroll to the top so `holdsSize` defers resizes.
+        sv.contentOffset.y = -40
+        node.scrollsToTop()
+        XCTAssertTrue(node.holdsSize(sv, for: CGSize(width: 2000, height: 650)))
+        XCTAssertEqual(sv.contentSize, CGSize(width: 2000, height: 600))
+        // A collection correction during the hold invokes `CollectionHost.fit` via `shift`, keeping UIKit's live size
+        // and updating the queued held size.
+        p.apply(wireBatch([
+            ["op": "collections", "items": [["view": 2, "axis": "x", "revision": 2, "scrollSequence": 0, "count": 24, "totalExtent": 2400,
+                "rows": [["view": 3, "root": 3, "epoch": 1]], "correction": ["scrollSequence": 0, "from": 0.0, "offset": 0.0]]]],
+        ]))
+        XCTAssertEqual(sv.contentSize, CGSize(width: 2000, height: 600), "live size stays held during scroll to top")
+        XCTAssertEqual(node.heldSize, CGSize(width: 2400, height: 650), "held size keeps queued height and takes new width")
+        // Once back in range and scroll to top ends, release applies the latest width and height.
+        sv.contentOffset.y = 0
+        node.scrollViewDidScrollToTop(sv)
+        XCTAssertNil(node.heldSize)
+        XCTAssertEqual(sv.contentSize, CGSize(width: 2400, height: 650))
     }
 
     /// A scroller UIKit insets, as its bar does at the top, reports its scrollport (`port`) inside those insets: where

@@ -507,5 +507,306 @@ final class MenuBarMacTests: XCTestCase {
         XCTAssertEqual(hiddenInLayout, [true, true], "nothing written inside the layout")
         XCTAssertEqual(hiddenWhileOpen, [true, false], "Zoom Out shows while the menu is open")
     }
+
+    /// An inert command takes no key, as on the web, where the browser's own
+    /// Copy then runs. So it takes no chord from the host's items either:
+    /// Edit ▸ Copy keeps ⌘C and shows, and the key reaches it, the focus in
+    /// a field. Once the command is not inert, it takes both back. A
+    /// disabled command still takes its key, pressing nothing, on every host.
+    func testAnInertCommandLeavesTheHostsItemItsChord() {
+        let presenter = Presenter(), window = window(presenter)
+        defer { window.close() }
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 100, height: 22))
+        presenter.root.addSubview(field)
+        window.makeFirstResponder(field)
+        let command = button(1, "Copy Link", "Meta+c", in: presenter)
+        var presses = 0
+        presenter.onPress = { _ in presses += 1 }
+        let bar = DevMenu.makeMenu(shortcuts: presenter.shortcuts, documents: false)
+        let edit = bar.items.first { $0.submenu?.title == "Edit" }!.submenu!
+        // XCTest has no key window for the responder chain to enable Copy in.
+        edit.autoenablesItems = false
+        let copy = edit.items.first { $0.action == #selector(NSText.copy(_:)) && !($0.target is ShortcutHost) }!
+        var sent: [String] = []
+        let observer = NotificationCenter.default.addObserver(forName: NSMenu.didSendActionNotification, object: edit, queue: nil) {
+            sent.append(($0.userInfo?["MenuItem"] as? NSMenuItem)?.title ?? "")
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let chord = key("c", code: 8, window: window)
+        // The state, then the item showing ⌘C in Edit and the one AppKit's pass sends it to.
+        let states: [(String?, String, [String])] = [(nil, "Copy Link", ["Copy Link"]), ("inert", "Copy", ["Copy"]),
+                                                    (nil, "Copy Link", ["Copy Link"]), ("disabled", "Copy Link", [])]
+        for (state, shows, sends) in states {
+            command.props.removeValue(forKey: "inert"); command.props.removeValue(forKey: "disabled")
+            if let state { command.props[state] = "true" }
+            presenter.shortcuts.sync()
+            let label = state ?? "usable"
+            XCTAssertEqual(copy.isHidden, shows != "Copy", label)
+            XCTAssertEqual(copy.keyEquivalent, shows == "Copy" ? "c" : "", label)
+            XCTAssertEqual(edit.items.filter { !$0.isHidden && $0.keyEquivalent == "c" && $0.keyEquivalentModifierMask == .command }.map(\.title),
+                           [shows], label)
+            presses = 0
+            XCTAssertEqual(presenter.shortcuts.perform(chord), state != "inert", label)
+            XCTAssertEqual(presses, state == nil ? 1 : 0, label)
+            sent = []
+            XCTAssertTrue(bar.performKeyEquivalent(with: chord), label)
+            XCTAssertEqual(sent, sends, label)
+        }
+    }
+
+    /// A sheet on the window keeps its commands from their keys, so the
+    /// host's item has its chord while the sheet is up, whether or not the
+    /// sheet's owner syncs (an open panel's does not).
+    func testASheetGivesTheHostsItemItsChordWhileItIsUp() {
+        let presenter = Presenter()
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = presenter.viewport
+        defer { window.close() }
+        button(1, "Copy Link", "Meta+c", in: presenter)
+        let bar = DevMenu.makeMenu(shortcuts: presenter.shortcuts, documents: false)
+        let edit = bar.items.first { $0.submenu?.title == "Edit" }!.submenu!
+        let copy = edit.items.first { $0.action == #selector(NSText.copy(_:)) && !($0.target is ShortcutHost) }!
+        presenter.shortcuts.sync()
+        XCTAssertEqual(copy.keyEquivalent, "")
+        let sheet = NSWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: false)
+        sheet.isReleasedWhenClosed = false
+        window.beginSheet(sheet)
+        _ = waitFor("Copy has ⌘C under the sheet") { copy.keyEquivalent == "c" && !copy.isHidden }
+        window.endSheet(sheet)
+        sheet.close()
+        _ = waitFor("the command has ⌘C again") { copy.keyEquivalent == "" && copy.isHidden }
+    }
+
+    /// A removal ending gives back the host's item as it would be without
+    /// it: shown, once the command that stood in for it is inert.
+    func testARemovedItemComesBackAfterItsCommandTurnsInert() {
+        let presenter = Presenter(), window = window(presenter)
+        defer { window.close() }
+        let root = NodeView(id: 900, kind: "view", presenter: presenter)
+        root.props = ["menuRemove": "paste-and-match-style"]
+        presenter.views[root.id] = root
+        presenter.root.addSubview(root)
+        let command = button(1, "Paste as Text", "Alt+Shift+Meta+v", in: presenter, parent: root)
+        let bar = DevMenu.makeMenu(shortcuts: presenter.shortcuts, documents: false)
+        let edit = bar.items.first { $0.submenu?.title == "Edit" }!.submenu!
+        let match = edit.items.first { $0.action == #selector(NSTextView.pasteAsPlainText(_:)) && !($0.target is ShortcutHost) }!
+        for inert in [true, false, true] {
+            if inert { command.props["inert"] = "true" } else { command.props.removeValue(forKey: "inert") }
+            presenter.shortcuts.sync()
+        }
+        // The removal keeps the host's item out of the lookup, so the inert
+        // command shows its chord, as it would beside no host item.
+        XCTAssertEqual(item(edit, 1)?.keyEquivalent, "v")
+        root.props.removeValue(forKey: "menuRemove")
+        presenter.shortcuts.sync()
+        XCTAssertFalse(match.isHidden)
+        XCTAssertEqual(match.keyEquivalent, "v")
+        XCTAssertEqual(item(edit, 1)?.keyEquivalent, "")
+    }
+
+    /// An inert command shows no chord a usable command takes: AppKit's
+    /// lookup would stop at its disabled item, ahead of the usable one's.
+    func testAnInertCommandYieldsItsChordToAUsableOne() {
+        let presenter = Presenter(), window = window(presenter)
+        defer { window.close() }
+        let page = button(1, "Search Page", "Meta+k", in: presenter)
+        button(2, "Search Dialog", "Meta+k", in: presenter)
+        let bar = DevMenu.makeMenu(shortcuts: presenter.shortcuts, documents: false)
+        let file = bar.items.first { $0.submenu?.title == "File" }!.submenu!
+        // XCTest has no key window for `validateMenuItem` to enable a window's command in.
+        file.autoenablesItems = false
+        var sent: [String] = []
+        let observer = NotificationCenter.default.addObserver(forName: NSMenu.didSendActionNotification, object: file, queue: nil) {
+            sent.append(($0.userInfo?["MenuItem"] as? NSMenuItem)?.title ?? "")
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        page.props["inert"] = "true"
+        presenter.shortcuts.sync()
+        XCTAssertEqual([item(file, 1), item(file, 2)].map { $0?.keyEquivalent }, ["", "k"])
+        XCTAssertTrue(bar.performKeyEquivalent(with: key("k", code: 40, window: window)))
+        XCTAssertEqual(sent, ["Search Dialog"])
+        // A key that types no Latin letter finds the item by its physical key.
+        if KeyCodes.asciiCharacters(40, shift: false, option: false) == "k" {
+            sent = []
+            XCTAssertTrue(bar.performKeyEquivalent(with: key("ㅏ", code: 40, window: window)))
+            XCTAssertEqual(sent, ["Search Dialog"])
+        }
+        // Usable again, it shows the chord, as any two commands declaring one do.
+        page.props.removeValue(forKey: "inert")
+        presenter.shortcuts.sync()
+        XCTAssertEqual([item(file, 1), item(file, 2)].map { $0?.keyEquivalent }, ["k", "k"])
+    }
+
+    /// A hidden host item's chord still works (Go ▸ Back's ⌘[ while the app
+    /// has no navigation root), so an inert command shows none it answers,
+    /// and the key reaches the host's.
+    func testAnInertCommandYieldsToAHiddenHostItem() {
+        let presenter = Presenter(), window = window(presenter)
+        defer { window.close() }
+        let back = button(1, "Previous Page", "Meta+[", in: presenter)
+        back.props["inert"] = "true"
+        let bar = DevMenu.makeMenu(shortcuts: presenter.shortcuts, documents: false)
+        let go = bar.items.first { $0.submenu?.title == "Go" }!.submenu!
+        go.autoenablesItems = false
+        presenter.shortcuts.sync()
+        let host = go.items.first { $0.action == #selector(GoMenuTarget.back(_:)) }!
+        XCTAssertTrue(host.isHidden)
+        XCTAssertEqual(host.keyEquivalent, "[")
+        XCTAssertEqual(item(go, 1)?.keyEquivalent, "")
+        var sent: [String] = []
+        let observer = NotificationCenter.default.addObserver(forName: NSMenu.didSendActionNotification, object: go, queue: nil) {
+            sent.append(($0.userInfo?["MenuItem"] as? NSMenuItem)?.title ?? "")
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        XCTAssertTrue(bar.performKeyEquivalent(with: key("[", code: 33, window: window)))
+        XCTAssertEqual(sent, [host.title])
+    }
+    /// A menu lists its items in document order, as a web page lists its buttons: a button
+    /// mounted after the others but written first, the buttons a `for` makes from data as
+    /// the data inserts and reorders them, and a component's button. So does the Dock menu,
+    /// and of two commands sharing a chord in one layer, the first in the document takes it.
+    func testMenusListTheirItemsInDocumentOrder() throws {
+        let plan = try TableFixture.plan("""
+        component App
+          state items = ["Two", "Three"]
+          state early = false
+          action noop
+            early = early
+          action showEarly
+            early = true
+          action insert
+            items = ["Two", "Two and a half", "Three"]
+          action reorder
+            items = ["Three", "Two and a half", "Two"]
+          view
+            main width="100%" height="100%"
+              if early
+                button "One" -exact-menu="file dock" aria-keyshortcuts="Meta+j" press=noop
+              for i in items key=i
+                button i -exact-menu="file dock" press=noop
+              Entry(label="From a component", run=noop)
+              button "Last" -exact-menu="file dock" aria-keyshortcuts="Meta+j" press=noop
+              button "show early" press=showEarly testId="t-early"
+              button "insert" press=insert testId="t-insert"
+              button "reorder" press=reorder testId="t-reorder"
+        component Entry
+          props
+            label: string
+            run: action
+          view
+            button label -exact-menu="file dock" press=run
+        """)
+        let session = ExactApp.shared.makeSession(label: "menu-order")
+        defer { session.destroy() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = ExactView(session: session)
+        XCTAssertNil(session.boot(plan: plan, size: CGSize(width: 400, height: 400)).error)
+        window.orderFront(nil)
+        let p = session.presenter
+        func settle() { for _ in 0..<10 { window.displayIfNeeded(); RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) } }
+        settle()
+        let file = DevMenu.makeMenu(shortcuts: p.shortcuts, documents: false, develop: false).items[1].submenu!
+        func listed() -> [String] {
+            p.shortcuts.sync()
+            return file.items.filter { $0.representedObject is NSNumber }.map(\.title)
+        }
+        func tap(_ id: String) throws {
+            let v = try XCTUnwrap(p.views.values.first { $0.props["testId"] == id })
+            XCTAssertNil(session.agentInstance.tap(["id": Int(v.id)])["error"])
+            settle()
+        }
+        XCTAssertEqual(listed(), ["Two", "Three", "From a component", "Last"])
+        try tap("t-early")
+        XCTAssertEqual(listed(), ["One", "Two", "Three", "From a component", "Last"], "a later mount written first")
+        try tap("t-insert")
+        XCTAssertEqual(listed(), ["One", "Two", "Two and a half", "Three", "From a component", "Last"], "an insert")
+        try tap("t-reorder")
+        let order = ["One", "Three", "Two and a half", "Two", "From a component", "Last"]
+        XCTAssertEqual(listed(), order, "a reorder")
+        XCTAssertEqual(p.dockButtons().map { p.menus.title(of: $0) }, order, "the Dock menu")
+
+        var presses: [UInt32] = []
+        p.onPress = { presses.append($0) }
+        XCTAssertTrue(p.shortcuts.perform(key("j", code: 38, window: window)))
+        XCTAssertEqual(presses.compactMap { p.views[$0].map { p.menus.title(of: $0) } }, ["One"], "the first in the document takes a shared chord")
+    }
+
+    /// The driver's Shift chord is the event a keyboard sends: its `characters` and
+    /// `charactersIgnoringModifiers` are a window-server key event's for the same key and
+    /// modifiers (a `CGEvent`, which the current layout types). So a driven ⇧⌘K runs AppKit's
+    /// ⇧⌘K item spelled "K" with ⌘, as a keyboard's does, and never the ⌘K item.
+    ///
+    /// One case is a limit of events `NSEvent.keyEvent` makes, not what is wanted: an item
+    /// spelled "k" with ⇧⌘, which a keyboard's ⇧⌘K runs, AppKit matches only for a window
+    /// server's event, even with the same characters and modifiers. The driven ⇧⌘K runs no
+    /// item there; the test records that, so a change in it shows.
+    func testTheDriversShiftChordIsTheKeyboardsEventSaveALimitForALowercaseShiftItem() throws {
+        final class RecordingWindow: NSWindow {
+            var keys: [(characters: String, ignoring: String)] = []
+            override func sendEvent(_ event: NSEvent) {
+                if event.type == .keyDown { keys.append((event.characters ?? "", event.charactersIgnoringModifiers ?? "")) }
+                super.sendEvent(event)
+            }
+        }
+        let plan = try TableFixture.plan("""
+        component App
+          action noop
+          view
+            main width="100%" height="100%"
+              button "Target" press=noop testId="target"
+        """)
+        let session = ExactApp.shared.makeSession(label: "shift-chords")
+        defer { session.destroy() }
+        let window = RecordingWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = ExactView(session: session)
+        XCTAssertNil(session.boot(plan: plan, size: CGSize(width: 400, height: 300)).error)
+        window.makeKeyAndOrderFront(nil)
+        let p = session.presenter
+        for _ in 0..<10 { window.displayIfNeeded(); RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+        let target = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "target" })
+        func type(_ chord: String) -> (characters: String, ignoring: String)? {
+            window.keys = []
+            XCTAssertNil(session.agentInstance.type(["id": Int(target.id), "key": chord])["error"], chord)
+            return window.keys.first
+        }
+        // The key under K on a US layout, as the current layout names it with ⌘ and with ⇧⌘ (kVK_ANSI_K).
+        func keyboard(_ flags: CGEventFlags, _ keyCode: CGKeyCode) throws -> NSEvent {
+            let cg = try XCTUnwrap(CGEvent(keyboardEventSource: CGEventSource(stateID: .hidSystemState), virtualKey: keyCode, keyDown: true))
+            cg.flags = flags
+            return try XCTUnwrap(NSEvent(cgEvent: cg))
+        }
+        let base = try XCTUnwrap(keyboard(.maskCommand, 40).charactersIgnoringModifiers)
+        let shiftedKey = try XCTUnwrap(keyboard([.maskCommand, .maskShift], 40).charactersIgnoringModifiers)
+        for upper in [true, false] {
+            let plain = MenuAction(), shifted = MenuAction()
+            let bar = NSMenu(), menu = NSMenu(title: "Test")
+            bar.addItem(withTitle: "Test", action: nil, keyEquivalent: "").submenu = menu
+            let k = menu.addItem(withTitle: "Plain", action: #selector(MenuAction.invoke(_:)), keyEquivalent: base)
+            k.target = plain
+            let shiftK = menu.addItem(withTitle: "Shifted", action: #selector(MenuAction.invoke(_:)), keyEquivalent: upper ? shiftedKey : base)
+            shiftK.keyEquivalentModifierMask = upper ? .command : [.command, .shift]
+            shiftK.target = shifted
+            NSApp.mainMenu = bar
+            _ = type("Shift+Meta+k")
+            // Spelled "k" with ⇧⌘: a limit of events `NSEvent.keyEvent` makes. A keyboard's ⇧⌘K runs
+            // the ⇧⌘K item; the driven one runs none (and never the ⌘K item).
+            XCTAssertEqual([plain.calls, shifted.calls], upper ? [0, 1] : [0, 0],
+                           upper ? "⇧⌘K, spelled K" : "⇧⌘K, spelled k: the driver's limit, where a keyboard's runs the ⇧⌘K item")
+            _ = type("Meta+k")
+            XCTAssertEqual(plain.calls, 1, "⌘K, beside ⇧⌘K spelled \(upper ? "K" : "k")")
+        }
+        // kVK_ANSI_2, kVK_ANSI_Slash, kVK_ANSI_Semicolon, kVK_ANSI_U.
+        for (chord, keyCode, command) in [("Shift+Meta+2", 19, true), ("Shift+Meta+/", 44, true), ("Shift+Meta+;", 41, true), ("Shift+u", 32, false)] {
+            let real = try keyboard(command ? [.maskCommand, .maskShift] : .maskShift, CGKeyCode(keyCode))
+            let sent = type(chord)
+            XCTAssertEqual(sent?.characters, real.characters, chord)
+            XCTAssertEqual(sent?.ignoring, real.charactersIgnoringModifiers, chord)
+        }
+    }
 }
 #endif

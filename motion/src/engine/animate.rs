@@ -66,6 +66,18 @@ impl AnimationPlay {
         self.hold.is_none() && self.local(now) <= self.animation.end_time()
     }
 
+    /// Whether the node's progress timeline seeks it: not an exit, which runs
+    /// on the clock, nor paused at a resolved time, which it keeps.
+    pub fn follows_timeline(&self) -> bool {
+        !self.exit && !self.paused_at_resolved_time()
+    }
+
+    /// Paused with a resolved hold: Web Animations 2's pause model keeps it
+    /// across timeline changes and progress updates.
+    pub(super) fn paused_at_resolved_time(&self) -> bool {
+        self.animation.paused && self.hold.is_some_and(|h| !h.is_nan())
+    }
+
     /// Whether it animates a property the engine samples.
     fn sampled(&self, lowered: &[bool; Property::SLOTS], forced: bool) -> bool {
         forced

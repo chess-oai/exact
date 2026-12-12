@@ -388,6 +388,8 @@ final class ButtonMeasureCache: @unchecked Sendable {
     private var probes: [Data: UIButton] = [:]
     private var probeContainer: UIView?
     private var probeTraits: FieldChromeCache.Traits?
+    /// The probe container attached to `surface` for this main turn, for `layout agree` (LLP 1080.001 D3).
+    var probeView: UIView? { precondition(Thread.isMainThread); return probeContainer }
     private func probe(_ face: ButtonFace, key: Data?, traits: UITraitCollection) -> (UIButton, configured: Bool) {
         let keyed = FieldChromeCache.Traits(traits)
         if probeTraits != keyed { dropProbes() }

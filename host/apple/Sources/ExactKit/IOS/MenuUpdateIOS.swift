@@ -8,15 +8,37 @@
 import ExactCore
 import UIKit
 
-/// The menu `items(of:)` last built at the top: its popover, the invoker or
-/// source it opened from, whether a row of it stays open at a pick, and its
-/// shape, which a rebuild compares so that a batch that changed none of its
-/// rows leaves the open menu as it is.
+/// The menu `items(of:)` last built per presentation instance: its popover,
+/// the invoker or source it opened from, whether a row of it stays open at a
+/// pick, and its shape, which a rebuild compares so that a batch that changed
+/// none of its rows leaves the open menu as it is.
 final class KeptMenu {
-    @NodeRef private(set) var popover: NodeView? = nil
-    @NodeRef private(set) var opener: NodeView? = nil
-    var keeps = false
-    var shape: [String] = []
+    enum Presentation: Hashable {
+        case context(ObjectIdentifier)
+        case bar(UInt64)
+        case button(ObjectIdentifier, UInt64)
+        case direct
+    }
+    struct Entry {
+        @NodeRef var popover: NodeView? = nil
+        @NodeRef var opener: NodeView? = nil
+        var keeps = false
+        var shape: [String] = []
+    }
+    private var entries: [Presentation: Entry] = [:]
+    private var building: Presentation = .direct
+    private var nextBar: UInt64 = 0
+    var popover: NodeView? { entries[building]?.popover }
+    var opener: NodeView? { entries[building]?.opener }
+    var keeps: Bool {
+        get { entries.values.contains(where: \.keeps) }
+        set { entries[building]?.keeps = newValue }
+    }
+    var shape: [String] {
+        get { entries[building]?.shape ?? [] }
+        set { entries[building]?.shape = newValue }
+    }
+    var notedShapes: [UInt32: String] = [:]
     var syncOwed = true
     var syncedFlatPromoted = -1
     #if os(iOS)
@@ -29,9 +51,24 @@ final class KeptMenu {
     #if DEBUG
     package var syncCount = 0
     #endif
-    func start(_ pop: NodeView, opener: NodeView?) {
-        popover = pop; self.opener = opener
-        keeps = false; shape = []
+    func nextBarToken() -> UInt64 { nextBar &+= 1; return nextBar }
+    func start(_ pop: NodeView, opener: NodeView?, presentation: Presentation? = nil) {
+        let key = presentation ?? .direct
+        building = key
+        var entry = Entry()
+        entry.popover = pop; entry.opener = opener
+        entries[key] = entry
+    }
+    func end(_ presentation: Presentation) {
+        entries.removeValue(forKey: presentation)
+    }
+    func reset() {
+        entries.removeAll()
+        building = .direct
+        syncOwed = true
+    }
+    var keptEntries: [(Presentation, Entry)] {
+        entries.compactMap { $0.value.keeps ? ($0.key, $0.value) : nil }
     }
 }
 
@@ -93,35 +130,59 @@ extension MenuHost {
     /// longer opens it leaves it alone, as `sync` has already dismissed it.
     func updateKeptMenu() {
         #if os(iOS)
-        guard kept.keeps, let pop = kept.popover, let opener = kept.opener, live(pop),
-              let shown = keptPresentation(of: pop, from: opener) else { return }
-        let before = kept.shape
-        let items = self.shown(items(of: pop, opener: opener), of: pop, heading: shown.heading, headed: shown.headed)
-        guard kept.shape != before else { return }
-        let children = shown.headed ? [UIMenu(title: shown.heading, options: .displayInline, children: items)] : items
-        var submenus: [UIMenu.Identifier: UIMenu] = [:]
-        func index(_ elements: [UIMenuElement]) {
-            for case let menu as UIMenu in elements { submenus[menu.identifier] = menu; index(menu.children) }
-        }
-        index(children)
-        for interaction in shown.interactions {
-            interaction.updateVisibleMenu { Self.updated($0, children: children, submenus: submenus) }
+        for (token, entry) in kept.keptEntries {
+            guard let pop = entry.popover, let opener = entry.opener, live(pop),
+                  let shown = keptPresentation(of: pop, from: opener, token: token) else { continue }
+            let before = entry.shape
+            let items = self.shown(items(of: pop, opener: opener, presentation: token), of: pop, heading: shown.heading, headed: shown.headed)
+            guard kept.shape != before else { continue }
+            let children = shown.headed ? [UIMenu(title: shown.heading, options: .displayInline, children: items)] : items
+            var submenus: [UIMenu.Identifier: UIMenu] = [:]
+            func index(_ elements: [UIMenuElement]) {
+                for case let menu as UIMenu in elements { submenus[menu.identifier] = menu; index(menu.children) }
+            }
+            index(children)
+            for interaction in shown.interactions {
+                interaction.updateVisibleMenu { Self.updated($0, children: children, submenus: submenus) }
+            }
         }
         #endif
     }
 
     #if os(iOS)
-    /// Where the menu of `pop` opened from `opener` shows now: the
+    /// Where the menu of `pop` opened from `opener` for `token` shows now: the
     /// interactions that may show it, and the heading its rows are under.
-    private func keptPresentation(of pop: NodeView, from opener: NodeView) -> (interactions: [UIContextMenuInteraction], heading: String, headed: Bool)? {
-        if let interaction = context.keptInteraction(showing: pop, from: opener) { return ([interaction], "", false) }
-        let inBar = barMenu.map { $0.popover === pop && $0.invoker === opener } ?? false
-        guard eligible(opener, inBar: inBar), presenter?.invocation(of: opener)?.target === pop else { return nil }
-        let heading = pop.props["accessibilityLabel"] ?? "", headed = !heading.isEmpty && !inBar
-        if inBar, let bar = barMenu?.bar() { return (Self.menuInteractions(of: bar), heading, headed) }
-        let button: UIButton? = nativeMenus[opener.id].flatMap { $0.isMenuOpen && $0.popover === pop ? $0 : nil }
-            ?? opener.subviews.lazy.compactMap { $0 as? MenuButton }.first { $0.isMenuOpen && $0.popover === pop }
-        return button?.contextMenuInteraction.map { ([$0], heading, headed) }
+    private func keptPresentation(of pop: NodeView, from opener: NodeView, token: KeptMenu.Presentation) -> (interactions: [UIContextMenuInteraction], heading: String, headed: Bool)? {
+        func openButton(matching target: (ObjectIdentifier, UInt64)?) -> UIButton? {
+            if let native = nativeMenus[opener.id], native.isMenuOpen, native.popover === pop,
+               target.map({ ObjectIdentifier(native) == $0.0 && native.presentationGeneration == $0.1 }) ?? true {
+                return native
+            }
+            return opener.subviews.lazy.compactMap { $0 as? MenuButton }.first { button in
+                button.isMenuOpen && button.popover === pop
+                    && (target.map { ObjectIdentifier(button) == $0.0 && button.presentationGeneration == $0.1 } ?? true)
+            }
+        }
+        switch token {
+        case .context(let id):
+            return context.keptInteraction(showing: pop, from: opener, token: id).map { ([$0], "", false) }
+        case .bar(let id):
+            guard barMenu?.presentationToken == id, barMenu?.popover === pop, barMenu?.invoker === opener,
+                  eligible(opener, inBar: true), presenter?.invocation(of: opener)?.target === pop,
+                  let bar = barMenu?.bar() else { return nil }
+            return (Self.menuInteractions(of: bar), pop.menuTitle ?? "", false)
+        case .button(let id, let gen):
+            guard eligible(opener, inBar: false), presenter?.invocation(of: opener)?.target === pop else { return nil }
+            let heading = pop.menuTitle ?? "", headed = !heading.isEmpty
+            return openButton(matching: (id, gen))?.contextMenuInteraction.map { ([$0], heading, headed) }
+        case .direct:
+            if let interaction = context.keptInteraction(showing: pop, from: opener) { return ([interaction], "", false) }
+            let inBar = barMenu.map { $0.popover === pop && $0.invoker === opener } ?? false
+            guard eligible(opener, inBar: inBar), presenter?.invocation(of: opener)?.target === pop else { return nil }
+            let heading = pop.menuTitle ?? "", headed = !heading.isEmpty && !inBar
+            if inBar, let bar = barMenu?.bar() { return (Self.menuInteractions(of: bar), heading, headed) }
+            return openButton(matching: nil)?.contextMenuInteraction.map { ([$0], heading, headed) }
+        }
     }
     #endif
 
@@ -151,6 +212,7 @@ extension Presenter {
     /// `showModal(id)`, `close(id)` from an action (LLP 1115 D6): a
     /// confirmation by its id, the platform's alert or sheet (MenusIOS).
     func dialogCommand(_ name: String, _ id: String) {
+        noteSharedIDs(name, [id])
         if name == "showModal" { menus.showModal(id) } else { menus.closeModal(id) }
     }
 }

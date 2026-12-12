@@ -136,9 +136,10 @@ fn a_button_invokes_what_the_shared_table_says() {
         );
     }
 
-    // `source` admits inline runs while `element` still refuses them, and prefers
-    // a view over a run when both share an id (`fixtures/invocation.tsv`: run 21
-    // and element 23 share `id=ra`; run 22 alone has `id=ronly`).
+    // `source` admits inline runs while `element` still refuses them; both take
+    // the first carrier in tree order (`fixtures/invocation.tsv`: run 21 comes
+    // before element 23 for `id=ra`, element 19 comes before run 25 for `id=rv`,
+    // and run 22 alone has `id=ronly`).
     let resolved =
         |key: Option<exact_kernel::NodeKey>| key.and_then(|k| kernel.node_by_key(k)).map(|n| n.id);
     assert_eq!(exact_kernel::invocation::element(&kernel, "ronly"), None);
@@ -146,13 +147,18 @@ fn a_button_invokes_what_the_shared_table_says() {
         resolved(exact_kernel::invocation::source(&kernel, "ronly")),
         Some(22)
     );
-    assert_eq!(
-        resolved(exact_kernel::invocation::element(&kernel, "ra")),
-        Some(23)
-    );
+    assert_eq!(exact_kernel::invocation::element(&kernel, "ra"), None);
     assert_eq!(
         resolved(exact_kernel::invocation::source(&kernel, "ra")),
-        Some(23)
+        Some(21)
+    );
+    assert_eq!(
+        resolved(exact_kernel::invocation::element(&kernel, "rv")),
+        Some(19)
+    );
+    assert_eq!(
+        resolved(exact_kernel::invocation::source(&kernel, "rv")),
+        Some(19)
     );
 }
 
@@ -201,4 +207,81 @@ fn popover_kind_matches_html_ascii_case_insensitively_and_defaults_invalid_to_ma
         let node = kernel.node(2 + i as u32).unwrap();
         assert_eq!(PopoverKind::of(&node), *expected, "raw={raw:?}");
     }
+}
+
+/// Several views carrying one `id` name the first in tree order, as
+/// `document.getElementById` takes it, whatever their node ids: a view deep
+/// in an earlier subtree before a shallow one after it, and any view in the
+/// tree before one under no root. An action's command journals the
+/// duplicate, counting the views in the tree.
+#[test]
+fn a_shared_id_names_the_first_in_tree_order() {
+    let mut kernel = Kernel::with_monospace();
+    let edit = |id| Op::SetProp {
+        id,
+        prop: PropId::Id,
+        value: PropValue::Str("edit".into()),
+    };
+    let mut ops: Vec<Op> = [1, 2, 3, 4, 5, 9]
+        .map(|id| Op::CreateView {
+            id,
+            node_type: NodeType::View,
+        })
+        .into();
+    ops.extend([edit(4), edit(5), edit(9)]);
+    ops.extend([
+        Op::SetChildren {
+            id: 1,
+            children: vec![2, 5],
+        },
+        Op::SetChildren {
+            id: 2,
+            children: vec![3],
+        },
+        Op::SetChildren {
+            id: 3,
+            children: vec![9],
+        },
+        Op::AttachRoot { id: 1 },
+    ]);
+    kernel.apply(0, 1, &ops).unwrap();
+    let named = |kernel: &Kernel| {
+        let key = exact_kernel::invocation::element(kernel, "edit").unwrap();
+        kernel.node_by_key(key).unwrap().id
+    };
+    assert_eq!(named(&kernel), 9, "9 is under 2, before 5");
+    assert_eq!(kernel.first_in_tree_order([5, 9]), Some(9));
+    assert_eq!(
+        kernel.first_in_tree_order([4, 5]),
+        Some(5),
+        "4 is under no root"
+    );
+    assert_eq!(
+        kernel.first_in_tree_order([99, 4]),
+        Some(4),
+        "99 is no view"
+    );
+    assert_eq!(kernel.first_in_tree_order([]), None);
+    assert_eq!(
+        exact_kernel::invocation::duplicate_note(&kernel, "showModal", "edit").as_deref(),
+        Some("showModal \"edit\": 2 elements have that id; it names the first in tree order")
+    );
+
+    let moved = Op::SetChildren {
+        id: 1,
+        children: vec![5, 2],
+    };
+    kernel.apply(0, 2, &[moved]).unwrap();
+    assert_eq!(named(&kernel), 5, "moved before 2");
+    let cleared = Op::ClearProp {
+        id: 5,
+        prop: PropId::Id,
+    };
+    kernel.apply(0, 3, &[cleared]).unwrap();
+    assert_eq!(named(&kernel), 9);
+    assert_eq!(
+        exact_kernel::invocation::duplicate_note(&kernel, "close", "edit"),
+        None,
+        "one in the tree"
+    );
 }

@@ -86,6 +86,8 @@ impl crate::arena::NodeArena {
 
     /// `slot`'s composed 2D box transform in border-box space against its `transform-box`
     /// (content box for `content-box`/`fill-box`, border box otherwise; CSS Transforms 1 §5).
+    /// On an SVG child element (`is_svg_element()`), `style.transform` belongs to its SVG scene,
+    /// while an outer `svg` viewport composes its own `transform` once onto its outer box.
     pub fn box_transform(
         &self,
         slot: u32,
@@ -94,7 +96,22 @@ impl crate::arena::NodeArena {
         h: f32,
     ) -> crate::svg::transform::BoxTransform {
         let r = self.transform_reference_box(slot, style, w, h);
-        crate::svg::transform::box_transform(style, r)
+        let include_list = !self.node_type(slot).is_svg_element();
+        crate::svg::transform::box_transform_parts(style, r, include_list)
+    }
+
+    /// Like [`Self::box_transform`], preserving individual 3D `rotate` and
+    /// `translate_z` in CSS drawing order (`translate · rotate · scale · transform`).
+    pub(crate) fn projected_box_transform(
+        &self,
+        slot: u32,
+        style: &crate::StyleProps,
+        w: f32,
+        h: f32,
+    ) -> crate::svg::transform::ProjectedBoxTransform {
+        let r = self.transform_reference_box(slot, style, w, h);
+        let include_list = !self.node_type(slot).is_svg_element();
+        crate::svg::transform::projected_box_transform_parts(style, r, include_list)
     }
 }
 
@@ -479,31 +496,12 @@ impl Kernel {
         Some(item)
     }
 
-    /// Whether a descendant can transform scrollable overflow. Box transform lists
-    /// count when the host draws them.
-    pub fn has_scroll_transform_descendant(&self, key: NodeKey, box_transform: bool) -> bool {
+    /// Whether a descendant can transform scrollable overflow: a `translate`,
+    /// `rotate`, `scale` or box `transform` list.
+    pub fn has_scroll_transform_descendant(&self, key: NodeKey) -> bool {
         self.has_matching_descendant(key, self.arena.translated_or_rotated.iter())
-            || if box_transform {
-                self.has_matching_descendant(key, self.arena.scaled.iter())
-            } else {
-                self.has_scaled_descendant(key)
-            }
+            || self.has_matching_descendant(key, self.arena.scaled.iter())
     }
-
-    pub(crate) fn has_matching_scaled_descendant(
-        &self,
-        key: NodeKey,
-        matches: impl Fn(&crate::StyleProps) -> bool,
-    ) -> bool {
-        self.has_matching_descendant(
-            key,
-            self.arena
-                .scaled
-                .iter()
-                .filter(|&slot| matches(self.arena.style(slot))),
-        )
-    }
-
     fn has_matching_descendant(&self, key: NodeKey, mut slots: impl Iterator<Item = u32>) -> bool {
         slots.any(|slot| {
             let mut parent = self.arena.parent(slot);
@@ -545,6 +543,30 @@ impl Kernel {
         let tree = self.layout.as_deref().and_then(LayoutMirror::tree_ref)?;
         let margin = tree.layout(self.arena.taffy(slot)?).margin;
         Some([margin.top, margin.right, margin.bottom, margin.left])
+    }
+
+    /// The last layout's scrollable overflow of `slot`, `[left, top, right,
+    /// bottom]` in its border-box coordinates, as its parent's contribution
+    /// reads it; `None` for a box layout does not hold.
+    pub(crate) fn laid_overflow(&self, slot: u32) -> Option<[f32; 4]> {
+        let tree = self.layout.as_deref().and_then(LayoutMirror::tree_ref)?;
+        let l = tree.layout(self.arena.taffy(slot)?);
+        let (o, b) = (l.scrollable_overflow_rect.rect(), l.border);
+        Some([
+            o.left + b.left,
+            o.top + b.top,
+            o.right + b.left,
+            o.bottom + b.top,
+        ])
+    }
+
+    /// The in-flow bounds scroll container `slot`'s last layout padded at
+    /// their end (Taffy patch 101), `[left, top, right, bottom]` in its padding
+    /// box's frame.
+    pub(crate) fn inflow_bounds(&self, slot: u32) -> Option<[f32; 4]> {
+        let tree = self.layout.as_deref().and_then(LayoutMirror::tree_ref)?;
+        let b = tree.inflow_bounds(self.arena.taffy(slot)?)?;
+        Some([b.left, b.top, b.right, b.bottom])
     }
 
     /// A node's margins as its layout reads them under the kernel's

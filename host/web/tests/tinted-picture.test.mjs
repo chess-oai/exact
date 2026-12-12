@@ -1,7 +1,7 @@
 // A tinted raster (LLP 1011 §3) under the page's rule for `data-exact-tinted` (index.html): what its style computes
 // to beside a build's class, that a picture which is no longer a template has its own paint again, and that forced
 // colours leave its ink the colour of the text around it. The page's stylesheet is a default build's (look.mjs).
-import { afterAll, describe, expect } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync as readBuilt, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -80,17 +80,18 @@ for (const engine of ['chromium', 'webkit']) engineTest[engine](`${engine}: a ti
     return path === '/missing.png' ? new Response('missing', { status: 404 })
       : new Response(picture, { headers: { 'content-type': 'image/png', 'cache-control': 'no-store', ...(path === '/open.png' ? { 'access-control-allow-origin': '*' } : {}) } });
   } });
-  const [wasm, js] = [['../wasm/views.js', ['imageEvents']], ['../../web-js/elements.js', ['IMAGE_ERROR', 'CORS_ERROR', 'Probes', 'srcOf', 'verdictKey', 'imageEvent']]]
+  const [wasm, js, size] = [['../wasm/views.js', ['imageEvents']], ['../../web-js/elements.js', ['IMAGE_ERROR', 'CORS_ERROR', 'Probes', 'srcOf', 'verdictKey', 'imageEvent']], ['../symbol-geometry.js', ['naturalSize', 'completeFailed']]]
     .map(([file, names]) => glueDeclarations(readFileSync(new URL(file, import.meta.url), 'utf8'), names));
   // `outside`: a picture whose author chose its mode, here none, loads, and a CORS probe says whether its mask does.
   const pictures = [['closed', 'crossorigin'], ['missing', 'crossorigin'], ['open', 'crossorigin'], ['closed', '']].map(([file, mode]) =>
     `<img id="${mode ? file : 'outside'}" ${mode} data-exact-tinted alt="" src="http://127.0.0.1:${other.port}/${file}.png">`).join('');
   const own = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(`<!doctype html><div id="exact-root">${pictures}</div>
     <script>globalThis.said = { wasm: {}, js: {} };
+      ${size}
       { const imageProbes = new Map(), inflight = new Set(), IMAGE_ERROR = 'image', CORS_ERROR = 'cors'; ${wasm}
         for (const image of document.images) imageEvents(image, message => { said.wasm[image.id] = message ?? 'load'; }); }
       { ${js}
-        for (const image of document.images) for (const kind of ['load', 'error']) imageEvent(image, kind, message => { said.js[image.id] = message ?? 'load'; }, { n: 0 }); }
+        for (const image of document.images) for (const kind of ['load', 'error']) imageEvent(image, kind, message => { said.js[image.id] = kind === 'load' ? 'load' : message; }, { n: 0 }); }
     </script>`, { headers: { 'content-type': 'text/html' } }) });
   const browser = await suiteBrowser(engine);
   try {
@@ -232,4 +233,48 @@ component App
       expect(await files()).toEqual([1, 1, 1, 1, 1]);
     } finally { await browser.close(); }
   }, 600_000);
+});
+
+test('tintFits registers one load listener per incomplete scale-down picture and rasters ignores foreign stylesheets', async () => {
+  const { tintFits } = await import('../symbol-geometry.js');
+  const { rasters } = await import('../../web-js/image-pass.js');
+  const { rt } = await import('../../web-js/rt-link.js');
+  const saved = { getComputedStyle: globalThis.getComputedStyle, CSS: globalThis.CSS, document: globalThis.document };
+  const savedRt = { Hooks: rt.Hooks, After: rt.After };
+  try {
+    const el = new EventTarget();
+    let reads = 0;
+    const style = new Map();
+    Object.assign(el, {
+      complete: false, naturalWidth: 8, naturalHeight: 8,
+      hasAttribute: name => name === 'data-exact-tinted',
+      style: { setProperty: (k, v) => style.set(k, v), getPropertyValue: k => style.get(k) ?? '' },
+    });
+    globalThis.CSS = { supports: () => true };
+    globalThis.getComputedStyle = () => {
+      reads++;
+      return {
+        objectFit: 'scale-down', objectPosition: '50% 50%', maskSize: 'auto', maskPosition: '50% 50%',
+        width: '16px', height: '16px', boxSizing: 'content-box', paddingLeft: '0px', paddingRight: '0px',
+        paddingTop: '0px', paddingBottom: '0px', borderLeftWidth: '0px', borderRightWidth: '0px',
+        borderTopWidth: '0px', borderBottomWidth: '0px',
+        getPropertyValue: name => (name === '--exact-tint-size' ? 'contain' : ''),
+      };
+    };
+    tintFits(el);
+    tintFits(el);
+    tintFits(el);
+    expect(reads).toBe(3);
+    el.complete = true;
+    el.dispatchEvent(new Event('load'));
+    expect(reads).toBe(4);
+    expect(style.get('--exact-tint-fit')).toBe('auto');
+
+    rt.Hooks = {}; rt.After = [];
+    globalThis.document = { styleSheets: [{ cssRules: [{ selectorText: 'img[alt="a\\"]b"]', style: { getPropertyValue: () => 'var(--x)' } }] }] };
+    expect(() => rasters('', '')).not.toThrow();
+  } finally {
+    Object.assign(rt, savedRt);
+    Object.assign(globalThis, saved);
+  }
 });

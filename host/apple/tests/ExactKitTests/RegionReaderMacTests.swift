@@ -1307,5 +1307,45 @@ extension TextMetricsTests {
         XCTAssertEqual(reader.raster?.request.serial, replacementSerial,
                        "replacement raster during elastic top overscroll must cover y=0 without a second pass")
     }
+
+    func testRefusedInPlaceBootRestoresReaderParagraphs() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "region-reader-checkpoint")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 700),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = session.presenter.viewport
+        defer { window.close(); session.destroy() }
+
+        let largeText = String(repeating: "Region reader checkpoint paragraph text for refused boot recovery. ", count: 1400)
+        let source = """
+        component App
+          view
+            column width="100%"
+              text "\(largeText)" testId="paragraph"
+        """
+        XCTAssertNil(session.boot(plan: try TableFixture.plan(source), size: CGSize(width: 1200, height: 700)).error)
+        let node = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "paragraph" })
+        let reader = try XCTUnwrap(session.text.readerParagraphs[node.id])
+        let heldBefore = PresentedText.readersHeld
+        XCTAssertTrue(session.text.readerHolds(node.id))
+
+        // Installing a candidate's font catalog calls `PresentedText.reset()`, emptying `readerParagraphs`.
+        // Restoring the checkpoint after a refused in-place boot must put the surviving views' readers back.
+        let cp = session.text.checkpoint()
+        session.text.install(nil)
+        XCTAssertTrue(session.text.readerParagraphs.isEmpty)
+        XCTAssertFalse(session.text.readerHolds(node.id))
+        session.text.restore(cp)
+        XCTAssertTrue(session.text.readerParagraphs[node.id] === reader)
+        XCTAssertTrue(session.text.readerHolds(node.id))
+        XCTAssertEqual(PresentedText.readersHeld, heldBefore)
+
+        // End-to-end refused in-place `boot(plan:)` leaves the surviving view's reader intact.
+        let refused = session.boot(plan: Data("not-a-plan".utf8), size: CGSize(width: 1200, height: 700))
+        XCTAssertNotNil(refused.error)
+        XCTAssertTrue(session.text.readerParagraphs[node.id] === reader)
+        XCTAssertTrue(session.text.readerHolds(node.id))
+    }
 }
 #endif

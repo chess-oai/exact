@@ -70,9 +70,10 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     // @ref LLP 1104 D3 — `::placeholder`'s `color`, the part block's
     // declaration (contract_syntax::PLACEHOLDER_COLOR); never written as one name.
     ("::placeholder color", "css CSS Pseudo-Elements 4", AttrTarget::Styles(&[StyleId::PlaceholderColor])),
-    // @ref LLP 1035.001 D11 — `::backdrop`'s `background-color`, the part
-    // block's declaration (contract_syntax::BACKDROP_COLOR).
+    // @ref LLP 1035.001 D11 — `::backdrop`'s `background-color` and
+    // `backdrop-filter`, the part block's declarations.
     ("::backdrop background-color", "css CSS Position 4", AttrTarget::Styles(&[StyleId::BackdropColor])),
+    ("::backdrop backdrop-filter", "css CSS Filter Effects 2", AttrTarget::Styles(&[StyleId::BackdropPartFilter])),
     // @ref LLP 1013.001 D1 — a route's entrance and exit, each part's one
     // declaration, the `animation` shorthand (route_parts.rs).
     ("::view-transition-new animation", "css CSS View Transitions 1", AttrTarget::Styles(&[StyleId::ViewTransitionNew])),
@@ -267,6 +268,9 @@ pub const STYLE_NAMES: &[(&str, &str, AttrTarget)] = &[
     ("left", "css CSS Position 3", AttrTarget::Styles(&[StyleId::Left])),
     ("right", "css CSS Position 3", AttrTarget::Styles(&[StyleId::Right])),
     ("bottom", "css CSS Position 3", AttrTarget::Styles(&[StyleId::Bottom])),
+    ("inset-inline", "css CSS Logical Properties 1", AttrTarget::Styles(&[StyleId::Left, StyleId::Right])),
+    ("inset-inline-start", "css CSS Logical Properties 1", AttrTarget::Styles(&[StyleId::Left])),
+    ("inset-inline-end", "css CSS Logical Properties 1", AttrTarget::Styles(&[StyleId::Right])),
     ("overflow", "css CSS Overflow 3", AttrTarget::Styles(&[StyleId::OverflowX, StyleId::OverflowY])),
     ("overflow-x", "css CSS Overflow 3", AttrTarget::Styles(&[StyleId::OverflowX])),
     ("overflow-y", "css CSS Overflow 3", AttrTarget::Styles(&[StyleId::OverflowY])),

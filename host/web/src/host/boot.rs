@@ -2,6 +2,27 @@
 
 use super::*;
 
+thread_local! {
+    static PAGE_PROTOCOL: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with `protocol` (`"http:"` or `"https:"`) as the page protocol for
+/// newly opened [`Host`] instances and their adoption projection.
+pub(crate) fn with_page_protocol<T>(protocol: Option<&'static str>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<&'static str>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PAGE_PROTOCOL.with(|slot| slot.set(self.0));
+        }
+    }
+    let _reset = Reset(PAGE_PROTOCOL.with(|slot| slot.replace(protocol)));
+    f()
+}
+
+pub(crate) fn current_page_protocol() -> Option<&'static str> {
+    PAGE_PROTOCOL.with(std::cell::Cell::get)
+}
+
 impl<D: DataSource> Host<D> {
     /// Boot from plan bytes: decode (a validation pass), boot the runner, and
     /// produce the first batch, which creates the whole tree.
@@ -91,7 +112,7 @@ impl<D: DataSource> Host<D> {
     ) -> Result<(Host<D>, String), HostError> {
         let plan = decode_plan(plan_bytes).map_err(HostError::Plan)?;
         crate::link::admit(&plan)?;
-        let kernel = browser_kernel();
+        let kernel = browser_kernel_for(viewport);
         // @ref LLP 1039 D3 — both host facts precede the first settlement.
         let delivery = compat.map_or_else(Default::default, |json| {
             exact_runner::Delivery::default().with_compat(json)

@@ -63,7 +63,13 @@ class ExtensionInvokeTest {
                 if (requireHostThread && host.get() == null) return
                 refused += Triple(id, error, message)
             }
-            @JvmStatic @Implementation fun picture(id: Int, bitmap: android.graphics.Bitmap?, error: String?) {
+            @JvmStatic @Implementation fun picture(
+                id: Int,
+                bitmap: android.graphics.Bitmap?,
+                naturalWidth: Int,
+                naturalHeight: Int,
+                error: String?,
+            ) {
                 if (requireHostThread && host.get() == null) return
                 pictures += Triple(id, bitmap, error)
             }

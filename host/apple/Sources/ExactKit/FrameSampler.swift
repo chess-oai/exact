@@ -787,7 +787,11 @@ extension ExactSession {
         do {
             let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("trace-\(stamp).json")
+            #if EXACT_AGENT
+            guard let data = Agent.encodeReply(trace) else { throw TraceError.encoding }
+            #else
             let data = try JSONSerialization.data(withJSONObject: trace)
+            #endif
             try data.write(to: url)
             // The last one under a name the driver knows, so a phone's is
             // copied off by name (`agent.mjs trace --phone`), as its
@@ -805,7 +809,7 @@ extension ExactSession {
         }
     }
 
-    enum TraceError: Error { case production }
+    enum TraceError: Error { case production, encoding }
 
     /// Start measuring what `perf` reads, where this binary can and has not
     /// yet (LLP 1079 D1): the hatch calls' timing and the work. The agent's

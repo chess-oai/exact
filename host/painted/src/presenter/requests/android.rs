@@ -17,6 +17,9 @@ struct Methods {
     /// `ModuleSession.sync(String)`: a package's synchronous form with no
     /// app module (`Extensions.sync`); absent from an older canvas.
     sync: Option<jmethodID>,
+    /// `ModuleSession.beginClipboardWrite()`: reserves the next clipboard write
+    /// sequence ticket synchronously on Android (LLP 1133.006 D2).
+    begin_clipboard_write: Option<jmethodID>,
 }
 // SAFETY: the class reference is global and its method IDs live as long as the class.
 unsafe impl Sync for Methods {}
@@ -59,6 +62,18 @@ pub unsafe fn attach(env: *mut JNIEnv) {
                         class,
                         c"sync".as_ptr(),
                         c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr(),
+                    );
+                    if id.is_null() {
+                        ((**env).ExceptionClear?)(env);
+                    }
+                    (!id.is_null()).then_some(id)
+                },
+                begin_clipboard_write: {
+                    let id = ((**env).GetStaticMethodID?)(
+                        env,
+                        class,
+                        c"beginClipboardWrite".as_ptr(),
+                        c"()J".as_ptr(),
                     );
                     if id.is_null() {
                         ((**env).ExceptionClear?)(env);
@@ -254,5 +269,33 @@ impl<D: DataSource> Presenter<D> {
 
     pub(crate) fn module_after(&mut self, timer: i32, due: f64) {
         self.requests.app_module.timers.add(due, timer);
+    }
+}
+
+/// Reserve the next Android clipboard write sequence ticket synchronously so a
+/// queued Contract `copyText` request carries its act-time order (LLP 1133.006 D2).
+pub(crate) fn begin_clipboard_write() -> u64 {
+    let Some(methods) = METHODS.get().and_then(Option::as_ref) else {
+        return 0;
+    };
+    let Some(method) = methods.begin_clipboard_write else {
+        return 0;
+    };
+    let Ok(thread) = attach_application() else {
+        return 0;
+    };
+    let env = thread.env.cast::<JNIEnv>();
+    unsafe {
+        let ticket = ((**env).CallStaticLongMethodA.expect("jni"))(
+            env,
+            methods.class,
+            method,
+            std::ptr::null(),
+        );
+        if thread.threw() || ticket <= 0 {
+            0
+        } else {
+            ticket as u64
+        }
     }
 }

@@ -1295,6 +1295,37 @@ impl Comparison {
         let pct = pct as f32;
         (px.is_finite() && rem.is_finite() && pct.is_finite()).then_some((px, rem, pct))
     }
+
+    /// Extract `(unit, amount, percent)` from a simplified calculation tree
+    /// whose terms are one non-container viewport unit and optional percentage.
+    pub(crate) fn linear_viewport_percent(&self) -> Option<(ViewportUnit, f64, f32)> {
+        let mut vp: Option<(ViewportUnit, f64)> = None;
+        let mut pct = 0.0f64;
+        let add = |n: &Node, vp: &mut Option<(ViewportUnit, f64)>, pct: &mut f64| -> bool {
+            match *n {
+                Node::Value(v, Unit::Viewport(u)) if !u.is_container() && v.is_finite() => match vp
+                {
+                    None => *vp = Some((u, v)),
+                    Some((prev, acc)) if *prev == u => *acc += v,
+                    Some(_) => return false,
+                },
+                Node::Value(v, Unit::Percent) if v.is_finite() => *pct += v,
+                _ => return false,
+            }
+            true
+        };
+        let ok = self.tree(|root| match root {
+            Node::Value(..) => add(root, &mut vp, &mut pct),
+            Node::Sum(terms) => terms.iter().all(|t| add(t, &mut vp, &mut pct)),
+            _ => false,
+        })?;
+        if !ok {
+            return None;
+        }
+        let (unit, amount) = vp?;
+        let pct = pct as f32 + 0.0;
+        (amount.is_finite() && pct.is_finite()).then_some((unit, amount, pct))
+    }
 }
 
 impl std::fmt::Debug for Comparison {

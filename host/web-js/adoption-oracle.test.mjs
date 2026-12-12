@@ -15,12 +15,14 @@ const CASE_COUNTS = {
   equal: 40,
   'list-shrunk': 20,
   'list-grown': 20,
+  'list-emptied': 20,
   mixed: 20,
   'parser-and-host-nodes': 10,
   'same-arm': 1,
   'waiting-row-replay': 3,
   'archive-becomes-delete': 4,
   'virtual-row-update': 1,
+  probe: 5,
   skipped: 1,
 };
 
@@ -33,42 +35,6 @@ const CASE_COUNTS = {
 // probe, what fails today, and which landing removes it from this skip list.
 // Set ORACLE_ENABLE=<name>[,<name>...] or ORACLE_ENABLE=all to run skipped classes.
 const SKIPPED_CLASSES = {
-  'list-emptied': {
-    landing: '5',
-    description: 'Issue #3068: a served keyed list adopted with zero client items keeps its served rows on screen.',
-  },
-  P4: {
-    landing: '5',
-    description: 'Probe P4 (R3 finding 1): list 1 ([A]->[], including if-bodied/multi-root rows) before list 2 ([]->[B]) and a footer adopts across lists.',
-  },
-  P4b: {
-    landing: '5',
-    description: 'Probe P4b (R1 finding 3): adjacent lists or regions whose element-count changes cancel leave stale served content.',
-  },
-  P5: {
-    landing: '5',
-    description: 'Probe P5 (R3 finding 4): leading static text before a region or head creates duplicate anchors before the text (O3/O1/O2: xTitle vs Titlex).',
-  },
-  P9: {
-    landing: '5',
-    description: 'Probe P9: a flipped if/match arm (e.g. <b>yes</b> -> <b>no</b>, or arm -> empty) adopts the wrong arm element or leaves stale nodes.',
-  },
-  P10c: {
-    landing: '5',
-    description: 'Probe P10c (R2 finding 6): when/match without a second arm starting false/none never takes its end anchor, inserting later arms at parent end (rx vs xr).',
-  },
-  P11: {
-    landing: '5',
-    description: 'Probe P11 (R1 finding 2): a waiting outer row whose inner keyed list shrank or emptied adopts in a slice without checking trailing rows (keepstale).',
-  },
-  P13: {
-    landing: '5',
-    description: 'Probe P13: two adjacent keyed lists trading a row adopt across the boundary so an early click runs the other list handler.',
-  },
-  P6: {
-    landing: '5',
-    description: 'Probe P6: a same-count reordered keyed list ([A,B] -> [B,A]) adopts by position so an early click on A runs B handler.',
-  },
   'O4-rebuild-region': {
     landing: '6',
     description: 'Invariant O4 on mismatched states: main abandons the whole page instead of rebuilding only the differing region, losing sibling identity and drafts.',
@@ -962,6 +928,9 @@ async function minimizeScenario(runCase, scenario, initialFailure, className) {
 
 function realmHtml(mode) {
   const cpImport = mode === 'adopt' ? "import '/host/web-js/page-checkpoint.js';\n" : '';
+  const serveImports = mode === 'serve'
+    ? "import { headTags } from '/host/web-js/head-tags.js';\nimport { pageSaid } from '/host/web-js/navigation.js';\n" : '';
+  const serveExport = mode === 'serve' ? ', headTags, pageSaid' : '';
   // A served page carries sharing tags even when its plan has no active head.
   const defaultHead = [
     '<title>Oracle</title>',
@@ -973,11 +942,11 @@ function realmHtml(mode) {
   ].join('');
   const head = mode === 'adopt' ? '<!--oracle-head-->' : defaultHead;
   return `<!doctype html><html><head>${head}</head><body><div id="exact-root"><!--oracle-root--></div><script type="module">
-${cpImport}import * as rt from '/host/web-js/rt.js';
+${cpImport}${serveImports}import * as rt from '/host/web-js/rt.js';
 import { paintUse } from '/host/web-js/paint.js';
 import '/host/web-js/list-items.js';
 import { vl } from '/host/web-js/list.js';
-window.__oracle = { rt, paintUse, vl };
+window.__oracle = { rt, paintUse, vl${serveExport} };
 </script></body></html>`;
 }
 
@@ -1071,23 +1040,23 @@ function classTest(name, count, seedOffset) {
 classTest('equal', CASE_COUNTS.equal, 1);
 classTest('list-shrunk', CASE_COUNTS['list-shrunk'], 2);
 classTest('list-grown', CASE_COUNTS['list-grown'], 3);
+classTest('list-emptied', CASE_COUNTS['list-emptied'], 101);
 classTest('mixed', CASE_COUNTS.mixed, 4);
 classTest('parser-and-host-nodes', CASE_COUNTS['parser-and-host-nodes'], 5);
 classTest('same-arm', CASE_COUNTS['same-arm'], 6);
 classTest('waiting-row-replay', CASE_COUNTS['waiting-row-replay'], 7);
 classTest('archive-becomes-delete', CASE_COUNTS['archive-becomes-delete'], 115);
 classTest('virtual-row-update', CASE_COUNTS['virtual-row-update'], 8);
+classTest('P4', CASE_COUNTS.probe, 102);
+classTest('P4b', CASE_COUNTS.probe, 103);
+classTest('P5', CASE_COUNTS.probe, 104);
+classTest('P9', CASE_COUNTS.probe, 105);
+classTest('P10c', CASE_COUNTS.probe, 106);
+classTest('P11', CASE_COUNTS.probe, 107);
+classTest('P13', CASE_COUNTS.probe, 108);
+classTest('P6', CASE_COUNTS.probe, 109);
 
 // Known origin/main defect classes (skipped until their enabling landing removes them from SKIPPED_CLASSES).
-classTest('list-emptied', CASE_COUNTS.skipped, 101);
-classTest('P4', CASE_COUNTS.skipped, 102);
-classTest('P4b', CASE_COUNTS.skipped, 103);
-classTest('P5', CASE_COUNTS.skipped, 104);
-classTest('P9', CASE_COUNTS.skipped, 105);
-classTest('P10c', CASE_COUNTS.skipped, 106);
-classTest('P11', CASE_COUNTS.skipped, 107);
-classTest('P13', CASE_COUNTS.skipped, 108);
-classTest('P6', CASE_COUNTS.skipped, 109);
 classTest('O4-rebuild-region', CASE_COUNTS.skipped, 110);
 classTest('waiting-row-head', CASE_COUNTS.skipped, 111);
 classTest('markdown-children', CASE_COUNTS.skipped, 112);

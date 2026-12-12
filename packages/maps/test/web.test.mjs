@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { engineTests } from '../../../scripts/coverage.mjs';
-import { accessibleMarkerName, parseCssColor, parseMarkerImage, roster } from '../web/index.js';
+import { accessibleMarkerName, implementation, parseCssColor, parseMarkerImage, roster } from '../web/index.js';
 
 const mapSource = readFileSync(new URL('../web/index.js', import.meta.url), 'utf8');
 const hostStyle = readFileSync(new URL('../../../host/web/index.html', import.meta.url), 'utf8').match(/<style>([\s\S]*?)<\/style>/)[1];
@@ -291,14 +291,14 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
     }
   });
 
-  engineTest[engine](`${engine}: an authored static map's surface fills its positioned ancestor`, async () => {
+  engineTest[engine](`${engine}: an authored static map keeps its surface inside its own box`, async () => {
     const browser = await suiteBrowser(engine);
     try {
       const page = await mapLayoutPage(browser, [['c2']], '.c2 { position: static; width: 200px; height: 70px; }');
       const [map] = await mapLayout(page.locator('exact-map'));
       expect(map.position).toBe('static');
       expect(map.host).toMatchObject({ width: 200, height: 70 });
-      expect(map.surface).toEqual(map.column);
+      expect(map.surface).toEqual(map.host);
     } finally {
       await browser.close();
     }
@@ -418,6 +418,13 @@ engineTest.chromium('a web map mounted with Apple or Android style words draws i
     const androidStyled = await mapPage(browser, { extraProps: { 'android.mapType': 'terrain', 'android.mapId': '8e0a97af9386fef' } });
     const initial = await read(plain);
     expect(initial.markers).toEqual([{ id: 'pin', label: 'pin' }]);
+    expect(initial.state.maps).toHaveLength(1);
+    expect(initial.state.maps[0]).toMatchObject({
+      camera: { latitude: 0, longitude: 0, zoom: 15 },
+      markers: ['pin'],
+      selected: '',
+      tiles: 'plain',
+    });
     expect(await read(appleStyled)).toEqual(initial);
     expect(await read(androidStyled)).toEqual(initial);
     await plain.evaluate(() => map.setProps(map.last));
@@ -518,6 +525,59 @@ test('marker image parser enforces 1..128 bounds, anchor defaults, accessible na
   wrapped.draw();
   expect(Number.parseFloat(wrapped.parts.get('fiji').style.left)).toBeCloseTo(200 + 0.2 / 360 * 256 * 2 ** 8, 6);
   expect(wrapped.parts.get('fiji').style.transform).toBe('translate(-50%, -100%)');
+});
+
+test('ExactMap registers with implementation before its initial setProps so state() is populated on mount (#3305)', () => {
+  const prevRO = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+  try {
+    const makeNode = () => ({
+      style: {},
+      dataset: {},
+      classList: { add() {}, remove() {} },
+      setAttribute() {},
+      append() {},
+      remove() {},
+      addEventListener() {},
+      querySelectorAll: () => [makeNode(), makeNode()],
+      getBoundingClientRect: () => ({ width: 0, height: 0, left: 0, top: 0 }),
+    });
+    const doc = { head: { append() {} }, createElement: makeNode };
+    const host = { ownerDocument: doc, append() {} };
+    const impl = implementation({ agent: true });
+    let stateAtLoad = null;
+    const map = new roster['exact-map'].view({
+      element: host,
+      implementation: impl,
+      view: 7,
+      props: {
+        latitude: '37.7946',
+        longitude: '-122.404',
+        zoomLevel: '14',
+        selected: 'ferry',
+        markers: JSON.stringify([
+          { id: 'ferry', latitude: 37.7955, longitude: -122.3937, title: 'Ferry Building', badge: { label: '$12' } },
+        ]),
+      },
+      events: { load() { stateAtLoad = impl.state(); } },
+    });
+    const want = {
+      maps: [{
+        view: 7,
+        camera: { latitude: 37.7946, longitude: -122.404, zoom: 14 },
+        markers: ['ferry'],
+        badges: { ferry: { label: '$12', zIndex: 0 } },
+        selected: 'ferry',
+        tiles: 'plain',
+      }],
+    };
+    expect(stateAtLoad).toEqual(want);
+    expect(impl.state()).toEqual(want);
+    map.destroy();
+    expect(impl.state()).toEqual({ maps: [] });
+  } finally {
+    globalThis.ResizeObserver = prevRO;
+  }
 });
 
 engineTest.chromium('image markers render from context.asset, anchor and scale on selection, fallback on missing/corrupt, and preserve part identity (#3305)', async () => {

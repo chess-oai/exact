@@ -83,7 +83,7 @@ impl<D: DataSource> Runner<D> {
             ..Outstanding::default()
         };
         let mut listed = vec![false; self.resources.len()];
-        for p in &self.pending {
+        for p in self.pending.iter() {
             if !p.in_flight() || self.device_holds.iter().any(|h| h.ticket == p.ticket) {
                 continue;
             }

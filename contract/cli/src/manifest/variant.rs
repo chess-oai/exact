@@ -6,6 +6,17 @@
 
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static SUPPRESS_CARGO_DIRECTIVES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn suppress_cargo_directives() {
+    SUPPRESS_CARGO_DIRECTIVES.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn cargo_directives_enabled() -> bool {
+    !SUPPRESS_CARGO_DIRECTIVES.load(Ordering::Relaxed)
+}
 
 /// The variant selected for the app in `app_dir`: `EXACT_VARIANT`, when
 /// `EXACT_VARIANT_APP` names this directory (the verb that resolved the app
@@ -14,7 +25,7 @@ use std::path::Path;
 /// verb resolved an app, and the build would be the base app's. A build
 /// script that reads the manifest reruns when either changes.
 pub(super) fn selected(app_dir: &Path) -> Result<Option<String>, String> {
-    if std::env::var_os("OUT_DIR").is_some() {
+    if std::env::var_os("OUT_DIR").is_some() && cargo_directives_enabled() {
         println!("cargo:rerun-if-env-changed=EXACT_VARIANT");
         println!("cargo:rerun-if-env-changed=EXACT_VARIANT_APP");
     }

@@ -69,7 +69,7 @@ extension NodeView {
     /// visited) nor a modal boundary.
     private var passesAccessibilityThrough: Bool {
         bounds.isEmpty && !heldSubviews.isEmpty && !isHidden && alpha > 0.01 && !accessibilityElementsHidden && !accessibilityViewIsModal
-            && !clipsToBounds && clipBox == nil && clipPath == nil && scroll == nil && !isAccessibilityElement
+            && !clipsToBounds && clipBox == nil && !materialClipsContent && clipPath == nil && scroll == nil && !isAccessibilityElement
     }
 }
 

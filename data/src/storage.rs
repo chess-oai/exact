@@ -233,7 +233,8 @@ fn write_atomic_unix(
     let leaf_c = c_component(leaf)?;
     // Refuse replacing an existing symlink or directory at the target leaf.
     if let Ok(stat) = fstatat_unix(&dir, leaf) {
-        let kind = stat.st_mode & libc::S_IFMT;
+        #[allow(clippy::unnecessary_cast)]
+        let kind = (stat.st_mode as libc::mode_t) & libc::S_IFMT;
         if kind == libc::S_IFLNK {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -672,12 +673,20 @@ mod seed_tests {
             .collect();
         assert_eq!(entries, vec!["note.txt"]);
 
-        // Directories, traversal, and Windows reserved names are refused.
+        // Directories, traversal, and root-level `.exact-staging` are refused.
         assert!(open_read(&roots, "app:/data/nested").is_err());
         assert!(write_atomic(&roots, "app:/data/nested", b"x").is_err());
         assert!(open_read(&roots, "app:/data/../outside/secret.txt").is_err());
-        assert!(write_atomic(&roots, "app:/data/CON.txt", b"x").is_err());
+        assert!(write_atomic(&roots, "app:/data/.exact-staging", b"x").is_err());
         assert!(write_atomic(&roots, "app:/data/.exact-staging/x", b"x").is_err());
+        // Nested `.exact-staging` below a subdirectory is permitted.
+        write_atomic(&roots, "app:/data/nested/.exact-staging", b"ok").unwrap();
+
+        // Windows reserved names are refused on Windows and allowed on Unix.
+        #[cfg(windows)]
+        assert!(write_atomic(&roots, "app:/data/CON.txt", b"x").is_err());
+        #[cfg(not(windows))]
+        write_atomic(&roots, "app:/data/CON.txt", b"x").unwrap();
 
         #[cfg(unix)]
         {

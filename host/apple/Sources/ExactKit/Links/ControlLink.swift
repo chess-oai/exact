@@ -123,6 +123,9 @@ package protocol SegmentHosting: AnyObject {
     func control(of id: UInt32) -> UISegmentedControl?
     /// Whether a native tablist shows `id`.
     func projects(_ id: UInt32) -> Bool
+    /// Reconcile segments and standalone tab bars at batch end, skipping idle empty batches (#3189).
+    func syncBatch(empty: Bool, changed: Set<UInt32>, touched: Set<UInt32>, controlReads: Set<UInt32>?, controls: Bool, rootTabs: Bool, splitChanged: Bool)
+    func markDirty()
     #if EXACT_AGENT
     func bar(of id: UInt32) -> UITabBar?
     func barItem(of node: NodeView) -> (bar: UITabBar, item: UITabBarItem)?
@@ -161,6 +164,8 @@ package final class NoSegments: SegmentHosting {
     package func control(of id: UInt32) -> UISegmentedControl? { nil }
     package func bar(of id: UInt32) -> UITabBar? { nil }
     package func projects(_ id: UInt32) -> Bool { false }
+    package func syncBatch(empty: Bool, changed: Set<UInt32>, touched: Set<UInt32>, controlReads: Set<UInt32>?, controls: Bool, rootTabs: Bool, splitChanged: Bool) {}
+    package func markDirty() {}
     package func barItem(of node: NodeView) -> (bar: UITabBar, item: UITabBarItem)? { nil }
     #if EXACT_INSPECT
     package func activate(_ node: NodeView, before: (CGPoint?) -> Bool) -> Bool? { nil }

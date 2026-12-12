@@ -1,5 +1,5 @@
 //! Inline atoms in Contract (LLP 1045.000 D3, D7): the `atom` declaration,
-//! a Markdown node's `atoms` and `atomFaces`, and the `atompress` event.
+//! `atoms` and `atomFaces` on text and textareas, and the `atompress` event.
 use crate::scratch;
 use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, PropId, StyleId};
@@ -395,10 +395,6 @@ fn the_compiler_refuses_what_an_atom_cannot_be() {
         (field("atom a link=\"x:\"\n  :active\n    color=\"red\"", "atoms=\"a\""), "lower-atom-style"),
         (field("atom a link=\"x:\"\n  :hover\n    role=\"link\"", "atoms=\"a\""), "lower-atom-style"),
         (
-            "atom a link=\"x:\"\ncomponent App\n  state d = \"\"\n  view\n    textarea value=d atoms=\"a\"\n".into(),
-            "lower-atom-field",
-        ),
-        (
             "atom a link=\"x:\"\ncomponent App\n  view\n    input atoms=\"a\" markup=\"markdown\"\n".into(),
             "lower-atom-field",
         ),
@@ -436,4 +432,82 @@ fn the_compiler_refuses_what_an_atom_cannot_be() {
         "atoms=\"a b c\"",
     ))
     .unwrap();
+}
+
+#[test]
+fn plain_text_and_textarea_bind_atoms_faces_and_press() {
+    let source = APP.replace(" markup=\"markdown\"", "");
+    for app in [
+        &source,
+        &APP.replace("markup=\"markdown\"", "markup=\"none\""),
+    ] {
+        let runner = boot(app);
+        assert_eq!(
+            json_prop(&runner, "editor", PropId::Atoms)[1]["name"],
+            "mention"
+        );
+        assert_eq!(
+            json_prop(&runner, "editor", PropId::AtomFaces)[0]["label"],
+            "A"
+        );
+        assert_eq!(
+            json_prop(&runner, "reader", PropId::Atoms)[0]["name"],
+            "citation"
+        );
+        assert!(exact_runner::uses::uses_plain_atoms(runner.plan()));
+    }
+    let Err(error) = contract::compile_terminal(&source) else {
+        panic!("plain atoms compiled for the terminal");
+    };
+    assert!(error.message.contains("`atoms`") && error.message.contains("terminal"));
+    assert!(!exact_runner::uses::uses_plain_atoms(boot(APP).plan()));
+
+    // Plain atom textareas keep plain-field compositionstart/compositionend admission;
+    // Markdown textareas with atoms still refuse them.
+    let comp_plain = "atom mention prefix=\"@\"\ncomponent App\n  state log = \"\"\n  action onStart(v: string)\n    log = `s:${v}`\n  action onEnd(v: string)\n    log = `e:${v}`\n  action onSelect(s: MarkdownSelection)\n    log = s.atom\n  view\n    textarea value=\"\" atoms=\"mention\" select=onSelect compositionstart=onStart compositionend=onEnd\n";
+    let comp_plan = contract::compile(comp_plain).unwrap();
+    assert!(exact_runner::uses::uses_plain_atoms(&comp_plan));
+    let comp_md = comp_plain.replace("atoms=\"mention\"", "markup=\"markdown\" atoms=\"mention\"");
+    assert!(refused(&comp_md).contains("lower-attr-tag"));
+}
+
+/// #2789 item 3: `role="none"` is admitted for a display-only token; `role="text"`
+/// is refused naming `role="none"`, and other roles name `button`, `link` and `none`.
+#[test]
+fn role_none_is_admitted_and_role_text_names_none() {
+    let source = r#"atom mention prefix="@" role="none"
+atom cite link="cite:"
+component App
+  state draft = "@a [q](cite:1)"
+  view
+    textarea value=draft markup="markdown" atoms="mention cite" testId="editor"
+"#;
+    let runner = boot(source);
+    assert_eq!(
+        json_prop(&runner, "editor", PropId::Atoms),
+        json!([
+            {"name": "mention", "prefix": "@", "role": "none"},
+            {"name": "cite", "link": "cite:"},
+        ])
+    );
+    let field = |decl: &str| {
+        format!(
+            "{decl}\ncomponent App\n  state d = \"\"\n  view\n    textarea value=d markup=\"markdown\" atoms=\"a\"\n"
+        )
+    };
+    let text_err = refused(&field("atom a prefix=\"@\" role=\"text\""));
+    assert!(
+        text_err.contains("lower-atom-style") && text_err.contains("role=\\\"none\\\""),
+        "{text_err}"
+    );
+    let other_err = refused(&field("atom a prefix=\"@\" role=\"tab\""));
+    assert!(
+        other_err.contains("lower-atom-style")
+            && other_err.contains("`button`")
+            && other_err.contains("`link`")
+            && other_err.contains("`none`"),
+        "{other_err}"
+    );
+    let state_err = refused(&field("atom a prefix=\"@\"\n  :hover\n    role=\"none\""));
+    assert!(state_err.contains("lower-atom-style"), "{state_err}");
 }

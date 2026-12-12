@@ -7,8 +7,8 @@ extension MenuHost {
     func relift(_ entry: Lifted) { if lifts(entry) { lift(entry) } }
     func lifts(_ entry: Lifted) -> Bool {
         guard let presenter, let pop = entry.popover, presenter.views[pop.id] === pop, pop.incarnation == entry.incarnation,
-              pop.props["popover"] != nil, !isConfirmation(pop), let name = pop.props["id"] else { return false }
-        return agentOpen[name] === entry
+              pop.popoverKind == entry.kind, !isConfirmation(pop), pop.props["id"] == entry.name else { return false }
+        return agentOpen[pop.id] === entry
     }
 
     /// Hears touches on the surface the popovers are lifted over: the top
@@ -20,6 +20,18 @@ extension MenuHost {
         if let observer = touchObserver { observer.view?.removeGestureRecognizer(observer) }
         let observer = PopoverTouch(host: self)
         surface.addGestureRecognizer(observer); touchObserver = observer
+    }
+
+    /// Production and agent touches share HTML's light-dismiss exclusions.
+    func lightDismiss(_ touched: UIView) {
+        let inBar = sequence(first: touched, next: { $0.superview }).contains { $0 is UINavigationBar }
+        // Its DOM ancestors: out of a dialog's sheet or a lifted popover to the authored parent.
+        var touchedNodes: [NodeView] = [], at: UIView? = touched
+        while let view = at {
+            if let node = view as? NodeView { touchedNodes.append(node) }
+            at = presenter?.listenerParent(of: view) ?? view.superview
+        }
+        lightDismissStacked(touched, touchedNodes: touchedNodes, inBar: inBar)
     }
 }
 
@@ -119,6 +131,11 @@ package final class PopoverLayer: UIView {
     package static func containing(_ view: UIView?) -> PopoverLayer? {
         sequence(first: view, next: { $0?.superview }).compactMap { $0 as? PopoverLayer }.first
     }
+
+    #if os(tvOS)
+    @available(tvOS 18.0, *)
+    package override var isTransparentFocusItem: Bool { true }
+    #endif
 
     /// The layer takes no touch itself, only what it holds.
     package override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {

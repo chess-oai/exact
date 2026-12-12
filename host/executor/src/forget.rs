@@ -308,7 +308,7 @@ impl Core {
             place_waiting(state);
             cache::serve_ready(state);
             // As in `complete`: emptying the lane can let a refusal settle.
-            if has_ready(state) || (busy && state.counts[0] == 0) {
+            if (state.pumping == 0 && has_ready(state)) || (busy && state.counts[0] == 0) {
                 wake(state);
             }
         }

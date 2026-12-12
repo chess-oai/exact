@@ -232,6 +232,7 @@ fn what_the_web_view_hears_reaches_only_its_frame() {
     use exact_painted::presenter::WebFrameHeard::{Close, Error, Load, Message};
     let mut p = hosted();
     p.web_engine(Ok(()));
+    p.refuse_web_frames();
     let frame = p.web_frames(1.).remove(0);
     let (view, key, session) = (frame.view, frame.key, frame.session);
     let stale = exact_kernel::NodeKey {
@@ -292,6 +293,7 @@ fn a_partitioned_frame_is_refused_once() {
     for _ in 0..3 {
         let frames = p.web_frames(1.);
         assert!(frames.iter().all(|f| f.view != node(&p, "tab").0));
+        p.refuse_web_frames();
         p.frame();
     }
     assert_eq!(heard(&p), "NotSupportedError;");
@@ -430,7 +432,280 @@ fn a_frame_an_earlier_refusal_changed_is_refused_as_it_is_now() {
     p.web_engine(Ok(()));
     for _ in 0..3 {
         assert!(p.web_frames(1.).is_empty());
+        p.refuse_web_frames();
         p.frame();
     }
     assert_eq!(heard(&p), "first;second;");
+}
+
+/// Frames no engine shows, each hearing `error` with what it shows.
+const UNSHOWN: &str = r#"component App
+  state heard = ""
+  state src = "https://example.com/"
+  state open = false
+  action refused(name: string, message: string)
+    heard = heard + name + " " + message + ";"
+  action failed(e: FrameNavigation)
+    heard = heard + "tab " + e.error + ";"
+  action loaded
+    heard = heard + "load;"
+  action move
+    src = "https://example.org/"
+  action show
+    open = true
+  view
+    column
+      button "Move" press=move testId="move" height=30
+      button "Show" press=show testId="show" height=30
+      iframe src=src load=loaded error=refused("guest") width=300 height=100 testId="guest"
+      iframe src="https://example.net/" error=refused("hidden") display="none" width=300 height=100
+      iframe src="https://example.com/" partition="persist:a" error=refused("tab") navigateerror=failed width=300 height=100
+      if open
+        iframe src="https://example.com/" error=refused("late") width=300 height=100
+      text heard testId="heard"
+"#;
+
+/// A host's turn: what no web view tells, then a paint.
+fn turn(p: &mut Presenter<()>) {
+    p.refuse_web_frames();
+    p.frame();
+}
+
+/// Where the host's engine does not run, each live frame hears `error`
+/// with the journal's reason in place of `load`: once for each allocation
+/// and `src`, displayed or not, and again only for a new `src`, a new mount
+/// or a replaced runner. A partitioned frame hears its `navigateerror`
+/// instead, and nothing is said before the host answers.
+#[test]
+fn a_frame_no_engine_shows_hears_error_once_for_each_source() {
+    const WHY: &str = "WebView2 is not installed";
+    let mut p = hosted_with(UNSHOWN);
+    turn(&mut p);
+    assert_eq!(heard(&p), "tab NotSupportedError;");
+    p.web_engine(Err(WHY.into()));
+    for _ in 0..3 {
+        turn(&mut p);
+    }
+    let mut want = format!("tab NotSupportedError;guest {WHY};hidden {WHY};");
+    assert_eq!(heard(&p), want);
+
+    // With no paint between, as in a window that cannot be seen.
+    for test_id in ["move", "show"] {
+        let (id, _) = node(&p, test_id);
+        p.tap(id).unwrap();
+        p.run_commands(|| ());
+        p.refuse_web_frames();
+    }
+    want += &format!("guest {WHY};late {WHY};");
+    assert_eq!(heard(&p), want);
+    turn(&mut p);
+    assert_eq!(heard(&p), want);
+
+    // The reload keeps the state and makes the frames anew.
+    p.reload(&contract::compile(UNSHOWN).unwrap().encode(), ())
+        .unwrap();
+    turn(&mut p);
+    turn(&mut p);
+    want += &format!("guest {WHY};hidden {WHY};tab NotSupportedError;late {WHY};");
+    assert_eq!(heard(&p), want);
+}
+
+/// A host that shows no frame says so to each one, a partitioned one too,
+/// once, whatever else asks for the frames between; frames an engine shows
+/// hear nothing of this.
+#[test]
+fn error_says_why_a_frame_shows_nothing_on_any_host() {
+    let plan = contract::compile(UNSHOWN).unwrap();
+    let (mut p, _) = Presenter::boot_with(
+        &plan.encode(),
+        (),
+        (400., 600.),
+        1.,
+        std::path::PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        turn(&mut p);
+        p.web_frames(1.);
+    }
+    let why = "this host has no web engine";
+    let want = format!("guest {why};hidden {why};tab {why};");
+    assert_eq!(heard(&p), want);
+
+    let mut p = hosted_with(UNSHOWN);
+    p.web_engine(Ok(()));
+    turn(&mut p);
+    turn(&mut p);
+    assert_eq!(heard(&p), "tab NotSupportedError;");
+}
+
+/// Three frames whose first shows a `src` the app can change.
+const SOURCES: &str = r#"component App
+  state heard = ""
+  state src = "app:/data/a.pdf"
+  state shown = true
+  action refused(name: string, message: string)
+    heard = heard + name + " " + message + ";"
+  action loaded
+    heard = heard + "load;"
+  action go(to: string)
+    src = to
+  action toggle
+    shown = not shown
+  view
+    column
+      button "Web" press=go("https://example.com/") testId="web" height=30
+      button "File" press=go("app:/data/a.pdf") testId="file" height=30
+      button "Toggle" press=toggle testId="toggle" height=30
+      if shown
+        iframe src=src load=loaded error=refused("one") width=300 height=100
+        iframe src="https://example.com/" load=loaded error=refused("two") width=300 height=100
+        iframe src="https://example.com/" load=loaded error=refused("three") width=300 height=100
+      text heard testId="heard"
+"#;
+
+/// One telling is one allocation showing one `src`: a `src` the engine
+/// gave its `load` or `error` is not told again when the engine stops, but
+/// the same `src` shown again after another is; two frames showing one
+/// `src` are each told; a `src` set to itself tells nothing; and frames
+/// that went and came back are new allocations.
+#[test]
+fn a_frame_is_told_once_for_each_source_it_shows() {
+    use exact_painted::presenter::WebFrameHeard::{Error, Load};
+    let mut p = hosted_with(SOURCES);
+    let press = |p: &mut Presenter<()>, test_id: &str| {
+        let (id, _) = node(p, test_id);
+        p.tap(id).unwrap();
+        p.run_commands(|| ());
+        turn(p);
+    };
+    let heard_from = |p: &mut Presenter<()>, index: usize, said| {
+        let frame = p.web_frames(1.).remove(index);
+        assert!(p.web_frame_heard(frame.view, frame.key, frame.session, said));
+        turn(p);
+    };
+    p.web_engine(Ok(()));
+    turn(&mut p);
+    heard_from(&mut p, 0, Error("app:/ is not served".into()));
+    press(&mut p, "web");
+    heard_from(&mut p, 0, Load);
+    heard_from(&mut p, 1, Load);
+    // The third frame's page has not loaded when the engine stops.
+    p.web_engine(Err("its web process ended".into()));
+    turn(&mut p);
+    let mut want = "one app:/ is not served;load;load;three its web process ended;".to_owned();
+    assert_eq!(heard(&p), want);
+
+    press(&mut p, "web");
+    assert_eq!(heard(&p), want);
+    press(&mut p, "file");
+    want += "one its web process ended;";
+    assert_eq!(heard(&p), want);
+
+    press(&mut p, "toggle");
+    press(&mut p, "toggle");
+    want += "one its web process ended;two its web process ended;three its web process ended;";
+    assert_eq!(heard(&p), want);
+
+    // A `src` told before and shown again after another is a new telling,
+    // though the engine has said nothing of it yet.
+    let mut p = hosted_with(SOURCES);
+    p.web_engine(Ok(()));
+    turn(&mut p);
+    heard_from(&mut p, 0, Error("app:/ is not served".into()));
+    press(&mut p, "web");
+    press(&mut p, "file");
+    p.web_engine(Err("its web process ended".into()));
+    turn(&mut p);
+    let want = "one app:/ is not served;one its web process ended;two its web process ended;three its web process ended;";
+    assert_eq!(heard(&p), want);
+
+    // The same with no telling between, only the host following the tree.
+    let mut p = hosted_with(SOURCES);
+    p.web_engine(Ok(()));
+    press(&mut p, "web");
+    heard_from(&mut p, 0, Load);
+    for test_id in ["file", "web"] {
+        let (id, _) = node(&p, test_id);
+        p.tap(id).unwrap();
+        p.run_commands(|| ());
+        p.web_frames(1.);
+    }
+    p.web_engine(Err("its web process ended".into()));
+    turn(&mut p);
+    let want =
+        "load;one its web process ended;two its web process ended;three its web process ended;";
+    assert_eq!(heard(&p), want);
+}
+
+/// A Linux presenter that was served no engine tells its frames why at its
+/// turn.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_turn_with_no_engine_served_tells_its_frames() {
+    let plan = contract::compile(UNSHOWN).unwrap();
+    let (mut p, _) = Presenter::boot_with(
+        &plan.encode(),
+        (),
+        (400., 600.),
+        1.,
+        std::path::PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    p.frame();
+    assert!(p.web_turn(true));
+    let why = "this host has no web engine";
+    assert_eq!(heard(&p), format!("guest {why};hidden {why};tab {why};"));
+}
+
+/// A frame's handler runs between the host's operations, never during a
+/// paint: a paint whose picture the display holds leaves the tree it
+/// painted, and the fallback the handler mounts shows in the next picture.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_frames_error_handler_runs_after_the_paint() {
+    let mut p = hosted_with(
+        r#"component App
+  state open = false
+  state fallback = ""
+  action show
+    open = true
+  action failed(message: string)
+    fallback = message
+  view
+    column
+      button "Show" press=show testId="show" height=30
+      if open and fallback == ""
+        iframe src="https://example.com/" error=failed width=300 height=100
+      if fallback != ""
+        text `Shown as text: ${fallback}` testId="fallback"
+"#,
+    );
+    p.web_engine(Err("WebView2 is not installed".into()));
+    turn(&mut p);
+    let (show, _) = node(&p, "show");
+    p.tap(show).unwrap();
+    p.run_commands(|| ());
+    let stamp = p.host().kernel().layout_stamp();
+    let painted = p.display_frame().expect("a picture");
+    assert_eq!(
+        p.host().kernel().layout_stamp().1,
+        stamp.1,
+        "a commit inside the paint"
+    );
+    assert!(p.host().kernel().find_by_test_id("fallback").is_empty());
+    assert!(p.display_complete(&painted));
+    p.refuse_web_frames();
+    assert!(p.display_frame().is_some());
+    let kernel = p.host().kernel();
+    let text = kernel
+        .node_by_key(kernel.find_by_test_id("fallback")[0])
+        .unwrap();
+    let text = text
+        .props
+        .str(exact_kernel::PropId::Text)
+        .unwrap_or_default();
+    assert_eq!(text, "Shown as text: WebView2 is not installed");
 }

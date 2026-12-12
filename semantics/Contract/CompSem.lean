@@ -87,7 +87,8 @@ def rootProgram (p : CProgram) : Program :=
       | .none => []) ++ p.localeStates ++ p.root.states,
     derives := p.root.derives, resources := p.resources,
     mutations := p.root.mutations, actions := (ownCallsComponent p.root).actions, tasks := p.root.tasks,
-    routes := p.routes, router := p.router, strings := p.strings, locale := p.locale }
+    routes := p.routes, router := p.router, strings := p.strings, locale := p.locale,
+    moduleEffects := p.moduleEffects }
 
 /-- What an evaluation reads: the root's names (`Env` over `rootProgram`)
 and the instances' states. -/
@@ -451,8 +452,8 @@ structure CVNode where
   children : List CVNode
   deriving Inhabited
 
-/-- A provided binding in force: its name and thunk. -/
-abbrev Provided := String × Expr × Frame × Locals
+/-- A provided or slot-exposed binding in force: its name, thunk, and origin site. -/
+abbrev Provided := String × Expr × Frame × Locals × ProvideSite
 
 /-- A `slot` component's fill: the nodes under the use, with the use
 site's frame, locals, providers and own fill. -/
@@ -484,7 +485,7 @@ def RCx.enter (cx : RCx) (node : Nat) (key : Value) (dup : Nat) : RCx :=
     tabs := cx.tabs.enter key dup }
 
 def nearest (x : String) (ps : List Provided) : Option (Expr × Frame × Locals) :=
-  lookupBind x ps.reverse
+  (ps.reverse.find? (·.1 == x)).map fun (_, e, f, ls, _) => (e, f, ls)
 
 def ctext (fuel : Nat) (ce : CEnv) (f : Frame) (ls : Locals) (tag : String) (pos : List Expr) :
     Result (Option String) :=
@@ -543,7 +544,17 @@ def csettleOwned (fuel : Nat) (cx : RCx) (C : CComponent) (f : Frame) (id : Inst
           | .none => pure true
           | .some g => do pure ((← ceval fuel ce f [] g) matches .bool true)
         if !isOpen then
-          let v := (lookup r.name s).getD (placeholderValue rp r)
+          let v ← match lookup r.name s with
+            | .some v => pure v
+            | .none =>
+              match C.placeholderResources.find? (·.name == r.name ++ "#else") with
+              | .some pr => do
+                let pargs ← evalList fuel { prog := rp, slots := [], now := cx.env.root.now } false [] pr.args
+                let pv ← cx.oracle.ask pr.source pargs pr.name
+                if !conforms rp pv pr.ty then
+                  throw (.refused s!"resource `{pr.name}` of the wrong shape")
+                pure pv
+              | .none => pure (placeholderValue rp r cx.env.root.resources)
           if (lookup r.name s).isNone || (lookup (ownedArgs r.name) s).isSome then changed := true
           s := (putSlot s r.name v).filter (·.1 != ownedArgs r.name)
         else
@@ -566,6 +577,7 @@ does. A local or state read remains a read even when its value is constant. -/
 def cliteral : Nat → CProgram → Frame → Locals → Expr → Expr
   | 0, _, _, _, e => e
   | fuel + 1, p, f, ls, .typed e _ => cliteral fuel p f ls e
+  | fuel + 1, p, f, ls, .template parts => .template (parts.map (cliteral fuel p f ls))
   | fuel + 1, p, f@(.inst c _ binds), ls, e@(.var x) =>
     if (lookup x ls).isSome then e else
       match p.component? c with
@@ -637,12 +649,23 @@ def crender : Nat → RCx → Locals → List CNode → Store → Result (List C
         let f := Frame.inst name path (ibinds ++ pbinds)
         let slots ← instSlots fuel cx C f path
         let slots ← csettleOwned fuel cx C f path slots
-        let cx' : RCx := { cx with
-          env := { cx.env with store := (path, slots) :: cx.env.store },
-          frame := f, comp := name, path, tabs := cx.tabs.splice,
-          provides := cx.provides ++ C.provides.map fun (x, e) => (x, e, f, []),
-          fill := if C.slot then Option.some (.mk fill cx.frame ls cx.provides cx.fill) else Option.none }
-        crender fuel cx' [] C.view (live ++ [(path, slots)])
+        let taken := (C.exposes.zipIdx.filter fun (b, i) =>
+          let site := b.site C.name true i
+          match cx.provides.reverse.find? (·.1 == b.name) with
+          | .some (_, _, _, _, supplierSite) => supplierSite != site
+          | .none => false).map (·.1.name)
+        if !taken.isEmpty then
+          .error (.refused s!"`{name}`'s `slot` lists {", ".intercalate (taken.map fun t => s!"`{t}`")}, already supplied")
+        else
+          let fillProvides := cx.provides ++ C.exposes.zipIdx.map fun (b, i) =>
+            (b.name, b.expr, f, [], b.site C.name true i)
+          let cx' : RCx := { cx with
+            env := { cx.env with store := (path, slots) :: cx.env.store },
+            frame := f, comp := name, path, tabs := cx.tabs.splice,
+            provides := cx.provides ++ C.provides.zipIdx.map fun (b, i) =>
+              (b.name, b.expr, f, [], b.site C.name false i),
+            fill := if C.slot then Option.some (.mk fill cx.frame ls fillProvides cx.fill) else Option.none }
+          crender fuel cx' [] C.view (live ++ [(path, slots)])
       | .children id =>
         match cx.fill with
         | .none => .error (.refused "`children` outside a `slot` component")
@@ -698,6 +721,7 @@ structure CConfig where
   timers : List Timer
   poisoned : Bool := false
   commands : List (String × List Value) := []
+  effects : List (String × List Value) := []
   /-- The `then`s armed, as `Contract.Config.armed`. -/
   armed : List (String × ArmedThen) := []
   /-- Persisted root states still at rest, as `Contract.Config.persistedRest`. -/
@@ -720,7 +744,8 @@ def renderRoot (p : CProgram) (slots : List (String × Value)) (st : Settled) (n
   let env : CEnv := { prog := p, root := rootEnv p slots st now, store := [] }
   crenderTabs fuel {
     env, prev, oracle, changedSource, frame := .root, comp := p.root.name, path := [],
-    provides := p.root.provides.map fun (x, e) => (x, e, .root, []),
+    provides := p.root.provides.zipIdx.map fun (b, i) =>
+      (b.name, b.expr, .root, [], b.site p.root.name false i),
     fill := .none, tabs := { opened := Tabs.visited (ctabIndex view), every } }
 
 /-- The declared type of an instance's state. -/
@@ -772,12 +797,13 @@ def crunAction (p : CProgram) (o : Oracle) (c : CConfig) (f : Frame) (name : Str
           match renderRoot p slots st c.now store c.view o.everyTab o with
           | .ok (view, live) =>
             ({ c with slots, settled := st, store := live, view,
-                      commands := c.commands ++ hostCommands fx.commands,
+                      commands := c.commands ++ hostCommands rp fx.commands,
+                      effects := c.effects ++ moduleEffectCommands rp fx.commands,
                       armed := armThens rp c.armed answered c.now,
                       persistedRest := keepRest c.persistedRest slots }, .ok)
           | .error e =>
             ({ c with slots, settled := st, store, poisoned := true,
-                      commands := c.commands ++ hostCommands fx.commands }, .poisoned e)
+                      commands := c.commands ++ hostCommands rp fx.commands }, .poisoned e)
 
 /-- Boot: the root's slots, its timers, settlement, then the root's view,
 every instance initialized as it first renders. -/
@@ -928,7 +954,7 @@ derives and resources, the commands, the view. -/
 def CConfig.toConfig (c : CConfig) : Config :=
   { slots := c.slots, settled := c.settled, store := [], view := c.view.map CVNode.toVNode,
     now := c.now, timers := c.timers, poisoned := c.poisoned, commands := c.commands,
-    armed := c.armed, persistedRest := c.persistedRest }
+    effects := c.effects, armed := c.armed, persistedRest := c.persistedRest }
 
 /-- `Contract.Observe.dispatchAt` for the unexpanded file: the work due by
 `c.now` first, then the event. -/
@@ -1013,13 +1039,14 @@ def crun (p : CProgram) (o : Oracle) (events : List Observe.ScriptEvent) : List 
   let mut o := o
   for e in events do
     let before := c.commands.length
+    let effectsBefore := c.effects.length
     o := e.oracle rp.resources o
     let (c', out) := match e, e.event with
       | .keyPress target key _ down up, _ => ckeyPress p o c target key down up
       | .answerSource source _ _, _ => csourceChanged p o c source
       | _, some event => cstep p o c event
       | _, none => cland p o c
-    acc := acc ++ Observe.lines rp e.label c'.toConfig out before
+    acc := acc ++ Observe.lines rp e.label c'.toConfig out before [] effectsBefore
     c := c'
     match out with
     | .poisoned _ => return acc

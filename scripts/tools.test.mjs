@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { digest, lockClosure, workspaceManifest } from './kept.mjs';
@@ -619,6 +619,13 @@ test.skipIf(process.platform === 'win32')('the gallery selects compilers against
     };
     assert.deepEqual((await preview({ EXACT_WEB_COMPILER: override }, () => debug)).result, ['set', override, override, target]);
     assert.deepEqual((await preview({ EXACT_WEB_COMPILER: '' }, () => debug)).result, ['set', debug, debug, target]);
+    // A stale explicit EXACT_WEB_COMPILER must not shadow the gallery's fresh lent copy (#1341 Astra 7 / Neon 4).
+    const staleOverride = debugCompiler(resolve(root, 'stale-override'), 'exact-web-js');
+    rmSync(depInfoOf(staleOverride));
+    const lentCopy = debugCompiler(resolve(root, 'lent'), 'exact-web-js');
+    assert.deepEqual((await preview({ EXACT_WEB_COMPILER: staleOverride }, () => lentCopy)).result, ['set', lentCopy, lentCopy, target]);
+    // Dev build flags prefer a fresh debug compiler over a lent host-dev copy (#1341 Astra 4).
+    assert.deepEqual((await preview({ RUSTFLAGS: '-g' }, () => lentCopy)).result, ['debug', null, debug, target]);
     assert.deepEqual((await preview()).result, ['set', null, m.bin('exact-web-js'), target]);
     assert.deepEqual((await preview({ RUSTFLAGS: '-g' })).result, ['debug', null, debug, target]);
     const receipt = resolve(dirname(m.bin('exact-web-js')), 'manifest.json');
@@ -767,4 +774,25 @@ test('an offline Cargo miss names this checkout\'s setup, and another failure ga
     `\n\`bun ${resolve(ROOT, 'scripts/exact.mjs')} setup\` fetches the crates this checkout locks`);
   assert.equal(offlineMiss('error: could not compile `exact-web-js`'), '');
   assert.equal(offlineMiss(undefined), '');
+});
+
+test('webCompiler pins the checkout toolchain, strips RUSTUP_TOOLCHAIN, and resolves relative CARGO_TARGET_DIR against the checkout', () => {
+  const scratch = mkdtempSync(resolve(tmpdir(), 'exact-web-compiler-pin-'));
+  try {
+    const result = spawnSync(process.execPath, ['-e', `
+      import { webCompiler } from ${JSON.stringify(pathToFileURL(resolve(ROOT, 'host/web-js/module.mjs')).href)};
+      const tool = webCompiler();
+      console.log(JSON.stringify({ cmd: tool.cmd, pre: tool.pre, toolchain: tool.env.RUSTUP_TOOLCHAIN ?? null, target: tool.env.CARGO_TARGET_DIR ?? null }));
+    `], {
+      cwd: scratch,
+      env: { ...process.env, CARGO_TARGET_DIR: 'target/rel-web-compiler-test', RUSTUP_TOOLCHAIN: 'nightly-2026-08-21', EXACT_TOOLS_ORIGIN: 'none', EXACT_WEB_COMPILER: '', RUSTUP_HOME: process.env.RUSTUP_HOME ?? resolve(homedir(), '.rustup'), HOME: scratch },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const out = JSON.parse(result.stdout.trim());
+    assert.equal(out.cmd, 'cargo');
+    assert.equal(out.pre[0], `+${pin}`);
+    assert.equal(out.toolchain, null);
+    assert.equal(out.target, resolve(ROOT, 'target/rel-web-compiler-test'));
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
 });

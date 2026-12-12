@@ -193,3 +193,113 @@ component App
     } finally { await browser.close(); server.stop(true); }
   });
 }, 120000);
+
+// expo/exact#2782: authored link roles survive refused literals, modal routes and reorder grips;
+// unauthored empty/bare links carry no `role="link"`; unusual literal and bound URLs match;
+// a menu link starting with no `href` projects `menuitem` once its `href` arrives.
+engineTest.chromium('link roles and unusual hrefs match across literal, bound, modal, grip and menu links', async () => {
+  await renderedPages(`routes nav
+  home "/" render=build
+
+component App
+  state url = "/ok"
+  state q = "http:?section=home"
+  state badV6 = "http://[a]/invalid"
+  state menuUrl = ""
+  state rows = ["a"]
+  action clearUrl
+    url = ""
+  action refuseUrl
+    url = "ftp://example.com/"
+  action restoreUrl
+    url = "/ok"
+  action fillMenu
+    menuUrl = "/open"
+  action moved(item: string, before: option<string>)
+    rows = rows
+  view
+    column navigationBack="root"
+      link testId="bare"
+        text "Bare"
+      link href="" testId="empty"
+        text "Empty"
+      link href="ftp://example.com/" role="link" testId="refused-authored"
+        text "Refused"
+      link href="http:?section=home" testId="lit-q"
+        text "LitQ"
+      link href=q testId="bound-q"
+        text "BoundQ"
+      link href="http://[a]/invalid" testId="lit-v6"
+        text "LitV6"
+      link href=badV6 testId="bound-v6"
+        text "BoundV6"
+      link href=url role="link" navigationKey="m1" navigationPresentation="modal" testId="modal-authored"
+        text "ModalA"
+      link href=url navigationKey="m2" navigationPresentation="modal" testId="modal-plain"
+        text "ModalP"
+      list id="rows" virtualized=true estimated-item-height=40 height=200 reorderGroup="cards" reorderdrop=moved testId="rows"
+        for item in rows key=item
+          row height=40
+            link href=url role="link" reorderFor="rows" testId="grip-authored"
+              text "GripA"
+            link href=url reorderFor="rows" testId="grip-plain"
+              text "GripP"
+      column role="menu"
+        link href=menuUrl testId="menu-link"
+          text "MenuLink"
+      button "Clear" press=clearUrl testId="clear"
+      button "Refuse" press=refuseUrl testId="refuse"
+      button "Restore" press=restoreUrl testId="restore"
+      button "Fill" press=fillMenu testId="fill"
+`, async (_, _html, dist) => {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req => {
+      const path = new URL(req.url).pathname;
+      return new Response(Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1))));
+    } });
+    const browser = await suiteBrowser();
+    try {
+      const page = await browser.newPage();
+      await page.goto(server.url.href);
+      // Activate runtime via a neutral click so host projections (dialog, grip, menu) and bound hrefs run.
+      await page.click('[data-testid="restore"]');
+      await page.waitForFunction(() => globalThis.exact?.journal?.some(l => l.endsWith('adopted the document')));
+      await page.waitForFunction(() => document.querySelector('[data-testid="grip-plain"]')?.getAttribute('role') === 'button');
+      const snap = () => page.evaluate(() => {
+        const one = tid => {
+          const el = document.querySelector(`[data-testid="${tid}"]`);
+          return [el.localName, el.getAttribute('href'), el.getAttribute('role'), el.getAttribute('target'), el.getAttribute('rel')];
+        };
+        return Object.fromEntries(['bare', 'empty', 'refused-authored', 'lit-q', 'bound-q', 'lit-v6', 'bound-v6',
+          'modal-authored', 'modal-plain', 'grip-authored', 'grip-plain', 'menu-link'].map(tid => [tid, one(tid)]));
+      });
+      const initial = await snap();
+      expect(initial.bare).toEqual(['button', null, null, null, null]);
+      expect(initial.empty).toEqual(['a', null, null, null, null]);
+      expect(initial['refused-authored']).toEqual(['a', null, 'link', null, null]);
+      // On http://127.0.0.1, literal and bound `http:?section=home` and `http://[a]/invalid` match identically.
+      expect(initial['lit-q']).toEqual(initial['bound-q']);
+      expect(initial['lit-v6']).toEqual(['a', null, null, null, null]);
+      expect(initial['bound-v6']).toEqual(['a', null, null, null, null]);
+      // Authored `role="link"` on modal route root and reorder grip is never overwritten; unauthored gets dialog/button.
+      expect(initial['modal-authored'][2]).toBe('link');
+      expect(initial['modal-plain'][2]).toBe('dialog');
+      expect(initial['grip-authored'][2]).toBe('link');
+      expect(initial['grip-plain'][2]).toBe('button');
+      expect(initial['menu-link']).toEqual(['a', null, null, null, null]);
+      // Transitions: empty -> refused -> valid keep roles intact on modal/grip links.
+      const press = tid => page.evaluate(id => document.querySelector(`[data-testid="${id}"]`).click(), tid);
+      for (const btn of ['clear', 'refuse', 'restore']) {
+        await press(btn);
+        const s = await snap();
+        expect(s['modal-authored'][2], btn).toBe('link');
+        expect(s['modal-plain'][2], btn).toBe('dialog');
+        expect(s['grip-authored'][2], btn).toBe('link');
+        expect(s['grip-plain'][2], btn).toBe('button');
+      }
+      // Menu link starting empty becomes `menuitem` once its `href` arrives.
+      await press('fill');
+      await page.waitForFunction(() => document.querySelector('[data-testid="menu-link"]')?.getAttribute('role') === 'menuitem');
+      expect((await snap())['menu-link']).toEqual(['a', '/open', 'menuitem', null, null]);
+    } finally { await browser.close(); server.stop(true); }
+  });
+}, 120000);

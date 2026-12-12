@@ -21,6 +21,8 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
@@ -137,13 +139,24 @@ class SurfacesBarAppearanceTest {
         closeDialog(surfaces)
     }
 
+    /** exact2's side of an alert's window: what the shell tells it ([Native.surface]). */
+    @Implements(Native::class, isInAndroidSdk = false)
+    class Told {
+        companion object {
+            val surface = ArrayList<Int>()
+            @JvmStatic @Implementation fun __staticInitializer__() {}
+            @JvmStatic @Implementation fun surface(serial: Int, what: Int, x: Float, y: Float, tool: Int) { surface += what }
+        }
+    }
+
     @Test
-    @Config(sdk = [33], manifest = Config.NONE)
-    fun alertDialogHandlesOutsideTapAccordingToFlagsAndAdoptsLateChrome() {
+    @Config(sdk = [33], manifest = Config.NONE, shadows = [Told::class])
+    fun alertDialogAsksExactOnAnOutsideTapAndAdoptsLateChrome() {
         assertEquals(33, Build.VERSION.SDK_INT)
+        Told.surface.clear()
         val (activity, surfaces) = makeActivity()
 
-        // Open before first chrome with OUTSIDE_DISMISSES off -> outside tap must NOT dismiss.
+        // Open before first chrome: an outside press alone asks nothing.
         val modal = openDialog(surfaces, Surfaces.BACK_DISMISSES)
         val modalBackdrop = modal.window!!.decorView.findViewById<ViewGroup>(android.R.id.content).getChildAt(0)
         val down = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 5f, 5f, 0)
@@ -157,59 +170,62 @@ class SurfacesBarAppearanceTest {
         val status = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
         assertEquals(status, modal.window!!.insetsController!!.systemBarsAppearance and status)
         closeDialog(surfaces)
+        assertEquals(emptyList<Int>(), Told.surface)
 
-        // Open with OUTSIDE_DISMISSES -> tapping outside pane cancels and closes, while tapping inside pane stays open.
-        val cancellable = openDialog(surfaces, Surfaces.BACK_DISMISSES or Surfaces.OUTSIDE_DISMISSES)
-        val cancelBackdrop = cancellable.window!!.decorView.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as FrameLayout
-        cancelBackdrop.measure(
-            View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY),
-        )
-        cancelBackdrop.layout(0, 0, 360, 640)
-        // Intercept Pane's touch before JNI Exact.surface while still exercising FrameLayout hit-testing.
-        var insideHits = 0
-        cancelBackdrop.getChildAt(0).setOnTouchListener { _, event ->
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) insideHits++
-            true
+        // A complete tap outside the pane asks exact2 whatever the flags said when the window opened, as `closedby`
+        // may change while it is open: exact2 runs the dialog's `cancel` and closes the window unless that refuses.
+        for (flags in listOf(Surfaces.BACK_DISMISSES, Surfaces.BACK_DISMISSES or Surfaces.OUTSIDE_DISMISSES)) {
+            val dialog = openDialog(surfaces, flags)
+            val backdrop = dialog.window!!.decorView.findViewById<ViewGroup>(android.R.id.content).getChildAt(0) as FrameLayout
+            backdrop.measure(
+                View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(640, View.MeasureSpec.EXACTLY),
+            )
+            backdrop.layout(0, 0, 360, 640)
+            // Intercept Pane's touch before JNI Exact.surface while still exercising FrameLayout hit-testing.
+            var insideHits = 0
+            backdrop.getChildAt(0).setOnTouchListener { _, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) insideHits++
+                true
+            }
+            // Center (180, 320) hits the centered 280x180 pane and asks nothing.
+            val insideDown = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 180f, 320f, 0)
+            val insideUp = MotionEvent.obtain(0, 10, MotionEvent.ACTION_UP, 180f, 320f, 0)
+            assertTrue(backdrop.dispatchTouchEvent(insideDown))
+            assertTrue(backdrop.dispatchTouchEvent(insideUp))
+            insideDown.recycle()
+            insideUp.recycle()
+            assertEquals(1, insideHits)
+
+            // Outside press alone, outside-to-inside release, or canceled outside press asks nothing.
+            val dragDown = MotionEvent.obtain(0, 20, MotionEvent.ACTION_DOWN, 5f, 5f, 0)
+            val dragUpInside = MotionEvent.obtain(0, 30, MotionEvent.ACTION_UP, 180f, 320f, 0)
+            assertTrue(backdrop.dispatchTouchEvent(dragDown))
+            assertTrue(backdrop.dispatchTouchEvent(dragUpInside))
+            dragDown.recycle()
+            dragUpInside.recycle()
+            val cancelDown = MotionEvent.obtain(0, 40, MotionEvent.ACTION_DOWN, 5f, 5f, 0)
+            val cancelEvent = MotionEvent.obtain(0, 50, MotionEvent.ACTION_CANCEL, 5f, 5f, 0)
+            assertTrue(backdrop.dispatchTouchEvent(cancelDown))
+            assertTrue(backdrop.dispatchTouchEvent(cancelEvent))
+            cancelDown.recycle()
+            cancelEvent.recycle()
+            assertEquals(emptyList<Int>(), Told.surface)
+
+            // Complete outside tap (DOWN + UP outside pane) asks, and the window stays for exact2 to close.
+            val tapDown = MotionEvent.obtain(0, 60, MotionEvent.ACTION_DOWN, 5f, 5f, 0)
+            val tapUp = MotionEvent.obtain(0, 70, MotionEvent.ACTION_UP, 5f, 5f, 0)
+            assertTrue(backdrop.dispatchTouchEvent(tapDown))
+            assertTrue(backdrop.dispatchTouchEvent(tapUp))
+            tapDown.recycle()
+            tapUp.recycle()
+            assertEquals(1, insideHits)
+            assertEquals("flags $flags", listOf(Surfaces.OUTSIDE), Told.surface)
+            assertTrue(dialog.isShowing)
+            Told.surface.clear()
+            closeDialog(surfaces)
+            assertFalse(dialog.isShowing)
         }
-        // Center (180, 320) hits the centered 280x180 pane and must NOT dismiss.
-        val insideDown = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 180f, 320f, 0)
-        val insideUp = MotionEvent.obtain(0, 10, MotionEvent.ACTION_UP, 180f, 320f, 0)
-        assertTrue(cancelBackdrop.dispatchTouchEvent(insideDown))
-        assertTrue(cancelBackdrop.dispatchTouchEvent(insideUp))
-        insideDown.recycle()
-        insideUp.recycle()
-        assertEquals(1, insideHits)
-        assertTrue(cancellable.isShowing)
-
-        // Outside press alone, outside-to-inside release, or canceled outside press must NOT dismiss.
-        val dragDown = MotionEvent.obtain(0, 20, MotionEvent.ACTION_DOWN, 5f, 5f, 0)
-        val dragUpInside = MotionEvent.obtain(0, 30, MotionEvent.ACTION_UP, 180f, 320f, 0)
-        assertTrue(cancelBackdrop.dispatchTouchEvent(dragDown))
-        assertTrue(cancellable.isShowing)
-        assertTrue(cancelBackdrop.dispatchTouchEvent(dragUpInside))
-        assertTrue(cancellable.isShowing)
-        dragDown.recycle()
-        dragUpInside.recycle()
-
-        val cancelDown = MotionEvent.obtain(0, 40, MotionEvent.ACTION_DOWN, 5f, 5f, 0)
-        val cancelEvent = MotionEvent.obtain(0, 50, MotionEvent.ACTION_CANCEL, 5f, 5f, 0)
-        assertTrue(cancelBackdrop.dispatchTouchEvent(cancelDown))
-        assertTrue(cancelBackdrop.dispatchTouchEvent(cancelEvent))
-        assertTrue(cancellable.isShowing)
-        cancelDown.recycle()
-        cancelEvent.recycle()
-
-        // Complete outside tap (DOWN + UP outside pane) cancels the dialog.
-        val tapDown = MotionEvent.obtain(0, 60, MotionEvent.ACTION_DOWN, 5f, 5f, 0)
-        val tapUp = MotionEvent.obtain(0, 70, MotionEvent.ACTION_UP, 5f, 5f, 0)
-        assertTrue(cancelBackdrop.dispatchTouchEvent(tapDown))
-        assertTrue(cancellable.isShowing)
-        assertTrue(cancelBackdrop.dispatchTouchEvent(tapUp))
-        tapDown.recycle()
-        tapUp.recycle()
-        assertEquals(1, insideHits)
-        assertFalse(cancellable.isShowing)
     }
 
     @Test

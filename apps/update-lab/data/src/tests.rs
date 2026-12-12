@@ -117,3 +117,45 @@ fn replacement_carries_the_real_labs_counter_note_and_clock() {
         runner.act("runRust", vec![]).unwrap();
     }
 }
+
+#[test]
+fn compose_probe_names_rust_for_variant_and_js_only_replacement() {
+    struct VariantJs(String);
+    impl DataSource for VariantJs {
+        fn app_id(&self) -> &str {
+            &self.0
+        }
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn replacement(&self, _: &[u8], _: &str, _: Vec<u8>) -> Result<Self, DataError> {
+            Ok(Self(self.0.clone()))
+        }
+    }
+    let variant = "com.exact.updatelab.beta";
+    let mut current = compose_probe(VariantJs(variant.into()), Placement::Main, Some(APP));
+    assert_eq!(current.app_id(), variant);
+    let args = [Value::Number(7.0)];
+    let before = current.query("rustProbe", &args).unwrap();
+    let mut next = current
+        .replacement(&[1], r#"{"kind":"javascript"}"#, vec![2])
+        .expect("JS-only replacement retains embedded Probe under a variant");
+    next.activate().unwrap();
+    assert_eq!(next.app_id(), variant);
+    assert_eq!(next.query("rustProbe", &args).unwrap(), before);
+}
+
+#[test]
+#[should_panic(expected = "share an identity")]
+fn compose_probe_refuses_unrelated_app_identity() {
+    struct OtherJs;
+    impl DataSource for OtherJs {
+        fn app_id(&self) -> &str {
+            "com.example.other"
+        }
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+    }
+    let _ = compose_probe(OtherJs, Placement::Main, None);
+}

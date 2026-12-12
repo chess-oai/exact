@@ -1,6 +1,6 @@
 import { test, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { createDocument } from './dom.js';
@@ -8,6 +8,7 @@ import { webCompiler } from './module.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { engineTests } from '../../scripts/coverage.mjs';
 import { stageRuntime } from '../web/tests/stand-ins.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const engineTest = await engineTests(['chromium']);
 // The runtime modules every staged test here runs for real; `stageRuntime` stands in for the rest. A module one of
@@ -168,6 +169,19 @@ async function withRenderRuntime(run) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+// A release build's table keeps a dropped action's row (`!`), and a lazy module's action (`^`, declared after the
+// entry's) names its own row: either way the next action in order takes its own name, and a trap names the row of the
+// one that ran (actions.rs).
+test('named actions keep their rows past dropped and out-of-order ones', async () => withRenderRuntime(async (doc, { namedActions, commit }) => {
+  const said = [], trap = new Error('trap');
+  const act = namedActions('! press#* ^lazy#* hover*', (x, label) => { said.push(label); throw x; });
+  const press = act(() => { throw trap; });
+  const hover = act(() => { throw trap; });
+  const lazy = act(() => { throw trap; }, undefined, 0, undefined, 2);
+  for (const a of [hover, lazy, press]) commit(() => a(), 'action');
+  expect(said).toEqual(['action "hover"', 'action "lazy#2"', 'action "press#1"']);
+}));
 
 // A static `style` (a presence's custom properties, a symbol's inline rows) is an attribute the compiler emits.
 test('a static style attribute renders', async () => withRenderRuntime((doc, { h }) => {
@@ -546,10 +560,12 @@ test('onFocus follows replaced Markdown editor and onClipboard stores original-e
     };
     let focused = 0;
     onFocus(textarea, 'focus', () => { focused++; }, (t, fn) => textarea.addEventListener(t, fn));
-    listeners.focus[0]();
+    listeners.focus[0]({ target: {} });
+    expect(focused).toBe(0);
+    listeners.focus[0]({ target: textarea });
     expect(focused).toBe(1);
     textarea._exactEditor.isConnected = false;
-    listeners.focus[0]();
+    listeners.focus[0]({ target: textarea });
     expect(focused).toBe(1);
 
     let pastedText = null, stopped = false;
@@ -679,7 +695,9 @@ component App
     });
     expect(plain.status, plain.stdout + plain.stderr).toBe(0);
     expect(plain.stdout).toContain('1 Markdown sources compiled');
-    expect(readFileSync(resolve(outPlain, 'index.html'), 'utf8')).toContain('<script type="application/vnd.exact.markdown">');
+    const plainMd = JSON.parse(readFileSync(resolve(outPlain, 'routes.json'), 'utf8')).files['markdown-data.js'];
+    expect(plainMd).toMatch(/^markdown-data-[A-Za-z0-9_-]{8}\.js$/);
+    expect(readFileSync(resolve(outPlain, 'index.html'), 'utf8')).toContain(`<meta name="exact-markdown" content="./${plainMd}">`);
 
     // Case 2: 3D keyframes + computed SVG animations + markdown under `--render js` exercises dom.js animationName parsing.
     writeFileSync(resolve(dir, 'app.contract'), `routes nav
@@ -711,8 +729,11 @@ component App
     });
     expect(built.status, built.stdout + built.stderr).toBe(0);
     expect(built.stdout).toContain('1 Markdown sources compiled');
+    const mdFile = JSON.parse(readFileSync(resolve(out, 'routes.json'), 'utf8')).files['markdown-data.js'];
+    expect(mdFile).toMatch(/^markdown-data-[A-Za-z0-9_-]{8}\.js$/);
     const html = readFileSync(resolve(out, 'index.html'), 'utf8');
-    expect(html).toContain('<script type="application/vnd.exact.markdown">');
+    expect(html).toContain(`<meta name="exact-markdown" content="./${mdFile}">`);
+    expect(html).not.toContain('<script type="application/vnd.exact.markdown">');
     expect(html).toContain('animation:fade 200ms both');
     // Verify the runtime SVG spatial-rotation guard itself executes in dom.js and refuses spatial keyframes.
     const serverBundle = readFileSync(resolve(out, '.gen/app.js'), 'utf8');

@@ -69,9 +69,26 @@ fn pushed_block<'a>(body: &'a [Stmt], nav: &str, scope: &mut Bound<'a>, out: &mu
                 otherwise,
                 ..
             } => {
-                selects(cond, nav, scope, out);
-                pushed_block(then, nav, scope, out);
-                pushed_block(otherwise, nav, scope, out);
+                let (mut cond, mut then, mut otherwise) =
+                    (cond, then.as_slice(), otherwise.as_slice());
+                loop {
+                    selects(cond, nav, scope, out);
+                    pushed_block(then, nav, scope, out);
+                    if let [Stmt::If {
+                        cond: nc,
+                        then: nt,
+                        otherwise: no,
+                        ..
+                    }] = otherwise
+                    {
+                        cond = nc;
+                        then = nt.as_slice();
+                        otherwise = no.as_slice();
+                    } else {
+                        pushed_block(otherwise, nav, scope, out);
+                        break;
+                    }
+                }
             }
             Stmt::Match {
                 subject,

@@ -92,8 +92,42 @@ fn focus_handlers_stop_before_the_outer_wrapper() {
     }
     assert_eq!(
         log(&p),
-        "stopped:stopA;stopped:stopA;stopped:stopB;stopped:stopB;"
+        "stopped:stopA;stopped:stopA:within;stopped:stopB:within;stopped:stopB;"
     );
+}
+
+/// #2782: `within` is read as `focusin` reaches the listener, after the `blur`
+/// that removed the field focus left, as the DOM's `contains` is.
+#[test]
+fn a_field_its_blur_removes_is_inside_nothing_by_focusin() {
+    let source = r#"component App
+  state editing = true
+  state log = ""
+  action stop
+    editing = false
+  action entered(e: FocusEvent)
+    log = `${log}in:${match e.relatedTarget { case some(id) => id, case none => "-" }}:${e.within};`
+  view
+    column focusin=entered width=200
+      if editing
+        input id="a" testId="a" blur=stop height=32
+      input id="b" testId="b" height=32
+      text log testId="log" height=20
+"#;
+    let (mut p, error) = Presenter::boot_with(
+        &contract::compile(source).unwrap().encode(),
+        (),
+        (400., 400.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.tap(id(&p, "a")).unwrap();
+    p.tap(id(&p, "b")).unwrap();
+    assert!(p.host().kernel().find_by_test_id("a").is_empty());
+    assert_eq!(log(&p), "in:-:false;in:a:false;");
 }
 
 #[test]

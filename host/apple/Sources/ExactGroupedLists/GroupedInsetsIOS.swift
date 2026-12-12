@@ -20,11 +20,14 @@ extension GroupedCollectionView {
         if let r = references[2] { section.supplementaryContentInsetsReference = r }
     }
 
+    /// UIKit's default `contentInsetsReference` for a compositional layout configuration (LLP 1123 D15).
+    static let defaultLayoutInsetsReference = UICollectionViewCompositionalLayoutConfiguration().contentInsetsReference
+
     /// Gives the layout the region its content is inset from, UIKit's default again where the
     /// list stops saying one; whether it changed.
     func referLayoutInsets(_ reference: UIContentInsetsReference?) -> Bool {
         guard let layout = collectionViewLayout as? UICollectionViewCompositionalLayout else { return false }
-        let want = reference ?? .automatic
+        let want = reference ?? Self.defaultLayoutInsetsReference
         guard layout.configuration.contentInsetsReference != want else { return false }
         let configuration = layout.configuration
         configuration.contentInsetsReference = want

@@ -207,3 +207,31 @@ fn apple_metadata_advice_emits_the_key_on_the_named_bundle() {
     );
     print!("{output}");
 }
+
+#[test]
+fn auth_callback_loopback_hosts_claim_no_webcredentials_domain() {
+    use serde_json::json;
+    let dir = super::tests::app(&[("en", "{}")]);
+    let loopbacks = [
+        "https://LOCALHOST/cb",
+        "https://[0:0:0:0:0:0:0:1]/cb",
+        "https://127.1/cb",
+        "https://localhost./cb",
+        "https://u@[::1]/cb",
+    ];
+    let mut lb = super::tests::compat(
+        &loopbacks
+            .iter()
+            .map(|u| format!("auth.callback {u}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    super::derive(&dir.0, "ios", None, &mut lb).unwrap();
+    assert_eq!(lb.reach["auth"]["associatedDomains"], json!([]));
+    let mut live = super::tests::compat("auth.callback https://u@app.example/cb");
+    super::derive(&dir.0, "ios", None, &mut live).unwrap();
+    assert_eq!(
+        live.reach["auth"]["associatedDomains"],
+        json!(["webcredentials:app.example"])
+    );
+}

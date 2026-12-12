@@ -40,6 +40,7 @@ pub(crate) fn location<D: DataSource + 'static, F: Fn() -> D>(
             delivery,
             None,
             tables,
+            shell,
         )
     };
     let kernel = match render(Projection::Kernel) {
@@ -73,13 +74,15 @@ fn documents(kernel: &Rendered, direct: &Rendered) -> Option<String> {
     // View ids follow the order answers landed in, which two renders need
     // not share; nobody keeps them on these pages ([`Ids::Any`]).
     let (kr, dr) = (without_ids(&k.root), without_ids(&d.root));
+    let (kh, dh) = (without_ids(&k.held), without_ids(&d.held));
     // The clock the page read, which two renders read at different times.
     let (kc, dc) = (
         without_clock(&kernel.checkpoint),
         without_clock(&direct.checkpoint),
     );
-    let fields: [(&str, &str, &str); 6] = [
+    let fields: [(&str, &str, &str); 7] = [
         ("root", &kr, &dr),
+        ("held", &kh, &dh),
         ("head", &kernel.head, &direct.head),
         ("checkpoint", &kc, &dc),
         ("keyframes", &k.keyframes, &d.keyframes),

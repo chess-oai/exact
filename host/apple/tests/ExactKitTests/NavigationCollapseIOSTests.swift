@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactFrameHealth
 @testable import ExactNavigation
 import ExactGroupedLists
 
@@ -812,7 +813,7 @@ final class NavigationCollapseIOSTests: XCTestCase {
         session.clock = nil
         let agent = Agent(session: session)
         let feed = try node(session, "feed"), scroll = try XCTUnwrap(feed.scroll)
-        let health = session.frameHealth
+        let health = session.health
         XCTAssertEqual(health.setAgentCapture("start")["capture"] as? Bool, true)
         health.beginScroll(scroll, session: session)
         let native = try XCTUnwrap(health.nativeHealth)
@@ -1008,12 +1009,19 @@ final class NavigationCollapseIOSTests: XCTestCase {
         let route = try XCTUnwrap(navigation.activeRoute)
         host.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 84)
         host.view.layoutIfNeeded()
-        // The route's content root clears an app's own side inset, and its scroller reaches across it and takes it as
-        // its content inset, as UIKit's own table spans the band with an 84-point inset (LLP 1123 D13)
+        // The route's content root clears an app's own side inset, and its cross-passing vertical scroller reaches
+        // across the band while clearing the 84-point right side in layout (`consumedBand`) with zero horizontal
+        // `contentInset` and no sideways range (LLP 1123 D13)
         until("the route clears the side inset") { (session.presenter.owners.ownerCleared[route.node.id]?.right ?? 0) >= 83.5 }
-        until("the scroller takes the band as its inset") { abs(sv.adjustedContentInset.right - 84) < 0.5 }
+        until("the scroller clears the right side band in layout") { abs(sv.consumedBand[1] - 84) < 0.5 }
         XCTAssertEqual(sv.adjustedContentInset.left, 0, accuracy: 0.5)
+        XCTAssertEqual(sv.adjustedContentInset.right, 0, accuracy: 0.5)
+        XCTAssertTrue(sv.automaticallyAdjustsScrollIndicatorInsets, "UIKit places the indicator over the side band it supplies")
+        XCTAssertEqual(sv.verticalScrollIndicatorInsets, .zero)
         XCTAssertLessThanOrEqual(sv.contentSize.width + sv.adjustedContentInset.left + sv.adjustedContentInset.right, sv.bounds.width + 0.5, "no sideways range")
+        let homeTop = try node(session, "home-top")
+        let win = try XCTUnwrap(window)
+        XCTAssertLessThanOrEqual(homeTop.convert(homeTop.bounds, to: win).maxX, win.bounds.maxX - 84 + 0.5, "content clears the right side band")
         XCTAssertGreaterThan(sv.adjustedContentInset.top, 0, "inset under the bar")
     }
 

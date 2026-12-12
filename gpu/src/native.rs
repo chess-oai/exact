@@ -604,6 +604,11 @@ pub fn readback(id: u32, width: f32, height: f32, scale: f32, now_ms: f64, out: 
     capture(id, width, height, scale, now_ms, Some(out))
 }
 
+/// A canvas's raster scale relative to device pixels ([`Module::render_scale`]).
+pub fn render_scale(id: u32) -> f32 {
+    with(|m| m.render_scale(id)).unwrap_or(1.0)
+}
+
 pub use crate::readback::{capture, enable_frame_samples, sampled_frame};
 
 /// Current instance policy: bit 0 promises alpha one; bit 1 requests SDR;
@@ -1173,6 +1178,10 @@ macro_rules! module {
             let Some(out) = (unsafe { $crate::native::bytes_mut("gpu_readback", out, len) }) else { return 1 };
             $crate::native::readback(id, width, height, scale, now_ms, out)
         }
+
+        /// Raster scale relative to device pixels; finite in (0, 1], else 1.
+        #[no_mangle]
+        pub extern "C" fn gpu_render_scale(id: u32) -> f32 { $crate::native::render_scale(id) }
 
         /// Present a canvas between CPU UI layers. The HWND outlives this attachment.
         /// # Safety

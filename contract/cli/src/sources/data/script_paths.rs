@@ -9,6 +9,21 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+/// How a script named an import, used to pick `import` vs `require` in
+/// `package.json` `imports` conditions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImportKind {
+    Import,
+    Require,
+}
+
+/// What a script specifier resolved to inside the captured app, or a package
+/// name produced by `package.json` `imports`.
+pub(super) enum ResolvedImport {
+    File(PathBuf),
+    Package(String),
+}
+
 /// The captured layout of one app. A captured path starts with the app's
 /// root, and a mounted file's is under its mount's name, so its relative
 /// imports resolve as they do in the bake's stage.
@@ -76,6 +91,103 @@ impl ScriptPaths {
         self.ts_file(&lexical(&file.parent()?.join(spec)))
     }
 
+    /// The file or package a `#...` `package.json` `imports` entry resolves
+    /// `spec` to from `file`'s nearest enclosing `package.json`.
+    pub(super) fn package_import(
+        &self,
+        file: &Path,
+        spec: &str,
+        kind: ImportKind,
+    ) -> Option<ResolvedImport> {
+        if !spec.starts_with('#') {
+            return None;
+        }
+        let mut dir = file.parent()?;
+        while dir.starts_with(&self.app) {
+            let manifest = dir.join("package.json");
+            if let Some(source) = self
+                .source(&manifest)
+                .filter(|s| crate::observed_is_file(s))
+            {
+                let json: Value =
+                    serde_json::from_str(&crate::observed_read_to_string(&source).ok()?).ok()?;
+                let imports = json.get("imports")?.as_object()?;
+                let (value, wildcard) = imports.get(spec).map(|v| (v, None)).or_else(|| {
+                    imports
+                        .iter()
+                        .filter_map(|(key, value)| {
+                            if key.matches('*').count() != 1 {
+                                return None;
+                            }
+                            let (prefix, suffix) = key.split_once('*')?;
+                            if spec.len() < prefix.len() + suffix.len() {
+                                return None;
+                            }
+                            let matched = spec.strip_prefix(prefix)?.strip_suffix(suffix)?;
+                            Some(((prefix.len(), key.len()), value, matched))
+                        })
+                        .max_by_key(|(rank, _, _)| *rank)
+                        .map(|(_, value, matched)| (value, Some(matched)))
+                })?;
+                return self.resolve_import_target(dir, value, wildcard, kind, 0);
+            }
+            dir = dir.parent()?;
+        }
+        None
+    }
+
+    fn resolve_import_target(
+        &self,
+        dir: &Path,
+        value: &Value,
+        wildcard: Option<&str>,
+        kind: ImportKind,
+        depth: usize,
+    ) -> Option<ResolvedImport> {
+        if depth >= 8 {
+            return None;
+        }
+        match value {
+            Value::String(raw) => {
+                let target = match wildcard {
+                    Some(matched) => raw.replacen('*', matched, 1),
+                    None => raw.clone(),
+                };
+                if target.starts_with('.') {
+                    self.ts_file(&lexical(&dir.join(target)))
+                        .map(ResolvedImport::File)
+                } else if !target.is_empty()
+                    && !target.starts_with("exact:")
+                    && !target.starts_with("node:")
+                {
+                    Some(ResolvedImport::Package(target))
+                } else {
+                    None
+                }
+            }
+            Value::Array(items) => items
+                .iter()
+                .find_map(|item| self.resolve_import_target(dir, item, wildcard, kind, depth + 1)),
+            Value::Object(map) => {
+                let kind_cond = match kind {
+                    ImportKind::Import => "import",
+                    ImportKind::Require => "require",
+                };
+                for cond in ["browser", kind_cond, "default"] {
+                    if let Some(sub) = map.get(cond) {
+                        if let Some(hit) =
+                            self.resolve_import_target(dir, sub, wildcard, kind, depth + 1)
+                        {
+                            return Some(hit);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     /// The file `tsconfig.json` maps a specifier that is not relative to. The
     /// key that spells the specifier is used, or else the wildcard key with
     /// the longest prefix and, on a tie, the longer key. Its candidates are
@@ -113,37 +225,117 @@ impl ScriptPaths {
     }
 
     /// The file an import of `base` names: as written, with a TypeScript or
-    /// JavaScript extension, as a directory's index, or a `.js` or `.mjs`
-    /// name for the `.ts` or `.tsx` file it is emitted from.
+    /// JavaScript extension, an emitted `.js`/`.jsx`/`.mjs`/`.cjs` extension
+    /// alias, a directory's `package.json` `browser`/`module`/`main` entry, or
+    /// a directory's index, applying an enclosing `package.json` `browser` map.
     fn ts_file(&self, base: &Path) -> Option<PathBuf> {
+        self.ts_file_inner(base, 0)
+    }
+
+    fn ts_file_inner(&self, base: &Path, depth: usize) -> Option<PathBuf> {
+        if depth >= 6 {
+            return None;
+        }
         let text = base.to_string_lossy();
         let mut candidates: Vec<PathBuf> = [
-            "",
-            ".ts",
-            ".tsx",
-            ".mts",
-            ".js",
-            ".mjs",
-            "/index.ts",
-            "/index.js",
+            "", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
         ]
         .iter()
-        .map(|e| match e.strip_prefix('/') {
-            Some(index) => base.join(index),
-            None => PathBuf::from(format!("{text}{e}")),
-        })
+        .map(|e| PathBuf::from(format!("{text}{e}")))
         .collect();
-        let stem = text
-            .strip_suffix(".mjs")
-            .or_else(|| text.strip_suffix(".js"));
-        candidates.extend(
-            stem.into_iter()
-                .flat_map(|s| [format!("{s}.ts"), format!("{s}.tsx")])
-                .map(PathBuf::from),
-        );
-        candidates
-            .into_iter()
-            .find(|path| self.source(path).is_some_and(|source| source.is_file()))
+        for (from, to) in [
+            (".js", &[".ts", ".tsx"][..]),
+            (".jsx", &[".tsx"][..]),
+            (".mjs", &[".mts"][..]),
+            (".cjs", &[".cts"][..]),
+        ] {
+            if let Some(stem) = text.strip_suffix(from) {
+                candidates.extend(to.iter().map(|ext| PathBuf::from(format!("{stem}{ext}"))));
+            }
+        }
+        if let Some(hit) = candidates.into_iter().find(|path| {
+            self.source(path)
+                .is_some_and(|s| crate::observed_is_file(&s))
+        }) {
+            return self.browser_alias(hit, depth);
+        }
+        // Directory `package.json` `mainFields` (`browser`, `module`, `main`),
+        // matching `moduleResolution` in `js/bake/src/__exact_env.mjs`.
+        let manifest = base.join("package.json");
+        if let Some(source) = self
+            .source(&manifest)
+            .filter(|s| crate::observed_is_file(s))
+        {
+            if let Ok(text) = crate::observed_read_to_string(&source) {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
+                    for field in ["browser", "module", "main"] {
+                        if let Some(entry) = map.get(field).and_then(Value::as_str) {
+                            let target = lexical(&base.join(entry));
+                            if target != base {
+                                if let Some(hit) = self.ts_file_inner(&target, depth + 1) {
+                                    return Some(hit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for index in [
+            "index.ts",
+            "index.tsx",
+            "index.mts",
+            "index.cts",
+            "index.js",
+            "index.jsx",
+            "index.mjs",
+            "index.cjs",
+        ] {
+            let candidate = base.join(index);
+            if self
+                .source(&candidate)
+                .is_some_and(|s| crate::observed_is_file(&s))
+            {
+                return self.browser_alias(candidate, depth);
+            }
+        }
+        None
+    }
+
+    /// Apply a nearest enclosing `package.json` `"browser": { "./a": "./b" }`
+    /// file alias, or drop the file when mapped to `false`.
+    fn browser_alias(&self, hit: PathBuf, depth: usize) -> Option<PathBuf> {
+        let mut dir = hit.parent()?;
+        while dir.starts_with(&self.app) {
+            let manifest = dir.join("package.json");
+            if let Some(source) = self
+                .source(&manifest)
+                .filter(|s| crate::observed_is_file(s))
+            {
+                if let Ok(text) = crate::observed_read_to_string(&source) {
+                    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) {
+                        if let Some(Value::Object(browser)) = map.get("browser") {
+                            if let Ok(rel) = hit.strip_prefix(dir) {
+                                let key = format!("./{}", rel.to_string_lossy().replace('\\', "/"));
+                                match browser.get(&key) {
+                                    Some(Value::Bool(false)) => return None,
+                                    Some(Value::String(replacement)) => {
+                                        let target = lexical(&dir.join(replacement));
+                                        if target != hit {
+                                            return self.ts_file_inner(&target, depth + 1);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            dir = dir.parent()?;
+        }
+        Some(hit)
     }
 
     /// The app's `tsconfig.json` as [`Aliases`].
@@ -183,7 +375,8 @@ impl ScriptPaths {
         if !chain.insert(path.to_path_buf()) {
             return None;
         }
-        let json = parse_jsonc(&std::fs::read_to_string(self.source(path)?).ok()?)?;
+        let source = self.source(path)?;
+        let json = parse_jsonc(&crate::observed_read_to_string(&source).ok()?)?;
         let json = json.as_object()?;
         let dir = self.source(path.parent()?)?;
         let mut options = CompilerOptions::default();
@@ -195,9 +388,11 @@ impl ScriptPaths {
         for parent in parents {
             let parent = parent.as_str().filter(|path| path.starts_with('.'))?;
             let mut target = self.captured(&lexical(&dir.join(parent)))?;
-            if !self.source(&target).is_some_and(|source| source.exists())
-                && !target.as_os_str().as_encoded_bytes().ends_with(b".json")
-            {
+            let exists = self.source(&target).is_some_and(|source| {
+                crate::observe_file(&source);
+                source.exists()
+            });
+            if !exists && !target.as_os_str().as_encoded_bytes().ends_with(b".json") {
                 target.as_mut_os_string().push(".json");
             }
             let parent = self.read_config(&target, chain)?;
@@ -252,7 +447,9 @@ fn read_mounts(app: &Path) -> Option<BTreeMap<String, PathBuf>> {
         "apple",
         "linux",
     ];
-    let json: Value = serde_json::from_slice(&std::fs::read(app.join("app.json")).ok()?).ok()?;
+    let manifest = app.join("app.json");
+    crate::observe_file(&manifest);
+    let json: Value = serde_json::from_slice(&std::fs::read(&manifest).ok()?).ok()?;
     let mut mounts: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (name, path) in json.pointer("/typescript/sources")?.as_object()? {
         let valid_name = name.chars().next().is_some_and(|c| c.is_ascii_lowercase())

@@ -57,7 +57,12 @@ impl Layout {
         }
         for item in &mut self.items {
             match item {
-                Item::Text(_, at, _, _) => at.1 += shift,
+                Item::Text(_, at, _, _, clip) => {
+                    at.1 += shift;
+                    if let Some(c) = clip {
+                        c.1 += shift;
+                    }
+                }
                 Item::Rule(rect, _) | Item::Symbol(_, rect, _, _) => rect.1 += shift,
             }
         }
@@ -80,7 +85,16 @@ impl Layout {
         for item in &mut self.items {
             match item {
                 Item::Rule(rect, _) => rect.2 += more,
-                Item::Text(_, at, _, _) if rtl => at.0 += more,
+                Item::Text(_, at, _, _, clip) => {
+                    if rtl {
+                        at.0 += more;
+                        if let Some(c) = clip {
+                            c.0 += more;
+                        }
+                    } else if let Some(c) = clip {
+                        c.2 += more;
+                    }
+                }
                 Item::Symbol(_, rect, _, _) if rtl => rect.0 += more,
                 _ => {}
             }
@@ -269,7 +283,7 @@ mod tests {
                 .items
                 .iter()
                 .find_map(|item| match item {
-                    Item::Text(p, _, _, 1)
+                    Item::Text(p, _, _, 1, _)
                         if p.layout_runs().any(|r| r.text.ends_with("a turn")) =>
                     {
                         Some(p)

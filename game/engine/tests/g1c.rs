@@ -323,6 +323,44 @@ fn follow_roll_transports_continuously_through_vertical() {
     }
 }
 #[test]
+fn stationary_follower_under_rotated_non_uniform_parent_keeps_local_pose() {
+    let mut w = World::new(60, 0);
+    let target = w.spawn(Transform::at(1.0, 0.5, -2.0));
+    let parent = w.spawn(Transform {
+        position: Vec3::new(3.0, -1.0, 2.0),
+        rotation: Quat::from_euler(glam::EulerRot::YXZ, 0.7, 0.4, -0.3),
+        scale: Vec3::new(2.0, 1.0, 3.0),
+    });
+    let follower = w.spawn((
+        Transform {
+            position: Vec3::new(0.5, -0.5, 1.0),
+            rotation: Quat::from_euler(glam::EulerRot::YXZ, -0.6, 0.3, 0.2),
+            scale: Vec3::new(1.5, 0.75, 2.0),
+        },
+        Parent(parent),
+        Follow::new(target).offset(0.0, 2.0, 3.0),
+    ));
+    scene::follow(&w);
+    let settled = *w.get::<Transform>(follower).unwrap();
+    assert_eq!(settled.scale, Vec3::new(1.5, 0.75, 2.0));
+    let global = w.current_global(follower).unwrap();
+    let expected_pos = Vec3::new(1.0, 0.5, -2.0) + Vec3::new(0.0, 2.0, 3.0);
+    assert!((Vec3::from(global.translation) - expected_pos).length() < 1e-4);
+    let world_forward = global.transform_vector3(Vec3::NEG_Z).normalize();
+    let expected_forward = (Vec3::new(1.0, 0.5, -2.0) - expected_pos).normalize();
+    assert!(world_forward.dot(expected_forward) > 0.9999);
+    let rev = w.revision::<Transform>();
+    for step in 0..60 {
+        scene::follow(&w);
+        assert_eq!(
+            *w.get::<Transform>(follower).unwrap(),
+            settled,
+            "local transform drifted at step {step}"
+        );
+    }
+    assert_eq!(w.revision::<Transform>(), rev);
+}
+#[test]
 #[ignore = "release clock operation cost diagnostic"]
 fn clock_200k_cost() {
     struct Large;

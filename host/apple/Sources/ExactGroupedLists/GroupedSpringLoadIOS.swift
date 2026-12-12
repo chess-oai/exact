@@ -91,11 +91,12 @@ extension GroupedCell {
 
     func shouldAllowSpringLoad(_ context: UISpringLoadedInteractionContext, interaction: UISpringLoadedInteraction? = nil) -> Bool {
         if let interaction, interaction !== springLoadInteraction { return false }
-        let point = window.map { context.location(in: $0) }
+        guard let window else { return false }
+        let point = context.location(in: window)
         guard let (list, id, node) = eligibleSpringLoadTarget(at: point) else { return false }
         // Yield to an enabled node nested in a carried custom row that declares `springload` or
         // `drop` at the drag's point (LLP 1094.002 D5)
-        if list.rows[id]?.custom == true, let window, let point, let hit = window.hitTest(point, with: nil) {
+        if list.rows[id]?.custom == true, let hit = window.hitTest(point, with: nil) {
             for candidate in list.host.presenter.authoredNodes(from: hit) where candidate.presenter === list.host.presenter {
                 if candidate === node { break }
                 if !candidate.disabled, !candidate.formDisabled, !candidate.inert,
@@ -109,20 +110,44 @@ extension GroupedCell {
 
     func activateSpringLoad(_ context: UISpringLoadedInteractionContext? = nil, interaction: UISpringLoadedInteraction? = nil) {
         if let interaction, interaction !== springLoadInteraction { return }
-        let point = context.flatMap { ctx in window.map { ctx.location(in: $0) } }
+        guard let window else { return }
+        let point = context.map { $0.location(in: window) }
         if let context {
             guard shouldAllowSpringLoad(context, interaction: interaction) else { return }
         }
         guard let (list, id, node) = eligibleSpringLoadTarget(at: point),
               let path = list.source.indexPath(for: id) else { return }
-        if list.collection.indexPathsForSelectedItems?.contains(path) != true {
+        let bound = (id: id, incarnation: node.incarnation)
+        list.pressedRow = nil
+        let provisionallySelected = list.collection.indexPathsForSelectedItems?.contains(path) != true
+        if provisionallySelected {
             list.collection.selectItem(at: path, animated: false, scrollPosition: [])
         }
+        func stillEligible() -> Bool {
+            if let interaction, interaction !== springLoadInteraction { return false }
+            guard let owner = springLoadOwner, owner.id == bound.id, owner.incarnation == bound.incarnation,
+                  list.source.indexPath(for: bound.id) != nil else { return false }
+            if let context { return shouldAllowSpringLoad(context, interaction: interaction) }
+            guard self.window != nil, let live = eligibleSpringLoadTarget(at: nil) else { return false }
+            return live.list === list && live.id == bound.id && live.node.incarnation == bound.incarnation
+        }
+        func undoProvisionalSelection() {
+            guard provisionallySelected else { return }
+            if list.keepsPaneSelection {
+                list.selectDetailRow()
+            } else if let current = list.source.indexPath(for: bound.id) {
+                list.collection.deselectItem(at: current, animated: false)
+            }
+        }
         let retains = list.host.presenter.retainsFocus(node, through: { list.host.logicalParent(of: $0) ?? list.host.presenter.eventParent(of: $0) })
-        if !retains { list.host.presenter.endEditing(pressed: list.collection) }
+        if !retains {
+            list.host.presenter.endEditing(pressed: list.collection)
+            guard stillEligible() else { undoProvisionalSelection(); return }
+        }
         let screen = list.screen
         if let row = list.rows[id], let target = list.radio(row) {
             list.host.presenter.checkRadio(target)
+            guard stillEligible() else { undoProvisionalSelection(); return }
         }
         ExactSession.personAct(at: self) {
             list.pressSelected(id, on: screen) { list.host.presenter.press(id) }

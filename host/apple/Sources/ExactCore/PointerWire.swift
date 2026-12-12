@@ -18,7 +18,7 @@ package struct PressInput: Equatable {
 package struct PointerSample {
     package var x: Double, y: Double, buttons: Int, pressure: Double, type: String, id: Int
     package var clientX: Double, clientY: Double
-    /// Modifiers held (`KeyCodes.held`), DOM button (-1 on move), and window-primary status (false on `contextmenu`).
+    /// Modifiers held (`KeyCodes.held`), DOM button (-1 on move and buttonless `contextmenu`), and window-primary status (false on `contextmenu`).
     package var held = "", button = 0, isPrimary = true
     package var line: String { line(primary: isPrimary) }
     package func line(primary: Bool) -> String {

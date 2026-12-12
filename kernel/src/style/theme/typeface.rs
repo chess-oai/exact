@@ -23,10 +23,87 @@ pub struct TypeParts<'a> {
     pub family: Option<&'a str>,
 }
 
-/// Whether `word` reads as a type value's size: a dimension or a named
-/// text style.
+/// Whether `s` is a single balanced `calc()`, `min()`, `max()` or `clamp()` call.
+fn is_math_call(s: &str) -> bool {
+    let Some(open) = s.find('(') else {
+        return false;
+    };
+    let name = &s[..open];
+    if !s.ends_with(')')
+        || !["calc", "min", "max", "clamp"]
+            .iter()
+            .any(|f| name.eq_ignore_ascii_case(f))
+    {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 != s.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// First top-level whitespace-separated token of `text` and the unconsumed tail,
+/// keeping parenthesized calls and quoted strings intact.
+fn next_token(text: &str) -> (&str, &str) {
+    let text = text.trim_start();
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
+    for (i, c) in text.char_indices() {
+        if quote == Some('"') && std::mem::take(&mut escaped) {
+            continue;
+        }
+        match (quote, c) {
+            (Some('"'), '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, c) if depth == 0 && c.is_whitespace() => return (&text[..i], &text[i..]),
+            _ => {}
+        }
+    }
+    (text, "")
+}
+
+/// Split `text` at the first `/` outside parentheses and quotes.
+fn split_slash_top(text: &str) -> (&str, Option<&str>) {
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
+    for (i, c) in text.char_indices() {
+        if quote == Some('"') && std::mem::take(&mut escaped) {
+            continue;
+        }
+        match (quote, c) {
+            (Some('"'), '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, '/') if depth == 0 => return (&text[..i], Some(&text[i + 1..])),
+            _ => {}
+        }
+    }
+    (text, None)
+}
+
+/// Whether `word` reads as a type value's size: a dimension, a named text
+/// style, or a CSS math function (`calc()`, `min()`, `max()`, `clamp()`).
 fn is_size(word: &str) -> bool {
-    let size = word.split('/').next().unwrap_or(word).to_ascii_lowercase();
+    let (raw, _) = split_slash_top(word);
+    if is_math_call(raw) {
+        return true;
+    }
+    let size = raw.to_ascii_lowercase();
     size.starts_with("-exact-")
         || size.starts_with("-apple-system-")
         || ["px", "rem", "em"].iter().any(|u| {
@@ -43,20 +120,31 @@ pub fn parts(text: &str) -> Option<TypeParts<'_>> {
     let (mut style, mut weight) = (None, None);
     let mut rest = text;
     loop {
-        let rest_trim = rest.trim_start();
-        let end = rest_trim
-            .find(char::is_whitespace)
-            .unwrap_or(rest_trim.len());
-        let word = &rest_trim[..end];
+        let (word, tail) = next_token(rest);
         if word.is_empty() {
             return None;
         }
         if is_size(word) {
-            let (size, leading) = match word.split_once('/') {
-                Some((s, l)) => (s, Some(l)),
-                None => (word, None),
-            };
-            let family = rest_trim[end..].trim();
+            let (size, mut leading) = split_slash_top(word);
+            let mut after = tail;
+            if leading == Some("") {
+                let (l, next) = next_token(after);
+                if l.is_empty() {
+                    return None;
+                }
+                leading = Some(l);
+                after = next;
+            } else if leading.is_none() {
+                if let Some(after_slash) = after.trim_start().strip_prefix('/') {
+                    let (l, next) = next_token(after_slash);
+                    if l.is_empty() {
+                        return None;
+                    }
+                    leading = Some(l);
+                    after = next;
+                }
+            }
+            let family = after.trim();
             return Some(TypeParts {
                 style,
                 weight,
@@ -70,7 +158,7 @@ pub fn parts(text: &str) -> Option<TypeParts<'_>> {
             w if weight.is_none() && w.parse::<u16>().is_ok() => weight = Some(w),
             _ => return None,
         }
-        rest = &rest_trim[end..];
+        rest = tail;
     }
 }
 
@@ -110,9 +198,10 @@ pub fn part(id: StyleId, value: &str) -> Option<super::super::StyleValue<'static
 }
 
 /// A bound family's stack id, `#12`, as `font-family` holds it.
+/// `u16::MAX` (`exact_plan::HOST_FONT_STACK`) is reserved for the platform control font.
 pub fn family(value: &str) -> Option<super::super::StyleValue<'static>> {
     let id: u16 = value.trim().strip_prefix('#')?.parse().ok()?;
-    Some(super::super::StyleValue::Number(f64::from(id)))
+    (id != u16::MAX).then(|| super::super::StyleValue::Number(f64::from(id)))
 }
 
 /// A type or family token's value as a bound table holds it: its family's
@@ -270,5 +359,45 @@ mod tests {
             family_members("'-apple-system'"),
             [(true, "-apple-system".to_string())]
         );
+
+        let math = "600 max(23px, 1.3529rem)/1.2174 \"Some Family\"";
+        let bound = entry(super::super::Kind::Type, math, |f| {
+            (family_key_of(f) == "\"some family\"").then_some(7)
+        });
+        assert_eq!(bound.as_deref(), Some("600 max(23px, 1.3529rem)/1.2174 #7"));
+        let bound = bound.unwrap();
+        assert_eq!(
+            part(StyleId::FontWeight, &bound),
+            Some(StyleValue::Number(600.0))
+        );
+        assert_eq!(
+            part(StyleId::FontSize, &bound),
+            Some(StyleValue::Text("max(23px, 1.3529rem)".into()))
+        );
+        assert_eq!(
+            part(StyleId::LineHeight, &bound),
+            Some(StyleValue::Number(1.2174))
+        );
+        assert_eq!(
+            part(StyleId::FontFamily, &bound),
+            Some(StyleValue::Number(7.0))
+        );
+
+        let dual = "italic clamp(14px, 0.5rem + 8px, 24px) / max(28px, 1.65rem) Inter";
+        let p = parts(dual).unwrap();
+        assert_eq!(p.style, Some("italic"));
+        assert_eq!(p.size, "clamp(14px, 0.5rem + 8px, 24px)");
+        assert_eq!(p.leading, Some("max(28px, 1.65rem)"));
+        assert_eq!(p.family, Some("Inter"));
+        assert_eq!(
+            parts("calc(2rem / 2)/1.4 Inter").unwrap().size,
+            "calc(2rem / 2)"
+        );
+        assert_eq!(
+            parts("min(-exact-subheadline, 31px)/1.2").unwrap().size,
+            "min(-exact-subheadline, 31px)"
+        );
+        assert_eq!(family("#12"), Some(StyleValue::Number(12.0)));
+        assert_eq!(family("#65535"), None);
     }
 }

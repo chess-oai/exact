@@ -328,7 +328,7 @@ pub(crate) fn analyze_with(source: &str, reveal: Option<B>, atoms: &Atoms) -> An
             _ => inline::scan(source, &block.content, &mut out),
         }
         if !atoms.is_empty() {
-            let found = atoms::recognize(source, &block.content, &out, atoms);
+            let found = atoms::recognize(source, &block.content, &out, atoms, None);
             if !found.is_empty() {
                 // A lone image or link that is an atom is a pill in a line of
                 // text, not a figure.
@@ -502,24 +502,36 @@ pub fn style_with(source: &str, reveal: Option<Range>, atoms: &Atoms) -> Styled 
                 )
             })
             .collect(),
-        atoms: analysis
-            .atoms
-            .iter()
-            .map(|a| {
-                let text = &source[a.range.clone()];
-                Atom {
-                    range: offsets.range16(&a.range),
-                    kind: a.kind,
-                    source: text.to_string(),
-                    href: a.href.clone(),
-                    label: atoms
-                        .face(text)
-                        .map(|f| f.label.as_str())
-                        .filter(|l| !l.is_empty())
-                        .unwrap_or(&a.default)
-                        .to_string(),
-                }
-            })
-            .collect(),
+        atoms: styled_atoms(source, &offsets, atoms, analysis.atoms),
     }
+}
+
+/// Draw only declared atoms over literal source, with no Markdown styling.
+pub fn style_atoms(source: &str, atoms: &Atoms) -> Styled {
+    let found = atoms::recognize_plain(source, atoms);
+    Styled {
+        atoms: styled_atoms(source, &Offsets::new(source), atoms, found),
+        ..Styled::default()
+    }
+}
+
+fn styled_atoms(
+    source: &str,
+    offsets: &Offsets,
+    atoms: &Atoms,
+    found: Vec<atoms::Found>,
+) -> Vec<Atom> {
+    found
+        .into_iter()
+        .map(|a| {
+            let text = &source[a.range.clone()];
+            Atom {
+                range: offsets.range16(&a.range),
+                kind: a.kind,
+                source: text.to_string(),
+                label: a.label(atoms, text).to_string(),
+                href: a.href,
+            }
+        })
+        .collect()
 }

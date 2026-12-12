@@ -443,7 +443,9 @@ impl<D: exact_runner::DataSource> Presenter<D> {
             };
             // A source hidden by `visibility` lifts nothing, as the Mac's checks
             if node.props.bool(PropId::Draggable) == Some(true) && offers.props().any(offered) {
-                return crate::paint::paints(kernel, node.id, None)
+                return self
+                    .host
+                    .paints(node.id)
                     .then(|| (node.key, Self::carried(&node, offers)));
             }
             let presses = node.props.link().is_some()

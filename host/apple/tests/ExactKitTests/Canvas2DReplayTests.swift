@@ -53,9 +53,9 @@ final class Canvas2DReplayTests: XCTestCase {
 
     func testFramesFasterThanReplayWaitAsOneReplayAndHoldTheFrameRequest() throws {
         let host = Canvas2DHost(), parent = CALayer()
-        var held: [Bool] = [], clearedAtEnd = false
+        var held: [Bool] = [], clearedAtEnd = false, showedAtEnd = false
         host.onHeld = { view, h in XCTAssertEqual(view, 7); held.append(h) }
-        host.onReplayEnded = { [unowned host] in clearedAtEnd = host.loadingCount == 0 }
+        host.onReplayEnded = { [unowned host] showed in clearedAtEnd = host.loadingCount == 0; showedAtEnd = showed }
         host.apply(7, op([list((255, 0, 0), rects: 20_000)], fresh: true), layer: parent)
         for i in 1...100 { host.apply(7, op([list((0, Double(i), 0))], fresh: false), layer: parent) }
         XCTAssertLessThanOrEqual(host.loadingCount, 2, "one replay running, one waiting: frames join it")
@@ -65,6 +65,7 @@ final class Canvas2DReplayTests: XCTestCase {
         XCTAssertEqual(host.loadingCount, 0)
         XCTAssertEqual(held.last, false, "and releases it once the replay caught up")
         XCTAssertTrue(clearedAtEnd, "the last replay to end tells `onReplayEnded`, with nothing left loading")
+        XCTAssertTrue(showedAtEnd, "a replay that installs pixels reports changedScreen")
         XCTAssertEqual(try pixel(try XCTUnwrap(parent.sublayers?.first)), [0, 100, 0], "every list applied, the last on top")
     }
 

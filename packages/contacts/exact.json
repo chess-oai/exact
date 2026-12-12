@@ -92,7 +92,8 @@
         "unsupported": [
           "linux",
           "windows",
-          "tvos"
+          "tvos",
+          "watchos"
         ]
       }
     },
@@ -146,6 +147,10 @@
           "tvos": {
             "available": false,
             "access": "unknown"
+          },
+          "watchos": {
+            "available": false,
+            "access": "unknown"
           }
         }
       }
@@ -175,7 +180,8 @@
           "web",
           "linux",
           "windows",
-          "tvos"
+          "tvos",
+          "watchos"
         ]
       }
     },
@@ -203,7 +209,8 @@
           "android",
           "linux",
           "windows",
-          "tvos"
+          "tvos",
+          "watchos"
         ]
       }
     }

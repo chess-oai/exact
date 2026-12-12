@@ -79,7 +79,7 @@ beside the nearest enclosing `app.json`. Pass `--app <directory>` to select the 
 |`bun exact.mjs …`|What it does|
 |---|---|
 |`contract build app.contract --json --errors-only`|A CI gate: `[]` and exit zero mean no errors (omit `--errors-only` for every unaccepted lowering warning); it rewrites the types `app.ts` imports and type-checks it.|
-|`verify`, `verify ios`|Builds, runs `app.test.contract` and each other `*.test.contract` beside it, `check`s the first screen and where each test ends (light, dark, two widths), reads each of those screens' accessibility tree once (`tree --ax`: a control with no name, or one a screen reader reaches though hidden or behind an open modal; counted as `check`'s findings are), relaunches once on real time, and reads those screens (on the web, also the ones the tests pass through) at the largest text size, where what spills is the app's layout to fix (the web comparison leaves out content iOS projects into its navigation bar and its tab bar, whose items UIKit keeps at one size), with a remedy that keeps the text's size (no `line-clamp` in a list's row; `hyphens="auto"` only on a text of one word, which a UILabel breaks between syllables when it is longer than its line); `verify ios` also plays real touches on a long list on the first screen, once per build, and says `scrolling: like UIKit` or what a person would notice, each with UIKit's value and its cause, counting only what the app can fix: one report. A clean run on the app's platform is done.|
+|`verify`, `verify ios`|Builds, runs `app.test.contract` and each other `*.test.contract` beside it, `check`s the first screen and where each test ends (light, dark, two widths), reads each of those screens' accessibility tree once (`tree --ax`: a control with no name, or one a screen reader reaches though hidden or behind an open modal; counted as `check`'s findings are), relaunches once on real time, and reads those screens (on the web, also the ones the tests pass through) at the largest text size, where what spills is the app's layout to fix (the web comparison leaves out content iOS projects into its navigation and tab bars and, for apps that target iOS, its bottom toolbar; UIKit keeps those items at one size), with a remedy that keeps the text's size (no `line-clamp` in a list's row; `hyphens="auto"` only on a text of one word, which a UILabel breaks between syllables when it is longer than its line); `verify ios` also plays real touches on a long list on the first screen, once per build, and says `scrolling: like UIKit` or what a person would notice, each with UIKit's value and its cause, counting only what the app can fix: one report. A clean run on the app's platform is done.|
 |`agent web --storage s1 "clock data" "tap add" "check both"`|Drives the app by hand, to see why something fails; `--keep-storage` reopens saved data.|
 |`web`, `ios --run`, `android --run --url <url>`, `windows --run`|For a person watching: its URL, rebuilds on save; a simulator; an Android device following `web`'s live loop without rebuilding the APK on each edit; a window (from SSH, on the signed-in desktop). A second web loop of the same target for this app refuses, naming the first URL and PID.|
 |`dev --ios`, `dev --android`, `dev --mac`|For you, looking at your changes in the native app: launches it once, then reloads each saved Contract or TypeScript change in place, keeping its state. On Android, use it rather than `android --run --url`, which is for a person following `web`'s loop. Rebuild with that platform's `--run` only when native code changed.|
@@ -95,7 +95,9 @@ judge the look from that one. Windows uses ink by default, or CPU when the manif
 want checked or captured is a test's end; a drive takes any others (`resize`, `prefer …`, `screenshot`).
 To accept a lowering warning at one site, put `// exact-accept lower-symbol-alias` on the line
 immediately above the reported line, using the warning’s ID. Separate multiple IDs with spaces.
-Other sites still report that warning. Text builds show the first 20 ranked warnings after acceptance.
+Other sites still report that warning. A comment that accepts nothing (a misspelt ID, an ID with a
+`:` after it, a blank line between it and the warning) is itself a warning, `lower-accept-unused`.
+Text builds show the first 20 ranked warnings after acceptance.
 
 Create seam types once with `bun exact.mjs contract types app.contract -o app.contract.d.ts`.
 `contract build`, development web builds, and native development builds (`ios`,
@@ -231,6 +233,7 @@ For Expo Build, use [iOS](recipes/expo-build-ios.md) or [Android](recipes/expo-b
 |JSON from an HTTP endpoint (a `GET`, a GraphQL query) with no data module, so no JavaScript engine|`declared-source`|
 |a write that may be refused|`after-a-write`|
 |a slow screen, transition or hitch: measure, and whose it is|`performance`|
+|startup and navigation metrics, events, errors and user feedback in Expo Observe|`observe`|
 |a failure the person must acknowledge (an alert with OK)|`error-alert`|
 |tabular digits: numeric columns or values changing in place|`numeric-readout`|
 |a number field, a stepper's `step`|`number-field`, `stepper`|

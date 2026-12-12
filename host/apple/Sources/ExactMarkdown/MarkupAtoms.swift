@@ -22,6 +22,8 @@ import ExactKit
 /// handles are thread-confined, so each thread that styles, measures or
 /// paints keeps its own few.
 enum AtomHandle {
+    /// High-bit flag matching `host/apple/src/markup.rs::PLAIN_ATOMS_FLAG`.
+    private static let plainFlag: UInt64 = 1 << 63
     private final class Held {
         let value: UInt64
         init(_ value: UInt64) { self.value = value }
@@ -29,19 +31,20 @@ enum AtomHandle {
     }
     private static let key = "ExactMarkupAtomHandles"
 
-    /// The handle for `atoms`; zero when it declares none.
+    /// The handle for `atoms`; zero when it declares none and parses Markdown.
     static func of(_ atoms: MarkdownAtoms) -> UInt64 {
-        guard !atoms.isEmpty else { return 0 }
+        let flag: UInt64 = atoms.plain ? plainFlag : 0
+        guard !atoms.isEmpty else { return flag }
         let name = atoms.kinds + "\u{0}" + atoms.faces
         let store = Thread.current.threadDictionary
         var held = store[key] as? [(String, Held)] ?? []
-        if let found = held.first(where: { $0.0 == name }) { return found.1.value }
+        if let found = held.first(where: { $0.0 == name }) { return found.1.value | flag }
         var kinds = atoms.kinds, faces = atoms.faces
         let value = kinds.withUTF8 { k in faces.withUTF8 { f in exact_markup_atoms(k.baseAddress, k.count, f.baseAddress, f.count) } }
         held.append((name, Held(value)))
         if held.count > 8 { held.removeFirst() }
         store[key] = held
-        return value
+        return value | flag
     }
 }
 

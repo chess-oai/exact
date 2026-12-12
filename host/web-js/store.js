@@ -1,13 +1,14 @@
 // The durable store's persistence (LLP 1018; rt.js `Store`): its keys loaded from `localStorage` at mount, a commit's
 // writes kept once it stands, another tab's taken, and `exclusive` leases. Linked by a plan with a data module, the only
 // code that reads or writes the store (host/web-js/build.mjs).
-import { Store, Kept, say } from './rt.js';
+import { Store, secretPrefix, say } from './rt.js';
+const MEM = 'exact.key:mem:';
 Object.assign(Store, {
   exclusive(k, work) {
-    return import('./storage-environment.js').then(m => m.exclusiveSecret(this, Kept('secret'), k, work));
+    return import('./storage-environment.js').then(m => m.exclusiveSecret(this, secretPrefix(), k, work));
   },
   persist() {
-    const p = Kept('secret'),
+    const p = secretPrefix(),
       jobs = [];
     for (const [k, v] of this.writes.splice(0)) this.pending.set(k, { v, warned: false });
     for (const [k, entry] of this.pending) {
@@ -28,7 +29,7 @@ Object.assign(Store, {
               return;
             }
             entry.before = before;
-            entry.v == null ? localStorage.removeItem(p + k) : localStorage.setItem(p + k, entry.v);
+            entry.v == null || entry.v.startsWith(MEM) ? localStorage.removeItem(p + k) : localStorage.setItem(p + k, entry.v);
             this.pending.delete(k);
           } catch (e) {
             failed(e);
@@ -48,11 +49,14 @@ Object.assign(Store, {
   },
   load() {
     if (globalThis.__exactRender) return;
-    const p = Kept('secret');
+    const p = secretPrefix();
     try {
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k.startsWith(p)) this.map.set(k.slice(p.length), localStorage.getItem(k));
+        if (k.startsWith(p)) {
+          const v = localStorage.getItem(k);
+          if (!v?.startsWith(MEM)) this.map.set(k.slice(p.length), v);
+        }
       }
     } catch {}
     // Another tab of the app wrote or removed a key, or cleared the store (LLP 1030.004 D2).

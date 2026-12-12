@@ -1,4 +1,4 @@
-// Which package manager installs an app's dependencies, for `exact add`.
+// How `exact add` reads its arguments, and which package manager installs an app's dependencies.
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -36,6 +36,24 @@ export function installIn(dir, why, install = true) {
 const DIRECTORY = /^(file:|\.{1,2}[\\/]|[\\/]|[A-Za-z]:[\\/])/;
 export const outsideSpecifier = spec => typeof spec === 'string'
   && (DIRECTORY.test(spec) || /^(@[a-z0-9][\w.-]*\/[a-z0-9][\w.-]*(@\S+)?|[a-z0-9][\w.-]*@\S+)$/.test(spec));
+
+/** `exact add` takes one module, then at most one app. An app is where `resolveApp` looks: a path from here, else a
+ *  name under apps/ or game/games/. A directory is a module only when it is a package, so a mistyped app path keeps
+ *  `resolveApp`'s error. The refusal names the commands to run; outside an app, with no app given, they say `<app>`. */
+export function oneModulePerCall(args, standard, root, inApp = false) {
+  const names = args.filter(a => !a.startsWith('--')), flags = args.filter(a => a.startsWith('--'));
+  const command = inApp ? 'bun exact.mjs add' : 'bun scripts/exact.mjs add';
+  const isApp = name => (/[\\/]|^\.\.?$/.test(name) ? [resolve(name)] : [resolve(root, 'apps', name), resolve(root, 'game/games', name)])
+    .some(dir => existsSync(resolve(dir, 'app.contract')));
+  const isModule = name => !isApp(name) && (standard.includes(name.replace(/^@exact\//, ''))
+    || (DIRECTORY.test(name) ? existsSync(resolve(name.replace(/^file:/, ''), 'package.json')) : outsideSpecifier(name)));
+  // The first argument is the module unless it names an app; a later one is a module only when it is one.
+  const modules = names.filter((name, i) => i === 0 ? !isApp(name) : isModule(name)), apps = names.filter(name => !modules.includes(name));
+  if (apps.length > 1) throw new Error(`add: ${apps.join(' and ')} are not modules, and add takes at most one app`);
+  if (!modules.length || (modules.length === 1 && modules[0] === names[0])) return;
+  const app = apps.length ? apps : inApp ? [] : ['<app>'], run = modules.map(name => [command, name, ...app, ...flags].join(' ')).join(', then ');
+  throw new Error(modules.length > 1 ? `add: one module per call; run ${run}` : `add: the module comes first; run ${run}`);
+}
 
 /** Adds the outside package `spec` to the app in `appDir`: a directory as `file:` with a path from the app (resolved
  *  from the working directory), as a standard module is; a registry name as its package manager adds it. Returns what

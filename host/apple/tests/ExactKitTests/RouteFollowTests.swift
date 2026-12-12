@@ -56,6 +56,22 @@ final class RouteFollowTests: XCTestCase {
         XCTAssertFalse(session.navigate("/missing"))
     }
 
+    func testABoxLinkToANonRoutePathOpensViaDelegate() throws {
+        let delegate = Delegate()
+        let session = ExactApp.shared.makeSession(delegate: delegate, label: "box-link-follow")
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(plan: try fixturePlan("PUSHED_TITLE"), size: CGSize(width: 390, height: 844)).error)
+        let box = NodeView(id: 9001, kind: "button", presenter: session.presenter)
+        box.applyProps(set: ["href": "/short"], clear: [])
+        XCTAssertTrue(box.activateLink("/short"))
+        XCTAssertEqual(session.location, "/short")
+        XCTAssertEqual(delegate.opened, [])
+        box.applyProps(set: ["href": "/assets/readme.md"], clear: [])
+        XCTAssertTrue(box.activateLink("/assets/readme.md"))
+        XCTAssertEqual(session.location, "/short")
+        XCTAssertEqual(delegate.opened, ["/assets/readme.md"], "a box link to a non-route path hands off to openURL")
+    }
+
     /// A fragment names the visit shown (LLP 1153 D5). An app without routes shows none, so a
     /// fragment goes to the containing app as written, pressed (`activateLink`) or followed.
     func testAFragmentLinkWithoutAVisitIsTheContainingApps() throws {

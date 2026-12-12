@@ -95,11 +95,11 @@ fn entry_refresh_answers_without_mutating_the_preview() {
         delivery.web_callback = Some("https://app.example/oauth/callback".into());
         host.runner_mut().set_delivery(delivery).unwrap();
         let before = host.runner().slot("snapshot_props").cloned();
-        let picker_roots = crate::picker::roots();
+        let picker_roots = crate::picker::roots_for(&app_id);
         let n = bridge.refresh_entry(Timeline(response, app_id.clone()), 1000.0, 0);
         let result: serde_json::Value =
             serde_json::from_slice(bridge.output_bytes(n as usize)).unwrap();
-        assert_eq!(crate::picker::roots(), picker_roots);
+        assert_eq!(crate::picker::roots_for(&app_id), picker_roots);
         assert_eq!(std::fs::read(&picked).unwrap(), b"running app pick");
         if response == 0 {
             assert_eq!(result["entryRefresh"], "timeline");

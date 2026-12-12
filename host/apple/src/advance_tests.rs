@@ -392,10 +392,7 @@ fn a_readouts_bar_type_is_sent_with_its_layout() {
     k.set_host_block(readout, Some(block)).unwrap();
     let mut batch = Batch::new();
     host.layout(&mut batch).unwrap();
-    host.runner
-        .kernel_mut()
-        .set_bar_item(readout, true)
-        .unwrap();
+    host.runner.set_bar_item(readout, true).unwrap();
     let mut batch = Batch::new();
     host.layout(&mut batch).unwrap();
     let batch = host.finish(batch, None);
@@ -416,4 +413,173 @@ fn a_readouts_bar_type_is_sent_with_its_layout() {
         );
     }
     assert!(host.pending_layout.is_empty(), "nothing waits for a layout");
+}
+
+/// Claiming or releasing a bar readout changes its resolved `color-scheme`
+/// outside a commit (`send_bar_text`); paint motion snaps its baselines and
+/// owned targets to the new scheme so the next colour transition starts from
+/// the current scheme's colour rather than the old one.
+#[test]
+fn a_bar_readouts_paint_transition_starts_from_its_current_scheme() {
+    let mut host = boot(
+        "component Page\n  state on = false\n  action flip\n    on = not on\n  view\n    column color-scheme=\"dark\"\n      button \"Flip\" testId=\"flip\" press=flip\n      header testId=\"head\"\n        row role=\"status\" testId=\"readout\"\n          text \"Updating\" testId=\"word\" color=(on ? \"light-dark(#00ff00, #0000ff)\" : \"light-dark(#ff0000, #ffff00)\") transition=\"color 1s linear\"\n",
+    );
+    let k = host.runner.kernel();
+    let id = |test_id: &str| k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id;
+    let (flip, head, readout, word) = (id("flip"), id("head"), id("readout"), id("word"));
+    let word_node = exact_kernel::motion::motion_node(k.node(word).unwrap().key);
+    let mut env = k.env();
+    env.bar_item_font = Some(exact_kernel::ControlFont {
+        family: "system-ui".into(),
+        family_id: 0,
+        size: 17.0,
+        weight: 500,
+        style: exact_kernel::FontStyle::Normal,
+    });
+    let k = host.runner.kernel_mut();
+    k.set_env(env).unwrap();
+    k.set_host_cover(head, Some(exact_kernel::HostCover::Bar))
+        .unwrap();
+    let block = exact_kernel::HostBlock {
+        tactic: Default::default(),
+        width: exact_kernel::BlockAxis::AtMost(300.0),
+        height: exact_kernel::BlockAxis::AtMost(44.0),
+    };
+    k.set_host_block(readout, Some(block)).unwrap();
+    let mut batch = Batch::new();
+    host.layout(&mut batch).unwrap();
+    // Session is light while the page declares `color-scheme="dark"`.
+    host.set_scheme(false);
+
+    let last_text_color = |batch: &str| -> Option<serde_json::Value> {
+        let ops: serde_json::Value = serde_json::from_str(batch).unwrap();
+        let ops = ops.get("ops").unwrap_or(&ops).as_array().unwrap();
+        ops.iter()
+            .filter(|op| op["op"] == "style" && op["id"] == word)
+            .map(|op| op["style"]["text_color"].clone())
+            .next_back()
+    };
+
+    // 1. Bar claims the readout (pending baseline moves from dark #ffff00 to light #ff0000).
+    host.runner
+        .kernel_mut()
+        .set_bar_item(readout, true)
+        .unwrap();
+    let mut batch = Batch::new();
+    host.layout(&mut batch).unwrap();
+    let _ = host.finish(batch, None);
+
+    let _ = host.dispatch_at(flip, exact_runner::Event::Press, 0.0);
+    let mid_light = host.tick(500.0);
+    assert_eq!(
+        last_text_color(&mid_light),
+        Some(serde_json::json!([128, 128, 0, 255])),
+        "in the light bar, transitions from #ff0000 to #00ff00: {mid_light}"
+    );
+    let _ = host.tick(1200.0);
+
+    // 2. Bar releases the readout back to the dark page (owned engine target snaps to dark #0000ff).
+    host.runner
+        .kernel_mut()
+        .set_bar_item(readout, false)
+        .unwrap();
+    let mut batch = Batch::new();
+    host.layout(&mut batch).unwrap();
+    let _ = host.finish(batch, None);
+
+    let _ = host.dispatch_at(flip, exact_runner::Event::Press, 1200.0);
+    let mid_dark = host.tick(1700.0);
+    assert_eq!(
+        last_text_color(&mid_dark),
+        Some(serde_json::json!([128, 128, 128, 255])),
+        "back on the dark page, transitions from #0000ff to #ffff00: {mid_dark}"
+    );
+
+    // 3. Reclaiming mid-transition snaps cleanly and clears the active curve.
+    host.runner
+        .kernel_mut()
+        .set_bar_item(readout, true)
+        .unwrap();
+    let mut batch = Batch::new();
+    host.layout(&mut batch).unwrap();
+    let reclaimed = host.finish(batch, None);
+    assert!(
+        !host
+            .engine
+            .is_active(word_node, exact_motion::Property::Color),
+        "claiming snaps the running transition"
+    );
+    assert_ne!(
+        last_text_color(&reclaimed),
+        Some(serde_json::json!([128, 128, 128, 255])),
+        "re-sent row drops the stale mid-transition colour: {reclaimed}"
+    );
+}
+
+#[test]
+fn claiming_a_moving_bar_item_through_covers_ends_its_font_transition_at_once() {
+    let source = r#"component App
+  state heavy = false
+  action toggle
+    heavy = !heavy
+  view
+    column font-weight=(heavy ? 700 : 300) font-stretch=(heavy ? "125%" : "75%")
+      header testId="head"
+        text "Status" testId="readout" transition="font-weight 400ms linear, font-stretch 400ms linear"
+"#;
+    let mut host = boot(source);
+    let (head, readout) = {
+        let k = host.runner.kernel();
+        let id = |name: &str| k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id;
+        (id("head"), id("readout"))
+    };
+    let mut env = host.runner.kernel().env();
+    env.bar_item_font = Some(exact_kernel::ControlFont {
+        family: "system-ui".into(),
+        family_id: 0,
+        size: 17.0,
+        weight: 500,
+        style: exact_kernel::FontStyle::Normal,
+    });
+    let k = host.runner.kernel_mut();
+    k.set_env(env).unwrap();
+    k.set_host_cover(head, Some(exact_kernel::HostCover::Bar))
+        .unwrap();
+    let block = exact_kernel::HostBlock {
+        tactic: Default::default(),
+        width: exact_kernel::BlockAxis::AtMost(300.0),
+        height: exact_kernel::BlockAxis::AtMost(44.0),
+    };
+    k.set_host_block(readout, Some(block)).unwrap();
+    let mut batch = Batch::new();
+    host.layout(&mut batch).unwrap();
+    host.runner.act("toggle", vec![]).unwrap();
+    host.runner.advance(100.0).unwrap();
+    assert_eq!(
+        host.runner
+            .kernel()
+            .node(readout)
+            .unwrap()
+            .computed_row(exact_kernel::StyleId::FontWeight, |s| s.font_weight),
+        400
+    );
+    let owners = crate::host::covers::OwnerReports {
+        bar_items: vec![(readout, true)],
+        ..Default::default()
+    };
+    let (err, owed) = host.blocks_into(&[], &[], owners);
+    assert!(err.is_none(), "{err:?}");
+    assert!(owed);
+    assert!(!host.runner.wants_frames());
+    let mut batch = Batch::new();
+    host.layout(&mut batch).unwrap();
+    let batch = host.finish(batch, None);
+    let styled = batch
+        .split("{\"op\"")
+        .find(|op| op.contains(&format!("\"id\":{readout},")) && op.contains("\"style\""))
+        .unwrap_or_else(|| panic!("{readout} is sent again: {batch}"));
+    assert!(
+        styled.contains("\"font_weight\":500"),
+        "bar weight immediately after claim: {batch}"
+    );
 }

@@ -3,6 +3,7 @@
 // commits and origin handles (`scripts/deploy.mjs`, `scripts/origin.mjs`).
 // `bun test ./scripts/deploy.test.mjs`.
 import { expect, test } from 'bun:test';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 // These cases run cargo (the filesystem tool, bakes, locks). A shell whose PATH
 // omits rustup's bin directory still finds it there; without cargo, say so.
 const cargoBin = `${process.env.CARGO_HOME ?? `${process.env.HOME}/.cargo`}/bin`;
@@ -19,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { captureAssets, assetCards, copyStaticTreeIfPresent, webEnvelope, publicFileCards, listAssets, readStaticFile, readDevGeneration, retainDevGeneration } from '../host/web/serve.mjs';
 import { compatibilityId as compatDigest, resolveApp, webGpuArtifacts, withAppFixture } from './app.mjs';
 import { streamBundle } from './texture-families.mjs';
-import { bake, sealEnvelope, canonicalBytes, classify, classifyArtifacts, cohortReceipt, deployRun, holdBundles, inspectHead, disposeSnapshot, materializeSnapshot, readAssetIndex, portableAssetNames, publishRoot, renderTable, snapshotOf as capturedSnapshotOf } from './deploy.mjs';
+import { bake, buildFor, sealEnvelope, canonicalBytes, classify, classifyArtifacts, cohortReceipt, deployRun, holdBundles, inspectHead, disposeSnapshot, materializeSnapshot, readAssetIndex, portableAssetNames, publishRoot, renderTable, snapshotOf as capturedSnapshotOf } from './deploy.mjs';
 import { defaultRelease, publishStream, streamHead, streamIndex, streams } from './publisher.mjs';
 import { admitHead, binaryInputFile, cohortFiles, latestRecord } from './deploy-heads.mjs';
 import { resolveKeysDir, verifyMarksWritable } from './deploy-marks.mjs';
@@ -727,15 +728,17 @@ async function rejects(action, matches) {
   const linkRaceDone = join(fixture, 'link-race-done');
   mkdirSync(linkRaceBin);
   const linkRaceGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
-  writeFileSync(join(linkRaceBin, 'git'), `#!/bin/sh\n"${linkRaceGit}" "$@"\ncode=$?\ncase " $* " in\n  *" write-tree "*)\n    if [ ! -e "$EXACT_LINK_RACE_DONE" ]; then\n      ln -shf target-two.txt "$EXACT_LINK_RACE_ALIAS"\n      : > "$EXACT_LINK_RACE_DONE"\n    fi\n    ;;\nesac\nexit "$code"\n`);
+  writeFileSync(join(linkRaceBin, 'git'), `#!/bin/sh\n"${linkRaceGit}" "$@"\ncode=$?\ncase " $* " in\n  *" write-tree "*)\n    if [ ! -e "$EXACT_LINK_RACE_DONE" ]; then\n      ln -snf target-two.txt "$EXACT_LINK_RACE_ALIAS"\n      : > "$EXACT_LINK_RACE_DONE"\n    fi\n    ;;\nesac\nexit "$code"\n`);
   chmodSync(join(linkRaceBin, 'git'), 0o755);
   const linkRacePath = process.env.PATH;
   process.env.PATH = `${linkRaceBin}:${linkRacePath}`;
   process.env.EXACT_LINK_RACE_DONE = linkRaceDone;
   process.env.EXACT_LINK_RACE_ALIAS = join(filtered, 'alias.txt');
-  let filteredSnapshot;
-  try { filteredSnapshot = snapshotOf(filteredApp, {}, filtered); }
-  finally {
+  let filteredSnapshot, liveAlias;
+  try {
+    filteredSnapshot = snapshotOf(filteredApp, {}, filtered);
+    liveAlias = readlinkSync(process.env.EXACT_LINK_RACE_ALIAS);
+  } finally {
     process.env.PATH = linkRacePath;
     delete process.env.EXACT_LINK_RACE_DONE;
     delete process.env.EXACT_LINK_RACE_ALIAS;
@@ -744,6 +747,7 @@ async function rejects(action, matches) {
   }
   const filteredMaterialized = materializeSnapshot(filteredSnapshot, deployRun(filteredApp.target, 'filtered'), filteredApp);
   const checkoutFilterPreserved = filteredSnapshot.id === filteredSnapshot.commit
+    && liveAlias === 'target-two.txt'
     && readFileSync(join(filteredMaterialized.app.dir, 'source.txt'), 'utf8') === 'WORKING SOURCE BYTES\n'
     && !isAbsolute(readlinkSync(join(filteredMaterialized.app.dir, 'inside.txt')))
     && readFileSync(join(filteredMaterialized.app.dir, 'inside.txt'), 'utf8') === 'ONE\n';
@@ -901,7 +905,7 @@ async function rejects(action, matches) {
     && ignoredDependencyRefused && capturedDependency
     && rendered.includes(`snapshot ${externalSnapshot.id.slice(0, 12)}`)
     && dependencyRefused,
-  JSON.stringify({ initialized, internalSnapshot, cleanRaceBytes, projectTmpRejected, checkoutFilterPreserved, atomicRaceCaptured,
+  JSON.stringify({ initialized, internalSnapshot, cleanRaceBytes, projectTmpRejected, liveAlias, checkoutFilterPreserved, atomicRaceCaptured,
     siblingRefused, dirtySnapshot, dirtyAgain: dirtyAgain.id,
     capturedDirtyBytes, changedSnapshotRefused, externalSnapshot, partialPinRefused, pinned: pinned.id,
     externalLayout: relative(externalMaterialized.app.dir, externalMaterialized.exactRoot),
@@ -1479,4 +1483,15 @@ test.each(['new', 'missing receipt', 'authenticated', 'interrupted repair'])('de
     expect(await origin.get(blobPath(receipt.sha256))).toEqual(receipt.bytes);
     expect(await origin.get(blobPath(evidence.sha256))).toEqual(evidence.bytes);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('buildFor refuses a render-only Linux crate with no host binary', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-deploy-render-linux-'));
+  try {
+    mkdirSync(join(dir, 'linux/src/bin'), { recursive: true });
+    writeFileSync(join(dir, 'linux/Cargo.toml'), '[package]\nname = "renderonly-linux"\nversion = "0.1.0"\nedition = "2021"\n[[bin]]\nname = "renderonly-render"\npath = "src/bin/renderonly-render.rs"\n');
+    writeFileSync(join(dir, 'linux/src/bin/renderonly-render.rs'), 'fn main() {}\n');
+    const app = { dir, name: 'renderonly', crate: kind => `renderonly-${kind}` };
+    expect(() => buildFor(app, 'linux', dir, join(dir, 'run'))).toThrow(/renderonly has no Linux host: renderonly-linux builds no binary from src\/main\.rs \(it builds renderonly-render\)/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

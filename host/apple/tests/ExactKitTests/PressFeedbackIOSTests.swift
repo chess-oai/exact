@@ -378,16 +378,21 @@ final class PressFeedbackIOSTests: XCTestCase {
         XCTAssertEqual(v.transform, CGAffineTransform(scaleX: 2, y: 2))
     }
 
-    /// D2: a quick tap in a scroll view arrives late, its down and up in one
-    /// turn (`delaysContentTouches`). The release waits until the press has
-    /// eased in, so the tap shows, as a UIButton's highlight does.
-    func testAReleaseBeforeThePressWasSeenWaitsForIt() throws {
+    /// D7 "Timing" item 3: a quick tap in a scroll view arrives late, its
+    /// down and up in one turn (`delaysContentTouches`). The press lands at
+    /// once and is let go a frame later, so the tap shows, as a UIButton's
+    /// highlight does.
+    func testAReleaseBeforeThePressWasSeenLandsItAndLetsGoAFrameLater() throws {
         let (_, v) = try fixture()
         v.pressed = true
         v.pressed = false
         XCTAssertTrue(v.press.releaseHeld)
-        XCTAssertEqual(v.press.to, 0.97, "still pressing in")
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: PressFeedback.duration + 0.05))
+        XCTAssertEqual(v.press.to, 0.97)
+        XCTAssertEqual(v.pressFactor, 0.97, "landed pressed")
+        XCTAssertNil(v.layer.animation(forKey: "press"), "at once")
+        // The release runs on the main queue a frame later: waited for, not slept past.
+        let until = Date(timeIntervalSinceNow: 2)
+        while v.press.releaseHeld, Date() < until { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
         XCTAssertFalse(v.press.releaseHeld)
         XCTAssertEqual(v.press.to, 1, "then released")
         RunLoop.main.run(until: Date(timeIntervalSinceNow: PressFeedback.duration + 0.1))
@@ -505,7 +510,7 @@ final class PressFeedbackIOSTests: XCTestCase {
         // model, is the model pressed to 0.75.
         let k: CGFloat = 0.75 / 0.5, o = v.transformOriginPoint, d = CGPoint(x: o.x - v.bounds.midX, y: o.y - v.bounds.midY)
         let mid = CATransform3DConcat(CATransform3DMakeAffineTransform(CGAffineTransform(translationX: d.x, y: d.y).scaledBy(x: k, y: k).translatedBy(x: -d.x, y: -d.y)), pressed)
-        let model = CATransform3DConcat(try XCTUnwrap(v.spaceTransform(origin: d, scale: CGPoint(x: 0.75, y: 0.75))), CATransform3DIdentity)
+        let model = CATransform3DConcat(try XCTUnwrap(v.spaceTransform(origin: d, scale: CGPoint(x: 0.75, y: 0.75), list: .identity)), CATransform3DIdentity)
         for (a, b) in zip(entries(mid), entries(model)) { XCTAssertEqual(a, b, accuracy: 1e-9, "inside the rotation part way too") }
     }
 

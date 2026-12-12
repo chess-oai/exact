@@ -26,17 +26,25 @@ fn mac_draws(readout: HeaderNode<'_>) -> bool {
     }
 }
 
+/// Whether `button` lowered as a native button (`TextStyle.native`), or was
+/// not reached by lowering (given the benefit). One lowered more than one way
+/// (a slot's fill placed twice) is read as custom.
+fn is_native_button(button: HeaderNode<'_>, lowered: &TextStyles) -> bool {
+    let (Some(("button", _, _)), Some(instance)) = (button.element(), button.instance()) else {
+        return false;
+    };
+    let site = lowered.get(&(button.span(), instance, "button".into()));
+    !matches!(site, Some(style) if style.as_ref().and_then(|s| s.native) != Some(true))
+}
+
 /// `HeaderMac.showable` accepts every native button (lowering admits only a
 /// symbol as its image), and of a custom button a badge, a painted face or a
 /// toolbar item of text and at most one image. A `button` lowering did not
 /// reach is given the benefit. One it lowered more than one way (a slot's
 /// fill placed twice) is read as a custom button.
 fn mac_button(button: HeaderNode<'_>, lowered: &TextStyles) -> bool {
-    if let (Some(("button", _, _)), Some(instance)) = (button.element(), button.instance()) {
-        let site = lowered.get(&(button.span(), instance, "button".into()));
-        if !matches!(site, Some(style) if style.as_ref().and_then(|s| s.native) != Some(true)) {
-            return true;
-        }
+    if is_native_button(button, lowered) {
+        return true;
     }
     // `HeaderMac`'s `textOnly` reads the node kind that the tag lowers to.
     fn text_only(node: HeaderNode<'_>) -> bool {
@@ -126,7 +134,7 @@ fn mac_dot(node: HeaderNode<'_>) -> bool {
 /// (`HeaderMac.titleTabs`): two or more tabs, each a `button role="tab"` that
 /// presses and shows a title alone. Tabs or titles the compiler cannot see
 /// (an `if`, a `for`, a use, a computed text) are given the benefit.
-fn mac_tabs(list: HeaderNode<'_>) -> bool {
+fn mac_tabs(list: HeaderNode<'_>, lowered: &TextStyles) -> bool {
     let mut tabs = 0;
     for k in list.children() {
         match part(k) {
@@ -137,7 +145,7 @@ fn mac_tabs(list: HeaderNode<'_>) -> bool {
         let Some(("button", _, attrs)) = k.element() else {
             return false;
         };
-        if literal(attrs, "role") != Some("tab") || !has(attrs, "press") || !mac_title(k) {
+        if literal(attrs, "role") != Some("tab") || !has(attrs, "press") || !mac_title(k, lowered) {
             return false;
         }
         tabs += 1;
@@ -145,9 +153,32 @@ fn mac_tabs(list: HeaderNode<'_>) -> bool {
     tabs >= 2
 }
 
-/// Whether a tab shows a title alone: texts and nothing else, one of them
-/// words (an `aria-label` is no title).
-fn mac_title(tab: HeaderNode<'_>) -> bool {
+/// Whether a tab shows a title alone (`HeaderMac.titleTabs`): for a native
+/// button, non-empty words and no symbol (a badge beside the title stays
+/// admitted because `HeaderMac.titleTabs` checks `tab.face?.symbol == nil`);
+/// for a custom button, texts and nothing else, one of them words (an
+/// `aria-label` is no title).
+fn mac_title(tab: HeaderNode<'_>, lowered: &TextStyles) -> bool {
+    if is_native_button(tab, lowered) {
+        let mut words = false;
+        for (node, ()) in tab.regions()[0].walk_regions_with((), |k, _| {
+            [matches!(part(k), Part::Box).then_some(()), None]
+        }) {
+            match (part(node), node.element()) {
+                (Part::Hidden, _) => {}
+                (Part::Doubt, _) => words = true,
+                (_, Some(("image", positional, _))) if matches!(positional.first(), Some(Expr::Str(s, _)) if s.starts_with("symbol:")) =>
+                {
+                    return false;
+                }
+                (_, Some((tag, positional, _))) if lowers_to_text(tag) => {
+                    words |= !matches!(positional.first(), Some(Expr::Str(s, _)) if s.is_empty());
+                }
+                _ => {}
+            }
+        }
+        return words;
+    }
     let mut words = false;
     for t in tab.children() {
         match (part(t), t.element()) {
@@ -229,7 +260,7 @@ pub(super) fn mac_refusal(
                 Part::Tablist if opted_out(k) => "a tablist that writes `appearance=\"none\"`",
                 Part::Tablist if kept => "a tablist in a box that writes `appearance=\"none\"`",
                 Part::Tablist if at[TABLIST] == Place::Taken => "a second tablist",
-                Part::Tablist if !mac_tabs(k) => {
+                Part::Tablist if !mac_tabs(k, lowered) => {
                     "a tablist that is not two or more tabs each showing a title alone"
                 }
                 Part::Search => {

@@ -162,7 +162,7 @@ fn a_nested_same_component_slot_reads_the_nearer_value_and_siblings_read_outer()
 
 #[test]
 fn a_slot_exposure_refuses_shadowing_enclosing_provide_or_other_slot() {
-    let assert_taken = |src: &str, line: u32, lists: &str| {
+    let assert_taken = |src: &str, line: u32, lists: &str, expected_related: &[(u32, &str)]| {
         let error = contract::compile(src).unwrap_err();
         assert_eq!(error.id, "syntax-slot-name-taken", "{error}");
         assert_eq!(error.span.line, line, "{error}");
@@ -171,18 +171,72 @@ fn a_slot_exposure_refuses_shadowing_enclosing_provide_or_other_slot() {
             !error.message.chars().any(|c| c.is_ascii_digit()),
             "{error}"
         );
+        let got_related: Vec<(u32, &str)> = error
+            .related
+            .iter()
+            .map(|r| (r.span.line, r.note.as_str()))
+            .collect();
+        assert_eq!(got_related, expected_related, "{error}");
     };
-    // `provide` above the use is refused even when the fill is empty, once for every name.
+    // `provide` above the use is refused even when the fill is empty, once for every name,
+    // naming each colliding `slot` line and supplier as related locations.
     assert_taken(
         "component App\n  provide\n    a = \"app\"\n    b = \"app\"\n  view\n    Group()\n\ncomponent Group\n  slot\n    a = \"own\"\n    b = \"own\"\n    c = \"own\"\n  view\n    column\n      children\n",
         6,
         "`Group`'s `slot` lists `a`, `b`, and a `provide` section",
+        &[
+            (10, "`Group`'s `slot` lists `a` here"),
+            (3, "`App`'s `provide` supplies `a` here"),
+            (11, "`Group`'s `slot` lists `b` here"),
+            (4, "`App`'s `provide` supplies `b` here"),
+        ],
     );
-    // Another component's exposure of the same name is refused.
+    // Another component's exposure of the same name is refused, naming both `slot` lines.
     assert_taken(
         "component App\n  view\n    Outer()\n      Inner()\n        text \"x\"\n\ncomponent Outer\n  slot\n    shared = \"outer\"\n  view\n    column\n      children\n\ncomponent Inner\n  slot\n    shared = \"inner\"\n  view\n    column\n      children\n",
         4,
         "`Inner`'s `slot` lists `shared`, and",
+        &[
+            (16, "`Inner`'s `slot` lists `shared` here"),
+            (9, "`Outer`'s `slot` supplies `shared` here"),
+        ],
+    );
+
+    // Across files, each related location resolves to its own file path.
+    let dir = Scratch::new(format!("exact-slot-taken-files-{}", std::process::id()));
+    let ui_path = dir.join("ui.contract");
+    let app_path = dir.join("app.contract");
+    std::fs::write(
+        &ui_path,
+        "component Group\n  slot\n    shared = \"own\"\n  view\n    children\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &app_path,
+        "use Group from \"./ui.contract\"\n\ncomponent App\n  provide\n    shared = \"app\"\n  view\n    Group()\n",
+    )
+    .unwrap();
+    let cross = contract::compile_path(&app_path).unwrap_err();
+    assert_eq!(cross.id, "syntax-slot-name-taken", "{cross}");
+    assert_eq!(cross.span.line, 7, "{cross}");
+    assert_eq!(cross.related.len(), 2, "{cross}");
+    assert_eq!(cross.related[0].span.line, 3, "{cross}");
+    assert_eq!(
+        cross.related[0]
+            .file
+            .as_deref()
+            .and_then(|p| p.canonicalize().ok()),
+        ui_path.canonicalize().ok(),
+        "{cross}"
+    );
+    assert_eq!(cross.related[1].span.line, 5, "{cross}");
+    assert_eq!(
+        cross.related[1]
+            .file
+            .as_deref()
+            .and_then(|p| p.canonicalize().ok()),
+        app_path.canonicalize().ok(),
+        "{cross}"
     );
 
     // A component used in the fill may still `provide` the name over its own view.
@@ -548,16 +602,29 @@ fn slot_exposure_readers_handle_imported_derives_fns_types_lean_and_fmt() {
     let root_bad = "component App\n  slot\n    bad = 1 + \"x\"\n  view\n    text \"ok\"\n";
     assert_eq!(contract::compile(root_bad).unwrap_err().id, "type-operand");
 
-    // `contract fmt` is idempotent on the corpus file; `contract lean` works while
-    // `contract lean --components` refuses exposures with `lean-unexpanded`.
+    // `contract fmt` is idempotent on the corpus file; both `contract lean` and
+    // `contract lean --components` emit the corpus file with its slot exposures.
     let corpus_src = corpus("slot-expose.contract");
     assert_eq!(
         contract_syntax::fmt::format(&corpus_src).unwrap(),
         corpus_src
     );
     contract::lean::lean(&corpus_src, "SlotExpose").unwrap();
-    let err = contract::lean::lean_components(&corpus_src, "SlotExpose").unwrap_err();
-    assert_eq!(err.id, "lean-unexpanded", "{err}");
+    let components = contract::lean::lean_components(&corpus_src, "SlotExpose").unwrap();
+    assert!(components.contains("exposes := ["), "{components}");
+    assert!(
+        components.contains("name := \"groupValue\""),
+        "{components}"
+    );
+    assert!(
+        components.contains("name := \"groupSelect\""),
+        "{components}"
+    );
+    assert!(
+        components.contains("name := \"groupPrefix\""),
+        "{components}"
+    );
+    assert!(components.contains("span := .some {"), "{components}");
 }
 
 #[test]
@@ -614,4 +681,153 @@ fn action_hints_resolve_through_slot_exposures() {
         assert_eq!(err.id, "type-unknown-function", "{err}");
         assert!(!err.message.contains("did you mean"), "{err}");
     }
+}
+
+#[test]
+fn a_bare_read_or_call_of_a_slot_name_in_a_fill_hints_inject() {
+    let group = "component Group\n  state current = \"bold\"\n  action select(v: string)\n    current = v\n  action groupSelect(v: string)\n    current = v\n  slot\n    groupValue = current\n    pick = select\n    groupSelect\n  view\n    column\n      children\n\ncomponent Box\n  slot\n  view\n    column\n      children\n";
+
+    // Bare value read directly in the fill and inside a nested fill.
+    for body in [
+        "      text groupValue\n",
+        "      Box()\n        text groupValue\n",
+    ] {
+        let src = format!("component App\n  view\n    Group()\n{body}\n{group}");
+        let err = contract::compile(&src).unwrap_err();
+        assert_eq!(err.id, "type-unknown-name", "{err}");
+        assert!(
+            err.message
+                .contains("`Group`'s `slot` hands `groupValue` only to an `inject`"),
+            "{err}"
+        );
+    }
+
+    // Bare action call for a renamed slot binding and for a shorthand matching an action name.
+    let renamed = format!(
+        "component App\n  view\n    Group()\n      button \"Go\" press=pick(\"bold\")\n\n{group}"
+    );
+    let err = contract::compile(&renamed).unwrap_err();
+    assert_eq!(err.id, "type-unknown-function", "{err}");
+    assert!(
+        err.message
+            .contains("`Group`'s `slot` hands `pick` only to an `inject`"),
+        "{err}"
+    );
+
+    let shorthand = format!(
+        "component App\n  view\n    Group()\n      button \"Go\" press=groupSelect(\"bold\")\n\n{group}"
+    );
+    let err = contract::compile(&shorthand).unwrap_err();
+    assert_eq!(err.id, "type-handler-action", "{err}");
+    assert!(
+        err.message
+            .contains("`Group`'s `slot` hands `groupSelect` only to an `inject`"),
+        "{err}"
+    );
+
+    // Outside the fill (sibling or the group's own prop), no slot-exposure hint is added.
+    let sibling = format!(
+        "component App\n  view\n    column\n      Group()\n        text \"ok\"\n      text groupValue\n\n{group}"
+    );
+    let err = contract::compile(&sibling).unwrap_err();
+    assert_eq!(err.id, "type-unknown-name", "{err}");
+    assert!(!err.message.contains("hands `groupValue`"), "{err}");
+
+    let prop_arg = format!(
+        "component App\n  view\n    Group(label=groupValue)\n      text \"ok\"\n\n{}",
+        group.replace(
+            "component Group\n",
+            "component Group\n  props\n    label: string\n"
+        )
+    );
+    let err = contract::compile(&prop_arg).unwrap_err();
+    assert_eq!(err.id, "type-unknown-name", "{err}");
+    assert!(!err.message.contains("hands `groupValue`"), "{err}");
+}
+
+#[test]
+fn a_use_reached_under_different_providers_merges_missing_and_taken_names() {
+    let missing_src = |order: (&str, &str)| {
+        format!(
+            "component App\n  view\n    column\n      {}()\n      {}()\n\ncomponent ProvideA\n  provide\n    a = \"a\"\n  view\n    Wrapper()\n\ncomponent ProvideB\n  provide\n    b = \"b\"\n  view\n    Wrapper()\n\ncomponent Wrapper\n  view\n    Part()\n\ncomponent Part\n  inject\n    a: string\n    b: string\n  view\n    text `${{a}}-${{b}}`\n",
+            order.0, order.1
+        )
+    };
+    for order in [("ProvideA", "ProvideB"), ("ProvideB", "ProvideA")] {
+        let err = contract::compile(&missing_src(order)).unwrap_err();
+        assert_eq!(err.id, "syntax-missing-provide", "{err}");
+        assert_eq!(
+            err.message,
+            "`Part` injects `a`, `b`, and no component above this use provides them: in this component or one that uses it, write a `provide` section with `a = …`, `b = …` indented under it"
+        );
+    }
+
+    let taken_src = |order: (&str, &str)| {
+        format!(
+            "component App\n  view\n    column\n      {}()\n      {}()\n\ncomponent ProvideA\n  provide\n    a = \"a\"\n  view\n    Wrapper()\n\ncomponent ProvideB\n  provide\n    b = \"b\"\n  view\n    Wrapper()\n\ncomponent Wrapper\n  view\n    Group()\n      text \"ok\"\n\ncomponent Group\n  slot\n    a = \"own-a\"\n    b = \"own-b\"\n  view\n    column\n      children\n",
+            order.0, order.1
+        )
+    };
+    for order in [("ProvideA", "ProvideB"), ("ProvideB", "ProvideA")] {
+        let err = contract::compile(&taken_src(order)).unwrap_err();
+        assert_eq!(err.id, "syntax-slot-name-taken", "{err}");
+        assert_eq!(
+            err.message,
+            "`Group`'s `slot` lists `a`, `b`, and a `provide` section or another component's `slot` already supplies them at this use: a slot never overrides a name its caller supplies, so rename them in one of the two"
+        );
+        let related: Vec<(u32, &str)> = err
+            .related
+            .iter()
+            .map(|r| (r.span.line, r.note.as_str()))
+            .collect();
+        assert_eq!(
+            related,
+            vec![
+                (26, "`Group`'s `slot` lists `a` here"),
+                (9, "`ProvideA`'s `provide` supplies `a` here"),
+                (27, "`Group`'s `slot` lists `b` here"),
+                (15, "`ProvideB`'s `provide` supplies `b` here"),
+            ],
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn slot_arity_orders_groups_own_view_ahead_of_its_fill() {
+    // `Group` renders a mismatched `LocalItem` before `children` and an `AfterItem` after it,
+    // while `App` supplies a mismatched `FillItem` (even declared ahead of `LocalItem`).
+    let slot_local_first = "component App\n  view\n    Group()\n      FillItem()\n\ncomponent FillItem\n  inject\n    pick: action\n  view\n    button \"Fill\" press=pick(1)\n\ncomponent Group\n  action zero\n    focus(\"a\")\n  provide\n    pick = zero\n  slot\n    pick = zero\n  view\n    column\n      LocalItem()\n      children\n      AfterItem()\n\ncomponent LocalItem\n  inject\n    pick: action\n  view\n    button \"Local\" press=pick(1)\n\ncomponent AfterItem\n  inject\n    pick: action\n  view\n    button \"After\" press=pick(1)\n";
+    let provide_local_first = slot_local_first
+        .replace("    Group()\n      FillItem()", "    Group()")
+        .replace("  slot\n    pick = zero\n", "")
+        .replace("      children", "      FillItem()");
+    let err = contract::compile(slot_local_first).unwrap_err();
+    assert_eq!(err.id, "analyze-action-arity", "{err}");
+    assert!(err.message.contains("LocalItem.pick"), "{err}");
+    assert_twin_pair(
+        "arity local before fill",
+        slot_local_first,
+        &provide_local_first,
+        None,
+    );
+
+    // When `LocalItem` is valid, the fill's mismatch still precedes `AfterItem` after `children`.
+    let slot_fill_before_after = slot_local_first.replace(
+        "button \"Local\" press=pick(1)",
+        "button \"Local\" press=pick",
+    );
+    let provide_fill_before_after = provide_local_first.replace(
+        "button \"Local\" press=pick(1)",
+        "button \"Local\" press=pick",
+    );
+    let err = contract::compile(&slot_fill_before_after).unwrap_err();
+    assert_eq!(err.id, "analyze-action-arity", "{err}");
+    assert!(err.message.contains("FillItem.pick"), "{err}");
+    assert_twin_pair(
+        "arity fill before after",
+        &slot_fill_before_after,
+        &provide_fill_before_after,
+        None,
+    );
 }

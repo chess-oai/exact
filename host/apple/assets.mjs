@@ -5,7 +5,7 @@ import { spawnSync, WATCH_MINIMUM_OS } from './toolchain.mjs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, dirname, relative, resolve, isAbsolute } from 'node:path';
-import { chmodSync, closeSync, lstatSync, openSync, readlinkSync, readSync, copyFileSync, realpathSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, lstatSync, openSync, readlinkSync, readSync, copyFileSync, realpathSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 // The build's stamp, which build.mjs merges into Info.plist beside the icon keys.
 export { buildInfo, sourceDateEpoch } from './buildinfo.mjs';
 import { distributionRevision, sourceDateEpoch } from './buildinfo.mjs';
@@ -760,6 +760,17 @@ export function helperEntitlements(bundle, manifest, compat, order) {
   return signed;
 }
 
+/** The App Sandbox entitlements a sandboxed build signs the app with (LLP 1030.005 D2): the bake's
+ * `reach.sandboxEntitlements`, each true. Any of `reach.sandboxRefusals` refuses the build, all named at once. */
+export function sandboxEntitlements(compat) {
+  const refusals = compat?.reach?.sandboxRefusals ?? [];
+  if (refusals.length) throw new Error(`grant-sandbox: the Mac App Store sandbox cannot take ${refusals.length === 1 ? 'this line' : 'these lines'} (LLP 1030.005 D2); a Developer ID build keeps them:\n  ${refusals.join('\n  ')}`);
+  const keys = compat?.reach?.sandboxEntitlements;
+  if (!Array.isArray(keys) || !keys.includes('com.apple.security.app-sandbox'))
+    throw new Error('grant-sandbox: the bake lacks com.apple.security.app-sandbox. Rebuild with this checkout.');
+  return Object.fromEntries(keys.map((key) => [key, true]));
+}
+
 /** The release's signature walk: every path `signingOrder` names, innermost first, with `identity`, the hardened
  *  runtime (unless `hardened` is false: an ad hoc store build's, LLP 1030.005 D4) and `timestamp`. The app carries
  *  `macReleaseEntitlements`, a helper a runtime grant names its own (`helperEntitlements`), and an app extension
@@ -789,7 +800,7 @@ export function signRelease(bundle, { compat, manifest, identity, id, scratch, t
   // What the build signed under its embedded macOS profile (LLP 1133.010 D7), kept as the build chose it.
   if (existsSync(resolve(bundle, 'Contents/embedded.provisionprofile'))) Object.assign(widgets, profileEntitlements(bundle));
   if (store || sandbox) {
-    Object.assign(widgets, Object.fromEntries((compat?.reach?.sandboxEntitlements ?? []).map((key) => [key, true])));
+    Object.assign(widgets, sandboxEntitlements(compat));
     const helper = plistFile({ 'com.apple.security.app-sandbox': true, 'com.apple.security.inherit': true });
     for (const path of order) {
       if (path === bundle || plists.has(path) || /\.appex\//.test(path)) continue;
@@ -966,6 +977,26 @@ export function launchImageFiles(keys, dir) {
   return name ? readdirSync(dir).filter(file => file.startsWith(`${name}@`)) : [];
 }
 
+function fileDigest(path, block) {
+  const hash = createHash('sha256'), fd = openSync(path, 'r');
+  try { let n; while ((n = readSync(fd, block, 0, block.length, null))) hash.update(block.subarray(0, n)); }
+  finally { closeSync(fd); }
+  return hash.digest('hex');
+}
+
+/** Verify the private copy, so a Cargo rewrite cannot change the bytes we publish. */
+export function captureAppleProduct(build, source, destination) {
+  const product = build.products.find(p => p.path === source);
+  const dir = mkdtempSync(resolve(dirname(destination), '.product-')), copy = resolve(dir, 'copy');
+  try {
+    copyFileSync(source, copy, constants.COPYFILE_FICLONE);
+    if (!product || product.bytes !== lstatSync(copy).size || product.sha256 !== fileDigest(copy, Buffer.alloc(1024 * 1024))) {
+      throw new Error(`Cargo product changed before Apple capture: ${source}`);
+    }
+    renameSync(copy, destination);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
 /** Validate links before copying. Relative links stay inside their declared
  * tree, so a copied helper cannot accidentally depend on the producer machine.
  * An iOS tree holds neither links, which `bundle:` follows none of, nor
@@ -993,10 +1024,7 @@ export function nativeResourceInventory(app, contents = null, platform = 'macos'
           throw new Error(`native resource link escapes its tree: ${path}`);
       } else if (stat.isDirectory()) item.directory = true;
       else if (stat.isFile()) {
-        const hash = createHash('sha256'), fd = openSync(path, 'r');
-        try { let n; while ((n = readSync(fd, block, 0, block.length, null))) hash.update(block.subarray(0, n)); }
-        finally { closeSync(fd); }
-        item.sha256 = hash.digest('hex');
+        item.sha256 = fileDigest(path, block);
         // Everything under Contents/Helpers is signed as code; a file that is not, outside a nested bundle (a helper app's
         // own Info.plist), fails only at the final codesign, "code object is not signed at all" (LLP 1156.004 D2).
         const placed = `${to}/${name}`.split('/');

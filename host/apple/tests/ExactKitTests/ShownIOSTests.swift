@@ -795,7 +795,8 @@ final class ShownIOSTests: XCTestCase {
             self.window?.layoutIfNeeded()
         }
         let image = try XCTUnwrap(p.views[2])
-        XCTAssertNotNil(image.symbolView, "a symbol's own view")
+        XCTAssertNotNil(image.symbolLayer, "a static symbol's own layer")
+        XCTAssertNil(image.symbolView, "no child UIImageView for a static symbol")
         XCTAssertEqual(moving(image.layer), [])
     }
 }

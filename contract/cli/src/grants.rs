@@ -53,17 +53,22 @@ fn sources(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        if ft.is_dir() {
             if depth < 6 && !SKIP.contains(&&*name) {
                 sources(&path, depth + 1, out);
             }
-        } else if (name.ends_with(".ts") && !name.ends_with(".d.ts")) || name.ends_with(".rs") {
+        } else if ft.is_file()
+            && ((name.ends_with(".ts") && !name.ends_with(".d.ts")) || name.ends_with(".rs"))
+        {
             out.push(path);
         }
     }
@@ -71,28 +76,13 @@ fn sources(dir: &Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
 
 /// The commands of `file`'s actions, in order, through `if`, `match` and calls.
 fn commands(file: &File) -> Vec<(&str, &[Expr], Span)> {
-    fn walk<'f>(stmts: &'f [Stmt], out: &mut Vec<(&'f str, &'f [Expr], Span)>) {
-        for s in stmts {
-            match s {
-                Stmt::Command { name, args, span } => out.push((name, args, *span)),
-                Stmt::If {
-                    then, otherwise, ..
-                } => {
-                    walk(then, out);
-                    walk(otherwise, out);
-                }
-                Stmt::Match { some, none, .. } => {
-                    walk(&some.1, out);
-                    walk(none, out);
-                }
-                Stmt::Call { body, .. } => walk(body, out),
-                _ => {}
-            }
-        }
-    }
     let mut out = Vec::new();
     for a in file.components.iter().flat_map(|c| &c.actions) {
-        walk(&a.body, &mut out);
+        for s in Stmt::walk(&a.body) {
+            if let Stmt::Command { name, args, span } = s {
+                out.push((name.as_str(), args.as_slice(), *span));
+            }
+        }
     }
     out
 }
@@ -339,17 +329,10 @@ fn module_uses(file: &File) -> Vec<(Vec<String>, Span, String)> {
             continue;
         }
         fn sends(stmts: &[Stmt], name: &str) -> Option<Span> {
-            stmts.iter().find_map(|s| match s {
+            Stmt::walk(stmts).find_map(|s| match s {
                 Stmt::Send { source, span, .. } if source == name => Some(*span),
                 // A send that answers nothing is a statement (LLP 1133.004 D5).
                 Stmt::Command { name: n, span, .. } if n == name => Some(*span),
-                Stmt::If {
-                    then, otherwise, ..
-                } => sends(then, name).or_else(|| sends(otherwise, name)),
-                Stmt::Match { some, none, .. } => {
-                    sends(&some.1, name).or_else(|| sends(none, name))
-                }
-                Stmt::Call { body, .. } => sends(body, name),
                 _ => None,
             })
         }

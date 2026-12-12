@@ -51,19 +51,19 @@ component ScrollPoliciesScreen
         column padding=16 gap=8
           row gap=8 flex-wrap="wrap"
             for m in ["automatic", "scrollable-axes", "always", "never"] key=m
-              button press=chooseMode(m) aria-pressed=(mode == m) testId=`sa-scroll-mode-${m}`
+              button press=chooseMode(m) buttonStyle=(mode == m ? "filled" : "bordered") aria-pressed=(mode == m) testId=`sa-scroll-mode-${m}`
                 text m
           row gap=8 flex-wrap="wrap"
-            button press=chooseIndicators(indicators == "auto" ? "none" : "auto") aria-pressed=(indicators == "none") testId="sa-scroll-indicators"
+            button press=chooseIndicators(indicators == "auto" ? "none" : "auto") buttonStyle=(indicators == "none" ? "filled" : "bordered") aria-pressed=(indicators == "none") testId="sa-scroll-indicators"
               text `Indicators: ${indicators}`
-            button press=toggleAuthored aria-pressed=authored testId="sa-scroll-authored"
+            button press=toggleAuthored buttonStyle=(authored ? "filled" : "bordered") aria-pressed=authored testId="sa-scroll-authored"
               text "Content inset 20 on each edge"
           row gap=8 flex-wrap="wrap"
             for e in ["automatic", "soft", "hard", "hidden"] key=e
-              button press=chooseEffect(e) aria-pressed=(effect == e) testId=`sa-scroll-effect-${e}`
+              button press=chooseEffect(e) buttonStyle=(effect == e ? "filled" : "bordered") aria-pressed=(effect == e) testId=`sa-scroll-effect-${e}`
                 text `Edge: ${e}`
           Readout(label="UIKit's safe area for this route", value=insetsSaid(raw), expected="", ok=true, testId="sa-scroll-raw")
           Readout(label="The list's adjusted content inset", value=adjustedSaid(list), expected=(native ? `${pt(topOf(raw) + extra)} on the top and ${pt(bottomOf(raw) + extra)} on the bottom, in every mode` : "unavailable on the web"), ok=(native ? near(adjustedTop(list), topOf(raw) + extra) and near(adjustedBottom(list), bottomOf(raw) + extra) : true), testId="sa-scroll-adjusted")
           Readout(label="The list's laid-out frame: top and height", value=`${pt(frameOf(list).y)} ${pt(frameOf(list).height)}`, expected="", ok=true, testId="sa-scroll-frame")
           for n in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] key=n
-            text `Row ${n}` padding=12 background-color="-exact-secondary-background" testId=`sa-scroll-row-${n}`
+            text `Row ${n}` font-variant-numeric="tabular-nums" padding=12 background-color="-exact-secondary-background" testId=`sa-scroll-row-${n}`

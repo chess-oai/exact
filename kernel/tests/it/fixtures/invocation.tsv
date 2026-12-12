@@ -1,8 +1,8 @@
 # What a button invokes, as HTML's button activation resolves it: exact_kernel::Invocation and host/apple/Sources/ExactKit/Invocation.swift.
 # kernel/tests/it/invocation.rs and InvocationTests.swift both read this file. Each builds the `element`s under one root, applies the `rename`s in order,
 # with each `paragraph` holding its `run`s (inline text: run id, paragraph id, props), then adds each `case`'s source (a button, a native button or a view) as a new child and checks what it invokes: target id and action, or `-` for nothing,
-# and whether that opens a popover (a header's menu button). Props are `name=value` separated by `;`. Among elements that share an id, a view is named before
-# an inline run, then the lowest node id.
+# and whether that opens a popover (a header's menu button). Props are `name=value` separated by `;`. Among elements that share an id, views and inline runs
+# alike, the first in tree order is named (the root's children are the rows in order, a paragraph's runs after it), as `document.getElementById` takes it.
 # kind	fields
 element	10	id=a;popover=auto
 element	11	id=b;popover=auto
@@ -13,10 +13,14 @@ element	15	id=dup;popover=auto
 element	16	id=dup
 element	17	id=n;popover=auto
 element	18	id=n;popover=auto
+element	31	id=t;popover=auto
+element	30	id=t;popover=auto
+element	19	id=rv;popover=auto
 paragraph	20
 run	21	20	id=ra
 run	22	20	id=ronly
 run	24	20	id=rp;popover=auto
+run	25	20	id=rv
 element	23	id=ra;popover=auto
 rename	17	n2
 rename	17	n
@@ -38,9 +42,11 @@ case	button	popovertarget=a;popovertargetaction=HIDE	10 hide	-	popovertargetacti
 case	button	popovertarget=a;popovertargetaction= hide 	10 toggle	menu	an invalid action toggles
 case	button	popovertarget=a;popovertargetaction=	10 toggle	menu	an empty action toggles
 case	button	popovertarget=	-	-	an empty popovertarget names nothing
-case	button	popovertarget=dup	15 toggle	menu	duplicate ids: the lowest node id
-case	button	popovertarget=n	17 toggle	menu	duplicate ids: the lowest node id, whatever order the ids were set in
-case	button	commandfor=ra;command=show-popover	23 show	menu	a view is named before an inline run, whatever their ids
+case	button	popovertarget=dup	15 toggle	menu	duplicate ids: the first in tree order
+case	button	popovertarget=n	17 toggle	menu	duplicate ids: the first in tree order, whatever order the ids were set in
+case	button	popovertarget=t	31 toggle	menu	duplicate ids: the first in tree order, not the lowest node id
+case	button	commandfor=ra;command=show-popover	-	-	an inline run first names an element no command acts on
+case	button	commandfor=rv;command=show-popover	19 show	menu	a view before an inline run is named
 case	button	commandfor=ronly;command=show-popover;popovertarget=a	-	-	one naming an inline run names an element: no fallback
 case	button	popovertarget=rp	-	-	an inline run is no popover, whatever it says
 case	button	commandfor=rp;command=show-popover;popovertarget=a	-	-	nor a command's target

@@ -92,7 +92,7 @@ pub(crate) fn apply(arena: &NodeArena, slot: u32, s: &mut taffy::style::Style) {
     }
     let tag = arena.props(slot).str(PropId::SemanticTag).unwrap();
     let style = arena.style(slot);
-    let said = |id| style.mask.has(id);
+    let said = |id| style.mask.has(id) || style.written.has(id);
     let direction = arena.computed_source(slot, StyleId::Direction).direction;
     let rtl = direction == Direction::Rtl;
     let on = |pair| style.physical_rows(pair, direction);

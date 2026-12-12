@@ -131,5 +131,33 @@ final class FixedGradientIOSTests: XCTestCase {
         XCTAssertEqual(g.endPoint.y, 1, accuracy: 0.01)
         XCTAssertNil(p.fixedGradients.allObjects.first)
     }
+
+    func testOffscreenFixedGradientIsCulledUntilScrolledIntoView() throws {
+        let p = presenter()
+        let style: [String: Any] = ["background_image": gradient, "background_attachment": "fixed"]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 2, "kind": "view", "style": style],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 1500.0, "w": 200.0, "h": 100.0],
+            ["op": "content", "id": 1, "w": 300.0, "h": 2000.0],
+        ]))
+        let scroller = try XCTUnwrap(p.views[1]?.scrollView)
+        let far = try XCTUnwrap(p.views[2])
+        far.layer.displayIfNeeded()
+        let g = try XCTUnwrap(far.boxGradient)
+        let before = (g.startPoint.y, g.endPoint.y)
+        // Small scroll keeps the node > 1 viewport away: visibleOnly culls re-aim.
+        scroller.contentOffset = CGPoint(x: 0, y: 100)
+        p.reaimFixedGradients()
+        XCTAssertEqual(g.startPoint.y, before.0, accuracy: 0.001)
+        XCTAssertEqual(g.endPoint.y, before.1, accuracy: 0.001)
+        // Scroll the node into the viewport (y = 100 in 300pt viewport): re-aims accurately.
+        scroller.contentOffset = CGPoint(x: 0, y: 1400)
+        p.reaimFixedGradients()
+        XCTAssertEqual(g.startPoint.y, -1.0, accuracy: 0.02)
+        XCTAssertEqual(g.endPoint.y, 2.0, accuracy: 0.02)
+    }
 }
 #endif

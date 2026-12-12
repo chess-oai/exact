@@ -105,6 +105,7 @@ impl<D: DataSource + Default + 'static> App<D> {
                 return self.tray_access::<DEVELOPMENT>(events, request)
             }
             crate::accessibility::Event::DisplayChanged(display_change) => {
+                self.bounds.cancel();
                 let source = if display_change {
                     fullscreen::UpdateSource::DisplayChange
                 } else {
@@ -129,7 +130,14 @@ impl<D: DataSource + Default + 'static> App<D> {
                 self.hide_by_app();
             }
             Event::Fullscreen(enter) => {
+                self.bounds.cancel();
                 self.sync_fullscreen(Some(enter), fullscreen::UpdateSource::Command)
+            }
+            Event::SetBounds(rect, animate) => {
+                self.apply_set_bounds(rect, animate);
+            }
+            Event::SetAspectRatio(ratio) => {
+                self.bounds.set_aspect_ratio(ratio);
             }
             Event::Agent(ref line, ref reply) if DEVELOPMENT => {
                 // The stdio thread closes the loop after it flushes the final reply.
@@ -247,6 +255,42 @@ impl<D: DataSource + Default + 'static> App<D> {
             presenter.repaint();
             window.request_redraw();
         }
+        self.bounds.set_fullscreen(
+            self.fullscreen.confirmed() || self.fullscreen.has_pending_transition(),
+        );
+    }
+
+    pub(super) fn apply_set_bounds(&mut self, rect: [f64; 4], animate: bool) {
+        let Some(window) = self.window.clone() else {
+            if let Some(p) = &mut self.presenter {
+                p.host_mut()
+                    .log("setBounds refused: the window is unavailable");
+            }
+            return;
+        };
+        let fullscreen = self.fullscreen.confirmed() || self.fullscreen.has_pending_transition();
+        let custom_titlebar = self.titlebar.as_ref().is_some_and(|bar| bar.enabled());
+        match self.bounds.apply(
+            &window,
+            rect,
+            animate,
+            self.min_size,
+            custom_titlebar,
+            self.hidden,
+            fullscreen,
+            self.config.agent,
+        ) {
+            Ok(true) => {
+                self.resized();
+                window.request_redraw();
+            }
+            Ok(false) => {}
+            Err(reason) => {
+                if let Some(p) = &mut self.presenter {
+                    p.host_mut().log(format!("setBounds refused: {reason}"));
+                }
+            }
+        }
     }
 
     pub(super) fn fit_viewport(
@@ -301,11 +345,20 @@ impl<D: DataSource + Default + 'static> App<D> {
             self.flush_wheel_and_sync();
             self.drain_cancels();
         }
-        let Some(p) = &self.presenter else { return };
+        if self.presenter.is_none() {
+            return;
+        }
         let delta = match delta {
-            MouseScrollDelta::LineDelta(x, y) => Delta::lines(x, y, crate::wheel::preferences()),
-            MouseScrollDelta::PixelDelta(at) => Delta::Pixels(at.x, at.y),
+            MouseScrollDelta::LineDelta(x, y) => {
+                self.wheel
+                    .classify_lines(x, y, crate::wheel::preferences(), at_ms)
+            }
+            MouseScrollDelta::PixelDelta(at) => {
+                self.wheel.record_touchpad_at(at_ms);
+                Delta::Pixels(at.x, at.y)
+            }
         };
+        let Some(p) = &self.presenter else { return };
         let report = Report {
             at_ms,
             position: self.pointer,
@@ -463,6 +516,7 @@ impl<D: DataSource + Default + 'static> App<D> {
                 .chain(pads_active.then(|| self.pads.next_poll(now)))
                 .chain(p.collect_painter_retirement(now))
                 .chain(self.presents.next_poll())
+                .chain(self.bounds.next_step())
                 .min();
         if self.service_wake_due() {
             return true;
@@ -686,6 +740,12 @@ impl<D: DataSource + Default + 'static> App<D> {
             self.fail(events, error);
             return;
         }
+        if let Some(window) = self.window.clone() {
+            if self.bounds.tick(&window, Instant::now()) {
+                self.resized();
+                window.request_redraw();
+            }
+        }
         let visible = !self.unseen();
         let Some(p) = &mut self.presenter else { return };
         let wake = self.presents.poll(p, self.started);
@@ -758,6 +818,7 @@ impl<D: DataSource + Default + 'static> App<D> {
             .chain(retirement)
             .chain(pad_poll)
             .chain(caret)
+            .chain(self.bounds.next_step())
             .min();
         if redraw.is_some_and(|due| now >= due) {
             if let Some(window) = &self.window {

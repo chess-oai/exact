@@ -992,3 +992,36 @@ fn a_gradient_with_no_length_or_radius_paints_its_last_stop() {
         );
     }
 }
+
+#[test]
+fn extreme_paths_keep_bounds_and_transforms_within_f32() {
+    // Scaling a path near f32::MAX past f32::MAX rejects to an empty path instead of emitting `inf`.
+    let huge = parse_d("M0 0 L3e38 0");
+    assert!(huge.is_finite());
+    assert_eq!(huge.bounds(), Some((0.0, 0.0, 3e38, 0.0)));
+    assert!(huge.transformed(transform::scale(2.0, 2.0)).0.is_empty());
+    assert!(huge
+        .transformed([f32::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0])
+        .0
+        .is_empty());
+
+    // Cancelling intermediate products computed in f64 remain finite in f32.
+    let diag = parse_d("M3e38 3e38 L3e38 3e38");
+    let shear = diag.transformed([2.0, 0.0, -2.0, 1.0, 0.0, 0.0]);
+    assert!(shear.is_finite());
+    assert_eq!(shear.0, vec![Seg::Move(0.0, 3e38), Seg::Line(0.0, 3e38)]);
+
+    // A finite path whose span overflows f32 has no finite bounding box (`None`, never `inf` width).
+    let span = parse_d("M-3e38 0 L3e38 0");
+    assert!(span.is_finite());
+    assert_eq!(span.bounds(), None);
+    let cubic_span = parse_d("M-3e38 0 C3e38 0 -3e38 0 3e38 0");
+    assert!(cubic_span.is_finite());
+    assert_eq!(cubic_span.bounds(), None);
+
+    // Non-finite coordinates in a manually constructed path are rejected by both bounds and transformed.
+    let bad = Path(vec![Seg::Move(0.0, 0.0), Seg::Line(f32::INFINITY, 0.0)]);
+    assert!(!bad.is_finite());
+    assert_eq!(bad.bounds(), None);
+    assert!(bad.transformed([0.0; 6]).0.is_empty());
+}

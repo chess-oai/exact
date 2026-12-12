@@ -34,7 +34,7 @@ internal object Headless {
                     val current = Exact.reader?.get()?.takeIf { it.nativeStarted } ?: app
                     val device = Device.read(current)
                     val pointer = Device.reportsFinePointer(current, device.tv)
-                    if (device != PointerWatch.lastDevice) owner.configure(device, pointer)
+                    if (!PointerWatch.isCurrent(device)) owner.configure(device, pointer)
                     else if (!agentCarried()) owner.finePointer(pointer)
                 }
                 owner.active { ok ->

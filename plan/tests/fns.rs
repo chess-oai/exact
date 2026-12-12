@@ -479,15 +479,15 @@ fn item2_refuses_void_early_return_jump_past_return_and_non_callee_first_order()
 
 #[test]
 fn item3_fold_bounds_entries_depth_and_reach_with_passing_neighbours() {
-    // Entries: binary DAG f0..f11 gives entries(f11) = 2^12 - 1 = 4,095.
-    // f12 calling f11 once has 4,096 (passes); calling f11 + f0 has 4,097 (refused).
-    assert_eq!(MAX_FN_ENTRIES, 4096);
+    // Entries: binary DAG f0..f15 gives entries(f15) = 2^16 - 1 = 65,535.
+    // f16 calling f15 once has 65,536 (passes); calling f15 + f0 has 65,537 (refused).
+    assert_eq!(MAX_FN_ENTRIES, 65_536);
     for extra_leaf in [false, true] {
         let mut b = PlanBuilder::new(0, 0);
         let num = b.primitive(TypeKind::Number);
         let f0 = b.fn_row(0, true, &num_bytes(1.0));
         let mut prev = f0;
-        for _ in 1..=11 {
+        for _ in 1..=15 {
             let mut a = Asm::new();
             a.call_fn(prev, 0).call_fn(prev, 0).simple(Opcode::Add);
             prev = b.fn_row(0, true, &a.finish());
@@ -497,8 +497,8 @@ fn item3_fold_bounds_entries_depth_and_reach_with_passing_neighbours() {
         if extra_leaf {
             top.call_fn(f0, 0).simple(Opcode::Add);
         }
-        let f12 = b.fn_row(0, true, &top.finish());
-        let root = call_code(&mut b, f12, 0);
+        let f16 = b.fn_row(0, true, &top.finish());
+        let root = call_code(&mut b, f16, 0);
         b.derive("d", num, root);
         if extra_leaf {
             // `top.call_fn(prev, 0)` occupies bytes 0..7, so the overflowing
@@ -507,7 +507,7 @@ fn item3_fold_bounds_entries_depth_and_reach_with_passing_neighbours() {
                 b.finish(),
                 Err(PlanError::BadCode {
                     table: "fns",
-                    row: 12,
+                    row: 16,
                     field: "body",
                     error: CodeError::FnEntries { pc: 7 },
                 })
@@ -1173,13 +1173,14 @@ fn uncalled_declared_fn_on_68_overlapping_one_megabyte_suffixes_leaves_pool_byte
     let mut wire = b.finish().unwrap().encode();
 
     // Patch each derive's (body.offset, body.len) on the wire to suffix `i * 9..full_len`.
-    // Each DerivesRow is (name: u32, ty: u32, offset: u32, len: u32, owner: u32, unsettled: u8).
-    let mut pattern = Vec::with_capacity(17);
+    // Each DerivesRow is (name: u32, ty: u32, offset: u32, len: u32, owner: u32, unsettled: u8, cached: u8).
+    let mut pattern = Vec::with_capacity(18);
     pattern.extend_from_slice(&0u32.to_le_bytes()); // ty = TypesId(0)
     pattern.extend_from_slice(&0u32.to_le_bytes()); // body.offset = 0
     pattern.extend_from_slice(&full_len.to_le_bytes()); // body.len = 1_000_009
     pattern.extend_from_slice(&u32::MAX.to_le_bytes()); // owner = None
     pattern.push(0u8); // unsettled = false
+    pattern.push(0u8); // cached = false
     let mut patched = 0u32;
     let mut pos = 0usize;
     while pos + pattern.len() <= wire.len() {
@@ -1189,7 +1190,7 @@ fn uncalled_declared_fn_on_68_overlapping_one_megabyte_suffixes_leaves_pool_byte
             wire[pos + 4..pos + 8].copy_from_slice(&skip.to_le_bytes());
             wire[pos + 8..pos + 12].copy_from_slice(&len.to_le_bytes());
             patched += 1;
-            pos += 21;
+            pos += 22;
         } else {
             pos += 1;
         }

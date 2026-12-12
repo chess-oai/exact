@@ -56,7 +56,12 @@ extension NavigationHost {
             return []
         }
         let popped = poppedByUIKit().filter { route in !recorded.contains { $0 === route } }
-        let withDetail = popped.filter { route in allSplits.contains { $0.detail === route.lastStack && $0.detail.stackRoutes.contains { $0 === route } } }
+        let withDetail = popped.filter { route in
+            allSplits.contains { split in
+                (split.detail === route.lastStack && split.detail.stackRoutes.contains { $0 === route })
+                    || (split.supplementary != nil && split.supplementary === route.lastStack && split.supplementary!.stackRoutes.contains { $0 === route })
+            }
+        }
         let rest = popped.filter { route in !withDetail.contains { $0 === route } }
         if !withDetail.isEmpty { splitRest.records.append(.pops(withDetail, withDetail: true)) }
         if !rest.isEmpty { splitRest.records.append(.pops(rest, withDetail: false)) }
@@ -145,13 +150,13 @@ extension NavigationHost {
     }
 
     private func waitForRest(_ split: SplitIOS) {
-        if split.stuckExpansion, let expansion = split.controller.transitionCoordinator, !splitRest.unstuck.contains(expansion) {
+        if let stuck = split.stuckExpansionColumn, let expansion = split.controller.transitionCoordinator, !splitRest.unstuck.contains(expansion) {
             splitRest.unstuck.add(expansion)
-            UIView.performWithoutAnimation { split.detail.view.layoutIfNeeded() }
+            UIView.performWithoutAnimation { stuck.view.layoutIfNeeded() }
             requestSplitReconcile()
             return
         }
-        let running = [split.controller.transitionCoordinator, Self.pushOrPop(on: split.list), Self.pushOrPop(on: split.detail)]
+        let running = [split.controller.transitionCoordinator] + split.columnNavigations.map { Self.pushOrPop(on: $0) }
         var waits = false
         for case let coordinator? in running {
             // A coordinator that queues nothing answers false and runs no completion (`animate(alongsideTransition:completion:)`)
@@ -170,12 +175,19 @@ extension NavigationHost {
 }
 
 extension SplitIOS {
-    /// The expansion UIKit leaves waiting on N1's own transition asked for in its turn and never begun: the split's
-    /// coordinator alive, N1 and the transition's destination in no window, until N1 is laid out (iOS 27; LLP 1127 D23).
-    var stuckExpansion: Bool {
-        guard controller.viewIfLoaded?.window != nil, controller.transitionCoordinator != nil,
-              let own = NavigationHost.pushOrPop(on: detail) else { return false }
-        return own.viewController(forKey: .to)?.viewIfLoaded?.window == nil && detail.viewIfLoaded?.window == nil
+    /// The column whose expansion UIKit leaves waiting on a transition asked for in its turn and never begun:
+    /// the split's coordinator alive, the column and the transition's destination in no window, until the column is
+    /// laid out (iOS 27; LLP 1127 D23).
+    var stuckExpansionColumn: UINavigationController? {
+        guard controller.viewIfLoaded?.window != nil, controller.transitionCoordinator != nil else { return nil }
+        for nav in [detail, supplementary].compactMap({ $0 }) {
+            if let own = NavigationHost.pushOrPop(on: nav),
+               own.viewController(forKey: .to)?.viewIfLoaded?.window == nil && nav.viewIfLoaded?.window == nil {
+                return nav
+            }
+        }
+        return nil
     }
+    var stuckExpansion: Bool { stuckExpansionColumn != nil }
 }
 #endif

@@ -210,6 +210,7 @@ pub(crate) struct Collection {
     /// underflow slack outside [`SizeIndex`].
     align_end: bool,
     edge_handlers: [bool; 2],
+    visible_range: reach::VisibleRange,
     reorderable: bool,
     edge_armed: [bool; 2],
     /// Each edge's row when it last fired ([`Collection::disarm_edge`]).
@@ -449,6 +450,7 @@ impl Collection {
         // and emit its spacers in this commit, even if no old rows were mounted;
         // otherwise the host has nothing to lay out and cannot measure again.
         self.realize_window(u, frames, false)?;
+        self.sync_visible_range_pending();
         self.bump_revision()?;
         Ok(())
     }
@@ -498,9 +500,10 @@ impl Collection {
         } else {
             None
         };
-        // Items that changed in place: the same keys in the same order, and
-        // no input of the rows' bodies or keys changed (a live tick's prices).
-        let mut in_place: Option<Vec<usize>> = None;
+        // Surviving rows whose heights need invalidation when no external input
+        // of the rows' bodies or keys changed (in-place updates and keyed shifts).
+        let mut invalidate_positions: Option<Vec<usize>> = None;
+        let mut same_order_in_place = false;
         // A key put in, taken out or moved, or a row whose value is not
         // equal: what ends a `reachstart` asked. An answer's other fields, a
         // row body's or a key's inputs, and equal rows do not.
@@ -526,22 +529,39 @@ impl Collection {
                 });
             };
             let compare_previous = !fresh && items.len() == self.items.len();
+            let track_survivors = !fresh && !rows_changed;
+            let reads_position = deps.bodies[index].reads_position();
             // A different length with the same key inputs: keep the keys of
             // the items that are the same objects, key the rest.
-            let shared = !fresh
-                && !keys_stale
-                && !compare_previous
-                && self.rekey_shared(u, frames, descriptor.key, &items)?;
+            let shared = if !fresh && !keys_stale && !compare_previous {
+                self.rekey_shared(
+                    u,
+                    frames,
+                    descriptor.key,
+                    &items,
+                    track_survivors,
+                    reads_position,
+                )?
+            } else {
+                None
+            };
+            let was_shared = shared.is_some();
             let mut rekeyed = true;
-            if !shared {
-                rekeyed = self.rekey_full(
+            if let Some(stale) = shared {
+                invalidate_positions = stale;
+            } else {
+                let (did_rekey, stale) = self.rekey_full(
                     u,
                     frames,
                     descriptor.key,
                     &items,
                     compare_previous,
                     keys_stale,
+                    track_survivors,
+                    reads_position,
                 )?;
+                rekeyed = did_rekey;
+                invalidate_positions = stale;
             }
             // `keys_stale` only says the keys were evaluated again (always,
             // in full evaluation); `rekeyed` says whether one changed. Asking
@@ -550,11 +570,12 @@ impl Collection {
             // again at data_ready, 2026-10-04).
             // A key put in, taken out or moved: the rows that move are the
             // data's (`data_generation`).
-            if fresh || shared || rekeyed {
+            if fresh || was_shared || rekeyed {
                 self.data_generation += 1;
             }
             if compare_previous && !rekeyed && !rows_changed {
-                in_place = Some(
+                same_order_in_place = true;
+                invalidate_positions = Some(
                     (0..items.len())
                         .filter(|&p| !crate::compare::same(&items[p], &self.items[p]))
                         .collect(),
@@ -567,13 +588,17 @@ impl Collection {
                 && reach::rows_answered(&order, &self.index.order(), &self.items, &items);
             self.items = items;
             self.forget_departed();
+            if !self.zero_heights.is_empty() {
+                self.zero_heights
+                    .retain(|k| self.index.position(k).is_some());
+            }
         }
-        let previous = in_place.as_ref().map(|_| self.snapshot());
+        let previous = same_order_in_place.then(|| self.snapshot());
         if changed {
-            match &in_place {
-                // Only the changed rows' heights become estimates: the rows
-                // that show and did not change keep their measurements, so
-                // the host measures again only what changed.
+            match &invalidate_positions {
+                // Only the changed rows' heights become estimates: surviving
+                // rows whose item and (if read) position did not change keep
+                // their measurements, so the host measures again only what changed.
                 Some(positions) => self.invalidate_rows(positions)?,
                 // O(1): old heights remain estimates; stale measurements cannot confirm them.
                 None => self.invalidate_height_estimates()?,
@@ -627,6 +652,7 @@ impl Collection {
         let realized = self.realize_window_with_row(u, frames, true, fill, None, Leaving::Own);
         self.instant = false;
         realized?;
+        self.sync_visible_range_pending();
         if mounts {
             self.bump_revision()?;
         }
@@ -801,8 +827,8 @@ impl Collection {
         let mut port = None;
         // A glimpse's middle of the viewport and what shows, for its rows.
         let mut glimpsed = None;
+        let pins = self.pins();
         let mut ranges = if let Some(g) = &self.geometry {
-            let pins = self.pins();
             let focus = self.pin(pins[0]);
             let interaction = self
                 .preview
@@ -964,6 +990,19 @@ impl Collection {
             match (bounded, self.index.position(&text)) {
                 (Some((_, (top, end))), Some(p)) => {
                     leaving.push((self.distance(p, top, end).1, text, mounted))
+                }
+                // A row whose item left is a spare for the rows the update
+                // needs (LLP 1078) where the host asks for that, unless it
+                // holds focus or a press: a window never rebinds a pinned row.
+                (_, None)
+                    if reusing
+                        && u.reuse_on_update
+                        && self.spare(&mounted)
+                        && !pins.iter().flatten().any(|&v| {
+                            v == mounted.wrapper || super::find::contains(&mounted.row.roots, v)
+                        }) =>
+                {
+                    retiring.push(mounted)
                 }
                 (_, None) => {
                     self.retire_row(u, &mounted);
@@ -1184,7 +1223,7 @@ impl Collection {
                     plan.str(s.name),
                 ));
             }
-            slots.borrow_mut().slots.insert(i, value);
+            super::region::write_initializer(u, i, value, &slots, &inner);
         }
         let around = std::mem::replace(&mut u.theme, self.around.clone());
         let roots = realize(u, None, plan.region(self.region).arms.iter().next(), &inner);
@@ -1369,6 +1408,7 @@ impl Collection {
         self.reveal_shown(u);
         self.settle_start();
         self.note_settled();
+        self.visible_range.pending = false;
         let mut now = self.snapshot();
         // Receiving a newer sequence without changing rows/extent/correction is
         // a fact update, not a new frame (avoids post-layout feedback loops).
@@ -1393,79 +1433,6 @@ impl Collection {
             }
         }
         Ok((changed, self.edge_event(fill)?))
-    }
-    /// The rows `measurements` measure for the first time, whose height was
-    /// the list's estimate, as `measure` takes them: by a current token. One
-    /// measured at the estimate counts too: its place was the estimate's.
-    fn first_measured(
-        &self,
-        measurements: &[RowMeasurement],
-        by_view: &BTreeMap<ViewId, usize>,
-    ) -> Vec<Rc<str>> {
-        (measurements.iter())
-            .filter_map(|m| {
-                let row = self.mounted.get(*by_view.get(&m.view)?)?;
-                let first = self.fixed_side(m.view).is_none()
-                    && self.index.estimated(row.position)
-                    && self.index.measurement_token_at(row.position) == Some(row.token);
-                first.then(|| self.index.shared_key(row.position).cloned())?
-            })
-            .collect()
-    }
-    /// A row's extent in the index is its size and the gap after it, but for
-    /// a row that is not displayed, around which no gap is laid out.
-    fn with_gaps(&self, measurements: &mut [RowMeasurement], by_view: &BTreeMap<ViewId, usize>) {
-        for m in measurements {
-            m.size += self.gap_after(by_view.get(&m.view).and_then(|&i| self.mounted.get(i)));
-        }
-    }
-    /// @ref LLP 1070 H4, Q3 (a) — a row list anchors only an estimate
-    /// replaced by a first measurement, the jump virtualization makes. A card
-    /// measured again moves what follows it, as Chrome, which does not anchor
-    /// on the inline axis, moves it. So a row list's re-measurements land
-    /// here, before the anchor is taken, and only its first ones are left.
-    fn measure_again_across(
-        &mut self,
-        by_view: &BTreeMap<ViewId, usize>,
-        measurements: &mut Vec<RowMeasurement>,
-    ) -> Result<(), InstanceError> {
-        if self.axis != ListAxis::Horizontal {
-            return Ok(());
-        }
-        let (again, first): (Vec<_>, Vec<_>) = measurements.drain(..).partition(|m| {
-            let row = &self.mounted[by_view[&m.view]];
-            self.index.is_measured_at(row.position)
-        });
-        for measurement in again {
-            self.measure(by_view, measurement)?;
-        }
-        *measurements = first;
-        Ok(())
-    }
-    /// One mounted row's measured size into the index.
-    fn measure(
-        &mut self,
-        by_view: &BTreeMap<ViewId, usize>,
-        measurement: RowMeasurement,
-    ) -> Result<(), InstanceError> {
-        if let Some(side) = self.fixed_side(measurement.view) {
-            return self
-                .index
-                .measure_fixed(side, measurement.size)
-                .map_err(index_error);
-        }
-        let row = &self.mounted[by_view[&measurement.view]];
-        let key = self.index.shared_key(row.position).unwrap().clone();
-        let size = self.index.denoised(row.position, measurement.size);
-        self.index
-            .set_measured_height_at(row.position, row.token, size)
-            .map_err(index_error)?;
-        if measurement.size == 0.0 {
-            self.zero_heights.insert(key.to_string());
-        } else if !self.zero_heights.is_empty() {
-            self.zero_heights.remove(&*key);
-        }
-        Ok(())
     }
     fn release_pins(
         &mut self,

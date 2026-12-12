@@ -25,6 +25,9 @@ extension NodeView {
     /// Its words as they are spoken: `drawnContent` without the runs `aria-hidden` takes out.
     package var spokenContent: String { contentText(.spoken) }
 
+    /// Every word of this subtree, including text hidden by `visibility` or `aria-hidden`.
+    package var unshownContent: String { contentText(.unshown) }
+
     /// Its name where a native control draws it as a title: `accessibleName` with `aria-hidden`
     /// runs kept. An authored label is the name as it is spoken.
     package var drawnName: String { drawnName(staying: false) }
@@ -44,13 +47,18 @@ extension NodeView {
     private func contentText(_ reading: ContentReading, naming: Bool = false, exposedOnly: Bool = false,
                              excluding: Set<UInt32> = [], staying: Bool = false) -> String {
         if !exposedOnly || accessibilityExposed {
-            // A Markdown text reads as the words it draws, its syntax hidden (LLP 1045,
-            // "Accessibility"), each inline atom its accessible name (LLP 1045.000 D8).
-            if let text = props["text"], props["markup"] == "markdown", let plain = MarkdownLink.installed?.plain(text, range: nil, atoms: props["atoms"] ?? "", faces: props["atomFaces"] ?? "", spoken: true) { return plain }
+            // A Markdown or plain-atom text reads as the words it draws, with each
+            // inline atom its accessible name (LLP 1045, LLP 1045.000 D8).
+            if let text = props["text"], usesAtomMarkup, let plain = MarkdownLink.installed?.plain(text, range: nil, atoms: props["atoms"] ?? "", faces: props["atomFaces"] ?? "", plain: !isMarkdown, spoken: true) { return plain }
             if let text = props["text"] { return text }
             // A native button's children are its face, not views (LLP 1069.011 D5),
             // read from the kernel, current on its first batch (LLP 1069.011.000 D1).
-            if isNativeButton { return face?.title ?? "" }
+            if isNativeButton {
+                switch reading {
+                case .drawn, .unshown: return face?.title ?? ""
+                case .spoken: return face?.accessibleTitle ?? ""
+                }
+            }
             if isParagraph {
                 switch reading {
                 case .drawn: return drawnParagraphText
@@ -63,7 +71,7 @@ extension NodeView {
         // nothing (habits F16: a tab's icon glyph). One the host hides still
         // names: a native control draws its words (a grouped list's sections,
         // a segmented control's tabs).
-        let children = staying ? stayingChildNodes : childNodes
+        let children = contentChildNodes(staying: staying)
         return children.compactMap { child in
             guard (reading == .unshown || !child.leftOut), !excluding.contains(child.id) else { return nil }
             let words: String
@@ -74,6 +82,29 @@ extension NodeView {
             }
             return words.isEmpty ? nil : words
         }.joined(separator: " ")
+    }
+
+    /// Children whose text belongs to this box, including grouped rows carried into
+    /// collection cells and arrangement panes held in UIKit pane controllers.
+    private func contentChildNodes(staying: Bool) -> [NodeView] {
+        #if os(iOS) || os(tvOS)
+        if let presenter {
+            #if os(iOS)
+            if #available(iOS 27.1, *), let panes = presenter.arrangements.authoredPanes(in: self) {
+                return Self.committed(panes, reader: self)
+            }
+            #endif
+            let carried = presenter.groupedLists?.carried(from: container) ?? []
+            if !carried.isEmpty {
+                let present = staying ? stayingChildNodes : childNodes
+                let ids = presenter.chrome.childIDs(of: id)
+                if ids.isEmpty { return Self.committed(present + carried, reader: self) }
+                let available = Dictionary((present + carried).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                return Self.committed(ids.compactMap { available[$0] }, reader: self)
+            }
+        }
+        #endif
+        return staying ? stayingChildNodes : childNodes
     }
 
     /// Not rendered (`display: none`) or left out of the accessibility tree (`aria-hidden`).

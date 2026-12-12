@@ -1,5 +1,5 @@
 import { traversed, host, root, views, authoredDisabled, motion, focusAutofocus, messageFrames, retiredViews, writeIn, now, moduleReady, messageViews, focus, compositionFlush, composing, heldValues, markupPending, iframeLoading, frameNav, loadAfterPaint, log, track, documentsGlue, agentMode, picker, inflight, encoder, keyChord, notifyKeyboardGeometry } from "../glue.js";
-import { guestMessageAuthorized, scrollDrag, pageScroller, scrollPort, scrollValues, sourceField, controlEvent, compositionSession, onSelection, inertAncestor, pressPointerType } from "../navigation.js";
+import { guestMessageAuthorized, scrollDrag, pageScroller, scrollPort, scrollValues, sourceField, fieldSelection, controlEvent, compositionSession, onSelection, inertAncestor, pressPointerType, moveDialogExitLast, syncVirtualRow, virtualRowFor } from "../navigation.js";
 import { send, sendBatch, applyBatch } from "./commit.js";
 import { writeValue, syncMarkup, imageEvents } from "./views.js";
 import { loadOnce, pasteFiles } from '../load-once.js';
@@ -17,6 +17,8 @@ export function setInputReady(ready) {
       if (authoredDisabled.has(el)) {
         el.disabled = authoredDisabled.get(el);
         authoredDisabled.delete(el);
+        const w = virtualRowFor(el);
+        if (w) syncVirtualRow(w);
       }
     }
   }
@@ -82,6 +84,96 @@ function trackResize(pending) {
   });
 }
 
+// The next node on the runner's event path: a moved view's declaration parent (LLP 1013.002 D1), else the DOM's. A walk
+// may start at any element of the page (a focus event's `relatedTarget`), where a `<form>`'s controls shadow its
+// `parentNode` and any expando by name, so it reads the DOM's own getter and the declaration only of a view this host made.
+const parentNode = Object.getOwnPropertyDescriptor(Node.prototype, "parentNode").get;
+const eventParent = node => (views.get(Number(node.dataset?.view)) === node && node.exactPortalParent) || parentNode.call(node);
+/** DOM's `el.contains(node)` on the runner's tree as it stands: along its event paths, with a view it removed (one an
+ * exit keeps on the page) inside nothing. A rendered page's replay reads it too (boot.js `main`). */
+export function within(el, node) {
+  for (; node; node = eventParent(node)) {
+    if (retiredViews.has(node)) {
+      return false;
+    }
+    if (node === el) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Run work due by now before a cancelable input dispatches, applying each batch
+// where the runner yields (such as a `change()` task), so the input's own
+// action answers inside this DOM listener without a second dispatch path
+// (LLP 1021 §4, §5.1, #2778). All drained work runs under no event, so none of
+// it can cancel or stop the arriving one.
+function drainDue(label) {
+  let at = now();
+  const outerKey = host.keyEvent, outerPointer = host.pointerEvent;
+  host.keyEvent = null;
+  host.pointerEvent = null;
+  try {
+    for (let yields = 0; host.wasm?.exact_advance && host.inputReady; ) {
+      const before = at, { batch } = sendBatch(host.wasm.exact_advance(at, 0));
+      if (typeof batch.clock === "number" && batch.clock > at) at = batch.clock;
+      if (batch.error) break;
+      const due = typeof batch.timers === "number" && batch.timers <= at;
+      if (!batch.needsApply && !(due && at > before)) break;
+      // The runner's own bound on the work one advance runs (`TIMER_FIRE_LIMIT`)
+      if (++yields === 4096) {
+        log(`${label}: the work due before it yielded 4096 times, so its action waits behind the rest`);
+        break;
+      }
+    }
+  } finally {
+    host.keyEvent = outerKey;
+    host.pointerEvent = outerPointer;
+  }
+  return at;
+}
+
+// Focus events are not copied to a moved view's declaration, since a copy would tell the page's own focus listeners
+// that focus moved to the declaration parent. The views on the event path from the target whose handlers hear it (each
+// `exactFocus`) are read as the event is first heard, before one can change the tree, and each is heard once, in that
+// order. One is heard where the dispatch reaches it if that is its turn, so a listener on the way that stops the event
+// (an exit's, presence-glue.js) stops it there; one the dispatch has passed or never reaches is heard at the next
+// listener after. The JS target's is portal.js `focus`.
+function focusPath(e, kind) {
+  let path = e.exactFocusPath;
+  if (!path) {
+    const heard = [];
+    for (let n = e.target; n && n !== root; n = eventParent(n)) {
+      if (n.exactFocus?.[kind]) {
+        heard.push(n);
+      }
+    }
+    path = e.exactFocusPath = { heard, dispatch: e.composedPath(), next: 0 };
+  }
+  const at = path.dispatch.indexOf(e.currentTarget);
+  while (path.next < path.heard.length && !e.exactStopped) {
+    const n = path.heard[path.next];
+    if (path.dispatch.indexOf(n) > at) {
+      return;
+    }
+    path.next++;
+    n.exactFocus[kind](e);
+  }
+}
+
+/** `el` is a `portal` mover declared under `parent`, or shown at its declaration (null). Its focus events reach the
+ * views on its declaration path that the DOM's dispatch does not (`focusPath`). */
+export function declare(el, parent) {
+  el.exactPortalParent = parent;
+  // What a rendered page said of it before this host held it (document-glue.js `chain`).
+  delete el.dataset.exactDeclared;
+  if (el.exactFocusForwarded) return;
+  el.exactFocusForwarded = true;
+  for (const kind of ["focusin", "focusout"]) {
+    el.addEventListener(kind, (e) => focusPath(e, kind));
+  }
+}
+
 export function attach(el, id, handlers) {
   el.dataset.view = String(id);
   el.exactHandlers = handlers;
@@ -107,17 +199,19 @@ export function attach(el, id, handlers) {
   if (handlers.includes("message")) {
     messageViews.add(id);
   }
+  // `handle`, where this view hears `event`. A blur's detaching is asked once for each element (`focus.detached`).
+  const heeding = (event, handle) => (e) => {
+    if ((views.get(id) === el && !retiredViews.has(el) || event === "focusout" && focus.detached(el, e)) && (host.inputReady || event === "load" || event === "error" && el instanceof HTMLIFrameElement) && !(host.page?.restoringFocus && [
+      "focus",
+      "blur",
+      "focusin",
+      "focusout"
+    ].includes(event))) {
+      handle(e);
+    }
+  };
   const on = (event, handle, capture = false) => {
-    const heard = (e) => {
-      if ((views.get(id) === el && !retiredViews.has(el) || event === "focusout" && focus.detached(el, e)) && (host.inputReady || event === "load" || event === "error" && el instanceof HTMLIFrameElement) && !(host.page?.restoringFocus && [
-        "focus",
-        "blur",
-        "focusin",
-        "focusout"
-      ].includes(event))) {
-        handle(e);
-      }
-    };
+    const heard = heeding(event, handle);
     el.addEventListener(event, heard, capture);
     return heard;
   }, atBody = (kind, heard) => {
@@ -178,11 +272,11 @@ export function attach(el, id, handlers) {
     });
   }
   if (el.localName === "img" && (handlers.includes("load") || handlers.includes("error"))) {
-    imageEvents(el, (failure) => {
-      // kind 8, or a media `error` (kind 19) with its message
+    imageEvents(el, (failure, size) => {
+      // kind 8 with the natural size, or a media `error` (kind 19) with its message
       const go = () => {
         if (views.get(id) === el && !retiredViews.has(el) && handlers.includes(failure == null ? "load" : "error")) {
-          send(failure == null ? host.wasm.exact_dispatch(id, 8, 0, now()) : host.wasm.exact_dispatch(id, 19, writeIn("error\n" + failure), now()));
+          send(failure == null ? host.wasm.exact_dispatch(id, 8, writeIn(size.join(",")), now()) : host.wasm.exact_dispatch(id, 19, writeIn("error\n" + failure), now()));
         }
       };
       if (host.inputReady) {
@@ -404,11 +498,15 @@ export function attach(el, id, handlers) {
         if (views.get(id) !== el || retiredViews.has(el)) {
           return;
         }
+        const at = k === 31 ? now() : drainDue(k === 29 ? "pointerdown" : "pointer");
+        if (k !== 31 && (!host.inputReady || !el.isConnected || views.get(id) !== el || retiredViews.has(el) || e.exactStopped || k === 29 && (el.matches(":disabled") || el.hasAttribute("disabled") || inertAncestor(el)))) {
+          return;
+        }
         const outer = [host.pointerEvent, host.pointerDepth];
         host.pointerEvent = k === 31 ? null : e;
         host.pointerDepth = host.sending + 1;
         try {
-          send(host.wasm.exact_dispatch(id, k, writeIn(r), now()));
+          send(host.wasm.exact_dispatch(id, k, writeIn(r), at));
         } finally {
           [host.pointerEvent, host.pointerDepth] = outer;
         }
@@ -438,7 +536,10 @@ export function attach(el, id, handlers) {
             send(host.wasm.exact_dispatch(id, k === "compositionstart" ? 74 : 75, writeIn(value), now()));
           }
         },
-        release: () => composing.has(el) && heldEnded(),
+        release: () => {
+          if (composing.has(el)) heldEnded();
+          el.exactMarkup?.releaseComposition?.();
+        },
       });
       el.exactComposeClear = () => {
         s.clear();
@@ -446,10 +547,17 @@ export function attach(el, id, handlers) {
       };
     } else if (kind === "beforeinput" || kind === "selectionchange" && sourceField(el)) {
       controlEvent(el, kind, on, (k, text, e) => {
+        const at = k === 53 ? drainDue("beforeinput") : now();
+        if (k === 53 && (!host.inputReady || !el.isConnected || views.get(id) !== el || retiredViews.has(el) || el.matches(":disabled") || inertAncestor(el))) {
+          return;
+        }
+        const payload = k === 53
+          ? `${e.inputType ?? ""},${+e.cancelable},${+!!e.isComposing},${e.data == null ? -1 : encoder.encode(e.data).length},${e.data ?? ""}${fieldSelection(el)}${el.value}`
+          : text;
         const outer = host.keyEvent;
         host.keyEvent = e;
         try {
-          send(host.wasm.exact_dispatch(id, k, writeIn(text), now()));
+          send(host.wasm.exact_dispatch(id, k, writeIn(payload), at));
         } finally {
           host.keyEvent = outer;
         }
@@ -473,6 +581,10 @@ export function attach(el, id, handlers) {
         documentsGlue()?.catch?.(() => {});
       }
       atBody(kind, on(kind, (e) => {
+        const at = drainDue(kind);
+        if (!host.inputReady || !el.isConnected || views.get(id) !== el || retiredViews.has(el) || el.matches(":disabled") || inertAncestor(el)) {
+          return;
+        }
         e.stopPropagation();
         const outer = host.keyEvent;
         host.keyEvent = e;
@@ -488,7 +600,7 @@ export function attach(el, id, handlers) {
             "copy",
             "cut",
             "paste"
-          ].indexOf(kind), writeIn(files.length ? JSON.stringify([files, text]) : text), now()));
+          ].indexOf(kind), writeIn(files.length ? JSON.stringify([files, text]) : text), at));
         } finally {
           host.keyEvent = outer;
         }
@@ -503,13 +615,21 @@ export function attach(el, id, handlers) {
       "dragover",
       "dragleave"
     ].includes(kind)) {
-      // with their records (input-glue `mouse`; studio diary R22, R3, R19, R17); a running wheel or beforeunload is the event its `preventDefault()` prevents, and a `contextmenu` answers through `batch.menu` alone unless queued behind an existing hold (LLP 1021 §5.1)
+      // with their records (input-glue `mouse`; studio diary R22, R3, R19, R17); a running wheel or beforeunload is the event its `preventDefault()` prevents, and a `contextmenu` answers through `batch.prevented` alone unless queued behind an existing hold (LLP 1021 §5.1)
       const fire = (n, line, e) => {
+        const cancelable = n === 10 || n === 11 || n === 36 || n === 37;
+        const at = cancelable ? drainDue(kind) : now();
+        if (cancelable && (!host.inputReady || !el.isConnected || !live() || n !== 36 && (el.matches(":disabled") || inertAncestor(el)))) {
+          return;
+        }
         const outer = host.keyEvent;
         host.keyEvent = n === 10 ? null : e;
         try {
-          const { batch, queued } = sendBatch(host.wasm.exact_dispatch(id, n, writeIn(line), now()));
-          if (n === 10 && (queued || batch.menu !== "open")) e.preventDefault();
+          const { batch, queued } = sendBatch(host.wasm.exact_dispatch(id, n, writeIn(line), at), (b) => {
+            if (n === 10 && b.prevented === true) e.preventDefault();
+          });
+          if (n === 10 && (queued || batch.prevented !== false)) e.preventDefault();
+          return batch.error == null;
         } finally {
           host.keyEvent = outer;
         }
@@ -518,11 +638,11 @@ export function attach(el, id, handlers) {
       const disabled = () => el.matches(":disabled") || (el.hasAttribute("disabled") && el.getAttribute("disabled") !== "false");
       const dragLine = (e) => host.inputHandlers?.dragLine(el, e) ?? globalThis.exact?.documents?.dragLine?.(el, e);
       const go = (k, e) => {
-        if (host.inputHandlers) return host.inputHandlers.mouse(el, k, e, (n, line) => { if (live()) fire(n, line, e); });
+        if (host.inputHandlers) return host.inputHandlers.mouse(el, k, e, (n, line) => live() ? fire(n, line, e) : true);
         if ((k === "drop" || k === "dragenter" || k === "dragover-heard") && host.inputReady && !disabled() && !inertAncestor(el)) {
           if (globalThis.exact?.documents?.dragEvent) {
-            globalThis.exact.documents.dragEvent(k, el, e, {
-              fire: (n, line) => { if (live()) fire(n, line, e); },
+            return globalThis.exact.documents.dragEvent(k, el, e, {
+              fire: (n, line) => live() ? fire(n, line, e) : true,
               line: (_el, ev) => dragLine(ev),
               live,
               track,
@@ -550,12 +670,12 @@ export function attach(el, id, handlers) {
         const allowed = () => live() && host.inputReady && !disabled() && !inertAncestor(el);
         // An exit animation keeps the element after the runner has removed its view.
         const retain = (entering) => { if (current()) host.wasm.exact_drag_visit(id, Number(entering)); };
-        const leave = (e) => { if (current()) fire(56, `${e.exactLine ?? line(e)}\n${JSON.stringify(e.exactTypes ?? [])}`, e); };
+        const leave = (e) => current() ? fire(56, `${e.exactLine ?? line(e)}\n${JSON.stringify(e.exactTypes ?? [])}`, e) : true;
         // LLP 1094.000 D18: dragover comes from the tracker at a display frame.
         const hover = (e) => {
           if (host.inputHandlers || globalThis.exact?.documents?.dragEvent) return go(kind === "dragover" ? "dragover-heard" : kind, e);
           if (allowed()) {
-            fire(kind === "dragover" ? 71 : 55, kind === "dragover"
+            return fire(kind === "dragover" ? 71 : 55, kind === "dragover"
               ? `${e.exactLine ?? line(e)}\n${e.exactAnswer}\n${JSON.stringify(e.exactTypes ?? [])}`
               : `${e.exactLine ?? line(e)}\n${JSON.stringify(e.exactTypes ?? [])}`, e);
           }
@@ -629,28 +749,59 @@ export function attach(el, id, handlers) {
       on("pointerenter", (e) => e.pointerType === "touch" || e.target !== el || send(host.wasm.exact_dispatch(id, 2, 0, now())));
       on("pointerleave", (e) => e.pointerType === "touch" || e.target !== el || send(host.wasm.exact_dispatch(id, 3, 0, now())));
     } else if (kind === "focusin" || kind === "focusout") {
-      on(kind, (e) => {
+      // Heard in its turn on the event's path, which each listener the dispatch reaches advances (`focusPath`).
+      (el.exactFocus ??= {})[kind] = heeding(kind, (e) => {
         if (e.exactStopped) {
           return;
         }
         const target = e.target?.exactExitId ?? e.target?.id ?? "", related = e.relatedTarget?.exactExitId ?? e.relatedTarget?.id, outer = host.keyEvent;
+        // `Event::focus_payload`: the related element's mark is 2 when it is this element or inside it.
+        const mark = related === undefined ? "0" : `${within(el, e.relatedTarget) ? 2 : 1}${related}`;
         host.keyEvent = e;
         try {
-          send(host.wasm.exact_dispatch(id, kind === "focusin" ? 46 : 47, writeIn(`${encoder.encode(target).length}:${target}${related === undefined ? "0" : `1${related}`}`), now()));
+          send(host.wasm.exact_dispatch(id, kind === "focusin" ? 46 : 47, writeIn(`${encoder.encode(target).length}:${target}${mark}`), now()));
         } finally {
           host.keyEvent = outer;
         }
       });
+      el.addEventListener(kind, (e) => focusPath(e, kind));
+    } else if (kind === "cancel" && el.localName === "dialog") {
+      // The dialog's own `cancel` runs its action inside the browser's dispatch, and the action's `preventDefault()`
+      // cancels it, which keeps the dialog open while the event is cancelable (LLP 1021 §4). The work due by then runs
+      // first, here, each batch applied where the runner yields for one (a `change()` task), so the runner need not
+      // hold the action past this dispatch; all of it runs under no event, so none of it prevents this event or a later
+      // one. A descendant's (a file input's) bubbles here and refuses nothing.
+      on(kind, (e) => {
+        const at = drainDue("a dialog's cancel");
+        if (!host.inputReady || !el.isConnected || views.get(id) !== el || retiredViews.has(el)) return;
+        const outer = host.keyEvent;
+        host.keyEvent = null;
+        try {
+          sendBatch(host.wasm.exact_dispatch(id, 27, 0, at), (b) => {
+            if (e.target === el && b.prevented === true) e.preventDefault();
+          });
+        } finally {
+          host.keyEvent = outer;
+        }
+      });
+      moveDialogExitLast(el);
     } else if (kind === "close") {
       on(kind, () => send(host.wasm.exact_dispatch(id, 49, 0, now())));
-    } else if (kind === "scrollend") {
-      const sendEnd = () => send(host.wasm.exact_dispatch(id, 51, 0, now()));
-      on(kind, () => { if (!pageScroller(el)) sendEnd(); });
-      (el.exactDocScrollEnd ??= new Set()).add(() => {
-        if (views.get(id) === el && !retiredViews.has(el) && host.inputReady) sendEnd();
+    } else if (kind === "cancel") {
+      on(kind, (e) => {
+        if (e.target === el) send(host.wasm.exact_dispatch(id, 27, 0, now()));
       });
+    } else if (kind === "scrollend") {
+      const sendEnd = () => {
+        if (el.isConnected && views.get(id) === el && !retiredViews.has(el) && host.inputReady) {
+          send(host.wasm.exact_dispatch(id, 51, 0, now()));
+        }
+      };
+      on(kind, () => { if (!pageScroller(el)) sendEnd(); });
+      (el.exactDocScrollEnd ??= new Set()).add(sendEnd);
     } else if (kind === "focus" || kind === "blur") {
-      on(kind, () => {
+      on(kind, (e) => {
+        if (e.target !== el) return;
         const dispatch = () => send(host.wasm.exact_dispatch(id, kind === "focus" ? 4 : 5, 0, now()));
         kind === "blur" ? focus.blur(el, dispatch) : dispatch();
       });
@@ -660,11 +811,16 @@ export function attach(el, id, handlers) {
         if (e.exactStopped || kind === "keycapture" && e.exactFlowCapture && !e.exactFlowCapture.includes(el)) {
           return;
         }
+        const cancelable = kind !== "keyup";
+        const at = cancelable ? drainDue(kind) : now();
+        if (cancelable && (e.exactStopped || !host.inputReady || !el.isConnected || views.get(id) !== el || retiredViews.has(el) || el.matches(":disabled") || inertAncestor(el))) {
+          return;
+        }
         const outer = host.keyEvent;
         host.keyEvent = e;
         try {
           const n = writeIn(keyChord(e));
-          send(host.wasm.exact_dispatch(id, kind === "keycapture" ? 44 : kind === "key" ? 6 : 43, n, now()));
+          send(host.wasm.exact_dispatch(id, kind === "keycapture" ? 44 : kind === "key" ? 6 : 43, n, at));
         } finally {
           host.keyEvent = outer;
         }

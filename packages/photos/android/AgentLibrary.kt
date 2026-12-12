@@ -16,6 +16,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
 import java.time.ZoneOffset
@@ -24,7 +25,10 @@ import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
-internal class AgentLibrary(assets: AssetManager) {
+internal class AgentLibrary(
+    assets: AssetManager,
+    openFixture: (Int) -> ByteArray = { n -> assets.open("app/assets/photos-fixture/agent-$n.jpg").use { it.readBytes() } },
+) {
     class Asset(
         val id: String,
         val bytes: ByteArray,
@@ -39,6 +43,7 @@ internal class AgentLibrary(assets: AssetManager) {
         val name: String,
         val screenshot: Boolean = false,
         val generationModified: Long = 1L,
+        val location: PhotoLocation? = null,
     )
 
     companion object {
@@ -64,6 +69,7 @@ internal class AgentLibrary(assets: AssetManager) {
     }
 
     val assets = ArrayList<Asset>()
+    private var nextNumber = 1
     var access = "none"
     /** A new selection names a new store, so a token from before it expires. */
     var selection = defaultSelection
@@ -93,13 +99,15 @@ internal class AgentLibrary(assets: AssetManager) {
     init {
         // 2026-0(7-n)-1n 10:(7n):00 UTC, as the fixtures' EXIF dates say.
         for (n in 1..6) {
-            val bytes = try { assets.open("app/assets/photos-fixture/agent-$n.jpg").use { it.readBytes() } } catch (e: java.io.IOException) {
+            val bytes = try { openFixture(n) } catch (e: java.io.IOException) {
                 missing = "the APK carries no assets/photos-fixture/agent-$n.jpg"
                 continue
             }
             val created = ZonedDateTime.of(2026, 7 - n, 10 + n, 10, 7 * n, 0, 0, ZoneOffset.UTC).toInstant().toEpochMilli().toDouble()
             val (w, h, type) = size(bytes) ?: continue
-            this.assets += Asset("agent-$n", bytes, w, h, created, false, type, "agent-$n.jpg", screenshot = n == 2)
+            val location = ExifLocation.read(ByteArrayInputStream(bytes))
+            this.assets += Asset("agent-$n", bytes, w, h, created, false, type, "agent-$n.jpg", screenshot = n == 2, location = location)
+            nextNumber = max(nextNumber, n + 1)
         }
     }
 
@@ -127,14 +135,20 @@ internal class AgentLibrary(assets: AssetManager) {
      * advancing the library's generation. Null for bytes that are no image, or where [write] refuses to store the file. */
     fun add(bytes: ByteArray, now: Double, write: (String, ByteArray) -> Boolean): Asset? {
         val (w, h, type) = size(bytes) ?: return null
-        val id = "agent-${assets.size + 1}"
+        val highest = assets.mapNotNull {
+            if (it.id.startsWith("agent-")) it.id.removePrefix("agent-").toIntOrNull() else null
+        }.maxOrNull() ?: 0
+        nextNumber = max(nextNumber, highest + 1)
+        val id = "agent-$nextNumber"
         val name = "$id.${extension(type)}"
         if (!write(name, bytes)) return null
         // The session's clock counts from 0 under the agent, so an add is dated a day after the newest fixture, plus
         // that clock: newer than all of them, as a photo saved today is.
         val newest = assets.filter { !it.own }.maxOfOrNull { it.created } ?: 0.0
         generation += 1L
-        val asset = Asset(id, bytes, w, h, newest + 86_400_000 + now, true, type, name, generationModified = generation)
+        val location = ExifLocation.read(ByteArrayInputStream(bytes))
+        val asset = Asset(id, bytes, w, h, newest + 86_400_000 + now, true, type, name, generationModified = generation, location = location)
+        nextNumber += 1
         assets += asset
         journal += id to true
         return asset
@@ -191,5 +205,101 @@ internal class AgentLibrary(assets: AssetManager) {
         val s = (target / max(uw, uh)).toFloat()
         matrix.postScale(s, s)
         return Bitmap.createBitmap(stored, 0, 0, stored.width, stored.height, matrix, true)
+    }
+}
+
+/** Geographic coordinates attached to a `PhotoAsset` (LLP 1133.019 D1). */
+internal data class PhotoLocation(val latitude: Double, val longitude: Double, val altitude: Double?) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("latitude", latitude)
+        .put("longitude", longitude)
+        .put("altitude", altitude ?: JSONObject.NULL)
+}
+
+/** Parses EXIF GPS coordinates from an image stream in double precision. */
+internal object ExifLocation {
+    fun read(stream: java.io.InputStream): PhotoLocation? = try {
+        fromExif(ExifInterface(stream))
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun fromExif(exif: ExifInterface): PhotoLocation? = parse(
+        latDms = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE),
+        latRef = exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF),
+        lonDms = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE),
+        lonRef = exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF),
+        altRaw = exif.getAttribute(ExifInterface.TAG_GPS_ALTITUDE),
+        altRef = exif.getAttribute(ExifInterface.TAG_GPS_ALTITUDE_REF),
+    )
+
+    internal fun parse(
+        latDms: String?,
+        latRef: String?,
+        lonDms: String?,
+        lonRef: String?,
+        altRaw: String?,
+        altRef: String?,
+    ): PhotoLocation? {
+        val rawLat = dms(latDms) ?: return null
+        val rawLon = dms(lonDms) ?: return null
+        val latSign = when (latRef?.trim()?.uppercase()) {
+            "N" -> 1.0
+            "S" -> -1.0
+            else -> return null
+        }
+        val lonSign = when (lonRef?.trim()?.uppercase()) {
+            "E" -> 1.0
+            "W" -> -1.0
+            else -> return null
+        }
+        val signedLat = rawLat * latSign
+        val signedLon = rawLon * lonSign
+        if (!signedLat.isFinite() || !signedLon.isFinite()) return null
+        if (signedLat !in -90.0..90.0 || signedLon !in -180.0..180.0) return null
+        val lat = if (signedLat == 0.0) 0.0 else signedLat
+        val lon = if (signedLon == 0.0) 0.0 else signedLon
+        val altitude = parseAltitude(altRaw, altRef)
+        return PhotoLocation(lat, lon, altitude)
+    }
+
+    private fun parseAltitude(altRaw: String?, altRef: String?): Double? {
+        val mag = rational(altRaw) ?: return null
+        val sign = when (altRef?.trim()?.ifEmpty { null }) {
+            null, "0" -> 1.0
+            "1" -> -1.0
+            else -> return null
+        }
+        val signed = mag * sign
+        if (!signed.isFinite()) return null
+        return if (signed == 0.0) 0.0 else signed
+    }
+
+    private fun dms(raw: String?): Double? {
+        if (raw.isNullOrBlank()) return null
+        val parts = raw.split(',')
+        if (parts.size != 3) return null
+        val d = rational(parts[0]) ?: return null
+        val m = rational(parts[1]) ?: return null
+        val s = rational(parts[2]) ?: return null
+        val deg = d + m / 60.0 + s / 3600.0
+        return if (deg.isFinite() && deg >= 0.0) deg else null
+    }
+
+    private fun rational(raw: String?): Double? {
+        val text = raw?.trim() ?: return null
+        if (text.isEmpty()) return null
+        val slash = text.indexOf('/')
+        val value = if (slash >= 0) {
+            val num = text.substring(0, slash).trim().toDoubleOrNull() ?: return null
+            val den = text.substring(slash + 1).trim().toDoubleOrNull() ?: return null
+            if (!num.isFinite() || !den.isFinite() || num < 0.0 || den <= 0.0) return null
+            num / den
+        } else {
+            val n = text.toDoubleOrNull() ?: return null
+            if (!n.isFinite() || n < 0.0) return null
+            n
+        }
+        return if (value.isFinite() && value >= 0.0) value else null
     }
 }

@@ -193,230 +193,6 @@ fn step_parts_budget_tracks_unclamped_reservations_and_returning_parts() {
 }
 
 #[test]
-fn two_unread_sync_reveals_near_subscription_limit_reclaim_a_held_part() {
-    let sub = SUBSCRIPTIONS as ViewId;
-    let small = png(8, 8);
-    let named = vec![
-        ("photo.png", png_4000()),
-        ("last-a.png", small.clone()),
-        ("last-b.png", small.clone()),
-    ];
-    let mut i = Images::local(assets(named, small));
-    i.reveal.wait_limit = Some(Duration::from_secs(30));
-    let mut pictures = vec![(1, "photo.png", (6400., 4800.))];
-    // 1,022 ordinary views (ids 1..=1022) + 1 held part = SUBSCRIPTIONS - 1 (1,023).
-    pictures.extend((2..=sub - 2).map(|id| (id, "t.png", (8., 8.))));
-    pictures.push((sub - 1, "last-a.png", (8., 8.)));
-    pictures.push((sub, "last-b.png", (8., 8.)));
-    let mut k = tree(&pictures);
-    for id in [sub - 1, sub] {
-        apply(
-            &mut k,
-            &[Op::SetProp {
-                id,
-                prop: PropId::Decoding,
-                value: "sync".into(),
-            }],
-        );
-    }
-    let ids: Vec<_> = pictures.iter().map(|p| p.0).collect();
-    settle(&mut i, &k, &ids[..ids.len() - 2], STAGE);
-    assert!(i.has_parts() && i.stats().subscriptions == SUBSCRIPTIONS - 1);
-    i.frame_submitted();
-    i.begin_reveal(crate::image::reveal::RevealCause::Key);
-    let shown = RevealWalk {
-        pictures: walk(&k, &[sub - 1, sub], (0., 0.), true)
-            .pictures
-            .into_iter()
-            .map(|pic| VisiblePicture {
-                decoding_sync: true,
-                ..pic
-            })
-            .collect(),
-        ..Default::default()
-    };
-    i.prepare_reveal_before_paint(&k, &shown, 1., false, false, false);
-    assert!(!i.has_parts());
-    assert!(i.reveal.misses.is_empty(), "{:?}", i.reveal.misses);
-    assert!(i.bitmaps.contains_key(&(sub - 1)) && i.bitmaps.contains_key(&sub));
-}
-
-#[test]
-fn a_sync_reveal_reclaims_an_undrawn_or_decoding_part_instead_of_missing_budget() {
-    let sync_png = png(1000, 1000);
-    let pad_png = png(1280, 1280);
-
-    // 1. Undrawn held part (both ready-header and unread-header sync reveals).
-    for (name, prepare_first) in [("sync-ready.png", true), ("sync-unread.png", false)] {
-        let named = vec![
-            ("photo.png", png_4000()),
-            ("pad.png", pad_png.clone()),
-            (name, sync_png.clone()),
-        ];
-        let mut i = Images::local(assets(named, sync_png.clone()));
-        i.reveal.wait_limit = Some(Duration::from_secs(30));
-        let mut k = tree(&[
-            (1, "photo.png", (6400., 4800.)),
-            (2, "pad.png", (1280., 1280.)),
-            (3, name, (1000., 1000.)),
-        ]);
-        apply(
-            &mut k,
-            &[Op::SetProp {
-                id: 3,
-                prop: PropId::Decoding,
-                value: "sync".into(),
-            }],
-        );
-        settle(&mut i, &k, &[1, 2], WIDE);
-        assert!(i.has_parts() && i.shows_part());
-        // Paint a frame that does not draw the part so `drawn` becomes false
-        // while the ~12.7 MB part stays held beside 19.1 MB of ordinary views.
-        i.show_parts(&k, &RevealWalk::default(), WIDE, |_| false);
-        i.frame_submitted();
-        assert!(!i.views[&1].sharp.drawn && i.views[&1].sharp.held.is_some());
-        if prepare_first {
-            // Prepare view 3's header without decoding pixels (display: none / hidden).
-            i.sync_placed(&k, &[1, 2, 3], 1., &|id, _| {
-                if id == 3 {
-                    order::Placement::from_visibility(false, false)
-                } else {
-                    let (w, h) = size(&k, id);
-                    order::Placement {
-                        shown: order::shown_part((0., 0., w, h), None, WIDE, (w, h), 1.)
-                            .map_or(order::Shown::None, order::Shown::Box),
-                        ..order::Placement::from_visibility(true, true)
-                    }
-                }
-            });
-            i.wait_until(Duration::from_secs(30), |i| {
-                i.views[&3]
-                    .source_id
-                    .as_ref()
-                    .is_some_and(|s| matches!(i.backend.prepared(s.id), Some(Prepared::Ready(_))))
-            });
-        }
-        assert!(
-            i.backend.session.available_bytes() + i.stats().cold_bytes < 4 * 1024 * 1024,
-            "held part must leave less than the 4 MiB reveal needs (avail={}, cold={})",
-            i.backend.session.available_bytes(),
-            i.stats().cold_bytes
-        );
-        i.begin_reveal(crate::image::reveal::RevealCause::Key);
-        let picture = VisiblePicture {
-            decoding_sync: true,
-            ..walk(&k, &[3], (0., 0.), true).pictures[0]
-        };
-        let shown = RevealWalk {
-            pictures: vec![picture],
-            ..Default::default()
-        };
-        i.prepare_reveal_before_paint(&k, &shown, 1., false, false, false);
-        assert!(!i.has_parts(), "{name}");
-        assert!(i.reveal.misses.is_empty(), "{name}: {:?}", i.reveal.misses);
-        assert!(i.bitmaps.contains_key(&3), "{name}");
-    }
-
-    // 2. In-flight `Decoding` part holding reserved_bytes while an unread sync
-    // reveal hits WaitingBudget in the barrier loop.
-    {
-        let named = vec![
-            ("photo.png", stub_png(4000, 3000)),
-            ("pad.png", stub_png(1280, 1280)),
-            ("sync.png", stub_png(1000, 1000)),
-        ];
-        let (g, _w, mut i) = iso(assets(named, stub_png(8, 8)));
-        i.reveal.wait_limit = Some(Duration::from_secs(30));
-        let mut k = tree(&[
-            (1, "photo.png", (6400., 4800.)),
-            (2, "pad.png", (1280., 1280.)),
-            (3, "sync.png", (1000., 1000.)),
-        ]);
-        apply(
-            &mut k,
-            &[Op::SetProp {
-                id: 3,
-                prop: PropId::Decoding,
-                value: "sync".into(),
-            }],
-        );
-        place(&mut i, &k, &[1, 2], WIDE);
-        while i.backend.prepare() {}
-        place(&mut i, &k, &[1, 2], WIDE);
-        assert!(deliver(&g, &i)); // ordinary 1
-        assert!(deliver(&g, &i)); // ordinary 2
-        i.poll();
-        let decoding_part = g.next_decode().expect("in-flight part permit");
-        assert!(!decoding_part.key().crop.whole());
-        assert!(i.backend.session.available_bytes() + i.stats().cold_bytes < 4 * 1024 * 1024);
-        i.frame_submitted();
-        i.begin_reveal(crate::image::reveal::RevealCause::Key);
-        let picture = VisiblePicture {
-            decoding_sync: true,
-            ..walk(&k, &[3], (0., 0.), true).pictures[0]
-        };
-        let shown = RevealWalk {
-            pictures: vec![picture],
-            ..Default::default()
-        };
-        let backend = i.backend.clone();
-        let g2 = g.clone();
-        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let finished_worker = finished.clone();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                while !backend.prepare_with_reveal(true) {
-                    if finished_worker.load(std::sync::atomic::Ordering::Acquire) {
-                        drop(decoding_part);
-                        return;
-                    }
-                    assert!(std::time::Instant::now() < deadline, "reveal header");
-                    std::thread::yield_now();
-                }
-                assert!(g2.next_decode().is_none(), "must park in WaitingBudget");
-                while !decoding_part.is_cancelled() {
-                    if finished_worker.load(std::sync::atomic::Ordering::Acquire)
-                        || std::time::Instant::now() >= deadline
-                    {
-                        drop(decoding_part);
-                        return;
-                    }
-                    std::thread::yield_now();
-                }
-                drop(decoding_part);
-                let permit = loop {
-                    if let Some(p) = g2.next_decode() {
-                        break p;
-                    }
-                    if finished_worker.load(std::sync::atomic::Ordering::Acquire) {
-                        return;
-                    }
-                    assert!(std::time::Instant::now() < deadline, "reveal permit");
-                    std::thread::yield_now();
-                };
-                let (s, n, output) = (
-                    permit.key().pixels,
-                    permit.metadata().natural,
-                    permit.cost().output_bytes,
-                );
-                let pixels = tiny_skia::Pixmap::new(s.width, s.height).unwrap();
-                let charge = permit.allocation_charge();
-                let bm = Bitmap::new(pixels, (n.width, n.height), charge);
-                permit
-                    .complete(Arc::new(bm), ResidentBytes { output, copy: 0 })
-                    .unwrap();
-            });
-            i.prepare_reveal_before_paint(&k, &shown, 1., false, false, false);
-            finished.store(true, std::sync::atomic::Ordering::Release);
-        });
-        assert!(!i.has_parts());
-        assert!(i.reveal.misses.is_empty(), "{:?}", i.reveal.misses);
-        assert!(i.bitmaps.contains_key(&3));
-    }
-}
-
-#[test]
 fn a_cover_picture_in_a_fully_visible_box_is_drawn_sharp_where_it_shows() {
     let mut i = Images::with_assets(assets(vec![], png_4000()));
     i.fit(WIDE, 1.);
@@ -751,22 +527,14 @@ fn sharing_a_part_after_budget_shrink_skips_oversized_parts_without_permanent_re
 }
 
 #[test]
-fn a_reveal_reclaims_a_held_part_before_cached_subscription_limit() {
+fn a_shown_picture_reclaims_a_held_part_before_cached_subscription_limit() {
     let sub = SUBSCRIPTIONS as ViewId;
-    let small = stub_png(8, 8);
-    let big = stub_png(1200, 1000);
-    let pub_name = format!("app:/tmp/exact-parts-a2-{}.png", std::process::id());
-    let pub_path = crate::picker::resolve(&pub_name).expect("app:/tmp path");
-    std::fs::create_dir_all(pub_path.parent().unwrap()).unwrap();
-    std::fs::write(&pub_path, &big).unwrap();
     let named = vec![
         ("photo.png", stub_png(4000, 3000)),
-        ("big.png", big.clone()),
+        ("big.png", stub_png(1200, 1000)),
     ];
-    let (g, _w, mut i) = iso(assets(named, small));
-    i.reveal.first_visible_frame_painted = true;
-    i.reveal.wait_limit = Some(Duration::from_secs(30));
-    // Warm "big.png" (1200×1000 > 1 MP) into core cold cache AND publish `pub_name`.
+    let (g, _w, mut i) = iso(assets(named, stub_png(8, 8)));
+    // Warm "big.png" into the core's cold cache.
     let warm_k = tree(&[(9000, "big.png", (1200., 1000.))]);
     place(&mut i, &warm_k, &[9000], (1200., 1000.));
     assert!(i.backend.prepare());
@@ -777,86 +545,36 @@ fn a_reveal_reclaims_a_held_part_before_cached_subscription_limit() {
     let mut pictures = vec![(1, "photo.png", (6400., 4800.))];
     pictures.extend((2..sub).map(|id| (id, "t.png", (8., 8.))));
     pictures.push((sub, "big.png", (1200., 1000.)));
-    pictures.push((sub + 1, "big.png", (1200., 1000.)));
-    pictures.push((sub + 2, pub_name.as_str(), (1200., 1000.)));
-    let mut k = tree(&pictures);
-    for id in [sub + 1, sub + 2] {
-        apply(
-            &mut k,
-            &[Op::SetProp {
-                id,
-                prop: PropId::Decoding,
-                value: "sync".into(),
-            }],
-        );
+    let k = tree(&pictures);
+    // Pictures 1 to 1,023 and picture 1's part hold every subscription.
+    let live: Vec<_> = (1..sub).collect();
+    i.frame_submitted();
+    place(&mut i, &k, &live, STAGE);
+    while i.backend.prepare() {}
+    for _ in 0..4 {
+        place(&mut i, &k, &live, STAGE);
+        while deliver(&g, &i) {}
+        i.poll();
     }
-    let fill_to_limit = |i: &mut Images, k: &Kernel, live: &[ViewId]| {
-        i.frame_submitted();
-        place(i, k, live, STAGE);
-        while i.backend.prepare() {}
-        for _ in 0..4 {
-            place(i, k, live, STAGE);
-            while deliver(&g, i) {}
-            i.poll();
-        }
-        paint(i, k, &[1], STAGE);
-        assert!(i.has_parts() && i.stats().subscriptions == SUBSCRIPTIONS);
-    };
-    let reveal_one = |id: ViewId, sync: bool| RevealWalk {
+    paint(&mut i, &k, &[1], STAGE);
+    assert!(i.has_parts() && i.stats().subscriptions == SUBSCRIPTIONS);
+    let shown = RevealWalk {
         pictures: vec![VisiblePicture {
-            id,
+            id: sub,
             rect: (0., 0., 1200., 1000.),
             clip: None,
             on_screen: true,
             rank: 1,
             zoom: 1.,
             on_pixel_grid: true,
-            decoding_sync: sync,
-            depends_on_natural_size: false,
         }],
-        ..Default::default()
     };
-    // 1. Scrolling reveal of core-cached 1200×1000 view: reclaims part and lands pixels.
-    let live1: Vec<_> = (1..sub).collect();
-    fill_to_limit(&mut i, &k, &live1);
-    i.prepare_reveal_before_paint(&k, &reveal_one(sub, false), 1., true, false, false);
-    i.views.get_mut(&sub).unwrap().source_id = Some(big_src.clone());
-    i.prepare_reveal_before_paint(&k, &reveal_one(sub, false), 1., true, false, false);
+    i.prepare_reveal_before_paint(&k, &shown, 1.);
+    i.views.get_mut(&sub).unwrap().source_id = Some(big_src);
+    i.prepare_reveal_before_paint(&k, &shown, 1.);
     assert!(
         i.bitmaps.contains_key(&sub),
-        "scrolling reveal must reclaim part and take cached pixels"
-    );
-    // 2. Sync reveal of core-cached 1200×1000 (> 1 MP): reclaims part without "over 1 megapixel" miss.
-    let live2: Vec<_> = (1..=sub).filter(|&id| id != sub - 1).collect();
-    fill_to_limit(&mut i, &k, &live2);
-    i.prepare_reveal_before_paint(&k, &reveal_one(sub + 1, false), 1., true, false, false);
-    i.views.get_mut(&(sub + 1)).unwrap().source_id = Some(big_src);
-    i.reveal.misses.clear();
-    i.begin_reveal(crate::image::reveal::RevealCause::Press);
-    i.prepare_reveal_before_paint(&k, &reveal_one(sub + 1, true), 1., false, false, false);
-    assert!(
-        i.bitmaps.contains_key(&(sub + 1)) && i.reveal.misses.is_empty(),
-        "sync reveal must reclaim part and take cached >1 MP pixels without miss: {:?}",
-        i.reveal.misses
-    );
-    // 3. Sync reveal of published `app:/` 1200×1000 (> 1 MP) at SUBSCRIPTIONS.
-    i.publisher.offer(
-        &pub_name,
-        crate::package::PublishedImage::new(&big, tiny_skia::Pixmap::new(1200, 1000).unwrap())
-            .unwrap(),
-    );
-    let live3: Vec<_> = (1..=sub + 1)
-        .filter(|&id| id != sub - 1 && id != sub - 2)
-        .collect();
-    fill_to_limit(&mut i, &k, &live3);
-    i.reveal.misses.clear();
-    i.begin_reveal(crate::image::reveal::RevealCause::Press);
-    i.prepare_reveal_before_paint(&k, &reveal_one(sub + 2, true), 1., false, false, false);
-    let _ = std::fs::remove_file(&pub_path);
-    assert!(
-        i.bitmaps.contains_key(&(sub + 2)) && i.reveal.misses.is_empty(),
-        "published sync reveal must reclaim part and take published >1 MP pixels without miss: {:?}",
-        i.reveal.misses
+        "a shown picture must reclaim the part and take the cached pixels"
     );
 }
 
@@ -1120,77 +838,6 @@ fn ordinary_budget_waiters_reclaim_parts_at_most_once_per_poll() {
 }
 
 #[test]
-fn an_empty_sync_reveal_at_subscription_limit_keeps_a_drawn_part() {
-    let sub = SUBSCRIPTIONS as ViewId;
-    let named = vec![("photo.png", stub_png(4000, 3000))];
-    let (g, _w, mut i) = iso(assets(named, stub_png(8, 8)));
-    i.reveal.first_visible_frame_painted = true;
-    i.reveal.wait_limit = Some(Duration::from_secs(30));
-    let mut pics = vec![(1, "photo.png", (6400., 4800.))];
-    pics.extend((2..sub).map(|id| (id, "t.png", (8., 8.))));
-    pics.push((sub, "", (100., 100.)));
-    pics.push((sub + 1, "symbol:star", (24., 24.)));
-    let mut k = tree(&pics);
-    for id in [sub, sub + 1] {
-        apply(
-            &mut k,
-            &[Op::SetProp {
-                id,
-                prop: PropId::Decoding,
-                value: "sync".into(),
-            }],
-        );
-    }
-    let live: Vec<_> = (1..sub).collect();
-    place(&mut i, &k, &live, STAGE);
-    while i.backend.prepare() {}
-    for _ in 0..4 {
-        place(&mut i, &k, &live, STAGE);
-        while deliver(&g, &i) {}
-        i.poll();
-    }
-    paint(&mut i, &k, &[1], STAGE);
-    assert!(
-        i.has_parts() && i.shows_part() && i.stats().subscriptions == SUBSCRIPTIONS,
-        "subs={}",
-        i.stats().subscriptions
-    );
-    let empty_walk = RevealWalk {
-        pictures: vec![
-            VisiblePicture {
-                id: sub,
-                rect: (0., 0., 100., 100.),
-                clip: None,
-                on_screen: true,
-                rank: 1,
-                zoom: 1.,
-                on_pixel_grid: true,
-                decoding_sync: true,
-                depends_on_natural_size: false,
-            },
-            VisiblePicture {
-                id: sub + 1,
-                rect: (0., 0., 24., 24.),
-                clip: None,
-                on_screen: true,
-                rank: 2,
-                zoom: 1.,
-                on_pixel_grid: true,
-                decoding_sync: true,
-                depends_on_natural_size: false,
-            },
-        ],
-        ..Default::default()
-    };
-    i.begin_reveal(crate::image::reveal::RevealCause::Press);
-    i.prepare_reveal_before_paint(&k, &empty_walk, 1., false, false, false);
-    assert!(
-        i.has_parts() && i.shows_part(),
-        "ineligible/empty decoding=\"sync\" reveals must not drop a drawn sharp part"
-    );
-}
-
-#[test]
 fn a_dropped_unusable_part_does_not_suppress_a_snapped_replacement() {
     let (g, _w, mut i) = iso(assets(vec![], stub_jpeg(5600, 3000)));
     i.set_max_part_side(4096);
@@ -1255,145 +902,6 @@ fn a_dropped_unusable_part_does_not_suppress_a_snapped_replacement() {
         i.views[&1].sharp.held.as_ref().map(|l| cut(&l.key())),
         Some(2800)
     );
-}
-
-#[test]
-fn a_sync_reveal_misses_immediately_on_budget_when_retiring_bytes_block_it() {
-    // 1. Direct `submit_reveal_decode` WaitingBudget path (deterministic clock).
-    {
-        let named = vec![
-            ("ret1.png", stub_png(2048, 1536)),
-            ("ret2.png", stub_png(2048, 1536)),
-            ("hold.png", stub_png(1024, 512)),
-            ("part.png", stub_png(4000, 512)),
-            ("sync.png", stub_png(1000, 1000)),
-        ];
-        let (g, _w, mut i) = iso(assets(named, stub_png(8, 8)));
-        i.reveal.first_visible_frame_painted = true;
-        i.reveal.clock = Some(std::time::Instant::now());
-        i.reveal.wait_limit = Some(Duration::from_millis(200));
-        let mut k = tree(&[
-            (1, "ret1.png", (2048., 1536.)),
-            (2, "ret2.png", (2048., 1536.)),
-            (3, "hold.png", (1024., 512.)),
-            (4, "part.png", (6400., 819.)),
-            (5, "sync.png", (1000., 1000.)),
-        ]);
-        apply(
-            &mut k,
-            &[Op::SetProp {
-                id: 5,
-                prop: PropId::Decoding,
-                value: "sync".into(),
-            }],
-        );
-        // Decode ret1 (12 MiB), ret2 (12 MiB), hold (2 MiB), and part's ordinary (~2.15 MiB) + undrawn part (~2 MiB).
-        place(&mut i, &k, &[1, 2, 3, 4], STAGE);
-        while i.backend.prepare() {}
-        for _ in 0..8 {
-            place(&mut i, &k, &[1, 2, 3, 4], STAGE);
-            while deliver(&g, &i) {}
-        }
-        assert!(
-            i.views[&4].sharp.held.is_some() && !i.views[&4].sharp.drawn,
-            "view 4 must hold an undrawn part"
-        );
-        // Retain ret1 & ret2 bitmaps as Frame 1's painter would, then unmount views 1 & 2.
-        let _frame1_retained = (i.bitmaps[&1].clone(), i.bitmaps[&2].clone());
-        place(&mut i, &k, &[3, 4, 5], STAGE);
-        while i.backend.prepare() {}
-        place(&mut i, &k, &[3, 4, 5], STAGE);
-        // Drive `next_decode` once so ret1 & ret2 evict into `retiring_bytes` (24 MiB)
-        // and view 5's sync decode (~5.2 MiB peak > ~3.85 MiB unheld after part drops) parks in `WaitingBudget`.
-        assert!(g.next_decode().is_none());
-        let s = i.stats();
-        assert!(
-            s.retiring_bytes >= 24 * 1024 * 1024,
-            "retiring_bytes={}",
-            s.retiring_bytes
-        );
-        let sync_walk = RevealWalk {
-            pictures: vec![VisiblePicture {
-                id: 5,
-                rect: (0., 0., 1000., 1000.),
-                clip: None,
-                on_screen: true,
-                rank: 1,
-                zoom: 1.,
-                on_pixel_grid: true,
-                decoding_sync: true,
-                depends_on_natural_size: false,
-            }],
-            ..Default::default()
-        };
-        i.reveal.misses.clear();
-        i.begin_reveal(crate::image::reveal::RevealCause::Press);
-        i.prepare_reveal_before_paint(&k, &sync_walk, 1., false, false, false);
-        assert_eq!(
-            i.reveal.misses,
-            vec![(5, "budget".to_owned())],
-            "retiring bytes must fail immediately with \"budget\", not stall until \"deadline\""
-        );
-    }
-    // 2. Live worker barrier-loop WaitingBudget path (`prepare_reveal_before_paint`).
-    {
-        let named = vec![
-            ("ret1.png", png(2048, 1536)),
-            ("ret2.png", png(2048, 1536)),
-            ("hold.png", png(1024, 512)),
-            ("part.png", png(4000, 512)),
-            ("sync.png", png(1000, 1000)),
-        ];
-        let mut i = Images::local(assets(named, stub_png(8, 8)));
-        i.reveal.first_visible_frame_painted = true;
-        i.reveal.wait_limit = Some(Duration::from_secs(30));
-        let mut k = tree(&[
-            (1, "ret1.png", (2048., 1536.)),
-            (2, "ret2.png", (2048., 1536.)),
-            (3, "hold.png", (1024., 512.)),
-            (4, "part.png", (6400., 819.)),
-            (5, "sync.png", (1000., 1000.)),
-        ]);
-        apply(
-            &mut k,
-            &[Op::SetProp {
-                id: 5,
-                prop: PropId::Decoding,
-                value: "sync".into(),
-            }],
-        );
-        for _ in 0..4 {
-            place(&mut i, &k, &[1, 2, 3, 4], STAGE);
-            i.wait_until(Duration::from_secs(30), |i| !i.pending());
-            i.poll();
-        }
-        assert!(i.views[&4].sharp.held.is_some() && !i.views[&4].sharp.drawn);
-        let _frame1_retained = (i.bitmaps[&1].clone(), i.bitmaps[&2].clone());
-        // Unmount views 1 & 2, leaving their 24 MiB cold (retiring once evicted).
-        place(&mut i, &k, &[3, 4], STAGE);
-        let sync_walk = RevealWalk {
-            pictures: vec![VisiblePicture {
-                id: 5,
-                rect: (0., 0., 1000., 1000.),
-                clip: None,
-                on_screen: true,
-                rank: 1,
-                zoom: 1.,
-                on_pixel_grid: true,
-                decoding_sync: true,
-                depends_on_natural_size: false,
-            }],
-            ..Default::default()
-        };
-        i.reveal.misses.clear();
-        i.begin_reveal(crate::image::reveal::RevealCause::Press);
-        i.prepare_reveal_before_paint(&k, &sync_walk, 1., false, false, false);
-        assert_eq!(
-            i.reveal.misses,
-            vec![(5, "budget".to_owned())],
-            "barrier loop must fail immediately with \"budget\" when retiring bytes block admission"
-        );
-    }
 }
 
 #[test]

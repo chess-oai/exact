@@ -113,15 +113,31 @@ extension ExactSession {
         return runtime.locationBeneath(key)
     }
 
+    #if DEBUG
+    nonisolated(unsafe) static var onWorkEndedForTests: ((ExactSession, Bool) -> Void)?
+    #endif
+
+    func beginApply() -> (apply: UInt64, saved: UInt64?) {
+        let saved = activeApply
+        nextApply &+= 1
+        activeApply = nextApply
+        return (nextApply, saved)
+    }
+
     /// Releases completed background actions and tells launch and navigation TTI to read outstanding work
     /// again. Work that shows nothing new can end the last of it (a skipped
     /// batch, owner work landing, a canvas replay or an SVG picture done), so
-    /// this follows every end of work, not only an apply.
-    func workEnded() {
+    /// this follows every end of work, not only an apply. `changedScreen` is
+    /// true when a completion installed pixels without a batch (`SvgFilterLive`,
+    /// `Canvas2DHost`), clearing any pending startup candidate vsync.
+    func workEnded(changedScreen: Bool = false, apply: UInt64? = nil) {
         workEndedAt = CACurrentMediaTime()
         notificationHost.backgroundActionsApplied(self)
-        ExactLaunch.shared.workEnded(self)
-        NavigationMarks.shared.workEnded(self)
+        ExactLaunch.shared.workEnded(self, changedScreen: changedScreen)
+        NavigationMarks.shared.workEnded(self, apply: apply)
+        #if DEBUG
+        Self.onWorkEndedForTests?(self, changedScreen)
+        #endif
     }
 }
 
@@ -142,7 +158,9 @@ struct LaunchPlace: Equatable {
             timeZone = environment["EXACT_AGENT_TIME_ZONE"] ?? "UTC"
             seed = UInt32(environment["EXACT_AGENT_SEED"] ?? "1").map(UInt64.init) ?? 1 // below 2^32 (LLP 1116.005 D5); else 1, as exact_data::crypto takes it
             formatLocale = environment["EXACT_AGENT_FORMAT_LOCALE"] ?? ""
-            epoch = Double(environment["EXACT_AGENT_EPOCH"] ?? "1767225600000") ?? 1_767_225_600_000
+            epoch = environment["EXACT_AGENT_EPOCH"]
+                .flatMap(Double.init)
+                .flatMap { $0.isFinite && $0 >= 0 && $0.rounded() == $0 ? $0 : nil } ?? 1_767_225_600_000
         } else {
             epoch = nil
             locale = SessionFacts.viewerLocale()

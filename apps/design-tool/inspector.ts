@@ -17,12 +17,12 @@ let lastSelected = '', visits = 0;
 export const visitOf = (e: any) => { const k = [e.build, e.node, e.site, JSON.stringify(e.instance ?? [])].join('|'); if (k !== lastSelected) { lastSelected = k; visits++; } return visits; };
 
 // An `:active` part's rows as their press paint carries them (LLP 1121 D8), by the part's spelling.
-const ACTIVE: Record<string, string> = { press_background_color: 'background-color', press_color: 'color', press_opacity_to: 'opacity', press_scale: '-exact-press-scale', press_transition: 'transition' };
+const ACTIVE: Record<string, string> = { press_background_color: 'background-color', press_color: 'color', press_opacity_to: 'opacity', press_scale: '-exact-press-scale', press_translate: 'translate', press_transition: 'transition' };
 const SOURCES: Record<string, string> = { authored: 'set here', dynamic: 'a dynamic expression', inherited: 'inherited', initial: 'initial' };
 // The wire's row names that authors spell otherwise (contract/lower's
 // style_names.rs); any other is its name with dashes.
 const CSS: Record<string, string> = {
-  text_color: 'color', position_type: 'position', svg_mask: 'mask', placeholder_color: '::placeholder color', backdrop_color: '::backdrop background-color',
+  text_color: 'color', position_type: 'position', svg_mask: 'mask', placeholder_color: '::placeholder color', backdrop_color: '::backdrop background-color', backdrop_part_filter: '::backdrop backdrop-filter',
   text_stroke_width: '-webkit-text-stroke-width', text_stroke_color: '-webkit-text-stroke-color', control_corner_style: '-exact-corner-style',
   ...Object.fromEntries(['tint_color', 'exit_animation', 'layout_transition', 'press_scale', 'drag_timeline', 'symbol_rendering', 'symbol_palette', 'symbol_value',
     'symbol_effect', 'press_haptic', 'content_transition', 'scroll_edge_effect', 'hover_effect', 'smart_invert', 'animation_trigger', 'control_size', 'fit', 'mode']

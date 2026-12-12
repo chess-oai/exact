@@ -51,13 +51,21 @@ impl Parser {
     /// Parse `hold fetch "<prefix>" [method <METHOD>]` or `release fetch "<prefix>" [method <METHOD>]` (LLP 1158.000).
     pub(super) fn hold_or_release_fetch(&mut self, hold: bool, span: Span) -> R<Step> {
         let verb = if hold { "hold fetch" } else { "release fetch" };
-        self.expect_word("fetch")?;
+        if !self.at_ident("fetch") {
+            let word = if hold { "hold" } else { "release" };
+            return self.err(
+                "syntax-expected-step",
+                format!("`{word}` takes `fetch` or `source`: `{word} fetch \"https://api.example.com/\"` or `{word} source loadItems`"),
+            );
+        }
+        self.next();
         let prefix = self.launch_str(verb, "a URL prefix")?;
         if prefix.contains(['\t', '\r', '\n']) {
             return Err(SyntaxError {
                 id: "syntax-expected-step",
                 message: format!("{verb}: URL prefix cannot contain tabs or newlines"),
                 span,
+                related: Vec::new(),
             });
         }
         let method = if self.at_ident("method") {
@@ -72,6 +80,7 @@ impl Parser {
                     id: "syntax-expected-step",
                     message: format!("{verb}: method must be an HTTP token"),
                     span: mspan,
+                    related: Vec::new(),
                 });
             }
             Some(name.to_ascii_uppercase())
@@ -103,6 +112,7 @@ impl Parser {
                 id: "syntax-expected-step",
                 message: "answer stream: URL prefix cannot contain tabs or newlines".into(),
                 span,
+                related: Vec::new(),
             });
         }
         let method = if self.at_ident("method") {
@@ -166,8 +176,7 @@ impl Parser {
                 return Err(SyntaxError {
                     id: "syntax-expected-step",
                     message: "answer stream: explicit `method HEAD` cannot declare a streaming 2xx schedule".into(),
-                    span,
-                });
+                    span, related: Vec::new() });
             }
             if !matches!(self.peek_kind(), TokenKind::Newline | TokenKind::Eof) {
                 return self.err(
@@ -225,6 +234,7 @@ impl Parser {
                     id: "syntax-expected-step",
                     message: "answer stream: encoded fixture exceeds 64 KiB".into(),
                     span,
+                    related: Vec::new(),
                 });
             }
             format!(
@@ -239,6 +249,7 @@ impl Parser {
                 id: "syntax-expected-step",
                 message: "answer stream: encoded fixture exceeds 64 KiB".into(),
                 span,
+                related: Vec::new(),
             });
         }
 
@@ -321,8 +332,7 @@ impl Parser {
                     let bytes = decode_base64(&payload).map_err(|msg| SyntaxError {
                         id: "syntax-expected-step",
                         message: format!("answer stream: invalid base64 payload: {msg}"),
-                        span: payload_span,
-                    })?;
+                        span: payload_span, related: Vec::new() })?;
                     encode_base64(&bytes)
                 } else {
                     encode_base64(payload.as_bytes())
@@ -365,8 +375,7 @@ impl Parser {
                     message: format!(
                         "expected `event`, `bytes`, `end`, or `fail` in an `answer stream` schedule, found `{other}`"
                     ),
-                    span,
-                })
+                    span, related: Vec::new() })
             }
         };
         self.newline()?;
@@ -408,6 +417,7 @@ fn encode_stream_schedule(
                 id: "syntax-expected-step",
                 message: "answer stream: no row may follow `end` or `fail`".into(),
                 span: row.span(),
+                related: Vec::new(),
             });
         }
         let after = row.after_ms();
@@ -417,8 +427,7 @@ fn encode_stream_schedule(
                 message: format!(
                     "answer stream: `after {after}` is earlier than the previous row's `after {prev_after}`; offsets are cumulative from stream open and must be non-decreasing"
                 ),
-                span: row.span(),
-            });
+                span: row.span(), related: Vec::new() });
         }
         prev_after = after;
         match row {
@@ -432,6 +441,7 @@ fn encode_stream_schedule(
                 message: "answer stream: cannot mix `event` and `bytes` rows in one schedule"
                     .into(),
                 span: row.span(),
+                related: Vec::new(),
             });
         }
     }
@@ -448,8 +458,7 @@ fn encode_stream_schedule(
                         .iter()
                         .find(|r| matches!(r, StreamRow::Event { .. }))
                         .unwrap()
-                        .span(),
-                });
+                        .span(), related: Vec::new() });
             }
         }
     }
@@ -463,6 +472,7 @@ fn encode_stream_schedule(
                 .find(|r| matches!(r, StreamRow::Bytes { .. }))
                 .unwrap()
                 .span(),
+            related: Vec::new(),
         });
     }
 

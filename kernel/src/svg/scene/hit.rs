@@ -23,11 +23,32 @@ impl Scene {
 
     /// Like [`Self::hit`], returning the hit shape's computed `cursor`.
     pub fn hit_cursor(&self, point: (f32, f32)) -> Option<(ViewId, Cursor)> {
-        hit_items(&self.items, point, None)
+        self.hit_cursor_with(point, &mut |_, _| None, &mut |t| {
+            (!t.chunks.is_empty()).then(|| t.reach())
+        })
+    }
+
+    /// Like [`Self::hit_cursor`], asking `text_hit(text, local)` for `Kind::Text`
+    /// items (which require host font shaping) and `text_bounds(text)` for a
+    /// `<text>` descendant's bounds inside a `pointer-events: bounding-box`
+    /// container.
+    pub fn hit_cursor_with(
+        &self,
+        point: (f32, f32),
+        text_hit: &mut impl FnMut(&super::TextItem, (f32, f32)) -> Option<Cursor>,
+        text_bounds: &mut impl FnMut(&super::TextItem) -> Option<(f32, f32, f32, f32)>,
+    ) -> Option<(ViewId, Cursor)> {
+        hit_items(&self.items, point, None, text_hit, text_bounds)
     }
 }
 
-fn hit_items(items: &[Item], point: (f32, f32), owner: Option<ViewId>) -> Option<(ViewId, Cursor)> {
+fn hit_items(
+    items: &[Item],
+    point: (f32, f32),
+    owner: Option<ViewId>,
+    text_hit: &mut impl FnMut(&super::TextItem, (f32, f32)) -> Option<Cursor>,
+    text_bounds: &mut impl FnMut(&super::TextItem) -> Option<(f32, f32, f32, f32)>,
+) -> Option<(ViewId, Cursor)> {
     for item in items.iter().rev() {
         let Some(local) = tf::invert(item.ctm).map(|m| tf::apply(m, point)) else {
             continue;
@@ -46,15 +67,22 @@ fn hit_items(items: &[Item], point: (f32, f32), owner: Option<ViewId>) -> Option
         let id = owner.unwrap_or(item.id);
         match &item.kind {
             Kind::Group(children) => {
-                if let Some(hit) = hit_items(children, point, owner) {
+                if let Some(hit) = hit_items(children, point, owner, text_hit, text_bounds) {
                     return Some(hit);
+                }
+                if let Some(cursor) = item.bounding_box_cursor {
+                    if item_bounds(children, tf::IDENTITY, text_bounds)
+                        .is_some_and(|b| contains_rect(b, local))
+                    {
+                        return Some((id, cursor));
+                    }
                 }
             }
             Kind::Viewport {
                 rect,
+                view,
                 clip,
                 children,
-                ..
             } => {
                 let inside = local.0 >= rect.0
                     && local.1 >= rect.1
@@ -63,8 +91,16 @@ fn hit_items(items: &[Item], point: (f32, f32), owner: Option<ViewId>) -> Option
                 if *clip && !inside {
                     continue;
                 }
-                if let Some(hit) = hit_items(children, point, owner) {
+                if let Some(hit) = hit_items(children, point, owner, text_hit, text_bounds) {
                     return Some(hit);
+                }
+                if let Some(cursor) = item.bounding_box_cursor {
+                    if view.is_some_and(|v| {
+                        item_bounds(children, v, text_bounds)
+                            .is_some_and(|b| contains_rect(b, local))
+                    }) {
+                        return Some((id, cursor));
+                    }
                 }
             }
             Kind::Shape(shape) => {
@@ -72,11 +108,70 @@ fn hit_items(items: &[Item], point: (f32, f32), owner: Option<ViewId>) -> Option
                     return Some((id, shape.cursor));
                 }
             }
-            // Text hits by its runs' boxes once hosts report advances: owed.
-            Kind::Text(_) => {}
+            Kind::Text(text) => {
+                if let Some(cursor) = text_hit(text, local) {
+                    return Some((id, cursor));
+                }
+                if let Some(cursor) = item.bounding_box_cursor {
+                    if text_bounds(text).is_some_and(|b| contains_rect(b, local)) {
+                        return Some((id, cursor));
+                    }
+                }
+            }
         }
     }
     None
+}
+
+fn contains_rect((x, y, w, h): (f32, f32, f32, f32), p: (f32, f32)) -> bool {
+    p.0 >= x && p.1 >= y && p.0 <= x + w && p.1 <= y + h
+}
+
+/// Union of descendant object bounding boxes mapped by `rel` into a container's
+/// local user space (SVG 2 §8.10, `pointer-events: bounding-box`).
+fn item_bounds(
+    items: &[Item],
+    rel: tf::Affine,
+    text_bounds: &mut impl FnMut(&super::TextItem) -> Option<(f32, f32, f32, f32)>,
+) -> Option<(f32, f32, f32, f32)> {
+    let mut acc: Option<(f32, f32, f32, f32)> = None;
+    let mut fold = |rect: (f32, f32, f32, f32)| {
+        acc = Some(match acc {
+            None => rect,
+            Some(a) => super::union(a, rect),
+        });
+    };
+    for item in items {
+        let child_rel = match &item.transform {
+            Some(t) => tf::mul(rel, t.affine()),
+            None => rel,
+        };
+        match &item.kind {
+            Kind::Group(children) => {
+                if let Some(b) = item_bounds(children, child_rel, text_bounds) {
+                    fold(b);
+                }
+            }
+            Kind::Viewport { view, children, .. } => {
+                if let Some(v) = view {
+                    if let Some(b) = item_bounds(children, tf::mul(child_rel, *v), text_bounds) {
+                        fold(b);
+                    }
+                }
+            }
+            Kind::Shape(shape) => {
+                if let Some(b) = shape.path.bounds() {
+                    fold(super::map_rect(child_rel, b));
+                }
+            }
+            Kind::Text(text) => {
+                if let Some(b) = text_bounds(text) {
+                    fold(super::map_rect(child_rel, b));
+                }
+            }
+        }
+    }
+    acc
 }
 
 impl Shape {
@@ -105,9 +200,7 @@ impl Shape {
 
 fn shape_hit(shape: &Shape, local: (f32, f32), ctm: tf::Affine, point: (f32, f32)) -> bool {
     let Some((fill, stroke)) = shape.hit_paints() else {
-        return shape.path.bounds().is_some_and(|(x, y, w, h)| {
-            local.0 >= x && local.1 >= y && local.0 <= x + w && local.1 <= y + h
-        });
+        return shape.path.bounds().is_some_and(|b| contains_rect(b, local));
     };
     if fill && contains(&shape.path, local, shape.fill_rule == FillRule::Evenodd) {
         return true;

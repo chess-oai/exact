@@ -284,6 +284,65 @@ final class DataTableMacTests: XCTestCase {
             XCTAssertEqual(cell.frame.width, 113, accuracy: 0.5)
         }
     }
+
+    /// A plain table with authored `aria-rowcount` / `aria-rowindex` retains its
+    /// authored `AXTable` rather than projecting into `NSTableView`, and
+    /// dynamically updates reported row counts, indices and cell lookups.
+    func testWindowedTableWithAuthoredRowNumbersSkipsNativeProjectionAndUpdates() throws {
+        let plan = try TableFixture.plan("""
+        component App
+          state total = 1000
+          state start = 40
+          action shift
+            total = 2500
+            start = 80
+          view
+            column
+              button "Shift" press=shift testId="shift"
+              table testId="people" aria-rowcount=total
+                thead
+                  tr testId="r-head"
+                    th
+                      text "Name"
+                    th
+                      text "Team"
+                tbody
+                  tr testId="r-first" aria-rowindex=start
+                    td testId="ada"
+                      text "Ada"
+                    td
+                      text "Core"
+                  tr testId="r-second" aria-rowindex=(start + 1)
+                    td testId="lin"
+                      text "Lin"
+                    td
+                      text "Core"
+              column role="listbox" aria-label="Items"
+                text "Item 5" role="option" aria-posinset=5 aria-setsize=100
+        """)
+        try withWindow(plan, painted: false) { presenter, _, people in
+            XCTAssertNil(presenter.dataTables.native(people), "windowed table must not project into NSTableView")
+            let rFirst = try XCTUnwrap(presenter.views.values.first { $0.props["testId"] == "r-first" })
+            let ada = try XCTUnwrap(presenter.views.values.first { $0.props["testId"] == "ada" })
+            let lin = try XCTUnwrap(presenter.views.values.first { $0.props["testId"] == "lin" })
+            let shift = try XCTUnwrap(presenter.views.values.first { $0.props["testId"] == "shift" })
+
+            XCTAssertEqual(people.accessibilityRowCount(), 1000)
+            XCTAssertEqual(rFirst.accessibilityIndex(), 39)
+            XCTAssertEqual(ada.accessibilityRowIndexRange(), NSRange(location: 39, length: 1))
+            XCTAssertTrue(people.accessibilityCell(forColumn: 0, row: 39) as AnyObject === ada)
+            XCTAssertTrue(people.accessibilityCell(forColumn: 0, row: 40) as AnyObject === lin)
+            XCTAssertNil(people.accessibilityCell(forColumn: 0, row: 1))
+
+            presenter.press(shift.id)
+            presenter.settlePump()
+            XCTAssertEqual(people.accessibilityRowCount(), 2500)
+            XCTAssertEqual(rFirst.accessibilityIndex(), 79)
+            XCTAssertEqual(ada.accessibilityRowIndexRange(), NSRange(location: 79, length: 1))
+            XCTAssertTrue(people.accessibilityCell(forColumn: 0, row: 79) as AnyObject === ada)
+            XCTAssertNil(people.accessibilityCell(forColumn: 0, row: 39))
+        }
+    }
 }
 /// A drag of plain text at `location` in `window`, from a source allowing a copy.
 private final class TableDragInfo: NSObject, NSDraggingInfo {

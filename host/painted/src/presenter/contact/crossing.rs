@@ -16,14 +16,19 @@ pub(in crate::presenter) enum Slop {
     Local,
     Reader(Option<Crossing>),
     ReaderUnowned,
+    ReaderDisarm,
 }
 
 impl Slop {
     // The reader sends one physical direction, with bit 4 marking a tie or unordered axes.
-    // Zero marks an ordinary sample. Bit 5 alone reports slop crossed without an owner.
+    // Zero marks an ordinary sample. Bit 5 reports an unowned crossing; bit 6 reports a
+    // scroller-owned lift crossing that disarms plain presses without starting a gesture.
     pub(in crate::presenter) fn from_reader(word: i32) -> Self {
         if word == 32 {
             return Self::ReaderUnowned;
+        }
+        if word == 64 {
+            return Self::ReaderDisarm;
         }
         let tie = word & 16 != 0;
         let (sideways, signs) = match word & !16 {
@@ -58,7 +63,7 @@ impl Slop {
         match self {
             Self::Local => Crossing::of(origin, &[point], slop).map(|(_, crossing)| crossing),
             Self::Reader(crossing) => crossing,
-            Self::ReaderUnowned => None,
+            Self::ReaderUnowned | Self::ReaderDisarm => None,
         }
     }
 }

@@ -1,4 +1,4 @@
-import { viewParent as parent, viewChildren, listRow } from './navigation.js';
+import { viewParent as parent, listRow, hasAttr, childrenOf } from './navigation.js';
 // Mirrors kernel/src/paint_order.rs (LLP 1083.000): own facts, potentials,
 // left-to-right decisions, then contributions. Templates supply facts only;
 // every region arm and each copy is decided on its actual instance tree.
@@ -7,7 +7,7 @@ export function paintUse() { return { list: paintList, facts: paintFacts, flush:
 const Z = true, FLOW = true, LAYOUT = true, BUTTON = true;
 const dirty = new Set();
 const get = (e, n) => e.getAttribute("data-exact-" + n);
-const record = e => e.$paint ??= { z: false, level0: false, isolated: false, cz: false, c0: false };
+const record = e => e.$paint ??= { z: false, level0: false, isolated: false, policy: false, cz: false, c0: false };
 // src/paint.rs folds literals and emits only each binding's contribution.
 // A row clearing its flag never clears another row's stacking contribution. The template's facts are the element's
 // `data-exact-f`, and each bound row's are on the element itself (tree.js `Pf`).
@@ -18,8 +18,18 @@ const said = e => {
   return bits;
 };
 const facts = e => e.$paintWaiting ? record(e).bits : e.$paintFacts ??= said(e);
-const item = e => e?.hasAttribute('data-exact-list-item') ? listRow(e) : e;
-const children = e => viewChildren(e).filter(c => !c.hasAttribute('data-exiting'));
+const item = e => hasAttr(e, 'data-exact-list-item') ? listRow(e) : e;
+const children = e => {
+  const raw = childrenOf(e);
+  if (!raw?.length) return [];
+  const out = [];
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    const k = c.$exactTree ? c : hasAttr(c, 'data-exact-list-item') ? listRow(c) : c;
+    if (k && !hasAttr(k, 'data-exiting')) out.push(k);
+  }
+  return out;
+};
 
 /** Keep authored inputs and descendant potentials while bindings wait for
  * adoption. Parent display and sibling exclusions remain live inputs. A
@@ -30,6 +40,7 @@ export function paintWait(e) {
   const summary = get(e, "paint"), [bits, zi] = summary ? JSON.parse(summary) : [said(e), null];
   Object.assign(record(e), { z: Z && !!(bits & 16), level0: !!(bits & 32), bits, zi });
   e.$paintWaiting = true;
+  e.$paintClean = false;
 }
 
 const layout = e => LAYOUT && !!(facts(e) & 256);
@@ -56,7 +67,7 @@ function own(e, parent, exclusion) {
     || (FLOW && (bits & 2048) && exclusion)
     || holdsLayout(e);
   return { positioned, stacks: authored || !!policy, policy: !!policy && !authored, z,
-    isolation: !!(bits & 64), outside: (!e.$paintWaiting && !e.hasAttribute("data-exact-f")) || !!(bits & 8), root };
+    isolation: !!(bits & 64), outside: (!e.$paintWaiting && !e.$paintHasF && !hasAttr(e, "data-exact-f")) || !!(bits & 8), root };
 }
 
 export function paintFlush() {
@@ -72,30 +83,38 @@ export function paintFlush() {
   };
   for (const p of dirty) queue(p);
   dirty.clear();
+  const render = !!globalThis.__exactRender;
   while (buckets.length) {
     const list = buckets.at(-1);
     if (!list?.length) { buckets.pop(); continue; }
     const p = list.pop(), kids = children(p);
-    const exclusion = kids.some(excludes);
+    const exclusion = FLOW && kids.some(excludes);
+    const canFast = !render && !Z && !LAYOUT && !exclusion;
     let layered = false, leaked = false, z = false, level0 = false, changed = false;
-    for (const c of kids) {
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i];
+      if (canFast && !layered && !leaked && !c.$paint && c.$paintClean && !c.$paintWaiting && !c.$ghostIsolation && c.$paintHasF) {
+        const bits = facts(c);
+        if (!(bits & 207) && !(BUTTON && (bits & 24576) === 24576)) continue;
+      }
       const r = record(c), o = own(c, p, exclusion), free = !o.stacks, stat = !o.positioned;
       const isolated = !o.root && !o.outside && free && ((Z && r.z) || (stat && r.level0 && (layered || leaked)) || (stat && leaked));
       const leaks = stat && free && !isolated && r.level0;
       if (!o.outside) { layered ||= o.positioned || o.stacks || isolated || leaks; leaked ||= leaks; }
-      c.toggleAttribute("data-exact-policy", o.policy);
+      if (o.policy !== r.policy || (!c.$paintClean && !o.policy)) c.toggleAttribute("data-exact-policy", o.policy);
       const iso = isolated || o.policy || o.isolation;
       // Presence restores this current decision after the last ghost. A
       // sliced adoption may flush without a presence before/after pair.
       if (c.$ghostIsolation) Object.assign(c.$ghostIsolation, { value: iso ? "isolate" : "", priority: "", released: false });
       if (iso || c.$ghostIsolation) { if (c.style.isolation !== "isolate") c.style.isolation = "isolate"; }
-      else if (c.style.isolation === "isolate") c.style.removeProperty("isolation");
+      else if (r.isolated || r.policy || r.own?.isolation || !c.$paintClean) { if (c.style.isolation === "isolate") c.style.removeProperty("isolation"); }
+      c.$paintClean = true;
       const open = !o.stacks && !isolated, nonzero = Z && o.z !== null && o.z !== 0;
       const cz = Z && !o.outside && (nonzero || (open && r.z));
       const c0 = !o.outside && (((o.positioned || o.stacks) && !nonzero) || isolated || (open && stat && r.level0));
       changed ||= r.isolated !== isolated || r.policy !== o.policy || r.cz !== cz || r.c0 !== c0;
       Object.assign(r, { own: o, isolated, policy: o.policy, cz, c0 });
-      if (globalThis.__exactRender) {
+      if (render) {
         // Same compact summary as the Rust document emitter, which paintWait
         // reads; left out when it says only the template facts, which the page serves.
         const bits = facts(c) | (+r.z << 4) | (+r.level0 << 5) | (+holdsLayout(c) << 2), zi = Z ? ('$paintZi' in c ? c.$paintZi : get(c, "zi")) : null;
@@ -104,9 +123,12 @@ export function paintFlush() {
       }
       z ||= cz; level0 ||= c0;
     }
-    const r = record(p);
-    changed ||= r.z !== z || r.level0 !== level0;
-    r.z = z; r.level0 = level0;
+    const prev = p.$paint;
+    if (prev || z || level0) {
+      const r = prev ?? record(p);
+      changed ||= r.z !== z || r.level0 !== level0;
+      r.z = z; r.level0 = level0;
+    }
     if (changed && p.id !== "exact-root") queue(parent(p));
   }
 }

@@ -4,14 +4,43 @@
 
 use exact_plan::Plan;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+#[derive(Default)]
+struct NodeEntry {
+    class: u32,
+    attrs: Vec<(String, String)>,
+    refs: Vec<(u16, String, u32)>,
+}
 
 #[derive(Default)]
 pub(crate) struct Table(
-    BTreeMap<u32, serde_json::Value>,
+    BTreeMap<u32, NodeEntry>,
     BTreeMap<u32, Vec<(u16, String, bool)>>,
     BTreeSet<u32>,
     BTreeMap<u32, Vec<(u16, String)>>,
+    BTreeSet<u32>,
 );
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
 
 impl Table {
     /// Node `node`'s runtime writes `name` beside its bound style row `row`: a mark, a bound z-index's
@@ -32,40 +61,50 @@ impl Table {
     /// the row only where the code gives no other clear, which the kernel holds the same way and the runtime
     /// writes as `unset`.
     pub(crate) fn texts(&mut self, plan: &Plan, node: u32, row: u16, code: &[u8]) {
-        use exact_kernel::{StyleId, StyleValue};
+        use exact_kernel::{
+            style::{roles, theme},
+            StyleId, StyleValue,
+        };
         let Some(id) = StyleId::from_bit(u32::from(row)) else {
             return;
         };
         let Some(mut given) = given(plan, code) else {
             return;
         };
-        // A theme's name, or a role it overrides, is its entry, which the runtime's colour map writes and the
-        // kernel holds as it holds the entry's text, in each tuple of the app's axes.
-        let entries = |text: &str| -> Vec<&str> {
-            let is = |name| !text.is_empty() && plan.str(name).eq_ignore_ascii_case(text);
-            let mut texts = Vec::new();
-            for row in plan.theme.iter().filter(|row| is(row.name) || is(row.role)) {
-                let (start, len) = (row.slices.start as usize, row.slices.len as usize);
-                let slices = plan.theme_slices[start..start + len].iter();
-                texts.extend(std::iter::once(row.value).chain(slices.map(|slice| slice.value)));
-            }
-            texts
-                .into_iter()
-                .map(|text| plan.str(text).trim())
-                .collect()
+        // A theme's name (case-sensitive) or a colour role it overrides (case-insensitive, excluding
+        // tint roles) is written by the runtime's colour map, not as its literal text. At render
+        // time `NodeTables::write` skips rows that read a theme token, so non-themed literals beside
+        // a theme name keep their written form without colliding when the non-themed arm runs.
+        let is_theme = |text: &str| {
+            !text.is_empty()
+                && plan.theme.iter().any(|row| {
+                    let role = plan.str(row.role);
+                    let tint = !role.is_empty() && roles::role(role).is_some_and(roles::tint);
+                    !tint
+                        && (plan.str(row.name) == text
+                            || (!role.is_empty()
+                                && theme::Kind::of(row.kind) == Some(theme::Kind::Color)
+                                && role.eq_ignore_ascii_case(text)))
+                })
         };
+        given.retain(|text| !is_theme(text));
         let held = |text: &str| exact_web::document::kept_as(id, text);
-        let themed: BTreeSet<String> = (given.iter())
-            .flat_map(|text| entries(text))
-            .map(|entry| held(entry).unwrap_or_else(|| entry.into()))
+        // Any non-themed literal that the runtime rewrites or keeps in another form (such as a raw
+        // `rgba(...)` or `-exact-platform-color(…, #0000ff)`): do not substitute a colliding colour
+        // keyword onto it.
+        let direct_held: BTreeSet<String> = given
+            .iter()
+            .filter(|text| held(text).is_none())
+            .filter_map(|text| exact_web::document::held_as(id, text))
             .collect();
-        given.retain(|text| entries(text).is_empty());
         let clears = (given.iter())
             .filter(|text| StyleValue::text_unsets(text, id))
             .count();
         for text in &given {
             let told = |held: &str| {
-                (held != "unset" || clears == 1) && !given.contains(held) && !themed.contains(held)
+                (held != "unset" || clears == 1)
+                    && !given.contains(held)
+                    && !direct_held.contains(held)
             };
             if held(text).is_some_and(|held| told(&held)) {
                 let texts = self.3.entry(node).or_default();
@@ -81,16 +120,34 @@ impl Table {
         }
     }
 
-    /// Node `node`'s static class (`"0"` for none) and the `data-` attributes of its element.
-    pub(crate) fn record(&mut self, node: u32, class: &str, attrs: &[(String, String)]) {
-        let marks: Vec<_> = attrs
+    /// Node `node`'s literal SVG `id` repeats under a `for`, so each instance has its own DOM id.
+    pub(crate) fn each_id(&mut self, node: u32) {
+        self.4.insert(node);
+    }
+
+    /// Node `node`'s static class (`"0"` for none), `data-` attributes, and literal SVG references.
+    pub(crate) fn record(
+        &mut self,
+        node: u32,
+        class: &str,
+        attrs: &[(String, String)],
+        svg_refs: &[(u16, String, u32)],
+    ) {
+        let marks: Vec<(String, String)> = attrs
             .iter()
             .filter(|(name, _)| name.starts_with("data-"))
+            .cloned()
             .collect();
         let class: u32 = class.parse().unwrap_or(0);
-        if class != 0 || !marks.is_empty() {
-            self.0
-                .insert(node, serde_json::json!({ "class": class, "attrs": marks }));
+        if class != 0 || !marks.is_empty() || !svg_refs.is_empty() {
+            self.0.insert(
+                node,
+                NodeEntry {
+                    class,
+                    attrs: marks,
+                    refs: svg_refs.to_vec(),
+                },
+            );
         }
     }
 
@@ -98,31 +155,95 @@ impl Table {
     /// node. `plan` is the plan it was built from, which a reader checks against its own, and `unnamed` that plan
     /// without the app it names, which a reader whose plan names none checks.
     pub(crate) fn json(&self, plan: &Plan, media: &BTreeMap<u32, usize>, sites: bool) -> String {
-        let mut nodes = self.0.clone();
-        let mut entry = |node: u32, key: &str, value: serde_json::Value| {
-            nodes
-                .entry(node)
-                .or_insert_with(|| serde_json::json!({ "class": 0, "attrs": [] }))[key] = value;
-        };
-        for (node, bound) in &self.1 {
-            entry(*node, "bound", serde_json::json!(bound));
+        let mut all_ids: BTreeSet<u32> = self.0.keys().copied().collect();
+        all_ids.extend(self.1.keys().copied());
+        all_ids.extend(self.2.iter().copied());
+        all_ids.extend(self.3.keys().copied());
+        all_ids.extend(self.4.iter().copied());
+        // Keys match `serde_json::json!` alphabetical order: media, nodes, plan, sites, unnamed.
+        let mut out = String::with_capacity(all_ids.len() * 64 + 128);
+        out.push_str("{\"media\":{");
+        for (idx, (k, v)) in media.iter().enumerate() {
+            if idx != 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{k}\":{v}");
         }
-        for node in &self.2 {
-            entry(*node, "id", true.into());
+        out.push_str("},\"nodes\":{");
+        for (idx, &node) in all_ids.iter().enumerate() {
+            if idx != 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{node}\":{{\"attrs\":[");
+            let entry = self.0.get(&node);
+            if let Some(entry) = entry {
+                for (ai, (k, v)) in entry.attrs.iter().enumerate() {
+                    if ai != 0 {
+                        out.push(',');
+                    }
+                    out.push('[');
+                    push_json_str(&mut out, k);
+                    out.push(',');
+                    push_json_str(&mut out, v);
+                    out.push(']');
+                }
+            }
+            out.push(']');
+            if let Some(bound) = self.1.get(&node) {
+                out.push_str(",\"bound\":[");
+                for (bi, (row, name, shell)) in bound.iter().enumerate() {
+                    if bi != 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "[{row},");
+                    push_json_str(&mut out, name);
+                    let _ = write!(out, ",{shell}]");
+                }
+                out.push(']');
+            }
+            let class = entry.map_or(0, |e| e.class);
+            let _ = write!(out, ",\"class\":{class}");
+            if self.2.contains(&node) {
+                out.push_str(",\"id\":true");
+            }
+            if self.4.contains(&node) {
+                out.push_str(",\"eachId\":true");
+            }
+            if let Some(entry) = entry.filter(|e| !e.refs.is_empty()) {
+                out.push_str(",\"refs\":[");
+                for (ri, (row, name, target)) in entry.refs.iter().enumerate() {
+                    if ri != 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "[{row},");
+                    push_json_str(&mut out, name);
+                    let _ = write!(out, ",{target}]");
+                }
+                out.push(']');
+            }
+            if let Some(texts) = self.3.get(&node) {
+                out.push_str(",\"texts\":[");
+                for (ti, (row, text)) in texts.iter().enumerate() {
+                    if ti != 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "[{row},");
+                    push_json_str(&mut out, text);
+                    out.push(']');
+                }
+                out.push(']');
+            }
+            out.push('}');
         }
-        for (node, texts) in &self.3 {
-            entry(*node, "texts", serde_json::json!(texts));
-        }
-        let mut table = serde_json::json!({
-            "plan": exact_web::document::plan_digest(plan),
-            "sites": sites,
-            "media": media,
-            "nodes": nodes,
-        });
+        out.push_str("},\"plan\":");
+        push_json_str(&mut out, &exact_web::document::plan_digest(plan));
+        let _ = write!(out, ",\"sites\":{sites}");
         if let Some(unnamed) = exact_web::document::unnamed_digest(plan) {
-            table["unnamed"] = unnamed.into();
+            out.push_str(",\"unnamed\":");
+            push_json_str(&mut out, &unnamed);
         }
-        table.to_string()
+        out.push('}');
+        out
     }
 }
 
@@ -379,11 +500,50 @@ mod tests {
                 "color",
                 "Red",
             ),
-            // A theme's name the binding can give is held as its entry, which a text beside it can be held as too.
+            // A theme's name is held as its entry when that arm ran, and a colliding literal beside it stays as written when the literal arm ran.
             (
                 "color=(on ? \"same\" : \"blue\")".to_string(),
                 "color",
                 "rgba(0,0,255,1)",
+            ),
+            (
+                "color=(hot ? \"same\" : \"blue\")".to_string(),
+                "color",
+                "blue",
+            ),
+            // Theme token lookup is case-sensitive, so `Same` (`#ff0000`) never folds onto `same` (`#0000ff`).
+            (
+                "color=(hot ? \"Same\" : \"blue\")".to_string(),
+                "color",
+                "blue",
+            ),
+            // A `-exact-platform-color()` theme entry keeps its serialized paint when that arm ran and leaves `"blue"` untouched when the literal arm ran (on both `color` and SVG `fill`).
+            (
+                "color=(on ? \"plat\" : \"blue\")".to_string(),
+                "color",
+                "#0000ffff",
+            ),
+            (
+                "color=(hot ? \"plat\" : \"blue\")".to_string(),
+                "color",
+                "blue",
+            ),
+            (
+                "fill=(on ? \"plat\" : \"blue\")".to_string(),
+                "fill",
+                "#0000ffff",
+            ),
+            (
+                "fill=(hot ? \"plat\" : \"blue\")".to_string(),
+                "fill",
+                "blue",
+            ),
+            // A direct `-exact-platform-color()` literal whose serialized paint collides with `"blue"` is held as serialized paint rather than rewritten to `"blue"`.
+            (
+                "fill=(on ? \"-exact-platform-color(ios systemBlueColor, #0000ff)\" : \"blue\")"
+                    .to_string(),
+                "fill",
+                "#0000ffff",
             ),
             // Each arm of a match on an option gives a literal.
             (
@@ -399,7 +559,7 @@ mod tests {
                 "blue",
             ),
         ]);
-        let mut source = "theme\n  brand = \"#c8102e\"\n  same = \"#0000ff\"\n\ncomponent App\n  state hot = false\n  state pick = 0\n  state choice = some(1)\n  state tone = \"blue\"\n  state blank = \"\"\n  state on = true\n  view\n    column\n".to_string();
+        let mut source = "theme\n  brand = \"#c8102e\"\n  same = \"#0000ff\"\n  Same = \"#ff0000\"\n  plat = \"-exact-platform-color(ios systemBlueColor, #0000ff)\"\n\ncomponent App\n  state hot = false\n  state pick = 0\n  state choice = some(1)\n  state tone = \"blue\"\n  state blank = \"\"\n  state on = true\n  view\n    column\n".to_string();
         for (at, (bound, _, _)) in rows.iter().enumerate() {
             source.push_str(&format!("      text \"x\" {bound} testId=\"r{at}\"\n"));
         }
@@ -544,11 +704,24 @@ mod tests {
     #[test]
     fn a_served_element_carries_its_bound_z_index() {
         let (root, bare) = served(
-            "component App\n  state layer = 20\n  state top = 2147483647\n  state flat = \"auto\"\n  state far = 3000000000\n  view\n    column\n      view position=\"relative\" z-index=layer testId=\"layered\"\n      view position=\"relative\" z-index=top testId=\"top\"\n      view position=\"relative\" z-index=flat testId=\"flat\"\n      view position=\"relative\" z-index=far testId=\"far\"\n      view\n        view z-index=layer testId=\"unapplied\"\n",
+            "component App\n  state layer = 20\n  state top = 2147483647\n  state flat = \"auto\"\n  state far = 3000000000\n  state nel = \"20\u{0085}\"\n  state nbsp = \"20\u{00a0}\"\n  state spaced = \" \t20 \"\n  view\n    column\n      view position=\"relative\" z-index=layer testId=\"layered\"\n      view position=\"relative\" z-index=top testId=\"top\"\n      view position=\"relative\" z-index=flat testId=\"flat\"\n      view position=\"relative\" z-index=far testId=\"far\"\n      view position=\"relative\" z-index=nel testId=\"nel\"\n      view position=\"relative\" z-index=nbsp testId=\"nbsp\"\n      view position=\"relative\" z-index=spaced testId=\"spaced\"\n      view\n        view z-index=layer testId=\"unapplied\"\n",
         );
-        let served = ["layered", "top", "flat", "far", "unapplied"]
-            .map(|id| attr(tag(&root, id), "data-exact-zi").unwrap_or_default());
-        assert_eq!(served, ["20", "2147483645", "", "", "20"], "{root}");
+        let served = [
+            "layered",
+            "top",
+            "flat",
+            "far",
+            "nel",
+            "nbsp",
+            "spaced",
+            "unapplied",
+        ]
+        .map(|id| attr(tag(&root, id), "data-exact-zi").unwrap_or_default());
+        assert_eq!(
+            served,
+            ["20", "2147483645", "", "", "", "", "20", "20"],
+            "{root}"
+        );
         assert!(!bare.contains("data-exact-zi"), "{bare}");
     }
 
@@ -611,15 +784,14 @@ mod tests {
         );
     }
 
-    /// A literal SVG `id` is served under the DOM id the runtime's template names its plan node by, which the
-    /// node's static class and `href` name too, however many views come before the element: a keyed list's rows,
-    /// and the earlier copies of what a list repeats. The wasm runtime's document names each element for its view.
+    /// A literal SVG `id` outside a `for` is served under the DOM id the runtime's template names its plan node
+    /// by, which its static class and `href` name too, even after a keyed list's rows shift later view ids. A
+    /// literal SVG `id` repeated inside a `for` is marked `eachId`, so the render host names each copy for its
+    /// own kernel view and the static class omits literal references to it (resolved per instance by `Sr`/`Hr`).
     #[test]
-    fn a_served_literal_svg_id_is_the_templates() {
-        let source = "component App\n  state items = [\"a\", \"b\"]\n  view\n    column\n      for t in items key=t\n        text t\n      for t in items key=t\n        svg viewBox=\"0 0 24 24\"\n          defs\n            linearGradient id=\"fade\"\n              stop offset=0 stop-color=\"#000000\"\n            linearGradient id=\"again\" href=\"#fade\"\n          path d=\"M0 0H24V24H0Z\" fill=\"url(#fade)\" stroke=\"url(#again)\"\n";
-        let css = crate::emit::emit(&contract::compile(source).unwrap(), false, false)
-            .unwrap()
-            .css;
+    fn a_served_literal_svg_id_is_the_templates_outside_for_and_per_view_inside_for() {
+        let source = "component App\n  state items = [\"a\", \"b\"]\n  view\n    column\n      for t in items key=t\n        text t\n      svg viewBox=\"0 0 24 24\"\n        defs\n          linearGradient id=\"solo\"\n            stop offset=0 stop-color=\"#000000\"\n          linearGradient id=\"solo-ref\" href=\"#solo\"\n        path d=\"M0 0H24V24H0Z\" fill=\"url(#solo)\" stroke=\"url(#solo-ref)\"\n      for t in items key=t\n        svg viewBox=\"0 0 24 24\"\n          defs\n            linearGradient id=\"fade\"\n              stop offset=0 stop-color=\"#000000\"\n            linearGradient id=\"again\" href=\"#fade\"\n            clipPath id=\"plot\"\n              rect width=20 height=20\n            mask id=\"hole\"\n              rect width=20 height=20 fill=\"#ffffff\"\n            filter id=\"soft\"\n              feGaussianBlur stdDeviation=0\n            marker id=\"dot\" markerWidth=4 markerHeight=4 refX=2 refY=2\n              circle cx=2 cy=2 r=2 fill=\"#000000\"\n          path d=\"M0 0H24V24H0Z\" fill=\"url(#fade)\" stroke=\"url(#again)\" clip-path=\"url(#plot)\" mask=\"url(#hole)\" filter=\"url(#soft)\" marker-end=\"url(#dot)\"\n";
+        let out = crate::emit::emit(&contract::compile(source).unwrap(), false, false).unwrap();
         let (root, bare) = served(source);
         let ids = |html: &str, name: &str| -> Vec<String> {
             html.split(&format!(" data-exact-id=\"{name}\""))
@@ -630,27 +802,143 @@ mod tests {
                 })
                 .collect()
         };
-        let (fade, again) = (ids(&root, "fade"), ids(&root, "again"));
-        assert_eq!((fade.len(), again.len()), (2, 2), "{root}");
-        assert!(fade[0] == fade[1] && again[0] == again[1], "{root}");
-        for class in [
-            format!("fill:url(#{});", fade[0]),
-            format!("stroke:url(#{});", again[0]),
+        // Outside `for` (after a keyed list): keeps the template's single DOM id and static class.
+        let (solo, solo_ref) = (ids(&root, "solo"), ids(&root, "solo-ref"));
+        assert_eq!((solo.len(), solo_ref.len()), (1, 1), "{root}");
+        for decl in [
+            format!("fill:url(#{});", solo[0]),
+            format!("stroke:url(#{});", solo_ref[0]),
         ] {
-            assert!(css.contains(&class), "{class}: {css}");
-            assert_eq!(root.matches(&class).count(), 2, "{class}: {root}");
+            assert!(out.css.contains(&decl), "{decl}: {}", out.css);
+            assert_eq!(root.matches(&decl).count(), 1, "{decl}: {root}");
         }
         assert_eq!(
-            root.matches(&format!(" href=\"#{}\"", fade[0])).count(),
-            2,
+            root.matches(&format!(" href=\"#{}\"", solo[0])).count(),
+            1,
             "{root}"
         );
+        // Inside `for`: each row keeps its own per-view DOM id, and its refs stay off the static class.
+        let (fade, again, plot, hole, soft, dot) = (
+            ids(&root, "fade"),
+            ids(&root, "again"),
+            ids(&root, "plot"),
+            ids(&root, "hole"),
+            ids(&root, "soft"),
+            ids(&root, "dot"),
+        );
+        for (name, list) in [
+            ("fade", &fade),
+            ("again", &again),
+            ("plot", &plot),
+            ("hole", &hole),
+            ("soft", &soft),
+            ("dot", &dot),
+        ] {
+            assert_eq!(list.len(), 2, "{name}: {root}");
+            assert_ne!(list[0], list[1], "{name} must differ per row: {root}");
+        }
+        for k in 0..2 {
+            for expected in [
+                format!(" href=\"#{}\"", fade[k]),
+                format!("fill:url(#{});", fade[k]),
+                format!("stroke:url(#{});", again[k]),
+                format!("clip-path:url(#{});", plot[k]),
+                format!("mask:url(#{});", hole[k]),
+                format!("filter:url(#{});", soft[k]),
+                format!("marker-end:url(#{});", dot[k]),
+            ] {
+                assert_eq!(root.matches(&expected).count(), 1, "{expected}: {root}");
+            }
+            assert!(
+                !out.css.contains(&format!("url(#{})", fade[k])),
+                "repeated ref leaked into static css: {}",
+                out.css
+            );
+        }
+        // Emitted JS mints per-row ids (`Sid`), resolves literal `href` (`Hr`) and style refs (`Sr`).
+        assert!(out.js.contains("Sid("), "{}", out.js);
+        assert!(out.js.contains("Hr("), "{}", out.js);
+        assert!(out.js.contains("Sr("), "{}", out.js);
+        assert!(out.nodes.contains("\"eachId\":true"), "{}", out.nodes);
+        // The wasm runtime's document still gives every element its own DOM id.
         let views: BTreeSet<&str> = bare
             .split(" id=\"x")
             .skip(1)
             .filter_map(|id| id.split('"').next())
             .collect();
-        assert_eq!(views.len(), 4, "{bare}");
+        assert_eq!(views.len(), 14, "{bare}");
+    }
+
+    /// Literal SVG references whose target lives in a closed `if` arm resolve to the template's
+    /// DOM id via the node table, so neither a stray inline `fill:url(#fade)` nor an unrewritten
+    /// `href="#icon"` is left behind before the arm mounts. Bound `use href=target` and bound
+    /// `fill=paint` (with no `url(` literal in the expression) emit `Pr` and `Sr`.
+    #[test]
+    fn closed_arm_literal_refs_and_bound_svg_refs_match_template_ids() {
+        let source = "component App\n  state show = false\n  state target = \"#icon\"\n  state paint = \"url(#grad)\"\n  view\n    svg viewBox=\"0 0 24 24\"\n      if show\n        defs\n          linearGradient id=\"fade\"\n            stop offset=0 stop-color=\"#ff0000\"\n          rect id=\"defIcon\" width=10 height=10\n      defs\n        linearGradient id=\"grad\"\n          stop offset=0 stop-color=\"#0000ff\"\n        rect id=\"icon\" width=10 height=10\n      rect width=10 height=10 fill=\"url(#fade)\" testId=\"closedFill\"\n      use href=\"#defIcon\" testId=\"closedUse\"\n      rect width=10 height=10 fill=paint testId=\"boundFill\"\n      use href=target testId=\"boundUse\"\n";
+        let emitted = crate::emit::emit(&contract::compile(source).unwrap(), false, false).unwrap();
+        let (root, _) = served(source);
+        // Closed-arm literal `fill` and `href` resolve to template `x<node>` ids (matching `.cN`),
+        // never leaving unrewritten `#fade` or `#defIcon`.
+        let closed_fill = tag(&root, "closedFill");
+        assert!(
+            !closed_fill.contains("url(#fade)") && closed_fill.contains("fill:url(#x"),
+            "{closed_fill}"
+        );
+        let closed_use = tag(&root, "closedUse");
+        assert!(
+            !closed_use.contains("href=\"#defIcon\"") && closed_use.contains("href=\"#x"),
+            "{closed_use}"
+        );
+        // Bound `fill` (without a `url(` literal) emits `Sr`, and bound `use href` emits `Pr`.
+        assert!(emitted.js.contains("Sr("), "{}", emitted.js);
+        assert!(emitted.js.contains("Pr("), "{}", emitted.js);
+    }
+
+    /// A repeated literal SVG `id` inside a closed `if` arm under a `for` keeps no static `refs`
+    /// entry (so SSR does not bake a shared `x<node>` id), while live dynamic `href`/`fill`
+    /// bindings in each `for` row resolve to that row's distinct per-view DOM id via `Pr`/`Sr`.
+    #[test]
+    fn repeated_closed_arm_omits_static_refs_and_bound_for_row_refs_resolve_per_view() {
+        let source = "component App\n  state items = [\"a\", \"b\"]\n  state show = false\n  state target = \"#liveIcon\"\n  state paint = \"url(#liveGrad)\"\n  view\n    column\n      for t in items key=t\n        svg viewBox=\"0 0 24 24\"\n          if show\n            defs\n              linearGradient id=\"closedGrad\"\n                stop offset=0 stop-color=\"#ff0000\"\n              rect id=\"closedIcon\" width=10 height=10\n          defs\n            linearGradient id=\"liveGrad\"\n              stop offset=0 stop-color=\"#0000ff\"\n            rect id=\"liveIcon\" width=10 height=10\n          rect width=10 height=10 fill=\"url(#closedGrad)\" testId=\"rowClosedFill\"\n          use href=\"#closedIcon\" testId=\"rowClosedUse\"\n          rect width=10 height=10 fill=paint testId=\"rowBoundFill\"\n          use href=target testId=\"rowBoundUse\"\n";
+        let emitted = crate::emit::emit(&contract::compile(source).unwrap(), false, false).unwrap();
+        let (root, _) = served(source);
+        // Repeated closed-arm targets must not emit static `refs` or rewrite to a shared `x<node>`.
+        assert!(!emitted.nodes.contains("\"refs\":"), "{}", emitted.nodes);
+        assert_eq!(root.matches("fill:url(#closedGrad);").count(), 2, "{root}");
+        assert_eq!(root.matches("href=\"#closedIcon\"").count(), 2, "{root}");
+        // Live repeated targets give each row distinct DOM ids referenced by its bound `fill`/`href`.
+        let ids = |name: &str| -> Vec<String> {
+            let parts: Vec<&str> = root.split(&format!(" data-exact-id=\"{name}\"")).collect();
+            parts[..parts.len().saturating_sub(1)]
+                .iter()
+                .filter_map(|before| {
+                    let t = &before[before.rfind('<')?..];
+                    let id = &t[t.find(" id=\"")? + 5..];
+                    Some(id[..id.find('"')?].to_string())
+                })
+                .collect()
+        };
+        let (grads, icons) = (ids("liveGrad"), ids("liveIcon"));
+        assert_eq!((grads.len(), icons.len()), (2, 2), "{root}");
+        assert_ne!(grads[0], grads[1], "{root}");
+        assert_ne!(icons[0], icons[1], "{root}");
+        for k in 0..2 {
+            assert_eq!(
+                root.matches(&format!("fill:url(#{});", grads[k])).count(),
+                1,
+                "{root}"
+            );
+            assert_eq!(
+                root.matches(&format!("href=\"#{}\"", icons[k])).count(),
+                1,
+                "{root}"
+            );
+        }
+        assert!(emitted.js.contains("Sid("), "{}", emitted.js);
+        assert!(emitted.js.contains("Hr("), "{}", emitted.js);
+        assert!(emitted.js.contains("Sr("), "{}", emitted.js);
+        assert!(emitted.js.contains("Pr("), "{}", emitted.js);
     }
 
     /// The runtime's template names a reference's target among the literal ids alone, so a bound `id` that holds
@@ -996,5 +1284,103 @@ component App
             "folded native text input missing data-native:\n{}",
             out.js
         );
+    }
+
+    /// Static `display: none` marks any element (including leading symbols and tablists) via the template,
+    /// bound `display` owns `data-exact-hidden` via `bound` (never duplicating it in static `attrs`),
+    /// `<option>` keeps its browser-owned `display` unmarked, and `@media`-only `display: none` never
+    /// stamps static `data-exact-hidden` in the JS table or SSR HTML.
+    #[test]
+    fn data_exact_hidden_covers_static_bound_fallback_and_excludes_media_only() {
+        let source = "\
+component App
+  state hide = true
+  action toggle
+    hide = not hide
+  view
+    main navigationKey=\"home\" navigationBack=\"\"
+      column navigationKey=\"home\"
+        button \"Toggle\" press=toggle
+        list appearance=\"auto\" listStyle=\"inset-grouped\"
+          section
+            row testId=\"r1\"
+              image \"symbol:star\" display=\"none\" testId=\"static-sym\"
+              text \"Static\"
+            row testId=\"r2\"
+              image \"symbol:star\" display=(hide ? \"none\" : \"block\") testId=\"bound-sym\"
+              text \"Bound\"
+            row display=(hide ? \"none\" : \"flex\") testId=\"bound-row\"
+              text \"Hidden row\"
+            row testId=\"media-row\"
+              @media (max-width: 600px)
+                display = \"none\"
+              text \"Media row\"
+        row role=\"tablist\" display=(hide ? \"none\" : \"flex\") testId=\"bound-tabs\"
+        select value=\"a\" aria-label=\"Pick\"
+          option \"A\" value=\"a\" testId=\"opt\"
+";
+        let plan = contract::compile(source).unwrap();
+        let out = crate::emit::emit(&plan, false, false).unwrap();
+        let table: serde_json::Value = serde_json::from_str(&out.nodes).unwrap();
+        let (root, bare) = served(source);
+
+        // Static and initially-hidden bound elements are marked in both JS SSR and bare Wasm SSR.
+        for id in ["static-sym", "bound-sym", "bound-row", "bound-tabs"] {
+            assert!(
+                tag(&root, id).contains("data-exact-hidden"),
+                "{id} missing data-exact-hidden in JS SSR: {}",
+                tag(&root, id)
+            );
+            assert!(
+                tag(&bare, id).contains("data-exact-hidden"),
+                "{id} missing data-exact-hidden in Wasm SSR: {}",
+                tag(&bare, id)
+            );
+        }
+
+        // Media-query-only `display: none` and browser-owned `<option>` must NOT get `data-exact-hidden`.
+        assert!(
+            !tag(&root, "media-row").contains("data-exact-hidden"),
+            "media-only row got static data-exact-hidden: {}",
+            tag(&root, "media-row")
+        );
+        for (kind, html) in [("JS SSR", &root), ("Wasm SSR", &bare)] {
+            assert!(
+                !tag(html, "opt").contains("data-exact-hidden"),
+                "option got data-exact-hidden in {kind}: {}",
+                tag(html, "opt")
+            );
+        }
+
+        // Bound `display` keeps `data-exact-hidden` out of static `attrs` (owned by `bound`).
+        for id in ["bound-sym", "bound-row", "bound-tabs"] {
+            let entry = table["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|v| {
+                    v["attrs"].as_array().is_some_and(|a| {
+                        a.iter()
+                            .any(|pair| pair[0] == "data-testid" && pair[1] == id)
+                    })
+                })
+                .unwrap_or_else(|| panic!("{id} missing from nodes.json"));
+            assert!(
+                !entry["attrs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|pair| pair[0] == "data-exact-hidden"),
+                "{id} must not duplicate data-exact-hidden in static attrs: {entry}"
+            );
+            assert!(
+                entry["bound"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item[1] == "data-exact-hidden"),
+                "{id} must record data-exact-hidden in bound: {entry}"
+            );
+        }
     }
 }

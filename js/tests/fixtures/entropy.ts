@@ -41,6 +41,19 @@ function pair(): string {
 async function helper(): Promise<void> { await Promise.resolve(); }
 let cached: Promise<number>;
 let kept = "";
+const factAsks: Record<string, number> = {};
+let reportTarget = "";
+let reportOutcome = "";
+let sharedAbort: AbortController | null = null;
+addEventListener("error", () => {
+  if (!reportTarget) return;
+  const target = reportTarget;
+  reportTarget = "";
+  fetch(target, { credentials: "include" }).then(
+    () => { reportOutcome = "sent"; },
+    (e: any) => { reportOutcome = `${e.code ?? e.kind ?? e.name}:${e.message}`; },
+  );
+});
 
 // The vectors: empty, `abc`, and 1 MiB of `i % 251`, under each SHA-2 size.
 function inputs(): Uint8Array[] {
@@ -74,8 +87,168 @@ async function digestRefusals(): Promise<string> {
   ].join("/");
 }
 
-function answer(source: string, args: any[]): unknown {
+function answer(source: string, args: any[], store: any, _storage: any, native: any): unknown {
   switch (source) {
+    case "factHost":
+      factAsks.host = (factAsks.host ?? 0) + 1;
+      return `${exactHost()}:${factAsks.host}`;
+    case "factProcess":
+      factAsks.process = (factAsks.process ?? 0) + 1;
+      return `${exactProcess().id.length}:${factAsks.process}`;
+    case "processId":
+      return exactProcess().id;
+    case "processIdAfterFetch":
+      return fetch("https://fixture.exact.test/pid").then(() => exactProcess().id);
+    case "fetchFirst":
+      return fetch("https://fixture.exact.test/first").then(r => r.text());
+    case "processIdFor":
+      return fetch(`https://fixture.exact.test/pid?a=${args[0]}`).then(() => exactProcess().id);
+    case "callbackAfterFetch":
+      return fetch(`https://fixture.exact.test/cb?a=${args[0]}`).then(() => authCallback());
+    case "factNative":
+      factAsks.native = (factAsks.native ?? 0) + 1;
+      return `${String(native?.available)}:${factAsks.native}`;
+    case "factCallback":
+      factAsks.callback = (factAsks.callback ?? 0) + 1;
+      return `${authCallback()}:${factAsks.callback}`;
+    case "webMe": {
+      const init = exactHost() === "web"
+        ? { credentials: "include" }
+        : { headers: { authorization: `Bearer ${store.get("session") ?? ""}` } };
+      return fetch("https://fixture.exact.test/me", init).then(r => r.text());
+    }
+    case "webMeReq":
+      return fetch(new Request("https://fixture.exact.test/me-req", { credentials: "include" })).then(r => r.text());
+    case "webMeCaught":
+      return fetch("https://fixture.exact.test/me-caught", { credentials: "include" }).then(r => r.text(), () => "guest");
+    case "webPublic":
+      return fetch(new Request("https://fixture.exact.test/pub", { credentials: "include" }), { credentials: "omit" }).then(r => r.text());
+    case "webSameOrigin":
+      return fetch("https://fixture.exact.test/same-origin").then(r => r.text());
+    case "webSameOriginCaught":
+      return fetch("https://fixture.exact.test/same-origin-caught").then(r => r.text(), () => "guest");
+    case "webRelative":
+      return fetch("/relative-me").then(r => r.text());
+    case "webRelativeOmit":
+      return fetch("/relative-pub", { credentials: "omit" }).then(r => r.text());
+    case "webCrossOrigin":
+      return fetch("https://cdn.exact.test/public").then(r => r.text());
+    case "webRedirectToPage":
+      return fetch("https://cdn.exact.test/bounce-to-page").then(r => r.text());
+    case "webRedirectToPageCaught":
+      return fetch("https://cdn.exact.test/bounce-to-page-caught").then(r => r.text(), () => "guest");
+    case "webRedirectToCdn":
+      return fetch("https://cdn.exact.test/bounce-to-cdn").then(r => r.text());
+    case "webRedirectOmit":
+      return fetch("https://cdn.exact.test/bounce-omit", { credentials: "omit" }).then(r => r.text());
+    case "webRedirectManual":
+      return fetch("https://cdn.exact.test/bounce-manual", { redirect: "manual" }).then(r => String(r.status));
+    case "webGetterCreds": {
+      let n = 0;
+      return fetch(new Request("https://cdn.exact.test/getter"), {
+        get credentials() { return (++n === 1 ? "include" : "omit") as any; },
+      }).then(r => r.text());
+    }
+    case "factHostPost": {
+      const host = exactHost();
+      return fetch("https://fixture.exact.test/post", { method: "POST", body: host }).then(r => r.text());
+    }
+    case "factNativePost": {
+      const hasNative = Boolean(native?.available);
+      return fetch(String(args[0]), {
+        method: "POST",
+        credentials: "omit",
+        body: String(hasNative),
+      }).then(r => r.text());
+    }
+    case "publicPost":
+      return fetch(String(args[0]), {
+        method: "POST",
+        credentials: "omit",
+        body: "public",
+      }).then(r => r.text());
+    case "postWithArg":
+      return fetch(String(args[0]), {
+        method: "POST",
+        credentials: "omit",
+        body: String(args[1]),
+      }).then(r => r.text());
+    case "postThenFactNative":
+      return fetch(String(args[0]), {
+        method: "POST",
+        credentials: "omit",
+        body: "create",
+      }).then(r => r.text()).then(body => `${Boolean(native?.available)}:${body}`);
+    case "postThenProcess":
+      return fetch(String(args[0]), {
+        method: "POST",
+        credentials: "omit",
+        body: "order",
+      }).then(r => `${r.status}:${exactProcess().id}`);
+    case "callbackFallback": {
+      let h = "";
+      try { h = exactHost(); } catch { return "waiting"; }
+      return h === "web" ? authCallback() : "waiting";
+    }
+    case "listFactOrGet":
+      if (args[0] === "a") return String(Boolean(native?.available));
+      return fetch(String(args[1]), { credentials: "omit" }).then(r => r.text());
+    case "getThenFactNative":
+      return fetch(String(args[0]), {
+        credentials: "omit",
+      }).then(r => r.text()).then(body => `${Boolean(native?.available)}:${body}`);
+    case "raceGetAndPost": {
+      const available = Boolean(native?.available);
+      return Promise.race([
+        fetch(String(args[0]), { credentials: "omit" }).then(r => r.text()),
+        fetch(String(args[1]), { method: "POST", credentials: "omit", body: String(available) }).then(r => r.text()),
+      ]);
+    }
+    case "twoGetsThenPost": {
+      const slow = fetch(String(args[1]), { credentials: "omit" }).then(r => r.text());
+      return fetch(String(args[0]), { credentials: "omit" })
+        .then(r => r.text())
+        .then(() => {
+          const available = Boolean(native?.available);
+          return Promise.race([
+            slow,
+            fetch(String(args[2]), { method: "POST", credentials: "omit", body: String(available) }).then(r => r.text()),
+          ]);
+        });
+    }
+    case "webFetchOmit":
+      return fetch(String(args[0]), { credentials: "omit" }).then(r => r.text());
+    case "webFetchDefault":
+      return fetch(String(args[0])).then(r => r.text());
+    case "webFetchDefaultCaught":
+      return fetch(String(args[0])).then(r => r.text(), () => "guest");
+    case "webFetchManual":
+      return fetch(String(args[0]), { redirect: "manual" }).then(r => String(r.status));
+    case "webFetchTimed":
+      return fetch(String(args[0]), { exactTimeout: Number(args[1]) }).then(
+        r => `ok:${r.status}`,
+        (e: any) => `err:${e.kind ?? e.name}`,
+      );
+    case "webTriggerReport": {
+      reportOutcome = "";
+      reportTarget = String(args[0]);
+      reportError(new Error("render-boom"));
+      return Promise.resolve().then(() => reportOutcome || "none");
+    }
+    case "factAndSecret":
+      factAsks.both = (factAsks.both ?? 0) + 1;
+      return `${exactHost()}:${store.get("session") ?? "none"}:${factAsks.both}`;
+    case "factHostInFlight": {
+      factAsks.inFlight = (factAsks.inFlight ?? 0) + 1;
+      const n = factAsks.inFlight;
+      const host = exactHost();
+      return fetch("https://fixture.exact.test/slow").then(() => `${host}:${n}`);
+    }
+    case "writeOnReply":
+      return fetch("https://fixture.exact.test/write").then(() => {
+        store.set("session", String(args[0]));
+        return "wrote";
+      });
     case "atInit": return atInit[args[0]];
     case "uuid": return crypto.randomUUID();
     case "bytes": return Array.from(crypto.getRandomValues(new Uint8Array(args[0]))).join(",");
@@ -148,6 +321,34 @@ function answer(source: string, args: any[]): unknown {
       return fetch("https://fixture.exact.test/value")
         .then(() => crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc")))
         .then(hex);
+    case "factThenBadFetch": {
+      const _ = Boolean(native?.available);
+      return fetch("https://fixture.exact.test/bad", { exactStream: true as any });
+    }
+    case "factFlagArg":
+      return `${Boolean(native?.available)}:${args[0]}`;
+    case "maybeFact":
+      return args[0] === "a" ? String(Boolean(native?.available)) : args[0];
+    case "echo":
+      return "echo:" + args[0];
+    case "abortRaceGetAndPost": {
+      const available = Boolean(native?.available);
+      sharedAbort = new AbortController();
+      const get = fetch(String(args[0]), { credentials: "omit", signal: sharedAbort.signal })
+        .then(r => r.text())
+        .catch(() => "aborted");
+      const post = fetch(String(args[1]), { method: "POST", credentials: "omit", signal: sharedAbort.signal, body: "order" })
+        .then(r => r.text())
+        .catch(() => "aborted");
+      return Promise.race([get, post]);
+    }
+    case "triggerSharedAbort":
+      return fetch(String(args[0]), { credentials: "omit" })
+        .then(r => r.text())
+        .then(t => {
+          sharedAbort?.abort();
+          return t;
+        });
     case "plain": return "no randomness";
     default: throw new Error("unknown source " + source);
   }
@@ -156,6 +357,6 @@ function answer(source: string, args: any[]): unknown {
 (globalThis as any).exact = {
   abi: 1,
   appId: "test.entropy",
-  grants: "net.fetch https://fixture.exact.test\n",
+  grants: "net.fetch https://fixture.exact.test\nsecret.keep session\nauth.callback test.entropy:/cb\n",
   answer,
 };

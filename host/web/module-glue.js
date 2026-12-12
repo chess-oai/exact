@@ -430,7 +430,12 @@ export async function prepare(payload, admitted, id = nextId++) {
     const begin = request => {
       if (disposed) throw new Error('module environment disposed');
       context = {owner:{},store:new Map(request.store),grants:new Set(request.grants),reads:[],writes:[],externalRead:false,entropy:false,clockRead:false,topics:[],requests:new Map(),early:new Map(),clock:request.clock,epoch:request.epoch};
-      if (request.op === 'answer') return JSON.parse(win.__exact_call(request.source,JSON.stringify(request.args)));
+      if (request.op === 'answer') {
+        const answer = JSON.parse(win.__exact_call(request.source,JSON.stringify(request.args)));
+        // Made before its first `await`, these are the asking commit's (js/web/src/writes.rs).
+        for (const write of context.writes) write[3] = true;
+        return answer;
+      }
       const parked = pending.get(key(request));
       if (!parked) throw new Error('reply for an answer not in flight');
       pending.delete(key(request));
@@ -685,7 +690,7 @@ function endSecretTurn(turn, completed = false) {
   for (const [name, release] of turn.locks) {
     try {
       if (turn.armed.has(name)) {
-        if (!completed) { globalThis.exact?.discardSecretWrite?.(name); localStorage.removeItem(`exact.secret.${name}`); }
+        if (!completed) { globalThis.exact?.discardSecretWrite?.(name, null); localStorage.removeItem(`exact.secret.${name}`); }
         localStorage.removeItem(`exact.exclusive.exact.secret.${name}`);
       }
     } catch {} // A surviving marker makes the next holder invalidate before reading.
@@ -708,7 +713,11 @@ function takeSecret(turn, name) {
       try {
         globalThis.exact?.discardSecretWrite?.(name);
         const marker = `exact.exclusive.exact.secret.${name}`;
-        if (localStorage.getItem(marker) != null) { localStorage.removeItem(`exact.secret.${name}`); localStorage.removeItem(marker); }
+        if (localStorage.getItem(marker) != null) {
+          (turn.recovered ??= new Set()).add(name);
+          globalThis.exact?.discardSecretWrite?.(name, null);
+          localStorage.removeItem(`exact.secret.${name}`); localStorage.removeItem(marker);
+        }
         turn.locks.set(name, release); resolve();
       } catch (error) { release(); reject(error); }
     })).catch(reject);
@@ -753,7 +762,7 @@ export async function run(token, deliver) {
       try {
         // A marker that cannot be kept fails the write, which forgets the credential: a token the lease spent is not kept.
         if (leased.has(write)) arm(name);
-        if (value == null) localStorage.removeItem(`exact.secret.${name}`); else localStorage.setItem(`exact.secret.${name}`, value);
+        if (value == null || value.startsWith('exact.key:mem:')) localStorage.removeItem(`exact.secret.${name}`); else localStorage.setItem(`exact.secret.${name}`, value);
       } catch (error) { localStorage.removeItem(`exact.secret.${name}`); throw error; }
       write[2] = true;
     }
@@ -772,7 +781,8 @@ export async function run(token, deliver) {
           const last = carried.writes.findLast(write => write[0] === name), pending = !!last && !last[2];
           const own = pending && !held.locks.has(name), superseded = pending && !own;
           if (superseded) carried.writes = carried.writes.filter(write => write[0] !== name || write[2]);
-          const fresh = own ? last[1] : localStorage.getItem(`exact.secret.${name}`);
+          const prev = snapshot.get(name) ?? null, disk = localStorage.getItem(`exact.secret.${name}`);
+          const fresh = own ? last[1] : disk == null && !held.recovered?.delete(name) && prev?.startsWith('exact.key:mem:') ? prev : disk;
           if (!own && (released.has(name) || superseded || (snapshot.get(name) ?? null) !== fresh)) carried.writes.push([name, fresh, true]);
           if (fresh == null) snapshot.delete(name); else snapshot.set(name, fresh);
         }
@@ -821,7 +831,10 @@ export async function run(token, deliver) {
       }
       // Persist while holding the lock, then let the runner apply the same writes before another owner starts.
       if (held) publish(result, leased);
-      for (const write of result.writes) if (write[2] && released.has(write[0]) && !held?.locks.has(write[0])) write[1] = localStorage.getItem(`exact.secret.${write[0]}`);
+      for (const write of result.writes) if (write[2] && released.has(write[0]) && !held?.locks.has(write[0])) {
+        const disk = localStorage.getItem(`exact.secret.${write[0]}`);
+        if (disk != null || !write[1]?.startsWith('exact.key:mem:')) write[1] = disk;
+      }
       // The writes are durable and the lock remains held through delivery, but
       // a continuation that delivery starts is no longer part of this turn.
       if (held && result.secretComplete) secretTurns.delete(key);

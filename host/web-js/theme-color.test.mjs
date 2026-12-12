@@ -5,6 +5,9 @@ import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { glueDeclarations } from '../web/tests/glue-fixture.mjs';
 import { syncThemeColor, cssThemeColor, resetThemeColor } from './theme-color.js';
+import { themeColorInert } from './glue.mjs';
+import { webThemeColors } from '../../scripts/app-icons.mjs';
+import { webHead } from '../../scripts/web-head.mjs';
 import { renderer } from './render.mjs';
 import { renderedPages } from './rendered-pages.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
@@ -475,3 +478,96 @@ engineTest.chromium('a browser keeps a served pair of named colours until the ca
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.waitForFunction(() => document.head.querySelector('meta[name="theme-color"]').content === 'rgb(48, 48, 48)', null, { timeout: 10000 });
 }), 120000);
+
+test('themeColorInert identifies when theme-color.js can write nothing', () => {
+  const check = extra => themeColorInert({
+    otherWriter: null,
+    plan: '',
+    planCss: '',
+    planPath: null,
+    production: true,
+    stagedBake: { links: [] },
+    manifest: {},
+    webThemeColors,
+    webHead,
+    ...extra,
+  });
+
+  // Manifest theme_color suppresses canvas writes unless a head declares themeColor or another writer exists.
+  expect(check({ manifest: { theme_color: '#1e3a5f' }, planCss: ':root{--exact-root-background:#111;}' })).toBe(true);
+  expect(check({ manifest: { theme_color: '#1e3a5f' }, plan: 'hd(r,{"headThemeColor":"#f5e663"})' })).toBe(false);
+  expect(check({ manifest: { theme_color: '#1e3a5f' }, otherWriter: 'page module' })).toBe(false);
+
+  // Without manifest theme_color, inert only when nothing sets --exact-root-background.
+  expect(check({})).toBe(true);
+  expect(check({ planCss: ':root{--exact-root-background:#111;}' })).toBe(false);
+  expect(check({ plan: 'P(document.documentElement,"--exact-root-background","",()=>canvasColor(c))' })).toBe(false);
+  expect(check({ manifest: { host: { web: { head: [{ script: { text: "document.documentElement.style.setProperty('--exact-root-background','#111')" } }] } } } })).toBe(false);
+
+  // Baked production plans read manifest theme-color from stagedBake.links; dev bakes have none.
+  expect(check({ planPath: '/bake/app.plan', stagedBake: { links: ['<meta content="#fff" name="theme-color">'] }, planCss: ':root{--exact-root-background:#111;}' })).toBe(true);
+  expect(check({ planPath: '/bake/app.plan', production: false, stagedBake: { links: ['<meta name="theme-color" content="#fff">'] }, planCss: ':root{--exact-root-background:#111;}' })).toBe(false);
+  expect(check({ planPath: '/bake/app.plan', stagedBake: { links: ['<link rel="manifest" href="./manifest.json">'] }, planCss: ':root{--exact-root-background:#111;}' })).toBe(false);
+});
+
+test('production builds omit theme-color.js when inert while keeping canvasColor and dynamic themeColor live', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-theme-color-shake-'));
+  try {
+    const build = (name, manifestExtra, contractSource) => {
+      const appDir = join(dir, name);
+      const outDir = join(appDir, 'dist');
+      mkdirSync(appDir, { recursive: true });
+      writeFileSync(join(appDir, 'app.json'), JSON.stringify({
+        name: 'ThemeShake',
+        app: { id: `com.exact.themeshake.${name}`, name: 'ThemeShake' },
+        ...manifestExtra,
+      }));
+      writeFileSync(join(appDir, 'app.contract'), contractSource);
+      execFileSync(process.execPath, [resolve(ROOT, 'host/web-js/build.mjs'), appDir, '--out', outDir, '--production', '--render', 'none'], {
+        cwd: ROOT,
+        stdio: 'pipe',
+      });
+      return {
+        modules: Object.keys(JSON.parse(readFileSync(join(outDir, '.gen/modules.json'), 'utf8'))),
+        html: readFileSync(join(outDir, 'index.html'), 'utf8'),
+      };
+    };
+
+    // 1. Manifest theme_color + bound root background + head title (no head themeColor):
+    //    theme-color.js is dropped, while said.js (canvasColor) and manifest <meta name="theme-color"> stay.
+    const manifestOnly = build(
+      'manifest-only',
+      { theme_color: '#1e3a5f' },
+      'component App\n  state dark = false\n  action toggle\n    dark = !dark\n  view\n    column background-color=(dark ? "#111111" : "#ffffff")\n      head title="Home"\n      button "Toggle" press=toggle\n',
+    );
+    expect(manifestOnly.modules).not.toContain('theme-color.js');
+    expect(manifestOnly.modules).toContain('said.js');
+    expect(manifestOnly.html).toContain('<meta name="theme-color" content="#1e3a5f">');
+
+    // 2. No manifest theme_color, no root background, head title only: theme-color.js is dropped.
+    const bareHead = build(
+      'bare-head',
+      {},
+      'component App\n  view\n    column\n      head title="Bare"\n      text "hello"\n',
+    );
+    expect(bareHead.modules).not.toContain('theme-color.js');
+
+    // 3. Manifest theme_color + head themeColor: theme-color.js stays linked.
+    const dynamicHead = build(
+      'dynamic-head',
+      { theme_color: '#1e3a5f' },
+      'component App\n  view\n    column background-color="#111111"\n      head title="Promo" themeColor="#f5e663"\n      text "promo"\n',
+    );
+    expect(dynamicHead.modules).toContain('theme-color.js');
+
+    // 4. No manifest theme_color + root background: theme-color.js stays linked for Level 3 canvas sync.
+    const canvasOnly = build(
+      'canvas-only',
+      {},
+      'component App\n  view\n    column background-color="#f5e663"\n      text "canvas"\n',
+    );
+    expect(canvasOnly.modules).toContain('theme-color.js');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 120000);

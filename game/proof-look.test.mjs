@@ -8,6 +8,7 @@ import {equal, frameTells, lookAccount, lookAcrossRuns, lookOnlyFailure, lookRes
 import {tmpdir} from 'node:os';
 import {createGame} from './new.mjs';
 import {lookAcross} from '../scripts/agent-inspect.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 const none = new Set();
 const seen = (session, canvas = 'world') => ({session, canvas, picture:`/tmp/look-${session}.png`});

@@ -13,10 +13,10 @@ import { need } from '../../../scripts/coverage.mjs';
 import { LEFT_OUT, uncut } from '../../web-js/conform-cut.mjs';
 
 const ROOT = resolve(import.meta.dir, '../../..');
-const NAVIGATION = ['NAV_ROOTS', 'TABS', 'SPLITS', 'SHEETS', 'BARS', 'CLEAR_BARS'];
+const NAVIGATION = ['NAV_ROOTS', 'TABS', 'SPLITS', 'SHEETS', 'BARS', 'CLEAR_BARS', 'SCROLL_LOCK'];
 const INPUT = ['PRESS_PAINT', 'STATE_LOOKS', 'PANS', 'ROVING', 'RADIO_GROUPS', 'SHORTCUTS'];
 // A string only each behaviour's code holds.
-const NAVIGATION_MARKS = { NAV_ROOTS: '[navigationBack]', TABS: 'data-exact-sidebar', SPLITS: 'data-exact-split-row', SHEETS: '--exact-sheet-detent', BARS: 'part="back"', CLEAR_BARS: 'data-exact-clear' };
+const NAVIGATION_MARKS = { NAV_ROOTS: '[navigationBack]', TABS: 'data-exact-sidebar', SPLITS: 'data-exact-split-row', SHEETS: '--exact-sheet-detent', BARS: 'part="back"', CLEAR_BARS: 'data-exact-clear', SCROLL_LOCK: 'data-exact-scroll-locked' };
 const INPUT_MARKS = { PRESS_PAINT: '--exact-press-background-progress', STATE_LOOKS: 'data-exact-looks', PANS: 'pan cancelled', ROVING: 'menuitem', RADIO_GROUPS: 'radiogroup', SHORTCUTS: 'Backquote' };
 
 // What a production page ships of `input`: its exports' closure, minified, the agent left out (`gateAgent`); `load`
@@ -37,7 +37,7 @@ async function shipped(input, load = () => null) {
 const navigation = async (unused) => {
   const module = await bundleHostModule(ROOT, 'navigation.js', { production: true, unused });
   return shipped('page', (id) => id === 'nav' ? module
-    : id === 'page' ? "import { navigation, sheetLeaves, panelsOf } from 'nav'; globalThis.used = [navigation, sheetLeaves, panelsOf];" : null);
+    : id === 'page' ? "import { navigation, sheetLeaves, panelsOf, syncDocumentScrollLock } from 'nav'; globalThis.used = [navigation, sheetLeaves, panelsOf, syncDocumentScrollLock];" : null);
 };
 // The input piece or menu-rows glue as a page stages it (`stageHostGlue`).
 const piece = async (unused, file = 'input-glue.js') => {
@@ -51,8 +51,8 @@ const piece = async (unused, file = 'input-glue.js') => {
 };
 
 test('a behaviour left out leaves none of its code in a production page', async () => {
-  const [keptNavigation, cutNavigation, rootlessNavigation, keptInput, cutInput, keptMenuRows, cutMenuRows] = await Promise.all([
-    navigation([]), navigation(NAVIGATION), navigation(['NAV_ROOTS']), piece([]), piece(INPUT), piece([], 'menu-rows.js'), piece(['ROVING'], 'menu-rows.js'),
+  const [keptNavigation, cutNavigation, rootlessNavigation, keptInput, cutInput, rootlessInput, keptMenuRows, cutMenuRows] = await Promise.all([
+    navigation([]), navigation(NAVIGATION), navigation(['NAV_ROOTS']), piece([]), piece(INPUT), piece(['NAV_ROOTS']), piece([], 'menu-rows.js'), piece(['ROVING'], 'menu-rows.js'),
   ]);
   for (const [marks, kept, cut] of [[NAVIGATION_MARKS, keptNavigation, cutNavigation], [INPUT_MARKS, keptInput, cutInput], [{ ROVING: 'menuArrow' }, keptMenuRows, cutMenuRows]]) {
     for (const [name, mark] of Object.entries(marks)) {
@@ -60,9 +60,13 @@ test('a behaviour left out leaves none of its code in a production page', async 
       expect(cut.includes(mark), name).toBe(false);
     }
   }
-  // Cutting NAV_ROOTS alone drops [navigationBack] scans while keeping site-header marking (BARS) and sheetLeaves (SHEETS).
+  // Cutting NAV_ROOTS alone drops [navigationBack] scans while keeping site-header marking (BARS) and sheetLeaves (SHEETS),
+  // and drops navigation/dialog tracking from input-glue.js without crossing the chunk boundary.
   expect(rootlessNavigation.includes('[navigationBack]')).toBe(false);
   expect(rootlessNavigation.includes('data-exact-site')).toBe(true);
+  expect(rootlessInput.includes('[navigationBack]')).toBe(false);
+  expect(rootlessInput.includes('navigationRoots')).toBe(false);
+  expect(rootlessInput.includes('focusStack')).toBe(false);
   await expect(bundleHostModule(ROOT, 'navigation.js', { unused: ['TOOLBARS'] })).rejects.toThrow('no longer has: TOOLBARS = true');
   await expect(piece(['TOOLBARS'])).rejects.toThrow('no longer has: TOOLBARS = true');
 });

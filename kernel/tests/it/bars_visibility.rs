@@ -230,3 +230,105 @@ fn computed_visibility_includes_descendants_and_painted_inline_runs() {
     );
     assert_eq!(shown.items, shown.trailing);
 }
+
+#[test]
+fn header_shape_and_words_skip_leading_head_nodes() {
+    let mut kernel = Kernel::with_monospace();
+    let ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        },
+        Op::CreateView {
+            id: 2,
+            node_type: NodeType::Head,
+        },
+        Op::CreateView {
+            id: 3,
+            node_type: NodeType::View,
+        },
+        Op::CreateView {
+            id: 4,
+            node_type: NodeType::Text,
+        },
+        Op::CreateView {
+            id: 5,
+            node_type: NodeType::Pressable,
+        },
+        Op::CreateView {
+            id: 6,
+            node_type: NodeType::View,
+        },
+        prop(3, PropId::SemanticTag, "header"),
+        prop(4, PropId::AccessibilityRole, "heading"),
+        Op::SetProp {
+            id: 4,
+            prop: PropId::AccessibilityHeadingLevel,
+            value: PropValue::Int(1),
+        },
+        Op::SetChildren {
+            id: 3,
+            children: vec![4, 5],
+        },
+        Op::SetChildren {
+            id: 1,
+            children: vec![2, 3, 6],
+        },
+        Op::AttachRoot { id: 1 },
+    ];
+    kernel.apply(0, 1, &ops).unwrap();
+
+    let shape = kernel
+        .header_shape(1, None, false, &|id| id == 5)
+        .expect("a leading head does not prevent header_shape from finding the header");
+    assert_eq!(shape.header, 3);
+    assert_eq!(shape.heading, Some(4));
+    assert_eq!(shape.level, 1);
+    assert_eq!(shape.trailing, [5]);
+    assert_eq!(shape.items, [5]);
+
+    // A non-metadata view before the header still disqualifies the route.
+    kernel
+        .apply(
+            0,
+            2,
+            &[Op::SetChildren {
+                id: 1,
+                children: vec![2, 6, 3],
+            }],
+        )
+        .unwrap();
+    assert_eq!(kernel.header_shape(1, None, false, &|id| id == 5), None);
+
+    // The word-mirror entry (`header_shape_words`) applies the same head filter.
+    let words = [
+        0,
+        2,
+        fact::HEAD,
+        0,
+        fact::HEADER,
+        2,
+        fact::HEADING | (1 << fact::LEVEL),
+        0,
+        fact::PRESS | fact::BUTTON,
+        0,
+    ];
+    assert_eq!(
+        header_shape_words(&words, PROJECTED),
+        Some(vec![2, 4, 1, 0, 0, 0, 0, 1, 1, 0, 4, 4])
+    );
+
+    let blocked = [
+        0,
+        3,
+        fact::HEAD,
+        0,
+        fact::BOX,
+        0,
+        fact::HEADER,
+        1,
+        fact::HEADING | (1 << fact::LEVEL),
+        0,
+    ];
+    assert_eq!(header_shape_words(&blocked, PROJECTED), None);
+}

@@ -414,3 +414,136 @@ fn logical_text_reads_unmounted_rows_and_wrappers_publish_their_place() {
     assert!(u.ops.is_empty(), "reading commits nothing");
     assert_eq!(h.snapshot().rows.len(), mounted);
 }
+
+#[test]
+fn set_display_scale_invalidates_offscreen_hairline_rows_and_preserves_anchor() {
+    for (label, row_body) in [
+        (
+            "margin-bottom",
+            r#"        row height=32 margin-bottom="-exact-hairline"
+          text "row""#,
+        ),
+        (
+            "padding-bottom",
+            r#"        row padding-bottom="-exact-hairline"
+          view height=32
+            text "row""#,
+        ),
+        (
+            "border-bottom",
+            r#"        row border-bottom="-exact-hairline solid #ccc"
+          view height=32
+            text "row""#,
+        ),
+        (
+            "height",
+            r#"        column
+          view height=32
+            text "row"
+          view height="-exact-hairline""#,
+        ),
+    ] {
+        let source = format!(
+            "component App\n  view\n    list virtualized=true estimated-item-height=32 height=160\n      for x in range(80) key=x\n{row_body}\n"
+        );
+        let attr = label;
+        let mut r = crate::Runner::boot(
+            contract::compile(&source).unwrap(),
+            NoData,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let measure_at = |r: &mut crate::Runner<NoData>, offset: f64| -> CollectionSnapshot {
+            for _ in 0..40 {
+                let snapshot = r.collections()[0].clone();
+                let root = r.kernel().roots()[0];
+                r.kernel_mut()
+                    .compute_layout(root, exact_kernel::Offer::definite(640.0, 160.0))
+                    .unwrap();
+                let mut feedback = runner_feedback(r);
+                feedback.offset = offset;
+                feedback.port_main = 160.0;
+                feedback.measurements = snapshot
+                    .rows
+                    .iter()
+                    .map(|row| RowMeasurement {
+                        view: row.view,
+                        epoch: row.epoch,
+                        size: r.kernel().node(row.view).unwrap().frame.height as f64,
+                    })
+                    .collect();
+                r.collection_feedback(feedback).unwrap();
+                let after = r.collections()[0].clone();
+                if after.revision == snapshot.revision {
+                    return after;
+                }
+            }
+            panic!("{attr}: measurements did not settle at offset {offset}");
+        };
+
+        // Measure the leading rows at 1x (33 px each: 32 px + 1 px hairline).
+        let at_top = measure_at(&mut r, 0.0);
+        let row0 = at_top.rows.iter().find(|row| row.index == 0).unwrap();
+        assert!(row0.measured, "{attr}");
+        assert!((row0.size - 33.0).abs() < 0.01, "{attr}: {}", row0.size);
+
+        // Scroll far enough down that row 0 is evicted offscreen, keeping row 40 anchored.
+        let scrolled = measure_at(&mut r, 40.0 * 33.0);
+        assert!(
+            scrolled.rows.iter().all(|row| row.index != 0),
+            "{attr}: row 0 must be offscreen"
+        );
+        let before_anchor = scrolled.rows.iter().find(|row| row.index == 40).unwrap();
+        let old_epoch = before_anchor.epoch;
+        let old_revision = scrolled.revision;
+
+        // Moving to a 2x display shrinks `-exact-hairline` from 1 px to 0.5 px.
+        assert!(r.set_display_scale(2.0).unwrap().is_some(), "{attr}");
+        let after_scale = r.collections()[0].clone();
+        assert_ne!(after_scale.revision, old_revision, "{attr}");
+        let after_anchor = after_scale
+            .rows
+            .iter()
+            .find(|row| row.index == 40)
+            .expect("reading anchor stays mounted across scale invalidation");
+        assert_ne!(after_anchor.epoch, old_epoch, "{attr}");
+        assert!(!after_anchor.measured, "{attr}");
+
+        // Re-measure the anchored window at 2x (32.5 px) and verify the anchor row stays in view.
+        let settled_2x = measure_at(&mut r, 40.0 * 33.0);
+        let anchor_2x = settled_2x.rows.iter().find(|row| row.index == 40).unwrap();
+        assert!(anchor_2x.measured, "{attr}");
+        assert!(
+            (anchor_2x.size - 32.5).abs() < 0.01,
+            "{attr}: {}",
+            anchor_2x.size
+        );
+
+        // Scroll back to row 0: offscreen cache was invalidated, so row 0 is unmeasured
+        // until re-measured at 2x (32.5 px, not stale 33.0 px).
+        let mut back = runner_feedback(&r);
+        back.offset = 0.0;
+        back.port_main = 160.0;
+        r.collection_feedback(back).unwrap();
+        let remounted_top = r.collections()[0].clone();
+        let remounted_0 = remounted_top
+            .rows
+            .iter()
+            .find(|row| row.index == 0)
+            .expect("row 0 remounted");
+        assert!(
+            !remounted_0.measured,
+            "{attr}: offscreen row 0 must be invalidated after set_display_scale"
+        );
+        let top_2x = measure_at(&mut r, 0.0);
+        let row0_2x = top_2x.rows.iter().find(|row| row.index == 0).unwrap();
+        assert!(row0_2x.measured, "{attr}");
+        assert!(
+            (row0_2x.size - 32.5).abs() < 0.01,
+            "{attr}: {}",
+            row0_2x.size
+        );
+    }
+}

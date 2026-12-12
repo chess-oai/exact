@@ -209,6 +209,9 @@ impl<D: DataSource> Bridge<D> {
         if policies[0] == 7 {
             return self.step_owner_fit(view, lengths[0], lengths[1], policies[1] as usize, tactic);
         }
+        if policies[0] == 8 {
+            return self.place_anchor_popover(view, policies[1] as usize);
+        }
         let Some(tactic) = block_tactic(tactic) else {
             return 0;
         };
@@ -328,6 +331,63 @@ impl<D: DataSource> Bridge<D> {
             0u32,
         ];
         self.output = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.output.len() as u32
+    }
+
+    /// Block-`anchor()` popover placement via `exact_measure_block`
+    /// (`width_policy == 8`, LLP 1021 D2): reads `[has_source, sx, sy, sw, sh,
+    /// vw, vh, flipped]` (32 bytes) from `self.input[..len]` and writes 11 LE
+    /// words `[x, y, width, height, bw_len, bw_pol, bh_basis, bh_room, bh_pol,
+    /// tactic, flipped]` (44 bytes) to `self.output`. Returns 44 or 0.
+    fn place_anchor_popover(&mut self, view: u32, len: usize) -> u32 {
+        let Some(bytes) = self.input.get(..len) else {
+            return 0;
+        };
+        if bytes.len() != 32 {
+            return 0;
+        }
+        let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let f32_at = |off: usize| f32::from_bits(u32_at(off));
+        let has_source = u32_at(0) != 0;
+        let source = if has_source {
+            let (sx, sy, sw, sh) = (f32_at(4), f32_at(8), f32_at(12), f32_at(16));
+            if ![sx, sy, sw, sh].iter().all(|v| v.is_finite()) || sw < 0.0 || sh < 0.0 {
+                return 0;
+            }
+            Some((sx, sy, sw, sh))
+        } else {
+            None
+        };
+        let (vw, vh) = (f32_at(20), f32_at(24));
+        if !vw.is_finite() || !vh.is_finite() || vw < 0.0 || vh < 0.0 {
+            return 0;
+        }
+        let flipped = u32_at(28) != 0;
+        let Some(placed) = self
+            .host
+            .as_mut()
+            .and_then(|h| h.place_anchor_popover(view, source, (vw, vh), flipped))
+        else {
+            return 0;
+        };
+        let (bw_len, _, bw_pol) = block_axis_wire(placed.block.width);
+        let (bh_basis, bh_room, bh_pol) = block_axis_wire(placed.block.height);
+        self.output = [
+            placed.x.to_bits(),
+            placed.y.to_bits(),
+            placed.width.to_bits(),
+            placed.height.to_bits(),
+            bw_len.to_bits(),
+            bw_pol,
+            bh_basis.to_bits(),
+            bh_room.to_bits(),
+            bh_pol,
+            block_tactic_wire(placed.block.tactic),
+            u32::from(placed.flipped),
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
         self.output.len() as u32
     }
 
@@ -510,6 +570,25 @@ fn block_tactic(bits: u32) -> Option<exact_kernel::position_try::BlockTactic> {
     }))
 }
 
+fn block_axis_wire(axis: exact_kernel::BlockAxis) -> (f32, f32, u32) {
+    use exact_kernel::BlockAxis as A;
+    match axis {
+        A::Is(v) => (v, 0.0, 0),
+        A::AtMost(v) => (v, 0.0, 1),
+        A::Fit(v) => (v, 0.0, 2),
+        A::Region(v) => (v, 0.0, 3),
+        A::Fill(v) => (v, 0.0, 4),
+        A::Content(v) => (v, 0.0, 5),
+        A::Stretch(v) => (v, 0.0, 6),
+        A::Inset(basis, room) => (basis, room, 7),
+    }
+}
+
+fn block_tactic_wire(tactic: exact_kernel::position_try::BlockTactic) -> u32 {
+    let s = tactic.sides();
+    u32::from(s[0]) | (u32::from(s[1]) << 2) | (u32::from(s[2]) << 4) | (u32::from(s[3]) << 6)
+}
+
 /// Shared record boundaries for covers and a viewport's owner changes.
 pub(super) fn records(bytes: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
     let mut records = Vec::new();
@@ -517,7 +596,7 @@ pub(super) fn records(bytes: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
     while rest.len() >= 8 {
         let size = match u32::from_le_bytes(rest[4..8].try_into().unwrap()) {
             4 => 28,
-            6 | 13 => 36,
+            6 | 13 | 35 => 36,
             // An owner update's, a registration's or the session's update's length follows its kind
             21 | 22 | 29 => match rest.get(8..12) {
                 Some(len) => 12 + u32::from_le_bytes(len.try_into().unwrap()) as usize,
@@ -611,6 +690,21 @@ impl BlockChanges {
             }
             33 => self.reports.fit_unsettled.push((view, edge(8) == 1.0)),
             34 => self.reports.fit_adopts.push((view, edge(8) == 1.0)),
+            35 => {
+                let tactic = block_tactic(u32::from_le_bytes(word(28)))
+                    .ok_or("block: invalid try tactic")?;
+                let height = if edge(24) == 7.0 {
+                    exact_kernel::BlockAxis::Inset(edge(12), edge(16))
+                } else {
+                    block_axis(edge(12), edge(24))
+                };
+                let block = exact_kernel::HostBlock {
+                    tactic,
+                    width: block_axis(edge(8), edge(20)),
+                    height,
+                };
+                self.blocks.push((view, Some(block)));
+            }
             _ => return Ok(false),
         }
         Ok(true)

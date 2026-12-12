@@ -734,3 +734,115 @@ check('a real commit rebinds a spring follower on the wasm and JS runtimes', asy
     rmSync(tmp, { recursive: true, force: true });
   }
 }, 600000);
+
+check('bound invalid animation-range does not drive a drag on the JS runtime', async () => {
+  const tmp = mkdtempSync(resolve(tmpdir(), 'exact-anim-range-bound-'));
+  const dist = resolve(tmp, 'dist');
+  let server, context;
+  try {
+    writeFileSync(resolve(tmp, 'app.json'), JSON.stringify({
+      name: 'Bound animation-range',
+      app: { id: 'com.example.bound-range', name: 'Bound animation-range' },
+      host: { web: {} },
+    }));
+    writeFileSync(resolve(tmp, 'app.contract'), `keyframes fade
+  0% opacity=1
+  100% opacity=0.2
+
+component App
+  state range = "0px 100px"
+  state x = 50
+  action setValid
+    range = "0 100px"
+  action setBare
+    range = "0 100"
+  action setEm
+    range = "1em 2em"
+  action setTrailingDot
+    range = "0px 5.px"
+  action move
+    x = x == 50 ? 100 : 50
+  view
+    column
+      row
+        button testId="valid" press=setValid
+          text "valid"
+        button testId="bare" press=setBare
+          text "bare"
+        button testId="em" press=setEm
+          text "em"
+        button testId="dot" press=setTrailingDot
+          text "dot"
+        button testId="move" press=move
+          text "move"
+      box timeline-scope="--drag" width=360 height=200 position="relative"
+        box testId="consumer" width=40 height=40 opacity=0.55 animation="fade 1s linear both" animation-timeline="--drag" animation-range=range
+        box testId="source" width=40 height=40 translate=\`\${x}px 0px\` -exact-drag-timeline="--drag x"
+`);
+    const build = spawnSync(
+      process.execPath,
+      ['host/web-js/build.mjs', 'bound-range', '--out', dist, '--render', 'none'],
+      { cwd: ROOT, env: { ...process.env, EXACT_APP_DIR: tmp }, encoding: 'utf8', maxBuffer: 64 << 20 },
+    );
+    expect(build.status, `${build.stdout}\n${build.stderr}`).toBe(0);
+    server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(request) {
+        const { pathname } = new URL(request.url);
+        return new Response(Bun.file(resolve(dist, pathname === '/' ? 'index.html' : pathname.slice(1))));
+      },
+    });
+    const browser = await suiteBrowser('chromium', { timeout: 10000 });
+    context = await browser.newContext({ viewport: { width: 400, height: 400 } });
+    const page = await context.newPage();
+    await page.goto(`${server.url.href}?agent=1`);
+    await page.waitForFunction(() => Boolean(globalThis.exact?.synced) && !globalThis.exact?.inflight?.n);
+    const settle = () => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const read = () => page.evaluate(() => {
+      const el = document.querySelector('[data-testid="consumer"]');
+      return {
+        custom: el.style.getPropertyValue('--exact-animation-range').trim(),
+        css: el.style.getPropertyValue('animation-range').trim(),
+        opacity: parseFloat(getComputedStyle(el).opacity),
+        journal: exact.journal.filter(l => l.includes('invalid animation-range value')),
+      };
+    });
+    const tap = async id => {
+      await page.locator(`[data-testid="${id}"]`).click();
+      await settle();
+    };
+    await settle();
+    // Initial valid `0px 100px` at source x=50px -> progress 0.5 -> opacity 0.6.
+    const initial = await read();
+    expect(initial.custom).toBe('0px 100px');
+    expect(initial.opacity).toBeCloseTo(0.6, 2);
+    expect(initial.journal).toEqual([]);
+
+    // Bound valid `0 100px` canonicalizes to `0px 100px` and still drives the drag.
+    await tap('valid');
+    const valid = await read();
+    expect(valid.custom).toBe('0px 100px');
+    expect(valid.css).toBe('0px 100px');
+    expect(valid.opacity).toBeCloseTo(0.6, 2);
+    expect(valid.journal).toEqual([]);
+
+    // Invalid bound values clear both properties, log once each, and stop driving the drag when source moves.
+    for (const [btn, raw] of [['bare', '0 100'], ['em', '1em 2em'], ['dot', '0px 5.px']]) {
+      const before = (await read()).journal.length;
+      await tap(btn);
+      const afterSet = await read();
+      expect(afterSet.custom, raw).toBe('');
+      expect(afterSet.css, raw).toBe('');
+      expect(afterSet.journal.length, `${raw}: ${JSON.stringify(afterSet.journal)}`).toBe(before + 1);
+      expect(afterSet.journal.at(-1), raw).toContain(JSON.stringify(raw));
+      await tap('move');
+      const afterMove = await read();
+      expect(afterMove.opacity, `${raw}: source move must not drive consumer`).toBeCloseTo(afterSet.opacity, 3);
+    }
+  } finally {
+    await context?.close();
+    server?.stop(true);
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}, 60000);

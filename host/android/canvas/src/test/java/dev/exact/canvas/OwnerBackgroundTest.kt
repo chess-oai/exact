@@ -476,14 +476,29 @@ class OwnerBackgroundTest {
         try {
             reader.move(5f)
             reader.move(10f)
-            assertEquals(-10f, reader.group.translationY, 0f)
+            assertEquals(-11f, reader.group.translationY, 0f)
         } finally {
             drain.countDown()
         }
         owner.ask { }
         assertTrue(reader.view.publish())
-        assertEquals("placement after acknowledgement", -10f, reader.group.translationY, 0f)
-        assertEquals(listOf(5f, 5f), owner.ask { Host.samples.toList() })
+        assertEquals("placement after acknowledgement", -11f, reader.group.translationY, 0f)
+        assertEquals(listOf(10f), owner.ask { Host.samples.toList() })
+
+        // PendingScrolls mirrors Owner.step: same-step runs merge, while separate steps, turns, or other scrollers do not.
+        val merged = PendingScrolls()
+        merged.finger(1, 1, 1, 0f, 5f, 2.625f, rev = 0)
+        merged.finger(2, 1, 1, 0f, 5f, 2.625f, rev = 0)
+        assertEquals(11f, paintedPixel(merged.replay(1, false, 0.1875f, 0f, 500f) * 2.625f), 0f)
+        val split = PendingScrolls()
+        split.finger(1, 1, 1, 0f, 5f, 2.625f, rev = 0)
+        split.finger(2, 2, 1, 0f, 5f, 2.625f, rev = 0)
+        assertEquals(10f, paintedPixel(split.replay(1, false, 0.1875f, 0f, 500f) * 2.625f), 0f)
+        val interleaved = PendingScrolls()
+        interleaved.finger(1, 1, 1, 0f, 5f, 2.625f, rev = 0)
+        interleaved.finger(2, 1, 2, 0f, 1f, 2.625f, rev = 0)
+        interleaved.finger(3, 1, 1, 0f, 5f, 2.625f, rev = 0)
+        assertEquals(10f, paintedPixel(interleaved.replay(1, false, 0.1875f, 0f, 500f) * 2.625f), 0f)
     }
 
     @Test

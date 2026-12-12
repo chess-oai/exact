@@ -26,8 +26,11 @@ extension Presenter {
     /// installed (a sheet's); only a push or pop that navigation starts next
     /// holds the style.
     package func resolveStatusBar(settled: Bool = false) {
+        let (choice, invalid) = evaluateStatusBar()
+        // Compare first: most batches change no style and note nothing new, and `transitioning` asks UIKit for coordinators.
+        guard choice != statusBar || !invalid.isEmpty else { return }
         guard !(settled ? navigation.changing : navigation.transitioning), !modals.inTransition else { return }
-        let choice = statusBarChoice()
+        for (node, attribute, value) in invalid { noteStatusBarValue(node, attribute, value) }
         guard choice != statusBar else { return }
         HostLog.note(session, {
             let style = choice.style == .lightContent ? "light content" : choice.style == .darkContent ? "dark content" : "default"
@@ -61,9 +64,12 @@ extension Presenter {
     }
 
     /// The style and the hiding the winners in scope declare (D2, D3).
-    func statusBarChoice() -> StatusBarChoice {
+    func statusBarChoice() -> StatusBarChoice { evaluateStatusBar().choice }
+
+    private func evaluateStatusBar() -> (choice: StatusBarChoice, invalid: [(NodeView, String, String)]) {
         var choice = StatusBarChoice()
-        if let winner = statusBarWinner("statusBarStyle", "status-bar-style", ["light-content", "dark-content", "auto"]) {
+        var invalid: [(NodeView, String, String)] = []
+        if let winner = statusBarWinner("statusBarStyle", "status-bar-style", ["light-content", "dark-content", "auto"], invalid: &invalid) {
             choice.style = switch winner.props["statusBarStyle"] {
             case "light-content": .lightContent
             case "dark-content": .darkContent
@@ -72,16 +78,18 @@ extension Presenter {
             choice.fade = winner.props["statusBarAnimation"] == "fade"
             choice.source = winner.id
         }
-        if let winner = statusBarWinner("systemBarsHidden", "system-bars-hidden", ["true", "false"]) {
+        if let winner = statusBarWinner("systemBarsHidden", "system-bars-hidden", ["true", "false"], invalid: &invalid) {
             choice.hidden = winner.props["systemBarsHidden"] == "true"
             choice.hiddenFade = winner.props["statusBarAnimation"] == "fade"
             choice.hiddenSource = winner.id
         }
-        return choice
+        return (choice, invalid)
     }
 
     /// Of the nodes declaring `key` in scope that show, the one painted on top (D2, D3).
-    private func statusBarWinner(_ key: String, _ attribute: String, _ values: Set<String>) -> NodeView? {
+    /// Collects un-noted invalid values into `invalid` without mutating logs so a transition defers them.
+    private func statusBarWinner(_ key: String, _ attribute: String, _ values: Set<String>,
+                                 invalid: inout [(NodeView, String, String)]) -> NodeView? {
         let declared = carrying(key)
         guard !declared.isEmpty else { return nil }
         let scope = modals.statusBarScope
@@ -109,13 +117,17 @@ extension Presenter {
             if let covering = scope.covering { return node.isDescendant(of: covering) }
             return !scope.presented.contains { node.isDescendant(of: $0) }
         }
+        func recordInvalid(_ node: NodeView, _ attribute: String, _ value: String) {
+            guard !statusBarNoted.contains("\(node.id)|\(attribute)|\(value)") else { return }
+            invalid.append((node, attribute, value))
+        }
         let candidates = declared.filter { node in
             let value = node.props[key] ?? ""
             guard values.contains(value) else {
-                noteStatusBarValue(node, attribute, value)
+                recordInvalid(node, attribute, value)
                 return false
             }
-            if let a = node.props["statusBarAnimation"], a != "none", a != "fade" { noteStatusBarValue(node, "status-bar-animation", a) }
+            if let a = node.props["statusBarAnimation"], a != "none", a != "fade" { recordInvalid(node, "status-bar-animation", a) }
             return inScope(node) && shows(node)
         }
         guard var winner = candidates.first else { return nil }

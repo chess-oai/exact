@@ -648,6 +648,50 @@ fn a_parked_note_ends_in_the_segment_its_end_falls_in() {
     );
 }
 
+/// LLP 1125 stage 3: an edit at the exact beat where a full queue parked the
+/// fill retracts waiting notes at that beat, so the parked beat's skip resets
+/// and the note is re-issued.
+#[test]
+fn an_edit_at_the_parked_beat_reissues_a_retracted_note_there() {
+    let source = SOURCE
+        .replace("state from = 0", "state from = 0\n  state pitch = 60")
+        .replace(
+            "  action faster\n    bpm = 240",
+            "  action faster\n    bpm = 240\n  action repitch\n    pitch = 64",
+        )
+        .replace("floodN = 1024", "floodN = 1023")
+        .replace(
+            "steps=[note(0, 60, length)]",
+            "steps=[note(0, pitch, length), note(0, 62, length)]",
+        );
+    let mut r = granted(&source);
+    r.act("floodOn", vec![]).unwrap();
+    r.act("flood", vec![]).unwrap();
+    r.act("laterOff", vec![]).unwrap();
+    // At t = 0 with 1023 waiting messages, beat 0's first note (60 at 100 ms)
+    // takes the 1024th slot and the second note (62) parks the fill at t = 0
+    // with skip = 1.
+    r.act("start", vec![]).unwrap();
+    assert_eq!(r.transport().issued_to(), 0.0);
+    // An edit at t = 0 retracts note 60 (waiting at 100 ms, outside the 50 ms
+    // hold); with skip reset, the edited note 64 is issued at 100 ms instead
+    // of being skipped past beat 0's first slot.
+    r.act("repitch", vec![]).unwrap();
+    let active_at_100: Vec<String> = sent(&r)
+        .into_iter()
+        .filter(|(_, at, by)| *at == 100.0 && by.is_none())
+        .map(|(hex, _, _)| hex)
+        .collect();
+    assert_eq!(active_at_100, vec!["90 40 64"]);
+    assert!(
+        said(&r)
+            .iter()
+            .any(|l| l.contains("midi retracted: 2 (edit)")),
+        "{:?}",
+        said(&r)
+    );
+}
+
 /// [`SOURCE`] reading `exactMIDI().sent`, with sends at chosen times.
 fn sent_source() -> String {
     SOURCE

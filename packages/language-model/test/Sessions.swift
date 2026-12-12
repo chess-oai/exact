@@ -109,10 +109,57 @@ private struct SessionTests {
               "\(held.byRequest.count) \(held.responses.count)")
     }
 
+    /// Tool exchanges are replayed whole in the transcript, so `turnCost` counts `fullArguments`
+    /// and `fullResult` rather than the 4 KB previews exposed on `ModelCall`.
+    static func toolTurnCostCountsFullPayload() {
+        let clock = Clock()
+        let bigArg = String(repeating: "a", count: 5000)
+        let bigResult = String(repeating: "r", count: 10000)
+        let context = ExactPackageContext(
+            agent: true, session: "sessions-cost", changed: { _ in }, log: { _ in }, now: { clock.now },
+            invoke: { _, _, _, done in done(["text": bigResult]) })
+        let m = LanguageModelModule(context: context)
+        m.preferred([
+            "rate": 0,
+            "contextWindow": 5000,
+            "responses": [
+                ["toolCalls": [["name": "fetchDoc", "arguments": ["query": bigArg]]], "text": "Got it."],
+                ["text": "Second reply."],
+            ],
+        ])
+        let tools: [[String: Any]] = [[
+            "name": "fetchDoc",
+            "description": "Read a document",
+            "inputSchema": ["type": "object", "properties": ["query": ["type": "string"]], "required": ["query"]],
+        ]]
+        let sid = ask(m, "createLanguageModel", ["tools": tools])?["id"] as? String ?? ""
+        let first = ask(m, "promptStreaming", ["session": sid, "input": "Load doc"])?["id"] as? String ?? ""
+        // Drain the main-queue dispatch that runs scripted tool calls.
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            if let info = ask(m, "languageModelResponse", ["response": first]), info["state"] as? String == "complete" {
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let info = ask(m, "languageModelResponse", ["response": first]) ?? [:]
+        let calls = info["toolCalls"] as? [[String: Any]] ?? []
+        let usage = info["contextUsage"] as? Int ?? 0
+        check("tool call response keeps 4 KB preview and truncated flag",
+              calls.count == 1 && (calls[0]["truncated"] as? Bool) == true
+              && (calls[0]["arguments"] as? String ?? "").utf8.count <= 4096
+              && (calls[0]["result"] as? String ?? "").utf8.count <= 4096, calls)
+        check("turnCost counts full replayed arguments and result (>3750 tokens)", usage > 3750, usage)
+
+        let second = ask(m, "prompt", ["session": sid, "input": String(repeating: "x", count: 6000)]) ?? [:]
+        check("eviction runs using the full tool turn cost", second["overflowed"] as? Bool == true, second)
+    }
+
     static func main() {
         abortedPlatform()
         endedQueue()
         requestsReleased()
+        toolTurnCostCountsFullPayload()
         for failure in failures { print("FAIL: \(failure)") }
         print("language-model sessions: \(failures.count) failures")
         exit(failures.isEmpty ? 0 : 1)

@@ -27,6 +27,9 @@ fn run_both(
     }
     let body = build(&mut b);
     let code_ref = b.code(body);
+    if b.plan().fn_count() > 0 {
+        b.derive("body", ty, code_ref);
+    }
     let plan = b.finish().unwrap();
     let constants = Arc::new(Constants::new(&plan));
     let strings = Strings::with_constants(&plan, constants);
@@ -55,6 +58,7 @@ fn run_both(
         failed_mutations: &[],
         store_dependent_derives: &[],
         store_dependent_resources: (&[]).into(),
+        child_derives: None,
     };
     let mut scratch = Scratch::default();
     let expected = eval_machine(code, &env, &[], &mut scratch);
@@ -152,6 +156,7 @@ fn format_number_fast_matches_stdlib_to_string_for_edge_values() {
         failed_mutations: &[],
         store_dependent_derives: &[],
         store_dependent_resources: (&[][..]).into(),
+        child_derives: None,
     };
     for n in cases {
         let expected =
@@ -298,6 +303,7 @@ fn owned_slot_bails_out_of_fast_path() {
         failed_mutations: &[],
         store_dependent_derives: &[],
         store_dependent_resources: (&[]).into(),
+        child_derives: None,
     };
     let mut fast_scratch = FastScratch::default();
     assert!(
@@ -416,6 +422,7 @@ fn eval_value_reusing_preserves_exact_trap_pc_on_fast_fallback() {
         failed_mutations: &[],
         store_dependent_derives: &[],
         store_dependent_resources: (&[]).into(),
+        child_derives: None,
     };
     let mut s1 = Scratch::default();
     let expected = eval_machine(code, &env, &[], &mut s1).unwrap_err();
@@ -546,6 +553,7 @@ fn a_compiled_binding_that_declines_delivers_the_general_vm_trap() {
         failed_mutations: &[],
         store_dependent_derives: &[],
         store_dependent_resources: (&[]).into(),
+        child_derives: None,
     };
     let prog = FastProg::compile(code, &plan, usize::MAX).expect("compiles");
     let expected = eval_machine(code, &env, &[], &mut Scratch::default()).unwrap_err();
@@ -574,4 +582,222 @@ fn compilation_stops_at_its_instruction_limit() {
     // Five instructions: the builder ends the code with a `Return` of its own.
     assert!(FastProg::compile(code, &plan, 4).is_none());
     assert!(FastProg::compile(code, &plan, 5).is_some());
+}
+
+#[test]
+fn fast_eval_and_fast_prog_match_general_vm_on_call_fn() {
+    // 1. Multi-arity, nonzero base, conditional jump, peephole AddLocal, and sbuf on caller stack.
+    run_both(
+        |b| {
+            let prefix = b.str("=");
+            // f0(a, b): if a > b { a + b } else { a * b }
+            let mut a0 = Asm::new();
+            let else_lbl = a0.label();
+            let end_lbl = a0.label();
+            a0.load_local(0)
+                .load_local(1)
+                .simple(Opcode::Gt)
+                .jump_if_false(else_lbl)
+                .load_local(0)
+                .load_local(1)
+                .simple(Opcode::Add)
+                .jump(end_lbl)
+                .place(else_lbl)
+                .load_local(0)
+                .load_local(1)
+                .simple(Opcode::Mul)
+                .place(end_lbl);
+            let f0 = b.fn_row(2, true, &a0.finish());
+
+            // f1(x): f0(x, 3) + f0(2, x)
+            let mut a1 = Asm::new();
+            a1.load_local(0)
+                .bind_local()
+                .number(3.0)
+                .bind_local()
+                .call_fn(f0, 1)
+                .drop_local()
+                .drop_local()
+                .number(2.0)
+                .bind_local()
+                .load_local(0)
+                .bind_local()
+                .call_fn(f0, 1)
+                .drop_local()
+                .drop_local()
+                .simple(Opcode::Add);
+            let f1 = b.fn_row(1, true, &a1.finish());
+
+            // Caller keeps an active sbuf (`toString(7)`), a caller local, then calls f1(5)
+            // -> "7=" + toString(f0(5,3) + f0(2,5)) = "7=" + toString(8 + 10) = "7=18".
+            let mut root = Asm::new();
+            root.number(7.0)
+                .call(Stdlib::ToString)
+                .str(prefix)
+                .simple(Opcode::Concat)
+                .number(99.0)
+                .bind_local() // caller local 0
+                .load_slot(exact_plan::SlotsId(0))
+                .bind_local() // arg at base 1
+                .call_fn(f1, 1)
+                .drop_local()
+                .drop_local()
+                .call(Stdlib::ToString)
+                .simple(Opcode::Concat);
+            root
+        },
+        &[Value::Number(5.0)],
+        true,
+        "call_fn_branches_sbuf_and_fusion",
+    );
+
+    // 2. Depth 33 zero-arg chain runs fully on both fast::eval and FastProg.
+    run_both(
+        |b| {
+            let mut leaf = Asm::new();
+            leaf.number(1.0);
+            let mut prev = b.fn_row(0, true, &leaf.finish());
+            for _ in 1..exact_plan::MAX_FN_DEPTH {
+                let mut a = Asm::new();
+                a.call_fn(prev, 0).number(1.0).simple(Opcode::Add);
+                prev = b.fn_row(0, true, &a.finish());
+            }
+            let mut root = Asm::new();
+            root.call_fn(prev, 0);
+            root
+        },
+        &[],
+        true,
+        "call_fn_depth_33_zero_arity",
+    );
+
+    // 3. Repeated calls share one compiled subroutine in FastProg (no per-call body blowup).
+    let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+    let num = b.primitive(exact_plan::TypeKind::Number);
+    let mut heavy = Asm::new();
+    heavy.load_local(0);
+    for _ in 0..20 {
+        heavy.number(1.0).simple(Opcode::Add);
+    }
+    let f0 = b.fn_row(1, true, &heavy.finish());
+    let mut caller = Asm::new();
+    caller.number(0.0);
+    for _ in 0..10 {
+        caller
+            .number(1.0)
+            .bind_local()
+            .call_fn(f0, 0)
+            .drop_local()
+            .simple(Opcode::Add);
+    }
+    let code = b.code(caller);
+    b.derive("shared", num, code);
+    let plan = b.finish().unwrap();
+    let prog = FastProg::compile(plan.shared(code), &plan, super::fast::MAX_FAST_OPS)
+        .expect("compiles with shared fns");
+    // 10 calls * ~5 ops + 1 shared body (~22 ops) << 10 * 22 = 220 ops.
+    assert!(
+        prog.len() < 100,
+        "expected shared subroutine, got {} ops",
+        prog.len()
+    );
+    let strings = Strings::with_constants(&plan, Arc::new(Constants::new(&plan)));
+    let env = Env {
+        plan: &plan,
+        strings: &strings,
+        router: None,
+        traversal: None,
+        lists: None,
+        format: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
+        geometry: None,
+        slots: &[],
+        derives: &[],
+        resources: (&[]).into(),
+        params: &[],
+        frames: &[],
+        now_ms: 0.0,
+        pending_resources: (&[]).into(),
+        current_resources: (&[]).into(),
+        failed_resources: (&[]).into(),
+        failed_why: (&[]).into(),
+        pending_mutations: &[],
+        failed_mutations: &[],
+        store_dependent_derives: &[],
+        store_dependent_resources: (&[]).into(),
+        child_derives: None,
+    };
+    assert_eq!(
+        super::eval_compiled(&prog, plan.shared(code), &env, &mut Scratch::default()).unwrap(),
+        Value::Number(210.0)
+    );
+
+    // 4. Trap inside a callee falls back from FastProg to general VM with exact callee pc.
+    let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+    let num = b.primitive(exact_plan::TypeKind::Number);
+    let s0 = b.constant(&Value::Number(1.0));
+    let slot = b.slot("s", num, s0);
+    let mut bad = Asm::new();
+    bad.load_slot(slot).number(1.0).simple(Opcode::Add);
+    let f_bad = b.fn_row(0, true, &bad.finish());
+    let mut call_bad = Asm::new();
+    call_bad.call_fn(f_bad, 0);
+    let bad_code = b.code(call_bad);
+    b.derive("bad", num, bad_code);
+    let plan = b.finish().unwrap();
+    let strings = Strings::with_constants(&plan, Arc::new(Constants::new(&plan)));
+    let bad_slots = [Value::Bool(true)];
+    let bad_env = Env {
+        plan: &plan,
+        strings: &strings,
+        router: None,
+        traversal: None,
+        lists: None,
+        format: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
+        geometry: None,
+        slots: &bad_slots,
+        derives: &[],
+        resources: (&[]).into(),
+        params: &[],
+        frames: &[],
+        now_ms: 0.0,
+        pending_resources: (&[]).into(),
+        current_resources: (&[]).into(),
+        failed_resources: (&[]).into(),
+        failed_why: (&[]).into(),
+        pending_mutations: &[],
+        failed_mutations: &[],
+        store_dependent_derives: &[],
+        store_dependent_resources: (&[]).into(),
+        child_derives: None,
+    };
+    let prog = FastProg::compile(plan.shared(bad_code), &plan, super::fast::MAX_FAST_OPS)
+        .expect("compiles before runtime type mismatch");
+    let expected = eval_machine(
+        plan.shared(bad_code),
+        &bad_env,
+        &[],
+        &mut Scratch::default(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        expected,
+        super::Trap::TypeMismatch {
+            pc: 14,
+            op: Opcode::Add
+        }
+    );
+    assert_eq!(
+        super::eval_compiled(
+            &prog,
+            plan.shared(bad_code),
+            &bad_env,
+            &mut Scratch::default()
+        )
+        .unwrap_err(),
+        expected
+    );
 }

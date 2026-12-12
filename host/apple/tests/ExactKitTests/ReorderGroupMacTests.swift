@@ -133,7 +133,9 @@ final class ReorderGroupMacTests: XCTestCase {
     func testTheListCanCancelWhileTheMouseIsStillDown() throws {
         let calls = ReorderGroupRecorder(), (p, grip) = fixture(calls)
         p.views[1]?.applyProps(set: ["id": "backlog"], clear: [])
+        p.views[3]?.applyProps(set: ["reorderFor": "backlog"], clear: [])
         p.views[5]?.applyProps(set: ["id": "done"], clear: [])
+        p.views[7]?.applyProps(set: ["reorderFor": "done"], clear: [])
         let mouse = p.reorders.mouse
         mouse.arm(grip, event: event(.leftMouseDown, grip, down: 0))
         XCTAssertTrue(mouse.drag(event(.leftMouseDragged, grip, down: 20)))
@@ -321,6 +323,90 @@ final class ReorderGroupMacTests: XCTestCase {
         XCTAssertEqual(grip.accessibilityLabel(), "Move Privacy")
         XCTAssertTrue(grip.accessibilityChildren()?.isEmpty ?? true)
         XCTAssertEqual(grip.accessibilityCustomActions()?.map(\.name), ["Move earlier", "Move later"])
+    }
+
+    func testAGripNamingAnotherListTakesNoKeysOrButtonRole() throws {
+        let calls = ReorderGroupRecorder()
+        let (p, _) = fixture(calls, gripLabel: nil)
+        let grip = try XCTUnwrap(p.views[3])
+        XCTAssertNotNil(grip.reorderGroupList)
+        XCTAssertTrue(grip.reorderKeys)
+        XCTAssertTrue(grip.acceptsFirstResponder)
+        XCTAssertEqual(grip.accessibilityRole(), .button)
+
+        // Pointing reorderFor at a different list id disqualifies the grip from keys, focus, and button role.
+        p.apply(wireBatch([["op": "props", "id": 3, "set": ["reorderFor": "col-b"]]]))
+        XCTAssertNil(grip.reorderGroupList)
+        XCTAssertFalse(grip.reorderKeys)
+        XCTAssertFalse(grip.acceptsFirstResponder)
+        XCTAssertFalse(grip.isAccessibilityElement())
+        XCTAssertFalse(grip.reorderKey(" "))
+        XCTAssertTrue(calls.log.isEmpty)
+
+        // Matching the enclosing list id again restores it; renaming the enclosing list drops it again.
+        p.apply(wireBatch([["op": "props", "id": 3, "set": ["reorderFor": "col-a"]]]))
+        XCTAssertTrue(grip.reorderKeys)
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["id": "renamed"]]]))
+        XCTAssertNil(grip.reorderGroupList)
+        XCTAssertFalse(grip.reorderKeys)
+        XCTAssertFalse(grip.acceptsFirstResponder)
+    }
+
+    /// A grouped `section` or `article` grip becomes an implicit button matching the web,
+    /// and `aria-pressed`, `aria-expanded`, `aria-selected`, and `aria-current` apply on it.
+    func testSectionAndArticleGripsAndAriaButtonStatesMatchWeb() throws {
+        let (p, _) = fixture(ReorderGroupRecorder())
+        let grip = try XCTUnwrap(p.views[3])
+
+        for tag in ["section", "article"] {
+            p.apply(wireBatch([["op": "props", "id": 3, "set": ["semanticTag": tag]]]))
+            XCTAssertTrue(grip.isAccessibilityElement(), tag)
+            XCTAssertEqual(grip.accessibilityRole(), .button, tag)
+            XCTAssertEqual(grip.accessibilityAttributeValue(.role) as? String, "AXButton", tag)
+            XCTAssertNil(grip.accessibilitySubrole(), "\(tag) must not keep AXLandmarkRegion while acting as a grip button")
+            XCTAssertNil(grip.accessibilityAttributeValue(.subrole), tag)
+            XCTAssertEqual(grip.accessibilityLabel(), "Reorder", tag)
+            XCTAssertEqual(grip.accessibilityCustomActions()?.count, 4, tag)
+        }
+
+        // aria-pressed, aria-expanded, aria-selected, aria-current on the implicit button.
+        p.apply(wireBatch([["op": "props", "id": 3, "set": [
+            "accessibilityPressed": "true",
+            "accessibilityExpanded": "true",
+            "accessibilitySelected": "true",
+            "accessibilityCurrent": "page",
+        ]]]))
+        XCTAssertEqual(grip.accessibilityRole(), .checkBox)
+        XCTAssertEqual(grip.accessibilitySubrole(), .toggle)
+        XCTAssertEqual(grip.accessibilityValue() as? NSNumber, 1)
+        XCTAssertEqual(grip.accessibilityAttributeValue(.role) as? String, "AXCheckBox")
+        XCTAssertEqual(grip.accessibilityAttributeValue(.subrole) as? String, "AXToggle")
+        XCTAssertEqual(grip.accessibilityAttributeValue(.value) as? NSNumber, 1)
+        XCTAssertTrue(grip.isAccessibilitySelected())
+        XCTAssertEqual(grip.accessibilityAttributeValue(.selected) as? Bool, true)
+        XCTAssertEqual(grip.accessibilityAttributeValue(.expanded) as? Bool, true)
+        XCTAssertEqual(grip.accessibilityAttributeValue(NSAccessibility.Attribute(rawValue: "AXARIACurrent")) as? String, "page")
+        XCTAssertEqual(try servedAccessibilityValue(grip, "AXARIACurrent") as? String, "page")
+
+        let elements = try XCTUnwrap(p.axElements(roots: [p.viewport])["elements"] as? [[String: Any]])
+        let ax = try XCTUnwrap(elements.first { $0["testId"] as? String == "grip" })
+        let states = try XCTUnwrap(ax["states"] as? [String: Any])
+        XCTAssertEqual(ax["role"] as? String, "button")
+        XCTAssertEqual(states["pressed"] as? Bool, true)
+        XCTAssertEqual(states["expanded"] as? Bool, true)
+        XCTAssertEqual(states["selected"] as? Bool, true)
+
+        // Mixed pressed state reports value 2 / "mixed".
+        p.apply(wireBatch([["op": "props", "id": 3, "set": ["accessibilityPressed": "mixed"]]]))
+        XCTAssertEqual(grip.accessibilityValue() as? NSNumber, 2)
+
+        // Losing grip button eligibility (press handler) restores section's landmark subrole and clears derived toggle state.
+        p.apply(wireBatch([["op": "props", "id": 3, "set": ["semanticTag": "section"]]]))
+        grip.handlers = ["press"]
+        XCTAssertEqual(grip.accessibilityRole(), .group)
+        XCTAssertEqual(grip.accessibilitySubrole()?.rawValue, "AXLandmarkRegion")
+        XCTAssertNil(grip.accessibilityValue())
+        XCTAssertFalse(grip.isAccessibilitySelected())
     }
 }
 #endif

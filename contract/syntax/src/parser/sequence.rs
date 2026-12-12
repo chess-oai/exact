@@ -53,6 +53,7 @@ impl Parser {
                     id: "contract-sequence-body",
                     message: BODY.into(),
                     span: at,
+                    related: Vec::new(),
                 });
             };
             if callee != "play" {
@@ -60,6 +61,7 @@ impl Parser {
                     id: "contract-sequence-body",
                     message: format!("`{callee}(…)` is not `play`: {BODY}"),
                     span: at,
+                    related: Vec::new(),
                 });
             }
             p.newline()?;
@@ -71,6 +73,7 @@ impl Parser {
                 id: "contract-sequence-body",
                 message: BODY.into(),
                 span,
+                related: Vec::new(),
             });
         };
         let mut args = args.into_iter();
@@ -81,6 +84,7 @@ impl Parser {
                     id: "contract-sequence-body",
                     message: format!("`play` takes the tracks first: {BODY}"),
                     span: at,
+                    related: Vec::new(),
                 })
             }
         };
@@ -91,6 +95,7 @@ impl Parser {
                     id: "contract-sequence-body",
                     message: format!("after the tracks, each argument is named: {BODY}"),
                     span: arg.span(),
+                    related: Vec::new(),
                 });
             };
             if option == "ended" {
@@ -99,6 +104,7 @@ impl Parser {
                         id: "contract-sequence-body",
                         message: "`ended=` names an action: `ended=finished`".into(),
                         span: value.span(),
+                        related: Vec::new(),
                     });
                 };
                 if ended.replace((action, a)).is_some() {

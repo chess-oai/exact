@@ -223,3 +223,137 @@ fn tree_identity_uses_slash_joined_utf8_byte_order() {
     assert_eq!(compat_tree, expected);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Nested Cargo packages inside a path crate's directory (such as sibling
+/// workspace members under a root package) are omitted from that crate's own
+/// `tree_identity`, matching `cargo package`: editing an unrelated nested
+/// member leaves the id unchanged, while editing a nested member that is a
+/// declared path dependency moves the id through `dataCrate.crates`.
+#[test]
+fn nested_packages_are_excluded_from_path_crate_digest() {
+    let dir = app("nested-packages");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"data\", \"root\", \"root/unrelated\", \"root/used\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    krate(
+        &dir.join("data"),
+        "app-data",
+        "[dependencies]\nroot-pkg = { path = \"../root\" }\n",
+    );
+    krate(
+        &dir.join("root"),
+        "root-pkg",
+        "[dependencies]\nused = { path = \"used\" }\n",
+    );
+    std::fs::create_dir_all(dir.join("root/src/extra")).unwrap();
+    std::fs::write(dir.join("root/src/extra/mod.rs"), "pub const E: u8 = 1;\n").unwrap();
+    krate(&dir.join("root/unrelated"), "unrelated", "");
+    krate(&dir.join("root/used"), "used", "");
+
+    let (_, files) = super::super::tree_identity(&dir.join("root"), None).unwrap();
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["Cargo.toml", "src/extra/mod.rs", "src/lib.rs"]);
+
+    let first = id(&dir, "ios");
+    let first_crates = inputs(&dir)["dataCrate"]["crates"].clone();
+    assert!(first_crates.get("unrelated").is_none());
+    assert!(first_crates.get("used").is_some());
+
+    std::fs::write(
+        dir.join("root/unrelated/src/lib.rs"),
+        "pub const A: u8 = 2;\n",
+    )
+    .unwrap();
+    assert_eq!(
+        first,
+        id(&dir, "ios"),
+        "editing an unrelated nested package must not move the id"
+    );
+
+    std::fs::write(dir.join("root/used/src/lib.rs"), "pub const A: u8 = 2;\n").unwrap();
+    let after_used = id(&dir, "ios");
+    assert_ne!(
+        first, after_used,
+        "editing a nested package that is a path dependency moves the id"
+    );
+    assert_eq!(
+        first_crates["root-pkg"],
+        inputs(&dir)["dataCrate"]["crates"]["root-pkg"],
+        "the parent crate's own tree digest stays unchanged"
+    );
+
+    std::fs::write(dir.join("root/src/extra/mod.rs"), "pub const E: u8 = 2;\n").unwrap();
+    assert_ne!(
+        after_used,
+        id(&dir, "ios"),
+        "editing a regular subdirectory of the crate moves the id"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An app whose authored host crate borrows a named data crate via a workspace
+/// path dependency (like `apps/unsaid` and `apps/weather-now` borrowing
+/// `hello-data`) fingerprints that crate through Cargo metadata.
+#[test]
+fn a_borrowed_workspace_data_crate_is_fingerprinted_via_metadata() {
+    let root = app("borrowed-data");
+    std::fs::remove_dir_all(root.join("data")).unwrap();
+    let app_dir = root.join("apps/demo");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let json = std::fs::read_to_string(root.join("app.json")).unwrap();
+    let named = json.replacen(
+        '{',
+        r#"{"rust":{"data":{"crate":"shared-data","type":"shared_data::Shared"}},"#,
+        1,
+    );
+    std::fs::write(app_dir.join("app.json"), named).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"apps/demo/apple\", \"shared-data\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    krate(&root.join("shared-data"), "shared-data", "");
+    krate(
+        &app_dir.join("apple"),
+        "demo-apple",
+        "[dependencies]\nshared-data = { path = \"../../../shared-data\" }\n",
+    );
+
+    let first_inputs = inputs(&app_dir);
+    assert!(
+        first_inputs["dataCrate"].is_object(),
+        "borrowed workspace data crate must be fingerprinted, got {first_inputs}"
+    );
+    let first = id(&app_dir, "ios");
+    std::fs::write(
+        root.join("shared-data/src/lib.rs"),
+        "pub const A: u8 = 2;\n",
+    )
+    .unwrap();
+    let edited = id(&app_dir, "ios");
+    assert_ne!(
+        first, edited,
+        "editing the borrowed workspace data crate must move the compatibility id"
+    );
+
+    // Also works when the borrowed crate is an external path dependency outside workspace members.
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"apps/demo/apple\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    let outside_first = id(&app_dir, "ios");
+    std::fs::write(
+        root.join("shared-data/src/lib.rs"),
+        "pub const A: u8 = 3;\n",
+    )
+    .unwrap();
+    assert_ne!(
+        outside_first,
+        id(&app_dir, "ios"),
+        "editing an out-of-workspace path data crate must move the compatibility id"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

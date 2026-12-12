@@ -38,7 +38,10 @@
     // have no document. Bake leaves the request for the host that will run the app.
     var pageBase = global.__exact_fetch_base;
     delete global.__exact_fetch_base;
-    var BrowserRequest = global.Request, BrowserURL = global.URL;
+    var BrowserRequest = global.Request, BrowserURL = global.URL, RENDER_CREDS = "fetch() with credentials is unavailable during render";
+    function parseOrigin(v) {
+      try { var u = v ? new BrowserURL(String(v)) : null; return u && /^https?:$/.test(u.protocol) && u.origin !== "null" ? u.origin : ""; } catch (_) { return ""; }
+    }
     // A page Blob's own accessors, taken now: its `size` and `type` are what Fetch reads, whatever the object says.
     var blobAccessor = function (name) {
         var d = pageBase && global.Blob ? Object.getOwnPropertyDescriptor(global.Blob.prototype, name) : null;
@@ -63,11 +66,9 @@
     function pageBlob(value) {
       return branded(blobSize, value);
     }
-    function fetchURL(value) {
-      if (pageBase) {
-        try { return new BrowserURL(value, pageBase()).href; }
-        catch (error) { throw new FetchError({ kind: "Network", message: error.message }); }
-      }
+    function fetchURL(value, renderUrl) {
+      var base = pageBase ? pageBase() : renderUrl;
+      if (base) try { return new BrowserURL(value, base).href; } catch (error) { throw new FetchError({ kind: "Network", message: error.message }); }
       if (!/^[a-z][a-z0-9+.-]*:/i.test(value.trim()) && host(12, "bake", "") !== "1")
         throw new FetchError({ kind: "Refused", message: "relative fetch has no document origin on this host: write an absolute URL" });
       return value;
@@ -229,6 +230,8 @@
         baked.bakeWarning = true;
         return reportRefused(baked);
       }
+      if (host(12, "render-origin", "") !== undefined)
+        return reportRefused(env.storageError("fetch() in an error event's listener is unavailable during render", "render"));
       if (env.initializing())
         return reportRefused(
           new Error(
@@ -315,7 +318,7 @@
       }
       if (pageBase && BrowserRequest && url instanceof BrowserRequest) {
         var given = init || {}, options = Object.create(given);
-        ["method", "headers", "body", "signal", "cache", "redirect", "keepalive"].forEach(function (name) {
+        ["method", "headers", "body", "signal", "cache", "redirect", "credentials", "keepalive"].forEach(function (name) {
           var value = given[name];
           Object.defineProperty(options, name, { value: value === undefined ? url[name] : value });
         });
@@ -399,11 +402,17 @@
       } catch (e) {
         return refusedWith(e);
       }
+      var credentials = "same-origin", renderOrigin;
       if (!listen && !own && !child) {
+        try { var asked = init ? init.credentials : undefined; if (asked !== undefined) credentials = String(asked); }
+        catch (e) { return Promise.reject(e); }
+        if (credentials !== "omit" && credentials !== "same-origin" && credentials !== "include")
+          return optionRefused(new TypeError("credentials must be omit, same-origin or include"));
+        renderOrigin = host(12, "render-origin", "");
         // Only a browser's bundled asset GET keeps its authored path for the host.
         var asset = pageBase && streamOption === undefined && !(init && (init.exactPrefetch || init.exactBodyFrom !== undefined)) && method === "GET" && raw == null && !Array.from(headers.entries()).length &&
           /^\/assets\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.[A-Za-z0-9]+$/.test(url);
-        try { if (!asset) url = fetchURL(url); }
+        try { if (!asset) url = fetchURL(url, renderOrigin === undefined ? undefined : host(12, "render-base", "")); }
         catch (error) { return refusedWith(error); }
       }
       var bytes = extracted.bytes,
@@ -538,6 +547,10 @@
       // the checks construction makes have passed and before an aborted signal rejects.
       if (take) take();
       if (signal && signal.aborted) return Promise.reject(signal.reason);
+      function deferRender() { host(12, "render-origin", "1"); return env.storageError(RENDER_CREDS, "render"); }
+      if (renderOrigin !== undefined &&
+          (credentials === "include" || (credentials === "same-origin" && renderOrigin && parseOrigin(url) === renderOrigin)))
+        return Promise.reject(deferRender());
       // An `AbortSignal.timeout`'s time left is the host's deadline, unless an earlier `exactTimeout` is; past the
       // longest a request waits (an hour), the hour is, and the signal does not abort when it passes.
       var left = stream ? undefined : timers.left(signal),
@@ -580,6 +593,7 @@
         keepalive: keepalive ? true : undefined,
         held: held ? true : undefined,
         listen: listen,
+        same_origin_credentials: !listen && !own && !child && !!renderOrigin && credentials === "same-origin" ? true : undefined,
       });
       // A request with effects arms the answer's held lease before it goes (LLP 1146 D5).
       if (method !== "GET" && method !== "HEAD") {
@@ -612,11 +626,9 @@
         ? (call.socket = listen ? listenOwner(ticket) : own ? own(ticket, call) : socketOwner(ticket, call.mutation))
         : null;
       return new Promise(function (resolve, reject) {
-        // `early`: made while its answer was still in flight (its body, or its
-        // own continuation), so that answer's own, whoever else is pending.
         var p = {
           resolve: resolve,
-          reject: reject,
+          reject: renderOrigin === undefined ? reject : function (e) { reject(e && e.kind === "Refused" && String(e.message).indexOf(RENDER_CREDS) >= 0 ? deferRender() : e); },
           call: call,
           claimed: false,
           stream: !!stream,

@@ -8,9 +8,9 @@
 //! operation, or potential trap returns `None` so the caller falls back to the
 //! full interpreter with identical semantics and exact trap program counters.
 
-use super::{decode, Constants, Env, Scratch, MAX_STRING};
+use super::{Constants, Env, Scratch, MAX_STRING};
 use crate::stdlib;
-use exact_plan::{bytes::Reader, Opcode, Stdlib, Value};
+use exact_plan::{Opcode, Stdlib, Value};
 
 /// Format a finite number with at most one decimal digit directly into `out`,
 /// matching ECMA-262. Returns `Some(written_len)` on hit.
@@ -74,11 +74,37 @@ const TAG_VAL: u8 = 2;
 const TAG_SBUF: u8 = 3;
 
 const STACK_CAP: usize = 32;
-const LOCALS_CAP: usize = 16;
+const LOCALS_CAP: usize = 32;
 const SBUF_CAP: usize = exact_plan::InlineStr::CAP;
+const FN_DEPTH_CAP: usize = exact_plan::MAX_FN_DEPTH as usize;
+
+#[derive(Clone, Copy)]
+struct FastFrame {
+    idx: usize,
+    end_idx: usize,
+    base: usize,
+    end_byte: usize,
+    local_base: usize,
+    sp_base: usize,
+    lp: usize,
+    cur_fn: u32,
+}
+
+impl FastFrame {
+    const EMPTY: Self = Self {
+        idx: 0,
+        end_idx: 0,
+        base: 0,
+        end_byte: 0,
+        local_base: 0,
+        sp_base: 0,
+        lp: 0,
+        cur_fn: u32::MAX,
+    };
+}
 
 /// Reusable slot scratch for `fast::eval`, avoiding per-call stack zero-init
-/// (~446 bytes) and drop loops over 48 `Option<Value>` slots on hot scalar evals.
+/// (~446 bytes) and drop loops over value slots on hot scalar evals.
 pub(super) struct FastScratch {
     st_val: [Option<Value>; STACK_CAP],
     lc_val: [Option<Value>; LOCALS_CAP],
@@ -86,6 +112,7 @@ pub(super) struct FastScratch {
     st_num: [f64; STACK_CAP],
     lc_tag: [u8; LOCALS_CAP],
     lc_num: [f64; LOCALS_CAP],
+    frames: [FastFrame; FN_DEPTH_CAP],
     sbuf: [u8; SBUF_CAP],
 }
 
@@ -98,6 +125,7 @@ impl Default for FastScratch {
             st_num: [0.0f64; STACK_CAP],
             lc_tag: [0u8; LOCALS_CAP],
             lc_num: [0.0f64; LOCALS_CAP],
+            frames: [FastFrame::EMPTY; FN_DEPTH_CAP],
             sbuf: [0u8; SBUF_CAP],
         }
     }
@@ -138,6 +166,7 @@ pub(super) enum FastTag {
     Jump,
     JumpIfFalse,
     Return,
+    CallFn,
     Floor,
     Ceil,
     Round,
@@ -168,7 +197,8 @@ pub(super) enum FastTag {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FastOp {
     pub(super) tag: FastTag,
-    pub(super) _pad: [u8; 3],
+    pub(super) _pad: u8,
+    pub(super) arg1: u16,
     pub(super) arg: u32,
     pub(super) num: f64,
 }
@@ -223,6 +253,7 @@ impl FastOp {
             Opcode::Jump => FastTag::Jump,
             Opcode::JumpIfFalse => FastTag::JumpIfFalse,
             Opcode::Return => FastTag::Return,
+            Opcode::CallFn => FastTag::CallFn,
             Opcode::Call => match Stdlib::from_wire(ins.args[0] as u8) {
                 Some(Stdlib::Floor) => FastTag::Floor,
                 Some(Stdlib::Ceil) => FastTag::Ceil,
@@ -236,7 +267,12 @@ impl FastOp {
         };
         Self {
             tag,
-            _pad: [0; 3],
+            _pad: 0,
+            arg1: if ins.op == Opcode::CallFn {
+                ins.args[1] as u16
+            } else {
+                0
+            },
             arg: ins.args[0] as u32,
             num: ins.number,
         }
@@ -247,145 +283,33 @@ impl FastOp {
 /// 16 bytes each).
 pub(crate) const MAX_FAST_OPS: usize = 16_384;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FastFnSpan {
+    pub(super) start: u32,
+    pub(super) end: u32,
+    pub(super) arity: u16,
+}
+
 /// Pre-compiled, peephole-fused fast bytecode for a single binding expression,
 /// with jump targets resolved to direct instruction indices.
 #[derive(Debug)]
 pub(crate) struct FastProg {
     ops: Box<[FastOp]>,
+    fns: Box<[FastFnSpan]>,
+    root_end: usize,
 }
 
 impl FastProg {
-    pub(crate) fn len(&self) -> usize {
-        self.ops.len()
+    pub(super) fn from_parts(ops: Vec<FastOp>, fns: Vec<FastFnSpan>, root_end: usize) -> Self {
+        Self {
+            ops: ops.into_boxed_slice(),
+            fns: fns.into_boxed_slice(),
+            root_end,
+        }
     }
 
-    /// `None` when the code uses what the fast loop does not support, or has
-    /// more than `limit` instructions, which it stops decoding at.
-    pub(crate) fn compile(code: &[u8], plan: &exact_plan::Plan, limit: usize) -> Option<Self> {
-        if code.is_empty() {
-            return None;
-        }
-        let mut raw: Vec<FastOp> = Vec::new();
-        let mut offsets: Vec<usize> = Vec::new();
-        let mut cursor = Reader::new(code);
-        while !cursor.is_empty() {
-            if raw.len() >= limit {
-                return None;
-            }
-            let pos = cursor.position();
-            let ins = decode(&mut cursor).ok()?;
-            let op = FastOp::from_instruction(&ins, plan);
-            if op.tag == FastTag::Unsupported {
-                return None;
-            }
-            offsets.push(pos);
-            raw.push(op);
-        }
-        if raw.is_empty() {
-            return None;
-        }
-        let n = raw.len();
-        let mut is_target = vec![false; n + 1];
-        // Resolve byte offsets of jumps to raw instruction indices.
-        for op in &mut raw {
-            if matches!(op.tag, FastTag::Jump | FastTag::JumpIfFalse) {
-                let target_byte = op.arg as usize;
-                let idx = if target_byte == code.len() {
-                    n
-                } else {
-                    offsets.binary_search(&target_byte).ok()?
-                };
-                op.arg = idx as u32;
-                is_target[idx] = true;
-            }
-        }
-        // Peephole fusion pass (never fusing across a jump target).
-        let mut fused: Vec<FastOp> = Vec::with_capacity(n);
-        let mut map = vec![0usize; n + 1];
-        let mut i = 0;
-        while i < n {
-            map[i] = fused.len();
-            if i + 1 < n && !is_target[i + 1] {
-                let a = raw[i];
-                let b = raw[i + 1];
-                if a.tag == FastTag::Number {
-                    let fused_tag = match b.tag {
-                        FastTag::Add => Some(FastTag::AddNum),
-                        FastTag::Sub => Some(FastTag::SubNum),
-                        FastTag::Mul => Some(FastTag::MulNum),
-                        FastTag::Div => Some(FastTag::DivNum),
-                        FastTag::Rem => Some(FastTag::RemNum),
-                        FastTag::Le => Some(FastTag::LeNum),
-                        FastTag::Lt => Some(FastTag::LtNum),
-                        FastTag::Ge => Some(FastTag::GeNum),
-                        FastTag::Gt => Some(FastTag::GtNum),
-                        _ => None,
-                    };
-                    if let Some(tag) = fused_tag {
-                        fused.push(FastOp {
-                            tag,
-                            _pad: [0; 3],
-                            arg: 0,
-                            num: a.num,
-                        });
-                        map[i + 1] = fused.len();
-                        i += 2;
-                        continue;
-                    }
-                } else if a.tag == FastTag::LoadLocal {
-                    let fused_tag = match b.tag {
-                        FastTag::Add => Some(FastTag::AddLocal),
-                        FastTag::Sub => Some(FastTag::SubLocal),
-                        FastTag::Mul => Some(FastTag::MulLocal),
-                        FastTag::Div => Some(FastTag::DivLocal),
-                        FastTag::Rem => Some(FastTag::RemLocal),
-                        _ => None,
-                    };
-                    if let Some(tag) = fused_tag {
-                        fused.push(FastOp {
-                            tag,
-                            _pad: [0; 3],
-                            arg: a.arg,
-                            num: 0.0,
-                        });
-                        map[i + 1] = fused.len();
-                        i += 2;
-                        continue;
-                    }
-                } else if a.tag == FastTag::ToString && b.tag == FastTag::Concat {
-                    fused.push(FastOp {
-                        tag: FastTag::ConcatNum,
-                        _pad: [0; 3],
-                        arg: 0,
-                        num: 0.0,
-                    });
-                    map[i + 1] = fused.len();
-                    i += 2;
-                    continue;
-                } else if a.tag == FastTag::Str && b.tag == FastTag::Concat {
-                    fused.push(FastOp {
-                        tag: FastTag::ConcatStr,
-                        _pad: [0; 3],
-                        arg: a.arg,
-                        num: 0.0,
-                    });
-                    map[i + 1] = fused.len();
-                    i += 2;
-                    continue;
-                }
-            }
-            fused.push(raw[i]);
-            i += 1;
-        }
-        map[n] = fused.len();
-        for op in &mut fused {
-            if matches!(op.tag, FastTag::Jump | FastTag::JumpIfFalse) {
-                op.arg = map[op.arg as usize] as u32;
-            }
-        }
-        Some(Self {
-            ops: fused.into_boxed_slice(),
-        })
+    pub(crate) fn len(&self) -> usize {
+        self.ops.len()
     }
 
     #[inline]
@@ -396,8 +320,9 @@ impl FastProg {
         run_ops(
             &self.ops,
             0,
-            self.ops.len(),
+            self.root_end,
             None,
+            Some(&self.fns),
             0,
             0,
             env,
@@ -429,7 +354,17 @@ pub(super) fn eval(code: &[u8], env: &Env<'_>, scratch: &mut FastScratch) -> Opt
     if idx >= end_idx || end_idx > ops.len() {
         return None;
     }
-    run_ops(ops, idx, end_idx, Some(at), base, end_byte, env, scratch)
+    run_ops(
+        ops,
+        idx,
+        end_idx,
+        Some(at),
+        None,
+        base,
+        end_byte,
+        env,
+        scratch,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -437,22 +372,29 @@ pub(super) fn eval(code: &[u8], env: &Env<'_>, scratch: &mut FastScratch) -> Opt
 fn run_ops(
     ops: &[FastOp],
     mut idx: usize,
-    end_idx: usize,
+    mut end_idx: usize,
     jump_map: Option<&[u16]>,
-    base: usize,
-    end_byte: usize,
+    fn_spans: Option<&[FastFnSpan]>,
+    mut base: usize,
+    mut end_byte: usize,
     env: &Env<'_>,
     scratch: &mut FastScratch,
 ) -> Option<Value> {
     let st_tag = &mut scratch.st_tag;
     let st_num = &mut scratch.st_num;
     let mut sp: usize = 0;
+    let mut sp_base: usize = 0;
     let mut st_mask: u32 = 0;
 
     let lc_tag = &mut scratch.lc_tag;
     let lc_num = &mut scratch.lc_num;
     let mut lp: usize = 0;
+    let mut local_base: usize = 0;
     let mut lc_mask: u32 = 0;
+
+    let frames = &mut scratch.frames;
+    let mut fp: usize = 0;
+    let mut cur_fn: u32 = u32::MAX;
 
     let sbuf = &mut scratch.sbuf;
     let mut slen: usize = 0;
@@ -477,135 +419,135 @@ fn run_ops(
                 sp += 1;
             }
             FastTag::AddNum => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] += ins.num;
             }
             FastTag::SubNum => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] -= ins.num;
             }
             FastTag::MulNum => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] *= ins.num;
             }
             FastTag::DivNum => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] /= ins.num;
             }
             FastTag::RemNum => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] %= ins.num;
             }
             FastTag::LeNum => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_tag[sp - 1] = TAG_BOOL;
                 st_num[sp - 1] = if st_num[sp - 1] <= ins.num { 1.0 } else { 0.0 };
             }
             FastTag::LtNum => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_tag[sp - 1] = TAG_BOOL;
                 st_num[sp - 1] = if st_num[sp - 1] < ins.num { 1.0 } else { 0.0 };
             }
             FastTag::GeNum => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_tag[sp - 1] = TAG_BOOL;
                 st_num[sp - 1] = if st_num[sp - 1] >= ins.num { 1.0 } else { 0.0 };
             }
             FastTag::GtNum => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_tag[sp - 1] = TAG_BOOL;
                 st_num[sp - 1] = if st_num[sp - 1] > ins.num { 1.0 } else { 0.0 };
             }
             FastTag::AddLocal => {
-                let i = ins.arg as usize;
-                if sp == 0 || i >= lp || st_tag[sp - 1] != TAG_NUM || lc_tag[i] != TAG_NUM {
+                let i = local_base.saturating_add(ins.arg as usize);
+                if sp <= sp_base || i >= lp || st_tag[sp - 1] != TAG_NUM || lc_tag[i] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] += lc_num[i];
             }
             FastTag::SubLocal => {
-                let i = ins.arg as usize;
-                if sp == 0 || i >= lp || st_tag[sp - 1] != TAG_NUM || lc_tag[i] != TAG_NUM {
+                let i = local_base.saturating_add(ins.arg as usize);
+                if sp <= sp_base || i >= lp || st_tag[sp - 1] != TAG_NUM || lc_tag[i] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] -= lc_num[i];
             }
             FastTag::MulLocal => {
-                let i = ins.arg as usize;
-                if sp == 0 || i >= lp || st_tag[sp - 1] != TAG_NUM || lc_tag[i] != TAG_NUM {
+                let i = local_base.saturating_add(ins.arg as usize);
+                if sp <= sp_base || i >= lp || st_tag[sp - 1] != TAG_NUM || lc_tag[i] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] *= lc_num[i];
             }
             FastTag::DivLocal => {
-                let i = ins.arg as usize;
-                if sp == 0 || i >= lp || st_tag[sp - 1] != TAG_NUM || lc_tag[i] != TAG_NUM {
+                let i = local_base.saturating_add(ins.arg as usize);
+                if sp <= sp_base || i >= lp || st_tag[sp - 1] != TAG_NUM || lc_tag[i] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] /= lc_num[i];
             }
             FastTag::RemLocal => {
-                let i = ins.arg as usize;
-                if sp == 0 || i >= lp || st_tag[sp - 1] != TAG_NUM || lc_tag[i] != TAG_NUM {
+                let i = local_base.saturating_add(ins.arg as usize);
+                if sp <= sp_base || i >= lp || st_tag[sp - 1] != TAG_NUM || lc_tag[i] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] %= lc_num[i];
             }
             FastTag::Add => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
                 st_num[sp - 1] += st_num[sp];
             }
             FastTag::Sub => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
                 st_num[sp - 1] -= st_num[sp];
             }
             FastTag::Mul => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
                 st_num[sp - 1] *= st_num[sp];
             }
             FastTag::Div => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
                 st_num[sp - 1] /= st_num[sp];
             }
             FastTag::Rem => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
                 st_num[sp - 1] %= st_num[sp];
             }
             FastTag::LoadLocal => {
-                let i = ins.arg as usize;
+                let i = local_base.saturating_add(ins.arg as usize);
                 if i >= lp || sp >= STACK_CAP {
                     break None;
                 }
@@ -620,7 +562,7 @@ fn run_ops(
                 sp += 1;
             }
             FastTag::BindLocal => {
-                if sp == 0 || lp >= LOCALS_CAP {
+                if sp <= sp_base || lp >= LOCALS_CAP {
                     break None;
                 }
                 sp -= 1;
@@ -645,7 +587,8 @@ fn run_ops(
                 lp += 1;
             }
             FastTag::DropLocal => {
-                if lp == 0 {
+                let min_lp = if fp > 0 { frames[fp - 1].lp } else { 0 };
+                if lp <= min_lp {
                     break None;
                 }
                 lp -= 1;
@@ -801,39 +744,39 @@ fn run_ops(
                 sp += 1;
             }
             FastTag::Floor => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] = st_num[sp - 1].floor();
             }
             FastTag::Ceil => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] = st_num[sp - 1].ceil();
             }
             FastTag::Round => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] = stdlib::js_round(st_num[sp - 1]);
             }
             FastTag::Max => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
                 st_num[sp - 1] = stdlib::js_max(st_num[sp - 1], st_num[sp]);
             }
             FastTag::Min => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
                 st_num[sp - 1] = stdlib::js_min(st_num[sp - 1], st_num[sp]);
             }
             FastTag::ToString => {
-                if sp == 0 {
+                if sp <= sp_base {
                     break None;
                 }
                 match st_tag[sp - 1] {
@@ -872,7 +815,7 @@ fn run_ops(
                 }
             }
             FastTag::ConcatStr => {
-                if sp == 0 {
+                if sp <= sp_base {
                     break None;
                 }
                 let Some(sb) = env
@@ -933,7 +876,7 @@ fn run_ops(
                 }
             }
             FastTag::ConcatNum => {
-                if sp < 2 {
+                if sp < sp_base + 2 {
                     break None;
                 }
                 sp -= 1;
@@ -997,7 +940,7 @@ fn run_ops(
                 }
             }
             FastTag::Concat => {
-                if sp < 2 {
+                if sp < sp_base + 2 {
                     break None;
                 }
                 sp -= 1;
@@ -1068,7 +1011,7 @@ fn run_ops(
                 }
             }
             FastTag::Le => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
@@ -1080,7 +1023,7 @@ fn run_ops(
                 };
             }
             FastTag::Lt => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
@@ -1092,7 +1035,7 @@ fn run_ops(
                 };
             }
             FastTag::Ge => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
@@ -1104,7 +1047,7 @@ fn run_ops(
                 };
             }
             FastTag::Gt => {
-                if sp < 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
+                if sp < sp_base + 2 || st_tag[sp - 1] != TAG_NUM || st_tag[sp - 2] != TAG_NUM {
                     break None;
                 }
                 sp -= 1;
@@ -1132,7 +1075,7 @@ fn run_ops(
                 }
             }
             FastTag::JumpIfFalse => {
-                if sp == 0 || st_tag[sp - 1] != TAG_BOOL {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_BOOL {
                     break None;
                 }
                 sp -= 1;
@@ -1154,7 +1097,10 @@ fn run_ops(
                 }
             }
             FastTag::Eq | FastTag::Ne => {
-                if sp < 2 || st_tag[sp - 1] != st_tag[sp - 2] || st_tag[sp - 1] == TAG_SBUF {
+                if sp < sp_base + 2
+                    || st_tag[sp - 1] != st_tag[sp - 2]
+                    || st_tag[sp - 1] == TAG_SBUF
+                {
                     break None;
                 }
                 sp -= 1;
@@ -1191,13 +1137,13 @@ fn run_ops(
                 sp += 1;
             }
             FastTag::Not => {
-                if sp == 0 || st_tag[sp - 1] != TAG_BOOL {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_BOOL {
                     break None;
                 }
                 st_num[sp - 1] = if st_num[sp - 1] == 0.0 { 1.0 } else { 0.0 };
             }
             FastTag::Neg => {
-                if sp == 0 || st_tag[sp - 1] != TAG_NUM {
+                if sp <= sp_base || st_tag[sp - 1] != TAG_NUM {
                     break None;
                 }
                 st_num[sp - 1] = -st_num[sp - 1];
@@ -1221,7 +1167,7 @@ fn run_ops(
                 sp += 1;
             }
             FastTag::Pop => {
-                if sp == 0 {
+                if sp <= sp_base {
                     break None;
                 }
                 sp -= 1;
@@ -1232,7 +1178,121 @@ fn run_ops(
                     sbuf_active = false;
                 }
             }
+            FastTag::CallFn => {
+                if fp >= FN_DEPTH_CAP {
+                    break None;
+                }
+                if sbuf_active {
+                    let Ok(s) = std::str::from_utf8(&sbuf[..slen]) else {
+                        break None;
+                    };
+                    let Some(slot) = st_tag[..sp].iter().position(|&t| t == TAG_SBUF) else {
+                        break None;
+                    };
+                    st_tag[slot] = TAG_VAL;
+                    st_val[slot] = Some(Value::str(s));
+                    st_mask |= 1u32 << slot;
+                    sbuf_active = false;
+                }
+                let (c_idx, c_end, c_base, c_end_byte, arity, next_fn) =
+                    if let Some(spans) = fn_spans {
+                        let Some(&span) = spans.get(ins.arg as usize) else {
+                            break None;
+                        };
+                        (
+                            span.start as usize,
+                            span.end as usize,
+                            0,
+                            0,
+                            span.arity as usize,
+                            u32::MAX,
+                        )
+                    } else if let Some(at) = jump_map {
+                        let fn_idx = ins.arg;
+                        if fn_idx >= cur_fn || fn_idx as usize >= env.plan.fn_count() {
+                            break None;
+                        }
+                        let row = env.plan.fn_row(exact_plan::FnsId(fn_idx));
+                        if !row.value {
+                            break None;
+                        }
+                        let code = env.plan.shared(row.body);
+                        let Some((_, c_base)) = Constants::for_code(env, code) else {
+                            break None;
+                        };
+                        let c_end_byte = c_base + code.len();
+                        let Some(c_idx) = at.get(c_base).and_then(|v| v.checked_sub(1)) else {
+                            break None;
+                        };
+                        let Some(c_end) = at.get(c_end_byte).and_then(|v| v.checked_sub(1)) else {
+                            break None;
+                        };
+                        if c_idx >= c_end || c_end as usize > ops.len() {
+                            break None;
+                        }
+                        (
+                            c_idx as usize,
+                            c_end as usize,
+                            c_base,
+                            c_end_byte,
+                            row.arity as usize,
+                            fn_idx,
+                        )
+                    } else {
+                        break None;
+                    };
+                let Some(new_local_base) = local_base.checked_add(ins.arg1 as usize) else {
+                    break None;
+                };
+                if new_local_base.checked_add(arity) != Some(lp) {
+                    break None;
+                }
+                frames[fp] = FastFrame {
+                    idx,
+                    end_idx,
+                    base,
+                    end_byte,
+                    local_base,
+                    sp_base,
+                    lp,
+                    cur_fn,
+                };
+                fp += 1;
+                idx = c_idx;
+                end_idx = c_end;
+                base = c_base;
+                end_byte = c_end_byte;
+                local_base = new_local_base;
+                sp_base = sp;
+                cur_fn = next_fn;
+            }
             FastTag::Return => {
+                if fp > 0 {
+                    fp -= 1;
+                    let f = frames[fp];
+                    if lp != f.lp {
+                        break None;
+                    }
+                    if sp == sp_base {
+                        if sp >= STACK_CAP {
+                            break None;
+                        }
+                        st_tag[sp] = TAG_VAL;
+                        st_val[sp] = Some(Value::Unit);
+                        st_mask |= 1u32 << sp;
+                        sp += 1;
+                    } else if sp != sp_base + 1 {
+                        break None;
+                    }
+                    idx = f.idx;
+                    end_idx = f.end_idx;
+                    base = f.base;
+                    end_byte = f.end_byte;
+                    local_base = f.local_base;
+                    sp_base = f.sp_base;
+                    cur_fn = f.cur_fn;
+                    continue;
+                }
                 break Some(if sp == 0 {
                     Value::Unit
                 } else {
@@ -1267,38 +1327,4 @@ fn run_ops(
         clear_vals(lc_val, lc_mask);
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use exact_plan::asm::Asm;
-    use exact_plan::builder::PlanBuilder;
-    use exact_plan::{Opcode, TypeKind};
-
-    #[test]
-    fn fast_compiler_refuses_call_fn_as_unsupported() {
-        let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
-        let num = b.primitive(TypeKind::Number);
-        let mut leaf = Asm::new();
-        leaf.number(7.0);
-        let f0 = b.fn_row(0, true, &leaf.finish());
-        let mut caller = Asm::new();
-        caller.call_fn(f0, 0);
-        let code = b.code(caller);
-        b.derive("d", num, code);
-        let plan = b.finish().unwrap();
-
-        let ins = crate::machine::Instruction {
-            op: Opcode::CallFn,
-            pc: 0,
-            args: [0, 0, 0],
-            number: 0.0,
-        };
-        assert_eq!(
-            FastOp::from_instruction(&ins, &plan).tag,
-            FastTag::Unsupported
-        );
-        assert!(FastProg::compile(plan.shared(code), &plan, MAX_FAST_OPS).is_none());
-    }
 }

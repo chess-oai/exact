@@ -1,7 +1,10 @@
 //! A package's decoded file, charged to the raster cache, and read while the
 //! file is the one the package wrote.
 use super::{png_decode, workers::Backend, Bitmap};
-use exact_raster::{Crop, DecodeCost, Demand, Metadata, Priority, RasterKey, ViewKey};
+use crate::picker::AppFileStamp;
+use exact_raster::{
+    Crop, DecodeCost, Demand, Metadata, Priority, RasterKey, RasterSession, ViewKey,
+};
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, Weak};
@@ -30,38 +33,138 @@ impl PublishedImage {
 #[derive(Clone)]
 pub(super) struct Published {
     demand: Demand,
-    stamp: Stamp,
+    stamp: AppFileStamp,
     pixels: Weak<Bitmap>,
 }
 
 pub(super) type Files = Mutex<BTreeMap<u64, BTreeMap<String, Published>>>;
 
-/// A file's length and modification time.
-type Stamp = (u64, std::time::SystemTime);
-
 /// Read without opening the file: an open of a file just written waits on a
 /// virus scan on Windows (9 ms a capture's pair on the NucBox), and a link
 /// put in its place has stamps of its own.
-fn stamp(name: &str) -> Option<Stamp> {
-    let metadata = std::fs::symlink_metadata(crate::picker::resolve(name)?).ok()?;
-    Some((metadata.len(), metadata.modified().ok()?))
+fn stamp(name: &str) -> Option<AppFileStamp> {
+    crate::picker::stamp(name)
 }
 
 /// The cached pixels published for `name` in image `generation`, while its
-/// file still has the length and modification time it had when the package
-/// published it: a file replaced or deleted since is read as it is. One
-/// `stat`, so a reader takes them as it asks, with no worker's turn; a
-/// rewrite that keeps both (a restored modification time, or one within a
-/// FAT volume's two-second step) is not told apart.
-pub(super) fn current(files: &Files, generation: u64, name: &str) -> Option<Demand> {
+/// file still has the stamp it had when the package published it: a file
+/// replaced or deleted since is evicted immediately and read as it is.
+pub(super) fn current(
+    files: &Files,
+    session: &RasterSession,
+    generation: u64,
+    name: &str,
+) -> Option<Demand> {
     if !name.starts_with("app:/") {
         return None;
     }
     let published = (files.lock().unwrap().get(&generation))
         .and_then(|files| files.get(name))
         .cloned()?;
-    (published.pixels.strong_count() > 0 && stamp(name)? == published.stamp)
-        .then_some(published.demand)
+    if published.pixels.strong_count() > 0 && stamp(name) == Some(published.stamp) {
+        return Some(published.demand);
+    }
+    let mut all = files.lock().unwrap();
+    if let Some(entries) = all.get_mut(&generation) {
+        if entries
+            .get(name)
+            .is_some_and(|p| p.demand.key == published.demand.key)
+        {
+            entries.remove(name);
+            if entries.is_empty() {
+                all.remove(&generation);
+            }
+        }
+    }
+    drop(all);
+    let key = published.demand.key;
+    session.forget_source(key.source, key.generation);
+    None
+}
+
+/// Drop any published pixels for `(generation, name)` whose stamp no longer matches `current`.
+pub(super) fn forget_if_stale(
+    files: &Files,
+    session: &RasterSession,
+    generation: u64,
+    name: &str,
+    current: Option<AppFileStamp>,
+) {
+    let removed = {
+        let mut all = files.lock().unwrap();
+        let stale = all
+            .get(&generation)
+            .and_then(|entries| entries.get(name))
+            .is_some_and(|p| p.pixels.strong_count() == 0 || Some(p.stamp) != current);
+        let key = if stale {
+            all.get_mut(&generation)
+                .and_then(|entries| entries.remove(name))
+                .map(|p| p.demand.key)
+        } else {
+            None
+        };
+        if all.get(&generation).is_some_and(BTreeMap::is_empty) {
+            all.remove(&generation);
+        }
+        key
+    };
+    if let Some(key) = removed {
+        session.forget_source(key.source, key.generation);
+    }
+}
+
+/// Evict published pixels for `generation` whose files changed or vanished,
+/// or every untaken publication when `drop_all` is set at a host rest.
+pub(super) fn prune(files: &Files, session: &RasterSession, generation: u64, drop_all: bool) {
+    if drop_all {
+        let gone: Vec<_> = files
+            .lock()
+            .unwrap()
+            .remove(&generation)
+            .into_iter()
+            .flat_map(|entries| entries.into_values().map(|p| p.demand.key))
+            .collect();
+        for key in gone {
+            session.forget_source(key.source, key.generation);
+        }
+        return;
+    }
+    let snapshot: Vec<_> = {
+        let mut all = files.lock().unwrap();
+        let Some(entries) = all.get_mut(&generation) else {
+            return;
+        };
+        entries.retain(|_, entry| entry.pixels.strong_count() > 0);
+        entries
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.demand.key, entry.stamp))
+            .collect()
+    };
+    let stale: Vec<_> = snapshot
+        .into_iter()
+        .filter(|(name, _, at)| stamp(name) != Some(*at))
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    let mut gone = Vec::with_capacity(stale.len());
+    {
+        let mut all = files.lock().unwrap();
+        if let Some(entries) = all.get_mut(&generation) {
+            for (name, key, _) in stale {
+                if entries.get(&name).is_some_and(|p| p.demand.key == key) {
+                    entries.remove(&name);
+                }
+                gone.push(key);
+            }
+            if entries.is_empty() {
+                all.remove(&generation);
+            }
+        }
+    }
+    for key in gone {
+        session.forget_source(key.source, key.generation);
+    }
 }
 
 /// The receiver for one generation's file publications. Package workers hold it weakly.

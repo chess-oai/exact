@@ -39,8 +39,8 @@ function installMidi({ log, origin, deliver, nav = globalThis.navigator, now = (
   /** The latest note-on timestamp handed for each output, channel and note, and the latest timestamp handed to each output:
    * a note-off or Stop sent at a boot is stamped no earlier. */
   const sounding = new Map(), latest = new Map();
-  /** The note-ons handed in about the last second, by id. The runner takes back only what its own clock has not seen
-   * handed, so a retraction that finds one here lost a race with the hold: the note's off is sent instead, after it. */
+  /** Handed note-ons kept until a paired note-off is sent, by id. The runner takes back only what its own clock has not
+   * seen handed, so a retraction that finds one here lost a race with the hold: the note's off is sent instead, after it. */
   const handedOns = new Map();
   const list = map => [...(map?.values?.() ?? [])].map(p => ({ id: String(p.id), name: p.name ?? '', manufacturer: p.manufacturer ?? '', state: p.state === 'disconnected' ? 'disconnected' : 'connected' }));
   function report() {
@@ -96,15 +96,18 @@ function installMidi({ log, origin, deliver, nav = globalThis.navigator, now = (
     clearTimeout(timer); timer = null;
     const t = now() - origin();
     while (held.length && held[0].at - HOLD <= t) {
-      const m = held.shift(), output = access?.outputs?.get?.(m.output);
+      const m = held.shift(), output = access?.outputs?.get?.(m.output), stamp = origin() + m.at;
+      const isOff = (m.data[0] & 0xf0) === 0x80 || ((m.data[0] & 0xf0) === 0x90 && m.data[2] === 0);
+      if (isOff) {
+        const ch = m.data[0] & 0x0f, note = m.data[1];
+        for (const [id, on] of handedOns) if (on.output === m.output && (on.data[0] & 0x0f) === ch && on.data[1] === note && on.stamp <= stamp) handedOns.delete(id);
+      }
       if (!output || output.state === 'disconnected') { log(`midi: ${m.output} is not connected; message ${m.id} not sent`); continue; }
       if (t > m.at) late++;
-      const stamp = origin() + m.at;
       latest.set(m.output, Math.max(latest.get(m.output) ?? stamp, stamp));
       if ((m.data[0] & 0xf0) === 0x90 && m.data[2] > 0) {
         const key = `${m.output} ${m.data[0] & 0x0f} ${m.data[1]}`;
         sounding.set(key, Math.max(sounding.get(key) ?? stamp, stamp));
-        if (handedOns.size >= 64) for (const [id, on] of handedOns) if (on.stamp < now() - 1000) handedOns.delete(id);
         handedOns.set(m.id, { output: m.output, data: m.data, stamp });
       }
       try { output.send(m.data, stamp); } catch (e) { log(`midi: message ${m.id} not sent: ${e.message}`); }
@@ -127,6 +130,7 @@ function installMidi({ log, origin, deliver, nav = globalThis.navigator, now = (
       const after = note ? sounding.get(`${m.output} ${s & 0x0f} ${n}`) : latest.get(m.output);
       try { output.send(m.data, Math.max(now(), after ?? -Infinity)); } catch (e) { log(`midi: message ${m.id} not sent: ${e.message}`); }
     }
+    handedOns.clear();
   }
   const handlers = {
     send(op) {

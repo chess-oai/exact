@@ -367,9 +367,12 @@ fn write_json<D: DataSource>(
     if object.len() > 1 {
         object.push(',');
     }
-    object.push_str("\"navigation\":{\"url\":");
-    exact_runner::json::quote(location, &mut object);
-    object.push_str(&format!("}},\"exit\":{}}}\n", outcome.json()));
+    let mut tail = String::from("{\"navigation\":{\"url\":");
+    exact_runner::json::quote(location, &mut tail);
+    tail.push_str(&format!("}},\"exit\":{}}}", outcome.json()));
+    let tail = exact_runner::agent::mask_passwords(&host.runner, Vec::new(), tail);
+    object.push_str(&tail[1..]);
+    object.push('\n');
     out.write_all(object.as_bytes()).map_err(Stop::Failed)?;
     out.flush().map_err(Stop::Failed)
 }
@@ -388,4 +391,37 @@ pub(crate) fn before_boot(json: bool, outcome: &Outcome) -> u8 {
         crate::term::diagnostic(format_args!("{line}"));
     }
     outcome.status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_json_masks_navigation_url_matching_live_password() {
+        let plan = contract::compile(
+            r#"component App
+  view
+    column
+      input type="password" value="/secret-loc"
+"#,
+        )
+        .unwrap();
+        let host = Host::boot(plan, (), Mode::Inline, 80, 24).unwrap();
+        let outcome = Outcome {
+            status: 0,
+            reason: crate::ending::Reason::Settled,
+            head: None,
+            message: None,
+        };
+        let mut masked = Vec::new();
+        assert!(write_json(&host, &mut masked, "/secret-loc", &outcome).is_ok());
+        let masked: serde_json::Value = serde_json::from_slice(&masked).unwrap();
+        assert_eq!(masked["navigation"]["url"], "•••");
+
+        let mut plain = Vec::new();
+        assert!(write_json(&host, &mut plain, "/public", &outcome).is_ok());
+        let plain: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(plain["navigation"]["url"], "/public");
+    }
 }

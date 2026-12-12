@@ -9,19 +9,25 @@ import UIKit
 /// while no one asks, so an idle app gets no callbacks. Users: the session's
 /// motion, timers and canvases (`Frames`), a list's smooth correction
 /// (`OffsetDriver`), a navigation transition's reveal, the scroll pump's
-/// owed work, deferred heavy leaves, live SVG filters, a textarea's
+/// owed work on iOS and tvOS 17, deferred heavy leaves, live SVG filters, a textarea's
 /// `resize` drag, a native view's picture while its box resizes. Press feedback eases
 /// on the render server and needs none. A development session's
 /// `FrameSampler` (LLP 1079) keeps its own link: it measures the cadence
 /// the display delivers, which must not be the clock's own callbacks or
 /// change with the rate the clock asks for.
 /// It asks for the highest rate any user is asking for. Users tick in the
-/// order they gave (`Order`), the session's frame first.
+/// order they gave (`Order`): an aligned fill, then the session's frame.
 package final class FrameClock: NSObject {
     package static let shared = FrameClock()
 
-    /// A correction moves the port before the reveal and the pump read it.
-    package enum Order: Int { case session, offsetDriver, navigationReveal, scroll, heavyLeaves, svgFilter, resizeGrip, stage, nativeResize, keysCover }
+    /// A user's raw value is its bit in `asking`, which Frame Health reports from bit 40 of a row's flags
+    /// (`docs/contract-for-agents.md`), so a new user goes last. Users tick in this order, a correction moving the
+    /// port before the reveal and the pump read it, after an aligned fill, which lands first.
+    package enum Order: Int {
+        case session, offsetDriver, navigationReveal, scroll, heavyLeaves, svgFilter, resizeGrip, stage, nativeResize, keysCover, hoverFollow, fillAlign
+        /// Where the user ticks in a frame
+        var turn: Int { self == .fillAlign ? -1 : rawValue }
+    }
 
     private final class User {
         weak var owner: AnyObject?
@@ -45,7 +51,7 @@ package final class FrameClock: NSObject {
 
     var running: Bool { link.map { !$0.isPaused } ?? false }
     /// Bit `Order.rawValue` of each user asking for frames now
-    var asking: UInt64 { users.values.reduce(0) { $1.owner == nil ? $0 : $0 | 1 << UInt64($1.order.rawValue) } }
+    package var asking: UInt64 { users.values.reduce(0) { $1.owner == nil ? $0 : $0 | 1 << UInt64($1.order.rawValue) } }
     package func wants(_ owner: AnyObject) -> Bool { users[ObjectIdentifier(owner)]?.owner != nil }
 
     /// Main thread only. `owner` takes frames at `rate` until `drop` or its
@@ -120,8 +126,7 @@ package final class FrameClock: NSObject {
     /// One frame: each user in order. A user may drop itself or another, or
     /// ask anew, during it; one dropped before its turn does not tick.
     func fire(_ link: CADisplayLink) {
-        RevealFrameClock.shared.noteDeadline(link.targetTimestamp)
-        let order = self.order ?? users.sorted { ($0.value.order.rawValue, $0.key.hashValue) < ($1.value.order.rawValue, $1.key.hashValue) }.map(\.key)
+        let order = self.order ?? users.sorted { ($0.value.order.turn, $0.key.hashValue) < ($1.value.order.turn, $1.key.hashValue) }.map(\.key)
         self.order = order
         for key in order {
             guard let user = users[key], user.owner != nil else { continue }

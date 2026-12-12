@@ -798,3 +798,147 @@ test('D7a: observed events (img load, exactPage) run as app while page shows and
   expect(result.hiddenHolds).toBe(0);
   expect(result.hiddenErr?.[0]).toBe('NotAllowedError');
 });
+
+test('D7a (#710): JS target refuses hidden-page window-showing commands from tool timers, background actions, and cold calls', async () => {
+  const result = await inPage(async () => {
+    const rt = await import('/host/web-js/rt.js');
+    const { tools } = await import('/host/web-js/calls.js');
+    const { page } = await import('/host/web-js/facts.js');
+    rt.clock.agent = true;
+    const field = document.createElement('input');
+    field.id = 'field';
+    document.body.append(field);
+    const ran = [];
+    rt.useCommands({
+      focus: () => id => {
+        if (id == null) ran.push('window:focus');
+        else {
+          ran.push(`el:focus:${id}`);
+          document.getElementById(id)?.focus();
+        }
+      },
+      reload: () => id => ran.push(id == null ? 'window:reload' : `frame:reload:${id}`),
+      relaunch: () => () => ran.push('window:relaunch'),
+      panel: () => () => ran.push('window:panel'),
+      openDevTools: () => id => ran.push(`window:devtools:${id}`),
+    });
+    page({ pg: [['visibilityState']] });
+    rt.mount(() => {
+      const pg = rt.res('pg', 'exactPage', () => [], undefined, undefined, ['s'], '');
+      pg();
+    });
+    tools({
+      arm: [() => rt.act(() => {
+        rt.every(50, () => rt.commit(() => {
+          rt.C('focus', []);
+          rt.C('focus', ['field']);
+          rt.C('reload', []);
+          rt.C('relaunch', []);
+          rt.C('panel', []);
+          rt.C('openDevTools', ['frame']);
+        }, 'tool timer'), true, 'bring');
+      }), {}, 'writes', [false, false, true], 'Arm timer.'],
+      showNow: [() => rt.act(() => {
+        rt.C('focus', []);
+      }), {}, 'writes', [false, false, true], 'Show now.'],
+    });
+
+    // 1. Tool arms a timer, call ends, page hides, timer fires bare focus() and other window commands.
+    const { call } = exact.calls.call({ tool: 'arm' });
+    for (let i = 0; i < 16; i++) await Promise.resolve();
+    const armOutcome = exact.calls.called(call).outcome;
+    exact.page.prefer({ 'visibility-state': 'hidden' });
+    rt.advance(50, false);
+    const ranAfterToolTimer = [...ran];
+
+    // 2. Background action on a hidden page refuses bare focus() and window commands, keeps element focus and frame reload.
+    rt.Origin.as(rt.Origin.backgroundAction(0), () => rt.commit(() => {
+      rt.C('focus', []);
+      rt.C('focus', ['field']);
+      rt.C('reload', []);
+      rt.C('reload', ['frame']);
+      rt.C('relaunch', []);
+    }, 'bg hidden'));
+    const ranAfterBg = [...ran];
+
+    // 3. Cold hidden call records `focus` in `skipped` AND logs hidden-page refusal.
+    const cold = exact.calls.call({ tool: 'showNow', cold: true, hidden: true });
+    for (let i = 0; i < 16; i++) await Promise.resolve();
+    const coldReceipt = exact.calls.called(cold.call);
+
+    // 4. Person and device causes are still allowed bare focus() on a hidden page.
+    rt.Origin.as(rt.Origin.person(), () => rt.commit(() => rt.C('focus', []), 'person hidden'));
+    rt.Origin.as(rt.Origin.device(), () => rt.commit(() => rt.C('focus', []), 'device hidden'));
+
+    return {
+      armOutcome,
+      ranAfterToolTimer,
+      ranAfterBg,
+      ranFinal: ran,
+      coldReceipt,
+      toolHiddenFocus: rt.journal.filter(l => l.includes('focus: refused: hidden page (tool call)')).length,
+      toolHiddenReload: rt.journal.filter(l => l.includes('reload: refused: hidden page (tool call)')).length,
+      toolHiddenRelaunch: rt.journal.filter(l => l.includes('relaunch: refused: hidden page (tool call)')).length,
+      toolHiddenPanel: rt.journal.filter(l => l.includes('panel: refused: hidden page (tool call)')).length,
+      toolHiddenDevtools: rt.journal.filter(l => l.includes('openDevTools: refused: hidden page (tool call)')).length,
+      bgHiddenFocus: rt.journal.filter(l => l.includes('focus: refused: hidden page (background action)')).length,
+      bgHiddenRelaunch: rt.journal.filter(l => l.includes('relaunch: refused: hidden page (background action)')).length,
+    };
+  });
+  expect(result.armOutcome).toBe('ok');
+  expect(result.ranAfterToolTimer).toEqual([]);
+  expect(result.ranAfterBg).toEqual(['el:focus:field', 'frame:reload:frame']);
+  expect(result.ranFinal).toEqual(['el:focus:field', 'frame:reload:frame', 'window:focus', 'window:focus']);
+  expect(result.coldReceipt.skipped).toEqual(['focus']);
+  expect(result.toolHiddenFocus).toBe(2); // timer + cold call
+  expect(result.toolHiddenReload).toBe(1);
+  expect(result.toolHiddenRelaunch).toBe(1);
+  expect(result.toolHiddenPanel).toBe(1);
+  expect(result.toolHiddenDevtools).toBe(1);
+  expect(result.bgHiddenFocus).toBe(1);
+  expect(result.bgHiddenRelaunch).toBe(1);
+});
+
+test('D7a (#710): JS target cold --call URL boots hidden under tool cause so startup timers cannot show the window', async () => {
+  const page = await browser.newPage();
+  try {
+    await page.goto(new URL('/?agent=1&coldCall=1', server.url).href);
+    const result = await page.evaluate(async () => {
+      const rt = await import('/host/web-js/rt.js');
+      const { tools } = await import('/host/web-js/calls.js');
+      const { page } = await import('/host/web-js/facts.js');
+      const ran = [];
+      rt.useCommands({ focus: () => id => ran.push(id == null ? 'window:focus' : `el:${id}`) });
+      page({ pg: [['visibilityState']] });
+      let pg;
+      rt.mount(() => {
+        pg = rt.res('pg', 'exactPage', () => [], undefined, undefined, { visibilityState: 's' }, ['']);
+        pg();
+        rt.every(5, () => rt.commit(() => rt.C('focus', []), 'startup bring'), true, 'bring');
+      });
+      const bootVis = pg()?.[0] ?? null;
+      const reportedVis = exact.page.read()['visibility-state'];
+      tools({
+        nop: [() => rt.act(() => {}), {}, 'writes', [false, false, true], 'No-op.'],
+      });
+      const { call } = exact.calls.call({ tool: 'nop', cold: true, hidden: true });
+      for (let i = 0; i < 16; i++) await Promise.resolve();
+      const outcome = exact.calls.called(call).outcome;
+      rt.advance(5, false);
+      return {
+        bootVis,
+        reportedVis,
+        outcome,
+        ran,
+        refused: rt.journal.filter(l => l.includes('focus: refused: hidden page (tool call)')).length,
+      };
+    });
+    expect(result.bootVis).toBe('hidden');
+    expect(result.reportedVis).toBe('hidden');
+    expect(result.outcome).toBe('ok');
+    expect(result.ran).toEqual([]);
+    expect(result.refused).toBe(1);
+  } finally {
+    await page.close();
+  }
+});

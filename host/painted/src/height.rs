@@ -163,7 +163,7 @@ impl<D: DataSource> Host<D> {
             if let Some(id) = self.keys.remove(key) {
                 self.presented.remove(&id);
                 self.transformed_presented.remove(&id);
-                self.values.committed(id, |_| false);
+                self.values.replace(id);
             }
         }
         for key in &r.created {
@@ -197,14 +197,7 @@ impl<D: DataSource> Host<D> {
 
     fn layout_rows(&mut self) -> Result<bool, String> {
         let mut changed = self.layout_anchored()?;
-        let env = self.runner.kernel().arena().env();
-        let safe = self
-            .navigation
-            .bars
-            .window_safe
-            .unwrap_or([env.top, env.right, env.bottom, env.left]);
-        // The route's new frame determines how much of a safe-area band reaches it.
-        if changed && safe.iter().any(|&v| v > 0.0) && !self.navigation.bars.stacks.is_empty() {
+        if changed && !self.navigation.bars.stacks.is_empty() {
             // Clearance can change an intrinsically sized route's box and move
             // its edges again. Use the same bound as the UIKit cover delivery.
             for _ in 0..8 {
@@ -240,9 +233,10 @@ impl<D: DataSource> Host<D> {
             let (x, y) = self.runner.scroll_offset((!s.page).then_some(s.view));
             self.engine.set_scroll_offset(s.node, x, y);
         }
-        for (node, binding) in placed {
+        for &(node, binding) in &placed {
             self.engine.set_animation_timeline(node, binding);
         }
+        self.relower(placed.iter().map(|(node, _)| *node));
         Ok(changed)
     }
 

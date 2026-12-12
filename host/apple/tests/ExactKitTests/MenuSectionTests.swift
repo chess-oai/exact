@@ -341,4 +341,125 @@ final class MenuSectionTests: XCTestCase {
         XCTAssertEqual(first, ["# Your presets", "Fireball", "Comet", "—", "Pair"])
     }
     #endif
+
+    /// LLP 1021 D3 (#3815): a leading plain `text` row (or an `aria-labelledby`
+    /// child) on a `role="menu"` popover titles the native menu instead of
+    /// collapsing it into a painted popover. A second text, trailing text,
+    /// interactive text, or non-menu row fails `menuShaped` with a clear
+    /// diagnostic naming the row, and role-less popovers stay unaffected.
+    func testALeadingPlainTextTitlesARoleMenuAndOtherRowsExplainFallback() throws {
+        let session = ExactApp.shared.makeSession(label: "menu-leading-text")
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(size: CGSize(width: 400, height: 600)).error)
+        let p = session.presenter
+        #if os(iOS)
+        let frame = CGRect(x: 0, y: 0, width: 400, height: 600), root = UIViewController()
+        window = hostedWindowScene().map { UIWindow(windowScene: $0) } ?? UIWindow(frame: frame)
+        window.frame = frame
+        window.rootViewController = root
+        p.viewport.frame = window.bounds
+        root.view.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        #else
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 600), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        p.viewport.frame = NSRect(x: 0, y: 0, width: 400, height: 600)
+        window.contentView = p.viewport
+        #endif
+        p.apply(wireBatch([
+            ["op": "create", "id": 501, "kind": "button", "props": ["popovertarget": "account"]],
+            ["op": "create", "id": 502, "kind": "view", "props": ["popover": "auto", "id": "account", "accessibilityRole": "menu"]],
+            ["op": "create", "id": 503, "kind": "text", "props": ["text": "alice@example.com"]],
+            ["op": "create", "id": 504, "kind": "button", "handlers": ["press"], "props": ["popovertarget": "account", "popovertargetaction": "hide"]],
+            ["op": "create", "id": 514, "kind": "text", "props": ["text": "Settings"]],
+            ["op": "create", "id": 505, "kind": "button", "handlers": ["press"], "props": ["popovertarget": "account", "popovertargetaction": "hide"]],
+            ["op": "create", "id": 515, "kind": "text", "props": ["text": "Sign Out"]],
+            ["op": "create", "id": 520, "kind": "view"],
+            ["op": "children", "id": 504, "ids": [514]],
+            ["op": "children", "id": 505, "ids": [515]],
+            ["op": "children", "id": 502, "ids": [503, 504, 505]],
+            ["op": "children", "id": 520, "ids": [501, 502]],
+            ["op": "roots", "ids": [520]],
+            ["op": "frame", "id": 520, "x": 0.0, "y": 0.0, "w": 400.0, "h": 600.0],
+            ["op": "frame", "id": 501, "x": 20.0, "y": 20.0, "w": 100.0, "h": 40.0],
+            ["op": "frame", "id": 502, "x": 0.0, "y": 0.0, "w": 220.0, "h": 140.0],
+        ]))
+        let pop = try XCTUnwrap(p.views[502])
+        XCTAssertTrue(pop.menuShaped)
+        XCTAssertNil(pop.menuShapeIssue)
+        XCTAssertEqual(pop.menuTitle, "alice@example.com")
+        XCTAssertEqual(pop.menuRows.map(\.id), [504, 505])
+        #if os(iOS)
+        let invoker = try XCTUnwrap(p.views[501])
+        let button = try XCTUnwrap(invoker.subviews.compactMap { $0 as? MenuButton }.first)
+        XCTAssertEqual((button.menu?.children.first as? UIMenu)?.title, "alice@example.com")
+        #else
+        let lines = p.menus.menu(of: pop).items.map { $0.isSectionHeader ? "# " + $0.title : $0.title }
+        XCTAssertEqual(lines, ["# alice@example.com", "Settings", "Sign Out"])
+        #endif
+
+        // Dynamic update of the leading text updates the menu's title.
+        p.apply(wireBatch([["op": "props", "id": 503, "set": ["text": "bob@example.com"]]]))
+        XCTAssertTrue(pop.menuShaped)
+        XCTAssertEqual(pop.menuTitle, "bob@example.com")
+        #if os(iOS)
+        let updatedButton = try XCTUnwrap(invoker.subviews.compactMap { $0 as? MenuButton }.first)
+        XCTAssertEqual((updatedButton.menu?.children.first as? UIMenu)?.title, "bob@example.com")
+        #else
+        XCTAssertEqual(p.menus.menu(of: pop).items.first?.title, "bob@example.com")
+        #endif
+
+        // Empty or hidden leading text keeps the menu menu-shaped and falls back to aria-label.
+        p.apply(wireBatch([
+            ["op": "props", "id": 503, "set": ["text": ""]],
+            ["op": "props", "id": 502, "set": ["accessibilityLabel": "Account"]],
+        ]))
+        XCTAssertTrue(pop.menuShaped)
+        XCTAssertEqual(pop.menuTitle, "Account")
+
+        // `aria-labelledby` referencing a child excludes it from rows and titles the menu.
+        p.apply(wireBatch([
+            ["op": "props", "id": 503, "set": ["text": "Workspace", "id": "hdr"]],
+            ["op": "props", "id": 502, "set": ["accessibilityLabelledBy": "hdr"]],
+            ["op": "children", "id": 502, "ids": [504, 503, 505]],
+        ]))
+        XCTAssertTrue(pop.menuShaped)
+        XCTAssertEqual(pop.menuTitle, "Workspace")
+        XCTAssertEqual(pop.menuRows.map(\.id), [504, 505])
+
+        // Role-less popover with a leading text stays non-menu-shaped.
+        p.apply(wireBatch([
+            ["op": "props", "id": 502, "set": ["accessibilityRole": "", "accessibilityLabelledBy": ""]],
+            ["op": "children", "id": 502, "ids": [503, 504, 505]],
+        ]))
+        XCTAssertFalse(pop.menuShaped)
+
+        // Interactive leading text (press handler) is not a plain heading.
+        p.apply(wireBatch([
+            ["op": "props", "id": 502, "set": ["accessibilityRole": "menu"]],
+            ["op": "create", "id": 530, "kind": "text", "handlers": ["press"], "props": ["text": "Clickable"]],
+            ["op": "children", "id": 502, "ids": [530, 504, 505]],
+        ]))
+        XCTAssertFalse(pop.menuShaped)
+        XCTAssertTrue(pop.menuShapeIssue?.contains("interactive") == true, "\(pop.menuShapeIssue ?? "nil")")
+
+        // Leading text alone with no buttons is not menu-shaped.
+        p.apply(wireBatch([["op": "children", "id": 502, "ids": [503]]]))
+        XCTAssertFalse(pop.menuShaped)
+
+        // A second plain text row fails `menuShaped` and logs once to the session log.
+        p.apply(wireBatch([
+            ["op": "create", "id": 531, "kind": "text", "props": ["text": "Extra line"]],
+            ["op": "children", "id": 502, "ids": [503, 531, 504, 505]],
+        ]))
+        XCTAssertFalse(pop.menuShaped)
+        XCTAssertTrue(pop.menuShapeIssue?.contains("Extra line") == true, "\(pop.menuShapeIssue ?? "nil")")
+        let needle = "menu `account` paints as a popover instead of a native menu"
+        let journal = session.agent(#"{"op":"logs","since":0}"#)
+        XCTAssertTrue(journal.contains(needle) && journal.contains("Extra line"), "expected dev-log note naming Extra line, got: \(journal)")
+        let firstCount = journal.components(separatedBy: needle).count - 1
+        // Repeated batches with the same failing shape do not spam the log.
+        p.apply(wireBatch([["op": "props", "id": 514, "set": ["text": "Preferences"]]]))
+        XCTAssertEqual(session.agent(#"{"op":"logs","since":0}"#).components(separatedBy: needle).count - 1, firstCount)
+    }
 }

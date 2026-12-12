@@ -6,7 +6,7 @@
 // alone (LLP 1133.019.000 D4); `watch` shows what changed since a token.
 use photoLibraryStatus, photoChanges, copyPhotoAsset, addToPhotoLibrary, managePhotoSelection, PhotoLibraryStatus, PhotoAsset, PhotoAssetList, PhotoCopy, PhotoAdded, PhotoChanges from "@exact/photos"
 
-fn assetMeta(a: PhotoAsset): string = `${a.id}=${match a.contentVersion { case some(v) => v, case none => "none" }}/${match a.apple { case some(ap) => `${ap.hasAdjustments}/${match ap.modificationDate { case some(d) => `${d}`, case none => "none" }}/${match ap.adjustmentTimestamp { case some(d) => `${d}`, case none => "none" }}`, case none => "none" }}`
+fn assetMeta(a: PhotoAsset): string = `${a.id}=${match a.contentVersion { case some(v) => v, case none => "none" }}/${match a.apple { case some(ap) => `${ap.hasAdjustments}/${match ap.modificationDate { case some(d) => `${d}`, case none => "none" }}/${match ap.adjustmentTimestamp { case some(d) => `${d}`, case none => "none" }}`, case none => "none" }}/${match a.location { case some(l) => `${l.latitude};${l.longitude};${match l.altitude { case some(alt) => `${alt}`, case none => "none" }}`, case none => "none" }}`
 
 // Every page of the list, read by following its cursors.
 shape Paged

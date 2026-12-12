@@ -41,7 +41,7 @@ pub(super) struct Zooms {
     /// The kernel epoch whose zoomable containers have state.
     primed: Option<u64>,
     /// The zoomable containers in tree order, so parent writes settle first.
-    containers: Vec<ViewId>,
+    pub(super) containers: Vec<ViewId>,
     by: BTreeMap<ViewId, Zoom>,
     /// A first tap's press, waiting to learn whether a second tap comes.
     held: Option<HeldTap>,
@@ -277,6 +277,7 @@ impl<D: DataSource> Presenter<D> {
         for id in self.zooms.containers.clone() {
             self.settle_zoom(id, false);
         }
+        self.publish_scroll_zooms();
     }
 
     /// Container `id`'s range and a write, unless the reader holds it;
@@ -349,6 +350,7 @@ impl<D: DataSource> Presenter<D> {
         let Some(fit) = Fit::of(kernel, &node) else {
             self.brush.zoom.insert(id, to);
             self.rest_picture_zoom(id);
+            self.publish_scroll_offset(id);
             return false;
         };
         let key = node.key;

@@ -12,7 +12,8 @@
 // browser's do.
 import { coversPath } from './grant-admission.js';
 import { READ_BYTES, RESULT_LIMIT, parseReadRange, storageKey } from './storage-environment.js';
-import { applyHoverVerdict, carries, dragEvent, editableFieldAt, evaluateAt, hasTransferData, offerFromTransfer, stopPreGlueDropGuard } from './drag-in.js';
+import { applyHoverVerdict, carries, dragEvent, editableFieldAt, evaluateAt, fileInputAt, hasTransferData, offerFromTransfer, stopPreGlueDropGuard } from './drag-in.js';
+import { domIntrinsics } from './dom-intrinsics.js';
 import { captureLiftForDrop, currentLift, endLift } from './page-drag.js';
 import { EARLY_DOCS, collectPasted, pickedRecord, validDocLeaf, validPickedSize } from './load-once.js';
 const handles = new Map(); // n → FileSystemHandle
@@ -299,7 +300,7 @@ const STAT_DIR = { size: 0, isFile: false, isDirectory: true, modifiedMs: 0 };
  * refused (a native desktop answers `realpath`), and `copyFile` refused
  * except into an app file (`copyFile` below). A Rust source reaches it through storage-request.js, a
  * TypeScript one through `files`. */
-async function operate(op, path, bytes, scope, expect = null, range = null) {
+async function operate(op, path, bytes, scope, expect = null, range = null, readLimit = Infinity) {
   const spec = op === 'readRange' ? parseReadRange(range?.position, range?.length, expect != null ? { expect } : undefined) : null;
   if (op === 'copyFile') throw failure('fs.copyFile copies a document only into an app:/ path');
   if (op === 'rename') throw failure('fs.rename is not available on a document; read its bytes and write them');
@@ -321,7 +322,9 @@ async function operate(op, path, bytes, scope, expect = null, range = null) {
       case 'readFile': {
         const h = await entry(found);
         if (h.kind === 'directory') throw failure(`fs.readFile ${path}: it is a folder`, 'EISDIR');
-        return await (await h.getFile()).arrayBuffer();
+        const file = await h.getFile();
+        if (file.size > readLimit) throw failure(RESULT_LIMIT);
+        return await file.arrayBuffer();
       }
       case 'readRange': {
         const h = await entry(found);
@@ -357,6 +360,7 @@ async function operate(op, path, bytes, scope, expect = null, range = null) {
           if (now.lastModified !== expect.modifiedMs || now.size !== expect.size) throw failure(`document ECHANGED: ${path} changed on disk since it was read`, 'ECHANGED');
         }
         const h = found.entry ?? await found.folder.getFileHandle(found.name, { create: true });
+        if (h[commit]) return h[commit](bytes, op === 'appendFile');
         const w = await h.createWritable({ keepExistingData: op === 'appendFile' });
         try {
           if (op === 'appendFile') await w.seek((await h.getFile()).size);
@@ -410,14 +414,22 @@ async function documentFile(op, from) {
   } catch (e) { throw failed(op, from, e, true); }
 }
 
-function base64(bytes) { let text = ''; for (let i = 0; i < bytes.length; i += 16384) text += String.fromCharCode(...bytes.subarray(i, i + 16384)); return btoa(text); }
+/** A Rust read must fit the reply envelope before we encode it. */
+export function readReply(buffer) {
+  if (buffer.byteLength > READ_BYTES) throw failure(RESULT_LIMIT);
+  const bytes = new Uint8Array(buffer);
+  if (bytes.toBase64) return { base64: bytes.toBase64() };
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 16384) text += String.fromCharCode(...bytes.subarray(i, i + 16384));
+  return { base64: btoa(text) };
+}
 
 /** A storage request's operation (storage-request.js, a Rust source's). */
 async function run(op, args, bytes, scope) {
   const name = op.replace(/^fs\./, '');
   const range = name === 'readRange' ? { position: args.position, length: args.length } : null;
-  const value = await operate(name, args.path, bytes, scope, args.expect ?? null, range);
-  return value instanceof ArrayBuffer ? { base64: base64(new Uint8Array(value)) } : value;
+  const value = await operate(name, args.path, bytes, scope, args.expect ?? null, range, READ_BYTES);
+  return value instanceof ArrayBuffer ? readReply(value) : value;
 }
 
 /** `storage.fs` over documents for a TypeScript source under `scope`:
@@ -463,15 +475,19 @@ async function observe(path, recursive, scope, changed) {
 // can't be removed (InvalidModificationError). A file's `lastModified` changes
 // only when a write closes, later than the one it replaces, so a write that
 // expects what was read (`ECHANGED`) compares with something stable.
-function memoryFile(name, data = new Uint8Array()) {
-  let modified = Date.now(), snapshot = new File([data], name, { lastModified: modified });
+const commit = Symbol();
+function memoryFile(name, data = new Uint8Array(), download = false) {
+  let snapshot = new File([data], name, { lastModified: Date.now() });
   return { kind: 'file', name, async getFile() { return snapshot; },
-    async createWritable({ keepExistingData = false } = {}) {
-      let at = 0, next = keepExistingData ? new Uint8Array(await snapshot.arrayBuffer()) : new Uint8Array();
-      return { async seek(n) { at = n; }, async write(d) {
-        const b = new Uint8Array(await new Blob([d]).arrayBuffer()), out = new Uint8Array(Math.max(next.length, at + b.length));
-        out.set(next); out.set(b, at); next = out; at += b.length;
-      }, async close() { modified = Math.max(Date.now(), modified + 1); snapshot = new File([next], name, { lastModified: modified }); }, async abort() { next = new Uint8Array(); } };
+    [commit](bytes, append) {
+      const lastModified = Math.max(Date.now(), snapshot.lastModified + 1);
+      snapshot = new File(append ? [snapshot, bytes] : [bytes], name, { lastModified });
+      if (download) {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(snapshot); a.download = name; a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+      }
+      return null;
     },
     async queryPermission() { return 'granted'; } };
 }
@@ -500,16 +516,6 @@ function memoryFolder(name, files) {
     },
     async *entries() { for (const e of [...children]) yield e; },
     async queryPermission() { return 'granted'; } };
-}
-// A save where the browser has no picker (D2's "else D3's download"): a
-// handle whose every write, once closed, downloads under its name.
-function downloadFile(name) {
-  const file = memoryFile(name), writable = file.createWritable;
-  file.createWritable = async (options) => {
-    const w = await writable(options);
-    return { ...w, async close() { await w.close(); const a = document.createElement('a'); a.href = URL.createObjectURL(await file.getFile()); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60_000); } };
-  };
-  return file;
 }
 const bytesOf = (b64) => { const raw = atob(b64 ?? ''), out = new Uint8Array(raw.length); for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i); return out; };
 // The driver's files and folders (`{ name, bytes }`, `{ name, files: [{ path, bytes }] }`) as handles.
@@ -559,6 +565,12 @@ function entryHandle(entry, name = entry.name, directory = entry.isDirectory) {
 // binding (`capture`) before any handler of that step runs, and is the record the element hears. A release sends no
 // waiting `dragover`.
 const LAST_DROP_OUTCOME = Symbol.for('exact.lastDropOutcome');
+const DROP_RELEASE_ID = Symbol.for('exact.dropReleaseId');
+const noteDragFault = () => { const o = globalThis[LAST_DROP_OUTCOME]; if (o) o.faulted = true; };
+const setDropOutcome = (next) => {
+  if (globalThis[DROP_RELEASE_ID] && globalThis[LAST_DROP_OUTCOME]?.faulted) next.faulted = true;
+  return (globalThis[LAST_DROP_OUTCOME] = next);
+};
 let over = new Map(), last = null, at = null, tracking = false, frame = 0, offer = null, seen = 0, quiet = false, holding = false;
 const heard = new WeakMap(), hovering = new Set(), dropZones = new Set(); // hovering: WeakRef to `dragover` nodes; dropZones: WeakRef to `drop` nodes
 // Standing bound `dropAccept` refusals journaled once per node + message.
@@ -585,13 +597,19 @@ function taken(el, ev, answer, types = offer?.types ?? []) {
   e.exactLine = dragBinding(el)?.capture?.(e);
   return e;
 }
-const hasDropAccept = (el) => el.hasAttribute?.('data-dropaccept') === true;
-const hasReactiveDrop = (el) =>
-  el.hasAttribute?.('data-dropaccept') === true
-  || el.hasAttribute?.('data-dropreject') === true
-  || (el.hasAttribute?.('data-springload') === true && el.getAttribute?.('data-springload') !== 'false');
+const dom = () => domIntrinsics();
+const hasDropAccept = (el) => dom().hasAttr(el, 'data-dropaccept');
+const hasReactiveDrop = (el) => {
+  const { hasAttr, getAttr } = dom();
+  return hasAttr(el, 'data-dropaccept')
+    || hasAttr(el, 'data-dropreject')
+    || (hasAttr(el, 'data-springload') && getAttr(el, 'data-springload') !== 'false');
+};
 function retarget(target, evalResult = null) { return hear(crossings(target, evalResult)); }
-const canEnter = (el) => el.isConnected && dragBinding(el)?.allowed() && !retired.has(el) && !el.closest?.('[data-exiting]');
+const canEnter = (el) => {
+  const { isConnectedOf, closestOf } = dom();
+  return isConnectedOf(el) && dragBinding(el)?.allowed() && !retired.has(el) && !closestOf(el, '[data-exiting]');
+};
 // Take the end out of the tracker before dispatch, since a leave can itself retire a view.
 function close(visit, e, leave, retiring = false) {
   const el = visit.el;
@@ -607,10 +625,11 @@ function close(visit, e, leave, retiring = false) {
   if (!visit.entered) return;
   const binding = dragBinding(el);
   const fire = leave && binding?.kinds.get('dragleave');
-  const connected = retiring && el.isConnected;
+  const { isConnectedOf } = dom();
+  const connected = retiring && isConnectedOf(el);
   return () => {
-    if (fire && (connected || el.isConnected)) fire(e);
-    else binding?.retainLeave?.(false);
+    if (fire && (connected || isConnectedOf(el))) return fire(e);
+    binding?.retainLeave?.(false);
   };
 }
 function retireVisit(visit, e, leave) {
@@ -634,18 +653,27 @@ function retireDrags(el) {
 // An enter to an element an earlier handler made refuse goes nowhere and owes no leave.
 function hear(records) {
   let ranAny = false, threw = false, firstErr;
+  // Register pending leaves in `waiting` before running handlers so unmounting an enclosing
+  // drop zone during an inner `dragleave` lets `retireDrags` find and queue its owed leave (#2790).
+  for (const [kind, visit, e] of records) {
+    if (kind !== 'dragleave' || !visit.el || !e || visit.leaveAt) continue;
+    let drops = waiting.get(visit.el);
+    if (!drops) waiting.set(visit.el, drops = new Set());
+    drops.add(visit);
+    visit.leaveAt = e;
+  }
   for (const [kind, visit, e] of records) {
     const el = visit.el;
     if (!el) continue;
     try {
       if (kind === 'dragleave') {
         const end = close(visit, e, true);
-        if (end) { end(); ranAny = true; }
+        if (end) { if (end() === false) noteDragFault(); ranAny = true; }
       } else if (canEnter(el)) {
         const binding = dragBinding(el);
         visit.entered = true;
         binding.retainLeave?.(true);
-        binding.kinds.get(kind)?.(e);
+        if (binding.kinds.get(kind)?.(e) === false) noteDragFault();
         ranAny = true;
       } else if (over.get(el) === visit) over.delete(el);
     } catch (err) {
@@ -662,8 +690,9 @@ function crossings(target, evalResult = null, activeOffer = offer) {
   const was = over;
   const currentTypes = activeOffer?.types ?? [];
   const resolved = target ? (evalResult ?? evaluateAt(target, activeOffer, retired, logDropRefusal)) : { owner: null, verdict: 'cancel', rule: null, reject: [] };
+  const { parentNodeOf, isConnectedOf } = dom();
   const now = new Map(); // the innermost first, as the DOM's events bubble
-  for (let el = target; el; el = el.parentNode) {
+  for (let el = target; el; el = parentNodeOf(el)) {
     if (el.exactDrop) noteDropZone(el);
     if (!canEnter(el)) continue;
     if (hasDropAccept(el) && !(resolved.verdict === 'copy' && resolved.owner === el)) continue;
@@ -685,7 +714,7 @@ function crossings(target, evalResult = null, activeOffer = offer) {
     heard.delete(el);
     const leaveTypes = activeOffer ? currentTypes : visit.types;
     visit.types = leaveTypes;
-    if (!held.delete(el)) records.push(['dragleave', visit, el.isConnected ? taken(el, at, undefined, leaveTypes) : null]);
+    if (!held.delete(el)) records.push(['dragleave', visit, isConnectedOf(el) ? taken(el, at, undefined, leaveTypes) : null]);
   }
   return records;
 }
@@ -716,17 +745,18 @@ function noteDropZone(el) {
 // declares `dropAccept`, `dropReject`, or `springload` (LLP 1094.002 D2 stationary-hover invalidation).
 function owe() {
   if (frame || quiet || !(over.size || last)) return;
+  const { isConnectedOf } = dom();
   let hears = false;
   for (const ref of hovering) {
     const el = ref.deref();
     if (!el) hovering.delete(ref);
-    else hears ||= el.isConnected;
+    else hears ||= isConnectedOf(el);
   }
   if (!hears) {
     for (const ref of dropZones) {
       const el = ref.deref();
       if (!el) dropZones.delete(ref);
-      else if (el.isConnected && !retired.has(el) && hasReactiveDrop(el)) { hears = true; break; }
+      else if (isConnectedOf(el) && !retired.has(el) && hasReactiveDrop(el)) { hears = true; break; }
     }
   }
   if (hears) frame = requestAnimationFrame(look);
@@ -779,7 +809,9 @@ function holds(on) {
 function look() {
   frame = 0;
   if (!at || !(over.size || last)) return;
-  if (!holding && last && !last.deref()?.isConnected && performance.now() - seen > 1000) {
+  const { isConnectedOf, elementFromPointOf } = dom();
+  const lastEl = last?.deref();
+  if (!holding && last && !isConnectedOf(lastEl) && performance.now() - seen > 1000) {
     last = null;
     retarget(null);
     offer = null;
@@ -789,7 +821,7 @@ function look() {
   // Every record of the frame, its enters', its leaves' and its `dragover`s', is taken before any handler runs; a
   // handler's change is a later frame's. A point no element is under (a window that shrank under it) leaves the
   // chain empty until one is, while the browser's own target tells an exit.
-  const hit = document.elementFromPoint(at.clientX, at.clientY);
+  const hit = elementFromPointOf(document, at.clientX, at.clientY);
   const evalResult = hit ? evaluateAt(hit, offer, retired, logDropRefusal) : { owner: null, verdict: 'cancel', rule: null, reject: [] };
   const crossed = crossings(hit, evalResult);
   const taker = evalResult.verdict === 'copy' ? evalResult.owner : null, point = at, currentTypes = offer?.types ?? [];
@@ -801,7 +833,7 @@ function look() {
   for (const [el, e, record] of records) {
     if (!over.has(el) || held.has(el) || !canEnter(el) || heard.get(el) === record) continue;
     heard.set(el, record);
-    dragBinding(el)?.kinds.get('dragover')?.(e);
+    if (dragBinding(el)?.kinds.get('dragover')?.(e) === false) noteDragFault();
   }
   owe();
 }
@@ -809,9 +841,11 @@ const trustedHoverLift = (ev) => (ev.isTrusted !== false && !ev.exactProbe ? cur
 const trustedDropLift = (ev) => (ev.isTrusted !== false && !ev.exactProbe ? captureLiftForDrop() : null);
 
 function resumeHover() {
-  const owed = over.size && at
-    ? crossings(typeof document.elementFromPoint === 'function' ? document.elementFromPoint(at.clientX, at.clientY) : last?.deref())
-    : [];
+  const { elementFromPointOf } = dom();
+  const hit = over.size && at
+    ? (elementFromPointOf(document, at.clientX, at.clientY) ?? (typeof document.elementFromPoint === 'function' ? null : last?.deref()))
+    : null;
+  const owed = over.size && at ? crossings(hit) : [];
   for (const [el, visit] of over) if (!waiting.has(el) && held.delete(el)) owed.push(...released(el, visit));
   hear(owed);
   owe();
@@ -877,7 +911,7 @@ function ensureTracking() {
         const evalResult = evaluateAt(ev.target, currentOffer, retired, logDropRefusal);
         if (evalResult.verdict === 'forbidden') {
           applyHoverVerdict(ev, evalResult);
-          if (!ev.exactProbe) globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: 'forbidden', dropped: false, claimed: false, tracked: true, pending: null };
+          if (!ev.exactProbe) setDropOutcome({ hoverVerdict: 'forbidden', dropped: false, claimed: false, tracked: true, pending: null });
         }
       }
       return;
@@ -897,7 +931,7 @@ function ensureTracking() {
       if (retarget(ev.target, evalResult)) finalResult = evaluateAt(ev.target, currentOffer, retired, logDropRefusal);
     }
     applyHoverVerdict(ev, finalResult);
-    globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: finalResult.verdict, dropped: false, claimed: false, tracked: true, pending: null };
+    setDropOutcome({ hoverVerdict: finalResult.verdict, dropped: false, claimed: false, tracked: true, pending: null });
     owe();
   }, true);
   document.addEventListener('dragleave', (ev) => {
@@ -915,7 +949,7 @@ function ensureTracking() {
   document.addEventListener('drop', (ev) => {
     if (ev.exactProbe) return;
     // A drop seen here is recorded as one before anything returns early, so the last hover's verdict never stands for it (LLP 1094.002 D6)
-    globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: null, dropped: true, claimed: false, tracked: true, pending: null };
+    setDropOutcome({ hoverVerdict: null, dropped: true, claimed: false, tracked: true, pending: null });
     let rawLift = trustedDropLift(ev);
     let dropOffer = offerFromTransfer(ev.dataTransfer, rawLift, true);
     let verifiedLift = dropOffer.localProvenance ? rawLift : null;
@@ -924,13 +958,13 @@ function ensureTracking() {
       if (hasTransferData(ev.dataTransfer)) {
         const evalResult = evaluateAt(ev.target, dropOffer, retired, logDropRefusal);
         if (evalResult.verdict === 'forbidden') {
-          const dropRecord = globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: 'forbidden', dropped: true, claimed: false, tracked: true, pending: null };
+          const dropRecord = setDropOutcome({ hoverVerdict: 'forbidden', dropped: true, claimed: false, tracked: true, pending: null });
           if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'none';
           if (verifiedLift) { verifiedLift.refusedOnDrop = true; endLift(verifiedLift); verifiedLift = null; }
           ev.preventDefault?.();
           ev.stopPropagation?.();
           endHover();
-          dropRecord.refused = true;
+          if (!dropRecord.faulted) dropRecord.refused = true;
         }
       }
       dropOffer = null;
@@ -977,14 +1011,19 @@ function ensureTracking() {
     }
     const rawRecords = crossings(ev.target, evalResult, dropOffer);
     const offerHasText = dropOffer.items.some((it) => it.has_text);
+    const offerFileCount = ev.dataTransfer?.files?.length || dropOffer.items.filter((it) => it.has_file).length;
     dropOffer = null;
     // Any non-owner leave caused by a filtered ancestor yielding to a winning child (or to a native editable field
     // keeping native text insertion), or a child under/within the release leaving because it became disabled/refusing,
     // must not run before the taker or native field handles the drop (LLP 1094.002 D3). Enabled non-filtered
     // descendants left by moving off them keep pre-drop leave order.
-    const nativeFieldKeeps = !taker && evalResult.verdict === 'cancel' && Boolean(editableFieldAt(ev.target)) && offerHasText;
-    // `refused` and `faulted` (a crossing or leave of this release threw, which no driver counts as a refusal) come later
-    const dropRecord = globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: evalResult.verdict, dropped: true, claimed: nativeFieldKeeps, tracked: true, pending: null };
+    const nativeFileInput = fileInputAt(ev.target);
+    const nativeFieldKeeps = !taker && evalResult.verdict === 'cancel'
+      && ((Boolean(editableFieldAt(ev.target)) && offerHasText)
+        || (Boolean(nativeFileInput) && offerFileCount > 0 && (Boolean(nativeFileInput.multiple) || offerFileCount === 1)));
+    // `refused` and `faulted` (a crossing or leave of this release threw or failed to commit, which no driver counts as a refusal) come later
+    const dropRecord = setDropOutcome({ hoverVerdict: evalResult.verdict, dropped: true, claimed: nativeFieldKeeps, tracked: true, pending: null });
+    const { containsOf } = dom();
     const records = [], deferredLeaves = [];
     for (const rec of rawRecords) {
       const el = rec[1]?.el;
@@ -992,8 +1031,8 @@ function ensureTracking() {
         rec[0] === 'dragleave'
         && el
         && (
-          (taker && el !== taker && (el.contains?.(taker) || el.contains?.(ev.target) || (taker.contains?.(el) && !canEnter(el))))
-          || (nativeFieldKeeps && el.contains?.(ev.target))
+          (taker && el !== taker && (containsOf(el, taker) || containsOf(el, ev.target) || (containsOf(taker, el) && !canEnter(el))))
+          || (nativeFieldKeeps && containsOf(el, ev.target))
         )
       ) {
         deferredLeaves.push(rec);
@@ -1027,11 +1066,12 @@ function ensureTracking() {
     last = null; over = new Map();
     let waits = false;
     const finish = (visits, leave) => {
-      const ends = visits.map(visit => close(visit, visit.leaveAt, leave));
-      let threw = false, firstErr;
-      for (const end of ends) {
-        try { end?.(); } catch (err) { if (!threw) { threw = true; firstErr = err; } }
+      let threw = false, faulted = false, firstErr;
+      for (const visit of visits) {
+        const end = close(visit, visit.leaveAt, leave);
+        try { if (end?.() === false) faulted = true; } catch (err) { faulted = true; if (!threw) { threw = true; firstErr = err; } }
       }
+      if (faulted) dropRecord.faulted = true;
       return threw ? { firstErr } : null;
     };
     // The newer drag may have moved off an element since its enter was held.
@@ -1069,8 +1109,8 @@ function ensureTracking() {
     if (refused) {
       retireLift();
       try { settle(true); } catch (err) { if (!hearThrew) { hearThrew = true; hearErr = err; } }
-      // The release's record says the page refused it only once its leaves went out (LLP 1094.002 D6)
-      if (!hearThrew && evalResult.verdict === 'forbidden') dropRecord.refused = true;
+      // The release's record says the page refused it only once its leaves went out without faulting (LLP 1094.002 D6)
+      if (!hearThrew && !dropRecord.faulted && evalResult.verdict === 'forbidden') dropRecord.refused = true;
     } else {
       // The node that takes the drop marks it as the event reaches it, after this capturing listener
       setTimeout(() => {
@@ -1222,7 +1262,7 @@ globalThis.exact.documents = {
       async show(r, name) {
         const dispatch = since();
         if (!r.present) return dispatch(r.view, 27, '');
-        if (name === 'showSaveFilePicker' && typeof globalThis.showSaveFilePicker !== 'function') return chosen(dispatch, r.view, name, [downloadFile(r.suggestedName)]);
+        if (name === 'showSaveFilePicker' && typeof globalThis.showSaveFilePicker !== 'function') return chosen(dispatch, r.view, name, [memoryFile(r.suggestedName, undefined, true)]);
         const options = name === 'showSaveFilePicker' ? { suggestedName: r.suggestedName } : name === 'showOpenFilePicker' ? { multiple: r.multiple } : {};
         try {
           // Only the declared types, with no "All files" choice beside them, as the other hosts offer.

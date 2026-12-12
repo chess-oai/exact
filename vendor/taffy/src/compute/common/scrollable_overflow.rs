@@ -1,4 +1,6 @@
 //! Generic CSS scrollable overflow code that is shared between all CSS algorithms.
+use core::cell::Cell;
+
 use crate::geometry::{Point, Rect, Size};
 use crate::style::{Contain, Overflow};
 use crate::tree::ScrollableOverflow;
@@ -14,6 +16,9 @@ pub(crate) struct ScrollableOverflowContainer {
     pub reversed: Point<bool>,
     /// The parent's resolved padding.
     pub padding: Rect<f32>,
+    /// EXACT PATCH 101: the edges the end padding takes its in-flow children's margin boxes to
+    /// (patch 67), gathered as their contributions are computed, from `Rect::ZERO`.
+    pub inflow: Cell<Rect<f32>>,
 }
 
 #[inline(always)]
@@ -40,7 +45,8 @@ pub(crate) struct ScrollableOverflowContainer {
 /// EXACT PATCH 67: when `inflow_end_padding` is `Some((unoffset_location, margin))`, end padding
 /// extends the in-flow child's pre-relative-offset margin box, not its relatively-offset box or
 /// propagated descendant overflow. Union with the border/overflow contribution prevents negative
-/// margins from shrinking it. Out-of-flow boxes pass `None`.
+/// margins from shrinking it. Out-of-flow boxes pass `None`. EXACT PATCH 101: the padded edges
+/// are gathered in `container.inflow`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_scrollable_overflow_contribution(
     location: Point<f32>,
@@ -52,7 +58,7 @@ pub(crate) fn compute_scrollable_overflow_contribution(
     container: &ScrollableOverflowContainer,
     inflow_end_padding: Option<(Point<f32>, Rect<f32>)>,
 ) -> Rect<f32> {
-    let ScrollableOverflowContainer { parent_is_scroll_container, parent_size, reversed, padding } = *container;
+    let ScrollableOverflowContainer { parent_is_scroll_container, parent_size, reversed, padding, .. } = *container;
     let scrollable_overflow_rect = Rect {
         left: scrollable_overflow_rect.left + border.left,
         right: scrollable_overflow_rect.right + border.left,
@@ -64,6 +70,26 @@ pub(crate) fn compute_scrollable_overflow_contribution(
     let propagates = Point {
         x: !is_scroll_container && !overflow_is_contained && overflow.x == Overflow::Visible,
         y: !is_scroll_container && !overflow_is_contained && overflow.y == Overflow::Visible,
+    };
+    // EXACT PATCH 101: an in-flow child still contributes its pre-offset margin
+    // box (padded by end padding) to the scroll container even when one axis has
+    // zero extent (for example a 400×0 child) or a relative offset shifts it
+    // wholly before the scroll origin.
+    let inflow = if parent_is_scroll_container {
+        inflow_end_padding.map(|(unoffset, margin)| {
+            let x = match reversed.x {
+                true => unoffset.x - padding.left - margin.left,
+                false => unoffset.x + size.width + padding.right + margin.right,
+            };
+            let y = match reversed.y {
+                true => unoffset.y - padding.top - margin.top,
+                false => unoffset.y + size.height + padding.bottom + margin.bottom,
+            };
+            container.inflow.set(container.inflow.get().union(Rect { left: x, right: x, top: y, bottom: y }));
+            (x, y)
+        })
+    } else {
+        None
     };
     let end_extent = Size {
         width: if propagates.x { f32_max(size.width, scrollable_overflow_rect.right) } else { size.width },
@@ -85,28 +111,26 @@ pub(crate) fn compute_scrollable_overflow_contribution(
     let is_wholly_unreachable =
         (if reversed.x { contribution.left >= parent_size.width } else { contribution.right <= 0.0 })
             || (if reversed.y { contribution.top >= parent_size.height } else { contribution.bottom <= 0.0 });
-    if parent_is_scroll_container && is_wholly_unreachable {
-        Rect::ZERO
-    } else if parent_is_scroll_container {
-        let mut padded = contribution;
-        if let Some((unoffset, margin)) = inflow_end_padding {
-            if reversed.x {
-                padded.left = f32_min(padded.left, unoffset.x - f32_max(0.0, padding.left + margin.left));
-            } else {
-                padded.right =
-                    f32_max(padded.right, unoffset.x + size.width + f32_max(0.0, padding.right + margin.right));
-            }
-            if reversed.y {
-                padded.top = f32_min(padded.top, unoffset.y - f32_max(0.0, padding.top + margin.top));
-            } else {
-                padded.bottom =
-                    f32_max(padded.bottom, unoffset.y + size.height + f32_max(0.0, padding.bottom + margin.bottom));
-            }
-        }
-        padded
-    } else {
-        contribution
+    if !parent_is_scroll_container {
+        return contribution;
     }
+    if is_wholly_unreachable {
+        return Rect::ZERO;
+    }
+    let mut padded = contribution;
+    if let Some((x, y)) = inflow {
+        if reversed.x {
+            padded.left = f32_min(padded.left, x);
+        } else {
+            padded.right = f32_max(padded.right, x);
+        }
+        if reversed.y {
+            padded.top = f32_min(padded.top, y);
+        } else {
+            padded.bottom = f32_max(padded.bottom, y);
+        }
+    }
+    padded
 }
 
 /// Pack an algorithm's physical accumulator and clip unreachable

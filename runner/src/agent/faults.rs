@@ -62,10 +62,11 @@ pub(super) fn faults<D: DataSource>(runner: &Runner<D>, request: &str) -> String
                 "answer source {source}: the app has no source `{source}`"
             ));
         };
-        if let Err(e) = crate::entry::decode_source_answer(runner.plan(), row.ty, answer) {
+        if let Err(e) = check_source_answer(runner.plan(), row, answer) {
             return error(&format!("answer source {source}: {e}"));
         }
-        if let Err(e) = table.answer_source(&source, answer.clone()) {
+        let page_bytes = page_fault_bytes(&value["faults"]);
+        if let Err(e) = table.answer_source_extra(&source, answer.clone(), page_bytes) {
             return error(&e);
         }
         runner.supersede_source(&source);
@@ -87,7 +88,8 @@ pub(super) fn faults<D: DataSource>(runner: &Runner<D>, request: &str) -> String
                 _ => return error("fail source: `times` is a positive integer"),
             },
         };
-        if let Err(e) = table.arm_source(&source, message, times) {
+        let page_bytes = page_fault_bytes(&value["faults"]);
+        if let Err(e) = table.arm_source_extra(&source, message, times, page_bytes) {
             return error(&e);
         }
     } else if let Some(source) = field_str(request, "passSource") {
@@ -145,8 +147,49 @@ pub(super) fn faults<D: DataSource>(runner: &Runner<D>, request: &str) -> String
                 "pass fetch \"{prefix}\": no fault was armed for it"
             ));
         }
+    } else if after_member(request, "bytes").is_some() {
+        return format!(
+            "{{\"faultBytes\":{},\"hasPayload\":{}}}",
+            table.table_bytes(),
+            table.has_payload()
+        );
     }
     format!("{{\"faults\":{}}}", runner.faults_json())
+}
+
+fn check_source_answer(
+    plan: &exact_plan::Plan,
+    row: &exact_plan::SourcesRow,
+    answer: &serde_json::Value,
+) -> Result<(), String> {
+    let source = plan.str(row.name);
+    if let Some(module) = plan.module_named(source) {
+        if let Ok(sub) = serde_json::from_str::<serde_json::Value>(plan.str(module.substitute)) {
+            if let Some(readers) = crate::runner::source_answer_readers(plan, module, &sub) {
+                let mut saw_reader = false;
+                for (name, answer_ty) in readers {
+                    saw_reader = true;
+                    crate::entry::decode_source_answer(plan, answer_ty, answer).map_err(|why| {
+                        let name = name.split('#').next().unwrap();
+                        format!("{why}, as `{name}` reads it")
+                    })?;
+                }
+                if saw_reader {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    crate::entry::decode_source_answer(plan, row.ty, answer).map(|_| ())
+}
+
+fn page_fault_bytes(faults: &serde_json::Value) -> usize {
+    match faults.get("pageBytes") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(v) => v
+            .as_u64()
+            .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX)),
+    }
 }
 
 /// Handle an immediate stream fault before the host's read-only agent operations.
@@ -248,5 +291,69 @@ fn source_name(request: &str, faults: &str, key: &str, verb: &str) -> Result<Str
         Some(_) if given("times") => Err(format!("{verb} does not take a count")),
         Some(_) if given("method") => Err(format!("{verb} does not take a method")),
         Some(source) => Ok(source),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_source_answer;
+    use exact_plan::builder::PlanBuilder;
+    use exact_plan::TypeKind;
+    use serde_json::json;
+
+    #[test]
+    fn answer_source_checks_each_answers_widget_reader_shape() {
+        let mut b = PlanBuilder::new(0, 0);
+        let num = b.primitive(TypeKind::Number);
+        let string = b.primitive(TypeKind::String);
+        let opt_str = b.option(string);
+        let progress_item = b.record("ProgressItem", &[("book", opt_str), ("shelf", opt_str)]);
+        let library_item = b.record("LibraryItem", &[("book", opt_str)]);
+        let progress_list = b.list(progress_item);
+        let library_list = b.list(library_item);
+        let placed_progress = b.record(
+            "PlacedProgress",
+            &[("readAt", num), ("placements", progress_list)],
+        );
+        let placed_library = b.record(
+            "PlacedLibrary",
+            &[("placements", library_list), ("readAt", num)],
+        );
+        let src = b.source("placedWidgets", &[string], placed_progress);
+        b.module(
+            src,
+            ("widgets", "@exact/widgets"),
+            "placedWidgets",
+            false,
+            false,
+            "never",
+            "",
+            r#"{"answersWidget":"kind"}"#,
+        );
+        b.resource(
+            "placedProgress",
+            "placedWidgets",
+            &[],
+            placed_progress,
+            None,
+        );
+        b.resource("placedLibrary", "placedWidgets", &[], placed_library, None);
+        let plan = b.plan().clone();
+        let row = &plan.sources[src.0 as usize];
+
+        let bad = check_source_answer(
+            &plan,
+            row,
+            &json!({"readAt": 5, "placements": [{"book": "seed-2", "shelf": "reading"}]}),
+        )
+        .unwrap_err();
+        assert!(bad.contains("placedLibrary"), "got: {bad}");
+
+        check_source_answer(
+            &plan,
+            row,
+            &json!({"readAt": 5, "placements": [{"book": "seed-2"}]}),
+        )
+        .unwrap();
     }
 }

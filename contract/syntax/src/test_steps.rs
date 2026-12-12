@@ -408,6 +408,25 @@ pub enum Step {
         /// Where.
         span: Span,
     },
+    /// `hold source <name>` (LLP 1103 D5a): each resource that reads the
+    /// source is still asked, and its ask still runs, but the result is kept
+    /// unpublished and the resource stays pending until `release source` or
+    /// a scripted `answer source`. Leading a test (or the file), it is armed
+    /// before the app's first data load; later it is a step.
+    HoldSource {
+        /// The source, as the app's resources name it.
+        source: String,
+        /// Where.
+        span: Span,
+    },
+    /// `release source <name>` (LLP 1103 D5a): the hold ends, and each
+    /// result kept under it is published in the order it became ready.
+    ReleaseSource {
+        /// The source a `hold source` held.
+        source: String,
+        /// Where.
+        span: Span,
+    },
     /// `pass source <name>`: the source stops failing.
     PassSource {
         /// The source name a `fail source` armed.
@@ -678,6 +697,16 @@ pub enum Step {
         target: String,
         /// `disabled`, or `enabled`.
         disabled: bool,
+        /// Where.
+        span: Span,
+    },
+    /// `expect open "testId"` / `expect closed "testId"`: whether the `popover`
+    /// or `dialog` the node names is open (as each host's tree reports `open`).
+    ExpectOpen {
+        /// The node, by `testId`.
+        target: String,
+        /// `open`, or `closed`.
+        open: bool,
         /// Where.
         span: Span,
     },

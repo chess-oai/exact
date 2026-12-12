@@ -1289,3 +1289,117 @@ fn a_part_says_aloud_a_state_it_injects() {
     );
     assert!(unsaid(&all), "{all:?}");
 }
+
+#[test]
+fn a_library_button_says_aloud_a_state_named_by_a_derive() {
+    let unsaid = |all: &[CompileError], name: &str| {
+        ids(all, "lower-library-control")
+            .iter()
+            .any(|e| e.message.contains(&format!("its look reads `{name}`")))
+    };
+    let group = "component ToggleGroup\n  props\n    label: string\n  state current = \"bold\"\n  action select(v: string)\n    current = v\n  slot\n    groupValue = current\n    groupSelect = select\n  view\n    row role=\"group\" aria-label=label\n      children\n\n";
+    let item = |says: &str| {
+        format!(
+            "component ToggleItem\n  props\n    value: string\n    label: string\n  inject\n    groupValue: string\n    groupSelect: action\n  derive on = groupValue == value\n  view\n    button label{says} background-color=(on ? \"-exact-label\" : \"transparent\") press=groupSelect(value)\n"
+        )
+    };
+    let app = "use ToggleGroup, ToggleItem from \"@acme/lib\"\n\ncomponent App\n  view\n    ToggleGroup(label=\"Fmt\")\n      ToggleItem(value=\"bold\", label=\"Bold\")\n";
+    let all = build(
+        "derive-state-unsaid",
+        &format!("{group}{}", item("")),
+        app,
+        PLAIN,
+    );
+    assert!(unsaid(&all, "on"), "{all:?}");
+    let all = build(
+        "derive-state-said",
+        &format!("{group}{}", item(" aria-pressed=on")),
+        app,
+        PLAIN,
+    );
+    assert!(all.is_empty(), "{all:?}");
+
+    // Same when `groupValue` arrives as a prop instead of an inject.
+    let prop_item = |says: &str| {
+        format!(
+            "component ToggleProp\n  props\n    groupValue: string\n    value: string\n    label: string\n    go: action\n  derive on = groupValue == value\n  view\n    button label{says} background-color=(on ? \"-exact-label\" : \"transparent\") press=go\n"
+        )
+    };
+    let prop_app = "use ToggleProp from \"@acme/lib\"\n\ncomponent App\n  action go\n  view\n    ToggleProp(groupValue=\"bold\", value=\"bold\", label=\"Bold\", go=go)\n";
+    let all = build("derive-state-prop-unsaid", &prop_item(""), prop_app, PLAIN);
+    assert!(unsaid(&all, "on"), "{all:?}");
+    let all = build(
+        "derive-state-prop-said",
+        &prop_item(" aria-pressed=on"),
+        prop_app,
+        PLAIN,
+    );
+    assert!(all.is_empty(), "{all:?}");
+
+    // A non-bool derive named `on` is presentation, and a bool derive that merely
+    // aliases a bool state prop does not reject a button that already says that prop.
+    let safe = "component Safe\n  props\n    selected: bool\n    mode: string\n    go: action\n  derive on = selected\n  derive active = mode\n  view\n    column\n      button \"One\" aria-pressed=selected opacity=(on ? 1 : 0.5) press=go\n      button \"Two\" opacity=(active == \"x\" ? 1 : 0.5) press=go\n";
+    let safe_app = "use Safe from \"@acme/lib\"\n\ncomponent App\n  action go\n  view\n    Safe(selected=true, mode=\"x\", go=go)\n";
+    let all = build("derive-state-nonbool-and-alias", safe, safe_app, PLAIN);
+    assert!(all.is_empty(), "{all:?}");
+}
+
+#[test]
+fn a_library_slot_or_provide_through_a_designless_package_is_refused() {
+    let refused = |all: &[CompileError]| {
+        ids(all, "lower-library-platform")
+            .iter()
+            .any(|e| e.message.contains("displayMode"))
+    };
+    let shape = "shape Viewport\n  displayMode: string\n  pointer: string\n\n";
+    let reader = format!(
+        "{shape}component Mode\n  inject\n    datum: Viewport\n  view\n    text datum.displayMode\n"
+    );
+    let wrapper = "use Mode from \"@acme/one/mode\"\n\ncomponent Wrapper\n  view\n    Mode()\n";
+    let head =
+        "use Viewport from \"./mode.contract\"\nuse Wrapper from \"@acme/two\"\n\ncomponent Card\n";
+    let slot_card = format!(
+        "{head}  view\n    Group()\n      Wrapper()\n\ncomponent Group\n  resource vp = exactViewport() as shape Viewport\n  slot\n    datum = vp\n  view\n    column\n      children\n"
+    );
+    let provide_card = format!(
+        "{head}  resource vp = exactViewport() as shape Viewport\n  provide\n    datum = vp\n  view\n    Wrapper()\n"
+    );
+    let run = |name: &str, card: &str, two_index: &str| {
+        let dir = Dir::new(name);
+        let one = "app/node_modules/@acme/one";
+        dir.write(
+            &format!("{one}/package.json"),
+            r#"{"name":"@acme/one","version":"1.0.0","private":true,"exports":{".":"./index.contract","./mode":"./mode.contract"}}"#,
+        );
+        dir.write(&format!("{one}/one.forma"), &DESIGN.replace("lib", "one"));
+        dir.write(
+            &format!("{one}/index.contract"),
+            "use Card from \"./card.contract\"\n",
+        );
+        dir.write(&format!("{one}/card.contract"), card);
+        dir.write(&format!("{one}/mode.contract"), &reader);
+        // `@acme/two` intentionally ships no `.forma` design file.
+        let two = "app/node_modules/@acme/two";
+        dir.write(
+            &format!("{two}/package.json"),
+            r#"{"name":"@acme/two","version":"1.0.0","private":true,"exports":{".":"./index.contract"}}"#,
+        );
+        dir.write(&format!("{two}/index.contract"), two_index);
+        dir.write("app/app.forma", PLAIN);
+        let path = dir.write("app/app.contract", &APP.replace("lib", "one"));
+        let src = std::fs::read_to_string(&path).unwrap();
+        match contract::compile_path_source_all(&path, &src, false) {
+            Ok(_) => Vec::new(),
+            Err(all) => all,
+        }
+    };
+    let all = run("designless-slot", &slot_card, wrapper);
+    assert!(refused(&all), "{all:?}");
+    let all = run("designless-provide", &provide_card, wrapper);
+    assert!(refused(&all), "{all:?}");
+
+    // A shadowing `provide` inside the designless wrapper stops `@acme/one`'s viewport.
+    let shadowed_wrapper = "use Mode, Viewport from \"@acme/one/mode\"\n\ncomponent Wrapper\n  provide\n    datum = Viewport(displayMode=\"a\", pointer=\"b\")\n  view\n    Mode()\n";
+    let all = run("designless-shadowed", &provide_card, shadowed_wrapper);
+    assert!(all.is_empty(), "{all:?}");
+}

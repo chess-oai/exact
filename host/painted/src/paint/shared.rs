@@ -200,11 +200,17 @@ impl Painter {
         {
             ts.pre_concat(shown.node_transform(&node, rect))
         } else {
-            ts.pre_translate(shown.layout[0], shown.layout[1])
+            let (basis, origin) = shown.reference_box(&node, rect);
+            ts.pre_concat(shown.unplayed(basis, origin))
         };
         // `visibility: hidden` paints no pixels of this node, so a flight must
         // not draw its raster either; visible descendants stay live content.
-        let painted = paints(walk.scene.kernel, id, walk.reveal);
+        let painted = super::visibility::paints_with(
+            walk.scene.kernel,
+            walk.scene.presented,
+            id,
+            walk.reveal,
+        );
         let bitmap = (painted && node.node_type == NodeType::Image)
             .then(|| walk.scene.images.get(&id))
             .flatten();

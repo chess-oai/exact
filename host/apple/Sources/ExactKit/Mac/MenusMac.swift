@@ -25,8 +25,15 @@ package final class MenuHost: NSObject {
     private(set) weak var presenter: Presenter?
     final class Entry {
         let popover: NodeView
+        /// What it anchors to and closes with when that hides: nil when its own show hid its source (`showNow`).
         weak var source: NodeView?
+        /// Its source as shown, which stays its invoker in HTML's popover ancestry once `source` lets it go.
+        weak var invoker: NodeView?
         let sourced: Bool
+        let invoked: Bool
+        /// Shown from a source its own show hid (`showNow`), until that source shows again. Meanwhile the source's
+        /// hiding leaves this open; the source's removal, or its route's, closes it.
+        var spared: Bool
         let bubbled: Bool
         /// The run of `source` that opened it as its context menu (X77): its anchor.
         let run: UInt32?
@@ -42,7 +49,9 @@ package final class MenuHost: NSObject {
         /// This presentation's rank among dialogs, alerts and popovers.
         var order = 0
         let selection: NSRange?
-        let value: String?
+        let kind: PopoverKind
+        /// The dismissible stack it is in: `nil` for a `manual` popover, `.auto` or `.hint` otherwise.
+        let stack: PopoverStack?
         package var frame: NSRect
         var placement = PositionArea.History()
         /// The region its option sized it in, as the kernel was told it (`PositionArea.place`).
@@ -51,21 +60,42 @@ package final class MenuHost: NSObject {
         var menu: NSMenu?
         /// AppKit's popover, while one shows it (PopoversMac.swift).
         var native: NativePopover?
+        /// Painted in place of AppKit's popover, menu or alert for good (`paintNative`, `paintAlert`).
+        var keepsPainted = false
+        /// A `manual` menu painted in place of its `NSMenu` (`paintMenu`, `paintItemMenu`).
+        var paintedMenu = false
+        /// Whether Escape and outside presses still close this painted `manual` menu, as they closed its `NSMenu`,
+        /// without placing it in HTML's `auto` stack.
+        var platformDismisses: Bool { paintedMenu && kind == .manual && popover.platformMayDismiss }
+        /// The authored Cancel button of a `manual` alert painted in place of its `NSAlert` (`paintAlert`).
+        weak var paintedAlertCancel: NodeView?
+        /// Remembered `flip-block` side for a block-`anchor()` card (`nil` for other popovers).
+        var anchorFlip: Bool?
         var hasFallbacks: Bool
+        var hasAnchorCard: Bool
         var focusedItem: NSMenuItem?
         var tracking = false
         /// Painted in place of `NSMenu` (LLP 1021 D4): row clicks carry the native item's `(0, "")`.
         var substitutesMenu = false
         /// An alertdialog presented as a menu: what each action showed.
         var confirmation: Confirmation?
-        package init(_ popover: NodeView, source: NodeView?, previous: NSView?, run: UInt32?, bubbled: Bool = false) {
-            self.popover = popover; self.source = source; sourced = source != nil; self.previous = previous; self.run = run
+        package init(_ popover: NodeView, kind: PopoverKind, stack: PopoverStack?, source: NodeView?, invoker: NodeView?,
+                     previous: NSView?, run: UInt32?, bubbled: Bool = false, spared: Bool = false) {
+            assert(kind == .manual ? stack == nil : stack != nil, "an auto or hint popover joins a stack, a manual one joins none")
+            assert(kind != .hint || stack == .hint, "a hint always joins the hint stack")
+            assert(source == nil || source === invoker, "a popover anchors to its invoker or to nothing")
+            assert(!spared || (invoker != nil && source == nil), "only an anchorless invoked popover is spared")
+            self.popover = popover; self.kind = kind; self.stack = stack
+            self.source = source; self.invoker = invoker; sourced = source != nil
+            invoked = invoker != nil; self.spared = spared
+            self.previous = previous; self.run = run
             self.bubbled = bubbled
             held = popover.superview
             if let node = popover.nodeSuperview, node.container === held { home = node }
             index = held?.subviews.firstIndex(of: popover) ?? 0
-            frame = popover.frame; value = popover.props["popover"]
+            frame = popover.frame
             hasFallbacks = popover.style["position_try_fallbacks"] != nil
+            hasAnchorCard = popover.usesAnchorCard
             selection = ((previous as? NSTextField)?.currentEditor() as? NSTextView)?.selectedRange()
                 ?? (previous as? NSTextView)?.selectedRange()
         }
@@ -89,6 +119,7 @@ package final class MenuHost: NSObject {
     /// that stops showing what is there is cancelled for good.
     var choosing: [Confirmation] = []
     private var picking: [Pick] = []
+    private var notedMenuShapes: [UInt32: String] = [:]
     private var nativeTracking = 0
     private var afterTracking: [() -> Void] = []
     /// Main-queue work continues during native tracking; only the chosen
@@ -141,26 +172,229 @@ package final class MenuHost: NSObject {
     /// never dispatches once the popover has been presented again.
     private var presentations: [UInt32: Int] = [:]
     func presentation(of pop: NodeView) -> Int { presentations[pop.id] ?? 0 }
+    func recordPresentation(of pop: NodeView) {
+        presentations[pop.id, default: 0] += 1
+        revalidate()
+    }
     private var popovers: [UInt32: NodeView] = [:]
     /// LLP 1080.001 D3: an open popover's layer, and the popovers this host
     /// hides while closed or lifts while open.
     func inspectionOwns(_ view: NSView) -> Bool { entries.contains { $0.layer === view } }
     func hides(_ node: NodeView) -> Bool { node.props["popover"] != nil || node.props["semanticTag"] == "dialog" }
     func projects(_ node: NodeView) -> Bool { entries.contains { $0.popover === node } }
-    private var pointerDown: (button: Int, ancestor: UInt32?, press: Int)?
+    private var pointerDown: (button: Int, ancestor: UInt32?, manualKept: Set<UInt32>, press: Int)?
     private var pressCount = 0
     private var escapeHeld = false
     var presented: [NodeView] { entries.filter { $0.menu == nil }.map(\.popover) }
     /// Only popovers opened after the front modal can respond to input.
-    private var aboveModal: ArraySlice<Entry> {
+    var aboveModal: ArraySlice<Entry> {
         let modal = presenter?.dialogs.modalOrder ?? 0
         let below = entries.lastIndex { $0.order <= modal }
         return entries[(below.map { $0 + 1 } ?? 0)...]
     }
-    /// The auto stack eligible for Escape and outside clicks.
-    private var dismissible: [Entry] { aboveModal.filter { $0.value != "manual" } }
-    /// Whether a pointer press can begin light dismissal of an auto popover.
-    private var hasDismissiblePopover: Bool { aboveModal.contains { $0.value != "manual" } }
+    /// Both dismissible stacks (`auto` and `hint`) above the front modal, in opening order.
+    private var dismissible: [Entry] { aboveModal.filter { $0.stack != nil } }
+    /// Whether a pointer press can begin light dismissal of a stacked popover or a painted `manual` menu.
+    private var hasDismissiblePopover: Bool { aboveModal.contains { $0.stack != nil || $0.platformDismisses } }
+    /// Whether Escape closes `entry` through a handed-off platform binding (a painted `manual` menu, or a painted
+    /// `manual` alert's eligible Cancel button) without placing it in HTML's `auto` stack.
+    func platformEscapes(_ entry: Entry) -> Bool {
+        if entry.platformDismisses { return true }
+        guard entry.kind == .manual, let cancel = entry.paintedAlertCancel,
+              entry.popover.props["closedby"] != "none", entry.popover.platformMayDismiss,
+              live(cancel), !cancel.disabled, !cancel.inert, !cancel.isHiddenOrHasHiddenAncestor,
+              cancel.isDescendant(of: entry.popover), !cancel.handlers.contains("press"),
+              presenter?.invocation(of: cancel)?.closes(entry.popover, modally: false) == true else { return false }
+        return true
+    }
+    private enum EscapeTarget {
+        case popover(NodeView)
+        case alert(NodeView?)
+    }
+    /// The topmost target above the front modal that Escape dismisses: HTML's open stacks (including an unentered
+    /// `auto` alert or tracked item menu), an active `NSAlert` whose Cancel answers Escape, and any painted
+    /// `manual` menu or alert with an active platform Escape binding, by opening rank.
+    private var topEscapeTarget: EscapeTarget? {
+        let modalOrder = presenter?.dialogs.modalOrder ?? 0
+        let alert = presenter?.alerts.presented.flatMap { !$0.withdrawn && $0.order > modalOrder ? $0 : nil }
+        let popoverFloor = alert.flatMap { !$0.popover ? $0.order : nil } ?? modalOrder
+        var best: (order: Int, target: EscapeTarget)?
+        if let top = stacked(aboveModalOnly: true).last, top.order > popoverFloor {
+            best = (top.order, .popover(top.node))
+        }
+        if let entry = aboveModal.last(where: platformEscapes), entry.order > popoverFloor,
+           best.map({ entry.order > $0.order }) ?? true {
+            best = (entry.order, .popover(entry.popover))
+        }
+        if let alert, presenter?.alerts.canEscape(alert) == true,
+           best.map({ alert.order >= $0.order }) ?? true {
+            best = (alert.order, .alert(alert.node))
+        }
+        return best?.target
+    }
+
+    /// An open popover in one of HTML's two stacks: an entry's, or one no entry holds (`unentered`).
+    private typealias Stacked = (node: NodeView, kind: PopoverKind, stack: PopoverStack, order: Int, invoker: NodeView?)
+    /// What is in a stack but in no entry, where a plan that closes it ends it (`closeEntry`): an alert-shaped `auto`
+    /// popover AppKit presents as `NSAlert` (AlertsMac.swift), and the toolbar's or status item's menu AppKit tracks
+    /// (`itemMenu`). Each stays hidden where it was authored, so a popover authored inside one has it as an ancestor.
+    private var unentered: [Stacked] {
+        var members: [Stacked] = []
+        if let owner = presenter?.alerts.presented, owner.popover, !owner.withdrawn, let node = owner.node,
+           let kind = owner.popoverKind, let stack = owner.stack {
+            members.append((node, kind, stack, owner.order, owner.invoker))
+        }
+        if let menu = itemMenu, let pop = menu.shows, let kind = menu.kind, let stack = menu.stack {
+            members.append((pop, kind, stack, menu.order, menu.source))
+        }
+        return members
+    }
+    /// HTML's two stacks: the stacked ones in scope and what no entry holds, in opening order.
+    private func stacked(aboveModalOnly: Bool = false) -> [Stacked] {
+        let minOrder = aboveModalOnly ? (presenter?.dialogs.modalOrder ?? 0) : 0
+        let scope: ArraySlice<Entry> = aboveModalOnly ? aboveModal : entries[...]
+        let entered: [Stacked] = scope.compactMap { e in e.stack.map { (e.popover, e.kind, $0, e.order, e.invoker) } }
+        let extra = minOrder > 0 ? unentered.filter { $0.order > minOrder } : unentered
+        return (entered + extra).sorted { $0.order < $1.order }
+    }
+    private func stackItems(_ open: [Stacked]) -> [PopoverStacks.Item] { open.map { PopoverStacks.Item(id: $0.node.id, stack: $0.stack) } }
+
+    /// HTML's `nearest inclusive open popover` among `open`: the first walking `parent(of:)` from `view`. It skips
+    /// `manual` popovers, which are in no stack, and stops at the first stacked one rather than walking past it.
+    private func nearestOpenPopover(of view: NSView, in open: [Stacked]) -> Stacked? {
+        ancestors(of: view).lazy.compactMap { v in open.first { $0.node === v } }.first
+    }
+
+    /// Direct stacked open popover ancestors of `pop` / `source` in `open`.
+    private func directOpenAncestors(of pop: NodeView, source: NodeView?, in open: [Stacked]) -> [Stacked] {
+        var out: [Stacked] = []
+        if let parentView = parent(of: pop), let anc = nearestOpenPopover(of: parentView, in: open), anc.node !== pop {
+            out.append(anc)
+        }
+        if let source, let anc = nearestOpenPopover(of: source, in: open), anc.node !== pop, !out.contains(where: { $0.node === anc.node }) {
+            out.append(anc)
+        }
+        return out
+    }
+
+    /// Whether `.hint`-stack member `childID` is nested under `.auto`-stack member `ancestorID`
+    /// along direct open ancestors within `.hint`, never walking past an `.auto` popover or through
+    /// a `manual` popover's invoker.
+    private func isNested(_ childID: UInt32, in ancestorID: UInt32, open: [Stacked]) -> Bool {
+        guard let child = open.first(where: { $0.node.id == childID }) else { return false }
+        // The child, then each hint in `open` once.
+        var queue = [child], seen: Set<UInt32> = [childID], index = 0
+        while index < queue.count, index <= open.count {
+            let current = queue[index]; index += 1
+            for anc in directOpenAncestors(of: current.node, source: current.invoker, in: open) {
+                if anc.node.id == ancestorID { return true }
+                if anc.stack == .hint, seen.insert(anc.node.id).inserted { queue.append(anc) }
+            }
+        }
+        return false
+    }
+    /// Puts `entry` among the open popovers at its rank; `aboveModal` reads them in that order.
+    func insertByOrder(_ entry: Entry) {
+        entries.insert(entry, at: entries.firstIndex { $0.order > entry.order } ?? entries.count)
+    }
+
+    private func closeByIDs(_ ids: [UInt32], restoreFocus: Bool) {
+        for id in ids {
+            let pop = entries.first(where: { $0.popover.id == id })?.popover ?? unentered.first { $0.node.id == id }?.node
+            if let pop { closeEntry(pop, restoreFocus: restoreFocus) }
+        }
+    }
+
+    /// What showing a popover settled: the stack it joins (nil for a `manual` one), and whether a popover closed
+    /// by the show contained and hid its source.
+    struct Settled {
+        let stack: PopoverStack?
+        let spared: Bool
+    }
+    /// HTML's `show popover` up to the append: closes what showing `pop` closes, and returns the stack it joins. A
+    /// close runs handlers (a blur's) that can show or hide popovers, so the plan is made again until it closes
+    /// nothing; nil, said, when it never settles. A hint's show then paints what AppKit presents over it
+    /// (`paintNative`), which can run handlers too, and plans again.
+    func prepareShow(_ pop: NodeView, kind: PopoverKind, source: NodeView?, allowHiddenSource: Bool = false) -> Settled? {
+        var sourceClosed = false
+        var expectedTail: [UInt32]?
+        var extraRounds = 0
+        // Each initially open popover may close once without counting as a handler round, plus up to
+        // `showPlanRounds` handler-induced replans or native handoffs.
+        let stepLimit = stacked(aboveModalOnly: true).count + Self.showPlanRounds * 4 + 1
+        for _ in 0..<stepLimit {
+            if sourceClosed, let source, live(source), sourceVisible(source) { sourceClosed = false }
+            // Revalidate before every close and after every handoff: a close's blur handler may open, close,
+            // mutate or hide `pop` or its source, so a show no longer valid closes nothing more.
+            guard live(pop), source.map(live) ?? true, connected(pop), source.map(connected) ?? true,
+                  !showsAsPopover(pop), !showsModally(pop), pop.popoverKind == kind,
+                  !pop.inert, pop.style["display"]?.string != "none",
+                  allowHiddenSource || kind == .manual || sourceClosed || source.map(sourceVisible) ?? true else { return nil }
+            let open = stacked(aboveModalOnly: true)
+            let direct = Set(directOpenAncestors(of: pop, source: source, in: open).map(\.node.id))
+            let plan = PopoverStacks.showPlan(kind: kind, open: stackItems(open), isAncestor: { direct.contains($0) },
+                                              nestedIn: { self.isNested($0, in: $1, open: open) })
+            if let first = plan.close.first {
+                if let tail = expectedTail, plan.close != tail {
+                    extraRounds += 1
+                    if extraRounds >= Self.showPlanRounds { break }
+                }
+                expectedTail = Array(plan.close.dropFirst())
+                guard let closed = entries.first(where: { $0.popover.id == first })?.popover
+                    ?? unentered.first(where: { $0.node.id == first })?.node else {
+                    extraRounds += 1
+                    if extraRounds >= Self.showPlanRounds { break }
+                    continue
+                }
+                if let source, !sourceClosed, sourceVisible(source), contains(closed, source) { sourceClosed = true }
+                closeEntry(closed, restoreFocus: false)
+            } else if kind == .hint, paintNative(under: paintWindow(pop, from: source)) {
+                expectedTail = nil
+                extraRounds += 1
+                if extraRounds >= Self.showPlanRounds { break }
+            } else {
+                return Settled(stack: plan.stack, spared: sourceClosed && source.map { !sourceVisible($0) } == true)
+            }
+        }
+        presenter?.session?.log("popover \(pop.props["id"] ?? "\(pop.id)") refused: what its showing closed opened other popovers \(Self.showPlanRounds) times")
+        return nil
+    }
+    /// Plans one show makes before it is refused. Two suffice when no handler runs (one closes, the next
+    /// finds nothing); each popover a close's handler opens, and a hint's painting of what is over it, takes one more.
+    private static let showPlanRounds = 8
+    /// The window a painted `pop` shown from `source` goes in: the source's while it shows, else the one `pop` was
+    /// authored in, else the page's.
+    func paintWindow(_ pop: NodeView, from source: NodeView?) -> NSWindow? {
+        guard let presenter else { return nil }
+        let anchor = source.flatMap { sourceVisible($0) ? $0 : nil }
+        return (anchor?.window ?? parent(of: pop)?.window).flatMap { presenter.hosts($0) ? $0 : nil } ?? presenter.viewport.window
+    }
+    /// What AppKit presents in a window of its own over `window`, where a hint is painted, and leaves open. AppKit
+    /// draws an NSMenu, an NSPopover and an alert's sheet over the page, and an NSMenu's tracking loop and an alert's
+    /// sheet take Escape before any public API sees it. Each is painted in its place, still open and with no
+    /// `toggle`, so the hint draws over it and Escape closes the hint first, as in HTML. Already-painted entries
+    /// stay painted so a style update cannot raise one over the hint. One shown from a status item stays AppKit's:
+    /// nothing painted can show at the menu bar. True when a presentation changed.
+    private func paintNative(under window: NSWindow?) -> Bool {
+        guard let presenter else { return false }
+        var changed = itemMenu.map(paintItemMenu) ?? false
+        for entry in Array(aboveModal) where entries.contains(where: { $0 === entry }) {
+            if entry.menu == nil, entry.native == nil {
+                entry.keepsPainted = true
+                continue
+            }
+            guard entry.invoker.map(presenter.statusItems.places) != true else { continue }
+            if entry.menu != nil { paintMenu(entry) }
+            else if let native = entry.native, native.window !== window, !entry.keepsPainted { paintInPlace(entry) }
+            else { continue }
+            changed = true
+        }
+        if let owner = presenter.alerts.presented, owner.popover, !owner.withdrawn {
+            paintAlert(owner)
+            changed = true
+        }
+        return changed
+    }
     /// Native popover windows eligible to hold the keyboard, front first.
     var focusWindows: [NSWindow] { aboveModal.reversed().compactMap { $0.native?.window } }
 
@@ -170,21 +404,50 @@ package final class MenuHost: NSObject {
         syncModalWindows()
     }
 
-    /// A new modal (`dialog`: a dialog's node, an alert's, a modal route's) closes the popovers above the
-    /// front modal that do not hold it, as HTML's `showModal` hides every popover that is no ancestor of
-    /// the dialog. What is beneath the front modal stays as it is.
+    /// A new modal (`dialog`: a dialog's node, an alert's, a modal route's) closes the `auto` and `hint`
+    /// popovers above the front modal that do not hold it, as HTML's `showModal` hides every one that is no
+    /// ancestor of the dialog. It closes the native menus too, which AppKit tracks over everything. A `manual`
+    /// popover stays open beneath the dialog, as in HTML. What is beneath the front modal stays as it is.
     func closeOutside(_ dialog: NodeView) {
-        for entry in aboveModal.reversed() where !containsThroughInvokers(entry.popover, dialog) {
+        for entry in aboveModal.reversed() where (entry.stack != nil || entry.menu != nil) && !containsThroughInvokers(entry.popover, dialog) {
             closeEntry(entry.popover, restoreFocus: false)
         }
         // A popover AppKit is still taking away gives its subtree back now: in its window it would be outside the modal.
         for old in leaving { dismiss(old, immediately: true) }
+        // An alert holds no dialog. A stacked popover's closes. A `manual` one's is painted beneath (`paintAlert`)
+        // once what closed has given its source back, so its layer goes in no window that has gone.
+        if let owner = presenter?.alerts.presented, owner.popover, !owner.withdrawn, let node = owner.node {
+            if owner.stack != nil { closeEntry(node, restoreFocus: false) } else { paintAlert(owner) }
+        }
         clearMenuInteraction()
     }
+    /// A popover's alert painted at its rank and in its stack: a `manual` one beneath a new modal, which leaves it
+    /// open (`closeOutside`), and any under a hint (`paintNative`). Still presented, it would take the keys and
+    /// presses of what is over it, and ending its sheet would end a dialog's sheet that AppKit attached to it. It
+    /// stays open as it leaves its sheet (`AlertHost.unsheet`), painted before its prompt commits, whose `change`
+    /// handlers may then hide or change it as they would any open popover.
+    private func paintAlert(_ owner: AlertHost.Presented) {
+        guard let presenter, let pop = owner.node, let kind = owner.popoverKind,
+              let window = paintWindow(pop, from: owner.source) else { return }
+        let entry = Entry(pop, kind: kind, stack: owner.stack, source: owner.source, invoker: owner.invoker,
+                          previous: focusOwner(window), run: nil, spared: owner.spared)
+        entry.order = owner.order
+        entry.keepsPainted = true
+        if kind == .manual { entry.paintedAlertCancel = presenter.alerts.cancelButton(of: owner) }
+        presenter.alerts.unsheet(owner) {
+            insertByOrder(entry)
+            paint(entry, in: window)
+        }
+        guard entries.contains(where: { $0 === entry }) else { return }
+        layout()
+        refresh()
+    }
     /// Modal accessibility includes an external popover opened from the
-    /// modal, and popovers opened from that popover, as the focus scope does.
+    /// modal, and popovers opened from that popover, as the focus scope does;
+    /// never one drawn nowhere (`rendersNothing`).
     func presented(within ancestor: NSView) -> [NodeView] {
-        presented.filter { containsThroughInvokers(ancestor, $0) }
+        entries.filter { $0.menu == nil && !rendersNothing($0.popover, in: $0.stack) && containsThroughInvokers(ancestor, $0.popover) }
+            .map(\.popover)
     }
 
     /// An open popover also connects its subtree to the invoker's authored ancestors.
@@ -193,8 +456,8 @@ package final class MenuHost: NSObject {
         func belongs(_ view: NSView) -> Bool {
             if contains(ancestor, view) { return true }
             for entry in entries where contains(entry.popover, view) {
-                guard seen.insert(ObjectIdentifier(entry.popover)).inserted, let source = entry.source else { continue }
-                if belongs(source) { return true }
+                guard seen.insert(ObjectIdentifier(entry.popover)).inserted, let invoker = entry.invoker else { continue }
+                if belongs(invoker) { return true }
             }
             return false
         }
@@ -202,7 +465,7 @@ package final class MenuHost: NSObject {
     }
     package init(presenter: Presenter) { self.presenter = presenter }
     /// A toolbar or status item's menu while AppKit tracks it (`trackingBegan`).
-    private weak var itemMenu: InvokerMenu?
+    weak var itemMenu: InvokerMenu?
 
     package func isOpen(_ node: NodeView) -> Bool { entries.contains { $0.popover === node } || itemMenu?.shows === node }
     /// Open as a popover, here or as the alert a confirmation becomes
@@ -243,19 +506,23 @@ package final class MenuHost: NSObject {
     func authoredParent(of view: NSView) -> NSView? {
         entries.first(where: { $0.popover === view && $0.menu == nil })?.parent
     }
+    /// Open popovers whose authored parent is `parent`, for downward accessibility walks.
+    func hostedPopovers(under parent: NSView) -> [NodeView] {
+        guard !entries.isEmpty else { return [] }
+        return entries.compactMap { $0.menu == nil && $0.parent === parent ? $0.popover : nil }
+    }
+    private func ancestors(of view: NSView) -> UnfoldFirstSequence<NSView> {
+        sequence(first: view, next: { self.parent(of: $0) })
+    }
     package func contains(_ ancestor: NSView, _ view: NSView) -> Bool {
-        var next: NSView? = view
-        while let current = next {
-            if current === ancestor { return true }
-            next = parent(of: current)
-        }
-        return false
+        ancestors(of: view).contains { $0 === ancestor }
     }
     /// HTML's sequential focus scope follows the invoker, even when the
     /// popover was authored elsewhere. Never add a focus trap here.
     func following(_ source: NodeView) -> [NodeView] {
-        // One in a window of its own is a Tab loop of its own, as AppKit's popover is.
-        entries.filter { $0.source === source && $0.menu == nil && $0.native == nil }.map(\.popover)
+        // One in a window of its own is a Tab loop of its own, as AppKit's popover is; one drawn nowhere is in none.
+        entries.filter { $0.source === source && $0.menu == nil && $0.native == nil && !rendersNothing($0.popover, in: $0.stack) }
+            .map(\.popover)
     }
     func live(_ node: NodeView) -> Bool { presenter?.views[node.id] === node }
     /// In the page: under its root, a block's root (a route in a split's
@@ -270,17 +537,37 @@ package final class MenuHost: NSObject {
         let paged = sequence(first: view, next: out).contains { $0 === presenter.root }
         return paged || presenter.dialogs.presented.contains { contains($0, view) }
     }
-    func hidden(_ view: NSView) -> Bool {
-        sequence(first: view, next: { self.parent(of: $0) }).contains {
-            $0.isHidden || ($0 as? NodeView)?.style["display"]?.string == "none"
+    /// Whether `view` is hidden on its authored path, or, `byRoute`, whether a route on that path has left: one
+    /// behind a presentation, or switched away from (`routeInert`).
+    func hidden(_ view: NSView, byRoute: Bool = false) -> Bool {
+        ancestors(of: view).contains { ancestor in
+            let node = ancestor as? NodeView
+            return byRoute ? node?.routeInert == true : ancestor.isHidden || node?.style["display"]?.string == "none"
         }
     }
     func focusOwner(_ window: NSWindow) -> NSView? {
         guard let view = window.firstResponder as? NSView else { return nil }
         return (view as? NSTextView).flatMap { $0.isFieldEditor ? $0.delegate as? NSView : nil } ?? view
     }
+    /// Whether open `pop`, in `stack`, renders nothing, as HTML renders nothing of a popover whose authored
+    /// parent is hidden (a panel its own showing closed, say). It is painted with its layer hidden
+    /// (`syncUnrendered`), never AppKit's popover, menu or alert, which cannot be hidden in place; one of those
+    /// whose parent hides later closes (`sync`). A `manual` popover stays drawn, as it was.
+    func rendersNothing(_ pop: NodeView, in stack: PopoverStack?) -> Bool {
+        stack != nil && parent(of: pop).map { hidden($0) } == true
+    }
+    /// Hides or shows each painted popover's layer as its parent hides or shows. True when one changed.
+    @discardableResult private func syncUnrendered() -> Bool {
+        var changed = false
+        for entry in entries where entry.menu == nil && entry.native == nil {
+            let hide = rendersNothing(entry.popover, in: entry.stack)
+            if entry.layer.isHidden != hide { entry.layer.isHidden = hide; changed = true }
+        }
+        return changed
+    }
     func refresh() {
         guard let presenter else { return }
+        syncUnrendered()
         presenter.inputGates.refresh(Array(presenter.views.values))
         presenter.topLayerChanged()
         presenter.syncKeyViewLoop()
@@ -289,7 +576,7 @@ package final class MenuHost: NSObject {
     }
     /// The popover `source` shows, hides or toggles, as HTML resolves it
     /// (`Invocation`); nil for a dialog's commands, which `DialogHost` runs.
-    private func popoverInvocation(_ source: NodeView) -> Invocation? {
+    func popoverInvocation(_ source: NodeView) -> Invocation? {
         guard let invocation = presenter?.invocation(of: source),
               [.show, .hide, .toggle].contains(invocation.action) else { return nil }
         return invocation
@@ -298,13 +585,16 @@ package final class MenuHost: NSObject {
     /// alignment insets, rather than the node's layout box (D13); a run of
     /// a paragraph, to its lines' bounds, as an inline element's box is.
     func anchor(_ source: NodeView, in view: NSView, run: UInt32? = nil) -> NSRect {
-        // A button the window's bar shows has no box in the page (LLP 1115.002 D2).
-        if let bar = presenter?.toolbar.anchor(of: source, in: view) { return bar }
+        // A button the window's bar or menu bar shows has no box in the page (LLP 1115.002 D2, LLP 1133.025 D4).
+        if run == nil {
+            if let bar = presenter?.toolbar.anchor(of: source, in: view) { return bar }
+            if let status = presenter?.statusItems.anchor(of: source, in: view) { return status }
+        }
         if let run, let text = presenter?.inlineText(run) {
             let lines = source.inlineRects(text).reduce(CGRect.null) { $0.union($1) }
             if !lines.isNull { return source.convert(lines, to: view) }
         }
-        if let button = presenter?.controls.controls[source.id] as? NativeButtonMac {
+        if run == nil, let button = presenter?.controls.controls[source.id] as? NativeButtonMac {
             return button.convert(button.bounds, to: view)
         }
         return source.convert(source.bounds, to: view)
@@ -314,7 +604,7 @@ package final class MenuHost: NSObject {
     /// the event's listeners (a handler may retarget it, or give it one).
     func command(_ source: NodeView, fromNativeMenu: Bool = false, bubbled: Bool = false) -> (() -> Void)? {
         guard let presenter, source.isButton, !source.disabled, !(bubbled ? source.authoredInert : source.inert),
-              fromNativeMenu || !source.isHiddenOrHasHiddenAncestor || presenter.toolbar.contains(source) || presenter.statusItems.places(source),
+              fromNativeMenu || !source.isHiddenOrHasHiddenAncestor || presenter.toolbar.contains(source) || presenter.statusItems.visible(source),
               popoverInvocation(source) != nil || source.handlers.contains("press") else { return nil }
         return { [weak self, weak source] in
             guard let self, let source else { return }
@@ -323,9 +613,9 @@ package final class MenuHost: NSObject {
                   let invocation = self.popoverInvocation(source), self.live(invocation.target), !bubbled || !invocation.target.inert,
                   !self.showsModally(invocation.target) else { return }
             let pop = invocation.target
-            if invocation.action == .hide || (invocation.action == .toggle && self.isOpen(pop)) { self.close(pop) }
+            if invocation.action == .hide || (invocation.action == .toggle && self.showsAsPopover(pop)) { self.close(pop) }
             // AppKit closed it with this very click on its invoker: a toggle leaves it closed.
-            else if invocation.action == .show || !self.closedByThisClick(source) { self.show(pop, from: source, bubbled: bubbled) }
+            else if invocation.action == .show || !self.closedByThisClick(source) { self.show(pop, from: source, bubbled: bubbled, pressed: true) }
         }
     }
     /// Whether `source`'s popover command only hides its popover, as a menu
@@ -334,14 +624,26 @@ package final class MenuHost: NSObject {
     func opens(_ source: NodeView, _ pop: NodeView) -> Bool {
         popoverInvocation(source).map { $0.opens && $0.target === pop } ?? false
     }
+    func sourceVisible(_ source: NodeView) -> Bool {
+        guard let presenter else { return false }
+        return !hidden(source) || presenter.toolbar.contains(source) || presenter.statusItems.visible(source)
+    }
+    /// Whether `invoker` still holds open a popover shown from it that anchors to nothing, its own show having hidden
+    /// it (`showNow`): live and in the page, and while `spared`, in an active route. Once it shows again `spared`
+    /// ends, and its hiding then closes a popover in a stack as any source's does.
+    func invokerHolds(_ invoker: NodeView, spared: inout Bool, stack: PopoverStack?) -> Bool {
+        if spared, live(invoker), sourceVisible(invoker) { spared = false }
+        return live(invoker) && connected(invoker) && (spared ? !hidden(invoker, byRoute: true) : stack == nil || sourceVisible(invoker))
+    }
     /// `source` can still open `pop` in this presenter's window: live,
-    /// enabled, not inert, shown (or a toolbar's), and, for an invoker, pointing at it.
-    func invokes(_ source: NodeView, _ pop: NodeView, requiringTarget: Bool = true, bubbled: Bool = false) -> Bool {
+    /// enabled, not inert, shown (or a toolbar's or status item's), and, for an invoker, pointing at it.
+    func invokes(_ source: NodeView, _ pop: NodeView, requiringTarget: Bool = true, bubbled: Bool = false, spared: Bool = false) -> Bool {
         guard let presenter, presenter.viewport.window != nil else { return false }
         let bubbled = bubbled && presenter.dialogs.isBehindModal(source)
+        let visible = spared ? (connected(source) && !hidden(source, byRoute: true)) : sourceVisible(source)
         return live(source) && live(pop) && presenter.hosts(source.window) && !source.disabled
             && !(bubbled ? source.authoredInert : source.inert) && (!bubbled || !pop.inert)
-            && (!requiringTarget || opens(source, pop)) && (!hidden(source) || presenter.toolbar.contains(source) || presenter.statusItems.places(source))
+            && (!requiringTarget || opens(source, pop)) && visible
     }
     /// A choice awaiting its turn is checked as each batch lands and as a
     /// popover is presented again: one a change has invalidated is
@@ -355,90 +657,188 @@ package final class MenuHost: NSObject {
     /// In its turn among AppKit's sheet calls, as `show` is: a `hidePopover` asked after a `showPopover` that
     /// waits there follows it.
     func action(_ name: String, _ args: [Any]) {
-        SheetTransitions.perform { [weak self] in self?.actionNow(name, args) }
+        presenter?.noteSharedIDs(name, args)
+        let picked = pickedMenuRow
+        SheetTransitions.perform { [weak self, weak row = picked?.row, weak opener = picked?.opener] in
+            self?.actionNow(name, args, picked: row.flatMap { r in opener.map { (r, $0) } })
+        }
     }
-    private func actionNow(_ name: String, _ args: [Any]) {
+    private func actionNow(_ name: String, _ args: [Any], picked: (row: NodeView, opener: NodeView)? = nil) {
         guard let presenter, let id = args.first as? String,
-              let pop = presenter.carrying("popover").first(where: { $0.props["id"] == id }) else {
+              let pop = presenter.element(named: id), pop.props["popover"] != nil else {
             self.presenter?.session?.log("\(name) refused: no popover has that id"); return
         }
         let sourceId = args.count > 1 ? args[1] as? String : nil
-        let source = sourceId.flatMap { id in presenter.views.values.first { $0.props["id"] == id } }
-        if sourceId != nil && source == nil { presenter.session?.log("\(name) refused: no source has that id"); return }
+        let resolved = sourceId.flatMap(presenter.popoverSource(named:))
+        if sourceId != nil && resolved == nil { presenter.session?.log("\(name) refused: no source has that id"); return }
         if showsModally(pop) { presenter.session?.log("\(name) ignored: \(id) is open as a modal dialog"); return }
         let open = showsAsPopover(pop)
-        if itemMenu?.shows === pop, name != "showPopover" { itemMenu?.cancelTracking() } // `trackingEnded` reports it
-        else if name == "hidePopover" || name == "togglePopover" && open { close(pop) }
-        else if !open { show(pop, from: source) }
+        if name == "hidePopover" || name == "togglePopover" && open { close(pop) }
+        else if !open {
+            let opener = resolved.flatMap { $0.run == nil && $0.view === picked?.row ? picked?.opener : nil }
+            show(pop, from: resolved?.view, run: resolved?.run, pickedOpener: opener)
+        }
     }
     /// A popover, a menu or an alert opens in its turn among AppKit's sheet calls, after the sheets that wait to
     /// arrive (LLP 1115.002 D7.5): asked for while a sheet comes or goes, it opens over what is then there.
-    func show(_ pop: NodeView, from row: NodeView?, run: UInt32? = nil, contextMenu: Bool = false, bubbled: Bool = false) {
-        let invoked = row != nil
-        SheetTransitions.perform { [weak self, weak pop, weak row] in
-            self?.presenter?.dialogs.afterArrivals { [weak self, weak pop, weak row] in
-                guard let self, let pop, !invoked || row != nil else { return }
-                showNow(pop, from: row, run: run, contextMenu: contextMenu, bubbled: bubbled)
+    /// `pressed`: `row` is a button whose own popover command asks for it (`command`), not a `source=`.
+    func show(_ pop: NodeView, from row: NodeView?, run: UInt32? = nil, contextMenu: Bool = false, bubbled: Bool = false,
+              pressed: Bool = false, pickedOpener: NodeView? = nil) {
+        let invoked = row != nil, incarnation = row?.incarnation
+        let opener = pickedOpener ?? row.flatMap { pickedMenuRow?.row === $0 ? pickedMenuRow?.opener : nil }
+        SheetTransitions.perform { [weak self, weak pop, weak row, weak opener] in
+            self?.presenter?.dialogs.afterArrivals { [weak self, weak pop, weak row, weak opener] in
+                guard let self, let pop, !invoked || (row != nil && row?.incarnation == incarnation) else { return }
+                showNow(pop, from: row, run: run, contextMenu: contextMenu, bubbled: bubbled, pressed: pressed, pickedOpener: opener)
             }
         }
     }
-    private func showNow(_ pop: NodeView, from row: NodeView?, run: UInt32?, contextMenu: Bool, bubbled: Bool) {
+    /// `entry`'s NSMenu painted in its place under a hint (`paintNative`). A `manual` one stays out of HTML's stacks,
+    /// while `paintedMenu` keeps its platform Escape and outside-click dismissal while `platformMayDismiss` holds.
+    private func paintMenu(_ entry: Entry) {
+        guard let menu = entry.menu, let window = paintWindow(entry.popover, from: entry.source) else { return }
+        entry.menu = nil
+        entry.keepsPainted = true
+        if entry.kind == .manual { entry.paintedMenu = true }
+        entry.tracking = false
+        entry.confirmation?.cancel()
+        entry.confirmation = nil
+        entry.frame = entry.popover.frame
+        if let parent = entry.parent, let at = parent.subviews.firstIndex(of: entry.popover) { entry.index = at }
+        paint(entry, in: window)
+        entry.layer.isHidden = rendersNothing(entry.popover, in: entry.stack)
+        menu.cancelTrackingWithoutAnimation()
+        layout()
+        refresh()
+    }
+    /// Paint `entry` in `window`, hiding its layer when `unrendered`, and focus an authored `autofocus` descendant.
+    private func finishPainted(_ entry: Entry, unrendered: Bool, in window: NSWindow) {
+        guard let presenter else { return }
+        paint(entry, in: window)
+        entry.layer.isHidden = unrendered
+        layout()
+        // A plain popover leaves focus alone unless it has autofocus.
+        if let target = presenter.carrying("autofocus").first(where: {
+            contains(entry.popover, $0) && $0.props["autofocus"] == "true" && !$0.inert
+                && !$0.disabled && !$0.isHiddenOrHasHiddenAncestor
+        }) { window.makeFirstResponder(presenter.keyView(of: target)) }
+        refresh()
+    }
+    /// Present `pop` as a painted top-layer entry once `prepareShow` has settled its stack.
+    private func openPainted(_ pop: NodeView, kind: PopoverKind, stack: PopoverStack?,
+                             source: NodeView?, invoker: NodeView?, run: UInt32?, unrendered: Bool,
+                             spared: Bool = false, in window: NSWindow) {
+        guard let presenter else { return }
+        let entry = Entry(pop, kind: kind, stack: stack, source: source, invoker: invoker, previous: focusOwner(window), run: run, spared: spared)
+        recordPresentation(of: pop)
+        entry.order = presenter.dialogs.nextTopLayerOrder()
+        entries.append(entry)
+        presenter.popoverEvents.changed(pop, open: true)
+        finishPainted(entry, unrendered: unrendered, in: window)
+    }
+    private func runEligible(_ run: UInt32, in source: NodeView, contextMenu: Bool, bubbled: Bool) -> Bool {
+        guard let presenter, presenter.textHost(run) === source, let text = presenter.inlineText(run) else { return false }
+        if !contextMenu, text.props["disabled"] == "true" { return false }
+        if bubbled {
+            var current = presenter.inlineText(run)
+            while let r = current {
+                if r.props["inert"] == "true" { return false }
+                current = presenter.inlineText(r.parent)
+            }
+            return true
+        }
+        return !presenter.inlineInert(run)
+    }
+    private func showNow(_ pop: NodeView, from row: NodeView?, run: UInt32?, contextMenu: Bool, bubbled: Bool,
+                         pressed: Bool, pickedOpener: NodeView? = nil) {
         // A row of a menu opens a popover that is no menu as the menu's own invoker would (LLP 1021's
         // menu rule): an open menu's, or the native menu's it was chosen from, which has closed by now.
-        let menuRow = { (menu: NodeView?) in menu?.props["accessibilityRole"] == "menu" && row.map { self.contains(menu!, $0) } == true }
-        let picked = pop.props["accessibilityRole"] != "menu" && menuOpener.pops.contains(where: { menuRow($0.pop) }) ? menuOpener.opener : nil
+        // A pressed row follows the rule in every `role="menu"` popover, a hint included, as on the web
+        // (host/web/menu-rows.js). For a `source=`, which the web leaves to HTML, the rule stops at hints:
+        // a hint shown from a row of an open menu shows from that row, and a button in an open hint stays
+        // the source, so what it opens joins the hint's stack. A row picked from a native menu is hidden once
+        // the menu has closed, and opens from the menu's invoker while its press dispatches (`pickedOpener`).
+        let kind = pop.popoverKind
+        let besideMenu = pop.props["accessibilityRole"] != "menu" && (pressed || kind != .hint)
+        let picked = row.flatMap { hidden($0) ? pickedOpener : nil }
         var source = row, seen = Set<ObjectIdentifier>() // past any open submenu, to what opened the outermost menu
-        while pop.props["accessibilityRole"] != "menu", let e = entries.last(where: { e in e.popover.props["accessibilityRole"] == "menu" && source.map { s in contains(e.popover, s) } == true }),
-              seen.insert(ObjectIdentifier(e)).inserted { source = e.source }
+        let open = stacked()
+        while besideMenu, let s = source, pressed || nearestOpenPopover(of: s, in: open)?.kind != .hint, let e = entries.last(where: { e in
+                  (pressed || e.kind != .hint) && e.popover.props["accessibilityRole"] == "menu" && contains(e.popover, s)
+              }), seen.insert(ObjectIdentifier(e)).inserted { source = e.source }
         if source === row, let picked { source = picked }
         let bubbled = bubbled && source.map { presenter?.dialogs.isBehindModal($0) == true } == true
-        guard let presenter, !isOpen(pop), !showsModally(pop), live(pop), source.map(live) ?? true, pop.props["popover"] != nil,
+        var anchorRun = source === row ? run : nil
+        let anchorCard = isAnchorCard(pop, contextMenu: contextMenu)
+        let programmaticAnchor = anchorCard && !pressed
+        guard let presenter, let kind, !showsAsPopover(pop), !showsModally(pop), live(pop), source.map(live) ?? true,
               connected(pop), source.map(connected) ?? true, !pop.inert,
-              source.map({ !(bubbled ? $0.authoredInert : $0.inert) && !(contextMenu ? $0.formDisabled : $0.disabled) }) ?? true,
               pop.style["display"]?.string != "none", let page = presenter.viewport.window,
-              source.map({ !hidden($0) || presenter.toolbar.contains($0) }) ?? true else { return }
-        let window = source?.window.flatMap { presenter.hosts($0) ? $0 : nil } ?? page
+              programmaticAnchor
+                ? (source.map { anchorSourceLive($0, run: anchorRun) } ?? true)
+                : (source.map({ s in
+                    !(bubbled ? s.authoredInert : s.inert) && !(contextMenu ? s.formDisabled : s.disabled) && sourceVisible(s)
+                        && (anchorRun.map { runEligible($0, in: s, contextMenu: contextMenu, bubbled: bubbled) } ?? true)
+                }) ?? true) else { return }
         for old in leaving where old.node === pop { dismiss(old, immediately: true) }
-        // Only auto popovers form a dismissible stack. A manual popover does
-        // not close that stack when shown, or get closed by another auto.
-        if pop.props["popover"] != "manual" {
-            for entry in dismissible.reversed() {
-                if source.map({ contains(entry.popover, $0) }) == true || contains(entry.popover, pop) { break }
-                close(entry.popover, restoreFocus: false)
-            }
+        guard let prepared = prepareShow(pop, kind: kind, source: source, allowHiddenSource: programmaticAnchor),
+              live(pop), source.map(live) ?? true, connected(pop), source.map(connected) ?? true,
+              !programmaticAnchor || (source.map { anchorSourceLive($0, run: anchorRun) } ?? true),
+              pop.popoverKind == kind, !showsAsPopover(pop) else { return }
+        // Its own show can hide its source (closing the popover that held it): as in HTML it stays open and
+        // anchors to nothing then, and the source stays its invoker for the stacks. An unrelated blur hiding
+        // the source spares nothing.
+        let invoker = source
+        if !programmaticAnchor, let s = source,
+           !sourceVisible(s) || (anchorRun.map { presenter.textHost($0) !== s || presenter.inlineText($0) == nil } ?? false) {
+            guard prepared.spared || prepared.stack == nil else { return }
+            source = nil; anchorRun = nil
         }
-        guard live(pop), source.map(live) ?? true, connected(pop), source.map(connected) ?? true else { return }
+        // After `prepareShow` has painted what was over a hint, which may have been its authored parent.
+        let stack = prepared.stack, unrendered = rendersNothing(pop, in: stack)
+        let window = paintWindow(pop, from: source) ?? page
         // A confirmation in the alert shape is the platform's alert, a sheet
         // on the window (LLP 1115.000 D7.6, AlertsMac.swift); a chooser is
-        // the menu below.
-        if isConfirmation(pop), presenter.alerts.isOpen(pop) || presenter.alerts.present(pop, from: source, popover: true) { return }
-        let entry = Entry(pop, source: source, previous: focusOwner(window), run: run, bubbled: bubbled)
-        presentations[pop.id, default: 0] += 1
-        revalidate()
-        if let source {
+        // the menu below. The alert keeps its place in its stack (`unentered`).
+        if isConfirmation(pop) {
+            if presenter.alerts.isOpen(pop) { return }
+            if !unrendered, presenter.alerts.present(pop, from: source, popover: true, stack: stack, invoker: invoker, spared: prepared.spared) {
+                return
+            }
+        }
+        let entry = Entry(pop, kind: kind, stack: stack, source: source, invoker: invoker, previous: focusOwner(window),
+                          run: anchorRun, bubbled: bubbled, spared: prepared.spared)
+        if anchorCard { entry.anchorFlip = false }
+        recordPresentation(of: pop)
+        if let source, !unrendered {
             if !paintsMenus {
                 if isConfirmation(pop) {
+                    // Only a popover that may be the platform's menu becomes one (`platformMayDismiss`).
                     // A shape the menu cannot present is said, and stays painted.
-                    if let owner = confirmation(of: pop, from: source, bubbled: entry.bubbled) { entry.confirmation = owner; entry.menu = menu(of: owner) }
+                    if pop.platformMayDismiss, let owner = confirmation(of: pop, from: source, bubbled: entry.bubbled) {
+                        entry.confirmation = owner; entry.menu = menu(of: owner)
+                    }
                 } else if isMenuShaped(pop) {
-                    menuOpener = MenuOpener(pop, opener: source) // what opened it, `showPopover(source=)` too
-                    entry.menu = menu(of: pop, from: opens(source, pop) ? source : nil, bubbled: entry.bubbled)
+                    entry.menu = menu(of: pop, from: opens(source, pop) ? source : nil, opener: source, bubbled: entry.bubbled)
                 }
             } else {
-                entry.substitutesMenu = isConfirmation(pop) ? confirmation(of: pop, from: source, bubbled: entry.bubbled, quiet: true) != nil : isMenuShaped(pop)
+                entry.substitutesMenu = isConfirmation(pop)
+                    ? (pop.platformMayDismiss && confirmation(of: pop, from: source, bubbled: entry.bubbled, quiet: true) != nil)
+                    : isMenuShaped(pop)
             }
         }
         entry.order = presenter.dialogs.nextTopLayerOrder()
         entries.append(entry)
         // A menu's shape under the driver stays the painted menu it was.
-        let windowed = wantsWindow(pop)
+        let windowed = wantsWindow(pop) && !unrendered
         presenter.popoverEvents.changed(pop, open: true)
         if let menu = entry.menu {
             // Leave native tracking until the click and its app batch finish.
             RunLoop.main.perform(inModes: [.common]) { [weak self, weak source, weak entry] in
-                guard let self, let entry, self.entries.contains(where: { $0 === entry }) else { return }
+                guard let self, let entry, entry.menu === menu, self.entries.contains(where: { $0 === entry }) else { return }
                 guard let source, self.live(source), self.live(entry.popover), source.window === window,
                       !(entry.bubbled ? source.authoredInert : source.inert), !source.disabled,
+                      entry.run.map({ self.runEligible($0, in: source, contextMenu: false, bubbled: entry.bubbled) }) ?? true,
                       !entry.bubbled || !entry.popover.inert, entry.confirmation.map(self.valid) ?? true
                 else { self.close(entry.popover); return }
                 entry.tracking = true
@@ -446,26 +846,21 @@ package final class MenuHost: NSObject {
                 // only been recorded: it presses once AppKit's tracking of
                 // `source` has unwound and the menu has closed.
                 let requiresTarget = self.opens(source, entry.popover)
-                self.track(menu, positioning: entry.focusedItem, at: self.popUpPoint(menu, entry.popover, in: source), in: source, entry: entry, valid: {
+                self.track(menu, positioning: entry.focusedItem, at: self.popUpPoint(menu, entry.popover, in: source, run: entry.run), in: source, entry: entry, valid: {
                     self.invokes(source, entry.popover, requiringTarget: requiresTarget, bubbled: entry.bubbled)
+                        && (entry.run.map { self.runEligible($0, in: source, contextMenu: false, bubbled: entry.bubbled) } ?? true)
                         && (entry.confirmation.map(self.valid) ?? true)
                 }) {
+                    let stillMenu = entry.menu === menu
                     entry.tracking = false
-                    if self.entries.contains(where: { $0 === entry }) { self.close(entry.popover, cancelling: false) }
+                    if stillMenu, self.entries.contains(where: { $0 === entry }) { self.close(entry.popover, cancelling: false) }
                 }
                 if let owner = entry.confirmation { DispatchQueue.main.async { owner.finished = true } }
             }
         } else if windowed, let source, present(entry, from: source, in: window) {
             refresh()
         } else {
-            paint(entry, in: window)
-            layout()
-            // A plain popover leaves focus alone unless it has autofocus.
-            if let target = presenter.carrying("autofocus").first(where: {
-                contains(pop, $0) && $0.props["autofocus"] == "true" && !$0.inert
-                    && !$0.disabled && !$0.isHiddenOrHasHiddenAncestor
-            }) { window.makeFirstResponder(presenter.keyView(of: target)) }
-            refresh()
+            finishPainted(entry, unrendered: unrendered, in: window)
         }
     }
     /// LLP 1021 §5.1: a context menu, its popover's menu rows as an NSMenu
@@ -479,31 +874,49 @@ package final class MenuHost: NSObject {
     /// keyboard has none, and its menu's top left is at `point`.
     func context(_ source: NodeView, at point: NSPoint, run: UInt32? = nil, click: NSEvent? = nil) {
         guard let name = contextPopover(source, run: run) else { return }
+        // A list may renew the source for another item before this turn: then it asked for nothing.
+        let incarnation = source.incarnation
         RunLoop.main.perform(inModes: [.common]) { [weak self, weak source] in
-            guard let self, let presenter = self.presenter, let source, self.live(source), self.contextPopover(source, run: run) == name,
+            guard let self, let presenter = self.presenter, let source, source.incarnation == incarnation,
+                  self.live(source), self.contextPopover(source, run: run) == name,
                   !source.formDisabled, !source.inert, !self.hidden(source), presenter.hosts(source.window),
                   run.map({ !presenter.inlineInert($0) }) ?? true else { return }
-            guard let pop = presenter.carrying("popover").first(where: { $0.props["id"] == name && !self.isConfirmation($0) }) else {
+            guard let pop = presenter.element(named: name), pop.props["popover"] != nil, !self.isConfirmation(pop) else {
                 presenter.session?.log("context menu \(name) refused: no popover has that id")
                 return
             }
-            // A source in an open popover nests its menu there, as HTML's
-            // popover stack nests one shown with that source: the popovers
-            // holding it stay open, every auto popover above them closes,
-            // and a manual one stays.
-            for entry in self.dismissible.reversed() {
-                if self.contains(entry.popover, source) { break }
-                self.closeEntry(entry.popover, restoreFocus: false)
+            // An open auto or hint popover asked for from a node outside it closes and opens again from
+            // that node, as a context menu opens at each request: only one above the front modal, as one
+            // beneath it may hold that modal's dialog, which its closing would close.
+            if self.dismissible.contains(where: { $0.popover === pop }), !self.containsThroughInvokers(pop, source) {
+                self.close(pop, restoreFocus: false)
             }
             // As an NSMenu, one that is not menu-shaped would be closed by the
             // next batch's `sync` before it tracked, and nothing would open.
             if paintsMenus || !self.isMenuShaped(pop) { self.show(pop, from: source, run: run, contextMenu: true); return }
-            // A new presentation only if it has an item: it retires picks of the last.
-            guard pop.menuRowsThroughSections.contains(where: \.isButton) else { return }
-            self.presentations[pop.id, default: 0] += 1
-            self.revalidate()
+            // A new presentation only if it can open and has an item: it retires picks of the last.
+            guard !self.showsAsPopover(pop), !self.showsModally(pop), self.connected(pop), !pop.inert,
+                  pop.style["display"]?.string != "none",
+                  pop.menuRowsThroughSections.contains(where: \.isButton), let kind = pop.popoverKind,
+                  let page = presenter.viewport.window else { return }
+            guard let prepared = self.prepareShow(pop, kind: kind, source: source),
+                  self.live(pop), self.live(source), self.connected(pop), self.connected(source),
+                  pop.popoverKind == kind, !self.showsAsPopover(pop) else { return }
+            // One whose parent is hidden renders nothing, and one whose source is hidden has nowhere to pop up,
+            // either perhaps its own show's doing: it is painted, as `showNow` paints it, its source its invoker.
+            let unrendered = self.rendersNothing(pop, in: prepared.stack)
+            let visible = self.sourceVisible(source)
+            if unrendered || !visible {
+                guard visible || prepared.spared || prepared.stack == nil else { return }
+                self.openPainted(pop, kind: kind, stack: prepared.stack, source: visible ? source : nil, invoker: source,
+                                 run: visible ? run : nil, unrendered: unrendered, spared: !visible && prepared.spared,
+                                 in: self.paintWindow(pop, from: source) ?? page)
+                return
+            }
+            self.recordPresentation(of: pop)
             let menu = self.contextMenu(of: pop, on: source)
-            let entry = Entry(pop, source: source, previous: source.window.flatMap(self.focusOwner), run: run)
+            let entry = Entry(pop, kind: kind, stack: prepared.stack, source: source, invoker: source,
+                              previous: source.window.flatMap(self.focusOwner), run: run)
             entry.menu = menu; entry.tracking = true
             entry.order = presenter.dialogs.nextTopLayerOrder()
             self.entries.append(entry)
@@ -512,8 +925,9 @@ package final class MenuHost: NSObject {
                 self.contextPopover(source, run: run) == name && !source.formDisabled && !source.inert && !self.hidden(source)
                     && (run.map { !presenter.inlineInert($0) } ?? true)
             }) {
+                let stillMenu = entry.menu === menu
                 entry.tracking = false
-                if self.entries.contains(where: { $0 === entry }) { self.close(pop, cancelling: false) }
+                if stillMenu, self.entries.contains(where: { $0 === entry }) { self.close(pop, cancelling: false) }
             }
         }
     }
@@ -528,22 +942,36 @@ package final class MenuHost: NSObject {
     /// the split's pane when `source` is in it. One whose author wrote `left`
     /// or `top` pops up at that viewport point, where AppKit keeps it on
     /// screen as it keeps a context menu (LLP 1021 D2).
-    func popUpPoint(_ menu: NSMenu, _ pop: NodeView, in source: NodeView) -> NSPoint {
+    func popUpPoint(_ menu: NSMenu, _ pop: NodeView, in source: NodeView, run: UInt32? = nil) -> NSPoint {
         if let presenter, let at = PositionArea.inset(of: pop, viewport: presenter.clientSize) {
             return presenter.point(fromClient: at, in: source)
         }
         let column = presenter.map { $0.navigation.stackSplit.pane(holding: source) ?? $0.viewport }
         let bounds = column.map { source.convert($0.bounds, from: $0) } ?? .infinite
-        return PositionArea.origin(PositionArea.of(pop), anchor: anchor(source, in: source), size: menu.size,
+        return PositionArea.origin(PositionArea.of(pop), anchor: anchor(source, in: source, run: run), size: menu.size,
                                    margins: PositionArea.margins(of: pop), overflow: .platform, in: bounds)
     }
-    func close(_ pop: NodeView, restoreFocus: Bool = true, cancelling: Bool = true) {
-        // Hiding an auto stack never hides a manual popover above it.
-        if let initial = entries.firstIndex(where: { $0.popover === pop }), entries[initial].value != "manual" {
-            for entry in entries[(initial + 1)...].reversed() where entry.value != "manual" {
-                closeEntry(entry.popover, restoreFocus: restoreFocus)
-            }
+    /// Closes every popover stacked above `pop` (or nested under it in `.hint`), while `pop` is still open.
+    func closeDependents(of pop: NodeView, restoreFocus: Bool) {
+        let open = stacked()
+        closeByIDs(PopoverStacks.closeDependents(of: pop.id, in: stackItems(open), nestedIn: { self.isNested($0, in: $1, open: open) }),
+                   restoreFocus: restoreFocus)
+    }
+    /// A source a list renewed for another item (LLP 1078, RenewMac.swift):
+    /// what it opened was the old item's, and closes as it would with the
+    /// view, which it lets go of as the view's destroy would. Focus goes back
+    /// where it was unless that was the row.
+    func renewed(_ view: NodeView) {
+        if let menu = itemMenu, menu.source === view, let pop = menu.shows { close(pop, restoreFocus: false) }
+        if let alert = presenter?.alerts.presented, alert.source === view || alert.invoker === view, let node = alert.node { presenter?.alerts.close(node) }
+        for entry in entries where entry.previous?.belongs(to: view) == true { entry.previous = nil }
+        for entry in entries where entry.source === view || entry.invoker === view {
+            entry.source = nil; entry.invoker = nil
+            close(entry.popover, restoreFocus: entry.previous.map { !$0.isDescendant(of: view) } ?? true)
         }
+    }
+    func close(_ pop: NodeView, restoreFocus: Bool = true, cancelling: Bool = true) {
+        closeDependents(of: pop, restoreFocus: restoreFocus)
         closeEntry(pop, restoreFocus: restoreFocus, cancelling: cancelling)
     }
 
@@ -551,9 +979,14 @@ package final class MenuHost: NSObject {
     private func closeEntry(_ pop: NodeView, restoreFocus: Bool, cancelling: Bool = true, notifyDialogs: Bool = true) {
         presenter?.mouseChain.bubbledPress?.cancel(in: pop)
         if presenter?.alerts.close(pop, notify: notifyDialogs) == true { return }
+        if let menu = itemMenu, menu.shows === pop {
+            itemMenuClosed(menu)
+            return menu.cancelTracking()
+        }
         guard isOpen(pop) else { return }
         var waitsForSheet = false
         if let presenter {
+            // The modal alert it holds. A popover's alert closes with what its stack closes (`unentered`).
             if let alert = presenter.alerts.presented, !alert.popover, let node = alert.node, containsThroughInvokers(pop, node) {
                 alert.keyPopover = nil
                 presenter.alerts.close(node, notify: notifyDialogs)
@@ -574,7 +1007,7 @@ package final class MenuHost: NSObject {
         guard let index = entries.firstIndex(where: { $0.popover === pop }) else { return }
         // AppKit's popover held the keyboard in its own window, and the
         // window under it kept its first responder: nothing to give back.
-        let entry = entries[index], window = entry.native == nil ? presenter?.viewport.window : nil
+        let entry = entries[index], window = entry.native == nil ? (entry.layer.window ?? presenter?.viewport.window) : nil
         let hadFocus = window.flatMap(focusOwner).map { contains(pop, $0) } ?? false
         // Opened by VO-Space, which moves no focus, and closed with the focus
         // where it was: VoiceOver goes back to the trigger it pressed, as
@@ -608,13 +1041,13 @@ package final class MenuHost: NSObject {
                !((previous as? NodeView)?.inert ?? false) {
                 window.makeFirstResponder(previous)
                 if previous === entry.previous, let range = entry.selection, let editor = window.firstResponder as? NSTextView { editor.setSelectedRange(range) }
-            } else { window.makeFirstResponder(presenter?.viewport) }
+            } else { window.makeFirstResponder(window === presenter?.viewport.window ? presenter?.viewport : window.contentView) }
         }
         if let native = entry.native {
             // Keep the native container until its sheet can return the dialog to its authored parent.
             if waitsForSheet {
-                SheetTransitions.perform { [weak self] in self?.dismiss(native) }
-            } else { dismiss(native) }
+                SheetTransitions.perform { [weak self] in self?.dismiss(native); self?.layout() }
+            } else { dismiss(native); layout() }
             refresh()
         } else if entry.menu == nil {
             restore(entry)
@@ -624,19 +1057,19 @@ package final class MenuHost: NSObject {
     func reset() {
         while let last = entries.last { closeEntry(last.popover, restoreFocus: false, notifyDialogs: false) }
         for old in leaving { dismiss(old, immediately: true) }
-        popovers.removeAll(); presentations.removeAll()
+        popovers.removeAll(); presentations.removeAll(); notedMenuShapes.removeAll()
         pointerDown = nil
         clearMenuInteraction()
     }
 
     /// End a tracked menu and discard the choices that wait their turn: a new modal or a reset supersedes them.
     private func clearMenuInteraction() {
-        itemMenu?.cancelTracking()
+        if let menu = itemMenu { itemMenuClosed(menu); menu.cancelTracking() }
         choosing.forEach { $0.cancel() }; choosing.removeAll()
         picking.forEach { $0.cancelled = true }; picking.removeAll()
         afterTracking.removeAll()
         escapeHeld = false
-        invocationOwner = nil; dismissedByClick = nil; itemMenu = nil; menuOpener = MenuOpener()
+        invocationOwner = nil; dismissedByClick = nil; itemMenu = nil; pickedMenuRow = nil
     }
     func children(_ parent: NSView, _ wanted: [NodeView]) {
         for entry in entries {
@@ -667,17 +1100,27 @@ package final class MenuHost: NSObject {
         }
         for pop in presenter.carrying("popover") where pop.props["accessibilityRole"] == "menu" {
             rejectActiveMenuProperties(in: pop)
+            noteMenuShape(pop, noted: &notedMenuShapes)
         }
+        if let menu = itemMenu, !itemMenuValid(menu), let pop = menu.shows { close(pop, restoreFocus: false) }
         for entry in entries {
+            guard entries.contains(where: { $0 === entry }) else { continue }
             let source = entry.source
             // Beneath the modal it holds, the modal alone makes it inert, and it stays.
             let belowModal = entry.order < presenter.dialogs.modalOrder
             guard (!entry.sourced || source != nil), source.map(live) ?? true, live(entry.popover), source.map(connected) ?? true, connected(entry.popover),
+                  entry.anchorFlip != nil || entry.sourced || !entry.invoked || entry.invoker.map({ invokerHolds($0, spared: &entry.spared, stack: entry.stack) }) == true,
                   source.map({ presenter.hosts($0.window) }) ?? true, presenter.viewport.window != nil,
-                  entry.value == entry.popover.props["popover"], !(belowModal ? entry.popover.authoredInert : entry.popover.inert),
-                  (entry.value == "manual" || entry.parent.map(hidden) != true),
+                  entry.kind == entry.popover.popoverKind, !(belowModal ? entry.popover.authoredInert : entry.popover.inert),
+                  // A manual popover stays open when its parent or source hides, and a painted one in a stack
+                  // while its parent hides (`rendersNothing`).
+                  entry.menu == nil && entry.native == nil || !rendersNothing(entry.popover, in: entry.stack),
                   entry.popover.style["display"]?.string != "none",
-                  entry.value == "manual" || source.map({ !hidden($0) || presenter.toolbar.contains($0) }) ?? true,
+                  entry.anchorFlip != nil
+                    ? anchorEntrySourceLive(entry)
+                    : (entry.stack == nil || (source.map { s in
+                        sourceVisible(s) && (entry.run.map { presenter.textHost($0) === s && presenter.inlineText($0) != nil } ?? true)
+                    } ?? true)),
                   entry.menu == nil || (entry.confirmation.map(valid) ?? isMenuShaped(entry.popover))
             else { close(entry.popover); continue }
             if entry.menu != nil { rejectActiveMenuProperties(in: entry.popover) }
@@ -697,61 +1140,12 @@ package final class MenuHost: NSObject {
             let hidden = (!owns(pop) && !presenter.dialogs.owns(pop)) || pop.style["display"]?.string == "none"
             if pop.isHidden != hidden { pop.isHidden = hidden; changed = true }
         }
+        changed = syncUnrendered() || changed
         if changed { refresh() }
         layout()
     }
-    package func layout() {
-        guard let presenter else { return }
-        // Each owner's painted layers stay last among its views in the order
-        // they opened, with the backdrops of the dialogs painted there: a
-        // dialog over the popover that holds it, a popover over the dialog
-        // it opened from. A layer moved to a new owner (a split ending), or
-        // a route mounted after it in the pane, is put back on top and
-        // ranked among its owner's (its depth was its old owner's).
-        let painted = entries.filter { $0.menu == nil && $0.native == nil }
-        var hosts: [NSView] = []
-        for entry in painted {
-            // One opened with no invoker (`showPopover(id)`) stays where it is.
-            guard let host = layerHost(entry, in: entry.source?.window ?? entry.layer.window) ?? entry.layer.superview else { continue }
-            if entry.layer.superview !== host { host.addSubview(entry.layer); entry.layer.setPaintForeground() }
-            if !hosts.contains(where: { $0 === host }) { hosts.append(host) }
-        }
-        for host in hosts {
-            let popovers = painted.filter { $0.layer.superview === host }.map { ($0.order, $0.layer as NSView) }
-            let backdrops = presenter.dialogs.entries.filter { $0.backdrop.superview === host }.map { ($0.order, $0.backdrop as NSView) }
-            let layers = (popovers + backdrops).sorted { $0.0 < $1.0 }.map(\.1)
-            if !zip(host.subviews.suffix(layers.count), layers).allSatisfy({ $0 === $1 }) {
-                for layer in layers { host.addSubview(layer) }
-                PaintOrder.changed(host)
-            }
-        }
-        for entry in painted {
-            entry.layer.frame = entry.layer.superview?.bounds ?? presenter.viewport.bounds
-            presenter.zoomOverPage(entry.layer)
-            let anchor: NSRect = entry.source.map { self.anchor($0, in: entry.layer, run: entry.run) } ?? .zero
-            var box = entry.frame
-            // The page scrolls under a layer in its own window; a sheet's layer is its own extent.
-            let document = presenter.viewport.documentView.flatMap { $0.window != nil && $0.window === entry.layer.window ? $0 : nil }
-            let page = document.map { $0.convert($0.bounds, to: entry.layer) } ?? entry.layer.bounds
-            if entry.sourced {
-                // Sized in its option's region, as the web's (PopoverRegion.swift).
-                // A button in the window's bar scrolls with nothing.
-                let scroll = entry.source.flatMap { presenter.toolbar.anchor(of: $0, in: entry.layer) == nil ? presenter.anchorScroll($0, outside: entry.layer) : nil } ?? .zero
-                let at = presenter.placePainted(entry.popover, laid: box.size, anchor: anchor, scroll: scroll,
-                                                pageScroll: document == nil ? .zero : presenter.viewport.contentView.bounds.origin, overflow: PositionArea.overflow(of: entry.popover, page: page),
-                                                history: &entry.placement, told: &entry.block, in: entry.layer, bounds: entry.layer.bounds)
-                box = NSRect(origin: at.origin, size: at.size)
-            } else if let at = presenter.placeAtInset(entry.popover, laid: box.size, told: &entry.block, in: entry.layer, bounds: entry.layer.bounds) {
-                box.origin = at.origin
-            } else {
-                // One opened with no invoker sits in the middle, sized in the viewport its top layer implies.
-                box.origin = NSPoint(x: (entry.layer.bounds.width - box.width) / 2, y: (entry.layer.bounds.height - box.height) / 2)
-            }
-            if entry.popover.frame != box { entry.popover.frame = box }
-        }
-    }
-
-    /// Shared by the local event monitor and direct agent event delivery.
+    /// Shared by the local event monitor and direct agent event delivery. No NSMenu tracks under an open hint
+    /// (`paintMenu`), so the hint's Escape comes here.
     func key(_ event: NSEvent) -> Bool {
         guard event.keyCode == 53, let window = event.window, window !== presenter?.alerts.sheet,
               presenter?.hosts(window) == true else { return false }
@@ -761,11 +1155,15 @@ package final class MenuHost: NSObject {
         }
         // A sheet's window and a popover's hold this session's nodes alone.
         guard let presenter, window !== presenter.viewport.window || presenter.ownsPagePresentationKeys(in: window) else { return false }
-        guard let last = dismissible.last,
+        guard let target = topEscapeTarget,
               (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return false }
         if event.type == .keyDown, !event.isARepeat {
             escapeHeld = true
-            close(last.popover)
+            switch target {
+            case .popover(let pop): close(pop)
+            case .alert(let pop):
+                if !presenter.alerts.key("Escape"), let pop, showsAsPopover(pop) { close(pop) }
+            }
         }
         return true
     }
@@ -774,13 +1172,16 @@ package final class MenuHost: NSObject {
     /// released over the same one (the spec's "popover pointerdown target",
     /// https://html.spec.whatwg.org/multipage/popover.html#popover-light-dismiss).
     func pointer(_ event: NSEvent) {
+        // An alert has no outside (LLP 1115.000 D13.4): no session window light-dismisses while its sheet is up.
         guard [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp].contains(event.type),
-              hasDismissiblePopover, let window = event.window, window !== presenter?.alerts.sheet, presenter?.hosts(window) == true else { return }
-        let (ancestor, hit) = clickedPopover(at: event.locationInWindow, in: window)
-        if event.type == .leftMouseUp || event.type == .rightMouseUp { return release(event.buttonNumber, at: ancestor) }
+              hasDismissiblePopover, presenter?.alerts.presented?.withdrawn != false,
+              let window = event.window, window !== presenter?.alerts.sheet,
+              presenter?.hosts(window) == true else { return }
+        let target = clickedPopover(at: event.locationInWindow, in: window)
+        if event.type == .leftMouseUp || event.type == .rightMouseUp { return release(event.buttonNumber, at: target) }
         pressCount += 1
-        pointerDown = (event.buttonNumber, ancestor, pressCount)
-        guard hit else { return }
+        pointerDown = (event.buttonNumber, target.ancestor, target.manualKept, pressCount)
+        guard target.hit else { return }
         settle(pressCount, button: event.buttonNumber, pressedAt: event.timestamp, in: window)
     }
     /// A view that tracks a press itself (NSTextView, a field editor,
@@ -799,9 +1200,9 @@ package final class MenuHost: NSObject {
             guard let self, let window, self.pointerDown?.press == press else { return }
             if let taken = NSApp.currentEvent, taken.type == (button == 0 ? .leftMouseUp : .rightMouseUp),
                taken.window === window, taken.timestamp >= at {
-                self.release(button, at: self.clickedPopover(at: taken.locationInWindow, in: window).ancestor)
+                self.release(button, at: self.clickedPopover(at: taken.locationInWindow, in: window))
             } else if case let hand = Self.handRelease(button, window), hand.time >= at {
-                self.release(button, at: self.clickedPopover(at: hand.point, in: window).ancestor)
+                self.release(button, at: self.clickedPopover(at: hand.point, in: window))
             } else if NSEvent.pressedMouseButtons & (1 << button) != 0 {
                 // Still held, and no view tracking it: its release usually
                 // comes through the monitor. Look again in a moment, in case a
@@ -823,30 +1224,55 @@ package final class MenuHost: NSObject {
         return (ProcessInfo.processInfo.systemUptime - CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: type),
                 window.mouseLocationOutsideOfEventStream)
     }
-    private func release(_ button: Int, at ancestor: UInt32?) {
-        defer { pointerDown = nil }
-        guard let down = pointerDown, down.button == button, down.ancestor == ancestor else { return }
-        for entry in dismissible.reversed() {
-            if entry.popover.id == ancestor { break }
-            close(entry.popover, restoreFocus: false)
-        }
+    private struct PointerHit {
+        let ancestor: UInt32?
+        let manualKept: Set<UInt32>
+        let hit: Bool
     }
-    /// The spec's "topmost clicked popover" at a point in `window`: the
-    /// auto popover the view there is in or invokes, and whether any view
-    /// of the content is there.
-    private func clickedPopover(at point: NSPoint, in window: NSWindow) -> (ancestor: UInt32?, hit: Bool) {
-        guard let content = window.contentView else { return (nil, false) }
-        let hit = content.hitTest(content.superview?.convert(point, from: nil) ?? point)
-        let ancestor = dismissible.last(where: { entry in
-            guard let hit else { return false }
-            if contains(entry.popover, hit) { return true }
-            // An eligible invoker of it: a press there toggles it, and is not outside it.
-            return sequence(first: hit, next: { self.parent(of: $0) }).contains {
-                guard let node = $0 as? NodeView, !node.disabled, !node.inert else { return false }
-                return self.popoverInvocation(node)?.target === entry.popover
+    private func release(_ button: Int, at target: PointerHit) {
+        defer { pointerDown = nil }
+        guard let down = pointerDown, down.button == button else { return }
+        let closeManual = aboveModal.reversed().filter {
+            $0.platformDismisses && !down.manualKept.contains($0.popover.id) && !target.manualKept.contains($0.popover.id)
+        }.map(\.popover.id)
+        if down.ancestor == target.ancestor {
+            let open = stacked(aboveModalOnly: true)
+            closeByIDs(PopoverStacks.hideAllUntil(target.ancestor, in: stackItems(open), nestedIn: { self.isNested($0, in: $1, open: open) }), restoreFocus: false)
+        }
+        if !closeManual.isEmpty { closeByIDs(closeManual, restoreFocus: false) }
+    }
+    private func clickedPopover(at point: NSPoint, in window: NSWindow) -> PointerHit {
+        guard let content = window.contentView else { return PointerHit(ancestor: nil, manualKept: [], hit: false) }
+        guard let hit = content.hitTest(content.superview?.convert(point, from: nil) ?? point) else {
+            return PointerHit(ancestor: nil, manualKept: [], hit: false)
+        }
+        return topmostClickedPopover(from: hit)
+    }
+    /// HTML's `topmost clicked popover` (https://html.spec.whatwg.org/multipage/popover.html#topmost-clicked-popover):
+    /// the higher-ranked of the nearest inclusive open stacked popover and the nearest eligible
+    /// invoker targeting an open stacked popover (`.hint` above `.auto`, later opening order higher),
+    /// plus any painted `manual` menu kept open by this hit.
+    private func topmostClickedPopover(from hit: NSView) -> PointerHit {
+        let open = Array(aboveModal)
+        var clicked: Entry?, targeted: Entry?
+        var manualKept = Set(open.filter { $0.platformDismisses && containsThroughInvokers($0.popover, hit) }.map(\.popover.id))
+        let hasManual = open.contains { $0.platformDismisses }
+        for view in ancestors(of: hit) {
+            if clicked == nil, let entry = open.first(where: { $0.popover === view && $0.stack != nil }) { clicked = entry }
+            if targeted == nil || hasManual, let node = view as? NodeView, !node.disabled, !node.inert,
+               let target = popoverInvocation(node)?.target {
+                if targeted == nil, let entry = open.first(where: { $0.popover === target && $0.stack != nil }) { targeted = entry }
+                if let entry = open.first(where: { $0.popover === target && $0.platformDismisses }) { manualKept.insert(entry.popover.id) }
             }
-        })?.popover.id
-        return (ancestor, hit != nil)
+            if clicked != nil && targeted != nil && !hasManual { break }
+        }
+        func rank(_ entry: Entry?) -> Int {
+            guard let entry, let stack = entry.stack else { return -1 }
+            let same = open.filter { $0.stack == stack }
+            guard let index = same.firstIndex(where: { $0 === entry }) else { return -1 }
+            return stack == .hint ? open.count + index : index
+        }
+        return PointerHit(ancestor: (rank(clicked) > rank(targeted) ? clicked : targeted)?.popover.id, manualKept: manualKept, hit: true)
     }
     var observation: [String: Any]? {
         entries.last.map { entry in
@@ -857,8 +1283,9 @@ package final class MenuHost: NSObject {
         }
     }
 
-    /// Whether `pop` is menu-shaped (`NodeView.menuShaped`, LLP 1021 D3).
-    func isMenuShaped(_ pop: NodeView) -> Bool { pop.menuShaped }
+    /// Whether `pop` is menu-shaped (`NodeView.menuShaped`, LLP 1021 D3) and may be
+    /// an `NSMenu` (`PopoverKind.platformMayDismiss`, LLP 1021 D2).
+    func isMenuShaped(_ pop: NodeView) -> Bool { pop.platformMayDismiss && pop.menuShaped }
     /// LLP 1021 §5, "Submenus": the popover `row` opens as a submenu, a
     /// menu-shaped one (D3) it shows or toggles (`Invocation`),
     /// not a confirmation, and not already on `path` (the popovers from the
@@ -873,97 +1300,23 @@ package final class MenuHost: NSObject {
         return sub
     }
     /// `pop`'s menu as `source`'s context menu: a chosen row's popover opens
-    /// from the pressed node, the record set before the menu is built so its
-    /// beside-written submenus join it as they are.
+    /// from the pressed node, its beside-written submenus included.
     func contextMenu(of pop: NodeView, on source: NodeView) -> NSMenu {
-        menuOpener = MenuOpener(pop, opener: source)
-        return menu(of: pop)
+        menu(of: pop, opener: source)
     }
     /// `pop`'s button menu, opened from `source` (nil for a context menu,
-    /// and when a test builds one with no invoker).
-    func menu(of pop: NodeView, from source: NodeView? = nil, bubbled: Bool = false) -> NSMenu {
-        if let source { menuOpener = MenuOpener(pop, opener: source) }
-        let menu = items(of: pop, path: [], from: source, presentation: presentation(of: pop), once: Picked(), bubbled: bubbled)
-        // The popover's `aria-label` titles the menu ("Open location in"). A
-        // submenu has none: the item that opens it names it. A section that
-        // opens the menu is headed by its own title, as on iOS, where UIKit
-        // draws no header over another.
-        if let heading = pop.props["accessibilityLabel"], !heading.isEmpty, menu.items.first?.isSectionHeader != true {
+    /// and when a test builds one with no invoker). `opener` is the node a
+    /// picked row's popover opens from (`pick`, LLP 1021's menu rule).
+    func menu(of pop: NodeView, from source: NodeView? = nil, opener: NodeView? = nil, bubbled: Bool = false, spared: Bool = false) -> NSMenu {
+        let menu = items(of: pop, path: [], from: source, opener: opener ?? source, presentation: presentation(of: pop), once: Picked(), bubbled: bubbled, spared: spared)
+        // The popover's leading text or authored label titles the menu ("Open
+        // location in"). A submenu has none: the item that opens it names it. A
+        // section that opens the menu is headed by its own title, as on iOS,
+        // where UIKit draws no header over another.
+        if let heading = pop.menuTitle, !heading.isEmpty, menu.items.first?.isSectionHeader != true {
             menu.insertItem(.sectionHeader(title: heading), at: 0)
         }
         return menu
-    }
-    // MARK: A window toolbar's menu item (LLP 1115.002 D2)
-
-    /// The popover a toolbar's menu item shows for `source`: the one it
-    /// shows or toggles (`Invocation`), when it is a button menu's shape (D3)
-    /// and no confirmation.
-    func toolbarPopover(of source: NodeView) -> NodeView? {
-        guard let invocation = popoverInvocation(source), invocation.opens,
-              !isConfirmation(invocation.target), isMenuShaped(invocation.target) else { return nil }
-        return invocation.target
-    }
-    /// The menu of a toolbar's menu item for `source`. AppKit pops it up
-    /// from its own item, so nothing here tracks it: it is empty until it
-    /// opens, and filled then from the popover's rows as they are
-    /// (`menuNeedsUpdate`).
-    func toolbarMenu(for source: NodeView) -> NSMenu {
-        let menu = InvokerMenu()
-        menu.source = source
-        menu.autoenablesItems = false
-        menu.delegate = self
-        NotificationCenter.default.addObserver(self, selector: #selector(trackingBegan), name: NSMenu.didBeginTrackingNotification, object: menu)
-        NotificationCenter.default.addObserver(self, selector: #selector(trackingEnded), name: NSMenu.didEndTrackingNotification, object: menu)
-        return menu
-    }
-    /// The popover's `toggle` follows AppKit's tracking of the menu, not its
-    /// filling or `menuWillOpen`/`menuDidClose`, which an accessibility
-    /// client's read of a closed menu also sends.
-    @objc private func trackingBegan(_ note: Notification) {
-        guard let menu = note.object as? InvokerMenu, let pop = menu.shows ?? menu.source.flatMap(toolbarPopover(of:)) else { return }
-        menu.shows = pop; itemMenu = menu
-        presenter?.popoverEvents.changed(pop, open: true)
-    }
-    @objc private func trackingEnded(_ note: Notification) {
-        guard let menu = note.object as? InvokerMenu, itemMenu === menu, let pop = menu.shows else { return }
-        itemMenu = nil; menu.shows = nil
-        presenter?.popoverEvents.changed(pop, open: false)
-    }
-    /// A toolbar item's menu, filled as it opens: the button's own `press`
-    /// first, as a click on it in the page runs before its menu shows (it
-    /// may make the rows), then the popover's rows now. A chosen row presses
-    /// on the next turn, once, as a button menu's does (`pick`).
-    func fill(_ menu: InvokerMenu) {
-        menu.removeAllItems()
-        guard let presenter, let source = menu.source, live(source), !source.inert, !source.disabled,
-              presenter.toolbar.contains(source) || presenter.statusItems.places(source) else { return }
-        if source.handlers.contains("press") {
-            presenter.commitPendingEdit()
-            presenter.dispatchPress(source.id)
-        }
-        guard live(source), !source.inert, !source.disabled else { return }
-        guard let pop = toolbarPopover(of: source) else {
-            // Its handler made it invoke something other than a menu: that
-            // runs as a press would run it, after the empty menu.
-            DispatchQueue.main.async { [weak self, weak presenter, weak source] in
-                guard let self, let presenter, let source else { return }
-                presenter.dialogs.command(source, fromNativeMenu: true)?()
-                self.command(source, fromNativeMenu: true)?()
-            }
-            return
-        }
-        guard connected(pop), !pop.inert, pop.style["display"]?.string != "none" else { return }
-        // An open auto popover closes for it, as for any other shown.
-        for entry in dismissible.reversed() { closeEntry(entry.popover, restoreFocus: false) }
-        presentations[pop.id, default: 0] += 1
-        revalidate()
-        let built = self.menu(of: pop, from: source)
-        for item in built.items {
-            built.removeItem(item)
-            menu.addItem(item)
-        }
-        menu.shows = pop
-        if presenter.statusItems.places(source) { presenter.statusItems.endMenu(menu) }
     }
     private func menuItem(of row: NodeView, action: Selector?) -> NSMenuItem {
         row.rejectNativeActiveProperties(on: "NSMenuItem")
@@ -979,7 +1332,7 @@ package final class MenuHost: NSObject {
     /// `hr`, a submenu per row that opens a menu-shaped popover, and a
     /// `role="group"` row's items set apart by separators, under a section
     /// header of its `aria-label` (the HIG's label for a run of items).
-    private func items(of pop: NodeView, path: [Step], from source: NodeView?, presentation: Int, once: Picked, bubbled: Bool) -> NSMenu {
+    private func items(of pop: NodeView, path: [Step], from source: NodeView?, opener: NodeView?, presentation: Int, once: Picked, bubbled: Bool, spared: Bool) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         let popovers = path.compactMap(\.parent) + [pop]
@@ -993,8 +1346,7 @@ package final class MenuHost: NSObject {
             if !row.handlers.contains("press"), row.defaultLink == nil, presenter?.buttonPressListener(above: row) == nil, closes(row, pop) { return }
             if let sub = submenu(of: row, path: popovers) {
                 let item = menuItem(of: row, action: nil)
-                menuOpener.pops.append(Weak(pop: sub)) // a row chosen in it opens from the same opener
-                item.submenu = items(of: sub, path: path + [Step(row, in: pop)], from: source, presentation: presentation, once: once, bubbled: bubbled)
+                item.submenu = items(of: sub, path: path + [Step(row, in: pop)], from: source, opener: opener, presentation: presentation, once: once, bubbled: bubbled, spared: spared)
                 item.isEnabled = !row.disabled && !row.inert && shown(row, in: popovers + [sub])
                 item.image = image(of: row)
                 menu.addItem(item)
@@ -1002,9 +1354,9 @@ package final class MenuHost: NSObject {
             }
             let item = menuItem(of: row, action: #selector(pick(_:)))
             item.target = self
-            item.representedObject = Pick(row, in: pop, path: path, from: source, presentation: presentation,
-                                          title: title(of: row), once: once, bubbled: bubbled)
-            item.state = row.props["accessibilityChecked"] == "true" ? .on : .off
+            item.representedObject = Pick(row, in: pop, path: path, from: source, opener: opener, presentation: presentation,
+                                          title: title(of: row), once: once, bubbled: bubbled, spared: spared)
+            item.state = row.menuItemState
             // As a chooser's: a hidden or inert row is shown, never chosen.
             item.isEnabled = !row.disabled && !row.inert && shown(row, in: popovers)
             item.image = image(of: row)
@@ -1030,19 +1382,12 @@ package final class MenuHost: NSObject {
         }
         return menu
     }
+    /// The native menu row whose press is being dispatched (`pick`), and the invoker or node its menu opened
+    /// from: only that press opens from there, so a menu closed with nothing picked redirects nothing later
+    /// (LLP 1021's menu rule).
+    private var pickedMenuRow: (row: NodeView, opener: NodeView)?
     /// One menu's items share this, its submenus' too: the first item taken
     /// is its only one.
-    /// The native menu presented last and the invoker or node it came from:
-    /// a row chosen in it presses after it has closed, and the popover that
-    /// row opens opens from here (`show`, LLP 1021's menu rule).
-    private struct Weak { weak var pop: NodeView? }
-    private struct MenuOpener {
-        var pops: [Weak] = []
-        weak var opener: NodeView?
-        package init() {}
-        package init(_ pop: NodeView, opener: NodeView?) { pops = [Weak(pop: pop)]; self.opener = opener }
-    }
-    private var menuOpener = MenuOpener()
     private final class Picked { var taken = false }
     /// A row that opened a submenu, in the popover that holds it.
     private struct Step {
@@ -1056,16 +1401,18 @@ package final class MenuHost: NSObject {
         weak var row: NodeView?
         weak var pop: NodeView?
         weak var source: NodeView?
+        weak var opener: NodeView?
         let path: [Step]
         let invoked: Bool
         let bubbled: Bool
+        var spared: Bool
         let presentation: Int
         let title: String
         let once: Picked
         var cancelled = false
-        package init(_ row: NodeView, in pop: NodeView, path: [Step], from source: NodeView?, presentation: Int, title: String, once: Picked, bubbled: Bool) {
-            self.row = row; self.pop = pop; self.path = path; self.source = source; invoked = source != nil
-            self.bubbled = bubbled
+        package init(_ row: NodeView, in pop: NodeView, path: [Step], from source: NodeView?, opener: NodeView?, presentation: Int, title: String, once: Picked, bubbled: Bool, spared: Bool) {
+            self.row = row; self.pop = pop; self.path = path; self.source = source; self.opener = opener; invoked = source != nil
+            self.bubbled = bubbled; self.spared = spared
             self.presentation = presentation; self.title = title; self.once = once
         }
     }
@@ -1090,7 +1437,9 @@ package final class MenuHost: NSObject {
         guard let root = popovers.first, presentation(of: root) == pick.presentation,
               pick.path.allSatisfy({ $0.opener.map { shown($0, in: popovers) } ?? false }), shown(row, in: popovers) else { return false }
         guard pick.invoked else { return true }
-        return pick.source.map { invokes($0, root, bubbled: pick.bubbled) } ?? false
+        guard let source = pick.source else { return false }
+        if pick.spared, live(source), sourceVisible(source) { pick.spared = false }
+        return invokes(source, root, bubbled: pick.bubbled, spared: pick.spared)
     }
     /// An item picked: recorded now, its row pressed once `popUp` has
     /// returned and the menu closed, once, as a chooser's is (ChooserMac.swift):
@@ -1099,12 +1448,19 @@ package final class MenuHost: NSObject {
     @objc private func pick(_ sender: NSMenuItem) {
         guard let pick = sender.representedObject as? Pick, !pick.once.taken else { return }
         pick.once.taken = true
+        if pick.spared, let source = pick.source,
+           (itemMenu.map { !$0.spared && $0.source === source } == true || (live(source) && sourceVisible(source))) {
+            pick.spared = false
+        }
         picking.append(pick)
         afterNativeTracking { [weak self, pick] in
             guard let self else { return }
             self.picking.removeAll { $0 === pick }
             guard self.valid(pick), let row = pick.row else { return }
             pick.cancelled = true
+            let previous = self.pickedMenuRow
+            self.pickedMenuRow = pick.opener.map { (row: row, opener: $0) }
+            defer { self.pickedMenuRow = previous }
             self.presenter?.press(row.id, fromNativeMenu: true)
         }
     }
@@ -1128,44 +1484,5 @@ package final class MenuHost: NSObject {
         }
         return contentTitle(of: v)
     }
-}
-
-/// The menu of a window toolbar's menu item: the authored button whose
-/// popover it shows (LLP 1115.002 D2).
-final class InvokerMenu: NSMenu {
-    weak var source: NodeView?
-    /// The popover it shows: as it was filled, until its tracking ends.
-    weak var shows: NodeView?
-}
-
-extension MenuHost: NSMenuDelegate {
-    package func menuNeedsUpdate(_ menu: NSMenu) {
-        if let menu = menu as? InvokerMenu { fill(menu) }
-    }
-    /// A key's search for its menu item fills no toolbar menu: a row's
-    /// shortcut is the page's (ShortcutsMac.swift), and filling presses the
-    /// button.
-    package func menuHasKeyEquivalent(_ menu: NSMenu, for event: NSEvent, target: AutoreleasingUnsafeMutablePointer<AnyObject?>, action: UnsafeMutablePointer<Selector?>) -> Bool { false }
-}
-
-/// Transparent space passes through, so light dismiss never swallows the
-/// outside click or makes the rest of the page modal.
-final class PopoverLayer: NSView {
-    override var isFlipped: Bool { true }
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        let hit = raisedHit(super.hitTest(point), point)
-        return hit === self ? nil : hit
-    }
-    // A hit inside a popover may forward through plain views, but never
-    // beyond the top layer to the page's responder chain.
-    override func mouseDown(with event: NSEvent) {}
-    override func mouseDragged(with event: NSEvent) {}
-    override func mouseUp(with event: NSEvent) {}
-    override func rightMouseDown(with event: NSEvent) {}
-    override func rightMouseDragged(with event: NSEvent) {}
-    override func rightMouseUp(with event: NSEvent) {}
-    override func otherMouseDown(with event: NSEvent) {}
-    override func otherMouseDragged(with event: NSEvent) {}
-    override func otherMouseUp(with event: NSEvent) {}
 }
 #endif

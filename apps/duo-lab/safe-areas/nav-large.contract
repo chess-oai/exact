@@ -31,4 +31,4 @@ component NavLargeScreen
             Expect(id="nav-large-first-top", says="At scroll offset 0 the first box rests at the root's top, below the expanded title", got=frameTop(first), want=frameTop(root))
             Expect(id="nav-large-first-observes", says="It observes no safe area at the top: the scroller's inset takes the band", got=safe(first, "top"), want=some(0))
             for n in range(24) key=n
-              text `Row ${n + 1}` padding-top=12 padding-bottom=12
+              text `Row ${n + 1}` font-variant-numeric="tabular-nums" padding-top=12 padding-bottom=12

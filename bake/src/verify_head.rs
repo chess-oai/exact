@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 
 const MAX_BATCH: usize = 64;
+const MAX_RETIRED_CHUNKS: usize = 64;
 
 fn app_id(head: &document::Members<'_>) -> Option<String> {
     let app = document::members(head.get("app")?.get().as_bytes()).ok()?;
@@ -278,11 +279,91 @@ fn read_frame(input: &mut impl Read, name: &str, max: usize) -> Result<Vec<u8>, 
     }
 }
 
+fn read_optional_frame(
+    input: &mut impl Read,
+    name: &str,
+    max: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut len = [0; 4];
+    if input.read(&mut len[..1]).map_err(|e| e.to_string())? == 0 {
+        return Ok(None);
+    }
+    input
+        .read_exact(&mut len[1..])
+        .map_err(|_| "trailing bytes after retired-head frames".to_string())?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > max {
+        return Err(format!("the {name} is {len} bytes; the most is {max}"));
+    }
+    let mut bytes = Vec::new();
+    match input.by_ref().take(len as u64).read_to_end(&mut bytes) {
+        Ok(n) if n == len => Ok(Some(bytes)),
+        Ok(n) => Err(format!("{name} frame ended after {n} of {len} bytes")),
+        Err(e) => Err(format!("reading {name}: {e}")),
+    }
+}
+
+fn head_has_chunked_receipt(head_bytes: &[u8]) -> bool {
+    let Ok(head) = document::members(head_bytes) else {
+        return false;
+    };
+    let Some(raw_card) = head.get("cohortReceipt") else {
+        return false;
+    };
+    read_json(raw_card.get().as_bytes(), "the cohort receipt card")
+        .ok()
+        .and_then(|card| card.get("chunked")?.as_bool())
+        == Some(true)
+}
+
 fn read_json(bytes: &[u8], what: &str) -> Result<Value, String> {
     document::read(bytes).map_err(|e| format!("{what} is not JSON: {e}"))
 }
 
-fn receipt_from_head(head_bytes: &[u8], receipt_bytes: &[u8]) -> Result<Value, String> {
+fn same_js_normalized(exact: &Value, published: &Value) -> bool {
+    match (exact, published) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Number(a), Value::Number(b)) => {
+            a == b
+                || a.as_f64()
+                    .zip(b.as_f64())
+                    .is_some_and(|(x, y)| x.is_finite() && x == y)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| same_js_normalized(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, va)| b.get(k).is_some_and(|vb| same_js_normalized(va, vb)))
+        }
+        _ => false,
+    }
+}
+
+fn check_blob_card(
+    card: &serde_json::Map<String, Value>,
+    bytes: &[u8],
+    what: &str,
+) -> Result<(), String> {
+    let sha = exact_update::sha256_hex(bytes);
+    let bytes_ok = card.get("bytes").and_then(Value::as_u64) == Some(bytes.len() as u64);
+    if !bytes_ok || card.get("sha256").and_then(Value::as_str) != Some(sha.as_str()) {
+        return Err(format!("{what} does not match its card"));
+    }
+    Ok(())
+}
+
+fn receipt_from_head(
+    head_bytes: &[u8],
+    receipt_bytes: &[u8],
+    chunks: &[Vec<u8>],
+) -> Result<Value, String> {
     let head =
         document::members(head_bytes).map_err(|e| format!("the envelope is not JSON: {e}"))?;
     if let Some(raw_card) = head.get("cohortReceipt") {
@@ -290,20 +371,52 @@ fn receipt_from_head(head_bytes: &[u8], receipt_bytes: &[u8]) -> Result<Value, S
         let Some(obj) = card.as_object() else {
             return Err("the cohort receipt is not a file card".into());
         };
-        match obj.get("chunked") {
-            None => {}
-            Some(Value::Bool(true)) => return Err("the cohort receipt is chunked".into()),
+        let chunked = match obj.get("chunked") {
+            None => false,
+            Some(Value::Bool(true)) => true,
             Some(_) => return Err("the cohort receipt has an invalid chunked flag".into()),
-        }
+        };
         if receipt_bytes.is_empty() {
-            return Err("the cohort receipt blob is missing".into());
+            return Err(if chunked {
+                "the chunked cohort receipt manifest is missing".into()
+            } else {
+                "the cohort receipt blob is missing".into()
+            });
         }
-        let sha = exact_update::sha256_hex(receipt_bytes);
-        let bytes_ok = obj.get("bytes").and_then(Value::as_u64) == Some(receipt_bytes.len() as u64);
-        if !bytes_ok || obj.get("sha256").and_then(Value::as_str) != Some(sha.as_str()) {
-            return Err("the cohort receipt blob does not match its card".into());
+        check_blob_card(obj, receipt_bytes, "the cohort receipt blob")?;
+        if !chunked {
+            return read_json(receipt_bytes, "the cohort receipt");
         }
-        return read_json(receipt_bytes, "the cohort receipt");
+        let manifest = read_json(receipt_bytes, "the cohort receipt manifest")?;
+        let Some(cards) = manifest
+            .get("chunks")
+            .and_then(Value::as_array)
+            .filter(|c| !c.is_empty())
+        else {
+            return Err("the cohort receipt manifest has no chunks".into());
+        };
+        if cards.len() > MAX_RETIRED_CHUNKS {
+            return Err(format!(
+                "the cohort receipt manifest names {} chunks; the most is {MAX_RETIRED_CHUNKS}",
+                cards.len()
+            ));
+        }
+        if chunks.len() != cards.len() {
+            return Err(format!(
+                "the cohort receipt supplied {} chunks; its manifest names {}",
+                chunks.len(),
+                cards.len()
+            ));
+        }
+        let mut assembled = Vec::new();
+        for (chunk_card, chunk_bytes) in cards.iter().zip(chunks.iter()) {
+            let Some(chunk_obj) = chunk_card.as_object() else {
+                return Err("a cohort receipt chunk is not a file card".into());
+            };
+            check_blob_card(chunk_obj, chunk_bytes, "a cohort receipt chunk")?;
+            assembled.extend_from_slice(chunk_bytes);
+        }
+        return read_json(&assembled, "the cohort receipt");
     }
     let Some(raw) = head.get("cohort") else {
         return Err("the head names no cohort receipt".into());
@@ -311,14 +424,28 @@ fn receipt_from_head(head_bytes: &[u8], receipt_bytes: &[u8]) -> Result<Value, S
     read_json(raw.get().as_bytes(), "the inline cohort")
 }
 
-fn check_retired(req: &RetiredRequest, head: &[u8], receipt: &[u8]) -> Result<Value, String> {
+fn check_retired(
+    req: &RetiredRequest,
+    exact_inputs: Option<&Value>,
+    head: &[u8],
+    receipt: &[u8],
+    chunks: &[Vec<u8>],
+) -> Result<Value, String> {
     debug_assert!(head.len() <= MAX_ENVELOPE_BYTES && receipt.len() <= MAX_FILE_BYTES);
     let id = &req.compatibility_id;
-    let receipt = receipt_from_head(head, receipt)?;
+    let receipt = receipt_from_head(head, receipt, chunks)?;
     let Some(inputs) = receipt.pointer("/compat/inputs").filter(|v| v.is_object()) else {
         return Err("the cohort receipt holds no compat.inputs object".into());
     };
-    let baked = baked_from_inputs(id, &req.app, &req.channel, inputs)?;
+    let baked = match baked_from_inputs(id, &req.app, &req.channel, inputs) {
+        Ok(baked) => baked,
+        Err(err) => match exact_inputs {
+            Some(local) if same_js_normalized(local, inputs) => {
+                baked_from_inputs(id, &req.app, &req.channel, local)?
+            }
+            _ => return Err(err),
+        },
+    };
     if baked.embedded.trust != Trust::Production {
         return Err("compat.inputs is not production trust".into());
     }
@@ -339,14 +466,34 @@ pub(super) fn run_retired() -> Result<(), String> {
     let req_bytes = read_frame(&mut input, "request", MAX_FILE_BYTES)?;
     let head = read_frame(&mut input, "envelope", MAX_ENVELOPE_BYTES)?;
     let receipt = read_frame(&mut input, "cohort receipt", MAX_FILE_BYTES)?;
-    if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+    let mut chunks = Vec::new();
+    if head_has_chunked_receipt(&head) {
+        while let Some(chunk) =
+            read_optional_frame(&mut input, "cohort receipt chunk", MAX_FILE_BYTES)?
+        {
+            if chunks.len() >= MAX_RETIRED_CHUNKS {
+                return Err(format!(
+                    "too many cohort receipt chunks; the most is {MAX_RETIRED_CHUNKS}"
+                ));
+            }
+            chunks.push(chunk);
+        }
+    } else if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
         return Err("trailing bytes after retired-head frames".into());
     }
-    let req = RetiredRequest::deserialize(read_json(&req_bytes, "request")?)
-        .map_err(|e| format!("invalid request: {e}"))?;
+    let mut raw_req = read_json(&req_bytes, "request")?;
+    let Some(members) = raw_req.as_object_mut() else {
+        return Err("invalid request: expected a JSON object".into());
+    };
+    let exact_inputs = members.remove("inputs");
+    if exact_inputs.as_ref().is_some_and(|v| !v.is_object()) {
+        return Err("invalid request: compat.inputs must be a JSON object".into());
+    }
+    let req = RetiredRequest::deserialize(raw_req).map_err(|e| format!("invalid request: {e}"))?;
     if req.app.is_empty() || req.channel.is_empty() || req.compatibility_id.is_empty() {
         return Err("invalid request: app, channel and compatibilityId must be nonempty".into());
     }
-    let answer = check_retired(&req, &head, &receipt).unwrap_or_else(|p| json!({ "problem": p }));
+    let answer = check_retired(&req, exact_inputs.as_ref(), &head, &receipt, &chunks)
+        .unwrap_or_else(|p| json!({ "problem": p }));
     reply(&mut io::stdout().lock(), answer)
 }

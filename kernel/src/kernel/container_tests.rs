@@ -412,3 +412,34 @@ fn line_height_math_in_container_units_follows_owner_resize_and_reparent() {
         )
     );
 }
+
+#[test]
+fn focus_look_container_relative_outline_offset_updates_on_container_resize() {
+    let mut focus = StyleProps::default();
+    focus
+        .set_dynamic(StyleId::OutlineStyle, &StyleValue::Text("solid".into()))
+        .unwrap();
+    focus
+        .set_dynamic(StyleId::OutlineOffset, &StyleValue::Text("10cqw".into()))
+        .unwrap();
+    let mut ops = create(3..=3);
+    ops.extend([
+        Op::SetLooks {
+            id: 3,
+            looks: vec![(crate::LOOK_FOCUS_VISIBLE, focus)],
+        },
+        children(1, &[2]),
+        children(2, &[3]),
+    ]);
+    let mut k = owner(200.0, 400.0, ops);
+    lay_out(&mut k);
+    assert_eq!(k.node(3).unwrap().looks()[0].1.rare.outline_offset, 20.0);
+
+    // Restyling the base node without container units must keep the look's container-reader entry.
+    k.apply(0, 2, &[style(3, vec![], &[(StyleId::Opacity, "0.8")])])
+        .unwrap();
+    k.set_host_block(2, Some(block(BlockAxis::Is(300.0), BlockAxis::Is(400.0))))
+        .unwrap();
+    lay_out(&mut k);
+    assert_eq!(k.node(3).unwrap().looks()[0].1.rare.outline_offset, 30.0);
+}

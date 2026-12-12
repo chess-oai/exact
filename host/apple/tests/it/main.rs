@@ -32,6 +32,7 @@ mod paint;
 mod paragraph_invalidation;
 mod position_fixed;
 mod presence;
+mod removed_reports;
 mod reset_gate;
 mod route_overflow;
 mod segments;

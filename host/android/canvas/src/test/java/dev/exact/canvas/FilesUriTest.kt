@@ -134,4 +134,78 @@ class FilesUriTest {
         val outside = next.uri.buildUpon().path("capture/../photo.jpg").build()
         assertThrows(FileNotFoundException::class.java) { provider.openFile(outside, "w") }
     }
+
+    /** Clipboard PNGs are served read-only as `clipboard/<name>.png`, bounded to 8 files and 128 MiB, and
+     * a failed write (`discard`) never evicts earlier cached images. */
+    @Test fun clipboardPngsAreReadOnlyBoundedAndNeverFollowSymlinks() {
+        val dir = Files.clipboardDir(application)
+        Files.removeTree(dir)
+        // A dangling symlink at `exact.clipboard` is removed, never followed.
+        val target = File(application.cacheDir, "dangling-target")
+        target.delete()
+        java.nio.file.Files.createSymbolicLink(dir.toPath(), target.toPath())
+        assertTrue(java.nio.file.Files.isSymbolicLink(dir.toPath()))
+
+        val staged = (1..10).map { i ->
+            val tmp = File(application.cacheDir, "src-$i.png").apply { writeText("png-$i") }
+            val s = Files.stageClipboardPng(application, tmp)!!
+            Files.commitClipboardPng(application, s)
+            s
+        }
+        assertFalse(java.nio.file.Files.isSymbolicLink(dir.toPath()))
+        assertFalse(target.exists())
+        // Oldest 2 of 10 evicted; newest 8 stay readable.
+        for (i in 0 until 2) {
+            assertFalse(staged[i].file.exists())
+            assertThrows(FileNotFoundException::class.java) { provider.openFile(staged[i].uri, "r") }
+        }
+        for (i in 2 until 10) {
+            assertEquals("png-${i + 1}", read(staged[i].uri))
+            assertEquals("image/png", provider.getType(staged[i].uri))
+            provider.query(staged[i].uri, null, null, null, null)!!.use { row ->
+                row.moveToFirst()
+                assertEquals(staged[i].file.name, row.getString(row.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)))
+                assertEquals(staged[i].file.length(), row.getLong(row.getColumnIndexOrThrow(OpenableColumns.SIZE)))
+            }
+        }
+        // Write modes and non-PNG / traversal / symlink paths are refused.
+        for (mode in listOf("w", "wt", "wa", "rw", "rwt")) {
+            assertThrows(SecurityException::class.java) { provider.openFile(staged.last().uri, mode) }
+        }
+        File(dir, "note.txt").writeText("not png")
+        java.nio.file.Files.createSymbolicLink(File(dir, "link.png").toPath(), staged.last().file.toPath())
+        for (bad in listOf("clipboard/note.txt", "clipboard/link.png", "clipboard/sub/a.png", "clipboard/../a.png")) {
+            assertThrows(bad, FileNotFoundException::class.java) {
+                provider.openFile(staged.last().uri.buildUpon().encodedPath(bad).build(), "r")
+            }
+        }
+        // Staging a 9th file and discarding it (simulating a Binder refusal) keeps all 8 existing files intact.
+        val ninthTmp = File(application.cacheDir, "src-9th.png").apply { writeText("refused") }
+        val ninth = Files.stageClipboardPng(application, ninthTmp)!!
+        ninth.discard()
+        assertFalse(ninth.file.exists())
+        for (i in 2 until 10) assertEquals("png-${i + 1}", read(staged[i].uri))
+    }
+
+    /** The 128 MiB byte cap evicts oldest images contiguously after commit. */
+    @Test fun clipboardPngCacheEnforces128MiBByteCap() {
+        val dir = Files.clipboardDir(application)
+        Files.removeTree(dir)
+        fun sparsePng(size: Long): Files.StagedClipboardPng {
+            val tmp = File(application.cacheDir, "sparse-${java.util.UUID.randomUUID()}.png")
+            java.io.RandomAccessFile(tmp, "rw").use { it.setLength(size) }
+            val s = Files.stageClipboardPng(application, tmp)!!
+            Files.commitClipboardPng(application, s)
+            return s
+        }
+        val a = sparsePng(50L * 1024 * 1024)
+        val b = sparsePng(50L * 1024 * 1024)
+        assertTrue(a.file.exists() && b.file.exists())
+        // Adding a third 50 MiB file exceeds 128 MiB -> `a` (oldest) is evicted while `b` and `c` (100 MiB) stay.
+        val c = sparsePng(50L * 1024 * 1024)
+        assertFalse(a.file.exists())
+        assertTrue(b.file.exists() && c.file.exists())
+        // Clean up sparse files so disk stays tidy.
+        Files.removeTree(dir)
+    }
 }

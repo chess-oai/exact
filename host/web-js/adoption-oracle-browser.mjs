@@ -336,25 +336,35 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
     async function realm(mode, markup) {
       const r = await openRealm(mode, markup);
       realms.push(r);
-      if (scenario.virtual) r.win.__exactRender = true;
+      if (mode === 'serve' || scenario.virtual) r.win.__exactRender = true;
       if (scenario.usePaint) r.rt.usePaint(r.paintUse());
       return r;
     }
     const emptyCtx = { prefix: '', item: null, index: null, bound: null };
-    function build(r, state, recordSites = false) {
+    function build(r, state) {
       const root = r.doc.getElementById('exact-root'), signals = makeSignals(r.rt, state);
       const rec = { vl: r.vl, elements: new Map(), heard: [] };
-      const mount = () => r.rt.mount(p => buildNodes(r.rt, p, scenario.nodes, signals, rec, emptyCtx));
-      if (recordSites) {
-        const sites = new Map();
-        r.rt.recordControlSites(sites, mount);
-        for (const [id, el] of sites) el?.setAttribute(REPLAY_SITE, id);
-      } else mount();
+      r.rt.mount(p => buildNodes(r.rt, p, scenario.nodes, signals, rec, emptyCtx));
       return root;
     }
     try {
       const [serve, fresh] = await Promise.all([realm('serve'), realm('fresh')]);
-      const serveRoot = build(serve, scenario.server, scenario.deferRows);
+      const serveRoot = build(serve, scenario.server);
+      if (!scenario.virtual) {
+        const h = serve.rt.Head, [title, name, address] = serve.pageSaid();
+        const tags = serve.headTags(
+          { description: h.headDescription, robots: h.headRobots, canonical: h.headCanonical, image: h.headImage },
+          title, name, address, null, null,
+        );
+        for (const e of serve.doc.head.querySelectorAll('[data-exact-head]')) e.remove();
+        for (const [key, attr, v] of tags) {
+          const e = serve.doc.createElement(key === 'rel' ? 'link' : 'meta');
+          e.setAttribute(key, attr);
+          e.setAttribute(key === 'rel' ? 'href' : 'content', v);
+          e.setAttribute('data-exact-head', '');
+          serve.doc.head.append(e);
+        }
+      }
       const freshRoot = build(fresh, scenario.client);
       const serialized = serveRoot.innerHTML;
       // The first tr implies a tbody before the following region's opening comment.

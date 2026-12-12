@@ -547,14 +547,13 @@ impl<D: DataSource> Presenter<D> {
         Some((modal, shown))
     }
 
-    /// Derive status-bar icon polarity (`true` = light icons) from a covering
-    /// full-size sheet's rendered surface when no explicit `status-bar-style`
-    /// overrides it (LLP 1115.001 D10).
-    pub(in crate::presenter) fn sheet_surface_light_icons(
+    /// Resolved opaque surface colour of a sheet showing `shown` inside `modal`
+    /// (falling back to `SurfaceContainerLow` in the sheet's scheme).
+    pub(in crate::presenter) fn sheet_surface_color(
         &self,
         modal: ViewId,
         shown: ViewId,
-    ) -> bool {
+    ) -> [u8; 4] {
         let kernel = self.host.kernel();
         let dark = self
             .scheme_of(shown)
@@ -563,14 +562,15 @@ impl<D: DataSource> Presenter<D> {
         let base = super::super::top::look::Role::SurfaceContainerLow.color(dark);
         let paint_of = |id: ViewId| -> Option<[u8; 4]> {
             let node = kernel.node(id)?;
-            if !node
+            if !(node
                 .style
                 .written
                 .has(exact_kernel::StyleId::BackgroundColor)
+                && node.style.mask.has(exact_kernel::StyleId::BackgroundColor))
             {
                 return None;
             }
-            let _accent = crate::paint::accent_scope(&node);
+            let _accent = crate::paint::tree_accent_scope(kernel, &node);
             let node_dark = self.scheme_of(id).unwrap_or(dark);
             Some(crate::paint::rgba(
                 node.style
@@ -579,21 +579,49 @@ impl<D: DataSource> Presenter<D> {
                     .resolve(node_dark),
             ))
         };
-        let modal_fill = match paint_of(modal) {
+        let modal_wrote_bg = kernel
+            .node(modal)
+            .is_some_and(|n| n.style.written.has(exact_kernel::StyleId::BackgroundColor));
+        let scrimmed = over(
+            [0, 0, 0, (super::SCRIM * 255.0).round() as u8],
+            self.window_background(),
+        );
+        // Matches `stage.rs`: when the modal wrote a background, the sheet
+        // container ground is transparent so only the currently shown route
+        // draws over the 32% scrimmed window (never the hidden opener modal).
+        let container_ground = if modal_wrote_bg { scrimmed } else { base };
+        match paint_of(shown) {
             Some(paint) if paint[3] == 255 => paint,
-            Some(paint) => over(paint, self.window_background()),
-            None => base,
-        };
-        let surface = if shown != modal {
-            match paint_of(shown) {
-                Some(paint) if paint[3] == 255 => paint,
-                Some(paint) => over(paint, modal_fill),
-                None => modal_fill,
-            }
-        } else {
-            modal_fill
-        };
-        crate::paint::look::ink_on(surface)[0] == 255
+            Some(paint) => over(paint, container_ground),
+            None => container_ground,
+        }
+    }
+
+    /// Opaque backdrop colour behind a sheet route's projected top app bar.
+    pub(in crate::presenter) fn sheet_backdrop(&self, route: ViewId) -> [u8; 4] {
+        let kernel = self.host.kernel();
+        let modal = self
+            .stage
+            .sheets
+            .iter()
+            .find_map(|s| {
+                let shown = kernel.node_by_key(s.shown)?.id;
+                let modal = kernel.node_by_key(s.modal)?.id;
+                (shown == route || modal == route || self.is_inside(route, modal)).then_some(modal)
+            })
+            .unwrap_or(route);
+        self.sheet_surface_color(modal, route)
+    }
+
+    /// Derive status-bar icon polarity (`true` = light icons) from a covering
+    /// full-size sheet's rendered surface when no explicit `status-bar-style`
+    /// overrides it (LLP 1115.001 D10).
+    pub(in crate::presenter) fn sheet_surface_light_icons(
+        &self,
+        modal: ViewId,
+        shown: ViewId,
+    ) -> bool {
+        crate::paint::look::ink_on(self.sheet_surface_color(modal, shown))[0] == 255
     }
 
     /// The window's bottom bounds and the no-keyboard maximum height in the sheet's current clearance, used as a

@@ -11,7 +11,7 @@ use super::{Collection, Mounted};
 use crate::instance::Update;
 use crate::vm::Frame;
 use exact_kernel::PropId;
-use exact_plan::{BindingKind, Plan, RegionKind, RegionsId};
+use exact_plan::{BindingKind, RegionKind, RegionsId, Value};
 
 impl Collection {
     /// What a glimpse owes ([`super::CollectionFill::glimpse`]): of the
@@ -125,8 +125,12 @@ impl Collection {
 
 /// Whether this scope is a virtualized list's row: an inner list's (LLP
 /// 1070), whose first rows are bounded by its own literal size.
-pub(super) fn in_collection_row(plan: &Plan, frames: &[Frame]) -> bool {
-    frames.iter().filter_map(|f| f.region).any(|region| {
+pub(super) fn in_collection_row(u: &mut Update, frames: &[Frame]) -> bool {
+    let plan = u.env.plan;
+    frames.iter().enumerate().any(|(idx, frame)| {
+        let Some(region) = frame.region else {
+            return false;
+        };
         let region = plan.region(RegionsId(region));
         region.kind == RegionKind::Each
             && region.parent.is_some_and(|node| {
@@ -134,7 +138,9 @@ pub(super) fn in_collection_row(plan: &Plan, frames: &[Frame]) -> bool {
                     .bindings
                     .iter()
                     .map(|b| plan.binding(b))
-                    .any(|b| b.kind == BindingKind::Prop && b.id == PropId::Virtualized as u16)
+                    .filter(|b| b.kind == BindingKind::Prop && b.id == PropId::Virtualized as u16)
+                    .last()
+                    .is_some_and(|b| u.eval(b.expr, &frames[..idx]) == Ok(Value::Bool(true)))
             })
     })
 }

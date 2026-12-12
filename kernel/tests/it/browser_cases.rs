@@ -37,9 +37,10 @@ pub(crate) fn css_rows(css: &str) -> Rows {
                 Some(([PaddingLeft, PaddingRight, PaddingInlineSides], side))
             }
             Some(("margin", side)) => Some(([MarginLeft, MarginRight, MarginInlineSides], side)),
+            Some(("inset", side)) => Some(([Left, Right, InsetInlineSides], side)),
             _ => None,
         };
-        if matches!(name, "padding" | "margin") && value.contains(' ') {
+        if matches!(name, "padding" | "margin" | "inset") && value.contains(' ') {
             let v: Vec<_> = value.split(' ').collect();
             let sides = match v.len() {
                 2 => [v[0], v[1], v[0], v[1]],
@@ -47,7 +48,18 @@ pub(crate) fn css_rows(css: &str) -> Rows {
                 _ => [v[0], v[1], v[2], v[3]],
             };
             for (side, v) in ["top", "right", "bottom", "left"].iter().zip(sides) {
-                out.extend(css_rows(&format!("{name}-{side}:{v}")));
+                let decl = if name == "inset" {
+                    format!("{side}:{v}")
+                } else {
+                    format!("{name}-{side}:{v}")
+                };
+                out.extend(css_rows(&decl));
+            }
+            continue;
+        }
+        if name == "inset" {
+            for side in ["top", "right", "bottom", "left"] {
+                out.extend(css_rows(&format!("{side}:{value}")));
             }
             continue;
         }

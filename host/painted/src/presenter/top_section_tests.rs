@@ -227,10 +227,10 @@ fn shown_target(p: &Presenter<()>, node: ViewId) -> &look::Target {
 }
 
 /// LLP 1035.001 D11 on a shell that makes windows, as Android's does: a
-/// dialog whose author painted its surface is no window of the platform's
-/// but the author's box in the page's top layer, as on the desktop hosts
-/// (alert.rs); the page under it is inert, Back and its own button close it.
-/// A dialog laid out on the platform's surface is still refused.
+/// An authored modal `dialog` is no window of the platform's but an in-page
+/// modal box in the top layer, as on the desktop hosts (`alert.rs`), whether
+/// the author painted its surface (`mine`) or left its surface to the platform
+/// (`plain`). The page under it is inert, and Back and its own button close it.
 #[test]
 fn a_dialog_whose_author_painted_its_surface_is_the_authors_box_in_the_page() {
     let source = r#"component App
@@ -310,8 +310,17 @@ fn a_dialog_whose_author_painted_its_surface_is_the_authors_box_in_the_page() {
     };
 
     tap_id(&mut p, "ask-plain");
-    assert!(p.alert_root().is_none() && p.surface().is_none());
-    assert_eq!(says(&p, "showModal \"plain\" refused"), 1);
+    assert!(p.surface().is_none(), "no window of the platform's");
+    assert_eq!(p.alert_root(), Some(named(&p, "plain")));
+    assert_eq!(says(&p, "showModal \"plain\" refused"), 0);
+    assert!(
+        !p.alert_allows(id_of(&p, "poke")),
+        "the page under a plain dialog is inert"
+    );
+    assert!(p.back_goes());
+    assert!(p.system_back(1.0));
+    p.run_commands(|| ());
+    assert!(p.alert_root().is_none());
 
     tap_id(&mut p, "ask-mine");
     assert!(p.surface().is_none(), "no window of the platform's");
@@ -334,5 +343,288 @@ fn a_dialog_whose_author_painted_its_surface_is_the_authors_box_in_the_page() {
     assert_eq!(
         p.host().runner().slot("said"),
         Some(&exact_runner::Value::str("kept"))
+    );
+}
+
+/// On Android (`show_material_look` + `serve_windows`), an unpainted plain
+/// modal `<dialog>` opens in the page with Material 3's modal dialog surface
+/// (`SurfaceContainerHigh`, 24 dp padding, 28 dp corners, `overflow: auto`),
+/// while authored surface styles win, popover `<dialog>`s do not take modal
+/// defaults, alert-shaped `alertdialog`s stay native alert windows, and
+/// unpainted choosers remain refused.
+#[test]
+fn an_unpainted_plain_dialog_takes_materials_modal_surface_on_android() {
+    if !crate::presenter::control::material_tests::material_process() {
+        return;
+    }
+    let source = r##"component App
+  state nothing = 0
+  action askPlain
+    showModal("plain")
+  action askAuthored
+    showModal("authored")
+  action askAlert
+    showModal("confirm")
+  action askChooser
+    showModal("chooser")
+  action noop
+    nothing = 0
+  view
+    column width=360 height=640 background-color="#ffffff"
+      button press=askPlain testId="ask-plain" width=100 height=40
+        text "Plain"
+      button press=askAuthored testId="ask-authored" width=100 height=40
+        text "Authored"
+      button press=askAlert testId="ask-alert" width=100 height=40
+        text "Alert"
+      button press=askChooser testId="ask-chooser" width=100 height=40
+        text "Chooser"
+      dialog id="plain" testId="plain" width=240 height=140
+        text "Platform surface"
+        button commandfor="plain" command="close" testId="plain-ok"
+          text "OK"
+      dialog id="authored" testId="authored" width=240 height=140 background-color="#112233" padding=8 border-radius=4
+        text "Authored surface"
+        button commandfor="authored" command="close" testId="authored-ok"
+          text "OK"
+      dialog id="hint" popover="hint" testId="hint"
+        text "Tooltip"
+      dialog id="confirm" role="alertdialog" aria-label="Delete?"
+        text "Cannot be undone."
+        button commandfor="confirm" command="close"
+          text "Cancel"
+      dialog id="chooser" role="alertdialog"
+        button press=noop commandfor="chooser" command="close"
+          text "One"
+        button commandfor="chooser" command="close"
+          text "Cancel"
+"##;
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(source),
+        (),
+        (360., 640.),
+        1.,
+        std::path::PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    struct NoopPainter;
+    impl SurfacePainter for NoopPainter {
+        fn record(
+            &mut self,
+            _size: (f32, f32),
+            _scale: f32,
+            _paint: &mut dyn FnMut(&mut dyn crate::paint::Backend),
+        ) -> Vec<u32> {
+            Vec::new()
+        }
+    }
+    p.serve_windows(Box::new(NoopPainter));
+    let mut light = [0xff00_0000; crate::presenter::palette::MATERIAL_ROLES];
+    light[crate::presenter::palette::Material::SurfaceContainerHigh as usize] = 0xffec_e6f0;
+    light[crate::presenter::palette::Material::OnSurface as usize] = 0xff1d_1b20;
+    p.set_palette(&crate::presenter::palette::Palette { light, dark: light });
+    p.frame();
+
+    let id_of = |p: &Presenter<()>, test_id: &str| {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
+    };
+    let tap_id = |p: &mut Presenter<()>, test_id: &str| {
+        let view = id_of(p, test_id);
+        p.tap(view).unwrap();
+        p.run_commands(|| ());
+        p.frame();
+    };
+    let says = |p: &Presenter<()>, needle: &str| {
+        p.host()
+            .runner()
+            .journal()
+            .filter(|line| line.contains(needle))
+            .count()
+    };
+
+    let rgba = |p: &mut Presenter<()>, x: f32, y: f32| {
+        let frame = p.frame();
+        let c = frame.pixel(x as u32, y as u32).unwrap().demultiply();
+        [c.red(), c.green(), c.blue(), c.alpha()]
+    };
+
+    // Unpainted plain dialog opens in-page with Material 3's SurfaceContainerHigh surface.
+    tap_id(&mut p, "ask-plain");
+    let plain = id_of(&p, "plain");
+    assert!(p.surface().is_none());
+    assert_eq!(p.alert_root(), Some(plain));
+    let plain_style = p
+        .host()
+        .kernel()
+        .node(plain)
+        .unwrap()
+        .computed_style(exact_kernel::StyleMask::INHERITED);
+    assert_eq!(
+        plain_style.padding_top,
+        exact_kernel::Dimension::Points(24.)
+    );
+    assert_eq!(
+        plain_style.border_radius_top_left,
+        exact_kernel::Dimension::Points(28.)
+    );
+    assert_eq!(
+        (plain_style.overflow_x, plain_style.overflow_y),
+        (exact_kernel::Overflow::Auto, exact_kernel::Overflow::Auto)
+    );
+    let r = p.rect_of(plain).unwrap();
+    let inside = rgba(&mut p, r.0 + r.2 - 12., r.1 + r.3 - 12.);
+    assert_eq!(
+        inside,
+        [0xec, 0xe6, 0xf0, 0xff],
+        "plain dialog paints Material SurfaceContainerHigh"
+    );
+    tap_id(&mut p, "plain-ok");
+    assert!(p.alert_root().is_none());
+
+    // A popover `<dialog>` does not take Material's modal dialog surface defaults.
+    let hint = id_of(&p, "hint");
+    let hint_style = p
+        .host()
+        .kernel()
+        .node(hint)
+        .unwrap()
+        .computed_style(exact_kernel::StyleMask::INHERITED);
+    assert_ne!(hint_style.padding_top, exact_kernel::Dimension::Points(24.));
+    assert_ne!(
+        hint_style.border_radius_top_left,
+        exact_kernel::Dimension::Points(28.)
+    );
+
+    // Authored styles override Material defaults.
+    tap_id(&mut p, "ask-authored");
+    let authored = id_of(&p, "authored");
+    assert_eq!(p.alert_root(), Some(authored));
+    let authored_style = p
+        .host()
+        .kernel()
+        .node(authored)
+        .unwrap()
+        .computed_style(exact_kernel::StyleMask::INHERITED);
+    assert_eq!(
+        authored_style.padding_top,
+        exact_kernel::Dimension::Points(8.)
+    );
+    assert_eq!(
+        authored_style.border_radius_top_left,
+        exact_kernel::Dimension::Points(4.)
+    );
+    let r = p.rect_of(authored).unwrap();
+    let inside = rgba(&mut p, r.0 + r.2 - 6., r.1 + r.3 - 6.);
+    assert_eq!(inside, [0x11, 0x22, 0x33, 0xff]);
+    tap_id(&mut p, "authored-ok");
+    assert!(p.alert_root().is_none());
+
+    // Alert-shaped alertdialog still opens as Material's alert window.
+    tap_id(&mut p, "ask-alert");
+    assert_eq!(
+        p.surface().map(|s| s.kind),
+        Some(super::top::SurfaceKind::Alert)
+    );
+    assert!(p.alert_root().is_none());
+    assert!(p.system_back(1.0));
+    p.run_commands(|| ());
+    assert!(p.surface().is_none());
+
+    // Unpainted chooser (alertdialog with no text) remains refused.
+    tap_id(&mut p, "ask-chooser");
+    assert!(p.surface().is_none() && p.alert_root().is_none());
+    assert_eq!(says(&p, "showModal \"chooser\" refused"), 1);
+}
+
+#[test]
+fn leading_text_and_labelledby_title_a_role_menu_on_painted_hosts() {
+    let source = r#"component App
+  state email = "alice@example.com"
+  state picked = ""
+  action choose(name: string)
+    picked = name
+  view
+    column
+      button popovertarget="account" testId="open-account" width=80 height=40
+        text "Account"
+      column id="account" popover="auto" role="menu"
+        text email
+        button press=choose("settings") popovertarget="account" popovertargetaction="hide"
+          text "Settings"
+        button press=choose("signout") popovertarget="account" popovertargetaction="hide"
+          text "Sign Out"
+      column id="labelled" popover="auto" role="menu" aria-labelledby="lbl"
+        text "Workspace" id="lbl"
+        button press=choose("switch") popovertarget="labelled" popovertargetaction="hide"
+          text "Switch"
+      column id="plain" popover="auto"
+        text "Not a role menu"
+        button press=choose("ok") popovertarget="plain" popovertargetaction="hide"
+          text "OK"
+      column id="interactive" popover="auto" role="menu"
+        text "Tap me" press=choose("tap")
+        button press=choose("ok") popovertarget="interactive" popovertargetaction="hide"
+          text "OK"
+      column id="text-only" popover="auto" role="menu"
+        text "Empty"
+"#;
+    let mut p = boot_app(source);
+    let lines = |p: &Presenter<()>, menu_id: &str| -> Option<Vec<String>> {
+        let id = {
+            let k = p.host().kernel();
+            k.node_by_key(k.find_by_id(menu_id)[0]).unwrap().id
+        };
+        let Plan::Menu { entries, .. } = p.surface_plan(id, SurfaceOpen::Modal)? else {
+            return None;
+        };
+        Some(
+            entries
+                .iter()
+                .map(|e| match e {
+                    Entry::Item(row) => row.title.clone(),
+                    Entry::Separator => "—".into(),
+                    Entry::Header(title, _, _) => format!("# {title}"),
+                })
+                .collect(),
+        )
+    };
+    assert_eq!(
+        lines(&p, "account"),
+        Some(vec![
+            "# alice@example.com".into(),
+            "Settings".into(),
+            "Sign Out".into(),
+        ])
+    );
+    assert_eq!(
+        lines(&p, "labelled"),
+        Some(vec!["# Workspace".into(), "Switch".into()])
+    );
+    // Role-less popover with text and interactive leading text are not menu-shaped
+    // (parity with Apple's `MenuShape.swift`).
+    assert_eq!(lines(&p, "plain"), None);
+    assert_eq!(lines(&p, "interactive"), None);
+    // Heading-only menu with no items is not a Plan::Menu.
+    assert_eq!(lines(&p, "text-only"), None);
+
+    // Shown: the leading text renders as a header and exposes as a heading.
+    p.serve_overlays();
+    p.frame();
+    let opener = id(&p, "open-account");
+    p.tap(opener).unwrap();
+    p.run_commands(|| ());
+    assert_eq!(
+        p.surface_json()["headers"],
+        serde_json::json!(["alice@example.com"])
+    );
+    let nodes = p.access_tree().0;
+    assert!(
+        nodes
+            .iter()
+            .any(|n| n.role == role::HEADING && n.name == "alice@example.com"),
+        "leading text should expose as a heading: {nodes:?}"
     );
 }

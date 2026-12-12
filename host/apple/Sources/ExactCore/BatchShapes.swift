@@ -205,7 +205,7 @@ extension InlineStyle {
         if value.isWideColor {
             // @ref LLP 1100 D2
             guard let light = channels(value, false), let dark = channels(value, true) else { throw BatchReader.Invalid.wire }
-            paired = value.isSchemeColor
+            if value.isSchemeColor { paired = true }
             if foreground { run.color = light; darkColor = dark } else { run.background = light; darkBackground = dark }
         } else if value.isSystemColor {
             // @ref LLP 1095 D5 — a platform colour, kept by name and resolved

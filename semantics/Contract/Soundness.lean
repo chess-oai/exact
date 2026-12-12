@@ -429,12 +429,12 @@ theorem stdlib_good {env : Env} {p : Program} {name : String} {vs : List Value} 
     obtain ⟨w, ws, rfl, hw, hws⟩ := hv.cons_inv; rw [hws.nil_inv]
     obtain ⟨_, rfl⟩ := hw.num_inv; simp [stdlib, GoodR, ValTy]
   rw [ite_neg hn] at h
-  by_cases hn : name = "ceil" ∨ name = "round" ∨ name = "sin" ∨ name = "cos" ∨ name = "cbrt"
+  by_cases hn : name = "ceil" ∨ name = "round" ∨ name = "sin" ∨ name = "cos" ∨ name = "cbrt" ∨ name = "sqrt" ∨ name = "exp"
   · rw [ite_pos hn] at h
     split at h <;> simp at h; subst h
     obtain ⟨w, ws, rfl, hw, hws⟩ := hv.cons_inv; rw [hws.nil_inv]
     obtain ⟨_, rfl⟩ := hw.num_inv
-    rcases hn with rfl | rfl | rfl | rfl | rfl <;> simp [stdlib, GoodR, ValTy]
+    rcases hn with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [stdlib, GoodR, ValTy]
   rw [ite_neg hn] at h
   by_cases hn : name = "sum"
   · subst hn; rw [ite_pos rfl] at h

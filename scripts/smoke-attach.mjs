@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { attachTarget, attachTargetIOS } from './agent-attach.mjs';
 import { attachWire } from './agent-wire.mjs';
 import { resolveApp } from './app.mjs';
+import { processCommands } from './processes.mjs';
 import { chooseSimulator } from '../host/apple/devices.mjs';
 import { openTouches } from '../host/apple/touches.mjs';
 
@@ -81,7 +82,7 @@ if (host === 'macos') {
     await tapLabel(row);
     await sleep(1500);
   };
-  const running = (spawnSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).stdout ?? '').split('\n').some((l) => l.includes(`/Devices/${dev.udid}/`) && /\/Shelf\.app\/Shelf$/.test(l));
+  const running = processCommands().some(({ command }) => command.includes(`/Devices/${dev.udid}/`) && /\/Shelf\.app\/Shelf$/.test(command));
   if (running) throw new Error(`Shelf is already running in simulator ${dev.name}: close it first, so the smoke drives only the one it opens`);
   await hand(async (t, display) => {
     const icon = (await t.ask({ op: 'springboard', action: 'find', label: 'Shelf' })).elements.find((e) => e.frame[2] > 0);

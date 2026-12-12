@@ -1,6 +1,7 @@
 #if os(iOS)
 import XCTest
 @testable import ExactKit
+@testable import ExactFrameHealth
 @testable import ExactNativeViews
 @testable import ExactGroupedLists
 import UIKit
@@ -218,7 +219,7 @@ final class AgentCheckIOSTests: XCTestCase {
 
         // A command opens these same rows as content, even with role=menu.
         for args in [["choices"], ["choices", "open"]] {
-            p.menus.drop("choices")
+            p.menus.drop(pop.id)
             p.menus.action("showPopover", args)
             let content = try XCTUnwrap(agent.check(["capture": true])["items"] as? [[String: Any]])
             XCTAssertTrue(content.contains { $0["id"] as? Int == 4 }, "an actual in-page presentation stays judged")
@@ -401,7 +402,7 @@ final class AgentCheckIOSTests: XCTestCase {
                     ["op": "props", "id": 5, "set": ["text": "After"]],
                     ["op": "props", "id": 4, "set": ["accessibilityLabel": "Updated choice"]],
                 ]))
-                if closes { p.menus.drop("choices") }
+                if closes { p.menus.drop(pop.id) }
             }
             let reply = agent.check(["capture": true])
             XCTAssertEqual(callbacks, 1)
@@ -418,7 +419,7 @@ final class AgentCheckIOSTests: XCTestCase {
             XCTAssertEqual(pop.isHidden, closes)
             if !closes {
                 _ = agent.check(["capture": true])
-                p.menus.drop("choices")
+                p.menus.drop(pop.id)
                 _ = agent.check(["release": true])
                 XCTAssertTrue(pop.isHidden, "closing during the display capture stays closed")
             }
@@ -431,7 +432,7 @@ final class AgentCheckIOSTests: XCTestCase {
             ["op": "frame", "id": 1, "x": 20.0, "y": 20.0, "w": 100.0, "h": 44.0],
             ["op": "roots", "ids": [1]]])
         let session = try XCTUnwrap(session), window = try XCTUnwrap(window)
-        let overlay = FrameHealthOverlay(health: session.frameHealth)
+        let overlay = FrameHealthOverlay(health: session.health)
         overlay.frame = window.bounds
         window.rootViewController?.view.addSubview(overlay)
         overlay.setVisible(true)

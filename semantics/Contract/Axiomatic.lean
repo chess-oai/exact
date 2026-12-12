@@ -427,7 +427,7 @@ theorem runAction_commit {p o c name args rows c' out}
       ExecR (actionEnv p c rows) (actionLocals a args) a.body {} fx ∧
       Answered o (splitSends p c fx.sends).1 answered ∧
       c'.slots = applyWrites c.slots (answered ++ fx.writes) ∧
-      c'.commands = c.commands ++ hostCommands fx.commands := by
+      c'.commands = c.commands ++ hostCommands p fx.commands := by
   have refused : ∀ {e}, (c, Outcome.refused e) = (c', out) → False := fun h' => by
     simp only [Prod.mk.injEq] at h'; exact hout _ h'.2.symm
   simp only [runAction] at h

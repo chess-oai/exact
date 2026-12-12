@@ -318,7 +318,7 @@ pub(super) fn text(
         // (`text_runs`), which every host draws as plain text: a Markdown
         // field's is not Markdown source, and a placeholder is not the node's
         // paragraph for a region reader.
-        if arena.markup(slot) == crate::text::Markup::Markdown
+        if (arena.markup(slot) == crate::text::Markup::Markdown || arena.has_atoms(slot))
             && arena.style(slot).field_sizing == crate::FieldSizing::Content
             && crate::control::bound_field_value(props).is_empty()
         {

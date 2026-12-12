@@ -15,7 +15,9 @@ package struct Leaving {
 extension Presenter {
     func beginExit(_ id: UInt32) {
         guard let view = views[id] else { return }
-        let held = (blocks.shown.filter { navigation.stackSplit.holds($0) } + dialogs.entries.filter(\.route).map(\.dialog)).filter {
+        let held = (blocks.shown.filter { navigation.stackSplit.holds($0) }
+            + dialogs.entries.filter(\.route).map(\.dialog)
+            + fixedOverlay.liftedIDs.compactMap { views[$0] }).filter {
             views[$0.id] === $0 && !$0.isDescendant(of: view) && logicallyWithin($0, view)
         }
         // Native containers hold these routes outside their authored ancestors.
@@ -46,6 +48,7 @@ extension Presenter {
             view.frame = frame
         }
         for member in members {
+            for run in member.inlineText { if let name = run.props["id"] { chrome.noteInlineNameChange(name) } }
             if member.setCursorInert(true) { member.window?.invalidateCursorRects(for: member) }
             release(member.id, forget: false)
         }
@@ -64,6 +67,7 @@ extension Presenter {
         for member in ended.members {
             member.setGhost(false)
             if navigation.stackSplit.holds(member) { navigation.stackSplit.retire(member) }
+            member.clearSvgFocus()
             svg?.forget(member.id)
             member.forget()
         }

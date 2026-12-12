@@ -752,3 +752,62 @@ fn a_select_list_a_key_opens_is_entered_at_its_first_enabled_option() {
     assert_eq!(surface_focus(&p), None);
     assert_eq!(p.host.runner().slot("picked"), Some(&Value::str("a")));
 }
+
+#[test]
+fn open_menu_recomputes_authored_insets_switches_to_position_area_and_hands_off_submenus() {
+    let mut p = boot(
+        r#"component App
+  state mode = "inset"
+  action toArea
+    mode = "area"
+  action noop
+    let _ = mode
+  view
+    column width=480 height=360 padding-top=160 padding-left=220 align-items="flex-start"
+      button "Open" popovertarget="menu" testId="open" width=80 height=30
+      button "Area" press=toArea testId="area" width=80 height=24
+      column id="menu" popover="auto" role="menu" left=(mode == "inset" ? 18 : "auto") top=(mode == "inset" ? 22 : "auto") position-area=(mode == "area" ? "top" : "none")
+        button "More" popovertarget="sub" testId="more"
+      column id="sub" popover="auto" role="menu"
+        button "Leaf" press=noop testId="leaf"
+"#,
+    );
+    let _ = p.frame();
+    let open = id(&p, "open");
+    let trigger = p.rect_of(open).unwrap();
+    p.pointer_down(trigger.0 + 10., trigger.1 + 10., 1.)
+        .unwrap();
+    p.pointer_up(trigger.0 + 10., trigger.1 + 10., 2.).unwrap();
+    p.run_commands(|| ());
+    let inset_origin = p.surface_client((0., 0.)).unwrap();
+    assert_eq!(inset_origin, (18., 22.));
+
+    // Choosing a submenu row while open at an inset hands off the inset anchor to the submenu.
+    p.choose(0, 3., None);
+    p.run_commands(|| ());
+    let sub_origin = p.surface_client((0., 0.)).unwrap();
+    assert_eq!(sub_origin, (18., 22.));
+    p.dismiss_surface(4.);
+
+    // Reopen at inset, then clear insets and switch to position-area while open:
+    // the menu leaves its old inset point and anchors to its invoker box.
+    p.pointer_down(trigger.0 + 10., trigger.1 + 10., 5.)
+        .unwrap();
+    p.pointer_up(trigger.0 + 10., trigger.1 + 10., 6.).unwrap();
+    p.run_commands(|| ());
+    assert_eq!(p.surface_client((0., 0.)).unwrap(), (18., 22.));
+    let area_btn = id(&p, "area");
+    assert_eq!(p.host.dispatch_at(area_btn, Event::Press, 7.), None);
+    assert_eq!(p.after_commit(), None);
+    p.sync_surface();
+    let anchored = p.surface_client((0., 0.)).unwrap();
+    assert_ne!(
+        anchored,
+        (18., 22.),
+        "menu must leave its opening inset point after switching to position-area"
+    );
+    assert!(
+        (anchored.0 - trigger.0).abs() <= 40.,
+        "expected menu anchored near trigger {trigger:?}, got {anchored:?}"
+    );
+}

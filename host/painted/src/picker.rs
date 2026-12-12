@@ -11,6 +11,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[path = "picker_agent.rs"]
+mod agent_roots;
+#[path = "picker_isobmff.rs"]
+mod isobmff;
 #[cfg(unix)]
 #[path = "picker_unix.rs"]
 mod unix;
@@ -86,10 +90,11 @@ fn empty_landings(temporary: &Path) {
     emptied.push(temporary.to_path_buf());
     // `temporary` is `<cache base>/exact/<app id>/temporary`, or a drive's
     // `<cache base>/exact/<app id>/agent/<name>/temporary` ([`app_dirs`]).
+    // Resolve the machine's own `exact` directory first; inspect below it.
     let depth = if std::env::var_os("EXACT_AGENT").is_some() {
-        5
+        4
     } else {
-        3
+        2
     };
     empty_landings_below(temporary, depth);
 }
@@ -241,11 +246,12 @@ pub(crate) fn empty_fresh_tree(app_id: &str, grants: &str) -> Result<(), DataErr
 }
 
 /// Refuses to empty a scratch tree (`<cache base>/exact/<app id>/agent/<name>`)
-/// when it, or a directory between it and the cache base, is a symbolic link:
-/// emptying it through one would delete whatever the link points at, such as
-/// the app's real files.
+/// when it, or a directory below the machine's own `exact` directory, is a
+/// symbolic link: emptying it through one would delete whatever the link points
+/// at, such as the app's real files. The machine's own `exact` directory may
+/// itself link to another disk.
 fn unlinked(tree: &std::path::Path) -> Result<(), DataError> {
-    match first_link(tree, 4) {
+    match first_link(tree, 3) {
         Ok(None) => Ok(()),
         Ok(Some(at)) => Err(DataError::Unavailable(format!(
             "EXACT_AGENT_STORAGE_FRESH: {} is a symbolic link, so the scratch store under it is not emptied: remove the link, or name another store",
@@ -258,16 +264,29 @@ fn unlinked(tree: &std::path::Path) -> Result<(), DataError> {
     }
 }
 
-/// The first symbolic link among `path` and the directories between it and
-/// its ancestor `depth` levels up, looking down from that ancestor. `None`
-/// when there is none or a part does not exist yet; an error names the part
-/// that could not be inspected.
+/// The first symbolic link among `path` and the directories strictly below its
+/// ancestor `depth` levels up (`exact`), resolving that ancestor first so a
+/// machine whose own `exact` cache directory links to another disk still works.
+/// `None` when there is none or a part does not exist yet; an error names the
+/// part that could not be inspected.
 fn first_link(path: &Path, depth: usize) -> Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
-    let Some(base) = path.ancestors().nth(depth) else {
+    let Some(base) = path
+        .ancestors()
+        .nth(depth)
+        .or_else(|| path.ancestors().last())
+    else {
         return Ok(None);
     };
-    let mut at = base.to_path_buf();
-    for part in path.strip_prefix(base).unwrap_or(path).components() {
+    match std::fs::symlink_metadata(base) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err((base.to_path_buf(), e)),
+        Ok(_) => {}
+    }
+    let mut at = std::fs::canonicalize(base).map_err(|e| (base.to_path_buf(), e))?;
+    let Ok(rest) = path.strip_prefix(base) else {
+        return Ok(None);
+    };
+    for part in rest.components() {
         at.push(part);
         match std::fs::symlink_metadata(&at) {
             Ok(meta) if meta.file_type().is_symlink() => return Ok(Some(at)),
@@ -306,29 +325,21 @@ pub fn know_roots(app_id: &str) {
 }
 
 /// The app's `data`, `cache` and `tmp` directories. A scripted drive
-/// without a scratch store has none; its picks land in a directory of this
-/// process's own, removed at its exit.
+/// without a scratch store has none; its picks land in a unique directory of
+/// this process's own, created exclusively and removed at its exit.
 pub fn roots() -> [PathBuf; 3] {
-    if let Some(r) = ROOTS.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return r;
+    let mut guard = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = guard.as_ref() {
+        return r.clone();
     }
-    let base = agent_roots();
-    #[cfg(unix)]
-    ibex2::process::wait_at_exit(|| {
-        let _ = std::fs::remove_dir_all(agent_roots());
-    });
+    let base = agent_roots::fallback_base();
     let r = [
         base.join("data"),
         base.join("cache"),
         base.join("temporary"),
     ];
-    *ROOTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.clone());
+    *guard = Some(r.clone());
     r
-}
-
-/// The directory of this process's own that [`roots`] falls back to.
-fn agent_roots() -> PathBuf {
-    std::env::temp_dir().join(format!("exact-agent-{}", std::process::id()))
 }
 
 /// Where an `app:/data|cache|tmp/…` path names (D7), for a file the host
@@ -339,7 +350,7 @@ pub fn resolve(path: &str) -> Option<PathBuf> {
 }
 
 /// Snapshot of a regular `app:/` file's identity and modification metadata for
-/// invalidating decoded image caches on overwrite or removal (#2960).
+/// invalidating decoded image caches on overwrite or removal (#2960, #1315).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AppFileStamp {
     #[cfg(unix)]
@@ -351,6 +362,10 @@ pub(crate) struct AppFileStamp {
     mtime_sec: i64,
     #[cfg(unix)]
     mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime_sec: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
     #[cfg(not(unix))]
     modified: Option<std::time::SystemTime>,
 }
@@ -363,6 +378,8 @@ impl AppFileStamp {
         size: u64,
         mtime_sec: i64,
         mtime_nsec: i64,
+        ctime_sec: i64,
+        ctime_nsec: i64,
     ) -> Self {
         Self {
             dev,
@@ -370,6 +387,8 @@ impl AppFileStamp {
             size,
             mtime_sec,
             mtime_nsec,
+            ctime_sec,
+            ctime_nsec,
         }
     }
 }
@@ -676,7 +695,8 @@ fn resolve_from(path: &str, roots: impl FnOnce() -> [PathBuf; 3]) -> Option<Path
 }
 
 /// A picked image's pixel size from its header, without decoding: PNG,
-/// JPEG (the frame's, with EXIF orientation 5–8 swapping it), GIF, WebP.
+/// JPEG (the frame's, with EXIF orientation 5–8 swapping it), GIF, WebP,
+/// HEIC/HEIF and AVIF (after `clap` and `irot`).
 pub fn dimensions(bytes: &[u8]) -> Option<(f64, f64)> {
     let be16 = |b: &[u8], i: usize| Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as f64);
     let le16 = |b: &[u8], i: usize| Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]) as f64);
@@ -728,7 +748,7 @@ pub fn dimensions(bytes: &[u8]) -> Option<(f64, f64)> {
             i += 2 + len;
         }
     }
-    None
+    isobmff::dimensions(bytes)
 }
 
 /// Whether a TIFF-in-EXIF block's orientation is 5–8 (a quarter turn).
@@ -788,7 +808,13 @@ pub(crate) fn copy_in_with(
     let size = copy_size(source, &target, copy)?;
     let (width, height) = if matches!(
         mime,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "image/heic"
+            | "image/heif"
+            | "image/avif"
     ) {
         std::fs::File::open(&target)
             .ok()
@@ -966,6 +992,29 @@ mod tests {
         std::fs::create_dir_all(&tree).unwrap();
         assert!(unlinked(&tree).is_ok());
         assert!(unlinked(&base.join("cache/exact/app.id/agent/absent")).is_ok());
+        // A symlinked machine-level `exact` cache directory (for example onto
+        // another disk) is resolved first, while links below it stay refused.
+        let disk = base.join("other-disk/exact");
+        std::fs::create_dir_all(disk.join("app.id/agent/s1")).unwrap();
+        let linked_exact = base.join("linked-cache/exact");
+        std::fs::create_dir_all(linked_exact.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&disk, &linked_exact).unwrap();
+        let linked_tree = linked_exact.join("app.id/agent/s1");
+        assert!(unlinked(&linked_tree).is_ok());
+        std::fs::remove_dir_all(disk.join("app.id/agent")).unwrap();
+        std::os::unix::fs::symlink(&real, disk.join("app.id/agent")).unwrap();
+        let below = unlinked(&linked_tree).unwrap_err();
+        assert!(
+            format!("{below:?}").contains("is a symbolic link"),
+            "{below:?}"
+        );
+        std::fs::remove_dir_all(disk.join("app.id")).unwrap();
+        std::os::unix::fs::symlink(&real, disk.join("app.id")).unwrap();
+        let app_link = unlinked(&linked_tree).unwrap_err();
+        assert!(
+            format!("{app_link:?}").contains("is a symbolic link"),
+            "{app_link:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1238,14 +1287,14 @@ mod tests {
         let target = fill(&base.join("target"));
         std::fs::create_dir_all(&app).unwrap();
         symlink(base.join("target"), &temporary).unwrap();
-        empty_landings_below(&temporary, 3);
+        empty_landings_below(&temporary, 2);
         assert!(target.iter().all(|f| f.exists()), "through app:/tmp");
         // A directory above it a link.
         std::fs::remove_file(&temporary).unwrap();
         std::fs::remove_dir(&app).unwrap();
         let above = fill(&base.join("elsewhere/temporary"));
         symlink(base.join("elsewhere"), &app).unwrap();
-        empty_landings_below(&temporary, 3);
+        empty_landings_below(&temporary, 2);
         assert!(
             above.iter().all(|f| f.exists()),
             "through the app's directory"
@@ -1253,8 +1302,20 @@ mod tests {
         // No link.
         std::fs::remove_file(&app).unwrap();
         let own = fill(&temporary);
-        empty_landings_below(&temporary, 3);
+        empty_landings_below(&temporary, 2);
         assert!(own.iter().all(|f| !f.exists()), "an ordinary app:/tmp");
+        // Machine-level `exact` directory linked to another disk: still emptied.
+        let disk_exact = base.join("disk/exact");
+        let linked_exact = base.join("linked/exact");
+        std::fs::create_dir_all(linked_exact.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(disk_exact.join("app.id/temporary")).unwrap();
+        symlink(&disk_exact, &linked_exact).unwrap();
+        let via_disk = fill(&linked_exact.join("app.id/temporary"));
+        empty_landings_below(&linked_exact.join("app.id/temporary"), 2);
+        assert!(
+            via_disk.iter().all(|f| !f.exists()),
+            "through a symlinked exact cache directory"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

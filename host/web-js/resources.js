@@ -6,10 +6,43 @@ import { rt as Link } from './rt-link.js';
 import { takeSourceFault, takeSourceAnswer } from '../web/faults.js';
 import { conforms, eq, equal, unchangedArguments, failureCode, failureReason, loneSurrogate, Refusal, Failed, checkArguments, finiteArguments } from './shape.js';
 import * as Ov from './overlay.js';
-import { sig, memo, write, onEnd, commit, recommit, deferForReplacement, say, journal, alert, alertResource, CommitAlerted, W, R, data, Store, inflight, Inspections, DEVELOPMENT_STORE, Out, Landed, Sends, Writes, Refused, Restoring, Poisoned, unasked, stood, Sched } from './rt.js';
-import { clock, armedAt, drive, timerExecution, useMutations } from './clock.js';
+import {
+  node,
+  read,
+  sampleInitializer,
+  memo,
+  write,
+  onEnd,
+  commit,
+  recommit,
+  deferForReplacement,
+  say,
+  journal,
+  alert,
+  alertResource,
+  CommitAlerted,
+  W,
+  R,
+  data,
+  Store,
+  inflight,
+  Inspections,
+  DEVELOPMENT_STORE,
+  Out,
+  Landed,
+  Sends,
+  Writes,
+  Refused,
+  Restoring,
+  Poisoned,
+  unasked,
+  stood,
+  Sched,
+} from './rt.js';
+import { clock, armedAt, drive, timerExecution, useMutations, Origin, Invocation } from './clock.js';
 import { booting, checkpoint, READER, keptAnswer } from './mount.js';
 import { Sh } from './pieces.js';
+const STORE_WRITES = true;
 /** Resource instances, including list members; list aggregates have no entry. */
 export const Resources = [];
 const CALL_ID = Symbol.for('exact.call-id');
@@ -167,6 +200,88 @@ const sameReq = (a, b) =>
   !!a.keepalive === !!b.keepalive &&
   a.cache === b.cache &&
   JSON.stringify(a.longPoll) === JSON.stringify(b.longPoll);
+function renderInputs(inputs, owner) {
+  const seen = new Set([owner]), nodes = [...inputs];
+  let pending = false, fact = false, unresolved = false;
+  while (nodes.length) {
+    const node = nodes.pop();
+    if (seen.has(node) || node.gone) continue;
+    seen.add(node);
+    const r = node.resource, t = r?.ticket;
+    unresolved ||= !!(r?.failed || t?.refused || t?.call?.refused);
+    pending ||= !!(t || r?.stale);
+    fact ||= !!(r?.fact || t?.fact || t?.call?.fact);
+    if (node.initializer) {
+      fact ||= node.initializer.fact;
+      for (const input of node.initializer.inputs) nodes.push(input);
+    }
+    for (const input of node.src) nodes.push(input);
+  }
+  return { pending, fact, unresolved };
+}
+// A request with effects can use only settled inputs during a render.
+export function renderHttp(owner, ownFact) {
+  if (ownFact) return 'device facts';
+  const node = owner?.node, inputs = [...(node?.src ?? [])];
+  for (let scope = node?.up; scope; scope = scope.up) {
+    if (scope.renderInputs) inputs.push(...scope.renderInputs);
+  }
+  const { pending, fact, unresolved } = renderInputs(inputs, node);
+  return unresolved ? 'unresolved inputs' : pending ? false : fact ? 'device facts' : true;
+}
+
+function slot(n, t, name) {
+  n.t = t;
+  n.name = name;
+  const get = () => read(n);
+  get.n = n;
+  return get;
+}
+
+function check(v, t) {
+  if (t && !conforms(v, t)) throw new Error(`a slot's initial value does not conform to its type: ${v}`);
+}
+
+export function sig(v, t, name) {
+  check(v, t);
+  return slot(node(null, v), t, name);
+}
+
+function initialValue(init) {
+  const [value, inputs] = sampleInitializer(init);
+  const { pending, fact, unresolved } = renderInputs(inputs);
+  // The slot keeps the fact it read even if its source later answers with
+  // a device-independent value. Unsettled inputs still need to resolve.
+  return [value, pending || unresolved ? { fact, inputs } : fact ? { fact, inputs: [] } : undefined];
+}
+
+export function state(init, t, name) {
+  if (!globalThis.__exactRender) return sig(init(), t, name);
+  const [value, initializer] = initialValue(init);
+  const get = sig(value, t, name);
+  if (initializer) get.n.initializer = initializer;
+  return get;
+}
+
+// A child's state used outside every region starts after its inputs exist
+// (LLP 1017 P4c), during the boot commit.
+const Late = [];
+export function late(init, t, name) {
+  const n = node(null, undefined);
+  Late.push([n, init]);
+  return slot(n, t, name);
+}
+
+export function startLate() {
+  for (const [n, init] of Late) {
+    const initialized = globalThis.__exactRender ? initialValue(init) : null;
+    const value = initialized ? initialized[0] : init();
+    check(value, n.t);
+    if (initialized) n.initializer = initialized[1];
+    write(n, value);
+  }
+}
+
 const send = (t, land) => {
   if (globalThis.__exactRender && !globalThis.__exactProduction && t.r && /^https?:/.test(t.req?.url)) (t.r.renderUrls ??= new Set()).add(t.req.url);
   return sendRequest(t, land, Out, data, inflight, say);
@@ -183,16 +298,18 @@ function ask(source, args, name, mutation, forced, owner = mutation, send) {
   }
   if (['startActivity', 'updateActivity', 'endActivity'].includes(source))
     throw new Refusal(`${source} is not linked into this artifact`);
-  const answered = takeSourceAnswer(source);
-  if (answered !== null) return { v: answered.value };
-  if (!data.reserved?.[source]) {
-    const fault = takeSourceFault(source);
-    if (fault !== null) throw Object.assign(new Error(fault), { code: 'error', reason: '', sourceFault: true });
+  if (!globalThis.__exactProduction) {
+    const answered = takeSourceAnswer(source, name);
+    if (answered !== null) return { v: answered.value, sourceFault: true };
+    if (!data.reserved?.[source]) {
+      const fault = takeSourceFault(source);
+      if (fault !== null) throw Object.assign(new Error(fault), { code: 'error', reason: '', sourceFault: true });
+    }
   }
   let a;
   try {
     a = data.reserved?.[source]
-      ? (v => (v?.then ? v : { v }))(data.reserved[source](source, args, name, forced))
+      ? (v => (v?.then ? v : { v }))(data.reserved[source](source, args, name, forced, owner))
       : data.answer(source, args, Store, name, !!mutation, forced, owner, send);
   } catch (e) {
     // what a resource's source sent before it threw goes if the commit stands (ts-data.js)
@@ -216,14 +333,14 @@ function ask(source, args, name, mutation, forced, owner = mutation, send) {
  * the call whether the commit that asked it stood, and is told again by the commit that hears the answer.
  *
  * A refused commit puts the store back too (rt.js `Store.restore`), and the commit that follows may write it before it
- * asks. So an answer is heard only while each store name its source read or wrote holds the value it held as the source
- * answered; the names are its call's (`seen`: the module's store, admission.js; a declared fetch's header, fetches.js).
- * One that used the store and kept no names is not kept. `writes`: the store's writes so far when the source was
- * called. */
+ * asks. So an answer is heard only while each store name its source read holds the value it held as the source
+ * answered, and never if the source wrote or forgot any name; the names are its call's (`seen`: the module's store,
+ * admission.js; a declared fetch's header, fetches.js). One that used the store and kept no names is not kept.
+ * `writes`: the store's writes so far when the source was called. */
 function unheard(r, a, ans, writes) {
   if (!ans.promise || ans.stream || ans.upload || ans.effects?.some(effect => !effect.flight)) return;
   const seen = ans.call?.seen;
-  if (!seen?.names && (ans.store || seen?.read || Store.writes.length > writes)) return;
+  if (Store.writes.length > writes || (!seen?.names && (ans.store || seen?.read))) return;
   const of = r.family ?? r, kept = [a, ans, [...(seen?.names ?? [])].map(k => [k, Store.get(k)])];
   const refused = () => {
     (of.unheard ??= []).push(kept);
@@ -245,6 +362,7 @@ function reply(t, name, source, held, f, next, gone) {
   // fetches
   if (t.call) t.call.wanted = held;
   const land = o => Origin.as(t.cause, () => {
+    const outcome = {};
     if (
       commit(
         () => {
@@ -263,16 +381,20 @@ function reply(t, name, source, held, f, next, gone) {
           Out.push(...(o.effects ?? []));
         },
         `${o.more ? 'message' : 'reply'} ${name}; wall ${t.elapsed} ms`,
+        undefined,
+        false,
+        outcome,
       ) !== false ||
       !held()
     )
       return;
     // why, on the line a test failure quotes (sb4 farm wave 6, E3: a mutation's refused reply named nowhere); a
     // development page's console too (LLP 1142 D4)
-    const failed = `request ${t.id} (${name}) failed and is no longer pending: ${next}: ${Refused?.message ?? Refused}`;
-    if (!globalThis.__exactProduction && DEVELOPMENT_STORE && !CommitAlerted) alert(failed);
+    const err = outcome.error, msg = err?.message ?? String(err);
+    const failed = `request ${t.id} (${name}) failed and is no longer pending: ${next}: ${msg}`;
+    if (!globalThis.__exactProduction && DEVELOPMENT_STORE && !outcome.alerted) alert(failed);
     else say(failed);
-    gone(Refused.message, Refused.code, Refused.reason, o.ask?.args);
+    gone(msg, err?.code, err?.reason, o.ask?.args);
     recommit(() => {
       if (t.r) again(t);
     }, 'a failed request');
@@ -324,7 +446,7 @@ export function res(
     settled: initialArgs,
     pending: pend,
     baked: kept
-      ? (fault ? kept[2] : READER.has(source) || checkpoint().revalidate || kept[2] || (kept[3] && Store.map.size > 0))
+      ? (fault ? kept[2] : !kept[6] && (READER.has(source) || checkpoint().revalidate || kept[2] || (kept[3] && Store.map.size > 0)))
       : !carried && (initialArgs !== undefined || initial !== undefined),
     // What it shows until it takes an answer: the page's (LLP 1048.000 D6), a build-time one whatever arguments the bake
     // names (a store reader's names none), or neither (a placeholder, a carried value); `stale`: asked again at launch,
@@ -341,10 +463,11 @@ export function res(
     origin: 0,
     marks: [],
     context: args.context ?? 0,
+    ...(!globalThis.__exactProduction && { sourceFaultValue: false, sourceFaultFailure: false }),
     ...(fault && { fault: true, placeholder: fault.placeholder, asleep: fault.asleep, slept: fault.slept }),
     ...(fault?.fail && { failed: fault.fail[0], code: fault.fail[1], error: fault.fail[2], reason: fault.fail[3], overrun: !!fault.fail[4] }),
   };
-  Inspections.track(r, !kept && !carried, () => pend.n.v);
+  Inspections?.track(r, !kept && !carried, () => pend.n.v);
   let givingUpAlerted = false;
   const flag = (s, v, undo) => {
       if (!eq(s.n.v, v)) {
@@ -361,17 +484,18 @@ export function res(
       }
       flag(pend, false);
     },
-    fails = (args, error, code, reason) => {
+    fails = (args, error, code, reason, sourceFault = false) => {
       r.failed = args;
       r.error = error;
       r.code = code;
       r.reason = reason;
       r.overrun = false;
+      if (!globalThis.__exactProduction) r.sourceFaultFailure = !!sourceFault;
       flag(fail, failure());
       release();
       if (!globalThis.__exactProduction && DEVELOPMENT_STORE && !givingUpAlerted) alertResource(r, `resource ${name} failed: ${error}`, args);
       else say(`resource ${name} failed: ${error}`);
-      Inspections.fail(r);
+      Inspections?.fail(r);
       return r.value;
     },
     // `fail` holds the message too: a `failure(x)` reader is asked again when only it changes
@@ -383,7 +507,7 @@ export function res(
       const v = typeof ph === 'function' ? ph() : ph;
       if (v === undefined) throw new Failed(`${name} answers later and has nothing to show; give it an \`else\``);
       r.value = v;
-      Inspections.placeholder(r);
+      Inspections?.placeholder(r);
     } else if (r.placeholder && r.stand !== 'build' && typeof ph === 'function') {
       const v = ph();
       if (v !== undefined) r.value = v;
@@ -410,6 +534,7 @@ export function res(
       if (r.failed) {
         r.failed = null;
         r.error = r.code = r.reason = r.overrun = undefined;
+        if (!globalThis.__exactProduction) r.sourceFaultFailure = false;
       }
       flag(fail, failure());
       hold();
@@ -420,10 +545,10 @@ export function res(
     [r.value, r.settled] = r.passed;
     r.stand = 'build';
     r.placeholder = false;
-    Inspections.stoodIn(r);
+    Inspections?.stoodIn(r);
   };
   // `origin`: when it was asked (overlay.js)
-  const take = (v, a, origin, generation, call) => {
+  const take = (v, a, origin, generation, call, sourceFault = false) => {
     if (type && !conforms(v, type, [0], r.checked))
       throw new Failed(
         loneSurrogate(v)
@@ -438,6 +563,10 @@ export function res(
     r.placeholder = false;
     // a fresh answer: current again after idleness (LLP 1161.001)
     r.slept = false;
+    if (!globalThis.__exactProduction) {
+      r.sourceFaultValue = !!sourceFault;
+      r.sourceFaultFailure = false;
+    }
     // In a render, keep the call that gave the answer taken: the checkpoint lists the answer in `open` when that call
     // watched a document or was refused storage or visitor credentials (checkpoint.js `answers`)
     if (globalThis.__exactRender) {
@@ -447,7 +576,7 @@ export function res(
     r.stand = null;
     r.stale = false;
     r.passed = undefined;
-    Inspections.take(r, generation);
+    Inspections?.take(r, generation);
   };
   const land = t =>
     reply(
@@ -462,6 +591,7 @@ export function res(
         (p, o, a = o.ask?.args ?? t.args) => {
           const c = o.ask?.call ?? callOf(t);
           if (c?.seen?.read || p.store) t.read = true;
+          t.fact ||= !!p.fact;
           noteReads(r, !!(c?.seen?.read || p.store), c?.reads ?? p.reads);
           if (c?.clockRead || p.clock) r.clock = true;
           if (p.req) {
@@ -480,6 +610,8 @@ export function res(
                 r,
                 origin: t.origin,
                 generation: t.generation,
+                fact: t.fact,
+                replayUnsafe: t.replayUnsafe,
               };
               r.ticket = n;
               send(n, land(n));
@@ -495,6 +627,8 @@ export function res(
           const stood = r.stale && r.stand && [eq(p.v, r.value), r.stand];
           const ask = o.ask;
           take(p.v, a, t.origin, ask ? ask.generation : t.generation, ask?.call ?? t.madeBy);
+          r.fact = t.fact || !!c?.fact;
+          r.replayUnsafe = t.replayUnsafe || !!c?.replayUnsafe;
           if (stood) revalidated(name, ...stood);
           r.failed = null;
           r.error = r.code = r.reason = r.overrun = undefined;
@@ -514,15 +648,17 @@ export function res(
           noteReads(r, !!(c?.seen?.read || t.read || threwRead), c?.reads ?? (t.read ? null : threwNames));
           if (c?.clockRead || data.threwClock?.()) r.clock = true;
           r.lastCall = c;
+          r.replayUnsafe = t.replayUnsafe || !!c?.replayUnsafe;
           r.ticket = null;
           r.failed = a;
           r.error = error;
           r.code = code;
           r.reason = reason;
           r.overrun = false;
+          if (!globalThis.__exactProduction) r.sourceFaultFailure = false;
           write(pend.n, false);
           write(fail.n, failure());
-          Inspections.fail(r);
+          Inspections?.fail(r);
         },
       ),
     );
@@ -531,6 +667,8 @@ export function res(
       r,
       (() => {
         ver();
+        // Post-boot owned child renders once with its placeholder before asking (`each.js` `own`).
+        if (r.stand === 1) return (hold(), r.value);
         // `when` (LLP 1161.002): closed, nothing is asked; waking asks again, forced
         if (args.gate && !args.gate()) return asleep();
         if (r.asleep) {
@@ -566,6 +704,7 @@ export function res(
         if (r.failed && ((forced && !mk?.failed) || !unchangedArguments(a, r.failed))) {
           r.failed = null;
           r.error = r.code = r.reason = r.overrun = undefined;
+          if (!globalThis.__exactProduction) r.sourceFaultFailure = false;
         }
         flag(fail, failure());
         if (r.failed) {
@@ -614,7 +753,7 @@ export function res(
         r.landing = null;
         r.lastCall = null;
         let ans;
-        Inspections.begin(r);
+        Inspections?.begin(r);
         // the launch's own ask is sent as an ordinary one (LLP 1162.000 D1; `Runner::launch` in the runner)
         const refresh = (forced && waited !== true) || pendingRefresh || r.forcedIn === Out;
         if (refresh) r.forcedIn = Out;
@@ -643,10 +782,10 @@ export function res(
           for (const t of data.threwWatches?.() ?? []) (r.watches ??= new Set()).add(t);
           if (e instanceof Refusal && !(reconciling && e instanceof Failed)) throw e;
           if (e.refuse && !reconciling && !r.deferred) throw new Failed(`resource ${name}: ${e.message}`);
-          if (globalThis.__exactRender || e?.sourceFault || r.placeholder) hold();
+          if (globalThis.__exactRender || (!globalThis.__exactProduction && e?.sourceFault) || r.placeholder) hold();
           // its newest ask failed: an older one in flight is let go
           r.deferred = null;
-          return Origin.as(cause, () => fails(a, String(e?.message ?? e), failureCode(e), failureReason(e)));
+          return Origin.as(cause, () => fails(a, String(e?.message ?? e), failureCode(e), failureReason(e), !globalThis.__exactProduction && !!e?.sourceFault));
         }
         // a fresh answer's topics replace the last's (LLP 1016.002 D2), a later turn's joining them
         if (ans) noteReads(r, !!ans.store, ans.reads ?? callOf(ans)?.reads);
@@ -657,7 +796,9 @@ export function res(
           if (r.stand) stands();
           const stood = r.stale && r.stand && [eq(ans.v, r.value), r.stand];
           try {
-            take(ans.v, a, Ov.tick(), undefined, ans.madeBy);
+            take(ans.v, a, Ov.tick(), undefined, ans.madeBy, !globalThis.__exactProduction && !!ans.sourceFault);
+            r.fact = !!(ans.fact || ans.madeBy?.fact);
+            r.replayUnsafe = !!ans.madeBy?.replayUnsafe;
           } catch (e) {
             // outside its shape it fails as a reply does, keeping what it showed (runner `shaped_answer`); with
             // nothing to show, the shape refusal refuses the commit
@@ -666,7 +807,7 @@ export function res(
             } catch {
               throw e;
             }
-            return Origin.as(cause, () => fails(a, String(e?.message ?? e), 'shape'));
+            return Origin.as(cause, () => fails(a, String(e?.message ?? e), 'shape', undefined, !globalThis.__exactProduction && !!ans.sourceFault));
           }
           r.askCause = Origin.unowned(cause);
           r.deferred = null;
@@ -702,6 +843,7 @@ export function res(
             };
           }
           r.ticket.args = a;
+          t.fact ||= !!ans.fact;
           if (ans.req && r.ticket.req && CALL_ID in ans.req) r.ticket.req[CALL_ID] = ans.req[CALL_ID];
           r.ticket.generation = r.inspection?.request;
           if (r.placeholder) hold();
@@ -727,6 +869,7 @@ export function res(
             r,
             origin: Ov.tick(),
             generation: r.inspection?.request,
+            fact: !!ans.fact,
           };
           if (t.call) t.call.ticket = t;
           r.askCause = Origin.unowned(cause);
@@ -837,7 +980,11 @@ export function res(
       r.storeReads instanceof Set ? new Set(r.storeReads) : r.storeReads,
       r.storeRev,
       r.lastCall,
+      r.fact,
+      r.ticket?.fact,
+      r.ticket?.replayUnsafe,
       r.overrun,
+      ...(!globalThis.__exactProduction ? [r.sourceFaultValue, r.sourceFaultFailure] : []),
     ],
     restore: x => {
       [r.value, r.settled, r.ticket] = x;
@@ -847,6 +994,8 @@ export function res(
         r.ticket.generation = x[16];
         if (x[31]) r.ticket.cause = x[31];
         r.ticket.madeBy = x[32];
+        r.ticket.fact = x[38];
+        r.ticket.replayUnsafe = x[39];
         if (r.ticket.req && x[33] !== undefined) r.ticket.req[CALL_ID] = x[33];
         else if (r.ticket.req) delete r.ticket.req[CALL_ID];
       }
@@ -854,6 +1003,7 @@ export function res(
       r.storeReads = x[34];
       r.storeRev = x[35];
       r.lastCall = x[36];
+      r.fact = x[37];
       r.failed = x[5];
       r.baked = x[6];
       r.error = x[7];
@@ -877,7 +1027,11 @@ export function res(
       r.asked = x[28];
       r.landing = x[29];
       r.deferred = x[30];
-      r.overrun = x[37];
+      r.overrun = x[40];
+      if (!globalThis.__exactProduction) {
+        r.sourceFaultValue = x[41];
+        r.sourceFaultFailure = x[42];
+      }
       write(pend.n, x[19]);
       // and what it shows is read again, from what was put back
       write(ver.n, ver.n.v + 1);
@@ -898,9 +1052,9 @@ export function res(
       flag(ver, ver.n.v + 1, undo);
     },
     // owed by a refused commit (`commit`)
-    giveUp: why => {
+    giveUp: (why, alerted = CommitAlerted) => {
       r.baked = r.forced = r.reconciling = r.launch = false;
-      if (!globalThis.__exactProduction && DEVELOPMENT_STORE && CommitAlerted) {
+      if (!globalThis.__exactProduction && DEVELOPMENT_STORE && alerted) {
         givingUpAlerted = true;
         try { fails(r.asked ?? [], why, 'error'); }
         finally { givingUpAlerted = false; }
@@ -912,9 +1066,11 @@ export function res(
     r.gone = true;
     r.landing = null;
   });
-  Store.onWrite = notifyStoreWrite;
-  Store.onPeer = notifyPeerStore;
-  Store.isStale = storeStale;
+  if (STORE_WRITES) {
+    Store.onWrite = notifyStoreWrite;
+    Store.onPeer = notifyPeerStore;
+    Store.isStale = storeStale;
+  }
   Resources.push(r);
   m.p = () => (m(), pend());
   m.c = () => (m(), cur());
@@ -1064,16 +1220,17 @@ export function mut(name, slot, refreshes, type, mode, thenReply) {
     while (!m.gone && m.unsent.length) {
       const entry = m.unsent[0];
       entry.stillWaiting = false;
+      const outcome = {};
       const ok = Origin.as(entry.cause, () =>
         commit(() => {
           if (m.gone || m.unsent[0] !== entry) return;
           m.unsent = m.unsent.slice(1);
           M(m, entry.source, entry.args, entry);
-        }, `data ready ${name}`),
+        }, `data ready ${name}`, undefined, false, outcome),
       );
       if (entry.stillWaiting) break;
       if (ok === false) {
-        const e = Refused;
+        const e = outcome.error;
         m.unsent = m.unsent.filter(x => x !== entry);
         if (concludes(entry))
           write(fail.n, [e?.reason || failureCode(e), String(e?.message ?? e), e?.reason || '']);
@@ -1330,168 +1487,3 @@ const MutOps = {
     }
   },
 };
-// Provenance on the JS target (LLP 1133.002 D12, LLP 1133.023 D7a, LLP 1133.035 D16; runner/src/runner/provenance.rs):
-// a single immutable cause value carrying folded origin, invocation/owner, full cause bitset, D4a call flag,
-// background-action flag, data-code flag and user-input flag, restored by one helper (`Origin.as`).
-const ORIGIN_RANK = { device: 0, wake: 1, tool: 2, action: 3, app: 4 };
-const ORIGIN_BIT = { device: 1, wake: 2, tool: 4, action: 8, app: 16 };
-const mkCause = (origin, id = 0, call = false, extra = null) =>
-  Object.freeze({
-    origin,
-    id,
-    owner: id,
-    causes: ORIGIN_BIT[origin] ?? 1,
-    call,
-    backgroundAction: false,
-    data: false,
-    input: false,
-    none: false,
-    ...extra,
-  });
-const PERSON = mkCause('app', 0, false);
-const PERSON_INPUT = mkCause('app', 0, false, { input: true });
-const DEVICE = mkCause('device', 0, false);
-const NO_CAUSE = mkCause('device', 0, false, { none: true });
-const MODEL_TOOL = mkCause('tool', 0, false);
-const defaultNow = () => (Origin.current ?? PERSON).origin;
-const isLive = id => !!id && (!!Origin.callLive?.(id) || !!Origin.wakeLive?.(id));
-export const Origin = {
-  least: (a, b) => ((ORIGIN_RANK[b] ?? 0) < (ORIGIN_RANK[a] ?? 0) ? b : a),
-  current: null,
-  input: false,
-  toolCauses: new Set(),
-  now: defaultNow,
-  person: (input = false) => (input ? PERSON_INPUT : PERSON),
-  boot: () => PERSON,
-  device: () => DEVICE,
-  none: () => NO_CAUSE,
-  wakeCause: id => mkCause('wake', id, false),
-  backgroundAction: id => mkCause('action', id, false, { backgroundAction: true }),
-  callCause: (id, press = false, foreground = true) =>
-    mkCause(press ? 'action' : 'tool', id, true, press && !foreground ? { backgroundAction: true } : null),
-  modelTool: () => MODEL_TOOL,
-  ofOrigin(origin, id = 0, input = false) {
-    if (origin === 'app') return id ? mkCause('app', id, false, { input }) : input ? PERSON_INPUT : PERSON;
-    if (origin === 'action') return mkCause('action', id, false, { backgroundAction: true });
-    if (origin === 'tool') return mkCause('tool', id, true);
-    if (origin === 'wake') return mkCause('wake', id, false);
-    return mkCause('device', id, false);
-  },
-  from: x => (x && typeof x === 'object' && 'causes' in x ? x : Origin.ofOrigin(x ?? 'device')),
-  has: (c, word) => ((c?.causes ?? 0) & (ORIGIN_BIT[word] ?? 0)) !== 0,
-  only: (c, word) => c?.causes === (ORIGIN_BIT[word] ?? 0),
-  unowned: c => (c.owner ? Object.freeze({ ...c, owner: 0 }) : c),
-  ownedBy: (c, owner) => (c.owner === owner ? c : Object.freeze({ ...c, owner })),
-  withoutInvocation: c => (c.id || c.owner ? Object.freeze({ ...c, id: 0, owner: 0 }) : c),
-  noInput: c => (c.input ? Object.freeze({ ...c, input: false }) : c),
-  withInput: (c, on) =>
-    on && Origin.only(c, 'app') ? (c.input ? c : Object.freeze({ ...c, input: true })) : Origin.noInput(c),
-  inputStarted: c => !!c?.input && Origin.only(c, 'app'),
-  persons: c => c.origin === 'app' || (c.origin === 'action' && isLive(c.id)),
-  join(a, b) {
-    if (!a) return b;
-    if (!b) return a;
-    if (a === b) return a;
-    const grants = c => c.origin === 'app' || c.origin === 'action';
-    const ra = ORIGIN_RANK[a.origin] ?? 0, rb = ORIGIN_RANK[b.origin] ?? 0;
-    const pa = !grants(a) || Origin.persons(a), pb = !grants(b) || Origin.persons(b);
-    const least = rb < ra || (rb === ra && !pb && pa) ? b : a;
-    return Object.freeze({
-      origin: least.origin,
-      id: least.id,
-      owner: a.owner === b.owner ? a.owner : 0,
-      causes: a.causes | b.causes,
-      call: a.call || b.call,
-      backgroundAction: a.backgroundAction || b.backgroundAction,
-      data: a.data || b.data,
-      input: a.input && b.input,
-      none: false,
-    });
-  },
-  pageShown: () =>
-    (clock.agent
-      ? (globalThis.exact?.page?.read?.()['visibility-state'] ?? globalThis.document?.visibilityState)
-      : globalThis.document?.visibilityState) !== 'hidden',
-  cause() {
-    if (Origin.now !== defaultNow) return Origin.ofOrigin(Origin.now(), Invocation.id, Origin.input);
-    if (Origin.current) return Origin.current;
-    return Origin.input ? PERSON_INPUT : PERSON;
-  },
-  as(cause, f) {
-    const c = cause ? Origin.from(cause) : null;
-    const prev = Origin.current, prevId = Invocation.id, prevInput = Origin.input;
-    Origin.current = c;
-    Invocation.id = c?.owner ?? 0;
-    Origin.input = !!c?.input;
-    try {
-      return f();
-    } finally {
-      Origin.current = prev;
-      Invocation.id = prevId;
-      Origin.input = prevInput;
-    }
-  },
-  shownCause: shown => shown ? PERSON : (Origin.current ?? NO_CAUSE),
-  asShown: (shown, f) => Origin.as(Origin.shownCause(shown), f),
-  asNone: f => Origin.as(NO_CAUSE, f),
-  run(origin, f, input = false) {
-    const base = Origin.from(origin);
-    return Origin.as(input ? Origin.withInput(base, true) : base, f);
-  },
-  // Data code's cause (runner `data_cause`): folds the running commit (if any), every still-held pending ticket
-  // (including open streams and parallel mutations), and every awaiting module tool handler; none -> device.
-  dataCause(extra = null) {
-    let folded = null;
-    const fold = c => {
-      if (c) folded = folded ? Origin.join(folded, c) : c;
-    };
-    if (Origin.now !== defaultNow) fold(Origin.ofOrigin(Origin.now(), Invocation.id, Origin.input));
-    else if (Origin.current && !Origin.current.none) fold(Origin.current);
-    if (extra) fold(Origin.from(extra));
-    for (const r of Resources) {
-      const t = !r.gone && r.ticket;
-      if (t?.cause && (!t.held || t.held())) fold(t.cause);
-    }
-    for (const m of Mutations) {
-      if (m.gone) continue;
-      const list = m.parallel ? m.tickets : m.ticket ? [m.ticket] : [];
-      for (const t of list) if (t?.cause && (!t.held || t.held())) fold(t.cause);
-    }
-    for (const entry of Origin.toolCauses) if (entry.cause) fold(entry.cause);
-    const base = folded ?? NO_CAUSE;
-    return Object.freeze({ ...base, owner: 0, data: true, none: false });
-  },
-  refused(name, from, args) {
-    const c = Origin.from(from);
-    if (c.call && Origin.callRefuses?.(name, c)) return true;
-    if ((Origin.has(c, 'wake') || Origin.has(c, 'action')) && Origin.wakeRefuses?.(name, c, args)) return true;
-    return false;
-  },
-};
-/** A call's id follows its requests, replies, queued sends and `then`s (LLP 1133.023 D7); a person's commit has 0.
- * `letGo` is calls.js's once the app has tools: until then every commit is a person's. `pending` is what a
- * call waits for besides its requests, each with the call's `id`: a supersession a replacing commit has not published,
- * and a tree update of its own that a view transition defers (shared.js). */
-export const Invocation = {
-  id: 0,
-  pending: new Set(),
-  run(id, f) {
-    const prev = Origin.current, prevId = Invocation.id, nextId = id ?? 0;
-    Invocation.id = nextId;
-    if (Origin.current && Origin.current.owner !== nextId) {
-      Origin.current =
-        nextId && Origin.current.id === 0 && Origin.current.origin === 'tool'
-          ? Origin.callCause(nextId)
-          : Origin.ownedBy(Origin.current, nextId);
-    }
-    try {
-      return f();
-    } finally {
-      Origin.current = prev;
-      Invocation.id = prevId;
-    }
-  },
-  letGo() {},
-};
-// Put on the link here, once both exist: rt.js runs before this module when a page imports this module first.
-Object.assign(Link, { Origin, Invocation });

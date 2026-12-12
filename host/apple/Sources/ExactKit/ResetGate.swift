@@ -47,8 +47,7 @@ enum ResetGate {
         "titlebarArea(_:)": (.fit, "the title-bar area, told with its size: it fits again"),
         "tickAsync(now:frame:capture:measureFrame:presentOnly:done:)": (.advance, "a frame's tick sent to the owner, as `tick` is"),
         "advanceAsync(now:frame:admitted:capture:measureFrame:done:)": (.advance, "a timer's advance sent to the owner, as `advance` is"),
-        "landThenFirst()": (.advance, "the `then`s due when a batch landed: the new runtime's due work advances once its tree is in"),
-        "landThen(queuesOnly:)": (.advance, "the agent's `then`s of an input or close/quit queue turns, as `landThenFirst`'s"),
+        "landDue(_:)": (.advance, "the new runtime's due work advances once its tree is in"),
         "collectionFeedbackAsync(_:now:done:)": (.collections, "a list's fill sent to the owner: the new list fills its own"),
         "pump(now:)": (.pump, "the replies the network owes, pumped at once, as `pumpAsync`'s"),
         "pumpAsync(now:done:)": (.pump, "the replies the network owes are the new runtime's: they are pumped again (the held pump answered cancelled)"),
@@ -81,7 +80,7 @@ enum ResetGate {
         "tableColumnWidths(_:)": "an old table's dragged column widths; the new tree's table restores the window's stored widths and reports them",
         "focus(_:now:)": "focus a teardown gives back (a dismissed sheet's) lands on the old tree",
         "blur(_:now:)": "the old tree's field losing focus as it goes",
-        "focusEvent(_:entering:target:related:now:)": "focusin and focusout across the old tree",
+        "focusEvent(_:entering:target:related:within:now:)": "focusin and focusout across the old tree",
         "selectionChange(_:_:start:end:rects:now:)": "a selection the teardown clears is the old paragraph's",
         "selection(_:json:now:)": "a Markdown editor refocused by a teardown reports the old editor's selection",
         "input(_:_:selection:now:)": "typing the teardown finishes (a composition ending) is the old field's",
@@ -103,7 +102,6 @@ enum ResetGate {
         "timerWaits(kinds:cutoff:mode:)": "a timer admission check answered `held` leaves nothing pending (TimerAdmissions); the next frame or update checks again, against the new runtime's waits",
         "timerWaitsAsync(kinds:cutoff:done:)": "an admission check sent to the owner, as `timerWaits`'s: nothing left pending, the next check admits",
         // Events on the old tree's views: as the gestures and inputs above.
-        "contextmenu(_:now:)": "a context menu asked of the old tree",
         "dblclick(_:now:)": "a double click on the old tree",
         "swipe(_:_:now:)": "a swipe on the old tree",
         "historySwipe(_:phase:direction:amount:client:now:)": "a history swipe's progress told to the old tree's root",
@@ -218,7 +216,7 @@ extension ExactSession {
     /// teardown sets off reaches it. Its calls wait in `heldCalls` for `replayHeld`, after the committed batch.
     func resetHeld() {
         let entered = runtime.entered
-        cancelStage() // what it prepared was the old tree's (LLP 1072 T13)
+        dropWaiting() // what waits was made for the old tree
         runtime.held = true
         presenter.reset()
         runtime.held = false

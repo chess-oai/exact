@@ -12,7 +12,7 @@
 //! - The source watches the host's displays while this session reads it,
 //!   and announces its topic at each change the host reports.
 
-use exact_painted::desktop::{Screen, Screens};
+use exact_painted::desktop::{Screen, Screens, WindowBoundsError};
 use exact_painted::package::{json, Context, Json, Package, Reply};
 
 const TOPIC: &str = "window-management.getScreenDetails";
@@ -87,6 +87,24 @@ impl Package for WindowManagement {
                 }
                 None => reply.error("NotSupportedError", Some("no pointer")),
             },
+            ("getWindowBounds", Some(d)) => match d.window_bounds() {
+                Ok(b) => reply.send(json!({
+                    "screenX": b.screen_x,
+                    "screenY": b.screen_y,
+                    "outerWidth": b.outer_width,
+                    "outerHeight": b.outer_height,
+                })),
+                Err(WindowBoundsError::InvalidState(message)) => {
+                    reply.error("InvalidStateError", Some(message))
+                }
+                Err(WindowBoundsError::NotSupported(message)) => {
+                    reply.error("NotSupportedError", Some(message))
+                }
+            },
+            ("getWindowBounds", None) => reply.error(
+                "NotSupportedError",
+                Some("this host has no window geometry service"),
+            ),
             _ => reply.error("NotSupportedError", None),
         }
     }

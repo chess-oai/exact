@@ -98,7 +98,8 @@ fn a_box_moving_past_the_band_on_either_axis_asks_again() {
         fill,
         (100.0, 100.0),
         fill,
-        (110.0, 100.0)
+        (110.0, 100.0),
+        SESSION_BYTES,
     ));
     let fill_at_fractional_scale = Ask { scale: 1.5, ..fill };
     assert!(!resize_changes(
@@ -106,22 +107,32 @@ fn a_box_moving_past_the_band_on_either_axis_asks_again() {
         fill_at_fractional_scale,
         (28.0, 28.0),
         fill_at_fractional_scale,
-        (35.0, 28.0)
+        (35.0, 28.0),
+        SESSION_BYTES,
     ));
     assert!(resize_changes(
         h,
         fill,
         (100.0, 100.0),
         fill,
-        (100.0, 130.0)
+        (100.0, 130.0),
+        SESSION_BYTES,
     ));
-    assert!(resize_changes(h, fill, (100.0, 100.0), fill, (40.0, 100.0)));
+    assert!(resize_changes(
+        h,
+        fill,
+        (100.0, 100.0),
+        fill,
+        (40.0, 100.0),
+        SESSION_BYTES,
+    ));
     assert!(!resize_changes(
         h,
         fill,
         (100.0, 100.0),
         fill,
-        (100.0, 100.0)
+        (100.0, 100.0),
+        SESSION_BYTES,
     ));
     // Both fits give the same plan for a square box.
     let contain = Ask {
@@ -133,14 +144,16 @@ fn a_box_moving_past_the_band_on_either_axis_asks_again() {
         fill,
         (200.0, 100.0),
         contain,
-        (200.0, 100.0)
+        (200.0, 100.0),
+        SESSION_BYTES,
     ));
     assert!(!resize_changes(
         h,
         fill,
         (100.0, 100.0),
         contain,
-        (100.0, 100.0)
+        (100.0, 100.0),
+        SESSION_BYTES,
     ));
 }
 
@@ -154,7 +167,10 @@ fn an_svg_box_resize_can_leave_its_plan_unchanged() {
         (ObjectFit::Fill, (0., 0.), (32., 32.)),
     ] {
         let ask = Ask { fit, scale: 1. };
-        assert!(!resize_changes(h, ask, before, ask, after), "{fit:?}");
+        assert!(
+            !resize_changes(h, ask, before, ask, after, SESSION_BYTES),
+            "{fit:?}"
+        );
     }
 }
 
@@ -173,7 +189,14 @@ fn an_svg_fit_change_at_the_same_pixel_size_can_ask_again() {
     assert_eq!(before.pixels, after.pixels);
     assert_eq!(scale_from_crop(before.crop), 1.);
     assert_eq!(scale_from_crop(after.crop), 0.5);
-    assert!(resize_changes(h, fill, desired, none, desired));
+    assert!(resize_changes(
+        h,
+        fill,
+        desired,
+        none,
+        desired,
+        SESSION_BYTES,
+    ));
 }
 
 /// A compensating zoom holds raster dimensions while the SVG viewport shrinks.
@@ -189,14 +212,16 @@ fn an_svg_resize_with_compensating_zoom_uses_the_viewport_band() {
         at(1.),
         (200., 200.),
         at(2.5),
-        (200., 200.)
+        (200., 200.),
+        SESSION_BYTES,
     ));
     assert!(!resize_changes(
         h,
         at(1.),
         (200., 200.),
         at(2.),
-        (200., 200.)
+        (200., 200.),
+        SESSION_BYTES,
     ));
 }
 
@@ -213,14 +238,16 @@ fn a_pure_svg_zoom_uses_the_pixel_band() {
         at(1.),
         (200., 200.),
         at(1.2),
-        (240., 240.)
+        (240., 240.),
+        SESSION_BYTES,
     ));
     assert!(resize_changes(
         h,
         at(1.),
         (200., 200.),
         at(2.),
-        (400., 400.)
+        (400., 400.),
+        SESSION_BYTES,
     ));
 }
 

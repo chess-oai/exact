@@ -1313,8 +1313,9 @@ fn a_nested_swipe_components_content_yields_its_look() {
 }
 
 /// Removing a dotted length token matches `contract build` before and after
-/// the server's cached build: an ordinary whole-value row reports
-/// `forma-unknown-token`, while a conditional arm stays `lower-attr-value`.
+/// the server's cached build: an ordinary whole-value row, conditional arm and
+/// component prop report `forma-unknown-token`, while a synthesized box
+/// transform stays on its own refusal.
 #[test]
 fn removing_a_dotted_length_token_matches_build_for_whole_rows_and_arms() {
     let design = "forma t\n\ntheme\n  ink = #111111\n  space.row = 12px\n";

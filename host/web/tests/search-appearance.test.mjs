@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { engineTests, need } from '../../../scripts/coverage.mjs';
 import { webCompiler } from '../../web-js/module.mjs';
 import { serveBuildTree, serveStatic } from '../serve.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const engineTest = await engineTests();
 

@@ -59,16 +59,12 @@ export function decodePng(buf, { preserveColor = false, checkOpacity = false } =
   if (checkOpacity) metadata.opaque = true;
   const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[color];
   if (!channels || (color === 3 && !palette)) throw new Error(`unsupported PNG: color type ${color}${color === 3 ? ' without a palette' : ''}`);
-  if (depth === 8 && !interlace && (color === 6 || (color === 2 && !trns))) {
-    const image = direct(width, height, color === 6 ? 4 : 3, inflateSync(Buffer.concat(idat)));
-    if (checkOpacity && color === 6) {
-      for (let i = 3; i < image.data.length; i += 4) {
-        if (image.data[i] !== 255) { metadata.opaque = false; break; }
-      }
-    }
-    return { ...image, ...metadata };
-  }
-  const bits = channels * depth, bpp = Math.max(1, bits >> 3), raw = inflateSync(Buffer.concat(idat)), out = new Uint8Array(width * height * 4);
+  const bits = channels * depth, bpp = Math.max(1, bits >> 3), raw = inflateSync(idat.length === 1 ? idat[0] : Buffer.concat(idat));
+  // In RGBA8 each output row starts before its source by one filter byte per row.
+  // Unfilter left to right into that space, keeping the previous output row for prediction.
+  const compact = color === 6 && depth === 8 && !interlace && raw.length === (4 * width + 1) * height;
+  const size = width * height * 4;
+  const out = compact ? new Uint8Array(raw.buffer, raw.byteOffset, size) : new Uint8Array(size);
   const sample = (row, x, c) => {
     const bit = (x * channels + c) * depth;
     if (depth === 16) return (row[bit >> 3] << 8) | row[(bit >> 3) + 1];
@@ -84,11 +80,17 @@ export function decodePng(buf, { preserveColor = false, checkOpacity = false } =
     const w = Math.ceil((width - x0) / dx), h = Math.ceil((height - y0) / dy);
     if (w <= 0 || h <= 0) continue;
     const stride = Math.ceil((w * bits) / 8);
-    let prev = new Uint8Array(stride), cur = new Uint8Array(stride);
+    let prev = new Uint8Array(stride), cur = compact ? null : new Uint8Array(stride);
     for (let y = 0; y < h; y++) {
+      if (compact) cur = out.subarray(y * stride, (y + 1) * stride);
       unfilter(raw[at], raw.subarray(at + 1, at + 1 + stride), prev, cur, bpp);
       at += 1 + stride;
-      for (let x = 0; x < w; x++) {
+      if (compact) {
+        if (metadata.opaque) for (let i = 3; i < stride; i += 4) {
+          if (cur[i] !== 255) { metadata.opaque = false; break; }
+        }
+      } else if (color === 2 && depth === 8 && !interlace && !trns) expandRgb(cur, out, y * width * 4);
+      else for (let x = 0; x < w; x++) {
         const d = ((y0 + y * dy) * width + x0 + x * dx) * 4;
         if (color === 3) {
           const k = sample(cur, x, 0);
@@ -112,6 +114,7 @@ export function decodePng(buf, { preserveColor = false, checkOpacity = false } =
 /** One scanline's bytes into `cur`, undoing its filter `f` against the line before (`prev`); `bpp` is the bytes a
  * pixel takes, at least one. */
 function unfilter(f, line, prev, cur, bpp) {
+  if (f === 0) return cur.set(line);
   for (let i = 0; i < line.length; i++) {
     const a = i >= bpp ? cur[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0;
     let x = line[i];
@@ -124,19 +127,10 @@ function unfilter(f, line, prev, cur, bpp) {
     cur[i] = x & 255;
   }
 }
-/** An 8-bit, non-interlaced RGB or RGBA image's pixels, the form screenshots take, in one tight pass. */
-function direct(width, height, bpp, raw) {
-  const stride = width * bpp, out = new Uint8Array(width * height * 4);
-  let prev = new Uint8Array(stride), cur = new Uint8Array(stride);
-  for (let y = 0; y < height; y++) {
-    unfilter(raw[y * (stride + 1)], raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)), prev, cur, bpp);
-    for (let x = 0; x < width; x++) {
-      const s = x * bpp, d = (y * width + x) * 4;
-      out[d] = cur[s]; out[d + 1] = cur[s + 1]; out[d + 2] = cur[s + 2]; out[d + 3] = bpp === 4 ? cur[s + 3] : 255;
-    }
-    [prev, cur] = [cur, prev];
+function expandRgb(row, out, d) {
+  for (let s = 0; s < row.length; s += 3, d += 4) {
+    out[d] = row[s]; out[d + 1] = row[s + 1]; out[d + 2] = row[s + 2]; out[d + 3] = 255;
   }
-  return { width, height, data: out };
 }
 
 /** An image's compressed, unfiltered scanlines. */

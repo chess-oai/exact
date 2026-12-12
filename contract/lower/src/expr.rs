@@ -7,7 +7,8 @@ use crate::{err, LowerError, Lowerer};
 use contract_syntax::{BinOp, Expr, TemplatePart, UnOp};
 use contract_types::{Ref, Scope, Ty};
 use exact_plan::asm::Asm;
-use exact_plan::{Opcode, Stdlib};
+use exact_plan::{FnsId, Opcode, Operand, Stdlib};
+use std::collections::BTreeMap;
 
 /// `observe`, `observeAttributes` and `observeFeedback` as hosts receive them. A record goes
 /// positionally, each field name before its value in the order the call names
@@ -207,17 +208,178 @@ pub(crate) fn compile_or_none(
     }
 }
 
-/// Bounds inline `fn` expansion depth and total work per top-level call.
-#[derive(Default)]
-pub(crate) struct FnBudget {
-    depth: u32,
-    expansions: u32,
-    steps: u32,
-}
+/// Maximum expression recursion depth during lowering, keeping a 2 MiB debug
+/// thread well clear of stack overflow even when prop substitution, inlined
+/// derives, or nested `fn` bodies combine deep expressions.
+pub(crate) const MAX_EXPR_DEPTH: u32 = 128;
 
+/// AST static-analysis limits for `routes/visit.rs`.
 pub(crate) const MAX_FN_DEPTH: u32 = 32;
 pub(crate) const MAX_FN_EXPANSIONS: u32 = 4096;
 pub(crate) const MAX_FN_STEPS: u32 = 32_768;
+
+/// Structural summary of one emitted `Plan.fns` row.
+#[derive(Clone, Copy)]
+pub(crate) struct EmittedFn {
+    pub(crate) id: FnsId,
+    pub(crate) depth: u64,
+    pub(crate) entries: u64,
+    pub(crate) reach: u64,
+}
+
+#[derive(Clone, Copy)]
+enum LoweredFn {
+    Lowering,
+    Emitted(EmittedFn),
+}
+
+struct FnStats {
+    max_callee_depth: u64,
+    entries: u64,
+    reach: u64,
+}
+
+/// Shared `Plan.fns` lowering state (LLP 1005 §§1, 2, 4; expo/exact#1110).
+///
+/// Each Contract `fn` is compiled once into `Plan.fns` on its first call,
+/// callee-first, so uncalled `fn`s leave nothing in the plan and repeated
+/// calls emit only `Opcode::CallFn`.
+#[derive(Default)]
+pub(crate) struct FnLowering<'a> {
+    emitted: BTreeMap<&'a str, LoweredFn>,
+    stats: Vec<FnStats>,
+    pub(crate) in_fn_body: bool,
+    expr_depth: u32,
+}
+
+/// Infer `e`'s [`Ty`] in `scope` without emitting bytecode or mutating
+/// lowering state (no `Plan.fns`, `Plan.derives`, string, or type rows).
+pub(crate) fn probe_type(l: &Lowerer<'_>, e: &Expr, scope: &Scope) -> Result<Ty, LowerError> {
+    contract_types::infer(e, scope, &l.types.shapes).map_err(|e| LowerError {
+        id: e.id,
+        message: e.message,
+        span: e.span,
+    })
+}
+
+/// Highest `LoadLocal` index referenced directly inside `bytes`.
+fn max_local_in_bytes(bytes: &[u8]) -> u64 {
+    let mut r = exact_plan::bytes::Reader::new(bytes);
+    let mut max = 0u64;
+    while !r.is_empty() {
+        let Ok(byte) = r.u8() else { break };
+        let Some(op) = Opcode::from_wire(byte) else {
+            break;
+        };
+        if op == Opcode::LoadLocal {
+            if let Ok(idx) = r.u16() {
+                max = max.max(u64::from(idx));
+            }
+        } else {
+            for operand in op.operands() {
+                let ok = match operand {
+                    Operand::U8 | Operand::Enum(_) => r.u8().is_ok(),
+                    Operand::U16 => r.u16().is_ok(),
+                    Operand::U32 | Operand::Str | Operand::Idx(_) => r.u32().is_ok(),
+                    Operand::F64 => r.f64().is_ok(),
+                };
+                if !ok {
+                    break;
+                }
+            }
+        }
+    }
+    max
+}
+
+/// Lower Contract `fn` `name` once into `Plan.fns`, callee-first, and return
+/// its row id and structural summary.
+fn lower_fn(
+    l: &mut Lowerer<'_>,
+    name: &str,
+    span: contract_syntax::Span,
+) -> Result<EmittedFn, LowerError> {
+    if let Some(&state) = l.fn_lowering.emitted.get(name) {
+        return match state {
+            LoweredFn::Emitted(info) => Ok(info),
+            LoweredFn::Lowering => err("lower-fn-depth", format!("`{name}` calls itself"), span),
+        };
+    }
+    let (&key, &(f, shared)) = l
+        .fns
+        .get_key_value(name)
+        .expect("caller checked l.fns contains name");
+    let arity = u16::try_from(f.params.len()).map_err(|_| {
+        err::<()>(
+            "lower-fn-size",
+            format!("`{name}` has too many parameters"),
+            span,
+        )
+        .unwrap_err()
+    })?;
+    l.fn_lowering.emitted.insert(key, LoweredFn::Lowering);
+
+    let param_tys = &l.types.shapes.fns[name].0;
+    let mut inner = Scope::default();
+    inner.push(
+        f.params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.clone(), Ref::Local(i as u32), param_tys[i].clone()))
+            .collect(),
+    );
+    let prev_in_fn = l.fn_lowering.in_fn_body;
+    l.fn_lowering.in_fn_body = true;
+    l.fn_lowering.stats.push(FnStats {
+        max_callee_depth: 0,
+        entries: 1,
+        reach: 0,
+    });
+    let mut body_asm = Asm::new();
+    let mut fn_locals = arity;
+    let compiled = compile(l, &mut body_asm, shared, &inner, &mut fn_locals);
+    l.fn_lowering.in_fn_body = prev_in_fn;
+    let stats = l.fn_lowering.stats.pop().expect("pushed fn stats");
+    if let Err(e) = compiled {
+        l.fn_lowering.emitted.remove(key);
+        return Err(e);
+    }
+
+    let depth = stats.max_callee_depth + 1;
+    if depth > exact_plan::MAX_FN_DEPTH {
+        l.fn_lowering.emitted.remove(key);
+        return err(
+            "lower-fn-depth",
+            format!(
+                "`{name}` nests past {} function levels",
+                exact_plan::MAX_FN_DEPTH
+            ),
+            span,
+        );
+    }
+    if stats.entries > exact_plan::MAX_FN_ENTRIES {
+        l.fn_lowering.emitted.remove(key);
+        return err(
+            "lower-fn-size",
+            format!(
+                "`{name}` enters past {} function calls in one evaluation; move shared work into a `derive`",
+                exact_plan::MAX_FN_ENTRIES
+            ),
+            span,
+        );
+    }
+    let bytes = body_asm.finish();
+    let reach = stats.reach.max(max_local_in_bytes(&bytes));
+    let id = l.b.fn_row(arity, true, &bytes);
+    let info = EmittedFn {
+        id,
+        depth,
+        entries: stats.entries,
+        reach,
+    };
+    l.fn_lowering.emitted.insert(key, LoweredFn::Emitted(info));
+    Ok(info)
+}
 
 /// Emit `e` onto `asm` in `scope` and return its type. `locals` counts
 /// inline-`match` bindings in force, so nested ones index the VM's locals
@@ -229,189 +391,73 @@ pub(crate) fn compile(
     scope: &Scope,
     locals: &mut u16,
 ) -> Result<Ty, LowerError> {
-    if l.fn_budget.depth > 0 {
-        if l.fn_budget.steps >= MAX_FN_STEPS {
-            return err(
-                "lower-fn-size",
-                format!(
-                    "`fn` expansion exceeded {MAX_FN_STEPS} steps: each `fn` call expands inline; move shared work into a `derive`"
-                ),
-                e.span(),
-            );
-        }
-        l.fn_budget.steps += 1;
+    if l.fn_lowering.expr_depth >= MAX_EXPR_DEPTH {
+        return err(
+            "lower-expr-depth",
+            format!(
+                "expression nests more than {MAX_EXPR_DEPTH} levels deep: split it into `derive`s"
+            ),
+            e.span(),
+        );
     }
-    if !scope.in_action() {
+    l.fn_lowering.expr_depth += 1;
+    let result = compile_inner(l, asm, e, scope, locals);
+    l.fn_lowering.expr_depth -= 1;
+    result
+}
+
+/// Dispatch one expression node without holding branch-specific locals in
+/// `compile`'s frame, keeping deep expression stacks compact in debug builds.
+#[inline(never)]
+fn compile_inner(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    e: &Expr,
+    scope: &Scope,
+    locals: &mut u16,
+) -> Result<Ty, LowerError> {
+    if !scope.in_action() && !l.fn_lowering.in_fn_body {
         if let Some((row, ty)) = l.shared_expression(e, scope)? {
             asm.load_derive(row);
             return Ok(ty);
         }
     }
-    Ok(match e {
+    match e {
         Expr::Number(n, _) => {
             asm.number(*n);
-            Ty::Number
+            Ok(Ty::Number)
         }
         Expr::Str(s, _) => {
             let id = l.b.str(s);
             asm.str(id);
-            Ty::String
+            Ok(Ty::String)
         }
         Expr::Bool(b, _) => {
             asm.bool(*b);
-            Ty::Bool
+            Ok(Ty::Bool)
         }
-        Expr::NamedArg(_, _, span) => {
-            return err(
-                "lower-named-argument",
-                "named arguments go to a component use, a shape's call (`Row(title=…)`), `empty(…)`, `t(…)`, a canvas `surface=` binding and `share`, `scrollIntoView`, `saveFile` and the file pickers' `startIn=` and `apple.message=`; another call's arguments are positional",
-                *span,
-            )
-        }
+        Expr::NamedArg(_, _, span) => err(
+            "lower-named-argument",
+            "named arguments go to a component use, a shape's call (`Row(title=…)`), `empty(…)`, `t(…)`, a canvas `surface=` binding and `share`, `scrollIntoView`, `saveFile` and the file pickers' `startIn=` and `apple.message=`; another call's arguments are positional",
+            *span,
+        ),
         Expr::None(_) => {
             asm.simple(Opcode::None);
-            Ty::Option(Box::new(Ty::Unknown))
+            Ok(Ty::Option(Box::new(Ty::Unknown)))
         }
-        // `[a, b]` (LLP 1088 §9.1): the items, then `List n`.
-        Expr::List(items, _) => {
-            let mut item = Ty::Unknown;
-            for x in items {
-                let t = compile(l, asm, x, scope, locals)?;
-                item = item.unify(&t).unwrap_or(Ty::Unknown);
-            }
-            asm.list(items.len() as u32);
-            Ty::List(Box::new(item))
-        }
+        Expr::List(items, _) => compile_list(l, asm, items, scope, locals),
         Expr::Some(inner, _) => {
             let t = compile(l, asm, inner, scope, locals)?;
             asm.simple(Opcode::Some);
-            Ty::Option(Box::new(t))
+            Ok(Ty::Option(Box::new(t)))
         }
-        Expr::Template(parts, _) => {
-            // Component expansion can make every interpolated string literal.
-            // Reuse should then cost the same as spelling the final text once.
-            if parts.iter().all(|part| {
-                matches!(
-                    part,
-                    TemplatePart::Text(_) | TemplatePart::Expr(Expr::Str(..))
-                )
-            }) {
-                let text: String = parts
-                    .iter()
-                    .map(|part| match part {
-                        TemplatePart::Text(text) | TemplatePart::Expr(Expr::Str(text, _)) => {
-                            text.as_str()
-                        }
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                asm.str(l.b.str(&text));
-                return Ok(Ty::String);
-            }
-            let mut first = true;
-            for p in parts {
-                match p {
-                    TemplatePart::Text(t) => {
-                        let id = l.b.str(t);
-                        asm.str(id);
-                    }
-                    TemplatePart::Expr(x) => {
-                        if !compile(l, asm, x, scope, locals)?.is_string() {
-                            asm.call(Stdlib::ToString);
-                        }
-                    }
-                }
-                if !first {
-                    asm.simple(Opcode::Concat);
-                }
-                first = false;
-            }
-            if parts.is_empty() {
-                let id = l.b.str("");
-                asm.str(id);
-            }
-            Ty::String
-        }
-        Expr::Ident(name, span) => match scope.lookup(name) {
-            Some((Ref::Slot(i), t)) => {
-                asm.load_slot(l.slots[i as usize]);
-                t.clone()
-            }
-            Some((Ref::Derive(i), t)) => {
-                asm.load_derive(l.derives[i as usize]);
-                t.clone()
-            }
-            Some((Ref::Resource(i), t)) => {
-                asm.load_resource(l.resources[i as usize]);
-                t.clone()
-            }
-            Some((Ref::Mutation(i), t)) => {
-                asm.load_slot(l.mutation_slots[i as usize]);
-                t.clone()
-            }
-            Some((Ref::Param(i), t)) => {
-                asm.load_param(i as u16);
-                t.clone()
-            }
-            Some((Ref::Item(d), t)) => {
-                asm.load_item(d as u16);
-                t.clone()
-            }
-            Some((Ref::Index(d), t)) => {
-                asm.load_index(d as u16);
-                t.clone()
-            }
-            Some((Ref::Bound(d), t)) => {
-                asm.load_bound(d as u16);
-                t.clone()
-            }
-            Some((Ref::Local(i), t)) => {
-                asm.load_local(i as u16);
-                t.clone()
-            }
-            Some((Ref::Prop(_), _)) => {
-                return err(
-                    "lower-prop-in-root",
-                    format!("`{name}` is a prop; props are inlined away"),
-                    *span,
-                )
-            }
-            Some((Ref::Action(_), _)) => {
-                return err(
-                    "lower-action-as-value",
-                    format!("`{name}` is an action, not a value"),
-                    *span,
-                )
-            }
-            None => {
-                return err(
-                    "lower-unknown-name",
-                    format!("unknown name `{name}`"),
-                    *span,
-                )
-            }
-        },
-        Expr::Member(obj, field, span) => {
-            let t = compile(l, asm, obj, scope, locals)?;
-            let Ty::Record(shape) = t else {
-                return err("lower-not-a-record", format!("`{t}` has no fields"), *span);
-            };
-            let Some((index, ty)) = l.types.shapes.field(&shape, field) else {
-                return err(
-                    "lower-unknown-field",
-                    format!("`{shape}` has no field `{field}`"),
-                    *span,
-                );
-            };
-            let ty = ty.clone();
-            l.used_event_fields.include(&shape, index);
-            asm.field(index as u16);
-            ty
-        }
-        Expr::Call(name, args, span) => call(l, asm, name, args, span, scope, locals)?,
+        Expr::Template(parts, _) => compile_template(l, asm, parts, scope, locals),
+        Expr::Ident(name, span) => compile_ident(l, asm, name, *span, scope),
+        Expr::Member(obj, field, span) => compile_member(l, asm, obj, field, *span, scope, locals),
+        Expr::Call(name, args, span) => call(l, asm, name, args, span, scope, locals),
         Expr::Unary(op, inner, _) => {
             compile(l, asm, inner, scope, locals)?;
-            match op {
+            Ok(match op {
                 UnOp::Neg => {
                     asm.simple(Opcode::Neg);
                     Ty::Number
@@ -420,146 +466,416 @@ pub(crate) fn compile(
                     asm.simple(Opcode::Not);
                     Ty::Bool
                 }
-            }
+            })
         }
-        Expr::Binary(op, a, b, _) => {
-            match op {
-                BinOp::And | BinOp::Or => {
-                    // Short-circuit: evaluate `a`; if it decides, keep it.
-                    compile(l, asm, a, scope, locals)?;
-                    let end = asm.label();
-                    let other = asm.label();
-                    // Stack: [a]. Duplicate by re-evaluating is wrong (effects are none, but cost);
-                    // instead branch on a copy via BindLocal/LoadLocal.
-                    asm.bind_local();
-                    asm.load_local(*locals);
-                    if *op == BinOp::And {
-                        asm.jump_if_false(other);
-                    } else {
-                        asm.simple(Opcode::Not);
-                        asm.jump_if_false(other);
-                    }
-                    asm.drop_local();
-                    compile(l, asm, b, scope, locals)?;
-                    asm.jump(end);
-                    asm.place(other);
-                    asm.load_local(*locals);
-                    asm.drop_local();
-                    asm.place(end);
-                    Ty::Bool
-                }
-                _ => {
-                    let ta = compile(l, asm, a, scope, locals)?;
-                    let tb = compile(l, asm, b, scope, locals)?;
-                    asm.simple(match op {
-                        BinOp::Add if ta.is_string() => Opcode::Concat,
-                        BinOp::Add => Opcode::Add,
-                        BinOp::Sub => Opcode::Sub,
-                        BinOp::Mul => Opcode::Mul,
-                        BinOp::Div => Opcode::Div,
-                        BinOp::Rem => Opcode::Rem,
-                        BinOp::Eq => Opcode::Eq,
-                        BinOp::Ne => Opcode::Ne,
-                        BinOp::Lt => Opcode::Lt,
-                        BinOp::Le => Opcode::Le,
-                        BinOp::Gt => Opcode::Gt,
-                        BinOp::Ge => Opcode::Ge,
-                        BinOp::And | BinOp::Or => unreachable!(),
-                    });
-                    match op {
-                        BinOp::Add if ta.is_string() && tb.is_string() => Ty::String,
-                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
-                            if ta == Ty::Number && tb == Ty::Number =>
-                        {
-                            Ty::Number
-                        }
-                        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                            Ty::Unknown
-                        }
-                        _ => Ty::Bool,
-                    }
-                }
-            }
-        }
-        Expr::Ternary(c, a, b, _) => {
-            compile(l, asm, c, scope, locals)?;
-            let otherwise = asm.label();
-            let end = asm.label();
-            asm.jump_if_false(otherwise);
-            let ta = compile(l, asm, a, scope, locals)?;
-            asm.jump(end);
-            asm.place(otherwise);
-            let tb = compile(l, asm, b, scope, locals)?;
-            asm.place(end);
-            ta.unify(&tb).unwrap_or(Ty::Unknown)
-        }
+        Expr::Binary(op, a, b, _) => compile_binary(l, asm, *op, a, b, scope, locals),
+        Expr::Ternary(c, a, b, _) => compile_ternary(l, asm, c, a, b, scope, locals),
         Expr::Match {
             subject,
             var,
             some,
             none,
             ..
-        } => {
-            let bound_ty = match compile(l, asm, subject, scope, locals)? {
-                Ty::Option(t) => *t,
-                _ => Ty::Unknown,
-            };
-            let is_none = asm.label();
-            let end = asm.label();
-            asm.jump_if_none(is_none);
-            asm.simple(Opcode::Unwrap);
-            asm.bind_local();
-            let index = *locals;
-            *locals += 1;
-            let mut inner = scope.clone();
-            inner.push(vec![(var.clone(), Ref::Local(index as u32), bound_ty)]);
-            let ta = compile(l, asm, some, &inner, locals)?;
-            *locals -= 1;
-            asm.drop_local();
-            asm.jump(end);
-            asm.place(is_none);
-            asm.simple(Opcode::Pop);
-            let tb = compile(l, asm, none, scope, locals)?;
-            asm.place(end);
-            ta.unify(&tb).unwrap_or(Ty::Unknown)
+        } => compile_match(l, asm, subject, var, some, none, scope, locals),
+        Expr::Let { .. } => compile_let(l, asm, e, scope, locals),
+        Expr::Typed(value, ty, span) => compile_typed(l, asm, value, ty, *span, scope, locals),
+        Expr::Arrow { span, .. } => err(
+            "lower-arrow-position",
+            "an arrow function is only the argument of `xs.map(…)` or `xs.filter(…)`",
+            *span,
+        ),
+    }
+}
+
+// `[a, b]` (LLP 1088 §9.1): the items, then `List n`.
+#[inline(never)]
+fn compile_list(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    items: &[Expr],
+    scope: &Scope,
+    locals: &mut u16,
+) -> Result<Ty, LowerError> {
+    let mut item = Ty::Unknown;
+    for x in items {
+        let t = compile(l, asm, x, scope, locals)?;
+        item = item.unify(&t).unwrap_or(Ty::Unknown);
+    }
+    asm.list(items.len() as u32);
+    Ok(Ty::List(Box::new(item)))
+}
+
+#[inline(never)]
+fn compile_template(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    parts: &[TemplatePart],
+    scope: &Scope,
+    locals: &mut u16,
+) -> Result<Ty, LowerError> {
+    // Component expansion can make every interpolated string literal.
+    // Reuse should then cost the same as spelling the final text once.
+    if parts.iter().all(|part| {
+        matches!(
+            part,
+            TemplatePart::Text(_) | TemplatePart::Expr(Expr::Str(..))
+        )
+    }) {
+        let text: String = parts
+            .iter()
+            .map(|part| match part {
+                TemplatePart::Text(text) | TemplatePart::Expr(Expr::Str(text, _)) => text.as_str(),
+                _ => unreachable!(),
+            })
+            .collect();
+        asm.str(l.b.str(&text));
+        return Ok(Ty::String);
+    }
+    let mut first = true;
+    for p in parts {
+        match p {
+            TemplatePart::Text(t) => {
+                let id = l.b.str(t);
+                asm.str(id);
+            }
+            TemplatePart::Expr(x) => {
+                if !compile(l, asm, x, scope, locals)?.is_string() {
+                    asm.call(Stdlib::ToString);
+                }
+            }
         }
-        Expr::Let {
-            name, value, body, ..
-        } => {
-            // Evaluated once, then read from the locals stack, as an inline
-            // `match` binds its value.
-            let ty = compile(l, asm, value, scope, locals)?;
-            asm.bind_local();
-            let index = *locals;
-            *locals += 1;
-            let mut inner = scope.clone();
-            inner.push_let(name, index as u32, ty);
-            let ty = compile(l, asm, body, &inner, locals)?;
-            *locals -= 1;
-            asm.drop_local();
-            ty
+        if !first {
+            asm.simple(Opcode::Concat);
         }
-        Expr::Typed(value, ty, span) => {
-            let t = compile(l, asm, value, scope, locals)?;
-            contract_types::ascribe(&t, value, ty, &l.types.shapes, *span, scope).map_err(|e| LowerError {
-                id: e.id,
-                message: e.message,
-                span: e.span,
-            })?
+        first = false;
+    }
+    if parts.is_empty() {
+        let id = l.b.str("");
+        asm.str(id);
+    }
+    Ok(Ty::String)
+}
+
+#[inline(never)]
+fn compile_ident(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    name: &str,
+    span: contract_syntax::Span,
+    scope: &Scope,
+) -> Result<Ty, LowerError> {
+    Ok(match scope.lookup(name) {
+        Some((Ref::Slot(i), t)) => {
+            asm.load_slot(l.slots[i as usize]);
+            t.clone()
         }
-        Expr::Arrow { span, .. } => {
+        Some((Ref::Derive(i), t)) => {
+            asm.load_derive(l.derives[i as usize]);
+            t.clone()
+        }
+        Some((Ref::Resource(i), t)) => {
+            asm.load_resource(l.resources[i as usize]);
+            t.clone()
+        }
+        Some((Ref::Mutation(i), t)) => {
+            asm.load_slot(l.mutation_slots[i as usize]);
+            t.clone()
+        }
+        Some((Ref::Param(i), t)) => {
+            asm.load_param(i as u16);
+            t.clone()
+        }
+        Some((Ref::Item(d), t)) => {
+            asm.load_item(d as u16);
+            t.clone()
+        }
+        Some((Ref::Index(d), t)) => {
+            asm.load_index(d as u16);
+            t.clone()
+        }
+        Some((Ref::Bound(d), t)) => {
+            asm.load_bound(d as u16);
+            t.clone()
+        }
+        Some((Ref::Local(i), t)) => {
+            asm.load_local(i as u16);
+            t.clone()
+        }
+        Some((Ref::Prop(_), _)) => {
             return err(
-                "lower-arrow-position",
-                "an arrow function is only the argument of `xs.map(…)` or `xs.filter(…)`",
-                *span,
+                "lower-prop-in-root",
+                format!("`{name}` is a prop; props are inlined away"),
+                span,
             )
         }
+        Some((Ref::Action(_), _)) => {
+            return err(
+                "lower-action-as-value",
+                format!("`{name}` is an action, not a value"),
+                span,
+            )
+        }
+        None => return err("lower-unknown-name", format!("unknown name `{name}`"), span),
+    })
+}
+
+#[inline(never)]
+fn compile_member(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    obj: &Expr,
+    field: &str,
+    span: contract_syntax::Span,
+    scope: &Scope,
+    locals: &mut u16,
+) -> Result<Ty, LowerError> {
+    let t = compile(l, asm, obj, scope, locals)?;
+    let Ty::Record(shape) = t else {
+        return err("lower-not-a-record", format!("`{t}` has no fields"), span);
+    };
+    let Some((index, ty)) = l.types.shapes.field(&shape, field) else {
+        return err(
+            "lower-unknown-field",
+            format!("`{shape}` has no field `{field}`"),
+            span,
+        );
+    };
+    let ty = ty.clone();
+    l.used_event_fields.include(&shape, index);
+    asm.field(index as u16);
+    Ok(ty)
+}
+
+#[inline(never)]
+fn compile_binary(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    op: BinOp,
+    a: &Expr,
+    b: &Expr,
+    scope: &Scope,
+    locals: &mut u16,
+) -> Result<Ty, LowerError> {
+    match op {
+        BinOp::And | BinOp::Or => {
+            // Short-circuit: evaluate `a`; if it decides, keep it.
+            compile(l, asm, a, scope, locals)?;
+            let end = asm.label();
+            let other = asm.label();
+            // Stack: [a]. Duplicate by re-evaluating is wrong (effects are none, but cost);
+            // instead branch on a copy via BindLocal/LoadLocal.
+            asm.bind_local();
+            asm.load_local(*locals);
+            if op == BinOp::And {
+                asm.jump_if_false(other);
+            } else {
+                asm.simple(Opcode::Not);
+                asm.jump_if_false(other);
+            }
+            asm.drop_local();
+            compile(l, asm, b, scope, locals)?;
+            asm.jump(end);
+            asm.place(other);
+            asm.load_local(*locals);
+            asm.drop_local();
+            asm.place(end);
+            Ok(Ty::Bool)
+        }
+        _ => {
+            // Flatten left-associative chains (`a + b + c + …`) iteratively so
+            // deep binary expressions and inlined derive chains consume one
+            // stack frame while keeping top-down shared-expression checks.
+            let mut chain: Vec<(BinOp, &Expr)> = vec![(op, b)];
+            let mut cur = a;
+            let mut ta = loop {
+                if !scope.in_action() && !l.fn_lowering.in_fn_body {
+                    if let Some((row, ty)) = l.shared_expression(cur, scope)? {
+                        asm.load_derive(row);
+                        break ty;
+                    }
+                }
+                match cur {
+                    Expr::Binary(lop, la, lb, _) if !matches!(lop, BinOp::And | BinOp::Or) => {
+                        chain.push((*lop, lb));
+                        cur = la;
+                    }
+                    _ => break compile(l, asm, cur, scope, locals)?,
+                }
+            };
+            for (op, rhs) in chain.into_iter().rev() {
+                let tb = compile(l, asm, rhs, scope, locals)?;
+                asm.simple(match op {
+                    BinOp::Add if ta.is_string() => Opcode::Concat,
+                    BinOp::Add => Opcode::Add,
+                    BinOp::Sub => Opcode::Sub,
+                    BinOp::Mul => Opcode::Mul,
+                    BinOp::Div => Opcode::Div,
+                    BinOp::Rem => Opcode::Rem,
+                    BinOp::Eq => Opcode::Eq,
+                    BinOp::Ne => Opcode::Ne,
+                    BinOp::Lt => Opcode::Lt,
+                    BinOp::Le => Opcode::Le,
+                    BinOp::Gt => Opcode::Gt,
+                    BinOp::Ge => Opcode::Ge,
+                    BinOp::And | BinOp::Or => unreachable!(),
+                });
+                ta = match op {
+                    BinOp::Add if ta.is_string() && tb.is_string() => Ty::String,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+                        if ta == Ty::Number && tb == Ty::Number =>
+                    {
+                        Ty::Number
+                    }
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Ty::Unknown,
+                    _ => Ty::Bool,
+                };
+            }
+            Ok(ta)
+        }
+    }
+}
+
+#[inline(never)]
+fn compile_ternary(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    c: &Expr,
+    a: &Expr,
+    b: &Expr,
+    scope: &Scope,
+    locals: &mut u16,
+) -> Result<Ty, LowerError> {
+    compile(l, asm, c, scope, locals)?;
+    let otherwise = asm.label();
+    let end = asm.label();
+    asm.jump_if_false(otherwise);
+    let ta = compile(l, asm, a, scope, locals)?;
+    asm.jump(end);
+    asm.place(otherwise);
+    let tb = compile(l, asm, b, scope, locals)?;
+    asm.place(end);
+    Ok(ta.unify(&tb).unwrap_or(Ty::Unknown))
+}
+
+#[inline(never)]
+fn compile_match(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    subject: &Expr,
+    var: &str,
+    some: &Expr,
+    none: &Expr,
+    scope: &Scope,
+    locals: &mut u16,
+) -> Result<Ty, LowerError> {
+    let bound_ty = match compile(l, asm, subject, scope, locals)? {
+        Ty::Option(t) => *t,
+        _ => Ty::Unknown,
+    };
+    let is_none = asm.label();
+    let end = asm.label();
+    asm.jump_if_none(is_none);
+    asm.simple(Opcode::Unwrap);
+    asm.bind_local();
+    let index = *locals;
+    *locals += 1;
+    let mut inner = scope.clone();
+    inner.push(vec![(var.to_owned(), Ref::Local(index as u32), bound_ty)]);
+    let ta = compile(l, asm, some, &inner, locals);
+    *locals -= 1;
+    let ta = ta?;
+    asm.drop_local();
+    asm.jump(end);
+    asm.place(is_none);
+    asm.simple(Opcode::Pop);
+    let tb = compile(l, asm, none, scope, locals)?;
+    asm.place(end);
+    Ok(ta.unify(&tb).unwrap_or(Ty::Unknown))
+}
+
+/// Evaluate a chain of `Expr::Let` bindings (as inlined child derives produce)
+/// iteratively so long derive chains consume one stack frame instead of one per
+/// binding, while preserving shared-expression cuts at every inner `Let`.
+#[inline(never)]
+fn compile_let(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    first: &Expr,
+    scope: &Scope,
+    locals: &mut u16,
+) -> Result<Ty, LowerError> {
+    let mut inner = scope.clone();
+    let mut cur = first;
+    let mut bound = 0u16;
+    let result = loop {
+        if bound > 0 && !inner.in_action() && !l.fn_lowering.in_fn_body {
+            match l.shared_expression(cur, &inner) {
+                Ok(Some((row, ty))) => {
+                    asm.load_derive(row);
+                    break Ok(ty);
+                }
+                Ok(None) => {}
+                Err(e) => break Err(e),
+            }
+        }
+        let Expr::Let {
+            name,
+            value,
+            body,
+            span,
+        } = cur
+        else {
+            break compile(l, asm, cur, &inner, locals);
+        };
+        let ty = match compile(l, asm, value, &inner, locals) {
+            Ok(ty) => ty,
+            Err(e) => break Err(e),
+        };
+        asm.bind_local();
+        let index = *locals;
+        let Some(next_locals) = locals.checked_add(1) else {
+            break err(
+                "lower-fn-size",
+                format!("`{name}` exceeds the local variable limit"),
+                *span,
+            );
+        };
+        *locals = next_locals;
+        bound += 1;
+        inner.push_let(name, index as u32, ty);
+        cur = body;
+    };
+    *locals -= bound;
+    if result.is_ok() {
+        for _ in 0..bound {
+            asm.drop_local();
+        }
+    }
+    result
+}
+
+#[inline(never)]
+fn compile_typed(
+    l: &mut Lowerer<'_>,
+    asm: &mut Asm,
+    value: &Expr,
+    ty: &contract_syntax::TypeExpr,
+    span: contract_syntax::Span,
+    scope: &Scope,
+    locals: &mut u16,
+) -> Result<Ty, LowerError> {
+    let t = compile(l, asm, value, scope, locals)?;
+    contract_types::ascribe(&t, value, ty, &l.types.shapes, span, scope).map_err(|e| LowerError {
+        id: e.id,
+        message: e.message,
+        span: e.span,
     })
 }
 
 /// A call, emitted onto `asm`. It is its own function so that `compile`, whose
 /// frame every level of a nested expression pays for, holds none of a call's
-/// locals: a chain of 65 inlined derives must fit a 2 MiB thread in a debug build.
+/// locals.
+#[inline(never)]
 fn call(
     l: &mut Lowerer<'_>,
     asm: &mut Asm,
@@ -665,57 +981,54 @@ fn call(
         if contract_types::records::is_record_call(name, &l.types.shapes) {
             return record(l, asm, name, args, scope, locals);
         }
-        if let Some((f, shared)) = l.fns.get(name).copied() {
-            // A `fn` (LLP 1017 P5), expanded here: each argument bound
-            // as a local, the body compiled in a scope of the parameters
-            // only, the locals dropped after — no new opcode, no table,
-            // and (the type pass having refused a cycle) no recursion.
-            if l.fn_budget.depth > MAX_FN_DEPTH {
-                return err(
-                    "lower-fn-depth",
-                    format!("`{name}` expands too deeply"),
-                    *span,
-                );
-            }
+        if let Some((f, _)) = l.fns.get(name).copied() {
+            // A `fn` (LLP 1005 §§1, 4; LLP 1017 P5): compiled once into
+            // `Plan.fns` on first call and invoked via `CallFn(id, base)` over
+            // its bound argument locals, then those locals are dropped.
             let base = *locals;
             for a in args {
                 compile(l, asm, a, scope, locals)?;
                 asm.bind_local();
-                *locals += 1;
+                *locals = locals.checked_add(1).ok_or_else(|| LowerError {
+                    id: "lower-fn-size",
+                    message: format!("`{name}` exceeds the local variable limit"),
+                    span: *span,
+                })?;
             }
-            if l.fn_budget.depth == 0 {
-                l.fn_budget.expansions = 0;
-                l.fn_budget.steps = 0;
-            }
-            if l.fn_budget.expansions >= MAX_FN_EXPANSIONS {
+            let info = lower_fn(l, name, *span)?;
+            if u64::from(base).saturating_add(info.reach) > u64::from(u16::MAX) {
                 return err(
-                "lower-fn-size",
-                format!(
-                    "`{name}` expands past {MAX_FN_EXPANSIONS} calls: each `fn` call expands inline; move shared work into a `derive`"
-                ),
-                *span,
-            );
+                    "lower-fn-size",
+                    format!("`{name}` exceeds the local variable limit"),
+                    *span,
+                );
             }
-            l.fn_budget.expansions += 1;
-            let param_tys = &l.types.shapes.fns[name].0;
-            let mut inner = Scope::default();
-            inner.push(
-                f.params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        (
-                            p.name.clone(),
-                            Ref::Local((base + i as u16) as u32),
-                            param_tys[i].clone(),
-                        )
-                    })
-                    .collect(),
-            );
-            l.fn_budget.depth += 1;
-            let body = compile(l, asm, shared, &inner, locals);
-            l.fn_budget.depth -= 1;
-            body?;
+            if let Some(parent) = l.fn_lowering.stats.last_mut() {
+                if info.depth >= exact_plan::MAX_FN_DEPTH {
+                    return err(
+                        "lower-fn-depth",
+                        format!(
+                            "`{name}` nests past {} function levels",
+                            exact_plan::MAX_FN_DEPTH
+                        ),
+                        *span,
+                    );
+                }
+                parent.entries = parent.entries.saturating_add(info.entries);
+                if parent.entries > exact_plan::MAX_FN_ENTRIES {
+                    return err(
+                        "lower-fn-size",
+                        format!(
+                            "`{name}` enters past {} function calls in one evaluation; move shared work into a `derive`",
+                            exact_plan::MAX_FN_ENTRIES
+                        ),
+                        *span,
+                    );
+                }
+                parent.max_callee_depth = parent.max_callee_depth.max(info.depth);
+                parent.reach = parent.reach.max(u64::from(base) + info.reach);
+            }
+            asm.call_fn(info.id, base);
             for _ in &f.params {
                 *locals -= 1;
                 asm.drop_local();

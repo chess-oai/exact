@@ -6,7 +6,7 @@ import { createHash, X509Certificate } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { plistFile, wrapFramework, frameworkLayout, frameworkInstallName, singleFramework } from './assets.mjs';
 import { WATCH_MINIMUM_OS, swiftOptimization, swiftOptimizationKey } from './toolchain.mjs';
-import { assertCapabilityFrameworks, compiledTargets, deploymentTargets, stripProductionExecutable } from './link.mjs';
+import { appleRustLinkArgs, assertCapabilityFrameworks, compiledTargets, deploymentTargets, filterAppleRustLinkFlags, readNativeStaticLibs, stripProductionExecutable } from './link.mjs';
 import { linkedPlanArgs } from '../../scripts/linked-plan.mjs';
 import { fitLinkedSections, reserveLinkedPlan } from './sections.mjs';
 import { appleLinkArgs } from '../../scripts/package-libraries.mjs';
@@ -179,22 +179,25 @@ export function entryProfiles({ app, udid, required = [], values = {}, installed
   // `candidates` are the profiles for the id; `like` the profile the choice must match, else the build's method;
   // `label` how a profile is named; `reject` a reason that stands before the rest (a named profile for another App ID).
   const assess = (id, candidates, like, { label = p => `"${p.name}"`, reject = () => null } = {}) => {
-    const needs = wants(id, candidates[0]?.prefix ?? '<prefix>');
     const fits = [], misfits = [];
     for (const p of candidates) {
       const why = reject(p) ?? (like ? profileMisfit(p, udid, like) : mode(p) ?? profileMisfit(p, udid));
       if (why) misfits.push([p, why]); else fits.push(p);
     }
     fits.sort(byExpiry);
+    const needs = wants(id, like?.prefix ?? fits[0]?.prefix ?? '<prefix>');
     const matching = fits.filter(p => needs.every(want => want.has(p)));
     if (matching.length) return { found: matching[0], matching };
-    // What to register: a grant no profile for the id makes, fit or not (a misfit profile already has the rest).
+    // What to configure in the portal: a grant no profile for the id makes, fit or not.
     const lacking = needs.filter(want => !candidates.some(p => want.has(p)));
     const fitsLack = needs.filter(want => !fits.some(p => want.has(p)));
+    const explicit = candidates.filter(p => p.appId === `${p.prefix}.${id}`);
+    const exists = explicit.length > 0;
+    const prefixFits = !like || explicit.some(p => p.prefix === like.prefix);
     const parts = [];
     if (fits.length) parts.push(`${fits.map(label).join(', ')} ${fits.length > 1 ? 'cover' : 'covers'} it but ${fitsLack.length ? `none grants ${fitsLack.map(w => w.missing).join(', ')}` : 'none grants all of these at once'}`);
     for (const [p, why] of misfits) parts.push(`${label(p)} is for it but ${why}`);
-    return { lacking, why: parts.join('; ') || 'no profile covers it' };
+    return { lacking, exists, prefixFits, why: parts.join('; ') || 'no profile covers it' };
   };
   const forApp = named
     ? assess(app.id, [named], null, { label: p => `EXACT_PROFILE (${p.name})`, reject: p => !iosProfile(p) ? 'is not an iOS profile' : profilesFor(app.id, [p]).length ? null : `is for ${p.appId}, not ${app.id}` })
@@ -213,13 +216,16 @@ export function entryProfiles({ app, udid, required = [], values = {}, installed
   const like = forApp.found ?? null;
   const rows = [[app.id, forApp], ...choices(like).map(([, id, choice]) => [id, choice])];
   const method = like ? METHODS[like.method] : udid ? 'development' : 'distribution';
-  const register = rows.filter(([, choice]) => !choice.found && choice.lacking?.length)
-    .map(([id, choice]) => `the App ID ${id} with ${[...new Set(choice.lacking.map(w => w.portal))].join(' and ')}`);
+  const portal = rows.filter(([, choice]) => !choice.found && choice.lacking?.length && (!choice.exists || choice.prefixFits))
+    .map(([id, choice]) => {
+      const capabilities = [...new Set(choice.lacking.map(w => w.portal))].join(' and ');
+      return choice.exists ? `enable ${capabilities} on the App ID ${id}` : `register the App ID ${id} with ${capabilities}`;
+    });
   const reasons = rows.map(([id, choice]) => `  ${id}: ${choice.found ? 'provisioned' : choice.why}`).join('\n');
   const certificate = rows.every(([, choice]) => choice.found) ? ' The profiles need a common signing certificate.' : '';
   throw new Error(`host/apple: an iOS device build embeds one ${method} profile in the app and one in ${extensions.length === 1 ? 'its extension' : 'each extension'}. All profiles must authorize the shared App Group under the same team and App ID prefix. On this Mac${udid ? `, for this phone (${udid})` : ', for an archive'}:
 ${reasons}
-${register.length ? `In the Apple Developer portal, register ${register.join(', and ')}; then make` : 'Make'} one ${method} profile for each App ID${udid ? ' that includes this phone' : like?.devices.length ? ' naming the same devices' : ''}; install ${rows.length === 2 ? 'both' : 'all profiles'} (open the files, or Xcode ▸ Settings ▸ Accounts ▸ Download Manual Profiles). EXACT_PROFILE names the app's.${certificate}`);
+${portal.length ? `In the Apple Developer portal, ${portal.join(', and ')}; then make` : 'Make'} one ${method} profile for each App ID${udid ? ' that includes this phone' : like?.devices.length ? ' naming the same devices' : ''}; install ${rows.length === 2 ? 'both' : 'all profiles'} (open the files, or Xcode ▸ Settings ▸ Accounts ▸ Download Manual Profiles). EXACT_PROFILE names the app's.${certificate}`);
 }
 const tree = dir => readdirSync(dir, { withFileTypes: true }).flatMap(e => e.isDirectory() ? tree(resolve(dir, e.name)) : [resolve(dir, e.name)]);
 
@@ -249,7 +255,7 @@ export function prepareWidgetCore({ directory, swiftBuildRoot, swiftArgs, swiftc
 export function dropLeftoverCore(bin) {
   for (const directory of [bin, resolve(bin, 'Modules')]) for (const name of ['ExactCore.swiftmodule', 'ExactCore.swiftdoc', 'ExactCore.abi.json', 'ExactCore.swiftsourceinfo', 'ExactCore.o']) rmSync(resolve(directory, name), { recursive: true, force: true });
 }
-export function sharedWidgetCore({ app, prepared, libDir, crate, env, runApple, linkedPlan = null, library = null, reserve = false }) {
+export function sharedWidgetCore({ app, prepared, libDir, crate, env, runApple, linkedPlan = null, library = null, reserve = false, nativeLibs = null }) {
   // `reserve`: the core links reserved room for the plan, keyed by its size (sections.mjs), and placeCoreFramework fits
   // the app's plan into its own copy. A plan edit then neither relinks the core nor changes the framework every importer
   // compiles against, which cost ~33 s of Swift per edit of an app with widgets (expo/exact#477).
@@ -270,7 +276,8 @@ export function sharedWidgetCore({ app, prepared, libDir, crate, env, runApple, 
   }
   const dylib = resolve(bin, 'libExactCore.dylib');
   const archive = resolve(libDir, `lib${crate.replaceAll('-', '_')}.a`);
-  const digest = createHash('sha256').update(readFileSync(archive)).update(linkedPlan?.digest ?? '').update(library?.sha256 ?? '').digest('hex');
+  const rustFlags = filterAppleRustLinkFlags(nativeLibs ?? readNativeStaticLibs(archive) ?? [], library);
+  const digest = createHash('sha256').update(readFileSync(archive)).update(linkedPlan?.digest ?? '').update(library?.sha256 ?? '').update(JSON.stringify(rustFlags)).digest('hex');
   // SwiftPM compiles the whole scratch again when any argument in its plan changes, link arguments included, and the
   // archive and plan sat under the app's own directory: every switch between two widget apps recompiled about 32 s
   // of Swift (expo/exact-build#177). They are linked from fixed paths here instead, copied in when their bytes change.
@@ -295,7 +302,7 @@ export function sharedWidgetCore({ app, prepared, libDir, crate, env, runApple, 
   // SwiftPM tracks neither an external archive nor the linked plan. Invalidate only its link;
   // the objects/module stay incremental, including on a kernel-only edit.
   if (!existsSync(stamp) || readFileSync(stamp, 'utf8') !== digest) rmSync(dylib, { force: true });
-  runApple('swift', [...args, ...linkLibrary, ...linkedPlanArgs(stablePlan), '--product', 'ExactCore'], options);
+  runApple('swift', [...args, ...linkLibrary, ...appleRustLinkArgs(rustFlags), ...linkedPlanArgs(stablePlan), '--product', 'ExactCore'], options);
   // Only the extension links the snapshot target. Keeping it out of the shared
   // runtime keeps SwiftUI and WidgetKit out of an ordinary app launch.
   runApple('swift', [...args, ...linkedPlanArgs(stablePlan), '--product', 'ExactSnapshot'], options);
@@ -505,7 +512,9 @@ export function widgetCompilation({ entries, platform, activities, alarm, source
 }
 
 /** Copy bundled font files from the app's `assets/` tree into the widget extension
- * so custom fonts resolve via AssetResolver and UIAppFonts (LLP 1156.008.000 D6.8). */
+ * so custom fonts resolve via AssetResolver (LLP 1156.008.000 D6.8). Returns the ones
+ * UIAppFonts lists: Core Text registers TrueType and OpenType files, and a WOFF2 face
+ * is decoded where it is read (LLP 1019 D5). */
 export function copyWidgetFonts(resources, extensionResources) {
   const assetsRoot = resolve(resources, 'assets');
   if (!existsSync(assetsRoot)) return [];
@@ -514,11 +523,11 @@ export function copyWidgetFonts(resources, extensionResources) {
     for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const from = resolve(dir, entry.name), rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) walk(from, rel);
-      else if (entry.isFile() && /\.(?:ttf|otf|ttc)$/i.test(entry.name)) {
+      else if (entry.isFile() && /\.(?:ttf|otf|ttc|woff2)$/i.test(entry.name)) {
         const dest = resolve(extensionResources, 'assets', rel);
         mkdirSync(dirname(dest), { recursive: true });
         copyFileSync(from, dest);
-        fonts.push(`assets/${rel}`);
+        if (!/\.woff2$/i.test(entry.name)) fonts.push(`assets/${rel}`);
       }
     }
   };
@@ -592,12 +601,13 @@ export function packageWidgets({ app, bundle, shared, directory, sdk, triple, de
   if (configured) { rmSync(intents, { recursive: true, force: true }); mkdirSync(intents, { recursive: true }); }
   const compilation = widgetCompilation({ entries, platform, activities, alarm: alarmMember ? alarm : null, source, values, directory: intents, controls: controls.length > 0, core: !!shared });
   const { moduleName, sources: swiftSources } = compilation;
+  mkdirSync(resolve(directory), { recursive: true });
   runApple('xcrun', ['--sdk', mac ? 'macosx' : platform === 'watchos' ? (device ? 'watchos' : 'watchsimulator') : device ? 'iphoneos' : 'iphonesimulator', 'swiftc', '-parse-as-library', swiftOptimization(), ...(production ? ['-g'] : []), ...appexArgs, ...keepMain, ...(!production ? ['-D', 'EXACT_INSPECT'] : []), '-target', triple, '-sdk', sdk,
     ...compilation.args,
     '-module-cache-path', extensionModuleCache, ...(shared ? ['-I', resolve(root, 'host/apple/Sources/CExact'), '-I', resolve(shared.framework, 'Modules'), '-F', resolve(shared.framework, '..'), '-framework', 'ExactCore',
       '-Xlinker', '-rpath', '-Xlinker', mac ? '@executable_path/../../../../Frameworks' : '@executable_path/../../Frameworks'] : []),
     ...(!device && !mac ? ['-Xlinker', '-sectcreate', '-Xlinker', '__TEXT', '-Xlinker', '__entitlements', '-Xlinker', entitlementPath] : []),
-    ...(shared ? [shared.snapshotArchive] : []), ...swiftSources, '-o', extensionBinary]);
+    ...(shared ? [shared.snapshotArchive] : []), ...swiftSources, '-o', extensionBinary], { cwd: resolve(directory) });
   if (configured) {
     const metadata = intentsMetadata({ moduleName, dir: intents, sdk, triple, platform, deployment: versions[mac ? 'LSMinimumSystemVersion' : 'MinimumOSVersion'] ?? (mac ? '14.0' : platform === 'watchos' ? WATCH_MINIMUM_OS : '17.0'),
       binary: extensionBinary, sources: swiftSources, values, runApple });
@@ -642,9 +652,10 @@ export function packageAlarmExtension({ app, bundle, directory, sdk, triple, dev
     CFBundleSupportedPlatforms: appInfo.CFBundleSupportedPlatforms, ...(appInfo.DTPlatformName ? { DTPlatformName: appInfo.DTPlatformName } : {}),
     ...(appInfo.UIRequiredDeviceCapabilities ? { UIRequiredDeviceCapabilities: appInfo.UIRequiredDeviceCapabilities } : {}),
     NSExtension: { NSExtensionPointIdentifier: 'com.apple.widgetkit-extension' } }));
+  mkdirSync(resolve(directory), { recursive: true });
   runApple('xcrun', ['--sdk', device ? 'iphoneos' : 'iphonesimulator', 'swiftc', '-parse-as-library', swiftOptimization(), ...(production ? ['-g'] : []), ...appexArgs, ...keepMain, '-target', triple, '-sdk', sdk,
     '-module-cache-path', extensionModuleCache, ...(!device ? ['-Xlinker', '-sectcreate', '-Xlinker', '__TEXT', '-Xlinker', '__entitlements', '-Xlinker', entitlementPath] : []),
-    ...alarmArgs(alarm), source, '-o', resolve(extension, 'ExactWidgets')]);
+    ...alarmArgs(alarm), source, '-o', resolve(extension, 'ExactWidgets')], { cwd: resolve(directory) });
   stripProductionExecutable(resolve(extension, 'ExactWidgets'), { production, dsym: resolve(symbols, 'ExactWidgets.appex.dSYM'), sourceDsym: resolve(extension, 'ExactWidgets.dSYM') });
   writePrivacyManifest(extension, [resolve(extension, 'ExactWidgets')]);
   sign(extension, entitlementPath);

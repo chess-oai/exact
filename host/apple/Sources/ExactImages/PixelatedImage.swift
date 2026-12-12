@@ -65,7 +65,7 @@ extension NodeView {
         let displayScale = window?.backingScaleFactor ?? 1
         #else
         let host = layer
-        guard symbolView == nil else { return false }
+        guard !hasSymbol else { return false }
         let displayScale = traitCollection.displayScale
         #endif
         guard !cssVisibilityHidden, let bitmap = raster?.image ?? flightLook?.stand?.image else {

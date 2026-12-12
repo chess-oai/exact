@@ -567,8 +567,10 @@ impl CallbackMeasurer {
         call: impl FnOnce(*mut c_void, &CRequest) -> R,
     ) -> R {
         // CSS collapsing before CoreText, as the browser does (LLP 1053 G5);
-        // Markdown source keeps its own lines. The strings live for the call.
-        let collapsed = (request.paragraph.markup == exact_kernel::Markup::None)
+        // Markdown source keeps its own lines, and plain-atom readers expand
+        // atoms on literal source before collapsing surrounding text runs.
+        let has_atoms = !request.atoms.kinds.is_empty() && request.atoms.kinds != "[]";
+        let collapsed = (request.paragraph.markup == exact_kernel::Markup::None && !has_atoms)
             .then(|| exact_textflow::collapse(request.runs, request.paragraph.white_space.model()))
             .flatten();
         let text = |i: usize| -> &str {
@@ -592,6 +594,13 @@ impl CallbackMeasurer {
         };
         let shapes = crate::textflow::Shapes::new(request.exclusions);
         let markup = request.paragraph.markup == exact_kernel::Markup::Markdown;
+        let markup_code = if markup {
+            1
+        } else if has_atoms {
+            MARKUP_PLAIN_ATOMS
+        } else {
+            0
+        };
         let ratio = match (
             markup,
             request.runs.first().map(|run| run.style.line_height),
@@ -626,7 +635,7 @@ impl CallbackMeasurer {
             direction: request.paragraph.direction as u8,
             exclusions: shapes.flat.as_ptr(),
             exclusion_count: shapes.flat.len(),
-            markup: u8::from(markup),
+            markup: markup_code,
             text_indent: request.paragraph.text_indent,
             hyphens: c_hyphens(request.paragraph.hyphens),
             lang: self.language.as_ptr(),
@@ -673,24 +682,40 @@ fn sanitize(m: CMetrics) -> TextMetrics {
 /// (LLP 1045 D5, LLP 1045.000 §4), so its text is not the reader's paragraph.
 pub const MARKUP_EDITOR: u8 = 2;
 
+/// [`CRequest::markup`] for a plain `text` node with inline `atoms` (without
+/// `markup="markdown"`, LLP 1045.000): declared atom forms draw as pills while
+/// all other characters remain literal.
+pub const MARKUP_PLAIN_ATOMS: u8 = 3;
+
+/// [`CRequest::markup`] for a plain `textarea` with inline `atoms` (without
+/// `markup="markdown"`, LLP 1045.000), laid out by its editor for
+/// `field-sizing: content`.
+pub const MARKUP_PLAIN_ATOMS_EDITOR: u8 = 4;
+
 impl TextMeasurer for CallbackMeasurer {
-    /// A Markdown text area's text as its editor lays it out
-    /// ([`MARKUP_EDITOR`]), which `field-sizing: content` sizes the field
-    /// by; any other field's is the paragraph engine's. The field's `stamp`
-    /// reaches Swift so it measures with that field's live reveal range.
+    /// A Markdown or plain-atom text area's text as its editor lays it out
+    /// ([`MARKUP_EDITOR`] / [`MARKUP_PLAIN_ATOMS_EDITOR`]), which
+    /// `field-sizing: content` sizes the field by; any other field's is the
+    /// paragraph engine's. The field's `stamp` reaches Swift so it measures
+    /// with that field's live reveal range.
     fn field_text(
         &mut self,
         _kind: exact_kernel::FieldKind,
         stamp: Option<&ParagraphStamp>,
         request: &TextMeasureRequest<'_>,
     ) -> Option<TextMetrics> {
-        if request.paragraph.markup != exact_kernel::Markup::Markdown {
+        let has_atoms = !request.atoms.kinds.is_empty() && request.atoms.kinds != "[]";
+        let editor_markup = if request.paragraph.markup == exact_kernel::Markup::Markdown {
+            MARKUP_EDITOR
+        } else if has_atoms {
+            MARKUP_PLAIN_ATOMS_EDITOR
+        } else {
             return None;
-        }
+        };
         let f = self.f;
         Some(sanitize(self.foreign(request, stamp, false, |ctx, c| {
             let editor = CRequest {
-                markup: MARKUP_EDITOR,
+                markup: editor_markup,
                 ..*c
             };
             f(ctx, &editor)
@@ -1043,6 +1068,103 @@ mod tests {
             seen.iter()
                 .all(|&(view, markup, bytes)| view == 0 && markup == 0 && bytes >= big.len()),
             "64 KiB Markdown placeholder must arrive unstamped as plain text: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn plain_atoms_reader_and_editor_use_dedicated_markup_codes() {
+        #[allow(unsafe_code)] // Test callback reading borrowed CRequest header.
+        extern "C" fn record(ctx: *mut c_void, request: *const CRequest) -> CMetrics {
+            let seen = unsafe { &mut *(ctx as *mut Vec<(u8, u8, String, String)>) };
+            let r = unsafe { &*request };
+            let text = if r.count > 0 && !r.runs.is_null() {
+                let first = unsafe { &*r.runs };
+                std::str::from_utf8(unsafe { std::slice::from_raw_parts(first.text, first.len) })
+                    .unwrap()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let atoms = if r.atoms_len > 0 && !r.atoms.is_null() {
+                std::str::from_utf8(unsafe { std::slice::from_raw_parts(r.atoms, r.atoms_len) })
+                    .unwrap()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            seen.push((r.markup, r.natural, text, atoms));
+            CMetrics {
+                width: 80.0,
+                height: 20.0,
+                baseline: 15.0,
+            }
+        }
+        let kinds = r#"[{"name":"mention","prefix":"@"}]"#;
+        let mut seen: Vec<(u8, u8, String, String)> = Vec::new();
+        let m = CallbackMeasurer::new(record, (&mut seen as *mut Vec<_>).cast(), None);
+        let mut k = exact_kernel::Kernel::new(Box::new(m));
+        let prop = |id, prop, value: &str| exact_kernel::Op::SetProp {
+            id,
+            prop,
+            value: exact_kernel::PropValue::Str(value.into()),
+        };
+        k.apply(
+            0,
+            0,
+            &[
+                exact_kernel::Op::CreateView {
+                    id: 1,
+                    node_type: exact_kernel::NodeType::View,
+                },
+                exact_kernel::Op::CreateView {
+                    id: 2,
+                    node_type: exact_kernel::NodeType::Text,
+                },
+                prop(2, exact_kernel::PropId::Text, "  hi   @ada  "),
+                prop(2, exact_kernel::PropId::Atoms, kinds),
+                exact_kernel::Op::CreateView {
+                    id: 3,
+                    node_type: exact_kernel::NodeType::TextInput,
+                },
+                prop(3, exact_kernel::PropId::SemanticTag, "textarea"),
+                prop(3, exact_kernel::PropId::Value, "@ada now"),
+                prop(3, exact_kernel::PropId::Atoms, kinds),
+                exact_kernel::Op::SetStyle {
+                    id: 3,
+                    patch: Box::new({
+                        let mut s = exact_kernel::StyleProps::default();
+                        s.mask.set(exact_kernel::StyleId::FieldSizing);
+                        s.field_sizing = exact_kernel::FieldSizing::Content;
+                        s
+                    }),
+                },
+                exact_kernel::Op::SetChildren {
+                    id: 1,
+                    children: vec![2, 3],
+                },
+                exact_kernel::Op::AttachRoot { id: 1 },
+            ],
+        )
+        .unwrap();
+        k.compute_layout(1, exact_kernel::Offer::definite(400.0, 300.0))
+            .unwrap();
+        assert!(
+            seen.iter().any(|(markup, natural, text, atoms)| {
+                *markup == MARKUP_PLAIN_ATOMS
+                    && *natural == 0
+                    && text == "  hi   @ada  "
+                    && atoms == kinds
+            }),
+            "plain-atom reader must arrive uncollapsed with MARKUP_PLAIN_ATOMS: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|(markup, natural, text, atoms)| {
+                *markup == MARKUP_PLAIN_ATOMS_EDITOR
+                    && *natural == 0
+                    && text == "@ada now"
+                    && atoms == kinds
+            }),
+            "content-sized plain-atom textarea must arrive with MARKUP_PLAIN_ATOMS_EDITOR: {seen:?}"
         );
     }
 }

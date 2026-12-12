@@ -183,6 +183,16 @@ fn validate(schema: &Schema) {
                 row.field
             );
         }
+        assert!(
+            matches!(row.look.as_deref(), None | Some("all" | "focus-visible")),
+            "schema: look is \"all\" or \"focus-visible\" (`{}`)",
+            row.field
+        );
+        assert!(
+            row.look.is_none() || !row.layout,
+            "schema: look row `{}` must not lay out (LLP 1121 D8)",
+            row.field
+        );
     }
     assert!(
         schema.styles.len() <= 1 << 16,

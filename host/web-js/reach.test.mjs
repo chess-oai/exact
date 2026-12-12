@@ -2,7 +2,7 @@
 // the call (LLP 1126.005 D2), checked as the runner's `modules/declared/reach.rs` checks them.
 import { expect, mock, test } from 'bun:test';
 
-mock.module('./router.js', () => ({ routeMatches: url => url.startsWith('/book/') }));
+mock.module('./rt.js', () => ({ routeMatches: url => url.startsWith('/book/') }));
 const { reach } = await import('./reach.js');
 
 test('an entry\'s parents name an entry of the call and no empty id', () => {

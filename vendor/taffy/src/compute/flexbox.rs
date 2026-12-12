@@ -822,7 +822,7 @@ fn compute_preliminary(
 
     // Do a final layout pass and gather the resulting layouts
     debug_log!("final_layout_pass");
-    let inflow_overflow_rect = final_layout_pass(tree, &mut flex_lines, &constants);
+    let inflow_overflow_rect = final_layout_pass(tree, node, &mut flex_lines, &constants);
 
     // Before returning we perform absolute layout on all absolutely positioned children
     debug_log!("perform_absolute_layout_on_absolute_children");
@@ -1685,6 +1685,7 @@ fn calculate_layout_line(
 #[inline]
 fn final_layout_pass(
     tree: &mut impl LayoutFlexboxContainer,
+    #[cfg_attr(not(feature = "content_size"), allow(unused_variables))] node: NodeId,
     flex_lines: &mut [FlexLine],
     constants: &AlgoConstants,
 ) -> Rect<f32> {
@@ -1696,6 +1697,7 @@ fn final_layout_pass(
             - Size { width: constants.scrollbar_gutter.x, height: constants.scrollbar_gutter.y },
         reversed: constants.scroll_origin_reversed(),
         padding: constants.padding,
+        inflow: Default::default(),
     };
     let mut total_offset_cross = if constants.is_column && constants.layout_direction.is_rtl() {
         constants.container_size.width - constants.content_box_inset.cross_end(constants.dir)
@@ -1757,6 +1759,7 @@ fn final_layout_pass(
             top: 0.0,
             bottom: constants.padding.bottom,
         });
+        tree.set_inflow_bounds(node, overflow_container.inflow.get());
     }
 
     overflow_rect

@@ -122,7 +122,7 @@ public struct Batch {
     /// as the runtime made this batch, which can change it (`Runtime.splitAsked`).
     package var split: SplitRead?
     /// The press of a row of the split's list that made this batch, which
-    /// travels with it through a stage to its reveal (`SplitPress`).
+    /// travels with it until it applies (`SplitPress`).
     package var splitPress: SplitPress?
     /// Whether `split` differs from what the last batch read carried for the
     /// same stack: a layout-only change (such as a list's direction) can leave
@@ -181,9 +181,13 @@ package struct SplitRead {
 /// so a press that removes or recycles its row still answers for it; a link the
 /// row follows in the window attaches its row to the navigation batch it makes,
 /// as a press that writes the router.
+package struct SplitItem: Equatable {
+    package let key: String, offset: Int, link: String?, sectionRows: Int?
+    package init(key: String, offset: Int = 0, link: String? = nil, sectionRows: Int? = nil) { (self.key, self.offset, self.link, self.sectionRows) = (key, offset, link, sectionRows) }
+}
 package struct SplitPress: Equatable {
-    package let row: UInt32, list: UInt32, writesRouter: Bool?
-    package init(row: UInt32, list: UInt32, writesRouter: Bool?) { (self.row, self.list, self.writesRouter) = (row, list, writesRouter) }
+    package let row: UInt32, list: UInt32, writesRouter: Bool?, item: SplitItem?
+    package init(row: UInt32, list: UInt32, writesRouter: Bool?, item: SplitItem? = nil) { (self.row, self.list, self.writesRouter, self.item) = (row, list, writesRouter, item) }
 }
 
 /// Immutable composition services, installed before the runtime can serve a turn.
@@ -407,7 +411,16 @@ package final class Runtime {
     package func setLaunchModes(flatNodes: Bool, markInputs: Bool = false) {
         let mask: UInt32 = (flatNodes ? 1 : 0) | (markInputs ? 4 : 0)
         Owner.shared.syncOrLater {
-            let bits = mask | (self.launchModes & 8)
+            let bits = mask | (self.launchModes & (8 | 16 | 32))
+            self.launchModes = bits
+            _ = exact_launch_modes(self.rt, bits)
+        }
+    }
+    /// Marks the next cold background boot for a tool call (16), control press (32), or none (0) (LLP 1133.023 D7a).
+    package func setColdEntry(_ coldBits: UInt32) {
+        let masked = coldBits & (16 | 32)
+        Owner.shared.syncOrLater {
+            let bits = (self.launchModes & ~(16 | 32)) | masked
             self.launchModes = bits
             _ = exact_launch_modes(self.rt, bits)
         }
@@ -452,6 +465,11 @@ package final class Runtime {
 
     private var profileResolver: AssetResolver?
     package func setProfileResolver(_ resolver: AssetResolver?) { on { profileResolver = resolver } }
+    private func withAssetRoot<R>(_ body: (UnsafePointer<UInt8>?, Int) -> R) -> R {
+        guard let resolver = profileResolver, !resolver.isComplete else { return body(nil, 0) }
+        var path = resolver.root.path
+        return path.withUTF8 { body($0.baseAddress, $0.count) }
+    }
 
     package func read(_ len: UInt32) -> Batch {
         // The runtime owns these bytes until its next call. The reader copies
@@ -475,14 +493,16 @@ package final class Runtime {
         return data.count
     }
     /// Boot the plan baked into the library under a viewport; the first batch.
-    package func boot(width: CGFloat, height: CGFloat) -> Batch { islands(on { replaced(read(exact_boot(rt, Float(width), Float(height)))) }) }
+    package func boot(width: CGFloat, height: CGFloat) -> Batch {
+        islands(on { replaced(read(withAssetRoot { exact_boot(rt, Float(width), Float(height), $0, $1) })) })
+    }
     /// Run the baked boot on the owner thread without blocking main, delivering
     /// the batch and island flags on the owner before main awaits completion.
     package func startBoot(width: CGFloat, height: CGFloat, completion: @escaping (Batch, UInt8, Bool) -> Void) {
         let rt = self.rt
         Owner.shared.post { [weak self] in
             guard let self else { return }
-            let batch = self.replaced(self.read(exact_boot(rt, Float(width), Float(height))))
+            let batch = self.replaced(self.read(self.withAssetRoot { exact_boot(rt, Float(width), Float(height), $0, $1) }))
             let svg = CoreExports.svgIslands?(rt) ?? 0
             let early = exact_evaluates_from_draw(rt) != 0
             completion(batch, svg, early)
@@ -516,7 +536,7 @@ package final class Runtime {
     package func bootPlan(_ bytes: Data, width: CGFloat, height: CGFloat) -> Batch {
         let batch = on { () -> Batch in
             let n = write(bytes)
-            return replaced(read(exact_boot_plan(rt, n, Float(width), Float(height))))
+            return replaced(read(withAssetRoot { exact_boot_plan(rt, n, Float(width), Float(height), $0, $1) }))
         }
         return islands(batch)
     }
@@ -527,7 +547,7 @@ package final class Runtime {
             let name = Data(kind.utf8)
             var payload = bytes; payload.append(name); payload.append(props ?? Data()); payload.append(configuration ?? Data())
             _ = write(payload)
-            return replaced(read(exact_boot_entry(rt, bytes.count, name.count, props?.count ?? 0, configuration?.count ?? 0, Float(width), Float(height))))
+            return replaced(read(withAssetRoot { exact_boot_entry(rt, bytes.count, name.count, props?.count ?? 0, configuration?.count ?? 0, Float(width), Float(height), $0, $1) }))
         }
         return islands(batch)
     }
@@ -551,7 +571,7 @@ package final class Runtime {
     package func preparePlan(_ bytes: Data, width: CGFloat, height: CGFloat, token: UInt64 = 0) -> Batch {
         return on {
             let n = write(bytes)
-            return read(exact_prepare_plan(rt, token, n, Float(width), Float(height)))
+            return read(withAssetRoot { exact_prepare_plan(rt, token, n, Float(width), Float(height), $0, $1) })
         }
     }
     package func commitPlan() -> Batch { islands(on { replaced(read(exact_commit_plan(rt))) }) }
@@ -576,7 +596,7 @@ package final class Runtime {
             payload.append(module.receipt)
             payload.append(module.bytecode)
             _ = write(payload)
-            return read(exact_prepare_module(rt, token, plan.count, module.receipt.count, module.bytecode.count, Float(width), Float(height), letGo ? 1 : 0))
+            return read(withAssetRoot { exact_prepare_module(rt, token, plan.count, module.receipt.count, module.bytecode.count, Float(width), Float(height), letGo ? 1 : 0, $0, $1) })
         }
     }
     /// Activates the data source without committing (`exact_prepare_data`); run it on the owner.
@@ -617,14 +637,14 @@ package final class Runtime {
     /// click count and device (`MouseEvent`, LLP 1021 D2). `splitRow`: the row
     /// of a split's list this press is, which the batch carries (`SplitPress`).
     package func press(_ view: UInt32, held: String = "", at client: CGPoint? = nil, input: PressInput? = nil,
-                       splitRow: (row: UInt32, list: UInt32)? = nil, now: Double) -> Batch {
+                       splitRow: (row: UInt32, list: UInt32, item: SplitItem?)? = nil, now: Double) -> Batch {
         let suffix = input.map { ",\($0.detail),\($0.pointerType)" } ?? ""
         let line = client.map { "\(Double($0.x)),\(Double($0.y)),\(held)\(suffix)" }
             ?? (input != nil ? "0,0,\(held)\(suffix)" : held)
         return on {
             let press = splitRow.map { row -> SplitPress in
                 let writes = exact_press_writes_router(rt, row.row)
-                return SplitPress(row: row.row, list: row.list, writesRouter: writes == 2 ? nil : writes == 1)
+                return SplitPress(row: row.row, list: row.list, writesRouter: writes == 2 ? nil : writes == 1, item: row.item)
             }
             var batch = read(exact_dispatch(rt, view, 0 | actMark, write(line), now))
             batch.splitPress = press
@@ -636,11 +656,13 @@ package final class Runtime {
     package func lookMotion(_ view: UInt32, states: UInt8, now: Double) -> Batch { on { read(exact_dispatch(rt, view, 64 | actMark, write(String(states)), now)) } }
     package func focus(_ view: UInt32, now: Double) -> Batch { on { read(exact_dispatch(rt, view, 4 | actMark, 0, now)) } }
     package func blur(_ view: UInt32, now: Double) -> Batch { on { read(exact_dispatch(rt, view, 5 | actMark, 0, now)) } }
-    package func focusEvent(_ view: UInt32, entering: Bool, target: String, related: String?, now: Double) -> Batch {
-        let payload = "\(target.utf8.count):\(target)" + (related.map { "1\($0)" } ?? "0")
+    /// `Event::focus_payload`'s wire: the related node's mark is 2 when it is
+    /// the listener or inside it, 1 when it is elsewhere and 0 with none.
+    package func focusEvent(_ view: UInt32, entering: Bool, target: String, related: String?, within: Bool, now: Double) -> Batch {
+        precondition(!within || related != nil, "within names a related node")
+        let payload = "\(target.utf8.count):\(target)" + (related.map { "\(within ? 2 : 1)\($0)" } ?? "0")
         return on { read(exact_dispatch(rt, view, (entering ? 46 : 47) | actMark, write(payload), now)) }
     }
-    package func contextmenu(_ view: UInt32, now: Double) -> Batch { on { read(exact_dispatch(rt, view, 10 | actMark, 0, now)) } }
     /// DOM's `beforeunload` (36) at a node that hears it (studio diary R17).
     package func beforeunload(_ view: UInt32, now: Double) -> Batch { on { read(exact_dispatch(rt, view, 36 | actMark, 0, now)) } }
 
@@ -771,7 +793,7 @@ package final class Runtime {
     /// What UIKit covers of list `view`'s port at its start and end, on the
     /// owner before the reports after it, not waited for.
     package func listCovered(_ view: UInt32, start: Double, end: Double) {
-        Owner.shared.post { [self] in
+        Owner.shared.post(isFill: true) { [self] in
             guard !destroyed, let covered = CoreExports.listCovered else { return }
             covered(rt, view, start, end)
         }
@@ -779,7 +801,7 @@ package final class Runtime {
     /// A build-only report on the owner, not waited for (LLP 1072 §3):
     /// `done` runs on the owner with the decoded batch.
     package func collectionFeedbackAsync(_ bytes: Data, now: Double, done: @escaping (RuntimeCompletion) -> Void) {
-        post(done: done) { [self] _ in
+        post(isFill: true, done: done) { [self] _ in
             guard let feedback = CoreExports.collectionFeedback else { return Runtime.noFeedback }
             let n = write(bytes)
             #if DEBUG
@@ -949,7 +971,7 @@ package final class Runtime {
     /// Whether the route table declares one location besides `notfound` (LLP 1115.000 D5.1);
     /// `nil` while the runtime is busy.
     package func routeOneLocation() -> Bool? {
-        on(busy: nil) { exact_route_one_location(rt) != 0 }
+        on(busy: nil) { exact_route_facts(rt) & 1 != 0 }
     }
     /// The location of the visit beneath the route keyed `key` on its stack,
     /// `nil` for a stack's root or a key that names no visit (LLP 1115 D5).
@@ -1009,10 +1031,9 @@ package final class Runtime {
     package func naturalText(_ natural: Bool) { on { () -> Void in _ = exact_set_natural_text(rt, natural ? 1 : 0) } }
     package func navigate(_ view: UInt32, _ location: String, now: Double) -> Batch {
         return on {
-            let external = location.hasPrefix("\0")
-            let payload = external ? String(location.dropFirst()) : location
-            let n = write(payload)
-            return read(exact_dispatch(rt, view, (external ? 72 : 14) | actMark, n, now))
+            let kind: UInt32 = location.hasPrefix("\0") ? 72 : location.hasPrefix("\u{01}") ? 76 : 14
+            let n = write(kind == 14 ? location : String(location.dropFirst()))
+            return read(exact_dispatch(rt, view, kind | actMark, n, now))
         }
     }
     /// The platform's own Back from the visit keyed `key` (LLP 1115 D5).
@@ -1067,12 +1088,12 @@ package final class Runtime {
         post(done: done) { [self] _ in read(exact_fire_native_timer(rt, timer.index, timer.generation, now)) }
     }
     package func advance(now: Double, untilRequest: Bool = false) -> Batch { on { read(exact_advance(rt, now, untilRequest ? 1 : 0)).made(by: .advance) } }
-    /// The `then`s an agent's input settled, the clock unmoved (LLP 1012 §2);
-    /// `queuesOnly` enters close/quit drain and lands only due queue turns and
-    /// required `then` actions without canvas frames.
-    package func landThen(queuesOnly: Bool = false) -> Batch { on { read(exact_advance(rt, 0, queuesOnly ? 4 : 2)).made(by: .advance) } }
-    /// Those `then`s only when one is the earliest work due (LLP 1072.000 §4 B).
-    package func landThenFirst() -> Batch { on { read(exact_advance(rt, 0, 3)).made(by: .advance) } }
+    package enum DueWork: UInt32 {
+        case replies = 2, first = 3, queues = 4, data = 5
+    }
+
+    /// Land due work with the clock unmoved (LLP 1012 §2).
+    package func landDue(_ work: DueWork = .replies) -> Batch { on { read(exact_advance(rt, 0, work.rawValue)).made(by: .advance) } }
     /// A timer advance on the owner, not waited for (LLP 1072.000): what is
     /// due by `now`, or with `frame` that display frame's (`frame(now:wall:)`).
     package func advanceAsync(now: Double, frame: Double? = nil, admitted: Bool = false, capture: UInt64 = 0, measureFrame: Bool = false, done: @escaping (RuntimeCompletion) -> Void) {
@@ -1090,9 +1111,6 @@ package final class Runtime {
     /// (LLP 1003.001 D7); off, what waits starts at `at`.
     package func startOnFrame(_ yes: Bool, at: Double) -> Batch { on { read(exact_start_on_frame(rt, yes ? 1 : 0, at)) } }
     package func presentFrames(_ yes: Bool) { on { () -> Void in _ = exact_present_frames(rt, yes ? 1 : 0) } }
-    /// The views prepared off screen and not yet revealed (LLP 1072 §3.5):
-    /// motion begun on them starts at the first frame after they show.
-    package func unshown(_ views: [UInt32]) { on { () -> Void in views.withUnsafeBufferPointer { exact_unshown(rt, $0.baseAddress, UInt32($0.count)) } } }
 
     package func resize(width: CGFloat, height: CGFloat) -> Batch { on(layout: true) { read(exact_resize(rt, Float(width), Float(height))) } }
     /// A placement root's resolved margins (left, top, right, bottom) and 1 for an authored width, then the resolved minimum width
@@ -1207,10 +1225,12 @@ package final class Runtime {
         package var keyboard: CGFloat? = nil
         /// The window's aspect-fit guide for the first root in the document's space (LLP 1123 D16); `nil` inside to give it back.
         package var aspectFit: CGRect?? = nil
+        /// The window's display mode and full screen, a preferences word (LLP 1039 D7), committed with `size` when given.
+        package var windowMode: UInt32? = nil
         /// Native block and placement records, as `exact_host_covers` takes them.
         package var blocks = Data()
         package var isEmpty: Bool {
-            screen == nil && insets == nil && regions == nil && size == nil && segments == nil && keyboard == nil && aspectFit == nil && blocks.isEmpty
+            screen == nil && insets == nil && regions == nil && size == nil && segments == nil && keyboard == nil && aspectFit == nil && windowMode == nil && blocks.isEmpty
         }
         package init(screen: CGSize?? = nil, insets: (top: CGFloat, right: CGFloat, bottom: CGFloat, left: CGFloat)? = nil,
                      regions: [CGFloat]?? = nil, size: CGSize? = nil) {
@@ -1228,6 +1248,7 @@ package final class Runtime {
         if change.keyboard != nil { mask |= 32 }
         if !change.blocks.isEmpty { mask |= 64 }
         if change.aspectFit != nil { mask |= 128 }
+        if change.windowMode != nil { mask |= 256 }
         let screen = (change.screen ?? nil) ?? .zero, insets = change.insets ?? (0, 0, 0, 0), size = change.size ?? .zero
         let floats = [screen.width, screen.height, insets.top, insets.right, insets.bottom, insets.left, size.width, size.height]
         let rects = change.segments.map { rects in [UInt32(rects.count)] + rects.flatMap { [$0.minX, $0.minY, $0.width, $0.height].map { Float($0).bitPattern } } } ?? []
@@ -1242,7 +1263,7 @@ package final class Runtime {
         words += floats.map { Float($0).bitPattern }
         words.append(UInt32(regions.count))
         words += regions.map { Float($0).bitPattern }
-        words += rects + keyboard + fit
+        words += rects + keyboard + fit + (change.windowMode.map { [$0] } ?? [])
         var bytes = Data(capacity: words.count * 4)
         for word in words {
             withUnsafeBytes(of: word.littleEndian) { bytes.append(contentsOf: $0) }

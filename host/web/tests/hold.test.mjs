@@ -7,7 +7,7 @@ import { hostFixtureFile as readFileSync, hostFixtureModule } from './glue-fixtu
 // real input on the node, its disabling and its going let it go, said why.
 import { expect, beforeAll, afterAll } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { open } from '../../../scripts/agent.mjs';
@@ -18,6 +18,7 @@ import { jsTargetBuild } from '../serve.mjs';
 import { need } from '../../../scripts/coverage.mjs';
 import { readyPage } from './page.mjs';
 import { fileURLToPath } from 'node:url';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const WEB = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const { unavailable } = chromium();

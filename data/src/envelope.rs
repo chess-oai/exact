@@ -13,6 +13,11 @@ use serde_json::{json, Value as Json};
 /// The header that marks a response as a turn's reply, not a host's.
 pub const HEADER: (&str, &str) = ("exact-turn", "1");
 
+/// Binary-framed turn reply magic: `EXBT` + 4-byte little-endian JSON header
+/// length + JSON header + raw `Value::to_bytes()` payload, avoiding base64 and
+/// JSON string-escaping overhead on `Answer::Now` values.
+const FRAMED_MAGIC: [u8; 4] = *b"EXBT";
+
 fn unavailable(message: impl Into<String>) -> DataError {
     DataError::Unavailable(message.into())
 }
@@ -24,9 +29,20 @@ pub fn snapshot(store: &Store, grants: &str) -> Vec<(String, Vec<u8>)> {
     store.call_snapshot(Store::new(grants, []).granted())
 }
 
-/// One turn's reply: the writes it made to `local`, in order; how many
-/// device observations it made; its `console` lines; and the answer — a
-/// value, the next request (a yield at storage or `fetch`), or an error.
+/// [`snapshot`] reusing grants already parsed by [`exact_runner::ParsedGrants`].
+pub fn snapshot_parsed(
+    store: &Store,
+    grants: &exact_runner::ParsedGrants,
+) -> Vec<(String, Vec<u8>)> {
+    store.call_snapshot(grants.granted())
+}
+
+/// One turn's reply: the writes it made to `local`, in order, whether they
+/// stand ([`Store::stand_writes`]), where the turn went on past its answer's
+/// first `await` ([`Store::continue_answer`]) and how many were a lease's
+/// sync ([`Store::sync_leased`]); how many device
+/// observations it made; its `console` lines; and the answer — a value, the
+/// next request (a yield at storage or `fetch`), or an error.
 pub fn encode(result: Result<Answer, DataError>, local: &mut Store, logs: Vec<String>) -> Outcome {
     encode_optional(result.map(Some), vec![], local, logs)
 }
@@ -38,6 +54,7 @@ pub fn encode_optional(
     local: &mut Store,
     logs: Vec<String>,
 ) -> Outcome {
+    let continued = local.take_continued().map(|(_, at)| at);
     let writes: Vec<Json> = local
         .take_writes()
         .into_iter()
@@ -60,15 +77,20 @@ pub fn encode_optional(
         "reads": local.reads(),
         "secret_reads": secret_reads,
         "draws": local.entropy_draws(),
+        "facts": local.fact_reads(),
         "clocks": local.clock_reads(),
         "native_calls": local.native_calls(),
         "topics": local.take_topics(),
         "announced": local.take_announced(),
+        "stand": local.take_stand_writes(),
+        "continued": continued,
+        "synced": local.take_synced(),
         "writes": writes,
         "logs": logs
     });
+    let mut raw_value: Option<Vec<u8>> = None;
     match result {
-        Ok(Some(Answer::Now(value))) => body["value"] = Json::String(base64(&value.to_bytes())),
+        Ok(Some(Answer::Now(value))) => raw_value = Some(value.to_bytes()),
         // A long poll no host may run (LLP 1016.000 D8) is refused before it crosses: the envelope carries
         // no surface, so its far side couldn't tell.
         Ok(Some(Answer::Later(request))) if request.long_poll_refusal().is_some() => {
@@ -98,11 +120,38 @@ pub fn encode_optional(
         Ok(None) => body["waiting"] = Json::Bool(true),
         Err(error) => body["error"] = error_json(&error),
     }
+    let header_bytes = body.to_string().into_bytes();
+    let payload = if let Some(val_bytes) = raw_value {
+        let mut framed = Vec::with_capacity(8 + header_bytes.len() + val_bytes.len());
+        framed.extend_from_slice(&FRAMED_MAGIC);
+        framed.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&header_bytes);
+        framed.extend_from_slice(&val_bytes);
+        framed
+    } else {
+        header_bytes
+    };
     Outcome::Response(Response {
         status: 200,
         headers: vec![(HEADER.0.into(), HEADER.1.into())],
-        body: body.to_string().into_bytes(),
+        body: payload,
     })
+}
+
+/// A call's first turn run at dispatch (on a worker, or as an ordered set's
+/// member) lands in its reply's commit, which an error refuses. What it
+/// wrote past its answer's first `await` stands whatever that commit does, as
+/// a browser writes it outside every commit ([`Store::continue_answer`]); a
+/// turn whose executor did not say where that `await` fell had none. What it
+/// wrote before is the asking commit's, which asks no failed reader again.
+/// Run inline it would land in that commit, which an answer that fails only
+/// its resource or goes over its budget leaves standing (LLP 1027.000 D3):
+/// so then it stands here too.
+pub fn first_turn(result: &Result<Option<Answer>, DataError>, local: &mut Store) {
+    if matches!(result, Err(DataError::Failed(..) | DataError::Overrun(_))) {
+        local.stand_writes();
+    }
+    local.continue_answer();
 }
 
 /// Whether an outcome is a turn's reply.
@@ -112,8 +161,10 @@ pub fn is_turn(outcome: &Outcome) -> bool {
 
 /// Commit a turn's reply into the live store, inside the runner's
 /// transaction: its observations, its writes in order, then the answer. The
-/// writes stand even when the answer is an error, as the browser's do; the
-/// runner rolls its transaction back. `logs` receives the turn's `console`.
+/// writes are applied even when the answer is an error; a refused
+/// transaction undoes them unless they stand ([`Store::stand_writes`]) or
+/// follow the answer's first `await` ([`Store::continue_answer`]). `logs`
+/// receives the turn's `console`.
 pub fn apply(
     outcome: Outcome,
     store: &mut Store,
@@ -141,8 +192,21 @@ pub fn apply_optional(
         Outcome::Failed { message, .. } => return Err(unavailable(message)),
         _ => return Err(unavailable("a turn's reply was expected")),
     };
+    let (json_slice, framed_value): (&[u8], Option<&[u8]>) = if body.starts_with(&FRAMED_MAGIC) {
+        if body.len() < 8 {
+            return Err(unavailable("turn reply: truncated binary frame"));
+        }
+        let header_len = u32::from_le_bytes([body[4], body[5], body[6], body[7]]) as usize;
+        let header_end = 8usize
+            .checked_add(header_len)
+            .filter(|&end| end <= body.len())
+            .ok_or_else(|| unavailable("turn reply: truncated binary header"))?;
+        (&body[8..header_end], Some(&body[header_end..]))
+    } else {
+        (&body, None)
+    };
     let json: Json =
-        serde_json::from_slice(&body).map_err(|e| unavailable(format!("turn reply: {e}")))?;
+        serde_json::from_slice(json_slice).map_err(|e| unavailable(format!("turn reply: {e}")))?;
     for line in json["logs"].as_array().into_iter().flatten() {
         if let Some(line) = line.as_str() {
             logs.push(line.to_string());
@@ -157,14 +221,11 @@ pub fn apply_optional(
     for topic in &topics {
         store.observe_topic(topic);
     }
-    for topic in json["announced"].as_array().into_iter().flatten() {
-        if let Some(topic) = topic.as_str() {
-            store.announce_topic(topic);
-        }
-    }
     // Draws of randomness cross as draws (LLP 1069.005 D2), each a read too
     let draws = json["draws"].as_u64().unwrap_or(0);
     store.observe_entropy_draws(usize::try_from(draws).unwrap_or(usize::MAX));
+    let facts = json["facts"].as_u64().unwrap_or(0);
+    store.observe_fact_reads(usize::try_from(facts).unwrap_or(usize::MAX));
     let clocks = json["clocks"].as_u64().unwrap_or(0);
     store.observe_clock_reads(usize::try_from(clocks).unwrap_or(usize::MAX));
     // Synchronous native calls cross as native calls (LLP 1069.008.000 D7), each a read too.
@@ -184,12 +245,40 @@ pub fn apply_optional(
     };
     let counted = (topics.len() as u64)
         .saturating_add(draws)
+        .saturating_add(facts)
         .saturating_add(native_calls)
         .saturating_add(secret_counted);
     for _ in counted..json["reads"].as_u64().unwrap_or(0) {
         store.observe_external_read();
     }
-    for write in json["writes"].as_array().into_iter().flatten() {
+    store.check_worker_reads()?;
+    for topic in json["announced"].as_array().into_iter().flatten() {
+        if let Some(topic) = topic.as_str() {
+            store.announce_topic(topic);
+        }
+    }
+    if json["stand"].as_bool() == Some(true) {
+        store.stand_writes();
+    }
+    let writes = json["writes"].as_array().map_or(&[][..], Vec::as_slice);
+    let continued = match json["continued"].as_u64() {
+        None => None,
+        Some(at) => Some(
+            (usize::try_from(at).ok())
+                .filter(|at| *at <= writes.len())
+                .ok_or_else(|| unavailable("turn reply: `continued` is past its writes"))?,
+        ),
+    };
+    let synced = usize::try_from(json["synced"].as_u64().unwrap_or(0)).unwrap_or(usize::MAX);
+    if synced > writes.iter().filter(|w| w[2] == true).count() {
+        return Err(unavailable(
+            "turn reply: `synced` names more writes than were durable",
+        ));
+    }
+    for (at, write) in writes.iter().enumerate() {
+        if continued == Some(at) {
+            store.continue_answer();
+        }
         let name = write[0]
             .as_str()
             .ok_or_else(|| unavailable("turn reply: an invalid write"))?;
@@ -201,6 +290,10 @@ pub fn apply_optional(
             _ => return Err(unavailable("turn reply: an invalid store value")),
         }
     }
+    if continued == Some(writes.len()) {
+        store.continue_answer();
+    }
+    store.count_synced(synced);
     if let Some(error) = json.get("error") {
         return Err(error_from(error));
     }
@@ -218,6 +311,11 @@ pub fn apply_optional(
     if json["waiting"] == Json::Bool(true) {
         return Ok(None);
     }
+    if let Some(raw) = framed_value {
+        return Value::from_bytes(raw)
+            .map(|v| Some(Answer::Now(v)))
+            .map_err(|e| unavailable(format!("turn reply: {e:?}")));
+    }
     let bytes = json["value"]
         .as_str()
         .and_then(unbase64)
@@ -228,17 +326,22 @@ pub fn apply_optional(
 }
 
 fn error_json(error: &DataError) -> Json {
+    use DataError::*;
     let (kind, message) = match error {
-        DataError::UnknownSource(m) => ("UnknownSource", m),
-        DataError::BadArguments(m) => ("BadArguments", m),
-        DataError::DeferredAtBake { message, warning } => {
-            return json!({"kind": "DeferredAtBake", "message": message, "warning": warning});
+        UnknownSource(m) => ("UnknownSource", m),
+        BadArguments(m) => ("BadArguments", m),
+        DeferredAtBake {
+            message: m,
+            warning: w,
+            fact: f,
+        } => {
+            return json!({"kind": "DeferredAtBake", "message": m, "warning": w, "fact": f});
         }
-        DataError::Unavailable(m) | DataError::Interface(m) => ("Unavailable", m),
+        Unavailable(m) | Interface(m) => ("Unavailable", m),
         // Transient: a peer that predates it reads it as `Unavailable` (`error_from`'s catch-all).
-        DataError::Overrun(m) => ("Overrun", m),
+        Overrun(m) => ("Overrun", m),
         // Its class travels with it (LLP 1109 D3).
-        DataError::Failed(code, m, reason) => {
+        Failed(code, m, reason) => {
             return json!({"kind": "Failed", "code": code.name(), "message": m, "reason": reason});
         }
     };
@@ -253,6 +356,7 @@ fn error_from(error: &Json) -> DataError {
         Some("DeferredAtBake") => DataError::DeferredAtBake {
             message,
             warning: error["warning"] == Json::Bool(true),
+            fact: error["fact"] == Json::Bool(true),
         },
         Some("Overrun") => DataError::Overrun(message),
         Some("Failed") => match error["code"].as_str().and_then(FailureCode::from_name) {
@@ -282,6 +386,7 @@ fn crossing_json(request: &Request) -> Json {
 fn request_json(request: &Request) -> Json {
     json!({
         "continuation": request.continuation,
+        "source_turn": request.source_turn.then_some(true),
         "independent_continuation": request.independent_continuation,
         "local": request.local.then_some(true),
         "max_response_bytes": match request.http {
@@ -347,6 +452,7 @@ fn request_from(json: &Json) -> Result<Request, DataError> {
         reach: Default::default(),
         listen: None,
         continuation: json["continuation"].as_u64(),
+        source_turn: json["source_turn"].as_bool().unwrap_or_default(),
         independent_continuation: match &json["independent_continuation"] {
             Json::Null => None,
             value => Some(
@@ -499,6 +605,61 @@ mod tests {
     struct TestWork;
     impl exact_runner::HostWork for TestWork {}
 
+    /// Whether a turn's writes stand, and where it went on past its answer's
+    /// first `await`, cross with them. A first turn run at dispatch stands
+    /// when its answer fails only its resource or goes over its budget, and
+    /// went on at its end unless its executor said where.
+    #[test]
+    fn standing_writes_and_the_first_await_cross() {
+        let grants = "secret.keep k\nsecret.keep j";
+        let first = |result: Result<Option<Answer>, DataError>, drained: bool| {
+            let mut local = Store::new(grants, []);
+            local.set("k", "v").unwrap();
+            if drained {
+                local.continue_answer();
+            }
+            local.set("j", "w").unwrap();
+            first_turn(&result, &mut local);
+            let refused = result.is_err();
+            let outcome = encode_optional(result, vec![], &mut local, Vec::new());
+            let mut store = Store::new(grants, []);
+            let applied = apply_optional(outcome, &mut store, &mut Vec::new(), &mut Vec::new());
+            assert_eq!(applied.is_err(), refused);
+            assert_eq!((store.get("k"), store.get("j")), (Some("v"), Some("w")));
+            (store.take_stand_writes(), store.take_continued())
+        };
+        let failed = DataError::Failed(FailureCode::Error, "no".into(), String::new());
+        assert_eq!(first(Err(failed), true), (true, Some((1, 1))));
+        let over = DataError::Overrun("over its budget".into());
+        assert_eq!(first(Err(over), false), (true, Some((2, 2))));
+        assert!(!first(Err(DataError::Unavailable("no".into())), false).0);
+        assert!(!first(Ok(Some(Answer::Now(Value::Unit))), false).0);
+        let mut resumed = Store::new(grants, []);
+        resumed.stand_writes();
+        resumed.set("k", "v").unwrap();
+        let outcome = encode(Err(unavailable("no")), &mut resumed, Vec::new());
+        let mut store = Store::new(grants, []);
+        assert!(apply(outcome, &mut store, &mut Vec::new()).is_err());
+        assert!(store.take_stand_writes(), "a resumed turn's word crosses");
+        assert_eq!(store.take_continued(), None, "it went on from its start");
+    }
+
+    /// A worker's resumed turn writes a snapshot of the store as dispatched.
+    /// Keeping the value the snapshot held is still a write, made again in
+    /// the live store, which may hold another value by then.
+    #[test]
+    fn a_resumed_turn_s_unchanged_write_crosses_to_a_changed_store() {
+        let grants = "secret.keep k";
+        let mut local = Store::new(grants, [("k".into(), b"dispatched".to_vec())]);
+        local.stand_writes();
+        local.set("k", "dispatched").unwrap();
+        let outcome = encode(Err(unavailable("refused")), &mut local, Vec::new());
+        let mut live = Store::new(grants, [("k".into(), b"changed".to_vec())]);
+        assert!(apply(outcome, &mut live, &mut Vec::new()).is_err());
+        assert_eq!(live.get("k"), Some("dispatched"));
+        assert!(live.take_stand_writes());
+    }
+
     #[test]
     fn preload_and_prefetch_types_are_checked_at_the_envelope() {
         let request = Request::get("https://example.test");
@@ -618,10 +779,11 @@ mod tests {
         assert_eq!((fresh.reads(), fresh.entropy_draws()), (2, 1));
         assert_eq!(logs, vec!["hi".to_string()]);
 
-        // Synchronous native calls cross as native calls without double-counting reads.
+        // Synchronous native calls and device-fact reads cross without double-counting reads.
         let mut native = Store::default();
         native.observe_external_read();
         native.observe_entropy();
+        native.observe_fact();
         native.observe_clock();
         native.observe_topic("health");
         native.observe_native_call();
@@ -629,7 +791,8 @@ mod tests {
         let outcome = encode(Ok(Answer::Now(value.clone())), &mut native, vec![]);
         let mut applied = Store::default();
         apply(outcome, &mut applied, &mut logs).unwrap();
-        assert_eq!(applied.observations(), (5, 1, 1, 2));
+        assert_eq!(applied.observations(), (6, 1, 1, 2));
+        assert_eq!(applied.fact_reads(), 1);
         assert_eq!(applied.native_calls(), 2);
         assert_eq!(applied.take_secret_reads(), StoreReadSet::None);
 
@@ -739,10 +902,11 @@ mod tests {
 
     #[test]
     fn a_bake_deferral_keeps_its_warning_class_across_the_envelope() {
-        for warning in [false, true] {
+        for (warning, fact) in [(false, false), (true, false), (false, true)] {
             let error = DataError::DeferredAtBake {
                 message: "deferred call".into(),
                 warning,
+                fact,
             };
             assert_eq!(error_from(&error_json(&error)), error);
         }
@@ -965,5 +1129,63 @@ mod tests {
         );
         assert_eq!(unbase64(&base64(b"hello, turn")).unwrap(), b"hello, turn");
         assert_eq!(unbase64("!!"), None);
+    }
+
+    #[test]
+    fn binary_framed_value_and_legacy_base64_value_round_trip_identically() {
+        let payload = Value::list(
+            (0..256)
+                .map(|i| Value::str(&format!("note-{i}: payload text for envelope parity")))
+                .collect(),
+        );
+        let mut local = Store::new("secret.keep a", []);
+        local.set("a", "v").unwrap();
+        let outcome = encode(
+            Ok(Answer::Now(payload.clone())),
+            &mut local,
+            vec!["hi".into()],
+        );
+        let Outcome::Response(ref r) = outcome else {
+            panic!("expected response outcome");
+        };
+        assert!(
+            r.body.starts_with(&FRAMED_MAGIC),
+            "Answer::Now should use binary-framed EXBT envelope"
+        );
+        let mut live = Store::new("secret.keep a", []);
+        let mut logs = Vec::new();
+        let decoded = apply(outcome, &mut live, &mut logs).unwrap();
+        assert_eq!(decoded, Answer::Now(payload.clone()));
+        assert_eq!(live.get("a"), Some("v"));
+        assert_eq!(logs, vec!["hi"]);
+
+        let legacy = Outcome::Response(Response {
+            status: 200,
+            headers: vec![(HEADER.0.into(), HEADER.1.into())],
+            body: json!({
+                "turn": 1,
+                "reads": 0,
+                "secret_reads": [],
+                "draws": 0,
+                "facts": 0,
+                "clocks": 0,
+                "native_calls": 0,
+                "topics": [],
+                "announced": [],
+                "stand": false,
+                "continued": null,
+                "synced": 0,
+                "writes": [],
+                "logs": [],
+                "value": base64(&payload.to_bytes()),
+            })
+            .to_string()
+            .into_bytes(),
+        });
+        let mut live2 = Store::new("secret.keep a", []);
+        assert_eq!(
+            apply(legacy, &mut live2, &mut Vec::new()).unwrap(),
+            Answer::Now(payload)
+        );
     }
 }

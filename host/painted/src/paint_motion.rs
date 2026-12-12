@@ -47,6 +47,54 @@ impl<D: DataSource> Host<D> {
         exact_kernel::clip::ClipPath::from_motion(&clip)
     }
 
+    /// A node's `transform` while a transition or `@keyframes` move it
+    /// (LLP 1055.000 D5); `None` paints the row.
+    pub fn presented_transform(&self, id: ViewId) -> Option<exact_motion::TransformValue> {
+        let key = self.runner.kernel().node(id)?.key;
+        self.engine.presented_transform(motion_node(key))
+    }
+
+    /// A box's presented CSS `transform` matrix: the motion engine's while a
+    /// transition or `@keyframes` move it, else the committed style row.
+    pub(crate) fn presented_box_transform(
+        &self,
+        node: &exact_kernel::NodeRef<'_>,
+    ) -> Option<exact_kernel::svg::transform::BoxTransform> {
+        if node.node_type.is_svg_element() {
+            return None;
+        }
+        if let Some(t) = self.engine.presented_transform(motion_node(node.key)) {
+            if t.is_none() {
+                return None;
+            }
+            return Some(exact_kernel::svg::transform::BoxTransform {
+                matrix: t.matrix_f64(),
+                singular: t.is_singular(),
+            });
+        }
+        crate::paint::Presented::box_transform(node.node_type, node.style)
+    }
+
+    /// An SVG element's presented 2D `transform` matrix while a transition or
+    /// `@keyframes` move it (`[0.0; 6]` when singular); `None` paints the row.
+    pub(crate) fn presented_svg_transform(
+        &self,
+        node: &exact_kernel::NodeRef<'_>,
+    ) -> Option<[f32; 6]> {
+        if !node.node_type.is_svg_element() {
+            return None;
+        }
+        self.engine
+            .presented_transform(motion_node(node.key))
+            .map(|t| {
+                if t.is_singular() {
+                    [0.0; 6]
+                } else {
+                    t.matrix_f32()
+                }
+            })
+    }
+
     /// Adopt a commit's paint, after its `motion_sync` set the rows.
     pub(super) fn sync_paint(&mut self, receipt: &CommitReceipt) {
         let _roles = self.runner.bind_roles(); // Its own (LLP 1121 stage 5).
@@ -80,6 +128,7 @@ impl<D: DataSource> Host<D> {
             if let Some(entry) = self.presented.get_mut(&view) {
                 if entry.svg[i].take().is_some() {
                     self.row_dirty.node(key);
+                    self.invalidate_svg_hit();
                 }
             }
         }
@@ -118,6 +167,7 @@ impl<D: DataSource> Host<D> {
             .resync_scheme(self.runner.kernel(), &mut self.engine, now, first);
         self.flow_damage.repaint();
         self.retire_paint(retired);
+        self.invalidate_svg_hit();
         self.present();
     }
 
@@ -166,6 +216,7 @@ impl<D: DataSource> Host<D> {
             first,
         ) {
             self.retire_paint(retired);
+            self.invalidate_svg_hit();
             self.present();
         }
         self.flow_damage.repaint();
@@ -187,6 +238,7 @@ impl<D: DataSource> Host<D> {
         ) {
             self.flow_damage.repaint();
             self.retire_paint(retired);
+            self.invalidate_svg_hit();
             self.present();
         }
     }
@@ -266,6 +318,7 @@ impl<D: DataSource> Host<D> {
         let base = self.unpresented(view);
         let entry = self.presented.entry(view).or_insert(base);
         entry.colors.set(property, value);
+        self.invalidate_svg_hit();
         true
     }
 
@@ -358,7 +411,15 @@ impl<D: DataSource> Host<D> {
         self.restated_motion = false;
         // Holds and commits both reconcile reader tracks before publishing.
         let epoch = self.lowered_epoch;
-        self.play_transitions();
+        // A transition or engine-sampled ancestor animation that kept held
+        // nodes from a reader layer has ended: before the frame, so that it
+        // presents the nodes that move.
+        if (self.awaited.iter()).any(|&(node, p)| !self.awaited_active(node, p)) {
+            self.relower(std::iter::empty());
+        }
+        if self.play_transitions() {
+            self.relower(std::iter::empty());
+        }
         let mut presented_changed = false;
         for p in self.engine.frame() {
             if self.present_flight(&p) {
@@ -369,14 +430,47 @@ impl<D: DataSource> Host<D> {
             let Some(view) = self.keys.get(&key).copied() else {
                 continue;
             };
+            if p.property == Property::Visibility {
+                let next = self.engine.presented_visibility(p.node).map(|x| {
+                    exact_kernel::motion::visibility_from_value(exact_motion::Value::scalar(x))
+                });
+                let was = self.presented.get(&view).and_then(|e| e.visibility);
+                if next != was {
+                    if let Some(vis) = next {
+                        let base = self.unpresented(view);
+                        self.presented.entry(view).or_insert(base).visibility = Some(vis);
+                    } else if let Some(entry) = self.presented.get_mut(&view) {
+                        entry.visibility = None;
+                    }
+                    self.row_dirty.inherited(key);
+                    self.flow_damage.repaint();
+                    self.visibility_generation = self.visibility_generation.wrapping_add(1);
+                    presented_changed = true;
+                }
+                continue;
+            }
             if p.property == Property::Height || self.presents_nothing(view, &p) {
                 continue;
             }
-            // A path's `d`, a `filter`, and a box's `clip-path` are read from
-            // the engine where they are painted.
+            // A path's `d`, a `filter`, a box's `clip-path`, and a `transform`
+            // are read from the engine where they are painted.
             if p.property.is_list() {
                 presented_changed = true;
                 self.row_dirty.moving(key);
+                if p.property == Property::Transform {
+                    let has_tf = self.engine.presented_transform(p.node).is_some();
+                    let entry_tf = self.presented.get(&view).is_some_and(|entry| {
+                        entry.scale != (1., 1.)
+                            || entry.translate != (0., 0.)
+                            || entry.translate_percent != (0., 0.)
+                            || entry.rotate != 0.
+                    });
+                    if has_tf || entry_tf {
+                        self.transformed_presented.insert(view);
+                    } else {
+                        self.transformed_presented.remove(&view);
+                    }
+                }
                 continue;
             }
             if Property::PAINT.contains(&p.property) {
@@ -390,8 +484,12 @@ impl<D: DataSource> Host<D> {
                 // A shape's first sample is its committed geometry, which the
                 // paint without one already shows; a repeat changes nothing.
                 let value = p.value.x as f32;
+                let changed = entry.svg[i] != Some(value);
                 presented_changed |= entry.svg[i].is_some_and(|was| was != value);
                 entry.svg[i] = Some(value);
+                if changed {
+                    self.invalidate_svg_hit();
+                }
                 continue;
             }
             presented_changed = true;
@@ -419,10 +517,12 @@ impl<D: DataSource> Host<D> {
                 p.property,
                 Property::Translate | Property::Scale | Property::Rotate
             ) {
+                let has_tf = self.engine.presented_transform(p.node).is_some();
                 if entry.scale == (1., 1.)
                     && entry.translate == (0., 0.)
                     && entry.translate_percent == (0., 0.)
                     && entry.rotate == 0.
+                    && !has_tf
                 {
                     self.transformed_presented.remove(&view);
                 } else {

@@ -119,9 +119,9 @@ final class OneColorInkIOSTests: XCTestCase {
         }
     }
 
-    /// On screen, Core Animation keeps a one-colour paragraph's layer in a store of one byte a pixel,
-    /// as it keeps a `UILabel`'s, and the layer has no mask
-    func testOnScreenTheParagraphsStoreIsOneByteAPixelWithNoMask() throws {
+    /// On screen, a one-colour paragraph's layer is drawn into a store whose format Core Animation chooses for
+    /// the drawing, and has no mask. The store's depth is the scroll render bench's to record.
+    func testOnScreenTheParagraphIsDrawnIntoAnAutomaticStoreWithNoMask() throws {
         guard let scene = hostedWindowScene() else {
             throw missing("scene", "Core Animation displays a layer only in a scene's window")
         }
@@ -139,13 +139,15 @@ final class OneColorInkIOSTests: XCTestCase {
         let node = try XCTUnwrap(p.views[2])
         p.paintVisibleText()
         p.textRasters.settleVisible([node])
-        let ink = try XCTUnwrap(node.textRasterLayer, "single-color ink uses coverage")
-        XCTAssertNil(ink.mask, "no mask")
+        let ink = try XCTUnwrap(node.textRasterLayer as? CoverageLayer, "single-color ink uses bare CoverageLayer")
+        XCTAssertNil(ink.delegate, "no child UIView")
+        XCTAssertTrue(node.subviews.isEmpty, "zero child UIViews on a plain text node")
         XCTAssertEqual(ink.contentsScale, window.screen.scale, "at the screen's pixels")
         ink.displayIfNeeded()
-        let view = try XCTUnwrap(ink.delegate as? CoverageImageView)
-        XCTAssertEqual(view.image?.cgImage?.bitsPerPixel, 8, "displayed coverage is one byte per pixel")
-        XCTAssertFalse(view.isUserInteractionEnabled)
+        XCTAssertEqual(ink.coverage?.mask.bitsPerPixel, 8, "its coverage is one byte a pixel")
+        XCTAssertNil(ink.mask, "drawn, not masked")
+        XCTAssertEqual(ink.contentsFormat, .automatic)
+        XCTAssertNotNil(ink.contents, "drawn into its store")
 
     }
 
@@ -157,14 +159,14 @@ final class OneColorInkIOSTests: XCTestCase {
         }
         let (_, window) = hosted("drawn-ink-axes", in: scene)
         defer { window.isHidden = true }
-        let view = CoverageImageView()
-        view.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
-        let drawing = TextDrawing("HH", size: 12, color: UIColor.black.cgColor, baseline: 11, frame: view.bounds, scale: window.screen.scale)
-        view.show(try XCTUnwrap(drawing.coverage()), scale: window.screen.scale)
-        window.rootViewController!.view.addSubview(view)
-        defer { view.removeFromSuperview() }
-        view.layoutIfNeeded()
-        view.layer.displayIfNeeded()
+        let layer = CoverageLayer()
+        layer.frame = CGRect(x: 0, y: 0, width: 40, height: 40)
+        let drawing = TextDrawing("HH", size: 12, color: UIColor.black.cgColor, baseline: 11, frame: layer.bounds, scale: window.screen.scale)
+        layer.contentsScale = window.screen.scale
+        layer.show(try XCTUnwrap(drawing.coverage()))
+        window.rootViewController!.view.layer.addSublayer(layer)
+        defer { layer.removeFromSuperlayer() }
+        layer.displayIfNeeded()
         let shot = try luminance(window)
         let width = Int(window.bounds.width)
         func inked(_ rows: Range<Int>) -> Int { rows.reduce(0) { total, y in total + (0..<40).filter { shot[y * width + $0] < 128 }.count } }
@@ -276,9 +278,8 @@ final class OneColorInkIOSTests: XCTestCase {
         XCTAssertGreaterThan(area.filter { abs(Int($0) - ground) > 40 }.count, 100, "the words show on the material")
     }
 
-    /// Each colour shows as it is: one sRGB colour at half its opacity is drawn by its layer and blends
-    /// with what is under it, and a wide colour, which Core Animation's one-byte store was seen to narrow,
-    /// is pixels in Display P3
+    /// Each colour shows as it is: one sRGB colour at half its opacity blends with what is under it, and
+    /// a Display P3 colour is drawn from the same one-byte coverage
     func testEachColourShowsAsItIs() throws {
         guard let scene = hostedWindowScene() else {
             throw missing("scene", "Core Animation displays a layer only in a scene's window")
@@ -299,9 +300,9 @@ final class OneColorInkIOSTests: XCTestCase {
         p.textRasters.settleVisible([2, 3].compactMap { p.views[$0] })
         let faint = try XCTUnwrap(p.views[2]?.textRasterLayer, "one sRGB colour: its coverage is shown")
         let wide = try XCTUnwrap(p.views[3]?.textRasterLayer)
-        let wideView = try XCTUnwrap(wide.delegate as? CoverageImageView)
-        XCTAssertEqual(wideView.coverage?.mask.bitsPerPixel, 8, "P3 uses the same coverage renderer")
-        XCTAssertEqual(wideView.coverage?.color, TextEngine.color(p.views[3]!.paragraphSpec().color).cgColor.copy(alpha: 1))
+        let wideLayer = try XCTUnwrap(wide as? CoverageLayer)
+        XCTAssertEqual(wideLayer.coverage?.mask.bitsPerPixel, 8, "P3 uses the same coverage renderer")
+        XCTAssertEqual(wideLayer.coverage?.color, TextEngine.color(p.views[3]!.paragraphSpec().color).cgColor.copy(alpha: 1))
         faint.displayIfNeeded()
         let shot = try rgba(window), width = Int(window.bounds.width)
         func count(_ rows: Range<Int>, _ match: (UInt8, UInt8, UInt8) -> Bool) -> Int {

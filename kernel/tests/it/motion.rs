@@ -324,7 +324,7 @@ fn height_transition_roundtrips_exwf_without_changing_previous_property_codes() 
             Property::D as usize,
             Property::Filter as usize
         ),
-        (27, 28, 29)
+        (28, 29, 30)
     );
     for (code, property) in Property::ALL
         .into_iter()
@@ -478,11 +478,11 @@ fn a_created_node_takes_its_style_without_a_transition() {
     let (_, mut engine, node) = boot(linear_all(1.0));
     assert!(engine.quiescent());
     let painted = engine.frame();
-    // The four; `transition: all` covers the colours too (LLP 1055.000
-    // D6), which the paint pass owns (LLP 1062 D2).
+    // The four compositor rows plus `visibility`; `transition: all` covers the
+    // colours too (LLP 1055.000 D6), which the paint pass owns (LLP 1062 D2).
     assert_eq!(
         painted.len(),
-        4,
+        5,
         "every animatable property is presented once"
     );
     assert_eq!(

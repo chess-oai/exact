@@ -1,0 +1,71 @@
+// AgentHeldMotionTests' Contract motion, which Core Animation plays and the
+// agent's clock holds (#3829): `show` mounts an entrance that rises 24 points
+// to its resting place, the same entrance on a box with a dashed border
+// (which macOS draws in `draw(_:)`), a box that grows from half its width,
+// the same growth on a box whose colour changes as it grows, a tile that
+// pulses to 55% opacity and a box mirrored top to bottom with a mark in its
+// top left corner; `still` switches them all off, as a Reduce Motion branch
+// does. Without the agent's clock, `paused` holds a half scale by an authored
+// pause, and `mixed` holds it beside a 40-point slide that runs. The dialog
+// is a sheet on macOS: the entrance again, and a box moved by a translate.
+keyframes rise
+  from translate="0px 24px"
+  to translate="0px 0px"
+
+keyframes grow
+  from scale=0.5
+  to scale=1
+
+keyframes tint
+  from background-color="#00ff00"
+  to background-color="#0000ff"
+
+keyframes pulse
+  0% opacity=1
+  50% opacity=0.55
+  100% opacity=1
+
+keyframes flip
+  from scale="1 -1"
+  to scale="1 -1"
+
+keyframes slide
+  from translate="40px 0px"
+  to translate="40px 0px"
+
+keyframes shrink
+  from scale=0.5
+  to scale=0.5
+
+keyframes slant
+  from transform="skewX(20deg) scaleY(1.2)"
+  to transform="none"
+
+component App
+  state shown = false
+  state still = false
+  action show
+    shown = not shown
+  action stop
+    still = true
+  view
+    column width="100%" height="100%" background-color="#ffffff"
+      button "Show" testId="show" press=show
+      button "Still" testId="still" press=stop
+      if shown
+        box testId="rest" position="absolute" left=0 right=0 bottom=100 height=0
+        box testId="note" position="absolute" left=16 bottom=100 width=100 height=20 animation=(still ? "none" : "rise 420ms linear both")
+        box testId="dash" position="absolute" left=140 bottom=100 width=100 height=20 background-color="#ff0000" border-width=1 border-style="dashed" border-color="#ff0000" animation=(still ? "none" : "rise 420ms linear both")
+        box testId="chip" position="absolute" left=264 bottom=100 width=100 height=20 background-color="#0000ff" animation=(still ? "none" : "grow 420ms linear both, tint 420ms linear both")
+        box testId="grow" width=100 height=20 animation=(still ? "none" : "grow 420ms linear both")
+        box testId="tile" width=44 height=44 background-color="#ede6ff" animation=(still ? "none" : "pulse 1400ms linear infinite")
+        box testId="flip" width=60 height=60 padding=10 animation=(still ? "none" : "flip 420ms linear both")
+          box testId="mark" width=20 height=20 background-color="#ff0000"
+        box testId="paused" width=100 height=20 animation="shrink 1s linear both paused"
+        box testId="mixed" width=100 height=20 animation="slide 1s linear infinite, shrink 1s linear both paused"
+        box testId="slant" position="absolute" left=200 top=280 width=100 height=60 background-color="#2563eb" transform-origin="0 0" animation=(still ? "none" : "slant 420ms linear both") press=stop
+      dialog id="sheet" width=240 height=100
+        if shown
+          box testId="sheet-rest" position="absolute" left=10 top=10 width=100 height=20
+          box testId="sheet-note" position="absolute" left=10 top=10 width=100 height=20 animation="rise 420ms linear both"
+          box testId="sheet-moved" position="absolute" left=10 top=10 width=100 height=20 translate="0px 24px"

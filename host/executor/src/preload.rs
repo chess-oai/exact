@@ -1188,7 +1188,7 @@ pub(super) fn serve_ready(state: &mut State) {
             reply: false,
         });
     }
-    if has_ready(state) {
+    if state.pumping == 0 && has_ready(state) {
         wake(state);
     }
 }
@@ -1434,7 +1434,7 @@ pub fn launch_fetch(
             .unwrap_or(DEFAULT_DEADLINE.as_millis() as u32),
         &abort,
     )?;
-    let fetch = reach::gate_fetch(host.endow(grants).fetch, request.reach);
+    let fetch = reach::gate_fetch(host.endow(grants).fetch, &request, None);
     let mut req = fetch_request(request, false);
     req.max_body = Some(cache::MAX_ENTRY);
     req.collected = true;

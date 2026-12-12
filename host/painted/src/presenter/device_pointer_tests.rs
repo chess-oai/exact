@@ -3,6 +3,9 @@
 use super::tests::{boot, facts, phone, width, READS};
 use super::*;
 
+const NONE: u8 = 0;
+const MOUSE: u8 = exact_runner::Preferences::EXTRA_FINE | exact_runner::Preferences::EXTRA_HOVER;
+
 #[test]
 fn fine_pointer_reports_drive_any_input_without_host_caching() {
     let source = r#"shape Media
@@ -41,7 +44,7 @@ component App
 
     // Present, absent, present commit once each; repeating a report commits once.
     let mut epoch = p.host().kernel().epoch();
-    assert_eq!(p.set_fine_pointer(true), (true, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (true, None));
     assert_eq!(p.host().kernel().epoch(), epoch + 1);
     assert_eq!(facts(&p), "coarse|none|true|true|hover|1");
     assert_eq!(
@@ -50,10 +53,10 @@ component App
     );
 
     epoch = p.host().kernel().epoch();
-    assert_eq!(p.set_fine_pointer(true), (false, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (false, None));
     assert_eq!(p.host().kernel().epoch(), epoch, "same report commits once");
 
-    assert_eq!(p.set_fine_pointer(false), (true, None));
+    assert_eq!(p.set_fine_pointer(NONE), (true, None));
     assert_eq!(p.host().kernel().epoch(), epoch + 1);
     assert_eq!(facts(&p), "coarse|none|true|false|none|1");
     assert_eq!(
@@ -62,7 +65,7 @@ component App
     );
 
     epoch = p.host().kernel().epoch();
-    assert_eq!(p.set_fine_pointer(true), (true, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (true, None));
     assert_eq!(p.host().kernel().epoch(), epoch + 1);
     assert_eq!(facts(&p), "coarse|none|true|true|hover|1");
 
@@ -81,32 +84,32 @@ component App
 
     // A report whose commit the plan refuses is not remembered on the host:
     // sending the same report again after the refusal clears commits once.
-    assert_eq!(p.set_fine_pointer(false), (true, None));
+    assert_eq!(p.set_fine_pointer(NONE), (true, None));
     assert_eq!(facts(&p), "coarse|none|true|false|none|1");
     p.host.runner_mut().act("setBlock", vec![]).unwrap();
     epoch = p.host().kernel().epoch();
-    let (committed, error) = p.set_fine_pointer(true);
+    let (committed, error) = p.set_fine_pointer(MOUSE);
     assert!(!committed && error.is_some(), "{error:?}");
     assert_eq!(p.host().kernel().epoch(), epoch);
     assert_eq!(facts(&p), "coarse|none|true|false|none|1");
 
     p.host.runner_mut().act("clearBlock", vec![]).unwrap();
     epoch = p.host().kernel().epoch();
-    assert_eq!(p.set_fine_pointer(true), (true, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (true, None));
     assert_eq!(p.host().kernel().epoch(), epoch + 1);
     assert_eq!(facts(&p), "coarse|none|true|true|hover|1");
 
     // Under the agent, neither a detach nor an attach report changes anything.
     p.agent = true;
     epoch = p.host().kernel().epoch();
-    assert_eq!(p.set_fine_pointer(false), (false, None));
+    assert_eq!(p.set_fine_pointer(NONE), (false, None));
     assert_eq!(p.host().kernel().epoch(), epoch);
     assert_eq!(facts(&p), "coarse|none|true|true|hover|1");
     p.agent = false;
-    assert_eq!(p.set_fine_pointer(false), (true, None));
+    assert_eq!(p.set_fine_pointer(NONE), (true, None));
     p.agent = true;
     epoch = p.host().kernel().epoch();
-    assert_eq!(p.set_fine_pointer(true), (false, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (false, None));
     assert_eq!(p.host().kernel().epoch(), epoch);
     assert_eq!(facts(&p), "coarse|none|true|false|none|1");
 
@@ -115,8 +118,8 @@ component App
     plain.agent = false;
     assert!(plain.set_device(&phone()).is_none());
     let plain_epoch = plain.host().kernel().epoch();
-    assert_eq!(plain.set_fine_pointer(true), (false, None));
-    assert_eq!(plain.set_fine_pointer(false), (false, None));
+    assert_eq!(plain.set_fine_pointer(MOUSE), (false, None));
+    assert_eq!(plain.set_fine_pointer(NONE), (false, None));
     assert_eq!(plain.host().kernel().epoch(), plain_epoch);
     assert_eq!(facts(&plain), "light false no-preference coarse none");
 }
@@ -160,7 +163,7 @@ component App
     assert!(p.set_device(&phone()).is_none());
     assert_eq!(facts(&p), "coarse|none|true|false|none");
     let epoch = p.host().kernel().epoch();
-    assert_eq!(p.set_fine_pointer(true), (false, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (false, None));
     assert_eq!(p.host().kernel().epoch(), epoch);
     assert_eq!(facts(&p), "coarse|none|true|false|none");
 }
@@ -180,7 +183,7 @@ component App
     let mut p = boot(source);
     p.agent = false;
     assert!(p.set_device(&phone()).is_none());
-    assert_eq!(p.set_fine_pointer(true), (true, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (true, None));
     assert_eq!(facts(&p), "false|true|hover|1");
 
     // While stopped, the mouse went and "remove animations" came on.
@@ -188,14 +191,14 @@ component App
         reduced_motion: true,
         ..phone()
     };
-    assert_eq!(p.set_fine_pointer(false), (true, None));
+    assert_eq!(p.set_fine_pointer(NONE), (true, None));
     assert!(p.set_device(&reduced).is_none());
-    assert_eq!(p.set_fine_pointer(false), (false, None));
+    assert_eq!(p.set_fine_pointer(NONE), (false, None));
     assert_eq!(facts(&p), "true|false|none|1");
 
     // While stopped, a mouse came and "remove animations" went off.
     assert!(p.set_device(&phone()).is_none());
-    assert_eq!(p.set_fine_pointer(true), (true, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (true, None));
     assert_eq!(facts(&p), "false|true|hover|1");
 
     // While running with a mouse connected, "remove animations" is refused;
@@ -203,14 +206,14 @@ component App
     assert!(p.set_device(&reduced).is_some());
     assert_eq!(facts(&p), "false|true|hover|1");
     p.dirty = false;
-    assert_eq!(p.set_fine_pointer(false), (true, None));
+    assert_eq!(p.set_fine_pointer(NONE), (true, None));
     assert!(p.dirty());
     assert!(p.host().runner().viewport().preferences.reduced_motion);
     assert_eq!(facts(&p), "true|false|none|1");
 
     // Symmetrically, plugging a mouse while "remove animations" is on is
     // refused, and turning "remove animations" off applies the mouse in one commit.
-    let (committed, error) = p.set_fine_pointer(true);
+    let (committed, error) = p.set_fine_pointer(MOUSE);
     assert!(!committed && error.is_some(), "{error:?}");
     assert_eq!(facts(&p), "true|false|none|1");
     assert!(p.set_device(&phone()).is_none());
@@ -235,7 +238,7 @@ component App
     let mut p = boot(source);
     p.agent = false;
     assert!(p.set_device(&phone()).is_none());
-    assert_eq!(p.set_fine_pointer(true), (true, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (true, None));
     assert_eq!(facts(&p), "light|no-preference|false|true|hover|1");
 
     // Plan refuses reduced motion while a mouse is attached.
@@ -258,7 +261,7 @@ component App
     assert_eq!(facts(&p), "dark|more|false|true|hover|1");
 
     // Unplugging the mouse lands the refused reduced-motion update without wiping the active pins.
-    assert_eq!(p.set_fine_pointer(false), (true, None));
+    assert_eq!(p.set_fine_pointer(NONE), (true, None));
     assert!(p.dark());
     assert_eq!(facts(&p), "dark|more|true|false|none|1");
 
@@ -267,7 +270,7 @@ component App
     let mut p2 = boot(source);
     p2.agent = false;
     assert!(p2.set_device(&phone()).is_none());
-    assert_eq!(p2.set_fine_pointer(true), (true, None));
+    assert_eq!(p2.set_fine_pointer(MOUSE), (true, None));
     p2.set_development(Some("http://127.0.0.1:9/".into()), Some("plan-pin2".into()));
     p2.dev.as_mut().unwrap().link.as_mut().unwrap().frames = vec![json!({
         "kind": "pin",
@@ -280,7 +283,7 @@ component App
     assert!(p2.set_device(&reduced).is_some());
     assert!(p2.dark());
     assert_eq!(facts(&p2), "dark|more|false|true|hover|1");
-    assert_eq!(p2.set_fine_pointer(false), (true, None));
+    assert_eq!(p2.set_fine_pointer(NONE), (true, None));
     assert!(p2.dark());
     assert_eq!(facts(&p2), "dark|more|true|false|none|1");
 
@@ -289,7 +292,7 @@ component App
     let mut p3 = boot(source);
     p3.agent = false;
     assert!(p3.set_device(&phone()).is_none());
-    assert_eq!(p3.set_fine_pointer(true), (true, None));
+    assert_eq!(p3.set_fine_pointer(MOUSE), (true, None));
     assert!(!p3.dark());
     let dark_reduced = Device {
         night: true,
@@ -299,7 +302,7 @@ component App
     assert!(p3.set_device(&dark_reduced).is_some());
     assert!(!p3.dark());
     assert_eq!(facts(&p3), "light|no-preference|false|true|hover|1");
-    assert_eq!(p3.set_fine_pointer(false), (true, None));
+    assert_eq!(p3.set_fine_pointer(NONE), (true, None));
     assert!(p3.dark());
     assert_eq!(facts(&p3), "dark|no-preference|true|false|none|1");
 }
@@ -331,7 +334,7 @@ component App
     split.agent = false;
     assert!(split.set_device(&phone()).is_none());
     assert_eq!(facts(&split), "coarse|false|none|false");
-    assert_eq!(split.set_fine_pointer(true), (true, None));
+    assert_eq!(split.set_fine_pointer(MOUSE), (true, None));
     assert!(
         crate::launch_marks::items(&split.host().runner().outstanding())
             .contains(&"oneShots:noteHover".to_string()),
@@ -345,13 +348,10 @@ component App
     // so anyHover stays "none" and the hover task is never armed or fired.
     let mut atomic = boot(source);
     atomic.agent = false;
-    assert_eq!(
-        atomic.set_device_with_pointer(&phone(), false),
-        (true, None)
-    );
+    assert_eq!(atomic.set_device_with_pointer(&phone(), NONE), (true, None));
     assert_eq!(facts(&atomic), "coarse|false|none|false");
     let epoch = atomic.host().kernel().epoch();
-    assert_eq!(atomic.set_device_with_pointer(&tv, true), (true, None));
+    assert_eq!(atomic.set_device_with_pointer(&tv, MOUSE), (true, None));
     assert_eq!(atomic.host().kernel().epoch(), epoch + 1);
     assert!(
         !crate::launch_marks::items(&atomic.host().runner().outstanding())
@@ -373,7 +373,7 @@ component App
     text `${media.pointer}|${media.anyHover}|${guard}` testId="facts"
 "#;
     let mut config = crate::app::Config::from_env(&crate::test_plan(guarded), "{}");
-    config.preferences = Some(phone().launch_preferences(false, false));
+    config.preferences = Some(phone().launch_preferences(NONE, false));
     let (mut no_hover, error) = crate::app::boot_presenter_with_painter::<()>(
         &mut config,
         (400., 500.),
@@ -383,15 +383,15 @@ component App
     assert!(error.is_none(), "{error:?}");
     no_hover.agent = false;
     assert_eq!(
-        no_hover.set_device_with_pointer(&phone(), false),
+        no_hover.set_device_with_pointer(&phone(), NONE),
         (true, None)
     );
-    assert_eq!(no_hover.set_device_with_pointer(&tv, true), (true, None));
+    assert_eq!(no_hover.set_device_with_pointer(&tv, MOUSE), (true, None));
     assert_eq!(facts(&no_hover), "none|none|1");
 
     // Unchanged device with unchanged pointer commits nothing.
     let tv_epoch = atomic.host().kernel().epoch();
-    assert_eq!(atomic.set_device_with_pointer(&tv, true), (false, None));
+    assert_eq!(atomic.set_device_with_pointer(&tv, MOUSE), (false, None));
     assert_eq!(atomic.host().kernel().epoch(), tv_epoch);
 
     // Booted in TV mode with a mouse suppressed (fine_pointer=false), a pointer-only update
@@ -399,17 +399,14 @@ component App
     // transitions directly to phone + mouse in one commit (headless TV -> phone wake).
     let mut tv_to_phone = boot(source);
     tv_to_phone.agent = false;
-    assert_eq!(
-        tv_to_phone.set_device_with_pointer(&tv, false),
-        (true, None)
-    );
+    assert_eq!(tv_to_phone.set_device_with_pointer(&tv, NONE), (true, None));
     assert_eq!(facts(&tv_to_phone), "none|false|none|false");
     let tv_only_epoch = tv_to_phone.host().kernel().epoch();
-    assert_eq!(tv_to_phone.set_fine_pointer(true), (false, None));
+    assert_eq!(tv_to_phone.set_fine_pointer(MOUSE), (false, None));
     assert_eq!(tv_to_phone.host().kernel().epoch(), tv_only_epoch);
     assert_eq!(facts(&tv_to_phone), "none|false|none|false");
     assert_eq!(
-        tv_to_phone.set_device_with_pointer(&phone(), true),
+        tv_to_phone.set_device_with_pointer(&phone(), MOUSE),
         (true, None)
     );
     assert_eq!(tv_to_phone.host().kernel().epoch(), tv_only_epoch + 1);
@@ -438,11 +435,11 @@ component App
     assert!(p.set_device(&phone()).is_none());
     assert_eq!(width(&p, "b"), 100.);
     p.host.runner_mut().act("arm", vec![]).unwrap();
-    let (committed, error) = p.set_fine_pointer(true);
+    let (committed, error) = p.set_fine_pointer(MOUSE);
     assert!(committed, "{error:?}");
     assert!(error.is_some(), "the resize handler fails at the new width");
     assert_eq!(width(&p, "b"), 200.);
-    assert_eq!(p.set_fine_pointer(true), (false, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (false, None));
 }
 
 #[test]
@@ -461,8 +458,8 @@ fn a_fine_pointer_report_no_reader_takes_does_no_commit_work() {
     assert!(p.set_device(&phone()).is_none());
     let epoch = p.host().kernel().epoch();
     let w = p.host().runner().slot("w").cloned();
-    assert_eq!(p.set_fine_pointer(true), (false, None));
-    assert_eq!(p.set_fine_pointer(false), (false, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (false, None));
+    assert_eq!(p.set_fine_pointer(NONE), (false, None));
     assert_eq!(p.host().kernel().epoch(), epoch);
     assert_eq!(p.host().runner().slot("w").cloned(), w);
 }
@@ -497,7 +494,7 @@ component App
         let mut p = boot(source);
         p.agent = false;
         assert!(p.set_device(&phone()).is_none());
-        assert_eq!(p.set_fine_pointer(true), (true, None));
+        assert_eq!(p.set_fine_pointer(MOUSE), (true, None));
         assert_eq!(facts(&p), "coarse|true|true|hover|1");
         if let Some(action) = refusal {
             p.host.runner_mut().act(action, vec![]).unwrap();
@@ -509,8 +506,8 @@ component App
         assert_eq!(facts(&p), "none|false|false|none|1", "{refusal:?}");
         // Mouse attach/detach reports while on a television commit nothing.
         let tv_epoch = p.host().kernel().epoch();
-        assert_eq!(p.set_fine_pointer(false), (false, None));
-        assert_eq!(p.set_fine_pointer(true), (false, None));
+        assert_eq!(p.set_fine_pointer(NONE), (false, None));
+        assert_eq!(p.set_fine_pointer(MOUSE), (false, None));
         assert_eq!(p.host().kernel().epoch(), tv_epoch);
         assert_eq!(facts(&p), "none|false|false|none|1", "{refusal:?}");
         // Back to the phone with the mouse still connected: one commit restores
@@ -529,7 +526,7 @@ component App
         p.agent = false;
         p.host.runner_mut().act(refusal, vec![]).unwrap();
         let epoch = p.host().kernel().epoch();
-        assert_eq!(p.set_fine_pointer(true), (false, None));
+        assert_eq!(p.set_fine_pointer(MOUSE), (false, None));
         assert_eq!(p.host().kernel().epoch(), epoch);
         assert!(p.set_device(&device).is_none(), "{refusal}");
         assert_eq!(p.host().kernel().epoch(), epoch + 1, "{refusal}");
@@ -549,7 +546,7 @@ component App
         .is_none());
     assert_eq!(facts(&bare), "none|false|false|none|1");
     let epoch = bare.host().kernel().epoch();
-    assert_eq!(bare.set_fine_pointer(true), (false, None));
+    assert_eq!(bare.set_fine_pointer(MOUSE), (false, None));
     assert_eq!(bare.host().kernel().epoch(), epoch);
     assert_eq!(facts(&bare), "none|false|false|none|1");
 }
@@ -588,16 +585,16 @@ component App
 
     // Unchanged pointer callback (e.g. onStart or unrelated device) commits nothing and keeps the pin.
     let epoch = p.host().kernel().epoch();
-    assert_eq!(p.set_fine_pointer(false), (false, None));
+    assert_eq!(p.set_fine_pointer(NONE), (false, None));
     assert_eq!(p.host().kernel().epoch(), epoch);
     assert!(p.dark());
     assert_eq!(facts(&p), "dark|more|true|false|none");
 
     // Attaching and detaching a mouse updates only anyPointer/anyHover while keeping the pin.
-    assert_eq!(p.set_fine_pointer(true), (true, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (true, None));
     assert!(p.dark());
     assert_eq!(facts(&p), "dark|more|true|true|hover");
-    assert_eq!(p.set_fine_pointer(false), (true, None));
+    assert_eq!(p.set_fine_pointer(NONE), (true, None));
     assert!(p.dark());
     assert_eq!(facts(&p), "dark|more|true|false|none");
 
@@ -609,7 +606,7 @@ component App
     assert!(plain.dark());
     assert_eq!(facts(&plain), "dark false more coarse none");
     let plain_epoch = plain.host().kernel().epoch();
-    for present in [false, true, false] {
+    for present in [NONE, MOUSE, NONE] {
         assert_eq!(plain.set_fine_pointer(present), (false, None));
         assert_eq!(plain.host().kernel().epoch(), plain_epoch);
         assert!(plain.dark());
@@ -648,7 +645,7 @@ component App
     // switching to light phone mode with a mouse attached keeps all pinned values in runner and painter.
     let mut p = boot(source);
     p.agent = false;
-    assert_eq!(p.set_device_with_pointer(&tv, false), (true, None));
+    assert_eq!(p.set_device_with_pointer(&tv, NONE), (true, None));
     assert!(!p.dark());
     assert_eq!(facts(&p), "light|no-preference|false|false|none");
     send_pin(
@@ -659,7 +656,7 @@ component App
     assert_eq!(p.host().runner().root_font_size(), 20.0);
     assert_eq!(facts(&p), "dark|more|false|false|none");
 
-    assert_eq!(p.set_device_with_pointer(&phone(), true), (true, None));
+    assert_eq!(p.set_device_with_pointer(&phone(), MOUSE), (true, None));
     assert!(
         p.dark(),
         "painter keeps pinned dark scheme across full device report"
@@ -676,7 +673,7 @@ component App
         ..phone()
     };
     assert_eq!(
-        p.set_device_with_pointer(&light_high_contrast, true),
+        p.set_device_with_pointer(&light_high_contrast, MOUSE),
         (true, None)
     );
     assert!(p.dark());
@@ -686,7 +683,7 @@ component App
     send_pin(&mut p, serde_json::Value::Null);
     assert!(!p.dark());
     assert_eq!(facts(&p), "light|no-preference|true|true|hover");
-    assert_eq!(p.set_device_with_pointer(&phone(), false), (true, None));
+    assert_eq!(p.set_device_with_pointer(&phone(), NONE), (true, None));
     assert!(!p.dark());
     assert_eq!(facts(&p), "light|no-preference|true|false|none");
 }
@@ -726,14 +723,14 @@ component App
     // follow-up preference commit when set_fine_pointer and set_device sync the same readings.
     let (mut p, error) = boot_with_prefs(
         phone_mouse_plan,
-        Some(phone().launch_preferences(true, false)),
+        Some(phone().launch_preferences(MOUSE, false)),
     )
     .unwrap();
     assert!(error.is_none(), "{error:?}");
     p.agent = false;
     assert_eq!(facts(&p), "coarse|true|true|hover|1");
     let epoch = p.host().kernel().epoch();
-    assert_eq!(p.set_fine_pointer(true), (false, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (false, None));
     assert!(p.set_device(&phone()).is_none());
     assert_eq!(p.host().kernel().epoch(), epoch);
     assert_eq!(facts(&p), "coarse|true|true|hover|1");
@@ -758,7 +755,7 @@ component App
         bold_text: true,
         ..phone()
     };
-    let launch_prefs = configured_phone.launch_preferences(false, false);
+    let launch_prefs = configured_phone.launch_preferences(NONE, false);
     assert!(launch_prefs.reduced_motion);
     assert!(launch_prefs.dark);
     assert_eq!(launch_prefs.contrast, exact_runner::Contrast::More);
@@ -770,7 +767,7 @@ component App
     assert_eq!(facts(&p_reduced), "coarse|true|dark|more|1");
     let epoch = p_reduced.host().kernel().epoch();
     assert_eq!(
-        p_reduced.set_device_with_pointer(&configured_phone, false),
+        p_reduced.set_device_with_pointer(&configured_phone, NONE),
         (true, None)
     );
     assert_eq!(p_reduced.host().kernel().epoch(), epoch);
@@ -791,12 +788,13 @@ component App
         touch: false,
         ..phone()
     };
-    let (p_tv, error) = boot_with_prefs(tv_plan, Some(tv.launch_preferences(true, false))).unwrap();
+    let (p_tv, error) =
+        boot_with_prefs(tv_plan, Some(tv.launch_preferences(MOUSE, false))).unwrap();
     assert!(error.is_none(), "{error:?}");
     assert_eq!(facts(&p_tv), "none|false|none|1");
 
     // Phone without mouse and agent launches both suppress secondary input at first settlement.
-    let phone_no_mouse = phone().launch_preferences(false, false);
+    let phone_no_mouse = phone().launch_preferences(NONE, false);
     assert_eq!(
         (
             phone_no_mouse.pointer,
@@ -805,7 +803,7 @@ component App
         ),
         (exact_runner::Pointer::Coarse, exact_runner::Hover::None, 0)
     );
-    let agent_with_mouse = phone().launch_preferences(true, true);
+    let agent_with_mouse = phone().launch_preferences(MOUSE, true);
     assert_eq!(
         (
             agent_with_mouse.pointer,
@@ -896,13 +894,13 @@ component App
     // Refused dark switch retried on mouse detach: newly mounted animation also starts in dark.
     let mut retry = boot(source);
     retry.agent = false;
-    assert_eq!(retry.set_device_with_pointer(&phone(), true), (true, None));
+    assert_eq!(retry.set_device_with_pointer(&phone(), MOUSE), (true, None));
     retry.frame();
     retry.host.runner_mut().act("armBlock", vec![]).unwrap();
     assert!(retry.set_device(&dark).is_some());
     assert!(!retry.dark());
     assert_eq!(facts(&retry), "light|true|1");
-    assert_eq!(retry.set_fine_pointer(false), (true, None));
+    assert_eq!(retry.set_fine_pointer(NONE), (true, None));
     assert!(retry.dark());
     assert_eq!(facts(&retry), "dark|false|1");
     assert_eq!(
@@ -980,7 +978,7 @@ component App
             ..phone()
         };
         let mut config = crate::app::Config::from_env(&crate::test_plan(source), "{}");
-        config.preferences = Some(dev.launch_preferences(false, false));
+        config.preferences = Some(dev.launch_preferences(NONE, false));
         let (mut p, error) = crate::app::boot_presenter_with_painter::<SavedScheme>(
             &mut config,
             (200., 200.),
@@ -1051,7 +1049,7 @@ component App
 
     let mut p = boot(source);
     p.agent = false;
-    assert_eq!(p.set_device_with_pointer(&portrait, true), (true, None));
+    assert_eq!(p.set_device_with_pointer(&portrait, MOUSE), (true, None));
     assert_eq!(facts(&p), "no-preference|portrait-primary|true|1");
 
     // Request a high-contrast pin (refused while mouse attached), rotate (refused), clear pin, unplug mouse.
@@ -1062,7 +1060,7 @@ component App
     send_pin(&mut p, 2, serde_json::Value::Null);
     assert_eq!(facts(&p), "no-preference|portrait-primary|true|1");
 
-    assert_eq!(p.set_fine_pointer(false), (true, None));
+    assert_eq!(p.set_fine_pointer(NONE), (true, None));
     assert_eq!(
         facts(&p),
         "no-preference|landscape-primary|false|1",
@@ -1072,10 +1070,10 @@ component App
     // If the contrast pin is still held when the mouse unplugs, the held pin applies at retry time.
     let mut held = boot(source);
     held.agent = false;
-    assert_eq!(held.set_device_with_pointer(&portrait, true), (true, None));
+    assert_eq!(held.set_device_with_pointer(&portrait, MOUSE), (true, None));
     send_pin(&mut held, 1, json!({"contrast": "more"}));
     assert!(held.set_device(&landscape).is_some());
-    assert_eq!(held.set_fine_pointer(false), (true, None));
+    assert_eq!(held.set_fine_pointer(NONE), (true, None));
     assert_eq!(
         facts(&held),
         "more|landscape-primary|false|1",
@@ -1118,13 +1116,13 @@ component App
     // then unplug mouse so both landscape orientation and the held contrast pin succeed.
     let mut p = boot(source);
     p.agent = false;
-    assert_eq!(p.set_device_with_pointer(&portrait, true), (true, None));
+    assert_eq!(p.set_device_with_pointer(&portrait, MOUSE), (true, None));
     assert_eq!(facts(&p), "light|no-preference|portrait-primary|true|1");
     assert!(p.set_device(&landscape).is_some());
     assert_eq!(facts(&p), "light|no-preference|portrait-primary|true|1");
     send_pin(&mut p, 1, json!({"contrast": "more"}));
     assert_eq!(facts(&p), "light|no-preference|portrait-primary|true|1");
-    assert_eq!(p.set_fine_pointer(false), (true, None));
+    assert_eq!(p.set_fine_pointer(NONE), (true, None));
     assert_eq!(
         facts(&p),
         "light|more|landscape-primary|false|1",
@@ -1134,10 +1132,10 @@ component App
     // Same sequence with both scheme and contrast pins requested after the refused rotation.
     let mut both = boot(source);
     both.agent = false;
-    assert_eq!(both.set_device_with_pointer(&portrait, true), (true, None));
+    assert_eq!(both.set_device_with_pointer(&portrait, MOUSE), (true, None));
     assert!(both.set_device(&landscape).is_some());
     send_pin(&mut both, 1, json!({"scheme": "dark", "contrast": "more"}));
-    assert_eq!(both.set_fine_pointer(false), (true, None));
+    assert_eq!(both.set_fine_pointer(NONE), (true, None));
     assert!(both.dark());
     assert_eq!(
         facts(&both),
@@ -1157,13 +1155,10 @@ component App
 "#;
     let mut clean = boot(always_refuse_contrast);
     clean.agent = false;
-    assert_eq!(
-        clean.set_device_with_pointer(&portrait, false),
-        (true, None)
-    );
+    assert_eq!(clean.set_device_with_pointer(&portrait, NONE), (true, None));
     send_pin(&mut clean, 1, json!({"contrast": "more"}));
     assert_eq!(facts(&clean), "no-preference|false|1");
-    assert_eq!(clean.set_fine_pointer(true), (true, None));
+    assert_eq!(clean.set_fine_pointer(MOUSE), (true, None));
     assert_eq!(facts(&clean), "no-preference|true|1");
 }
 
@@ -1214,7 +1209,7 @@ component App
     let mut p = boot(source);
     p.agent = false;
     p.set_live_clock(Some(Rc::new(move || read.get())));
-    assert_eq!(p.set_device_with_pointer(&portrait, false), (true, None));
+    assert_eq!(p.set_device_with_pointer(&portrait, NONE), (true, None));
     p.frame();
     wall.set(1000.0);
     p.tick(1000.0);
@@ -1223,7 +1218,7 @@ component App
     assert_eq!(opacity_of(&p, "hover_box"), 0.0);
 
     wall.set(9000.0);
-    assert_eq!(p.set_fine_pointer(true), (true, None));
+    assert_eq!(p.set_fine_pointer(MOUSE), (true, None));
     assert_eq!(p.host().now(), 9000.0);
     p.tick(9000.0);
     assert!(
@@ -1252,7 +1247,7 @@ component App
     combined.agent = false;
     combined.set_live_clock(Some(Rc::new(move || read.get())));
     assert_eq!(
-        combined.set_device_with_pointer(&portrait, false),
+        combined.set_device_with_pointer(&portrait, NONE),
         (true, None)
     );
     combined.frame();
@@ -1263,7 +1258,7 @@ component App
 
     wall.set(9000.0);
     assert_eq!(
-        combined.set_device_with_pointer(&landscape_dark, true),
+        combined.set_device_with_pointer(&landscape_dark, MOUSE),
         (true, None)
     );
     assert_eq!(combined.host().now(), 9000.0);
@@ -1302,7 +1297,7 @@ component App
     presented.presents_pictures(true);
     presented.set_live_clock(Some(Rc::new(move || read.get())));
     assert_eq!(
-        presented.set_device_with_pointer(&portrait, false),
+        presented.set_device_with_pointer(&portrait, NONE),
         (true, None)
     );
     let first = presented.picture_carried();
@@ -1313,7 +1308,7 @@ component App
     presented.frame();
 
     wall.set(9000.0);
-    assert_eq!(presented.set_fine_pointer(true), (true, None));
+    assert_eq!(presented.set_fine_pointer(MOUSE), (true, None));
     wall.set(9016.0);
     assert_eq!(presented.reader_clock(9016.0, true, true), None);
     assert!(
@@ -1338,14 +1333,11 @@ component App
     let mut plain = boot("component App\n  view\n    text \"plain\" testId=\"facts\"\n");
     plain.agent = false;
     plain.set_live_clock(Some(Rc::new(move || read.get())));
-    assert_eq!(
-        plain.set_device_with_pointer(&portrait, false),
-        (true, None)
-    );
+    assert_eq!(plain.set_device_with_pointer(&portrait, NONE), (true, None));
     plain.frame();
     wall.set(1000.0);
     plain.tick(1000.0);
     wall.set(9000.0);
-    assert_eq!(plain.set_fine_pointer(true), (false, None));
+    assert_eq!(plain.set_fine_pointer(MOUSE), (false, None));
     assert_eq!(plain.host().now(), 1000.0);
 }

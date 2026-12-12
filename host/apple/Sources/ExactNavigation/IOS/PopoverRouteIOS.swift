@@ -8,6 +8,15 @@
 import ExactKit
 import UIKit
 
+extension ModalHost {
+    func popoverBlock(for routeID: UInt32, size: CGSize) -> HostBlock? {
+        guard layers.contains(where: { $0.route.id == routeID && $0.popover != nil && $0.controller.preferredContentSize != .zero }) else { return nil }
+        // The authored dimensions request the outer popover size. Fill the allocation UIKit grants after clearance so
+        // the same dimensions cannot push the route's scroller past the bottom of the presentation.
+        return HostBlock(width: .fill(size.width), height: .fill(size.height))
+    }
+}
+
 final class PopoverRoute: NSObject, UIPopoverPresentationControllerDelegate {
     private weak var hostRef: ModalHost?
     private var host: ModalHost? {

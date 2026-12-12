@@ -16,5 +16,6 @@
     ]
   },
   "artifacts": [],
+  "reader": true,
   "class": "exact.clipboard.ClipboardModule"
 }

@@ -609,6 +609,13 @@ pub fn namespace_refusal(capability: &str, prefix: &PathPrefix) -> Result<(), St
             "home-grant-whole: a line names a subtree of the home directory, such as `home:/.ssh`"
                 .into(),
         ),
+        [app, root, ..]
+            if app == "app:" && !matches!(root.as_str(), "data" | "cache" | "tmp") =>
+        {
+            Err(format!(
+                "unknown app:/ root `{root}`: an app:/ line names `app:/` or a path under `data`, `cache` or `tmp`"
+            ))
+        }
         [folder, ..]
             if matches!(
                 folder.as_str(),
@@ -1298,5 +1305,33 @@ mod tests {
         assert!(!set.permits(&Operation::EnvRead {
             name: "AWS_SECRET_ACCESS_KEY".into()
         }));
+    }
+
+    #[test]
+    fn app_namespace_admits_only_bare_root_and_data_cache_tmp() {
+        for ok in [
+            "fs.read app:/",
+            "fs.write app:/",
+            "fs.read app:/data",
+            "fs.read app:/data/notes.txt",
+            "fs.write app:/cache/img",
+            "sqlite.open app:/tmp/a.db",
+            "fs.read \"app:/data/a b\"",
+        ] {
+            assert!(GrantSet::parse(ok).is_ok(), "{ok} should parse");
+        }
+        for bad in [
+            "fs.read app:/secret",
+            "fs.write app:/notes",
+            "sqlite.open app:/blog.db",
+            "fs.read app:/Data",
+            "fs.read \"app:/secret/a b\"",
+        ] {
+            let err = GrantSet::parse(bad).unwrap_err();
+            assert!(
+                err.contains("unknown app:/ root"),
+                "{bad}: unexpected error {err}"
+            );
+        }
     }
 }

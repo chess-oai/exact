@@ -129,6 +129,10 @@ pub(crate) fn positioned(
                             | "right"
                             | "bottom"
                             | "left"
+                            | "inset"
+                            | "inset-inline"
+                            | "inset-inline-start"
+                            | "inset-inline-end"
                     )
             }) =>
         {

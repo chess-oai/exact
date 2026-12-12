@@ -1,4 +1,5 @@
 #if os(iOS)
+@testable import ExactCollections
 @testable import ExactKit
 import UIKit
 import XCTest
@@ -470,7 +471,11 @@ final class ReachIOSTests: XCTestCase {
             "bounds=\(vc.view.bounds) winSafe=\(localWindow.safeAreaInsets) vcSafe=\(vc.view.safeAreaInsets) bar=\(nav.navigationBar.frame)"
         }) {
             localWindow.layoutIfNeeded()
-            return vc.view.bounds.width > 100 && vc.view.safeAreaInsets.top > localWindow.safeAreaInsets.top + 10
+            // The split view may already sit below the window's top band.
+            // Compare the bar and safe area in the controller's coordinates.
+            let bar = nav.navigationBar.convert(nav.navigationBar.bounds, to: vc.view)
+            return vc.view.bounds.width > 100 && bar.height > 10
+                && abs(vc.view.safeAreaInsets.top - bar.maxY) < 1
         }
 
         p.viewport.frame = vc.view.bounds
@@ -589,6 +594,223 @@ final class ReachIOSTests: XCTestCase {
         let node = try XCTUnwrap(p.views[1]), scroll = try XCTUnwrap(node.scroll)
         XCTAssertEqual(node.convert(CGPoint.zero, to: root.view).y, y, accuracy: 0.5, "the box is where layout put it")
         return (node, scroll, root.view)
+    }
+
+    /// `NodePool.atRest(_:)` refuses to park rows whose inner scroller is running an authored smooth
+    /// scroll, follow-end animation, collection correction animation, or UIKit scroll animation.
+    func testNodePoolRejectsAnimatingInnerScrollers() throws {
+        func makePresenter() throws -> (UIWindow, Presenter, NodeView, ScrollView) {
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 400))
+            let host = UIViewController()
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            let p = Presenter()
+            host.view.addSubview(p.viewport)
+            p.viewport.frame = host.view.bounds
+            p.apply(wireBatch([
+                ["op": "collections", "items": [["view": 1, "revision": 1, "scrollSequence": 0, "count": 10,
+                    "totalExtent": 1200, "rows": [["view": 2, "root": 2, "epoch": 1]], "correction": NSNull()]]],
+                ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+                ["op": "create", "id": 2, "kind": "view", "style": [:]],
+                ["op": "create", "id": 3, "kind": "scroll", "style": ["overflow_x": "scroll", "overflow_y": "hidden"]],
+                ["op": "children", "id": 2, "ids": [3]],
+                ["op": "children", "id": 1, "ids": [2]],
+                ["op": "roots", "ids": [1]],
+                ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 400.0],
+                ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 320.0, "h": 120.0],
+                ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 320.0, "h": 120.0],
+                ["op": "content", "id": 1, "w": 320.0, "h": 1200.0],
+                ["op": "content", "id": 3, "w": 1000.0, "h": 120.0],
+            ]))
+            window.layoutIfNeeded()
+            let inner = try XCTUnwrap(p.views[3]), scroll = try XCTUnwrap(inner.scroll)
+            return (window, p, inner, scroll)
+        }
+        func retire(_ p: Presenter) {
+            p.apply(wireBatch([
+                ["op": "destroy", "id": 2],
+                ["op": "destroy", "id": 3],
+                ["op": "children", "id": 1, "ids": []],
+            ]))
+        }
+
+        let cases: [(String, (Presenter, NodeView, ScrollView) -> Void)] = [
+            ("authoredScrollAnimating", { _, inner, _ in inner.authoredScrollAnimating = true }),
+            ("followingEndAnimated", { _, inner, _ in inner.followingEndAnimated = true }),
+            ("collections.animating", { p, inner, _ in p.listHost.beginAnimation(inner.id, to: CGPoint(x: 200, y: 0)) }),
+            ("scrollsItself", { _, _, sv in
+                sv.setContentOffset(CGPoint(x: 200, y: 0), animated: true)
+                XCTAssertTrue(sv.scrollsItself, "animated setContentOffset must mark scrollsItself in a live window")
+            }),
+        ]
+        for (name, arm) in cases {
+            let (window, p, inner, sv) = try makePresenter()
+            defer { p.reset(); window.isHidden = true }
+            arm(p, inner, sv)
+            retire(p)
+            XCTAssertEqual(p.pool.parks, 0, "NodePool must not park an inner scroller while \(name) is active")
+        }
+
+        let (window, p, _, _) = try makePresenter()
+        defer { p.reset(); window.isHidden = true }
+        retire(p)
+        XCTAssertEqual(p.pool.parks, 1, "an inner scroller at rest still parks in NodePool")
+    }
+
+    /// `NodeView.recycleScroll()`, `ScrollView.resetForRecycle()`, and `ScrollInsetsIOS.release(_:)` clear
+    /// padding-edge masks, queued rewrites, non-D14 insets and adjustment behavior, and scroll-animation flags.
+    func testNodePoolRecycleScrollResetsPaddingRewriteNonD14InsetsAndAnimationFlags() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 400))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        let p = Presenter()
+        host.view.addSubview(p.viewport)
+        p.viewport.frame = host.view.bounds
+        defer { p.reset(); window.isHidden = true }
+
+        p.apply(wireBatch([
+            ["op": "collections", "items": [["view": 1, "revision": 1, "scrollSequence": 0, "count": 10,
+                "totalExtent": 1200, "rows": [["view": 2, "root": 2, "epoch": 1]], "correction": NSNull()]]],
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 2, "kind": "view", "style": [:]],
+            ["op": "create", "id": 3, "kind": "scroll", "style": ["overflow_x": "scroll", "overflow_y": "hidden", "border_width_top": 3,
+                                                                    "border_radius_top_left": 12]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 320.0, "h": 120.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 320.0, "h": 120.0],
+            ["op": "content", "id": 1, "w": 320.0, "h": 1200.0],
+            ["op": "content", "id": 3, "w": 1000.0, "h": 120.0],
+        ]))
+        let inner = try XCTUnwrap(p.views[3]), sv = try XCTUnwrap(inner.scroll)
+        inner.layer.displayIfNeeded()
+        // Verify `ScrollInsetsIOS.release` clears a queued layout rewrite on a D14-claimed scroller.
+        let wrote = ScrollInsetsIOS.write(sv, in: host.view, terms: .init(), rows: .init())
+        XCTAssertTrue(wrote)
+        sv.scheduleRewrite()
+        XCTAssertTrue(sv.isRewriteOwed)
+        ScrollInsetsIOS.release(sv)
+        XCTAssertFalse(sv.isRewriteOwed, "ScrollInsetsIOS.release must clear rewriteOwed")
+        XCTAssertFalse(sv.writtenWhole)
+
+        // Dirty non-D14 insets, adjustment behavior, padding clip, queued rewrite, and scroll-animation flags.
+        sv.contentInset = UIEdgeInsets(top: 12, left: 4, bottom: 8, right: 6)
+        sv.verticalScrollIndicatorInsets = UIEdgeInsets(top: 9, left: 0, bottom: 5, right: 0)
+        sv.horizontalScrollIndicatorInsets = UIEdgeInsets(top: 0, left: 7, bottom: 0, right: 3)
+        sv.contentInsetAdjustmentBehavior = .always
+        sv.automaticallyAdjustsScrollIndicatorInsets = false
+        sv.implicitRevealRoom = 24
+        // Its scroll view at the padding box, masked by an edge its layer can't say (one rounded corner)
+        XCTAssertTrue(sv.hasPaddingClip, "bordered scroll view carries a paddingClip mask")
+        XCTAssertEqual(sv.portInset.top, 3, accuracy: 0.5)
+        XCTAssertEqual(sv.paddingInset, .zero, "its indicators are inside the padding box already")
+        inner.followsEndAfterInteraction = true
+        inner.more.pendingScrollTransfer = true
+        inner.heldSize = CGSize(width: 1000, height: 120)
+        inner.toTopBegan = 42
+        inner.scrollWritten = 0x0F
+
+        // Retire into NodePool while at rest.
+        p.apply(wireBatch([
+            ["op": "collections", "items": [["view": 1, "revision": 2, "scrollSequence": 0, "count": 10,
+                "totalExtent": 1200, "rows": [], "correction": NSNull()]]],
+            ["op": "destroy", "id": 2],
+            ["op": "destroy", "id": 3],
+            ["op": "children", "id": 1, "ids": []],
+        ]))
+        XCTAssertEqual(p.pool.parks, 1)
+        XCTAssertFalse(sv.hasPaddingClip)
+        XCTAssertNil(sv.layer.mask)
+        XCTAssertEqual(sv.paddingInset, .zero)
+        XCTAssertEqual(sv.portInset, .zero, "a parked scroll view is at no padding box")
+        XCTAssertEqual(sv.layer.cornerRadius, 0)
+        XCTAssertFalse(sv.isRewriteOwed)
+        XCTAssertEqual(sv.contentInset, .zero)
+        XCTAssertEqual(sv.verticalScrollIndicatorInsets, .zero)
+        XCTAssertEqual(sv.horizontalScrollIndicatorInsets, .zero)
+        XCTAssertEqual(sv.contentInsetAdjustmentBehavior, .never)
+        XCTAssertTrue(sv.automaticallyAdjustsScrollIndicatorInsets)
+        XCTAssertEqual(sv.implicitRevealRoom, 0)
+        XCTAssertFalse(inner.followsEndAfterInteraction)
+        XCTAssertFalse(inner.followingEndAnimated)
+        XCTAssertFalse(inner.authoredScrollAnimating)
+        XCTAssertFalse(inner.extras?.pendingScrollTransfer ?? false)
+        XCTAssertNil(inner.heldSize)
+        XCTAssertNil(inner.toTopBegan)
+        XCTAssertNil(inner.scrollWritten)
+    }
+
+    /// Moving the scroll view off and back onto its padding box (`ScrollView.portInset`) inside
+    /// `placePreparedScroll(_:)` and `writeTerms()` must not synchronously fire a stale `rewrite?()` with the previous
+    /// `ScrollTerms` before `writeTermsInsets` runs; its indicators need no border inset at the padding box.
+    func testPaddingInsetDoesNotFireStaleRewriteDuringTermsReachSettlement() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 400))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.ordinaryBand = UIEdgeInsets(top: 60, left: 0, bottom: 0, right: 0)
+        defer { host.view.ordinaryBand = nil }
+        let p = Presenter()
+        host.view.addSubview(p.viewport)
+        p.viewport.frame = host.view.bounds
+        defer { p.reset(); window.isHidden = true }
+
+        func termsOp(reach: Double, reserved: Double?) -> [String: Any] {
+            ["op": "scrollTerms", "id": 1, "scrollTerms": [
+                "reach": [reach, 0.0, 0.0, 0.0],
+                "reserved": [reserved as Any? ?? NSNull(), NSNull(), NSNull(), NSNull()],
+                "keyboard": [0.0, 0.0, 0.0, 0.0],
+                "bandReaches": [true, true, true, true],
+                "container": [true, true, true, true],
+            ]]
+        }
+
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["overflow_y": "scroll", "border_width_top": 2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 60.0, "w": 300.0, "h": 240.0],
+            ["op": "content", "id": 1, "w": 300.0, "h": 1000.0],
+            termsOp(reach: 0, reserved: nil),
+        ]))
+        let node = try XCTUnwrap(p.views[1]), scroll = try XCTUnwrap(node.scroll)
+        XCTAssertEqual(scroll.portInset.top, 2, accuracy: 0.5)
+        XCTAssertEqual(scroll.paddingInset, .zero)
+        XCTAssertTrue(scroll.writtenWhole)
+
+        // 1. Batched `placePreparedScroll` -> `finishTerms` path (growing reach 0 -> 60 clears paddingInset).
+        var staleRewrites = 0
+        let previousBatchRewrite = scroll.rewrite
+        scroll.rewrite = { staleRewrites += 1; previousBatchRewrite?() }
+        p.apply(wireBatch([
+            ["op": "frame", "id": 1, "x": 0.0, "y": 60.0, "w": 300.0, "h": 240.0],
+            termsOp(reach: 60, reserved: 90),
+        ]))
+        XCTAssertEqual(staleRewrites, 0, "placePreparedScroll must suppress a stale rewrite before finishTerms")
+        XCTAssertEqual(scroll.portInset, .zero, "a reaching scroll view is at the border box")
+        XCTAssertEqual(scroll.adjustedContentInset.top, 90, accuracy: 0.5)
+
+        // 2. Direct `writeTerms()` path (shrinking reach 60 -> 0 restores paddingInset).
+        staleRewrites = 0
+        let previousDirectRewrite = scroll.rewrite
+        scroll.rewrite = { staleRewrites += 1; previousDirectRewrite?() }
+        node.more.scrollTerms = ScrollTerms(reach: [0, 0, 0, 0], reserved: [nil, nil, nil, nil],
+                                            keyboard: [0, 0, 0, 0], bandReaches: [true, true, true, true],
+                                            container: [true, true, true, true])
+        XCTAssertTrue(node.writeTerms())
+        XCTAssertEqual(staleRewrites, 0, "writeTerms must suppress a stale rewrite before writeTermsInsets")
+        XCTAssertEqual(scroll.portInset.top, 2, accuracy: 0.5)
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets.top, 0, accuracy: 0.5)
+
+        // 3. Standalone border change outside terms settlement still triggers `rewrite` immediately.
+        p.apply(wireBatch([
+            ["op": "style", "id": 1, "style": ["overflow_y": "scroll", "border_width_top": 6]],
+        ]))
+        XCTAssertEqual(scroll.portInset.top, 6, accuracy: 0.5)
+        XCTAssertEqual(scroll.frame.minY, 6, accuracy: 0.5, "a standalone border change moves the scroll view")
+        XCTAssertEqual(scroll.verticalScrollIndicatorInsets.top, 0, accuracy: 0.5)
     }
 }
 

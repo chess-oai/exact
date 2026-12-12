@@ -257,6 +257,50 @@ fn field_ranges_read_the_presented_viewport_only_while_the_field_is_live() {
         answer
     );
     assert_eq!(reader.calls.get(), 2);
+    // Plain text input types reach the host; masked, numeric and non-text inputs are refused.
+    for (input_type, allowed) in [
+        ("text", true),
+        ("search", true),
+        ("email", true),
+        ("url", true),
+        ("tel", true),
+        ("password", false),
+        ("number", false),
+        ("color", false),
+    ] {
+        kernel
+            .apply(
+                0,
+                2,
+                &[Op::SetProp {
+                    id: 2,
+                    prop: PropId::Type,
+                    value: exact_kernel::PropValue::Str(input_type.into()),
+                }],
+            )
+            .unwrap();
+        let got = field_range_frame(&kernel, &scrolled, kernel_range_frame, 2, 2., 5.);
+        assert_eq!(
+            got,
+            if allowed {
+                answer
+            } else {
+                GeometryAnswer::UNAVAILABLE
+            },
+            "type={input_type}"
+        );
+    }
+    kernel
+        .apply(
+            0,
+            2,
+            &[Op::SetProp {
+                id: 2,
+                prop: PropId::Type,
+                value: exact_kernel::PropValue::Str("text".into()),
+            }],
+        )
+        .unwrap();
     for (view, start, end) in [
         (1, 2., 5.),
         (99, 2., 5.),
@@ -273,7 +317,7 @@ fn field_ranges_read_the_presented_viewport_only_while_the_field_is_live() {
     }
     assert_eq!(
         reader.calls.get(),
-        2,
+        7,
         "refused reads do not reach the presenter"
     );
     reader.answer.set(GeometryAnswer {
@@ -301,7 +345,7 @@ fn field_ranges_read_the_presented_viewport_only_while_the_field_is_live() {
         field_range_frame(&kernel, &scrolled, kernel_range_frame, 2, 2., 5.),
         GeometryAnswer::UNAVAILABLE
     );
-    assert_eq!(reader.calls.get(), 3);
+    assert_eq!(reader.calls.get(), 8);
 }
 
 #[test]
@@ -333,6 +377,7 @@ fn inline_paragraph_fragments_compose_through_paragraphs_client_map() {
     rot = "x 30deg"
   action set_rot90
     rot = "90deg"
+    sx = 1
   action set_collapse
     rot = "0deg"
     sx = 0
@@ -472,6 +517,34 @@ fn inline_paragraph_fragments_compose_through_paragraphs_client_map() {
     ] {
         assert!((got - expected).abs() < 1e-9, "{got} vs {expected}");
     }
+
+    // Under a 90° rotation, a zero-width ligature tail has zero height under
+    // the exact quarter-turn matrix and stays excluded at every scroll offset;
+    // even with a floating-point `cos(90°)` residual, classifying by the linear
+    // part keeps width invariant across translations/scroll.
+    r.act("set_rot90", vec![]).unwrap();
+    *local.rects.borrow_mut() = vec![[10.0, 0.0, 0.0, 20.0], [0.0, 20.0, 40.0, 20.0]];
+    for scroll in [(0.0, 0.0), (0.0, 10.0), (0.0, 100.0), (35.0, -40.0)] {
+        scrolled.page = scroll;
+        let rot90_ligature = kernel_frame(r.kernel(), &scrolled, run);
+        assert!(!rot90_ligature.unavailable);
+        assert!((rot90_ligature.width - 20.0).abs() < 1e-9);
+        assert!((rot90_ligature.height - 40.0).abs() < 1e-9);
+    }
+    scrolled.page = (0.0, 0.0);
+    let (s90, c90) = 90.0_f64.to_radians().sin_cos();
+    let near90_at = |tx, ty| {
+        inline_frame::bound_rects(
+            [c90, s90, -s90, c90, tx, ty],
+            [[10.0, 0.0, 0.0, 20.0], [0.0, 20.0, 40.0, 20.0]],
+            false,
+        )
+    };
+    let near90_a = near90_at(0.0, 100.0);
+    let near90_b = near90_at(0.0, -10.0);
+    assert!((near90_a.width - near90_b.width).abs() < 1e-9);
+    assert!((near90_a.height - near90_b.height).abs() < 1e-9);
+    r.act("set_collapse", vec![]).unwrap();
 
     // Single zero-width empty run still answers its insertion height; all-empty keeps the first.
     *local.rects.borrow_mut() = vec![[16.0, 0.0, 0.0, 19.0]];

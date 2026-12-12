@@ -449,7 +449,7 @@ extension ExactSession {
                 }
             }
         }
-        apply(batch, barrier: true, onLanded: finish, onDropped: finish)
+        apply(batch, onLanded: finish, onDropped: finish)
     }
 
     private func sendShareAckReply(
@@ -509,7 +509,7 @@ extension ExactSession {
             return
         }
         if !wakeNext {
-            apply(batch, barrier: true)
+            apply(batch)
             return
         }
         var woken = false
@@ -530,6 +530,6 @@ extension ExactSession {
                 }
             }
         }
-        apply(batch, barrier: true, onLanded: finish, onDropped: finish)
+        apply(batch, onLanded: finish, onDropped: finish)
     }
 }

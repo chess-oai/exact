@@ -75,7 +75,7 @@ extension ExactSession {
             defer { advancingDue = false }
             followOffset()
             guard postsTimerAdvances else { applyUnlessEmpty(runtime.advance(now: now())); return }
-            let then = runtime.landThenFirst()
+            let then = runtime.landDue(.first)
             guard !then.held else { return } // (over a reset: ResetGate replays it)
             applyUnlessEmpty(then)
             if state != .destroyed, !ownerInFlight, let due = timerDue, due <= now() { sendAdvance(now: now()); return }
@@ -95,7 +95,7 @@ extension ExactSession {
         for _ in 0..<16 {
             guard state != .destroyed, let due = timerDue, due <= now() else { break }
             let beforeSeq = newestApplied?.seq?.1
-            let batch = runtime.landThen()
+            let batch = runtime.landDue()
             guard !batch.held, !batch.busy else { break }
             let hadWork = !changesNothing(batch) || batch.seq != nil || !batch.journal.isEmpty
             applyUnlessEmpty(batch)

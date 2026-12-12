@@ -70,13 +70,15 @@ public final class ExactWatchSync: NSObject, WCSessionDelegate, @unchecked Senda
             }
         },
         publish: { [unowned self] context in
-            guard let session = self.session, session.activationState == .activated else { return false }
+            guard let session = self.session, session.activationState == .activated else { return .retryable }
+            if WatchReceive.contextsMatch(session.applicationContext, context) { return .published }
             do {
                 try session.updateApplicationContext(context)
-                return true
+                return .published
             } catch {
-                self.log.notice("the watch's key was not published")
-                return false
+                let nsError = error as NSError
+                self.log.notice("the watch's key was not published (\(nsError.domain, privacy: .public) code \(nsError.code))")
+                return WatchReceive.classifyPublishError(domain: nsError.domain, code: nsError.code)
             }
         },
         schedule: { [unowned self] in self.after($0, $1) }))

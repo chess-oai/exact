@@ -22,20 +22,39 @@ struct StatusSites {
     regions: Vec<Vec<u32>>,
 }
 
+/// The text styles a bound size's maps read (`text_style::style_map`): fixed
+/// styles mapped to a single text style name, and per-row CSS `var(...)` fills
+/// for type tokens whose text style varies across app modes.
+pub(super) struct SizeStyles {
+    pub fixed: Vec<(String, String)>,
+    pub by_row: [Vec<(String, String)>; 2],
+}
+
+/// Arm-owned declarations in plan order. The root only looks up unsettled derives.
+#[derive(Default)]
+pub(super) struct Owned {
+    pub slots: Vec<usize>,
+    pub requests: Vec<usize>,
+    pub sends: Vec<usize>,
+    pub tasks: Vec<usize>,
+    pub derives: Vec<usize>,
+}
+
 pub(super) struct Answers<'a> {
     plan: &'a Plan,
     dependencies: Option<SiteIndex>,
+    /// Three-column split root and middle sites (`exact_runner::instance::tabs::split_middle_sites`).
+    split_middles: Option<exact_runner::instance::tabs::SplitMiddleSites>,
     /// Whether a type or family token varies by an app axis (`rows.rs`).
     pub varying: bool,
     /// Whether the plan has modes on the web ([`crate::modes::active`]).
     pub modes: bool,
-    /// Each arm's own slots, in plan order (`regions.rs`).
-    slots: Vec<Vec<usize>>,
+    pub owned: HashMap<Option<u32>, Owned>,
     /// Navigation bindings and regions that can change the page's status.
     status: StatusSites,
     status_owners: HashSet<u32>,
     /// [`Answers::styles`].
-    styles: Option<Vec<(String, String)>>,
+    styles: Option<SizeStyles>,
     /// [`Answers::accent`].
     accent: Option<String>,
     /// The tokens' properties ([`crate::modes::properties`]) and the type
@@ -49,10 +68,34 @@ pub(super) struct Answers<'a> {
 
 impl<'a> Answers<'a> {
     pub fn new(plan: &'a Plan, sites: &super::Sites) -> Answers<'a> {
-        let mut slots = vec![Vec::new(); plan.arms.len()];
-        for (k, slot) in plan.slots.iter().enumerate() {
-            if let Some(own) = slot.owner.and_then(|a| slots.get_mut(a.0 as usize)) {
-                own.push(k);
+        let mut owned = HashMap::<_, Owned>::new();
+        for (i, row) in plan.slots.iter().enumerate() {
+            if let Some(arm) = row.owner {
+                owned.entry(Some(arm.0)).or_default().slots.push(i);
+            }
+        }
+        for (i, row) in plan.resources.iter().enumerate() {
+            if let Some(arm) = row.owner {
+                owned.entry(Some(arm.0)).or_default().requests.push(i);
+            }
+        }
+        for (i, row) in plan.mutations.iter().enumerate() {
+            if let Some(arm) = row.owner {
+                owned.entry(Some(arm.0)).or_default().sends.push(i);
+            }
+        }
+        for (i, row) in plan.timers.iter().enumerate() {
+            if let Some(arm) = row.owner {
+                owned.entry(Some(arm.0)).or_default().tasks.push(i);
+            }
+        }
+        for (i, row) in plan.derives.iter().enumerate() {
+            if row.unsettled {
+                owned
+                    .entry(row.owner.map(|a| a.0))
+                    .or_default()
+                    .derives
+                    .push(i);
             }
         }
         let status = status_sites(plan, sites);
@@ -60,12 +103,13 @@ impl<'a> Answers<'a> {
         Answers {
             plan,
             dependencies: None,
+            split_middles: None,
             varying: plan.theme.iter().any(|r| {
                 r.slices.len > 0
                     && matches!(crate::measures::kind(r), Some(Kind::Type | Kind::Family))
             }),
             modes: crate::modes::runtime(plan),
-            slots,
+            owned,
             status,
             status_owners,
             styles: None,
@@ -75,16 +119,27 @@ impl<'a> Answers<'a> {
         }
     }
 
-    /// Arm `arm`'s own slots.
-    pub fn slots(&self, arm: u32) -> &[usize] {
-        self.slots.get(arm as usize).map_or(&[], Vec::as_slice)
-    }
-
     /// A list row's parent inputs, from the native engine's dependency table.
     pub fn row_dependencies(&mut self, region: u32) -> RowDependencies {
         self.dependencies
             .get_or_insert_with(|| SiteIndex::new(self.plan))
             .row_dependencies(RegionsId(region))
+    }
+
+    /// Paired three-column split sites, computed once per emission (LLP 1127 D1).
+    pub fn split_middles(&mut self) -> &exact_runner::instance::tabs::SplitMiddleSites {
+        let plan = self.plan;
+        if self.split_middles.is_none() {
+            let sites = if exact_runner::instance::tabs::may_have_split_middle(plan) {
+                self.dependencies
+                    .get_or_insert_with(|| SiteIndex::new(plan))
+                    .split_middle_sites(plan)
+            } else {
+                Default::default()
+            };
+            self.split_middles = Some(sites);
+        }
+        self.split_middles.as_ref().unwrap()
     }
 
     pub fn status_owner(&self, node: u32) -> bool {
@@ -132,23 +187,35 @@ impl<'a> Answers<'a> {
     }
 
     /// The text styles a bound size's maps read (`text_style::style_map`):
-    /// the style a type token's size names, by the token's size property and
-    /// by its name.
-    pub fn styles(&mut self) -> &[(String, String)] {
+    /// fixed text-style names for invariant tokens, and per-row mode custom
+    /// properties for tokens whose text style varies across app modes.
+    pub fn styles(&mut self) -> &SizeStyles {
         let plan = self.plan;
         self.styles.get_or_insert_with(|| {
             let every = crate::modes::every_token();
-            let mut styles = crate::measures::size_styles(plan, every);
-            for (name, id, prop) in crate::measures::type_properties(plan, every) {
-                if id != StyleId::FontSize {
+            let type_props = crate::measures::type_properties(plan, every);
+            let mut fixed = crate::measures::size_styles(plan, every);
+            for (name, id, prop) in &type_props {
+                if *id != StyleId::FontSize {
                     continue;
                 }
-                if let Some((_, style)) = styles.iter().find(|(v, _)| *v == format!("var({prop})"))
-                {
-                    styles.push((name, style.clone()));
+                if let Some((_, style)) = fixed.iter().find(|(v, _)| *v == format!("var({prop})")) {
+                    fixed.push((name.clone(), style.clone()));
                 }
             }
-            styles
+            let mut by_row: [Vec<(String, String)>; 2] = [Vec::new(), Vec::new()];
+            for (name, id, style_prop) in crate::measures::type_style_properties(plan, every) {
+                let idx = usize::from(id == StyleId::LineHeight);
+                let fill = format!("var({style_prop})");
+                if let Some((.., size_prop)) = type_props
+                    .iter()
+                    .find(|(n, row, _)| *n == name && *row == StyleId::FontSize)
+                {
+                    by_row[idx].push((format!("var({size_prop})"), fill.clone()));
+                }
+                by_row[idx].push((name, fill));
+            }
+            SizeStyles { fixed, by_row }
         })
     }
 

@@ -343,7 +343,15 @@ extension DialogSheetController {
         guard !topLayer, let fitted, fitted.hasAccepted, !settlingInitialFit, !steppingFit,
               let sheet = presentedSheet, let dialog,
               let host, let presenter = host.presenter, let session = presenter.session,
-              session.state != .destroyed, !presenter.applying else { return }
+              session.state != .destroyed else { return }
+        // Track UIKit's owed layout sample as `ModalController.stepOrRefreshFit` does.
+        if fromLayout {
+            fitted.awaitingSample = false
+        } else if fitted.awaitingSample {
+            viewIfLoaded?.setNeedsLayout()
+            return
+        }
+        guard !presenter.applying else { return }
         if FittedSheetTransaction.isServingMain {
             DispatchQueue.main.async { [weak self] in self?.refreshFittedSheet() }
             return
@@ -376,8 +384,6 @@ extension DialogSheetController {
                     scheduleNextSampleIfLaidOut()
                     return
                 }
-            } else if fitted.awaitingSample && !fromLayout {
-                return
             }
         } else {
             guard movedToFitted || inputs != fitted.acceptedInputs else {
@@ -506,7 +512,11 @@ extension DialogSheetController {
 extension DialogSheets {
     func refreshFittedSheets() {
         for entry in entries where !entry.closing {
-            entry.controller.refreshFittedSheet()
+            if entry.controller.topLayer {
+                entry.controller.place()
+            } else {
+                entry.controller.refreshFittedSheet()
+            }
         }
     }
 
@@ -522,8 +532,6 @@ extension DialogSheets {
     func commitFittedPublications() {
         for entry in entries { entry.controller.commitFittedPublication() }
     }
-
-    var hasClearedFitUnsettled: Bool { !pendingUnsettledClears.isEmpty }
 
     func takeClearedFitUnsettled() -> [UInt32] {
         guard !pendingUnsettledClears.isEmpty else { return [] }

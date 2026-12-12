@@ -73,12 +73,6 @@ package final class InputGates {
         refresh(touched.compactMap { presenter.views[$0] })
     }
 
-    /// A prepared node's gates, read where it stands under live ancestors (LLP 1072 T13).
-    func prepared(_ node: NodeView) {
-        gates[node.id] = Self.gateMask(node)
-        refresh([node])
-    }
-
     /// Top-layer ownership changes the same native input/AX gates as inert.
     /// The focus leaves a node input no longer reaches (a hidden view, an
     /// inert one: authored, a route's, behind a dialog) and a control that
@@ -86,10 +80,10 @@ package final class InputGates {
     /// from (`Presenter.tabStart`). `aria-hidden` takes a node out of the
     /// accessibility tree only, and the focus stays, as in Chrome.
     func refresh(_ nodes: [NodeView]) {
-        // Nothing below changes what makes a node inert: the ancestors' answers are asked once, as a hit test asks them.
-        let outermost = NodeView.hitInert == nil
-        if outermost { NodeView.hitInert = [:] }
-        defer { if outermost { NodeView.hitInert = nil } }
+        // Nothing below changes what makes a node inert.
+        NodeView.askingInertOnce { refreshEach(nodes) }
+    }
+    private func refreshEach(_ nodes: [NodeView]) {
         for node in nodes {
             let inert = node.inert
             if node.setCursorInert(inert) { presenter.noteCursorRects(node) }

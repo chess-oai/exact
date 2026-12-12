@@ -25,7 +25,7 @@ use exact_runner::ControlValue;
 
 #[cfg(target_os = "android")]
 pub(super) mod android;
-mod open_url;
+pub(super) mod open_url;
 pub(crate) mod packages;
 #[cfg(test)]
 mod packages_tests;
@@ -59,8 +59,8 @@ pub enum Request {
     CancelPicture(u32),
     /// Play this haptic.
     Haptic(Haptic),
-    /// Put this text on the clipboard.
-    Copy(String),
+    /// Put this text on the clipboard, carrying its act-time write order (0 when unordered).
+    Copy(String, u64),
     /// Show the system's share sheet with this. Answered `shared` or
     /// `dismissed`, or with why it could not be shown.
     Share(Share),
@@ -175,7 +175,7 @@ impl Request {
         match self {
             Request::Open(_) => 1,
             Request::Haptic(_) => 2,
-            Request::Copy(_) => 3,
+            Request::Copy(..) => 3,
             Request::Share(_) => 4,
             Request::Back(_) => 5,
             Request::Keyboard(..) => 6,
@@ -381,12 +381,15 @@ fn encode(id: u32, request: &Request, out: &mut Vec<i32>) {
     out.extend([request.kind(), id as i32, 0]);
     match request {
         Request::Open(text)
-        | Request::Copy(text)
         | Request::Module(text)
         | Request::Presence(text)
         | Request::Sound(text)
         | Request::Activity(text)
         | Request::Assets(text) => string(out, text),
+        Request::Copy(text, order) => {
+            string(out, text);
+            out.extend([*order as i32, (*order >> 32) as i32]);
+        }
         Request::Auth(url, callback, state, logout) => {
             string(out, url);
             string(out, callback);
@@ -1406,22 +1409,6 @@ impl<D: DataSource> Presenter<D> {
         let kind = self.host.kernel().node(id).map(|n| n.style.press_haptic);
         if let Some(haptic) = kind.and_then(Haptic::pressed) {
             self.request(Request::Haptic(haptic));
-        }
-    }
-
-    /// `copyText(text)` on a host whose shell has a clipboard.
-    pub(super) fn copy_text(&mut self, args: &[exact_plan::Value]) {
-        match args {
-            [text] if text.is_str() => {
-                if let Some(clipboard) = &mut self.clipboard {
-                    if let Err(error) = clipboard.write_text(text.text()) {
-                        self.host.log(error);
-                    }
-                } else {
-                    self.request(Request::Copy(text.text().to_string()));
-                }
-            }
-            _ => self.host.log("copyText requires one string"),
         }
     }
 

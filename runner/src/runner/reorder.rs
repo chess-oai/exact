@@ -266,7 +266,12 @@ impl<D: DataSource> Runner<D> {
         }
         let Some(c) = self.reorder_collection(token.list) else {
             self.reorder_owner = None;
-            return Ok(None);
+            let ops = self.abandon_session()?;
+            return if ops.is_empty() {
+                Ok(None)
+            } else {
+                self.apply(ops).map(Some)
+            };
         };
         if c.preview_token() != Some(token) {
             return Ok(None);
@@ -278,8 +283,14 @@ impl<D: DataSource> Runner<D> {
             return Ok(None);
         }
         self.reorder_owner = None;
-        // Every row a grouped session hid shows again, and any gap left
-        // open closes (LLP 1094 D6).
+        ops.extend(self.abandon_session()?);
+        self.apply(ops).map(Some)
+    }
+    /// Close every incoming gap and unhide every row the active grouped
+    /// session touched, drop the session, and clear its reorder target
+    /// (LLP 1094 D6).
+    fn abandon_session(&mut self) -> Result<Vec<Op>, RunnerError> {
+        let mut ops = Vec::new();
         if let Some(s) = self
             .reorder_session
             .take()
@@ -294,7 +305,7 @@ impl<D: DataSource> Runner<D> {
             }
         }
         self.sync_reorder_target();
-        self.apply(ops).map(Some)
+        Ok(ops)
     }
     pub(super) fn reorder_collection(&self, key: NodeKey) -> Option<&Collection> {
         let id = self.kernel.node_by_key(key)?.id;
@@ -315,7 +326,8 @@ impl<D: DataSource> Runner<D> {
         let mut ids = std::mem::take(&mut self.ids);
         let result = {
             let mut u = self.instance_update(&mut ids);
-            u.reuse = self.reuse;
+            u.reuse = self.reuse.scroll;
+            u.reuse_on_update = self.reuse.on_update;
             tree.edit_collection(id, &mut u, edit)
                 .map(|r| (r, u.ops, u.notes, u.renewed, u.shown))
         };
@@ -349,13 +361,11 @@ impl<D: DataSource> Runner<D> {
         }
         let Some(c) = self.reorder_collection(owner) else {
             self.reorder_owner = None;
-            self.reorder_session = None;
-            return Ok(Vec::new());
+            return self.abandon_session();
         };
         let Some(token) = c.preview_token() else {
             self.reorder_owner = None;
-            self.reorder_session = None;
-            return Ok(Vec::new());
+            return self.abandon_session();
         };
         if self.is_grouped(token) {
             return self.reconcile_group();

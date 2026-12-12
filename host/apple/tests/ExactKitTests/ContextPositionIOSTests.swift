@@ -146,5 +146,39 @@ final class ContextPositionIOSTests: XCTestCase {
         XCTAssertEqual(panel.convert(panel.bounds, to: p.views[1]).minY, 60, accuracy: 0.01)
         #endif
     }
+
+    #if os(iOS)
+    func testAgentContextmenuTapOnNonInlineViewCarriesPointerPoint() throws {
+        let session = ExactApp.shared.makeSession(label: "contextmenu-point-ios")
+        defer { session.destroy() }
+        let p = session.presenter
+        p.viewport.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let window = UIWindow(frame: p.viewport.frame)
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        p.apply(wireBatch([
+            ["op": "create", "id": 10001, "kind": "view"],
+            ["op": "create", "id": 10002, "kind": "view", "handlers": ["contextmenu"]],
+            ["op": "children", "id": 10001, "ids": [10002]],
+            ["op": "roots", "ids": [10001]],
+            ["op": "frame", "id": 10001, "x": 0.0, "y": 0.0, "w": 400.0, "h": 300.0],
+            ["op": "frame", "id": 10002, "x": 40.0, "y": 60.0, "w": 120.0, "h": 50.0],
+        ]))
+        var delivered: [(UInt32, UInt32, String)] = []
+        p.onClipboard = { id, kind, line in delivered.append((id, kind, line)) }
+        let reply = Agent(session: session).tap(["id": 10002, "contextmenu": true])
+        XCTAssertNil(reply["error"], "\(reply)")
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.first?.0, 10002)
+        XCTAssertEqual(delivered.first?.1, 10)
+        let fields = (delivered.first?.2 ?? "").split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        XCTAssertGreaterThanOrEqual(fields.count, 9, "\(delivered)")
+        XCTAssertEqual(Double(fields[0]) ?? -1, 60, accuracy: 0.5, "local x at target midpoint")
+        XCTAssertEqual(Double(fields[1]) ?? -1, 25, accuracy: 0.5, "local y at target midpoint")
+        XCTAssertEqual(Double(fields[7]) ?? -1, 100, accuracy: 0.5, "clientX at target midpoint")
+        XCTAssertEqual(Double(fields[8]) ?? -1, 85, accuracy: 0.5, "clientY at target midpoint")
+    }
+    #endif
 }
 #endif

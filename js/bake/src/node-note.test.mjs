@@ -121,8 +121,8 @@ test('mountNote returns one fixed sentence for climbing relative TS2307s and emp
     expect(parsed[0].message).toContain(expected);
   }
 
-  // webBuildFailure routes mountNote and nodeNote through the same `^note: ` path, so continuation lines
-  // before either trailing note behave identically (#3303).
+  // webBuildFailure flushes preceding unkept continuation lines uniformly before every trailing `note:` line
+  // (`nodeNote`, `mountNote`, `sourceNames`, `refusal`) preceding `failed the type check` (#3303).
   const ts2322 = [
     "app.ts(3,14): error TS2322: Type '{ n: string; }' is not assignable to type '{ n: number; }'.",
     "  Types of property 'n' are incompatible.",
@@ -133,9 +133,11 @@ test('mountNote returns one fixed sentence for climbing relative TS2307s and emp
   for (const [diag, noteLine] of [
     [nodeDiag, nodeNote(`${nodeDiag}\n${ts2322.join('\n')}`).trim()],
     [climb, note.trim()],
+    [climb, "note: Result<…> and Args<…> take a source's name: 'zone'"],
+    [climb, "note: a Snapback mutation returning {ok:false} leaves failure(slot) empty; throw refused({code: 'YOUR_CODE', message: 'Explain the refusal'}) instead."],
   ]) {
     expect(webBuildFailure([diag, ...ts2322, '', noteLine, closing].join('\n') + '\n')).toEqual([
-      [diag, ts2322[0], noteLine, closing].join('\n'),
+      [diag, ...ts2322, noteLine, closing].join('\n'),
     ]);
   }
   // Without a trailing note, a lone TS2322 keeps its continuations while a following in-app TS2307 drops them.

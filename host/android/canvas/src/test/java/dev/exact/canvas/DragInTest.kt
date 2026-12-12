@@ -28,7 +28,7 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29, 33], manifest = Config.NONE, shadows = [DragInTest.Journal::class])
 class DragInTest {
-    @Before fun begin() { Journal.lines.clear(); Journal.drags.clear(); Journal.described.clear(); Journal.release = 0; Journal.owner = 2; Journal.asked = 0; Journal.lastFieldDrop = null }
+    @Before fun begin() { Journal.lines.clear(); Journal.drags.clear(); Journal.described.clear(); Journal.readyItems.clear(); Journal.release = 0; Journal.owner = 2; Journal.asked = 0; Journal.lastFieldDrop = null }
 
     /** exact2's journal, as the reader writes to it with no owner. */
     @Implements(Native::class, isInAndroidSdk = false)
@@ -39,6 +39,7 @@ class DragInTest {
             val drags = ArrayList<String>()
             /** Whether each `dragOver` said the drag's description names a file type (LLP 1094.000 D18). */
             val described = ArrayList<Boolean>()
+            val readyItems = ArrayList<String>()
             @JvmStatic @Implementation fun __staticInitializer__() {}
             @JvmStatic @Implementation fun journal(line: String) { lines += line }
             @JvmStatic @Implementation fun dragOver(x: Float, y: Float, files: Boolean) { drags += "over ${x.toInt()} ${y.toInt()}"; described += files }
@@ -50,9 +51,15 @@ class DragInTest {
             /** Who takes a drop on a field's view, as exact2 answers as it lands: -1 not the field, 0 the field, 1 its
              * own node, 2 one above it. */
             var owner = 2
-            @JvmStatic @Implementation fun dropReleased(x: Float, y: Float, lift: Int): Int {
+            @JvmStatic @Implementation fun claimDrop(x: Float, y: Float, lift: Int): Int {
                 drags += if (lift == 0) "released ${x.toInt()} ${y.toInt()}" else "released ${x.toInt()} ${y.toInt()} lift $lift"
                 return release
+            }
+            @JvmStatic @Implementation fun finishDropRelease() { drags += "release finished" }
+            @JvmStatic @Implementation fun dropReady(x: Float, y: Float, lift: Int, items: String): Boolean {
+                drags += "ready ${x.toInt()} ${y.toInt()}"
+                readyItems += items
+                return release != 0
             }
             @JvmStatic @Implementation fun dropLanded(id: Int, items: String) { drags += "landed $id $items" }
             @JvmStatic @Implementation fun liftEnded(lift: Int, taken: Boolean) { drags += "lift $lift ended $taken" }
@@ -242,7 +249,7 @@ class DragInTest {
         Journal.owner = 1
         drag(two.root, 170f, 230f)
         assertEquals("2", two.second.text.toString())
-        assertEquals(listOf("over 170 230", "released 170 230"), Journal.drags)
+        assertEquals(listOf("over 170 230", "ready 170 230"), Journal.drags)
     }
 
     @Test fun aFieldDecidesAtTheDropByWhatExact2AnswersThenNotByTheFramesState() {
@@ -251,7 +258,7 @@ class DragInTest {
         drag(two.root, 170f, 230f) { assertEquals("the hover asks exact2 nothing", 0, Journal.asked); Journal.owner = 1 }
         assertEquals("exact2 is asked as the drop lands", 1, Journal.asked)
         assertEquals("its node takes drops as the drop lands", "2", two.second.text.toString())
-        assertEquals(listOf("over 170 230", "released 170 230"), Journal.drags)
+        assertEquals(listOf("over 170 230", "ready 170 230"), Journal.drags)
         Journal.drags.clear()
         val owned = twoFields(state = 1 or 4)
         Journal.owner = 1
@@ -266,7 +273,7 @@ class DragInTest {
         Journal.owner = -1
         drag(two.root, 170f, 230f)
         assertEquals("2", two.second.text.toString())
-        assertEquals(listOf("over 170 230", "released 170 230"), Journal.drags)
+        assertEquals(listOf("over 170 230", "ready 170 230"), Journal.drags)
     }
 
     @Test fun aRawContentUriThatIsAFileGoesAboveTheFieldAndARawWebLinkStays() {
@@ -277,7 +284,7 @@ class DragInTest {
         assertEquals("2", two.second.text.toString())
         drag(two.root, 170f, 230f, ClipData.newRawUri("link", Uri.parse("https://example.com/fuji")))
         assertTrue(two.second.text.toString(), two.second.text.toString().contains("https://example.com/fuji"))
-        assertEquals(listOf("over 170 230", "released 170 230", "over 170 230", "dropped 170 230"), Journal.drags)
+        assertEquals(listOf("over 170 230", "released 170 230", "release finished", "over 170 230", "dropped 170 230"), Journal.drags)
         assertTrue(resolver.getType(Uri.parse("content://typed/photo.png")) == "image/png")
     }
 
@@ -337,8 +344,17 @@ class DragInTest {
         val clip = ClipData("photo", arrayOf("image/png"), ClipData.Item(Uri.parse("content://names/a"))).apply { addItem(ClipData.Item("Glasshouse")) }
         assertTrue(drag(two.root, 200f, 330f, clip))
         shadowOf(android.os.Looper.getMainLooper()).idle()
-        assertEquals("landed 7 " + DropItems(emptyList(), "Glasshouse", "").json(emptyList()), Journal.drags.last())
+        assertEquals(listOf("released 200 330", "release finished",
+            "landed 7 " + DropItems(emptyList(), "Glasshouse", "").json(emptyList())), Journal.drags.takeLast(3))
         assertEquals(listOf("drop: Android granted no read permission for its files, so it delivers its text and link alone"), Journal.lines)
+    }
+
+    @Test fun aTextDropDeliversThePayloadWithTheRelease() {
+        val two = twoFields(state = 1 or 4)
+        Journal.release = 7
+        assertTrue(drag(two.root, 200f, 330f, ClipData.newPlainText("fruit", "Fuji")))
+        assertEquals(listOf("over 200 330", "ready 200 330"), Journal.drags)
+        assertEquals("Fuji", JSONObject(Journal.readyItems.single()).getString("text"))
     }
 
     @Test fun aFieldClippedAwayWholeHasAPortNoDragFinds() {
@@ -373,7 +389,7 @@ class DragInTest {
 
         // A drag over the page outside any field goes through Root.onDragEvent and subtracts the page inset.
         drag(root, insetX + 10f, insetY + 15f)
-        assertEquals(listOf("over 10 15", "released 10 15"), Journal.drags)
+        assertEquals(listOf("over 10 15", "ready 10 15"), Journal.drags)
 
         // A drag onto a hosted field kept by the field reports page-local coordinates to dragOver, fieldDrop and dragDropped.
         Journal.drags.clear()
@@ -383,12 +399,12 @@ class DragInTest {
         assertEquals(listOf("paused", "over 170 230", "dropped 170 230"), Journal.drags)
         assertTrue(second.text.toString(), second.text.toString().contains("Fuji"))
 
-        // A drag onto a hosted field taken by an Exact drop node reports page-local coordinates to fieldDrop and dropReleased.
+        // A drag onto a hosted field taken by an Exact drop node reports page-local coordinates to fieldDrop and dropReady.
         Journal.drags.clear()
         Journal.owner = 1
         drag(root, insetX + 170f, insetY + 70f)
         assertEquals(170 to 70, Journal.lastFieldDrop)
-        assertEquals(listOf("paused", "over 170 70", "released 170 70"), Journal.drags)
+        assertEquals(listOf("paused", "over 170 70", "ready 170 70"), Journal.drags)
     }
 
     class Folders : android.content.ContentProvider() {

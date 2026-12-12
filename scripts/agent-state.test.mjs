@@ -2,12 +2,13 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runTests, stateHolds } from './agent-test.mjs';
 import { serveBuildTree } from '../host/web/serve.mjs';
 import { engineTests } from './coverage.mjs';
+mkdirSync(join(import.meta.dir, '../target'), { recursive: true });
 
 const engineTest = await engineTests();
 

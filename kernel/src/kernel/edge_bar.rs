@@ -132,7 +132,7 @@ impl Kernel {
     ) -> bool {
         let arena = &self.arena;
         let e = bar.edge;
-        let (terms, held) = super::scroll_terms::terms_holding(arena, s, space, Some(bar));
+        let (terms, held) = super::scroll_terms::terms_holding(self, s, space, Some(bar));
         if terms.reserved[e].is_none() || !held {
             return false;
         }

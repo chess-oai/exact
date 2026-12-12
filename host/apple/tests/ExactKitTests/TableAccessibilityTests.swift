@@ -152,6 +152,38 @@ final class TableAccessibilityTests: XCTestCase {
         let root = try XCTUnwrap(cells.first { $0["testId"] as? String == "moves" })
         XCTAssertEqual((root["native"] as? [String: Any])?["collection"] as? [Int], [6, 2])
     }
+
+    /// Authored `aria-rowcount` and `aria-rowindex` override mounted table
+    /// counts, indices, cell ranges, headers and logical row lookups (LLP 1166.001 D3).
+    func testAuthoredTableRowCountAndRowIndexOverrideMountedCountsOnMac() throws {
+        let p = try boot()
+        let table = try node(p, "moves")
+        let rEmber = try node(p, "r-ember")
+        let rSixty = try node(p, "r-sixty")
+        table.props["accessibilityRowCount"] = "1000"
+        rEmber.props["accessibilityRowIndex"] = "40"
+        rSixty.props["accessibilityRowIndex"] = "41"
+
+        let ember = try node(p, "ember")
+        let sixty = try node(p, "sixty")
+        XCTAssertEqual(table.accessibilityRowCount(), 1000)
+        XCTAssertEqual(table.accessibilityAttributeValue(.rowCount) as? Int, 1000)
+        XCTAssertEqual(rEmber.accessibilityIndex(), 39)
+        XCTAssertEqual(rEmber.accessibilityAttributeValue(.index) as? Int, 39)
+        XCTAssertEqual(ember.accessibilityRowIndexRange(), NSRange(location: 39, length: 2))
+        XCTAssertEqual((ember.accessibilityAttributeValue(.rowIndexRange) as? NSValue)?.rangeValue, NSRange(location: 39, length: 2))
+        XCTAssertEqual(sixty.accessibilityRowIndexRange(), NSRange(location: 40, length: 1))
+        XCTAssertEqual(ids([table.accessibilityCell(forColumn: 0, row: 39) as Any]), ["ember"])
+        XCTAssertEqual(ids([table.accessibilityCell(forColumn: 0, row: 40) as Any]), ["ember"], "rowspan follows authored rowindex")
+        XCTAssertEqual(ids([table.accessibilityCell(forColumn: 1, row: 40) as Any]), ["sixty"])
+        XCTAssertNil(table.accessibilityCell(forColumn: 0, row: 2), "unmounted gap row answers nil")
+        XCTAssertEqual(ids(sixty.accessibilityRowHeaderUIElements()), ["ember"])
+        let elements = p.axElements(roots: [table])["elements"] as? [[String: Any]] ?? []
+        let root = try XCTUnwrap(elements.first { $0["testId"] as? String == "moves" })
+        XCTAssertEqual((root["native"] as? [String: Any])?["collection"] as? [Int], [1000, 2])
+        let axEmber = try XCTUnwrap(elements.first { $0["testId"] as? String == "ember" })
+        XCTAssertEqual((axEmber["native"] as? [String: Any])?["item"] as? [Int], [39, 2, 0, 1])
+    }
     #else
     func testATableIsUIKitsDataTableAndEachCellSaysWhereItStands() throws {
         let p = try boot()
@@ -199,6 +231,34 @@ final class TableAccessibilityTests: XCTestCase {
         XCTAssertEqual((ember["native"] as? [String: Any])?["item"] as? [Int], [2, 2, 0, 1])
         let root = try XCTUnwrap(elements.first { $0["testId"] as? String == "moves" })
         XCTAssertEqual((root["native"] as? [String: Any])?["collection"] as? [Int], [6, 2])
+    }
+
+    /// Authored `aria-rowcount` and `aria-rowindex` override mounted table
+    /// counts, cell ranges, headers and logical row lookups on UIKit (LLP 1166.001 D3).
+    func testAuthoredTableRowCountAndRowIndexOverrideMountedCountsOnIOS() throws {
+        let p = try boot()
+        let table = try node(p, "moves")
+        let rEmber = try node(p, "r-ember")
+        let rSixty = try node(p, "r-sixty")
+        table.props["accessibilityRowCount"] = "1000"
+        rEmber.props["accessibilityRowIndex"] = "40"
+        rSixty.props["accessibilityRowIndex"] = "41"
+
+        let ember = try node(p, "ember")
+        let sixty = try node(p, "sixty")
+        XCTAssertEqual(table.accessibilityRowCount(), 1000)
+        XCTAssertEqual(ember.accessibilityRowRange(), NSRange(location: 39, length: 2))
+        XCTAssertEqual(sixty.accessibilityRowRange(), NSRange(location: 40, length: 1))
+        XCTAssertEqual(ids([table.accessibilityDataTableCellElement(forRow: 39, column: 0) as Any]), ["ember"])
+        XCTAssertEqual(ids([table.accessibilityDataTableCellElement(forRow: 40, column: 0) as Any]), ["ember"])
+        XCTAssertEqual(ids([table.accessibilityDataTableCellElement(forRow: 40, column: 1) as Any]), ["sixty"])
+        XCTAssertNil(table.accessibilityDataTableCellElement(forRow: 2, column: 0))
+        XCTAssertEqual(ids(table.accessibilityHeaderElements(forRow: 40)), ["ember"])
+        let elements = p.axElements(roots: [table])["elements"] as? [[String: Any]] ?? []
+        let root = try XCTUnwrap(elements.first { $0["testId"] as? String == "moves" })
+        XCTAssertEqual((root["native"] as? [String: Any])?["collection"] as? [Int], [1000, 2])
+        let axEmber = try XCTUnwrap(elements.first { $0["testId"] as? String == "ember" })
+        XCTAssertEqual((axEmber["native"] as? [String: Any])?["item"] as? [Int], [39, 2, 0, 1])
     }
     #endif
 }

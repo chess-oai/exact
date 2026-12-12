@@ -75,6 +75,20 @@ impl Engine {
                             });
                             play.animation
                                 .next_change_clip(play.local(now), under.as_ref().unwrap_or(row))
+                        } else if property == crate::Property::Transform {
+                            static NONE: crate::TransformValue = crate::TransformValue(Vec::new());
+                            let row = self
+                                .transforms
+                                .get(node)
+                                .map(|t| t.target.as_ref())
+                                .unwrap_or(&NONE);
+                            let under = composite(below, row, |p, u| {
+                                p.animation.sample_transform(p.local(now), u)
+                            });
+                            play.animation.next_change_transform(
+                                play.local(now),
+                                under.as_ref().unwrap_or(row),
+                            )
                         } else {
                             let row = self.target(*node, property).or_else(|| base(property))?;
                             let under = composite(below, &row, |p, u| {

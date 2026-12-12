@@ -63,6 +63,14 @@ fn length(l: &Length, vocab: &Vocab) -> (Json, Option<String>) {
             dimension(r.fold(&|n| named_px(n, vocab)).unwrap_or(1.0), "px"),
             Some(r.css()),
         ),
+        Length::Calc(c) => (
+            dimension(c.eval(ROOT_PX).unwrap_or(1.0), "px"),
+            Some(c.css()),
+        ),
+        Length::Capped(style, cap) => (
+            dimension(named_px(style, vocab).map_or(*cap, |s| s.min(*cap)), "px"),
+            Some(l.css()),
+        ),
     }
 }
 
@@ -114,7 +122,7 @@ fn keyword_curve(e: &str) -> Option<[f64; 4]> {
 
 /// A `cubic-bezier(…)`'s four numbers.
 fn bezier(e: &str) -> Option<[f64; 4]> {
-    let inner = e.trim().strip_prefix("cubic-bezier(")?.strip_suffix(')')?;
+    let inner = exact_color::function_args(e.trim(), "cubic-bezier")?;
     let n: Vec<f64> = inner
         .split(',')
         .map(|p| exact_num::parse_f64(p.trim()).ok())
@@ -629,4 +637,21 @@ fn shadow_sides(light: &Json, dark: &Json, exact: &Json) -> Option<String> {
         parts.push(words.join(" "));
     }
     Some(parts.join(", "))
+}
+
+#[cfg(test)]
+mod bezier_case_tests {
+    use super::bezier;
+
+    #[test]
+    fn cubic_bezier_matches_any_ascii_case() {
+        assert_eq!(
+            bezier("CUBIC-BEZIER(0.4, 0, 0.2, 1)"),
+            Some([0.4, 0.0, 0.2, 1.0])
+        );
+        assert_eq!(
+            bezier("Cubic-Bezier(0.25, 0.1, 0.25, 1)"),
+            Some([0.25, 0.1, 0.25, 1.0])
+        );
+    }
 }

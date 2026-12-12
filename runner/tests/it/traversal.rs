@@ -5,7 +5,7 @@
 use exact_kernel::Kernel;
 use exact_plan::Value;
 use exact_route::{Traversal, Traversed};
-use exact_runner::{DataError, DataSource, Event, InputCommit, Runner};
+use exact_runner::{DataError, DataSource, Event, InputCommit, LaunchedEntry, Runner};
 
 #[derive(Default)]
 struct Data;
@@ -392,4 +392,293 @@ component App
     native.set_module_target("web");
     native.act("follow", vec![Value::str("/t/1")]).unwrap();
     assert_eq!(urls(&native), ["/", "/t/1"]);
+}
+
+#[test]
+fn navigate_calling_open_answers_back_and_forward_traversals_and_rebinds_dropped_visits() {
+    const OPEN_NAV: &str = r#"routes nav
+  sections "/"
+    demo "/demo/:section"
+      safe "/demo/:section/:scenario"
+
+component App
+  state redirectTo = ""
+  action setRedirect(url: string)
+    redirectTo = url
+  action follow(url: string)
+    nav = redirectTo != "" ? open(nav, redirectTo) : open(nav, url)
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow testId="navigation"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}`
+          text e.url
+"#;
+    let plan = contract::compile(OPEN_NAV).unwrap();
+    let mut r = exact_runner::page::Platform::Web.boot(|| {
+        Runner::boot(
+            plan,
+            Data,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/demo/safe-areas/toolbar",
+        )
+        .unwrap()
+    });
+    assert_eq!(ids(&r), [0, 1, 2]);
+    let nav = view(&r, "navigation");
+    // Sidebar link click (non-traversal) replaces /demo/safe-areas/toolbar with /demo/typography.
+    r.dispatch_at(nav, Event::Navigate("/demo/typography".into()), 0.0);
+    assert_eq!(ids(&r), [0, 3]);
+    assert_eq!(r.take_router_change().unwrap().traversed, None);
+
+    // Browser Back to the dropped /demo/safe-areas/toolbar entry rebinds [1, 2] -> [4, 5].
+    let back = Traversal {
+        delivery: 10,
+        source: 3,
+        visit: Some(2),
+        tab: "sections".into(),
+        location: "/demo/safe-areas/toolbar".into(),
+        beneath: vec![(0, Some("/".into())), (1, Some("/demo/safe-areas".into()))],
+    };
+    traverse(
+        &mut r,
+        nav,
+        Event::Navigate("/demo/safe-areas/toolbar".into()),
+        back,
+    );
+    assert_eq!(ids(&r), [0, 4, 5]);
+    let change = r.take_router_change().unwrap();
+    assert_eq!(change.delivery, Some(10));
+    assert_eq!(
+        change.traversed,
+        Some(Traversed {
+            delivery: 10,
+            top: 5,
+            rebound: vec![(1, 4), (2, 5)],
+        })
+    );
+
+    // Browser Forward back to the dropped /demo/typography entry rebinds [3] -> [6].
+    let forward = Traversal {
+        delivery: 11,
+        source: 5,
+        visit: Some(3),
+        tab: "sections".into(),
+        location: "/demo/typography".into(),
+        beneath: vec![(0, Some("/".into()))],
+    };
+    traverse(
+        &mut r,
+        nav,
+        Event::Navigate("/demo/typography".into()),
+        forward,
+    );
+    assert_eq!(ids(&r), [0, 6]);
+    let change = r.take_router_change().unwrap();
+    assert_eq!(change.delivery, Some(11));
+    assert_eq!(
+        change.traversed,
+        Some(Traversed {
+            delivery: 11,
+            top: 6,
+            rebound: vec![(3, 6)],
+        })
+    );
+
+    // Redirecting to a different URL during a traversal still uses ordinary `open` with no receipt.
+    r.act("setRedirect", vec![Value::str("/demo/hdr")]).unwrap();
+    let redirected = Traversal {
+        delivery: 12,
+        source: 6,
+        visit: Some(5),
+        tab: "sections".into(),
+        location: "/demo/safe-areas/toolbar".into(),
+        beneath: vec![(0, Some("/".into())), (4, Some("/demo/safe-areas".into()))],
+    };
+    traverse(
+        &mut r,
+        nav,
+        Event::Navigate("/demo/safe-areas/toolbar".into()),
+        redirected,
+    );
+    let change = r.take_router_change().unwrap();
+    assert_eq!(change.url, "/demo/hdr");
+    assert_eq!(change.traversed, None);
+}
+
+#[test]
+fn launch_emits_ordered_entry_visit_map_with_fragments_tabs_holes_and_duplicates() {
+    let tabbed = r#"routes nav
+  tab home "/"
+    a "/a"
+    b "/b"
+  tab more "/more"
+    x "/more/x"
+
+component Tabs
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow testId="navigation"
+      for t in nav.tabs key=t.name
+        for e in t.stack key=e.id
+          column navigationKey=`${e.id}`
+"#;
+    let plan = contract::compile(tabbed).unwrap();
+    let launch_str = "/\n/a\n/a#notes\n/more\n/more/x\n/a\n/b";
+    let mut r = Runner::boot(
+        plan,
+        Data,
+        Kernel::with_monospace(),
+        Default::default(),
+        launch_str,
+    )
+    .unwrap();
+    let boot = r.take_router_change().unwrap();
+    assert_eq!(boot.url, "/b");
+    assert_eq!(boot.tab, "home");
+    assert_eq!(
+        boot.launched,
+        vec![
+            Some(LaunchedEntry {
+                id: 0,
+                url: "/".into(),
+                tab: "home".into(),
+                beneath: vec![],
+                under: vec![],
+            }),
+            Some(LaunchedEntry {
+                id: 2,
+                url: "/a".into(),
+                tab: "home".into(),
+                beneath: vec![0],
+                under: vec!["/".into()],
+            }),
+            Some(LaunchedEntry {
+                id: 2,
+                url: "/a#notes".into(),
+                tab: "home".into(),
+                beneath: vec![0],
+                under: vec!["/".into()],
+            }),
+            Some(LaunchedEntry {
+                id: 1,
+                url: "/more".into(),
+                tab: "more".into(),
+                beneath: vec![],
+                under: vec![],
+            }),
+            Some(LaunchedEntry {
+                id: 3,
+                url: "/more/x".into(),
+                tab: "more".into(),
+                beneath: vec![1],
+                under: vec!["/more".into()],
+            }),
+            Some(LaunchedEntry {
+                id: 2,
+                url: "/a".into(),
+                tab: "home".into(),
+                beneath: vec![0],
+                under: vec!["/".into()],
+            }),
+        ]
+    );
+    // Jumping back to the `/a` entry (shared with `/a#notes`) clears `#notes` and emits no `launched`.
+    let a = boot.launched[1].as_ref().unwrap();
+    let back = Traversal {
+        delivery: 1,
+        source: boot.top,
+        visit: Some(a.id),
+        tab: a.tab.clone(),
+        location: a.url.clone(),
+        beneath: a
+            .beneath
+            .iter()
+            .zip(&a.under)
+            .map(|(id, u)| (*id, Some(u.clone())))
+            .collect(),
+    };
+    let nav = view(&r, "navigation");
+    traverse(&mut r, nav, Event::Navigate("/a".into()), back);
+    let after = r.take_router_change().unwrap();
+    assert_eq!(
+        (after.top, after.url.as_str(), after.fragment.as_str()),
+        (2, "/a", "")
+    );
+    assert!(after.launched.is_empty());
+
+    // Without a navigation root (no synthesized notfound), unmatched entries leave `None` holes in place.
+    let no_notfound = r#"routes nav
+  home "/"
+    a "/a"
+    b "/b"
+
+component Plain
+  view
+    text top(nav).url
+"#;
+    let mut holes = Runner::boot(
+        contract::compile(no_notfound).unwrap(),
+        Data,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/\n/missing\n/a\n/a#notes\n/b",
+    )
+    .unwrap();
+    assert_eq!(
+        holes.take_router_change().unwrap().launched,
+        vec![
+            Some(LaunchedEntry {
+                id: 0,
+                url: "/".into(),
+                tab: "home".into(),
+                beneath: vec![],
+                under: vec![],
+            }),
+            None,
+            Some(LaunchedEntry {
+                id: 1,
+                url: "/a".into(),
+                tab: "home".into(),
+                beneath: vec![0],
+                under: vec!["/".into()],
+            }),
+            Some(LaunchedEntry {
+                id: 1,
+                url: "/a#notes".into(),
+                tab: "home".into(),
+                beneath: vec![0],
+                under: vec!["/".into()],
+            }),
+        ]
+    );
+
+    // Duplicate visits on one tab get distinct visit ids in launch order.
+    let single = contract::compile(APP).unwrap();
+    let mut dup = Runner::boot(
+        single,
+        Data,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/\n/a\n/a#notes\n/b\n/a\n/c",
+    )
+    .unwrap();
+    let dup_boot = dup.take_router_change().unwrap();
+    let pairs: Vec<(u64, &str)> = dup_boot
+        .launched
+        .iter()
+        .map(|e| {
+            let e = e.as_ref().unwrap();
+            (e.id, e.url.as_str())
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![(0, "/"), (1, "/a"), (1, "/a#notes"), (2, "/b"), (3, "/a"),]
+    );
+    assert_eq!(
+        dup_boot.launched[4].as_ref().unwrap().beneath,
+        vec![0, 1, 2]
+    );
 }

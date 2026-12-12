@@ -932,4 +932,57 @@ final class TextPaintTests: XCTestCase {
         ])
         XCTAssertGreaterThan(bordered, 100)
     }
+
+    func testTransparentInlineRunShadowDoesNotEnlargeReachOrBitmap() throws {
+        let font = engine.font(size: 16, weight: 400, family: 1, italic: false)
+        let baseAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: PlatformColor.black]
+        let ink = CGRect(x: 0, y: 0, width: 60, height: 18)
+
+        let clear = NSMutableAttributedString(string: "Hello world", attributes: baseAttrs)
+        clear.addAttribute(.exactShadow, value: TextRunShadow([200, 0, 0, 0, 0, 0, 0]), range: NSRange(location: 6, length: 5))
+        XCTAssertTrue(TextRunShadow.reach(CTLineCreateWithAttributedString(clear), ink: ink).isNull,
+                      "transparent sRGB run shadow adds no reach")
+
+        let wideClear = NSMutableAttributedString(string: "Hello world", attributes: baseAttrs)
+        wideClear.addAttribute(.exactShadow, value: TextRunShadow([200, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]), range: NSRange(location: 6, length: 5))
+        XCTAssertTrue(TextRunShadow.reach(CTLineCreateWithAttributedString(wideClear), ink: ink).isNull,
+                      "transparent wide-color run shadow adds no reach")
+
+        let solid = NSMutableAttributedString(string: "Hello world", attributes: baseAttrs)
+        solid.addAttribute(.exactShadow, value: TextRunShadow([200, 0, 0, 0, 0, 0, 255]), range: NSRange(location: 6, length: 5))
+        let solidReach = TextRunShadow.reach(CTLineCreateWithAttributedString(solid), ink: ink)
+        XCTAssertFalse(solidReach.isNull)
+        XCTAssertGreaterThanOrEqual(solidReach.maxX, ink.maxX + 200)
+
+        var plainRun = Run(text: "Hello ", size: 16, weight: 400, family: 1, italic: false, lineHeight: nil, letterSpacing: 0)
+        plainRun.color = [0, 0, 0, 255]
+        var clearRun = Run(text: "world", size: 16, weight: 400, family: 1, italic: false, lineHeight: nil, letterSpacing: 0)
+        clearRun.color = [0, 0, 0, 255]
+        clearRun.shadow = [200, 0, 0, 0, 0, 0, 0]
+        let clearSpec = Spec(runs: [plainRun, clearRun], align: 0, lineClamp: 0, color: [0, 0, 0, 255])
+        XCTAssertEqual(clearSpec.shadowReach.left, 0)
+        XCTAssertEqual(clearSpec.shadowReach.right, 0)
+        XCTAssertEqual(clearSpec.shadowRows.up, 0)
+        XCTAssertEqual(clearSpec.shadowRows.down, 0)
+
+        var unshadowedRun = clearRun
+        unshadowedRun.shadow = nil
+        let plainSpec = Spec(runs: [plainRun, unshadowedRun], align: 0, lineClamp: 0, color: [0, 0, 0, 255])
+        let size = CGSize(width: 120, height: 30)
+        let box = CGRect(origin: .zero, size: size)
+        func renderFrame(_ spec: Spec) throws -> CGRect {
+            let paragraph = engine.paragraph(spec, width: size.width)
+            let job = TextRasterJob(source: engine.attributed(spec), ranges: paragraph.lines.map(CTLineGetStringRange),
+                                    baselines: paragraph.baselines, flush: 0, box: box, size: size, scale: 2, crop: true)
+            return try XCTUnwrap(job.render()).frame
+        }
+        XCTAssertEqual(try renderFrame(clearSpec).width, try renderFrame(plainSpec).width, accuracy: 0.5,
+                       "transparent inline run shadow must not widen the rasterized paragraph bitmap")
+
+        var solidRun = clearRun
+        solidRun.shadow = [200, 0, 0, 0, 0, 0, 255]
+        let solidSpec = Spec(runs: [plainRun, solidRun], align: 0, lineClamp: 0, color: [0, 0, 0, 255])
+        XCTAssertGreaterThan(solidSpec.shadowReach.right, 100)
+        XCTAssertGreaterThan(try renderFrame(solidSpec).width, try renderFrame(plainSpec).width + 100)
+    }
 }

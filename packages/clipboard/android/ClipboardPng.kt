@@ -20,6 +20,25 @@ private val colorChunks = listOf("PLTE", "tRNS", "gAMA", "cHRM", "sRGB", "iCCP",
 private fun tag(name: String) = ByteBuffer.wrap(name.toByteArray()).int
 private fun malformed(): Nothing = throw InvalidImage("invalid PNG animation")
 
+/**
+ * Validates that [source] starts with a PNG signature and a valid IHDR chunk whose dimensions fit D2's
+ * 64,000,000-pixel bound before decoding pixels. Throws [InvalidImage] ("not a PNG") for non-PNG data or
+ * dimensions outside 1..(2³¹ - 1), and [OverLimit] when width × height exceeds 64,000,000.
+ */
+internal fun checkWritePngHeader(source: File) {
+    RandomAccessFile(source, "r").use { input ->
+        if (input.length() < 33 || input.readLong() != PNG) throw InvalidImage("not a PNG")
+        if (input.readInt() != 13 || input.readInt() != IHDR) throw InvalidImage("not a PNG")
+        val header = ByteArray(13).also(input::readFully)
+        if (input.readInt() != checksum(IHDR, header)) throw InvalidImage("not a PNG")
+        val size = ByteBuffer.wrap(header)
+        val width = size.int
+        val height = size.int
+        if (width <= 0 || height <= 0) throw InvalidImage("not a PNG")
+        checkWritePixels(width, height)
+    }
+}
+
 // Android decoders can return the APNG poster even when it is outside the animation.
 // In that case, turn the first frame's fdAT chunks into a still PNG, then place it on the canvas.
 internal fun decodeFirstFrame(source: File, check: () -> Unit, decode: (File) -> Bitmap): Bitmap {

@@ -932,10 +932,7 @@ final class AccessibilityTests: XCTestCase {
         withExtendedLifetime(w) {}
     }
     /// `autofocus` does not run at a replacement (LLP 1029.000.002 D6): a field one adds takes no focus.
-    /// However much the replacement adds, its tree is in when it returns.
     func testAReplacementRunsNoAutofocus() throws {
-        let minimum = StagePlan.minimumOps; StagePlan.minimumOps = 10 // any other batch adding these rows is staged (LLP 1072 T13)
-        defer { StagePlan.minimumOps = minimum }
         let (session, w) = try launchFixture()
         defer { session.destroy() }
         let p = session.presenter
@@ -944,7 +941,7 @@ final class AccessibilityTests: XCTestCase {
         XCTAssertTrue(w.makeFirstResponder(nil))
         let rows = (0..<12).map { "        text \"row \($0)\"\n" }.joined()
         XCTAssertTrue(session.apply(try compile(Self.launchSource + "      column\n" + rows + "      input testId=\"added\" value=\"\" autofocus=true\n")))
-        XCTAssertFalse(session.batchesWaiting, "a replacement's batch is not staged")
+        XCTAssertFalse(session.batchesWaiting)
         p.syncAccessibility() // a later batch's sync
         XCTAssertNil(p.focusedNode)
         withExtendedLifetime(w) {}
@@ -973,6 +970,54 @@ final class AccessibilityTests: XCTestCase {
         waitFor("both link presses") { links.opened.count == 2 }
         XCTAssertEqual(links.opened, ["https://example.com/docs", "https://example.com/help"])
         withExtendedLifetime(window) {}
+    }
+
+    func testMixedCheckedRoleDescriptionAndReadOnlyRangeOnMac() {
+        let (p, w, _, _) = fixture()
+        let cb = NodeView(id: 70, kind: "button", presenter: p)
+        let sw = NodeView(id: 71, kind: "button", presenter: p)
+        let slider = NodeView(id: 72, kind: "view", presenter: p)
+        let section = NodeView(id: 73, kind: "view", presenter: p)
+        let field = NodeView(id: 74, kind: "input", presenter: p)
+        for v in [cb, sw, slider, section, field] {
+            v.frame = NSRect(x: 0, y: 0, width: 120, height: 32)
+            p.root.addSubview(v); p.views[v.id] = v
+        }
+        cb.applyProps(set: ["accessibilityRole": "checkbox", "accessibilityChecked": "mixed", "accessibilityLabel": "All"], clear: [])
+        XCTAssertEqual(cb.accessibilityRole(), .checkBox)
+        XCTAssertEqual(cb.accessibilityValue() as? Int, 2)
+        XCTAssertEqual(cb.menuItemState, .mixed)
+        cb.applyProps(set: ["accessibilityRole": "menuitemcheckbox", "accessibilityChecked": "mixed"], clear: [])
+        XCTAssertEqual(cb.ariaAttribute("AXMenuItemMarkChar") as? String, "-")
+        cb.applyProps(set: ["accessibilityRole": "checkbox", "accessibilityChecked": "true"], clear: [])
+        XCTAssertEqual(cb.accessibilityValue() as? Int, 1)
+        XCTAssertEqual(cb.menuItemState, .on)
+
+        sw.applyProps(set: ["accessibilityRole": "switch", "accessibilityChecked": "mixed", "accessibilityLabel": "Wifi"], clear: [])
+        XCTAssertEqual(sw.accessibilityValue() as? Int, 0, "switch never exposes mixed")
+        XCTAssertEqual(sw.menuItemState, .off)
+
+        slider.applyProps(set: ["accessibilityRole": "slider", "accessibilityValueNow": "50", "accessibilityValueMin": "0", "accessibilityValueMax": "100"], clear: [])
+        XCTAssertTrue(slider.isAccessibilitySelectorAllowed(#selector(NodeView.accessibilityPerformIncrement)))
+        slider.applyProps(set: ["accessibilityReadOnly": "true"], clear: [])
+        XCTAssertFalse(slider.isAccessibilitySelectorAllowed(#selector(NodeView.accessibilityPerformIncrement)))
+        slider.applyProps(set: [:], clear: ["accessibilityReadOnly"])
+        XCTAssertTrue(slider.isAccessibilitySelectorAllowed(#selector(NodeView.accessibilityPerformIncrement)))
+
+        section.applyProps(set: ["semanticTag": "section", "accessibilityLabel": "Intro", "accessibilityRoleDescription": "slide"], clear: [])
+        XCTAssertTrue(section.isAccessibilityElement())
+        XCTAssertEqual(section.accessibilityRoleDescription(), "slide")
+        section.applyProps(set: ["accessibilityRoleDescription": "   "], clear: [])
+        XCTAssertEqual(section.accessibilityRoleDescription(), "region")
+
+        field.applyProps(set: ["accessibilityRoleDescription": "search box", "accessibilityLabel": "Query"], clear: [])
+        p.syncAccessibility()
+        XCTAssertEqual(field.field?.accessibilityRoleDescription(), "search box")
+        XCTAssertEqual(field.field?.cell?.accessibilityAttributeValue(.roleDescription) as? String, "search box")
+        field.applyProps(set: [:], clear: ["accessibilityRoleDescription"])
+        p.syncAccessibility()
+        XCTAssertNotEqual(field.field?.accessibilityRoleDescription(), "search box")
+        withExtendedLifetime(w) {}
     }
 
     /// Runs the main run loop until `done` holds, for at most `timeout` seconds.
@@ -1007,6 +1052,45 @@ final class AccessibilityTests: XCTestCase {
         view.frame = mount.bounds; mount.addSubview(view)
         XCTAssertNil(session.boot(plan: plan, size: CGSize(width: 400, height: 300)).error)
         return (session, w)
+    }
+
+    /// #3366: `tree --ax` classifies names past 200 characters with ECMAScript whitespace rules:
+    /// 201 `U+FEFF` characters trim to empty (no `nameTruncated`), while 201 `U+0085` characters
+    /// are non-whitespace and truncate to 199 + `…` with `nameTruncated: true`.
+    func testAxNameTrimmingPast200CharactersMatchesECMAScriptWhitespace() throws {
+        _ = NSApplication.shared
+        let p = Presenter()
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        w.isReleasedWhenClosed = false
+        w.contentView = p.viewport
+        defer { w.close() }
+        let bom = String(repeating: "\u{FEFF}", count: 201)
+        let nel = String(repeating: "\u{0085}", count: 201)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "button", "handlers": ["press"], "props": ["testId": "bom"]],
+            ["op": "create", "id": 3, "kind": "button", "handlers": ["press"], "props": ["testId": "nel"]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 300.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 100.0, "h": 44.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 50.0, "w": 100.0, "h": 44.0],
+        ]))
+        // Assign directly to avoid Foundation's `JSONSerialization` stripping a leading UTF-8 BOM in `wireBatch`.
+        p.views[2]?.props["accessibilityLabel"] = bom
+        p.views[3]?.props["accessibilityLabel"] = nel
+        p.syncAccessibility()
+        XCTAssertEqual(p.views[2]?.accessibilityLabel()?.count, 201)
+        XCTAssertEqual(p.views[3]?.accessibilityLabel()?.count, 201)
+        let ax = p.axElements(roots: [p.viewport])
+        let items = try XCTUnwrap(ax["elements"] as? [[String: Any]])
+        let bomEl = try XCTUnwrap(items.first { ($0["id"] as? UInt32) == 2 })
+        XCTAssertEqual(bomEl["name"] as? String, "", "201 U+FEFF chars are ECMAScript whitespace -> empty")
+        XCTAssertNil(bomEl["nameTruncated"], "empty whitespace-only name must not set nameTruncated")
+        let nelEl = try XCTUnwrap(items.first { ($0["id"] as? UInt32) == 3 })
+        XCTAssertEqual(nelEl["name"] as? String, String(repeating: "\u{0085}", count: 199) + "…",
+                       "201 U+0085 chars are non-ECMAScript-whitespace -> truncated")
+        XCTAssertEqual(nelEl["nameTruncated"] as? Bool, true)
     }
 }
 #endif

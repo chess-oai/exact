@@ -52,3 +52,32 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
     await page.close();
   }
 }, 60_000);
+
+// Its filter (`--exact-backdrop-filter`) is the backdrop's `backdrop-filter`, beneath the colour. Headless Firefox
+// and WebKit paint no `backdrop-filter` into a screenshot, a box's included, so they are read in the computed
+// style; Chromium's pixels show the blur: beside a black and white edge the black column reads grey.
+for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${engine}: a dialog's backdrop filter blurs the page beneath it`, async () => {
+  const browser = await suiteBrowser(engine);
+  const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
+  try {
+    await page.setContent(`<style>${sheet} body { margin: 0; } #edge { height: 300px; background: linear-gradient(to right, #000 50%, #fff 50%); }</style><div id="exact-root">
+      <div id="edge"></div>
+      <dialog id="frost" style="--exact-backdrop-color:rgba(0, 0, 0, 0); --exact-backdrop-filter:blur(8px)">Frost</dialog>
+    </div>`);
+    const read = async () => {
+      await page.evaluate(() => document.getAnimations().forEach(a => a.finish()));
+      await page.evaluate(() => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok))));
+      const filter = await page.evaluate(() => getComputedStyle(document.getElementById('frost'), '::backdrop').backdropFilter);
+      const { width, data } = decodePng(await page.screenshot());
+      return [filter, data[(10 * width + 196) * 4]];
+    };
+    await page.evaluate(() => document.getElementById('frost').showModal());
+    const [filter, beside] = await read();
+    const grey = engine !== 'chromium' || beside > 40 && beside < 215 || beside;
+    expect([engine, filter, grey]).toEqual([engine, 'blur(8px)', true]);
+    await page.evaluate(() => document.getElementById('frost').close());
+    expect([engine, (await read())[1]]).toEqual([engine, 0]);
+  } finally {
+    await page.close();
+  }
+}, 60_000);

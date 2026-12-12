@@ -6,10 +6,10 @@ import XCTest
 @testable import ExactGroupedLists
 
 /// A custom grouped row beside hand-built list cells (LLP 1084 §2). One whose author says nothing keeps the room above
-/// and below its content and the minimum height of a `UIHostingConfiguration` cell, which are a SwiftUI `List` row's;
+/// and below its content and the minimum height of a `UIHostingConfiguration` cell, which are a SwiftUI `List` row's
+/// and follow Dynamic Type across standard and accessibility text sizes;
 /// one whose author writes no padding and no minimum is a view pinned to the top and bottom of its cell's content
-/// view. `short` is compared at the default size only: UIKit's minimum follows the text size (59 pt at
-/// `.accessibilityLarge`) and Exact's is 52 pt at every size. `line` compares the row's height and where the text's
+/// view. `line` compares the row's height and where the text's
 /// baseline stands in it, which is what shows: Exact's line box is the body's line pitch (LLP 1115.000 D12.2), 22 pt
 /// at the default size, where SwiftUI's `Text` leaves the leading off and is 20 pt tall, with the glyphs at the same
 /// place in the row.
@@ -52,7 +52,11 @@ final class GroupedRowMarginsIOSTests: XCTestCase {
         }
         let host = try XCTUnwrap(presenter.groupedLists as? GroupedListHost)
 
-        for (size, category) in [("large", UIContentSizeCategory.large), ("accessibilityLarge", .accessibilityLarge)] {
+        for (size, category) in [
+            ("extraSmall", UIContentSizeCategory.extraSmall),
+            ("large", .large),
+            ("accessibilityLarge", .accessibilityLarge),
+        ] {
             window.traitOverrides.preferredContentSizeCategory = category
             window.layoutIfNeeded()
             let traits = UITraitCollection(preferredContentSizeCategory: category)
@@ -88,9 +92,7 @@ final class GroupedRowMarginsIOSTests: XCTestCase {
                     let (exactHeight, nativeHeight) = (exact.bounds.height, native.bounds.height)
                     let heights = "\(name) row height \(pair(exactHeight, nativeHeight))"
                     XCTAssertTrue(exactRow.isDescendant(of: exact.contentView), name)
-                    if row != .short || category == .large {
-                        XCTAssertEqual(exactHeight, nativeHeight, accuracy: 0.5, heights)
-                    }
+                    XCTAssertEqual(exactHeight, nativeHeight, accuracy: 0.5, heights)
                     if row == .unsaid {
                         let content = try node("unsaid-box")
                         XCTAssertTrue(content.isDescendant(of: exactRow), name)

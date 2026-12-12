@@ -44,3 +44,12 @@ test('motion: a late frame\'s step covers the frames it missed', async () => {
   const glide = [0, 30, 60, 90, 180, 210, 240].map((y, i) => ({ t: i, missed: i === 4 ? 2 : 0, scroll: [y, 'd'] }));
   expect(motionOf(glide).jumps).toEqual([]);
 });
+
+test('targetBox returns finite boxes and refuses null coordinates (#3195)', async () => {
+  const { targetBox } = await import('./fling.mjs');
+  const ok = { id: 7, testId: 'list', x: 0, y: 0, w: 320, h: 500 };
+  expect(targetBox({ nodes: [ok] }, 'list')).toBe(ok);
+  expect(() => targetBox({ nodes: [{ id: 8, testId: 'list', x: 0, y: 0, w: 320, h: null }] }, 'list'))
+    .toThrow('#8: the host has no finite rectangle');
+  expect(() => targetBox({ nodes: [] }, 'missing')).toThrow('fling: missing has no box on screen');
+});

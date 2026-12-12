@@ -138,6 +138,22 @@ final class AgentPasswordStateTests: XCTestCase {
         XCTAssertEqual(agent.clipboardType(field, "copy", nil)["value"] as? String, "•••")
 
         #if os(macOS)
+        // Host-appended `window.title` is masked against both unbound editor
+        // text (`hunter2`) and bound/displayed password values (`pass`).
+        for title in ["hunter2", "pass"] {
+            window.title = title
+            let maskedReply = agent.stateReply(for: ["op": "state", "reveal": false])
+            let maskedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(maskedReply.utf8)) as? [String: Any])
+            XCTAssertEqual((maskedObj["window"] as? [String: Any])?["title"] as? String, "•••")
+            let revealedReply = agent.stateReply(for: ["op": "state", "reveal": true])
+            let revealedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(revealedReply.utf8)) as? [String: Any])
+            XCTAssertEqual((revealedObj["window"] as? [String: Any])?["title"] as? String, title)
+        }
+        window.title = "visible"
+        let visibleReply = agent.stateReply(for: ["op": "state", "reveal": false])
+        let visibleObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(visibleReply.utf8)) as? [String: Any])
+        XCTAssertEqual((visibleObj["window"] as? [String: Any])?["title"] as? String, "visible")
+
         defer { presenter.alerts.reset() }
         presenter.press(try node("open").id)
         _ = try XCTUnwrap(presenter.alerts.presented)

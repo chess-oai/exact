@@ -291,6 +291,26 @@ final class BatchDecodeTests: XCTestCase {
         }
     }
 
+    func testFixedWideGamutColorDoesNotClearPairedSchemeFlag() throws {
+        let paired = #"[[1,2,3,4],[5,6,7,8]]"#
+        let wideFixed = #"{"cs":[{"s":"display-p3","v":[1,0,0,1]}],"c":[255,0,0,255]}"#
+        let sys = #"{"sys":"exactMissingColor","c":[1,2,3,4]}"#
+        for style in [
+            #"{"text_color":\#(paired),"background_color":\#(wideFixed)}"#,
+            #"{"background_color":\#(wideFixed),"text_color":\#(paired)}"#,
+            #"{"background_color":\#(paired),"text_color":\#(wideFixed)}"#,
+            #"{"text_color":\#(wideFixed),"background_color":\#(paired)}"#,
+            #"{"text_color":\#(sys),"background_color":\#(wideFixed)}"#,
+        ] {
+            let batch = Batch.decode(Data(#"{"ops":[{"op":"paragraph","id":1,"runs":[{"id":2,"parent":1,"style":\#(style)}]}]}"#.utf8))
+            XCTAssertNil(batch.error, style)
+            let run = try XCTUnwrap(batch.ops.first?.runs.first)
+            XCTAssertTrue(run.hasSchemeColor, "fixed wide-gamut colour must not clear paired flag: \(style)")
+        }
+        let fixedOnly = Batch.decode(Data(#"{"ops":[{"op":"paragraph","id":1,"runs":[{"id":2,"parent":1,"style":{"text_color":\#(wideFixed),"background_color":\#(wideFixed)}}]}]}"#.utf8))
+        XCTAssertFalse(try XCTUnwrap(fixedOnly.ops.first?.runs.first).hasSchemeColor)
+    }
+
     func testInlineVisibilityInEitherOperationFieldOrder() throws {
         for (style, hidden) in [("{}", false), (#"{"visibility":"visible"}"#, false),
                                 (#"{"visibility":"hidden"}"#, true), (#"{"visibility":"collapse"}"#, true)] {

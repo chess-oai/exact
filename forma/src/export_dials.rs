@@ -138,7 +138,9 @@ pub(crate) fn candidate(
                 continue;
             }
             let (dial, value) = (dial_of(branch(modes, dark))?, want(context)?);
-            if value.starts_with("light-dark(") || exact_color::parse(&value).is_none() {
+            if exact_color::function_args(value.trim(), "light-dark").is_some()
+                || exact_color::parse(&value).is_none()
+            {
                 return None;
             }
             match &found {

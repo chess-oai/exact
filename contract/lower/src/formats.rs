@@ -29,7 +29,7 @@
 //! | `compact` | from 10⁰ to the last magnitude with a pattern of its own (a larger number takes the last): none, or the integer digits shown, the template, and each plural category's own that differs, after its letter (`f{#} آلاف`), then a negative number's own when it is not the decimal style's negative around the template, after `-` (`sw`'s `-elfu -{#}`) |
 //! | `plurals` | none, or the plural category letters of 0–199 and of 1.0–9.9 by tenths |
 //! | `medium`, `monthYear`, `short` | a date template, then its month names |
-//! | `weekdays` | Sunday's first |
+//! | `weekdays` | Sunday's first (`formatDay`'s `"list"`, `formatDate`'s `"weekday"`) |
 //! | `time`, `time12`, `time23` | a time template, then its day periods: their first minute and their name |
 //! | `dateTime` | the medium date with the short time |
 //! | `days` | today, yesterday and tomorrow, in a label's case |
@@ -37,12 +37,14 @@
 //! | `weekdayLabels` | `"section"`'s weekdays, Sunday's first, with a capital |
 //! | `monthDay` | `formatDate`'s `"month-day"` (`{ month: "short", day: "numeric" }`): a template, then its month names |
 //! | `time2Digit`, `time2Digit12`, `time2Digit23` | `formatTime`'s `"2-digit"` (`{ hour: "2-digit", minute: "2-digit" }`), as `time`: a locale's own pattern and day periods, not the short time's hour padded |
+//! | `weekdaysShort`, `weekdaysNarrow` | `formatDate`'s `"weekday-short"` and `"weekday-narrow"` (`{ weekday: "short" }` and `{ weekday: "narrow" }`), Sunday's first |
+//! | `months`, `monthsShort` | `formatDate`'s `"month"` and `"month-short"` (`{ month: "long" }` and `{ month: "short" }`), January's first |
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 /// The record's fields, in order.
-pub const FIELDS: [&str; 38] = [
+pub const FIELDS: [&str; 42] = [
     "digits",
     "decimal",
     "group",
@@ -81,6 +83,10 @@ pub const FIELDS: [&str; 38] = [
     "time2Digit12Periods",
     "time2Digit23",
     "time2Digit23Periods",
+    "weekdaysShort",
+    "weekdaysNarrow",
+    "months",
+    "monthsShort",
 ];
 
 type Locales = BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
@@ -97,8 +103,7 @@ fn locales() -> &'static Locales {
 /// The listed locale a table's tag formats as: RFC 4647 lookup without
 /// case (`de-CH-x`, `de-CH`, `de`), as a table is chosen for a viewer.
 fn lookup(tag: &str) -> Option<&'static str> {
-    let tag = tag.split("-u-").next().unwrap_or(tag);
-    let mut tag = tag;
+    let mut tag = tag.split("-u-").next().unwrap_or(tag);
     loop {
         if let Some(name) = locales().keys().find(|l| l.eq_ignore_ascii_case(tag)) {
             return Some(name);
@@ -110,13 +115,11 @@ fn lookup(tag: &str) -> Option<&'static str> {
 /// A listed locale's fields, its parents' (the tag less its last subtag)
 /// under its own; a list of the parent's length is patched by index.
 fn fields(name: &str) -> serde_json::Map<String, serde_json::Value> {
-    let mut merged = match name.rfind('-') {
-        Some(at) => match lookup(&name[..at]) {
-            Some(parent) => fields(parent),
-            None => serde_json::Map::new(),
-        },
-        None => serde_json::Map::new(),
-    };
+    let mut merged = name
+        .rsplit_once('-')
+        .and_then(|(parent, _)| lookup(parent))
+        .map(fields)
+        .unwrap_or_default();
     for (key, value) in &locales()[name] {
         match (merged.get_mut(key), value) {
             (Some(serde_json::Value::Array(items)), serde_json::Value::Object(patch)) => {
@@ -167,7 +170,13 @@ pub fn record(tag: &str) -> String {
 /// otherwise than `en`, which the runner's own `en-US` forms print
 /// (LLP 1054.000.003 D6); `None` when none does.
 pub fn records<'a>(tables: impl IntoIterator<Item = &'a str>) -> Option<Vec<String>> {
-    let en = record("en");
     let all: Vec<String> = tables.into_iter().map(record).collect();
+    all.first()?;
+    let en = record("en");
     all.iter().any(|r| *r != en).then_some(all)
+}
+
+#[test]
+fn no_tables_need_no_format_data() {
+    assert_eq!(records([]), None);
 }

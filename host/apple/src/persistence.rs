@@ -42,7 +42,9 @@ impl<D: DataSource> Host<D> {
                 self.pending_store_writes
                     .retain(|pending| pending.name != write.name);
                 self.pending_store_bases.remove(&write.name);
-                changed = true;
+                if !write.name.starts_with(exact_runner::Store::KEPT) {
+                    changed = true;
+                }
                 continue;
             }
             if let Some(stamp) = self
@@ -87,7 +89,9 @@ impl<D: DataSource> Host<D> {
             } else {
                 self.reported_store_failures.remove(&write.name);
                 self.pending_store_bases.remove(&write.name);
-                changed = true;
+                if !write.name.starts_with(exact_runner::Store::KEPT) {
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -126,5 +130,117 @@ impl<D: DataSource> Host<D> {
                 self.pending_store_writes.push(write);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{KeptStore, Platform};
+    use exact_kernel::MonospaceMeasurer;
+    use exact_runner::{DataError, Value};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn kept_cache_writes_do_not_mark_stored_or_trigger_widget_replication() {
+        static WIDGET_NOTICES: AtomicUsize = AtomicUsize::new(0);
+        fn notice(_: &str) {
+            WIDGET_NOTICES.fetch_add(1, Ordering::SeqCst);
+        }
+
+        struct KeptSource {
+            ready: bool,
+        }
+        impl DataSource for KeptSource {
+            fn grants(&self) -> &str {
+                "secret.keep favourite"
+            }
+            fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+                unreachable!()
+            }
+            fn ready(&self) -> bool {
+                self.ready
+            }
+            fn activate(&mut self) -> Result<(), DataError> {
+                self.ready = true;
+                Ok(())
+            }
+            fn answer(
+                &mut self,
+                store: &mut exact_runner::Store,
+                _: &str,
+                _: &[Value],
+            ) -> Result<exact_runner::Answer, DataError> {
+                store.get("favourite");
+                Ok(exact_runner::Answer::Now(Value::record(vec![Value::str(
+                    "cached",
+                )])))
+            }
+        }
+
+        let plan = contract::compile(
+            "shape Text\n  value: string\ncomponent App\n  state count = 0 persist\n  resource favourite = favourite() as shape Text\n  action inc\n    count = count + 1\n  view\n    column\n      text favourite.value\n      button \"Inc\" testId=\"inc\" press=inc\n",
+        )
+        .unwrap()
+        .encode();
+        crate::store::PLATFORM
+            .with(|p| *p.borrow_mut() = Some(Arc::new(ibex2::secrets::MemoryStore::new())));
+        let bindings = crate::store::endow("secret.keep favourite").unwrap();
+        crate::store::PLATFORM.with(|p| *p.borrow_mut() = None);
+        let platform = Platform::of(&bindings);
+
+        let (mut host, boot_json) = Host::boot_stored(
+            &plan,
+            KeptSource { ready: false },
+            Box::new(MonospaceMeasurer::default()),
+            300.0,
+            200.0,
+            None,
+            platform.snapshot(Vec::new()).values,
+            Some(platform.clone()),
+        )
+        .unwrap();
+        host.widget_changed = Some(notice);
+
+        let before = WIDGET_NOTICES.load(Ordering::SeqCst);
+        let batch: serde_json::Value = serde_json::from_str(&host.activate_data()).unwrap();
+        crate::store::flush_kept();
+        assert!(
+            platform
+                .snapshot(Vec::new())
+                .values
+                .iter()
+                .any(|(name, _)| name.starts_with(exact_runner::Store::KEPT)),
+            "kept answer still persists to storage"
+        );
+        assert_ne!(
+            batch["stored"], true,
+            "exact.kept.* writes must not set batch.stored: {batch}"
+        );
+        assert_eq!(
+            WIDGET_NOTICES.load(Ordering::SeqCst),
+            before,
+            "exact.kept.* writes must not notify widgets or replication"
+        );
+
+        // Persisted app state writes still set batch.stored and notify widgets.
+        let boot: serde_json::Value = serde_json::from_str(&boot_json).unwrap();
+        let button_id = boot["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|op| op["op"] == "create" && op["props"]["testId"] == "inc")
+            .and_then(|op| op["id"].as_u64())
+            .expect("Inc button") as u32;
+        let pressed: serde_json::Value =
+            serde_json::from_str(&host.dispatch(button_id, Event::Press)).unwrap();
+        assert_eq!(
+            pressed["stored"], true,
+            "persisted state sets batch.stored: {pressed}"
+        );
+        assert_eq!(WIDGET_NOTICES.load(Ordering::SeqCst), before + 1);
     }
 }

@@ -137,6 +137,7 @@ class AgentDrive(name: String, private val waitSeed: Boolean = false) : Drive {
                     }
                     CarrierRoute.ScrollDragProbe ->
                         say(Exact.agent(request!!.put("longPressMs", android.view.ViewConfiguration.getLongPressTimeout()).toString()))
+                    CarrierRoute.Feel -> say(feel(request!!))
                     CarrierRoute.Agent -> {
                         val answer = Exact.agent(line)
                         val aim = if (request?.optString("op") == "tap") JSONObject(answer) else null
@@ -164,7 +165,10 @@ class AgentDrive(name: String, private val waitSeed: Boolean = false) : Drive {
                     }
                 }
             }
-        } finally { finger?.let { main { it.close() } } }
+        } finally {
+            finger?.let { main { it.close() } }
+            main { Exact.reader?.get()?.view?.scrollFeel?.stop() }
+        }
     }
 
     /**
@@ -221,6 +225,28 @@ class AgentDrive(name: String, private val waitSeed: Boolean = false) : Drive {
         return reply.toString()
     }
 
+    /** In-process scroll-feel probe (`{"op":"feel","action":"info"|"start"|"status"|"stop"}`). */
+    private fun feel(req: JSONObject): String {
+        if (!agentCarried()) return problem("this launch does not carry the agent").toString()
+        val reply = main {
+            val activity = Exact.reader?.get() ?: return@main problem("feel: no active activity")
+            when (val action = req.optString("action")) {
+                "info" -> JSONObject().put("hello", ScrollFeel.hello(activity, activity.view))
+                "start" -> {
+                    val target = req.optInt("target", -1)
+                    if (target < 0) return@main problem("feel start needs a numeric target id")
+                    val fallbackH = req.optDouble("h", 0.0).toFloat().coerceAtLeast(0f)
+                    activity.view.scrollFeel?.stop()
+                    ScrollFeel(activity, activity.view, target, fallbackH).start()
+                }
+                "status" -> activity.view.scrollFeel?.status() ?: JSONObject().put("active", false)
+                "stop" -> activity.view.scrollFeel?.stop() ?: problem("feel: no recording is active")
+                else -> problem("feel: unknown action \"$action\" (expected info, start, status or stop)")
+            }
+        }
+        return tagged(reply)
+    }
+
     private fun tagged(reply: JSONObject): String {
         if (reply.has("moduleMotion")) return reply.toString()
         val tags = JSONObject(Exact.agent("{\"op\":\"tags\"}"))
@@ -237,7 +263,7 @@ class AgentDrive(name: String, private val waitSeed: Boolean = false) : Drive {
 }
 
 internal enum class CarrierRoute {
-    SourceHold, CleanStore, ModuleMotion, FingerTap, Ax, KeyboardAwait, ScrollDragProbe, Agent
+    SourceHold, CleanStore, ModuleMotion, FingerTap, Ax, KeyboardAwait, ScrollDragProbe, Feel, Agent
 }
 
 /** A request for the platform's accessibility tree: `{"op":"tree","ax":true,…}`. */
@@ -253,6 +279,7 @@ internal fun carrierRoute(line: String, hasFinger: Boolean): Pair<CarrierRoute, 
         AGENT_AX.containsMatchIn(line) -> CarrierRoute.Ax
         request?.optString("op") == "keyboard" && request.has("await") -> CarrierRoute.KeyboardAwait
         request?.has("scrollDrag") == true && request.has("probe") -> CarrierRoute.ScrollDragProbe
+        request?.optString("op") == "feel" -> CarrierRoute.Feel
         else -> CarrierRoute.Agent
     }
     return route to request

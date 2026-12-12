@@ -55,10 +55,11 @@ fn a_module_takes_the_manifests_id_when_it_names_none_the_app_or_its_base() {
         let baked = bake(&dir, &Tools::default());
         if case["namesApp"] == true {
             let receipt: serde_json::Value =
-                serde_json::from_str(&baked.expect(&case.to_string()).receipt).unwrap();
+                serde_json::from_str(&baked.unwrap_or_else(|err| panic!("{case}: {err}")).receipt)
+                    .unwrap();
             assert_eq!(receipt["appId"], "test.mixed.dev", "{case}");
         } else {
-            let error = baked.map(|_| ()).expect_err(&case.to_string());
+            let error = baked.map(|_| ()).err().unwrap_or_else(|| panic!("{case}"));
             assert!(error.contains("AppMismatch"), "{case}: {error}");
         }
     }

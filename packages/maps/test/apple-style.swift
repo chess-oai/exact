@@ -110,8 +110,33 @@ private struct AppleStyleTest {
             expectRefusal(k, "view \(k)=\(v)") { _ = try module.view("exact-map", id: "bad", props: base([k: v]), events: loadWatch) }
             check(!touched, "view created before refusing \(k)=\(v)")
         }
+        check(module.liveMapCount == 0, "expected 0 live maps after style views destroyed, got \(module.liveMapCount)")
+        // MapView.destroy() removes its entry from MapsModule.maps and releases the view without waiting for module.destroy().
+        weak var releasedView: AnyObject?
+        try autoreleasepool {
+            let ephemeral = try module.view("exact-map", id: "ephemeral", props: base(), events: noop)
+            releasedView = ephemeral
+            check(module.liveMapCount == 1, "expected 1 live map after mount, got \(module.liveMapCount)")
+            ephemeral.destroy()
+            check(module.liveMapCount == 0, "MapView.destroy() did not remove entry from MapsModule.maps")
+            ephemeral.destroy()
+            check(module.liveMapCount == 0, "second destroy() mutated liveMapCount")
+        }
+        check(releasedView == nil, "destroyed MapView remained retained after destroy()")
+        // Destroying a superseded view with a reused ID must not evict the live replacement.
+        let firstSameId = try module.view("exact-map", id: "reused", props: base(), events: noop)
+        let secondSameId = try module.view("exact-map", id: "reused", props: base(), events: noop)
+        check(module.liveMapCount == 1, "expected 1 live map for reused id, got \(module.liveMapCount)")
+        firstSameId.destroy()
+        check(module.liveMapCount == 1, "destroying superseded view evicted active replacement")
+        secondSameId.destroy()
+        check(module.liveMapCount == 0, "destroying active replacement left live map behind")
         module.destroy {}
+        #if os(iOS)
+        try testCameraRoundTrip()
+        #endif
         try testMarkerImages()
+        try testUnboundSelectionPersistsAcrossUpdates()
         if !failures.isEmpty {
             fputs(failures.map { "FAIL: \($0)\n" }.joined(), stderr)
             exit(1)
@@ -146,6 +171,40 @@ private struct AppleStyleTest {
     private static func a11y(_ v: MKAnnotationView) -> String? { v.accessibilityLabel() }
     #else
     private static func a11y(_ v: MKAnnotationView) -> String? { v.accessibilityLabel }
+    #endif
+
+    #if os(iOS)
+    /// An app that keeps the camera in its state writes each `moveend` back to `zoomLevel`. Where the layout margins
+    /// leave the map less than its bounds (the safe area on iOS), that must not change the zoom. A map with no window gets no `moveend` on macOS, so this runs on iOS only.
+    private static func testCameraRoundTrip() throws {
+        var reported: [String: Any]?
+        let events = ExactPackageEvents(send: { kind, text in
+            guard kind == 8, let body = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
+                  body["exact:event"] as? String == "moveend", let camera = (body["args"] as? [[String: Any]])?.first else { return }
+            reported = camera
+        }, size: { _ in })
+        let module = MapsModule(context: ExactPackageContext(agent: true, session: "camera", changed: { _ in }, log: { _ in }, now: { 0 }))
+        let view = try module.view("exact-map", id: "camera", props: base(), events: events)
+        let map = view.view as! MKMapView
+        map.frame = CGRect(x: 0, y: 0, width: 400, height: 800)
+        #if os(iOS) || os(tvOS)
+        map.layoutMargins = UIEdgeInsets(top: 60, left: 0, bottom: 300, right: 0)
+        map.layoutIfNeeded()
+        #endif
+        func spin() { RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.3)) }
+        try view.setProps(base(["zoomLevel": "15"]))
+        spin()
+        check((reported?["zoom"] as? Double).map { near(CGFloat($0), 15, 0.01) } ?? false, "camera: zoomLevel 15 reported \(String(describing: reported?["zoom"]))")
+        for round in 1...5 {
+            guard let zoom = reported?["zoom"] as? Double else { failures.append("camera: no moveend"); break }
+            try view.setProps(base(["zoomLevel": "\(zoom)"]))
+            spin()
+            check((reported?["zoom"] as? Double).map { near(CGFloat($0), 15, 0.01) } ?? false,
+                  "camera: writing the reported zoom back, round \(round), moved it to \(String(describing: reported?["zoom"]))")
+        }
+        view.destroy()
+        module.destroy {}
+    }
     #endif
 
     private static func testMarkerImages() throws {
@@ -548,6 +607,65 @@ private struct AppleStyleTest {
         check(mapView.imageCache.count > 0, "expected populated imageCache before destroy")
         view.destroy()
         check(mapView.imageCache.count == 0, "imageCache not cleared on destroy")
+        module.destroy {}
+    }
+
+    private static func testUnboundSelectionPersistsAcrossUpdates() throws {
+        var changes: [String] = []
+        let events = ExactPackageEvents(send: { kind, text in if kind == 1 { changes.append(text) } }, size: { _ in })
+        let module = MapsModule(context: ExactPackageContext(agent: true, session: "sel", changed: { _ in }, log: { _ in }, now: { 0 }))
+        let twoMarkers: [[String: Any]] = [
+            ["id": "ferry", "latitude": 37.7955, "longitude": -122.3937, "title": "Ferry"],
+            ["id": "coit", "latitude": 37.8024, "longitude": -122.4058, "title": "Coit"],
+        ]
+        let view = try module.view("exact-map", id: "sel", props: base(["markers": try json(twoMarkers)]), events: events)
+        let mapView = view as! MapView
+        let mkMap = view.view as! PartedMap
+        let selectedIds = { mkMap.selectedAnnotations.compactMap { ($0 as? Marker)?.id } }
+        let ferry = mkMap.annotations.compactMap { $0 as? Marker }.first { $0.id == "ferry" }!
+
+        // Simulate tapping `ferry` without binding `selected`.
+        mkMap.selectAnnotation(ferry, animated: false)
+        let ferryAnnView = mapView.mapView(mkMap, viewFor: ferry) ?? MKAnnotationView(annotation: ferry, reuseIdentifier: nil)
+        ferryAnnView.annotation = ferry
+        mapView.mapView(mkMap, didSelect: ferryAnnView)
+        check(changes == ["ferry"], "tap should emit change ferry, got \(changes)")
+        check(selectedIds() == ["ferry"], "ferry should be selected after tap, got \(selectedIds())")
+
+        // Unrelated prop update with `selected` omitted must preserve the user's selection.
+        try view.setProps(base(["markers": try json(twoMarkers), "apple.emphasisStyle": "muted"]))
+        check(selectedIds() == ["ferry"], "unrelated prop update cleared unbound selection: \(selectedIds())")
+        check(changes == ["ferry"], "unrelated prop update emitted unexpected change: \(changes)")
+
+        // Updating markers while keeping `ferry` and omitting `selected` preserves the selection.
+        let renamedMarkers: [[String: Any]] = [
+            ["id": "ferry", "latitude": 37.7955, "longitude": -122.3937, "title": "Ferry"],
+            ["id": "coit", "latitude": 37.8024, "longitude": -122.4058, "title": "Coit Tower"],
+        ]
+        try view.setProps(base(["markers": try json(renamedMarkers), "apple.emphasisStyle": "muted"]))
+        check(selectedIds() == ["ferry"], "marker update keeping ferry cleared unbound selection: \(selectedIds())")
+
+        // Authoring `selected` switches selection without emitting `change`, and clearing it deselects.
+        try view.setProps(base(["markers": try json(renamedMarkers), "selected": "coit"]))
+        check(selectedIds() == ["coit"], "authored selected=coit did not select coit: \(selectedIds())")
+        check(changes == ["ferry"], "authored selected emitted unexpected change: \(changes)")
+        try view.setProps(base(["markers": try json(renamedMarkers)]))
+        check(selectedIds().isEmpty, "clearing authored selected did not deselect: \(selectedIds())")
+
+        // Removing a user-selected marker while `selected` is omitted clears selection.
+        mkMap.selectAnnotation(ferry, animated: false)
+        mapView.mapView(mkMap, didSelect: ferryAnnView)
+        check(selectedIds() == ["ferry"], "second tap did not select ferry: \(selectedIds())")
+        try view.setProps(base(["markers": try json([renamedMarkers[1]])]))
+        check(selectedIds().isEmpty, "removing tapped marker left stale selection: \(selectedIds())")
+
+        // Authored `selected` targeting a marker that arrives on a later update selects once added.
+        try view.setProps(base(["markers": try json([]), "selected": "coit"]))
+        check(selectedIds().isEmpty, "empty markers should have no selection")
+        try view.setProps(base(["markers": try json(renamedMarkers), "selected": "coit"]))
+        check(selectedIds() == ["coit"], "deferred marker for authored selected was not selected: \(selectedIds())")
+
+        view.destroy()
         module.destroy {}
     }
 }

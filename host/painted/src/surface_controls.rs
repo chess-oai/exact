@@ -517,15 +517,22 @@ impl<D: DataSource> Presenter<D> {
         }
         let surface_was_open = self.surface_takes_keys();
         if let Some(id) = self.focus.or_else(|| {
-            self.surfaces.canvases.keys().copied().find(|view| {
-                self.surfaces.wants_input(*view)
-                    && self.host.route_visibility(*view) == (false, false)
-                    && self
-                        .host
-                        .kernel()
-                        .node(*view)
-                        .is_some_and(|n| n.props.bool(PropId::Disabled) != Some(true))
-            })
+            // Tab with nothing focused takes the first stop (including a
+            // `tabindex=0` canvas), rather than focusing the canvas in
+            // `type_key` and immediately tabbing past it.
+            (code != "Tab")
+                .then(|| {
+                    self.surfaces.canvases.keys().copied().find(|view| {
+                        self.surfaces.wants_input(*view)
+                            && self.host.route_visibility(*view) == (false, false)
+                            && self
+                                .host
+                                .kernel()
+                                .node(*view)
+                                .is_some_and(|n| n.props.bool(PropId::Disabled) != Some(true))
+                    })
+                })
+                .flatten()
         }) {
             let _ = self.type_key(id, code, key, down, repeat);
         } else if down {
@@ -805,8 +812,7 @@ impl<D: DataSource> Presenter<D> {
             return true;
         }
         !self.in_hidden_mover(id) && self.host.kernel().node(id).is_some_and(|n| {
-            n.computed_row(exact_kernel::StyleId::Visibility, |s| s.visibility)
-                == exact_kernel::Visibility::Visible
+            self.host.paints(id)
                 && !disabled_control(&n)
                 && (n.props.get(PropId::TabIndex).is_some()
                     || self.desktop_scroll_focus(id)

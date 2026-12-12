@@ -10,6 +10,21 @@ pub(super) fn is_audio(node: &NodeRef<'_>) -> bool {
     node.node_type == NodeType::Video && node.props.str(PropId::SemanticTag) == Some("audio")
 }
 
+/// Whether the node for a retained row's `NATIVE` op (`id`, `kind`) is still live in `kernel`.
+pub(super) fn native_kind_live(kernel: &Kernel, id: ViewId, kind: u32) -> bool {
+    let Some(node) = kernel.node(id) else {
+        return false;
+    };
+    match kind {
+        k if k == NativeKind::Video as u32 => node.node_type == NodeType::Video,
+        k if k == NativeKind::WebView as u32 => node.node_type == NodeType::WebView,
+        k if k == NativeKind::Module as u32 => node.node_type == NodeType::NativeView,
+        k if k == NativeKind::Surface as u32 => node.node_type == NodeType::Canvas,
+        k if k == NativeKind::Field as u32 => node.node_type == NodeType::TextInput,
+        _ => true,
+    }
+}
+
 pub(super) struct PictureBackend(Box<dyn Backend>, Option<Vec<ViewId>>);
 
 /// A separate pass owns these roots if it reaches them during this paint.
@@ -77,8 +92,9 @@ pub(crate) struct Media {
     pub(crate) commands: std::collections::BTreeMap<exact_kernel::NodeKey, Commands>,
     /// A partitioned iframe's commands (LLP 1020.002 D3), for its reader to run.
     pub(crate) frames: std::collections::BTreeMap<exact_kernel::NodeKey, FrameCommands>,
-    /// Each frame's picture, where the presenter drives the web engine and
-    /// draws its frames itself (`presenter/web_host.rs`).
+    /// Whether the presenter drives the web engine and draws its frames
+    /// itself (`presenter/web_host.rs`), and each frame's picture there.
+    pub(crate) draws_frames: bool,
     pub(crate) web_pixels: std::collections::BTreeMap<ViewId, WebPicture>,
     /// The nodes asked since the last paint: their rows paint again.
     pub(crate) asked: Vec<exact_kernel::NodeKey>,
@@ -100,6 +116,7 @@ impl Default for Media {
             timed: Default::default(),
             commands: Default::default(),
             frames: Default::default(),
+            draws_frames: false,
             web_pixels: Default::default(),
             asked: Vec::new(),
             framed: Default::default(),
@@ -373,6 +390,92 @@ impl Painter {
                 .any(|row| self.backend.row_names_native(row, id))
     }
 
+    /// Release any taped row pin whose native element is gone from `kernel` or
+    /// whose recorded props no longer match `kernel`, so `ROW_FREE` lets the
+    /// live walk update or stop its player on this frame while the tape replays
+    /// its portable visual drawing instead of `ROW_DRAW`.
+    pub(super) fn release_dead_row_pins(&self, kernel: &Kernel) {
+        for (&rid, weak) in &self.rows.pins {
+            if let Some(pin) = weak.upgrade().filter(|p| p.is_live()) {
+                if self.backend.row_has_native(rid, &|id, kind, words, len| {
+                    !self.native_record_current(kernel, id, kind, words, len)
+                }) {
+                    pin.release();
+                }
+            }
+        }
+    }
+
+    fn native_record_current(
+        &self,
+        kernel: &Kernel,
+        id: ViewId,
+        kind: u32,
+        words: &[u32],
+        len: usize,
+    ) -> bool {
+        if !native_kind_live(kernel, id, kind) {
+            return false;
+        }
+        let Some(node) = kernel.node(id) else {
+            return false;
+        };
+        let (mut expected, ignore): (_, &[&str]) = if kind == NativeKind::Video as u32 {
+            (self.media_props(&node), &["objectRect"])
+        } else if kind == NativeKind::Module as u32 {
+            (
+                self.module_props(kernel, &node),
+                &["autoWidth", "autoHeight"],
+            )
+        } else if kind == NativeKind::WebView as u32 {
+            (self.webview_props_read(&node), &[])
+        } else {
+            return true;
+        };
+        let bytes: Vec<u8> = words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .take(len)
+            .collect();
+        let Ok(mut recorded) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        if let Some(obj) = recorded.as_object_mut() {
+            for key in ignore {
+                obj.remove(*key);
+            }
+        }
+        if let Some(obj) = expected.as_object_mut() {
+            for key in ignore {
+                obj.remove(*key);
+            }
+        }
+        recorded == expected
+    }
+
+    fn webview_props_read(&self, node: &NodeRef<'_>) -> serde_json::Value {
+        let p = node.props;
+        let mut props = serde_json::json!({
+            "src": p.str(PropId::Src),
+            "id": p.str(PropId::Id),
+            "testId": p.str(PropId::TestId).filter(|s| !s.is_empty()),
+            "sandbox": p.str(PropId::Sandbox),
+            "partition": p.str(PropId::Partition),
+            "generation": node.key.generation,
+            "slot": node.key.index,
+            "session": self.native_session,
+        });
+        let partition = p.str(PropId::Partition).unwrap_or_default();
+        if let Some(c) = self.media.frames.get(&node.key) {
+            props["commands"] = if c.partition == partition {
+                c.list.iter().cloned().collect()
+            } else {
+                serde_json::json!([])
+            };
+        }
+        props
+    }
+
     pub(crate) fn has_native_output(&self) -> bool {
         self.boxless_native.is_some() || self.backend.hosts_native_elements()
     }
@@ -565,12 +668,16 @@ impl Painter {
         if empty && node.node_type != NodeType::NativeView {
             return;
         }
-        // A frame whose picture the presenter took is drawn here, in its
-        // content box under its clips and radius, as a 2D canvas's is.
+        // A frame the presenter draws gets and changes its picture after its
+        // row is recorded, so no row that holds one is kept. Its picture is
+        // drawn here, in its content box under its clips and radius, as a 2D
+        // canvas's is.
+        if node.node_type == NodeType::WebView && self.media.draws_frames {
+            self.row_refuse();
+        }
         let picture = (self.media.web_pixels.get(&node.id))
             .filter(|p| p.key == node.key && p.session == self.native_session);
         if let Some(paint) = picture.map(|p| p.paint.clone()) {
-            self.row_refuse();
             let clips = std::slice::from_ref(edge);
             self.backend
                 .canvas_frame(&paint.pixels, paint.update, edge.rect, clips, ts);
@@ -603,6 +710,7 @@ impl Painter {
                     "src": p.str(PropId::Src),
                     // What `@exact/browser-automation` finds the frame by (LLP 1020.002 D9).
                     "id": p.str(PropId::Id),
+                    "testId": p.str(PropId::TestId).filter(|s| !s.is_empty()),
                     "sandbox": p.str(PropId::Sandbox),
                     "partition": p.str(PropId::Partition),
                     "generation": node.key.generation,

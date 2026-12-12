@@ -7,8 +7,24 @@
 //! silently widen external admission on an installed binary cohort. Plans with
 //! no restriction omit the field, leaving existing compatibility ids unchanged.
 
-use exact_plan::{ExternalPolicy, Plan, RoutesId};
+use exact_kernel::PropId;
+use exact_plan::{BindingKind, EventKind, ExternalPolicy, Plan, RoutesId};
 use serde_json::{json, Value};
+
+/// Whether any node in `plan` binds `cancel` alongside `navigationPresentation`
+/// (a presented route's refused-dismissal handler). Older native binaries ignore
+/// `cancel` on presented routes, so plans using it start a new native cohort.
+pub(crate) fn binds_modal_route_cancel(plan: &Plan) -> bool {
+    plan.nodes.iter().any(|node| {
+        node.handlers
+            .iter()
+            .any(|h| plan.handler(h).event == EventKind::Cancel)
+            && node.bindings.iter().any(|b| {
+                let b = plan.binding(b);
+                b.kind == BindingKind::Prop && b.id == PropId::NavigationPresentation as u16
+            })
+    })
+}
 
 pub(crate) fn apply(compat: &mut super::Compat, plan: &Plan) {
     let Some(policy) = external_routes_of(plan) else {
@@ -84,5 +100,68 @@ pub(crate) fn external_routes_of(plan: &Plan) -> Option<Value> {
             "fallback": table_fallback,
             "routes": routes,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binds_modal_route_cancel_detects_presented_route_cancel_only() {
+        let with_modal_cancel = contract::compile(
+            r#"routes nav
+  home "/"
+    edit "/edit"
+component App
+  state dirty = true
+  action ask
+    dirty = true
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=`${e.id}`
+            text "Home"
+        if e.name == "edit"
+          column navigationKey=`${e.id}` navigationPresentation="modal" closedby=(dirty ? "none" : "any") cancel=ask
+            text "Edit"
+"#,
+        )
+        .unwrap();
+        assert!(binds_modal_route_cancel(&with_modal_cancel));
+
+        let with_dialog_cancel = contract::compile(
+            r#"component App
+  state n = 0
+  action onCancel
+    n = n + 1
+  view
+    column
+      dialog id="d" cancel=onCancel
+        text "Dialog"
+"#,
+        )
+        .unwrap();
+        assert!(!binds_modal_route_cancel(&with_dialog_cancel));
+
+        let without_cancel = contract::compile(
+            r#"routes nav
+  home "/"
+    edit "/edit"
+component App
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=`${e.id}`
+            text "Home"
+        if e.name == "edit"
+          column navigationKey=`${e.id}` navigationPresentation="modal" closedby="none"
+            text "Edit"
+"#,
+        )
+        .unwrap();
+        assert!(!binds_modal_route_cancel(&without_cancel));
     }
 }

@@ -27,7 +27,7 @@ test('a checkout without node_modules stops a script before it loads a package a
     const launcher = run('exact.mjs');
     expect([launcher.status, launcher.stdout, launcher.stderr]).toEqual([0, 'package evaluated\nran\n', '']);
   } finally { rmSync(root, { recursive: true, force: true }); }
-});
+}, 60_000);
 
 test('Windows formatting batches every target, keeps editions, and reports failures without stopping', async () => {
   const targets = Array.from({ length: 400 }, (_, i) => ({

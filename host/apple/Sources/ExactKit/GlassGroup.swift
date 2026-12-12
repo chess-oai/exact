@@ -51,9 +51,10 @@ final class GlassGroups {
     /// repeats while anything changed (a few rounds at most). Nothing to do
     /// in a presenter that has never had a group. Then the batch's joins
     /// and departures move, from the boxes it laid out.
-    func reconcile() {
+    @discardableResult
+    func reconcile() -> Bool {
         let live = groups.count > 0
-        guard live || active else { return }
+        guard live || active else { return false }
         active = live
         #if os(macOS)
         var reconciled: [NodeView] = []
@@ -70,13 +71,24 @@ final class GlassGroups {
             if !changed { break }
         }
         #if os(macOS)
-        // Reconcile transform routing whenever isolation or group membership changed (`GlassGeometryMac.swift`).
-        for node in glass.allObjects where node.glassRoutingChanged || reconciled.contains(where: { $0 === node }) {
+        // Reconcile transform routing whenever isolation, group membership, a
+        // `transform` list, or an intermediate ancestor transform inside the
+        // group changed, or one the layer cancels no longer applies (`GlassGeometryMac.swift`).
+        var geometryChanged = false
+        for node in glass.allObjects where node.glassRoutingChanged || node.hasGlassAncestorTransform || node.glassCancelsAncestor
+            || node.listMatrix != nil || reconciled.contains(where: { $0 === node }) {
+            let beforeTransform = node.layer?.transform ?? CATransform3DIdentity
+            let beforeGeometry = node.glassGeometry
             node.applyTransform()
+            if !CATransform3DEqualToTransform(beforeTransform, node.layer?.transform ?? CATransform3DIdentity)
+                || beforeGeometry != node.glassGeometry {
+                geometryChanged = true
+            }
         }
-        #endif
-        #if os(iOS) || os(tvOS)
+        return geometryChanged
+        #else
         morph()
+        return false
         #endif
     }
 
@@ -100,13 +112,15 @@ final class GlassGroups {
         }
         let held = root.window == nil ? nil : focused(root)
         let range = (held as? UITextInput)?.selectedTextRange
+        let ringed = held?.hasKeyboardFocusRing == true
         // The authored parent stays: a press held in a moved child goes on
         // (`NodeView.didMoveToSuperview`, `pressResponder`).
         NodeView.containerMoves += 1
         move()
         NodeView.containerMoves -= 1
-        if let held, !held.isFirstResponder, held.window != nil, held.becomeFirstResponder(), let range {
-            (held as? UITextInput)?.selectedTextRange = range
+        if let held, !held.isFirstResponder, held.window != nil, held.becomeFirstResponder() {
+            if ringed { held.restoreKeyboardFocusRing() }
+            if let range { (held as? UITextInput)?.selectedTextRange = range }
         }
         #else
         guard let window = root.window else { return move() }
@@ -186,18 +200,32 @@ extension NodeView {
         return (nil, [])
     }
 
-    /// The group a glass is in, past any isolation (D7).
-    func nearestGlassGroup() -> NodeView? {
+    #if os(macOS)
+    /// The glass container enclosing this node: the nearest, which draws its
+    /// glass (`glassPath`), or with `pastIsolation` its group's.
+    func nearestGlassGroupView(pastIsolation: Bool = false) -> NSView? {
         var view = superview
         while let v = view {
-            #if os(iOS) || os(tvOS)
-            if let group = v as? GlassGroupView { return group.owner }
-            #else
-            if #available(macOS 26.0, *), let group = v as? GlassGroupView, !(group is GlassIsolationView) { return group.owner }
-            #endif
+            if #available(macOS 26.0, *), let group = v as? GlassGroupView, !(pastIsolation && group is GlassIsolationView) { return group }
             view = v.superview
         }
         return nil
+    }
+    #endif
+
+    /// The group a glass is in, past any isolation (D7).
+    func nearestGlassGroup() -> NodeView? {
+        #if os(iOS) || os(tvOS)
+        var view = superview
+        while let v = view {
+            if let group = v as? GlassGroupView { return group.owner }
+            view = v.superview
+        }
+        return nil
+        #else
+        if #available(macOS 26.0, *) { return (nearestGlassGroupView(pastIsolation: true) as? GlassGroupView)?.owner }
+        return nil
+        #endif
     }
 
     /// D7: what `layout <node>` says of a group and of a grouped glass.
@@ -251,7 +279,9 @@ extension NodeView {
     /// A glass that may have joined its group: it moves at the batch's end,
     /// once laid out (`GlassGroups.morph`).
     func materializeJoiningGlass() {
-        guard let presenter, presenter.inputStarted != nil else { return }
+        guard let presenter, presenter.inputStarted != nil,
+              presenter.glassGroups.groups.count > 0,
+              materialView != nil || nativeGlassBody != nil else { return }
         presenter.glassGroups.joining.add(self)
     }
 }
@@ -322,11 +352,11 @@ extension NodeView {
             moveOrPlace(new: true) { made.frame = base.bounds }
             made.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             let children = NodeView.structural(base.subviews)
+            glassGroupView = made
             GlassGroups.moving(in: self) {
                 base.insertSubview(made, at: 0)
                 for child in children { made.contentView.addSubview(child) }
             }
-            glassGroupView = made
             presenter?.glassGroups.groups.add(self)
             presenter?.flats.containerChanged(id)
             return made
@@ -391,6 +421,7 @@ extension NodeView {
                 made.contentView.addSubview(material)
             }
             glassSlot = made
+            if textBoxLayer == nil, let ink = textRasterLayer, ink.superlayer === layer { insertBoxSublayer(ink) }
             sizeMaterial() // made during a layout transition, at its shown size
             return made
         }()
@@ -458,11 +489,11 @@ extension NodeView {
             content.setAccessibilityElement(false)
             made.contentView = content
             let children = NodeView.structural(base.subviews)
+            glassGroupView = made
             GlassGroups.moving(in: self) {
                 base.addSubview(made, positioned: .below, relativeTo: base.subviews.first)
                 for child in children { content.addSubview(child) }
             }
-            glassGroupView = made
             presenter?.glassGroups.groups.add(self)
             return made
         }()
@@ -493,7 +524,12 @@ extension NodeView {
     func syncGlassSlot() {
         let glass = glassBody != nil
         if glass { presenter?.glassGroups.glass.add(self) } else { presenter?.glassGroups.glass.remove(self) }
-        if !glass { releaseGlassIsolation() }
+        if !glass {
+            releaseGlassIsolation()
+            if glassCancelsAncestor || glassFollower != nil || listMatrix != nil || !transformMatrix.isIdentity {
+                applyTransform()
+            }
+        }
     }
 
     /// The glass the pass isolates: a glass material, or a native glass
@@ -506,8 +542,10 @@ extension NodeView {
         guard let isolation = glassIsolation else { return }
         glassIsolation = nil
         let content = isolation.subviews.first { $0 is GlassContent } ?? isolation
+        let host = frameContentHost ?? self
+        let below = web?.superview === host ? web : host.subviews.first
         GlassGroups.moving(in: self) {
-            for held in content.subviews.reversed() { addSubview(held, positioned: .below, relativeTo: subviews.first) }
+            for held in content.subviews.reversed() { host.addSubview(held, positioned: .below, relativeTo: below) }
             isolation.removeFromSuperview()
         }
     }
@@ -520,7 +558,8 @@ extension NodeView {
         let isolated = container != nil && !reasons.isEmpty
         guard isolated != (glassIsolation != nil) else { return false }
         guard isolated else { releaseGlassIsolation(); return true }
-        let made = GlassIsolationView(frame: bounds)
+        let host = material.superview ?? frameContentHost ?? self
+        let made = GlassIsolationView(frame: host.bounds)
         made.owner = self
         made.spacing = 0
         made.autoresizingMask = [.width, .height]
@@ -530,7 +569,7 @@ extension NodeView {
         made.contentView = content
         GlassGroups.moving(in: self) {
             let parked = materialContent.flatMap { $0.superview === material.superview ? $0 : nil }
-            addSubview(made, positioned: .below, relativeTo: material)
+            host.addSubview(made, positioned: .below, relativeTo: material)
             content.addSubview(material)
             if let parked { content.addSubview(parked) }
         }

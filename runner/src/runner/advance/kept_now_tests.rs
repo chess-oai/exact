@@ -4,7 +4,7 @@ use exact_kernel::{Kernel, NodeType};
 use exact_plan::{builder::PlanBuilder, TypeKind, Value};
 
 type Ans = Result<Answer, DataError>;
-const WHY: &str = "was answered at once, which this runner does not keep yet";
+const WHY: &str = "must answer at once, since nothing can stand in for it while it is pending";
 
 enum Feed {
     Now(Value),
@@ -50,9 +50,19 @@ fn boot(p: Plan, feed: Feed, hold: Option<&str>) -> Result<Runner<Fix>, RunnerEr
 }
 
 fn refused<T>(res: Result<T, RunnerError>, src: &str, name: &str) {
-    let w = format!("hold source {src}: {name} {WHY}");
-    let want = format!("Data {{ resource: {name:?}, error: Unavailable({w:?}) }}");
-    assert_eq!(format!("{:?}", res.err().unwrap()), want);
+    let err = res.err().unwrap();
+    assert!(
+        matches!(
+            &err,
+            RunnerError::HeldAtOnce { source, resource }
+                if source == src && resource == name
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        format!("{err:?}"),
+        format!("hold source {src}: {name} {WHY}")
+    );
 }
 
 fn drain(r: &mut Runner<Fix>, held: bool, buf: &mut Vec<(u64, Outcome)>, at: (u64, usize)) {
@@ -641,4 +651,444 @@ fn a_held_store_reader_failing_through_the_seam_is_asked_once() {
     assert_eq!(r.data().1, 2);
     assert!(r.release_source("feed").unwrap().error.is_none());
     assert!(r.failed_resources().len() == 1 && r.failed_resources()[0].1.contains("seam"));
+}
+
+/// A failure kept under a hold is the test's only when a driver fault failed
+/// its own ask: one of its requests, an earlier turn's included, or the ask
+/// itself through `fail source`. The release that publishes it counts it
+/// `arranged` beside the refusal. A fault that failed another resource's
+/// request while it was asked does not (LLP 1103 D5a, LLP 1146 D4).
+#[test]
+fn a_kept_failure_is_arranged_only_when_a_fault_failed_its_own_ask() {
+    use super::{boot, compiled, reply, ticket, Fixture};
+    use crate::FailureKind;
+    let source = "component App\n  resource a = feed(\"a\") as shape string\n  \
+                  resource o = other(\"o\") as shape string\n  action redo\n    refresh a\n    \
+                  refresh o\n  view\n    text \"held\"\n";
+    let mut r = boot(contract::compile(source).unwrap(), Fixture::default());
+    r.measure(true, false);
+    for q in r.take_requests() {
+        r.fulfill(q.ticket, reply("A")).unwrap();
+    }
+    let offline = || Outcome::Failed {
+        kind: FailureKind::Network,
+        message: "offline".into(),
+    };
+    let release = |r: &mut Runner<Fixture>, source: &str| {
+        assert!(r.kept_requests().len() == 1 && r.release_source(source).unwrap().error.is_none());
+        let counts = r.failure_counts();
+        let f = counts.iter().find(|(name, _)| *name == "a").unwrap().1;
+        (f.count, f.arranged)
+    };
+    // `fail fetch` fails `o`'s request while `a`'s is out; `a`'s fails on its own.
+    r.faults().hold_source("feed").unwrap();
+    r.act("redo", vec![]).unwrap();
+    let sent = r.take_requests();
+    r.faults().arm("https://example.test/other/", None).unwrap();
+    let o = sent.iter().find(|q| q.target == "o").unwrap();
+    assert!(r.fault_dispatch(o).is_some());
+    r.fulfill(o.ticket, offline()).unwrap();
+    r.fulfill(ticket(&sent, "a"), offline()).unwrap();
+    assert_eq!(release(&mut r, "feed"), (1, 0));
+    // `fail fetch` fails `a`'s own request.
+    assert!(r.faults().pass("https://example.test/other/"));
+    r.faults().hold_source("feed").unwrap();
+    r.act("redo", vec![]).unwrap();
+    let sent = r.take_requests();
+    r.faults().arm("https://example.test/feed/", None).unwrap();
+    let a = sent.iter().find(|q| q.target == "a").unwrap();
+    assert!(r.fault_dispatch(a).is_some());
+    r.fulfill(a.ticket, offline()).unwrap();
+    r.fulfill(ticket(&sent, "o"), reply("O")).unwrap();
+    assert_eq!(release(&mut r, "feed"), (2, 1));
+    let state = crate::agent::handle(&r, r#"{"op":"state"}"#);
+    assert!(
+        state.contains(r#""a":{"count":2,"arranged":1,"first":"#),
+        "{state}"
+    );
+    // At once: `fail source`, then the source's own failure.
+    assert!(r.faults().pass("https://example.test/feed/"));
+    r.faults().hold_source("feed").unwrap();
+    r.faults()
+        .arm_source("feed", Some("arranged"), None)
+        .unwrap();
+    r.act("redo", vec![]).unwrap();
+    for q in r.take_requests() {
+        r.fulfill(q.ticket, reply("O")).unwrap();
+    }
+    assert_eq!(release(&mut r, "feed"), (3, 2));
+    assert!(r.faults().pass_source("feed"));
+    r.data().fail_now = true;
+    r.faults().hold_source("feed").unwrap();
+    r.act("redo", vec![]).unwrap();
+    for q in r.take_requests() {
+        r.fulfill(q.ticket, reply("O")).unwrap();
+    }
+    assert_eq!(release(&mut r, "feed"), (4, 2));
+
+    // A fault failed the first turn; the source took it and asked again, and
+    // the next turn failed without one.
+    let recover = Fixture {
+        recover: true,
+        ..Fixture::default()
+    };
+    let mut r = boot(
+        compiled("  resource a = post_get(\"p\") as shape string\n"),
+        recover,
+    );
+    r.measure(true, false);
+    let asked = r.take_requests()[0].ticket;
+    r.fulfill(asked, reply("P")).unwrap();
+    r.faults().hold_source("post_get").unwrap();
+    r.act("redo", vec![]).unwrap();
+    let post = r.take_requests();
+    r.faults()
+        .arm("https://example.test/post_get/", None)
+        .unwrap();
+    assert!(r.fault_dispatch(&post[0]).is_some());
+    r.fulfill(post[0].ticket, offline()).unwrap();
+    let get = r.take_requests();
+    assert!(get.len() == 1 && get[0].request.url.ends_with("/post_get/get/retry"));
+    r.fulfill(get[0].ticket, offline()).unwrap();
+    assert_eq!(release(&mut r, "post_get"), (1, 1));
+}
+
+#[test]
+fn held_at_once_refusal_propagates_without_failing_outside_readers_or_replaying_sends() {
+    use exact_plan::{asm::Asm, builder::PlanBuilder};
+
+    struct Hub {
+        ready: bool,
+        other_async: bool,
+        other_stream: bool,
+        other_val: String,
+        save_calls: usize,
+    }
+    impl DataSource for Hub {
+        fn ready(&self) -> bool {
+            self.ready
+        }
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(&mut self, _: &mut Store, src: &str, args: &[Value]) -> Ans {
+            let arg = args.first().and_then(Value::as_str).unwrap_or("");
+            match src {
+                "other_src" if self.other_stream => {
+                    Ok(Answer::stream(Request::get("https://example.test/stream")))
+                }
+                "other_src" if self.other_async => {
+                    Ok(Answer::Later(Request::get("https://example.test/other")))
+                }
+                "other_src" => Ok(Answer::Now(Value::str(&self.other_val))),
+                "fallback" => Ok(Answer::Now(Value::str(&format!("fb:{arg}")))),
+                "feed" => Ok(Answer::Now(Value::str(&format!("main:{arg}")))),
+                "save_src" => {
+                    self.save_calls += 1;
+                    Ok(Answer::Now(Value::str("saved")))
+                }
+                other => Err(DataError::UnknownSource(other.into())),
+            }
+        }
+        fn parse(&mut self, _: &mut Store, _: &str, _: &[Value], o: Outcome) -> Ans {
+            match o {
+                Outcome::Response(r) => Ok(Answer::Now(Value::str(
+                    std::str::from_utf8(&r.body).unwrap(),
+                ))),
+                Outcome::Message(m) => Ok(Answer::Now(Value::str(&m.data))),
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+    }
+
+    let ok = |body: &str| {
+        Outcome::Response(Response {
+            status: 200,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        })
+    };
+
+    // Plan: `other` (unheld), `fb` (`fallback(other)`, placeholder for `main`), `main` (`feed()`),
+    // and an optional `save` mutation (`save_src`).
+    let build_plan = |baked_fb: bool, with_save: bool| {
+        let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+        let s = b.primitive(TypeKind::String);
+        let opt_s = b.option(s);
+        b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+        let other = b.resource("other", "other_src", &[], s, None);
+        b.set_resource_placeholder_value(other, &Value::str("init"));
+        let mut fb_arg = Asm::new();
+        fb_arg.load_resource(other);
+        let fb_arg = b.code(fb_arg);
+        let fb = b.resource("fb", "fallback", &[fb_arg], s, None);
+        let main = b.resource("main", "feed", &[], s, None);
+        b.set_resource_placeholder(main, fb);
+        if baked_fb {
+            b.set_resource_initial(fb, &Value::str("baked_fb"));
+            b.set_resource_initial_args(fb, &[Value::str("init")]);
+            b.set_resource_reader(fb, true);
+        }
+        if with_save {
+            let none = b.constant(&Value::NONE);
+            let slot = b.slot("saved", opt_s, none);
+            let m = b.mutation("save", slot, s);
+            let name = b.str("save_src");
+            let mut body = Asm::new();
+            body.send(m, name, 0);
+            let body = b.code(body);
+            b.action("do_save", &[], &[slot], body);
+        }
+        b.finish().unwrap()
+    };
+
+    // 1. Reconciling commit (`admission.rs` / `time.rs`): scripted `answer source` on `other_src`
+    // and direct reconciling `commit_again` both propagate `HeldAtOnce` without failing `other`.
+    let mut r = Runner::boot(
+        build_plan(false, false),
+        Hub {
+            ready: true,
+            other_async: false,
+            other_stream: false,
+            other_val: "init".into(),
+            save_calls: 0,
+        },
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    r.faults().hold_source("fallback").unwrap();
+    r.faults()
+        .answer_source("other_src", serde_json::json!("v2"))
+        .unwrap();
+    refused(
+        r.changed(ResourceChange::Source("other_src")),
+        "fallback",
+        "fb",
+    );
+    assert!(
+        r.failed_resources().is_empty() && r.reconciling.is_empty(),
+        "outside reader must not fail or leak reconciling"
+    );
+    assert_eq!(r.resource("other"), Some(&Value::str("init")));
+    // Reconciling read already owed before `commit_again` stays intact and unfailed.
+    r.data().other_val = "v3".into();
+    r.force_refresh(0);
+    r.owe(&[0]);
+    refused(r.commit_again(vec![1], "reconcile"), "fallback", "fb");
+    assert!(r.failed_resources().is_empty() && r.reconciling == vec![0]);
+    assert!(r.release_source("fallback").is_ok());
+    assert!(r.changed(ResourceChange::Source("other_src")).is_ok());
+    assert!(r.failed_resources().is_empty() && r.reconciling.is_empty());
+    assert_eq!(r.resource("other"), Some(&Value::str("v2")));
+    assert_eq!(r.resource("fb"), Some(&Value::str("fb:v2")));
+
+    // 2a & 2b. `data_ready` (`kept.rs`), without and with queued pre-ready sends (`unsent`).
+    for with_send in [false, true] {
+        let mut r = Runner::boot(
+            build_plan(true, true),
+            Hub {
+                ready: false,
+                other_async: false,
+                other_stream: false,
+                other_val: "fresh".into(),
+                save_calls: 0,
+            },
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        if with_send {
+            r.act("do_save", vec![]).unwrap();
+            assert_eq!(r.unsent.len(), 1);
+            assert_eq!(r.data().save_calls, 0);
+        }
+        r.hold_source();
+        r.faults().hold_source("fallback").unwrap();
+        r.data().ready = true;
+        refused(r.data_ready(), "fallback", "fb");
+        assert!(
+            r.failed_resources().is_empty(),
+            "stale outside reader must not fail"
+        );
+        assert!(
+            r.source_held(),
+            "host boot hold restored on HeldAtOnce refusal"
+        );
+        assert!(
+            !r.journal().any(|l| l.contains("data_ready was refused")),
+            "queued sends must not be dropped"
+        );
+        if with_send {
+            assert_eq!(r.unsent.len(), 1, "queued send kept");
+            assert_eq!(
+                r.data().save_calls,
+                0,
+                "queued send must not run before refusal"
+            );
+        }
+        assert!(r.release_source("fallback").is_ok());
+        assert!(r.data_ready().unwrap().is_some());
+        assert!(r.failed_resources().is_empty());
+        assert_eq!(r.resource("other"), Some(&Value::str("fresh")));
+        assert_eq!(r.resource("fb"), Some(&Value::str("fb:fresh")));
+        if with_send {
+            assert!(r.unsent.is_empty());
+            assert_eq!(r.data().save_calls, 1, "queued send runs exactly once");
+            assert_eq!(r.slot("saved"), Some(&Value::some(Value::str("saved"))));
+        }
+    }
+
+    // 3a. One-shot reply commit (`reply.rs` `land_reply`): propagates `HeldAtOnce` without
+    // failing the unheld replying resource or dropping its pending ticket.
+    let mut r = Runner::boot(
+        build_plan(false, false),
+        Hub {
+            ready: true,
+            other_async: true,
+            other_stream: false,
+            other_val: "init".into(),
+            save_calls: 0,
+        },
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let reqs = r.take_requests();
+    assert_eq!(reqs.len(), 1);
+    let ticket = reqs[0].ticket;
+    r.faults().hold_source("fallback").unwrap();
+    refused(r.fulfill(ticket, ok("replied")), "fallback", "fb");
+    assert!(
+        r.failed_resources().is_empty(),
+        "replying reader must not fail"
+    );
+    assert!(
+        r.holds(ticket),
+        "pending ticket stays intact across refusal"
+    );
+    assert_eq!(r.resource("other"), Some(&Value::str("init")));
+    assert!(r.release_source("fallback").is_ok());
+    assert!(r.fulfill(ticket, ok("replied")).unwrap().is_some());
+    assert!(r.failed_resources().is_empty());
+    assert_eq!(r.resource("other"), Some(&Value::str("replied")));
+    assert_eq!(r.resource("fb"), Some(&Value::str("fb:replied")));
+
+    // 3b. Stream message commit (`reply.rs` `message`): propagates `HeldAtOnce` without
+    // closing or failing the unheld stream.
+    let mut r = Runner::boot(
+        build_plan(false, false),
+        Hub {
+            ready: true,
+            other_async: false,
+            other_stream: true,
+            other_val: "init".into(),
+            save_calls: 0,
+        },
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let stream_ticket = r.take_requests()[0].ticket;
+    r.faults().hold_source("fallback").unwrap();
+    let msg = Outcome::Message(crate::Message {
+        data: "streamed".into(),
+        id: "1".into(),
+        ..crate::Message::default()
+    });
+    refused(r.fulfill(stream_ticket, msg.clone()), "fallback", "fb");
+    assert!(r.failed_resources().is_empty() && r.holds(stream_ticket));
+    assert!(r.release_source("fallback").is_ok());
+    assert!(r.fulfill(stream_ticket, msg).unwrap().is_some());
+    assert!(r.failed_resources().is_empty() && r.holds(stream_ticket));
+    assert_eq!(r.resource("other"), Some(&Value::str("streamed")));
+    assert_eq!(r.resource("fb"), Some(&Value::str("fb:streamed")));
+}
+
+#[test]
+fn refused_commit_preserves_launch_exemptions_after_force_refresh() {
+    use exact_kernel::{Kernel, NodeType};
+    use exact_plan::{asm::Asm, builder::PlanBuilder, Opcode, TypeKind};
+    type Ans = Result<Answer, DataError>;
+
+    struct Source;
+    impl DataSource for Source {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(&mut self, _: &mut Store, src: &str, _: &[Value]) -> Ans {
+            match src {
+                "other_src" => Ok(Answer::Later(Request::get("https://example.test/other"))),
+                "fallback" => Ok(Answer::Now(Value::str("fb"))),
+                "feed" => Ok(Answer::Now(Value::str("main"))),
+                other => Err(DataError::UnknownSource(other.into())),
+            }
+        }
+        fn parse(&mut self, _: &mut Store, _: &str, _: &[Value], _: Outcome) -> Ans {
+            Ok(Answer::Now(Value::str("done")))
+        }
+    }
+
+    let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+    let s = b.primitive(TypeKind::String);
+    b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+    let other = b.resource("other", "other_src", &[], s, None);
+    b.set_resource_placeholder_value(other, &Value::str("init"));
+    let fb = b.resource("fb", "fallback", &[], s, None);
+    let main = b.resource("main", "feed", &[], s, None);
+    b.set_resource_placeholder(main, fb);
+    let mut refresh_body = Asm::new();
+    refresh_body
+        .refresh(other)
+        .refresh(fb)
+        .op(Opcode::Unit, &[]);
+    let refresh_code = b.code(refresh_body);
+    b.action("refresh_all", &[], &[], refresh_code);
+    let mut r = Runner::boot(
+        b.finish().unwrap(),
+        Source,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+
+    // Seed launch exemptions on `launch`, `overrun.launch`, and the in-flight ticket.
+    assert_eq!(r.pending.len(), 1);
+    r.pending.for_each_mut(|p| p.launch = true);
+    r.launch.push(0);
+    r.overrun.launch = true;
+
+    // Hold `fallback` so the refresh commit rolls back with HeldAtOnce after calling force_refresh.
+    r.faults().hold_source("fallback").unwrap();
+    let err = r.act("refresh_all", vec![]).unwrap_err();
+    assert!(
+        matches!(err, RunnerError::HeldAtOnce { .. }),
+        "expected HeldAtOnce refusal, got {err:?}"
+    );
+    assert_eq!(
+        r.launch,
+        vec![0],
+        "refused refresh commit must restore self.launch"
+    );
+    assert!(
+        r.overrun.launch,
+        "refused refresh commit must restore overrun.launch"
+    );
+    assert!(
+        r.pending.iter().all(|p| p.launch),
+        "refused refresh commit must restore pending launch flags"
+    );
+    assert!(r.refresh_next.is_empty());
+
+    // Once unheld, a standing refresh commit clears all launch exemptions.
+    r.release_source("fallback").unwrap();
+    r.act("refresh_all", vec![]).unwrap();
+    assert!(r.launch.is_empty());
+    assert!(!r.overrun.launch);
+    assert!(r.pending.iter().all(|p| !p.launch));
 }

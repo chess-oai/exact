@@ -574,7 +574,8 @@ pub fn destroy(id: u32) {
     });
 }
 
-/// C exports instantiated by the app's host macro.
+/// The frame-health family's C exports (`exact_frame_health.h`; LLP 1047.001
+/// D3, D10): an Apple entry instantiates them where it links `frame_health`.
 #[macro_export]
 macro_rules! frame_health_exports {
     () => {

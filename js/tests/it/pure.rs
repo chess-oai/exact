@@ -258,7 +258,7 @@ fn a_render_formats_in_the_pages_language_on_any_machine() {
             "",
         );
         if render {
-            module.render_web();
+            module.render_web(None);
         }
         // Bound, then loaded, as a runner's module is and a realm a render server makes ahead.
         module.bind(plan);

@@ -158,7 +158,7 @@ final class GlassGroupIOSTests: XCTestCase {
             ("submit", { p.onSubmit?(try on("submit")) }),
             ("paste", { p.onClipboard?(try on("paste"), 34, "Ada") }),
             ("key", { p.onKey?(try on("key"), KeyPress("a", code: "KeyA")) }),
-            ("contextmenu", { p.onContextmenu?(try on("contextmenu")) }),
+            ("contextmenu", { p.onClipboard?(try on("contextmenu"), 10, sample.line) }),
             ("swiperight", { p.onSwiperight?(try on("swiperight")) }),
             ("refresh", { p.onRefresh?(try on("refresh")) }),
             ("dblclick", { p.onDblclick?(try on("dblclick")) }),
@@ -465,6 +465,78 @@ final class GlassGroupIOSTests: XCTestCase {
             check(step)
         }
         XCTAssertNotNil(probe.window)
+    }
+
+    /// Standalone Liquid Glass buttons, glass materials, and ancestors holding
+    /// glass stay engine-sampled during opacity transitions so UIKit never sees
+    /// model `alpha = 0` on frame 0 while sublayers fade, and toggling
+    /// `pointer-events` beside `opacity` updates `isUserInteractionEnabled`
+    /// without re-applying `UIButton.Configuration`.
+    func testStandaloneGlassOpacityTransitionsStepAlphaWithoutReapplyingButtonConfig() throws {
+        let session = ExactApp.shared.makeSession(label: "glass-fade-\(UUID().uuidString)")
+        defer { session.destroy() }
+        let p = session.presenter
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 1400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        XCTAssertNil(session.boot(plan: try fixturePlan("GLASS_PRESS"), size: window.bounds.size).error)
+        p.viewport.layoutIfNeeded()
+        func node(_ testId: String) throws -> NodeView {
+            try XCTUnwrap(p.views.values.first { $0.props["testId"] == testId }, testId)
+        }
+        let toggle = try node("on-fade")
+        let glassBtnNode = try node("standalone-glass-btn")
+        let glassBtn = try XCTUnwrap(p.controls.controls[glassBtnNode.id] as? NativeButtonIOS)
+        let prominentNode = try node("standalone-prominent-btn")
+        let glassBox = try node("standalone-glass-box")
+        let ancestorNode = try node("standalone-glass-ancestor")
+        let borderedNode = try node("standalone-bordered-btn")
+
+        // Stamp a custom field on the configuration to prove toggling pointer-events does not re-apply it.
+        var marked = try XCTUnwrap(glassBtn.configuration)
+        marked.titlePadding = 13
+        glassBtn.configuration = marked
+        XCTAssertTrue(glassBtn.isUserInteractionEnabled)
+
+        let t0 = session.now() + 100
+        session.apply(session.runtime.startOnFrame(true, at: t0))
+        session.apply(session.runtime.press(toggle.id, now: t0 + 100))
+        session.apply(session.runtime.tick(now: t0 + 112, frame: t0 + 116))
+
+        XCTAssertFalse(glassBtn.isUserInteractionEnabled, "pointer-events: none takes effect")
+        XCTAssertEqual(glassBtn.configuration?.titlePadding, 13, "pointer-events toggle must not reset UIButton.Configuration")
+
+        for (name, v) in [("glass button", glassBtnNode), ("prominent glass", prominentNode),
+                          ("glass box", glassBox), ("glass ancestor", ancestorNode)] {
+            XCTAssertEqual(v.alpha, 1, accuracy: 0.01, "\(name) must not snap to alpha 0 on frame 0")
+            XCTAssertNil(v.layer.animation(forKey: "transition#opacity"), "\(name) must stay sampled")
+        }
+        XCTAssertEqual(borderedNode.alpha, 0, accuracy: 0.01, "non-glass button still hands off to Core Animation")
+        XCTAssertNotNil(borderedNode.layer.animation(forKey: "transition#opacity"))
+
+        session.apply(session.runtime.tick(now: t0 + 212, frame: t0 + 216))
+        for (name, v) in [("glass button", glassBtnNode), ("prominent glass", prominentNode),
+                          ("glass box", glassBox), ("glass ancestor", ancestorNode)] {
+            XCTAssertEqual(v.alpha, 0.5, accuracy: 0.05, "\(name) steps alpha smoothly at midpoint")
+            XCTAssertNil(v.layer.animation(forKey: "transition#opacity"))
+        }
+
+        session.apply(session.runtime.tick(now: t0 + 320, frame: t0 + 324))
+        for (name, v) in [("glass button", glassBtnNode), ("prominent glass", prominentNode),
+                          ("glass box", glassBox), ("glass ancestor", ancestorNode)] {
+            XCTAssertEqual(v.alpha, 0, accuracy: 0.01, "\(name) settles at alpha 0")
+        }
+
+        // Toggle back: pointer-events returns to auto without re-applying configuration, and alpha steps back to 1.
+        session.apply(session.runtime.press(toggle.id, now: t0 + 400))
+        session.apply(session.runtime.tick(now: t0 + 412, frame: t0 + 416))
+        XCTAssertTrue(glassBtn.isUserInteractionEnabled)
+        XCTAssertEqual(glassBtn.configuration?.titlePadding, 13)
+        session.apply(session.runtime.tick(now: t0 + 512, frame: t0 + 516))
+        XCTAssertEqual(glassBtnNode.alpha, 0.5, accuracy: 0.05)
+        session.apply(session.runtime.tick(now: t0 + 620, frame: t0 + 624))
+        XCTAssertEqual(glassBtnNode.alpha, 1, accuracy: 0.01)
     }
 }
 

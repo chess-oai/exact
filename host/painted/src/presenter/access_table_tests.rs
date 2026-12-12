@@ -216,3 +216,75 @@ fn static_list_and_listitem_roles_preserve_names_and_nested_controls() {
         .expect("nested button");
     assert_eq!(undo.parent, items[0].id);
 }
+
+#[test]
+fn authored_table_row_numbers_and_set_positions_override_mounted_counts() {
+    let source = r#"component App
+  view
+    column
+      table aria-rowcount=1000
+        thead
+          tr
+            th
+              text "Move"
+            th
+              text "Power"
+        tbody
+          tr aria-rowindex=40
+            th scope="row" rowspan=2
+              text "Ember"
+            td
+              text "50"
+          tr aria-rowindex=41
+            td
+              text "60"
+      row role="tablist" aria-label="Slides"
+        button "Slide 4" role="tab" aria-posinset=4 aria-setsize=12
+        button "Slide 5" role="tab" aria-posinset=5 aria-setsize=12
+      column role="listbox" aria-label="Fruits"
+        text "Apple" role="option" aria-posinset=5 aria-setsize=100
+        text "Banana" role="option" aria-posinset=6 aria-setsize=100
+      column role="listbox" aria-label="Stream"
+        text "Live 3" role="option" aria-posinset=3 aria-setsize=-1
+      column role="listbox" aria-label="Mixed"
+        text "Known" role="option" aria-posinset=2 aria-setsize=10
+        text "Unknown" role="option" aria-setsize=-1
+"#;
+    let mut p = boot(source, (360., 600.), 0);
+    let nodes = read(&mut p);
+    let holder = |name: &str| {
+        let parent = named(&nodes, name).parent;
+        nodes.iter().find(|n| n.id == parent).unwrap()
+    };
+    let table = nodes.iter().find(|n| n.role == role::TABLE).unwrap();
+    assert_eq!(table.grid, [0, 1000, 0, 2]);
+    let rows: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.role == role::ROW)
+        .map(|n| n.grid)
+        .collect();
+    assert_eq!(rows, [[1, 1, 1, 2], [40, 1, 1, 2], [41, 1, 1, 2]]);
+    assert_eq!(holder("Move").grid, [1, 1, 1, 1]);
+    assert_eq!(holder("Ember").grid, [40, 2, 1, 1]);
+    assert_eq!(holder("50").grid, [40, 1, 2, 1]);
+    assert_eq!(holder("60").grid, [41, 1, 2, 1]);
+
+    let slides = named(&nodes, "Slides");
+    assert_eq!(slides.set, (0, 12));
+    assert_eq!(named(&nodes, "Slide 4").set, (4, 12));
+    assert_eq!(named(&nodes, "Slide 5").set, (5, 12));
+
+    let fruits = named(&nodes, "Fruits");
+    assert_eq!(fruits.set, (0, 100));
+    assert_eq!(named(&nodes, "Apple").set, (5, 100));
+    assert_eq!(named(&nodes, "Banana").set, (6, 100));
+
+    let stream = named(&nodes, "Stream");
+    assert_eq!(stream.set, (0, -1));
+    assert_eq!(named(&nodes, "Live 3").set, (3, -1));
+
+    let mixed = named(&nodes, "Mixed");
+    assert_eq!(mixed.set, (0, 0));
+    assert_eq!(named(&nodes, "Known").set, (2, 10));
+    assert_eq!(named(&nodes, "Unknown").set, (0, -1));
+}

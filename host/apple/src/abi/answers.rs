@@ -118,7 +118,8 @@ impl<D: DataSource> Bridge<D> {
     /// Where a picked file named `{"name":N}` is copied in.
     pub fn picked_path(&mut self, len: usize) -> u32 {
         self.answer(len, |h, request| {
-            crate::picker::with_files(agent::picked_path(h.runner_mut(), request))
+            let app_id = h.runner().data_ref().app_id().to_owned();
+            crate::picker::with_files_for(&app_id, agent::picked_path(h.runner_mut(), request))
         })
     }
 

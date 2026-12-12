@@ -4,6 +4,7 @@ import {runInNewContext} from 'node:vm';
 import {createHash} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {bundleHostModule} from '../../web-js/glue.mjs';
+import {injectWasmDevScripts} from '../dev-startup.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const encoder = new TextEncoder();
@@ -65,4 +66,14 @@ test('a generation reads its assets when asked, verified, and keeps them for the
   // A file whose bytes do not match its card is refused when read.
   const third = await generation(true);
   await expect(third.get('assets/unused.tex').read()).rejects.toThrow('payload integrity failed: assets/unused.tex');
+});
+
+test('wasm dev loop injects generation meta and dev.js for both glue.js and interaction-activated document-glue.js', () => {
+  const meta = '<meta name="exact-dev-generation" content="{}">\n';
+  for (const script of ['./glue.js', './document-glue.js']) {
+    const html = `<!doctype html><body><script type="module" src="${script}"></script></body>`;
+    expect(injectWasmDevScripts(html, meta)).toBe(
+      `<!doctype html><body>${meta}<script type="module" src="${script}"></script>\n<script type="module" src="./dev.js"></script></body>`,
+    );
+  }
 });

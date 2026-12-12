@@ -37,6 +37,9 @@ package protocol ListHosting: AnyObject {
 
     // Fills.
     var fillPending: Set<UInt32> { get }
+    var waitingForOwner: Bool { get }
+    var inBatch: Bool { get }
+    func resumeAfterOwnerIdle()
     var glimpses: Set<UInt32> { get }
     var fillLatency: [UInt32: Double] { get }
     @discardableResult func fillSlice(_ view: UInt32, limit: UInt32, glimpse: Bool) -> Int
@@ -55,7 +58,7 @@ package protocol ListHosting: AnyObject {
     func changed(_ view: UInt32, user: Bool, sequenceAdvanced: Bool)
     func animationEnded(_ view: UInt32, dragging: Bool, atTarget: Bool?)
     func stopAnimation(_ view: UInt32)
-    func landed(_ view: UInt32, at now: Double)
+    @discardableResult func landed(_ view: UInt32, at now: Double) -> Int
     func advanceScrollSequence(_ view: UInt32)
     func ancestorMoving(_ view: UInt32) -> Bool
     /// List `id`'s scroll ended: a travelled window returns to the ordinary one.
@@ -97,10 +100,19 @@ package protocol ListHosting: AnyObject {
     func observeKnobDrags()
     func limitPrepared()
     func heard(_ event: NSEvent)
+    /// Whether the most recent outermost batch applied a relative anchor shift.
+    var batchShifted: Bool { get }
+    /// Whether `id` has a pending relative anchor shift eligible for `preShift`.
+    func hasPendingShift(_ id: UInt32) -> Bool
+    /// Apply a pending relative anchor shift before `TableFeed.sync` lays out its table.
+    @discardableResult func preShift(_ id: UInt32) -> Bool
     #endif
 }
 
 extension ListHosting {
+    package var waitingForOwner: Bool { false }
+    package var inBatch: Bool { false }
+    package func resumeAfterOwnerIdle() {}
     func userIntent(_ view: UInt32) { userIntent(view, travel: false) }
     @discardableResult func fillSlice(_ view: UInt32, limit: UInt32) -> Int { fillSlice(view, limit: limit, glimpse: false) }
     func changed(_ view: UInt32, user: Bool = false) { changed(view, user: user, sequenceAdvanced: false) }
@@ -112,6 +124,10 @@ extension ListHosting {
     #if os(iOS) || os(tvOS)
     package func portMoved(_ id: UInt32, since mark: ListPortMark) { portMoved(id, since: mark, at: nil) }
     package func invalidatePresent(_ batch: Batch) {}
+    #else
+    package var batchShifted: Bool { false }
+    package func hasPendingShift(_ id: UInt32) -> Bool { false }
+    @discardableResult package func preShift(_ id: UInt32) -> Bool { false }
     #endif
 }
 
@@ -146,7 +162,7 @@ final class NoLists: ListHosting {
     func changed(_ view: UInt32, user: Bool, sequenceAdvanced: Bool) {}
     func animationEnded(_ view: UInt32, dragging: Bool, atTarget: Bool?) {}
     func stopAnimation(_ view: UInt32) {}
-    func landed(_ view: UInt32, at now: Double) {}
+    @discardableResult func landed(_ view: UInt32, at now: Double) -> Int { 0 }
     func advanceScrollSequence(_ view: UInt32) {}
     func ancestorMoving(_ view: UInt32) -> Bool { false }
     func rested(_ id: UInt32) {}

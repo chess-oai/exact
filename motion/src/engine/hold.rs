@@ -528,6 +528,9 @@ impl Engine {
         self.held.remove(&token.serial);
         let held_clamp = self.held_clamps.remove(&token.serial);
         let key = (token.node, token.property);
+        let box_size = (token.property == Property::Translate)
+            .then(|| self.box_size(token.node))
+            .flatten();
         let slot = self.slots.get_mut(&key).expect("live hold");
         let from = slot.presented();
         if let Some(hc) = held_clamp {
@@ -570,6 +573,7 @@ impl Engine {
                 start,
                 from,
                 1.0,
+                box_size,
             );
             curve.pending = pend;
             curve.clamp = return_clamp;

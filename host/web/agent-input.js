@@ -187,27 +187,171 @@ function clear(el, middle) {
 // touch. A paragraph's inline runs are not `data-exact-text`; only the paragraph is.
 const folded = el => { const d = getComputedStyle(el).display; return d === "contents" || d === "inline" && el.hasAttribute("data-exact-text"); };
 
+/** Connected painted clones and owning flowed paragraph for a detached inline run, or null if stale. */
+export function flowRun(el) {
+  if (!el || el.isConnected !== false || typeof document?.querySelectorAll !== "function") return null;
+  let top = el;
+  while (top.parentElement) top = top.parentElement;
+  const clones = [];
+  for (const node of document.querySelectorAll("[data-flow-fragment] *")) {
+    if (node.exactFlowOriginal === el) clones.push(node);
+  }
+  if (clones.length) {
+    const owner = clones[0].closest("[data-flow-fragment]")?.parentElement ?? null;
+    if (owner?.isConnected) return { owner, top, clones };
+  }
+  for (const para of document.querySelectorAll("[data-exact-text]")) {
+    if (!para.isConnected || !para.querySelector(":scope > [data-flow-fragment]")) continue;
+    const originals = para.exactFlowOriginals ?? para.$flow?.kids;
+    if (originals?.includes(top)) return { owner: para, top, clones };
+  }
+  return null;
+}
+
+// 2D linear projection from `el`'s local border-box space to viewport pixels, including ancestor CSS transforms and zoom.
+function linearTransform(el) {
+  const L = new DOMMatrix();
+  for (let n = el; n; n = n.parentElement) {
+    const cs = getComputedStyle(n);
+    if (cs.display === "contents") continue;
+    const M = new DOMMatrix();
+    if (cs.rotate && cs.rotate !== "none") {
+      const t = cs.rotate.trim().split(/\s+/);
+      M.multiplySelf(new DOMMatrix(t.length === 1 ? `rotate(${t[0]})` : t.length === 2 ? `rotate${t[0].toUpperCase()}(${t[1]})` : `rotate3d(${t[0]},${t[1]},${t[2]},${t[3]})`));
+    }
+    if (cs.scale && cs.scale !== "none") {
+      const [sx, sy = sx, sz = 1] = cs.scale.trim().split(/\s+/).map(s => (s.endsWith("%") ? parseFloat(s) / 100 : Number(s)));
+      M.scaleSelf(sx, sy, sz);
+    }
+    if (cs.transform && cs.transform !== "none") M.multiplySelf(new DOMMatrix(cs.transform));
+    M.e = M.f = 0;
+    L.preMultiplySelf(M);
+  }
+  const z = el.currentCSSZoom ?? 1;
+  if (z !== 1) L.scaleSelf(z, z);
+  return L;
+}
+
+const normalLhCache = new Map();
+// Resolve `line-height: normal` in local CSS pixels for `cs`'s font, including font lineGap that Range glyph boxes omit.
+function normalLineHeight(cs, fallback) {
+  const host = document.documentElement;
+  if (!host || typeof document.createElement !== "function") return fallback;
+  const props = ["fontFamily", "fontSize", "fontWeight", "fontStyle", "fontStretch", "fontVariant", "fontOpticalSizing", "fontVariationSettings"];
+  const key = `${props.map(p => cs[p] ?? "").join("\0")}\0${document.fonts?.size ?? 0}\0${document.fonts?.status ?? ""}`;
+  if (normalLhCache.has(key)) return normalLhCache.get(key);
+  const probe = document.createElement("div");
+  probe.style.cssText = "all:initial;position:fixed;visibility:hidden;pointer-events:none;line-height:normal;height:1lh";
+  for (const prop of props) if (cs[prop]) probe.style[prop] = cs[prop];
+  host.appendChild(probe);
+  try {
+    let h = parseFloat(getComputedStyle(probe).height);
+    if (!(Number.isFinite(h) && h > 0)) {
+      probe.style.height = "auto";
+      probe.textContent = "\u200b";
+      h = probe.getBoundingClientRect().height / (host.currentCSSZoom || 1);
+    }
+    if (h > 0) {
+      if (normalLhCache.size >= 64) normalLhCache.clear();
+      normalLhCache.set(key, h);
+      return h;
+    }
+    return fallback;
+  } finally {
+    probe.remove();
+  }
+}
+
 // A view's box as the agent reports it. A folded text has no block box of its own: its box is the anonymous block its
 // text is, as a style-less block child's was — its line boxes along the main axis, and its box's content box across
 // when the box stretches its items (a block, or a flex or grid box that stretches). A Back control its route's bar
 // stands for (index.html) is where that bar's Back is, so a tap that names it presses that Back, as a person does.
 export function viewBox(el) {
+  if (el.isConnected === false) {
+    const flow = flowRun(el);
+    if (!flow?.clones.length) return new DOMRect(0, 0, 0, 0);
+    let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    for (const clone of flow.clones) {
+      for (const rect of clone.getClientRects()) {
+        if (!rect.width && !rect.height) continue;
+        if (rect.left < left) left = rect.left;
+        if (rect.top < top) top = rect.top;
+        if (rect.right > right) right = rect.right;
+        if (rect.bottom > bottom) bottom = rect.bottom;
+      }
+    }
+    return left < Infinity ? new DOMRect(left, top, right - left, bottom - top) : new DOMRect(0, 0, 0, 0);
+  }
   const back = backButton(el, false);
   if (back) return back.getBoundingClientRect();
   if (!folded(el)) return el.getBoundingClientRect();
   const range = document.createRange();
   range.selectNodeContents(el);
-  const t = range.getBoundingClientRect(), p = el.parentElement;
+  const t = range.getBoundingClientRect();
+  let p = el.parentElement;
+  while (p && getComputedStyle(p).display === "contents") p = p.parentElement;
   if (!p) return t;
   const cs = getComputedStyle(p), b = p.getBoundingClientRect(), n = s => parseFloat(cs[s]) || 0;
   if (!b.width && !b.height && !t.width && !t.height) return new DOMRect(0, 0, 0, 0);
-  const sx = p.offsetWidth ? b.width / p.offsetWidth : 1, sy = p.offsetHeight ? b.height / p.offsetHeight : 1;
-  const left = b.left + (n("borderLeftWidth") + n("paddingLeft")) * sx, right = b.right - (n("borderRightWidth") + n("paddingRight")) * sx;
-  const top = b.top + (n("borderTopWidth") + n("paddingTop")) * sy, bottom = b.bottom - (n("borderBottomWidth") + n("paddingBottom")) * sy;
   const flex = /flex|grid/.test(cs.display), row = flex && cs.display.includes("flex") && !cs.flexDirection.startsWith("column");
   const stretch = !flex || /normal|stretch/.test(cs.alignItems);
-  if (row) return stretch ? new DOMRect(t.x, top, t.width, Math.max(0, bottom - top)) : t;
-  return stretch ? new DOMRect(left, t.y, Math.max(0, right - left), t.height) : t;
+  if (typeof DOMMatrix !== "function" || typeof p.offsetWidth !== "number" || typeof p.clientWidth !== "number") {
+    const left = b.left + n("borderLeftWidth") + n("paddingLeft"), right = b.right - n("borderRightWidth") - n("paddingRight");
+    const top = b.top + n("borderTopWidth") + n("paddingTop"), bottom = b.bottom - n("borderBottomWidth") - n("paddingBottom");
+    if (row) return stretch ? new DOMRect(t.x, top, t.width, Math.max(0, bottom - top)) : t;
+    return stretch ? new DOMRect(left, t.y, Math.max(0, right - left), t.height) : t;
+  }
+  const L = linearTransform(p), det = L.a * L.d - L.b * L.c;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-9) return t;
+  const pw = p.offsetWidth, ph = p.offsetHeight;
+  const cx0 = b.left + b.width / 2, cy0 = b.top + b.height / 2;
+  const toLocal = (vx, vy) => {
+    const dx = vx - cx0, dy = vy - cy0;
+    return [(L.d * dx - L.c * dy) / det + pw / 2, (-L.b * dx + L.a * dy) / det + ph / 2];
+  };
+  const toView = (lx, ly) => {
+    const dx = lx - pw / 2, dy = ly - ph / 2;
+    return [L.a * dx + L.c * dy + cx0, L.b * dx + L.d * dy + cy0];
+  };
+  // Measure one collapsed caret in local coordinates to recover the glyph height under any rotation or skew.
+  let gh = 0;
+  const cd = Math.hypot(L.c, L.d);
+  if (cd > 1e-9 && typeof document.createTreeWalker === "function") {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let tn; (tn = walker.nextNode()); ) {
+      if (!tn.nodeValue) continue;
+      const at = Math.max(0, tn.nodeValue.search(/\S/));
+      const cr = document.createRange();
+      cr.setStart(tn, at); cr.setEnd(tn, at);
+      const cb = cr.getBoundingClientRect();
+      if (cb.width || cb.height) { gh = Math.hypot(cb.width, cb.height) / cd; break; }
+    }
+  }
+  const elCs = getComputedStyle(el);
+  const lhNum = parseFloat(elCs.lineHeight);
+  const lh = Number.isFinite(lhNum) ? lhNum : normalLineHeight(elCs, gh);
+  const topLead = Math.floor((lh - gh) / 2), botLead = lh - gh - topLead;
+  const cleft = (p.clientLeft ?? 0) + n("paddingLeft"), cright = Math.max(cleft, (p.clientLeft ?? 0) + p.clientWidth - n("paddingRight"));
+  const ctop = (p.clientTop ?? 0) + n("paddingTop"), cbottom = Math.max(ctop, (p.clientTop ?? 0) + p.clientHeight - n("paddingBottom"));
+  const sx = p.scrollLeft || 0, sy = p.scrollTop || 0;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  const ab2 = L.a * L.a + L.b * L.b, aa = Math.abs(L.a), bb = Math.abs(L.b), cc = Math.abs(L.c), dd = Math.abs(L.d);
+  for (const r of [...range.getClientRects()].filter(q => q.width || q.height)) {
+    const [lx, ly] = toLocal(r.left + r.width / 2, r.top + r.height / 2);
+    const gw = ab2 > 1e-18 ? Math.max(0, ((r.width - cc * gh) * aa + (r.height - dd * gh) * bb) / ab2) : 0;
+    minX = Math.min(minX, lx - gw / 2);
+    maxX = Math.max(maxX, lx + gw / 2);
+    minY = Math.min(minY, ly - gh / 2 - topLead);
+    maxY = Math.max(maxY, ly + gh / 2 + botLead);
+  }
+  if (!Number.isFinite(minX)) { minX = maxX = cleft - sx; minY = maxY = ctop - sy; }
+  let x0 = minX, x1 = maxX, y0 = minY, y1 = maxY;
+  if (row) { if (stretch) { y0 = ctop - sy; y1 = cbottom - sy; } }
+  else { if (stretch) { x0 = cleft - sx; x1 = cright - sx; } }
+  const pts = [toView(x0, y0), toView(x1, y0), toView(x0, y1), toView(x1, y1)];
+  const vx0 = Math.min(...pts.map(q => q[0])), vx1 = Math.max(...pts.map(q => q[0]));
+  const vy0 = Math.min(...pts.map(q => q[1])), vy1 = Math.max(...pts.map(q => q[1]));
+  return new DOMRect(vx0, vy0, vx1 - vx0, vy1 - vy0);
 }
 
 // An empty inline block's bottom margin edge is its CSS baseline. Put it in
@@ -240,7 +384,7 @@ export function layoutBoxes(views, gpu) {
   const r2 = (x) => Math.round(x * 100) / 100;
   const nodes = [];
   for (const [id, el] of [...views].sort((a, b) => a[0] - b[0])) {
-    if (!el.isConnected) continue;
+    if (!el.isConnected && !flowRun(el)) continue;
     const r = gpu?.placementHidden(el) ? new DOMRect() : viewBox(el);
     const n = { id, x: r2(r.x), y: r2(r.y), w: r2(r.width), h: r2(r.height) };
     if (el instanceof HTMLIFrameElement) {
@@ -380,5 +524,5 @@ export async function glidesSettled(budget) {
     budget.ms = Math.max(0, budget.ms - (performance.now() - started));
   }
 }
-export const agentInput = { backButton, guestOutline, guestTap, guestType, reveal, viewBox, textBaseline, layoutBoxes, scrollRange, selectAll, typeControl, typeRefusal, watchGlides, glidesSettled, scrollsSeen };
+export const agentInput = { backButton, guestOutline, guestTap, guestType, reveal, flowRun, viewBox, textBaseline, layoutBoxes, scrollRange, selectAll, typeControl, typeRefusal, watchGlides, glidesSettled, scrollsSeen };
 if (globalThis.exact) Object.assign(globalThis.exact, { agentInput });

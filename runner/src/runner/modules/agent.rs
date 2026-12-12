@@ -202,7 +202,7 @@ impl<D: DataSource> Runner<D> {
             if v.get("extension").is_none() {
                 let (receipts, error) = self.apply_announced();
                 if let Some(e) = error {
-                    return refuse(format!("prefer permission: {e:?}"));
+                    return Some((receipts, Err(format!("prefer permission: {e:?}"))));
                 }
                 let reply = json!({ "permission": self.extensions.permission });
                 return Some((receipts, Ok(reply.to_string())));
@@ -284,7 +284,7 @@ impl<D: DataSource> Runner<D> {
         self.settle_values();
         let (receipts, error) = self.apply_announced();
         if let Some(e) = error {
-            return refuse(format!("prefer extension: {e:?}"));
+            return Some((receipts, Err(format!("prefer extension: {e:?}"))));
         }
         let reply = json!({ "extension": self.extensions.preferred, "permission": self.extensions.permission });
         Some((receipts, Ok(reply.to_string())))
@@ -602,4 +602,91 @@ pub fn source_answer_readers<'a>(
                 (plan.str(r.name), answer_ty)
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Answer, DataError, DataSource, Runner, Store};
+    use exact_kernel::{Kernel, NodeType};
+    use exact_plan::builder::PlanBuilder;
+    use exact_plan::{TypeKind, Value};
+
+    struct FailSecond {
+        fail_b: bool,
+        a_version: u32,
+    }
+
+    impl DataSource for FailSecond {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+
+        fn answer(
+            &mut self,
+            _: &mut Store,
+            source: &str,
+            _: &[Value],
+        ) -> Result<Answer, DataError> {
+            match source {
+                "src_a" => {
+                    self.a_version += 1;
+                    Ok(Answer::Now(Value::str(&format!("a{}", self.a_version))))
+                }
+                "src_b" if self.fail_b => Err(DataError::Unavailable("b refused".into())),
+                "src_b" => Ok(Answer::Now(Value::str("b1"))),
+                other => Err(DataError::UnknownSource(other.into())),
+            }
+        }
+    }
+
+    #[test]
+    fn prefer_preserves_committed_receipts_when_later_announcement_refuses() {
+        let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+        let string = b.primitive(TypeKind::String);
+        let _ = b.source("src_a", &[], string);
+        let _ = b.source("src_b", &[], string);
+        let s_mod = b.source("status", &[], string);
+        b.resource("ra", "src_a", &[], string, None);
+        b.resource("rb", "src_b", &[], string, None);
+        b.module(
+            s_mod,
+            ("geo", "@fixture/geo"),
+            "status",
+            false,
+            false,
+            "never",
+            "",
+            &json!({"default": "ok", "permission": {"name": "geo"}}).to_string(),
+        );
+        b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+        let plan = b.finish().unwrap();
+
+        for request in [
+            r#"{"op":"prefer","permission":{"geo":"granted"}}"#,
+            r#"{"op":"prefer","extension":{"geo.status":"custom"}}"#,
+        ] {
+            let mut r = Runner::boot(
+                plan.clone(),
+                FailSecond {
+                    fail_b: false,
+                    a_version: 0,
+                },
+                Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+            .unwrap();
+            r.data().fail_b = true;
+            r.announce_source("src_a");
+            r.announce_source("src_b");
+            let (receipts, reply) = r.extension_agent(request).unwrap();
+            assert!(reply.is_err(), "{request}: {reply:?}");
+            assert_eq!(
+                receipts.len(),
+                1,
+                "{request}: committed receipt before refusal must be preserved"
+            );
+        }
+    }
 }

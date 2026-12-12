@@ -80,14 +80,19 @@ test('a backdated product stays fresh over build-script outputs written before i
   try {
     const product = resolve(dir, 'compiler'), dep = `${product}.d`;
     const crate = resolve(dir, 'dep'), source = resolve(crate, 'src/lib.rs'), table = resolve(crate, 'schema.json');
-    const buildOut = resolve(dir, 'build/fixture/0123456789abcdef/out'), generated = resolve(buildOut, 'schema.rs');
+    const buildOut = resolve(dir, 'build/target/debug/build/fixture/0123456789abcdef/out'), generated = resolve(buildOut, 'schema.rs');
     mkdirSync(resolve(crate, 'src'), { recursive: true });
     mkdirSync(buildOut, { recursive: true });
-    writeFileSync(resolve(crate, 'Cargo.toml'), '[package]\nname="fixture"\nversion="0.1.0"\n');
+    writeFileSync(resolve(crate, 'Cargo.toml'), "[package]\nname='fixture'\nversion='0.1.0'\n");
     writeFileSync(source, ''); writeFileSync(table, '{}'); writeFileSync(generated, '');
     mkdirSync(resolve(buildOut, '../run'));
     writeFileSync(resolve(buildOut, '../run/stdout'), 'cargo:rerun-if-changed=schema.json\n');
-    writeFileSync(product, ''); writeFileSync(dep, `${product}: ${source} ${generated}\n`);
+    // The build directory names the package but two versions can watch the same relative path.
+    const second = resolve(dir, 'dep2'), other = resolve(second, 'src/lib.rs'), schema = resolve(second, 'schema.json');
+    mkdirSync(dirname(other), { recursive: true });
+    writeFileSync(resolve(second, 'Cargo.toml'), '[package]\nname="fixture"\nversion="0.2.0"\n');
+    writeFileSync(other, ''); writeFileSync(schema, '{}');
+    writeFileSync(product, ''); writeFileSync(dep, `${product}: ${other} ${source} ${generated}\n`);
     const started = Date.now() / 1000 + 10;
     for (const p of [resolve(crate, 'Cargo.toml'), source, table]) utimesSync(p, started - 5, started - 5);
     utimesSync(product, started, started);
@@ -95,9 +100,17 @@ test('a backdated product stays fresh over build-script outputs written before i
     utimesSync(dep, started + 4, started + 4);
     expect(fresh(product, dep)).toBe(true);
     // An edit to a rerun-if-changed source during the build invalidates the product.
-    utimesSync(table, started + 1, started + 1);
+    for (const input of [table, schema]) {
+      utimesSync(input, started + 1, started + 1);
+      expect(fresh(product, dep)).toBe(false);
+      utimesSync(input, started - 5, started - 5);
+      expect(fresh(product, dep)).toBe(true);
+    }
+    // An absolute watch needs no crate source in the dep-info.
+    writeFileSync(dep, `${product}: ${generated}\n`);
+    utimesSync(dep, started + 4, started + 4);
     expect(fresh(product, dep)).toBe(false);
-    utimesSync(table, started - 5, started - 5);
+    writeFileSync(resolve(buildOut, '../run/stdout'), `cargo:rerun-if-changed=${table}\n`);
     expect(fresh(product, dep)).toBe(true);
     // A build-script output rewritten after the build finished invalidates the product.
     utimesSync(generated, started + 5, started + 5);

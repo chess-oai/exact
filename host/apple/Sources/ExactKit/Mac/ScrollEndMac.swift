@@ -61,7 +61,7 @@ extension NodeView {
             ChainingScrollView.latch = .init()
             ChainingScrollView.unsentBegan = nil
         }
-        if sv.zoom?.magnifying != true { scrollEnd?.live = false }
+        if sv.zoom?.magnifying != true { scrollEnd?.live = false; scrollEnd?.markQueuedEnd() }
         ScrollInsetsMac.flushDeferred(sv)
         // After the other observers of this end: a collection's knob drag
         // puts back the origin it refused (`KnobDrag.ended`) first.
@@ -73,23 +73,33 @@ extension NodeView {
     }
 
     /// The clip view's bounds changed (`clipScrolled`): a move of its origin
-    /// owes an end; a resize does not.
+    /// owes an end; a resize or visible layout clamp does not.
     func scrollEndMoved() {
         // A collapse (`display: none`) clamps the origin and sends no `scroll`.
         guard (handlers.contains("scrollend") || presenter?.session?.timerAdmissions.enabled == true), hasLayoutBox, let o = scroll?.contentView.bounds.origin else { return }
         let end = scrollEnd ?? ScrollEnd()
         scrollEnd = end
-        guard end.moved(left: o.x, top: o.y, scale: scroll?.magnification ?? 1) else { return }
+        let scale = scroll?.magnification ?? 1
+        if !end.live && end.elementAnimation == nil,
+           ScrollEnd.isClamping || (presenter?.applying == true && !ScrollEnd.isScrolling && pendingScrollTop == nil && pendingScrollLeft == nil) {
+            end.sync(left: o.x, top: o.y, scale: scale)
+            return
+        }
+        guard end.moved(left: o.x, top: o.y, scale: scale) else { return }
         if end.live || end.elementAnimation != nil { end.hold() } else { end.settle { [weak self] in if self?.scrollEnd?.live == false { self?.endScroll() } } }
     }
 
     /// The scroll is over: its last `scroll` first, then `scrollend`, once.
     func endScroll() {
         finishPendingSnap()
-        guard (handlers.contains("scrollend") || presenter?.session?.timerAdmissions.enabled == true), presenter?.views[id] === self, let end = scrollEnd, end.elementAnimation == nil, end.take(), hasLayoutBox else { return }
-        // The last `scroll` may run its handler at once; this view may be gone after.
+        guard (handlers.contains("scrollend") || presenter?.session?.timerAdmissions.enabled == true),
+              presenter?.views[id] === self, let end = scrollEnd, !end.live, end.elementAnimation == nil else { return }
+        guard hasLayoutBox else { end.markDeferredWhileHidden(); return }
+        guard end.take() else { return }
+        // The last `scroll` may run its handler at once; this view may be gone after, or renewed (`still`).
+        let incarnation = incarnation
         sendScrollEvent()
-        guard presenter?.views[id] === self else { return }
+        guard still(incarnation) else { return }
         if handlers.contains("scrollend") { presenter?.scrollend(id) }
         presenter?.session?.timerAdmissions.check()
     }

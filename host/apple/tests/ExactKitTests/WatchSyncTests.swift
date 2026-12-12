@@ -214,7 +214,7 @@ final class WatchSyncTests: XCTestCase {
                     self.contexts.append(context)
                     let taken = self.publications.isEmpty || self.publications.removeFirst()
                     if taken { self.published() }
-                    return taken
+                    return taken ? .published : .retryable
                 },
                 schedule: { _, work in self.timers.append(work) }))
         }
@@ -472,8 +472,8 @@ final class WatchSyncTests: XCTestCase {
             XCTAssertEqual(result(submit()), "refused(ExactWatchSync.WatchSend.Refusal.oversized)")
             XCTAssertEqual(handed, [1], "an oversized snapshot was handed over")
             try stored(3, seed: "small again")
-            XCTAssertEqual(result(submit()), "accepted")
-            XCTAssertEqual(result(submit()), "accepted")
+            XCTAssertEqual(result(submit()), "accepted"); XCTAssertEqual(result(submit()), "accepted"); XCTAssertEqual(handed, [1, 2])
+            try stored(4, seed: "changed"); XCTAssertEqual(result(submit()), "accepted")
             XCTAssertEqual(handed, [1, 2, 3], "a revision was spent on a snapshot that never left")
         }
     }
@@ -1118,13 +1118,13 @@ final class WatchSyncTests: XCTestCase {
             XCTAssertEqual(try installedValues(relaunchedStore)["seed"] as? String, "hybrid")
         }
 
-        // A staging failure leaves retirement and import owed.
+        // A staging failure still attempts retirement, blocking format 1 while leaving import and marker owed.
         try withUpgraded { store, _, wire, receiver, dir in
             lockDir(dir)
             try wire.hold("phone", 2, seed: "hybrid", favourite: false, format: .two)
             receiver.feed(.context)
             XCTAssertTrue(receiver.state.held)
-            XCTAssertNotNil(try wire.items.read()?.key, "a staging failure must leave the format-1 key intact")
+            XCTAssertNil(try wire.items.read()?.key, "a staging failure still attempts K1 deletion to block format 1")
             try unlockDir(dir)
             try XCTUnwrap(wire.timers.popLast())()
             XCTAssertEqual(try installedValues(store)["seed"] as? String, "hybrid")

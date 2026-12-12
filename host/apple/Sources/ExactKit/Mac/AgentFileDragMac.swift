@@ -7,8 +7,8 @@ extension Agent {
     /// `tap <target> drop [<path…>] [--item <mime>=<val>] [--text "…"] [--url "…"]` and
     /// `dragenter` alike: the drag another app would bring to the window point `p` over `v`,
     /// through the same routing, minting and events: the node that takes the drop hears no
-    /// `dragleave`, and every other node it entered, a sibling the release crossed among them,
-    /// hears its `dragleave` after the drop. `tap` ends a held one on `dragleave`. Nil for any other tap.
+    /// `dragleave`. The other nodes at the release hear their leaves afterward.
+    /// `tap` ends a held drag on `dragleave`. Nil for any other tap.
     func fileDragTap(_ req: [String: Any], _ v: NodeView, at p: NSPoint, in win: NSWindow, reply at: [Double]) -> [String: Any]? {
         let text = req["text"] as? String ?? "", url = req["url"] as? String ?? ""
         // Keep each entry in its place, valid or not, as a native item whose value fails validation keeps its index (LLP 1094.002 D1)
@@ -116,6 +116,7 @@ extension Agent {
         let line = node.dragLine(p), id = node.id, renewals = node.renewals
         FileDrag.agentOfferForRelease(syntheticOffer)
         let rel = FileDrag.agentRelease(at: p, in: win, owner: session.presenter)
+        let (chainLeaves, takerLeave) = FileDrag.claim(node, records: rel.records, point: p, typesJSON: syntheticOffer.typesJSON)
         let live = node.presenter?.views[id] === node && node.renewals == renewals && node.handlers.contains("drop") && !node.inert && !node.disabled
         let filteredURLs = live && parsed.rule.allowsAnyFile
             ? paths.compactMap { FileDrag.acceptedFileURL(URL(fileURLWithPath: $0), rule: parsed.rule) }
@@ -137,16 +138,15 @@ extension Agent {
         let (admittedItems, skippedBudget) = DragAccept.filterAndBudgetCustomItems(decoded, reject: parsed.reject)
         if skippedBudget > 0 { session.log("drop: skipped \(skippedBudget) custom items past the 1 MiB limit") }
         var taken: Bool?
-        if live { node.drop(filteredURLs, text: outText, url: outUrl, types: syntheticOffer.types, items: admittedItems, line: line) { taken = $0 } }
+        let settled: (Bool) -> Void = { delivered in
+            taken = delivered
+            FileDrag.leave(rel.crossingLeaves.filter { $0.node !== node } + chainLeaves)
+            if !delivered, let takerLeave { FileDrag.leave([takerLeave]) }
+        }
+        if live { node.drop(filteredURLs, text: outText, url: outUrl, types: syntheticOffer.types, items: admittedItems, line: line, settled: settled) }
+        else { settled(false) }
         // A drop waiting for the batch being applied is taken as the presenter's other waiting events are
         let ok = live && taken != false
-        // The taker's `drop` ran first: send the held crossing leaves, then the other leaves (LLP 1094.002 D3)
-        if !rel.crossingLeaves.isEmpty { FileDrag.leave(rel.crossingLeaves) }
-        if ok {
-            FileDrag.ended(dropped: false, excluding: node, records: rel.records)
-        } else {
-            FileDrag.ended(dropped: false, records: rel.records)
-        }
         session.presenter.settlePump()
         guard ok else { return ["error": "drop: refused: no accepted items survived filtering", "refused": true] }
         return ["tapped": Int(node.id), "at": at, "drop": paths.count, "delivery": "presenter"]

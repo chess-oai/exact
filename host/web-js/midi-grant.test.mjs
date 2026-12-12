@@ -8,7 +8,8 @@ import { stageRuntime } from '../web/tests/stand-ins.mjs';
 // A Rust page that does not wait for its module asks for MIDI before the module's grants are known; the host's port
 // report (midi-glue.js: `unavailable` at install on a browser with no Web MIDI) can land first. It is kept, and
 // applied when the grant arrives, as a native host that knows the grant at boot applies it.
-mock.module('./navigation.js', () => import('../web/navigation.js'));
+const nav = await import('../web/navigation.js');
+mock.module('./navigation.js', () => nav);
 mock.module('./prompt-glue.js', () => ({}));
 mock.module('./alert-message.js', () => ({}));
 mock.module('./menu-rows.js', () => ({}));

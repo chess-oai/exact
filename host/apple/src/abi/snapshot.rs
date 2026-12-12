@@ -41,7 +41,7 @@ impl<D: DataSource> Bridge<D> {
         let fonts = self.fonts;
         let fonts_ctx = self.fonts_ctx;
         let result = exact_runner::time::launching_with(launch, || {
-            Host::boot_stored_after_decode(
+            Host::boot_stored_after_decode_mode(
                 PlanBytes::Entry(
                     &bytes[..plan],
                     kind_name,
@@ -61,8 +61,11 @@ impl<D: DataSource> Bridge<D> {
                 "/",
                 false,
                 None,
+                None,
+                None,
                 self.links.clone(),
                 self.fonts.map(|f| (f, self.fonts_ctx)),
+                self.asset_root.as_deref(),
                 move |runner| {
                     if let Some(callback) = fonts {
                         let stacks = runner.runtime_font_stacks();

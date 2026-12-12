@@ -261,6 +261,63 @@ final class AgentBarPointerIOSTests: XCTestCase {
         p.onPointer = nil
     }
 
+    /// A tap aimed at a segment clipped off by an enclosing `overflow: hidden` box must refuse the enclosing ancestor's
+    /// hit instead of accepting it as reaching the `UISegmentedControl`.
+    func testAClippedSegmentRefusesAnEnclosingAncestorHit() throws {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+            throw missing("scene", "Agent.aim resolves coordinates in a window scene")
+        }
+        let session = ExactApp.shared.makeSession(label: "clipped-segment-aim")
+        self.session = session
+        let p = session.presenter
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        self.window = window
+
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view"],
+            ["op": "style", "id": 2, "style": ["overflow_x": "hidden", "overflow_y": "hidden"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["accessibilityRole": "tablist"]],
+            ["op": "create", "id": 4, "kind": "button", "props": ["accessibilityRole": "tab", "accessibilitySelected": "true", "testId": "seg-first"], "handlers": ["press"]],
+            ["op": "create", "id": 5, "kind": "text", "props": ["text": "First"]],
+            ["op": "create", "id": 6, "kind": "button", "props": ["accessibilityRole": "tab", "testId": "seg-second"], "handlers": ["press"]],
+            ["op": "create", "id": 7, "kind": "text", "props": ["text": "Second"]],
+            ["op": "children", "id": 4, "ids": [5]],
+            ["op": "children", "id": 6, "ids": [7]],
+            ["op": "children", "id": 3, "ids": [4, 6]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 240.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 20.0, "w": 90.0, "h": 60.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 240.0, "h": 40.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 0.0, "w": 120.0, "h": 40.0],
+            ["op": "frame", "id": 5, "x": 0.0, "y": 0.0, "w": 120.0, "h": 40.0],
+            ["op": "frame", "id": 6, "x": 120.0, "y": 0.0, "w": 120.0, "h": 40.0],
+            ["op": "frame", "id": 7, "x": 0.0, "y": 0.0, "w": 120.0, "h": 40.0],
+        ], segments: [segmented(3, [4, 6])]))
+        window.layoutIfNeeded()
+
+        XCTAssertTrue(p.views[2]?.overflowClips == true, "clipping box must clip its overflow")
+        let first = try XCTUnwrap(p.views[4])
+        let second = try XCTUnwrap(p.views[6])
+        XCTAssertTrue(p.segments.drawn(first)?.control is UISegmentedControl)
+        XCTAssertTrue(p.segments.drawn(second)?.control is UISegmentedControl)
+
+        let agent = Agent(session: session)
+        let firstReply = agent.aim(["id": 4, "aim": ["press": true]])
+        XCTAssertNil(firstReply["error"], "visible first segment aims cleanly: \(firstReply)")
+        let secondReply = agent.aim(["id": 6, "aim": ["press": true]])
+        let error = try XCTUnwrap(secondReply["error"] as? String, "clipped second segment must refuse enclosing ancestor hit: \(secondReply)")
+        XCTAssertTrue(error.contains("covers its middle"), "expected cover refusal, got: \(error)")
+        let tapReply = agent.tap(["id": 6])
+        XCTAssertNotNil(tapReply["error"], "tapping the clipped segment must also be refused: \(tapReply)")
+    }
+
     func testATitleSegmentReportsItsVisibleMidpoint() throws {
         let session = try fixture()
         try node(session, "navigation").handlers.formUnion(["pointerdown", "pointerup"])
@@ -366,6 +423,38 @@ final class AgentBarPointerIOSTests: XCTestCase {
         XCTAssertNil(reply["error"], "\(reply)")
         XCTAssertEqual(reply["native"] as? String, "bar-button-item")
         XCTAssertEqual(presses, [item.id])
+    }
+
+    /// Projected bar buttons whose authored container is hidden by native projection (`hostHidden`) still deliver
+    /// `pointerdown` and `pointerup` directly to the button itself, while author `display: none` and unprojected
+    /// hidden nodes stay excluded.
+    func testProjectedBarButtonDeliversPointersToSelfWhileAuthorDisplayNoneExcludes() throws {
+        let session = try fixture(), p = session.presenter, agent = Agent(session: session)
+        let item = try node(session, "compose-home"), header = try node(session, "header-home")
+        XCTAssertTrue(header.isHidden && header.hiddenByHost && !header.hiddenByAuthor)
+        item.handlers.formUnion(["pointerdown", "pointerup"])
+        var events: [(UInt32, PointerKind)] = []
+        var presses: [UInt32] = []
+        p.onPointer = { id, kind, _ in events.append((id, kind)) }
+        p.onPress = { presses.append($0) }
+
+        let reply = agent.tap(["id": Int(item.id)])
+        XCTAssertNil(reply["error"], "\(reply)")
+        XCTAssertEqual(events.map(\.0), [item.id, item.id])
+        XCTAssertEqual(events.map(\.1), [.down, .up])
+        XCTAssertEqual(presses, [item.id])
+
+        // Ordinary (unprojected) fingerPath still excludes a hidden authored view.
+        XCTAssertTrue(Agent.fingerPath(from: item).isEmpty)
+
+        // If `pointerdown` hides the projected button via CSS `display: none`, `pointerup` is skipped.
+        events.removeAll()
+        p.onPointer = { id, kind, _ in
+            events.append((id, kind))
+            if kind == .down { p.apply(wireBatch([["op": "style", "id": Int(item.id), "style": ["display": "none"]]])) }
+        }
+        _ = agent.nativePointer(item, request: ["id": Int(item.id)])
+        XCTAssertEqual(events.map(\.1), [.down], "display: none applied during pointerdown suppresses pointerup")
     }
 }
 #endif

@@ -10,7 +10,8 @@ const F = { digits: 0, decimal: 1, group: 2, grouping: 3, decimalStyle: 4, perce
   plurals: 9, medium: 10, mediumNames: 11, monthYear: 12, monthYearNames: 13, short: 14, shortNames: 15, weekdays: 16, time: 17,
   timePeriods: 18, time12: 19, time12Periods: 20, time23: 21, time23Periods: 22, dateTime: 23, days: 24, weekdayDate: 25,
   weekdayDateNames: 26, weekdayYear: 27, weekdayYearNames: 28, weekdayLabels: 29, monthDay: 30, monthDayNames: 31, time2Digit: 32,
-  time2DigitPeriods: 33, time2Digit12: 34, time2Digit12Periods: 35, time2Digit23: 36, time2Digit23Periods: 37 };
+  time2DigitPeriods: 33, time2Digit12: 34, time2Digit12Periods: 35, time2Digit23: 36, time2Digit23Periods: 37,
+  weekdaysShort: 38, weekdaysNarrow: 39, months: 40, monthsShort: 41 };
 let Records = new Map();
 
 /** The plan's tables' records, [name, record], and the hook format.js calls with a format locale other than "". */
@@ -187,6 +188,11 @@ function format(name, args, loc) {
       if (args[2] === "iso") return x_formatDate(args[0], args[1], "iso", "");
       const w = dateWall(args[0], args[1]);
       if (w === null) return "";
+      const days = Math.floor(w / 864e5);
+      const wField = { weekday: F.weekdays, "weekday-short": F.weekdaysShort, "weekday-narrow": F.weekdaysNarrow }[args[2]];
+      if (wField !== undefined) return item(r, wField, (((days + 4) % 7) + 7) % 7);
+      const mField = { month: F.months, "month-short": F.monthsShort }[args[2]];
+      if (mField !== undefined) return item(r, mField, civil(days)[1] - 1);
       const [t, names] = { "month-year": [F.monthYear, F.monthYearNames], "month-day": [F.monthDay, F.monthDayNames] }[args[2]] ?? [F.medium, F.mediumNames];
       return date(r, w, t, names);
     }

@@ -21,7 +21,9 @@
 
 #[cfg(test)]
 use crate::path_crates::path_crates;
-use crate::path_crates::{path_crates_in, resolve_data_crate_closure, DataCrateReplay};
+use crate::path_crates::{
+    path_crates_in, resolve_data_crate_closure, resolve_named_data_crate, DataCrateReplay,
+};
 use contract::Manifest;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -56,8 +58,8 @@ pub const GPU_MODULE_ABI: u32 = 1;
 /// stream idle deadline tags 19 and 20 (LLP 1016 D4, LLP 1016.000 D11), the
 /// host's call id on operations 3 and 4 (LLP 1029.000 §3, #3534), keepalive
 /// tags 21 and 22 (LLP 1016 D4, #3606), the app's moved web callback
-/// (`Store::web_callback`), and per-key secret read/write observations on call
-/// replies (#3608).
+/// (`Store::web_callback`), per-key secret read/write observations (#3608),
+/// and device-fact observations on call replies (LLP 1029.000 §3).
 pub(crate) const RUST_ABI: u32 = exact_logic_abi::ABI;
 /// The domain separator over the canonical inputs.
 const DOMAIN: &str = "exact2 compatibility id v1\n";
@@ -206,12 +208,13 @@ pub(crate) fn compatibility_id_inner(
     // Cargo must rebake even when only the explicit trust selection changes.
     // External apps call this same entrypoint from their own build scripts.
     if std::env::var_os("OUT_DIR").is_some() {
-        println!("cargo:rerun-if-env-changed=EXACT_UPDATE_TRUST");
-        println!("cargo:rerun-if-env-changed=EXACT_APPSTORE");
-        println!("cargo:rerun-if-env-changed=EXACT_VERSION");
-        println!("cargo:rerun-if-env-changed=EXACT_BUILD_NUMBER");
-        println!("cargo:rerun-if-env-changed=EXACT_TYPESCRIPT_PLACEMENT");
-        println!("cargo:rerun-if-env-changed=EXACT_RUST_PLACEMENT");
+        crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_UPDATE_TRUST");
+        crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_APPSTORE");
+        crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_VERSION");
+        crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_BUILD_NUMBER");
+        crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_TYPESCRIPT_PLACEMENT");
+        crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_RUST_PLACEMENT");
+        crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_WEB_RENDER_TOOL");
     }
     // Unset is development: such a binary checks only an origin the
     // developer names (EXACT_UPDATE_ORIGIN), never the manifest's.
@@ -304,9 +307,16 @@ pub(crate) fn compatibility_id_inner(
     let other = crate::icon_rules::shipped(app_dir, plan, out.as_deref())?;
     let ships = other.as_ref().or(plan);
     let shipped = || ships.into_iter().chain(entries.values().map(|e| &e.plan));
+    // Some HTML renderers share a crate and build script with a Linux host.
+    let presentation =
+        if out.is_some() && std::env::var("EXACT_WEB_RENDER_TOOL").as_deref() == Ok("1") {
+            "web"
+        } else {
+            requested_platform
+        };
     let has_numbers = match (
-        crate::web_only::check(app_dir, Some(requested_platform), target, shipped()),
-        refuse_unrun_commands(shipped(), requested_platform),
+        crate::web_only::check(app_dir, Some(presentation), target, shipped()),
+        refuse_unrun_commands(shipped(), requested_platform, target),
     ) {
         (Ok(has_numbers), Ok(())) => has_numbers,
         (Err(a), Err(b)) => return Err(format!("{a}\n{b}")),
@@ -341,7 +351,7 @@ pub(crate) fn compatibility_id_inner(
         compat.inputs["androidLinked"] =
             android_linked(app_dir, ships, manifest, entries, ceiling)?;
         if std::env::var_os("OUT_DIR").is_some() {
-            println!("cargo:rerun-if-env-changed=EXACT_ANDROID_MANIFEST_PERMISSIONS");
+            crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_ANDROID_MANIFEST_PERMISSIONS");
         }
         if let Ok(inventory) = std::env::var("EXACT_ANDROID_MANIFEST_PERMISSIONS") {
             let names: Vec<String> = serde_json::from_str(&inventory)
@@ -360,6 +370,7 @@ pub(crate) fn compatibility_id_inner(
     crate::icon_rules::apply(&mut compat, ships, entries)?;
     crate::atom_faces::apply(&mut compat, ships, entries);
     crate::drop_accept_endings::apply(&mut compat, platform, target, ships, entries);
+    crate::font_formats::apply(&mut compat, platform, target, ships);
     if shipped().any(exact_runner::viewport::plan_reads_fullscreen) {
         compat.inputs["viewportFullscreen"] = serde_json::json!(true);
         compat.id = compatibility_digest(&compat.inputs);
@@ -381,16 +392,54 @@ pub(crate) fn compatibility_id_inner(
             break;
         }
     }
+    let mut mark = |key: &str, used: bool| {
+        if used {
+            compat.inputs[key] = serde_json::json!(true);
+            compat.id = compatibility_digest(&compat.inputs);
+        }
+    };
     // A binary from before `forget <slot>` would take the update and keep the value.
-    if shipped().any(exact_runner::uses::forgets_state) {
-        compat.inputs["forgetState"] = serde_json::json!(true);
-        compat.id = compatibility_digest(&compat.inputs);
-    }
+    mark(
+        "forgetState",
+        shipped().any(exact_runner::uses::forgets_state),
+    );
     // A native binary from before field/select `-exact-control-size` refuses or
     // ignores it at boot (LLP 1069.011.001 D8).
-    if platform != "web" && shipped().any(exact_runner::uses::field_uses_control_size) {
-        compat.inputs["fieldControlSize"] = serde_json::json!(true);
-        compat.id = compatibility_digest(&compat.inputs);
+    mark(
+        "fieldControlSize",
+        platform != "web" && shipped().any(exact_runner::uses::field_uses_control_size),
+    );
+    // Older native binaries lack ARIA positions/row numbers (LLP 1166.001 D3),
+    // SVG shape focus (LLP 1055.000 D17), or modal route `cancel` refusal.
+    if platform != "web" && !target.contains("watchos") {
+        mark(
+            "nativeAriaNumbers",
+            shipped().any(|p| !exact_runner::uses::native_aria_numbers(p).is_empty()),
+        );
+        mark(
+            "svgShapeFocus",
+            shipped().any(exact_runner::uses::svg_element_uses_focus),
+        );
+        mark(
+            "modalRouteCancel",
+            shipped().any(routes::binds_modal_route_cancel),
+        );
+    }
+    // Older Apple binaries refuse `scrollBy(x, y)` (LLP 1010 §6.5), dismiss dialogs
+    // before `cancel` can `preventDefault()`, or refuse plain-field `atoms` (LLP 1045.000).
+    if matches!(platform, "ios" | "macos" | "tvos" | "apple") && !target.contains("watchos") {
+        mark(
+            "documentScrollBy",
+            shipped().any(exact_runner::uses::runs_document_scroll_by),
+        );
+        mark(
+            "dialogCancelPreventDefault",
+            shipped().any(exact_runner::uses::dialog_cancel_prevents_default),
+        );
+        mark(
+            "plainAtoms",
+            shipped().any(exact_runner::uses::uses_plain_atoms),
+        );
     }
     if !target.contains("watchos") {
         crate::icon_rules::raster_inputs(app_dir, &mut compat.inputs, shipped())?;
@@ -729,6 +778,7 @@ fn compatibility_with_trust_host(
         // @ref LLP 1114.001 D1 — an OTA plan with a changed fixed command
         // shape must not run in a binary that reads its old arguments.
         "commands": commands_digest(),
+        "unbakedSourceFallbacks": true,
         "abi": { "c": abi_version()?, "gpuModule": GPU_MODULE_ABI, "storeCodec": if binary_only { Value::Null } else { json!(exact_update::STORE_CODEC) } },
         "executors": executors,
         "rustMode": rust_mode,
@@ -1024,7 +1074,7 @@ fn notification_service(
 ) -> Result<serde_json::Value, String> {
     let selected = std::env::var("EXACT_APPLE_EXTENSIONS").ok();
     if std::env::var_os("OUT_DIR").is_some() {
-        println!("cargo:rerun-if-env-changed=EXACT_APPLE_EXTENSIONS");
+        crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_APPLE_EXTENSIONS");
     }
     if platform != "ios" || target.contains("-tvos") || target.contains("-watchos") {
         return Ok(serde_json::Value::Null);
@@ -1049,7 +1099,7 @@ fn notification_service(
             platform,
             target,
         ) {
-            println!("cargo:rerun-if-changed={}", path.display());
+            crate::cargo_line!("cargo:rerun-if-changed={}", path.display());
         }
     }
     if !directory_exists {
@@ -1193,7 +1243,7 @@ fn data_crate(
     host_spec: HostSpec<'_>,
 ) -> Result<(serde_json::Value, DataCrateReplay), String> {
     let dir = named
-        .and_then(|name| crate_beside(app_dir, name))
+        .and_then(|name| resolve_named_data_crate(app_dir, name, platform, host_spec.crate_name))
         .unwrap_or_else(|| app_dir.join("data"));
     if !dir.join("Cargo.toml").is_file() {
         return Ok((serde_json::Value::Null, DataCrateReplay::default()));
@@ -1214,12 +1264,12 @@ fn data_crate(
     let (tree, files) = tree_digest(&dir, lock)?;
     let watch = std::env::var_os("OUT_DIR").is_some();
     if watch {
-        println!("cargo:rerun-if-changed={}", dir.display());
+        crate::cargo_line!("cargo:rerun-if-changed={}", dir.display());
     }
     let mut trees = std::collections::BTreeMap::<String, Vec<String>>::new();
     for (name, path) in dependencies {
         if watch {
-            println!("cargo:rerun-if-changed={}", path.display());
+            crate::cargo_line!("cargo:rerun-if-changed={}", path.display());
         }
         trees
             .entry(name)
@@ -1312,7 +1362,7 @@ fn toolchain() -> Option<String> {
 
 /// Every file under `root` as `(relative, path)` pairs with `/`-joined
 /// relative names, skipping a `target` directory (a crate built in place), dot
-/// files and `lock`.
+/// files, nested packages (`Cargo.toml`, matching `cargo package`), and `lock`.
 fn walk(
     root: &Path,
     dir: &Path,
@@ -1330,7 +1380,9 @@ fn walk(
         let skipped = name == "Cargo.lock"
             && lock.is_some_and(|lock| path.canonicalize().is_ok_and(|at| at == lock));
         if path.is_dir() {
-            walk(root, &path, lock, out)?;
+            if !path.join("Cargo.toml").is_file() {
+                walk(root, &path, lock, out)?;
+            }
         } else if !skipped {
             out.push((canonical_relative(root, &path)?, path));
         }
@@ -1338,24 +1390,9 @@ fn walk(
     Ok(())
 }
 
-/// The directory beside app.json whose `Cargo.toml` names the package `name`
-/// (the app's own crates, LLP 1153.003 D1.1).
-fn crate_beside(app_dir: &Path, name: &str) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(app_dir)
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_dir())
-        .collect();
-    dirs.sort();
-    dirs.into_iter().find(|dir| {
-        std::fs::read_to_string(dir.join("Cargo.toml"))
-            .is_ok_and(|text| package_name(&text).as_deref() == Some(name))
-    })
-}
-
 /// `[package] name` of a Cargo manifest, read without a TOML parser, a
 /// comment after the header or the name left out as Cargo leaves it.
-fn package_name(manifest: &str) -> Option<String> {
+pub(crate) fn package_name(manifest: &str) -> Option<String> {
     let mut in_package = false;
     for line in manifest.lines().map(str::trim) {
         // A package name holds no `#` or quote, so a comment ends at either.

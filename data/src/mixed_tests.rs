@@ -60,6 +60,11 @@ impl DataSource for Source {
         if source == "unknownOwned" {
             return Err(DataError::UnknownSource(source.into()));
         }
+        if source == "failing" {
+            store.set(&self.revision, "written")?;
+            let code = exact_runner::failure::FailureCode::Error;
+            return Err(DataError::Failed(code, "failed".into(), String::new()));
+        }
         if source.contains("wait") {
             return Ok(Answer::Later(Request::continuation::<TestWork>(u64::MAX)));
         }

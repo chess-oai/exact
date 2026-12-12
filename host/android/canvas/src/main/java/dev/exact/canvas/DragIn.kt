@@ -147,12 +147,13 @@ internal class DragIn(private val root: View) {
         val clip = event.clipData
         if (!carries || clip == null) return false
         settled = true
-        val id = Exact.dropReleased(x, y, own(event))
-        if (id == 0) return false
         val items = DropItems.read(clip)
-        if (items.files.isEmpty()) {
-            Exact.dropLanded(id, items.json(emptyList()))
-            return true
+        val lift = own(event)
+        if (items.files.isEmpty()) return Exact.dropReady(x, y, lift, items.json(emptyList()))
+        val id = Exact.claimDrop(x, y, lift)
+        if (id == 0) {
+            Exact.finishDropRelease()
+            return false
         }
         val context = root.context.applicationContext
         val said = ArrayList<String>()
@@ -184,6 +185,8 @@ internal class DragIn(private val root: View) {
         } catch (e: RuntimeException) {
             said += "drop: its files could not be read: ${e.message ?: e.javaClass.simpleName}, so it delivers its text and link alone"
             land(emptyList())
+        } finally {
+            Exact.finishDropRelease()
         }
         return true
     }
@@ -231,7 +234,7 @@ internal class DragIn(private val root: View) {
  * is that link, and its lines before it are text, as a link card's title is on iOS; a link anywhere else stays text.
  */
 internal data class DropItems(val files: List<Uri>, val text: String, val url: String) {
-    /** The items as exact2 reads them (`CanvasHost::drop_landed`), with the copies' [paths]. */
+    /** The items as exact2 reads them, with the copies' [paths]. */
     fun json(paths: List<String>): String =
         JSONObject().put("paths", JSONArray(paths)).put("text", text).put("url", url).toString()
 

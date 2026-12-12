@@ -225,6 +225,7 @@ fn every_independent_refusal_is_reported() {
         path: Some(file.into()),
         stored: false,
         prerendered: false,
+        web_host: false,
         launch: Default::default(),
         answers: Vec::new(),
     };
@@ -250,6 +251,7 @@ fn the_plan_verify_shares_is_the_plan_a_case_compiles_to() {
         path: Some(file),
         stored: false,
         prerendered: false,
+        web_host: false,
         launch: Default::default(),
         answers: Vec::new(),
     };

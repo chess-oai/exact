@@ -25,14 +25,15 @@
 //! one `var()` naming a token is that token, as a row reads it once the
 //! component is expanded or the call made. Any other argument is left as
 //! written in the source, since it may be text. Where expansion puts it, or
-//! a child's `derive`, in a style row, lowering reads its `var()`s as the
-//! row's own: one naming a token is written before anything of lowering
-//! reads the row ([`carry`]), any other is refused ([`carried`]) or, when
-//! only its fallback answers, warned of at the argument
-//! ([`carried_undeclared`]). A text beside that row shows the argument as
-//! written. A `var()` among other words that a row reads only at run time
-//! (through a state, a `fn`'s result or the root's `derive`), or that a
-//! `let` binds (a child's `derive` read twice), stays as written.
+//! a child's `derive`, in a style row, or where a style row reads a `state`,
+//! a root `derive`, a `fn`'s result or a `let` binding, lowering reads its
+//! `var()`s as the row's own: one naming a token is written before anything
+//! of lowering reads the row ([`carry`]), any other is refused ([`carried`])
+//! or, when only its fallback answers, warned of at the argument
+//! ([`carried_undeclared`]). A text or comparison beside that row keeps the
+//! value as written.
+
+mod flow;
 
 use crate::{tags, LowerError};
 use contract_syntax::{
@@ -154,6 +155,10 @@ pub struct Rewritten {
     /// Each `var()` with a fallback of a name no token or node declares,
     /// and where.
     pub undeclared: Vec<(Span, Undeclared)>,
+    /// Literal spans whose text [`rewrite`] mutated (so missing-token
+    /// rewording never mistakes a `var()`-rewritten string for an authored
+    /// literal).
+    pub(crate) rewritten: Vec<Span>,
 }
 
 /// The runtime custom properties `file`'s nodes and styles declare (LLP
@@ -198,11 +203,15 @@ fn view_attrs(tree_nodes: &[Node]) -> impl Iterator<Item = &Attr> {
 /// `tree_nodes` with each element's attributes passed through `write_attrs`.
 fn rewrite_element_attrs(
     tree_nodes: Vec<Node>,
-    mut write_attrs: impl FnMut(&mut [Attr]),
+    mut write_attrs: impl FnMut(&mut Vec<Attr>),
 ) -> Vec<Node> {
     Node::rewrite_tree(tree_nodes, |mut view_node| {
-        if let Node::Element { attrs, .. } = &mut view_node {
-            write_attrs(attrs.as_mut_slice());
+        if let Node::Element {
+            attrs: element_attrs,
+            ..
+        } = &mut view_node
+        {
+            write_attrs(element_attrs);
         }
         Rewrite::Keep(view_node)
     })
@@ -274,6 +283,7 @@ pub fn rewrite(file: &mut File, tokens: &Tokens) -> Rewritten {
         }
         nodes(&mut c.view, tokens, &mut out, rewritten);
     }
+    rewritten.extend(out.rewritten.iter().copied());
     out
 }
 
@@ -331,62 +341,105 @@ impl<'a> FileTokens<'a> {
     }
 }
 
-/// `checked` with each `var()` that expansion carried into a style row and
-/// that names a token written as the name, when any is, and the fallbacks
-/// ignored. A row stays as written when [`carried`] refuses it, for the
-/// refusal's words, or when a `let` binds a carried `var()`, which its body
-/// may read as text. Lowering reports these fallbacks in its own
-/// `forma-var-fallback` warning, so an app with a fallback in a source row
-/// too is warned twice, as it is of [undeclared names][carried_undeclared].
-pub(crate) fn carry<'a>(
-    checked: &Checked<'a>,
-    file: &mut FileTokens<'_>,
-) -> (Option<Checked<'a>>, Vec<(Span, String)>) {
-    let foreign = |span| !file.own_literals().contains(&span);
-    let candidate = |a: &Attr| {
-        tags::style(&a.name)
-            && mentions(&a.value, &foreign)
-            && !a
-                .value
-                .walk()
-                .any(|e| matches!(e, Expr::Let { value, .. } if mentions(value, &foreign)))
-    };
-    if !view_attrs(&checked.expanded.root.view).any(candidate) {
-        return (None, Vec::new());
-    }
-    let mut next = Checked {
-        file: checked.file,
-        types: checked.types.clone(),
-        expanded: checked.expanded.clone(),
-    };
-    let (mut carried_rows, mut fallbacks) = (Vec::new(), Vec::new());
-    let mut said: Vec<Span> = Vec::new();
-    let (tokens, own) = (file.get(), file.own_literals());
-    let view = std::mem::take(&mut next.expanded.root.view);
-    next.expanded.root.view = rewrite_element_attrs(view, |attrs| {
-        for a in attrs.iter_mut().filter(|a| candidate(a)) {
-            let mut written = a.value.clone();
-            let (mut out, mut refused) = (Rewritten::default(), None);
-            value(&mut written, tokens, row_mode(a), &mut out, &mut refused);
-            if refused.is_some() {
-                continue;
-            }
-            if written != a.value {
-                a.value = written;
-                carried_rows.push(a.clone());
-            }
-            // A literal's fallbacks are said once, whatever rows read it; the
-            // loader said those of a template's own text beside it
-            let fresh: Vec<_> = (out.fallbacks.into_iter())
-                .filter(|(span, _)| !own.contains(span) && !said.contains(span))
-                .collect();
-            said.extend(fresh.iter().map(|(span, _)| *span));
-            fallbacks.extend(fresh);
+/// Owned rewritten state produced by [`carry`], convertible back into a
+/// [`Checked`] borrowing `file` (or the caller's original file when unchanged).
+pub(crate) struct Carried {
+    file: Option<File>,
+    types: contract_types::Types,
+    expanded: contract_syntax::Expanded,
+}
+
+impl Carried {
+    pub(crate) fn as_checked<'a>(&'a self, fallback: &'a File) -> Checked<'a> {
+        Checked {
+            file: self.file.as_ref().unwrap_or(fallback),
+            types: self.types.clone(),
+            expanded: self.expanded.clone(),
         }
-    });
-    let changed = !carried_rows.is_empty();
+    }
+}
+
+/// `checked` with each `var()` that expansion carried into a style row (or
+/// that flows into a style row through a `state`, a root `derive`, a `fn`,
+/// or a `let` binding) and that names a token written as the name, when any
+/// is, the fallbacks ignored, and any refused row refused and dropped before
+/// pruning (as the loader does). A `let` whose binding is read only outside
+/// style-value positions (such as a comparison) stays as written. Lowering
+/// reports these fallbacks in its own `forma-var-fallback` warning, so an
+/// app with a fallback in a source row too is warned twice, as it is of
+/// [undeclared names][carried_undeclared].
+pub(crate) fn carry(
+    checked: &Checked<'_>,
+    file: &mut FileTokens<'_>,
+) -> (Option<Carried>, Vec<(Span, String)>, Vec<LowerError>) {
+    let foreign = |span| !file.own_literals().contains(&span);
+    let candidate = |a: &Attr| tags::style(&a.name) && mentions(&a.value, &foreign);
+    let (mut carried_rows, mut fallbacks, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+    let mut said: Vec<Span> = Vec::new();
+    let mut next_checked: Option<(contract_types::Types, contract_syntax::Expanded)> = None;
+    let mut next_file: Option<File> = None;
+
+    if view_attrs(&checked.expanded.root.view).any(candidate) {
+        let types = checked.types.clone();
+        let mut expanded = checked.expanded.clone();
+        let (tokens, own) = (file.get(), file.own_literals());
+        let mut rewritten_attrs: Vec<(Expr, Expr, Mode)> = Vec::new();
+        let view = std::mem::take(&mut expanded.root.view);
+        expanded.root.view = rewrite_element_attrs(view, |attrs| {
+            attrs.retain_mut(|a| {
+                if !candidate(a) {
+                    return true;
+                }
+                let mut written = a.value.clone();
+                let (mut out, mut refused) = (Rewritten::default(), None);
+                let mode = row_mode(a);
+                value(&mut written, tokens, mode, &mut out, &mut refused);
+                if let Some((why, literal, span)) = refused {
+                    errors.push(refusal(a, why, &literal, span, tokens, true));
+                    return false;
+                }
+                if written != a.value {
+                    rewritten_attrs.push((a.value.clone(), written.clone(), mode));
+                    a.value = written;
+                    carried_rows.push(a.clone());
+                }
+                // A literal's fallbacks are said once, whatever rows read it; the
+                // loader said those of a template's own text beside it
+                let fresh: Vec<_> = (out.fallbacks.into_iter())
+                    .filter(|(span, _)| !own.contains(span) && !said.contains(span))
+                    .collect();
+                said.extend(fresh.iter().map(|(span, _)| *span));
+                fallbacks.extend(fresh);
+                true
+            });
+        });
+        flow::sync_carried_thunks(&mut expanded, &rewritten_attrs, tokens);
+        if !carried_rows.is_empty() || !errors.is_empty() {
+            next_checked = Some((types, expanded));
+        }
+    }
+
+    flow::rewrite_runtime(
+        checked,
+        file,
+        &mut next_file,
+        &mut next_checked,
+        &mut said,
+        &mut carried_rows,
+        &mut fallbacks,
+        &mut errors,
+    );
+
+    if next_file.is_some() && next_checked.is_none() {
+        next_checked = Some((checked.types.clone(), checked.expanded.clone()));
+    }
     file.carried_rows = carried_rows;
-    (changed.then_some(next), fallbacks)
+    let carried = next_checked.map(|(types, expanded)| Carried {
+        file: next_file,
+        types,
+        expanded,
+    });
+    (carried, fallbacks, errors)
 }
 
 /// A style row's `var()` that reached it through a component's argument and
@@ -541,29 +594,24 @@ fn rows(
             out.refused.push(e);
             return false;
         }
-        if !tags::style(&a.name) {
+        // A declaration can shadow a token even if its value has no var().
+        let custom = a.name.strip_prefix("--");
+        if !tags::style(&a.name) || (custom.is_none() && !mentions(&a.value, &|_| true)) {
             return true;
         }
-        let name = a.name.strip_prefix("--").unwrap_or_default();
-        if tokens.parsed && tokens.names.iter().any(|(n, _)| n == name) {
+        if let Some(name) = custom.filter(|n| tokens.parsed && tokens.declares(n)) {
             let why = Why::Token(name.to_string());
             out.refused
                 .push(refusal(a, why, "", a.span, tokens, hint_mode));
             return false;
         }
-        let had_var = match &a.value {
-            Expr::Str(s, _) => s
-                .as_bytes()
-                .windows(4)
-                .any(|w| w.eq_ignore_ascii_case(b"var(")),
-            _ => false,
-        };
+        let before_rewritten = out.rewritten.len();
         let mut refused = None;
         let mode = row_mode(a);
         value(&mut a.value, tokens, mode, out, &mut refused);
         match refused {
             None => {
-                if had_var {
+                if out.rewritten.len() > before_rewritten && matches!(a.value, Expr::Str(..)) {
                     rewritten.insert(a.span);
                 }
                 true
@@ -669,6 +717,9 @@ fn value(e: &mut Expr, tokens: &Tokens, mode: Mode, out: &mut Rewritten, refused
                         .extend(fallbacks.into_iter().map(|f| (*span, f)));
                     out.undeclared
                         .extend(undeclared.into_iter().map(|f| (*span, f)));
+                    if next != *s {
+                        out.rewritten.push(*span);
+                    }
                     *s = next;
                 }
                 Ok(None) => {}
@@ -723,9 +774,37 @@ fn value(e: &mut Expr, tokens: &Tokens, mode: Mode, out: &mut Rewritten, refused
             value(some, tokens, mode, out, refused);
             value(none, tokens, mode, out, refused);
         }
-        Expr::Let { value: v, body, .. } => {
-            value(v, tokens, mode, out, refused);
-            value(body, tokens, mode, out, refused);
+        Expr::Let {
+            name,
+            value: v,
+            body,
+            span,
+        } => {
+            let (val_use, other_use) = flow::let_uses(body, name);
+            if val_use && !other_use {
+                value(v, tokens, mode, out, refused);
+                value(body, tokens, mode, out, refused);
+            } else if !val_use {
+                value(body, tokens, mode, out, refused);
+            } else {
+                // Bound value is read both as text/condition and in style-value position:
+                // keep the original binding for non-value reads and bind a rewritten copy
+                // for style-value reads.
+                value(body, tokens, mode, out, refused);
+                let mut rewritten = (**v).clone();
+                value(&mut rewritten, tokens, mode, out, refused);
+                if rewritten != **v {
+                    let fresh = flow::fresh_local(name, body);
+                    flow::replace_value_ident(body, name, &fresh);
+                    let inner_body = std::mem::replace(body.as_mut(), Expr::None(*span));
+                    *body = Box::new(Expr::Let {
+                        name: fresh,
+                        value: Box::new(rewritten),
+                        body: Box::new(inner_body),
+                        span: *span,
+                    });
+                }
+            }
         }
         Expr::Binary(contract_syntax::BinOp::Add, left, right, _) => {
             value(std::sync::Arc::make_mut(left), tokens, mode, out, refused);
@@ -929,8 +1008,19 @@ fn text(
                     }
                     continue;
                 }
+                // Keep a rewritten token name separated from adjacent token-name
+                // characters so `var(--pane.primary).stripe` never joins into
+                // another token `pane.primary.stripe` (CSS Syntax 3 §4.3.1).
+                let token_char =
+                    |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
                 out.push_str(&text[at..range.start]);
+                if out.chars().next_back().is_some_and(token_char) {
+                    out.push(' ');
+                }
                 out.push_str(&name);
+                if text[range.end..].chars().next().is_some_and(token_char) {
+                    out.push(' ');
+                }
                 at = range.end;
             }
             Found::Bad(why) => return Err(why),
@@ -1248,192 +1338,4 @@ fn kind_words(kind: forma::Kind) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn carried_rows_share_only_the_current_lowerings_tokens() {
-        let gap = r#""var(--gap)""#;
-        let row = r#""var(--space.row)""#;
-        for (token, property, first, second, builds, valid) in [
-            ("space.row", "gap", "8", "8", 0, true),
-            ("space.row", "gap", gap, gap, 1, true),
-            ("space.row", "gap", row, row, 1, true),
-            ("other", "gap", gap, row, 1, false),
-            ("space.row", "other", row, gap, 1, false),
-            ("space.row", "gap", row, gap, 1, true),
-        ] {
-            let source = format!("component App\n  view\n    column --{property}=\"8px\"\n      text \"a\" width={first}\n      text \"b\" width={second}\n");
-            let mut file = contract_syntax::parse(&source).unwrap();
-            file.design = Some(DesignSource {
-                path: "app.forma".into(),
-                home: "app.forma".into(),
-                text: format!("forma t\n\ntheme\n  {token} = 10px\n"),
-                source_id: 1,
-                bindable: false,
-                package: None,
-                root: None,
-            });
-            let checked = contract_types::check(&file, tags::style).unwrap();
-            let analysis = contract_analyze::check(&checked).unwrap();
-            TOKEN_BUILDS.set(0);
-            let result = crate::lower(&checked, &analysis, None);
-            assert_eq!(
-                result.err().map(|e| e.id),
-                (!valid).then_some("forma-unknown-token")
-            );
-            assert_eq!(TOKEN_BUILDS.get(), builds);
-        }
-    }
-
-    #[test]
-    fn a_composite_argument_reads_the_design_once() {
-        let mut file = contract_syntax::parse(
-            "component App\n  view\n    Card(edge=\"1px solid var(--ink)\")\n\ncomponent Card\n  props\n    edge: string\n  view\n    text \"card\" border=edge\n",
-        )
-        .unwrap();
-        file.design = Some(DesignSource {
-            path: "app.forma".into(),
-            home: "app.forma".into(),
-            text: "forma t\n\ntheme\n  ink = #123456\n".into(),
-            source_id: 1,
-            bindable: false,
-            package: None,
-            root: None,
-        });
-        let checked = contract_types::check(&file, tags::style).unwrap();
-        let analysis = contract_analyze::check(&checked).unwrap();
-        TOKEN_BUILDS.set(0);
-        crate::lower(&checked, &analysis, None).unwrap();
-        assert_eq!(TOKEN_BUILDS.get(), 1);
-    }
-
-    #[test]
-    fn a_carried_refusal_keeps_its_span_across_another_package_merge() {
-        let package = |token: &str, source_id| File {
-            package_designs: vec![DesignSource {
-                path: "cards.forma".into(),
-                home: "@demo/cards/cards.forma".into(),
-                text: format!("forma cards\n\ntheme\n  cards.{token} = 10px\n"),
-                source_id,
-                bindable: false,
-                package: Some("@demo/cards".into()),
-                root: None,
-            }],
-            ..Default::default()
-        };
-        let outer = package("other", 5);
-        let inner = package("gap", 9);
-        let outer = FileTokens::new(&outer);
-        let span = Span {
-            source_id: 3,
-            ..Span::point(7, 8)
-        };
-        let attr = Attr {
-            name: "width".into(),
-            value: Expr::Str("var(--cards.gap)".into(), span),
-            span,
-            written: true,
-        };
-        let before = carried(&attr, &outer).unwrap_err();
-        assert!(carried(&attr, &FileTokens::new(&inner)).is_ok());
-        let after = carried(&attr, &outer).unwrap_err();
-        assert_eq!((after.id, &after.message), (before.id, &before.message));
-        assert_eq!(before.span, span);
-        assert_eq!(after.span, span);
-    }
-
-    fn tokens(names: &[&str]) -> Tokens {
-        Tokens {
-            names: names.iter().map(|n| (n.to_string(), None)).collect(),
-            designed: true,
-            parsed: true,
-            runtime: Default::default(),
-        }
-    }
-
-    fn written(s: &str) -> Result<Option<String>, Why> {
-        text(
-            s,
-            &tokens(&["ink", "space.row"]),
-            false,
-            &mut None,
-            false,
-            false,
-        )
-        .map(|o| o.map(|(s, ..)| s))
-    }
-
-    #[test]
-    fn a_declared_var_is_its_name_wherever_it_stands() {
-        assert_eq!(written("var(--ink)").unwrap().as_deref(), Some("ink"));
-        assert_eq!(written("VAR( --ink )").unwrap().as_deref(), Some("ink"));
-        assert_eq!(
-            written("1px solid var(--ink, #000)").unwrap().as_deref(),
-            Some("1px solid ink")
-        );
-        assert_eq!(
-            written("color-mix(in srgb, var(--ink) 50%, var(--ink, rgb(0 0 0)))")
-                .unwrap()
-                .as_deref(),
-            Some("color-mix(in srgb, ink 50%, ink)")
-        );
-        assert_eq!(
-            written("var(--space.row)").unwrap().as_deref(),
-            Some("space.row")
-        );
-        // Quoted text, and a word ending in `var(`, are not calls.
-        assert_eq!(written("'var(--x)', serif").unwrap(), None);
-        assert_eq!(written("somevar(--x)").unwrap(), None);
-    }
-
-    #[test]
-    fn any_other_var_is_refused() {
-        assert_eq!(
-            written("var(--inc)"),
-            Err(Why::Unknown("inc".into(), false))
-        );
-        assert_eq!(
-            written("var(--inc, red)"),
-            Err(Why::Unknown("inc".into(), true))
-        );
-        assert_eq!(written("var(ink)"), Err(Why::Unnamed));
-        assert_eq!(written("var(--ink"), Err(Why::Unnamed));
-        // A name a template's hole completes.
-        let t = tokens(&["ink"]);
-        assert_eq!(
-            text("var(--", &t, true, &mut None, false, false),
-            Err(Why::Computed)
-        );
-    }
-
-    #[test]
-    fn the_hosts_safe_area_is_left_for_the_kernel() {
-        let row = "calc(-1 * var(--exact-safe-area-inset-top)) var(--ink)";
-        assert_eq!(
-            written(row).unwrap().as_deref(),
-            Some("calc(-1 * var(--exact-safe-area-inset-top)) ink")
-        );
-        assert_eq!(
-            written("var(--exact-safe-area-inset-middle)"),
-            Err(Why::Host("exact-safe-area-inset-middle".into()))
-        );
-    }
-
-    #[test]
-    fn a_fallback_is_kept_for_the_warning() {
-        let t = tokens(&["ink"]);
-        let (_, fallbacks, _) = text("var(--ink, #111)", &t, false, &mut None, false, false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(fallbacks, ["var(--ink, #111)"]);
-        assert_eq!(call_name("var(--ink, #111)"), "ink");
-        assert_eq!(whole_var(" var(--ink) "), Some(("ink".into(), false)));
-        assert_eq!(
-            whole_var("var(--ink, rgb(0 0 0))"),
-            Some(("ink".into(), true))
-        );
-        assert_eq!(whole_var("color: var(--ink);"), None);
-        assert_eq!(whole_var("var(--ink, #000) var(--paper)"), None);
-    }
-}
+mod tests;

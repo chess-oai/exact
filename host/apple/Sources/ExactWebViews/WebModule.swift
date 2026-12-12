@@ -527,7 +527,8 @@ final class WebViews: WebHosting {
         view.wantsLayer = true
         #endif
         old?.removeFromSuperview()
-        owner.addSubview(view)
+        // Inside the box that clips the node's content, where it has one (`syncClipBox`).
+        (owner.clipBox ?? owner).addSubview(view)
         owner.web = view
         entry.platformView = view
         owner.syncWebObscured()

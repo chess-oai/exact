@@ -116,7 +116,13 @@ extension NodeView {
         guard (handlers.contains("scrollend") || presenter?.collections.owns(id) == true || presenter?.session?.timerAdmissions.enabled == true), hasLayoutBox else { return }
         let end = scrollEnd ?? ScrollEnd()
         scrollEnd = end
-        guard end.moved(left: sv.contentOffset.x + scrollLeftInset(sv), top: sv.contentOffset.y, inset: scrollTopInset(sv), scale: sv.zoomScale) else { return }
+        let left = sv.contentOffset.x + scrollLeftInset(sv), top = sv.contentOffset.y, inset = scrollTopInset(sv), scale = sv.zoomScale
+        let userOrAuthor = end.live || sv.isTracking || sv.isDragging || sv.isDecelerating || sv.isZooming || sv.isZoomBouncing || authorOwnsScroll(sv)
+        if !userOrAuthor, ScrollEnd.isClamping || (presenter?.applying == true && !ScrollEnd.isScrolling && pendingScrollTop == nil && pendingScrollLeft == nil) {
+            end.sync(left: left, top: top, inset: inset, scale: scale)
+            return
+        }
+        guard end.moved(left: left, top: top, inset: inset, scale: scale) else { return }
         // A drag and its deceleration report their end; a touch that only
         // tracks reports none, so the quiet check asks until it lifts.
         if end.live || sv.isDragging || sv.isDecelerating || sv.isZooming || sv.isZoomBouncing { end.hold() } else { settleScrollEnd() }
@@ -140,7 +146,12 @@ extension NodeView {
     /// where the fling stopped (LLP 1070.000 §15).
     func scrollMayHaveEnded(_ sv: UIScrollView) {
         finishPendingSnap()
-        if scrollEnd?.live == true || sv.isTracking || sv.isDragging || sv.isZooming || sv.isZoomBouncing || authorOwnsScroll(sv) { settleScrollEnd() } else { endScroll() }
+        if scrollEnd?.live == true || sv.isTracking || sv.isDragging || sv.isZooming || sv.isZoomBouncing || authorOwnsScroll(sv) {
+            settleScrollEnd()
+        } else {
+            scrollEnd?.markQueuedEnd()
+            endScroll()
+        }
     }
 
     /// The app's scroll owns the port until it settles (LLP 1070.000 §15):
@@ -164,11 +175,14 @@ extension NodeView {
     /// The scroll is over: its last `scroll` first, then `scrollend`, once.
     func endScroll() {
         finishPendingSnap()
-        guard presenter?.views[id] === self, let end = scrollEnd, !end.live, end.take(), hasLayoutBox else { return }
+        guard presenter?.views[id] === self, let end = scrollEnd, !end.live else { return }
+        guard hasLayoutBox else { end.markDeferredWhileHidden(); return }
+        guard end.take() else { return }
         // The last `scroll` may run its handler at once, and a batch it
         // commits may give this view to another node.
         let node = id, token = incarnation
         presenter?.collections.rested(node)
+        presenter?.leaves?.scrollEnded()
         sendScrollEvent()
         guard id == node, incarnation == token, presenter?.views[node] === self else { return }
         if handlers.contains("scrollend") { presenter?.scrollend(node) }

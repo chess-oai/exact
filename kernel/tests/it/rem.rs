@@ -1004,3 +1004,121 @@ fn overflowing_rem_translate_axis_clamps_without_freezing_sibling_axis() {
         .set_dynamic(StyleId::Translate, &StyleValue::Text("1e38rem 0px".into()))
         .is_err());
 }
+
+#[test]
+fn type_token_math_font_size_holds_floor_at_16px_and_17pt_and_scales_with_dynamic_type() {
+    use exact_kernel::style::theme::{self, Kind};
+    use exact_kernel::LineHeight;
+
+    let table = theme::kinded([
+        (
+            "type.section",
+            "max(23px, 1.3529rem)/1.2174 #0",
+            false,
+            Kind::Type,
+            false,
+        ),
+        (
+            "type.clamped",
+            "clamp(14px, 1rem, 24px)/max(20px, 1.25rem) #0",
+            false,
+            Kind::Type,
+            false,
+        ),
+        (
+            "type.capped",
+            "min(-exact-subheadline, 24px)/1.2 #0",
+            false,
+            Kind::Type,
+            false,
+        ),
+    ]);
+    let _scope = theme::bind(&table);
+
+    let mut kernel = Kernel::with_monospace();
+    let ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        },
+        Op::CreateView {
+            id: 2,
+            node_type: NodeType::Text,
+        },
+        Op::SetStyle {
+            id: 2,
+            patch: style(&[
+                (StyleId::FontSize, "type.section"),
+                (StyleId::LineHeight, "type.section"),
+            ]),
+        },
+        Op::CreateView {
+            id: 3,
+            node_type: NodeType::Text,
+        },
+        Op::SetStyle {
+            id: 3,
+            patch: style(&[
+                (StyleId::FontSize, "type.clamped"),
+                (StyleId::LineHeight, "type.clamped"),
+            ]),
+        },
+        Op::CreateView {
+            id: 4,
+            node_type: NodeType::Text,
+        },
+        Op::SetStyle {
+            id: 4,
+            patch: style(&[
+                (StyleId::FontSize, "type.capped"),
+                (StyleId::LineHeight, "type.capped"),
+            ]),
+        },
+        Op::SetChildren {
+            id: 1,
+            children: vec![2, 3, 4],
+        },
+        Op::AttachRoot { id: 1 },
+    ];
+    kernel.apply(0, 1, &ops).unwrap();
+
+    let size = |k: &Kernel, id: u32| k.node(id).unwrap().style.font_size;
+    let leading = |k: &Kernel, id: u32| k.node(id).unwrap().style.line_height;
+
+    // Web / Android default 16px: max(23, 21.6464) = 23.
+    assert_eq!(size(&kernel, 2), 23.0);
+    assert_eq!(
+        leading(&kernel, 2),
+        LineHeight::Number(f64::from(1.2174_f32))
+    );
+    assert_eq!(size(&kernel, 3), 16.0);
+    assert_eq!(leading(&kernel, 3), LineHeight::Length(20.0));
+
+    // iOS default 17pt: max(23, 22.9993) = 23 — exact mock-up size without 6.25% inflation.
+    assert!(kernel.set_root_font_size(17.0).unwrap());
+    kernel.apply(1, 2, &[]).unwrap();
+    assert_eq!(size(&kernel, 2), 23.0);
+    assert_eq!(size(&kernel, 3), 17.0);
+    assert_eq!(leading(&kernel, 3), LineHeight::Length(21.25));
+
+    // Larger Dynamic Type (20pt): 1.3529 * 20 = 27.058 > 23, so section scales up.
+    assert!(kernel.set_root_font_size(20.0).unwrap());
+    kernel.apply(2, 3, &[]).unwrap();
+    assert!((size(&kernel, 2) - (1.3529_f64 * 20.0) as f32).abs() < 1e-4);
+    assert_eq!(size(&kernel, 3), 20.0);
+    assert_eq!(leading(&kernel, 3), LineHeight::Length(25.0));
+
+    // Accessibility size (28pt): section grows further, clamped caps at 24, capped caps at 24.
+    assert!(kernel.set_root_font_size(28.0).unwrap());
+    kernel.apply(3, 4, &[]).unwrap();
+    assert!((size(&kernel, 2) - (1.3529_f64 * 28.0) as f32).abs() < 1e-4);
+    assert_eq!(size(&kernel, 3), 24.0);
+    assert_eq!(size(&kernel, 4), 24.0);
+
+    // Small text size (12pt): clamped floors at 14, section holds 23.
+    assert!(kernel.set_root_font_size(12.0).unwrap());
+    kernel.apply(4, 5, &[]).unwrap();
+    assert_eq!(size(&kernel, 2), 23.0);
+    assert_eq!(size(&kernel, 3), 14.0);
+    assert_eq!(leading(&kernel, 3), LineHeight::Length(20.0));
+}

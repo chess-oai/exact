@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 const scratch = () => {
@@ -672,10 +673,10 @@ export const answer = async (name: string, [route]: string[], _store: unknown, s
     try { await fetch(API + '/upload', { ...init, signal: gone.signal } as RequestInit); return 'sent'; } catch (e: any) { return 'caught ' + e.message; }
   }
   if (route.startsWith('stream')) return fetch(API + '/events', { exactStream: (e: any) => e.data } as RequestInit);
-  if (route.startsWith('upload') && route !== 'uploadFrom') return fetch(API + '/upload', { method: 'POST', body: 'x', exactUploadProgress: true, exactStream: (e: any) => e.type === 'load' ? 'load ' + e.data : e.type } as RequestInit);
+  if (route.startsWith('upload') && route !== 'uploadFrom') return fetch(API + '/upload', { method: 'POST', body: 'x', exactUploadProgress: true, exactStream: (e: any) => e.type === 'load' ? 'load ' + e.data : e.type });
   if (route === 'bodyFrom') return (await fetch(API + '/upload', { method: 'POST', exactBodyFrom: 'app:/data/b' } as RequestInit)).text();
   if (route === 'bodyTo') { await fetch(API + '/upload', { exactBodyTo: 'app:/data/b' } as RequestInit); return 'saved'; }
-  if (route === 'uploadFrom') return fetch(API + '/upload', { method: 'POST', exactBodyFrom: 'app:/data/b', exactUploadProgress: true, exactStream: (e: any) => e.type } as RequestInit);
+  if (route === 'uploadFrom') return fetch(API + '/upload', { method: 'POST', exactBodyFrom: 'app:/data/b', exactUploadProgress: true, exactStream: (e: any) => e.type });
   if (route === 'watch') { storage.fs.watch('doc:/notes'); return 'watched'; }
   storage.fs.watch('app:/data/b');
   return 'watched';
@@ -795,7 +796,7 @@ component App
 `);
     writeFileSync(resolve(dir, 'app.ts'), `export const grants = 'fs.read app:/data\\nnet.fetch http://127.0.0.1:9';
 export const answer = (): any => fetch('http://127.0.0.1:9/', { method: 'POST', exactBodyFrom: 'app:/data/b', exactUploadProgress: true,
-  exactTimeout: 3600000, exactStream: (e: any) => e.type } as RequestInit);
+  exactTimeout: 3600000, exactStream: (e: any) => e.type });
 `);
     const dist = await build(dir);
     const { renderer } = await import('./render.mjs');

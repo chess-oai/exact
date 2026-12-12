@@ -529,7 +529,9 @@ final class UpdateRecorderIOSTests: XCTestCase {
         func backdrops(_ inventory: [String: Any]) throws -> [Double] {
             try XCTUnwrap((inventory["private"] as? [String: Any])?["backdrop"] as? [Double], "a development build tells a backdrop layer")
         }
-        let scrollerBackdrops = try backdrops(FrameSampler.renderInventory(in: window, scroller: scroll))
+        let bare = FrameSampler.renderInventory(in: window, scroller: scroll)
+        let scrollerBackdrops = try backdrops(bare)
+        let scrollerFilters = try XCTUnwrap((bare["features"] as? [String: [Double]])?["filter"])
         let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
         blur.frame = CGRect(x: 0, y: 1200, width: 390, height: 80)
         scroll.addSubview(blur)
@@ -564,9 +566,11 @@ final class UpdateRecorderIOSTests: XCTestCase {
         XCTAssertEqual(shadowRows.first?[3] as? Double, 400, "the row reaches above the port")
         XCTAssertEqual(shadowRows.first?[5] as? Int, 2)
         XCTAssertNotNil(row("backdrop", "fixed"), "a development build names the material's backdrop layer")
-        XCTAssertNil(row("filter", "fixed"), "the material's own layers count only as the material")
+        XCTAssertFalse(rows.contains { $0[0] as? String == "filter" && $0[1] as? String == "fixed" && (($0[3] as? Double ?? 0) >= 700) },
+                       "the bar material's own layers count only as the material")
         let scale = Double(window.traitCollection.displayScale)
         let features = try XCTUnwrap(inventory["features"] as? [String: [Double]])
+        XCTAssertEqual(features["filter"], scrollerFilters, "the materials add no filter feature over the scroller's own")
         XCTAssertEqual(features["shadow"], [1, (350 * 100 * scale * scale).rounded()], "only the shadow the port shows counts")
         XCTAssertEqual(features["group"]?.first, 1)
         XCTAssertEqual(features["corner"]?.first, 1)
@@ -591,6 +595,59 @@ final class UpdateRecorderIOSTests: XCTestCase {
         XCTAssertEqual(rowsOut.map(\.top), rowsOut.map(\.top).sorted(), "down the scroller")
         let fixed = FrameSampler.RenderRow(kind: "backdrop", place: "fixed", node: "", top: 760, bottom: 844, count: 1)
         XCTAssertEqual(FrameSampler.collapsed(shadows + [fixed]).first?.place, "fixed", "what every frame shows first")
+    }
+
+    /// UIKit's scroll edge effect layers stay pinned to the scroller's port, so the inventory rows them as `fixed`
+    /// in window coordinates rather than as `content` at the scroll offset, never merging with scrolled materials.
+    func testScrollEdgeEffectLayersRowAsFixedNotContent() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("scroll edge effects require iOS 26") }
+        guard let scene = hostedWindowScene() else { throw missing("scene", "the inventory reads a window's layers") }
+        for useExactScroll in [false, true] {
+            let vc = UIViewController()
+            vc.title = "Feed"
+            let nav = UINavigationController(rootViewController: vc)
+            let window = UIWindow(windowScene: scene)
+            window.frame = scene.coordinateSpace.bounds
+            window.rootViewController = nav
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            let scroll: UIScrollView
+            let holder: UIView
+            if useExactScroll {
+                let exact = ScrollView(frame: vc.view.bounds)
+                exact.holdChildren()
+                scroll = exact
+                holder = try XCTUnwrap(exact.content)
+            } else {
+                scroll = UIScrollView(frame: vc.view.bounds)
+                holder = scroll
+            }
+            scroll.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            scroll.contentSize = CGSize(width: vc.view.bounds.width, height: 3000)
+            if useExactScroll { holder.frame = CGRect(origin: .zero, size: scroll.contentSize) }
+            let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterial))
+            blur.frame = CGRect(x: 0, y: 1200, width: vc.view.bounds.width, height: 80)
+            holder.addSubview(blur)
+            vc.view.addSubview(scroll)
+            vc.setContentScrollView(scroll, for: .top)
+            window.layoutIfNeeded()
+            scroll.contentOffset.y = 500
+            scroll.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let inventory = FrameSampler.renderInventory(in: window, scroller: scroll)
+            let rows = try XCTUnwrap(inventory["rows"] as? [[Any]])
+            let contentBackdrops = rows.filter { $0[0] as? String == "backdrop" && $0[1] as? String == "content" }
+            XCTAssertEqual(contentBackdrops.count, 1, "only the scrolled material's backdrop rows as content: \(rows)")
+            XCTAssertEqual(try XCTUnwrap(contentBackdrops.first?[3] as? Double), 1200, accuracy: 0.5,
+                           "the scrolled backdrop stays at its content offset without merging with the edge effect: \(rows)")
+            XCTAssertEqual(contentBackdrops.first?[5] as? Int, 1, "one scrolled backdrop: \(rows)")
+            let fixedBackdrops = rows.filter { $0[0] as? String == "backdrop" && $0[1] as? String == "fixed" }
+            XCTAssertFalse(fixedBackdrops.isEmpty, "the scroll edge effect's backdrops row as fixed: \(rows)")
+            XCTAssertEqual(try XCTUnwrap(fixedBackdrops.first?[3] as? Double), 0, accuracy: 1,
+                           "the edge effect's fixed backdrop sits at the top of the window, not at offset 500: \(rows)")
+            XCTAssertTrue(rows.filter { $0[0] as? String == "filter" && $0[1] as? String == "content" }.isEmpty,
+                          "the scroll edge effect's filter does not row as content: \(rows)")
+        }
     }
 
     /// A session's viewport in a window of the hosted scene, and the window.

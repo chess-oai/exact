@@ -25,6 +25,7 @@ import dev.exact.canvas.ExtensionInvokeTest.Host
 import dev.exact.canvas.Extensions
 import dev.exact.canvas.Files
 import dev.exact.canvas.Native
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertFalse
@@ -292,8 +293,8 @@ class AndroidProviderTest {
     }
 
     private fun item(name: String) = ClipData.Item(Uri.parse("content://outside/$name"))
-    private fun request(reader: ClipboardModule, name: String = "read") =
-        mutableListOf<JSONObject>().also { replies -> reader.later(name, JSONObject(), replies::add) }
+    private fun request(reader: ClipboardModule, name: String = "read", args: JSONObject = JSONObject()) =
+        mutableListOf<JSONObject>().also { replies -> reader.later(name, args, replies::add) }
 
     private fun stagedImage() = activity.cacheDir.listFiles().orEmpty().any {
         it.isDirectory && it.name.startsWith("clipboard-") && it.listFiles().orEmpty().any { file -> file.extension == "png" }
@@ -490,5 +491,51 @@ class AndroidProviderTest {
         assertTrue(readable(app, picture, image = true))
         assertFalse(readable(app, picture))
         assertEquals(1L, provider.opened.count)
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE) @Config(shadows = [SessionFiles::class, ReadyFile::class])
+    fun readTypesSkipsUnrequestedProvidersOversizedTextAndImageLock() {
+        val provider = Formats()
+        val reader = ClipboardModule(ExtensionContext(providerApp(provider), "clipboard"))
+
+        // 1. Image-only read on dual (stalled text + ready PNG) never opens text and finishes without timing out.
+        board.setPrimaryClip(ClipData(null, arrayOf("text/plain", "image/png"), item("dual")))
+        val imgOnly = request(reader, "read", JSONObject().put("types", JSONArray().put("image/png").put("image/png").put("text/html")))
+        awaitReply(imgOnly)
+        val imgRows = imgOnly.single().getJSONArray("exact:answer")
+        assertEquals(1, imgRows.length())
+        assertTrue(imgRows.getJSONObject(0).has("image/png"))
+        assertFalse(imgRows.getJSONObject(0).has("text/plain"))
+        assertEquals(1L, provider.opened.count)
+
+        // 2. Image-only read on a mixed clip with a >1 MiB inline string and a PNG URI skips inline text.
+        board.setPrimaryClip(ClipData(null, arrayOf("text/plain"), item("png")).apply {
+            addItem(ClipData.Item("é".repeat((1 shl 19) + 1)))
+        })
+        val skipOversized = request(reader, "read", JSONObject().put("types", JSONArray().put("image/png")))
+        awaitReply(skipOversized)
+        val skipRows = skipOversized.single().getJSONArray("exact:answer")
+        assertEquals(1, skipRows.length())
+        assertTrue(skipRows.getJSONObject(0).has("image/png"))
+        assertFalse(skipRows.getJSONObject(0).has("text/plain"))
+
+        // 3. Text-only read never opens the image provider and succeeds even while another image read is in progress.
+        board.setPrimaryClip(ClipData(null, arrayOf("image/png"), item("held")))
+        val heldImage = request(reader, "read", JSONObject().put("types", JSONArray().put("image/png")))
+        try {
+            assertTrue(provider.opened.await(2, TimeUnit.SECONDS))
+            board.setPrimaryClip(ClipData(null, arrayOf("image/png"), ClipData.Item("caption", null, Uri.parse("content://outside/metadata"))))
+            val textOnly = request(reader, "read", JSONObject().put("types", JSONArray().put("text/plain")))
+            awaitReply(textOnly)
+            val textRows = textOnly.single().getJSONArray("exact:answer")
+            assertEquals(1, textRows.length())
+            assertEquals("caption", textRows.getJSONObject(0).getString("text/plain"))
+            assertFalse(textRows.getJSONObject(0).has("image/png"))
+            assertEquals(1L, provider.metadata.count)
+        } finally {
+            provider.release.countDown()
+            shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+            awaitReply(heldImage)
+        }
     }
 }

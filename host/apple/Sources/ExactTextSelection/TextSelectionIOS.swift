@@ -465,7 +465,7 @@ final class SelectableText: UIResponder, UITextInput, UITextInteractionDelegate 
         guard shaped.length > 0 else { return nil }
         let source = node.paragraphText as NSString
         let lo = min(max(0, node.sourceOffset(shaped.location)), source.length)
-        let hi = min(max(lo, node.sourceOffset(NSMaxRange(shaped))), source.length)
+        let hi = min(max(lo, node.sourceOffset(NSMaxRange(shaped), end: true)), source.length)
         guard hi > lo else { return nil }
         let range = NSRange(location: lo, length: hi - lo)
         return (source.substring(with: range), range)

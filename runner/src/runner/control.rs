@@ -38,17 +38,21 @@ impl<D: DataSource> Runner<D> {
             | (Some(ControlKind::File), ControlValue::Files(_)) => Ok(value.value()),
             // @ref LLP 1069.001 D4 — a select reports the chosen option's
             // value: one of its enabled options, as a menu could choose, or
-            // the bound one it shows after its `input` action, which may be
-            // a disabled placeholder the action put back.
+            // what it shows after its `input` action, which may be a disabled
+            // placeholder the action put back or `""` when it cleared the
+            // bound value to one with no matching option.
             (Some(ControlKind::Select), ControlValue::Text(chosen)) => {
                 let choices = self.kernel.select_choices(view);
                 let shown = reports
                     && self.kernel.node(view).is_some_and(|n| {
-                        exact_kernel::control::bound_field_value(n.props) == chosen.as_str()
+                        let bound = exact_kernel::control::bound_value(n.node_type, n.props);
+                        bound == chosen.as_str()
+                            || (chosen.is_empty() && !choices.iter().any(|c| c.value == bound))
                     });
                 match choices.iter().find(|c| &c.value == chosen) {
                     Some(c) if !c.disabled || shown => Ok(value.value()),
                     Some(_) => Err(invalid(format!("option {chosen:?} is disabled"))),
+                    None if shown => Ok(value.value()),
                     None => Err(invalid(format!(
                         "no option has the value {chosen:?} (options: {})",
                         choices

@@ -376,21 +376,211 @@ fn releasing_an_unbound_module_plays_its_statement_once() {
 }
 
 #[test]
-fn a_statement_with_no_implementation_here_uses_its_substitute_immediately() {
+fn a_statement_with_no_implementation_here_does_nothing_and_notes_once() {
     let (_app, mut r, calls) = boot_with("unsupported-statement", &REVIEW, REVIEW.grants);
     r.set_module_target("web");
     r.hold_modules();
     press(&mut r, "ask");
-    assert!(logs(&r).contains("requestReview: refused: NotSupportedError"));
+    press(&mut r, "ask");
+    let note = "requestReview: not supported on web, where each call does nothing";
+    assert_eq!(logs(&r).matches(note).count(), 1, "{}", logs(&r));
+    assert!(!logs(&r).contains("refused"), "{}", logs(&r));
+    assert!(!logs(&r).contains("waits until its module is bound"));
     assert!(!r.holds_replacement());
+    assert_eq!(reviews(&r), Json::Null);
+
     r.bind_extensions(&["review"], &[]);
+    press(&mut r, "ask");
     assert_eq!(sent(&calls, "requestReview"), 0);
-    assert_eq!(
-        logs(&r)
-            .matches("requestReview: refused: NotSupportedError")
-            .count(),
-        1
+    assert_eq!(logs(&r).matches(note).count(), 1, "{}", logs(&r));
+    assert!(!logs(&r).contains("refused"), "{}", logs(&r));
+}
+
+const UNSUPPORTED_EFFECT: Fixture = Fixture {
+    package: "@fixture/hint",
+    grants: "device.hint",
+    interface: r#"{
+      "kind": "interface",
+      "name": "@fixture/hint",
+      "version": "1.0.0",
+      "grants": ["device.hint"],
+      "substitute": "implementation",
+      "names": [
+        { "send": "hint", "origin": "app",
+          "grants": ["device.hint"],
+          "options": { "label": "option<string>" },
+          "answers": null,
+          "substitute": {
+            "unsupported": ["web", "linux"],
+            "checks": [{ "nonEmpty": ["label"], "error": "TypeError" }],
+            "played": { "state": "hints" }
+          } },
+        { "send": "askHint", "origin": "app",
+          "answers": "bool",
+          "substitute": { "unsupported": ["web"], "default": false } }
+      ]
+    }"#,
+    app: r#"use hint, askHint from "@fixture/hint"
+
+component App
+  mutation asked as shape bool
+  action notify
+    hint(label="ok")
+  action query
+    send asked = askHint()
+  view
+    column
+      button "Notify" press=notify testId="notify"
+      button "Query" press=query testId="query"
+"#,
+};
+
+/// LLP 1133.004 D5 (amended 2026-12-04): an unsupported statement does nothing
+/// on every route without waiting for binding, notes once per name and target,
+/// still rejects `NotSupportedError` from data code, and admits grants first;
+/// a send that answers a value keeps its existing behaviour on every route.
+#[test]
+fn an_unsupported_statement_is_noted_once_on_every_route_after_admission() {
+    let (_app, mut r, calls) = boot_with("unsupported-bound", &UNSUPPORTED_EFFECT, "device.hint");
+    r.set_module_target("web");
+    r.hold_modules();
+    press(&mut r, "notify");
+    press(&mut r, "notify");
+    let web_note = "hint: not supported on web, where each call does nothing";
+    assert!(!r.holds_replacement());
+    assert!(!logs(&r).contains("waits until its module is bound"));
+    assert_eq!(logs(&r).matches(web_note).count(), 1, "{}", logs(&r));
+    assert!(!logs(&r).contains("refused"), "{}", logs(&r));
+    let state: Json = serde_json::from_str(&r.extensions_json().unwrap()).unwrap();
+    assert_eq!(state["hint"]["hints"], Json::Null);
+
+    // Neither Route::Agent nor Route::Real forwards an unsupported statement.
+    r.bind_extensions(&[], &["hint"]);
+    press(&mut r, "notify");
+    r.bind_extensions(&["hint"], &[]);
+    press(&mut r, "notify");
+    assert_eq!(sent(&calls, "hint"), 0);
+    assert_eq!(logs(&r).matches(web_note).count(), 1, "{}", logs(&r));
+    assert!(!logs(&r).contains("refused"), "{}", logs(&r));
+
+    // Data code still receives NotSupportedError without repeating the note.
+    let answer = data_call(
+        &mut r,
+        json!({ "extension": "hint", "send": "hint", "args": { "label": "" } }),
     );
+    assert_eq!(answer, json!({ "error": "NotSupportedError" }));
+    assert_eq!(sent(&calls, "hint"), 0);
+    assert_eq!(logs(&r).matches(web_note).count(), 1, "{}", logs(&r));
+
+    // A target change mid-session notes once for the new target too.
+    r.set_module_target("linux");
+    press(&mut r, "notify");
+    press(&mut r, "notify");
+    let linux_note = "hint: not supported on linux, where each call does nothing";
+    assert_eq!(logs(&r).matches(linux_note).count(), 1, "{}", logs(&r));
+    assert_eq!(sent(&calls, "hint"), 0);
+
+    // Admission runs before the unsupported predicate: missing grant is refused.
+    let (_app, mut denied, denied_calls) = boot_with("unsupported-denied", &UNSUPPORTED_EFFECT, "");
+    denied.set_module_target("web");
+    press(&mut denied, "notify");
+    assert!(
+        logs(&denied).contains("hint.hint: refused, grant-missing (device.hint)"),
+        "{}",
+        logs(&denied)
+    );
+    assert!(
+        !logs(&denied).contains("not supported on web"),
+        "{}",
+        logs(&denied)
+    );
+    let answer = data_call(
+        &mut denied,
+        json!({ "extension": "hint", "send": "hint", "args": {} }),
+    );
+    assert_eq!(answer["error"], "NotAllowedError");
+    assert_eq!(sent(&denied_calls, "hint"), 0);
+
+    // A send that answers a value stays NotSupportedError unbound and still
+    // forwards when bound.
+    let (_app, mut q, q_calls) = boot_with("unsupported-value", &UNSUPPORTED_EFFECT, "device.hint");
+    q.set_module_target("web");
+    press(&mut q, "query");
+    pump(&mut q, &mut Vec::new());
+    assert!(logs(&q).contains("NotSupportedError"), "{}", logs(&q));
+    assert!(!logs(&q).contains("not supported on web"), "{}", logs(&q));
+    assert_eq!(sent(&q_calls, "askHint"), 0);
+
+    q.bind_extensions(&["hint"], &[]);
+    press(&mut q, "query");
+    pump(&mut q, &mut Vec::new());
+    assert_eq!(sent(&q_calls, "askHint"), 1, "{}", logs(&q));
+    assert_eq!(q.slot("asked"), Some(&Value::some(Value::Bool(true))));
+}
+
+#[test]
+fn an_overridden_implementation_statement_stays_refused() {
+    let app = App::new(
+        "overridden-statement",
+        &Fixture {
+            package: "@fixture/hint",
+            grants: "",
+            interface: r#"{"kind":"interface","name":"@fixture/hint","version":"1.0.0","names":[]}"#,
+            app: r#"use nudge from "@fixture/hint-b"
+
+component App
+  action go
+    nudge(label="")
+  view
+    button "Go" press=go testId="go"
+"#,
+        },
+    );
+    for (name, names) in [
+        ("@fixture/hint-a", "[]"),
+        (
+            "@fixture/hint-b",
+            r#"[{"send":"nudge","answers":null,"options":{"label":"option<string>"},"substitute":{"checks":[{"nonEmpty":["label"],"error":"TypeError"}],"set":{"state":"nudged","value":true}}}]"#,
+        ),
+    ] {
+        let dir = app.0.join("node_modules").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pkg = json!({ "name": name, "version": "1.0.0", "exports": { ".": "./exact.json" } });
+        std::fs::write(dir.join("package.json"), pkg.to_string()).unwrap();
+        let exact = format!(
+            r#"{{"kind":"implementation","implements":"@fixture/hint@^1.0","targets":["ios"],"names":{names}}}"#
+        );
+        std::fs::write(dir.join("exact.json"), exact).unwrap();
+    }
+    std::fs::write(
+        app.0.join("app.json"),
+        r#"{"app":{"id":"test.override","name":"Override"},"implementations":{"@fixture/hint":{"ios":"@fixture/hint-a"}}}"#,
+    )
+    .unwrap();
+    let (_app, mut r, calls) = boot_app(app, "");
+
+    r.set_module_target("ios");
+    r.hold_modules();
+    press(&mut r, "go");
+    assert!(!r.holds_replacement());
+    assert!(!logs(&r).contains("waits until its module is bound"));
+
+    r.bind_extensions(&["hint"], &[]);
+    press(&mut r, "go");
+    let answer = data_call(
+        &mut r,
+        json!({ "extension": "hint", "owner": "@fixture/hint-b", "send": "nudge", "args": { "label": "" } }),
+    );
+    assert_eq!(answer, json!({ "error": "NotSupportedError" }));
+    assert_eq!(sent(&calls, "nudge"), 0);
+    assert_eq!(r.declared_state(), vec![("nudged".into(), Json::Null)]);
+    let journal = logs(&r);
+    assert_eq!(
+        journal.matches("nudge: refused: NotSupportedError").count(),
+        3,
+        "{journal}"
+    );
+    assert!(!journal.contains("not supported on"), "{journal}");
 }
 
 #[test]
@@ -686,7 +876,10 @@ fn boot(name: &str) -> (App, Runner<Source>, Calls) {
 /// would: `open` a reading of a fresh track, `level` its track's reading,
 /// `listen` and `peek` a recognition's id.
 fn boot_with(name: &str, fixture: &Fixture, grants: &'static str) -> (App, Runner<Source>, Calls) {
-    let app = App::new(name, fixture);
+    boot_app(App::new(name, fixture), grants)
+}
+
+fn boot_app(app: App, grants: &'static str) -> (App, Runner<Source>, Calls) {
     let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
         .unwrap_or_else(|e| panic!("{e:?}"));
     let r = Runner::boot(
@@ -714,7 +907,7 @@ fn boot_with(name: &str, fixture: &Fixture, grants: &'static str) -> (App, Runne
                 (Some("level"), _) => {
                     json!({ "id": v["args"]["track"], "level": 0.5, "muted": false })
                 }
-                (_, Some("saveReview")) => json!(true),
+                (_, Some("saveReview" | "askHint")) => json!(true),
                 (_, Some(_)) => json!({ "id": "t1", "level": 0, "muted": false }),
                 _ => json!({}),
             };

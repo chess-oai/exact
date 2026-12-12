@@ -51,10 +51,11 @@ extension ChainingScrollView {
             dragTrack?.moved(at: event.timestamp, by: CGPoint(x: -delta.x, y: -delta.y))
         } else if lift, let track = dragTrack {
             dragTrack = nil
-            let velocity = track.velocity(at: event.timestamp)
+            let velocity = track.velocity(at: event.timestamp), incarnation = node.incarnation
             if node.handlers.contains("scrolldragend") { node.presenter?.scrollDrag(node.id, (velocity, nil)) }
             // A snapping scroller eases to its rest; the momentum after is dropped (`ScrollSnapMac.swift`).
-            _ = node.snapAtLift(velocity: velocity, start: track.start)
+            // Not one the handler renewed for another item, which rests where a new one does (`still`).
+            if node.still(incarnation) { _ = node.snapAtLift(velocity: velocity, start: track.start) }
         }
     }
 }

@@ -6,6 +6,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { appleArtifacts, appleRunBinary } from '../host/apple/build.mjs';
 import { linuxRebuild, ownVerb, rebuildCommand } from './agent-build.mjs';
+import { readBox } from './agent-inspect.mjs';
 import { linuxBinary, resolveApp } from './app.mjs';
 import { crop, readSrgbPng, shrink } from './png.mjs';
 
@@ -81,8 +82,10 @@ export async function shot(s, host, dir, name, film = false) {
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`${host} parity: the viewport has no screen origin`);
     return { img, k: reply.scale ?? img.width / reply.w, screen: { w: reply.w, h: reply.h }, origin: { x, y }, layout };
   }
-  const k = Math.round(img.width / layout.viewport.w);
-  const top = Math.max(0, Math.round(img.height / k - layout.viewport.h));
+  const vp = readBox({ x: 0, y: 0, w: layout.viewport?.w, h: layout.viewport?.h });
+  if (!vp || vp.w <= 0 || vp.h <= 0) throw new Error(`${host} parity: the viewport has no finite size`);
+  const k = Math.round(img.width / vp.w);
+  const top = Math.max(0, Math.round(img.height / k - vp.h));
   return { img, k, origin: { x: 0, y: top }, layout };
 }
 
@@ -95,7 +98,9 @@ export function boxes({ img, k, screen, origin, layout }, { prefix = 'fx-', slop
   const h1 = Math.round(screen?.h ?? Math.floor(img.height / k));
   const full = native || (w1 === img.width && h1 === img.height) ? img : shrink(img, w1, h1);
   const out = {};
+  const hasOrigin = Number.isFinite(origin?.x) && Number.isFinite(origin?.y);
   for (const n of layout.nodes.filter((n) => n.testId?.startsWith(prefix))) {
+    if (!hasOrigin || !readBox(n)) { out[n.testId] = null; continue; }
     const left = n.x + origin.x, top = n.y + origin.y;
     const x = Math.round(left * sx), y = Math.round(top * sy);
     const w = native && screen ? Math.round((left + n.w) * sx) - x : Math.round(n.w * sx);

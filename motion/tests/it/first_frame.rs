@@ -60,24 +60,6 @@ fn a_curve_begun_between_frames_starts_at_the_next_frame() {
 }
 
 #[test]
-fn a_curve_on_a_node_not_yet_shown_starts_at_the_first_frame_after_it_shows() {
-    let mut e = engine(0.1, linear());
-    observe(&mut e, 1.0);
-    e.set_unshown([NODE]);
-    // Frames present while the node is prepared off screen: its curve waits.
-    for frame in [0.016, 0.100, 0.200] {
-        e.advance(frame).unwrap();
-        e.present_frame(frame, frame).unwrap();
-        assert_eq!(opacity(&e), 0.0, "at {frame}");
-    }
-    e.set_unshown([]);
-    e.present_frame(0.216, 0.216).unwrap();
-    assert_eq!(opacity(&e), 0.0, "the frame that shows it starts it");
-    e.present_frame(0.266, 0.266).unwrap();
-    assert!((opacity(&e) - 0.5).abs() < 1e-9);
-}
-
-#[test]
 fn a_pending_curve_is_not_moved_or_retired_by_another_commit() {
     let mut e = engine(0.005, linear());
     observe(&mut e, 1.0);
@@ -559,14 +541,21 @@ fn cancelling_pending_tracks_or_taking_a_hold_leaves_no_stale_pending_keys() {
     ]);
     for cancel_to in [None, Some(tri)] {
         let mut e = engine(1.0, linear());
+        e.advance(0.05).unwrap();
         e.observe_path(NODE, Some(line(10.0)));
         e.observe_path(NODE, Some(line(20.0)));
-        assert!(e.held_since().is_some());
-        e.set_unshown([NODE]);
+        // An earlier carried picture leaves the pending key waiting.
+        e.present_frame(0.016, 0.016).unwrap();
+        assert_eq!(e.held_since(), Some(0.05));
         e.observe_path(NODE, cancel_to);
         e.observe_path(NODE, None);
         e.set_transitions(NODE, Transitions(Vec::new())).unwrap();
-        e.present_frame(0.016, 0.016).unwrap();
+        assert_eq!(e.held_since(), None);
+        assert!(
+            e.at_rest(NODE),
+            "cancelled path must leave node at rest before any later present"
+        );
+        e.present_frame(0.06, 0.06).unwrap();
         assert_eq!(e.held_since(), None);
         assert!(e.at_rest(NODE), "cancelled path must leave node at rest");
     }
@@ -576,30 +565,42 @@ fn cancelling_pending_tracks_or_taking_a_hold_leaves_no_stale_pending_keys() {
     let sep = FilterValue(vec![FilterStep::new(FilterKind::Sepia, 1.0)]);
     for cancel_to in [None, Some(sep)] {
         let mut e = engine(1.0, linear());
+        e.advance(0.05).unwrap();
         e.observe_filter(NODE, Some(blur(0.0)), true);
         e.observe_filter(NODE, Some(blur(8.0)), false);
-        assert!(e.held_since().is_some());
-        e.set_unshown([NODE]);
+        e.present_frame(0.016, 0.016).unwrap();
+        assert_eq!(e.held_since(), Some(0.05));
         e.observe_filter(NODE, cancel_to, false);
         e.observe_filter(NODE, None, false);
         e.set_transitions(NODE, Transitions(Vec::new())).unwrap();
-        e.present_frame(0.016, 0.016).unwrap();
+        assert_eq!(e.held_since(), None);
+        assert!(
+            e.at_rest(NODE),
+            "cancelled filter must leave node at rest before any later present"
+        );
+        e.present_frame(0.06, 0.06).unwrap();
         assert_eq!(e.held_since(), None);
         assert!(e.at_rest(NODE), "cancelled filter must leave node at rest");
     }
 
     // Single hold and transform hold taking over pending transitions clear self.pending.
     let mut e = engine(1.0, linear());
+    e.advance(0.05).unwrap();
     observe(&mut e, 1.0);
-    assert!(e.held_since().is_some());
-    e.set_unshown([NODE]);
+    e.present_frame(0.016, 0.016).unwrap();
+    assert_eq!(e.held_since(), Some(0.05));
     let hold = e
-        .begin_hold(NODE, Property::Opacity, 0.01, Some(Value::scalar(1.0)))
+        .begin_hold(NODE, Property::Opacity, 0.06, Some(Value::scalar(1.0)))
         .unwrap()
         .unwrap();
-    assert!(e.end_hold(hold.token, 0.02, HoldEnd::Cancel).unwrap());
+    assert!(e.end_hold(hold.token, 0.07, HoldEnd::Cancel).unwrap());
     e.set_transitions(NODE, Transitions(Vec::new())).unwrap();
-    e.present_frame(0.03, 0.03).unwrap();
+    assert_eq!(e.held_since(), None);
+    assert!(
+        e.at_rest(NODE),
+        "settled hold takeover must leave node at rest before any later present"
+    );
+    e.present_frame(0.08, 0.08).unwrap();
     assert_eq!(e.held_since(), None);
     assert!(
         e.at_rest(NODE),
@@ -607,6 +608,7 @@ fn cancelling_pending_tracks_or_taking_a_hold_leaves_no_stale_pending_keys() {
     );
 
     let mut e = engine(1.0, linear());
+    e.advance(0.05).unwrap();
     for (p, v0, v1) in [
         (Property::Translate, Value::ZERO, Value::new(10.0, 0.0)),
         (Property::Scale, Value::new(1.0, 1.0), Value::new(2.0, 2.0)),
@@ -626,24 +628,29 @@ fn cancelling_pending_tracks_or_taking_a_hold_leaves_no_stale_pending_keys() {
         })
         .unwrap();
     }
-    assert!(e.held_since().is_some());
-    e.set_unshown([NODE]);
+    e.present_frame(0.016, 0.016).unwrap();
+    assert_eq!(e.held_since(), Some(0.05));
     let pair = e
         .begin_transform_hold(
             NODE,
-            0.01,
+            0.06,
             Some([Value::new(10.0, 0.0), Value::new(2.0, 2.0)]),
         )
         .unwrap()
         .unwrap();
     assert!(e
-        .end_hold(pair.translate().token, 0.02, HoldEnd::Cancel)
+        .end_hold(pair.translate().token, 0.07, HoldEnd::Cancel)
         .unwrap());
     assert!(e
-        .end_hold(pair.scale().token, 0.02, HoldEnd::Cancel)
+        .end_hold(pair.scale().token, 0.07, HoldEnd::Cancel)
         .unwrap());
     e.set_transitions(NODE, Transitions(Vec::new())).unwrap();
-    e.present_frame(0.03, 0.03).unwrap();
+    assert_eq!(e.held_since(), None);
+    assert!(
+        e.at_rest(NODE),
+        "settled transform hold must leave node at rest before any later present"
+    );
+    e.present_frame(0.08, 0.08).unwrap();
     assert_eq!(e.held_since(), None);
     assert!(
         e.at_rest(NODE),

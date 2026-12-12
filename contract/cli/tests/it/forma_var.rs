@@ -645,3 +645,189 @@ fn a_length_token_in_a_math_function_compiles() {
         }
     }
 }
+
+/// An argument's `var()` naming no token is refused even inside a constant-false
+/// branch that pruning drops before `Lowerer::attr` reaches the row.
+#[test]
+fn an_unknown_carried_var_under_a_dead_branch_is_refused() {
+    let path = app(
+        "dead-carried-var",
+        &[
+            ("app.forma", DESIGN),
+            (
+                "app.contract",
+                "component App\n  view\n    column\n      if false\n        Card(edge=\"1px solid var(--missing)\")\n      text \"ok\"\n\ncomponent Card\n  props\n    edge: string\n  view\n    box border=edge\n      text \"a\"\n",
+            ),
+        ],
+    );
+    let e = contract::compile_path(&path).unwrap_err();
+    assert_eq!(e.id, "forma-unknown-token", "{e:?}");
+    assert!(e.message.contains("missing"), "{}", e.message);
+}
+
+/// A `var()` among other words flowing into a style row at runtime through a
+/// `state`, a top-level `fn`, a root `derive`, or a `let`-bound child `derive`
+/// compiles identically to writing the token's name directly.
+#[test]
+fn runtime_composite_var_in_state_fn_derive_and_let_compiles_to_token_name() {
+    let plan = |label: &str, token: &dyn Fn(&str) -> String| {
+        let view = format!(
+            r#"fn makeShadow(on: bool): string = on ? "0 1px 3px {ink}" : "none"
+
+component App
+  state on = true
+  state rootShadow = "0 1px 3px {ink}"
+  derive directShadow = "0 1px 3px {ink}"
+  derive transitiveShadow = on ? directShadow : "none"
+  action swap
+    rootShadow = "0 2px 6px {paper}"
+  view
+    column
+      Card(sh="0 1px 3px {ink}")
+      SharedDerive(on=on)
+      button press=swap box-shadow=rootShadow
+        text "root state"
+      text "fn" box-shadow=makeShadow(on)
+      text "derive" box-shadow=directShadow
+      text "transitive" box-shadow=transitiveShadow
+
+component Card
+  props
+    sh: string
+  state s = sh
+  view
+    text "card" box-shadow=s
+
+component SharedDerive
+  props
+    on: bool
+  derive sh = "0 1px 3px {ink}"
+  derive both = on ? sh : `${{sh}}, 0 0 0 1px {paper}`
+  view
+    text "let" box-shadow=both
+"#,
+            ink = token("ink"),
+            paper = token("paper"),
+        );
+        let path = app(label, &[("app.forma", DESIGN), ("app.contract", &view)]);
+        contract::compile_path(&path).unwrap_or_else(|e| panic!("{label}: {e}"))
+    };
+    let var = plan("runtime-var", &|n| format!("var(--{n})"));
+    let named = plan("runtime-named", &str::to_owned);
+    assert_eq!(var.strings, named.strings, "plan strings differ");
+    assert_eq!(var.theme, named.theme, "plan theme differs");
+    assert_eq!(
+        var.encode(),
+        named.encode(),
+        "runtime composite var() plans differ from bare token plans"
+    );
+}
+
+/// A root `derive` or `fn` read by both text and a style row keeps its authored
+/// `var(--ink)` in text while rewriting the token for the style row; a `let`
+/// binding read in both a comparison and the style value likewise preserves
+/// the comparison and rewrites the style value.
+#[test]
+fn dual_use_derive_fn_and_let_keep_text_and_rewrite_style_row() {
+    let view = r#"fn shadow(): string = "0 1px 3px var(--ink)"
+
+component App
+  derive d = "0 1px 3px var(--ink)"
+  view
+    column
+      text d box-shadow=d testId="derive-both"
+      text shadow() box-shadow=shadow() testId="fn-both"
+      Compare()
+
+component Compare
+  derive sh = "0 1px 3px var(--ink)"
+  derive out = (sh == "0 1px 3px var(--ink)") ? sh : "none"
+  view
+    text "cmp" box-shadow=out testId="let-both"
+"#;
+    let path = app(
+        "runtime-dual-use",
+        &[("app.forma", DESIGN), ("app.contract", view)],
+    );
+    let plan = contract::compile_path(&path).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        plan.strings.iter().any(|s| s == "0 1px 3px var(--ink)"),
+        "text/comparison must keep authored spelling: {:?}",
+        plan.strings
+    );
+    assert!(
+        plan.strings.iter().any(|s| s == "0 1px 3px ink"),
+        "style row must receive rewritten token name: {:?}",
+        plan.strings
+    );
+    let runner = super::forma::booted(plan);
+    for (id, expected_text) in [
+        ("derive-both", "0 1px 3px var(--ink)"),
+        ("fn-both", "0 1px 3px var(--ink)"),
+        ("let-both", "cmp"),
+    ] {
+        let key = runner.kernel().find_by_test_id(id)[0];
+        let node = runner.kernel().node_by_key(key).expect(id);
+        assert_eq!(
+            node.props.get(exact_kernel::PropId::Text),
+            Some(&exact_kernel::PropValue::Str(expected_text.into())),
+            "{id} text changed unexpectedly"
+        );
+        let exact_kernel::RowValue::BoxShadow(shadows) =
+            node.computed(exact_kernel::StyleId::BoxShadow)
+        else {
+            panic!("{id}: expected resolved BoxShadow");
+        };
+        assert_eq!(shadows.0.len(), 1, "{id}: {shadows:?}");
+        assert!(
+            matches!(
+                shadows.0[0].color,
+                Some(exact_kernel::ColorValue::LightDark(light, _))
+                    if exact_kernel::ColorValue::Fixed(light) == super::forma::parsed("#111111")
+            ),
+            "{id}: expected ink LightDark shadow color, got {:?}",
+            shadows.0[0]
+        );
+    }
+}
+
+/// An unknown `var()` or fallback flowing through a `state`, `fn`, root
+/// `derive`, or `let` into a style row is refused or warned as written.
+#[test]
+fn runtime_composite_var_refuses_unknown_and_warns_fallback() {
+    for (label, view) in [
+        (
+            "state-missing",
+            "component App\n  view\n    Card(sh=\"0 1px 3px var(--missing)\")\ncomponent Card\n  props\n    sh: string\n  state s = sh\n  view\n    text \"a\" box-shadow=s\n",
+        ),
+        (
+            "fn-missing",
+            "fn sh(): string = \"0 1px 3px var(--missing)\"\ncomponent App\n  view\n    text \"a\" box-shadow=sh()\n",
+        ),
+        (
+            "derive-missing",
+            "component App\n  derive sh = \"0 1px 3px var(--missing)\"\n  view\n    text \"a\" box-shadow=sh\n",
+        ),
+        (
+            "let-missing",
+            "component App\n  state on = true\n  view\n    Card(on=on)\ncomponent Card\n  props\n    on: bool\n  derive sh = \"0 1px 3px var(--missing)\"\n  view\n    text \"a\" box-shadow=(on ? sh : sh)\n",
+        ),
+    ] {
+        let path = app(label, &[("app.forma", DESIGN), ("app.contract", view)]);
+        let e = contract::compile_path(&path).unwrap_err();
+        assert_eq!(e.id, "forma-unknown-token", "{label}: {e}");
+        assert!(e.message.contains("missing"), "{label}: {}", e.message);
+    }
+
+    let fallback_view = "fn sh(): string = \"0 1px 3px var(--ink, #000)\"\ncomponent App\n  view\n    text \"a\" box-shadow=sh()\n";
+    let path = app(
+        "fn-fallback",
+        &[("app.forma", DESIGN), ("app.contract", fallback_view)],
+    );
+    let (result, warnings) = contract::compile_path_all_warned(&path, false);
+    result.unwrap_or_else(|e| panic!("{e:#?}"));
+    assert!(
+        warnings.iter().any(|w| w.id == "forma-var-fallback"),
+        "{warnings:#?}"
+    );
+}

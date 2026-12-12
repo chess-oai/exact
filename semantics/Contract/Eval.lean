@@ -114,18 +114,14 @@ def formatting (tables : Format.Tables) (f : String) (args : List Value) : Resul
   | "formatTime", [.num e, .num o, .str "iso", .str _] => .ok (.str (Format.formatIsoTime e o))
   | "formatTime", [.num e, .num o, .str "short", .str ""] => .ok (.str (Format.formatTime e o))
   | "formatTime", [.num e, .num o, .str "2-digit", .str ""] => .ok (.str (Format.formatTime e o true))
-  | "formatDate", [.num e, .num o, .str "month-day", .str ""] => .ok (.str (Format.formatMonthDay e o))
-  | "formatDate", [.str k, .num o, .str "month-day", .str ""] =>
-    .ok (.str ((Format.dayKeyWall k o).elim "" (Format.formatMonthDay · 0)))
-  | "formatDate", [.num e, .num o, .str "medium", .str ""] => .ok (.str (Format.formatDate e o false))
-  | "formatDate", [.num e, .num o, .str "month-year", .str ""] => .ok (.str (Format.formatDate e o true))
-  | "formatDate", [.num e, .num o, .str "iso", .str ""] => .ok (.str (Format.formatIsoDate e o))
-  | "formatDate", [.str k, .num o, .str "medium", .str ""] =>
-    .ok (.str ((Format.dayKeyWall k o).elim "" (Format.formatDate · 0 false)))
-  | "formatDate", [.str k, .num o, .str "month-year", .str ""] =>
-    .ok (.str ((Format.dayKeyWall k o).elim "" (Format.formatDate · 0 true)))
-  | "formatDate", [.str k, .num o, .str "iso", .str ""] =>
-    .ok (.str ((Format.dayKeyWall k o).elim "" (Format.formatIsoDate · 0)))
+  | "formatDate", [.num e, .num o, .str style, .str ""] =>
+    match Format.formatDateStyle (Format.wallMs e o) style with
+    | .some s => .ok (.str s)
+    | .none => .error (.unsupported "`formatDate` of a style it does not take")
+  | "formatDate", [.str k, .num o, .str style, .str ""] =>
+    match Format.formatDateStyle (Format.dayKeyWall k o) style with
+    | .some s => .ok (.str s)
+    | .none => .error (.unsupported "`formatDate` of a style it does not take")
   -- LLP 1116.020 D8: a day's label, relative to the `now` the app passes.
   | "formatDay", [.num t, .num n, .num o, .str "day", .str ""] => .ok (.str (Format.formatDay t n o "day"))
   | "formatDay", [.num t, .num n, .num o, .str "day-time", .str ""] => .ok (.str (Format.formatDay t n o "day-time"))
@@ -147,22 +143,10 @@ def formatting (tables : Format.Tables) (f : String) (args : List Value) : Resul
     inLocale tables loc fun r c => .some ((Format.wallMs e o).elim "" (Format.timeIn r · c))
   | "formatTime", [.num e, .num o, .str "2-digit", .str loc] =>
     inLocale tables loc fun r c => .some ((Format.wallMs e o).elim "" (Format.timeIn r · c true))
-  | "formatDate", [.num e, .num o, .str "month-day", .str loc] =>
-    inLocale tables loc fun r _ => .some ((Format.wallMs e o).elim "" (Format.dateIn r · 30 31))
-  | "formatDate", [.str k, .num o, .str "month-day", .str loc] =>
-    inLocale tables loc fun r _ => .some ((Format.dayKeyWall k o).elim "" (Format.dateIn r · 30 31))
-  | "formatDate", [.num e, .num o, .str "medium", .str loc] =>
-    inLocale tables loc fun r _ => .some ((Format.wallMs e o).elim "" (Format.dateIn r · 10 11))
-  | "formatDate", [.num e, .num o, .str "month-year", .str loc] =>
-    inLocale tables loc fun r _ => .some ((Format.wallMs e o).elim "" (Format.dateIn r · 12 13))
-  | "formatDate", [.num e, .num o, .str "iso", .str loc] =>
-    inLocale tables loc fun _ _ => .some (Format.formatIsoDate e o)
-  | "formatDate", [.str k, .num o, .str "medium", .str loc] =>
-    inLocale tables loc fun r _ => .some ((Format.dayKeyWall k o).elim "" (Format.dateIn r · 10 11))
-  | "formatDate", [.str k, .num o, .str "month-year", .str loc] =>
-    inLocale tables loc fun r _ => .some ((Format.dayKeyWall k o).elim "" (Format.dateIn r · 12 13))
-  | "formatDate", [.str k, .num o, .str "iso", .str loc] =>
-    inLocale tables loc fun _ _ => .some ((Format.dayKeyWall k o).elim "" (Format.formatIsoDate · 0))
+  | "formatDate", [.num e, .num o, .str style, .str loc] =>
+    inLocale tables loc fun r _ => Format.formatDateIn r (Format.wallMs e o) style
+  | "formatDate", [.str k, .num o, .str style, .str loc] =>
+    inLocale tables loc fun r _ => Format.formatDateIn r (Format.dayKeyWall k o) style
   | "formatDay", [.num t, .num n, .num o, .str mode, .str loc] =>
     if mode = "day" ∨ mode = "day-time" ∨ mode = "list" ∨ mode = "section" then
       inLocale tables loc fun r c => .some (Format.dayIn r c t n o mode)
@@ -243,7 +227,7 @@ def routing (env : Env) (f : String) (args : List Value) : Result Value :=
   | "replace", [r, .str l] => Route.verb env.prog.routes r (Route.replace env.prog.routes · l)
   | "back", [r] => Route.verb env.prog.routes r (.ok ∘ Route.back)
   | "select", [r, .str n] => Route.verb env.prog.routes r (Route.select · n)
-  | "go", [r, .str l] => Route.verb env.prog.routes r (Route.go env.prog.routes · l)
+  | "go", [r, .str l] => Route.verb env.prog.routes r (fun x => if env.prog.web then Route.follow env.prog.routes x l else Route.go env.prog.routes x l)
   | "stack", [r] => Route.read env.prog.routes r fun x =>
       Option.some (.list ((Route.stack x).map (Route.entryValue env.prog.routes)))
   | "top", [r] => Route.read env.prog.routes r fun x => (Route.top x).map (Route.entryValue env.prog.routes)
@@ -350,13 +334,15 @@ def stdlib (env : Env) (f : String) (args : List Value) : Result Value :=
     match Value.flat xss with
     | .some ys => .ok (.list ys)
     | .none => .error (.type "`flat` of an item that is not a list")
-  -- LLP 1017.003 §Refused (2026-12-05, expo/exact#2786): cube root and four-quadrant arctangent.
+  -- LLP 1017.003 §Refused (2026-12-05, 2026-12-09, expo/exact#2786): cube root, arctangent, square root and exponential.
   | "cbrt", [.num x] => .ok (.num x.cbrt)
   | "atan2", [.num y, .num x] => .ok (.num (y.atan2 x))
+  | "sqrt", [.num x] => .ok (.num x.sqrt)
+  | "exp", [.num x] => .ok (.num x.exp)
   | "length", _ | "isEmpty", _ | "floor", _ | "max", _ | "min", _ | "first", _ | "at", _
   | "includes", _ | "startsWith", _ | "endsWith", _ | "trim", _ | "join", _
   | "encodeURIComponent", _ | "slice", _ | "replaceAll", _ | "concat", _ | "indexOf", _
-  | "sin", _ | "cos", _ | "cbrt", _ | "atan2", _ | "sum", _ | "sortBy", _ | "range", _ | "flat", _
+  | "sin", _ | "cos", _ | "cbrt", _ | "atan2", _ | "sqrt", _ | "exp", _ | "sum", _ | "sortBy", _ | "range", _ | "flat", _
   | "split", _ | "ceil", _ | "round", _ | "parseNumber", _ | "calendarDiff", _ =>
     .error (.type s!"`{f}` of arguments it does not take")
   | f, vs => routing env f vs

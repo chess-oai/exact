@@ -43,6 +43,44 @@ extension TabsIOSTests {
         try assertRow(mode: "autofocus", activates: true, in: scene)
     }
 
+    /// On iOS 27.2's iPhone Duo vertical rail, toggling a search tab's root field
+    /// `autofocus` true -> false -> true must not raise UIKit's
+    /// "View has already been loaned out" exception (#3326), and tapping the
+    /// search tab afterward still activates its field.
+    func testSearchTabAutofocusToggleTrueFalseTrueDoesNotCrash() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("automaticallyActivatesSearch is iOS 26") }
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("the phone's tab bar") }
+        guard hostedWindowScene() != nil else { throw missing("scene", "a hosted scene so iPhone Duo draws its vertical rail") }
+        guard tapsReach else { throw missing("touch", "a real tap selects the search tab after toggling autofocus") }
+        let session = try fixture("EXACT_SEARCH_TAB_FORMS_PLAN", standalone: true)
+        until("the search root is built") { self.searchRoot(session) != nil }
+        let agent = Agent(session: session)
+        let currentSearch: () -> UISearchTab? = {
+            session.presenter.navigationHost.tabController?.tabs.last as? UISearchTab
+        }
+        let step = { (mode: String, activates: Bool) throws in
+            let reply = agent.tap(["id": Int(try self.node(session, "mode-\(mode)-home").id)])
+            XCTAssertNil(reply["error"], "press mode-\(mode)-home: \(reply)")
+            self.until("mode \(mode) sets automaticallyActivatesSearch=\(activates)") {
+                self.searchRoot(session)?.navigationItem.searchController != nil
+                    && currentSearch()?.automaticallyActivatesSearch == activates
+            }
+            if let tabs = session.presenter.navigationHost.tabController {
+                _ = self.settledFrames(of: tabs)
+            }
+        }
+        try step("autofocus", true)
+        try step("plain", false)
+        try step("autofocus", true)
+        try step("plain", false)
+        try step("autofocus", true)
+        let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController)
+        let touch = try TouchRunner(self)
+        let selected = try selection(of: session, tabs, touch)
+        XCTAssertEqual(selected.focus, "search field")
+        XCTAssertTrue(selected.keyboard)
+    }
+
     /// The app's word for a search tab apart with no field (iOS 27): a `tabs`
     /// hatch names it in `prominentTabIdentifier` at `built`. Exact keeps the
     /// write; its bar, settled and selected, is UIKit's with the write made
@@ -399,7 +437,7 @@ private final class SearchHatchStub: NativeModuleHosting {
     func scopesChanged() {}
     func flushScopes() {}
     func windowLeaving(_ window: FocusWindow?) {}
-    var hasTabHatches: Bool { hatchesConnected }
+    var hasTabContainerHatch: Bool { hatchesConnected }
     func tabsHatch(_ controller: AnyObject?, event: UInt32, index: Int) { onTabs?(controller, event) }
     func tabContainerHatch(names: [String], nodes: [UInt32], selected: Int, controllers: [AnyObject]) -> AnyObject? { nil }
     func tabNodesChanged(_ nodes: [UInt32]) {}

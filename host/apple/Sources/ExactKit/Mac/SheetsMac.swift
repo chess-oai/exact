@@ -123,7 +123,7 @@ package final class DialogSheet {
     var begun = false
     /// The author's `::backdrop` colour laid over the window it is a sheet
     /// on (LLP 1035.001 D11); nil where none is written, as AppKit lays none.
-    private var dim: NSView?
+    private var dim: SheetDim?
     /// The content's size as layout last returned it.
     private var used = CGSize.zero
     private var frozen: NSImageView?
@@ -171,11 +171,13 @@ package final class DialogSheet {
 
     package func thaw() { frozen?.removeFromSuperview(); frozen = nil }
 
-    /// The dialog's `::backdrop` colour over the window beneath, again after
-    /// a batch. It comes in and goes with the sheet, over the quarter of a
-    /// second AppKit's own animation takes, and at once under the agent's clock.
-    func paintDim(_ color: NSColor?, shown: Bool) {
-        if let color, shown, dim == nil, let under = over?.contentView {
+    /// The dialog's `::backdrop` colour and filter over the window beneath,
+    /// again after a batch. They come in and go with the sheet, over the
+    /// quarter of a second AppKit's own animation takes, and at once under
+    /// the agent's clock.
+    func paintDim(_ color: NSColor?, filter: [BackdropOperation], shown: Bool) {
+        let said = color != nil || !filter.isEmpty
+        if said, shown, dim == nil, let under = over?.contentView {
             let view = SheetDim(frame: under.bounds)
             view.autoresizingMask = [.width, .height]
             view.wantsLayer = true
@@ -184,8 +186,11 @@ package final class DialogSheet {
             dim = view
         }
         guard let view = dim else { return }
-        if let color { view.layer?.backgroundColor = color.cgColor }
-        let alpha: CGFloat = color != nil && shown ? 1 : 0
+        if said {
+            view.layer?.backgroundColor = color?.cgColor
+            view.filterBackdrop(filter)
+        }
+        let alpha: CGFloat = said && shown ? 1 : 0
         if alpha == 0 { dim = nil }
         let done = { if alpha == 0 { view.removeFromSuperview() } }
         if ExactEnv.agentFreezes { view.alphaValue = alpha; return done() }
@@ -198,7 +203,7 @@ package final class DialogSheet {
 }
 
 /// A sheet's authored dim: drawn, never hit.
-final class SheetDim: NSView {
+final class SheetDim: DialogDim {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
@@ -302,7 +307,7 @@ extension Presenter {
         layers += dialogs.entries.map { ($0.order, $0.dialog) }
         let alert = alerts.presented?.node
         if let alert, let presented = alerts.presented {
-            layers.append((presented.popover ? Int.max : presented.order, alert))
+            layers.append((presented.order, alert))
         }
         func windowed(_ node: NodeView) -> Bool { node === alert || node.window !== viewport.window }
         layers.sort {
@@ -319,8 +324,12 @@ extension Presenter {
             let size = blocks.used[view.id] ?? container.bounds.size
             return clip.convertNativePresentation(CGRect(origin: .zero, size: size), from: container)
         }
+        // A popover drawn nowhere (`MenuHost.rendersNothing`) stays open, and is neither hit nor seen: its box and
+        // clip are empty, as a browser lays out none for it.
+        let unrendered = Set(menus.entries.filter { $0.menu == nil && $0.native == nil && menus.rendersNothing($0.popover, in: $0.stack) }.map(\.popover.id))
         let frames: [TopLayerFrame] = layers.map {
             if $0.node === alert { return ($0.node.id, .zero, nil) }
+            if unrendered.contains($0.node.id) { return ($0.node.id, .zero, .zero) }
             let rect = shown($0.node)
             return ($0.node.id, CGRect(x: rect.minX - clip.bounds.minX,
                                   y: rect.minY - clip.bounds.minY,
@@ -381,7 +390,7 @@ extension DialogHost {
         // its own first key view as the sheet comes in.
         let focus = focusOwner(sheet.window)
         sheet.window.initialFirstResponder = focus
-        sheet.paintDim(entry.dialog.backdropColor, shown: true)
+        sheet.paintDim(entry.dialog.backdropColor, filter: entry.dialog.backdropPartOperations, shown: true)
         SheetTransitions.animate { over.beginSheet(sheet.window) { _ in } }
         guard entries.contains(where: { $0 === entry }) else { return false }
         if let focus, focus.window === sheet.window, focusOwner(sheet.window) !== focus { sheet.window.makeFirstResponder(focus) }
@@ -389,8 +398,9 @@ extension DialogHost {
     }
 
     func end(_ sheet: DialogSheet) {
+        presenter?.clearHover(in: sheet.window)
         sheet.rootEdits.leave(sheet.window)
-        sheet.paintDim(nil, shown: false)
+        sheet.paintDim(nil, filter: [], shown: false)
         if let over = sheet.over, over.sheets.contains(sheet.window) {
             SheetTransitions.animate { over.endSheet(sheet.window) }
         }
@@ -406,14 +416,20 @@ extension DialogHost {
         if live(dialog) { dialog.sheetGroundChanged() }
     }
 
+    /// What stands on `window` goes before it does: an alert shown over it,
+    /// and the dialogs opened over it.
+    func clear(above window: NSWindow) {
+        if presenter?.alerts.presented?.window === window { presenter?.alerts.reset() }
+        while let child = entries.last(where: { $0.sheet?.over === window }) {
+            closeNow(child.dialog, restoreFocus: false, notify: !child.silent)
+        }
+    }
+
     /// What stands on `dialog`'s sheet goes before it does: an alert shown
     /// over it, and the dialogs opened over it.
     func clear(above dialog: NodeView) {
         guard let window = entries.first(where: { $0.dialog === dialog })?.sheet?.window else { return }
-        if presenter?.alerts.presented?.window === window { presenter?.alerts.reset() }
-        while let top = entries.last, top.dialog !== dialog, top.sheet != nil, entries.contains(where: { $0.dialog === dialog }) {
-            closeNow(top.dialog, restoreFocus: false, notify: !top.silent)
-        }
+        clear(above: window)
     }
 
     /// The window changed size: a sheet's maximum is its content area.
@@ -428,8 +444,15 @@ extension DialogHost {
     func pointer(_ event: NSEvent) -> Bool {
         // Behind it: the page's window, or a sheet under this one. A popover
         // the dialog opened is in front of it, and no click there is outside.
-        guard let entry = entries.last, entry.sheet != nil, event.type == .leftMouseDown || event.type == .leftMouseUp,
-              let window = event.window, window === presenter?.viewport.window || entries.dropLast().contains(where: { $0.sheet?.window === window }),
+        // An alert standing on this sheet has no outside dismissal.
+        let alert = presenter?.alerts.presented
+        guard let entry = entries.last, let sheet = entry.sheet,
+              alert.map({ $0.window === sheet.window || $0.order > entry.order }) != true,
+              event.type == .leftMouseDown || event.type == .leftMouseUp,
+              let window = event.window,
+              window === presenter?.viewport.window
+                  || (window === alert?.alert.window && alert.map({ $0.order < entry.order }) == true)
+                  || entries.dropLast().contains(where: { $0.sheet?.window === window }),
               dismissalOwner(of: entry.dialog).props["closedby"] == "any" else { downBehind = false; return false }
         if event.type == .leftMouseDown { downBehind = true; return true }
         let closes = downBehind

@@ -1,9 +1,11 @@
 package dev.exact.canvas
 
+import java.io.File
 import java.lang.reflect.Modifier
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -14,9 +16,10 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 
 /**
- * With no activity to act on a request ([Requests.detached]), exact2 still hears back about every kind it waits on:
- * nothing else settles a share, a picker or a drag it asked for then. [asked] has a row for each kind the reader
- * knows, so a new kind is given its answer here or is said to have none.
+ * Holds [Requests]'s wire constants to `Request::kind` in `host/painted/src/presenter/requests.rs`,
+ * and verifies that with no activity ([Requests.detached]), exact2 still hears back about every
+ * kind it waits on. [asked] has a row for every kind exact2 writes (except desktop-only
+ * `FileDialog`) and sends each row using the presenter's wire number.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31], manifest = Config.NONE, shadows = [DetachedRequestsTest.Host::class])
@@ -65,63 +68,217 @@ class DetachedRequestsTest {
         return intArrayOf(bytes.size) + words
     }
 
-    private class Ask(val words: IntArray, vararg val heard: String)
+    private class Ask(val constant: String, val words: IntArray, vararg val heard: String)
 
-    /** Each kind by its constant in [Requests]: its words as exact2 writes them (`presenter::requests::encode`) in
-     * request [ID], and what exact2 hears of it with no activity: nothing for a kind it waits on nothing for. */
+    /** Each kind by its variant in `presenter::Request`: its matching constant in [Requests], its
+     * words as exact2 writes them (`requests::encode`) in request [ID], and what exact2 hears of
+     * it with no activity: nothing for a kind it waits on nothing for. */
     private val asked = mapOf(
-        "OPEN" to Ask(string("https://example.com/"), "answer $ID: failed"),
-        "SHARE" to Ask(intArrayOf(0b010) + string("") + string("A note") + string(""), "answer $ID: activity unavailable"),
-        "SHOW_FILE" to Ask(string("app:/data/report.pdf") + string("Report"), "answer $ID: activity unavailable"),
+        "Open" to Ask("OPEN", string("https://example.com/"), "answer $ID: failed"),
+        "Share" to Ask("SHARE", intArrayOf(0b010) + string("") + string("A note") + string(""), "answer $ID: activity unavailable"),
+        "ShowFile" to Ask("SHOW_FILE", string("app:/data/report.pdf") + string("Report"), "answer $ID: activity unavailable"),
         // A picker is cancelled when it is dismissed: any text would be the control's new value.
-        "PICK" to Ask(intArrayOf(7) + string("date") + string("2026-12-04") + string("") + string("") + string("") + intArrayOf(0, 0), "cancel $ID"),
-        "FILES" to Ask(intArrayOf(7, 0, 0), "answer $ID: file picker: activity unavailable"),
-        "AUTH" to Ask(string("https://example.com/authorize") + string("https://example.com/callback") + string("state") + intArrayOf(0), "answer $ID: cancelled"),
+        "Pick" to Ask("PICK", intArrayOf(7) + string("date") + string("2026-12-04") + string("") + string("") + string("") + intArrayOf(0, 0), "cancel $ID"),
+        "Files" to Ask("FILES", intArrayOf(7, 0, 0), "answer $ID: file picker: activity unavailable"),
+        "Auth" to Ask("AUTH", string("https://example.com/authorize") + string("https://example.com/callback") + string("state") + intArrayOf(0), "answer $ID: cancelled"),
         // The extensions outlive the activity and answer for themselves: here, that no module takes the call.
-        "MODULE" to Ask(string("""{"op":"ping"}"""), "refused $ID: NotSupportedError"),
+        "Module" to Ask("MODULE", string("""{"op":"ping"}"""), "refused $ID: NotSupportedError"),
         // A check that is no person's act is refused before any authenticator is asked.
-        "PRESENCE" to Ask(string("""{"call":5}"""), "presence 5"),
-        "ACTIVITY" to Ask(string("""{"ticket":6,"command":"unknown","args":[]}"""), "activity 6: 400"),
+        "Presence" to Ask("PRESENCE", string("""{"call":5}"""), "presence 5"),
+        "Activity" to Ask("ACTIVITY", string("""{"ticket":6,"command":"unknown","args":[]}"""), "activity 6: 400"),
         // Node 7's allocation, slot 1 of generation 2, in the session whose low word is 3 and high word 4.
-        "VIDEO_PICTURE" to Ask(intArrayOf(7, 1, 2, 3, 4),
+        "VideoPictureInPicture" to Ask("VIDEO_PICTURE", intArrayOf(7, 1, 2, 3, 4),
             "media 7, slot 1, generation 2, session ${3L or (4L shl 32)}: pictureinpictureerror: activity unavailable"),
         // Node 7's box and finger, no service, its text, no URL, file, formatted text or picture, and lift 8.
-        "DRAG" to Ask(intArrayOf(7, 10, 20, 30, 40, 15, 25, 0) + string("A note") + string("") + intArrayOf(0) + string("") + intArrayOf(0, 8),
+        "Drag" to Ask("DRAG", intArrayOf(7, 10, 20, 30, 40, 15, 25, 0) + string("A note") + string("") + intArrayOf(0) + string("") + intArrayOf(0, 8),
             "journal: drag: not begun: activity unavailable", "lift 8 ended, taken false"),
         // These end a wait of the reader's own.
-        "AUTH_END" to Ask(intArrayOf(40)),
-        "CANCEL_PICTURE" to Ask(intArrayOf(40)),
+        "AuthEnd" to Ask("AUTH_END", intArrayOf(40)),
+        "CancelPicture" to Ask("CANCEL_PICTURE", intArrayOf(40)),
         // The rest are told: exact2 waits on nothing for them.
-        "HAPTIC" to Ask(intArrayOf(1)),
-        "COPY" to Ask(string("A note")),
-        "BACK" to Ask(intArrayOf(1)),
-        "KEYBOARD" to Ask(intArrayOf(1, 0)),
-        "SURFACE" to Ask(intArrayOf(1, 0)),
-        "KEEP_SCREEN_ON" to Ask(intArrayOf(1)),
-        "HATCH" to Ask(intArrayOf(6, 1)),
-        "ORIENTATION" to Ask(intArrayOf(0)),
-        "PAD_INPUT" to Ask(intArrayOf(1)),
-        "SURFACE_HAPTIC" to Ask(intArrayOf(7) + string("{}")),
-        "SOUND" to Ask(string("""{"ops":[]}""")),
-        "ASSETS" to Ask(string("")),
-        "WINDOW_TITLE" to Ask(string("Inbox")),
+        "Haptic" to Ask("HAPTIC", intArrayOf(1)),
+        "Copy" to Ask("COPY", string("A note")),
+        "Back" to Ask("BACK", intArrayOf(1)),
+        "Keyboard" to Ask("KEYBOARD", intArrayOf(1, 0)),
+        "Surface" to Ask("SURFACE", intArrayOf(1, 0)),
+        "KeepScreenOn" to Ask("KEEP_SCREEN_ON", intArrayOf(1)),
+        "Hatch" to Ask("HATCH", intArrayOf(6, 1)),
+        "Orientation" to Ask("ORIENTATION", intArrayOf(0)),
+        "PadInput" to Ask("PAD_INPUT", intArrayOf(1)),
+        "SurfaceHaptic" to Ask("SURFACE_HAPTIC", intArrayOf(7) + string("{}")),
+        "Sound" to Ask("SOUND", string("""{"ops":[]}""")),
+        "Assets" to Ask("ASSETS", string("")),
+        "WindowTitle" to Ask("WINDOW_TITLE", string("Inbox")),
     )
 
     @Test fun everyKindExact2WaitsOnIsAnsweredWithNoActivity() {
-        // The kinds are the reader's `Int` constants.
-        val kinds = Requests::class.java.declaredFields
+        val presenterKinds = parseRequestKinds(File("../../painted/src/presenter/requests.rs").readText()) - "FileDialog"
+        assertEquals("every kind exact2 writes has a row in `asked`", presenterKinds.keys.sorted(), asked.keys.sorted())
+
+        val readerKinds = Requests::class.java.declaredFields
             .filter { Modifier.isStatic(it.modifiers) && it.type == Int::class.javaPrimitiveType }
             .associate { it.name to it.getInt(null) }
-        assertEquals("every kind has a row in `asked`", kinds.keys.sorted(), asked.keys.sorted())
-        val heard = asked.mapValues { (name, ask) ->
+        val expectedReader = asked.entries.associate { (variant, ask) ->
+            ask.constant to presenterKinds.getValue(variant)
+        }
+        assertEquals("`Requests` constants must match `Request::kind`", expectedReader, readerKinds)
+
+        val heard = asked.mapValues { (variant, ask) ->
             Host.heard.clear()
-            Requests.detached(intArrayOf(kinds.getValue(name), ID, ask.words.size) + ask.words, null)
+            Requests.detached(intArrayOf(presenterKinds.getValue(variant), ID, ask.words.size) + ask.words, null)
             Host.heard.toList()
         }
         assertEquals(asked.mapValues { it.value.heard.toList() }, heard)
     }
 
-    private companion object {
+    @Test fun requestKindParserRejectsOrPatternsAndNonSingleMatchBodies() {
+        assertThrows(AssertionError::class.java) {
+            parseRequestKinds(
+                """
+                impl Request {
+                    fn kind(&self) -> i32 {
+                        match self {
+                            Request::Open(_) | Request::Share(_) => 1,
+                        }
+                    }
+                }
+                """.trimIndent(),
+            )
+        }
+        assertThrows(AssertionError::class.java) {
+            parseRequestKinds(
+                """
+                impl Request {
+                    fn kind(&self) -> i32 {
+                        let extra = 0;
+                        match self {
+                            Request::Open(_) => 1,
+                        }
+                    }
+                }
+                """.trimIndent(),
+            )
+        }
+        assertThrows(AssertionError::class.java) {
+            parseRequestKinds(
+                """
+                impl Request {
+                    fn kind(&self) -> i32 {
+                        match self {
+                            Request::Open(_) => 1,
+                        }
+                        match self {
+                            Request::Share(_) => 4,
+                        }
+                    }
+                }
+                """.trimIndent(),
+            )
+        }
+        assertThrows(AssertionError::class.java) {
+            parseRequestKinds(
+                """
+                impl Request {
+                    fn kind(&self) -> i32 {
+                        match self {
+                            Request::Open(_) if true => 1,
+                        }
+                    }
+                }
+                """.trimIndent(),
+            )
+        }
+        assertThrows(AssertionError::class.java) {
+            parseRequestKinds(
+                """
+                impl Request {
+                    fn kind(&self) -> i32 {
+                        match self {
+                            Request::Open(_) => 1,
+                            _ => 99,
+                        }
+                    }
+                }
+                """.trimIndent(),
+            )
+        }
+        assertThrows(AssertionError::class.java) {
+            parseRequestKinds(
+                """
+                impl Request {
+                    fn kind(&self) -> i32 {
+                        match self {
+                            Request::Open(_) => 1,
+                            Request::Share(_) => 1,
+                        }
+                    }
+                }
+                """.trimIndent(),
+            )
+        }
+    }
+
+    internal companion object {
         const val ID = 41
+        private val ARM = Regex("""Request::([A-Z][A-Za-z0-9_]*)(?:\([^|{}]*\)|\{[^|{}]*\})?\s*=>\s*(\d+),""")
+
+        /**
+         * Reads every arm of `Request::kind` from `requests.rs`. Accepts only a body that is a
+         * single `match self { ... }` of single-variant arms (`Request::Name(...) => number,`),
+         * rejecting code before or after the match, or-patterns, guards, wildcards, and duplicate
+         * variants or numbers.
+         */
+        fun parseRequestKinds(source: String): Map<String, Int> {
+            val sig = "fn kind(&self) -> i32 {"
+            val start = source.indexOf(sig)
+            if (start < 0) throw AssertionError("`Request::kind` not found")
+            if (source.indexOf(sig, start + sig.length) >= 0) {
+                throw AssertionError("more than one `fn kind(&self) -> i32` found")
+            }
+            val fnBody = braceSlice(source, start + sig.length - 1).trimLines()
+            if (fnBody.size < 3 || fnBody.first() != "match self {" || fnBody.last() != "}") {
+                throw AssertionError("`Request::kind` body must be a single `match self { ... }`")
+            }
+            val read = fnBody.subList(1, fnBody.size - 1).map { line ->
+                val parts = ARM.matchEntire(line)
+                    ?: throw AssertionError("an arm of `Request::kind` this test cannot read: $line")
+                parts.groupValues[1] to parts.groupValues[2].toInt()
+            }
+            assertEquals(
+                "variants with more than one arm in `Request::kind`",
+                emptySet<String>(),
+                read.groupBy { it.first }.filterValues { it.size > 1 }.keys,
+            )
+            assertEquals(
+                "numbers `Request::kind` gives more than one variant",
+                emptySet<Int>(),
+                read.groupBy { it.second }.filterValues { it.size > 1 }.keys,
+            )
+            return read.toMap()
+        }
+
+        private fun braceSlice(source: String, openBrace: Int): String {
+            var depth = 0
+            var i = openBrace
+            while (i < source.length) {
+                if (source[i] == '/' && i + 1 < source.length && source[i + 1] == '/') {
+                    val nl = source.indexOf('\n', i + 2)
+                    i = if (nl < 0) source.length else nl + 1
+                    continue
+                }
+                when (source[i]) {
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) return source.substring(openBrace + 1, i)
+                    }
+                }
+                i++
+            }
+            throw AssertionError("unclosed brace in `Request::kind`")
+        }
+
+        private fun String.trimLines(): List<String> =
+            lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("//") }
     }
 }

@@ -694,7 +694,8 @@ test('shared transition probes count in perf, keep journal onsets, and alert onl
     trapReal = true;
     rt.commit(() => rt.W(value, 'd'));
     const afterRealTrap = { id: el.id, alerts: alerts() };
-    // A probe that sees a valid value clears `$tg` as on main, so a later real trap reports again.
+    // A probe that sees a valid value clears `$tg` for the journal, but leaves the console's onset marker (`$tgc`) intact
+    // so a binding that traps again before the flush does not print a second console alert.
     trapReal = false;
     probe(binding);
     trapReal = true;
@@ -709,7 +710,6 @@ test('shared transition probes count in perf, keep journal onsets, and alert onl
     afterProbeRecovery: { alerts: 3 },
   });
   expect(errors).toEqual([
-    expect.stringMatching(/^exact: site 1: id trapped .*; unset$/),
     expect.stringMatching(/^exact: site 1: id trapped .*; unset$/),
   ]);
 }, 'chromium', { dev: true }));
@@ -1087,6 +1087,33 @@ test("a head's place is no child to the sheet, and the agent's Head node with no
   expect(result).toEqual({ nodes: [[0, 'View', 'column', 2], [1, 'Head', null, 0], [1, 'View', 'bar', 0]],
     box: { id: result.id, x: 0, y: 0, w: 0, h: 0 }, id: expect.any(Number), view: false, perf: `no view matches ${result.id}`,
     place: [8, 1], first: true, title: 'two' });
+}));
+
+engineTest.chromium('the agent tree reports bottom toolbar placement and computed visibility', () => fixture(async page => {
+  const rows = await page.evaluate(async () => {
+    const rt = await import('/host/web-js/rt.js'), { install } = await import('/host/web-js/agent.js');
+    rt.clock.agent = true;
+    rt.mount(root => {
+      const wrapper = rt.h(root, 'div', 0, {}, 0);
+      wrapper.style.visibility = 'hidden';
+      const row = { role: 'toolbar', 'data-toolbarplacement': 'bottom' };
+      rt.h(wrapper, 'div', 0, { ...row, 'data-testid': 'hidden' }, 0);
+      const shown = rt.h(wrapper, 'div', 0, { ...row, 'data-testid': 'shown' }, 0);
+      shown.style.visibility = 'visible';
+      const absent = rt.h(wrapper, 'div', 0, { ...row, 'data-testid': 'absent' }, 0);
+      absent.style.display = 'none';
+    });
+    const exact = globalThis.exact;
+    Object.assign(exact, { clock: rt.clock, After: rt.After, views: rt.Views, viewId: rt.viewId,
+      resources: rt.Resources, mutations: rt.Mutations, state: [[], [], []] });
+    install(exact);
+    const { nodes } = await exact.agentSettled({ op: 'tree' });
+    return nodes.filter(n => n.props.testId).map(({ props, style }) =>
+      [props.testId, props.toolbarPlacement, style?.display?.value, style?.visibility?.value]);
+  });
+  expect(rows).toEqual([
+    ['hidden', 'bottom', 'block', 'hidden'], ['shown', 'bottom', 'block', 'visible'], ['absent', 'bottom', 'none', 'hidden'],
+  ]);
 }));
 
 test('keyed reveal refusals are observable on a page without virtualized lists', () => fixture(async page => {

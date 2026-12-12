@@ -1,11 +1,12 @@
 // Browser mutation delivery and the work a modes pass does after a commit.
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { EXE } from '../../scripts/paths.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { withoutDev } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 const compiler = resolve(process.env.CARGO_TARGET_DIR ?? resolve(root, 'target'), `debug/exact-web-js${EXE}`);

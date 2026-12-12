@@ -127,4 +127,28 @@ final class SignInTests: XCTestCase {
         XCTAssertEqual(answer["error"] as? String, "NotAllowedError")
         XCTAssertEqual(answer["message"] as? String, "person-required")
     }
+
+    func testGoogleButtonHonorsTextOptionAndFallsBackToContext() throws {
+        let events = ExactPackageEvents(send: { _, _ in }, size: { _ in })
+        let button = SignInButton(events: events)
+        for (props, expected) in [
+            (["provider": "google", "text": "signup_with"], "Sign up with Google"),
+            (["provider": "google", "text": "continue_with"], "Continue with Google"),
+            (["provider": "google", "text": "signin_with"], "Sign in with Google"),
+            (["provider": "google", "text": "signin"], "Sign in"),
+            (["provider": "google", "context": "signup"], "Sign up with Google"),
+            (["provider": "google", "context": "continue", "text": "unknown"], "Continue with Google"),
+        ] {
+            try button.setProps(props)
+            #if os(macOS)
+            let native = try XCTUnwrap(button.view.subviews.first as? NSButton)
+            XCTAssertEqual(native.title, expected)
+            XCTAssertEqual(native.accessibilityLabel(), expected)
+            #else
+            let native = try XCTUnwrap(button.view.subviews.first as? UIButton)
+            XCTAssertEqual(native.configuration?.title, expected)
+            XCTAssertEqual(native.accessibilityLabel, expected)
+            #endif
+        }
+    }
 }

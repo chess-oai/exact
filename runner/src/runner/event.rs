@@ -158,6 +158,9 @@ pub enum Event {
         target: String,
         /// The previously focused element's id, if any.
         related_target: Option<String>,
+        /// Whether the previously focused element is the listening node or
+        /// inside it on the event path (LLP 1013.002 D1); false without one.
+        within: bool,
     },
     /// A focus transition heard at the target or an ancestor.
     Focusout {
@@ -165,6 +168,9 @@ pub enum Event {
         target: String,
         /// The newly focused element's id, if any.
         related_target: Option<String>,
+        /// Whether the newly focused element is the listening node or inside
+        /// it on the event path (LLP 1013.002 D1); false without one.
+        within: bool,
     },
     /// A key went down while the view had the focus (DOM's `keydown`): the
     /// key's name as the web spells it (`"Enter"`, `"ArrowDown"`, `"a"`),
@@ -179,8 +185,11 @@ pub enum Event {
     /// Enter in an input with a `submit` handler — the web's implicit
     /// submission (HTML forms §4.10.21.2), without a form.
     Submit,
-    /// An iframe finished loading (including an error document on the web).
-    Load,
+    /// An image's source, a module's or an iframe's document finished
+    /// loading (an iframe's error document on the web included). An image's
+    /// hands its action an `ImageLoadEvent` (`Runner::image_load_record`):
+    /// the size it carries where the host reports none to the kernel.
+    Load(Option<super::NaturalSize>),
     /// An iframe guest posted a string to its parent (@ref LLP 1020 D2).
     Message(String),
     /// The platform requested a context menu (secondary click or long press).
@@ -469,29 +478,6 @@ impl Event {
         }
     }
 
-    /// Decode a DOM focus event's target id and optional related id. The
-    /// byte length keeps arbitrary UTF-8 ids, including newlines, unambiguous.
-    pub fn focus_payload(entering: bool, payload: &str) -> Option<Self> {
-        let (len, rest) = payload.split_once(':')?;
-        let len = len.parse::<usize>().ok()?;
-        let target = rest.get(..len)?.to_owned();
-        let related_target = match rest.get(len..)? {
-            "0" => None,
-            rest => Some(rest.strip_prefix('1')?.to_owned()),
-        };
-        Some(if entering {
-            Self::Focusin {
-                target,
-                related_target,
-            }
-        } else {
-            Self::Focusout {
-                target,
-                related_target,
-            }
-        })
-    }
-
     /// A press as a host writes it ([`super::MouseEvent::parse`]): the
     /// modifiers held, after the pointer's point where there was one;
     /// `Press` for neither; `None` for a malformed line.
@@ -597,16 +583,25 @@ impl Event {
             Event::Focusin {
                 target,
                 related_target,
+                within,
             }
             | Event::Focusout {
                 target,
                 related_target,
-            } => Some(Value::record(vec![
-                Value::str(target),
-                related_target
-                    .as_ref()
-                    .map_or(Value::NONE, |id| Value::some(Value::str(id))),
-            ])),
+                within,
+            } => {
+                debug_assert!(
+                    !*within || related_target.is_some(),
+                    "within names a related element"
+                );
+                Some(Value::record(vec![
+                    Value::str(target),
+                    related_target
+                        .as_ref()
+                        .map_or(Value::NONE, |id| Value::some(Value::str(id))),
+                    Value::Bool(*within),
+                ]))
+            }
             _ => None,
         }
     }
@@ -703,6 +698,7 @@ impl Event {
             {
                 Some("transformrelease")
             }
+            Self::Load(Some(size)) if !size.valid() => Some("load"),
             Self::Drop(ref d) if d.files.iter().any(|f| !f.valid_document()) => Some("drop"),
             Self::Dragenter(ref d)
             | Self::Dragover(ref d)
@@ -868,7 +864,7 @@ impl<D: DataSource> Runner<D> {
             Event::Keycapture(..) => "keycapture",
             Event::Keyup(..) => "keyup",
             Event::Submit => "submit",
-            Event::Load => "load",
+            Event::Load(_) => "load",
             Event::Message(_) => "message",
             // (taken apart by `dispatch`, so never here)
             Event::Act(_) => "act",
@@ -924,8 +920,11 @@ impl<D: DataSource> Runner<D> {
             .flatten();
         let commands = self.commands.len();
         // A control's `change` straight after its own `input` reports what
-        // the control shows (`control_payload`).
-        let reports = self.own_input.take() == Some(view) && matches!(event, Event::Change(_));
+        // the control shows (`control_payload`). Focus loss (`blur`/`focusout`)
+        // from an `input` that disabled the control does not spend the pairing.
+        let reports = !self.keeps_own_input(view, &event)
+            && self.own_input.take() == Some(view)
+            && matches!(event, Event::Change(_));
         let input = matches!(event, Event::Input(_));
         let result = self.dispatch_inner(view, event, &mut what, reports);
         if input && result.is_ok() {
@@ -998,6 +997,13 @@ impl<D: DataSource> Runner<D> {
                 what.push_str(" (no handler)");
                 return Ok(CommitReceipt::default());
             }
+        }
+        // @ref LLP 1011 §2 — a natural size is an image's `load`'s alone.
+        if matches!(event, Event::Load(Some(_)))
+            && !(self.kernel.node(view))
+                .is_some_and(|n| n.node_type == exact_kernel::NodeType::Image)
+        {
+            return Err(RunnerError::InvalidEvent { event: "load" });
         }
         // @ref LLP 1069.001 D4, LLP 1069.002 D3 — each control's payload is
         // its own kind's, held to HTML's rules (`control.rs`).
@@ -1108,7 +1114,7 @@ impl<D: DataSource> Runner<D> {
             ),
             Event::Keyup(k) => (EventKind::Keyup, Some(Value::str(&k.key)), "keyup"),
             Event::Submit => (EventKind::Submit, None, "submit"),
-            Event::Load => (EventKind::Load, None, "load"),
+            Event::Load(_) => (EventKind::Load, None, "load"),
             Event::Message(message) => (EventKind::Message, Some(Value::str(message)), "message"),
             Event::Contextmenu | Event::ContextmenuAt(_) => {
                 (EventKind::Contextmenu, None, "contextmenu")
@@ -1211,6 +1217,7 @@ impl<D: DataSource> Runner<D> {
         // A drop's `ReorderEvent` names its lists (LLP 1094 D2).
         let record = match &event {
             Event::ReorderDrop { .. } => Some(self.reorder_record(view)),
+            Event::Load(carried) => self.image_load_record(view, *carried),
             Event::Input(_)
             | Event::Change(_)
             | Event::FieldSelectionChange(..)
@@ -1341,7 +1348,7 @@ fn observed(event: &Event) -> bool {
     match event {
         // A media session's action is the person's, on the platform's controls.
         Event::Media(kind, _) => !super::media_session::ACTIONS.contains(kind),
-        Event::Load
+        Event::Load(_)
         | Event::Resize(..)
         | Event::Intersect { .. }
         | Event::Beforeunload

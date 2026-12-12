@@ -66,4 +66,49 @@ class NativesHiddenMoverTest {
             natives.destroyAll()
         }
     }
+
+    @Test fun aParkedLazyRowModuleViewMovedToHeldRowZeroUnparksAndAppliesUpdatedProps() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        var creates = 0
+        var destroys = 0
+        val seenColors = ArrayList<String>()
+        var lastView: View? = null
+        val module = object : NativeModule {
+            override fun create(context: android.content.Context, props: JSONObject) = View(context).also {
+                creates++; lastView = it; update(it, props)
+            }
+            override fun update(view: View, props: JSONObject) { seenColors += props.getString("color") }
+            override fun destroy(view: View) { destroys++ }
+        }
+        val natives = Natives(activity, { File(".") }, mapOf("test-view" to module))
+        natives.lazy = true
+        fun moduleProps(color: String) = JSONObject()
+            .put("module", "test-view")
+            .put("props", JSONObject().put("color", color).toString())
+            .toString()
+        try {
+            // Created parked inside lazy row 10: no view created yet.
+            natives.ensure(1, 2, 100, 50, moduleProps("red"), row = 10)
+            natives.unrowed(emptySet())
+            assertEquals(0, creates)
+
+            // Moved to held unrowed (row 0, hidden = true) with updated props: must unpark, stay invisible, and apply props.
+            natives.ensure(1, 2, 0, 0, moduleProps("blue"), row = 0, hidden = true)
+            natives.rowFreed(10)
+            natives.unrowed(setOf(1))
+            assertEquals(1, creates)
+            assertEquals(0, destroys)
+            assertEquals(View.INVISIBLE, lastView!!.visibility)
+            assertEquals("blue", seenColors.last())
+
+            // Uncovered (hidden = false): reuses the same view and becomes visible.
+            natives.ensure(1, 2, 100, 50, moduleProps("blue"), row = 0, hidden = false)
+            natives.unrowed(setOf(1))
+            assertEquals(1, creates)
+            assertEquals(0, destroys)
+            assertEquals(View.VISIBLE, lastView!!.visibility)
+        } finally {
+            natives.destroyAll()
+        }
+    }
 }

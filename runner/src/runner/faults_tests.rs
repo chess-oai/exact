@@ -501,6 +501,23 @@ fn launch_checks_for_unknown_keys_before_selecting_the_fixture_kind() {
         Faults::parse(&unknown).unwrap_err(),
         "fault entry kind `sourceHold` is unavailable"
     );
+    assert_eq!(
+        Faults::parse("/feed\t0\t0\t0\t1\t{\"sourceHold\":true}\t0").unwrap_err(),
+        "fault entry kind `sourceHold` is unavailable"
+    );
+    assert_eq!(
+        Faults::parse_admitting("/feed\t0\t0\t0\t1\t{\"holdSource\":true}\t0", |f| {
+            (f != FaultFamily::HoldSource)
+                .then_some(())
+                .ok_or_else(|| "hold source is unavailable on the web".into())
+        })
+        .unwrap_err(),
+        "hold source is unavailable on the web"
+    );
+    assert_eq!(
+        Faults::parse("/feed\t0\t0\t0\t1\t{\"holdSource\":true}\t0").unwrap_err(),
+        "hold source does not take a count"
+    );
     let response = r#""status":201,"headers":{},"body":"ok""#;
     let table = Faults::parse(&format!("{head}{{{response},\"source\":false}}")).unwrap();
     assert_eq!(
@@ -1231,6 +1248,38 @@ fn hold_source_refuses_runner_and_geometry_facts_and_round_trips() {
     assert!(!unarmed.source_held("feed") && unarmed.has_source_hold());
 }
 
+/// Launch lines arm in order, as `prefer` arms rules (LLP 1103 D5a): an
+/// armed answer ends an earlier hold on its source, and a hold after an
+/// answer keeps what the answer gives pending.
+#[test]
+fn launch_lines_arm_in_order_so_an_answer_ends_an_earlier_hold() {
+    let f = Faults::default();
+    f.answer_source("feed", serde_json::json!("A")).unwrap();
+    let (answer, hold) = (f.spec(), "feed\t-\t-\t0\t1\t{\"holdSource\":true}\t0");
+    let ended = Faults::parse(&format!("{hold}\n{answer}")).unwrap();
+    assert!(!ended.has_source_hold() && ended.has_source_answer("feed"));
+    let kept = Faults::parse(&format!("{answer}\n{hold}")).unwrap();
+    assert!(kept.source_held("feed") && kept.has_source_answer("feed"));
+    f.hold_source("feed").unwrap();
+    assert_eq!(Faults::parse(&f.spec()).unwrap().json(), kept.json());
+    f.answer_source("feed", serde_json::json!("A")).unwrap();
+    assert_eq!(f.json(), ended.json());
+    // A passed answer answers nothing, so it ends no hold.
+    assert!(f.pass_source("feed"));
+    let passed = Faults::parse(&format!("{hold}\n{}", f.spec())).unwrap();
+    assert!(passed.source_held("feed") && !passed.has_source_answer("feed"));
+    // A consumer that carries no hold (a render) refuses the hold line, though the answer after it ends the hold.
+    let unheld = |family| match family {
+        FaultFamily::HoldSource => Err("no holds".to_string()),
+        _ => Ok(()),
+    };
+    let refused = Faults::parse_admitting(&format!("{hold}\n{answer}"), unheld);
+    assert_eq!(refused.err().as_deref(), Some("no holds"));
+    assert!(Faults::parse_admitting(&answer, unheld)
+        .unwrap()
+        .has_source_answer("feed"));
+}
+
 #[test]
 fn source_spec_and_parse_source_only_filter_non_source_families() {
     let fetch_only = Faults::parse("https://api.example/feed\t1\t1\t0\t1\t\t0").unwrap();
@@ -1258,6 +1307,8 @@ fn source_spec_and_parse_source_only_filter_non_source_families() {
         "feed\t-\t-\t0\t1\t{\"holdSource\":true}\t0",
         "feed\t-\t-\t0\t0\t{\"holdSource\":true}\t0",
         "feed\t1\t0\t1\t1\t{\"source\":true}\t0\nhttps://api.example/feed\t1\t1\t0\t1\t\t0",
+        // A hold the answer after it ends is still a line of another family.
+        "feed\t-\t-\t0\t1\t{\"holdSource\":true}\t0\nfeed\t-\t-\t0\t1\t{\"source\":true,\"answer\":1}\t0",
     ] {
         assert!(Faults::parse_source_only(bad).is_err(), "{bad}");
     }

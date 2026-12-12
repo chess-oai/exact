@@ -289,6 +289,7 @@ fn wrapper(node: &NodeRef<'_>, uid: u64, matrix: Affine, ctm: Affine, children: 
         blend: 0,
         isolate: false,
         instance: true,
+        bounding_box_cursor: None,
         kind: Kind::Group(children),
     }
 }

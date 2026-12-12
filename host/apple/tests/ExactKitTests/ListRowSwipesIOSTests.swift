@@ -9,22 +9,25 @@ import XCTest
 /// `overflow-y` is `hidden` or `clip` is a row's body, which no page pass reads, and a row's menu is the
 /// menu pass's alone.
 extension ListRowsIOSTests {
-    /// Swipe row `id` in list 1 at `y`: a 300-wide row scrolling the 390-wide strip `id + 1` that holds
-    /// its body `id + 2` and its Delete button `id + 3`.
+    /// Swipe row `id` in list 1 at `y`: a 300-wide row scrolling the strip `id + 1` that holds its body `id + 2` and its
+    /// Delete button `id + 3`, 90 wide past the row's right edge, or `rightToLeft` wide past its left edge.
     private func swipeRow(_ id: Int, y: Double, props: [String: String] = ["swipeContent": "body", "swipeTrailing": "delete"],
-                          overflowY: String? = "hidden", handlers: [String] = []) -> [[String: Any]] {
+                          overflowY: String? = "hidden", handlers: [String] = [], rightToLeft: Double? = nil) -> [[String: Any]] {
         var style: [String: Any] = ["overflow_x": "scroll"]
         if let overflowY { style["overflow_y"] = overflowY }
+        if rightToLeft != nil { style["direction"] = "rtl" }
         return [
             ["op": "create", "id": id, "kind": "scroll", "props": props, "style": style, "handlers": handlers],
             ["op": "create", "id": id + 1, "kind": "view"],
             ["op": "create", "id": id + 2, "kind": "view", "props": ["id": "body"]],
             ["op": "create", "id": id + 3, "kind": "button", "props": ["id": "delete", "accessibilityLabel": "Delete"], "handlers": ["press"]],
             ["op": "children", "id": id + 1, "ids": [id + 2, id + 3]], ["op": "children", "id": id, "ids": [id + 1]],
-            ["op": "frame", "id": id, "x": 0, "y": y, "w": 300, "h": 40], ["op": "frame", "id": id + 1, "x": 0, "y": 0, "w": 390, "h": 40],
+            ["op": "frame", "id": id, "x": 0, "y": y, "w": 300, "h": 40],
+        ] + (rightToLeft.map { rightToLeftStrip(of: id, delete: $0) } ?? [
+            ["op": "frame", "id": id + 1, "x": 0, "y": 0, "w": 390, "h": 40],
             ["op": "frame", "id": id + 2, "x": 0, "y": 0, "w": 300, "h": 40], ["op": "frame", "id": id + 3, "x": 300, "y": 0, "w": 90, "h": 40],
             ["op": "content", "id": id, "w": 390, "h": 40],
-        ]
+        ])
     }
 
     private func retire(_ id: Int, leaving rows: [Int]) -> [[String: Any]] {
@@ -141,22 +144,36 @@ extension ListRowsIOSTests {
 
     /// A fill that moves a swipe row's content origin keeps the place a reader scrolled it to, as CSS keeps `scrollLeft`
     /// through a layout: a fill takes no place of its own (`captureScrollPosition`), and an earlier batch's is not the
-    /// reader's now.
+    /// reader's now. Only content flowed from its end has an origin to move: the kernel places a strip past a row's left
+    /// edge only on a reversed axis, which then ends at the row's right edge (`content_extent`).
     func testAFillKeepsASwipeRowsSidewaysPlaceAcrossItsOrigin() throws {
         let p = try laidOutPresenter()
         defer { p.reset() }
-        p.apply(wireBatch(swipeRow(200, y: 40) + [["op": "children", "id": 1, "ids": [10, 200]]]))
+        // Right to left, row 200's body fills it and its 90-point Delete action lies past its left edge
+        p.apply(wireBatch(swipeRow(200, y: 40, rightToLeft: 90) + [["op": "children", "id": 1, "ids": [10, 200]]]))
         let row = try XCTUnwrap(p.views[200])
         row.needScroll()
         // A batch outside the rows (tab 70's face) takes every scroller's place, row 200's at its start
         p.apply(wireBatch([["op": "props", "id": 71, "set": ["accessibilityLabel": "Diary"]]]))
         let sv = try XCTUnwrap(row.scrollView)
-        sv.contentOffset.x = 40
-        // Its strip grows 20 points before its start
-        let grown: [[String: Any]] = [["op": "content", "id": 200, "x": -20, "y": 0, "w": 410, "h": 40]]
+        XCTAssertEqual(sv.contentOffset.x, 90, "it opens at its start, the body in view")
+        XCTAssertEqual(sv.contentOffset.x + row.scrollLeftInset(sv), 0)
+        sv.contentOffset.x = 50
+        // Its Delete action grows to 110 points
+        let grown = rightToLeftStrip(of: 200, delete: 110)
         XCTAssertTrue(isRowFill(p, grown))
         p.apply(wireBatch(grown))
-        XCTAssertEqual(sv.contentOffset.x + row.scrollLeftInset(sv), 40, "scrollLeft stays where the reader put it")
+        XCTAssertEqual(sv.contentOffset.x, 70, "the reader's place moves with the strip's origin")
+        XCTAssertEqual(sv.contentOffset.x + row.scrollLeftInset(sv), -40, "scrollLeft stays where the reader put it")
+    }
+
+    /// Swipe row `id`'s strip as a right-to-left row lays it out: its 300-point body at the row's right edge and its
+    /// Delete action, `delete` wide, past the row's left edge, where the strip's content starts.
+    private func rightToLeftStrip(of id: Int, delete: Double) -> [[String: Any]] {
+        [["op": "frame", "id": id + 1, "x": -delete, "y": 0, "w": 300 + delete, "h": 40],
+         ["op": "frame", "id": id + 2, "x": delete, "y": 0, "w": 300, "h": 40],
+         ["op": "frame", "id": id + 3, "x": 0, "y": 0, "w": delete, "h": 40],
+         ["op": "content", "id": id, "x": -delete, "y": 0, "w": 300 + delete, "h": 40]]
     }
 
     /// A swipe row with a `scroll` listener has its scroll view from the start, and a fill builds it as it does any other
@@ -191,13 +208,14 @@ extension ListRowsIOSTests {
         XCTAssertEqual(sv.contentOffset.y, 40, "it rests at its end")
     }
 
-    /// A fill that moves a swipe row by its frame alone is a row fill, after the menu pass dropped the rows cache too.
+    /// A fill that moves a swipe row by its frame alone is a row fill, after a menu pass, which keeps the rows' cache
+    /// and drops only what it read for menus.
     func testAFillThatMovesASwipeRowIsARowFill() throws {
         let p = try laidOutPresenter()
         defer { p.reset() }
         let built = swipeRow(200, y: 40) + [["op": "props", "id": 202, "set": ["contextPopover": "actions"]], ["op": "children", "id": 1, "ids": [10, 200]]]
         XCTAssertTrue(try appliedAsRowFill(p, built))
-        XCTAssertNil(p.listRowDependencies, "the menu pass dropped the rows cache")
+        XCTAssertNotNil(p.listRowDependencies, "the menu pass keeps the rows' cache")
         let moved: [[String: Any]] = [
             ["op": "create", "id": 240, "kind": "view"], ["op": "children", "id": 1, "ids": [10, 240, 200]],
             ["op": "frame", "id": 240, "x": 0, "y": 40, "w": 300, "h": 40], ["op": "frame", "id": 200, "x": 0, "y": 80, "w": 300, "h": 40],

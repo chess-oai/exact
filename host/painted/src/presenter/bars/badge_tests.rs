@@ -334,9 +334,11 @@ fn disabled_large_font_and_rtl_badges_behave_cleanly() {
         direction: Direction::Ltr,
         title: "Home".into(),
         title_direction: Direction::Ltr,
+        title_color: None,
         subtitle_node: None,
         subtitle: String::new(),
         subtitle_direction: Direction::Ltr,
+        subtitle_color: None,
         up: false,
         leading: vec![Button {
             node: 3,

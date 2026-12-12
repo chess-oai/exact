@@ -17,6 +17,7 @@
 // - A photo the app may no longer read (out of the selection, deleted, or
 //   reading withdrawn) has its pictures revoked (D2).
 import AVFoundation
+import CoreLocation
 import ExactPackage
 import Foundation
 import ImageIO
@@ -28,6 +29,17 @@ import AppKit
 import PhotosUI
 import UIKit
 #endif
+
+/// Geographic coordinates attached to a `PhotoAsset` (LLP 1133.019 D1).
+struct PhotoLocation: Equatable {
+    let latitude: Double
+    let longitude: Double
+    let altitude: Double?
+
+    var json: [String: Any] {
+        ["latitude": latitude, "longitude": longitude, "altitude": altitude as Any? ?? NSNull()]
+    }
+}
 
 final class PhotoKitLibrary: NSObject, PHPhotoLibraryChangeObserver {
     private let context: ExactPackageContext
@@ -245,11 +257,31 @@ final class PhotoKitLibrary: NSObject, PHPhotoLibraryChangeObserver {
         return ms == 0 ? 0.0 : ms
     }
 
+    /// Geographic coordinates of an asset's `CLLocation` (LLP 1133.019 D1), or
+    /// `nil` when absent, outside WGS-84 bounds, or marked invalid
+    /// (`horizontalAccuracy < 0`). Altitude is included only when
+    /// `verticalAccuracy >= 0` and finite.
+    static func location(_ location: CLLocation?) -> PhotoLocation? {
+        guard let location, location.horizontalAccuracy >= 0 else { return nil }
+        let coord = location.coordinate
+        guard CLLocationCoordinate2DIsValid(coord),
+              coord.latitude.isFinite, coord.longitude.isFinite else { return nil }
+        let lat = coord.latitude == 0 ? 0.0 : coord.latitude
+        let lon = coord.longitude == 0 ? 0.0 : coord.longitude
+        let alt: Double?
+        if location.verticalAccuracy >= 0, location.altitude.isFinite {
+            alt = location.altitude == 0 ? 0.0 : location.altitude
+        } else {
+            alt = nil
+        }
+        return PhotoLocation(latitude: lat, longitude: lon, altitude: alt)
+    }
+
     /// Build a `PhotoAsset` reply object from already-read PhotoKit fields.
     static func assetJSON(id: String, width: Int, height: Int, creationDate: Date?, favorite: Bool,
                           mediaSubtypes: [String], burstIdentifier: String?, hasAdjustments: Bool,
                           modificationDate: Date?, adjustmentTimestamp: Date?,
-                          supportsContentVersion: Bool) -> [String: Any] {
+                          supportsContentVersion: Bool, location: PhotoLocation? = nil) -> [String: Any] {
         let adjustmentDate = supportsContentVersion ? adjustmentTimestamp : nil
         let version = contentVersion(hasAdjustments: hasAdjustments, adjustmentTimestamp: adjustmentDate,
                                      supported: supportsContentVersion)
@@ -258,6 +290,7 @@ final class PhotoKitLibrary: NSObject, PHPhotoLibraryChangeObserver {
             "creationDate": dateMillis(creationDate) as Any? ?? NSNull(),
             "favorite": favorite, "picture": "photos:\(id)",
             "contentVersion": version ?? NSNull(),
+            "location": location?.json ?? NSNull(),
             "apple": ["mediaSubtypes": mediaSubtypes,
                       "burstIdentifier": burstIdentifier as Any? ?? NSNull(), "hasAdjustments": hasAdjustments,
                       "modificationDate": dateMillis(modificationDate) as Any? ?? NSNull(),
@@ -283,7 +316,7 @@ final class PhotoKitLibrary: NSObject, PHPhotoLibraryChangeObserver {
             mediaSubtypes: subtypes.filter { a.mediaSubtypes.contains($0.0) }.map(\.1),
             burstIdentifier: a.burstIdentifier, hasAdjustments: a.hasAdjustments,
             modificationDate: a.modificationDate, adjustmentTimestamp: adjustmentDate,
-            supportsContentVersion: supportsContentVersion)
+            supportsContentVersion: supportsContentVersion, location: Self.location(a.location))
     }
 
     /// `subtypes`' predicate (LLP 1133.019.000 D4), nil for every image:

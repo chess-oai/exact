@@ -23,6 +23,8 @@ pub(super) enum Event {
     /// The app's `hideWindow()`.
     Hide,
     Fullscreen(bool),
+    SetBounds([f64; 4], bool),
+    SetAspectRatio(f64),
     Agent(String, std::sync::mpsc::SyncSender<String>),
     AgentClosed,
     /// The session's end (`window::session_end`): the loop ends, whether or

@@ -325,5 +325,76 @@ final class FlightScaleMacTests: XCTestCase {
         XCTAssertFalse(pane.clipsToBounds, "the strip its reach draws is not cut off")
         XCTAssertEqual(pane.layer?.masksToBounds, false)
     }
+
+    func testZoomableScrollerKeepsZoomWhileItsOnlyChildFlies() throws {
+        _ = NSApplication.shared
+        let preferences = DisplayPreferences.agent
+        DisplayPreferences.agent = (false, false)
+        defer { DisplayPreferences.agent = preferences }
+        let p = Presenter()
+        defer { p.reset() }
+        p.viewport.frame = NSRect(x: 0, y: 0, width: 400, height: 400)
+        let window = NSWindow(contentRect: p.viewport.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        defer { window.close() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view"],
+            ["op": "create", "id": 3, "kind": "scroll",
+             "props": ["scrollZoom": "2"],
+             "style": ["overflow_x": "auto", "overflow_y": "auto", "min_zoom": 1.0, "max_zoom": 4.0]],
+            ["op": "create", "id": 4, "kind": "view"],
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 400],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 100, "h": 100],
+            ["op": "frame", "id": 3, "x": 0, "y": 0, "w": 300, "h": 300],
+            ["op": "content", "id": 3, "w": 200, "h": 200],
+            ["op": "frame", "id": 4, "x": 20, "y": 20, "w": 200, "h": 200],
+        ]))
+        let scroller = try XCTUnwrap(p.views[3])
+        let sv = try XCTUnwrap(scroller.scroll)
+        let child = try XCTUnwrap(p.views[4])
+        XCTAssertEqual(sv.magnification, 2, accuracy: 0.01)
+        XCTAssertTrue(sv.zoom?.child === child)
+
+        // Start a flight on the scroller's only child, then apply another batch so `settleZoom` runs mid-flight.
+        p.apply(wireBatch([
+            ["op": "flight", "id": 4, "from": 2],
+            ["op": "present", "id": 4, "property": "flight", "x": 0.5, "y": 0.0],
+        ]))
+        XCTAssertTrue(p.isFlying(child))
+        p.apply(wireBatch([
+            ["op": "frame", "id": 4, "x": 20, "y": 20, "w": 220, "h": 220],
+            ["op": "content", "id": 3, "w": 220, "h": 220],
+        ]))
+        XCTAssertNotNil(sv.zoom, "flying the sole child must not drop zoom")
+        XCTAssertEqual(sv.magnification, 2, accuracy: 0.01, "zoom scale stays at 2 while the child flies")
+        XCTAssertTrue(sv.zoom?.child === child)
+        XCTAssertEqual(p.flights[4]?.slot?.frame, NSRect(x: 0, y: 0, width: 220, height: 220),
+                       "flying zoomed child's slot keeps document origin (0, 0)")
+
+        // Adding a second sibling alongside the flying child still drops zoom (two children cannot zoom).
+        p.apply(wireBatch([
+            ["op": "create", "id": 5, "kind": "view"],
+            ["op": "children", "id": 3, "ids": [4, 5]],
+            ["op": "frame", "id": 5, "x": 0, "y": 220, "w": 100, "h": 40],
+        ]))
+        XCTAssertNil(sv.zoom, "a second child alongside a flying child drops zoom")
+        XCTAssertEqual(sv.magnification, 1, accuracy: 0.01)
+
+        // Removing the extra sibling and landing restores zoom cleanly.
+        p.apply(wireBatch([
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "destroy", "id": 5],
+            ["op": "land", "id": 4],
+            ["op": "props", "id": 3, "set": ["scrollZoom": "2.5"]],
+        ]))
+        XCTAssertFalse(p.isFlying(child))
+        XCTAssertEqual(sv.magnification, 2.5, accuracy: 0.01)
+        XCTAssertTrue(sv.zoom?.child === child)
+    }
 }
 #endif

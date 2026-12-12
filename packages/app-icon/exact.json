@@ -41,7 +41,7 @@
           "typed": false,
           "choices": ["ok"]
         },
-        "unsupported": ["web", "macos", "android", "linux", "windows", "tvos", "watchos", "terminal"]
+        "unsupported": ["web", "macos", "android", "linux", "windows", "tvos", "watchos", "visionos", "terminal"]
       }
     }
   ]

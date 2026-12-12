@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { decodePng } from '../../scripts/png.mjs';
 import { chromium, suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { drivable, need } from '../../scripts/coverage.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const test = need('chrome', chromium().unavailable, { test: bunTest });
 

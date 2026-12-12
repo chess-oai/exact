@@ -15,7 +15,8 @@ pub struct Type {
     pub style: Option<String>,
     /// The weight, 1 to 1000, when written.
     pub weight: Option<u16>,
-    /// The size: px, `rem`, `em`, or a platform text style.
+    /// The size: px, `rem`, `em`, a platform text style, or a CSS length math
+    /// expression (`calc()`, `min()`, `max()`, `clamp()`) over `px` and `rem`.
     pub size: Length,
     /// The line height as `line-height` reads it (a number, a length,
     /// `normal`), when written.
@@ -83,11 +84,11 @@ pub(crate) fn fold(
     let (mut style, mut weight) = (None, None);
     let mut rest = text;
     let size_word = loop {
-        let (word, tail) = split_word(rest);
+        let (word, tail) = split_token(rest);
         if word.is_empty() {
             return fail(
                 "forma-kind",
-                format!("`{text}`: a type token needs a size (px, `rem`, `em` or a text style)"),
+                format!("`{text}`: a type token needs a size (px, `rem`, `em`, a text style, or `calc()`/`min()`/`max()`/`clamp()`)"),
             );
         }
         match word {
@@ -113,17 +114,14 @@ pub(crate) fn fold(
         }
         rest = tail;
     };
-    rest = split_word(rest).1;
-    // The leading: `size/leading`, or `size / leading`.
-    let (size_text, mut leading_text) = match size_word.split_once('/') {
-        Some((s, l)) => (s, Some(l.to_string())),
-        None => (size_word, None),
+    rest = split_token(rest).1;
+    // The leading: `size/leading`, or `size / leading` (splitting `/` only outside parens).
+    let (size_text, mut leading_text) = match split_slash_top(size_word) {
+        (s, Some(l)) => (s, Some(l.to_string())),
+        (s, None) => (s, None),
     };
-    if leading_text.as_deref() == Some("")
-        || leading_text.is_none() && rest.trim_start().starts_with('/')
-    {
-        let after = rest.trim_start().trim_start_matches('/').trim_start();
-        let (word, tail) = split_word(after);
+    if leading_text.as_deref() == Some("") {
+        let (word, tail) = split_token(rest);
         if word.is_empty() {
             return fail(
                 "forma-kind",
@@ -132,6 +130,18 @@ pub(crate) fn fold(
         }
         leading_text = Some(word.to_string());
         rest = tail;
+    } else if leading_text.is_none() {
+        if let Some(after_slash) = rest.trim_start().strip_prefix('/') {
+            let (word, tail) = split_token(after_slash);
+            if word.is_empty() {
+                return fail(
+                    "forma-kind",
+                    format!("`{text}`: `/` is followed by the line height"),
+                );
+            }
+            leading_text = Some(word.to_string());
+            rest = tail;
+        }
     }
     let size = size(size_text, names, named)?;
     let leading = leading_text.map(|l| leading(&l, names)).transpose()?;
@@ -155,6 +165,9 @@ fn size(
 ) -> Result<Length, FoldError> {
     if text_style(word, named) {
         return Ok(Length::Named(word.to_string()));
+    }
+    if word.contains('(') {
+        return crate::calc_length::fold_math(word, names, named, true, true);
     }
     if let Some(l) = dimension(word) {
         return l;
@@ -188,7 +201,7 @@ fn size(
     }
     fail(
         "forma-kind",
-        format!("`{word}`: a type token's size is px, `rem`, `em` or a text style"),
+        format!("`{word}`: a type token's size is px, `rem`, `em`, a text style, or `calc()`/`min()`/`max()`/`clamp()`"),
     )
 }
 
@@ -213,6 +226,10 @@ fn dimension(word: &str) -> Option<Result<Length, FoldError>> {
 fn leading(word: &str, names: &mut dyn Names) -> Result<String, FoldError> {
     if word == "normal" {
         return Ok(word.into());
+    }
+    if word.contains('(') {
+        return crate::calc_length::fold_math(word, names, &|_| false, false, false)
+            .map(|l| l.css());
     }
     if let Ok(n) = word.parse::<f64>() {
         return if n >= 0.0 && n.is_finite() {
@@ -401,49 +418,129 @@ pub fn family_names(value: &str) -> Result<Vec<String>, FoldError> {
 /// before it) is a type; a stack with a quoted name or a comma, a family.
 pub(crate) fn inferred(text: &str, named: &dyn Fn(&str) -> bool) -> Option<crate::Kind> {
     let text = text.trim();
-    if text.contains('(') {
+    let mut words = Vec::new();
+    let mut rest = text;
+    while !rest.trim_start().is_empty() {
+        let (word, tail) = split_token(rest);
+        words.push(word);
+        rest = tail;
+    }
+    if words.is_empty() {
         return None;
     }
-    let words: Vec<&str> = text.split_whitespace().collect();
     let sized = |w: &str| {
-        let s = w.split('/').next().unwrap_or(w);
-        named(s) || dimension(s).is_some()
+        let (s, _) = split_slash_top(w);
+        named(s) || dimension(s).is_some() || is_math_call(s)
     };
     let at = words.iter().position(|w| sized(w));
     let before_ok = at.is_some_and(|i| {
         words[..i].iter().all(|w| {
-            matches!(*w, "italic" | "oblique" | "bold" | "normal") || w.parse::<f64>().is_ok()
+            matches!(*w, "italic" | "oblique" | "bold" | "normal")
+                || w.parse::<f64>().is_ok_and(|n| n > 0.0)
         })
     });
     // What follows the size and its line height is a family: no number, no
-    // colour (a shadow's offsets and colour are not a type).
+    // colour, no unquoted function call (a shadow's offsets and colour are not a type).
     let after_ok = at.is_some_and(|i| {
-        let mut rest = &words[i + 1..];
-        if !words[i].contains('/') && rest.first() == Some(&"/") {
-            rest = rest.get(2..).unwrap_or(&[]);
+        let (_, has_leading) = split_slash_top(words[i]);
+        let mut tail = &words[i + 1..];
+        if has_leading.is_none() && tail.first() == Some(&"/") {
+            tail = tail.get(2..).unwrap_or(&[]);
+        } else if has_leading.is_none() && tail.first().is_some_and(|w| w.starts_with('/')) {
+            tail = &tail[1..];
+        } else if has_leading == Some("") {
+            tail = tail.get(1..).unwrap_or(&[]);
         }
-        rest.iter().all(|w| {
+        tail.iter().all(|w| {
             !w.starts_with(|c: char| c.is_ascii_digit() || c == '#' || c == '-' || c == '.')
+                && (w.starts_with(['"', '\'']) || !w.contains('('))
         })
     });
-    if before_ok && after_ok && (words.len() > 1 || words[0].contains('/')) {
+    if before_ok && after_ok && (words.len() > 1 || split_slash_top(words[0]).1.is_some()) {
         return Some(crate::Kind::Type);
     }
-    (text.contains(['"', '\'']) || split_commas(text).len() > 1).then_some(crate::Kind::Family)
+    (!text.contains('(') && (text.contains(['"', '\'']) || split_commas(text).len() > 1))
+        .then_some(crate::Kind::Family)
 }
 
-/// A token's or dial's name, or a keyword: one word with no unit.
+/// Whether `s` is a single balanced `calc()`, `min()`, `max()` or `clamp()` call.
+fn is_math_call(s: &str) -> bool {
+    let Some(open) = s.find('(') else {
+        return false;
+    };
+    let name = &s[..open];
+    if !s.ends_with(')')
+        || !["calc", "min", "max", "clamp"]
+            .iter()
+            .any(|f| name.eq_ignore_ascii_case(f))
+    {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 != s.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+/// A token's or dial's name, or a keyword: one word with no unit or call.
 fn is_name(text: &str) -> bool {
     !text.is_empty()
-        && !text.contains([' ', '/', ',', '"', '\''])
+        && !text.contains([' ', '/', ',', '"', '\'', '(', ')'])
         && !text.starts_with(|c: char| c.is_ascii_digit() || c == '.')
 }
 
-/// The first whitespace-separated word of `text` and what follows it.
-fn split_word(text: &str) -> (&str, &str) {
+/// The first top-level whitespace-separated token of `text` and what follows it,
+/// keeping parenthesized calls and quoted strings intact.
+fn split_token(text: &str) -> (&str, &str) {
     let text = text.trim_start();
-    let end = text.find(char::is_whitespace).unwrap_or(text.len());
-    (&text[..end], &text[end..])
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
+    for (i, c) in text.char_indices() {
+        if quote == Some('"') && std::mem::take(&mut escaped) {
+            continue;
+        }
+        match (quote, c) {
+            (Some('"'), '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, c) if depth == 0 && c.is_whitespace() => return (&text[..i], &text[i..]),
+            _ => {}
+        }
+    }
+    (text, "")
+}
+
+/// Split `text` at the first `/` outside parentheses and quotes.
+fn split_slash_top(text: &str) -> (&str, Option<&str>) {
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
+    for (i, c) in text.char_indices() {
+        if quote == Some('"') && std::mem::take(&mut escaped) {
+            continue;
+        }
+        match (quote, c) {
+            (Some('"'), '\\') => escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, '/') if depth == 0 => return (&text[..i], Some(&text[i + 1..])),
+            _ => {}
+        }
+    }
+    (text, None)
 }
 
 /// `text` split at its commas outside quotes.
@@ -499,5 +596,56 @@ mod tests {
         for bad in ["normal 16px", "Inter", "1200 16px", "16px/x y"] {
             assert!(fold(bad, &mut None_, &named).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_type_accepts_math_sizes_and_infers_without_kind_annotation() {
+        let t = fold(
+            "max(23px, 1.3529rem)/1.2174 \"Some Family\"",
+            &mut None_,
+            &named,
+        )
+        .unwrap();
+        assert_eq!(t.css(), "max(23px, 1.3529rem)/1.2174 \"Some Family\"");
+        assert_eq!(t.longhands(), ["font-size", "line-height", "font-family"]);
+
+        // Spaces around `/`, division inside `calc()`, and math leading.
+        let spaced = fold(
+            "600 max(23px, 1.3529rem) / max(28px, 1.65rem) Inter, sans-serif",
+            &mut None_,
+            &named,
+        )
+        .unwrap();
+        assert_eq!(
+            spaced.css(),
+            "600 max(23px, 1.3529rem)/max(28px, 1.65rem) Inter, sans-serif"
+        );
+        let div = fold("calc((1rem + 2px) / 2)/1.4 \"Inter\"", &mut None_, &named).unwrap();
+        assert_eq!(div.css(), "calc(0.5rem + 1px)/1.4 \"Inter\"");
+        let capped = fold(
+            "min(-exact-subheadline, 31px)/1.2 Inter",
+            &mut None_,
+            &named,
+        )
+        .unwrap();
+        assert_eq!(capped.css(), "min(-exact-subheadline, 31px)/1.2 Inter");
+
+        // Kind inference recognizes math type tokens without stealing lengths,
+        // shadows, or colour functions.
+        assert_eq!(
+            inferred("max(23px, 1.3529rem)/1.2174 \"Some Family\"", &named),
+            Some(crate::Kind::Type)
+        );
+        assert_eq!(
+            inferred("600 clamp(14px, 1rem, 24px) Inter", &named),
+            Some(crate::Kind::Type)
+        );
+        assert_eq!(inferred("max(23px, 1.3529rem)", &named), None);
+        assert_eq!(
+            inferred("0 calc(space.md) 4px rgba(0, 0, 0, 0.1)", &named),
+            None
+        );
+        assert_eq!(inferred("0 calc(space.md) black", &named), None);
+        assert_eq!(inferred("rgb(10, 20, 30)", &named), None);
     }
 }

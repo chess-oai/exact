@@ -78,37 +78,27 @@ fn refusal(id: &str, message: String, span: Span) -> CompileError {
     }
 }
 
-/// Whether one written length is a terminal length on `row`: a base scale
-/// name is, cells in the terminal's column (LLP 1121 stage 11 B2), and so is
-/// a size keyword the row takes (LLP 1001.001 D5): content sizes are whole
-/// cells.
-fn cell_length(part: &str, row: StyleId) -> bool {
-    let part = part.trim();
-    matches!(part, "0" | "auto" | "none")
-        || exact_kernel::SizeKeyword::parse(part).is_some_and(|k| row.admits_size_keyword(k))
-        || part.ends_with('%')
-        || exact_kernel::style::cells::parse(part).is_some()
-        || exact_kernel::style::scale::is_base(part)
-}
+#[path = "terminal_lengths.rs"]
+mod lengths;
+use lengths::non_cells;
 
-/// The literal lengths in `value` that are not in cells on `row`.
-fn non_cells(value: &Expr, row: StyleId, out: &mut Vec<String>) {
+fn expr_words(value: &Expr, accepts: &impl Fn(&str) -> bool) -> bool {
     match value {
-        Expr::Number(n, _) if *n != 0.0 => out.push(format!("{n}")),
-        Expr::Str(text, _) => out.extend(
-            text.split_whitespace()
-                .filter(|p| !cell_length(p, row))
-                .map(str::to_string),
-        ),
+        // `none` clears each expanded longhand (`shorthands::component`).
+        Expr::None(_) => true,
+        Expr::Str(s, _) => accepts(s.trim()),
         Expr::Ternary(cond, yes, no, _) => match contract_syntax::class::eval_const_bool(cond) {
-            Some(true) => non_cells(yes, row, out),
-            Some(false) => non_cells(no, row, out),
-            None => {
-                non_cells(yes, row, out);
-                non_cells(no, row, out);
-            }
+            Some(true) => expr_words(yes, accepts),
+            Some(false) => expr_words(no, accepts),
+            None => expr_words(yes, accepts) && expr_words(no, accepts),
         },
-        _ => {}
+        Expr::Match {
+            some: yes,
+            none: no,
+            ..
+        } => expr_words(yes, accepts) && expr_words(no, accepts),
+        Expr::Let { body, .. } | Expr::Typed(body, _, _) => expr_words(body, accepts),
+        _ => false,
     }
 }
 
@@ -119,19 +109,16 @@ struct Layer<'a> {
 }
 
 /// Separate `@media` and state qualifiers from an attribute name.
-/// Keep `:active` qualified so `attr_valued` routes it to press rows (`PressBackgroundColor`,
-/// etc.); other state qualifiers (`:disabled`, `:checked`, `:hover`, `:focus-visible`) and
-/// `@media` rows check the underlying row.
+/// Keep `:active` and `:focus-visible outline` qualified so `attr_valued` /
+/// `style_values` routes them to their state targets; other state qualifiers
+/// and `@media` rows check the underlying row.
 fn split_attr(name: &str) -> (Layer<'_>, &str, &str) {
     let (media, row_name) = match contract_syntax::media::media_of(name) {
         Some((q, r)) => (Some(q), r),
         None => (None, name),
     };
-    let (state, lookup) = match contract_syntax::state::state_of(row_name) {
-        Some((s, row)) if s != "active" => (Some(s), row),
-        Some((s, _)) => (Some(s), row_name),
-        None => (None, row_name),
-    };
+    let state = contract_syntax::state::state_of(row_name).map(|(s, _)| s);
+    let lookup = contract_lower::states::row_name(row_name);
     (Layer { media, state }, row_name, lookup)
 }
 
@@ -186,9 +173,12 @@ fn written_rows(a: &contract_syntax::Attr, lookup: &str) -> Vec<StyleId> {
 }
 
 /// Expand a style attribute (`Styles`, `Flex`, or `Shorthand`) into per-row
-/// `(StyleId, Expr)` pairs using lowering's shorthand splitter (`style_values`),
-/// falling back to the raw attribute expression when splitting errs.
-fn expand_style_rows(a: &contract_syntax::Attr, lookup: &str) -> Option<Vec<(StyleId, Expr)>> {
+/// `(StyleId, Expr, exempt)` tuples using lowering's shorthand splitter
+/// (`style_values`), falling back to the raw attribute expression when splitting errs.
+fn expand_style_rows(
+    a: &contract_syntax::Attr,
+    lookup: &str,
+) -> Option<Vec<(StyleId, Expr, bool)>> {
     let target = attr_valued(lookup, &a.value)?;
     if !matches!(
         target,
@@ -198,18 +188,55 @@ fn expand_style_rows(a: &contract_syntax::Attr, lookup: &str) -> Option<Vec<(Sty
     }
     if let Ok(pairs) = contract_lower::style_values(lookup, &a.value) {
         if !pairs.is_empty() {
+            // Keep `:focus-visible outline = "none"` / `"unset"` admitted, matching bare `outline`.
+            let outline_admitted = lookup == ":focus-visible outline"
+                && pairs
+                    .iter()
+                    .find(|(row, _)| *row == StyleId::OutlineStyle)
+                    .is_some_and(|(_, v)| {
+                        expr_words(v, &|s| {
+                            s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("unset")
+                        })
+                    });
             return Some(
                 pairs
                     .into_iter()
-                    .map(|(row, expr)| (normalize_row(row), expr))
+                    .map(|(row, expr)| {
+                        let row = normalize_row(row);
+                        // Plain `text-decoration="underline"` (or `"line-through"`, `"none"`,
+                        // `"unset"`) expands style/color/thickness to their CSS initial defaults,
+                        // which the terminal honours; refuse any explicit non-default value.
+                        let exempt = outline_admitted
+                            || (matches!(target, AttrTarget::Shorthand)
+                                && lookup == "text-decoration"
+                                && match row {
+                                    StyleId::TextDecorationStyle => expr_words(&expr, &|s| {
+                                        s.eq_ignore_ascii_case("solid")
+                                            || s.eq_ignore_ascii_case("unset")
+                                    }),
+                                    StyleId::TextDecorationColor => expr_words(&expr, &|s| {
+                                        s.eq_ignore_ascii_case("currentcolor")
+                                            || s.eq_ignore_ascii_case("unset")
+                                    }),
+                                    StyleId::TextDecorationThickness => expr_words(&expr, &|s| {
+                                        s.eq_ignore_ascii_case("auto")
+                                            || s.eq_ignore_ascii_case("unset")
+                                    }),
+                                    _ => false,
+                                });
+                        (row, expr, exempt)
+                    })
                     .collect(),
             );
         }
     }
+    if matches!(target, AttrTarget::Shorthand) {
+        return None;
+    }
     Some(
         written_rows(a, lookup)
             .into_iter()
-            .map(|r| (r, a.value.clone()))
+            .map(|r| (r, a.value.clone(), false))
             .collect(),
     )
 }
@@ -242,10 +269,90 @@ pub(crate) fn split_names<'a>(
         .collect()
 }
 
+/// What of an element's rows never shows, so is not judged: the parts of the
+/// runner-known states it cannot enter ([`contract_lower::states::may_hold`]),
+/// and the rows a state that always holds writes over in the layers it folds
+/// over ([`contract_lower::states::always_holds`]: `disabled ? D : (checked ?
+/// C : B)`).
+#[derive(Clone)]
+struct Unseen<'a> {
+    states: Vec<&'static str>,
+    rows: HashSet<(Layer<'a>, StyleId)>,
+}
+
+impl<'a> Unseen<'a> {
+    /// `attrs` are the element's own; `applied` its own and those of the
+    /// style one arm of its `class=` applies.
+    fn new(attrs: &[contract_syntax::Attr], applied: &[&[contract_syntax::Attr]]) -> Self {
+        let states = ["checked", "disabled"]
+            .into_iter()
+            .filter(|state| !contract_lower::states::may_hold(state, attrs))
+            .collect();
+        let mut rows = HashSet::new();
+        for state in ["checked", "disabled"]
+            .into_iter()
+            .filter(|state| contract_lower::states::always_holds(state, attrs))
+        {
+            let beneath: &[Layer<'static>] = match state {
+                "disabled" => &[
+                    Layer {
+                        media: None,
+                        state: None,
+                    },
+                    Layer {
+                        media: None,
+                        state: Some("checked"),
+                    },
+                ],
+                _ => &[Layer {
+                    media: None,
+                    state: None,
+                }],
+            };
+            let target_layer = Layer {
+                media: None,
+                state: Some(state),
+            };
+            for a in applied.iter().flat_map(|attrs| attrs.iter()) {
+                let (layer, _, lookup) = split_attr(&a.name);
+                if layer != target_layer {
+                    continue;
+                }
+                let Some(pairs) = expand_style_rows(a, lookup) else {
+                    continue;
+                };
+                for (row, value, _) in pairs {
+                    if always_present(&value) {
+                        rows.extend(beneath.iter().map(|&layer| (layer, row)));
+                    }
+                }
+            }
+        }
+        Self { states, rows }
+    }
+
+    fn meet(self, other: &Self) -> Self {
+        debug_assert_eq!(self.states, other.states);
+        Self {
+            rows: self.rows.intersection(&other.rows).copied().collect(),
+            ..self
+        }
+    }
+
+    fn hides(&self, layer: Layer<'_>) -> bool {
+        layer.media.is_none() && layer.state.is_some_and(|s| self.states.contains(&s))
+    }
+
+    fn hides_row(&self, layer: Layer<'a>, row: StyleId) -> bool {
+        self.rows.contains(&(layer, row))
+    }
+}
+
 /// Check the rows of `attrs` that survive later overrides within `attrs`, exact
 /// attribute-name suppression (`overridden_names`, matching `class.rs:173`),
-/// row-split longhand suppression (`split_names`/`own_single_rows`), and
-/// guaranteed non-`none` row overrides in `overridden`.
+/// row-split longhand suppression (`split_names`/`own_single_rows`), guaranteed
+/// non-`none` row overrides in `overridden`, and `unseen` state pruning.
+#[allow(clippy::too_many_arguments)]
 fn check_attrs<'a>(
     tag: &str,
     attrs: &'a [contract_syntax::Attr],
@@ -253,30 +360,33 @@ fn check_attrs<'a>(
     overridden_names: &HashSet<&'a str>,
     split: &HashSet<&'a str>,
     own_single_rows: &HashSet<(Layer<'a>, StyleId)>,
+    unseen: &Unseen<'a>,
     errors: &mut Vec<CompileError>,
 ) {
     // Walk backwards so later guaranteed-present declarations in the same layer override earlier ones.
     let mut covered = overridden.clone();
-    let mut surviving: Vec<Option<Vec<(StyleId, Expr)>>> = vec![None; attrs.len()];
+    let mut surviving: Vec<Option<Vec<(StyleId, Expr, bool)>>> = vec![None; attrs.len()];
     for (idx, a) in attrs.iter().enumerate().rev() {
         let is_split = split.contains(a.name.as_str());
         if !is_split && overridden_names.contains(a.name.as_str()) {
             continue;
         }
         let (layer, _, lookup) = split_attr(&a.name);
+        if unseen.hides(layer) {
+            continue;
+        }
         if let Some(pairs) = expand_style_rows(a, lookup) {
-            let kept: Vec<(StyleId, Expr)> = pairs
+            let kept: Vec<(StyleId, Expr, bool)> = pairs
                 .iter()
-                .filter(|(row, _)| {
+                .filter(|(row, _, _)| {
                     !covered.contains(&(layer, *row))
+                        && !unseen.hides_row(layer, *row)
                         && !(is_split && own_single_rows.contains(&(layer, *row)))
                 })
                 .cloned()
                 .collect();
-            // Only mark rows covered when this attribute is guaranteed non-`none`
-            // and its own expanded rows are validated above.
-            if always_present(&a.value) {
-                for (row, _) in &pairs {
+            for (row, value, _) in &pairs {
+                if always_present(value) {
                     covered.insert((layer, *row));
                 }
             }
@@ -288,6 +398,10 @@ fn check_attrs<'a>(
         if !split.contains(a.name.as_str()) && overridden_names.contains(a.name.as_str()) {
             continue;
         }
+        let (layer, row_name, _) = split_attr(&a.name);
+        if unseen.hides(layer) {
+            continue;
+        }
         if matches!(a.name.as_str(), "compositionstart" | "compositionend") {
             let msg = format!(
                 "`{}` on `{tag}`: a terminal receives finished text with no IME composition",
@@ -296,15 +410,21 @@ fn check_attrs<'a>(
             errors.push(refusal("terminal-refused", msg, a.span));
             continue;
         }
-        let (_, row_name, _) = split_attr(&a.name);
         let Some(rows) = kept else {
             continue;
         };
-        for (row, value) in rows {
+        for (row, value, exempt) in rows {
+            if exempt {
+                continue;
+            }
+            let mut inner = &value;
+            while let Expr::Typed(v, _, _) = inner {
+                inner = v;
+            }
             if matches!(
                 row,
                 StyleId::Top | StyleId::Right | StyleId::Bottom | StyleId::Left
-            ) && matches!(&value, Expr::Str(v, _) if exact_kernel::position_try::anchor::names_anchor(v))
+            ) && matches!(inner, Expr::Str(v, _) if exact_kernel::position_try::anchor::names_anchor(v))
             {
                 errors.push(refusal(
                     "terminal-anchor-inset",
@@ -345,22 +465,63 @@ fn check_attrs<'a>(
     }
 }
 
+fn own_unseen<'a>(file: &'a File, own: &'a [contract_syntax::Attr]) -> Unseen<'a> {
+    let mut arms: Vec<(Option<&str>, &[contract_syntax::Attr])> = Vec::new();
+    for a in own.iter().filter(|a| a.name == "class") {
+        let folded = contract_syntax::class::fold_expr(&a.value);
+        let Ok(leaves) = contract_syntax::class::leaves(&folded) else {
+            continue;
+        };
+        for leaf in leaves {
+            let arm = match leaf {
+                contract_syntax::class::ClassLeaf::Style(name, _) => file
+                    .styles
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| (Some(s.name.as_str()), s.attrs.as_slice()))
+                    .unwrap_or((None, &[][..])),
+                contract_syntax::class::ClassLeaf::None(_) => (None, &[][..]),
+            };
+            if !arms.iter().any(|(name, _)| *name == arm.0) {
+                arms.push(arm);
+            }
+        }
+    }
+    if arms.is_empty() {
+        arms.push((None, &[]));
+    }
+    let per_arm: Vec<Unseen<'_>> = arms
+        .iter()
+        .map(|&(_, style)| Unseen::new(own, &[own, style]))
+        .collect();
+    per_arm[1..]
+        .iter()
+        .fold(per_arm[0].clone(), |acc, arm| acc.meet(arm))
+}
+
 /// Check rows that reachable `class=` style arms contribute to an element after
 /// prop substitution, constant-boolean folding, exact attribute-name suppression
-/// (`class.rs:173`), `class::by_row` shorthand splits, and guaranteed non-`none`
-/// shorthand override resolution.
+/// (`class.rs:173`), `class::by_row` shorthand splits, guaranteed non-`none`
+/// shorthand override resolution, and `Unseen` state pruning.
 fn classes<'a>(file: &'a File, own: &'a [contract_syntax::Attr], errors: &mut Vec<CompileError>) {
-    let own_names: HashSet<&'a str> = own.iter().map(|o| o.name.as_str()).collect();
+    // Base/media exact-name attributes suppress the class's same-named attribute
+    // (`class.rs:173`), while state parts with a `none` arm fall back to the class
+    // (`states::over`).
+    let own_names: HashSet<&'a str> = own
+        .iter()
+        .filter(|o| split_attr(&o.name).0.state.is_none() || always_present(&o.value))
+        .map(|o| o.name.as_str())
+        .collect();
     let mut own_rows: HashSet<(Layer<'a>, StyleId)> = HashSet::new();
     let mut own_single_rows: HashSet<(Layer<'a>, StyleId)> = HashSet::new();
     for o in own {
         let (layer, _, lookup) = split_attr(&o.name);
         if let Some(pairs) = expand_style_rows(o, lookup) {
-            if pairs.len() == 1 {
+            if pairs.len() == 1 && (layer.state.is_none() || always_present(&pairs[0].1)) {
                 own_single_rows.insert((layer, pairs[0].0));
             }
-            if always_present(&o.value) {
-                for (row, _) in pairs {
+            for (row, value, _) in pairs {
+                if always_present(&value) {
                     own_rows.insert((layer, row));
                 }
             }
@@ -388,6 +549,7 @@ fn classes<'a>(file: &'a File, own: &'a [contract_syntax::Attr], errors: &mut Ve
             .collect();
         let split = split_names(&folded, &arm_styles);
         for style in arm_styles {
+            let unseen = Unseen::new(own, &[own, &style.attrs]);
             check_attrs(
                 &format!("style {}", style.name),
                 &style.attrs,
@@ -395,6 +557,7 @@ fn classes<'a>(file: &'a File, own: &'a [contract_syntax::Attr], errors: &mut Ve
                 &own_names,
                 &split,
                 &own_single_rows,
+                &unseen,
                 errors,
             );
         }
@@ -406,56 +569,70 @@ pub(super) fn check(file: &File) -> Result<(), Vec<CompileError>> {
     let mut errors = Vec::new();
     let empty = HashSet::new();
     let empty_names = HashSet::new();
-    for c in &file.components {
-        for n in Node::walk(&c.view) {
-            let Node::Element {
-                tag, attrs, span, ..
-            } = n
-            else {
-                continue;
-            };
-            if let Some(why) = refused_tag(tag) {
-                errors.push(refusal(
-                    "terminal-tag",
-                    format!("`{tag}` in a terminal entry: {why}"),
-                    *span,
-                ));
-            }
-            check_attrs(
-                tag,
-                attrs,
-                &empty,
-                &empty_names,
-                &empty_names,
-                &empty,
-                &mut errors,
-            );
-        }
-    }
-    match contract_syntax::inline::expand(file) {
-        Ok(expanded) => {
-            for n in Node::walk(&expanded.root.view) {
-                if let Node::Element { attrs, .. } = n {
-                    classes(file, attrs, &mut errors);
+    let folder = contract_lower::TemplateFolder::new(file);
+    contract_lower::with_lint_scope(file, || {
+        let mut check_view = |view: &[Node]| {
+            for n in Node::walk(view) {
+                let Node::Element {
+                    tag, attrs, span, ..
+                } = n
+                else {
+                    continue;
+                };
+                if let Some(why) = refused_tag(tag) {
+                    errors.push(refusal(
+                        "terminal-tag",
+                        format!("`{tag}` in a terminal entry: {why}"),
+                        *span,
+                    ));
                 }
+                let folded = folder.fold_attrs(attrs);
+                let attrs = folded.as_ref();
+                let unseen = own_unseen(file, attrs);
+                check_attrs(
+                    tag,
+                    attrs,
+                    &empty,
+                    &empty_names,
+                    &empty_names,
+                    &empty,
+                    &unseen,
+                    &mut errors,
+                );
+                classes(file, attrs, &mut errors);
             }
-        }
-        Err(_) => {
-            for c in &file.components {
-                for n in Node::walk(&c.view) {
-                    if let Node::Element { attrs, .. } = n {
-                        classes(file, attrs, &mut errors);
+        };
+        match contract_syntax::inline::expand(file) {
+            Ok(expanded) => {
+                check_view(&expanded.root.view);
+                let used: HashSet<&str> = expanded
+                    .instances
+                    .iter()
+                    .map(|i| i.component.as_str())
+                    .collect();
+                for c in &file.components {
+                    if !used.contains(c.name.as_str()) {
+                        check_view(&c.view);
                     }
                 }
             }
+            Err(_) => {
+                for c in &file.components {
+                    check_view(&c.view);
+                }
+            }
         }
-    }
+    });
     if errors.is_empty() {
         Ok(())
     } else {
         Err(CompileError::distinct(errors, usize::MAX))
     }
 }
+
+#[cfg(test)]
+#[path = "terminal_length_tests.rs"]
+mod length_tests;
 
 #[cfg(test)]
 mod tests {
@@ -523,6 +700,22 @@ mod tests {
         assert_eq!(
             ids("component A\n  view\n    column\n      column popover=\"auto\" left=\"1ch\" right=\"1ch\" top=\"anchor(bottom)\"\n"),
             ["terminal-anchor-inset"]
+        );
+    }
+
+    #[test]
+    fn constant_template_anchor_insets_and_lengths_hit_terminal_admission() {
+        assert_eq!(
+            ids("component A\n  view\n    column\n      column popover=\"auto\" height=`30px` top=`anchor(bottom)`\n"),
+            ["terminal-length", "terminal-anchor-inset"]
+        );
+        assert_eq!(
+            ids("fn edge(): string = \"bottom\"\ncomponent A\n  view\n    column\n      column popover=\"auto\" left=\"1ch\" right=\"1ch\" top=`anchor(${edge()})`\n"),
+            ["terminal-anchor-inset"]
+        );
+        assert_eq!(
+            ids("component A\n  view\n    column\n      column popover=\"auto\" left=\"1ch\" right=\"1ch\" top=`anchor(bottom)` inset=\"1lh\"\n"),
+            Vec::<String>::new()
         );
     }
 
@@ -826,6 +1019,294 @@ component App
                 "terminal-length",
                 "{split_case}"
             );
+        }
+    }
+
+    #[test]
+    fn state_part_outlines_decorations_and_style_blocks_obey_terminal_admission() {
+        for (label, src) in [
+            (
+                "solid outline in :focus-visible",
+                "component A\n  action go\n    let x = 0\n  view\n    column\n      view press=go role=\"button\" tabindex=0\n        :focus-visible\n          outline = \"2px solid #ff0000\"\n        text \"Go\"\n",
+            ),
+            (
+                "outline-offset in :focus-visible",
+                "component A\n  action go\n    let x = 0\n  view\n    column\n      view press=go role=\"button\" tabindex=0\n        :focus-visible\n          outline-offset = \"2px\"\n        text \"Go\"\n",
+            ),
+            (
+                "text-decoration-style in :hover",
+                "component A\n  action go\n    let x = 0\n  view\n    column\n      view press=go role=\"button\" tabindex=0\n        :hover\n          text-decoration-style = \"wavy\"\n        text \"Go\"\n",
+            ),
+            (
+                "wavy/colored text-decoration shorthand in :checked",
+                "component A\n  state on = false\n  action go\n    on = not on\n  view\n    column\n      view press=go role=\"option\" aria-selected=on\n        :checked\n          text-decoration = \"underline wavy #ff0000 2px\"\n        text \"Go\"\n",
+            ),
+            (
+                "un-admitted row inside a style block applied via class=",
+                "style Ring\n  :focus-visible\n    outline = \"2px solid #ff0000\"\n\ncomponent A\n  action go\n    let x = 0\n  view\n    column\n      view class=Ring press=go role=\"button\" tabindex=0\n        text \"Go\"\n",
+            ),
+            (
+                "theme color token inside :focus-visible outline shorthand",
+                "theme\n  ring = \"#ff0000\"\n\ncomponent A\n  action go\n    let x = 0\n  view\n    column\n      view press=go role=\"button\" tabindex=0\n        :focus-visible\n          outline = \"2px solid ring\"\n        text \"Go\"\n",
+            ),
+            (
+                "theme length token inside :focus-visible outline shorthand",
+                "theme\n  gap = \"2px\"\n\ncomponent A\n  action go\n    let x = 0\n  view\n    column\n      view press=go role=\"button\" tabindex=0\n        :focus-visible\n          outline = \"gap solid AccentColor\"\n        text \"Go\"\n",
+            ),
+            (
+                "theme length token inside :hover text-decoration shorthand",
+                "theme\n  gap = \"2px\"\n\ncomponent A\n  action go\n    let x = 0\n  view\n    column\n      view press=go role=\"button\" tabindex=0\n        :hover\n          text-decoration = \"underline gap\"\n        text \"Go\"\n",
+            ),
+            (
+                "theme color token inside :hover text-decoration shorthand in a style block",
+                "theme\n  ring = \"#ff0000\"\n\nstyle Under\n  :hover\n    text-decoration = \"underline ring\"\n\ncomponent A\n  action go\n    let x = 0\n  view\n    column\n      view class=Under press=go role=\"button\" tabindex=0\n        text \"Go\"\n",
+            ),
+            (
+                "component param color token inside :focus-visible outline shorthand",
+                "component A\n  params\n    ring: color = \"#ff0000\"\n  action go\n    let x = 0\n  view\n    column\n      view press=go role=\"button\" tabindex=0\n        :focus-visible\n          outline = \"2px solid param.ring\"\n        text \"Go\"\n",
+            ),
+            (
+                "component param length token inside :hover text-decoration shorthand",
+                "component A\n  params\n    gap: length = \"2px\"\n  action go\n    let x = 0\n  view\n    column\n      view press=go role=\"button\" tabindex=0\n        :hover\n          text-decoration = \"underline param.gap\"\n        text \"Go\"\n",
+            ),
+            (
+                "bare outline=none does not override a class's :focus-visible solid outline",
+                "style Ring\n  :focus-visible\n    outline = \"2px solid #ff0000\"\n\ncomponent A\n  action go\n    let x = 0\n  view\n    column\n      view class=Ring outline=\"none\" press=go role=\"button\" tabindex=0\n        text \"Go\"\n",
+            ),
+        ] {
+            let err = crate::compile_terminal(src).unwrap_err();
+            assert_eq!(err.id, "terminal-refused", "{label}: {err}");
+        }
+
+        // Un-overridden class `terminal-length` still fails, including in a conditional class arm.
+        let unoverridden_len = "style Desktop\n  width = \"40px\"\n\nstyle Compact\n  width = \"12ch\"\n\ncomponent A\n  state wide = false\n  view\n    column class=(wide ? Desktop : Compact)\n      text \"Hi\"\n";
+        let err = crate::compile_terminal(unoverridden_len).unwrap_err();
+        assert_eq!(err.id, "terminal-length", "{err}");
+
+        // `none` and `unset` outlines in `:focus-visible`, plain `text-decoration="underline"`
+        // (and `text-decoration-line`), unused styles, and class rows overridden by the node
+        // (including conditional classes and per-side shorthand overrides) stay admitted.
+        let ok = "style Unused\n  width = \"40px\"\n  box-shadow = \"0 1px #000\"\n\nstyle Desktop\n  width = \"40px\"\n  padding-left = \"16px\"\n  margin = \"1lh 2px\"\n\nstyle Compact\n  width = \"10ch\"\n\nstyle Ring\n  :focus-visible\n    outline = \"2px solid #ff0000\"\n\nstyle Plain\n  :focus-visible\n    outline = \"none\"\n  :hover\n    text-decoration-line = \"underline\"\n\ncomponent A\n  state wide = false\n  action go\n    wide = not wide\n  view\n    column class=(wide ? Desktop : Compact) width=\"12ch\" padding=\"1ch\" margin-left=\"1ch\" margin-right=\"1ch\"\n      view class=Plain press=go role=\"button\" tabindex=0\n        text \"Go\"\n      view class=Ring press=go role=\"button\" tabindex=0\n        :focus-visible\n          outline = \"none\"\n        text \"Overridden\"\n      view press=go role=\"button\" tabindex=0\n        :focus-visible\n          outline = \"unset\"\n        :hover\n          text-decoration = \"underline\"\n        text \"Go2\"\n";
+        crate::compile_terminal(ok).expect("admitted terminal state-part rows compile");
+
+        // `compile_path_terminal` binds `app.forma` design tokens before terminal admission.
+        let dir = std::env::temp_dir().join(format!(
+            "exact-terminal-forma-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("app.json"), r#"{"forma":"app.forma"}"#).unwrap();
+        std::fs::write(
+            dir.join("app.forma"),
+            "forma term\n\ntheme\n  ring = #ff0000\n  gap = 2px\n",
+        )
+        .unwrap();
+        let entry = dir.join("terminal.contract");
+        std::fs::write(
+            &entry,
+            "component A\n  action go\n    let x = 0\n  view\n    column\n      view press=go role=\"button\" tabindex=0\n        :focus-visible\n          outline = \"gap solid ring\"\n        text \"Go\"\n",
+        )
+        .unwrap();
+        let errs = crate::compile_path_terminal(&entry).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            errs.iter().any(|e| e.id == "terminal-refused"),
+            "expected terminal-refused with app.forma tokens, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn conditional_none_arms_on_terminal_shorthands_admit_clears_and_refuse_non_defaults() {
+        let ok = r#"style Under
+  text-decoration = "underline"
+
+style Plain
+  font-weight = 400
+
+component A
+  state on = false
+  state alt = false
+  action flip
+    on = not on
+  view
+    column
+      text "Hi" text-decoration=(on ? "underline" : none)
+      text "Lo" text-decoration=(on ? none : "underline")
+      text "Cls" class=(on ? Under : Plain)
+      view press=flip role="option" aria-selected=on
+        :checked
+          text-decoration = (alt ? "underline" : none)
+        :disabled
+          text-decoration = (alt ? none : "line-through")
+        text "Item"
+"#;
+        crate::compile_terminal(ok).expect("none arms on admitted text-decoration shorthands");
+        // Bare `none` passes terminal admission without `terminal-refused` (lowering owns its type).
+        assert_eq!(
+            ids("component A\n  view\n    column\n      text \"Clear\" text-decoration=none\n"),
+            Vec::<String>::new()
+        );
+
+        for (label, src) in [
+            (
+                "wavy arm beside none",
+                "component A\n  state on = false\n  view\n    column\n      text \"Hi\" text-decoration=(on ? \"underline wavy\" : none)\n",
+            ),
+            (
+                "colored arm beside none",
+                "component A\n  state on = false\n  view\n    column\n      text \"Hi\" text-decoration=(on ? none : \"underline #ff0000\")\n",
+            ),
+            (
+                "thickness arm beside none in :checked",
+                "component A\n  state on = false\n  state alt = false\n  action flip\n    on = not on\n  view\n    column\n      view press=flip role=\"option\" aria-selected=on\n        :checked\n          text-decoration = (alt ? \"underline 2px\" : none)\n        text \"Item\"\n",
+            ),
+        ] {
+            let err = crate::compile_terminal(src).unwrap_err();
+            assert_eq!(err.id, "terminal-refused", "{label}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_state_part_that_never_holds_is_not_judged_and_a_bound_one_is() {
+        let row = |attrs: &str, part: &str| {
+            format!("style Red\n  {part}\n    text-decoration = \"underline red\"\n\ncomponent A\n  state on = false\n  action go\n    on = not on\n  view\n    column\n      view press=go role=\"option\" {attrs}\n        {part}\n          text-decoration = \"underline wavy\"\n        text \"Row\"\n      view class=Red press=go role=\"option\" {attrs}\n        text \"Styled\"\n")
+        };
+        // Unwritten (`lower-state-dead`) or written as a literal `false`, the state never holds.
+        for (attrs, part) in [
+            ("", ":checked"),
+            ("aria-selected=false", ":checked"),
+            ("aria-checked=\"false\"", ":checked"),
+            ("aria-pressed=\"mixed\"", ":checked"),
+            ("checked=false aria-selected=false", ":checked"),
+            ("aria-selected=on", ":disabled"),
+            ("disabled=false", ":disabled"),
+        ] {
+            assert_eq!(
+                ids(&row(attrs, part)),
+                Vec::<String>::new(),
+                "{attrs} {part}"
+            );
+        }
+        crate::compile_terminal(&row("aria-selected=false", ":checked"))
+            .expect("an unselected option's `:checked` rows are never drawn");
+        for (attrs, part) in [
+            ("aria-selected=on", ":checked"),
+            ("checked=false aria-selected=on", ":checked"),
+            ("aria-pressed=\"true\"", ":checked"),
+            ("disabled=on", ":disabled"),
+        ] {
+            assert_eq!(
+                ids(&row(attrs, part)),
+                ["terminal-refused", "terminal-refused"],
+                "{attrs} {part}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_state_that_always_holds_hides_the_rows_it_writes_over() {
+        let row = |class: &str, attrs: &str, own: &str| {
+            let class = if class.is_empty() {
+                String::new()
+            } else {
+                format!("class={class} ")
+            };
+            format!("style Off\n  :disabled\n    text-decoration = \"underline\"\n\nstyle Strike\n  :disabled\n    text-decoration = \"line-through\"\n\nstyle Pick\n  :checked\n    text-decoration = \"underline\"\n\nstyle Line\n  :disabled\n    text-decoration-line = \"underline\"\n\ncomponent A\n  state on = false\n  action go\n    on = not on\n  view\n    column\n      view {class}press=go role=\"checkbox\" {attrs}\n        {own}\n        text \"Row\"\n")
+        };
+        let wavy = "text-decoration-style = \"wavy\"";
+        let wavy_checked = ":checked\n          text-decoration-style = \"wavy\"";
+        let both = ":checked\n          text-decoration-style = \"wavy\"\n        :disabled\n          text-decoration = \"underline\"";
+        let fallback = "text-decoration-style = \"wavy\"\n        :disabled\n          text-decoration = (on ? \"underline\" : none)";
+        // `disabled ? D : (checked ? C : B)`: a literal `disabled=true` shows D's
+        // longhands, never C's or B's; a literal checked shows C's over B's.
+        for (class, attrs, own) in [
+            ("", "aria-checked=true disabled=true", both),
+            ("Off", "aria-checked=true disabled=true", wavy_checked),
+            ("Off", "aria-checked=true disabled=true", wavy),
+            ("Pick", "aria-checked=\"true\"", wavy),
+            ("(true ? Pick : none)", "aria-selected=true", wavy),
+            // Every arm writes over it.
+            ("(on ? Off : Strike)", "disabled=true", wavy),
+        ] {
+            let src = row(class, attrs, own);
+            assert_eq!(ids(&src), Vec::<String>::new(), "{class} {attrs} {own}");
+            crate::compile_terminal(&src).expect("a row written over is never drawn");
+        }
+        for (class, attrs, own) in [
+            // The state may not hold, so what it writes over shows.
+            ("", "aria-checked=true disabled=on", both),
+            ("Pick", "aria-checked=on", wavy),
+            // A choice of class may apply none of its rows, or an arm that
+            // writes over less.
+            (
+                "(on ? Off : none)",
+                "aria-checked=true disabled=true",
+                wavy_checked,
+            ),
+            ("(on ? Off : Line)", "disabled=true", wavy),
+            // A `none` arm keeps what it falls back to; a longhand writes only itself.
+            ("", "disabled=true", fallback),
+            ("Line", "disabled=true", wavy),
+        ] {
+            let src = row(class, attrs, own);
+            assert_eq!(ids(&src), ["terminal-refused"], "{class} {attrs} {own}");
+        }
+    }
+
+    #[test]
+    fn terminal_admission_follows_declaration_order_for_shorthand_resets() {
+        // `text-decoration="underline"` resets color/style/thickness to CSS initial defaults,
+        // so an earlier `text-decoration-color="red"` in the same part is overwritten.
+        let reset = r#"style ResetInStyle
+  :focus-visible
+    text-decoration-color = "red"
+    text-decoration = "underline"
+
+component A
+  action go
+    let x = 0
+  view
+    column
+      view press=go role="button" tabindex=0
+        :focus-visible
+          text-decoration-color = "red"
+          text-decoration = "underline"
+        text "Go"
+      view class=ResetInStyle press=go role="button" tabindex=0
+        text "Styled"
+"#;
+        crate::compile_terminal(reset)
+            .expect("later shorthand resetting color to currentcolor compiles");
+
+        // Reversing those declarations keeps `text-decoration-color="red"` surviving -> refused.
+        for (label, src) in [
+            (
+                "element reversed",
+                "component A\n  action go\n    let x = 0\n  view\n    column\n      view press=go role=\"button\" tabindex=0\n        :focus-visible\n          text-decoration = \"underline\"\n          text-decoration-color = \"red\"\n        text \"Go\"\n",
+            ),
+            (
+                "style block reversed",
+                "style BadOrder\n  :focus-visible\n    text-decoration = \"underline\"\n    text-decoration-color = \"red\"\n\ncomponent A\n  action go\n    let x = 0\n  view\n    column\n      view class=BadOrder press=go role=\"button\" tabindex=0\n        text \"Go\"\n",
+            ),
+            (
+                "checked none arm falls back to earlier color",
+                "component A\n  state on = true\n  state alt = false\n  action flip\n    on = not on\n  view\n    column\n      view press=flip role=\"option\" aria-selected=on text-decoration=\"underline\"\n        :checked\n          text-decoration-color = \"red\"\n          text-decoration = (alt ? \"underline\" : none)\n        text \"Row\"\n",
+            ),
+            (
+                "element checked none arm falls back to class color",
+                "style RedChecked\n  :checked\n    text-decoration-color = \"red\"\n\ncomponent A\n  state on = true\n  state alt = false\n  action flip\n    on = not on\n  view\n    column\n      view class=RedChecked press=flip role=\"option\" aria-selected=on text-decoration=\"underline\"\n        :checked\n          text-decoration = (alt ? \"underline\" : none)\n        text \"Row\"\n",
+            ),
+            (
+                "element checked same-attr none arm falls back to class shorthand color",
+                "style RedChecked\n  :checked\n    text-decoration = \"underline red\"\n\ncomponent A\n  state on = true\n  state alt = false\n  action flip\n    on = not on\n  view\n    column\n      view class=RedChecked press=flip role=\"option\" aria-selected=on text-decoration=\"underline\"\n        :checked\n          text-decoration = (alt ? \"underline\" : none)\n        text \"Row\"\n",
+            ),
+        ] {
+            let err = crate::compile_terminal(src).unwrap_err();
+            assert_eq!(err.id, "terminal-refused", "{label}: {err}");
         }
     }
 }

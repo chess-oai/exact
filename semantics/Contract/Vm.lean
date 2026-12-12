@@ -108,6 +108,19 @@ structure Frame where
   bound : Option Value := .none
   deriving Inhabited
 
+/-- One shared function body (`fns` table, LLP 1005 §1). -/
+structure FnRow where
+  arity : Nat
+  value : Bool := true
+  body : Code
+  deriving Repr, BEq, Inhabited
+
+/-- Maximum `fns` call nesting depth (`exact_plan::MAX_FN_DEPTH`, LLP 1005 §2). -/
+def maxFnDepth : Nat := 33
+
+/-- Default step fuel for one `CallFn` body. -/
+def defaultFnFuel : Nat := 1 <<< 22
+
 /-- Everything a body may read, by index, as the runner's `Env` holds it. -/
 structure Env where
   /-- Slots by index. `none`: an owned slot with no instance in force. -/
@@ -138,8 +151,12 @@ structure Env where
   mutationFailures : List (Option (String × String × String)) := []
   /-- The route table the router verbs read (the runner's `Routing`). -/
   routes : Route.Table := []
+  /-- Whether `go` follows web link semantics (`Program.web`). -/
+  web : Bool := false
   /-- The strings tables `t` reads (the plan's `locales`). -/
   strings : Format.Tables := []
+  /-- Shared function bodies (`fns` table, LLP 1005 §1). -/
+  fns : List FnRow := []
   deriving Inhabited
 
 /-- What a body asks for, in execution order. -/
@@ -188,7 +205,7 @@ abbrev Out := Except Trap Status
 /-- The semantics' environment for a roster call: only the clock and the
 route table are read. -/
 def callEnv (env : Env) : Contract.Env :=
-  { prog := { routes := env.routes, strings := env.strings }, slots := [], now := env.now }
+  { prog := { routes := env.routes, web := env.web, strings := env.strings }, slots := [], now := env.now }
 
 /-- Two numbers to one value (`Add`, `Lt`, …). -/
 def num2 (f : F64 → F64 → Value) (op : String) : Value → Value → Except Trap Value
@@ -259,6 +276,268 @@ def mutationFailureValue (env : Env) (k : Nat) : Value :=
   | Option.some (c, msg, why) => .some (.record "Failure" [.str (if why == "" then c else why), .str msg, .str why])
   | _ => .none
 
+
+/-- Run the instruction `i` at `m.pc` (in code of `size` instructions), using
+`callFn` for nested `CallFn` dispatch inside `evalFn`. Proved identical to
+`exec` on every opcode by `exec_eq_execWith`. -/
+def execWith (callFn : Nat → Nat → List Value → Effects → Except Trap (Value × Effects))
+    (size : Nat) (env : Env) (i : Instr) (m : Machine) : Out :=
+  let next (s : List Value) : Out := .ok (.run { m with pc := m.pc + 1, stack := s })
+  let push (v : Value) : Out := next (v :: m.stack)
+  match i with
+  | .num b => push (.num (F64.ofBits b))
+  | .bool b => push (.bool b)
+  | .str s => push (.str s)
+  | .none => push .none
+  | .unit => push .unit
+  | .some => do let (v, s) ← pop1 m.stack; next (.some v :: s)
+  | .loadSlot j =>
+    match env.slots[j]? with
+    | Option.none => .error .malformed
+    | Option.some Option.none => .error .badScope
+    | Option.some (Option.some v) => push v
+  | .loadDerive j =>
+    match env.derives[j]? with
+    | Option.none => .error .malformed
+    | Option.some Option.none => .error .pending
+    | Option.some (Option.some v) => push v
+  | .loadResource j =>
+    match env.resources[j]? with
+    | Option.none => .error .malformed
+    | Option.some Option.none => .error .pending
+    | Option.some (Option.some v) => push v
+  | .loadParam j =>
+    match env.params[j]? with
+    | Option.none => .error .badParam
+    | Option.some v => push v
+  | .loadItem d =>
+    match env.frames[d]?.bind (·.item) with
+    | Option.none => .error .badScope
+    | Option.some v => push v
+  | .loadIndex d =>
+    match env.frames[d]?.bind (·.index) with
+    | Option.none => .error .badScope
+    | Option.some k => push (.num (F64.ofNat k))
+  | .loadBound d =>
+    match env.frames[d]?.bind (·.bound) with
+    | Option.none => .error .badScope
+    | Option.some v => push v
+  | .field j => do
+    let (v, s) ← pop1 m.stack
+    match v with
+    | .record _ fs =>
+      match fs[j]? with
+      | Option.some w => next (w :: s)
+      | Option.none => .error .badField
+    | _ => .error (.typeMismatch "Field")
+  | .record shape n =>
+    match popN n m.stack with
+    | Option.some (fs, s) => next (.record shape fs :: s)
+    | Option.none => .error .stackUnderflow
+  | .list n =>
+    match popN n m.stack with
+    | Option.some (xs, s) => next (.list xs :: s)
+    | Option.none => .error .stackUnderflow
+  | .neg => do
+    let (v, s) ← pop1 m.stack
+    match v with
+    | .num x => next (.num (-x) :: s)
+    | _ => .error (.typeMismatch "Neg")
+  | .not => do
+    let (v, s) ← pop1 m.stack
+    match v with
+    | .bool b => next (.bool (!b) :: s)
+    | _ => .error (.typeMismatch "Not")
+  | .jump off => do
+    let t ← jumpTo size m.cbs (m.pc + 1 + off)
+    .ok (.run { m with pc := t })
+  | .jumpIfFalse off => do
+    let (v, s) ← pop1 m.stack
+    match v with
+    | .bool true => next s
+    | .bool false => do
+      let t ← jumpTo size m.cbs (m.pc + 1 + off)
+      .ok (.run { m with pc := t, stack := s })
+    | _ => .error (.typeMismatch "JumpIfFalse")
+  | .jumpIfNone off =>
+    match m.stack with
+    | .some _ :: _ => next m.stack
+    | .none :: _ => do
+      let t ← jumpTo size m.cbs (m.pc + 1 + off)
+      .ok (.run { m with pc := t })
+    | _ :: _ => .error (.typeMismatch "JumpIfNone")
+    | [] => .error .stackUnderflow
+  | .unwrap => do
+    let (v, s) ← pop1 m.stack
+    match v with
+    | .some w => next (w :: s)
+    | .none => .error .unwrapNone
+    | _ => .error (.typeMismatch "Unwrap")
+  | .call f n =>
+    match popN n m.stack with
+    | Option.none => .error .arity
+    | Option.some (args, s) =>
+      match stdlib (callEnv env) f args with
+      | .ok v => next (v :: s)
+      | .error e => .error (.call e)
+  | .storeSlot j =>
+    if !env.writable.contains j then .error .writeNotDeclared else do
+    let (v, s) ← pop1 m.stack
+    match env.owned[j]? with
+    | Option.none => .error .malformed
+    | Option.some false =>
+      .ok (.run { m with pc := m.pc + 1, stack := s,
+                         fx := { m.fx with writes := m.fx.writes ++ [(j, v)] } })
+    | Option.some true =>
+      match env.slots[j]? with
+      | Option.some (Option.some _) =>
+        .ok (.run { m with pc := m.pc + 1, stack := s,
+                           fx := { m.fx with rowWrites := m.fx.rowWrites ++ [(j, v)] } })
+      | _ => .error .badScope
+  | .command name n =>
+    match popN n m.stack with
+    | Option.none => .error .stackUnderflow
+    | Option.some (args, s) =>
+      .ok (.run { m with pc := m.pc + 1, stack := s,
+                         fx := { m.fx with commands := m.fx.commands ++ [(name, args)] } })
+  | .send k source n =>
+    match env.mutationSlots[k]? with
+    | Option.none => .error .malformed
+    | Option.some slot =>
+      if !env.writable.contains slot then .error .writeNotDeclared else
+      match popN n m.stack with
+      | Option.none => .error .stackUnderflow
+      | Option.some (args, s) =>
+        .ok (.run { m with pc := m.pc + 1, stack := s,
+                           fx := { m.fx with sends := m.fx.sends ++ [(k, source, args)] } })
+  | .refresh r =>
+    .ok (.run { m with pc := m.pc + 1, fx := { m.fx with refreshes := m.fx.refreshes ++ [r] } })
+  | .pendingResource r =>
+    match env.resources[r]? with
+    | Option.some (Option.some _) => push (.bool (env.pendingResources[r]?.getD false))
+    | _ => .error .pending
+  | .failedResource r =>
+    match env.resources[r]? with
+    | Option.some (Option.some _) => push (.bool (env.failedResources[r]?.getD false))
+    | _ => .error .pending
+  | .currentResource r =>
+    match env.resources[r]? with
+    | Option.some (Option.some _) => push (.bool (env.currentResources[r]?.getD false))
+    | _ => .error .pending
+  | .failureResource r =>
+    match env.resources[r]? with
+    | Option.some (Option.some _) => push (failureValue env r)
+    | _ => .error .pending
+  | .pendingMutation k => push (.bool (env.pendingMutations[k]?.getD false))
+  | .failedMutation k => push (.bool (env.mutationFailures[k]?.getD .none).isSome)
+  | .failureMutation k => push (mutationFailureValue env k)
+  | .pop => do let (_, s) ← pop1 m.stack; next s
+  | .bindLocal => do
+    let (v, s) ← pop1 m.stack
+    .ok (.run { m with pc := m.pc + 1, stack := s, locals := m.locals ++ [v] })
+  | .loadLocal j =>
+    match m.locals[j]? with
+    | Option.some v => push v
+    | Option.none => .error .badScope
+  | .dropLocal =>
+    match m.cbs with
+    | c :: _ =>
+      if m.locals.length ≤ c.base + 2 then .error .malformed
+      else .ok (.run { m with pc := m.pc + 1, locals := m.locals.dropLast })
+    | [] =>
+      if m.locals.isEmpty then .error .stackUnderflow
+      else .ok (.run { m with pc := m.pc + 1, locals := m.locals.dropLast })
+  | .ret =>
+    if !m.cbs.isEmpty then .error .malformed
+    else .ok (.done (m.stack.head?.getD .unit) m.fx)
+  | .nativeProps _ => .error (.unsupported "NativeProps")
+  | .callFn f base =>
+    match callFn f base m.locals m.fx with
+    | .ok (v, fx) => .ok (.run { m with pc := m.pc + 1, stack := v :: m.stack, fx })
+    | .error t => .error t
+  | .map off | .filter off =>
+    let stop := m.pc + 1 + off
+    if stop > size then .error .badJump else do
+    let (v, s) ← pop1 m.stack
+    match v with
+    | .list [] => do
+      let t ← jumpTo size m.cbs stop
+      .ok (.run { m with pc := t, stack := .list [] :: s })
+    | .list (x :: rest) =>
+      .ok (.run { m with
+        pc := m.pc + 1, stack := [], locals := m.locals ++ [x, .num (F64.ofNat 0)],
+        cbs := { filter := (match i with | .filter _ => true | _ => false),
+                 start := m.pc + 1, stop, cur := x, idx := 0, rest, out := [],
+                 base := m.locals.length, caller := s } :: m.cbs })
+    | _ => .error (.typeMismatch (match i with | .filter _ => "Filter" | _ => "Map"))
+  | .add | .sub | .mul | .div | .rem | .lt | .le | .gt | .ge | .eq | .ne | .concat => do
+    let (b, a, s) ← pop2 m.stack
+    let v ← binary i a b
+    next (v :: s)
+
+/-- A callback body's end: one value left and every local it bound
+dropped; keep the value (`map`) or the item (`filter`, on `true`), then
+run the next item or push the list. -/
+def bodyEnd (c : Callback) (cbs : List Callback) (m : Machine) : Out :=
+  match m.stack with
+  | [v] =>
+    if m.locals.length ≠ c.base + 2 then .error .malformed else do
+    let kept ← if c.filter then
+        match v with
+        | .bool true => pure [c.cur]
+        | .bool false => pure []
+        | _ => .error (.typeMismatch "Filter")
+      else pure [v]
+    let out := c.out ++ kept
+    let locals := m.locals.take c.base
+    match c.rest with
+    | x :: rest =>
+      .ok (.run { m with pc := c.start, stack := [],
+                         locals := locals ++ [x, .num (F64.ofNat (c.idx + 1))],
+                         cbs := { c with cur := x, idx := c.idx + 1, rest, out } :: cbs })
+    | [] => .ok (.run { m with pc := c.stop, stack := .list out :: c.caller, locals, cbs })
+  | _ => .error .malformed
+
+/-- One iteration of the runner's loop, using `callFn` for `CallFn`. -/
+def stepWith (callFn : Nat → Nat → List Value → Effects → Except Trap (Value × Effects))
+    (code : Code) (env : Env) (m : Machine) : Out :=
+  match m.cbs with
+  | c :: cbs => if c.stop = m.pc then bodyEnd c cbs m else
+    match code[m.pc]? with
+    | Option.some i => execWith callFn code.length env i m
+    | Option.none => .error .noResult
+  | [] =>
+    match code[m.pc]? with
+    | Option.some i => execWith callFn code.length env i m
+    | Option.none => .error .noResult
+
+/-- Run a `CallFn` body of `arity` locals, verifying that its `Return` leaves
+no leaked locals or extra stack entries. -/
+def runFnFrom (callFn : Nat → Nat → List Value → Effects → Except Trap (Value × Effects))
+    (code : Code) (env : Env) (arity : Nat) : Nat → Machine → Except Trap (Value × Effects)
+  | 0, _ => .error .outOfFuel
+  | n + 1, m =>
+    match stepWith callFn code env m with
+    | .error t => .error t
+    | .ok (.done v fx) =>
+      if m.locals.length == arity && m.stack.length ≤ 1 then .ok (v, fx)
+      else .error .malformed
+    | .ok (.run m') => runFnFrom callFn code env arity n m'
+
+/-- Execute `CallFn f base` with remaining call depth `depth`, optional
+callee-order bound `limit` (enforcing `f < limit`), caller locals, and effects. -/
+def evalFn : Nat → Option Nat → Env → Nat → Nat → List Value → Effects → Except Trap (Value × Effects)
+  | 0, _, _, _, _, _, _ => .error .malformed
+  | d + 1, limit, env, f, base, locals, fx =>
+    if limit.any (fun lim => f ≥ lim) then .error .malformed
+    else match env.fns[f]? with
+    | Option.none => .error .malformed
+    | Option.some row =>
+      if !row.value || base + row.arity > locals.length then .error .malformed
+      else
+        let win := (locals.drop base).take row.arity
+        let m0 : Machine := { pc := 0, stack := [], locals := win, cbs := [], fx }
+        runFnFrom (evalFn d (some f) env) row.body env row.arity defaultFnFuel m0
 
 /-- Run the instruction `i` at `m.pc` (in code of `size` instructions). -/
 def exec (size : Nat) (env : Env) (i : Instr) (m : Machine) : Out :=
@@ -431,7 +710,10 @@ def exec (size : Nat) (env : Env) (i : Instr) (m : Machine) : Out :=
     if !m.cbs.isEmpty then .error .malformed
     else .ok (.done (m.stack.head?.getD .unit) m.fx)
   | .nativeProps _ => .error (.unsupported "NativeProps")
-  | .callFn _ _ => .error .malformed
+  | .callFn f base =>
+    match evalFn maxFnDepth none env f base m.locals m.fx with
+    | .ok (v, fx) => .ok (.run { m with pc := m.pc + 1, stack := v :: m.stack, fx })
+    | .error t => .error t
   | .map off | .filter off =>
     let stop := m.pc + 1 + off
     if stop > size then .error .badJump else do
@@ -452,28 +734,9 @@ def exec (size : Nat) (env : Env) (i : Instr) (m : Machine) : Out :=
     let v ← binary i a b
     next (v :: s)
 
-/-- A callback body's end: one value left and every local it bound
-dropped; keep the value (`map`) or the item (`filter`, on `true`), then
-run the next item or push the list. -/
-def bodyEnd (c : Callback) (cbs : List Callback) (m : Machine) : Out :=
-  match m.stack with
-  | [v] =>
-    if m.locals.length ≠ c.base + 2 then .error .malformed else do
-    let kept ← if c.filter then
-        match v with
-        | .bool true => pure [c.cur]
-        | .bool false => pure []
-        | _ => .error (.typeMismatch "Filter")
-      else pure [v]
-    let out := c.out ++ kept
-    let locals := m.locals.take c.base
-    match c.rest with
-    | x :: rest =>
-      .ok (.run { m with pc := c.start, stack := [],
-                         locals := locals ++ [x, .num (F64.ofNat (c.idx + 1))],
-                         cbs := { c with cur := x, idx := c.idx + 1, rest, out } :: cbs })
-    | [] => .ok (.run { m with pc := c.stop, stack := .list out :: c.caller, locals, cbs })
-  | _ => .error .malformed
+theorem exec_eq_execWith (size : Nat) (env : Env) (i : Instr) (m : Machine) :
+    exec size env i m = execWith (evalFn maxFnDepth none env) size env i m := by
+  cases i <;> rfl
 
 /-- One iteration of the runner's loop. -/
 def step (code : Code) (env : Env) (m : Machine) : Out :=

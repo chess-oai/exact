@@ -743,6 +743,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         parent_size: Size { width: container_border_box.width - padding_box_inset.horizontal_axis_sum(), height: 0.0 },
         reversed: Point { x: direction.is_rtl(), y: false },
         padding,
+        inflow: Default::default(),
     };
 
     // Position in-flow children (stored in items vector)
@@ -787,6 +788,10 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         {
             item_overflow_rect = item_overflow_rect.union(overflow_contribution);
         }
+    }
+    #[cfg(feature = "content_size")]
+    if is_scroll_container {
+        tree.set_inflow_bounds(node, overflow_container.inflow.get());
     }
 
     // Position hidden and absolutely positioned children

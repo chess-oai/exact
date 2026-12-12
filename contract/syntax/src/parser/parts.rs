@@ -5,7 +5,8 @@
 //! Each declaration is carried as an attribute named for the part and the
 //! property (`::placeholder color`, [`part_attr`]), so a class's and the
 //! node's merge as any row does and the node's own wins. Lowering admits a
-//! placeholder's `color` and a backdrop's `background-color` alone, and on a
+//! placeholder's `color`, a backdrop's `background-color` and
+//! `backdrop-filter`, and on a
 //! route `::view-transition-new`'s and `::view-transition-old`'s `animation`
 //! alone (LLP 1013.001 D1).
 
@@ -33,6 +34,7 @@ impl Parser {
                     describe(self.peek_kind())
                 ),
                 span,
+                related: Vec::new(),
             });
         };
         let span = Span {
@@ -49,7 +51,7 @@ impl Parser {
                 "`{part}` has no generated box in Contract: write what it would show as a child (a `text`, an `image`), which every host lays out, draws and reads aloud"
             )),
             _ => Some(format!(
-                "`{part}` is not a part Contract has; it has `::placeholder` (its `color`), on an `input` or a `textarea`, `::backdrop` (its `background-color`), on a `dialog`, and `::view-transition-new` and `::view-transition-old` (their `animation`), on a route"
+                "`{part}` is not a part Contract has; it has `::placeholder` (its `color`), on an `input` or a `textarea`, `::backdrop` (its `background-color` and `backdrop-filter`), on a `dialog`, and `::view-transition-new` and `::view-transition-old` (their `animation`), on a route"
             )),
         };
         if let Some(message) = refusal {
@@ -57,6 +59,7 @@ impl Parser {
                 id: "syntax-part",
                 message,
                 span,
+                related: Vec::new(),
             });
         }
         self.newline()?;
@@ -84,6 +87,7 @@ impl Parser {
                     }
                 ),
                 span,
+                related: Vec::new(),
             });
         }
         for a in declared {
@@ -93,6 +97,7 @@ impl Parser {
                     id: "syntax-duplicate-attr",
                     message: format!("`{}` appears twice in `{part}` of {owner}", a.name),
                     span: a.span,
+                    related: Vec::new(),
                 });
             }
             attrs.push(Attr { name, ..a });

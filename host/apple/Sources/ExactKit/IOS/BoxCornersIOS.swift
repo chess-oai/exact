@@ -5,18 +5,29 @@ extension NodeView {
     /// Paints the box's fill on a sublayer inside `box`, masking to differing radii (`shaped`) or
     /// confining the fill away from an ancestor-cover strip so `layer.backgroundColor` paints nothing there.
     func applyBoxFill(_ color: CGColor?, in box: CGRect, cornerRadius: CGFloat, maskedCorners: CACornerMask,
-                      cornerCurve: CALayerCornerCurve, shaped: Bool) {
+                      cornerCurve: CALayerCornerCurve, shaped: Bool, animateGeometry: Bool = false) {
         guard let color else {
             boxFill?.removeFromSuperlayer()
             boxFill = nil
             return
         }
-        let fill = boxFill ?? CALayer()
-        if boxFill == nil {
+        let fill = (boxFill as? BoxPartLayer) ?? BoxPartLayer()
+        let mounted = fill.superlayer === layer
+        if !mounted {
+            boxFill?.removeFromSuperlayer()
             boxFill = fill
             insertBoxSublayer(fill)
         }
-        if fill.frame != box { fill.frame = box }
+        if fill.frame != box {
+            if mounted && animateGeometry && !shaped {
+                CATransaction.begin()
+                CATransaction.setDisableActions(false)
+                fill.frame = box
+                CATransaction.commit()
+            } else {
+                fill.frame = box
+            }
+        }
         if fill.backgroundColor != color { fill.backgroundColor = color }
         if shaped {
             let mask = (fill.mask as? CAShapeLayer) ?? CAShapeLayer()

@@ -107,6 +107,23 @@ final class IframeEmbedTests: XCTestCase {
         wait(for: [pressed], timeout: 5)
     }
 
+    /// A frame whose create op already clips it with rounded corners and gives it an outward
+    /// focus ring has its clip box before its web view: the page is made inside that box,
+    /// so it never paints into the corners (`embedPlatformView`).
+    func testAFrameMadeClippedWithAFocusRingMakesItsPageInsideTheClip() throws {
+        let session = try session("frame-made-clipped")
+        mount(session, ["src": ""], style: [
+            "overflow_x": "hidden", "overflow_y": "hidden", "border_radius": 20,
+            "looks": ["focus_visible": ["outline_style": "solid", "outline_width": 2, "outline_color": [255, 0, 0, 255]]],
+        ])
+        let node = try XCTUnwrap(session.presenter.views[7001])
+        until(5) { node.web != nil }
+        let web = try XCTUnwrap(node.web)
+        let box = try XCTUnwrap(node.clipBox, "the ring leaves the clip to a box")
+        XCTAssertFalse(node.clipsToBounds)
+        XCTAssertTrue(web.isDescendant(of: box), "the page is clipped")
+    }
+
     func testEmptySourcesLoadBlankAndPathlessSourcesShowMissingFiles() throws {
         let session = try session("frame-empty-source")
         let sources: [String?] = ["", "#", "?", "#missing.html", "?missing.html", "", nil]

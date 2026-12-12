@@ -25,6 +25,7 @@ impl Walk<'_, '_> {
             scrollbar_cover: self.scrollbar_cover,
             scroll_grids: self.scroll_grids.clone(),
             hit_space: None,
+            played: Default::default(),
             field_clip: None,
             in_drag_transform: false,
             boxes: Vec::new(),
@@ -83,11 +84,11 @@ impl Painter {
                 .node_by_key(ghost.wrapper)
                 .is_some_and(|wrapper| !self.has_separate_pass(wrapper.id))
         });
+        if !self.routing() {
+            painter.stage.skip.clone_from(&self.stage.skip);
+        }
         if self.has_native_output() {
             painter.apart_pass_roots.clone_from(&self.apart_pass_roots);
-            if !self.routing() {
-                painter.apart_pass_roots.extend(&self.stage.skip);
-            }
             painter
                 .apart_pass_roots
                 .extend(self.split.as_ref().and_then(|split| split.placeholder));

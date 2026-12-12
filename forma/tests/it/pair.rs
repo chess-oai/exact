@@ -164,10 +164,15 @@ fn renaming_a_paired_background_renames_it_in_pair() {
 #[test]
 fn a_type_token_in_px_is_warned_of() {
     let folding = check(
-        "forma t\n\ntheme\n  type.fixed = 14px/18px system-ui\n  type.body = -exact-body/1.35\n  type.rem = 1.25rem\n    \n",
+        "forma t\n\ntheme\n  type.fixed = 14px/18px system-ui\n  type.body = -exact-body/1.35\n  type.rem = 1.25rem\n  type.section: type = max(23px, 1.3529rem)/1.2174 \"Some Family\"\n  type.capped: type = min(-exact-subheadline, 31px)/1.2 system-ui\n  type.folded = max(16px, 23px)/1.2 system-ui\n  type.remfold = max(1rem, 1.5rem)/1.2 system-ui\n",
         &vocab(),
     )
     .unwrap();
     let ids: Vec<(&str, u32)> = folding.warnings.iter().map(|w| (w.id, w.line)).collect();
-    assert_eq!(ids, [("forma-type-fixed", 4)], "{:?}", folding.warnings);
+    assert_eq!(
+        ids,
+        [("forma-type-fixed", 4), ("forma-type-fixed", 9)],
+        "{:?}",
+        folding.warnings
+    );
 }

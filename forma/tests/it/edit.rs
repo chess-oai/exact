@@ -813,7 +813,7 @@ fn replacing_an_axis_or_renaming_a_referrer_keeps_its_diagnostic() {
 }
 
 #[test]
-fn a_rename_explains_why_the_old_conditions_must_be_unset_first() {
+fn a_rename_checks_against_the_final_modes() {
     let src = "forma t\naxes\n  old = off | on | c | d | e | f | g | h\ntheme\n  ink = #111111\n    when old=on: #222222\n";
     let remove = Op::RemoveAxis { name: "old".into() };
     let new_axis = "n".repeat(940);
@@ -839,45 +839,40 @@ fn a_rename_explains_why_the_old_conditions_must_be_unset_first() {
         name: name.into(),
         when: conds(&[("old", "on")]),
     };
-    let ops = [
+    // Removing an 8-value axis, adding a 9-value axis, renaming a token, and
+    // unsetting its old condition checks against the final 9 tuples (and with
+    // no intermediate ambiguity) rather than 72 intermediate tuples.
+    let rename_then_unset = [
         remove.clone(),
         add.clone(),
         branch.clone(),
         rename.clone(),
         unset("paint"),
     ];
-    for (src, id, reason) in [
-        (src.to_owned(), "forma-tuples", "72 tuples"),
-        (
-            src.replace(" | c | d | e | f | g | h", ""),
-            "forma-when-ambiguous",
-            "both hold",
-        ),
-    ] {
-        let errors = apply_all(&src, &ops, &vocab()).unwrap_err();
-        let error = errors.iter().find(|e| e.id == id).unwrap();
-        assert!(error.message.contains(reason), "{error}");
-        if id == "forma-tuples" {
-            assert!(error.message.contains("limit of 64"), "{error}");
-        }
-        assert!(
-            error
-                .message
-                .contains("Unset the removed axis's conditions before the rename"),
-            "{error}"
-        );
-        apply_all(
-            &src,
-            &[
-                unset("ink"),
-                remove.clone(),
-                add.clone(),
-                branch.clone(),
-                rename.clone(),
-            ],
+    let unset_then_rename = [
+        unset("ink"),
+        remove.clone(),
+        add.clone(),
+        branch.clone(),
+        rename.clone(),
+    ];
+    for case in [src.to_owned(), src.replace(" | c | d | e | f | g | h", "")] {
+        let a = apply_all(&case, &rename_then_unset, &vocab()).unwrap();
+        let b = apply_all(&case, &unset_then_rename, &vocab()).unwrap();
+        assert_eq!(a.text, b.text);
+        // Omitting the unset still refuses with the surviving condition diagnostic.
+        let dangling = apply_all(
+            &case,
+            &[remove.clone(), add.clone(), branch.clone(), rename.clone()],
             &vocab(),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            dangling
+                .iter()
+                .any(|e| e.message.contains("paint") && e.message.contains("when old=on")),
+            "{dangling:?}"
+        );
     }
 }
 
@@ -897,9 +892,13 @@ fn axis_removal_checks_parameter_conditions_and_the_last_value() {
         axis: "other".into(),
         value: "one".into(),
     };
-    assert!(apply(src, &last, &vocab()).unwrap_err()[0]
+    let last_errors = apply(src, &last, &vocab()).unwrap_err();
+    assert_eq!(last_errors.len(), 2, "{last_errors:?}");
+    assert!(last_errors[0].message.contains("use `remove-axis`"));
+    assert_eq!(last_errors[1].line, 7);
+    assert!(last_errors[1]
         .message
-        .contains("use `remove-axis`"));
+        .contains("param `Card.fill` still uses `when other=one tone=deep`"));
     // Only the host's scheme can appear in an axis's under clause.
     let bad = src.replace("other = one", "other = one under tone=deep");
     let errors = apply(&bad, &remove, &vocab()).unwrap_err();

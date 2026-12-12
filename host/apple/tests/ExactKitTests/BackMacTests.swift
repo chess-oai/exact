@@ -1368,6 +1368,119 @@ final class BackSessionMacTests: XCTestCase {
         XCTAssertFalse(bar.performKeyEquivalent(with: arrow(123, .command)))
         XCTAssertEqual(try text("url"), "/v/1")
     }
+
+    /// A navigation root with `navigationHistory="none"` withholds Back and
+    /// Forward from the window's toolbar too: a multi-route stack installs no
+    /// toolbar of its own (at root or pushed), a route header's toolbar adds
+    /// no disabled Back chevron, and once a bar is held for history, changing
+    /// `navigationHistory` updates the slot (even under a cover) while keeping
+    /// the toolbar attached.
+    func testNavigationHistoryNoneWithholdsToolbarAndBackChevron() throws {
+        _ = NSApplication.shared
+        let source = """
+        routes nav
+          home "/"
+            other "/other"
+            cover "/cover"
+
+        component App
+          state ways = "none"
+          action pushTo(u: string)
+            nav = push(nav, u)
+          action offer(w: string)
+            ways = w
+          view
+            main navigationKey=`${top(nav).id}` navigationBack="" navigationHistory=ways width="100%" height="100%"
+              for e in stack(nav) key=e.id
+                column navigationKey=`${e.id}` navigationPresentation=(e.url == "/cover" ? "fullscreen" : "") position="absolute" inset=0
+                  text e.url
+                  button press=pushTo("/other") testId=`push-${e.id}`
+                    text "Other"
+                  button press=pushTo("/cover") testId=`cover-${e.id}`
+                    text "Cover"
+                  for w in ["back forward", "back", "forward", "none"] key=w
+                    button press=offer(w) testId=`${w}-${e.id}`
+                      text w
+
+        """
+        let session = ExactApp.shared.makeSession()
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(plan: try plan(source), size: CGSize(width: 400, height: 300)).error)
+        let view = ExactView(session: session), p = session.presenter
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = view
+        let press = { (prefix: String) throws in
+            let key = try XCTUnwrap(p.navigationHost.root?.node.props["navigationKey"])
+            p.press(try XCTUnwrap(p.views.values.first { $0.props["testId"] == "\(prefix)-\(key)" }).id)
+        }
+        XCTAssertTrue(view.attachWindowToolbar(to: window))
+        XCTAssertFalse(p.navigationHost.oneLocation); XCTAssertFalse(p.navigationHost.backPossible); XCTAssertFalse(p.navigationHost.backInToolbar)
+        XCTAssertNil(window.toolbar, "navigationHistory=none installs no toolbar at root")
+        try press("push")
+        XCTAssertNotNil(p.navigationHost.pushedRoute); XCTAssertFalse(p.navigationHost.backPossible)
+        XCTAssertNil(window.toolbar, "navigationHistory=none installs no toolbar on a pushed route")
+        // Offering history installs the bar and its back/forward group; Forward alone keeps it while ahead.
+        try press("back forward")
+        let toolbar = try XCTUnwrap(window.toolbar)
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
+        XCTAssertTrue(p.toolbar.backEnabled); XCTAssertFalse(p.toolbar.forwardEnabled)
+        XCTAssertTrue(p.navigationHost.goBack())
+        try press("forward")
+        XCTAssertFalse(p.navigationHost.backPossible); XCTAssertTrue(p.navigationHost.forwardPossible)
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
+        XCTAssertFalse(p.toolbar.backEnabled); XCTAssertTrue(p.toolbar.forwardEnabled)
+        // Withholding history again drops the chevron while keeping the already-held toolbar attached.
+        try press("none")
+        XCTAssertTrue(window.toolbar === toolbar)
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [])
+        try press("back")
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.backIdentifier])
+        XCTAssertFalse(p.toolbar.backEnabled)
+        // Under a fullscreen cover, switching to "none" drops the slot rather than swapping to a disabled Back.
+        try press("back forward"); try press("cover")
+        XCTAssertTrue(p.navigationHost.covered)
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [WindowToolbarHost.historyIdentifier])
+        try press("none")
+        XCTAssertTrue(window.toolbar === toolbar)
+        XCTAssertEqual(toolbar.items.map(\.itemIdentifier), [])
+        view.detachWindowToolbar()
+
+        // A route header still projects its own toolbar without adding a disabled Back chevron.
+        let headerSource = """
+        routes nav
+          home "/"
+            other "/other"
+
+        component App
+          action noop
+            nav = nav
+          view
+            main navigationKey=`${top(nav).id}` navigationBack="" navigationHistory="none" width="100%" height="100%"
+              for e in stack(nav) key=e.id
+                column navigationKey=`${e.id}` position="absolute" inset=0
+                  header display="flex" align-items="center"
+                    text "Home" role="heading"
+                    button press=noop testId="add" aria-label="Add"
+                      image "symbol:add"
+
+        """
+        let hSession = ExactApp.shared.makeSession()
+        defer { hSession.destroy() }
+        XCTAssertNil(hSession.boot(plan: try plan(headerSource), size: CGSize(width: 400, height: 300)).error)
+        let hView = ExactView(session: hSession), hWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                                                                      styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        hWindow.isReleasedWhenClosed = false
+        defer { hWindow.close() }
+        hWindow.contentView = hView
+        XCTAssertTrue(hView.attachWindowToolbar(to: hWindow))
+        let headerIds = try XCTUnwrap(hWindow.toolbar).items.map(\.itemIdentifier)
+        XCTAssertEqual(headerIds.count, 1)
+        XCTAssertFalse(headerIds.contains(WindowToolbarHost.backIdentifier)); XCTAssertFalse(headerIds.contains(WindowToolbarHost.historyIdentifier))
+        hView.detachWindowToolbar()
+    }
 }
 extension WindowToolbarHost {
     /// Whether the bar's Back goes: Back alone, or the back/forward group's Back.

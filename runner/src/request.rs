@@ -104,6 +104,9 @@ pub struct Request {
     /// Executor-local continuation token, not an HTTP request. The browser
     /// drains its module's microtasks; native hosts take source-owned worker work.
     pub continuation: Option<u64>,
+    /// An executor handoff that runs the source's turn.
+    #[doc(hidden)]
+    pub source_turn: bool,
     /// Maximum retained reply bytes for a lane-1 handoff continuation
     /// (`Request::independent`, LLP 1162 D1); `None` keeps the continuation ordered.
     pub independent_continuation: Option<u32>,
@@ -160,9 +163,13 @@ pub struct Request {
     pub long_poll: Option<Box<LongPoll>>,
     /// A deadline for the whole exchange, in milliseconds: headers and body.
     /// The host cancels the request when it passes and replies
-    /// [`FailureKind::Timeout`]. `None` keeps the host's own limits (on Apple,
-    /// URLSession's 60-second idle timeout). A stream takes none, except an upload.
-    /// Set by TypeScript's `fetch(url, {exactTimeout})` and [`Request::timeout`].
+    /// [`FailureKind::Timeout`]. A request the runner lets go before its
+    /// deadline gets no outcome, so no `Timeout` reaches
+    /// [`super::DataSource::parse`]; [`super::DataSource::forgotten`] tells
+    /// the source it ended. `None` keeps the host's own limits (on Apple,
+    /// URLSession's 60-second idle timeout). A stream takes none, except an
+    /// upload. Set by TypeScript's `fetch(url, {exactTimeout})` and
+    /// [`Request::timeout`].
     pub timeout_ms: Option<u32>,
     /// A WebSocket stream ends, as [`FailureKind::Timeout`], when nothing
     /// has arrived on it for this long, in milliseconds (LLP 1016.000 D11):
@@ -325,6 +332,7 @@ impl Request {
                 max_response_bytes: 1 << 20,
             },
             continuation: None,
+            source_turn: false,
             independent_continuation: None,
             fetch_body_pull: None,
             local: false,
@@ -405,25 +413,6 @@ impl Request {
             && self.storage.is_none()
             && self.surface.is_none()
     }
-    /// Whether the request may change something at its server: an `http:`
-    /// or `https:` request whose method is not safe (RFC 9110 §9.2.1), and
-    /// no stream, socket, long poll or held request. One its answer lets go
-    /// runs to its end (LLP 1146 D2): cancelling it would not undo it.
-    pub fn has_effects(&self) -> bool {
-        let url = self.url.get(..8).unwrap_or(&self.url).to_ascii_lowercase();
-        (url.starts_with("http://") || url.starts_with("https://"))
-            && !matches!(
-                self.method.to_ascii_uppercase().as_str(),
-                "GET" | "HEAD" | "OPTIONS" | "TRACE"
-            )
-            && self.continuation.is_none()
-            && self.storage.is_none()
-            && self.surface.is_none()
-            && !self.stream
-            && !self.socket
-            && self.long_poll.is_none()
-            && !self.is_held()
-    }
     /// Native ordered lane is mandatory for storage and default continuations,
     /// even when an invalid HTTP annotation will cause their admission to refuse.
     /// An independent handoff continuation (`Request::independent`) leaves lane 0.
@@ -478,6 +467,7 @@ impl Request {
             module: None,
             http: HttpScheduling::Ordered,
             continuation: None,
+            source_turn: false,
             independent_continuation: None,
             fetch_body_pull: None,
             local: false,
@@ -532,6 +522,7 @@ impl Request {
             module: None,
             http: HttpScheduling::Ordered,
             continuation: None,
+            source_turn: false,
             independent_continuation: None,
             fetch_body_pull: None,
             local: false,
@@ -728,6 +719,9 @@ impl Request {
     }
 
     /// With a deadline for the whole exchange (see [`Request::timeout_ms`]).
+    /// A request the runner lets go before its deadline gets no outcome, so no
+    /// `Timeout` reaches [`super::DataSource::parse`];
+    /// [`super::DataSource::forgotten`] tells the source it ended.
     pub fn timeout(mut self, ms: u32) -> Self {
         self.timeout_ms = Some(ms);
         self

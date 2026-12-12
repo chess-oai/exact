@@ -243,10 +243,11 @@ fn the_lookup_needs_its_grant_line() {
 }
 
 /// Play's flows exist on Android alone, and the store page on the stores'
-/// targets: elsewhere each send fails `NotSupportedError` before any sheet,
-/// and the status, answered by the declared default, is `unknown` (§7).
+/// targets: elsewhere `startStoreUpdate` fails `NotSupportedError` before any
+/// sheet, the answerless sends do nothing and note once in the journal, and
+/// the status, answered by the declared default, is `unknown` (§7, LLP 1133.004 D5).
 #[test]
-fn the_targets_with_no_store_refuse_by_name() {
+fn the_targets_with_no_store_answer_absence_by_name() {
     for target in ["web", "linux", "windows", "ios", "macos"] {
         let (_app, mut r, calls) = boot("absent", target, LOOKUP, false);
         let mut parked = Vec::new();
@@ -257,18 +258,23 @@ fn the_targets_with_no_store_refuse_by_name() {
         assert!(r.device_holds().is_empty(), "{target}: {}", logs(&r));
         assert!(calls.lock().unwrap().is_empty(), "{target}");
         let said = logs(&r);
+        let complete_note =
+            format!("completeStoreUpdate: not supported on {target}, where each call does nothing");
         assert!(
             said.contains("startStoreUpdate#@exact/store-update/android: NotSupportedError")
-                && said.contains("completeStoreUpdate: refused: NotSupportedError"),
+                && said.matches(&complete_note).count() == 1
+                && !said.contains("completeStoreUpdate: refused"),
             "{target}: {said}"
         );
         if ["web", "linux", "windows"].contains(&target) {
             r.act("open", Vec::new()).unwrap();
             pump(&mut r, &mut parked);
+            let open_note =
+                format!("openStorePage: not supported on {target}, where each call does nothing");
+            let said = logs(&r);
             assert!(
-                logs(&r).contains("openStorePage: refused: NotSupportedError"),
-                "{target}: {}",
-                logs(&r)
+                said.matches(&open_note).count() == 1 && !said.contains("openStorePage: refused"),
+                "{target}: {said}"
             );
             // available, updateAvailability: false, unknown.
             let status = format!("{:?}", r.resource("store"));

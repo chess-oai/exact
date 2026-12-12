@@ -1,0 +1,133 @@
+// LLP 1127 D1 ("A third column", #3502):
+// Three-column split fixture: Dashboard (root, 260) -> Work List (middle, 300) -> Detail -> Notes,
+// plus a direct non-middle sidebar destination (Settings) and a modal edit sheet.
+routes nav
+  dashboard "/"
+    work "/work/:area"
+      detail "/work/:area/:id"
+        notes "/work/:area/:id/notes"
+        edit "/work/:area/:id/edit"
+    settings "/settings"
+
+component App
+  state restoreNone = false
+  state workHasBack = true
+  state detailHasBack = true
+  state refuseDetailBack = false
+  state detailBacks = 0
+  state workBacks = 0
+  action follow(url: string)
+    if url == "/settings" or url == "/work/hvac" or url == "/work/plumbing"
+      nav = open(nav, url)
+    else if top(nav).name == "detail"
+      nav = replace(nav, url)
+    else
+      nav = go(nav, url)
+  action openOrder(area: string, id: string)
+    if top(nav).name == "detail"
+      nav = replace(nav, path("detail", area, id))
+    else
+      nav = push(nav, path("detail", area, id))
+  action openNotes(area: string, id: string)
+    nav = push(nav, path("notes", area, id))
+  action openEdit(area: string, id: string)
+    nav = push(nav, path("edit", area, id))
+  action backWork
+    workBacks = workBacks + 1
+    nav = back(nav)
+  action backDetail
+    detailBacks = detailBacks + 1
+    if not refuseDetailBack
+      nav = back(nav)
+  action backPlain
+    nav = back(nav)
+  action toggleRestore
+    restoreNone = not restoreNone
+  action toggleWorkBack
+    workHasBack = not workHasBack
+  action toggleDetailBack
+    detailHasBack = not detailHasBack
+  action toggleRefuseDetailBack
+    refuseDetailBack = not refuseDetailBack
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow testId="app" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "dashboard"
+          column navigationKey=`${e.id}` navigationSplit="260" navigationSplitRestore=(restoreNone ? "none" : "auto") testId="route-dash" position="absolute" inset=0 display="flex" flex-direction="column"
+            header
+              text "Dashboard" role="heading" aria-level=1
+            row gap=8 padding="4px 16px"
+              button press=toggleRestore testId="toggle-restore"
+                text (restoreNone ? "Restore:none" : "Restore:auto")
+              button press=toggleWorkBack testId="toggle-work-back"
+                text (workHasBack ? "WBack:on" : "WBack:off")
+              button press=toggleDetailBack testId="toggle-detail-back"
+                text (detailHasBack ? "DBack:on" : "DBack:off")
+              button press=toggleRefuseDetailBack testId="toggle-refuse-detail"
+                text (refuseDetailBack ? "Refuse:on" : "Refuse:off")
+            list appearance="auto" listStyle="sidebar" testId="dash-list" flex=1 min-height=0
+              section
+                header
+                  text `flags:${workHasBack ? 1 : 0}:${detailHasBack ? 1 : 0}` testId="flags-status"
+                link href="/work/hvac" testId="area-hvac"
+                  text "HVAC"
+                link href="/work/plumbing" testId="area-plumbing"
+                  text "Plumbing"
+                link href="/settings" testId="area-settings"
+                  text "Settings"
+            column navigationSplit="placeholder" testId="dash-placeholder" flex=1 align-items="center" justify-content="center" padding=16
+              text "Select an area" testId="dash-placeholder-text"
+        else if e.name == "work"
+          column navigationKey=`${e.id}` navigationSplit="300" testId=`route-work-${e.params.area}` position="absolute" inset=0 display="flex" flex-direction="column"
+            header
+              text `Work ${e.params.area}` role="heading" aria-level=2
+              if workHasBack
+                button id="back" press=backWork testId="back-work"
+                  text "Dashboard"
+            list appearance="auto" testId=`work-list-${e.params.area}` flex=1 min-height=0
+              section
+                header
+                  text `workBacks:${workBacks}` testId="work-backs-count"
+                link href=path("detail", e.params.area, "1") testId=`order-${e.params.area}-1`
+                  text "Order 1"
+                link href=path("detail", e.params.area, "2") testId=`order-${e.params.area}-2`
+                  text "Order 2"
+                button press=openOrder(e.params.area, "3") testId=`order-${e.params.area}-3`
+                  text "Order 3"
+            column navigationSplit="placeholder" testId=`work-placeholder-${e.params.area}` flex=1 align-items="center" justify-content="center" padding=16
+              text `Select ${e.params.area} order` testId="work-placeholder-text"
+        else if e.name == "detail"
+          column navigationKey=`${e.id}` testId=`route-detail-${e.params.area}-${e.params.id}` position="absolute" inset=0 display="flex" flex-direction="column" gap=8 padding=16
+            header
+              text `Order ${e.params.id}` role="heading" aria-level=2
+              if detailHasBack
+                button id="back" press=backDetail testId="back-detail"
+                  text "Work"
+            text `detailBacks:${detailBacks}` testId="detail-backs-count"
+            button press=openNotes(e.params.area, e.params.id) testId="open-notes"
+              text "Notes"
+            button press=openEdit(e.params.area, e.params.id) testId="open-edit"
+              text "Edit"
+            button press=toggleRefuseDetailBack testId="detail-toggle-refuse"
+              text (refuseDetailBack ? "Refuse:on" : "Refuse:off")
+        else if e.name == "notes"
+          column navigationKey=`${e.id}` testId=`route-notes-${e.params.id}` position="absolute" inset=0 display="flex" flex-direction="column" padding=16
+            header
+              text `Notes ${e.params.id}` role="heading" aria-level=2
+              button id="back" press=backPlain testId="back-notes"
+                text "Order"
+            text `Notes for ${e.params.id}`
+        else if e.name == "edit"
+          column navigationKey=`${e.id}` navigationPresentation="modal" testId=`route-edit-${e.params.id}` position="absolute" inset=0 display="flex" flex-direction="column" padding=16
+            header
+              text `Edit ${e.params.id}` role="heading" aria-level=2
+              button id="back" press=backPlain testId="close-edit"
+                text "Close"
+            text "Editing order"
+        else if e.name == "settings"
+          column navigationKey=`${e.id}` testId="route-settings" position="absolute" inset=0 display="flex" flex-direction="column" padding=16
+            header
+              text "Settings" role="heading" aria-level=2
+              button id="back" press=backPlain testId="back-settings"
+                text "Dashboard"
+            text "App settings"

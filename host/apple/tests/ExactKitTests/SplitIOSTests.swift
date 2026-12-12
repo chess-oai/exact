@@ -987,7 +987,7 @@ final class SplitIOSTests: XCTestCase {
         ExactSession.startLocation = "/book/a"
         defer { ExactSession.startLocation = was }
         let session = try boot()
-        XCTAssertTrue(session.openedAtStartLocation)
+        XCTAssertEqual(session.openedAt, .start)
         let split = try split(session), agent = Agent(session: session), window = try XCTUnwrap(self.window)
         until("collapsed") { split.controller.isCollapsed && !agent.nativeInFlight() }
         XCTAssertFalse(split.nested, "the list on top")
@@ -999,21 +999,38 @@ final class SplitIOSTests: XCTestCase {
         }
         window.traitOverrides.horizontalSizeClass = .compact
         until("folded with the book on top") { split.controller.isCollapsed && split.nested && !agent.nativeInFlight() }
-        split.startDetailUnchosen = true
+        split.launchTop = .primary
         XCTAssertEqual(split.splitViewController(split.controller, topColumnForCollapsingToProposedTopColumn: .secondary), .primary)
         XCTAssertEqual(split.splitViewController(split.controller, topColumnForCollapsingToProposedTopColumn: .secondary), .secondary)
     }
 
+    /// A launch the app's `launch=` named (LLP 1038 D5) opens there as a
+    /// link's does, over the manifest's start location: on a folded phone the
+    /// book is on top from the first frame, not kept behind the list.
+    func testALaunchTheAppNamedShowsItsPlaceWhenFolded() throws {
+        let was = ExactSession.startLocation
+        ExactSession.startLocation = "/book/b"
+        defer { ExactSession.startLocation = was }
+        let session = try boot("SPLIT_LAUNCH")
+        XCTAssertEqual(session.openedAt, .named)
+        let split = try split(session), agent = Agent(session: session)
+        until("collapsed") { split.controller.isCollapsed && !agent.nativeInFlight() }
+        XCTAssertTrue(split.nested, "the book on top")
+        XCTAssertTrue(has(session, "book-a") && !has(session, "book-b"))
+    }
+
     /// A launch a link started opens where the link goes, which is no start
-    /// location, whatever the manifest's start location is.
+    /// location, whatever the manifest's start location is: on a folded phone
+    /// the book is on top, as the link's reveal owes (LLP 1127 D14).
     func testALaunchALinkStartedIsNotTheStartLocations() throws {
         let was = ExactSession.startLocation
         ExactSession.startLocation = "/book/b"
         defer { ExactSession.startLocation = was }
         let session = try boot(link: "/book/a")
-        XCTAssertFalse(session.openedAtStartLocation)
-        let split = try split(session)
-        XCTAssertFalse(split.startDetailUnchosen)
+        XCTAssertEqual(session.openedAt, .named)
+        let split = try split(session), agent = Agent(session: session)
+        until("collapsed") { split.controller.isCollapsed && !agent.nativeInFlight() }
+        XCTAssertTrue(split.nested, "the book on top")
         XCTAssertTrue(has(session, "book-a") && !has(session, "book-b"))
     }
 

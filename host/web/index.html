@@ -41,9 +41,9 @@
      running explicit `animation-timeline: none` is likewise cancelled while an authored `paused` one holds at time zero.
      Named timelines resolving to an inactive scope set `data-exact-timeline-inactive` without taking WAAPI play-state
      ownership. Leaving elements and closing dialogs are excluded so `-exact-exit-animation` still plays. */
-  [data-exact-timeline-inactive]:not([data-exiting], [data-exact-dismissing]) { animation-name: none !important; }
-  @supports not (animation-timeline: scroll()) { [style*="--exact-css-timeline"]:not([data-exiting], [data-exact-dismissing]) { animation-name: none !important; animation-play-state: paused !important; } }
-  @supports not (animation-timeline: none) { [style*="--exact-animation-timeline:none"]:not([style*="--exact-animation-play-state"], [data-exiting], [data-exact-dismissing]), [style*="--exact-animation-timeline: none"]:not([style*="--exact-animation-play-state"], [data-exiting], [data-exact-dismissing]) { animation-name: none !important; } [style*="--exact-animation-timeline:none"][style*="--exact-animation-play-state"][style*="running"]:not([data-exiting], [data-exact-dismissing]), [style*="--exact-animation-timeline: none"][style*="--exact-animation-play-state"][style*="running"]:not([data-exiting], [data-exact-dismissing]) { animation-play-state: paused !important; } }
+  [data-exact-timeline-inactive]:not([data-exiting], [data-exact-dismissing="play"]) { animation-name: none !important; }
+  @supports not (animation-timeline: scroll()) { [style*="--exact-css-timeline"]:not([data-exiting], [data-exact-dismissing="play"]) { animation-name: none !important; animation-play-state: paused !important; } }
+  @supports not (animation-timeline: none) { [style*="--exact-animation-timeline:none"]:not([style*="--exact-animation-play-state"], [data-exiting], [data-exact-dismissing="play"]), [style*="--exact-animation-timeline: none"]:not([style*="--exact-animation-play-state"], [data-exiting], [data-exact-dismissing="play"]) { animation-name: none !important; } [style*="--exact-animation-timeline:none"][style*="--exact-animation-play-state"][style*="running"]:not([data-exiting], [data-exact-dismissing="play"]), [style*="--exact-animation-timeline: none"][style*="--exact-animation-play-state"][style*="running"]:not([data-exiting], [data-exact-dismissing="play"]) { animation-play-state: paused !important; } }
   @media (min-resolution: 1.5dppx) { :root { --exact-hairline: calc(1px / 1.5); } }
   @media (min-resolution: 2dppx) { :root { --exact-hairline: .5px; } }
   @media (min-resolution: 2.5dppx) { :root { --exact-hairline: .4px; } }
@@ -101,6 +101,10 @@
   /* Native text fields keep the UA's chrome and content-box sizing, with
      the common reset's inherited typography (LLP 1104 D4, D8). */
   #exact-root [data-native] { all: revert; display: block; font: inherit; letter-spacing: inherit; color: inherit; }
+  /* Plain atom textareas mount as a contentEditable div: restore scrolling, row height and WebKit editability past `all: revert`. */
+  #exact-root :where(div.exact-plain-atom-editor)[data-native] { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; cursor: text; height: calc(var(--exact-atom-rows, 2) * 1lh); }
+  #exact-root :where(div.exact-plain-atom-editor)[data-native][contenteditable="true"] { -webkit-user-modify: read-write; }
+  :where(#exact-root div.exact-plain-atom-editor[rows]) { height: calc(var(--exact-atom-rows) * 1lh); }
   #exact-root [data-native]:disabled { color: revert; }
   /* A formatted live time's children are its fallback text, hidden while it formats. */
   #exact-root time[data-time-shown] > * { display: none !important; }
@@ -129,19 +133,17 @@
      values, which are CSS's own, and the bottom one keeps the row's own ground clipped as CSS clips it. None under
      the last row of its card shown, nor where its author wrote that edge, the next row shown's top edge (past one
      hidden row at most) or the row's own background image (a `delete=` row's content for it): the kernel's rule
-     (`Kernel::grouped_separator`), which every other host follows. A row is hidden by its inline `display` or the JS
-     build's mark (`data-exact-hidden`); an edge is said by the element's marks (`data-exact-said`, and the JS build's
-     `data-exact-top-width` … while a bound one holds a value). As specific as one class: over the reset's
-     `button`, under an author's class. (`\20 ` is the inline style's space, which the JS build's minifier would take from
-     a colon.) A percentage bottom padding is no length here, and the line stands at the
-     foot of the content box (`--exact-padding-bottom`, element.rs). */
-  :where(#exact-root) [data-groupedrowseparator]:where(:has(~ :not(:is([data-exact-hidden], [style*="display:\20 none"], [style*="display:none"]))):not([aria-hidden="true"], :is([data-exact-said~="border-bottom"], [data-exact-bottom-width], [data-exact-bottom-style]), :is([data-exact-said~="background-image"], [data-exact-background-image]), [swipecontent]:has(> :is([data-exact-said~="border-bottom"], [data-exact-bottom-width], [data-exact-bottom-style])), :has(+ :not(:is([data-exact-hidden], [style*="display:\20 none"], [style*="display:none"])):is([data-exact-said~="border-top"], [data-exact-top-width], [data-exact-top-style])), :has(+ [swipecontent]:not(:is([data-exact-hidden], [style*="display:\20 none"], [style*="display:none"])) > :is([data-exact-said~="border-top"], [data-exact-top-width], [data-exact-top-style])), :has(+ :is([data-exact-hidden], [style*="display:\20 none"], [style*="display:none"]) + :not(:is([data-exact-hidden], [style*="display:\20 none"], [style*="display:none"])):is([data-exact-said~="border-top"], [data-exact-top-width], [data-exact-top-style])), :has(+ :is([data-exact-hidden], [style*="display:\20 none"], [style*="display:none"]) + [swipecontent]:not(:is([data-exact-hidden], [style*="display:\20 none"], [style*="display:none"])) > :is([data-exact-said~="border-top"], [data-exact-top-width], [data-exact-top-style])))) { background-image: none, linear-gradient(var(--exact-grouped-separator), var(--exact-grouped-separator)), none; background-origin: padding-box, content-box, padding-box; background-clip: border-box, padding-box, border-box; background-repeat: repeat, no-repeat, repeat; background-size: auto, 100vw 1px, auto; background-position: 0 0, calc(var(--exact-separator-x, 0px) + var(--exact-separator-dir, 1) * var(--exact-separator-lead, 0px)) calc(100% + var(--exact-padding-bottom, 0px)), 0 0; }
+     (`Kernel::grouped_separator`), which every other host follows. A hidden row carries `data-exact-hidden`; an edge is
+     said by the element's marks (`data-exact-said`, and the JS build's `data-exact-top-width` … while a bound one holds
+     a value). As specific as one class: over the reset's `button`, under an author's class. A percentage bottom padding
+     is no length here, and the line stands at the foot of the content box (`--exact-padding-bottom`, element.rs). */
+  :where(#exact-root) [data-groupedrowseparator]:where(:not([data-exact-hidden], :nth-last-child(1 of :not([data-exact-hidden])), [aria-hidden="true"], :is([data-exact-said~="border-bottom"], [data-exact-bottom-width], [data-exact-bottom-style]), :is([data-exact-said~="background-image"], [data-exact-background-image]), [swipecontent]:has(> :is([data-exact-said~="border-bottom"], [data-exact-bottom-width], [data-exact-bottom-style])), :has(+ :not([data-exact-hidden]):is([data-exact-said~="border-top"], [data-exact-top-width], [data-exact-top-style])), :has(+ [swipecontent]:not([data-exact-hidden]) > :is([data-exact-said~="border-top"], [data-exact-top-width], [data-exact-top-style])), :has(+ [data-exact-hidden] + :not([data-exact-hidden]):is([data-exact-said~="border-top"], [data-exact-top-width], [data-exact-top-style])), :has(+ [data-exact-hidden] + [swipecontent]:not([data-exact-hidden]) > :is([data-exact-said~="border-top"], [data-exact-top-width], [data-exact-top-style])))) { background-image: none, linear-gradient(var(--exact-grouped-separator), var(--exact-grouped-separator)), none; background-origin: padding-box, content-box, padding-box; background-clip: border-box, padding-box, border-box; background-repeat: repeat, no-repeat, repeat; background-size: auto, 100vw 1px, auto; background-position: 0 0, calc(var(--exact-separator-x, 0px) + var(--exact-separator-dir, 1) * var(--exact-separator-lead, 0px)) calc(100% + var(--exact-padding-bottom, 0px)), 0 0; }
   /* Right to left the line runs from the content box's right edge to the padding box's left, as the row's insets mirror (`exact_web::css`'s logical sides): a `direction` declaration says where (css.rs), and a document's `dir` here. */
   :where([dir="rtl"]) { --exact-separator-x: 100%; --exact-separator-dir: -1; } :where([dir="ltr"]) { --exact-separator-x: 0px; --exact-separator-dir: 1; }
   /* After a leading symbol, which stands at the row's inset, the line starts at the text: the symbol's lead past the
      content edge (`--exact-symbol-lead`, element.rs), in the row's direction (`Kernel::grouped_separator`). */
   :where(#exact-root) [data-groupedrowseparator] { --exact-separator-lead: 0px; }
-  :where(#exact-root) [data-groupedrowseparator]:has(> img[data-symbol-source]:first-child:not([data-symbol-source*="chevron"], [data-symbol-source*="checkmark"], [data-exact-hidden], [style*="display:none"], [style*="display:\20 none"]) + *) { --exact-separator-lead: var(--exact-symbol-lead, 0px); }
+  :where(#exact-root) [data-groupedrowseparator]:has(> img[data-symbol-source]:first-child:not([data-rowdisclosure], [data-symbol-source*="checkmark"], [data-exact-hidden]) + *) { --exact-separator-lead: var(--exact-symbol-lead, 0px); }
   progress::-webkit-progress-bar { position: relative; top: calc(50% - 2px); height: 4px; border-radius: 2px; background-color: var(--exact-fill); }
   progress::-webkit-progress-value { border-radius: 2px; background-color: var(--exact-accent, AccentColor); }
   @supports (-moz-appearance: none) {
@@ -208,26 +210,26 @@
      LLP 1069.011.001 D3).
      Every style has 8 px corners (a `capsule` corner style still rounds
      fully) and weight 500; neutral.css supplies its size and padding. The title column
-     keeps its min-content floor, so a narrow row overflows rather than
-     cutting "End session" to "E… s…"; only a title the author keeps to one
-     line (`white-space`, which writes --exact-button-title-min: 0px)
+     keeps its min-content floor. An authored maximum width makes that floor
+     count breaks inside a long word (CSS Text 3 §5.4). Only a title
+     the author keeps to one line (`white-space`, which writes --exact-button-title-min: 0px)
      truncates. `overflow: clip` clips without making the box a scroll
      container, whose automatic minimum size would be 0. */
   #exact-root button[data-button-style] { appearance: auto; box-sizing: border-box; cursor: default; white-space: normal; text-align: center; letter-spacing: inherit; word-spacing: normal; text-transform: none; text-shadow: none; font-variant: normal; font-size: var(--exact-control-font-size, inherit); font-weight: 500; --exact-said-font-weight: ; border-radius: var(--exact-control-radius, calc(8px * var(--exact-curve-reach))); corner-shape: var(--exact-control-curve, var(--exact-curve)); align-items: center; justify-content: var(--exact-button-align, center); gap: 0; row-gap: 0 !important; column-gap: 0 !important; grid-template-areas: "title" "subtitle"; grid-template-columns: minmax(var(--exact-button-title-min, min-content), auto); overflow: clip; -webkit-user-select: none; user-select: none;
     --exact-control-font-size: initial; --exact-touch-floor: initial; --exact-control-radius: initial; --exact-button-align: initial; --exact-button-clamp: initial; --exact-button-title-display: initial; --exact-button-title-overflow: initial; --exact-button-title-min: initial; --exact-button-row-gap: initial; --exact-button-column-gap: initial; --exact-button-row-space: " "; --exact-button-column-space: " "; --exact-button-space: var(--exact-button-column-space); --exact-button-leading-areas: initial; --exact-button-leading-subtitle-areas: initial; --exact-button-trailing-areas: initial; --exact-button-trailing-subtitle-areas: initial; --exact-button-columns: initial; --exact-button-space-width: initial; --exact-button-space-height: initial; --exact-button-stacked: initial; }
-  #exact-root button[data-button-style]:has(> img) { grid-template-areas: var(--exact-button-leading-areas, "image space title"); grid-template-columns: var(--exact-button-columns, auto auto minmax(var(--exact-button-title-min, min-content), auto)); }
-  #exact-root button[data-button-style]:has(> [data-exact-text] ~ img) { grid-template-areas: var(--exact-button-trailing-areas, "title space image"); }
-  #exact-root button[data-button-style]:has(> img):has(> [data-exact-text] ~ [data-exact-text]) { grid-template-areas: var(--exact-button-leading-subtitle-areas, "image space title" "image space subtitle"); }
-  #exact-root button[data-button-style]:has(> [data-exact-text] ~ [data-exact-text] ~ img) { grid-template-areas: var(--exact-button-trailing-subtitle-areas, "title space image" "subtitle space image"); }
-  #exact-root button[data-button-style]:has(> img):not(:has(> :not(img, [data-exact-text]:empty))) { grid-template-areas: "image"; grid-template-columns: auto; }
+  #exact-root button[data-button-style]:has(> img:not([data-rowdisclosure="semantic"]:not(:only-child))) { grid-template-areas: var(--exact-button-leading-areas, "image space title"); grid-template-columns: var(--exact-button-columns, auto auto minmax(var(--exact-button-title-min, min-content), auto)); }
+  #exact-root button[data-button-style]:has(> [data-exact-text] ~ img:not([data-rowdisclosure="semantic"])) { grid-template-areas: var(--exact-button-trailing-areas, "title space image"); }
+  #exact-root button[data-button-style]:has(> img:not([data-rowdisclosure="semantic"])):has(> [data-exact-text] ~ [data-exact-text]) { grid-template-areas: var(--exact-button-leading-subtitle-areas, "image space title" "image space subtitle"); }
+  #exact-root button[data-button-style]:has(> [data-exact-text] ~ [data-exact-text] ~ img:not([data-rowdisclosure="semantic"])) { grid-template-areas: var(--exact-button-trailing-subtitle-areas, "title space image" "subtitle space image"); }
+  #exact-root button[data-button-style]:has(> img:not([data-rowdisclosure="semantic"]:not(:only-child))):not(:has(> :not(img, [data-exact-text]:empty))) { grid-template-areas: "image"; grid-template-columns: auto; }
   /* A symbol alone on a fill is a capsule, a circle when square, as iOS draws one (ButtonConfigurationIOS.swift).
      Authored padding and corners keep the control's box, and tabs, segments, menu and chooser rows keep their own. */
-  #exact-root button[data-button-style]:not([data-button-style="plain"], [data-button-style="borderless"], [role="tab"], [role="radio"], :is([role="menu"], [data-exact-chooser]) *, [data-exact-said~="padding-block"], [data-exact-said~="padding-inline"], [data-exact-padding-top], [data-exact-padding-bottom], [data-exact-padding-left], [data-exact-padding-right]):has(> img):not(:has(> :not(img, [data-exact-text]:empty))) { border-radius: var(--exact-control-radius, calc(infinity * 1px)); corner-shape: round; }
-  #exact-root button[data-button-style]:has(> img):has(> [data-exact-text]:not(:empty))::before { content: var(--exact-button-space); white-space: pre; grid-area: space; line-height: 0; --exact-said-line-height: ; width: var(--exact-button-space-width,var(--exact-button-column-gap,auto)); height: var(--exact-button-space-height,0px); }
+  #exact-root button[data-button-style]:not([data-button-style="plain"], [data-button-style="borderless"], [role="tab"], [role="radio"], :is([role="menu"], [data-exact-chooser]) *, [data-exact-said~="padding-block"], [data-exact-said~="padding-inline"], [data-exact-padding-top], [data-exact-padding-bottom], [data-exact-padding-left], [data-exact-padding-right]):has(> img:not([data-rowdisclosure="semantic"]:not(:only-child))):not(:has(> :not(img, [data-exact-text]:empty))) { border-radius: var(--exact-control-radius, calc(infinity * 1px)); corner-shape: round; }
+  #exact-root button[data-button-style]:has(> img:not([data-rowdisclosure="semantic"])):has(> [data-exact-text]:not(:empty))::before { content: var(--exact-button-space); white-space: pre; grid-area: space; line-height: 0; --exact-said-line-height: ; width: var(--exact-button-space-width,var(--exact-button-column-gap,auto)); height: var(--exact-button-space-height,0px); }
   /* A title clips only to truncate: ink that overhangs its box (a Nastaliq stroke before the line's start, a tall
      face's ascender) is drawn, as UIKit draws a label's, except on a title clamped to lines (`hidden`, which ignores
      the margin), where it would show the next line. */
-  #exact-root button[data-button-style] > [data-exact-text] { grid-area: title; min-width: 0; overflow: var(--exact-button-title-overflow, clip); overflow-clip-margin: .5em; text-overflow: ellipsis; white-space: inherit; display: var(--exact-button-title-display, block) !important; -webkit-box-orient: vertical; -webkit-line-clamp: var(--exact-button-clamp, none); }
+  #exact-root button[data-button-style] > [data-exact-text] { grid-area: title; min-width: 0; overflow: var(--exact-button-title-overflow, clip); overflow-clip-margin: .5em; text-overflow: ellipsis; white-space: inherit; overflow-wrap: var(--exact-said-max-width, inherit); display: var(--exact-button-title-display, block) !important; -webkit-box-orient: vertical; -webkit-line-clamp: var(--exact-button-clamp, none); }
   /* Empty face text takes no grid track (LLP 1011 §3; LLP 1115.000). */
   #exact-root button[data-button-style] > [data-exact-text]:empty { display: none !important; }
   #exact-root button[data-button-style] > [data-exact-text] ~ [data-exact-text] { grid-area: subtitle; font-size: .8em; color: color-mix(in srgb, currentColor 70%, transparent); }
@@ -279,6 +281,7 @@
   }
   #exact-root :is([data-exact-split], [data-exact-split-empty], [data-exact-split-placeholder]) { --exact-split-move: 0px; }
   #exact-root [data-exact-split="list"] { inset-inline-end: auto !important; box-sizing: border-box !important; width: calc(var(--exact-split, 320px) + var(--exact-split-move)) !important; }
+  #exact-root [data-exact-split="middle"] { inset-inline-start: calc(var(--exact-split, 320px) + var(--exact-split-move)) !important; inset-inline-end: auto !important; box-sizing: border-box !important; width: var(--exact-split-middle, 320px) !important; }
   #exact-root [data-exact-split="detail"] { inset-inline-start: calc(var(--exact-split-detail, var(--exact-split, 320px)) + var(--exact-split-move)) !important; }
   #exact-root [data-exact-split="detail"][data-exact-split-inspector] { inset-inline-end: var(--exact-split-inspector, 320px) !important; }
   /* The inspector's width is the rule's own, so it holds when a commit's style write drops the copy navigation.js wrote
@@ -346,7 +349,7 @@
      the same way (LLP 1116.001 D1); the browser keeps its picker and icon.
      This leading is not a kernel start. The conditional shell property is
      invalid without an inherited said marker, letting a bare text style fill it. */
-  #exact-root input[data-native], #exact-root textarea[data-native] { border: 1px solid; border-radius: calc(8px * var(--exact-curve-reach)); corner-shape: var(--exact-curve); }
+  #exact-root input[data-native], #exact-root :is(textarea, div:where(.exact-plain-atom-editor))[data-native] { border: 1px solid; border-radius: calc(8px * var(--exact-curve-reach)); corner-shape: var(--exact-curve); }
   /* Both targets mark native fields after resolving classes and appearance; bare search fields keep only the author's clear control. */
   #exact-root input[type="search"]:not([data-native])::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
   #exact-root select:not([multiple]) { appearance: none; font: inherit; letter-spacing: inherit; color: inherit; line-height: var(--exact-control-line-height); --exact-control-line-height: 2.125; --exact-shell-line-height: var(--exact-said-line-height) var(--exact-control-line-height); padding-block: 0; padding-inline: .75em 2em; border: 1px solid; border-radius: calc(8px * var(--exact-curve-reach)); corner-shape: var(--exact-curve); background: linear-gradient(45deg, #0000 50%, var(--exact-secondary-label) 50%) right calc(.75em + 4px) center / 4px 4px no-repeat, linear-gradient(135deg, var(--exact-secondary-label) 50%, #0000 50%) right .75em center / 4px 4px no-repeat, transparent; }
@@ -375,8 +378,8 @@
      draw in their focus colour as `auto`. Only the lines the page draws: an
      authored border or outline wins, and a bare field (`appearance="none"`)
      draws none. */
-  #exact-root :is(input[data-native], textarea[data-native], input[data-exact-field], select:not([multiple]))[aria-invalid="true"] { border-color: var(--exact-system-red); }
-  #exact-root :is(input[data-native], textarea[data-native], input[data-exact-field], select:not([multiple]))[aria-invalid="true"]:focus-visible { outline: 2px solid var(--exact-system-red); outline-offset: 0; }
+  #exact-root :is(input[data-native], :is(textarea, div:where(.exact-plain-atom-editor))[data-native], input[data-exact-field], select:not([multiple]))[aria-invalid="true"] { border-color: var(--exact-system-red); }
+  #exact-root :is(input[data-native], :is(textarea, div:where(.exact-plain-atom-editor))[data-native], input[data-exact-field], select:not([multiple]))[aria-invalid="true"]:focus-visible { outline: 2px solid var(--exact-system-red); outline-offset: 0; }
   /* An indeterminate progress (LLP 1069.001, amended 2026-10-07): HTML's draws a bar, so the page draws the
      platform's spinner instead, the one deliberate divergence from the web's own control: an arc fading to `color`
      in a circle at the shorter side of the content box, centred, a turn a second (UIActivityIndicatorView's period).
@@ -395,10 +398,12 @@
      option, so a fill tells it from its disabled neighbours as it tells an enabled one. */
   @media (forced-colors: active) {
     #exact-root button[data-button-style], :where(#exact-root dialog) { border: revert; }
-    #exact-root :is(:is([role="tablist"], [role="tablist"] > :where([data-exact-list-item])) > button[role="tab"][aria-selected="true"], :is([role="radiogroup"], [role="radiogroup"] > :where([data-exact-list-item])) > button[role="radio"][aria-checked="true"])[data-button-style] {
+    #exact-root :is(:is([role="tablist"], [role="tablist"] > :where([data-exact-list-item])) > button[role="tab"][aria-selected="true"], :is([role="radiogroup"], [role="radiogroup"] > :where([data-exact-list-item])) > button[role="radio"][aria-checked="true"]) {
       forced-color-adjust: none; background: SelectedItem !important; color: SelectedItemText !important; box-shadow: none !important;
       &:disabled { background: GrayText !important; color: Canvas !important; }
       & :is([data-exact-text], [data-exact-text] :not(img)) { color: inherit !important; background: none !important; }
+      &[role="tab"][aria-controls][data-button-style] > :not(img, [data-exact-text]) { background: Canvas !important; color: CanvasText !important; border: 1px solid !important; }
+      &:disabled[role="tab"][aria-controls][data-button-style] > :not(img, [data-exact-text]) { color: GrayText !important; }
     }
     #exact-root select:not([multiple]) { appearance: auto; padding: revert; background: revert; }
     #exact-root input[data-exact-switch] { appearance: auto; }
@@ -413,6 +418,8 @@
   /* A popover's `position: relative` that only lowering implied is written through this property (element_semantic.rs
      `popover_position`). Open, the popover is the browser's `fixed`, as one with no position is. */
   @property --exact-popover-position { syntax: "*"; inherits: false; }
+  /* `-exact-exit-animation` belongs to the declaring node (never inherited), so cascaded `@media` exits read cleanly. */
+  @property --exact-exit-animation { syntax: "*"; inherits: false; }
   #exact-root [popover]:popover-open { --exact-popover-position: fixed; }
   #exact-root [popover][data-exact-anchor-inset] { position-anchor: auto; position-visibility: always; inset: auto; margin: 0; width: auto; height: auto; }
   /* Open anchor-inset popovers stay viewport-fixed over control resets and `-exact-hit-slop`. */
@@ -422,6 +429,23 @@
   @media (prefers-reduced-motion: no-preference) {
     #exact-root dialog[data-exact-dismissing="play"]:not([data-exiting]) { animation: var(--exact-exit-animation) !important; animation-timeline: auto !important; }
   }
+  /* LLP 1063 D11: a popover closed with an exit (navigation/dismissal.js) stays shown, inert, until the exit ends, held
+     in the top layer by a discrete `display` and `overlay` transition as long as the exit: only a transition can keep a
+     closed element there (CSS Position 4, `overlay`). It stands where it stood as it closed, at the size it had,
+     whatever placed or sized it: measured with its transforms set aside, and its transitions, which would hold them.
+     Keyframes animate neither its place nor its size, so pinning them refuses no exit. It plays what it played then,
+     its exit appended (LLP 1063 D5), whatever its style says meanwhile. Opened again before popover.js ends its exit,
+     it is live at once; "restart" then resolves it with no box once, so that what it plays starts again. */
+  #exact-root#exact-root#exact-root [popover]:not(dialog):is([data-exact-dismissing="measure"], [data-exact-dismissing="measure-tl"], [data-exact-dismissing="measure-br"]) { transform: none !important; translate: none !important; scale: none !important; rotate: none !important; --exact-scale: 1 !important; --exact-scale-y: 1 !important; --exact-press-factor: 1 !important; transition: none !important; }
+  #exact-root#exact-root#exact-root [popover]:not(dialog):is([data-exact-dismissing="measure-tl"], [data-exact-dismissing="measure-br"]) { box-sizing: content-box !important; border: 0 !important; aspect-ratio: auto !important; position-area: var(--exact-dismissal-area) !important; position-try-fallbacks: none !important; width: var(--exact-dismissal-width) !important; height: var(--exact-dismissal-height) !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; }
+  #exact-root#exact-root#exact-root [popover]:not(dialog)[data-exact-dismissing="measure-tl"] { padding-right: 0 !important; padding-bottom: 0 !important; }
+  #exact-root#exact-root#exact-root [popover]:not(dialog)[data-exact-dismissing="measure-br"] { padding-top: 0 !important; padding-left: 0 !important; }
+  #exact-root [popover]:not(dialog):is([data-exact-dismissing="play"], [data-exact-dismissing="hold"]) { position: fixed !important; inset: var(--exact-dismissal-inset) !important; margin: 0 !important; position-area: none !important; position-try-fallbacks: none !important; position-visibility: always !important; box-sizing: border-box !important; width: var(--exact-dismissal-width) !important; height: var(--exact-dismissal-height) !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; padding: var(--exact-dismissal-padding) !important; transition: display var(--exact-dismissal-duration) allow-discrete, overlay var(--exact-dismissal-duration) allow-discrete !important; }
+  #exact-root [popover]:not(dialog, :popover-open):is([data-exact-dismissing="play"], [data-exact-dismissing="hold"]) { interactivity: inert; }
+  #exact-root [popover]:not(dialog)[data-exact-dismissing="restart"] { display: none !important; }
+  @media (prefers-reduced-motion: no-preference) {
+    #exact-root [popover]:not(dialog)[data-exact-dismissing="play"] { animation: var(--exact-dismissal-animation) !important; animation-timeline: var(--exact-dismissal-timeline, auto) !important; animation-range-start: var(--exact-dismissal-range-start, normal) !important; animation-range-end: var(--exact-dismissal-range-end, normal) !important; }
+  }
   /* Gesture feedback is decorative, including when its opacity is zero. */
   [swipeIndicator="true"] { pointer-events: none; }
   /* Modal dimming belongs to the host; UIKit supplies its own backdrop. It dims the route the
@@ -429,6 +453,10 @@
      neutral.css supplies the sheet's ground; authored paint wins. */
   :is([navigationPresentation="modal"], [navigationPresentation="popover"]) { isolation: isolate; position: relative; }
   [data-exact-covered]::after { content: ""; position: absolute; inset: 0; background: #00000033; pointer-events: none; }
+  /* A route or tab panel hidden beneath the active page stays mounted for state and scroll;
+     block descendant `visibility: visible` (CSS 2.2 §11.2) and shadow-DOM paint. */
+  [data-exact-route-hidden] { opacity: 0 !important; }
+  [data-exact-route-hidden], [data-exact-route-hidden] * { visibility: hidden !important; }
   /* A platform material (host policy, LLP 1053.000 D3, D4): the schema's approximation of the named material, from the variables the host sets
      (element.rs `material_css`). It wins over an authored backdrop-filter on the same node, as the native hosts do. */
   [backgroundMaterial] { backdrop-filter: blur(var(--exact-material-blur)) saturate(var(--exact-material-saturate)) !important; background-color: light-dark(var(--exact-material-light), var(--exact-material-dark)); }
@@ -483,6 +511,7 @@
      during a CSS transition. Keep it local to the node, as `scale` is. */
   @property --exact-press-factor { syntax: "<number>"; inherits: false; initial-value: 1; }
   @property --exact-press-scale-progress { syntax: "<number>"; inherits: false; initial-value: 0; }
+  @property --exact-press-timing { syntax: "*"; inherits: false; }
   #exact-root [style*="--exact-press:"] { --exact-press-factor: calc(1 + (var(--exact-press) - 1) * var(--exact-press-scale-progress)); }
   @property --exact-rotate-axis { syntax: "*"; inherits: false; initial-value: z; }
   @property --exact-translate-composes { syntax: "<number>"; inherits: false; initial-value: 0; }
@@ -550,12 +579,13 @@
     &[data-exact-scroll-locked] { overflow: hidden !important; overscroll-behavior: none; }
     &[data-exact-scroll-locked] body { padding-right: var(--exact-scroll-gutter, 0px); }
     &[data-exact-scroll-locked] [data-exact-scroll-clip] { clip-path: inset(-100vh -100vw var(--exact-scroll-clip-bottom, 0px) -100vw); }
-    &[data-exact-scroll-locked] [data-scroll="true"]:not([data-scrolldocument="true"], [data-exact-page-scroller]) { overscroll-behavior: contain; }
     & #exact-root { height: auto; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(100vh, max-content); grid-template-rows: minmax(100svh, max-content); }
     & [data-exact-frame] { position: relative !important; max-height: none !important; min-height: auto !important; }
     & [data-exact-frame][navigationKey] { min-height: 100% !important; }
     & :is([data-scrolldocument="true"]:not([data-exact-offpage]), [data-exact-page-scroller]) { overflow: visible !important; height: auto !important; max-height: none !important; min-height: auto !important; }
   }
+  /* Zero specificity so an authored overscroll-behavior class wins (LLP 1115). */
+  :where(html[data-scrolldocument][data-exact-scroll-locked] [data-scroll="true"]:not([data-scrolldocument="true"], [data-exact-page-scroller])) { overscroll-behavior: contain; }
   /* A route turns to the page's scroller, and back, while the page runs, so here `#exact-root` stays the block it is
      on a bounded page: a change of its `display` builds every box under it again. In place of the grid's row, the
      route's frame is at least the viewport tall itself, and the frames around it, in flow, are as tall as it. */

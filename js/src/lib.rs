@@ -349,9 +349,8 @@ struct HostState {
     baking: bool,
     /// The settings a launch may give this module: its grants' `env.launch` names (LLP 1153.002).
     launch: Vec<String>,
-    /// This module renders the web's pages (`render_web`): a formatter given no locale formats in `language`,
-    /// or `en-US` with none, where another module's formats in the platform's.
-    render: bool,
+    /// Active `render_web()` context (page URL and same-origin credentialed fetches).
+    render: Option<std::sync::Arc<exact_runner::RenderWeb>>,
     /// The plan's base strings table (`bind`), which a render shows (LLP 1060 D4); empty with no table.
     language: String,
     /// A replacement candidate must answer successfully before it can be installed.
@@ -375,6 +374,12 @@ impl HostState {
     /// No device to answer storage: the bake's module, or a validation pass's.
     fn deferring(&self) -> bool {
         self.baking || self.validating
+    }
+
+    fn defer_code(&self) -> Option<&'static str> {
+        self.deferring()
+            .then_some("bake")
+            .or(self.render.as_ref().map(|_| "render"))
     }
 
     /// The heap ceiling in bytes, defaulting when constructed directly in unit tests.
@@ -570,7 +575,7 @@ impl Module {
             std::env::var("EXACT_AGENT_EPOCH")
                 .ok()
                 .and_then(|s| s.parse::<f64>().ok())
-                .filter(|v| v.is_finite() && *v >= 0.0)
+                .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0)
                 .unwrap_or(1_767_225_600_000.0)
         } else {
             std::time::SystemTime::now()
@@ -649,7 +654,7 @@ impl Module {
         let native_slot = template.native_slot.clone();
         let secrets = template.host.secrets.clone();
         let launch = template.host.launch.clone();
-        let render = template.host.render;
+        let render = template.host.render.clone();
         Box::new(move || {
             let mut module = Module::new(bytecode, app_id, grants)
                 .with_agent_seed(agent_seed)
@@ -1182,6 +1187,14 @@ impl Module {
                     })?;
                 begun = Some(call);
                 clock.mark_drain();
+                // The answer went on past its first `await`, still in this
+                // turn: what it writes from here a browser writes outside
+                // every commit (`Store::continue_answer`).
+                if let Some(store) = self.host.store {
+                    // SAFETY: `store` points at this call's store, set above
+                    // and cleared after the call; no engine call is running.
+                    unsafe { (*store).continue_answer() };
+                }
                 engine
                     .drain()
                     .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
@@ -1189,13 +1202,8 @@ impl Module {
                     .map_err(|e| DataError::Unavailable(format!("`{source}` threw: {e}")))?;
                 reply = Module::decode_reply(sig, engine, source, &text)?;
             }
-            Ok(Module::step(
-                sig,
-                engine,
-                source,
-                reply,
-                self.host.deferring(),
-            ))
+            let defer = self.host.defer_code();
+            Ok(Module::step(sig, engine, source, reply, defer))
         })();
         self.host.store = None;
         self.host.turn = None;
@@ -1445,45 +1453,6 @@ impl Module {
                 fields.get("message").and_then(Json::as_str).unwrap_or("")
             ))),
         }
-    }
-
-    pub(crate) fn foreign_steps(&mut self) -> u64 {
-        self.engine
-            .as_mut()
-            .and_then(|e| e.call("__exact_foreign_steps", ["", "", ""]).ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0)
-    }
-
-    /// Dispatch a native turn overrun as an `error` event on the data module's
-    /// global after the refused turn ends (LLP 1175 D2, #2390). Non-recursive,
-    /// carrying source name and timings only (never arguments or values).
-    pub(crate) fn report_overrun(
-        &mut self,
-        target: Option<Target>,
-        source: &str,
-        overrun: &turn::Overrun,
-        message: &str,
-    ) {
-        if self.host.baking || self.reporting_overrun {
-            return;
-        }
-        let Some(engine) = self.engine.as_mut() else {
-            return;
-        };
-        let payload = serde_json::json!({
-            "ownMs": overrun.own_ms,
-            "wallMs": overrun.wall_ms,
-            "budgetMs": overrun.budget_ms,
-            "message": message,
-        })
-        .to_string();
-        self.reporting_overrun = true;
-        self.host.turn = Some(Module::reporter(target, source));
-        let _ = engine.call("__exact_overrun", [source, &payload, ""]);
-        let _ = engine.drain();
-        self.host.turn = None;
-        self.reporting_overrun = false;
     }
 }
 

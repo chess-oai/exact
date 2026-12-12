@@ -247,11 +247,13 @@ impl<D: DataSource> Runner<D> {
                     .set_display_scale(scale as f32)
                     .map_err(RunnerError::Kernel)?;
                 let result = if changed && r.kernel.has_display_lengths() {
+                    r.ids.scale_changed = true;
                     r.commit_again(readers, "display scale").map(Some)
                 } else {
                     r.recommit(readers, "display scale")
                 };
                 if result.is_err() {
+                    r.ids.scale_changed = false;
                     let _ = r.kernel.restore_display_scale_report(previous);
                 }
                 result

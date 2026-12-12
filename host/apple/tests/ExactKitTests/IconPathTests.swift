@@ -65,9 +65,9 @@ final class IconPathTests: XCTestCase {
 
     private func tint(_ v: NodeView?) -> PlatformColor? {
         #if os(iOS)
-        guard let image = v?.symbolView else { return nil }
-        image.frame.size = CGSize(width: 24, height: 24)
-        guard let c = try? symbolInkChannels(image, original: image.image?.renderingMode == .alwaysOriginal) else { return nil }
+        guard let v, v.hasSymbol else { return nil }
+        v.layoutSymbol()
+        guard let c = try? symbolInkChannels(v, original: true) else { return nil }
         return UIColor(red: c[0] / 255, green: c[1] / 255, blue: c[2] / 255, alpha: c[3] / 255)
         #else
         // A path icon fills its paths in its tint (stage 14 C1, IconShapeMac.swift).
@@ -124,9 +124,11 @@ final class IconPathTests: XCTestCase {
                 p.apply(wireBatch([["op": "style", "id": 2, "style": style],
                                   ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 160.0, "h": 80.0]]))
                 node.layoutSymbol()
+                #if os(iOS)
+                let rect = try XCTUnwrap(node.symbolLayer?.frame ?? node.symbolView?.frame)
+                #else
                 let leaf = try XCTUnwrap(node.symbolView)
                 var rect = leaf.frame
-                #if os(macOS)
                 if leaf.superview?.isFlipped == false { rect.origin.y = 80 - rect.maxY }
                 #endif
                 let lengths = position?.first is Double
@@ -173,14 +175,14 @@ final class IconPathTests: XCTestCase {
                 node.layoutSymbol()
                 let rect: CGRect
                 #if os(iOS)
-                let leaf = try XCTUnwrap(node.symbolView)
+                let layer = try XCTUnwrap(node.symbolLayer)
                 let content = CGRect(x: 0, y: 0, width: 160, height: 80)
                 rect = IconPath.placed(viewBox: IconPath.viewBox(viewBox), em: 20, fit: fit,
                                        position: node.style["object_position"]?.array, in: content)
-                XCTAssertEqual(leaf.frame, rect.intersection(content), fit)
-                let drawn = leaf.image
+                XCTAssertEqual(layer.frame, rect.intersection(content), fit)
+                let drawn = layer.renderedImage
                 node.layoutSymbol()
-                XCTAssertTrue(leaf.image === drawn, "fractional requested sizes reuse their template")
+                XCTAssertTrue(layer.renderedImage === drawn, "fractional requested sizes reuse their template")
                 #else
                 rect = try XCTUnwrap(node.symbolShape).group.frame
                 #endif
@@ -218,7 +220,7 @@ final class IconPathTests: XCTestCase {
         let p = presenter(ops), node = try XCTUnwrap(p.views[2])
         node.layoutSymbol()
         #if os(iOS)
-        let rect = try XCTUnwrap(node.symbolView).frame
+        let rect = try XCTUnwrap(node.symbolLayer).frame
         #else
         let rect = try XCTUnwrap(node.symbolShape).group.frame
         #endif
@@ -235,9 +237,9 @@ final class IconPathTests: XCTestCase {
         let p = presenter(ops), node = try XCTUnwrap(p.views[2])
         node.layoutSymbol()
         #if os(iOS)
-        let leaf = try XCTUnwrap(node.symbolView)
-        XCTAssertEqual(leaf.frame, CGRect(x: 0, y: 0, width: 160, height: 80))
-        let cg = try XCTUnwrap(leaf.image?.cgImage)
+        let layer = try XCTUnwrap(node.symbolLayer)
+        XCTAssertEqual(layer.frame, CGRect(x: 0, y: 0, width: 160, height: 80))
+        let cg = try XCTUnwrap(layer.renderedImage?.cgImage)
         let ctx = try XCTUnwrap(CGContext(data: nil, width: 160, height: 80, bitsPerComponent: 8, bytesPerRow: 640,
                                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 160, height: 80))
@@ -260,10 +262,10 @@ final class IconPathTests: XCTestCase {
         props["symbolPath"] = "M 60 0 L 120 0 L 120 1 L 60 1 Z"
         ops[0]["props"] = props
         ops[1] = ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 32.0, "h": 32.0]
-        let p = presenter(ops), node = try XCTUnwrap(p.views[2]), leaf = try XCTUnwrap(node.symbolView)
+        let p = presenter(ops), node = try XCTUnwrap(p.views[2]), layer = try XCTUnwrap(node.symbolLayer)
         node.layoutSymbol()
-        XCTAssertEqual(leaf.frame, CGRect(x: 0, y: 0, width: 32, height: 32))
-        let left = try XCTUnwrap(leaf.image)
+        XCTAssertEqual(layer.frame, CGRect(x: 0, y: 0, width: 32, height: 32))
+        let left = try XCTUnwrap(layer.renderedImage)
         XCTAssertEqual(left.size, CGSize(width: 32, height: 32))
         XCTAssertEqual(try Self.inked(left, at: [12]), [false])
 
@@ -271,8 +273,8 @@ final class IconPathTests: XCTestCase {
             "font_size": 24.0, "object_fit": "cover", "object_position": [["pct": 100], ["pct": 0]]
         ]]]))
         node.layoutSymbol()
-        XCTAssertEqual(leaf.frame, CGRect(x: 0, y: 0, width: 32, height: 32))
-        let right = try XCTUnwrap(leaf.image)
+        XCTAssertEqual(layer.frame, CGRect(x: 0, y: 0, width: 32, height: 32))
+        let right = try XCTUnwrap(layer.renderedImage)
         XCTAssertEqual(right.size, left.size)
         XCTAssertEqual(try Self.inked(right, at: [12]), [true])
     }
@@ -280,14 +282,14 @@ final class IconPathTests: XCTestCase {
     /// Drawn again at a box it fills, and its em square again once centred.
     @MainActor func testAPathIconFollowsItsBoxAndIsItsEmSquareCentred() throws {
         let p = presenter(icon(2, [:]))
-        let v = try XCTUnwrap(p.views[2]), leaf = try XCTUnwrap(v.symbolView as? UIImageView)
+        let v = try XCTUnwrap(p.views[2]), layer = try XCTUnwrap(v.symbolLayer)
         p.apply(wireBatch([["op": "frame", "id": 2, "x": 0.0, "y": 60.0, "w": 96.0, "h": 96.0]]))
         v.layoutSymbol()
-        XCTAssertEqual(leaf.image?.size.width, 96, "drawn at the box it fills")
+        XCTAssertEqual(layer.renderedImage?.size.width, 96, "drawn at the box it fills")
         p.apply(wireBatch([["op": "style", "id": 2, "style": ["font_size": 24.0, "object_fit": "none"]]]))
         v.layoutSymbol()
-        XCTAssertEqual(leaf.contentMode, .scaleToFill)
-        XCTAssertEqual(leaf.image?.size.width, 24, "its em square, not the box's bitmap")
+        XCTAssertEqual(layer.contentsGravity, .resize)
+        XCTAssertEqual(layer.renderedImage?.size.width, 24, "its em square, not the box's bitmap")
     }
 
     @MainActor func testIdenticalPathIconsShareTemplateAndInkedBitmapsAcrossNodes() throws {
@@ -298,9 +300,9 @@ final class IconPathTests: XCTestCase {
         let templateA = try XCTUnwrap(a.iconPathImage(size: CGSize(width: 24, height: 24)))
         let templateB = try XCTUnwrap(b.iconPathImage(size: CGSize(width: 24, height: 24)))
         XCTAssertTrue(templateA === templateB, "identical SVG icon templates share one rasterized UIImage")
-        let inkedA = try XCTUnwrap(a.symbolView?.image)
-        let inkedB = try XCTUnwrap(b.symbolView?.image)
-        let inkedC = try XCTUnwrap(c.symbolView?.image)
+        let inkedA = try XCTUnwrap(a.symbolLayer?.renderedImage)
+        let inkedB = try XCTUnwrap(b.symbolLayer?.renderedImage)
+        let inkedC = try XCTUnwrap(c.symbolLayer?.renderedImage)
         XCTAssertTrue(inkedA === inkedB, "identical tinted SVG icons share one inked bitmap across rows")
         XCTAssertFalse(inkedA === inkedC, "different ink colors produce distinct bitmaps")
         XCTAssertEqual(rgb(tint(a)), [232, 28, 36])

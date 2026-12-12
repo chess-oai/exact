@@ -91,7 +91,8 @@ fn windows_data_executor(development: bool, ceiling: Option<&str>) -> &'static s
 /// Production links what the plan uses, what its grants allow, and the
 /// manifest's `link` ahead of use; on Apple, whose boot admits a widget's
 /// entry plan against the same set, what `entries` use too. Development and
-/// unknown grants link every capability (LLP 1047.001 D6). `EXACT_APPLE_LINK`
+/// unknown grants link every capability (LLP 1047.001 D6) but frame health
+/// where the manifest turns it off ([`frame_health`]). `EXACT_APPLE_LINK`
 /// selects `plan` or `all` explicitly, as Apple's build does. An update
 /// whose plan needs a capability this set lacks is a binary change
 /// ([`apple_requirement`]).
@@ -102,7 +103,7 @@ pub(crate) fn name_into(
     out: &std::path::Path,
     entries: &std::collections::BTreeMap<String, contract::snapshot::Entry>,
 ) -> Result<(), String> {
-    println!("cargo:rerun-if-env-changed=EXACT_APPLE_LINK");
+    crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_APPLE_LINK");
     let by_plan = std::env::var("EXACT_APPLE_LINK").map_or_else(
         |_| std::env::var("EXACT_UPDATE_TRUST").is_ok_and(|v| v == "production"),
         |v| v == "plan",
@@ -127,6 +128,7 @@ pub(crate) fn name_into(
     } else {
         Uses::ALL
     };
+    let uses = frame_health(uses, manifest, &compat.inputs);
     // The native roster is Apple's: another platform's set, and so its id,
     // never names it, whatever a manifest links ahead; a macOS set never
     // names what the Mac's core presents itself.
@@ -165,6 +167,20 @@ pub(crate) fn composed<'a>(
     let uses = production_uses(app, plan, entries, inputs, host_work);
     let uses = linked_ahead(uses, ahead(manifest)?, inputs);
     Ok(dependents(uses, inputs, host_work))
+}
+
+/// `uses` with frame health on Apple (LLP 1079.000 §5.1): every build links
+/// it, a development one too, unless the manifest's `frame_health` mode is
+/// `off`, where none does. No plan uses it, and the mode is the binary's
+/// (`ExactFrameHealthMode`), so an update requires nothing of it
+/// ([`apple_requirement`]).
+fn frame_health(uses: Uses, manifest: &contract::Manifest, inputs: &serde_json::Value) -> Uses {
+    let off = manifest.json.pointer("/frame_health/mode") == Some(&serde_json::json!("off"));
+    match (apple(inputs), off) {
+        (false, _) => uses,
+        (true, false) => uses.with(Capability::FrameHealth),
+        (true, true) => uses.beyond(Uses::NONE.with(Capability::FrameHealth)),
+    }
 }
 
 /// `uses` with what the manifest links `ahead`. On Apple, an SVG linked
@@ -470,7 +486,7 @@ fn registers(key: &str, android: bool) -> bool {
 pub fn take_linked(files: &[&str]) -> Result<bool, String> {
     use sha2::{Digest, Sha256};
     use std::{env, fs, path::PathBuf, process::Command};
-    println!("cargo:rerun-if-env-changed=EXACT_BAKED");
+    crate::cargo_line!("cargo:rerun-if-env-changed=EXACT_BAKED");
     let Some(mut baked) = env::var_os("EXACT_BAKED").map(PathBuf::from) else {
         return Ok(false);
     };
@@ -481,7 +497,7 @@ pub fn take_linked(files: &[&str]) -> Result<bool, String> {
     let executable = env::current_exe().map_err(|e| e.to_string())?;
     let android = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android");
     if android {
-        println!(
+        crate::cargo_line!(
             "cargo:rerun-if-changed={}",
             baked.join(".cargo-watch").display()
         );
@@ -539,13 +555,13 @@ pub fn take_linked(files: &[&str]) -> Result<bool, String> {
         if name == "warning"
             || (android && !matches!(name, "rerun-if-changed" | "rerun-if-env-changed"))
         {
-            println!("{line}");
+            crate::cargo_line!("{line}");
         }
     }
     for file in files {
         let from = baked.join(file);
         if !android {
-            println!("cargo:rerun-if-changed={}", from.display());
+            crate::cargo_line!("cargo:rerun-if-changed={}", from.display());
         }
         let bytes = fs::read(from).map_err(|e| e.to_string())?;
         let to = out.join(file);
@@ -566,7 +582,7 @@ pub fn take_linked(files: &[&str]) -> Result<bool, String> {
             _ => {}
         }
     }
-    println!("cargo:rerun-if-changed=build.rs");
+    crate::cargo_line!("cargo:rerun-if-changed=build.rs");
     Ok(true)
 }
 
@@ -1092,6 +1108,43 @@ mod tests {
         }
         assert!(!super::registers("RUSTC", false));
         assert!(super::registers("RUSTC", true));
+    }
+
+    /// Frame health is linked in every Apple build, a development one too,
+    /// unless the manifest turns it off; no other platform names it, and no
+    /// update requires it (LLP 1079.000 §5.1).
+    #[test]
+    fn frame_health_follows_the_manifest_on_apple() {
+        let hello = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../apps/hello");
+        let on = contract::Manifest::read(&hello).unwrap();
+        let mut off = on.clone();
+        off.json["frame_health"] = serde_json::json!({ "mode": "off" });
+        let plan = contract::compile("component P\n  view\n    text \"a\"\n").unwrap();
+        for platform in ["ios", "macos", "android"] {
+            let inputs = serde_json::json!({ "platform": platform, "grantCeiling": "" });
+            let apple = platform != "android";
+            // Off Apple the set is left alone, and `name_into` drops the native roster
+            let linked = |uses, manifest| {
+                super::frame_health(uses, manifest, &inputs).has(Capability::FrameHealth)
+            };
+            assert_eq!(linked(super::Uses::NONE, &on), apple, "{platform}");
+            assert_eq!(linked(super::Uses::ALL, &off), !apple, "{platform}");
+            // An update requires nothing of it, so a binary built without it takes every update
+            let requires = |manifest| {
+                super::apple_requirement(
+                    &hello,
+                    &plan,
+                    std::iter::empty(),
+                    &inputs,
+                    manifest,
+                    false,
+                )
+                .unwrap()
+                .map(|names| names.as_array().unwrap().contains(&"frame_health".into()))
+            };
+            assert_eq!(requires(&on), apple.then_some(false), "{platform}");
+            assert_eq!(requires(&off), apple.then_some(false), "{platform}");
+        }
     }
 
     /// The manifest schema's `link` names are the roster's, in its order.

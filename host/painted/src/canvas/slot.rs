@@ -19,6 +19,7 @@ pub(super) struct Again {
     matrix: Option<[f32; 6]>,
     origin: (f32, f32),
     row: u32,
+    pub(super) layers: usize,
 }
 
 impl Recorder {
@@ -93,6 +94,7 @@ impl Recorder {
             matrix: self.matrix.take(),
             origin: std::mem::replace(&mut self.origin, context.origin),
             row,
+            layers: self.layers.open_len(),
         });
         self.slot = Some((id, Vec::new(), None, emitted));
         true

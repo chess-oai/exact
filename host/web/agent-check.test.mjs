@@ -2,17 +2,19 @@
 // host/web-js/check.js's observations and a capture's pixels): one fixture view per finding class, found on the page in
 // each scheme and absent from a page that has none; and a screenshot shows a transition where it ends, unless filmed.
 import { afterAll, test, expect } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
+import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { checkOp, judge, ratio } from '../../scripts/agent-check.mjs';
 import { decodePng, encodePng } from '../../scripts/png.mjs';
 import { serveBuildTree } from './serve.mjs';
 import { fileURLToPath } from 'node:url';
 import { webCompiler } from '../web-js/module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const compiler = resolve(process.env.CARGO_TARGET_DIR ?? resolve(ROOT, 'target'), 'debug', process.platform === 'win32' ? 'contract.exe' : 'contract');
@@ -239,7 +241,7 @@ const VERSES = `component VerseFixture
     column testId="root" padding=16 width=240
       text testId="chapter"
         text "1 " press=tap(1) testId="number-1" font-weight=700
-        text "In the beginning God created the heaven and the earth. " press=tap(1) testId="verse-1"
+        text "In the beginning God created the heaven and the\\nearth. " white-space="pre-line" press=tap(1) testId="verse-1"
         text "2 " press=tap(2) testId="number-2" font-weight=700
         text "And the earth was without form, and void; and darkness was upon the face of the deep. " press=tap(2) testId="verse-2"
         text "3 " press=tap(3) testId="number-3" font-weight=700
@@ -518,6 +520,51 @@ test('check observes tap areas in the viewport even when their boxes are not', a
   } finally { await session.close(); }
 }, 120_000);
 
+test('check aligns offscreen control facts with iOS and includes hit-slop in scrollGain', async () => {
+  const session = await open({ host: 'web', url: await built('slop-scroll-offscreen', `component App
+  state taps = 0
+  action go
+    taps = taps + 1
+  view
+    column position="relative" height=200 width=320
+      column height=110 width=320 overflow-y="scroll"
+        column height=400 width=320 position="relative"
+          button press=go position="absolute" left=16 top=100 width=120 height=36 -exact-hit-slop="4px 0px" testId="cut-box" "Pill A"
+          button press=go position="absolute" left=160 top=112 width=120 height=36 -exact-hit-slop="4px 0px" testId="cut-slop" "Pill B"
+      button press=go disabled=true position="fixed" left=16 top=2000 width=100 height=44 testId="off-disabled" "Off"
+      column press=go position="fixed" left=16 top=-24 width=100 height=20 -exact-hit-slop-bottom="10px" testId="off-slop"
+`) });
+  try {
+    const obs = await session.op({ op: 'check' });
+    const names = new Map((await session.op({ op: 'tree' })).nodes.map(n => [n.id, n.props?.testId]));
+    const byName = name => obs.items.find(it => names.get(it.id) === name && it.control);
+
+    // 1. 36 px pill with 4 px vertical slop cut 10 px into its box -> 14 px reach + 30 px scrollGain = 44 px (no target finding).
+    const cutBox = byName('cut-box');
+    expect(cutBox.reach).toEqual([[16, 96, 136, 110]]);
+    expect(cutBox.scrollGain).toEqual([0, 30]);
+
+    // 2. 36 px pill with 4 px vertical slop whose box starts 2 px below the 110 px port (top slop at 108..110) -> 2 px reach + 42 px scrollGain = 44 px.
+    const cutSlop = byName('cut-slop');
+    expect(cutSlop.reach).toEqual([[160, 108, 280, 110]]);
+    expect(cutSlop.scrollGain).toEqual([0, 42]);
+    expect(judge({ ...obs, target: 44 }, null, { host: 'ios' })
+      .filter(f => f.kind === 'target' && ['cut-box', 'cut-slop'].includes(names.get(f.id)))).toEqual([]);
+
+    // 3. Offscreen controls observe control kind, sized, and disabled identically to iOS.
+    const offDisabled = byName('off-disabled');
+    expect(offDisabled).toMatchObject({ control: 'button', sized: 'author', disabled: true, cover: { kind: 'offscreen' } });
+    expect(judge(obs, null).filter(f => f.kind === 'covered' && names.get(f.id) === 'off-disabled')).toEqual([]);
+
+    // 4. An offscreen pressable whose slop reaches 6 px into the viewport is `control: 'press', sized: 'author'`.
+    const offSlop = byName('off-slop');
+    expect(offSlop).toMatchObject({ control: 'press', sized: 'author', cover: { kind: 'offscreen' } });
+    expect(offSlop.reach).toEqual([[16, 0, 116, 6]]);
+    expect(judge({ ...obs, target: 44 }, null, { host: 'ios' })
+      .filter(f => f.kind === 'target' && names.get(f.id) === 'off-slop').length).toBe(1);
+  } finally { await session.close(); }
+}, 120_000);
+
 test('an interrupted tap region must fit the minimum in one rectangle', () => {
   const item = { id: 1, x: 10, y: 10, w: 36, h: 44, control: 'press', sized: 'author' };
   const finding = reach => judge({ items: [{ ...item, reach }], viewport: { w: 200, h: 200 }, target: 44 },
@@ -782,7 +829,7 @@ test('pressable runs of a paragraph are targets in a sentence, judged by their l
     const found = judge(obs, null).map((f) => `${[...ids].find(([, id]) => id === f.id)?.[0]} ${f.kind}`);
     // The verses wrap into each other's lines and are drawn once: nothing. The nudged run is drawn over "Light ".
     expect(found.sort()).toEqual(['before covered', 'before overlap']);
-    // Judged by their boxes, the runs that share a line overlapped, and a finger at a wrapped run's box's middle met the next.
+    // The break before "earth." leaves room for the second verse on that line, so their boxes overlap even when the font changes.
     const boxes = judge({ ...obs, items: obs.items.map(({ lines, ...it }) => it) }, null).filter((f) => f.kind === 'overlap').map((f) => f.id);
     expect(boxes).toContain(ids.get('verse-1'));
     expect(item('verse-1').cover).toBeUndefined();
@@ -1178,3 +1225,166 @@ test('a scroller squeezed along its axis to less than a row is squeezed; one sho
     expect(squeezed((await checkOp(session, ['light'])).check[0])).toEqual([]);
   } finally { await session.close(); }
 }, 900000);
+
+const MODAL_DIALOGS = `component ModalDialogsFixture
+  action openFirst
+    showModal("first")
+  action openSecond
+    showModal("second")
+  action closeFirst
+    close("first")
+  action closeSecond
+    close("second")
+  action noop
+    let _ = 1
+  view
+    column testId="root" gap=12 padding=16
+      text testId="page-title" "Background page"
+      button testId="open-first" press=openFirst
+        text "Open first"
+      button testId="open-second" press=openSecond
+        text "Open second"
+      row gap=4
+        column testId="bg-tiny" press=noop width=16 height=16 background-color="-exact-secondary-background"
+        column testId="bg-tiny2" press=noop width=16 height=16 background-color="-exact-secondary-background"
+      dialog id="first" testId="first-dialog" margin=0 width="100%" height="100%" max-width="100%" max-height="100%" box-sizing="border-box" padding=24 background-color="-exact-background" border-width=0
+        column gap=12
+          text testId="first-title" "First modal"
+          button testId="first-open-second" press=openSecond
+            text "Open second from first"
+          button testId="first-close" press=closeFirst
+            text "Close first"
+      dialog id="second" testId="second-dialog" margin=0 width="100%" height="100%" max-width="100%" max-height="100%" box-sizing="border-box" padding=24 background-color="-exact-background" border-width=0
+        column gap=12
+          text testId="second-title" "Second modal"
+          button testId="second-open-first" press=openFirst
+            text "Open first from second"
+          button testId="second-close" press=closeSecond
+            text "Close second"
+`;
+
+test('check judges only the topmost open modal dialog and ignores inert content beneath it', async () => {
+  const session = await open({ host: 'web', url: await built('modal-dialogs', MODAL_DIALOGS), size: [390, 844] });
+  try {
+    // Closed: background defects are reported.
+    const closed = (await checkOp(session, ['light'])).check[0];
+    expect(closed.findings.some(f => f.node === 'bg-tiny' && f.kind === 'target')).toBe(true);
+
+    // First modal open: background page is inert and produces no findings.
+    await session.tap('open-first');
+    await session.clock('settle');
+    const first = (await checkOp(session, ['light'])).check[0];
+    expect(first.findings).toEqual([]);
+
+    // Second modal stacked over first (later in DOM order): first modal is inert behind second.
+    await session.tap('first-open-second');
+    await session.clock('settle');
+    const stacked = (await checkOp(session, ['light'])).check[0];
+    expect(stacked.findings).toEqual([]);
+    const stackedObs = await session.op({ op: 'check' });
+    const tree = await session.tree();
+    const byId = new Map(tree.nodes.map(n => [n.id, n.props?.testId]));
+    const observed = new Set(stackedObs.items.map(it => byId.get(it.id)).filter(Boolean));
+    expect(observed.has('second-title')).toBe(true);
+    expect(observed.has('first-title')).toBe(false);
+    expect(observed.has('page-title')).toBe(false);
+
+    // Reverse DOM order: open second first, then open first on top of second.
+    await session.tap('second-close');
+    await session.tap('first-close');
+    await session.clock('settle');
+    await session.tap('open-second');
+    await session.tap('second-open-first');
+    await session.clock('settle');
+    const reversed = (await checkOp(session, ['light'])).check[0];
+    expect(reversed.findings).toEqual([]);
+    const reversedObs = await session.op({ op: 'check' });
+    const reversedSeen = new Set(reversedObs.items.map(it => byId.get(it.id)).filter(Boolean));
+    expect(reversedSeen.has('first-title')).toBe(true);
+    expect(reversedSeen.has('second-title')).toBe(false);
+    expect(reversedSeen.has('page-title')).toBe(false);
+  } finally { await session.close(); }
+}, 120000);
+
+// #4169: CSS Text 3 §4.1.3 hangs preserved trailing spaces, tabs and ideographic spaces at line ends under
+// `white-space: pre-wrap` without overflowing the box; real visible overflow must still report `clipped`.
+test('pre-wrap hanging trailing spaces are not clipped, while real visible overflow still is', async () => {
+  const webDir = resolve(ROOT, 'host/web'), webJsDir = resolve(ROOT, 'host/web-js');
+  const html = `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+    html { font-size: 53px; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+    body { margin: 0; background: #fff; color: #10201c; }
+    .col { display: flex; flex-direction: column; padding: 4px 22px; }
+    .bubble { max-width: 86%; padding: 10px 15px; border-radius: 20px; box-sizing: border-box; }
+    .chat { display: block; font-size: ${16 / 17}rem; line-height: 1.4375; white-space: pre-wrap; overflow-wrap: break-word; }
+    .box { width: 120px; font-size: 20px; line-height: 1.4; white-space: pre-wrap; }
+    .clip { overflow: hidden; }
+  </style><div id="exact-root">
+    <div class="col" style="align-items:flex-end"><div class="bubble" style="background:#245c46"><span data-exact-text id="mine" class="chat" style="color:#fff">What should I look for on the sugar kelp?</span></div></div>
+    <div class="col" style="align-items:flex-start"><div class="bubble" style="background:#e9e9eb"><span data-exact-text id="theirs" class="chat">Hold it up to the light and look for the ruffled edge.</span></div></div>
+    <div data-exact-text id="soft-spaces" class="box">hello world          next</div>
+    <div data-exact-text id="soft-tabs" class="box">hello world\t\t\tnext</div>
+    <div data-exact-text id="soft-u3000" class="box">hello world\u3000\u3000\u3000\u3000\u3000next</div>
+    <div data-exact-text id="hard-spaces" class="box">hello world          \nnext          </div>
+    <div data-exact-text id="clipped-prewrap" class="box clip">hello world          next</div>
+    <div id="clip-wrap" class="clip" style="width:120px"><div data-exact-text id="parent-clip" class="box">hello world          next</div></div>
+    <div id="folded-wrap" class="clip" style="width:120px;font-size:20px;line-height:1.4"><span data-exact-text id="folded-prewrap" style="display:contents;white-space:pre-wrap">hello world          next</span></div>
+    <div data-exact-text id="spans-prewrap" class="box"><span>hello world</span><span>          </span><span>next</span></div>
+    <div data-exact-text id="nested-prewrap" class="box" style="white-space:normal"><span style="white-space:pre-wrap">hello world          next</span></div>
+    <div data-exact-text id="leading-tabs" class="box">\t\t\t\thello</div>
+    <div data-exact-text id="rtl-prewrap" class="box" dir="rtl">hello world          next</div>
+    <div data-exact-text id="align-right" style="width:268px;font-size:49.88px;line-height:1.4;white-space:pre-wrap;text-align:right">What should I look for on the sugar kelp?</div>
+    <div data-exact-text id="align-center" style="width:268px;font-size:49.88px;line-height:1.4;white-space:pre-wrap;text-align:center">What should I look for on the sugar kelp?</div>
+    <div data-exact-text id="over-word" class="box">supercalifragilisticexpialidocious</div>
+    <div data-exact-text id="over-word-clip" class="box clip">supercalifragilisticexpialidocious</div>
+    <div data-exact-text id="over-mixed" class="box">hello world          supercalifragilisticexpialidocious</div>
+    <div data-exact-text id="over-rtl" class="box" dir="rtl">supercalifragilisticexpialidocious</div>
+    <div data-exact-text id="over-nbsp" class="box">hello world\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0next</div>
+    <div data-exact-text id="over-height" class="box" style="height:20px">hello world next</div>
+    <div data-exact-text id="over-pre" class="box" style="white-space:pre">hello world this overflows</div>
+    <div data-exact-text id="over-nested-pre" class="box"><span style="white-space:pre">hello world this overflows</span></div>
+    <div data-exact-text id="over-nowrap" class="box" style="white-space:nowrap">hello world this overflows</div>
+    <div data-exact-text id="over-atomic" class="box">hi <span style="display:inline-block;width:140px;height:16px"></span></div>
+    <div data-exact-text id="over-img" class="box">hi <img width="140" height="16" alt="" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"></div>
+    <div data-exact-text id="over-inline-pad" class="box"><span style="padding:0 12px;border:2px solid #000">hello world          </span>next</div>
+  </div>`;
+  const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === '/') return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    if (path === '/navigation.js') return new Response(Bun.file(resolve(webDir, 'navigation.js')), { headers: { 'content-type': 'text/javascript' } });
+    if (path.startsWith('/navigation/')) return new Response(Bun.file(resolve(webDir, path.slice(1))), { headers: { 'content-type': 'text/javascript' } });
+    for (const base of [webJsDir, webDir]) {
+      const file = resolve(base, path.slice(1));
+      if (existsSync(file)) return new Response(Bun.file(file), { headers: { 'content-type': 'text/javascript' } });
+    }
+    return new Response('', { status: 404 });
+  } });
+  const browser = await suiteBrowser('chromium');
+  const page = await browser.newPage({ viewport: { width: 390, height: 2600 } });
+  try {
+    await page.goto(server.url.href);
+    const obs = await page.evaluate(async () => {
+      const { observe } = await import('/check.js');
+      const views = new Map([...document.querySelectorAll('#exact-root [id]')].map((el) => [el.id, el]));
+      return observe(views);
+    });
+    const clipped = judge(obs, null).filter((f) => f.kind === 'clipped').map((f) => f.id).sort();
+    expect(clipped).toEqual([
+      'over-atomic', 'over-height', 'over-img', 'over-inline-pad', 'over-mixed',
+      'over-nbsp', 'over-nested-pre', 'over-nowrap', 'over-pre', 'over-rtl', 'over-word', 'over-word-clip',
+    ]);
+    // Every fitting pre-wrap bubble keeps its ink inside its box, not past the hanging space.
+    for (const id of ['mine', 'theirs', 'soft-spaces', 'soft-tabs', 'soft-u3000', 'hard-spaces', 'clipped-prewrap', 'parent-clip', 'folded-prewrap', 'spans-prewrap', 'nested-prewrap', 'leading-tabs', 'rtl-prewrap', 'align-right', 'align-center']) {
+      const it = obs.items.find((x) => x.id === id);
+      expect(it, id).toBeDefined();
+      expect(it.over, id).toBeUndefined();
+      expect(it.cut, id).toBeUndefined();
+      if (it.ink) {
+        expect(it.ink.x, id).toBeGreaterThanOrEqual(it.x - 0.5);
+        expect(it.ink.x + it.ink.w, id).toBeLessThanOrEqual(it.x + it.w + 0.5);
+      }
+    }
+  } finally {
+    await page.close();
+    server.stop(true);
+  }
+}, 30_000);

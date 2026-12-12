@@ -134,20 +134,10 @@ pub fn encode(
             bytes: &mut blocks,
             row: format.level_bytes(pw, 4) as usize,
         };
-        let plane = |texel: usize| Plane {
-            texels: if texel == 4 {
-                padded.clone()
-            } else {
-                padded
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|p| p[..texel].to_vec())
-                    .collect()
-            },
-            width: pw,
-            height: ph,
-            texel: texel as u32,
+        let plane = match format {
+            TextureFormat::Bc4 => pack::<1>(padded),
+            TextureFormat::Bc5 => pack::<2>(padded),
+            _ => padded,
         };
         let stateless = || Ok(());
         use ctt_intel_texture_compressor as ispc;
@@ -158,18 +148,18 @@ pub fn encode(
                 } else {
                     ispc::bc7::opaque_basic_settings()
                 };
-                strips(&plane(4), out, stateless, |_, data, rows, out| {
+                strips(&plane, out, stateless, |_, data, rows, out| {
                     let surface = ispc::RgbaSurface::new(data, pw, rows, pw * 4);
                     ispc::bc7::compress_blocks_into(&settings, &surface, out);
                     Ok(())
                 })?;
             }
-            TextureFormat::Bc5 => strips(&plane(2), out, stateless, |_, data, rows, out| {
+            TextureFormat::Bc5 => strips(&plane, out, stateless, |_, data, rows, out| {
                 let surface = ispc::RgSurface::new(data, pw, rows, pw * 2);
                 ispc::bc5::compress_blocks_into(&surface, out);
                 Ok(())
             })?,
-            TextureFormat::Bc4 => strips(&plane(1), out, stateless, |_, data, rows, out| {
+            TextureFormat::Bc4 => strips(&plane, out, stateless, |_, data, rows, out| {
                 ispc::bc4::compress_blocks_into(&ispc::RSurface::new(data, pw, rows, pw), out);
                 Ok(())
             })?,
@@ -177,7 +167,7 @@ pub fn encode(
                 let config = astc_config(rgba.srgb, channels, false)?;
                 let swizzle = astc_swizzle(channels);
                 let context = || ctt_astcenc::Context::new(&config).map_err(|e| e.to_string());
-                strips(&plane(4), out, context, |context, data, rows, out| {
+                strips(&plane, out, context, |context, data, rows, out| {
                     let mut texels = data[..(pw * rows * 4) as usize].to_vec();
                     let mut planes = [texels.as_mut_ptr().cast::<std::ffi::c_void>()];
                     let mut image = astc_image(pw, rows, &mut planes);
@@ -195,7 +185,7 @@ pub fn encode(
     Ok(TextureData {
         mips,
         format,
-        ..rgba.clone()
+        ..*rgba
     })
 }
 
@@ -223,13 +213,26 @@ fn pad(texels: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     (pw, ph, out)
 }
 
-/// Padded texels of one level with `texel` bytes each (RGBA, RG or R).
-struct Plane {
-    texels: Vec<u8>,
-    width: u32,
-    height: u32,
-    texel: u32,
+/// Keep just R or RG in the padded level. Writes never overtake unread texels.
+fn pack<const N: usize>(mut rgba: Vec<u8>) -> Vec<u8> {
+    let pixels = rgba.len() / 4;
+    for i in 0..pixels {
+        rgba.copy_within(i * 4..i * 4 + N, i * N);
+    }
+    rgba.truncate(pixels * N);
+    rgba
 }
+
+#[test]
+fn pack_keeps_the_leading_channels_in_place() {
+    let pixels = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    assert_eq!(pack::<1>(pixels.clone()), [1, 5, 9]);
+    let start = pixels.as_ptr();
+    let rg = pack::<2>(pixels);
+    assert_eq!(rg, [1, 2, 5, 6, 9, 10]);
+    assert_eq!(rg.as_ptr(), start);
+}
+
 /// One level's encoded bytes and the bytes of one row of blocks.
 struct Blocks<'a> {
     bytes: &'a mut [u8],
@@ -239,33 +242,28 @@ struct Blocks<'a> {
 /// Encode block rows on every core; strips are independent whole block rows.
 /// Each worker owns the state `init` makes (an ASTC context), never shared.
 fn strips<S>(
-    plane: &Plane,
+    texels: &[u8],
     out: Blocks,
     init: impl Fn() -> Result<S, String> + Sync,
     encode: impl Fn(&mut S, &[u8], u32, &mut [u8]) -> Result<(), String> + Sync,
 ) -> Result<(), String> {
-    const ROWS: u32 = 16;
-    let input_row = (plane.width * plane.texel * 4) as usize;
-    let jobs = std::sync::Mutex::new(
-        out.bytes
-            .chunks_mut(out.row * ROWS as usize)
-            .enumerate()
-            .collect::<Vec<_>>(),
-    );
+    const ROWS: usize = 16;
+    let block_rows = out.bytes.len() / out.row;
+    let input_row = texels.len() / block_rows;
+    let jobs = std::sync::Mutex::new(out.bytes.chunks_mut(out.row * ROWS).enumerate());
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let block_rows = plane.height / 4;
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.min(block_rows.div_ceil(ROWS) as usize))
+        let workers: Vec<_> = (0..threads.min(block_rows.div_ceil(ROWS)))
             .map(|_| {
                 scope.spawn(|| -> Result<(), String> {
                     let mut state = init()?;
                     loop {
-                        let Some((index, out)) = jobs.lock().unwrap().pop() else {
+                        let Some((index, out)) = jobs.lock().unwrap().next_back() else {
                             return Ok(());
                         };
-                        let first = index as u32 * ROWS;
-                        let rows = ROWS.min(block_rows - first) * 4;
-                        let input = &plane.texels[first as usize * input_row..];
+                        let first = index * ROWS;
+                        let rows = ROWS.min(block_rows - first) as u32 * 4;
+                        let input = &texels[first * input_row..];
                         encode(&mut state, input, rows, out)?;
                     }
                 })

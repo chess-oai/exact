@@ -208,6 +208,8 @@ impl<D: DataSource> Presenter<D> {
             debug_assert!(self.is_select(id));
             self.close_unrelated_for_select(id, now_ms);
             Some(key)
+        } else if mode == SurfaceOpen::Popover {
+            self.replace_popover_surface(invoker, now_ms)
         } else {
             self.replace_surface(invoker, now_ms)
         }

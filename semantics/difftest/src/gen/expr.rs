@@ -501,9 +501,9 @@ impl Gen<'_> {
             2 => format!("({}).length", self.sized(env, d)),
             // `round` is JavaScript's `Math.round` (LLP 1102 §3.2).
             3 => {
-                let f = *self
-                    .rng
-                    .pick(&["floor", "ceil", "round", "sin", "cos", "cbrt"]);
+                let f = *self.rng.pick(&[
+                    "floor", "ceil", "round", "sin", "cos", "cbrt", "sqrt", "exp",
+                ]);
                 format!("{f}({})", self.expr(env, &Ty::Num, d, false))
             }
             6 => {
@@ -651,10 +651,17 @@ impl Gen<'_> {
             }
             1 => {
                 let (at, off) = (num(self), number(*self.rng.pick(OFFSETS)));
-                let style =
-                    *self
-                        .rng
-                        .pick(&["\"medium\"", "\"month-year\"", "\"month-day\"", "\"iso\""]);
+                let style = *self.rng.pick(&[
+                    "\"medium\"",
+                    "\"month-year\"",
+                    "\"month-day\"",
+                    "\"weekday\"",
+                    "\"weekday-short\"",
+                    "\"weekday-narrow\"",
+                    "\"month\"",
+                    "\"month-short\"",
+                    "\"iso\"",
+                ]);
                 format!("formatDate({at}, {off}, {style})")
             }
             // LLP 1116 D8: `decimal`, `percent` and `currency` beside

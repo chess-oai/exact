@@ -139,8 +139,7 @@ impl Parser {
                 _ => return Err(SyntaxError {
                     id: "syntax-property-form",
                     message: "a property takes `expect state`, `only writes`, `writes none`, or `command`".into(),
-                    span,
-                }),
+                    span, related: Vec::new() }),
             }
         };
         self.newline()?;
@@ -171,8 +170,7 @@ impl Parser {
             _ => return Err(SyntaxError {
                 id: "syntax-property-value",
                 message: "a property value is a number, string, bool, `none`, or `[]`; `in` also admits `some`".into(),
-                span: token.span,
-            }),
+                span: token.span, related: Vec::new() }),
         })
     }
 }

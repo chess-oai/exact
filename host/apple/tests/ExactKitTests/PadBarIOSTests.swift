@@ -8,10 +8,10 @@ import XCTest
 /// The number pads' bar (LLP 1116.003 D7): the decimal pad has no minus key
 /// and no Return key, so a field on it gets, in the keyboard's accessory bar,
 /// ± where its `min` is below zero, which flips the sign and fires `input` as
-/// a keystroke does (round 5's unit converter), and Done, always (LLP
-/// 1116.008 D8; expense-tracker's amount had no way to put the pad away),
-/// which does what Return does and puts the keyboard away. A keyboard that
-/// has both keys gets no bar.
+/// a keystroke does (round 5's unit converter), and Done unless the field
+/// says `keyboardDoneButton=false` (LLP 1116.008 D8; expense-tracker's amount
+/// had no way to put the pad away), which does what Return does and puts the
+/// keyboard away. A keyboard that has both keys gets no bar.
 ///
 /// LLP 1116.006 D6 over `scripts/fixtures/pad-bar.contract`: the bar is the
 /// platform's. Round 8's converter showed an opaque white band across the
@@ -160,7 +160,7 @@ final class PadBarIOSTests: XCTestCase {
     /// number pad and the bar, 350 points over the screen's bottom.
     private let keys: CGFloat = 524
 
-    func testTheBarPaintsNoBandAndTheFieldsSectionStaysAboveIt() throws {
+    func testTheBarPaintsNoBandAndTheFieldsRowStaysAboveIt() throws {
         guard hostedWindowScene() != nil else {
             throw missing("scene", "keyboard ownership requires the hosted app responder chain")
         }
@@ -214,7 +214,7 @@ final class PadBarIOSTests: XCTestCase {
             abs(route.node.convert(route.node.laidOutBox, to: nil).maxY - self.keys) < 0.5
                 && abs(box(list).maxY - window.bounds.maxY) < 0.5
                 && abs(list.adjustedContentInset.bottom - (window.bounds.maxY - self.keys)) < 0.5
-                && [from, swap].allSatisfy { box($0).maxY <= self.keys + 0.5 && box($0).minY >= box(nav.navigationBar).maxY - 0.5 }
+                && box(from).maxY <= self.keys + 0.5 && box(from).minY >= box(nav.navigationBar).maxY - 0.5
         }
         XCTAssertEqual(box(p.documentHost), window.bounds, "the native container remains full-size under the keys")
         XCTAssertEqual(route.node.convert(route.node.laidOutBox, to: nil).maxY, keys, accuracy: 0.5, "the route's content root ends at the keys' top (LLP 1123 D3, D7)")
@@ -228,10 +228,11 @@ final class PadBarIOSTests: XCTestCase {
             }
             ancestor = view.superview
         }
-        for v in [from, swap] {
-            XCTAssertLessThanOrEqual(box(v).maxY, keys + 0.5, "\(v.props["testId"] ?? "") above the bar: \(box(v))")
-            XCTAssertGreaterThanOrEqual(box(v).minY, box(nav.navigationBar).maxY - 0.5, "\(v.props["testId"] ?? "") below the navigation bar: \(box(v))")
-        }
+        let row = try XCTUnwrap(sequence(first: from as UIView, next: \.superview).first { $0 is UICollectionViewCell }, "the field's row is in a cell")
+        XCTAssertLessThanOrEqual(box(row).maxY, keys + 0.5, "the field's row above the bar: \(box(row))")
+        XCTAssertGreaterThanOrEqual(box(from).minY, box(nav.navigationBar).maxY - 0.5, "the field below the navigation bar: \(box(from))")
+        // The rest of the section is not brought above the keys, as in UIKit's list and SwiftUI's `Form` (LLP 1116.003 D2.1)
+        XCTAssertGreaterThan(box(swap).maxY, keys + 0.5, "Swap's foot stays under the keys: \(box(swap))")
         // The background continues below the scroller, where the keys begin.
         let behind = try XCTUnwrap(view.backgroundColor).resolvedColor(with: view.traitCollection)
         XCTAssertEqual(behind, try XCTUnwrap(list.backgroundColor).resolvedColor(with: view.traitCollection), "the list's background behind the bar")
@@ -320,7 +321,62 @@ final class PadBarIOSTests: XCTestCase {
         XCTAssertEqual(bar.tintColor, .systemGreen, "the bar follows the tint")
     }
 
-    func testDoneIsOnEveryPadAndDoesWhatReturnDoes() throws {
+    func testAFormCanProvideItsOwnDoneActionWithoutLosingThePadOrSignKey() throws {
+        // A phone sign-in whose own Next button submits: the pad and its
+        // AutoFill stay, and only Done goes.
+        let (_, node, window) = field(["inputMode": "tel", "autocomplete": "tel"], handlers: ["input", "submit"])
+        defer { window.isHidden = true }
+        let field = try XCTUnwrap(node.field)
+        XCTAssertEqual(keys(node), ["padDone"])
+        XCTAssertTrue(field.becomeFirstResponder())
+        defer { field.resignFirstResponder() }
+        node.applyProps(set: ["keyboardDoneButton": "false"], clear: [])
+        XCTAssertNil(field.inputAccessoryView)
+        XCTAssertTrue(field.isFirstResponder, "the field keeps its pad")
+        XCTAssertEqual(field.keyboardType, .phonePad)
+        XCTAssertEqual(field.textContentType, .telephoneNumber)
+
+        // A negative range keeps its sign key, and clearing the prop brings Done back.
+        node.applyProps(set: ["inputMode": "decimal", "min": "-1"], clear: [])
+        XCTAssertEqual(keys(node), ["toggleSign"])
+        node.applyProps(set: [:], clear: ["keyboardDoneButton"])
+        XCTAssertEqual(keys(node), ["toggleSign", "padDone"])
+    }
+
+    /// Done turned off while the pad shows: the field reloads its input
+    /// views, so the bar leaves the keys at once and the keys stay up.
+    func testTurningDoneOffWhileThePadShowsTakesTheBarOffTheKeys() throws {
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "the system keyboard needs the hosted app's window scene")
+        }
+        let p = Presenter(), host = UIViewController()
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        sessionWindow = window
+        let node = NodeView(id: 1, kind: "input", presenter: p)
+        node.frame = CGRect(x: 20, y: 120, width: 300, height: 44)
+        node.handlers = ["input", "submit"]
+        host.view.addSubview(node); p.views[node.id] = node
+        node.applyProps(set: ["inputMode": "tel", "autocomplete": "tel"], clear: [])
+        let field = try XCTUnwrap(node.field)
+        XCTAssertTrue(field.becomeFirstResponder())
+        defer { field.resignFirstResponder() }
+        let bar = try XCTUnwrap(field.inputAccessoryView)
+        waitFor("the Done bar shows above the pad", cap: 10) { bar.window != nil }
+
+        node.applyProps(set: ["keyboardDoneButton": "false"], clear: [])
+        XCTAssertNil(field.inputAccessoryView)
+        waitFor("the Done bar leaves the keys", cap: 10) { bar.window == nil }
+        XCTAssertTrue(field.isFirstResponder, "the pad stays up")
+
+        node.applyProps(set: [:], clear: ["keyboardDoneButton"])
+        let restored = try XCTUnwrap(field.inputAccessoryView)
+        waitFor("Done comes back above the pad", cap: 10) { restored.window != nil }
+    }
+
+    func testDoneIsOnEveryPadByDefaultAndDoesWhatReturnDoes() throws {
         // number-field's converter: a negative min and enterkeyhint="done", ± and Done.
         let (p, node, window) = field(["inputMode": "decimal", "min": "-273.15", "enterKeyHint": "done", "value": "-40"], handlers: ["input", "change"])
         defer { window.isHidden = true }

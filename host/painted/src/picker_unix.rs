@@ -183,6 +183,12 @@ pub(crate) fn open_at_fd(dir_fd: libc::c_int, name: &str, mode: i32) -> Option<F
     Some(file)
 }
 
+/// File-type bits of `stat.st_mode` (`u32` on 32-bit bionic where `mode_t` and `S_IF*` are `u16`).
+#[allow(clippy::unnecessary_cast)]
+fn file_kind(st_mode: impl Into<u32>) -> libc::mode_t {
+    (st_mode.into() as libc::mode_t) & libc::S_IFMT
+}
+
 /// Atomically rename `from` to `to` within the open directory descriptor `dir_fd`.
 /// Refuses to overwrite an existing symbolic link, directory, or non-regular file at `to`.
 pub(crate) fn rename_at_fd(dir_fd: libc::c_int, from: &str, to: &str) -> bool {
@@ -193,7 +199,7 @@ pub(crate) fn rename_at_fd(dir_fd: libc::c_int, from: &str, to: &str) -> bool {
         return false;
     };
     match fstatat_nofollow(dir_fd, &to_c) {
-        Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFREG => {}
+        Ok(st) if file_kind(st.st_mode) == libc::S_IFREG => {}
         Ok(_) => return false,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return false,
@@ -343,7 +349,7 @@ pub(crate) fn open_dir_from(
         }
         let leaf_c = c_name(leaf).ok()?;
         match fstatat_nofollow(dir.as_raw_fd(), &leaf_c) {
-            Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFDIR => {
+            Ok(st) if file_kind(st.st_mode) == libc::S_IFDIR => {
                 remove_raw(&dir, &leaf_c, 0).ok()?;
             }
             Ok(_) => return None,
@@ -485,7 +491,7 @@ fn place_from_with(
         let leaf_c = c_name(leaf).ok()?;
         match fstatat_nofollow(held.last()?.1.as_raw_fd(), &leaf_c) {
             Ok(st) => {
-                let kind = st.st_mode & libc::S_IFMT;
+                let kind = file_kind(st.st_mode);
                 if kind != libc::S_IFREG && kind != libc::S_IFDIR {
                     return None;
                 }
@@ -514,7 +520,7 @@ pub(crate) fn stamp_from(path: &str, roots: [PathBuf; 3]) -> Option<crate::picke
     }
     let leaf_c = c_name(leaf).ok()?;
     let info = fstatat_nofollow(dir.as_raw_fd(), &leaf_c).ok()?;
-    if (info.st_mode & libc::S_IFMT) != libc::S_IFREG {
+    if file_kind(info.st_mode) != libc::S_IFREG {
         return None;
     }
     Some(crate::picker::AppFileStamp::from_unix(
@@ -523,6 +529,8 @@ pub(crate) fn stamp_from(path: &str, roots: [PathBuf; 3]) -> Option<crate::picke
         info.st_size as u64,
         info.st_mtime as i64,
         info.st_mtime_nsec as i64,
+        info.st_ctime as i64,
+        info.st_ctime_nsec as i64,
     ))
 }
 

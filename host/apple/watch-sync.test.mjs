@@ -77,6 +77,9 @@ describe('watch signing reports requirements and the profiles it checked', () =>
     ['Ad Hoc archive and a watch profile missing a required device', app, archivePhone, [archiveWatch], watchId, [
       `Watch app profile (${watchId}): ${describeProfile(archiveWatch)} — lacks coverage for required device IDs (spare).`,
     ]],
+    ['tvOS-only watch profile for the watch App ID', app, legacyPhone, [{ ...legacyWatch, name: 'tvOS watch', platforms: ['tvOS'] }], watchId, [
+      `Watch app profile (${watchId}): "tvOS watch" (App ID prefix LEGACY, team TEAM) — targets tvOS, not iOS.`,
+    ]],
   ])('%s', async (_case, fixture, like, installed, failedId, rows) => {
     const { watchProfiles } = await import('./watch.mjs');
     const archive = like.method === 'adhoc';
@@ -86,6 +89,7 @@ describe('watch signing reports requirements and the profiles it checked', () =>
         `host/apple: no installed profile for ${failedId} meets every requirement.`,
         'Requirements',
         '  - must be unexpired.',
+        '  - must target iOS.',
         `  - must belong to the iPhone app's team ${like.team}.`,
         `  - must share the iPhone app's App ID prefix (${like.prefix}).`,
         `  - must use the ${archive ? 'Ad Hoc' : 'development'} signing method.`,
@@ -113,6 +117,7 @@ test('the watch profile must grant the App Group and, for secrets, the shared Ke
     'host/apple: no installed profile for dev.exact.sync.watchkitapp meets every requirement.',
     'Requirements',
     '  - must be unexpired.',
+    '  - must target iOS.',
     "  - must belong to the iPhone app's team TEAM.",
     "  - must share the iPhone app's App ID prefix (PREFIX).",
     '  - must use the development signing method.',

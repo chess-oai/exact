@@ -10,8 +10,9 @@
 //! from it as the runtime boots. The build runs it through [`main`]; the
 //! server (LLP 1048.000 D10) runs the same render per request.
 //!
-//! No action runs, no timer fires and the clock stays where boot put it:
-//! the completion rule ignores them. A source asking for what the
+//! The clock stays at boot time. The request pump lands answer timers
+//! already due, while Contract actions and timers wait for the client.
+//! A source asking for what the
 //! environment doesn't hold — SQLite, kept secrets, a grant the host
 //! doesn't hold, surface work — is refused there and keeps its placeholder;
 //! the checkpoint lists it and the client asks it after adoption.
@@ -45,6 +46,7 @@ pub use page::{capture, capture_js, page, page_with_rules, scroll_document_js};
 pub use pages::{pages, Listed};
 pub use requests::{render_with_at, settle};
 pub use serve::{expire_renders, Serve, Server, Stopper};
+use source::render_ctx;
 pub use source::Anonymous;
 
 // The render never lays out (the projection is style rows, not boxes): its
@@ -54,7 +56,8 @@ use exact_kernel::Kernel;
 use exact_plan::{Plan, RenderPolicy};
 use exact_runner::{DataSource, Interrupt, Runner};
 use exact_web::document::{
-    build_locations, checkpoint, digest, project_at, read_checkpoint, route_at, Document, Site,
+    build_locations, checkpoint, digest, project_at_origin, read_checkpoint, route_at, Document,
+    Site,
 };
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,6 +128,9 @@ pub struct Rendered {
     pub runtime_form: bool,
     /// Whether the document restores the reader's saved appearance before paint.
     pub chooses_scheme: bool,
+    /// Persisted root slots `(app, window)` the plan declares (LLP 1116 D5),
+    /// for waiting pages to wake when any is stored.
+    pub persisted_state: (Vec<String>, Vec<String>),
     /// The render drew secure randomness, which is the device's (LLP
     /// 1069.005 D2): its page is its reader's alone.
     pub drew: bool,
@@ -311,6 +317,7 @@ pub(crate) fn render_with_faults_at<D: DataSource + 'static, F: Fn() -> D>(
     delivery: &exact_runner::delivery::Delivery,
     faults: Option<&exact_runner::runner::faults::Faults>,
     tables: Option<&exact_web::document::NodeTables>,
+    shell: Option<&str>,
 ) -> Result<Rendered, String> {
     let program = plan.into();
     let plan = &program;
@@ -322,6 +329,7 @@ pub(crate) fn render_with_faults_at<D: DataSource + 'static, F: Fn() -> D>(
         data,
         viewport,
         location,
+        render_ctx(site.origin, location, shell),
         deadline,
         direct,
         now_ms,
@@ -338,6 +346,7 @@ pub(crate) fn render_with_faults_at<D: DataSource + 'static, F: Fn() -> D>(
                     &tree,
                     &page.runner,
                     exact_web::document::Writing {
+                        origin: site.origin,
                         js_target: ids == Ids::Any,
                         prioritize_image: true,
                         tables,
@@ -350,7 +359,7 @@ pub(crate) fn render_with_faults_at<D: DataSource + 'static, F: Fn() -> D>(
             Err(why) if projection == Projection::Auto => {
                 return with_kernel(
                     plan, data, page, &why, viewport, location, site, deadline, delivery, faults,
-                    tables,
+                    tables, shell,
                 );
             }
             Err(why) => {
@@ -360,7 +369,7 @@ pub(crate) fn render_with_faults_at<D: DataSource + 'static, F: Fn() -> D>(
         }
     } else if ids == Ids::Any && projects_as_booted(plan) {
         Some((
-            project_at(&page.runner, location, ids == Ids::Any, tables)
+            project_at_origin(&page.runner, location, site.origin, ids == Ids::Any, tables)
                 .map_err(|e| e.to_string())?,
             page.runner.handlers(),
         ))
@@ -398,6 +407,7 @@ pub(crate) fn with_kernel<D: DataSource + 'static, F: Fn() -> D>(
     delivery: &exact_runner::delivery::Delivery,
     faults: Option<&exact_runner::runner::faults::Faults>,
     tables: Option<&exact_web::document::NodeTables>,
+    shell: Option<&str>,
 ) -> Result<Rendered, String> {
     crate::log(format_args!("render {location}: with a kernel ({why})"));
     if matches!(why, exact_runner::DocTreeError::Unsupported(_)) {
@@ -429,6 +439,7 @@ pub(crate) fn with_kernel<D: DataSource + 'static, F: Fn() -> D>(
         delivery,
         faults,
         tables,
+        shell,
     )
 }
 
@@ -454,6 +465,7 @@ fn written<D: DataSource + 'static, F: Fn() -> D>(
     tables: Option<&exact_web::document::NodeTables>,
 ) -> Result<Rendered, String> {
     let (checkpoint, settled, clocked) = (page.checkpoint.clone(), page.settled, page.clocked);
+    let ctx = page.ctx.clone();
     debug_assert!(!page.runner.faults().has_source_hold());
     let mut drew = ambient_tainted(&mut page.runner);
     retire(page, data);
@@ -482,9 +494,11 @@ fn written<D: DataSource + 'static, F: Fn() -> D>(
                 .boot(|| {
                     exact_runner::page::defer_media(defer_media, || {
                         isolate_boot(defer, String::new(), || {
+                            let mut source = Anonymous::new(data());
+                            source.render_web(Some(ctx));
                             let mut booted = Runner::boot_checkpoint(
                                 plan.clone(),
-                                Anonymous::new(data()),
+                                source,
                                 Kernel::with_monospace_on_demand(),
                                 &seed,
                                 Vec::new(),
@@ -501,7 +515,7 @@ fn written<D: DataSource + 'static, F: Fn() -> D>(
             // An open stream asked again at boot may draw or read the ambient clock
             drew |= ambient_tainted(&mut booted);
             (
-                project_at(&booted, location, ids == Ids::Any, tables)
+                project_at_origin(&booted, location, site.origin, ids == Ids::Any, tables)
                     .map_err(|e| e.to_string())?,
                 booted.handlers(),
             )
@@ -521,6 +535,7 @@ fn written<D: DataSource + 'static, F: Fn() -> D>(
 /// written.
 pub(crate) struct Settling<D: DataSource> {
     pub(crate) runner: Runner<Anonymous<D>>,
+    pub(crate) ctx: Arc<exact_runner::RenderWeb>,
     pub(crate) settled: Settled,
     pub(crate) checkpoint: String,
     /// Something was still due on its clock when it settled: a timer, a
@@ -549,6 +564,7 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
     data: &F,
     viewport: exact_runner::Viewport,
     location: &str,
+    ctx: Arc<exact_runner::RenderWeb>,
     deadline: Duration,
     detached: bool,
     now_ms: f64,
@@ -620,7 +636,8 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
         }
     };
     let defer = defers_routes(plan, location, ids);
-    let boot = |source| {
+    let boot = |mut source: Anonymous<D>| {
+        source.render_web(Some(ctx.clone()));
         let spec = faults.map_or_else(String::new, exact_runner::runner::faults::Faults::spec);
         exact_runner::page::Platform::Web.boot(|| {
             exact_runner::page::defer_media(defer_media, || {
@@ -666,6 +683,7 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
     let settled = match if booted_late {
         Ok(Settled::Deadline)
     } else {
+        executor.set_render(Some(ctx.clone()));
         activate(&mut runner, until)
             .and_then(|()| settle(&mut runner, &executor, until).map_err(|e| format!("{e:?}")))
     } {
@@ -682,6 +700,7 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
     if matches!(settled, Settled::Deadline) || faults.is_some() {
         drop(executor);
     } else {
+        executor.set_render(None);
         executor.forget(|_| false);
         let _ = executor.drain();
         EXECUTORS.with(|pool| pool.borrow_mut().push((grants, executor)));
@@ -690,6 +709,7 @@ pub(crate) fn settle_at<D: DataSource + 'static, F: Fn() -> D>(
     let clocked = runner.timer_due_ms().is_some() || runner.wants_frames();
     Ok(Settling {
         runner,
+        ctx,
         settled,
         checkpoint,
         clocked,
@@ -715,6 +735,7 @@ pub(crate) fn retire<D: DataSource + 'static, F: Fn() -> D>(page: Settling<D>, d
         ..
     } = page;
     if warm_realms()
+        && runner.data().placement() != exact_runner::Placement::Worker
         && runner.faults().is_empty()
         && !matches!(settled, Settled::Deadline)
         && !runner.data().abandoned_work_in_flight()
@@ -761,8 +782,23 @@ pub(crate) fn finish(
         activate: activation,
         runtime_form: false,
         chooses_scheme: exact_runner::uses::chooses_scheme(plan),
+        persisted_state: persisted_state(plan),
         drew,
     })
+}
+
+/// Persisted root slots `(app, window)` the plan declares (LLP 1116 D5).
+pub(crate) fn persisted_state(plan: &Plan) -> (Vec<String>, Vec<String>) {
+    let mut app = Vec::new();
+    let mut window = Vec::new();
+    for slot in &plan.slots {
+        match slot.persist {
+            exact_plan::PersistScope::App => app.push(plan.str(slot.name).to_owned()),
+            exact_plan::PersistScope::Window => window.push(plan.str(slot.name).to_owned()),
+            exact_plan::PersistScope::None => {}
+        }
+    }
+    (app, window)
 }
 
 /// `plan`'s bytes, for the digest: encoded once per plan a process renders,
@@ -836,7 +872,7 @@ pub(crate) fn make_realm<D: DataSource + 'static>(data: fn() -> D, plan: &Plan) 
         return;
     }
     let mut source = Anonymous::new(data());
-    if !plan.is_app(source.app_id()) {
+    if source.placement() == exact_runner::Placement::Worker || !plan.is_app(source.app_id()) {
         return;
     }
     source.bind(plan);
@@ -1342,5 +1378,77 @@ mod fence_tests {
         assert!(started.elapsed() < DEADLINE / 2, "{:?}", started.elapsed());
         assert_eq!(GOOD.load(Ordering::SeqCst), 1, "good was answered");
         assert_eq!(rendered.settled, Settled::Busy);
+    }
+
+    /// A relative fetch uses the same base as the page, including in a pre-made realm.
+    #[test]
+    fn render_passes_page_base_to_fresh_and_premade_realms() {
+        #[derive(Default)]
+        struct UrlEcho(Option<String>);
+        impl DataSource for UrlEcho {
+            fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+                let base = url::Url::parse(self.0.as_deref().expect("page base")).unwrap();
+                Ok(Value::str(base.join("data.json").unwrap().as_str()))
+            }
+            fn render_web(&mut self, render: Option<Arc<exact_runner::RenderWeb>>) {
+                self.0 = render.and_then(|r| r.url.clone());
+            }
+        }
+        assert_eq!(
+            render_ctx(Some("https://site.test"), "//evil.test/x", None)
+                .url
+                .as_deref(),
+            Some("https://site.test//evil.test/x")
+        );
+        let plan = contract::compile(
+            "component App\n  resource o = o() as shape string\n  view\n    text o\n",
+        )
+        .unwrap();
+        let site = Site {
+            name: "Origin",
+            origin: Some("https://site.test"),
+        };
+        for (shell, expected) in [
+            (Some(r#"<base href="/">"#), "/data.json"),
+            (Some(r#"<base href="/release/">"#), "/release/data.json"),
+            (Some("<base href='/release/'>"), "/release/data.json"),
+            (Some("<base href='/guides&#47;'>"), "/guides/data.json"),
+            (
+                Some("<base href='/guides&sol;release&#x2f'>"),
+                "/guides/release/data.json",
+            ),
+            (
+                Some("<!-- <base href='/ignored/'> --><title><base href='/ignored/'></title><template><base href='/ignored/'></template><base target='_blank'><BASE data-x='>' HREF = ../release/><base href=/ignored/>"),
+                "/release/data.json",
+            ),
+            (None, "/guides/data.json"),
+        ] {
+            make_realm(UrlEcho::default, &plan);
+            let rendered = render_with_faults_at(
+                &plan,
+                &UrlEcho::default,
+                Default::default(),
+                "/guides/one?tab=2#top",
+                &site,
+                DEADLINE,
+                Ids::Runtime,
+                Projection::Kernel,
+                0.0,
+                &Default::default(),
+                None,
+                None,
+                shell,
+            )
+            .unwrap();
+            assert!(
+                rendered
+                    .document
+                    .root
+                    .contains(&format!(">https://site.test{expected}<")),
+                "{}",
+                rendered.document.root
+            );
+        }
+        assert!(MADE.with(|m| m.borrow().is_none()));
     }
 }

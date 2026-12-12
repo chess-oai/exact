@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSync } from 'rolldown/utils';
 import { check, configure, implementationFor, moduleInterfaces } from '../src/typescript.mjs';
-import { languageModelToolCheck, languageModelTools } from '../src/__exact_binding.mjs';
+import { languageModelToolCheck, languageModelTools, moduleBinding } from '../src/__exact_binding.mjs';
 
 test('literal model declarations follow only constants whose objects cannot escape or mutate', () => {
   const declaration='export type LanguageModelToolSchemas = [];';
@@ -183,16 +183,16 @@ sample({ count: 'two' });
     expect(shared).not.toContain('export function reading(');
     expect(readFileSync(join(stage, '__exact_modules/scratch__cloud-fast.ts'), 'utf8')).toContain('extension: \"cloud\"');
     const binding = readFileSync(join(stage, '__exact_modules/scratch__cloud__apple.ts'), 'utf8');
-    const js = new Bun.Transpiler({ loader: 'ts' }).transformSync(binding);
-    writeFileSync(join(stage, 'binding.mjs'), js);
+    const otherBinding = readFileSync(join(stage, '__exact_modules/scratch__cloud-fast.ts'), 'utf8');
+    const transpiler = new Bun.Transpiler({ loader: 'ts' });
+    writeFileSync(join(stage, 'binding.mjs'), transpiler.transformSync(binding));
+    writeFileSync(join(stage, 'other-binding.mjs'), transpiler.transformSync(otherBinding));
     const calls = [], previous = globalThis.__exact_module;
     globalThis.__exact_module = async (body) => { calls.push(body); return { value: 7 }; };
     try {
       const bound = await import(join(stage, 'binding.mjs'));
       expect(await bound.reading()).toEqual({ value: 7 });
       expect(await bound.sample({ count: 2 })).toEqual({ value: 7 });
-      const otherBinding = readFileSync(join(stage, '__exact_modules/scratch__cloud-fast.ts'), 'utf8');
-      writeFileSync(join(stage, 'other-binding.mjs'), new Bun.Transpiler({ loader: 'ts' }).transformSync(otherBinding));
       const other = await import(join(stage, 'other-binding.mjs'));
       expect(await other.reading()).toEqual({ value: 7 });
       expect(calls).toEqual([
@@ -255,6 +255,152 @@ export const sent = put({ item: new Item({ 'text/plain': 'hello' }) });
       expect(calls).toEqual([{ extension: 'cloud', owner: '@scratch/cloud/apple', send: 'put', args: { item: { 'text/plain': 'hello' } } }]);
     } finally { globalThis.__exact_module = previous; }
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('overlapping source spreads in app.ts are refused while disjoint and non-source spreads pass (#3304)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'exact-spread-sources-'));
+  const libraries = resolve(dirname(fileURLToPath(import.meta.resolve(`@typescript/typescript-${process.platform}-${process.arch}/package.json`))), 'lib');
+  const runCase = async (name, files) => {
+    const stage = join(root, name);
+    mkdirSync(stage, { recursive: true });
+    writeFileSync(join(stage, 'app.contract.d.ts'), [
+      'export interface SourceMap {',
+      '  firstOnly: { args: []; result: number };',
+      '  shared: { args: []; result: string };',
+      '  secondOnly: { args: []; result: boolean };',
+      '}',
+      'export type Source = keyof SourceMap;',
+      'export type Sources = { [S in Source]: () => SourceMap[S]["result"] };',
+      'export type Answer = (source: Source) => unknown;',
+    ].join('\n'));
+    writeFileSync(join(stage, '__exact_entry.ts'), 'export * from "./app";\n');
+    for (const [rel, body] of Object.entries(files)) {
+      const full = join(stage, rel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, body);
+    }
+    await configure(stage, false, parseSync);
+    await check(stage, join(libraries, 'tsc'), libraries);
+  };
+  try {
+    // 1. Disjoint feature tables + non-source object spreads (even sharing a source name) pass.
+    await runCase('disjoint', {
+      'a.ts': 'import type { Sources } from "./app.contract.d.ts";\nexport const a: Pick<Sources, "firstOnly" | "shared"> = { firstOnly: () => 1, shared: () => "a" };\n',
+      'b.ts': 'import type { Sources } from "./app.contract.d.ts";\nexport const b: Pick<Sources, "secondOnly"> = { secondOnly: () => true };\n',
+      'app.ts': [
+        'import type { Answer, Sources } from "./app.contract.d.ts";',
+        'import { a } from "./a.ts";',
+        'import { b } from "./b.ts";',
+        'export const grants = "";',
+        'const defaults = { shared: "fallback", extra: 1 };',
+        'const merged = { ...defaults, shared: "override" };',
+        'const sources: Sources = { ...a, ...b };',
+        'export const answer: Answer = s => (merged.shared, sources[s]());',
+      ].join('\n'),
+    });
+
+    // 2. Two feature tables both answering `shared` are refused.
+    const twoSpreads = await runCase('overlap-two', {
+      'a.ts': 'import type { Sources } from "./app.contract.d.ts";\nexport const first: Pick<Sources, "firstOnly" | "shared"> = { firstOnly: () => 1, shared: () => "a" };\n',
+      'b.ts': 'import type { Sources } from "./app.contract.d.ts";\nexport const second: Pick<Sources, "shared" | "secondOnly"> = { shared: () => "b", secondOnly: () => true };\n',
+      'app.ts': [
+        'import type { Answer, Sources } from "./app.contract.d.ts";',
+        'import { first } from "./a.ts";',
+        'import { second } from "./b.ts";',
+        'export const grants = "";',
+        'const sources: Sources = { ...first, ...second };',
+        'export const answer: Answer = s => sources[s]();',
+      ].join('\n'),
+    }).then(() => null, e => e.message);
+    expect(twoSpreads).toContain('duplicate source "shared"');
+    expect(twoSpreads).toContain('`...first`');
+    expect(twoSpreads).toContain('`...second`');
+
+    // 3. Spread overlapping with an explicit property in either order is refused (our check or TS2783).
+    for (const [label, body, pattern] of [
+      ['spread-then-prop', 'const sources: Sources = { ...first, shared: () => "local", secondOnly: () => true };', /duplicate source "shared"/],
+      ['prop-then-spread', 'const sources: Sources = { shared: () => "local", ...first, secondOnly: () => true };', /TS2783|duplicate source "shared"/],
+    ]) {
+      const msg = await runCase(label, {
+        'a.ts': 'import type { Sources } from "./app.contract.d.ts";\nexport const first: Pick<Sources, "firstOnly" | "shared"> = { firstOnly: () => 1, shared: () => "a" };\n',
+        'app.ts': [
+          'import type { Answer, Sources } from "./app.contract.d.ts";',
+          'import { first } from "./a.ts";',
+          'export const grants = "";',
+          body,
+          'export const answer: Answer = s => sources[s]();',
+        ].join('\n'),
+      }).then(() => null, e => e.message);
+      expect(msg, label).toMatch(pattern);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('generated bindings encode non-finite option keys and read option getters once (#3527)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'exact-nonfinite-binding-'));
+  const savedFetch = globalThis.fetch;
+  const savedModule = globalThis.__exact_module;
+  const posted = [];
+  try {
+    const alarmsDecl = JSON.parse(readFileSync(resolve(import.meta.dir, '../../../packages/alarms/exact.json'), 'utf8'));
+    const notifyDecl = JSON.parse(readFileSync(resolve(import.meta.dir, '../../../packages/notifications/exact.json'), 'utf8'));
+    const alarmsPath = join(root, 'alarms.ts');
+    const notifyPath = join(root, 'notifications.ts');
+    writeFileSync(alarmsPath, moduleBinding('@exact/alarms', alarmsDecl, []));
+    writeFileSync(notifyPath, moduleBinding('@exact/notifications', notifyDecl, []));
+
+    delete globalThis.__exact_module;
+    globalThis.fetch = async (_url, init) => {
+      posted.push(JSON.parse(init.body));
+      return { status: 200, text: async () => 'null' };
+    };
+    const alarms = await import(alarmsPath);
+    const notify = await import(notifyPath);
+
+    // Finite getter: read once, no `exact:nonFinite` field.
+    let finiteReads = 0;
+    await notify.setAppBadge({ get contents() { return ++finiteReads; } });
+    expect(finiteReads).toBe(1);
+    expect(posted.at(-1)).toEqual({
+      extension: 'notifications',
+      send: 'setAppBadge',
+      args: { contents: 1 },
+    });
+
+    // Non-finite `at` beside `duration` via getter: read once, marked in `exact:nonFinite`.
+    let nonFiniteReads = 0;
+    await alarms.scheduleAlarm({
+      tag: 'two',
+      title: 'Both',
+      duration: 1000,
+      get at() { nonFiniteReads++; return Infinity; },
+    });
+    expect(nonFiniteReads).toBe(1);
+    expect(posted.at(-1)).toEqual({
+      extension: 'alarms',
+      send: 'scheduleAlarm',
+      args: { tag: 'two', title: 'Both', duration: 1000, at: null },
+      'exact:nonFinite': ['at'],
+    });
+
+    // Non-finite `showTrigger` (`Infinity`, `-Infinity`, `NaN`): marked in `exact:nonFinite`.
+    for (const bad of [Infinity, -Infinity, NaN]) {
+      await notify.showNotification({ title: 'Later', showTrigger: bad });
+      expect(posted.at(-1)).toEqual({
+        extension: 'notifications',
+        send: 'showNotification',
+        args: { title: 'Later', showTrigger: null },
+        'exact:nonFinite': ['showTrigger'],
+      });
+    }
+  } finally {
+    globalThis.fetch = savedFetch;
+    if (savedModule === undefined) delete globalThis.__exact_module;
+    else globalThis.__exact_module = savedModule;
     rmSync(root, { recursive: true, force: true });
   }
 });

@@ -17,6 +17,8 @@ use std::hash::BuildHasherDefault;
 type Key = (u64, Property);
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<SlotHasher>>;
 
+const _: () = assert!(Property::SLOTS <= u64::BITS as usize);
+
 #[derive(Debug)]
 pub(super) struct Slots {
     /// The slots a bit cannot stand for.
@@ -24,7 +26,7 @@ pub(super) struct Slots {
     /// Which properties each node has a slot for, a bit a property:
     /// removing a node removes those slots, not a probe for every property
     /// there is.
-    held: Map<u64, u32>,
+    held: Map<u64, u64>,
     /// The three identities a bit stands for, for readers that borrow a slot.
     zero: Slot,
     one: Slot,
@@ -53,12 +55,12 @@ impl Slots {
     }
 
     /// The properties `node` has slots for, a bit a property.
-    pub(super) fn held(&self, node: u64) -> u32 {
+    pub(super) fn held(&self, node: u64) -> u64 {
         self.held.get(&node).copied().unwrap_or(0)
     }
 
     pub(super) fn contains_key(&self, key: &Key) -> bool {
-        self.held(key.0) & (1 << key.1 as u32) != 0
+        self.held(key.0) & (1u64 << key.1 as u32) != 0
     }
 
     pub(super) fn get(&self, key: &Key) -> Option<&Slot> {
@@ -80,7 +82,7 @@ impl Slots {
     }
 
     pub(super) fn insert(&mut self, key: Key, slot: Slot) {
-        *self.held.entry(key.0).or_insert(0) |= 1 << key.1 as u32;
+        *self.held.entry(key.0).or_insert(0) |= 1u64 << key.1 as u32;
         if implied(key.1, &slot) {
             self.entries.remove(&key);
         } else {
@@ -89,7 +91,7 @@ impl Slots {
     }
 
     pub(super) fn remove(&mut self, key: &Key) -> Option<Slot> {
-        let bit = 1 << key.1 as u32;
+        let bit = 1u64 << key.1 as u32;
         let held = self.held.get_mut(&key.0).filter(|held| **held & bit != 0)?;
         *held &= !bit;
         if *held == 0 {

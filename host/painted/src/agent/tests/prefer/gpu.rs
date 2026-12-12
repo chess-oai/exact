@@ -323,7 +323,8 @@ component App
       if v.pointer == "coarse"
         canvas surface=world() width=40 height=40
 "#;
-    let bytes = compile_with_forma("exact-painted-prefer-gpu-tier-refuse", FORMA_BASE, source);
+    let bytes =
+        compile_unbaked_with_forma("exact-painted-prefer-gpu-tier-refuse", FORMA_BASE, source);
     let mut p = boot(&bytes);
     let (_module, compat) = PlatformModule::compile("tier-low", true, 2, None);
     assert!(p.set_delivery_from_compat(&compat).is_none());

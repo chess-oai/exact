@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { posix, resolve, win32 } from 'node:path';
 import { buildPageFiles, renderEntryPages, writeCrawlerFiles } from './crawl.mjs';
-import { listPublicFiles, serveBuildTree, serveStatic, staticFile } from './serve.mjs';
+import { listPublicFiles, publicFileCards, serveBuildTree, serveStatic, staticFile } from './serve.mjs';
 import { webCompiler } from '../web-js/module.mjs';
 
 const ORIGIN = 'https://site.invalid';
@@ -111,6 +111,30 @@ test('a wasm build serves and inventories its generated crawler files', async ()
       expect(response.status).toBe(200);
       expect(response.headers.get('content-type')).toContain(type);
       expect(await response.text()).toBe(readFileSync(resolve(dir, name), 'utf8'));
+    }
+  } finally {
+    await new Promise(ok => server.close(ok));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a wasm build inventories, digests, and serves its page modules under modules/', async () => {
+  mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
+  const dir = mkdtempSync(resolve(import.meta.dir, '../../target/modules-serve-'));
+  const server = createServer((req, res) => serveStatic(dir, req, res));
+  try {
+    mkdirSync(resolve(dir, 'modules/sub'), { recursive: true });
+    writeFileSync(resolve(dir, 'modules/index.js'), 'export const page = 1;\n');
+    writeFileSync(resolve(dir, 'modules/sub/helper.js'), 'export const helper = 2;\n');
+    expect(listPublicFiles(dir)).toEqual(['modules/index.js', 'modules/sub/helper.js']);
+    const cards = await publicFileCards(dir);
+    expect(cards.map(c => c.name)).toEqual(['modules/index.js', 'modules/sub/helper.js']);
+    await new Promise(ok => server.listen(0, '127.0.0.1', ok));
+    for (const file of ['modules/index.js', 'modules/sub/helper.js']) {
+      expect(staticFile(dir, '/' + file)?.route).toBe('/' + file);
+      const response = await fetch(`http://127.0.0.1:${server.address().port}/${file}`);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toBe(readFileSync(resolve(dir, file), 'utf8'));
     }
   } finally {
     await new Promise(ok => server.close(ok));

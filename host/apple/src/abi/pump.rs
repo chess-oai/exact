@@ -28,7 +28,14 @@ impl<D: DataSource> Bridge<D> {
         }
         let out = match (self.host.as_mut(), self.executor.as_deref()) {
             (Some(host), Some(executor)) => {
-                executor.begin_pump();
+                struct EndPump<'a>(&'a dyn crate::executor::Io);
+                impl Drop for EndPump<'_> {
+                    fn drop(&mut self) {
+                        self.0.end_pump_batch();
+                    }
+                }
+                executor.begin_pump_batch();
+                let _end_pump = EndPump(executor);
                 host.runner_mut().collect_aborts();
                 let mut pump = Pump::new(clock);
                 let turn = &mut self.refusal_turn;
@@ -43,7 +50,9 @@ impl<D: DataSource> Bridge<D> {
                     },
                     now_ms,
                 );
-                if host.has_request_refusals(executor.ordered_idle()) {
+                if host.has_request_refusals(executor.ordered_idle())
+                    || host.runner().has_deferred_replies()
+                {
                     executor.notify();
                 }
                 out

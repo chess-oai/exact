@@ -272,7 +272,7 @@ impl<D: DataSource> Presenter<D> {
         let Some(name) = args.first().and_then(exact_plan::Value::as_str) else {
             return;
         };
-        let target = self.element(name).filter(|key| {
+        let target = self.commanded(command, name).filter(|key| {
             (self.host.kernel().node_by_key(*key))
                 .is_some_and(|n| n.props.str(PropId::Popover).is_some())
         });
@@ -283,7 +283,16 @@ impl<D: DataSource> Presenter<D> {
         };
         let source_name = args.get(1).and_then(exact_plan::Value::as_str);
         let source = source_name
-            .and_then(|name| exact_kernel::invocation::source(self.host.kernel(), name))
+            .and_then(|name| {
+                if let Some(note) = exact_kernel::invocation::duplicate_note(
+                    self.host.kernel(),
+                    &format!("{command} source"),
+                    name,
+                ) {
+                    self.host.log(note);
+                }
+                exact_kernel::invocation::source(self.host.kernel(), name)
+            })
             .and_then(|key| self.host.kernel().node_by_key(key).map(|n| n.id));
         if source_name.is_some() && source.is_none() {
             self.host
@@ -316,14 +325,22 @@ impl<D: DataSource> Presenter<D> {
         let Some(name) = args.first().and_then(exact_plan::Value::as_str) else {
             return self.host.log("showModal requires an element id");
         };
-        let target = self.element(name);
-        if target.is_some_and(|key| self.open_mode(key).is_some()) {
+        let target = self.commanded("showModal", name).filter(|key| {
+            (self.host.kernel().node_by_key(*key))
+                .is_some_and(|n| exact_kernel::invocation::shows_modally(&n))
+        });
+        let Some(target) = target else {
+            return self.host.log(format!(
+                "showModal \"{name}\" refused: no dialog or alertdialog popover has that id"
+            ));
+        };
+        if self.open_mode(target).is_some() {
             return self
                 .host
                 .log(format!("showModal \"{name}\" ignored: it is open"));
         }
         let now = self.host.now();
-        self.present(target, name, source, None, SurfaceOpen::Modal, now);
+        self.present(Some(target), name, source, None, SurfaceOpen::Modal, now);
     }
 
     /// `close(id)` from an action: the open surface, when it is that node
@@ -331,11 +348,21 @@ impl<D: DataSource> Presenter<D> {
     /// nothing to a dialog shown as a popover).
     pub(in crate::presenter) fn close_modal(&mut self, args: &[exact_plan::Value]) {
         let name = args.first().and_then(exact_plan::Value::as_str);
-        let target = name.and_then(|name| self.element(name));
+        let target = name.and_then(|name| self.commanded("close", name));
         if let Some(key) = target.filter(|key| self.open_mode(*key) == Some(true)) {
             let now = self.host.now();
             self.close_target(key, now);
         }
+    }
+
+    /// The element an action's `command` names by `id` ([`Self::element`]).
+    /// An `id` more than one element carries is said in the journal.
+    fn commanded(&mut self, command: &str, name: &str) -> Option<NodeKey> {
+        let note = exact_kernel::invocation::duplicate_note(self.host.kernel(), command, name);
+        if let Some(note) = note {
+            self.host.log(note);
+        }
+        self.element(name)
     }
 
     /// A finger held still at (`x`, `y`) for the platform's long-press
@@ -510,19 +537,42 @@ impl<D: DataSource> Presenter<D> {
             .flatten()
     }
 
+    /// Whether `id` is a popover placed by a literal block `anchor()` inset
+    /// (with no `position-area`), which opens through `alert_present` even when
+    /// its children are menu-shaped button rows (LLP 1021 D2, #3150).
+    pub(in crate::presenter) fn anchor_popover(&self, id: ViewId) -> bool {
+        let k = self.host.kernel();
+        k.node(id)
+            .is_some_and(|n| exact_kernel::position_try::anchor::card_form(n.style, &k.env_of(id)))
+    }
+
+    /// Whether authored insets place an in-page popover at its CSS `viewport_origin`.
+    pub(in crate::presenter) fn popover_authored_inset(
+        &self,
+        target: Option<NodeKey>,
+        modal: bool,
+    ) -> bool {
+        let Some(node) = target.and_then(|key| self.host.kernel().node_by_key(key)) else {
+            return false;
+        };
+        if modal || node.props.str(PropId::Popover).is_none() {
+            return false;
+        }
+        let style = node.placed_style(exact_kernel::StyleMask::INHERITED);
+        area::authored_inset_origin(&style, &self.host.kernel().env_of(node.id))
+    }
+
     /// Dispatch `toggle` (`closed` -> `open`, preserving any queued `old_open`)
     /// before reading a popover's shape when it currently has no rows (e.g. rows
     /// guarded by `if open` mounted by its own `toggle` handler), matching HTML
     /// and iOS pull-down menus (#1877), or when its author painted it, where
-    /// what the handler leaves decides between a card and a menu. With
-    /// `replace`, a popover that is not `manual` first closes the open surface
-    /// it would replace and delivers that close toggle, so replacement
-    /// ordering is preserved.
+    /// what the handler leaves decides between a card and a menu. An `auto`
+    /// popover first closes any non-modal popover it would replace and delivers
+    /// that close toggle, keeping open modal dialogs and confirmations open.
     pub(super) fn eager_open_popover_toggle(
         &mut self,
         target: Option<NodeKey>,
         invoker: Option<ViewId>,
-        replace: bool,
         now_ms: f64,
     ) -> (bool, Option<NodeKey>) {
         let Some(key) = target else {
@@ -543,14 +593,18 @@ impl<D: DataSource> Presenter<D> {
         if !listens {
             return (false, None);
         }
-        let replaces = replace
-            && self.host.kernel().node_by_key(key).is_some_and(|n| {
-                exact_kernel::PopoverKind::of(&n) == Some(exact_kernel::PopoverKind::Auto)
-                    && !self.opens_in_hint_stack(n.id, key, invoker)
-            });
+        let replaces = self.host.kernel().node_by_key(key).is_some_and(|n| {
+            exact_kernel::PopoverKind::of(&n) == Some(exact_kernel::PopoverKind::Auto)
+                && !self.opens_in_hint_stack(n.id, key, invoker)
+        });
+        let closes_shell = self
+            .top
+            .open
+            .as_ref()
+            .is_some_and(|o| !self.manual_surface() && !o.modal);
         let replaced_restore =
-            if replaces && (self.shape_surface_open() || self.dismissible_alert().is_some()) {
-                let restore = self.replace_surface(invoker, now_ms);
+            if replaces && (closes_shell || self.first_replacing_alert(true).is_some()) {
+                let restore = self.replace_popover_surface(invoker, now_ms);
                 let mark = self.surface_mark();
                 self.dispatch_toggles();
                 if self.surface_mark() != mark {
@@ -673,17 +727,6 @@ impl<D: DataSource> Presenter<D> {
         opened
     }
 
-    /// Whether an alert or a modal dialog is open on a windowed shell without
-    /// overlays (Android), where a painted popover does not open over it and
-    /// only an opening menu replaces it (LLP 1035.001 D11).
-    pub(super) fn windowed_modal_open(&self) -> bool {
-        let shell = self.top.open.as_ref();
-        !self.top.overlay.enabled
-            && self.has_windows()
-            && (self.alert_inert()
-                || shell.is_some_and(|o| o.modal || o.kind == super::SurfaceKind::Alert))
-    }
-
     /// Finish presenting a shell surface: step remote/desktop alerts, settle or
     /// queue the toggle, and notify surface listeners.
     pub(super) fn finish_surface_open(&mut self, key: NodeKey, toggled: bool) {
@@ -702,6 +745,28 @@ impl<D: DataSource> Presenter<D> {
             self.queue_toggle(key, true);
         }
         self.surface_changed();
+    }
+
+    /// Whether a pick on `row` leaves the open menu open: `keepsMenuPresented`
+    /// on the row, else on the menu it is a row of, as UIKit's attribute of
+    /// that name. A link row is a row only by its `press`, which takes the
+    /// place of following the link, as it does on iOS. Never for a row that
+    /// invokes something, nor in a status item's menu, nor on Windows, where
+    /// the menu takes WinUI's `MenuFlyout` look and closes at every pick as
+    /// it does.
+    pub(super) fn keeps_open(&self, row: ViewId) -> bool {
+        let Some(open) = self.top.open.as_ref().filter(|open| !open.detached) else {
+            return false;
+        };
+        if cfg!(target_os = "windows") {
+            return false;
+        }
+        let kernel = self.host.kernel();
+        let menu = (kernel.node(open.node)).and_then(|m| m.props.bool(PropId::KeepsMenuPresented));
+        kernel.node(row).is_some_and(|node| {
+            node.props.bool(PropId::KeepsMenuPresented).or(menu) == Some(true)
+                && exact_kernel::Invocation::of(kernel, &node).is_none()
+        })
     }
 
     /// How many long presses a node has taken, wrapping.

@@ -972,6 +972,37 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         p.apply(wireBatch([["op": "props", "id": 4, "clear": ["accessibilityExpanded"]]]))
         if #available(iOS 18, *) { XCTAssertEqual(view.accessibilityExpandedStatus, .unsupported) }
     }
+
+    func testMixedCheckedAndReadOnlyRangeOnIOS() throws {
+        let p = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 60, "kind": "button", "handlers": ["press"],
+             "props": ["testId": "cb", "accessibilityRole": "checkbox", "accessibilityChecked": "mixed", "accessibilityLabel": "All"]],
+            ["op": "create", "id": 61, "kind": "button", "handlers": ["press"],
+             "props": ["testId": "sw", "accessibilityRole": "switch", "accessibilityChecked": "mixed", "accessibilityLabel": "Wifi"]],
+            ["op": "create", "id": 62, "kind": "view",
+             "props": ["testId": "sl", "accessibilityRole": "slider", "accessibilityValueNow": "50", "accessibilityValueMin": "0", "accessibilityValueMax": "100"]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4, 60, 61, 62]],
+            ["op": "frame", "id": 60, "x": 0.0, "y": 210.0, "w": 120.0, "h": 40.0],
+            ["op": "frame", "id": 61, "x": 0.0, "y": 260.0, "w": 120.0, "h": 40.0],
+            ["op": "frame", "id": 62, "x": 0.0, "y": 310.0, "w": 120.0, "h": 40.0],
+        ]))
+        let cb = try XCTUnwrap(p.views[60])
+        XCTAssertTrue(cb.accessibilityTraits.contains(.toggleButton))
+        XCTAssertEqual(cb.accessibilityValue, "2")
+        p.apply(wireBatch([["op": "props", "id": 60, "set": ["accessibilityChecked": "true"]]]))
+        XCTAssertEqual(cb.accessibilityValue, "1")
+
+        let sw = try XCTUnwrap(p.views[61])
+        XCTAssertEqual(sw.accessibilityValue, "0", "switch clamps mixed to 0")
+
+        let sl = try XCTUnwrap(p.views[62])
+        XCTAssertTrue(sl.accessibilityTraits.contains(.adjustable))
+        p.apply(wireBatch([["op": "props", "id": 62, "set": ["accessibilityReadOnly": "true"]]]))
+        XCTAssertFalse(sl.accessibilityTraits.contains(.adjustable))
+        p.apply(wireBatch([["op": "props", "id": 62, "clear": ["accessibilityReadOnly"]]]))
+        XCTAssertTrue(sl.accessibilityTraits.contains(.adjustable))
+    }
 }
 
 private final class InvalidFrameContainer: UIView {
@@ -1010,6 +1041,190 @@ final class FieldTraitsIOSTests: XCTestCase {
             let field = try XCTUnwrap(p.views[UInt32(input.id)]?.field, input.props["accessibilityLabel"]!)
             XCTAssertEqual(field.accessibilityTraits, plain, input.props["accessibilityLabel"]!)
         }
+    }
+
+    func testIncrementalLabelledByUpdatesOnTextRenameVisibilityAndInlineExit() throws {
+        let p = Presenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "props": ["accessibilityLabelledBy": "lbl"]],
+            ["op": "create", "id": 3, "kind": "view"],
+            ["op": "create", "id": 4, "kind": "text", "props": ["id": "lbl", "text": "First"]],
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 100.0, "h": 30.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 40.0, "w": 200.0, "h": 30.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 0.0, "w": 200.0, "h": 30.0],
+        ]))
+        let carrier = try XCTUnwrap(p.views[2])
+        XCTAssertEqual(carrier.accessibilityLabel, "First")
+        // Target text update
+        p.apply(wireBatch([["op": "props", "id": 4, "set": ["text": "Second"]]]))
+        XCTAssertEqual(carrier.accessibilityLabel, "Second")
+        // Ancestor display:none then reset back to initial (omitted)
+        p.apply(wireBatch([["op": "style", "id": 3, "style": ["display": "none"]]]))
+        p.apply(wireBatch([["op": "style", "id": 3, "style": [:]]]))
+        XCTAssertEqual(carrier.accessibilityLabel, "Second")
+        // Target id renamed away and restored
+        p.apply(wireBatch([["op": "props", "id": 4, "set": ["id": "other"]]]))
+        XCTAssertNil(carrier.accessibilityLabel)
+        p.apply(wireBatch([["op": "props", "id": 4, "set": ["id": "lbl"]]]))
+        XCTAssertEqual(carrier.accessibilityLabel, "Second")
+        // Inline run id on a paragraph that starts exiting
+        p.apply(wireBatch([
+            ["op": "create", "id": 5, "kind": "text", "props": ["text": "Inline"]],
+            ["op": "paragraph", "id": 5, "runs": [["id": 6, "parent": 5, "text": "Inline", "props": ["id": "inlbl"], "handlers": [], "style": [:]]]],
+            ["op": "props", "id": 2, "set": ["accessibilityLabelledBy": "inlbl"]],
+            ["op": "children", "id": 1, "ids": [2, 3, 5]],
+            ["op": "frame", "id": 5, "x": 0.0, "y": 80.0, "w": 200.0, "h": 30.0],
+        ]))
+        XCTAssertEqual(carrier.accessibilityLabel, "Inline")
+        p.apply(wireBatch([["op": "exit", "id": 5]]))
+        XCTAssertNil(carrier.accessibilityLabel, "exiting paragraph's inline id clears labelledBy immediately")
+    }
+
+    func testRemovingRoleAtRuntimeClearsElementFlagTraitsAndValue() throws {
+        let p = Presenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "props": [
+                "accessibilityRole": "link",
+                "accessibilitySelected": "true",
+            ]],
+            ["op": "create", "id": 3, "kind": "text", "props": ["text": "Child text"]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 200.0, "h": 40.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 200.0, "h": 40.0],
+        ]))
+        let box = try XCTUnwrap(p.views[2])
+        let child = try XCTUnwrap(p.views[3])
+        XCTAssertTrue(box.isAccessibilityElement)
+        XCTAssertTrue(box.accessibilityTraits.contains(.link))
+        XCTAssertTrue(box.accessibilityTraits.contains(.selected))
+
+        // Clearing role="link" restores non-element container so children are reachable again.
+        p.apply(wireBatch([["op": "props", "id": 2, "set": [:], "clear": ["accessibilityRole", "accessibilitySelected"]]]))
+        XCTAssertFalse(box.isAccessibilityElement, "plain view must not hide its children after role removal")
+        XCTAssertFalse(box.accessibilityTraits.contains(.link))
+        XCTAssertFalse(box.accessibilityTraits.contains(.button))
+        XCTAssertFalse(box.accessibilityTraits.contains(.selected))
+        XCTAssertTrue(child.isAccessibilityElement)
+
+        // Clearing role="switch" removes button/toggle traits and accessibilityValue.
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["accessibilityRole": "switch", "accessibilityChecked": "true"], "clear": []]]))
+        XCTAssertTrue(box.isAccessibilityElement)
+        XCTAssertTrue(box.accessibilityTraits.contains(.button))
+        XCTAssertTrue(box.accessibilityTraits.contains(.toggleButton))
+        XCTAssertEqual(box.accessibilityValue, "1")
+        p.apply(wireBatch([["op": "props", "id": 2, "set": [:], "clear": ["accessibilityRole", "accessibilityChecked"]]]))
+        XCTAssertFalse(box.isAccessibilityElement)
+        XCTAssertFalse(box.accessibilityTraits.contains(.button))
+        XCTAssertFalse(box.accessibilityTraits.contains(.toggleButton))
+        XCTAssertNil(box.accessibilityValue)
+
+        // Clearing role="slider" removes element flag, adjustable trait and range value.
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["accessibilityRole": "slider", "accessibilityValueNow": "40", "accessibilityValueMin": "0", "accessibilityValueMax": "100"], "clear": []]]))
+        XCTAssertTrue(box.isAccessibilityElement)
+        XCTAssertTrue(box.accessibilityTraits.contains(.adjustable))
+        XCTAssertNotNil(box.accessibilityValue)
+        p.apply(wireBatch([["op": "props", "id": 2, "set": [:], "clear": ["accessibilityRole", "accessibilityValueNow", "accessibilityValueMin", "accessibilityValueMax"]]]))
+        XCTAssertFalse(box.isAccessibilityElement)
+        XCTAssertFalse(box.accessibilityTraits.contains(.adjustable))
+        XCTAssertNil(box.accessibilityValue)
+
+        // Clearing role="img" removes element flag and image trait.
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["accessibilityRole": "img", "accessibilityLabel": "Chart"], "clear": []]]))
+        XCTAssertTrue(box.isAccessibilityElement)
+        XCTAssertTrue(box.accessibilityTraits.contains(.image))
+        p.apply(wireBatch([["op": "props", "id": 2, "set": [:], "clear": ["accessibilityRole", "accessibilityLabel"]]]))
+        XCTAssertFalse(box.isAccessibilityElement)
+        XCTAssertFalse(box.accessibilityTraits.contains(.image))
+    }
+
+    func testOpaqueFixedOverlayInFixedHolderDisqualifiesCoveredModal() throws {
+        let p = Presenter()
+        let frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        let window = UIWindow(frame: frame)
+        let mount = UIView(frame: frame)
+        window.addSubview(mount)
+        for view in [p.viewport, p.fixedOverlay.viewportHolder] { view.frame = frame; mount.addSubview(view) }
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        let opaque: [String: Any] = ["background_color": [0, 0, 0, 255]]
+        let translucent: [String: Any] = ["background_color": [0, 0, 0, 128]]
+        // 1. Rank-0 block holder over a modal dialog inside a scrolled route.
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 10, "kind": "view", "props": ["accessibilityRole": "dialog", "accessibilityModal": "true"]],
+            ["op": "create", "id": 11, "kind": "view", "props": ["fixedHost": "block:2:2"], "style": translucent],
+            ["op": "children", "id": 2, "ids": [10, 11]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+            ["op": "content", "id": 2, "w": 300.0, "h": 600.0],
+            ["op": "frame", "id": 10, "x": 20.0, "y": 20.0, "w": 200.0, "h": 120.0],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+        ]))
+        let modal = try XCTUnwrap(p.views[10])
+        XCTAssertTrue(modal.accessibilityViewIsModal, "translucent fixed cover leaves dialog modal")
+        p.apply(wireBatch([["op": "style", "id": 11, "style": opaque]]))
+        XCTAssertFalse(modal.accessibilityViewIsModal, "opaque block-holder fixed cover disqualifies scrolled-route modal")
+        p.apply(wireBatch([["op": "frame", "id": 11, "x": 0.0, "y": 0.0, "w": 80.0, "h": 80.0]]))
+        XCTAssertTrue(modal.accessibilityViewIsModal, "partial fixed cover leaves dialog modal")
+
+        // 2. CSS containing-block (`cb:`) holder covering the dialog.
+        p.apply(wireBatch([
+            ["op": "props", "id": 11, "set": ["fixedHost": "cb:2:2"]],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+        ]))
+        XCTAssertFalse(modal.accessibilityViewIsModal, "opaque cb-holder fixed cover disqualifies modal")
+
+        // 3. `viewportHolder` covering the dialog, and restoring modal when hidden.
+        p.apply(wireBatch([
+            ["op": "props", "id": 11, "set": ["fixedHost": "viewport:2"]],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+        ]))
+        XCTAssertFalse(modal.accessibilityViewIsModal, "opaque viewportHolder fixed cover disqualifies modal")
+        p.apply(wireBatch([["op": "style", "id": 11, "style": ["background_color": [0, 0, 0, 255], "visibility": "hidden"]]]))
+        XCTAssertTrue(modal.accessibilityViewIsModal, "hidden viewportHolder fixed cover restores modal")
+
+        // 4. Rank-1 modal dialog under a ranked block holder (holder zPosition > dialog zPosition).
+        p.apply(wireBatch([
+            ["op": "create", "id": 20, "kind": "view"],
+            ["op": "create", "id": 21, "kind": "view", "props": ["accessibilityRole": "dialog", "accessibilityModal": "true"]],
+            ["op": "create", "id": 22, "kind": "view", "props": ["fixedHost": "block:20:20"], "style": opaque],
+            ["op": "children", "id": 20, "ids": [21, 22]],
+            ["op": "children", "id": 1, "ids": [20]],
+            ["op": "frame", "id": 20, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+            ["op": "frame", "id": 21, "x": 20.0, "y": 20.0, "w": 200.0, "h": 120.0],
+            ["op": "frame", "id": 22, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+            ["op": "rank", "ranks": [[21, 1], [22, 10]]],
+        ]))
+        let rankedModal = try XCTUnwrap(p.views[21])
+        let rankedHolder = try XCTUnwrap(p.views[22]?.superview as? FixedHolder)
+        XCTAssertGreaterThan(rankedHolder.layer.zPosition, rankedModal.layer.zPosition)
+        XCTAssertFalse(rankedModal.accessibilityViewIsModal, "ranked block holder above rank-1 dialog disqualifies modal")
+        // Raising the dialog above the ranked holder restores its modal flag.
+        p.apply(wireBatch([["op": "rank", "ranks": [[21, 20], [22, 10]]]]))
+        XCTAssertTrue(rankedModal.accessibilityViewIsModal, "dialog ranked above block holder stays modal")
     }
 }
 #endif

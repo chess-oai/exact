@@ -330,3 +330,63 @@ fn a_closed_dialogs_button_has_no_rectangle_after_its_pointercancel_removes_a_po
     assert!(p.alerts.is_empty());
     assert!(p.rect_of(hold).is_none());
 }
+
+#[test]
+fn autofocus_on_dialog_itself_wins_over_first_child_stop() {
+    let source = r#"component App
+  view
+    column width=360 height=240
+      button "Open modal" testId="open-modal" commandfor="modal-dlg" command="show-modal"
+      button "Open popover" testId="open-pop" commandfor="pop-dlg" command="show-popover"
+      dialog id="modal-dlg" testId="modal-dlg" autofocus=true aria-label="Modal"
+        button "Modal First" testId="modal-first"
+      dialog id="pop-dlg" testId="pop-dlg" popover="auto" autofocus=true aria-label="Pop"
+        button "Pop First" testId="pop-first"
+"#;
+    let mut p = boot(source, Kind::Dialog);
+    tap(&mut p, "open-modal");
+    assert_eq!(
+        p.focus(),
+        Some(id(&p, "modal-dlg")),
+        "modal dialog with autofocus must take focus ahead of its first button"
+    );
+    p.alert_close(1.);
+    tap(&mut p, "open-pop");
+    assert_eq!(
+        p.focus(),
+        Some(id(&p, "pop-dlg")),
+        "popover dialog with autofocus must take focus ahead of its first button"
+    );
+}
+
+#[test]
+fn resting_mouse_control_hover_recovers_after_dialog_closes() {
+    let source = r#"component App
+  view
+    column width=360 height=240 padding=16 gap=12
+      button "Open" testId="open" commandfor="dlg" command="show-modal" width=120 height=40
+      button "Behind" testId="behind" width=120 height=40
+      dialog id="dlg" testId="dlg" aria-label="Notice"
+        button "Close" testId="close"
+"#;
+    let mut p = boot(source, Kind::Dialog);
+    let behind = id(&p, "behind");
+    let (x, y, w, h) = p.rect_of(behind).unwrap();
+    let at = (x + w * 0.5, y + h * 0.5);
+    p.pointer_move(at.0, at.1, 1.).unwrap();
+    assert_eq!(p.brush.feedback.0, Some(behind));
+
+    // Opening the modal dialog covers the button under the resting mouse.
+    let dlg = id(&p, "dlg");
+    let key = p.host.kernel().node(dlg).unwrap().key;
+    assert!(p.alert_present(Some(key), "dlg", None, None, true, 2.));
+    p.frame();
+    p.follow_pointer();
+    assert_eq!(p.brush.feedback.0, None);
+
+    // Closing the dialog restores the button's hover wash on follow_pointer without a move.
+    p.alert_close(3.);
+    p.frame();
+    p.follow_pointer();
+    assert_eq!(p.brush.feedback.0, Some(behind));
+}

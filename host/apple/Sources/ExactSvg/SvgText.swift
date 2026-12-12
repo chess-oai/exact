@@ -31,20 +31,28 @@ enum SvgText {
         }
     }
 
-    /// Rebuild `group`'s sublayers from a text item's chunks.
-    static func build(_ group: CALayer, chunks: [Any], dark: Bool, fonts: Fonts, color: (Any?, Bool) -> CGColor?) {
+    /// Rebuild `group`'s sublayers from a text item's chunks, returning each
+    /// run layer's computed CSS cursor, whether `pointer-events` skips it, and
+    /// its character-cell hit rect in `group`'s local user space.
+    @discardableResult
+    static func build(_ group: CALayer, chunks: [Any], dark: Bool, fonts: Fonts, color: (Any?, Bool) -> CGColor?) -> [(layer: CAShapeLayer, cursor: String, passes: Bool, cells: CGRect)] {
         group.sublayers?.forEach { $0.removeFromSuperlayer() }
+        var built: [(layer: CAShapeLayer, cursor: String, passes: Bool, cells: CGRect)] = []
         var pen = CGPoint.zero
         for case let chunk as [String: Any] in chunks {
             let runs = (chunk["runs"] as? [Any] ?? []).compactMap { $0 as? [String: Any] }
-            let shaped: [(CTLine, CTFont, [String: Any], CGFloat)] = runs.map { r in
+            let shaped: [(CTLine, CTFont, [String: Any], CGFloat, CGFloat, CGFloat)] = runs.map { r in
                 let font = fonts(CGFloat(number(r["fs"])), Int(number(r["fw"])), Int(number(r["ff"])), number(r["it"]) != 0)
                 var attrs: [NSAttributedString.Key: Any] = [.init(kCTFontAttributeName as String): font]
                 let spacing = number(r["ls"])
                 if spacing != 0 { attrs[.init(kCTKernAttributeName as String)] = spacing }
                 let line = CTLineCreateWithAttributedString(NSAttributedString(string: r["t"] as? String ?? "", attributes: attrs))
-                let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-                return (line, font, r, width)
+                var lineAscent: CGFloat = 0
+                var lineDescent: CGFloat = 0
+                let width = CGFloat(CTLineGetTypographicBounds(line, &lineAscent, &lineDescent, nil))
+                let ascent = max(lineAscent, CTFontGetAscent(font))
+                let descent = max(lineDescent, CTFontGetDescent(font))
+                return (line, font, r, width, ascent, descent)
             }
             let total = shaped.reduce(CGFloat(0)) { $0 + $1.3 + CGFloat(number($1.2["dx"])) }
             let anchor: CGFloat = [0, total / 2, total][min(max(Int(number(chunk["an"])), 0), 2)]
@@ -64,11 +72,12 @@ enum SvgText {
                 default: shift = 0
                 }
             }
-            for (line, _, r, width) in shaped {
+            for (line, _, r, width, ascent, descent) in shaped {
                 x += CGFloat(number(r["dx"]))
                 y += CGFloat(number(r["dy"]))
+                let baseline = y + shift
                 let layer = quietShape()
-                layer.path = outline(line, at: CGPoint(x: x, y: y + shift))
+                layer.path = outline(line, at: CGPoint(x: x, y: baseline))
                 layer.fillColor = color(r["f"], dark)
                 layer.strokeColor = color(r["s"], dark)
                 layer.lineWidth = CGFloat(number(r["w"]))
@@ -76,10 +85,16 @@ enum SvgText {
                 layer.lineJoin = [CAShapeLayerLineJoin.miter, .round, .bevel][min(Int(number(r["join"])), 2)]
                 layer.miterLimit = CGFloat(number(r["ml"]))
                 group.addSublayer(layer)
+                let text = r["t"] as? String ?? ""
+                let cells = (!text.isEmpty && width > 0 && ascent + descent > 0)
+                    ? CGRect(x: x, y: baseline - ascent, width: width, height: ascent + descent)
+                    : .zero
+                built.append((layer, (r["cu"] as? String) ?? "auto", r["pn"] != nil, cells))
                 x += width
             }
             pen = CGPoint(x: x, y: y)
         }
+        return built
     }
 
     /// Every glyph of `line` as one path, its baseline origin at `origin`,

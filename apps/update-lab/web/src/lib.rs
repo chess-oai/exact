@@ -14,6 +14,7 @@ fn placed_rust() -> update_lab_data::Placed<AppData> {
     update_lab_data::Placed::built(app_data(), RUST_PLACEMENT, |_, _| {
         Box::new(|| Ok(app_data()))
     })
+    .named(APP, APP_BASE)
 }
 fn lab_data() -> HostData {
     update_lab_data::compose(

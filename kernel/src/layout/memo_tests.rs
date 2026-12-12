@@ -570,6 +570,88 @@ fn a_replayed_row_s_columns_are_cut_by_its_recorded_height_bounds() {
     }
 }
 
+/// A replayed row's scroller keeps the in-flow bounds its recorded layout
+/// padded (Taffy patch 101), which overflow under a transform reads: here an
+/// end margin collapsed through a wrapper, past the scroller's content.
+#[test]
+fn a_replayed_rows_scroller_keeps_its_in_flow_bounds() {
+    let mut k = Kernel::with_monospace();
+    let mut ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::List,
+        },
+        style(1, &[(StyleId::Width, n(400.0))]),
+    ];
+    let mut rows = Vec::new();
+    for row in 0..3 {
+        let [item, port, sheared, wrapper, tall] =
+            [100, 101, 102, 103, 104].map(|id| id + row * 10);
+        for id in [item, port, sheared, wrapper, tall] {
+            ops.push(Op::CreateView {
+                id,
+                node_type: NodeType::View,
+            });
+        }
+        ops.extend([
+            style(item, &flex("column")),
+            style(
+                port,
+                &[
+                    (StyleId::Display, t("block")),
+                    (StyleId::OverflowY, t("auto")),
+                    (StyleId::Height, n(100.0)),
+                    (StyleId::PaddingBottom, n(10.0)),
+                ],
+            ),
+            style(
+                sheared,
+                &[
+                    (StyleId::Width, n(1.0)),
+                    (StyleId::Height, n(1.0)),
+                    (StyleId::Transform, t("skewX(1deg)")),
+                ],
+            ),
+            style(
+                tall,
+                &[
+                    (StyleId::Height, n(140.0)),
+                    (StyleId::MarginBottom, n(80.0)),
+                ],
+            ),
+            Op::SetChildren {
+                id: item,
+                children: vec![port],
+            },
+            Op::SetChildren {
+                id: port,
+                children: vec![sheared, wrapper],
+            },
+            Op::SetChildren {
+                id: wrapper,
+                children: vec![tall],
+            },
+        ]);
+        rows.push(item);
+    }
+    ops.extend([
+        Op::SetChildren {
+            id: 1,
+            children: rows,
+        },
+        Op::AttachRoot { id: 1 },
+    ]);
+    k.apply(0, 1, &ops).unwrap();
+    k.compute_layout(1, OFFER).unwrap();
+    assert!(k.row_layout_memo_counts().0 > 0, "no row was replayed");
+    // The wrapper's 140 below the sheared box's 1, then its collapsed 80 and the 10 of padding
+    for row in 0..3 {
+        let key = k.node(101 + row * 10).unwrap().key;
+        let bottom = k.transformed_overflow_bounds(key, true).map(|b| b[3]);
+        assert_eq!(bottom, Some(231.0), "row {row}");
+    }
+}
+
 /// A row replayed after the environment changes lays out under the new one:
 /// a percentage tree's handle names the tree, so its style is unchanged, and
 /// the replay would otherwise keep what it resolved to before.

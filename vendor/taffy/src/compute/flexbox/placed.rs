@@ -85,6 +85,7 @@ pub(crate) fn place_children(
         parent_size: client,
         reversed: constants.scroll_origin_reversed(),
         padding: constants.padding,
+        inflow: Default::default(),
     };
     let mut flow = Rect::ZERO;
     for order in 0..tree.child_count(node) {
@@ -144,6 +145,7 @@ pub(crate) fn place_children(
     if constants.is_scroll_container {
         flow =
             flow.union(Rect { left: 0.0, right: constants.padding.right, top: 0.0, bottom: constants.padding.bottom });
+        tree.set_inflow_bounds(node, container.inflow.get());
     }
     let absolute = perform_absolute_layout_on_absolute_children(tree, node, &constants);
     let rect = finalize_scrollable_overflow(

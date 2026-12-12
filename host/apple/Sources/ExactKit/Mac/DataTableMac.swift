@@ -33,7 +33,11 @@ private struct DataGrid {
             let cells = row.childNodes.filter { places[$0.id]?.table == node.id }
             return (place.row, DataRow(node: row, cells: cells))
         }.sorted { $0.0 < $1.0 }.map(\.1)
-        guard let first = rows.first, first.node.nodeSuperview?.semanticTag == "thead",
+        // Authored row counts or indices belong to a windowed table whose logical
+        // row indices need not match mounted row positions in `NSTableView`.
+        guard node.props["accessibilityRowCount"] == nil,
+              rows.allSatisfy({ $0.node.props["accessibilityRowIndex"] == nil }),
+              let first = rows.first, first.node.nodeSuperview?.semanticTag == "thead",
               first.cells.count == size.columns,
               first.cells.allSatisfy({ head in head.headsColumn && Self.plain(head) &&
                   head.childNodes.allSatisfy { $0.isParagraph && Self.plain($0) && $0.childNodes.isEmpty } }),
@@ -315,13 +319,19 @@ private final class DataTableFeed: NSObject, NSTableViewDataSource, NSTableViewD
         for (index, head) in headers.enumerated() {
             let key = String(head.id)
             let title = head.drawnContent
+            let spoken = head.accessibleName
             let occurrence = titleCounts[title, default: 0]
             titleCounts[title] = occurrence + 1
             let columnKey = (head.props["id"] ?? head.props["testId"]).map { "id:" + $0 } ?? "title:" + String(occurrence) + ":" + title
             columnKeys[head.id] = columnKey
-            let column = columns[head.id] ?? NSTableColumn(identifier: .init(key))
+            let column = columns[head.id] ?? {
+                let c = NSTableColumn(identifier: .init(key))
+                c.headerCell = AccessibleTableHeaderCell(textCell: title)
+                return c
+            }()
             column.minWidth = 0
             if column.title != title { column.title = title }
+            (column.headerCell as? AccessibleTableHeaderCell)?.spokenTitle = spoken == title ? nil : spoken
             let natural = CGSize(width: column.headerCell.cellSize.width, height: naturalHeaderHeight)
             if natural.width > 0, natural.height > 0, measured[head.id] != natural {
                 sizes.append((head.id, natural))
@@ -433,6 +443,18 @@ private final class DataTableFeed: NSObject, NSTableViewDataSource, NSTableViewD
             WindowColumnWidths.forWindow(window).set(column.width, table: tableKey, column: key)
         }
         report([(id, column.width)])
+    }
+}
+
+/// Column header cell whose spoken accessibility label differs from its drawn title
+/// (for example, an `aria-hidden` inline run or `aria-label`).
+private final class AccessibleTableHeaderCell: NSTableHeaderCell {
+    var spokenTitle: String?
+    override func accessibilityLabel() -> String? { spokenTitle ?? super.accessibilityLabel() }
+    override func accessibilityTitle() -> String? { spokenTitle ?? super.accessibilityTitle() }
+    override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
+        if let spokenTitle, attribute == .title || attribute == .description { return spokenTitle }
+        return super.accessibilityAttributeValue(attribute)
     }
 }
 #endif

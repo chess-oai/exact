@@ -252,10 +252,17 @@ fn a_rotated_range_bounds_its_fragments() {
 }
 
 #[test]
-fn an_input_is_unavailable() {
-    let source =
-        app("width=340 height=120", VALUE, &[(0, 1)], "").replace("textarea id=", "input id=");
-    assert_eq!(measure(&mut boot(&source), 1), [None]);
+fn a_non_plain_input_is_unavailable() {
+    for input_type in ["password", "number", "color"] {
+        let source = app(
+            &format!("type=\"{input_type}\" width=340 height=120"),
+            "12345",
+            &[(0, 1)],
+            "",
+        )
+        .replace("textarea id=", "input id=");
+        assert_eq!(measure(&mut boot(&source), 1), [None], "type={input_type}");
+    }
 }
 
 #[test]
@@ -544,4 +551,195 @@ component App
     let (measured_then_painted, height) = opening(source);
     assert!(height.as_f64().unwrap() > 120.);
     assert_eq!(measured_then_painted, paint);
+}
+
+#[test]
+fn a_single_line_input_answers_carets_ranges_scroll_empty_and_refuses_non_plain_types() {
+    let source = r#"component App
+  state c0 = ""
+  state c6 = ""
+  state cend = ""
+  state word = ""
+  state empty = ""
+  state search = ""
+  state email = ""
+  state pw = ""
+  state num = ""
+  state bad = ""
+  action measure
+    let f0 = rangeFrame("one", 0, 0)
+    let f6 = rangeFrame("one", 6, 6)
+    let fe = rangeFrame("one", 18, 18)
+    let fw = rangeFrame("one", 6, 12)
+    let fem = rangeFrame("empty", 0, 0)
+    let fs = rangeFrame("search", 6, 6)
+    let fml = rangeFrame("email", 2, 2)
+    let fpw = rangeFrame("pw", 1, 1)
+    let fnum = rangeFrame("num", 1, 1)
+    let fbad = rangeFrame("one", 0, 99)
+    c0 = f0.unavailable ? "unavailable" : `${f0.x} ${f0.y} ${f0.width} ${f0.height}`
+    c6 = f6.unavailable ? "unavailable" : `${f6.x} ${f6.y} ${f6.width} ${f6.height}`
+    cend = fe.unavailable ? "unavailable" : `${fe.x} ${fe.y} ${fe.width} ${fe.height}`
+    word = fw.unavailable ? "unavailable" : `${fw.x} ${fw.y} ${fw.width} ${fw.height}`
+    empty = fem.unavailable ? "unavailable" : `${fem.x} ${fem.y} ${fem.width} ${fem.height}`
+    search = fs.unavailable ? "unavailable" : `${fs.x} ${fs.y} ${fs.width} ${fs.height}`
+    email = fml.unavailable ? "unavailable" : `${fml.x} ${fml.y} ${fml.width} ${fml.height}`
+    pw = fpw.unavailable ? "unavailable" : "ok"
+    num = fnum.unavailable ? "unavailable" : "ok"
+    bad = fbad.unavailable ? "unavailable" : "ok"
+  view
+    column padding=16 gap=8
+      button "Measure" testId="measure" press=measure
+      input id="one" testId="one" value="hello @alice world" appearance="none" padding=0 border-width=0 width=320 height=32 font-size=16
+      input id="empty" testId="empty" value="" appearance="none" padding=0 border-width=0 width=200 height=32 font-size=16
+      input id="search" type="search" value="hello @alice world" appearance="none" padding=0 border-width=0 width=320 height=32 font-size=16
+      input id="email" type="email" value="a@b.com" appearance="none" padding=0 border-width=0 width=320 height=32 font-size=16
+      input id="pw" type="password" value="secret" appearance="none" padding=0 border-width=0 width=200 height=32 font-size=16
+      input id="num" type="number" value="12345" appearance="none" padding=0 border-width=0 width=200 height=32 font-size=16
+"#;
+    let mut p = boot(source);
+    let id = view(&p, "one");
+    let field = p.rect_of(id).unwrap();
+    tap(&mut p, "measure");
+    let parse = |name: &str| -> [f64; 4] {
+        let s = slot(&p, name);
+        let n: Vec<f64> = s
+            .as_str()
+            .unwrap()
+            .split(' ')
+            .map(|v| v.parse().unwrap())
+            .collect();
+        [n[0], n[1], n[2], n[3]]
+    };
+    let c0 = parse("c0");
+    let c6 = parse("c6");
+    let cend = parse("cend");
+    let word = parse("word");
+    let empty = parse("empty");
+    let search = parse("search");
+    let email = parse("email");
+    assert_eq!(c0[2], 0.);
+    assert_eq!(c6[2], 0.);
+    assert_eq!(cend[2], 0.);
+    assert!(c6[3] > 10. && c6[3] <= 32., "{c6:?}");
+    assert_eq!(c0[0], f64::from(field.0));
+    assert!(c6[0] > c0[0] + 20., "{c6:?} vs {c0:?}");
+    assert!(cend[0] > c6[0] + 40., "{cend:?} vs {c6:?}");
+    assert_eq!([word[0], word[1], word[3]], [c6[0], c6[1], c6[3]]);
+    assert!(word[2] > 25., "{word:?}");
+    assert_eq!(empty[2], 0.);
+    assert!(empty[3] > 10., "{empty:?}");
+    assert_eq!(search[2], 0.);
+    assert!(search[0] > 30., "{search:?}");
+    assert_eq!(email[2], 0.);
+    assert_eq!(slot(&p, "pw"), "unavailable");
+    assert_eq!(slot(&p, "num"), "unavailable");
+    assert_eq!(slot(&p, "bad"), "unavailable");
+
+    // Horizontal scrolling in a narrow single-line input shifts rangeFrame with the painted text.
+    let mut narrow = boot(
+        r#"component App
+  state v = "0123456789abcdefghijklmnopqrstuvwxyz"
+  state r0 = ""
+  action edit(s: string)
+    v = s
+  action measure
+    let f = rangeFrame("sc", 0, 0)
+    r0 = f.unavailable ? "unavailable" : `${f.x} ${f.y} ${f.width} ${f.height}`
+  view
+    column
+      button "Measure" testId="measure" press=measure
+      input id="sc" testId="sc" value=v input=edit appearance="none" padding=0 border-width=0 width=80 height=32 font-size=16
+"#,
+    );
+    tap(&mut narrow, "measure");
+    let before: f64 = slot(&narrow, "r0")
+        .as_str()
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let sc_id = view(&narrow, "sc");
+    // Typing a long string moves the caret to the end and scrolls the narrow input right.
+    narrow
+        .type_text(sc_id, "0123456789abcdefghijklmnopqrstuvwxyzXYZ")
+        .unwrap();
+    narrow.frame();
+    tap(&mut narrow, "measure");
+    let after: f64 = slot(&narrow, "r0")
+        .as_str()
+        .unwrap()
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        after < before - 10.,
+        "scrolled single-line input shifts offset 0 left: {after} vs {before}"
+    );
+}
+
+#[test]
+fn a_hosted_field_routes_range_frame_through_the_shell_and_scales_to_css_px() {
+    struct Shell;
+    impl crate::fields::FieldMetrics for Shell {
+        fn measure(
+            &self,
+            face: &crate::fields::FieldFace,
+            text: &str,
+            _width: Option<f32>,
+        ) -> [f32; 3] {
+            let w = (text.chars().count() as f32 * face.size * 0.6).ceil();
+            let h = (face.size * 1.2).ceil();
+            [w, h, face.size.ceil()]
+        }
+        fn range_frame(&self, _id: u32, generation: u32, start: u32, end: u32) -> Option<[f32; 4]> {
+            assert_eq!(generation, 0, "hosted shell generation starts at 0");
+            Some([
+                40.0 + start as f32 * 10.0,
+                100.0,
+                (end - start) as f32 * 10.0,
+                32.0,
+            ])
+        }
+    }
+    let _hosted = crate::fields::host_here(&Shell, 2.0);
+    let source = r#"component App
+  state got = ""
+  state pw = ""
+  state scaled = ""
+  action measure
+    let a = rangeFrame("one", 6, 12)
+    let p = rangeFrame("pw", 1, 1)
+    let s = rangeFrame("scaled", 1, 2)
+    got = a.unavailable ? "unavailable" : `${a.x} ${a.y} ${a.width} ${a.height}`
+    pw = p.unavailable ? "unavailable" : "ok"
+    scaled = s.unavailable ? "unavailable" : "ok"
+  view
+    column padding=8
+      button "Measure" testId="measure" press=measure
+      input id="one" testId="one" value="hello @alice world" width=240 height=36 font-size=16
+      input id="pw" type="password" value="secret" width=240 height=36 font-size=16
+      input id="scaled" value="hello" scale=2 width=120 height=36 font-size=16
+"#;
+    let mut p = boot_at(source, 2.0);
+    let one = view(&p, "one");
+    p.reader_fields(2.0);
+    tap(&mut p, "measure");
+    // Physical pixels [100, 100, 60, 32] divided by scale 2.0 -> CSS px [50, 50, 30, 16].
+    assert_eq!(slot(&p, "got"), "50 50 30 16");
+    assert_eq!(slot(&p, "pw"), "unavailable");
+    assert_eq!(slot(&p, "scaled"), "unavailable");
+
+    // While composing on the focused hosted field, rangeFrame answers unavailable.
+    p.reader_field_focused(one, 0, true, 5.0);
+    p.reader_field_composing(one, 0, true, "hello @alice world", 10.0);
+    assert!(p.ranges.range_frame(one, 6, 12).unavailable);
+    p.reader_field_composing(one, 0, false, "hello @alice world", 20.0);
+    assert!(!p.ranges.range_frame(one, 6, 12).unavailable);
+    tap(&mut p, "measure");
+    assert_eq!(slot(&p, "got"), "50 50 30 16");
 }

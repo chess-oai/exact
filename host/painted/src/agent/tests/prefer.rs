@@ -78,6 +78,20 @@ fn compile_with_forma(name: &str, forma: &str, source: &str) -> Vec<u8> {
     contract::bake(plan, ()).unwrap().encode()
 }
 
+/// Compile without baking, for tests that exercise runtime rollback against a
+/// narrow fact enum that `contract::bake` refuses.
+fn compile_unbaked_with_forma(name: &str, forma: &str, source: &str) -> Vec<u8> {
+    let dir = crate::TestDir::new(name);
+    std::fs::write(dir.join("app.forma"), forma).unwrap();
+    std::fs::write(dir.join("app.contract"), source).unwrap();
+    let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+    assert!(
+        contract::bake(plan.clone(), ()).is_err(),
+        "narrow fact enum fixture must be refused by bake"
+    );
+    plan.encode()
+}
+
 fn boot(bytes: &[u8]) -> Presenter<()> {
     let (mut p, error) = Presenter::boot_with(
         bytes,
@@ -386,7 +400,7 @@ fn a_refused_prefer_leaves_every_fact_and_substitute_as_it_was() {
 #[test]
 fn a_refused_pointer_enum_commit_rolls_back_every_earlier_group() {
     use serde_json::json;
-    let bytes = compile_with_forma(
+    let bytes = compile_unbaked_with_forma(
         "exact-painted-prefer-pointer-enum",
         FORMA_BASE,
         &fixture_source(r#"enum<"fine">"#),
@@ -1244,4 +1258,142 @@ component App
     assert_eq!(p.host().kernel().epoch(), epoch, "no step applied");
     handle(&mut p, r#"{"op":"tree"}"#);
     assert_eq!(tree_text(&p, "vp"), shown);
+}
+
+/// `prefer any-pointer` and `prefer any-hover` substitute secondary input facts,
+/// refuse combinations that exclude the primary input, follow primary changes when
+/// omitted, and roll back cleanly on refusal (LLP 1069.000 D6).
+#[test]
+fn prefer_any_pointer_and_any_hover_substitute_validate_and_roll_back() {
+    let source = r#"shape ViewportFacts
+  pointer: string
+  hover: string
+  anyPointer: string[]
+  anyHover: string
+shape PageFacts
+  visibilityState: enum<"visible">
+component App
+  resource v = exactViewport() as shape ViewportFacts
+  resource pg = exactPage() as shape PageFacts
+  view
+    text `${v.pointer}|${v.hover}|${v.anyPointer.join(",")}|${v.anyHover}` testId="vp"
+"#;
+    let bytes = compile_unbaked_with_forma("exact-painted-prefer-any-input", FORMA_BASE, source);
+    let mut p = boot(&bytes);
+    handle(&mut p, r#"{"op":"tree"}"#);
+    assert_eq!(tree_text(&p, "vp"), "fine|hover|fine|hover");
+
+    // Add coarse beside fine (including reversed token order normalized to "coarse fine").
+    let r: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"any-pointer":"fine coarse"}}"#,
+    ))
+    .unwrap();
+    assert_eq!(r["media"]["any-pointer"], "coarse fine");
+    assert_eq!(r["media"]["any-hover"], "hover");
+    handle(&mut p, r#"{"op":"tree"}"#);
+    assert_eq!(tree_text(&p, "vp"), "fine|hover|coarse,fine|hover");
+
+    // Changing primary pointer without naming any-pointer moves anyPointer with it.
+    let r: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"pointer":"coarse","hover":"none"}}"#,
+    ))
+    .unwrap();
+    assert_eq!(r["media"]["any-pointer"], "coarse");
+    assert_eq!(r["media"]["any-hover"], "none");
+    handle(&mut p, r#"{"op":"tree"}"#);
+    assert_eq!(tree_text(&p, "vp"), "coarse|none|coarse|none");
+
+    // Add fine + hover beside coarse primary.
+    let r: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"any-pointer":"coarse fine","any-hover":"hover"}}"#,
+    ))
+    .unwrap();
+    assert_eq!(r["media"]["any-pointer"], "coarse fine");
+    assert_eq!(r["media"]["any-hover"], "hover");
+    handle(&mut p, r#"{"op":"tree"}"#);
+    assert_eq!(tree_text(&p, "vp"), "coarse|none|coarse,fine|hover");
+
+    // Primary none admits any-pointer none or coarse/fine, and any-hover hover/none.
+    let r: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"pointer":"none","hover":"none","any-pointer":"coarse","any-hover":"none"}}"#,
+    ))
+    .unwrap();
+    assert_eq!(r["media"]["any-pointer"], "coarse");
+    assert_eq!(r["media"]["any-hover"], "none");
+    handle(&mut p, r#"{"op":"tree"}"#);
+    assert_eq!(tree_text(&p, "vp"), "none|none|coarse|none");
+
+    let r: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"any-pointer":"none"}}"#,
+    ))
+    .unwrap();
+    assert_eq!(r["media"]["any-pointer"], "none");
+    handle(&mut p, r#"{"op":"tree"}"#);
+    assert_eq!(tree_text(&p, "vp"), "none|none||none");
+
+    // Reset to fine + hover; inconsistent any-pointer / any-hover are refused with zero commits.
+    let _: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"pointer":"fine","hover":"hover"}}"#,
+    ))
+    .unwrap();
+    let epoch = p.host().kernel().epoch();
+    let bad_ptr: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"any-pointer":"coarse"}}"#,
+    ))
+    .unwrap();
+    assert!(bad_ptr["error"]
+        .as_str()
+        .unwrap()
+        .contains("primary pointer"));
+    assert_ne!(bad_ptr["malformed"], true);
+    let bad_hov: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"any-hover":"none"}}"#,
+    ))
+    .unwrap();
+    assert!(bad_hov["error"]
+        .as_str()
+        .unwrap()
+        .contains("primary input hovers"));
+    let malformed: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"any-pointer":"both"}}"#,
+    ))
+    .unwrap();
+    assert_eq!(malformed["malformed"], true);
+    assert_eq!(p.host().kernel().epoch(), epoch);
+
+    // Both a static refusal and a post-commit page refusal roll back any-pointer / any-hover.
+    let before_prefs = p.host().runner().viewport().preferences;
+    let refused: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"any-pointer":"coarse fine"},"mode":{"missing":"x"}}"#,
+    ))
+    .unwrap();
+    assert!(refused["error"].as_str().unwrap().contains("prefer mode:"));
+    assert_eq!(p.host().runner().viewport().preferences, before_prefs);
+
+    let post_commit: serde_json::Value = serde_json::from_str(&handle(
+        &mut p,
+        r#"{"op":"prefer","media":{"pointer":"coarse","hover":"none","any-pointer":"coarse fine","any-hover":"hover"},"page":{"visibility-state":"hidden"}}"#,
+    ))
+    .unwrap();
+    assert!(post_commit["error"].is_string(), "{post_commit}");
+    assert!(
+        !post_commit["error"]
+            .as_str()
+            .unwrap()
+            .contains("not all put back"),
+        "{post_commit}"
+    );
+    assert_eq!(p.host().runner().viewport().preferences, before_prefs);
+    handle(&mut p, r#"{"op":"tree"}"#);
+    assert_eq!(tree_text(&p, "vp"), "fine|hover|fine|hover");
 }

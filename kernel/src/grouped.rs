@@ -335,6 +335,9 @@ impl GroupedRow {
         let markdown = |n: &NodeRef<'_>| {
             crate::text::Markup::from_prop(n.props.str(PropId::Markup))
                 == crate::text::Markup::Markdown
+                || n.props
+                    .str(PropId::Atoms)
+                    .is_some_and(|kinds| !kinds.is_empty() && kinds != "[]")
         };
         if markdown(title) || second.is_some_and(markdown) {
             return text_of(title).is_some();

@@ -30,7 +30,7 @@ impl Primitives {
         w: &World,
         initial: bool,
         next_tick: bool,
-        parent_changed: bool,
+        chains: Option<&crate::world::ParentChanges>,
     ) -> Result<(), RenderError> {
         self.hz = w.hz();
         let poses = crate::world::scene::PoseRows::new(w);
@@ -43,7 +43,7 @@ impl Primitives {
             &mut self.meshes,
             initial,
             next_tick,
-            parent_changed,
+            chains,
             true,
             |e| poses.primitive_pose(e),
         );

@@ -24,6 +24,35 @@ pub struct Kept {
     scan: Option<contract_lower::DesignScan>,
 }
 
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Kept")
+            .field("mapped", &self.mapped)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Kept {
+    /// Compile a resident driver's observed root as [`crate::compile_path_source_all`]
+    /// does, offering the previous build's checked expansion. Reuse depends
+    /// on what the loader reads now, including any motion values it inlines.
+    pub fn compile(
+        kept: &mut Option<Self>,
+        path: &Path,
+        src: &str,
+        mapped: bool,
+    ) -> Result<(crate::Plan, Option<crate::SourceMap>), Vec<crate::CompileError>> {
+        let compile = || crate::compile_path_source_all(path, src, mapped);
+        if crate::sources::parse_cache::disabled() {
+            *kept = None;
+            return compile();
+        }
+        let (result, program) = scoped(kept.take(), Build::Plan, compile);
+        *kept = program.kept;
+        result
+    }
+}
+
 /// What [`retention_build`] found.
 pub struct Retained {
     /// The plan's retention (D7): none when the build stopped before its
@@ -88,9 +117,14 @@ impl Drop for Scope {
     }
 }
 
-/// Run `run` on this thread's compiler with `offered` to reuse: stopped at
-/// the design's retention (`None`) or as `stop` says.
-fn scoped<R>(offered: Option<Kept>, stop: Option<Stop>, run: impl FnOnce() -> R) -> (R, Program) {
+enum Build {
+    Retention,
+    Check(Stop),
+    Plan,
+}
+
+/// Run this thread's compiler with `offered` to reuse.
+fn scoped<R>(offered: Option<Kept>, build: Build, run: impl FnOnce() -> R) -> (R, Program) {
     let outer = PROGRAM.with(|p| {
         std::mem::replace(
             &mut *p.borrow_mut(),
@@ -103,9 +137,9 @@ fn scoped<R>(offered: Option<Kept>, stop: Option<Stop>, run: impl FnOnce() -> R)
     });
     let scope = Scope(
         Some(outer),
-        contract_lower::retention_only(stop.is_none()),
-        contract_lower::first_refusal(stop.is_some()),
-        contract_lower::before_view(stop == Some(Stop::View)),
+        contract_lower::retention_only(matches!(build, Build::Retention)),
+        contract_lower::first_refusal(matches!(build, Build::Check(_))),
+        contract_lower::before_view(matches!(build, Build::Check(Stop::View))),
     );
     let result = contract_lower::with_design_scan(run);
     let program = PROGRAM.with(|p| std::mem::take(&mut *p.borrow_mut()));
@@ -134,7 +168,9 @@ pub fn retention_build(path: &Path, offered: Option<Kept>) -> Retained {
     let _ = contract_lower::retention();
     let _ = contract_lower::rows::rows();
     let _ = contract_lower::rows::left();
-    let (_, program) = scoped(offered, None, || crate::compile_path_all(path, false));
+    let (_, program) = scoped(offered, Build::Retention, || {
+        crate::compile_path_all(path, false)
+    });
     Retained {
         retention: contract_lower::retention(),
         candidates: contract_lower::synthetic_candidates(),
@@ -167,7 +203,7 @@ pub fn check_path_reusing(path: &Path, kept: &mut Option<Kept>, stop: Stop) -> C
         let surfaces = stop == Stop::Refusal;
         crate::compile_path_checked(path, &src, false, surfaces, contract_lower::Profile::Web)
     };
-    let (result, program) = scoped(kept.take(), Some(stop), build);
+    let (result, program) = scoped(kept.take(), Build::Check(stop), build);
     *kept = match program.reused {
         true => program.kept,
         false => program.offered,
@@ -180,7 +216,7 @@ pub fn check_path_reusing(path: &Path, kept: &mut Option<Kept>, stop: Stop) -> C
 
 /// The offered types and expansion, when `file`, `strings` and `mapped`
 /// are what they were computed from; none otherwise, or when nothing is
-/// offered (any build but the design server's).
+/// offered (a one-shot build).
 pub(crate) fn reuse(
     file: &File,
     strings: &Option<Arc<Strings>>,
@@ -264,4 +300,20 @@ pub(crate) fn keep_paths(paths: &[std::path::PathBuf]) {
             p.paths = paths.to_vec();
         }
     })
+}
+
+#[test]
+fn full_build_reuses_only_the_same_checked_program() {
+    let source = "component App\n  view\n    text \"first\"\n";
+    let build = |kept, text: &str| {
+        let (plan, program) = scoped(kept, Build::Plan, || crate::compile(text));
+        (plan.unwrap().encode(), program)
+    };
+    let (first, cold) = build(None, source);
+    let (second, warm) = build(cold.kept, source);
+    assert!(warm.reused && !warm.stale);
+    assert_eq!(first, second);
+    let (third, changed) = build(warm.kept, &source.replace("first", "next"));
+    assert!(!changed.reused);
+    assert_ne!(first, third);
 }

@@ -146,7 +146,7 @@ package final class ExactNativeTarget {
                 }
                 return
             }
-            live?.told = record
+            if !batch.refused && !batch.held { live?.told = record }
             session.applyUnlessEmpty(batch)
             #if os(iOS)
             if batch.ops.isEmpty { session.presenter.owners.noteExternalInput() }
@@ -159,13 +159,30 @@ package final class ExactNativeTarget {
     /// native layout, so a view's insets that a rotation or a later bar changed publish with the owner
     /// updates of that layout (LLP 1123 D9). A registration not yet told once is left to its own report.
     static func changed(in session: ExactSession) -> [Data] {
+        changedWithRollback(in: session).records
+    }
+
+    /// Like `changed(in:)`, also returning each mutated registration's prior wire record so a refused
+    /// call can restore `told` (`restore(_:in:)`).
+    static func changedWithRollback(in session: ExactSession) -> (records: [Data], rollback: [(name: String, previous: Data)]) {
         let names = autoreleasepool { (session.nativeTargets.keyEnumerator().allObjects as? [NSString] ?? []).map { $0 as String } }
-        return names.sorted().compactMap { name in
-            guard let live = live(name, in: session), let told = live.told else { return nil }
+        var records: [Data] = []
+        var rollback: [(name: String, previous: Data)] = []
+        for name in names.sorted() {
+            guard let live = live(name, in: session), let told = live.told else { continue }
             let record = encode(name: name, target: live.current)
-            guard record != told else { return nil }
+            guard record != told else { continue }
             live.told = record
-            return record
+            records.append(record)
+            rollback.append((name, told))
+        }
+        return (records, rollback)
+    }
+
+    /// Restore `told` records saved by `changedWithRollback(in:)` after the carrying call was refused.
+    static func restore(_ saved: [(name: String, previous: Data)], in session: ExactSession) {
+        for (name, previous) in saved {
+            live(name, in: session)?.told = previous
         }
     }
 

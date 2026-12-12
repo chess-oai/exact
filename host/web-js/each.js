@@ -3,7 +3,7 @@
 // row is: an element that joins makes one, which asks, unless the boot makes it from a page that answered it
 // (`keptMember`); one that leaves lets only its own ticket go, once the commit that dropped it stands; the others go
 // on. `r` reads their values as `S[]` in the list's order, pending or failed when any element's is.
-import { res, memo, scope, end, untracked, sig, write, eq, say, stood, restoring, unasked, owner, onEnd, Resources, Mutations, clock, drive, Invocation, Refusal, checkpoint, booting, equal, conforms } from "./rt.js";
+import { res, memo, scope, end, untracked, sig, write, eq, say, stood, restoring, unasked, owner, onEnd, Resources, Mutations, clock, drive, Invocation, Refusal, checkpoint, booting, equal, conforms, Flushing, useOwned, refresh } from "./rt.js";
 import { Sh } from './pieces.js';
 import { join, forget, drop } from "./overlay.js";
 
@@ -75,6 +75,7 @@ export function resEach(name, source, list, key, args, type, elem, zero) {
   const remove = (k, e) => {
     members.delete(k);
     const r = e.g.r;
+    if (r.asks) (Resources.retired ??= Object.create(null))[name] = (Resources.retired[name] ?? 0) + r.asks;
     if (r.ticket) {
       Invocation.letGo(r.ticket);
       say(`forget ticket ${r.ticket.id} (${name})`);
@@ -95,6 +96,7 @@ export function resEach(name, source, list, key, args, type, elem, zero) {
         e = untracked(() => { const item = sig(x), e = { item }; e.s = scope(() => { e.g = res(name, source, () => e.left ? r.ticket?.args ?? r.settled : args(item()), undefined, undefined, elem, zero, false, keptMember(name, source, () => args(x), elem, k, true)); }, parent); const r = e.g.r; return e; }); // a leaving element asks nothing more
         e.g.r.family = g.r;
         e.g.r.member = true; // diagnostics key it apart from the other elements (resource-inspection.js `resourceKey`)
+        e.g.r.memberKey = k;
         join(e.g.r);
         members.set(k, e);
         // A refused join has no checkpoint to restore: the element goes, and the next commit reads the list again.
@@ -143,6 +145,34 @@ export function owned(name) {
 /** Row `g`'s resource for the instance being built, `make(path)` in its scope: asked now, after the instance's state,
  * and let go with the instance, its ticket forgotten so a late reply changes nothing (D2, D4). `path` names the instance
  * (the agent's `instances`). */
+const StagedOwned = [];
+const ownedQueue = {
+  draining: false,
+  reset() {
+    for (const [m, prev] of StagedOwned.splice(0)) m.r.stand = prev;
+    this.draining = false;
+  },
+  drain(again) {
+    if (this.draining || !StagedOwned.length) return;
+    this.draining = true;
+    try {
+      for (let pass = 0; StagedOwned.length; pass++) {
+        if (pass >= 64) {
+          this.reset();
+          throw new Refusal('owned requests did not settle after 64 renders');
+        }
+        for (const [m, prev] of StagedOwned.splice(0)) {
+          m.r.stand = prev;
+          if (!m.n.gone) refresh(m.n);
+        }
+        again();
+      }
+    } finally {
+      this.draining = false;
+    }
+  },
+};
+
 export function own(g, make, path) {
   const m = make(path), r = m.r;
   r.declared = g.r.declared;
@@ -159,7 +189,13 @@ export function own(g, make, path) {
     const k = Resources.indexOf(r);
     if (k >= 0) Resources.splice(k, 1);
   });
-  untracked(m);
+  if (Flushing && !booting()) {
+    const prev = r.stand;
+    r.stand = 1;
+    useOwned(ownedQueue);
+    StagedOwned.push([m, prev]);
+    untracked(m);
+  } else untracked(m);
   return m;
 }
 

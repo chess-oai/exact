@@ -3,14 +3,25 @@
 // commits it (`ContextMenusIOS.swift`). Each adds what its use needs.
 import QuartzCore
 
+/// A layer whose contents are its own backing store, drawn from immutable
+/// inputs: a copy draws them again rather than sharing them
+package protocol DrawnContents: CALayer {
+    /// A new layer of this kind that draws what this one draws
+    func drawingCopy() -> CALayer
+    /// What the contents are drawn from, compared by identity or value
+    /// (`RenderInputs`): equal inputs draw equal contents
+    var drawingInputs: [AnyObject] { get }
+}
+
 extension CALayer {
-    /// A new layer with this one's geometry, look, contents (shared) and
-    /// shadow: a shape, gradient or transform layer with its own values where
-    /// this is one, else a plain layer. Not its sublayers, mask, `zPosition`,
-    /// visibility or animations.
+    /// A new layer with this one's geometry, look, contents (shared, or drawn
+    /// again for `DrawnContents`) and shadow: a shape, gradient or transform
+    /// layer with its own values where this is one, else a plain layer. Not
+    /// its sublayers, mask, `zPosition`, visibility or animations.
     /// `CALayer(layer:)` is the subclass copy initializer Core Animation uses;
     /// called directly, it gives an empty layer, so the values go one by one.
     func valueCopy() -> CALayer {
+        let drawn = self as? DrawnContents
         let layer: CALayer
         if let shape = self as? CAShapeLayer {
             let out = CAShapeLayer()
@@ -25,6 +36,8 @@ extension CALayer {
             out.colors = gradient.colors; out.locations = gradient.locations; out.type = gradient.type
             out.startPoint = gradient.startPoint; out.endPoint = gradient.endPoint
             layer = out
+        } else if let drawn {
+            layer = drawn.drawingCopy()
         } else { layer = self is CATransformLayer ? CATransformLayer() : CALayer() }
         layer.bounds = bounds; layer.position = position
         layer.anchorPoint = anchorPoint; layer.anchorPointZ = anchorPointZ
@@ -35,12 +48,7 @@ extension CALayer {
         layer.cornerCurve = cornerCurve
         layer.backgroundColor = backgroundColor
         layer.borderColor = borderColor; layer.borderWidth = borderWidth
-        #if os(iOS) || os(tvOS)
-        if let coverage = delegate as? CoverageImageView { layer.contents = coverage.coverage?.painted() }
-        else { layer.contents = contents }
-        #else
-        layer.contents = contents
-        #endif
+        if drawn == nil { layer.contents = contents }
         layer.contentsScale = contentsScale
         layer.contentsRect = contentsRect; layer.contentsCenter = contentsCenter
         layer.contentsGravity = contentsGravity
@@ -49,11 +57,6 @@ extension CALayer {
         layer.shadowOffset = shadowOffset; layer.shadowRadius = shadowRadius
         layer.shadowOpacity = shadowOpacity
         layer.allowsGroupOpacity = allowsGroupOpacity
-        // A template image (an SF Symbol in an image view) is its alpha in
-        // the view's tint: AppKit sets these on the layer, not the pixels.
-        for key in ["contentsMultiplyColor", "contentsSwizzle"] {
-            if let value = value(forKey: key) { layer.setValue(value, forKey: key) }
-        }
         return layer
     }
 }

@@ -239,11 +239,52 @@ final class InnerScrollMacTests: XCTestCase {
             let rules = try XCTUnwrap(ruleLayer(in: document))
             let rule = try XCTUnwrap(rules.sublayers?.first)
             let frame = document.convert(document.convertFromLayer(rules.convert(rule.frame, to: document.layer)), to: parent)
-            // Exact on a 2x display. On a 1x one (a headless Mac's virtual display) the columns snap to whole points while
-            // the rule, from the unsnapped column records (`layoutColumnRules`), stays: half a device pixel apart.
-            let snap = window.backingScaleFactor >= 2 ? 0.001 : 0.5 / window.backingScaleFactor
-            XCTAssertEqual(frame.midX, (b.maxX + a.minX) / 2, accuracy: snap, "\(style): the rule is in the gap")
+            // Column rules snap onto the same device pixel grid as their columns (`PixelGrid.place`), at 1x and 2x alike.
+            XCTAssertEqual(frame.midX, (b.maxX + a.minX) / 2, accuracy: 0.001, "\(style): the rule is in the gap")
         }
+    }
+
+    /// At 1x scale and fractional column edges, `layoutColumnRules` snaps every rule edge onto the same
+    /// device pixel grid as its columns (`PixelGrid.place`).
+    func testColumnRuleSnapsToPixelGridAtOneXAndFractionalPosition() throws {
+        let session = ExactApp.shared.makeSession(label: "column-rule-pixel-grid")
+        defer { session.destroy() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let view = ExactView(session: session)
+        window.contentView = view
+        window.orderFrontRegardless()
+        session.pageZoom = Double(1 / window.backingScaleFactor)
+        let p = session.presenter
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["column_rule_style": "solid", "column_rule_width": 4.0, "column_rule_color": [0, 0, 0, 255]]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.25, "y": 0.0, "w": 285.0, "h": 100.0],
+            ["op": "fragments", "id": 1, "columns": [
+                [0.0, 0.0, 134.5, 80.0, 1.0],
+                [150.5, 0.0, 134.5, 80.0, 1.0],
+            ]],
+        ]))
+        let parent = try XCTUnwrap(p.views[1])
+        let rules = try XCTUnwrap(ruleLayer(in: parent))
+        let rule = try XCTUnwrap(rules.sublayers?.first)
+        let scale = p.gridScale(under: parent.contentGridOrigin)
+        XCTAssertEqual(scale, 1.0, accuracy: 0.001)
+        let expected = PixelGrid.place(CGRect(x: 140.5, y: 0.0, width: 4.0, height: 80.0), in: parent.contentGridOrigin, scale: scale).drawn
+        XCTAssertEqual(rule.frame.minX, expected.minX, accuracy: 0.001)
+        XCTAssertEqual(rule.frame.width, expected.width, accuracy: 0.001)
+        XCTAssertEqual((rule.frame.minX * scale).rounded(), rule.frame.minX * scale, accuracy: 0.001)
+        XCTAssertEqual((rule.frame.maxX * scale).rounded(), rule.frame.maxX * scale, accuracy: 0.001)
+        // Changing zoom regrids the container and snaps its rule to the new device pixel grid.
+        session.pageZoom = Double(1.25 / window.backingScaleFactor)
+        p.regridAll()
+        let zoomedRule = try XCTUnwrap(ruleLayer(in: parent)?.sublayers?.first)
+        let zoomedScale = p.gridScale(under: parent.contentGridOrigin)
+        XCTAssertEqual(zoomedScale, 1.25, accuracy: 0.001)
+        let zoomedExpected = PixelGrid.place(CGRect(x: 140.5, y: 0.0, width: 4.0, height: 80.0), in: parent.contentGridOrigin, scale: zoomedScale).drawn
+        XCTAssertEqual(zoomedRule.frame.minX, zoomedExpected.minX, accuracy: 0.001)
+        XCTAssertEqual(zoomedRule.frame.width, zoomedExpected.width, accuracy: 0.001)
     }
 
     /// A column rule is drawn from its columns' top to their bottom in either

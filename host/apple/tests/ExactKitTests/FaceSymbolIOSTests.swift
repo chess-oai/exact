@@ -332,7 +332,7 @@ final class FaceSymbolIOSTests: XCTestCase {
         p.apply(wireBatch(ops + [["op": "roots", "ids": roots]]))
         w.layoutIfNeeded()
         for (id, region) in zip(ids, regions) {
-            let node = try XCTUnwrap(p.views[id]), leaf = try XCTUnwrap(node.symbolView)
+            let node = try XCTUnwrap(p.views[id]), leaf = try XCTUnwrap(node.symbolLayer)
             node.layoutSymbol()
             XCTAssertEqual(node.bounds.size, region.size)
             XCTAssertEqual(leaf.frame.midX, node.contentBox().midX, accuracy: 0.001)
@@ -387,11 +387,11 @@ final class FaceSymbolIOSTests: XCTestCase {
         w.layoutIfNeeded()
         for item in cases {
             let context = "symbol \(item.id), fit \(item.fit)"
-            let node = try XCTUnwrap(p.views[UInt32(item.id)]), leaf = try XCTUnwrap(node.symbolView, context)
+            let node = try XCTUnwrap(p.views[UInt32(item.id)]), leaf = try XCTUnwrap(node.symbolLayer, context)
             // Drawn, placed inside its box and centred there
             func assertPlaced(_ step: String) {
                 let box = node.contentBox()
-                XCTAssertNotNil(leaf.image, "\(context), \(step)")
+                XCTAssertNotNil(leaf.contents, "\(context), \(step)")
                 XCTAssertFalse(leaf.frame.isEmpty, "\(context), \(step): the glyph is placed")
                 XCTAssertNotEqual(leaf.frame, box, "\(context), \(step): placed inside its box")
                 XCTAssertEqual(leaf.frame.midX, box.midX, accuracy: 0.001, "\(context), \(step): centred in its box")
@@ -403,7 +403,7 @@ final class FaceSymbolIOSTests: XCTestCase {
                 node.layoutIfNeeded()
             }
             assertPlaced("in a new box")
-            XCTAssertTrue(resized.contains { $0.hasPrefix("position") }, "\(context): a new box moves the view: \(resized)")
+            XCTAssertTrue(resized.contains { $0.hasPrefix("position") }, "\(context): a new box moves the layer: \(resized)")
             if item.fit == "contain" {
                 XCTAssertTrue(resized.contains { $0.hasPrefix("bounds") }, "\(context): a taller box resizes a contained glyph: \(resized)")
             }
@@ -640,6 +640,46 @@ final class FaceSymbolIOSTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(sides["large"]!, sides["regular"]!, "as UIKit sizes the symbol")
         XCTAssertLessThanOrEqual(sides["small"]!, sides["regular"]!)
     }
+
+    /// `ButtonConfigurationIOS.observation` reports how the symbol is actually coloured: `"tint"` when
+    /// `-exact-tint-color` or hierarchical/palette rendering applies, `"multicolor"` for multicolor SF
+    /// Symbols (which ignore written tint), `"glass"` for untinted regular glass, and `"title"` otherwise.
+    @MainActor func testObservationReportsSymbolTintAndRenderingAccurately() throws {
+        let green = BatchValue.array([.number(52), .number(199), .number(89), .number(255)])
+        let accent = BatchValue.object(["sys": .string("@tint"), "c": .array([.number(0), .number(122), .number(255), .number(255)])])
+        func drawn(_ f: ButtonFace, enabled: Bool = true) -> String? {
+            let b = NativeButtonIOS(configuration: ControlHost.configuration(f).0)
+            b.isEnabled = enabled
+            ButtonConfigurationIOS.apply(f, to: b, traits: b.traitCollection, accent: nil)
+            return (ButtonConfigurationIOS.observation(f, button: b)["symbol.-exact-tint-color"] as? [String: Any])?["drawn"] as? String
+        }
+
+        var plain = face("star.fill", title: "Save"); plain.ios = "bordered"; plain.iosBefore26 = "bordered"
+        XCTAssertEqual(drawn(plain), "title", "untinted non-glass button draws in title foreground")
+
+        var tinted = plain; tinted.rows.symbol["tint_color"] = green
+        XCTAssertEqual(drawn(tinted), "tint", "written literal -exact-tint-color on enabled non-glass button")
+        XCTAssertEqual(drawn(tinted, enabled: false), "tint", "written literal -exact-tint-color on disabled button")
+
+        var accentTinted = plain; accentTinted.rows.symbol["tint_color"] = accent
+        XCTAssertEqual(drawn(accentTinted), "tint", "written AccentColor -exact-tint-color on enabled non-glass button")
+
+        var hierarchical = plain; hierarchical.rows.symbol["symbol_rendering"] = .string("hierarchical")
+        XCTAssertEqual(drawn(hierarchical), "tint", "hierarchical rendering draws in button tint")
+
+        var palette = plain; palette.rows.symbol["symbol_rendering"] = .string("palette")
+        XCTAssertEqual(drawn(palette), "tint", "palette rendering draws in button tint")
+
+        var multicolor = tinted; multicolor.rows.symbol["symbol_rendering"] = .string("multicolor")
+        XCTAssertEqual(drawn(multicolor), "multicolor", "multicolor SF Symbol keeps its layers and ignores written tint")
+
+        if #available(iOS 26.0, *), LinkedDesign.liquidGlass {
+            var glass = face("star.fill", title: "Save"); glass.ios = "glass"; glass.iosBefore26 = "glass"
+            XCTAssertEqual(drawn(glass), "glass", "untinted regular glass keeps glass ink")
+            var tintedGlass = glass; tintedGlass.rows.symbol["tint_color"] = green
+            XCTAssertEqual(drawn(tintedGlass), "tint", "tinted regular glass reports tint")
+        }
+    }
 }
 
 /// A grouped list's standard cell led by an svg-only icon, beside an SF Symbol's row.
@@ -733,11 +773,15 @@ final class FaceSymbolGroupedTests: GroupedListFixture {
 /// The changes to `view`'s layer bounds and position while `change` runs. UIKit sets a symbol's image view's contents
 /// again for each change to its geometry, so a layout that leaves a symbol's box as it was must leave these alone.
 func symbolGeometryChanges(of view: UIView, during change: () -> Void) -> [String] {
+    symbolGeometryChanges(of: view.layer, during: change)
+}
+
+func symbolGeometryChanges(of layer: CALayer, during change: () -> Void) -> [String] {
     let changes = NSMutableArray()
-    let watches = [view.layer.observe(\.bounds, options: [.old, .new]) { _, seen in
+    let watches = [layer.observe(\.bounds, options: [.old, .new]) { _, seen in
                        if seen.oldValue != seen.newValue { changes.add("bounds \(String(describing: seen.newValue))") }
                    },
-                   view.layer.observe(\.position, options: [.old, .new]) { _, seen in
+                   layer.observe(\.position, options: [.old, .new]) { _, seen in
                        if seen.oldValue != seen.newValue { changes.add("position \(String(describing: seen.newValue))") }
                    }]
     change()

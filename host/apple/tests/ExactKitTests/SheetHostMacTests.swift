@@ -167,6 +167,68 @@ final class SheetHostMacTests: XCTestCase {
         f.settle()
     }
 
+    /// A `::backdrop` filter blurs the page beneath a dialog drawn in the
+    /// window, under its dim; cleared, the page is sharp (LLP 1035.001 D11).
+    func testAPaintedDialogsBackdropFilterBlursThePage() throws {
+        let page = """
+        component Probe
+          state frost = true
+          action thaw
+            frost = false
+          view
+            column id="page" width="100%" height="100%"
+              dialog id="box" testId="box" width=300 height=180
+                ::backdrop
+                  backdrop-filter=(frost ? "blur(8px)" : none)
+                button testId="thaw" press=thaw
+                  text "Thaw"
+
+        """
+        let f = try SheetFixture(page: page)
+        fixture = f
+        f.presenter.dialogs.painted = true
+        let dialog = try f.node("box"), p = f.presenter
+        p.dialogs.show(dialog)
+        f.settle()
+        let backdrop = try XCTUnwrap(p.viewport.subviews.lazy.compactMap { $0 as? DialogBackdrop }.first)
+        let layer = try XCTUnwrap(backdrop.layer)
+        XCTAssertEqual(layer.backgroundFilters?.isEmpty, false, "the page beneath is filtered")
+        XCTAssertTrue(layer.masksToBounds, "AppKit filters a backdrop only inside a masking layer")
+        try f.press("thaw")
+        XCTAssertNil(layer.backgroundFilters, "cleared, the page is sharp")
+    }
+
+    /// In AppKit's sheet a `::backdrop` filter alone lays a dim view over the
+    /// window the sheet is attached to that filters it and paints no
+    /// colour; it goes when the sheet does (LLP 1035.001 D11).
+    func testASheetsBackdropFilterAloneFiltersTheWindowBeneath() throws {
+        let page = """
+        component Probe
+          view
+            column id="page" width="100%" height="100%"
+              button testId="open" commandfor="box" command="show-modal"
+                text "Open"
+              dialog id="box" testId="box" width=300
+                ::backdrop
+                  backdrop-filter="blur(8px)"
+                button testId="shut" commandfor="box" command="close"
+                  text "Done"
+
+        """
+        let f = try SheetFixture(page: page)
+        fixture = f
+        try f.press("open")
+        XCTAssertNotNil(f.window.attachedSheet, "AppKit's sheet")
+        let content = try XCTUnwrap(f.window.contentView)
+        let dim = try XCTUnwrap(content.subviews.lazy.compactMap { $0 as? SheetDim }.first, "a filter alone lays the dim view")
+        XCTAssertEqual(dim.frame, content.bounds)
+        XCTAssertEqual(dim.layer?.backgroundFilters?.isEmpty, false, "the window beneath is filtered")
+        XCTAssertNil(dim.layer?.backgroundColor, "and nothing coloured over it")
+        try f.press("shut")
+        f.settle()
+        XCTAssertFalse(content.subviews.contains { $0 is SheetDim && $0.alphaValue > 0 }, "it goes with the sheet")
+    }
+
     func testAPaintedDialogBackdropIsAHitInNativePointReads() throws {
         let page = """
         component Probe

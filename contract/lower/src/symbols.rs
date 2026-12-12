@@ -138,7 +138,10 @@ pub(crate) fn image_source(
                     "symbol `{name}` is the role `{role}`: write `symbol:{role}`"
                 ))];
             }
-            let Some(sf) = s.strip_prefix("symbol:sf/").filter(|_| blank_too) else {
+            let Some(sf) = s
+                .strip_prefix("symbol:sf/")
+                .filter(|_| blank_too && selection.profile() != crate::Profile::Watch)
+            else {
                 return Vec::new();
             };
             let targets = crate::icons::non_apple_targets();

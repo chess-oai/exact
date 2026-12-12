@@ -8,12 +8,11 @@ protected media into `app:/cache/...` with `exactBodyTo` instead, then bind
 
 ## 1. Fetch into a stable, account-scoped `app:/cache/` path (`app.ts`)
 
-Scope the path by account and asset id (adding a version or ETag token when
-mutable) so account switches never leak cached media and rotating presigned URLs
-reuse the cached file.
+Scope the path by account and asset id (with a version or ETag when mutable) so
+account switches never leak media and rotating presigned URLs reuse the cache.
 
 ```ts
-import type { Answer, Sources, Storage } from './app.contract.d.ts';
+import type { Sources, Storage } from './app.contract.d.ts';
 
 const ROOT = 'app:/cache/media';
 export const grants = `net.fetch https://api.example.com\nfs.read ${ROOT}\nfs.write ${ROOT}`;
@@ -79,4 +78,4 @@ test "authenticated avatar downloads and renders"
 
 ## 4. Long lists and grids
 
-With one resource per row (`mediaPath(...) for m in rows key=m.id`), each asynchronously returned path commits on its own and settles every row's request again. For a long list or grid, ask one resource per page of rows and answer the page's paths together.
+Consecutive ready replies to a keyed family (`mediaPath(...) for m in rows key=m.id`) coalesce into one commit per wake (up to 32 per batch), settling only the answering members. For large remote galleries where HTTP fan-out dominates, ask one resource per page.

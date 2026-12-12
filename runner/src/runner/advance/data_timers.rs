@@ -50,8 +50,15 @@ fn due(r: &RequestOut) -> Option<f64> {
 }
 
 impl<D: DataSource> Runner<D> {
-    /// The requests to hand the host now: a timer wait not yet due is kept
-    /// back, and a wake is noted. What was let go meanwhile is dropped.
+    fn parks_answer_timer(&self, at: f64) -> bool {
+        // A document render never advances its boot clock. Its due continuations
+        // run through the render pump, as they do through the live executor.
+        at > self.now_ms
+            || self.invocation_stops_timers()
+            || (!self.clock_live() && !self.data.rendering_document())
+    }
+
+    /// The requests to hand the host now.
     pub(in crate::runner) fn hold_data_timers(
         &mut self,
         requests: Vec<RequestOut>,
@@ -59,10 +66,11 @@ impl<D: DataSource> Runner<D> {
         self.prune_fixture_replies();
         self.prune_held_fetches();
         self.prune_stream_fixtures();
-        let now = self.now_ms;
         let mut out = Vec::with_capacity(requests.len());
         for r in requests {
-            if due(&r).is_some_and(|at| at > now) {
+            if due(&r).is_some_and(|at| self.parks_answer_timer(at))
+                && !self.clock.data.landing.contains(&r.ticket)
+            {
                 self.clock.data.held.push(r);
                 continue;
             }
@@ -97,33 +105,46 @@ impl<D: DataSource> Runner<D> {
 
     /// Whether request `ticket` is still its target's, awaited by its answer.
     fn racing(&self, ticket: u64) -> bool {
-        !self.is_superseded(ticket) && self.pending.iter().any(|p| p.ticket == ticket)
+        !self.is_superseded(ticket) && self.pending.contains_ticket(ticket)
     }
 
-    /// Whether request `ticket` waits for an answer's timer not yet due: no
-    /// I/O, so no clock waits on it.
+    /// Whether request `ticket` waits for an answer's timer to be released.
     pub(in crate::runner) fn data_timer_held(&self, ticket: u64) -> bool {
         self.data_timer_due(ticket).is_some()
     }
 
-    /// When request `ticket`'s answer's timer is due, while that is ahead.
+    /// When request `ticket`'s answer's unreleased timer is due.
     fn data_timer_due(&self, ticket: u64) -> Option<f64> {
-        let now = self.now_ms;
         let data = &self.clock.data;
+        if data.landing.contains(&ticket) {
+            return None;
+        }
         // A request that stands as one races its timer (`races`): it is I/O, queued or handed out.
         // Only a wake waits on the timer alone.
-        let held = (data.held.iter().chain(&self.requests))
+        let held = data
+            .held
+            .iter()
+            .filter(|r| r.ticket == ticket)
+            .filter_map(due);
+        let pending = self
+            .requests
+            .iter()
             .filter(|r| r.ticket == ticket)
             .filter_map(|r| {
                 let wake = r.request.wake_ms.filter(|_| !r.request.stands_as_request());
-                due(r).or(wake.map(|ms| ms as f64))
+                due(r).filter(|at| self.parks_answer_timer(*at)).or(wake
+                    .filter(|ms| *ms as f64 > self.now_ms)
+                    .map(|ms| ms as f64))
             });
         let wakes = (data.wakes.iter())
             .filter(|(t, _, _)| *t == ticket)
             .map(|(_, _, at)| *at);
-        held.chain(wakes)
-            .chain(self.fixture_due(Some(ticket)))
-            .filter(|at| *at > now)
+        held.chain(pending)
+            .chain(wakes)
+            .chain(
+                self.fixture_due(Some(ticket))
+                    .filter(|at| *at > self.now_ms),
+            )
             .reduce(f64::min)
     }
 
@@ -131,6 +152,13 @@ impl<D: DataSource> Runner<D> {
     /// those whose answer is still in flight: a host's next deadline, and a
     /// time `clock settle` advances to.
     pub fn data_timer_due_ms(&self) -> Option<f64> {
+        self.answer_timer_due_ms()
+            .into_iter()
+            .chain(self.fixture_due(None))
+            .reduce(f64::min)
+    }
+
+    fn answer_timer_due_ms(&self) -> Option<f64> {
         let data = &self.clock.data;
         let held = (data.held.iter())
             .filter(|r| self.holds(r.ticket))
@@ -141,10 +169,15 @@ impl<D: DataSource> Runner<D> {
         let races = (data.races.iter())
             .filter(|(ticket, _)| self.racing(*ticket))
             .map(|(_, at)| *at);
-        held.chain(wakes)
-            .chain(races)
-            .chain(self.fixture_due(None))
-            .reduce(f64::min)
+        held.chain(wakes).chain(races).reduce(f64::min)
+    }
+
+    /// Whether `clock data` can release an answer timer at the current time.
+    pub fn answer_timer_due_now(&self) -> bool {
+        !self.invocation_stops_timers()
+            && self
+                .answer_timer_due_ms()
+                .is_some_and(|at| at <= self.now_ms)
     }
 
     /// Whether a timer's continuation an advance released is still out:
@@ -227,27 +260,31 @@ impl<D: DataSource> Runner<D> {
                 && !p.refused
                 && !p.unsent()
         };
-        let Some(pos) = (self.pending.iter()).position(|p| p.ticket == ticket && plain(&p)) else {
+        let Some(p) = self.pending.get(ticket).filter(plain) else {
             return false;
         };
-        let p = &self.pending[pos];
         let Some((token, mut request)) =
             self.data
                 .timer_before_reply(&self.store, p.source_flight(), p.fetch)
         else {
             return false;
         };
-        self.keep_running(ticket, token, self.pending[pos].fetch);
+        let fetch = p.fetch;
+        self.keep_running(ticket, token, fetch);
         let next = self.next_ticket;
         self.next_ticket += 1;
         request.mutation_ticket = None;
         request.reach = self.reach_of(self.ticket_cause(ticket));
-        let p = &mut self.pending[pos];
-        p.ticket = next;
+        let p = self
+            .pending
+            .rekey_ticket(ticket, next)
+            .expect("checked pending ticket");
         p.completion = None;
         p.continuation = request.continuation;
+        p.continuation_dispatched = false;
         p.fetch = None;
         p.keepable = None;
+        p.replay_unsafe = p.is_replay_unsafe();
         p.effects = false;
         p.grant = None;
         let target = p.target;
@@ -268,6 +305,11 @@ impl<D: DataSource> Runner<D> {
         });
         self.sync_pending_flags();
         true
+    }
+
+    /// Whether a wake came due since the last take.
+    pub(in crate::runner) fn has_woken(&self) -> bool {
+        !self.clock.data.woken.is_empty()
     }
 
     /// The wakes due since the last take, each asked again.

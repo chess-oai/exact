@@ -475,7 +475,7 @@ export function retainSkippedFailures(previous, result, owners = {}, steps = TIE
     if (found.has(f) || !(steps.has(name) || name === 'other-glue' || name === 'bundle-fixture' || name === 'macos' || name.startsWith('cargo:') || name.startsWith('app:') || name.startsWith('build-app:'))) continue;
     // What ran it again: its check whole, or the part of it that holds its suites (one it cannot name: any part).
     const ran = check && !check.skipped && check.complete !== false && (!check.covers || (owner?.length && owner.every(o => check.covers.includes(o))))
-      && !unmeasuredCase(own, f);
+      && !unmeasuredCase(own, f) && !check.skippedTests?.includes(f);
     if (ran) continue;
     result.failures.push(f);
     found.add(f);
@@ -582,6 +582,17 @@ export function failures(name, log, status) {
   return [...found];
 }
 
+/** Tests whose log lines report a runtime skip, named with the same failure strings as `failures`. */
+export function skippedTests(name, log) {
+  const found = new Set();
+  for (const m of log.matchAll(/Test Case '-\[(\S+) (\S+)\]' skipped/g)) found.add(`${name}: ${m[1]} ${m[2]} failed`);
+  for (const m of log.matchAll(/^Test case '(\w+)\.(\w+)\(\)' skipped(?:\s|$)/gm)) found.add(`${name}: ExactKitTests.${m[1]} ${m[2]} failed`);
+  if (/^bun test v/m.test(log)) {
+    for (const m of log.matchAll(/^\(skip\) (.+?)(?: \[[\d.]+m?s\])?$/gm)) found.add(`${name}: ${m[1]}`);
+  }
+  return [...found];
+}
+
 // A check still running past this is hung (libtest has no per-test timeout;
 // a test waiting on accept() held the lane for 15 hours): its process group
 // is killed and the tests libtest saw running over 60 s are filed by name.
@@ -673,6 +684,8 @@ async function checkAt(sha, since, { base, full, selection: given, only, probe, 
     const rawOutcome = outcomeOf(r.status, r.hung);
     // A check that could not run here found nothing.
     const found = rawOutcome !== 'unavailable' ? failures(name, log, r.status) : [];
+    const skipped = rawOutcome !== 'unavailable' ? skippedTests(name, log) : [];
+    if (skipped.length) result.checks[name].skippedTests = skipped;
     if (found.length) {
       result.failures.push(...found);
       for (const [f, ids] of Object.entries(owners(name, log, found, args))) result.owners[f] = [...new Set([...(result.owners[f] ?? []), ...ids])];

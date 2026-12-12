@@ -447,6 +447,51 @@ pub(super) fn line_left(m: &parley::LineMetrics, shift: f32) -> f32 {
     m.offset + m.inline_min_coord + shift
 }
 
+/// Lay out static rooms on an empty hard line (`hard.text.is_empty()` and no
+/// inline boxes), aligning their summed width inside `avail` in visual order
+/// (`rtl` reverses the logical room list). Returns `(content_width, line_x)`.
+pub(super) fn extract_empty_rooms(
+    rooms: &[Room],
+    avail: Option<f32>,
+    shift: f32,
+    indent: f32,
+    align: parley::Alignment,
+    rtl: bool,
+    out: &mut Lines,
+) -> (f32, f32) {
+    let line_index = out.lines.len() as u32;
+    let total: f32 = rooms.iter().map(|r| r.w).sum();
+    let free = avail.map_or(0.0, |a| (a - total - indent).max(0.0));
+    let mut pen = shift
+        + match align {
+            parley::Alignment::Center => free / 2.0,
+            parley::Alignment::Right => free,
+            _ => 0.0,
+        }
+        + if rtl { 0.0 } else { indent };
+    let line_x = pen;
+    let push = |room: &Room, pen: &mut f32, out: &mut Lines| {
+        out.rooms.push(LayoutRoom {
+            line: line_index,
+            x: *pen,
+            w: room.w,
+            run: room.run,
+            kind: room.kind,
+        });
+        *pen += room.w;
+    };
+    if rtl {
+        for room in rooms.iter().rev() {
+            push(room, &mut pen, out);
+        }
+    } else {
+        for room in rooms {
+            push(room, &mut pen, out);
+        }
+    }
+    (total, line_x)
+}
+
 /// One Parley line's glyphs, appended in visual order with `shift` added
 /// to every x (`styles` is the layout's, whose brushes are run indices),
 /// and its inline boxes and rooms as the next line's (a box's id is its run

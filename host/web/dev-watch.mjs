@@ -1,9 +1,12 @@
-import { lstatSync, readdirSync, readlinkSync, statSync, watch } from 'node:fs';
-import { resolve } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, watch } from 'node:fs';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { within } from '../../scripts/paths.mjs';
 
-import { readBuilds } from '../../scripts/app.mjs';
-import { stringifyExactJson } from '../../scripts/deploy-signing.mjs';
+import { bakeOutput, readBuilds } from '../../scripts/app.mjs';
+import { parseJson, stringifyExactJson } from '../../scripts/deploy-signing.mjs';
+
+const cachedReceiptIdentity = new WeakMap();
 
 /** The receipts a dev loop admits native clients by. A dev loop bakes the web into
  * its own EXACT_BAKE_OUTPUT, and every native build, `dev`'s launches included
@@ -14,6 +17,44 @@ export function readDevBuilds(app, env = process.env) {
   const { EXACT_BAKE_OUTPUT, ...usual } = env;
   const web = (r) => r.compat.inputs.platform === 'web';
   return [...readBuilds(app, env).filter(web), ...readBuilds(app, usual).filter((r) => !web(r))];
+}
+
+/** A `readDevBuilds` reader that caches parsed `*.build.json` receipts by file metadata
+ * (`dev:ino:size:mtimeNs:ctimeNs`) so generations and `/exact.json` requests do not
+ * re-read or re-serialize unchanged native build receipts. */
+export function createDevBuildsReader({ exists = existsSync, readdir = readdirSync, stat = statSync, readFile = readFileSync } = {}) {
+  const byDir = new Map();
+  const readDir = (directory, appId) => {
+    if (!exists(directory)) {
+      byDir.delete(directory);
+      return [];
+    }
+    const prev = byDir.get(directory);
+    const next = new Map();
+    const out = [];
+    for (const name of readdir(directory)) {
+      if (!name.endsWith('.build.json')) continue;
+      const full = resolve(directory, name);
+      const info = stat(full, { bigint: true });
+      const stamp = [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+      let entry = prev?.get(name);
+      if (entry?.stamp !== stamp) {
+        const receipt = parseJson(readFile(full, 'utf8'));
+        cachedReceiptIdentity.set(receipt, null);
+        entry = { stamp, receipt };
+      }
+      next.set(name, entry);
+      if (entry.receipt.version === 1 && entry.receipt.compat?.inputs?.app === appId) out.push(entry.receipt);
+    }
+    byDir.set(directory, next);
+    return out;
+  };
+  return (app, env = process.env) => {
+    if (!env.EXACT_BAKE_OUTPUT) return readDir(bakeOutput(app, env), app.id);
+    const { EXACT_BAKE_OUTPUT, ...usual } = env;
+    const web = (r) => r.compat.inputs.platform === 'web';
+    return [...readDir(bakeOutput(app, env), app.id).filter(web), ...readDir(bakeOutput(app, usual), app.id).filter((r) => !web(r))];
+  };
 }
 // Resource inventories include empty directories, hidden entries and links;
 // compiler directory filters would omit some of these binary inputs.
@@ -43,12 +84,21 @@ export function nativeWatchPaths(receipts, outside, cargo) {
 
 // Receipt validation reads the full native graph only after an input event or
 // a changed receipt. The compiler's metadata polls cover lost notifications.
-export function cacheBuildInputs(validate) {
+export function cacheBuildInputs(validate, serialize = stringifyExactJson) {
   const records = new Map();
   return {
     pending(build) {
       const key = build.compat.target + '/' + build.compat.id;
-      const identity = stringifyExactJson([build.binary, build.settings, build.optionalInputs]);
+      let identity;
+      if (cachedReceiptIdentity.has(build)) {
+        identity = cachedReceiptIdentity.get(build);
+        if (identity == null) {
+          identity = serialize([build.binary, build.settings, build.optionalInputs]);
+          cachedReceiptIdentity.set(build, identity);
+        }
+      } else {
+        identity = serialize([build.binary, build.settings, build.optionalInputs]);
+      }
       let record = records.get(key);
       if (record?.identity !== identity) {
         const resources = nativeResourceInputs(build);
@@ -230,4 +280,94 @@ export function watchDirectoryInputs(directory, changed, { readNames = readdirSy
   poll.unref?.();
   // Reconcile a new subscription while still reporting edits to names both sets contain.
   return { updateNames() { scan(true, true); }, close() { closed = true; clearInterval(poll); watcher?.close(); entries.clear(); } };
+}
+
+export function emptyContractGraph() {
+  return { files: new Set(), dirs: new Set(), shallow: [], sources: new Set() };
+}
+
+/** Parse `contract sources` JSON into watched package files, directories, link parents and absolute sources (LLP 1091 D10). */
+export function parseContractGraph(stdout) {
+  const nearest = (path) => { while (!existsSync(path) && dirname(path) !== path) path = dirname(path); return path; };
+  try {
+    const graph = JSON.parse(stdout);
+    const files = new Set([...graph.sources.filter(s => s.origin === 'package').map(s => s.path), ...graph.consulted]);
+    // Either separator: `contract sources` prints the platform's paths.
+    const under = (d, root) => { const r = relative(root, d); return r === '' || (!r.startsWith('..') && !isAbsolute(r)); };
+    const inside = d => graph.packages.some(p => under(d, p.root)) || /(^|[\\/])node_modules([\\/]|$)/.test(d)
+      || graph.consulted.some(c => basename(c) === 'package.json' && dirname(c) === d);
+    // Watched where they really are: a watch root that is a link is refused.
+    const real = d => { try { return realpathSync(d); } catch { return d; } };
+    const dirs = new Set([...graph.packages.map(p => p.root), ...graph.consulted.map(c => nearest(dirname(c))).filter(inside)].map(real));
+    const shallow = new Map();
+    for (const c of graph.consulted) {
+      const match = [...c.matchAll(/[\\/]node_modules[\\/]/g)].pop();
+      if (match) {
+        const parent = c.slice(0, match.index);
+        if (!existsSync(resolve(parent, 'node_modules')) && existsSync(parent)) shallow.set(`${parent}\0node_modules`, [parent, 'node_modules']);
+      }
+      for (let dir = dirname(c); dirname(dir) !== dir; dir = dirname(dir)) {
+        try { if (lstatSync(dir).isSymbolicLink()) shallow.set(`${dirname(dir)}\0${basename(dir)}`, [dirname(dir), basename(dir)]); } catch {}
+      }
+    }
+    const sources = new Set([...graph.sources.filter(s => isAbsolute(s.path)).map(s => s.path), ...graph.consulted]);
+    return { files, dirs, shallow: [...shallow.values()], sources };
+  } catch { return emptyContractGraph(); }
+}
+
+/** Read `contract sources` once synchronously before listening, then refresh off the event loop so
+ * generation announcements and HTTP responses flush without waiting for `cargo run`. */
+export function createContractGraphReader({
+  contractPath,
+  root,
+  env,
+  spawnChild = spawn,
+  spawnSyncChild = spawnSync,
+  spawnOptions = {},
+  stopChild = child => { try { child.kill('SIGKILL'); } catch {} },
+}) {
+  let latest = emptyContractGraph(), inFlight = null, scheduled = null, dirty = false, closed = false;
+  const listeners = new Set();
+  const args = () => ['run', '-q', '-p', 'contract', '--', 'sources', typeof contractPath === 'function' ? contractPath() : contractPath];
+  const start = () => {
+    scheduled = null;
+    if (closed || inFlight) return;
+    let stdout = '';
+    const child = spawnChild('cargo', args(), { cwd: root, env, stdio: ['ignore', 'pipe', 'ignore'], ...spawnOptions });
+    inFlight = child;
+    child.stdout?.on('data', chunk => { stdout += chunk; });
+    const finish = () => {
+      if (inFlight !== child) return;
+      inFlight = null;
+      if (closed) return;
+      if (stdout.trim()) latest = parseContractGraph(stdout);
+      const pending = [...listeners];
+      if (!dirty) listeners.clear();
+      for (const listener of pending) listener(latest);
+      if (dirty && !closed) { dirty = false; start(); }
+    };
+    child.once('error', finish);
+    child.once('close', finish);
+  };
+  return {
+    current: () => latest,
+    readSync() {
+      const r = spawnSyncChild('cargo', args(), { cwd: root, env, encoding: 'utf8' });
+      latest = parseContractGraph(r.stdout ?? '');
+      return latest;
+    },
+    refresh(onGraph) {
+      if (closed) return;
+      if (onGraph) listeners.add(onGraph);
+      if (inFlight) { dirty = true; return; }
+      if (!scheduled) scheduled = setImmediate(start);
+    },
+    close() {
+      closed = true;
+      clearImmediate(scheduled); scheduled = null;
+      dirty = false; listeners.clear();
+      const child = inFlight; inFlight = null;
+      if (child) void stopChild(child);
+    },
+  };
 }

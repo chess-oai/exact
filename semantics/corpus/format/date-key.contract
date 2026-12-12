@@ -6,6 +6,7 @@ component App
   derive picked = label(due, offset)
   derive month = formatDate(due, offset, "month-year")
   derive key = formatDate(due, offset, "iso")
+  derive fields = `${formatDate(due, offset, "weekday")} / ${formatDate(due, offset, "weekday-short")} / ${formatDate(due, offset, "weekday-narrow")} / ${formatDate(due, offset, "month")} / ${formatDate(due, offset, "month-short")}`
   derive timestamp = formatDate(0, offset, "iso")
   derive leap = `${label("2000-02-29", offset)} | ${label("2400-02-29", offset)}`
   derive edges = `${formatDate("0001-01-01", offset, "iso")} | ${label("0099-12-31", offset)} | ${formatDate("9999-12-31", offset, "iso")}`
@@ -23,6 +24,7 @@ component App
       text picked testId="picked"
       text month testId="month"
       text key testId="key"
+      text fields testId="fields"
       text timestamp testId="timestamp"
       text leap testId="leap"
       text edges testId="edges"
@@ -39,6 +41,7 @@ test "picked days keep their calendar date across offsets"
   expect text "picked" == "Oct 16, 2026"
   expect text "month" == "October 2026"
   expect text "key" == "2026-10-16"
+  expect text "fields" == "Friday / Fri / F / October / Oct"
   expect text "timestamp" == "1969-12-31"
   expect text "leap" == "Feb 29, 2000 | Feb 29, 2400"
   expect text "edges" == "0001-01-01 | Dec 31, 99 | 9999-12-31"
@@ -55,9 +58,11 @@ test "picked days keep their calendar date across offsets"
   expect text "picked" == "Feb 29, 2024"
   expect text "month" == "February 2024"
   expect text "key" == "2024-02-29"
+  expect text "fields" == "Thursday / Thu / T / February / Feb"
   tap "invalid-pick"
   expect text "picked" == ""
   expect text "month" == ""
   expect text "key" == ""
+  expect text "fields" == " /  /  /  / "
   tap "clear"
   expect text "picked" == ""

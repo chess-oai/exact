@@ -106,7 +106,13 @@ extension Presenter {
     package func syncKeyViewLoop() {
         keyViewLoopMode = KeyboardNavigation.on
         keyViewBefore.removeAllObjects()
-        for scope in keyViewScopes { keyViewLoop(scope.tops, from: scope.start) }
+        // The walk asks each node whether it is inert, and a stop or start asks again: with the
+        // answers kept, each ancestor answers once, not once for every node under it. The pass
+        // changes nothing that decides them: it writes key-view links, and the batch that changed
+        // a paragraph's runs or an SVG's shapes has already removed their gone responders.
+        NodeView.askingInertOnce {
+            for scope in keyViewScopes { keyViewLoop(scope.tops, from: scope.start) }
+        }
     }
     /// Each loop: the nodes under it, and the view it is entered from. Under a
     /// full-screen route's cover the page's loop is the cover's routes.
@@ -150,6 +156,10 @@ extension Presenter {
             for run in v.syncInlineKeyViews() {
                 if run.canBecomeKeyView || inlineRoleTabStop(run.id) != nil { listed.append((run, run.tabOrder)) }
                 else if run.acceptsFirstResponder { starts.append((run, listed.count)) }
+            }
+            for shape in v.syncSvgKeyViews() {
+                if shape.canBecomeKeyView { listed.append((shape, shape.tabOrder)) }
+                else if shape.acceptsFirstResponder { starts.append((shape, listed.count)) }
             }
         }
         let tabbable = listed.enumerated().sorted { a, b in
@@ -209,9 +219,12 @@ extension Presenter {
         guard let member = keyTarget(view), keyView(of: member) === view, (member.explicitTabIndex ?? 0) < 0, member.paintedGroup != nil,
               let scope = keyViewScopes.first(where: { $0.start.window === view.window }) else { return nil }
         var views: [NSView] = [], at: Int?
-        inTabOrder(scope.tops) { v in
-            if v === member { at = views.count } else if Self.tabbable(v) || v.paintedGroup != nil { views.append(keyView(of: v)) }
-            views += v.syncInlineKeyViews() as [NSView]
+        NodeView.askingInertOnce {
+            inTabOrder(scope.tops) { v in
+                if v === member { at = views.count } else if Self.tabbable(v) || v.paintedGroup != nil { views.append(keyView(of: v)) }
+                views += v.syncInlineKeyViews() as [NSView]
+                views += v.syncSvgKeyViews() as [NSView]
+            }
         }
         guard let at else { return nil }
         let next = back ? views[..<at].last(where: \.canBecomeKeyView) : views[at...].first(where: \.canBecomeKeyView)

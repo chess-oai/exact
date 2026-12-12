@@ -302,19 +302,19 @@ test('local and published roots serve the shell, the 404 page and exact files', 
       const absent = await get('/absent/index.html', envelope);
       expect([absent.status, absent.headers.get('content-type')], tree).toEqual([404, null]);
     }
-    // The shell is the release's whose route table matched, though a publish moves the head before it is read.
+    // The shell is the release's whose head was read, though a publish moves the head before it is read.
     writeFileSync(resolve(dist, 'shell.html'), shell);
     await publishRoot({origin, row: {}, web: dist});
     const first = `/${webReleasePath(parseWebRoot(await origin.get(webRootPath)).id)}/`, original = filesystem.filesystemRead;
-    let planRead = false, moved = false;
+    let headRead = false, moved = false;
     const reads = spyOn(filesystem, 'filesystemRead').mockImplementation(async request => {
-      // The head moves at the first read after the plan's, whatever that read asks for.
-      if (planRead && !moved) {
+      // The head moves at the first read after the pointer's, whatever that read asks for.
+      if (headRead && !moved) {
         moved = true;
         writeFileSync(resolve(dist, 'shell.html'), shell.replace('shell', 'next'));
         await publishRoot({origin, row: {}, web: dist});
       }
-      planRead ||= request.path.endsWith('/app.plan');
+      headRead ||= request.path === webRootPath;
       return original(request);
     });
     try {
@@ -665,7 +665,7 @@ test('HTTP route caches read each plan asynchronously once and refresh after edi
 });
 
 
-for (const failure of ['published plan', 'published head', 'published pointer', 'published shell', 'local plan', 'local shell', 'tree plan']) {
+for (const failure of ['published plan', 'published head', 'published shell', 'local plan', 'local shell', 'tree plan']) {
   test(`a failed ${failure} read is no answer yet, and is asked again without a file change`, async () => {
     const dist = mkdtempSync(resolve(tmpdir(), 'exact-route-read-failure-'));
     const original = filesystem.filesystemRead;
@@ -681,10 +681,9 @@ for (const failure of ['published plan', 'published head', 'published pointer', 
       await new Promise(ok => server.listen(0, '127.0.0.1', ok));
       // Local static reads and a build tree's route table retry four times inside one request; published reads fail
       // closed immediately.
-      let remaining = failure.startsWith('local') || failure === 'tree plan' ? 4 : 1, pointers = 0;
+      let remaining = failure.startsWith('local') || failure === 'tree plan' ? 4 : 1;
       reads = spyOn(filesystem, 'filesystemRead').mockImplementation(request => {
-        // The head's first read is the file's, its second the plan's.
-        const selected = failure === 'published head' || failure === 'published pointer' ? request.path === webRootPath && ++pointers === (failure === 'published head' ? 1 : 2)
+        const selected = failure === 'published head' ? request.path === webRootPath
           : failure === 'tree plan' ? request.path === 'routes.json'
             : failure.endsWith('shell') ? request.path.endsWith('shell.html')
               : request.path === 'app.plan' || request.path.endsWith('/app.plan');
@@ -720,6 +719,78 @@ for (const failure of ['published plan', 'published head', 'published pointer', 
   });
 }
 
+
+test('a published root reads its head once per request and keeps one release across a concurrent publish', async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-published-single-head-'));
+  const dist = resolve(dir, 'dist'), published = resolve(dir, 'origin');
+  const origin = new DirectoryOrigin(published), original = filesystem.filesystemRead;
+  const envelope = 'application/vnd.exact.envelope+json';
+  let reads;
+  try {
+    const writeEnvelope = (release) => {
+      const bytes = readFileSync(resolve(dist, 'app.plan'));
+      writeFileSync(resolve(dist, 'exact.json'), JSON.stringify({release, plan: {url: './app.plan', bytes: bytes.length, sha256: sha256(bytes)}}));
+    };
+    mkdirSync(resolve(dist, 'assets'), {recursive: true});
+    writeFileSync(resolve(dist, 'index.html'), '<title>home</title>');
+    writeFileSync(resolve(dist, 'app.wasm'), 'wasm');
+    plan(dist, '/profile/:handle');
+    writeFileSync(resolve(dist, 'shell.html'), '<title>v1</title>');
+    writeEnvelope('v1');
+    await publishRoot({origin, row: {}, web: dist});
+
+    // Publish v2 (which turns /assets/item.pdf into a real file and changes shell.html) right after the head read.
+    let headReads = 0, publishedV2 = false;
+    reads = spyOn(filesystem, 'filesystemRead').mockImplementation(async request => {
+      if (request.path === webRootPath) headReads++;
+      if (headReads === 1 && !publishedV2 && request.path !== webRootPath) {
+        publishedV2 = true;
+        writeFileSync(resolve(dist, 'assets/item.pdf'), 'v2 file');
+        writeFileSync(resolve(dist, 'shell.html'), '<title>v2</title>');
+        await publishRoot({origin, row: {}, web: dist});
+      }
+      return original(request);
+    });
+    const first = await readWebRequest(published, '/assets/item.pdf', 'text/html');
+    expect([headReads, publishedV2, first.status, first.found?.body.toString()]).toEqual([1, true, 200, '<title>v1</title>']);
+    reads.mockRestore(); reads = null;
+    const afterV2 = await readWebRequest(published, '/assets/item.pdf', 'text/html');
+    expect([afterV2.status, afterV2.found?.body.toString()]).toEqual([200, 'v2 file']);
+
+    // Publish v4 (dropping /old/:name and replacing exact.json) right after v3's plan read, before exact.json is read.
+    plan(dist, '/old/:name');
+    writeEnvelope('v3');
+    await publishRoot({origin, row: {}, web: dist});
+    headReads = 0;
+    let sawPlan = false, publishedV4 = false;
+    reads = spyOn(filesystem, 'filesystemRead').mockImplementation(async request => {
+      if (request.path === webRootPath) headReads++;
+      if (sawPlan && !publishedV4) {
+        publishedV4 = true;
+        plan(dist, '/new/:name');
+        writeEnvelope('v4');
+        await publishRoot({origin, row: {}, web: dist});
+      }
+      sawPlan ||= request.path.endsWith('/app.plan');
+      return original(request);
+    });
+    const envFirst = await readWebRequest(published, '/old/item.zip', envelope);
+    expect([headReads, publishedV4, envFirst.status, JSON.parse(envFirst.found?.body.toString() ?? 'null')?.release])
+      .toEqual([1, true, 200, 'v3']);
+    reads.mockRestore(); reads = null;
+    expect((await readWebRequest(published, '/old/item.zip', envelope)).status).toBe(404);
+
+    // An unreadable exact.json listed in the captured release fails closed with 503.
+    reads = spyOn(filesystem, 'filesystemRead').mockImplementation(request => {
+      if (request.path.endsWith('/exact.json')) throw new Error('injected EMFILE');
+      return original(request);
+    });
+    expect((await readWebRequest(published, '/new/item.zip', envelope)).status).toBe(503);
+  } finally {
+    reads?.mockRestore();
+    rmSync(dir, {recursive: true, force: true});
+  }
+});
 
 test('the live module route refuses absolute slices, empty segments, traversal and escaping symlinks', () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-module-path-'));

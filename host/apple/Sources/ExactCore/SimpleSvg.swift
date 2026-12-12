@@ -47,8 +47,10 @@ package struct SimpleSvgShape {
     package let evenOdd: Bool
     package let passes: Bool
     package let pressable: Bool
+    package let hoverable: Bool
     package let hitFill: Bool
     package let hitStroke: Bool
+    package let hitBounds: Bool
     package let segOffset: Int
     package let segCount: Int
 }
@@ -132,11 +134,16 @@ extension BinaryBatchReader {
             let sflags = try u8()
             let hasPos = (sflags & (1 << 0)) != 0
             let evenOdd = (sflags & (1 << 1)) != 0
-            let passes = (sflags & (1 << 2)) != 0
-            let hitFill = (sflags & (1 << 3)) != 0
-            let hitStroke = (sflags & (1 << 4)) != 0
+            let rawPasses = (sflags & (1 << 2)) != 0
+            let rawHitFill = (sflags & (1 << 3)) != 0
+            let rawHitStroke = (sflags & (1 << 4)) != 0
+            let hitBounds = rawPasses && rawHitFill && rawHitStroke
+            let passes = rawPasses && !hitBounds
+            let hitFill = !hitBounds && rawHitFill
+            let hitStroke = !hitBounds && rawHitStroke
             let hasStroke = (sflags & (1 << 5)) != 0
             let pressable = (sflags & (1 << 6)) != 0
+            let hoverable = (sflags & (1 << 7)) != 0
 
             let opacity = Float(try f32())
             let position = hasPos ? CGPoint(x: try f32(), y: try f32()) : .zero
@@ -179,7 +186,8 @@ extension BinaryBatchReader {
                 uid: uid, node: node, digest: digest, opacity: opacity, position: position,
                 fill: fill, stroke: stroke, lineWidth: lineWidth, lineCap: lineCap, lineJoin: lineJoin,
                 miterLimit: miterLimit, evenOdd: evenOdd, passes: passes, pressable: pressable,
-                hitFill: hitFill, hitStroke: hitStroke, segOffset: segOffset, segCount: segCount
+                hoverable: hoverable, hitFill: hitFill, hitStroke: hitStroke, hitBounds: hitBounds,
+                segOffset: segOffset, segCount: segCount
             ))
         }
         return SimpleSvgScene(box: box, clip: clip, view: view, shapes: shapes, payload: payload)

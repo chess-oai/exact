@@ -331,7 +331,8 @@ fn append_query_param(location: &str, key: &str, value: &str) -> String {
 /// Strips any `_exact_share` query parameter whose decoded value is not admitted
 /// by `allow`, preserving every other query pair and any `#fragment` (LLP 1133.024 D3).
 /// Mirrors `route/src/location.rs::clean` (trimming `<= ' '` and removing `\t`, `\n`, `\r`)
-/// BEFORE inspecting query keys so URL normalization can never reassemble `_exact_share`.
+/// before inspecting query keys, and re-trims the new tail pair when a stripped trailing
+/// parameter has no `#fragment` so URL normalization can never reassemble `_exact_share`.
 pub(crate) fn sanitize_share_id_param(location: &str, allow: impl Fn(&str) -> bool) -> String {
     let cleaned: String = location
         .trim_matches(|c: char| c <= ' ')
@@ -364,6 +365,24 @@ pub(crate) fn sanitize_share_id_param(location: &str, allow: impl Fn(&str) -> bo
     }
     if !changed {
         return location.to_owned();
+    }
+    if frag.is_none() {
+        while let Some(&last) = kept.last() {
+            let trimmed = last.trim_end_matches(|c: char| c <= ' ');
+            if trimmed.len() == last.len() {
+                break;
+            }
+            let (k, v) = trimmed.split_once('=').unwrap_or((trimmed, ""));
+            if form_decode(k) == SHARE_ID_PARAM {
+                if !kept_valid && allow(&form_decode(v)) {
+                    *kept.last_mut().unwrap() = trimmed;
+                    break;
+                }
+                kept.pop();
+            } else {
+                break;
+            }
+        }
     }
     let mut out = before_q.to_owned();
     if !kept.is_empty() {

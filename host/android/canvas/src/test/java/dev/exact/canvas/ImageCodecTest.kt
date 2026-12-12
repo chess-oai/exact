@@ -274,8 +274,9 @@ class ImageCodecTest {
         val entropy = byteArrayOf(12, -1, 0, 0xed.toByte(), 0, 2, -1, 0xd0.toByte(), 34, -1, -1, 0xd7.toByte(), 56)
         val source = soi + scan + entropy + photoshop(dataset(116, "late rights")) +
             scan + entropy + segment(0xe1, xmpHeader + xml.toByteArray()) + eoi
-        assertArrayEquals(soi + scan + entropy + scan + entropy + eoi,
-            ImageMetadata.write(source, "image/jpeg", emptyList()))
+        val clean = ImageMetadata.write(source, "image/jpeg", emptyList())
+        assertArrayEquals(soi + scan + entropy + scan + entropy + eoi, clean)
+        assertSame(clean, ImageMetadata.write(clean, "image/jpeg", emptyList()))
     }
 
     @Test fun embeddedExifXmpSurvivesPngAndWebpEdits() {

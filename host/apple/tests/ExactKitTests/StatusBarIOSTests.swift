@@ -173,5 +173,96 @@ final class StatusBarIOSTests: XCTestCase {
         shown.hiddenFade = true
         XCTAssertEqual(pick(none, shown), ["style snaps", "hiding fades"], "true/none to false/fade: the winner's `fade`")
     }
+
+    func testUnchangedStatusBarSkipsTransitionCoordinatorReads() {
+        let p = presenter()
+        let nav = CountingTransitionNav()
+        window.rootViewController = nav
+        _ = nav.view
+        p.navigationHost.primaryNavigation = nav
+        screen(p, route: "light-content", header: nil)
+        XCTAssertEqual(p.statusBar.style, .lightContent)
+
+        nav.coordinatorReads = 0
+        p.resolveStatusBar()
+        XCTAssertEqual(nav.coordinatorReads, 0, "unchanged status bar must not read UIKit transition coordinators")
+
+        // Changing the declared style does check `transitioning` before applying the change.
+        p.apply(wireBatch([["op": "props", "id": 3, "set": ["statusBarStyle": "dark-content"]]]))
+        XCTAssertEqual(p.statusBar.style, .darkContent)
+        XCTAssertGreaterThan(nav.coordinatorReads, 0, "a real style change checks transition coordinators first")
+
+        // Once settled on the new style, another check reads no coordinator.
+        nav.coordinatorReads = 0
+        p.resolveStatusBar()
+        XCTAssertEqual(nav.coordinatorReads, 0)
+    }
+
+    func testInvalidStatusBarValuesStayUnnotedDuringTransitionAndLogOnceWhenSettled() {
+        let p = presenter()
+        let nav = CountingTransitionNav()
+        window.rootViewController = nav
+        _ = nav.view
+        p.navigationHost.primaryNavigation = nav
+
+        let from = UIViewController()
+        nav.stubCoordinator = StubTransitionCoordinator(from: from)
+        // Invalid value alone (style unchanged at `.default`) stays un-noted while transitioning.
+        screen(p, route: "bogus", header: nil)
+        XCTAssertEqual(p.statusBar.style, .default)
+        XCTAssertTrue(p.statusBarNoted.isEmpty, "invalid status-bar-style must not be noted during an active transition")
+
+        // Adding a valid style change and an invalid animation during the same transition defers both.
+        p.apply(wireBatch([["op": "props", "id": 3, "set": ["statusBarStyle": "light-content", "statusBarAnimation": "zoom"]]]))
+        XCTAssertEqual(p.statusBar.style, .default, "active transition holds the committed style")
+        XCTAssertTrue(p.statusBarNoted.isEmpty, "invalid values must stay un-noted until the transition settles")
+
+        // End the transition and settle: both invalid values are noted once and the valid style applies.
+        nav.stubCoordinator = nil
+        p.resolveStatusBar(settled: true)
+        XCTAssertEqual(p.statusBar.style, .lightContent)
+        XCTAssertEqual(p.statusBarNoted, ["1|status-bar-style|bogus", "3|status-bar-animation|zoom"])
+
+        // Subsequent unchanged passes with those already-noted invalid values read no transition coordinator.
+        nav.coordinatorReads = 0
+        p.resolveStatusBar()
+        XCTAssertEqual(nav.coordinatorReads, 0, "already-noted invalid values with unchanged style must not read coordinators")
+    }
+}
+
+private final class CountingTransitionNav: UINavigationController {
+    var coordinatorReads = 0
+    var stubCoordinator: (any UIViewControllerTransitionCoordinator)?
+
+    override var transitionCoordinator: (any UIViewControllerTransitionCoordinator)? {
+        coordinatorReads += 1
+        return stubCoordinator ?? super.transitionCoordinator
+    }
+}
+
+private final class StubTransitionCoordinator: NSObject, UIViewControllerTransitionCoordinator {
+    let from: UIViewController
+    init(from: UIViewController) { self.from = from }
+
+    func animate(alongsideTransition animation: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?,
+                 completion: ((any UIViewControllerTransitionCoordinatorContext) -> Void)? = nil) -> Bool { true }
+    func animateAlongsideTransition(in view: UIView?, animation: ((any UIViewControllerTransitionCoordinatorContext) -> Void)?,
+                                    completion: ((any UIViewControllerTransitionCoordinatorContext) -> Void)? = nil) -> Bool { true }
+    func notifyWhenInteractionEnds(_ handler: @escaping (any UIViewControllerTransitionCoordinatorContext) -> Void) {}
+    func notifyWhenInteractionChanges(_ handler: @escaping (any UIViewControllerTransitionCoordinatorContext) -> Void) {}
+    var isAnimated: Bool { true }
+    var presentationStyle: UIModalPresentationStyle { .none }
+    var initiallyInteractive: Bool { false }
+    var isInterruptible: Bool { false }
+    var isInteractive: Bool { false }
+    var isCancelled: Bool { false }
+    var transitionDuration: TimeInterval { 0.3 }
+    var percentComplete: CGFloat { 0 }
+    var completionVelocity: CGFloat { 1 }
+    var completionCurve: UIView.AnimationCurve { .easeInOut }
+    func viewController(forKey key: UITransitionContextViewControllerKey) -> UIViewController? { key == .from ? from : nil }
+    func view(forKey key: UITransitionContextViewKey) -> UIView? { nil }
+    var containerView: UIView { UIView() }
+    var targetTransform: CGAffineTransform { .identity }
 }
 #endif

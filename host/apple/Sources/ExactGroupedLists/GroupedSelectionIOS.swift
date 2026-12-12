@@ -35,6 +35,53 @@ extension GroupedListHost {
 }
 
 extension GroupedListView {
+    #if os(iOS)
+    /// Mirrors a held custom row's press into `UICollectionView` selection on non-sidebar lists
+    /// so UIKit hides the separators beside the highlighted row as it does for native cells.
+    func setPressedSelection(_ id: UInt32, down: Bool) {
+        if down {
+            guard !sidebarList, rows[id]?.custom == true else { return }
+            if let prior = pressedRow, prior != id, let oldPath = source.indexPath(for: prior) {
+                collection.deselectItem(at: oldPath, animated: false)
+                pressedRow = nil
+            }
+            if let path = source.indexPath(for: id), collection.indexPathsForSelectedItems?.contains(path) != true {
+                pressedRow = id
+                collection.selectItem(at: path, animated: false, scrollPosition: [])
+            }
+        } else if pressedRow == id {
+            pressedRow = nil
+            if let path = source.indexPath(for: id), collection.indexPathsForSelectedItems?.contains(path) == true {
+                collection.deselectItem(at: path, animated: !ExactEnv.agentFreezes)
+            }
+        }
+    }
+
+    /// Reconciles `pressedRow` after a snapshot or appearance change (outside `cellProvider`).
+    func reconcilePressedSelection() {
+        if let pressed = pressedRow {
+            let valid = !sidebarList
+                && rows[pressed]?.custom == true
+                && rows[pressed].map({ Self.pressIsCells($0, host.presenter.views[pressed]) }) == true
+                && host.presenter.views[pressed]?.pressIsDown == true
+            if valid, let path = source.indexPath(for: pressed) {
+                if collection.indexPathsForSelectedItems?.contains(path) != true {
+                    collection.selectItem(at: path, animated: false, scrollPosition: [])
+                }
+                return
+            }
+            if let path = source.indexPath(for: pressed), collection.indexPathsForSelectedItems?.contains(path) == true {
+                collection.deselectItem(at: path, animated: false)
+            }
+            pressedRow = nil
+        }
+        guard !sidebarList else { return }
+        if let held = rows.values.first(where: { $0.custom && Self.pressIsCells($0, host.presenter.views[$0.view]) && host.presenter.views[$0.view]?.pressIsDown == true }) {
+            setPressedSelection(held.view, down: true)
+        }
+    }
+    #endif
+
     func collectionView(_ view: UICollectionView, shouldSelectItemAt path: IndexPath) -> Bool {
         collectionView(view, shouldHighlightItemAt: path)
     }
@@ -44,6 +91,9 @@ extension GroupedListView {
     /// (`clearsSelectionOnViewWillAppear`; LLP 1115.000 D11.3). A row that
     /// pushed nothing, or opened a sheet, lets go once its press has run.
     func collectionView(_ view: UICollectionView, didSelectItemAt path: IndexPath) {
+        #if os(iOS)
+        pressedRow = nil
+        #endif
         let lifted = collection.lifting
         collection.lifting = nil
         let letGo = { for selected in view.indexPathsForSelectedItems ?? [] { view.deselectItem(at: selected, animated: !ExactEnv.agentFreezes) } }
@@ -79,7 +129,7 @@ extension GroupedListView {
     /// lets go.
     func pressSelected(_ id: UInt32, on screen: UIViewController?, _ press: () -> Void) {
         host.presenter.navigation.listPress(id, in: owner, press)
-        if sidebar { return host.presenter.afterBatch { [weak self] in self?.selectDetailRow() } }
+        if keepsPaneSelection { return host.presenter.afterBatch { [weak self] in self?.selectDetailRow() } }
         if let screen, let stack = screen.navigationController, stack.viewControllers.contains(screen), stack.topViewController !== screen { return }
         for selected in collection.indexPathsForSelectedItems ?? [] { collection.deselectItem(at: selected, animated: !ExactEnv.agentFreezes) }
     }
@@ -91,7 +141,10 @@ extension GroupedListView {
     func deselect(alongside coordinator: UIViewControllerTransitionCoordinator?) {
         // A sidebar beside its detail keeps its row (LLP 1127 D3), as its list's
         // screen appears with the split expanding or the list coming over the detail
-        if host.presenter.navigation.showsAsSidebar(owner) { return }
+        if host.presenter.navigation.keepsSelection(owner) { return }
+        #if os(iOS)
+        pressedRow = nil
+        #endif
         let paths = collection.indexPathsForSelectedItems ?? []
         guard !paths.isEmpty else { return }
         guard let coordinator, !ExactEnv.agentFreezes else {

@@ -369,7 +369,10 @@ fn an_allowed_driver_reads_the_running_app_on_its_wall_clock_and_is_refused_the_
         ),
         (r#"{"request":16,"op":"call","tool":"x"}"#, "unsupported"),
         (r#"{"request":17,"op":"quit"}"#, "unsupported"),
-        (r#"{"request":18,"op":"perf","frames":true}"#, "unsupported"),
+        (
+            r#"{"request":18,"op":"perf","frames":true,"capture":"start"}"#,
+            "malformed",
+        ),
         (r#"{"request":19,"op":"tree","bogus":1}"#, "malformed"),
         (
             r#"{"request":20,"op":"layout","id":5000000000}"#,
@@ -384,6 +387,10 @@ fn an_allowed_driver_reads_the_running_app_on_its_wall_clock_and_is_refused_the_
         22,
         "a refusal leaves the connection reading"
     );
+    // The display's frames, as the loop recorded them (LLP 1079.000 §6.4).
+    let health = d.ask(r#"{"request":26,"op":"perf","frames":true,"health":true}"#);
+    assert_eq!(health["format"], "exact.frame-health.metrics/2", "{health}");
+    assert_eq!(health["source"], "linux-drm-flips");
     // Requests sent together are each answered, in order, one a turn.
     d.send("{\"request\":23,\"op\":\"tags\"}\n{\"request\":24,\"op\":\"grants\"}\n{\"request\":25,\"op\":\"logs\"}");
     for n in 23..=25 {
@@ -422,6 +429,9 @@ fn an_allowed_driver_reads_the_running_app_on_its_wall_clock_and_is_refused_the_
 #[test]
 fn only_a_development_build_not_owned_by_the_driver_listens_in_a_private_directory() {
     assert!(admitted(DEVELOPMENT, false).is_ok());
+    let with_sentinel = r#"{"inputs":{"keys":{"$serde_json::private::RawValue":{"public":"abc"}}},"embedded":{"trust":"development"}}"#;
+    assert!(serde_json::from_str::<serde_json::Value>(with_sentinel).is_err());
+    assert!(admitted(with_sentinel, false).is_ok());
     assert!(admitted(DEVELOPMENT, true)
         .unwrap_err()
         .contains("driver owns"));

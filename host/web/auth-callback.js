@@ -6,10 +6,12 @@
 // removed before either send. Then the page drops the code from the address
 // and closes. It never prints the URL or identity.
 (() => {
+  const RELEASE_AUTH_RETURN = null;
+  const LOGOUT_IDENTITY = RELEASE_AUTH_RETURN ?? 'exact.auth.return';
   let identity = null;
   try {
-    const stored = sessionStorage.getItem('exact.auth.return');
-    sessionStorage.removeItem('exact.auth.return');
+    const stored = sessionStorage.getItem(LOGOUT_IDENTITY);
+    sessionStorage.removeItem(LOGOUT_IDENTITY);
     if (typeof stored === 'string' && stored) identity = stored;
   } catch {}
   const message = { type: 'exact-auth', url: location.href, ...(identity ? { identity } : {}) };

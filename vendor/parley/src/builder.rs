@@ -403,6 +403,7 @@ fn build_into_layout<B: Brush>(
     crate::analysis::analyze_text(lcx, text, line_break_override, base_direction.level());
 
     layout.data.clear();
+    layout.data.lf_only_newlines = line_break_override.is_some();
     layout.data.scale = scale;
     layout.data.quantize = quantize;
     layout.data.base_level = lcx.bidi.base_level();

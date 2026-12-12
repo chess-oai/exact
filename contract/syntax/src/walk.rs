@@ -3,7 +3,7 @@
 //! descends uses these instead of matching every kind, so a new kind is
 //! one edit here. Rebuilding a tree still needs its own match.
 
-use crate::ast::{Attr, Expr, Node, TemplatePart};
+use crate::ast::{Attr, Expr, Node, Stmt, TemplatePart};
 use crate::Span;
 use std::sync::Arc;
 
@@ -736,6 +736,375 @@ impl Expr {
             stack[at..].reverse();
             Some(e)
         })
+    }
+}
+
+impl Stmt {
+    /// Every statement in `stmts` and under them, in source order, with no Rust recursion.
+    pub fn walk(stmts: &[Stmt]) -> impl Iterator<Item = &Stmt> {
+        let mut stack = vec![stmts.iter()];
+        std::iter::from_fn(move || loop {
+            let top = stack.last_mut()?;
+            let Some(stmt) = top.next() else {
+                stack.pop();
+                continue;
+            };
+            // Pop exhausted frames before descending so long `else if` / value-`match` chains stay O(1) heap.
+            if top.as_slice().is_empty() {
+                stack.pop();
+            }
+            match stmt {
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    if !otherwise.is_empty() {
+                        stack.push(otherwise.iter());
+                    }
+                    if !then.is_empty() {
+                        stack.push(then.iter());
+                    }
+                }
+                Stmt::Match { some, none, .. } => {
+                    if !none.is_empty() {
+                        stack.push(none.iter());
+                    }
+                    if !some.1.is_empty() {
+                        stack.push(some.1.iter());
+                    }
+                }
+                Stmt::Call { body, .. } => {
+                    if !body.is_empty() {
+                        stack.push(body.iter());
+                    }
+                }
+                _ => {}
+            }
+            return Some(stmt);
+        })
+    }
+}
+
+impl Clone for Stmt {
+    fn clone(&self) -> Self {
+        match self {
+            Stmt::Let { name, expr, span } => Stmt::Let {
+                name: name.clone(),
+                expr: expr.clone(),
+                span: *span,
+            },
+            Stmt::Assign { target, expr, span } => Stmt::Assign {
+                target: target.clone(),
+                expr: expr.clone(),
+                span: *span,
+            },
+            Stmt::Forget { target, span } => Stmt::Forget {
+                target: target.clone(),
+                span: *span,
+            },
+            Stmt::Command { name, args, span } => Stmt::Command {
+                name: name.clone(),
+                args: args.clone(),
+                span: *span,
+            },
+            Stmt::Send {
+                target,
+                source,
+                args,
+                span,
+            } => Stmt::Send {
+                target: target.clone(),
+                source: source.clone(),
+                args: args.clone(),
+                span: *span,
+            },
+            Stmt::Refresh { target, span } => Stmt::Refresh {
+                target: target.clone(),
+                span: *span,
+            },
+            Stmt::If {
+                cond,
+                then,
+                otherwise,
+                span,
+            } => {
+                // Unwind `else if` and value-`match` chains iteratively so deep chains stay off the call stack.
+                let mut links = vec![];
+                let (mut c, mut t, mut o, mut sp) =
+                    (cond, then.as_slice(), otherwise.as_slice(), *span);
+                let tail = loop {
+                    links.push((c.clone(), t.to_vec(), sp));
+                    if let [Stmt::If {
+                        cond: nc,
+                        then: nt,
+                        otherwise: no,
+                        span: nsp,
+                    }] = o
+                    {
+                        c = nc;
+                        t = nt.as_slice();
+                        o = no.as_slice();
+                        sp = *nsp;
+                    } else {
+                        break o.to_vec();
+                    }
+                };
+                let (last_c, last_t, last_sp) = links.pop().expect("at least one link");
+                let mut out = Stmt::If {
+                    cond: last_c,
+                    then: last_t,
+                    otherwise: tail,
+                    span: last_sp,
+                };
+                while let Some((cond, then, span)) = links.pop() {
+                    out = Stmt::If {
+                        cond,
+                        then,
+                        otherwise: vec![out],
+                        span,
+                    };
+                }
+                out
+            }
+            Stmt::Match {
+                subject,
+                some,
+                none,
+                span,
+            } => Stmt::Match {
+                subject: subject.clone(),
+                some: some.clone(),
+                none: none.clone(),
+                span: *span,
+            },
+            Stmt::Call {
+                action,
+                args,
+                body,
+                authored,
+                curried,
+                binding,
+                span,
+            } => Stmt::Call {
+                action: action.clone(),
+                args: args.clone(),
+                body: body.clone(),
+                authored: *authored,
+                curried: *curried,
+                binding: *binding,
+                span: *span,
+            },
+        }
+    }
+}
+
+impl PartialEq for Stmt {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Stmt::Let {
+                    name: a,
+                    expr: ae,
+                    span: asp,
+                },
+                Stmt::Let {
+                    name: b,
+                    expr: be,
+                    span: bsp,
+                },
+            ) => a == b && ae == be && asp == bsp,
+            (
+                Stmt::Assign {
+                    target: a,
+                    expr: ae,
+                    span: asp,
+                },
+                Stmt::Assign {
+                    target: b,
+                    expr: be,
+                    span: bsp,
+                },
+            ) => a == b && ae == be && asp == bsp,
+            (
+                Stmt::Forget {
+                    target: a,
+                    span: asp,
+                },
+                Stmt::Forget {
+                    target: b,
+                    span: bsp,
+                },
+            )
+            | (
+                Stmt::Refresh {
+                    target: a,
+                    span: asp,
+                },
+                Stmt::Refresh {
+                    target: b,
+                    span: bsp,
+                },
+            ) => a == b && asp == bsp,
+            (
+                Stmt::Command {
+                    name: a,
+                    args: aa,
+                    span: asp,
+                },
+                Stmt::Command {
+                    name: b,
+                    args: ba,
+                    span: bsp,
+                },
+            ) => a == b && aa == ba && asp == bsp,
+            (
+                Stmt::Send {
+                    target: at,
+                    source: asrc,
+                    args: aa,
+                    span: asp,
+                },
+                Stmt::Send {
+                    target: bt,
+                    source: bsrc,
+                    args: ba,
+                    span: bsp,
+                },
+            ) => at == bt && asrc == bsrc && aa == ba && asp == bsp,
+            (
+                Stmt::If {
+                    cond: ac,
+                    then: at,
+                    otherwise: ao,
+                    span: asp,
+                },
+                Stmt::If {
+                    cond: bc,
+                    then: bt,
+                    otherwise: bo,
+                    span: bsp,
+                },
+            ) => {
+                let (mut ac, mut at, mut ao, mut asp) = (ac, at.as_slice(), ao.as_slice(), *asp);
+                let (mut bc, mut bt, mut bo, mut bsp) = (bc, bt.as_slice(), bo.as_slice(), *bsp);
+                loop {
+                    if ac != bc || at != bt || asp != bsp {
+                        return false;
+                    }
+                    match (ao, bo) {
+                        (
+                            [Stmt::If {
+                                cond: nac,
+                                then: nat,
+                                otherwise: nao,
+                                span: nasp,
+                            }],
+                            [Stmt::If {
+                                cond: nbc,
+                                then: nbt,
+                                otherwise: nbo,
+                                span: nbsp,
+                            }],
+                        ) => {
+                            ac = nac;
+                            at = nat.as_slice();
+                            ao = nao.as_slice();
+                            asp = *nasp;
+                            bc = nbc;
+                            bt = nbt.as_slice();
+                            bo = nbo.as_slice();
+                            bsp = *nbsp;
+                        }
+                        _ => return ao == bo,
+                    }
+                }
+            }
+            (
+                Stmt::Match {
+                    subject: asub,
+                    some: asome,
+                    none: anone,
+                    span: asp,
+                },
+                Stmt::Match {
+                    subject: bsub,
+                    some: bsome,
+                    none: bnone,
+                    span: bsp,
+                },
+            ) => asub == bsub && asome == bsome && anone == bnone && asp == bsp,
+            (
+                Stmt::Call {
+                    action: aa,
+                    args: aargs,
+                    body: ab,
+                    authored: aauth,
+                    curried: acur,
+                    binding: abind,
+                    span: asp,
+                },
+                Stmt::Call {
+                    action: ba,
+                    args: bargs,
+                    body: bb,
+                    authored: bauth,
+                    curried: bcur,
+                    binding: bbind,
+                    span: bsp,
+                },
+            ) => {
+                aa == ba
+                    && aargs == bargs
+                    && ab == bb
+                    && aauth == bauth
+                    && acur == bcur
+                    && abind == bbind
+                    && asp == bsp
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Drop for Stmt {
+    fn drop(&mut self) {
+        let mut work = Vec::new();
+        let take = |work: &mut Vec<Vec<Stmt>>, v: &mut Vec<Stmt>| {
+            if !v.is_empty() {
+                work.push(std::mem::take(v));
+            }
+        };
+        match self {
+            Stmt::If {
+                then, otherwise, ..
+            } => {
+                take(&mut work, otherwise);
+                take(&mut work, then);
+            }
+            Stmt::Match { some, none, .. } => {
+                take(&mut work, none);
+                take(&mut work, &mut some.1);
+            }
+            Stmt::Call { body, .. } => take(&mut work, body),
+            _ => return,
+        }
+        while let Some(stmts) = work.pop() {
+            for mut stmt in stmts {
+                match &mut stmt {
+                    Stmt::If {
+                        then, otherwise, ..
+                    } => {
+                        take(&mut work, otherwise);
+                        take(&mut work, then);
+                    }
+                    Stmt::Match { some, none, .. } => {
+                        take(&mut work, none);
+                        take(&mut work, &mut some.1);
+                    }
+                    Stmt::Call { body, .. } => take(&mut work, body),
+                    _ => {}
+                }
+            }
+        }
     }
 }
 

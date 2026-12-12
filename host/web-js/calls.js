@@ -131,7 +131,9 @@ export function tools(table) {
     // transition defers has already landed its writes and answers true.
     let landed;
     const run = Origin.as ? f => Origin.as(Origin.callCause(current.id), f) : f => Invocation.run(current.id, f);
-    try { landed = run(() => action()(...values)); } catch { landed = false; }
+    const prevHidden = Origin.dispatchingHidden;
+    Origin.dispatchingHidden = current.cold && current.hidden;
+    try { landed = run(() => action()(...values)); } catch { landed = false; } finally { Origin.dispatchingHidden = prevHidden; }
     if (landed === false) { end("failed", "uncertain", "refused-commit"); return; }
   };
   const complete = () => {
@@ -194,11 +196,16 @@ export function tools(table) {
 
   // ---- D4a's command rules hold for all work a call starts, even after the call ends (LLP 1133.023 D7a).
   Origin.callLive = id => !!current && current.id === id && !current.cancelled && (current.dispatched == null || clock.now < current.dispatched + BOUND);
+  Origin.callSkipped = (name, cause) => {
+    if (!SKIPPED.has(name)) return;
+    const c = cause && typeof cause === "object" ? cause : { id: Invocation.id, owner: Invocation.id };
+    if (current && (current.id === c.id || current.id === c.owner)) current.skipped.push(name);
+  };
   Origin.callRefuses = (name, cause) => {
     const c = cause && typeof cause === "object" ? cause : { call: cause === "tool" || !!Invocation.id, id: Invocation.id, owner: Invocation.id };
     if (!c.call || RUN.has(name)) return false;
     if (SKIPPED.has(name)) {
-      if (current && (current.id === c.id || current.id === c.owner)) current.skipped.push(name);
+      Origin.callSkipped(name, c);
       say(`${name}: skipped in a tool call`);
     } else say(`${name}: refused: in a tool call`);
     return true;
@@ -219,7 +226,7 @@ export function tools(table) {
     }
     let args = req.args ?? {};
     if (typeof args === "string") try { args = JSON.parse(args); } catch { args = null; }
-    const c = { id: ++ids, name: req.tool, args, door: req.door ?? "agent", digest: req.digest ?? null, cold: !!req.cold, arrived: clock.now,
+    const c = { id: ++ids, name: req.tool, args, door: req.door ?? "agent", digest: req.digest ?? null, cold: !!req.cold, hidden: !!req.hidden, arrived: clock.now,
       dispatched: null, skipped: [], cancelled: false, done };
     say(`tool:system:${c.door} ${c.name}: arrived`);
     waiting.push(c);
@@ -263,11 +270,14 @@ export function tools(table) {
 
   // ---- WebMCP (D8)
   const context = globalThis.document?.modelContext;
+  const releaseHead = () => globalThis.exact?.webmcpReady?.();
   if (context?.registerTool) {
     // `turnedDown`: tools the browser refused, offered again only after they have been unavailable, so a
     // refusal that stands (a name another script holds) is not retried at every commit.
     const offered = new Map(), turnedDown = new Set();
+    let bootPasses = [];
     const offer = () => {
+      const registrations = [];
       for (const [name, [, params, consequence, [additive, , closed, sends], description, , , available, face, returns]] of Object.entries(table)) {
         if (!face || (face.doors && !face.doors.includes("web"))) continue;
         const on = !(available && available() === false);
@@ -289,7 +299,7 @@ export function tools(table) {
         // Only a registration still held is journalled as registered: one withdrawn before the browser answered is
         // not offered, whatever its promise says.
         const registered = () => { if (offered.get(name) === signal && !signal.signal.aborted) say(`webmcp ${name}: registered`); };
-        Promise.resolve(context.registerTool({
+        const tool = {
           name, title: face.title ?? name, description, inputSchema: input, outputSchema: output(returns),
           // `readOnlyHint`: a `reads` tool whose reach sends nothing, since what a source does with a send is the module's
           // (LLP 1111 D3). `consequentialHint`: "significant, real-world, or non-reversible" (§4.2.1), so every write but
@@ -305,10 +315,21 @@ export function tools(table) {
             if (abort?.aborted) cancel(r.call);
             else abort?.addEventListener("abort", () => cancel(r.call), { once: true });
           }).then(({ outcome, certainty, reason, stale, skipped, value, message }) => ({ outcome, certainty, reason, stale, skipped, value, message })),
-        }, { signal: signal.signal })).then(registered, refused);
+        };
+        let registration;
+        try { registration = Promise.resolve(context.registerTool(tool, { signal: signal.signal })); } catch (e) { registration = Promise.reject(e); }
+        registrations.push(registration.then(registered, refused));
       }
+      if (!registrations.length) return;
+      const settled = Promise.allSettled(registrations);
+      try { context.waitForToolsUntil?.(settled); } catch {}
+      bootPasses?.push(settled);
     };
     After.push(offer);
-    queueMicrotask(offer);
-  }
+    queueMicrotask(() => {
+      offer();
+      Promise.all(bootPasses).then(releaseHead);
+      bootPasses = null;
+    });
+  } else releaseHead();
 }

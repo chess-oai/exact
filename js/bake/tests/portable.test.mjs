@@ -3,9 +3,9 @@ import { expect, test } from 'bun:test';
 import { parseSync } from 'rolldown/utils';
 import { packageRefusals } from '../src/__exact_portable.mjs';
 import { ambientRefusals, usedPackages } from '../src/typescript.mjs';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const check = (code, lang) => {
   const warnings = [];
@@ -321,10 +321,11 @@ test('an import spelled in a string or a comment is none', () => {
     expect(used('\uFEFF// notes\u2028import\u00A0{ open } from "@exact/hid";\n')).toEqual(['@exact/hid']);
     expect(used([
       "import { a } from '@exact/notifications';", "import type { B } from '@exact/clipboard';", 'import { type C } from "zod/v4";',
+      "import { type X, y } from 'mixed-type-value';", "export { type E } from 'export-named-type';",
       "export type { D } from 'types-only';", 'const later = await import("lazy-pkg");', "// import { d } from 'commented';",
       "/* import { e } from 'blocked'; */", "const url = 'https://example.com'; import x from 'after-url';",
       "import type from 'named-type';", 'import { "a-b" as ab } from \'string-name\';', 'const meta = import.meta.url;',
-    ].join('\n'))).toEqual(['@exact/notifications', 'after-url', 'lazy-pkg', 'named-type', 'string-name', 'zod']);
+    ].join('\n'))).toEqual(['@exact/notifications', 'after-url', 'lazy-pkg', 'mixed-type-value', 'named-type', 'string-name']);
   } finally { rmSync(app, { recursive: true, force: true }); }
 });
 
@@ -337,5 +338,40 @@ test('usedPackages includes app.json rust.data.packages even without app.ts', ()
       rust: { data: { crate: 'rustonly-data', type: 'rustonly_data::Data', packages: ['@exact/clipboard', '@exact/notifications'] } },
     }));
     expect([...usedPackages(app).names].sort()).toEqual(['@exact/clipboard', '@exact/notifications']);
+  } finally { rmSync(app, { recursive: true, force: true }); }
+});
+
+test('usedPackages follows package.json imports, directory main and .cjs require', () => {
+  const app = mkdtempSync(join(tmpdir(), 'exact-used-pkg-imports-'));
+  const put = (file, content) => {
+    const full = join(app, file);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  };
+  try {
+    put('package.json', JSON.stringify({
+      imports: {
+        '#capture': { browser: './lib/capture.ts', default: './lib/legacy.ts' },
+        '#mode': { import: './lib/esm.ts', require: './lib/cjs-entry.cjs' },
+      },
+    }));
+    put('app.ts', [
+      "import '#capture';",
+      "import './client';",
+      "import { type Unused } from '@exact/clipboard';",
+      "const mod = require('#mode');",
+    ].join('\n'));
+    put('lib/capture.ts', "import '@exact/camera';");
+    put('lib/legacy.ts', "import '@exact/legacy';");
+    put('lib/esm.ts', "import '@exact/esm-unused';");
+    put('lib/cjs-entry.cjs', "module.exports = require('./leaf');");
+    put('lib/leaf.cjs', "module.exports = require('@exact/location');");
+    put('client/package.json', JSON.stringify({ main: './entry.cjs' }));
+    put('client/entry.cjs', "module.exports = require('@exact/notifications');");
+    const used = usedPackages(app);
+    expect([...used.names].sort()).toEqual(['@exact/camera', '@exact/location', '@exact/notifications']);
+    expect(used.text).toContain('@exact/camera');
+    expect(used.text).toContain('@exact/location');
+    expect(used.text).not.toContain('@exact/legacy');
   } finally { rmSync(app, { recursive: true, force: true }); }
 });

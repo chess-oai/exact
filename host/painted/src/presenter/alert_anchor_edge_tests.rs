@@ -718,3 +718,72 @@ component App
         "the empty line's middle: {empty:?}"
     );
 }
+
+/// A menu-shaped popover (bare button rows or `role="menu"`) with a literal
+/// `anchor()` inset opens through `alert_present` on desktop overlays and
+/// Android's windowed presenter, honoring `anchor()` placement and button
+/// presses (#3150).
+#[test]
+fn menu_shaped_popover_honors_literal_anchor_inset() {
+    let source = r#"
+component App
+  state picked = 0
+  action openBare
+    showPopover("bare-menu", source="anchor-btn")
+  action openRole
+    showPopover("role-menu", source="anchor-btn")
+  action choose
+    picked = picked + 1
+    hidePopover("role-menu")
+  action closeBare
+    hidePopover("bare-menu")
+  view
+    main height="100%"
+      button "Trigger" id="anchor-btn" testId="anchor-btn" position="absolute" left=24 top=40 width=120 height=20
+      column id="bare-menu" testId="bare-menu" popover="auto" left=14 top="anchor(bottom)" padding=0 border-width=0
+        button "Rename" press=closeBare
+      column id="role-menu" testId="role-menu" role="menu" popover="auto" left=14 top="anchor(bottom)" padding=0 border-width=0
+        button "Copy" testId="menu-copy" press=choose
+"#;
+    // Desktop overlays (`serve_overlays`): both bare button-row and `role="menu"` popovers anchor at y=60.
+    let mut desktop = boot(source, (400., 600.), true);
+    for (open, name) in [("openBare", "bare-menu"), ("openRole", "role-menu")] {
+        act(&mut desktop, open, vec![]);
+        assert_eq!(desktop.alerts.len(), 1, "{name} opens in alert_present");
+        assert!(
+            !desktop.surface_open(),
+            "{name} does not open as shell menu"
+        );
+        assert_eq!(desktop.alerts[0].anchor_flip, Some(false));
+        let rect = desktop.rect_of(id(&desktop, name)).expect("menu rect");
+        assert!(
+            (rect.0 - 14.).abs() <= 0.01 && (rect.1 - 60.).abs() <= 0.5,
+            "{name}: {rect:?}"
+        );
+    }
+    let btn = desktop.rect_of(id(&desktop, "menu-copy")).unwrap();
+    desktop.pointer_down(btn.0 + 4., btn.1 + 4., 1.).unwrap();
+    desktop.pointer_up(btn.0 + 4., btn.1 + 4., 2.).unwrap();
+    desktop.run_commands(|| ());
+    desktop.frame();
+    assert_eq!(
+        desktop.host.runner().slot("picked"),
+        Some(&Value::Number(1.))
+    );
+    assert!(desktop.alerts.is_empty());
+
+    // Android windowed presenter (`serve_windows`, no `serve_overlays`).
+    let mut windowed = boot(source, (400., 600.), false);
+    windowed.serve_windows(Box::new(BlankSurface));
+    windowed.frame();
+    act(&mut windowed, "openRole", vec![]);
+    assert_eq!(windowed.alerts.len(), 1);
+    assert!(!windowed.surface_open());
+    let rect = windowed
+        .rect_of(id(&windowed, "role-menu"))
+        .expect("windowed anchored menu");
+    assert!(
+        (rect.0 - 14.).abs() <= 0.01 && (rect.1 - 60.).abs() <= 0.5,
+        "{rect:?}"
+    );
+}

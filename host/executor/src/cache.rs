@@ -490,7 +490,7 @@ pub(super) fn serve_ready(state: &mut State) {
             cached,
         });
     }
-    if has_ready(state) {
+    if state.pumping == 0 && has_ready(state) {
         wake(state);
     }
 }

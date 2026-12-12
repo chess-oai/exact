@@ -244,16 +244,16 @@ final class AgreementIOSTests: XCTestCase {
         p.textRasters.settleVisible([text])
         let end = Date().addingTimeInterval(2)
         while !text.textRasterReady, Date() < end { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
-        let words = try XCTUnwrap(text.textView)
-        XCTAssertTrue(words is CoverageImageView && words.superview === text, "the words hang in the paragraph's own view, with no box")
+        let words = try XCTUnwrap(text.textRasterLayer as? CoverageLayer)
+        XCTAssertTrue(words.superlayer === text.layer, "the words sit as a bare layer in the paragraph's own layer, with no box or child UIView")
+        XCTAssertNil(text.textView)
+        XCTAssertTrue(text.subviews.isEmpty)
         let k = KernelFrames([KernelFrame(id: 1, parent: nil, rect: CGRect(x: 0, y: 0, width: 400, height: 400), bits: 0),
                               KernelFrame(id: 2, parent: 1, rect: CGRect(x: 0, y: 0, width: 400, height: 40), bits: 0)])
         let r = agree(p, k)
         XCTAssertEqual(r.counts, [:], "\(r.found)")
         let entries = try XCTUnwrap(p.inspectionDump(text, kind: "view", depth: 2, limit: 50, flatOnly: nil) { v, r in v.convert(r ?? v.bounds, to: p.viewport) }["entries"] as? [[String: Any]])
-        let entry = try XCTUnwrap(entries.first { $0["class"] as? String == "CoverageImageView" })
-        XCTAssertEqual(entry["role"] as? String, "text")
-        XCTAssertEqual(entry["owner"] as? Int, 2)
+        XCTAssertFalse(entries.contains { ($0["class"] as? String)?.contains("ImageView") == true }, "no UIImageView child in the view dump")
     }
 
     /// Flat leaves (LLP 1068 §6.1) under a box: two alike bars of `size`.
@@ -309,6 +309,108 @@ final class AgreementIOSTests: XCTestCase {
         let r = agree(p, kernel(complete: false))
         XCTAssertEqual(r.incomplete, ["frames-cap"])
         XCTAssertEqual(r.json(limit: 32)["complete"] as? Bool, false)
+    }
+
+    func testReachedParentLaidOutOriginComparesChildrenInLaidOutBox() throws {
+        let p = Presenter()
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "props": ["testId": "root"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["testId": "reached"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["testId": "child"]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 62.0, "w": 400.0, "h": 300.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 20.0, "w": 400.0, "h": 80.0],
+        ]))
+        let parent = try XCTUnwrap(p.views[2]), child = try XCTUnwrap(p.views[3])
+        p.setReach(2, UIEdgeInsets(top: 62, left: 0, bottom: 0, right: 0))
+        XCTAssertEqual(parent.laidOutOrigin, CGPoint(x: 0, y: 62))
+        XCTAssertEqual(child.frame, CGRect(x: 0, y: 82, width: 400, height: 80))
+        let k = KernelFrames([
+            KernelFrame(id: 1, parent: nil, rect: CGRect(x: 0, y: 0, width: 400, height: 400), bits: 0),
+            KernelFrame(id: 2, parent: 1, rect: CGRect(x: 0, y: 62, width: 400, height: 300), bits: 0),
+            KernelFrame(id: 3, parent: 2, rect: CGRect(x: 0, y: 20, width: 400, height: 80), bits: 0),
+        ])
+        let clean = agree(p, k)
+        XCTAssertEqual(clean.counts, [:], "child shifted by parent.laidOutOrigin must agree: \(clean.found)")
+
+        // Misaligning the child still reports a real frame disagreement.
+        child.frame.origin.y = 20
+        let drifted = agree(p, k)
+        XCTAssertEqual(drifted.counts, ["frame": 1], "\(drifted.found)")
+        XCTAssertEqual(drifted.found.first?["id"] as? Int, 3)
+    }
+
+    func testOwnDisplayNoneClaimsDisplayAndDetectsHiddenDisagreements() throws {
+        let p = Presenter()
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "props": ["testId": "root"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["testId": "box"], "style": ["display": "none"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0],
+        ]))
+        let hiddenNode = try XCTUnwrap(p.views[2])
+        XCTAssertTrue(hiddenNode.isHidden)
+        func run(_ bits: Int) -> AgreementReport {
+            agree(p, KernelFrames([
+                KernelFrame(id: 1, parent: nil, rect: CGRect(x: 0, y: 0, width: 400, height: 400), bits: 0),
+                KernelFrame(id: 2, parent: 1, rect: .zero, bits: bits),
+            ]))
+        }
+        let clean = run(1)
+        XCTAssertEqual(clean.counts, [:], "\(clean.found)")
+        XCTAssertEqual(clean.claimed, ["display": 1])
+        let spurious = run(0)
+        XCTAssertEqual(spurious.counts, ["hidden": 1], "\(spurious.found)")
+        XCTAssertEqual((spurious.found.first?["expected"] as? [String: Bool])?["hidden"], false)
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["display": "block"]]]))
+        XCTAssertFalse(hiddenNode.isHidden)
+        let unhidden = run(1)
+        XCTAssertEqual(unhidden.counts, ["hidden": 1], "\(unhidden.found)")
+        XCTAssertEqual((unhidden.found.first?["expected"] as? [String: Bool])?["hidden"], true)
+        XCTAssertEqual(unhidden.found.first?["hider"] as? String, "display")
+    }
+
+    func testButtonMeasurementProbeContainerInSameTurnIsAccountedNotAStray() throws {
+        let session = ExactApp.shared.makeSession(label: "agreement-button-probe")
+        defer { session.destroy() }
+        let frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        window = UIWindow(frame: frame)
+        let exactView = ExactView(session: session)
+        exactView.frame = frame
+        window.addSubview(exactView)
+        window.makeKeyAndVisible()
+        XCTAssertNil(session.boot(size: frame.size).error)
+        let face = Data(#"{"title":"Measure me","style":"bordered"}"#.utf8)
+        let measured = session.buttonMeasurements.answer(face: face, widthKind: 0, width: 200)
+        XCTAssertGreaterThan(measured.width, 0)
+        let probe = try XCTUnwrap(session.buttonMeasurements.probeView, "probe container stays attached for the rest of this main turn")
+        XCTAssertTrue(probe.superview === exactView)
+
+        // Running `layout agree` in the same turn (before `dropProbes()` runs async) must account for `probe`.
+        let reply = session.agentInstance.agreement(limit: 50)
+        let report = try XCTUnwrap(reply["agreement"] as? [String: Any], "\(reply)")
+        let disagreements = report["disagreements"] as? [[String: Any]] ?? []
+        XCTAssertTrue(disagreements.isEmpty, "button probe container must not be reported as stray: \(disagreements)")
+
+        let dump = session.presenter.inspectionDump(exactView, kind: "view", depth: 2, limit: 100, flatOnly: nil) { v, r in
+            v.convert(r ?? v.bounds, to: session.presenter.viewport)
+        }
+        let entries = try XCTUnwrap(dump["entries"] as? [[String: Any]])
+        XCTAssertTrue(entries.contains { $0["role"] as? String == "probe" && $0["class"] as? String == "UIView" },
+                      "probe container should be classified as role=probe in inspection dump: \(entries)")
     }
 }
 #endif

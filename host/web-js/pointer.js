@@ -1,13 +1,14 @@
 // The first enabled element under the pointer holds its moves. Every enabled
 // ancestor with a down, up or cancel handler also holds its end. Fix that path
-// before the down runs, as the native hosts do (LLP 1005 §3). Listening on
-// the document lets a held pointer move outside its element without capture
-// retargeting the click. Moves go out at most once a frame, the latest.
+// before the down runs, as the native hosts do (LLP 1005 §3). Mouse and pen
+// contacts capture the pointer on the pressed element so drags continue past
+// the window edge and over iframes, reconciling capture-retargeted clicks on
+// lift. Moves go out at most once a frame, the latest.
 
 // The record: the point from the element's content box in its own CSS px
 // (a scale undone), DOM's button, buttons and pressure, the device and its id, the
 // viewport point (`frame()`'s space, LLP 1094 D11), the modifiers and primary status.
-import { inertAncestor, suppressPointerClick } from './navigation.js';
+import { inertAncestor, suppressPointerClick, capturePointer, recapturePointer, holdsPointerCapture, releaseCapturedPointer, reconcileCapturedClick } from './navigation.js';
 import { Portals } from './mount.js';
 export function record(e, ev, lifted = false, button = ev.button ?? -1) {
   const r = e.getBoundingClientRect(), cs = getComputedStyle(e);
@@ -33,7 +34,7 @@ export function pointer(e, kind, f) {
   if (typeof window === "undefined") return;
   if (!walking) {
     walking = true;
-    // Every holder is fixed before any down runs, as the native hosts fix the path: a node a handler further in disables or removes still hears the up.
+    // Every holder is fixed before any down runs, as the native hosts fix the path: a node a handler further in disables still hears the up.
     // A scripted `Event` with no `pointerId` is no pointer's, so it ends no stale contact.
     document.addEventListener("pointerdown", ev => { if (ev.pointerId !== undefined) cancelStale(ev.pointerId); const path = Portals?.path(ev) ?? ev.composedPath(); for (const n of path) n.$pointer?.hold(ev); for (const n of path) n.$pointer?.down(ev); }, true);
   }
@@ -41,7 +42,7 @@ export function pointer(e, kind, f) {
   if (!s) {
     s = e.$pointer = { contacts: new Map(), hover: { move: null, spent: false }, frame: 0 };
     const live = () => e.isConnected && !e.closest("[data-exiting]");
-    const flushOne = c => { const m = c.move; c.move = null; if (m && live()) s.pointermove?.(record(e, m)); };
+    const flushOne = c => { const m = c.move; c.move = null; if (m && live()) s.pointermove?.(() => record(e, m)); };
     // A move goes out in its own event unless one went out for that contact since the last animation frame; then
     // the latest goes at the next frame. Chromium and Firefox deliver moves aligned to frames, so each goes out as it comes.
     const tick = () => {
@@ -75,27 +76,35 @@ export function pointer(e, kind, f) {
     const up = (ev, stale = false) => {
       if (ev.type === "blur") {
         if (ev.target !== window || s.contacts.size === 0) return;
-        const all = [...s.contacts.entries()]; s.contacts.clear(); detach();
+        const all = [...s.contacts.entries()], stop = (ev.$stopped ??= {}); s.contacts.clear(); detach();
         for (const [id, c] of all) {
+          releaseCapturedPointer(c.start, id);
           suppressPointerClick(id); flushOne(c);
-          if (live() && !ev.$stopped) s.pointercancel?.(record(e, c.last, true, -1), ev);
+          if (live() && !(stop[id] ??= {}).$stopped) { const last = c.last; s.pointercancel?.(() => record(e, last, true, -1), stop[id]); }
         }
         return;
       }
       const c = s.contacts.get(ev.pointerId);
-      if (!c || (ev.type === "pointerout" && ev.relatedTarget && ev.relatedTarget.localName !== "iframe")) return;
+      if (!c || (ev.type === "pointerout" && (holdsPointerCapture(c.start, ev.pointerId) || ev.relatedTarget && ev.relatedTarget.localName !== "iframe"))) return;
       // Losing capture ends a contact a `pan` took (`exactPan`, input-glue.js; LLP 1057.001 §6), except the capture
-      // that pan moves to its own node. It ends no other contact: the browser releases a touch's implicit capture
-      // when the pressed node leaves the tree or moves, and the contact's real up or cancel still reaches the document.
-      if (ev.type === "lostpointercapture" && (!c.start.exactPan || ev.composedPath().some(n => n.exactPanCapturesFrom === ev.target && n.hasPointerCapture?.(ev.pointerId)))) return;
+      // that pan moves to its own node. For non-pan contacts, transfer capture to a surviving holder if the captured
+      // node left the tree so a drag still survives crossing the window edge.
+      if (ev.type === "lostpointercapture") {
+        if (!c.start.exactPan) {
+          if (live()) recapturePointer(ev, c.start, e);
+          return;
+        }
+        if (ev.composedPath().some(n => n.exactPanCapturesFrom === ev.target && n.hasPointerCapture?.(ev.pointerId))) return;
+      }
       const lifted = ev.type === "pointerup";
-      if (!lifted && !stale) suppressPointerClick(ev.pointerId);
+      if (lifted) reconcileCapturedClick(ev, c.start);
+      else if (!stale) suppressPointerClick(ev.pointerId);
       flushOne(c);
       s.contacts.delete(ev.pointerId);
       if (s.contacts.size === 0) detach();
       // Never for a removed element, or one kept only for its exit animation,
       // nor past a handler further in that stopped this up (`$stopped`, rt.js).
-      if (live() && !ev.$stopped) s[lifted ? "pointerup" : "pointercancel"]?.(record(e, stale ? c.last : ev, true, lifted ? ev.button : -1), ev);
+      if (live() && !ev.$stopped) { const src = stale ? c.last : ev, btn = lifted ? ev.button : -1; s[lifted ? "pointerup" : "pointercancel"]?.(() => record(e, src, true, btn), ev); }
     };
     const enabled = () => live() && !e.matches(":disabled") && !e.hasAttribute("disabled") && !inertAncestor(e);
     s.hold = ev => {
@@ -104,6 +113,7 @@ export function pointer(e, kind, f) {
       const owner = !ev.$pointerOwner;
       if (!owner && !s.pointerdown && !s.pointerup && !s.pointercancel) return;
       ev.$pointerOwner = e;
+      if (owner) capturePointer(ev);
       const first = s.contacts.size === 0;
       s.contacts.set(ev.pointerId, { owner, last: ev, move: null, start: ev, downOf: ev, spent: false, seq: ++holdOrder });
       if (first) {
@@ -115,7 +125,7 @@ export function pointer(e, kind, f) {
     };
     s.down = ev => {
       const c = s.contacts.get(ev.pointerId);
-      if (c?.downOf === ev && enabled() && !ev.$stopped) { c.downOf = null; s.pointerdown?.(record(e, ev), ev); }
+      if (c?.downOf === ev && enabled() && !ev.$stopped) { c.downOf = null; s.pointerdown?.(() => record(e, ev), ev); }
     };
     // A free pointer over it (no button down, as AppKit sends `mouseMoved` only then).
     e.addEventListener("pointermove", ev => {

@@ -562,7 +562,7 @@ final class PresenterResetTests: XCTestCase {
             "regionMeasures",
             // Session-wired event callbacks:
             "onPress", "onClose", "onCancel", "onChange", "onIntrinsic", "onCommand", "onViewportFit",
-            "onHover", "onFocus", "onBlur", "onKey", "onClipboard", "onDrop", "onContextmenu", "onDblclick",
+            "onHover", "onFocus", "onBlur", "onKey", "onClipboard", "onDrop", "onDblclick",
             "onSelectionChange", "onPointer", "onSwiperight", "onRefresh", "onPan", "onPanRelease",
             "onPanSample", "panVelocity", "onScroll", "onScrollend", "onScrollDrag", "onScrolled",
             "onSubmit", "onLoad", "onMessage", "onInput", "onChecked", "onControlValue",
@@ -582,7 +582,7 @@ final class PresenterResetTests: XCTestCase {
             "onStatusBar", "menuKey", "focusGuides", "playPauseKey",
             // macOS session/window-owned fields:
             "dragDestinations", "scrollObserver", "blocks", "ownerTerms", "tables", "dataTables", "alerts",
-            "inputGates", "backSwipe", "fieldEditor", "shortcuts", "toolbar", "covers",
+            "inputGates", "backSwipe", "fieldEditor", "shortcuts", "toolbar", "titleBarRegions", "covers",
             "statusItems", "sidebar", "titlebarArea", "pumpTarget", "inScrollCallback",
             "textPending", "pumping", "pumpSchedule", "pumpScreen", "focusByPointer",
             "hoverTarget", "followTarget", "agentPointer", "onListIndex", "onListText",
@@ -659,6 +659,7 @@ final class PresenterResetTests: XCTestCase {
             "alerts.presenter",
             "shortcuts.presenter",
             "toolbar.presenter",
+            "titleBarRegions.presenter",
             "sidebar.presenter",
             "navigation.presenter",
             "modals.presenterRef",
@@ -707,5 +708,90 @@ final class PresenterResetTests: XCTestCase {
             XCTAssertTrue(vp.childLists.isEmpty)
         }
         #endif
+    }
+
+    func testDestroyingAContainingBlockDropsItsFixedHolders() throws {
+        let p = Presenter()
+        defer { p.reset() }
+        #if os(macOS)
+        p.viewport.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
+        #else
+        p.viewport.frame = CGRect(x: 0, y: 0, width: 300, height: 300)
+        #endif
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "props": ["testId": "root"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["testId": "blockOwner"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["testId": "blockFixed", "fixedHost": "block:2:2"]],
+            ["op": "create", "id": 4, "kind": "view", "props": ["testId": "cbOwner"]],
+            ["op": "create", "id": 5, "kind": "view", "props": ["testId": "cbFixed", "fixedHost": "cb:4:4"]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 4, "ids": [5]],
+            ["op": "children", "id": 1, "ids": [2, 4]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 20.0, "w": 120.0, "h": 120.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 40.0, "h": 40.0],
+            ["op": "frame", "id": 4, "x": 140.0, "y": 20.0, "w": 120.0, "h": 120.0],
+            ["op": "frame", "id": 5, "x": 0.0, "y": 0.0, "w": 40.0, "h": 40.0],
+        ]))
+        let blockOwner = try XCTUnwrap(p.views[2])
+        let cbOwner = try XCTUnwrap(p.views[4])
+        let blockHolder = try XCTUnwrap(p.views[3]?.superview as? FixedHolder)
+        let cbHolder = try XCTUnwrap(p.views[5]?.superview as? FixedHolder)
+        XCTAssertTrue(p.fixedOverlay.ownsHolder(for: blockOwner))
+        XCTAssertTrue(p.fixedOverlay.ownsHolder(for: cbOwner))
+        XCTAssertNotNil(p.fixedOverlay.gridOrigin(above: blockHolder))
+        XCTAssertNotNil(p.fixedOverlay.gridOrigin(above: cbHolder))
+        XCTAssertTrue(p.fixedOverlay.inspectionOwns(blockHolder, under: blockOwner))
+        XCTAssertTrue(p.fixedOverlay.inspectionOwns(cbHolder, under: cbOwner))
+
+        p.apply(wireBatch([
+            ["op": "children", "id": 1, "ids": []],
+            ["op": "destroy", "id": 3], ["op": "destroy", "id": 2],
+            ["op": "destroy", "id": 5], ["op": "destroy", "id": 4],
+        ]))
+        XCTAssertFalse(p.fixedOverlay.ownsHolder(for: blockOwner), "blockHolder must drop when its owner is destroyed")
+        XCTAssertFalse(p.fixedOverlay.ownsHolder(for: cbOwner), "cbHolder must drop when its owner is destroyed")
+        XCTAssertNil(p.fixedOverlay.gridOrigin(above: blockHolder))
+        XCTAssertNil(p.fixedOverlay.gridOrigin(above: cbHolder))
+        XCTAssertFalse(p.fixedOverlay.inspectionOwns(blockHolder, under: blockOwner))
+        XCTAssertFalse(p.fixedOverlay.inspectionOwns(cbHolder, under: cbOwner))
+
+        // Mounting a new fixed child into a fresh owner creates a fresh live holder (never a stale one).
+        p.apply(wireBatch([
+            ["op": "create", "id": 6, "kind": "view", "props": ["testId": "newOwner"]],
+            ["op": "create", "id": 7, "kind": "view", "props": ["testId": "newFixed", "fixedHost": "block:6:6"]],
+            ["op": "children", "id": 6, "ids": [7]],
+            ["op": "children", "id": 1, "ids": [6]],
+            ["op": "frame", "id": 6, "x": 15.0, "y": 25.0, "w": 120.0, "h": 120.0],
+            ["op": "frame", "id": 7, "x": 0.0, "y": 0.0, "w": 40.0, "h": 40.0],
+        ]))
+        let newOwner = try XCTUnwrap(p.views[6])
+        let newHolder = try XCTUnwrap(p.views[7]?.superview as? FixedHolder)
+        XCTAssertFalse(newHolder === blockHolder)
+        XCTAssertNotNil(p.fixedOverlay.gridOrigin(above: newHolder))
+        XCTAssertTrue(p.fixedOverlay.inspectionOwns(newHolder, under: newOwner))
+    }
+
+    func testStateReadsKernelLayoutAndReplacementPastA309DigitSlotFloat() throws {
+        let huge = "1" + String(repeating: "0", count: 308) + ".0"
+        let payload = """
+        {"slots":{"huge":\(huge),"nested":{"kernelLayout":{"provisionalLayouts":99},"text":"a\\"b\\\\c"}},"kernelLayout":{"provisionalLayouts":3,"maxPasses":2},"replacement":{"applied":true}}
+        """
+        // Confirm Foundation's JSONSerialization rejects the full payload because of the 309-digit literal.
+        XCTAssertThrowsError(try JSONSerialization.jsonObject(with: Data(payload.utf8)))
+        let kernelLayout = try XCTUnwrap(Agent.topLevelJSONObjectField("kernelLayout", in: payload))
+        XCTAssertEqual(kernelLayout["provisionalLayouts"] as? Int, 3)
+        XCTAssertEqual(kernelLayout["maxPasses"] as? Int, 2)
+        let replacement = try XCTUnwrap(Agent.topLevelJSONObjectField("replacement", in: payload))
+        XCTAssertEqual(replacement["applied"] as? Bool, true)
+
+        let session = ExactApp.shared.makeSession(label: "huge-float-state")
+        defer { session.destroy() }
+        let sections = Agent(session: session).stateSections(runnerState: payload)
+        let layout = try XCTUnwrap(sections["layout"] as? [String: Any])
+        XCTAssertEqual(layout["provisionalLayouts"] as? Int, 3)
+        XCTAssertEqual(layout["maxPasses"] as? Int, 2)
+        XCTAssertNotNil(layout["provisional"])
     }
 }

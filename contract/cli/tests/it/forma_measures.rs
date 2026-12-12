@@ -458,10 +458,9 @@ fn unknown_whole_value_tokens_report_at_the_value() {
         errors[0]
     );
 
-    // A row whose text the loader rewrote from `var(...)` is ineligible for
-    // whole-token rewording: `width="var(--space.row)px"` with `space.row`
-    // declared keeps `lower-attr-value` instead of naming a synthesized
-    // `space.rowpx` token, while an adjacent authored `width="space.missing"`
+    // A row whose text the loader rewrote from `var(...)` keeps token boundaries
+    // (`space.row px`, never a synthesized `space.rowpx` token) and reports
+    // `lower-attr-value`, while an adjacent authored `width="space.missing"`
     // still reports `forma-unknown-token`.
     let var_card = "component Card\n  view\n    view width=\"var(--space.row)px\"\n";
     let var_app = r#"use Card from "./ui/card.contract"
@@ -488,11 +487,12 @@ component App
         .expect("refused");
     let var_errors: Vec<_> = errors
         .iter()
-        .filter(|e| e.message.contains("space.rowpx"))
+        .filter(|e| e.message.contains("space.row px"))
         .collect();
     assert_eq!(var_errors.len(), 3, "{errors:#?}");
     for e in var_errors {
         assert_eq!(e.id, "lower-attr-value", "{e}");
+        assert!(!e.message.contains("space.rowpx"), "{e}");
     }
     let missing = errors
         .iter()
@@ -523,7 +523,6 @@ fn malformed_declared_and_non_whole_forms_keep_baseline_diagnostics() {
       view padding="not a length"
       view padding="1px solid"
       view display="foo.bar"
-      view opacity="opacity.missing"
       view background-image="hero.png"
       view box-shadow="red"
       view box-shadow="shadow.missing"
@@ -534,7 +533,7 @@ fn malformed_declared_and_non_whole_forms_keep_baseline_diagnostics() {
     let errors = contract::compile_path_all(&path, false)
         .err()
         .expect("refused");
-    assert_eq!(errors.len(), 13, "{errors:#?}");
+    assert_eq!(errors.len(), 12, "{errors:#?}");
     for e in &errors {
         assert_eq!(e.id, "lower-attr-value", "{e}");
     }
@@ -590,8 +589,8 @@ fn malformed_declared_and_non_whole_forms_keep_baseline_diagnostics() {
         "{errors:#?}"
     );
 
-    // Other forms stay on main's diagnostics: shorthands, calc, grid functions,
-    // conditional arms, state parts, custom props, unused components and URLs.
+    // Shorthands, CSS math, grid track functions, conditional arms, state parts,
+    // custom properties and colour lists all report `forma-unknown-token`.
     let other_forms = r#"component App
   state on = true
   view
@@ -620,18 +619,24 @@ fn malformed_declared_and_non_whole_forms_keep_baseline_diagnostics() {
     assert_eq!(
         ids,
         [
-            "lower-attr-value",
-            "lower-attr-value",
-            "lower-attr-value",
-            "lower-attr-value",
-            "lower-attr-value",
-            "lower-attr-value",
-            "lower-attr-value",
+            "forma-unknown-token",
+            "forma-unknown-token",
+            "forma-unknown-token",
+            "forma-unknown-token",
+            "forma-unknown-token",
+            "forma-unknown-token",
+            "forma-unknown-token",
+            "forma-unknown-token",
             "forma-unknown-token",
             "forma-unknown-token",
             "forma-unknown-token",
         ],
         "{errors:#?}"
+    );
+    assert!(
+        errors[10].message.contains("border-color=\"red brand\""),
+        "{}",
+        errors[10]
     );
 
     // Specific non-grammar refusals (`--exact-*`, hanging `text-indent`,
@@ -640,7 +645,7 @@ fn malformed_declared_and_non_whole_forms_keep_baseline_diagnostics() {
   view
     column
       view width="space.own--exact-gap"
-      text "a" text-indent="indent.hanging"
+      text "a" text-indent="indent.lead hanging"
       view width="param.a.b"
 "#;
     for &(mode, with_design) in &[("no-design", false), ("with-design", true)] {
@@ -881,10 +886,12 @@ fn malformed_declared_and_non_whole_forms_keep_baseline_diagnostics() {
         assert_eq!(missing.id, "forma-unknown-token", "{mode}: {missing}");
     }
 
-    // State-part rows (`:hover`, `:focus-visible`, `:active`) with no design
-    // stay `lower-attr-value` at the attribute, matching `origin/main`; with a
-    // design `:hover` and `:focus-visible` keep `token_error`'s `forma-unknown-token`.
+    // State-part rows (`:hover`, `:focus-visible`, `:active`, `:disabled`,
+    // `:checked`) report `forma-unknown-token` at the value literal both with
+    // and without `app.forma`.
     let state_src = r#"component App
+  state off = true
+  state on = true
   view
     column
       view
@@ -896,29 +903,30 @@ fn malformed_declared_and_non_whole_forms_keep_baseline_diagnostics() {
       view
         :active
           background-color="surface.missing"
+      button "go" appearance="none" disabled=off
+        :disabled
+          background-color="surface.missing"
+      button "pick" appearance="none" aria-checked=on
+        :checked
+          background-color="surface.missing"
 "#;
-    let path = app("state-looks-no-design", &[("app.contract", state_src)]);
-    let errors = contract::compile_path_all(&path, false)
-        .err()
-        .expect("refused");
-    assert_eq!(errors.len(), 3, "{errors:#?}");
-    assert!(
-        errors
-            .iter()
-            .all(|e| e.id == "lower-attr-value" && e.span.col == 11),
-        "{errors:#?}"
-    );
-    let path = app(
-        "state-looks-with-design",
-        &[("app.forma", DESIGN), ("app.contract", state_src)],
-    );
-    let errors = contract::compile_path_all(&path, false)
-        .err()
-        .expect("refused");
-    assert_eq!(errors.len(), 3, "{errors:#?}");
-    assert_eq!(errors[0].id, "forma-unknown-token", "{errors:#?}");
-    assert_eq!(errors[1].id, "forma-unknown-token", "{errors:#?}");
-    assert_eq!(errors[2].id, "forma-unknown-token", "{errors:#?}");
+    for &(mode, with_design) in &[("no-design", false), ("with-design", true)] {
+        let mut files = vec![("app.contract", state_src)];
+        if with_design {
+            files.push(("app.forma", DESIGN));
+        }
+        let path = app(&format!("state-looks-{mode}"), &files);
+        let errors = contract::compile_path_all(&path, false)
+            .err()
+            .expect("refused");
+        assert_eq!(errors.len(), 5, "{mode}: {errors:#?}");
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.id == "forma-unknown-token" && e.span.col == 28),
+            "{mode}: {errors:#?}"
+        );
+    }
 
     // Synthesized attributes — `class=(on ? A : B)` shorthand expansion,
     // `transform="translate(...)"`, and template-folded strings — never trigger
@@ -1033,10 +1041,9 @@ component App
         errors[0]
     );
 
-    // Substituted component arguments keep their baseline diagnostics (`width=size`
-    // stays `lower-attr-value` at `width`, and `color=tint` follows `token_error`),
-    // while literals authored directly inside the component or its slot fill still
-    // report `forma-unknown-token` at the literal.
+    // Substituted component arguments report `forma-unknown-token` at the
+    // caller's literal in both `no-design` and `with-design` modes, alongside
+    // literals authored inside the component or its slot fill.
     let prop_src = r#"component App
   view
     Holder(size="space.missing", tint="ink.missing")
@@ -1061,28 +1068,11 @@ component Holder
             .err()
             .expect("refused");
         assert_eq!(errors.len(), 4, "{mode}: {errors:#?}");
-        // `width=size` stays `lower-attr-value` at line 12 (`width`), never line 3.
-        assert_eq!(errors[0].id, "lower-attr-value", "{mode}: {}", errors[0]);
-        assert_eq!(
-            (errors[0].span.line, errors[0].span.col),
-            (12, 12),
-            "{mode}: {}",
-            errors[0]
-        );
-        // `color=tint` without design stays `lower-attr-value` at line 12 (`color`);
-        // with design it keeps `token_error`'s `forma-unknown-token` at caller arg line 3.
-        if with_design {
-            assert_eq!(errors[1].id, "forma-unknown-token", "{mode}: {}", errors[1]);
-            assert_eq!(errors[1].span.line, 3, "{mode}: {}", errors[1]);
-        } else {
-            assert_eq!(errors[1].id, "lower-attr-value", "{mode}: {}", errors[1]);
-            assert_eq!(
-                (errors[1].span.line, errors[1].span.col),
-                (12, 23),
-                "{mode}: {}",
-                errors[1]
-            );
-        }
+        // Both `width=size` and `color=tint` report `forma-unknown-token` at caller line 3.
+        assert_eq!(errors[0].id, "forma-unknown-token", "{mode}: {}", errors[0]);
+        assert_eq!(errors[0].span.line, 3, "{mode}: {}", errors[0]);
+        assert_eq!(errors[1].id, "forma-unknown-token", "{mode}: {}", errors[1]);
+        assert_eq!(errors[1].span.line, 3, "{mode}: {}", errors[1]);
         // Own literal inside `Holder` (`height="space.own"`) and slot fill (`width="space.slot"`).
         assert_eq!(errors[2].id, "forma-unknown-token", "{mode}: {}", errors[2]);
         assert_eq!(errors[2].span.line, 12, "{mode}: {}", errors[2]);
@@ -1103,4 +1093,314 @@ component Holder
     );
     let err = contract::compile_path(&path).expect_err("refused");
     assert_eq!(err.id, "forma-kind", "{err}");
+}
+
+#[test]
+fn token_diagnostic_edges_text_indent_light_dark_and_var_suffix() {
+    // 1. `text-indent="indent.hanging"` / `indent.each-line` with length tokens
+    //    must not trip the keyword substring check, while literal keywords stay refused.
+    let indent_design =
+        "forma t\n\ntheme\n  indent.hanging: length = 12px\n  indent.each-line: length = 16px\n";
+    let indent_ok = app(
+        "indent-token-names",
+        &[
+            ("app.forma", indent_design),
+            (
+                "app.contract",
+                "component App\n  view\n    column\n      text \"a\" text-indent=\"indent.hanging\"\n      text \"b\" text-indent=\"indent.each-line\"\n",
+            ),
+        ],
+    );
+    assert!(
+        contract::compile_path(&indent_ok).is_ok(),
+        "length tokens containing hanging/each-line must compile"
+    );
+    for bad in ["12px hanging", "12px each-line", "hanging", "50%"] {
+        let src = format!("component App\n  view\n    text \"a\" text-indent=\"{bad}\"\n");
+        let err = contract::compile(&src).expect_err(bad);
+        assert_eq!(err.id, "lower-attr-value", "{bad}: {err}");
+    }
+
+    // 2. `color="light-dark(ink.other, ink.missing)"` with `ink.other` declared
+    //    reports `ink.missing` once at that span, not twice.
+    let ld_design = "forma t\n\ntheme\n  ink.other = #112233\n";
+    let ld_path = app(
+        "light-dark-dedup",
+        &[
+            ("app.forma", ld_design),
+            (
+                "app.contract",
+                "component App\n  view\n    text \"a\" color=\"light-dark(ink.other, ink.missing)\"\n",
+            ),
+        ],
+    );
+    let ld_errors = contract::compile_path_all(&ld_path, false)
+        .err()
+        .expect("refused");
+    let at_line3: Vec<_> = ld_errors.iter().filter(|e| e.span.line == 3).collect();
+    assert_eq!(
+        at_line3.len(),
+        1,
+        "ink.missing must be reported once: {ld_errors:#?}"
+    );
+    assert_eq!(at_line3[0].id, "forma-unknown-token");
+    assert!(at_line3[0].message.contains("`ink.missing`"));
+
+    // 3. `color="var(--pane.primary).stripe"` must never join into a declared
+    //    `pane.primary.stripe` token (and prefix `foo.var(--pane.primary)` must
+    //    never join into `foo.pane.primary`).
+    let var_design =
+        "forma t\n\ntheme\n  pane.primary = #112233\n  pane.primary.stripe = #445566\n  foo.pane.primary = #778899\n";
+    for bad in ["var(--pane.primary).stripe", "foo.var(--pane.primary)"] {
+        let p = app(
+            "var-no-suffix-join",
+            &[
+                ("app.forma", var_design),
+                (
+                    "app.contract",
+                    &format!("component App\n  view\n    text \"a\" color=\"{bad}\"\n"),
+                ),
+            ],
+        );
+        let err = contract::compile_path(&p).expect_err(bad);
+        assert_eq!(err.id, "lower-attr-value", "{bad}: {err}");
+    }
+}
+
+#[test]
+fn state_parts_custom_props_numbers_urls_and_atoms_report_missing_tokens() {
+    // 1. State-part rows: `:active translate`, `:active opacity`, `:hover border-color`,
+    //    `:disabled opacity`, and style-supplied `:active translate`.
+    let state_src = r#"style Pressed
+  :active
+    translate="space.from_class"
+
+component App
+  state off = true
+  view
+    column
+      button "a"
+        :active
+          translate="space.missing"
+      button "b"
+        :active
+          opacity="opacity.missing"
+      view
+        :hover
+          border-color="surface.missing"
+      button "c" appearance="none" disabled=off
+        :disabled
+          opacity="opacity.missing"
+      button "d" class=Pressed
+"#;
+    for &(mode, with_design) in &[("no-design", false), ("with-design", true)] {
+        let mut files = vec![("app.contract", state_src)];
+        if with_design {
+            files.push(("app.forma", DESIGN));
+        }
+        let path = app(&format!("state-parts-missing-{mode}"), &files);
+        let errors = contract::compile_path_all(&path, false)
+            .err()
+            .expect("refused");
+        assert_eq!(errors.len(), 5, "{mode}: {errors:#?}");
+        for e in &errors {
+            assert_eq!(e.id, "forma-unknown-token", "{mode}: {e}");
+            // Points at the quoted literal, not the attribute name.
+            assert!(e.span.col > 12, "{mode}: {e}");
+        }
+        let expected_tail = if with_design {
+            "of this app's design"
+        } else {
+            "This app has no `app.forma`"
+        };
+        assert!(
+            errors.iter().all(|e| e.message.contains(expected_tail)),
+            "{mode}: {errors:#?}"
+        );
+    }
+
+    // Conditional state rows report each missing arm; non-dotted state rows keep `lower-attr-value`.
+    let state_non_whole = r#"component App
+  state off = true
+  state on = true
+  view
+    column
+      button "a" appearance="none" disabled=off
+        :disabled
+          background-color=(on ? "surface.a" : "surface.b")
+      button "b" appearance="none" disabled=off
+        :disabled
+          background-color="notacolor"
+"#;
+    let path = app("state-non-whole", &[("app.contract", state_non_whole)]);
+    let errors = contract::compile_path_all(&path, false)
+        .err()
+        .expect("refused");
+    assert_eq!(
+        errors.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        [
+            "forma-unknown-token",
+            "forma-unknown-token",
+            "lower-attr-value"
+        ],
+        "{errors:#?}"
+    );
+
+    // 2. Custom property declarations naming missing dotted length tokens.
+    let custom_src = "component App\n  view\n    view --gutter=\"space.missing\"\n";
+    for &(mode, with_design, tail) in &[
+        ("no-design", false, "This app has no `app.forma`"),
+        ("with-design", true, "of this app's design"),
+    ] {
+        let mut files = vec![("app.contract", custom_src)];
+        if with_design {
+            files.push(("app.forma", DESIGN));
+        }
+        let path = app(&format!("custom-prop-{mode}"), &files);
+        let err = contract::compile_path(&path).expect_err(mode);
+        assert_eq!(err.id, "forma-unknown-token", "{mode}: {err}");
+        assert_eq!((err.span.line, err.span.col), (3, 19), "{mode}: {err}");
+        assert!(
+            err.message.contains("`--gutter=\"space.missing\"`"),
+            "{mode}: {err}"
+        );
+        assert!(err.message.contains(tail), "{mode}: {err}");
+    }
+    let standalone = contract::compile(custom_src).expect_err("standalone custom prop");
+    assert_eq!(standalone.id, "forma-unknown-token", "{standalone}");
+    assert!(
+        standalone.message.contains("No app design was loaded"),
+        "{standalone}"
+    );
+    // Declared colour token, literal colour, non-dotted, and conditional custom props stay `lower-attr-value`;
+    // a substituted prop literal reports `forma-unknown-token` at the caller's literal.
+    let custom_keep = r##"component App
+  state on = true
+  view
+    column
+      view --a="#ff0000"
+      view --b="ink.primary"
+      view --c="10cqw"
+      view --d=(on ? "space.a" : "space.b")
+      Card(g="space.missing")
+
+component Card
+  props
+    g: string
+  view
+    view --gutter=g
+"##;
+    let custom_design = "forma t\n\ntheme\n  ink.primary = #112233\n  space.card: length = 12px\n";
+    let path = app(
+        "custom-prop-keep",
+        &[("app.forma", custom_design), ("app.contract", custom_keep)],
+    );
+    let errors = contract::compile_path_all(&path, false)
+        .err()
+        .expect("refused");
+    assert_eq!(
+        errors.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+        [
+            "lower-attr-value",
+            "lower-attr-value",
+            "lower-attr-value",
+            "lower-attr-value",
+            "forma-unknown-token",
+        ],
+        "{errors:#?}"
+    );
+    assert_eq!(errors[4].span.line, 9, "{errors:#?}");
+
+    // 3. Number rows naming missing dotted tokens (`opacity="opacity.missing"`, etc.).
+    let numbers_src = r#"component App
+  view
+    column
+      view opacity="opacity.missing"
+      text "a" line-height="line.missing"
+      view flex-grow="grow.missing"
+      text "b" font-weight="weight.missing"
+      button "c" -exact-press-scale="scale.missing"
+      button "d" -exact-press-opacity="opacity.missing"
+"#;
+    for &(mode, with_design) in &[("no-design", false), ("with-design", true)] {
+        let mut files = vec![("app.contract", numbers_src)];
+        if with_design {
+            files.push(("app.forma", DESIGN));
+        }
+        let path = app(&format!("number-rows-{mode}"), &files);
+        let errors = contract::compile_path_all(&path, false)
+            .err()
+            .expect("refused");
+        assert_eq!(errors.len(), 6, "{mode}: {errors:#?}");
+        assert!(
+            errors
+                .iter()
+                .all(|e| e.id == "forma-unknown-token" && e.span.col > 15),
+            "{mode}: {errors:#?}"
+        );
+    }
+
+    // 4. `filter="url(#palette/ink.filter) drop-shadow(0 1px 2px ink.shadow)"` names
+    //    `ink.shadow` (not `ink.filter`), keeps `url(assets/*)` working, and leaves
+    //    `url(ink.shadow)` as its kernel refusal.
+    let url_src = r#"component App
+  view
+    column
+      view filter="url(#palette/ink.filter) drop-shadow(0 1px 2px ink.shadow)"
+      view background-image="url(assets/*), linear-gradient(ink.shadow, red)"
+      view background-image="url(ink.shadow)"
+      view filter="url(ink.shadow)"
+"#;
+    let path = app(
+        "url-filter-args",
+        &[("app.forma", DESIGN), ("app.contract", url_src)],
+    );
+    let errors = contract::compile_path_all(&path, false)
+        .err()
+        .expect("refused");
+    assert_eq!(errors.len(), 4, "{errors:#?}");
+    assert_eq!(errors[0].id, "forma-unknown-token", "{errors:#?}");
+    assert!(errors[0].message.contains("`ink.shadow`"), "{errors:#?}");
+    assert!(!errors[0].message.contains("`ink.filter`"), "{errors:#?}");
+    assert_eq!(errors[1].id, "forma-unknown-token", "{errors:#?}");
+    assert!(errors[1].message.contains("`ink.shadow`"), "{errors:#?}");
+    assert_eq!(errors[2].id, "lower-attr-value", "{errors:#?}");
+    assert_eq!(errors[3].id, "lower-attr-value", "{errors:#?}");
+
+    // 5. Inline `atom` colour rows point at the value literal both with and without `app.forma`.
+    let atom_src = "atom a link=\"x:\" color=\"ink.missing\"\ncomponent App\n  view\n    text \"Hi\" atoms=\"a\"\n";
+    for &(mode, with_design) in &[("no-design", false), ("with-design", true)] {
+        let mut files = vec![("app.contract", atom_src)];
+        if with_design {
+            files.push(("app.forma", DESIGN));
+        }
+        let path = app(&format!("atom-colour-span-{mode}"), &files);
+        let err = contract::compile_path(&path).expect_err(mode);
+        assert_eq!(err.id, "forma-unknown-token", "{mode}: {err}");
+        // `atom a link="x:" color="ink.missing"` -> `"ink.missing"` starts at col 24 (`color` at 18).
+        assert_eq!((err.span.line, err.span.col), (1, 24), "{mode}: {err}");
+    }
+
+    // 6. Single-value `columns="space.missing"` and multi-value `columns="2 space.missing"`
+    //    both report `forma-unknown-token` quoting the authored literal.
+    let cols_src = "component App\n  view\n    column\n      view columns=\"space.missing\"\n      view columns=\"2 space.missing\"\n";
+    let path = app(
+        "columns-missing",
+        &[("app.forma", DESIGN), ("app.contract", cols_src)],
+    );
+    let errors = contract::compile_path_all(&path, false)
+        .err()
+        .expect("refused");
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert_eq!(errors[0].id, "forma-unknown-token", "{errors:#?}");
+    assert_eq!(
+        (errors[0].span.line, errors[0].span.col),
+        (4, 20),
+        "{errors:#?}"
+    );
+    assert_eq!(errors[1].id, "forma-unknown-token", "{errors:#?}");
+    assert!(
+        errors[1].message.contains("columns=\"2 space.missing\""),
+        "{errors:#?}"
+    );
 }

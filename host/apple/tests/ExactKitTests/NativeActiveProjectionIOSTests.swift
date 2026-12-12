@@ -73,7 +73,8 @@ extension NavigationBarIOSTests {
         p.apply(wireBatch([
             ["op": "create", "id": 900001, "kind": "text", "props": ["text": "Go"], "style": [:]],
             ["op": "children", "id": source.id, "ids": [900001]],
-            ["op": "style", "id": source.id, "style": ["press_color": [0, 0, 255, 255]]],
+            // `transition="opacity 100ms"` on the button: who times the colour is no pressed value of its own.
+            ["op": "style", "id": source.id, "style": ["press_color": [0, 0, 255, 255], "press_timing": [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0]]]],
         ]))
         p.navigationHost.prepareRoutes([controller], in: nav)
         let item = try XCTUnwrap(controller.barItemsMade[source.id]?.bar)

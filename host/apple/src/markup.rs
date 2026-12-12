@@ -98,11 +98,19 @@ pub fn atoms(kinds: *const u8, kinds_len: usize, faces: *const u8, faces_len: us
     handle
 }
 
-/// The atoms behind `handle`; none for zero or a freed handle.
-fn atoms_of(handle: u64) -> std::rc::Rc<exact_markdown::Atoms> {
-    ATOMS
-        .with_borrow(|held| held.get(&handle).cloned())
-        .unwrap_or_default()
+/// High-bit flag OR'd into an atom handle to request literal-source atom
+/// matching (without Markdown parsing, LLP 1045.000).
+const PLAIN_ATOMS_FLAG: u64 = 1 << 63;
+
+/// The atoms behind `handle` and whether the caller asked for literal-source
+/// matching without Markdown parsing; none for zero or a freed handle.
+fn atoms_of(handle: u64) -> (std::rc::Rc<exact_markdown::Atoms>, bool) {
+    let plain = handle & PLAIN_ATOMS_FLAG != 0;
+    let raw = handle & !PLAIN_ATOMS_FLAG;
+    let atoms = ATOMS
+        .with_borrow(|held| held.get(&raw).cloned())
+        .unwrap_or_default();
+    (atoms, plain)
 }
 
 /// A face's `color` or `backgroundColor` (LLP 1045.000 D2), as the runner
@@ -122,6 +130,26 @@ fn face_paint(text: &str) -> serde_json::Value {
             serde_json::from_str(&wire).ok()
         })
         .unwrap_or_default()
+}
+
+/// Register the Markdown and inline-atom text reader with `exact-kernel` so
+/// `read_runs`, `spoken_runs`, and `press_face` match the paragraph's pieces.
+pub(crate) fn link_reader() {
+    exact_kernel::text::link_markup_reader(read_markup);
+}
+
+fn read_markup(source: &str, markdown: bool, kinds: &str, faces: &str, spoken: bool) -> String {
+    let atoms = exact_markdown::Atoms::parse(kinds, faces);
+    let pieces = if markdown {
+        exact_markdown::pieces_with(source, &atoms)
+    } else {
+        exact_markdown::atom_pieces(source, &atoms)
+    };
+    if spoken {
+        exact_markdown::spoken(&pieces)
+    } else {
+        pieces.iter().map(|p| p.text.as_str()).collect()
+    }
 }
 
 /// Expand `len` bytes of Markdown at `text`, with the atoms behind
@@ -144,13 +172,18 @@ pub fn pieces(
     let Some(source) = slice(text, len).and_then(|b| std::str::from_utf8(b).ok()) else {
         return 0;
     };
-    let pieces = exact_markdown::pieces_with(source, &atoms_of(atoms));
+    let (atoms, plain) = atoms_of(atoms);
+    let pieces = if plain {
+        exact_markdown::atom_pieces(source, &atoms)
+    } else {
+        exact_markdown::pieces_with(source, &atoms)
+    };
     let details: Vec<String> = pieces
         .iter()
         .map(|p| match (&p.atom, p.source) {
             (Some(a), Some(range)) => serde_json::json!({
                 "kind": a.kind, "icon": a.icon, "title": a.title, "href": a.href, "source": a.source,
-                "role": if a.role == exact_markdown::AtomRole::Link { "link" } else { "button" },
+                "role": a.role.as_str(),
                 "start": range.start, "end": range.end,
                 "color": face_paint(&a.color), "background": face_paint(&a.background_color),
                 "direction": a.direction, "ariaLabel": a.aria_label,
@@ -254,8 +287,12 @@ pub fn style(
     };
     let reveal = (sel_start != u32::MAX).then(|| exact_markdown::Range::new(sel_start, sel_end));
     // One parse for both: the styling, and the link syntax in it.
-    let atoms = atoms_of(atoms);
-    let styled = exact_markdown::style_with(source, reveal, &atoms);
+    let (atoms, plain) = atoms_of(atoms);
+    let styled = if plain {
+        exact_markdown::style_atoms(source, &atoms)
+    } else {
+        exact_markdown::style_with(source, reveal, &atoms)
+    };
     let mut json = exact_markdown::wire::styled(&styled);
     // The document is one object: its closing brace makes room for `l`.
     json.pop();
@@ -309,11 +346,7 @@ pub fn style(
         .map(|a| {
             let kind = &atoms.kinds[a.kind];
             let face = atoms.face(&a.source).cloned().unwrap_or_default();
-            let role = if kind.role == exact_markdown::AtomRole::Link {
-                "link"
-            } else {
-                "button"
-            };
+            let role = kind.role.as_str();
             serde_json::json!([
                 a.range.start,
                 a.range.end,
@@ -432,15 +465,14 @@ pub fn selection(
     let Some(source) = text_input(text, len, out, count) else {
         return 0;
     };
-    hold_json(
-        exact_markdown::wire::selection_with(
-            source,
-            exact_markdown::Range::new(start, end),
-            &atoms_of(atoms),
-        ),
-        out,
-        count,
-    )
+    let (atoms, plain) = atoms_of(atoms);
+    let range = exact_markdown::Range::new(start, end);
+    let json = if plain {
+        exact_markdown::wire::selection_atoms(source, range, &atoms)
+    } else {
+        exact_markdown::wire::selection_with(source, range, &atoms)
+    };
+    hold_json(json, out, count)
 }
 
 /// Copy the UTF-16 range `start..end` of Markdown as plain UTF-8 text, each
@@ -462,11 +494,18 @@ pub fn plain(
     let Some(source) = text_input(text, len, out, count) else {
         return 0;
     };
-    let atoms = atoms_of(atoms);
-    let text = if spoken {
-        exact_markdown::spoken(&exact_markdown::pieces_with(source, &atoms))
-    } else {
-        exact_markdown::plain_range(source, exact_markdown::Range::new(start, end), &atoms)
+    let (atoms, plain_mode) = atoms_of(atoms);
+    let text = match (plain_mode, spoken) {
+        (true, true) => exact_markdown::spoken(&exact_markdown::atom_pieces(source, &atoms)),
+        (true, false) => exact_markdown::plain_atoms_range(
+            source,
+            exact_markdown::Range::new(start, end),
+            &atoms,
+        ),
+        (false, true) => exact_markdown::spoken(&exact_markdown::pieces_with(source, &atoms)),
+        (false, false) => {
+            exact_markdown::plain_range(source, exact_markdown::Range::new(start, end), &atoms)
+        }
     };
     hold_json(text, out, count)
 }
@@ -486,10 +525,13 @@ pub fn auto(
     let Some(source) = text_input(text, len, out, count) else {
         return 0;
     };
-    let digits = exact_markdown_editor::auto_directions(source, &atoms_of(atoms))
-        .into_iter()
-        .map(|d| char::from(b'0' + d))
-        .collect();
+    let (atoms, plain) = atoms_of(atoms);
+    let dirs = if plain {
+        exact_markdown_editor::auto_directions_atoms(source, &atoms)
+    } else {
+        exact_markdown_editor::auto_directions(source, &atoms)
+    };
+    let digits = dirs.into_iter().map(|d| char::from(b'0' + d)).collect();
     hold_json(digits, out, count)
 }
 
@@ -498,9 +540,10 @@ pub fn free(handle: u64) {
     // A handle freed from a thread's own destructors at its exit (the
     // atoms' per-thread cache) may find these tables already gone, and
     // with them everything there was to free.
+    let raw = handle & !PLAIN_ATOMS_FLAG;
     let _ = STYLES.try_with(|held| held.borrow_mut().remove(&handle));
     let _ = HELD.try_with(|held| held.borrow_mut().remove(&handle));
-    let _ = ATOMS.try_with(|held| held.borrow_mut().remove(&handle));
+    let _ = ATOMS.try_with(|held| held.borrow_mut().remove(&raw));
 }
 
 /// Export the markup seam from the application's static archive.
@@ -944,5 +987,157 @@ mod tests {
                 [line4, line4 + 5, 0, line4 + 5],
             ])
         );
+    }
+
+    /// LLP 1045.000: OR'ing `PLAIN_ATOMS_FLAG` into an atom handle switches
+    /// `pieces`, `style`, `selection`, `plain`, and `auto` to literal-source
+    /// atom matching without adding C ABI exports.
+    #[test]
+    fn plain_atoms_flag_keeps_markdown_literal_across_every_entrypoint() {
+        let kinds = r#"[{"name":"mention","prefix":"@"},{"name":"cite","link":"t3-citation:"}]"#;
+        let faces = r#"[{"source":"@ada","label":"Ada","icon":"","title":"Mention","ariaLabel":"Ada Lovelace"},{"source":"[q](t3-citation:1)","label":"Quote","icon":"","title":"T"}]"#;
+        let handle = atoms(kinds.as_ptr(), kinds.len(), faces.as_ptr(), faces.len());
+        let plain_handle = handle | PLAIN_ATOMS_FLAG;
+        let source = "🐈 *word* @ada [q](t3-citation:1) [site](/x)\n- [ ] task";
+        let utf16_of = |needle: &str| {
+            let start = source[..source.find(needle).unwrap()]
+                .encode_utf16()
+                .count() as u32;
+            (start, start + needle.encode_utf16().count() as u32)
+        };
+        let (a_start, a_end) = utf16_of("@ada");
+        let (c_start, c_end) = utf16_of("[q](t3-citation:1)");
+        let read = |p: *const u8, n: usize| unsafe {
+            std::str::from_utf8(std::slice::from_raw_parts(p, n))
+                .unwrap()
+                .to_string()
+        };
+        let (mut out, mut count) = (std::ptr::null(), 0usize);
+
+        // `style`: only `a` is populated; Markdown syntax (`s`, `h`, `r`, `l`, `t`) stays empty.
+        let styled = style(
+            source.as_ptr(),
+            source.len(),
+            plain_handle,
+            0,
+            0,
+            &mut out,
+            &mut count,
+        );
+        let value: serde_json::Value = serde_json::from_str(&read(out, count)).unwrap();
+        free(styled);
+        for key in ["p", "s", "h", "r", "l", "t"] {
+            assert_eq!(value[key], serde_json::json!([]), "{key}: {value}");
+        }
+        assert_eq!(value["a"].as_array().unwrap().len(), 2, "{value}");
+        assert_eq!(value["a"][0][0], a_start);
+        assert_eq!(value["a"][0][1], a_end);
+        assert_eq!(value["a"][0][3], "Ada");
+        assert_eq!(value["a"][0][11], "Ada Lovelace");
+        assert_eq!(value["a"][1][0], c_start);
+        assert_eq!(value["a"][1][1], c_end);
+        assert_eq!(value["a"][1][7], "t3-citation:1");
+
+        // `pieces`: Markdown syntax stays literal with normal styling; atoms carry detail JSON.
+        let (mut flat, mut n) = (std::ptr::null(), 0usize);
+        let expanded = pieces(
+            source.as_ptr(),
+            source.len(),
+            plain_handle,
+            &mut flat,
+            &mut n,
+        );
+        let slice = unsafe { std::slice::from_raw_parts(flat, n) };
+        let joined: String = slice.iter().map(|p| read(p.text, p.len)).collect();
+        assert_eq!(joined, "🐈 *word* Ada Quote [site](/x)\n- [ ] task");
+        assert!(slice
+            .iter()
+            .all(|p| p.italic == 0 && p.mono == 0 && p.strike == 0 && p.href.is_null()));
+        assert_eq!(slice.iter().filter(|p| !p.atom.is_null()).count(), 2);
+        free(expanded);
+
+        // `selection`: all format commands unavailable; exact atom sets `atom` and `link`.
+        let sel = selection(
+            source.as_ptr(),
+            source.len(),
+            plain_handle,
+            c_start,
+            c_end,
+            &mut out,
+            &mut count,
+        );
+        let sel_json: serde_json::Value = serde_json::from_str(&read(out, count)).unwrap();
+        free(sel);
+        assert_eq!(sel_json["atom"], "[q](t3-citation:1)");
+        assert_eq!(sel_json["link"], "t3-citation:1");
+        assert!(sel_json["unavailable"]
+            .as_str()
+            .unwrap()
+            .split(' ')
+            .any(|c| c == "bold"));
+        assert!(sel_json["unavailable"]
+            .as_str()
+            .unwrap()
+            .split(' ')
+            .any(|c| c == "newline"));
+
+        // `plain`: Copy Plain Text keeps `*word*` literal and replaces atoms with labels;
+        // spoken uses `ariaLabel` when set.
+        let copied = plain(
+            source.as_ptr(),
+            source.len(),
+            plain_handle,
+            false,
+            0,
+            u32::MAX,
+            &mut out,
+            &mut count,
+        );
+        assert_eq!(
+            read(out, count),
+            "🐈 *word* Ada Quote [site](/x)\n- [ ] task"
+        );
+        free(copied);
+        let spoken = plain(
+            source.as_ptr(),
+            source.len(),
+            plain_handle,
+            true,
+            0,
+            u32::MAX,
+            &mut out,
+            &mut count,
+        );
+        assert_eq!(
+            read(out, count),
+            "🐈 *word* Ada Lovelace Quote [site](/x)\n- [ ] task"
+        );
+        free(spoken);
+
+        // `auto`: skips atom tokens, reads literal line text.
+        let rtl_source = "@ada שלום\n*hello*";
+        let dirs = auto(
+            rtl_source.as_ptr(),
+            rtl_source.len(),
+            plain_handle,
+            &mut out,
+            &mut count,
+        );
+        assert_eq!(read(out, count), "21");
+        free(dirs);
+
+        // Freeing the flagged handle releases the underlying table entry.
+        free(plain_handle);
+        let after = style(
+            source.as_ptr(),
+            source.len(),
+            plain_handle,
+            0,
+            0,
+            &mut out,
+            &mut count,
+        );
+        assert!(read(out, count).ends_with(r#""a":[]}"#));
+        free(after);
     }
 }

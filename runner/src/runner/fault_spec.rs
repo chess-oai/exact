@@ -144,19 +144,12 @@ pub(super) fn table_spec(entries: &[Fault]) -> String {
         .collect()
 }
 
-pub(super) fn table_fits(entries: &[Fault]) -> Result<(), String> {
-    table_fits_extra(entries, 0)
-}
-
-pub(super) fn table_fits_extra(entries: &[Fault], extra_bytes: usize) -> Result<(), String> {
+pub(super) fn table_bytes(entries: &[Fault]) -> usize {
     // Both cumulative counts can grow while the table must remain reloadable.
     let growth: usize = entries
         .iter()
         .map(|f| 20 - f.hits.to_string().len() - f.failure_hits.to_string().len())
         .sum();
-    if !entries.iter().any(Fault::has_payload) {
-        return Ok(());
-    }
     let rust_len = table_spec(entries).len();
     // Check the browser carrier's `JSON.stringify` encoding separately from the
     // reload wire: ECMA-262 expands numbers like `1e20` while the wire keeps `-0.0`.
@@ -172,12 +165,18 @@ pub(super) fn table_fits_extra(entries: &[Fault], extra_bytes: usize) -> Result<
         });
     debug_assert!(rust_len >= wire_answers);
     let browser_len = (rust_len - wire_answers).saturating_add(js_answers);
-    if rust_len
-        .max(browser_len)
-        .saturating_add(growth)
-        .saturating_add(extra_bytes)
-        > 65536
-    {
+    rust_len.max(browser_len).saturating_add(growth)
+}
+
+pub(super) fn table_fits(entries: &[Fault]) -> Result<(), String> {
+    table_fits_extra(entries, 0)
+}
+
+pub(super) fn table_fits_extra(entries: &[Fault], extra_bytes: usize) -> Result<(), String> {
+    if !entries.iter().any(Fault::has_payload) {
+        return Ok(());
+    }
+    if table_bytes(entries).saturating_add(extra_bytes) > 65536 {
         return Err("answer fetch: launch fixtures exceed 64 KiB".into());
     }
     Ok(())

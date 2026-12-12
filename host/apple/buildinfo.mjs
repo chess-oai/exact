@@ -7,7 +7,7 @@
 // into the binary, for a normal build and an `--archive` alike. Every key is
 // optional.
 import { spawnSync } from './toolchain.mjs';
-import { closeSync, existsSync, openSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { basename, dirname, isAbsolute, normalize, relative, resolve, sep } from 'node:path';
 import { pkcs12Fingerprint } from './devices.mjs';
@@ -69,6 +69,10 @@ const sdkOf = (sdk) => once(`sdk ${sdk}`, () => tool('xcrun', ['--sdk', sdk, '--
  * environment, an installed iOS one, keeps what its build said. */
 const sdkName = (sdk) => typeof sdk === 'string' && sdk ? basename(sdk) : null;
 const toPosix = (p) => (sep === '/' ? p : p.split(sep).join('/'));
+const asPortableRel = (rel) => {
+  const posix = toPosix(rel);
+  return /^[A-Za-z]:[\\/]/.test(posix) ? `./${posix}` : posix;
+};
 const isWithin = (rel) => Boolean(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 const isAbsolutePath = (value) => typeof value === 'string' && (isAbsolute(value.trim()) || /^(\/|\\\\|[A-Za-z]:[\\/])/.test(value.trim()));
 const isLocalFileUrl = (value) => typeof value === 'string' && /^file:/i.test(value.trim());
@@ -140,11 +144,23 @@ export const receiptTimestamps = (env = process.env, now = new Date(), uptimeSec
 // Driver-only build evidence dropped from shipped receipts because it carries host paths.
 const RECEIPT_EVIDENCE = new Set(['linkedPlan', 'linkedInputs', 'watchedDirectories', 'optionalInputs', 'typescriptSources', 'settings', 'rust', 'sourceInputs', 'androidOut']);
 
-function contractBases(appDir) {
+function watchEntryName(appDir) {
+  if (!appDir) return 'watch.contract';
+  try {
+    const manifest = parseJson(readFileSync(resolve(appDir, 'app.json'), 'utf8'));
+    const source = manifest?.watch?.source;
+    if (typeof source === 'string' && source) return source;
+  } catch { /* absent or unreadable app.json */ }
+  return 'watch.contract';
+}
+
+function contractBases(appDir, entries = ['app.contract']) {
   if (!appDir) return [];
   const tryReal = (p) => { try { return realpathSync(p); } catch { return null; } };
-  const entry = tryReal(resolve(appDir, 'app.contract'));
-  return [...new Set([entry && dirname(entry), tryReal(appDir), resolve(appDir)].filter(Boolean))];
+  const entryDirs = entries
+    .map((name) => (name ? tryReal(resolve(appDir, name)) : null))
+    .map((p) => (p ? dirname(p) : null));
+  return [...new Set([...entryDirs, tryReal(appDir), resolve(appDir)].filter(Boolean))];
 }
 
 function stripContractPath(file, bases, appDir, names) {
@@ -152,9 +168,10 @@ function stripContractPath(file, bases, appDir, names) {
   const named = (key) => (names && Object.hasOwn(names, key) && isPortablePath(names[key]) ? names[key] : null);
   const direct = named(file);
   if (direct) return direct;
-  if (!appDir && !isAbsolute(file)) {
+  if (!appDir) {
+    if (isAbsolutePath(file)) return basename(file.replace(/\\/g, '/'));
     const norm = normalize(file);
-    return isWithin(norm) && norm !== '.' ? toPosix(norm) : basename(file);
+    return isWithin(norm) && norm !== '.' ? asPortableRel(norm) : basename(file);
   }
   const abs = isAbsolute(file) ? resolve(file) : resolve(appDir, file);
   const targets = [];
@@ -163,10 +180,10 @@ function stripContractPath(file, bases, appDir, names) {
   for (const target of targets) { const mapped = named(target); if (mapped) return mapped; }
   // Preserve a symlinked package's logical `.../node_modules/...` installation path inside the app root.
   const logicalModules = bases.map((base) => relative(base, abs)).filter((rel) => isWithin(rel) && toPosix(rel).split('/').includes('node_modules'));
-  if (logicalModules.length) return toPosix(logicalModules.reduce((a, b) => (b.length < a.length ? b : a)));
+  if (logicalModules.length) return asPortableRel(logicalModules.reduce((a, b) => (b.length < a.length ? b : a)));
   for (const target of targets) {
     const rels = bases.map((base) => relative(base, target)).filter(isWithin);
-    if (rels.length) return toPosix(rels.reduce((a, b) => (b.length < a.length ? b : a)));
+    if (rels.length) return asPortableRel(rels.reduce((a, b) => (b.length < a.length ? b : a)));
   }
   return basename(file);
 }
@@ -206,8 +223,13 @@ export const shippedReceipt = (text, appDir = null, { env = process.env, identit
   delete whole.identityKind;
   const build = Object.fromEntries(Object.entries(whole.build ?? {}).filter(([key]) => !RECEIPT_EVIDENCE.has(key)));
   if (build.graph && typeof build.graph === 'object') {
-    const { contractSourceNames, watchContractSourceNames, ...graph } = build.graph, bases = contractBases(appDir);
-    for (const [key, names] of [['contractSources', contractSourceNames], ['watchContractSources', watchContractSourceNames]]) {
+    const { contractSourceNames, watchContractSourceNames, ...graph } = build.graph;
+    const appBases = contractBases(appDir, ['app.contract']);
+    const watchBases = contractBases(appDir, [watchEntryName(appDir), 'app.contract']);
+    for (const [key, names, bases] of [
+      ['contractSources', contractSourceNames, appBases],
+      ['watchContractSources', watchContractSourceNames, watchBases],
+    ]) {
       if (Array.isArray(graph[key])) graph[key] = graph[key].map((file) => stripContractPath(file, bases, appDir, names));
     }
     build.graph = graph;

@@ -1,4 +1,4 @@
-use super::{create_in, CREATE_ATTEMPTS};
+use super::{create_in, remove_owned, sweep_stale_in, CREATE_ATTEMPTS, SWEEP_REMOVE_LIMIT};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -106,7 +106,8 @@ fn assert_not_reentered(temp: &Path, home: &Path) {
     let fresh = create_in(temp, pid.parse().unwrap(), || {
         Ok(candidates.next().unwrap())
     })
-    .unwrap();
+    .unwrap()
+    .path;
     assert_ne!(fresh, home);
     assert!(fs::read_dir(&fresh).unwrap().next().is_none());
     assert_eq!(fs::read(stale).unwrap(), b"previous drive");
@@ -229,6 +230,55 @@ fn run_uncreatable_temp(case: &std::ffi::OsStr, temp: &Path, base: &Path) -> i32
             open_err.contains(expected_home_errno) && !open_err.contains("unsupported:"),
             "{open_err}"
         );
+        // execPath("path:sh") must compare fs.write grants against the candidate path
+        // instead of rejecting the shell due to the scratch-home creation error.
+        let (wake, woke) = std::sync::mpsc::channel();
+        let proc_core = crate::Core::start(
+            None,
+            "process.spawn path:sh\nfs.write home:/work\nfs.write screenshots:/",
+            Box::new(move || {
+                let _ = wake.send(());
+            }),
+        );
+        proc_core.allow_processes();
+        let ask = serde_json::json!({ "kind": "execPath", "program": "path:sh" });
+        let mut request =
+            exact_runner::Request::process(ask.to_string().into_bytes(), false, 1 << 20);
+        request.reach.origin = exact_runner::CallOrigin::App;
+        proc_core
+            .run(
+                exact_runner::RequestOut {
+                    completion: None,
+                    class: exact_runner::RequestClass::Ordered,
+                    ticket: 1,
+                    target: "server".into(),
+                    request,
+                    forced: false,
+                },
+                None,
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let outcome = loop {
+            proc_core.begin_pump();
+            if let Some((_, outcome, _)) = proc_core.drain().pop() {
+                break outcome;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "execPath timed out");
+            let _ = woke.recv_timeout(left);
+        };
+        let exact_runner::Outcome::Response(response) = outcome else {
+            panic!("execPath failed: {outcome:?}");
+        };
+        let resolved: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(
+            resolved["path"]
+                .as_str()
+                .is_some_and(|p| p.starts_with('/')),
+            "expected resolved shell path, got {resolved}"
+        );
+        drop(proc_core);
     }
     #[cfg(windows)]
     {
@@ -331,7 +381,12 @@ fn run_drive(case: &std::ffi::OsStr, base: &Path) -> i32 {
     fs::write(previous, b"previous drive").unwrap();
     fs::write(base.join("old-name"), &old_name).unwrap();
     let core = drive_core(&temp);
+    // On Unix, keep short TMPDIR symlink aliases unexpanded so fixtures under
+    // a near-PATH_MAX target do not fail with ENAMETOOLONG.
+    #[cfg(windows)]
     let home = drive_home(&core).canonicalize().unwrap();
+    #[cfg(not(windows))]
+    let home = drive_home(&core);
     if case == "supplied" {
         assert_eq!(home, base.join("supplied"));
     } else {
@@ -412,7 +467,10 @@ fn scratch_home_is_fresh_and_removed_at_exit() {
     ];
     for &(case, expected) in cases {
         let base = TestDir::new();
+        #[cfg(windows)]
         let fixture = base.0.canonicalize().unwrap();
+        #[cfg(not(windows))]
+        let fixture = base.0.clone();
         let temp = fixture.join("temp");
         #[cfg(target_os = "linux")]
         let mut near_max_deep = None;
@@ -492,6 +550,12 @@ fn scratch_home_is_fresh_and_removed_at_exit() {
             .env_remove("EXACT_AGENT_PROCESS")
             .env_remove("EXACT_AGENT_LOGIN_ENV")
             .env("TMPDIR", &child_temp);
+        #[cfg(unix)]
+        if case == "uncreatable-temp" || case == "untraversable-temp" {
+            drive
+                .env("EXACT_AGENT_PROCESS", "path:sh=real")
+                .env("EXACT_AGENT_LOGIN_ENV", "PATH=/bin:/usr/bin");
+        }
         #[cfg(target_os = "linux")]
         if case == "near-path-max-temp" {
             drive
@@ -560,12 +624,16 @@ fn scratch_home_retries_collisions_for_the_same_pid() {
     fs::write(&screenshot, b"previous drive").unwrap();
 
     let mut first_nonces = [0, 1].into_iter();
-    let first = create_in(&base.0, pid, || Ok(first_nonces.next().unwrap())).unwrap();
+    let first = create_in(&base.0, pid, || Ok(first_nonces.next().unwrap()))
+        .unwrap()
+        .path;
     assert!(fs::read_dir(&first).unwrap().next().is_none());
     fs::write(first.join("Screenshot.png"), b"first drive").unwrap();
 
     let mut second_nonces = [1, 2].into_iter();
-    let second = create_in(&base.0, pid, || Ok(second_nonces.next().unwrap())).unwrap();
+    let second = create_in(&base.0, pid, || Ok(second_nonces.next().unwrap()))
+        .unwrap()
+        .path;
     assert_ne!(first, second);
     assert!(fs::read_dir(&second).unwrap().next().is_none());
 
@@ -586,7 +654,7 @@ fn scratch_home_retries_collisions_for_the_same_pid() {
 
     // Missing temporary parent directories are created before the leaf home.
     let nested = base.0.join("missing/temp");
-    let created = create_in(&nested, pid, || Ok(3)).unwrap();
+    let created = create_in(&nested, pid, || Ok(3)).unwrap().path;
     #[cfg(unix)]
     assert_eq!(created.parent(), Some(nested.as_path()));
     #[cfg(windows)]
@@ -675,7 +743,7 @@ fn scratch_home_leaves_room_for_a_unix_socket() {
     let parent = TestDir::create(temp.join(format!("{uuid}-{}", "x".repeat(padding))));
     assert_eq!(parent.0.as_os_str().len(), 66);
     let pid = 1_234_567;
-    let home = create_in(&parent.0, pid, || Ok(u64::MAX)).unwrap();
+    let home = create_in(&parent.0, pid, || Ok(u64::MAX)).unwrap().path;
     assert!(home.file_name().unwrap().len() <= format!("exact-agent-home-{pid}").len());
     let socket = home.join("agent.sock");
     assert!(socket.as_os_str().len() <= 103);
@@ -689,7 +757,7 @@ fn scratch_home_leaves_room_for_a_unix_socket() {
     let alias = TempLink(temp.join(format!("{uuid}-{}", "y".repeat(alias_padding))));
     assert_eq!(alias.0.as_os_str().len(), 63);
     std::os::unix::fs::symlink(&deep, &alias.0).unwrap();
-    let aliased_home = create_in(&alias.0, pid, || Ok(u64::MAX)).unwrap();
+    let aliased_home = create_in(&alias.0, pid, || Ok(u64::MAX)).unwrap().path;
     assert_eq!(aliased_home.parent(), Some(alias.0.as_path()));
     let aliased_canonical = aliased_home.canonicalize().unwrap();
     assert_eq!(
@@ -713,7 +781,9 @@ fn scratch_home_leaves_room_for_a_unix_socket() {
         let near_max = build_near_path_max_dir(&parent.0);
         let near_max_alias = TempLink(temp.join(format!("{uuid}-z")));
         std::os::unix::fs::symlink(&near_max, &near_max_alias.0).unwrap();
-        let near_max_home = create_in(&near_max_alias.0, pid, || Ok(u64::MAX)).unwrap();
+        let near_max_home = create_in(&near_max_alias.0, pid, || Ok(u64::MAX))
+            .unwrap()
+            .path;
         assert_eq!(near_max_home.parent(), Some(near_max_alias.0.as_path()));
         let near_max_leaf = near_max_home.file_name().unwrap().to_owned();
         assert!(
@@ -736,5 +806,94 @@ fn scratch_home_leaves_room_for_a_unix_socket() {
         fs::remove_dir_all(&near_max_home).unwrap();
         assert!(fs::read_dir(&near_max).unwrap().next().is_none());
         assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn scratch_home_removal_skips_renamed_and_replaced_directory() {
+    let base = TestDir::new();
+    let pid = 424_242;
+    let created = create_in(&base.0, pid, || Ok(0xabc)).unwrap();
+    assert!(created.id.is_some());
+
+    // Without recorded identity ownership cannot be proved, so removal is skipped.
+    let sentinel = created.path.join("sentinel.txt");
+    fs::write(&sentinel, b"mine").unwrap();
+    remove_owned(&created.path, None).unwrap();
+    assert_eq!(fs::read(&sentinel).unwrap(), b"mine");
+
+    // Rename the real home aside and create a replacement directory at its old path.
+    let moved = base.0.join("moved-away");
+    fs::rename(&created.path, &moved).unwrap();
+    fs::create_dir(&created.path).unwrap();
+    let replacement = created.path.join("keep.txt");
+    fs::write(&replacement, b"replacement").unwrap();
+
+    remove_owned(&created.path, created.id).unwrap();
+    assert_eq!(fs::read(&replacement).unwrap(), b"replacement");
+    assert_eq!(fs::read(moved.join("sentinel.txt")).unwrap(), b"mine");
+
+    // Removing the genuine directory with its matching identity succeeds.
+    remove_owned(&moved, created.id).unwrap();
+    assert_missing(&moved);
+}
+
+#[test]
+fn stale_scratch_home_sweep_removes_only_dead_homes_within_bound() {
+    let base = TestDir::new();
+    let current_pid = 100;
+    let live_pid = 200;
+    let dead_pid = 300;
+
+    let mine = create_in(&base.0, current_pid, || Ok(1)).unwrap().path;
+    let live = create_in(&base.0, live_pid, || Ok(2)).unwrap().path;
+    let unrelated = base.0.join("eh-t-keep");
+    fs::create_dir(&unrelated).unwrap();
+    let legacy = base.0.join(format!("exact-agent-home-{dead_pid}"));
+    fs::create_dir(&legacy).unwrap();
+    let plain_file = base.0.join(format!("eh-{dead_pid}-00000000000ff"));
+    fs::write(&plain_file, b"not a dir").unwrap();
+
+    #[cfg(unix)]
+    let (link_target, link_entry) = {
+        let target = base.0.join("link-target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("precious.txt"), b"keep").unwrap();
+        let link = base.0.join(format!("eh-{dead_pid}-00000000000fe"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        (target, link)
+    };
+
+    let total_dead = SWEEP_REMOVE_LIMIT + 4;
+    let mut dead_homes = Vec::new();
+    for i in 0..total_dead {
+        let dir = create_in(&base.0, dead_pid, || Ok(0x10 + i as u64))
+            .unwrap()
+            .path;
+        fs::write(dir.join("stale.txt"), b"old").unwrap();
+        dead_homes.push(dir);
+    }
+
+    let first_removed = sweep_stale_in(&base.0, current_pid, |pid| pid == live_pid);
+    assert_eq!(first_removed, SWEEP_REMOVE_LIMIT);
+    assert!(mine.is_dir());
+    assert!(live.is_dir());
+    assert!(unrelated.is_dir());
+    assert!(legacy.is_dir());
+    assert_eq!(fs::read(&plain_file).unwrap(), b"not a dir");
+    #[cfg(unix)]
+    {
+        assert!(link_entry
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(link_target.join("precious.txt")).unwrap(), b"keep");
+    }
+
+    let remaining_removed = sweep_stale_in(&base.0, current_pid, |pid| pid == live_pid);
+    assert_eq!(remaining_removed, total_dead - SWEEP_REMOVE_LIMIT);
+    for dir in &dead_homes {
+        assert_missing(dir);
     }
 }

@@ -125,7 +125,7 @@ test("the lane runs the game scaffold's standing tests, the cheap ones apart fro
 
 test('the semantics run as four gated checks, and only a finished run is an outcome', () => {
   const steps = checks('new', 'old', { lane: [], glue: [] });
-  expect(steps.filter(step => step[3]).map(([name]) => name)).toEqual(['lean', 'vm-extract', 'difftest', 'difftest-js']);
+  expect(steps.filter(step => step[3]?.inputs).map(([name]) => name)).toEqual(['lean', 'vm-extract', 'difftest', 'difftest-js']);
   const byName = Object.fromEntries(semanticsChecks({ HOME: '/h', PATH: '/p', EXACT_AGENT: '1' }).map(s => [s[0], s]));
   expect(byName.difftest[3].env).toEqual({ HOME: '/h', PATH: '/h/.elan/bin:/p', HERMES_LEAN_SYS_OFFLINE: '1', DIFFTEST_CACHE: '1' });
   expect(byName['difftest-js'][2][1]).toContain('--js-only');

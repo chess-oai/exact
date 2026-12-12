@@ -10,7 +10,7 @@
 use super::{path, WALKS};
 use crate::LowerError;
 use contract_checking::{Checking, View};
-use contract_syntax::{Expr, FnDecl};
+use contract_syntax::{Binds, Expr, FnDecl};
 use contract_types::{infer, Shapes, Ty};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -108,6 +108,9 @@ impl Own<'_> {
     /// The walks `e` makes of a list in `rows` (each enclosing `for`'s list
     /// as written, and the name it starts from).
     fn expr(&mut self, e: &Expr, rows: &[(String, String)]) {
+        if rows.is_empty() {
+            return;
+        }
         for (receiver, how) in self.fns.walked(e, DEPTH) {
             let Some((list, _)) = path(receiver) else {
                 continue;
@@ -129,8 +132,11 @@ impl Own<'_> {
             }
         }
         for (x, binds) in e.scoped_operands() {
-            let binds: Vec<&str> = binds.iter().collect();
-            self.expr(x, &without(rows, &binds));
+            if binds.is_empty() {
+                self.expr(x, rows);
+            } else {
+                self.expr(x, &without(rows, binds));
+            }
         }
     }
 
@@ -138,11 +144,10 @@ impl Own<'_> {
         let shapes = self.shapes;
         let declared = self.declared.clone();
         for (node, _, rows) in view.scoped_with(Vec::<(String, String)>::new(), |node, scope, rows, binds| {
-            let names: Vec<_> = binds.iter().collect();
-            let mut inner = without(rows, &names);
+            let mut inner = without(rows, binds);
             if let Some((_, _, _, list, _)) = node.repetition() {
                 let records = matches!(infer(list, scope, shapes), Ok(Ty::List(t)) if matches!(*t, Ty::Record(ref n) if declared.contains(n.as_str())));
-                if let Some((list, root)) = path(list).filter(|(_, root)| records && !names.contains(root)) {
+                if let Some((list, root)) = path(list).filter(|(_, root)| records && !binds.contains(root)) {
                     inner.push((list, root.to_owned()));
                 }
             }
@@ -158,18 +163,15 @@ impl Own<'_> {
 }
 
 /// `rows` less the lists a name in `binds` now shadows.
-fn without(rows: &[(String, String)], binds: &[&str]) -> Vec<(String, String)> {
+fn without(rows: &[(String, String)], binds: Binds<'_>) -> Vec<(String, String)> {
     rows.iter()
-        .filter(|(_, root)| !binds.contains(&root.as_str()))
+        .filter(|(_, root)| !binds.contains(root))
         .cloned()
         .collect()
 }
 
 /// `lower-row-own-list`'s sites in the expanded root's view.
 pub(super) fn own_list(checking: &Checking<'_>) -> Vec<LowerError> {
-    let Some(_) = checking.declarations().next() else {
-        return Vec::new();
-    };
     pass(checking).out
 }
 
@@ -206,8 +208,9 @@ mod tests {
                 i - 1
             );
         }
-        src += "component App\n  view\n    column\n";
-        src += &"      text `${via4(1, 2)}`\n".repeat(2);
+        // The direct call outside a row should never ask about via1 at depth 3.
+        src += "shape Row\n  id: string\ncomponent App\n  state items = [Row(id=\"a\")]\n  view\n    column\n      text `${via1(1, 2)}`\n      for r in items key=r.id\n        column\n";
+        src += &"          text `${via4(1, 2)}`\n".repeat(2);
         let file = contract_syntax::parse(&src).unwrap();
         let checked = contract_types::check(&file, |_| false).unwrap();
         let checking = Checking::new(&checked);

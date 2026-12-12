@@ -1,12 +1,12 @@
 // The iOS simulator carrier (scripts/agent.mjs `open`): the bundle `build.mjs --ios` assembled, installed and launched
 // with the agent socket's path in its environment.
 import { exclusiveIOS, simulatorDisplay, refuseBackendOrigin } from './agent-launch.mjs';
-import { nativeBuild, planOverride, refuseBuild } from './agent-build.mjs';
+import { checkedApp, nativeBuild, planOverride, refuseBuild } from './agent-build.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { openTouches, iosTouchInput, realTap, springboard, withAccessibilityLock, withAccessibilityRuntime } from '../host/apple/touches.mjs';
 import { coreDeviceAvailable, coreDeviceTurn, foldTaken, hasSimulatorHinge, hingeHelper, partialFoldDisplay, rotateSimulator, simulatorTurns } from './duo/hinge.mjs';
 import { nativeKey } from './agent-keys.mjs';
@@ -28,6 +28,9 @@ import {
   simulatorLaunch,
   simulatorAppContainer,
   simulatorScreenshot,
+  simulatorTmpDir,
+  pruneStaleConsoleFifos,
+  removeConsoleFifos,
 } from '../host/apple/devices.mjs';
 import { appleExecutableName, resolveApp, scopeAppTarget } from './app.mjs';
 export const simulatorOrientation = name => simulatorTurns.some(turn => turn.scene === name);
@@ -52,7 +55,7 @@ export async function openIOS({
   onProcess,
 }) {
   const childEnv = { ...process.env, ...extra };
-  const a = scopeAppTarget(resolveApp(app), childEnv);
+  const a = scopeAppTarget(checkedApp('ios', app, childEnv.EXACT_BUILD_CHECKED, childEnv, { sample: hostFixture, bin }) ?? resolveApp(app), childEnv);
   // What the simulator gives the app (openIOSOwned); a marked setting there is the launch's (LLP 1153.002 D2).
   const launched = simulatorLaunch(extra);
   const built = nativeBuild('ios', a, {
@@ -63,11 +66,11 @@ export async function openIOS({
       built: bin,
     }),
     bundle = built.built;
-  if (!built.missing) refuseBackendOrigin(built, a);
+  if (!built.missing && !built.checked) refuseBackendOrigin(built, a);
   const id = hostFixture ? `${a.id}.host` : a.id;
   // An app's exact.mjs builds first instead, or bakes a plan-only edit to run on this build (agent-build.mjs,
   // LLP 1116.003).
-  const override = plan || Object.hasOwn(extra, 'EXACT_PLAN') || hostFixture ? null : planOverride('ios', a, built, undefined, childEnv);
+  const override = plan || Object.hasOwn(extra, 'EXACT_PLAN') || hostFixture ? null : planOverride('ios', a, built, undefined, childEnv, launched);
   if (override) plan = override.plan;
   else refuseBuild('ios', built, a, { sample: hostFixture });
   const dev = simulator(undefined, { app: id, dir: a.dir, cached: true, hint: '--sim <udid|name> (or EXACT_SIM)' });
@@ -169,6 +172,8 @@ async function openIOSOwned({ a, bundle, id, dev, plan, size, extra, session, ho
     if (selectedPlan) env.EXACT_PLAN = simulatorPlanPath(selectedPlan, resolve(dir, 'plan'));
     const childEnv = { ...process.env };
     for (const [k, v] of Object.entries(env)) childEnv[`SIMCTL_CHILD_${k}`] = v;
+    let fifoScope = { dataPath: dev.dataPath };
+    pruneStaleConsoleFifos(dev.udid, fifoScope);
     launch = simulatorConsole(
       () =>
         spawn(
@@ -178,6 +183,19 @@ async function openIOSOwned({ a, bundle, id, dev, plan, size, extra, session, ho
         ),
       hostLines,
       onProcess,
+      {
+        onClose: childPid => removeConsoleFifos(dev.udid, childPid, fifoScope),
+        onRetry: fifoPath => {
+          pruneStaleConsoleFifos(dev.udid, fifoScope);
+          if (fifoPath && isAbsolute(fifoPath)) {
+            const fifoDir = dirname(fifoPath);
+            if (fifoDir !== simulatorTmpDir(dev.udid, fifoScope)) {
+              fifoScope = { dir: fifoDir };
+              pruneStaleConsoleFifos(dev.udid, fifoScope);
+            }
+          }
+        },
+      },
     );
     // The app binds the socket once its first frame is applied: connect when it appears.
     const t = Date.now();
@@ -220,6 +238,10 @@ async function openIOSOwned({ a, bundle, id, dev, plan, size, extra, session, ho
   const lines = jsonLines(socket, socket, hostLines);
   const exited = new Promise(r =>
     socket.on('close', async () => {
+      if (!closing) {
+        forgetSimulator(dev.udid, { retryBoot: true });
+        for (const containerKey of appContainers.keys()) if (JSON.parse(containerKey)[0] === dev.udid) appContainers.delete(containerKey);
+      }
       const exit = closing ? null : await waitAtMost(launch.exited, 1000);
       lines.fail(
         closing
@@ -423,7 +445,7 @@ async function openIOSOwned({ a, bundle, id, dev, plan, size, extra, session, ho
                 : ['drop', 'dragenter', 'dragleave'].includes(kind)
                   ? await ask({ op: 'tap', id, [kind]: opts[kind], text: opts.text, url: opts.url, ...(opts.items ? { items: opts.items } : {}), ...(opts.at ? { at: opts.at } : {}) })
                   : kind === 'hover'
-                      ? await ask({ op: 'tap', id, hover: true })
+                      ? await ask({ op: 'tap', id, hover: true, ...(opts.at !== undefined ? { at: opts.at } : {}) })
                       : kind === 'press'
                         ? await ask({
                             op: 'tap',

@@ -66,13 +66,16 @@ extension NavigationBasicsIOSTests {
     func testADetachedTitlesMenuIsNotReopenedOnThePagesTerms() throws {
         let (session, _, view, interaction) = try titleMenu("title-detached")
         let p = session.presenter, menus = p.menus.context
-        _ = try configureTitle(session, view, interaction)
+        // Keep the configuration until the menu is read: UIKit keeps it while the press can still show the menu, and one
+        // freed before its menu shows ends that menu
+        let configuration = try configureTitle(session, view, interaction)
         let owner = try XCTUnwrap(menus.open), source = try node(session, "title-group")
         view.removeInteraction(interaction)
         try node(session, "header-chat").isHidden = false
         XCTAssertTrue(p.menus.eligible(source, contextMenu: true))
         XCTAssertNil(menus.menu(owner))
         XCTAssertNil(menus.lift(owner))
+        withExtendedLifetime(configuration) {}
     }
 
     func testATitleWithoutAPreviewRowLiftsItsAvatarAloneWhereItIs() throws {
@@ -234,7 +237,7 @@ extension NavigationBasicsIOSTests {
         titleView.update(group, title: "")
         titleView.layoutIfNeeded()
         XCTAssertEqual(titleView.accessibilityLabel, "Plugin Name", "empty heading falls back to aria-label for VoiceOver")
-        let avatarSize = try XCTUnwrap(group.avatar?.size)
+        let avatarSize = try XCTUnwrap(group.avatar?.size.width)
         XCTAssertEqual(titleView.intrinsicContentSize.width, avatarSize, accuracy: 0.5, "no 8 pt gap when the text stack is hidden")
         // Adding visible title text shows the text stack and widens the title view past the avatar alone.
         titleView.update(group, title: "Plugin Name")

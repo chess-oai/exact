@@ -159,6 +159,13 @@ pub trait Motion {
     ) -> Vec<Lowered>;
     /// Synchronize and lower changed properties once.
     fn commit(&mut self, kernel: &Kernel, receipts: &[CommitReceipt], now: f64) -> Vec<Lowered>;
+    /// Restate `Translate` targets changed outside a commit and lower changed springs once.
+    fn restate(
+        &mut self,
+        kernel: &Kernel,
+        restated: &[(NodeKey, exact_kernel::StyleMask)],
+        now: f64,
+    ) -> Vec<Lowered>;
     /// Lower what changed at the current clock.
     fn lower_current(&mut self, kernel: &Kernel) -> Vec<Lowered>;
     /// Turn the first-frame rule on (the page's clock owns time) or off
@@ -294,6 +301,16 @@ impl Motion for Still {
     }
 
     fn commit(&mut self, _: &Kernel, _: &[CommitReceipt], now: f64) -> Vec<Lowered> {
+        self.now = self.now.max(now);
+        Vec::new()
+    }
+
+    fn restate(
+        &mut self,
+        _: &Kernel,
+        _: &[(NodeKey, exact_kernel::StyleMask)],
+        now: f64,
+    ) -> Vec<Lowered> {
         self.now = self.now.max(now);
         Vec::new()
     }
@@ -764,6 +781,32 @@ impl Motion for Springs {
         let now = now.max(self.engine.now());
         let mut out = self.synchronize(kernel, receipts, now);
         out.extend(self.lower_current(kernel));
+        out
+    }
+
+    fn restate(
+        &mut self,
+        kernel: &Kernel,
+        restated: &[(NodeKey, exact_kernel::StyleMask)],
+        now: f64,
+    ) -> Vec<Lowered> {
+        let now = now.max(self.engine.now());
+        let seek = self.engine.advance(now);
+        debug_assert!(seek.is_ok(), "the clock never runs backwards here");
+        let mut sync = kernel.motion_sync_restated(restated);
+        sync.changes
+            .retain(|c| self.engine.target(c.node, c.property) != Some(c.value));
+        if sync.changes.is_empty() {
+            return Vec::new();
+        }
+        let applied = sync.apply_restated(&mut self.engine, false);
+        debug_assert!(applied.is_ok(), "kernel rows are always valid engine input");
+        let mut out = self.lower_current(kernel);
+        let has_timelines = kernel.has_timelines();
+        if has_timelines || self.timelines_active {
+            self.timelines_active = has_timelines;
+            out.push(Lowered::Timelines);
+        }
         out
     }
 

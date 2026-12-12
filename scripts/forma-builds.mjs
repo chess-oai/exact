@@ -37,6 +37,7 @@
 //   (`hold-cleared`).
 
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 const ID = /^[\w.:-]{1,64}$/;
 // A polled stream unpolled this long is gone; at most this many are open,
@@ -82,6 +83,25 @@ const CANONICAL = /^\/(?:[A-Za-z0-9\-._~!$&()*+,;=:@/?#]|%[0-9A-Fa-f]{2})*$/;
 const routable = v => located(v) && CANONICAL.test(v);
 // The states a hold names (LLP 1122 D8), and why a build lets one go.
 const HELD = ['active', 'hover', 'focus-visible'], DROPS = ['input', 'disabled', 'gone', 'replaced'];
+
+function parseDesignAxes(text) {
+  const axes = new Map();
+  let inAxes = false, blockIndent = -1;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/\/\/.*$/, '');
+    if (!line.trim()) continue;
+    const indent = line.length - line.trimStart().length, trimmed = line.trim();
+    if (!inAxes) { if (indent === 0 && trimmed === 'axes') { inAxes = true; blockIndent = indent; } continue; }
+    if (indent <= blockIndent) { inAxes = indent === 0 && trimmed === 'axes'; continue; }
+    const eq = trimmed.indexOf('=');
+    if (eq < 0) continue;
+    const name = trimmed.slice(0, eq).trim();
+    const rhs = trimmed.slice(eq + 1).replace(/\s+under\s+.*$/, '').trim();
+    const values = new Set(rhs.split('|').map(v => v.trim()).filter(Boolean));
+    if (name && values.size) axes.set(name, values);
+  }
+  return axes;
+}
 
 /** A hold as a client gives it: `{site, instance, state}`, or null. The
  * refusal's text, or null. */
@@ -156,14 +176,16 @@ export function buildChannel({ send = () => {}, log = () => {}, selected = null,
   // Its plan's copies (forma/1.17, `copiesFor(planDigest)`: their encoding, null with no map read yet, false past the
   // copies limit), for `select` to walk by: once per plan per registration,
   // to a build that says it walks by them (the `copies` capability; a page of an older build gets none, and `levels`),
-  // with inspect mode on or, inspecting, when its status names a new plan. The page keeps them whatever its mode.
-  const copiesSent = new Map(); // id -> the plan digest whose copies its registration was sent
+  // with inspect mode on or, inspecting, when its status names a plan whose copies changed. The page keeps them whatever its mode.
+  const copiesSent = new Map(); // id -> { plan, data } last sent to its registration
   const copiesOf = id => {
     const b = builds.get(id), digest = b?.planDigest ?? null;
-    if (!digest || !b.capabilities?.includes('copies') || copiesSent.get(id) === digest) return null;
+    if (!digest || !b.capabilities?.includes('copies')) return null;
     const data = copiesFor(digest, id);
     if (!data) return null; // (null: no map read yet; false: past the copies limit, which `selectUp` answers)
-    copiesSent.set(id, digest);
+    const prior = copiesSent.get(id);
+    if (prior?.plan === digest && prior.data === data) return null;
+    copiesSent.set(id, { plan: digest, data });
     return { plan: digest, data };
   };
   const onFrame = (id, seq) => { const copies = copiesOf(id); return { kind: 'inspect', on: true, seq, ...(copies ? { copies } : {}) }; };
@@ -475,9 +497,9 @@ export function buildChannel({ send = () => {}, log = () => {}, selected = null,
         if ('planDigest' in r) b.planDigest = r.planDigest ?? null;
         // A rebuild that kept its stream: its hold, under its new plan.
         if (b.planDigest && b.planDigest !== was) replayHold(b.id, b.planDigest);
-        // And, inspecting, the new plan's copies (a page that registered before its plan was known, or rebuilt on its
-        // stream): a frame of copies alone, which changes no inspect mode.
-        const copies = b.planDigest !== was && inspectors.has(b.id) ? copiesOf(b.id) : null;
+        // And, inspecting, the plan's copies when the plan or its source map's copy groups changed (a page that
+        // registered before its plan was known, or rebuilt on its stream): a frame of copies alone.
+        const copies = ('planDigest' in r || b.planDigest !== was) && inspectors.has(b.id) ? copiesOf(b.id) : null;
         if (copies) frame(b.id, { kind: 'inspect', copies });
         if (typeof r.design === 'string') b.design = r.design;
         tellStatus(b);
@@ -591,6 +613,32 @@ export function buildChannel({ send = () => {}, log = () => {}, selected = null,
       log(`forma: ${client} pinned ${JSON.stringify(pin)} on ${targets.join(', ') || 'no build'} (revision ${revision})`);
       announce();
       return { builds: targets, revision };
+    },
+    /** Drop pinned mode entries whose axis or value no longer exists in the design at `designFile`,
+     * sending the updated (or cleared) pin to affected builds. */
+    pruneModes(designFile) {
+      if (!pins.size) return;
+      let text;
+      try { text = readFileSync(designFile, 'utf8'); } catch { return; }
+      const axes = parseDesignAxes(text);
+      const changed = [];
+      for (const [id, entry] of pins) {
+        if (!entry.pin?.mode) continue;
+        const kept = Object.entries(entry.pin.mode).filter(([a, v]) => axes.get(a)?.has(v));
+        if (kept.length === Object.keys(entry.pin.mode).length) continue;
+        const next = { ...entry.pin };
+        if (kept.length) next.mode = Object.fromEntries(kept);
+        else delete next.mode;
+        changed.push([id, entry.client, Object.keys(next).length ? next : null]);
+      }
+      if (!changed.length) return;
+      revision += 1;
+      for (const [id, client, pruned] of changed) {
+        if (pruned === null) pins.delete(id);
+        else pins.set(id, { client, pin: pruned, revision });
+        sendPin(id, { kind: 'pin', revision, pin: pruned });
+      }
+      announce();
     },
     /** `client` turns inspect mode on or off (`refresh`: the selection
      * reported again, under the digests now) on build `id`, or on every

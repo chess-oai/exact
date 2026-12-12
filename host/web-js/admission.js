@@ -307,8 +307,18 @@ export async function fetchWith(set, input, init = {}, expires = null, redirect 
       until = null;
     }
     const admits = (url, render) => asset && bundledAsset(input, value, url) || admitsFetchHop(set, url, self, render, value);
+    const call = wait?.call, ticket = wait?.renderTicket;
+    const renderPost = globalThis.__exactRender && !safeMethod && (call || ticket);
+    if (renderPost && globalThis.__exactWaitHttp && rt.renderHttp) {
+      await globalThis.__exactWaitHttp(() => rt.renderHttp(call?.owner ?? ticket?.r, call?.fact || ticket?.fact), own);
+      if (isLetGo() || wait.active?.() === false) throw new FetchError('Aborted', 'the answer was let go before this fetch');
+    }
+    const dispatched = renderPost ? () => {
+      if (call) call.replayUnsafe = true;
+      if (ticket) ticket.replayUnsafe = true;
+    } : undefined;
     const response = fixture ? answeredFetch(fixture.response, checked) : await (globalThis.__exactRender
-      ? browserFetch(checked, liveInit, admits)
+      ? browserFetch(checked, liveInit, admits, dispatched)
       : liveInit ? browserFetch(checked, liveInit) : browserFetch(checked));
     if (fixture && !(delay && globalThis.__exactRender)) {
       recordFetch(fixture, heldSnapshot ?? captureSyncRequest(checked, rest.body), issueSeq || nextFetchSeq());
@@ -479,7 +489,7 @@ export function createRequestExecutor(appId, sourceSet, readBody = response => r
       // It goes out as the asking commit's origin (LLP 1133.036 D6): one it does not carry is not taken for the app's.
       const init = { method: req.method, headers: req.headers, cache: req.forced && req.cache !== 'no-store' ? 'reload' : req.cache, mode: req.mode, body: ['GET', 'HEAD'].includes(req.method) ? undefined : req.raw,
         signal, ...(req.keepalive ? { keepalive: true } : {}), ...(req.maxResponseBytes != null ? { exactIndependentHttp: { maxResponseBytes: req.maxResponseBytes } } : {}), ...(req.timeoutMs != null ? { exactTimeout: req.timeoutMs } : {}) };
-      const response = await fetchWith(admitted, req.url, init, null, redirectOf(req.url, init), within, req.origin ?? UNATTRIBUTED, false, undefined, { call, kind: req.held ? 'held' : undefined });
+      const response = await fetchWith(admitted, req.url, init, null, redirectOf(req.url, init), within, req.origin ?? UNATTRIBUTED, false, undefined, { call, kind: req.held ? 'held' : undefined, renderTicket: controller?.renderTicket, active: controller?.active });
       return { status: response.status, headers: [...response.headers], body: new Uint8Array(await readBody(response, req.maxResponseBytes)) };
     } catch (error) {
       if (globalThis.__exactRender && error?.renderDeferred) return { refused: error.message };
@@ -589,15 +599,16 @@ export function createSecretFacade(store, admitted, keys, writeCause = null, rea
       if (mustLock(admitted, name)) throw unsupported(name);
       const handle = 'exact.key:' + crypto.randomUUID(), latest = keeping(store), key = String(name);
       latest.set(key, handle);
+      let kept;
       try {
-        await keys().then(service => service.put(handle, pair));
+        kept = await keys().then(service => service.put(handle, pair));
       } catch (e) {
         if (latest.get(key) === handle) latest.delete(key);
         throw e;
       }
       if (latest.get(key) !== handle) return;
       latest.delete(key);
-      store.set(name, handle, writeCause?.(), writer);
+      store.set(name, kept ?? handle, writeCause?.(), writer);
     },
     key(name) { if (overlaying.on) return Promise.reject(inOverlay('store.key()')); const handle = seen.get(name); return handle == null ? Promise.resolve(null) : keys().then(service => service.get(handle) ?? null); },
   };

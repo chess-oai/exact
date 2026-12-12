@@ -542,3 +542,91 @@ fn a_flight_aims_at_the_rest_of_a_scaled_route_in_a_sheet_with_no_bars() {
         "{aimed:?} {rest:?}"
     );
 }
+
+#[test]
+fn a_shared_element_flight_autofocuses_its_field_when_it_lands_unless_focus_moved() {
+    let source = r##"routes nav
+  home "/"
+    detail "/detail"
+component App
+  state q = ""
+  action open
+    nav = push(nav, "/detail")
+  action back
+    nav = back(nav)
+  action edit(v: string)
+    q = v
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" viewport-fit="cover" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=`${e.id}` position="absolute" inset=0 background-color="#ffffff"
+            button press=open sharedElement="hero" testId="open" height=44
+              text "Open"
+        if e.name == "detail"
+          column navigationKey=`${e.id}` navigationBar="none" testId="route-detail" position="absolute" inset=0 background-color="#ffffff"
+            header
+              text "Detail" role="heading" aria-level=1 testId="detail-heading"
+            button testId="other" height=40
+              text "Other"
+            column sharedElement="hero" testId="hero"
+              input id="search-input" testId="search-input" value=q input=edit autofocus=true height=44
+"##;
+    let mut p = paired_with(source);
+    p.serve_requests();
+    let _ = parts::keyboard_request(&mut p);
+    tap(&mut p, "open");
+    after(&mut p, 50.0);
+    let field = id(&p, "search-input");
+    let heading = id(&p, "detail-heading");
+    assert!(p.host().flying(field), "field flies inside sharedElement");
+    assert_eq!(
+        p.focus(),
+        Some(heading),
+        "route arrival focuses heading while flight runs"
+    );
+    assert_eq!(parts::keyboard_request(&mut p), None);
+
+    // Once the flight lands, autofocus claims focus from the automatic arrival heading.
+    after(&mut p, 1000.0);
+    assert!(!p.host().flying(field));
+    assert_eq!(p.focus(), Some(field));
+    assert_eq!(parts::keyboard_request(&mut p), Some((1, 0)));
+
+    // If focus moves elsewhere while the flight is in the air, landing does not steal it.
+    assert!(p.system_back(p.host().now()));
+    p.run_commands(|| ());
+    after(&mut p, 1000.0);
+    tap(&mut p, "open");
+    after(&mut p, 50.0);
+    let other = id(&p, "other");
+    assert!(p.set_focus(Some(other), p.host().now()).is_none());
+    after(&mut p, 1000.0);
+    assert_eq!(
+        p.focus(),
+        Some(other),
+        "explicit focus during flight is preserved on landing"
+    );
+
+    // Explicit blur() or pointer blur during a flight suppresses landing autofocus.
+    for explicit_blur in [true, false] {
+        assert!(p.system_back(p.host().now()));
+        p.run_commands(|| ());
+        after(&mut p, 1000.0);
+        let _ = parts::keyboard_request(&mut p);
+        tap(&mut p, "open");
+        after(&mut p, 50.0);
+        if explicit_blur {
+            p.blur_command(&[]);
+        } else {
+            assert!(p.set_focus(None, p.host().now()).is_none());
+        }
+        after(&mut p, 1000.0);
+        assert_eq!(
+            p.focus(),
+            None,
+            "blur during flight suppresses landing autofocus (explicit={explicit_blur})"
+        );
+        assert_eq!(parts::keyboard_request(&mut p), None);
+    }
+}

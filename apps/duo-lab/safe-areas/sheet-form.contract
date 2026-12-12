@@ -34,6 +34,6 @@ component SheetFormScreen
         scroll flex=1 min-height=0 testId="sheet-form-scroll"
           column padding=16 gap=8
             text "Open the form sheet. On the iPhone Duo's inner screen it floats; on a phone it is attached to the bottom edge."
-            button press=open("/safe-areas/sheet-form/sheet") testId="sheet-form-open"
+            button press=open("/safe-areas/sheet-form/sheet") buttonStyle="tinted" align-self="flex-start" testId="sheet-form-open"
               text "Open the form sheet"
             ContentRoot(id="sheet-form-root", name="sheet-form")

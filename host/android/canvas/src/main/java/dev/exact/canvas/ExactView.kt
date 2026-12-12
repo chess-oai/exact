@@ -118,7 +118,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         p.image = { images[it] }
         p.animated = { animated[it] }
         p.native = { natives?.node(it) ?: fields?.node(it) }
-        fun row(id: Int) = rows[id]?.let { slots.refill(id); rowDrawings.drawn(it) }
+        fun row(id: Int) = rows[id]?.let { slots.refill(id); layers.refill(id) { lid -> slots.refill(Slots.layer(lid)) }; rowDrawings.drawn(it) }
         p.row = { id -> row(id) ?: pending[id]?.let { row(it) } }
         p.group = { id -> groupNode(id) }
         p.holder = { id -> scrolling.holder(id) }
@@ -178,8 +178,10 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
             lastTimerFlags = flags; if (Native.timerObservation(active, samplerPosted, false, false)) pump()
         }
     }
+    @Volatile internal var scrollFeel: ScrollFeel? = null
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (!running) return true
+        scrollFeel?.touch(event)
         if (event.actionMasked == MotionEvent.ACTION_DOWN) touchDown = true
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) touchDown = false
         return try { contacts.dispatch(event) { super.dispatchTouchEvent(event) } } finally { timerReport() }
@@ -392,7 +394,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
             return 0
         }
         val s = ++mainSeq
-        pendingScrolls.finger(s, o.scrolled(id, dx, dy, rev, s), id, dx, dy, deviceScale)
+        pendingScrolls.finger(s, o.scrolled(id, dx, dy, rev, s), id, dx, dy, deviceScale, rev)
         return s
     }
 
@@ -716,7 +718,8 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     private val nearAhead = (context as Activity).intent.getStringExtra("nearahead")?.toFloatOrNull() ?: Structure.NEAR_AHEAD
     private val nearBehind = (context as Activity).intent.getStringExtra("nearbehind")?.toFloatOrNull() ?: Structure.NEAR_BEHIND
     private val nearKeepMore = (context as Activity).intent.getStringExtra("nearkeep")?.toFloatOrNull() ?: Structure.NEAR_KEEP
-    /** Every scroll group's rows in the last stream: ids, tops in their group's coordinates, and group id. */
+    /** Every row the last stream draws, in a scroll group or not (a scroller only a paint may move has none): ids, tops
+     * in their group's coordinates, and group id (0: none, its top in the view's). */
     private var feedIds = IntArray(64)
     private var feedTops = FloatArray(64)
     private var feedGroups = IntArray(64)
@@ -728,7 +731,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
     private val nearKnown = HashSet<Int>()
     private val nearSeen = HashSet<Int>()
 
-    /** All grouped rows in the last stream, read once a stream so switching feeds keeps nested views live. */
+    /** All rows in the last stream, read once a stream so switching feeds keeps nested views live. */
     private fun feedRows() {
         feedCount = -1
         val n = natives ?: return
@@ -741,7 +744,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
             when (b.get(i)) {
                 20 -> { sawGroup = true; ingestGroups.add(cur); cur = b.get(i + 1) }
                 21 -> cur = if (ingestGroups.isEmpty()) 0 else ingestGroups.removeAt(ingestGroups.lastIndex) ?: 0
-                17 -> if (cur != 0) {
+                17 -> {
                     if (k == feedIds.size) { feedIds = feedIds.copyOf(2 * k); feedTops = feedTops.copyOf(2 * k); feedGroups = feedGroups.copyOf(2 * k) }
                     feedIds[k] = b.get(i + 1); feedTops[k] = f(b, i + 3); feedGroups[k] = cur; k++
                 }
@@ -1014,7 +1017,7 @@ class ExactView(context: Context, private val live: Boolean, private val onFirst
         if (retirement.keepIfDrawn(id)) return false
         if (pending.containsKey(id)) cancelled.add(id)
         else { rows.remove(id)?.discardDisplayList(); tokens.remove(id) }
-        slots.gone(id)
+        slots.gone(id); layers.rowGone(id)
         return true
     }
 

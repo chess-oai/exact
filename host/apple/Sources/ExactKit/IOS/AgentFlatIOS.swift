@@ -22,7 +22,7 @@ extension Agent {
     }
 
     func flatBoxForRequest(_ req: [String: Any]) -> FlatBox? {
-        guard let id = req["id"] as? Int, presenter.textHost(UInt32(id)) == nil,
+        guard let id = Agent.requestID(req), presenter.textHost(id) == nil,
               let data = session.agent("{\"op\":\"node\",\"id\":\(id)}").data(using: .utf8),
               let node = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return flatBox(node)

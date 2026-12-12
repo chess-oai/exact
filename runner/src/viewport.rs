@@ -778,8 +778,42 @@ pub fn plan_reads_fullscreen(plan: &Plan) -> bool {
         .any(|r| plan.str(r.source) == SOURCE && type_has_field(plan, r.ty, "fullscreen"))
 }
 
-/// Validate an `exactViewport()` resource's arguments and field types against
-/// a sample answer before boot, including gated (`when`) readers.
+/// Closed sets of host answers for `exactViewport()` string and `string[]` fields.
+pub fn field_answers(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "orientationType" => &[
+            "portrait-primary",
+            "landscape-primary",
+            "portrait-secondary",
+            "landscape-secondary",
+        ],
+        "screenReader" => &["unknown", "off", "on"],
+        "prefersContrast" => &["no-preference", "more", "less", "custom"],
+        "prefersColorScheme" => &["light", "dark"],
+        "colorGamut" => &["srgb", "p3", "rec2020"],
+        "dynamicRange" => &["standard", "high"],
+        "displayMode" => &[
+            "standalone",
+            "browser",
+            "fullscreen",
+            "minimal-ui",
+            "window-controls-overlay",
+            "picture-in-picture",
+            "tabbed",
+        ],
+        "devicePosture" => &["continuous", "folded"],
+        "pointer" => &["fine", "coarse", "none"],
+        "hover" | "anyHover" => &["hover", "none"],
+        "anyPointer" => &["coarse", "fine"],
+        "update" => &["fast", "slow", "none"],
+        "gpuTier" => &["high", "mid", "low"],
+        _ => return None,
+    })
+}
+
+/// Validate an `exactViewport()` resource's arguments, field types, and enum
+/// coverage against every keyword a host can answer before boot, including
+/// gated (`when`) readers.
 pub fn validate_resource(plan: &Plan, row: &ResourcesRow) -> Result<(), crate::RunnerError> {
     use crate::{DataError, RunnerError};
     let resource = plan.str(row.name).to_string();
@@ -787,14 +821,27 @@ pub fn validate_resource(plan: &Plan, row: &ResourcesRow) -> Result<(), crate::R
         device_pixel_ratio: Some(1.0),
         ..Viewport::default()
     };
-    match Geometry::default().answer(plan, row, sample, crate::Page::default().gpu_tier(), false) {
-        Ok(v) if v.conforms(plan, row.ty) => Ok(()),
-        Ok(v) => Err(RunnerError::Shape {
+    let answer = match Geometry::default().answer(
+        plan,
+        row,
+        sample,
+        crate::Page::default().gpu_tier(),
+        false,
+    ) {
+        Ok(v) => v,
+        Err(DataError::Unavailable(why)) => return Err(RunnerError::Shape { resource, why }),
+        Err(error) => return Err(RunnerError::Data { resource, error }),
+    };
+    crate::conform::check_enum_answers(plan, &resource, SOURCE, row.ty, |name| {
+        field_answers(name).map(|answers| (name == "anyPointer", answers))
+    })?;
+    if answer.conforms(plan, row.ty) {
+        Ok(())
+    } else {
+        Err(RunnerError::Shape {
             resource,
-            why: crate::conform::mismatch(plan, &v, row.ty),
-        }),
-        Err(DataError::Unavailable(why)) => Err(RunnerError::Shape { resource, why }),
-        Err(error) => Err(RunnerError::Data { resource, error }),
+            why: crate::conform::mismatch(plan, &answer, row.ty),
+        })
     }
 }
 
@@ -996,6 +1043,69 @@ mod tests {
         b.resource("viewport", super::SOURCE, &[], vp, None);
         let plan = b.finish().unwrap();
         super::validate_resource(&plan, &plan.resources[0]).unwrap();
+    }
+
+    #[test]
+    fn every_string_viewport_field_lists_all_host_answers_and_refuses_narrow_enums() {
+        use exact_plan::builder::PlanBuilder;
+        for &field in FIELDS {
+            let ty = super::field_type(field).unwrap();
+            let answers = super::field_answers(field);
+            if matches!(ty, "string" | "string[]") {
+                let answers = answers.unwrap_or_else(|| {
+                    panic!("exactViewport.{field} ({ty}) must list its host answers")
+                });
+                assert!(!answers.is_empty(), "{field}");
+                // Full enum passes.
+                let mut full = PlanBuilder::new(0, 1);
+                let members: Vec<String> = answers.iter().map(|s| (*s).into()).collect();
+                let ety = full.string_enum(&members);
+                let fty = if ty == "string[]" {
+                    full.list(ety)
+                } else {
+                    ety
+                };
+                let vp = full.record("Viewport", &[(field, fty)]);
+                full.resource("viewport", super::SOURCE, &[], vp, None);
+                let plan = full.finish().unwrap();
+                super::validate_resource(&plan, &plan.resources[0]).unwrap();
+
+                // Omitting any single host answer is refused, even when the
+                // default answer stays present (such as `pointer: enum<"fine">`).
+                for (drop_idx, &omitted) in answers.iter().enumerate() {
+                    let narrowed: Vec<String> = answers
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i != drop_idx)
+                        .map(|(_, s)| (*s).into())
+                        .collect();
+                    let mut bad = PlanBuilder::new(0, 1);
+                    let ety = bad.string_enum(&narrowed);
+                    let fty = if ty == "string[]" { bad.list(ety) } else { ety };
+                    let vp = bad.record("Viewport", &[(field, fty)]);
+                    bad.resource("viewport", super::SOURCE, &[], vp, None);
+                    let plan = bad.finish().unwrap();
+                    match super::validate_resource(&plan, &plan.resources[0]) {
+                        Err(crate::RunnerError::Shape { resource, why }) => {
+                            assert_eq!(resource, "viewport");
+                            assert!(
+                                why.contains(&format!("Viewport.{field}"))
+                                    && why.contains(&format!("{omitted:?}")),
+                                "{field} omitting {omitted:?}: {why}"
+                            );
+                        }
+                        other => panic!(
+                            "{field} omitting {omitted:?}: expected Shape refusal, got {other:?}"
+                        ),
+                    }
+                }
+            } else {
+                assert!(
+                    answers.is_none(),
+                    "non-string exactViewport.{field} ({ty}) should not declare string answers"
+                );
+            }
+        }
     }
 
     #[test]

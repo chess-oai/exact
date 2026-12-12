@@ -1263,7 +1263,7 @@ component Mixed
   }
 
   // Dynamic `each` member argument taint: TS returns `[String(Date.now())]`, a Rust list member saves its item
-  // argument in module state, and `rustSeed()` returns it -> refused across ABI 18 instead of baking `"0"`.
+  // argument in module state, and `rustSeed()` returns it -> refused across ABI 19 instead of baking `"0"`.
   {
     const contractPath = resolve(dir, 'app.contract'), origContract = readFileSync(contractPath, 'utf8');
     try {
@@ -1294,7 +1294,7 @@ component Mixed
     }
   }
 
-  // Per-key store read tracking across ABI 18: Rust grants both `shared` and `profile`,
+  // Per-key store read tracking across ABI 19: Rust grants both `shared` and `profile`,
   // TS writes a timestamp to `shared` without passing it to Rust, and `rustSeed` reads only `profile` -> allowed!
   {
     const contractPath = resolve(dir, 'app.contract'), origContract = readFileSync(contractPath, 'utf8');

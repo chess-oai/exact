@@ -134,9 +134,9 @@ extension ListRowsPerRowIOSTests {
         XCTAssertTrue(exiting.isDescendant(of: try XCTUnwrap(p.views[3])), "it stays in the header until its exit ends")
 
         p.apply(wireBatch(plainRow(30, textID: 31, "Eggs", y: 44.0) + [["op": "children", "id": 5, "ids": [20, 30]]]))
-        let dependencies = try XCTUnwrap(p.listRowDependencies)
-        XCTAssertTrue(dependencies.allInvoked.isEmpty)
-        XCTAssertFalse(dependencies.hasMenus)
+        let menus = try XCTUnwrap(p.listRowDependencies).menus(in: p)
+        XCTAssertTrue(menus.allInvoked.isEmpty)
+        XCTAssertFalse(menus.hasMenus)
     }
 
     /// A fixed-position scroller in a row is held outside the list, but rows are found in
@@ -368,7 +368,7 @@ extension ListRowsPerRowIOSTests {
         XCTAssertTrue(p.navigationHost.searchResult(named: "results", in: routeNode) === resultsList)
     }
 
-    /// A bar item finds its popover target by name (`Invocation`: the lowest view id) and reads
+    /// A bar item finds its popover target by name (`Invocation`: the first in tree order) and reads
     /// it whole, not by where its row sits (`ListRowsIOSTests.testWhatAHeaderButtonNamesIsReadInsideTheRows`).
     /// Moving the row that holds it syncs menus and leaves the navigation projection as a full
     /// sync computes it; destroying the target syncs navigation.

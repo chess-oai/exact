@@ -867,13 +867,18 @@ mod tests {
                 return;
             };
             for e in entries.flatten() {
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
                 let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
-                if path.is_dir()
-                    && !matches!(name.as_str(), "node_modules" | "target" | "dist")
-                    && !name.starts_with('.')
-                {
-                    walk(&path, out);
-                } else if name.ends_with(".svg")
+                if ft.is_dir() {
+                    if !matches!(name.as_str(), "node_modules" | "target" | "dist")
+                        && !name.starts_with('.')
+                    {
+                        walk(&path, out);
+                    }
+                } else if ft.is_file()
+                    && name.ends_with(".svg")
                     && path.components().any(|c| c.as_os_str() == "assets")
                 {
                     out.push(path);

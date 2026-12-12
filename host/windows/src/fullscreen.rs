@@ -66,6 +66,12 @@ enum Source {
     External,
 }
 
+struct ObserveOutcome {
+    confirmed: bool,
+    error: Option<(Source, String)>,
+    deferred_command_exit: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Windowed,
@@ -288,13 +294,13 @@ impl<P: Copy> Fullscreen<P> {
             self.clear_pending_exit();
             return Ok(false);
         }
-        if self.phase == Phase::Restoring {
-            return Err("the previous window placement has not been restored".into());
-        }
-        if self.phase == Phase::Entered {
+        let was_restoring = self.phase == Phase::Restoring;
+        if matches!(self.phase, Phase::Restoring | Phase::Entered) {
             self.restore(window, Source::Command)?;
         }
-        self.placement = window.capture()?.or(self.placement);
+        if !was_restoring || self.placement.is_none() {
+            self.placement = window.capture()?.or(self.placement);
+        }
         if self.placement.is_none() {
             return Err("the window has no saved windowed placement".into());
         }
@@ -327,7 +333,7 @@ impl<P: Copy> Fullscreen<P> {
         display_changed: bool,
     ) -> Result<(bool, Option<String>), String> {
         self.observe_inner(window, display_changed, true)
-            .map(|(confirmed, error, _)| (confirmed, error))
+            .map(|outcome| (outcome.confirmed, outcome.error.map(|(_, error)| error)))
     }
 
     fn observe_inner(
@@ -335,9 +341,13 @@ impl<P: Copy> Fullscreen<P> {
         window: &impl Platform<Placement = P>,
         display_changed: bool,
         capture_windowed: bool,
-    ) -> Result<(bool, Option<String>, bool), String> {
+    ) -> Result<ObserveOutcome, String> {
         if self.probe {
-            return Ok((false, None, false));
+            return Ok(ObserveOutcome {
+                confirmed: false,
+                error: None,
+                deferred_command_exit: false,
+            });
         }
         let obs = window.observation()?;
         self.record(obs);
@@ -378,31 +388,42 @@ impl<P: Copy> Fullscreen<P> {
                             self.command_pending = false;
                         }
                         Err(refit_error) => {
-                            error = Some(match self.restore(window, Source::External) {
+                            let message = match self.restore(window, Source::External) {
                                 Ok(()) => refit_error,
                                 Err(restore) => {
                                     format!("{refit_error}; restoring the window failed: {restore}")
                                 }
-                            });
+                            };
+                            error = Some((Source::External, message));
                             self.record(window.observation()?);
                             self.command_pending = false;
                         }
                     }
                 } else {
-                    error = self.restore(window, Source::External).err();
+                    error = self
+                        .restore(window, Source::External)
+                        .err()
+                        .map(|message| (Source::External, message));
                     self.record(window.observation()?);
                     self.command_pending = false;
                 }
             }
             Phase::Restoring if available && !was_available => {
                 let source = self.restore_source;
-                error = self.restore(window, source).err();
+                error = self
+                    .restore(window, source)
+                    .err()
+                    .map(|message| (source, message));
                 self.record(window.observation()?);
                 deferred_command_exit = source == Source::Command && !self.confirmed;
             }
             _ => {}
         }
-        Ok((self.confirmed, error, deferred_command_exit))
+        Ok(ObserveOutcome {
+            confirmed: self.confirmed,
+            error,
+            deferred_command_exit,
+        })
     }
 
     fn enter_confirmed(
@@ -416,7 +437,7 @@ impl<P: Copy> Fullscreen<P> {
             let mut expected = window.enter(target)?;
             let mut next = window.observation()?;
             if next.borderless && (!next.matches_monitor || next.monitor != Some(expected)) {
-                expected = window.refit(target)?;
+                expected = window.refit(Some(expected))?;
                 next = window.observation()?;
             }
             (expected, next)
@@ -494,13 +515,7 @@ impl<P: Copy> Fullscreen<P> {
         mut publish: impl FnMut(&mut Self, &mut Presenter<D>, UpdateSource) -> Result<(), String>,
     ) -> bool {
         debug_assert!(request.is_none() || source == UpdateSource::Command);
-        let published_fullscreen = presenter
-            .host()
-            .runner()
-            .viewport()
-            .preferences
-            .display_mode
-            == DisplayMode::Fullscreen;
+        let published_fullscreen = presenter.host().runner().viewport().preferences.fullscreen;
         let prior_placement = self.placement;
         let prior_monitor = window
             .observation()
@@ -535,7 +550,7 @@ impl<P: Copy> Fullscreen<P> {
                 Ok(false) => {
                     if enter {
                         self.clear_pending_exit();
-                    } else {
+                    } else if self.phase == Phase::Windowed {
                         self.clear_pending_enter();
                     }
                 }
@@ -546,7 +561,7 @@ impl<P: Copy> Fullscreen<P> {
                         "exitFullscreen"
                     };
                     presenter.host_mut().log(format!("{name} refused: {error}"));
-                    if !enter {
+                    if !enter && window.observation().is_ok_and(|obs| !obs.confirmed()) {
                         command_exited = true;
                         self.set_pending_exit(exit_rollback);
                     }
@@ -562,11 +577,15 @@ impl<P: Copy> Fullscreen<P> {
             Err(error) => {
                 presenter.host_mut().log(format!("full screen: {error}"));
             }
-            Ok((_, error, deferred_exit)) => {
-                if let Some(error) = error {
-                    presenter.host_mut().log(format!("full screen: {error}"));
+            Ok(outcome) => {
+                if let Some((origin, error)) = outcome.error {
+                    let message = match origin {
+                        Source::Command => format!("exitFullscreen refused: {error}"),
+                        Source::External => format!("full screen: {error}"),
+                    };
+                    presenter.host_mut().log(message);
                 }
-                if deferred_exit && !command_exited {
+                if outcome.deferred_command_exit && !command_exited {
                     self.set_pending_exit(exit_rollback);
                 }
             }
@@ -578,14 +597,18 @@ impl<P: Copy> Fullscreen<P> {
         }
         let had_pending_exit = matches!(self.pending_transition, Some(Transition::Exit(_)));
         if let Err(error) = publish(self, presenter, source) {
+            let now_fullscreen = presenter.host().runner().viewport().preferences.fullscreen;
             let transition = match self.pending_transition {
-                Some(Transition::Enter) if self.phase != Phase::Windowed => {
+                Some(Transition::Enter) if !now_fullscreen && self.phase != Phase::Windowed => {
                     self.pending_transition.take()
                 }
-                Some(Transition::Exit(_)) if !self.confirmed => self.pending_transition.take(),
+                Some(Transition::Exit(_)) if now_fullscreen && !self.confirmed => {
+                    self.pending_transition.take()
+                }
                 _ => None,
             };
             let Some(transition) = transition else {
+                self.settle_pending(now_fullscreen);
                 presenter
                     .host_mut()
                     .log(format!("window viewport: {error}"));
@@ -611,13 +634,7 @@ impl<P: Copy> Fullscreen<P> {
             }
             return false;
         }
-        let now_fullscreen = presenter
-            .host()
-            .runner()
-            .viewport()
-            .preferences
-            .display_mode
-            == DisplayMode::Fullscreen;
+        let now_fullscreen = presenter.host().runner().viewport().preferences.fullscreen;
         self.settle_pending(now_fullscreen);
         if had_pending_exit
             && !now_fullscreen
@@ -682,11 +699,12 @@ impl<P: Copy> Fullscreen<P> {
         let runner = p.host().runner();
         let extent_changed = current_scale != frame.scale || p.viewport() != viewport;
         let display_changed = runner.viewport().preferences.display_mode != mode
+            || runner.viewport().preferences.fullscreen != self.confirmed
             || runner.kernel().env().titlebar_area != area;
         if !display_changed && !extent_changed {
             self.command_pending = false;
             self.refused_draw = None;
-            self.settle_pending(mode == DisplayMode::Fullscreen);
+            self.settle_pending(self.confirmed);
             return Ok(None);
         }
         let person = !self.command_pending
@@ -696,16 +714,23 @@ impl<P: Copy> Fullscreen<P> {
                 UpdateSource::Draw => extent_changed,
             };
         let error = if person {
-            p.person_window_display(now, viewport, scale, mode, area)
+            p.person_window_display(now, viewport, scale, mode, self.confirmed, area)
         } else {
-            p.set_window_display(viewport, scale, mode, area)
+            p.set_window_display(viewport, scale, mode, self.confirmed, area)
         };
         if let Some(error) = error {
+            if viewport_committed(p, viewport, scale, mode, self.confirmed, area) {
+                p.host_mut().log(format!("window viewport: {error}"));
+                self.command_pending = false;
+                self.refused_draw = None;
+                self.settle_pending(self.confirmed);
+                return Ok((p.viewport() == viewport).then_some(frame.scale));
+            }
             return Err(error);
         }
         self.command_pending = false;
         self.refused_draw = None;
-        self.settle_pending(mode == DisplayMode::Fullscreen);
+        self.settle_pending(self.confirmed);
         Ok(Some(frame.scale))
     }
 
@@ -733,6 +758,24 @@ impl<P: Copy> Fullscreen<P> {
         }
         Ok(())
     }
+}
+
+fn viewport_committed<D: DataSource>(
+    p: &Presenter<D>,
+    viewport: (f32, f32),
+    scale: f32,
+    mode: DisplayMode,
+    fullscreen: bool,
+    area: Option<Rect>,
+) -> bool {
+    let runner = p.host().runner();
+    let vp = runner.viewport();
+    vp.width == f64::from(viewport.0)
+        && vp.height == f64::from(viewport.1)
+        && vp.device_pixel_ratio == Some(f64::from(scale))
+        && vp.preferences.display_mode == mode
+        && vp.preferences.fullscreen == fullscreen
+        && runner.kernel().env().titlebar_area == area
 }
 
 pub(crate) fn display_mode(fullscreen: bool, overlay: bool) -> DisplayMode {
@@ -785,9 +828,95 @@ pub(crate) fn captured_client_logical(
 
 /// Convert a monitor's screen work area into `WINDOWPLACEMENT` workspace coordinates.
 pub(crate) fn workspace_work_area(monitor: [i32; 4], work: [i32; 4]) -> [i32; 4] {
+    screen_to_workspace_rect(work, monitor, work)
+}
+
+/// Convert a `WINDOWPLACEMENT` workspace rectangle into screen coordinates on its monitor.
+pub(crate) fn workspace_to_screen_rect(
+    workspace: [i32; 4],
+    monitor: [i32; 4],
+    work: [i32; 4],
+) -> [i32; 4] {
     let dx = work[0] - monitor[0];
     let dy = work[1] - monitor[1];
-    [work[0] - dx, work[1] - dy, work[2] - dx, work[3] - dy]
+    [
+        workspace[0].saturating_add(dx),
+        workspace[1].saturating_add(dy),
+        workspace[2].saturating_add(dx),
+        workspace[3].saturating_add(dy),
+    ]
+}
+
+/// Convert a screen rectangle into `WINDOWPLACEMENT` workspace coordinates on its monitor.
+pub(crate) fn screen_to_workspace_rect(
+    screen: [i32; 4],
+    monitor: [i32; 4],
+    work: [i32; 4],
+) -> [i32; 4] {
+    let dx = work[0] - monitor[0];
+    let dy = work[1] - monitor[1];
+    [
+        screen[0].saturating_sub(dx),
+        screen[1].saturating_sub(dy),
+        screen[2].saturating_sub(dx),
+        screen[3].saturating_sub(dy),
+    ]
+}
+
+/// Resolve a window's normal outer bounds in screen coordinates: normal windows report them
+/// directly in `window_rect`, while maximized/minimized non-tool windows convert
+/// `normal_workspace` from workspace coordinates using the monitor's `(rcWork - rcMonitor)` offset.
+pub(crate) fn captured_normal_screen(
+    normal_workspace: [i32; 4],
+    window_rect: [i32; 4],
+    normal_state: bool,
+    tool_window: bool,
+    monitor: Option<([i32; 4], [i32; 4])>,
+) -> [i32; 4] {
+    if normal_state {
+        return window_rect;
+    }
+    if tool_window {
+        return normal_workspace;
+    }
+    match monitor {
+        Some((mon, work)) => workspace_to_screen_rect(normal_workspace, mon, work),
+        None => normal_workspace,
+    }
+}
+
+/// Reconstruct `WINDOWPLACEMENT.rcNormalPosition` (workspace coordinates) from screen-space normal
+/// bounds and the destination monitor's screen bounds and work area.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn restored_workspace_normal_rect(
+    saved_workspace: [i32; 4],
+    saved_screen: [i32; 4],
+    captured_dpi: u32,
+    client_logical: Option<(f64, f64)>,
+    dst_dpi: u32,
+    dst_margins: [i32; 4],
+    dst_monitor: [i32; 4],
+    dst_work: [i32; 4],
+    min_size: (f32, f32),
+    tool_window: bool,
+) -> [i32; 4] {
+    if dst_dpi == 0 || captured_dpi == 0 || dst_dpi == captured_dpi || client_logical.is_none() {
+        return saved_workspace;
+    }
+    let screen = restored_normal_rect(
+        saved_screen,
+        captured_dpi,
+        client_logical,
+        dst_dpi,
+        dst_margins,
+        Some(dst_work),
+        min_size,
+    );
+    if tool_window {
+        screen
+    } else {
+        screen_to_workspace_rect(screen, dst_monitor, dst_work)
+    }
 }
 
 /// Reconstruct `WINDOWPLACEMENT.rcNormalPosition` at `dst_dpi` so the restored windowed client
@@ -849,7 +978,8 @@ pub(crate) mod native {
                 GetWindowInfo, GetWindowPlacement, IsZoomed, SetWindowLongW, SetWindowPlacement,
                 SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
                 SWP_NOZORDER, SW_SHOWMAXIMIZED, WINDOWINFO, WINDOWPLACEMENT, WS_CAPTION,
-                WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_THICKFRAME,
+                WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+                WS_THICKFRAME,
             },
         },
     };
@@ -871,6 +1001,7 @@ pub(crate) mod native {
     #[derive(Clone, Copy)]
     pub(crate) struct Placement {
         bounds: WINDOWPLACEMENT,
+        normal_screen: [i32; 4],
         frame_style: u32,
         captured_dpi: u32,
         client_logical: Option<(f64, f64)>,
@@ -909,14 +1040,18 @@ pub(crate) mod native {
             check(unsafe { GetWindowInfo(self.hwnd, &mut info) }).map(|()| info)
         }
 
-        fn monitor_rect(&self) -> Result<[i32; 4], String> {
+        fn monitor_bounds(&self) -> Result<([i32; 4], [i32; 4]), String> {
             let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST) };
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
             check(unsafe { GetMonitorInfoW(monitor, &mut info) })?;
-            Ok(rect_array(info.rcMonitor))
+            Ok((rect_array(info.rcMonitor), rect_array(info.rcWork)))
+        }
+
+        fn monitor_rect(&self) -> Result<[i32; 4], String> {
+            self.monitor_bounds().map(|(monitor, _)| monitor)
         }
 
         fn margins(&self, style: u32, ex_style: u32, dpi: u32) -> Option<[i32; 4]> {
@@ -934,9 +1069,18 @@ pub(crate) mod native {
             Some([-rect.left, top, rect.right, rect.bottom])
         }
 
-        fn destination_monitor(&self, saved_normal: RECT) -> Option<(u32, [i32; 4])> {
+        fn destination_monitor(
+            &self,
+            normal_screen: [i32; 4],
+        ) -> Option<(u32, [i32; 4], [i32; 4])> {
+            let screen = RECT {
+                left: normal_screen[0],
+                top: normal_screen[1],
+                right: normal_screen[2],
+                bottom: normal_screen[3],
+            };
             unsafe {
-                let monitor = MonitorFromRect(&saved_normal, MONITOR_DEFAULTTONEAREST);
+                let monitor = MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST);
                 let mut info = MONITORINFO {
                     cbSize: size_of::<MONITORINFO>() as u32,
                     ..Default::default()
@@ -955,8 +1099,7 @@ pub(crate) mod native {
                         GetDpiForWindow(self.hwnd)
                     }
                 };
-                let work = workspace_work_area(rect_array(info.rcMonitor), rect_array(info.rcWork));
-                Some((dpi, work))
+                Some((dpi, rect_array(info.rcMonitor), rect_array(info.rcWork)))
             }
         }
 
@@ -966,7 +1109,9 @@ pub(crate) mod native {
         ) -> Result<WINDOWPLACEMENT, String> {
             let mut bounds = placement.bounds;
             let info = self.info()?;
-            let Some((dst_dpi, work)) = self.destination_monitor(bounds.rcNormalPosition) else {
+            let Some((dst_dpi, dst_monitor, dst_work)) =
+                self.destination_monitor(placement.normal_screen)
+            else {
                 return Ok(bounds);
             };
             let Some(dst_margins) = self.margins(
@@ -976,14 +1121,17 @@ pub(crate) mod native {
             ) else {
                 return Ok(bounds);
             };
-            let rect = restored_normal_rect(
+            let rect = restored_workspace_normal_rect(
                 rect_array(bounds.rcNormalPosition),
+                placement.normal_screen,
                 placement.captured_dpi,
                 placement.client_logical,
                 dst_dpi,
                 dst_margins,
-                Some(work),
+                dst_monitor,
+                dst_work,
                 self.min_size,
+                info.dwExStyle & WS_EX_TOOLWINDOW != 0,
             );
             bounds.rcNormalPosition = RECT {
                 left: rect[0],
@@ -1069,13 +1217,23 @@ pub(crate) mod native {
             };
             check(unsafe { GetWindowPlacement(self.hwnd, &mut bounds) })?;
             let captured_dpi = unsafe { GetDpiForWindow(self.hwnd) };
-            let client_px = (unsafe { IsZoomed(self.hwnd) } == 0
-                && self.window.is_minimized() != Some(true))
-            .then_some([
+            let normal_state =
+                unsafe { IsZoomed(self.hwnd) } == 0 && self.window.is_minimized() != Some(true);
+            let client_px = normal_state.then_some([
                 info.rcClient.right - info.rcClient.left,
                 info.rcClient.bottom - info.rcClient.top,
             ]);
             let normal_rect = rect_array(bounds.rcNormalPosition);
+            let tool_window = info.dwExStyle & WS_EX_TOOLWINDOW != 0;
+            let normal_screen = captured_normal_screen(
+                normal_rect,
+                rect_array(info.rcWindow),
+                normal_state,
+                tool_window,
+                (!normal_state && !tool_window)
+                    .then(|| self.monitor_bounds().ok())
+                    .flatten(),
+            );
             let client_logical = match client_px {
                 Some(px) => captured_client_logical(normal_rect, Some(px), [0; 4], captured_dpi),
                 None => self
@@ -1086,6 +1244,7 @@ pub(crate) mod native {
             };
             Ok(Some(Placement {
                 bounds,
+                normal_screen,
                 frame_style,
                 captured_dpi,
                 client_logical,

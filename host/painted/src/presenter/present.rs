@@ -95,9 +95,11 @@ impl<D: DataSource> Presenter<D> {
     }
 
     /// Holds whose present has not come by the deadline start at their
-    /// commit, with no display frame.
-    pub(super) fn release_overdue(&mut self) {
-        self.dirty |= self.host.release_overdue();
+    /// commit, with no display frame. Whether any did.
+    pub(super) fn release_overdue(&mut self) -> bool {
+        let released = self.host.release_overdue();
+        self.dirty |= released;
+        released
     }
 
     /// A driver took the clock: what waits starts now (D7), each frame is

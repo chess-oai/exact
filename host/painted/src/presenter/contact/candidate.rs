@@ -148,4 +148,96 @@ impl<D: DataSource> Presenter<D> {
         contact.candidate = None;
         Some(contact)
     }
+
+    pub(super) fn pan_touch_claim(&self, hit: NodeKey, pan: NodeKey) -> policy::PanSet {
+        let (_, ends) = policy::walk(self.host.kernel(), hit);
+        self.host
+            .kernel()
+            .node_by_key(pan)
+            .map_or(policy::PanSet::NONE, |n| {
+                policy::gives(n.style.touch_action)
+                    .kept()
+                    .intersect(self.claim_scope(hit, pan, ends))
+            })
+    }
+
+    pub(super) fn resolve_pending_slop(
+        &mut self,
+        mut contact: Contact,
+        slop: Slop,
+        crossing: Option<Crossing>,
+        point: (f32, f32),
+        dx: f64,
+        now_ms: f64,
+    ) -> Result<Contact, bool> {
+        if matches!(slop, Slop::ReaderDisarm) {
+            contact.press_cancelled = true;
+            if let Some(key) = contact.feedback.take() {
+                self.press_feedback(key, Edge::Cancel, now_ms);
+                self.dirty = true;
+            }
+            contact.candidate = None;
+            contact.rest.clear();
+            contact.position = point;
+            self.contact = Some(contact);
+            return Err(false);
+        }
+        if matches!(slop, Slop::ReaderUnowned) {
+            // A page pan may use the move without closing the reader's other axis.
+            let pan = contact
+                .candidate
+                .iter()
+                .chain(&contact.rest)
+                .copied()
+                .find(|c| matches!(c, Candidate::Pan(_)));
+            if let Some(pan) = pan {
+                contact.candidate = Some(pan);
+                contact.rest.clear();
+                return Ok(contact);
+            }
+            if !contact.press_activates {
+                contact.press_cancelled = true;
+                if let Some(key) = contact.feedback.take() {
+                    self.press_feedback(key, Edge::Cancel, now_ms);
+                    self.dirty = true;
+                }
+            }
+            contact.position = point;
+            self.contact = Some(contact);
+            return Err(false);
+        }
+        if let Some(crossing) = crossing {
+            // The first candidate whose axis rule accepts begins; the ones
+            // before it fall away (LLP 1057.001 §1).
+            let mut rest = std::mem::take(&mut contact.rest);
+            if self.contact_is_direct() {
+                let direction = crossing.direction();
+                let css_keeps = contact.touch.intersects(direction);
+                let keep = |c: &Candidate| match c {
+                    Candidate::Transform(_) => contact.transform_claim.intersects(direction),
+                    Candidate::Arrange(_) => css_keeps || !self.separate_surface_windows(),
+                    Candidate::Swipe(_) => css_keeps || contact.retained.is_some(),
+                    _ => true,
+                };
+                contact.candidate = contact.candidate.filter(keep);
+                rest.retain(keep);
+            }
+            let mut queue = contact.candidate.into_iter().chain(rest);
+            while let Some(next) = queue.find(|c| {
+                c.accepts(crossing) && self.starts_toward(c, contact.retained.as_ref(), dx)
+            }) {
+                contact.candidate = Some(next);
+                if !matches!(next, Candidate::Lift { .. }) {
+                    break;
+                }
+                // The host takes the drag and the contact ends, or declines it
+                // and the candidates after it go on with this move
+                let Some(back) = self.lift_contact(contact, now_ms) else {
+                    return Err(true);
+                };
+                contact = back;
+            }
+        }
+        Ok(contact)
+    }
 }

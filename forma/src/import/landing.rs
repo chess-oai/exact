@@ -30,6 +30,17 @@ fn same(a: &[(String, String)], b: &[(String, String)]) -> bool {
     a.len() == b.len() && a.iter().all(|c| b.contains(c))
 }
 
+/// `design` with every token in `tokens` and every axis in `axes` laid in as
+/// `reconcile` writes them.
+pub(super) fn after(
+    design: &Design,
+    tokens: &[Mapped],
+    axes: &[(String, Vec<String>)],
+    owned: &[&str],
+) -> Design {
+    laid(design, tokens, &vec![false; tokens.len()], axes, owned)
+}
+
 /// `design` with each of `tokens` not in `skip` laid in as `reconcile`
 /// writes it: its default and its own `when` lines on line [`LAID`] + its
 /// index, the design's kept `when` lines at their own; and each axis of

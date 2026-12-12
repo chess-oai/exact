@@ -830,8 +830,12 @@ final class BoxExtensionIOSTests: XCTestCase {
         for view in p.views.values { view.layer.displayIfNeeded() }
 
         let image = capture(window)
-        XCTAssertTrue(near(pixel(image, at: CGPoint(x: 20, y: 140)), [255, 0, 0]), "left reached band mirrors the hero: \(pixel(image, at: CGPoint(x: 20, y: 140)))")
-        XCTAssertTrue(near(pixel(image, at: CGPoint(x: 270, y: 140)), [255, 0, 0]), "right reached band mirrors the hero: \(pixel(image, at: CGPoint(x: 270, y: 140)))")
+        // Sample the hero's middle row after UIKit's adjusted inset moves it in the window
+        let row = hero.convert(CGPoint(x: hero.bounds.midX, y: hero.bounds.midY), to: window).y
+        let left = pixel(image, at: CGPoint(x: 20, y: row))
+        let right = pixel(image, at: CGPoint(x: 270, y: row))
+        XCTAssertTrue(near(left, [255, 0, 0]), "left reached band mirrors the hero: \(left)")
+        XCTAssertTrue(near(right, [255, 0, 0]), "right reached band mirrors the hero: \(right)")
     }
 
     /// The window as it shows, at 1x (docs/testing.md, "Pixels").

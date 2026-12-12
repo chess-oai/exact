@@ -47,6 +47,16 @@ struct Press {
     at: Instant,
 }
 
+/// A route arrival deferred while the incoming route is inert (`navigation.arriving`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Pending {
+    route: ViewId,
+    /// Where focus stood when the route arrived; if it moves before landing, landing yields.
+    from: Option<ViewId>,
+    /// Focus-ring visibility from the press that opened the route (`None` for non-press arrivals).
+    ring: Option<bool>,
+}
+
 /// What the focus's following of the route keeps.
 #[derive(Default)]
 pub(super) struct State {
@@ -61,6 +71,12 @@ pub(super) struct State {
     /// (a browser blurs an inert element later), so it is what the route's
     /// arrival finds there.
     inert: Option<ViewId>,
+    /// Route arrival deferred while its entrance holds input (`navigation.arriving`).
+    pub(super) pending: Option<Pending>,
+    /// Automatic route-arrival focus placed while a descendant `autofocus` may still be in flight.
+    pub(super) arrived: Option<ViewId>,
+    /// Explicit or pointer blur during an arrival or flight: suppresses landing autofocus until settled.
+    pub(super) blurred: bool,
 }
 
 impl<D: DataSource> Presenter<D> {
@@ -83,6 +99,26 @@ impl<D: DataSource> Presenter<D> {
     /// takes it, when nothing has it or a surface's focus handed it on
     /// (LLP 1035.000 D9), with its `focus` and bubbling `focusin` (#283).
     pub(super) fn autofocus(&mut self) -> Option<String> {
+        self.offer_autofocus(true)
+    }
+
+    /// Whether an `autofocus` node not yet offered can take the focus.
+    pub(super) fn autofocus_waits(&self) -> bool {
+        let kernel = self.host.kernel();
+        kernel.has_prop(PropId::Autofocus)
+            && kernel
+                .preorder_where(&kernel.roots(), |_, props| {
+                    props.bool(PropId::Autofocus) == Some(true)
+                })
+                .into_iter()
+                .any(|id| {
+                    !self.autofocus_processed.contains(&id)
+                        && self.focusable(id)
+                        && self.focus_refusal(id).is_none()
+                })
+    }
+
+    fn offer_autofocus(&mut self, focus: bool) -> Option<String> {
         // Only autofocus nodes matter: a walk that keeps those, in
         // preorder, not an export row per node of every mounted row.
         let kernel = self.host.kernel();
@@ -122,6 +158,9 @@ impl<D: DataSource> Presenter<D> {
                 continue;
             }
             self.autofocus_processed.insert(id);
+            if !focus {
+                continue;
+            }
             // A `focus()` waiting for its node to land holds the focus it will
             // take: on the web that node has it, and an `autofocus` yields.
             let waiting = self.host.flights.focus.is_some();
@@ -135,30 +174,70 @@ impl<D: DataSource> Presenter<D> {
         None
     }
 
-    /// A flight ended: the node a `focus()` named in the air takes the focus
-    /// once it flies no longer, and an `autofocus` refused there is offered.
-    #[cfg(any(target_os = "android", test))]
-    pub(crate) fn focus_landed(&mut self) {
+    /// A flight or arriving entrance ended: a `focus()` waiting in the air takes
+    /// focus once it is held no longer, an `autofocus` refused there is offered,
+    /// and a deferred route arrival places focus if nothing else has taken it.
+    pub(crate) fn focus_landed(&mut self) -> Option<String> {
         if !std::mem::take(&mut self.host.flights.landed) {
-            return;
+            return None;
         }
         let kernel = self.host.kernel();
         let asked = (self.host.flights.focus)
             .and_then(|key| kernel.node_by_key(key))
             .map(|n| n.id);
         let prevent_scroll = self.host.flights.focus_prevent_scroll;
-        if asked.is_none_or(|id| !self.host.flying(id)) {
+        let still_held = asked.is_some_and(|id| self.host.flying(id) || self.host.arriving(id));
+        if !still_held {
             self.host.flights.focus = None;
             self.host.flights.focus_prevent_scroll = false;
         }
-        let error = match asked.filter(|&id| self.focusable(id) && self.focus_refusal(id).is_none())
+        if let Some(id) = asked
+            .filter(|&id| !still_held && self.focusable(id) && self.focus_refusal(id).is_none())
         {
-            Some(id) => self.focus_node(id, !prevent_scroll),
-            None => self.autofocus(),
-        };
-        if let Some(error) = error {
-            self.host.log(error);
+            self.route_focus.pending = None;
+            self.route_focus.arrived = None;
+            self.route_focus.blurred = false;
+            return self.focus_node(id, !prevent_scroll);
         }
+        if self.route_focus.blurred {
+            if self.host.navigation.arriving.is_none() && !self.host.has_flights() {
+                self.route_focus.blurred = false;
+            }
+            let _ = self.offer_autofocus(false);
+            return None;
+        }
+        if let Some(pending) = self.route_focus.pending.take() {
+            if self.host.navigation.arriving == Some(pending.route) {
+                self.route_focus.pending = Some(pending);
+                return None;
+            }
+            let on_top =
+                self.host.shown_stack().and_then(|s| s.last().copied()) == Some(pending.route);
+            if on_top && !still_held && self.focus == pending.from {
+                let prior = self.autofocus_from;
+                self.autofocus_from = pending.from;
+                let error = self.autofocus();
+                self.autofocus_from = prior;
+                if error.is_some() || self.focus != pending.from {
+                    return error;
+                }
+                let to = self.route_title(pending.route).unwrap_or(pending.route);
+                let error = match pending.ring {
+                    Some(ring) => self.set_focus_ring(Some(to), self.host.now(), ring),
+                    None => self.set_focus(Some(to), self.host.now()),
+                };
+                self.route_focus.arrived = (self.focus == Some(to)).then_some(to);
+                return error;
+            }
+            return None;
+        }
+        let prior = self.autofocus_from;
+        if self.route_focus.arrived.is_some() && self.focus == self.route_focus.arrived {
+            self.autofocus_from = self.route_focus.arrived;
+        }
+        let error = self.autofocus();
+        self.autofocus_from = prior;
+        error
     }
 
     /// Whether `id` is what a press presses: a button, a link or a tab
@@ -249,6 +328,9 @@ impl<D: DataSource> Presenter<D> {
             state.origins.insert(top, from.flatten());
         }
         state.pressed = None;
+        state.pending = None;
+        state.arrived = None;
+        state.blurred = false;
         let origin = left.and_then(|at| state.origins.get(was.get(at + 1)?).copied().flatten());
         state
             .origins
@@ -263,6 +345,14 @@ impl<D: DataSource> Presenter<D> {
                 return;
             }
         }
+        if left.is_none() && self.host.navigation.arriving == Some(top) {
+            self.route_focus.pending = Some(Pending {
+                route: top,
+                from: self.focus,
+                ring: by.is_some().then_some(!self.brush.pointer_modality),
+            });
+            return;
+        }
         let to = origin
             .filter(|id| self.lands(*id))
             .or_else(|| self.route_title(top))
@@ -272,6 +362,9 @@ impl<D: DataSource> Presenter<D> {
         } else {
             self.set_focus(Some(to), self.host.now())
         };
+        if left.is_none() && self.focus == Some(to) {
+            self.route_focus.arrived = Some(to);
+        }
         if let Some(e) = error {
             eprintln!("exact: {e}");
         }

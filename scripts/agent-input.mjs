@@ -82,7 +82,7 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
     /** The contact this session holds, `{x, y}` in the viewport's space, or null. */
     contact: null,
     /** A press on the target through the host's input path (an iframe target accepts guest `selector` or `x`/`y`);
-     * with `{ wheel: [dx, dy] }`, a wheel over it (dy > 0 scrolls down); with `{ hover: true }`, the pointer moved
+     * with `{ wheel: [dx, dy] }`, a wheel over it (dy > 0 scrolls down); with `{ hover: true[, at: [x, y]] }`, the pointer moved
      * onto it (a hover — and off whatever it was over); with `{ down: true[, at: [x, y]] }`, a contact goes down on
      * it (at its centre, or at an offset from its corner) and stays down until `pointer('up')` (LLP 1035.003 D1).
      * Every reply says how it was delivered (`delivery`), by which carrier, in which mode. */
@@ -145,7 +145,7 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
           throw new Error(
             `part ${owner.part}: ${JSON.stringify(target)} changed from view ${owner.id} to view ${found.id} between the aim and the delivery`,
           );
-        node = { id: found.id, handlers: found.handlers };
+        node = { id: found.id, ...(found.type ? { type: found.type } : {}), handlers: found.handlers };
       } else {
         const resolved = {};
         const part = await partTap({ s, host, touch, resolved }, target, opts);
@@ -215,8 +215,15 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
           throw new Error(
             `${target} has no screen box; layout ${target} shows visibility; state world:* shows camera/components`,
           );
-        const x = b.x + b.w / 2,
-          y = b.y + b.h / 2;
+        if (opts.at !== undefined) {
+          const [ax, ay] = opts.at;
+          if (ax < 0 || ay < 0 || ax >= b.w || ay >= b.h) {
+            const form = button[0] ?? (opts.wheel ? 'wheel' : opts.hover ? 'hover' : 'a press');
+            throw new Error(`${form} at must be inside the target box`);
+          }
+        }
+        const x = opts.at !== undefined ? b.x + opts.at[0] : b.x + b.w / 2,
+          y = opts.at !== undefined ? b.y + opts.at[1] : b.y + b.h / 2;
         const { hit } = await s.op({ op: 'layout', id: node.id, world: true, x, y });
         if (!hit)
           throw new Error(
@@ -281,14 +288,17 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
       const pressAt =
         !button.length &&
         !opts.wheel &&
+        !opts.hover &&
+        !opts.drop &&
+        !opts.dragenter &&
         opts.down !== true &&
         opts.pinch === undefined &&
         opts.fingers === undefined &&
         !opts.drag &&
         opts.at !== undefined;
       const form =
-        (button.length || opts.wheel || pressAt) && opts.at !== undefined
-          ? (button[0] ?? (opts.wheel ? 'wheel' : 'a press'))
+        (button.length || opts.wheel || opts.hover || opts.drop || opts.dragenter || pressAt) && opts.at !== undefined
+          ? (button[0] ?? (opts.wheel ? 'wheel' : opts.hover ? 'hover' : opts.drop ? 'drop' : opts.dragenter ? 'dragenter' : 'a press'))
           : null;
       const targetLayout = async () => {
         const layout = await s.layout();
@@ -305,13 +315,14 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
             'macos',
             'mac',
             'host',
-            ...(pressAt || ['contextmenu', 'dblclick'].includes(form) ? ['ios', 'host-ios'] : []),
+            ...(pressAt || ['contextmenu', 'dblclick', 'hover', 'drop', 'dragenter'].includes(form) ? ['ios', 'host-ios'] : []),
           ].includes(host)
         )
           // iOS: a press, and the long press and double tap that select text there (LLP 1115.000 D11.6)
           throw new Error(`${host} does not carry ${form} at an explicit point`);
         const { box: b } = await targetLayout(), [x, y] = opts.at;
-        if (!b || x < 0 || y < 0 || x >= b.w || y >= b.h) throw new Error(`${form} at must be inside the target box`);
+        const svgOverflow = String(node.type ?? '').toLowerCase() === 'svg' && ['hover', 'a press'].includes(form);
+        if (!b || (!svgOverflow && (x < 0 || y < 0 || x >= b.w || y >= b.h))) throw new Error(`${form} at must be inside the target box`);
       }
       if (opts.pinch !== undefined && !['web', 'ios', 'macos', 'mac', 'android', 'windows'].includes(host))
         return s.tagged({
@@ -452,20 +463,22 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
       // first step, and the move is then the carrier's own, on real time.
       const clockedMove = async (opts) => {
         const { x, y, dx = 0, dy = 0, ms, ...rest } = opts;
-        const from = s.contact, to = [x ?? from.x + dx, y ?? from.y + dy], steps = Math.ceil(ms / FRAME_MS);
+        const from = s.contact, start = { x: from.x, y: from.y }, to = [x ?? from.x + dx, y ?? from.y + dy], steps = Math.ceil(ms / FRAME_MS);
         let r, at, delivered = 0;
         for (let i = 1, done = 0; i <= steps; i++) {
+          if (s.contact !== from) return { error: 'contact ended during move', ...(delivered ? { at } : {}) };
           // Whole milliseconds until the last, so the clock's sum is exact; each sample at most `FRAME_MS` on.
           const t = i === steps ? ms : Math.floor((ms * i) / steps), f = i / steps;
           try { await s.clock(`+${t - done}`); } catch (error) {
             if (i === 1 && /display's clock|--live/.test(error.message)) return carrier.input(null, 'move', opts);
             throw error;
           }
-          r = await carrier.input(null, 'move', { ...(i === 1 ? rest : {}), x: from.x + (to[0] - from.x) * f, y: from.y + (to[1] - from.y) * f, ms: t - done });
+          if (s.contact !== from) return { error: 'contact ended during move', ...(delivered ? { at } : {}) };
+          r = await carrier.input(null, 'move', { ...(i === 1 ? rest : {}), x: start.x + (to[0] - start.x) * f, y: start.y + (to[1] - start.y) * f, ms: t - done });
           done = t;
           if (r.error || r.delivery === 'unsupported' || r.contact === false) break;
           delivered++;
-          at = Array.isArray(r.at) ? r.at : [from.x + (to[0] - from.x) * f, from.y + (to[1] - from.y) * f];
+          at = Array.isArray(r.at) ? r.at : [start.x + (to[0] - start.x) * f, start.y + (to[1] - start.y) * f];
         }
         // Where the delivered samples left the contact, when a later one was refused without saying.
         return r.error && !Array.isArray(r.at) && delivered ? { ...r, at } : r;
@@ -510,13 +523,13 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
           carrier: host,
           mode: timing,
         }); // one real touch, played at the lift (agent-drag.mjs)
-      const before = s.now,
+      const own = s.contact, before = s.now,
         r = phase === 'move' && timing !== 'platform' && opts.ms > 0 && opts.ms <= MOVE_MS ? await clockedMove(opts) : await carrier.input(null, phase, opts);
-      if (r.delivery !== 'unsupported') {
+      if (r.delivery !== 'unsupported' && s.contact === own) {
         if (Number.isFinite(r.clock)) s.now = r.clock;
         if (r.contact === false || phase === 'up' || phase === 'cancel') s.contact = null;
         // A move refused partway answers where the delivered samples left the contact.
-        else if (phase === 'move' && Array.isArray(r.at)) s.contact = { x: r.at[0], y: r.at[1] };
+        else if (phase === 'move' && Array.isArray(r.at)) { own.x = r.at[0]; own.y = r.at[1]; }
       }
       // A virtual hold seeks the clock (platformer R7). The reader can wait without a new commit.
       if (phase === 'hold' && opts.virtual && opts.ms > 0 && !(r.waitMs > 0) &&
@@ -679,7 +692,7 @@ export async function partTap({ s, host, touch, resolved }, target, opts = {}) {
   if (!Array.isArray(nodes)) throw new Error('tree reply has no nodes');
   const whole = await s.find(target, false, false, nodes);
   if (whole) {
-    if (resolved) resolved.node = { id: whole.id, handlers: whole.handlers };
+    if (resolved) resolved.node = { id: whole.id, ...(whole.type ? { type: whole.type } : {}), handlers: whole.handlers };
     return null;
   }
   const node = await s.find(of, false, true, nodes).catch((error) => {
@@ -693,6 +706,8 @@ export async function partTap({ s, host, touch, resolved }, target, opts = {}) {
   // A drag from outside lands on a view, which a part's landing check does not read: refused before anything is aimed
   const brought = ['drop', 'dragenter', 'dragleave'].find((k) => opts[k] !== undefined);
   if (brought) throw new MalformedOperation(`${brought}: ${target} is a part, which takes a pointer; aim the drag at the view that holds it, ${of}`);
+  // The host aims a part's middle itself; a caller-supplied point cannot be placed against the part
+  if (opts.at !== undefined) throw new MalformedOperation(`at: ${target} is a part, which the host aims at its middle; tap ${target} without at, or aim at ${of}`);
   const missing = [
     `part ${name}: view ${node.id} has no live part of that id`,
     `part ${name}: no view ${node.id}`,

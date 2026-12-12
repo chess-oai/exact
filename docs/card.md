@@ -5,7 +5,7 @@ xs.at(i) -> option<T>  (-1 is last)
 atan2(y, x) -> number
 back(router) -> Router
 calendarDiff(from, to, "years"|"months") -> option<number>  (whole; YYYY-MM-DD)
-cbrt(x) -> number
+cbrt|exp|sqrt(x) -> number
 ceil|floor(n) -> number
 xs.concat(ys) -> T[]
 cos|sin(rad) -> number
@@ -17,8 +17,8 @@ text.endsWith(suffix) -> bool
 xs.filter(x => bool) -> T[]
 first(xs) -> option<T>
 xs.flat() -> T[]
-foldAccents(text) -> string  (strip accents for matching)
-formatDate(msOrDayKey, offset, "medium"|"month-year"|"month-day"|"iso") -> string
+foldAccents(text) -> string  (strip accents)
+formatDate(msOrDayKey, offset, "medium"|"month-year"|"month-day"|"weekday"|"weekday-short"|"weekday-narrow"|"month"|"month-short"|"iso") -> string
 formatDay(then, now, offset, "day"|"day-time"|"list"|"section") -> string  (Today)
 formatDecimal(units, digits) -> string  (cents to "12.34"; literal digits)
 formatNumber(n, "currency", code) | formatNumber(n, "decimal", digits?) | formatNumber(n, "compact"|"percent") -> string
@@ -69,13 +69,13 @@ image "…": alt decoding; on load
 button: disabled buttonStyle destructive; on press
 link: href; on press
 input textarea: value placeholder maxlength inputmode enterkeyhint autocomplete autocapitalize autocorrect spellcheck writingsuggestions autofocus disabled readonly emojiPicker; on input change select selectionchange beforeinput compositionstart compositionend
-input: type min max step checked name accept multiple; on submit
+input: type min max step checked name accept multiple keyboardDoneButton; on submit
 textarea: rows markup
 select: value disabled; on change
 option "…": value
 time: datetime format
 progress: value max start end
-list: listStyle appearance virtualized refreshing scroll-start; on reachstart reachend refresh
+list: listStyle appearance virtualized refreshing scroll-start; on reachstart reachend visiblerangechange refresh
 scroll: scrollTop scrollZoom navigationScroll keyboardDismissMode; on scroll scrollend
 dialog: closedby; on cancel close
 
@@ -102,7 +102,7 @@ tap "intro" drag 0 -170 over 400 hold 200
 rotate <orientation>
 back
 presence allow (cancel, fail, lockout, invalidated)
-fail, pass, hold, release fetch · drop stream
+fail, pass, hold, release fetch/source · drop stream
 answer fetch, answer stream, pass stream, answer source
 request POST "/items" {…} as grace expect 409
 size 390x844, at "/item/7#moves", epoch, time-zone, locale, seed, before data
@@ -117,7 +117,7 @@ check [dark|both] · screenshot <png> [over <ms> every <ms>] [window]  window: b
 screenshot <png> compare <ref> · prefer <feature> <value> · fail|pass fetch <prefix>
 
 how (snippets compile)
-a second screen, a sheet: Use a route for a screen. A sheet has `navigationPresentation="modal"`; Cancel has the `navigationBack` id (`pattern list-detail`).
+a second screen, a sheet: Use a route per screen. Sheets set `navigationPresentation="modal"`; Cancel uses `navigationBack` id (`pattern list-detail`).
   routes nav
     home "/"
       edit "/edit"
@@ -143,7 +143,7 @@ a second screen, a sheet: Use a route for a screen. A sheet has `navigationPrese
             text "New" role="heading"
             button press=save buttonStyle="bordered-prominent" aria-label="Save"
               image "symbol:checkmark"
-a confirmation: Confirm irreversible actions: `aria-label` asks; `press` acts; `command="close"` closes. Cancel has no `press`. `showModal(id)` opens it too.
+a confirmation: Confirm destructive actions: `aria-label` asks, `press` acts, `command="close"` closes (Cancel omits `press`); or `showModal(id)`.
   state n = 1
   action remove
     n = 0
@@ -161,9 +161,9 @@ a timer: `every(ms, action)` repeats; `after(ms, action)` runs once. Options: `w
   action step
     now = performanceNow()
   text `${now}`
-keeping a value: `persist`: root `state`, a number, string or bool (or an option or list of one) up to 16 KB. Records go in a source (`files-and-grants`).
+keeping a value: `persist`: root `state` (number/string/bool, option or list), ≤16 KB. Records go in a source (`files-and-grants`).
   state units = "C" persist
-colour: Leave the accent unsaid (a brand is an app.forma) and controls unpainted; elsewhere a role (follows the scheme): text `label`, `secondary-label`; a card `secondary-background`; a fill `secondary-fill`; a hue `system-red`… No hex.
+colour: Leave accent unsaid (brand: app.forma) and controls unpainted; elsewhere use a role (follows scheme): text `label`/`secondary-label`, card `secondary-background`, fill `secondary-fill`, hue `system-red`… No hex.
   main
     text "Total" color="-exact-secondary-label"
     view padding=12 background-color="-exact-secondary-background"
@@ -176,7 +176,7 @@ reading and writing data: app.ts's `loadItems`, `addItem` match their shape; ref
   action add
     send added = addItem("Milk")
   text items.join(", ")
-a dated record: The write reads the clock, not a ticked `now`; `performanceNow()` alone restarts at 0. `"iso"` is the day, compared as text; `formatDay(at, now, …)` labels it. Tests pin `epoch` and `time-zone`.
+a dated record: Writes read the clock, not ticked `now`; `performanceNow()` restarts at 0. `"iso"` keys days as text; `formatDay(at, now, …)` labels them. Tests pin `epoch` and `time-zone`.
   shape Time
     epochAtZero: number
     utcOffset: number
@@ -191,7 +191,7 @@ a test, and verify: Fresh store per test; `reload` keeps it. `clock data` lands 
     clock data
     reload
     expect text "n" == "1"
-composing a screen: One focal point. Use parts, a filled button and live header search. See `grouped-form`. Nest buttons under `EmptyState`.
+composing a screen: One focal point; use parts, filled buttons, header search (`grouped-form`), buttons in `EmptyState`.
   use SummaryCard from "exact:content"
   column gap=16 padding=16
     SummaryCard(label="Streak", value="12", detail="days in a row", progress=none, symbol=none)
@@ -199,7 +199,7 @@ composing a screen: One focal point. Use parts, a filled button and live header 
       text "Log today"
 
 rules
-- After captured arguments, fields, selects and dates pass text; checkboxes and switches bools; ranges numbers; `press` and `submit` none. `change=set(i.id)` calls `set(id, payload)`.
+- After captured args, fields/selects/dates pass text; checkboxes/switches bools; ranges numbers; `press`/`submit` none. `change=set(i.id)` calls `set(id, payload)`.
 
 ```contract
 component App
@@ -215,8 +215,8 @@ component App
       input type="checkbox" checked=on change=setOn aria-label="On"
 ```
 - `select value=v change=set` holds `option "Label" value="x"`. Tabs: a `row role="tablist"` of `button role="tab" aria-controls="panel-x" aria-selected=… press=…`, each panel a `column role="tabpanel" id="panel-x"`; `routes nav`, `tab`, `select(nav, name)`.
-- `min`, `max`, `step` are numbers; with `inputmode="decimal"` a negative `min` gives the pad its ± key.
-- Screen readers announce changes to mounted `text role="status"` or `"alert"` (`vocab live`).
-- Not in Contract: abs pow sqrt sort reduce find some every contains padStart parseInt.
+- `min`, `max`, `step` are numbers; with `inputmode="decimal"` a negative `min` gives the pad a ± key.
+- Screen readers announce mounted `text role="status"` or `"alert"` changes (`vocab live`).
+- Not in Contract: abs pow sort reduce find some every contains padStart parseInt.
 idioms with code: viewport-and-container-units bluetooth scroll loading plural choice select screen notfound modal confirm date persist forget swipe task mutation resource transient source match switch for if let fn shape props derive action stepper gradients menu search menubar ::placeholder ::backdrop view-transition glass bar-buttons haptics symbol-effect status-bar live toast titlebar share showFile use members svg env edges safe-area var media css cache rtl :active
 symbol roles ("symbol:<role>"; * has a <role>-fill; symbol:sf/<name> is Apple-only): back close compose add microphone send search copy select-text more delete forward home* person* messages notifications* settings repeat activity bookmark* document select* reorder list cart sort filter heart* reply share ellipsis photo play* pause* skip-back-15 skip-forward-15 skip-back-30 skip-forward-30 speaker speaker-mute moon pin link checkmark forward-chevron at hashtag follow sign-out quote feeds calendar book layers lock people stop* circle alert* minus-circle pencil waveform info* camera star* minus chart sparkles refresh menu adjust chooser download install open-app download-pending package mail emoji translate bag* phone smartphone article radio running walking stopwatch timer history ruler speed location* location-off* skip-next* finish globe sim-card*

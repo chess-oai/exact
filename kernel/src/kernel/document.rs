@@ -227,6 +227,9 @@ impl Kernel {
             });
         }
         let captured = self.capture_removed_focus(Some(ops), batch);
+        let ops_affect_pairs = ops_affect_shared_elements(ops);
+        let mut value_targets = Vec::new();
+        capture_value_targets(&self.arena, ops, &mut value_targets);
         let changed_language =
             language.is_some_and(|(lang, _)| lang != self.arena.document_language);
         let next_epoch = self.epoch + 1;
@@ -249,7 +252,7 @@ impl Kernel {
         if changed_language {
             self.measurer.set_language(&self.arena.document_language);
         }
-        Ok(self.publish_document_commit(receipt))
+        Ok(self.publish_document_commit(receipt, ops_affect_pairs, value_targets))
     }
 
     /// Begin one logical commit, resolving computed styles without publishing
@@ -270,6 +273,8 @@ impl Kernel {
             ));
         }
         let mut commit = Box::new(txn::DocumentCommit::new(batch, root_id, self.epoch + 1));
+        self.document_commit_shared_elements = false;
+        self.document_commit_values.clear();
         if !self.detached {
             commit.removed_focus = self.capture_removed_focus(None, batch);
         }
@@ -319,6 +324,8 @@ impl Kernel {
             .take()
             .expect("active commit checked above");
         let removed_focus = commit.removed_focus.take();
+        let ops_affect_pairs = std::mem::take(&mut self.document_commit_shared_elements);
+        let value_targets = std::mem::take(&mut self.document_commit_values);
         let mut receipt = txn::finish_document(&self.arena, *commit);
         if self.detached {
             receipt.epoch = self.epoch;
@@ -329,7 +336,7 @@ impl Kernel {
             let arena = &self.arena;
             self.awaiting.retain(|key| arena.resolve(*key).is_some());
         }
-        Ok(self.publish_document_commit(receipt))
+        Ok(self.publish_document_commit(receipt, ops_affect_pairs, value_targets))
     }
 
     fn apply_document_phase(
@@ -343,8 +350,11 @@ impl Kernel {
         }
         let changed_language =
             language.is_some_and(|(lang, _)| lang != self.arena.document_language);
+        let ops_affect_pairs = ops_affect_shared_elements(ops);
+        let mut phase_values = std::mem::take(&mut self.document_commit_values);
+        capture_value_targets(&self.arena, ops, &mut phase_values);
         let mut unmirrored = Unmirrored;
-        txn::continue_document(
+        let result = txn::continue_document(
             Target {
                 arena: &mut self.arena,
                 layout: match self.layout.as_deref_mut() {
@@ -356,20 +366,46 @@ impl Kernel {
             ops,
             language,
             commit,
-        )?;
+        );
+        self.document_commit_values = phase_values;
+        result?;
+        self.document_commit_shared_elements |= ops_affect_pairs;
         if changed_language {
             self.measurer.set_language(&self.arena.document_language);
         }
         Ok(())
     }
 
-    fn publish_document_commit(&mut self, mut receipt: CommitReceipt) -> CommitReceipt {
+    fn publish_document_commit(
+        &mut self,
+        mut receipt: CommitReceipt,
+        ops_affect_pairs: bool,
+        value_targets: Vec<(NodeKey, String)>,
+    ) -> CommitReceipt {
         let changed = !receipt.created.is_empty()
             || !receipt.destroyed.is_empty()
             || !receipt.touched.is_empty();
         if changed {
             self.epoch = receipt.epoch;
+            if ops_affect_pairs
+                || !receipt.created.is_empty()
+                || !receipt.destroyed.is_empty()
+                || !receipt.display_changed.is_empty()
+                || !receipt.reparented.is_empty()
+            {
+                self.shared_element_epoch += 1;
+            }
             self.arena.observations.clear_scroll_max();
+        }
+        for key in &receipt.destroyed {
+            self.value_revisions.remove(key);
+        }
+        for (key, old_shown) in value_targets {
+            if let Some(slot) = self.arena.resolve(key) {
+                if shown_value(&self.arena, slot) != old_shown {
+                    *self.value_revisions.entry(key).or_insert(0) += 1;
+                }
+            }
         }
         // A row destroyed before it showed stops waiting; live generations
         // awaited during a multi-phase commit remain held.
@@ -420,5 +456,58 @@ impl Kernel {
             self.wide_changed();
         }
         receipt
+    }
+}
+
+fn ops_affect_shared_elements(ops: &[Op]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::CreateView { .. }
+                | Op::DestroyView { .. }
+                | Op::SetChildren { .. }
+                | Op::AttachRoot { .. }
+                | Op::SetProp {
+                    prop: PropId::SharedElement,
+                    ..
+                }
+                | Op::ClearProp {
+                    prop: PropId::SharedElement,
+                    ..
+                }
+        )
+    })
+}
+
+fn shown_value(arena: &NodeArena, slot: u32) -> String {
+    let props = arena.props(slot);
+    if arena.node_type(slot) == NodeType::TextInput {
+        crate::control::bound_field_value(props).into_owned()
+    } else {
+        props.str(PropId::Value).unwrap_or("").to_owned()
+    }
+}
+
+fn capture_value_targets(arena: &NodeArena, ops: &[Op], out: &mut Vec<(NodeKey, String)>) {
+    for op in ops {
+        let id = match op {
+            Op::SetProp {
+                id,
+                prop: PropId::Value,
+                ..
+            }
+            | Op::ClearProp {
+                id,
+                prop: PropId::Value,
+            } => *id,
+            _ => continue,
+        };
+        let Some(slot) = arena.slot_of(id) else {
+            continue;
+        };
+        let key = arena.key(slot);
+        if !out.iter().any(|(k, _)| *k == key) {
+            out.push((key, shown_value(arena, slot)));
+        }
     }
 }

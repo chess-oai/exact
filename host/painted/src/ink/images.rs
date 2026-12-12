@@ -6,9 +6,12 @@ use std::sync::Weak;
 const IDLE_BYTES: u64 = 8 << 20;
 const IDLE_BITMAPS: usize = 64;
 
+type BitmapKey = (usize, [u32; 2], bool);
+type BitmapEntry = (Arc<Bitmap>, TextureId);
+
 #[derive(Default)]
 pub(super) struct Images {
-    bitmaps: HashMap<(usize, [u32; 2]), (Arc<Bitmap>, TextureId)>,
+    bitmaps: HashMap<BitmapKey, BitmapEntry>,
     idle: IdleBitmaps,
     pixmaps: HashMap<usize, Uploaded>,
     /// A recorded revision keeps its texture without holding the CPU pixels.
@@ -24,14 +27,14 @@ pub(super) struct Images {
 #[derive(Default)]
 struct IdleBitmaps {
     /// Full-size bitmap textures kept in the order they left the frame.
-    entries: VecDeque<(Weak<Bitmap>, TextureId, u64)>,
+    entries: VecDeque<(Weak<Bitmap>, TextureId, u64, bool)>,
     bytes: u64,
 }
 
 impl IdleBitmaps {
-    fn mip_bytes(width: u32, height: u32) -> u64 {
+    fn texture_bytes(width: u32, height: u32, mipmapped: bool) -> u64 {
         let desc = TextureDesc {
-            mipmapped: true,
+            mipmapped,
             ..TextureDesc::rgba(width, height)
         };
         (0..desc.levels())
@@ -43,35 +46,53 @@ impl IdleBitmaps {
             .sum()
     }
 
-    fn remove(&mut self, index: usize) -> TextureId {
-        let (_, texture, bytes) = self.entries.remove(index).unwrap();
+    fn remove(&mut self, index: usize) -> (TextureId, bool) {
+        let (_, texture, bytes, mipmapped) = self.entries.remove(index).unwrap();
         self.bytes -= bytes;
-        texture
+        (texture, mipmapped)
     }
 
-    fn take(&mut self, image: &Arc<Bitmap>, size: [u32; 2]) -> Option<TextureId> {
+    fn take(
+        &mut self,
+        device: &mut impl Device,
+        image: &Arc<Bitmap>,
+        size: [u32; 2],
+        mipmapped: bool,
+    ) -> Result<Option<(TextureId, bool)>> {
         if size != [image.width(), image.height()] {
-            return None;
+            return Ok(None);
         }
         // A Weak keeps its allocation address reserved even after the decoded pixels drop.
-        let i = self
+        if let Some(i) = self
             .entries
             .iter()
-            .position(|(owner, _, _)| owner.as_ptr() == Arc::as_ptr(image))?;
-        Some(self.remove(i))
+            .position(|(owner, _, _, m)| owner.as_ptr() == Arc::as_ptr(image) && (*m || !mipmapped))
+        {
+            return Ok(Some(self.remove(i)));
+        }
+        if mipmapped {
+            if let Some(i) = self
+                .entries
+                .iter()
+                .position(|(owner, _, _, _)| owner.as_ptr() == Arc::as_ptr(image))
+            {
+                device.retire_texture(self.remove(i).0)?;
+            }
+        }
+        Ok(None)
     }
 
-    fn take_texture(&mut self, texture: TextureId) -> Option<Arc<Bitmap>> {
-        let i = self.entries.iter().position(|(_, t, _)| *t == texture)?;
+    fn take_texture(&mut self, texture: TextureId) -> Option<(Arc<Bitmap>, bool)> {
+        let i = self.entries.iter().position(|(_, t, _, _)| *t == texture)?;
         let image = self.entries[i].0.upgrade()?;
-        self.remove(i);
-        Some(image)
+        let (_, mipmapped) = self.remove(i);
+        Some((image, mipmapped))
     }
 
     fn sweep(&mut self, device: &mut impl Device, all: bool) -> Result<()> {
         for i in (0..self.entries.len()).rev() {
             if all || self.entries[i].0.strong_count() == 0 {
-                device.retire_texture(self.remove(i))?;
+                device.retire_texture(self.remove(i).0)?;
             }
         }
         Ok(())
@@ -82,20 +103,21 @@ impl IdleBitmaps {
         device: &mut impl Device,
         image: Arc<Bitmap>,
         texture: TextureId,
+        mipmapped: bool,
     ) -> Result<()> {
         let (w, h) = (image.width(), image.height());
         if Arc::strong_count(&image) == 1 || w == 0 || h == 0 {
             return device.retire_texture(texture);
         }
-        let bytes = Self::mip_bytes(w, h);
+        let bytes = Self::texture_bytes(w, h, mipmapped);
         if bytes > IDLE_BYTES {
             return device.retire_texture(texture);
         }
         self.entries
-            .push_back((Arc::downgrade(&image), texture, bytes));
+            .push_back((Arc::downgrade(&image), texture, bytes, mipmapped));
         self.bytes += bytes;
         while self.entries.len() > IDLE_BITMAPS || self.bytes > IDLE_BYTES {
-            device.retire_texture(self.remove(0))?;
+            device.retire_texture(self.remove(0).0)?;
         }
         Ok(())
     }
@@ -120,10 +142,11 @@ impl Images {
             || self.frames.values().any(|&t| t == texture)
         {
             *self.pins.entry(texture).or_default() += 1;
-        } else if let Some(image) = self.idle.take_texture(texture) {
+        } else if let Some((image, mipmapped)) = self.idle.take_texture(texture) {
             let key = (
                 Arc::as_ptr(&image) as usize,
                 [image.width(), image.height()],
+                mipmapped,
             );
             self.bitmaps.insert(key, (image, texture));
             *self.pins.entry(texture).or_default() += 1;
@@ -142,20 +165,19 @@ impl Images {
     pub fn begin(&mut self, device: &mut impl Device) -> Result<()> {
         self.used.clear();
         let mut counts = HashMap::new();
-        for &(address, _) in self.bitmaps.keys() {
+        for &(address, _, _) in self.bitmaps.keys() {
             *counts.entry(address).or_insert(0) += 1;
         }
         let dead: std::collections::HashSet<_> = self
             .bitmaps
             .iter()
-            .filter_map(|(&(address, _), (p, _))| {
+            .filter_map(|(&(address, _, _), (p, _))| {
                 (Arc::strong_count(p) == counts[&address]).then_some(address)
             })
             .collect();
-        for (_, (_, texture)) in self
-            .bitmaps
-            .extract_if(|(address, _), (_, t)| dead.contains(address) && !self.pins.contains_key(t))
-        {
+        for (_, (_, texture)) in self.bitmaps.extract_if(|(address, _, _), (_, t)| {
+            dead.contains(address) && !self.pins.contains_key(t)
+        }) {
             device.retire_texture(texture)?;
         }
         self.idle.sweep(device, false)?;
@@ -197,16 +219,17 @@ impl Images {
             |texture: &TextureId| !self.used.contains(texture) && !self.pins.contains_key(texture);
         if keep_idle {
             // Release unused reduced variants first so their Arcs do not keep a full-size bitmap eligible.
-            for (_, (_, texture)) in self.bitmaps.extract_if(|(_, size), (image, t)| {
+            for (_, (_, texture)) in self.bitmaps.extract_if(|(_, size, _), (image, t)| {
                 unused(t) && *size != [image.width(), image.height()]
             }) {
                 device.retire_texture(texture)?;
             }
             self.idle.sweep(device, false)?;
         }
-        for (_, (image, texture)) in self.bitmaps.extract_if(|_, (_, t)| unused(t)) {
+        for ((_, _, mipmapped), (image, texture)) in self.bitmaps.extract_if(|_, (_, t)| unused(t))
+        {
             if keep_idle {
-                self.idle.keep(device, image, texture)?;
+                self.idle.keep(device, image, texture, mipmapped)?;
             } else {
                 device.retire_texture(texture)?;
             }
@@ -227,18 +250,26 @@ impl Images {
         device: &mut impl Device,
         image: &Arc<Bitmap>,
         size: [u32; 2],
+        mipmapped: bool,
     ) -> Result<TextureId> {
-        let key = (Arc::as_ptr(image) as usize, size);
-        if let Some((_, texture)) = self.bitmaps.get(&key) {
+        let addr = Arc::as_ptr(image) as usize;
+        if let Some((_, texture)) = self.bitmaps.get(&(addr, size, true)) {
             self.used.insert(*texture);
             return Ok(*texture);
         }
-        let texture = match self.idle.take(image, size) {
-            Some(texture) => texture,
-            None => upload_bitmap(device, image, size)?,
+        if !mipmapped {
+            if let Some((_, texture)) = self.bitmaps.get(&(addr, size, false)) {
+                self.used.insert(*texture);
+                return Ok(*texture);
+            }
+        }
+        let (texture, got_mips) = match self.idle.take(device, image, size, mipmapped)? {
+            Some(found) => found,
+            None => (upload_bitmap(device, image, size, mipmapped)?, mipmapped),
         };
         self.used.insert(texture);
-        self.bitmaps.insert(key, (image.clone(), texture));
+        self.bitmaps
+            .insert((addr, size, got_mips), (image.clone(), texture));
         Ok(texture)
     }
 
@@ -317,17 +348,22 @@ impl Images {
     }
 }
 
-fn upload_bitmap(device: &mut impl Device, image: &Bitmap, size: [u32; 2]) -> Result<TextureId> {
+fn upload_bitmap(
+    device: &mut impl Device,
+    image: &Bitmap,
+    size: [u32; 2],
+    mipmapped: bool,
+) -> Result<TextureId> {
     #[cfg(target_os = "macos")]
     let _trace =
         exact_ink::device::apple::Trace::with_value(c"picture upload", image.trace_source());
     if size == [image.width(), image.height()] {
-        upload(device, image.pixels(), true)
+        upload(device, image.pixels(), mipmapped)
     } else {
         let pixels =
             exact_ink::image::reduce(image.pixels().data(), [image.width(), image.height()], size);
         let pixels = tiny_skia::PixmapRef::from_bytes(&pixels, size[0], size[1]).unwrap();
-        upload(device, pixels, true)
+        upload(device, pixels, mipmapped)
     }
 }
 

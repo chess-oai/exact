@@ -22,18 +22,22 @@
 //   closes it and does not press that button. `.applicationDefined` closes
 //   for none of those.
 //
-// So `popover="auto"` is `.transient` and `popover="manual"` is
-// `.applicationDefined`. What the page's own rules close (Escape after the
-// `key` handlers, a click outside as the driver sends one, the invoker's
-// toggle, a batch that takes the popover or its invoker away) still closes
-// it, through the same door as before; what AppKit closes itself closes the
-// page's popover with it. The edge is the popover's `position-area`: above
-// for `top`, beside for `right`, below otherwise; one whose author wrote
-// `left` or `top` points at that point of the viewport instead (LLP 1021
-// D2), as a hand-built app points one at a click. Its margin on the side
-// that faces its invoker stands between the two (AppKit's popover has none
-// of its own, so the rectangle it is anchored to is moved out by it); the
-// popover itself is the size of its border box.
+// So `popover="auto"` is `.transient` and `popover="manual"` (including any
+// computed word outside HTML's four) is `.applicationDefined`. `popover="hint"`
+// stays painted in the window it was shown in (`wantsWindow`): an `NSPopover`
+// takes the keyboard and a `.transient` one closes when another window becomes
+// key, so presenting a hint as one would close the `auto` popover under it.
+// What the page's own rules close (Escape after the `key` handlers, a click
+// outside as the driver sends one, the invoker's toggle, a batch that takes
+// the popover or its invoker away) still closes it, through the same door as
+// before; what AppKit closes itself closes the page's popover with it. The
+// edge is the popover's `position-area`: above for `top`, beside for `right`,
+// below otherwise; one whose author wrote `left` or `top` points at that
+// point of the viewport instead (LLP 1021 D2), as a hand-built app points one
+// at a click. Its margin on the side that faces its invoker stands between
+// the two (AppKit's popover has none of its own, so the rectangle it is
+// anchored to is moved out by it); the popover itself is the size of its
+// border box.
 //
 // A popover that holds an open modal dialog stays beneath it and takes no
 // mouse. AppKit closes a transient popover when the sheet's window becomes
@@ -71,27 +75,92 @@ final class NativePopover: NSObject, NSPopoverDelegate {
         popover.contentSize = home.size
         popover.delegate = self
     }
+    enum Anchor {
+        case view(NSView, NSRect, NSRectEdge)
+        case toolbar(NSToolbarItem)
+    }
     /// Where it points while shown, by its margins (the gap to its invoker):
     /// the view it was shown against, and the rectangle for given margins in it.
     var positioning: (view: NSView, rect: (PositionArea.Margins) -> NSRect)?
+    var resolveAnchor: ((PositionArea.Margins, NSRectEdge) -> Anchor?)?
     var margins = PositionArea.Margins()
+    var edge: NSRectEdge = .maxY
+    private weak var anchoredToolbarItem: NSToolbarItem?
+    private var anchoredPreferredEdge: NSRectEdge?
+
+    /// Places the popover at its current margins and `position-area` edge,
+    /// updating `positioningRect` in place when only the rectangle moves and
+    /// re-showing without animation when the edge, anchor view or toolbar
+    /// attachment changes while shown.
+    func applyAnchor(margins: PositionArea.Margins, edge: NSRectEdge, initial: Bool = false) {
+        guard let target = resolveAnchor?(margins, edge) else { return }
+        self.margins = margins
+        self.edge = edge
+        switch target {
+        case .toolbar(let item):
+            positioning = nil
+            if !initial, popover.isShown, anchoredToolbarItem === item { return }
+            anchoredToolbarItem = item
+            anchoredPreferredEdge = nil
+            reopenAnchor(initial: initial) { popover.show(relativeTo: item) }
+        case .view(let at, let rect, let preferred):
+            let sameAnchor = !initial && popover.isShown && anchoredToolbarItem == nil
+                && positioning?.view === at && anchoredPreferredEdge == preferred
+            positioning = (at, { [weak self] m in
+                guard case .view(_, let r, _)? = self?.resolveAnchor?(m, edge) else { return rect }
+                return r
+            })
+            if sameAnchor {
+                if popover.positioningRect != rect { popover.positioningRect = rect }
+                return
+            }
+            anchoredToolbarItem = nil
+            anchoredPreferredEdge = preferred
+            reopenAnchor(initial: initial) { popover.show(relativeTo: rect, of: at, preferredEdge: preferred) }
+        }
+    }
+
+    private func reopenAnchor(initial: Bool, _ show: () -> Void) {
+        guard !initial, popover.isShown else { show(); return }
+        let wasAnimated = popover.animates
+        let oldWindow = window
+        let focused = oldWindow.flatMap { host?.focusOwner($0) }
+        let selection = (oldWindow?.firstResponder as? NSTextView)?.selectedRange()
+        let wasKey = oldWindow?.isKeyWindow == true
+        popover.animates = false
+        show()
+        popover.animates = wasAnimated
+        if let destination = window, popover.isShown {
+            if wasKey { destination.makeKey() }
+            if let focused, host?.focusOwner(destination) !== focused, !focused.isHiddenOrHasHiddenAncestor {
+                destination.makeFirstResponder(focused)
+                if let selection, let editor = destination.firstResponder as? NSTextView { editor.setSelectedRange(selection) }
+            }
+        }
+    }
+
     /// Its margins changed while shown: the gap to its invoker follows.
     func reanchor(_ margins: PositionArea.Margins) {
-        guard margins != self.margins else { return }
-        self.margins = margins
-        if let positioning, popover.isShown { popover.positioningRect = positioning.rect(margins) }
+        let edge = node.map { MenuHost.edge(PositionArea.of($0)) } ?? self.edge
+        guard margins != self.margins || edge != self.edge else { return }
+        if popover.isShown { applyAnchor(margins: margins, edge: edge) }
+        else { self.margins = margins; self.edge = edge }
     }
-    /// Its insets moved while shown (LLP 1021 D2): it points at the new point.
+    /// Its insets or `position-area` changed while shown (LLP 1021 D2): it
+    /// points at the new point, edge or anchor.
     func repoint() {
-        guard let positioning, popover.isShown else { return }
-        let rect = positioning.rect(margins)
-        if popover.positioningRect != rect { popover.positioningRect = rect }
+        guard popover.isShown, let node else { return }
+        applyAnchor(margins: PositionArea.margins(of: node), edge: MenuHost.edge(PositionArea.of(node)))
     }
     /// The content's size, as layout returned it.
     func fit(_ size: CGSize) {
         guard size.width > 0, size.height > 0, popover.contentSize != size else { return }
         popover.contentSize = size
     }
+    /// AppKit is closing the popover: capture an invoker click now while
+    /// `NSApp.currentEvent` is still the dismissing mouse-down, before any
+    /// close animation defers `popoverDidClose`.
+    func popoverWillClose(_ notification: Notification) { host?.willClose(self) }
     /// AppKit has taken the popover away: its own close, or this host's.
     func popoverDidClose(_ notification: Notification) { host?.closed(self) }
     /// The subtree goes back under its authored parent, where the kernel
@@ -108,7 +177,7 @@ final class NativePopover: NSObject, NSPopoverDelegate {
 
 extension MenuHost {
     func wantsWindow(_ pop: NodeView) -> Bool {
-        pop.style["position_try_fallbacks"] == nil && !painted
+        pop.popoverKind != .hint && pop.style["position_try_fallbacks"] == nil && !pop.usesAnchorCard && !painted
             && !(paintsMenus && (isMenuShaped(pop) || isConfirmation(pop)))
     }
 
@@ -131,6 +200,64 @@ extension MenuHost {
         return window === presenter.viewport.window ? presenter.viewport : window.contentView ?? presenter.viewport
     }
 
+    /// Places each painted popover's layer in its owner and the popover in it, at its anchor.
+    package func layout() {
+        guard let presenter else { return }
+        // Each owner's painted layers stay last among its views in the order
+        // they opened, with the backdrops of the dialogs painted there: a
+        // dialog over the popover that holds it, a popover over the dialog
+        // it opened from. A layer moved to a new owner (a split ending), or
+        // a route mounted after it in the pane, is put back on top and
+        // ranked among its owner's (its depth was its old owner's).
+        let painted = entries.filter { $0.menu == nil && $0.native == nil }
+        var hosts: [NSView] = []
+        for entry in painted {
+            // One opened with no invoker (`showPopover(id)`) stays where it is while that window is still hosted,
+            // and moves with its authored parent when its `NSPopover` window was dismissed.
+            let targetWindow = entry.source?.window
+                ?? entry.layer.window.flatMap { presenter.hosts($0) ? $0 : nil }
+                ?? paintWindow(entry.popover, from: nil)
+            guard let host = layerHost(entry, in: targetWindow) ?? entry.layer.superview else { continue }
+            if entry.layer.superview !== host { host.addSubview(entry.layer); entry.layer.setPaintForeground() }
+            if !hosts.contains(where: { $0 === host }) { hosts.append(host) }
+        }
+        for host in hosts {
+            let popovers = painted.filter { $0.layer.superview === host }.map { ($0.order, $0.layer as NSView) }
+            let backdrops = presenter.dialogs.entries.filter { $0.backdrop.superview === host }.map { ($0.order, $0.backdrop as NSView) }
+            let layers = (popovers + backdrops).sorted { $0.0 < $1.0 }.map(\.1)
+            if !zip(host.subviews.suffix(layers.count), layers).allSatisfy({ $0 === $1 }) {
+                for layer in layers { host.addSubview(layer) }
+                PaintOrder.changed(host)
+            }
+        }
+        for entry in painted {
+            entry.layer.frame = entry.layer.superview?.bounds ?? presenter.viewport.bounds
+            presenter.zoomOverPage(entry.layer)
+            let anchor: NSRect = entry.source.map { self.anchor($0, in: entry.layer, run: entry.run) } ?? .zero
+            var box = entry.frame
+            // The page scrolls under a layer in its own window; a sheet's layer is its own extent.
+            let document = presenter.viewport.documentView.flatMap { $0.window != nil && $0.window === entry.layer.window ? $0 : nil }
+            let page = document.map { $0.convert($0.bounds, to: entry.layer) } ?? entry.layer.bounds
+            if entry.anchorFlip != nil {
+                if let placed = layoutAnchorCard(entry) { box = placed }
+            } else if entry.sourced {
+                // Sized in its option's region, as the web's (PopoverRegion.swift).
+                // A button in the window's bar scrolls with nothing.
+                let scroll = entry.source.flatMap { (entry.run != nil || (presenter.toolbar.anchor(of: $0, in: entry.layer) == nil && !presenter.statusItems.places($0))) ? presenter.anchorScroll($0, outside: entry.layer) : nil } ?? .zero
+                let at = presenter.placePainted(entry.popover, laid: box.size, anchor: anchor, scroll: scroll,
+                                                pageScroll: document == nil ? .zero : presenter.viewport.contentView.bounds.origin, overflow: PositionArea.overflow(of: entry.popover, page: page),
+                                                history: &entry.placement, told: &entry.block, in: entry.layer, bounds: entry.layer.bounds)
+                box = NSRect(origin: at.origin, size: at.size)
+            } else if let at = presenter.placeAtInset(entry.popover, laid: box.size, told: &entry.block, in: entry.layer, bounds: entry.layer.bounds) {
+                box.origin = at.origin
+            } else {
+                // One opened with no invoker sits in the middle, sized in the viewport its top layer implies.
+                box.origin = NSPoint(x: (entry.layer.bounds.width - box.width) / 2, y: (entry.layer.bounds.height - box.height) / 2)
+            }
+            if entry.popover.frame != box { entry.popover.frame = box }
+        }
+    }
+
     func restore(_ entry: Entry) {
         let pop = entry.popover
         pop.removeFromSuperview()
@@ -144,15 +271,33 @@ extension MenuHost {
         pop.updateMaterial()
     }
 
-    /// A style change moves the same open subtree between presentations;
-    /// it neither toggles the popover nor gives it a new presentation identity.
+    /// A style change moves the same open subtree between presentations.
     func syncPresentation(_ entry: Entry) {
         let pop = entry.popover, hasFallbacks = pop.style["position_try_fallbacks"] != nil
-        guard entry.hasFallbacks != hasFallbacks else { return }
+        let hasAnchorCard = pop.usesAnchorCard
+        guard entry.hasFallbacks != hasFallbacks || entry.hasAnchorCard != hasAnchorCard else { return }
         entry.hasFallbacks = hasFallbacks
-        guard entry.menu == nil, let presenter, presenter.viewport.window != nil,
-              let source = entry.source, let window = source.window,
-              wantsWindow(pop) != (entry.native != nil) else { return }
+        entry.hasAnchorCard = hasAnchorCard
+        if entry.menu == nil { entry.anchorFlip = hasAnchorCard ? (entry.anchorFlip ?? false) : nil }
+        let wantNative = wantsWindow(pop) && !entry.keepsPainted && !rendersNothing(pop, in: entry.stack)
+            && !aboveModal.contains { $0.kind == .hint && $0.order > entry.order }
+            && entry.order >= (presenter?.dialogs.modalOrder ?? 0)
+        guard wantNative != (entry.native != nil) else { return }
+        movePresentation(entry)
+    }
+
+    /// AppKit's popover of `entry` painted in its place for good, under a hint (`MenuHost.paintNative`).
+    func paintInPlace(_ entry: Entry) {
+        assert(entry.native != nil, "only AppKit's popover is painted in its place")
+        entry.keepsPainted = true
+        movePresentation(entry)
+    }
+
+    /// Moves `entry`'s open subtree to AppKit's popover or out of it, keeping its focus: it neither toggles the
+    /// popover nor gives it a new presentation identity.
+    private func movePresentation(_ entry: Entry) {
+        let pop = entry.popover
+        guard entry.menu == nil, let presenter, presenter.viewport.window != nil else { return }
         let oldWindow = pop.window
         let focused = oldWindow.flatMap(focusOwner)
         let selection = (oldWindow?.firstResponder as? NSTextView)?.selectedRange()
@@ -162,15 +307,27 @@ extension MenuHost {
             // and no outgoing animation may later take its subtree back.
             entry.native = nil
             dismiss(native, immediately: true)
+            // Dismissing the native window can blur a control whose handler closes or reopens `pop`.
+            guard entries.contains(where: { $0 === entry }), entry.native == nil, entry.menu == nil,
+                  let window = paintWindow(pop, from: entry.source) else { return }
             paint(entry, in: window)
         } else {
+            guard let source = entry.source, let window = source.window else { return }
             // BlockHost must record the authored parent as the subtree's home.
             restore(entry)
-            if !present(entry, from: source, in: window) { paint(entry, in: window) }
+            guard entries.contains(where: { $0 === entry }), entry.native == nil, entry.menu == nil else { return }
+            if !present(entry, from: source, in: window) {
+                guard entries.contains(where: { $0 === entry }), entry.native == nil, entry.menu == nil,
+                      let targetWindow = paintWindow(pop, from: entry.source) else { return }
+                paint(entry, in: targetWindow)
+            } else {
+                guard entries.contains(where: { $0 === entry }), entry.native != nil else { return }
+            }
         }
         layout()
         refresh()
-        if let focused, let destination = focused.window {
+        if entries.contains(where: { $0 === entry }), let focused, !focused.isHiddenOrHasHiddenAncestor,
+           presenter.dialogs.blocks(focused) != true, let destination = focused.window {
             if wasKey { destination.makeKey() }
             destination.makeFirstResponder(focused)
             if let selection, let editor = destination.firstResponder as? NSTextView { editor.setSelectedRange(selection) }
@@ -194,7 +351,10 @@ extension MenuHost {
 
     private func syncModalWindow(_ entry: Entry, belowModal: Bool) {
         guard let native = entry.native else { return }
-        let behavior: NSPopover.Behavior = belowModal || entry.value == "manual" ? .applicationDefined : .transient
+        assert(entry.kind != .hint, "a hint is never presented as an NSPopover")
+        // AppKit auto-closes a `.transient` popover when its host window attaches or ends a sheet.
+        let underAlert = presenter?.alerts.holdsPopoverBelow(entry.order) == true
+        let behavior: NSPopover.Behavior = belowModal || underAlert || entry.kind == .manual ? .applicationDefined : .transient
         if native.popover.behavior != behavior { native.popover.behavior = behavior }
         // Pass clicks through to the window behind the popover so it cannot take the key window from the sheet.
         native.window?.ignoresMouseEvents = belowModal
@@ -202,6 +362,7 @@ extension MenuHost {
 
     /// The popovers AppKit shows, each a Tab loop of its own (KeyViewLoopMac.swift).
     var windowed: [NativePopover] { entries.compactMap(\.native) }
+    func repointWindowed() { for entry in entries { entry.native?.repoint() } }
 
     /// Show `entry`'s popover as AppKit's, against `source`. False when
     /// there is nothing to anchor it to: it is painted then.
@@ -224,15 +385,23 @@ extension MenuHost {
         let view: NSView, invoker: NSRect
         if let windowContent, pressed() != nil, source.window != nil {
             (view, invoker) = (windowContent, windowContent.convert(self.anchor(source, in: source, run: entry.run), from: source))
-        } else if let content = windowContent, let bar = presenter.toolbar.anchor(of: source, in: content) { (view, invoker) = (content, bar) }
-        else if source.window != nil { (view, invoker) = (source, self.anchor(source, in: source, run: entry.run)) }
+        } else if entry.run == nil, let content = windowContent, let bar = presenter.toolbar.anchor(of: source, in: content) { (view, invoker) = (content, bar) }
+        else if entry.run == nil, let status = presenter.statusItems.button(for: source), status.window?.isVisible == true, status.window!.frame.height > 0 {
+            (view, invoker) = (status, status.bounds)
+        } else if entry.run == nil, let content = windowContent, let status = presenter.statusItems.anchor(of: source, in: content) {
+            (view, invoker) = (content, status)
+        } else if source.window != nil, entry.run != nil || !presenter.statusItems.places(source) { (view, invoker) = (source, self.anchor(source, in: source, run: entry.run)) }
         else { return false }
         guard view.window?.isVisible == true else { return false }
         // Pointed at in `view`: one opened at its invoker and given insets
         // later points at them from the invoker's coordinates.
         let pointed = { [weak view, weak windowContent] () -> NSRect? in
             guard let view, let rect = pressed() else { return nil }
-            return view === windowContent ? rect : view.convert(rect, from: windowContent)
+            if view === windowContent { return rect }
+            guard let sourceWindow = windowContent?.window, let targetWindow = view.window else { return nil }
+            if sourceWindow === targetWindow { return view.convert(rect, from: windowContent) }
+            let screen = sourceWindow.convertToScreen(windowContent!.convert(rect, to: nil))
+            return view.convert(targetWindow.convertFromScreen(screen), from: nil)
         }
         let anchor = pointed() ?? invoker
         let native = NativePopover(host: self, node: pop, home: entry.frame)
@@ -247,7 +416,7 @@ extension MenuHost {
         native.content.pointerTracking = { [weak presenter] in presenter?.trackPointer($0) }
         // As large as its content, at most what the screen can show beside AppKit's own margin.
         // A block's used size holds the box's margins, which are no part of the popover.
-        let screen = (window.screen ?? NSScreen.main)?.visibleFrame.size ?? window.frame.size
+        let screen = (view.window?.screen ?? window.screen ?? NSScreen.main)?.visibleFrame.size ?? window.frame.size
         let maximum = CGSize(width: max(1, screen.width - 2 * Self.popoverMargin), height: max(1, screen.height - 2 * Self.popoverMargin))
         let margins = PositionArea.margins(of: pop), edge = Self.edge(PositionArea.of(pop))
         presenter.blocks.show(pop, in: native.content, block: .atMost(maximum), owner: false) { [weak native, weak pop] size in
@@ -262,11 +431,19 @@ extension MenuHost {
         // The author's margin stands between the popover and its invoker: the
         // anchor's rectangle moved out by it, in the window's content view,
         // since AppKit keeps a rectangle to the view it is given in.
-        // A margin changed while it is shown moves the rectangle in the same view.
-        let content = view.isFlipped ? window.contentView : nil
-        let at: NSView = margins.gap(edge) > 0 ? content ?? view : view
-        let pointing = { [weak view, weak at] (margins: PositionArea.Margins) -> NSRect in
-            guard let view, let at else { return anchor }
+        // A margin or `position-area` changed while shown updates the rect or
+        // re-shows against the new edge or toolbar item.
+        native.resolveAnchor = { [weak presenter, weak pop, weak source, weak window, weak view] (margins: PositionArea.Margins, edge: NSRectEdge) -> NativePopover.Anchor? in
+            guard let pop else { return nil }
+            if let presenter, let source, let window,
+               Self.usesToolbarAnchor(pop), pointed() == nil,
+               let item = presenter.toolbar.items[source.id],
+               window.toolbar?.items.contains(where: { $0 === item }) == true {
+                return .toolbar(item)
+            }
+            guard let view, view.window?.isVisible == true else { return nil }
+            let content = view.isFlipped ? view.window?.contentView : nil
+            let at: NSView = margins.gap(edge) > 0 ? content ?? view : view
             let gap = view.isFlipped ? margins.gap(edge) : 0
             var rect = pointed() ?? invoker
             switch edge {
@@ -275,17 +452,10 @@ extension MenuHost {
             case .maxX: rect.size.width += gap
             default: rect.origin.x -= gap; rect.size.width += gap
             }
-            return at === view ? rect : at.convert(rect, from: view)
+            let targetRect = at === view ? rect : at.convert(rect, from: view)
+            return .view(at, targetRect, at.isFlipped ? edge : Self.unflipped(edge))
         }
-        let rect = pointing(margins)
-        native.positioning = (at, pointing)
-        native.margins = margins
-        if Self.usesToolbarAnchor(pop), pointed() == nil, let item = presenter.toolbar.items[source.id], window.toolbar?.items.contains(where: { $0 === item }) == true {
-            native.positioning = nil // a toolbar item's popover points at the item
-            native.popover.show(relativeTo: item)
-        } else {
-            native.popover.show(relativeTo: rect, of: at, preferredEdge: at.isFlipped ? edge : Self.unflipped(edge))
-        }
+        native.applyAnchor(margins: margins, edge: edge, initial: true)
         guard native.popover.isShown else {
             // AppKit showed none (its invoker is hidden or scrolled out of
             // sight): the page paints it, as it would have. Its subtree goes
@@ -323,24 +493,36 @@ extension MenuHost {
     /// `immediately`: with no animation, so its subtree is home when this returns.
     func dismiss(_ native: NativePopover, immediately: Bool = false) {
         guard !native.finished else { return }
+        presenter?.clearHover(in: native.content.window)
         if !leaving.contains(where: { $0 === native }) { leaving.append(native) }
         if immediately { native.popover.animates = false }
         if native.popover.isShown { native.popover.close() }
         if !native.popover.isShown || !native.popover.animates { native.finish() }
     }
+    /// Record when AppKit's transient close was triggered by a click on
+    /// `native`'s own invoker, so the matching mouse-up toggle leaves it closed
+    /// even when the close animates and `popoverDidClose` fires after a later event.
+    func willClose(_ native: NativePopover) {
+        guard let entry = entries.first(where: { $0.native === native }),
+              let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type),
+              let source = entry.source,
+              let hit = event.window?.contentView?.superview?.hitTest(event.locationInWindow),
+              contains(source, hit)
+                  || presenter?.statusItems.button(for: source).map({ contains($0, hit) }) == true
+                  || presenter?.toolbar.hits(source, view: hit, at: event.locationInWindow) == true
+        else { return }
+        dismissedByClick = (ObjectIdentifier(source), event.eventNumber)
+    }
     /// AppKit says `native` has gone. Closed by AppKit itself (a click
     /// elsewhere, another window, the app left), the page's popover closes
-    /// with it; a click on its own invoker did it without pressing the
-    /// invoker, and where that press is still to come it opens nothing.
+    /// with it; any invoker click was already captured in `willClose(_:)` so
+    /// a fresh click arriving before `popoverDidClose` is never suppressed.
     func closed(_ native: NativePopover) {
         if let entry = entries.first(where: { $0.native === native }) {
-            if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type), let source = entry.source,
-               let hit = event.window?.contentView?.superview?.hitTest(event.locationInWindow), contains(source, hit) {
-                dismissedByClick = (ObjectIdentifier(source), event.eventNumber)
-            }
             close(entry.popover, restoreFocus: false)
         }
         native.finish()
+        if !entries.isEmpty { layout() }
     }
     /// Whether the click being handled is the one with which AppKit closed
     /// `source`'s popover: its press toggles nothing open again.
@@ -366,5 +548,26 @@ extension NodeView {
               let radius = props["defaultSurfaceRadius"].flatMap(Double.init) else { return nil }
         return CGFloat(radius)
     }
+}
+
+/// Transparent space passes through, so light dismiss never swallows the
+/// outside click or makes the rest of the page modal.
+final class PopoverLayer: NSView {
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = raisedHit(super.hitTest(point), point)
+        return hit === self ? nil : hit
+    }
+    // A hit inside a popover may forward through plain views, but never
+    // beyond the top layer to the page's responder chain.
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func rightMouseDragged(with event: NSEvent) {}
+    override func rightMouseUp(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
+    override func otherMouseDragged(with event: NSEvent) {}
+    override func otherMouseUp(with event: NSEvent) {}
 }
 #endif

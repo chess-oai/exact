@@ -1,7 +1,7 @@
 // The number pads' bar on iOS (LLP 1116.003 D7): the decimal, number and
 // phone pads have no Return key (and the decimal and number pads no minus
 // key), so a field on one gets the keys it needs in the keyboard's accessory
-// bar, as a hand-built form adds them: Done always (LLP 1116.008 D8: a pad
+// bar, as a hand-built form adds them: Done by default (LLP 1116.008 D8: a pad
 // with no way to put it away left expense-tracker's builder tapping a
 // category to dismiss it, where Return would have acted only for a field with
 // `enterkeyhint="done"` or a `submit` handler), and ± where its `min` is
@@ -26,16 +26,17 @@ extension Presenter {
 }
 
 extension NodeView {
-    /// The keys this field's pad lacks: Done on every pad with no Return key,
+    /// The keys this field's pad lacks: Done by default on a pad with no Return key,
     /// ± on the decimal and number pads where `min` is below zero; none for a
     /// one-time code.
     var padKeys: (sign: Bool, done: Bool) {
         guard let f = field, f.textContentType != .oneTimeCode else { return (false, false) }
+        let done = props["keyboardDoneButton"] != "false"
         switch f.keyboardType {
         case .decimalPad, .numberPad:
             let sign = props["min"].flatMap { Double($0.trimmingCharacters(in: .whitespaces)) }.map { $0 < 0 } ?? false
-            return (sign, true)
-        case .phonePad: return (false, true)
+            return (sign, done)
+        case .phonePad: return (false, done)
         default: return (false, false)
         }
     }

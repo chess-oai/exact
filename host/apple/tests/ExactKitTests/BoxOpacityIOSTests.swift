@@ -155,7 +155,8 @@ final class BoxOpacityIOSTests: XCTestCase {
     func testPlatformDimAndPressedSharesFollowFilterChanges() throws {
         let (p, box, window) = try fixture()
         defer { window.isHidden = true; window.rootViewController = nil }
-        NativeButtonState(box).present(on: box, down: true)
+        var motion = ActiveMotion()
+        NativeButtonState(box).present(on: box, down: true, motion: &motion)
         XCTAssertEqual(try delta(box, "nativeActiveOpacity"), -0.2, accuracy: 1e-6)
         ActivePresentation.restore(box.layer)
         func update(_ factor: Double, share: Double? = nil) {

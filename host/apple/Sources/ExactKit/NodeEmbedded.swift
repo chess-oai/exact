@@ -18,7 +18,8 @@ extension NodeView {
         w.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         #endif
         w.isHidden = cssVisibilityHidden
-        addSubview(w)
+        // Inside the box that clips the node's content, where its style made one first (`syncClipBox`).
+        (clipBox ?? self).addSubview(w)
         web = w
     }
 

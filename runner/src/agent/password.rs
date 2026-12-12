@@ -57,18 +57,14 @@ pub fn shown_value<'a>(props: &PropList, value: &'a str) -> &'a str {
     }
 }
 
-/// `state`'s reply with every string value a live password field holds shown
-/// as [`MASKED`], as the tree shows the field: the slot it writes, and a derive
-/// or answer that copies it, are the same secret (LLP 1156.001 D6). A field
-/// holds its bound value, the value it shows (the bound one without line
-/// breaks) and the text in its editor. The editor is the host's, so the host
-/// supplies that text as `passwords`. A value is matched whole: a longer
-/// string that contains it is left as it is.
-pub(super) fn mask<D: DataSource>(
-    runner: &Runner<D>,
-    passwords: Vec<String>,
-    reply: String,
-) -> String {
+/// `state`'s reply (or a host-appended JSON section) with every string value
+/// a live password field holds shown as [`MASKED`], as the tree shows the
+/// field: the slot it writes, and a derive or answer that copies it, are the
+/// same secret (LLP 1156.001 D6). A field holds its bound value, the value it
+/// shows (the bound one without line breaks) and the text in its editor. The
+/// editor is the host's, so the host supplies that text as `passwords`. A
+/// value is matched whole: a longer string that contains it is left as it is.
+pub fn mask<D: DataSource>(runner: &Runner<D>, passwords: Vec<String>, reply: String) -> String {
     let mut secrets = passwords
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -88,6 +84,34 @@ pub(super) fn mask<D: DataSource>(
         }
     }
     mask_strings(reply, &secrets)
+}
+
+/// Whether a `state` request carries a host-appended JSON payload to mask
+/// (`"mask": {...}`).
+pub fn has_mask_payload(request: &str) -> bool {
+    after_key(request, "mask").is_some()
+}
+
+/// Mask every JSON string value in a `state` request's `"mask"` payload equal
+/// to any live password field's value or editor text (`"passwords"`), unless
+/// the request asks `"reveal": true`.
+pub fn mask_state_request<D: DataSource>(runner: &Runner<D>, request: &str) -> String {
+    let Some(passwords) = editor_passwords(request) else {
+        return crate::json::error("state: passwords must be an array of strings");
+    };
+    let Some(rest) = after_key(request, "mask") else {
+        return crate::json::error("state: mask must be a JSON value");
+    };
+    let mut de = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+    let Some(Ok(_)) = de.next() else {
+        return crate::json::error("state: mask must be valid JSON");
+    };
+    let value = rest[..de.byte_offset()].to_owned();
+    if crate::json::field_bool(request, "reveal") {
+        value
+    } else {
+        mask(runner, passwords, value)
+    }
 }
 
 /// `reply` with each JSON string value that decodes to one of `secrets` as the
@@ -160,5 +184,40 @@ mod tests {
         let reply = r#"{ "z":1.00e+02, "\u0061" : "x\/y", "b": -0, "c":"", "d":[null,true,{}] }"#;
         assert_eq!(mask(reply, &["", "a", "y", ",", ":"]), reply);
         assert_eq!(mask(reply, &[]), reply);
+    }
+
+    #[test]
+    fn mask_state_request_masks_host_sections_and_respects_reveal() {
+        let plan = contract::compile(
+            r#"component App
+  view
+    column
+      input type="password" value="pa\nss"
+      input type="password" value="hunter2"
+"#,
+        )
+        .unwrap();
+        let runner = Runner::boot(
+            plan,
+            (),
+            exact_kernel::Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let req = r#"{"op":"state","passwords":["draft-only"],"mask":{"window":{"title":"hunter2"},"storage":{"store":"draft-only"},"displayed":"pass","raw":"pa\nss","other":"visible"}}"#;
+        let masked = crate::agent::handle(&runner, req);
+        assert_eq!(
+            masked,
+            r#"{"window":{"title":"•••"},"storage":{"store":"•••"},"displayed":"•••","raw":"•••","other":"visible"}"#
+        );
+        let revealed = crate::agent::handle(
+            &runner,
+            r#"{"op":"state","reveal":true,"passwords":["draft-only"],"mask":{"window":{"title":"hunter2"},"storage":{"store":"draft-only"}}}"#,
+        );
+        assert_eq!(
+            revealed,
+            r#"{"window":{"title":"hunter2"},"storage":{"store":"draft-only"}}"#
+        );
     }
 }

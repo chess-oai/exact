@@ -95,7 +95,7 @@ final class PrimaryInputTests: XCTestCase {
         XCTAssertEqual(DisplayPreferences.touchScreenInput(mouse: mouse, touchScreenPresent: false), [], "Mac iPad app or Catalyst with mouse")
     }
 
-    func testAgentSubstituteNeverCarriesBit25() {
+    func testAgentSubstituteNormalizesExtraInputBits() {
         let saved = DisplayPreferences.agentInput
         defer { DisplayPreferences.agentInput = saved }
         let cases: [(substitute: Preferences, expected: Preferences)] = [
@@ -105,16 +105,19 @@ final class PrimaryInputTests: XCTestCase {
             ([.coarsePointer, .noHover], [.coarsePointer, .noHover]),
             ([.noPointer], [.noPointer]),
             ([.noPointer, .noHover], [.noPointer, .noHover]),
-            ([.extraCoarsePointer], []),
+            // Genuine secondary capabilities survive normalization.
+            ([.extraCoarsePointer], [.extraCoarsePointer]),
+            ([.coarsePointer, .noHover, .extraFinePointer, .extraHover], [.coarsePointer, .noHover, .extraFinePointer, .extraHover]),
+            // Redundant extra bits already implied by primary are stripped.
+            ([.extraFinePointer, .extraHover], []),
             ([.coarsePointer, .noHover, .extraCoarsePointer], [.coarsePointer, .noHover]),
         ]
         for (substitute, expected) in cases {
             DisplayPreferences.agentInput = substitute
             XCTAssertEqual(DisplayPreferences.input, expected, "substitute rawValue=\(substitute.rawValue)")
-            XCTAssertFalse(DisplayPreferences.input.contains(.extraCoarsePointer))
             let word = DisplayPreferences.bits(systemDark: false)
-            XCTAssertEqual(word & (1 << 25), 0, "substitute rawValue=\(substitute.rawValue)")
-            XCTAssertEqual(word & (7 << 5), expected.rawValue, "substitute rawValue=\(substitute.rawValue)")
+            XCTAssertEqual(word & (7 << 5), expected.rawValue & (7 << 5), "primary bits for \(substitute.rawValue)")
+            XCTAssertEqual(word & (7 << 25), expected.rawValue & (7 << 25), "extra bits for \(substitute.rawValue)")
         }
     }
 
@@ -216,6 +219,46 @@ final class PrimaryInputTests: XCTestCase {
         )
         session.apply(session.runtime.setPreferences(macOwn.rawValue))
         XCTAssertEqual(said(), "fine hover false hover", "Mac's own input")
+    }
+
+    func testPreferAnyPointerAndAnyHoverReachExactViewport() throws {
+        let saved = DisplayPreferences.agentInput
+        defer { DisplayPreferences.agentInput = saved }
+        DisplayPreferences.agentInput = .platformInput
+        let session = ExactApp.shared.makeSession(label: "prefer-any-input")
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(plan: try Self.anyInputPlan.get(), size: CGSize(width: 390, height: 844)).error)
+        let said = { session.presenter.views.values.compactMap { $0.props["text"] }.first { $0.contains(" ") } }
+        XCTAssertEqual(said(), "fine hover false hover")
+
+        let hybrid = session.agentInstance.prefer(["media": ["any-pointer": "fine coarse"]])
+        XCTAssertEqual((hybrid["media"] as? [String: Any])?["any-pointer"] as? String, "coarse fine")
+        XCTAssertEqual((hybrid["media"] as? [String: Any])?["any-hover"] as? String, "hover")
+        XCTAssertEqual(said(), "fine hover true hover")
+
+        // Changing pointer without naming any-pointer moves anyPointer with it.
+        let touch = session.agentInstance.prefer(["media": ["pointer": "coarse", "hover": "none"]])
+        XCTAssertEqual((touch["media"] as? [String: Any])?["any-pointer"] as? String, "coarse")
+        XCTAssertEqual((touch["media"] as? [String: Any])?["any-hover"] as? String, "none")
+        XCTAssertEqual(said(), "coarse none true none")
+
+        // Secondary fine + hover beside coarse primary.
+        let both = session.agentInstance.prefer(["media": ["any-pointer": "coarse fine", "any-hover": "hover"]])
+        XCTAssertEqual((both["media"] as? [String: Any])?["any-pointer"] as? String, "coarse fine")
+        XCTAssertEqual((both["media"] as? [String: Any])?["any-hover"] as? String, "hover")
+        XCTAssertEqual(said(), "coarse none true hover")
+
+        // Inconsistent combination is refused and leaves state unchanged.
+        let reset = session.agentInstance.prefer(["media": ["pointer": "fine", "hover": "hover"]])
+        XCTAssertEqual((reset["media"] as? [String: Any])?["any-pointer"] as? String, "fine")
+        let conflictPtr = session.agentInstance.prefer(["media": ["any-pointer": "coarse"]])
+        XCTAssertNotNil(conflictPtr["error"])
+        XCTAssertNil(conflictPtr["malformed"])
+        let conflictHover = session.agentInstance.prefer(["media": ["any-hover": "none"]])
+        XCTAssertNotNil(conflictHover["error"])
+        let badValue = session.agentInstance.prefer(["media": ["any-pointer": "both"]])
+        XCTAssertEqual(badValue["malformed"] as? Bool, true)
+        XCTAssertEqual(said(), "fine hover false hover")
     }
     #endif
 }

@@ -91,6 +91,45 @@ impl super::Painter {
         }
     }
 
+    /// An authored `:focus-visible` outline (CSS UI 4 §3.4; LLP 1104 D6, LLP 1121 D8):
+    /// a solid stroke of `width` sitting `offset` outside `outer`'s border edge
+    /// (negative `offset` moves inward). Square corners stay square.
+    pub(super) fn outline_ring(
+        &mut self,
+        outer: &Shape,
+        width: f32,
+        color: [u8; 4],
+        offset: f32,
+        ts: Transform,
+    ) {
+        if width <= 0.0 || !width.is_finite() || !offset.is_finite() || color[3] == 0 {
+            return;
+        }
+        let grow = offset + width;
+        let (x, y, w, h) = outer.rect;
+        // CSS UI 4 §3.4: negative offsets shrink independently per axis, while
+        // neither outer dimension collapses below twice `outline-width`.
+        let min_side = 2.0 * width;
+        let (rw, rh) = (
+            (w + 2.0 * grow).max(min_side),
+            (h + 2.0 * grow).max(min_side),
+        );
+        let (ox, oy) = (x + (w - rw) * 0.5, y + (h - rh) * 0.5);
+        let (gx, gy) = ((rw - w) * 0.5, (rh - h) * 0.5);
+        let radii = outer.radii.map(|(rx, ry)| {
+            if rx > 0.0 && ry > 0.0 {
+                ((rx + gx).max(0.0), (ry + gy).max(0.0))
+            } else {
+                (0.0, 0.0)
+            }
+        });
+        let ring = Shape::elliptical((ox, oy, rw, rh), radii).with_corners(outer.corners);
+        self.row_reach(super::bbox(ts, ring.rect));
+        for part in super::border::border_fills(&ring, [width; 4], [color; 4]) {
+            self.backend.fill_border(&part, ts);
+        }
+    }
+
     /// A focused field's ring in its accent over `edge`, or just outside it
     /// where one of the field's looks colours a border, as the web draws its
     /// outline outside the border: that colour then shows, and the ring

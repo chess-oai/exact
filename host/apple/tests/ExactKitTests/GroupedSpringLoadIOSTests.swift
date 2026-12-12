@@ -365,5 +365,145 @@ final class GroupedSpringLoadIOSTests: GroupedListFixture {
         XCTAssertFalse(l.collection.indexPathsForSelectedItems?.contains(path20) == true, "RouteController.viewWillAppear clears the selection on return")
         drops.dropInteraction(inter, sessionDidEnd: activeSession)
     }
+
+    /// LLP 1094.002 D5: a late UIKit spring-load callback after a cell leaves display or its window
+    /// must be refused and press nothing.
+    func testGroupedRowSpringLoadRefusesCallbackAfterCellLeavesWindow() throws {
+        let p = presenter { self.model(custom: false) }
+        defer { window.isHidden = true }
+        let l = try list(p)
+        p.apply(wireBatch([["op": "props", "id": 20, "set": ["springload": "true"]]]))
+        var snapshot = l.source.snapshot()
+        snapshot.reconfigureItems([20])
+        l.source.apply(snapshot, animatingDifferences: false)
+        window.layoutIfNeeded()
+        until("row 20 shows as a GroupedCell") { (try? self.cell(p, 20)) is GroupedCell }
+
+        let cell20 = try XCTUnwrap(try cell(p, 20) as? GroupedCell)
+        let path20 = try XCTUnwrap(l.source.indexPath(for: 20))
+        let spring = try XCTUnwrap(cell20.interactions.compactMap { $0 as? UISpringLoadedInteraction }.first)
+        let pt = cell20.convert(CGPoint(x: cell20.bounds.midX, y: cell20.bounds.midY), to: nil)
+        let ctx = MockSpringContext(point: pt)
+        XCTAssertTrue(cell20.shouldAllowSpringLoad(ctx, interaction: spring))
+
+        var pressed: [UInt32] = []
+        p.onPress = { pressed.append($0) }
+
+        // 1. Cell leaves window without didEndDisplaying (e.g. list detached from window): must refuse.
+        p.viewport.removeFromSuperview()
+        XCTAssertNil(cell20.window)
+        XCTAssertFalse(cell20.shouldAllowSpringLoad(ctx, interaction: spring), "off-window cell must refuse shouldAllowSpringLoad")
+        cell20.activateSpringLoad(ctx, interaction: spring)
+        XCTAssertEqual(pressed, [], "off-window cell must not press")
+
+        // Reattach to window and verify live again, then deliver didEndDisplaying.
+        window.addSubview(p.viewport)
+        window.layoutIfNeeded()
+        XCTAssertTrue(cell20.shouldAllowSpringLoad(ctx, interaction: spring))
+        l.collectionView(l.collection, didEndDisplaying: cell20, forItemAt: path20)
+        XCTAssertFalse(cell20.interactions.contains { $0 === spring }, "didEndDisplaying retires the spring-load interaction")
+        XCTAssertFalse(cell20.shouldAllowSpringLoad(ctx, interaction: spring), "retired interaction refuses late callback")
+        cell20.activateSpringLoad(ctx, interaction: spring)
+        XCTAssertEqual(pressed, [], "late callback after didEndDisplaying must not press")
+    }
+
+    /// LLP 1094.002 D5: if `endEditing` or `checkRadio` inside `activateSpringLoad` turns off
+    /// `springload` or retires the row, spring activation must undo provisional selection and not press;
+    /// an unaffected row still presses once.
+    func testGroupedRowSpringActivationRechecksEligibilityAfterBlurAndRadioCallbacks() throws {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+            throw XCTSkip("UIKit first responder requires a hosted UIWindowScene")
+        }
+        ExactGroupedLists.install()
+        let p = Presenter()
+        host(p).model = { id in
+            guard id == 10 else { return nil }
+            return GroupedListModel(style: "inset-grouped", sections: [
+                .init(view: 11, header: nil, footer: nil, rows: [
+                    Row(view: 20, title: "Row 20", pressable: true),
+                    Row(view: 21, title: "Row 21", accessory: "radio", target: 31, pressable: true),
+                    Row(view: 22, title: "Row 22", pressable: true),
+                ]),
+            ])
+        }
+        window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        p.viewport.frame = window.bounds
+        window.rootViewController?.view.addSubview(p.viewport)
+        defer { window.endEditing(true); window.isHidden = true; p.reset() }
+
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "input", "handlers": ["blur"], "props": ["type": "text", "value": "hi"]],
+            ["op": "create", "id": 10, "kind": "list", "props": ["groupedList": "inset-grouped"]],
+            ["op": "create", "id": 11, "kind": "view"],
+            ["op": "create", "id": 20, "kind": "button", "handlers": ["press"], "props": ["springload": "true"]],
+            ["op": "create", "id": 21, "kind": "button", "handlers": ["press"], "props": ["springload": "true"]],
+            ["op": "create", "id": 31, "kind": "control", "handlers": ["change"], "props": ["type": "radio", "name": "g", "value": "a"]],
+            ["op": "create", "id": 22, "kind": "button", "handlers": ["press"], "props": ["springload": "true"]],
+            ["op": "children", "id": 21, "ids": [31]],
+            ["op": "children", "id": 11, "ids": [20, 21, 22]],
+            ["op": "children", "id": 10, "ids": [11]],
+            ["op": "children", "id": 1, "ids": [2, 10]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 390.0, "h": 600.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 390.0, "h": 44.0],
+            ["op": "frame", "id": 10, "x": 0.0, "y": 50.0, "w": 390.0, "h": 400.0],
+            ["op": "frame", "id": 11, "x": 0.0, "y": 0.0, "w": 390.0, "h": 200.0],
+            ["op": "frame", "id": 20, "x": 0.0, "y": 0.0, "w": 390.0, "h": 44.0],
+            ["op": "frame", "id": 21, "x": 0.0, "y": 44.0, "w": 390.0, "h": 44.0],
+            ["op": "frame", "id": 31, "x": 0.0, "y": 0.0, "w": 20.0, "h": 20.0],
+            ["op": "frame", "id": 22, "x": 0.0, "y": 88.0, "w": 390.0, "h": 44.0],
+        ]))
+        window.layoutIfNeeded()
+        let l = try XCTUnwrap(host(p).lists[10])
+        until("all 3 grouped cells are shown") {
+            l.source.indexPath(for: 20).flatMap { l.collection.cellForItem(at: $0) } is GroupedCell
+                && l.source.indexPath(for: 21).flatMap { l.collection.cellForItem(at: $0) } is GroupedCell
+                && l.source.indexPath(for: 22).flatMap { l.collection.cellForItem(at: $0) } is GroupedCell
+        }
+
+        let inputField = try XCTUnwrap(p.views[2]?.field)
+        let cell20 = try XCTUnwrap(l.collection.cellForItem(at: try XCTUnwrap(l.source.indexPath(for: 20))) as? GroupedCell)
+        let cell21 = try XCTUnwrap(l.collection.cellForItem(at: try XCTUnwrap(l.source.indexPath(for: 21))) as? GroupedCell)
+        let cell22 = try XCTUnwrap(l.collection.cellForItem(at: try XCTUnwrap(l.source.indexPath(for: 22))) as? GroupedCell)
+        var pressed: [UInt32] = []
+        p.onPress = { pressed.append($0) }
+
+        // 1. Blur turns off row 20's springload: provisional selection undone, no press.
+        XCTAssertTrue(inputField.becomeFirstResponder())
+        p.onBlur = { _ in
+            p.apply(wireBatch([["op": "props", "id": 20, "set": ["springload": "false"]]]))
+        }
+        let spring20: UISpringLoadedInteraction = try XCTUnwrap(cell20.interactions.compactMap { $0 as? UISpringLoadedInteraction }.first)
+        let ctx20 = MockSpringContext(point: cell20.convert(CGPoint(x: cell20.bounds.midX, y: cell20.bounds.midY), to: nil))
+        cell20.activateSpringLoad(ctx20, interaction: spring20)
+        XCTAssertEqual(pressed, [], "row 20 must not press after blur disabled springload")
+        XCTAssertTrue(l.collection.indexPathsForSelectedItems?.isEmpty ?? true, "provisional selection undone")
+
+        // 2. Radio change turns off row 21's springload: provisional selection undone, no press.
+        p.onBlur = nil
+        p.onChange = { _, _ in
+            p.apply(wireBatch([["op": "props", "id": 21, "set": ["springload": "false"]]]))
+        }
+        let spring21: UISpringLoadedInteraction = try XCTUnwrap(cell21.interactions.compactMap { $0 as? UISpringLoadedInteraction }.first)
+        let ctx21 = MockSpringContext(point: cell21.convert(CGPoint(x: cell21.bounds.midX, y: cell21.bounds.midY), to: nil))
+        cell21.activateSpringLoad(ctx21, interaction: spring21)
+        XCTAssertEqual(pressed, [], "row 21 must not press after checkRadio disabled springload")
+        XCTAssertTrue(l.collection.indexPathsForSelectedItems?.isEmpty ?? true, "provisional selection undone")
+
+        // 3. Positive control: blur that leaves row 22 eligible still presses row 22 once.
+        XCTAssertTrue(inputField.becomeFirstResponder())
+        var blurred = 0
+        p.onBlur = { _ in blurred += 1 }
+        p.onChange = nil
+        let spring22: UISpringLoadedInteraction = try XCTUnwrap(cell22.interactions.compactMap { $0 as? UISpringLoadedInteraction }.first)
+        let ctx22 = MockSpringContext(point: cell22.convert(CGPoint(x: cell22.bounds.midX, y: cell22.bounds.midY), to: nil))
+        cell22.activateSpringLoad(ctx22, interaction: spring22)
+        XCTAssertEqual(blurred, 1)
+        XCTAssertEqual(pressed, [22], "eligible row 22 still presses once after blur")
+    }
 }
 #endif

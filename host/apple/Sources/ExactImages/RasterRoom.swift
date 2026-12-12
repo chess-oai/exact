@@ -33,6 +33,21 @@ struct RasterRoom {
 /// screen is decoded smaller or shallower than its box asks, and one decoded
 /// so asks again once room appears (LLP 1010 §6.3).
 extension RasterLoader {
+    /// Keep a live decode when a different box still needs its pixels (LLP 1145 D5).
+    func keepBitmapDecode(_ item: inout Interest, offered pixel: Int, metadata: RasterMetadata?, view: NodeView) -> Bool {
+        guard let metadata, !metadata.svg, let decode = item.decode, !room.reduced.contains(view.id),
+              item.failure == nil, item.request != 0 || item.delivered,
+              item.requestedPixel >= item.offeredPixel else { return false }
+        let variant = Self.wantsHDR(view, metadata) ? RasterVariant.hdr : metadata.variant
+        guard let plan = try? RasterDecodePlan(metadata: metadata, maxPixel: pixel, variant: variant),
+              decode == RasterDecodeKey(width: plan.width, height: plan.height, variant: plan.variant),
+              plan.peakBytes <= available() else { return false }
+        item.requestedPixel = pixel
+        item.offeredPixel = pixel
+        interests[view.id] = item
+        return true
+    }
+
     /// The item asked for less than its box's size, or for less depth than
     /// the picture has (HDR or 16-bit to 8-bit, LLP 1100 D7). One whose
     /// replacement failed asks for its box no more.

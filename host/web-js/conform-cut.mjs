@@ -19,6 +19,7 @@ export const LEFT_OUT = {
   SHEETS: ['a presented route', '[navigationPresentation="modal"], [navigationPresentation="popover"], [navigationPresentation="fullscreen"]'],
   BARS: ['a route\'s header', '[navigationKey] > header, [navigationKey] > [data-exact-list-item] > header'],
   CLEAR_BARS: ['a clear bar', '[data-navigationbar="transparent"] > header'],
+  SCROLL_LOCK: ['a document scroll lock', 'dialog, [popover], [role="alertdialog"], [data-exact-page-scroller][inert], [inert] [data-exact-page-scroller], [data-scrolldocument="true"][inert], [inert] [data-scrolldocument="true"]'],
   PRESS_PAINT: ['a pressed paint', '[style*="--exact-press-opacity"], [style*="--exact-press-background-color"], [style*="--exact-press-color"]'],
   STATE_LOOKS: ['a state look', '[data-exact-looks]'],
   PANS: ['a pan', '[data-exact-on~="pan"]'],

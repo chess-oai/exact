@@ -101,7 +101,7 @@ final class MenuRowPopoverIOSTests: XCTestCase {
             XCTAssertFalse(picker.isHidden)
             XCTAssertTrue((nested["items"] as? [[String: Any]])?.contains { $0["id"] as? Int == 6 } == true)
             _ = agent.check(["release": true])
-            p.menus.drop("message-menu")
+            p.menus.drop(choices.id)
             XCTAssertFalse(p.menus.isOpen(picker), "closing the parent closes its nested child")
         }
     }
@@ -126,7 +126,7 @@ final class MenuRowPopoverIOSTests: XCTestCase {
         p.press(3)
         XCTAssertTrue(p.menus.isOpen(card), "content opened from a card keeps its holder")
         XCTAssertTrue(p.menus.isOpen(picker))
-        p.menus.drop("message-menu")
+        p.menus.drop(card.id)
         XCTAssertFalse(p.menus.isOpen(picker), "the picker is nested in the card")
     }
 

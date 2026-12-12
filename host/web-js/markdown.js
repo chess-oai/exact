@@ -14,6 +14,12 @@ function built() {
   const data = globalThis.__exactMarkdownBuilt ?? JSON.parse(document.querySelector('script[type="application/vnd.exact.markdown"]')?.textContent ?? '[]');
   return Built = new Map(data.map(([source, atoms, faces, pieces]) => [key(source, atoms, faces), pieces]));
 }
+export function loadBakedMarkdown() {
+  if (globalThis.__exactMarkdownBuilt !== undefined || typeof document !== 'object') return null;
+  const href = document.querySelector('meta[name="exact-markdown"]')?.getAttribute('content');
+  if (!href) return null;
+  return import(new URL(href, document.baseURI).href).then(m => { globalThis.__exactMarkdownBuilt = m.default; Built = null; }).catch(() => {});
+}
 export async function compileReaders(paths, resources) {
   const parse = await prepareMarkdown();
   await Promise.allSettled([...Pending]);
@@ -34,7 +40,7 @@ export function readerSources(paths, resources) {
   }
   return out;
 }
-export function markdownText(e, f, prepared, { effect, inflight, adopting, renderMarkup, refreshLinkHrefs }) {
+export function markdownText(e, f, prepared, { effect, inflight, adopting, renderMarkup }, plain = false) {
   let first = adopting() && e.childElementCount > 0 && !e.querySelector('[data-exact-atom]');
   let rendered = first, generation = 0;
   const draw = (v, pieces, k) => {
@@ -60,7 +66,7 @@ export function markdownText(e, f, prepared, { effect, inflight, adopting, rende
       .then(([parse]) => {
         if (current !== generation || e.$source !== v) { return; }
         const atoms = e.getAttribute('data-atoms') ?? '', faces = e.getAttribute('data-atom-faces') ?? '';
-        draw(v, parse(v, atoms, faces), key(v, atoms, faces));
+        draw(v, parse(v, atoms, faces, plain), key(v, atoms, faces));
       })
       .catch(() => {
         if (current !== generation || e.$source !== v) { return; }
@@ -81,7 +87,7 @@ export function markdownText(e, f, prepared, { effect, inflight, adopting, rende
     e.$source = v;
     if (first) {
       first = false;
-      refreshLinkHrefs(e);
+      renderMarkup(e, null, true);
       return;
     }
     render(v);
@@ -93,11 +99,11 @@ async function markdown() {
     return r.arrayBuffer();
   });
   const made = await WebAssembly.instantiate(bytes, {}), x = (made.instance ?? made).exports;
-  return (source, atoms, faces) => {
+  return (source, atoms, faces, plain = false) => {
     const enc = new TextEncoder(), s = enc.encode(source), a = enc.encode(atoms), f = enc.encode(faces), b = new Uint8Array(s.length + a.length + f.length), p = x.alloc(b.length);
     b.set(s); b.set(a, s.length); b.set(f, s.length + a.length);
     new Uint8Array(x.memory.buffer, p, b.length).set(b);
-    const n = x.pieces(p, b.length, a.length, f.length);
+    const n = x.pieces(p, b.length, a.length, f.length, plain);
     return new TextDecoder().decode(new Uint8Array(x.memory.buffer, x.output(), n));
   };
 }

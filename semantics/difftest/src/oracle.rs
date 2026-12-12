@@ -47,6 +47,9 @@ pub struct Oracle {
     ///
     /// [`Case::prerendered`]: crate::script::Case::prerendered
     pub prerendered: bool,
+    /// Boot the runner as [`exact_runner::page::Platform::Web`] so `go` uses
+    /// web link semantics (`exact_route::follow`, LLP 1115.000 D4.3).
+    pub web_host: bool,
     /// The fixed date and zone supplied before boot.
     pub launch: exact_runner::time::Launch,
     /// The app's grant lines, which admit a native module's calls; none
@@ -58,6 +61,9 @@ pub struct Oracle {
     /// Per-step `(command_name, arg_type_json)` skeletons observed by the runner,
     /// so `js/drive.mjs` formats erased JS records/options/units as `observe.rs` does.
     pub(crate) command_types: Rc<RefCell<Vec<StepCommandTypes>>>,
+    /// Per-step `(effect_name, arg_type_json)` skeletons observed by the runner for
+    /// declared module effects, for the same reason as [`Self::command_types`].
+    pub(crate) effect_types: Rc<RefCell<Vec<StepCommandTypes>>>,
     /// What a test's `answer source` lines set, by source: the answer to
     /// every call of it, a record's unnamed fields the seed's.
     answers: Rc<RefCell<Vec<SourceAnswer>>>,
@@ -95,6 +101,7 @@ impl Oracle {
             facts: Rc::default(),
             stored: Rc::default(),
             prerendered: false,
+            web_host: false,
             launch: Default::default(),
             grants: String::new(),
             answers: Rc::default(),
@@ -102,6 +109,7 @@ impl Oracle {
             unanswered: Rc::default(),
             commands: Vec::new(),
             command_types: Rc::default(),
+            effect_types: Rc::default(),
         }
     }
 
@@ -113,6 +121,7 @@ impl Oracle {
             case.seed.unwrap_or_else(|| crate::seed_of(&case.name)),
         );
         oracle.prerendered = case.prerendered;
+        oracle.web_host = case.web_host;
         oracle.launch = case.launch.clone();
         for (source, json) in &case.answers {
             // `crate::script::test_case` refused an answer that does not fit.
@@ -178,6 +187,7 @@ impl Oracle {
             facts: self.facts.clone(),
             stored: self.stored.clone(),
             prerendered: self.prerendered,
+            web_host: self.web_host,
             launch: self.launch.clone(),
             grants: self.grants.clone(),
             answers: self.answers.clone(),
@@ -185,6 +195,7 @@ impl Oracle {
             unanswered: self.unanswered.clone(),
             commands: Vec::new(),
             command_types: self.command_types.clone(),
+            effect_types: self.effect_types.clone(),
         }
     }
 
@@ -270,14 +281,16 @@ impl Oracle {
     }
 
     /// Keep ordinary data calls on the app's data seam. A scripted platform source
-    /// uses the same typed oracle before the runner asks its normal owner.
+    /// uses the same typed oracle before the runner asks its normal owner,
+    /// decoded for the calling reader's type (`ty`, LLP 1126.005 D4).
     pub fn platform_answer(
         &mut self,
         source: &str,
         args: &[Value],
+        ty: TypesId,
     ) -> Option<Result<Value, DataError>> {
         (self.scripted(source) && platform_source(&self.plan, source))
-            .then(|| self.query(source, args))
+            .then(|| self.query_as(source, args, ty))
     }
 
     /// Record an unanswered source (in first-call order) or a deciding web error.
@@ -528,16 +541,32 @@ impl DataSource for Oracle {
     }
 
     fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
-        let Some((_, params, result)) = self.signatures.iter().find(|(n, _, _)| n == source) else {
+        let Some((_, _, result)) = self.signatures.iter().find(|(n, _, _)| n == source) else {
             return Err(DataError::UnknownSource(source.into()));
         };
-        let (params, result) = (params.clone(), *result);
+        let result = *result;
+        self.query_as(source, args, result)
+    }
+}
+
+impl Oracle {
+    fn query_as(
+        &mut self,
+        source: &str,
+        args: &[Value],
+        result: TypesId,
+    ) -> Result<Value, DataError> {
+        let Some((_, params, _)) = self.signatures.iter().find(|(n, _, _)| n == source) else {
+            return Err(DataError::UnknownSource(source.into()));
+        };
+        let params = params.clone();
         let answers = self.answers.borrow();
         let scripted = answers.iter().find(|a| a.source == source);
         let revision = scripted.map_or(0, |a| a.revision);
         if let Some(c) = self.transcript.borrow().iter().find(|c| {
             c.revision == revision
                 && c.source == source
+                && c.answer.0 == result
                 && c.args.len() == args.len()
                 && c.args
                     .iter()
@@ -574,6 +603,23 @@ fn parse_answer(plan: &Plan, source: &str, json: &str) -> Result<serde_json::Val
         return Err(format!("the app has no source `{source}`"));
     };
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    if let Some(module) = plan.module_named(source) {
+        if let Ok(sub) = serde_json::from_str::<serde_json::Value>(plan.str(module.substitute)) {
+            if let Some(readers) = exact_runner::runner::source_answer_readers(plan, module, &sub) {
+                let mut saw_reader = false;
+                for (name, answer_ty) in readers {
+                    saw_reader = true;
+                    over(plan, answer_ty, &value, None, &mut Rng::new(0)).map_err(|why| {
+                        let name = name.split('#').next().unwrap();
+                        format!("{why}, as `{name}` reads it")
+                    })?;
+                }
+                if saw_reader {
+                    return Ok(value);
+                }
+            }
+        }
+    }
     over(plan, row.ty, &value, None, &mut Rng::new(0))?;
     Ok(value)
 }
@@ -851,12 +897,12 @@ mod tests {
         assert!(o.test_owns_data());
         assert_eq!(o.note_reason(), None);
         assert_eq!(o.ownership_error(), None);
-        assert!(o.platform_answer("pkgDefault", &[]).is_none());
-        assert!(o.platform_answer("pkgIos", &[]).is_none());
-        assert!(o.platform_answer("pkgOverridden", &[]).is_none());
-        assert!(o.platform_answer("pkgWeb", &[]).is_none());
-        assert!(o.platform_answer("fetchSrc", &[]).is_none());
-        assert!(o.platform_answer("exactViewport", &[]).is_none());
+        assert!(o.platform_answer("pkgDefault", &[], string).is_none());
+        assert!(o.platform_answer("pkgIos", &[], string).is_none());
+        assert!(o.platform_answer("pkgOverridden", &[], string).is_none());
+        assert!(o.platform_answer("pkgWeb", &[], string).is_none());
+        assert!(o.platform_answer("fetchSrc", &[], string).is_none());
+        assert!(o.platform_answer("exactViewport", &[], string).is_none());
         assert!(o.test_owns_data());
 
         // A recorded error decides ownership only while nothing else settled it.
@@ -912,10 +958,80 @@ mod tests {
         let mut scripted = Oracle::new(&plan, 1);
         scripted.set_answer("pkgWeb", "\"hi\"", false).unwrap();
         assert_eq!(
-            scripted.platform_answer("pkgWeb", &[]).unwrap().unwrap(),
+            scripted
+                .platform_answer("pkgWeb", &[], string)
+                .unwrap()
+                .unwrap(),
             Value::str("hi")
         );
         assert!(scripted.test_owns_data());
         assert!(scripted.unanswered.borrow().0.is_empty());
+    }
+
+    #[test]
+    fn answers_widget_answer_source_checks_and_decodes_each_reader_shape() {
+        let mut b = exact_plan::builder::PlanBuilder::new(0, 0);
+        let num = b.primitive(TypeKind::Number);
+        let string = b.primitive(TypeKind::String);
+        let opt_str = b.option(string);
+        let progress_item = b.record("ProgressItem", &[("book", opt_str), ("shelf", opt_str)]);
+        let library_item = b.record("LibraryItem", &[("book", opt_str)]);
+        let progress_list = b.list(progress_item);
+        let library_list = b.list(library_item);
+        // Distinct field order between the two readers (LLP 1126.005 D4).
+        let placed_progress = b.record(
+            "PlacedProgress",
+            &[("readAt", num), ("placements", progress_list)],
+        );
+        let placed_library = b.record(
+            "PlacedLibrary",
+            &[("placements", library_list), ("readAt", num)],
+        );
+        let src = b.source("placedWidgets", &[string], placed_progress);
+        b.module(
+            src,
+            ("widgets", "@exact/widgets"),
+            "placedWidgets",
+            false,
+            false,
+            "never",
+            "",
+            r#"{"answersWidget":"kind"}"#,
+        );
+        b.resource(
+            "placedProgress",
+            "placedWidgets",
+            &[],
+            placed_progress,
+            None,
+        );
+        b.resource("placedLibrary", "placedWidgets", &[], placed_library, None);
+        let plan = b.plan().clone();
+
+        // A field only in PlacedProgress fails PlacedLibrary's check and names it.
+        let bad = check_answer(
+            &plan,
+            "placedWidgets",
+            r#"{"readAt":5,"placements":[{"book":"seed-2","shelf":"reading"}]}"#,
+        )
+        .unwrap_err();
+        assert!(bad.contains("placedLibrary"), "got: {bad}");
+
+        // A value fitting both shapes passes and decodes into each reader's own field order.
+        let good = r#"{"readAt":5,"placements":[{"book":"seed-2"}]}"#;
+        check_answer(&plan, "placedWidgets", good).unwrap();
+        let mut oracle = Oracle::new(&plan, 1);
+        oracle.set_answer("placedWidgets", good, false).unwrap();
+        let prog = oracle
+            .platform_answer("placedWidgets", &[Value::str("progress")], placed_progress)
+            .unwrap()
+            .unwrap();
+        assert!(prog.conforms(&plan, placed_progress));
+        let lib = oracle
+            .platform_answer("placedWidgets", &[Value::str("library")], placed_library)
+            .unwrap()
+            .unwrap();
+        assert!(lib.conforms(&plan, placed_library));
+        assert_ne!(prog, lib);
     }
 }

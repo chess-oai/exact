@@ -372,3 +372,44 @@ fn a_package_design_linked_out_with_the_same_bytes_and_no_app_design_loads_the_p
     let lines = since(&log, from);
     assert!(lines.iter().any(|l| l == "params loaded"), "{lines:?}");
 }
+
+/// Renaming a design token referenced via `var(--ink)` in `app.contract` invalidates
+/// the params cache so the warm server drops the package just as a fresh server does.
+#[test]
+fn renaming_a_var_referenced_token_invalidates_warm_params_cache() {
+    let dir = setup("walk-var-rename");
+    std::fs::write(
+        dir.join("app.contract"),
+        "use Card from \"@acme/reading\"\ncomponent App\n  view\n    column color=\"var(--ink)\"\n      Card()\n",
+    )
+    .unwrap();
+    let app_design = dir.join("app.forma");
+    let before = design("#111111", "200ms", "ink", "a.svg");
+    std::fs::write(&app_design, &before).unwrap();
+    let (mut s, log) = start(&dir);
+    let (first, _) = s.ask(json!({"method": "describe"}));
+    assert!(
+        first["ok"]["packages"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty()),
+        "{first}"
+    );
+    let from = since(&log, 0).len();
+    let renamed = before
+        .replace("  ink = #111111", "  paper = #111111")
+        .replace("    ink: color = ink", "    ink: color = paper");
+    std::fs::write(&app_design, &renamed).unwrap();
+    let (warm, _) = s.ask(json!({"method": "describe"}));
+    let lines = since(&log, from);
+    assert!(lines.iter().any(|l| l == "params loaded"), "{lines:?}");
+    drop(s);
+    let (mut fresh, _) = start(&dir);
+    let (cold, _) = fresh.ask(json!({"method": "describe"}));
+    assert_eq!(warm["ok"]["packages"], cold["ok"]["packages"]);
+    assert!(
+        warm["ok"]["packages"]
+            .as_array()
+            .is_none_or(|p| p.is_empty()),
+        "{warm}"
+    );
+}

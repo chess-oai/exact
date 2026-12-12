@@ -161,6 +161,7 @@ public final class PhotosModule: ExactPackage {
         }
         return ["id": a.id, "mediaType": "image", "width": a.width, "height": a.height, "creationDate": a.created,
                 "favorite": false, "picture": "photos:\(a.id)", "contentVersion": version,
+                "location": a.location?.json ?? NSNull(),
                 "apple": ["mediaSubtypes": a.screenshot ? ["photoScreenshot"] : [String](), "burstIdentifier": NSNull(),
                           "hasAdjustments": false, "modificationDate": a.created, "adjustmentTimestamp": NSNull()],
                 "android": NSNull()]

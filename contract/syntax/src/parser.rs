@@ -50,6 +50,15 @@ pub use steps_launch::{inherited_launch, is_launch, same_launch, PLATFORMS, TEST
 use steps_launch::{iso_date, launch_word, prefer_key, LAUNCH};
 pub use value_match::{value_match_cases, value_match_site};
 
+/// Another authored location needed to understand a rejection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Related {
+    /// Original source identity and token range.
+    pub span: Span,
+    /// Why this location is relevant.
+    pub note: String,
+}
+
 /// A parse failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxError {
@@ -59,21 +68,35 @@ pub struct SyntaxError {
     pub message: String,
     /// Where.
     pub span: Span,
+    /// Other declarations or bindings involved in this rejection.
+    pub related: Vec<Related>,
+}
+
+impl SyntaxError {
+    /// A syntax refusal with no related locations.
+    pub fn new(id: &'static str, message: impl Into<String>, span: Span) -> Self {
+        Self {
+            id,
+            message: message.into(),
+            span,
+            related: Vec::new(),
+        }
+    }
 }
 
 impl From<LexError> for SyntaxError {
     fn from(e: LexError) -> Self {
-        SyntaxError {
-            id: e.id,
-            message: e.message,
-            span: e.span,
-        }
+        SyntaxError::new(e.id, e.message, e.span)
     }
 }
 
 impl std::fmt::Display for SyntaxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} [{}] {}", self.span, self.id, self.message)
+        write!(f, "{} [{}] {}", self.span, self.id, self.message)?;
+        for related in &self.related {
+            write!(f, "\n  {}: {}", related.span, related.note)?;
+        }
+        Ok(())
     }
 }
 
@@ -143,6 +166,8 @@ struct Parser {
     /// Expressions (and prefix operators) open around the current token.
     depth: u32,
     stmt_depth: usize,
+    /// The `else if`s among the statements open around the current one.
+    else_ifs: usize,
     view_depth: usize,
     platform_matches: Vec<(String, Span)>,
     /// The tree depth of the expression last parsed.
@@ -178,6 +203,7 @@ fn duplicate<T>(what: &str, name: &str, span: Span, first: Span) -> R<T> {
         id: "syntax-duplicate-declaration",
         message: format!("{what} `{name}` is declared twice; first declared at {first}"),
         span,
+        related: Vec::new(),
     })
 }
 
@@ -236,6 +262,7 @@ impl Parser {
             id,
             message: message.into(),
             span: self.peek().span,
+            related: Vec::new(),
         })
     }
 
@@ -348,6 +375,7 @@ impl Parser {
                 id: "syntax-empty-block",
                 message: format!("`{construct}` needs a non-empty indented body"),
                 span,
+                related: Vec::new(),
             });
         }
         Ok(body)
@@ -426,8 +454,7 @@ impl Parser {
                             message: format!(
                                 "rename this file's `{n}`: `{call}` is the built-in method, as in TypeScript, where a function named `{n}` never replaces it"
                             ),
-                            span,
-                        };
+                            span, related: Vec::new() };
                         if declared(&n) {
                             errors.push(error);
                         } else if in_block || host {
@@ -448,6 +475,7 @@ impl Parser {
                             id: "syntax-property-component",
                             message: "a property lives in the test file beside the app".into(),
                             span: p.span,
+                            related: Vec::new(),
                         }));
                     }
                     state_step::check_expect_fetches(&file, &mut errors);
@@ -699,8 +727,7 @@ impl Parser {
             return Err(SyntaxError {
                 id: "contract-no-imports",
                 message: format!("`use … from \"{path}\"` is not admitted: only a `.contract` file may be used — data comes from the app's Rust data source and formatting from the stdlib roster (LLP 1004 D4)"),
-                span,
-            });
+                span, related: Vec::new() });
         }
         self.newline()?;
         Ok(UseDecl { names, path, span })
@@ -850,8 +877,7 @@ impl Parser {
                 return Err(SyntaxError {
                     id: "contract-style-literal",
                     message: format!("`{aname}` in `{owner}` must be a literal: a style is constant, and a node's own attribute may compute"),
-                    span: aspan,
-                });
+                    span: aspan, related: Vec::new() });
             }
             attrs.push(Attr {
                 name: aname,
@@ -897,6 +923,7 @@ impl Parser {
                     id: "syntax-enum",
                     message: "enum members are quoted strings".into(),
                     span: token.span,
+                    related: Vec::new(),
                 });
             };
             p.newline()?;
@@ -907,6 +934,7 @@ impl Parser {
                 id: "syntax-enum",
                 message: format!("`enum {name}` needs at least one quoted string member"),
                 span,
+                related: Vec::new(),
             });
         }
         for (index, (value, vspan)) in values.iter().enumerate() {
@@ -965,10 +993,17 @@ impl Parser {
     fn stmt(&mut self) -> R<Stmt> {
         const MAX_STMT_DEPTH: usize = 64;
         if self.stmt_depth >= MAX_STMT_DEPTH {
-            return self.err(
-                "syntax-statement-depth",
-                format!("statements nest more than {MAX_STMT_DEPTH} levels deep"),
-            );
+            let mut message = format!("statements nest more than {MAX_STMT_DEPTH} levels deep");
+            if self.else_ifs > 0 {
+                let which = match self.else_ifs {
+                    1 => "one of them an `else if`".to_string(),
+                    n => format!("{n} of them `else if`s"),
+                };
+                message += &format!(
+                    ", {which}: each `else if` is an `if` inside the `else` before it. To choose by one value, write a value `match` (`match key`, then a `case \"a\"` arm for each), whose arms do not nest"
+                );
+            }
+            return self.err("syntax-statement-depth", message);
         }
         self.stmt_depth += 1;
         let result = self.stmt_inner();
@@ -989,7 +1024,10 @@ impl Parser {
                 // `if`: the tree, so the plan and the semantics, is the
                 // nested form's (the chess, kanban2 and spreadsheet diaries).
                 if self.at_ident("if") {
-                    otherwise = vec![self.stmt()?];
+                    self.else_ifs += 1;
+                    let nested = self.stmt();
+                    self.else_ifs -= 1;
+                    otherwise = vec![nested?];
                 } else if self.at_ident("when") {
                     return self.err("syntax-else-keyword", "write `else if`");
                 } else {
@@ -1039,11 +1077,13 @@ impl Parser {
                 id: "contract-match-arms",
                 message: "`match` needs `case some(x)`".into(),
                 span,
+                related: Vec::new(),
             })?;
             let none = none.ok_or(SyntaxError {
                 id: "contract-match-arms",
                 message: "`match` needs `case none`".into(),
                 span,
+                related: Vec::new(),
             })?;
             return Ok(Stmt::Match {
                 subject,
@@ -1134,8 +1174,7 @@ impl Parser {
                 message: format!(
                     "write `{name}()` to call the action or command `{name}`; a name alone is not a statement (`{name} = expr` assigns a state)"
                 ),
-                span,
-            });
+                span, related: Vec::new() });
         }
         self.err(
             "syntax-expected-statement",
@@ -1146,10 +1185,17 @@ impl Parser {
     // ---- view -------------------------------------------------------------
 
     fn node(&mut self) -> R<Node> {
-        // The compiler accepts at most 256 nested sites. Refuse before constructing
-        // a deeper AST: all later compiler passes recursively walk this tree.
-        if self.view_depth >= 256 {
-            return self.err("syntax-view-depth", "views nest more than 256 sites deep");
+        // Refuse before constructing an AST deeper than `MAX_SITE_DEPTH`: later
+        // compiler passes and runtime realization walk this tree recursively.
+        if self.view_depth >= crate::MAX_SITE_DEPTH {
+            return self.err(
+                "syntax-view-depth",
+                format!(
+                    "views nest {} sites deep, over the limit of {}",
+                    self.view_depth + 1,
+                    crate::MAX_SITE_DEPTH
+                ),
+            );
         }
         self.view_depth += 1;
         let result = self.node_inner();
@@ -1233,6 +1279,7 @@ impl Parser {
                         id: "syntax-duplicate-attr",
                         message: format!("attribute `{name}` appears twice on the same element"),
                         span: aspan,
+                        related: Vec::new(),
                     });
                 }
                 attrs.push(Attr {
@@ -1317,8 +1364,7 @@ impl Parser {
             message: format!(
                 "`{attr}={n}{unit}` needs quotes: a value with a unit is a string, `{attr}=\"{n}{unit}\"` (a bare number is pixels)"
             ),
-            span: Span { end_col: next.end_col, ..*at },
-        })
+            span: Span { end_col: next.end_col, ..*at }, related: Vec::new() })
     }
 
     /// `width=50%` lexes as `50` and the remainder operator, whose right
@@ -1354,8 +1400,7 @@ impl Parser {
             span: Span {
                 end_col: at(minus + 1).span.end_col,
                 ..at(0).span
-            },
-        })
+            }, related: Vec::new() })
     }
 
     fn named_args(&mut self) -> R<Vec<Attr>> {
@@ -1437,6 +1482,7 @@ fn unique_attrs(attrs: &[Attr], owner: &str) -> R<()> {
                 id: "syntax-duplicate-attr",
                 message: format!("attribute `{}` appears twice in `{owner}`", attr.name),
                 span: attr.span,
+                related: Vec::new(),
             });
         }
     }

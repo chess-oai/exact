@@ -12,7 +12,7 @@ package struct CornerShape: Equatable {
     let k: [Float]
 
     /// `-exact-continuous` at every corner
-    static let continuous = CornerShape(k: Array(repeating: .nan, count: 4))
+    package static let continuous = CornerShape(k: Array(repeating: .nan, count: 4))
     private init(k: [Float]) { self.k = k }
 
     /// The row, or nil when every corner is `round` (no row is sent).
@@ -37,7 +37,7 @@ package struct CornerShape: Equatable {
 
     /// The border box `rect` with these corners, `radii` already reduced as
     /// CSS reduces them, clockwise on screen.
-    func outline(_ rect: CGRect, _ radii: [CGSize]) -> CGMutablePath {
+    package func outline(_ rect: CGRect, _ radii: [CGSize]) -> CGMutablePath {
         let path = CGMutablePath()
         guard rect.width > 0, rect.height > 0 else { return path }
         let r = radii.flatMap { [Float($0.width), Float($0.height)] }

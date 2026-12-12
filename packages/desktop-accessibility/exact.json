@@ -1,0 +1,118 @@
+{
+  "kind": "interface",
+  "name": "@exact/desktop-accessibility",
+  "version": "1.0.0",
+  "grants": [
+    "device.accessibility"
+  ],
+  "permission": {
+    "name": "accessibility",
+    "initial": "granted",
+    "targets": [
+      "macos"
+    ],
+    "status": "accessibilityStatus",
+    "field": "state",
+    "denied": "NotAllowedError",
+    "whilePrompt": {
+      "error": "NotAllowedError",
+      "message": "requestAccessibility first"
+    }
+  },
+  "shapes": {
+    "AccessibleApp": {
+      "name": "string",
+      "bundleId": "option<string>",
+      "processName": "option<string>",
+      "pid": "number"
+    },
+    "AccessibleElement": {
+      "role": "string",
+      "name": "string",
+      "frame": "DOMRect",
+      "app": "AccessibleApp"
+    },
+    "AccessibilityStatus": {
+      "available": "bool",
+      "state": "enum<prompt|granted|denied>"
+    }
+  },
+  "names": [
+    {
+      "send": "elementAtPoint",
+      "origin": {
+        "input": [
+          "window",
+          "shortcut",
+          "pointer"
+        ]
+      },
+      "grants": [
+        "device.accessibility"
+      ],
+      "options": {
+        "x": "number",
+        "y": "number"
+      },
+      "answers": "AccessibleElement",
+      "substitute": {
+        "from": "elementAtPoint",
+        "unsupported": [
+          "ios",
+          "android",
+          "tvos",
+          "watchos",
+          "visionos",
+          "terminal",
+          "linux",
+          "web"
+        ]
+      }
+    },
+    {
+      "source": "accessibilityStatus",
+      "live": true,
+      "answers": "AccessibilityStatus",
+      "substitute": {
+        "default": {
+          "available": false,
+          "state": "denied"
+        },
+        "targets": {
+          "macos": {
+            "available": true,
+            "state": "granted"
+          },
+          "windows": {
+            "available": true,
+            "state": "granted"
+          }
+        }
+      }
+    },
+    {
+      "send": "requestAccessibility",
+      "origin": "app",
+      "foreground": true,
+      "request": true,
+      "grants": [
+        "device.accessibility"
+      ],
+      "answers": "AccessibilityStatus",
+      "substitute": {
+        "answers": "accessibilityStatus",
+        "deniedAnswers": true,
+        "unsupported": [
+          "ios",
+          "android",
+          "tvos",
+          "watchos",
+          "visionos",
+          "terminal",
+          "linux",
+          "web"
+        ]
+      }
+    }
+  ]
+}

@@ -250,6 +250,18 @@ pub trait CoreStyle {
     fn contain(&self) -> Contain {
         Contain::NONE
     }
+    /// EXACT PATCH 101: `align-self` for out-of-flow (`position: absolute` / `fixed`)
+    /// alignment and sizing inside the inset-modified containing block (CSS Position 3 §4.1, §5.1).
+    #[inline(always)]
+    fn absolute_align_self(&self) -> Option<AlignSelf> {
+        None
+    }
+    /// EXACT PATCH 101: `justify-self` for out-of-flow (`position: absolute` / `fixed`)
+    /// alignment and sizing inside the inset-modified containing block (CSS Position 3 §4.1, §5.1).
+    #[inline(always)]
+    fn absolute_justify_self(&self) -> Option<AlignSelf> {
+        None
+    }
 }
 
 /// The styles of an out-of-flow (`position: absolute` / `position: fixed`) box that are read by
@@ -1090,6 +1102,14 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
     fn fixed_viewport_fit(&self) -> [bool; 2] {
         self.rare.fixed_viewport_fit
     }
+    #[inline(always)]
+    fn absolute_align_self(&self) -> Option<AlignSelf> {
+        self.align_self
+    }
+    #[inline(always)]
+    fn absolute_justify_self(&self) -> Option<AlignSelf> {
+        self.justify_self
+    }
 }
 
 impl<S: CheapCloneStr> OofItemStyle for Style<S> {
@@ -1231,6 +1251,14 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
     #[inline(always)]
     fn contain(&self) -> Contain {
         (*self).contain()
+    }
+    #[inline(always)]
+    fn absolute_align_self(&self) -> Option<AlignSelf> {
+        (*self).absolute_align_self()
+    }
+    #[inline(always)]
+    fn absolute_justify_self(&self) -> Option<AlignSelf> {
+        (*self).absolute_justify_self()
     }
 }
 

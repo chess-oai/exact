@@ -78,6 +78,8 @@ package final class BlockHost {
         /// Its container is a content owner (a split's pane, a sheet), whose
         /// safe area its subtree reads (LLP 1123 D9); a popover is no owner.
         var owner = true
+        /// How this block's route shows against its stack's top (`BlockShown`, LLP 1127 D5).
+        var shown: BlockShown = .inStack
         var insets: [CGFloat]?
     }
     private struct Sibling { weak var node: NodeView? }
@@ -259,6 +261,13 @@ package final class BlockHost {
         if let container { presenter?.ownerTerms.rewrite(in: container) }
     }
 
+    /// Tell the kernel how `node`'s block shows against its stack's top (`BlockShown`, LLP 1127 D5).
+    package func setShown(_ node: NodeView, _ how: BlockShown) {
+        guard owns(node), entries[node.id]?.shown != how else { return }
+        entries[node.id]?.shown = how
+        tell([], shown: [(node.id, how)])
+    }
+
     /// Give the subtree back to the page, where its authored parent has it.
     package func release(_ node: NodeView) {
         guard owns(node), let entry = entries[node.id] else { return }
@@ -278,7 +287,8 @@ package final class BlockHost {
         if let oldBlock = oldContainer as? BlockView, !entries.values.contains(where: { $0.node.superview === oldBlock }) {
             oldBlock.laidOut = nil
         }
-        tell([(node.id, nil)], shows: entry.placeholder ? [(node.id, false)] : [])
+        tell([(node.id, nil)], shows: entry.placeholder ? [(node.id, false)] : [],
+             shown: entry.shown == .inStack ? [] : [(node.id, .inStack)])
         presenter?.ownerTerms.rewrite(in: node)
     }
 
@@ -370,28 +380,30 @@ package final class BlockHost {
         tell([])
     }
 
-    private func tell(_ blocks: [(UInt32, HostBlock?)], placements: [(UInt32, BlockPlacement?)] = [], shows: [(UInt32, Bool)] = []) {
+    private func tell(_ blocks: [(UInt32, HostBlock?)], placements: [(UInt32, BlockPlacement?)] = [],
+                      shows: [(UInt32, Bool)] = [], shown: [(UInt32, BlockShown)] = []) {
         guard let session = presenter?.session else { return }
         let epoch = session.viewsEpoch
         session.whenIdle(bound: true) { [weak self, weak session] in
             guard let self, let session, session.state != .destroyed, session.viewsEpoch == epoch else { return }
             if Owner.shared.isServingMain {
-                self.retryLater(blocks, placements: placements, shows: shows, session: session, epoch: epoch)
+                self.retryLater(blocks, placements: placements, shows: shows, shown: shown, session: session, epoch: epoch)
                 return
             }
             let prevPending = self.pending
             let prevSession = self.toldSession
-            let reports = self.reports(session)
-            let hasBlocks = !blocks.isEmpty || !placements.isEmpty || !shows.isEmpty
+            let (reports, targetRollback) = self.reports(session)
+            let hasBlocks = !blocks.isEmpty || !placements.isEmpty || !shows.isEmpty || !shown.isEmpty
             guard hasBlocks || !reports.isEmpty else { return }
-            let batch = reports.isEmpty
+            let batch = reports.isEmpty && shown.isEmpty
                 ? session.runtime.blocks(blocks, placements: placements, shows: shows)
-                : session.runtime.blocks(Runtime.blockRecords(blocks, placements: placements, shows: shows) + reports)
+                : session.runtime.blocks(Runtime.blockRecords(blocks, placements: placements, shows: shows, shown: shown) + reports)
             if batch.refused || batch.held || batch.busy {
                 for (id, update) in prevPending where self.pending[id] == nil { self.pending[id] = update }
                 self.toldSession = prevSession
+                ExactNativeTarget.restore(targetRollback, in: session)
                 if batch.busy {
-                    self.retryLater(blocks, placements: placements, shows: shows, session: session, epoch: epoch)
+                    self.retryLater(blocks, placements: placements, shows: shows, shown: shown, session: session, epoch: epoch)
                     return
                 }
             }
@@ -403,7 +415,8 @@ package final class BlockHost {
     /// Retry a deferred `tell` on the next main turn while the session is still on `epoch`, filtering out views
     /// destroyed since the call and resolving each live view's current entry state so a queued retry never overwrites
     /// a newer `resize`, resurrects a `release`d block, or emits `UnknownView` for a destroyed node.
-    private func retryLater(_ blocks: [(UInt32, HostBlock?)], placements: [(UInt32, BlockPlacement?)], shows: [(UInt32, Bool)],
+    private func retryLater(_ blocks: [(UInt32, HostBlock?)], placements: [(UInt32, BlockPlacement?)],
+                            shows: [(UInt32, Bool)], shown: [(UInt32, BlockShown)],
                             session: ExactSession, epoch: Int) {
         DispatchQueue.main.async { [weak self, weak session] in
             guard let self, let session, let views = self.presenter?.views,
@@ -411,21 +424,22 @@ package final class BlockHost {
             let liveBlocks = blocks.compactMap { views[$0.0] != nil ? ($0.0, self.entries[$0.0]?.block) : nil }
             let livePlacements = placements.compactMap { views[$0.0] != nil ? ($0.0, self.entries[$0.0]?.placement) : nil }
             let liveShows = shows.compactMap { views[$0.0] != nil ? ($0.0, self.entries[$0.0]?.placeholder == true) : nil }
-            self.tell(liveBlocks, placements: livePlacements, shows: liveShows)
+            let liveShown = shown.compactMap { views[$0.0] != nil ? ($0.0, self.entries[$0.0]?.shown ?? .inStack) : nil }
+            self.tell(liveBlocks, placements: livePlacements, shows: liveShows, shown: liveShown)
         }
     }
 
     /// The owners' updates taken since the last telling and the session's update where it changed, framed to go with the
     /// blocks in one call, which the kernel lays out once (LLP 1123 D2).
-    private func reports(_ session: ExactSession) -> Data {
-        guard samplesOwners, let presenter else { return Data() }
+    private func reports(_ session: ExactSession) -> (Data, [(name: String, previous: Data)]) {
+        guard samplesOwners, let presenter else { return (Data(), []) }
         let updates = takeUpdates().sorted { $0.key < $1.key }.map { ($0.key, $0.value.encode()) }
         let wire = session.view.map { presenter.sessionUpdate(of: $0) }
         let changed = wire != nil && wire != toldSession
         if changed { toldSession = wire }
-        let registrations = ExactNativeTarget.changed(in: session)
-        guard !updates.isEmpty || changed || !registrations.isEmpty else { return Data() }
-        return Runtime.reportRecords(updates: updates, registrations: registrations, session: changed ? wire?.encode() : nil)
+        let targets = ExactNativeTarget.changedWithRollback(in: session)
+        guard !updates.isEmpty || changed || !targets.records.isEmpty else { return (Data(), []) }
+        return (Runtime.reportRecords(updates: updates, registrations: targets.records, session: changed ? wire?.encode() : nil), targets.rollback)
     }
 }
 #endif

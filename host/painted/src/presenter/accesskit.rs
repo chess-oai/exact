@@ -22,6 +22,13 @@ pub struct WindowTree {
     nodes: BTreeMap<NodeId, Node>,
     runs: BTreeMap<NodeId, FieldRuns>,
     focus: NodeId,
+    last_title: String,
+    last_size: (u64, u64),
+    last_scale: u64,
+    last_detached: bool,
+    last_origin: (u32, u32),
+    last_epoch: u64,
+    has_editors: bool,
 }
 
 impl Default for WindowTree {
@@ -30,6 +37,13 @@ impl Default for WindowTree {
             nodes: BTreeMap::new(),
             runs: BTreeMap::new(),
             focus: ROOT,
+            last_title: String::new(),
+            last_size: (0, 0),
+            last_scale: 0,
+            last_detached: false,
+            last_origin: (0, 0),
+            last_epoch: u64::MAX,
+            has_editors: false,
         }
     }
 }
@@ -47,6 +61,8 @@ impl WindowTree {
             return None;
         }
         root.set_label(title);
+        self.last_title.clear();
+        self.last_title.push_str(title);
         Some(TreeUpdate {
             nodes: vec![(ROOT, root.clone())],
             tree: None,
@@ -66,14 +82,40 @@ impl WindowTree {
         detached: bool,
         embedded: impl Fn(u32) -> bool,
     ) -> (TreeUpdate, bool) {
-        p.reader_access(1., self.nodes.is_empty());
-        let sources = if detached { &[][..] } else { p.access_told() };
+        let initial = self.nodes.is_empty();
+        let tree_changed = p.sync_access(1., initial);
         let origin = p.access_origin();
         let focus = if detached {
             ROOT
         } else {
             p.access_focus().map_or(ROOT, |id| NodeId(id as u64))
         };
+        let size_bits = (size.0.to_bits(), size.1.to_bits());
+        let scale_bits = scale.to_bits();
+        let origin_bits = (origin.0.to_bits(), origin.1.to_bits());
+        let epoch = p.host().kernel().epoch();
+        if !initial
+            && !tree_changed
+            && !self.has_editors
+            && focus == self.focus
+            && detached == self.last_detached
+            && size_bits == self.last_size
+            && scale_bits == self.last_scale
+            && origin_bits == self.last_origin
+            && epoch == self.last_epoch
+            && self.last_title == title
+        {
+            return (
+                TreeUpdate {
+                    nodes: Vec::new(),
+                    tree: None,
+                    tree_id: TreeId::ROOT,
+                    focus,
+                },
+                false,
+            );
+        }
+        let sources = if detached { &[][..] } else { p.access_told() };
         let mut next = BTreeMap::new();
         let mut children_by_parent: BTreeMap<i32, Vec<NodeId>> = BTreeMap::new();
         for source in sources {
@@ -90,6 +132,7 @@ impl WindowTree {
         next.insert(ROOT, root);
         let mut runs = BTreeMap::new();
         let mut changed = Vec::new();
+        let mut has_editors = false;
         for source in sources {
             let id = NodeId(source.id as u64);
             let props = p.host().kernel().node(source.view).map(|n| n.props);
@@ -122,7 +165,14 @@ impl WindowTree {
             if source.role == role::HEADING {
                 set_heading_level(&mut node, props.and_then(|props| props.heading()));
             }
+            if source.role == role::TABLE
+                && props.and_then(|props| props.get(PropId::AccessibilityRowCount)?.as_int())
+                    == Some(0)
+            {
+                node.set_row_count(0);
+            }
             let native = embedded(source.view);
+            has_editors |= field || native;
             if native {
                 node.set_role(Role::Group);
                 node.clear_value();
@@ -196,6 +246,14 @@ impl WindowTree {
         self.nodes = next;
         self.runs = runs;
         self.focus = focus;
+        self.last_title.clear();
+        self.last_title.push_str(title);
+        self.last_size = size_bits;
+        self.last_scale = scale_bits;
+        self.last_detached = detached;
+        self.last_origin = origin_bits;
+        self.last_epoch = epoch;
+        self.has_editors = has_editors;
         (update, has_changes)
     }
 

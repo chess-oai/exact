@@ -4,6 +4,7 @@ import Foundation
 final class RegistrationPackage: ExactPackage {
     let context: ExactPackageContext
     private var preflight: (([String: Any]) -> Void)?
+    private var probeStatus: [String: Any] = ["state": "granted"]
     private var installed: Set<UInt64> = []
 
     init(context: ExactPackageContext) { self.context = context }
@@ -15,6 +16,11 @@ final class RegistrationPackage: ExactPackage {
             preflight = reply
         case "sync-status":
             reply(["state": "granted"])
+        case "set-status":
+            probeStatus = args
+            reply([:])
+        case "probe-status":
+            reply(probeStatus)
         case "discarded-status":
             break
         case "finish":

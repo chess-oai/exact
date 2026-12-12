@@ -1,6 +1,6 @@
 //! Reserved regions (@ref LLP 1123 D16): the regions UIKit reserves in an owner's view, a fold's
-//! division or an occlusion, each with its identity, its frame including its margins, its margins
-//! and whether it is active, as the owner's host reports them in its update and the session's in
+//! division or an occlusion, each with its identity, its frame, its margins and whether it is
+//! active, as UIKit gives them and the owner's host reports them in its update and the session's in
 //! its own. D6's `exactGeometry` answers them; no layout reads them, the fold reaching layout
 //! through the owner's segments.
 
@@ -16,10 +16,10 @@ pub struct ReservedRegion {
     pub id: u64,
     /// What reserves it.
     pub kind: RegionKind,
-    /// Its rectangle including its margins, x y width height.
+    /// Its rectangle, x y width height: it includes its margins unless the window clips the region,
+    /// as Split View clips a division region at the window's edge to narrower than its margins.
     pub frame: [f32; 4],
-    /// The margins its frame includes around the reserved rectangle for interactive content, top
-    /// right bottom left.
+    /// The margins around the reserved rectangle for interactive content, top right bottom left.
     pub margins: [f32; 4],
     /// Whether it is active now, as a fold's division is while the hinge is partly open.
     pub active: bool,

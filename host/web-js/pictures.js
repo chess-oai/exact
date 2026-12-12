@@ -12,6 +12,7 @@
 // again) or revoke it (each is emptied and fires `error` "revoked", and a
 // reply asked before is dropped).
 import { After, PropHooks, inflight, onEnd, onMount, owner, say } from "./rt.js";
+import { treeWatch } from "./navigation.js";
 
 /** `schemes`: scheme → extension; `admit(extension, source)`: null to ask, else why not; `instance(extension)`: its
  * implementation; `decide(extension)`: admission's answer now, uncounted. Answers the implementations' context:
@@ -22,6 +23,9 @@ export function packagePictures(schemes, admit, instance, decide) {
   // Boxes refused admission: asked again after each commit, since an implementation bound or a permission granted
   // since may let one in (D2).
   const refused = new Set();
+  // Boxes shown that no change under the root accounts for: one drawn since the boxes were last looked over, which may
+  // be anywhere, and one shown outside the root, in a portal's holder (portal.js), which can leave with no change there.
+  const unaccounted = new Set();
   const STALE = Symbol();
   const live = e => e.isConnected && !e.closest?.("[data-exiting]");
   const extensionOf = v => { const i = typeof v === "string" ? v.indexOf(":") : -1; return i > 0 && Object.hasOwn(schemes, v.slice(0, i)) ? schemes[v.slice(0, i)] : undefined; };
@@ -29,6 +33,7 @@ export function packagePictures(schemes, admit, instance, decide) {
     const s = showing.get(e);
     if (s) { s.unwatch?.(); if (s.url) URL.revokeObjectURL(s.url); }
     showing.delete(e);
+    unaccounted.delete(e);
   };
   const watchGhost = e => {
     const s = showing.get(e);
@@ -83,6 +88,7 @@ export function packagePictures(schemes, admit, instance, decide) {
     const s = { source, url: null, asked: generations.get(source) ?? 0 };
     const current = () => live(e) && !e.$picRetired && showing.get(e) === s && (generations.get(source) ?? 0) === s.asked;
     showing.set(e, s);
+    unaccounted.add(e);
     e.$srcGen = (e.$srcGen ?? 0) + 1;
     e.$why = null;
     e.$settled = null;
@@ -136,10 +142,18 @@ export function packagePictures(schemes, admit, instance, decide) {
     }
     return previous ? previous(e, v) : false;
   };
-  // Literal sources (rows.rs), and the boxes that left the page.
+  // Literal sources (rows.rs), and the boxes that left the page. Under the root, only a picture arriving, leaving or
+  // taking another source, or a view starting or ending its exit, can bring either (navigation/watch.js): a commit with
+  // none, such as a keystroke into a field or a count's text it rewrites, looks for none there, and looks over only
+  // the boxes it does not account for.
+  let lookedIn = null, lookedAt;
   After.push(() => {
     if (typeof document !== "object") return;
-    for (const e of document.querySelectorAll("#exact-root img[data-exact-picture]")) {
+    const root = document.getElementById("exact-root"), at = root ? treeWatch(root).generation("data-exact-picture", "data-exiting") : null;
+    const changed = at === null || root !== lookedIn || at !== lookedAt;
+    lookedIn = root;
+    lookedAt = at;
+    if (changed) for (const e of document.querySelectorAll("#exact-root img[data-exact-picture]")) {
       if (!live(e) || e.$picRetired) continue;
       const v = e.getAttribute("data-exact-picture");
       if (e.$picture === v || e.$picBound === v) continue;
@@ -149,9 +163,11 @@ export function packagePictures(schemes, admit, instance, decide) {
     // Keep exiting ghosts (and scopes currently between `end()` and `leave()`) tracked in
     // `showing` until disconnected; `onEnd`'s microtask forgets non-ghost retired nodes once
     // `leave()` has run, and `watchGhost` revokes URLs when an exit animation removes the ghost.
-    for (const e of [...showing.keys()]) {
-      if (!e.isConnected) forget(e);
-      else if (e.closest?.("[data-exiting]")) watchGhost(e);
+    for (const e of changed ? [...showing.keys()] : [...unaccounted]) {
+      if (!e.isConnected) { forget(e); continue; }
+      if (e.closest?.("[data-exiting]")) watchGhost(e);
+      if (root && !root.contains(e)) unaccounted.add(e);
+      else unaccounted.delete(e);
     }
     for (const e of [...refused]) {
       if (!live(e) || e.$picRetired || extensionOf(e.$picture) === undefined) refused.delete(e);

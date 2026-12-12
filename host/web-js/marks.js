@@ -54,10 +54,10 @@ async function evaluate() {
   const out = outstanding(), line = out.join(', ');
   if (line !== lastTrace && trace.length < 32) trace.push(`${Math.round(performance.now())} [${line}]`);
   lastTrace = line;
-  if (!outcome && marks.present !== undefined && !out.length) {
+  if (!outcome && marks.present !== undefined && !Hosts.presenting && !out.length) {
     const declared = trace.length > 1 && /^\d+ \[(busy:[^,\]]*(, )?)+\]$/.test(trace[trace.length - 2]);
     const at = dirty ? await nextOpportunity() : performance.now();
-    if (outstanding().length || outcome) return;
+    if (Hosts.presenting || outstanding().length || outcome) return;
     marks.interactive = Math.max(at, marks.present);
     dirty = false;
     finish(declared ? 'declared' : 'settled');
@@ -155,6 +155,7 @@ export function install(modules) {
       // the document the server sent, when the boot adopted it
       presentFrom(c0, Adopted);
       After.push(() => { dirty = true; queueMicrotask(evaluate); });
+      Hosts.onPresented = () => queueMicrotask(evaluate);
       location0 = shownLocation();
       seen.add(location0);
       record('navigation.launch', { ...route(location0), url: location0 });

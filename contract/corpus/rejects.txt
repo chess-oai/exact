@@ -380,7 +380,7 @@ component A
 # to nothing while the module waits for the prop.
 component A
   view
-    ghostty-terminal testId="term" width=320 height=200 appearance="dark"
+    ghostty-terminal testId="term" width=320 height=200 appearance="none"
 ---
 == lower-attr-value
 component A

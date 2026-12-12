@@ -133,7 +133,7 @@ impl MixSpace {
         })
     }
 
-    fn is_polar(self) -> bool {
+    pub(crate) fn is_polar(self) -> bool {
         matches!(
             self,
             MixSpace::Hsl | MixSpace::Hwb | MixSpace::Lch | MixSpace::Oklch
@@ -161,7 +161,7 @@ impl MixSpace {
         }
     }
 
-    fn hue_index(self) -> usize {
+    pub(crate) fn hue_index(self) -> usize {
         match self {
             MixSpace::Hsl | MixSpace::Hwb => 0,
             _ => 2,

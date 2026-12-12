@@ -145,6 +145,7 @@ extension ControlHost {
     /// not focus a radio, as Safari iOS does not. The ring shows for a
     /// keyboard's move (`keyboardFocused`).
     func focusRadio(_ node: NodeView, keyboard: Bool = false) {
+        if keyboard { presenter.focusByKeyboard = true }
         guard !node.isFirstResponder, node.canBecomeFirstResponder, node.becomeFirstResponder() else { return }
         if keyboard { node.keyboardFocused() }
     }

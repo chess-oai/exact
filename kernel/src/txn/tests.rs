@@ -1201,9 +1201,9 @@ fn continuation_resynchronizes_text_created_in_an_earlier_phase() {
     }
 }
 
-/// @ref LLP 1121 D8 — a node's looks hold the look rows only, set or
-/// cleared (a written-only `width` is refused, as a set one is), each state
-/// once; they go with the node.
+/// @ref LLP 1121 D8 — a node's looks hold only the rows `schema.json` admits
+/// for each state (set or cleared), each state once; relative lengths in a look
+/// resolve with the node's font size, and looks go with the node.
 #[test]
 fn looks_take_the_look_rows_only_and_go_with_the_node() {
     use crate::{LOOK_FOCUS_VISIBLE, LOOK_HOVER};
@@ -1214,12 +1214,57 @@ fn looks_take_the_look_rows_only_and_go_with_the_node() {
         &StyleValue::Text("#ff0000".into()),
     )
     .unwrap();
+    fill.set_dynamic(
+        StyleId::TextDecorationLine,
+        &StyleValue::Text("underline".into()),
+    )
+    .unwrap();
+    fill.set_dynamic(
+        StyleId::TextDecorationStyle,
+        &StyleValue::Text("wavy".into()),
+    )
+    .unwrap();
+    fill.set_dynamic(
+        StyleId::TextDecorationColor,
+        &StyleValue::Text("#0066cc".into()),
+    )
+    .unwrap();
+    fill.set_dynamic(
+        StyleId::TextDecorationThickness,
+        &StyleValue::Text("2px".into()),
+    )
+    .unwrap();
     let mut width = StyleProps::default();
     width.written.set(StyleId::Width);
-    let mut opacity = StyleProps::default();
-    opacity.written.set(StyleId::Opacity);
+    let mut outline = StyleProps::default();
+    outline
+        .set_dynamic(StyleId::OutlineStyle, &StyleValue::Text("solid".into()))
+        .unwrap();
+    outline
+        .set_dynamic(StyleId::OutlineWidth, &StyleValue::Text("2px".into()))
+        .unwrap();
+    outline
+        .set_dynamic(StyleId::OutlineColor, &StyleValue::Text("#0066cc".into()))
+        .unwrap();
+    outline
+        .set_dynamic(StyleId::OutlineOffset, &StyleValue::Text("0.5em".into()))
+        .unwrap();
+    let mut font = StyleProps::default();
+    font.set_dynamic(StyleId::FontSize, &StyleValue::Number(24.0))
+        .unwrap();
+    k.apply(
+        1,
+        2,
+        &[Op::SetStyle {
+            id: 1,
+            patch: Box::new(font),
+        }],
+    )
+    .unwrap();
     for (looks, ok) in [
         (vec![(LOOK_HOVER, width)], false),
+        // Outline rows belong to `:focus-visible` alone, never `:hover`.
+        (vec![(LOOK_HOVER, outline.clone())], false),
         (
             vec![
                 (LOOK_FOCUS_VISIBLE, fill.clone()),
@@ -1228,14 +1273,112 @@ fn looks_take_the_look_rows_only_and_go_with_the_node() {
             false,
         ),
         (
-            vec![(LOOK_HOVER, fill.clone()), (LOOK_FOCUS_VISIBLE, opacity)],
+            vec![(LOOK_HOVER, fill.clone()), (LOOK_FOCUS_VISIBLE, outline)],
             true,
         ),
     ] {
-        let applied = k.apply(1, 2, &[Op::SetLooks { id: 1, looks }]).is_ok();
+        let applied = k.apply(2, 3, &[Op::SetLooks { id: 1, looks }]).is_ok();
         assert_eq!(applied, ok);
     }
-    assert_eq!(k.node(1).unwrap().looks().len(), 2);
-    k.apply(2, 3, &[Op::DestroyView { id: 1 }]).unwrap();
+    let looks = k.node(1).unwrap().looks();
+    assert_eq!(looks.len(), 2);
+    assert_eq!(looks[1].1.outline_style, crate::OutlineStyle::Solid);
+    assert_eq!(looks[1].1.rare.outline_width, 2.0);
+    assert_eq!(looks[1].1.rare.outline_offset, 12.0);
+
+    // Base `Op::SetStyle` refuses `outline-style: solid` while admitting `none`.
+    let mut base_solid = StyleProps::default();
+    base_solid
+        .set_dynamic(StyleId::OutlineStyle, &StyleValue::Text("solid".into()))
+        .unwrap();
+    assert!(matches!(
+        k.apply(
+            3,
+            4,
+            &[Op::SetStyle {
+                id: 1,
+                patch: Box::new(base_solid),
+            }],
+        ),
+        Err(crate::KernelError::Apply(
+            crate::ApplyError::KeywordNotAdmitted {
+                style: StyleId::OutlineStyle,
+                ..
+            },
+        ))
+    ));
+    let mut base_none = StyleProps::default();
+    base_none
+        .set_dynamic(StyleId::OutlineStyle, &StyleValue::Text("none".into()))
+        .unwrap();
+    k.apply(
+        3,
+        4,
+        &[Op::SetStyle {
+            id: 1,
+            patch: Box::new(base_none),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        k.node(1).unwrap().style.outline_style,
+        crate::OutlineStyle::None
+    );
+
+    k.apply(4, 5, &[Op::DestroyView { id: 1 }]).unwrap();
     assert!(k.node(1).is_none());
+}
+
+#[test]
+fn has_hairlines_sees_look_only_hairline_rows() {
+    use crate::{LOOK_FOCUS_VISIBLE, LOOK_HOVER};
+    let mut k = kernel(&[
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        },
+        Op::AttachRoot { id: 1 },
+    ]);
+    let mut hover = StyleProps::default();
+    hover
+        .set_dynamic(
+            StyleId::TextDecorationLine,
+            &StyleValue::Text("underline".into()),
+        )
+        .unwrap();
+    hover
+        .set_dynamic(
+            StyleId::TextDecorationThickness,
+            &StyleValue::Text("-exact-hairline".into()),
+        )
+        .unwrap();
+    let mut focus = StyleProps::default();
+    focus
+        .set_dynamic(StyleId::OutlineStyle, &StyleValue::Text("solid".into()))
+        .unwrap();
+    focus
+        .set_dynamic(
+            StyleId::OutlineWidth,
+            &StyleValue::Text("-exact-hairline".into()),
+        )
+        .unwrap();
+    k.apply(
+        1,
+        2,
+        &[Op::SetLooks {
+            id: 1,
+            looks: vec![(LOOK_HOVER, hover), (LOOK_FOCUS_VISIBLE, focus)],
+        }],
+    )
+    .unwrap();
+    assert!(k.has_hairlines());
+    assert!(k.has_display_lengths());
+    assert_eq!(k.set_display_scale(2.0), Ok(true));
+    k.apply(2, 3, &[]).unwrap();
+    let looks = k.node(1).unwrap().looks();
+    assert_eq!(
+        looks[0].1.rare.text_decoration_thickness,
+        crate::style::TextDecorationThickness::Length(0.5)
+    );
+    assert_eq!(looks[1].1.rare.outline_width, 0.5);
 }

@@ -321,6 +321,33 @@ final class MIDIMacTests: XCTestCase {
         output.shutdown()
     }
 
+    /// LLP 1125 stage 3: a handed note-on id stays tracked past 1 s and 64
+    /// other notes until its paired note-off is sent.
+    func testHandedNoteOnSurvivesPastOneSecondUntilPairedNoteOff() throws {
+        let library = try library()
+        var delivered: [String] = []
+        let output = MIDIOutput(log: { _ in }, deliver: { delivered.append($0) }, library: { library })
+        output.apply(["ops": [["op": "request"]]])
+        wait(2) { delivered.contains { $0.contains("\(self.uid(self.destination))") } }
+        let now = (CACurrentMediaTime() - ExactEnv.t0) * 1000, out = String(uid(destination))
+        // Stamped 2 s in the past so the old `now - 1` eviction would drop id 1 as soon as 64 others arrive.
+        var ops: [[String: Any]] = [
+            ["op": "send", "id": 1, "output": out, "data": [0x92, 64, 100], "at": now - 2000],
+            ["op": "send", "id": 2, "output": out, "data": [0x82, 64, 0], "at": now + 5000],
+        ]
+        for i in 0..<70 {
+            ops.append(["op": "send", "id": 100 + i, "output": out, "data": [0x90, 1 + (i % 60), 100], "at": now + 10])
+        }
+        output.apply(["ops": ops])
+        wait(0.1)
+        lock.withLock { arrived.removeAll() }
+        output.apply(["ops": [["op": "retract", "id": 1], ["op": "retract", "id": 2]]])
+        wait(0.5) { self.lock.withLock { self.arrived.contains { $0.status == 0x82 } } }
+        let got = lock.withLock { arrived.map(\.status) }
+        XCTAssertTrue(got.contains(0x82), "retraction past 1 s and 64 notes must still send paired note-off: \(got)")
+        output.shutdown()
+    }
+
     /// Review round 2: a controller flood the arm cannot pass on at once
     /// loses its own messages, never the note-off behind it (D8).
     func testAControllerFloodLosesNoNoteOff() throws {

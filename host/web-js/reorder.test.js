@@ -14,9 +14,14 @@ test('idle Arrange reconciliation and reset tolerate a collection controller tha
 
 const clock = { now: 0, timers: [] };
 mock.module('./rt-link.js', () => ({ rt: { clock, journal: [], commit(action, what, finished) { const result = action(); finished?.(true); return result; }, every(ms, action) { clock.timers.push({ due: clock.now + ms, action }); } } })); // (reorder.js takes the runtime's objects there: rt-link.js)
-mock.module('./navigation.js', () => import('../web/navigation.js'));
-mock.module('./motion-glue.js', () => import('../web/motion-glue.js'));
-mock.module('./group-glue.js', () => import('../web/group-glue.js'));
+const [nav, motionGlue, groupGlue] = await Promise.all([
+  import('../web/navigation.js'),
+  import('../web/motion-glue.js'),
+  import('../web/group-glue.js'),
+]);
+mock.module('./navigation.js', () => nav);
+mock.module('./motion-glue.js', () => motionGlue);
+mock.module('./group-glue.js', () => groupGlue);
 const { install } = await import('./reorder.js');
 const { arrangeDrags } = await import('./arrange.js');
 

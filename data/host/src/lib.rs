@@ -28,12 +28,28 @@ pub struct Directories {
 
 enum Pending {
     /// An answer's continuation, under the token its child handed out.
-    Child(u64),
+    /// Untargeted tool continuations (`tool: true`) outlive `forgotten`, which
+    /// names only targeted resources.
+    Child { token: u64, tool: bool },
     /// A kept reply's delivery continuation, under its child's token. The
     /// runner holds it as module work, outside what `forgotten` names.
     Delivery(u64),
     #[cfg(not(target_arch = "wasm32"))]
-    Storage(Vec<u8>, String),
+    Storage {
+        payload: Vec<u8>,
+        grants: String,
+        tool: bool,
+    },
+}
+impl Pending {
+    fn keep_across_forgotten(&self) -> bool {
+        match self {
+            Self::Delivery(_) => true,
+            Self::Child { tool, .. } => *tool,
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Storage { tool, .. } => *tool,
+        }
+    }
 }
 
 /// A storage operation the executor runs: the source's storage grants link
@@ -55,6 +71,10 @@ pub struct Storage<D> {
     effects: bool,
     next: u64,
     pending: BTreeMap<u64, Pending>,
+    /// Dispatched tool continuations awaiting `parse_tool` or `discard`: maps
+    /// this wrapper's token back to the child's token (`None` for a storage
+    /// continuation this wrapper created itself).
+    dispatched_tools: HashMap<u64, Option<u64>>,
     more: HashMap<Target, Vec<exact_runner::Request>>,
     alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -78,6 +98,7 @@ impl<D> Storage<D> {
             effects: false,
             next: 0,
             pending: BTreeMap::new(),
+            dispatched_tools: HashMap::new(),
             more: HashMap::new(),
             alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             #[cfg(not(target_arch = "wasm32"))]
@@ -111,11 +132,13 @@ impl<D: DataSource> Storage<D> {
         store: &mut Store,
         result: Result<Answer, DataError>,
     ) -> Result<Answer, DataError> {
-        let answer = self.step(store, result)?;
+        let answer = self.step_for(store, result, false)?;
         if matches!(answer, Answer::Later(_)) {
             let mut more = Vec::new();
             for request in self.source.more_for(target) {
-                if let Answer::Later(request) = self.step(store, Ok(Answer::Later(request)))? {
+                if let Answer::Later(request) =
+                    self.step_for(store, Ok(Answer::Later(request)), false)?
+                {
                     more.push(request);
                 }
             }
@@ -124,10 +147,11 @@ impl<D: DataSource> Storage<D> {
         Ok(answer)
     }
 
-    fn step(
+    fn step_for(
         &mut self,
         store: &mut Store,
         result: Result<Answer, DataError>,
+        tool: bool,
     ) -> Result<Answer, DataError> {
         let mut answer = result?;
         if let Answer::Later(request) = &mut answer {
@@ -181,17 +205,21 @@ impl<D: DataSource> Storage<D> {
                             "storage is unavailable in an unconfigured host",
                         ));
                     }
-                    let scope = request
+                    let grants = request
                         .grants
                         .clone()
                         .unwrap_or_else(|| self.grants().into());
-                    let token = self.token(Pending::Storage(payload.clone(), scope))?;
+                    let token = self.token(Pending::Storage {
+                        payload: payload.clone(),
+                        grants,
+                        tool,
+                    })?;
                     *request = exact_runner::Request::continuation::<StorageWork>(token);
                     return Ok(answer);
                 }
             }
             if let Some(child) = request.continuation {
-                request.continuation = Some(self.token(Pending::Child(child))?);
+                request.continuation = Some(self.token(Pending::Child { token: child, tool })?);
             }
         }
         Ok(answer)
@@ -234,8 +262,12 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
         self.source.set_document_owner(owner);
     }
 
-    fn render_web(&mut self) {
-        self.source.render_web();
+    fn rendering_document(&self) -> bool {
+        self.source.rendering_document()
+    }
+
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
+        self.source.render_web(render);
     }
 
     fn ambient_taint(&self, source: &str) -> (bool, bool) {
@@ -266,7 +298,7 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
         args: &[Value],
     ) -> Result<Answer, DataError> {
         let answer = self.source.answer(store, name, args);
-        self.step(store, answer)
+        self.step_for(store, answer, exact_runner::is_package_handler(name))
     }
     fn parse(
         &mut self,
@@ -276,7 +308,7 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
         outcome: Outcome,
     ) -> Result<Answer, DataError> {
         let answer = self.source.parse(store, name, args, outcome);
-        self.step(store, answer)
+        self.step_for(store, answer, exact_runner::is_package_handler(name))
     }
     fn answer_for(
         &mut self,
@@ -371,7 +403,7 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
             return self.source.host_continuation(token);
         }
         match self.pending.get(&token) {
-            Some(Pending::Child(child) | Pending::Delivery(child)) => {
+            Some(Pending::Child { token: child, .. } | Pending::Delivery(child)) => {
                 self.source.host_continuation(*child)
             }
             _ => false,
@@ -444,7 +476,8 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
     /// Continuation tokens are this source's own: each goes back to its
     /// child's where the child handed one out (a storage request's never
     /// did, and one already dispatched can't be told any more), and an entry
-    /// the runner no longer has in flight is let go, apart from a delivery's.
+    /// the runner no longer has in flight is let go, apart from deliveries
+    /// and untargeted tool continuations.
     fn forgotten(&mut self, store: &exact_runner::Store, in_flight: &[InFlight<'_>]) {
         let view: Vec<InFlight<'_>> = in_flight
             .iter()
@@ -452,7 +485,7 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
                 continuation: f
                     .continuation
                     .and_then(|outer| match self.pending.get(&outer) {
-                        Some(Pending::Child(child)) => Some(*child),
+                        Some(Pending::Child { token: child, .. }) => Some(*child),
                         _ => None,
                     }),
                 ..*f
@@ -460,7 +493,7 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
             .collect();
         let tokens: HashSet<u64> = in_flight.iter().filter_map(|f| f.continuation).collect();
         self.pending
-            .retain(|outer, p| matches!(p, Pending::Delivery(_)) || tokens.contains(outer));
+            .retain(|outer, p| p.keep_across_forgotten() || tokens.contains(outer));
         self.source.forgotten(store, &view);
     }
 
@@ -470,7 +503,18 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
             return self.source.dispatch(token, store);
         }
         match self.pending.get(&token) {
-            Some(Pending::Child(child) | Pending::Delivery(child)) => {
+            Some(Pending::Child { token: child, tool }) => {
+                let (child, tool) = (*child, *tool);
+                let dispatch = self.source.dispatch(child, store);
+                if !matches!(dispatch, Dispatch::Held) {
+                    self.pending.remove(&token);
+                    if tool && !matches!(dispatch, Dispatch::Missing) {
+                        self.dispatched_tools.insert(token, Some(child));
+                    }
+                }
+                dispatch
+            }
+            Some(Pending::Delivery(child)) => {
                 let child = *child;
                 let dispatch = self.source.dispatch(child, store);
                 if !matches!(dispatch, Dispatch::Held) {
@@ -479,7 +523,7 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
                 dispatch
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Some(Pending::Storage(..)) => match DataSource::continuation(self, token) {
+            Some(Pending::Storage { .. }) => match DataSource::continuation(self, token) {
                 Some(work) => Dispatch::Run(exact_runner::Work::Now(work)),
                 None => Dispatch::Missing,
             },
@@ -490,16 +534,19 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
     fn release(&mut self, store: &Store) -> Vec<(u64, Dispatch)> {
         let mut released = Vec::new();
         for (child, dispatch) in self.source.release(store) {
-            let outer = self
-                .pending
-                .iter()
-                .find(|(_, p)| matches!(p, Pending::Child(c) | Pending::Delivery(c) if *c == child))
-                .map(|(outer, _)| *outer);
-            let Some(outer) = outer else {
+            let found = self.pending.iter().find_map(|(outer, p)| match p {
+                Pending::Child { token: c, tool } if *c == child => Some((*outer, *tool)),
+                Pending::Delivery(c) if *c == child => Some((*outer, false)),
+                _ => None,
+            });
+            let Some((outer, tool)) = found else {
                 continue;
             };
             if !matches!(dispatch, Dispatch::Held) {
                 self.pending.remove(&outer);
+                if tool && !matches!(dispatch, Dispatch::Missing) {
+                    self.dispatched_tools.insert(outer, Some(child));
+                }
             }
             released.push((outer, dispatch));
         }
@@ -507,10 +554,21 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
     }
 
     fn discard(&mut self, token: u64) {
-        if let Some(Pending::Child(child) | Pending::Delivery(child)) = self.pending.remove(&token)
-        {
+        if let Some(pending) = self.pending.remove(&token) {
+            match pending {
+                Pending::Child { token: child, .. } | Pending::Delivery(child) => {
+                    self.source.discard(child);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                Pending::Storage { .. } => {}
+            }
+        } else if let Some(Some(child)) = self.dispatched_tools.remove(&token) {
             self.source.discard(child);
         }
+    }
+
+    fn sequence_advanced(&mut self, key: &str, order: &str) -> bool {
+        self.source.sequence_advanced(key, order)
     }
 
     fn background(&mut self, store: &Store) -> Option<exact_runner::Request> {
@@ -571,7 +629,13 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
     ) -> Option<(u64, exact_runner::Request)> {
         let (token, mut request) = self.source.timer_before_reply(store, in_flight, fetch)?;
         let child = request.continuation?;
-        request.continuation = Some(self.token(Pending::Child(child)).ok()?);
+        request.continuation = Some(
+            self.token(Pending::Child {
+                token: child,
+                tool: false,
+            })
+            .ok()?,
+        );
         Some((token, request))
     }
 
@@ -616,8 +680,24 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
         args: &[Value],
         outcome: Outcome,
     ) -> Result<Answer, DataError> {
-        self.source
-            .parse_tool(fetch, continuation, store, source, args, outcome)
+        let child = match continuation {
+            None => None,
+            Some(token) => match self.dispatched_tools.remove(&token) {
+                Some(child) => child,
+                None => match self.pending.remove(&token) {
+                    Some(Pending::Child { token, .. } | Pending::Delivery(token)) => Some(token),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Some(Pending::Storage { .. }) => None,
+                    None => {
+                        return Err(unavailable("the tool continuation is no longer in flight"));
+                    }
+                },
+            },
+        };
+        let answer = self
+            .source
+            .parse_tool(fetch, child, store, source, args, outcome);
+        self.step_for(store, answer, true)
     }
 
     fn module_identity(&self, source: &str) -> Option<exact_runner::ModuleIdentity> {
@@ -641,9 +721,23 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
             return self.source.continuation(token);
         }
         match self.pending.remove(&token)? {
-            Pending::Child(token) | Pending::Delivery(token) => self.source.continuation(token),
+            Pending::Child { token: child, tool } => {
+                let work = self.source.continuation(child)?;
+                if tool {
+                    self.dispatched_tools.insert(token, Some(child));
+                }
+                Some(work)
+            }
+            Pending::Delivery(child) => self.source.continuation(child),
             #[cfg(not(target_arch = "wasm32"))]
-            Pending::Storage(payload, grants) => {
+            Pending::Storage {
+                payload,
+                grants,
+                tool,
+            } => {
+                if tool {
+                    self.dispatched_tools.insert(token, None);
+                }
                 let paths = self.directories.clone();
                 let owner = self.document_owner;
                 let alive = self.alive.clone();

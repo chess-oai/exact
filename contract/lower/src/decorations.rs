@@ -9,6 +9,17 @@ pub(super) fn check_field(tag: &str, attrs: &[Attr]) -> Result<(), LowerError> {
     let Some(decoration) = attrs.iter().find(|a| a.name == "decorations") else {
         return Ok(());
     };
+    if attrs.iter().any(|a| a.name == "atoms")
+        && !attrs.iter().any(|a| {
+            a.name == "markup" && matches!(&a.value, Expr::Str(word, _) if word == "markdown")
+        })
+    {
+        return err(
+            "lower-decoration-field",
+            "`decorations` and `atoms` use different editors on a plain `textarea`",
+            decoration.span,
+        );
+    }
     if tag != "textarea"
         || attrs.iter().any(|a| {
             a.name == "markup" && !matches!(&a.value, Expr::Str(word, _) if word == "none")

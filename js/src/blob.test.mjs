@@ -36,20 +36,43 @@ test('a Request from a Request takes its body for a null init body, and uses it 
     const refused = post(), checks = [
       said(() => new Request(refused, { method: 'GET' })),
       said(() => new Request(refused, { redirect: 'bogus' })),
+      said(() => new Request(refused, { credentials: 'bogus' })),
       said(() => new Request(refused, { method: 'HEAD', body: null })),
+    ];
+    const cred = new Request('https://x.test', { credentials: 'include' });
+    let ctorReads = 0, unwrapReads = 0;
+    const ctorCred = new Request('https://x.test', {
+      get credentials() { return ++ctorReads === 1 ? 'include' : 'omit'; },
+    });
+    const unwrappedCred = blob.unwrapRequest(new Request('https://x.test'), {
+      get credentials() { return ++unwrapReads === 1 ? 'include' : 'omit'; },
+    });
+    const credCopy = [
+      cred.credentials,
+      cred.clone().credentials,
+      new Request(cred).credentials,
+      new Request(cred, { credentials: 'omit' }).credentials,
+      blob.unwrapRequest(cred).init.credentials,
+      blob.unwrapRequest(cred, { credentials: 'omit' }).init.credentials,
+      ctorCred.credentials,
+      ctorReads,
+      unwrappedCred.init.credentials,
+      unwrapReads,
     ];
     const input = post(), carried = new Request(input, { body: null });
     const fetched = post(), unwrapped = blob.unwrapRequest(fetched, { body: null }), checked = fetched.bodyUsed;
     unwrapped.take();
-    return [checks, refused.bodyUsed, await text(refused), input.bodyUsed, await text(carried),
+    return [checks, credCopy, refused.bodyUsed, await text(refused), input.bodyUsed, await text(carried),
       checked, fetched.bodyUsed, unwrapped.init.body && new TextDecoder().decode(unwrapped.init.body)];
   })()`, context);
   expect(result).toEqual([
     [
       'TypeError: Request with GET/HEAD method cannot have body',
       'TypeError: Request: redirect must be follow, manual or error',
+      'TypeError: Request: credentials must be omit, same-origin or include',
       'TypeError: Request with GET/HEAD method cannot have body',
     ],
+    ['include', 'include', 'include', 'omit', 'include', 'omit', 'include', 1, 'include', 1],
     false, 'a', true, 'a', false, true, 'a',
   ]);
 });

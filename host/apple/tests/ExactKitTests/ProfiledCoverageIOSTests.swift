@@ -2,13 +2,14 @@
 import UIKit
 import XCTest
 import CoreText
+import Metal
 @testable import ExactKit
 @testable import ExactImages
 
 final class ProfiledCoverageIOSTests: XCTestCase {
     private let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
 
-    func testTemplateCoverageKeepsProfileAndPremultipliedAlphaAtEveryPixel() throws {
+    func testDrawnCoverageKeepsProfileAndPremultipliedAlphaAtEveryPixel() throws {
         let width = 24, height = 4
         let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue))
@@ -31,16 +32,14 @@ final class ProfiledCoverageIOSTests: XCTestCase {
         ]
         for color in colors {
             let coverage = TextCoverage(image, color: color)
-            let view = CoverageImageView()
-            view.frame = CGRect(x: 0, y: 0, width: width, height: height)
-            view.show(coverage, scale: 1)
-            view.layoutIfNeeded()
-            view.layer.displayIfNeeded()
-            XCTAssertNil(view.layer.mask)
-            XCTAssertTrue(view.image?.cgImage === image)
-            XCTAssertEqual(view.tintAdjustmentMode, .normal)
+            let layer = CoverageLayer()
+            layer.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            layer.show(coverage)
+            layer.displayIfNeeded()
+            XCTAssertNotNil(layer.contents, "drawn")
+            XCTAssertNil(layer.delegate)
             let expected = try XCTUnwrap(coverage.color.converted(to: space, intent: .relativeColorimetric, options: nil)?.components)
-            let pixels = try read(view.layer, width: width, height: height)
+            let pixels = try read(layer, width: width, height: height)
             for y in 0..<height {
                 for x in 0..<width {
                     let a = x < 20 ? alpha[x / 4] : 0.75
@@ -54,14 +53,24 @@ final class ProfiledCoverageIOSTests: XCTestCase {
             }
             let baked = try XCTUnwrap(coverage.painted())
             let copied = CALayer()
-            copied.bounds = view.bounds
+            copied.bounds = layer.bounds
             copied.contents = baked
             let copyPixels = try read(copied, width: width, height: height)
-            XCTAssertLessThan(zip(pixels, copyPixels).map { abs($0 - $1) }.max() ?? 1, 0.008, "capture colorization matches native tint at every pixel")
+            XCTAssertLessThan(zip(pixels, copyPixels).map { abs($0 - $1) }.max() ?? 1, 0.008, "a copy's painted coverage matches the drawing at every pixel")
         }
+        // A capture applies the layer's own opacity and visibility, as Core Animation does
+        let layer = CoverageLayer()
+        layer.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        layer.show(TextCoverage(image, color: colors[6]))
+        let opaque = try read(layer, width: width, height: height)
+        layer.opacity = 0.5
+        let faded = try read(layer, width: width, height: height)
+        XCTAssertLessThan(zip(opaque, faded).map { abs($0 / 2 - $1) }.max() ?? 1, 0.008, "at half its opacity")
+        layer.isHidden = true
+        XCTAssertEqual(try read(layer, width: width, height: height).map(abs).max(), 0, "hidden")
     }
 
-    func testColorizedCaptureKeepsAsymmetricCoverageOrientation() throws {
+    func testPaintedCoverageKeepsAsymmetricCoverageOrientation() throws {
         let width = 17, height = 13
         let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
             space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue))
@@ -71,18 +80,180 @@ final class ProfiledCoverageIOSTests: XCTestCase {
         context.fill(CGRect(x: 11, y: 7, width: 4, height: 5))
         let color = CGColor(colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!, components: [1, 0, 0, 0.5])!
         let coverage = TextCoverage(try XCTUnwrap(context.makeImage()), color: color)
-        let view = CoverageImageView()
-        view.bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        view.show(coverage, scale: 1)
-        view.layoutIfNeeded()
-        view.layer.displayIfNeeded()
-        let live = try read(view.layer, width: width, height: height)
+        let layer = CoverageLayer()
+        layer.bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        layer.show(coverage)
+        layer.displayIfNeeded()
+        let live = try read(layer, width: width, height: height)
         let copy = CALayer()
-        copy.bounds = view.bounds
+        copy.bounds = layer.bounds
         copy.contents = try XCTUnwrap(coverage.painted())
         let captured = try read(copy, width: width, height: height)
         XCTAssertLessThan(zip(live, captured).map { abs($0 - $1) }.max() ?? 1, 0.008)
         XCTAssertNotEqual(Array(live.prefix(width * 3 * 4)), Array(live.suffix(width * 3 * 4)), "the fixture is asymmetric")
+    }
+
+    /// A capture draws the layer as Core Animation does, from its coverage in its colour: the colour kept beside a
+    /// shadow cast to its right, and none of it where a mask (a context menu's cutout) hides it
+    func testACaptureCastsTheShadowAndTakesTheMaskInTheColoursOwnGamut() throws {
+        let side = 16
+        let context = try XCTUnwrap(CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue))
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: side / 2, height: side))
+        let color = CGColor(colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!, components: [1, 0, 0, 1])!
+        let expected = try XCTUnwrap(color.converted(to: space, intent: .relativeColorimetric, options: nil)?.components)
+        let parent = CALayer(), layer = CoverageLayer()
+        parent.frame = CGRect(x: 0, y: 0, width: side, height: side)
+        layer.frame = parent.bounds
+        parent.addSublayer(layer)
+        layer.show(TextCoverage(try XCTUnwrap(context.makeImage()), color: color))
+        layer.shadowColor = CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)
+        layer.shadowOpacity = 1
+        layer.shadowRadius = 0
+        layer.shadowOffset = CGSize(width: side / 2, height: 0)
+        func at(_ pixels: [Float], x: Int) -> [Float] { let i = (side / 2 * side + x) * 4; return Array(pixels[i..<i + 4]) }
+        let shadowed = try read(parent, width: side, height: side)
+        for channel in 0..<3 {
+            XCTAssertEqual(Double(at(shadowed, x: 4)[channel]), Double(expected[channel]), accuracy: 0.01, "the colour beside its shadow")
+        }
+        XCTAssertEqual(at(shadowed, x: 12), [0, 0, 1, 1], "the shadow")
+        layer.shadowOpacity = 0
+        let cutout = CALayer()
+        cutout.frame = CGRect(x: 0, y: 0, width: side / 4, height: side)
+        cutout.backgroundColor = CGColor(gray: 0, alpha: 1)
+        layer.mask = cutout
+        let cut = try read(parent, width: side, height: side)
+        XCTAssertEqual(Double(at(cut, x: 2)[0]), Double(expected[0]), accuracy: 0.01, "the colour the mask shows")
+        XCTAssertEqual(at(cut, x: 6), [0, 0, 0, 0], "none where the mask hides it")
+    }
+
+    /// A capture reads the ink and changes nothing of it, and paints only the layers it can show: in a one-pixel
+    /// capture, the paragraph over the pixel and one whose shadow reaches it, not one elsewhere, a hidden one or a
+    /// transparent one
+    func testACaptureChangesNothingAndPaintsOnlyWhatItCanShow() throws {
+        let side = 8
+        let context = try XCTUnwrap(CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue))
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        let mask = try XCTUnwrap(context.makeImage())
+        let parent = CALayer()
+        parent.frame = CGRect(x: 0, y: 0, width: 100, height: 20)
+        func ink(at x: CGFloat, _ configure: (CoverageLayer) -> Void = { _ in }) -> CoverageLayer {
+            let layer = CoverageLayer()
+            layer.frame = CGRect(x: x, y: 0, width: CGFloat(side), height: CGFloat(side))
+            layer.show(TextCoverage(mask, color: CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)))
+            configure(layer)
+            layer.displayIfNeeded()
+            parent.addSublayer(layer)
+            return layer
+        }
+        let over = ink(at: 0)
+        _ = ink(at: 50)
+        _ = ink(at: 30) { $0.shadowOpacity = 1; $0.shadowRadius = 0; $0.shadowOffset = CGSize(width: -29, height: 0) }
+        _ = ink(at: 0) { $0.isHidden = true }
+        _ = ink(at: 0) { $0.opacity = 0 }
+        let pixel = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        pixel.translateBy(x: -1, y: -4)
+        var changes = 0
+        let observation = over.observe(\.contents) { _, _ in changes += 1 }
+        defer { observation.invalidate() }
+        let store = over.contents as AnyObject?
+        TextRenderMetrics.shared.start()
+        parent.render(in: pixel)
+        TextRenderMetrics.shared.stop()
+        let rows = TextRenderMetrics.shared.snapshot(origin: 0)["rows"] as? [[Any]] ?? []
+        let paints = rows.filter { $0[2] as? Int == TextRenderMetrics.Kind.capturePaint.rawValue }.count
+        XCTAssertEqual(paints, 2, "the paragraph over the pixel and the one whose shadow reaches it")
+        XCTAssertEqual(changes, 0, "the ink's contents never set")
+        XCTAssertTrue(over.contents as AnyObject? === store, "its store kept")
+    }
+
+    /// A one-pixel capture shows what a whole one does at every pixel of a row its shadow crosses, under a parent
+    /// scaled down: Core Graphics casts the shadow in device space, farther than the layer's space measures it
+    func testAOnePixelCaptureShowsAShadowUnderAScaledParentAsAWholeOneDoes() throws {
+        let width = 100, height = 20, row = 10
+        let context = try XCTUnwrap(CGContext(data: nil, width: 40, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue))
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: 40, height: 8))
+        let root = CALayer(), scaled = CALayer(), layer = CoverageLayer()
+        root.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        (scaled.anchorPoint, scaled.bounds, scaled.position) = (.zero, CGRect(x: 0, y: 0, width: 4 * width, height: height), .zero)
+        scaled.transform = CATransform3DMakeScale(0.25, 1, 1)
+        layer.frame = CGRect(x: 0, y: 6, width: 40, height: 8)
+        layer.show(TextCoverage(try XCTUnwrap(context.makeImage()), color: CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)))
+        (layer.shadowColor, layer.shadowOpacity, layer.shadowOffset, layer.shadowRadius) =
+            (CGColor(srgbRed: 0, green: 0, blue: 1, alpha: 1), 1, CGSize(width: 40, height: 0), 8)
+        root.addSublayer(scaled)
+        scaled.addSublayer(layer)
+        func capture(x: Int, y: Int, width: Int, height: Int) throws -> [UInt8] {
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            ctx.translateBy(x: CGFloat(-x), y: CGFloat(-y))
+            root.render(in: ctx)
+            return Array(UnsafeBufferPointer(start: try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self), count: width * height * 4))
+        }
+        let whole = try capture(x: 0, y: 0, width: width, height: height)
+        var shadowed = 0
+        for x in 0..<width {
+            let i = ((height - 1 - row) * width + x) * 4
+            if whole[i + 3] > 0, whole[i + 2] > whole[i] { shadowed += 1 }
+            XCTAssertEqual(Double(try capture(x: x, y: row, width: 1, height: 1)[3]), Double(whole[i + 3]), accuracy: 1, "alpha at \(x)")
+        }
+        XCTAssertGreaterThan(shadowed, 0, "the row crosses the shadow")
+    }
+
+    func testTheRendererColoursTheStoreInTheColoursOwnGamut() throws {
+        let side = 64
+        let context = try XCTUnwrap(CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue))
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
+        let mask = try XCTUnwrap(context.makeImage())
+        let colors = [
+            CGColor(colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!, components: [1, 0, 0, 1])!,
+            CGColor(colorSpace: CGColorSpace(name: CGColorSpace.adobeRGB1998)!, components: [0, 1, 0, 1])!,
+            CGColor(colorSpace: CGColorSpace(name: CGColorSpace.extendedSRGB)!, components: [1.2, 0, 0, 1])!
+        ]
+        for color in colors {
+            let layer = CoverageLayer()
+            layer.frame = CGRect(x: 0, y: 0, width: side, height: side)
+            layer.show(TextCoverage(mask, color: color))
+            layer.displayIfNeeded()
+            XCTAssertNotNil(layer.contents, "drawn")
+            let expected = try XCTUnwrap(color.converted(to: space, intent: .relativeColorimetric, options: nil)?.components)
+            let pixels = try composited(layer, width: side, height: side)
+            let centre = (side / 2 * side + side / 2) * 4
+            for channel in 0..<4 {
+                XCTAssertEqual(Double(pixels[centre + channel]), Double(expected[channel]), accuracy: 0.01,
+                    "profile \(color.colorSpace?.name as Any), channel \(channel)")
+            }
+        }
+    }
+
+    func testACopyDrawsTheSameCoverageIntoAStoreOfItsOwn() throws {
+        let side = 64
+        let context = try XCTUnwrap(CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue))
+        context.setFillColor(gray: 1, alpha: 0.5)
+        context.fill(CGRect(x: 4, y: 40, width: 30, height: 20))
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 36, y: 4, width: 24, height: 12))
+        let layer = CoverageLayer()
+        layer.frame = CGRect(x: 0, y: 0, width: side, height: side)
+        layer.show(TextCoverage(try XCTUnwrap(context.makeImage()),
+            color: CGColor(colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!, components: [1, 0, 0, 1])!))
+        layer.displayIfNeeded()
+        let copy = try XCTUnwrap(layer.valueCopy() as? CoverageLayer, "a coverage layer's copy draws")
+        XCTAssertTrue(copy.coverage === layer.coverage, "the same coverage")
+        copy.displayIfNeeded()
+        XCTAssertNotNil(copy.contents)
+        XCTAssertFalse((copy.contents as AnyObject?) === (layer.contents as AnyObject?), "into a store of its own")
+        let original = try composited(layer, width: side, height: side), copied = try composited(copy, width: side, height: side)
+        XCTAssertLessThan(zip(original, copied).map { abs($0 - $1) }.max() ?? 1, 0.004, "composited alike")
     }
 
     func testProfileOnlyPublicationReusesCoverageAndAlphaChangesReplaceIt() throws {
@@ -99,7 +270,7 @@ final class ProfiledCoverageIOSTests: XCTestCase {
             let drawing = TextDrawing(text, color: color, baseline: 15, frame: frame, scale: 3)
             node.textRasterKey = key; node.textRasterReady = false
             node.showTextRaster(TextRasterImage(drawing, covered: node.bounds), for: key)
-            return try XCTUnwrap((node.textRasterLayer?.delegate as? CoverageImageView)?.coverage?.mask)
+            return try XCTUnwrap((node.textRasterLayer as? CoverageLayer)?.coverage?.mask)
         }
         let srgb = CGColor(colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, components: [1, 0, 0, 0.5])!
         let p3 = CGColor(colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!, components: [1, 0, 0, 0.5])!
@@ -126,18 +297,20 @@ final class ProfiledCoverageIOSTests: XCTestCase {
         let key = TextRasterKey(spec: node.paragraphSpec(), size: node.bounds.size, box: node.paragraphBox(), scale: 1)
         node.textRasterKey = key; node.textRasterReady = false
         node.showTextRaster(TextRasterImage(TextDrawing("HH", color: UIColor.red.cgColor, baseline: 15, frame: node.bounds), covered: node.bounds), for: key)
-        let box = try XCTUnwrap(node.textView)
+        let ink = try XCTUnwrap(node.textLayer)
+        XCTAssertTrue(node.subviews.isEmpty, "bare coverage layer adds no child UIView")
         presenter.apply(wireBatch([
             ["op": "create", "id": 2, "kind": "view"], ["op": "create", "id": 3, "kind": "view"],
             ["op": "children", "id": 1, "ids": [2, 3]]
         ]))
         let first = try XCTUnwrap(presenter.views[2]), second = try XCTUnwrap(presenter.views[3])
-        XCTAssertTrue(node.subviews.first === box)
+        XCTAssertEqual(node.subviews, [first, second])
         let layers = try XCTUnwrap(node.layer.sublayers)
-        XCTAssertLessThan(try XCTUnwrap(layers.firstIndex(of: box.layer)), try XCTUnwrap(layers.firstIndex(of: first.layer)))
+        XCTAssertLessThan(try XCTUnwrap(layers.firstIndex(of: ink)), try XCTUnwrap(layers.firstIndex(of: first.layer)))
         presenter.apply(wireBatch([["op": "children", "id": 1, "ids": [3, 2]]]))
-        XCTAssertTrue(node.subviews.first === box)
-        XCTAssertTrue(node.subviews.dropFirst().first === second)
+        let reorderedLayers = try XCTUnwrap(node.layer.sublayers)
+        XCTAssertLessThan(try XCTUnwrap(reorderedLayers.firstIndex(of: ink)), try XCTUnwrap(reorderedLayers.firstIndex(of: second.layer)))
+        XCTAssertTrue(node.subviews.first === second)
         XCTAssertTrue(node.subviews.last === first)
     }
 
@@ -166,18 +339,18 @@ final class ProfiledCoverageIOSTests: XCTestCase {
         presenter.textRasters.ensureUrgent(nodes)
         presenter.textRasters.settleVisible(nodes)
         for node in nodes {
-            let view = try XCTUnwrap(node.textRasterLayer?.delegate as? CoverageImageView)
-            // In the paragraph's own view, with no text box (LLP 1171 D7)
-            XCTAssertTrue(view.superview === node && view.layer.superlayer === node.layer)
-            XCTAssertTrue(node.textView === view)
+            let ink = try XCTUnwrap(node.textRasterLayer as? CoverageLayer)
+            // Bare layer directly in the paragraph's own layer, with no child UIView or text box
+            XCTAssertTrue(ink.superlayer === node.layer)
+            XCTAssertNil(node.textView)
+            XCTAssertTrue(node.subviews.isEmpty)
             XCTAssertNil(node.specs?.rasterView)
-            let coverage = try XCTUnwrap(view.coverage)
+            let coverage = try XCTUnwrap(ink.coverage)
             XCTAssertEqual(coverage.mask.bitsPerPixel, 8)
             XCTAssertEqual(coverage.color.alpha, 1)
             XCTAssertEqual(coverage.color, TextEngine.color(node.paragraphSpec().color).cgColor.copy(alpha: 1))
-            XCTAssertNil(view.layer.mask)
             let width = coverage.mask.width, height = coverage.mask.height
-            let pixels = try read(view.layer, width: width, height: height)
+            let pixels = try read(ink, width: width, height: height)
             let maximumAlpha = stride(from: 3, to: pixels.count, by: 4).map { pixels[$0] }.max() ?? 0
             XCTAssertEqual(maximumAlpha, 0.5, accuracy: 0.015, "opacity is in coverage once")
             XCTAssertGreaterThan(stride(from: 0, to: pixels.count, by: 4).map { pixels[$0] }.max() ?? 0, 0.60,
@@ -234,13 +407,13 @@ final class ProfiledCoverageIOSTests: XCTestCase {
             weak var displayed: TextCoverage?
             var cachedDrawing: TextDrawing?
             try autoreleasepool {
-                let views = try nodes.map { try XCTUnwrap($0.textRasterLayer?.delegate as? CoverageImageView) }
-                let first = try XCTUnwrap(views.first?.coverage)
+                let layers = try nodes.map { try XCTUnwrap($0.textRasterLayer as? CoverageLayer) }
+                let first = try XCTUnwrap(layers.first?.coverage)
                 displayed = first
                 guard case .drawn(let drawing)? = nodes.first?.textRaster else { return XCTFail("plain text keeps reusable glyph values") }
                 cachedDrawing = drawing
-                XCTAssertTrue(views.allSatisfy { $0.coverage?.mask === first.mask }, "identical paragraphs share in a cold batch and after priming")
-                let pixels = try read(try XCTUnwrap(views.first?.layer), width: first.mask.width, height: first.mask.height)
+                XCTAssertTrue(layers.allSatisfy { $0.coverage?.mask === first.mask }, "identical paragraphs share in a cold batch and after priming")
+                let pixels = try read(try XCTUnwrap(layers.first), width: first.mask.width, height: first.mask.height)
                 XCTAssertEqual(stride(from: 3, to: pixels.count, by: 4).map { pixels[$0] }.max() ?? 0, 128.0 / 255, accuracy: 0.015)
                 for node in nodes { node.dropTextRaster() }
             }
@@ -267,18 +440,18 @@ final class ProfiledCoverageIOSTests: XCTestCase {
         guard case .coverage(let prepared) = result.content else { return XCTFail("the result owns its prepared mask and glyph values together") }
         node.textRasterKey = key; node.textRasterReady = false
         node.showTextRaster(result, for: key)
-        XCTAssertTrue((node.textRasterLayer?.delegate as? CoverageImageView)?.coverage === prepared)
+        XCTAssertTrue((node.textRasterLayer as? CoverageLayer)?.coverage === prepared)
         node.textRasterReady = false
         if let drawing = result.drawing {
             let other = TextDrawing(drawing.lines, at: drawing.positions, frame: drawing.frame, scale: drawing.scale,
                 color: UIColor.blue.cgColor, smooths: drawing.smooths)
             node.showTextRaster(TextRasterImage(other, covered: key.box), for: key)
-            XCTAssertTrue((node.textRasterLayer?.delegate as? CoverageImageView)?.coverage?.mask === prepared.mask)
+            XCTAssertTrue((node.textRasterLayer as? CoverageLayer)?.coverage?.mask === prepared.mask)
         } else { XCTFail("plain text prepares reusable glyph values") }
     }
 
-    func testTemplateTintMatchesProfiledReferenceInWindowSnapshot() throws {
-        guard let scene = hostedWindowScene() else { throw missing("scene", "template tint needs a hosted window snapshot") }
+    func testDrawnCoverageMatchesProfiledReferenceInWindowSnapshot() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "drawn coverage needs a hosted window snapshot") }
         let window = UIWindow(windowScene: scene)
         window.rootViewController = UIViewController()
         window.frame = scene.screen.bounds
@@ -296,14 +469,15 @@ final class ProfiledCoverageIOSTests: XCTestCase {
                     space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue))
                 context.setFillColor(gray: 1, alpha: alpha)
                 context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
-                let template = CoverageImageView()
-                template.frame = CGRect(x: 20, y: y, width: 16, height: 16)
-                template.show(TextCoverage(try XCTUnwrap(context.makeImage()), color: color), scale: 1)
+                let coverageLayer = CoverageLayer()
+                coverageLayer.frame = CGRect(x: 20, y: y, width: 16, height: 16)
+                coverageLayer.show(TextCoverage(try XCTUnwrap(context.makeImage()), color: color))
                 let reference = UIView(frame: CGRect(x: 60, y: y, width: 16, height: 16))
                 reference.backgroundColor = UIColor(cgColor: color)
                 let unprofiled = UIView(frame: CGRect(x: 100, y: y, width: 16, height: 16))
                 unprofiled.backgroundColor = UIColor(red: components[0], green: components[1], blue: components[2], alpha: alpha)
-                for view in [template, reference, unprofiled] { root.addSubview(view) }
+                root.layer.addSublayer(coverageLayer)
+                for view in [reference, unprofiled] { root.addSubview(view) }
                 centers.append(CGPoint(x: 28, y: y + 8))
             }
         }
@@ -364,7 +538,7 @@ final class ProfiledCoverageIOSTests: XCTestCase {
         presenter.textRasters.ensureUrgent(nodes)
         presenter.textRasters.settleVisible(nodes)
         for (channel, node) in nodes.enumerated() {
-            let coverage = try XCTUnwrap((node.textRasterLayer?.delegate as? CoverageImageView)?.coverage)
+            let coverage = try XCTUnwrap((node.textRasterLayer as? CoverageLayer)?.coverage)
             var components = [CGFloat](repeating: 0, count: 3)
             components[channel] = 1
             let authored = try XCTUnwrap(CGColor(colorSpace: CGColorSpace(name: CGColorSpace.displayP3)!, components: components + [1]))
@@ -409,6 +583,35 @@ final class ProfiledCoverageIOSTests: XCTestCase {
                 CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue))
         context.draw(sample, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         return Array(UnsafeBufferPointer(start: context.data!.assumingMemoryBound(to: Float.self), count: 4))
+    }
+
+    /// The layer as Core Animation's renderer composites it, the renderer the
+    /// render server runs, in extended linear sRGB
+    private func composited(_ layer: CALayer, width: Int, height: Int) throws -> [Float] {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .shared
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let renderer = CARenderer(mtlTexture: texture, options: [kCARendererColorSpace: space, kCARendererMetalCommandQueue: queue])
+        // The renderer receives the tree at the commit after it takes the layer
+        CATransaction.begin()
+        renderer.layer = layer
+        renderer.bounds = layer.bounds
+        CATransaction.commit()
+        CATransaction.flush()
+        renderer.beginFrame(atTime: CACurrentMediaTime(), timeStamp: nil)
+        renderer.addUpdate(renderer.bounds)
+        renderer.render()
+        renderer.endFrame()
+        // Wait for the renderer's commands: the queue runs an empty buffer after them
+        let fence = try XCTUnwrap(queue.makeCommandBuffer())
+        fence.commit()
+        fence.waitUntilCompleted()
+        var pixels = [Float16](repeating: 0, count: width * height * 4)
+        texture.getBytes(&pixels, bytesPerRow: width * 8, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        return pixels.map(Float.init)
     }
 
     private func read(_ layer: CALayer, width: Int, height: Int) throws -> [Float] {

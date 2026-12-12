@@ -345,3 +345,61 @@ fn a_column_of_text_reaches_only_as_far_as_its_clips_show_it() {
     ));
     assert!(far.1 + far.3 <= 20. + 48., "{far:?}");
 }
+
+#[test]
+fn overhanging_display_glyphs_still_draw_when_their_row_is_offscreen() {
+    // The 20-point line box sits at y = 170 (more than MARGIN = 48 pt below
+    // the 100-point port), while 260-point display glyphs overhang upward into
+    // the port.
+    ink_draws_the_red_the_cpu_draws(
+        r#"component App
+  view
+    scroll width=200 height=100
+      column
+        box width=200 height=170 flex-shrink=0
+        text "MMMM" width=200 height=20 font-size=260 line-height="20px" color="red" flex-shrink=0
+        box width=200 height=300 flex-shrink=0
+"#,
+        |p| {
+            p.frame();
+        },
+    );
+    let bounds = row_bounds(
+        r#"        text "MMMM" width=200 height=20 font-size=260 line-height="20px" color="red" flex-shrink=0
+"#,
+    );
+    assert!(
+        bounds.1 < -48.,
+        "row bounds must include glyph overhang past MARGIN: {bounds:?}"
+    );
+}
+
+#[test]
+fn visible_overflow_svg_still_draws_when_its_row_is_offscreen() {
+    // The 20-point SVG box sits at y = 180 (past MARGIN = 48 pt below the
+    // 100-point port), while its unclipped shape paints at y = -160..0 in SVG
+    // space (y = 20..180 in the viewport).
+    ink_draws_the_red_the_cpu_draws(
+        r##"component App
+  view
+    scroll width=200 height=100
+      column
+        box width=200 height=180 flex-shrink=0
+        svg width=20 height=20 viewBox="0 0 20 20" overflow="visible" flex-shrink=0
+          rect x=0 y=-160 width=100 height=160 fill="#ff0000"
+        box width=200 height=300 flex-shrink=0
+"##,
+        |p| {
+            p.frame();
+        },
+    );
+    let bounds = row_bounds(
+        r##"        svg width=20 height=20 viewBox="0 0 20 20" overflow="visible" flex-shrink=0
+          rect x=0 y=-160 width=100 height=160 fill="#ff0000"
+"##,
+    );
+    assert!(
+        bounds.1 <= -159.,
+        "row bounds must include unclipped SVG shapes: {bounds:?}"
+    );
+}

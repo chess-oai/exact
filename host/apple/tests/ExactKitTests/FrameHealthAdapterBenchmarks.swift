@@ -2,6 +2,7 @@ import Foundation
 import QuartzCore
 import XCTest
 @testable import ExactKit
+@testable import ExactFrameHealth
 
 /// Opt-in release measurement, not an automatic performance gate or display/energy qualification.
 final class FrameHealthAdapterBenchmarks: XCTestCase {

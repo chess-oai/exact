@@ -393,7 +393,11 @@ fn now(k: &Kernel, id: ViewId) -> [f32; 4] {
 
 /// The owner 2, 300 by 400 under `band`, holding the scroller 3, which fills it, passes the
 /// container region and has the styles `own`, with a box from 10 for each of `boxes`' styles.
-fn holding(own: &[(StyleId, &str)], boxes: &[&[(StyleId, &str)]], band: [f32; 4]) -> Kernel {
+pub(super) fn holding(
+    own: &[(StyleId, &str)],
+    boxes: &[&[(StyleId, &str)]],
+    band: [f32; 4],
+) -> Kernel {
     let ids = (10..10 + boxes.len() as u32).collect::<Vec<ViewId>>();
     let mut ops = create(3..=3);
     ops.extend(create(ids.iter().copied()));
@@ -1053,5 +1057,31 @@ fn a_sheared_child_expands_scrollable_overflow_preserving_layout_bounds() {
     assert!(
         (ranges[1] - 100.0).abs() < 0.01 && ranges[2] == 0.0,
         "absolute child escaping static overflow:hidden wrapper: {ranges:?}"
+    );
+}
+
+#[test]
+fn new_observer_rows_in_settled_scroller_settle_in_zero_extra_rounds() {
+    let mut k = scrolled(6, &[]);
+    let reads = vec![(StyleId::PaddingLeft, observed(Edge::Left, None))];
+    let row = [(StyleId::Height, "40")];
+    let ops: Vec<Op> = (10..16).map(|id| style(id, reads.clone(), &row)).collect();
+    k.apply(0, 2, &ops).unwrap();
+    lay_out(&mut k);
+    assert!(k.safe_area_unsettled().is_empty());
+
+    // Appending newly mounted observer rows into the same settled scroller pre-seeds their
+    // observation inputs from settled siblings before pass 0 so no extra layout round is needed.
+    k.arena.observations.rounds = 0;
+    let mut append = create([20, 21]);
+    append.push(style(20, reads.clone(), &row));
+    append.push(style(21, reads, &row));
+    append.push(children(3, &[10, 11, 12, 13, 14, 15, 20, 21]));
+    k.apply(0, 3, &append).unwrap();
+    lay_out(&mut k);
+    assert!(k.safe_area_unsettled().is_empty());
+    assert_eq!(
+        k.arena.observations.rounds, 0,
+        "newly mounted sibling observer rows should settle in round 0 without a second layout pass"
     );
 }

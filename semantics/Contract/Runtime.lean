@@ -239,6 +239,8 @@ structure Config where
   poisoned : Bool := false
   /-- The commands committed actions issued, oldest first. -/
   commands : List (String × List Value) := []
+  /-- The declared module effects standing commits ran, oldest first. -/
+  effects : List (String × List Value) := []
   /-- The `then`s armed: each mutation answered in a commit that stood,
   whose `then` runs at the next clock advance, due at the commit's time. -/
   armed : List (String × ArmedThen) := []
@@ -732,13 +734,20 @@ def Config.armNexts (p : Program) (c : Config) : Config :=
 /-- At most this many sends wait per mutation (the runner's `QUEUE_BOUND`). -/
 def queueBound : Nat := 64
 
-/-- The runner consumes `setMode` and the seven-argument row form of
-`scrollIntoView` in the commit (LLP 1121 D5; LLP 1070.000 §12–13).
-Their presentation and layout effects are outside the semantics.
+/-- The runner consumes `setMode`, the seven-argument row form of
+`scrollIntoView` (LLP 1121 D5; LLP 1070.000 §12–13), and declared module
+effects (`Program.moduleEffects`, LLP 1133.004 D5) in the commit.
 The four-argument element form of `scrollIntoView` reaches the host. -/
-def hostCommands (cs : List (String × List Value)) : List (String × List Value) :=
+def hostCommands (p : Program) (cs : List (String × List Value)) : List (String × List Value) :=
   cs.filter fun (name, args) =>
-    name != "setMode" && !(name == "scrollIntoView" && args.length == 7)
+    name != "setMode" && !(name == "scrollIntoView" && args.length == 7) &&
+      !p.moduleEffects.contains name
+
+/-- The declared module effects an action body asked for, in statement order
+(`runner/src/runner/modules/declared.rs` `take_module_effects_linked`). -/
+def moduleEffectCommands (p : Program) (cs : List (String × List Value)) :
+    List (String × List Value) :=
+  cs.filter fun (name, _) => p.moduleEffects.contains name
 
 /-- A send of a child's mutation from `rows`, asked now (LLP 1035.005.004
 D6): the mutation, the instance it goes to and the answer for the
@@ -813,14 +822,15 @@ def runAction (p : Program) (o : Oracle) (c : Config) (name : String) (args : Li
             match r with
             | .ok (view, live) =>
               (({ c with slots, settled := st, store := live, view, timers,
-                         commands := c.commands ++ hostCommands fx.commands, queued,
+                         commands := c.commands ++ hostCommands p fx.commands,
+                         effects := c.effects ++ moduleEffectCommands p fx.commands, queued,
                          armed := armThens p c.armed answered c.now,
                          sendRows := landSends p c.sendRows sent c.now live,
                          persistedRest := keepRest c.persistedRest slots
                        }.unstall).armNexts p, .ok)
             | .error e =>
               ({ c with slots, settled := st, store, poisoned := true,
-                        commands := c.commands ++ hostCommands fx.commands, queued := [], stalled := [],
+                        commands := c.commands ++ hostCommands p fx.commands, queued := [], stalled := [],
                         nexts := [] }, .poisoned e)
 
 /-- The armed `next` due earliest by `t` (ties by declaration order): the

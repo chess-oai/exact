@@ -21,8 +21,8 @@ fn assert_refused_value(source: &str, bad: &str) {
         "\"hint\"",
         "\"manual\"",
         "tooltip",
-        "on the web and painted hosts",
-        "Apple hosts currently read \"hint\" as \"auto\"",
+        "independent auto popovers",
+        "browser without \"hint\"",
     ] {
         assert!(
             err.message.contains(expected),
@@ -292,9 +292,8 @@ fn popover_admits_the_four_values_and_unchecked_forms() {
         contract::compile(&src).unwrap_or_else(|e| panic!("{expr}: {e}"));
     }
 
-    // `option<string>` and `string` component props build, and an unused component
-    // with `popover="bogus"` is not checked by lowering.
-    let props_and_unused = r#"component App
+    // `option<string>` and `string` component props (used or unused) build cleanly.
+    let props_and_unused_dynamic = r#"component App
   state raw = "bogus"
   state opt: option<string> = none
   view
@@ -317,12 +316,21 @@ component StrCard
     view popover=pop
       text "x"
 
-component Unused
+component UnusedDynamic
+  props
+    pop: string
   view
-    view popover="bogus"
+    view popover=pop
       text "never lowered"
 "#;
-    contract::compile(props_and_unused).unwrap_or_else(|e| panic!("{e}"));
+    contract::compile(props_and_unused_dynamic).unwrap_or_else(|e| panic!("{e}"));
+
+    // An unused component with a literal invalid `popover` word is refused at build (LLP 1156.005 D3).
+    let unused_literal = format!(
+        "{props_and_unused_dynamic}\ncomponent UnusedLiteral\n  view\n    view popover=\"bogus\"\n      text \"never lowered\"\n"
+    );
+    let err = contract::compile(&unused_literal).expect_err("unused literal popover should refuse");
+    assert_eq!(err.id, "lower-attr-value", "{err}");
 }
 
 #[test]
@@ -355,9 +363,7 @@ fn vocab_popover_lists_the_four_values() {
             "dismissed hint",
             "independent auto popovers",
             "leaving manual popovers open",
-            "on the web and painted hosts",
             "browser without \"hint\"",
-            "Apple hosts currently read \"hint\" as \"auto\"",
         ] {
             assert!(
                 surface.contains(expected),
@@ -365,8 +371,9 @@ fn vocab_popover_lists_the_four_values() {
             );
         }
         assert!(
-            !surface.contains("hides other open popovers"),
-            "unexpected overbroad claim in: {surface}"
+            !surface.contains("hides other open popovers")
+                && !surface.contains("iOS currently reads"),
+            "unexpected stale claim in: {surface}"
         );
     }
 }

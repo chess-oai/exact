@@ -21,7 +21,7 @@ pub(crate) fn check(
     if resources.is_empty() {
         return Ok(());
     }
-    let widgets = if app_root.join("app.json").is_file() {
+    let widgets = if crate::observed_is_file(&app_root.join("app.json")) {
         Manifest::read(app_root)
             .and_then(|manifest| manifest.widgets())
             .map_err(|m| vec![refusal("app-manifest", m, Default::default())])?

@@ -13,6 +13,7 @@ import { webCompiler } from './module.mjs';
 import { chromium, suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { need } from '../../scripts/coverage.mjs';
 import { agentSeed, storageKey } from '../web/storage-environment.js';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 // The tests that parse HTML or open pages in Chromium, skipped where it is missing
@@ -130,8 +131,39 @@ chromeTest('every web reader of the agent parameter asks the one question, guard
     };
     // A module reader and dev.js ask agent mode of the launch: a read whose parameters come straight from `location`
     // goes through the page's navigation entry, which history entries the app pushes leave as it was (Navigation Timing)
-    const current = own => own.reads.map(read => own.script.slice((read.callee ?? read.tag).start, (read.callee ?? read.tag).end))
-      .filter(callee => /\blocation\b/.test(callee) && !/getEntriesByType/.test(callee));
+    const bindingOf = (name, at, up) => {
+      for (let scope = up(at); scope; scope = up(scope)) {
+        const list = Array.isArray(scope.body) ? scope.body : scope.body ? [scope.body] : Array.isArray(scope.consequent) ? scope.consequent : scope.consequent ? [scope.consequent] : [];
+        for (const stmt of list) {
+          if (stmt?.type === 'FunctionDeclaration' && stmt.id?.name === name) return stmt;
+          const decl = stmt?.type === 'ExportNamedDeclaration' ? stmt.declaration : stmt;
+          if (decl?.type === 'VariableDeclaration') {
+            for (const d of decl.declarations) if (d.id?.type === 'Identifier' && d.id.name === name && d.init && d.start < at.start) return d.init;
+          }
+        }
+      }
+      return null;
+    };
+    const fromCurrentLocation = (node, own, seen = new Set()) => {
+      if (!node || typeof node !== 'object') return false;
+      const text = own.script.slice(node.start, node.end);
+      if (/getEntriesByType/.test(text)) return false;
+      if (/\blocation\b/.test(text)) return true;
+      const ids = [], walk = (n, parent) => {
+        if (Array.isArray(n)) return n.forEach(item => walk(item, parent));
+        if (!n || typeof n !== 'object') return;
+        if (n.type === 'Identifier' && !(parent?.type === 'MemberExpression' && !parent.computed && parent.property === n) && !(parent?.type === 'Property' && !parent.computed && parent.key === n)) ids.push(n);
+        for (const [k, v] of Object.entries(n)) if (k !== 'loc' && k !== 'start' && k !== 'end') walk(v, n);
+      };
+      walk(node, null);
+      return ids.some(id => {
+        const init = bindingOf(id.name, id, own.up);
+        if (!init || seen.has(init)) return false;
+        seen.add(init);
+        return fromCurrentLocation(init, own, seen);
+      });
+    };
+    const current = own => own.reads.filter(read => fromCurrentLocation(read.callee ?? read.tag, own));
     const astrayIn = async (file, text) => {
       // A driver reads the URL of a page it drives, not its own, so it asks the question behind whatever it needs
       const want = file in guards ? guards[file] : readers.includes(file) ? 'AGENT_ADMITTED' : drivers(file) ? 'any' : 'no read';
@@ -199,8 +231,11 @@ chromeTest('every web reader of the agent parameter asks the one question, guard
     const launched = question.replace('new URLSearchParams(location.search)', "new URL(globalThis.performance?.getEntriesByType?.('navigation')[0]?.name ?? location.href).searchParams");
     const guarded = `const AGENT_ADMITTED = true;\nconst on = AGENT_ADMITTED && ${launched};`;
     expect([(await astrayIn('host/web/page.js', guarded)).length, (await astrayIn('host/web-js/clock.js', guarded)).length]).toEqual([1, 0]);
-    // A reader that asks the URL the page is at, not the one it launched at
+    // A reader that asks the URL the page is at, not the one it launched at (inline or through a receiver binding)
     expect((await astrayIn('host/web-js/clock.js', `const AGENT_ADMITTED = true;\nconst on = AGENT_ADMITTED && ${question};`)).length).toEqual(1);
+    expect((await astrayIn('host/web-js/clock.js', "const AGENT_ADMITTED = true;\nconst p = new URLSearchParams(location.search);\nconst on = AGENT_ADMITTED && ['', '1'].includes(p.get('agent'));")).length).toEqual(1);
+    expect((await astrayIn('host/web-js/clock.js', "const AGENT_ADMITTED = true;\nconst q = location.search;\nconst p = new URLSearchParams(q);\nconst on = AGENT_ADMITTED && ['', '1'].includes(p.get('agent'));")).length).toEqual(1);
+    expect((await astrayIn('host/web-js/clock.js', "const AGENT_ADMITTED = true;\nconst href = performance?.getEntriesByType?.('navigation')[0]?.name ?? location.href;\nconst p = new URL(href).searchParams;\nconst on = AGENT_ADMITTED && ['', '1'].includes(p.get('agent'));")).length).toEqual(0);
     // A whole classic script that is no module, a tagged template's raw text and a script a held script holds count
     // too, and a classic script that reads nothing reads nothing
     const single = reads.replace(/"/g, "'");

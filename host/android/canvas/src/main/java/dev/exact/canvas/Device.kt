@@ -46,14 +46,20 @@ internal data class Device(
     /** Primary input class matching `Device::primary_input`: 2 TV, 1 touch, 0 fine. */
     internal val inputClass: Int get() = inputClass(tv, touch)
 
-    /** Tell exact2: on the thread that holds the host, or on any before it boots. */
-    fun tell(finePointer: Boolean) {
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) PointerWatch.noteDevice(this)
+    /** Tell exact2: on the thread that holds the host, or on any before it boots. Returns whether the report
+     * committed without refusal, and records [PointerWatch.lastDevice] only on success. */
+    fun tell(finePointer: Int, seq: Long = 0): Boolean {
         val (d, fl) = cachedLocaleInfo(javaLocale, hour24)
-        Native.configure(night, fontScale, locale, rtl, hour24, noAnimations, boldText, highContrast, touch, tv, touchSlop, d, fl, screenReader, orientation, finePointer)
+        val accepted = Native.configure(night, fontScale, locale, rtl, hour24, noAnimations, boldText, highContrast, touch, tv, touchSlop, d, fl, screenReader, orientation, finePointer)
+        PointerWatch.finishDevice(this, accepted, seq)
+        return accepted
     }
 
     companion object {
+        /** Secondary pointer bits matching `exact_runner::Preferences::EXTRA_FINE` (2) and `EXTRA_HOVER` (4) (LLP 1069.000 D1). */
+        internal const val EXTRA_FINE = 2
+        internal const val EXTRA_HOVER = 4
+
         @Volatile private var localeCache: Triple<String, Boolean, Pair<String, String>>? = null
 
         private fun cachedLocaleInfo(device: java.util.Locale, hour24: Boolean): Pair<String, String> {
@@ -77,7 +83,7 @@ internal data class Device(
                 locale = primaryLocale.toLanguageTag(),
                 rtl = config.layoutDirection == View.LAYOUT_DIRECTION_RTL,
                 hour24 = hour24,
-                noAnimations = !android.animation.ValueAnimator.areAnimatorsEnabled(),
+                noAnimations = noAnimations(context),
                 // Bold Text is Android 12's.
                 boldText = Build.VERSION.SDK_INT >= 31 && config.fontWeightAdjustment.let { it != Configuration.FONT_WEIGHT_ADJUSTMENT_UNDEFINED && it > 0 },
                 highContrast = contrast,
@@ -108,26 +114,51 @@ internal data class Device(
             return 16 or (turns shl 2) or kind
         }
 
-        /** Whether an enabled physical touchpad or external mouse is attached (`InputManager`, LLP 1069.000 D1). */
-        fun finePointer(context: Context): Boolean {
-            val manager = context.getSystemService(android.hardware.input.InputManager::class.java) ?: return false
-            return manager.inputDeviceIds.any { id ->
-                val d = manager.getInputDevice(id)
-                d != null && !d.isVirtual && d.isEnabled && (
+        /** Read "Remove animations" directly from `Settings.Global.ANIMATOR_DURATION_SCALE` so foreground
+         * `ContentObserver` notifications do not observe a stale `ValueAnimator.areAnimatorsEnabled()` before
+         * `WindowManagerService` propagates the new scale; fall back to `ValueAnimator` when the setting is unset. */
+        internal fun noAnimations(context: Context): Boolean {
+            val scale = try {
+                android.provider.Settings.Global.getFloat(
+                    context.contentResolver,
+                    android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+                )
+            } catch (_: android.provider.Settings.SettingNotFoundException) {
+                return !android.animation.ValueAnimator.areAnimatorsEnabled()
+            }
+            return scale == 0f
+        }
+
+        /** Secondary pointing capability bits across enabled physical input devices (`InputManager`, LLP 1069.000 D1),
+         * matching Chromium's `TouchDevice.availablePointerAndHoverTypes`: [EXTRA_FINE] | [EXTRA_HOVER] for a
+         * touchpad, trackball, or external mouse; [EXTRA_FINE] alone (no hover) for a stylus. */
+        fun finePointer(context: Context): Int {
+            val manager = context.getSystemService(android.hardware.input.InputManager::class.java) ?: return 0
+            var bits = 0
+            for (id in manager.inputDeviceIds) {
+                val d = manager.getInputDevice(id) ?: continue
+                if (d.isVirtual || !d.isEnabled) continue
+                if (
                     d.supportsSource(android.view.InputDevice.SOURCE_TOUCHPAD) ||
+                    d.supportsSource(android.view.InputDevice.SOURCE_TRACKBALL) ||
                     (d.isExternal && (
                         d.supportsSource(android.view.InputDevice.SOURCE_MOUSE) ||
                         d.supportsSource(android.view.InputDevice.SOURCE_MOUSE_RELATIVE)
                     ))
-                )
+                ) {
+                    bits = bits or EXTRA_FINE or EXTRA_HOVER
+                } else if (d.supportsSource(android.view.InputDevice.SOURCE_STYLUS)) {
+                    bits = bits or EXTRA_FINE
+                }
             }
+            return bits
         }
 
-        /** What the host reports beside the primary input (LLP 1069.000 D1): whether an enabled touchpad or external
-         * mouse is connected. A drive reads nothing from the machine (LLP 1069.007 D2), and a television reports no
-         * secondary pointer (LLP 1115.001.003 D2). */
-        fun reportsFinePointer(context: Context, tv: Boolean = tv(context)) =
-            !agentCarried() && !tv && finePointer(context)
+        /** What the host reports beside the primary input (LLP 1069.000 D1): secondary pointer bits ([EXTRA_FINE],
+         * [EXTRA_HOVER]) for enabled physical styluses, touchpads, trackballs, or external mice. A drive reads
+         * nothing from the machine (LLP 1069.007 D2), and a television reports no secondary pointer (LLP 1115.001.003 D2). */
+        fun reportsFinePointer(context: Context, tv: Boolean = tv(context)): Int =
+            if (!agentCarried() && !tv) finePointer(context) else 0
 
         /** Tell the current device and fine-pointer readings together in one update on the calling thread. */
         fun tellCurrent(context: Context) {
@@ -212,10 +243,12 @@ internal object PointerWatch : android.hardware.input.InputManager.InputDeviceLi
     private var app: Context? = null
     private var manager: android.hardware.input.InputManager? = null
     private var configApp: Context? = null
-    /** The last [Device] snapshot submitted to the host on the main thread, shared by activities, headless wakes
-     * and [PointerWatch] so no caller compares against a stale per-activity cache. */
+    /** The last [Device] snapshot accepted by [Native.configure], shared by activities, headless wakes and
+     * [PointerWatch]. Cleared when a commit is refused so the same or a later report is retried. */
     @Volatile internal var lastDevice: Device? = null
         private set
+    @Volatile private var inFlightDevice: Device? = null
+    private var inFlightSeq: Long = 0
 
     private val configWatch = object : android.content.ComponentCallbacks {
         override fun onConfigurationChanged(newConfig: Configuration) = configurationChanged(newConfig)
@@ -239,9 +272,20 @@ internal object PointerWatch : android.hardware.input.InputManager.InputDeviceLi
         manager = input
     }
 
-    internal fun noteDevice(device: Device) {
-        lastDevice = device
+    @Synchronized internal fun beginDevice(device: Device): Long {
+        inFlightDevice = device
+        return ++inFlightSeq
     }
+
+    @Synchronized internal fun finishDevice(device: Device, accepted: Boolean, seq: Long = 0) {
+        if (seq == 0L || seq == inFlightSeq) inFlightDevice = null
+        lastDevice = if (accepted) device else null
+    }
+
+    @Synchronized internal fun isCurrent(device: Device): Boolean =
+        inFlightDevice == device || (inFlightDevice == null && lastDevice == device)
+
+    @Synchronized internal fun currentDevice(): Device? = inFlightDevice ?: lastDevice
 
     override fun onInputDeviceAdded(id: Int) = report()
     override fun onInputDeviceRemoved(id: Int) = report()
@@ -253,7 +297,7 @@ internal object PointerWatch : android.hardware.input.InputManager.InputDeviceLi
         if (Exact.reader?.get()?.nativeStarted == true) return
         val current = app ?: return
         val device = Device.read(current, newConfig)
-        if (device == lastDevice) return
+        if (isCurrent(device)) return
         val pointer = Device.reportsFinePointer(current, device.tv)
         val owner = Exact.owner
         if (owner != null) owner.configure(device, pointer)
@@ -266,8 +310,8 @@ internal object PointerWatch : android.hardware.input.InputManager.InputDeviceLi
         val runningReader = reader?.takeIf { it.nativeStarted }
         val current = runningReader ?: app ?: return
         val owner = Exact.owner
-        val last = lastDevice
-        if (last != null && Device.inputClass(current) != last.inputClass) {
+        val known = currentDevice()
+        if (known == null || Device.inputClass(current) != known.inputClass) {
             val device = Device.read(current)
             val pointer = Device.reportsFinePointer(current, device.tv)
             if (owner != null) owner.configure(device, pointer)
@@ -278,17 +322,19 @@ internal object PointerWatch : android.hardware.input.InputManager.InputDeviceLi
             }
             return
         }
-        val on = Device.reportsFinePointer(current)
-        if (owner != null) owner.finePointer(on)
-        else if (Native.finePointer(on)) Exact.mainThreadTurned()
+        val bits = Device.reportsFinePointer(current)
+        if (owner != null) owner.finePointer(bits)
+        else if (Native.finePointer(bits)) Exact.mainThreadTurned()
     }
 
-    internal fun resetForTests() {
+    @Synchronized internal fun resetForTests() {
         manager?.let { try { it.unregisterInputDeviceListener(this) } catch (_: Exception) {} }
         manager = null
         configApp?.let { try { it.unregisterComponentCallbacks(configWatch) } catch (_: Exception) {} }
         configApp = null
         app = null
         lastDevice = null
+        inFlightDevice = null
+        inFlightSeq = 0
     }
 }

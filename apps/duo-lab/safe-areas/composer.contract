@@ -9,6 +9,7 @@ use Box, Chain, Readout, frameOf, bottomEdge, rightEdge, keysTopOr, ownerRaw, sa
 component ComposerScreen
   props
     routeKey: string
+    autoEdit: bool
   state note = ""
   state filter = "All"
   action write(value: string)
@@ -33,9 +34,9 @@ component ComposerScreen
         text "Composer" role="heading" aria-level=1
       column id="sa-composer-probe" position="absolute" inset=0 -exact-safe-area-ignore="container keyboard" pointer-events="none" aria-hidden=true testId="sa-composer-probe"
       row id="sa-composer-controls" gap=8 padding=8 testId="sa-composer-controls"
-        button press=choose("All") aria-pressed=(filter == "All") testId="sa-composer-all"
+        button press=choose("All") retainFocus=true buttonStyle=(filter == "All" ? "filled" : "bordered") aria-pressed=(filter == "All") testId="sa-composer-all"
           text "All"
-        button press=choose("Mine") aria-pressed=(filter == "Mine") testId="sa-composer-mine"
+        button press=choose("Mine") retainFocus=true buttonStyle=(filter == "Mine" ? "filled" : "bordered") aria-pressed=(filter == "Mine") testId="sa-composer-mine"
           text "Mine"
       // The pane beside the list is what this screen shows
       // exact-accept lower-list-beside-fixed
@@ -52,6 +53,6 @@ component ComposerScreen
             Readout(label="The list's top, left and bottom", value=`${pt(frameOf(list).y)} ${pt(frameOf(list).x)} ${pt(bottomEdge(list))}`, expected=(native ? `${pt(bottomEdge(controls))} ${pt(rightEdge(pane))} ${pt(frameOf(composer).y)}: between the controls, the pane and the composer` : ""), ok=(native ? near(frameOf(list).y, bottomEdge(controls)) and near(frameOf(list).x, rightEdge(pane)) and near(bottomEdge(list), frameOf(composer).y) : true), testId="sa-composer-list")
             Readout(label="The composer's bottom", value=pt(bottomEdge(composer)), expected=(native ? (up ? `${pt(keysTop)}, the keys' top` : `${pt(safeBottom)}, the safe area's bottom`) : ""), ok=(native ? near(bottomEdge(composer), up ? keysTop : safeBottom) : true), testId="sa-composer-composer")
       row id="sa-composer-composer" padding=8 gap=8 testId="sa-composer-composer"
-        input value=note input=write placeholder="Message" aria-label="Message" flex=1 testId="sa-composer-field"
-        button press=write("") testId="sa-composer-send"
+        input value=note input=write autofocus=autoEdit placeholder="Message" aria-label="Message" flex=1 testId="sa-composer-field"
+        button press=write("") retainFocus=true buttonStyle="filled" testId="sa-composer-send"
           text "Send"

@@ -243,6 +243,9 @@ def months : List String :=
   ["January", "February", "March", "April", "May", "June", "July", "August", "September",
    "October", "November", "December"]
 
+def weekdays : List String :=
+  ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
 /-- `formatDate(epochMs, utcOffset, style)`: `Sep 26, 2026` (`medium`) or
 `September 2026` (`month-year`), `""` when invalid. -/
 def formatDate (epoch offset : F64) (monthYear : Bool) : String :=
@@ -254,27 +257,35 @@ def formatDate (epoch offset : F64) (monthYear : Bool) : String :=
     let head := if monthYear then name else String.ofList (name.toList.take 3) ++ " " ++ toString day ++ ","
     head ++ " " ++ toString year
 
-/-- `formatDate(epochMs, utcOffset, "month-day")`: `Sep 26`, `""` when invalid. -/
-def formatMonthDay (epoch offset : F64) : String :=
-  match wallMs epoch offset with
-  | .none => ""
-  | .some wall =>
-    let (_, month, day) := civil (floorInt (wall / 86400000))
-    String.ofList ((months.getD (month - 1) "").toList.take 3) ++ " " ++ toString day
-
-/-- `formatDate(epochMs, utcOffset, "iso")`: `YYYY-MM-DD`, the date part of
-`toISOString` at that wall time (LLP 1102 §3.4), `""` when invalid. Years
-are 1–9999 (`wallMs`), so four digits. -/
-def formatIsoDate (epoch offset : F64) : String :=
-  match wallMs epoch offset with
-  | .none => ""
-  | .some wall =>
-    let (year, month, day) := civil (floorInt (wall / 86400000))
-    let pad (n w : Nat) : String := let s := toString n; String.ofList (zeros (w - s.length)) ++ s
-    pad year.toNat 4 ++ "-" ++ pad month 2 ++ "-" ++ pad day 2
-
-def weekdays : List String :=
-  ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+/-- `formatDate` of a validated wall time (`none` when invalid), `none` for
+a style the compiler refuses (LLP 1054.000.003 D2, LLP 1102 §3.4). -/
+def formatDateStyle (wall : Option F64) (style : String) : Option String :=
+  let format (w : F64) : Option String :=
+    let days := floorInt (w / 86400000)
+    let weekday := weekdays.getD (Int.emod (days + 4) 7).toNat ""
+    let (year, month, day) := civil days
+    let name := months.getD (month - 1) ""
+    match style with
+    | "medium" => .some (String.ofList (name.toList.take 3) ++ " " ++ toString day ++ ", " ++ toString year)
+    | "month-year" => .some (name ++ " " ++ toString year)
+    | "month-day" => .some (String.ofList (name.toList.take 3) ++ " " ++ toString day)
+    | "weekday" => .some weekday
+    | "weekday-short" => .some (String.ofList (weekday.toList.take 3))
+    | "weekday-narrow" => .some (String.ofList (weekday.toList.take 1))
+    | "month" => .some name
+    | "month-short" => .some (String.ofList (name.toList.take 3))
+    | "iso" =>
+      let pad (n w : Nat) : String := let s := toString n; String.ofList (zeros (w - s.length)) ++ s
+      .some (pad year.toNat 4 ++ "-" ++ pad month 2 ++ "-" ++ pad day 2)
+    | _ => .none
+  match wall with
+  | .some w => format w
+  | .none =>
+    if style == "medium" || style == "month-year" || style == "month-day"
+      || style == "weekday" || style == "weekday-short" || style == "weekday-narrow"
+      || style == "month" || style == "month-short" || style == "iso"
+    then .some ""
+    else .none
 
 /-- `formatDay(thenMs, nowMs, utcOffset, mode)` (LLP 1116.020 D8): `t`'s day
 counted from `n`'s in the offset's calendar days. `day` is `Today`,
@@ -552,6 +563,31 @@ def fillTemplate (r : Record) (wall : F64) (names periods : String) : Nat → Li
 def dateIn (r : Record) (wall : F64) (template names : Nat) : String :=
   let t := fieldOf r template
   fillTemplate r wall (fieldOf r names) "" (t.length + 1) t.toList ""
+
+/-- `formatDate` in a table's locale (`format/locale.rs`), `none` for a style
+the compiler refuses. -/
+def formatDateIn (r : Record) (wall : Option F64) (style : String) : Option String :=
+  match wall, style with
+  | .some w, "medium" => .some (dateIn r w 10 11)
+  | .some w, "month-year" => .some (dateIn r w 12 13)
+  | .some w, "month-day" => .some (dateIn r w 30 31)
+  | .some w, "weekday" => .some (itemOf r 16 (Int.emod (floorInt (w / 86400000) + 4) 7).toNat)
+  | .some w, "weekday-short" => .some (itemOf r 38 (Int.emod (floorInt (w / 86400000) + 4) 7).toNat)
+  | .some w, "weekday-narrow" => .some (itemOf r 39 (Int.emod (floorInt (w / 86400000) + 4) 7).toNat)
+  | .some w, "month" =>
+    let (_, month, _) := civil (floorInt (w / 86400000))
+    .some (itemOf r 40 (month - 1))
+  | .some w, "month-short" =>
+    let (_, month, _) := civil (floorInt (w / 86400000))
+    .some (itemOf r 41 (month - 1))
+  | .some w, "iso" => formatDateStyle (.some w) "iso"
+  | .none, style =>
+    if style == "medium" || style == "month-year" || style == "month-day"
+      || style == "weekday" || style == "weekday-short" || style == "weekday-narrow"
+      || style == "month" || style == "month-short" || style == "iso"
+    then .some ""
+    else .none
+  | _, _ => .none
 
 /-- The short time, or with `twoDigit` the two-digit hour's, in the hour
 cycle the viewer forced, else the locale's. -/

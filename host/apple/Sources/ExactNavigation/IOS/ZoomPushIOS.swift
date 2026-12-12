@@ -32,9 +32,7 @@ extension NavigationHost {
         top.appeared = { appeared?(); landing.appeared() }
         let resolve: (UIView, NodeView?) -> CGRect? = { [weak presenter = livePresenter, weak route] zoomed, sourceView in
             guard let presenter, let route, let name = route.props["navigationSource"],
-                  let target = presenter.views.values.filter({
-                      $0.props["id"] == name && $0.window != nil && $0.isDescendant(of: route)
-                  }).min(by: { $0.id < $1.id }) else { return nil }
+                  let target = presenter.zoomNode(named: name, in: route, includeRoot: false) else { return nil }
             let source = sourceView.flatMap(ModalHost.zoomImage)
             return ModalHost.zoomAlignment(target: target, fallbackNatural: source?.raster?.image.naturalSize, in: zoomed)
         }
@@ -47,9 +45,7 @@ extension NavigationHost {
             // A split's detail column zooms from its base's source only while it holds just that base, should UIKit
             // play a transition it took before the base changed or a route was pushed over it
             if let split, pushed === split.detail, split.detailRoutes.count != 1 || split.detailRoutes.first?.node !== route { return nil }
-            return presenter.views.values.filter {
-                $0.props["id"] == name && $0.window != nil && ($0 === preceding || $0.isDescendant(of: preceding))
-            }.min(by: { $0.id < $1.id })
+            return presenter.zoomNode(named: name, in: preceding, includeRoot: true)
         })
     }
 
@@ -63,7 +59,10 @@ extension NavigationHost {
     func zoomDismissalBegins(_ pushed: UIViewController) -> Bool {
         guard back != nil, !changing, !presenter.modalHost.inTransition else { return false }
         guard let split else { return true }
-        if pushed === split.detail { return (split.popDepth(split.list) ?? 0) > 1 }
+        if pushed === split.detail || (split.supplementary != nil && pushed === split.supplementary) {
+            return (split.popDepth(split.list) ?? 0) > 1
+        }
+        if split.supplementary?.viewControllers.first === pushed { return false }
         return split.detail.viewControllers.first !== pushed
     }
 }

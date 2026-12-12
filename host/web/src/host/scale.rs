@@ -5,12 +5,54 @@
 
 use super::*;
 
+/// A browser kernel initialized with `viewport`'s basis so viewport-relative
+/// `translate` rows resolve at boot before spring adoption.
+pub(crate) fn browser_kernel_for(viewport: exact_runner::Viewport) -> Kernel {
+    let mut kernel = browser_kernel();
+    let _ = kernel.set_viewport_basis(viewport.width as f32, viewport.height as f32);
+    kernel
+}
+
 /// What the glue reads of the page (`exact_set_viewport_geometry`,
 /// `exact_resize`): the document's safe-area insets, the segment rectangles
 /// row-major, and the software keyboard's overlap, in CSS pixels.
 pub type PageGeometry = ([f32; 4], Vec<[f32; 4]>, f32);
 
 impl<D: DataSource> Host<D> {
+    pub(crate) fn sync_viewport_basis_at_open(&mut self) {
+        let vp = self.runner.viewport();
+        let kernel = self.runner.kernel_mut();
+        let _ = kernel.set_viewport_basis(vp.width as f32, vp.height as f32);
+        let _ = kernel.take_restated();
+    }
+
+    pub(crate) fn begin_viewport_basis(&mut self, width: f64, height: f64) -> Option<(f32, f32)> {
+        let kernel = self.runner.kernel_mut();
+        let before = kernel.viewport_basis();
+        match kernel.set_viewport_basis(width as f32, height as f32) {
+            Ok(true) => Some(before),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn rollback_viewport_basis(&mut self, before: Option<(f32, f32)>) {
+        if let Some((w, h)) = before {
+            let kernel = self.runner.kernel_mut();
+            let _ = kernel.set_viewport_basis(w, h);
+            let _ = kernel.take_restated();
+        }
+    }
+
+    pub(crate) fn emit_restated(&mut self, batch: &mut Batch) {
+        let restated = self.runner.kernel_mut().take_restated();
+        if restated.is_empty() {
+            return;
+        }
+        let lowered = self
+            .springs
+            .restate(self.runner.kernel(), &restated, self.now_ms / 1000.0);
+        Self::emit_lowered(batch, lowered);
+    }
     /// Publish ephemeral HUD metrics without involving the application data seam.
     pub fn canvas_performance_record(&mut self, name: &str, json: Option<&str>) -> String {
         let (receipts, error) = match self.runner.set_canvas_performance(name, json) {

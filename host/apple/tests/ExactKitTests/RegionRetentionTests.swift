@@ -344,6 +344,33 @@ import XCTest
         XCTAssertEqual(account.stats.drops,2)
         withExtendedLifetime(second) {}
     }
+
+    /// A macOS content region under an ancestor with a `transform` list
+    /// is not eligible for `RegionSurfaceMac`, so clicks do not bypass the
+    /// ancestor's layer transform.
+    func testTransformedAncestorMakesRegionSurfaceIneligible() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "region-transform-ancestor")
+        defer { session.destroy() }
+        let p = session.presenter
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255, 255, 255, 255]]],
+            ["op": "create", "id": 2, "kind": "view"],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 400.0, "h": 200.0],
+        ]))
+        let owner = try XCTUnwrap(p.views[2])
+        let surface = RegionSurfaceMac(controller: session.regionHost)
+        owner.addSubview(surface)
+        XCTAssertNotNil(surface.backgroundAndEligibility(), "untransformed ancestor is eligible")
+        let shear = tan(20 * Double.pi / 180)
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["background_color": [255, 255, 255, 255], "transform": [1.0, 0.0, shear, 1.0, 0.0, 0.0]]]]))
+        XCTAssertNil(surface.backgroundAndEligibility(), "skewed ancestor disqualifies region surface")
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["background_color": [255, 255, 255, 255]]]]))
+        XCTAssertNotNil(surface.backgroundAndEligibility(), "clearing transform restores eligibility")
+    }
 }
 private final class RetainedPixelsBox: @unchecked Sendable {
     var pixels: RegionPixels?

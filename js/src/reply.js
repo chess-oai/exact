@@ -66,6 +66,7 @@
         kind: kind,
         code: e && e.code,
         bakeWarning: e && e.bakeWarning === true,
+        fact: e && e.fact === true,
         failure: failureCode(e),
         reason: reason,
         message: String(message),

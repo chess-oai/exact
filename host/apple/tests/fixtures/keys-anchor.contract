@@ -1,0 +1,19 @@
+// ScrollAnchoringIOSTests' page through the keys (LLP 1123 D3, D7): a route
+// with a field above its page, whose first box, a picture half the route's
+// height as Landmarks' featured landmark is, sits above seven cards. Under
+// `resizes-content` the keys end the route's content at their top, so the
+// picture shrinks as they come and grows back as they go.
+routes nav
+  start "/"
+
+component KeysAnchor
+  view
+    main navigationKey=`${top(nav).id}` testId="app" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` navigationScroll="page" testId="route" position="absolute" inset=0 display="flex" flex-direction="column"
+          input placeholder="Search" testId="field"
+          scroll id="page" testId="page" flex=1 min-height=0
+            column gap=14
+              column height="50cqh" testId="picture"
+              for i in range(7) key=i
+                column height=200 testId=`card-${i}`

@@ -16,16 +16,18 @@ use std::rc::Rc;
 #[derive(Debug)]
 struct ScrollState {
     viewport_width: f32,
-    box_transform: bool,
     presented_gen: u64,
     safe_area_gen: u64,
     collections_epoch: Option<u64>,
     composition: Option<(NodeKey, String)>,
+    hosted_composing: BTreeSet<ViewId>,
+    hosted_generations: HashMap<ViewId, u32>,
     chosen: BTreeMap<ViewId, (String, String)>,
     zoom: BTreeMap<ViewId, f32>,
     collections: HashMap<ViewId, (NodeKey, exact_runner::ListAxis, f64, Option<ViewId>)>,
     scroll_claims: HashMap<NodeKey, crate::safe_area::ScrollClaim>,
     presented: BTreeMap<ViewId, Presented>,
+    presented_transforms: BTreeMap<ViewId, Option<exact_kernel::svg::transform::BoxTransform>>,
     transformed_presented: BTreeSet<ViewId>,
     region: Option<RegionScroll>,
     display_attached: bool,
@@ -52,16 +54,18 @@ impl Default for ScrollState {
     fn default() -> Self {
         Self {
             viewport_width: 0.,
-            box_transform: false,
             presented_gen: u64::MAX,
             safe_area_gen: u64::MAX,
             collections_epoch: None,
             composition: None,
+            hosted_composing: BTreeSet::new(),
+            hosted_generations: HashMap::new(),
             chosen: BTreeMap::new(),
             zoom: BTreeMap::new(),
             collections: HashMap::new(),
             scroll_claims: HashMap::new(),
             presented: BTreeMap::new(),
+            presented_transforms: BTreeMap::new(),
             transformed_presented: BTreeSet::new(),
             region: None,
             display_attached: false,
@@ -78,6 +82,7 @@ impl Default for ScrollState {
 pub(crate) struct Painted {
     text: RefCell<std::rc::Weak<RefCell<TextEngine>>>,
     fields: RefCell<HashMap<ViewId, PublishedField>>,
+    hosted: RefCell<HashMap<ViewId, (NodeKey, bool)>>,
     inline: RefCell<HashMap<ViewId, Rc<PaintedInline>>>,
     scroll: RefCell<ScrollState>,
     live_scroll_layout: Cell<bool>,
@@ -86,6 +91,13 @@ pub(crate) struct Painted {
 }
 
 impl Painted {
+    fn published_field_with_key(&self, view: ViewId) -> Option<(NodeKey, Rc<PaintedField>, bool)> {
+        self.fields
+            .borrow()
+            .get(&view)
+            .map(|published| (published.key, published.field.clone(), published.projected))
+    }
+
     pub(super) fn published_field(&self, view: ViewId) -> Option<(Rc<PaintedField>, bool)> {
         self.fields
             .borrow()
@@ -272,10 +284,21 @@ impl InlineGeometry for Painted {
         (x, y): (f64, f64),
     ) -> Option<[f64; 6]> {
         let node = kernel.node(view)?;
-        if !crate::paint::paints(kernel, view, None) {
+        let state = self.scroll.borrow();
+        if !crate::paint::paints_with(
+            kernel,
+            &|id| {
+                state
+                    .presented
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(Presented::IDENTITY)
+            },
+            view,
+            None,
+        ) {
             return None;
         }
-        let state = self.scroll.borrow();
         if state
             .region
             .as_ref()
@@ -337,21 +360,55 @@ impl InlineGeometry for Painted {
     }
 
     fn range_frame(&self, view: ViewId, start: u32, end: u32) -> GeometryAnswer {
-        if cfg!(target_os = "android") {
+        let state = self.scroll.borrow();
+        if let Some((key, field, projected)) = self.published_field_with_key(view) {
+            if projected
+                || state
+                    .composition
+                    .as_ref()
+                    .is_some_and(|(composing_key, _)| *composing_key == key)
+            {
+                return GeometryAnswer::UNAVAILABLE;
+            }
+            let Some((x, y, width, height)) = field.range_frame(start, end) else {
+                return GeometryAnswer::UNAVAILABLE;
+            };
+            return GeometryAnswer {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(width),
+                height: f64::from(height),
+                provisional: false,
+                unavailable: false,
+            };
+        }
+        let Some(shell) = crate::fields::hosting() else {
+            return GeometryAnswer::UNAVAILABLE;
+        };
+        if shell.scale <= 0.0 || !shell.scale.is_finite() || state.hosted_composing.contains(&view)
+        {
             return GeometryAnswer::UNAVAILABLE;
         }
-        let Some((x, y, width, height)) = self
-            .published_field(view)
-            .filter(|(_, projected)| !projected)
-            .and_then(|(field, _)| field.range_frame(start, end))
+        let Some((_, untransformed)) = self.hosted.borrow().get(&view).copied() else {
+            return GeometryAnswer::UNAVAILABLE;
+        };
+        if !untransformed {
+            return GeometryAnswer::UNAVAILABLE;
+        }
+        let Some(&generation) = state.hosted_generations.get(&view) else {
+            return GeometryAnswer::UNAVAILABLE;
+        };
+        drop(state);
+        let Some([x, y, width, height]) = shell.metrics.range_frame(view, generation, start, end)
         else {
             return GeometryAnswer::UNAVAILABLE;
         };
+        let scale = f64::from(shell.scale);
         GeometryAnswer {
-            x: f64::from(x),
-            y: f64::from(y),
-            width: f64::from(width),
-            height: f64::from(height),
+            x: f64::from(x) / scale,
+            y: f64::from(y) / scale,
+            width: f64::from(width) / scale,
+            height: f64::from(height) / scale,
             provisional: false,
             unavailable: false,
         }
@@ -391,15 +448,15 @@ fn resolve_scroll_bounds(
             return Presented::IDENTITY;
         };
         let mut shown = match state.presented.get(&id).copied() {
-            Some(mut cached) => {
-                cached.transform = if state.box_transform {
-                    Presented::box_transform(n.node_type, n.style)
-                } else {
-                    None
-                };
-                cached
-            }
-            None => Presented::from_node_with(&n, state.box_transform),
+            Some(cached) => cached,
+            None => Presented::from_node(&n),
+        };
+        shown.transform = if n.node_type.is_svg_element() {
+            None
+        } else if let Some(&override_tf) = state.presented_transforms.get(&id) {
+            override_tf
+        } else {
+            Presented::box_transform(n.node_type, n.style)
         };
         shown.scroll = state.scroll_claims.get(&n.key).copied();
         shown
@@ -410,7 +467,6 @@ fn resolve_scroll_bounds(
         collection_max,
         &presented,
         &state.transformed_presented,
-        state.box_transform,
     )
 }
 
@@ -423,6 +479,7 @@ impl<D: DataSource> Presenter<D> {
         let ranges = &self.ranges;
         ranges.session.set(ranges.session.get() + 1);
         ranges.fields.borrow_mut().clear();
+        ranges.hosted.borrow_mut().clear();
         ranges.inline.borrow_mut().clear();
         *ranges.scroll.borrow_mut() = ScrollState::default();
         *ranges.text.borrow_mut() = Rc::downgrade(&self.text);
@@ -449,6 +506,12 @@ impl<D: DataSource> Presenter<D> {
         if state.chosen != self.chosen {
             state.chosen.clone_from(&self.chosen);
         }
+        state.hosted_composing.clear();
+        state.hosted_composing.extend(self.hosted.composing_ids());
+        state.hosted_generations.clear();
+        state
+            .hosted_generations
+            .extend(self.hosted.known_generations());
     }
 
     /// Synchronize mounted virtualized list extents after collection refinement.
@@ -481,7 +544,6 @@ impl<D: DataSource> Presenter<D> {
     pub(crate) fn sync_scroll_state(&self) {
         let mut state = self.ranges.scroll.borrow_mut();
         state.viewport_width = self.viewport.0;
-        state.box_transform = self.host.box_transform_enabled();
         #[cfg(windows)]
         {
             state.windows_ink = self.brush.backend() == "ink";
@@ -493,6 +555,23 @@ impl<D: DataSource> Presenter<D> {
             state
                 .transformed_presented
                 .clone_from(self.host.transformed_presented());
+            state.presented_transforms.clear();
+            let kernel = self.host.kernel();
+            for &id in self.host.transformed_presented() {
+                if let Some(n) = kernel.node(id) {
+                    if !n.node_type.is_svg_element()
+                        && self
+                            .host
+                            .engine()
+                            .presented_transform(exact_kernel::motion::motion_node(n.key))
+                            .is_some()
+                    {
+                        state
+                            .presented_transforms
+                            .insert(id, self.host.presented_box_transform(&n));
+                    }
+                }
+            }
         }
         let safe_area_gen = self.host.safe_area.generation();
         if state.safe_area_gen != safe_area_gen {
@@ -536,33 +615,44 @@ impl<D: DataSource> Presenter<D> {
         self.sync_scroll_state();
         let mut fields = self.ranges.fields.borrow_mut();
         fields.clear();
+        let mut hosted = self.ranges.hosted.borrow_mut();
+        hosted.clear();
         let mut inline = self.ranges.inline.borrow_mut();
         inline.clear();
         if self.ranges.shown.get() != self.ranges.session.get() {
             return;
         }
         // Text with no box beside it is not read: a failed paint can drop
-        // the boxes, leaving its placement unknown.
-        if self.brush.inline_text.is_empty() && self.brush.field_text.is_empty() {
+        // the boxes, leaving its placement unknown. Retained content-region
+        // replay omits a text's hit box while replacement text is pending, so
+        // inline runs read directly from `inline_text` (cleared on scale mismatch).
+        if self.brush.inline_text.is_empty()
+            && self.brush.field_text.is_empty()
+            && self.brush.field_content.is_empty()
+        {
             return;
         }
-        for b in &self.boxes {
-            #[cfg(test)]
-            PUBLICATION_BOX_VISITS.set(PUBLICATION_BOX_VISITS.get() + 1);
-            if let Some(paragraph) = self.brush.inline_text.get(&b.id) {
-                inline.extend(paragraph.views().map(|view| (view, paragraph.clone())));
+        for paragraph in self.brush.inline_text.values() {
+            inline.extend(paragraph.views().map(|view| (view, paragraph.clone())));
+        }
+        if !self.brush.field_text.is_empty() || !self.brush.field_content.is_empty() {
+            for b in &self.boxes {
+                #[cfg(test)]
+                PUBLICATION_BOX_VISITS.set(PUBLICATION_BOX_VISITS.get() + 1);
+                if let Some(field) = self.brush.field_text.get(&b.id) {
+                    if let Some(key) = self.host.kernel().arena().key_of(b.id) {
+                        fields.entry(b.id).or_insert_with(|| PublishedField {
+                            key,
+                            field: field.clone(),
+                            projected: b.projected(),
+                        });
+                    }
+                } else if self.brush.field_content.contains_key(&b.id) {
+                    if let Some(key) = self.host.kernel().arena().key_of(b.id) {
+                        hosted.entry(b.id).or_insert((key, b.unscaled_flat()));
+                    }
+                }
             }
-            let Some(field) = self.brush.field_text.get(&b.id) else {
-                continue;
-            };
-            let Some(key) = self.host.kernel().arena().key_of(b.id) else {
-                continue;
-            };
-            fields.entry(b.id).or_insert_with(|| PublishedField {
-                key,
-                field: field.clone(),
-                projected: b.projected(),
-            });
         }
     }
 }

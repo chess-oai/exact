@@ -12,9 +12,9 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { resolve, relative, dirname, basename, join, sep, isAbsolute, toNamespacedPath } from 'node:path';
 // The bake writes the binding's generator beside this file in its stage (js/bake/src/resident.rs `BINDING`).
-import { moduleBinding, languageModelToolCheck, languageModelToolNote, languageModelTools, languageModelToolSources, TOOL_CHECK, unownedTools } from './__exact_binding.mjs';
+import { moduleBinding, languageModelToolCheck, languageModelToolNote, languageModelTools, languageModelToolSources, TOOL_CHECK, unownedTools, declaredSourceNames, sourceSpreadCandidates, overlappingSourceSpreads } from './__exact_binding.mjs';
 // And the settings' reader beside it (resident.rs `ENV`).
-import { checkPreloadBackend, checkerOutput, declaredSettings, envReads, inlineSettings, invalidatePackageOriginCache, moduleResolution, orderImportEdges, packageOrigin, productionManifest, recordSourceInputs, redactSettings, resolutionCandidates, settingSources, stagedSourceFiles } from './__exact_env.mjs';
+import { appScriptPaths, canonicalPath, checkPreloadBackend, checkerOutput, declaredSettings, envReads, inlineSettings, invalidatePackageOriginCache, moduleResolution, normalizePath, orderImportEdges, packageOrigin, productionManifest, recordSourceInputs, redactSettings, relativeWithin, resolutionCandidates, settingSources, stagedSourceFiles, withinPath } from './__exact_env.mjs';
 import { grantsDeclaration, launchGrants as grantsWithLaunches, launchModule, launchSource } from './__exact_launch_setting.mjs';
 export { launchModule, launchSource };
 // And the check of what package code may use (resident.rs `PORTABLE`).
@@ -63,7 +63,7 @@ export function fixtureBackendSelection(app, env=process.env, parse) {
   if (!literal || !loopback(literal)) return null;
   const args=argv.slice(entry+1), at=args.indexOf('--port'), given=at<0 ? env.PORT : args[at+1];
   // Rust canonicalizes Windows paths with a namespace prefix; server drives must hash the same spelling.
-  const port=given===undefined ? 4790+parseInt(createHash('sha256').update(toNamespacedPath(realpathSync(app))).digest('hex').slice(0,8),16)%1000 : Number(given);
+  const port=given===undefined ? 4790+parseInt(createHash('sha256').update(toNamespacedPath(realpathSync.native(app))).digest('hex').slice(0,8),16)%1000 : Number(given);
   if (!Number.isInteger(port) || port<1 || port>65535) throw new Error(`${at<0 ? 'PORT' : 'commands.server --port'}: a fixture port must be an integer from 1 to 65535`);
   const origin=new URL(literal); origin.port=String(port);
   return { origin:httpOrigin(origin.href,'fixture origin'), source:given===undefined ? 'checkout fixture port' : at<0 ? 'PORT' : 'commands.server --port' };
@@ -371,14 +371,13 @@ export function packageName(spec) {
 // The captured app's places: the app at the stage's root and each mount
 // under its name, each with the directory it was captured from.
 function capturedOrigins(stage) {
+  stage=canonicalPath(stage);
   const mapping=resolve(stage,'__exact_paths.json');
   const roots=existsSync(mapping) ? JSON.parse(readFileSync(mapping,'utf8')) : {app:stage,mounts:[]};
-  return [...roots.mounts.map(([name,path])=>[resolve(stage,name),path]),[stage,roots.app]];
+  return [...roots.mounts.map(([name,path])=>[resolve(stage,name),canonicalPath(path)]),[stage,canonicalPath(roots.app)]];
 }
-const within=(path,root)=>path===root || path.startsWith(root+sep);
-// A path as the disk names it (a symlinked stage's real place); one that isn't there, an importer from outside the stage
-// a bundler names, stays as written, which `within` then leaves alone.
-const physicalId=id=>{ if (!isAbsolute(id)) return id; try { return realpathSync.native(id); } catch { return id; } };
+const within=(path,root)=>withinPath(root,path);
+const physicalId=canonicalPath;
 /** Capture into the stage the declarations of every package the captured
  * TypeScript names, and of the packages those declarations name: each found
  * from where its file was captured, as Node and TypeScript find it (the
@@ -392,6 +391,7 @@ const physicalId=id=>{ if (!isAbsolute(id)) return id; try { return realpathSync
  * installed and the directory that is, and every file read where it is
  * installed, so a producer can watch them. */
 export function stagePackages(stage, parse) {
+  stage=canonicalPath(stage);
   const roots=capturedOrigins(stage), app=roots.at(-1);
   const staged=new Map(), files=new Map(), sourceDigests=new Map(), queue=[], peers=[], peerRefusals=[];
   let total=0;
@@ -407,9 +407,9 @@ export function stagePackages(stage, parse) {
     for (let at=dir;;) {
       const candidate=join(at,'node_modules',name);
       if (!within(candidate,stage) && !within(stage,candidate) && existsSync(join(candidate,'package.json'))) {
-        const mirror=(from,to)=>within(at,from) ? resolve(to,relative(from,at),'node_modules') : null;
+        const mirror=(from,to)=>within(at,from) ? resolve(to,relativeWithin(from,at),'node_modules') : null;
         const modules=owner ? mirror(owner.from,owner.at) ?? owner.modules : mirror(root[1],root[0]) ?? resolve(root[0],'node_modules');
-        return {real:realpathSync(candidate),installed:candidate,place:join(modules,name),modules};
+        return {real:canonicalPath(candidate),installed:normalizePath(candidate),place:normalizePath(join(modules,name)),modules:normalizePath(modules)};
       }
       const up=dirname(at);
       if (up===at) return null;
@@ -463,7 +463,7 @@ export function stagePackages(stage, parse) {
         if (total>64<<20) throw tooLarge();
         // Recorded where it is installed: a link retargeted is a change there.
         files.set(join(place,name),[join(owner.installed,relative(owner.from,path)),bytes]);
-        if (DECLARATION.test(name)) queue.push([bytes.toString('utf8'),dirname(realpathSync(path)),null,owner,owner.source,join(place,name)]);
+        if (DECLARATION.test(name)) queue.push([bytes.toString('utf8'),dirname(canonicalPath(path)),null,owner,owner.source,join(place,name)]);
       }
     }
   };
@@ -472,7 +472,7 @@ export function stagePackages(stage, parse) {
   const { mirrors, files: capturedFiles } = stagedSourceFiles(stage);
   for (const path of capturedFiles) {
     const root = roots.find(([at]) => within(path, at));
-    need(readFileSync(path, 'utf8'), dirname(resolve(root[1], relative(root[0], path))), root, null, slash(relative(stage, path)));
+    need(readFileSync(path, 'utf8'), dirname(resolve(root[1], relativeWithin(root[0], path))), root, null, slash(relative(stage, path)));
   }
   while (queue.length) need(...queue.shift());
   // A later ordinary dependency may have occupied a nearer slot. The checker
@@ -629,7 +629,7 @@ export const asyncContextHelper=`export default function _asyncToGenerator(fn) {
  * plugin's `resolveId`, but passes them through `transform`: this replaces
  * `asyncToGenerator` there. */
 export function asyncContext() {
-  return { name:'exact-async-context', transform(code,id) { return ASYNC_HELPER.test(id) ? { code:asyncContextHelper, map:null } : null; } };
+  return { name:'exact-async-context', transform:{ filter:{ id:ASYNC_HELPER }, handler() { return { code:asyncContextHelper, map:null }; } } };
 }
 /** The native bundle of a data module, the same for the one-shot producer
  * and the resident compiler. */
@@ -640,17 +640,17 @@ export const dataBundle=(stage)=>({...bundleOptions, transform:{...bundleOptions
  * the clock (`ambientRefusals`) or what no executor has (`packageRefusals`)
  * is refused by file and line, into `refusals` when given, else thrown. */
 export function capturedSources(stage, refusals=null, discovery=false) {
-  stage=realpathSync.native(stage);
-  const files=new Map(), roots=new Map(), edges=new Map(), stray=new Map(), pkgSites=new Map(), nodeBuiltins=new Map(), builtinIds=new Map(), area=join(stage,'node_modules','.packages');
+  stage=canonicalPath(stage);
+  const files=new Map(), roots=new Map(), edges=new Map(), stray=new Map(), pkgSites=new Map(), nodeBuiltins=new Map(), builtinIds=new Map(), area=join(stage,'node_modules','.packages'), origins=capturedOrigins(stage);
   const nodeRequire=createRequire(import.meta.url);
   // Each site that runs code from a string or surviving package DOM/Node global: written beside the stage.
   const warned=new Set();
   let total=0;
-  const resolution=new Map();
+  const resolution=new Set();
   const config=resolve(stage,'__exact_tsconfig.json');
   const aliases={base:stage,paths:existsSync(config) ? JSON.parse(readFileSync(config,'utf8')).compilerOptions.paths : {}};
   // Staged declarations and captured package code sit under a `node_modules` in the stage.
-  const staged=(id)=>within(id,stage) && relative(stage,id).split(sep).includes('node_modules');
+  const staged=(id)=>{ const rel=relativeWithin(stage,id); return rel!==null && rel.split(sep).includes('node_modules'); };
   const label=(id,at='')=>{
     const file=files.get(id);
     if (!file) return slash(relative(stage,id))+at;
@@ -662,13 +662,15 @@ export function capturedSources(stage, refusals=null, discovery=false) {
     return (file ? `${file.package.key}/${slash(relative(file.package.root,file.real))}` : slash(relative(stage,id)))+at;
   };
   const copy=(from,to,pkg)=>{
-    if (files.has(to)) return;
+    to=canonicalPath(to);
+    if (files.has(to)) return to;
     if (!within(to,area) || to===area) throw new Error('module outside captured app: '+from);
     const bytes=readFileSync(from);
     total+=bytes.length;
     if (total>64<<20) throw new Error('package code exceeds 64 MiB');
     if (!existsSync(to) || !readFileSync(to).equals(bytes)) { mkdirSync(dirname(to),{recursive:true}); writeFileSync(to,bytes); }
     files.set(to,{real:from,package:pkg,sha256:createHash('sha256').update(bytes).digest('hex')});
+    return to;
   };
   // The files a package's exact.json declares in `web.assets` (LLP 1154 D2), with that declaration: captured with its
   // code, so its digest covers their bytes and the web build serves them from the capture (host/web-js/build.mjs).
@@ -682,7 +684,7 @@ export function capturedSources(stage, refusals=null, discovery=false) {
     const base=join(area,...pkg.key.split('/'));
     copy(join(pkg.root,'exact.json'),join(base,'exact.json'),pkg);
     for (const path of declared) {
-      const from=resolve(pkg.root,path), real=existsSync(from) ? realpathSync.native(from) : null;
+      const from=normalizePath(resolve(pkg.root,path)), real=existsSync(from) ? canonicalPath(from) : null;
       if (isAbsolute(path) || real!==from || real===pkg.root || !within(real,pkg.root) || !statSync(real).isFile()) throw new Error(`${pkg.key}: exact.json web.assets names ${JSON.stringify(path)}, which is not a file in the package (a link is not one)`);
       copy(real,join(base,relative(pkg.root,real)),pkg);
     }
@@ -697,8 +699,7 @@ export function capturedSources(stage, refusals=null, discovery=false) {
     if (installed) pkg.installed.add(installed);
     if (/\.node$/.test(real) || pkg.json.gypfile || existsSync(join(pkg.root,'binding.gyp')))
       throw new Error(`${who} imports ${pkg.key}, a native addon: a data module runs JavaScript alone`);
-    const base=join(area,...pkg.key.split('/')), place=join(base,relative(pkg.root,real));
-    copy(real,place,pkg);
+    const base=join(area,...pkg.key.split('/')), place=copy(real,join(base,relative(pkg.root,real)),pkg);
     for (let dir=dirname(real); within(dir,pkg.root); dir=dirname(dir)) {
       if (existsSync(join(dir,'package.json'))) copy(join(dir,'package.json'),join(base,relative(pkg.root,dir),'package.json'),pkg);
       if (dir===pkg.root) break;
@@ -714,7 +715,7 @@ export function capturedSources(stage, refusals=null, discovery=false) {
       const from=files.get(importer), name=packageName(source), kind=kindOf(options);
       const resolving=async (place)=>{
         const result=await this.resolve(source, place, { ...options, skipSelf: true });
-        for (const name of resolutionCandidates(source,place,result?.id,result?.packageJsonPath,aliases)) resolution.set(name,packageOrigin(stage,name));
+        for (const name of resolutionCandidates(source,place,result?.id,result?.packageJsonPath,aliases)) resolution.add(name);
         return result;
       };
       const record=(id)=>edges.set([slash(relative(stage,importer)),source,kind].join('\0'),[slash(relative(stage,importer)),source,kind,id ? slash(relative(stage,id)) : '']);
@@ -737,9 +738,9 @@ export function capturedSources(stage, refusals=null, discovery=false) {
         if (resolved && !resolved.external && within(resolved.id,stage) && !staged(resolved.id)) { record(resolved.id); return resolved; }
       }
       // Linked consumers' peers belong to the app; other imports keep their own place.
-      const origins=capturedOrigins(stage), [at,origin]=origins.find(([at])=>within(importer,at)) ?? [stage,stage];
+      const [at,origin]=origins.find(([at])=>within(importer,at)) ?? [stage,stage];
       const app=origins.at(-1)[1], peer=name && appPeer(app,from?.package,name);
-      const place=peer ? join(app,'app.ts') : from ? from.real : resolve(origin,relative(at,importer));
+      const place=peer ? join(app,'app.ts') : from ? from.real : resolve(origin,relativeWithin(at,importer));
       const real=await resolving(place).catch(() => null);
       const who=label(importer);
       if (!real || real.external) {
@@ -796,7 +797,7 @@ export function capturedSources(stage, refusals=null, discovery=false) {
         return [slash(relative(stage,physicalId(id))),[...info.importedIds,...info.dynamicallyImportedIds].map(id=>slash(relative(stage,physicalId(id))))];
       }));
       const resolved=orderImportEdges([...edges.values()],imports);
-      recordSourceInputs(stage,'modules',[...this.getModuleIds()].filter(id=>!files.has(id)),resolved);
+      recordSourceInputs(stage,'modules',[...this.getModuleIds()].map(physicalId).filter(id=>!files.has(id)),resolved);
       recordSourceInputs(stage,'resolution',[...resolution]);
       // A package's digest: its files' paths and bytes, and every import that reached it.
       const digests={};
@@ -835,9 +836,9 @@ export function capturedAssets(stage) {
  * injects into the app's code. `rolldown` is a Rolldown plugin; `bun` a
  * Bun.build plugin's setup. Imports from outside the stage are left alone. */
 export function replayCaptured(stage, allowed=[]) {
-  stage=realpathSync.native(stage);
+  stage=canonicalPath(stage);
   const record=JSON.parse(readFileSync(resolve(stage,RECORD),'utf8'));
-  const edges=new Map(record.edges.map(([importer,source,kind,target])=>[[resolve(stage,importer),source,kind].join('\0'),target && resolve(stage,target)]));
+  const edges=new Map(record.edges.map(([importer,source,kind,target])=>[[canonicalPath(resolve(stage,importer)),source,kind].join('\0'),target && canonicalPath(resolve(stage,target))]));
   const host=new Set(allowed);
   const lookup=(source,importer,kind)=>{
     if (importer) importer=physicalId(importer);
@@ -923,22 +924,16 @@ export function snapbackMutationTypes(declarations) {
 /** With `web`, for the web's bundles: a setting a launch may give is inlined as any other, as no launch gives one
  * there (LLP 1153.002 D2). */
 export async function configure(stage, incremental=false, parse, web=false, build, discoveryEntry='app.ts', production=!developmentTrust(process.env)) {
-  const app=capturedOrigins(stage).at(-1)[1];
-  const inside = (path) => {
-    if (path !== stage && !path.startsWith(stage+sep)) throw new Error('tsconfig: path outside captured app: '+path);
-    return path;
-  };
-  const origins=capturedOrigins(stage);
-  const source = path => {
-    const [at,from]=origins.find(([at])=>within(path,at));
-    return resolve(from,relative(at,path));
-  };
+  stage=canonicalPath(stage);
+  const origins=capturedOrigins(stage), app=origins.at(-1)[1];
+  const inside = (path) => { if (!within(path, stage)) throw new Error('tsconfig: path outside captured app: '+path); return normalizePath(path); };
+  const source = path => { const [at,from]=origins.find(([at])=>within(path,at)); return resolve(from,relativeWithin(at,path)); };
   const captured = path => {
     const match=[...origins].sort((a,b)=>b[1].length-a[1].length).find(([,from])=>within(path,from));
     if (!match) throw new Error('tsconfig: path outside captured app: '+path);
-    return inside(resolve(match[0],relative(match[1],path)));
+    return inside(resolve(match[0],relativeWithin(match[1],path)));
   };
-  const local = path => './'+relative(stage,captured(path)).split(sep).join('/');
+  const local = path => './'+slash(relativeWithin(stage,captured(path)));
   const object = (value, label) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('tsconfig: '+label+' must be an object');
     return value;
@@ -989,7 +984,7 @@ export async function configure(stage, incremental=false, parse, web=false, buil
   const path=resolve(stage,'__exact_tsconfig.json'), bytes=JSON.stringify(config);
   if (!existsSync(path) || readFileSync(path,'utf8')!==bytes) writeFileSync(path,bytes);
   writeFileSync(resolve(stage,'__exact_env.d.ts'), `interface ImportMeta { readonly env: {\n${declaredSettings(app).filter(name=>typeof name==='string' && /^[A-Z][A-Z0-9_]*$/.test(name)).map(name=>`  readonly ${name}: string;`).join('\n')}\n}; }\n`);
-  if(capturedOrigins(stage).slice(0,-1).some(([,from])=>/(?:^|[/\\])snapback4[/\\](?:ts|online)$/.test(from))) {
+  if(origins.slice(0,-1).some(([,from])=>/(?:^|[/\\])snapback4[/\\](?:ts|online)$/.test(from))) {
     const declaration=resolve(stage,'app.contract.d.ts');
     const before=readFileSync(declaration,'utf8'), after=snapbackMutationTypes(before);
     if(before!==after) writeFileSync(declaration,after);
@@ -1011,7 +1006,7 @@ export async function configure(stage, incremental=false, parse, web=false, buil
       const bundle=await build({...bundleOptions,cwd:stage,input:resolve(stage,discoveryEntry),tsconfig:path,logLevel:'silent',plugins:[capturedSources(stage,null,true)]});
       try {
         await bundle.generate({format:'esm'});
-        recordSourceInputs(stage,'resolution',[...await bundle.watchFiles,...configs].map(file=>[file,packageOrigin(stage,file)]));
+        recordSourceInputs(stage,'resolution',[...await bundle.watchFiles,...configs]);
       } finally { await bundle.close(); }
     } catch { /* The normal bundle and checker report resolution and syntax errors. */ }
     const inputs=JSON.parse(readFileSync(resolve(stage,'__exact_inputs.json'),'utf8'));
@@ -1084,7 +1079,7 @@ const membersOf=(name, interfaces)=>interfaces.flatMap(i=>Object.entries(i.decla
 function importedRecords(root, imports) {
   const records = {};
   for (const [source, names] of Object.entries(imports ?? {})) {
-    const require = createRequire(realpathSync(join(root, 'package.json')));
+    const require = createRequire(realpathSync.native(join(root, 'package.json')));
     const file = require.resolve(source), declaration = JSON.parse(readFileSync(file, 'utf8'));
     for (const name of names) {
       const fields = declaration.shapes?.[name];
@@ -1218,31 +1213,28 @@ function appText(app) {
  * package's name. `text` is those files' text, where a literal option a
  * build reads (an Info.plist key) is found. */
 export function usedPackages(app) {
-  const names=new Set(), seen=new Set(), texts=[];
-  const packageName=(spec)=>{ const parts=spec.split('/'); return spec.startsWith('@') ? parts.slice(0,2).join('/') : parts[0]; };
-  // A TypeScript import may name the emitted file (`./x.js` for `./x.ts`).
-  const tsFile=(base)=>[...['', '.ts', '.tsx', '.mts', '.js', '.mjs', '/index.ts', '/index.js'].map(e=>base+e), base.replace(/\.m?js$/,'.ts'), base.replace(/\.m?js$/,'.tsx')].find(f=>{ try { return statSync(f).isFile(); } catch { return false; } });
+  const names=new Set(), seen=new Set(), texts=[], paths=appScriptPaths(app);
+  const pkg=s=>{ const p=s.split('/'); return s.startsWith('@') ? p.slice(0,2).join('/') : p[0]; };
+  const external=s=>s && !s.startsWith('.') && !s.startsWith('exact:') && !s.startsWith('node:');
   const visit=(file, contract)=>{
     if (!file || seen.has(file) || file.split(sep).includes('node_modules')) return;
     seen.add(file);
-    let text='';
-    try { text=readFileSync(file,'utf8'); } catch { return; }
+    let text=''; try { text=readFileSync(contract ? file : (paths.source(file) ?? file),'utf8'); } catch { return; }
     texts.push(text);
-    // A Contract file's `use` lines, its comments left out.
     const specs=contract
       ? [...text.replace(/\/\*[\s\S]*?\*\//g,'').replace(/(^|[^:'"\\])\/\/.*$/gm,'$1').matchAll(/^\s*use\b[^\n]*?\bfrom\s+"([^"]+)"/gm)].map(m=>m[1])
       : moduleSpecifiers(file, text, createRequire(import.meta.url)('rolldown/utils').parseSync);
-    for (const spec of specs) {
-      if (spec.startsWith('.')) visit(contract ? resolve(dirname(file),spec) : tsFile(resolve(dirname(file),spec)), contract);
-      else if (!spec.startsWith('exact:') && !spec.startsWith('node:')) names.add(packageName(spec));
+    for (const entry of specs) {
+      const [s, kind] = Array.isArray(entry) ? entry : [entry, 'import'];
+      const next = contract ? (s.startsWith('.') ? resolve(dirname(file), s) : null) : paths.resolve(file, s, kind);
+      if (next?.package) names.add(pkg(next.package)); else if (next) visit(next, contract); else if (!s.startsWith('#') && external(s)) names.add(pkg(s));
     }
   };
   visit(join(app,'app.contract'), true);
-  visit(tsFile(join(app,'app')), false);
+  visit(paths.tsFile(join(paths.app,'app')), false);
   try {
-    const resolved = join(app, '.shells/app.json'), file = statSync(resolved, { throwIfNoEntry: false })?.isFile() ? resolved : join(app, 'app.json');
-    const pkgs = JSON.parse(readFileSync(file, 'utf8'))?.rust?.data?.packages;
-    if (Array.isArray(pkgs)) for (const spec of pkgs) if (typeof spec === 'string' && spec && !spec.startsWith('.') && !spec.startsWith('exact:') && !spec.startsWith('node:')) names.add(packageName(spec));
+    const r=join(app,'.shells/app.json'), f=statSync(r,{throwIfNoEntry:false})?.isFile() ? r : join(app,'app.json');
+    for (const s of JSON.parse(readFileSync(f,'utf8'))?.rust?.data?.packages ?? []) if (typeof s==='string' && external(s)) names.add(pkg(s));
   } catch {}
   return { names, text: texts.join('\n') };
 }
@@ -1362,10 +1354,7 @@ function domDeclarations(app, names) {
  * say which there are (sb4 farm wave 7, E3: 061 and 066, 15 minutes). */
 function sourceNames(stage,diagnostics) {
   if(!/constraint 'keyof SourceMap'/.test(diagnostics))return '';
-  let text='';
-  try { text=readFileSync(resolve(stage,'app.contract.d.ts'),'utf8'); } catch { return ''; }
-  const map=text.match(/export interface SourceMap \{\n([\s\S]*?)\n\}/)?.[1] ?? '';
-  const names=[...map.matchAll(/^\s+("[^"]+"|[A-Za-z_$][\w$]*):/gm)].map(m=>m[1].replace(/^"|"$/g,''));
+  const names=[...declaredSourceNames(stage)];
   return names.length ? `\nnote: Result<…> and Args<…> take a source's name, what the contract calls (\`resource x = name(…)\`, \`send slot = name(…)\`), never a resource's or mutation's own: ${names.map(n=>`'${n}'`).join(', ')}\n` : '';
 }
 
@@ -1376,6 +1365,7 @@ const checkEnv={GOGC:'300',GOMEMLIMIT:'128MiB',GOMAXPROCS:'4',...process.env};
 /** Value exports of the configured module namespace, including CommonJS re-exports; or what `inspect`, given the
  * checker, the namespace's type and the checker API, makes of them. */
 export async function valueExports(stage, libraries, inspect) {
+  stage = canonicalPath(stage); libraries = canonicalPath(libraries);
   const module = resolve(stage, 'app.ts');
   const compiler = createRequire(resolve(libraries, 'tsc')).resolve('typescript/unstable/async');
   const checking = await import(pathToFileURL(compiler).href), api = new checking.API({ cwd: stage });
@@ -1403,16 +1393,15 @@ export async function prepareNativeEntry(stage, libraries, inspectMetadata) {
 }
 
 function checkFiles(stage, libraries, files) {
-  stage = realpathSync.native(stage);
-  libraries = realpathSync.native(libraries);
-  const allowed = path => within(path, stage) || (within(path, libraries) && configuredLibrary(relative(libraries, path)));
+  stage = canonicalPath(stage); libraries = canonicalPath(libraries);
+  const allowed = path => within(path, stage) || (within(path, libraries) && configuredLibrary(relativeWithin(libraries, path)));
   for (const path of files) {
-    if (!path || allowed(realpathSync.native(path))) continue;
+    if (!path || allowed(canonicalPath(path))) continue;
     let pkg;
     if (/\.[cm]?tsx?$/.test(path) && !DECLARATION.test(path)) {
       try { pkg=packageOf(path,undefined,true); } catch { /* keep the capture refusal if package metadata is invalid */ }
     }
-    const note=pkg && pkg.root!==physicalId(capturedOrigins(stage).at(-1)[1]) ? `: TypeScript source in package ${pkg.name} (${join(pkg.root,'package.json')}). The type check stages package declarations, not source. Export a declaration file for this entry (for example, a "types" condition before "default") and keep its imports within the staged declarations.` : '';
+    const note=pkg && canonicalPath(pkg.root)!==capturedOrigins(stage).at(-1)[1] ? `: TypeScript source in package ${pkg.name} (${join(pkg.root,'package.json')}). The type check stages package declarations, not source. Export a declaration file for this entry (for example, a "types" condition before "default") and keep its imports within the staged declarations.` : '';
     throw new Error('module outside captured app: ' + path + note);
   }
   checkPeers(stage,files);
@@ -1421,6 +1410,7 @@ function checkFiles(stage, libraries, files) {
 // Use the compiler's graph, including relative declaration imports and exports,
 // rather than requiring peers from every subpath the package happens to ship.
 function checkPeers(stage, files) {
+  stage=canonicalPath(stage);
   const record=resolve(stage,PACKAGES);
   if (!existsSync(record)) return;
   const {peerRefusals=[]}=JSON.parse(readFileSync(record,'utf8'));
@@ -1435,7 +1425,7 @@ function checkPeers(stage, files) {
 export async function check(stage, tsc, libraries) {
   // TypeScript expands Windows short paths; compare the same physical names
   // for the capture, libraries and files, including directory junctions.
-  stage=realpathSync.native(stage);
+  stage=canonicalPath(stage);
   const entry=resolve(stage,'__exact_entry.ts'), declaration=resolve(stage,'app.contract.d.ts');
   if (existsSync(declaration) && readFileSync(declaration,'utf8').includes('export type LanguageModelToolSchemas =')) {
     const before=readFileSync(entry,'utf8').split(TOOL_CHECK)[0];
@@ -1452,7 +1442,7 @@ export async function check(stage, tsc, libraries) {
   const script=head.startsWith('#!') && head.split(/\s+/).some(word=>['node','bun'].includes(word.split('/').at(-1)));
   const args=['--project',resolve(stage,'__exact_tsconfig.json'),'--pretty','false','--listFiles','--traceResolution'];
   return new Promise((done, fail) => execFile(script ? process.execPath : tsc,script ? [tsc,...args] : args,
-    {cwd:stage,env:checkEnv,encoding:'utf8',maxBuffer:64*1024*1024,timeout:checkBound(),killSignal:'SIGKILL'}, (error, stdout, stderr) => {
+    {cwd:stage,env:checkEnv,encoding:'utf8',maxBuffer:64*1024*1024,timeout:checkBound(),killSignal:'SIGKILL'}, async (error, stdout, stderr) => {
       // (A tsc that never returns is stopped at the bound: checkBound above.)
       if (error?.killed && error.signal === 'SIGKILL') return fail(new Error(`the TypeScript check did not finish in ${boundWords(checkBound())} (tsc stopped)`));
       const {files,resolution,diagnostics}=checkerOutput(stdout);
@@ -1466,8 +1456,14 @@ export async function check(stage, tsc, libraries) {
       }
       try {
         checkFiles(stage, libraries, files);
-        recordSourceInputs(stage,'types',files.map(file=>[file,packageOrigin(stage,file)]));
-        recordSourceInputs(stage,'resolution',resolution.map(file=>[file,packageOrigin(stage,file)]));
+        const spreadNames=sourceSpreadCandidates(stage,(...a)=>createRequire(import.meta.url)('rolldown/utils').parseSync(...a));
+        if (spreadNames) {
+          const overlaps=await valueExports(stage,libraries,(checker,_type,api,program)=>overlappingSourceSpreads(stage,checker,api,program,spreadNames));
+          if (overlaps.length) return fail(new Error(overlaps.join('\n')));
+        }
+        const cache=new Map();
+        recordSourceInputs(stage,'types',files,undefined,{cache});
+        recordSourceInputs(stage,'resolution',resolution,undefined,{cache});
       }
       catch (error) { return fail(error); }
       done();
@@ -1476,6 +1472,7 @@ export async function check(stage, tsc, libraries) {
 
 /** Contract build's early ambient check: walk reachable modules without executing application code. */
 export async function ambientDiagnostics(app) {
+  app=canonicalPath(app);
   const {rolldown}=await import('rolldown');
   const found=[];
   let mounts={};
@@ -1484,9 +1481,9 @@ export async function ambientDiagnostics(app) {
   const bundle=await rolldown({input:resolve(app,'app.ts'), tsconfig:existsSync(ownTsconfig) ? ownTsconfig : false, logLevel:'silent', external:source=>!!packageName(source),
     plugins:[{name:'contract-ambient', async resolveId(source,importer) {
       if (!importer || !source.startsWith('.')) return null;
-      const path=resolve(dirname(importer),source), child=relative(app,path).split(sep);
+      const path=resolve(dirname(physicalId(importer)),source), child=relative(app,path).split(sep);
       return mounts[child[0]] ? this.resolve(resolve(app,mounts[child[0]],...child.slice(1)), importer, {skipSelf:true}) : null;
-    }, transform(code,id) { found.push(...ambientRefusals(app,id,code,(c,o)=>this.parse(c,o))); return null; }}]});
+    }, transform(code,id) { found.push(...ambientRefusals(app,physicalId(id),code,(c,o)=>this.parse(c,o))); return null; }}]});
   try { await bundle.generate({format:'esm'}); } finally { await bundle.close(); }
   return found.map(line=>{
     const [,file,row,col,message]=/^(.*?):(\d+):(\d+): ([\s\S]*)$/.exec(line);

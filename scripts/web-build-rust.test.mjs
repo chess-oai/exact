@@ -329,9 +329,9 @@ test('a mixed app’s Rust module is refused an app id that is not the app’s',
   const meta = (appId, kind = 0) => {
     const bytes = [], u32 = n => bytes.push(n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24 & 255);
     const string = s => { const b = new TextEncoder().encode(s); u32(b.length); bytes.push(...b); };
-    u32(18); bytes.push(kind); string(appId ?? ''); string('');
+    u32(20); bytes.push(kind); string(appId ?? ''); string('');
     new Uint8Array(memory.buffer, out, bytes.length).set(bytes);
-    return { memory, exact_logic_abi: () => 18, exact_logic_create: () => 1, exact_logic_alloc: () => 16, exact_logic_call: () => appId === null ? 1 : 0, exact_logic_output: () => out, exact_logic_output_len: () => bytes.length };
+    return { memory, exact_logic_abi: () => 20, exact_logic_create: () => 1, exact_logic_alloc: () => 16, exact_logic_call: () => appId === null ? 1 : 0, exact_logic_output: () => out, exact_logic_output_len: () => bytes.length };
   };
   const instantiate = WebAssembly.instantiate;
   const sources = (appId, manifest, kind) => {

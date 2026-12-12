@@ -7,7 +7,7 @@ import { fixture as wasmAgentFixture } from './glue-fixture.mjs';
 import { stageRuntime } from './tests/stand-ins.mjs';
 
 const ROOT = resolve(import.meta.dir, '../..');
-const { faultOp, faultSpecOf, parseFaults } = faultHelpers;
+const { faultOp, faultSpecOf, parseFaults, takeSourceAnswer } = faultHelpers;
 afterEach(() => { delete globalThis.__exactFaults; });
 
 // Wire replies from the runner's source_fault_operation_replies_match_the_wire_snapshots.
@@ -45,6 +45,9 @@ async function withFaultAgent(target, run) {
       // The runner's routes are observable at the browser-to-wasm boundary.
       f.ask = req => {
         if (req.op !== 'prefer') return ask(req);
+        if (req.faults?.bytes === true && Object.keys(req.faults).length === 1) {
+          return { faultBytes: 0, hasPayload: false };
+        }
         runnerRequests.push(req);
         if ('dropStream' in req.faults) { drops++; return { ops: [] }; }
         const reply = runnerSourceReplies.get(JSON.stringify(req.faults));
@@ -349,8 +352,10 @@ test('a JS development render refuses unknown launch entries directly and over H
     writeFileSync(resolve(dist, 'app.version.json'), '{"production":false}');
     writeFileSync(resolve(dist, 'routes.json'), JSON.stringify({ routes: [{ pattern: '/', render: 'request' }] }));
     const spec = '/feed\t-\t-\t0\t1\t{"<b>sourceHold</b>":true}';
+    const zeroTimesUnknown = '/feed\t0\t0\t0\t1\t{"sourceHold":true}\t0';
     const crlfUnknown = '/feed\t-\t-\t0\t1\t{"sourceHold":true}\t0\tGET\r\n';
     const crlfKnown = '/feed\t-\t-\t0\t1\t{"status":200,"headers":{},"body":"ok"}\t0\tGET\r\n';
+    expect(() => parseFaults(zeroTimesUnknown)).toThrow(/^fault entry kind `sourceHold` is unavailable$/);
     expect(() => parseFaults(crlfUnknown)).toThrow(/^fault entry kind `sourceHold` is unavailable$/);
     expect(() => parseFaults(crlfKnown)).toThrow('answer fetch: method must be an HTTP token');
     await expect(renderer(dist).begin('/', undefined, spec).then(page => {
@@ -373,6 +378,7 @@ test('a JS development render refuses unknown launch entries directly and over H
     await new Promise(ok => server.listen(0, '127.0.0.1', ok));
     for (const [body, expectedStatus, expectedType, expectedText] of [
       [spec, 400, 'text/plain; charset=utf-8', 'fault entry kind `<b>sourceHold</b>` is unavailable on the web\n'],
+      [zeroTimesUnknown, 400, 'text/plain; charset=utf-8', 'fault entry kind `sourceHold` is unavailable on the web\n'],
       [crlfUnknown, 400, 'text/plain; charset=utf-8', 'fault entry kind `sourceHold` is unavailable on the web\n'],
       [crlfKnown, 400, 'text/html; charset=utf-8', 'Invalid fetch fixtures.\n'],
     ]) {
@@ -516,5 +522,152 @@ test('JS drop stream matches canonical HTTP(S)/WS(S) origins (mixed case, defaul
       else delete globalThis[key];
     }
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('wasm mid-drive arming bounds the combined 64 KiB table across runner and page halves', async () => {
+  const f = wasmAgentFixture(), ask = f.ask;
+  f.loadAfterPaint = async () => faultHelpers;
+  let runnerBytes = 0, runnerHasPayload = false;
+  const seenRunnerReqs = [];
+  f.ask = req => {
+    if (req.op !== 'prefer') return ask(req);
+    if (req.faults?.bytes === true && Object.keys(req.faults).length === 1) {
+      return { faultBytes: runnerBytes, hasPayload: runnerHasPayload };
+    }
+    seenRunnerReqs.push(req.faults);
+    const { pageBytes = 0, answerSource, value } = req.faults;
+    if (answerSource) {
+      const entry = { family: 'source', prefix: answerSource, hasAnswer: true, answer: value, times: null, left: null, hits: 0, failureHits: 0, armed: true };
+      const bytes = new TextEncoder().encode(faultSpecOf([entry])).length + (20 - 2) + 1;
+      if (bytes + pageBytes > 65536) return { error: 'answer fetch: launch fixtures exceed 64 KiB' };
+      runnerBytes = bytes;
+      runnerHasPayload = true;
+      return { faults: [entry], generation: 1, epoch: 1, incarnation: 1, clock: 0 };
+    }
+    return { faults: [], generation: 1, epoch: 1, incarnation: 1, clock: 0 };
+  };
+  // 1. Page half holds ~40 KiB; arming a ~30 KiB source fixture passes pageBytes and is refused past 64 KiB.
+  const pageBody = 'a'.repeat(40000);
+  const armedPage = await f.exact.agentSettled({
+    op: 'prefer',
+    faults: { answer: 'https://api.test/a', response: { status: 200, headers: {}, body: pageBody } },
+  });
+  expect(armedPage.error).toBeUndefined();
+  const expectedPageBytes = faultHelpers.pageFaultBytes();
+  expect(expectedPageBytes).toBeGreaterThan(40000);
+
+  const overSource = await f.exact.agentSettled({
+    op: 'prefer',
+    faults: { answerSource: 'feed', value: 'b'.repeat(30000) },
+  });
+  expect(overSource.error).toBe('answer fetch: launch fixtures exceed 64 KiB');
+  expect(seenRunnerReqs.at(-1).pageBytes).toBe(expectedPageBytes);
+  expect(runnerBytes).toBe(0);
+
+  // 2. A ~20 KiB source fixture fits alongside the 40 KiB page fixture.
+  const fitSource = await f.exact.agentSettled({
+    op: 'prefer',
+    faults: { answerSource: 'feed', value: 'b'.repeat(20000) },
+  });
+  expect(fitSource.error).toBeUndefined();
+  expect(runnerBytes).toBeGreaterThan(20000);
+
+  // 3. Arming another page fixture (or plain fail fetch) past the combined 64 KiB bound is refused without mutating the page table.
+  const overPage = await f.exact.agentSettled({
+    op: 'prefer',
+    faults: { answer: 'https://api.test/b', response: { status: 200, headers: {}, body: 'c'.repeat(10000) } },
+  });
+  expect(overPage.error).toBe('answer fetch: launch fixtures exceed 64 KiB');
+  expect(faultHelpers.faultsJson().map(e => e.prefix)).toEqual(['https://api.test/a']);
+
+  const overPlainFail = await f.exact.agentSettled({
+    op: 'prefer',
+    faults: { fail: 'https://api.test/' + 'd'.repeat(10000) },
+  });
+  expect(overPlainFail.error).toBe('answer fetch: launch fixtures exceed 64 KiB');
+  expect(faultHelpers.faultsJson().map(e => e.prefix)).toEqual(['https://api.test/a']);
+
+  // 4. Stale launch source entries in faults.js are not double-counted against the live runner half.
+  globalThis.__exactFaults.entries.push({
+    family: 'source', prefix: 'staleLaunch', hasAnswer: true, answer: 'x'.repeat(30000),
+    times: null, left: null, hits: 0, failureHits: 0, armed: true,
+  });
+  const fitPage = await f.exact.agentSettled({
+    op: 'prefer',
+    faults: { answer: 'https://api.test/c', response: { status: 200, headers: {}, body: 'ok' } },
+  });
+  expect(fitPage.error).toBeUndefined();
+});
+
+test('answerSource refuses undefined value before arming, and jsFaultRequest preserves 64-level values and deep unknown keys', async () => {
+  const { jsFaultRequest } = await import('../../scripts/agent-web.mjs');
+  const { faultSpec } = await import('../../scripts/agent-launch-facts.mjs');
+  const prevTypes = globalThis.__exactSourceTypes;
+  try {
+    globalThis.__exactSourceTypes = { feedWindow: ['?', 's'] };
+    const before = faultOp({ fail: '/original' });
+    expect(faultOp({ answerSource: 'feedWindow', value: undefined })).toEqual({
+      malformed: true,
+      error: 'answer source needs a JSON value',
+    });
+    expect(faultOp({})).toEqual(before);
+    // Serializing `{ answerSource, value: undefined }` through the Chrome carrier preserves `undefined` and is refused.
+    const wireUndefined = new Function(`return ${jsFaultRequest({ answerSource: 'feedWindow', value: undefined })}`)();
+    expect(faultOp(wireUndefined)).toEqual({ malformed: true, error: 'answer source needs a JSON value' });
+    expect(faultOp({})).toEqual(before);
+
+    const nest = (n, leaf = 0) => { let v = leaf; for (let i = 0; i < n; i++) v = [v]; return v; };
+    const at64 = new Function(`return ${jsFaultRequest({ answerSource: 'feedWindow', value: nest(64) })}`)();
+    expect(at64.value).toEqual(nest(64));
+    const empty64 = new Function(`return ${jsFaultRequest({ answerSource: 'feedWindow', value: nest(63, []) })}`)();
+    expect(empty64.value).toEqual(nest(63, []));
+    expect(() => jsFaultRequest({ answerSource: 'feedWindow', value: nest(65) })).toThrow('agent fault request exceeds nesting bound');
+    // Unknown keys are reported before the nesting bound check even when paired with deep values.
+    const deepUnknown = new Function(`return ${jsFaultRequest({ pass: '/feed', holdSource: nest(100) })}`)();
+    expect(faultOp(deepUnknown)).toEqual({ error: 'fault operation `holdSource` is unavailable on the web' });
+    const deepDropOnJs = new Function(`return ${jsFaultRequest({ dropStream: nest(100) }, false)}`)();
+    expect(faultOp(deepDropOnJs)).toEqual({ error: 'fault operation `dropStream` is unavailable on the web' });
+    const deepWithBogus = new Function(`return ${jsFaultRequest({ answerSource: 'feedWindow', value: nest(100), bogus: 1 })}`)();
+    expect(faultOp(deepWithBogus)).toEqual({ error: 'fault operation `bogus` is unavailable on the web' });
+    // Launch validation checks entry kind before `times = 0`.
+    expect(() => faultSpec('/feed\t0\t0\t0\t1\t{"sourceHold":true}\t0')).toThrow(/^fault entry kind `sourceHold` is unavailable$/);
+    expect(() => faultSpec('/feed\t0\t0\t0\t1\t{"holdSource":true}\t0', 'ios')).toThrow('hold source does not take a count');
+    expect(() => parseFaults('/feed\t0\t0\t0\t1\t{"holdSource":true}\t0', { allowHoldSource: true })).toThrow('hold source does not take a count');
+  } finally {
+    if (prevTypes === undefined) delete globalThis.__exactSourceTypes;
+    else globalThis.__exactSourceTypes = prevTypes;
+  }
+});
+
+test('answerSource checks and decodes each answersWidget reader by its own shape', () => {
+  const prevTypes = globalThis.__exactSourceTypes;
+  try {
+    const progressShape = { readAt: 'n', placements: ['[', { book: ['?', 's'], shelf: ['?', 's'] }] };
+    const libraryShape = { placements: ['[', { book: ['?', 's'] }], readAt: 'n' };
+    globalThis.__exactSourceTypes = {
+      placedWidgets: [['s'], progressShape, { placedProgress: progressShape, placedLibrary: libraryShape }],
+    };
+    const bad = faultOp({
+      answerSource: 'placedWidgets',
+      value: { readAt: 5, placements: [{ book: 'seed-2', shelf: 'reading' }] },
+    });
+    expect(bad.malformed).toBe(true);
+    expect(bad.error).toContain('placedLibrary');
+
+    const ok = faultOp({
+      answerSource: 'placedWidgets',
+      value: { readAt: 5, placements: [{ book: 'seed-2' }] },
+    });
+    expect(ok.error).toBeUndefined();
+    expect(takeSourceAnswer('placedWidgets', 'placedProgress')).toEqual({
+      value: [5, [['seed-2', null]]],
+    });
+    expect(takeSourceAnswer('placedWidgets', 'placedLibrary')).toEqual({
+      value: [[['seed-2']], 5],
+    });
+  } finally {
+    if (prevTypes === undefined) delete globalThis.__exactSourceTypes;
+    else globalThis.__exactSourceTypes = prevTypes;
   }
 });

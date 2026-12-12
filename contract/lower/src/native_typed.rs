@@ -106,6 +106,82 @@ pub(crate) fn names_case(decl: &str, value: &str) -> bool {
         .is_some_and(|cases| cases.split('|').any(|c| c.trim() == value))
 }
 
+/// Whether `expr` (whose inferred type is `ty`) satisfies package prop declaration `decl`.
+/// Recurses through conditionals, `match`, `let`, `some(…)`, and list literals so branches
+/// or elements naming valid `enum<…>` cases pass even when expression inference widened them
+/// to `string`.
+pub(crate) fn fits_expr(
+    decl: &str,
+    expr: &Expr,
+    ty: &Ty,
+    scope: &contract_types::Scope,
+    shapes: &contract_types::Shapes,
+) -> bool {
+    if fits(decl, ty) {
+        return true;
+    }
+    let decl = decl.trim();
+    let child = |decl: &str, expr: &Expr, scope: &contract_types::Scope| {
+        contract_types::infer(expr, scope, shapes)
+            .is_ok_and(|have| fits_expr(decl, expr, &have, scope, shapes))
+    };
+    match expr {
+        Expr::Ternary(_, a, b, _) => child(decl, a, scope) && child(decl, b, scope),
+        Expr::Match {
+            subject,
+            var,
+            some,
+            none,
+            ..
+        } => {
+            let Ok(subject_ty) = contract_types::infer(subject, scope, shapes) else {
+                return false;
+            };
+            if !matches!(subject_ty, Ty::Option(_)) {
+                return false;
+            }
+            let mut inner_scope = scope.clone();
+            inner_scope.push_some_of(var, subject_ty);
+            child(decl, some, &inner_scope) && child(decl, none, scope)
+        }
+        Expr::Let {
+            name, value, body, ..
+        } => {
+            let Ok(val_ty) = contract_types::infer(value, scope, shapes) else {
+                return false;
+            };
+            let mut inner_scope = scope.clone();
+            inner_scope.push_let(name, 0, val_ty);
+            child(decl, body, &inner_scope)
+        }
+        Expr::Some(inner_expr, _) => {
+            let Some(inner_decl) = decl
+                .strip_prefix("option<")
+                .and_then(|d| d.strip_suffix('>'))
+            else {
+                return false;
+            };
+            child(inner_decl, inner_expr, scope)
+        }
+        Expr::List(items, _) => {
+            let inner_decl = decl
+                .strip_prefix("option<")
+                .and_then(|d| d.strip_suffix('>'))
+                .unwrap_or(decl);
+            let Some(item_decl) = inner_decl.strip_suffix("[]").or_else(|| {
+                inner_decl
+                    .strip_prefix("list<")
+                    .and_then(|d| d.strip_suffix('>'))
+            }) else {
+                return false;
+            };
+            items.iter().all(|item| child(item_decl, item, scope))
+        }
+        Expr::Str(v, _) => names_case(decl, v),
+        _ => false,
+    }
+}
+
 /// Whether a value of type `ty` is what declaration `decl` names, as a
 /// prop's value given where the package declares the prop. A declaration
 /// the check does not read (`handle<track>`) admits anything.
@@ -248,8 +324,149 @@ impl Lowerer<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fits, names_case, receives};
-    use contract_types::Ty;
+    use super::{fits, fits_expr, names_case, receives};
+    use contract_syntax::{Expr, Span};
+    use contract_types::{EnumTy, Ref, Scope, Shapes, Ty};
+
+    fn sp() -> Span {
+        Span::default()
+    }
+
+    fn str_lit(s: &str) -> Expr {
+        Expr::Str(s.into(), sp())
+    }
+
+    fn ternary(a: Expr, b: Expr) -> Expr {
+        Expr::Ternary(
+            Box::new(Expr::Ident("on".into(), sp())),
+            Box::new(a),
+            Box::new(b),
+            sp(),
+        )
+    }
+
+    #[test]
+    fn fits_expr_accepts_conditionals_matches_and_lists_of_valid_enum_cases() {
+        let mut scope = Scope::default();
+        let mode_ty = Ty::Enum(EnumTy::unnamed(vec!["standard".into(), "satellite".into()]));
+        scope.push(vec![
+            ("on".into(), Ref::Slot(0), Ty::Bool),
+            ("mode".into(), Ref::Slot(1), mode_ty.clone()),
+            (
+                "optMode".into(),
+                Ref::Slot(2),
+                Ty::Option(Box::new(mode_ty)),
+            ),
+            ("raw".into(), Ref::Slot(3), Ty::String),
+            (
+                "optRaw".into(),
+                Ref::Slot(4),
+                Ty::Option(Box::new(Ty::String)),
+            ),
+        ]);
+        let shapes = Shapes::default();
+        let check = |decl: &str, expr: &Expr| {
+            let ty = contract_types::infer(expr, &scope, &shapes).unwrap();
+            fits_expr(decl, expr, &ty, &scope, &shapes)
+        };
+
+        let decl = "enum<standard|satellite|hybrid>";
+        let opt_decl = "option<enum<standard|satellite|hybrid>>";
+        let list_decl = "enum<standard|satellite|hybrid>[]";
+
+        // Conditionals (including nested and mixed enum-state + literal)
+        assert!(check(
+            decl,
+            &ternary(str_lit("satellite"), str_lit("hybrid"))
+        ));
+        assert!(check(
+            decl,
+            &ternary(
+                str_lit("standard"),
+                ternary(str_lit("satellite"), str_lit("hybrid"))
+            )
+        ));
+        assert!(check(
+            decl,
+            &ternary(Expr::Ident("mode".into(), sp()), str_lit("hybrid"))
+        ));
+        assert!(!check(
+            decl,
+            &ternary(str_lit("satellite"), str_lit("terrain"))
+        ));
+        assert!(!check(
+            decl,
+            &ternary(Expr::Ident("raw".into(), sp()), str_lit("hybrid"))
+        ));
+
+        // Option enum with bare conditional, some/none conditional, and some(conditional)
+        assert!(check(
+            opt_decl,
+            &ternary(str_lit("satellite"), str_lit("hybrid"))
+        ));
+        assert!(check(
+            opt_decl,
+            &ternary(
+                Expr::Some(Box::new(str_lit("satellite")), sp()),
+                Expr::None(sp())
+            )
+        ));
+        assert!(check(
+            opt_decl,
+            &Expr::Some(
+                Box::new(ternary(str_lit("satellite"), str_lit("hybrid"))),
+                sp()
+            )
+        ));
+        assert!(!check(
+            opt_decl,
+            &ternary(
+                Expr::Some(Box::new(str_lit("terrain")), sp()),
+                Expr::None(sp())
+            )
+        ));
+        assert!(!check(
+            decl,
+            &ternary(
+                Expr::Some(Box::new(str_lit("satellite")), sp()),
+                Expr::None(sp())
+            )
+        ));
+
+        // Match over option<enum<...>> vs option<string>
+        let match_ok = Expr::Match {
+            subject: Box::new(Expr::Ident("optMode".into(), sp())),
+            var: "v".into(),
+            some: Box::new(Expr::Ident("v".into(), sp())),
+            none: Box::new(str_lit("hybrid")),
+            span: sp(),
+        };
+        assert!(check(decl, &match_ok));
+        let match_bad = Expr::Match {
+            subject: Box::new(Expr::Ident("optRaw".into(), sp())),
+            var: "v".into(),
+            some: Box::new(Expr::Ident("v".into(), sp())),
+            none: Box::new(str_lit("hybrid")),
+            span: sp(),
+        };
+        assert!(!check(decl, &match_bad));
+
+        // List of enum literals and conditionals
+        assert!(check(
+            list_decl,
+            &Expr::List(
+                vec![
+                    str_lit("standard"),
+                    ternary(str_lit("satellite"), str_lit("hybrid"))
+                ],
+                sp()
+            )
+        ));
+        assert!(!check(
+            list_decl,
+            &Expr::List(vec![str_lit("standard"), str_lit("terrain")], sp())
+        ));
+    }
 
     #[test]
     fn a_declared_type_admits_its_own_values() {

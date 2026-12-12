@@ -50,6 +50,12 @@ impl<'a> NodeRef<'a> {
         self.arena.effective_style(self.slot)
     }
 
+    /// The natural size its host reported for this replaced element, in
+    /// layout units (LLP 1011 §1): `None` until it reports one.
+    pub fn intrinsic(&self) -> Option<(f32, f32)> {
+        self.arena.intrinsic(self.slot)
+    }
+
     /// This node's [`NodeFacts`].
     pub fn facts(&self) -> NodeFacts<'a> {
         NodeFacts {

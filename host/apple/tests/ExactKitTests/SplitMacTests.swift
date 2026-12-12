@@ -426,7 +426,7 @@ final class SplitMacTests: XCTestCase {
         let field = try XCTUnwrap(path[0].field)
         var heard: [String] = [], stop: UInt32?, outgoing: XCTestExpectation?
         let names = Dictionary(uniqueKeysWithValues: path.map { ($0.id, $0.props["testId"]!) })
-        p.onFocusEvent = { id, kind, target, related in
+        p.onFocusEvent = { id, kind, target, related, _ in
             heard.append("\(names[id] ?? "unexpected"):\(kind)")
             XCTAssertEqual(target, "field-b")
             XCTAssertNil(related)

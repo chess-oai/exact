@@ -2,7 +2,7 @@
 //! inspection, remote download queues, and off-window cancellation.
 use super::*;
 use crate::image::order::{
-    pack, score_rect, Placement, RANK_AHEAD_BASE, RANK_BEHIND_BASE, RANK_FILLS_SCREEN,
+    near_port, pack, score_rect, Placement, RANK_AHEAD_BASE, RANK_BEHIND_BASE, RANK_FILLS_SCREEN,
     RANK_ON_SCREEN_MAX, RANK_UNPLACED,
 };
 use crate::image::remote::{Downloads, Policy};
@@ -106,6 +106,18 @@ fn score_rect_orders_on_screen_ahead_behind_and_unplaced() {
     );
     assert!(!on_clipped);
     assert_eq!(r_clipped, RANK_AHEAD_BASE + 50);
+    assert!(near_port(r_clipped, vp));
+    assert!(near_port(r_above_down, vp));
+
+    // Mounted cards farther from the inner scrollport cannot retain a decode.
+    let (_, far_card) = score_rect(
+        (450., 100., 100., 100.),
+        Some((0., 0., 200., 400.)),
+        vp,
+        (10., 0.),
+    );
+    assert!(!near_port(far_card, vp));
+    assert!(!near_port(RANK_UNPLACED, vp));
 }
 
 #[test]

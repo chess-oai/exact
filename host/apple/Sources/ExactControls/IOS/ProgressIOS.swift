@@ -71,10 +71,12 @@ extension ControlHost {
             let above = written || owner.style["accent_color"]?.namesTint != true ? nil : authoredAbove(owner)
             // The spinner's own tint is the accent at or above that one (`ownAccent`), whose view its own need
             // not be beneath (a sheet's or a menu's logical parent), and its colour UIKit's tint at that
-            // accent's share, which UIKit draws and dims
-            spinner.ownTint = above?.ownAccent
+            // accent's share, which UIKit draws and dims. A theme's `AccentColor` is already on the root's
+            // tint (`Presenter.applyThemeTint`), so it draws through UIKit's tint too and greys behind an alert.
             let kept = above.map { SystemColor.tint($0.style["accent_color"]?.tintAlpha ?? 1) }
-            let accent = (written ? owner.accentUIColor() : nil) ?? kept ?? ThemeRoles.color("AccentColor", in: spinner)
+            let theme = written || kept != nil ? nil : ThemeRoles.color("AccentColor", in: spinner)
+            spinner.ownTint = above?.ownAccent ?? (theme != nil && owner.ownAccent != nil ? theme : nil)
+            let accent = (written ? owner.accentUIColor() : nil) ?? kept ?? (theme != nil ? SystemColor.tint(1) : nil)
             assign(spinner, \.color, own ?? accent ?? Self.platformInk)
             place(spinner, of: owner, held: held, box: box)
         }

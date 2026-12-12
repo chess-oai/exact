@@ -16,8 +16,13 @@ const fittedRoot = root => {
   const host = root.closest?.("[data-exact-above-keys]");
   return host && root.getBoundingClientRect().bottom < host.getBoundingClientRect().bottom + 1 ? host : null;
 };
-/** The bottom a bar is along: the fitted host root's, else the window's. */
-const bottomOf = fitted => fitted?.getBoundingClientRect().bottom ?? globalThis.innerHeight;
+/** The layout viewport's visible height, excluding any non-overlay horizontal scrollbar at the window's bottom. */
+const viewportHeight = () => {
+  const h = globalThis.document?.documentElement?.clientHeight;
+  return h > 0 ? h : globalThis.innerHeight;
+};
+/** The bottom a bar is along: the fitted host root's, else the visible layout viewport's. */
+const bottomOf = fitted => fitted?.getBoundingClientRect().bottom ?? viewportHeight();
 /** Whether the keys cover `root`'s bar along the bottom, which is hidden while they do. */
 export const barUnderKeys = root => !!placed.get(root)?.underKeys;
 
@@ -25,6 +30,13 @@ export const barUnderKeys = root => !!placed.get(root)?.underKeys;
 // route, keeps its place in the document.
 export function placeTabBar(root, list, wide, moved = false) {
   const last = placed.get(root);
+  if (!list && !last?.list) {
+    if (!last) {
+      root.setAttribute("data-exact-tab-bar-placed", "");
+      placed.set(root, { list: null });
+    }
+    return;
+  }
   // From here the marks say where this root's bar is, so the sheet's rule for a root not yet placed lets go before any
   // edge is read
   if (!last) root.setAttribute("data-exact-tab-bar-placed", "");
@@ -32,9 +44,9 @@ export function placeTabBar(root, list, wide, moved = false) {
   const children = parent?.localName === "nav" && viewParent(parent) === root ? liveChildren(parent) : [];
   const footer = children.length === 2 ? children.find(el => el !== list && el.localName === "footer") : null;
   const wrapper = footer ? parent : null, orientation = list?.getAttribute("aria-orientation");
-  const fitted = fittedRoot(root);
+  const fitted = fittedRoot(root), bottom = bottomOf(fitted);
   // Above the keys the bar may have no box for the observer to follow, so any style its author writes on it counts
-  const siblings = liveChildren(root), placement = [wide, parent === root, orientation, ...[root, wrapper, list, footer, ...siblings].map(el => el && [
+  const siblings = liveChildren(root), placement = [wide, bottom, parent === root, orientation, ...[root, wrapper, list, footer, ...siblings].map(el => el && [
     el.className, el.style.display, el.style.flexDirection, el.style.position, el.style.appearance, el.style.order, el.style.paddingBottom
   ].join("|")), ...(fitted ? ["keys", ...[wrapper, list, footer].map(el => el?.style.cssText)] : [])].join("/");
   if (!moved && last?.placement === placement && last.list === list && last.wrapper === wrapper && last.siblings.length === siblings.length && last.siblings.every((el, i) => el === siblings[i])) return;
@@ -48,7 +60,7 @@ export function placeTabBar(root, list, wide, moved = false) {
   placed.set(root, entry);
   if (list) follow(root, entry, last);
   else entry.watch?.disconnect();
-  place(root, list, wrapper, footer, parent, orientation, siblings, wide, bottomOf(fitted), entry);
+  place(root, list, wrapper, footer, parent, orientation, siblings, wide, bottom, entry);
   // The keys cover the bar along the fitted host root's bottom: the shell hides the marked box, the list or its nav
   entry.underKeys = !!fitted && !!list?.hasAttribute("data-exact-tab-bar");
   if (entry.underKeys) (wrapper ?? list).setAttribute("data-exact-under-keys", "");
@@ -61,9 +73,15 @@ function place(root, list, wrapper, footer, parent, orientation, siblings, wide,
   if (bar.appearance === "none" || !bar.flexDirection?.startsWith("row") || !column(getComputedStyle(root))) return;
   // The root's shown bar that ends at the window's bottom, or at the fitted host root's above the keys, narrow or kept a
   // bar by its authored position, keeps its tabs clear of the home indicator, and the box that ends at its top has no
-  // bottom inset
+  // bottom inset. If adding that inset pushes a content-sized bar past the window's bottom, do not keep it marked.
   const along = inFlow(bar) && (!wide || !flow(bar)) && takesRoom(box) && edge.top < bottom - 1 && Math.abs(edge.bottom - bottom) < 1;
-  if (list.toggleAttribute("data-exact-tab-bar", along)) (entry.above = siblings.findLast((el, i) => el !== box && takesRoom(el) && Math.abs(ends[i] - edge.top) < 1))?.setAttribute("data-exact-above-tab-bar", "");
+  if (list.toggleAttribute("data-exact-tab-bar", along)) {
+    if (Math.abs(box.getBoundingClientRect().bottom - bottom) < 1) {
+      (entry.above = siblings.findLast((el, i) => el !== box && takesRoom(el) && Math.abs(ends[i] - edge.top) < 1))?.setAttribute("data-exact-above-tab-bar", "");
+    } else {
+      list.removeAttribute("data-exact-tab-bar");
+    }
+  }
   if (!flow(bar) || (!wide && !wrapper)) return;
   if (wrapper) {
     const style = getComputedStyle(wrapper);
@@ -85,13 +103,9 @@ function edges(root, { wrapper, list, siblings }) {
 /** Places the bar again where the root or one of its children changes size and the edges its marks read move, as a box
  * after the bar that grows lifts it off the window's bottom with no commit. Read after layout, the edges cost none.
  * The host's root is watched too: its fit to the keys (`fitVisualViewport`) moves the bottom a bar is along, whether or
- * not `root` follows its height. A placement that changes the marks resizes `root`'s children and can resize `root`.
- * Where a box around `root` was delivered, as the host's root is when it follows the window's size or the keys come or
- * go, they are deeper and the observer hears them in the same frame, so no bar is painted a frame behind its edges or
- * above the keys. Where none was, their new sizes can be at the depth just delivered or above it, which the browser
- * leaves for the next frame and reports as an error (Resize Observer, "deliver resize loop error notification"), so
- * that placement waits for the frame itself. A host's root as tall as its content, as a scrolling document's is, can be
- * resized by a placement in its own delivery, which is that error still. */
+ * not `root` follows its height. Where a box around `root` was delivered in a non-scrolling document, placing
+ * synchronously runs in the same frame; in `html[data-scrolldocument]`, `#exact-root` is content-sized, so the observer
+ * defers to `requestAnimationFrame` to avoid resizing `#exact-root` inside its own delivery. */
 function follow(root, entry, last) {
   if (!globalThis.ResizeObserver) return;
   entry.watch ??= new ResizeObserver((entries, watch) => {
@@ -110,7 +124,8 @@ function follow(root, entry, last) {
       // A root the frame finds out of the document is owed this placement by its next projection
       else now.placement = null;
     };
-    if (entries.some(({ target }) => target !== root && target.contains(root))) replace();
+    const scrolling = globalThis.document?.documentElement?.hasAttribute("data-scrolldocument");
+    if (!scrolling && entries.some(({ target }) => target !== root && target.contains(root))) replace();
     else requestAnimationFrame(replace);
   });
   // An element already watched keeps its observation. Observed anew it would report its size again, and the host's root,

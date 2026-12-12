@@ -5,6 +5,8 @@
 // (`scrolls`) and how far one can move it from each edge (`room`), what its clips leave of it (`clip`), and the window's
 // active divisions, with the margins UIKit keeps clear (`obs.divisions`); this file judges.
 
+import { readBox } from './agent-inspect.mjs';
+
 const EDGES = {
   top: { axis: 'y', at: (r) => r.y, inward: 1 },
   bottom: { axis: 'y', at: (r) => r.y + r.h, inward: -1 },
@@ -26,20 +28,29 @@ function past(r, owner, edge) {
 }
 
 /** Where two rectangles meet; a size of nothing or less where they do not. */
-export const meet = (a, b) => { const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y); return { x, y, w: Math.min(a.x + a.w, b.x + b.w) - x, h: Math.min(a.y + a.h, b.y + b.h) - y }; };
+export const meet = (a, b) => {
+  if (!readBox(a) || !readBox(b)) return { x: 0, y: 0, w: 0, h: 0 };
+  const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y);
+  return { x, y, w: Math.min(a.x + a.w, b.x + b.w) - x, h: Math.min(a.y + a.h, b.y + b.h) - y };
+};
 
 /** The `edge` and `hinge` findings of one observation: `{ it, kind, detail }`, at most one of each kind an item. */
 export function regionFindings(obs) {
   const found = [];
+  const divisions = (obs.divisions ?? []).filter((d) => readBox(d));
   for (const it of obs.items ?? []) {
     const owner = obs.owners?.[it.owner];
     // A control's own label goes with it
-    if (!owner || !(it.control || it.text) || (it.text && it.of != null)) continue;
+    if (!readBox(owner) || !readBox(owner.safe) || !(it.control || it.text) || (it.text && it.of != null)) continue;
     if (it.cover?.kind === 'alert' || it.cover?.kind === 'sheet') continue; // behind what is presented
+    const clip = it.clip ? readBox(it.clip) : null;
+    if (it.clip && !clip) continue;
     // What its clips leave of a control's box, or of where a text is drawn
-    const rects = (it.control ? [it] : it.lines ?? [it.ink ?? it]).map((r) => (it.clip ? meet(r, it.clip) : r)).filter((r) => r.w > 0 && r.h > 0 && !isSurface(r, owner));
+    const raw = it.control ? [it] : it.lines ?? (it.ink ? [it.ink] : [it]);
+    const rects = raw.filter((r) => readBox(r)).map((r) => (clip ? meet(r, clip) : r)).filter((r) => r.w > 0 && r.h > 0 && !isSurface(r, owner));
+    if (!rects.length) continue;
     // What lies over an item at an edge is `covered`, and the keys cover the band below them
-    const covered = it.cover && !it.disabled, keys = obs.keyboard != null && obs.keyboard < owner.safe.y + owner.safe.h;
+    const covered = it.cover && !it.disabled, keys = typeof obs.keyboard === 'number' && Number.isFinite(obs.keyboard) && obs.keyboard < owner.safe.y + owner.safe.h;
     const edges = covered ? [] : Object.keys(EDGES).filter((edge) => !(edge === 'bottom' && keys))
       .flatMap((edge) => rects.map((r) => past(r, owner, edge)).filter((p) => p && (it.room?.[edge] ?? 0) < p.by));
     const worst = edges.sort((a, b) => b.by - a.by)[0];
@@ -47,7 +58,7 @@ export function regionFindings(obs) {
     // What a scroller holds runs across the hinge, as UIKit's own lists do: all of it where it has room to move, and in one that
     // fits its rows, which cross the hinge and are at least half as long as the safe area is
     const runs = (r, d) => (d.h >= d.w ? r.x < d.x && r.x + r.w > d.x + d.w && r.w * 2 >= owner.safe.w : r.y < d.y && r.y + r.h > d.y + d.h && r.h * 2 >= owner.safe.h);
-    const division = it.room ? null : (obs.divisions ?? []).find((d) => rects.some((r) => { const m = meet(r, d); return m.w > 0.5 && m.h > 0.5 && !(it.scrolls && runs(r, d)); }));
+    const division = it.room ? null : divisions.find((d) => rects.some((r) => { const m = meet(r, d); return m.w > 0.5 && m.h > 0.5 && !(it.scrolls && runs(r, d)); }));
     if (division) found.push({ it, kind: 'hinge', detail: division.h >= division.w ? { axis: 'x', from: division.x, to: division.x + division.w } : { axis: 'y', from: division.y, to: division.y + division.h } });
   }
   return found;
@@ -55,8 +66,8 @@ export function regionFindings(obs) {
 
 /** Whether a scroller can bring `b` out from under `a`, which it does not move, and leave it in its owner's safe area. */
 export function clears(obs, b, a) {
-  const safe = obs.owners?.[b.owner]?.safe;
-  if (!safe || !b.room || a.room) return false;
+  const safe = readBox(obs.owners?.[b.owner]?.safe);
+  if (!safe || !readBox(b) || !readBox(a) || !b.room || a.room) return false;
   const to = (edge, dx, dy) => {
     const x = b.x + dx, y = b.y + dy;
     return (b.room[edge] ?? 0) >= Math.abs(dx + dy) && x >= safe.x && y >= safe.y && x + b.w <= safe.x + safe.w && y + b.h <= safe.y + safe.h;

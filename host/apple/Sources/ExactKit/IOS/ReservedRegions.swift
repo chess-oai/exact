@@ -14,8 +14,8 @@ package enum ReservedRegions {
         return false
     }
 
-    /// The view's division regions, active and inactive, in its own coordinates: each frame
-    /// includes the margins. `nil` before iOS 27.1.
+    /// The view's division regions, active and inactive, in its own coordinates, each frame as UIKit
+    /// gives it. `nil` before iOS 27.1.
     package static func divisions(of view: UIView) -> [(frame: CGRect, active: Bool)]? {
         #if os(iOS)
         if #available(iOS 27.1, *) {
@@ -26,7 +26,8 @@ package enum ReservedRegions {
     }
 
     /// One reserved region as the owner update carries it (LLP 1123 D16): its identity, its kind (0
-    /// division, 1 occlusion), its frame including its margins, its margins and whether it is active.
+    /// division, 1 occlusion), its frame, its margins and whether it is active, as UIKit gives them:
+    /// the frame includes the margins unless the window clips the region.
     package struct Region: Equatable {
         package var id: UInt64
         package var kind: UInt8

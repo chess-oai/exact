@@ -6,6 +6,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { webCompiler } from './module.mjs';
 import { contentNames, deferredChunks, languageHead, reachableChunks, safeInlineScript } from './content-names.mjs';
+import { createVirtualGen } from './build-cache.mjs';
 import { open } from '../../scripts/agent.mjs';
 import { chromium } from '../../scripts/agent-launch.mjs';
 import { need } from '../../scripts/coverage.mjs';
@@ -112,6 +113,30 @@ need('chrome', chromium().unavailable)('an --inline build neutralizes HTML scrip
   }
 }, 180_000);
 
+// A build stages the runtime in memory (build-cache.mjs `createVirtualGen`) and writes only a few of its modules to
+// `gen`; the language head bundles `language-assets.js`, whose imports (`strings.js`, `mount.js`, `fetch-table.js`)
+// live only in that virtual stage, so it resolves them through the stage's plugin (#3898, #3899).
+test('the language head bundles modules the build staged only in memory', async () => {
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-language-head-')));
+  try {
+    const gen = resolve(dir, 'build [1]', '.gen');
+    mkdirSync(gen, { recursive: true });
+    writeFileSync(
+      resolve(gen, 'language-assets.js'),
+      "import { staged } from './strings.js';\nimport { adopt } from './mount.js';\nimport { load } from './fetch-table.js';\nexport function languageHead(n, s, e) { globalThis.__lh = [staged, adopt, load, n, s, e]; }\n",
+    );
+    const vgen = createVirtualGen(dir, dir, gen, false);
+    vgen.write('strings.js', "export const staged = 'from-memory-strings';\n");
+    vgen.write('mount.js', "export const adopt = 'from-memory-mount';\n");
+    vgen.write('fetch-table.js', "export const load = 'from-memory-fetch';\n");
+    for (const file of ['strings.js', 'mount.js', 'fetch-table.js']) expect(existsSync(resolve(gen, file))).toBe(false);
+    const script = await languageHead(gen, [['es', null], ['en', 'strings-en-12345678.json']], 'lang', 'app.js', [vgen.plugin()]);
+    for (const name of ['strings', 'mount', 'fetch']) expect(script).toContain('from-memory-' + name);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('internal Rolldown host bundles and ambient checks ignore ancestor tsconfig.json (#2251)', async () => {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
   const { ambientDiagnostics } = await import('../../js/bake/src/typescript.mjs');
@@ -187,16 +212,16 @@ test('packageOrigin caches stage package maps across repeated lookups and invali
 
     const spy = spyOn(fs, 'readFileSync');
     try {
-      // Cold lookup reads each map once; 20 warm lookups do zero disk reads.
-      expect(packageOrigin(stage, fileA)).toBe(resolve(srcA, 'index.js'));
-      expect(packageOrigin(stage, nmFile)).toBe(resolve(app, 'node_modules/other/index.js'));
-      const coldReads = spy.mock.calls.filter(([p]) => p === pkgMap || p === pathsMap).length;
-      expect(coldReads).toBe(2);
-      for (let i = 0; i < 20; i++) {
+      const lookup = reads => {
         expect(packageOrigin(stage, fileA)).toBe(resolve(srcA, 'index.js'));
         expect(packageOrigin(stage, nmFile)).toBe(resolve(app, 'node_modules/other/index.js'));
-      }
-      expect(spy.mock.calls.filter(([p]) => p === pkgMap || p === pathsMap).length).toBe(coldReads);
+        expect(spy.mock.calls.filter(([p]) => p === pkgMap || p === pathsMap).length).toBe(reads);
+      };
+      for (let i = 0; i < 21; i++) lookup(2);
+      invalidatePackageOriginCache(pkgMap);
+      lookup(3);
+      invalidatePackageOriginCache();
+      lookup(5);
     } finally { spy.mockRestore(); }
 
     // Same-size rewrite + explicit invalidation refreshes immediately even if timestamps match.
@@ -370,3 +395,35 @@ test('deferredChunks prepares empty-moduleIds build facades and preserves byte i
     expect(authoredCycle.bundleDeferred).toEqual([]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('runtime chunk split preserves runtime hash across a one-word copy edit and emits modulepreload', () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  mkdirSync(resolve(root, 'target'), { recursive: true });
+  const dir = mkdtempSync(resolve(root, 'target/web-js-runtime-split-'));
+  try {
+    const app = resolve(dir, 'starter');
+    const created = spawnSync(process.execPath, ['scripts/exact.mjs', 'new', app, '--bundle-id', 'com.example.split'], { cwd: root, encoding: 'utf8' });
+    expect(created.status, created.stdout + created.stderr).toBe(0);
+    const build = (name, extra = []) => {
+      const out = resolve(dir, name);
+      const r = spawnSync(process.execPath, ['host/web-js/build.mjs', 'starter', '--out', out, '--production', '--render', 'none', ...extra], {
+        cwd: root, env: { ...process.env, EXACT_APP_DIR: app }, encoding: 'utf8',
+      });
+      expect(r.status, r.stdout + r.stderr).toBe(0);
+      const files = JSON.parse(readFileSync(resolve(out, 'routes.json'), 'utf8')).files;
+      return { out, files, runtime: Object.values(files).find(f => f.startsWith('runtime-') && f.endsWith('.js')) };
+    };
+    const first = build('first');
+    expect(first.runtime).toMatch(/^runtime-[A-Za-z0-9_-]{8}\.js$/);
+    const html = readFileSync(resolve(first.out, 'index.html'), 'utf8');
+    expect(html).toContain(`<link rel="modulepreload" href="./${first.runtime}">`);
+    const contractPath = resolve(app, 'app.contract');
+    writeFileSync(contractPath, readFileSync(contractPath, 'utf8').replace('"Like"', '"Love"'));
+    const second = build('second');
+    expect(second.files['app.js']).not.toBe(first.files['app.js']);
+    expect(second.runtime).toBe(first.runtime);
+    const inline = build('inline', ['--inline']);
+    expect(inline.runtime).toBeUndefined();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}, 120_000);

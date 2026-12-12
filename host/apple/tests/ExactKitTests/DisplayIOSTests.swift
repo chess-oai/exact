@@ -37,5 +37,34 @@ final class DisplayIOSTests: XCTestCase {
         XCTAssertEqual(session.runtime.rt, runtime)
         XCTAssertEqual(session.loader.id, raster)
     }
+
+    @MainActor
+    func testExactViewportFullscreenIsAlwaysFalseOnIOS() throws {
+        let savedAgent = DisplayPreferences.agent, savedContrast = DisplayPreferences.agentContrast
+        defer { DisplayPreferences.agent = savedAgent; DisplayPreferences.agentContrast = savedContrast }
+        let session = ExactApp.shared.makeSession(label: "viewport-fullscreen-ios")
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let view = ExactView(session: session)
+        view.frame = window.bounds
+        window.addSubview(view)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; session.destroy() }
+        XCTAssertNil(session.boot(plan: try fixturePlan("VIEWPORT_FULLSCREEN"), size: window.bounds.size).error)
+
+        func assertState(mode expectedMode: String, file: StaticString = #filePath, line: UInt = #line) throws {
+            let state = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(session.runtime.agent("{\"op\":\"state\"}").utf8)) as? [String: Any], file: file, line: line)
+            let device = try XCTUnwrap(state["device"] as? [String: Any], file: file, line: line)
+            XCTAssertEqual(device["displayMode"] as? String, expectedMode, file: file, line: line)
+            XCTAssertEqual(device["fullscreen"] as? Bool, false, file: file, line: line)
+            let viewport = try XCTUnwrap((state["resources"] as? [String: Any])?["viewport"] as? [String: Any], file: file, line: line)
+            XCTAssertEqual(viewport["displayMode"] as? String, expectedMode, file: file, line: line)
+            XCTAssertEqual(viewport["fullscreen"] as? Bool, false, file: file, line: line)
+            XCTAssertEqual(session.presenter.views.values.first { $0.props["testId"] == "fullscreen" }?.props["text"], "false", file: file, line: line)
+        }
+
+        try assertState(mode: "standalone")
+        XCTAssertNil(session.agentInstance.prefer(["media": ["display-mode": "fullscreen"]])["error"])
+        try assertState(mode: "fullscreen")
+    }
 }
 #endif

@@ -2,6 +2,7 @@
 
 mod animation;
 mod apply;
+mod bar_headers;
 mod bars;
 mod bars_kept;
 mod bars_visibility;

@@ -893,11 +893,13 @@ final class NavigationTabsIOSTests: XCTestCase {
         var reads: [UInt32: Int] = [:]
         let read = try XCTUnwrap(session.presenter.buttonFace)
         session.presenter.buttonFace = { reads[$0, default: 0] += 1; return read($0) }
-        let syncs = navigation.syncCalls
-        session.presenter.press(try node(session, "bump").id)
-        until("the bump shows") { (try? node(session, "bumps"))?.drawnContent == "Bumped 1" }
-        until("and is projected") { navigation.syncCalls > syncs }
-        XCTAssertEqual(tabNodes.map { reads[$0.id] ?? 0 }, [0, 0], "no tab's face is read for a text no tab shows")
+        // Installing the reader clears the cache. Read both faces before counting repeat reads.
+        XCTAssertEqual(tabNodes.map { $0.face?.title }, ["Barless", "Titled"])
+        reads.removeAll()
+        let stack = try XCTUnwrap(tabs.tabControllers?.first as? UINavigationController)
+        session.presenter.press(try node(session, "title").id)
+        until("the route title reaches the navigation bar") { stack.topViewController?.navigationItem.title == "barless" }
+        XCTAssertEqual(tabNodes.map { reads[$0.id] ?? 0 }, [0, 0], "showing a route title reads neither tab’s face")
         session.presenter.press(try node(session, "rename").id)
         until("the item's title follows its tab's text") { tabs.tabControllers?[1].tabBarItem.title == "Renamed" }
         XCTAssertEqual(tabs.tabControllers?[0].tabBarItem.title, "Barless")
@@ -1149,6 +1151,7 @@ final class NavigationTabsIOSTests: XCTestCase {
         XCTAssertFalse(tabs.tabBar.isHidden)
         XCTAssertEqual(sv.contentInsetAdjustmentBehavior, .automatic)
         XCTAssertEqual(sv.convert(sv.bounds, to: second.view).maxY, second.view.bounds.maxY, accuracy: 0.5, "its scroll view reaches under the bar (LLP 1123 D13)")
+        XCTAssertEqual(sv.contentInset.bottom, 0, accuracy: 0.5, "UIKit supplies the bottom clearance")
         XCTAssertEqual(sv.adjustedContentInset.bottom, second.view.safeAreaInsets.bottom, accuracy: 0.5, "inset by the bar and the home indicator")
         XCTAssertGreaterThan(sv.adjustedContentInset.bottom, 40, "the bar's height and the indicator's")
         XCTAssertTrue(second.contentScrollView(for: .bottom) === sv, "the bar's edge follows it")
@@ -1205,10 +1208,12 @@ final class NavigationTabsIOSTests: XCTestCase {
     /// the press. By the bar's tap (`mayShow`, `followUIKit`) and by the agent's
     /// (`activateChrome`), over the real runner.
     func testTheSelectedTabsScrollToTheTopGivesWayToARequestItsPressMade() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "UIKit runs UI updates, which build a list's owed rows, only for a window its scene shows") }
         try reselectGivesWay("tabs-request-bar") { session, tabs in self.tapTab(tabs, 0) }
     }
 
     func testTheAgentsTapOnTheSelectedTabGivesWayToARequestItsPressMade() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "UIKit runs UI updates, which build a list's owed rows, only for a window its scene shows") }
         try reselectGivesWay("tabs-request-agent") { session, _ in
             XCTAssertNotNil(session.presenter.navigationHost.activateChrome(try self.node(session, "tab-home")))
         }

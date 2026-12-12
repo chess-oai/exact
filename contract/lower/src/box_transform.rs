@@ -38,12 +38,132 @@ pub(crate) fn is_svg(tag: &str, in_svg: bool) -> bool {
     crate::svg::is_element(tag) || tag == "svg" || (tag == "text" && in_svg)
 }
 
+/// Names of declared `keyframes` that animate `transform`.
+pub(crate) fn keyframe_names_from_map(
+    map: &std::collections::BTreeMap<String, exact_motion::Keyframes>,
+) -> Vec<&str> {
+    map.iter()
+        .filter(|(_, f)| f.properties().contains(&exact_motion::Property::Transform))
+        .map(|(n, _)| n.as_str())
+        .collect()
+}
+
+/// Names of scanned `keyframes` that animate `transform`.
+pub(crate) fn keyframe_names_from_summaries(
+    map: &HashMap<String, crate::keyframes::KeyframeSummary>,
+) -> Vec<&str> {
+    map.iter()
+        .filter(|(_, s)| s.properties.contains(&exact_motion::Property::Transform))
+        .map(|(n, _)| n.as_str())
+        .collect()
+}
+
+/// Names of parsed `keyframes` declarations that write `transform`.
+pub(crate) fn keyframe_names_from_decls(decls: &[contract_syntax::KeyframesDecl]) -> Vec<&str> {
+    decls
+        .iter()
+        .filter(|d| {
+            d.frames
+                .iter()
+                .any(|f| f.attrs.iter().any(|a| a.name == "transform"))
+        })
+        .map(|d| d.name.as_str())
+        .collect()
+}
+
+fn base_attr_name(name: &str) -> &str {
+    let name = contract_syntax::media::base_attr(name);
+    contract_syntax::state::state_of(name).map_or(name, |(_, base)| base)
+}
+
+fn expr_transitions_transform(e: &Expr) -> bool {
+    match e {
+        Expr::Str(s, _) => match exact_motion::Transitions::parse(s) {
+            Ok(t) => t.0.iter().any(|d| {
+                d.property
+                    == exact_motion::TransitionProperty::Property(exact_motion::Property::Transform)
+            }),
+            // Unfolded motion tokens (e.g. `transform duration.fast`): fall back to the first word per item.
+            Err(_) => s
+                .split(',')
+                .any(|item| item.split_ascii_whitespace().next() == Some("transform")),
+        },
+        Expr::None(_) => false,
+        Expr::Ternary(_, a, b, _)
+        | Expr::Match {
+            some: a, none: b, ..
+        } => expr_transitions_transform(a) || expr_transitions_transform(b),
+        Expr::Let { body, .. } | Expr::Typed(body, ..) => expr_transitions_transform(body),
+        _ => true,
+    }
+}
+
+fn expr_animates_transform(is_names: bool, e: &Expr, transform_kfs: &[&str]) -> bool {
+    match e {
+        Expr::Str(s, _) => {
+            if is_names {
+                s.split(',').any(|n| transform_kfs.contains(&n.trim()))
+            } else {
+                match exact_motion::Animations::parse(s) {
+                    Ok(a) => a.0.iter().any(|e| transform_kfs.contains(&e.name.as_str())),
+                    Err(_) => s.split(',').any(|item| {
+                        item.split_ascii_whitespace()
+                            .any(|w| transform_kfs.contains(&w))
+                    }),
+                }
+            }
+        }
+        Expr::None(_) => false,
+        Expr::Ternary(_, a, b, _)
+        | Expr::Match {
+            some: a, none: b, ..
+        } => {
+            expr_animates_transform(is_names, a, transform_kfs)
+                || expr_animates_transform(is_names, b, transform_kfs)
+        }
+        Expr::Let { body, .. } | Expr::Typed(body, ..) => {
+            expr_animates_transform(is_names, body, transform_kfs)
+        }
+        _ => true,
+    }
+}
+
+/// Whether `attrs` keeps a box's `transform` on `StyleId::Transform` rather
+/// than rewriting it to `translate`/`rotate`/`scale` rows.
+fn keeps_list<'a>(
+    tag: &str,
+    attrs: impl Iterator<Item = &'a Attr>,
+    transform_kfs: &[&str],
+) -> bool {
+    attrs.into_iter().any(|a| {
+        if crate::native::leftover(tag, a) {
+            return false;
+        }
+        if ROWS.contains(&a.name.as_str()) {
+            return true;
+        }
+        match base_attr_name(&a.name) {
+            "transition" => expr_transitions_transform(&a.value),
+            "animation" | "animation-name" | "-exact-exit-animation" => {
+                !transform_kfs.is_empty()
+                    && expr_animates_transform(
+                        base_attr_name(&a.name) == "animation-name",
+                        &a.value,
+                        transform_kfs,
+                    )
+            }
+            _ => false,
+        }
+    })
+}
+
 /// The first box `transform` in `attrs` (the one [`lower`] transforms) and its
 /// lowering mode, or `None` on SVG elements or when `attrs` has no box `transform`.
 pub(crate) fn find_in<'a>(
     tag: &str,
     in_svg: bool,
     attrs: impl Iterator<Item = &'a Attr> + Clone,
+    transform_kfs: &[&str],
 ) -> Option<(usize, BoxTransform)> {
     if is_svg(tag, in_svg) {
         return None;
@@ -51,10 +171,7 @@ pub(crate) fn find_in<'a>(
     let index = attrs
         .clone()
         .position(|a| a.name == "transform" && !crate::native::leftover(tag, a))?;
-    let mode = if attrs
-        .into_iter()
-        .any(|a| ROWS.contains(&a.name.as_str()) && !crate::native::leftover(tag, a))
-    {
+    let mode = if keeps_list(tag, attrs, transform_kfs) {
         BoxTransform::Composed
     } else {
         BoxTransform::Alone
@@ -410,8 +527,13 @@ fn trim_css(s: &str) -> &str {
 
 /// Individual rows `transform` rewrites to when alone on a box, or `None` when
 /// it stays on the `transform` row.
-pub(crate) fn rewrite_rows(attrs: &[Attr], transform: &Attr) -> Option<Vec<Attr>> {
-    if attrs.iter().any(|a| ROWS.contains(&a.name.as_str())) {
+pub(crate) fn rewrite_rows(
+    tag: &str,
+    attrs: &[Attr],
+    transform: &Attr,
+    transform_kfs: &[&str],
+) -> Option<Vec<Attr>> {
+    if keeps_list(tag, attrs.iter(), transform_kfs) {
         return None;
     }
     rewrite_rows_alone(transform)
@@ -432,19 +554,6 @@ fn rewrite_rows_alone(transform: &Attr) -> Option<Vec<Attr>> {
     )
 }
 
-/// Whether `a` (`transform` on a box) lowers to individual rows rather than
-/// emitting `StyleId::Transform`, so `style-undrawn` skips rewritten boxes.
-pub(crate) fn lowers_to_rows<'a>(
-    tag: &str,
-    mut all: impl Iterator<Item = &'a Attr>,
-    a: &Attr,
-) -> bool {
-    a.name == "transform"
-        && !crate::native::leftover(tag, a)
-        && !all.any(|x| ROWS.contains(&x.name.as_str()))
-        && split(&a.value).is_ok()
-}
-
 /// Lower one box `transform` attribute under `mode`. Shared by element
 /// lowering and the design server's row check so both run under a bound theme.
 pub(crate) fn lower_attr(transform: &Attr, mode: BoxTransform) -> Result<Lowered, LowerError> {
@@ -459,14 +568,34 @@ pub(crate) fn lower_attr(transform: &Attr, mode: BoxTransform) -> Result<Lowered
     )?))
 }
 
+/// Rewrite a box's `transform` using `keyframes`, computing keyframe names only
+/// when `attrs` actually writes a `transform` row.
+pub(crate) fn lower_with_map(
+    keyframes: &std::collections::BTreeMap<String, exact_motion::Keyframes>,
+    tag: &str,
+    in_svg: bool,
+    attrs: &[Attr],
+) -> Result<Option<Vec<Attr>>, LowerError> {
+    if !attrs.iter().any(|a| base_attr_name(&a.name) == "transform") {
+        return Ok(None);
+    }
+    let transform_kfs = if keyframes.is_empty() {
+        Vec::new()
+    } else {
+        keyframe_names_from_map(keyframes)
+    };
+    lower(tag, in_svg, attrs, &transform_kfs)
+}
+
 /// Rewrite a box's `transform` to individual rows when expressible alone, or
 /// validate and normalize it as a box-grammar 2D list on `StyleId::Transform`.
 pub(crate) fn lower(
     tag: &str,
     in_svg: bool,
     attrs: &[Attr],
+    transform_kfs: &[&str],
 ) -> Result<Option<Vec<Attr>>, LowerError> {
-    let Some((index, mode)) = find_in(tag, in_svg, attrs.iter()) else {
+    let Some((index, mode)) = find_in(tag, in_svg, attrs.iter(), transform_kfs) else {
         return Ok(None);
     };
     match lower_attr(&attrs[index], mode)? {
@@ -679,7 +808,7 @@ fn normalize_expr(value: &mut Expr) -> Result<bool, String> {
     }
 }
 
-fn validate_literal(text: &str) -> Result<Option<String>, String> {
+pub(crate) fn validate_literal(text: &str) -> Result<Option<String>, String> {
     let t = trim_css(text);
     if t.eq_ignore_ascii_case("none") {
         return Ok((text != "none").then(|| "none".into()));
@@ -905,15 +1034,29 @@ mod tests {
         let t = attr("transform", "translate(10px)");
         let s = attr("scale", "2");
         assert_eq!(
-            find_in("view", false, [&t].into_iter()),
+            find_in("view", false, [&t].into_iter(), &[]),
             Some((0, BoxTransform::Alone))
         );
         assert_eq!(
-            find_in("view", false, [&s, &t].into_iter()),
+            find_in("view", false, [&s, &t].into_iter(), &[]),
             Some((1, BoxTransform::Composed))
         );
-        assert_eq!(find_in("rect", true, [&t].into_iter()), None);
-        assert_eq!(find_in("svg", false, [&t].into_iter()), None);
+        let tr = attr("transition", "transform 300ms ease");
+        assert_eq!(
+            find_in("view", false, [&t, &tr].into_iter(), &[]),
+            Some((0, BoxTransform::Composed))
+        );
+        let an = attr("animation", "tilt 1s linear");
+        assert_eq!(
+            find_in("view", false, [&t, &an].into_iter(), &["tilt"]),
+            Some((0, BoxTransform::Composed))
+        );
+        assert_eq!(
+            find_in("view", false, [&t, &an].into_iter(), &["other"]),
+            Some((0, BoxTransform::Alone))
+        );
+        assert_eq!(find_in("rect", true, [&t].into_iter(), &[]), None);
+        assert_eq!(find_in("svg", false, [&t].into_iter(), &[]), None);
     }
 
     #[test]

@@ -277,3 +277,79 @@ fn overflowing_filter_chain_still_charges_full_item_cost_per_primitive() {
     assert_eq!(s.over, Some(Limit::Expansion));
     assert!(s.items.is_empty());
 }
+
+#[test]
+fn non_rendering_children_and_bbox_walks_under_use_hit_expansion_limit() {
+    use NodeType::*;
+    for clipped in [false, true] {
+        let mut d = Doc::new();
+        let defs = d.node(SvgDefs, &[], &[]);
+        let clip_id = d.node(SvgClipPath, &[], &[(PropId::Id, "c")]);
+        let clip_rect = d.node(
+            SvgRect,
+            &[(StyleId::Width, "10"), (StyleId::Height, "10")],
+            &[],
+        );
+        d.children(clip_id, &[clip_rect]);
+        let g_styles: &[(StyleId, &str)] = if clipped {
+            &[(StyleId::ClipPath, "url(#c)")]
+        } else {
+            &[]
+        };
+        let g = d.node(SvgGroup, g_styles, &[(PropId::Id, "s")]);
+        let mut children = Vec::with_capacity(2_001);
+        children.push(d.node(
+            SvgRect,
+            &[(StyleId::Width, "5"), (StyleId::Height, "5")],
+            &[],
+        ));
+        for _ in 0..2_000 {
+            children.push(d.node(SvgDefs, &[], &[]));
+        }
+        d.children(g, &children);
+        d.children(defs, &[clip_id, g]);
+        let mut body = Vec::with_capacity(2_001);
+        body.push(defs);
+        for _ in 0..2_000 {
+            body.push(d.node(SvgUse, &[], &[(PropId::Href, "#s")]));
+        }
+        let svg = svg(&mut d, &body);
+        let k = d.kernel(&[svg], 100.0);
+        let started = std::time::Instant::now();
+        let s = resolve(&k, svg);
+        assert_eq!(s.over, Some(Limit::Expansion), "clipped={clipped}");
+        assert!(s.items.is_empty(), "clipped={clipped}");
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "clipped={clipped}: {:?}",
+            started.elapsed()
+        );
+    }
+
+    // A `clipPath` full of non-rendering children referenced by many shapes stops too.
+    let mut d = Doc::new();
+    let defs = d.node(SvgDefs, &[], &[]);
+    let clip = d.node(SvgClipPath, &[], &[(PropId::Id, "c")]);
+    let clip_children: Vec<u32> = (0..2_000).map(|_| d.node(SvgDefs, &[], &[])).collect();
+    d.children(clip, &clip_children);
+    d.children(defs, &[clip]);
+    let mut body = vec![defs];
+    for _ in 0..2_000 {
+        body.push(d.node(
+            SvgRect,
+            &[
+                (StyleId::Width, "10"),
+                (StyleId::Height, "10"),
+                (StyleId::ClipPath, "url(#c)"),
+            ],
+            &[],
+        ));
+    }
+    let svg = svg(&mut d, &body);
+    let k = d.kernel(&[svg], 100.0);
+    let started = std::time::Instant::now();
+    let s = resolve(&k, svg);
+    assert_eq!(s.over, Some(Limit::Expansion));
+    assert!(s.items.is_empty());
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}

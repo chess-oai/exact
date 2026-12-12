@@ -42,6 +42,8 @@
 #[cfg(windows)]
 pub(super) use imp::Desktop;
 
+mod pointer;
+
 /// `aria-keyshortcuts` modifier names and their `MOD_*` bits.
 const MODIFIERS: [(&str, u32); 4] = [("Alt", 1), ("Control", 2), ("Shift", 4), ("Meta", 8)];
 
@@ -255,6 +257,8 @@ mod imp {
         watchers: Watchers,
         /// Whether the thread that waits on the keyboard's key has started.
         watching: Cell<bool>,
+        /// Process-wide listen-only outside pointer observer (`globalPointer`).
+        pointer: RefCell<super::pointer::PointerObserver>,
     }
 
     fn wide(s: &str) -> Vec<u16> {
@@ -428,6 +432,7 @@ mod imp {
                 wake: RefCell::new(None),
                 watchers: Arc::default(),
                 watching: Cell::new(false),
+                pointer: RefCell::default(),
             });
             desktop
                 .listener
@@ -653,6 +658,18 @@ mod imp {
             self.register(keys, atom, false)?;
             unsafe { UnregisterHotKey(self.listener(), atom) };
             Ok(())
+        }
+
+        fn start_global_pointer(
+            &self,
+            session: &str,
+            on_edge: Box<dyn Fn(exact_painted::desktop::PointerEdge) + Send + Sync>,
+        ) -> bool {
+            self.pointer.borrow_mut().start(session, on_edge)
+        }
+
+        fn stop_global_pointer(&self, session: &str) {
+            self.pointer.borrow_mut().stop(session);
         }
 
         fn attention(&self, critical: bool, count: Option<u32>) -> Result<(), String> {

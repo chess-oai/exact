@@ -44,7 +44,7 @@ pub fn reply(outcome: &Outcome) -> Result<String, (u16, String)> {
 /// Rust source has no page origin to form `/.exact/auth/callback` from yet,
 /// so there it is unavailable.
 pub fn callback(store: &Store, grants: &str) -> Result<String, DataError> {
-    store.observe_external_read();
+    store.observe_fact();
     if cfg!(target_arch = "wasm32") {
         return Err(DataError::Unavailable(
             "authCallback: a Rust source on the web cannot name its callback yet (LLP 1069.006)"
@@ -86,5 +86,6 @@ mod tests {
         let grants = "auth.callback https://x.test/.exact/auth/callback\nauth.callback x.app:/cb";
         assert_eq!(callback(&store, grants).unwrap(), "x.app:/cb");
         assert_eq!(store.reads(), 1, "the carrier is the device's fact");
+        assert_eq!(store.fact_reads(), 1);
     }
 }

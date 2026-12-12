@@ -16,6 +16,7 @@ shape Viewport
 component KeyboardResizeScreen
   props
     routeKey: string
+    autoEdit: bool
   state note = ""
   action write(value: string)
     note = value
@@ -40,8 +41,8 @@ component KeyboardResizeScreen
       column id="sa-resize-probe" position="absolute" inset=0 -exact-safe-area-ignore="container keyboard" pointer-events="none" aria-hidden=true testId="sa-resize-probe"
       scroll id="sa-resize-scroll" flex=1 min-height=0 testId="sa-resize-scroll"
         column padding=12 gap=6
-          text "Type in the field to raise the keyboard. The route's content then ends at the keys' top, and each column below ends where its words say; the document keeps its height."
-          input value=note input=write placeholder="Type here" aria-label="Field" testId="sa-resize-field"
+          text "With the keyboard open, the route ends at its top and the document keeps its height. The columns show how ignoring an inset changes their position."
+          input value=note input=write autofocus=autoEdit placeholder="Type here" aria-label="Field" testId="sa-resize-field"
           Readout(label="exactViewport(): the document", value=`${pt(viewport.width)}×${pt(viewport.height)}`, expected="the same with the keys up", ok=true, testId="sa-resize-viewport")
           Readout(label="The content root's bottom", value=pt(bottomEdge(root)), expected=(native ? (up ? `${pt(keysTop)}, the keys' top` : `${pt(safeBottom)}, the safe area's bottom`) : ""), ok=(native ? near(bottomEdge(root), up ? keysTop : safeBottom) : true), testId="sa-resize-content")
           Readout(label="The columns' bottoms: neither, the safe area, the keyboard, both", value=`${pt(bottomEdge(neither))} ${pt(bottomEdge(container))} ${pt(bottomEdge(keyboard))} ${pt(bottomEdge(both))}`, expected=(native ? (up ? `${pt(keysTop)} ${pt(keysTop)} ${pt(safeBottom)} ${pt(allocation.height)}` : `${pt(safeBottom)} ${pt(allocation.height)} ${pt(safeBottom)} ${pt(allocation.height)}`) : ""), ok=(native ? (up ? near(bottomEdge(neither), keysTop) and near(bottomEdge(container), keysTop) and near(bottomEdge(keyboard), safeBottom) and near(bottomEdge(both), allocation.height) : near(bottomEdge(neither), safeBottom) and near(bottomEdge(container), allocation.height) and near(bottomEdge(keyboard), safeBottom) and near(bottomEdge(both), allocation.height)) : true), testId="sa-resize-columns")

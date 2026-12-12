@@ -30,6 +30,14 @@ public struct SessionFacts {
     public let timeZone: String
     public let seed: UInt64
 
+    /// Whole Unix milliseconds at `clock == 0` (LLP 1027.000.000 D1).
+    /// Rounds to the nearest millisecond so `Date(timeIntervalSince1970: ms / 1000)`
+    /// round-trips without losing a millisecond to `Date`'s reference-date offset.
+    package static func wholeEpochAtZero(date: Date, clock: Double) -> Double {
+        let ms = (date.timeIntervalSince1970 * 1000 - clock).rounded()
+        return ms == 0 ? 0 : ms
+    }
+
     public init(displayScale: Double, preferences: Preferences,
                 rootFontSize: Double = Double(defaultRootFontSize),
                 date: Date = Date(), clock: Double = 0, timeZone: TimeZone = .current,
@@ -39,7 +47,7 @@ public struct SessionFacts {
                 textResidencyBytes: Int = 2 * 1024 * 1024) {
         self.textResidencyBytes = max(0, textResidencyBytes)
         self.rootFontSize = rootFontSize; self.displayScale = displayScale; self.preferences = preferences
-        epochAtZero = date.timeIntervalSince1970 * 1000 - clock
+        epochAtZero = Self.wholeEpochAtZero(date: date, clock: clock)
         utcOffset = Double(timeZone.secondsFromGMT(for: date)) / 60
         self.locale = locale; self.formatLocale = formatLocale; self.timeZone = timeZone.identifier; self.seed = seed
     }

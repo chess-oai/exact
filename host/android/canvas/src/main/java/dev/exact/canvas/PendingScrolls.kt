@@ -35,8 +35,9 @@ internal class PendingScrolls {
     private var seqs = IntArray(8)
     /** The [Owner] step that takes each entry (ascending): a step's driver scrolls are one, clamped once. */
     private var steps = IntArray(8)
-    /** A finger move's scroller; unused for a driver's, whose scroller is the feed ([resolve]). */
+    /** A finger move's scroller and revision; unused for a driver's, whose scroller is the feed ([resolve]). */
     private var targets = IntArray(8)
+    private var revs = IntArray(8)
     private var dxs = FloatArray(8)
     private var dys = FloatArray(8)
     /** Each entry's device pixels a point as the reader sent it, which exact2 divides its pixels by. */
@@ -62,15 +63,16 @@ internal class PendingScrolls {
      * were sent at, NaN if they were not all sent at one or a clamp took any. */
     private val walked = FloatArray(3)
 
-    /** A finger's move of scroller [id] by ([dx], [dy]) device pixels at [scale], the main thread's [seq]th, in
-     * [Owner] step [step]. */
-    fun finger(seq: Int, step: Int, id: Int, dx: Float, dy: Float, scale: Float) = add(seq, step, id, dx, dy, scale, false)
+    /** A finger's move of scroller [id] at revision [rev] by ([dx], [dy]) device pixels at [scale], the main thread's
+     * [seq]th, in [Owner] step [step]. */
+    fun finger(seq: Int, step: Int, id: Int, dx: Float, dy: Float, scale: Float, rev: Int = 0) =
+        add(seq, step, id, dx, dy, scale, false, rev)
 
     /** A driver's scroll of the feed by [dy] device pixels at [scale], the main thread's [seq]th, in [Owner] step
      * [step]. */
-    fun driver(seq: Int, step: Int, dy: Float, scale: Float) = add(seq, step, 0, 0f, dy, scale, true)
+    fun driver(seq: Int, step: Int, dy: Float, scale: Float) = add(seq, step, 0, 0f, dy, scale, true, 0)
 
-    private fun add(seq: Int, step: Int, target: Int, dx: Float, dy: Float, scale: Float, driver: Boolean) {
+    private fun add(seq: Int, step: Int, target: Int, dx: Float, dy: Float, scale: Float, driver: Boolean, rev: Int) {
         require(dx.isFinite() && dy.isFinite()) { "non-finite pending scroll ($dx, $dy)" }
         require(scale.isFinite() && scale > 0f) { "scroll $seq sent at scale $scale" }
         require(size == 0 || seqs[size - 1] < seq) { "scroll $seq sent after scroll ${seqs[size - 1]}" }
@@ -84,6 +86,7 @@ internal class PendingScrolls {
             seqs = seqs.copyOf(next)
             steps = steps.copyOf(next)
             targets = targets.copyOf(next)
+            revs = revs.copyOf(next)
             dxs = dxs.copyOf(next)
             dys = dys.copyOf(next)
             scales = scales.copyOf(next)
@@ -93,6 +96,7 @@ internal class PendingScrolls {
         seqs[size] = seq
         steps[size] = step
         targets[size] = target
+        revs[size] = rev
         dxs[size] = dx
         dys[size] = dy
         scales[size] = scale
@@ -139,7 +143,7 @@ internal class PendingScrolls {
         for (k in 0 until size) {
             if (!drivers[k] && targets[k] == id) continue
             if (out != k) {
-                seqs[out] = seqs[k]; steps[out] = steps[k]; targets[out] = targets[k]
+                seqs[out] = seqs[k]; steps[out] = steps[k]; targets[out] = targets[k]; revs[out] = revs[k]
                 dxs[out] = dxs[k]; dys[out] = dys[k]; scales[out] = scales[k]; drivers[out] = drivers[k]
             }
             out++
@@ -370,22 +374,42 @@ internal class PendingScrolls {
         var k = 0
         while (k < size) {
             val end = stepEnd(k)
-            // Summed in the order the owner sums them, so the float is the one it scrolls by, at the step's scale.
+            // Summed in the order the owner sums them ([mergedMoves] for finger runs, one sum for drivers), so the
+            // float is the one exact2 scrolls by at the step's scale.
             var driven = 0f
             var drivenAt = 0f
-            for (j in k until end) {
-                if (resolved[j] != id) continue
+            var j = k
+            while (j < end) {
                 if (drivers[j]) {
-                    if (!sideways) { driven += dys[j]; drivenAt = scales[j] }
+                    if (resolved[j] == id && !sideways) { driven += dys[j]; drivenAt = scales[j] }
+                    j++
                     continue
                 }
-                val d = if (sideways) dxs[j] else dys[j]
+                val mid = targets[j]
+                val mrev = revs[j]
+                val mscale = scales[j]
+                var rdx = dxs[j]
+                var rdy = dys[j]
+                j++
+                while (j < end) {
+                    if (drivers[j]) {
+                        if (resolved[j] == id && !sideways) { driven += dys[j]; drivenAt = scales[j] }
+                        j++
+                        continue
+                    }
+                    if (targets[j] != mid || revs[j] != mrev || turns(rdx, dxs[j]) || turns(rdy, dys[j])) break
+                    rdx += dxs[j]
+                    rdy += dys[j]
+                    j++
+                }
+                if (mid != id) continue
+                val d = if (sideways) rdx else rdy
                 if (d == 0f) continue
                 travel += d
-                val raw = at + d / scales[j]
+                val raw = at + d / mscale
                 at = raw.coerceIn(min, max)
                 if (at != raw) clamped = true
-                sent = if (sent == 0f || sent == scales[j]) scales[j] else Float.NaN
+                sent = if (sent == 0f || sent == mscale) mscale else Float.NaN
             }
             if (driven != 0f) {
                 travel += driven
@@ -592,20 +616,40 @@ internal class PendingScrolls {
         require(scale > 0f) { "scroll at scale $scale" }
         var n = 0
         while (n < size && seqs[n] <= pubSeq) n++
-        for (k in 0 until n) {
-            val to = targets[k]
-            if (drivers[k] || to == 0) continue
-            applyDelta(to, true, dxs[k], scales[k], scale)
-            val accX = applied[0]; val drawnX = applied[1]
-            applyDelta(to, false, dys[k], scales[k], scale)
-            layers.scrolled(to, accX, applied[0], scales[k])
-            baseShift?.shift(to, drawnX, applied[1])
+        var k = 0
+        while (k < n) {
+            val end = minOf(stepEnd(k), n)
+            var j = k
+            while (j < end) {
+                if (drivers[j]) { j++; continue }
+                val to = targets[j]
+                val rev = revs[j]
+                val sent = scales[j]
+                var rdx = dxs[j]
+                var rdy = dys[j]
+                j++
+                while (j < end) {
+                    if (drivers[j]) { j++; continue }
+                    if (targets[j] != to || revs[j] != rev || turns(rdx, dxs[j]) || turns(rdy, dys[j])) break
+                    rdx += dxs[j]
+                    rdy += dys[j]
+                    j++
+                }
+                if (to == 0) continue
+                applyDelta(to, true, rdx, sent, scale)
+                val accX = applied[0]; val drawnX = applied[1]
+                applyDelta(to, false, rdy, sent, scale)
+                layers.scrolled(to, accX, applied[0], sent)
+                baseShift?.shift(to, drawnX, applied[1])
+            }
+            k = end
         }
         val left = size - n
         if (left > 0 && n > 0) {
             System.arraycopy(seqs, n, seqs, 0, left)
             System.arraycopy(steps, n, steps, 0, left)
             System.arraycopy(targets, n, targets, 0, left)
+            System.arraycopy(revs, n, revs, 0, left)
             System.arraycopy(dxs, n, dxs, 0, left)
             System.arraycopy(dys, n, dys, 0, left)
             System.arraycopy(scales, n, scales, 0, left)

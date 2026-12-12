@@ -6,7 +6,7 @@
 // on the web.
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchExpectation, runTests } from './agent-test.mjs';
@@ -14,6 +14,7 @@ import { evaluateFetchExpectation } from './agent-launch-facts.mjs';
 import { cargoEnvironment, linuxBinary, linuxBuild, resolveApp } from './app.mjs';
 import { engineTests } from './coverage.mjs';
 import { createApp } from '../game/new.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 const engineTest = await engineTests(['chromium']);
 const url = 'https://api.example.test/v1/items';

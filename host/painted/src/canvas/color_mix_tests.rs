@@ -243,8 +243,72 @@ fn issue_3188_seven_boxes_paint_on_painted_host_and_android_stream() {
     }
 }
 
-/// A mixed gradient stop emits `rgb()` while keeping `in oklab` on a gradient
-/// without an explicit `in`: default interpolation matches Chromium's
+/// #3188's card: a cover's colour from data mixed 9% into the design's
+/// `surface`, painted in each scheme by the CPU raster and in Android's
+/// Canvas stream.
+#[test]
+fn a_token_in_a_bound_mix_paints_in_each_scheme() {
+    let dir = crate::TestDir::new("exact-painted-token-mix");
+    std::fs::write(
+        dir.join("app.forma"),
+        "forma t\n\ntheme\n  surface = light-dark(#ffffff, #1c1c1e)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.contract"),
+        "component App\n  state tint = \"#5a6a6f\"\n  view\n    main width=\"100%\" height=\"100%\" background-color=\"#808080\"\n      box height=48 testId=\"card\" background-color=`color-mix(in srgb, ${tint} 9%, surface)`\n",
+    )
+    .unwrap();
+    let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+    let bytes = contract::bake(plan, ()).unwrap().encode();
+    let (mut p, error) = Presenter::boot_with(
+        &bytes,
+        (),
+        (320.0, 640.0),
+        1.0,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    assert!(
+        !p.host().runner().journal().any(|l| l.contains("invalid")),
+        "the mix is made"
+    );
+    let card = {
+        let k = p.host().kernel();
+        k.laid_out_frame(k.find_by_test_id("card")[0]).unwrap().0
+    };
+    // 9% of #5a6a6f over #ffffff, and over #1c1c1e.
+    let schemes = [(false, (240, 242, 242)), (true, (34, 35, 37))];
+    for (dark, want) in schemes {
+        p.set_system_scheme(dark);
+        let frame = p.frame();
+        let c = frame
+            .pixel(
+                (card.x + card.width / 2.0) as u32,
+                (card.y + card.height / 2.0) as u32,
+            )
+            .unwrap();
+        let got = (c.red(), c.green(), c.blue());
+        assert!(close_rgb(got, want, 1), "CPU dark={dark}: {got:?}");
+    }
+    for (dark, want) in schemes {
+        p.set_system_scheme(dark);
+        let RecordedFrame { fills, .. } = record_android_frame(&mut p);
+        let (_, colour) = fills
+            .iter()
+            .find(|(rect, _)| same_rect(*rect, card))
+            .unwrap_or_else(|| panic!("no RRECT for the card dark={dark}: {fills:#x?}"));
+        assert!(
+            near_argb(*colour, want, 1),
+            "Android dark={dark}: {colour:#x}"
+        );
+    }
+}
+
+/// A mixed gradient stop is a modern colour, so a gradient without an
+/// explicit `in` interpolates in Oklab: its midpoint matches Chromium's
 /// `(140, 83, 162)` Oklab midpoint, explicit `in srgb` keeps `(127, 0, 128)`,
 /// a single-arm `light-dark()` keeps the legacy arm in sRGB `(127, 0, 127)`
 /// while mixing the other arm in Oklab `(140, 83, 162)`, and an equal mix of
@@ -383,38 +447,39 @@ fn mixed_gradient_stop_interpolates_in_oklab_matching_chromium() {
     }
 }
 
-/// Every refused `color-mix()` form outside `in srgb` over two opaque sRGB
-/// colours summing to at least 100% still logs its `invalid` line and leaves
-/// the box unpainted on the painted host.
+/// A `color-mix()` the runner makes paints its box; one it does not logs
+/// its `invalid` line, which says why for a platform colour, and leaves the
+/// box unpainted on the painted host.
 #[test]
-fn refused_mix_forms_journal_on_painted_host() {
-    let refused = [
+fn run_time_mixes_paint_or_journal_on_painted_host() {
+    let made = [
         "color-mix(#5a6a6f, #ffffff)",
         "color-mix(in oklab, #5a6a6f, #ffffff)",
         "color-mix(in srgb-linear, #5a6a6f, #ffffff)",
-        "color-mix(in srgb shorter hue, #5a6a6f, #ffffff)",
+        "color-mix(in hsl longer hue, #5a6a6f, #ffffff)",
         "color-mix(in srgb, #5a6a6f80, #ffffff)",
-        "color-mix(in srgb, rgb(0 0 0 / 50%), #ffffff)",
         "color-mix(in srgb, #5a6a6f, transparent)",
         "color-mix(in srgb, hsl(0 100% 50%), #ffffff)",
-        "color-mix(in srgb, hwb(0 0% 0%), #ffffff)",
-        "color-mix(in srgb, color(srgb 1 0 0), #ffffff)",
-        "color-mix(in srgb, rgb(none 0 0), #ffffff)",
         "color-mix(in srgb, color-mix(in srgb, #5a6a6f, #ffffff), #000000)",
-        "color-mix(in srgb, #5a6a6f 9%, surface)",
-        "color-mix(in srgb, #5a6a6f 9%, -exact-label)",
-        "color-mix(in srgb, #5a6a6f 9%, AccentColor)",
-        "color-mix(in srgb, #5a6a6f 9%, currentcolor)",
         "color-mix(in srgb, #5a6a6f 9%, light-dark(#ffffff, #000000))",
-        "color-mix(in srgb, #5a6a6f calc(30%), #ffffff)",
         "color-mix(in srgb, #5a6a6f /* tint */ 30%, #ffffff)",
         "color-mix(in srgb, #5a6a6f, #ffffff, #000000)",
-        "color-mix(in srgb, #5a6a6f 101%, #ffffff)",
         "color-mix(in srgb, #5a6a6f 30%, #ffffff 30%)",
-        "color-mix(in s\\72 gb, #5a6a6f, #ffffff)",
+    ];
+    let refused = [
+        ("color-mix(in srgb shorter hue, #5a6a6f, #ffffff)", false),
+        ("color-mix(in srgb, rgb(none 0 0), #ffffff)", false),
+        ("color-mix(in srgb, #5a6a6f 9%, surface)", false),
+        ("color-mix(in srgb, #5a6a6f 9%, -exact-label)", true),
+        ("color-mix(in srgb, #5a6a6f 9%, AccentColor)", true),
+        ("color-mix(in srgb, #5a6a6f 9%, currentcolor)", false),
+        ("color-mix(in srgb, #5a6a6f calc(30%), #ffffff)", false),
+        ("color-mix(in srgb, #5a6a6f 101%, #ffffff)", false),
+        ("color-mix(in s\\72 gb, #5a6a6f, #ffffff)", false),
     ];
     let mut source = "component App\n  state tint = \"#5a6a6f\"\n  state white = \"#ffffff\"\n  view\n    main width=\"100%\" height=\"100%\" background-color=\"#ffffff\"\n      column\n".to_string();
-    for (i, text) in refused.iter().enumerate() {
+    let texts = made.iter().chain(refused.iter().map(|(t, _)| t));
+    for (i, text) in texts.enumerate() {
         let bound = text
             .replace('\\', "\\\\")
             .replace("#5a6a6f", "${tint}")
@@ -423,6 +488,11 @@ fn refused_mix_forms_journal_on_painted_host() {
     }
     let mut p = boot(&source);
     let k = p.host().kernel();
+    let id = |i: usize| {
+        k.node_by_key(k.find_by_test_id(&format!("r{i}"))[0])
+            .unwrap()
+            .id
+    };
     let lines: Vec<String> = p
         .host()
         .runner()
@@ -433,24 +503,26 @@ fn refused_mix_forms_journal_on_painted_host() {
     let want: Vec<String> = refused
         .iter()
         .enumerate()
-        .map(|(i, text)| {
-            let id = k
-                .node_by_key(k.find_by_test_id(&format!("r{i}"))[0])
-                .unwrap()
-                .id;
+        .map(|(i, (text, platform))| {
             let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("t=0 view {id}: invalid background-color value \"{escaped}\"; unset")
+            let why = match platform {
+                true => format!("{}: ", exact_kernel::style::color_mix::PLATFORM_OPERAND),
+                false => String::new(),
+            };
+            let id = id(made.len() + i);
+            format!("t=0 {why}view {id}: invalid background-color value \"{escaped}\"; unset")
         })
         .collect();
     assert_eq!(lines, want);
     let frame = p.frame();
-    for i in 0..refused.len() {
+    for i in 0..made.len() + refused.len() {
         let k = p.host().kernel();
         let key = k.find_by_test_id(&format!("r{i}"))[0];
         let r = k.laid_out_frame(key).unwrap().0;
         let c = frame
             .pixel((r.x + r.width / 2.0) as u32, (r.y + r.height / 2.0) as u32)
             .unwrap();
-        assert_eq!((c.red(), c.green(), c.blue()), (255, 255, 255), "r{i}");
+        let white = (c.red(), c.green(), c.blue()) == (255, 255, 255);
+        assert_eq!(white, i >= made.len(), "r{i}");
     }
 }

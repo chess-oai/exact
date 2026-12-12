@@ -448,7 +448,12 @@ impl<D: DataSource> Runner<D> {
                 if hide {
                     match self.wake_page(true) {
                         Ok(receipt) => receipts.extend(receipt),
-                        Err(e) => return (receipts, Some(e)),
+                        Err(e) => {
+                            if let Some(wake) = self.wakes.current.as_mut() {
+                                wake.hid = false;
+                            }
+                            return (receipts, Some(e));
+                        }
                     }
                 }
             }

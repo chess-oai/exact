@@ -8,7 +8,7 @@ impl Lowerer<'_> {
     pub(super) fn declare_fonts(
         &mut self,
         file: &File,
-        asset_root: Option<&Path>,
+        roots: Roots<'_>,
     ) -> Result<(), LowerError> {
         const GENERICS: &[(&str, u32)] = &[
             ("system-ui", 0),
@@ -25,21 +25,23 @@ impl Lowerer<'_> {
                 .iter()
                 .map(|(name, id)| ((*name).to_string(), StacksId(*id))),
         );
-        let root = if file.fonts.is_empty() {
-            None
+        let (root, real_root) = if file.fonts.is_empty() {
+            (None, None)
         } else {
-            let Some(root) = asset_root else {
+            let Some(root) = roots.assets else {
                 return err(
                     "lower-font-path",
                     "a font source is relative to its app directory; compile this source with `compile_path`",
                     file.fonts[0].span,
                 );
             };
-            Some(root.canonicalize().map_err(|e| LowerError {
+            let root = root.canonicalize().map_err(|e| LowerError {
                 id: "lower-font-unreadable",
                 message: format!("font asset root `{}` is unreadable: {e}", root.display()),
                 span: file.fonts[0].span,
-            })?)
+            })?;
+            let real_root = roots.assets_real.and_then(|r| r.canonicalize().ok());
+            (Some(root), real_root)
         };
         for font in &file.fonts {
             // `-apple-system` unquoted is the system face, as a generic is.
@@ -80,22 +82,14 @@ impl Lowerer<'_> {
                     );
                 }
                 let source = Path::new(&face.source);
-                let lower = face.source.to_ascii_lowercase();
-                if lower.ends_with(".woff2") {
-                    return err(
-                        "lower-font-format",
-                        format!("`{}` is WOFF2; v1 font sources are TTF or OTF", face.source),
-                        face.span,
-                    );
-                }
                 let extension = source
                     .extension()
                     .and_then(|x| x.to_str())
                     .map(str::to_ascii_lowercase);
-                if !matches!(extension.as_deref(), Some("ttf" | "otf")) {
+                if !matches!(extension.as_deref(), Some("ttf" | "otf" | "woff2")) {
                     return err(
                         "lower-font-format",
-                        format!("`{}` is not a TTF or OTF source", face.source),
+                        format!("`{}` is not a TTF, OTF or WOFF2 source", face.source),
                         face.span,
                     );
                 }
@@ -142,28 +136,62 @@ impl Lowerer<'_> {
                     );
                 }
                 let root = root.as_ref().expect("fonts have an asset root");
-                let full = root.join(source);
-                let canonical = full.canonicalize().map_err(|e| LowerError {
+                let (full, canonical) = crate::icons::resolve_asset_file(
+                    root,
+                    real_root.as_deref(),
+                    source,
+                )
+                .map_err(|e| match e {
+                    crate::icons::AssetFileError::Io(e) => LowerError {
+                        id: "lower-font-unreadable",
+                        message: format!("font source `{}` is unreadable: {e}", face.source),
+                        span: face.span,
+                    },
+                    crate::icons::AssetFileError::Outside => LowerError {
+                        id: "lower-font-unreadable",
+                        message: format!(
+                            "font source `{}` is unreadable under the app directory",
+                            face.source
+                        ),
+                        span: face.span,
+                    },
+                })?;
+                let bytes = std::fs::read(&canonical).map_err(|e| LowerError {
                     id: "lower-font-unreadable",
                     message: format!("font source `{}` is unreadable: {e}", face.source),
                     span: face.span,
                 })?;
-                if !canonical.starts_with(root) || std::fs::File::open(&canonical).is_err() {
+                // A file that is not one font is refused here rather than
+                // left for a native host to fall back from (LLP 1019 D5).
+                let sfnt = exact_woff2::sfnt(&bytes).map_err(|e| LowerError {
+                    id: "lower-font-format",
+                    message: format!("font source `{}` is refused: {e}", face.source),
+                    span: face.span,
+                })?;
+                // The name says the format, so the plan says what a native
+                // binary must decode (`fontFormats`) and the web's preload
+                // and served type are true.
+                let woff2 = exact_woff2::is_woff2(&bytes);
+                if woff2 != (extension.as_deref() == Some("woff2")) {
+                    let (is, named) = if woff2 {
+                        ("a WOFF2 file", "`.woff2`")
+                    } else {
+                        ("a TrueType or OpenType font", "`.ttf` or `.otf`")
+                    };
                     return err(
-                        "lower-font-unreadable",
+                        "lower-font-format",
                         format!(
-                            "font source `{}` is unreadable under the app directory",
+                            "font source `{}` is refused: it is {is}, so its name must end in {named}",
                             face.source
                         ),
                         face.span,
                     );
                 }
                 // `@font-face`'s `auto` descriptors are the file's own
-                // ranges: a static face is normal width at 400.
-                let axes = std::fs::read(&canonical)
-                    .map(|bytes| crate::font_axes::read(&bytes))
-                    .unwrap_or_default();
-                // (Unread, it is recorded as no length any file has, so the
+                // ranges, a WOFF2 file's those of the font it compresses: a
+                // static face is normal width at 400.
+                let axes = crate::font_axes::read(&sfnt);
+                // (Without metadata, it is recorded as no length any file has, so the
                 // write check never trusts its faces: Grok's D1 round 3.)
                 if face.weight.is_none() {
                     let m = std::fs::metadata(&canonical).ok();

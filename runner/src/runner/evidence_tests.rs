@@ -681,7 +681,7 @@ fn window_only_evidence_matches_origin_main_over_every_cause_operation() {
         (Event::Pointerup(pointer("mouse")), false),
         (Event::Input("a".into()), false),
         (Event::Change("a".into()), false),
-        (Event::Load, false),
+        (Event::Load(None), false),
         (Event::Message("hi".into()), false),
     ];
     for (ev, expects_input) in events {

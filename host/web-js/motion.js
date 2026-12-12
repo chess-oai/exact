@@ -53,9 +53,9 @@ export async function engine({ clock, wall, views, viewId, hooks, say, inflight 
   const held = view => [...holds.values()].includes(view);
   const ended = serial => { const view = holds.get(serial); holds.delete(serial); if (!held(view)) authored.delete(view); };
   // `[translate, scale, rotate, opacity, transition, velocity, height?, drag?]` as the plan binds them:
-  // translate is lengths in px, rem, and percentages of the box, CSS math included
-  // (`exact_motion::length`), rotate angle and axis; a value the row refuses
-  // is the row's initial one.
+  // translate is lengths in px, rem, viewport units, and percentages of the box,
+  // CSS math included (`exact_motion::length`), rotate angle and axis; a value
+  // the row refuses is the row's initial one.
   const num = (v, d) => { const n = typeof v === 'number' ? v : parseFloat(v); return Number.isFinite(n) ? n : d; };
   function pixelHeight(value) {
     if (typeof value === 'string') {
@@ -66,47 +66,84 @@ export async function engine({ clock, wall, views, viewId, hooks, say, inflight 
     return Number.isFinite(value) && value >= 0 && value <= 3.4028234663852886e38 ? Math.fround(value) : null;
   }
   const rootPx = () => readRootFontSize();
-  let lastRootPx = rootPx(), stopRem = null;
+  const vpDim = v => (Number.isFinite(v) && v >= 0 ? v : 0);
+  const vpSize = () => [vpDim(globalThis.innerWidth), vpDim(globalThis.innerHeight)];
+  let lastRootPx = rootPx(), [lastVpW, lastVpH] = vpSize(), stopRem = null, watchingVp = false;
   const notifyAgentMotion = () => {
     if (clock.agent) (globalThis.exact.onMotionUpdate ?? globalThis.exact.holdEarly)?.();
   };
-  const syncRootFontSize = () => {
-    const next = rootPx();
+  const syncEnv = () => {
+    const nextRoot = rootPx(), [nextW, nextH] = vpSize();
     let any = false;
-    for (const [id, n] of nodes) if (n.remArgs && n.remRoot !== next) { observe(id, n.remArgs, next); any = true; }
+    for (const [id, n] of nodes) {
+      if (!n.envFlags) continue;
+      const remMoved = (n.envFlags & 2) && n.envRoot !== nextRoot;
+      const vpMoved = (n.envFlags & 4) && (n.envW !== nextW || n.envH !== nextH);
+      if (remMoved || vpMoved) {
+        observe(id, n.envArgs, nextRoot, nextW, nextH);
+        any = true;
+      }
+    }
     if (any) {
       applyBatch(ops(lower()));
       notifyAgentMotion();
     }
-    if (next !== lastRootPx) {
-      lastRootPx = next;
+    if (nextRoot !== lastRootPx || nextW !== lastVpW || nextH !== lastVpH) {
+      lastRootPx = nextRoot;
+      lastVpW = nextW;
+      lastVpH = nextH;
       api.followTimelines();
     }
   };
   const watchRem = () => {
-    if (!stopRem) stopRem = watchRootFontSize(syncRootFontSize);
+    if (!stopRem) stopRem = watchRootFontSize(syncEnv);
   };
   const stopRemWatch = () => {
-    for (const n of nodes.values()) if (n.remArgs) return;
+    for (const n of nodes.values()) if (n.envFlags & 2) return;
     stopRem?.();
     stopRem = null;
   };
-  const observe = (id, args, resolvedRoot = null) => {
-    const [tr, scale, rotate, opacity, transition, velocity, height, drag] = args;
+  const watchVp = () => {
+    if (!watchingVp && typeof addEventListener === 'function') {
+      watchingVp = true;
+      addEventListener('resize', syncEnv);
+    }
+  };
+  const stopVpWatch = () => {
+    if (!watchingVp) return;
+    for (const n of nodes.values()) if (n.envFlags & 4) return;
+    watchingVp = false;
+    removeEventListener('resize', syncEnv);
+  };
+  const observe = (id, args, resolvedRoot = null, resolvedW = null, resolvedH = null) => {
     let n = nodes.get(id);
     if (!n) nodes.set(id, n = {});
     const rPx = resolvedRoot ?? rootPx();
-    const trKind = typeof tr === 'string' ? w.m_translate(put(tr), rPx) : 0;
+    const vpW = resolvedW ?? vpDim(globalThis.innerWidth);
+    const vpH = resolvedH ?? vpDim(globalThis.innerHeight);
+    let mediaFlag = 0;
+    const val = a => (typeof a === 'function' ? (mediaFlag = 4, a(vpW)) : a);
+    const tr = val(args[0]), scale = val(args[1]), rotate = val(args[2]), opacity = val(args[3]), transition = val(args[4]), velocity = val(args[5]), height = val(args[6]), drag = args[7];
+    const trKind = typeof tr === 'string' ? w.m_translate(put(tr), rPx, vpW, vpH) : 0;
     const [x, y, px, py] = trKind ? [0, 1, 2, 3].map(i => w.m_scratch(i)) : [0, 0, 0, 0];
-    if (trKind === 2) {
-      n.remArgs = args;
-      n.remRoot = rPx;
-      watchRem();
-    } else if (n.remArgs) {
-      n.remArgs = null;
-      n.remRoot = null;
-      stopRemWatch();
+    const prevFlags = n.envFlags ?? 0;
+    const envFlags = (trKind & 6) | mediaFlag;
+    n.envFlags = envFlags;
+    if (envFlags) {
+      n.envArgs = args;
+      n.envRoot = rPx;
+      n.envW = vpW;
+      n.envH = vpH;
+      if (envFlags & 2) watchRem();
+      if (envFlags & 4) watchVp();
+    } else if (prevFlags) {
+      n.envArgs = null;
+      n.envRoot = null;
+      n.envW = null;
+      n.envH = null;
     }
+    if ((prevFlags & 2) && !(envFlags & 2)) stopRemWatch();
+    if ((prevFlags & 4) && !(envFlags & 4)) stopVpWatch();
     const [sx, sy] = w.m_scale(put(String(scale ?? 1))) ? [w.m_scratch(0), w.m_scratch(1)] : [1, 1];
     if (n.transition !== transition) { n.transition = transition; if (!w.m_transitions(id, put(transition ?? '')) && transition) say(`motion: transition ${JSON.stringify(transition)} refused`); }
     if (height !== undefined || heights.has(id)) {
@@ -267,7 +304,7 @@ export async function engine({ clock, wall, views, viewId, hooks, say, inflight 
   const prevOnRoot = globalThis.exact.onRootFontSize;
   globalThis.exact.onRootFontSize = () => {
     prevOnRoot?.();
-    syncRootFontSize();
+    syncEnv();
   };
   // The tree this piece arrives after is followed now, not at the next
   // commit: a scroll or view timeline's name is handed to the browser
@@ -286,7 +323,7 @@ export async function engine({ clock, wall, views, viewId, hooks, say, inflight 
       handles.set(id, { el, target: null, published: undefined });
       api.attachHeightDrag(el, id, (t, g) => el.addEventListener(t, g));
     },
-    gone(id) { T.gone(id); A.gone(id); handles.delete(id); heights.delete(id); const hadRem = Boolean(nodes.get(id)?.remArgs); nodes.delete(id); if (hadRem) stopRemWatch(); authored.delete(id); for (const [k, v] of holds) if (v === id) holds.delete(k); w.m_remove(id); api.destroy(id); },
+    gone(id) { T.gone(id); A.gone(id); handles.delete(id); heights.delete(id); const prevFlags = nodes.get(id)?.envFlags ?? 0; nodes.delete(id); if (prevFlags & 2) stopRemWatch(); if (prevFlags & 4) stopVpWatch(); authored.delete(id); for (const [k, v] of holds) if (v === id) holds.delete(k); w.m_remove(id); api.destroy(id); },
     swipe(el) { if (el.$swiping) return; el.$swiping = true; const id = viewId(el); api.attachSwipe(el, id, (t, g) => el.addEventListener(t, g)); }, // once for `swiperight` and `swipeleft` both
     pan: { sample: (id, x, y, t, first) => w.m_pan_sample(id, first ? 1 : 0, x, y, t), velocity: (id, t) => (w.m_pan_release(id, t), [w.m_scratch(0), w.m_scratch(1)]) },
   };

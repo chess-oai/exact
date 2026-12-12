@@ -338,6 +338,7 @@ fn changing_day_during_initial_load_replaces_the_retired_read() {
             args: &args,
             fetch: request.fetch,
             continuation: request.continuation,
+            call: None,
         }],
     );
     assert!(matches!(

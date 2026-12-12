@@ -42,7 +42,7 @@ final class MetalCanvasView: NSView {
         if changed { resized() }
     }
     /// A canvas at rest draws again at its new size or scale; after a layout nothing else asks for a frame.
-    private func resized() { (superview as? NodeView)?.canvases?.session?.frames.requestCanvas() }
+    private func resized() { canvasMetalOwner?.canvases?.session?.frames.requestCanvas() }
 }
 
 /// Every canvas on one session's page and its surface in the module — the
@@ -447,16 +447,18 @@ final class CanvasesHost {
     /// what a canvas nested under a canvas painted through its surface paints
     /// into its ancestor's capture, since its Metal layer is not seen there.
     func readback(view: NodeView) -> NSBitmapImageRep? {
-        guard let e = live(view.id), let m = e.module, e.presentable, e.view === view, let metal = view.canvasMetal else { return nil }
-        let scale = CGFloat(metal.layer?.contentsScale ?? 2)
-        let w = Int((metal.bounds.width * scale).rounded()), h = Int((metal.bounds.height * scale).rounded())
-        guard w > 0, h > 0,
-              let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: w * 4, bitsPerPixel: 32)?.retagging(with: .sRGB),
+        guard let e = live(view.id), let m = e.module, e.presentable, e.view === view, let metal = view.canvasMetal,
+              metal.bounds.width > 0, metal.bounds.height > 0 else { return nil }
+        let scale = Float(metal.layer?.contentsScale ?? 2)
+        let drawScale = scale * m.effectiveRenderScale(e.id)
+        let w = max(1, Int((Float(metal.bounds.width) * drawScale).rounded()))
+        let h = max(1, Int((Float(metal.bounds.height) * drawScale).rounded()))
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: w * 4, bitsPerPixel: 32)?.retagging(with: .sRGB),
               let data = rep.bitmapData
         else { return nil }
         rep.size = metal.bounds.size
         let at = frameNow ?? session?.now() ?? 0
-        let r = m.readback(e.id, Float(metal.bounds.width), Float(metal.bounds.height), Float(scale), at, data, w * h * 4)
+        let r = m.readback(e.id, Float(metal.bounds.width), Float(metal.bounds.height), scale, at, data, w * h * 4)
         defer { messages(e) }
         e.readAt = at
         if r == 3 { rendered(e, 3); return nil }

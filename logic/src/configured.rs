@@ -30,12 +30,22 @@ macro_rules! configured {
             fn note_storage_changed(&mut self) {
                 $crate::exact_runner::DataSource::note_storage_changed(&mut self.0)
             }
+            fn sequence_advanced(&mut self, key: &str, order: &str) -> bool {
+                $crate::exact_runner::DataSource::sequence_advanced(&mut self.0, key, order)
+            }
             fn set_document_owner(&mut self, owner: u64) {
                 $crate::exact_runner::DataSource::set_document_owner(&mut self.0, owner)
             }
 
-            fn render_web(&mut self) {
-                $crate::exact_runner::DataSource::render_web(&mut self.0)
+            fn rendering_document(&self) -> bool {
+                $crate::exact_runner::DataSource::rendering_document(&self.0)
+            }
+
+            fn render_web(
+                &mut self,
+                render: Option<std::sync::Arc<$crate::exact_runner::RenderWeb>>,
+            ) {
+                $crate::exact_runner::DataSource::render_web(&mut self.0, render)
             }
 
             fn app_id(&self) -> &str {

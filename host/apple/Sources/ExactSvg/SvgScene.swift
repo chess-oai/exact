@@ -67,7 +67,7 @@ final class SvgScene {
     #endif
     /// An island caller renders the layers itself, without a second bitmap.
     var rasterizing = false
-    private var layers: [Int: CALayer] = [:]
+    var layers: [Int: CALayer] = [:]
     /// The transform pair around an element, by id.
     private var wrappers: [Int: (outer: CALayer, inner: CALayer)] = [:]
     /// The transform animations each wrapper plays, for the agent clock's re-seek.
@@ -75,9 +75,13 @@ final class SvgScene {
     private var wrapInstalled: [Int: [String: Int]] = [:]
     private var installed: [Int: [String: Int]] = [:]
     /// Each masked element's mask island, by the digest of what drew it.
-    private var islands: [Int: (key: Int, layer: CALayer)] = [:]
+    var islands: [Int: (key: Int, layer: CALayer)] = [:]
     /// Each filtered element's picture, by the digest of what drew it.
-    private var pictures: [Int: (key: Int, layer: CALayer)] = [:]
+    var pictures: [Int: (key: Int, layer: CALayer)] = [:]
+    /// Interactive SVG elements in document order and lookup by logical node id (LLP 1055.000 D17).
+    var interactive: [SvgInteractiveItem] = []
+    var interactiveByNode: [UInt32: Int] = [:]
+    let focusOverlay = SvgFocusOverlay()
     private var specs: [Int: [CssAnimation]] = [:]
     /// The view's device pixels per unit, for the parts drawn as pixels
     /// (`SvgHost.pixels`).
@@ -88,22 +92,39 @@ final class SvgScene {
     /// under an authored `accent-color`, LLP 1116.001 D2); nil on macOS.
     var tint: PlatformColor?
     /// For hit testing (LLP 1055.000 D17): each element layer's node and
-    /// parent element, whether it takes presses, whether hits pass it by.
-    private var node: [ObjectIdentifier: (uid: Int, node: UInt32)] = [:]
+    /// parent element, whether it takes presses or hover, whether hits pass
+    /// it by, and each hit-testable shape's or text run's computed CSS cursor.
+    var node: [ObjectIdentifier: (uid: Int, node: UInt32)] = [:]
     private var parentOf: [Int: Int] = [:]
     private var nodeOf: [Int: UInt32] = [:]
     private var pressable: Set<Int> = []
-    private var passes: Set<Int> = []
-    private var painted: [Int: (fill: Bool, stroke: Bool)] = [:]
+    private var hoverable: Set<Int> = []
+    private var hoverNodes: Set<UInt32> = []
+    var passes: Set<Int> = []
+    /// Container elements (`<g>`, `<use>`, nested `<svg>`) with `pointer-events: bounding-box`.
+    var groupBounds: Set<Int> = []
+    enum HitPaint {
+        case paints(fill: Bool, stroke: Bool)
+        case boundingBox
+        case localBoundingBox(rect: CGRect, inv: CGAffineTransform)
+        case emptyBoundingBox
+    }
+    private var cursorOf: [Int: String] = [:]
+    var textRuns: [ObjectIdentifier: (cursor: String, passes: Bool, cells: CGRect)] = [:]
+    private var cursors: Set<String> = []
+    var painted: [Int: HitPaint] = [:]
     /// A filter's unpainted content keeps its geometry and element ancestry
     /// for hits; the picture's pixels and region do not affect them (D17).
-    private var filterShapes: [Int: CALayer] = [:]
+    var filterShapes: [Int: CALayer] = [:]
     /// A system font where no presenter's fonts are known.
     static let systemFonts: SvgText.Fonts = { size, _, _, _ in CTFontCreateUIFontForLanguage(.system, size, nil) ?? CTFontCreateWithName("Helvetica" as CFString, size, nil) }
 
     /// The content box when the `svg` clips to it: an island over the cap
     /// renders only what can show there (`FilterExtent.extent`).
-    private var clipped: CGRect?
+    var clipped: CGRect?
+    /// Content box in `root`'s coordinates and cached hit-testable model-layer extent.
+    var sceneBox = CGRect.zero
+    private var hitExtent: CGRect?
 
     /// Drawn by a `CARenderer` (a live filter picture's sub-scene): the
     /// instant its next render draws at, which its held animations are placed
@@ -173,7 +194,7 @@ final class SvgScene {
 
     /// Lone drop shadows by element: the region's clip and the layer
     /// casting the shadow, which holds the element.
-    private var shadows: [Int: (clip: CALayer, cast: CALayer)] = [:]
+    var shadows: [Int: (clip: CALayer, cast: CALayer)] = [:]
 
     /// A filter that is one `feDropShadow` (or CSS `drop-shadow()`) of the
     /// element, as Core Animation's shadow says it: `shadowRadius` is the
@@ -192,7 +213,7 @@ final class SvgScene {
     private var drawnSimple: [Int: UInt64] = [:]
     private var hadComplexScene = false
     /// Plain `CAShapeLayer`s kept across `park()` so recycled rows with identical shapes skip `CGPath` and layer rebuilds.
-    private var recycledShapes: [(digest: Int?, simpleDigest: UInt64?, layer: CAShapeLayer, painted: (fill: Bool, stroke: Bool))] = []
+    private var recycledShapes: [(digest: Int?, simpleDigest: UInt64?, layer: CAShapeLayer, painted: HitPaint)] = []
 
     private static let lineCaps: [CAShapeLayerLineCap] = [.butt, .round, .square]
     private static let lineJoins: [CAShapeLayerLineJoin] = [.miter, .round, .bevel]
@@ -211,14 +232,17 @@ final class SvgScene {
     }
 
     private static let knownShapeKeys = [
-        "bl", "cap", "cl", "cs", "dash", "f", "fl", "h", "hp", "inv",
+        "bb", "bl", "cap", "cl", "cs", "dash", "f", "fl", "h", "hp", "inv",
         "iso", "join", "mk", "ml", "o", "p", "ph", "pn", "po", "pos",
         "rule", "s", "tf", "w",
     ]
 
+    private static let nonPaintKeys: Set<String> = ["a", "id", "n", "hv", "cu", "fc", "blh", "ti", "eid", "tid", "lb"]
+
     private func shapeDigest(_ e: [String: Any], dark: Bool, hitOnly: Bool) -> Int {
         var h = Hasher()
-        let ignored = (e["a"] != nil ? 1 : 0) + (e["id"] != nil ? 1 : 0) + (e["n"] != nil ? 1 : 0)
+        var ignored = 0
+        for k in Self.nonPaintKeys where e[k] != nil { ignored += 1 }
         var matched = 0
         for k in Self.knownShapeKeys {
             if let v = e[k] {
@@ -229,7 +253,7 @@ final class SvgScene {
         }
         if matched != e.count - ignored {
             h = Hasher()
-            for k in e.keys.sorted() where k != "a" && k != "id" && k != "n" { h.combine(k); CssAnimations.digest(e[k], into: &h) }
+            for k in e.keys.sorted() where !Self.nonPaintKeys.contains(k) { h.combine(k); CssAnimations.digest(e[k], into: &h) }
         }
         h.combine(dark); h.combine(scale); Self.hashTint(tint, into: &h); h.combine(hitOnly)
         return h.finalize()
@@ -259,7 +283,8 @@ final class SvgScene {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
         let box = nums(scene["box"])
-        clipped = scene["clip"] != nil && box.count == 4 ? CGRect(x: 0, y: 0, width: box[2], height: box[3]) : nil
+        sceneBox = box.count == 4 ? CGRect(x: 0, y: 0, width: box[2], height: box[3]) : .zero
+        clipped = scene["clip"] != nil && box.count == 4 ? sceneBox : nil
         let t = nums(scene["t"])
         root.isHidden = t.count != 6
         if t.count == 6 { content.sublayerTransform = CATransform3DMakeAffineTransform(CGAffineTransform(a: t[0], b: t[1], c: t[2], d: t[3], tx: t[4], ty: t[5])) }
@@ -269,16 +294,21 @@ final class SvgScene {
         synchronousFilters = rasterizing || (SvgBlend.requested(scene) && !unownedBlendMotion)
         blends.styles = [:]
         #endif
+        interactive.removeAll(keepingCapacity: true)
+        interactiveByNode.removeAll(keepingCapacity: true)
         var alive: Set<Int> = []
-        attach(scene["els"] as? [Any] ?? [], to: content, dark: dark, clock: clock, alive: &alive)
+        var seenInteractive: Set<UInt32> = []
+        attach(scene["els"] as? [Any] ?? [], to: content, dark: dark, clock: clock, alive: &alive, seenInteractive: &seenInteractive)
         for (id, layer) in layers where !alive.contains(id) {
+            if let subs = layer.sublayers { for sub in subs { textRuns.removeValue(forKey: ObjectIdentifier(sub)) } }
             layer.removeAllAnimations(); layer.removeFromSuperlayer()
             layers.removeValue(forKey: id); installed.removeValue(forKey: id); specs.removeValue(forKey: id); islands.removeValue(forKey: id); pictures.removeValue(forKey: id); forget(id); drawn.removeValue(forKey: id)
             if let pair = shadows.removeValue(forKey: id) { pair.clip.removeFromSuperlayer() }
             if let pair = wrappers.removeValue(forKey: id) { pair.outer.removeFromSuperlayer() }
             wrapSpecs.removeValue(forKey: id); wrapInstalled.removeValue(forKey: id)
             node.removeValue(forKey: ObjectIdentifier(layer)); parentOf.removeValue(forKey: id)
-            nodeOf.removeValue(forKey: id); pressable.remove(id); passes.remove(id)
+            nodeOf.removeValue(forKey: id); pressable.remove(id); hoverable.remove(id); passes.remove(id); groupBounds.remove(id)
+            cursorOf.removeValue(forKey: id)
             painted.removeValue(forKey: id)
             filterShapes.removeValue(forKey: id)?.removeFromSuperlayer()
         }
@@ -286,6 +316,8 @@ final class SvgScene {
             for entry in recycledShapes { entry.layer.removeFromSuperlayer() }
             recycledShapes.removeAll(keepingCapacity: true)
         }
+        refreshPointerSummary()
+        refreshFocusRing()
         #if os(iOS) || os(tvOS)
         if !rasterizing, blends.contains(content) {
             var h = Hasher()
@@ -317,7 +349,8 @@ final class SvgScene {
     func applySimple(_ scene: SimpleSvgScene, dark: Bool) {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        clipped = scene.clip ? CGRect(origin: .zero, size: scene.box.size) : nil
+        sceneBox = CGRect(origin: .zero, size: scene.box.size)
+        clipped = scene.clip ? sceneBox : nil
         if let view = scene.view {
             if root.isHidden { root.isHidden = false }
             let t = CATransform3DMakeAffineTransform(view)
@@ -342,10 +375,12 @@ final class SvgScene {
             wrappers.removeAll(keepingCapacity: true); wrapSpecs.removeAll(keepingCapacity: true); wrapInstalled.removeAll(keepingCapacity: true)
             for pair in shadows.values { pair.clip.removeFromSuperlayer() }
             shadows.removeAll(keepingCapacity: true)
+            if !textRuns.isEmpty { textRuns.removeAll(keepingCapacity: true) }
             for f in filterShapes.values { f.removeFromSuperlayer() }
             filterShapes.removeAll(keepingCapacity: true)
             islands.removeAll(keepingCapacity: true); pictures.removeAll(keepingCapacity: true)
             installed.removeAll(keepingCapacity: true); specs.removeAll(keepingCapacity: true)
+            groupBounds.removeAll(keepingCapacity: true)
         }
         var alive = Set<Int>(minimumCapacity: scene.shapes.count)
         var order: [CALayer] = []
@@ -357,7 +392,9 @@ final class SvgScene {
             parentOf[id] = nil
             nodeOf[id] = s.node
             if s.pressable { pressable.insert(id) } else { pressable.remove(id) }
+            if s.hoverable { hoverable.insert(id) } else { hoverable.remove(id) }
             if s.passes { passes.insert(id) } else { passes.remove(id) }
+            cursorOf[id] = "auto"
             let key = s.digest ^ darkSalt
             let shape: CAShapeLayer
             var needsDraw = true
@@ -374,7 +411,7 @@ final class SvgScene {
                         let reused = recycledShapes.remove(at: hit)
                         shape = reused.layer
                         drawnSimple[id] = key
-                        painted[id] = (s.hitFill, s.hitStroke)
+                        painted[id] = s.hitBounds ? .boundingBox : .paints(fill: s.hitFill, stroke: s.hitStroke)
                         needsDraw = false
                     } else {
                         let reused = recycledShapes.removeLast()
@@ -409,7 +446,7 @@ final class SvgScene {
                 if resetComplex { shape.removeAllAnimations() }
                 drawnSimple[id] = key
             }
-            painted[id] = (s.hitFill, s.hitStroke)
+            painted[id] = s.hitBounds ? .boundingBox : .paints(fill: s.hitFill, stroke: s.hitStroke)
             node[ObjectIdentifier(shape)] = (id, s.node)
             order.append(shape)
         }
@@ -418,7 +455,8 @@ final class SvgScene {
                 layer.removeAllAnimations(); layer.removeFromSuperlayer()
                 layers.removeValue(forKey: id); drawn.removeValue(forKey: id); drawnSimple.removeValue(forKey: id)
                 node.removeValue(forKey: ObjectIdentifier(layer)); parentOf.removeValue(forKey: id)
-                nodeOf.removeValue(forKey: id); pressable.remove(id); passes.remove(id)
+                nodeOf.removeValue(forKey: id); pressable.remove(id); hoverable.remove(id); passes.remove(id); groupBounds.remove(id)
+                cursorOf.removeValue(forKey: id)
                 painted.removeValue(forKey: id)
             }
         }
@@ -435,7 +473,179 @@ final class SvgScene {
             for layer in order { layer.removeFromSuperlayer() }
             for layer in order { content.addSublayer(layer) }
         }
+        recordSimpleInteractive(scene.shapes)
+        refreshPointerSummary()
+        refreshFocusRing()
         if resetComplex { root.applyColorRange(limit: nil, deep: true) }
+    }
+
+    private func refreshPointerSummary() {
+        hoverNodes.removeAll(keepingCapacity: true)
+        for uid in hoverable { if let id = nodeOf[uid] { hoverNodes.insert(id) } }
+        cursors.removeAll(keepingCapacity: true)
+        for (uid, name) in cursorOf where !passes.contains(uid) { cursors.insert(name) }
+        for run in textRuns.values where !run.passes { cursors.insert(run.cursor) }
+        var extent = paintedExtent(of: root)
+        if let clipped { extent = extent.intersection(clipped) }
+        if !extent.isNull, !extent.isEmpty,
+           extent.minX.isFinite, extent.minY.isFinite,
+           extent.maxX.isFinite, extent.maxY.isFinite {
+            hitExtent = extent
+        } else {
+            hitExtent = nil
+        }
+    }
+
+    var hasHover: Bool { !hoverable.isEmpty }
+    func containsHover(_ element: UInt32) -> Bool { hoverNodes.contains(element) }
+    func hasShapeCursor(rootCursor: String) -> Bool {
+        if cursors.contains(where: { $0 != rootCursor }) { return true }
+        // Unclipped overflow with a non-auto root cursor exceeds AppKit's bounds cursor rect.
+        guard clipped == nil, rootCursor != "auto" else { return false }
+        if let extent = hitExtent,
+           extent.minX < sceneBox.minX || extent.minY < sceneBox.minY
+            || extent.maxX > sceneBox.maxX || extent.maxY > sceneBox.maxY {
+            return true
+        }
+        return hasAnimatedHitOverflow()
+    }
+
+    private func hitRoot(at point: CGPoint) -> (uid: Int, cursor: String)? {
+        guard let host = root.superlayer else { return nil }
+        let p = SvgScene.convert(point, from: host, to: root)
+        if let clipped, !clipped.contains(p) { return nil }
+        return hit(root, p)
+    }
+
+    func hits(at point: CGPoint) -> Bool {
+        hitRoot(at: point) != nil
+    }
+
+    /// Hit-testable extent of this scene in its host layer's coordinates, or `nil` when empty.
+    func paintedBounds() -> CGRect? {
+        guard let host = root.superlayer else { return nil }
+        var extent = hitExtent ?? .null
+        if let animated = animatedHitExtent() { extent = extent.union(animated) }
+        guard !extent.isNull, !extent.isEmpty else { return nil }
+        return host.convert(extent, from: root)
+    }
+
+    static func strokeReach(_ shape: CAShapeLayer, lineWidth: CGFloat) -> CGFloat {
+        let miter = shape.lineJoin == .miter ? shape.miterLimit : 1
+        let cap: CGFloat = shape.lineCap == .square ? 2.squareRoot() : 1
+        return max(0, lineWidth) / 2 * max(1, miter, cap)
+    }
+
+    /// Model-layer hit-testable extent in `layer`'s coordinates (never mixes presentation and model trees).
+    private func paintedExtent(of layer: CALayer) -> CGRect {
+        if layer.isHidden { return .null }
+        let oid = ObjectIdentifier(layer)
+        let mine = node[oid]
+        if let mine, passes.contains(mine.uid) { return .null }
+        if let mine, let content = filterShapes[mine.uid] ?? shadows[mine.uid]?.cast {
+            let child = paintedExtent(of: content)
+            guard !child.isNull, !child.isEmpty else { return .null }
+            var mapped = layer.convert(child, from: content)
+            if layer.masksToBounds, !mapped.isNull { mapped = mapped.intersection(layer.bounds) }
+            return mapped
+        }
+        var rect = CGRect.null
+        if let shape = layer as? CAShapeLayer, let mine, let paint = painted[mine.uid] {
+            switch paint {
+            case .emptyBoundingBox, .paints(fill: false, stroke: false):
+                break
+            case .localBoundingBox(let local, let inv):
+                if !local.isNull, inv.a * inv.d - inv.b * inv.c != 0 {
+                    rect = rect.union(local.applying(inv.inverted()))
+                }
+            case .boundingBox:
+                if let path = shape.path, !path.isEmpty {
+                    let box = path.boundingBoxOfPath
+                    if !box.isNull { rect = rect.union(box) }
+                }
+            case .paints(_, let stroke):
+                if let path = shape.path, !path.isEmpty {
+                    var box = path.boundingBoxOfPath
+                    if !box.isNull {
+                        if stroke {
+                            let reach = Self.strokeReach(shape, lineWidth: shape.lineWidth)
+                            if reach > 0 { box = box.insetBy(dx: -reach, dy: -reach) }
+                        }
+                        rect = rect.union(box)
+                    }
+                }
+            }
+        }
+        if let run = textRuns[oid], !run.passes, !run.cells.isEmpty {
+            rect = rect.union(run.cells)
+        }
+        for sub in layer.sublayers ?? [] where sub !== layer.mask {
+            let child = paintedExtent(of: sub)
+            if !child.isNull, !child.isEmpty {
+                let mapped = layer.convert(child, from: sub)
+                if !mapped.isNull, !mapped.isEmpty { rect = rect.union(mapped) }
+            }
+        }
+        if let mine, groupBounds.contains(mine.uid) {
+            let box = objectBounds(of: layer, presented: false)
+            if !box.isNull { rect = rect.union(box) }
+        }
+        if layer.masksToBounds, !rect.isNull { rect = rect.intersection(layer.bounds) }
+        return rect
+    }
+
+    /// SVG 2 §8.10 object bounding box of all descendant elements in `layer`'s coordinates
+    /// (including `pointer-events: none` descendants, which still contribute to a container's bbox).
+    /// A box with no width or no height (a horizontal line's) still counts in a union.
+    func objectBounds(of layer: CALayer, presented: Bool) -> CGRect {
+        let shown = (presented && layer.hasHitAnimation) ? (layer.presentation() ?? layer) : layer
+        if shown.isHidden { return .null }
+        let oid = ObjectIdentifier(layer)
+        // A text run's box is its character cells, spaces included, not its glyph outlines.
+        if let run = textRuns[oid] { return run.cells.isEmpty ? .null : run.cells }
+        let mine = node[oid]
+        if let mine, let content = filterShapes[mine.uid] ?? shadows[mine.uid]?.cast {
+            let child = objectBounds(of: content, presented: presented)
+            guard !child.isNull else { return .null }
+            return presented ? Self.convertRect(child, from: content, to: layer) : layer.convert(child, from: content)
+        }
+        if let shape = layer as? CAShapeLayer {
+            let drawn = (shown as? CAShapeLayer) ?? shape
+            if let mine, case .localBoundingBox(let local, let inv) = painted[mine.uid] {
+                if !local.isNull, inv.a * inv.d - inv.b * inv.c != 0 {
+                    return local.applying(inv.inverted())
+                }
+                return .null
+            }
+            if let path = drawn.path, !path.isEmpty {
+                let box = path.boundingBoxOfPath
+                return box.isNull ? .null : box
+            }
+            return .null
+        }
+        var rect = CGRect.null
+        for sub in layer.sublayers ?? [] where sub !== layer.mask {
+            let child = objectBounds(of: sub, presented: presented)
+            if !child.isNull {
+                let mapped = presented ? Self.convertRect(child, from: sub, to: layer) : layer.convert(child, from: sub)
+                if !mapped.isNull { rect = rect.union(mapped) }
+            }
+        }
+        return rect
+    }
+
+    /// Whether any layer or clip mask in this scene currently carries a presented hit-geometry animation.
+    func hasPresentedHitAnimation() -> Bool {
+        Self.layerHasPresentedHitAnimation(root)
+    }
+
+    private static func layerHasPresentedHitAnimation(_ layer: CALayer) -> Bool {
+        if layer.hasHitAnimation { return true }
+        if let mask = layer.mask, layerHasPresentedHitAnimation(mask) { return true }
+        for sub in layer.sublayers ?? [] where sub !== layer.mask {
+            if layerHasPresentedHitAnimation(sub) { return true }
+        }
+        return false
     }
 
     /// The node a press at `point` (the host view's coordinates) goes to:
@@ -443,8 +653,8 @@ final class SvgScene {
     /// outline), then up to the nearest one with a press handler
     /// (LLP 1055.000 D17). `nil` when none takes it.
     func target(at point: CGPoint) -> UInt32? {
-        guard let host = root.superlayer, !pressable.isEmpty else { return nil }
-        var hit = self.hit(root, root.convert(point, from: host))
+        guard !pressable.isEmpty else { return nil }
+        var hit = hitRoot(at: point)?.uid
         while let uid = hit {
             if pressable.contains(uid) { return nodeOf[uid] }
             hit = parentOf[uid] ?? nil
@@ -452,29 +662,103 @@ final class SvgScene {
         return nil
     }
 
-    /// The topmost element layer under `p` (in `layer`'s coordinates).
-    private func hit(_ layer: CALayer, _ p: CGPoint) -> Int? {
+    /// One hit test at `point` (the host view's coordinates): innermost-first
+    /// hoverable element ids from the hit element up, and the hit element's
+    /// computed CSS cursor keyword (`nil` when no element is hit).
+    func pointerHit(at point: CGPoint) -> (hover: [UInt32], cursor: String?) {
+        guard let found = hitRoot(at: point) else { return ([], nil) }
+        var ids: [UInt32] = []
+        if !hoverable.isEmpty {
+            var seen: Set<UInt32> = []
+            var cur: Int? = found.uid
+            while let uid = cur {
+                if hoverable.contains(uid), let id = nodeOf[uid], seen.insert(id).inserted {
+                    ids.append(id)
+                }
+                cur = parentOf[uid] ?? nil
+            }
+        }
+        return (ids, found.cursor)
+    }
+
+    /// Convert `p` from `from` to `to` using Core Animation's presentation
+    /// layers when either layer carries a hit-geometry animation; otherwise
+    /// read the fresh model layers so synchronous scene updates never see stale
+    /// pre-flush geometry.
+    static func convert(_ p: CGPoint, from: CALayer, to: CALayer) -> CGPoint {
+        if (from.hasHitAnimation || to.hasHitAnimation), let fp = from.presentation(), let tp = to.presentation() {
+            return tp.convert(p, from: fp)
+        }
+        return to.convert(p, from: from)
+    }
+
+    /// The topmost element layer under `p` (in `layer`'s presented coordinates)
+    /// and its computed CSS cursor keyword. `layer` stays the model layer so
+    /// identity tables (`node`, `textRuns`, filters) resolve without copying.
+    private func hit(_ layer: CALayer, _ p: CGPoint) -> (uid: Int, cursor: String)? {
+        let shown = layer.hasHitAnimation ? (layer.presentation() ?? layer) : layer
         // Opacity does not change a hit (SVG 2 pointer-events); hiding does.
-        if layer.isHidden { return nil }
-        let mine = node[ObjectIdentifier(layer)]
+        if shown.isHidden { return nil }
+        let oid = ObjectIdentifier(layer)
+        let mine = node[oid]
         let island = mine.flatMap { islands[$0.uid]?.layer }
-        if let mask = layer.mask, !SvgScene.covers(mask, mask.convert(p, from: layer), ignoring: island) { return nil }
-        if layer.masksToBounds, !layer.bounds.contains(p) { return nil }
+        if let mask = layer.mask, !SvgScene.covers(mask, SvgScene.convert(p, from: layer, to: mask), ignoring: island) { return nil }
+        if shown.masksToBounds, !shown.bounds.contains(p) { return nil }
         if let mine, passes.contains(mine.uid) { return nil }
         if let mine, let content = filterShapes[mine.uid] ?? shadows[mine.uid]?.cast {
-            return hit(content, content.convert(p, from: layer))
+            return hit(content, SvgScene.convert(p, from: layer, to: content))
         }
         if let shape = layer as? CAShapeLayer, let mine, let paint = painted[mine.uid] {
-            return SvgScene.paints(shape, at: p, fill: paint.fill, stroke: paint.stroke) ? mine.uid : nil
+            let drawn = (shown as? CAShapeLayer) ?? shape
+            let matched: Bool
+            switch paint {
+            case .boundingBox:
+                matched = SvgScene.inBounds(drawn, at: p)
+            case .localBoundingBox(let rect, let inv):
+                let q = p.applying(inv)
+                matched = q.x >= rect.minX && q.x <= rect.maxX && q.y >= rect.minY && q.y <= rect.maxY
+            case .emptyBoundingBox:
+                matched = false
+            case .paints(let fill, let stroke):
+                matched = SvgScene.paints(drawn, at: p, fill: fill, stroke: stroke)
+            }
+            return matched ? (mine.uid, cursorOf[mine.uid] ?? "auto") : nil
         }
         for sub in (layer.sublayers ?? []).reversed() where sub !== layer.mask {
-            // A text run's glyph layers hit as their element.
-            if let found = hit(sub, sub.convert(p, from: layer)) { return found == -1 ? (mine?.uid ?? -1) : found }
+            // A text run's glyph layers hit as their element, keeping the run's own cursor.
+            if let found = hit(sub, SvgScene.convert(p, from: layer, to: sub)) {
+                return found.uid == -1 ? (mine?.uid ?? -1, found.cursor) : found
+            }
         }
-        if let shape = layer as? CAShapeLayer, SvgScene.paints(shape, at: p, fill: shape.fillColor != nil, stroke: shape.strokeColor != nil) {
-            return mine?.uid ?? -1
+        if let mine, groupBounds.contains(mine.uid) {
+            let box = objectBounds(of: layer, presented: true)
+            if !box.isNull, p.x >= box.minX && p.x <= box.maxX && p.y >= box.minY && p.y <= box.maxY {
+                return (mine.uid, cursorOf[mine.uid] ?? "auto")
+            }
+        }
+        if let run = textRuns[oid] {
+            if run.passes || run.cells.isEmpty { return nil }
+            let r = run.cells
+            if p.x >= r.minX && p.x <= r.maxX && p.y >= r.minY && p.y <= r.maxY {
+                return (mine?.uid ?? -1, run.cursor)
+            }
+            return nil
+        }
+        if let shape = layer as? CAShapeLayer {
+            let drawn = (shown as? CAShapeLayer) ?? shape
+            if SvgScene.paints(drawn, at: p, fill: shape.fillColor != nil, stroke: shape.strokeColor != nil) {
+                return (mine?.uid ?? -1, mine.flatMap { cursorOf[$0.uid] } ?? "auto")
+            }
         }
         return nil
+    }
+
+    /// Whether `p` lies inside the shape's tight path bounding box (`pointer-events: bounding-box`).
+    private static func inBounds(_ shape: CAShapeLayer, at p: CGPoint) -> Bool {
+        guard let path = shape.path, !path.isEmpty else { return false }
+        let box = path.boundingBoxOfPath
+        guard !box.isNull else { return false }
+        return p.x >= box.minX && p.x <= box.maxX && p.y >= box.minY && p.y <= box.maxY
     }
 
     /// Whether a shape layer paints `p`: its fill, or its stroke's outline
@@ -494,12 +778,14 @@ final class SvgScene {
 
     /// Clip paths intersect; a mask island at the end of the chain does
     /// not restrict hits, even where its coverage is zero.
-    private static func covers(_ mask: CALayer, _ p: CGPoint, ignoring island: CALayer?) -> Bool {
+    static func covers(_ mask: CALayer, _ p: CGPoint, ignoring island: CALayer?) -> Bool {
         if mask === island { return true }
-        if let inner = mask.mask, !covers(inner, inner.convert(p, from: mask), ignoring: island) { return false }
+        if let inner = mask.mask, !covers(inner, convert(p, from: mask, to: inner), ignoring: island) { return false }
         return (mask.sublayers ?? []).contains { sub in
-            guard let s = sub as? CAShapeLayer, let path = s.path else { return false }
-            return path.contains(sub.convert(p, from: mask), using: s.fillRule == .evenOdd ? .evenOdd : .winding)
+            guard let s = sub as? CAShapeLayer else { return false }
+            let drawn = sub.hasHitAnimation ? ((sub.presentation() as? CAShapeLayer) ?? s) : s
+            guard let path = drawn.path else { return false }
+            return path.contains(convert(p, from: mask, to: sub), using: drawn.fillRule == .evenOdd ? .evenOdd : .winding)
         }
     }
 
@@ -550,10 +836,19 @@ final class SvgScene {
         live.removeAll(keepingCapacity: true)
         #endif
         pressable.removeAll(keepingCapacity: true)
+        hoverable.removeAll(keepingCapacity: true)
+        hoverNodes.removeAll(keepingCapacity: true)
         passes.removeAll(keepingCapacity: true)
+        groupBounds.removeAll(keepingCapacity: true)
+        cursorOf.removeAll(keepingCapacity: true)
+        textRuns.removeAll(keepingCapacity: true)
+        cursors.removeAll(keepingCapacity: true)
         parentOf.removeAll(keepingCapacity: true)
         nodeOf.removeAll(keepingCapacity: true)
         node.removeAll(keepingCapacity: true)
+        interactive.removeAll(keepingCapacity: true)
+        interactiveByNode.removeAll(keepingCapacity: true)
+        clearFocusOverlay(keepTarget: false)
         CATransaction.begin(); CATransaction.setDisableActions(true)
         root.isHidden = true
         CATransaction.commit()
@@ -573,8 +868,11 @@ final class SvgScene {
         for l in live.values { l.stop() }
         live = [:]
         #endif
-        node = [:]; parentOf = [:]; nodeOf = [:]; pressable = []; passes = []
-        painted = [:]; filterShapes = [:]
+        node = [:]; parentOf = [:]; nodeOf = [:]; pressable = []; hoverable = []; hoverNodes = []; passes = []; groupBounds = []
+        cursorOf = [:]; textRuns = [:]; cursors = []
+        painted = [:]; filterShapes = [:]; sceneBox = .zero; hitExtent = nil
+        interactive = []; interactiveByNode = [:]
+        clearFocusOverlay(keepTarget: false)
     }
 
     /// The layer to place for an element: itself, or the outer of its
@@ -604,7 +902,7 @@ final class SvgScene {
         return pair.outer
     }
 
-    private func attach(_ elements: [Any], to parent: CALayer, dark: Bool, clock: Double?, alive: inout Set<Int>, owner: Int? = nil, hitOnly: Bool = false) {
+    private func attach(_ elements: [Any], to parent: CALayer, dark: Bool, clock: Double?, alive: inout Set<Int>, seenInteractive: inout Set<UInt32>, owner: Int? = nil, hitOnly: Bool = false) {
         var order: [CALayer] = []
         for case let e as [String: Any] in elements {
             let id = Int(num(e["id"]))
@@ -612,9 +910,23 @@ final class SvgScene {
             parentOf[id] = owner
             nodeOf[id] = UInt32(num(e["n"]))
             if e["h"] != nil { pressable.insert(id) } else { pressable.remove(id) }
+            if e["hv"] != nil { hoverable.insert(id) } else { hoverable.remove(id) }
             if e["pn"] != nil { passes.insert(id) } else { passes.remove(id) }
             let text = e["tx"] as? [Any]
             let group = e["g"] != nil || text != nil
+            if !hitOnly {
+                recordInteractiveItem(uid: id, element: e, isText: text != nil, seen: &seenInteractive)
+            }
+            if !group {
+                groupBounds.remove(id)
+                cursorOf[id] = (e["cu"] as? String) ?? "auto"
+            } else if e["gbb"] != nil {
+                groupBounds.insert(id)
+                cursorOf[id] = (e["cu"] as? String) ?? "auto"
+            } else {
+                groupBounds.remove(id)
+                cursorOf.removeValue(forKey: id)
+            }
             let filter = e["fl"] as? [String: Any]
             if filter == nil || hitOnly || filter.flatMap(SvgScene.dropShadow) != nil {
                 filterShapes.removeValue(forKey: id)?.removeFromSuperlayer()
@@ -648,7 +960,9 @@ final class SvgScene {
             layer.opacity = Float(num(e["o"]))
             if let text {
                 // @ref LLP 1055.000 D11 — text: a layer of glyph outlines per run.
-                SvgText.build(layer, chunks: text, dark: dark, fonts: fonts ?? SvgScene.systemFonts) { [tint] in color($0, dark: $1, tint: tint) }
+                if let subs = layer.sublayers { for sub in subs { textRuns.removeValue(forKey: ObjectIdentifier(sub)) } }
+                let built = SvgText.build(layer, chunks: text, dark: dark, fonts: fonts ?? SvgScene.systemFonts) { [tint] in color($0, dark: $1, tint: tint) }
+                for run in built { textRuns[ObjectIdentifier(run.layer)] = (run.cursor, run.passes, run.cells) }
             } else if group {
                 let vp = nums(e["vp"])
                 if vp.count == 4 {
@@ -662,7 +976,7 @@ final class SvgScene {
                     layer.sublayerTransform = CATransform3DMakeAffineTransform(view ?? .identity)
                 }
                 let children = hitOnly ? filter?["c"] ?? e["c"] : e["c"]
-                attach(children as? [Any] ?? [], to: layer, dark: dark, clock: clock, alive: &alive, owner: id, hitOnly: hitOnly)
+                attach(children as? [Any] ?? [], to: layer, dark: dark, clock: clock, alive: &alive, seenInteractive: &seenInteractive, owner: id, hitOnly: hitOnly)
                 // @ref LLP 1055.000 D14 — a filtered element's picture is an island.
                 if !hitOnly, let fl = filter, let drop = SvgScene.dropShadow(fl) {
                     // A lone drop shadow is Core Animation's own shadow on
@@ -681,7 +995,7 @@ final class SvgScene {
                     // A filter isolates its source even when its shadow is transparent.
                     blends.styles[ObjectIdentifier(pair.cast)] = SvgBlend.Style(mode: 0, isolate: true)
                     #endif
-                    attach(fl["c"] as? [Any] ?? [], to: pair.cast, dark: dark, clock: clock, alive: &alive, owner: id)
+                    attach(fl["c"] as? [Any] ?? [], to: pair.cast, dark: dark, clock: clock, alive: &alive, seenInteractive: &seenInteractive, owner: id)
                     if pair.clip.superlayer !== layer { layer.addSublayer(pair.clip) }
                 } else if !hitOnly, let fl = filter {
                     if let pair = shadows.removeValue(forKey: id) { pair.clip.removeFromSuperlayer() }
@@ -702,7 +1016,7 @@ final class SvgScene {
                     let content = filterShapes[id] ?? still(CALayer())
                     content.opacity = 0
                     filterShapes[id] = content
-                    attach(fl["c"] as? [Any] ?? [], to: content, dark: dark, clock: clock, alive: &alive, owner: id, hitOnly: true)
+                    attach(fl["c"] as? [Any] ?? [], to: content, dark: dark, clock: clock, alive: &alive, seenInteractive: &seenInteractive, owner: id, hitOnly: true)
                     if content.superlayer !== layer { layer.addSublayer(content) }
                 } else {
                     if let old = pictures.removeValue(forKey: id) { old.layer.removeFromSuperlayer(); forget(id) }
@@ -714,13 +1028,32 @@ final class SvgScene {
                 shape.position = pos.count == 2 ? CGPoint(x: pos[0], y: pos[1]) : .zero
                 shape.fillColor = color(e["f"], dark: dark, tint: tint)
                 shape.strokeColor = color(e["s"], dark: dark, tint: tint)
-                // Which paints take hits, by `pointer-events` (`hp`); a set
-                // paint may draw nothing. Without it (`bounding-box`), the
-                // paints drawn.
+                // Which paints take hits, by `pointer-events` (`hp`); a third
+                // element of 1 encodes `bounding-box`. When omitted in tests,
+                // fall back to the paints drawn.
                 let hp = nums(e["hp"])
-                painted[id] = hp.count == 2 ? (hp[0] != 0, hp[1] != 0)
-                    : (shape.fillColor != nil || SvgPaint.server(e["f"]) != nil,
-                       shape.strokeColor != nil || SvgPaint.server(e["s"]) != nil)
+                if hp.count >= 3 && hp[2] != 0 {
+                    if e["bb"] != nil {
+                        let bb = nums(e["bb"])
+                        if bb.count == 10 {
+                            painted[id] = .localBoundingBox(
+                                rect: CGRect(x: bb[0], y: bb[1], width: bb[2], height: bb[3]),
+                                inv: CGAffineTransform(a: bb[4], b: bb[5], c: bb[6], d: bb[7], tx: bb[8], ty: bb[9])
+                            )
+                        } else {
+                            painted[id] = .emptyBoundingBox
+                        }
+                    } else {
+                        painted[id] = .boundingBox
+                    }
+                } else if hp.count == 2 {
+                    painted[id] = .paints(fill: hp[0] != 0, stroke: hp[1] != 0)
+                } else {
+                    painted[id] = .paints(
+                        fill: shape.fillColor != nil || SvgPaint.server(e["f"]) != nil,
+                        stroke: shape.strokeColor != nil || SvgPaint.server(e["s"]) != nil
+                    )
+                }
                 shape.lineWidth = CGFloat(num(e["w"]))
                 shape.lineCap = Self.lineCaps[min(Int(num(e["cap"])), 2)]
                 shape.lineJoin = Self.lineJoins[min(Int(num(e["join"])), 2)]
@@ -843,6 +1176,7 @@ final class SvgHost: SvgScenes {
         root.bounds = CGRect(origin: .zero, size: box.size)
         root.position = box.origin
         CATransaction.commit()
+        scenes[id]?.placeFocusOverlay(in: box)
     }
 
     /// `id`'s view changed appearance: its scene is applied again in the
@@ -850,6 +1184,7 @@ final class SvgHost: SvgScenes {
     /// islands' and pictures' keys, hash it); animations keep running.
     func reappear(_ id: UInt32, dark: Bool, clock: Double?, tint: PlatformColor?) {
         guard let scene = scenes[id], let stored = payloads[id] else { return }
+        scene.focusOverlay.dark = dark
         switch stored {
         case .simple(let simple):
             scene.applySimple(simple, dark: dark)
@@ -894,6 +1229,27 @@ final class SvgHost: SvgScenes {
     /// The SVG element a press at `point` (in `id`'s view) goes to, if any
     /// takes it (LLP 1055.000 D17).
     func target(_ id: UInt32, at point: CGPoint) -> UInt32? { scenes[id]?.target(at: point) }
+    func pointerHit(_ id: UInt32, at point: CGPoint) -> (hover: [UInt32], cursor: String?) { scenes[id]?.pointerHit(at: point) ?? ([], nil) }
+    func hasHover(_ id: UInt32) -> Bool { scenes[id]?.hasHover == true }
+    func containsHover(_ id: UInt32, element: UInt32) -> Bool { scenes[id]?.containsHover(element) == true }
+    func hasShapeCursor(_ id: UInt32, rootCursor: String) -> Bool { scenes[id]?.hasShapeCursor(rootCursor: rootCursor) == true }
+    func hits(_ id: UInt32, at point: CGPoint) -> Bool { scenes[id]?.hits(at: point) == true }
+    func paintedBounds(_ id: UInt32) -> CGRect? { scenes[id]?.paintedBounds() }
+    func hitAnimationWatch(where pointFor: (UInt32) -> CGPoint?) -> HitAnimationWatch {
+        var watch: HitAnimationWatch = .idle
+        for (id, scene) in scenes {
+            if let point = pointFor(id) {
+                watch.merge(scene.hitAnimationWatch(at: point))
+                if watch == .active { return .active }
+            }
+        }
+        return watch
+    }
+    func hasPresentedHitAnimation(_ id: UInt32) -> Bool { scenes[id]?.hasPresentedHitAnimation() == true }
+    func interactiveItems(_ id: UInt32) -> [SvgInteractiveItem] { scenes[id]?.interactive ?? [] }
+    func itemBounds(_ id: UInt32, node: UInt32) -> CGRect? { scenes[id]?.itemBounds(for: node) }
+    func itemFocusPath(_ id: UInt32, node: UInt32) -> CGPath? { scenes[id]?.itemFocusPath(for: node) }
+    func setFocusRing(_ id: UInt32, node: UInt32?, dark: Bool, accent: CGColor?) { scenes[id]?.setFocusRing(node: node, dark: dark, accent: accent) }
 
     func forget(_ id: UInt32) {
         if let scene = scenes.removeValue(forKey: id) { scene.reset(); scene.root.removeFromSuperlayer() }

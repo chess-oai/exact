@@ -1210,7 +1210,7 @@ component App
 #[test]
 fn exact_content_draws_a_status_badge() {
     use exact_kernel::style::roles::role;
-    use exact_kernel::{ColorValue, NodeType, Offer, PropId};
+    use exact_kernel::{ColorValue, Offer, PropId};
     let dir = Dir::new("content-badge");
     let root = dir.write(
         "app.contract",
@@ -1226,6 +1226,9 @@ component App
         Badge(label="New", tint=some("AccentColor"))
         Badge(label="Indigo", tint=some("-exact-system-indigo"))
         Badge(label="Closed", tint=some("-exact-system-red"))
+      row testId="tight" width=240 gap=8 align-items="center"
+        text "A long order title that should wrap before the badge does"
+        Badge(label="In Progress", tint=none)
 "#,
     );
     let plan = contract::bake(contract::compile_path(&root).unwrap(), boxed(NoData)).unwrap();
@@ -1245,19 +1248,23 @@ component App
     let k = r.kernel();
     let named = |n: &str| ColorValue::Role(role(n).unwrap());
     // Each capsule (the node right over a text) and its text.
-    let capsules = |t: &str| -> Vec<(exact_kernel::NodeRef<'_>, exact_kernel::NodeRef<'_>)> {
-        under(k, at(k, t))
+    fn capsules<'a>(
+        k: &'a exact_kernel::Kernel,
+        t: &str,
+    ) -> Vec<(exact_kernel::NodeRef<'a>, exact_kernel::NodeRef<'a>)> {
+        let root = k.node_by_key(k.find_by_test_id(t)[0]).unwrap().id;
+        under(k, root)
             .into_iter()
             .filter_map(|c| {
                 // A capsule holds its text, and the accent's tint a layer under it.
                 let only = c.children();
                 let text = k.node(*only.last()?).unwrap();
-                (matches!(only.len(), 1 | 2) && text.node_type == NodeType::Text)
+                (matches!(only.len(), 1 | 2) && text.node_type == exact_kernel::NodeType::Text)
                     .then_some((c, text))
             })
             .collect()
-    };
-    let col = capsules("col");
+    }
+    let col = capsules(k, "col");
     let (locked, label) = &col[0];
     assert_eq!(label.props.str(PropId::Text), Some("Locked"));
     assert!(
@@ -1275,7 +1282,7 @@ component App
         "the grey follows the scheme"
     );
     assert_eq!(label.style.text_color, named("-exact-label"));
-    let row = capsules("row");
+    let row = capsules(k, "row");
     let words: Vec<&str> = row
         .iter()
         .map(|(_, t)| t.props.str(PropId::Text).unwrap())
@@ -1321,6 +1328,14 @@ component App
             .background_color
             .is_none_or(|c| c.resolve(false).a() == 0),
         "the capsule paints nothing of its own: the layer is the tint"
+    );
+    // A short multi-word badge beside a long bare text keeps its single-line width.
+    let (tight_cap, tight_text) = &capsules(k, "tight")[0];
+    assert!(
+        tight_cap.frame.height < 30.0 && tight_text.frame.height < 26.0,
+        "short badge stays on one line: cap={:?} text={:?}",
+        tight_cap.frame,
+        tight_text.frame
     );
 }
 

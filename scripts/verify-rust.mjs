@@ -8,7 +8,7 @@ import process from 'node:process';
 import { HOST_CRATES, appCrates, cargoDiagnosticFilter, cargoEnvironment, cargoOnPath, gpuShellsDir, notAMember, shellsDir } from './cargo-check.mjs';
 import { GPU_LOCK, ensureGpuShells, ensureShells, settleLock } from './app-shells.mjs';
 import { OFFLINE_MISSING } from './filesystem.mjs';
-import { useShellCheckout } from './paths.mjs';
+import { useShellCheckout, writeFd } from './paths.mjs';
 
 /** The app's own authored Rust crates (such as `data/` or `gpu/`), excluding generated/host shell crates. */
 export function ownRustCrates(appDir) {
@@ -198,17 +198,17 @@ function filterCargo(text) {
   return out;
 }
 
-function runCargoSync(args, { cwd, env, offline = true }) {
+async function runCargoChecked(args, { cwd, env, offline = true }) {
   let result = spawnSync('cargo', args, { cwd, env, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8' });
   const stderr = filterCargo(result.stderr);
-  if (stderr) process.stderr.write(stderr);
+  if (stderr) await writeFd(2, stderr);
   if (offline && result.status !== 0 && OFFLINE_MISSING.test(result.stderr ?? '')) {
-    console.error('test rust: fetching missing locked Cargo sources (cargo fetch --locked)');
+    await writeFd(2, 'test rust: fetching missing locked Cargo sources (cargo fetch --locked)\n');
     const fetched = spawnSync('cargo', ['fetch', '--locked'], { cwd, env, stdio: ['ignore', 'inherit', 'inherit'] });
     if (fetched.status === 0) {
       result = spawnSync('cargo', args, { cwd, env, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8' });
       const retryErr = filterCargo(result.stderr);
-      if (retryErr) process.stderr.write(retryErr);
+      if (retryErr) await writeFd(2, retryErr);
     }
   }
   return result;
@@ -220,16 +220,16 @@ export async function runTestRust(appDir, extraArgs = []) {
   const app = resolveApp(appDir);
   const crates = ownRustCrates(app.dir);
   if (!crates.length) {
-    console.error(`test rust: no authored Rust crates found under ${app.dir}`);
+    await writeFd(2, `test rust: no authored Rust crates found under ${app.dir}\n`);
     return 2;
   }
   let release;
   const useCheckout = () => { release ??= useShellCheckout(app.dir); };
-  try { return checkRust(app, crates, extraArgs, useCheckout); }
+  try { return await checkRust(app, crates, extraArgs, useCheckout); }
   finally { release?.(); }
 }
 
-function checkRust(app, crates, extraArgs, useCheckout) {
+async function checkRust(app, crates, extraArgs, useCheckout) {
   const env = cargoEnv();
   const groups = rustWorkspaces(app, crates);
   let exit = 0;
@@ -239,28 +239,28 @@ function checkRust(app, crates, extraArgs, useCheckout) {
     const rel = relative(app.dir, group.manifest);
     try { prepareRustWorkspace(app, group, useCheckout); }
     catch (error) {
-      console.error(`test rust (${names}): ${rel}: ${error.message}`);
+      await writeFd(2, `test rust (${names}): ${rel}: ${error.message}\n`);
       exit = 1;
       continue;
     }
     const manifestArg = ['--manifest-path', group.manifest];
-    console.error(`test rust (${names}): cargo fmt --check`);
+    await writeFd(2, `test rust (${names}): cargo fmt --check\n`);
     const fmt = spawnSync('cargo', ['fmt', ...manifestArg, ...pkgs, '--', '--check'], { cwd: group.cwd, env, stdio: 'inherit' });
     if (fmt.status !== 0) {
-      console.error(`test rust (${names}): formatting differs; run \`cargo fmt --manifest-path ${rel} ${pkgs.join(' ')}\``);
+      await writeFd(2, `test rust (${names}): formatting differs; run \`cargo fmt --manifest-path ${rel} ${pkgs.join(' ')}\`\n`);
       exit = 1;
     }
     try { prepareRustLock(app, group); }
     catch (error) {
-      console.error(`test rust (${names}): clippy and tests blocked by ${rel}: ${error.message}`);
+      await writeFd(2, `test rust (${names}): clippy and tests blocked by ${rel}: ${error.message}\n`);
       exit = 1;
       continue;
     }
-    console.error(`test rust (${names}): cargo clippy --all-targets -- -D warnings`);
-    const clippy = runCargoSync(['clippy', '--offline', '--locked', '--all-targets', ...manifestArg, ...pkgs, '--', '-D', 'warnings'], { cwd: group.cwd, env });
+    await writeFd(2, `test rust (${names}): cargo clippy --all-targets -- -D warnings\n`);
+    const clippy = await runCargoChecked(['clippy', '--offline', '--locked', '--all-targets', ...manifestArg, ...pkgs, '--', '-D', 'warnings'], { cwd: group.cwd, env });
     if (clippy.status !== 0) exit = 1;
-    console.error(`test rust (${names}): cargo test --no-fail-fast`);
-    const test = runCargoSync(['test', '--offline', '--locked', '--no-fail-fast', ...manifestArg, ...pkgs, ...extraArgs], { cwd: group.cwd, env });
+    await writeFd(2, `test rust (${names}): cargo test --no-fail-fast\n`);
+    const test = await runCargoChecked(['test', '--offline', '--locked', '--no-fail-fast', ...manifestArg, ...pkgs, ...extraArgs], { cwd: group.cwd, env });
     if (test.status !== 0) exit = 1;
   }
   return exit;
@@ -268,5 +268,5 @@ function checkRust(app, crates, extraArgs, useCheckout) {
 
 if (import.meta.main) {
   try { process.exit(await runTestRust(process.env.EXACT_APP_DIR ?? process.cwd(), process.argv.slice(2))); }
-  catch (error) { console.error(`test rust: ${error.message}`); process.exit(1); }
+  catch (error) { await writeFd(2, `test rust: ${error.message}\n`); process.exit(1); }
 }

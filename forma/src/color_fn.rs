@@ -4,7 +4,7 @@
 
 use crate::css::Item;
 use crate::fold::{color_item, fail, per_side, FoldError, Folded, Half, Named, Names};
-use exact_color::{hue_arc, Interpolation, MixSpace, Parsed, Space, Wide};
+use exact_color::{Interpolation, MixSpace, Parsed, Space, Wide};
 
 /// A typed calc value (CSS Values 4 §10.9): a number, an angle in degrees,
 /// or a percentage not yet resolved.
@@ -80,20 +80,21 @@ fn component(
     ch: &Channels,
     names: &mut dyn Names,
 ) -> Result<f64, FoldError> {
-    let value = match (operand(item, ch, names)?, slot) {
-        (Num::Pct(p), Slot::Channel(reference)) => Num::N(p / 100.0 * reference),
-        (v, _) => v,
+    let v = match (typed(item, slot, ch, names)?, slot) {
+        (Num::Pct(p), Slot::Channel(reference)) => p / 100.0 * reference,
+        (Num::N(v) | Num::Angle(v) | Num::Pct(v), _) => v,
     };
+    finite(v)
+}
+
+/// One component checked against its slot, a percentage in a channel left
+/// one.
+fn typed(item: &Item, slot: Slot, ch: &Channels, names: &mut dyn Names) -> Result<Num, FoldError> {
+    let value = operand(item, ch, names)?;
     match (value, slot) {
         (Num::N(v), Slot::Channel(_) | Slot::Hue)
         | (Num::Angle(v), Slot::Hue)
-        | (Num::Pct(v), Slot::Percentage) => {
-            if v.is_finite() {
-                Ok(v)
-            } else {
-                Err(syntax("a component that is not finite"))
-            }
-        }
+        | (Num::Pct(v), Slot::Channel(_) | Slot::Percentage) => finite(v).map(|_| value),
         (Num::Angle(_), _) => Err(syntax("an angle where a colour takes a number")),
         (Num::Pct(_), _) => Err(syntax(
             "a percentage where a hue takes a number or an angle",
@@ -101,6 +102,115 @@ fn component(
         (Num::N(_), Slot::Percentage) => {
             Err(syntax("a number where `color-mix()` takes a percentage"))
         }
+    }
+}
+
+fn finite(v: f64) -> Result<f64, FoldError> {
+    match v.is_finite() {
+        true => Ok(v),
+        false => Err(syntax("a component that is not finite")),
+    }
+}
+
+/// One component of an absolute colour as `exact_color::parse` is to read
+/// it. A literal keeps the unit it was written in, so the parser makes the
+/// one conversion it makes of the same literal in a value built at run time
+/// (LLP 1095 D10); a dial or a `calc()` is its typed value.
+fn written(item: &Item, slot: Slot, names: &mut dyn Names) -> Result<(f64, Unit), FoldError> {
+    if let (Item::Dim(n, unit), Slot::Hue) = (item, slot) {
+        let unit = [Unit::Deg, Unit::Grad, Unit::Rad, Unit::Turn]
+            .into_iter()
+            .find(|u| u.suffix() == unit);
+        if let Some(unit) = unit {
+            // Typed too, so its degrees, which the parser makes, are finite.
+            typed(item, slot, &NO_CHANNELS, names)?;
+            return Ok((*n, unit));
+        }
+    }
+    Ok(match typed(item, slot, &NO_CHANNELS, names)? {
+        Num::N(v) => (v, Unit::Number),
+        Num::Pct(p) => (p, Unit::Percent),
+        Num::Angle(d) => (d, Unit::Deg),
+    })
+}
+
+/// A component's unit, as `written` keeps it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Unit {
+    Number,
+    Percent,
+    Deg,
+    Grad,
+    Rad,
+    Turn,
+}
+
+impl Unit {
+    fn suffix(self) -> &'static str {
+        match self {
+            Unit::Number => "",
+            Unit::Percent => "%",
+            Unit::Deg => "deg",
+            Unit::Grad => "grad",
+            Unit::Rad => "rad",
+            Unit::Turn => "turn",
+        }
+    }
+}
+
+/// A number and its unit, as `written` gives them.
+fn show((v, unit): (f64, Unit)) -> String {
+    format!("{}{}", exact_num::js(v), unit.suffix())
+}
+
+/// A legacy colour function as the build hands it to `exact_color::parse`
+/// (`written`'s components): what the plan carries for a colour whose
+/// bytes are not its value (`Half::Written`). Numbers, not text, so a
+/// `Half` stays `Copy` and no larger: every level of a fold holds several,
+/// and `MAX_REFERENCE_DEPTH` levels must fit a thread's stack.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Written {
+    function: Function,
+    /// The three channels and the alpha, each in its `units` entry.
+    values: [f64; 4],
+    units: [Unit; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Function {
+    Rgb,
+    Hsl,
+    Hwb,
+}
+
+impl Written {
+    fn new(name: &str, parts: [(f64, Unit); 4]) -> Option<Written> {
+        let function = match name {
+            "rgb" | "rgba" => Function::Rgb,
+            "hsl" | "hsla" => Function::Hsl,
+            "hwb" => Function::Hwb,
+            _ => return None,
+        };
+        Some(Written {
+            function,
+            values: parts.map(|(v, _)| v),
+            units: parts.map(|(_, u)| u),
+        })
+    }
+
+    /// `hsl(120 0% 100%)`, `rgb(0 136 255 / 0.12)`.
+    pub fn css(&self) -> String {
+        let name = match self.function {
+            Function::Rgb => "rgb",
+            Function::Hsl => "hsl",
+            Function::Hwb => "hwb",
+        };
+        let [a, b, c, alpha] = std::array::from_fn(|i| show((self.values[i], self.units[i])));
+        let alpha = match (self.values[3], self.units[3]) {
+            (1.0, Unit::Number) => String::new(),
+            _ => format!(" / {alpha}"),
+        };
+        format!("{name}({a} {b} {c}{alpha})")
     }
 }
 
@@ -264,60 +374,6 @@ fn color_space(id: &str) -> Option<(MixSpace, [&'static str; 3])> {
     }
 }
 
-/// The result space of a mix or a relative colour (hsl and hwb are sRGB).
-fn space_of(mix: MixSpace) -> Space {
-    match mix {
-        MixSpace::Srgb | MixSpace::Hsl | MixSpace::Hwb => Space::Srgb,
-        MixSpace::SrgbLinear => Space::SrgbLinear,
-        MixSpace::DisplayP3 => Space::DisplayP3,
-        MixSpace::DisplayP3Linear => Space::DisplayP3Linear,
-        MixSpace::A98Rgb => Space::A98Rgb,
-        MixSpace::ProphotoRgb => Space::ProphotoRgb,
-        MixSpace::Rec2020 => Space::Rec2020,
-        MixSpace::Lab => Space::Lab,
-        MixSpace::Oklab => Space::Oklab,
-        MixSpace::XyzD50 => Space::XyzD50,
-        MixSpace::XyzD65 => Space::XyzD65,
-        MixSpace::Lch => Space::Lch,
-        MixSpace::Oklch => Space::Oklch,
-    }
-}
-
-/// A colour in `space`'s components; in its own space, as it is.
-fn components(w: Wide, space: MixSpace) -> [f64; 3] {
-    if in_own_space(w, space) {
-        return w.c;
-    }
-    space.from_linear_srgb(w.linear_srgb())
-}
-
-/// Whether `w` is written in `space`'s components (an `hsl()` colour in
-/// `hsl`), so taken as it is.
-fn in_own_space(w: Wide, space: MixSpace) -> bool {
-    space.own() == w.space
-}
-
-/// Components in `space` as a colour, hsl and hwb as sRGB. A relative
-/// colour's components stay unclamped, so a fold over it starts from them
-/// (CSS Color 5 §4); the kernel clamps what it shows when it parses them.
-fn wide_from(space: MixSpace, c: [f64; 3], alpha: f64) -> Wide {
-    let c = match space {
-        MixSpace::Hsl | MixSpace::Hwb => MixSpace::Srgb.from_linear_srgb(space.to_linear_srgb(c)),
-        _ => c,
-    };
-    let c = if matches!(space, MixSpace::Lch | MixSpace::Oklch) {
-        [c[0], c[1], c[2].rem_euclid(360.0)]
-    } else {
-        c
-    };
-    Wide {
-        space: space_of(space),
-        c,
-        alpha: alpha.clamp(0.0, 1.0),
-        missing: [false; 4],
-    }
-}
-
 /// The three channels and the alpha of a space-separated component list.
 fn channels<'i>(
     items: &'i [Item],
@@ -340,8 +396,9 @@ fn channels<'i>(
 
 /// `rgb(…)`, `hsl(…)`, `oklch(…)`, `color(<space> …)`: each component
 /// typed for its slot (dials and `calc()` put in), then read by
-/// `exact_color` from its numbers as the kernel reads the literal. A
-/// legacy result keeps its unquantised sRGB for a further fold.
+/// `exact_color` as the kernel reads the literal (`written`). A legacy
+/// result keeps its unquantised value for a further fold, and what it was
+/// read from.
 pub(crate) fn absolute(
     name: &str,
     args: &[Vec<Item>],
@@ -349,41 +406,19 @@ pub(crate) fn absolute(
     names: &mut dyn Names,
 ) -> Result<Folded, FoldError> {
     let not = || fail("forma-kind", format!("`{text}` is not a colour"));
-    let (space, slots, items): (MixSpace, [Slot; 3], Vec<&Item>) = if name == "color" {
+    let (slots, items): ([Slot; 3], Vec<&Item>) = if name == "color" {
         let [arg] = args else { return not() };
         let Some((Item::Ident(id), rest)) = arg.split_first() else {
             return not();
         };
-        if hdr_space(id).is_some() {
-            let (main, alpha) = channels(rest, text)?;
-            let mut c = [0.0; 3];
-            for i in 0..3 {
-                c[i] = component(&main[i], Slot::Channel(1.0), &NO_CHANNELS, names)?;
-            }
-            let a = match alpha {
-                Some(a) => component(a, Slot::Channel(1.0), &NO_CHANNELS, names)?,
-                None => 1.0,
-            };
-            let n = exact_num::js;
-            return match exact_color::parse(&format!(
-                "color({id} {} {} {} / {})",
-                n(c[0]),
-                n(c[1]),
-                n(c[2]),
-                n(a)
-            )) {
-                Some(Parsed::Wide(w)) => Ok(Folded::One(Half::Wide(w))),
-                _ => not(),
-            };
-        }
-        let Some((space, _)) = color_space(id) else {
+        if hdr_space(id).is_none() && color_space(id).is_none() {
             return fail("forma-syntax", format!("`{id}` is not a `color()` space"));
-        };
-        (space, [Slot::Channel(1.0); 3], rest.iter().collect())
+        }
+        ([Slot::Channel(1.0); 3], rest.iter().collect())
     } else {
-        let (space, _, slots) = spec(name).ok_or_else(|| syntax(format!("`{name}()`")))?;
+        let (_, _, slots) = spec(name).ok_or_else(|| syntax(format!("`{name}()`")))?;
         match args {
-            [one] => (space, slots, one.iter().collect()),
+            [one] => (slots, one.iter().collect()),
             // CSS's legacy comma syntax: rgb() and hsl() only, one item each.
             [a, b, c, rest @ ..]
                 if rest.len() <= 1 && matches!(name, "rgb" | "rgba" | "hsl" | "hsla") =>
@@ -414,38 +449,37 @@ pub(crate) fn absolute(
                 if !legal {
                     return not();
                 }
-                (space, slots, all)
+                (slots, all)
             }
             _ => return not(),
         }
     };
     let owned: Vec<Item> = items.into_iter().cloned().collect();
     let (main, alpha) = channels(&owned, text)?;
-    let mut c = [0.0; 3];
+    let mut parts = [(0.0, Unit::Number); 4];
     for i in 0..3 {
-        c[i] = component(&main[i], slots[i], &NO_CHANNELS, names)?;
+        parts[i] = written(&main[i], slots[i], names)?;
     }
-    let a = match alpha {
-        Some(a) => component(a, Slot::Channel(1.0), &NO_CHANNELS, names)?,
-        None => 1.0,
+    parts[3] = match alpha {
+        Some(a) => written(a, Slot::Channel(1.0), names)?,
+        None => (1.0, Unit::Number),
     };
-    let n = exact_num::js;
-    let canonical = match space {
-        MixSpace::Hsl | MixSpace::Hwb => {
-            format!("{name}({} {}% {}% / {})", n(c[0]), n(c[1]), n(c[2]), n(a))
-        }
-        _ if name == "color" => {
+    // The unquantised colour as written, which a further fold starts from:
+    // `hsl()` and `hwb()` in their own components.
+    if let Some(written) = Written::new(name, parts) {
+        return Half::read(written).map(Folded::One).map_or_else(not, Ok);
+    }
+    let [a, b, c, alpha] = parts.map(show);
+    let canonical = match name {
+        "color" => {
             let [Item::Ident(id), ..] = args[0].as_slice() else {
                 return not();
             };
-            format!("color({id} {} {} {} / {})", n(c[0]), n(c[1]), n(c[2]), n(a))
+            format!("color({id} {a} {b} {c} / {alpha})")
         }
-        _ => format!("{name}({} {} {} / {})", n(c[0]), n(c[1]), n(c[2]), n(a)),
+        _ => format!("{name}({a} {b} {c} / {alpha})"),
     };
     match exact_color::parse(&canonical) {
-        // The unquantised colour as written, which a further fold starts
-        // from: `hsl()` and `hwb()` in their own components.
-        Some(Parsed::Legacy(c8, exact)) => Ok(Folded::One(Half::Legacy(c8, exact))),
         Some(Parsed::Wide(w)) => Ok(Folded::One(Half::Wide(w))),
         _ => not(),
     }
@@ -495,7 +529,7 @@ pub(crate) fn relative(
     let source = color_item(source, names)?;
     per_side(&[&source], text, |s| {
         let src = s[0].wide();
-        let mut values = components(src, space);
+        let mut values = space.components(&src);
         if bytes {
             values = values.map(|v| v * 255.0);
         }
@@ -504,11 +538,11 @@ pub(crate) fn relative(
             false,
             matches!(space, MixSpace::Lch | MixSpace::Oklch),
         ];
-        let rgb = components(src, MixSpace::Srgb);
+        let rgb = MixSpace::Srgb.components(&src);
         // CSS Color 4's thresholds: an hsl or hwb grey, a chroma under
         // 0.0015 in lch, under 0.000004 in oklch (§9.3, §9.5). A hue
         // written in the space is the source's own, gray or not (§4.4.1).
-        let gray = !in_own_space(src, space)
+        let gray = space.own() != src.space
             && match space {
                 MixSpace::Hsl | MixSpace::Hwb => {
                     rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]) < 1e-6
@@ -533,7 +567,7 @@ pub(crate) fn relative(
         if bytes {
             c = c.map(|v| v / 255.0);
         }
-        Ok(Half::Wide(wide_from(space, c, a)))
+        Ok(Half::Wide(space.colour(c, a)))
     })
 }
 
@@ -588,12 +622,9 @@ fn relative_hdr(
 }
 
 /// `color-mix([in <space>,] a [p], b [q], …)` (CSS Color 5 §2): the method
-/// is optional (oklab); one or more colours, their percentages normalised
-/// (an omitted one takes an equal share of what is left, a sum over 100%
-/// scales down, a sum under it is an alpha multiplier, 0% throughout an
-/// equal mix at alpha 0), interpolated premultiplied in the mix's space
-/// from each colour's exact components, one after another; the result is
-/// `Wide` in that space even in sRGB (LLP 1121 D7).
+/// is optional (oklab); one or more colours, each side of a pair mixed
+/// apart, by `exact_color::color_mix`, which a mix made at run time calls
+/// too; the result is `Wide` in the mix's space even in sRGB (LLP 1121 D7).
 pub(crate) fn mix(
     args: &[Vec<Item>],
     text: &str,
@@ -645,124 +676,14 @@ pub(crate) fn mix(
         folded.push(color_item(color, names)?);
         given.push(pct);
     }
-    let (weights, multiplier) = normalise(&given);
     let refs: Vec<&Folded> = folded.iter().collect();
     per_side(&refs, text, |s| {
-        // One colour after another: the running mix toward the next, by its
-        // share of the weight so far (CSS Color 5's n-ary mix). Exact in a
-        // rectangular space; in a polar one each step takes its own shorter
-        // or longer hue, which can differ a little from one n-way average.
-        let mut acc = end(s[0].wide(), how.space);
-        let mut total = weights[0];
-        for (h, &w) in s.iter().zip(&weights).skip(1) {
-            total += w;
-            // All 0% so far: an even step, as CSS Color 5 mixes them.
-            let t = if total > 0.0 { w / total } else { 0.5 };
-            acc = step(acc, end(h.wide(), how.space), t, how);
-        }
-        Ok(Half::Wide(wide_from(
-            how.space,
-            acc.c,
-            acc.alpha * multiplier,
-        )))
+        let colours: Vec<(Wide, Option<f64>)> =
+            s.iter().zip(&given).map(|(h, &p)| (h.wide(), p)).collect();
+        // Percentages and `none` are refused above: `color_mix` gives none
+        // here only for a mix past f64's range.
+        exact_color::color_mix(how, &colours)
+            .map(Half::Wide)
+            .ok_or_else(|| syntax(format!("`{text}`: a mix with no value, past f64's range")))
     })
-}
-
-/// CSS Color 5's percentage normalisation: the weights, summing to 1 (all
-/// 0 when every percentage is), and the alpha multiplier.
-fn normalise(given: &[Option<f64>]) -> (Vec<f64>, f64) {
-    let specified: f64 = given.iter().flatten().sum();
-    let omitted = given.iter().filter(|p| p.is_none()).count();
-    let share = if omitted > 0 {
-        (100.0 - specified).max(0.0) / omitted as f64
-    } else {
-        0.0
-    };
-    let all: Vec<f64> = given.iter().map(|p| p.unwrap_or(share)).collect();
-    let sum: f64 = all.iter().sum();
-    if sum <= 0.0 {
-        return (all, 0.0);
-    }
-    (
-        all.iter().map(|w| w / sum).collect(),
-        (sum / 100.0).min(1.0),
-    )
-}
-
-/// A colour at one end of an interpolation in a space: its components, its
-/// alpha, whether its hue is powerless (an achromatic colour's), and whether
-/// its components are as written rather than converted.
-#[derive(Clone, Copy)]
-struct End {
-    c: [f64; 3],
-    alpha: f64,
-    gray: bool,
-    written: bool,
-}
-
-fn polar(space: MixSpace) -> Option<usize> {
-    match space {
-        MixSpace::Hsl | MixSpace::Hwb => Some(0),
-        MixSpace::Lch | MixSpace::Oklch => Some(2),
-        _ => None,
-    }
-}
-
-fn end(w: Wide, space: MixSpace) -> End {
-    let c = components(w, space);
-    // A written hue acts as normal even on a gray (CSS Color 4 §4.4.1): only
-    // the hue a conversion gives an achromatic colour is powerless.
-    let written = in_own_space(w, space);
-    let gray = !written
-        && match space {
-            MixSpace::Hsl | MixSpace::Hwb => {
-                let rgb = components(w, MixSpace::Srgb);
-                rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2]) < 1e-6
-            }
-            MixSpace::Lch | MixSpace::Oklch => c[1].abs() < 1e-6,
-            _ => false,
-        };
-    End {
-        c,
-        alpha: w.alpha,
-        gray,
-        written,
-    }
-}
-
-/// One interpolation between two ends (CSS Color 4 §12): premultiplied in
-/// `how`'s space, a powerless hue taking the other's, the hue going round by
-/// its method. The result's hue is powerless only where both ends' were, so
-/// a running n-ary mix keeps the hue it has.
-fn step(mut a: End, mut b: End, t: f64, how: Interpolation) -> End {
-    let hue = polar(how.space);
-    if let Some(hue) = hue {
-        match (a.gray, b.gray) {
-            (true, false) => a.c[hue] = b.c[hue],
-            (false, true) => b.c[hue] = a.c[hue],
-            _ => {}
-        }
-        // As `exact_color::mix` goes round, so a transition agrees.
-        b.c[hue] = hue_arc(a.c[hue], b.c[hue], how.hue, a.written && b.written);
-    }
-    let alpha = a.alpha + (b.alpha - a.alpha) * t;
-    let c = std::array::from_fn(|i| {
-        if hue == Some(i) {
-            return (a.c[i] + (b.c[i] - a.c[i]) * t).rem_euclid(360.0);
-        }
-        let (pa, pb) = (a.c[i] * a.alpha, b.c[i] * b.alpha);
-        let v = pa + (pb - pa) * t;
-        if alpha > 0.0 {
-            v / alpha
-        } else {
-            v
-        }
-    });
-    End {
-        c,
-        alpha,
-        gray: a.gray && b.gray,
-        // A converted end's rounding carries into the mix.
-        written: a.written && b.written,
-    }
 }

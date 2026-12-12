@@ -54,8 +54,15 @@ for (const scheme of ['light', 'dark']) {
             return [role, rgba(getComputedStyle(probe).color)];
           }));
         probe.remove();
+        const saveLine = node('save-line'), buttons = node('rotate').parentElement;
         return {
           preference: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light', roles,
+          saveLine: saveLine ? {
+            live: saveLine.getAttribute('aria-live'),
+            text: saveLine.textContent,
+            height: saveLine.getBoundingClientRect().height,
+            extraRoom: saveLine.parentElement.getBoundingClientRect().bottom - buttons.getBoundingClientRect().bottom,
+          } : null,
           surfaces: {
             page: paint(root), panel: paint(panel), status: paint(node('status')),
             heading: paint(panel.firstElementChild), edit: paint(node('edit')), edits: paint(node('edits')),
@@ -64,7 +71,8 @@ for (const scheme of ['light', 'dark']) {
           },
         };
       };
-      const { preference, roles, surfaces } = await session.carrier.evaluate(`(${readPaint.toString()})()`);
+      const { preference, roles, saveLine, surfaces } = await session.carrier.evaluate(`(${readPaint.toString()})()`);
+      expect(saveLine).toEqual({ live: 'polite', text: '', height: 0, extraRoom: 0 });
       expect(preference).toBe(scheme);
       expect(Object.fromEntries(Object.entries(surfaces).map(([name, paint]) => [name, paint.scheme])))
         .toEqual(Object.fromEntries(Object.keys(surfaces).map(name => [name, 'dark'])));

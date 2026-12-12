@@ -30,3 +30,28 @@ modifier-flag changes to a global monitor, as measured on macOS 27.2.
 
 Under the agent, `tap @ref` simulates a complete press. On macOS,
 `tap @ref down` and `tap @ref up` let a drive inspect a hold between its edges.
+
+## Outside pointer buttons (`globalPointer`)
+
+Read `globalPointer()` while a recorder is active to observe listen-only pointer
+button presses and releases delivered to other apps on macOS and Windows
+(LLP 1133.025 D3a). Declare the separate `device.global-pointer` grant.
+
+- **Admission:** `globalPointer` has `"origin": {"input": ["window", "shortcut"]}`
+  judged once when a reader joins. A press in the app's shown window or a press
+  of a registered `globalShortcut` opens it (including while the app's window is
+  hidden). Launch, tools, timers, background wakes, ordinary device events, and
+  data code are refused `NotAllowedError` (`person-required`).
+- **Events:** Bind `globalpointerdown` and `globalpointerup` on the root. Each
+  delivers a `GlobalPointerEvent` with `screenX` and `screenY` in LLP 1178 D2
+  screen coordinates (matching `getPointerPosition()`), UI Events `button`
+  (`0` primary, `1` middle, `2` secondary, `3`/`4` auxiliary), `altKey`,
+  `ctrlKey`, `metaKey`, `shiftKey`, and monotonic `timeStamp` in milliseconds.
+- **Evidence:** Both `globalpointerdown` and `globalpointerup` from a live
+  `listening: true` subscription carry `"pointer"` input evidence for 5,000 ms
+  on the session's clock (including while hidden).
+- **Scope and lifetime:** Moves, wheel events, keys, and the app's own pointer
+  input are excluded, and the observer never modifies or swallows events.
+  Leaving the last reader or resetting the runtime stops the monitor/hook and
+  drops unheard edges. Unsupported hosts fail with `NotSupportedError` (web
+  builds refuse listed input rows with `web-listed-input`).

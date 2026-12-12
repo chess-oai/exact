@@ -868,6 +868,7 @@ pub fn nonnegative_row(style: crate::StyleId) -> bool {
             | ShapeMargin
             | StrokeWidth
             | TextDecorationThickness
+            | OutlineWidth
             | HitSlopTop
             | HitSlopRight
             | HitSlopBottom

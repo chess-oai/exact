@@ -186,6 +186,8 @@ impl Lowerer<'_> {
                                         | Property::Translate
                                         | Property::Scale
                                         | Property::Rotate
+                                        | Property::Transform
+                                        | Property::Visibility
                                 ) && !Property::PAINT.contains(p)
                             })
                         });
@@ -193,7 +195,7 @@ impl Lowerer<'_> {
                             return err(
                                 "lower-timeline-row",
                                 format!(
-                                    "`keyframes {name}` animates `{}`, and this `animation` follows an `animation-timeline`: a timeline drives paint rows only (opacity, translate, scale, rotate, the colours, box-shadow), never layout or geometry (LLP 1057.003 Q1)",
+                                    "`keyframes {name}` animates `{}`, and this `animation` follows an `animation-timeline`: a timeline drives paint rows only (opacity, translate, scale, rotate, transform, the colours, box-shadow), never layout or geometry (LLP 1057.003 Q1)",
                                     p.name()
                                 ),
                                 *span,
@@ -210,7 +212,7 @@ impl Lowerer<'_> {
                     {
                         return err(
                             "lower-timeline-row",
-                            format!("this `animation`'s name is computed, so it may name `keyframes {name}`, which animates `clip-path`, and it follows an `animation-timeline`: a timeline drives paint rows only (opacity, translate, scale, rotate, the colours, box-shadow) (LLP 1057.003 Q1). Name its keyframes with literals here (a choice of literals is checked)"),
+                            format!("this `animation`'s name is computed, so it may name `keyframes {name}`, which animates `clip-path`, and it follows an `animation-timeline`: a timeline drives paint rows only (opacity, translate, scale, rotate, transform, the colours, box-shadow) (LLP 1057.003 Q1). Name its keyframes with literals here (a choice of literals is checked)"),
                             other.span(),
                         );
                     }

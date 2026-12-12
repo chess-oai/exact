@@ -11,7 +11,7 @@ pub unsafe fn call(env: *mut JNIEnv, request: jbyteArray, compat: &str) -> jbyte
     let result = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
         .and_then(|v| {
-            let compat: serde_json::Value = serde_json::from_str(compat).ok()?;
+            let compat = crate::compat_json(compat).ok()?;
             Some(super::dispatch(
                 &v,
                 compat["inputs"]["grantCeiling"].as_str().unwrap_or(""),

@@ -22,6 +22,7 @@ use mode::mirror::Mirror;
 #[path = "auth.rs"]
 mod auth;
 mod boot;
+pub(crate) use boot::{current_page_protocol, with_page_protocol};
 #[path = "canvas2d.rs"]
 mod canvas2d;
 mod complete;
@@ -33,6 +34,7 @@ pub use outcome::outcome_from;
 mod scale;
 pub(crate) use fonts::{decode_plan, plan_font_catalog};
 use fonts::{font_catalog, font_faces, font_names_for_runner};
+pub(crate) use scale::browser_kernel_for;
 pub use scale::PageGeometry;
 #[path = "document.rs"]
 pub mod document;
@@ -40,10 +42,10 @@ pub mod document;
 mod element;
 #[path = "roles.rs"]
 mod roles;
-pub use roles::implicit_role;
+pub use roles::{implicit_role, implied_link_role, is_authored_link_node, strip_implied_link_role};
 #[path = "template.rs"]
 pub mod template;
-use element::{css_style, host_css, in_button, props_for, svg_props, tag_for};
+use element::{css_style, host_css, in_button, props_for, svg_authored_id, svg_props, tag_for};
 #[path = "height_drag.rs"]
 mod height_drag;
 pub use height_drag::HeightDragBinding;
@@ -274,6 +276,7 @@ pub struct Host<D: DataSource> {
     /// `exact-auth:` requests handed to the page, until it asks (`auth.rs`).
     auth_out: Vec<RequestOut>,
     location: String,
+    page_protocol: Option<&'static str>,
     /// The Back and Forward deliveries whose input has run since the last
     /// batch (`own.rs`), for the page's history to settle
     traversed: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
@@ -352,6 +355,7 @@ impl<D: DataSource> Host<D> {
             parked: SortedMap::new(),
             auth_out: Vec::new(),
             location: launch.into(),
+            page_protocol: current_page_protocol(),
             traversed: Default::default(),
             changes: Vec::new(),
             collections: String::new(),
@@ -398,6 +402,7 @@ impl<D: DataSource> Host<D> {
             host.emit_children(*id, &mut batch);
         }
         host.emit_hold(&mut batch);
+        host.sync_viewport_basis_at_open();
         host.springs.adopt(host.runner.kernel(), &order);
         // A boot's consumers are sought as a commit's are (LLP 1057.003 D4).
         if host.runner.kernel().has_timelines() {
@@ -652,6 +657,7 @@ impl<D: DataSource> Host<D> {
             None => None,
         };
         let viewport_error = |e| format!("viewport: {e:?}");
+        let before_basis = self.begin_viewport_basis(viewport.width, viewport.height);
         let answers = [
             match checked {
                 Some((env, keyboard)) => self.put_view(env, size, keyboard),
@@ -664,6 +670,9 @@ impl<D: DataSource> Host<D> {
             // the fold rides the same report (LLP 1078 D6)
             (self.runner.set_fold(viewport.fold)).map_err(viewport_error),
         ];
+        if answers[0].is_err() {
+            self.rollback_viewport_basis(before_basis);
+        }
         for answer in answers {
             match answer {
                 Ok(Some(receipt)) => receipts.push(Timed {
@@ -897,6 +906,7 @@ impl<D: DataSource> Host<D> {
         let _roles = self.runner.bind_roles(); // Its own, crossing (LLP 1121 stage 5).
         self.sync_runtime_font_names();
         self.emit_receipts(receipts, &mut batch);
+        self.emit_restated(&mut batch);
         self.complete(batch, error.map(str::to_string))
     }
 
@@ -968,7 +978,7 @@ impl<D: DataSource> Host<D> {
                 .reconcile_field
                 .and_then(|k| self.runner.kernel().node_by_key(k))
             {
-                let value = exact_kernel::control::bound_field_value(node.props);
+                let value = exact_kernel::control::bound_value(node.node_type, node.props);
                 batch.props(node.id, &[("value", value.into_owned())], &[]);
             }
             self.reveal_animations(r, batch);
@@ -1318,7 +1328,12 @@ impl<D: DataSource> Host<D> {
             _ => {
                 let kernel = self.runner.kernel();
                 let (css, _skipped) = css::css_text(&css_style(kernel, &node), &self.font_names);
-                let mut props = props_for(&node);
+                let mut props = props_for(&node, self.page_protocol);
+                strip_implied_link_role(
+                    self.runner.plan(),
+                    self.runner.plan_site_of(id),
+                    &mut props,
+                );
                 // A decoration's and an atom kind's paint rows as CSS text by name (LLP 1114.007, 1045.000 D3).
                 for name in ["data-decoration-styles", "data-atom-styles"] {
                     if let Some(raw) = props.get(name) {
@@ -1335,11 +1350,17 @@ impl<D: DataSource> Host<D> {
                 (props, self.paint_css(&node, css))
             }
         };
+        svg_authored_id(&node, &mut props);
         self.image_hints(id, node.node_type, &mut props);
         element::router_press(&mut props, self.runner.press_writes_router(id));
         let handlers: Vec<&str> = kinds
             .iter()
-            .filter(|e| !matches!(e, EventKind::Reachstart | EventKind::Reachend))
+            .filter(|e| {
+                !matches!(
+                    e,
+                    EventKind::Reachstart | EventKind::Reachend | EventKind::Visiblerangechange
+                )
+            })
             .map(|e| e.name())
             .collect();
         let pairs: Vec<(&str, String)> =
@@ -1388,7 +1409,9 @@ impl<D: DataSource> Host<D> {
             .str(PropId::BackgroundMaterial)
             .zip(crate::link::linked().materials)
             .and_then(|(name, material)| (material.1)(name));
-        let mut props = props_for(&node);
+        let mut props = props_for(&node, self.page_protocol);
+        strip_implied_link_role(self.runner.plan(), self.runner.plan_site_of(id), &mut props);
+        svg_authored_id(&node, &mut props);
         self.image_hints(id, node.node_type, &mut props);
         // A decoration's and an atom kind's paint rows as CSS text by name (LLP 1114.007, 1045.000 D3).
         for name in ["data-decoration-styles", "data-atom-styles"] {
@@ -1397,7 +1420,6 @@ impl<D: DataSource> Host<D> {
                 props.insert(name.into(), css);
             }
         }
-        self.image_hints(id, node.node_type, &mut props);
         element::router_press(&mut props, self.runner.press_writes_router(id));
         svg_props(self.runner.kernel(), &node, &mut props);
         let css = self.view_css(&node);
@@ -1425,28 +1447,6 @@ impl<D: DataSource> Host<D> {
         if let Some(note) = note {
             self.runner.log(note);
         }
-    }
-
-    fn image_hints(
-        &self,
-        id: ViewId,
-        node_type: NodeType,
-        props: &mut exact_kernel::SortedMap<String, String>,
-    ) {
-        if node_type != NodeType::Image {
-            return;
-        }
-        let decoding = element::image_decoding(props.get("decoding").map(String::as_str));
-        let repeated = self
-            .runner
-            .plan_site_of(id)
-            .is_some_and(|site| exact_runner::rows::repeated(self.runner.plan(), site));
-        if decoding != "sync" && repeated {
-            props.insert("loading".into(), "lazy".into());
-        } else {
-            props.remove("loading");
-        }
-        props.insert("decoding".into(), decoding.into());
     }
 
     fn emit_children(&mut self, id: ViewId, batch: &mut Batch) {

@@ -25,13 +25,16 @@
     for (const declaration of declarations) {
       const parts = split(trim(declaration), " ").filter(Boolean);
       if (!parts.length || parts.length > 4) return null;
-      let property = null, timing = 0, curve = "ease";
+      let property = null, none = false, timing = 0, curve = "ease";
       const times = [];
       for (const part of parts) {
         const seconds = time(part);
         if (Number.isFinite(seconds)) times.push(seconds);
-        else if (Object.hasOwn(properties, part)) {
-          if (property !== null) return null;
+        else if (part === "none") {
+          if (property !== null || none) return null;
+          none = true;
+        } else if (Object.hasOwn(properties, part)) {
+          if (property !== null || none) return null;
           property = part;
         } else {
           if (timing || !(timing = easing(part))) return null;
@@ -40,6 +43,8 @@
       }
       const [duration = 0, delay = 0] = times;
       if (times.length > 2 || duration < 0 || (timing === 2 && (duration !== 0 || delay < 0))) return null;
+      // `none` as the property (CSS Transitions 1 §2.5) is valid in a list of one, and starts nothing.
+      if (none) { if (declarations.length > 1) return null; continue; }
       out.stacks ||= property === null || properties[property];
       pressItem?.(property, duration, delay, curve, timing === 2 ? springConfig(curve) : null, easing);
       // Layout is outside Property::ALL. Only the last omitted property or `all` covers it.

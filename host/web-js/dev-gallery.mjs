@@ -15,7 +15,7 @@ import { changedContractReads, contractReadReceipt } from '../../scripts/web-bui
 import { filesystem, filesystemRead } from '../../scripts/filesystem.mjs';
 import { within } from '../../scripts/paths.mjs';
 import { currentManifest } from '../../scripts/app.mjs';
-import { compilerFrom, freshCompiler, toolEnv } from '../../scripts/tools.mjs';
+import { compilerCargo, compilerFrom, freshCompiler, hasDevFlags, toolEnv } from '../../scripts/tools.mjs';
 import { childTreeOptions, stopBuildTree } from '../web/dev-startup.mjs';
 import { watchDirectoryInputs } from '../web/dev-watch.mjs';
 import { buildFileCards, buildTreeFileAsync as buildTreeFile, copyStaticTreeIfPresent, replaceBuild, sendStaticBody, webContentType } from '../web/serve.mjs';
@@ -116,7 +116,7 @@ function previewLoop({ app, root, appDist, base, label, cache, frame, inputs, qu
   const fail = (error) => { failed = error; log(`${shown}: ${String(error).split('\n')[0]}`); push({ error: String(error) }); };
 
   // If LLP 1174 D5's compiler search reaches Cargo, build in the gallery's own target to avoid taking the app's lock.
-  const target = env.CARGO_TARGET_DIR ?? resolve(root, 'target'), contractBin = resolve(target, `debug/contract${EXE}`);
+  const target = env.CARGO_TARGET_DIR ? resolve(root, env.CARGO_TARGET_DIR) : resolve(root, 'target'), contractBin = resolve(target, `debug/contract${EXE}`);
 
   /** `cmd args`, its output, in a process group of its own, which the gallery owns (`procs`) until the whole
    * group is gone (the builder's own children, its `git`, outlive it a moment), killed after 5 s more. */
@@ -147,7 +147,10 @@ function previewLoop({ app, root, appDist, base, label, cache, frame, inputs, qu
     const selected = compilerFrom('contract', contractBin, env);
     let made = selected ? await step(selected.path, ['gallery', app.dir, '-o', source], { env: toolEnv(env) }) : { code: 2 };
     if (mine !== run) return;
-    if (made.code === 2) made = await step('cargo', ['run', '-q', '-p', 'contract', '--', 'gallery', app.dir, '-o', source], { env: { ...env, CARGO_TARGET_DIR: resolve(cache, 'cargo') } });
+    if (made.code === 2) {
+      const cargo = compilerCargo('run', env, resolve(cache, 'cargo'));
+      made = await step(cargo.cmd, [...cargo.pre, 'gallery', app.dir, '-o', source], { env: cargo.env });
+    }
     if (mine !== run) return;
     if (made.code !== 0) throw new Error(made.output.trim() || `contract gallery exited ${made.code}`);
     mkdirSync(live, { recursive: true });
@@ -182,14 +185,17 @@ function previewLoop({ app, root, appDist, base, label, cache, frame, inputs, qu
       // The JS target's build, rendering no pages, into its own stage: nothing of the app's build is shared.
       rmSync(stage, { recursive: true, force: true });
       if (frame) log(`${shown}: building`);
-      const started = Date.now(), webCompiler = env.EXACT_WEB_COMPILER || compiler();
+      const started = Date.now(), debugWeb = resolve(target, `debug/exact-web-js${EXE}`);
+      const explicit = env.EXACT_WEB_COMPILER && freshCompiler(env.EXACT_WEB_COMPILER) ? env.EXACT_WEB_COMPILER : null;
+      const lent = !(hasDevFlags(env) && freshCompiler(debugWeb)) ? compiler() : null;
+      const webCompiler = explicit || (lent && freshCompiler(lent) ? lent : null);
       const ownerId = (app.selector ? currentManifest(app)?.app.id : null) ?? app.id;
       const entry = frame ? [app.dir, '--frame', frame, '--serve-frame'] : [live];
       const buildEnv = { ...env };
       if (frame) buildEnv.BUN_RUNTIME_TRANSPILER_CACHE_PATH = '0';
       if (webCompiler) buildEnv.EXACT_WEB_COMPILER = webCompiler;
-      if (!frame && !(webCompiler && freshCompiler(webCompiler)) &&
-        !compilerFrom('exact-web-js', resolve(target, `debug/exact-web-js${EXE}`), env)) {
+      else delete buildEnv.EXACT_WEB_COMPILER;
+      if (!frame && !webCompiler && !compilerFrom('exact-web-js', debugWeb, env)) {
         buildEnv.CARGO_TARGET_DIR = resolve(cache, 'cargo');
       }
       const out = await step(process.execPath, [resolve(root, 'host/web-js/build.mjs'), ...entry, ...(ownerId ? ['--resolved-app-id', ownerId] : []), '--out', stage, '--render', 'none', '--dev'], { env: buildEnv });

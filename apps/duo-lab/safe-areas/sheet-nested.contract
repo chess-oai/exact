@@ -31,7 +31,7 @@ component SheetNestedScreen
         scroll flex=1 min-height=0 testId="sheet-nested-outer-scroll"
           column padding=16 gap=8
             text "Open a sheet over this one."
-            button press=open("/safe-areas/sheet-nested/outer/inner") testId="sheet-nested-open-inner"
+            button press=open("/safe-areas/sheet-nested/outer/inner") buttonStyle="tinted" align-self="flex-start" testId="sheet-nested-open-inner"
               text "Open the inner sheet"
             ContentRoot(id="sheet-nested-outer", name="sheet-nested-outer")
             PresenterReads(id="sheet-nested-outer", name="sheet-nested-outer")
@@ -42,6 +42,6 @@ component SheetNestedScreen
         scroll flex=1 min-height=0 testId="sheet-nested-scroll"
           column padding=16 gap=8
             text "Open a sheet, then a sheet over it."
-            button press=open("/safe-areas/sheet-nested/outer") testId="sheet-nested-open-outer"
+            button press=open("/safe-areas/sheet-nested/outer") buttonStyle="tinted" align-self="flex-start" testId="sheet-nested-open-outer"
               text "Open the outer sheet"
             ContentRoot(id="sheet-nested-root", name="sheet-nested")

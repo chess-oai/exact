@@ -69,6 +69,78 @@ impl Decoded {
     }
 }
 
+/// Every instruction in `code` in order, stopping at the first malformed one.
+pub fn instructions(
+    code: &[u8],
+) -> impl Iterator<Item = Result<Instruction, crate::machine::Trap>> + '_ {
+    let mut r = super::Reader::new(code);
+    let mut failed = false;
+    std::iter::from_fn(move || {
+        if failed || r.is_empty() {
+            return None;
+        }
+        let next = super::decode(&mut r);
+        failed = next.is_err();
+        Some(next)
+    })
+}
+
+/// Instructions reachable through at-read rows and `fns` calls, each row
+/// scanned once. This is a dependency walk; nested offsets remain local to
+/// their bodies.
+pub fn transitive_instructions<'a>(
+    plan: &'a exact_plan::Plan,
+    code: &'a [u8],
+) -> impl Iterator<Item = Result<Instruction, crate::machine::Trap>> + 'a {
+    let mut bodies = vec![code];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut seen_fns = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    while let Some(body) = bodies.pop() {
+        for i in instructions(body) {
+            if let Ok(i) = &i {
+                if i.op == exact_plan::Opcode::LoadDerive {
+                    if let Some(row) = plan.unsettled_body(i.args[0] as u32) {
+                        if seen.insert(i.args[0]) {
+                            bodies.push(plan.code(row.body));
+                        }
+                    }
+                } else if i.op == exact_plan::Opcode::CallFn {
+                    let idx = i.args[0] as usize;
+                    if idx < plan.fn_count() && seen_fns.insert(i.args[0]) {
+                        let row = plan.fn_row(exact_plan::FnsId(idx as u32));
+                        bodies.push(plan.shared(row.body));
+                    }
+                }
+            }
+            out.push(i);
+        }
+    }
+    out.into_iter()
+}
+
+/// Whether `code` is a literal — pushes of values and `Return`, nothing
+/// read — so a binding can be told from an expression without running it
+/// (LLP 1035.002 D5: a row bound by an expression is `dynamic`). Malformed
+/// code is not a literal.
+pub fn is_literal(plan: &exact_plan::Plan, code: &[u8]) -> bool {
+    transitive_instructions(plan, code).all(|i| {
+        i.is_ok_and(|i| {
+            matches!(
+                i.op,
+                exact_plan::Opcode::Number
+                    | exact_plan::Opcode::Bool
+                    | exact_plan::Opcode::Str
+                    | exact_plan::Opcode::None
+                    | exact_plan::Opcode::Unit
+                    | exact_plan::Opcode::Some
+                    | exact_plan::Opcode::Return
+            ) || i.op == exact_plan::Opcode::LoadDerive
+                && plan.unsettled_body(i.args[0] as u32).is_some()
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::run;

@@ -1384,3 +1384,90 @@ test('loaded tracker leaves defaultPrevented false on Copy->Cancel dragenter and
     Object.assign(globalThis, before);
   }
 });
+
+test('a dragleave commit returning false marks the release record faulted and withholds refused', async () => {
+  const OUTCOME = Symbol.for('exact.lastDropOutcome');
+  const RELEASE = Symbol.for('exact.dropReleaseId');
+  const listeners = {};
+  const before = {
+    document: globalThis.document, exact: globalThis.exact,
+    requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    [OUTCOME]: globalThis[OUTCOME], [RELEASE]: globalThis[RELEASE],
+  };
+  const zone = {
+    localName: 'div', isConnected: true, parentNode: null, closest: () => null,
+    getAttribute: (k) => (k === 'data-dropaccept' ? 'x-exact/landmark' : k === 'data-dropreject' ? 'held\n' : null),
+    hasAttribute: (k) => k === 'data-dropaccept' || k === 'data-dropreject',
+    contains: (el) => el === zone,
+    exactDrop: { allowed: () => true, capture: () => '1,1' },
+  };
+  globalThis.document = { addEventListener: (type, listener) => { listeners[type] = listener; }, elementFromPoint: () => zone };
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.exact = {};
+  try {
+    await import(`./documents-glue.js?faulted=${Date.now()}${Math.random()}`);
+    globalThis.exact.documents.registerDrop(zone);
+    globalThis.exact.documents.hearDrags(zone, 'dragleave', () => true, () => false, () => '1,1');
+    const dt = { types: ['x-exact/landmark'], items: [{ kind: 'string', type: 'x-exact/landmark' }], effectAllowed: 'copy', dropEffect: 'copy', getData: () => 'held' };
+    globalThis[RELEASE] = 'tok-1';
+    listeners.dragenter({ isTrusted: true, target: zone, clientX: 1, clientY: 1, preventDefault() {}, dataTransfer: dt });
+    listeners.drop({ isTrusted: true, target: zone, clientX: 1, clientY: 1, preventDefault() {}, stopPropagation() {}, dataTransfer: dt });
+    expect(globalThis[OUTCOME].faulted).toBe(true);
+    expect(globalThis[OUTCOME].refused).toBeUndefined();
+  } finally {
+    Object.assign(globalThis, before);
+    if (before[OUTCOME] === undefined) delete globalThis[OUTCOME];
+    if (before[RELEASE] === undefined) delete globalThis[RELEASE];
+  }
+});
+
+// #2790: when an inner `dragleave` unmounts two enclosing drop zones at once with no exit animation,
+// both `hear()` (crossing leave) and `finish()` (drop release) must retire one visit at a time so
+// `retireDrags` still finds the outer zone's owed leave.
+test('a dragleave handler unmounting two enclosing drop zones still delivers the outer zone\'s owed dragleave (#2790)', async () => {
+  for (const mode of ['dragleave', 'drop']) {
+    const { outer, inner, log, handlers, send, done } = await pageTracker(['dragenter', 'dragleave']);
+    try {
+      send('dragenter', inner, 10, 20);
+      expect(log).toEqual(['inner dragenter 5,15', 'outer dragenter 10,20']);
+      handlers.inner.dragleave = () => {
+        // Real unmounts (files.js `onEnd`, wasm/commit.js) call `retireDrags` just before detaching.
+        globalThis.exact.documents.retireDrags(inner);
+        globalThis.exact.documents.retireDrags(outer);
+        inner.isConnected = false;
+        outer.isConnected = false;
+      };
+      if (mode === 'dragleave') {
+        send('dragleave', inner, 10, 20, { relatedTarget: null });
+      } else {
+        const drop = send('drop', inner, 10, 20);
+        drop.exactLeave();
+      }
+      await Promise.resolve();
+      expect(log.slice(2), mode).toEqual(['inner dragleave 5,15', 'outer dragleave 10,20']);
+    } finally { done(); }
+  }
+});
+
+// #2790: `preventDefault()` in a wasm `dragleave` action must not throw on a captured record without a method.
+test('wasm commit preventDefault command tolerates captured drag records without preventDefault (#2790)', async () => {
+  const { glueDeclarations, wasmSource } = await import('./tests/glue-fixture.mjs');
+  const run = new Function('host', 'op', `
+    const focusCommands = new Set(), log = () => {}, root = {};
+    ${glueDeclarations(wasmSource, ['runCommand'])}
+    runCommand(op, new Map());
+  `);
+  const native = { called: 0, preventDefault() { this.called++; } };
+  expect(() => run({ keyEvent: { exactLine: '1,1' }, pointerEvent: null }, { op: 'command', name: 'preventDefault' })).not.toThrow();
+  run({ keyEvent: native, pointerEvent: null }, { op: 'command', name: 'preventDefault' });
+  expect(native.called).toBe(1);
+  // #2778: `preventDefault()` in a `pointerup` handler cancels browser Back/Forward on release.
+  const down = { type: 'pointerdown', called: 0, preventDefault() { this.called++; } };
+  const up = { type: 'pointerup', called: 0, preventDefault() { this.called++; } };
+  const cancel = { type: 'pointercancel', called: 0, preventDefault() { this.called++; } };
+  run({ keyEvent: null, sending: 1, pointerDepth: 1, pointerEvent: down }, { op: 'command', name: 'preventDefault' });
+  run({ keyEvent: null, sending: 1, pointerDepth: 1, pointerEvent: up }, { op: 'command', name: 'preventDefault' });
+  run({ keyEvent: null, sending: 1, pointerDepth: 1, pointerEvent: cancel }, { op: 'command', name: 'preventDefault' });
+  expect([down.called, up.called, cancel.called]).toEqual([1, 1, 0]);
+});

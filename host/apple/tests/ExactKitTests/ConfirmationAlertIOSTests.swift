@@ -853,9 +853,9 @@ final class ConfirmationAlertIOSTests: XCTestCase {
 
     // MARK: the native fixture
 
-    private func boot() throws -> ExactSession {
+    private func boot(planKey: String = "EXACT_FIXTURE_PLAN") throws -> ExactSession {
         if ExactEnv.agentMode { throw XCTSkip("under the agent the context menu is painted (D4)") }
-        let plan = try Data(contentsOf: URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_FIXTURE_PLAN"], "build.mjs --test --ios compiles the fixture's plan")))
+        let plan = try Data(contentsOf: URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment[planKey], "build.mjs --test --ios compiles the fixture's plan")))
         let session = ExactApp.shared.makeSession(label: "confirmation-alert")
         self.session = session
         let view = ExactView(session: session), host = UIViewController()
@@ -934,6 +934,52 @@ final class ConfirmationAlertIOSTests: XCTestCase {
         XCTAssertNil(session.agentInstance.completingInput(["tapped": 3])["settled"])
         XCTAssertFalse(p.menus.choosing)
         XCTAssertTrue(try counts(session).hasPrefix("count 0"), "the press has landed")
+    }
+
+    /// Two confirmations that end up with one computed `id` (#3364): an
+    /// action's `showModal` takes the first in tree order, as
+    /// `document.getElementById` does, though it mounted second, and the
+    /// journal says so. Hash order took either.
+    func testShowModalTakesTheFirstOfTwoConfirmationsThatShareAnId() throws {
+        let session = try boot(planKey: "EXACT_SHARED_DIALOG_ID_PLAN"), p = session.presenter
+        let controller = try XCTUnwrap(p.viewport.window?.rootViewController)
+        defer { dismiss(p, controller) }
+        p.press(try node(session, "reveal").id)
+        settle { (try? self.node(session, "early")) != nil }
+        XCTAssertGreaterThan(try node(session, "early").id, try node(session, "late").id, "the early one mounted second")
+        p.press(try node(session, "ask").id)
+        settle { p.menus.observation()?["kind"] as? String == "confirmation" }
+        XCTAssertEqual((controller.presentedViewController as? UIAlertController)?.title, "Early")
+        XCTAssertTrue(p.menus.isOpen(try node(session, "early")))
+        // The reply is JSON, so the line's quotes around the id are escaped there.
+        XCTAssertTrue(session.agent(#"{"op":"logs"}"#).contains("2 elements have that id; it names the first in tree order"))
+    }
+
+    /// A `showModal` that waits while UIKit presents something else acts on
+    /// the confirmation its `id` named when the action ran (#3364): a
+    /// namesake that mounts first in the tree meanwhile stays closed.
+    func testAWaitingShowModalNeverOpensANamesakeThatMountedMeanwhile() throws {
+        let (p, controller, scene) = confirmation(label: "Late", texts: ["A message."], actions: ["Keep"], cancel: true)
+        defer { dismiss(p, controller) }
+        guard scene else { throw missing("scene", "a presentation completes only in a scene's window") }
+        let blocker = UIViewController()
+        controller.present(blocker, animated: false)
+        spin { blocker.view.window != nil && !blocker.isBeingPresented } // UIKit drops a dismissal asked mid-presentation
+        p.dialogCommand("showModal", "confirm")
+        XCTAssertTrue(p.menus.inTransition, "it waits")
+        // A confirmation as whole as the first, whose buttons its `id` now names.
+        p.buttonFace = { id in var f = ButtonFace(); f.title = [3: "Keep", 9: "Cancel", 31: "Go", 32: "Cancel"][id]; return f }
+        let closes = ["popovertarget": "confirm", "popovertargetaction": "hide"]
+        p.apply(wireBatch([
+            ["op": "create", "id": 30, "kind": "view", "props": ["id": "confirm", "popover": "auto", "accessibilityRole": "alertdialog", "accessibilityLabel": "Early"]],
+            ["op": "frame", "id": 30, "x": 0.0, "y": 0.0, "w": 300.0, "h": 200.0],
+        ] + native(31, closes.merging(["destructive": "true"]) { $1 }) + native(32, closes, press: false, y: 40)
+          + [["op": "children", "id": 30, "ids": [31, 32]], ["op": "roots", "ids": [1, 30, 2]]]))
+        let early = try XCTUnwrap(p.views[30])
+        XCTAssertTrue(p.element(named: "confirm") === early, "first in the tree now")
+        blocker.dismiss(animated: false)
+        spin { controller.presentedViewController == nil && !p.menus.inTransition }
+        XCTAssertFalse(p.menus.isOpen(early), "the retry does not look the id up again")
     }
 }
 #endif

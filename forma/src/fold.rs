@@ -3,17 +3,22 @@
 //! kernel already has. Only a legacy result is quantised, once, to 8-bit
 //! sRGB; every other result keeps its own space (LLP 1100).
 
-use crate::color_fn;
+use crate::color_fn::{self, Written};
 use crate::css::Item;
 use exact_color::{Parsed, Rgba8, Space, Wide};
 
 /// One colour, as CSS would serialise it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub enum Half {
     /// A legacy sRGB colour: `Fixed` in the kernel, 8-bit, beside the
     /// unquantised value a further fold starts from (§3: only the final
-    /// legacy result is quantised).
+    /// legacy result is quantised), which its bytes are.
     Legacy(Rgba8, Wide),
+    /// A legacy colour whose bytes are not its value (a fraction of a byte,
+    /// an alpha between two, an `hsl()` hue): the function it was read
+    /// from, which reads to both. The plan carries the function, so a mix
+    /// made at run time reads what a fold here does (LLP 1095 D10).
+    Written(Written),
     /// A colour in its own space: `Wide`.
     Wide(Wide),
 }
@@ -104,19 +109,54 @@ impl Half {
         )
     }
 
+    /// A legacy colour read from `written`'s text: its bytes and value as
+    /// such when they agree, else the function itself.
+    pub(crate) fn read(written: Written) -> Option<Half> {
+        let Some(Parsed::Legacy(c, w)) = exact_color::parse(&written.css()) else {
+            return None;
+        };
+        let bytes = match exact_color::parse(&hex(c)) {
+            Some(Parsed::Legacy(_, read)) => read == w,
+            _ => false,
+        };
+        Some(match bytes {
+            true => Half::Legacy(c, w),
+            false => Half::Written(written),
+        })
+    }
+
+    /// A legacy colour's bytes and value.
+    pub(crate) fn legacy_parts(self) -> Option<(Rgba8, Wide)> {
+        match self {
+            Half::Legacy(c, w) => Some((c, w)),
+            Half::Written(written) => match exact_color::parse(&written.css()) {
+                Some(Parsed::Legacy(c, w)) => Some((c, w)),
+                _ => unreachable!("`Half::read` read it"),
+            },
+            Half::Wide(_) => None,
+        }
+    }
+
+    /// Whether the kernel holds it as 8-bit `Fixed` (D7's legacy result).
+    pub(crate) fn is_legacy(self) -> bool {
+        !matches!(self, Half::Wide(_))
+    }
+
     /// As a colour in its own space; a legacy colour in `srgb`, unquantised.
     pub fn wide(self) -> Wide {
         match self {
-            Half::Wide(w) | Half::Legacy(_, w) => w,
+            Half::Wide(w) => w,
+            legacy => legacy.legacy_parts().expect("a legacy colour").1,
         }
     }
 
     /// The text the kernel reads back to this form: `#rrggbbaa` for a
-    /// legacy colour, as `style::wide` writes a legacy half; else CSS's
-    /// serialisation.
+    /// legacy colour, as `style::wide` writes a legacy half, or the function
+    /// a written one was read from; else CSS's serialisation.
     pub fn css(self) -> String {
         match self {
             Half::Legacy(c, _) => hex(c),
+            Half::Written(written) => written.css(),
             Half::Wide(w) => w.css(),
         }
     }
@@ -125,12 +165,26 @@ impl Half {
     pub fn clip(self) -> String {
         match self {
             Half::Legacy(c, _) => hex(c),
+            Half::Written(_) => hex(self.legacy_parts().expect("a legacy colour").0),
             // Of the colour the kernel reads back, which clamps what an
             // unclamped relative colour carries (a negative chroma).
             Half::Wide(w) => match exact_color::parse(&w.css()) {
                 Some(Parsed::Wide(read)) => hex(read.srgb8()),
                 _ => hex(w.srgb8()),
             },
+        }
+    }
+}
+
+/// The same colour, however written: a written legacy colour equals one
+/// that reads to the same bytes and value (`rgb(0 136 255 / 0.5)` and
+/// `rgb(0 136 255 / 50%)`).
+impl PartialEq for Half {
+    fn eq(&self, other: &Half) -> bool {
+        match (self, other) {
+            (Half::Wide(a), Half::Wide(b)) => a == b,
+            (Half::Wide(_), _) | (_, Half::Wide(_)) => false,
+            _ => self.legacy_parts() == other.legacy_parts(),
         }
     }
 }
@@ -153,6 +207,20 @@ impl Folded {
             Folded::Pair(l, d) => Ok(if dark { *d } else { *l }),
             Folded::Host(h) => Err(h),
         }
+    }
+
+    /// Whether the hosts are given one colour for both in each scheme: a
+    /// legacy colour as its 8-bit bytes (the kernel's `Fixed`), another as
+    /// its value, a host value as itself.
+    pub(crate) fn given_same(&self, other: &Folded) -> bool {
+        [false, true]
+            .into_iter()
+            .all(|dark| match (self.side(dark), other.side(dark)) {
+                (Ok(Half::Wide(a)), Ok(Half::Wide(b))) => a == b,
+                (Ok(a), Ok(b)) => a.is_legacy() && b.is_legacy() && a.clip() == b.clip(),
+                (Err(a), Err(b)) => a == b,
+                _ => false,
+            })
     }
 
     /// The text the plan carries, which the kernel parses to the form.
@@ -391,8 +459,8 @@ fn platform(args: &[Vec<Item>], text: &str, names: &mut dyn Names) -> Result<Fol
     }
     let fallback = one_color(fallback, text, names)?;
     let pair = match &fallback {
-        Folded::One(h @ Half::Legacy(..)) => [h.clip(), h.clip()],
-        Folded::Pair(l @ Half::Legacy(..), d @ Half::Legacy(..)) => [l.clip(), d.clip()],
+        Folded::One(h) if h.is_legacy() => [h.clip(), h.clip()],
+        Folded::Pair(l, d) if l.is_legacy() && d.is_legacy() => [l.clip(), d.clip()],
         _ => {
             return fail(
                 "forma-kind",

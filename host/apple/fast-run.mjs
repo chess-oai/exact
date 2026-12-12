@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { appleExecutableName } from '../../scripts/app.mjs';
 import { parseLoopbackDevURL } from '../web/dev-discovery.mjs';
 import { simulatorPlanPath } from './assets.mjs';
+import { sourceDateEpoch } from './buildinfo.mjs';
 import { installedAlready, simulator, simulatorAppContainer } from './devices.mjs';
 import { EXTENSION_KINDS } from './extensions.mjs';
 import { launchAndOptionallyStream } from './sim-logs.mjs';
@@ -62,6 +63,7 @@ export async function tryFastSimulatorRun({
   dev,
   args,
   launchEnv = {},
+  env = process.env,
   install,
   agentBuildModule = null,
   agentLaunchModule = null,
@@ -80,6 +82,10 @@ export async function tryFastSimulatorRun({
   try { receipt = JSON.parse(readFileSync(state.receipt, 'utf8')); } catch { return { handled: false, reason: 'unreadable receipt' }; }
   if (receipt.build?.trust !== 'development') return { handled: false, reason: 'existing build is not development trust' };
   if (receipt.build?.widgetGallery) return { handled: false, reason: 'existing build is a widget gallery build' };
+  const requestedEpoch = sourceDateEpoch(env);
+  if (requestedEpoch !== null && receipt.built !== requestedEpoch.toISOString()) {
+    return { handled: false, reason: 'SOURCE_DATE_EPOCH changed' };
+  }
   try { agentLaunch.refuseBackendOrigin(state, app, 'ios'); } catch { return { handled: false, reason: 'backend origin changed' }; }
 
   const liveUrl = launchEnv.EXACT_DEV_PLAN ?? null;
@@ -98,15 +104,16 @@ export async function tryFastSimulatorRun({
   let stagedOverride = null;
   if (planOnly) {
     if (agentBuild.buildRefusal(app, receipt)) return { handled: false, reason: 'build cannot take a plan override' };
-    // Always bake & check moduleRefusal when TypeScript changed (or standalone) so changed grants/surfaces trigger a rebuild.
-    const needsBake = !liveUrl || state.changed.some((p) => /\.tsx?$/.test(p));
+    // Always bake & check moduleRefusal when TypeScript changed (or standalone) so changed grants/surfaces trigger a rebuild,
+    // and for a Rust data crate, whose bake checks that the Contract still generates the Rust the crate compiled.
+    const needsBake = !liveUrl || state.changed.some((p) => /\.tsx?$/.test(p)) || Boolean(receipt.build?.compat?.inputs?.dataCrate);
     if (needsBake) {
       const override = await agentBuild.makeOverride('ios', app, state, {
         log: resolve(app.dir, '.exact/ios-plan-bake.log'),
       });
       if (override.refusal) return { handled: false, reason: override.refusal };
       if (override.failed) throw new Error(override.failed);
-      if (!liveUrl) stagedOverride = override.made;
+      if (!liveUrl) stagedOverride = resolve(agentBuild.overrideDir('ios', app), 'app.plan');
     }
   }
 

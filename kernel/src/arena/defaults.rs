@@ -147,6 +147,34 @@ pub(crate) struct DefaultContext {
     pub ink_said: bool,
 }
 
+/// Parent cascade facts computed once for `slot` in `Op::SetChildren` so each
+/// newly attached child can derive its `InheritedStyle` and `DefaultContext`
+/// in O(1) without re-walking `slot`'s ancestors (LLP 1214).
+pub(crate) struct ParentCascade {
+    pub(crate) inherited: StyleProps,
+    /// Rows supplied by `slot` or above (excluding bare-style fallbacks).
+    pub(crate) said_style: StyleMask,
+    pub(crate) inside_header: bool,
+    /// Whether `slot` or an ancestor writes `color` (or a bar start supplies it).
+    pub(crate) ink_said: bool,
+    /// Whether `slot` is a `NodeType::Control` (suppresses `ink_said` on its children).
+    pub(crate) is_control: bool,
+    /// Whether `slot` has `NavigationKey` (makes a `header` child a neutral header).
+    pub(crate) has_nav_key: bool,
+    /// Whether `slot` is a neutral `tablist` (affects `tab` / `native_tab` children).
+    pub(crate) is_tablist: bool,
+    /// Whether `slot` is a neutral alert or alert group (affects child `alert_context`).
+    pub(crate) is_alert_parent: bool,
+    /// Whether `slot` is a Mac menu popover or menu section (affects child `mac_menu_part`).
+    pub(crate) is_mac_menu_parent: bool,
+    /// Whether `slot` or an ancestor sets a `Direction` row (for `natural_text`).
+    pub(crate) direction_written: bool,
+    /// Whether `slot` itself (as a `Text`/`TextInput` on iOS) has `implicit_body_leading`.
+    pub(crate) ios_parent_body: bool,
+    /// Whether `slot` or any ancestor has a bare `font-size` text style.
+    pub(crate) has_bare_ancestor: bool,
+}
+
 impl NodeArena {
     /// The sets a slot's style puts it in: sticky, a scroller, a box that can reach.
     pub(crate) fn refresh_style_sets(&mut self, slot: u32) {
@@ -282,7 +310,13 @@ impl NodeArena {
             return false;
         }
         let route = self.parent(header).expect("route header");
-        if self.children(route).first() != Some(&header) {
+        if self
+            .children(route)
+            .iter()
+            .copied()
+            .find(|&child| !self.node_type(child).is_metadata())
+            != Some(header)
+        {
             return false;
         }
         let presented = |r| self.props(r).presentation().is_some();
@@ -349,6 +383,340 @@ impl NodeArena {
             })
     }
 
+    /// Pre-compute `slot`'s cascade facts once for all children being attached
+    /// to `slot` in `Op::SetChildren` (LLP 1214).
+    /// When `parent_cascade` is already known for `slot`'s own parent (e.g.
+    /// cached across top-down `SetChildren` ops in one batch), pass it to avoid
+    /// re-walking `slot`'s ancestors.
+    pub(crate) fn parent_cascade(&self, slot: u32) -> ParentCascade {
+        let column = metrics::column();
+        let inherited = self.computed_rows(slot, StyleMask::INHERITED);
+        let said_style = self.said_style_rows(slot);
+        let inside_header =
+            self.is_neutral_header_in(slot, column) || self.inside_neutral_header(slot);
+        let ink_said = {
+            let bar = self.bar_text.start.as_deref().is_some_and(|start| {
+                std::ptr::eq(self.computed_source(slot, StyleId::TextColor), start)
+            });
+            bar || self.says(slot, StyleId::TextColor)
+        };
+        let is_control = self.node_type(slot) == NodeType::Control;
+        let has_nav_key = column == Column::Neutral
+            && self.has_prop(PropId::NavigationKey)
+            && self.props(slot).get(PropId::NavigationKey).is_some();
+        let is_tablist = column == Column::Neutral
+            && self.has_prop(PropId::AccessibilityRole)
+            && self.props(slot).str(PropId::AccessibilityRole) == Some("tablist");
+        let is_alert_parent = column == Column::Neutral
+            && self.has_prop(PropId::SemanticTag)
+            && (self.neutral_alert(slot) || self.alert_group(slot));
+        let is_mac_menu_parent = column == Column::Mac
+            && self.has_prop(PropId::Popover)
+            && (self.is_mac_menu_popover(slot) || self.is_mac_menu_section_in_popover(slot));
+        let direction_written =
+            self.natural_text && self.inherited_source(slot, StyleId::Direction).is_some();
+        let ios_parent_body = column == Column::Ios && self.implicit_body_leading(slot).is_some();
+        let mut has_bare_ancestor = false;
+        let mut cur = Some(slot);
+        while let Some(s) = cur {
+            if !self.styles[s as usize].relative.is_empty() && self.bare_style_rows(s).is_some() {
+                has_bare_ancestor = true;
+                break;
+            }
+            cur = self.parents[s as usize];
+        }
+        ParentCascade {
+            inherited,
+            said_style,
+            inside_header,
+            ink_said,
+            is_control,
+            has_nav_key,
+            is_tablist,
+            is_alert_parent,
+            is_mac_menu_parent,
+            direction_written,
+            ios_parent_body,
+            has_bare_ancestor,
+        }
+    }
+
+    /// Derive `slot`'s `ParentCascade` from its parent's already-cached
+    /// `ParentCascade` in O(1) when `slot` has no non-trivial cascade stops,
+    /// falling back to `self.parent_cascade(slot)` otherwise (LLP 1214).
+    pub(crate) fn parent_cascade_from_cached(
+        &self,
+        slot: u32,
+        grandparent: Option<&ParentCascade>,
+    ) -> ParentCascade {
+        let Some(gp) = grandparent else {
+            return self.parent_cascade(slot);
+        };
+        if !self.child_can_use_parent_cascade(slot, gp) {
+            return self.parent_cascade(slot);
+        }
+        let column = metrics::column();
+        let own = &self.styles[slot as usize];
+        let own_inherited = own.mask.intersect(StyleMask::INHERITED);
+        let mut inherited = gp.inherited.clone();
+        if !own_inherited.is_empty() {
+            inherited.copy_rows(own, own_inherited);
+        }
+        let mut said_style = gp.said_style;
+        if own.mask.has(StyleId::FontWeight) {
+            said_style.set(StyleId::FontWeight);
+        }
+        if own.mask.has(StyleId::LineHeight) {
+            said_style.set(StyleId::LineHeight);
+        }
+        if column == Column::Ios && own.mask.has(StyleId::FontSize) {
+            said_style.set(StyleId::FontSize);
+        }
+        let ink_said = if own.written.has(StyleId::TextColor) {
+            true
+        } else if own.mask.has(StyleId::TextColor) {
+            false
+        } else {
+            gp.ink_said
+        };
+        let has_nav_key = column == Column::Neutral
+            && self.has_prop(PropId::NavigationKey)
+            && self.props(slot).get(PropId::NavigationKey).is_some();
+        let direction_written =
+            self.natural_text && (own.mask.has(StyleId::Direction) || gp.direction_written);
+        // `child_can_use_parent_cascade` already guaranteed:
+        // - slot is not Control/TextInput (so is_control == false, ios_parent_body == false)
+        // - slot has no Popover/SemanticTag/AccessibilityRole when has_structural_candidates()
+        //   (so is_neutral_header == false, is_tablist == false, is_alert_parent == false,
+        //    is_mac_menu_parent == false)
+        // - neither gp nor slot has bare text style (has_bare_ancestor == false)
+        ParentCascade {
+            inherited,
+            said_style,
+            inside_header: gp.inside_header,
+            ink_said,
+            is_control: false,
+            has_nav_key,
+            is_tablist: false,
+            is_alert_parent: false,
+            is_mac_menu_parent: false,
+            direction_written,
+            ios_parent_body: false,
+            has_bare_ancestor: false,
+        }
+    }
+
+    /// Derive a detached/fresh orphan's pre-move `DefaultContext` and
+    /// `InheritedStyle` in O(1) without walking `copy_cascade` / `default_context`
+    /// when `slot` is a simple newly-created orphan (`parent(slot).is_none()`).
+    /// Returns `None` for any non-trivial node so the caller falls back to the
+    /// exact full computation.
+    #[inline]
+    pub(crate) fn simple_orphan_before(
+        &self,
+        slot: u32,
+    ) -> Option<(InheritedStyle, DefaultContext)> {
+        if self.bold_text {
+            return None;
+        }
+        let own = &self.styles[slot as usize];
+        if !own.relative.is_empty() {
+            return None;
+        }
+        let ty = self.node_type(slot);
+        if matches!(ty, NodeType::Control | NodeType::TextInput) {
+            return None;
+        }
+        if self.bar_text.start.is_some() && self.hosted_readout(slot) {
+            return None;
+        }
+        let column = metrics::column();
+        if column == Column::Ios && ty == NodeType::Text {
+            return None;
+        }
+        if self.has_structural_candidates() {
+            let props = self.props(slot);
+            if !props.is_empty()
+                && (props.get(PropId::Popover).is_some()
+                    || props.get(PropId::SemanticTag).is_some()
+                    || props.get(PropId::AccessibilityRole).is_some())
+            {
+                return None;
+            }
+        }
+        // Orphan with no parent, no starts, no bare style, no bold_text:
+        // InheritedStyle is own rows + document_style for any unset inherited rows.
+        let mut inh = InheritedStyle::new(own);
+        let doc_fill = self
+            .document_style
+            .mask
+            .intersect(StyleMask::INHERITED)
+            .minus(own.mask);
+        if !doc_fill.is_empty() {
+            inh.copy_rows(&self.document_style, doc_fill);
+        }
+        let mut said_style = StyleMask::EMPTY;
+        if own.mask.has(StyleId::FontWeight) {
+            said_style.set(StyleId::FontWeight);
+        }
+        if own.mask.has(StyleId::LineHeight) {
+            said_style.set(StyleId::LineHeight);
+        }
+        if column == Column::Ios && own.mask.has(StyleId::FontSize) {
+            said_style.set(StyleId::FontSize);
+        }
+        let ctx = DefaultContext {
+            alert: 0,
+            mac_menu: None,
+            header: false,
+            inside_header: false,
+            tab_bar: false,
+            tab: false,
+            native_tab: false,
+            segmented: false,
+            said_style,
+            ink_said: own.written.has(StyleId::TextColor),
+        };
+        Some((inh, ctx))
+    }
+
+    /// True if `child` (now with `parent(child) == Some(slot)`) can safely
+    /// derive its `InheritedStyle` and `DefaultContext` in O(1) from
+    /// `parent_cascade` without re-walking `slot`'s ancestors (LLP 1214).
+    /// Any non-trivial cascade stop falls back to the exact full walk.
+    #[inline]
+    pub(crate) fn child_can_use_parent_cascade(&self, child: u32, parent: &ParentCascade) -> bool {
+        if self.bold_text {
+            return false;
+        }
+        let own = &self.styles[child as usize];
+        // Bare `font-size` text style on an ancestor or on `child` can interact
+        // with `written` clears and `said_style`.
+        if parent.has_bare_ancestor || !own.relative.is_empty() {
+            return false;
+        }
+        // Any child that is a native control/field/button, a hosted readout,
+        // or could have structural starts or special parent-dependent context.
+        let ty = self.node_type(child);
+        if matches!(ty, NodeType::Control | NodeType::TextInput) {
+            return false;
+        }
+        if self.bar_text.start.is_some()
+            && (self.hosted_readout(child) || self.bar_overrides_implied_color(child))
+        {
+            return false;
+        }
+        if parent.is_alert_parent || parent.is_mac_menu_parent || parent.is_tablist {
+            return false;
+        }
+        if parent.has_nav_key && self.props(child).str(PropId::SemanticTag) == Some("header") {
+            return false;
+        }
+        let column = metrics::column();
+        if column == Column::Ios {
+            // iOS implicit body leading applies to Text when LineHeight is unsaid
+            // and FontSize/FontFamily match document defaults. When `parent`
+            // already sets FontSize (said_style has FontSize) and `slot` does not
+            // have `ios_parent_body`, `implicit_body_leading` is guaranteed None.
+            if parent.ios_parent_body {
+                return false;
+            }
+            if ty == NodeType::Text
+                && !own.mask.has(StyleId::LineHeight)
+                && !own.written.has(StyleId::LineHeight)
+                && !parent.said_style.has(StyleId::LineHeight)
+                && !parent.said_style.has(StyleId::FontSize)
+                && !own.mask.has(StyleId::FontSize)
+            {
+                return false;
+            }
+        }
+        // Any structural start on `child` itself (dialog, popover, tablist,
+        // segmented radiogroup).
+        if self.has_structural_candidates() {
+            let props = self.props(child);
+            if !props.is_empty()
+                && (props.get(PropId::Popover).is_some()
+                    || props.get(PropId::SemanticTag).is_some()
+                    || props.get(PropId::AccessibilityRole).is_some())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Derive `child`'s `InheritedStyle` in O(1) from its parent's pre-computed
+    /// `ParentCascade`. Caller must have checked `child_can_use_parent_cascade`.
+    #[inline]
+    pub(crate) fn child_inherited_from_parent(
+        &self,
+        child: u32,
+        parent: &ParentCascade,
+    ) -> InheritedStyle {
+        let own = &self.styles[child as usize];
+        let own_inherited = own.mask.intersect(StyleMask::INHERITED);
+        let mut out = InheritedStyle::new(&parent.inherited);
+        if !own_inherited.is_empty() {
+            out.copy_rows(own, own_inherited);
+        }
+        out
+    }
+
+    /// Derive `child`'s `DefaultContext` in O(1) from its parent's pre-computed
+    /// `ParentCascade`. Caller must have checked `child_can_use_parent_cascade`.
+    #[inline]
+    pub(crate) fn child_default_context_from_parent(
+        &self,
+        child: u32,
+        parent: &ParentCascade,
+    ) -> DefaultContext {
+        let own = &self.styles[child as usize];
+        let mut said_style = parent.said_style;
+        if own.mask.has(StyleId::FontWeight) {
+            said_style.set(StyleId::FontWeight);
+        }
+        if own.mask.has(StyleId::LineHeight) {
+            said_style.set(StyleId::LineHeight);
+        }
+        if metrics::column() == Column::Ios && own.mask.has(StyleId::FontSize) {
+            said_style.set(StyleId::FontSize);
+        }
+        let ink_said = if parent.is_control {
+            false
+        } else if own.written.has(StyleId::TextColor) {
+            true
+        } else if own.mask.has(StyleId::TextColor) {
+            false
+        } else {
+            parent.ink_said
+        };
+        DefaultContext {
+            alert: 0,
+            mac_menu: None,
+            header: false,
+            inside_header: parent.inside_header,
+            tab_bar: false,
+            tab: false,
+            native_tab: false,
+            segmented: false,
+            said_style,
+            ink_said,
+        }
+    }
+
+    /// Derive `child`'s `direction` provenance in O(1) for `natural_text`.
+    /// Caller must have checked `child_can_use_parent_cascade`.
+    #[inline]
+    pub(crate) fn child_direction_written_from_parent(
+        &self,
+        child: u32,
+        parent: &ParentCascade,
+    ) -> bool {
+        let own = &self.styles[child as usize];
+        own.mask.has(StyleId::Direction) || parent.direction_written
+    }
+
     pub(crate) fn default_context(&self, slot: u32) -> DefaultContext {
         DefaultContext {
             alert: self.alert_context(slot),
@@ -392,6 +760,7 @@ impl NodeArena {
                     || self.has_prop(PropId::AccessibilityRole)
             }
             Column::Mac => self.has_prop(PropId::Popover),
+            Column::Material => self.has_prop(PropId::SemanticTag),
             _ => false,
         }
     }
@@ -408,6 +777,9 @@ impl NodeArena {
                 self.alert_start(slot),
             ),
             Column::Mac if self.has_prop(PropId::Popover) => {
+                (None, None, None, self.alert_start(slot))
+            }
+            Column::Material if self.has_prop(PropId::SemanticTag) => {
                 (None, None, None, self.alert_start(slot))
             }
             _ => (None, None, None, None),
@@ -449,6 +821,14 @@ impl NodeArena {
         out
     }
 
+    #[inline]
+    fn own_row_ignored(&self, slot: u32, id: StyleId) -> bool {
+        let own = &self.styles[slot as usize];
+        !own.written.has(id)
+            && ((id == StyleId::FontSize && self.control_size_overrides_implied_font(slot))
+                || (id == StyleId::TextColor && self.bar_overrides_implied_color(slot)))
+    }
+
     /// The slot whose own row supplies `id` for `slot`: the slot itself when
     /// it sets the row; for a row the schema marks inherited, the nearest
     /// logical ancestor that does; `None` when the initial value applies
@@ -457,11 +837,7 @@ impl NodeArena {
         let mut cur = Some(slot);
         while let Some(s) = cur {
             let own = &self.styles[s as usize];
-            if own.mask.has(id)
-                && !(id == StyleId::FontSize
-                    && !own.written.has(StyleId::FontSize)
-                    && self.control_size_overrides_implied_font(s))
-            {
+            if own.mask.has(id) && !self.own_row_ignored(s, id) {
                 return Some(s);
             }
             if self
@@ -552,11 +928,7 @@ impl NodeArena {
         let mut cur = Some(slot);
         while let Some(s) = cur {
             let own = &self.styles[s as usize];
-            if own.mask.has(id)
-                && !(id == StyleId::FontSize
-                    && !own.written.has(StyleId::FontSize)
-                    && self.control_size_overrides_implied_font(s))
-            {
+            if own.mask.has(id) && !self.own_row_ignored(s, id) {
                 return own;
             }
             if check_starts && !own.written.has(id) {
@@ -622,11 +994,7 @@ impl NodeArena {
         let mut cur = Some(slot);
         while let Some(s) = cur {
             let own = &self.styles[s as usize];
-            if own.mask.has(id)
-                && !(id == StyleId::FontSize
-                    && !own.written.has(StyleId::FontSize)
-                    && self.control_size_overrides_implied_font(s))
-            {
+            if own.mask.has(id) && !self.own_row_ignored(s, id) {
                 return None;
             }
             if self
@@ -692,16 +1060,24 @@ impl NodeArena {
         rows: StyleMask,
         mut copy: impl FnMut(&'a StyleProps, StyleMask, CascadeSource),
     ) {
-        let own = &self.styles[slot as usize];
-        let own_mask = if rows.has(StyleId::FontSize)
-            && own.mask.has(StyleId::FontSize)
-            && !own.written.has(StyleId::FontSize)
-            && self.control_size_overrides_implied_font(slot)
-        {
-            own.mask.minus(StyleMask::of(StyleId::FontSize))
-        } else {
-            own.mask
+        let effective_mask = |s: u32, style: &StyleProps, want: StyleMask| {
+            let mut mask = style.mask;
+            if want.has(StyleId::FontSize)
+                && mask.has(StyleId::FontSize)
+                && self.own_row_ignored(s, StyleId::FontSize)
+            {
+                mask = mask.minus(StyleMask::of(StyleId::FontSize));
+            }
+            if want.has(StyleId::TextColor)
+                && mask.has(StyleId::TextColor)
+                && self.own_row_ignored(s, StyleId::TextColor)
+            {
+                mask = mask.minus(StyleMask::of(StyleId::TextColor));
+            }
+            mask
         };
+        let own = &self.styles[slot as usize];
+        let own_mask = effective_mask(slot, own, rows);
         let mut pending = rows.intersect(StyleMask::INHERITED).minus(own_mask);
         if pending.is_empty() {
             return;
@@ -739,15 +1115,7 @@ impl NodeArena {
                     }
                 }
             }
-            let mask = if pending.has(StyleId::FontSize)
-                && ancestor.mask.has(StyleId::FontSize)
-                && !ancestor.written.has(StyleId::FontSize)
-                && self.control_size_overrides_implied_font(p)
-            {
-                ancestor.mask.minus(StyleMask::of(StyleId::FontSize))
-            } else {
-                ancestor.mask
-            };
+            let mask = effective_mask(p, ancestor, pending);
             let found = pending.intersect(mask);
             if !found.is_empty() {
                 copy(ancestor, found, CascadeSource::Row(p));

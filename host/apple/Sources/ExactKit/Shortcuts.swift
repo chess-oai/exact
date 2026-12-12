@@ -73,9 +73,9 @@ extension Presenter {
         let modal = shortcutModal
         #if os(macOS)
         var best = 0
-        for (index, entry) in menus.entries.enumerated() {
+        for entry in menus.entries {
             if let modal, !shortcutWithin(entry.popover, modal) { continue }
-            if node.isDescendant(of: entry.popover) { best = max(best, index + 1) }
+            if node.isDescendant(of: entry.popover) { best = max(best, entry.order) }
         }
         return best
         #else
@@ -90,24 +90,33 @@ extension Presenter {
     }
 
     /// Minimum layer rank required for a plain `Escape` shortcut to fire when
-    /// an open auto-dismissing popover is active within the modal boundary (0
-    /// when none is open, or only manual popovers are open).
+    /// an open dismissible popover (`auto` or `hint`) is active within the
+    /// modal boundary (0 when none is open, or only manual popovers are open).
     func shortcutAutoEscapeFloor() -> Int {
         let modal = shortcutModal
         #if os(macOS)
         var floor = 0
-        for (index, entry) in menus.entries.enumerated() {
-            guard entry.value != "manual" else { continue }
+        for entry in menus.entries {
+            guard entry.stack != nil || menus.platformEscapes(entry) else { continue }
             if let modal, !shortcutWithin(entry.popover, modal) { continue }
-            floor = max(floor, index + 1)
+            floor = max(floor, entry.order)
+        }
+        if let alert = alerts.presented, alert.popover, !alert.withdrawn,
+           alert.stack != nil || alerts.canEscape(alert),
+           let pop = alert.node, modal.map({ shortcutWithin(pop, $0) }) ?? true {
+            floor = max(floor, alert.order)
         }
         return floor
         #else
         var floor = 0
         for entry in menus.agentOpen.values {
-            guard let popover = entry.popover, popover.props["popover"] != "manual" else { continue }
+            guard let popover = entry.popover, entry.stack != nil else { continue }
             if let modal, !shortcutWithin(popover, modal) { continue }
             floor = max(floor, entry.order + 1)
+        }
+        if let menu = menus.barMenu, menu.stack != nil, let popover = menu.popover,
+           modal.map({ shortcutWithin(popover, $0) }) ?? true {
+            floor = max(floor, menu.order + 1)
         }
         return floor
         #endif

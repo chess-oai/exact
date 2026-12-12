@@ -6,7 +6,9 @@ import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { sha256, webRootPath } from '../../../scripts/origin.mjs';
+import { appDocumentPath, reservedPath, sha256, webRequestURL, webRootPath } from '../../../scripts/origin.mjs';
+import { hostedPage } from '../hosting-rule.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const serve = resolve(import.meta.dir, '../serve.mjs');
 const freePort = () => {
@@ -96,4 +98,21 @@ test('serve --origin still refuses an empty directory or a broken web root (#290
     rmSync(empty, { recursive: true, force: true });
     rmSync(broken, { recursive: true, force: true });
   }
+});
+
+test('webRequestURL and reservedPath treat leading // targets as paths, not authorities', () => {
+  const stations = webRequestURL('//stations?q=1');
+  expect([stations?.pathname, stations?.search]).toEqual(['//stations', '?q=1']);
+  expect(webRequestURL('///stations?q=1')?.pathname).toBe('///stations');
+  expect(webRequestURL(' //stations?q=1')?.pathname).toBe('//stations');
+  expect(webRequestURL('//__dev/open')?.pathname).toBe('//__dev/open');
+  expect(reservedPath('//__dev')).toBe(true);
+  expect(reservedPath('//__dev/open')).toBe(true);
+  expect(reservedPath('///__dev/open')).toBe(true);
+  expect(reservedPath('/foo/__dev')).toBe(false);
+  expect(appDocumentPath('//__dev/open', true)).toBe(false);
+
+  const routes = [{ pattern: '/', render: 'client' }, { pattern: '/stations', render: 'client' }];
+  const iter = hostedPage(stations.pathname, { navigation: true, miss: true, routes, file: function* () { return { body: '<html/>' }; } });
+  expect(iter.next().value).toEqual({ status: 301, location: '/stations' });
 });

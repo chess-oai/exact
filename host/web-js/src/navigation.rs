@@ -105,6 +105,30 @@ pub(crate) fn routes_args(plan: &exact_plan::Plan) -> String {
     }
 }
 
+impl Em<'_> {
+    /// Emit the stack-row marker for a three-column split root or middle site
+    /// (LLP 1127 D1), matching `Runner::stack_split_triple` and
+    /// `Runner::stack_split_middle`. Emits nothing outside recognized triple splits.
+    pub(super) fn mark_split(&mut self, node: u32, el: &str, scope: &crate::code::Scope) {
+        let plan = self.plan;
+        let node = exact_plan::NodesId(node);
+        let (roots, middles) = self.answers.split_middles();
+        if let Ok(at) = roots.binary_search_by_key(&node, |x| x.0) {
+            if let Some(idx) = scope.each_index(roots[at].1) {
+                self.out.push_str(&format!("{el}.$st={idx};"));
+                return;
+            }
+        }
+        if let Some(&(each, route, root)) = middles.get(&node) {
+            if let Some(idx) = scope.each_index(each) {
+                let m = scope.operand(serde_json::to_string(plan.str(route)).unwrap());
+                let r = scope.operand(serde_json::to_string(plan.str(root)).unwrap());
+                self.out.push_str(&format!("{el}.$sm=[{idx},{m},{r}];"));
+            }
+        }
+    }
+}
+
 /// A drag's `url`, `files` or files and names, and its formatted text and
 /// pictures: bound even when constant, for `drag.js`'s hooks to admit as the
 /// runner does on other hosts (LLP 1094.000 D1, D2, D14, D19).

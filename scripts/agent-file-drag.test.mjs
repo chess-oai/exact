@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileDrag } from './agent-drag.mjs';
 import { installPreGlueDropGuard, stopPreGlueDropGuard, receive } from '../host/web/drag-in.js';
+import { suiteBrowser } from './agent-launch.mjs';
 
 // The files the drops name exist, as a released path must; the fake Chrome below reads each by its name
 const fixtures = mkdtempSync(join(tmpdir(), 'exact-file-drag-'));
@@ -1088,3 +1089,100 @@ test('fileDrag release lifecycle handles untracked fields, navigation before or 
     globalThis.document = prevDoc;
   }
 });
+
+test('fileDrag accepts a file drop on an enabled file input, refuses mismatched counts/disabled/forbidden, and names positioned covers as that point', async () => {
+  const prevExact = globalThis.exact;
+  const dir = mkdtempSync(join(tmpdir(), 'exact-file-input-drag-'));
+  const f1 = join(dir, 'one.txt'), f2 = join(dir, 'two.txt');
+  writeFileSync(f1, 'one');
+  writeFileSync(f2, 'two');
+  const srv = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch: () => new Response(`<!doctype html>
+      <input id="single" type="file" style="position:fixed;left:0;top:0;width:160px;height:40px">
+      <input id="multi" type="file" multiple style="position:fixed;left:0;top:50px;width:160px;height:40px">
+      <input id="off" type="file" disabled style="position:fixed;left:0;top:100px;width:160px;height:40px">
+      <div id="forbid" data-dropaccept="none" style="position:fixed;left:0;top:150px;width:160px;height:40px">
+        <input id="inside-forbid" type="file" style="width:160px;height:40px">
+      </div>
+      <div id="under" style="position:fixed;left:200px;top:0;width:120px;height:60px"></div>
+      <div id="cover" style="position:fixed;left:200px;top:0;width:40px;height:60px"></div>
+      <script>
+        window.changes = [];
+        for (const id of ['single', 'multi', 'off', 'inside-forbid']) {
+          const el = document.getElementById(id);
+          el.addEventListener('change', () => window.changes.push([id, [...el.files].map(f => f.name)]));
+        }
+        window.exact = {
+          views: new Map([
+            [1, document.getElementById('single')],
+            [2, document.getElementById('multi')],
+            [3, document.getElementById('off')],
+            [4, document.getElementById('inside-forbid')],
+            [5, document.getElementById('under')],
+          ]),
+        };
+      </script>`, { headers: { 'Content-Type': 'text/html' } }),
+  });
+  let browser;
+  try {
+    browser = await suiteBrowser('chromium');
+    const page = await browser.newPage();
+    const cdp = await page.context().newCDPSession(page);
+    await page.goto(srv.url.href);
+    const call = (method, params) => cdp.send(method, params);
+    const evaluate = (expr) => page.evaluate((code) => (0, eval)(code), expr);
+
+    // 1. Bare page: single file on <input type="file"> succeeds and populates input.files.
+    await fileDrag({ kind: 'drop', opts: { drop: [f1] }, id: 1, x: 40, y: 20, dragged: null, call, evaluate });
+    expect(await page.evaluate(() => [...document.getElementById('single').files].map((f) => f.name))).toEqual(['one.txt']);
+    // 2. Multiple files on single-file input refused before drop; multiple files on `multiple` input succeed.
+    await expect(fileDrag({ kind: 'drop', opts: { drop: [f1, f2] }, id: 1, x: 40, y: 20, dragged: null, call, evaluate }))
+      .rejects.toThrow('view 1 took no drop: nothing at its middle takes this drag');
+    await fileDrag({ kind: 'drop', opts: { drop: [f1, f2] }, id: 2, x: 40, y: 70, dragged: null, call, evaluate });
+    expect(await page.evaluate(() => [...document.getElementById('multi').files].map((f) => f.name))).toEqual(['one.txt', 'two.txt']);
+    // 3. Disabled file input and plain-text-only drop on file input are refused.
+    await expect(fileDrag({ kind: 'drop', opts: { drop: [f1] }, id: 3, x: 40, y: 120, dragged: null, call, evaluate }))
+      .rejects.toThrow('view 3 took no drop');
+    await expect(fileDrag({ kind: 'drop', opts: { drop: [], text: 'hello' }, id: 1, x: 40, y: 20, dragged: null, call, evaluate }))
+      .rejects.toThrow('view 1 took no drop');
+    // 4. Positioned covered drag says "that point", not "its middle".
+    await expect(fileDrag({ kind: 'drop', opts: { drop: [f1], at: [10, 10] }, id: 5, x: 210, y: 10, dragged: null, call, evaluate }))
+      .rejects.toThrow('view 5 took no drop: something else covers that point, and a drag there reaches what is over it');
+    // 5. With Exact's pre-glue drop guard active (the real Exact drop tracker), an enabled file input still claims
+    // its file drop, while a refusing Exact drop ancestor (`dropAccept="none"`) still refuses.
+    const listeners = new Map();
+    const doc = {
+      addEventListener: (t, fn) => { if (!listeners.has(t)) listeners.set(t, new Set()); listeners.get(t).add(fn); },
+      removeEventListener: (t, fn) => listeners.get(t)?.delete(fn),
+      elementFromPoint: () => null,
+    };
+    const prevDoc = globalThis.document;
+    globalThis.document = doc;
+    try {
+      installPreGlueDropGuard(doc);
+      const fire = (target, files) => {
+        const dt = { types: ['Files'], files, items: files.map((f) => ({ kind: 'file', type: f.type, getAsFile: () => f })), effectAllowed: 'copy' };
+        const ev = { type: 'drop', target, clientX: 10, clientY: 10, dataTransfer: dt, preventDefault() {}, stopPropagation() {} };
+        for (const fn of [...(listeners.get('drop') ?? [])]) fn(ev);
+        return globalThis[Symbol.for('exact.lastDropOutcome')];
+      };
+      const oneInput = { localName: 'input', multiple: false, isConnected: true, parentNode: null, closest: (s) => (s.includes('type=file') ? oneInput : null) };
+      expect(fire(oneInput, [{ name: 'a.txt', type: 'text/plain' }])).toMatchObject({ dropped: true, claimed: true, tracked: true });
+      expect(fire(oneInput, [{ name: 'a.txt', type: 'text/plain' }, { name: 'b.txt', type: 'text/plain' }])).toMatchObject({ dropped: true, claimed: false, tracked: true });
+      const multiInput = { localName: 'input', multiple: true, isConnected: true, parentNode: null, closest: (s) => (s.includes('type=file') ? multiInput : null) };
+      expect(fire(multiInput, [{ name: 'a.txt', type: 'text/plain' }, { name: 'b.txt', type: 'text/plain' }])).toMatchObject({ dropped: true, claimed: true, tracked: true });
+      const forbidding = { localName: 'div', isConnected: true, parentNode: null, getAttribute: (k) => (k === 'data-dropaccept' ? 'none' : null), hasAttribute: (k) => k === 'data-dropaccept', closest: () => null, exactDrop: { allowed: () => true, capture: () => '' } };
+      const nestedInput = { localName: 'input', multiple: false, isConnected: true, parentNode: forbidding, closest: (s) => (s.includes('type=file') ? nestedInput : null) };
+      expect(fire(nestedInput, [{ name: 'a.txt', type: 'text/plain' }])).toMatchObject({ dropped: true, claimed: false, refused: true, tracked: true });
+      stopPreGlueDropGuard(doc);
+    } finally {
+      globalThis.document = prevDoc;
+    }
+  } finally {
+    await browser?.close();
+    srv.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+    globalThis.exact = prevExact;
+  }
+}, 30000);

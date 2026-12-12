@@ -184,7 +184,7 @@ public final class LanguageModelModule: ExactPackage {
 
     func windowOf(_ s: ModelSession) -> Int { agent ? agentWindow : s.window }
     private func turnCost(_ t: ModelTurn) -> Int {
-        (t.input.map(Self.cost) ?? 0) + (t.reply.map(Self.cost) ?? 0) + t.calls.reduce(0) { $0 + Self.cost($1.arguments + ($1.result ?? "")) }
+        (t.input.map(Self.cost) ?? 0) + (t.reply.map(Self.cost) ?? 0) + t.calls.reduce(0) { $0 + Self.cost($1.fullArguments + ($1.fullResult ?? $1.result ?? "")) }
     }
     func counted(_ s: ModelSession) -> Int {
         (s.system.map(Self.cost) ?? 0) + s.toolCost + s.turns.reduce(0) { $0 + turnCost($1) }

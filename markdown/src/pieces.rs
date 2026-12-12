@@ -173,6 +173,25 @@ pub fn pieces(source: &str) -> Vec<Piece> {
     pieces_with(source, &Atoms::default())
 }
 
+/// Literal text pieces interleaved with the declared atom pills.
+pub fn atom_pieces(source: &str, atoms: &Atoms) -> Vec<Piece> {
+    let found = crate::atoms::recognize_plain(source, atoms);
+    let offsets = crate::offsets::Offsets::new(source);
+    let mut pieces = Vec::new();
+    let mut at = 0;
+    for atom in found {
+        if at < atom.range.start {
+            pieces.push(Piece::glyph(&source[at..atom.range.start], Role::Ink));
+        }
+        pieces.push(atom_piece(source, &offsets, atoms, &atom, &[], 1.0, 0, 0.0));
+        at = atom.range.end;
+    }
+    if at < source.len() {
+        pieces.push(Piece::glyph(&source[at..], Role::Ink));
+    }
+    pieces
+}
+
 /// The pieces with `atoms` recognized: each atom one piece whose text is its
 /// label, its runs of white space one space (LLP 1045.000 D4, D6).
 pub fn pieces_with(source: &str, atoms: &Atoms) -> Vec<Piece> {
@@ -451,10 +470,7 @@ fn atom_piece(
 ) -> Piece {
     let text = &source[a.range.clone()];
     let face = atoms.face(text);
-    let label = face
-        .map(|f| f.label.as_str())
-        .filter(|l| !l.is_empty())
-        .unwrap_or(&a.default);
+    let label = a.label(atoms, text);
     // The formats of the whole atom: those every span inside it shares.
     let mut flags: Option<u8> = None;
     for (r, f, _) in spans {

@@ -155,7 +155,9 @@ impl Transitions {
             return Ok(Transitions::NONE);
         }
         let mut out = Vec::new();
-        for decl in split_top_level(text, ',') {
+        let declarations = split_top_level(text, ',');
+        let mut none = false;
+        for decl in &declarations {
             let parts: Vec<&str> = split_top_level(decl.trim(), ' ')
                 .into_iter()
                 .filter(|p| !p.is_empty())
@@ -170,6 +172,8 @@ impl Transitions {
                 return Err(ParseError::BadShape(format!("`{decl}` has more than four parts: a transition is a property, a duration, an easing and a delay")));
             }
             let mut property = None;
+            // `none` in a property's place (CSS Transitions 1 §2.5).
+            let mut declares_none = false;
             let mut duration = 0.0;
             let mut delay = 0.0;
             let mut timing = None;
@@ -188,10 +192,15 @@ impl Transitions {
                     // A number is never a property or an easing here: a time
                     // written without its unit.
                     return Err(ParseError::BadTime((*part).to_string()));
+                } else if part.eq_ignore_ascii_case("none") {
+                    if property.is_some() || declares_none {
+                        return Err(ParseError::BadShape(format!("`{decl}` names two properties: a transition names one (`all` for every one)")));
+                    }
+                    declares_none = true;
                 } else if let Some(named) =
                     TransitionProperty::from_name(&part.to_ascii_lowercase())
                 {
-                    if property.is_some() {
+                    if property.is_some() || declares_none {
                         return Err(ParseError::BadShape(format!("`{decl}` names two properties: a transition names one (`all` for every one)")));
                     }
                     property = Some(named);
@@ -203,7 +212,7 @@ impl Transitions {
                                 "`{decl}` has two easings: a transition takes one"
                             )))
                         }
-                        Err(ParseError::BadEasing(_)) if property.is_none() => {
+                        Err(ParseError::BadEasing(_)) if property.is_none() && !declares_none => {
                             return Err(ParseError::UnknownProperty((*part).to_string()))
                         }
                         Err(error) => return Err(error),
@@ -217,7 +226,19 @@ impl Transitions {
                 timing: timing.unwrap_or(TimingFunction::Easing(Easing::Ease)),
             };
             t.validate().map_err(ParseError::Invalid)?;
+            // `none` as a transition's property is a list of its own: with
+            // another transition the declaration is invalid (§2.5), and alone
+            // it has no transitions, however long or eased.
+            if declares_none {
+                if declarations.len() > 1 {
+                    return Err(ParseError::BadShape(format!("`{text}` has `none` beside another transition: `none` is a list of its own")));
+                }
+                none = true;
+            }
             out.push(t);
+        }
+        if none {
+            return Ok(Transitions::NONE);
         }
         let ts = Transitions(out);
         ts.validate().map_err(ParseError::Invalid)?;
@@ -561,6 +582,54 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(0.0, 0.0), (0.2, 0.0), (0.8, 1.0), (1.0, 1.0)]
         );
+    }
+
+    /// CSS Transitions 1 §2.5: a `<single-transition>` is `[ none |
+    /// <single-transition-property> ] || <time> || <easing-function> || <time>`,
+    /// and with more than one transition none may have `none`. Chromium's
+    /// `CSS.supports("transition", …)` gives these verdicts, but for the
+    /// negative and infinite durations, which this grammar refuses everywhere.
+    #[test]
+    fn none_names_a_transitions_property_only_in_a_list_of_one() {
+        for text in [
+            "none 1s",
+            "1s none",
+            "NONE 1s",
+            "none 1s ease 2s",
+            "none ease",
+            "none 0s -1s",
+            "none 0s linear(0, 1)",
+            "none -exact-spring(300, 30, 1) 0s 0.2s",
+        ] {
+            assert_eq!(Transitions::parse(text), Ok(Transitions::NONE), "{text}");
+        }
+        for text in [
+            "none, opacity 1s",
+            "opacity 1s, none 1s",
+            "none 1s, none 1s",
+            "none none",
+            "none opacity",
+            "opacity none",
+            "all none",
+            "none -1s",
+            "none 1s 2s 3s",
+            "none 1s ease linear",
+            "none 1e999s",
+            "none 1s steps(0)",
+            "none -exact-spring(300, 30, 1) 1s",
+            "none bounce",
+            "none 1",
+        ] {
+            assert!(Transitions::parse(text).is_err(), "{text}");
+        }
+        assert_eq!(
+            Transitions::parse("none bounce"),
+            Err(ParseError::BadEasing("bounce".into()))
+        );
+        assert!(matches!(
+            Transitions::parse("none 1s, opacity 1s"),
+            Err(ParseError::BadShape(_))
+        ));
     }
 
     #[test]

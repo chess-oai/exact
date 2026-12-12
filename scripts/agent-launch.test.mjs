@@ -184,6 +184,7 @@ test('--reader and --headless name the Android carrier as drive flags', () => {
 // `-fp-contract=off` is in `build.rustflags`). A run for another target, or for the host, is left alone.
 test('the Android build links its libraries with 16 KB pages, beside the flags Cargo would use', async () => {
   const { ANDROID_PAGE_SIZE: page, ANDROID_RELR: relr, androidCargo } = await import('./cargo-check.mjs');
+  expect(relr).toBe('-Clink-arg=-Wl,--pack-dyn-relocs=android+relr,--use-android-relr-tags');
   const abi = '-Clink-arg=-lc++abi', config = ['--config', `build.rustflags=["${page}","${relr}","${abi}"]`];
   const run = (env, args = ['build', '-p', 'app', '--target', 'aarch64-linux-android']) => {
     const [, argv, { env: out }] = androidCargo('cargo', args, { env });

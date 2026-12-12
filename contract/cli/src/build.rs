@@ -407,22 +407,21 @@ fn build(options: &Options) -> ExitCode {
     };
     let (plan, map) = match compiled {
         Ok(_) if !refused.is_empty() => {
-            let errors = contract::CompileError::distinct(refused, usize::MAX);
+            let errors = contract::CompileError::distinct(refused, contract::MAX_DIAGNOSTICS);
             return report(&errors, 1);
         }
         Ok(compiled) => compiled,
         Err(mut errors) => {
-            let compile_refused = errors.len() > words;
             let mut tail = errors.split_off(words);
             tail.extend(refused);
             debug_assert!(tail.iter().all(|e| e.id != "bake-undeclared-data"));
-            let limit = match compile_refused
-                && !tail
-                    .iter()
-                    .any(|e| contract_syntax::migrate::is_retired(&e.id))
+            let limit = if tail
+                .iter()
+                .any(|e| contract_syntax::migrate::is_retired(&e.id))
             {
-                true => contract::MAX_DIAGNOSTICS,
-                false => usize::MAX,
+                usize::MAX
+            } else {
+                contract::MAX_DIAGNOSTICS
             };
             let tail = contract::CompileError::distinct(tail, limit);
             if json {

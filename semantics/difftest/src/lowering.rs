@@ -188,12 +188,24 @@ fn plan_info(plan: &Plan, shared: &SharingContext) -> String {
     }
     for a in &plan.actions {
         let writes: Vec<u32> = a.writes.iter().map(|w| plan.write(w).slot.0).collect();
-        bodies.push(body(
-            ".action",
-            plan.str(a.name),
-            plan.code(a.body),
-            &writes,
-        ));
+        let mut declaration = body(".action", plan.str(a.name), plan.code(a.body), &writes);
+        if let Some(action) = shared
+            .actions
+            .iter()
+            .find(|action| action.name == plan.str(a.name))
+        {
+            if action.owner.is_some() || !action.captures.is_empty() {
+                let source_owner = action
+                    .owner
+                    .map_or(".none".into(), |(tag, arm)| format!(".some ({tag}, {arm})"));
+                declaration.pop();
+                declaration.push_str(&format!(
+                    ", sourceOwner := {source_owner}, captures := [{}] }}",
+                    action.captures.join(", ")
+                ));
+            }
+        }
+        bodies.push(declaration);
     }
     let regions: Vec<String> = shared
         .regions
@@ -201,8 +213,19 @@ fn plan_info(plan: &Plan, shared: &SharingContext) -> String {
         .enumerate()
         .map(|(plan, source)| format!("({}, {plan})", source.tag))
         .collect();
+    let fns: Vec<String> = (0..plan.fn_count())
+        .map(|i| {
+            let row = plan.fn_row(exact_plan::FnsId(i as u32));
+            format!(
+                "({}, {}, {})",
+                row.arity,
+                row.value,
+                string(&hex(plan.shared(row.body)))
+            )
+        })
+        .collect();
     format!(
-        "{{ strings := #[{}],\n    types := #[{}],\n    slots := [{}],\n    derives := [{}],\n    executables := [{}],\n    regions := [{}],\n    regionRosterMatches := {},\n    resources := [{}],\n    mutations := [{}],\n    bodies := [{}] }}",
+        "{{ strings := #[{}],\n    types := #[{}],\n    slots := [{}],\n    derives := [{}],\n    executables := [{}],\n    regions := [{}],\n    regionRosterMatches := {},\n    resources := [{}],\n    mutations := [{}],\n    fns := [{}],\n    bodies := [{}] }}",
         strings.join(", "),
         types.join(", "),
         slots.join(", "),
@@ -212,6 +235,7 @@ fn plan_info(plan: &Plan, shared: &SharingContext) -> String {
         region_roster_matches,
         resources.join(", "),
         mutations.join(", "),
+        fns.join(", "),
         bodies.join(",\n      ")
     )
 }
@@ -550,6 +574,7 @@ mod tests {
             stored: false,
             launch: Default::default(),
             prerendered: false,
+            web_host: false,
         };
         let emit_entries: Vec<Entry> = vec![(
             case("corpus/emit.contract:1"),

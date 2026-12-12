@@ -39,7 +39,7 @@ pub fn declared_types(compat: &str) -> Result<Vec<FileType>, String> {
     if compat.is_empty() {
         return Ok(Vec::new());
     }
-    let json = serde_json::from_str::<serde_json::Value>(compat)
+    let json = crate::compat_json(compat)
         .map_err(|error| format!("compatibility metadata is not JSON: {error}"))?;
     let Some(handlers) = json.pointer("/inputs/fileHandlers") else {
         return Ok(Vec::new());

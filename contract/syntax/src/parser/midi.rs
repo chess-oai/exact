@@ -50,6 +50,7 @@ impl Parser {
                     id: "syntax-expected-step",
                     message: format!("`{word}` is not a byte: each is two hex digits, {usage}"),
                     span: first.span,
+                    related: Vec::new(),
                 });
             };
             out.push(byte);
@@ -147,8 +148,7 @@ impl Parser {
                         return Err(SyntaxError {
                             id: "syntax-expected-step",
                             message: format!("`midi.state` is prompt, granted, denied or unavailable, not `{word}`"),
-                            span: word_at,
-                        });
+                            span: word_at, related: Vec::new() });
                     }
                     state.replace(word).is_some()
                 }
@@ -158,8 +158,7 @@ impl Parser {
                     return Err(SyntaxError {
                         id: "syntax-expected-step",
                         message: format!("`prefer` sets `midi.state`, `midi.inputs` and `midi.outputs`, not `midi.{other}`: {USAGE}"),
-                        span: at,
-                    })
+                        span: at, related: Vec::new() })
                 }
             };
             if twice {
@@ -167,6 +166,7 @@ impl Parser {
                     id: "syntax-expected-step",
                     message: format!("`midi.{fact}` is given twice"),
                     span: at,
+                    related: Vec::new(),
                 });
             }
         }

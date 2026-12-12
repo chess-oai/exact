@@ -70,7 +70,7 @@ pub(crate) struct Task {
 /// The manifest's items in `compat`, in order: each with a name and an app
 /// path.
 pub(crate) fn tasks(compat: &str) -> Vec<Task> {
-    let Ok(record) = serde_json::from_str::<serde_json::Value>(compat) else {
+    let Ok(record) = exact_painted::compat_json(compat) else {
         return Vec::new();
     };
     let items = record["inputs"]["shortcuts"]

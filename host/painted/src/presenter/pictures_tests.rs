@@ -174,10 +174,11 @@ fn hiding_a_package_picture_suppresses_queued_request_and_releases_waiting_entri
     assert_eq!(p.images().bitmaps.len(), 1);
 }
 
-fn answer_non_picture_requests(p: &mut Presenter<PhotoGrants>) {
+fn answer_non_picture_requests(p: &mut Presenter<PhotoGrants>) -> bool {
     let Some(words) = p.take_requests() else {
-        return;
+        return false;
     };
+    let mut answered = false;
     let mut at = 0;
     while at < words.len() {
         let end = at + 3 + words[at + 2] as usize;
@@ -188,12 +189,81 @@ fn answer_non_picture_requests(p: &mut Presenter<PhotoGrants>) {
             let body = String::from_utf8_lossy(&bytes);
             if body.contains("\"source\"") {
                 p.answer_request(words[at + 1] as u32, Some("1"));
+                answered = true;
             } else if !body.contains("\"picture\"") {
                 p.answer_request(words[at + 1] as u32, Some("{}"));
+                answered = true;
             }
         }
         at = end;
     }
+    answered
+}
+
+#[cfg(unix)]
+fn wait_executor_wake(p: &Presenter<PhotoGrants>, limit: std::time::Duration) {
+    let mut fd = libc::pollfd {
+        fd: p.executor.fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = limit.as_millis().clamp(1, 50) as i32;
+    // SAFETY: one valid pollfd for the duration of the call.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::poll(&mut fd, 1, ms);
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_executor_wake(_: &Presenter<PhotoGrants>, limit: std::time::Duration) {
+    std::thread::sleep(limit.min(std::time::Duration::from_millis(5)));
+}
+
+/// Boot a photo-backed route fixture and wait until its module resources settle,
+/// answering non-picture requests as the executor worker delivers them.
+fn boot_photo_app(source: &str) -> Presenter<PhotoGrants> {
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &photo_plan(source),
+        PhotoGrants,
+        (300., 400.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.serve_requests();
+    p.bind_modules(vec![], vec!["photos".into()]);
+    p.bind_pictures();
+    let value_landed = |p: &Presenter<PhotoGrants>| {
+        serde_json::from_str::<serde_json::Value>(&exact_runner::agent::state(p.host().runner()))
+            .ok()
+            .and_then(|s| s["resources"]["value"].as_f64())
+            == Some(1.)
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        p.run_commands(|| PhotoGrants);
+        settle(&mut p);
+        let answered = answer_non_picture_requests(&mut p);
+        if !answered && !p.pending() && value_landed(&p) {
+            break;
+        }
+        let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            panic!(
+                "photo app boot did not settle: pending={} state={}",
+                p.pending(),
+                exact_runner::agent::state(p.host().runner()),
+            );
+        };
+        if !answered {
+            wait_executor_wake(&p, left);
+        }
+    }
+    settle(&mut p);
+    let _ = p.take_requests();
+    p
 }
 
 #[test]
@@ -230,33 +300,9 @@ component App
                 box id="target" testId="target" height=50
                 box height=400
 "##;
-    let boot = || {
-        let (mut p, error) = Presenter::boot_with_fixture_fonts(
-            &photo_plan(source),
-            PhotoGrants,
-            (300., 400.),
-            1.,
-            PathBuf::new(),
-            PainterChoice::Cpu,
-        )
-        .unwrap();
-        assert!(error.is_none(), "{error:?}");
-        p.serve_requests();
-        p.bind_modules(vec![], vec!["photos".into()]);
-        p.bind_pictures();
-        for _ in 0..8 {
-            p.run_commands(|| PhotoGrants);
-            settle(&mut p);
-            answer_non_picture_requests(&mut p);
-        }
-        settle(&mut p);
-        let _ = p.take_requests();
-        p
-    };
-
     // Part A: fragment below a shown fitted package photo stays held until pixels arrive,
     // without blocking worker waits (`images.pending()` stays false).
-    let mut p = boot();
+    let mut p = boot_photo_app(source);
     p.tap(test_id(&p, "go")).unwrap();
     settle(&mut p);
     p.run_commands(|| PhotoGrants);
@@ -290,7 +336,7 @@ component App
     );
 
     // Part B: hiding the package photo before it replies releases the fragment anchor.
-    let mut p = boot();
+    let mut p = boot_photo_app(source);
     p.tap(test_id(&p, "go")).unwrap();
     settle(&mut p);
     p.run_commands(|| PhotoGrants);
@@ -343,26 +389,7 @@ component App
                 box id="target" testId="target" height=50
                 box height=400
 "##;
-    let (mut p, error) = Presenter::boot_with_fixture_fonts(
-        &photo_plan(source),
-        PhotoGrants,
-        (300., 400.),
-        1.,
-        PathBuf::new(),
-        PainterChoice::Cpu,
-    )
-    .unwrap();
-    assert!(error.is_none(), "{error:?}");
-    p.serve_requests();
-    p.bind_modules(vec![], vec!["photos".into()]);
-    p.bind_pictures();
-    for _ in 0..8 {
-        p.run_commands(|| PhotoGrants);
-        settle(&mut p);
-        answer_non_picture_requests(&mut p);
-    }
-    settle(&mut p);
-    let _ = p.take_requests();
+    let mut p = boot_photo_app(source);
 
     p.tap(test_id(&p, "go")).unwrap();
     settle(&mut p);

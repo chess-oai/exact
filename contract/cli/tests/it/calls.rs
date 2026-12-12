@@ -11,6 +11,7 @@ use exact_plan::Value;
 use exact_runner::{DataError, DataSource, Event, Runner};
 
 mod action_props;
+mod size;
 mod values;
 
 /// `items()` answers two `Item`s, `x` and `y`; nothing else answers.
@@ -563,6 +564,36 @@ component Row
 }
 
 #[test]
+fn sibling_calls_keep_their_own_locals_and_read_the_same_child_prop() {
+    let mut r = boot(
+        r#"component App
+  view
+    Child(label="child")
+component Child
+  props
+    label: string
+  state left = ""
+  state right = ""
+  action first(value: string)
+    let local = value + label
+    left = local
+  action second(value: string)
+    let local = label + value
+    right = local
+  action both
+    let local = "A"
+    first(local)
+    second("B")
+  view
+    button press=both testId="both"
+      text `${left}/${right}` testId="result"
+"#,
+    );
+    press(&mut r, "both");
+    assert_eq!(text_of(&r, "result"), "Achild/childB");
+}
+
+#[test]
 fn a_let_after_a_call_reads_its_own_value_in_the_callees_freed_local() {
     let src = r#"component App
   state out = ""
@@ -1020,25 +1051,6 @@ fn each_call_refusal_says_what_to_write() {
         "component App\n  state n = 0\n  view\n    Child(go=n + 1)\n\ncomponent Child\n  props\n    go: action\n  state m = 0\n  action tap\n    go()\n    m = 1\n  view\n    button press=tap testId=\"go\"\n      text \"go\"\n",
         "syntax-call-target",
         "`go` is called by an action, so it must name an action, as `go=act` or `go=act(args)` does",
-    );
-}
-
-#[test]
-fn an_action_that_grows_past_the_bound_is_refused_before_it_is_built() {
-    // Each action calls the next twice: 2^12 copies of the last, were they
-    // built.
-    let mut src = String::from("component App\n  state n = 0\n  action a12\n    n = n + 1\n");
-    for i in (0..12).rev() {
-        src += &format!("  action a{i}\n    a{}()\n    a{}()\n", i + 1, i + 1);
-    }
-    src += "  view\n    button press=a0 testId=\"go\"\n      text \"go\"\n";
-    // `a3` is the first, in declaration order, whose expansion passes the
-    // bound: it would hold 1,534 statements (`a4`'s 766, twice, and its two
-    // calls).
-    says(
-        &src,
-        "syntax-call-size",
-        "`a3` grows past 1024 statements as its calls expand, at this call of `a12`: an action and every action it calls are one body; call fewer, or move the shared work into one action",
     );
 }
 

@@ -345,5 +345,47 @@ final class NamedWindowsTests: XCTestCase {
         app.performActionForItem(at: app.index(of: settings))
         XCTAssertEqual(routes(session), ["route-settings"])
     }
+
+    /// A named window reopened by AppKit state restoration still binds its
+    /// frame autosave name, so later moves persist for future openings.
+    @MainActor
+    func testRestoredNamedWindowBindsFrameAutosaveNameAndSavesMoves() throws {
+        _ = NSApplication.shared
+        let label = "restored-" + UUID().uuidString
+        let name = try XCTUnwrap(NSWindow.namedFrameAutosaveName(bundleID: "com.exact.test", named: label, scripted: false, pinnedDisplay: false))
+        XCTAssertNil(NSWindow.namedFrameAutosaveName(bundleID: "com.exact.test", named: nil, scripted: false, pinnedDisplay: false))
+        XCTAssertNil(NSWindow.namedFrameAutosaveName(bundleID: "com.exact.test", named: label, scripted: true, pinnedDisplay: false))
+        XCTAssertNil(NSWindow.namedFrameAutosaveName(bundleID: "com.exact.test", named: label, scripted: false, pinnedDisplay: true))
+        defer { NSWindow.removeFrame(usingName: name) }
+
+        let initialRect = NSRect(x: 120, y: 140, width: 420, height: 280)
+        let first = ExactDocumentWindow(contentRect: initialRect, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        first.isReleasedWhenClosed = false
+        XCTAssertFalse(first.prepareNamedFrameAutosave(name, restoring: false))
+        XCTAssertTrue(first.setFrameAutosaveName(name))
+        let olderFrame = first.frame
+        first.close()
+
+        // Reopened by state restoration: AppKit supplies the frame after restoration; autosave name must be bound.
+        let restored = ExactDocumentWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+                                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        restored.isReleasedWhenClosed = false
+        XCTAssertTrue(restored.prepareNamedFrameAutosave(name, restoring: true))
+        XCTAssertEqual(restored.frameAutosaveName, name)
+        let movedOrigin = NSPoint(x: olderFrame.minX + 90, y: olderFrame.minY + 70)
+        restored.setFrameOrigin(movedOrigin)
+        let movedFrame = restored.frame
+        XCTAssertNotEqual(movedFrame, olderFrame)
+        restored.close()
+
+        // Later opening restores the moved frame saved by the restored window, not the older frame.
+        let reopened = ExactDocumentWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+                                           styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        reopened.isReleasedWhenClosed = false
+        defer { reopened.close() }
+        XCTAssertTrue(reopened.prepareNamedFrameAutosave(name, restoring: false))
+        XCTAssertEqual(reopened.frameAutosaveName, name)
+        XCTAssertEqual(reopened.frame, movedFrame)
+    }
     #endif
 }

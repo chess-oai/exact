@@ -4,6 +4,15 @@
 // `carry`, which drops any copy of an owned declaration from the text (a snapshot taken while it was written) and
 // appends the current one, in the same write, so no style change event sees the element without it.
 
+// A `<form>`'s named controls shadow its members, `style` among them, so its inline declarations are reached through the
+// platform's own getter.
+let styleOf;
+/** `el`'s inline style declarations. */
+export const inlineStyle = (el) => {
+  if (styleOf === undefined) styleOf = (globalThis.HTMLElement?.prototype && Object.getOwnPropertyDescriptor(HTMLElement.prototype, "style")?.get) ?? null;
+  return styleOf && el instanceof HTMLElement ? styleOf.call(el) : el.style;
+};
+
 /** Each element's owned declarations, by name, and their text once a carry has built it. */
 const owned = new WeakMap();
 /** Every name the glue has owned on any element: a style text holding one carries a copy from when it was written
@@ -17,7 +26,7 @@ export function own(el, name, value) {
   ever.add(name);
   held.names.set(name, value);
   held.text = null;
-  el.style.setProperty(name, value);
+  inlineStyle(el).setProperty(name, value);
 }
 
 /** Remove the element's `name` and stop holding it. */
@@ -26,7 +35,7 @@ export function drop(el, name) {
   if (!held?.names.delete(name)) return;
   if (held.names.size) held.text = null;
   else owned.delete(el);
-  el.style.removeProperty(name);
+  inlineStyle(el).removeProperty(name);
 }
 
 /** `text`, an inline style about to replace the element's, without any copy of a declaration the glue owns or owned

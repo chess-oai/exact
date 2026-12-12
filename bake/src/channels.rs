@@ -204,24 +204,210 @@ pub(crate) fn derive(app_dir: &Path, manifest: &Value, compat: &mut Compat) -> R
     Ok(())
 }
 
-/// Each string literal `text` gives `android.channelId`, in order.
+/// Each string literal `text` gives `android.channelId` (Contract) or
+/// `android: { channelId: "…" }` (TypeScript `ShowNotificationOptions`), in order.
 fn literal_channels(text: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut push = |literal: String| {
+        if !out.contains(&literal) {
+            out.push(literal);
+        }
+    };
     let mut rest = text;
     while let Some(at) = rest.find("android.channelId") {
         rest = &rest[at + "android.channelId".len()..];
         let Some(value) = rest.trim_start().strip_prefix('=').map(str::trim_start) else {
             continue;
         };
-        let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        if let Some(literal) = leading_string_literal(value) {
+            push(literal);
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = text[i..].find("android") else {
+            break;
+        };
+        let start = i + rel;
+        let end = start + "android".len();
+        i = end;
+        let before = text[..start].chars().next_back();
+        let after = text[end..].chars().next();
+        let quoted = matches!(before, Some('"' | '\'')) && after == before;
+        let ident_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+        let bare = !before.is_some_and(ident_char) && !after.is_some_and(ident_char);
+        if !quoted && !bare {
+            continue;
+        }
+        let after_key = if quoted { end + 1 } else { end };
+        let Some(after_colon) = text[after_key..].trim_start().strip_prefix(':') else {
             continue;
         };
-        if let Some(end) = value[1..].find(quote) {
-            let literal = value[1..1 + end].to_string();
-            if !out.contains(&literal) {
-                out.push(literal);
+        let Some(body) = after_colon.trim_start().strip_prefix('{') else {
+            continue;
+        };
+        if let Some(block) = balanced_brace_body(body) {
+            for literal in object_channel_ids(block) {
+                push(literal);
             }
         }
+    }
+    out
+}
+
+fn leading_string_literal(value: &str) -> Option<String> {
+    let quote = value.chars().next()?;
+    if !matches!(quote, '"' | '\'' | '`') {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == quote as u8 {
+            let inner = &value[1..i];
+            if quote == '`' && inner.contains("${") {
+                return None;
+            }
+            return Some(inner.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn balanced_brace_body(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match b {
+            b'"' | b'\'' | b'`' => quote = Some(b),
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[..i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn object_channel_ids(block: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = block.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let ident_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if depth == 0 {
+            let matched = if block[i..].starts_with("channelId")
+                && !block[..i].chars().next_back().is_some_and(ident_char)
+                && !block[i + "channelId".len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(ident_char)
+            {
+                Some(i + "channelId".len())
+            } else if matches!(b, b'"' | b'\'')
+                && block[i + 1..].starts_with("channelId")
+                && bytes.get(i + 1 + "channelId".len()) == Some(&b)
+            {
+                Some(i + 2 + "channelId".len())
+            } else {
+                None
+            };
+            if let Some(after_key) = matched {
+                if let Some(after_colon) = block[after_key..].trim_start().strip_prefix(':') {
+                    if let Some(literal) = leading_string_literal(after_colon.trim_start()) {
+                        out.push(literal);
+                    }
+                }
+                i = after_key;
+                continue;
+            }
+        }
+        match b {
+            b'"' | b'\'' | b'`' => quote = Some(b),
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
     }
     out
 }
@@ -428,6 +614,29 @@ mod tests {
             ),
             "{error}"
         );
+
+        // TypeScript `ShowNotificationOptions` spells `android: { channelId: "…" }`.
+        for ts_source in [
+            r#"export function post() { return show({ title: "Hi", android: { channelId: "urgnet" } }); }"#,
+            r#"export function post() { return show({ title: "Hi", "android": { group: "g", "channelId": 'urgnet' } }); }"#,
+            "export function post() { return show({ android: {\n  channelId: `urgnet`,\n} }); }",
+        ] {
+            std::fs::write(dir.0.join("notify.mjs"), ts_source).unwrap();
+            let error = channels().unwrap_err();
+            assert!(
+                error.starts_with(
+                    "android-channel-undeclared: a post names android.channelId=\"urgnet\""
+                ),
+                "{ts_source}: {error}"
+            );
+        }
+        // Dynamic channels and declared/default channels are accepted.
+        std::fs::write(
+            dir.0.join("notify.mjs"),
+            "export function post(id: string) { show({ android: { channelId: id } }); show({ android: { channelId: `${id}_x` } }); show({ android: { channelId: \"default\" } }); }",
+        )
+        .unwrap();
+        channels().unwrap();
     }
 
     #[test]

@@ -340,6 +340,50 @@ final class PackageRegistrationsTests: XCTestCase {
         XCTAssertEqual(module.events.count, 2)
     }
 
+    func testPermissionPreflightRequiresRecognizedNonPromptingStatus() throws {
+        let module = try RegistrationProbe()
+        let refused: [([String: Any], String)] = [
+            ([:], "state"),
+            (["other": "granted"], "state"),
+            (["state": NSNull()], "state"),
+            (["state": 1], "state"),
+            (["state": ""], "state"),
+            (["state": "prompt"], "state"),
+            (["state": "unknown"], "state"),
+            (["state": "undetermined"], "state"),
+            (["error": "NotSupportedError", "state": "granted"], "state"),
+            (["android": [:]], "android.notifications"),
+        ]
+        for (payload, field) in refused {
+            try module.send(["extension": "registration-probe", "source": "set-status", "args": payload])
+            let answer = try module.send([
+                "extension": "registration-probe", "source": "ordinary",
+                "admit": ["status": "probe-status", "field": field, "denied": "NotAllowedError"],
+            ])
+            XCTAssertEqual(answer.body?["error"] as? String, "NotAllowedError", "must refuse \(payload) for \(field)")
+            XCTAssertEqual(answer.body?["message"] as? String, "person-required", "must refuse \(payload) for \(field)")
+        }
+
+        let admitted: [([String: Any], String)] = [
+            (["state": "granted"], "state"),
+            (["state": "denied"], "state"),
+            (["state": "limited"], "state"),
+            (["access": "full"], "access"),
+            (["access": "write-only"], "access"),
+            (["state": "restricted"], "state"),
+            (["android": ["notifications": "granted"]], "android.notifications"),
+        ]
+        for (payload, field) in admitted {
+            try module.send(["extension": "registration-probe", "source": "set-status", "args": payload])
+            let answer = try module.send([
+                "extension": "registration-probe", "source": "ordinary",
+                "admit": ["status": "probe-status", "field": field, "denied": "NotAllowedError"],
+            ])
+            XCTAssertNil(answer.body?["error"], "must admit \(payload) for \(field): \(String(describing: answer.body))")
+            XCTAssertEqual(answer.body?["main"] as? Bool, true)
+        }
+    }
+
     func testCAbiVersionCoversFiveArgumentAppLaterCallback() {
         XCTAssertGreaterThanOrEqual(EXACT_ABI_VERSION, 25)
         var recorded: UInt64 = 0

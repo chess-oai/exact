@@ -98,7 +98,7 @@ final class VideoView: VideoPlaying, VisibilityRefreshing {
     #endif
     private var handle: UnsafeMutableRawPointer?
     private(set) weak var platform: AnyObject?
-    private var platformView: MediaPlatformView?
+    private(set) var platformView: MediaPlatformView?
     private var last: [String: String] = [:]
     private var observed: [String: Any] = ["unavailable": true]
     private var intrinsicSize: CGSize?
@@ -205,7 +205,8 @@ final class VideoView: VideoPlaying, VisibilityRefreshing {
         if let handle, let raw = module.view(handle) {
             let view = Unmanaged<MediaPlatformView>.fromOpaque(raw).takeUnretainedValue()
             platformView = view
-            owner.addSubview(view)
+            // Inside the box that clips the node's content, where it has one (`syncClipBox`).
+            (owner.clipBox ?? owner).addSubview(view)
         }
     }
     deinit { invalidate() }

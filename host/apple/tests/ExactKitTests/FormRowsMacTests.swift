@@ -421,5 +421,56 @@ final class FormRowsMacTests: XCTestCase {
         XCTAssertLessThan(searchHeights[2], searchHeights[3])
         XCTAssertLessThan(searchLefts[0], searchLefts[3], "search magnifier inset grows with controlSize")
     }
+
+    /// A push-button form row whose children move into a `ClipBox` (either because it clips overflow under an outer
+    /// shadow or because it clips one axis) keeps its bezel geometry, stacking order, and hit bounds.
+    func testPushButtonRowKeepsItsBezelWhenChildrenSitInAClipBox() throws {
+        let shadow: [Any] = [["o": [0.0, 2.0], "b": 4.0, "s": 0.0, "c": [0, 0, 0, 128]]]
+        let clippedShadowRow: [String: Any] = [
+            "appearance": "auto", "padding_left": 12.0, "padding_top": 10.0, "padding_bottom": 10.0,
+            "overflow_x": "hidden", "overflow_y": "hidden", "box_shadow": shadow, "written": ["box_shadow"],
+        ]
+        let oneAxisClipRow: [String: Any] = [
+            "appearance": "auto", "padding_left": 12.0, "padding_top": 10.0, "padding_bottom": 10.0,
+            "overflow_x": "clip", "overflow_y": "visible",
+        ]
+        let p = form([
+            ["op": "create", "id": 2, "kind": "button", "handlers": ["press"], "style": clippedShadowRow],
+            ["op": "create", "id": 3, "kind": "text", "props": ["text": "Remove from Library"]],
+            ["op": "create", "id": 4, "kind": "button", "handlers": ["press"], "style": oneAxisClipRow],
+            ["op": "create", "id": 5, "kind": "text", "props": ["text": "Remove from Library"]],
+            ["op": "create", "id": 6, "kind": "view"],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 4, "ids": [5, 6]],
+            ["op": "children", "id": 1, "ids": [2, 4]],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 10.0, "w": 500.0, "h": 44.0],
+            contentOp(2, 500, 44, padding: [10, 0, 10, 12]),
+            ["op": "frame", "id": 3, "x": 12.0, "y": 14.0, "w": 126.0, "h": 16.0],
+            ["op": "frame", "id": 4, "x": 10.0, "y": 80.0, "w": 500.0, "h": 44.0],
+            contentOp(4, 500, 44, padding: [10, 0, 10, 12]),
+            ["op": "frame", "id": 5, "x": 12.0, "y": 14.0, "w": 126.0, "h": 16.0],
+            // Extends above y = 0 along the visible axis so `placeClipBox` shifts `clipBox.frame` and `bounds.origin`.
+            ["op": "frame", "id": 6, "x": 12.0, "y": -8.0, "w": 20.0, "h": 10.0],
+        ])
+        let shadowRow = try XCTUnwrap(p.views[2]), oneAxisRow = try XCTUnwrap(p.views[4])
+        shadowRow.layoutSubtreeIfNeeded(); oneAxisRow.layoutSubtreeIfNeeded()
+
+        for (label, row) in [("overflow + shadow clipBox", shadowRow), ("single-axis clipBox", oneAxisRow)] {
+            let clip = try XCTUnwrap(row.clipBox, "\(label): row hosts children in a ClipBox")
+            XCTAssertTrue(row.container === clip, "\(label): container is the ClipBox")
+            let bezel = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }.first, "\(label): RowBezel must survive ClipBox")
+            XCTAssertEqual(row.rowBezelRect, NSRect(x: 0, y: 10, width: 150, height: 24), "\(label): bezel wraps parts in row space")
+            XCTAssertTrue(row.subviews.first === bezel, "\(label): bezel stays behind ClipBox")
+            let inside = row.convert(NSPoint(x: 30, y: 20), to: row.superview)
+            let outside = row.convert(NSPoint(x: 300, y: 20), to: row.superview)
+            XCTAssertNotNil(row.hitTest(inside), "\(label): bezel takes clicks inside it")
+            XCTAssertNil(row.hitTest(outside), "\(label): unused row area outside bezel does not take clicks")
+        }
+        // Removing the clip box returns children to the row and keeps the bezel intact.
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["appearance": "auto", "padding_left": 12.0, "padding_top": 10.0, "padding_bottom": 10.0]]]))
+        shadowRow.layoutSubtreeIfNeeded()
+        XCTAssertNil(shadowRow.clipBox)
+        XCTAssertEqual(shadowRow.rowBezelRect, NSRect(x: 0, y: 10, width: 150, height: 24))
+    }
 }
 #endif

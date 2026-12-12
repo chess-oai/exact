@@ -183,7 +183,7 @@ pub fn undo(src: &str, inverse: &[Op], vocab: &Vocab) -> Result<Edited, Vec<Diag
     let mut text = src.to_string();
     let mut undone = Vec::new();
     for op in inverse {
-        let (next, back) = step(&text, op, vocab, &crate::params::NONE, &mut Vec::new())?;
+        let (next, back) = step(&text, op, vocab, &mut Vec::new())?;
         text = next;
         undone.insert(0, back);
     }
@@ -194,14 +194,13 @@ pub fn undo(src: &str, inverse: &[Op], vocab: &Vocab) -> Result<Edited, Vec<Diag
 }
 
 /// One edit, unchecked: the new text and the `restore` that undoes it.
-/// One operation on `src`; a rename is proved folded with the app's
-/// `params` (LLP 1121 D15), as the build folds the design.
+/// One operation on `src`; a rename's fold proof is deferred until the
+/// transaction's final modes are known (`check_renames`).
 fn step(
     src: &str,
     op: &Op,
     vocab: &Vocab,
-    params: &crate::params::Params,
-    removed_axes: &mut Vec<crate::Axis>,
+    renames: &mut Vec<(Design, Design)>,
 ) -> Result<(String, Op), Vec<Diagnostic>> {
     valid(op)?;
     let design = crate::parse(src)?;
@@ -240,60 +239,73 @@ fn step(
     doc.apply(&design, op)?;
     // A rename names, and folds nothing else differently: a word it changed
     // that was no use (a channel, a colour space, a platform selector) would.
+    // Record both sides here and prove them against the transaction's final
+    // modes once every operation has run.
     if let Op::RenameToken { .. } = op {
         let after = crate::parse(&doc.text())?;
-        let modes = axes::rename_modes(&design, &after, params, removed_axes);
-        let folded = |design: &Design| {
-            let mut design = crate::params::defaults(crate::params::laid(design, params));
-            if let Some(axes) = &modes {
-                design.axes.clone_from(axes);
-            }
-            crate::check_design(design, vocab).map(|f| {
-                let values = f.tokens.into_iter().map(|t| t.values).collect::<Vec<_>>();
-                let icons = f
-                    .icons
-                    .into_iter()
-                    .map(|i| (i.sf, i.material, i.svg))
-                    .collect::<Vec<_>>();
-                (values, icons)
-            })
-        };
-        // Proved only where both sides check and fold the same.
-        match (folded(&design), folded(&after)) {
-            (Ok(was), Ok(now)) if was == now => {}
-            (Ok(_), Ok(_)) => {
-                return Err(refuse("the rename would change what a value folds to (a word it reads that is no token): rename it by hand"))
-            }
-            (Err(mut errors), _) | (_, Err(mut errors)) => {
-                if modes.is_some() {
-                    for error in &mut errors {
-                        if matches!(error.id, "forma-tuples" | "forma-when-ambiguous") {
-                            error.message = crate::bounded_words(format!(
-                                "Unset the removed axis's conditions before the rename. In the rename check, {}",
-                                error.message
-                            ));
-                        }
-                    }
-                }
-                return Err(errors);
-            }
-        }
-    }
-    let removed = match op {
-        Op::RemoveAxis { name } => Some(name),
-        Op::RemoveAxisValue { axis, .. } => Some(axis),
-        _ => None,
-    };
-    if let Some(mut axis) =
-        removed.and_then(|n| design.axes.into_iter().find(|a| a.name.value == *n))
-    {
-        if let Op::RemoveAxisValue { value, .. } = op {
-            axis.values = vec![value.clone()];
-        }
-        removed_axes.push(axis);
+        renames.push((design, after));
     }
     let undo = restore(&before, &doc.lines);
     Ok((doc.text(), undo))
+}
+
+/// Prove every rename in a transaction folds identically on both sides under
+/// the transaction's final modes (`final_axes`), dropping intermediate `when`
+/// branches whose conditions were unset later in the transaction.
+fn check_renames(
+    renames: &[(Design, Design)],
+    final_axes: &[crate::Axis],
+    vocab: &Vocab,
+    params: &crate::params::Params,
+) -> Result<(), Vec<Diagnostic>> {
+    if renames.is_empty() {
+        return Ok(());
+    }
+    let declared: std::collections::HashSet<(&str, &str)> = final_axes
+        .iter()
+        .flat_map(|a| {
+            a.values
+                .iter()
+                .map(move |v| (a.name.value.as_str(), v.as_str()))
+        })
+        .collect();
+    let keep = |w: &crate::When| {
+        w.conds.iter().all(|(a, v)| {
+            a == crate::syntax::CONTRAST_AXIS || declared.contains(&(a.as_str(), v.as_str()))
+        })
+    };
+    let folded = |design: &Design| {
+        let mut design = crate::params::defaults(crate::params::laid(design, params));
+        design.axes = final_axes.to_vec();
+        for t in design
+            .tokens
+            .iter_mut()
+            .chain(&mut design.params)
+            .chain(&mut design.icons)
+        {
+            t.whens.retain(keep);
+        }
+        crate::check_design(design, vocab).map(|f| {
+            let values = f.tokens.into_iter().map(|t| t.values).collect::<Vec<_>>();
+            let icons = f
+                .icons
+                .into_iter()
+                .map(|i| (i.sf, i.material, i.svg))
+                .collect::<Vec<_>>();
+            (values, icons)
+        })
+    };
+    for (before, after) in renames {
+        // Proved only where both sides check and fold the same.
+        match (folded(before), folded(after)) {
+            (Ok(was), Ok(now)) if was == now => {}
+            (Ok(_), Ok(_)) => {
+                return Err(refuse("the rename would change what a value folds to (a word it reads that is no token): rename it by hand"));
+            }
+            (Err(errors), _) | (_, Err(errors)) => return Err(errors),
+        }
+    }
+    Ok(())
 }
 
 /// The restore that puts `before`'s lines back where `after` changed them.
@@ -543,12 +555,12 @@ fn run(
         let undo = restore(&Doc::new(src), &Doc::new(&text).lines);
         (text, vec![undo])
     });
+    let mut renames = Vec::new();
     let (text, inverse) = match batched {
         Some(done) => done,
         None => {
             let mut text = src.to_string();
             let mut inverse = Vec::new();
-            let mut removed_axes = Vec::new();
             let mut k = 0;
             while k < ops.len() {
                 // A run of new tokens (an import's) with one parse, and one
@@ -598,7 +610,33 @@ fn run(
                         }
                     }
                 }
-                let (next, undo) = step(&text, &ops[k], vocab, params, &mut removed_axes)?;
+                let (next, undo) = match step(&text, &ops[k], vocab, &mut renames) {
+                    Ok(done) => done,
+                    Err(mut errors) => {
+                        if let Op::RemoveAxisValue { axis, value } = &ops[k] {
+                            if let Ok(mut design) = crate::parse(&text) {
+                                if let Some(a) =
+                                    design.axes.iter_mut().find(|a| a.name.value == *axis)
+                                {
+                                    if a.values.len() == 1 && a.values[0] == *value {
+                                        a.values.clear();
+                                        if let Err(dangling) = axes::check_removals(
+                                            src,
+                                            &design,
+                                            &ops[..=k],
+                                            vocab,
+                                            params,
+                                            Some((axis.as_str(), value.as_str())),
+                                        ) {
+                                            errors.extend(dangling);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return Err(errors);
+                    }
+                };
                 text = next;
                 inverse.push(undo);
                 k += 1;
@@ -612,28 +650,33 @@ fn run(
         .iter()
         .any(|op| matches!(op, Op::RemoveAxis { .. } | Op::RemoveAxisValue { .. }))
     {
-        axes::check_removals(src, &design, ops, vocab, params)?;
+        axes::check_removals(src, &design, ops, vocab, params, None)?;
     }
     if !params.is_empty() {
         design = crate::params::laid(&design, params);
     }
+    let final_axes = design.axes.clone();
     crate::check_design(design, vocab)?;
+    check_renames(&renames, &final_axes, vocab, params)?;
     Ok(Edited { text, inverse })
 }
 
 /// [`apply_all`] in two halves, for a caller that tries operations one group
 /// at a time on what it has accepted (re-import's transaction): `ops` applied
 /// to `src` with no check (a refused operation is `Err`, as [`apply_all`]
-/// says it), then the check. A rename that still reads modes removed by
-/// its transaction must be tried in the same group as those removals.
+/// says it), then the check.
 pub(crate) fn stepped(src: &str, ops: &[Op], vocab: &Vocab) -> Result<String, Vec<Diagnostic>> {
     if ops.iter().any(|op| matches!(op, Op::Restore { .. })) {
         return Err(refuse("a restore is an inverse: undo applies it"));
     }
     let mut text = src.to_string();
-    let mut removed_axes = Vec::new();
+    let mut renames = Vec::new();
     for op in ops {
-        text = step(&text, op, vocab, &crate::params::NONE, &mut removed_axes)?.0;
+        text = step(&text, op, vocab, &mut renames)?.0;
+    }
+    if !renames.is_empty() {
+        let final_design = crate::parse(&text)?;
+        check_renames(&renames, &final_design.axes, vocab, &crate::params::NONE)?;
     }
     Ok(text)
 }

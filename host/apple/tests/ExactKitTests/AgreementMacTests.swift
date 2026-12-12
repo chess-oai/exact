@@ -71,10 +71,10 @@ final class AgreementMacTests: XCTestCase {
         XCTAssertEqual(r.found.first?["under"] as? Int, 2)
     }
 
-    /// LLP 1072 §3.5: on a live run a reveal holds the subtree it destroyed where
-    /// it stood and removes it over later turns (`Teardown`). The walk calls it a
-    /// stray while it is mounted, so a carrier's request removes it first.
-    func testACarrierRequestRemovesWhatARevealTookDown() throws {
+    /// LLP 1072 §3.5: on a live run a batch that destroys many plain boxes holds
+    /// them where they stood and removes them over later turns (`Teardown`). The
+    /// walk calls them a stray while mounted, so a carrier's request removes them first.
+    func testACarrierRequestRemovesWhatABatchTookDown() throws {
         _ = NSApplication.shared
         let session = ExactApp.shared.makeSession(label: "agreement-teardown")
         defer { session.destroy() }
@@ -85,21 +85,17 @@ final class AgreementMacTests: XCTestCase {
         window.contentView = p.viewport
         defer { window.close() }
         func frame(_ id: Int) -> [String: Any] { ["op": "frame", "id": id, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0] }
-        p.apply(wireBatch([
-            ["op": "create", "id": 1, "kind": "view"], ["op": "create", "id": 2, "kind": "view"], ["op": "create", "id": 4, "kind": "view"],
-            ["op": "children", "id": 2, "ids": [4]], ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]], frame(1), frame(2), frame(4),
-        ]))
+        // Box 2 holds enough plain rows to retire in bulk (`DirectRetire.minimumDestroys`).
+        let oldRows = Array(4..<44)
+        p.apply(wireBatch([["op": "create", "id": 1, "kind": "view"], ["op": "create", "id": 2, "kind": "view"]]
+            + oldRows.flatMap { [["op": "create", "id": $0, "kind": "view"], frame($0)] }
+            + [["op": "children", "id": 2, "ids": oldRows], ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]], frame(1), frame(2)]))
         let old = try XCTUnwrap(p.views[2]), inner = try XCTUnwrap(p.views[4])
-        // Box 3 and its rows replace box 2 and its child, in enough ops to stage (`StagePlan.minimumOps`).
+        // Box 3 and its rows replace box 2 and its rows.
         let rows = Array(100..<260)
-        let batch = wireBatch([["op": "destroy", "id": 4], ["op": "destroy", "id": 2], ["op": "create", "id": 3, "kind": "view"]]
+        p.apply(wireBatch(oldRows.map { ["op": "destroy", "id": $0] } + [["op": "destroy", "id": 2], ["op": "create", "id": 3, "kind": "view"]]
             + rows.flatMap { [["op": "create", "id": $0, "kind": "view"], frame($0)] }
-            + [["op": "children", "id": 3, "ids": rows], ["op": "children", "id": 1, "ids": [3]], frame(3)])
-        let plan = try XCTUnwrap(p.stagePlan(batch), "the batch is staged")
-        while !plan.preparedAll { p.prepare(plan, until: .infinity) }
-        p.revealing = plan
-        p.apply(plan.reveal())
-        p.revealing = nil
+            + [["op": "children", "id": 3, "ids": rows], ["op": "children", "id": 1, "ids": [3]], frame(3)]))
         let nodes: [(UInt32, UInt32?)] = [(1, nil), (3, 1)] + rows.map { (UInt32($0), 3) }
         let kernel = KernelFrames(nodes.map { KernelFrame(id: $0.0, parent: $0.1, rect: CGRect(x: 0, y: 0, width: 400, height: 400), bits: 0) })
         func agree() -> AgreementReport {
@@ -175,6 +171,52 @@ final class AgreementMacTests: XCTestCase {
         r = agree()
         XCTAssertEqual(r.counts, ["stray": 1], "\(r.found)")
         XCTAssertEqual(r.found.first?["under"] as? Int, 2)
+    }
+
+    func testOwnDisplayNoneClaimsDisplayAndDetectsHiddenDisagreements() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "agreement-display-none")
+        defer { session.destroy() }
+        let view = ExactView(session: session), p = session.presenter
+        view.frame = NSRect(x: 0, y: 0, width: 400, height: 400)
+        let window = NSWindow(contentRect: view.frame, styleMask: [], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "style": ["display": "none"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 0.0, "h": 0.0],
+        ]))
+        let hiddenNode = try XCTUnwrap(p.views[2])
+        XCTAssertTrue(hiddenNode.isHidden)
+        func agree(_ bits: Int) -> AgreementReport {
+            let kernel = KernelFrames([
+                KernelFrame(id: 1, parent: nil, rect: CGRect(x: 0, y: 0, width: 400, height: 400), bits: 0),
+                KernelFrame(id: 2, parent: 1, rect: .zero, bits: bits),
+            ])
+            let report = AgreementReport(tolerance: 1)
+            p.inspectAgreement(roots: [(view, "ExactView")], kernel: kernel, inFlight: false, report: report) { $0.frame }
+            return report
+        }
+        // Own display:none in both kernel and view agrees and is claimed under "display".
+        let clean = agree(1)
+        XCTAssertEqual(clean.counts, [:], "\(clean.found)")
+        XCTAssertEqual(clean.claimed, ["display": 1])
+        // Host hidden while kernel says display is not none still reports a hidden disagreement.
+        let spurious = agree(0)
+        XCTAssertEqual(spurious.counts, ["hidden": 1], "\(spurious.found)")
+        XCTAssertEqual((spurious.found.first?["expected"] as? [String: Bool])?["hidden"], false)
+        // Host visible while kernel says display:none reports expected hidden under "display".
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["display": "block"]]]))
+        XCTAssertFalse(hiddenNode.isHidden)
+        let unhidden = agree(1)
+        XCTAssertEqual(unhidden.counts, ["hidden": 1], "\(unhidden.found)")
+        XCTAssertEqual((unhidden.found.first?["expected"] as? [String: Bool])?["hidden"], true)
+        XCTAssertEqual(unhidden.found.first?["hider"] as? String, "display")
     }
 }
 #endif

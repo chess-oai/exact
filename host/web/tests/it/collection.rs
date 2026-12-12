@@ -391,3 +391,86 @@ component App
         "plain scroll keeps CSS align-content: {plain_css}"
     );
 }
+
+#[test]
+fn visiblerangechange_omits_dom_handler_and_dispatches_via_collection_feedback() {
+    exact_web::link(exact_web_capabilities::ALL);
+    let source = r#"component App
+  state start = -1
+  state end = -1
+  state calls = 0
+  action shown(s: number, e: number)
+    start = s
+    end = e
+    calls = calls + 1
+  view
+    column width=400 height=890
+      text `${start}:${end}:${calls}` testId="status" height=40
+      list virtualized=true height=850 estimated-item-height=170 visiblerangechange=shown testId="grid"
+        for r in range(4000) key=r
+          box height=170
+            text `${r}`
+"#;
+    let encoded = contract::compile(source).unwrap().encode();
+    let (mut host, first) = Host::boot(&encoded, NoData, Default::default(), "/").unwrap();
+    assert!(
+        !first.contains("\"visiblerangechange\""),
+        "runner-only event must not emit a DOM event listener: {first}"
+    );
+    let mut seq = 0u64;
+    let mut send = |host: &mut Host<NoData>, offset: f64, port_main: f64| {
+        seq += 1;
+        let snap = host.runner().collections().remove(0);
+        let fb = CollectionFeedback {
+            view: snap.view,
+            revision: snap.revision,
+            scroll_sequence: seq,
+            offset,
+            port_main,
+            port_cross: 400.0,
+            cross: 400.0,
+            padding: [0.0; 2],
+            focus_view: None,
+            interaction_view: None,
+            measurements: snap
+                .rows
+                .iter()
+                .map(|row| RowMeasurement {
+                    view: row.view,
+                    epoch: row.epoch,
+                    size: 170.0,
+                })
+                .collect(),
+        };
+        host.collection_feedback(&fb.encode().unwrap())
+    };
+    let status = |host: &Host<NoData>| {
+        (
+            host.runner().slot("start").unwrap().as_number().unwrap(),
+            host.runner().slot("end").unwrap().as_number().unwrap(),
+            host.runner().slot("calls").unwrap().as_number().unwrap(),
+        )
+    };
+    let b1 = send(&mut host, 0.0, 850.0);
+    assert!(b1.contains("\"error\":null"), "{b1}");
+    assert_eq!(status(&host), (0.0, 5.0, 1.0));
+    let b2 = send(&mut host, 1.0, 850.0);
+    assert!(b2.contains("\"error\":null"), "{b2}");
+    assert_eq!(status(&host), (0.0, 6.0, 2.0));
+    // Sub-row scroll produces no DOM ops and no calls.
+    for y in [10.0, 50.0, 100.0, 169.0] {
+        let b = send(&mut host, y, 850.0);
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let dom_ops: Vec<_> = v["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|op| op["op"] != "collections")
+            .collect();
+        assert!(dom_ops.is_empty(), "sub-row scroll emitted DOM ops: {b}");
+    }
+    assert_eq!(status(&host), (0.0, 6.0, 2.0));
+    let b3 = send(&mut host, 170.0, 850.0);
+    assert!(b3.contains("\"error\":null"), "{b3}");
+    assert_eq!(status(&host), (1.0, 6.0, 3.0));
+}

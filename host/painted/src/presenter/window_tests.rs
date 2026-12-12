@@ -608,12 +608,13 @@ fn a_window_publishes_full_screen_and_the_client_extent_together() {
   width: number
   height: number
   displayMode: string
+  fullscreen: bool
   devicePixelRatio: option<number>
 component App
   resource v = exactViewport() as shape V
   view
     main
-      if (v.width >= 960) == (v.displayMode == "fullscreen")
+      if (v.width >= 960) == (v.displayMode == "fullscreen") && v.fullscreen == (v.displayMode == "fullscreen")
         input aria-label="Name" testId="name"
       box width="env(titlebar-area-width, 40px)" height="env(titlebar-area-height, 40px)" testId="titlebar"
 "#,
@@ -623,16 +624,18 @@ component App
     let windowed = (
         DisplayMode::WindowControlsOverlay,
         "window-controls-overlay",
+        false,
         (800., 600.),
         1.,
         Some(area),
         (150., 32.),
     );
-    for (mode, css_mode, size, scale, area, expected_bar) in [
+    for (mode, css_mode, fullscreen, size, scale, area, expected_bar) in [
         windowed,
         (
             DisplayMode::Fullscreen,
             "fullscreen",
+            true,
             (960., 540.),
             1.,
             Some(hidden_overlay),
@@ -642,6 +645,7 @@ component App
         (
             DisplayMode::Fullscreen,
             "fullscreen",
+            true,
             (1280., 720.),
             1.5,
             Some(hidden_overlay),
@@ -650,6 +654,7 @@ component App
         (
             DisplayMode::Fullscreen,
             "fullscreen",
+            true,
             (1920., 1080.),
             1.,
             None,
@@ -660,7 +665,10 @@ component App
         let field = p.host().kernel().find_by_test_id("name");
         assert_eq!(field.len(), 1);
         let since = journal_end(&p);
-        assert_eq!(p.set_window_display(size, scale, mode, area), None);
+        assert_eq!(
+            p.set_window_display(size, scale, mode, fullscreen, area),
+            None
+        );
         assert_eq!(p.viewport(), size);
         let frame = p.frame();
         assert_eq!(
@@ -677,7 +685,7 @@ component App
             v,
             serde_json::json!({
                 "width": size.0 as u32, "height": size.1 as u32,
-                "displayMode": css_mode, "devicePixelRatio": dpr
+                "displayMode": css_mode, "fullscreen": fullscreen, "devicePixelRatio": dpr
             })
         );
         assert_eq!(commits, 1);
@@ -685,9 +693,9 @@ component App
         let bar = frame_of(&p, "titlebar");
         assert_eq!((bar.2, bar.3), expected_bar);
     }
-    // A refused viewport rolls back both the title-bar area and the display scale.
+    // A refused viewport rolls back the title-bar area, display scale, display mode, and fullscreen bit.
     assert!(p
-        .set_window_display((0., 600.), 2., DisplayMode::Fullscreen, None)
+        .set_window_display((0., 600.), 2., DisplayMode::Fullscreen, true, None)
         .is_some());
     assert_eq!(p.host().kernel().env().titlebar_area, Some(area));
     assert_eq!(p.host().runner().display_scale(), 1.0);
@@ -695,6 +703,7 @@ component App
         p.host().runner().viewport().preferences.display_mode,
         DisplayMode::WindowControlsOverlay
     );
+    assert!(!p.host().runner().viewport().preferences.fullscreen);
 }
 
 #[test]
@@ -718,14 +727,14 @@ component App
     );
     let hidden = Some(exact_kernel::Rect::default());
     assert_eq!(
-        p.set_window_display((1920., 1080.), 1., DisplayMode::Fullscreen, hidden),
+        p.set_window_display((1920., 1080.), 1., DisplayMode::Fullscreen, true, hidden),
         None
     );
     let field = p.host().kernel().find_by_test_id("name");
     assert_eq!(field.len(), 1);
     let since = journal_end(&p);
     assert_eq!(
-        p.set_window_display((1280., 720.), 1.5, DisplayMode::Fullscreen, hidden),
+        p.set_window_display((1280., 720.), 1.5, DisplayMode::Fullscreen, true, hidden),
         None
     );
     let (v, commits) = viewport(&p, since);
@@ -761,6 +770,7 @@ fn a_title_bar_area_change_dirties_a_frame_without_viewport_readers() {
             (400., 800.),
             1.,
             DisplayMode::WindowControlsOverlay,
+            false,
             Some(area)
         ),
         None
@@ -773,6 +783,7 @@ fn a_title_bar_area_change_dirties_a_frame_without_viewport_readers() {
             (400., 800.),
             1.,
             DisplayMode::WindowControlsOverlay,
+            false,
             Some(wider)
         ),
         None
@@ -1042,6 +1053,7 @@ component App
     )
     .unwrap();
     assert!(error.is_none(), "{error:?}");
+    p.host.pin_lowering(false);
     let boot_journal: Vec<String> = p.host.runner().journal().map(str::to_owned).collect();
     assert!(
         boot_journal.len() >= 2
@@ -1122,6 +1134,7 @@ component App
         (640., 700.),
         1.25,
         exact_runner::viewport::DisplayMode::Fullscreen,
+        true,
         None,
     );
     record("set_window_display_ok", &mut p, e);
@@ -1130,6 +1143,7 @@ component App
         (640., 580.),
         1.25,
         exact_runner::viewport::DisplayMode::Browser,
+        false,
         None,
     );
     record("person_window_display_ok", &mut p, e);
@@ -1184,6 +1198,7 @@ component App
     )
     .unwrap();
     assert!(error.is_none(), "{error:?}");
+    p.host.pin_lowering(false);
     if marked {
         p.host.mark_inputs();
     }
@@ -1242,7 +1257,14 @@ component App
             }
             _ => {
                 t_ms += ((next() % 250) + 50) as f64;
-                p.person_window_display(t_ms, (w, h), sc, mode, None)
+                p.person_window_display(
+                    t_ms,
+                    (w, h),
+                    sc,
+                    mode,
+                    mode == exact_runner::viewport::DisplayMode::Fullscreen,
+                    None,
+                )
             }
         };
         t_ms = t_ms.max(p.host.now());
@@ -1280,8 +1302,8 @@ component App
 fn differential_no_viewport_translate_matches_main() {
     // Exact ordered step trace, post-boot journal entries (from a captured boot
     // baseline so OS trust-store lines cannot skew the check), rendered CPU
-    // frame digest, and 40-step generated unmarked & marked sequences captured
-    // on origin/main with zero exceptions.
+    // frame digest, and 40-step generated unmarked & marked sequences covering
+    // atomic scaled resizes and report-timestamp geometry commits.
     let expected_steps = [
         r#"boot|vp=(400.0, 800.0)|sc=1|now=0|rnow=0|op=0.2500|rf=(0.0,0.0,400.0,800.0)|cf=(0.0,0.0,400.0,800.0)|j=0|added=[]|err=None"#,
         r#"set_window_phone|vp=(400.0, 800.0)|sc=1|now=0|rnow=0|op=0.2500|rf=(0.0,0.0,400.0,800.0)|cf=(0.0,0.0,400.0,800.0)|j=1|added=[t=0 viewport (1 asked again) → epoch 1 (+0 −0 ~0)]|err=None"#,
@@ -1291,13 +1313,13 @@ fn differential_no_viewport_translate_matches_main() {
         r#"set_window_kbd_overlay|vp=(400.0, 800.0)|sc=1|now=120|rnow=120|op=0.3400|rf=(0.0,0.0,400.0,800.0)|cf=(0.0,0.0,400.0,800.0)|j=6|added=[t=120 viewport (1 asked again) → epoch 5 (+0 −0 ~2)]|err=None"#,
         r#"set_window_zero|vp=(400.0, 800.0)|sc=1|now=120|rnow=120|op=0.3400|rf=(0.0,0.0,400.0,800.0)|cf=(0.0,0.0,400.0,800.0)|j=6|added=[]|err=Some("window refused: Window { size: (0.0, 600.0), bars: [24.0, 0.0, 16.0, 0.0], cutout: [30.0, 0.0, 0.0, 0.0], keyboard: [0.0, 0.0, 0.0, 0.0], gestures: [30.0, 12.0, 16.0, 12.0] }")"#,
         r#"resize_refused_derive|vp=(400.0, 800.0)|sc=1|now=120|rnow=120|op=0.3400|rf=(0.0,0.0,400.0,800.0)|cf=(0.0,0.0,400.0,800.0)|j=7|added=[t=120 viewport (1 asked again) refused: NonFiniteValue { name: "guard" }]|err=Some("viewport: NonFiniteValue { name: \"guard\" }")"#,
-        r#"resize_scaled_ok|vp=(480.0, 720.0)|sc=2|now=120|rnow=120|op=0.3400|rf=(0.0,0.0,480.0,720.0)|cf=(0.0,0.0,400.0,800.0)|j=9|added=[t=120 display scale (1 asked again) → epoch 5 (+0 −0 ~0) ;; t=120 viewport (1 asked again) → epoch 6 (+0 −0 ~1)]|err=None"#,
-        r#"clock_620|vp=(480.0, 720.0)|sc=2|now=620|rnow=620|op=0.2500|rf=(0.0,0.0,480.0,720.0)|cf=(0.0,0.0,400.0,800.0)|j=9|added=[]|err=None"#,
-        r#"person_resized_bad_scale|vp=(480.0, 720.0)|sc=2|now=620|rnow=620|op=0.2500|rf=(0.0,0.0,480.0,720.0)|cf=(0.0,0.0,400.0,800.0)|j=9|added=[]|err=Some("display scale must be finite and positive")"#,
-        r#"person_resized_ok|vp=(420.0, 550.0)|sc=1.5|now=620|rnow=620|op=0.2500|rf=(0.0,0.0,420.0,550.0)|cf=(0.0,0.0,400.0,800.0)|j=11|added=[t=620 display scale (1 asked again) → epoch 6 (+0 −0 ~0) ;; t=620 viewport (1 asked again) → epoch 7 (+0 −0 ~2)]|err=None"#,
-        r#"set_window_display_ok|vp=(640.0, 700.0)|sc=1.25|now=620|rnow=620|op=0.2500|rf=(0.0,0.0,640.0,700.0)|cf=(0.0,0.0,400.0,800.0)|j=12|added=[t=620 viewport (1 asked again) → epoch 8 (+0 −0 ~2)]|err=None"#,
-        r#"person_window_display_ok|vp=(640.0, 580.0)|sc=1.25|now=620|rnow=620|op=0.2500|rf=(0.0,0.0,640.0,580.0)|cf=(0.0,0.0,400.0,800.0)|j=13|added=[t=620 viewport (1 asked again) → epoch 9 (+0 −0 ~2)]|err=None"#,
-        r#"frame|vp=(640.0, 580.0)|sc=1.25|now=620|rnow=620|op=0.2500|rf=(0.0,0.0,640.0,580.0)|cf=(0.0,0.0,400.0,800.0)|j=13|added=[]|err=None"#,
+        r#"resize_scaled_ok|vp=(480.0, 720.0)|sc=2|now=120|rnow=120|op=0.3400|rf=(0.0,0.0,480.0,720.0)|cf=(0.0,0.0,400.0,800.0)|j=8|added=[t=120 viewport (1 asked again) → epoch 6 (+0 −0 ~1)]|err=None"#,
+        r#"clock_620|vp=(480.0, 720.0)|sc=2|now=620|rnow=620|op=0.2500|rf=(0.0,0.0,480.0,720.0)|cf=(0.0,0.0,400.0,800.0)|j=8|added=[]|err=None"#,
+        r#"person_resized_bad_scale|vp=(480.0, 720.0)|sc=2|now=620|rnow=620|op=0.2500|rf=(0.0,0.0,480.0,720.0)|cf=(0.0,0.0,400.0,800.0)|j=8|added=[]|err=Some("display scale must be finite and positive")"#,
+        r#"person_resized_ok|vp=(420.0, 550.0)|sc=1.5|now=800|rnow=620|op=0.2500|rf=(0.0,0.0,420.0,550.0)|cf=(0.0,0.0,400.0,800.0)|j=9|added=[t=620 viewport (1 asked again) → epoch 7 (+0 −0 ~2)]|err=None"#,
+        r#"set_window_display_ok|vp=(640.0, 700.0)|sc=1.25|now=800|rnow=620|op=0.2500|rf=(0.0,0.0,640.0,700.0)|cf=(0.0,0.0,400.0,800.0)|j=10|added=[t=620 viewport (1 asked again) → epoch 8 (+0 −0 ~2)]|err=None"#,
+        r#"person_window_display_ok|vp=(640.0, 580.0)|sc=1.25|now=1100|rnow=620|op=0.2500|rf=(0.0,0.0,640.0,580.0)|cf=(0.0,0.0,400.0,800.0)|j=11|added=[t=620 viewport (1 asked again) → epoch 9 (+0 −0 ~2)]|err=None"#,
+        r#"frame|vp=(640.0, 580.0)|sc=1.25|now=1100|rnow=620|op=0.2500|rf=(0.0,0.0,640.0,580.0)|cf=(0.0,0.0,400.0,800.0)|j=11|added=[]|err=None"#,
     ];
     let expected_journal = [
         "t=0 viewport (1 asked again) → epoch 1 (+0 −0 ~0)",
@@ -1307,9 +1329,7 @@ fn differential_no_viewport_translate_matches_main() {
         "t=120 press view 2 (toggle_overlay) → epoch 4 (+0 −0 ~2)",
         "t=120 viewport (1 asked again) → epoch 5 (+0 −0 ~2)",
         "t=120 viewport (1 asked again) refused: NonFiniteValue { name: \"guard\" }",
-        "t=120 display scale (1 asked again) → epoch 5 (+0 −0 ~0)",
         "t=120 viewport (1 asked again) → epoch 6 (+0 −0 ~1)",
-        "t=620 display scale (1 asked again) → epoch 6 (+0 −0 ~0)",
         "t=620 viewport (1 asked again) → epoch 7 (+0 −0 ~2)",
         "t=620 viewport (1 asked again) → epoch 8 (+0 −0 ~2)",
         "t=620 viewport (1 asked again) → epoch 9 (+0 −0 ~2)",
@@ -1321,17 +1341,78 @@ fn differential_no_viewport_translate_matches_main() {
     assert_eq!(
         differential_generated(false),
         (
-            12490064260672546293,
-            667272042567056844,
+            17710237607266111906,
+            6687145310994425060,
             (600, 630, 15104291650546358757)
         )
     );
     assert_eq!(
         differential_generated(true),
         (
-            7307105710235132440,
-            3559737152429328615,
-            (600, 725, 13122795842023282022)
+            544060375962880500,
+            16216629077321952544,
+            (600, 725, 8626268952082616198)
         )
     );
+}
+
+#[test]
+fn full_height_modal_dialog_follows_keyboard_policy_without_double_shrink() {
+    struct NoopPainter;
+    impl top::SurfacePainter for NoopPainter {
+        fn record(
+            &mut self,
+            _size: (f32, f32),
+            _scale: f32,
+            _paint: &mut dyn FnMut(&mut dyn crate::paint::Backend),
+        ) -> Vec<u32> {
+            Vec::new()
+        }
+    }
+    for (policy, expected_h) in [("resizes-content", 500.0), ("overlays-content", 800.0)] {
+        let source = format!(
+            r#"component App
+  action open
+    showModal("sheet")
+  view
+    main viewport-fit="cover" interactive-widget="{policy}" width="100%" height="100%"
+      button press=open testId="open" height=40
+        text "Open"
+      dialog id="sheet" testId="sheet" margin=0 width="100%" height="100%" max-width="100%" max-height="100%" box-sizing="border-box" background-color="transparent" border-width=0
+        text "Sheet"
+"#
+        );
+        let mut p = boot(&source);
+        p.serve_windows(Box::new(NoopPainter));
+        assert!(p.set_window(phone()).is_none());
+        let open = p
+            .host
+            .kernel()
+            .node_by_key(p.host.kernel().find_by_test_id("open")[0])
+            .unwrap()
+            .id;
+        p.tap(open).unwrap();
+        p.run_commands(|| ());
+        p.frame();
+        let sheet_height = |p: &Presenter<()>| {
+            let k = p.host.kernel();
+            k.node_by_key(k.find_by_test_id("sheet")[0])
+                .unwrap()
+                .frame
+                .height
+        };
+        assert_eq!(sheet_height(&p), 800.0, "{policy}: before keyboard");
+        let typing = Window {
+            keyboard: [0., 0., 300., 0.],
+            ..phone()
+        };
+        assert!(p.set_window(typing).is_none());
+        assert_eq!(
+            sheet_height(&p),
+            expected_h,
+            "{policy}: modal dialog matches keyboard policy without double-shrink"
+        );
+        assert!(p.set_window(phone()).is_none());
+        assert_eq!(sheet_height(&p), 800.0, "{policy}: restored after keyboard");
+    }
 }

@@ -195,6 +195,127 @@ fn a_step_easing_holds_its_lower_step_while_filling_from_below() {
     close(at(&ahead, 0.5, Property::Opacity), 1.0);
 }
 
+/// Where a value jumps between an animation's start and end, and where it
+/// only turns or fills.
+#[test]
+fn what_makes_a_value_jump() {
+    let k = "from{opacity:0}to{opacity:1}";
+    let twice = |easing: &str| {
+        format!(
+            "from{{opacity:0}}50%{{opacity:0.2}}50%{{opacity:0.8;animation-timing-function:{easing}}}to{{opacity:1}}"
+        )
+    };
+    for (timing, keyframes, jumps) in [
+        ("a 1s ease-in-out 1s both", k, false),
+        ("a 1s ease-in-out 2 alternate", k, false),
+        ("a 1s ease-in-out -0.5s forwards", k, false),
+        ("a 1s steps(4)", k, true),
+        ("a 1s linear(0, 0.2 50%, 0.8 50%, 1)", k, true),
+        ("a 1s linear(0, 0.5 50%, 1)", k, false),
+        // Stops an `f32` cannot keep apart, or keeps too close for the
+        // stretch between them to come out as the engine's.
+        ("a 1s linear(0 49.999999%, 1 50.000001%)", k, true),
+        ("a 1s linear(0, 0 49.99%, 1 50.01%, 1)", k, true),
+        ("a 1s linear(0, 0 49.9%, 1 50.1%, 1)", k, false),
+        // Past its outer stops it goes on as they do, and rounded to `f32`s
+        // the line through them turns: these reach 250.5 at 1, 0.003 from
+        // the reader's.
+        ("a 1s linear(0 49.9%, 1 50.1%)", k, true),
+        // These reach 1.05, 0.002 from the reader's.
+        ("a 1s linear(1 50%, 1.000001 50.001%)", k, true),
+        // These are one stop to the reader, whose line holds still.
+        ("a 1s linear(0 50%, 0.00000002 50.000001%)", k, true),
+        ("a 1s linear(0 25%, 0.5 75%)", k, false),
+        // A stretch that moves a tenth of its change is ten times as wide.
+        ("a 1s linear(0, 0 49.99%, 0.1 50.01%, 0.1)", k, false),
+        (
+            "a 1s ease",
+            "from{opacity:0}49.99%{opacity:0.2}50.01%{opacity:0.8}to{opacity:1}",
+            true,
+        ),
+        // `ease` climbs at most 2.29 times as steeply as `linear`.
+        (
+            "a 1s ease",
+            "from{opacity:0}49.9%{opacity:0.2}50.1%{opacity:0.8}to{opacity:1}",
+            true,
+        ),
+        (
+            "a 1s ease",
+            "from{opacity:0}49.8%{opacity:0.2}50.2%{opacity:0.8}to{opacity:1}",
+            false,
+        ),
+        // A curve whose input stands still at its middle, as the output climbs.
+        ("a 1s cubic-bezier(1, 0, 0, 1)", k, true),
+        // Two keyframes 1% apart, eased over 1% of the stretch between them.
+        (
+            "a 1s ease",
+            "from{opacity:0}49.5%{opacity:0;animation-timing-function:linear(0, 0 49.5%, 1 50.5%, 1)}50.5%{opacity:1}to{opacity:1}",
+            true,
+        ),
+        (
+            "a 1s ease",
+            "from{opacity:0}49.5%{opacity:0;animation-timing-function:linear(0, 0 40%, 1 60%, 1)}50.5%{opacity:1}to{opacity:1}",
+            false,
+        ),
+        // A stretch that ends short of its change jumps where the next begins;
+        // one that starts short of 0 jumps where it begins.
+        (
+            "a 1s linear",
+            "from{opacity:0;animation-timing-function:linear(0, 0)}10%{opacity:1}to{opacity:1}",
+            true,
+        ),
+        (
+            "a 1s linear",
+            "from{opacity:0}10%{opacity:1;animation-timing-function:linear(0 40%, 1 60%)}to{opacity:0}",
+            true,
+        ),
+        (
+            "a 1s linear",
+            "from{opacity:0;animation-timing-function:linear(0, 1.2 50%, 1)}10%{opacity:1}to{opacity:1}",
+            false,
+        ),
+        // At the play's ends there is nothing to meet.
+        ("a 1s linear(0.5, 0.75)", k, false),
+        // A rounding of its times moves its progress by `f32` steps of as
+        // many durations as they span.
+        ("a 0.001ms linear 10s both", k, true),
+        ("a 1s linear 10s both", k, false),
+        ("a 1s linear 3 alternate both", k, false),
+        // With a negative delay and backwards fill, before-phase local time
+        // scales `f32` end-time rounding by `|delay| / end_time`.
+        ("a 1s linear -0.9999s both", k, true),
+        ("a 1s linear -0.9999s forwards", k, false),
+        ("a 1s linear -0.5s both", k, false),
+        // An easing a keyframe replaces everywhere plays no part.
+        (
+            "a 1s steps(2)",
+            "from{opacity:0;animation-timing-function:linear}to{opacity:1}",
+            false,
+        ),
+        ("a 1s ease", &twice("ease-in"), true),
+        ("a 1s ease", &twice("ease"), false),
+        (
+            "a 1s ease",
+            "from{opacity:0;animation-timing-function:steps(2)}to{opacity:1}",
+            true,
+        ),
+        (
+            "a 1s ease",
+            "from{clip-path:inset(0 50% 0 0)}to{clip-path:inset(0)}",
+            true,
+        ),
+        ("a 1s ease 2", k, true),
+        ("a 1s ease 2 reverse", k, true),
+        ("a 1s ease 1s forwards", k, true),
+    ] {
+        assert_eq!(
+            anim(timing, keyframes).jumps(),
+            jumps,
+            "{timing} {keyframes}"
+        );
+    }
+}
+
 #[test]
 fn zero_duration_jumps_to_the_end_with_forwards_fill() {
     let k = "from{opacity:0}to{opacity:1}";

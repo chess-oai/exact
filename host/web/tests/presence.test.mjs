@@ -38,7 +38,7 @@ const { unavailable } = chromium();
 const check = need('chrome', unavailable);
 const glue = readFileSync(resolve(WEB, 'glue.js'), 'utf8');
 const children = glueCase(glue, 'children');
-const resizeNames = ['resizeRunner', 'mediaChanged', 'pageChanged'];
+const resizeNames = ['resizeRunner', 'mediaChanged', 'geometryChanged', 'pageChanged'];
 const resize = glueDeclarations(glue, resizeNames), resizeStandIns = glueStandIns(glue, resizeNames, ['presenceLoader', 'animationClock', 'settleValue']);
 const page = `<style>
   body { margin:0 } #exact-root { position:relative; padding:20px }

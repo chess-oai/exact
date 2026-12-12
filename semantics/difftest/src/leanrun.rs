@@ -18,6 +18,8 @@ pub struct LeanCase {
     pub oracle: String,
     /// `Contract.Observe.ScriptEvent` terms.
     pub events: Vec<String>,
+    /// Whether `go` follows web link semantics (`Program.web`, LLP 1115.000 D4.3).
+    pub web_host: bool,
 }
 
 /// The semantics' Lake project: `semantics/` beside this crate.
@@ -82,8 +84,13 @@ pub fn module(cases: &[LeanCase]) -> String {
     }
     s.push_str("def main : IO Unit := do\n");
     for (i, c) in cases.iter().enumerate() {
+        let prog = if c.web_host {
+            format!("{{ {} with web := true }}", c.name)
+        } else {
+            c.name.clone()
+        };
         s.push_str(&format!(
-            "  IO.println \"#case {i}\"\n  for l in Observe.runScript {n} {n}_oracle {n}_events do IO.println l\n",
+            "  IO.println \"#case {i}\"\n  for l in Observe.runScript {prog} {n}_oracle {n}_events do IO.println l\n",
             n = c.name
         ));
     }
@@ -187,6 +194,9 @@ fn cache_file(dir: &Path, library: &str, c: &LeanCase) -> PathBuf {
     h.add(c.oracle.as_bytes());
     for e in &c.events {
         h.add(e.as_bytes());
+    }
+    if c.web_host {
+        h.add(b"web");
     }
     dir.join("cache").join(format!("{}.txt", h.hex()))
 }
@@ -424,5 +434,86 @@ example (env : Contract.Env) :
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn web_host_sets_program_web_and_separates_cache_keys() {
+        let native = LeanCase {
+            name: "p0".into(),
+            program: "def p0 : Contract.Program := {}".into(),
+            oracle: String::new(),
+            events: Vec::new(),
+            web_host: false,
+        };
+        let web = LeanCase {
+            web_host: true,
+            ..crate::clone_case(&native)
+        };
+        assert!(module(&[crate::clone_case(&native)]).contains("Observe.runScript p0 p0_oracle"));
+        assert!(module(&[crate::clone_case(&web)])
+            .contains("Observe.runScript { p0 with web := true } p0_oracle"));
+        let dir = Path::new("/tmp/difftest-cache-test");
+        assert_ne!(
+            cache_file(dir, "lib", &native),
+            cache_file(dir, "lib", &web)
+        );
+    }
+
+    #[test]
+    #[ignore = "async lane: needs the Lean toolchain"]
+    fn lean_agrees_with_runner_for_both_native_and_web_link_routing() {
+        build().unwrap();
+        let source = "\
+routes nav
+  home \"/\" render=build
+  other \"/other\" render=build
+
+component App
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main
+      text `${depth(nav)}` testId=\"depth\"
+      if top(nav).name == \"other\"
+        link href=\"/\" press=follow(\"/\") testId=\"to-home\"
+          text \"Home\"
+      else
+        link href=\"/other\" press=follow(\"/other\") testId=\"to-other\"
+          text \"Other\"
+";
+        let events = vec![
+            crate::script::Event::Tap("to-other".into()),
+            crate::script::Event::InputLand,
+            crate::script::Event::Tap("to-home".into()),
+            crate::script::Event::InputLand,
+        ];
+        for (web_host, expected_depth) in [(false, "1"), (true, "3")] {
+            let case = crate::script::Case {
+                name: format!("revisit-web-{web_host}"),
+                seed: Some(1),
+                source: source.into(),
+                events: events.clone(),
+                path: None,
+                stored: false,
+                prerendered: false,
+                web_host,
+                launch: Default::default(),
+                answers: Vec::new(),
+            };
+            let outcome = crate::check(vec![case], 1, "web-link-test")
+                .unwrap()
+                .remove(0);
+            assert!(
+                matches!(outcome.verdict, crate::Verdict::Agree),
+                "web_host={web_host}: {:?}",
+                outcome.verdict
+            );
+            let (rust, lean) = outcome.observations.unwrap();
+            let last_rust = crate::chunks(&rust).pop().unwrap();
+            let last_lean = crate::chunks(&lean).pop().unwrap();
+            let depth_line = format!("view \"depth\" \"{expected_depth}\"");
+            assert!(last_rust.contains(&depth_line), "{last_rust:?}");
+            assert!(last_lean.contains(&depth_line), "{last_lean:?}");
+        }
     }
 }

@@ -49,6 +49,11 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
+    /// Whether `view`'s `style` row read a theme token when it was set.
+    pub fn row_themed(&self, view: ViewId, style: StyleId) -> bool {
+        self.ids.theme.row(view, style).is_some()
+    }
+
     /// `view`'s row `style` resolved in `tuple`, when its text read a token
     /// (LLP 1121 D7): a boundary below `view` takes `view`'s press colour in
     /// its own tuple. `None` when it read none, or the row refuses its text

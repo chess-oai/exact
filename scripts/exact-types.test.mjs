@@ -7,13 +7,14 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, resolve } from 'node:path';
 import { appManifestDigest, publicFileCards } from '../host/web/serve.mjs';
-import { checkWarnings, compilerWarnings, contractSourceDir, typeDiagnostics, warningLines } from './app-cli.mjs';
+import { checkWarningLine, checkWarnings, compilerWarnings, contractSourceDir, typeDiagnostics, warningLines } from './app-cli.mjs';
 import { claimPort } from './port-lock.mjs';
 import { loopWebDist } from './web-build.mjs';
 import { modulesMissing, modulesRefusal } from './paths.mjs';
 import { createApp } from '../game/new.mjs';
 import { ROOT, hostTriple } from './tools.mjs';
 import { spawnOwned, stopAll } from './test-children.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 afterEach(() => stopAll());
 
@@ -52,9 +53,10 @@ function inDir(body) {
 
 test('the ranked preview names the remainder and the JSON and web drive records keep every warning', async () => {
   const root = resolve(import.meta.dir, '..');
-  const { toolEnv } = await import('./tools.mjs');
+  const { compilerCargo, toolEnv } = await import('./tools.mjs');
   const { bakeWarnings } = await import('./linked-plan.mjs');
-  const build = spawnSync('cargo', ['build', '-q', '-p', 'contract', '-p', 'exact-web-js', '--message-format=json'], { cwd: root, encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
+  const cargo = compilerCargo('build', process.env, process.env.CARGO_TARGET_DIR, { pkg: 'exact-web-js', extra: ['-p', 'contract', '--message-format=json'] });
+  const build = spawnSync(cargo.cmd, cargo.pre, { cwd: root, env: cargo.env, encoding: 'utf8', timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
   assert.equal(build.status, 0, build.stderr || build.error?.message);
   const artifacts = build.stdout.trimEnd().split('\n').map(JSON.parse).filter(message => message.reason === 'compiler-artifact' && message.executable);
   const compiler = name => {
@@ -426,7 +428,7 @@ test("without cargo, a built web compiler or a tool set, app.ts's check says it 
   });
 }, 60000);
 
-async function runMissingRustDev(args, cwd, env, native) {
+async function runMissingRustDev(args, cwd, env, native, beforeNative) {
   const ports = { base: 22000, span: 200, label: '#3265 dev loop' };
   const outer = await claimPort(22000, ports);
   let inner, child, closed;
@@ -452,9 +454,10 @@ async function runMissingRustDev(args, cwd, env, native) {
     assert.equal(page.status, 200);
     assert.match(await page.text(), /\/__dev\/page/);
     if (native) {
+      beforeNative?.();
       const response = await fetch(`${url}__dev/open`, { signal: AbortSignal.timeout(5_000) });
       assert.equal(response.status, 500);
-      assert.match((await response.json()).message, /error \[rust-missing\]:/);
+      assert.match((await response.json()).message, native instanceof RegExp ? native : /error \[rust-missing\]:/);
     }
     child.kill('SIGTERM');
     const [status] = await closed;
@@ -502,9 +505,10 @@ test('commands report a missing Rust toolchain once and exit non-zero (#3265)', 
         } }));
       }
     `);
+    const escape = path => path.replaceAll(' ', '\\ ');
     const compiler = resolve(dir, 'cached-compiler');
     writeFileSync(compiler, `#!${process.execPath}\nconsole.error('error: fixture Contract syntax error');\nprocess.exit(1);\n`, { mode: 0o755 });
-    writeFileSync(`${compiler}.d`, `${compiler}: ${compiler}\n`);
+    writeFileSync(`${compiler}.d`, `${escape(compiler)}: ${escape(compiler)}\n`);
     const env = {
       ...process.env, PATH: resolve(home, 'bin'), HOME: home, USERPROFILE: home,
       XDG_CACHE_HOME: resolve(home, '.cache'),
@@ -581,6 +585,62 @@ test('commands report a missing Rust toolchain once and exit non-zero (#3265)', 
       }
     }
     assert.deepEqual(failures, []);
+    if (process.platform !== 'win32') {
+      // A cached compiler under a path with a space stays fresh; a `rust-missing` error thrown after the
+      // child build finishes still sets non-zero exit status on shutdown; and an unrelated resident startup
+      // refusal (e.g. host.web.base != "/") exits 0 on shutdown even when Rust is absent.
+      const spaced = resolve(dir, 'with space');
+      mkdirSync(spaced, { recursive: true });
+      const okCompiler = resolve(spaced, 'ok-compiler');
+      writeFileSync(okCompiler, `#!${process.execPath}\nimport { mkdirSync, writeFileSync } from 'node:fs';\nimport { resolve } from 'node:path';\nconst out = process.argv[process.argv.indexOf('--out') + 1];\nmkdirSync(out, { recursive: true });\nwriteFileSync(resolve(out, '.exact-dev-logic.json'), '"ok"\\n');\nprocess.exit(0);\n`, { mode: 0o755 });
+      writeFileSync(`${okCompiler}.d`, `${escape(okCompiler)}: ${escape(okCompiler)}\n`);
+      // Patch preload to let the first web-js build succeed without Cargo so webSourceRoots throws RustMissing.
+      const rustMissingApp = resolve(dir, 'cached-rust-missing');
+      createApp(rustMissingApp, { id: 'dev.exact.cached-rust-missing' });
+      writeFileSync(resolve(rustMissingApp, 'bunfig.toml'), 'preload = ["./preload.mjs"]\n');
+      writeFileSync(resolve(rustMissingApp, 'preload.mjs'), `
+        import { mock } from 'bun:test';
+        import { mkdirSync, writeFileSync } from 'node:fs';
+        import { resolve } from 'node:path';
+        const depInfo = { ...await import(${script('scripts/cargo-dep-info.mjs')}) };
+        mock.module(${script('scripts/cargo-dep-info.mjs')}, () => ({ ...depInfo, freshCompiler: path =>
+          path === process.env.EXACT_WEB_COMPILER && depInfo.freshCompiler(path) }));
+        const inc = { ...await import(${script('host/web-js/dev-incremental.mjs')}) };
+        mock.module(${script('host/web-js/dev-incremental.mjs')}, () => ({ ...inc, runDevBuild({ args, onDone }) {
+          const out = args[args.indexOf('--out') + 1];
+          mkdirSync(out, { recursive: true });
+          writeFileSync(resolve(out, '.exact-dev-logic.json'), '"ok"\\n');
+          queueMicrotask(() => onDone(0, '', false));
+          return { exitCode: 0, signalCode: null, kill() {} };
+        } }));
+      `);
+      const webRes = await runMissingRustDev(['web'], rustMissingApp, { ...env, EXACT_WEB_COMPILER: okCompiler }, false);
+      assert.equal(webRes.status, 1, webRes.stdout + webRes.stderr);
+      assert.match(webRes.stdout, /^error \[rust-missing\]:/m);
+
+      // With Rust absent and a resident that fails for a non-rust-missing reason (`host.web.base` changed to
+      // "/nested/" after startup), the JS dev loop must NOT exit 2 at shutdown.
+      const nestedApp = resolve(dir, 'nested-base');
+      createApp(nestedApp, { id: 'dev.exact.nested-base' });
+      const nestedManifest = JSON.parse(readFileSync(resolve(nestedApp, 'app.json'), 'utf8'));
+      writeFileSync(resolve(nestedApp, 'bunfig.toml'), 'preload = ["./preload.mjs"]\n');
+      writeFileSync(resolve(nestedApp, 'preload.mjs'), `
+        import { mock } from 'bun:test';
+        const depInfo = { ...await import(${script('scripts/cargo-dep-info.mjs')}) };
+        mock.module(${script('scripts/cargo-dep-info.mjs')}, () => ({ ...depInfo, freshCompiler: path =>
+          path === process.env.EXACT_WEB_COMPILER && depInfo.freshCompiler(path) }));
+        const inc = { ...await import(${script('host/web-js/dev-incremental.mjs')}) };
+        mock.module(${script('host/web-js/dev-incremental.mjs')}, () => ({ ...inc, runDevBuild({ onDone }) {
+          queueMicrotask(() => onDone(1, 'error: fixture Contract syntax error\\n', false));
+          return { exitCode: 1, signalCode: null, kill() {} };
+        } }));
+      `);
+      const nestedRes = await runMissingRustDev(['dev'], nestedApp, { ...env, EXACT_WEB_COMPILER: okCompiler }, /host\.web\.base/, () => {
+        nestedManifest.host = { web: { base: '/nested/' } };
+        writeFileSync(resolve(nestedApp, 'app.json'), JSON.stringify(nestedManifest, null, 2));
+      });
+      assert.equal(nestedRes.status, 0, nestedRes.stdout + nestedRes.stderr);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 60_000);
 
@@ -763,6 +823,26 @@ test('what the JS target check says without a place is on the file it built, und
   assert.deepEqual(typeDiagnostics(report, source, { target: true }).map(fields), [['rust-missing', 'notes.contract', 'the compiler needs Rust\n  Install Rust with rustup']]);
   assert.deepEqual(typeDiagnostics('thread main panicked', source, { target: true }).map(fields), [['web-target', 'notes.contract', 'thread main panicked']]);
   assert.deepEqual(typeDiagnostics(report, source).map(fields), [['rust-missing', 'app.ts', 'the compiler needs Rust\n  Install Rust with rustup']]);
+});
+
+test('TypeScript diagnostics in files starting with warning are not misclassified as warnings', () => {
+  const source = resolve('app.contract');
+  const warningsTs = "warnings.ts(1,2): error TS2322: Type 'string' is not assignable to type 'number'.";
+  const warningColonTs = "warning: a.ts(3,4): error TS2322: Type 'boolean' is not assignable to type 'number'.";
+  const realWarning = 'warning: backend origin is unset';
+  const report = [warningsTs, warningColonTs, realWarning].join('\n');
+  assert.equal(checkWarningLine(warningsTs), false);
+  assert.equal(checkWarningLine(`${warningsTs}\n`), false);
+  assert.equal(checkWarningLine(warningColonTs), false);
+  assert.equal(checkWarningLine(`${warningColonTs}\r\n`), false);
+  assert.equal(checkWarningLine(realWarning), true);
+  assert.deepEqual(typeDiagnostics(report, source), [
+    { id: 'typescript-TS2322', severity: 'error', message: "Type 'string' is not assignable to type 'number'.", file: 'warnings.ts', line: 1, col: 2, end_col: 2, related: [] },
+    { id: 'typescript-TS2322', severity: 'error', message: "Type 'boolean' is not assignable to type 'number'.", file: 'warning: a.ts', line: 3, col: 4, end_col: 4, related: [] },
+  ]);
+  assert.deepEqual(checkWarnings(report, source), [
+    { id: 'typescript-warning', severity: 'warning', message: 'backend origin is unset', file: 'app.ts', line: 0, col: 0, end_col: 0, related: [] },
+  ]);
 });
 
 test('contract build skips browser checks for native-only apps with listed input origins while retaining TypeScript checking', () => inDir(dir => {

@@ -493,6 +493,10 @@ test('launch setup supplies fixed defaults and carries CLI overrides to every ho
   const spring = timeReporter(new URLSearchParams({agent:'1', timeZone:'America/Los_Angeles', epoch:String(Date.UTC(2026, 2, 8, 9))}));
   expect(spring(1800000)).toEqual([Date.UTC(2026, 2, 8, 9), -480]);
   expect(spring(7200000)).toEqual([Date.UTC(2026, 2, 8, 9), -420]);
+  // On the live clock, fractional elapsed time still yields whole Unix milliseconds (#3888).
+  const live = timeReporter(new URLSearchParams(), { Date: class extends Date { static now() { return 1796802509626; } getTimezoneOffset() { return 480; } } });
+  expect(live(150.37966665)).toEqual([1796802509475, -480]);
+  expect(Number.isInteger(live(150.37966665)[0])).toBe(true);
   for (const epoch of ['-1', 'yesterday', 'NOW', 'now ']) expect(() => launchFacts({epoch})).toThrow('epoch:');
   expect(launchFacts({env:launchEnvironment(facts)})).toEqual(facts);
   const params = new URLSearchParams({agent:'1', ...facts});

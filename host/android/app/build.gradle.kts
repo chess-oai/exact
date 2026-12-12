@@ -444,6 +444,8 @@ android {
     }
     // Generated backup rules (LLP 1133.010 D6, #2401): overrides :canvas's exact_backup.xml / exact_data_extraction.xml when exclusions are declared.
     providers.gradleProperty("backupResDir").orNull?.let { file(it) }?.takeIf { it.isDirectory }?.let { sourceSets["main"].res.directories.add(it.path) }
+    // Generated Digital Asset Links `asset_statements` string resource for `host.android.webCredentials`.
+    providers.gradleProperty("assetStatementsResDir").orNull?.let { file(it) }?.takeIf { it.isDirectory }?.let { sourceSets["main"].res.directories.add(it.path) }
     // The token names `bun exact.mjs forma gen kotlin` wrote (LLP 1121 D12; never committed).
     appDir.resolve(".exact/forma/FormaTokens.kt").takeIf { it.isFile }?.let { sourceSets["main"].kotlin.directories.add(it.parent) }
     if (app == "shelf") sourceSets["test"].kotlin.directories.addAll(listOf(
@@ -504,8 +506,16 @@ if (maven.isNotEmpty()) {
         // selected versions constrained before recording the lock, as the next strict build will resolve it.
         configurations.configureEach {
             incoming.beforeResolve {
+                // A recursive copy inherits the resolution listeners of its source.
+                if (this !== this@configureEach.incoming) return@beforeResolve
                 val unlocked = copyRecursive()
                 unlocked.resolutionStrategy.deactivateDependencyLocking()
+                // AGP aligns <variant>AndroidTestRuntimeClasspath with <variant>RuntimeClasspath via
+                // shouldResolveConsistentlyWith; copyRecursive() drops that link, so carry it into the probe
+                // instead of replacing AGP's consistency source with an isolated graph.
+                val consistentSource = name.takeIf { it.endsWith("AndroidTestRuntimeClasspath") }
+                    ?.let { configurations.findByName("${it.removeSuffix("AndroidTestRuntimeClasspath")}RuntimeClasspath") }
+                if (consistentSource != null) unlocked.shouldResolveConsistentlyWith(consistentSource)
                 shouldResolveConsistentlyWith(unlocked)
             }
         }

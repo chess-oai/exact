@@ -85,6 +85,33 @@ final class GroupedReachIOSTests: GroupedListFixture {
         }
     }
 
+    /// A grouped list over a side band keeps its layout while the top of its safe area moves, as a large title moves it
+    /// on each frame of its collapse. Where the side insets `safeAreaInsets` returns differ from those UIKit keeps for
+    /// the collection, UIKit resolves the list's layout again at every change of the safe area, its section provider
+    /// included (iPhone Duo simulator, iOS 27.1), so the collection returns UIKit's own and clears the band with its
+    /// layout margins (LLP 1123 D15).
+    func testAGroupedListOverASideBandKeepsItsLayoutWhileItsTopSafeAreaMoves() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "a grouped list's side band is a scene window's safe area") }
+        let p = presenter { self.model() }
+        let root = inScene(p, scene)
+        let band = root.view.safeAreaInsets
+        try XCTSkipIf(band.left + band.right < 1, "no side band on this device")
+        let node = try XCTUnwrap(p.views[1]), collection = try list(p).collection
+        let layout = try XCTUnwrap(collection.collectionViewLayout as? GroupedLayout)
+        p.apply(wireBatch([["op": "frame", "id": 1, "x": band.left, "y": band.top, "w": root.view.bounds.width - band.left - band.right,
+                            "h": root.view.bounds.height - band.top - band.bottom]]))
+        node.more.scrollTerms = .init(reach: [0, band.right, 0, band.left])
+        node.writeTerms()
+        root.view.layoutIfNeeded()
+        let settled = layout.testInvalidations
+        for top in [CGFloat(8), 16, 24] {
+            root.additionalSafeAreaInsets.top = top
+            root.view.layoutIfNeeded()
+            XCTAssertEqual(collection.safeAreaInsets.top, top, accuracy: 0.5, "the band moved over the list")
+        }
+        XCTAssertEqual(layout.testInvalidations, settled, "the layout stands through each move")
+    }
+
     /// The kernel's terms in the batch at whose end the list's collection mounts reach the collection in that batch,
     /// reach and then D14's writer (LLP 1123 D13, D14), rather than when the terms next change.
     func testTermsThatComeBeforeTheCollectionMountsReachItInTheirBatch() throws {

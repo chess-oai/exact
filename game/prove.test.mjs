@@ -1,6 +1,7 @@
 import {test, expect} from 'bun:test';
 import {mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync} from 'node:fs';
 import {resolve} from 'node:path';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 test('a signalled leg resumes, collecting exit 3, and publishes byte-identical first pins', async () => {
   mkdirSync(resolve(import.meta.dir,'../target'), {recursive:true});

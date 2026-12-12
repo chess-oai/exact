@@ -9,7 +9,7 @@
 //! child); an answer that comes from outside the computation (a leaf's
 //! measure, a cache hit, a hidden or replaced box) is a [`Event::Query`]; what
 //! the computation writes is a [`Event::Store`], [`Event::Layout`],
-//! [`Event::Static`], [`Event::Bounds`] or [`Event::Origin`].
+//! [`Event::Static`], [`Event::Bounds`], [`Event::Origin`] or [`Event::Inflow`].
 //!
 //! The algorithms are deterministic in what they read, so a later layout of
 //! an equal root under the same input makes the same first call, and, given
@@ -42,7 +42,7 @@
 //! Nothing here holds a node: places are indices in the order boxes were
 //! first read, so a trace made by one row serves any other.
 use super::{Layout, LayoutInput, LayoutOutput, ScrollableOverflow, StaticPosition};
-use crate::geometry::{Point, Size};
+use crate::geometry::{Point, Rect, Size};
 use crate::style::Style;
 use std::rc::Rc;
 use std::vec::Vec;
@@ -88,6 +88,8 @@ pub(crate) enum Event {
     Bounds { node: u32, min: Option<f32>, max: Option<f32> },
     /// A grid item's origin written (patch 69).
     Origin { node: u32, origin: Point<f32> },
+    /// A scroll container's in-flow bounds written (patch 101).
+    Inflow { node: u32, bounds: Rect<f32> },
     /// The root's result.
     End { output: LayoutOutput },
 }
@@ -158,6 +160,7 @@ impl Event {
                 a == b && x == u && y == v
             }
             (Event::Origin { node: a, origin: x }, Event::Origin { node: b, origin: y }) => a == b && x == y,
+            (Event::Inflow { node: a, bounds: x }, Event::Inflow { node: b, bounds: y }) => a == b && x == y,
             (Event::InvalidateLayout { node: a }, Event::InvalidateLayout { node: b }) => a == b,
             (Event::End { output: a }, Event::End { output: b }) => a == b,
             _ => false,

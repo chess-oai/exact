@@ -300,7 +300,7 @@ fn an_iframe_batch_and_its_events_match_the_web_arm() {
         batch.contains("\"handlers\":[\"load\",\"message\"]"),
         "{batch}"
     );
-    host.dispatch_at(iframe, Event::Load, 0.0);
+    host.dispatch_at(iframe, Event::Load(None), 0.0);
     host.dispatch_at(iframe, Event::Message("deck-ready".into()), 0.0);
     assert_eq!(host.runner().slot("loaded"), Some(&Value::Bool(true)));
     assert_eq!(
@@ -1047,12 +1047,13 @@ fn analysis_exports_and_direct_bridges_refuse_before_app_or_adapter_calls() {
     let rt = handles::exact_create();
     handles::exact_set_fonts(rt, Some(handles::fonts), std::ptr::null_mut());
     let plan = handles::baked();
+    let none = std::ptr::null();
     for operation in 0..3 {
         let len = put(rt, plan);
         let n = match operation {
-            0 => handles::exact_boot(rt, 390.0, 844.0),
-            1 => handles::exact_boot_plan(rt, len, 390.0, 844.0),
-            _ => handles::exact_prepare_plan(rt, 41, len, 390.0, 844.0),
+            0 => handles::exact_boot(rt, 390.0, 844.0, none, 0),
+            1 => handles::exact_boot_plan(rt, len, 390.0, 844.0, none, 0),
+            _ => handles::exact_prepare_plan(rt, 41, len, 390.0, 844.0, none, 0),
         };
         let refusal = out(rt, n);
         assert!(
@@ -1087,7 +1088,7 @@ fn analysis_exports_and_direct_bridges_refuse_before_app_or_adapter_calls() {
 
     // Prove the same instrumented export runs the ordinary release path.
     handles::ANALYSIS.set(false);
-    let booted = out(rt, handles::exact_boot(rt, 390.0, 844.0));
+    let booted = out(rt, handles::exact_boot(rt, 390.0, 844.0, none, 0));
     assert!(booted.contains("\"error\":null"), "{booted}");
     let calls = handles::CALLS.get();
     assert!(calls[0] > 0 && calls[1] > 0 && calls[5] > 0 && calls[6] > 0);
@@ -1104,13 +1105,14 @@ fn two_runtimes_live_apart_in_one_thread_and_a_dead_handle_is_refused() {
     );
     assert_eq!(out(a, handles::exact_baked_compat(a)), handles::COMPAT);
     // Each boots its own plan: the baked fixture, and a second plan from bytes.
-    let first = out(a, handles::exact_boot(a, 390.0, 844.0));
+    let none = std::ptr::null();
+    let first = out(a, handles::exact_boot(a, 390.0, 844.0, none, 0));
     assert!(first.contains("\"text\":\"baked\""), "{first}");
     let other = contract::compile("component Other\n  view\n    text \"other\"\n")
         .unwrap()
         .encode();
     let n = put(b, &other);
-    let second = out(b, handles::exact_boot_plan(b, n, 200.0, 100.0));
+    let second = out(b, handles::exact_boot_plan(b, n, 200.0, 100.0, none, 0));
     assert!(second.contains("\"text\":\"other\""), "{second}");
     assert!(!second.contains("baked"));
     // Their clocks are their own.
@@ -1148,9 +1150,9 @@ fn two_runtimes_live_apart_in_one_thread_and_a_dead_handle_is_refused() {
         .join()
         .unwrap();
     assert!(elsewhere > c, "process-wide, never per thread: {elsewhere}");
-    let stranger = out(elsewhere, handles::exact_boot(elsewhere, 1.0, 1.0));
+    let stranger = out(elsewhere, handles::exact_boot(elsewhere, 1.0, 1.0, none, 0));
     assert!(stranger.contains("no such runtime"), "{stranger}");
-    let invented = out(c + 1000, handles::exact_boot(c + 1000, 1.0, 1.0));
+    let invented = out(c + 1000, handles::exact_boot(c + 1000, 1.0, 1.0, none, 0));
     assert!(invented.contains("no such runtime"), "{invented}");
     handles::exact_destroy(b);
     handles::exact_destroy(c);
@@ -1160,7 +1162,8 @@ fn two_runtimes_live_apart_in_one_thread_and_a_dead_handle_is_refused() {
 fn a_setter_on_a_runtime_takes_effect_at_its_boot() {
     let rt = handles::exact_create();
     handles::exact_set_measure(rt, Some(wide_glyphs), std::ptr::null_mut());
-    let batch = out(rt, handles::exact_boot(rt, 390.0, 844.0));
+    let none = std::ptr::null();
+    let batch = out(rt, handles::exact_boot(rt, 390.0, 844.0, none, 0));
     // "baked" at 16 pt, one em per glyph: 80 wide by the callback, 20 tall.
     let at = batch.find("\"text\":\"baked\"").unwrap();
     let head = &batch[..at];

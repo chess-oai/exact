@@ -39,7 +39,7 @@ final class HeaderSearchFieldIOSTests: XCTestCase {
         let list = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "list" }?.scroll)
         XCTAssertEqual(list.keyboardDismissMode, UIScrollView.KeyboardDismissMode.none, "unsaid: UIKit's")
         let sampler = KeyboardSampleIOS.install(in: window)
-        waitFor("the window receives touches") { Agent.frontRefusal(window) == nil }
+        touch.waitForWindow(window)
         XCTAssertFalse(p.editsInBar(of: surface), "no search edits yet")
         let baseline = surface.safeAreaInsets.bottom, frame = surface.frame
         waitFor("UIKit reports the simulator's hinge", cap: 5) { foldKnown(p) }
@@ -227,6 +227,50 @@ final class HeaderSearchFieldIOSTests: XCTestCase {
                 waitForMainQueue("the turn that retires the find route")
             }
         }
+    }
+
+    /// An app's rewrite of a bar search field carries the caret through the changed middle and clears
+    /// stale native undo actions, matching a page text field (`NodeView.writeValue`).
+    func testSetValueCarriesCaretAndClearsUndoActions() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit places a search field only in a scene") }
+        let plan = try fixturePlan("HEADER_SEARCH_KEYS")
+        let session = ExactApp.shared.makeSession(label: "header-search-rewrite")
+        let view = ExactView(session: session), host = UIViewController()
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.endEditing(true); window.isHidden = true; session.destroy() }
+        host.view.addSubview(view)
+        XCTAssertNil(session.boot(plan: plan, size: window.bounds.size).error)
+        view.frame = host.view.bounds
+        view.layoutIfNeeded()
+        let p = session.presenter
+        let route = { p.navigationHost.primaryNavigation?.topViewController as? RouteController }
+        waitFor("the route's search is the bar's", cap: 5) { route()?.search != nil }
+        let barSearch = try XCTUnwrap(route()?.search)
+        let editor = barSearch.controller.searchBar.searchTextField
+        barSearch.setValue("hello world", from: .write)
+        XCTAssertEqual(editor.text, "hello world")
+
+        // Place caret after "hello" (offset 5) and register a native undo action on the editor.
+        XCTAssertTrue(editor.becomeFirstResponder())
+        let mid = try XCTUnwrap(editor.position(from: editor.beginningOfDocument, offset: 5))
+        editor.selectedTextRange = editor.textRange(from: mid, to: mid)
+        final class UndoBox: NSObject { var ran = false; func undo() { ran = true } }
+        let box = UndoBox()
+        editor.undoManager?.registerUndo(withTarget: box) { $0.undo() }
+        XCTAssertEqual(editor.undoManager?.canUndo, true, "undo action registered before rewrite")
+
+        // App rewrites "hello world" -> "hi world": minimal edit replaces "ello" (1..<5) with "i".
+        // Caret at 5 sits at the end of the replaced span -> carries to offset 2 ("hi| world"), not end (8).
+        barSearch.setValue("hi world", from: .write)
+        XCTAssertEqual(editor.text, "hi world")
+        let selected = try XCTUnwrap(editor.selectedTextRange)
+        let offset = editor.offset(from: editor.beginningOfDocument, to: selected.start)
+        let length = editor.offset(from: selected.start, to: selected.end)
+        XCTAssertEqual(offset, 2, "caret carries through the changed middle instead of jumping to the end")
+        XCTAssertEqual(length, 0)
+        XCTAssertEqual(editor.undoManager?.canUndo, false, "native undo actions are cleared on rewrite")
     }
 }
 #endif

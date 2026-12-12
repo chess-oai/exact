@@ -424,7 +424,7 @@ fn privacy_policy(
         return Err(why.into());
     }
     if std::env::var_os("OUT_DIR").is_some() {
-        println!("cargo:warning={why}");
+        crate::cargo_line!("cargo:warning={why}");
     }
     Ok(())
 }
@@ -643,23 +643,24 @@ fn auth(ceiling: &str, platform: &str, compat: &Compat) -> Result<Value, String>
         return Err("grant-auth: `auth.session`, `auth.apple` or `auth.google` in a worker-placed TypeScript source: on the web the sign-in popup opens in the press's call stack, which a worker is not in (LLP 1069.006, LLP 1133.014 D5); place the source on main (`typescript.placement`)".into());
     }
     let page = compat.inputs["webAuthCallback"].as_str(); // a web popup's return needs no webcredentials
-    let webcredentials: Vec<String> = callbacks
+    let mut webcredentials: Vec<String> = callbacks
         .iter()
         .filter(|c| !exact_runner::auth::web_return(c, page))
-        .filter_map(|c| c.strip_prefix("https://"))
-        .filter_map(|rest| rest.split('/').next())
-        .filter(|host| {
-            // The host less its port; an IPv6 literal's own colons are inside `[]`.
-            let name = match host.split_once(']') {
-                Some((literal, _)) => &host[..=literal.len()],
-                None => host.split(':').next().unwrap_or(host),
+        .filter_map(|c| {
+            let url = url::Url::parse(c).ok().filter(|u| u.scheme() == "https")?;
+            let host = url.host()?;
+            let loopback = match host {
+                url::Host::Domain(d) => d.strip_suffix('.').unwrap_or(d) == "localhost",
+                url::Host::Ipv4(ip) => ip.is_loopback(),
+                url::Host::Ipv6(ip) => ip.is_loopback(),
             };
-            !matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+            (!loopback).then(|| match url.port() {
+                Some(port) => format!("webcredentials:{host}:{port}"),
+                None => format!("webcredentials:{host}"),
+            })
         })
-        .map(|host| format!("webcredentials:{host}"))
         .collect();
     let passkeys = passkey_rp_ids(ceiling)?;
-    let mut webcredentials = webcredentials;
     for rp in passkeys.iter().filter(|rp| *rp != "localhost") {
         let domain = format!("webcredentials:{rp}");
         if !webcredentials.contains(&domain) {

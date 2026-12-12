@@ -23,6 +23,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { failures, owners } from './async.mjs';
+import { writeStream } from './paths.mjs';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -166,21 +167,24 @@ if (import.meta.main) {
     const [command, ...args] = argv.slice(i);
     kind = opt('--kind') ?? kindOf([command, ...args].join(' '));
     if (!kind) throw new Error(`known: ${command} ${args.join(' ')} is no kind the lane runs (cargo test, bun test, build.mjs --test); pass --kind`);
+    let writes = Promise.resolve();
     ({ log, status } = await new Promise((done) => {
       const child = spawn(command, args, { stdio: ['inherit', 'pipe', 'pipe'] });
       let out = '';
-      child.stdout.on('data', (d) => { out += d; process.stdout.write(d); });
-      child.stderr.on('data', (d) => { out += d; process.stderr.write(d); });
+      child.stdout.on('data', (d) => { out += d; writes = writes.then(() => writeStream(process.stdout, d)); });
+      child.stderr.on('data', (d) => { out += d; writes = writes.then(() => writeStream(process.stderr, d)); });
       child.on('close', (code) => done({ log: out, status: code ?? 1 }));
     }));
+    await writes;
   } else if (opt('--log')) {
     log = readFileSync(opt('--log'), 'utf8'); status = 1; kind = opt('--kind');
     if (!['cargo', 'xctest', 'xctest-ios', 'xctest-macos', 'bun'].includes(kind)) throw new Error('known --log <file>: name its --kind (cargo, xctest-ios, xctest-macos or bun)');
   } else {
-    console.log('Usage: bun scripts/known.mjs [--no-fetch] -- <command> [args…] | --log <file> --kind cargo|xctest-ios|xctest-macos|bun');
+    await writeStream(process.stdout, 'Usage: bun scripts/known.mjs [--no-fetch] -- <command> [args…] | --log <file> --kind cargo|xctest-ios|xctest-macos|bun\n');
     process.exit(2);
   }
   const local = status === 0 ? [] : failures('local', log, status);
-  for (const line of report(classify(local, kind, mainNotes({ fetch }), suitesOf(local, kind, log)))) console.error(line);
+  const summary = report(classify(local, kind, mainNotes({ fetch }), suitesOf(local, kind, log)));
+  if (summary.length) await writeStream(process.stderr, `${summary.join('\n')}\n`);
   process.exit(status);
 }

@@ -16,8 +16,9 @@ mod implementation;
 mod json;
 pub(crate) mod origin;
 mod permissions;
+mod precondition;
 
-pub(crate) use json::{agent_shapes, agent_value_fits};
+pub(crate) use json::{agent_shapes_with_inputs, agent_value_fits};
 use json::{is_json, json_holds};
 
 /// A refusal: its id and message; the caller adds the `use`'s span.
@@ -513,13 +514,19 @@ fn member_decl(
         format!("{owner_extension}.{owner_name}").into(),
     );
     sub.insert("member".into(), member.into());
-    for field in ["origin", "foreground", "handles", "grants"] {
+    for field in ["origin", "foreground", "handles"] {
         if !spec[field].is_null() {
             sub.insert(field.into(), spec[field].clone());
         }
     }
+    if !spec["grants"].is_null() {
+        if !valid_grants(&spec["grants"]) {
+            return Err(format!("member `{member}`'s {GRANTS_ERR}"));
+        }
+        sub.insert("nameGrants".into(), spec["grants"].clone());
+    }
     origin::checked(member, sub.get("origin"), &Map::new(), false)?;
-    if !interface["grants"].is_null() && !sub.contains_key("grants") {
+    if !interface["grants"].is_null() {
         sub.insert("grants".into(), interface["grants"].clone());
     }
     Ok(ModuleDecl {
@@ -576,6 +583,7 @@ fn substitute(entry: &Value, interface: &Value) -> Result<String, String> {
         other => return Err(format!("a `substitute` is an object, not `{other}`")),
     };
     origin::checked(name, out.get("origin"), object(&entry["options"]), false)?;
+    origin::raises_checked(name, entry, interface, &out)?;
     // An interface's `authenticator` is the entry a data capability calls in
     // process, with the store's operations' substitute (LLP 1133.010 D13, §7):
     // the runner reads it from any name of the interface. Its `agent` names
@@ -886,7 +894,7 @@ fn substitute(entry: &Value, interface: &Value) -> Result<String, String> {
             // `{"none": ["tool", "wake"]}`: refused while any of those is
             // among the call's possible causes (LLP 1133.035 D16 item 6);
             // `action` too, a background action's or a control press's.
-            "origin" => {}
+            "origin" | "raises" => {}
             "foreground" => check(value.is_boolean(), "`foreground` is true or false")?,
             // A `foreground` name admitted while hidden when the app holds a
             // call, on iOS and Android (LLP 1133.033 D10).
@@ -898,11 +906,7 @@ fn substitute(entry: &Value, interface: &Value) -> Result<String, String> {
             // tool's result may read (LLP 1133.026 D7, D19 item 6).
             "person" => check(value.is_boolean(), "`person` is true or false")?,
             "when" => check(value.is_object(), "`when` is an object of argument values")?,
-            "grants" => check(
-                value.is_array()
-                    || (value.as_object()).is_some_and(|by| by.values().all(argument_grant)),
-                "`grants` is a list of lines, or a line per argument: a line, a list of them, or {\"line\", \"matches\": \"target\"} with the code it `refuse`s and what an `omitted` argument stands for (\"page\")",
-            )?,
+            "grants" => check(valid_grants(value), GRANTS_ERR)?,
             "withhold" => check(
                 (value.as_array()).is_some_and(|paths| paths.iter().all(Value::is_string)),
                 "`withhold` is a list of the answer's field paths",
@@ -1058,6 +1062,11 @@ fn substitute(entry: &Value, interface: &Value) -> Result<String, String> {
                 check(value.is_string(), "`sequence` names the group its calls are ordered in")?;
                 continue;
             }
+            // What a call of a `sequence` send may hold, asked when it is made (LLP 1133.006 D2, D8).
+            "precondition" => {
+                check(precondition::askable(entry, interface, value), precondition::NEEDS)?;
+                continue;
+            }
             "handlersFrom" => check(
                 value.as_str().is_some_and(|o| {
                     (object(&entry["options"])[o].as_str())
@@ -1086,6 +1095,12 @@ fn substitute(entry: &Value, interface: &Value) -> Result<String, String> {
 /// for (`"omitted": "page"`: the page's host on the web; none elsewhere). A
 /// path through a list (`methodData[].data.merchantIdentifier`) matches each
 /// element whose fields are `when`'s (LLP 1133.034 D13).
+const GRANTS_ERR: &str = "`grants` is a list of lines, or a line per argument: a line, a list of them, or {\"line\", \"matches\": \"target\"} with the code it `refuse`s and what an `omitted` argument stands for (\"page\")";
+
+fn valid_grants(value: &Value) -> bool {
+    value.is_array() || (value.as_object()).is_some_and(|by| by.values().all(argument_grant))
+}
+
 fn argument_grant(spec: &Value) -> bool {
     match spec {
         Value::String(_) => true,

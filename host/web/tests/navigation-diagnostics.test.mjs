@@ -212,7 +212,9 @@ test('a wasm batch held for presence retains its link after click dispatch ends'
   } finally { await browser.close(); server.stop(true); }
 });
 
-test('duplicate testIds across covered routes are inspected for only 32 projections per root', async () => {
+// Each inspection walks every test id on the page, so only a projection after a route or a test id changed makes one,
+// and a root makes 32 at most.
+test('duplicate testIds across covered routes are inspected for only 32 changes per root', async () => {
   const server = runtimeServer(), browser = await suiteBrowser(), page = await browser.newPage();
   try {
     await page.goto(server.url.href);
@@ -234,7 +236,13 @@ test('duplicate testIds across covered routes are inspected for only 32 projecti
         const beforeActivation = scans;
         navigation.activate(root, l => lines.push(l));
         const first = lines.slice();
-        for (let i = 1; i < 32; i++) navigation.project(root, l => lines.push(l));
+        for (let i = 0; i < 100; i++) navigation.project(root, l => lines.push(l));
+        const unchanged = scans;
+        const renamed = root.querySelector('section[navigationKey="2"] [data-testid="other"]');
+        for (let i = 1; i < 32; i++) {
+          renamed.setAttribute('data-testid', `other-${i}`);
+          navigation.project(root, l => lines.push(l));
+        }
         root.querySelector('section').insertAdjacentHTML('beforeend', '<p data-testid="late"></p>');
         root.querySelector('section[navigationKey="2"]').insertAdjacentHTML('beforeend', '<p data-testid="late"></p>');
         for (let i = 0; i < 100; i++) navigation.project(root, l => lines.push(l));
@@ -242,20 +250,23 @@ test('duplicate testIds across covered routes are inspected for only 32 projecti
         other.innerHTML = root.innerHTML;
         document.body.append(other);
         navigation.project(other, l => lines.push(l));
-        return { first, lines, scans, beforeActivation };
+        return { first, lines, scans, beforeActivation, unchanged };
       } finally { performance.now = now; }
     });
     const message = 'navigation: testId "repeated" occurs on multiple routes; covered routes remain mounted';
     expect(result.beforeActivation).toBe(0);
     expect(result.first).toEqual([message]);
+    expect(result.unchanged).toBe(1);
     expect(result.scans).toBe(32);
     expect(result.lines).toEqual([message, message, 'navigation: testId "late" occurs on multiple routes; covered routes remain mounted']);
   } finally { await browser.close(); server.stop(true); }
 });
 
 // GitHub #2652: each inspection walks every test id on the page, and a served page's first commits each project.
+// A development page staying on one route (or with only an exiting second route) must neither query routes nor spend
+// its 32 walks on subsequent projections.
 const engineTest = await engineTests(['chromium', 'webkit']);
-for (const engine of ['chromium', 'webkit']) engineTest[engine](`a root with fewer than two routes under it is not inspected, and keeps its inspections for when it has two (${engine})`, async () => {
+for (const engine of ['chromium', 'webkit']) engineTest[engine](`a root with fewer than two live routes under it is not inspected, queries no routes on repeat projections, and keeps its inspections for when it has two (${engine})`, async () => {
   const server = runtimeServer(), browser = await suiteBrowser(engine), page = await browser.newPage();
   try {
     await page.goto(server.url.href);
@@ -266,17 +277,33 @@ for (const engine of ['chromium', 'webkit']) engineTest[engine](`a root with few
         <section navigationKey="1"><p data-testid="repeated">Home</p><p data-testid="repeated">Home again</p></section>
       </main>`;
       navigation.connect(root, () => false, l => lines.push(l), null, null, () => false, true);
-      const query = root.querySelectorAll.bind(root); let scans = 0;
-      root.querySelectorAll = selector => { if (selector === '[data-testid]') scans++; return query(selector); };
       navigation.activate(root, l => lines.push(l));
-      for (let i = 0; i < 100; i++) navigation.project(root, l => lines.push(l));
-      const alone = [scans, lines.slice()];
-      root.querySelector('main').setAttribute('navigationKey', '2');
-      root.querySelector('main').insertAdjacentHTML('beforeend', '<section navigationKey="2"><p data-testid="repeated">Detail</p></section>');
-      for (let i = 0; i < 100; i++) navigation.project(root, l => lines.push(l));
-      return { alone, scans, lines };
+      const rootQuery = root.querySelectorAll.bind(root), protoQuery = Element.prototype.querySelectorAll;
+      let scans = 0, routeQueries = 0;
+      root.querySelectorAll = selector => { if (selector === '[data-testid]') scans++; return rootQuery(selector); };
+      Element.prototype.querySelectorAll = function (selector) {
+        if (this === root && String(selector).includes('navigationKey')) routeQueries++;
+        return protoQuery.call(this, selector);
+      };
+      try {
+        // Each projection follows a change to a test id, which a root with one live route does not inspect or query routes for.
+        const home = root.querySelector('section p');
+        const changed = n => { for (let i = 0; i < n; i++) { home.setAttribute('data-testid', i % 2 ? 'repeated' : 'renamed'); navigation.project(root, l => lines.push(l)); } };
+        changed(40);
+        const alone = [scans, routeQueries, lines.slice()];
+        // A route kept for its exit animation does not count toward the two live routes.
+        root.querySelector('main').insertAdjacentHTML('beforeend', '<section navigationKey="exiting" data-exiting><p data-testid="repeated">Exiting</p></section>');
+        changed(40);
+        const withExiting = [scans, routeQueries, lines.slice()];
+        // Once a second live route arrives, all 32 inspections remain available and report the duplicate test id.
+        root.querySelector('main').setAttribute('navigationKey', '2');
+        root.querySelector('main').insertAdjacentHTML('beforeend', '<section navigationKey="2"><p data-testid="repeated">Detail</p></section>');
+        changed(40);
+        return { alone, withExiting, scans, lines };
+      } finally { Element.prototype.querySelectorAll = protoQuery; root.querySelectorAll = rootQuery; }
     });
-    expect(result.alone).toEqual([0, []]);
+    expect(result.alone).toEqual([0, 0, []]);
+    expect(result.withExiting).toEqual([0, 0, []]);
     expect([result.scans, result.lines]).toEqual([32, ['navigation: testId "repeated" occurs on multiple routes; covered routes remain mounted']]);
   } finally { await browser.close(); server.stop(true); }
 });

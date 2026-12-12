@@ -5,7 +5,7 @@
 //! generic loop, whose `infer` would refuse a named argument as a canvas
 //! binding (`type-named-argument`). `haptic(kind)` too (LLP 1077 D14).
 
-use super::{err, infer, Scope, Shapes, Ty, TypeError};
+use super::{err, err_if_unknown, infer, Scope, Shapes, Ty, TypeError};
 use contract_syntax::{Expr, Span, UnOp};
 use std::collections::BTreeSet;
 
@@ -255,7 +255,8 @@ fn hits(args: &[Expr], scope: &Scope, shapes: &Shapes, span: Span) -> Result<(),
             }
         },
         other => {
-            return err(
+            return err_if_unknown(
+                &other,
                 "type-play-sound",
                 format!("`playSounds` takes a list, not `{other}`: {HITS}"),
                 list.span(),

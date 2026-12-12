@@ -16,6 +16,7 @@ fn tracked(b: Box): bool = match b.keyboard { case some(k) => match k.near { cas
 component KeyboardTrackingScreen
   props
     routeKey: string
+    autoEdit: bool
   state note = ""
   action write(value: string)
     note = value
@@ -40,7 +41,7 @@ component KeyboardTrackingScreen
       column id="sa-tracking-probe" position="absolute" inset=0 -exact-safe-area-ignore="container keyboard" pointer-events="none" aria-hidden=true testId="sa-tracking-probe"
       scroll id="sa-tracking-scroll" flex=1 min-height=0 testId="sa-tracking-scroll"
         column padding=16 gap=4
-          text "Tap the field at the bottom. The composer pads by its reading of the keys, so its field rests on them; the facts below follow the keyboard."
+          text "The composer follows the keyboard so its field rests on the keys. The readings below show the keyboard's position."
           Readout(label="The keyboard's guide in the route", value=guideRect, expected="", ok=true, testId="sa-tracking-guide")
           Readout(label="Docked", value=`${docked}`, expected=(native and up ? "true, as an iPhone's keys always are" : ""), ok=(native and up ? docked : true), testId="sa-tracking-docked")
           Readout(label="Near each edge", value=edgesSaid(nearEdges), expected=(native and up ? "bottom true, as UIKit's tracking guide reports a docked keyboard" : ""), ok=(native and up ? nearBottom(probe) : true), testId="sa-tracking-near")
@@ -52,4 +53,4 @@ component KeyboardTrackingScreen
             text (tracked(probe) ? (nearBottom(probe) ? "Near the bottom:" : "Away from the bottom:") : "Tracking unreported:") font-weight=600
             text "this tip follows the tracking facts"
       row id="sa-tracking-composer" padding-top=8 padding-left=16 padding-right=16 padding-bottom="max(8px, var(--exact-keyboard-inset-bottom, 0px))" testId="sa-tracking-composer"
-        input id="sa-tracking-field" value=note input=write placeholder="Type here" aria-label="Composer" flex=1 testId="sa-tracking-field"
+        input id="sa-tracking-field" value=note input=write autofocus=autoEdit placeholder="Type here" aria-label="Composer" flex=1 testId="sa-tracking-field"

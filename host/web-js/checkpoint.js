@@ -18,41 +18,81 @@ function encode(v, t) {
 }
 /** The page's checkpoint answers as JSON text (`answers`), with the indices in them of those the reader's page shows
  * and asks again (`open`), of those that read the store (`readers`), and of those a child's resource gave, each with
- * its instance's path (`instances`, LLP 1035.005.004 D8).
+ * its instance's path (`instances`, LLP 1035.005.004 D8). In development renders, remaining source rules (`faults`),
+ * rows settled by a source rule (`faultRows`), and family member keys (`memberKeys`) mirror `Runner::document_checkpoint`
+ * (`runner/src/runner/checkpoint.rs`) and `host/web/src/page.rs`.
  * `resources` are the plan's declared resources in plan order, as `types` are, and a list writes each element's answer
  * in the list's order. */
-export function answers(resources, types, sourceTypes) {
-  const out = [], open = [], readers = [], instances = [], urls = [];
+export function answers(resources, types, sourceTypes, sourceSpec = () => null, hasSourceRule = () => false) {
+  const dev = !globalThis.__exactProduction;
+  const out = [], open = [], readers = [], instances = [], effects = [], urls = [], memberKeys = [], faultRows = [];
+  const encodeArgs = (args, params) => `[${args.map((a, k) => encode(a, params[k] ?? 's')).join(',')}]`;
+  const idArgs = (r, args) => args.slice(0, Math.max(0, args.length - (r.context ?? 0)));
+  const same = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => same(v, b[i])));
   const write = (r, type) => {
-    // Leave out an answer not yet given, a placeholder, and a runner's own source (the date, the viewport), which is
-    // the reader's device: the runtime asks it again, as `Runner::document_checkpoint` leaves it out
-    if (r.settled === undefined || r.owned || r.placeholder) {
+    const params = sourceTypes[r.source]?.[0] ?? [];
+    // A row a `Source` rule settled is written only as a fault row, matching `Runner::document_checkpoint`.
+    if (dev && (r.sourceFaultValue || r.sourceFaultFailure)) {
+      if (r.value === undefined) return;
+      const answered = r.placeholder
+        ? (r.failed ?? r.settled ?? r.asked ?? [])
+        : r.stand === 'build'
+          ? (r.settled !== undefined && same(idArgs(r, r.settled), idArgs(r, r.asked ?? r.settled)) ? (r.asked ?? r.settled) : [])
+          : (r.settled ?? []);
+      const reask = !!(r.stale || r.ticket || r.pending?.() || r.waiting || r.failed);
+      const again = !r.failed && !r.asleep && reask;
+      const pendingArgs = r.ticket?.args ?? r.deferred?.[1] ?? r.asked;
+      const againJson = again && pendingArgs && !same(pendingArgs, answered) ? encodeArgs(pendingArgs, params) : String(again);
+      const failJson = r.failed
+        ? (() => {
+            const code = r.code ?? 'error', msg = r.error ?? 'it failed', reason = r.reason ?? '';
+            const overrun = !!(r.overrun && code === 'error' && reason === 'overrun');
+            return `[${encodeArgs(r.failed, params)},${JSON.stringify(code)},${JSON.stringify(msg)},${JSON.stringify(reason)},${overrun}]`;
+          })()
+        : 'null';
+      const path = r.path ?? r.memberKey ?? null;
+      const ansJson = `[${JSON.stringify(r.name)},${JSON.stringify(r.source)},${encodeArgs(answered, params)},${encode(r.value, type)}]`;
+      faultRows.push(`[${ansJson},${JSON.stringify(path)},${!!r.placeholder},${againJson},${!!r.asleep},${!!r.slept},${failJson},${!!r.store},${!!r.sourceFaultValue}]`);
       return;
     }
-    const params = sourceTypes[r.source]?.[0] ?? [];
+    // Leave out an answer not yet given, a placeholder, and a runner's own source (the date, the viewport), which is
+    // the reader's device: the runtime asks it again, as `Runner::document_checkpoint` leaves it out
+    const sent = r.ticket?.replayUnsafe || r.ticket?.call?.replayUnsafe;
+    const unsafe = sent || r.replayUnsafe || r.renderCall?.replayUnsafe;
+    const args = sent ? r.ticket.args : (unsafe ? r.failed ?? r.settled : r.settled);
+    if (args === undefined || r.owned || (!unsafe && r.placeholder)) {
+      return;
+    }
     // List in `open`, for the reader's page to ask again, an answer whose work goes on past the render: a ticket kept
     // (an open stream, rt.js `land`, or a request still pending; one not yet sent leaves the page to `revalidate`), a
     // stale or failed refresh keeping a baked/previous value, or the call that gave it watched a document or was
     // refused storage or visitor credentials (ts-data.js `refuseInRender`): each of a list's elements by its own
     // answer
-    if (r.ticket || r.stale || r.failed || r.renderCall?.watchedInRender || r.renderCall?.refused) {
+    if (!unsafe && (r.ticket || r.stale || r.failed || r.fact || r.renderCall?.watchedInRender || r.renderCall?.refused)) {
       open.push(out.length);
     }
-    if (r.store) {
+    if (unsafe) effects.push(out.length);
+    if (!unsafe && r.store) {
       readers.push(out.length);
     }
     if (r.path !== undefined) {
       instances.push([out.length, r.path]);
+    } else if (dev && r.memberKey !== undefined && hasSourceRule(r.source)) {
+      memberKeys.push([out.length, r.memberKey]);
     }
-    if (!globalThis.__exactProduction) urls.push([...(r.renderUrls ?? [])]);
-    out.push(`[${JSON.stringify(r.name)},${JSON.stringify(r.source)},[${r.settled.map((a, k) => encode(a, params[k] ?? 's')).join(',')}],${encode(r.value, type)}]`);
+    if (dev) urls.push([...(r.renderUrls ?? [])]);
+    out.push(`[${JSON.stringify(r.name)},${JSON.stringify(r.source)},${encodeArgs(args, params)},${encode(r.value, type)}]`);
   };
   // a child's resource writes each instance's answer
   resources.forEach(({ r }, i) => r.each ? r.members().forEach(element => write(element, types[i][1])) : r.instances ? r.members().forEach(own => write(own, types[i])) : write(r, types[i]));
   if (typeof globalThis.__exactViewport === 'function' && Resources.some(r => !r.gone && r.source === 'exactViewport' && usedByEffect(r.node))) {
     globalThis.__exactViewport();
   }
-  return { answers: `[${out.join(',')}]`, open, readers, instances, ...(!globalThis.__exactProduction ? { urls } : {}) };
+  const faults = dev ? sourceSpec() : null;
+  return {
+    answers: `[${out.join(',')}]`, open, readers, instances, effects,
+    ...(dev ? { urls, ...(memberKeys.length ? { memberKeys } : {}), ...(faults ? { faults } : {}), ...(faultRows.length ? { faultRows: `[${faultRows.join(',')}]` } : {}) } : {}),
+  };
 }
 
 function usedByEffect(root) {
@@ -78,7 +118,10 @@ function dev() {
   if (Dev !== undefined) return Dev;
   const el = typeof document === 'object' && document.querySelector('script[type="application/vnd.exact.dev-checkpoint"]');
   if (!el) return Dev = null;
-  Dev = JSON.parse(el.textContent);
+  const parsed = JSON.parse(el.textContent);
+  const expectedApp = el.dataset?.app || parsed.app;
+  if (expectedApp && data.appId && expectedApp !== data.appId) return Dev = null;
+  Dev = parsed;
   clock.now = Number.isFinite(Dev.time) ? Dev.time : 0;
   clock.generation = (Dev.generation ?? 0) + 1;
   if (!Number.isSafeInteger(clock.generation)) throw new Error("session generation exhausted");
@@ -103,14 +146,17 @@ export function replacement() {
 // String write failures display the state name as the production build does.
 const stringSlotName = (type, key) => type === "s" ? key.split(/[#@]/, 1)[0] || key : undefined;
 
-/** A root slot carried by authored name and full declared shape. */
-export function devSignal(name, initial, type, declared, router = false) {
+/** A slot carried by authored name and full declared shape. */
+export function devSignal(name, initial, type, declared, router = false, initialize) {
   // The launch locale must reach newly added initializers before language().
   Slots.set(name, { type: declared, router });
   const cp = dev(), kept = name === '#locale' ? null : cp?.slots?.find(s => s[0] === name);
   const carried = !!(kept && (router || shape(kept[1], declared)));
   const value = carried ? (router ? carryRouter(decode(kept[2]), launchLocation()) : decode(kept[2])) : initial;
-  const out = sig(value, type, stringSlotName(type, name)); out.n.devName = name; out.n.devType = declared;
+  const slot = stringSlotName(type, name);
+  if (initialize && carried) initial();
+  const out = initialize && !carried ? initialize(initial, type, slot) : sig(value, type, slot);
+  out.n.devName = name; out.n.devType = declared;
   if (carried && kept.length > 3) out.n.devPersistCarried = kept[3];
   if (name.includes('@')) { Panels.live.add(out); Panels.used.add(name); }
   return out;
@@ -131,7 +177,7 @@ const Panels = globalThis.__exactDevPanels = { live: new Set(), used: new Set(),
 /** A settled resource carried only for the same source, arguments and type. */
 export function devResource(name, source, args, initial, initialArgs, type, placeholder, declared, elseRow = false) {
   const cp = dev(), kept = cp?.carryAnswers === false ? null : cp?.answers?.find(a => a[0] === name && a[1] === source && shape(a[4], declared));
-  const out = res(name, source, args, kept ? decode(kept[3]) : initial, kept ? decode(kept[2]) : initialArgs, type, placeholder, !!kept || elseRow);
+  const out = res(name, source, args, kept ? decode(kept[3]) : initial, kept ? decode(kept[2]) : initialArgs, type, placeholder, elseRow || !!kept);
   out.r.devType = declared; if (kept?.[5]) out.r.store = true; return out;
 }
 

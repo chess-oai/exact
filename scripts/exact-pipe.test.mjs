@@ -6,13 +6,17 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
-import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { createApp } from '../game/new.mjs';
 
 const ROOT = resolve(import.meta.dir, '..');
 const EXACT = resolve(ROOT, 'scripts/exact.mjs');
+const AGENT = resolve(ROOT, 'scripts/agent.mjs');
+const KNOWN = resolve(ROOT, 'scripts/known.mjs');
+const MEASURE_SCALE = resolve(ROOT, 'scripts/measure-scale.mjs');
+const VERIFY_RUST = resolve(ROOT, 'scripts/verify-rust.mjs');
 const AGENT_ANDROID = resolve(ROOT, 'scripts/agent-android.mjs');
 const ANDROID_SCREEN = resolve(ROOT, 'scripts/fixtures/android-screen');
 const {
@@ -168,9 +172,10 @@ test('exact contract build --json flushes >1 MiB stdout over a pipe for both wri
 test.skipIf(process.platform === 'win32')('CLI failure modes and ordinary verbs keep origin/main exit semantics', async () => {
   const scratch = mkdtempSync(resolve(tmpdir(), 'exact-pipe-cli-'));
   try {
-    // Closed stderr and read-only stderr preserve help and usage statuses (with and without Bun's color warning).
+    // Closed stderr and read-only stderr preserve help and usage statuses (with and without FORCE_COLOR+NO_COLOR;
+    // `--help` no longer loads `rolldown` at startup so it never touches stderr).
     for (const [args, plainCode, colorCode] of [
-      [['--help'], 0, 1],
+      [['--help'], 0, 0],
       [['contract', '--help'], 0, 0],
       [['add', '--bad'], 2, 2],
       [['not-a-verb-pipe-test'], 2, 2],
@@ -841,5 +846,147 @@ if (cmd[0] === 'logcat' && cmd[1] === '-v') {
     server.close();
     notify.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test.skipIf(process.platform === 'win32')('exact status, guardFlags, agent, known, verify-rust and measure-scale preserve blocking pipes and flush large nonblocking writes', async () => {
+  const scratch = mkdtempSync(resolve(tmpdir(), 'exact-pipe-scripts-'));
+  /** Spawn `args` with inherited stdout/stderr pipes already flipped to O_NONBLOCK by the wrapper process. */
+  const runNonblocking = (args, options = {}) => runPiped([
+    '-e',
+    'import { spawnSync } from "node:child_process"; process.stdout.write(""); process.stderr.write(""); const r = spawnSync(process.execPath, JSON.parse(process.argv[1]), { stdio: "inherit" }); process.exit(r.status ?? 1);',
+    JSON.stringify(args),
+  ], { cwd: ROOT, env: CLEAN_ENV, ...options });
+  try {
+    // 1. `exact status` drains an 18,000-row table over an already non-blocking stdout pipe without truncation.
+    const statusDir = resolve(scratch, 'status-app');
+    mkdirSync(resolve(statusDir, '.exact'), { recursive: true });
+    const rows = Array.from({ length: 18_000 }, (_, i) => ({
+      verb: 'prove',
+      invocation: `row_${String(i).padStart(5, '0')}`,
+      pid: 1,
+      phase: 'done',
+      elapsedMs: i,
+      lastDurationMs: i,
+      state: 'exited',
+      exitCode: 0,
+    }));
+    writeFileSync(resolve(statusDir, '.exact/status.json'), JSON.stringify(rows));
+    const statusRes = await runNonblocking([EXACT, 'status', statusDir]);
+    assert.equal(statusRes.signal, null);
+    assert.equal(statusRes.status, 0, statusRes.stderr);
+    assert.ok(Buffer.byteLength(statusRes.stdout) > 1 << 20, `expected >1 MiB status output, got ${Buffer.byteLength(statusRes.stdout)}`);
+    const statusLines = statusRes.stdout.trimEnd().split('\n');
+    assert.equal(statusLines.length, 18_000);
+    assert.ok(statusLines[0].includes('row_00000'));
+    assert.ok(statusLines[17_999].includes('row_17999'));
+
+    // 2. Large `guardFlags` refusal drains over an already non-blocking stderr pipe, and ordinary exact verbs keep inherited pipes blocking.
+    const bigFlag = `--${'x'.repeat(200_000)}`;
+    const guardRes = await runNonblocking([EXACT, 'add', bigFlag]);
+    assert.equal(guardRes.signal, null);
+    assert.equal(guardRes.status, 2);
+    assert.ok(guardRes.stderr.includes(bigFlag), `guardFlags refusal truncated: ${guardRes.stderr.length} chars`);
+    assert.ok(guardRes.stderr.trimEnd().endsWith('(--help says what each takes and does).'));
+
+    const exactPipes = spawnSync('/bin/sh', [
+      '-c',
+      '{ "$1" "$2" --help >/dev/null; "$1" "$2" add --bad 2>/dev/null || true; "$1" "$2" not-a-verb-pipe-test 2>/dev/null || true; dd if=/dev/zero bs=1048576 count=4 2>/dev/null; } | wc -c',
+      'sh', process.execPath, EXACT,
+    ], { cwd: ROOT, env: CLEAN_ENV, encoding: 'utf8' });
+    assert.equal(exactPipes.status, 0, exactPipes.stderr);
+    assert.ok(Number(exactPipes.stdout.trim()) >= 4 * 1024 * 1024, `stdout turned non-blocking after exact verbs: ${exactPipes.stdout.trim()} B`);
+
+    const exactErrPipe = spawnSync('/bin/sh', [
+      '-c',
+      '{ "$1" "$2" --help >/dev/null; "$1" "$2" add --bad >/dev/null || true; dd if=/dev/zero bs=1048576 count=4 1>&2 2>/dev/null; } 2>&1 | wc -c',
+      'sh', process.execPath, EXACT,
+    ], { cwd: ROOT, env: CLEAN_ENV, encoding: 'utf8' });
+    assert.equal(exactErrPipe.status, 0, exactErrPipe.stderr);
+    assert.ok(Number(exactErrPipe.stdout.trim()) >= 4 * 1024 * 1024, `stderr turned non-blocking after exact verbs: ${exactErrPipe.stdout.trim()} B`);
+
+    // 3. `scripts/agent.mjs` leaves untouched inherited pipes blocking and flushes large refusals on non-blocking pipes.
+    const agentUnusedOut = spawnSync('/bin/sh', [
+      '-c',
+      '{ "$1" "$2" bad-host 2>/dev/null || true; dd if=/dev/zero bs=1048576 count=4 2>/dev/null; } | wc -c',
+      'sh', process.execPath, AGENT,
+    ], { cwd: ROOT, env: CLEAN_ENV, encoding: 'utf8' });
+    assert.equal(agentUnusedOut.status, 0, agentUnusedOut.stderr);
+    assert.ok(Number(agentUnusedOut.stdout.trim()) >= 4 * 1024 * 1024, `agent.mjs flipped unused stdout pipe: ${agentUnusedOut.stdout.trim()} B`);
+
+    const agentUnusedErr = spawnSync('/bin/sh', [
+      '-c',
+      '{ "$1" "$2" --help >/dev/null; dd if=/dev/zero bs=1048576 count=4 1>&2 2>/dev/null; } 2>&1 | wc -c',
+      'sh', process.execPath, AGENT,
+    ], { cwd: ROOT, env: CLEAN_ENV, encoding: 'utf8' });
+    assert.equal(agentUnusedErr.status, 0, agentUnusedErr.stderr);
+    assert.ok(Number(agentUnusedErr.stdout.trim()) >= 4 * 1024 * 1024, `agent.mjs flipped unused stderr pipe: ${agentUnusedErr.stdout.trim()} B`);
+
+    const bigHost = `bad-host-${'h'.repeat(200_000)}`;
+    const agentBig = await runNonblocking([AGENT, bigHost]);
+    assert.equal(agentBig.signal, null);
+    assert.equal(agentBig.status, 2);
+    assert.ok(agentBig.stderr.includes(bigHost), `agent refusal truncated: ${agentBig.stderr.length} chars`);
+    assert.ok(agentBig.stderr.includes('; name one of '));
+
+    // 4. `scripts/known.mjs` drains >512 KiB child stdout before writing its `1 failed:` summary on `2>&1 |`.
+    const knownCmd = `import { writeFd } from ${JSON.stringify(resolve(ROOT, 'scripts/paths.mjs'))}; await writeFd(1, "test suite::fail ... FAILED\\n" + "K".repeat(512 * 1024) + "\\nKNOWN_SENTINEL_END\\n"); process.exit(1);`;
+    const knownPiped = spawnSync('/bin/sh', [
+      '-c',
+      'exec 3>&1; status=$( ( ("$1" "$2" --no-fetch --kind cargo -- "$1" -e "$3"; echo $? >&4) 2>&1 | cat >&3 ) 4>&1 ); exit "$status"',
+      'sh', process.execPath, KNOWN, knownCmd,
+    ], { cwd: ROOT, env: CLEAN_ENV, encoding: 'utf8', maxBuffer: 1 << 24 });
+    assert.equal(knownPiped.signal, null);
+    assert.equal(knownPiped.status, 1);
+    assert.ok(Buffer.byteLength(knownPiped.stdout) > 512 * 1024, `known.mjs cut output: ${Buffer.byteLength(knownPiped.stdout)} B`);
+    const sentinelAt = knownPiped.stdout.indexOf('KNOWN_SENTINEL_END\n');
+    const summaryAt = knownPiped.stdout.indexOf('1 failed:');
+    assert.ok(sentinelAt > 512 * 1024, 'missing end sentinel in known.mjs output');
+    assert.ok(summaryAt > sentinelAt, `known.mjs interleaved summary before child stdout finished (sentinel=${sentinelAt}, summary=${summaryAt})`);
+
+    // 5. `scripts/measure-scale.mjs` deletes its temp directory in `finally` on usage/error exits.
+    const scaleTmp = resolve(scratch, 'scale-tmp');
+    mkdirSync(scaleTmp);
+    for (const args of [['ios'], ['bogus']]) {
+      const res = await runPiped([MEASURE_SCALE, ...args], { cwd: ROOT, env: { ...CLEAN_ENV, TMPDIR: scaleTmp } });
+      assert.equal(res.status, 2);
+      assert.ok(res.stderr.includes('usage:'));
+      assert.deepEqual(readdirSync(scaleTmp), [], `measure-scale leaked work dir for ${args.join(' ')}`);
+    }
+
+    // 6. `scripts/verify-rust.mjs` flushes >256 KiB of filtered stderr on a non-blocking pipe and keeps stderr blocking for `cargo fmt`.
+    const rustApp = resolve(ROOT, 'apps/caltrain');
+    const fakeBin = resolve(scratch, 'fake-bin');
+    mkdirSync(fakeBin, { recursive: true });
+    const fakeCargo = resolve(fakeBin, 'cargo');
+    writeFileSync(fakeCargo, `#!/bin/sh
+if [ "$1" = "fmt" ]; then
+  if [ -n "$CHECK_FMT_BLOCKING" ]; then dd if=/dev/zero bs=1048576 count=4 1>&2 2>/dev/null; fi
+  exit 0
+fi
+if [ "$1" = "clippy" ]; then
+  "$EXACT_BUN" -e 'process.stderr.write("error[E0001]: " + "R".repeat(300 * 1024) + "\\nRUST_ERR_SENTINEL\\n")'
+  exit 1
+fi
+exit 0
+`);
+    chmodSync(fakeCargo, 0o755);
+    const rustEnv = { ...CLEAN_ENV, PATH: `${fakeBin}:${CLEAN_ENV.PATH ?? ''}`, EXACT_APP_DIR: rustApp, EXACT_BUN: process.execPath };
+    // Non-blocking stderr flush check.
+    const rustNb = await runNonblocking([VERIFY_RUST], { cwd: rustApp, env: rustEnv });
+    assert.equal(rustNb.signal, null);
+    assert.equal(rustNb.status, 1);
+    assert.ok(rustNb.stderr.includes('RUST_ERR_SENTINEL'), `verify-rust truncated filtered stderr (${Buffer.byteLength(rustNb.stderr)} B)`);
+    assert.ok(Buffer.byteLength(rustNb.stderr) > 300 * 1024);
+    // Blocking stderr check across `cargo fmt` (4 MiB written directly to inherited stderr by `dd`).
+    const rustBlocking = spawnSync('/bin/sh', [
+      '-c',
+      '{ "$1" "$2" >/dev/null || true; } 2>&1 | wc -c',
+      'sh', process.execPath, VERIFY_RUST,
+    ], { cwd: rustApp, env: { ...rustEnv, CHECK_FMT_BLOCKING: '1' }, encoding: 'utf8' });
+    assert.equal(rustBlocking.status, 0, rustBlocking.stderr);
+    assert.ok(Number(rustBlocking.stdout.trim()) >= 4 * 1024 * 1024, `verify-rust flipped stderr non-blocking before cargo fmt: ${rustBlocking.stdout.trim()} B`);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 }, 60_000);

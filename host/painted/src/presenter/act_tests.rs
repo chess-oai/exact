@@ -4,6 +4,9 @@ use super::*;
 use exact_kernel::ViewId;
 use exact_plan::Value;
 
+#[path = "act_settle_tests.rs"]
+mod settle;
+
 /// `hero` is one wider than it last read, so every delivery moves it again; a press arms a
 /// timer that widens another box.
 const GROWING: &str = "shape Rect
@@ -906,24 +909,24 @@ fn person_window_display_renews_only_on_an_installed_change() {
 
     // Non-person display update (e.g. a queued full-screen command) never renews the budget.
     assert!(p
-        .set_window_display((960., 540.), 1., DisplayMode::Fullscreen, None)
+        .set_window_display((960., 540.), 1., DisplayMode::Fullscreen, true, None)
         .is_none());
     assert_eq!(hero(&p), spent);
 
     // Refused and unchanged person updates renew nothing.
     let now = p.host.now();
     assert!(p
-        .person_window_display(now, (0., 540.), 1., DisplayMode::Fullscreen, None)
+        .person_window_display(now, (0., 540.), 1., DisplayMode::Fullscreen, true, None)
         .is_some());
     assert_eq!(hero(&p), spent);
     assert!(p
-        .person_window_display(now, (960., 540.), 1., DisplayMode::Fullscreen, None)
+        .person_window_display(now, (960., 540.), 1., DisplayMode::Fullscreen, true, None)
         .is_none());
     assert_eq!(hero(&p), spent);
 
     // An installed native scale-and-size change renews once even when mode and area stay equal.
     assert!(p
-        .person_window_display(now, (640., 360.), 1.5, DisplayMode::Fullscreen, None)
+        .person_window_display(now, (640., 360.), 1.5, DisplayMode::Fullscreen, true, None)
         .is_none());
     assert_eq!(hero(&p), spent + 8.);
 }
@@ -1012,6 +1015,7 @@ component App
         )
         .unwrap();
         assert!(err.is_none(), "{err:?}");
+        p.host.pin_lowering(false);
         p.host.mark_inputs();
         p
     };
@@ -1048,12 +1052,16 @@ component App
         "unrelated 100 ms fade at 600 ms report must stay at 0.5, got {}",
         marked.host.presented(timed).opacity
     );
-    for t in [600., 800., 1000., 1600.] {
+    for (t, expected) in [(600., 0.), (800., 0.2), (1000., 0.4), (1600., 1.)] {
         if t > 600. {
             let _ = marked.clock(t);
         }
         let tr_progress = (marked.host.presented(mover).translate.1 - 100.) / 200.;
         let op_progress = 1. - marked.host.presented(peer).opacity;
+        assert!(
+            (tr_progress - expected).abs() < 1e-3,
+            "at {t} ms marked translate progress {tr_progress} expected {expected}"
+        );
         assert!(
             (tr_progress - op_progress).abs() < 1e-3,
             "at {t} ms marked translate progress {tr_progress} differed from peer opacity progress {op_progress}"
@@ -1096,6 +1104,7 @@ component App
     )
     .unwrap();
     assert!(err.is_none(), "{err:?}");
+    rp.host.pin_lowering(false);
     rp.host.mark_inputs();
     let rmover = attach_vh50(&mut rp);
     let err = rp.person_resized(600., (400., 600.), 1.);
@@ -1202,4 +1211,284 @@ fn deferred_held_tap_carries_act_lineage_and_person_window_ignores_keyboard_only
         )
         .is_none());
     assert_eq!(hero(&p), spent + 8., "window resize renews budget");
+}
+
+#[test]
+fn authored_viewport_translate_and_press_follow_resize() {
+    let src = r#"component App
+  action go
+    let x = 1
+  view
+    column width="100%" height="100%"
+      view press=go testId="card" width=40 height=40 translate="1rem 50vh"
+        :active
+          translate = "5vw 10dvh"
+"#;
+    let (mut p, err) = Presenter::boot_with(
+        &crate::test_plan(src),
+        (),
+        (400., 200.),
+        1.,
+        std::path::PathBuf::new(),
+        crate::presenter::PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(err.is_none(), "{err:?}");
+    let card = view(&p, "card");
+    assert_eq!(p.host.presented(card).translate, (16., 100.));
+    assert_eq!(
+        p.host
+            .runner()
+            .kernel()
+            .node(card)
+            .unwrap()
+            .style
+            .press_translate,
+        exact_kernel::Vec2 { x: 20., y: 20. }
+    );
+    assert_eq!(p.resize(800., 600.), None);
+    assert_eq!(p.host.presented(card).translate, (16., 300.));
+    assert_eq!(
+        p.host
+            .runner()
+            .kernel()
+            .node(card)
+            .unwrap()
+            .style
+            .press_translate,
+        exact_kernel::Vec2 { x: 40., y: 60. }
+    );
+}
+
+#[test]
+fn scaled_resize_and_person_window_commit_scale_and_viewport_atomically() {
+    use crate::presenter::{PainterChoice, Presenter, Window};
+    let src = r#"shape Viewport
+  width: number
+  height: number
+  devicePixelRatio: option<number>
+component App
+  resource v = exactViewport() as shape Viewport
+  derive dpr = match v.devicePixelRatio { case some(d) => d, case none => 0 }
+  derive guard = 1 / (v.height - 500)
+  view
+    column width="100%" height="100%"
+      box testId="mover" width=20 height=20 translate=(v.height >= 400 ? "50vw 0" : "0 0") transition="translate 1s linear"
+      text `${v.width}:${v.height}:${dpr}:${guard}`
+"#;
+    let boot = || {
+        let (mut p, err) = Presenter::boot_with(
+            &crate::test_plan(src),
+            (),
+            (400., 200.),
+            1.,
+            std::path::PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(err.is_none(), "{err:?}");
+        p.host.pin_lowering(false);
+        p
+    };
+
+    // 1. Desktop `resize_scaled` commits scale + viewport in ONE commit (no intermediate dpr=2 @ height=200),
+    //    and a refused viewport leaves `brush.scale` and `display_scale()` at 1.0.
+    let mut p = boot();
+    let mover = view(&p, "mover");
+    let epoch0 = p.host.kernel().epoch();
+    assert!(p.resize_scaled(400., 500., 2.).is_some());
+    assert_eq!(
+        p.brush.scale, 1.,
+        "refused resize_scaled must not leak scale"
+    );
+    assert_eq!(p.host.runner().display_scale(), 1.);
+    assert_eq!(p.viewport(), (400., 200.));
+    assert_eq!(p.host.kernel().epoch(), epoch0);
+
+    // Start a 50vw transition at 400×400 @1x -> mid-transition resize to 400×600 @2x keeps target 200px without snapping.
+    assert_eq!(p.resize(400., 400.), None);
+    let _ = p.clock(500.);
+    assert!((p.host.presented(mover).translate.0 - 100.).abs() < 1e-2);
+    let before = p.host.runner().journal().count();
+    assert_eq!(p.resize_scaled(400., 600., 2.), None);
+    assert_eq!(
+        p.host.runner().journal().count() - before,
+        1,
+        "resize_scaled must publish scale and viewport in one atomic commit"
+    );
+    assert_eq!(p.brush.scale, 2.);
+    assert!((p.host.presented(mover).translate.0 - 100.).abs() < 1e-2);
+    let _ = p.clock(750.);
+    assert!((p.host.presented(mover).translate.0 - 150.).abs() < 1e-2);
+
+    // 2. Android `person_window` commits scale + window atomically and leaves scale untouched on refusal.
+    let mut a = boot();
+    let base = Window {
+        size: (400., 200.),
+        ..Window::default()
+    };
+    assert_eq!(a.set_window(base), None);
+    assert!(a
+        .person_window(
+            100.,
+            Some(2.),
+            (0, 0, [0., 0.]),
+            Window {
+                size: (400., 500.),
+                ..base
+            }
+        )
+        .is_some());
+    assert_eq!(
+        a.brush.scale, 1.,
+        "refused person_window must not leak scale"
+    );
+    assert_eq!(a.host.runner().display_scale(), 1.);
+    assert_eq!(a.viewport(), (400., 200.));
+    let before = a.host.runner().journal().count();
+    assert_eq!(
+        a.person_window(
+            600.,
+            Some(2.),
+            (0, 0, [0., 0.]),
+            Window {
+                size: (400., 600.),
+                ..base
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        a.host.runner().journal().count() - before,
+        1,
+        "person_window must publish scale and viewport in one atomic commit"
+    );
+    assert_eq!(a.brush.scale, 2.);
+    assert_eq!(a.viewport(), (400., 600.));
+    assert_eq!(a.host.now(), 600.);
+}
+
+#[test]
+fn refused_window_retries_with_fresh_timestamp_and_starts_transition_then() {
+    use crate::presenter::{PainterChoice, Presenter, Window};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let src = r#"shape Viewport
+  width: number
+  height: number
+  devicePixelRatio: option<number>
+component App
+  resource v = exactViewport() as shape Viewport
+  state block = true
+  action unblock
+    block = false
+  derive dpr = match v.devicePixelRatio { case some(d) => d, case none => 0 }
+  derive guard = block ? 1 / (v.height - 500) : 1
+  view
+    column width="100%" height="100%"
+      button "Unblock" testId="unblock" press=unblock
+      box testId="peer" width=20 height=20 opacity=(v.height >= 450 ? 0 : 1) transition="opacity 1s linear"
+      text `${v.height}:${dpr}:${guard}`
+"#;
+    let (mut p, err) = Presenter::boot_with(
+        &crate::test_plan(src),
+        (),
+        (400., 200.),
+        1.,
+        std::path::PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(err.is_none(), "{err:?}");
+    p.host.pin_lowering(false);
+    let wall = Rc::new(Cell::new(100.0_f64));
+    let w = wall.clone();
+    p.set_live_clock(Some(Rc::new(move || w.get())));
+    let peer = view(&p, "peer");
+    let refused = Window {
+        size: (400., 500.),
+        ..Window::default()
+    };
+    assert!(p
+        .person_window(100., Some(2.), (0, 0, [0., 0.]), refused)
+        .is_some());
+    assert_eq!(
+        p.host.now(),
+        0.,
+        "pre-commit refusal must not advance host clock"
+    );
+    assert_eq!(p.brush.scale, 1.);
+
+    // Unblock while still at t=200, then retry the refused window at fresh live timestamp t=600.
+    wall.set(200.);
+    p.tap(view(&p, "unblock")).unwrap();
+    wall.set(600.);
+    assert_eq!(p.fit_window(), None);
+    assert_eq!(p.viewport(), (400., 500.));
+    assert_eq!(p.brush.scale, 2.);
+    assert_eq!(p.host.now(), 600.);
+    assert!((p.host.presented(peer).opacity - 1.).abs() < 1e-3);
+    p.tick(1100.);
+    assert!(
+        (p.host.presented(peer).opacity - 0.5).abs() < 1e-2,
+        "retried window transition must start at 600 ms, got opacity {}",
+        p.host.presented(peer).opacity
+    );
+}
+
+#[test]
+fn person_window_display_separates_post_commit_layout_error_from_refusal() {
+    use crate::content_region::{test_service, ContentRegionRegistration};
+    use crate::presenter::PainterChoice;
+    use exact_runner::viewport::DisplayMode;
+    use std::path::PathBuf;
+    let _service = test_service();
+    let src = r#"shape Viewport
+  width: number
+  height: number
+component App
+  resource v = exactViewport() as shape Viewport
+  derive guard = 1 / (v.height - 550)
+  view
+    column width="100%" height="100%"
+      text `${guard}`
+      if v.height < 600
+        view id="owner" width=400 height=200 overflow-x="hidden" overflow-y="hidden"
+          scroll id="content" width=400 height=200
+            view height=300
+              text "Body" font-size=20
+          text "Pending" id="pending" position="absolute"
+"#;
+    let (mut p, err) = Presenter::boot_region_with_fixture_fonts(
+        &crate::test_plan(src),
+        (),
+        (400., 500.),
+        1.,
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/caltrain")),
+        PainterChoice::Cpu,
+        ContentRegionRegistration {
+            activate: None,
+            owner: "owner",
+            content: "content",
+            pending: "pending",
+        },
+    )
+    .unwrap();
+    assert!(err.is_none(), "{err:?}");
+    p.host.pin_lowering(false);
+    p.host.mark_inputs();
+    // Pre-commit refusal leaves viewport, scale, and clock untouched.
+    assert!(p
+        .person_window_display(500., (400., 550.), 2., DisplayMode::Fullscreen, true, None)
+        .is_some());
+    assert_eq!(p.viewport(), (400., 500.));
+    assert_eq!(p.brush.scale, 1.);
+    assert_eq!(p.host.now(), 0.);
+    // Post-commit layout error still installs viewport, scale, and report timestamp.
+    assert!(p
+        .person_window_display(600., (400., 600.), 2., DisplayMode::Fullscreen, true, None)
+        .is_some());
+    assert_eq!(p.viewport(), (400., 600.));
+    assert_eq!(p.brush.scale, 2.);
+    assert_eq!(p.host.now(), 600.);
 }

@@ -51,6 +51,7 @@ export function x_formatTime(ms, off, style, loc) {
 }
 // `formatDate`, `formatDay` and `formatNumber`, runner/src/format/mod.rs's `en-US` strings.
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 /** [year, month, day] of a day count since 1970-01-01: Hinnant's `civil_from_days`. */
 export function civil(days) {
   const z = days + 719468, era = Math.floor(z / 146097), doe = z - era * 146097;
@@ -62,19 +63,25 @@ export function civil(days) {
 const pad = (n, w) => String(n).padStart(w, "0");
 /** `formatDate` of a valid wall time. */
 function date(w, style) {
-  const [year, month, day] = civil(Math.floor(w / 864e5)), name = MONTHS[month - 1];
+  const days = Math.floor(w / 864e5);
+  if (style === "weekday" || style === "weekday-short" || style === "weekday-narrow") {
+    const wday = WEEKDAYS[(((days + 4) % 7) + 7) % 7];
+    return style === "weekday" ? wday : wday.slice(0, style === "weekday-short" ? 3 : 1);
+  }
+  const [year, month, day] = civil(days), name = MONTHS[month - 1];
   // "iso" (LLP 1102 §3.4): the date part of `toISOString`; `wall` admits years 1–9999 only, so four digits.
   if (style === "iso") return `${pad(year, 4)}-${pad(month, 2)}-${pad(day, 2)}`;
+  if (style === "month") return name;
+  if (style === "month-short") return name.slice(0, 3);
   if (style === "month-day") return `${name.slice(0, 3)} ${day}`;
   return style === "month-year" ? `${name} ${year}` : `${name.slice(0, 3)} ${day}, ${year}`;
 }
-/** `Sep 26, 2026` ("medium"), `September 2026` ("month-year"), `Sep 26` ("month-day") or `2026-09-26` ("iso"). */
+/** `Sep 26, 2026` ("medium"), `September 2026` ("month-year"), `Sep 26` ("month-day"), standalone weekday/month names, or `2026-09-26` ("iso"). */
 export function x_formatDate(ms, off, style, loc) {
   if (loc) return other("formatDate", [ms, off, style], loc);
   const w = dateWall(ms, off);
   return w === null ? "" : date(w, style);
 }
-const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 /** Whether two wall times fall in one calendar year (runner/src/format/mod.rs `same_year`). */
 export const sameYear = (w, other) => civil(Math.floor(w / 864e5))[0] === civil(Math.floor(other / 864e5))[0];
 /** `formatDay` (LLP 1116.020 D8, runner/src/format/mod.rs `day_label`): `then`'s day counted from `now`'s at the offset.

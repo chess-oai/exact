@@ -34,10 +34,14 @@ package enum ReplacementCompletion: Equatable {
 extension ExactApp {
     /// The running plan applied again in every session with the app's state carried and every view built new: a
     /// fresh build of what the screens show, which the test runner compares with what the steps left (`rebuild`).
-    /// A delivered generation goes through the dev loop's path; otherwise each session applies the plan it booted
-    /// (`bootedPlan`, else the one baked into the library) as a host's plan replacement does, its focus kept.
+    /// Applies synchronously without queuing a held candidate so a refused rebuild never fires later on its own.
     func rebuild() -> Bool {
-        if let plan = lastPlan { return applyTogether(plan, label: "rebuild", resolver: resolver, token: selectedToken, identity: devGeneration, commit: { true }) == .applied }
+        if let plan = lastPlan {
+            guard !transaction, replacements.interactionHold(checkMarked: nil) == nil else { return false }
+            guard commitTogether(plan, label: "rebuild", resolver: resolver, token: selectedToken, identity: devGeneration, module: nil, letGo: false, heldFields: { _ in }, commit: { true }) == .applied else { return false }
+            for session in sessions where session.state != .destroyed { replacements.supersedeSessionBoot(for: session) }
+            return true
+        }
         let booted = sessions.filter { $0.booted && $0.state != .destroyed }
         let baked = booted.contains { $0.bootedPlan == nil } ? Runtime.bakedPlan() : Data()
         return !booted.isEmpty && booted.map { $0.apply($0.bootedPlan ?? baked, label: "rebuild") }.allSatisfy { $0 }
@@ -84,9 +88,23 @@ extension NodeView {
         #else
         if let textArea {
             textArea.unmarkText()
+            if textArea.markedTextRange == nil { finishCompositionIfEnded(text: textArea.text ?? "") }
         } else if let field = selectionField {
             field.unmarkText()
-            fieldChanged() // UIKit sends no editing change for a commit that changes no text
+            if field === self.field {
+                if field.markedTextRange == nil { finishCompositionIfEnded(text: field.text ?? "") }
+                fieldChanged() // UIKit sends no editing change for a commit that changes no text
+            } else {
+                let text = field.text ?? ""
+                if !disabled { typedText(text) }
+                if field.markedTextRange == nil {
+                    finishCompositionIfEnded(text: text)
+                    #if os(iOS)
+                    headerSearch?.flushHeldValue()
+                    #endif
+                }
+                applyFieldDirection()
+            }
         }
         #endif
     }
@@ -95,17 +113,72 @@ extension NodeView {
 extension ExactSession {
     func reload() -> Batch { boot(size: nil, fallbackSize: nil) }
 
+    /// A host may replace one session's plan transactionally; app delivery
+    /// uses prepare/commit across every attached session instead. It refuses
+    /// while an interaction or this session's full-screen transition is under way,
+    /// where `ExactApp.apply` holds.
+    @discardableResult
+    public func apply(_ bytes: Data, label: String = "plan") -> Bool {
+        guard app.replacements.interactionHold(for: [self], checkMarked: { $0.presenter?.session === self }) == nil,
+              let candidate = prepare(bytes, resolver: app.resolver) else { return false }
+        guard candidate.displacedCompositions.isEmpty else { runtime.discardPlan(); return false }
+        guard let batch = commit(candidate) else { return false }
+        app.replacements.supersedeSessionBoot(for: self)
+        app.invalidateDevGeneration()
+        presentCommitted(batch, label: label)
+        return true
+    }
+
+    /// A fresh boot over the running app while its window's full-screen transition is held would lay out at
+    /// an extent the window is leaving: it waits for the transition's end, as a replacement does (D9). `nil`
+    /// with no transition held.
+    func restartAfterTransition(plan: Data? = nil, size: CGSize?) -> Batch? {
+        #if os(macOS)
+        guard view?.transitionHeld == true else { return nil }
+        guard state != .destroyed else {
+            return Batch(ops: [], timers: false, motion: false, clock: nil, error: "the session ended")
+        }
+        let batch = Batch(ops: [], timers: false, motion: false, clock: nil, error: nil, pending: true)
+        // Retained per session so a held delivery update neither gets superseded by it nor drops it
+        // if the update is withdrawn. A baked reload (`plan == nil`) still waits while an update is held.
+        app.replacements.submitSessionBoot(for: self, waitsForUpdate: plan == nil, attempt: { [weak self] in
+            guard let self, state != .destroyed else { return .refused("the session ended") }
+            let resolved = currentViewportSize(fallback: size)
+            let booted = if let plan {
+                boot(plan: plan, size: resolved ?? size ?? presenter.viewportSize)
+            } else {
+                boot(size: resolved, fallbackSize: nil)
+            }
+            if booted.pending { return .held("full screen") }
+            return booted.error.map(ExactApplyResult.refused) ?? .applied
+        }, finished: { result in
+            if case .ended(.refused, let reason) = result { fputs("exact: reload refused: \(reason)\n", stderr) }
+        })
+        return batch
+        #else
+        return nil
+        #endif
+    }
+
     func reloadSelectedPlan(_ plan: Data, size: CGSize?) -> Batch {
         guard !app.transaction else {
             return Batch(ops: [], timers: false, motion: false, clock: nil, error: "a replacement is already committing")
         }
         var batch = Batch(ops: [], timers: false, motion: false, clock: nil, error: nil, pending: true)
-        guard !app.replacements.holdsUpdate else { return batch }
         let selected = app.selectedToken
-        // This reload does not own a delivery candidate.
-        let result = app.replacements.submit(token: 0, now: true, session: self, attempt: { [weak self] in
+        #if os(macOS)
+        let startTransitionHeld = view?.transitionHeld == true
+        let startTransitionEpoch = view?.fullScreenTransitionEpoch ?? 0
+        #endif
+        let attempt: () -> ExactApplyResult = { [weak self] in
             guard let self, state != .destroyed else { return .refused("the session ended") }
-            guard let candidate = prepare(plan, resolver: app.resolver, token: selected, size: size) else {
+            #if os(macOS)
+            let crossedFullScreen = startTransitionHeld || (view?.fullScreenTransitionEpoch ?? 0) != startTransitionEpoch
+            let target = crossedFullScreen ? currentViewportSize(fallback: size) : size
+            #else
+            let target = size
+            #endif
+            guard let candidate = prepare(plan, resolver: app.resolver, token: selected, size: target) else {
                 if requestsPending { return .held("requests") }
                 if modulePending { return .held("module") }
                 return .refused(preparationError ?? "the selected plan was not prepared")
@@ -122,11 +195,19 @@ extension ExactSession {
             batch = committed
             presentCommitted(committed, label: "selected")
             return .applied
-        }, finished: { result in
+        }
+        let finished: (ReplacementCompletion) -> Void = { result in
             if case .ended(.refused, let reason) = result {
                 fputs("exact: reload refused: \(reason)\n", stderr)
             }
-        })
+        }
+        // A held delivery update is never superseded; retain the reload until the update ends or supersedes it.
+        if app.replacements.holdsUpdate {
+            app.replacements.submitSessionBoot(for: self, waitsForUpdate: true, attempt: attempt, finished: finished)
+            return batch
+        }
+        // This reload does not own a delivery candidate.
+        let result = app.replacements.submit(token: 0, now: true, session: self, attempt: attempt, finished: finished)
         if case .refused(let reason) = result {
             return Batch(ops: [], timers: false, motion: false, clock: nil, error: reason)
         }
@@ -186,19 +267,45 @@ extension NodeView {
 /// presented batch.
 package final class ReplacementQueue {
     struct Candidate {
+        enum Scope {
+            case app
+            case session(WeakSession)
+        }
         // Producer tokens may repeat; every submission has its own identity.
         let id = UUID()
         let token: UInt64
-        /// The person asked for it: only a batch being applied holds it.
+        /// The person asked for it: only a batch being applied or a full-screen transition holds it.
         let now: Bool
         let producer: ObjectIdentifier?
+        let scope: Scope
         let sessions: [WeakSession]
         let checkMarked: ((NodeView) -> Bool)?
         let attempt: () -> ExactApplyResult
         let finished: (ReplacementCompletion) -> Void
+
+        func participatingSessions(in app: ExactApp) -> [ExactSession] {
+            switch scope {
+            case .app:
+                return app.sessions.filter { $0.state != .destroyed }
+            case .session(let target):
+                guard let session = target.session, session.state != .destroyed else { return [] }
+                return [session]
+            }
+        }
+    }
+    private struct SessionBoot {
+        let candidate: Candidate
+        /// A reload waits behind a held delivery update; an explicit `boot(plan:size:)` runs once its
+        /// own presentation/full-screen hold clears, even while an update waits on requests or a module.
+        let waitsForUpdate: Bool
+        var waitsOnInteraction = true
+        var changedSinceAttempt = true
     }
     unowned let app: ExactApp
     private var candidate: Candidate?
+    /// Per-session deferred boots and reloads waiting on a full-screen transition or held delivery
+    /// update, kept independent of `candidate` so they neither supersede an update nor disappear if it ends.
+    private var sessionBoots: [ObjectIdentifier: SessionBoot] = [:]
     var holdsUpdate: Bool { candidate.map { $0.token != 0 } ?? false }
     private var latestSubmission: UUID?
     /// What the held candidate waits for, and since when.
@@ -210,6 +317,8 @@ package final class ReplacementQueue {
     private var observer: CFRunLoopObserver?
     private var scheduled = false
     private var changedSinceAttempt = false
+    /// True while a change notice or scheduled retry turn is still queued for the held candidate.
+    var retryPending: Bool { scheduled || changedSinceAttempt }
     /// Live sessions whose mounted tree currently sets `deliveryHold=true` (LLP 1030.003 D5).
     private var heldSessions: Set<ObjectIdentifier> = []
     /// Active Exact package sessions holding warm replacements (`"label:key"`).
@@ -253,17 +362,44 @@ package final class ReplacementQueue {
     }
 
     /// Apply now, or keep `attempt` until no interaction holds it and try it
-    /// then. A held candidate it replaces is superseded.
+    /// then. A held candidate or covered per-session boot it replaces is superseded.
     func submit(token: UInt64, now: Bool = false, producer: AnyObject? = nil, session: ExactSession? = nil, checkMarked: ((NodeView) -> Bool)? = nil, attempt: @escaping () -> ExactApplyResult,
                 finished: @escaping (ReplacementCompletion) -> Void) -> ExactApplyResult {
         let sessions = session.map { [$0] } ?? app.sessions
-        let next = Candidate(token: token, now: now, producer: producer.map(ObjectIdentifier.init), sessions: sessions.map(WeakSession.init), checkMarked: checkMarked, attempt: attempt, finished: finished)
+        let scope: Candidate.Scope = session.map { .session(WeakSession($0)) } ?? .app
+        let next = Candidate(token: token, now: now, producer: producer.map(ObjectIdentifier.init), scope: scope, sessions: sessions.map(WeakSession.init), checkMarked: checkMarked, attempt: attempt, finished: finished)
         let old = take()
+        let supersededBoots = takeSessionBoots(for: scope)
         latestSubmission = next.id
         candidate = next
         if let old { end(old, .superseded, "a newer candidate arrived") }
+        for boot in supersededBoots { boot.candidate.finished(.ended(.superseded, "a newer candidate arrived")) }
         guard candidate?.id == next.id else { return .refused("a newer candidate arrived") }
         return tryCandidate(next)
+    }
+
+    /// Retain a per-session boot or reload until its presentation/full-screen hold (and, when
+    /// `waitsForUpdate` is true, any held delivery update) clears.
+    func submitSessionBoot(for session: ExactSession, waitsForUpdate: Bool = false, attempt: @escaping () -> ExactApplyResult,
+                           finished: @escaping (ReplacementCompletion) -> Void) {
+        let id = ObjectIdentifier(session)
+        let next = Candidate(token: 0, now: true, producer: nil, scope: .session(WeakSession(session)), sessions: [WeakSession(session)], checkMarked: nil, attempt: attempt, finished: finished)
+        let oldSingle = takeSingleSessionCandidate(for: session)
+        let old = sessionBoots.updateValue(SessionBoot(candidate: next, waitsForUpdate: waitsForUpdate), forKey: id)
+        if let oldSingle { end(oldSingle, .superseded, "a newer candidate arrived") }
+        if let old { old.candidate.finished(.ended(.superseded, "a newer candidate arrived")) }
+        observe()
+    }
+
+    /// Supersede any pending per-session boot or single-session reload for `session` when a newer
+    /// immediate boot or `ExactSession.apply` runs for it.
+    func supersedeSessionBoot(for session: ExactSession) {
+        let id = ObjectIdentifier(session)
+        let boot = sessionBoots.removeValue(forKey: id)
+        let single = takeSingleSessionCandidate(for: session)
+        stopObservingIfEmpty()
+        if let boot { boot.candidate.finished(.ended(.superseded, "a newer candidate arrived")) }
+        if let single { end(single, .superseded, "a newer candidate arrived") }
     }
 
     /// Detach before calling the producer: its callbacks may submit another
@@ -296,7 +432,12 @@ package final class ReplacementQueue {
 
     /// A session went: the held candidate is dropped once none it was held for is left.
     func destroyed(_ session: ExactSession) {
-        let removedSession = heldSessions.remove(ObjectIdentifier(session)) != nil
+        let id = ObjectIdentifier(session)
+        if let boot = sessionBoots.removeValue(forKey: id) {
+            boot.candidate.finished(.ended(.dropped, "the session was destroyed"))
+            stopObservingIfEmpty()
+        }
+        let removedSession = heldSessions.remove(id) != nil
         let prefix = "\(session.label):"
         let before = packageHolds.count
         packageHolds = packageHolds.filter { !$0.hasPrefix(prefix) }
@@ -313,19 +454,73 @@ package final class ReplacementQueue {
     func withdraw(_ producer: AnyObject, _ why: String) {
         guard let held = candidate, held.producer == ObjectIdentifier(producer) else { return }
         _ = take()
+        markSessionBootsChanged()
         end(held, .dropped, why)
     }
 
     /// Something that may clear a module or requests hold happened.
-    func changed() { changedSinceAttempt = true }
+    func changed() {
+        changedSinceAttempt = true
+        markSessionBootsChanged()
+    }
+
+    private func markSessionBootsChanged() {
+        for id in sessionBoots.keys { sessionBoots[id]?.changedSinceAttempt = true }
+    }
+
+    private func takeSingleSessionCandidate(for session: ExactSession) -> Candidate? {
+        guard let held = candidate, held.token == 0, case .session(let target) = held.scope, target.session === session else { return nil }
+        return take()
+    }
+
+    private func takeSessionBoots(for scope: Candidate.Scope, only ids: Set<UUID>? = nil) -> [SessionBoot] {
+        let removed: [SessionBoot]
+        switch scope {
+        case .app:
+            if let ids {
+                let matching = sessionBoots.filter { ids.contains($0.value.candidate.id) }
+                removed = Array(matching.values)
+                for key in matching.keys { sessionBoots.removeValue(forKey: key) }
+            } else {
+                removed = Array(sessionBoots.values)
+                sessionBoots.removeAll()
+            }
+        case .session(let target):
+            guard let session = target.session else { return [] }
+            let key = ObjectIdentifier(session)
+            if let ids, let existing = sessionBoots[key], !ids.contains(existing.candidate.id) { return [] }
+            guard let boot = sessionBoots.removeValue(forKey: key) else { return [] }
+            removed = [boot]
+        }
+        stopObservingIfEmpty()
+        return removed
+    }
 
     private func take() -> Candidate? {
         let old = candidate
         candidate = nil
         reason = nil
+        stopObservingIfEmpty()
+        return old
+    }
+
+    private func stopObservingIfEmpty() {
+        guard candidate == nil, sessionBoots.isEmpty else { return }
         if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
         observer = nil
-        return old
+    }
+
+    private func readySessionBoot() -> ObjectIdentifier? {
+        guard !app.transaction else { return nil }
+        let live = app.sessions.filter { $0.state != .destroyed }
+        let updateHeld = holdsUpdate
+        for (id, boot) in sessionBoots {
+            guard let session = boot.candidate.sessions.first?.session, session.state != .destroyed else { return id }
+            if boot.waitsForUpdate, updateHeld { continue }
+            guard boot.waitsOnInteraction || boot.changedSinceAttempt else { continue }
+            if presentationHold(live, fullScreen: [session]) == nil { return id }
+        }
+        return nil
     }
 
     private func end(_ held: Candidate, _ outcome: ExactReplacementOutcome, _ why: String) {
@@ -345,41 +540,95 @@ package final class ReplacementQueue {
     /// so; one that has ended, or a change, tries the candidate on the next
     /// turn, outside whatever the loop was doing.
     private func turn() {
-        guard let held = candidate, !scheduled, waitsOnInteraction || changedSinceAttempt else { return }
-        if let hold = hold(for: held) { reason = hold; waitsOnInteraction = true; changedSinceAttempt = true; return }
+        guard !scheduled else { return }
+        let bootReady = readySessionBoot()
+        let candidateReady: Bool
+        if let held = candidate, waitsOnInteraction || changedSinceAttempt {
+            if let hold = hold(for: held) {
+                reason = hold; waitsOnInteraction = true; changedSinceAttempt = true
+                candidateReady = false
+            } else {
+                candidateReady = true
+            }
+        } else {
+            candidateReady = false
+        }
+        guard candidateReady || bootReady != nil else { return }
         scheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             scheduled = false
-            guard let held = candidate, hold(for: held) == nil else { return }
-            changedSinceAttempt = false
-            let result = tryCandidate(held, resuming: true)
-            if case .held = result { return }
-            if case .refused(let why) = result {
-                app.lifecycle?.replacementEnded(app, token: held.token, outcome: .refused, reason: why)
-                held.finished(.ended(.refused, why))
-            } else {
-                held.finished(.applied)
+            if let held = candidate, waitsOnInteraction || changedSinceAttempt, hold(for: held) == nil {
+                changedSinceAttempt = false
+                let priorBootIds = Set(sessionBoots.values.map(\.candidate.id))
+                let result = tryCandidate(held, resuming: true)
+                switch result {
+                case .held:
+                    break // Candidate waits on its own condition; let any ready session boot proceed.
+                case .refused(let why):
+                    markSessionBootsChanged()
+                    app.lifecycle?.replacementEnded(app, token: held.token, outcome: .refused, reason: why)
+                    held.finished(.ended(.refused, why))
+                case .applied:
+                    let superseded = takeSessionBoots(for: held.scope, only: priorBootIds)
+                    for boot in superseded { boot.candidate.finished(.ended(.superseded, "a newer candidate arrived")) }
+                    held.finished(.applied)
+                    if !sessionBoots.isEmpty { observe() }
+                    return
+                }
+            }
+            if let id = readySessionBoot(), var boot = sessionBoots.removeValue(forKey: id) {
+                stopObservingIfEmpty()
+                guard let session = boot.candidate.sessions.first?.session, session.state != .destroyed else {
+                    boot.candidate.finished(.ended(.dropped, "the session was destroyed"))
+                    if !sessionBoots.isEmpty { observe() }
+                    return
+                }
+                boot.changedSinceAttempt = false
+                let result = boot.candidate.attempt()
+                switch result {
+                case .held(let why):
+                    boot.waitsOnInteraction = why == "presentation" || why == "full screen" || why == "state changed"
+                    if sessionBoots[id] == nil { sessionBoots[id] = boot }
+                    observe()
+                case .refused(let why):
+                    boot.candidate.finished(.ended(.refused, why))
+                    if !sessionBoots.isEmpty { observe() }
+                case .applied:
+                    boot.candidate.finished(.applied)
+                    if !sessionBoots.isEmpty { observe() }
+                }
             }
         }
     }
 
     private func hold(for candidate: Candidate) -> String? {
-        guard candidate.now else { return interactionHold(checkMarked: candidate.checkMarked) }
-        return app.sessions.contains { $0.state != .destroyed && $0.presentingPriorTree } ? "presentation" : nil
+        let participants = candidate.participatingSessions(in: app)
+        guard candidate.now else { return interactionHold(for: participants, checkMarked: candidate.checkMarked) }
+        return presentationHold(app.sessions.filter { $0.state != .destroyed }, fullScreen: participants)
+    }
+
+    /// What holds even the person's own replacement: a batch being applied, so it never runs inside one, or a
+    /// participating window in a full-screen transition, whose extent and display mode reach the runtime
+    /// together at its end (`ExactView.holdFullScreenTransition`, LLP 1039 D7).
+    private func presentationHold(_ sessions: [ExactSession], fullScreen: [ExactSession]? = nil) -> String? {
+        if sessions.contains(where: \.presentingPriorTree) { return "presentation" }
+        #if os(macOS)
+        if (fullScreen ?? sessions).contains(where: { $0.view?.transitionHeld == true }) { return "full screen" }
+        #endif
+        return nil
     }
 
     /// What the person holds now (D7, D9; LLP 1030.003 D5), asked of the
     /// platform and not of the app's own gestures: text an input method has
     /// marked, a button or a touch down, a gesture in flight. The cheap
     /// answers come first, for a candidate that asks at every turn of the
-    /// run loop. A batch being applied holds a replacement too, so it never
-    /// runs inside one.
+    /// run loop. What holds the person's own replacement holds this too.
     var interactionHold: String? { interactionHold(checkMarked: nil) }
 
-    func interactionHold(checkMarked: ((NodeView) -> Bool)?) -> String? {
+    func interactionHold(for participating: [ExactSession]? = nil, checkMarked: ((NodeView) -> Bool)?) -> String? {
         let sessions = app.sessions.filter { $0.state != .destroyed }
-        if sessions.contains(where: \.presentingPriorTree) { return "presentation" }
+        if let hold = presentationHold(sessions, fullScreen: participating ?? sessions) { return hold }
         #if os(macOS)
         if composing(sessions, checkMarked: checkMarked) { return "composition" }
         #endif

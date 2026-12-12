@@ -276,6 +276,62 @@ fn scenes() -> Vec<Scene> {
             ),
         ],
     });
+    // Hard outer shadows (sigma = 0) isolate `outer_shadow_clip` around its
+    // 1 px boundary, large-coordinate fallback (>= 32768), and degenerate clip1.
+    let mut boundary_shadows = Vec::new();
+    for (n, frac) in [0.0f32, 0.01, 0.49, 0.5, 0.51, 0.99]
+        .into_iter()
+        .enumerate()
+    {
+        let mut s = shadow(
+            [12. + n as f32 * 60. + frac, 16. + frac, 40., 40.],
+            0.,
+            [0., 0.],
+            8.,
+            0.,
+            1.,
+            [0.; 2],
+        );
+        s.set_clip(
+            1,
+            RoundedClip {
+                rect: [12. + n as f32 * 60. + frac, 16. + frac, 40., 40.],
+                radii: [0., 8., 4., 12.],
+            },
+        )
+        .unwrap();
+        boundary_shadows.push(s);
+    }
+    // `clip1` with |x| >= 32768 must bypass the fast path and match `shape_coverage`.
+    let mut far_clip = shadow([10., 80., 120., 60.], 10., [0., 0.], 8., 0., 1., [0.; 2]);
+    far_clip
+        .set_clip(
+            1,
+            RoundedClip {
+                rect: [-40000., 80., 40120., 60.],
+                radii: [8., 12., 6., 4.],
+            },
+        )
+        .unwrap();
+    boundary_shadows.push(far_clip);
+    // Degenerate zero-width `clip1` has zero coverage everywhere.
+    let mut empty_clip = shadow([160., 80., 60., 50.], 8., [0., 0.], 6., 0., 1., [0.; 2]);
+    empty_clip
+        .set_clip(
+            1,
+            RoundedClip {
+                rect: [180., 80., 0., 50.],
+                radii: [4.; 4],
+            },
+        )
+        .unwrap();
+    boundary_shadows.push(empty_clip);
+    scenes.push(Scene {
+        name: "outer-shadow-clip-boundaries",
+        size: [384, 160],
+        tolerance: 1,
+        instances: boundary_shadows,
+    });
     scenes
 }
 

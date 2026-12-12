@@ -22,9 +22,9 @@
 //! or a canvas read is refused one. One waiting for the bytes of a part that
 //! was drawn waits for the next frame, which returns them, rather than
 //! asking smaller (`RevealState::parts_returning`).
-use super::workers::{Backend, Prepared};
+use super::workers::Prepared;
 use super::{crop, png_decode, sizing, Bitmap, Images, View};
-use exact_kernel::{ImageRendering, Kernel, NodeRef, ViewId};
+use exact_kernel::{ImageRendering, Kernel, NodeRef, Overflow, ViewId};
 use exact_raster::RequestStatus::{self as Status, Decoding, Queued};
 use exact_raster::{Demand, PixelSize, Priority, RasterKey, RasterLease, Refusal, RequestId};
 use exact_raster::{ViewKey, SUBSCRIPTIONS};
@@ -155,12 +155,26 @@ fn shown_spans(
     crop::shown_span(size, content, drawn, shown).filter(|&s| s != [[0., 1.], [0., 1.]])
 }
 
+/// Whether a scroller that may move its rows without a paint is above `node`
+/// (`Painter::holds_nested_group`): one that does not zoom.
+fn in_rows(kernel: &Kernel, node: &NodeRef<'_>) -> bool {
+    let scrolls = |o| matches!(o, Overflow::Scroll | Overflow::Auto);
+    let mut above = node.parent;
+    while let Some(n) = above.and_then(|id| kernel.node(id)) {
+        let (x, y) = crate::paint::effective_overflow(&n);
+        if (scrolls(x) || scrolls(y)) && crate::paint::zoom::range(&n).is_none() {
+            return true;
+        }
+        above = n.parent;
+    }
+    false
+}
+
 /// What of view `v`'s picture shows where `shown` says what of its box shows
 /// (`order::Placement::shown`), once its header names its natural size.
 pub(super) fn shown(
     kernel: &Kernel,
     node: &NodeRef<'_>,
-    backend: &Backend,
     v: &View,
     shown: super::order::Shown,
 ) -> SharpShown {
@@ -171,13 +185,27 @@ pub(super) fn shown(
         super::order::Shown::None => SharpShown::None,
         super::order::Shown::Stale => SharpShown::Stale,
         super::order::Shown::Box(shown) => {
-            let Some(Prepared::Ready(h)) =
-                v.source_id.as_ref().and_then(|s| backend.prepared(s.id))
-            else {
+            let header = v.cached_header.map(|(_, h)| h).or_else(|| {
+                match v.source_id.as_ref().and_then(|s| s.prepared_if_live()) {
+                    Some(Prepared::Ready(h)) => Some(h),
+                    _ => None,
+                }
+            });
+            let Some(h) = header else {
                 return SharpShown::None;
             };
             let n = h.metadata.natural;
             match shown_spans(kernel, node, (n.width, n.height), shown) {
+                // In a list's rows it is drawn from its ordinary decode where
+                // one that fits serves it, though a smaller one is all there
+                // are bytes for: a scroller over a part opens no row group
+                // (`Painter::group_can_move`), so the list would move only
+                // as fast as it paints.
+                Some(_)
+                    if drawn_long(h, v) <= sizing::MAX_ORDINARY_SIDE && in_rows(kernel, node) =>
+                {
+                    SharpShown::None
+                }
                 Some(spans) => SharpShown::Part(n, spans),
                 None => SharpShown::None,
             }
@@ -458,23 +486,20 @@ impl Images {
         }
     }
 
-    /// Asks for an ordinary picture, or a reveal's: a subscription a part
-    /// holds is either's first, and an ordinary queue place an ordinary
-    /// picture's (a reveal's places are its own). Whether parts let go for it.
+    /// Asks for an ordinary picture: a subscription or queue place a part
+    /// holds is the picture's first. Whether parts let go for it.
     pub(super) fn request_before_parts(
         &mut self,
         demand: Demand,
-        reveal: bool,
     ) -> (Result<RequestId, Refusal>, bool) {
-        let ask = |backend: &Backend| backend.request_with_reveal(demand, false, reveal, false);
-        let asked = ask(&self.backend);
+        let asked = self.backend.request(demand, false);
         let let_go = match asked {
             Err(Refusal::SubscriberLimit) => self.let_go_parts(true),
-            Err(Refusal::QueueFull) if !reveal => self.let_go_parts(false),
+            Err(Refusal::QueueFull) => self.let_go_parts(false),
             _ => false,
         };
         if let_go {
-            return (ask(&self.backend), true);
+            return (self.backend.request(demand, false), true);
         }
         (asked, false)
     }
@@ -529,7 +554,10 @@ impl Images {
         if (self.bitmaps.get(&id)).is_some_and(|b| part.is_some_and(|p| Arc::ptr_eq(b, p))) {
             match v.lease.as_ref().and_then(|l| l.payload::<Arc<Bitmap>>()) {
                 Some(ordinary) => self.bitmaps.insert(id, ordinary.clone()),
-                None => self.bitmaps.remove(&id),
+                None => {
+                    self.loaded_dirty = true;
+                    self.bitmaps.remove(&id)
+                }
             };
         }
         // What a frame drew returns with the next, which this paints.
@@ -625,6 +653,57 @@ impl Images {
     /// go. Whether a part let go because an ordinary picture or a canvas
     /// waits, whose bytes return at the next paint.
     pub(super) fn step_parts(&mut self) -> bool {
+        let screen = self.screen;
+        let mut candidates: Vec<(u64, ViewId)> = Vec::new();
+        for (&id, v) in &self.views {
+            let needs_step = v.sharp.asked.is_some()
+                || v.sharp.held.is_some()
+                || match v.sharp.shown {
+                    SharpShown::None | SharpShown::Stale => false,
+                    SharpShown::Part(_, _) => {
+                        self.decode_enabled
+                            && v.on_screen
+                            && !v.errored
+                            && v.sharp.refused != Some(v.assignment)
+                            && v.rendering == ImageRendering::Auto
+                            && v.scale > 0.
+                            && v.lease.as_ref().is_some_and(|l| {
+                                let k = l.key();
+                                v.source_id.as_ref().is_some_and(|s| {
+                                    k.source == s.id
+                                        && v.cached_header
+                                            .filter(|(cid, _)| *cid == s.id)
+                                            .map(|(_, h)| h)
+                                            .or_else(|| match s.prepared_if_live() {
+                                                Some(Prepared::Ready(h)) => Some(h),
+                                                _ => None,
+                                            })
+                                            .is_some_and(|h| {
+                                                !h.is_svg()
+                                                    && !h.animated
+                                                    && drawn_long(h, v) > cut(&k)
+                                            })
+                                })
+                            })
+                    }
+                };
+            if needs_step {
+                let urgent = v.on_screen
+                    && screen.0 > 0.
+                    && v.box_pixels.0 >= screen.0 * 0.9
+                    && v.box_pixels.1 >= screen.1 * 0.5;
+                let ord = if v.visible && v.displayed && !v.no_destination {
+                    v.packed_order(urgent)
+                } else {
+                    super::order::PACKED_UNPLACED
+                };
+                candidates.push((ord, id));
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        candidates.sort_unstable();
         let pressed = self.pressed();
         if let Some(bytes) = pressed {
             let let_go = self.let_go_parts(bytes);
@@ -632,16 +711,15 @@ impl Images {
                 return let_go;
             }
         }
-        let ids: Vec<_> = self.poll_order.iter().map(|&(_, id)| id).collect();
         // Track unclamped bytes already committed to decodes in flight and
         // queued parts so cancelling or replacing one view's queued part never
         // fabricates headroom past `reserved_bytes` or `parts_returning`.
         let s = &self.backend.session;
-        let queued: u64 = (self.views.keys()).map(|&id| self.queued_part(id)).sum();
+        let queued: u64 = candidates.iter().map(|&(_, id)| self.queued_part(id)).sum();
         let mut used = s.stats().reserved_bytes.saturating_add(queued);
         let blocked = pressed.is_some();
         let asked = |i: &Self, id| (i.views.get(&id)?.sharp.asked).map(|a| a.request);
-        for id in ids {
+        for (_, id) in candidates {
             // Its part waiting for a worker is its own to keep or replace.
             let (own, before) = (self.queued_part(id), asked(self, id));
             used = used.saturating_sub(own);
@@ -837,10 +915,20 @@ impl Images {
         let v = &self.views[&id];
         let ordinary =
             (v.lease.as_ref().map(RasterLease::key)).filter(|k| Some(k.source) == source);
-        let header = match source.and_then(|source| self.backend.prepared(source)) {
-            Some(Prepared::Ready(header)) => Some(header),
-            _ => None,
-        };
+        let header = v
+            .cached_header
+            .filter(|(cid, _)| Some(*cid) == source)
+            .map(|(_, h)| h)
+            .or_else(|| {
+                match v
+                    .source_id
+                    .as_ref()
+                    .and_then(|source| source.prepared_if_live())
+                {
+                    Some(Prepared::Ready(header)) => Some(header),
+                    _ => None,
+                }
+            });
         // (`on_screen` is of a displayed view.)
         let refused = v.sharp.refused == Some(v.assignment);
         let shows = self.decode_enabled

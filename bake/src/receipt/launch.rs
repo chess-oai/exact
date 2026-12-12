@@ -578,3 +578,41 @@ fn number(
             .then(|| f64::from_le_bytes(code[1..9].try_into().unwrap()))
     })
 }
+
+pub(crate) fn surface_arguments(
+    plan: &exact_plan::Plan,
+    declared: &std::collections::BTreeMap<String, (Vec<String>, String)>,
+) -> Result<(), String> {
+    let arguments = declared
+        .iter()
+        .map(|(surface, (names, _))| (surface.clone(), names.clone()))
+        .collect();
+    let missing = exact_plan::surface_arguments::undeclared(plan, &arguments);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let each = missing.iter().map(|found| {
+        use exact_plan::surface_arguments::Undeclared;
+        let surface = found.surface();
+        let (names, product) = &declared[surface];
+        let has = if names.is_empty() { "none".to_owned() } else { names.join(", ") };
+        match found {
+            Undeclared::Name { argument, .. } => format!("canvas surface `{surface}` passes `{argument}`, which the GPU product {product} does not declare (it declares {has})"),
+            Undeclared::Arity { passed, .. } => format!("canvas surface `{surface}` passes {passed} values by position, and the GPU product {product} declares {} argument{} ({has})", names.len(), if names.len() == 1 { "" } else { "s" }),
+        }
+    });
+    Err(format!(
+        "{}: a source changed after the GPU product compiled and before the Contract bake read it (an edit while the build ran); build again",
+        each.collect::<Vec<_>>().join("; ")
+    ))
+}
+
+/// Whether `plan` binds `compositionstart=` or `compositionend=`.
+pub(crate) fn binds_composition(plan: &exact_plan::Plan) -> bool {
+    plan.handlers.iter().any(|h| {
+        matches!(
+            h.event,
+            exact_plan::EventKind::Compositionstart | exact_plan::EventKind::Compositionend
+        )
+    })
+}

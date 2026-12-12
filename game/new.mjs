@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, relative, resolve } from 'node:path';
 import { capturedLockDrift, gameDefaults, gameShells, prepareGame, sdkFetch } from './app/shells.mjs';
-import { checkShellCheckout, checkoutHead, checkoutLink, checkoutLocation, checkoutPath, checkoutSeed, linkCheckout, pathFrom, preservePaths, selectCheckout, useShellCheckout, within, worktreePaths } from '../scripts/paths.mjs';
+import { checkShellCheckout, checkoutHead, checkoutLink, checkoutLocation, checkoutPath, checkoutSeed, linkCheckout, parseManifest, pathFrom, preservePaths, selectCheckout, useShellCheckout, within, worktreePaths } from '../scripts/paths.mjs';
 import { cargoEnvironment, lockedMetadata, patchLines } from '../scripts/app.mjs';
 import { PLATFORMS, SDK_CRATES, appCrateName, authoredCrates, namePlatform, withoutPlatformKeys } from '../scripts/app-shells.mjs';
 import { reconcileAuthoredHosts, updateManifests, updateScaffold } from './update-manifests.mjs';
@@ -245,7 +245,7 @@ export function createApp(destination, options = {}) {
       return rustListing(created);
     }
     if (!options.snapback) return created;
-    if (!existingBackend) snapbackStarter(dir, crateName, port, JSON.parse(readFileSync(resolve(dir, 'app.json'), 'utf8')).app);
+    if (!existingBackend) snapbackStarter(dir, crateName, port, parseManifest(readFileSync(resolve(dir, 'app.json'), 'utf8')).app);
     else {
       const source = resolve(dir, 'app.ts');
       const ts = readFileSync(source, 'utf8');
@@ -510,7 +510,7 @@ function driverMount(dir, online = false) {
 function onlineStarter(dir, generated, port) {
   const source = resolve(dir, 'app.ts'), view = resolve(dir, 'app.contract');
   if (!existsSync(generated)) return false;
-  const name = appCrateName(dir), manifest = JSON.parse(readFileSync(resolve(dir, 'app.json'), 'utf8'));
+  const name = appCrateName(dir), manifest = parseManifest(readFileSync(resolve(dir, 'app.json'), 'utf8'));
   const pristine = appSources(name, manifest.app.name, manifest.app.id);
   const normalized = readFileSync(source, 'utf8')
     .replace(/^const origin = ['"`][^'"`]+['"`];\n/m, '')
@@ -521,7 +521,7 @@ function onlineStarter(dir, generated, port) {
   const operations = [...handles.matchAll(/^\s*([\w$]+):\s*\{\s*kind:\s*["'](query|mutation)["']/gm)];
   const query = operations.find(m => m[2] === 'query')?.[1], mutation = operations.find(m => m[2] === 'mutation')?.[1];
   if (!query || !mutation) return false;
-  const appId = JSON.parse(readFileSync(resolve(dir, 'app.json'), 'utf8')).app.id;
+  const appId = parseManifest(readFileSync(resolve(dir, 'app.json'), 'utf8')).app.id;
   const old = readFileSync(source, 'utf8');
   const origin = /const origin\s*=\s*['"`](https?:\/\/[^'"`]+)['"`]/.exec(old)?.[1] ?? `http://127.0.0.1:${port ?? 4400}`;
   const schema = readFileSync(resolve(dir, '../snapback/schema.q'), 'utf8');
@@ -613,7 +613,7 @@ export function wireSnapback(dir, { build = true, port = null, online = null, ar
     return 'assets/snapback4.wasm: rebuilt; app sources and mounts kept unchanged.';
   }
   const parent = dirname(dir), said = [], version = snapbackVersion();
-  const existing = JSON.parse(readFileSync(manifestPath, 'utf8')).typescript?.sources ?? {};
+  const existing = parseManifest(readFileSync(manifestPath, 'utf8')).typescript?.sources ?? {};
   online ??= onlineMount(existing.snapback4);
   const expected = { snapback4: driverMount(dir, online), backend: '../snapback/generated' };
   for (const [name, path] of Object.entries(expected)) {
@@ -652,7 +652,7 @@ export function wireSnapback(dir, { build = true, port = null, online = null, ar
       : `snapback4 check in ${parent} failed; fix the schema, then run this again:\n${(check.stderr || check.stdout || '').trim()}`);
   }
   if (online && onlineStarter(dir, generated, port)) said.push('app.ts and app.contract: one generated query and mutation, with JSON argument editors. Replace them with your app fields; password sessions are in snapback4/README.md.');
-  const text = readFileSync(manifestPath, 'utf8'), app = JSON.parse(text);
+  const text = readFileSync(manifestPath, 'utf8'), app = parseManifest(text);
   const beforeSources = JSON.stringify(app.typescript);
   const sources = ((app.typescript ??= {}).sources ??= {});
   sources.snapback4 = driverMount(dir, online);
@@ -795,7 +795,7 @@ export function applyPattern(dir, pattern, { force = false } = {}) {
   if (!known.includes(pattern)) throw new Error(`pattern: no pattern ${pattern}; there are ${known.join(', ')}`);
   const manifestPath = resolve(dir, 'app.json');
   if (!existsSync(manifestPath) || !existsSync(resolve(dir, 'app.contract'))) throw new Error(`pattern: ${dir} is not an app (no app.json and app.contract); run it in the directory exact new made`);
-  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const manifest = parseManifest(readFileSync(manifestPath, 'utf8'));
   const id = manifest.app?.id ?? manifest.id, title = manifest.app?.name ?? manifest.name;
   const name = appCrateName(dir);
   // What exact new wrote, under the app's name or under the one its folder gave it.
@@ -1276,7 +1276,7 @@ function dropPlatform(dir, platform) {
     const members = withoutMember(workspace, platform);
     if (members !== workspace) { writeFileSync(workspacePath, members); removed.push('its workspace member'); }
     if (manifestText !== null) {
-      const manifest = JSON.parse(manifestText), deploy = manifest.deploy ?? {};
+      const manifest = parseManifest(manifestText), deploy = manifest.deploy ?? {};
       // The last native key may go: a manifest that names no native platform ships none (scripts/deploy.mjs
       // `nativePlatforms`, LLP 1153 D1.5).
       for (const [key, table] of [['host', manifest.host], ['deploy.store', deploy.store], ['deploy.binaries', deploy.binaries]]) {
@@ -1309,7 +1309,7 @@ function refreshManifestPaths(dir) {
   if (!existsSync(manifestPath)) return null;
   const text = readFileSync(manifestPath, 'utf8');
   let next = text.replace(/("\$schema"\s*:\s*)"[^"]*"/, (_, head) => head + JSON.stringify(pathFrom(dir, resolve(ROOT, 'scripts/app.schema.json'))));
-  const mount = JSON.parse(next).typescript?.sources?.snapback4;
+  const mount = parseManifest(next).typescript?.sources?.snapback4;
   const driver = mount && resolve(ROOT, onlineMount(mount) ? 'snapback4/online' : 'snapback4/ts');
   if (driver) next = next.replace(/("snapback4"\s*:\s*)"[^"]*"/, (_, head) => head + JSON.stringify(driverMount(dir, onlineMount(mount))));
   if (next !== text) writeFileSync(manifestPath, next);

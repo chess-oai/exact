@@ -25,7 +25,22 @@ component App
 
 struct App(PathBuf);
 impl App {
-    fn new(name: &str) -> Self {
+    fn with_fixture(name: &str, package: &str, interface: &str, app: &str) -> Self {
+        let path = Self::scratch(name);
+        let dir = path.join("node_modules").join(package);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "name": package,
+            "version": "1.0.0",
+            "exports": { ".": "./exact.json" },
+        });
+        std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+        std::fs::write(dir.join("exact.json"), interface).unwrap();
+        std::fs::write(path.join("app.contract"), app).unwrap();
+        Self(path.canonicalize().unwrap())
+    }
+
+    fn scratch(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -33,6 +48,11 @@ impl App {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    fn new(name: &str) -> Self {
+        let path = Self::scratch(name);
         let package = path.join("node_modules/@exact/local-auth");
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/local-auth");
         std::fs::create_dir_all(&package).unwrap();
@@ -1009,4 +1029,115 @@ component App
         .unwrap();
     assert_eq!(banner.initial.len, 0);
     assert!(plain.initial.len > 0);
+}
+
+#[test]
+fn a_person_origin_statement_is_refused_to_a_tool_on_every_target() {
+    let package = r#"{
+      "kind": "interface",
+      "name": "@fixture/presence",
+      "version": "1.0.0",
+      "names": [
+        {
+          "send": "seal",
+          "origin": "person",
+          "answers": null,
+          "substitute": {
+            "unsupported": ["linux"],
+            "set": { "state": "sealed", "value": true }
+          }
+        }
+      ]
+    }"#;
+    let contract = r#"use seal from "@fixture/presence"
+
+component App
+  action go
+    seal()
+  view
+    text "ok"
+"#;
+    let app = App::with_fixture("person-statement", "@fixture/presence", package, contract);
+    let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+
+    for (target, supported) in [("ios", true), ("linux", false)] {
+        let mut r = Runner::boot(
+            plan.clone(),
+            boxed(Data { ready: true }),
+            exact_kernel::Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = asked.clone();
+        r.native_slot()
+            .host(Some(std::sync::Arc::new(move |_, reply| {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                reply.send(Outcome::Response(exact_runner::Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: b"null".to_vec(),
+                }));
+            })));
+        r.set_module_target(target);
+
+        r.act_from(CallOrigin::Tool, "go", Vec::new()).unwrap();
+        r.bind_extensions(&["presence"], &[]);
+        r.act_from(CallOrigin::Tool, "go", Vec::new()).unwrap();
+
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{target}"
+        );
+        assert_eq!(
+            r.declared_state(),
+            vec![("sealed".into(), serde_json::Value::Null)],
+            "{target}"
+        );
+        let logs = exact_runner::agent::handle(&r, r#"{"op":"logs"}"#);
+        let refused = "presence.seal: refused, person-required (tool origin)";
+        assert_eq!(logs.matches(refused).count(), 2, "{target}: {logs}");
+        assert!(!logs.contains("not supported on"), "{target}: {logs}");
+
+        let request = exact_runner::Request::native(
+            br#"{"extension":"presence","send":"seal","args":{}}"#.to_vec(),
+        );
+        let Dispatch::Run(Work::Now(work)) = r.native_work(&request) else {
+            panic!("{target}: refused data call settles immediately");
+        };
+        let Outcome::Response(resp) = work() else {
+            panic!("{target}: expected response");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "PERMISSION_DENIED", "message": "person-required" }),
+            "{target}: {body}"
+        );
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{target}"
+        );
+        let logs = exact_runner::agent::handle(&r, r#"{"op":"logs"}"#);
+        assert!(!logs.contains("not supported on"), "{target}: {logs}");
+
+        r.act("go", Vec::new()).unwrap();
+        if supported {
+            assert_eq!(
+                asked.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{target}"
+            );
+        } else {
+            let logs = exact_runner::agent::handle(&r, r#"{"op":"logs"}"#);
+            assert!(
+                logs.contains("seal: not supported on linux, where each call does nothing"),
+                "{logs}"
+            );
+        }
+    }
 }

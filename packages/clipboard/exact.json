@@ -14,7 +14,7 @@
         "text/html": {
           "type": "string",
           "maxBytes": 1048576,
-          "targets": ["macos", "ios", "web"]
+          "targets": ["macos", "ios", "web", "android"]
         },
         "image/png": {
           "type": "path",
@@ -23,6 +23,10 @@
           "maxBytes": 2097152
         }
       }
+    },
+    "ClipboardWriteSupport": {
+      "types": "string[]",
+      "promised": "bool"
     }
   },
   "names": [
@@ -57,8 +61,9 @@
     {
       "send": "read",
       "contract": false,
-      "params": [],
-      "options": {},
+      "options": {
+        "types": "option<string[]>"
+      },
       "answers": "ClipboardItem[]",
       "origin": "input",
       "grants": ["clipboard.read"],
@@ -79,6 +84,22 @@
       }
     },
     {
+      "source": "writeSupport",
+      "contract": false,
+      "params": [],
+      "options": {},
+      "answers": "ClipboardWriteSupport",
+      "sync": { "name": "writeSupportSync", "from": "read" },
+      "substitute": {
+        "implementationTargets": ["android"],
+        "default": { "types": ["text/plain", "text/html", "image/png"], "promised": true },
+        "targets": {
+          "android": { "types": ["text/plain", "text/html", "image/png"], "promised": true },
+          "windows": { "types": ["text/plain", "image/png"], "promised": true }
+        }
+      }
+    },
+    {
       "send": "write",
       "contract": false,
       "params": ["data"],
@@ -88,8 +109,9 @@
       "answers": null,
       "origin": "app",
       "sequence": "write",
+      "precondition": "writeSupport",
       "substitute": {
-        "unsupported": ["android", "linux", "tvos"]
+        "unsupported": ["linux", "tvos"]
       }
     },
     {
@@ -106,7 +128,7 @@
       "origin": "app",
       "sequence": "write",
       "substitute": {
-        "unsupported": ["android", "linux", "tvos"]
+        "unsupported": ["linux", "tvos"]
       }
     }
   ]

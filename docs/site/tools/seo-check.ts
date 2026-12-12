@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { site } from '../constants/site.ts';
+import { LATEST_VERSION } from '../constants/versions.ts';
 
 // Checks what tools/postbuild.ts wrote into dist against schema.org's types and Google's structured-data
 // rules (developers.google.com/search/docs/appearance/structured-data): every page's JSON-LD, its canonical
@@ -11,7 +12,7 @@ const DIST = resolve(SITE, process.argv[2] ?? 'dist');
 const ORIGIN = site.origin;
 const SHARE_IMAGE = site.shareImage;
 const ICONS = ['favicon.svg', 'favicon-48x48.png', 'favicon-32x32.png', 'favicon-16x16.png', 'apple-touch-icon.png'].map(f => `/assets/favicons/${f}`);
-type Page = { path: string; title: string; description: string; updated: string };
+type Page = { version?: string; path: string; title: string; description: string; updated: string };
 const SEARCH_TITLE_MAX_PX = 600;
 const ARIAL_20PX_WIDTHS: [number, string][] = [
   [3.818, "'"],
@@ -112,7 +113,7 @@ type Crumb = { name: string; href?: string; current: boolean };
 const pageCrumbs = (html: string): Crumb[] | undefined => {
   const nav = html.match(/<nav\b[^>]*\baria-label="Breadcrumb"[^>]*>([\s\S]*?)<\/nav>/)?.[1];
   if (nav === undefined) return undefined;
-  return [...nav.matchAll(/<(a|div)\b([^>]*)\bdata-testid="crumb-([^"]*)"([^>]*)>/g)].map(m => ({
+  return [...nav.matchAll(/<(a|div|span)\b([^>]*)\bdata-testid="crumb-([^"]*)"([^>]*)>/g)].map(m => ({
     name: unescapeHtml(nav.slice(m.index + m[0].length).match(/^(?:<[^>]*>|\s)*([^<]*)/)![1].trim()),
     href: m[1] === 'a' ? (m[2] + m[4]).match(/\bhref="([^"]*)"/)?.[1] : undefined,
     current: m[3] === 'current',
@@ -129,10 +130,13 @@ const breadcrumbProblems = (path: string, html: string, nodes: Node[]): string[]
   const problems: string[] = [];
   if (JSON.stringify(actual) !== JSON.stringify(expected)) problems.push(`BreadcrumbList is ${show(actual)}, not the page's linked breadcrumbs and the page: ${show(expected)}`);
   for (const url of new Set(expected.map(i => i.item))) if (expected.filter(i => i.item === url).length > 1) problems.push(`two breadcrumbs link ${url}`);
-  if (crumbs[0]?.href !== '/') problems.push(`breadcrumbs start with ${crumbs[0]?.name}, not a link to the home page`);
+  if (crumbs[0]?.href !== '/docs') problems.push(`breadcrumbs start with ${crumbs[0]?.name}, not a link to the docs home page`);
   return problems;
 };
 
+const versionOf = (p: Page) => p.version ?? LATEST_VERSION;
+const isArchived = (p: Page) => versionOf(p) !== LATEST_VERSION;
+const latestPages = pages.filter(p => !isArchived(p));
 const pathsByTitle = new Map<string, string[]>();
 for (const p of pages) {
   const file = join(DIST, p.path === '/' ? 'index.html' : `${p.path.slice(1)}/index.html`);
@@ -161,13 +165,17 @@ for (const p of pages) {
       if (!idOf[type] || (node[field] as Node | undefined)?.['@id'] !== idOf[type]) fail(p.path, `${node['@type']}.${field} is not the ${type}'s @id`);
   const main = nodes[0];
   const shown = main.headline ?? main.name;
-  if (p.path !== '/' && shown !== p.title) fail(p.path, `headline ${JSON.stringify(shown)} is not the page title`);
+  if (p.path !== '/' && p.path !== '/docs' && shown !== p.title) fail(p.path, `headline ${JSON.stringify(shown)} is not the page title`);
   for (const href of ICONS) if (!html.includes(` href="${href}"`)) fail(p.path, `no link to ${href}`);
   if (!html.includes(`<meta property="og:locale" content="${site.locale}">`)) fail(p.path, 'no og:locale');
   const ogUrls = [...html.matchAll(/<meta property="og:url" content="([^"]*)"/g)].map(m => m[1]);
   if (ORIGIN && (ogUrls.length !== 1 || ogUrls[0] !== ORIGIN + p.path)) fail(p.path, `og:url is ${JSON.stringify(ogUrls)}, not one ${ORIGIN + p.path}`);
   const title = unescapeHtml(html.match(/<title[^>]*>([^<]*)<\/title>/)?.[1] ?? '');
-  pathsByTitle.set(title, [...(pathsByTitle.get(title) ?? []), p.path]);
+  const titleKey = `${versionOf(p)}\0${title}`;
+  pathsByTitle.set(titleKey, [...(pathsByTitle.get(titleKey) ?? []), p.path]);
+  const hasNoindex = html.includes('<meta name="robots" content="noindex, follow">');
+  if (isArchived(p) && !hasNoindex) fail(p.path, 'archived page has no <meta name="robots" content="noindex, follow">');
+  if (!isArchived(p) && /<meta name="robots"[^>]*noindex/i.test(html)) fail(p.path, 'latest page has a noindex robots meta tag');
   const titleWidth = searchTitleWidth(title);
   if (titleWidth > SEARCH_TITLE_MAX_PX) fail(p.path, `title ${JSON.stringify(title)} is ${titleWidth} px wide at 20 px Arial, over ${SEARCH_TITLE_MAX_PX}; write a shorter one in headTitles in constants/navigation.ts`);
   if (!html.includes(`<meta name="twitter:site" content="${site.twitterSite}">`)) fail(p.path, 'no twitter:site');
@@ -181,13 +189,16 @@ for (const p of pages) {
   if (!ORIGIN && canonicals.length) fail(p.path, 'a canonical link without an origin');
   if (ORIGIN) for (const problem of breadcrumbProblems(p.path, html, nodes)) fail(p.path, problem);
 }
-for (const [title, paths] of pathsByTitle) if (paths.length > 1) fail(paths.join(', '), `${paths.length} pages share the title ${JSON.stringify(title)}; write one for each in headTitles in constants/navigation.ts`);
+for (const [key, paths] of pathsByTitle) if (paths.length > 1) fail(paths.join(', '), `${paths.length} pages share the title ${JSON.stringify(key.split('\0')[1])}; write one for each in headTitles in constants/navigation.ts`);
 
 const DESCRIPTION_MIN = 40;
 const WRITE_ONE = 'write one in constants/navigation.ts';
 const pathsByDescription = new Map<string, string[]>();
-for (const p of pages) pathsByDescription.set(p.description, [...(pathsByDescription.get(p.description) ?? []), p.path]);
-for (const [description, paths] of pathsByDescription) if (paths.length > 1) fail(paths.join(', '), `${paths.length} pages share the description ${JSON.stringify(description)}; ${WRITE_ONE} for each`);
+for (const p of pages) {
+  const descKey = `${versionOf(p)}\0${p.description}`;
+  pathsByDescription.set(descKey, [...(pathsByDescription.get(descKey) ?? []), p.path]);
+}
+for (const [key, paths] of pathsByDescription) if (paths.length > 1) fail(paths.join(', '), `${paths.length} pages share the description ${JSON.stringify(key.split('\0')[1])}; ${WRITE_ONE} for each`);
 for (const p of pages) {
   if (p.description.length < DESCRIPTION_MIN) fail(p.path, `description ${JSON.stringify(p.description)} is under ${DESCRIPTION_MIN} characters; ${WRITE_ONE}`);
   if (p.description.endsWith(':')) fail(p.path, `description ${JSON.stringify(p.description)} ends with a colon; ${WRITE_ONE}`);
@@ -209,7 +220,7 @@ if (ORIGIN) {
     const xml = readFileSync(sitemapPath, 'utf8');
     if (!xml.includes('xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"')) fail('sitemap.xml', 'no sitemap namespace');
     const locs = [...xml.matchAll(/<loc>([^<]*)<\/loc>/g)].map(m => m[1]);
-    const expected = pages.map(p => ORIGIN + p.path);
+    const expected = latestPages.map(p => ORIGIN + p.path);
     for (const url of expected) if (!locs.includes(url)) fail('sitemap.xml', `missing ${url}`);
     for (const url of locs) if (!expected.includes(url)) fail('sitemap.xml', `lists ${url}, which is no page`);
     for (const m of xml.matchAll(/<lastmod>([^<]*)<\/lastmod>/g)) if (!ISO_DATE.test(m[1])) fail('sitemap.xml', `lastmod ${m[1]} is not an ISO 8601 date`);

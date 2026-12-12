@@ -5,7 +5,8 @@
 import { test, expect, mock, beforeEach, afterAll } from "bun:test";
 
 // The build copies navigation.js and prompt-glue.js in from host/web and writes names.js.
-mock.module("./navigation.js", () => import("../web/navigation.js"));
+const nav = await import("../web/navigation.js");
+mock.module("./navigation.js", () => nav);
 mock.module("./prompt-glue.js", () => ({}));
 mock.module("./alert-message.js", () => ({}));
 mock.module("./menu-rows.js", () => ({}));
@@ -175,18 +176,50 @@ test('admission cancels a held instance when an earlier action changes its key',
   const { rt } = await import('./rt-link.js');
   const { timerWaits } = await import('./timer-waits.js');
   const { gated } = await import('./schedule.js');
+  const { sig, W } = await import('./rt.js');
   withAdmissionHost(() => {
     delete rt.timerWait; timerWaits(); clock.agent = true;
-    let key = 0;
+    // The key reads a slot, as a compiled key does: a gate step reads it again only after a commit writes it.
+    const key = sig(0, 'n');
     const fired = [];
-    gated(10, () => commit(() => { fired.push('first'); key++; }), true, false, () => true, null, 'first', 3);
-    gated(10, () => commit(() => fired.push('second')), true, false, () => true, () => key, 'second', 3);
+    gated(10, () => commit(() => { fired.push('first'); W(key, key() + 1); }), true, false, () => true, null, 'first', 3);
+    gated(10, () => commit(() => fired.push('second')), true, false, () => true, key, 'second', 3);
     clock.agent = false; wall = 10;
     rt.timerWait.check();
     expect(fired).toEqual(['first']);
     wall = 20; rt.timerWait.check();
     expect(fired).toEqual(['first', 'second']);
   });
+});
+
+// A gate and key read their state again only after a commit changes it (#3718): a commit that writes something else
+// reads none of a long list a gate searches. A refused commit's rollback is such a change.
+test('a gate step reads a gate and key again only after a commit changes what they read', async () => {
+  const { sig, act, W, journal } = await import('./rt.js');
+  const { gated } = await import('./schedule.js');
+  clock.agent = true;
+  try {
+    const list = sig(['a'], '[s'), k = sig(0, 'n'), other = sig(0, 'n'), tick = act(() => {});
+    let gates = 0, keys = 0;
+    gated(1000, tick, 1, 0, () => (gates++, list().includes('x')), () => (keys++, k() === 5 ? NaN : k()), 'g');
+    const timer = () => clock.timers.find(t => t.name === 'g');
+    expect([gates, keys, timer()]).toEqual([1, 0, undefined]);
+    act(() => W(other, 1))();
+    expect([gates, keys]).toEqual([1, 0]);
+    act(() => W(list, ['a', 'x']))();
+    const due = timer().due;
+    expect([gates, keys]).toEqual([2, 1]);
+    act(() => W(other, 2))();
+    expect([gates, keys, timer().due]).toEqual([2, 1, due]);
+    act(() => W(k, 5))();
+    expect(journal.at(-1)).toContain('TaskKey { task: "g" }');
+    expect([gates, keys, k(), timer().due]).toEqual([2, 2, 0, due]);
+    clock.now = 400;
+    act(() => W(other, 3))();
+    expect([gates, keys, timer().due]).toEqual([2, 3, due]);
+    act(() => W(k, 1))();
+    expect([gates, keys, timer().due]).toEqual([2, 4, 1400]);
+  } finally { clock.agent = false; }
 });
 
 test('an ordinary refusal ends the turn, and the next finishes due work before admitting waits', async () => {
@@ -332,5 +365,55 @@ test('drive schedules past-due waited timers after reschedule races and hidden w
       if (originals[i]) { Object.defineProperty(globalThis, names[i], originals[i]); }
       else { delete globalThis[names[i]]; }
     }
+  }
+});
+
+test('advance returns the queued-send refusal line even when recommit logs a later line', async () => {
+  const { sig, data, journal, say, effect, end } = await import('./rt.js');
+  const { mut, M } = await import('./resources.js');
+  const { queues } = await import('./schedule.js');
+  const prevAnswer = data.answer;
+  clock.agent = true;
+  clock.now = 0;
+  clock.timers.length = 0;
+  Mutations.length = 0;
+  const savedJournal = journal.splice(0, journal.length);
+  let resolveFirst;
+  try {
+    data.answer = (source, args) => {
+      if (source === 'sendOp') {
+        if (args[0] === 1) return { promise: new Promise(r => { resolveFirst = r; }) };
+        throw new Refusal('bad queued arg');
+      }
+      return { v: null };
+    };
+    const m = mut('save', sig(null), [], null, 1, false);
+    queues([[]]);
+    // Log a later journal line when the refused queued send's recommit turns pending off.
+    const stop = effect(() => {
+      if (!m.pend()) say('after recommit settled');
+    });
+    try {
+      commit(() => {
+        M(m, 'sendOp', [1]);
+        M(m, 'sendOp', [2]);
+      });
+      // Resolve first send so the queued second send becomes due (`m.next = clock.now`).
+      resolveFirst('ok');
+      await Promise.resolve();
+      await Promise.resolve();
+      const result = advance(0, false);
+      expect(typeof result).toBe('string');
+      expect(result).toContain('save queued send refused: bad queued arg');
+      expect(journal.at(-1)).toContain('after recommit settled');
+    } finally {
+      end(stop);
+    }
+  } finally {
+    data.answer = prevAnswer;
+    Mutations.length = 0;
+    clock.timers.length = 0;
+    clock.agent = false;
+    journal.splice(0, journal.length, ...savedJournal);
   }
 });

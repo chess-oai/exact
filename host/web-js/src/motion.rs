@@ -525,6 +525,15 @@ impl Em<'_> {
                 .map(|b| plan.binding(b))
                 .find(|b| b.kind == kind && b.id == id)
         };
+        let media_rows = plan.media_for(NodesId(i));
+        let is_spring = |b: exact_plan::BindingsRow| match style::literal(plan, plan.code(b.expr)) {
+            Some(v) => v
+                .as_str()
+                .is_some_and(|t| t.to_ascii_lowercase().contains("spring")),
+            // Settled derives, state and resource answers are opaque here;
+            // any computed transition can select a spring (LLP 1047 D2).
+            None => true,
+        };
         let swiped = row.handlers.iter().any(|h| {
             matches!(
                 plan.handler(h).event,
@@ -538,21 +547,114 @@ impl Em<'_> {
                     Some(Value::Bool(false))
                 )
             });
-        let spring = binding(StyleId::Transition as u16, BindingKind::Style).is_some_and(|b| {
-            match style::literal(plan, plan.code(b.expr)) {
-                Some(v) => v
-                    .as_str()
-                    .is_some_and(|t| t.to_ascii_lowercase().contains("spring")),
-                // Settled derives, state and resource answers are opaque here;
-                // any computed transition can select a spring (LLP 1047 D2).
-                None => true,
-            }
-        });
+        let spring = binding(StyleId::Transition as u16, BindingKind::Style).is_some_and(is_spring)
+            || media_rows.iter().any(|m| {
+                m.bindings.iter().map(|b| plan.binding(b)).any(|b| {
+                    b.kind == BindingKind::Style
+                        && b.id == StyleId::Transition as u16
+                        && is_spring(b)
+                })
+            });
         let target = self.transforms.contains(&i);
         // A drag timeline's source: the motion piece resolves the plan's
         // timeline names (motion-glue.js `followTimelines`, LLP 1057.003 D5).
         let source = binding(StyleId::DragTimeline as u16, BindingKind::Style).is_some();
         swiped || indicator || spring || target || source || self.heights.contains(&i)
+    }
+
+    /// Emit a motion target expression for style `id`, folding any `@media`
+    /// width overrides into a width-parameterized closure (`motion.js` calls
+    /// it with `vpW` and watches viewport resizes). Reactive bindings are
+    /// evaluated eagerly outside the width closure so `mo`'s `effect` tracks
+    /// every signal they read.
+    fn motion_expr(
+        &mut self,
+        i: u32,
+        e: &str,
+        id: StyleId,
+        initial: Option<&str>,
+        scope: &Scope,
+    ) -> Result<String, String> {
+        let plan = self.plan;
+        let row = &plan.node(NodesId(i));
+        let base_binding = row
+            .bindings
+            .iter()
+            .map(|b| plan.binding(b))
+            .find(|b| b.kind == BindingKind::Style && b.id == id as u16);
+        let fallback = initial.unwrap_or("undefined");
+        let mut emit_binding =
+            |b: Option<exact_plan::BindingsRow>| -> Result<(String, bool), String> {
+                match b {
+                    None => Ok((fallback.to_string(), true)),
+                    Some(b) => match style::literal(plan, plan.code(b.expr)) {
+                        Some(v) => {
+                            if exact_runner::bridge::unsets(b.id, &v) {
+                                Ok((fallback.to_string(), true))
+                            } else {
+                                Ok((value_js(&v), true))
+                            }
+                        }
+                        None => {
+                            let expr = self.bound(i, e, &b, scope)?;
+                            let code = match initial {
+                                Some(init) => format!("(({expr})()??{init})"),
+                                None => format!("({expr})()"),
+                            };
+                            Ok((code, false))
+                        }
+                    },
+                }
+            };
+        let (base_js, base_lit) = emit_binding(base_binding)?;
+        let overrides: Vec<(String, String, bool)> = {
+            let mut list = Vec::new();
+            for m in plan.media_for(NodesId(i)) {
+                let Some(b) = m
+                    .bindings
+                    .iter()
+                    .map(|b| plan.binding(b))
+                    .find(|b| b.kind == BindingKind::Style && b.id == id as u16)
+                else {
+                    continue;
+                };
+                let (js, lit) = emit_binding(Some(b))?;
+                let cond = media_width_cond(m);
+                list.push((cond, js, lit));
+            }
+            list
+        };
+        if overrides.is_empty() {
+            return Ok(base_js);
+        }
+        let mut params = Vec::new();
+        let mut args = Vec::new();
+        let mut bind_val = |js: String, lit: bool| -> String {
+            if lit {
+                js
+            } else {
+                let p = format!("a{}", params.len());
+                params.push(p.clone());
+                args.push(js);
+                p
+            }
+        };
+        let base_ref = bind_val(base_js, base_lit);
+        let mut body = format!("let v={base_ref};");
+        for (cond, js, lit) in overrides {
+            let val_ref = bind_val(js, lit);
+            let _ = write!(body, "if({cond})v={val_ref};");
+        }
+        body.push_str("return v");
+        if params.is_empty() {
+            Ok(format!("w=>{{{body}}}"))
+        } else {
+            Ok(format!(
+                "(({})=>w=>{{{body}}})({})",
+                params.join(","),
+                args.join(",")
+            ))
+        }
     }
 
     /// A node the motion engine follows (rt.js `mo`, the kernel's motion
@@ -570,6 +672,14 @@ impl Em<'_> {
                 .map(|b| plan.binding(b))
                 .find(|b| b.kind == kind && b.id == id)
         };
+        let media_has = |id: StyleId| {
+            plan.media_for(NodesId(i)).iter().any(|m| {
+                m.bindings
+                    .iter()
+                    .map(|b| plan.binding(b))
+                    .any(|b| b.kind == BindingKind::Style && b.id == id as u16)
+            })
+        };
         self.motion = true;
         let mut values = Vec::new();
         for (id, initial) in [
@@ -580,35 +690,36 @@ impl Em<'_> {
             (StyleId::Transition, "\"\""),
             (StyleId::TranslateVelocity, "null"),
         ] {
-            values.push(match binding(id as u16, BindingKind::Style) {
-                None => initial.to_string(),
-                Some(b) => match style::literal(plan, plan.code(b.expr)) {
-                    Some(v) => value_js(&v),
-                    None => format!("(({})()??{initial})", self.bound(i, e, &b, scope)?),
-                },
-            });
+            values.push(self.motion_expr(i, e, id, Some(initial), scope)?);
         }
         let drag = self.heights.contains(&i);
-        if let Some(height) = binding(StyleId::Height as u16, BindingKind::Style) {
+        let has_height = binding(StyleId::Height as u16, BindingKind::Style).is_some()
+            || media_has(StyleId::Height);
+        if has_height {
             exact_motion::link_transitions();
-            let follows =
-                binding(StyleId::Transition as u16, BindingKind::Style).is_some_and(|b| {
-                    style::literal(plan, plan.code(b.expr)).is_none_or(|v| {
-                        v.as_str()
-                            .and_then(|s| exact_motion::Transitions::parse(s).ok())
-                            .is_some_and(|row| {
-                                row.matching(exact_motion::Property::Height)
-                                    .is_some_and(|t| {
-                                        matches!(t.timing, exact_motion::TimingFunction::Spring(_))
-                                    })
-                            })
+            let height_spring = |b: exact_plan::BindingsRow| {
+                style::literal(plan, plan.code(b.expr)).is_none_or(|v| {
+                    v.as_str()
+                        .and_then(|s| exact_motion::Transitions::parse(s).ok())
+                        .is_some_and(|row| {
+                            row.matching(exact_motion::Property::Height)
+                                .is_some_and(|t| {
+                                    matches!(t.timing, exact_motion::TimingFunction::Spring(_))
+                                })
+                        })
+                })
+            };
+            let follows = binding(StyleId::Transition as u16, BindingKind::Style)
+                .is_some_and(height_spring)
+                || plan.media_for(NodesId(i)).iter().any(|m| {
+                    m.bindings.iter().map(|b| plan.binding(b)).any(|b| {
+                        b.kind == BindingKind::Style
+                            && b.id == StyleId::Transition as u16
+                            && height_spring(b)
                     })
                 });
             if follows || drag {
-                values.push(match style::literal(plan, plan.code(height.expr)) {
-                    Some(v) => value_js(&v),
-                    None => format!("({})()", self.bound(i, e, &height, scope)?),
-                });
+                values.push(self.motion_expr(i, e, StyleId::Height, None, scope)?);
                 if drag {
                     values.push(if follows { "\"both\"" } else { "\"drag\"" }.into());
                 }
@@ -672,6 +783,32 @@ impl Em<'_> {
     }
 }
 
+/// JS width predicate matching `MediaRow::matches(w)` (`plan/src/media.rs`).
+fn media_width_cond(m: &exact_plan::MediaRow) -> String {
+    let mut parts = Vec::new();
+    if m.flags & exact_plan::MEDIA_HAS_MIN != 0 {
+        let op = if m.flags & exact_plan::MEDIA_MIN_INCLUSIVE != 0 {
+            ">="
+        } else {
+            ">"
+        };
+        parts.push(format!("w{op}{}", value_js(&Value::Number(m.min_px))));
+    }
+    if m.flags & exact_plan::MEDIA_HAS_MAX != 0 {
+        let op = if m.flags & exact_plan::MEDIA_MAX_INCLUSIVE != 0 {
+            "<="
+        } else {
+            "<"
+        };
+        parts.push(format!("w{op}{}", value_js(&Value::Number(m.max_px))));
+    }
+    if parts.is_empty() {
+        "1".into()
+    } else {
+        parts.join("&&")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -718,5 +855,46 @@ mod tests {
             let emitted = crate::emit::emit(&plan, false, false).unwrap();
             assert_eq!(emitted.motion, motion, "{declarations}{transition}");
         }
+    }
+
+    #[test]
+    fn media_translate_overrides_reach_spring_targets() {
+        let plan = contract::compile(
+            r#"component App
+  view
+    view translate="20px 0px" transition="translate -exact-spring(180, 20, 1)"
+      @media (min-width: 600px)
+        translate="120px 0px"
+"#,
+        )
+        .unwrap();
+        let emitted = crate::emit::emit(&plan, false, false).unwrap();
+        assert!(emitted.motion);
+        assert!(
+            emitted.js.contains("w>=600") && emitted.js.contains("\"120px 0px\""),
+            "expected width media override in mo() target:\n{}",
+            emitted.js
+        );
+    }
+
+    #[test]
+    fn media_spring_transition_registers_motion_node() {
+        let plan = contract::compile(
+            r#"component App
+  view
+    view translate="0px 0px"
+      @media (min-width: 600px)
+        translate="80px 0px"
+        transition="translate -exact-spring(180, 20, 1)"
+"#,
+        )
+        .unwrap();
+        let emitted = crate::emit::emit(&plan, false, false).unwrap();
+        assert!(emitted.motion);
+        assert!(
+            emitted.js.contains("w>=600") && emitted.js.contains("\"80px 0px\""),
+            "expected media spring and translate override in mo():\n{}",
+            emitted.js
+        );
     }
 }

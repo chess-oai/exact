@@ -19,6 +19,58 @@ pub(crate) fn low(c: u16) -> bool {
     (0xDC00..0xE000).contains(&c)
 }
 
+/// Move an offset off the interior of a UTF-16 surrogate pair.
+pub(crate) fn off_surrogate(source: &[u16], p: u32) -> u32 {
+    let len = source.len() as u32;
+    let p = p.min(len);
+    if p > 0 && p < len && high(source[p as usize - 1]) && low(source[p as usize]) {
+        p + 1
+    } else {
+        p
+    }
+}
+
+/// Clamp a range to `source` without splitting any UTF-16 surrogate pair: a
+/// caret mid-pair advances past it, while a range expands outward over it.
+pub(crate) fn clamp_range(source: &[u16], (a, b): (u32, u32)) -> (u32, u32) {
+    let len = source.len() as u32;
+    let (mut lo, mut hi) = (a.min(b).min(len), a.max(b).min(len));
+    if lo == hi {
+        let p = off_surrogate(source, lo);
+        return (p, p);
+    }
+    if lo > 0 && lo < len && high(source[lo as usize - 1]) && low(source[lo as usize]) {
+        lo -= 1;
+    }
+    if hi > 0 && hi < len && high(source[hi as usize - 1]) && low(source[hi as usize]) {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
+/// Common prefix and suffix lengths of `old` and `new` without splitting
+/// UTF-16 surrogate pairs.
+pub(crate) fn diff_edges(old: &[u16], new: &[u16]) -> (usize, usize) {
+    let mut pre = 0;
+    while pre < old.len() && pre < new.len() && old[pre] == new[pre] {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < old.len() - pre
+        && suf < new.len() - pre
+        && old[old.len() - 1 - suf] == new[new.len() - 1 - suf]
+    {
+        suf += 1;
+    }
+    if pre > 0 && high(old[pre - 1]) {
+        pre -= 1;
+    }
+    if suf > 0 && low(old[old.len() - suf]) {
+        suf -= 1;
+    }
+    (pre, suf)
+}
+
 /// The source as the editor keeps it: unpaired surrogates become U+FFFD, so an
 /// offset means the same code unit here and in the UTF-8 the styler reads, and
 /// `\r\n` or a lone `\r` becomes `\n`, as a browser's textarea value does.
@@ -110,4 +162,12 @@ impl Map {
         }
         (i64::from(p) + delta).max(0) as u32
     }
+}
+
+/// The length of `text` without trailing white space.
+pub(crate) fn trimmed(text: &[u16]) -> usize {
+    let s = utf8(text);
+    s.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+        .encode_utf16()
+        .count()
 }

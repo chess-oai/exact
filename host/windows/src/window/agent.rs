@@ -281,6 +281,7 @@ mod tests {
         );
         let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
         assert_eq!(parsed["head"]["title"], "•••");
+        assert_eq!(parsed["device"]["fullscreen"], false);
         assert_eq!(parsed["windows"], json!([{"fullScreen": false}]));
 
         assert_eq!(
@@ -288,7 +289,8 @@ mod tests {
                 (1920., 1080.),
                 1.0,
                 exact_runner::viewport::DisplayMode::Fullscreen,
-                None
+                true,
+                None,
             ),
             None
         );
@@ -298,12 +300,14 @@ mod tests {
             "windowed full-screen state leaked live password: {reply}"
         );
         let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(parsed["device"]["fullscreen"], true);
         assert_eq!(parsed["windows"], json!([{"fullScreen": true}]));
 
         // Agent state reports the window owner's observed bit even when Contract's published
         // display mode disagreed after a double failure.
         let reply = answer_window(&mut p, r#"{"op":"state"}"#, 1.0, false);
         let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(parsed["device"]["fullscreen"], true);
         assert_eq!(parsed["windows"], json!([{"fullScreen": false}]));
     }
 

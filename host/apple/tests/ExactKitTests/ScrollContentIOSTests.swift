@@ -183,5 +183,86 @@ final class ScrollContentIOSTests: XCTestCase {
         XCTAssertEqual(scroll.contentOffset.y + node.scrollTopInset(scroll), -600, accuracy: 0.5)
         XCTAssertEqual(scroll.contentOffset.y, 900, accuracy: 0.5)
     }
+
+    /// An RTL horizontal strip keeps its start (CSS scrollLeft == 0) when a fold changes a right or
+    /// left UIKit side band before Exact's layout batch updates `contentOrigin.x`, and preserves
+    /// non-zero scroll positions away from the start.
+    func testRtlStripStaysAtStartAcrossSideBandChangesBeforeLayout() throws {
+        let vc = UIViewController()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 951, height: 300))
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let p = Presenter()
+        vc.view.addSubview(p.viewport)
+        p.viewport.frame = vc.view.bounds
+        defer { p.reset() }
+
+        // Start with a 320pt right side band: W=951, iR=320, port=631, content=1200, shift=569.
+        vc.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 320)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["overflow_x": "auto", "direction": "rtl"]],
+            ["op": "create", "id": 2, "kind": "view"],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 951.0, "h": 200.0],
+            ["op": "frame", "id": 2, "x": 431.0, "y": 0.0, "w": 200.0, "h": 200.0],
+            ["op": "content", "id": 1, "x": -569.0, "y": 0.0, "w": 1200.0, "h": 200.0],
+        ]))
+        let node = try XCTUnwrap(p.views[1]), scroll = try XCTUnwrap(node.scroll)
+        scroll.contentInsetAdjustmentBehavior = .always
+        vc.view.layoutIfNeeded()
+        scroll.contentOffset.x = 569
+        scroll.judgeEnd(settledNow: true)
+        XCTAssertEqual(scroll.adjustedContentInset.right, 320, accuracy: 0.5)
+        XCTAssertEqual(scroll.contentOffset.x + node.scrollLeftInset(scroll), 0, accuracy: 0.5)
+
+        // 1. Right band shrinks 320 -> 84 BEFORE Exact's batch: UIKit clamps offset 569 -> 333.
+        vc.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 84)
+        vc.view.layoutIfNeeded()
+        XCTAssertEqual(scroll.adjustedContentInset.right, 84, accuracy: 0.5)
+        XCTAssertEqual(scroll.contentOffset.x, 333, accuracy: 0.5)
+        XCTAssertEqual(scroll.contentOffset.x + node.scrollLeftInset(scroll), 0, accuracy: 0.5,
+                       "shrinking right band before batch must still read CSS scrollLeft == 0, not -236")
+        p.apply(wireBatch([["op": "content", "id": 1, "x": -333.0, "y": 0.0, "w": 1200.0, "h": 200.0]]))
+        XCTAssertEqual(scroll.contentOffset.x, 333, accuracy: 0.5, "strip stays at its start after batch")
+        XCTAssertEqual(scroll.contentOffset.x + node.scrollLeftInset(scroll), 0, accuracy: 0.5)
+
+        // 2. Right band grows back 84 -> 320 BEFORE Exact's batch: resting start stays pinned to 569.
+        vc.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 320)
+        vc.view.layoutIfNeeded()
+        XCTAssertEqual(scroll.contentOffset.x, 569, accuracy: 0.5, "growing right band keeps resting RTL strip at start")
+        XCTAssertEqual(scroll.contentOffset.x + node.scrollLeftInset(scroll), 0, accuracy: 0.5)
+        p.apply(wireBatch([["op": "content", "id": 1, "x": -569.0, "y": 0.0, "w": 1200.0, "h": 200.0]]))
+        XCTAssertEqual(scroll.contentOffset.x, 569, accuracy: 0.5)
+
+        // 3. Left band 320 -> 0 BEFORE Exact's batch (W=951, iL=320, iR=0, port=631, shift=569, start=249).
+        vc.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 320, bottom: 0, right: 0)
+        vc.view.layoutIfNeeded()
+        scroll.contentOffset.x = 249
+        scroll.judgeEnd(settledNow: true)
+        XCTAssertEqual(scroll.adjustedContentInset.left, 320, accuracy: 0.5)
+        XCTAssertEqual(scroll.contentOffset.x + node.scrollLeftInset(scroll), 0, accuracy: 0.5)
+        vc.additionalSafeAreaInsets = .zero
+        vc.view.layoutIfNeeded()
+        XCTAssertEqual(scroll.contentOffset.x, 249, accuracy: 0.5)
+        XCTAssertEqual(scroll.contentOffset.x + node.scrollLeftInset(scroll), 0, accuracy: 0.5,
+                       "shrinking left band before batch must still read CSS scrollLeft == 0, not -320")
+        p.apply(wireBatch([["op": "content", "id": 1, "x": -249.0, "y": 0.0, "w": 1200.0, "h": 200.0]]))
+        XCTAssertEqual(scroll.contentOffset.x, 249, accuracy: 0.5)
+
+        // 4. Scrolled away from start (-100) keeps -100 across left band change.
+        vc.additionalSafeAreaInsets = UIEdgeInsets(top: 0, left: 320, bottom: 0, right: 0)
+        vc.view.layoutIfNeeded()
+        p.apply(wireBatch([["op": "content", "id": 1, "x": -569.0, "y": 0.0, "w": 1200.0, "h": 200.0]]))
+        scroll.contentOffset.x = 149 // 249 - 100 -> CSS scrollLeft = -100
+        scroll.judgeEnd(settledNow: true)
+        XCTAssertEqual(scroll.contentOffset.x + node.scrollLeftInset(scroll), -100, accuracy: 0.5)
+        vc.additionalSafeAreaInsets = .zero
+        vc.view.layoutIfNeeded()
+        XCTAssertEqual(scroll.contentOffset.x + node.scrollLeftInset(scroll), -100, accuracy: 0.5)
+        p.apply(wireBatch([["op": "content", "id": 1, "x": -249.0, "y": 0.0, "w": 1200.0, "h": 200.0]]))
+        XCTAssertEqual(scroll.contentOffset.x, 149, accuracy: 0.5)
+    }
 }
 #endif

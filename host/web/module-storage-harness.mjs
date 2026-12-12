@@ -151,6 +151,7 @@ ${top}`);
     const request = (op, source, extra = {}) => ({ op, id: realm.id, target: source, source, args: [], store: [['recovery-owner', source], ...captured.runnerStore], grants: names, ...extra });
     return {
       done, door: () => captured.door, aborted: () => glue.call({ op: 'aborted', id: realm.id }).tickets,
+      journal: () => glue.call({ op: 'journal', id: realm.id }).lines,
       ask: source => glue.run(glue.call(request('answer', source)).continuation),
       askWithDeliver: (source, deliver) => glue.run(glue.call(request('answer', source)).continuation, deliver),
       resume: (source, response = { status: 200, headers: [], body: 'fresh' }) => glue.run(glue.call(request('resume', source, { outcome: { response } })).continuation),

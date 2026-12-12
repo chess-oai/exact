@@ -645,6 +645,11 @@ fn explicit_clears_preserve_special_host_row_contracts() {
         ),
         (BackdropColor, "--exact-backdrop-color:initial;", false),
         (
+            BackdropPartFilter,
+            "--exact-backdrop-filter:initial;",
+            false,
+        ),
+        (
             TintColor,
             "--exact-tint:var(--exact-symbol, var(--exact-accent, AccentColor));",
             false,

@@ -7,6 +7,7 @@ import { availableParallelism, homedir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { appleAssets, appleAssetCatalogInventory, rasterIconAssets, iosAssets, plistFile } from './assets.mjs';
 import { simulators } from './devices.mjs';
+import { appleRustLinkArgs, appleXcodeLinkSetting } from './link.mjs';
 import { encodePng } from '../../scripts/png.mjs';
 
 const read = (cmd, args, opts = {}) => spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, ...opts });
@@ -46,7 +47,7 @@ export async function buildTestArms({ root, pkg, armDir, ios, triple, only, env,
   const arm = (name, sources, frameworks, out = resolve(armDir, `lib${name}.dylib`)) => (runApple('xcrun', ['--sdk', sdk, 'swiftc', '-parse-as-library', '-emit-library', '-O', '-module-name', name,
     '-module-cache-path', resolve(armDir, 'cache'), ...sources, ...frameworks.flatMap(f => ['-framework', f]), '-target', triple, '-o', out]), out);
   const named = ios ? 'TEST_RUNNER_' : '';
-  if (!only || ['PackageRegistrationsTests', 'PackageContextTests', 'ModuleAssetTests'].some(c => only.includes(c))) env[`${named}EXACT_PACKAGE_REGISTRATION_MODULE`] = await packageRegistrationFixture(root, resolve(armDir, 'registration'), sdk, triple, runApple);
+  if (!only || ['PackageRegistrationsTests', 'PackageContextTests', 'ModuleAssetTests', 'TabLifetimeEdgeIOSTests'].some(c => only.includes(c))) env[`${named}EXACT_PACKAGE_REGISTRATION_MODULE`] = await packageRegistrationFixture(root, resolve(armDir, 'registration'), sdk, triple, runApple);
   env[`${named}EXACT_WIDGET_RELOAD_TEST`] = arm('WidgetReloadTest', [resolve(pkg, 'tests/ExactKitTests/WidgetContainerTests.swift'), '-D', 'EXACT_TEST_WIDGET_RELOAD'], ['Foundation']);
   env[`${named}EXACT_VIDEO_DYLIB`] = arm('ExactVideoArm', ['VideoArm.swift', 'NowPlaying.swift', 'PictureInPicture.swift', 'VideoBackgroundPlayback.swift'].map(f => resolve(root, 'host/apple/videoarm', f)), ['AVKit', 'MediaPlayer']);
   if (!ios) env.EXACT_MIDI_DYLIB = arm('ExactMIDIArm', [resolve(root, 'host/apple/midiarm/MIDIArm.swift'), '-import-objc-header', resolve(root, 'host/apple/midiarm/midi_ring.h')], ['CoreMIDI']); // MIDITests' loopback
@@ -115,13 +116,17 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   contract([resolve(root, 'host/apple/tests/fixtures/body-leading.contract'), '-o', env[`${prefix}_BODY_LEADING_PLAN`] = resolve(dir, 'body-leading.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/keyboard-geometry.contract'), '-o', env[`${prefix}_KEYBOARD_GEOMETRY_PLAN`] = resolve(dir, 'keyboard-geometry.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/drag-wire.contract'), '-o', env[`${prefix}_DRAG_WIRE_PLAN`] = resolve(dir, 'drag-wire.plan')]);
+  contract([resolve(root, 'host/apple/tests/fixtures/visibility-motion.contract'), '-o', env[`${prefix}_VISIBILITY_MOTION_PLAN`] = resolve(dir, 'visibility-motion.plan')]);
   if (prefix === 'TEST_RUNNER_EXACT') {
     contract([resolve(root, 'host/apple/tests/fixtures/media-cover.contract'), '-o', env[`${prefix}_MEDIA_COVER_PLAN`] = resolve(dir, 'media-cover.plan')]);
     contract([resolve(root, 'host/apple/tests/fixtures/header-family.contract'), '-o', env[`${prefix}_HEADER_FAMILY_PLAN`] = resolve(dir, 'header-family.plan')]);
     contract([resolve(root, 'host/apple/tests/fixtures/header-family-hatch.contract'), '-o', env[`${prefix}_HEADER_FAMILY_HATCH_PLAN`] = resolve(dir, 'header-family-hatch.plan')]);
     contract([resolve(root, 'host/apple/tests/fixtures/bar-item-weight.contract'), '-o', env[`${prefix}_BAR_ITEM_WEIGHT_PLAN`] = resolve(dir, 'bar-item-weight.plan')]);
+    contract([resolve(root, 'host/apple/tests/fixtures/bar-authored-face.contract'), '-o', env[`${prefix}_BAR_AUTHORED_FACE_PLAN`] = resolve(dir, 'bar-authored-face.plan')]);
     contract([resolve(root, 'host/apple/tests/fixtures/sidebar-footer-scroll.contract'), '-o', env[`${prefix}_SIDEBAR_FOOTER_SCROLL_PLAN`] = resolve(dir, 'sidebar-footer-scroll.plan')]);
     contract([resolve(root, 'host/apple/tests/fixtures/leaf-visibility.contract'), '-o', env[`${prefix}_LEAF_VISIBILITY_PLAN`] = resolve(dir, 'leaf-visibility.plan')]);
+    contract([resolve(root, 'host/apple/tests/fixtures/fullscreen-flight.contract'), '-o', env[`${prefix}_FULLSCREEN_FLIGHT_PLAN`] = resolve(dir, 'fullscreen-flight.plan')]);
+    contract([resolve(root, 'host/apple/tests/fixtures/title-glass-pill.contract'), '-o', env[`${prefix}_TITLE_GLASS_PILL_PLAN`] = resolve(dir, 'title-glass-pill.plan')]);
     // LaunchColorIOSTests reads the build's XML and compiled catalogue as an app bundle.
     const fixtures = env[`${prefix}_LAUNCH_COLOR_FIXTURES`] = resolve(dir, 'launch-colors');
     for (const [name, manifest] of [
@@ -159,6 +164,7 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   contract([resolve(root, 'host/apple/tests/fixtures/quiet-edge.contract'), '-o', env[`${prefix}_QUIET_EDGE_PLAN`] = resolve(dir, 'quiet-edge.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/scroll-facts.contract'), '-o', env[`${prefix}_SCROLL_FACTS_PLAN`] = resolve(dir, 'scroll-facts.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/sheet-scroll.contract'), '-o', env[`${prefix}_SHEET_SCROLL_PLAN`] = resolve(dir, 'sheet-scroll.plan')]);
+  contract([resolve(root, 'host/apple/tests/fixtures/sheet-press.contract'), '-o', env[`${prefix}_SHEET_PRESS_PLAN`] = resolve(dir, 'sheet-press.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/scroll-clock.contract'), '-o', env[`${prefix}_SCROLL_CLOCK_PLAN`] = resolve(dir, 'scroll-clock.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/scroll-snap.contract'), '-o', env[`${prefix}_SCROLL_SNAP_PLAN`] = resolve(dir, 'scroll-snap.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/fixed-page.contract'), '-o', env[`${prefix}_FIXED_PAGE_PLAN`] = resolve(dir, 'fixed-page.plan')]);
@@ -204,6 +210,10 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   const sidebar = resolve(dir, 'split-sidebar.contract');
   writeFileSync(sidebar, readFileSync(resolve(root, 'scripts/fixtures/split-back.contract'), 'utf8').replace('listStyle="inset-grouped"', 'listStyle="sidebar"'));
   contract([sidebar, '-o', env[`${prefix}_SPLIT_SIDEBAR_PLAN`] = resolve(dir, 'split-sidebar.plan')]);
+  // SplitIOSTests' app-named launch: split-back with a `launch=` that names book a (LLP 1038 D5).
+  const named = resolve(dir, 'split-launch.contract');
+  writeFileSync(named, readFileSync(resolve(root, 'scripts/fixtures/split-back.contract'), 'utf8').replace('routes nav\n', 'routes nav launch=("/book/a")\n'));
+  contract([named, '-o', env[`${prefix}_SPLIT_LAUNCH_PLAN`] = resolve(dir, 'split-launch.plan')]);
   // SplitSidebarIOSTests' written ground: split-ground's directory with a background its author wrote (LLP 1127 D3).
   const written = resolve(dir, 'split-ground-written.contract');
   writeFileSync(written, readFileSync(resolve(root, 'scripts/fixtures/split-ground.contract'), 'utf8').replace('list testId="books" appearance="auto"', 'list testId="books" appearance="auto" background-color="light-dark(#fff8e1, #3e2723)"'));
@@ -260,6 +270,7 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
     ['control-bars', 'CONTROL_BARS'],
     ['cover-tabs', 'COVER_TABS'],
     ['cover-barless-top', 'COVER_BARLESS_TOP'],
+    ['side-band-range', 'SIDE_BAND_RANGE'],
     ['root-tabs-order', 'ROOT_TABS_ORDER'],
     ['layout-insert', 'LAYOUT_INSERT'],
     ['search-scope', 'SEARCH_SCOPE'],
@@ -273,6 +284,8 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
     ['prevent-focus', 'PREVENT_FOCUS'],
     ['accent-bars', 'ACCENT_BARS'],
     ['accent-tabs', 'ACCENT_TABS'],
+    ['tab-faces', 'TAB_FACES'],
+    ['tab-selected-images', 'TAB_SELECTED_IMAGES'],
     ['search-tabs', 'SEARCH_TABS'],
     ['beside-routes', 'BESIDE_ROUTES'],
     ['bar-insets', 'BAR_INSETS'],
@@ -300,10 +313,13 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
     ['split-grid', 'SPLIT_GRID'],
     ['split-ground', 'SPLIT_GROUND'],
     ['search-levels', 'SEARCH_LEVELS'],
+    ['visible-range', 'VISIBLE_RANGE'],
   ];
   for (const [name, key] of fixtures) {
     contract([resolve(root, `scripts/fixtures/${name}.contract`), '-o', env[`${prefix}_${key}_PLAN`] = resolve(dir, `${name}.plan`)]);
   }
+  // SplitTabsIOSTests' paired split inside a tab beside a plain tab.
+  contract([resolve(root, 'host/apple/tests/fixtures/split-paired-tabs.contract'), '-o', env[`${prefix}_SPLIT_PAIRED_TABS_PLAN`] = resolve(dir, 'split-paired-tabs.plan')]);
   // NamedWindowsTests' links that name a window (LLP 1030.004).
   contract([resolve(root, 'host/apple/tests/fixtures/named-windows.contract'), '-o', env[`${prefix}_NAMED_WINDOWS_PLAN`] = resolve(dir, 'named-windows.plan')]);
   // GroupedRowMarginsIOSTests' custom rows at three list appearances.
@@ -311,6 +327,8 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   contract([resolve(root, 'host/apple/tests/fixtures/sticky-transition.contract'), '-o', env[`${prefix}_STICKY_TRANSITION_PLAN`] = resolve(dir, 'sticky-transition.plan')]);
   // KeyboardDismissIOSTests' bar field: a route's search over a scroller a finger drags (LLP 1123 D7).
   contract([resolve(root, 'host/apple/tests/fixtures/bar-field-drag.contract'), '-o', env[`${prefix}_BAR_FIELD_DRAG_PLAN`] = resolve(dir, 'bar-field-drag.plan')]);
+  // ScrollAnchoringIOSTests' page whose picture the keys shorten (LLP 1123 D3, D7).
+  contract([resolve(root, 'host/apple/tests/fixtures/keys-anchor.contract'), '-o', env[`${prefix}_KEYS_ANCHOR_PLAN`] = resolve(dir, 'keys-anchor.plan')]);
   // KeyboardDismissIOSTests' box that stops scrolling under a finger (LLP 1115.000 D9.1).
   contract([resolve(root, 'host/apple/tests/fixtures/drop-scroller.contract'), '-o', env[`${prefix}_DROP_SCROLLER_PLAN`] = resolve(dir, 'drop-scroller.plan')]);
   // DiscreteSwipeTests': `swipe` on a bar with a field and inside an inert node.
@@ -329,6 +347,8 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   contract([resolve(root, 'host/apple/tests/fixtures/header-search-draft.contract'), '-o', env[`${prefix}_HEADER_SEARCH_DRAFT_PLAN`] = resolve(dir, 'header-search-draft.plan')]);
   // CollectionRideIOSTests' first edit after a list settles on UIKit's reports (LLP 1010 §6.12).
   contract([resolve(root, 'host/apple/tests/fixtures/list-first-edit.contract'), '-o', env[`${prefix}_LIST_FIRST_EDIT_PLAN`] = resolve(dir, 'list-first-edit.plan')]);
+  // ChangeBeforeFrameIOSTests': rows that mount with an instant keyed reveal due (LLP 1092 D14).
+  contract([resolve(root, 'host/apple/tests/fixtures/change-before-frame.contract'), '-o', env[`${prefix}_CHANGE_BEFORE_FRAME_PLAN`] = resolve(dir, 'change-before-frame.plan')]);
   // ListOpensAtEndIOSTests': 31 tall mixed rows opening at end with reachstart (#2286).
   contract([resolve(root, 'host/apple/tests/fixtures/list-opens-at-end.contract'), '-o', env[`${prefix}_LIST_OPENS_AT_END_PLAN`] = resolve(dir, 'list-opens-at-end.plan')]);
   // PushedBarlessRouteIOSTests': pushed barless route with navigationScroll (#2300).
@@ -347,10 +367,13 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   contract([resolve(root, 'host/apple/tests/fixtures/scroll-timelines.contract'), '-o', env[`${prefix}_SCROLL_TIMELINES_PLAN`] = resolve(dir, 'scroll-timelines.plan')]);
   // AgentStickyReveal{Mac,IOS}Tests': rows under a sticky header and dock.
   contract([resolve(root, 'host/apple/tests/fixtures/sticky-tap.contract'), '-o', env[`${prefix}_STICKY_TAP_PLAN`] = resolve(dir, 'sticky-tap.plan')]);
+  // DisplayIOSTests': `exactViewport().fullscreen` and `.displayMode` reader (LLP 1039 D7).
+  contract([resolve(root, 'host/apple/tests/fixtures/viewport-fullscreen.contract'), '-o', env[`${prefix}_VIEWPORT_FULLSCREEN_PLAN`] = resolve(dir, 'viewport-fullscreen.plan')]);
   // AgentCheckAppearanceIOSTests': dynamic text colours with CSS transitions under dark `check`.
   contract([resolve(root, 'host/apple/tests/fixtures/check-dark-transition.contract'), '-o', env[`${prefix}_CHECK_DARK_TRANSITION_PLAN`] = resolve(dir, 'check-dark-transition.plan')]);
   // GroupedCustomHeadersIOSTests': section headers of an avatar beside a name.
   contract([resolve(root, 'host/web-js/conformance/grouped-settings.contract'), '-o', env[`${prefix}_GROUPED_SETTINGS_PLAN`] = resolve(dir, 'grouped-settings.plan')]);
+  contract([resolve(root, 'host/apple/tests/fixtures/grouped-reorder-grip.contract'), '-o', env[`${prefix}_GROUPED_REORDER_GRIP_PLAN`] = resolve(dir, 'grouped-reorder-grip.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/grouped-header.contract'), '-o', env[`${prefix}_GROUPED_HEADER_PLAN`] = resolve(dir, 'grouped-header.plan')]);
   // RestartListIOSTests': a restart over a route whose bar covers a virtualized list.
   contract([resolve(root, 'host/apple/tests/fixtures/restart-list.contract'), '-o', env[`${prefix}_RESTART_LIST_PLAN`] = resolve(dir, 'restart-list.plan')]);
@@ -400,6 +423,7 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   contract([resolve(root, 'host/apple/tests/fixtures/bar-share.contract'), '-o', env[`${prefix}_BAR_SHARE_PLAN`] = resolve(dir, 'bar-share.plan')]);
   // AgentBarPointerIOSTests': a header of more buttons than an iPad's bar places.
   contract([resolve(root, 'host/apple/tests/fixtures/bar-overflow.contract'), '-o', env[`${prefix}_BAR_OVERFLOW_PLAN`] = resolve(dir, 'bar-overflow.plan')]);
+  contract([resolve(root, 'host/apple/tests/fixtures/bar-overflow-face.contract'), '-o', env[`${prefix}_BAR_OVERFLOW_FACE_PLAN`] = resolve(dir, 'bar-overflow-face.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/bar-hosted.contract'), '-o', env[`${prefix}_BAR_HOSTED_PLAN`] = resolve(dir, 'bar-hosted.plan')]);
   // NavigationBarIOSTests': a header's title drawn as a face, in an ink per scheme.
   contract([resolve(root, 'host/apple/tests/fixtures/bar-face-scheme.contract'), '-o', env[`${prefix}_BAR_FACE_SCHEME_PLAN`] = resolve(dir, 'bar-face-scheme.plan')]);
@@ -412,12 +436,17 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   contract([backFontSplit, '-o', env[`${prefix}_BACK_FONT_SPLIT_PLAN`] = resolve(dir, 'back-font-split.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/split-back-guard.contract'), '-o', env[`${prefix}_SPLIT_BACK_GUARD_PLAN`] = resolve(dir, 'split-back-guard.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/split-placeholder.contract'), '-o', env[`${prefix}_SPLIT_PLACEHOLDER_PLAN`] = resolve(dir, 'split-placeholder.plan')]);
+  contract([resolve(root, 'host/apple/tests/fixtures/split-triple.contract'), '-o', env[`${prefix}_SPLIT_TRIPLE_PLAN`] = resolve(dir, 'split-triple.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/dialog-sheet-reads.contract'), '-o', env[`${prefix}_DIALOG_SHEET_READS_PLAN`] = resolve(dir, 'dialog-sheet-reads.plan')]);
+  // ConfirmationAlertIOSTests': two confirmations that share a computed id.
+  contract([resolve(root, 'host/apple/tests/fixtures/shared-dialog-id.contract'), '-o', env[`${prefix}_SHARED_DIALOG_ID_PLAN`] = resolve(dir, 'shared-dialog-id.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/route-backdrop.contract'), '-o', env[`${prefix}_ROUTE_BACKDROP_PLAN`] = resolve(dir, 'route-backdrop.plan')]);
   // RouteAllocationIOSTests': a route's controller allocation and vertical bar (LLP 1123 D4).
   contract([resolve(root, 'host/apple/tests/fixtures/route-allocation.contract'), '-o', env[`${prefix}_ROUTE_ALLOCATION_PLAN`] = resolve(dir, 'route-allocation.plan')]);
   // AspectFitIOSTests': a first root fitted to the window's aspect-fit guide (LLP 1123 D16).
   contract([resolve(root, 'host/apple/tests/fixtures/aspect-fit.contract'), '-o', env[`${prefix}_ASPECT_FIT_PLAN`] = resolve(dir, 'aspect-fit.plan')]);
+  // RasterRevealIOSTests': one picture on screen at the first boot (LLP 1011 §4).
+  contract([resolve(root, 'host/apple/tests/fixtures/first-show.contract'), '-o', env[`${prefix}_FIRST_SHOW_PLAN`] = resolve(dir, 'first-show.plan')]);
   // SegmentedSizeIOSTests' tablists: one drawn as UIKit's segmented control, one kept as authored.
   contract([resolve(root, 'host/apple/tests/fixtures/segmented-first-layout.contract'), '-o', env[`${prefix}_SEGMENTED_FIRST_LAYOUT_PLAN`] = resolve(dir, 'segmented-first-layout.plan')]);
   // PopoverRouteIOSTests': a route presented as a popover anchored to a button (LLP 1123 D7).
@@ -429,6 +458,8 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   contract([resolve(root, 'host/apple/tests/fixtures/fitted-sheet-owner.contract'), '-o', env[`${prefix}_FITTED_SHEET_OWNER_PLAN`] = resolve(dir, 'fitted-sheet-owner.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/keyboard-toolbar.contract'), '-o', env[`${prefix}_KEYBOARD_TOOLBAR_PLAN`] = resolve(dir, 'keyboard-toolbar.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/keyboard-toolbar-short.contract'), '-o', env[`${prefix}_KEYBOARD_TOOLBAR_SHORT_PLAN`] = resolve(dir, 'keyboard-toolbar-short.plan')]);
+  // ScrollMetrics{Mac,IOS}Tests': scrollMetrics(id) across scrollports, virtualized lists and non-scrollports (#2785).
+  contract([resolve(root, 'host/apple/tests/fixtures/scroll-metrics.contract'), '-o', env[`${prefix}_SCROLL_METRICS_PLAN`] = resolve(dir, 'scroll-metrics.plan')]);
   // PushedNoticeIOSTests': a pushed route whose row above navigationScroll mounts mid-push (#2055).
   contract([resolve(root, 'host/apple/tests/fixtures/pushed-notice.contract'), '-o', env[`${prefix}_PUSHED_NOTICE_PLAN`] = resolve(dir, 'pushed-notice.plan')]);
   // PlatformDefaultsIOSTests': Next fields whose submit moves the focus through the runner.
@@ -438,6 +469,7 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   contract([resolve(root, 'host/apple/tests/fixtures/progress-contexts.contract'), '-o', env[`${prefix}_PROGRESS_CONTEXTS_PLAN`] = resolve(dir, 'progress-contexts.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/agent-unmounted.contract'), '-o', env[`${prefix}_AGENT_UNMOUNTED_PLAN`] = resolve(dir, 'agent-unmounted.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/agent-layout-swap.contract'), '-o', env[`${prefix}_AGENT_LAYOUT_SWAP_PLAN`] = resolve(dir, 'agent-layout-swap.plan')]);
+  contract([resolve(root, 'host/apple/tests/fixtures/agent-held-motion.contract'), '-o', env[`${prefix}_AGENT_HELD_MOTION_PLAN`] = resolve(dir, 'agent-held-motion.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/agent-password-state.contract'), '-o', env[`${prefix}_AGENT_PASSWORD_STATE_PLAN`] = resolve(dir, 'agent-password-state.plan')]);
   const perspectiveBehind = resolve(root, 'host/apple/tests/fixtures/agent-perspective-behind.contract');
   contract([perspectiveBehind, '-o', env[`${prefix}_AGENT_PERSPECTIVE_BEHIND_PLAN`] = resolve(dir, 'agent-perspective-behind.plan')]);
@@ -453,6 +485,48 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
   // PositionAreaRegionIOSTests' pages: Chrome's position-area table, and mirrored.
   contract([resolve(root, 'host/apple/tests/fixtures/position-area-region.contract'), '-o', env[`${prefix}_POSITION_AREA_PLAN`] = resolve(dir, 'position-area-region.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/position-area-region-rtl.contract'), '-o', env[`${prefix}_POSITION_AREA_RTL_PLAN`] = resolve(dir, 'position-area-region-rtl.plan')]);
+  // PopoverAnchorInset{Mac,IOS}Tests: Chromium 159's popover block anchor() table + lifecycle/inline/RTL pages.
+  const anchorJsonPath = resolve(root, 'host/web/tests/fixtures/popover-anchor-inset.json');
+  env[`${prefix}_ANCHOR_INSET_JSON`] = anchorJsonPath;
+  const anchorTable = JSON.parse(readFileSync(anchorJsonPath, 'utf8'));
+  const anchorTableSrc = [
+    'component App',
+    '  action open(n: string)',
+    '    showPopover(`card-${n}`, source=`source-${n}`)',
+    '  action close(n: string)',
+    '    hidePopover(`card-${n}`)',
+    '  view',
+    '    main height="100%"',
+    '      scroll testId="page" position="absolute" inset=0',
+    '        box height=1200',
+    ...anchorTable.cases.flatMap(([, y, card, source], n) => [
+      `        button testId="open-${n}" press=open("${n}") appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0`,
+      `        button testId="close-${n}" press=close("${n}") appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0`,
+      `        box position="absolute" left=100 top=${y} width=40 height=20 ${source}`,
+      `          box id="source-${n}" testId="source-${n}" width=40 height=20`,
+      `        column id="card-${n}" testId="card-${n}" popover="manual" padding=0 border-width=0 ${card}`,
+    ]),
+  ].join('\n') + '\n';
+  const anchorTableFile = resolve(dir, 'popover-anchor-inset-table.contract');
+  writeFileSync(anchorTableFile, anchorTableSrc);
+  contract([anchorTableFile, '-o', env[`${prefix}_ANCHOR_INSET_TABLE_PLAN`] = resolve(dir, 'popover-anchor-inset-table.plan')]);
+  contract([resolve(root, 'host/apple/tests/fixtures/popover-anchor-inset-extras.contract'), '-o', env[`${prefix}_ANCHOR_INSET_EXTRAS_PLAN`] = resolve(dir, 'popover-anchor-inset-extras.plan')]);
+  const anchorRtlDir = resolve(dir, 'entries/anchor-rtl');
+  mkdirSync(resolve(anchorRtlDir, 'strings'), { recursive: true });
+  writeFileSync(resolve(anchorRtlDir, 'app.json'), JSON.stringify({ app: { id: appId, name: 'Anchor RTL' }, strings: { base: 'ar' } }));
+  writeFileSync(resolve(anchorRtlDir, 'strings/ar.json'), JSON.stringify({ card: 'RTL' }));
+  writeFileSync(resolve(anchorRtlDir, 'app.contract'), [
+    'component App',
+    '  action open',
+    '    showPopover("narrow", source="word")',
+    '  view',
+    '    main height="100%"',
+    '      button testId="open" press=open appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0',
+    '      box id="word" position="absolute" left=100 top=80 width=40 height=20',
+    '      column id="narrow" testId="narrow" popover="manual" padding=0 border-width=0 top="anchor(bottom)" width=120 height=40',
+    '        text t("card")',
+  ].join('\n') + '\n');
+  contract([resolve(anchorRtlDir, 'app.contract'), '-o', env[`${prefix}_ANCHOR_INSET_RTL_PLAN`] = resolve(dir, 'popover-anchor-inset-rtl.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/event-records.contract'), '-o', env[`${prefix}_EVENT_RECORDS_PLAN`] = resolve(dir, 'event-records.plan')]);
   contract([resolve(root, 'host/apple/tests/fixtures/event-records-bars.contract'), '-o', env[`${prefix}_EVENT_RECORDS_BARS_PLAN`] = resolve(dir, 'event-records-bars.plan')]);
   const question = 'host/apple/tests/ExactKitTests/SnapshotFixtures/open-question';
@@ -544,7 +618,7 @@ export function compileFixtures(root, run, env, dir, prefix, appId) {
  *  `tests/DocumentWindowMenuChecks.swift` in place of its `app.run()`, linked against the test build's products in
  *  `bin` as `MenuFocus.app`, and the two plans the checks boot, a root that removes Enter Full Screen and one that
  *  does not. Throws with the failing tool's output. */
-async function buildMenuAdapter(pkg, dir, bin, env) {
+async function buildMenuAdapter(pkg, dir, bin, env, nativeLibs = []) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   // Loaded here: `scripts/affected.mjs` imports this file, and `intents.mjs` loads `scripts/app.mjs`, which changes
@@ -589,7 +663,7 @@ async function buildMenuAdapter(pkg, dir, bin, env) {
   const objects = readdirSync(bin).filter(name => name.endsWith('.o')).map(name => resolve(bin, name));
   run('xcrun', ['libtool', '-static', '-o', modules, ...objects]);
   run('xcrun', ['swiftc', ...swiftPMImports({ pkg, binDir: bin, sdkName: 'macosx' }),
-    '-L', env.EXACT_LIB_DIR, `-l${env.EXACT_LIB}`, '-lc++', '-lsqlite3', entry, modules, '-o', resolve(bundle, 'MacOS/ExactMac')]);
+    '-L', env.EXACT_LIB_DIR, `-l${env.EXACT_LIB}`, '-lc++', '-lsqlite3', ...appleRustLinkArgs(nativeLibs), entry, modules, '-o', resolve(bundle, 'MacOS/ExactMac')]);
   rmSync(modules);
 }
 
@@ -611,7 +685,7 @@ async function buildMenuAdapter(pkg, dir, bin, env) {
  *  The Canvas 2D GPU module (`canvasGpu`) is loaded only in its own
  *  tests' process: loaded, every canvas draws on the GPU. `only`, when
  *  given, names the classes to run. */
-export async function macTests(pkg, scratch, env, canvasGpu, only = null) {
+export async function macTests(pkg, scratch, env, canvasGpu, only = null, nativeLibs = []) {
   const listed = read('swift', ['test', '--skip-build', '--list-tests', '--scratch-path', scratch], { cwd: pkg, env });
   if (listed.status !== 0) throw new Error(`swift test --list-tests failed: ${listed.stderr}`);
   const classes = chosen([...new Set(listed.stdout.match(/^ExactKitTests\.\w+(?=\/)/gm) ?? [])], only, 'macOS');
@@ -657,7 +731,7 @@ export async function macTests(pkg, scratch, env, canvasGpu, only = null) {
   for (const group of alone) await one(group);
   if (classes.includes(menuAdapterClass)) {
     const adapter = resolve(scratch, 'menu-adapter');
-    try { await buildMenuAdapter(pkg, adapter, bin, env); } catch (error) { console.error(`host/apple: the menu adapter did not build\n${error.message}`); }
+    try { await buildMenuAdapter(pkg, adapter, bin, env, nativeLibs); } catch (error) { console.error(`host/apple: the menu adapter did not build\n${error.message}`); }
     alone.push([menuAdapterClass]);
     // The directory is `one`'s argument and not a variable it closes over: assigned here, such a variable read
     // undefined in `one` in every whole run on Bun 1.4.2 (not with `BUN_JSC_useDFGJIT=0`).
@@ -674,7 +748,7 @@ export async function macTests(pkg, scratch, env, canvasGpu, only = null) {
  *  accessibility runtime held on for those runs. A simulator with a hinge boots closed, and a clone
  *  is a boot: the tests that say `missing("hinge", …)` run after that parallel hosted run, on the
  *  simulator itself, which is opened to 180° for them (`hingeFactory`, the Duo smoke's helper) and
- *  closed again. Tests needing real touches share one hosted process,
+ *  restored to its starting angle. Tests needing real touches run on the display they require and share a hosted process,
  *  one after another, except a test that says `missing("process", …)`: it runs before them, in a process
  *  of its own, on a touch runner no drive has used. The Canvas 2D GPU module's own run apart with it
  *  loaded (`canvasGpu`): loaded, every canvas draws on the GPU, and the others read the Core
@@ -688,10 +762,10 @@ export async function macTests(pkg, scratch, env, canvasGpu, only = null) {
  *  run's xcodebuild shuts its destination down to test on clones, so such a simulator is booted
  *  again after the last run. */
 export async function iosTestRuns({ pkg, derived, destination, udid, deviceType, env, canvasGpu, hostSource, triple, runApple, run,
-  booted = false, only = null, testingDevices = TESTING_DEVICES, hingeFactory }) {
+  booted = false, only = null, testingDevices = TESTING_DEVICES, hingeFactory, nativeLibs = [] }) {
   // Build without code coverage, which the package's generated scheme turns on: instrumented tests
   // write tens of megabytes of profiles per run, and nothing in Exact reads them
-  runApple('xcodebuild', ['build-for-testing', '-scheme', 'Exact-Package', '-destination', destination, '-derivedDataPath', derived, '-enableCodeCoverage', 'NO'], { cwd: pkg, stdio: 'inherit', env });
+  runApple('xcodebuild', ['build-for-testing', '-scheme', 'Exact-Package', '-destination', destination, '-derivedDataPath', derived, '-enableCodeCoverage', 'NO', ...appleXcodeLinkSetting(nativeLibs)], { cwd: pkg, stdio: 'inherit', env });
   const products = resolve(derived, 'Build/Products');
   const bare = withoutPerformanceChecker(products), host = resolve(products, 'ExactTestHost.app');
   rmSync(host, { recursive: true, force: true });
@@ -713,15 +787,33 @@ export async function iosTestRuns({ pkg, derived, destination, udid, deviceType,
   const hinged = hasSimulatorHinge({ type: deviceType });
   // Tests wait for UIKit's hinge report only on a simulator that has a hinge (Coverage.swift `foldKnown`)
   env = { ...env, TEST_RUNNER_EXACT_HAS_HINGE: hinged ? '1' : '0' };
-  const hingeOnly = hinged ? hostedTests(testDir, 'hinge').filter(t => appOnly.includes(t)) : [];
+  const hingeTests = hinged ? hostedTests(testDir, 'hinge') : [];
+  const hingeOnly = hingeTests.filter(t => appOnly.includes(t));
+  const unfoldedTouches = hingeTests.filter(t => touchOnly.includes(t));
   const hostedOnly = appOnly.filter(t => !hingeOnly.includes(t));
   // A touch test that says missing("process", …) runs in a hosted process of its own, before the touch tests that share one
   const ownProcess = hostedTests(testDir, 'process').filter(selected);
   const untouched = ownProcess.filter(t => !touchOnly.includes(t));
   if (untouched.length) throw new Error(`${untouched.join(', ')}: missing("process", …) without missing("touch", …); only the touch run gives a test a process of its own, so say both in the test`);
-  const closedTouch = hostedTests(testDir, 'hinge').filter(t => touchOnly.includes(t));
-  if (closedTouch.length) throw new Error(`${closedTouch.join(', ')}: missing("hinge", …) with missing("touch", …); the touch run's simulator is closed, so a test says one of them`);
   const failures = [];
+  const whenUnfolded = async runUnfolded => {
+    try {
+      const { withAccessibilityLock } = await import('./touches.mjs');
+      await withAccessibilityLock(udid, async () => {
+        const hinge = (hingeFactory ?? hingeHelper)(udid);
+        const startingAngle = Number.parseFloat(hinge('angle'));
+        if (!Number.isFinite(startingAngle) || startingAngle < 0 || startingAngle > 180) {
+          throw new Error(`Could not read the starting hinge angle of simulator ${udid}. Check that the iPhone Duo is booted and retry.`);
+        }
+        try {
+          if (startingAngle !== 180) hinge('fold', 180);
+          // A prerequisite missing on a simulator opened for the run fails the test
+          await runUnfolded({ ...env, TEST_RUNNER_EXACT_HINGE: '180', TEST_RUNNER_EXACT_REQUIRED: '1' });
+        } catch (error) { failures.push(error); }
+        finally { hinge('fold', startingAngle); }
+      });
+    } catch (error) { failures.push(error); }
+  };
   // A test still running at its allowance fails, and the run goes on with the next test in a new
   // process: a test that hangs (as a share sheet waiting on a simulator's `sharingd` can) costs its
   // allowance, not the rest of the run
@@ -755,20 +847,7 @@ export async function iosTestRuns({ pkg, derived, destination, udid, deviceType,
       if (hingeOnly.length) {
         // xcodebuild shut the simulator down to test on its clones
         if (hostedOnly.length) run('xcrun', ['simctl', 'bootstatus', udid, '-b']);
-        const { simulatorDisplay } = await import('../../scripts/agent-launch.mjs');
-        const hinge = (hingeFactory ?? hingeHelper)(udid);
-        let folded = false;
-        const fold = degrees => simulatorDisplay(udid, () => { folded = true; hinge('fold', degrees); });
-        try {
-          await fold(180);
-          // The simulator was opened for these tests, so a prerequisite one lacks fails it (EXACT_REQUIRED)
-          testRun(hosted, hingeOnly.map(t => `-only-testing:${t}`), { ...env, TEST_RUNNER_EXACT_HINGE: '180', TEST_RUNNER_EXACT_REQUIRED: '1' }, false);
-        } catch (error) { failures.push(error); }
-        finally {
-          // With the display busy at the open, the hinge is another drive's and stays as it is
-          try { if (folded) await fold(0); }
-          catch (error) { failures.push(error); }
-        }
+        await whenUnfolded(unfoldedEnv => testRun(hosted, hingeOnly.map(t => `-only-testing:${t}`), unfoldedEnv, false));
       }
     } catch (error) { failures.push(error); }
     finally {
@@ -786,27 +865,28 @@ export async function iosTestRuns({ pkg, derived, destination, udid, deviceType,
       }
     }
   }
-  if (touchOnly.length) {
+  const runTouches = async (tests, runEnv, foldable = false) => {
+    const isolated = ownProcess.filter(t => tests.includes(t));
     let touches;
     try {
-      run('xcrun', ['simctl', 'bootstatus', udid, '-b']);
       const { openTouches } = await import('./touches.mjs');
-      touches = await openTouches({ udid, appId: 'com.exact.testhost' });
+      const options = { udid, appId: 'com.exact.testhost', ...(foldable ? { foldable } : {}) };
+      touches = await openTouches(options);
       // A test of its own takes a runner no drive has used: what an earlier keyboard leaves may be the runner's
-      if (ownProcess.length && touches.kept) {
+      if (isolated.length && touches.kept) {
         const failed = await touches.end();
         if (failed) throw failed;
-        touches = await openTouches({ udid, appId: 'com.exact.testhost' });
+        touches = await openTouches(options);
       }
       // One runner takes each process's connections in turn, with the port and token handed off once
       const { port, token } = await touches.handoff();
-      const touchEnv = { ...env, TEST_RUNNER_EXACT_TOUCH_PORT: String(port), TEST_RUNNER_EXACT_TOUCH_TOKEN: token };
+      const touchEnv = { ...runEnv, TEST_RUNNER_EXACT_TOUCH_PORT: String(port), TEST_RUNNER_EXACT_TOUCH_TOKEN: token };
       // Each test of its own first: after the shared process's keyboard tests the card's tap failed in a process of its
       // own too, on the same simulator and touch runner, so what they leave outlives the process. The simulator is a
       // fresh boot here when the hosted run went before, since xcodebuild shuts it down while it tests on clones. Run
       // the shared process only when it has tests: xcodebuild with no -only-testing runs every test
-      for (const test of ownProcess) testRun(hosted, [`-only-testing:${test}`], touchEnv, false);
-      const shared = touchOnly.filter(t => !ownProcess.includes(t));
+      for (const test of isolated) testRun(hosted, [`-only-testing:${test}`], touchEnv, false);
+      const shared = tests.filter(t => !isolated.includes(t));
       if (shared.length) testRun(hosted, shared.map(t => `-only-testing:${t}`), touchEnv, false);
     } catch (error) { failures.push(error); }
     finally {
@@ -820,6 +900,14 @@ export async function iosTestRuns({ pkg, derived, destination, udid, deviceType,
         }
       } catch (error) { failures.push(error); }
     }
+  };
+  if (touchOnly.length) {
+    try {
+      run('xcrun', ['simctl', 'bootstatus', udid, '-b']);
+      const closedTouches = touchOnly.filter(t => !unfoldedTouches.includes(t));
+      if (closedTouches.length) await runTouches(closedTouches, env);
+      if (unfoldedTouches.length) await whenUnfolded(unfoldedEnv => runTouches(unfoldedTouches, unfoldedEnv, true));
+    } catch (error) { failures.push(error); }
   }
   if (!classes || classes.includes(gpuTests)) testRun(bare, [`-only-testing:${gpuTests}`], { ...env, TEST_RUNNER_EXACT_CANVAS_GPU_DYLIB: canvasGpu });
   // Warn of clones left over rather than fail: they fail no test

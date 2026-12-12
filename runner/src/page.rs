@@ -478,6 +478,79 @@ impl Page {
     }
 }
 
+/// Closed sets of host answers for `exactPage()` string fields.
+pub fn field_answers(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "platform" => &[
+            "android", "ios", "linux", "macos", "terminal", "tvos", "web", "windows", "watchos",
+            "headless",
+        ],
+        "visibilityState" => &["visible", "hidden"],
+        "navigationType" => &NAVIGATION_TYPES,
+        "dir" => &["ltr", "rtl"],
+        _ => return None,
+    })
+}
+
+/// Validate an `exactPage()` resource's arguments, field types, and enum
+/// coverage before boot, including gated (`when`) readers.
+pub fn validate_resource(
+    plan: &exact_plan::Plan,
+    row: &exact_plan::ResourcesRow,
+) -> Result<(), crate::RunnerError> {
+    use crate::{DataError, RunnerError};
+    use exact_plan::TypeKind;
+    let resource = plan.str(row.name).to_string();
+    if row.args.len > 0 {
+        return Err(RunnerError::Data {
+            resource,
+            error: DataError::BadArguments(format!("{SOURCE} takes no arguments")),
+        });
+    }
+    let ty = plan.type_(row.ty);
+    if ty.kind != TypeKind::Record {
+        return Err(RunnerError::Shape {
+            resource,
+            why: format!(
+                "{SOURCE} answers a record; this one is declared `{}`",
+                plan.str(ty.name)
+            ),
+        });
+    }
+    crate::conform::check_enum_answers(plan, &resource, SOURCE, row.ty, |name| {
+        field_answers(name).map(|answers| (false, answers))
+    })?;
+    let page = Page::default();
+    let sample = ty
+        .fields
+        .iter()
+        .map(|f| {
+            let name = plan.str(plan.field(f).name);
+            let value = match name {
+                "platform" => Some(Value::str(Platform::Headless.name())),
+                "name" => Some(Value::str("")),
+                "presented" => Some(Value::Bool(false)),
+                "lang" => Some(Value::str("en")),
+                "dir" => Some(Value::str("ltr")),
+                _ => page.field(name),
+            };
+            value.ok_or_else(|| RunnerError::Shape {
+                resource: resource.clone(),
+                why: format!("{SOURCE} has no field `{name}`"),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::record)?;
+    if sample.conforms(plan, row.ty) {
+        Ok(())
+    } else {
+        Err(RunnerError::Shape {
+            resource,
+            why: crate::conform::mismatch(plan, &sample, row.ty),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Page;
@@ -549,5 +622,37 @@ mod tests {
             Page::from_bits(16).field("hasFocus"),
             Some(exact_plan::Value::Bool(false))
         );
+    }
+
+    #[test]
+    fn validate_resource_refuses_narrow_enums_and_accepts_full_enums() {
+        use exact_plan::builder::PlanBuilder;
+        for field in ["platform", "visibilityState", "navigationType", "dir"] {
+            let answers = super::field_answers(field).unwrap();
+            let full_members: Vec<String> = answers.iter().map(|s| (*s).into()).collect();
+            let mut full = PlanBuilder::new(0, 1);
+            let ety = full.string_enum(&full_members);
+            let pg = full.record("Page", &[(field, ety)]);
+            full.resource("page", super::SOURCE, &[], pg, None);
+            let plan = full.finish().unwrap();
+            super::validate_resource(&plan, &plan.resources[0]).unwrap();
+
+            let mut narrow = PlanBuilder::new(0, 1);
+            let ety = narrow.string_enum(&[answers[0].into()]);
+            let pg = narrow.record("Page", &[(field, ety)]);
+            narrow.resource("page", super::SOURCE, &[], pg, None);
+            let plan = narrow.finish().unwrap();
+            match super::validate_resource(&plan, &plan.resources[0]) {
+                Err(crate::RunnerError::Shape { resource, why }) => {
+                    assert_eq!(resource, "page");
+                    assert!(
+                        why.contains(&format!("Page.{field}"))
+                            && why.contains(&format!("{:?}", answers[1])),
+                        "{field}: {why}"
+                    );
+                }
+                other => panic!("{field}: expected Shape refusal, got {other:?}"),
+            }
+        }
     }
 }

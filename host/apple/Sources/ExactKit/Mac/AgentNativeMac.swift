@@ -32,6 +32,11 @@ extension Agent {
     func nativeSubviews(_ id: UInt32, depth: Int, limit: Int, plan: Bool) -> [String: Any] {
         let runner = runnerNode(id, plan: plan)
         if let e = runner["error"] { return ["error": e] }
+        // A stale id is refused before a layer is read.
+        return showingHeldMotion { nativeSubviews(id, runner: runner, depth: depth, limit: limit, plan: plan) }
+    }
+
+    private func nativeSubviews(_ id: UInt32, runner: [String: Any], depth: Int, limit: Int, plan: Bool) -> [String: Any] {
         var reply: [String: Any]
         var root: NSView?, rootKind = "view"
         if presenter.textHost(id) != nil {
@@ -124,6 +129,7 @@ extension Presenter {
         if menus.inspectionOwns(sub) { return ("menu", owner?.id) }
         if dialogs.inspectionOwns(sub) { return ("dialog", owner?.id) }
         if navigation.inspectionOwns(sub) { return ("ground", owner?.id) }
+        if titleBarRegions.inspectionOwns(sub) { return ("titlebar-region", nil) }
         if sub === viewport { return ("viewport", nil) }
         if sub === root { return ("document", nil) }
         if sub.nextResponder is NSViewController { return ("controller", nil) }
@@ -166,7 +172,7 @@ extension Presenter {
             }
             let n = liveView(v)
             if let n { e["node"] = Int(n.id) }
-            else if let staged = v as? NodeView, staged.held { e["role"] = "staged"; entries.append(e); return } // LLP 1072 T13
+            else if let retired = v as? NodeView, retired.held { e["role"] = "retired"; entries.append(e); return } // LLP 1072 §3.5
             else if leaving.contains(ObjectIdentifier(v)) { e["role"] = "leaving" }
             else if let parent, let a = inspectionAccount(v, in: parent, owner: owner) { e["role"] = a.role; if let o = a.owner { e["owner"] = Int(o) } }
             else { e["role"] = "unaccounted" }
@@ -218,10 +224,15 @@ extension Presenter {
                         seen[n.id] = n
                         report.hiddenCompared += 1
                         let hider = inspectionHider(n)
+                        let displayNone = kernel.frames[n.id]?.displayNone ?? (n.style["display"]?.string == "none")
                         if n.isHidden {
-                            if let hider { report.claim(hider) } else { report.add("hidden", ["id": Int(n.id), "native": ["hidden": true], "expected": ["hidden": false]]) }
+                            if let hider { report.claim(hider) }
+                            else if displayNone { report.claim("display") }
+                            else { report.add("hidden", ["id": Int(n.id), "native": ["hidden": true], "expected": ["hidden": false]]) }
                         } else if n.placementHidden {
                             report.add("hidden", ["id": Int(n.id), "native": ["hidden": false], "expected": ["hidden": true], "hider": "placement"])
+                        } else if displayNone {
+                            report.add("hidden", ["id": Int(n.id), "native": ["hidden": false], "expected": ["hidden": true], "hider": "display"])
                         }
                         stack.append((n, n))
                         continue

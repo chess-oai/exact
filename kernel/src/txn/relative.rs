@@ -30,6 +30,10 @@ pub(crate) struct Slots {
     /// Live nodes whose `Translate` or `PressTranslate` px changed outside a
     /// commit, paired with the rows that changed (LLP 1001 §1).
     pub(crate) restated: IdMap<NodeKey, StyleMask>,
+    /// Live nodes whose non-translate style or look rows resolved to new px
+    /// outside a commit (viewport, container, or bar-type change), drained by
+    /// hosts that mirror resolved styles (`Kernel::take_restated_styles`).
+    pub(crate) restated_styles: IdSet<NodeKey>,
 }
 
 /// Whether `relative` retains a viewport-relative `Translate` or `PressTranslate`.
@@ -43,8 +47,8 @@ pub(crate) fn retains_viewport_translate(relative: &Relative) -> bool {
 }
 
 impl Slots {
-    pub(crate) fn update(&mut self, slot: u32, relative: &Relative) {
-        if relative.is_empty() {
+    pub(crate) fn update(&mut self, slot: u32, relative: &Relative, looks_relative: bool) {
+        if relative.is_empty() && !looks_relative {
             return self.forget(slot, None);
         }
         self.all.insert(slot);
@@ -62,6 +66,7 @@ impl Slots {
         self.pending.remove(&slot);
         if let Some(key) = key {
             self.restated.remove(&key);
+            self.restated_styles.remove(&key);
         }
     }
 
@@ -82,6 +87,14 @@ impl Slots {
         debug_assert!(
             self.restated.len() <= live_count,
             "restated map must stay bounded by live nodes"
+        );
+    }
+
+    pub(crate) fn record_restated_style(&mut self, key: NodeKey, live_count: usize) {
+        self.restated_styles.insert(key);
+        debug_assert!(
+            self.restated_styles.len() <= live_count,
+            "restated_styles set must stay bounded by live nodes"
         );
     }
 
@@ -372,7 +385,16 @@ fn queued(
             .collect();
         // A container unit is a share of the box's query containers, the content roots it lies
         // in (LLP 1123 D16), which the arena's environment does not hold
-        let contained = relative.iter().any(|(_, spec)| spec.is_container());
+        let looks_relative = arena
+            .looks(slot)
+            .iter()
+            .any(|(_, p)| !p.relative.is_empty());
+        let contained = relative.iter().any(|(_, spec)| spec.is_container())
+            || (looks_relative
+                && arena
+                    .looks(slot)
+                    .iter()
+                    .any(|(_, p)| p.relative.iter_specs().any(|(_, spec)| spec.is_container())));
         let env = match contained {
             true => {
                 let mut env = arena.env().clone();
@@ -421,6 +443,33 @@ fn queued(
                 changed.set(id);
             }
         }
+        if looks_relative {
+            let mut next_looks = arena.looks(slot).to_vec();
+            let mut looks_changed = false;
+            for (_, look) in next_looks.iter_mut() {
+                let specs: Vec<_> = look
+                    .relative
+                    .iter_specs()
+                    .map(|(id, spec)| (id, spec.clone()))
+                    .collect();
+                for (id, spec) in specs {
+                    let px = spec.px(id, root, font, device, &env);
+                    if look.set_resolved(id, px) {
+                        looks_changed = true;
+                    }
+                }
+            }
+            if looks_changed {
+                arena.replace_resolved_looks(slot, next_looks);
+                arena.mark_export_dirty(slot, NodeFlags::PAINT_DIRTY);
+                let key = arena.key(slot);
+                touched.push(key);
+                if record_restated {
+                    let live = arena.live_count();
+                    arena.relative.record_restated_style(key, live);
+                }
+            }
+        }
         if changed.is_empty() {
             arena.relative.pending.remove(&slot);
             continue;
@@ -430,17 +479,27 @@ fn queued(
         arena.set_style(slot, next);
         arena.update_exclusion_count(slot, excluded);
         if record_restated {
-            let translate_rows = changed.intersect(
-                StyleMask::of(StyleId::Translate).union(StyleMask::of(StyleId::PressTranslate)),
-            );
+            let translate_mask =
+                StyleMask::of(StyleId::Translate).union(StyleMask::of(StyleId::PressTranslate));
+            let translate_rows = changed.intersect(translate_mask);
+            let (key, live) = (arena.key(slot), arena.live_count());
             if !translate_rows.is_empty() {
-                let (key, live) = (arena.key(slot), arena.live_count());
                 arena.relative.record_restated(key, translate_rows, live);
+            }
+            if !changed.minus(translate_mask).is_empty() {
+                arena.relative.record_restated_style(key, live);
             }
         }
         style_changed(arena, layout, slot, changed, touched, receipt);
         touched.push(arena.key(slot));
+        let before_inherited = touched.len();
         propagate_inherited(arena, layout, slot, changed, touched, receipt);
+        if record_restated && touched.len() > before_inherited {
+            let live = arena.live_count();
+            for &descendant in &touched[before_inherited..] {
+                arena.relative.record_restated_style(descendant, live);
+            }
+        }
         crate::kernel::owner::after_style(arena, layout, slot, before, touched, receipt);
         arena.relative.pending.remove(&slot);
     }

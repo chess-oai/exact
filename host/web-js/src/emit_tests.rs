@@ -42,7 +42,7 @@ fn keep_mounted_is_a_list_option_read_again() {
     let js = crate::emit::emit(&contract::compile(source).unwrap(), false, false)
         .unwrap()
         .js;
-    assert!(js.contains("keep:()=>"), "{js}");
+    assert!(js.contains("const $o0=()=>") && js.contains("keep:$o0"));
 }
 
 /// LLP 1070 as amended for #226 — a row list's estimate and gap are list
@@ -53,8 +53,8 @@ fn a_row_lists_estimate_and_gap_are_list_options_read_again() {
     let js = crate::emit::emit(&contract::compile(source).unwrap(), false, false)
         .unwrap()
         .js;
-    assert!(js.contains("est:()=>s_0()"), "{js}");
-    assert!(js.contains("gap:()=>s_1()"), "{js}");
+    assert!(js.contains("const $o1=()=>s_0();$o1();") && js.contains("est:$o1"));
+    assert!(js.contains("const $o2=()=>s_1();$o2();") && js.contains("gap:$o2"));
 }
 
 /// An ordinary scroller's `scrollFollowEnd`, constant or bound, is follow.js's
@@ -1475,7 +1475,7 @@ fn a_drags_constant_data_is_bound_for_drag_js_to_admit() {
 }
 
 #[test]
-fn a_portal_is_placed_by_portal_js_not_written_as_an_attribute() {
+fn a_portal_is_placed_and_claimed_by_portal_js_not_written_as_an_attribute() {
     for value in ["\"slot\"", "(on ? \"slot\" : \"\")"] {
         let plan = contract::compile(&format!(
             "component App\n  state on = true\n  view\n    column\n      box id=\"slot\"\n      box portal={value}\n        text \"Playing\"\n"
@@ -1483,8 +1483,12 @@ fn a_portal_is_placed_by_portal_js_not_written_as_an_attribute() {
         .unwrap();
         let js = crate::emit::emit(&plan, false, false).unwrap().js;
         assert!(js.contains("from\"./portal.js\""), "{js}");
-        assert!(js.contains("$portal("), "{js}");
         assert!(!js.contains("data-portal"), "{js}");
+        // Adopting, the declaration of site 2 claims its served element before it is built, and a render keys it by
+        // that site (LLP 1013.002 D7).
+        assert!(js.contains("=h($claim(e0,2),\"div\""), "{js}");
+        let call = &js[js.find("$portal(e2,").expect(&js)..];
+        assert!(call[..call.find(';').unwrap()].ends_with(",2)"), "{js}");
     }
     let plain =
         contract::compile("component App\n  view\n    column\n      box id=\"slot\"\n").unwrap();

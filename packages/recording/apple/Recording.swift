@@ -829,7 +829,7 @@ final class Waveform: NSObject, ExactPackageView {
     fileprivate let canvas = WaveformCanvas()
     fileprivate var presentation: ExactSubscription?
     private let module: RecordingModule
-    private(set) var track = ""
+    private(set) var track: String?
     let id: String
 
     init(id: String, module: RecordingModule) {
@@ -843,8 +843,8 @@ final class Waveform: NSObject, ExactPackageView {
 
     func setProps(_ props: [String: String]) throws {
         canvas.color = props["tint"].flatMap(Waveform.color) ?? canvas.color
-        let next = props["track"] ?? ""
-        if next != track {
+        let next = props["track"]
+        if next != track || presentation == nil || canvas.meter == nil {
             track = next
             module.propsChanged(self)
         }

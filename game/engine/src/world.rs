@@ -230,6 +230,8 @@ pub struct World {
     pub(crate) followed: std::cell::Cell<bool>,
     // Whether this tick's emitters have stepped (emitter::step or the Sim's own).
     pub(crate) emitted: std::cell::Cell<bool>,
+    // Revision bumps from `emitter::step` ticks that had no live or newly born particles.
+    pub(crate) emitter_idle_steps: std::cell::Cell<u64>,
     // Last emitter refusal per entity; diagnostics only, never saved or hashed.
     pub(crate) emitter_errors: RefCell<BTreeMap<Entity, String>>,
     // Inside Game::present: only presentation components may change.
@@ -294,6 +296,7 @@ impl World {
             followed: std::cell::Cell::new(false),
             presenting: std::cell::Cell::new(false),
             emitted: std::cell::Cell::new(false),
+            emitter_idle_steps: std::cell::Cell::new(0),
             emitter_errors: RefCell::default(),
             attachments: None,
             detach: None,
@@ -892,6 +895,13 @@ impl World {
     pub fn revision<C: Component>(&self) -> u64 {
         self.sim_reads::<C>();
         self.storage::<C>().map_or(0, |s| s.revision())
+    }
+    /// `Emitter` picture revision: bumps on authored edits and on emitter ticks
+    /// that age live particles or spawn new ones, staying still between births
+    /// while no particles exist to draw. Not saved or hashed.
+    pub fn emitter_picture_revision(&self) -> u64 {
+        self.revision::<crate::Emitter>()
+            .wrapping_sub(self.emitter_idle_steps.get())
     }
     /// Slots whose C row was handed out mutably, inserted or removed after `since`,
     /// a value of `revision::<C>()` read earlier in this presentation generation,

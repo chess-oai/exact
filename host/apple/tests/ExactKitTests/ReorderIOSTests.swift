@@ -5,9 +5,10 @@ import XCTest
 @testable import ExactKit
 @testable import ExactCollections
 
-/// UIKit recognizes Arrange: a handle whose touch-action keeps the List's
-/// pan off starts on a vertical drag; any handle starts on a long press. The
-/// recognizer's phases make the web host's sequence (`ReorderMacTests`).
+/// UIKit recognizes Arrange: a handle where touch-action keeps the List's
+/// pan off starts on a vertical drag, as does a mouse's; any handle starts on
+/// a long press. The recognizer's phases make the web host's sequence
+/// (`ReorderMacTests`).
 final class ReorderIOSTests: XCTestCase {
     override class func setUp() { super.setUp(); ExactCollections.install() } // LLP 1047.001 D10
     private var window: UIWindow!
@@ -21,6 +22,15 @@ final class ReorderIOSTests: XCTestCase {
         override func location(in view: UIView?) -> CGPoint { at }
         override func translation(in view: UIView?) -> CGPoint { speed }
         override func velocity(in view: UIView?) -> CGPoint { speed }
+    }
+    /// A mouse's touch on `target`.
+    private final class Mouse: UITouch {
+        let target: UIView
+        init(on target: UIView) { self.target = target; super.init() }
+        override var view: UIView? { target }
+        override var window: UIWindow? { target.window }
+        override var type: UITouch.TouchType { .indirectPointer }
+        override func location(in view: UIView?) -> CGPoint { target.convert(CGPoint(x: 4, y: 4), to: view) }
     }
 
     /// A virtualized List (1) whose mounted row wrapper (2) holds a grip (3).
@@ -61,6 +71,15 @@ final class ReorderIOSTests: XCTestCase {
         grip.applyStyle(["touch_action": "auto"])
         drag.speed = CGPoint(x: 2, y: 40)
         XCTAssertEqual(grip.reorderShouldBegin(drag), false, "scroll always wins: only a long press lifts")
+        let row = try XCTUnwrap(p.views[2])
+        row.applyStyle(["touch_action": "pan-x"])
+        XCTAssertEqual(grip.reorderShouldBegin(drag), true, "the row's touch-action keeps the List's pan off too")
+        row.applyStyle(["touch_action": "auto"])
+        let mouse = Mouse(on: grip)
+        XCTAssertTrue(grip.gestureRecognizer(drag, shouldReceive: mouse))
+        XCTAssertEqual(grip.reorderShouldBegin(drag), true, "touch-action governs no mouse")
+        drag.speed = CGPoint(x: 40, y: 2)
+        XCTAssertEqual(grip.reorderShouldBegin(drag), false, "nor is a mouse's horizontal start Arrange")
         withExtendedLifetime(p) { grip.applyProps(set: [:], clear: ["reorderFor"]) }
         XCTAssertNil(grip.props["reorderFor"])
         XCTAssertNil(grip.reorderPan)

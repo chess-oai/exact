@@ -23,10 +23,11 @@ extension Agent {
     /// Encode an agent reply to JSON. Clean replies pass untouched to `JSONSerialization`
     /// (byte-identical to direct encoding); non-finite numbers (`NaN`, `±infinity`) become
     /// `null`, with `"reason"`, up to `nonFinitePathLimit` paths, a remainder count, and
-    /// per-top-level-field counts recorded under dedicated top-level `"nonFinite"` (leaving
-    /// existing `"unavailable"` flags untouched). Valid finite JSON values are never altered;
-    /// Core Animation's `CGRect.infinite` sentinel check stays restricted to geometry
-    /// (`InspectionValue`).
+    /// per-top-level-field counts recorded under top-level `"nonFinite"` — or the first
+    /// unused `"nonFinite_<n>"` key when the reply already holds a top-level `"nonFinite"`
+    /// field (leaving caller fields and existing `"unavailable"` flags untouched). Valid
+    /// finite JSON values are never altered; Core Animation's `CGRect.infinite` sentinel
+    /// check stays restricted to geometry (`InspectionValue`).
     package static func encodeReply(_ object: [String: Any]) -> Data? {
         assert(nonFinitePathLimit > 0)
         let root = object as NSDictionary
@@ -39,13 +40,26 @@ extension Agent {
             let (sanitized, paths, more, counts) = sanitize(root)
             assert(paths.count <= nonFinitePathLimit && more >= 0 && !counts.isEmpty && counts.values.reduce(0, +) == paths.count + more)
             assert(scan(sanitized) == .clean)
+            let key = unusedDiagnosticKey(in: sanitized)
+            assert(sanitized.object(forKey: key) == nil)
             sanitized.setObject([
                 "reason": Self.nonFiniteReason,
                 "paths": paths,
                 "more": more,
                 "counts": counts,
-            ] as [String: Any], forKey: Self.nonFiniteKey as NSString)
+            ] as [String: Any], forKey: key)
             return try? JSONSerialization.data(withJSONObject: sanitized)
+        }
+    }
+
+    private static func unusedDiagnosticKey(in object: NSDictionary) -> NSString {
+        let base = Self.nonFiniteKey as NSString
+        if object.object(forKey: base) == nil { return base }
+        var suffix = 2
+        while true {
+            let candidate = "\(Self.nonFiniteKey)_\(suffix)" as NSString
+            if object.object(forKey: candidate) == nil { return candidate }
+            suffix += 1
         }
     }
 

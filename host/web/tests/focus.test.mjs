@@ -9,6 +9,7 @@ import { focusController } from '../navigation/focus.js';
 import {createInputHandlers} from '../input-glue.js';
 import { serveBuildTree } from '../serve.mjs';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
+import { decodePng } from '../../../scripts/png.mjs';
 import { glueDeclarations } from './glue-fixture.mjs';
 import { engineTests, need } from '../../../scripts/coverage.mjs';
 import { webCompilerFrom } from '../../web-js/module.mjs';
@@ -927,3 +928,431 @@ test('applying autofocus props cannot trigger browser focus during a batch', asy
   apply(el, {}, ['autofocus']);
   expect(el.exactAutofocus).toBe(false);
 });
+
+webGuideTest('compiled hover text-decoration and focus-visible outline + outline-offset work end-to-end on web', async () => {
+  const app = `style RingCard
+  :focus-visible
+    outline = "2px solid #cc0000"
+    outline-offset = "4px"
+
+component App
+  state count = 0
+  state dynStep = 0
+  state dyn = "solid"
+  state phVal = ""
+  state taVal = ""
+  state disVal = ""
+  state disOff = true
+  state mdVal = ""
+  action go
+    count = count + 1
+  action nextDyn
+    let next = dynStep + 1
+    dynStep = next
+    dyn = next == 1 ? "none" : next == 2 ? "" : next == 3 ? "none" : "unset"
+  action setPh(v: string)
+    phVal = v
+  action setTa(v: string)
+    taVal = v
+  action fillDis
+    disVal = "Typed"
+  action setMd(v: string)
+    mdVal = v
+  view
+    main padding=24 gap=12
+      view press=go role="button" tabindex=0 testId="pill" text-decoration="none" width=140 height=36
+        :hover
+          text-decoration = "underline wavy #cc0000 2px"
+        text "Hover pill"
+      button "Ring" appearance="none" press=go testId="ring" width=140 height=36
+        :focus-visible
+          outline = "2px solid #0066cc"
+          outline-offset = "4px"
+      button "Flush" appearance="none" press=go testId="flush" width=140 height=36
+        :focus-visible
+          outline = "3px solid #008844"
+      button "UnsetOffset" appearance="none" class=RingCard press=go testId="unset-offset" width=140 height=36
+        :focus-visible
+          outline-offset = "unset"
+      button "Platform" appearance="none" press=go testId="platform" width=140 height=36
+        :focus-visible
+          background-color = "#eef5ff"
+      button "OffsetOnly" appearance="none" press=go testId="offset-only" width=140 height=36
+        :focus-visible
+          outline-offset = "4px"
+      button "OffsetBaseNone" appearance="none" outline="none" press=go testId="offset-base-none" width=140 height=36
+        :focus-visible
+          outline-offset = "4px"
+      button "Restored" appearance="none" outline="none" press=go testId="restored" width=140 height=36
+        :focus-visible
+          outline = "unset"
+      view press=go role="button" tabindex=0 color="#000000" testId="live-current" width=140 height=36
+        :hover
+          color = "#cc0000"
+        :focus-visible
+          outline = "2px solid currentcolor"
+        text "Current"
+      button "Dyn" appearance="none" outline=dyn press=nextDyn testId="dyn" width=140 height=36
+      view tabindex=0 outline="unset" testId="static-unset" width=140 height=36
+        text "StaticUnset"
+      input value="" aria-invalid="true" testId="invalid-unset" width=140 height=36
+        :focus-visible
+          outline = "unset"
+      input value="" aria-invalid="true" outline="none" testId="invalid-base-none" width=140 height=36
+        :focus-visible
+          outline = "unset"
+      input value="" aria-invalid="true" testId="invalid-offset-only" width=140 height=36
+        :focus-visible
+          outline-offset = "4px"
+      input value=phVal input=setPh placeholder="Hint" color="#cc0000" testId="ph-current" width=140 height=36
+        ::placeholder
+          color = "#008800"
+        :hover
+          text-decoration = "underline currentcolor 3px"
+      textarea value=taVal input=setTa placeholder="Note" color="#cc0000" testId="ph-area" width=140 height=48
+        ::placeholder
+          color = "#008800"
+        :hover
+          text-decoration = "underline currentcolor 3px"
+      input value="" placeholder="Hint" color="#cc0000" testId="ph-explicit" width=140 height=36
+        ::placeholder
+          color = "#008800"
+        :hover
+          text-decoration = "underline #0000ff 3px"
+      input value="" placeholder="Hint" color="#cc0000" testId="ph-line-only" width=140 height=36
+        ::placeholder
+          color = "#008800"
+        :hover
+          text-decoration-line = "underline"
+      input value="" placeholder="Hint" color="#cc0000" text-decoration-color="#0000ff" testId="ph-base-explicit" width=140 height=36
+        ::placeholder
+          color = "#008800"
+        :hover
+          text-decoration-line = "underline"
+      input value=disVal disabled=disOff placeholder="Disabled hint" color="#cc0000" testId="dis-current" width=140 height=36
+        ::placeholder
+          color = "#008800"
+        :disabled
+          text-decoration = "underline currentcolor 2px"
+      input value="" disabled=true placeholder="Disabled hint" color="#cc0000" testId="dis-static" width=140 height=36
+        ::placeholder
+          color = "#008800"
+        :disabled
+          text-decoration = "underline currentcolor 2px"
+      input value="" disabled=disOff placeholder="Disabled hint" color="#cc0000" testId="dis-explicit" width=140 height=36
+        ::placeholder
+          color = "#008800"
+        :disabled
+          text-decoration = "underline #0000ff 2px"
+      button "FillDis" appearance="none" press=fillDis testId="fill-dis" width=140 height=36
+      textarea markup="markdown" value=mdVal input=setMd placeholder="Write" color="#cc0000" testId="md-current" width=140 height=48
+        ::placeholder
+          color = "#008800"
+        :hover
+          text-decoration = "underline currentcolor 5px"
+      textarea markup="markdown" value="" placeholder="Write" color="#cc0000" testId="md-explicit" width=140 height=48
+        ::placeholder
+          color = "#008800"
+        :hover
+          text-decoration = "underline #0000ff 5px"
+      button "MediaUnset" appearance="none" outline="none" press=go testId="media-unset" width=140 height=36
+        @media (min-width: 1px)
+          outline = "unset"
+      button "MediaUnsetOffset" appearance="none" outline="none" press=go testId="media-unset-offset" width=140 height=36
+        @media (min-width: 1px)
+          outline = "unset"
+        :focus-visible
+          outline-offset = "4px"
+      button "MediaNoMatchOffset" appearance="none" outline="none" press=go testId="media-nomatch-offset" width=140 height=36
+        @media (min-width: 99999px)
+          outline = "unset"
+        :focus-visible
+          outline-offset = "4px"
+      button "MediaUnsetThenNone" appearance="none" outline="none" press=go testId="media-unset-then-none" width=140 height=36
+        @media (min-width: 1px)
+          outline = "unset"
+        @media (min-width: 2px)
+          outline = "none"
+        :focus-visible
+          outline-offset = "4px"
+      input value="" aria-invalid="true" outline="none" testId="media-invalid-unset" width=140 height=36
+        @media (min-width: 1px)
+          outline = "unset"
+        :focus-visible
+          outline-offset = "4px"
+`;
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-focus-outline-'));
+  let server, browser;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({
+      name: 'FocusOutline', lang: 'en',
+      app: { id: 'test.focus.outline', name: 'FocusOutline' }, host: { web: {} },
+    }));
+    writeFileSync(resolve(dir, 'app.contract'), app);
+    const dist = resolve(dir, 'dist');
+    const build = spawnSync(process.execPath, ['host/web-js/build.mjs', 'focusoutline', '--out', dist, '--render', 'none'], {
+      cwd: ROOT, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8',
+    });
+    expect({ status: build.status, error: build.status ? build.stdout + build.stderr : '' }).toEqual({ status: 0, error: '' });
+    const served = await serveDist(dist);
+    server = served.server;
+    browser = await suiteBrowser();
+    const page = await browser.newPage();
+    await page.goto(served.url);
+    await page.locator('[data-testid="pill"]').waitFor();
+
+    // Hovering the non-link pressable applies text-decoration without layout shift.
+    const dec = () => page.evaluate(() => {
+      const s = getComputedStyle(document.querySelector('[data-testid="pill"]'));
+      return [s.textDecorationLine, s.textDecorationStyle, s.textDecorationColor, s.textDecorationThickness];
+    });
+    expect((await dec())[0]).toBe('none');
+    await page.locator('[data-testid="pill"]').hover();
+    expect(await dec()).toEqual(['underline', 'wavy', 'rgb(204, 0, 0)', '2px']);
+    await page.mouse.move(1, 1);
+    expect((await dec())[0]).toBe('none');
+
+    // Tab moves :focus-visible through authored outline+offset, flush outline (0px offset),
+    // unset platform ring, restored ring over base outline="none", live currentcolor, and dynamic outline.
+    const ringOf = (tid) => page.evaluate((t) => {
+      const el = document.querySelector(`[data-testid="${t}"]`);
+      const s = getComputedStyle(el);
+      return {
+        active: document.activeElement === el,
+        focusVisible: el.matches(':focus-visible'),
+        style: s.outlineStyle,
+        width: s.outlineWidth,
+        color: s.outlineColor,
+        offset: s.outlineOffset,
+        bg: s.backgroundColor,
+      };
+    }, tid);
+    await page.locator('[data-testid="pill"]').focus();
+    await page.keyboard.press('Tab');
+    expect(await ringOf('ring')).toMatchObject({
+      active: true, focusVisible: true, style: 'solid', width: '2px', color: 'rgb(0, 102, 204)', offset: '4px',
+    });
+    await page.keyboard.press('Tab');
+    expect(await ringOf('flush')).toMatchObject({
+      active: true, focusVisible: true, style: 'solid', width: '3px', color: 'rgb(0, 136, 68)', offset: '0px',
+    });
+    // Clearing a class's outline-offset with `unset` beside a solid outline drops to CSS's 0px (not the bare control's 2px).
+    await page.keyboard.press('Tab');
+    expect(await ringOf('unset-offset')).toMatchObject({
+      active: true, focusVisible: true, style: 'solid', width: '2px', color: 'rgb(204, 0, 0)', offset: '0px',
+    });
+    await page.keyboard.press('Tab');
+    const platform = await ringOf('platform');
+    expect(platform.active).toBe(true);
+    expect(platform.focusVisible).toBe(true);
+    expect(platform.style).not.toBe('none');
+    expect(platform.offset).toBe('2px');
+    expect(platform.bg).toBe('rgb(238, 245, 255)');
+    const systemRed = await page.evaluate(() => {
+      const probe = document.createElement('div');
+      probe.style.color = 'var(--exact-system-red)';
+      document.getElementById('exact-root').append(probe);
+      const color = getComputedStyle(probe).color;
+      probe.remove();
+      return color;
+    });
+    const heldRingOf = (tid) => page.evaluate((t) => {
+      const el = document.querySelector(`[data-testid="${t}"]`);
+      el.setAttribute('data-exact-held', 'focus-visible');
+      const s = getComputedStyle(el);
+      const out = {
+        activeTid: document.activeElement?.getAttribute('data-testid') ?? null,
+        focusVisible: el.matches(':focus-visible'),
+        style: s.outlineStyle,
+        width: s.outlineWidth,
+        color: s.outlineColor,
+        offset: s.outlineOffset,
+      };
+      el.removeAttribute('data-exact-held');
+      return out;
+    }, tid);
+    // Holding `:focus-visible` on unfocused buttons with `:focus-visible outline-offset` alone
+    // applies the platform ring (or invalid-field ring) while preserving explicit base `outline="none"`.
+    expect(await heldRingOf('offset-only')).toMatchObject({
+      activeTid: 'platform', focusVisible: false, style: 'auto', width: '1px', offset: '4px',
+    });
+    expect(await heldRingOf('offset-base-none')).toMatchObject({
+      activeTid: 'platform', focusVisible: false, style: 'none', offset: '4px',
+    });
+    expect(await heldRingOf('invalid-offset-only')).toMatchObject({
+      activeTid: 'platform', focusVisible: false, style: 'solid', width: '2px', color: systemRed, offset: '4px',
+    });
+    // Holding `:focus-visible` on the unfocused `restored` button (base `outline="none"`, `:focus-visible outline="unset"`)
+    // shows the platform focus ring without stealing keyboard focus from `platform`.
+    expect(await heldRingOf('restored')).toMatchObject({
+      activeTid: 'platform', focusVisible: false, style: 'auto', width: '1px',
+    });
+    await page.keyboard.press('Tab');
+    const offsetOnly = await ringOf('offset-only');
+    expect(offsetOnly).toMatchObject({ active: true, focusVisible: true, offset: '4px' });
+    expect(offsetOnly.style).not.toBe('none');
+    await page.keyboard.press('Tab');
+    expect(await ringOf('offset-base-none')).toMatchObject({
+      active: true, focusVisible: true, style: 'none', offset: '4px',
+    });
+    await page.keyboard.press('Tab');
+    const restored = await ringOf('restored');
+    expect(restored.active).toBe(true);
+    expect(restored.focusVisible).toBe(true);
+    expect(restored.style).not.toBe('none');
+    await page.keyboard.press('Tab');
+    await page.locator('[data-testid="live-current"]').hover();
+    expect(await ringOf('live-current')).toMatchObject({
+      active: true, focusVisible: true, style: 'solid', width: '2px', color: 'rgb(204, 0, 0)',
+    });
+    // Computed bare-node outline="solid" is refused while keeping the platform ring; "none" suppresses it;
+    // clearing from "none" to "" or "unset" restores the platform ring.
+    await page.keyboard.press('Tab');
+    const dynRefused = await ringOf('dyn');
+    expect(dynRefused).toMatchObject({ active: true, focusVisible: true });
+    expect(dynRefused.style).not.toBe('solid');
+    expect(dynRefused.style).not.toBe('none');
+    const stepDyn = async () => {
+      await page.locator('[data-testid="dyn"]').click();
+      await page.locator('[data-testid="live-current"]').focus();
+      await page.keyboard.press('Tab');
+      return ringOf('dyn');
+    };
+    expect(await stepDyn()).toMatchObject({ active: true, focusVisible: true, style: 'none' });
+    const dynEmpty = await stepDyn();
+    expect(dynEmpty).toMatchObject({ active: true, focusVisible: true });
+    expect(dynEmpty.style).not.toBe('none');
+    expect(dynEmpty.style).not.toBe('solid');
+    expect(await stepDyn()).toMatchObject({ active: true, focusVisible: true, style: 'none' });
+    const dynUnset = await stepDyn();
+    expect(dynUnset).toMatchObject({ active: true, focusVisible: true });
+    expect(dynUnset.style).not.toBe('none');
+    expect(dynUnset.style).not.toBe('solid');
+    // Static bare-node `outline="unset"` keeps the UA `:focus-visible` ring.
+    await page.keyboard.press('Tab');
+    const staticUnset = await ringOf('static-unset');
+    expect(staticUnset).toMatchObject({ active: true, focusVisible: true });
+    expect(staticUnset.style).not.toBe('none');
+    // `:focus-visible outline="unset"` on an invalid field restores Exact's 2px solid system-red ring,
+    // both on its own and over a base `outline="none"`.
+    for (const tid of ['invalid-unset', 'invalid-base-none']) {
+      await page.keyboard.press('Tab');
+      expect(await ringOf(tid)).toMatchObject({
+        active: true, focusVisible: true, style: 'solid', width: '2px', color: systemRed, offset: '0px',
+      });
+    }
+    await page.keyboard.press('Tab');
+    expect(await ringOf('invalid-offset-only')).toMatchObject({
+      active: true, focusVisible: true, style: 'solid', width: '2px', color: systemRed, offset: '4px',
+    });
+    // Hover `currentcolor` text-decoration on empty fields resolves against the placeholder foreground,
+    // switches to the value's ink after typing, and preserves explicit decoration colors.
+    const decColorOf = (tid) => page.evaluate((t) => {
+      const s = getComputedStyle(document.querySelector(`[data-testid="${t}"]`));
+      return { line: s.textDecorationLine, color: s.textDecorationColor };
+    }, tid);
+    for (const tid of ['ph-current', 'ph-area']) {
+      await page.locator(`[data-testid="${tid}"]`).hover();
+      expect(await decColorOf(tid)).toEqual({ line: 'underline', color: 'rgb(0, 136, 0)' });
+      await page.locator(`[data-testid="${tid}"]`).fill('Typed');
+      await page.locator(`[data-testid="${tid}"]`).hover();
+      expect(await decColorOf(tid)).toEqual({ line: 'underline', color: 'rgb(204, 0, 0)' });
+    }
+    await page.locator('[data-testid="ph-explicit"]').hover();
+    expect(await decColorOf('ph-explicit')).toEqual({ line: 'underline', color: 'rgb(0, 0, 255)' });
+    await page.locator('[data-testid="ph-line-only"]').hover();
+    expect(await decColorOf('ph-line-only')).toEqual({ line: 'underline', color: 'rgb(0, 136, 0)' });
+    await page.locator('[data-testid="ph-base-explicit"]').hover();
+    expect(await decColorOf('ph-base-explicit')).toEqual({ line: 'underline', color: 'rgb(0, 0, 255)' });
+
+    const countColor = (png, rgb) => {
+      let n = 0;
+      for (let i = 0; i < png.data.length; i += 4) {
+        if (Math.abs(png.data[i] - rgb[0]) <= 35 && Math.abs(png.data[i + 1] - rgb[1]) <= 35 && Math.abs(png.data[i + 2] - rgb[2]) <= 35) n++;
+      }
+      return n;
+    };
+    // Empty disabled inputs with `:disabled text-decoration="underline currentcolor 2px"` draw in
+    // placeholder ink while empty (no red underline pixels), switch to value ink when filled,
+    // and preserve explicit colors. Thickness is 2px because Blink clips thicker underlines below
+    // `<input>`'s internal placeholder box at 16px system-ui.
+    expect(await decColorOf('dis-current')).toEqual({ line: 'underline', color: 'rgb(0, 136, 0)' });
+    expect(await decColorOf('dis-static')).toEqual({ line: 'underline', color: 'rgb(0, 136, 0)' });
+    expect(await decColorOf('dis-explicit')).toEqual({ line: 'underline', color: 'rgb(0, 0, 255)' });
+    const disShot = decodePng(await page.locator('[data-testid="dis-current"]').screenshot());
+    const disExplicitShot = decodePng(await page.locator('[data-testid="dis-explicit"]').screenshot());
+    // `dis-explicit` draws the same green placeholder text with a blue 2px underline, so its
+    // green pixels are text alone and its blue pixels are the underline alone.
+    const disTextGreen = countColor(disExplicitShot, [0, 136, 0]);
+    const disLineBlue = countColor(disExplicitShot, [0, 0, 255]);
+    expect(disLineBlue).toBeGreaterThan(80);
+    expect(countColor(disShot, [0, 136, 0])).toBeGreaterThan(disTextGreen + 80);
+    expect(countColor(disShot, [204, 0, 0])).toBe(0);
+    await page.locator('[data-testid="fill-dis"]').click();
+    expect(await decColorOf('dis-current')).toEqual({ line: 'underline', color: 'rgb(204, 0, 0)' });
+
+    // Empty `textarea markup="markdown"` forwards hover text-decoration to its `::before` placeholder,
+    // painting underline pixels in placeholder ink for `currentcolor` and explicit color when authored,
+    // and switches to value ink once non-empty.
+    await page.locator('.exact-markdown-editor[data-testid="md-current"]').waitFor();
+    const mdBeforeDec = (tid) => page.evaluate((t) => {
+      const line = document.querySelector(`[data-testid="${t}"] > .md-line:first-child`);
+      const s = getComputedStyle(line, '::before');
+      return { line: s.textDecorationLine, color: s.textDecorationColor, thickness: s.textDecorationThickness };
+    }, tid);
+    const mdGreenBefore = countColor(decodePng(await page.locator('[data-testid="md-current"]').screenshot()), [0, 136, 0]);
+    await page.locator('[data-testid="md-current"]').hover();
+    expect(await mdBeforeDec('md-current')).toEqual({ line: 'underline', color: 'rgb(0, 136, 0)', thickness: '5px' });
+    const mdGreenHovered = countColor(decodePng(await page.locator('[data-testid="md-current"]').screenshot()), [0, 136, 0]);
+    expect(mdGreenHovered).toBeGreaterThan(mdGreenBefore + 80);
+    await page.locator('[data-testid="md-current"]').click();
+    await page.keyboard.type('Hello');
+    await page.locator('[data-testid="md-current"]').hover();
+    expect(await decColorOf('md-current')).toEqual({ line: 'underline', color: 'rgb(204, 0, 0)' });
+    await page.locator('[data-testid="md-explicit"]').hover();
+    expect(await mdBeforeDec('md-explicit')).toEqual({ line: 'underline', color: 'rgb(0, 0, 255)', thickness: '5px' });
+    const mdBlueHovered = countColor(decodePng(await page.locator('[data-testid="md-explicit"]').screenshot()), [0, 0, 255]);
+    expect(mdBlueHovered).toBeGreaterThan(80);
+
+    // `@media` clearing base `outline="none"` via `outline="unset"` restores both the UA
+    // `:focus-visible` ring and the held unfocused ring, while preserving base `outline="none"`
+    // when `@media` does not match or when a later `@media` re-applies `outline="none"`.
+    await page.locator('[data-testid="md-explicit"]').focus();
+    expect(await heldRingOf('media-unset-offset')).toMatchObject({
+      activeTid: 'md-explicit', focusVisible: false, style: 'auto', width: '1px', offset: '4px',
+    });
+    expect(await heldRingOf('media-nomatch-offset')).toMatchObject({
+      activeTid: 'md-explicit', focusVisible: false, style: 'none', offset: '4px',
+    });
+    expect(await heldRingOf('media-unset-then-none')).toMatchObject({
+      activeTid: 'md-explicit', focusVisible: false, style: 'none', offset: '4px',
+    });
+    expect(await heldRingOf('media-invalid-unset')).toMatchObject({
+      activeTid: 'md-explicit', focusVisible: false, style: 'solid', width: '2px', color: systemRed, offset: '4px',
+    });
+    await page.keyboard.press('Tab');
+    const mediaUnset = await ringOf('media-unset');
+    expect(mediaUnset).toMatchObject({ active: true, focusVisible: true });
+    expect(mediaUnset.style).not.toBe('none');
+    await page.keyboard.press('Tab');
+    const mediaUnsetOffset = await ringOf('media-unset-offset');
+    expect(mediaUnsetOffset).toMatchObject({ active: true, focusVisible: true, offset: '4px' });
+    expect(mediaUnsetOffset.style).not.toBe('none');
+    await page.keyboard.press('Tab');
+    expect(await ringOf('media-nomatch-offset')).toMatchObject({
+      active: true, focusVisible: true, style: 'none', offset: '4px',
+    });
+    await page.keyboard.press('Tab');
+    expect(await ringOf('media-unset-then-none')).toMatchObject({
+      active: true, focusVisible: true, style: 'none', offset: '4px',
+    });
+    await page.keyboard.press('Tab');
+    expect(await ringOf('media-invalid-unset')).toMatchObject({
+      active: true, focusVisible: true, style: 'solid', width: '2px', color: systemRed, offset: '4px',
+    });
+  } finally {
+    server?.close();
+    await browser?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60000);

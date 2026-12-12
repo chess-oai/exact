@@ -2,7 +2,7 @@
 // lines, a failing test that fails it, a check finding or a compiler warning said once, reported but not failing
 // it, each test's end screen checked under its name, and one relaunch on a test's store.
 // `bun test ./scripts/verify.test.mjs` (the last test builds and drives a new app in Chrome: about a minute).
-import { test } from 'bun:test';
+import { beforeAll, test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -11,9 +11,26 @@ import { resolve, toNamespacedPath } from 'node:path';
 import { applyPattern, createApp } from '../game/new.mjs';
 import { findings } from '../host/apple/feel/analyze.mjs';
 import { chromium } from './agent-launch.mjs';
+import { EXE } from './paths.mjs';
 import { ancestors, parentsOf } from './processes.mjs';
+import { builtContract, compilerCargo, ROOT } from './tools.mjs';
 import { ago, appServer, buildProgress, buildWarnings, draftFields, fixedType, groups, judgeRelaunch, judgeReload, movedClock, persistedStates, pinnedLaunch, refusalsOf, relaunchFacts, relaunchStore, reloadLine, reloadNote, report, reusable, savedChanges, screenTexts, serverChoice, serverUrl, shotName, storedTexts, warningsOfBuild } from './verify.mjs';
 import { semanticsSummary } from './verify-semantics.mjs';
+
+// Warm `contract` once outside the 30 s stubbed-child timeouts so a stale binary never rebuilds inside a case.
+beforeAll(() => {
+  const targetDir = process.env.CARGO_TARGET_DIR, debug = targetDir ? resolve(ROOT, targetDir, 'debug', `contract${EXE}`) : undefined;
+  if (builtContract(process.env, debug ? { debug } : {})) return;
+  const build = compilerCargo('build', process.env, targetDir);
+  const r = spawnSync(build.cmd, build.pre, { cwd: ROOT, env: build.env, encoding: 'utf8', timeout: 300_000 });
+  assert.equal(r.status, 0, r.stderr || r.error?.message);
+}, 300_000);
+function runVerifyChild(args, options = {}) {
+  const timeout = options.timeout ?? 30_000, r = spawnSync(process.execPath, args, { encoding: 'utf8', ...options, timeout });
+  if (!r.error) return r;
+  const why = r.error.code === 'ETIMEDOUT' ? `child timed out after ${timeout} ms` : `child failed to start: ${r.error.message}`;
+  assert.fail(`verify ${why} (signal ${r.signal ?? 'none'}):\n${r.stdout ?? ''}${r.stderr ?? ''}`);
+}
 
 const SIZES = [[390, 844], [1280, 900]];
 /** A port nothing holds now, put in a rest-pattern app in place of 8787, which another run on this machine may hold. */
@@ -900,6 +917,8 @@ test('the largest text size: its findings once each with the screens they were o
   const wrap = 'wrap the row: flex-wrap="wrap" with a flex-basis in rem on its items (docs/recipes/responsive-columns.md)';
   assert.equal(lines[0], `  squeezed Text "Party size"#4 [16,300 0×120]: its box is squeezed to no width, so none of its text shows; let it keep its words (no min-width: 0 or px width beside it), or ${wrap}`);
   assert.match(lines[1], /: its text is 40 pt wider than its box, and spills; give it room \(no px width on its box\), or wrap the row: .*; not `hyphens="auto"`, which breaks words a UILabel wraps whole$/);
+  assert.doesNotMatch(largeRemedy(found[1], { viewportWidth: 140 }), /overflow-wrap/);
+  assert.match(largeRemedy(found[1], { viewportWidth: 139 }), /overflow-wrap="break-word"/);
   assert.match(largeRemedy({ ...found[1], text: 'Flashcards' }), /; a word longer than any line breaks between syllables with `hyphens="auto"`, as a UILabel breaks it$/);
   assert.equal(lines[2], `  overflow rsvp-maybe [220,300 240×64]: runs 58 pt past the 402-wide viewport's side, and nothing scrolls it; ${wrap}`);
   for (const l of lines) assert.doesNotMatch(l, /shrink|smaller|font-size/, 'a remedy never asks for a smaller text');
@@ -1243,7 +1262,6 @@ function verifyPreload({ dir = null, store = null } = {}) {
       return base;
     };
     ${store ? `await patch('../host/web/serve.mjs', { builtAppMatches: async () => true, jsTargetBuild: () => true });
-    await patch('../host/web-js/module.mjs', { fresh: () => true });
     const launch = await patch('agent-launch.mjs', { webChanges: () => ({ all: [], app: [] }), driveStore: () => ({ base: ${JSON.stringify(store)}, profile: ${JSON.stringify(store)} }), removeBrowserProfile: async () => {} });` : ''}
   `;
 }
@@ -1267,8 +1285,7 @@ test('every drive after the build, and the run recorded, select the app the call
     await patch('evidence.mjs', { recordRun: (app) => note('recordRun', app) });
   `);
   try {
-    const r = spawnSync(process.execPath, ['--preload', preload, resolve(scripts, 'verify.mjs'), 'web', '--app', 'original', '--json'],
-      { cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8', timeout: 30_000 });
+    const r = runVerifyChild(['--preload', preload, resolve(scripts, 'verify.mjs'), 'web', '--app', 'original', '--json'], { cwd: root, env: { ...process.env, EXACT_APP_DIR: dir } });
     const lines = existsSync(seen) ? readFileSync(seen, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : [];
     // The tests and the tour; a first screen at each width; the relaunch on the test's store; the run.
     assert.deepEqual(lines.map(([by]) => by).sort(), ['open', 'open', 'open', 'recordRun', 'runTests', 'runTests'], r.stdout + r.stderr);
@@ -1354,8 +1371,7 @@ test.each(['moved clock', 'resource date', 'pinned date', 'duplicate names', 'ex
       mkdirSync(evidence, { recursive: true });
       for (const name of ['web-stale.png', 'android-stale.png', 'web-notes.txt']) writeFileSync(resolve(evidence, name), 'previous run');
     }
-    const r = spawnSync(process.execPath, ['--preload', preload, resolve(import.meta.dir, 'verify.mjs'), 'web', '--app', dir, '--json', '--shots', resolve(dir, 'shots')],
-      {encoding:'utf8',timeout:30000});
+    const r = runVerifyChild(['--preload', preload, resolve(import.meta.dir, 'verify.mjs'), 'web', '--app', dir, '--json', '--shots', resolve(dir, 'shots')]);
     const verdict = JSON.parse(r.stdout);
     if(scenario === 'first screen writes')assert.ok(verdict.checks.every(c=>!c.error),r.stdout+r.stderr);
     if(scenario === 'signal exit')assert.match(verdict.server.died,/exited \(signal SIGTERM\)/);
@@ -1413,18 +1429,17 @@ test.each(['ios', 'windows'])('verify %s captures a fresh server after replay', 
     await patch('agent.mjs',{open:async(o)=>{
       if(o.touch){capture();throw new Error('captured');}
       return {host,clock:async()=>({}),state:async()=>({resources:{},background:{done:0,failed:0}}),tree:async()=>({nodes:[]}),
-        op:async()=>({}),logs:async()=>({lines:[]}),layout:async()=>({}),screenshot:async()=>{},close:async()=>{}};
+        op:async()=>({}),logs:async()=>({lines:[]}),layout:async()=>({}),prefer:async()=>({}),screenshot:async()=>{},close:async()=>{}};
     }});
     await patch('evidence.mjs',{recordRun(){}});
     if(host==='windows')Object.defineProperty(process,'platform',{value:'win32'});
   `);
   try {
-    const r = spawnSync(process.execPath, ['--preload', preload, resolve(import.meta.dir, 'verify.mjs'), host, '--app', dir, '--json'], {encoding:'utf8',timeout:30000});
+    const r = runVerifyChild(['--preload', preload, resolve(import.meta.dir, 'verify.mjs'), host, '--app', dir, '--json']);
     assert.ok(existsSync(resolve(dir, 'capture.json')), r.stdout + r.stderr);
     assert.deepEqual(JSON.parse(readFileSync(resolve(dir, 'capture.json'), 'utf8')), {rows:[],passes:2}, 'capture sees the empty server after the chosen test was replayed');
   } finally { rmSync(dir, {recursive:true,force:true}); }
 }, 30000);
-
 
 // The tour and server lifecycle run unchanged; only the host, build and server process I/O are substituted.
 test('verify retains an earlier tour server crash after a later tour test succeeds', () => {
@@ -1473,7 +1488,7 @@ test('verify retains an earlier tour server crash after a later tour test succee
     }}));
   `);
   try {
-    const r = spawnSync(process.execPath, ['--preload', preload, resolve(import.meta.dir, 'verify.mjs'), 'web', '--app', dir, '--json'], {encoding:'utf8',timeout:30000});
+    const r = runVerifyChild(['--preload', preload, resolve(import.meta.dir, 'verify.mjs'), 'web', '--app', dir, '--json']);
     assert.ok(existsSync(resolve(dir, 'tour.json')), r.stdout + r.stderr);
     const verdict = JSON.parse(r.stdout), later = JSON.parse(readFileSync(resolve(dir, 'later.json'), 'utf8'));
     assert.deepEqual([verdict.tests.passed,verdict.tests.failed],[2,0],r.stdout+r.stderr);
@@ -1482,3 +1497,4 @@ test('verify retains an earlier tour server crash after a later tour test succee
     assert.equal(r.status,1,'a crash in any tour test fails verify');
   } finally {rmSync(dir,{recursive:true,force:true});}
 }, 30000);
+test('runVerifyChild reports a child timeout instead of letting JSON.parse fail on EOF', () => { assert.throws(() => runVerifyChild(['-e', 'setTimeout(() => {}, 5000)'], { timeout: 50 }), /verify child timed out after 50 ms/); });

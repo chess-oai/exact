@@ -11,6 +11,7 @@ import { bringPlatform, ensureShells } from '../scripts/app-shells.mjs';
 import { createApp } from './new.mjs';
 import { checkoutOf, slashRelative, within } from '../scripts/paths.mjs';
 import { takeLock } from '../host/web/build-lock.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 test('an app command receives the LLVM directory relative to the launcher caller', () => {
   const parent = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-llvm-launcher-')));

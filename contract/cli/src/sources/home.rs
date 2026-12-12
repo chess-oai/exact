@@ -36,6 +36,7 @@ impl Loader<'_> {
         debug_assert!(self.sources.homes.is_empty());
         self.sources.homes.resize(self.units.len(), None);
         let real = self.root.real.as_deref().filter(|_| self.root.used_real);
+        self.sources.entry_real_dir = real.map(Path::to_path_buf);
         let mut errors = Vec::new();
         for id in 0..self.units.len() {
             // The entry by `root_key`, saved or not; a later `exact.json` is a module declaration.

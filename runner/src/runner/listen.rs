@@ -19,7 +19,7 @@ impl<D: DataSource> Runner<D> {
 
     /// Where the listener of stream `ticket` stands, if it is one.
     pub fn listen_standing(&self, ticket: u64) -> Option<Standing> {
-        let p = self.pending.iter().find(|p| p.ticket == ticket)?;
+        let p = self.pending.get(ticket)?;
         p.stream?.socket?.listen
     }
 
@@ -29,9 +29,10 @@ impl<D: DataSource> Runner<D> {
     /// [`Standing`]'s word (`holding` is listening again), or `took over`
     /// after a `listening` that replaced a live socket; its id is the
     /// address. False for any other stream.
-    pub(in crate::runner) fn listen_event(&mut self, pos: usize, m: &crate::Message) -> bool {
-        let target = self.pending[pos].target;
-        let socket = self.pending[pos].stream.and_then(|s| s.socket);
+    pub(in crate::runner) fn listen_event(&mut self, ticket: u64, m: &crate::Message) -> bool {
+        let p = self.pending.get(ticket).expect("pending listener");
+        let target = p.target;
+        let socket = p.stream.and_then(|s| s.socket);
         if socket.and_then(|s| s.listen).is_none() {
             return false;
         }
@@ -65,12 +66,20 @@ impl<D: DataSource> Runner<D> {
             _ => exact_num::text!("listen {} {}: held again", name, id),
         };
         self.log(line);
-        let count = self.pending[pos].stream.as_mut();
+        let count = self
+            .pending
+            .get_mut(ticket)
+            .expect("pending listener")
+            .stream
+            .as_mut();
         if let Some(s) = count.and_then(|s| s.socket.as_mut()) {
             // A waiting listener has not bound, so it stays pending.
             if s.ready_state == 1 || standing == Standing::Waiting {
                 s.listen = Some(standing);
             }
+        }
+        if let Target::Resource(i) = target {
+            self.mark_member_dirty(i);
         }
         self.sync_pending_flags();
         true

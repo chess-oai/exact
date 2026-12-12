@@ -214,7 +214,7 @@ fn event(rng: &mut Rng, kind: EventKind) -> Option<Event> {
             Event::of_host_kind(43, rng.pick(&["Meta\nMetaLeft\nfalse", "a\nKeyA\nfalse"])).unwrap()
         }
         EventKind::Submit => Event::Submit,
-        EventKind::Load => Event::Load,
+        EventKind::Load => Event::Load(None),
         EventKind::Message => Event::Message(text(rng)),
         EventKind::Contextmenu => Event::Contextmenu,
         EventKind::Dblclick => Event::Dblclick,

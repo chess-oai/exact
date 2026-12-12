@@ -187,7 +187,7 @@ extension Presenter {
     /// A frame layout sent for `v`, drawn on the grid; a box whose origin
     /// moves moves its children's edges with it. Inside an animation UIKit
     /// has open, it moves only if the last frame showed it (`moveOrPlace`).
-    func applyFrame(_ v: NodeView, _ rect: CGRect) { moveOrPlace(v) { frame(v, rect) } }
+    package func applyFrame(_ v: NodeView, _ rect: CGRect) { moveOrPlace(v) { frame(v, rect) } }
     private func frame(_ v: NodeView, _ rect: CGRect) {
         let origin = gridOrigin(above: v)
         let place = PixelGrid.place(rect, in: origin, scale: gridScale(under: origin))
@@ -206,9 +206,10 @@ extension Presenter {
             // A box is drawn past its frame by its reach and ancestor cover (LLP 1123 D13)
             reached = v.reached(place)
             let framed = reached?.frame ?? v.unreachedFrameInParent(at: place)
-            if v.kind == "native", framed.size != v.frame.size, UIView.inheritedAnimationDuration > 0, let natives = session?.natives {
+            let frameChanged = v.frame != framed
+            if v.kind == "native", framed.size != v.frame.size, Presenter.animationMayBeOpen, let natives = session?.natives {
                 natives.resize(v) { v.frame = framed }
-            } else if v.frame != framed {
+            } else if frameChanged {
                 v.frame = framed
             }
             if v.bounds.origin != .zero { v.bounds.origin = .zero }
@@ -220,6 +221,7 @@ extension Presenter {
                 v.more.appliedParentOrigin = nextParentOrigin
             }
             if originChanged { v.repositionChildrenForOriginChange() }
+            if frameChanged || originChanged, v === navigation.container { navigation.fitOwner() }
             if let parent = v.parentNode, v.hasFrameOutset || parent.cover != .zero {
                 if applying { owners.noteCoverDirty(parent.id) } else { v.syncAncestorsCover() }
             }
@@ -234,7 +236,8 @@ extension Presenter {
         // placed by its list once the batch's ops stand (`GroupedListView.mount`), and at once outside a batch.
         let native = applying ? nil : v.scrollView
         if applying, v.extras?.scrollTerms != nil, v.scrollView != nil { owners.write(v.id) }
-        else if let sv = v.scroll ?? native { let f = v.scrollFrame; if sv.frame != f { sv.frame = f } }
+        else if let sv = v.scroll ?? native { v.placeScrollFrame(sv, v.scrollFrame) }
+        v.scrollPortChanged()
         if v.fieldWaits, rect.width > 0 || rect.height > 0 { v.makeWaitingField() } // its box laid out (MenuHost.waitingFields)
         if v.field != nil { v.layoutField() }
         if v.textArea != nil { v.layoutTextArea() }

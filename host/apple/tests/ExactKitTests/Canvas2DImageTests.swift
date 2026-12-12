@@ -253,4 +253,46 @@ final class Canvas2DImageTests: XCTestCase {
         host.load(["app:/tmp/freeze/escape.png"])
         wait(for: [escaped], timeout: 10)
     }
+
+    /// A missing `app:/` file fails once and does not re-dispatch background decodes on
+    /// repeated `load` calls until the file actually appears on disk with a stamp.
+    func testMissingAppFileStaysFailedUntilFileArrives() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("canvas2d-missing-\(UUID().uuidString)")
+        let freeze = root.appendingPathComponent("freeze", isDirectory: true)
+        try FileManager.default.createDirectory(at: freeze, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        AppFiles.learn(["roots": ["tmp": root.path]])
+
+        let host = Canvas2DHost()
+        let src = "app:/tmp/freeze/late.png"
+        let disk = freeze.appendingPathComponent("late.png")
+
+        var results: [Bool] = []
+        let failedOnce = expectation(description: "missing app:/ fails once")
+        host.onImage = { name, image in
+            XCTAssertEqual(name, src)
+            results.append(image != nil)
+            if results.count == 1 { failedOnce.fulfill() }
+        }
+        host.load([src])
+        wait(for: [failedOnce], timeout: 10)
+        XCTAssertEqual(results, [false])
+
+        // Repeating load while the file is still missing must not start another decode.
+        host.load([src])
+        XCTAssertEqual(host.loadingCount, 0, "missing app:/ handle must not thrash background decodes")
+
+        // Writing the file gives it a stamp; the next load decodes it cleanly.
+        let img = try XCTUnwrap(Canvas2DSpace.srgb8.image([10, 200, 30, 255], width: 1, height: 1))
+        try XCTUnwrap(canvas2DEncode(img, type: "image/png", quality: nil)).write(to: disk)
+        let loaded = expectation(description: "late app:/ decodes once present")
+        host.onImage = { name, image in
+            XCTAssertEqual(name, src)
+            XCTAssertNotNil(image)
+            loaded.fulfill()
+        }
+        host.load([src])
+        wait(for: [loaded], timeout: 10)
+        XCTAssertNotNil(host.canvasImage(src))
+    }
 }

@@ -4,15 +4,16 @@
 // its own opacity, its active `background-color` in place of its
 // background, and its active `color` as its text colour, which its
 // subtree takes as CSS's `color` is taken (a descendant with a colour of its
-// own keeps it). Eased in and back on the scale's curve and duration, at once
-// under the agent's clock; a release before the press was ever on screen
-// waits until it has eased in, as the scale's does. No runner round trip.
+// own keeps it). Eased in and back, each property on its own timing (D7
+// "Timing", PressTiming.swift), at once under the agent's clock; a release
+// before the press was ever on screen lands it at once and lets it go a
+// frame later (item 3), as the scale's does. No runner round trip.
 //
 // The opacity is an additive Core Animation on `opacity`, as the platform's
 // dim is (PressFeedback.swift), so it composes with every engine write. The
 // colours stand in the views' styles for the keys they replace, the engine's
 // values kept beside them (`pressPainted`, which an engine write passes
-// through), and the change cross-fades.
+// through), and the change cross-fades (`inkPress`).
 //
 // A node's `:active` (LLP 1121 D8) lowers to these rows, its opacity to
 // `press_opacity_to`: an absolute target the press eases to from what shows
@@ -36,8 +37,16 @@ struct PressPaint {
     var at: CFTimeInterval = 0
     /// A release that came before the press was on screen, held.
     var releaseHeld = false
-    /// The opacity's progress, 0 at rest and 1 held, on the scale's curve.
+    /// The opacity's progress, 0 at rest and 1 held.
     var ease = PressFeedback(from: 0, to: 0, start: 0)
+    /// The translate's progress.
+    var shift = PressFeedback(from: 0, to: 0, start: 0)
+    /// The cross-fade's progress (`inkPress`).
+    var ink = PressFeedback(from: 0, to: 0, start: 0)
+    /// The background's progress, where it moves on its own fill.
+    var fill = PressFeedback(from: 0, to: 0, start: 0)
+    /// Whether the colour cross-fades the layers below (`inkPress`).
+    var inksBelow = false
     /// How much opacity a full press takes away: the node's own at the
     /// press, less its `-exact-press-opacity` share of it.
     var depth: Float = 0
@@ -58,17 +67,20 @@ struct PressPaint {
     /// The opacity the looks that hold show, if one names it.
     var lookOpacity: Float?
     var lookMotionStates: UInt8 = 0
-    /// The text colour the looks that hold show, if one names it, and the
-    /// one the views below were last given (`inkLooks`).
+    /// The text colour an active look explicitly writes (`lookInk`), whether the
+    /// winning active look cleared `color` to `unset` (`lookColorUnset`, inheriting
+    /// live ancestor colour updates), and the last colour lent below (`lookInkLent`).
     var lookInk: BatchValue?
+    var lookColorUnset = false
     var lookInkLent: BatchValue?
     /// Whether the press `pressed` tracks has left the box (`pressFollows`).
     var outside = false
     /// As a node that was never pressed (nor looked) holds it.
     var atRest: Bool {
-        !down && at == 0 && !releaseHeld && ease.rests(at: 0) && depth == 0 && inked.isEmpty && rest.isEmpty
+        !down && at == 0 && !releaseHeld && ease.rests(at: 0) && shift.rests(at: 0) && ink.rests(at: 0) && fill.rests(at: 0) && !inksBelow
+            && depth == 0 && inked.isEmpty && rest.isEmpty
             && overlay.isEmpty && inkedBy.view == nil && lookBase == nil && !hovered && !focusShown && lookOpacity == nil
-            && lookInk == nil && lookInkLent == nil && !outside
+            && lookInk == nil && !lookColorUnset && lookInkLent == nil && !outside
     }
 }
 
@@ -79,11 +91,16 @@ struct WeakNodeView { weak var view: NodeView? }
 extension NodeView {
     /// Whether the text colour it shows is its own: written (a moving one
     /// included, `style.rs`), its own press's (LLP 1061 D7) or a look's that
-    /// holds (LLP 1121 D8), not one an ancestor lends it. A platform field
-    /// takes no other (LLP 1115 D4).
+    /// holds (LLP 1121 D8), not one an ancestor lends it. An active look with
+    /// `color="unset"` (`lookColorUnset`) clears its own written colour so
+    /// ancestor colour updates reach it. A platform field takes no other (LLP 1115 D4).
     package var showsOwnTextColor: Bool {
-        wrote("text_color") || (pressPaint.down && style["press_color"] != nil) || pressPaint.lookInk != nil
+        (!pressPaint.lookColorUnset && wrote("text_color")) || (pressPaint.down && style["press_color"] != nil) || pressPaint.lookInk != nil
     }
+    /// Whether its text shows the colour its style holds: its own (`showsOwnTextColor`), or the one
+    /// around it, which an active look's `color="unset"` asks for (CSS `unset` inherits `color`).
+    /// A platform field shows its own `FieldText` otherwise (LLP 1115 D4).
+    package var usesTextColor: Bool { showsOwnTextColor || pressPaint.lookColorUnset }
     package var pressIsDown: Bool { holds("active") || pressed && !pressPaint.outside }
     /// The rows of the pressed paint (LLP 1061 D7).
     static let pressPaintRows = ["press_translate", "press_translate_percent", "press_opacity", "press_opacity_to", "press_background_color", "press_color"]
@@ -119,12 +136,20 @@ extension NodeView {
     func relook() {
         HeldState.propsChanged() // a node disabled, or under a disabled one, holds no state
         refreshLookMotion()
+        defer {
+            #if os(macOS)
+            updateAuthoredFocusRing()
+            #else
+            updateFocusRing()
+            #endif
+        }
         guard let base = pressPaint.lookBase else { return }
         #if os(iOS)
         if dropsNativeSelectLooks() { lookHover(false) }
         #endif
         restyleForPress(pressPainted(looked(base)))
         inkLooks()
+        if pressPaint.lookColorUnset { liveLender()?.inkAgain() }
         refreshPressOpacity()
         #if os(iOS) || os(tvOS)
         if groupedShadowCard != nil { presenter?.requestProjectionSync() }
@@ -143,20 +168,24 @@ extension NodeView {
         #endif
     }
 
-    /// Show the pressed paint (`down`) or ease it back; `instantly` drops it.
-    func paintPress(_ down: Bool, instantly: Bool = false) {
+    /// Show the pressed paint (`down`) or ease it back, at `now` on the
+    /// host's clock; `instantly` drops it.
+    func paintPress(_ down: Bool, instantly: Bool = false, at now: CFTimeInterval = CACurrentMediaTime()) {
         if down, pressPaint.releaseHeld { pressPaint.releaseHeld = false; return }
         guard down != pressPaint.down else { return }
         guard !down || Self.pressPaintRows.contains(where: { style[$0] != nil }) else { return }
-        let now = CACurrentMediaTime()
         let still = instantly || ExactEnv.agentFreezes
         if !down, !still, now - pressPaint.at < PressFeedback.unseen {
+            // Released before the press was presented (D7 "Timing" item 3):
+            // it lands at its pressed values at once and is let go a frame later.
             pressPaint.releaseHeld = true
+            fadePressOpacity(true, at: now, still: true)
+            landInk(at: now)
             let at = pressPaint.at
-            DispatchQueue.main.asyncAfter(deadline: .now() + PressFeedback.duration) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + PressFeedback.unseen) { [weak self] in
                 guard let self, pressPaint.releaseHeld, pressPaint.at == at else { return }
                 pressPaint.releaseHeld = false
-                paintPress(false)
+                paintPress(false, at: max(CACurrentMediaTime(), now + PressFeedback.unseen))
             }
             return
         }
@@ -164,49 +193,71 @@ extension NodeView {
         pressPaint.down = down
         if down { pressPaint.at = now }
         fadePressOpacity(down, at: now, still: still)
-        inkPress(down, still: still)
+        inkPress(down, still: still, at: now)
     }
 
     private func fadePressOpacity(_ down: Bool, at now: CFTimeInterval, still: Bool) {
         if down { pressPaint.depth = pressDepth(style) }
         // The clock moves whatever the depth, so a depth that comes later
         // takes the press's real progress.
-        if still { pressPaint.ease = PressFeedback(from: down ? 1 : 0, to: down ? 1 : 0, start: now) } else { pressPaint.ease.aim(down ? 1 : 0, at: now) }
-        installPressFade(pressPaint.depth, still: still)
-        if let layer = paintLayer { PressTranslation.apply(style, to: layer, ease: pressPaint.ease, still: still) }
+        let target: CGFloat = down ? 1 : 0
+        if still {
+            pressPaint.ease = PressFeedback(from: target, to: target, start: now, curve: .still)
+            pressPaint.shift = pressPaint.ease
+        } else {
+            let offset = PressTranslation.offset(style, bounds: laidOutBox)
+            pressPaint.ease.aim(target, at: now, timing: PressEdgeTiming.of(style, .opacity, down: down), property: .opacity,
+                                rest: 0, pressed: 1, distance: Double(abs(pressPaint.depth)))
+            pressPaint.shift.aim(target, at: now, timing: PressEdgeTiming.of(style, .translate, down: down), property: .translate,
+                                 rest: 0, pressed: 1, distance: Double(max(abs(offset[0]), abs(offset[1]))))
+        }
+        installPressFade(pressPaint.depth, still: still, at: now)
+        if let layer = paintLayer { PressTranslation.apply(style, to: layer, ease: pressPaint.shift, still: still, at: now) }
     }
 
     /// The press's opacity fade for `depth` as the press's ease describes it
     /// now: the same curve and start, so what shows is `-depth × progress` at
     /// every frame; held at its end once settled (always, on the agent's clock).
-    private func installPressFade(_ depth: Float, still: Bool) {
+    private func installPressFade(_ depth: Float, still: Bool, at now: CFTimeInterval = CACurrentMediaTime()) {
         guard let layer = paintLayer else { return }
         let key = "pressOpacity", e = pressPaint.ease
-        let settled = still || e.settled(at: CACurrentMediaTime())
+        let settled = still || e.settled(at: now)
         guard depth != 0, !(settled && e.to == 0) else { layer.removeAnimation(forKey: key); return }
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.isAdditive = true
-        fade.fillMode = .both
         if settled {
             // Held: what the dim's hold is (PressFeedback.swift `dimPress`).
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.isAdditive = true
+            fade.fillMode = .both
             fade.fromValue = -depth * Float(e.to)
             fade.toValue = -depth * Float(e.to)
             fade.duration = .greatestFiniteMagnitude
             fade.isRemovedOnCompletion = false
-        } else {
-            fade.fromValue = -depth * Float(e.from)
-            fade.toValue = -depth * Float(e.to)
-            fade.beginTime = layer.convertTime(e.start, from: nil)
-            fade.duration = PressFeedback.duration
-            fade.timingFunction = PressFeedback.timing
-            fade.isRemovedOnCompletion = e.to == 0
+            layer.add(fade, forKey: key)
+            return
         }
-        layer.add(fade, forKey: key)
+        let ease = e.animation("opacity", on: layer) { -depth * Float($0) }
+        ease.isAdditive = true
+        ease.fillMode = .both
+        ease.isRemovedOnCompletion = e.to == 0
+        layer.add(ease, forKey: key)
     }
 
     /// The colours on (`down`) or off: this view's background, and the text
-    /// colour of every view below that takes this one's.
-    private func inkPress(_ down: Bool, still: Bool) {
+    /// colour of every view below that takes this one's, each on its timing
+    /// (D7 "Timing" item 7). Where the background is a layer's fill and
+    /// moves apart (`fillMovesApart`), the fill moves on its own track and
+    /// the text colour cross-fades the layers below, text this view draws
+    /// itself changing at once; else one cross-fade of this view's layer
+    /// carries both.
+    private func inkPress(_ down: Bool, still: Bool, at now: CFTimeInterval) {
+        let target: CGFloat = down ? 1 : 0
+        let colour = style["press_color"] == nil ? nil : PressEdgeTiming.of(style, .color, down: down)
+        let ground = style["press_background_color"] == nil ? nil : PressEdgeTiming.of(style, .backgroundColor, down: down)
+        // Only a fill that moves apart asks where the fill is: the box
+        // reaches its layers at display, so it goes on now, before and after.
+        let splits = ground != nil && !still && Self.fillMovesApart(style)
+        if splits { applyBoxLayer() }
+        let before = splits ? fillLayers.map { (layer: $0.layer, keyPath: $0.keyPath, color: Self.fillColor($0.layer, $0.keyPath)) } : []
         let changed: Bool
         if down {
             // Itself first, so a colour the engine gives it mid-press finds it.
@@ -224,17 +275,128 @@ extension NodeView {
             pressPaint.lookInkLent = nil
             inkLooks()
         }
-        guard changed, !still, let layer = paintLayer else { return }
-        let fade = CATransition()
-        fade.type = .fade
-        fade.duration = PressFeedback.duration
-        fade.timingFunction = PressFeedback.timing
-        layer.add(fade, forKey: kCATransition)
+        endPressCrossFade()
+        for (layer, _) in fillLayers { layer.removeAnimation(forKey: Self.fillKey) }
+        if still {
+            pressPaint.ink = PressFeedback(from: target, to: target, start: now, curve: .still)
+            pressPaint.fill = pressPaint.ink
+            return
+        }
+        guard changed, let layer = paintLayer else { return }
+        if splits { applyBoxLayer() }
+        // The fills this edge recoloured, with the colours at rest and pressed.
+        let moved: [(layer: CALayer, keyPath: String, rest: CGColor?, pressed: CGColor?)] = !splits ? [] : fillLayers.compactMap { fill in
+            let was = before.first { $0.layer === fill.layer && $0.keyPath == fill.keyPath }?.color ?? nil
+            let shows = Self.fillColor(fill.layer, fill.keyPath)
+            return was == shows ? nil : (fill.layer, fill.keyPath, down ? was : shows, down ? shows : was)
+        }
+        if let ground, !moved.isEmpty {
+            pressPaint.fill.aim(target, at: now, timing: ground, property: .backgroundColor, rest: 0, pressed: 1, distance: 1)
+            let fill = pressPaint.fill
+            if fill.moves {
+                for (layer, keyPath, rest, pressed) in moved {
+                    let animation = fill.animation(keyPath, on: layer) { Self.mix(rest, pressed, $0) }
+                    animation.fillMode = .backwards
+                    layer.add(animation, forKey: Self.fillKey)
+                }
+            }
+            pressPaint.ink.aim(target, at: now, timing: colour ?? .atOnce, property: .color, rest: 0, pressed: 1, distance: 1)
+            guard pressPaint.ink.moves else { return }
+            let fills = Set(moved.map { ObjectIdentifier($0.layer) })
+            for sublayer in layer.sublayers ?? [] where !fills.contains(ObjectIdentifier(sublayer)) {
+                sublayer.add(crossFade(pressPaint.ink, on: sublayer), forKey: kCATransition)
+            }
+            pressPaint.inksBelow = true
+            return
+        }
+        // One cross-fade: on the colour's timing where the press writes one
+        // its list times, else on the background's.
+        let timed: (property: PressProperty, timing: PressEdgeTiming)
+        if let colour, colour != .atOnce || ground == nil { timed = (.color, colour) }
+        else { timed = (.backgroundColor, ground ?? PressEdgeTiming.of(style, .backgroundColor, down: down)) }
+        pressPaint.ink.aim(target, at: now, timing: timed.timing, property: timed.property, rest: 0, pressed: 1, distance: 1)
+        pressPaint.fill = pressPaint.ink
+        guard pressPaint.ink.moves else { return }
+        layer.add(crossFade(pressPaint.ink, on: layer), forKey: kCATransition)
     }
 
-    /// A CATransition holds the whole subtree's old pixels. End it when a
+    /// Whether a pressed background moves apart from the cross-fade the
+    /// colour takes, on a fill of its own: where their timings differ at
+    /// either edge, so that a fill in motion keeps its own track when the
+    /// press turns, or where the background's is not one a cross-fade can
+    /// play (`PressEdgeTiming.fades`).
+    static func fillMovesApart(_ style: NodeStyle) -> Bool {
+        [true, false].contains { down in
+            let ground = PressEdgeTiming.of(style, .backgroundColor, down: down)
+            let colour = style["press_color"] == nil ? ground : PressEdgeTiming.of(style, .color, down: down)
+            return colour != ground || !ground.fades
+        }
+    }
+
+    /// The press's colours shown at once, pressed: the cross-fades and the
+    /// fill's own motion off.
+    private func landInk(at now: CFTimeInterval) {
+        endPressCrossFade()
+        for (layer, _) in fillLayers { layer.removeAnimation(forKey: Self.fillKey) }
+        pressPaint.ink = PressFeedback(from: 1, to: 1, start: now, curve: .still)
+        pressPaint.fill = pressPaint.ink
+    }
+
+    /// A cross-fade of `layer` from where `e` starts moving to its end, on
+    /// its curve where that is one cubic, else on Core Animation's default.
+    /// Core Animation keeps a transition under `kCATransition`, whatever key
+    /// it is given.
+    private func crossFade(_ e: PressFeedback, on layer: CALayer) -> CATransition {
+        let fade = CATransition()
+        fade.type = .fade
+        fade.duration = max(e.curve?.duration ?? PressFeedback.duration, PressFeedback.shortest)
+        fade.timingFunction = e.timingFunction ?? CAMediaTimingFunction(name: .default)
+        if let delay = e.curve?.delay, delay != 0 {
+            fade.beginTime = layer.convertTime(e.start + delay, from: nil)
+            fade.fillMode = .backwards
+        }
+        return fade
+    }
+
+    /// The key of a fill's own motion.
+    private static let fillKey = "pressFill"
+
+    /// The layers that may fill with this view's background, each with the
+    /// key path of the colour it fills with.
+    private var fillLayers: [(layer: CALayer, keyPath: String)] {
+        guard let layer = paintLayer else { return [] }
+        guard let fill = boxFill else { return [(layer, "backgroundColor")] }
+        return [(layer, "backgroundColor"), (fill, fill is CAShapeLayer ? "fillColor" : "backgroundColor")]
+    }
+
+    private static func fillColor(_ layer: CALayer, _ keyPath: String) -> CGColor? {
+        keyPath == "fillColor" ? (layer as? CAShapeLayer)?.fillColor : layer.backgroundColor
+    }
+
+    /// The colour `p` of the way from `a` to `b`, in extended sRGB; a
+    /// missing one is the other, clear.
+    static func mix(_ a: CGColor?, _ b: CGColor?, _ p: CGFloat) -> CGColor {
+        let clear = CGColor(gray: 0, alpha: 0)
+        guard let space = CGColorSpace(name: CGColorSpace.extendedSRGB),
+              var from = (a ?? b)?.converted(to: space, intent: .defaultIntent, options: nil)?.components,
+              var to = (b ?? a)?.converted(to: space, intent: .defaultIntent, options: nil)?.components,
+              from.count == 4, to.count == 4 else { return (p < 0.5 ? a : b) ?? clear }
+        if a == nil { from[3] = 0 }
+        if b == nil { to[3] = 0 }
+        var mixed = zip(from, to).map { $0 + ($1 - $0) * p }
+        mixed[3] = min(1, max(0, mixed[3]))
+        return CGColor(colorSpace: space, components: mixed) ?? clear
+    }
+
+    /// A CATransition holds the pixels of the layers it fades. End it when a
     /// batch changes that subtree, so stale content cannot fade over the new.
-    func endPressCrossFade() { paintLayer?.removeAnimation(forKey: kCATransition) }
+    func endPressCrossFade() {
+        guard let layer = paintLayer else { return }
+        layer.removeAnimation(forKey: kCATransition)
+        guard pressPaint.inksBelow else { return }
+        pressPaint.inksBelow = false
+        for sublayer in layer.sublayers ?? [] { sublayer.removeAnimation(forKey: kCATransition) }
+    }
 
     /// The views under `view` whose text colour is the pressed node's: none
     /// written of their own, and either one this press already colours or
@@ -249,10 +411,12 @@ extension NodeView {
             // A mode boundary (`-exact-mode`, LLP 1121 D7) writes the colour around it again in its own tuple, a
             // value of its own: it takes the colour too, and the views below it that take that value. A control's
             // colour is the platform's, never one it inherits.
-            let boundary = node.wrote("mode") && node.kind != "control"
+            let boundary = (node.wrote("mode") && node.kind != "control") || node.pressPaint.lookColorUnset
             guard !node.showsOwnTextColor, boundary || node.pressPaint.inkedBy.view === self || node.style["text_color"] == inherited
                 || (node.pressPaint.inkedBy.view != nil && node.pressPaint.rest["text_color"] ?? nil == inherited) else { continue }
-            let base = node.pressPaint.overlay["text_color"] == nil ? node.style["text_color"] : node.pressPaint.rest["text_color"] ?? nil
+            let base = node.pressPaint.lookColorUnset
+                ? node.pressPaint.lookBase?["text_color"]
+                : (node.pressPaint.overlay["text_color"] == nil ? node.style["text_color"] : node.pressPaint.rest["text_color"] ?? nil)
             if !pressPaint.inked.contains(where: { $0.view === node }) { pressPaint.inked.append(WeakNodeView(view: node)) }
             node.pressPaint.inkedBy = WeakNodeView(view: self)
             node.standInForPress(["text_color": ink])
@@ -295,19 +459,52 @@ extension NodeView {
         if !pressPaint.down { endPressStandIn() }
         else if Self.pressOverlay(style)["text_color"] == nil { endPressStandIn(only: ["text_color"]) }
         else { pressPaint.inkedBy = WeakNodeView() } // its own press colours it: nothing of `pressing`'s on it
+        if pressPaint.lookColorUnset, pressInk == nil, lent != nil { inkAgain() }
     }
 
     /// The nearest node above that would colour this view now (`lent`), no
-    /// colour written between.
+    /// colour written between. An active press/look colour above takes priority
+    /// over an intermediate `lookColorUnset` node lending its parent's base colour.
     private func liveLender() -> NodeView? {
+        var unsetLender: NodeView?
         var view = superview
         while let current = view {
             if let node = current as? NodeView {
                 // (A press colour shows over the node's own written one; the written one stops what is above.)
-                if node.lent != nil { return node }
-                if node.wrote("text_color") { return nil }
+                if node.pressInk != nil || node.pressPaint.lookInk != nil { return node }
+                if !node.pressPaint.lookColorUnset {
+                    if node.lent != nil { return node }
+                    if node.wrote("text_color") { return unsetLender }
+                } else if unsetLender == nil, node.lent != nil {
+                    unsetLender = node
+                }
             }
             view = current.superview
+        }
+        return unsetLender
+    }
+
+    /// The base colour this node inherits from above, beneath any active press/look
+    /// overlay currently lent by an ancestor (`liveLender()` reapplies that overlay on top).
+    private var inheritedBaseTextColor: BatchValue? {
+        var at = nodeSuperview
+        while let parent = at {
+            if let rest = parent.pressPaint.rest["text_color"] { return rest }
+            if !parent.pressPaint.lookColorUnset {
+                if let base = parent.pressPaint.lookBase?["text_color"] { return base }
+                if let color = parent.style["text_color"] { return color }
+            }
+            at = parent.nodeSuperview
+        }
+        return nil
+    }
+
+    /// The look colour this node lends below: an explicit look `color`, or while
+    /// `color="unset"` clears a written base colour, the inherited colour around it.
+    private var lookInkToLend: BatchValue? {
+        if let ink = pressPaint.lookInk { return ink }
+        if pressPaint.lookColorUnset, let around = inheritedBaseTextColor, around != pressPaint.lookBase?["text_color"] {
+            return around
         }
         return nil
     }
@@ -317,7 +514,7 @@ extension NodeView {
     /// release waiting), else that of a look that holds.
     private var lent: (ink: BatchValue, inherited: BatchValue?)? {
         if let ink = pressInk { return (ink, pressPaint.rest["text_color"] ?? nil) }
-        return pressPaint.lookInk.map { ($0, pressPaint.lookBase?["text_color"]) }
+        return lookInkToLend.map { ($0, pressPaint.lookBase?["text_color"]) }
     }
 
     /// Its press's colour while that is down (or its release waiting).
@@ -337,7 +534,7 @@ extension NodeView {
                 by.endInk(below: view, by: by)
             }
         }
-        for view in views where !view.wrote("text_color") {
+        for view in views where !view.showsOwnTextColor {
             guard let lender = view.liveLender(), lenders.insert(ObjectIdentifier(lender)).inserted else { continue }
             lender.inkAgain()
         }
@@ -350,6 +547,7 @@ extension NodeView {
     func refreshPressInheritance() {
         if pressed || holds("active") { showPress(pressIsDown) }
         inkLooks()
+        if pressPaint.lookColorUnset { liveLender()?.inkAgain() }
         guard pressPaint.down, !showsOwnTextColor else { return }
         liveLender()?.inkAgain()
     }
@@ -365,7 +563,7 @@ extension NodeView {
     /// ancestor's that shows, `liveLender`). Under its own press's colour that
     /// one shows; the release lends the look's (`inkPress`).
     private func inkLooks() {
-        let ink = pressPaint.lookInk
+        let ink = lookInkToLend
         guard ink != pressPaint.lookInkLent, pressInk == nil else { return }
         pressPaint.lookInkLent = ink
         if ink != nil { inkAgain(); return }
@@ -423,7 +621,7 @@ extension NodeView {
         // Held, easing in or easing out: the fade is always `-depth ×
         // progress` on the press's own ease, so what shows moves with it, as
         // on the web and Linux (`shown + (to − shown) × progress`).
-        guard pressPaint.down || pressPaint.ease.factor(at: CACurrentMediaTime()) > 0 else { return }
+        guard pressPaint.down || !pressPaint.ease.settled(at: CACurrentMediaTime()) else { return }
         let depth = pressDepth(s ?? style)
         guard depth != pressPaint.depth else { return }
         pressPaint.depth = depth
@@ -438,9 +636,10 @@ extension NodeView {
         return own
     }
 
-    /// The style keys a state look stands in (its opacity is a layer's,
-    /// `applyLookOpacity`; its text colour also its subtree's, `inkLooks`).
-    static let lookRows = ["background_color", "text_color", "border_color_top", "border_color_right", "border_color_bottom", "border_color_left", "box_shadow"]
+    /// The style keys a state look stands in, generated from `kernel/tables/schema.json`
+    /// (`opacity` is a layer animation, `applyLookOpacity`; `scale` rides `lookMotion`;
+    /// `text_color` also reaches the subtree, `inkLooks`).
+    static let lookRows = SchemaLookRows.styleKeys
 
     /// An engine style as this view shows it: its `:hover` then its
     /// `:focus-visible` look over it while they hold (none on a disabled
@@ -475,6 +674,7 @@ extension NodeView {
     private func looked(_ s: NodeStyle) -> NodeStyle {
         pressPaint.lookOpacity = nil
         pressPaint.lookInk = nil
+        pressPaint.lookColorUnset = false
         guard !disabled, !dropsNativeSelectLooks(s) else { return s }
         var s = s
         // The real state's, or one held beside it (HeldState.swift).
@@ -484,11 +684,18 @@ extension NodeView {
                 // A row the look clears is null: CSS's `unset`, for `color` the colour around (inherited), for the
                 // rest their initial value, none (no shadow).
                 if case .null? = look[key] {
-                    if key == "text_color", let around = nodeSuperview?.style["text_color"] { s[key] = around } else { s.removeValue(forKey: key) }
+                    if key == "text_color", let around = inheritedBaseTextColor { s[key] = around } else { s.removeValue(forKey: key) }
                 } else if let value = look[key] { s[key] = value }
             }
-            if let o = look["opacity"]?.number { pressPaint.lookOpacity = Float(min(1, max(0, o))) }
-            if look["text_color"] != nil, let ink = s["text_color"] { pressPaint.lookInk = ink }
+            if case .null? = look["opacity"] { pressPaint.lookOpacity = nil }
+            else if let o = look["opacity"]?.number { pressPaint.lookOpacity = Float(min(1, max(0, o))) }
+            if case .null? = look["text_color"] {
+                pressPaint.lookColorUnset = true
+                pressPaint.lookInk = nil
+            } else if let value = look["text_color"] {
+                pressPaint.lookColorUnset = false
+                pressPaint.lookInk = value
+            }
         }
         return s
     }
@@ -535,7 +742,7 @@ extension NodeView {
             // A colour a press above lends it, where its own press writes none, stays; a colour of its own now
             // ends that lender's colour below it too.
             if overlay["text_color"] == nil, let lent, let lender = pressPaint.inkedBy.view {
-                if !Self.writes(s, "text_color"), pressPaint.lookInk == nil { overlay["text_color"] = lent }
+                if !(Self.writes(s, "text_color") && !pressPaint.lookColorUnset), pressPaint.lookInk == nil { overlay["text_color"] = lent }
                 else { endInk(below: self, by: lender); pressPaint.inkedBy = WeakNodeView() }
             }
             refreshPressOpacity(s)
@@ -548,7 +755,7 @@ extension NodeView {
                 let kept = Set(pressPaint.inked.compactMap { $0.view.map(ObjectIdentifier.init) })
                 endInked(before.filter { !kept.contains(ObjectIdentifier($0)) })
             }
-        } else if Self.writes(s, "text_color") || pressPaint.lookInk != nil, overlay["text_color"] != nil {
+        } else if (Self.writes(s, "text_color") && !pressPaint.lookColorUnset) || pressPaint.lookInk != nil, overlay["text_color"] != nil {
             // Its own colour now (a look's included), and what is below it takes that one.
             overlay["text_color"] = nil
             if let pressing = pressPaint.inkedBy.view { endInk(below: self, by: pressing); pressPaint.inkedBy = WeakNodeView() }
@@ -586,10 +793,18 @@ extension NodeView {
         endInked(pressPaint.inked.compactMap(\.view).filter { $0 !== self })
         if pressPaint.lookInkLent != nil { endInk(below: self, by: self) }
         if let layer = paintLayer { PressTranslation.restore(layer) }
+        endPressCrossFade()
+        for (layer, _) in fillLayers { layer.removeAnimation(forKey: Self.fillKey) }
         paintLayer?.removeAnimation(forKey: "pressOpacity")
         paintLayer?.removeAnimation(forKey: "lookOpacity")
         paintLayer?.removeAnimation(forKey: "nativeActiveOpacity")
         paintLayer?.removeAnimation(forKey: "nativeActiveScale")
+        #if os(macOS)
+        layer?.sublayers?.first { $0.name == "exact.authoredFocus" }?.removeFromSuperlayer()
+        #else
+        focusRing?.removeFromSuperlayer()
+        focusRing = nil
+        #endif
         pressPaint = PressPaint()
     }
 }

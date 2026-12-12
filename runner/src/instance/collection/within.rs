@@ -70,6 +70,19 @@ impl Collection {
         if self.index.height(0)? == 0.0 || self.index.height(last)? == 0.0 || self.start_owed {
             return None;
         }
+        let (visible_range, visible_range_mask) = if self.visible_range.handler {
+            if self.visible_range.pending {
+                return None;
+            }
+            let current = self.visible_range_now().ok()??;
+            if self.visible_range.last != Some(current) {
+                return None;
+            }
+            let (band, mask) = self.index.visible_range_quiet_band(current, g.port_main)?;
+            (Some(band), mask)
+        } else {
+            (None, 0)
+        };
         Some(CollectionWindow {
             built,
             retire,
@@ -82,6 +95,8 @@ impl Collection {
                 | u8::from(self.edge_armed[1]) << 3,
             lead_seconds: LEAD_SECONDS,
             max_lead: g.port_main * 2.0,
+            visible_range,
+            visible_range_mask,
         })
     }
 
@@ -141,6 +156,7 @@ impl Collection {
             || self.at_end
             || !self.request_untouched_by(&fill)
             || self.pending
+            || self.visible_range.pending
             || self.preview.is_some()
             || self.incoming.is_some()
             || self.hidden.is_some()

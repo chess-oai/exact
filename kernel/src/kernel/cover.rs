@@ -552,11 +552,13 @@ fn parent_is_room(arena: &NodeArena, slot: u32) -> bool {
         .is_some_and(|parent| is_room(arena, parent))
 }
 
-/// The box hides in layout when its parent keeps room or its own `display`
-/// hides it and no host keeps its room. Callers also account for ancestors.
+/// The box hides in layout when its parent keeps room, it is a closed dialog,
+/// or its own `display` hides it and no host keeps its room. Callers also
+/// account for ancestors.
 pub(crate) fn layout_hidden(arena: &NodeArena, slot: u32) -> bool {
     (arena.style(slot).display == crate::Display::None && !is_room(arena, slot))
         || parent_is_room(arena, slot)
+        || super::block::closed_dialog(arena, slot)
 }
 
 /// The children of `new`, about to be `slot`'s, that come into a box a bar keeps the room of or

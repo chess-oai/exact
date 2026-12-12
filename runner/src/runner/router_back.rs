@@ -12,13 +12,9 @@ pub struct TabBackTarget {
     pub location: String,
 }
 
-pub(super) struct TabBack {
+pub(super) struct BackOverride {
     pub(super) location: String,
     pub(super) selection: Value,
-    /// Pure `go(r, location)` results returned during the `navigate` action
-    /// for an equivalent router; assigning one commits `selection` instead so
-    /// `go` keeps its pure LLP 1038 value inside expressions.
-    pub(super) returns: RefCell<Vec<Value>>,
 }
 
 /// The first declared tab's target when `router` sits at the root of another tab.
@@ -127,6 +123,91 @@ impl<D: DataSource> Runner<D> {
         self.host_commit(slot, next, "host back to")
     }
 
+    /// Whether `root` has a non-WebView `navigate` handler, and whether that
+    /// handler accepts a location argument.
+    fn navigate_handler_takes_location(&self, root: ViewId) -> Result<Option<bool>, RunnerError> {
+        let (node, _) = self.find(root).ok_or(RunnerError::UnknownView(root))?;
+        let is_webview = self
+            .kernel
+            .node(root)
+            .is_some_and(|n| n.node_type == exact_kernel::NodeType::WebView);
+        Ok((!is_webview)
+            .then(|| {
+                self.plan
+                    .node(node)
+                    .handlers
+                    .iter()
+                    .map(|handler| self.plan.handler(handler))
+                    .find(|handler| handler.event == EventKind::Navigate)
+                    .map(|handler| self.plan.action(handler.action).params.len > handler.args.len)
+            })
+            .flatten())
+    }
+
+    /// System Back from `from` (or the selected top when `None`) to `to` (or
+    /// the visit beneath `from` when `None`), delivered to `root`'s `navigate`
+    /// handler or committed directly when `root` has none (LLP 1115 D5).
+    /// When the handler accepts `go(nav, url)` and the top shares `url` with
+    /// the destination visit, commit pops to the destination visit instead of
+    /// matching the top.
+    pub(in crate::runner) fn host_back_navigate(
+        &mut self,
+        root: ViewId,
+        from: Option<u64>,
+        to: Option<u64>,
+        acted: bool,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
+        let Some(context) = self.router.as_deref() else {
+            return Ok(None);
+        };
+        let slot = context.slot().0 as usize;
+        let current = self.slots[slot].clone();
+        let Some(router) = context.read(&current) else {
+            return Ok(None);
+        };
+        let stack = exact_route::stack(&router);
+        let Some(top) = stack.last() else {
+            return Ok(None);
+        };
+        let below = match to {
+            Some(dest) => {
+                if from.is_some_and(|src| src != top.id) || dest == top.id {
+                    return Ok(None);
+                }
+                stack.iter().find(|entry| entry.id == dest)
+            }
+            None => {
+                let at = match from {
+                    Some(id) => stack.iter().position(|entry| entry.id == id),
+                    None => stack.len().checked_sub(1),
+                };
+                at.and_then(|i| i.checked_sub(1)).map(|i| &stack[i])
+            }
+        };
+        let Some(below) = below.filter(|entry| !entry.url.is_empty()) else {
+            return Ok(None);
+        };
+        let location = below.url.clone();
+        let Some(next) = context.back_to(&current, top.id, below.id) else {
+            return Ok(None);
+        };
+        let navigate = self.navigate_handler_takes_location(root)?;
+        if let Some(takes_location) = navigate {
+            if takes_location {
+                self.router
+                    .as_mut()
+                    .unwrap()
+                    .begin_back_override(&location, next);
+            }
+            let result = self.dispatch(root, Event::Navigate(location).acted(acted));
+            if takes_location {
+                self.router.as_mut().unwrap().take_back_override(None);
+            }
+            return result.map(Some);
+        }
+        self.host_commit(slot, next, "host back")
+    }
+
     /// Android Back from another declared tab's root (LLP 1115.001 D6).
     /// Delivers the first tab's retained top URL (or root URL if unopened) to
     /// `root`'s `navigate` handler, or applies `select` directly when `root`
@@ -145,22 +226,8 @@ impl<D: DataSource> Runner<D> {
         if target.from != from {
             return Ok(None);
         }
-        let (node, _) = self.find(root).ok_or(RunnerError::UnknownView(root))?;
-        let is_webview = self
-            .kernel
-            .node(root)
-            .is_some_and(|n| n.node_type == exact_kernel::NodeType::WebView);
-        let navigate = (!is_webview)
-            .then(|| {
-                self.plan
-                    .node(node)
-                    .handlers
-                    .iter()
-                    .map(|handler| self.plan.handler(handler))
-                    .find(|handler| handler.event == EventKind::Navigate)
-                    .map(|handler| self.plan.action(handler.action).params.len > handler.args.len)
-            })
-            .flatten();
+        let navigate = self.navigate_handler_takes_location(root)?;
+        let context = self.router.as_deref().unwrap();
         let slot = context.slot().0 as usize;
         let current = &self.slots[slot];
         let location = target.location.clone();
@@ -181,11 +248,11 @@ impl<D: DataSource> Runner<D> {
                 self.router
                     .as_mut()
                     .unwrap()
-                    .begin_tab_back(&location, next);
+                    .begin_back_override(&location, next);
             }
             let result = self.dispatch(root, Event::Navigate(location));
             if takes_location {
-                self.router.as_mut().unwrap().take_tab_back(None);
+                self.router.as_mut().unwrap().take_back_override(None);
             }
             return result.map(Some);
         }

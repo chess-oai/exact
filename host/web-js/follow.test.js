@@ -4,7 +4,8 @@
 import { test, expect, mock } from "bun:test";
 
 mock.module("./rt.js", () => ({ After: [], Before: [], Hosts: {}, PropHooks: {}, clock: { agent: false }, onEnd: () => {}, onMount: f => f() }));
-mock.module("./navigation.js", () => import("../web/navigation.js"));
+const nav = await import("../web/navigation.js");
+mock.module("./navigation.js", () => nav);
 globalThis.ResizeObserver = class { constructor(fn) { this.fn = fn; } observe() {} disconnect() {} };
 const { endFollow } = await import("./follow.js");
 const { scrollFollowers } = await import("../web/navigation.js");
@@ -102,4 +103,123 @@ test("a scroller a commit removed is let go", async () => {
   s.el.isConnected = false;
   await s.commit();
   expect(s.F.followedScrolls.size).toBe(0);
+});
+
+// A keystroke in a long chat commits with the rows as they were (#3718): the follower lists them only after its
+// child list changed, and follows content that grew with no row resized (an image overflowing its row) at every commit.
+test("a commit that leaves a follower's child list as it was lists none of its rows and still follows its end", async () => {
+  const prior = globalThis.MutationObserver, records = [];
+  globalThis.MutationObserver = class { observe() {} disconnect() {} takeRecords() { return records.splice(0); } };
+  try {
+    const s = setup();
+    let listed = 0;
+    Object.defineProperty(s.el, "children", { get: () => (listed++, []) });
+    await s.commit({ props: { scrollFollowEnd: "true" } });
+    expect(listed).toBe(1);
+    for (let i = 0; i < 3; i++) await s.commit({ grow: 100 });
+    expect([listed, s.el.scrollTop]).toEqual([1, 1200]);
+    records.push({ type: "childList" });
+    await s.commit();
+    expect(listed).toBe(2);
+  } finally {
+    globalThis.MutationObserver = prior;
+  }
+});
+
+test("scrollBy(x, y) owns a followed scroll document and yields until the reader returns to the end", async () => {
+  const saved = {
+    document: globalThis.document,
+    addEventListener: globalThis.addEventListener,
+    removeEventListener: globalThis.removeEventListener,
+  };
+  const winHeard = {};
+  const docEl = {
+    scrollTop: 610, scrollHeight: 1210, clientHeight: 600,
+    style: { scrollBehavior: "" },
+    hasAttribute: (k) => k === "data-scrolldocument",
+    contains: (node) => node === feed || node === inner,
+  };
+  const doc = { documentElement: docEl, scrollingElement: docEl, body: {}, getElementById: () => null };
+  const inner = {
+    scrollTop: 0, scrollHeight: 400, clientHeight: 100, isConnected: true, children: [],
+    ownerDocument: doc, style: { scrollBehavior: "" },
+    getAttribute: () => null, hasAttribute: () => false, contains: () => false,
+    addEventListener: () => {}, removeEventListener: () => {},
+  };
+  const feed = {
+    scrollTop: 0, scrollHeight: 1210, clientHeight: 1210, isConnected: true, children: [],
+    ownerDocument: doc, style: { scrollBehavior: "" },
+    getAttribute: (k) => (k === "data-scrolldocument" ? "true" : null),
+    hasAttribute: () => false,
+    contains: (node) => node === inner,
+    addEventListener: () => {}, removeEventListener: () => {},
+  };
+  globalThis.document = doc;
+  globalThis.addEventListener = (type, fn) => { winHeard[type] = fn; };
+  globalThis.removeEventListener = (type) => { delete winHeard[type]; };
+  try {
+    const rt = {
+      After: [], Before: [], PropHooks: {}, clock: { agent: false },
+      Hosts: {
+        scrollIntoView: () => {},
+        scrollBy: (...a) => {
+          if (a.length === 2) docEl.scrollTop = Math.max(0, Math.min(docEl.scrollHeight - docEl.clientHeight, docEl.scrollTop + a[1]));
+          else if (a[0] === "inner") inner.scrollTop = Math.max(0, Math.min(inner.scrollHeight - inner.clientHeight, inner.scrollTop + a[2]));
+        },
+      },
+    };
+    const { scrollPort } = await import("../web/navigation.js");
+    const timers = new Map();
+    let next = 0;
+    const { F } = endFollow(
+      rt,
+      { scrollFollowers, scrollPort, liveById: (id) => (id === "inner" ? inner : null) },
+      (e) => e.style,
+      [(fn) => { timers.set(++next, fn); return next; }, (t) => timers.delete(t)],
+    );
+    const commit = async ({ grow = 0, props = {}, scrollBy = null } = {}) => {
+      for (const f of rt.Before) f();
+      docEl.scrollHeight += grow;
+      for (const [k, v] of Object.entries(props)) rt.PropHooks[k]?.(feed, v);
+      for (const f of rt.After) f();
+      if (scrollBy) rt.Hosts.scrollBy(...scrollBy);
+      await Promise.resolve();
+    };
+
+    await commit({ props: { scrollFollowEnd: "true" } });
+    // Sibling/document growth is followed on the document port.
+    await commit({ grow: 240 });
+    expect(docEl.scrollTop).toBe(850);
+
+    // scrollBy(0, -200) in the same commit as growth yields instead of snapping back to the end.
+    await commit({ grow: 100, scrollBy: [0, -200] });
+    expect(docEl.scrollTop).toBe(650);
+    await commit({ grow: 100 });
+    expect(docEl.scrollTop).toBe(650);
+
+    // scrollBy(0, 99999) back to the end resumes following.
+    await commit({ scrollBy: [0, 99999] });
+    expect(docEl.scrollTop).toBe(1050);
+    await commit({ grow: 150 });
+    expect(docEl.scrollTop).toBe(1200);
+
+    // A nested inner scrollBy("inner", 0, 80) does not disturb the outer followed document.
+    await commit({ grow: 100, scrollBy: ["inner", 0, 80] });
+    expect([inner.scrollTop, docEl.scrollTop]).toEqual([80, 1300]);
+
+    // Smooth document scrollBy keeps ownership until window scrollend.
+    docEl.style.scrollBehavior = "smooth";
+    await commit({ grow: 100, scrollBy: [0, -300] });
+    const followed = F.followedScrolls.get(feed);
+    expect(followed.owned).not.toBe(null);
+    docEl.scrollTop = 1000;
+    winHeard.scrollend({ target: doc });
+    expect([followed.owned, followed.end]).toEqual([null, false]);
+    await commit({ grow: 100 });
+    expect(docEl.scrollTop).toBe(1000);
+  } finally {
+    globalThis.document = saved.document;
+    globalThis.addEventListener = saved.addEventListener;
+    globalThis.removeEventListener = saved.removeEventListener;
+  }
 });

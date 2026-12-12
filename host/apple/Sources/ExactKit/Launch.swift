@@ -274,9 +274,15 @@ public final class ExactLaunch: NSObject {
     }
 
     /// Work ended (`ExactSession.workEnded`): re-reads outstanding work after
-    /// this run-loop turn and its commit finish.
-    func workEnded(_ session: ExactSession) {
+    /// this run-loop turn and its commit finish. A completion that installed
+    /// new pixels without a batch (`changedScreen`) clears any pending candidate
+    /// so its earlier vsync is not confirmed.
+    func workEnded(_ session: ExactSession, changedScreen: Bool = false) {
         guard session === launchSession, ttiOutcome == nil else { return }
+        if changedScreen {
+            contentDirty = true
+            candidate = nil
+        }
         scheduleEvaluate()
     }
 

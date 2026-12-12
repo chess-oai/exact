@@ -55,6 +55,8 @@ package struct BoxShadowSpec: Equatable {
 package final class ShadowCaster: CALayer {
     private let outside = CAShapeLayer()
     private var fill: CAShapeLayer?
+    private var boxOrigin = CGPoint.zero
+    package private(set) var authoredMask: CALayer?
 
     package override init() {
         super.init()
@@ -78,7 +80,12 @@ package final class ShadowCaster: CALayer {
         defer { CATransaction.commit() }
         let reach = shadows.map(\.spec.reach).max() ?? 1
         let extent = box.insetBy(dx: -reach, dy: -reach)
-        if frame != extent { frame = extent }
+        boxOrigin = CGPoint(x: -extent.minX, y: -extent.minY)
+        // By bounds and position, which a transform (`place(through:)`) leaves defined.
+        let size = CGRect(origin: .zero, size: extent.size)
+        let centre = CGPoint(x: extent.minX + extent.width * anchorPoint.x, y: extent.minY + extent.height * anchorPoint.y)
+        if bounds != size { bounds = size }
+        if position != centre { position = centre }
         var local = CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
         var localOutline: CGPath?
         func translated(_ shape: CGPath) -> CGPath? {
@@ -121,7 +128,8 @@ package final class ShadowCaster: CALayer {
         // place of the mask, an offscreen pass every frame: the shadow is
         // the host layer's sublayer, over its own fill.
         if let cover, extended == nil {
-            if mask != nil { mask = nil }
+            if mask !== authoredMask { mask = authoredMask }
+            positionAuthoredMask()
             let f = fill ?? CAShapeLayer()
             fill = f
             if f.superlayer !== self { addSublayer(f) }
@@ -132,6 +140,7 @@ package final class ShadowCaster: CALayer {
         }
         fill?.removeFromSuperlayer(); fill = nil
         if mask !== outside { mask = outside }
+        if outside.mask !== authoredMask { outside.mask = authoredMask }
         let hole = CGMutablePath()
         hole.addRect(CGRect(origin: .zero, size: extent.size))
         if let extended {
@@ -142,10 +151,75 @@ package final class ShadowCaster: CALayer {
         if let path = translated(outline) { hole.addPath(path) }
         outside.frame = CGRect(origin: .zero, size: extent.size)
         outside.path = hole
+        positionAuthoredMask()
+    }
+
+    /// Applies an authored `clip-path` or `mask-image` in the shadowed box's
+    /// coordinates when the host layer stays unmasked (for example a
+    /// `FrameScaleHolder` iframe whose outer shadow casts on the node's layer).
+    package func setAuthoredMask(_ mask: CALayer?) {
+        guard authoredMask !== mask else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        authoredMask = mask
+        if fill != nil {
+            self.mask = mask
+        } else {
+            outside.mask = mask
+        }
+        positionAuthoredMask()
+    }
+
+    private func positionAuthoredMask() {
+        guard let authoredMask else { return }
+        let size = authoredMask.bounds.size
+        let origin = CGPoint(x: boxOrigin.x + size.width * authoredMask.anchorPoint.x,
+                             y: boxOrigin.y + size.height * authoredMask.anchorPoint.y)
+        if authoredMask.position != origin { authoredMask.position = origin }
+    }
+
+    /// Drawn through `g`, an affine map of the host layer's coordinates, as
+    /// the box it shadows is drawn (`FrameScaleMac.swift`).
+    func place(through g: CGAffineTransform) {
+        let c = position
+        let t = CGAffineTransform(translationX: c.x, y: c.y).concatenating(g).concatenating(CGAffineTransform(translationX: -c.x, y: -c.y))
+        guard !CATransform3DIsAffine(transform) || affineTransform() != t else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        setAffineTransform(t)
+        CATransaction.commit()
     }
 
     /// The first shadow's colour, as a single caster's was (tests, captures).
     var firstColor: CGColor? { shadowOpacity > 0 ? shadowColor : sublayers?.last { $0 !== fill }?.shadowColor }
+
+    /// Draws the outer shadows into a top-left flipped bitmap context (`BoxFilter`),
+    /// since `CALayer.render(in:)` omits Core Animation layer shadows.
+    package func drawShadows(in ctx: CGContext, scale: CGFloat) {
+        guard !isHidden, opacity > 0 else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.translateBy(x: position.x, y: position.y)
+        ctx.concatenate(affineTransform())
+        ctx.translateBy(x: -bounds.width * anchorPoint.x, y: -bounds.height * anchorPoint.y)
+        if opacity < 1 { ctx.setAlpha(CGFloat(opacity)) }
+        if mask === outside, let hole = outside.path {
+            ctx.addPath(hole)
+            ctx.clip(using: .evenOdd)
+        }
+        func drawLayer(_ layer: CALayer) {
+            guard !layer.isHidden, layer.shadowOpacity > 0,
+                  let path = layer.shadowPath, let color = layer.shadowColor else { return }
+            ctx.saveGState()
+            if layer.shadowOpacity < 1 { ctx.setAlpha(CGFloat(layer.shadowOpacity)) }
+            ctx.castShadow(path, offset: layer.shadowOffset, blur: layer.shadowRadius * 2, color: color, rule: .winding, scale: scale)
+            ctx.restoreGState()
+        }
+        if shadowOpacity > 0 {
+            drawLayer(self)
+        } else {
+            for sub in sublayers ?? [] where sub !== fill { drawLayer(sub) }
+        }
+    }
 }
 
 /// The inset shadows: a container masked to the padding box, one sublayer
@@ -428,6 +502,7 @@ extension NodeView {
                                                 height: BoxShadowSpec.spreadRadius($0.height, spec.spread)) }
                 return (grown.width > 0 && grown.height > 0 ? BorderPaint.roundedRect(grown, radii, shape: shape) : CGMutablePath(), spec)
             }, extended: extended, cover: cover)
+            alignShadowCasters()
             #endif
         } else {
             #if os(iOS) || os(tvOS)
@@ -442,7 +517,13 @@ extension NodeView {
         guard let host, !inner.isEmpty else { insetCaster?.removeFromSuperlayer(); insetCaster = nil; return }
         let uniform = number("border_width")
         let w = ["top", "right", "bottom", "left"].map { number("border_width_" + $0, uniform) }
-        let padding = CGRect(x: box.minX + w[3], y: box.minY + w[0], width: max(0, box.width - w[1] - w[3]), height: max(0, box.height - w[0] - w[2]))
+        #if os(macOS)
+        let holder = frameHolder?.contentHost.layer
+        #else
+        let holder: CALayer? = nil
+        #endif
+        let castBox = holder != nil ? CGRect(origin: .zero, size: box.size) : box
+        let padding = CGRect(x: castBox.minX + w[3], y: castBox.minY + w[0], width: max(0, castBox.width - w[1] - w[3]), height: max(0, castBox.height - w[0] - w[2]))
         let padRadii = [CGSize(width: sizes[0].width - w[3], height: sizes[0].height - w[0]),
                         CGSize(width: sizes[1].width - w[1], height: sizes[1].height - w[0]),
                         CGSize(width: sizes[2].width - w[1], height: sizes[2].height - w[2]),
@@ -450,10 +531,14 @@ extension NodeView {
             .map { CGSize(width: max(0, $0.width), height: max(0, $0.height)) }
         let caster = insetCaster ?? InsetShadowCaster()
         insetCaster = caster
-        // Where `insertBoxSublayer` puts it: with the picture, in an extended box's extension picture (LLP 1123 D13)
-        let home = pictureHost
-        if caster.superlayer !== home { insertInsetCaster(caster, into: host) }
-        caster.cast(box: box, padding: BorderPaint.roundedRect(padding, padRadii, shape: shape), shadows: inner.map { spec in
+        // Where `insertBoxSublayer` puts it: with the picture, in an extended box's extension picture (LLP 1123 D13).
+        // A frame's holder paints the box and moves it, so it holds the caster, under the page (`FrameScaleMac.swift`).
+        if let holder {
+            if caster.superlayer !== holder { holder.insertSublayer(caster, at: 0) }
+        } else if caster.superlayer !== pictureHost {
+            insertInsetCaster(caster, into: host)
+        }
+        caster.cast(box: castBox, padding: BorderPaint.roundedRect(padding, padRadii, shape: shape), shadows: inner.map { spec in
             let hole = padding.insetBy(dx: spec.spread, dy: spec.spread)
             let radii = padRadii.map { CGSize(width: max(0, $0.width - spec.spread), height: max(0, $0.height - spec.spread)) }
             return (hole.width > 0 && hole.height > 0 ? BorderPaint.roundedRect(hole, radii, shape: shape) : CGMutablePath(), spec)
@@ -582,30 +667,106 @@ extension NodeView {
             : rect.maxY > edge.minY && rect.minY < edge.maxY
     }
 
-    /// Keep overflow clipped on the children while an outer shadow reaches past the card.
+    /// Whether this node declares or currently presents an authored `:focus-visible`
+    /// outline or `outline-offset` that may extend outside its border box.
+    package var hasFocusOutline: Bool {
+        #if os(tvOS)
+        false
+        #else
+        if authoredFocusOutline || style["outline_offset"] != nil { return true }
+        guard let look = Self.look("focus_visible", in: style) else { return false }
+        #if os(macOS)
+        if case .null? = look["outline_style"] { return true }
+        #endif
+        return look["outline_style"]?.string == "solid" || look["outline_offset"] != nil
+        #endif
+    }
+
+    #if os(macOS)
+    /// Whether `materialContent` holds the node's overflow clip in place of `self`,
+    /// so an outward focus outline on the node's own layer stays unclipped while
+    /// children keep native material hosting (`OverflowClipTests`).
+    package var materialClipsContent: Bool {
+        materialContent != nil && overflowClips && !clipsOneAxis && clipBox == nil
+            && scroll == nil && overlay == nil && hasFocusOutline
+            && (scrollHoldsContent || kind == "button")
+    }
+    #else
+    /// Whether `materialView.contentView` holds the node's overflow clip in place of `self`,
+    /// so an outward shadow or focus outline on the node's own layer stays unclipped while
+    /// children keep native material hosting (`GlassGroup.swift`, `VibrancyIOS.swift`).
+    package var materialClipsContent: Bool {
+        materialView != nil && (Materials.glass(materialKind) || blurHostsChildren)
+            && overflowClips && !clipsOneAxis && clipBox == nil
+            && scrollView == nil && overlay == nil && (shadowColor != nil || hasFocusOutline)
+            && (scrollHoldsContent || kind == "button")
+    }
+    #endif
+
+    /// Keep overflow clipped on the children while an outer shadow or focus outline reaches past the card.
     func syncShadowClip() {
         #if os(macOS)
-        let canHoldChildren = materialContent == nil
+        if frameHolder != nil { syncFrameClip() }
+        let canHoldChildren = materialContent == nil && frameHolder == nil
         #else
-        let canHoldChildren = materialKind != "glass"
+        let canHoldChildren = !(materialView != nil && (Materials.glass(materialKind) || blurHostsChildren))
         #endif
-        syncClipBox(overflowClips && kind != "text" && scroll == nil
-                    && (clipsOneAxis || shadowColor != nil && overlay == nil && canHoldChildren))
+        let clipText = kind == "text" && hasFocusOutline && !clipsOneAxis
+        syncClipBox(overflowClips && (kind != "text" || clipText) && scroll == nil
+                    && (clipsOneAxis || (shadowColor != nil || hasFocusOutline) && canHoldChildren))
+        let wasClip = clipsToBounds
         if clipsToBounds != clipsItself { clipsToBounds = clipsItself }
-        #if os(iOS) || os(tvOS)
-        if clipsToBounds, hasOwnBoxShadow { applyBoxLayer() }
+        #if os(macOS)
+        var materialClipChanged = false
+        if let content = materialContent {
+            let clip = materialClipsContent
+            if clip && !content.wantsLayer { content.wantsLayer = true }
+            if content.clipsToBounds != clip { content.clipsToBounds = clip; materialClipChanged = true }
+            if !clip, let contentLayer = content.layer {
+                if contentLayer.cornerRadius != 0 { contentLayer.cornerRadius = 0 }
+                if contentLayer.mask != nil { contentLayer.mask = nil }
+            }
+        }
+        if clipsToBounds != wasClip || materialClipChanged {
+            applyBoxLayer(); applyBoxMask()
+            if materialClipChanged { materialContent?.needsDisplay = true }
+        }
+        #else
+        var materialClipChanged = false
+        if let content = materialView?.contentView {
+            let clip = materialClipsContent
+            if content.clipsToBounds != clip { content.clipsToBounds = clip; materialClipChanged = true }
+            if !clip {
+                if content.layer.cornerRadius != 0 { content.layer.cornerRadius = 0 }
+                if content.layer.mask != nil { content.layer.mask = nil }
+            }
+        }
+        if clipsToBounds != wasClip || materialClipChanged || (clipsToBounds && hasOwnBoxShadow) {
+            applyBoxLayer()
+            if clipsToBounds != wasClip || materialClipChanged { applyBoxMask() }
+        }
         #endif
     }
 
     /// Whether the node's own bounds clip its children: its overflow clips and
-    /// no clip box holds them. A scroller drawn past its box by reach (`setReach`)
-    /// leaves the clip to its scroll view where that holds all it draws
-    /// (`scrollHoldsContent`); the node's own clip would cut off the reached strip.
+    /// no clip box holds them. A scroller drawn past its box by reach (`setReach`),
+    /// or with an outward focus outline, leaves the clip to its scroll view where
+    /// that holds all it draws (`scrollHoldsContent`, or a scrollable pressable);
+    /// the node's own clip would cut off the reached strip or focus ring. A scroll view at the padding box
+    /// (`syncScrollPort`) clips all the node holds itself: a second, rounded clip on the node would cost a frame
+    /// at a bounce on a 120 Hz iPad (expo/exact#1947).
     package var clipsItself: Bool {
         #if os(iOS) || os(tvOS)
+        if let scroll, scrollHoldsContent, scroll.portInset != .zero { return false }
+        if scrollView != nil, (scrollHoldsContent || kind == "button"), hasFocusOutline { return false }
+        if materialClipsContent { return false }
         if reach != .zero, scrollHoldsContent { return false }
         #else
+        if scroll != nil, (scrollHoldsContent || kind == "button"), hasFocusOutline { return false }
+        if materialClipsContent { return false }
         if !NSEdgeInsetsEqual(reach, NSEdgeInsetsZero), scrollHoldsContent { return false }
+        // A frame's holder clips the page it moves (`FrameScaleMac.swift`).
+        if frameHolder != nil { return false }
         #endif
         return overflowClips && clipBox == nil
     }
@@ -626,18 +787,31 @@ extension NodeView {
         #endif
         if scrolls { surface?.madeClipBox = false }
         let wanted = wanted || surface?.madeClipBox == true
-        #if os(iOS) || os(tvOS)
         let previous = clipBox
-        #endif
         defer {
             if let p = presenter {
                 if clipBox != nil && clipsOneAxis { p.oneAxisClips.insert(ObjectIdentifier(self)) }
                 else if !p.oneAxisClips.isEmpty { p.oneAxisClips.remove(ObjectIdentifier(self)) }
             }
             placeClipBox()
-            #if os(iOS) || os(tvOS)
-            if previous !== clipBox { presenter?.flats.containerChanged(id) }
-            #endif
+            if previous !== clipBox {
+                applyBoxMask()
+                #if os(iOS) || os(tvOS)
+                if let sl = symbolLayer {
+                    if let box = clipBox { box.layer.addSublayer(sl) } else { insertBoxSublayer(sl) }
+                }
+                if clipBox == nil, let tl = textLayer, tl.superlayer === layer { insertBoxSublayer(tl) }
+                applyBoxLayer()
+                presenter?.flats.containerChanged(id)
+                #else
+                if isParagraph {
+                    if textRaster != nil { presentTextRaster() }
+                    if let reader = readerParagraph, reader.hasPixels { reader.present(in: self) }
+                }
+                layoutRowBezel()
+                applyBoxLayer()
+                #endif
+            }
         }
         if wanted, clipBox == nil {
             let box = ClipBox(frame: bounds)
@@ -649,42 +823,69 @@ extension NodeView {
             #endif
             box.clipsToBounds = true
             box.autoresizesSubviews = !clipsOneAxis
+            #if os(macOS)
+            let holders = [self, clipsOneAxis ? materialContent : nil].compactMap { $0 }
+            #else
+            let holders = [self, clipsOneAxis ? materialView?.contentView : nil].compactMap { $0 }
+            #endif
+            let children = holders.flatMap(\.subviews).filter {
+                #if os(iOS)
+                $0 is NodeView || $0 === metal || $0 === overlay || $0 === web || $0 === video?.platformView || $0 === glassGroupView || $0 === textArea || $0 === symbolView || $0 === field || $0 === searchChrome || $0 === stepper || $0 === textView || (isParagraph && $0 === vibrancyView)
+                #elseif os(tvOS)
+                $0 is NodeView || $0 === metal || $0 === overlay || $0 === web || $0 === video?.platformView || $0 === glassGroupView || $0 === textArea || $0 === symbolView || $0 === field || $0 === textView
+                #else
+                $0 is NodeView || $0 === metal || $0 === overlay || $0 === web || $0 === video?.platformView || $0 === glassGroupView || $0 === textAreaScroll || $0 === symbolClip || $0 === field || $0 === stepper
+                #endif
+            }
+            clipBox = box
             GlassGroups.moving(in: self) {
                 // The box is in the window before the children move into it,
                 // so they never leave it: UIKit cancels the touches of a
                 // view that does, and AppKit its first responder.
-                #if os(macOS)
-                let holders = [self, clipsOneAxis ? materialContent : nil].compactMap { $0 }
-                #else
-                let holders = [self, clipsOneAxis ? materialView?.contentView : nil].compactMap { $0 }
-                #endif
-                let children = holders.flatMap(\.subviews).filter {
-                    #if os(iOS)
-                    $0 is NodeView || $0 === overlay || $0 === glassGroupView || $0 === textArea || $0 === symbolView || $0 === field || $0 === searchChrome || $0 === stepper
-                    #elseif os(tvOS)
-                    $0 is NodeView || $0 === overlay || $0 === glassGroupView || $0 === textArea || $0 === symbolView || $0 === field
-                    #else
-                    $0 is NodeView || $0 === overlay || $0 === glassGroupView || $0 === textAreaScroll || $0 === symbolClip || $0 === field || $0 === stepper
-                    #endif
-                }
                 addSubview(box)
                 for child in children { box.addSubview(child) }
+                #if os(iOS) || os(tvOS)
+                if textBoxLayer == nil, let ink = textRasterLayer, ink.superlayer === layer {
+                    let cast = ink.textCast
+                    box.layer.insertSublayer(ink, at: 0)
+                    if let cast { box.layer.insertSublayer(cast, below: ink) }
+                }
+                #endif
             }
-            clipBox = box
         } else if !wanted, let box = clipBox {
+            let children = box.subviews
+            clipBox = nil
             GlassGroups.moving(in: self) {
                 #if os(macOS)
                 let target = overlay ?? materialContent ?? self
                 #else
                 let target = overlay ?? (Materials.glass(materialKind) || blurHostsChildren ? materialView?.contentView : nil) ?? self
                 #endif
-                for child in box.subviews {
-                    if child === overlay { addSubview(child) } else { target.addSubview(child) }
+                for child in children {
+                    let own = child === metal || child === overlay || child === web || child === video?.platformView
+                    if own { addSubview(child) } else { target.addSubview(child) }
                 }
+                #if os(iOS) || os(tvOS)
+                if textBoxLayer == nil, let ink = textRasterLayer, ink.superlayer === box.layer {
+                    let cast = ink.textCast
+                    insertBoxSublayer(ink)
+                    if let cast { layer.insertSublayer(cast, below: ink) }
+                }
+                #endif
                 box.removeFromSuperview()
             }
-            clipBox = nil
         }
+    }
+
+    /// Clips `ctx` as `clipBox` clips what it holds, where the node has one: a
+    /// one-axis clip square at the box's frame, else the border box's shaped
+    /// outline. A picture the node draws of a view the box holds (a canvas's
+    /// readback, a web view's capture) stays inside the clip with that view.
+    func clipToClipBox(_ ctx: CGContext) {
+        guard let box = clipBox else { return }
+        ctx.addPath(clipsOneAxis ? CGPath(rect: box.frame, transform: nil)
+            : BorderPaint.roundedRect(bounds, cornerSizes(in: bounds), shape: CornerShape(style["corner_shape"])))
+        ctx.clip()
     }
 
     /// Descendant geometry can extend the visible axis without changing this
@@ -704,6 +905,7 @@ extension NodeView {
     private func placeClipBox() {
         guard let box = clipBox else { return }
         box.autoresizesSubviews = !clipsOneAxis
+        if let metal, metal.superview === box, metal.frame != bounds { metal.frame = bounds }
         if let overlay, overlay.superview === box, overlay.frame != bounds { overlay.frame = bounds }
         var reach = bounds
         if clipsOneAxis {

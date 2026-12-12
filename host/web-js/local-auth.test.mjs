@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { hostFixtureFile } from '../web/tests/glue-fixture.mjs';
+import { writeFalse } from './glue.mjs';
 
 const root = resolve(import.meta.dir, '../..');
 const declared = file => JSON.parse(readFileSync(resolve(root, `packages/local-auth/${file}`), 'utf8'));
@@ -32,6 +33,11 @@ beforeAll(async () => {
     if (path === '/') return new Response('<div id="exact-root"></div>', { headers: { 'content-type': 'text/html' } });
     if (path.endsWith('/names.js')) return new Response('export const sourceTypes = {};', { headers: { 'content-type': 'text/javascript' } });
     const local = resolve(root, '.' + path);
+    // `/forms-off/`: modules.js as a build whose rows declare none of its substitute forms writes it (glue.mjs).
+    if (path === '/forms-off/host/web-js/modules.js') {
+      const off = writeFalse(readFileSync(resolve(root, 'host/web-js/modules.js'), 'utf8'), 'host/web-js/modules.js', ['PAYMENT_SHEETS', 'DEVICES', 'ARRIVALS', 'REACH']);
+      return new Response(off.replaceAll('from "./', 'from "/host/web-js/').replaceAll("from './", "from '/host/web-js/").replaceAll('from "../web/', 'from "/host/web/').replaceAll("from '../web/", "from '/host/web/"), { headers: { 'content-type': 'text/javascript' } });
+    }
     const file = existsSync(local) ? local : resolve(root, 'host/web', path.split('/').at(-1));
     return existsSync(file) ? new Response(hostFixtureFile(file), { headers: { 'content-type': 'text/javascript' } }) : new Response('Not found', { status: 404 });
   } });
@@ -39,7 +45,7 @@ beforeAll(async () => {
 });
 afterAll(async () => { await browser?.close(); server?.stop(true); });
 
-async function world(run, { web = false, camera = false, bound = false, configure = () => {} } = {}) {
+async function world(run, { web = false, camera = false, bound = false, formsOff = false, configure = () => {} } = {}) {
   const fixture = rows(web);
   configure(fixture);
   if (camera) {
@@ -53,9 +59,9 @@ async function world(run, { web = false, camera = false, bound = false, configur
   const page = await browser.newPage();
   try {
     await page.goto(server.url.href + '?agent');
-    await page.evaluate(async ([rows, bound]) => {
+    await page.evaluate(async ([rows, bound, formsOff]) => {
       const rt = await import('/host/web-js/rt.js');
-      const { modules } = await import('/host/web-js/modules.js');
+      const { modules } = await import(formsOff ? '/forms-off/host/web-js/modules.js' : '/host/web-js/modules.js');
       const { reportTime } = await import('/host/web/navigation.js');
       rt.clock.agent = true;
       rt.data.grants = 'device.local-auth purpose.lock';
@@ -71,7 +77,7 @@ async function world(run, { web = false, camera = false, bound = false, configur
         read: () => exact.extensions.call({ extension: 'local-auth', source: 'localAuthStatus' }),
         now: () => reportTime(rt.clock.now)[0] + rt.clock.now,
       };
-    }, [fixture, bound]);
+    }, [fixture, bound, formsOff]);
     await run({
       page,
       start: (args = {}, origin = 'app', contract = false) => page.evaluate(([a, o, c]) => auth.start(a, o, c), [args, origin, contract]),
@@ -91,6 +97,16 @@ async function world(run, { web = false, camera = false, bound = false, configur
     });
   } finally { await page.close(); }
 }
+
+// A module with a permission and none of modules.js's substitute forms (payment sheets, devices, arrivals, the content
+// index): with every form left out, a grant still holds its presence ticket and the check answers.
+test('a permission grant and its check answer with every substitute form left out', () => world(async w => {
+  expect((await w.start())[0]?.device.capability).toBe('permission');
+  await w.tap('permission', 'allow');
+  expect((await w.holds())[0]?.device.capability).toBe('presence');
+  await w.tap('presence', 'allow');
+  expect(await w.result()).toMatchObject({ android: null });
+}, { formsOff: true }));
 
 test('a check asks permission, then the person; each check has its own answer', () => world(async w => {
   expect((await w.start())[0]?.device.capability).toBe('permission');

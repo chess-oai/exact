@@ -58,7 +58,7 @@ fn native_overlay_hit_test_follows_authored_drag_and_slop() {
 "#).unwrap().encode();
     let compat = r#"{"windowControlsOverlay":true,"painter":"cpu"}"#;
     let mut app = crate::window::tests::windowless_app(events.create_proxy(), &plan);
-    app.config = crate::window::Config::from_env(&plan, compat);
+    app.config = crate::window::tests::test_config(&plan, compat);
     app.config.size = (440., 200.);
     app.direct = false;
     app.painter = crate::window::PainterBoot::windows::<false>(compat);

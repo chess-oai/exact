@@ -1,8 +1,10 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { adbInstallError, dropPushes, pushDrops, readerReply, readerScreenshotReply } from './agent-android-requests.mjs';
+import { adbInstallError, adbOutput, dropPushes, pushDrops, readerReply, readerScreenshotReply } from './agent-android-requests.mjs';
+import { compareBox, samplePoints } from './agent-compare.mjs';
+import { encodePng } from './png.mjs';
 
 test('the Android carrier waits for the hold duration acknowledged by the host', async () => {
   const request = { op: 'tap', phase: 'hold', ms: 250 };
@@ -83,13 +85,74 @@ test('readerScreenshotReply attaches logical viewport w/h from layout alongside 
   expect(asked).toEqual(['{"op":"tags"}', '{"op":"layout"}']);
   expect(await readerScreenshotReply('/tmp/a.png', { status: 1, stderr: 'denied\n' }, () => '{"epoch":2}'))
     .toEqual({ error: 'screencap: denied' });
+  const shrunk = (line) => line === '{"op":"tags"}'
+    ? '{"epoch":3,"incarnation":1,"clock":120}'
+    : '{"viewport":{"w":390,"h":545},"capture":{"x":0,"y":36,"w":390,"h":844},"boxes":[]}';
+  expect(await readerScreenshotReply('/tmp/b.png', { status: 0 }, shrunk))
+    .toEqual({ screenshot: '/tmp/b.png', device: true, w: 390, h: 545, capture: { x: 0, y: 36, w: 390, h: 844 }, epoch: 3, incarnation: 1, clock: 120 });
 });
 
-test('adbInstallError adds a MIUI/HyperOS hint for INSTALL_FAILED_USER_RESTRICTED', () => {
+test('samplePoints and compareBox map viewport points through capture after keyboard shrink and system-bar inset', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'exact-android-sample-'));
+  try {
+    // 2x screencap of a 390×844 window (780×1688 px):
+    // - status bar: y in [0, 36) pt (blue)
+    // - page viewport: 390×509 pt at capture origin (0, 36)
+    // - focus ring at viewport y in [232, 234.5) => screen y in [268, 270.5) (red)
+    // - white field interior at viewport y in [234.5, 288) => screen y in [270.5, 324) (white)
+    // - page background elsewhere above keyboard (grey), keyboard below y=545 (black)
+    const width = 780, height = 1688;
+    const data = Buffer.alloc(width * height * 4);
+    const fill = (y0, y1, rgba) => {
+      for (let y = y0; y < y1; y++) for (let x = 0; x < width; x++) data.set(rgba, (y * width + x) * 4);
+    };
+    fill(0, 72, [0, 0, 255, 255]);
+    fill(72, 1090, [220, 220, 220, 255]);
+    fill(536, 541, [200, 40, 20, 255]);
+    fill(541, 648, [255, 255, 255, 255]);
+    fill(1090, 1688, [16, 16, 16, 255]);
+    const pngBytes = encodePng({ width, height, data });
+
+    const session = (capture) => ({
+      host: 'android',
+      async screenshot(path) {
+        writeFileSync(path, pngBytes);
+        return { screenshot: path, device: true, w: 390, h: 509, ...(capture ? { capture } : {}) };
+      },
+    });
+
+    const got = await samplePoints(session({ x: 0, y: 36, w: 390, h: 844 }), [[100, 232.75], [100, 240]]);
+    expect(got.space).toBe('srgb');
+    expect(got.values[0].map(v => Math.round(v * 255))).toEqual([200, 40, 20, 255]);
+    expect(got.values[1].map(v => Math.round(v * 255))).toEqual([255, 255, 255, 255]);
+    // Points below the shrunk viewport (under the soft keyboard) are still outside the viewport.
+    await expect(samplePoints(session({ x: 0, y: 36, w: 390, h: 844 }), [[100, 520]]))
+      .rejects.toThrow('outside the 390×509 viewport');
+    // Without capture metadata, the distorted 780×1688-for-390×509 aspect ratio is refused instead of reading off-box.
+    await expect(samplePoints(session(null), [[100, 232.75]]))
+      .rejects.toThrow('the window changed size under the capture');
+
+    // compareBox crops the same shifted box out of the full screencap.
+    const refPath = join(dir, 'ref.png');
+    const refData = Buffer.alloc(40 * 20 * 4);
+    for (let i = 0; i < 40 * 20; i++) refData.set([255, 255, 255, 255], i * 4);
+    writeFileSync(refPath, encodePng({ width: 40, height: 20, data: refData }));
+    expect(await compareBox(session({ x: 0, y: 36, w: 390, h: 844 }), { x: 80, y: 240, w: 40, h: 20 }, refPath)).toBeNull();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('adbInstallError adds a hint for INSTALL_FAILED_USER_RESTRICTED and INSTALL_FAILED_VERSION_DOWNGRADE', () => {
   const restricted = adbInstallError('Failure [INSTALL_FAILED_USER_RESTRICTED: Install canceled by user]', 'adb install app.apk');
   expect(restricted).toContain('INSTALL_FAILED_USER_RESTRICTED');
   expect(restricted).toContain('Install via USB');
   expect(restricted).toContain('MIUI/HyperOS');
+  // A warning on stderr keeps the failure stdout carries, and with it the hint.
+  const downgrade = adbInstallError(adbOutput({ stderr: 'adb: warning: slow transfer\n',
+    stdout: 'Failure [INSTALL_FAILED_VERSION_DOWNGRADE: Downgrade detected: Update version code 1 is older than current 2026121001]\n' }), 'adb install', 'dev.exact.fixture');
+  expect(downgrade).toContain('EXACT_BUILD_NUMBER');
+  expect(downgrade).toContain('adb uninstall dev.exact.fixture');
   expect(adbInstallError('Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]'))
     .toBe('adb install: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]');
 });

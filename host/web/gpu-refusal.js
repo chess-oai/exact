@@ -16,13 +16,22 @@ export const BROWSERS_TEXT = "It runs in Chrome 121 or later on Android 12 or la
 /** The page's world surfaces by name (its web build marks the root). */
 export const worlds = (platform = globalThis) => (platform.document?.documentElement?.getAttribute?.("data-exact-worlds") ?? "").split(/\s+/).filter(Boolean);
 
+const REFUSAL_HOST_STYLE = ":where([data-gpu-refusal-host]){position:relative;contain:layout}";
+
 /** Show the page in `entry`'s canvas box: `host` is the node the canvas and its HUD children are in. */
 export function showRefusal(entry, platform = globalThis) {
   const host = entry.host, doc = platform.document;
   if (!host || entry.refusalPage || !doc?.createElement || !worlds(platform).includes(entry.name)) return;
+  if (doc.head && !doc.querySelector?.("style[data-gpu-refusal-style]")) {
+    const style = doc.createElement("style");
+    style.dataset.gpuRefusalStyle = "";
+    style.textContent = REFUSAL_HOST_STYLE;
+    doc.head.append(style);
+  }
   const page = doc.createElement("div");
   page.setAttribute("role", "status");
   page.dataset.gpuRefusal = "";
+  page[Symbol.for("exact.hostHelper")] = true;
   Object.assign(page.style, { position: "absolute", inset: "0", zIndex: "2147483647", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: "12px", padding: "24px", boxSizing: "border-box", textAlign: "center", font: "16px/1.4 system-ui, sans-serif", overflow: "auto" });
   // The app's own colours where it set them (the text's inherited; the nearest painted background), else the platform's.
   let painted = host;
@@ -39,15 +48,14 @@ export function showRefusal(entry, platform = globalThis) {
   quiet();
   const observer = platform.MutationObserver ? new platform.MutationObserver(quiet) : null;
   observer?.observe(host, { childList: true, subtree: true, attributes: true, attributeFilter: ["inert"] });
-  const positioned = platform.getComputedStyle?.(host).position === "static";
-  if (positioned) host.style.position = "relative";
+  // Zero-specificity containment so the overlay fills a static host without overriding an authored `position` class.
+  host.setAttribute?.("data-gpu-refusal-host", "");
   host.append(page);
   const abort = typeof platform.AbortController === "function" ? new platform.AbortController() : null;
   entry.refusalPage = { text: `${REFUSAL_TEXT} ${BROWSERS_TEXT}`, remove() {
     abort?.abort(); observer?.disconnect(); page.remove();
     for (const child of quieted) child.inert = !!child.authoredInert;
-    // The page's positioning, unless the app has set its own since.
-    if (positioned && host.style.position === "relative") host.style.position = "";
+    host.removeAttribute?.("data-gpu-refusal-host");
   } };
   // The agent's settle waits for the links, so a `tree` names them, but never past INSTALL_WAIT_MS:
   // install data that stalls leaves the page without them.

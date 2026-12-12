@@ -319,6 +319,42 @@ impl Batch {
         if let Some(delivery) = change.delivery {
             s.push_str(&text!(",\"delivery\":{}", delivery));
         }
+        // Earlier same-document entries replayed at launch, oldest first (LLP 1038 D7)
+        if !change.launched.is_empty() {
+            s.push_str(",\"launched\":[");
+            for (i, entry) in change.launched.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                match entry {
+                    None => s.push_str("null"),
+                    Some(e) => {
+                        s.push_str("{\"id\":");
+                        e.id.push_to(&mut s);
+                        s.push_str(",\"url\":");
+                        quote(&e.url, &mut s);
+                        s.push_str(",\"tab\":");
+                        quote(&e.tab, &mut s);
+                        s.push_str(",\"beneath\":[");
+                        for (j, id) in e.beneath.iter().enumerate() {
+                            if j > 0 {
+                                s.push(',');
+                            }
+                            id.push_to(&mut s);
+                        }
+                        s.push_str("],\"under\":[");
+                        for (j, url) in e.under.iter().enumerate() {
+                            if j > 0 {
+                                s.push(',');
+                            }
+                            quote(url, &mut s);
+                        }
+                        s.push_str("]}");
+                    }
+                }
+            }
+            s.push(']');
+        }
         s.push('}');
         self.ops.push(s);
     }

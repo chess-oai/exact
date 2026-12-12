@@ -251,6 +251,57 @@ fn an_image_hears_load_once_a_source_when_its_first_picture_lands() {
     );
 }
 
+/// An image's `load` hands an action that takes one the natural size this
+/// host reported to layout (LLP 1011 §2): a raster's pixels, an SVG's
+/// `viewBox` where it has no size of its own (LLP 1011.001 D1), and 300 by
+/// 150 where it has neither; an action that takes none still runs.
+#[test]
+fn an_image_load_hands_the_natural_size_it_reported_to_layout() {
+    let raster = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAD0lEQVR4nGP4jwYYCAoAAMOnL9EbOor0AAAAAElFTkSuQmCC";
+    let ratio = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2030%2040'%3E%3Cpath%20d='M0%200H30V40H0Z'/%3E%3C/svg%3E";
+    let bare = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%3E%3Cpath%20d='M0%200H30V40H0Z'/%3E%3C/svg%3E";
+    let source = format!(
+        r#"component App
+  state raster = ""
+  state ratio = ""
+  state bare = ""
+  state counted = 0
+  action rasterLoaded(e: ImageLoadEvent)
+    raster = `${{e.naturalWidth}}x${{e.naturalHeight}}`
+  action ratioLoaded(e: ImageLoadEvent)
+    ratio = `${{e.naturalWidth}}x${{e.naturalHeight}}`
+  action bareLoaded(e: ImageLoadEvent)
+    bare = `${{e.naturalWidth}}x${{e.naturalHeight}}`
+  action count
+    counted = counted + 1
+  view
+    column width=300 height=300
+      image "{raster}" width=20 height=20 load=rasterLoaded
+      image "{ratio}" width=20 height=20 load=ratioLoaded
+      image "{bare}" width=20 height=20 load=bareLoaded
+      image "{raster}" width=10 height=10 load=count
+"#
+    );
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(&source),
+        (),
+        (300., 300.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.frame();
+    p.wait_images(Duration::from_secs(30));
+    assert!(!p.images.pending(), "the images settle");
+    let slots = slots(&mut p);
+    assert_eq!(
+        serde_json::json!(["raster", "ratio", "bare", "counted"].map(|k| &slots[k])),
+        serde_json::json!(["4x3", "30x40", "300x150", 1])
+    );
+}
+
 #[test]
 fn a_load_waiting_is_sent_only_to_the_node_and_source_it_landed_for_and_owes_a_turn() {
     let source = r#"component App
@@ -1150,4 +1201,152 @@ fn polling_a_canvas_picture_binds_the_canvases_session_roles() {
             .push(("missing.png".into(), Err("not found".into())));
         assert!(p.poll_images());
     });
+}
+
+#[test]
+fn unhandled_image_loads_do_not_schedule_immediate_turn_or_dirty_layout_boxes() {
+    let source = r#"component App
+  state loads = 0
+  action onLoad
+    loads = loads + 1
+  view
+    column width=300 height=300 align-items="flex-start"
+      image "pictures/fixed.png" width=100 height=100 testId="fixed"
+      image "pictures/handled.png" width=100 height=100 load=onLoad testId="handled"
+      image "pictures/auto.png" testId="auto"
+"#;
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(source),
+        (),
+        (300., 300.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let _ = p.frame();
+    let find = |p: &Presenter<()>, test_id: &str| {
+        let k = p.host().kernel();
+        let node = k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap();
+        let packed = u64::from(node.key.index) | (u64::from(node.key.generation) << 32);
+        (node.id, packed, p.images.assignment(node.id).unwrap())
+    };
+    let (fixed_id, fixed_key, fixed_assign) = find(&p, "fixed");
+    let (handled_id, handled_key, handled_assign) = find(&p, "handled");
+    let (auto_id, _, _) = find(&p, "auto");
+
+    // Unhandled image load events must not trigger immediate wakes or defeat wheel coalescing.
+    p.images.load_events.push(LoadEvent {
+        id: fixed_id,
+        key: fixed_key,
+        source: "pictures/fixed.png".into(),
+        assignment: fixed_assign,
+        error: None,
+    });
+    assert_eq!(p.image_turn_due_in_ms(), None);
+    assert_eq!(p.non_idle_wake_due_ms(), None);
+
+    // Fixed-size intrinsic arrival schedules a pixel repaint without invalidating painted boxes.
+    let serial_before = p.boxes_serial;
+    assert!(p.apply_reports(vec![(fixed_id, Some((512., 384.)))]));
+    assert!(p.dirty(), "new pixels still owe a frame");
+    assert!(p.pictures_need_paint());
+    let _ = p.boxes();
+    assert_eq!(
+        p.boxes_serial, serial_before,
+        "fixed-size bitmap arrival must not trigger a Geometry repaint in boxes()"
+    );
+    let _ = p.frame();
+    assert!(!p.dirty());
+
+    // An image with a `load` handler still schedules an immediate turn and dispatches.
+    p.images.load_events.push(LoadEvent {
+        id: handled_id,
+        key: handled_key,
+        source: "pictures/handled.png".into(),
+        assignment: handled_assign,
+        error: None,
+    });
+    assert_eq!(p.image_turn_due_in_ms(), Some(0.0));
+    assert!(p.apply_reports(Vec::new()));
+    assert_eq!(
+        p.host().runner().slot("loads"),
+        Some(&exact_runner::Value::Number(1.0))
+    );
+
+    // An auto-sized image whose intrinsic report moves layout still updates painted boxes.
+    let serial_before = p.boxes_serial;
+    assert!(p.apply_reports(vec![(auto_id, Some((64., 32.)))]));
+    let auto_box = p
+        .boxes()
+        .iter()
+        .find(|b| b.id == auto_id)
+        .expect("auto image box");
+    assert_eq!((auto_box.rect.2, auto_box.rect.3), (64., 32.));
+    assert!(p.boxes_serial > serial_before);
+}
+
+/// A measurement: in how many of the display's frames after the press that
+/// shows it a cold picture's pixels land, with no frame waiting for its decode
+/// (LLP 1145 D6). The frames are paced at 60 Hz.
+#[test]
+fn a_cold_picture_a_press_shows_lands_in_a_later_frame() {
+    use base64::Engine;
+    let mut pixels = tiny_skia::Pixmap::new(64, 64).unwrap();
+    pixels.fill(tiny_skia::Color::from_rgba8(24, 152, 188, 255));
+    let png = base64::engine::general_purpose::STANDARD.encode(pixels.encode_png().unwrap());
+    let source = format!(
+        r#"component App
+  state shown = false
+  action reveal
+    shown = true
+  view
+    column width=300 height=300
+      button "Show" press=reveal testId="show" width=100 height=40
+      if shown
+        image "data:image/png;base64,{png}" width=48 height=48 testId="picture"
+"#
+    );
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(&source),
+        (),
+        (300., 300.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.frame();
+    let k = p.host().kernel();
+    let show = k.node_by_key(k.find_by_test_id("show")[0]).unwrap().id;
+    let pressed = std::time::Instant::now();
+    assert!(p
+        .host_mut()
+        .dispatch_at(show, exact_runner::Event::Press, 0.)
+        .is_none());
+    p.frame();
+    let k = p.host().kernel();
+    let picture = k.node_by_key(k.find_by_test_id("picture")[0]).unwrap().id;
+    assert!(
+        !p.images.bitmaps.contains_key(&picture),
+        "the press's frame does not wait for the decode"
+    );
+    let period = Duration::from_secs_f64(1. / 60.);
+    let mut frames = 1;
+    while !p.images.bitmaps.contains_key(&picture) {
+        assert!(frames < 300, "the picture landed within 5 s");
+        std::thread::sleep(
+            (pressed + period * frames).saturating_duration_since(std::time::Instant::now()),
+        );
+        p.poll_images();
+        p.frame();
+        frames += 1;
+    }
+    println!(
+        "picture lateness: pixels in frame {}, {:.1} ms after the press",
+        frames - 1,
+        pressed.elapsed().as_secs_f64() * 1000.
+    );
 }

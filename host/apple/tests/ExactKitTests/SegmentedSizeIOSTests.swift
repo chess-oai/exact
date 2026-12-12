@@ -100,11 +100,16 @@ final class SegmentedSizeIOSTests: XCTestCase {
             ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 700, "h": 400],
             ["op": "frame", "id": 2, "x": 20, "y": 40, "w": 640, "h": 31],
         ], segments: [segmented(2, [3, 4, 5])]))
-        let control = try XCTUnwrap(p.segments.control(of: 2))
+        let control = try XCTUnwrap(p.segments.control(of: 2) as? LabelledSegmentedControl)
         XCTAssertEqual(control.autoresizingMask, [], "segment host places the control explicitly without autoresizing")
         XCTAssertEqual(control.numberOfSegments, 3)
         XCTAssertEqual(control.selectedSegmentIndex, 0)
         XCTAssertEqual(control.frame.width, 640, accuracy: 0.5)
+        let mount = try XCTUnwrap(control.firstWindowMount, "entering a window records the pre-mount snapshot")
+        XCTAssertEqual(mount.segments, 3, "segments were populated before joining the window")
+        XCTAssertEqual(mount.selected, 0, "initial selection was set before joining the window")
+        XCTAssertEqual(mount.frame.width, 640, accuracy: 0.5, "initial frame was sized before joining the window")
+        XCTAssertEqual(mount.autoresizing, [], "no autoresizingMask when joining the window")
 
         // Permanent CAMatchMoveAnimation keys (e.g. iOS 26/27 Liquid Glass lens punchout) stay attached;
         // check `Agent.wallMotion` so any real timed motion animation fails immediately.
@@ -119,6 +124,28 @@ final class SegmentedSizeIOSTests: XCTestCase {
         p.apply(wireBatch([["op": "frame", "id": 2, "x": 20, "y": 40, "w": 357, "h": 31]]))
         XCTAssertEqual(control.frame.width, 357, accuracy: 0.5)
         XCTAssertFalse(Agent.wallMotion(under: control.layer), "unanimated resize adds no in-flight motion animations")
+    }
+
+    /// A `role="switch"` with initial `checked="true"` mounts in its ON state without animating
+    /// before its owner has been shown (exercising `ExactSwitch`'s debug assertion).
+    func testSwitchWithInitialCheckedMountsWithoutAnimation() throws {
+        let p = Presenter()
+        window = hostedWindowScene().map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        window.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "control", "props": ["type": "checkbox", "accessibilityRole": "switch", "checked": "true"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 400],
+            ["op": "frame", "id": 2, "x": 20, "y": 40, "w": 60, "h": 31],
+        ]))
+        let toggle = try XCTUnwrap(p.controls.controls[2] as? UISwitch)
+        XCTAssertTrue(toggle.isOn, "initial checked state lands immediately")
+        XCTAssertFalse(Agent.wallMotion(under: toggle.layer), "initial checked mount adds no in-flight motion animations")
     }
 
     /// A tablist the kernel decides is a tab bar, each of its tabs a symbol over its words once a third child leaves,

@@ -57,6 +57,21 @@ function build(intl = false) {
   }
 }
 
+/** Format a non-zero `spawnSync` result with its spawn error, terminating signal, or exit code. */
+export function formatSpawnFailure(prefix, result) {
+  const detail = result.error ? result.error.message : result.signal ? `signal ${result.signal}` : `exit ${result.status}`;
+  return `${prefix} (${detail})`;
+}
+
+/** Build `hermes-lean-sys-installer` into `targetDir` and return env overrides so checks avoid contending on `<checkout>/target`. */
+export function buildHermesInstaller(targetDir) {
+  const manifest = resolve(import.meta.dir, '../vendor/ibex/crates/hermes-lean-sys-installer/Cargo.toml');
+  const built = spawnSync('cargo', ['build', '--quiet', '--locked', '--manifest-path', manifest, '--target-dir', targetDir], { encoding: 'utf8' });
+  if (built.status !== 0) throw new Error(formatSpawnFailure(`cannot build hermes-lean-sys-installer: ${built.stderr ?? ''}`.trim(), built));
+  const bin = resolve(targetDir, 'debug', process.platform === 'win32' ? 'hermes-lean-sys-installer.exe' : 'hermes-lean-sys-installer');
+  return { CARGO_TARGET_DIR: targetDir, EXACT_HERMES_INSTALLER_BIN: bin };
+}
+
 /** Publish a built bundle archive: unpack it as its digest's directory, then point `current` at it. */
 function install(archive, work, intl = false) {
   const digest = createHash('sha256').update(readFileSync(archive)).digest('hex');
@@ -64,14 +79,18 @@ function install(archive, work, intl = false) {
   const staging = resolve(work, 'bundle');
   mkdirSync(staging);
   const unpacked = spawnSync('tar', ['-xzf', archive, '-C', staging], { stdio: 'inherit' });
-  if (unpacked.status !== 0) throw new Error('cannot unpack the Android Hermes bundle');
+  if (unpacked.status !== 0) throw new Error(formatSpawnFailure('cannot unpack the Android Hermes bundle', unpacked));
   // Use the build resolver's schema, layout, digest and compiler-pairing checks
   // before publishing the candidate or changing the working installation.
-  const checked = spawnSync('cargo', ['run', '--quiet', '--locked', '--manifest-path',
-    resolve(import.meta.dir, '../vendor/ibex/crates/hermes-lean-sys-installer/Cargo.toml'),
-    '--target-dir', resolve(import.meta.dir, '../target'), '--', '--check-dir', staging, 'aarch64-linux-android'],
-  { stdio: ['ignore', 'inherit', 'inherit'] });
-  if (checked.status !== 0) throw new Error('invalid Android Hermes bundle; the installed bundle is unchanged');
+  const installer = process.env.EXACT_HERMES_INSTALLER_BIN;
+  const targetDir = process.env.CARGO_TARGET_DIR || resolve(import.meta.dir, '../target');
+  const checked = installer
+    ? spawnSync(installer, ['--check-dir', staging, 'aarch64-linux-android'], { stdio: ['ignore', 'inherit', 'inherit'] })
+    : spawnSync('cargo', ['run', '--quiet', '--locked', '--manifest-path',
+      resolve(import.meta.dir, '../vendor/ibex/crates/hermes-lean-sys-installer/Cargo.toml'),
+      '--target-dir', targetDir, '--', '--check-dir', staging, 'aarch64-linux-android'],
+    { stdio: ['ignore', 'inherit', 'inherit'] });
+  if (checked.status !== 0) throw new Error(formatSpawnFailure('invalid Android Hermes bundle; the installed bundle is unchanged', checked));
   const receipt = JSON.parse(readFileSync(resolve(staging, 'hermes-input-receipt.json'), 'utf8'));
   if (intl && !receipt?.build?.flags?.includes('-DHERMES_ENABLE_INTL=true'))
     throw new Error('the Ibex builder did not produce Intl; apply the Android Intl changes in Ibex');

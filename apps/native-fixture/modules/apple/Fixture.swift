@@ -266,20 +266,33 @@ final class FixtureModule: ExactModule {
         targets.removeValue(forKey: route.key)
     }
 
+    private var retainedUITab: AnyObject?
+
     override func tabs(_ tabs: ExactTabs) {
         tabs.controller.tabBar.tintColor = .systemIndigo
+        if #available(iOS 18.0, *),
+           ProcessInfo.processInfo.environment["EXACT_FIXTURE_CONTAINER"] == "retained-ui-tab" {
+            retainedUITab = tabs.controller.tabs.first
+        } else {
+            retainedUITab = nil
+        }
     }
 
     /// The app's own container, when the environment asks for it (the UIKit
     /// tests'): `EXACT_FIXTURE_CONTAINER=app`, a segmented control over the
     /// selected tab's stack, through the seam alone; `tab-bar`, a tab bar
     /// controller that is its own delegate; `tab-bars`, two such controllers
-    /// inside a container of the app's own.
+    /// inside a container of the app's own; `retained-ui-tab`, an iOS 18+
+    /// `UITab`-backed controller adopting `contents.tabs` while retaining one
+    /// of Exact's initial `UITab`s from `tabs(_:)`.
     override func tabContainer(_ contents: ExactTabContents) -> UIViewController? {
         switch ProcessInfo.processInfo.environment["EXACT_FIXTURE_CONTAINER"] {
         case "app": return FixtureTabs(contents)
         case "tab-bar": return FixtureTabBar(contents.tabs.map(\.controller), selected: contents.selected)
         case "tab-bars": return FixtureTabBars(contents)
+        case "retained-ui-tab":
+            if #available(iOS 18.0, *) { return FixtureUITabBar(contents) }
+            return FixtureTabBar(contents.tabs.map(\.controller), selected: contents.selected)
         default: return nil
         }
     }
@@ -287,6 +300,21 @@ final class FixtureModule: ExactModule {
 }
 
 #if os(iOS)
+/// An iOS 18+ `UITab`-backed container adopting the offered `ExactTabContents` controllers.
+@available(iOS 18.0, *)
+final class FixtureUITabBar: UITabBarController {
+    init(_ contents: ExactTabContents) {
+        super.init(nibName: nil, bundle: nil)
+        let built = contents.tabs.enumerated().map { index, tab in
+            UITab(title: tab.item.title ?? tab.name, image: tab.item.image, identifier: "fixture.tab.\(index)") { _ in
+                tab.controller
+            }
+        }
+        setTabs(built, animated: false)
+        if built.indices.contains(contents.selected) { selectedTab = built[contents.selected] }
+    }
+    required init?(coder: NSCoder) { nil }
+}
 /// A tab bar controller the app owns, its delegate slot its own.
 final class FixtureTabBar: UITabBarController, UITabBarControllerDelegate {
     init(_ stacks: [UIViewController], selected: Int = 0) {

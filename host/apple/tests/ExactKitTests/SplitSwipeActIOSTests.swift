@@ -162,7 +162,7 @@ extension SearchLevelsIOSTests {
         XCTAssertFalse(act.ended, "\(what): its act waits for the owners' sample")
         fixture.session.presenter.owners.endViewChange()
         waitFor("\(what): its act ends once the owners have told the sample") { act.ended }
-        XCTAssertFalse(act.refused, what)
+        XCTAssertFalse(act.dropped, what)
     }
 }
 #endif

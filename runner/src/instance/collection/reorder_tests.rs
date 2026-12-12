@@ -785,3 +785,128 @@ fn non_empty_identity_transform_list_disables_reorder_binding_matching_web() {
     let (r, grip) = fixture_with(&with_none, 207., 10);
     assert!(r.reorder_binding(grip).is_some());
 }
+
+#[test]
+fn removing_grouped_reorder_source_list_closes_gap_and_unhides_rows_in_touched_list() {
+    struct TwoLists {
+        left: Vec<String>,
+        right: Vec<String>,
+    }
+    impl DataSource for TwoLists {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            Ok(Value::record(vec![
+                Value::list(self.left.iter().map(|s| Value::str(s)).collect()),
+                Value::list(self.right.iter().map(|s| Value::str(s)).collect()),
+            ]))
+        }
+    }
+    const GROUP_SOURCE: &str = r#"shape Pair
+  left: string[]
+  right: string[]
+
+component App
+  state show_source = true
+  resource pair = lists() as shape Pair
+  action hide_source
+    show_source = false
+  action drop_noop(item: string, before: option<string>)
+    show_source = show_source
+  view
+    column
+      if show_source
+        list id="source" testId="source" virtualized=true estimated-item-height=20 height=100 reorderGroup="cards" reorderdrop=drop_noop
+          for x in pair.left key=x
+            column reorderFor="source" testId=`grip-${x}` height=20
+              text x
+      list id="target" testId="target" virtualized=true estimated-item-height=20 height=100 reorderGroup="cards" reorderdrop=drop_noop
+        for x in pair.right key=x
+          column reorderFor="target" testId=`target-${x}` height=20
+            text x
+"#;
+    for ghost in [false, true] {
+        let mut r = Runner::boot(
+            contract::compile(GROUP_SOURCE).unwrap(),
+            TwoLists {
+                left: (0..4).map(|i| format!("a{i}")).collect(),
+                right: (0..4).map(|i| format!("b{i}")).collect(),
+            },
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let feed = |r: &mut Runner<TwoLists>, pin: Option<NodeKey>| {
+            let collections = r.collections();
+            let source_view = collections[0].view;
+            for c in collections {
+                let is_source = c.view == source_view;
+                r.collection_feedback(CollectionFeedback {
+                    view: c.view,
+                    revision: c.revision,
+                    scroll_sequence: c.scroll_sequence + 1,
+                    offset: 0.,
+                    port_cross: 320.,
+                    port_main: 100.,
+                    cross: 320.,
+                    padding: [0.; 2],
+                    focus_view: None,
+                    interaction_view: pin
+                        .filter(|_| is_source)
+                        .map(|k| r.kernel().node_by_key(k).unwrap().id),
+                    measurements: c
+                        .rows
+                        .iter()
+                        .map(|row| RowMeasurement {
+                            view: row.view,
+                            epoch: row.epoch,
+                            size: 20.,
+                        })
+                        .collect(),
+                })
+                .unwrap();
+            }
+        };
+        for _ in 0..3 {
+            feed(&mut r, None);
+        }
+        let grip = r.kernel().find_by_test_id("grip-a0")[0];
+        feed(&mut r, Some(grip));
+        let b = r.reorder_binding(grip).unwrap();
+        let g = r.reorder_geometry(b.list).unwrap();
+        let token = r.begin_group_reorder(b, g, ghost).unwrap().unwrap().token;
+        let target = r.kernel().find_by_test_id("target")[0];
+        if ghost {
+            let tg = r.reorder_geometry(target).unwrap();
+            assert!(matches!(
+                r.preview_reorder_into(token, target, tg, 0.).unwrap(),
+                ReorderProgress::Accepted { .. }
+            ));
+        } else {
+            r.reorder_step(token, crate::ReorderStep::NextList).unwrap();
+        }
+        // Confirm target list opened a 20 px gap on its rows.
+        let target_rows: Vec<_> = r.collections()[1].rows.iter().map(|row| row.view).collect();
+        assert!(
+            target_rows
+                .iter()
+                .all(|&v| r.kernel().node(v).unwrap().style.translate.y == 20.),
+            "ghost={ghost}: target rows should shift down by the opened gap"
+        );
+
+        // Removing the source list must abandon the session and close the target's gap.
+        r.act("hide_source", vec![]).unwrap();
+        assert_eq!(r.reorder_json(), "null");
+        for &v in &target_rows {
+            let style = &r.kernel().node(v).unwrap().style;
+            assert_eq!(
+                style.translate.y, 0.,
+                "ghost={ghost}: target row gap must close when source list leaves"
+            );
+            assert_eq!(
+                style.visibility,
+                exact_kernel::Visibility::Visible,
+                "ghost={ghost}: target row must not stay hidden"
+            );
+        }
+    }
+}

@@ -26,10 +26,10 @@ pub(crate) fn packages(sources: &Sources) -> (Vec<Package>, Vec<PathBuf>) {
             .take_while(|d| d.starts_with(root) && *d != root.as_path())
         {
             let manifest = dir.join("package.json");
-            if manifest.is_file() && !read.contains(&manifest) {
+            if crate::observed_is_file(&manifest) && !read.contains(&manifest) {
                 read.push(manifest.clone());
             }
-            let Some(json) = std::fs::read_to_string(&manifest)
+            let Some(json) = crate::observed_read_to_string(&manifest)
                 .ok()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             else {
@@ -75,7 +75,7 @@ pub(super) fn origin(package: &Package) -> Origin {
 /// relative `use`): its manifest's version, read where it is.
 pub(super) fn named(name: &str, root: &Path) -> Origin {
     let manifest = root.join("package.json");
-    let version = std::fs::read_to_string(&manifest)
+    let version = crate::observed_read_to_string(&manifest)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|m| m["version"].as_str().map(str::to_string))
@@ -152,7 +152,7 @@ fn read_designs(
 ) -> Result<Vec<(contract_syntax::DesignSource, Package)>, CompileError> {
     let mut found: Vec<(contract_syntax::DesignSource, Package)> = Vec::new();
     for package in packages {
-        let json = std::fs::read_to_string(&package.manifest)
+        let json = crate::observed_read_to_string(&package.manifest)
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
         if json
@@ -199,10 +199,11 @@ fn read_designs(
                 ),
             ));
         }
-        if !design.named && !path.is_file() {
+        if !design.named && !crate::observed_is_file(&path) {
             consulted.push(path);
             continue;
         }
+        crate::observe_file(&path);
         let inside = path.starts_with(&package.root)
             && (!path.exists()
                 || path

@@ -123,3 +123,77 @@ fn fixed_emits_host_derived_props_viewport_frame_and_survives_prop_update() {
         "hidden ancestor propagates fixedHidden to fixed overlay"
     );
 }
+
+#[test]
+fn same_size_block_grant_and_cb_toggle_update_nested_fixed_host() {
+    let plan = contract::compile(
+        r#"component App
+  state cb = false
+  action toggleCb
+    cb = not cb
+  view
+    box width=390 height=600
+      box testId="route" width=390 height=600
+        box testId="wrap" width=390 height=600 translate=(cb ? "0px 0px" : none)
+          row testId="bar" position="fixed" left=0 right=0 bottom=0 height=48
+            text "Docked"
+          button testId="cbBtn" press=toggleCb height=44
+            text "CB"
+"#,
+    )
+    .unwrap();
+    let (mut host, first) = Host::boot(
+        &plan.encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        390.0,
+        600.0,
+    )
+    .unwrap();
+
+    let route = view(&host, "route");
+    let wrap = view(&host, "wrap");
+    let bar = view(&host, "bar");
+    let expected_frame = (0.0, 552.0, 390.0, 48.0);
+    assert_eq!(
+        prop_set(&first, bar, "fixedHost"),
+        Some(Value::String(format!("viewport:{wrap}")))
+    );
+    assert_eq!(frame_of(&first, bar), Some(expected_frame));
+
+    // Granting a HostBlock whose size matches the viewport leaves `bar`'s geometry unchanged,
+    // yet must still emit its updated `fixedHost` onto the block's holder.
+    let same_size = exact_kernel::HostBlock {
+        tactic: Default::default(),
+        width: exact_kernel::BlockAxis::Is(390.0),
+        height: exact_kernel::BlockAxis::Is(600.0),
+    };
+    let granted = host.set_blocks(&[(route, Some(same_size))]);
+    assert_eq!(
+        prop_set(&granted, bar, "fixedHost"),
+        Some(Value::String(format!("block:{route}:{wrap}"))),
+        "same-size block grant must refresh nested fixedHost: {granted}"
+    );
+
+    // Releasing that same-size HostBlock must restore `fixedHost` back to the viewport holder.
+    let released = host.set_blocks(&[(route, None)]);
+    assert_eq!(
+        prop_set(&released, bar, "fixedHost"),
+        Some(Value::String(format!("viewport:{wrap}"))),
+        "same-size block release must refresh nested fixedHost: {released}"
+    );
+
+    // Toggling a zero-offset CSS fixed containing block at the same size must also refresh `fixedHost`.
+    let with_cb = host.dispatch_at(view(&host, "cbBtn"), Event::Press, 16.0);
+    assert_eq!(
+        prop_set(&with_cb, bar, "fixedHost"),
+        Some(Value::String(format!("cb:{wrap}:{wrap}"))),
+        "same-size CSS CB addition must refresh nested fixedHost: {with_cb}"
+    );
+    let without_cb = host.dispatch_at(view(&host, "cbBtn"), Event::Press, 32.0);
+    assert_eq!(
+        prop_set(&without_cb, bar, "fixedHost"),
+        Some(Value::String(format!("viewport:{wrap}"))),
+        "same-size CSS CB removal must refresh nested fixedHost: {without_cb}"
+    );
+}

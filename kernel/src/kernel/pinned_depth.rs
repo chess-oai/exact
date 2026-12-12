@@ -352,9 +352,9 @@ fn compute_port_strips(
         }
         let ov_attach = scroll_attachment(arena, ov, space.root);
         let relative_scrolls = ov_attach != *port_attach
-            && enclosing_can_scroll(arena, holder, &ov_attach, port_attach);
+            && enclosing_can_scroll(kernel, holder, &ov_attach, port_attach);
         let relative_scrolls_x = ov_attach != *port_attach
-            && enclosing_can_scroll_x(arena, holder, &ov_attach, port_attach);
+            && enclosing_can_scroll_x(kernel, holder, &ov_attach, port_attach);
         // Clip rounded-corner checks to the port's bounds (horizontally only when vertical relative
         // scroll moves `ov` in Y, or unclipped if horizontal scroll moves `ov` in X).
         let corner_bounds = if relative_scrolls_x {
@@ -604,7 +604,7 @@ fn relative_surfaces_contained(
     let arena = &kernel.arena;
     // Outside every owner, a fixed-to-viewport overlay moves relative to a scrolling document
     // whose host viewport strip the kernel cannot observe.
-    if holder == Holder::Session && !port_attach.fixed_to_viewport && document_scrolls(arena) {
+    if holder == Holder::Session && !port_attach.fixed_to_viewport && document_scrolls(kernel) {
         let rel_doc: Vec<&SurfaceRect> = surfaces
             .iter()
             .filter(|s| s.attachment.fixed_to_viewport)
@@ -613,13 +613,13 @@ fn relative_surfaces_contained(
             .iter()
             .filter(|s| !s.attachment.fixed_to_viewport)
             .collect();
-        if can_affect_full_width(&rel_doc, &non_doc, port, tol, document_scrolls_x(arena)) {
+        if can_affect_full_width(&rel_doc, &non_doc, port, tol, document_scrolls_x(kernel)) {
             return false;
         }
     }
 
     for &enc in &port_attach.scrollers {
-        if !scroller_can_scroll(arena, enc) {
+        if !scroller_can_scroll(kernel, enc) {
             continue;
         }
         let rel_enc: Vec<&SurfaceRect> = surfaces
@@ -633,7 +633,7 @@ fn relative_surfaces_contained(
             .iter()
             .filter(|s| !s.attachment.fixed_against(enc))
             .collect();
-        let scrolls_x = scroller_scrolls_x(arena, enc);
+        let scrolls_x = scroller_scrolls_x(kernel, enc);
         if !can_affect_full_width(&rel_enc, &mov_enc, port, tol, scrolls_x) {
             continue;
         }
@@ -690,7 +690,7 @@ fn relative_surfaces_contained(
 }
 
 fn enclosing_can_scroll(
-    arena: &NodeArena,
+    kernel: &Kernel,
     holder: Holder,
     ov: &ScrollAttachment,
     port: &ScrollAttachment,
@@ -698,17 +698,17 @@ fn enclosing_can_scroll(
     if holder == Holder::Session
         && ov.fixed_to_viewport
         && !port.fixed_to_viewport
-        && document_scrolls(arena)
+        && document_scrolls(kernel)
     {
         return true;
     }
     port.scrollers
         .iter()
-        .any(|&enc| ov.fixed_against(enc) && scroller_can_scroll(arena, enc))
+        .any(|&enc| ov.fixed_against(enc) && scroller_can_scroll(kernel, enc))
 }
 
 fn enclosing_can_scroll_x(
-    arena: &NodeArena,
+    kernel: &Kernel,
     holder: Holder,
     ov: &ScrollAttachment,
     port: &ScrollAttachment,
@@ -716,44 +716,45 @@ fn enclosing_can_scroll_x(
     if holder == Holder::Session
         && ov.fixed_to_viewport
         && !port.fixed_to_viewport
-        && document_scrolls_x(arena)
+        && document_scrolls_x(kernel)
     {
         return true;
     }
     port.scrollers
         .iter()
-        .any(|&enc| ov.fixed_against(enc) && scroller_scrolls_x(arena, enc))
+        .any(|&enc| ov.fixed_against(enc) && scroller_scrolls_x(kernel, enc))
 }
 
-fn scroller_can_scroll(arena: &NodeArena, scroller: u32) -> bool {
-    let range = crate::scroll_extent::scroll_ranges(arena, scroller);
+fn scroller_can_scroll(kernel: &Kernel, scroller: u32) -> bool {
+    let range = kernel.scroll_ranges(scroller);
     range.iter().any(|&r| r > 0.5)
 }
 
-fn scroller_scrolls_x(arena: &NodeArena, scroller: u32) -> bool {
-    let range = crate::scroll_extent::scroll_ranges(arena, scroller);
+fn scroller_scrolls_x(kernel: &Kernel, scroller: u32) -> bool {
+    let range = kernel.scroll_ranges(scroller);
     range[1] > 0.5 || range[3] > 0.5
 }
 
-fn document_scrolls(arena: &NodeArena) -> bool {
+fn document_scrolls(kernel: &Kernel) -> bool {
+    let arena = &kernel.arena;
     let Some(&root) = arena.roots().first() else {
         return false;
     };
     if crate::scroll_extent::scrolls(arena, root) {
         return false;
     }
-    crate::scroll_extent::scroll_max(arena, root, false) > 0.5
-        || crate::scroll_extent::scroll_max(arena, root, true) > 0.5
+    kernel.scroll_max(root, false) > 0.5 || kernel.scroll_max(root, true) > 0.5
 }
 
-fn document_scrolls_x(arena: &NodeArena) -> bool {
+fn document_scrolls_x(kernel: &Kernel) -> bool {
+    let arena = &kernel.arena;
     let Some(&root) = arena.roots().first() else {
         return false;
     };
     if crate::scroll_extent::scrolls(arena, root) {
         return false;
     }
-    crate::scroll_extent::scroll_max(arena, root, true) > 0.5
+    kernel.scroll_max(root, true) > 0.5
 }
 
 /// Whether `slot` or any DOM ancestor inside `root` is hidden, has `opacity: 0`, or is a D12 bar.
@@ -853,10 +854,10 @@ fn collect_overlay_surfaces(
         && (ov_attach
             .scrollers
             .iter()
-            .any(|&s| scroller_can_scroll(arena, s))
+            .any(|&s| scroller_can_scroll(kernel, s))
             || (holder == Holder::Session
                 && !ov_attach.fixed_to_viewport
-                && document_scrolls(arena)))
+                && document_scrolls(kernel)))
     {
         return;
     }

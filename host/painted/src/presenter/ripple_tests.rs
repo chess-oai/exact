@@ -374,7 +374,7 @@ fn the_reader_plays_a_moving_ripple() {
     let mut tracks = crate::canvas::tracks::Tracks::default();
     let mut sent = |p: &Presenter<()>| {
         let mut ops = Vec::new();
-        tracks.send(p, 0, &mut ops);
+        tracks.send(p, 0, &[], &mut ops);
         ops
     };
     let ops = sent(&p);

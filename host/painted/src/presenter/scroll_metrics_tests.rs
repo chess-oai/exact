@@ -763,6 +763,45 @@ fn scroll_metrics_uses_the_padding_box_and_translated_extent() {
 }
 
 #[test]
+fn bordered_scroll_bounds_reach_full_trailing_extent_on_both_axes() {
+    let source = r#"component App
+  state asym: number[] = []
+  state contentBox: number[] = []
+  state rtl: number[] = []
+  action read
+    asym = match scrollMetrics("asym") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    contentBox = match scrollMetrics("content-box") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    rtl = match scrollMetrics("rtl") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+  view
+    column
+      button "Read" testId="read" press=read
+      scroll id="asym" width=200 height=100 box-sizing="border-box" border-left-width=4 border-right-width=12 border-top-width=6 border-bottom-width=14 border-style="solid" overflow="auto"
+        box width=500 height=600
+      scroll id="content-box" width=200 height=100 border-left-width=5 border-right-width=15 border-top-width=8 border-bottom-width=12 border-style="solid" overflow="auto"
+        box width=500 height=600
+      scroll id="rtl" direction="rtl" width=200 height=100 box-sizing="border-box" border-left-width=4 border-right-width=12 border-top-width=0 border-bottom-width=0 border-style="solid" overflow-x="auto"
+        box width=500 height=80
+"#;
+    let mut p = boot(source);
+    tap(&mut p, "read");
+    assert_eq!(nums(&p, "asym"), vec![0., 0., 500., 600., 184., 80.]);
+    assert_eq!(nums(&p, "contentBox"), vec![0., 0., 500., 600., 200., 100.]);
+    assert_eq!(nums(&p, "rtl"), vec![0., 0., 500., 100., 184., 100.]);
+    assert_eq!(
+        p.scroll_to(by_id(&p, "asym"), (900., 900.)),
+        Some((316., 520.))
+    );
+    assert_eq!(
+        p.scroll_to(by_id(&p, "content-box"), (900., 900.)),
+        Some((300., 500.))
+    );
+    assert_eq!(
+        p.scroll_to(by_id(&p, "rtl"), (-900., 0.)),
+        Some((-316., 0.))
+    );
+}
+
+#[test]
 fn scroll_metrics_unites_layout_and_transformed_overflow() {
     let source = r#"component App
   view
@@ -1055,7 +1094,7 @@ fn scroll_metrics_tracks_presented_translation_and_safe_area_claims() {
   action read
     claimed = match scrollMetrics("claimed") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
   view
-    box width="100%" height="100%" padding-top=20
+    box width="100%" margin-top=20
       scroll id="claimed" width=200 height=100 -exact-safe-area-reach="top" -exact-scroll-content-inset="40 0 0 0" scroll=onClaimed
         box width=200 height=500
       button "Read" testId="read" press=read

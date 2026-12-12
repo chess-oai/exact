@@ -66,7 +66,7 @@ const page = `<!doctype html>
 check('a pan that began releases once with its velocity; a tap none; a cancel at rest', async () => {
   const server = createServer((req, res) => {
     if (req.url === '/') { res.writeHead(200, { 'content-type': 'text/html' }); res.end(page); return; }
-    if (!['/input-glue.js', '/shortcut-keys.js', '/navigation.js', '/drag-accept.js', '/drag-in.js', '/page-drag.js', '/prompt-glue.js', '/alert-message.js'].includes(req.url)) {
+    if (!['/input-glue.js', '/shortcut-keys.js', '/navigation.js', '/dom-intrinsics.js', '/drag-accept.js', '/drag-in.js', '/page-drag.js', '/prompt-glue.js', '/alert-message.js'].includes(req.url)) {
       res.writeHead(404); res.end(); return;
     }
     res.writeHead(200, { 'content-type': 'text/javascript' }); res.end(readFileSync(resolve(WEB, '.' + req.url)));

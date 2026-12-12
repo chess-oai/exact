@@ -447,6 +447,7 @@
         headers,
         redirect = "follow",
         cache = "default",
+        credentials = "same-origin",
         signal = null,
         keepalive = false,
         bodyBytes = null,
@@ -458,6 +459,7 @@
         headers = copyHeaders(src.headers);
         redirect = src.redirect;
         cache = src.cache;
+        credentials = src.credentials;
         signal = src.signal;
         keepalive = src.keepalive;
       } else {
@@ -475,6 +477,12 @@
         cache = domString(opts.cache);
         if (["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"].indexOf(cache) < 0)
           throw new TypeError("Request: invalid cache mode " + cache);
+      }
+      var givenCredentials = opts.credentials;
+      if (givenCredentials !== undefined) {
+        credentials = domString(givenCredentials);
+        if (["omit", "same-origin", "include"].indexOf(credentials) < 0)
+          throw new TypeError("Request: credentials must be omit, same-origin or include");
       }
       var keepaliveGiven = opts.keepalive;
       if (keepaliveGiven !== undefined) keepalive = Boolean(keepaliveGiven);
@@ -501,13 +509,14 @@
         headers: headers,
         redirect: redirect,
         cache: cache,
+        credentials: credentials,
         signal: signal,
         keepalive: keepalive,
         body: bodyBytes,
         used: false,
       });
     }
-    ["url", "method", "headers", "redirect", "cache", "signal", "keepalive"].forEach(function (prop) {
+    ["url", "method", "headers", "redirect", "cache", "credentials", "signal", "keepalive"].forEach(function (prop) {
       Object.defineProperty(Request.prototype, prop, {
         get: function () {
           return requireSlot(requests, this, "Request")[prop];
@@ -526,7 +535,6 @@
         configurable: true,
       },
       mode: { get: function () { requireSlot(requests, this, "Request"); return "cors"; }, enumerable: true, configurable: true },
-      credentials: { get: function () { requireSlot(requests, this, "Request"); return "same-origin"; }, enumerable: true, configurable: true },
       destination: { get: function () { requireSlot(requests, this, "Request"); return ""; }, enumerable: true, configurable: true },
       referrer: { get: function () { requireSlot(requests, this, "Request"); return "about:client"; }, enumerable: true, configurable: true },
       integrity: { get: function () { requireSlot(requests, this, "Request"); return ""; }, enumerable: true, configurable: true },
@@ -586,6 +594,7 @@
         headers: copyHeaders(s.headers),
         redirect: s.redirect,
         cache: s.cache,
+        credentials: s.credentials,
         signal: s.signal,
         keepalive: s.keepalive,
         body: s.body === null ? null : sliceBytes(s.body, 0, s.body.byteLength),
@@ -708,6 +717,7 @@
         options = Object.create(given);
       var hasBody = given.body != null,
         taking = !hasBody && s.body !== null,
+        givenCredentials = given.credentials,
         keepalive = given.keepalive;
       if (taking && s.used) throw new TypeError("fetch(): the Request's body was already read");
       Object.defineProperties(options, {
@@ -716,6 +726,7 @@
         body: { value: hasBody ? given.body : s.body === null ? undefined : sliceBytes(s.body, 0, s.body.byteLength), enumerable: true },
         signal: { value: given.signal === undefined ? s.signal : given.signal, enumerable: true },
         cache: { value: given.cache === undefined ? s.cache : given.cache, enumerable: true },
+        credentials: { value: givenCredentials === undefined ? s.credentials : givenCredentials, enumerable: true },
         redirect: { value: given.redirect === undefined ? s.redirect : given.redirect, enumerable: true },
         keepalive: { value: keepalive === undefined ? s.keepalive : keepalive, enumerable: true },
       });

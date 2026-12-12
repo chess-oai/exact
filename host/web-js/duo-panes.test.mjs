@@ -1,8 +1,9 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import process from 'node:process';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 test('Duo panes retain state and avoid book and laptop hinges in both reading directions', async () => {
   const root = resolve(import.meta.dirname, '../..'), dir = mkdtempSync(resolve(root, 'target/duo-panes-test-'));
@@ -100,7 +101,7 @@ test('Duo panes retain state and avoid book and laptop hinges in both reading di
     // The tab bar, along the bottom of one segment across, keeps its tabs inside the left safe area
     expect(Math.round((await page.getByTestId('tab-fold').boundingBox()).x)).toBe(40);
     // Across a book fold the tabs keep inside those insets too and off the band: the first three share the first segment
-    // from 40 pixels in, and the last two the second up to 24 pixels before its end
+    // from 40 pixels in, and the last three the second up to 24 pixels before its end
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
       displayFeature: { orientation: 'vertical', offset: 620, maskLength: 40 } });
     await page.waitForFunction(() => Math.abs(document.querySelector('[data-testid="panes-activity-pane"]').getBoundingClientRect().left - 660) < 1
@@ -108,7 +109,7 @@ test('Duo panes retain state and avoid book and laptop hinges in both reading di
     expect(await page.evaluate(() => [...document.querySelectorAll('[data-testid="tab-bar"] [role="tab"]')].map(tab => {
       const r = tab.getBoundingClientRect();
       return [Math.round(r.left), Math.round(r.right)];
-    }))).toEqual([[40, 233], [233, 427], [427, 620], [660, 958], [958, 1256]]);
+    }))).toEqual([[40, 233], [233, 427], [427, 620], [660, 859], [859, 1057], [1057, 1256]]);
     // On a book fold the panes pad their sides by the route's insets and not the browser's, which are 0 here: their
     // content keeps 16 CSS pixels inside insets of 40 and 24
     await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 0, right: 0, bottom: 0 } });
@@ -220,9 +221,9 @@ test('Duo panes retain state and avoid book and laptop hinges in both reading di
       const unstarted = start === undefined ? motion && Math.abs(a - b) > 1 : Math.abs(start - a) > 1;
       return left < Math.min(a, b) - 1 || right > Math.max(a, b) + 1 || unstarted ? [{ tab: tabs[i], left, right, start, from: a, to: b }] : [];
     }));
-    const tabs = ['fold', 'panes', 'arrangement', 'scroll', 'keyboard'].map(name => `tab-${name}`);
+    const tabs = ['fold', 'panes', 'arrangement', 'scroll', 'keyboard', 'safe-areas'].map(name => `tab-${name}`);
     // The tabs' left and right edges across a 40-pixel band at 460 pixels of a 960-pixel window
-    const across = [[0, 153], [153, 307], [307, 460], [500, 730], [730, 960]];
+    const across = [[0, 153], [153, 307], [307, 460], [500, 653], [653, 807], [807, 960]];
     for (const [name, ids] of Object.entries(screens)) {
       for (const reducedMotion of ['no-preference', 'reduce']) {
         await page.emulateMedia({ reducedMotion });
@@ -309,7 +310,7 @@ test('Duo panes retain state and avoid book and laptop hinges in both reading di
         await rests(null);
         const flat = await meet();
         const drawn = [0, 0, 0, 1, '1px', 'solid', true, true, ...strip];
-        expect({ reducedMotion, orientation, padding: flat.padding, strip: flat.strip }).toEqual({ reducedMotion, orientation, padding: ['20px', '20px'], strip: drawn });
+        expect({ reducedMotion, orientation, padding: flat.padding, strip: flat.strip }).toEqual({ reducedMotion, orientation, padding: ['0px', '0px'], strip: drawn });
         await watchDetail(start, end);
         await pose({ orientation, offset: 400, maskLength: 0 });
         await rests(400);
@@ -322,6 +323,19 @@ test('Duo panes retain state and avoid book and laptop hinges in both reading di
         await rests(flat.line);
         expect({ reducedMotion, orientation, opening: await between(400, flat.line) }).toEqual({ reducedMotion, orientation, opening: [motion, 0] });
         expect({ reducedMotion, orientation, strip: (await meet()).strip }).toEqual({ reducedMotion, orientation, strip: drawn });
+        // With a 40-pixel hinge band, each pane keeps to its own segment, the hairline centres in the band, and no extra
+        // seam padding is added inside the scrollers.
+        await pose({ orientation, offset: 400, maskLength: 40 });
+        await page.waitForFunction(([width, start, end]) => {
+          const at = id => document.querySelector(`[data-testid="${id}"]`);
+          const still = ['pane-list', 'pane-detail', 'tab-bar'].every(id => !at(id).getAnimations({ subtree: true }).length);
+          return innerWidth === width && still && Math.abs(at('pane-list').getBoundingClientRect()[end] - 400) < 0.5 && Math.abs(at('pane-detail').getBoundingClientRect()[start] - 440) < 0.5;
+        }, [width, start, end], { timeout: 10000 });
+        const banded = await meet();
+        expect({ reducedMotion, orientation, padding: banded.padding, lineEnd: Math.round(banded.line + banded.strip[0]), tabs: orientation === 'vertical' ? banded.tabs : null })
+          .toEqual({ reducedMotion, orientation, padding: ['0px', '0px'], lineEnd: 420, tabs: orientation === 'vertical' ? [400, 440] : null });
+        await pose();
+        await rests(flat.line);
       }
     }
     // Right to left, the detail keeps to the right and its line to its left edge, once the wide layout rests

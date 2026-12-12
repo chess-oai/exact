@@ -355,11 +355,13 @@ class PhotosModule(context: ExtensionContext) : ExactExtension(context) {
         else "($column < $value OR $column IS NULL OR ($column = $value AND $rest))"
     }
 
-    private fun asset(c: android.database.Cursor): JSONObject {
-        val id = ContentUris.withAppendedId(IMAGES, c.getLong(0)).toString()
+    private fun asset(c: android.database.Cursor, readLocation: Boolean = true): JSONObject {
+        val uri = ContentUris.withAppendedId(IMAGES, c.getLong(0))
+        val id = uri.toString()
         val (w, h) = upright(c.getInt(1), c.getInt(2), c.getInt(3))
         val taken = if (c.isNull(4)) null else c.getLong(4).toDouble()
         val text = { i: Int -> if (c.isNull(i)) JSONObject.NULL else c.getString(i) }
+        val owner = if (c.isNull(8)) null else c.getString(8)
         val longCol = { name: String ->
             val i = c.getColumnIndex(name)
             if (i >= 0 && !c.isNull(i)) c.getLong(i) else null
@@ -368,6 +370,7 @@ class PhotosModule(context: ExtensionContext) : ExactExtension(context) {
         val favoriteIdx = if (Build.VERSION.SDK_INT >= 30) c.getColumnIndex(MediaStore.MediaColumns.IS_FAVORITE) else -1
         val generationModified = if (Build.VERSION.SDK_INT >= 30) longCol(MediaStore.MediaColumns.GENERATION_MODIFIED) else null
         val dateModifiedMs = dateModifiedSec?.takeIf { it > 0L }?.let { it * 1000.0 }
+        val location = if (readLocation) readMediaLocation(uri, owner) else null
         return JSONObject()
             .put("id", id)
             .put("mediaType", "image")
@@ -380,6 +383,7 @@ class PhotosModule(context: ExtensionContext) : ExactExtension(context) {
             // same-second same-size edits and move on timestamp/EXIF-only changes, while GENERATION_MODIFIED moves on
             // metadata updates like IS_FAVORITE; omit contentVersion by rule (LLP 1133.019 D1).
             .put("contentVersion", JSONObject.NULL)
+            .put("location", location?.toJson() ?: JSONObject.NULL)
             .put("apple", JSONObject.NULL)
             .put("android", JSONObject()
                 .put("relativePath", text(6))
@@ -387,6 +391,33 @@ class PhotosModule(context: ExtensionContext) : ExactExtension(context) {
                 .put("ownerPackageName", text(8))
                 .put("dateModified", dateModifiedMs ?: JSONObject.NULL)
                 .put("generationModified", generationModified ?: JSONObject.NULL))
+    }
+
+    /** Reads EXIF GPS coordinates for [uri] on API 29+, where MediaStore redacts GPS unless opened via
+     * `setRequireOriginal` under `ACCESS_MEDIA_LOCATION` or owned by this app (LLP 1133.019 D4). Failures return null
+     * rather than failing the listing page. */
+    private fun readMediaLocation(uri: Uri, ownerPackageName: String?): PhotoLocation? {
+        val original = has(Manifest.permission.ACCESS_MEDIA_LOCATION)
+        val own = ownerPackageName == app.packageName
+        if (!original && !own) return null
+        fun open(target: Uri): PhotoLocation? =
+            app.contentResolver.openInputStream(target)?.use { ExifLocation.read(it) }
+        if (original) {
+            return try {
+                open(MediaStore.setRequireOriginal(uri))
+            } catch (_: UnsupportedOperationException) {
+                if (own) try { open(uri) } catch (_: Throwable) { null } else null
+            } catch (_: SecurityException) {
+                if (own) try { open(uri) } catch (_: Throwable) { null } else null
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        return try {
+            open(uri)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /** A photo's sides as it is shown: MediaStore keeps them as stored, before its [orientation] turns it. */
@@ -404,7 +435,11 @@ class PhotosModule(context: ExtensionContext) : ExactExtension(context) {
     } catch (e: SecurityException) { false }
 
     override fun picture(source: String, width: Int, height: Int, fit: String, owned: Boolean,
-                         cancel: dev.exact.canvas.PictureCancellation, reply: (Bitmap?, String?) -> Unit) {
+                         cancel: dev.exact.canvas.PictureCancellation, reply: (Bitmap?, String?) -> Unit) =
+        pictureSized(source, width, height, fit, owned, cancel) { bitmap, _, _, error -> reply(bitmap, error) }
+
+    override fun pictureSized(source: String, width: Int, height: Int, fit: String, owned: Boolean,
+                              cancel: dev.exact.canvas.PictureCancellation, reply: (Bitmap?, Int, Int, String?) -> Unit) {
         if (cancel.isCanceled) return
         val id = source.removePrefix("photos:")
         if (context.agent) return agentPicture(id, width, height, fit, owned, cancel, reply)
@@ -416,18 +451,18 @@ class PhotosModule(context: ExtensionContext) : ExactExtension(context) {
                 app.contentResolver.query(uri, columns, null, null, null, querySignal)
                     ?.use { if (it.moveToFirst()) upright(it.getInt(0), it.getInt(1), it.getInt(2)) else null }
             } catch (_: android.os.OperationCanceledException) {
-                if (!cancel.isCanceled) reply(null, null)
+                if (!cancel.isCanceled) reply(null, 0, 0, null)
                 return@whenSignal
             } catch (_: SecurityException) {
                 // Another app's photo under the add line alone (D6): an unresolved image.
-                if (!cancel.isCanceled) reply(null, if (owned) "NotFoundError" else "NotAllowedError")
+                if (!cancel.isCanceled) reply(null, 0, 0, if (owned) "NotFoundError" else "NotAllowedError")
                 return@whenSignal
             } catch (_: java.io.IOException) {
-                if (!cancel.isCanceled) reply(null, "NotFoundError")
+                if (!cancel.isCanceled) reply(null, 0, 0, "NotFoundError")
                 return@whenSignal
             }
             if (size == null) {
-                if (!cancel.isCanceled) reply(null, "NotFoundError")
+                if (!cancel.isCanceled) reply(null, 0, 0, "NotFoundError")
                 return@whenSignal
             }
             if (cancel.isCanceled) return@whenSignal
@@ -438,14 +473,14 @@ class PhotosModule(context: ExtensionContext) : ExactExtension(context) {
                     val bitmap = app.contentResolver.loadThumbnail(uri, Size(longest, longest), thumbSignal)
                     if (cancel.isCanceled) return@whenSignal
                     main.post { drawn += id }
-                    reply(bitmap, null)
+                    reply(bitmap, size.first, size.second, null)
                 } catch (_: android.os.OperationCanceledException) {
-                    if (!cancel.isCanceled) reply(null, null)
+                    if (!cancel.isCanceled) reply(null, 0, 0, null)
                 } catch (_: SecurityException) {
                     // Another app's photo under the add line alone (D6): an unresolved image.
-                    if (!cancel.isCanceled) reply(null, if (owned) "NotFoundError" else "NotAllowedError")
+                    if (!cancel.isCanceled) reply(null, 0, 0, if (owned) "NotFoundError" else "NotAllowedError")
                 } catch (_: java.io.IOException) {
-                    if (!cancel.isCanceled) reply(null, "NotFoundError")
+                    if (!cancel.isCanceled) reply(null, 0, 0, "NotFoundError")
                 }
             }
         }
@@ -474,7 +509,7 @@ class PhotosModule(context: ExtensionContext) : ExactExtension(context) {
 
     private fun copied(uri: Uri, args: JSONObject): JSONObject {
         if (uri.path.orEmpty().contains("/video/")) return error("NotFoundError")
-        val row = app.contentResolver.query(uri, columns, null, null, null)?.use { if (it.moveToFirst()) asset(it).put("name", it.getString(10)).put("type", it.getString(9)) else null }
+        val row = app.contentResolver.query(uri, columns, null, null, null)?.use { if (it.moveToFirst()) asset(it, readLocation = false).put("name", it.getString(10)).put("type", it.getString(9)) else null }
             ?: return error("NotFoundError")
         val rowMime = row.optString("type")
         if (rowMime.isNotEmpty() && !rowMime.startsWith("image/")) return error("NotFoundError")
@@ -633,7 +668,9 @@ class PhotosModule(context: ExtensionContext) : ExactExtension(context) {
             ?.let { it * 1000.0 }
         return JSONObject()
             .put("id", a.id).put("mediaType", "image").put("width", a.width).put("height", a.height).put("creationDate", a.created)
-            .put("favorite", false).put("picture", "photos:${a.id}").put("contentVersion", JSONObject.NULL).put("apple", JSONObject.NULL)
+            .put("favorite", false).put("picture", "photos:${a.id}").put("contentVersion", JSONObject.NULL)
+            .put("location", a.location?.toJson() ?: JSONObject.NULL)
+            .put("apple", JSONObject.NULL)
             .put("android", JSONObject().put("relativePath", if (a.screenshot) "Pictures/Screenshots/" else JSONObject.NULL)
                 .put("bucketDisplayName", if (a.screenshot) "Screenshots" else JSONObject.NULL)
                 .put("ownerPackageName", if (a.own) app.packageName else JSONObject.NULL)
@@ -642,17 +679,19 @@ class PhotosModule(context: ExtensionContext) : ExactExtension(context) {
     }
 
     private fun agentPicture(id: String, width: Int, height: Int, fit: String, owned: Boolean,
-                             cancel: dev.exact.canvas.PictureCancellation, reply: (Bitmap?, String?) -> Unit) {
+                             cancel: dev.exact.canvas.PictureCancellation, reply: (Bitmap?, Int, Int, String?) -> Unit) {
         if (cancel.isCanceled) return
         val asset = library.asset(id) ?: run {
             say("picture $id at ${width}x$height: NotFoundError")
-            return reply(null, "NotFoundError")
+            return reply(null, 0, 0, "NotFoundError")
         }
         say("picture $id at ${width}x$height $fit${if (owned) " owned" else ""}")
         work.execute {
             if (cancel.isCanceled) return@execute
             val bitmap = library.picture(asset, width, height, fit)
-            if (!cancel.isCanceled) reply(bitmap, if (bitmap == null) "UnknownError" else null)
+            if (!cancel.isCanceled) {
+                reply(bitmap, asset.width, asset.height, if (bitmap == null) "UnknownError" else null)
+            }
         }
     }
 

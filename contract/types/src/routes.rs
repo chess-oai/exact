@@ -381,10 +381,12 @@ pub fn expand_path(
     scope: &Scope,
     shapes: &Shapes,
 ) -> Result<Expr, TypeError> {
-    let unknown = || TypeError {
-        id: "route-unknown",
-        message: "`path()` needs a known route name and its exact parameter count".into(),
-        span,
+    let unknown = || {
+        TypeError::rejected(
+            "route-unknown",
+            "`path()` needs a known route name and its exact parameter count",
+            span,
+        )
     };
     let Some(table) = &shapes.routes else {
         return err("route-unknown", "declare `routes` to use `path()`", span);
@@ -409,11 +411,7 @@ pub fn expand_path(
                 })
                 .collect::<Vec<_>>(),
         )
-        .map_err(|e| TypeError {
-            id: "route-unknown",
-            message: e.message,
-            span,
-        })?;
+        .map_err(|e| TypeError::rejected("route-unknown", e.message, span))?;
     let route = table
         .routes
         .iter()
@@ -434,7 +432,8 @@ pub fn expand_path(
                 ty if ty.is_string() => arg.clone(),
                 Ty::Number => Expr::Template(vec![TemplatePart::Expr(arg.clone())], arg.span()),
                 ty => {
-                    return err(
+                    return err_if_unknown(
+                        &ty,
                         "type-argument",
                         format!("`path()` expects a string or number, given `{ty}`"),
                         arg.span(),
@@ -514,4 +513,62 @@ pub(super) fn pages_source(
     }
     let list = Ty::List(Box::new(Ty::String));
     record_source(ct, source, params, list, false, field.span, shapes)
+}
+
+/// `routes <slot> launch=(…)` (LLP 1038 D5): where a launch that no link,
+/// page or window named opens, a location string. It runs before the router
+/// is filled, so it reads only the root's states, each as it boots (its stored
+/// value, else its initializer's), and never one whose initializer reads the
+/// router, directly or through an earlier state.
+pub(super) fn launch(
+    routes: &contract_syntax::RoutesDecl,
+    field: &contract_syntax::Attr,
+    root: &Component,
+    scope: &Scope,
+    shapes: &Shapes,
+) -> Result<(), TypeError> {
+    let router = routes.slot.as_str();
+    let mut reads_router = vec![router];
+    for s in root.states.iter().skip(1) {
+        if crate::component::first_free(&s.expr, &|_| false, &mut |n| reads_router.contains(&n))
+            .is_some()
+        {
+            reads_router.push(s.name.as_str());
+        }
+    }
+    let state = |n: &str| root.states.iter().any(|s| s.name == n);
+    let member = |n: &str| {
+        state(n)
+            || root.derives.iter().any(|d| d.name == n)
+            || root.resources.iter().any(|r| r.name == n)
+            || root.mutations.iter().any(|m| m.name == n)
+            || root.actions.iter().any(|a| a.name == n)
+    };
+    let calls = |n: &str| root.actions.iter().any(|a| a.name == n);
+    let refused = |n: &str| member(n) && (!state(n) || reads_router.contains(&n));
+    if let Some((name, span)) =
+        crate::component::first_free(&field.value, &calls, &mut |n| refused(n))
+    {
+        let reads = "`launch=` runs before the router is filled, and reads only the root's states";
+        let message = if name == router {
+            format!("`{name}` is the router `launch=` fills; {reads}")
+        } else if state(&name) {
+            format!("`{name}`'s initializer reads `{router}`; {reads} that start without it")
+        } else {
+            format!("`{name}` is not a state; {reads}")
+        };
+        return err("type-initializer-scope", message, span);
+    }
+    let ty = infer(&field.value, scope, shapes)?;
+    if ty != Ty::String {
+        return err_if_unknown(
+            &ty,
+            "type-route-launch",
+            format!(
+                "`launch=` is a location, a string such as `path(\"thread\", id)` or \"\" for none, not `{ty}`"
+            ),
+            field.value.span(),
+        );
+    }
+    Ok(())
 }

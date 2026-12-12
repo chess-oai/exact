@@ -295,7 +295,14 @@ impl<D: DataSource> Presenter<D> {
         order.sort_unstable();
         (order.into_iter())
             .filter(|o| !holders.contains(&o.2))
-            .filter_map(|o| rects.get(&o.2).map(|r| (o.2, *r)))
+            .filter_map(|o| {
+                rects
+                    .get(&o.2)
+                    .copied()
+                    .or_else(|| self.svg_box(o.2).map(|b| b.rect))
+                    .or_else(|| self.inline_box(o.2).map(|b| b.rect))
+                    .map(|r| (o.2, r))
+            })
             .collect()
     }
 

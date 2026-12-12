@@ -32,13 +32,14 @@ pub(super) fn read(sources: &Sources, app_root: &Path) -> Library {
     let roots: Vec<PathBuf> = all.iter().map(|p| real(&p.root)).collect();
     let mut out = Library::default();
     for p in &all {
-        let Some(json) = std::fs::read_to_string(&p.manifest)
+        let Some(json) = crate::observed_read_to_string(&p.manifest)
             .ok()
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         else {
             continue;
         };
-        let ships = package_design(&p.root, &p.manifest).is_some_and(|d| d.path.is_file());
+        let ships =
+            package_design(&p.root, &p.manifest).is_some_and(|d| crate::observed_is_file(&d.path));
         if json["private"] != serde_json::Value::Bool(true) || !ships {
             continue;
         }
@@ -48,6 +49,7 @@ pub(super) fn read(sources: &Sources, app_root: &Path) -> Library {
         out.packages.push(name.clone());
         let root = real(&p.root);
         let written = p.root.join(package_entry(&json));
+        crate::observe_file(&written);
         out.read.push(written.clone());
         let entry = real(&written);
         let origin = Origin::Package {
@@ -95,7 +97,7 @@ pub(super) fn read(sources: &Sources, app_root: &Path) -> Library {
 }
 
 fn parse(path: &Path) -> Option<contract_syntax::File> {
-    contract_syntax::parse(&std::fs::read_to_string(path).ok()?).ok()
+    contract_syntax::parse(&crate::observed_read_to_string(path).ok()?).ok()
 }
 
 /// A library package, as its re-exports are followed.
@@ -122,7 +124,9 @@ impl Package<'_> {
             None => return None,
         };
         let with = PathBuf::from(format!("{}.contract", base.display()));
-        let written = [base, with].into_iter().find(|t| t.is_file())?;
+        let written = [base, with]
+            .into_iter()
+            .find(|t| crate::observed_is_file(t))?;
         let real = written.canonicalize().ok()?;
         Some((written, real))
     }

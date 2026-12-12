@@ -82,7 +82,13 @@ pub(crate) trait Writes {
         _: Option<&[(u32, [f32; 10])]>,
     ) {
     }
-    fn quads(&mut self, _: &World, _: bool, _: bool, _: bool) -> Result<(), RenderError> {
+    fn quads(
+        &mut self,
+        _: &World,
+        _: bool,
+        _: bool,
+        _: Option<&visibility::ParentChanges>,
+    ) -> Result<(), RenderError> {
         Ok(())
     }
     fn max_slots(&self) -> u32;
@@ -216,7 +222,7 @@ impl<const ASSETS: bool> Writes for crate::renderer::RendererWithAssets<ASSETS> 
         w: &World,
         initial: bool,
         next_tick: bool,
-        parent_changed: bool,
+        chains: Option<&visibility::ParentChanges>,
     ) -> Result<(), RenderError> {
         if ASSETS {
             for (_, sprite) in w.query::<&exact_game::Sprite>().iter() {
@@ -228,8 +234,7 @@ impl<const ASSETS: bool> Writes for crate::renderer::RendererWithAssets<ASSETS> 
                 }
             }
         }
-        self.quads
-            .feed::<ASSETS>(w, initial, next_tick, parent_changed)?;
+        self.quads.feed::<ASSETS>(w, initial, next_tick, chains)?;
         self.quads.prepare(&self.device, &self.queue);
         Ok(())
     }
@@ -701,14 +706,14 @@ impl Feed {
     /// Draw-time resources and quads are read separately.
     pub(crate) fn idle_picture(&self, w: &World) -> IdlePicture {
         use exact_game::{
-            AmbientOcclusion, Emitter, Environment, EnvironmentMap, LightShadows, MouseLook,
-            ParticleLook, Placed, PointerPan, Shadows, SocketFollow, Sprite, Water,
+            AmbientOcclusion, Environment, EnvironmentMap, LightShadows, MouseLook, ParticleLook,
+            Placed, PointerPan, Shadows, SocketFollow, Sprite, Water,
         };
         IdlePicture {
             mesh: self.versions,
             lights: self.scene.versions,
             components: [
-                w.revision::<Emitter>(),
+                w.emitter_picture_revision(),
                 w.revision::<LightShadows>(),
                 w.revision::<MouseLook>(),
                 w.revision::<ParticleLook>(),
@@ -1312,7 +1317,12 @@ impl Feed {
                 r.opacity(&self.fades);
             }
         }
-        r.quads(w, initial, self.tick != w.tick(), parent_changed)?;
+        r.quads(
+            w,
+            initial,
+            self.tick != w.tick(),
+            parent_changed.then_some(&self.parent_changes),
+        )?;
         r.attachments(
             &mut self.scene.attachments,
             w,

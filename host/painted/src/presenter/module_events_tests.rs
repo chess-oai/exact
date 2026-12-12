@@ -148,7 +148,9 @@ fn native_module_events_commit_only_for_the_view_allocation_that_emitted_them() 
         1.
     ));
     assert!(!p.reader_module_event(menu, key, session, "unsupported", "invalid".into(), 2.));
-    for kind in ["press", "input", "load", "message"] {
+    for kind in [
+        "press", "input", "load", "message", "submit", "key", "hover",
+    ] {
         assert!(
             !p.reader_module_event(menu, key, session, kind, String::new(), 2.),
             "{kind}"
@@ -264,6 +266,87 @@ fn handled_native_events_deliver_the_payload_and_focus_transitions_once() {
     assert!(p.top_open());
     assert!(!p.reader_module_event(guest, key, session, "focus", String::new(), 2.));
     assert_ne!(p.focus, Some(guest));
+}
+
+#[test]
+fn native_module_delivers_submit_key_and_hover_matching_llp_1024_roster() {
+    let source = r##"component App
+  state log = ""
+  state enabled = true
+  action onSubmit
+    log = log + "S;"
+  action onKey(k: string, e: KeyboardEvent)
+    log = log + "K:" + k + ":" + (e.shiftKey ? "1" : "0") + ":" + e.code + ":" + (e.repeat ? "1" : "0") + ";"
+  action onHover(over: bool)
+    log = log + (over ? "H1;" : "H0;")
+  action disable
+    enabled = false
+  view
+    column width=300 height=300
+      button "Disable" press=disable testId="disable" height=32
+      native-editor testId="editor" width=120 height=40 disabled=(not enabled) submit=onSubmit key=onKey hover=onHover
+      column id="card" popover="auto" background-color="#ffffff" width=100 height=40
+        text "Card"
+      dialog id="modal" background-color="#ffffff" width=100 height=40
+        button "Done" height=24
+"##;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        (),
+        (300., 300.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.serve_overlays();
+    let editor = id(&p, "editor");
+    let key = p.host.kernel().node(editor).unwrap().key;
+    let session = p.brush.native_session;
+    let log = |p: &Presenter<()>| {
+        p.host
+            .runner()
+            .slot("log")
+            .and_then(exact_runner::Value::as_str)
+            .unwrap()
+            .to_owned()
+    };
+
+    assert!(p.reader_module_event(editor, key, session, "submit", String::new(), 1.));
+    assert!(p.reader_module_event(editor, key, session, "key", "Shift+a".into(), 2.));
+    assert!(p.reader_module_event(editor, key, session, "key", "Enter\nEnter\ntrue".into(), 3.));
+    assert!(!p.reader_module_event(editor, key, session, "key", "Enter\n!bad\nfalse".into(), 4.));
+    assert!(p.reader_module_event(editor, key, session, "hover", "true".into(), 5.));
+    assert!(p.reader_module_event(editor, key, session, "hover", "false".into(), 6.));
+    assert_eq!(log(&p), "S;K:a:1::0;K:Enter:0:Enter:1;H1;H0;");
+
+    // Under a non-inert auto popover, hover delivers without dismissing it; submit dismisses it.
+    p.popover_command("showPopover", &[exact_plan::Value::str("card")]);
+    assert!(p.top_open());
+    assert!(p.reader_module_event(editor, key, session, "hover", "true".into(), 7.));
+    assert!(p.top_open(), "hover must not light-dismiss an auto popover");
+    assert!(p.reader_module_event(editor, key, session, "submit", String::new(), 8.));
+    assert!(!p.top_open(), "submit outside an auto popover dismisses it");
+
+    // Under an inert modal dialog, hover-in on the page behind it is refused.
+    p.show_modal(&[exact_plan::Value::str("modal")], None);
+    assert!(p.top_open());
+    assert!(!p.reader_module_event(editor, key, session, "hover", "true".into(), 9.));
+    p.close_modal(&[exact_plan::Value::str("modal")]);
+    assert!(!p.top_open());
+
+    // Disabled module refuses submit, key, and hover-in, while hover-out can still clear.
+    assert!(p
+        .host
+        .dispatch_at(id(&p, "disable"), Event::Press, 10.)
+        .is_none());
+    assert!(p.after_commit().is_none());
+    assert!(!p.reader_module_event(editor, key, session, "submit", String::new(), 11.));
+    assert!(!p.reader_module_event(editor, key, session, "key", "Enter".into(), 12.));
+    assert!(!p.reader_module_event(editor, key, session, "hover", "true".into(), 13.));
+    assert!(p.reader_module_event(editor, key, session, "hover", "false".into(), 14.));
+    assert_eq!(log(&p), "S;K:a:1::0;K:Enter:0:Enter:1;H1;H0;H1;S;H0;");
 }
 
 #[test]

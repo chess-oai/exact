@@ -143,7 +143,7 @@ pub use fold::{fold_accents_bounded, AccentFold};
 pub use format::formatting;
 pub use head::Head;
 pub use instance::{
-    Anchors, DocNode, DocTree, DocTreeError, ListLinks, SurfaceUpdate, BROWSER_LISTS, LISTS,
+    Anchor, Anchors, DocNode, DocTree, DocTreeError, ListLinks, SurfaceUpdate, BROWSER_LISTS, LISTS,
 };
 pub use list_api::{set_bootstrap_extent, set_lead_scale};
 pub use list_api::{
@@ -163,20 +163,21 @@ pub use request::{
 };
 pub use runner::{
     canvas_engine, launch_matches, press_writes_router, routing, virtual_frame, Advanced, Announce,
-    AuthLinks, BackgroundState, BlockPlacement, CallOrigin, CanvasEngine, CanvasLink, CanvasList,
-    Carried, Changed, Checkpoint, Command, Completion, CompletionCapability, CompletionReply,
-    CompletionSubscription, Console, ControlValue, DataError, DataSource, DataSourceWrapper,
-    DeviceLinks, DragDataItem, DrawReply, DrawRequest, Drawn, DropEffect, DropEvent, DueMode,
-    Event, FaultSnapshot, FieldSelection, FormatLink, Geometry, GeometryLink, Hold, HoldAnswer,
-    InFlight, InputCommit, InputDetails, Interrupt, Intersection, KeyModifiers, KeyboardEvent,
-    Limits, ListTextPolicy, ListTextPosition, Measured, MouseEvent, Native, NativeCall,
-    NativeHandler, Overlaid, OwnedLaunch, Picked, PickerLinks, PickerRequest, PointerEvent,
-    PreloadWake, Report, Reporter, ResizeRect, ResourceChange, RouteInspector, RouterChange,
-    RouterLink, Routing, Runner, RunnerError, RunnerLinks, ScrollEvent, SelectionDirection,
-    SnapshotModule, SocketBuffer, SocketPublished, SocketReader, SocketState, StackSplit,
-    StreamCount, SurfaceAnswer, Target, Timed, UploadEnd, UploadMark, WheelEvent, Write,
-    BACKGROUND, JOURNAL_RING, MAX_CLOCK_MS, PICKED, QUEUE_BOUND, RESIZE_UNDELIVERED,
-    TIMER_FIRE_LIMIT, VIRTUAL_FRAME_MS,
+    AuthLinks, BackgroundState, BatchOutcome, BlockPlacement, CallOrigin, CanvasEngine, CanvasLink,
+    CanvasList, Carried, Changed, Checkpoint, Command, Completion, CompletionCapability,
+    CompletionReply, CompletionSubscription, Console, ControlValue, DataError, DataSource,
+    DataSourceWrapper, DeviceLinks, DragDataItem, DrawReply, DrawRequest, Drawn, DropEffect,
+    DropEvent, DueMode, Event, FaultSnapshot, FieldSelection, FormatLink, Geometry, GeometryLink,
+    Hold, HoldAnswer, InFlight, InputCommit, InputDetails, Interrupt, Intersection, KeyModifiers,
+    KeyboardEvent, LaunchedEntry, Limits, ListTextPolicy, ListTextPosition, Measured, MouseEvent,
+    Native, NativeCall, NativeHandler, NaturalSize, Overlaid, OwnedLaunch, Picked, PickerLinks,
+    PickerRequest, PointerEvent, PreloadWake, ReadyReply, RenderHttpPolicy, RenderWeb, Report,
+    Reporter, ResizeRect, ResourceChange, RouteInspector, RouterChange, RouterLink, Routing,
+    Runner, RunnerError, RunnerLinks, ScrollEvent, SelectionDirection, SnapshotModule,
+    SocketBuffer, SocketPublished, SocketReader, SocketState, StackSplit, StreamCount,
+    SurfaceAnswer, Target, Timed, UploadEnd, UploadMark, WheelEvent, Write, BACKGROUND,
+    JOURNAL_RING, MAX_CLOCK_MS, PICKED, QUEUE_BOUND, RENDER_CREDENTIALS_REFUSAL,
+    RESIZE_UNDELIVERED, TIMER_FIRE_LIMIT, VIRTUAL_FRAME_MS,
 };
 pub use runner::{AppState, Forma, GrantsData, LiveApplied, LiveRefusal, Place};
 pub use runner::{
@@ -194,7 +195,8 @@ pub mod forma {
 }
 pub use secrets::{SecretLease, SecretWait, SharedSecrets};
 pub use store::{
-    CallFacts, Socket, SocketCall, Store, StoreChange, StoreError, StoreReadSet, StoreWrite,
+    CallFacts, ParsedGrants, Socket, SocketCall, Store, StoreChange, StoreError, StoreReadSet,
+    StoreWrite,
 };
 pub use uses::{svg_filters, svg_islands, uses, Capability, Uses};
 pub use viewport::{

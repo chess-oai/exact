@@ -18,6 +18,10 @@ final class ScrollZoom: NSObject {
     /// The zooms reported since the last gesture began. A write of one is the
     /// app mirroring the gesture back as it ran, and moves nothing (D2).
     var reported: [Double] = []
+    /// Last settled port size, zoom scale, and child frame so idle empty batches skip `settleZoom()` (#3189).
+    var settledPort: CGSize?
+    var settledScale: CGFloat = 0
+    var settledChildFrame: CGRect = .null
     #if os(iOS)
     var doubleTap: UITapGestureRecognizer?
     /// A press waiting to learn whether its tap is a double tap's first (§3 rule 5).
@@ -39,7 +43,7 @@ extension NodeView {
     }
     /// D3 in `sv`'s port (`ScrollZoom.swift`).
     func zoomPlace(_ z: CGFloat, child: NodeView, in sv: UIScrollView) -> (shift: CGPoint, used: CGSize) {
-        zoomPlace(z, child: child, frame: child.laidOutFrame, port: scrollPort(sv).size)
+        zoomPlace(z, child: child, frame: scrollContentFrame(child), port: scrollPort(sv).size)
     }
 
     /// How far the content reaches under the zoom, which `fitScroll` sizes the scroller to.
@@ -48,13 +52,19 @@ extension NodeView {
         return zoomPlace(sv.zoomScale, child: child, in: sv).used
     }
 
-    /// The scroller's one element child, or nil.
+    /// The scroller's one element child, or nil (including a child lifted into a flight whose slot stays here).
     private var zoomChild: NodeView? {
-        guard let sv = scroll else { return nil }
+        guard let sv = scroll, let content = sv.content else { return nil }
         var found: NodeView?
-        for case let node as NodeView in sv.content?.subviews ?? [] {
+        for case let node as NodeView in content.subviews {
             if found != nil { return nil }
             found = node
+        }
+        if let flying = presenter?.flightHost.flyingChildren(in: content) {
+            for node in flying {
+                if found != nil { return nil }
+                found = node
+            }
         }
         return found
     }
@@ -62,9 +72,33 @@ extension NodeView {
     /// Whether a gesture or its motion holds the zoom: a write waits for rest (D2).
     func zoomHeld(_ sv: UIScrollView) -> Bool { sv.scrollsItself }
 
+    /// Whether an empty batch owes a zoom settle: pending write, range/clamp drift,
+    /// or a scrollport bounds/inset resize since the last settled placement (#3189).
+    var needsEmptyBatchZoomSettle: Bool {
+        if extras?.pendingZoom != nil { return true }
+        guard let zoom = extras?.zoom else { return false }
+        guard let range = zoomRange, let sv = scroll, sv.scrollsX, sv.scrollsY, hasLayoutBox, let child = zoom.child else { return true }
+        if !zoomHeld(sv),
+           sv.minimumZoomScale != range.lowerBound || sv.maximumZoomScale != range.upperBound
+            || sv.zoomScale < range.lowerBound || sv.zoomScale > range.upperBound {
+            return true
+        }
+        return zoom.settledPort != scrollPort(sv).size
+            || zoom.settledScale != sv.zoomScale
+            || zoom.settledChildFrame != scrollContentFrame(child)
+    }
+
+    func settleZoomIfNeeded(emptyBatch: Bool) {
+        guard !emptyBatch || needsEmptyBatchZoomSettle else { return }
+        settleZoom()
+    }
+
     /// After a batch (`restoreScrollPositions`), before its offsets: the
     /// range, the child, and a `scrollZoom` written, about the port's centre.
     func settleZoom() {
+        #if DEBUG
+        presenter?.zoomSettleCount += 1
+        #endif
         guard let range = zoomRange else {
             if extras?.zoom != nil { dropZoom() }
             return
@@ -81,7 +115,7 @@ extension NodeView {
         }
         // A replaced child keeps the zoom.
         if zoom.child !== child {
-            if let old = zoom.child { old.zoomFactor = 1; old.zoomShift = .zero; old.applyTransform() }
+            if let old = zoom.child { old.zoomFactor = 1; old.zoomShift = .zero; if old.flightLook == nil { old.applyTransform() } }
             zoom.child = child
         }
         let before = (z: sv.zoomScale, offset: sv.contentOffset)
@@ -107,7 +141,7 @@ extension NodeView {
     /// To zoom `z`, keeping the child's point under `focal` (in the scroller's
     /// visible bounds, from their top left) where it was at `before`.
     func moveZoom(_ sv: UIScrollView, child: NodeView, from before: (z: CGFloat, offset: CGPoint), to z: CGFloat, focal: CGPoint, animated: Bool) {
-        let lead = child.laidOutFrame.origin, was = zoomPlace(before.z, child: child, in: sv).shift
+        let lead = scrollContentFrame(child).origin, was = zoomPlace(before.z, child: child, in: sv).shift
         let u = CGPoint(x: (before.offset.x + focal.x - lead.x - was.x) / before.z, y: (before.offset.y + focal.y - lead.y - was.y) / before.z)
         let apply = { [weak self] in
             guard let self else { return }
@@ -135,13 +169,16 @@ extension NodeView {
         let z = sv.zoomScale, shift = zoomPlace(z, child: child, in: sv).shift
         if child.zoomFactor != z || child.zoomShift != shift {
             child.zoomFactor = z; child.zoomShift = shift
-            child.applyTransform()
+            if child.flightLook == nil { child.applyTransform() }
         }
         fitScroll()
-        let f = child.laidOutFrame
+        let f = scrollContentFrame(child)
         if zoom.proxy.bounds.size != f.size { zoom.proxy.bounds.size = f.size }
         let centre = CGPoint(x: f.minX + shift.x + f.width * z / 2, y: f.minY + shift.y + f.height * z / 2)
         if zoom.proxy.center != centre { zoom.proxy.center = centre }
+        zoom.settledPort = scrollPort(sv).size
+        zoom.settledScale = z
+        zoom.settledChildFrame = f
     }
 
     /// Not zoomable any more: the child as layout placed it.
@@ -159,7 +196,7 @@ extension NodeView {
         zoom.proxy.removeFromSuperview()
         if let child = zoom.child, child.zoomFactor != 1 || child.zoomShift != .zero {
             child.zoomFactor = 1; child.zoomShift = .zero
-            child.applyTransform()
+            if child.flightLook == nil { child.applyTransform() }
         }
         fitScroll()
     }

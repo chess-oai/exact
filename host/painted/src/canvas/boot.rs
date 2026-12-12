@@ -33,10 +33,6 @@ impl<D: DataSource + Default> CanvasHost<D> {
         if std::env::var_os("EXACT_IMAGE_VIEWPORTS").is_none() {
             std::env::set_var("EXACT_IMAGE_VIEWPORTS", "3");
         }
-        // A picture is asked for when its row is built (`presenter::images`).
-        if std::env::var_os("EXACT_PICTURES_AT_MOUNT").is_none() {
-            std::env::set_var("EXACT_PICTURES_AT_MOUNT", "1");
-        }
         std::env::set_var("EXACT_SCALE", scale.to_string());
         let told = device::windowed(size, scale);
         let whole = (size.0 as f32 / scale, size.1 as f32 / scale);

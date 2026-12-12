@@ -45,6 +45,24 @@ pub enum PackageError {
     Cancelled,
 }
 
+/// A decoded package picture with its natural dimensions (layout units)
+/// carried apart from the answer's pixel dimensions.
+pub struct PackagePicture {
+    /// Decoded premultiplied RGBA pixels.
+    pub pixels: tiny_skia::Pixmap,
+    /// Upright natural dimensions in layout units, when known apart from `pixels`.
+    pub natural: Option<(u32, u32)>,
+}
+
+impl From<tiny_skia::Pixmap> for PackagePicture {
+    fn from(pixels: tiny_skia::Pixmap) -> Self {
+        Self {
+            pixels,
+            natural: None,
+        }
+    }
+}
+
 /// Where a view's package picture is.
 #[derive(Debug, Default)]
 struct Wanted {
@@ -53,6 +71,10 @@ struct Wanted {
     asked: (u32, u32),
     /// The device pixels the picture shown was asked at.
     showing: (u32, u32),
+    /// Natural size carried apart from zoomed/downsampled answer pixels.
+    natural: Option<(u32, u32)>,
+    /// Resting zoom factor the in-flight ask was sized at.
+    ask_zoom: f32,
     /// The ask in flight, whose answer alone is taken.
     ticket: Option<u64>,
     /// A picture is shown.
@@ -97,6 +119,30 @@ fn fit_word(fit: ObjectFit) -> &'static str {
     }
 }
 
+/// Cap a package picture ask to the ordinary decode side cap and session budget,
+/// keeping its aspect ratio so a high resting zoom never asks past the raster cap.
+fn cap_ask(desired: (f32, f32), max_side: u32, max_bytes: u64) -> (u32, u32) {
+    let side = max_side.max(1);
+    let mut w = f64::from(desired.0).max(1.0);
+    let mut h = f64::from(desired.1).max(1.0);
+    let long = w.max(h);
+    if long > f64::from(side) {
+        let s = f64::from(side) / long;
+        w *= s;
+        h *= s;
+    }
+    let max_pixels = (max_bytes / 4).max(1) as f64;
+    let mut pw = (w.ceil() as u32).clamp(1, side);
+    let mut ph = (h.ceil() as u32).clamp(1, side);
+    let area = f64::from(pw) * f64::from(ph);
+    if area > max_pixels {
+        let s = (max_pixels / area).sqrt();
+        pw = ((f64::from(pw) * s).floor() as u32).clamp(1, side);
+        ph = ((f64::from(ph) * s).floor() as u32).clamp(1, side);
+    }
+    (pw, ph)
+}
+
 impl Pictures {
     /// Whether `source` is of a package's scheme.
     pub(crate) fn serves(&self, source: &str) -> bool {
@@ -116,16 +162,18 @@ impl Pictures {
         }
     }
 
-    /// View `id` shows `source` in a box of `desired` device pixels at
-    /// `fit`: asked for when it shows and has no picture, or a picture much
-    /// smaller than the box now is.
+    /// View `id` shows `source` in a box of `desired` device pixels at resting
+    /// `zoom` and `fit`: asked for when it shows and has no picture, or a
+    /// picture much smaller than the capped target now is.
     pub(super) fn want(
         &mut self,
         id: ViewId,
         source: &str,
         desired: (f32, f32),
+        zoom: f32,
         fit: ObjectFit,
         visible: bool,
+        budget: u64,
     ) {
         let w = self.views.entry(id).or_default();
         let changed = w.source != source;
@@ -148,15 +196,17 @@ impl Pictures {
             }
             return;
         }
-        let pixels = (
-            desired.0.ceil().max(1.) as u32,
-            desired.1.ceil().max(1.) as u32,
-        );
+        let pixels = cap_ask(desired, super::sizing::MAX_ORDINARY_SIDE, budget);
         let grown = w.shown && (pixels.0 > w.asked.0 * 3 / 2 || pixels.1 > w.asked.1 * 3 / 2);
         if w.ticket.is_none() && !w.failed && !w.refused && !w.cancelled && (!w.shown || grown) {
             let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
             w.ticket = Some(ticket);
             w.asked = pixels;
+            w.ask_zoom = if zoom.is_finite() && zoom > 0.0 {
+                zoom
+            } else {
+                1.0
+            };
             self.asks.push(Ask {
                 ticket,
                 source: source.to_owned(),
@@ -221,6 +271,16 @@ impl Images {
         ticket: u64,
         answer: Result<tiny_skia::Pixmap, PackageError>,
     ) -> Vec<Report> {
+        self.package_answer_sized(ticket, answer.map(PackagePicture::from))
+    }
+
+    /// Ask `ticket`'s answer with optional natural dimensions carried apart from
+    /// the returned raster pixels.
+    pub fn package_answer_sized(
+        &mut self,
+        ticket: u64,
+        answer: Result<PackagePicture, PackageError>,
+    ) -> Vec<Report> {
         let Some((&id, w)) =
             (self.package.views.iter_mut()).find(|(_, w)| w.ticket == Some(ticket))
         else {
@@ -232,31 +292,81 @@ impl Images {
         }
         let can_show = w.visible && self.views.get(&id).is_none_or(|v| v.displayed && v.visible);
         match answer {
-            Ok(pixels) => {
+            Ok(PackagePicture {
+                pixels,
+                natural: given_natural,
+            }) => {
                 if !can_show {
                     w.asked = w.showing;
                     return Vec::new();
                 }
-                let natural = (pixels.width(), pixels.height());
-                let bytes = u64::from(natural.0) * u64::from(natural.1) * 4;
-                // No room in the budget now: asked again at a later sync, at the
-                // size shown being the one satisfied, so a growth is asked again too.
-                let Some(charge) = (self.backend.session.reserve_allocation(bytes).ok())
-                    .and_then(|reservation| reservation.commit(bytes).ok())
-                else {
-                    w.asked = w.showing;
-                    return Vec::new();
+                let pixel_size = (pixels.width(), pixels.height());
+                let bytes = u64::from(pixel_size.0) * u64::from(pixel_size.1) * 4;
+                let charge = match self
+                    .backend
+                    .session
+                    .reserve_allocation(bytes)
+                    .and_then(|reservation| reservation.commit(bytes))
+                {
+                    Ok(charge) => charge,
+                    Err(refusal) if !super::passing(refusal) => {
+                        w.refused = false;
+                        w.cancelled = false;
+                        w.failed = true;
+                        w.shown = false;
+                        self.loaded_dirty |= self.bitmaps.remove(&id).is_some();
+                        let budget = (refusal == exact_raster::Refusal::TooLarge)
+                            .then(|| (bytes, self.backend.session.budget()));
+                        if let Some(view) = self.views.get_mut(&id) {
+                            view.kernel_sized = false;
+                            view.size_reported = false;
+                            view.displayed_source.clear();
+                            self.journal.settle(
+                                &mut self.load_events,
+                                id,
+                                view,
+                                refusal,
+                                budget,
+                                None,
+                            );
+                        } else {
+                            let reason = super::journal::refusal_reason(refusal, budget);
+                            self.journal.note(&w.source, &reason);
+                        }
+                        self.sync_loaded();
+                        return vec![(id, None)];
+                    }
+                    // No room in the budget now: asked again at a later sync, at the
+                    // size shown being the one satisfied, so a growth is asked again too.
+                    Err(_) => {
+                        w.asked = w.showing;
+                        return Vec::new();
+                    }
                 };
+                let natural = if let Some((nw, nh)) = given_natural.filter(|&(w, h)| w > 0 && h > 0)
+                {
+                    (nw, nh)
+                } else if w.ask_zoom > 1.0 {
+                    w.natural.unwrap_or((
+                        (pixel_size.0 as f32 / w.ask_zoom).round().max(1.0) as u32,
+                        (pixel_size.1 as f32 / w.ask_zoom).round().max(1.0) as u32,
+                    ))
+                } else {
+                    pixel_size
+                };
+                w.natural = Some(natural);
                 w.shown = true;
                 w.showing = w.asked;
                 self.bitmaps
                     .insert(id, Arc::new(Bitmap::decoded(pixels, natural, charge)));
+                self.loaded_dirty = true;
                 if let Some(view) = self.views.get_mut(&id) {
                     view.kernel_sized = true;
                     view.size_reported = true;
                     view.displayed_source = view.source.clone();
                     self.load_events.extend(view.settle(id, None));
                 }
+                self.sync_loaded();
                 vec![(id, Some((natural.0 as f32, natural.1 as f32)))]
             }
             Err(PackageError::Cancelled) => {
@@ -269,13 +379,14 @@ impl Images {
                 w.cancelled = false;
                 w.failed = true;
                 w.shown = false;
-                self.bitmaps.remove(&id);
+                self.loaded_dirty |= self.bitmaps.remove(&id).is_some();
                 if let Some(view) = self.views.get_mut(&id) {
                     view.kernel_sized = false;
                     view.size_reported = false;
                     view.displayed_source.clear();
                     self.load_events.extend(view.settle(id, Some(why)));
                 }
+                self.sync_loaded();
                 vec![(id, None)]
             }
             Err(PackageError::Refused(why)) => {
@@ -283,7 +394,7 @@ impl Images {
                 w.cancelled = false;
                 w.failed = false;
                 w.shown = false;
-                self.bitmaps.remove(&id);
+                self.loaded_dirty |= self.bitmaps.remove(&id).is_some();
                 if let Some(view) = self.views.get_mut(&id) {
                     view.kernel_sized = false;
                     view.size_reported = false;
@@ -298,6 +409,7 @@ impl Images {
                         });
                     }
                 }
+                self.sync_loaded();
                 vec![(id, None)]
             }
         }
@@ -327,6 +439,7 @@ impl Images {
                 }
                 w.shown = false;
                 let had_bitmap = self.bitmaps.remove(id).is_some();
+                self.loaded_dirty |= had_bitmap;
                 if let Some(view) = self.views.get_mut(id) {
                     let was_displayed = view.displayed_source == source && had_bitmap;
                     let had_size = view.kernel_sized || view.size_reported || was_displayed;
@@ -368,7 +481,7 @@ impl Images {
                 if revoked_ids.contains(&id) || view.displayed_source != source {
                     continue;
                 }
-                self.bitmaps.remove(&id);
+                self.loaded_dirty |= self.bitmaps.remove(&id).is_some();
                 view.lease = None;
                 view.displayed_source.clear();
                 if view.kernel_sized && !view.size_reported {
@@ -383,6 +496,7 @@ impl Images {
             self.package.retired.extend(retired);
         }
         self.settled = None;
+        self.sync_loaded();
         reports
     }
 }

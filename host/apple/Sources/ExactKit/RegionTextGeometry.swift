@@ -113,6 +113,7 @@ package final class RegionParagraph: Sendable {
     package let width: CGFloat
     package let height: CGFloat
     package let offeredWidth: CGFloat
+    package let insets: LineInsets
     package let exclusions: [TextFlowShape]
     package let fragments: [ExactFlowFragment]
     package let flowLineHeight: CGFloat
@@ -142,11 +143,13 @@ package final class RegionParagraph: Sendable {
          height: CGFloat, lineBottoms: [CGFloat], offeredWidth: CGFloat, retainHits: Bool = true, captureHits: Bool = true,
          attributed: NSAttributedString? = nil, inserted: [Int] = [], origins: [CGFloat] = [],
          exclusions: [TextFlowShape] = [], fragments: [ExactFlowFragment] = [], flowLineHeight: CGFloat = 0,
-         metadataCheckpoint: () throws -> Void) rethrows {
+         insets: LineInsets? = nil, metadataCheckpoint: () throws -> Void) rethrows {
         precondition(!Thread.isMainThread)
+        let activeInsets = insets ?? source.insets
         self.source = source; self.baselines = baselines; self.lineBottoms = lineBottoms
         self.sourceSHA256 = sourceSHA256
         self.width = width; self.height = height; self.offeredWidth = offeredWidth
+        self.insets = activeInsets
         self.inserted = inserted
         self.exclusions = exclusions; self.fragments = fragments; self.flowLineHeight = flowLineHeight
         shapedOnMainThread = Thread.isMainThread
@@ -158,7 +161,7 @@ package final class RegionParagraph: Sendable {
                 if index > 0 && index % 128 == 0 { try metadataCheckpoint() }
                 let location = CTLineGetStringRange(line).location
                 captured.append(RegionLine(line, flush: flush, width: offeredWidth, rtl: source.base(at: location), whiteSpace: source.whiteSpace,
-                                           text: attributed, inset: source.insets.at(location), captureHits: captureHits,
+                                           text: attributed, inset: activeInsets.at(location), captureHits: captureHits,
                                            origin: origins.indices.contains(index) ? origins[index] : nil,
                                            emptyIndex: fragments.indices.contains(index) && CTLineGetGlyphCount(line) == 0 ? fragments[index].utf16_start : nil))
             }
@@ -170,11 +173,12 @@ package final class RegionParagraph: Sendable {
     }
 
     package init(source: RegionTextSource, sourceSHA256: String, lines: [RegionLine], inserted: [Int] = [], baselines: [CGFloat],
-         lineBottoms: [CGFloat], width: CGFloat, height: CGFloat, offeredWidth: CGFloat) {
+         lineBottoms: [CGFloat], width: CGFloat, height: CGFloat, offeredWidth: CGFloat, insets: LineInsets? = nil) {
         precondition(!Thread.isMainThread)
         self.source = source; self.sourceSHA256 = sourceSHA256; self.lines = lines
         self.baselines = baselines; self.lineBottoms = lineBottoms
         self.width = width; self.height = height; self.offeredWidth = offeredWidth
+        self.insets = insets ?? source.insets
         self.inserted = inserted
         exclusions = []; fragments = []; flowLineHeight = 0
         shapedOnMainThread = false

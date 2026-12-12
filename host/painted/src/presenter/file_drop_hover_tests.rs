@@ -434,14 +434,16 @@ fn an_inner_action_that_disables_its_ancestor_stops_the_ancestors_dragover() {
 }
 
 #[test]
-fn a_release_over_another_node_before_a_frame_leaves_then_enters_then_drops() {
+fn a_synchronous_release_over_another_node_enters_and_drops_before_the_crossed_leave() {
     let mut p = booted(
         r#"component App
   state log = ""
+  state off = false
   action overA(e: DragEvent)
     log = `${log}over A;`
   action leftA(e: DragEvent)
     log = `${log}leave A;`
+    off = true
   action enteredB(e: DragEvent)
     log = `${log}enter B ${e.offsetY};`
   action tookB(e: DragEvent)
@@ -449,7 +451,7 @@ fn a_release_over_another_node_before_a_frame_leaves_then_enters_then_drops() {
   view
     column width=300 height=200
       box width=300 height=100 dragover=overA dragleave=leftA
-      box width=300 height=100 dragenter=enteredB drop=tookB
+      box width=300 height=100 disabled=off dragenter=enteredB drop=tookB
 "#,
     );
     p.frame();
@@ -457,11 +459,316 @@ fn a_release_over_another_node_before_a_frame_leaves_then_enters_then_drops() {
     p.drag_over((150., 50.), held);
     frame_at(&mut p, 16.);
     assert_eq!(log(&p), "over A;");
-    // Released over B, which no report found, before the next frame: no waiting `dragover`; the release finds its
-    // chain at its own point, so A's leave and B's enter, then B's drop
+    // A's leave disables B after the drop already in hand reached it.
     p.dropped((150., 160.), held, &text("Fuji"))
         .expect("B takes the drop");
-    assert_eq!(log(&p), "over A;leave A;enter B 60;drop B 60;");
+    assert_eq!(log(&p), "over A;enter B 60;drop B 60;leave A;");
+}
+
+#[test]
+fn nested_zones_leave_from_inside_out_before_the_only_drop() {
+    let mut p = booted(
+        r#"component App
+  state log = ""
+  action enter(zone: string)
+    log = `${log}in ${zone};`
+  action leave(zone: string, e: DragEvent)
+    log = `${log}out ${zone} ${e.offsetY} ${e.clientY} ${e.shiftKey} ${e.dropEffect} ${e.files.length} ${e.text} ${e.url} ${e.items.length};`
+  action took(zone: string, e: DragEvent)
+    log = `${log}drop ${zone} ${e.text};`
+  view
+    column width=300 height=200 padding-top=10 dragenter=enter("outer") dragleave=leave("outer") drop=took("outer")
+      column width=200 height=100 padding-top=20 dragenter=enter("middle") dragleave=leave("middle") drop=took("middle")
+        box width=100 height=40 dragenter=enter("inner") dragleave=leave("inner") drop=took("inner")
+"#,
+    );
+    p.frame();
+    let held = KeyModifiers::held("Shift").unwrap();
+    let point = (50., 50.);
+    assert!(p.drag_over(point, held).is_some());
+    let drop = p.drop_released(point, held).unwrap();
+    let released = "in inner;in middle;in outer;out middle 20 50 true none 0   0;out outer 40 50 true none 0   0;";
+    assert_eq!(log(&p), released);
+    assert!(p.drop_landed(drop, &text("Fuji")).is_some());
+    p.drag_left();
+    assert_eq!(log(&p), format!("{released}drop inner Fuji;"));
+
+    // The middle zone takes a drop over its own box.
+    let point = (150., 50.);
+    assert!(p.dropped(point, held, &text("Pear")).is_some());
+    assert_eq!(
+        log(&p),
+        format!("{released}drop inner Fuji;in middle;in outer;drop middle Pear;out outer 40 50 true none 0   0;")
+    );
+}
+
+#[test]
+fn a_pending_nested_drop_holds_only_the_takers_visit() {
+    let mut p = booted(
+        r#"component App
+  state log = ""
+  action enter(zone: string)
+    log = `${log}in ${zone};`
+  action leave(zone: string)
+    log = `${log}out ${zone};`
+  action took
+    log = `${log}drop;`
+  view
+    column width=300 height=200 dragenter=enter("outer") dragleave=leave("outer")
+      box width=200 height=100 dragenter=enter("inner") dragleave=leave("inner") drop=took
+"#,
+    );
+    p.frame();
+    let point = (50., 50.);
+    let held = KeyModifiers::default();
+    let drop = p.drop_released(point, held).unwrap();
+    assert_eq!(log(&p), "in inner;in outer;out outer;");
+    p.drag_over(point, held);
+    assert_eq!(log(&p), "in inner;in outer;out outer;in outer;");
+    assert_eq!(p.drop_landed(drop, &Dropped::default()), None);
+    assert_eq!(
+        log(&p),
+        "in inner;in outer;out outer;in outer;out inner;in inner;"
+    );
+    let first = p.drop_released(point, held).unwrap();
+    assert!(p.dropped(point, held, &text("Pear")).is_some());
+    assert!(
+        log(&p).ends_with("out outer;in outer;in inner;drop;out outer;"),
+        "the in-hand drop closes its outer visit while the earlier drop waits"
+    );
+    assert!(p.drop_landed(first, &text("Fuji")).is_some());
+}
+
+#[test]
+fn nested_release_leaves_keep_the_scope_of_an_exiting_subtree() {
+    let mut p = booted(
+        r#"keyframes exit
+  to opacity=0
+
+component App
+  state shown = true
+  state log = ""
+  action enter(zone: string)
+    log = `${log}in ${zone};`
+  action remove
+    log = `${log}out inner;`
+    shown = false
+  action leave(zone: string, e: DragEvent)
+    log = `${log}out ${zone} ${e.clientY} ${e.shiftKey};`
+  action took
+    log = `${log}drop;`
+  view
+    column width=300 height=200 drop=took
+      if shown
+        column -exact-exit-animation="exit 1s linear both"
+          for zone in ["outer"] key=zone
+            column dragenter=enter(zone) dragleave=leave(zone)
+              box width=100 height=60 dragenter=enter("inner") dragleave=remove
+"#,
+    );
+    p.frame();
+    let point = (50., 40.);
+    let held = KeyModifiers::held("Shift").unwrap();
+    p.drag_over(point, held);
+    let drop = p.drop_released(point, held).unwrap();
+    assert_eq!(log(&p), "in inner;in outer;out inner;out outer 40 true;");
+    assert!(p.drop_landed(drop, &text("Fuji")).is_some());
+    p.drag_left();
+    assert_eq!(
+        log(&p),
+        "in inner;in outer;out inner;out outer 40 true;drop;"
+    );
+}
+
+#[test]
+fn a_zone_that_exits_in_its_enter_hears_its_leave_once() {
+    let mut p = booted(
+        r#"keyframes exit
+  to opacity=0
+
+component App
+  state shown = true
+  state log = ""
+  action enter
+    log = "enter;"
+    shown = false
+  action leave(e: DragEvent)
+    log = `${log}out ${e.clientY};`
+  view
+    column width=300 height=200
+      if shown
+        box width=100 height=60 dragenter=enter dragleave=leave -exact-exit-animation="exit 1s linear both"
+"#,
+    );
+    p.frame();
+    p.drag_over((50., 40.), KeyModifiers::default());
+    p.drag_left();
+    assert_eq!(log(&p), "enter;out 40;");
+}
+
+#[test]
+fn an_entered_ancestor_that_exits_in_its_childs_enter_hears_its_leave() {
+    let mut p = booted(
+        r#"keyframes exit
+  to opacity=0
+
+component App
+  state shown = true
+  state log = ""
+  action enterOuter
+    log = "outer in;"
+  action enterInner
+    log = `${log}inner in;`
+    shown = false
+  action leaveOuter(zone: string, e: DragEvent)
+    log = `${log}${zone} out ${e.clientY} ${e.shiftKey};`
+  action took
+    log = `${log}drop;`
+  view
+    column width=300 height=200 drop=took
+      if shown
+        for zone in ["outer"] key=zone
+          column width=200 height=100 dragenter=enterOuter dragleave=leaveOuter(zone) -exact-exit-animation="exit 1s linear both"
+            box width=100 height=60 dragenter=enterInner
+"#,
+    );
+    p.frame();
+    let held = KeyModifiers::held("Shift").unwrap();
+    p.drag_over((150., 50.), held);
+    p.drag_over((50., 40.), held);
+    assert_eq!(log(&p), "outer in;inner in;outer out 40 true;");
+    assert!(p.dropped((50., 40.), held, &text("Fuji")).is_some());
+    p.drag_left();
+    assert_eq!(log(&p), "outer in;inner in;outer out 40 true;drop;");
+}
+
+#[test]
+fn a_second_pending_release_closes_its_entered_parent_before_the_first_lands() {
+    let mut p = booted(
+        r#"component App
+  state shown = true
+  state log = ""
+  action tookA
+    log = `${log}A drop;`
+    shown = false
+  action entered(zone: string)
+    log = `${log}${zone} in;`
+  action left
+    log = `${log}B outer out;`
+  action tookB
+    log = `${log}B drop;`
+  view
+    column width=300 height=200
+      box width=300 height=50 drop=tookA
+      if shown
+        column width=300 height=150 dragenter=entered("B outer") dragleave=left
+          box width=100 height=100 drop=tookB dragenter=entered("B inner")
+"#,
+    );
+    p.frame();
+    let held = KeyModifiers::default();
+    let first = p.drop_released((150., 25.), held).unwrap();
+    p.drag_over((150., 80.), held);
+    let second = p.claim_drop_behind((50., 80.), held, None).unwrap();
+    assert_eq!(
+        log(&p),
+        "B outer in;",
+        "the adapter can queue the read before any release handler"
+    );
+    p.finish_drop_release();
+    assert_eq!(log(&p), "B outer in;B outer out;");
+    assert!(p.drop_landed(first, &text("A")).is_some());
+    assert!(p.drop_landed(second, &text("B")).is_none());
+    assert_eq!(log(&p), "B outer in;B outer out;A drop;");
+}
+
+#[test]
+fn a_modal_opened_by_an_ancestor_leave_refuses_the_pending_drop() {
+    let mut p = booted(
+        r#"component App
+  state log = ""
+  action cover
+    log = `${log}outer leave;`
+    showModal("confirm")
+  action leave
+    log = `${log}inner leave;`
+  action took
+    log = `${log}drop;`
+  view
+    column width=300 height=200
+      column height=100 dragleave=cover
+        box width=100 height=60 dragleave=leave drop=took
+      dialog id="confirm" role="alertdialog" aria-label="Confirm"
+        text "Are you sure?"
+        button "Cancel" commandfor="confirm" command="close"
+"#,
+    );
+    p.serve_overlays();
+    p.frame();
+    let drop = p
+        .drop_released((50., 40.), KeyModifiers::default())
+        .unwrap();
+    p.run_commands(|| ());
+    assert_eq!(log(&p), "outer leave;");
+    assert!(p.alert_or_modal_open());
+    assert_eq!(p.drop_landed(drop, &text("Fuji")), None);
+    assert_eq!(log(&p), "outer leave;inner leave;");
+}
+
+#[test]
+fn removing_the_taker_during_a_leave_closes_the_release_without_retargeting() {
+    let mut p = booted(
+        r#"component App
+  state shown = true
+  state log = ""
+  action remove
+    log = `${log}out middle;`
+    shown = false
+  action leave(zone: string)
+    log = `${log}out ${zone};`
+  action took(zone: string)
+    log = `${log}drop ${zone};`
+  view
+    column width=300 height=200 dragleave=leave("outer") drop=took("outer")
+      if shown
+        column width=200 height=100 dragleave=remove
+          box width=100 height=60 dragleave=leave("inner") drop=took("inner")
+"#,
+    );
+    p.frame();
+    let point = (50., 50.);
+    let held = KeyModifiers::default();
+    assert!(p.drag_over(point, held).is_some());
+    let drop = p.drop_released(point, held).unwrap();
+    assert_eq!(p.drop_landed(drop, &text("Fuji")), None);
+    p.drag_left();
+    assert_eq!(log(&p), "out middle;out outer;");
+    p.frame();
+    assert!(p.dropped(point, held, &text("Pear")).is_some());
+    assert_eq!(log(&p), "out middle;out outer;drop outer;");
+}
+
+#[test]
+fn a_synchronous_drop_runs_before_the_ancestor_leave_that_disables_the_taker() {
+    let mut p = booted(
+        r#"component App
+  state disabled = false
+  state log = ""
+  action leave
+    disabled = true
+    log = `${log}outer leave;`
+  action took(e: DragEvent)
+    log = `${log}drop ${e.text};`
+  view
+    column width=300 height=200 dragleave=leave
+      button "Drop" width=100 height=60 disabled=disabled drop=took
+"#,
+    );
+    p.frame();
+    assert!(p
+        .dropped((50., 40.), KeyModifiers::default(), &text("Fuji"))
+        .is_some());
+    assert_eq!(log(&p), "drop Fuji;outer leave;");
 }
 
 #[test]
@@ -703,7 +1010,8 @@ fn a_drop_released_behind_another_carries_the_records_of_its_release() {
     let first = p.drop_released((150., 80.), held).unwrap();
     // A second drop, released while the first waits (Linux's), holds its enter until the first lands, which moves the
     // zone: the enter carries where the drag was over it when it dropped
-    let second = p.drop_released_behind((150., 80.), held, None).unwrap();
+    let second = p.claim_drop_behind((150., 80.), held, None).unwrap();
+    p.finish_drop_release();
     p.drop_landed(first, &text("A"));
     p.drop_landed(second, &text("B"));
     assert_eq!(log(&p), "enter 80;drop A;enter 80;drop B;");
@@ -735,11 +1043,14 @@ fn a_release_behind_another_measures_its_leaves_at_the_release() {
     let held = KeyModifiers::default();
     let first = p.drop_released((150., 150.), held).unwrap();
     p.drag_over((150., 30.), held);
-    // Released over B while the drop over C waits, whose action then moves A: A's leave says where the drag was
-    let second = p.drop_released_behind((150., 90.), held, None).unwrap();
+    // A had already entered, so its release leave can go out before C moves it.
+    let second = p.claim_drop_behind((150., 90.), held, None).unwrap();
+    assert_eq!(log(&p), "enter A 30;");
+    p.finish_drop_release();
+    assert_eq!(log(&p), "enter A 30;leave A 90;");
     p.drop_landed(first, &text("C"));
     p.drop_landed(second, &text("B"));
-    assert_eq!(log(&p), "enter A 30;drop C;leave A 90;drop B;");
+    assert_eq!(log(&p), "enter A 30;leave A 90;drop C;drop B;");
 }
 
 #[test]

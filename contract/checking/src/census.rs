@@ -172,29 +172,35 @@ impl<'ast> Visit<'ast> for Functions {
 }
 
 fn census(root: &Path) -> Vec<String> {
-    let mut files = vec![(root.to_path_buf(), root.to_path_buf())];
+    let mut dirs = vec![(root.to_path_buf(), root.to_path_buf())];
     let mut crates = BTreeMap::<PathBuf, Functions>::new();
     let mut walks = Vec::new();
-    while let Some((path, mut crate_root)) = files.pop() {
-        if path.is_dir() {
-            // Test fixtures and the shared traversal aren't compiler hand walks.
-            if matches!(
-                path.file_name().and_then(|p| p.to_str()),
-                Some("tests" | "corpus" | "target")
-            ) {
+    while let Some((dir, mut crate_root)) = dirs.pop() {
+        if dir.join("Cargo.toml").is_file() {
+            crate_root = dir.clone();
+        }
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let Ok(ft) = entry.file_type() else {
                 continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() {
+                // Test fixtures and the shared traversal aren't compiler hand walks.
+                if entry.file_name().to_str().is_some_and(|name| {
+                    matches!(name, "tests" | "corpus" | "target" | "node_modules")
+                        || name.starts_with('.')
+                }) {
+                    continue;
+                }
+                dirs.push((path, crate_root.clone()));
+            } else if ft.is_file() && path.extension().is_some_and(|e| e == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                crates
+                    .entry(crate_root.clone())
+                    .or_default()
+                    .source(&path, &source);
             }
-            if path.join("Cargo.toml").is_file() {
-                crate_root = path.clone();
-            }
-            files.extend(
-                std::fs::read_dir(&path)
-                    .unwrap()
-                    .map(|e| (e.unwrap().path(), crate_root.clone())),
-            );
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            let source = std::fs::read_to_string(&path).unwrap();
-            crates.entry(crate_root).or_default().source(&path, &source);
         }
     }
     for functions in crates.values() {

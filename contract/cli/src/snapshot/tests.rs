@@ -943,6 +943,43 @@ fn snapshot_v1_refusals_have_the_driver_edit() {
     }
 }
 
+/// A host's state (LLP 1121 D8) never shows in a snapshot, so its part is
+/// refused by name; a runner's state folds into rows judged as the node's
+/// (what makes it hold is a prop a snapshot refuses).
+#[test]
+fn host_state_parts_are_refused_and_runner_state_rows_are_judged() {
+    let hover = "style Hover\n  :hover\n    color = \"red\"\n";
+    for (view, declarations, id, edit) in [
+        (
+            "link href=\"/\"\n      :focus-visible\n        text-decoration = \"underline\"\n      text title",
+            "",
+            "snapshot-state",
+            "`:focus-visible text-decoration` on `link`: a snapshot draws no pressed, hovered or focus paint",
+        ),
+        (
+            "view\n      :active\n        opacity = 0.5\n      text title",
+            "",
+            "snapshot-state",
+            "`:active opacity`",
+        ),
+        ("view class=Hover\n      text title", hover, "snapshot-state", "`:hover color` on `style Hover`"),
+        (
+            "view\n      :checked\n        box-shadow = \"0 1px red\"\n      text title",
+            "",
+            "snapshot-row",
+            "`box-shadow`: remove this row",
+        ),
+    ] {
+        let errors = compile(&source(&format!("    {view}"), declarations, ""), &widget()).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.id == id && e.message.contains(edit)),
+            "{view}: {errors:?}"
+        );
+    }
+    let checked = "    view\n      :checked\n        background-color = \"red\"\n        text-decoration = \"underline\"\n      text title";
+    compile(&source(checked, "", ""), &widget()).expect("a runner's state draws from the props");
+}
+
 #[test]
 fn snapshot_v1_admitted_paint_and_layout_bake() {
     let mut failures = Vec::new();

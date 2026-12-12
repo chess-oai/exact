@@ -123,7 +123,7 @@ final class RegionSurfaceMac: NSView {
         scroller.reflectScrolledClipView(scroller.contentView)
         ink.needsDisplay = true
     }
-    private func backgroundAndEligibility() -> [CGFloat]? {
+    func backgroundAndEligibility() -> [CGFloat]? {
         var found: [CGFloat]?
         var view: NSView? = superview
         while let v = view {
@@ -131,6 +131,7 @@ final class RegionSurfaceMac: NSView {
                   v.layer?.animationKeys()?.isEmpty != false else { return nil }
             if let n = v as? NodeView {
                 guard n.translate == .zero, n.scale == CGPoint(x: 1, y: 1), n.rotate == 0,
+                      n.style["transform"] == nil,
                       n.clipPath == nil, n.materialView == nil else { return nil }
                 if found == nil, let channels = n.channels("background_color", dark: n.drawsDark), channels.count == 4 {
                     if channels[3] == 255 { found = channels.map { CGFloat($0) / 255 } }

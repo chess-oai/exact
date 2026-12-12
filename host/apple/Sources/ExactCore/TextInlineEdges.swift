@@ -122,16 +122,28 @@ extension TextEngine {
 
     /// The line from `start` taken on to the first opportunity past `count`
     /// that ends right before a run with a start room after a character that
-    /// is no white space (between two CJK characters), where the line fits
-    /// without that room, which goes to the next line as Chrome puts it.
-    /// Core Text's own break counted the room on this line.
+    /// is no white space (between two CJK characters), or right after the
+    /// leading hanging spaces of a space-led run whose start room was kerned on
+    /// the character before them, where the line fits without that room, which
+    /// goes to the next line as Chrome puts it. Core Text's own break counted
+    /// the room on this line.
     package static func breakBeforeRoom(_ typesetter: CTTypesetter, source: NSAttributedString, start: Int, count: Int,
-                                        room: Double, boundaries: [Int], hard: Int) -> Int {
+                                        room: Double, boundaries: ArraySlice<Int>, hard: Int, insets: LineInsets = LineInsets()) -> Int {
         guard source.length > 0, let b = boundaries.first(where: { $0 > start + count }), b <= hard else { return count }
+        let snapped = LineBreakPlan.snapRoom(room)
         let leaves = breakRoom(endingAt: b, in: source)
-        guard leaves != 0 else { return count }
-        let line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: b - start))
-        return CTLineGetTypographicBounds(line, nil, nil, nil) - Double(leaves) <= room ? b - start : count
+        if leaves != 0 {
+            let line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: b - start))
+            return CTLineGetTypographicBounds(line, nil, nil, nil) - Double(leaves) <= snapped ? b - start : count
+        }
+        if let spaceStart = insets.spaceEdgeStarts[b], spaceStart.offset > start {
+            let line = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: b - start))
+            let visible = CTLineGetTypographicBounds(line, nil, nil, nil)
+                - CTLineGetTrailingWhitespaceWidth(line)
+                - Double(spaceStart.room)
+            return visible <= snapped ? b - start : count
+        }
+        return count
     }
 
     /// Shrink a broken line's candidate length when closing an open
@@ -203,20 +215,43 @@ extension LineInsets {
     /// line starting there starts with it, as Chrome keeps a `<span>`'s
     /// padding with its text, while the line before leaves its kern out
     /// (a space hangs; `exactBreakRoom`). Elsewhere the kern is the room.
+    /// A run that begins with hanging spaces (`spaceEdgeStarts`) keeps its
+    /// start room on the previous line when it fits under greedy wrapping and
+    /// moves it to the first character after those spaces otherwise (and always
+    /// at a balanced break).
     package static func edgeStarts(_ runs: [Run]) -> [Int: CGFloat] {
-        guard runs.dropFirst().contains(where: { $0.inlineStart != 0 }) else { return [:] }
-        return edgeStarts(runs.map { (text: $0.text, start: $0.inlineStart) })
+        collectEdgeStarts(runs).starts
     }
 
     /// Each run's text and its room before it, as `Run`'s.
     package static func edgeStarts(_ runs: [(text: String, start: CGFloat)]) -> [Int: CGFloat] {
-        guard runs.dropFirst().contains(where: { $0.start != 0 }) else { return [:] }
-        var out: [Int: CGFloat] = [:], offset = 0
+        collectEdgeStarts(runs).starts
+    }
+
+    package static func collectEdgeStarts(_ runs: [Run]) -> (starts: [Int: CGFloat], spaceStarts: [Int: SpaceEdgeStart]) {
+        guard runs.dropFirst().contains(where: { $0.inlineStart != 0 }) else { return ([:], [:]) }
+        return collectEdgeStarts(runs.map { (text: $0.text, start: $0.inlineStart) })
+    }
+
+    package static func collectEdgeStarts(_ runs: [(text: String, start: CGFloat)]) -> (starts: [Int: CGFloat], spaceStarts: [Int: SpaceEdgeStart]) {
+        guard runs.dropFirst().contains(where: { $0.start != 0 }) else { return ([:], [:]) }
+        let joined = runs.map(\.text).joined() as NSString
+        let total = joined.length
+        var starts: [Int: CGFloat] = [:], spaceStarts: [Int: SpaceEdgeStart] = [:], offset = 0
         for r in runs {
-            if r.start != 0, offset > 0 { out[offset, default: 0] += r.start }
+            if r.start != 0, offset > 0 {
+                var after = offset
+                while after < total, TextEngine.hangingSpace(joined.character(at: after)) { after += 1 }
+                if after > offset, after < total {
+                    let prev = spaceStarts[after]
+                    spaceStarts[after] = SpaceEdgeStart(offset: prev?.offset ?? offset, room: (prev?.room ?? 0) + r.start)
+                } else {
+                    starts[offset, default: 0] += r.start
+                }
+            }
             offset += r.text.utf16.count
         }
-        return out
+        return (starts, spaceStarts)
     }
 
     package static func cloneSpans(_ runs: [Run]) -> [CloneSpanEntry] {

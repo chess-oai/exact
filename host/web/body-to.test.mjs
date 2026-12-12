@@ -12,9 +12,11 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
+import { compilerCargo } from '../../scripts/tools.mjs';
 
 const ROOT = resolve(import.meta.dirname, '../..');
-const built = spawnSync('cargo', ['build', '-q', '-p', 'exact-web-js'], { cwd: ROOT, encoding: 'utf8' });
+const cargo = compilerCargo('build', process.env, process.env.CARGO_TARGET_DIR, { pkg: 'exact-web-js' });
+const built = spawnSync(cargo.cmd, cargo.pre, { cwd: ROOT, env: cargo.env, encoding: 'utf8' });
 if (built.status !== 0) throw new Error(built.stderr || 'grant normalizer build failed');
 const BIG = (17 << 20) + 5;
 const byte = i => (i * 31 ^ i >> 9) & 255;
@@ -60,7 +62,7 @@ function normalized(spec) {
   const scratch = mkdtempSync(resolve(tmpdir(), 'exact-grants-'));
   try {
     writeFileSync(resolve(scratch, 'grants.txt'), spec);
-    const bin = resolve(process.env.CARGO_TARGET_DIR || resolve(ROOT, 'target'), `debug/exact-web-js${EXE}`);
+    const bin = resolve(ROOT, process.env.CARGO_TARGET_DIR || 'target', `debug/exact-web-js${EXE}`);
     const run = spawnSync(bin, ['normalize-grants', resolve(scratch, 'grants.txt')], { cwd: ROOT, encoding: 'utf8' });
     if (run.status !== 0) throw new Error(run.stderr || 'grant normalizer failed');
     return JSON.parse(run.stdout);

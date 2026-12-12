@@ -127,3 +127,40 @@ test('a refused advance or landing: the next relative step counts from where the
   await s.clock('+1');
   expect(sent).toEqual([20, 11, 61]);
 });
+
+test('clock data appends pending answer timer details even when settled is false', async () => {
+  const carrier = {
+    host: 'linux', state: { session: null }, hostLines: [], close: async () => {},
+    async ask(req) {
+      if (req.op === 'clock' && req.data) return { clock: 0, settled: false, reason: 'requests' };
+      if (req.op === 'state') return { clock: 0, tasks: {}, pending: [{ name: 'greeting', timer: 50 }, { name: 'slowFetch' }] };
+      return { clock: 0 };
+    },
+  };
+  const s = await open({ host: 'ios', device: true }, { openDevice: async () => carrier });
+  const reply = await s.clock('data');
+  expect(reply).toMatchObject({ clock: 0, settled: false, reason: 'requests' });
+  expect(reply.diagnostic).toContain('clock data gave up on requests still in flight');
+  expect(reply.diagnostic).toContain('`greeting` waits on an answer timer due in 50 ms');
+});
+
+test('clock settle runs next-commit tasks before stopping at a held device ticket', async () => {
+  let offered = false;
+  const s = {
+    now: 0,
+    async state() { return { tasks: offered ? {} : { offerIdentity: 1 } }; },
+    async op(req) {
+      if (!req.settle) {
+        if (req.to >= 1) offered = true;
+        return { clock: req.to };
+      }
+      return { clock: this.now, settled: false, reason: 'device', tickets: [1] };
+    },
+  };
+  const session = new Function('s', 'carrier', 'env', 'CLOCK_STEP_MS', 'nextCommitTasks', 'settleBound', 'worldTells',
+    `return ({${source.slice(start, end)}});`)(s, { host: 'web' }, {}, 250, nextCommitTasks, settleBound, (_s, r) => r);
+  const reply = await session.clock('settle');
+  expect(offered).toBe(true);
+  expect(reply).toMatchObject({ clock: 1, settled: false, reason: 'device', tickets: [1] });
+  expect(reply.diagnostic).toContain('held device requests (@1)');
+});

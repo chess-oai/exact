@@ -732,6 +732,7 @@ impl PlanBuilder {
             body,
             owner: None,
             unsettled: false,
+            cached: false,
         });
         DerivesId(self.plan.derives.len() as u32 - 1)
     }
@@ -740,6 +741,16 @@ impl PlanBuilder {
     pub fn set_derive_unsettled(&mut self, id: DerivesId, owner: Option<ArmsId>) {
         let row = &mut self.plan.derives[id.0 as usize];
         row.unsettled = true;
+        row.cached = false;
+        row.owner = owner;
+    }
+
+    /// Mark a child derive row that evaluates lazily once per instance in its owner's frame
+    /// and caches its result until an input it reads changes (LLP 1017.000, expo/exact#2783).
+    pub fn set_derive_cached(&mut self, id: DerivesId, owner: Option<ArmsId>) {
+        let row = &mut self.plan.derives[id.0 as usize];
+        row.unsettled = true;
+        row.cached = true;
         row.owner = owner;
     }
 

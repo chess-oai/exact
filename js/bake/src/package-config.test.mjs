@@ -140,3 +140,28 @@ test("a binary's receipt records an env value by its digest, so a rotated key is
   expect(JSON.stringify(pasted)).not.toContain(KEY);
   expect(nativePackageConfig({ packages: { '@exact/maps': { linux: { apiKey: KEY } } } }, 'linux')).toEqual({});
 });
+
+test('usedPackages follows tsconfig paths and typescript.sources mounts for literal options', async () => {
+  const { usedPackages } = await import('./typescript.mjs');
+  const root = mkdtempSync(resolve(tmpdir(), 'exact-used-packages-'));
+  try {
+    const appDir = resolve(root, 'app'), sharedDir = resolve(root, 'shared');
+    mkdirSync(resolve(appDir, 'lib'), { recursive: true });
+    mkdirSync(sharedDir, { recursive: true });
+    writeFileSync(resolve(appDir, 'app.json'), JSON.stringify({
+      typescript: { sources: { core: '../shared' } },
+    }));
+    writeFileSync(resolve(appDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { paths: { '@/*': ['./lib/*'] } },
+    }));
+    writeFileSync(resolve(appDir, 'app.ts'), `import '@/alias';\nimport './core/mount';\nimport '@exact/location';\n`);
+    writeFileSync(resolve(appDir, 'lib/alias.ts'), `import '@exact/camera';\nexport const a = requestLocation({ purposeKey: "alias_reason" });\n`);
+    writeFileSync(resolve(sharedDir, 'mount.ts'), `import '@exact/photos';\nexport const m = pickPhotos({ purposeKey: "mount_reason" });\n`);
+    const used = usedPackages(appDir);
+    expect([...used.names].sort()).toEqual(['@exact/camera', '@exact/location', '@exact/photos']);
+    expect(used.text).toContain('alias_reason');
+    expect(used.text).toContain('mount_reason');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

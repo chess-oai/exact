@@ -108,6 +108,9 @@ impl Resolver<'_, '_> {
         let base = tf::mul(own, units);
         let mut shapes = Vec::new();
         for child in clip.children() {
+            if !self.budget.cost(super::budget::ITEM) {
+                return None;
+            }
             let Some(c) = self.kernel.node(child) else {
                 continue;
             };

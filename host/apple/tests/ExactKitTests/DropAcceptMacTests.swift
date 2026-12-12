@@ -295,36 +295,38 @@ final class DropAcceptMacTests: XCTestCase {
         XCTAssertNil(FileDrag.moved(clip, info))
     }
 
-    // MARK: 4. The other nodes' leaves after a drop taken at once or later, and the taker's liveness
+    // MARK: 4. Release order and the taker's liveness
 
-    func testSynchronousClaimedDropDeliversBeforeNonOwnerDragleave() throws {
+    func testSynchronousDropDeliversBeforeClosingItsHoverChain() throws {
         let source = """
         component App
           state log = ""
-          state disabledChild = false
-          action parentEnter
-            log = `${log}parent.dragenter;`
-          action parentLeave
-            log = `${log}parent.dragleave;`
-            disabledChild = true
-          action childDrop(e: DragEvent)
-            log = `${log}taker.drop:${e.items.map(i => i.data).join(",")};`
+          state disabled = false
+          action enter(zone: string)
+            log = `${log}${zone}.enter;`
+          action leave(zone: string, e: DragEvent)
+            disabled = true
+            log = `${log}${zone}.leave:${e.types.join(",")}:${e.dropEffect}:${e.items.length}:${e.files.length}:${e.text}:${e.url}:${e.clientY > 0 && e.offsetY > 0};`
+          action took(zone: string, e: DragEvent)
+            log = `${log}${zone}.drop:${e.items.map(i => i.data).join(",")};`
           view
-            column testId="parent" width="100%" height="100%" dragenter=parentEnter dragleave=parentLeave
-              button testId="child" width=200 height=120 disabled=disabledChild drop=childDrop dropAccept="x-exact/landmark"
-                text "Drop"
-
+            column width="100%" height="100%" dragenter=enter("outer") dragleave=leave("outer") drop=took("outer")
+              column width=240 height=160 dragenter=enter("middle") dragleave=leave("middle") drop=took("middle")
+                button testId="child" width=200 height=120 disabled=disabled dragenter=enter("child") dragleave=leave("child") drop=took("child") dropAccept="x-exact/landmark"
+                  text "Drop"
         """
         let (session, win) = try boot(source)
         let clip = try XCTUnwrap(session.presenter.viewport.contentView as? DropClipView)
         let child = try node(session.presenter, testId: "child")
         let board = makeBoard([customItem("x-exact/landmark", "42")])
         let info = MockDraggingInfo(board: board, location: center(child), window: win, sequence: 20)
-        // The log ends with the drop and the parent's leave, whatever the enter wrote before them
         XCTAssertEqual(clip.draggingEntered(info), .copy)
         XCTAssertTrue(clip.performDragOperation(info))
-        let log = try XCTUnwrap(stateSlot(session, "log") as? String)
-        XCTAssertTrue(log.hasSuffix("taker.drop:42;parent.dragleave;"), "the taker's drop, then the parent's dragleave: \(log)")
+        clip.draggingEnded(info)
+        XCTAssertEqual(
+            try stateSlot(session, "log") as? String,
+            "child.enter;middle.enter;outer.enter;child.drop:42;middle.leave:x-exact/landmark:none:0:0:::true;outer.leave:x-exact/landmark:none:0:0:::true;"
+        )
     }
 
     func testAsyncPromiseDropNonOwnerDisablesAndRemovesTaker() throws {

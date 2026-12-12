@@ -697,6 +697,56 @@ impl Midi {
         }
     }
 
+    /// Closed sets of host answers for `exactMIDI()` top-level string fields.
+    pub fn field_answers(name: &str) -> Option<&'static [&'static str]> {
+        match name {
+            "state" => Some(&["prompt", "granted", "denied", "unavailable"]),
+            _ => None,
+        }
+    }
+
+    /// Closed sets of host answers for `exactMIDI()` port record string fields.
+    pub fn port_field_answers(name: &str) -> Option<&'static [&'static str]> {
+        match name {
+            "state" => Some(&["connected", "disconnected"]),
+            _ => None,
+        }
+    }
+
+    /// Validate an `exactMIDI()` resource's declared enum coverage (top-level
+    /// and port records) before boot.
+    pub fn validate_resource(
+        plan: &exact_plan::Plan,
+        row: &exact_plan::ResourcesRow,
+    ) -> Result<(), crate::RunnerError> {
+        let resource = plan.str(row.name);
+        crate::conform::check_enum_answers(plan, resource, SOURCE, row.ty, |name| {
+            Self::field_answers(name).map(|answers| (false, answers))
+        })?;
+        let record = plan.type_(row.ty);
+        if record.kind == exact_plan::TypeKind::Record {
+            for f in record.fields.iter() {
+                let field = plan.field(f);
+                let name = plan.str(field.name);
+                if matches!(name, "inputs" | "outputs") {
+                    let list = plan.type_(field.ty);
+                    if list.kind == exact_plan::TypeKind::List {
+                        if let Some(elem) = list.elem {
+                            crate::conform::check_enum_answers(
+                                plan,
+                                resource,
+                                SOURCE,
+                                elem,
+                                |p| Self::port_field_answers(p).map(|answers| (false, answers)),
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// When the next message `sent` lists goes after `t`, while a reader
     /// declares it.
     pub(crate) fn next_sent(&self, t: f64) -> f64 {

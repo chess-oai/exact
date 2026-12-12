@@ -841,7 +841,7 @@ fn reader_field_geometry_in(words: &[i32], id: ViewId) -> ([f32; 4], [f32; 4]) {
         let rect = px(at + 4);
         let clip = px(at + 8);
         let look = skip_str(at + 13);
-        let mut next = look + 18;
+        let mut next = look + crate::presenter::hosted::LOOK_WORDS;
         for _ in 0..5 {
             next = skip_str(next);
         }

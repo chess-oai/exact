@@ -17,11 +17,11 @@ const decode = (t) => JSON.parse(Buffer.from(t, 'base64').toString());
 const encode = (o) => Buffer.from(JSON.stringify(o).replaceAll('/', '\\/')).toString('base64');
 const RUNNER = 'dev.exact.reach.uitests.xctrunner';
 
-/** Per-asset `id=contentVersion/hasAdjustments/modificationDate/adjustmentTimestamp` entries. */
+/** Per-asset `id=contentVersion/hasAdjustments/modificationDate/adjustmentTimestamp/location` entries. */
 const parseMeta = (s = '') => Object.fromEntries(s.split(',').filter((item) => item.includes('=')).map((item) => {
   const eq = item.indexOf('=');
-  const [contentVersion, hasAdjustments, modificationDate, adjustmentTimestamp] = item.slice(eq + 1).split('/');
-  return [item.slice(0, eq), { contentVersion, hasAdjustments: hasAdjustments === 'true', modificationDate, adjustmentTimestamp }];
+  const [contentVersion, hasAdjustments, modificationDate, adjustmentTimestamp, location = 'none'] = item.slice(eq + 1).split('/');
+  return [item.slice(0, eq), { contentVersion, hasAdjustments: hasAdjustments === 'true', modificationDate, adjustmentTimestamp, location }];
 }));
 
 /** Major iOS version of simulator `sim` (e.g. 17 or 27), or null if undetermined. */
@@ -347,17 +347,19 @@ export async function photoKitChanges({ sim, id, name, open, check, dir, fixture
     const [cv] = imports(1);
     const { tok: tCv1, meta: mImport } = await launch(async (s) => {
       const { pages, last, meta: m, tok } = await walkFor(s, tCv0.token, 'added', cv);
-      say(`contentVersion: fresh import has version "${initialVersion}", no adjustments, no adjustmentTimestamp, and a modificationDate`,
+      say(`contentVersion: fresh import has version "${initialVersion}", no adjustments, no adjustmentTimestamp, no location, and a modificationDate`,
         done(last) && once(pages, [cv], 'added') && !!m && m.contentVersion === initialVersion && m.hasAdjustments === false
-          && m.adjustmentTimestamp === 'none' && m.modificationDate !== 'none', { pages: pages.length, meta: m, last });
+          && m.adjustmentTimestamp === 'none' && m.location === 'none' && m.modificationDate !== 'none', { pages: pages.length, meta: m, last });
       return { tok, meta: m };
     });
     edit([{ edit: 'favorite', ids: [cv] }, { edit: 'location', ids: [cv] }]);
     const { tok: tCv2, meta: mMeta } = await launch(async (s) => {
       const { pages, last, meta: m, tok } = await walkFor(s, tCv1, 'updated', cv);
-      say('contentVersion: favorite + location move modificationDate but keep contentVersion unchanged',
+      const [lat, lon, alt] = (m?.location ?? '').split(';');
+      const locationOk = Math.abs(Number(lat) - 37.7749) < 1e-4 && Math.abs(Number(lon) - (-122.4194)) < 1e-4 && alt === 'none';
+      say('contentVersion: favorite + location move modificationDate, report PhotoAsset.location, and keep contentVersion unchanged',
         done(last) && once(pages, [cv], 'updated') && !!m && !!mImport && m.contentVersion === initialVersion && m.contentVersion === mImport.contentVersion
-          && m.adjustmentTimestamp === 'none' && m.modificationDate !== mImport.modificationDate, { pages: pages.length, before: mImport, after: m });
+          && m.adjustmentTimestamp === 'none' && m.modificationDate !== mImport.modificationDate && locationOk, { pages: pages.length, before: mImport, after: m });
       return { tok, meta: m };
     });
     edit([{ edit: 'edit', ids: [cv], tag: 'edit-1' }]);

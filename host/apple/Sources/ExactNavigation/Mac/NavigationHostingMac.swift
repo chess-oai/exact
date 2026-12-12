@@ -22,11 +22,12 @@ extension NavigationHost: NavigationHosting {
 }
 
 extension SplitHost: StackSplitting {
-    var shownSplit: (root: NodeView, list: NodeView, detail: NodeView?, routes: [NodeView])? {
-        shown.map { ($0.root, $0.list, $0.detail, $0.routes) }
+    var shownSplit: (root: NodeView, list: NodeView, middle: NodeView?, detail: NodeView?, routes: [NodeView])? {
+        shown.map { ($0.root, $0.list, $0.middle, $0.detail, $0.routes) }
     }
     var window: NSWindow? { controller?.view.window }
     var table: UInt32? { shown?.table }
+    func ownsSplitTable(_ id: UInt32) -> Bool { active && (shown?.table == id || shown?.middleTable == id) }
     var detailPane: NSView? { controller?.detailPane }
     var listDivider: (view: NSSplitView, index: Int)? { controller.map { ($0.splitView, $0.listDivider) } }
 }
@@ -60,11 +61,11 @@ extension NavigationHost {
     }
 
     /// Whether a split's route is pushed, so the bar's Back stands for its
-    /// header's Back control: the list never is, and a detail only above
-    /// where its pane begins, the base detail having no Back (LLP 1115.002
+    /// header's Back control: the list and middle columns never are, and a detail
+    /// only above where its pane begins, the base detail having no Back (LLP 1115.002
     /// D4). Both headers of a split read it, whichever owns the window.
     func splitPushed(_ route: NodeView) -> Bool {
-        route !== split.shown?.list && windowRoute?.pushed == true
+        route !== split.shown?.list && route !== split.shown?.middle && windowRoute?.pushed == true
     }
 
     /// The route under any modal or fullscreen segments: the window's
@@ -87,8 +88,9 @@ extension NavigationHost {
     /// follows the divider. Which is which is `SplitHost.listOwns`.
     var splitHeaderRoutes: (root: NodeView, owner: NodeView, beside: NodeView?)? {
         guard split.active, let shown = split.shown else { return nil }
-        guard let detail = shown.detail else { return (shown.root, shown.list, nil) }
-        return split.listOwns ? (shown.root, shown.list, detail) : (shown.root, detail, shown.list)
+        let list = shown.middle ?? shown.list
+        guard let detail = shown.detail else { return (shown.root, list, nil) }
+        return split.listOwns ? (shown.root, list, detail) : (shown.root, detail, list)
     }
 }
 #endif

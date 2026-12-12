@@ -78,6 +78,25 @@ fn builds_as_new(session: &mut Session, dir: &Path) {
 }
 
 #[test]
+fn restoring_the_same_source_after_a_read_error_clears_the_error() {
+    let dir = TestDir::new("exact-dev-inputs-read-error");
+    let app = dir.join("app.contract");
+    let mut session = Session::new(&app, dir.join("app.plan"));
+    fs::write(&app, GOOD).unwrap();
+    let first = session.poll::<NoData>().unwrap().unwrap();
+
+    // An in-place save stops midway through a UTF-8 character, then rolls back.
+    fs::write(&app, b"component App\n  view\n    text \"caf\xc3").unwrap();
+    assert!(session.poll::<NoData>().unwrap().is_err());
+    fs::write(&app, GOOD).unwrap();
+    let restored = session
+        .poll::<NoData>()
+        .expect("publish to clear the error");
+    assert_eq!(restored.unwrap().bytes, first.bytes);
+    assert!(session.poll::<NoData>().is_none());
+}
+
+#[test]
 fn a_used_file_saved_during_a_build_is_built_next() {
     let dir = TestDir::new("exact-dev-inputs-used");
     let app = dir.join("app.contract");
@@ -611,4 +630,225 @@ fn a_design_saved_by_rename_during_a_build_is_still_a_value_only_edit() {
         .unwrap()
         .unwrap();
     assert_eq!(built.bytes, new.bytes);
+}
+
+#[test]
+fn a_script_or_tsconfig_edited_during_or_after_a_build_is_built_next() {
+    let dir = TestDir::new("exact-dev-inputs-ts-config");
+    let app = dir.join("app.contract");
+    let pkg = dir.join("node_modules/acme-sensor");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("alt")).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"acme-sensor","version":"1.0.0","exports":{".":"./exact.json"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("exact.json"),
+        r#"{"kind":"interface","name":"acme-sensor","version":"1.0.0","grants":[],"shapes":{"Reading":{"v":"number"}},"names":[{"source":"readSensor","answers":"Reading","substitute":{"default":{"v":1}}}]}"#,
+    )
+    .unwrap();
+    fs::write(&app, GOOD).unwrap();
+    fs::write(dir.join("app.ts"), "import '@/helper';\n").unwrap();
+    let tsconfig = dir.join("tsconfig.json");
+    fs::write(
+        &tsconfig,
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    )
+    .unwrap();
+    let helper = dir.join("src/helper.ts");
+    fs::write(&helper, "export {};\n").unwrap();
+    fs::write(dir.join("alt/helper.ts"), "export {};\n").unwrap();
+
+    let mut session = Session::new(&app, dir.join("app.plan"));
+    let without = session.poll::<Saving>().unwrap().unwrap();
+    // Editing an imported TypeScript module adds a module package to the plan.
+    fs::write(&helper, "import 'acme-sensor';\n").unwrap();
+    builds_as_new(&mut session, &dir);
+    assert_ne!(fs::read(dir.join("app.plan")).unwrap(), without.bytes);
+
+    // Editing `tsconfig.json` during a build whose comment-only trigger
+    // publishes nothing still leaves the config change pending for the next poll.
+    fs::write(&helper, "import 'acme-sensor';\n// second\n").unwrap();
+    let cfg = tsconfig.clone();
+    during_bake(move || {
+        fs::write(cfg, r#"{"compilerOptions":{"paths":{"@/*":["./alt/*"]}}}"#).unwrap();
+    });
+    let bakes = BAKES.get();
+    assert!(session.poll::<Saving>().is_none());
+    assert_eq!(BAKES.get(), bakes + 1);
+    builds_as_new(&mut session, &dir);
+    assert_eq!(fs::read(dir.join("app.plan")).unwrap(), without.bytes);
+}
+
+#[test]
+fn a_purchases_catalog_saved_during_or_after_a_build_is_built_next() {
+    let dir = TestDir::new("exact-dev-inputs-catalog");
+    let app = dir.join("app.contract");
+    let catalog = dir.join("store/catalog.json");
+    let valid = r#"[{"itemId":"pro","title":"Pro","type":"product","price":{"currency":"USD","value":"4.99"}}]"#;
+    fs::create_dir(dir.join("store")).unwrap();
+    fs::write(&app, GOOD).unwrap();
+    fs::write(
+        dir.join("app.json"),
+        r#"{"app":{"id":"org.example.devinputs","name":"Inputs"},"purchases":{"catalog":"store/catalog.json"}}"#,
+    )
+    .unwrap();
+    fs::write(&catalog, valid).unwrap();
+
+    let mut session = Session::new(&app, dir.join("app.plan"));
+    let path = catalog.clone();
+    during_bake(move || fs::write(path, "{").unwrap());
+    session.poll::<Saving>().unwrap().unwrap();
+    builds_as_new(&mut session, &dir);
+    fs::write(&catalog, valid).unwrap();
+    builds_as_new(&mut session, &dir);
+}
+
+#[test]
+fn a_target_crate_cargo_toml_added_during_or_after_a_build_is_built_next() {
+    let dir = TestDir::new("exact-dev-inputs-target-crate");
+    let app = dir.join("app.contract");
+    fs::create_dir(dir.join("assets")).unwrap();
+    fs::write(dir.join("assets/badge.svg"), "not svg").unwrap();
+    fs::write(
+        dir.join("app.json"),
+        r#"{"app":{"id":"org.example.devinputs","name":"Inputs"},"host":{"web":{}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &app,
+        "component App\n  view\n    image \"assets/badge.svg\" width=12 height=12 alt=\"Badge\"\n",
+    )
+    .unwrap();
+
+    let mut session = Session::new(&app, dir.join("app.plan"));
+    let android = dir.join("android");
+    let cargo = android.join("Cargo.toml");
+    let (dir_for_bake, cargo_for_bake) = (android.clone(), cargo.clone());
+    during_bake(move || {
+        fs::create_dir(dir_for_bake).unwrap();
+        fs::write(cargo_for_bake, "").unwrap();
+    });
+    session.poll::<Saving>().unwrap().unwrap();
+    builds_as_new(&mut session, &dir);
+    fs::remove_dir_all(&android).unwrap();
+    builds_as_new(&mut session, &dir);
+}
+
+#[test]
+fn a_declared_sound_saved_during_a_build_is_built_next() {
+    let dir = TestDir::new("exact-dev-inputs-sound");
+    let app = dir.join("app.contract");
+    let wav = dir.join("assets/ping.wav");
+    fs::create_dir(dir.join("assets")).unwrap();
+    // Minimal valid 1-frame, 16-bit mono 44.1 kHz RIFF/WAVE.
+    let mut valid = Vec::new();
+    valid.extend_from_slice(b"RIFF");
+    valid.extend_from_slice(&38u32.to_le_bytes());
+    valid.extend_from_slice(b"WAVEfmt ");
+    valid.extend_from_slice(&16u32.to_le_bytes());
+    valid.extend_from_slice(&1u16.to_le_bytes());
+    valid.extend_from_slice(&1u16.to_le_bytes());
+    valid.extend_from_slice(&44100u32.to_le_bytes());
+    valid.extend_from_slice(&88200u32.to_le_bytes());
+    valid.extend_from_slice(&2u16.to_le_bytes());
+    valid.extend_from_slice(&16u16.to_le_bytes());
+    valid.extend_from_slice(b"data");
+    valid.extend_from_slice(&2u32.to_le_bytes());
+    valid.extend_from_slice(&0i16.to_le_bytes());
+    fs::write(&wav, &valid).unwrap();
+    fs::write(
+        &app,
+        "sound \"assets/ping.wav\"\ncomponent App\n  view\n    text \"hi\"\n",
+    )
+    .unwrap();
+
+    let mut session = Session::new(&app, dir.join("app.plan"));
+    let path = wav.clone();
+    during_bake(move || fs::write(path, b"not wav").unwrap());
+    session.poll::<Saving>().unwrap().unwrap();
+    builds_as_new(&mut session, &dir);
+    fs::write(&wav, &valid).unwrap();
+    builds_as_new(&mut session, &dir);
+}
+
+#[test]
+fn a_dropped_use_file_is_no_longer_watched_and_an_icon_svg_saved_during_build_is_built_next() {
+    let dir = TestDir::new("exact-dev-inputs-drop-and-icon");
+    let app = dir.join("app.contract");
+    let card = dir.join("card.contract");
+    let svg = dir.join("assets/star.svg");
+    fs::create_dir(dir.join("assets")).unwrap();
+    fs::write(&card, "component Card\n  view\n    text \"card\"\n").unwrap();
+    fs::write(
+        &app,
+        "use Card from \"./card.contract\"\ncomponent App\n  view\n    Card()\n",
+    )
+    .unwrap();
+    let mut session = Session::new(&app, dir.join("app.plan"));
+    session.poll::<Saving>().unwrap().unwrap();
+
+    // Removing the `use` drops `card.contract` from the watched set.
+    fs::write(
+        &app,
+        "component App\n  view\n    image \"symbol:icon.star\" width=16 height=16 alt=\"Star\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("app.forma"),
+        "forma t\n\ntheme\n  ink = #000000\n\nicons\n  icon.star = icon(svg \"star.svg\")\n",
+    )
+    .unwrap();
+    fs::write(
+        &svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h16v16H0z"/></svg>"#,
+    )
+    .unwrap();
+    let svg_for_bake = svg.clone();
+    during_bake(move || fs::write(svg_for_bake, "not svg").unwrap());
+    session.poll::<Saving>().unwrap().unwrap();
+    // Icon SVG saved during the build is caught on the next poll.
+    builds_as_new(&mut session, &dir);
+
+    // Restoring the icon SVG makes it green again; editing the dropped `card.contract` does nothing.
+    fs::write(
+        &svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M0 0h16v16H0z"/></svg>"#,
+    )
+    .unwrap();
+    builds_as_new(&mut session, &dir);
+    let bakes = BAKES.get();
+    fs::write(&card, "component Card\n  view\n    text \"unused\"\n").unwrap();
+    assert!(session.poll::<Saving>().is_none());
+    assert_eq!(BAKES.get(), bakes, "dropped input should not rebuild");
+}
+
+#[test]
+fn design_edits_match_fresh_plans_maps_and_refusals() {
+    let dir = TestDir::new("exact-dev-design-reuse");
+    let app = dir.join("app.contract");
+    let design = dir.join("app.forma");
+    fs::write(&app, "component App\n  view\n    column transition=\"opacity dur.fast\"\n      text \"ok\" color=\"ink\"\n").unwrap();
+    let mut session = Session::new(&app, dir.join("app.plan"));
+    // An ordinary edit, then one the loader writes into the view itself,
+    // a broken design and recovery. All edits leave the Contract untouched.
+    for (ink, duration) in [
+        ("#111111", "200ms"),
+        ("#222222", "200ms"),
+        ("#222222", "400ms"),
+        ("#zzzzzz", "400ms"),
+        ("#333333", "400ms"),
+    ] {
+        fs::write(
+            &design,
+            format!("forma t\n\ntheme\n  ink = {ink}\n  dur.fast = {duration}\n"),
+        )
+        .unwrap();
+        let bakes = BAKES.get();
+        builds_as_new(&mut session, &dir);
+        assert_eq!(BAKES.get() > bakes, ink != "#zzzzzz");
+    }
 }

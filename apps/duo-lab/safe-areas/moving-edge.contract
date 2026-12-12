@@ -34,14 +34,14 @@ component MovingEdgeScreen
         column padding=16 gap=8
           text "Remember the band with the title expanded, then scroll. The live hero's content follows the band's top; the other's stays at the largest band the route has had."
           row gap=8 flex-wrap="wrap"
-            button press=remember testId="moving-edge-remember"
+            button press=remember buttonStyle="tinted" testId="moving-edge-remember"
               text "Remember the band"
-            button press=toggle testId="moving-edge-minimize"
+            button press=toggle buttonStyle=(minimizing ? "filled" : "bordered") aria-pressed=minimizing testId="moving-edge-minimize"
               text (minimizing ? "Stop minimizing the bar" : "Minimize the bar on scroll")
           Reading(id="moving-edge-band", label="Band top now", value=said(band(chain, "top")))
           Reading(id="moving-edge-remembered", label="Band top remembered", value=(remembered < 0 ? "not yet" : said(some(remembered))))
           Expect(id="moving-edge-live-follows", says="The live hero's content starts at the band's top", got=frameTop(live), want=band(chain, "top"))
           Expect(id="moving-edge-held-stays", says="The held hero's content starts at the band remembered with the title expanded", got=frameTop(held), want=(remembered < 0 ? none : some(remembered)))
           for n in range(30) key=n
-            text `Row ${n + 1}` padding-top=12 padding-bottom=12
+            text `Row ${n + 1}` font-variant-numeric="tabular-nums" padding-top=12 padding-bottom=12
           ContentRoot(id="moving-edge-root", name="moving-edge")

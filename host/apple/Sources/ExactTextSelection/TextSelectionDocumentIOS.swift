@@ -25,14 +25,12 @@ final class SelectionDocument {
     private var geometry: [ClipFingerprint] = []
 
     /// Walk `start` upward through `superview`s, stopping before `stop`.
-    private static func ancestors(from start: UIView?, upTo stop: UIView? = nil) -> [UIView] {
-        var result: [UIView] = []
-        var at = start
-        while let view = at, view !== stop {
-            result.append(view)
-            at = view.superview
+    private static func ancestors(from start: UIView?, upTo stop: UIView? = nil) -> some Sequence<(view: UIView, node: NodeView?)> {
+        sequence(state: start) { (next: inout UIView?) -> (view: UIView, node: NodeView?)? in
+            guard let view = next, view !== stop else { return nil }
+            next = view.superview
+            return (view, view as? NodeView)
         }
-        return result
     }
 
     /// The shared selection container of `node`, and whether `node` can route
@@ -40,8 +38,8 @@ final class SelectionDocument {
     private static func containerInfo(of node: NodeView) -> (owner: NodeView, sharesSurface: Bool)? {
         let selectAll = node.selectAllElement.flatMap { $0 === node ? nil : $0 }
         var crossedBoundary = false
-        for view in ancestors(from: node.superview) {
-            guard let parent = view as? NodeView else { continue }
+        for (_, ancestor) in ancestors(from: node.superview) {
+            guard let parent = ancestor else { continue }
             if let selectAll {
                 if parent === selectAll { return (selectAll, !crossedBoundary) }
                 if parent.scrollView != nil || parent.pressable { crossedBoundary = true }
@@ -99,22 +97,28 @@ final class SelectionDocument {
     func syncFrame() {
         guard let owner else { return }
         let container = owner.container
+        let origin: CGPoint
         let size: CGSize
         if let scroll = container.scrollHolder {
+            // Match `ScrollView.fitContent`: reversed overflow (`row-reverse`, `column-reverse`, RTL)
+            // shifts `container.bounds.origin` to `-contentShift` so negative coordinates stay inside the surface,
+            // and a scroll view at its node's padding box moves it by the start borders (`portInset`).
+            origin = CGPoint(x: scroll.portInset.left - scroll.contentShift.x, y: scroll.portInset.top - scroll.contentShift.y)
             size = CGSize(width: max(scroll.bounds.width, scroll.contentSize.width),
                           height: max(scroll.bounds.height, scroll.contentSize.height))
         } else {
+            origin = .zero
             size = container.bounds.size
         }
-        let target = CGRect(origin: .zero, size: size)
+        let target = CGRect(origin: origin, size: size)
         if surface.frame != target { surface.frame = target }
     }
     private func fingerprint() -> [ClipFingerprint] {
         let container = owner?.container
         return parts.map { part in
             var clips: [CGRect] = [], paths: [CGPath] = [], radii: [CGFloat] = []
-            for view in Self.ancestors(from: part.node, upTo: container) {
-                if let clip = nonrectangularClip(of: view) { paths.append(clip.path) }
+            for (view, node) in Self.ancestors(from: part.node, upTo: container) {
+                if let clip = nonrectangularClip(of: view, node: node) { paths.append(clip.path) }
                 if view.clipsToBounds {
                     clips.append(view.convert(view.bounds, to: surface))
                     if view.layer.cornerRadius > 0 { radii.append(view.layer.cornerRadius) }
@@ -166,17 +170,19 @@ final class SelectionDocument {
     }
     /// The nonrectangular clip path of `view` in `surface` coordinates (if any),
     /// along with `view`'s bounds in `surface` coordinates.
-    private func nonrectangularClip(of view: UIView) -> (bounds: CGRect, path: CGPath)? {
+    private func nonrectangularClip(of view: UIView, node: NodeView?) -> (bounds: CGRect, path: CGPath)? {
         var raw: CGPath?
         var offset = CGPoint.zero
-        if let clipped = view as? ClipPathProviding, let path = clipped.presentedClipPath {
+        if let path = node?.presentedClipPath {
             raw = path
         } else if let mask = view.layer.mask as? CAShapeLayer, let path = mask.path {
             raw = path
             offset = mask.frame.origin
         } else if view.clipsToBounds, view.layer.cornerRadius > 0, !view.bounds.isEmpty {
             let r = min(view.layer.cornerRadius, min(view.bounds.width, view.bounds.height) / 2)
-            raw = CGPath(roundedRect: view.bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+            let corners: [CACornerMask] = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMaxXMaxYCorner, .layerMinXMaxYCorner]
+            let sizes = corners.map { view.layer.maskedCorners.contains($0) ? CGSize(width: r, height: r) : .zero }
+            raw = BorderPaint.roundedRect(view.bounds, sizes, shape: view.layer.cornerCurve == .continuous ? .continuous : nil)
         }
         guard let raw else { return nil }
         var tx = CGAffineTransform(translationX: offset.x, y: offset.y).concatenating(transformToSurface(from: view))
@@ -194,9 +200,9 @@ final class SelectionDocument {
         var seen = Set<ObjectIdentifier>()
         var clips: [(bounds: CGRect, path: CGPath)] = []
         for part in parts where NSIntersectionRange(range, part.range).length > 0 {
-            for view in Self.ancestors(from: part.node, upTo: container) {
+            for (view, node) in Self.ancestors(from: part.node, upTo: container) {
                 guard seen.insert(ObjectIdentifier(view)).inserted,
-                      let clip = nonrectangularClip(of: view) else { continue }
+                      let clip = nonrectangularClip(of: view, node: node) else { continue }
                 clips.append(clip)
             }
         }
@@ -220,12 +226,12 @@ final class SelectionDocument {
     private func clipRect(_ rect: CGRect, from node: NodeView, allowZeroWidth: Bool = false) -> CGRect? {
         guard let container = owner?.container else { return rect }
         var box = rect
-        for view in Self.ancestors(from: node, upTo: container) {
+        for (view, ancestor) in Self.ancestors(from: node, upTo: container) {
             if view.clipsToBounds {
                 box = box.intersection(view.convert(view.bounds, to: surface))
                 if box.isNull || box.height <= 0 || (!allowZeroWidth && box.width <= 0) { return nil }
             }
-            if let clip = nonrectangularClip(of: view) {
+            if let clip = nonrectangularClip(of: view, node: ancestor) {
                 let probe = box.width > 0 ? box : CGRect(x: box.minX - 0.5, y: box.minY, width: 1, height: box.height)
                 let hit = CGPath(rect: probe, transform: nil).intersection(clip.path)
                 guard !hit.isEmpty else { return nil }

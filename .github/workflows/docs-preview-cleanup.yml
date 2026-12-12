@@ -1,12 +1,14 @@
 # Deletes a pull request's docs preview (docs-preview-publish.yml) when the request closes or loses its
 # `docs-preview` label.
 #
-# This workflow holds the Cloudflare token, so it runs none of the pull request's code. GitHub runs a
-# pull_request_target workflow as the base branch has it, and the checkout below is the base branch's.
+# This workflow holds the Cloudflare token. GitHub runs it as the pull request's branch has it, so it runs only
+# for a branch of this repository, whose authors can change any workflow already. The checkout below is main's,
+# so the script that deletes the preview is main's. It is not a pull_request_target workflow: GitHub refuses that
+# event in a public repository unless an Actions policy allows it.
 name: docs preview cleanup
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed, unlabeled]
 
 jobs:
@@ -42,6 +44,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.again.outputs.wanted != 'true'
         with:
+          ref: main
           sparse-checkout: docs/site/tools
 
       # no-cache: a cache is written by workflows that run other code.

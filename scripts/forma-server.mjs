@@ -325,8 +325,8 @@ export function formaServer({ appDir, spawnServe = spawnContract, waitLock = fal
     // A hand edit competes with a scrub as a write does.
     if (!rest.client && edited.length) scrubs.compete();
     if (edited.length || rest.client) send({ event: 'changed', seq: ++seq, epoch, ...rest, files: Object.fromEntries(known), edited });
-    // A write's files are the design's now: its params are read again.
-    if (edited.length) learnParams(Object.fromEntries(known));
+    // A write's files are the design's now: its params are read again and stale mode pins cleared.
+    if (edited.length) { learnParams(Object.fromEntries(known)); if (rest.client && edited.some(p => p.endsWith('.forma'))) channel.pruneModes(designPath(appDir) ?? resolve(appDir, design)); }
   };
 
   // The server gone (never started, the lock another's, exited): every

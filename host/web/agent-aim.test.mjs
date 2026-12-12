@@ -109,6 +109,21 @@ const drive = async (session) => {
   await session.tap('wrap-0', { at: [150, 40] });
   await session.tap('card-0');
   expect(await slots()).toMatchObject({ post: 2, card: 2, like: 1 });
+  // A covered positioned tap reports "covers that point", while an unpositioned covered tap keeps "covers its middle".
+  await session.carrier.evaluate(`(() => {
+    const el = [...exact.views.values()].find(v => v.dataset?.testid === 'card-0' || v.getAttribute?.('data-testid') === 'card-0') ?? [...exact.views.values()].find(v => v.textContent?.includes('Open'));
+    const r = el.getBoundingClientRect();
+    const cover = document.createElement('div');
+    cover.id = 'exact-test-cover';
+    cover.style.cssText = 'position:fixed;z-index:9999;left:' + r.left + 'px;top:' + r.top + 'px;width:' + r.width + 'px;height:' + r.height + 'px;background:rgba(0,0,0,0.1)';
+    document.body.append(cover);
+  })()`);
+  try {
+    await expect(session.tap('card-0')).rejects.toThrow(/covers its middle/);
+    await expect(session.tap('card-0', { at: [10, 10] })).rejects.toThrow(/covers that point/);
+  } finally {
+    await session.carrier.evaluate(`document.getElementById('exact-test-cover')?.remove()`);
+  }
 };
 
 need('chrome', chromium().unavailable)('a plain web tap presses what it names: beside the card, never Like in a box without a press, refused when covered', async () => {

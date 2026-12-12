@@ -121,9 +121,9 @@ pub(super) fn contains(ty: &Ty) -> bool {
     }
 }
 
-/// Check literal membership recursively, retaining declared constraints.
-/// Each child is inferred in its own context: mixed enum/literal lists may
-/// have widened during expression inference without becoming unsafe assignments.
+/// Only a widened literal can make an otherwise incompatible type fit an
+/// enum. Re-inferring every list item or `some` payload at each call would
+/// double the work per nesting level even for plain numbers.
 pub(super) fn accepts_expr(
     want: &Ty,
     expr: &Expr,
@@ -131,16 +131,20 @@ pub(super) fn accepts_expr(
     scope: &Scope,
     shapes: &Shapes,
 ) -> bool {
-    let child = |want: &Ty, expr: &Expr, scope: &Scope| {
-        infer(expr, scope, shapes).is_ok_and(|have| accepts_expr(want, expr, &have, scope, shapes))
-    };
+    checks::can_unify(want, have)
+        || (contains(want) && checks::can_unify(have, want) && narrows(want, expr, scope, shapes))
+}
+
+/// Inference checked every argument. Follow the values that widened to strings
+/// and use declared return types without checking those arguments again.
+fn narrows(want: &Ty, expr: &Expr, scope: &Scope, shapes: &Shapes) -> bool {
+    let fits = || infer(expr, scope, shapes).is_ok_and(|ty| checks::can_unify(want, &ty));
+    let child = |ty: &Ty, e: &Expr| narrows(ty, e, scope, shapes);
     match (want, expr) {
         (Ty::Enum(values), Expr::Str(value, _)) => values.contains(value),
-        (Ty::Option(inner), Expr::Some(value, _)) => child(inner, value, scope),
-        (Ty::List(inner), Expr::List(values, _)) => values.iter().all(|v| child(inner, v, scope)),
-        (_, Expr::Ternary(_, a, b, _)) if contains(want) => {
-            child(want, a, scope) && child(want, b, scope)
-        }
+        (Ty::Option(inner), Expr::Some(value, _)) => child(inner, value),
+        (Ty::List(inner), Expr::List(values, _)) => values.iter().all(|v| child(inner, v)),
+        (_, Expr::Ternary(_, a, b, _)) => child(want, a) && child(want, b),
         (
             _,
             Expr::Match {
@@ -150,51 +154,47 @@ pub(super) fn accepts_expr(
                 none,
                 ..
             },
-        ) if contains(want) => {
+        ) => {
             let Ok(Ty::Option(inner)) = infer(subject, scope, shapes) else {
                 return false;
             };
             let mut inner_scope = scope.clone();
             inner_scope.push(vec![(var.clone(), Ref::Local(0), *inner)]);
-            child(want, some, &inner_scope) && child(want, none, scope)
+            narrows(want, some, &inner_scope, shapes) && child(want, none)
         }
         (
             _,
             Expr::Let {
                 name, value, body, ..
             },
-        ) if contains(want) => {
+        ) => {
             let Ok(t) = infer(value, scope, shapes) else {
                 return false;
             };
             let mut inner_scope = scope.clone();
             inner_scope.push(vec![(name.clone(), Ref::Local(0), t)]);
-            child(want, body, &inner_scope)
+            narrows(want, body, &inner_scope, shapes)
         }
-        // A list call that keeps its list's items (`ks.concat(["a"])`,
-        // `first(["a"])`, `[["a"]].flat()`) is typed with the literals
-        // widened to `string`; the items it keeps are checked instead.
-        (_, Expr::Call(name, args, _)) if contains(want) && !args.is_empty() => {
-            checks::can_unify(want, have)
-                || match (want, have, list_call(name, shapes)) {
-                    (Ty::List(_), Ty::List(_), Some(Stdlib::Concat)) => {
-                        args.iter().all(|a| child(want, a, scope))
-                    }
-                    (
-                        Ty::List(_),
-                        Ty::List(_),
-                        Some(Stdlib::Slice | Stdlib::Filter | Stdlib::SortBy),
-                    ) => child(want, &args[0], scope),
-                    (Ty::List(_), Ty::List(_), Some(Stdlib::Flat)) => {
-                        child(&Ty::List(Box::new(want.clone())), &args[0], scope)
-                    }
-                    (Ty::Option(inner), Ty::Option(_), Some(Stdlib::First | Stdlib::At)) => {
-                        child(&Ty::List(inner.clone()), &args[0], scope)
-                    }
-                    _ => false,
+        (_, Expr::Call(name, args, _)) if !args.is_empty() => {
+            if let Some((_, ty)) = shapes.fns.get(name) {
+                return checks::can_unify(want, ty);
+            }
+            // Only these list operations retain their input items.
+            match (want, Stdlib::from_name(name)) {
+                (Ty::List(_), Some(Stdlib::Concat)) => args.iter().all(|a| child(want, a)),
+                (Ty::List(_), Some(Stdlib::Slice | Stdlib::Filter | Stdlib::SortBy)) => {
+                    child(want, &args[0])
                 }
+                (Ty::List(_), Some(Stdlib::Flat)) => {
+                    child(&Ty::List(Box::new(want.clone())), &args[0])
+                }
+                (Ty::Option(inner), Some(Stdlib::First | Stdlib::At)) => {
+                    child(&Ty::List(inner.clone()), &args[0])
+                }
+                _ => fits(),
+            }
         }
-        _ => checks::can_unify(want, have),
+        _ => fits(),
     }
 }
 
@@ -389,6 +389,21 @@ fn list_call(name: &str, shapes: &Shapes) -> Option<Stdlib> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_arguments_are_inferred_once() {
+        for (ty, v) in [("number", "0"), ("Kind", r#""a""#)] {
+            let expr = (0..8).fold(v.to_owned(), |x, _| format!("read(some([{x}, {v}]))"));
+            let source = format!("enum Kind\n  \"a\"\nfn read(xs: option<{ty}[]>): {ty} = {v}\ncomponent App\n  derive n = {expr}\n  view\n    text \"x\"\n");
+            let file = contract_syntax::parse(&source).unwrap();
+            let shapes = crate::Shapes::from_decls(&file);
+            let expr = &file.components[0].derives[0].expr;
+            crate::INFER_CALLS.set(0);
+            let result = crate::infer(expr, &crate::Scope::default(), &shapes).unwrap();
+            assert_eq!(result.to_string(), ty);
+            assert_eq!(crate::INFER_CALLS.get(), expr.walk().count());
+        }
+    }
+
     fn check(body: &str) -> Result<(), Vec<crate::TypeError>> {
         let source = format!("enum Kind\n  \"apple\"\n  \"b\"\n{body}");
         let file = contract_syntax::parse(&source).unwrap();

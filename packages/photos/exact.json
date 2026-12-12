@@ -55,6 +55,11 @@
     "deleted": "string[]"
   },
   "shapes": {
+    "PhotoLocation": {
+      "latitude": "number",
+      "longitude": "number",
+      "altitude": "option<number>"
+    },
     "PhotoAsset": {
       "id": "string",
       "mediaType": "enum<image>",
@@ -64,6 +69,7 @@
       "favorite": "bool",
       "picture": "string",
       "contentVersion": "option<string>",
+      "location": "option<PhotoLocation>",
       "apple": "option<ApplePhotoAsset>",
       "android": "option<AndroidPhotoAsset>"
     },

@@ -6,6 +6,7 @@ import android.telecom.DisconnectCause
 import androidx.core.telecom.CallControlResult
 import androidx.core.telecom.CallControlScope
 import androidx.core.telecom.CallEndpointCompat
+import dev.exact.canvas.CallsPush
 import dev.exact.canvas.Cause
 import dev.exact.canvas.ExtensionContext
 import dev.exact.canvas.ExtensionInvokeTest.Host
@@ -16,7 +17,9 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -48,8 +51,20 @@ class AddedLateTest {
         override val isMuted: Flow<Boolean> = emptyFlow()
     }
 
-    private val module = CallsModule(ExtensionContext(RuntimeEnvironment.getApplication(), "calls"))
-    private val calls = ReflectionHelpers.getField<LinkedHashMap<String, CallsModule.Live>>(module, "calls")
+    private lateinit var module: CallsModule
+    private lateinit var calls: LinkedHashMap<String, CallsModule.Live>
+
+    @Before fun setup() {
+        CallsCarrier.resetForTest()
+        CallsPush.resetForTest()
+        module = CallsModule(ExtensionContext(RuntimeEnvironment.getApplication(), "calls"))
+        calls = ReflectionHelpers.getField(module, "calls")
+    }
+
+    @After fun teardown() {
+        CallsCarrier.resetForTest()
+        CallsPush.resetForTest()
+    }
 
     private fun entry(state: String) = JSONObject().put("id", "c").put("state", state).put("direction", "incoming")
     private fun ringing() = CallsModule.Live(entry("ringing")).also { calls["c"] = it }

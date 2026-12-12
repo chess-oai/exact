@@ -21,14 +21,36 @@ extension NodeView {
     }
 
     /// The inverse of a 3×3 (row major), or nil when singular.
+    /// Uses a scale-relative threshold so cancelling extreme scales stay
+    /// invertible while truly singular or edge-on matrices remain rejected.
     static func invert(_ h: [Double]) -> [Double]? {
         let (a, b, c, d, e, f, g, hh, i) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8])
         let det = a * (e * i - f * hh) - b * (d * i - f * g) + c * (d * hh - e * g)
-        guard abs(det) > 1e-12 else { return nil }
+        let leibniz = abs(a * e * i) + abs(a * f * hh) + abs(b * d * i) + abs(b * f * g) + abs(c * d * hh) + abs(c * e * g)
+        let lin = max(abs(a), abs(b), abs(d), abs(e))
+        guard det.isFinite, leibniz.isFinite, abs(det) > 0, abs(det) > 1e-12 * leibniz else { return nil }
+        if lin > 0, abs(i) > 0, abs(det) / lin / abs(i) <= 1e-12 * lin { return nil }
         let inv = [e * i - f * hh, c * hh - b * i, b * f - c * e,
                    f * g - d * i, a * i - c * g, c * d - a * f,
-                   d * hh - e * g, b * g - a * hh, a * e - b * d]
-        return inv.map { $0 / det }
+                   d * hh - e * g, b * g - a * hh, a * e - b * d].map { $0 / det }
+        return inv.allSatisfy(\.isFinite) ? inv : nil
+    }
+
+    /// Determinant of a 4×4 `CATransform3D` in `Double` precision.
+    private static func det4(_ m: CATransform3D) -> Double {
+        let s0 = Double(m.m11) * Double(m.m22) - Double(m.m12) * Double(m.m21)
+        let s1 = Double(m.m11) * Double(m.m23) - Double(m.m13) * Double(m.m21)
+        let s2 = Double(m.m11) * Double(m.m24) - Double(m.m14) * Double(m.m21)
+        let s3 = Double(m.m12) * Double(m.m23) - Double(m.m13) * Double(m.m22)
+        let s4 = Double(m.m12) * Double(m.m24) - Double(m.m14) * Double(m.m22)
+        let s5 = Double(m.m13) * Double(m.m24) - Double(m.m14) * Double(m.m23)
+        let c5 = Double(m.m33) * Double(m.m44) - Double(m.m34) * Double(m.m43)
+        let c4 = Double(m.m32) * Double(m.m44) - Double(m.m34) * Double(m.m42)
+        let c3 = Double(m.m32) * Double(m.m43) - Double(m.m33) * Double(m.m42)
+        let c2 = Double(m.m31) * Double(m.m44) - Double(m.m34) * Double(m.m41)
+        let c1 = Double(m.m31) * Double(m.m43) - Double(m.m33) * Double(m.m41)
+        let c0 = Double(m.m31) * Double(m.m42) - Double(m.m32) * Double(m.m41)
+        return s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
     }
 
     @inline(__always)
@@ -38,9 +60,10 @@ extension NodeView {
 
     /// The node's transform in space when it has one — a rotation out of the
     /// screen's plane or a z translation — about `origin` (from the layer's
-    /// anchor), else nil and the 2D path applies. `shift` is what a lifted
-    /// Arrange row already moved by its frame (macOS).
-    func spaceTransform(origin d: CGPoint, scale s: CGPoint, shift: CGPoint = .zero) -> CATransform3D? {
+    /// anchor), the `transform` list's matrix `list` after its scale, else
+    /// nil and the 2D path applies. `shift` is what a lifted Arrange row
+    /// already moved by its frame (macOS).
+    func spaceTransform(origin d: CGPoint, scale s: CGPoint, list: CGAffineTransform, shift: CGPoint = .zero) -> CATransform3D? {
         let ax: CGFloat, ay: CGFloat, az: CGFloat
         if isZeroRotationAxis {
             if let nums = style["rotate_axis"]?.numbers {
@@ -58,6 +81,7 @@ extension NodeView {
         var t = CATransform3DMakeTranslation(translate.x - shift.x + d.x, translate.y - shift.y + d.y, z)
         t = CATransform3DRotate(t, rotate * .pi / 180, ax, ay, az)
         t = CATransform3DScale(t, s.x, s.y, 1)
+        if !list.isIdentity { t = CATransform3DConcat(CATransform3DMakeAffineTransform(list), t) }
         return CATransform3DTranslate(t, -d.x, -d.y, 0)
     }
 
@@ -83,7 +107,10 @@ extension NodeView {
     /// platform's own geometry is already where the box is drawn: on iOS a
     /// box not in space (UIKit converts through a 2D transform); on macOS an
     /// untransformed box, and a child a canvas's surface places itself.
-    var plane: [Double]? {
+    /// The 4×4 Core Animation transform from this box's bounds to its
+    /// superview's coordinates (including the holder's `sublayerTransform`),
+    /// or nil where the platform's own geometry already matches what is drawn.
+    private var planeTransform: CATransform3D? {
         #if os(iOS) || os(tvOS)
         let own: CALayer? = standsInSpace ? layer : nil
         #else
@@ -121,6 +148,11 @@ extension NodeView {
             let a = anchor(holder)
             m = CATransform3DConcat(CATransform3DConcat(CATransform3DConcat(m, CATransform3DInvert(a)), holder.sublayerTransform), a)
         }
+        return m
+    }
+
+    var plane: [Double]? {
+        guard let m = planeTransform else { return nil }
         // A point (x, y, 0, 1) times the row-vector matrix, z dropped.
         return [m.m11, m.m21, m.m41, m.m12, m.m22, m.m42, m.m14, m.m24, m.m44].map { Double($0) }
     }
@@ -136,16 +168,16 @@ extension NodeView {
 
     /// Whether the box's back face is toward the viewer and
     /// `backface-visibility: hidden` hides it: it is not drawn, so neither
-    /// it nor anything in it takes a hit.
+    /// it nor anything in it takes a hit. Determined from the 3D transform's
+    /// inverse `(M⁻¹).m33 = det(h) / det4(M) < 0` (CSS Transforms 2 §2.1), so
+    /// a 2D reflection (`det(h) < 0` and `det4(M) < 0`) keeps its front face.
     func hidesBack(_ h: [Double]? = nil) -> Bool {
-        guard style["backface_visibility"]?.string == "hidden", let h = h ?? plane else { return false }
-        // The sign of the plane's orientation where it is in front of the
-        // viewer (the map's Jacobian is det(h) / w³, and w > 0 there).
-        let det = h[0] * (h[4] * h[8] - h[5] * h[7]) - h[1] * (h[3] * h[8] - h[5] * h[6]) + h[2] * (h[3] * h[7] - h[4] * h[6])
-        #if os(macOS)
-        if let sup = superview, isFlipped != sup.isFlipped { return det > 0 }
-        #endif
-        return det < 0
+        guard style["backface_visibility"]?.string == "hidden", let m = planeTransform else { return false }
+        let h = h ?? [m.m11, m.m21, m.m41, m.m12, m.m22, m.m42, m.m14, m.m24, m.m44].map { Double($0) }
+        let detH = h[0] * (h[4] * h[8] - h[5] * h[7]) - h[1] * (h[3] * h[8] - h[5] * h[6]) + h[2] * (h[3] * h[7] - h[4] * h[6])
+        let detM = Self.det4(m)
+        guard detH.isFinite, detM.isFinite, detM != 0 else { return false }
+        return (detH < 0) != (detM < 0)
     }
 
     /// The point on the plane under `p`, or nil when that is behind the viewer.
@@ -200,7 +232,8 @@ extension NodeView {
         let anchor = CGPoint(x: b.minX + b.width * holder.anchorPoint.x, y: b.minY + b.height * holder.anchorPoint.y)
         let o = CGPoint(x: axis(0, bounds.width) - anchor.x, y: axis(1, bounds.height) - anchor.y)
         var p = CATransform3DIdentity
-        p.m34 = -1 / d
+        // CSS Transforms 2 §4.1: used perspective distance is at least 1 px.
+        p.m34 = -1 / max(1, d)
         let t = CATransform3DConcat(CATransform3DConcat(CATransform3DMakeTranslation(-o.x, -o.y, 0), p), CATransform3DMakeTranslation(o.x, o.y, 0))
         if !CATransform3DEqualToTransform(holder.sublayerTransform, t) { holder.sublayerTransform = t }
     }
@@ -241,22 +274,35 @@ extension NodeView {
             at = node
         }
         let local = convert(p, from: at)
-        if let g = glassGeometry {
-            guard g.a > 0, g.d > 0 else { return NSPoint(x: -1e9, y: -1e9) }
+        if let g = viewGeometry {
+            let det = g.a * g.d - g.b * g.c
+            guard det != 0, det.isFinite else { return NSPoint(x: -1e9, y: -1e9) }
             return local.applying(g.inverted())
         }
         return local
     }
 
+    /// What this box's own view geometry draws its bounds through, in its
+    /// coordinates: a grouped glass's (`GlassGeometryMac.swift`) or a frame
+    /// holder's (`FrameScaleMac.swift`). AppKit converts a point into the box
+    /// without it.
+    var viewGeometry: CGAffineTransform? { glassGeometry ?? frameGeometryTransform }
+
     /// `p` in this node's coordinates in `top`'s (the window's when nil):
-    /// `descend` the other way.
-    func ascend(_ p: NSPoint, to top: NSView?) -> NSPoint {
-        var p = glassGeometry.map { p.applying($0) } ?? p, v: NSView = self
+    /// `descend` the other way. With `includeSelf == false`, skips this node's
+    /// own geometry and layer plane and applies only intermediate ancestors up to `top`.
+    /// A `top` in another window (a sheet's or a popover's, and the page's)
+    /// takes the point through the screen, as `convertAcross` takes a rect.
+    func ascend(_ p: NSPoint, to top: NSView?, includeSelf: Bool = true) -> NSPoint {
+        var p = includeSelf ? (viewGeometry.map { p.applying($0) } ?? p) : p, v: NSView = self
         while v !== top, let sup = v.superview {
-            p = (v as? NodeView)?.plane.map { NodeView.map($0, p) } ?? v.convert(p, to: sup)
+            p = (includeSelf || v !== self) ? ((v as? NodeView)?.plane.map { NodeView.map($0, p) } ?? v.convert(p, to: sup)) : v.convert(p, to: sup)
             v = sup
         }
-        return v === top ? p : top?.convert(p, from: v) ?? v.convert(p, to: nil)
+        guard v !== top else { return p }
+        guard let top else { return v.convert(p, to: nil) }
+        guard let theirs = v.window, let mine = top.window, theirs !== mine else { return top.convert(p, from: v) }
+        return top.convert(mine.convertPoint(fromScreen: theirs.convertPoint(toScreen: v.convert(p, to: nil))), from: nil)
     }
 
     /// Whether this box has a non-identity layer plane without allocating its
@@ -269,10 +315,35 @@ extension NodeView {
     var drawnOffFrame: Bool {
         var v: NSView? = self
         while let n = v {
-            if let node = n as? NodeView, node.hasPlane || node.glassGeometry.map({ $0 != .identity }) == true { return true }
+            if let node = n as? NodeView, node.hasPlane || node.viewGeometry.map({ $0 != .identity }) == true { return true }
             v = n.superview
         }
         return false
+    }
+
+    /// Whether `view` lives inside this node while this node or an ancestor is
+    /// drawn off its AppKit frame (so window pointer coordinates need `local(_:)`).
+    /// Excludes fields lent into a toolbar or alert outside this subtree.
+    func usesSpacePointerMap(for view: NSView) -> Bool {
+        (drawnOffFrame || placedAncestor != nil) && view.isDescendant(of: self)
+    }
+
+    /// Maps a drawn window point into AppKit's untransformed window geometry
+    /// for `view` when `view` sits inside a transformed box.
+    func flatWindowPoint(for windowPoint: NSPoint, in view: NSView) -> NSPoint {
+        guard usesSpacePointerMap(for: view) else { return windowPoint }
+        return convert(local(windowPoint), to: nil)
+    }
+}
+
+extension NSView {
+    /// Converts a window point through `owner`'s plane transform while `mapping`
+    /// is active during AppKit mouse tracking.
+    func spaceConverted(_ point: NSPoint, from view: NSView?, owner: NodeView?, mapping: Bool, fallback: (NSPoint, NSView?) -> NSPoint) -> NSPoint {
+        if mapping, view == nil, let owner, owner.usesSpacePointerMap(for: self) {
+            return fallback(owner.local(point), owner)
+        }
+        return fallback(point, view)
     }
 }
 #endif
@@ -297,7 +368,8 @@ extension NodeView {
             return v.ascend(p, to: top)
             #endif
         }
-        guard let placed = placedAncestor, let h = placed.placement, let canvas = placed.superview?.canvasOverlayOwner else {
+        guard let placed = placedAncestor, let h = placed.placement, let canvas = placed.superview?.canvasOverlayOwner,
+              top.map({ $0 !== placed && !$0.isDescendant(of: placed) }) ?? true else {
             return out(self, p, top)
         }
         return canvas.drawnPoint(NodeView.map(h, out(self, p, placed)), in: top)
@@ -318,7 +390,7 @@ extension NodeView {
         #if os(iOS) || os(tvOS)
         placement != nil || placementHidden
         #else
-        placement != nil || placementHidden || hasPlane || glassGeometry.map { $0 != .identity } == true
+        placement != nil || placementHidden || hasPlane || viewGeometry.map { $0 != .identity } == true
         #endif
     }
 
@@ -331,57 +403,104 @@ extension NodeView {
         #endif
     }
 
+    /// What this root box adds to `document`'s scrollable size: its drawn
+    /// border box, plus what overflows it when it neither clips nor scrolls.
+    /// Hidden roots keep their frame; singular or empty projections add nothing.
+    package func documentReach(in document: SpaceView) -> CGRect {
+        guard !isHidden else { return placedFrame }
+        #if canImport(UIKit)
+        let scrolls = scrollView != nil
+        #else
+        let scrolls = scroll != nil
+        #endif
+        if !scrolls && (!overflowClips || clipsOneAxis) { return documentOverflow(in: document) }
+        let laid = laidOutBox
+        guard !hasSingularTransform, laid.width > 0 || laid.height > 0 else { return .null }
+        let box = drawnRect(laid, in: document)
+        return box.origin.x.isFinite && box.origin.y.isFinite && box.width.isFinite && box.height.isFinite
+            && box.width > 0 && box.height > 0 ? box : .null
+    }
+
     /// Layout supplies the untransformed overflow; the presenter adds boxes
     /// carried outside it by transforms, stopping at each clipping boundary
-    /// and carrying any one-axis `clip` down its subtree on the clipped axis.
+    /// and clipping polygons in each one-axis `clip` ancestor's local
+    /// coordinates before projecting through its transform.
     package func documentOverflow(in document: SpaceView) -> CGRect {
-        struct AxisClip {
-            var x: (CGFloat, CGFloat)?
-            var y: (CGFloat, CGFloat)?
-            func apply(_ r: CGRect) -> CGRect? {
-                let loX = x.map { max(r.minX, $0.0) } ?? r.minX
-                let hiX = x.map { min(r.maxX, $0.1) } ?? r.maxX
-                let loY = y.map { max(r.minY, $0.0) } ?? r.minY
-                let hiY = y.map { min(r.maxY, $0.1) } ?? r.maxY
-                guard hiX > loX, hiY > loY else { return nil }
-                return CGRect(x: loX, y: loY, width: hiX - loX, height: hiY - loY)
+        typealias LocalClip = (node: NodeView, horizontal: Bool, lo: CGFloat, hi: CGFloat)
+        func clipAxis(_ poly: [CGPoint], horizontal: Bool, lo: CGFloat, hi: CGFloat) -> [CGPoint] {
+            var poly = poly
+            let coord: (CGPoint) -> CGFloat = horizontal ? { $0.x } : { $0.y }
+            for (sign, bound): (CGFloat, CGFloat) in [(1, lo), (-1, hi)] {
+                guard var p = poly.last else { break }
+                var pIn = sign * coord(p) >= sign * bound, out: [CGPoint] = []
+                for q in poly {
+                    let cp = coord(p), cq = coord(q), qIn = sign * cq >= sign * bound
+                    if pIn != qIn, cq != cp {
+                        let t = min(1, max(0, (bound - cp) / (cq - cp)))
+                        out.append(horizontal
+                            ? CGPoint(x: bound, y: p.y + t * (q.y - p.y))
+                            : CGPoint(x: p.x + t * (q.x - p.x), y: bound))
+                    }
+                    if qIn { out.append(q) }
+                    p = q; pIn = qIn
+                }
+                poly = out
             }
-            func intersecting(x range: (CGFloat, CGFloat)) -> AxisClip? {
-                let next = x.map { (max($0.0, range.0), min($0.1, range.1)) } ?? range
-                guard next.1 > next.0 else { return nil }
-                return AxisClip(x: next, y: y)
-            }
-            func intersecting(y range: (CGFloat, CGFloat)) -> AxisClip? {
-                let next = y.map { (max($0.0, range.0), min($0.1, range.1)) } ?? range
-                guard next.1 > next.0 else { return nil }
-                return AxisClip(x: x, y: next)
-            }
+            return poly
         }
-        // The origin is already on the pixel grid. Snap the other edge from
+        /// `rect` in `start`'s coordinates as drawn in the document, cut by
+        /// each one-axis clip in its own coordinates on the way up.
+        func projectClipped(_ rect: CGRect, from start: NodeView, through clips: [LocalClip]) -> CGRect? {
+            var poly = [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.maxY), CGPoint(x: rect.minX, y: rect.maxY)]
+            var source = start
+            for clip in clips.reversed() {
+                if source !== clip.node {
+                    poly = poly.map { source.drawnPoint($0, in: clip.node) }
+                    guard poly.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
+                }
+                poly = clipAxis(poly, horizontal: clip.horizontal, lo: clip.lo, hi: clip.hi)
+                source = clip.node
+            }
+            let drawn = poly.map { source.drawnPoint($0, in: document) }
+            guard drawn.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return nil }
+            let xs = drawn.map { $0.x }, ys = drawn.map { $0.y }
+            guard let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() else { return nil }
+            return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        }
+        // The origin is already on the pixel grid. Snap the far edges from
         // its layout origin too, so a right-aligned root ends at the viewport.
-        let extent = grid.map { place in
+        let far = grid.map { place in
             let scale = CGFloat(place.origin.scale)
             #if os(iOS) || os(tvOS)
             let origin = contentGridOrigin
             #else
             let origin = place.origin
             #endif
-            return CGSize(width: PixelGrid.length(content.width, from: origin, vertical: false, scale: scale),
-                          height: PixelGrid.length(content.height, from: origin, vertical: true, scale: scale))
-        } ?? content
-        var reach = scale.x == 0 || scale.y == 0 ? CGRect.null : drawnRect(CGRect(origin: .zero, size: extent), in: document)
-        // A transform may extend the scroll area, but its original border
-        // box still counts, even when one axis collapses.
-        if let parent = superview {
-            #if os(iOS) || os(tvOS)
-            let original = grid.map { unreachedFrameInParent(at: $0) }
-                ?? CGRect(x: layer.position.x - bounds.width * layer.anchorPoint.x,
-                          y: layer.position.y - bounds.height * layer.anchorPoint.y,
-                          width: bounds.width, height: bounds.height)
-            #else
-            let original = grid?.drawn ?? frame
-            #endif
-            reach = reach.union(parent.convert(original, to: document))
+            return CGPoint(x: PixelGrid.length(contentOrigin.x + content.width, from: origin, vertical: false, scale: scale),
+                           y: PixelGrid.length(contentOrigin.y + content.height, from: origin, vertical: true, scale: scale))
+        } ?? CGPoint(x: contentOrigin.x + content.width, y: contentOrigin.y + content.height)
+        // Its border box and what it holds (`content`, edges before its origin
+        // included), as its own transform draws them: a transformed box counts
+        // where it is drawn, not where layout put it, as Chromium counts one.
+        let rootLaid = laidOutBox
+        var held = CGRect(x: rootLaid.minX + contentOrigin.x, y: rootLaid.minY + contentOrigin.y,
+                          width: max(0, far.x - contentOrigin.x), height: max(0, far.y - contentOrigin.y))
+        if clipsOneAxis, held.width > 0 || held.height > 0 {
+            if style["overflow_x"]?.string == "clip" {
+                held = CGRect(x: rootLaid.minX, y: held.minY, width: rootLaid.width, height: held.height)
+            } else {
+                held = CGRect(x: held.minX, y: rootLaid.minY, width: held.width, height: held.height)
+            }
+        }
+        var rootBox = rootLaid.width > 0 || rootLaid.height > 0 ? rootLaid : .null
+        if held.width > 0 || held.height > 0 { rootBox = rootBox.isNull ? held : rootBox.union(held) }
+        var reach: CGRect = .null
+        if !hasSingularTransform, !rootBox.isNull {
+            let box = drawnRect(rootBox, in: document)
+            if box.origin.x.isFinite, box.origin.y.isFinite, box.width.isFinite, box.height.isFinite,
+               box.width > 0, box.height > 0 {
+                reach = box
+            }
         }
         // A canvas placement or a transform needs corner conversion; untransformed
         // direct children accumulate their document origin by frame offset without
@@ -389,28 +508,30 @@ extension NodeView {
         #if os(iOS) || os(tvOS)
         let rootCarried = placedAncestor != nil || transformsLocally
         let matchFlip = true
+        let rootOrigin: CGPoint? = !rootCarried && bounds.origin == .zero && laidOutOrigin == .zero ? translationOrigin(in: document) : nil
         #else
         let rootCarried = placedAncestor != nil || drawnOffFrame
         let matchFlip = document.isFlipped
-        #endif
         let rootOrigin: CGPoint? = !rootCarried && bounds.origin == .zero ? translationOrigin(in: document) : nil
-        var below: [(NodeView, Bool, AxisClip?, CGPoint?)] = [(self, rootCarried, nil, rootOrigin)]
-        while let (child, carried, clip, knownOrigin) = below.popLast() {
+        #endif
+        var below: [(NodeView, Bool, [LocalClip], CGPoint?)] = [(self, rootCarried, [], rootOrigin)]
+        while let (child, carried, clips, knownOrigin) = below.popLast() {
             guard child.style["display"]?.string != "none", child.props["semanticTag"] != "dialog",
                   child.props["popover"] == nil else { continue }
-            guard child.scale.x != 0, child.scale.y != 0 else { continue }
+            guard !child.hasSingularTransform else { continue }
             let laid = child.laidOutBox
-            if laid.width > 0, laid.height > 0 {
-                let raw: CGRect
-                if carried {
-                    raw = child.drawnRect(laid, in: document)
-                } else if let origin = knownOrigin, child.bounds.origin == .zero {
-                    raw = CGRect(origin: origin, size: laid.size)
+            if (laid.width > 0 && laid.height > 0)
+                || (carried && (laid.width > 0 || laid.height > 0)) {
+                let box: CGRect?
+                if carried || !clips.isEmpty {
+                    box = projectClipped(laid, from: child, through: clips)
+                } else if let origin = knownOrigin, child.bounds.origin == .zero, laid.origin == .zero {
+                    box = CGRect(origin: origin, size: laid.size)
                 } else {
-                    raw = child.convert(laid, to: document)
+                    box = child.convert(laid, to: document)
                 }
-                if raw.origin.x.isFinite, raw.origin.y.isFinite, raw.width.isFinite, raw.height.isFinite,
-                   let box = clip == nil ? raw : clip!.apply(raw) {
+                if let box, box.origin.x.isFinite, box.origin.y.isFinite, box.width.isFinite, box.height.isFinite,
+                   box.width > 0, box.height > 0 {
                     reach = reach.union(box)
                 }
             }
@@ -420,29 +541,28 @@ extension NodeView {
             let scrolls = child.scroll != nil
             #endif
             guard !scrolls else { continue }
-            let childClip: AxisClip?
+            #if os(macOS)
+            guard child.mayHaveChildNodes else { continue }
+            #endif
+            let childClips: [LocalClip]
             if !child.overflowClips {
-                childClip = clip
+                childClips = clips
             } else if child.clipsOneAxis {
-                let pad = carried ? child.drawnRect(child.overflowPaddingBox, in: document) : child.convert(child.overflowPaddingBox, to: document)
-                guard pad.origin.x.isFinite, pad.origin.y.isFinite, pad.width.isFinite, pad.height.isFinite else { continue }
-                let base = clip ?? AxisClip()
-                let clipped = child.style["overflow_x"]?.string == "clip"
-                    ? base.intersecting(x: (pad.minX, pad.maxX))
-                    : base.intersecting(y: (pad.minY, pad.maxY))
-                guard let clipped else { continue }
-                childClip = clipped
+                let pad = child.overflowPaddingBox
+                let horizontal = child.style["overflow_x"]?.string == "clip"
+                let lo = horizontal ? pad.minX : pad.minY
+                let hi = horizontal ? pad.maxX : pad.maxY
+                guard lo.isFinite, hi.isFinite, hi > lo else { continue }
+                childClips = clips + [(node: child, horizontal: horizontal, lo: lo, hi: hi)]
             } else {
                 continue
             }
             #if canImport(UIKit)
-            if let flat = presenter?.flats.documentOverflow(of: child, in: document),
-               let box = childClip == nil ? flat : childClip!.apply(flat) {
-                reach = reach.union(box)
+            if let flat = presenter?.flats.documentOverflow(of: child, project: { projectClipped($0, from: child, through: childClips) }) {
+                reach = reach.union(flat)
             }
-            #endif
-            let fastOrigin: CGPoint? = (!carried && child.container === child && child.semanticTag != "tr") ? knownOrigin : nil
-            for next in child.childNodes {
+            let fastOrigin: CGPoint? = (!carried && child.container === child && child.semanticTag != "tr" && laid.origin == .zero) ? knownOrigin : nil
+            child.forEachChildNode { next in
                 let nextCarried = carried || next.transformsLocally
                 let nextOrigin: CGPoint?
                 if !nextCarried, let base = fastOrigin, next.bounds.origin == .zero, Self.isTranslationStep(next, matchingFlip: matchFlip) {
@@ -450,8 +570,30 @@ extension NodeView {
                 } else {
                     nextOrigin = nil
                 }
-                below.append((next, nextCarried, childClip, nextOrigin))
+                below.append((next, nextCarried, childClips, nextOrigin))
             }
+            #else
+            let fastOrigin: CGPoint? = (!carried && child.container === child && child.semanticTag != "tr" && laid.origin == .zero) ? knownOrigin : nil
+            child.forEachChildNode { next in
+                let nextCarried = carried || next.transformsLocally
+                let nextOrigin: CGPoint?
+                if !nextCarried, let base = fastOrigin, matchFlip {
+                    let nb = next.bounds, nf = next.frame
+                    if nb.origin == .zero, nb.size == nf.size,
+                       next.frameRotation == 0, next.boundsRotation == 0,
+                       next.layer.map({ CATransform3DIsIdentity($0.sublayerTransform) }) ?? true {
+                        let origin = (!next.hasFrameOutset && next.presenter?.ownerTerms.isCoverDirty(next.id) != true)
+                            ? nf.origin : next.placedFrame.origin
+                        nextOrigin = CGPoint(x: base.x + origin.x, y: base.y + origin.y)
+                    } else {
+                        nextOrigin = nil
+                    }
+                } else {
+                    nextOrigin = nil
+                }
+                below.append((next, nextCarried, childClips, nextOrigin))
+            }
+            #endif
         }
         return reach
     }

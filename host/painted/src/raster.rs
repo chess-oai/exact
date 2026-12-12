@@ -5,6 +5,7 @@
 //! @ref LLP 1015 §2
 
 mod backdrop;
+mod blend;
 mod border;
 pub(crate) use border::tiny_path;
 use border::{multiply, solid, solid_source_over};
@@ -951,33 +952,8 @@ impl Backend for Raster {
         let dev = self
             .device(ts)
             .pre_concat(Transform::from_translate(dst.0, dst.1).pre_scale(dst.2 / nw, dst.3 / nh));
-        // @ref LLP 1055.000 D19 — `mix-blend-mode`, in CSS's order.
-        use tiny_skia::BlendMode as B;
-        let blend_mode = [
-            B::SourceOver,
-            B::Multiply,
-            B::Screen,
-            B::Overlay,
-            B::Darken,
-            B::Lighten,
-            B::ColorDodge,
-            B::ColorBurn,
-            B::HardLight,
-            B::SoftLight,
-            B::Difference,
-            B::Exclusion,
-            B::Hue,
-            B::Saturation,
-            B::Color,
-            B::Luminosity,
-        ][mode.min(15) as usize];
-        let paint = PixmapPaint {
-            quality: FilterQuality::Bilinear,
-            blend_mode,
-            ..PixmapPaint::default()
-        };
         if let Some(t) = self.target.pixels() {
-            t.draw_pixmap(0, 0, image.as_ref().as_ref(), &paint, dev, mask.as_deref());
+            blend::island(t, &image, dev, mask.as_deref(), mode);
         }
     }
 

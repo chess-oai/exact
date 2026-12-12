@@ -419,6 +419,13 @@ pub fn android_uses(plan: &exact_plan::Plan) -> Vec<&'static str> {
             uses.push("videoPictureInPicture");
         }
     }
+    if plan
+        .module_events
+        .iter()
+        .any(|e| plan.str(e.package) == "@exact/calls" && plan.str(e.declared) == "callincoming")
+    {
+        uses.push("callsPush");
+    }
     uses
 }
 
@@ -600,14 +607,17 @@ pub fn android_write_permissions(
 pub fn app_text(app_root: &Path) -> String {
     fn walk(dir: &Path, out: &mut String) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
             let path = entry.path();
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if path.is_dir() {
+            if ft.is_dir() {
                 if !(name.starts_with('.') || name == "node_modules" || name == "target") {
                     walk(&path, out);
                 }
-            } else if name.ends_with(".contract") || name.ends_with(".rs") {
+            } else if ft.is_file() && (name.ends_with(".contract") || name.ends_with(".rs")) {
                 out.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
                 out.push('\n');
             }
@@ -808,6 +818,25 @@ fn words(manifest: &Manifest, kind: &Words) -> Result<Vec<String>, String> {
             )),
         })
         .collect()
+}
+
+/// Check `data-*` words across parsed files before scoping or lowering runs,
+/// so loader-phase refusals do not hide `bake-undeclared-data` (#3272).
+pub(crate) fn check_undeclared_data<'a>(
+    files: impl IntoIterator<Item = &'a File>,
+    app_root: &Path,
+    sources: &crate::sources::Sources,
+    undeclared: &mut Vec<CompileError>,
+) {
+    let used: Vec<(String, Span)> = files
+        .into_iter()
+        .flat_map(contract_lower::data_words)
+        .collect();
+    for error in check_words(used, app_root, &Words::DATA) {
+        if error.id == Words::DATA.refusal {
+            undeclared.push(sources.resolve(error));
+        }
+    }
 }
 
 /// Every module tag, `data-` word and `hatch` word in `file` against what the

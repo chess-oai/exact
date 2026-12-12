@@ -122,7 +122,12 @@ impl<D: DataSource> Runner<D> {
                         (spec["when"].as_object())
                             .is_none_or(|w| w.iter().all(|(k, v)| e.get(k) == Some(v)))
                     };
-                    let elements = args[list].as_array().into_iter().flatten();
+                    let resolved = within(args, list);
+                    let elements = resolved
+                        .as_ref()
+                        .and_then(Json::as_array)
+                        .into_iter()
+                        .flatten();
                     elements
                         .filter(|e| matches(e))
                         .map(|e| within(e, rest).and_then(|v| v.as_str().map(str::to_owned)))
@@ -165,6 +170,31 @@ impl<D: DataSource> Runner<D> {
             }
         }
         Ok(())
+    }
+
+    /// Whether an object value-grant path in `nameGrants` applies to `args` on
+    /// `self.host_target()`.
+    pub(super) fn value_grant_active(&self, args: &Json, path: &str, spec: &Json) -> bool {
+        if spec["omitted"] == "page" && self.host_target() == "web" {
+            return true;
+        }
+        let root = path.split(['.', '[']).next().unwrap_or(path);
+        if path.contains('.') && args.get(root).is_none_or(Json::is_null) {
+            return false;
+        }
+        match path.split_once("[].") {
+            Some((list, _)) => {
+                let matches = |e: &Json| {
+                    (spec["when"].as_object())
+                        .is_none_or(|w| w.iter().all(|(k, v)| e.get(k) == Some(v)))
+                };
+                within(args, list)
+                    .as_ref()
+                    .and_then(Json::as_array)
+                    .is_some_and(|items| items.iter().any(matches))
+            }
+            None => at(args, path).is_some(),
+        }
     }
 
     /// The RP ID a call of `row` with `args` names: the argument its grant
@@ -428,7 +458,7 @@ impl<D: DataSource> Runner<D> {
             .filter_map(|(path, _)| at(&answer, path)?.as_str().map(str::to_owned))
             .collect();
         if let (Some(ticket), false) = (held.request, ids.is_empty()) {
-            match self.pending.iter().any(|p| p.ticket == ticket) {
+            match self.pending.contains_ticket(ticket) {
                 true => self.arrive(ticket, extension, ids),
                 // The call ends: whatever still awaits it never has the response.
                 false => {

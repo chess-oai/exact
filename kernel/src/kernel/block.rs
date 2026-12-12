@@ -576,9 +576,7 @@ fn hidden_by(arena: &NodeArena, slot: u32, itself: bool, authored: bool) -> bool
 }
 
 pub(crate) fn closed_dialog(arena: &NodeArena, slot: u32) -> bool {
-    // A root takes no block: measuring it lays it out in its offer
-    let measured_root = arena.is_root(slot) && arena.alert_state.measured_dialogs.contains(slot);
-    !measured_root
+    !arena.alert_state.measured_dialogs.contains(slot)
         && !arena.blocks.holds(slot)
         && arena.props(slot).str(crate::PropId::SemanticTag) == Some("dialog")
 }
@@ -953,11 +951,15 @@ impl Kernel {
     /// popover was written in. Before each layout, after the viewport is
     /// the offer's; until a definite offer has given a viewport there is
     /// none, and a top-layer box stays in its positioned ancestor.
-    pub(super) fn imply_blocks(&mut self) {
+    pub(super) fn imply_blocks(&mut self) -> bool {
         let (wants, moved) = self.implied_changes();
+        let mut changed = !moved.is_empty();
         for (slot, want) in wants {
             let before = self.arena.blocks.get(slot);
             self.arena.blocks.imply(slot, want);
+            if before != self.arena.blocks.get(slot) {
+                changed = true;
+            }
             self.block_changed(slot, before);
         }
         // A block moved under a box replaced whole, or out from under one
@@ -972,6 +974,7 @@ impl Kernel {
                 self.targets_moved(slot);
             }
         }
+        changed
     }
 
     /// What `imply_blocks` would change: each box whose implied block is
@@ -991,17 +994,10 @@ impl Kernel {
         });
         // A terminal or an intrinsic measurement can leave one viewport axis
         // indefinite. On that axis the dialog sizes to its content.
-        let dialog_axis = |length| {
-            if length > 0. {
-                BlockAxis::Fit(length)
-            } else {
-                BlockAxis::Content(0.)
-            }
-        };
-        let dialog_block = HostBlock {
-            tactic: Default::default(),
-            width: dialog_axis(width),
-            height: dialog_axis(height),
+        let dialog_width = if width > 0. {
+            BlockAxis::Fit(width)
+        } else {
+            BlockAxis::Content(0.)
         };
         let mut slots = arena.blocks.implied_slots();
         slots.extend(lifted.iter().filter(|s| arena.blocks.implied(*s).is_none()));
@@ -1018,7 +1014,20 @@ impl Kernel {
                     && arena.cover(slot) != Some(super::HostCover::Whole);
                 let wanted = if arena.props(slot).str(crate::PropId::SemanticTag) == Some("dialog")
                 {
-                    (boxed && dialogs.contains(slot)).then_some(dialog_block)
+                    (boxed && dialogs.contains(slot)).then(|| {
+                        let occupancy =
+                            super::keyboard::modal_dialog_occupancy(arena, slot, (width, height));
+                        let dialog_height = if height > 0. {
+                            BlockAxis::Fit((height - occupancy).max(0.))
+                        } else {
+                            BlockAxis::Content(0.)
+                        };
+                        HostBlock {
+                            tactic: Default::default(),
+                            width: dialog_width,
+                            height: dialog_height,
+                        }
+                    })
                 } else {
                     viewport.filter(|_| boxed && lifted.contains(slot))
                 };

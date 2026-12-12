@@ -18,7 +18,7 @@ impl<D: DataSource + 'static> Placed<D> {
             .entry((k, fetch))
             .or_default()
             .push_back(Stage::Turn(token));
-        let mut request = Request::continuation::<crate::host_work::WorkerTurn>(token);
+        let mut request = Request::source_turn::<crate::host_work::WorkerTurn>(token);
         request.fetch = fetch;
         request.module = instance;
         Ok(Answer::Later(request))
@@ -97,15 +97,33 @@ impl<D: DataSource + 'static> Placed<D> {
         let (fetch, continuation) = request;
         let call_key = key(target, source, args);
         let k = (call_key.clone(), fetch);
+        let turn_reply = envelope::is_turn(&outcome);
+        let stream_message = matches!(outcome, Outcome::Message(_));
         let stage = self.stages.get_mut(&k).and_then(|stages| {
             let pos = match continuation {
                 Some(token) => stages.iter().position(|s| match s {
                     Stage::Turn(t) => *t == token,
                     Stage::Yielded { outer, .. } => *outer == Some(token),
                 })?,
-                None => 0,
+                None if turn_reply => stages
+                    .iter()
+                    .position(|s| matches!(s, Stage::Turn(_)))
+                    .or_else(|| (!stages.is_empty()).then_some(0))?,
+                None => stages
+                    .iter()
+                    .rposition(|s| matches!(s, Stage::Yielded { stream: false, .. }))
+                    .or_else(|| {
+                        stages
+                            .iter()
+                            .position(|s| matches!(s, Stage::Yielded { .. }))
+                    })
+                    .or_else(|| (!stages.is_empty()).then_some(0))?,
             };
-            stages.remove(pos)
+            if stream_message && matches!(stages[pos], Stage::Yielded { stream: true, .. }) {
+                Some(stages[pos])
+            } else {
+                stages.remove(pos)
+            }
         });
         if self.stages.get(&k).is_some_and(VecDeque::is_empty) {
             self.stages.remove(&k);
@@ -212,13 +230,15 @@ impl<D: DataSource + 'static> Placed<D> {
                 _ => unreachable!("a recorded turn"),
             });
         }
-        self.stages
-            .entry((k, request.fetch))
-            .or_default()
-            .push_back(Stage::Yielded {
-                outer: request.continuation,
-                child,
-            });
+        let stages = self.stages.entry((k, request.fetch)).or_default();
+        if request.stream {
+            stages.retain(|s| !matches!(s, Stage::Yielded { stream: true, .. }));
+        }
+        stages.push_back(Stage::Yielded {
+            outer: request.continuation,
+            child,
+            stream: request.stream,
+        });
         Ok(request)
     }
 }

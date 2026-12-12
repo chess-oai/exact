@@ -3,6 +3,7 @@
 //! PostButton's `fill`, `dim` and `pressed` sees each on its look, since a
 //! `:disabled` row beats the node's own base row and `:active` is the host's.
 
+use crate::scratch::copy_tree;
 use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, StyleId};
 use exact_runner::Runner;
@@ -12,21 +13,6 @@ struct Dir(PathBuf);
 impl Drop for Dir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// `from`'s files copied into `to`, its directories (a package's `assets/`)
-/// too.
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let from = entry.unwrap().path();
-        let into = to.join(from.file_name().unwrap());
-        if from.is_dir() {
-            copy_tree(&from, &into);
-        } else {
-            std::fs::copy(&from, into).unwrap();
-        }
     }
 }
 

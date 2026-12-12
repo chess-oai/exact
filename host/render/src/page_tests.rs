@@ -14,6 +14,7 @@ fn a_js_pages_checkpoint_names_its_document_path() {
         let html = body_close_js(
             shell,
             &js,
+            "",
             "0",
             exact_plan::ActivatePolicy::Interaction,
             "",
@@ -60,6 +61,7 @@ fn a_streamed_page_marks_its_scroller_after_the_head() {
             lang: "en".into(),
             dir: "ltr".into(),
             root: "<div></div>".into(),
+            held: String::new(),
             viewport_fit: None,
             interactive_widget: None,
             head: Default::default(),
@@ -78,6 +80,7 @@ fn a_streamed_page_marks_its_scroller_after_the_head() {
         wake: String::new(),
         runtime_form: false,
         chooses_scheme: false,
+        persisted_state: (Vec::new(), Vec::new()),
         drew: false,
     };
     let js = Js::of(shell).unwrap();
@@ -121,15 +124,19 @@ fn a_page_keeps_the_apps_head_entries_after_the_sheet() {
 /// script element: a script before the root (a `host.web.head` entry),
 /// one after it, an `--inline` shell's bundle in the entry's place, or
 /// all of them may spell the root, whole or only its opening tag, and
-/// the page's document and checkpoint still go in the shell's own.
+/// the page's document, the `portal` holder after it, and its checkpoint
+/// still go in the shell's own.
 #[test]
 fn the_shells_places_are_outside_its_scripts() {
     let head = "<script>const r = '<div id=\"exact-root\"></div>';</script>\n";
+    let svg =
+        "<svg><script><![CDATA[const r = '<div id=\"exact-root\"></div>';]]></script></svg>\n";
     let after = "<script>const a = '<div id=\"exact-root\"';</script>\n";
     let external = "<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
     let inline = "<script type=\"module\" data-entry=\"./app.js\">const b = '<div id=\"exact-root\"></div>', c = '<div id=\"exact-root\"';</script>\n";
     for (head, after, entry) in [
         (head, "", external),
+        (svg, "", external),
         ("", after, external),
         (head, after, external),
         ("", "", inline),
@@ -143,6 +150,8 @@ fn the_shells_places_are_outside_its_scripts() {
                 lang: "en".into(),
                 dir: "ltr".into(),
                 root: "<p>PAGE</p>".into(),
+                held: "<div data-exact-portals inert style=\"display:none\"><p>HELD</p></div>"
+                    .into(),
                 viewport_fit: None,
                 interactive_widget: None,
                 head: Default::default(),
@@ -161,6 +170,7 @@ fn the_shells_places_are_outside_its_scripts() {
             wake: String::new(),
             runtime_form: false,
             chooses_scheme: false,
+            persisted_state: (Vec::new(), Vec::new()),
             drew: false,
         };
         let page = head_js(&shell, &js, "en", "ltr", false, false, false)
@@ -172,8 +182,12 @@ fn the_shells_places_are_outside_its_scripts() {
         // for the capture script to load.
         assert!(!page.contains(entry), "{page}");
         assert!(page.contains(" data-entry=\"./app.js\""), "{page}");
+        // The `portal` holder follows the root, as portal.js keeps it.
         let root = page
-            .find("<div id=\"exact-root\"><p>PAGE</p></div>")
+            .find(concat!(
+                "<div id=\"exact-root\"><p>PAGE</p></div>",
+                "<div data-exact-portals inert style=\"display:none\"><p>HELD</p></div>"
+            ))
             .expect(&page);
         let checkpoint = "<script type=\"application/vnd.exact.checkpoint\"";
         assert_eq!(page.matches(checkpoint).count(), 1, "{page}");
@@ -259,4 +273,187 @@ fn a_rendered_page_uses_the_plans_lang_over_the_shells() {
     assert_eq!(lang_attr(""), "en");
     assert_eq!(lang_attr("pt-BR"), "pt-BR");
     assert_eq!(lang_attr("a\"b"), "a&quot;b");
+}
+
+#[test]
+fn wasm_page_emits_exact_state_meta_only_for_persisted_slots() {
+    let shell = concat!(
+        "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n",
+        "<title>Exact</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+        "<!-- Fetched in parallel -->\n",
+        "<link rel=\"preload\" href=\"./app.wasm\" as=\"fetch\" crossorigin>\n",
+        "<link rel=\"modulepreload\" href=\"./navigation.js\">\n",
+        "<style></style>\n<div id=\"exact-root\"></div>\n",
+        "<script type=\"module\" src=\"./glue.js\"></script>\n",
+    );
+    let mut rendered = Rendered {
+        document: exact_web::document::Document {
+            lang: "en".into(),
+            dir: "ltr".into(),
+            root: "<div></div>".into(),
+            held: String::new(),
+            viewport_fit: None,
+            interactive_widget: None,
+            head: Default::default(),
+            route_title: None,
+            keyframes: String::new(),
+            scroll_document: false,
+            hero_image: None,
+            controls: Vec::new(),
+        },
+        head: "<title>App</title><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">".into(),
+        checkpoint: "{}".into(),
+        digest: "0".into(),
+        state: Default::default(),
+        settled: crate::Settled::Complete,
+        activate: exact_plan::ActivatePolicy::Interaction,
+        wake: String::new(),
+        runtime_form: false,
+        chooses_scheme: false,
+        persisted_state: (Vec::new(), Vec::new()),
+        drew: false,
+    };
+    let plain = page(shell, &rendered).unwrap();
+    assert!(!plain.contains("meta name=\"exact-state\""), "{plain}");
+
+    rendered.persisted_state = (vec!["tone".into()], vec!["draft".into()]);
+    let with_state = page(shell, &rendered).unwrap();
+    assert!(
+        with_state.contains(
+            "<meta name=\"exact-state\" content=\"exact.state.\" data-app=\"tone\" data-window=\"draft\">\n"
+        ),
+        "{with_state}"
+    );
+
+    let scoped_shell = shell.replace(
+        "<title>Exact</title>\n",
+        "<meta name=\"exact-state\" content=\"exact.app/com.exact.alpha/state.\">\n<title>Exact</title>\n",
+    );
+    let scoped_state = page(&scoped_shell, &rendered).unwrap();
+    assert!(
+        scoped_state.contains(
+            "<meta name=\"exact-state\" content=\"exact.app/com.exact.alpha/state.\" data-app=\"tone\" data-window=\"draft\">\n"
+        ),
+        "{scoped_state}"
+    );
+    rendered.persisted_state = (Vec::new(), Vec::new());
+    let scoped_plain = page(&scoped_shell, &rendered).unwrap();
+    assert!(
+        !scoped_plain.contains("meta name=\"exact-state\""),
+        "{scoped_plain}"
+    );
+}
+
+#[test]
+fn only_a_page_that_does_not_wait_for_interaction_names_its_webmcp_tools_before_the_capture_script()
+{
+    use exact_plan::ActivatePolicy::{Idle, Inferred, Interaction, Never};
+    let shell = |meta: &str| {
+        format!("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n{meta}<title>App</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{{margin:0}}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n")
+    };
+    let mut rendered = Rendered {
+        document: exact_web::document::Document {
+            lang: "en".into(),
+            dir: "ltr".into(),
+            root: "<div></div>".into(),
+            held: String::new(),
+            viewport_fit: None,
+            interactive_widget: None,
+            head: Default::default(),
+            route_title: None,
+            keyframes: String::new(),
+            scroll_document: false,
+            hero_image: None,
+            controls: Vec::new(),
+        },
+        head: "<title>App</title>".into(),
+        checkpoint: "{}".into(),
+        digest: "0".into(),
+        state: Default::default(),
+        settled: crate::Settled::Complete,
+        activate: Inferred,
+        wake: String::new(),
+        runtime_form: false,
+        chooses_scheme: false,
+        persisted_state: (Vec::new(), Vec::new()),
+        drew: false,
+    };
+    for (meta, activate, named) in [
+        (WEBMCP_META, Inferred, true),
+        (WEBMCP_META, Idle, true),
+        (WEBMCP_META, Never, true),
+        (WEBMCP_META, Interaction, false),
+        ("", Idle, false),
+    ] {
+        rendered.activate = activate;
+        let html = page(&shell(meta), &rendered).unwrap();
+        assert_eq!(
+            html.matches(WEBMCP_META).count(),
+            usize::from(named),
+            "{activate:?}: {html}"
+        );
+        if named {
+            assert!(
+                html.find(WEBMCP_META) < html.find("<script>"),
+                "{activate:?}: {html}"
+            );
+        }
+    }
+    let offering = shell(WEBMCP_META);
+    let js = Js::of(&offering).unwrap();
+    for preload in [true, false] {
+        let head = head_js(&offering, &js, "en", "ltr", preload, false, false);
+        assert_eq!(head.contains(WEBMCP_META), preload, "{head}");
+    }
+}
+
+#[test]
+fn preloads_early_sends_webmcp_head_for_undeclared_route_offering_web_tools() {
+    use exact_plan::ActivatePolicy::{Idle, Interaction};
+    let src = "routes nav\n  home \"/\" render=build\n  quiet \"/quiet\" render=build activate=interaction\ncomponent App\n  state n = 0\n  action ping\n    n = n + 1\n  tool ping writes \"Ping.\" = ping\n  view\n    text \"Hello\"\n";
+    let plain = contract::compile(src).unwrap();
+    assert!(!preloads_early(&plain, "/"));
+    assert!(!preloads_early(&plain, "/quiet"));
+
+    let mut with_tool = plain.clone();
+    with_tool.set_tool_face(0, r#"{"doors":["web"]}"#);
+    assert!(preloads_early(&with_tool, "/"));
+    assert!(!preloads_early(&with_tool, "/quiet"));
+
+    // Offering web tools must still infer `Idle` (not `Inferred`/eager) on the undeclared route.
+    let (policy, wake) = crate::activation(
+        &with_tool,
+        "/",
+        &Default::default(),
+        &Default::default(),
+        false,
+        &Default::default(),
+        true,
+    );
+    assert_eq!(policy, Idle);
+    assert!(wake.is_empty());
+    let (quiet_policy, _) = crate::activation(
+        &with_tool,
+        "/quiet",
+        &Default::default(),
+        &Default::default(),
+        false,
+        &Default::default(),
+        true,
+    );
+    assert_eq!(quiet_policy, Interaction);
+
+    let shell = format!("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n{WEBMCP_META}<title>App</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{{margin:0}}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n");
+    let js = Js::of(&shell).unwrap();
+    let head = head_js(
+        &shell,
+        &js,
+        "en",
+        "ltr",
+        preloads_early(&with_tool, "/"),
+        false,
+        false,
+    );
+    assert!(head.contains(WEBMCP_META), "{head}");
+    assert!(head.contains("modulepreload"), "{head}");
 }

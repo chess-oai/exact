@@ -151,6 +151,9 @@ pub enum PlanError {
     SiteTooDeep {
         table: &'static str,
         row: u32,
+        /// The measured nesting depth when acyclic and over [`crate::MAX_SITE_DEPTH`],
+        /// or `None` when parent/arm links form a cycle.
+        depth: Option<usize>,
     },
     /// A type contains itself; every type-directed walk must end.
     TypeCycle {
@@ -329,10 +332,32 @@ fn fmt_bad_count(
     }
 }
 
+fn fmt_site_too_deep(
+    f: &mut std::fmt::Formatter<'_>,
+    table: &'static str,
+    row: u32,
+    depth: Option<usize>,
+) -> std::fmt::Result {
+    match depth {
+        Some(depth) => {
+            f.write_str("view sites nest ")?;
+            write_grouped(f, depth as u64)?;
+            write!(
+                f,
+                " levels deep (at `{table}` row {row}), over the limit of "
+            )?;
+            write_grouped(f, crate::MAX_SITE_DEPTH as u64)?;
+            f.write_str(" (MAX_SITE_DEPTH)")
+        }
+        None => write!(f, "site parent links form a cycle at `{table}` row {row}"),
+    }
+}
+
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadCount { table, count } => fmt_bad_count(f, table, *count),
+            Self::SiteTooDeep { table, row, depth } => fmt_site_too_deep(f, table, *row, *depth),
             _ => write!(f, "{self:?}"),
         }
     }
@@ -474,6 +499,24 @@ mod tests {
             }
             .to_string(),
             "count 500 exceeds the remaining input bytes"
+        );
+        assert_eq!(
+            PlanError::SiteTooDeep {
+                table: "nodes",
+                row: 256,
+                depth: Some(257),
+            }
+            .to_string(),
+            "view sites nest 257 levels deep (at `nodes` row 256), over the limit of 256 (MAX_SITE_DEPTH)"
+        );
+        assert_eq!(
+            PlanError::SiteTooDeep {
+                table: "regions",
+                row: 4,
+                depth: None,
+            }
+            .to_string(),
+            "site parent links form a cycle at `regions` row 4"
         );
         // Other variants keep their Debug display (host CLIs and tests match variant names).
         assert!(PlanError::WrongSurface {

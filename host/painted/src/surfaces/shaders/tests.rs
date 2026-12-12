@@ -462,3 +462,124 @@ fn disjoint_module_shaders_are_registered_with_their_owner() {
     drop(surfaces);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
+
+#[test]
+fn readback_pixels_size_buffer_by_render_scale_and_invalidate_on_change() {
+    use crate::presenter::PainterChoice;
+
+    let (path, mut compat) = super::super::tests::fixture();
+    let source = path.with_file_name("probe.c");
+    let mut text = std::fs::read_to_string(&source).unwrap();
+    text.push_str(
+        r#"
+static float render_scale_value = 0.5f;
+static uint32_t scaled_readbacks = 0;
+static float last_readback_scale = 0.0f;
+static size_t last_readback_len = 0;
+uint32_t gpu_load(void) { return 0; }
+float gpu_render_scale(uint32_t id) { (void)id; return render_scale_value; }
+void test_set_render_scale(float s) { render_scale_value = s; }
+uint32_t test_scaled_readbacks(void) { return scaled_readbacks; }
+float test_last_readback_scale(void) { return last_readback_scale; }
+size_t test_last_readback_len(void) { return last_readback_len; }
+uint32_t gpu_readback(uint32_t id, float w, float h, float scale, double now, unsigned char *pixels, size_t len) {
+  (void)id; (void)w; (void)h; (void)now;
+  scaled_readbacks++;
+  last_readback_scale = scale;
+  last_readback_len = len;
+  memset(pixels, 0, len);
+  return 0;
+}
+"#,
+    );
+    std::fs::write(&source, text).unwrap();
+    super::super::tests::compile_fixture(&source, &path);
+    compat["embedded"]["gpu"]["sha256"] =
+        super::super::digest::bytes_digest(&std::fs::read(&path).unwrap(), true).into();
+
+    let plan =
+        contract::compile("component App\n  view\n    canvas width=100 height=100\n").unwrap();
+    let (mut p, error) = crate::Presenter::boot_with(
+        &plan.encode(),
+        (),
+        (100., 100.),
+        2.,
+        path.parent().unwrap().into(),
+        PainterChoice::Canvas,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let view = p
+        .host
+        .preorder()
+        .into_iter()
+        .find(|id| p.host.kernel().node(*id).unwrap().node_type == exact_kernel::NodeType::Canvas)
+        .unwrap();
+    let mut abi = Abi::open_path(&path, &compat, "").unwrap();
+    abi.load_device().unwrap();
+    abi.rendered = true;
+    let dirty = unsafe { abi.symbol::<unsafe extern "C" fn(u32)>(b"test_frame_dirty") };
+    let set_scale = unsafe { abi.symbol::<unsafe extern "C" fn(f32)>(b"test_set_render_scale") };
+    let reads = unsafe { abi.symbol::<unsafe extern "C" fn() -> u32>(b"test_scaled_readbacks") };
+    let last_scale =
+        unsafe { abi.symbol::<unsafe extern "C" fn() -> f32>(b"test_last_readback_scale") };
+    let last_len =
+        unsafe { abi.symbol::<unsafe extern "C" fn() -> usize>(b"test_last_readback_len") };
+    unsafe { dirty(0) };
+    p.surfaces.abis.insert(String::new(), abi);
+    p.surfaces.canvases.insert(
+        view,
+        super::super::Canvas {
+            id: 1,
+            name: "scaled".into(),
+            artifact: String::new(),
+            owner: true,
+            performance: false,
+            since: 0,
+            held: Default::default(),
+            restored_controls: None,
+            restore_error: None,
+            restore_input: false,
+            restore_bytes: None,
+            restore_logged: false,
+            uploaded: None,
+        },
+    );
+
+    let mut pixels = p.surfaces.pixels(&mut p.host, 2., Default::default(), None);
+    assert_eq!(
+        (pixels[&view].pixels.width(), pixels[&view].pixels.height()),
+        (100, 100)
+    );
+    assert_eq!(unsafe { last_scale() }, 2.0);
+    assert_eq!(unsafe { last_len() }, 100 * 100 * 4);
+    assert_eq!(unsafe { reads() }, 1);
+
+    // Same render_scale stays rested without a new readback.
+    let kept = pixels[&view].pixels.clone();
+    pixels = p.surfaces.pixels(&mut p.host, 2., pixels, None);
+    assert!(Arc::ptr_eq(&kept, &pixels[&view].pixels));
+    assert_eq!(unsafe { reads() }, 1);
+
+    // Changing render_scale invalidates rested_pixels and resizes the readback buffer.
+    unsafe { set_scale(0.25) };
+    pixels = p.surfaces.pixels(&mut p.host, 2., pixels, None);
+    assert_eq!(
+        (pixels[&view].pixels.width(), pixels[&view].pixels.height()),
+        (50, 50)
+    );
+    assert_eq!(unsafe { last_len() }, 50 * 50 * 4);
+    assert_eq!(unsafe { reads() }, 2);
+
+    // Invalid render_scale falls back to 1.0 (full device size).
+    unsafe { set_scale(0.0) };
+    pixels = p.surfaces.pixels(&mut p.host, 2., pixels, None);
+    assert_eq!(
+        (pixels[&view].pixels.width(), pixels[&view].pixels.height()),
+        (200, 200)
+    );
+    assert_eq!(unsafe { reads() }, 3);
+
+    drop(p);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

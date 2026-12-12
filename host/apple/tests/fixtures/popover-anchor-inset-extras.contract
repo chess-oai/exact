@@ -1,0 +1,130 @@
+// @ref LLP 1021 D2 (#3150) — Apple block-anchor popover lifecycle, inline runs,
+// unanchored fallbacks, dual-inset child layout, and LTR document static origin.
+routes nav
+  home "/"
+    next "/next"
+
+component App
+  state showDisp = false
+  state hasLive = true
+  state hasWord = true
+  state routeInert = false
+  state routeVis = "visible"
+  state routeDisp = "block"
+  state toggles = ""
+  action openNone
+    showPopover("card-unanchored")
+  action openDisp
+    showPopover("card-disp", source="disp-src")
+  action revealDisp
+    showDisp = true
+  action openSelf
+    showPopover("card-self", source="self-inner")
+  action openWord
+    showPopover("card-word", source="w-word")
+  action openScrolledWord
+    showPopover("card-scrolled", source="w-scrolled")
+  action openColWord
+    showPopover("card-col", source="w-col2")
+  action openAuto
+    showPopover("card-auto", source="live-src")
+  action removeLive
+    hasLive = false
+  action removeWord
+    hasWord = false
+  action openRouted
+    showPopover("card-routed", source="route-src")
+  action makeInert
+    routeInert = true
+  action makeHidden
+    routeVis = "hidden"
+  action makeNone
+    routeDisp = "none"
+  action goNext
+    nav = go(nav, "/next")
+  action openDual
+    showPopover("card-dual", source="dual-src")
+  action openNarrow
+    showPopover("card-narrow", source="dual-src")
+  action onToggle(e: ToggleEvent)
+    toggles = `${toggles} ${e.oldState}>${e.newState}`
+  action closeAll
+    hidePopover("card-unanchored")
+    hidePopover("card-disp")
+    hidePopover("card-self")
+    hidePopover("card-word")
+    hidePopover("card-scrolled")
+    hidePopover("card-col")
+    hidePopover("card-auto")
+    hidePopover("card-routed")
+    hidePopover("card-dual")
+    hidePopover("card-narrow")
+  view
+    main height="100%" direction="rtl" navigationKey=`${top(nav).id}` navigationBack="back"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` position="relative" width="100%" height="100%"
+          if e.name == "home"
+            button testId="open-none" press=openNone appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="open-disp" press=openDisp appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="reveal-disp" press=revealDisp appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="open-self" press=openSelf appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="open-word" press=openWord appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="open-scrolled-word" press=openScrolledWord appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="open-col-word" press=openColWord appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="open-auto" press=openAuto appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="remove-live" press=removeLive appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="remove-word" press=removeWord appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="open-routed" press=openRouted appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="make-inert" press=makeInert appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="make-hidden" press=makeHidden appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="make-none" press=makeNone appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="go-next" press=goNext appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="open-dual" press=openDual appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="open-narrow" press=openNarrow appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            button testId="close-all" press=closeAll appearance="none" position="absolute" left=0 top=0 width=1 height=1 padding=0
+            text toggles testId="toggles" position="absolute" left=0 top=0
+            box id="disp-src" testId="disp-src" position="absolute" left=100 top=260 width=40 height=20 display=(showDisp ? "block" : "none")
+            box id="dual-src" testId="dual-src" position="absolute" left=100 top=270 width=40 height=20
+            if hasLive
+              box id="live-src" testId="live-src" position="absolute" left=100 top=260 width=40 height=20
+            box inert=routeInert visibility=routeVis
+              box id="route-src" testId="route-src" position="absolute" left=100 top=260 width=40 height=20 display=routeDisp
+            text testId="para-plain" direction="ltr" position="absolute" left=24 top=140 font-size=20
+              text "Before "
+              if hasWord
+                text "Slowing" id="w-word" testId="w-word"
+              text " after"
+            scroll testId="para-scroll" position="absolute" left=24 top=220 width=320 height=120
+              column width=320
+                box height=260 flex-shrink=0
+                text testId="para-in-scroll" direction="ltr" font-size=20
+                  text "Lead "
+                  text "Deep" id="w-scrolled" testId="w-scrolled"
+                box height=300 flex-shrink=0
+            text testId="para-cols" direction="ltr" position="absolute" left=20 top=360 width=360 height=80 column-count=2 column-gap=20 font-size=16 line-height="24px"
+              text "Line one fills the first column with enough words to push more lines down. "
+              text "Line two keeps filling the first column until the second column begins. "
+              text "Second" id="w-col2" testId="w-col2"
+              text " sits cleanly in the second column."
+          if e.name == "next"
+            text "Next" testId="next-page"
+      column id="card-unanchored" testId="card-unanchored" popover="manual" padding=0 border-width=0 left=14 right=14 top="anchor(bottom)" height=80
+        text "Unanchored"
+      column id="card-disp" testId="card-disp" popover="manual" padding=0 border-width=0 left=14 right=14 top="anchor(bottom)" height=80
+        text "Disp"
+      column id="card-self" testId="card-self" popover="manual" padding=0 border-width=0 left=14 right=14 top="anchor(bottom)" height=80
+        box id="self-inner" width=40 height=20
+      column id="card-word" testId="card-word" popover="manual" padding=0 border-width=0 left=14 right=14 top="anchor(bottom)" height=80 position-try-fallbacks="flip-block"
+        text "Word"
+      column id="card-scrolled" testId="card-scrolled" popover="manual" padding=0 border-width=0 left=14 right=14 top="anchor(bottom)" height=80 position-try-fallbacks="flip-block"
+        text "Scrolled"
+      column id="card-col" testId="card-col" popover="manual" padding=0 border-width=0 left=14 right=14 top="anchor(bottom)" height=80 position-try-fallbacks="flip-block"
+        text "Col"
+      column id="card-auto" testId="card-auto" popover="auto" toggle=onToggle padding=0 border-width=0 left=14 right=14 top="anchor(bottom)" height=80
+        text "Auto"
+      column id="card-routed" testId="card-routed" popover="manual" padding=0 border-width=0 left=14 right=14 top="anchor(bottom)" height=80
+        text "Routed"
+      column id="card-dual" testId="card-dual" popover="manual" padding=0 border-width=0 left=14 right=14 top="anchor(bottom)" bottom=14 justify-content="flex-end"
+        box testId="dual-foot" height=24 flex-shrink=0
+      column id="card-narrow" testId="card-narrow" popover="manual" padding=0 border-width=0 top="anchor(bottom)" width=120 height=40
+        text "Narrow"

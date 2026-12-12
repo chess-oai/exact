@@ -1,7 +1,7 @@
 import { test, expect, spyOn } from 'bun:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { appSwiftPackageGraph, lockSwiftPackages, packageCompiler } from './compose.mjs';
@@ -500,5 +500,21 @@ test('Swift lock discovery skips apps with no Apple platform and passes explicit
     if (savedRoot === undefined) delete process.env.EXACT_ROOT;
     else process.env.EXACT_ROOT = savedRoot;
     rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('lockSwiftPackages removes obsolete Package.resolved when no Swift packages remain', () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-swift-lock-empty-'));
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Bare', app: { id: 'dev.exact.bare', name: 'Bare' }, host: { macos: {} } }));
+    writeFileSync(resolve(dir, 'app.contract'), 'component App\n  view\n    text "hi"\n');
+    const lock = resolve(dir, 'Package.resolved');
+    writeFileSync(lock, JSON.stringify({ version: 3, pins: [{ identity: 'old', location: 'https://example.com/old.git', state: { version: '1.0.0', revision: 'a'.repeat(40) } }] }));
+    const app = { dir, target: resolve(dir, 'target'), manifest: { name: 'Bare', app: { id: 'dev.exact.bare', name: 'Bare' }, host: { macos: {} } } };
+    expect(lockSwiftPackages(app)).toBe(`${lock}: removed (no Swift packages)`);
+    expect(existsSync(lock)).toBe(false);
+    expect(lockSwiftPackages(app)).toBeNull();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

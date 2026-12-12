@@ -24,12 +24,17 @@ extension Presenter {
             hoverLink?.invalidate(); hoverLink = nil
             followLink?.invalidate(); followLink = nil
             scrollRestFollow?.cancel(); scrollRestFollow = nil
+            followWake.cancel()
+            restScheduler.cancel()
             pointerHeld = nil; pointerPath = []; pointerSource = nil; pointerDrag = nil
+            mouseChain.clearPointerDown()
             trackedPointerEvent = nil; trackedCanvas = nil
+            agentPointerWindow = nil; pointerWindow = nil
             pointerOverText = false
-            if textCursorSet {
-                textCursorSet = false
-                if NSCursor.current === NSCursor.iBeam { NSCursor.arrow.set() }
+            svgCursorName = nil
+            if let previous = dynamicCursor {
+                dynamicCursor = nil
+                if NSCursor.current === previous { NSCursor.arrow.set() }
             }
             keyCommand = nil; pressSplitRow = nil; lastWheel = nil; composedChord = nil
             pressClick = nil; nativeClick = nil; pressWindowPoint = nil; pressGivenInput = nil; pressHeld = ""
@@ -62,6 +67,8 @@ extension Presenter {
             registeredDragTypes = []
             planDragTypes = nil
             loggedDropRuleProps.removeAll()
+            dragIndex.reset()
+            decoratedNodeCount = 0; accentNodeCount = 0; symbolNodeCount = 0
             SpringLoadMac.reset(of: self)
             toolbar.reset() // its header's cover goes with `covers.reset()` below, untold
             navigation.reset()
@@ -70,6 +77,7 @@ extension Presenter {
             statusItems.reset()
             blocks.reset()
             ownerTerms.reset()
+            titleBarRegions.reset()
             shortcuts.reset()
             covers.reset()
             segments.reset()
@@ -77,17 +85,19 @@ extension Presenter {
             fieldSelections.reset()
             edited = nil
             session?.canvases.reset()
-            revealing = nil; preparing = nil; teardown.finish()
+            teardown.finish()
 
             for id in Array(leaving.keys) { _ = endExit(id) }
             views.values.forEach { $0.forget() }
             root.subviews.forEach { $0.removeFromSuperview() }
             views.removeAll(); inlineOwners.removeAll(); listViews.removeAll()
             ScrollportBars.reset(in: self)
-            stickies.reset(); fixedOverlay.reset(); tableGrid.reset(); svg?.reset(); boxAnimations.reset(); boxFilters?.reset(); canvas2d.reset(); glassGroups.reset()
+            stickies.reset(); fixedOverlay.reset(); tableGrid.reset(); svgFocus.reset(); svg?.reset(); boxAnimations.reset(); boxFilters?.reset(); canvas2d.reset(); glassGroups.reset()
             popoverEvents.reset(); anchorChanges.reset()
 
+            hoverTransition &+= 1; inlineHoverTransition &+= 1
             hoveredInline = nil
+            hoveredSvg = []; hoveredSvgOwner = nil
             hoveredNodes = []; hovered = nil; lookHovered.removeAll()
             chrome = ChromeIndex()
             AriaCarriers.forget(presenter: self)
@@ -101,10 +111,11 @@ extension Presenter {
             toldModal = nil; shownMenus.removeAll(); landing = VoiceOverLanding(); menusHeldFocus.removeAllObjects()
             tabStart = nil; keyViewBefore.removeAllObjects(); keyViewLoopStale = false; keyViewLoopMode = nil
             renewing.removeAll()
+            hasRenewedLists = false
             drags.reset()
             videoVisibility?.reset()
             selection.reset()
-            visibleText.removeAll(); textNamespace = nil
+            visibleText.removeAll(); textWorkOwed.removeAll(); textWorkNeedsScan = false; textNamespace = nil
             textViewportIndex = nil
             stopPump()
             listTravel.removeAll()
@@ -120,7 +131,9 @@ extension Presenter {
         guard !scrollFitOwed.isEmpty else { return }
         let ids = scrollFitOwed
         scrollFitOwed.removeAll(keepingCapacity: true)
-        for id in ids { views[id]?.fitScroll() }
+        ScrollEnd.whileClamping {
+            for id in ids { views[id]?.fitScroll() }
+        }
     }
 }
 #endif

@@ -23,6 +23,10 @@ pub(crate) struct Within<'a> {
     cells: bool,
     /// Inside an `svg`, not inside its `foreignObject`.
     svg: bool,
+    /// Inside a `<button>` (`button` or `link` with no `href` or `windowKind`,
+    /// `roles::html_button`): HTML allows only phrasing content inside a button,
+    /// so no descendant may receive moved content (D3).
+    button: bool,
     /// Its parent is a route's header, whose children are bar items.
     bar: bool,
     /// Under a `for`: each row is another instance with its own descendants.
@@ -158,7 +162,12 @@ pub(crate) fn receives(tag: &str, attrs: &[Attr], within: &Within<'_>) -> Option
             && exact_kernel::props::plain_box(fixed(PropId::SemanticTag))
             && fixed(PropId::AccessibilityRole).is_none()
     });
-    if !plain || within.svg || within.cells || within.parent.is_some_and(structural_parent) {
+    if !plain
+        || within.svg
+        || within.cells
+        || within.button
+        || within.parent.is_some_and(structural_parent)
+    {
         return Some(false);
     }
     let mut computed = false;
@@ -198,6 +207,10 @@ pub(crate) fn places<'a>(view: &View<'a>) -> Vec<(Visit<'a>, Within<'a>)> {
                     cells: tag == "list" || (within.cells && tag == "section"),
                     bar: tag == "header" && within.route,
                     svg: (within.svg || tag == "svg") && tag != "foreignObject",
+                    button: within.button
+                        || (matches!(tag, "button" | "link")
+                            && attr(attrs, "href").is_none()
+                            && attr(attrs, "windowKind").is_none()),
                     ..within.clone()
                 },
                 None => Within {
@@ -276,7 +289,7 @@ pub(crate) fn check(checked: &Checked<'_>) -> Vec<LowerError> {
         let why = if cycle {
             "is this element or inside it, so moving it there would make a cycle"
         } else if refused {
-            "cannot receive content: a destination is a plain `box`, `view`, `column`, `row`, `spacer`, `main`, `section`, `article`, `aside`, `nav` or `footer` with no `role`, `navigationKey` or `popover`, and not itself a slot of its parent"
+            "cannot receive content: a destination is a plain `box`, `view`, `column`, `row`, `spacer`, `main`, `section`, `article`, `aside`, `nav` or `footer` with no `role`, `navigationKey` or `popover`, not inside a button and not itself a slot of its parent"
         } else {
             continue;
         };

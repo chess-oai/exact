@@ -535,4 +535,66 @@ test('shipped receipts preserve node_modules package paths, keep them distinct f
     }), backslashDir, { env: {} }));
     expect(shipped.build.graph.contractSources).toEqual(['app.contract', 'parts\\row.contract']);
   }
+
+  // A symlinked watch entry outside app.contract's canonical directory relativizes against its own
+  // canonical directory (including a manifest-named watch.source) without leaking builder directories.
+  const stage = scratch('exact-watch-symlink-');
+  const builderMarker = 'CI_BUILDER_WATCH_8f21';
+  const phoneDir = resolve(stage, builderMarker, 'phone');
+  const watchDir = resolve(stage, builderMarker, 'watch');
+  mkdirSync(resolve(watchDir, 'parts'), { recursive: true });
+  mkdirSync(phoneDir, { recursive: true });
+  const phoneEntry = resolve(phoneDir, 'app.contract');
+  const watchEntry = resolve(watchDir, 'watch.contract');
+  const watchPart = resolve(watchDir, 'parts/dial.contract');
+  writeFileSync(phoneEntry, 'component App\n');
+  writeFileSync(watchEntry, 'component Watch\n');
+  writeFileSync(watchPart, 'component Dial\n');
+  symlinkSync(phoneEntry, resolve(stage, 'app.contract'));
+  symlinkSync(watchEntry, resolve(stage, 'watch.contract'));
+  const watchShipped = shippedReceipt(JSON.stringify({
+    platform: 'ios',
+    build: {
+      binary: { sha256: 'abc' },
+      products: [],
+      graph: { contractSources: [phoneEntry], watchContractSources: [watchEntry, watchPart] },
+    },
+  }), stage, { env: {} });
+  expect(watchShipped).not.toContain(builderMarker);
+  expect(JSON.parse(watchShipped).build.graph.watchContractSources).toEqual(['watch.contract', 'parts/dial.contract']);
+
+  const customStage = scratch('exact-watch-custom-');
+  const customWatch = resolve(watchDir, 'wrist.contract');
+  writeFileSync(customWatch, 'component Watch\n');
+  writeFileSync(resolve(customStage, 'app.json'), JSON.stringify({ name: 'W', app: { id: 'com.example.w', name: 'W' }, watch: { source: 'wrist.contract', component: 'Watch' } }));
+  symlinkSync(phoneEntry, resolve(customStage, 'app.contract'));
+  symlinkSync(customWatch, resolve(customStage, 'wrist.contract'));
+  const customShipped = shippedReceipt(JSON.stringify({
+    platform: 'ios',
+    build: { binary: { sha256: 'abc' }, products: [], graph: { contractSources: [phoneEntry], watchContractSources: [customWatch, watchPart] } },
+  }), customStage, { env: {} });
+  expect(customShipped).not.toContain(builderMarker);
+  expect(JSON.parse(customShipped).build.graph.watchContractSources).toEqual(['wrist.contract', 'parts/dial.contract']);
+
+  // On POSIX, an in-app directory named like a Windows drive (`./C:/report.contract`) keeps its
+  // leading `./` so shippedReceipt distinguishes it from a Windows drive path.
+  if (process.platform !== 'win32') {
+    const driveApp = scratch('exact-drive-dir-');
+    const driveSub = resolve(driveApp, 'C:');
+    mkdirSync(driveSub, { recursive: true });
+    const driveMain = resolve(driveApp, 'app.contract');
+    const driveReport = resolve(driveSub, 'report.contract');
+    writeFileSync(driveMain, 'component App\n');
+    writeFileSync(driveReport, 'component Report\n');
+    const driveShipped = JSON.parse(shippedReceipt(JSON.stringify({
+      platform: 'macos',
+      build: { binary: { sha256: 'abc' }, products: [], graph: { contractSources: [driveMain, driveReport] } },
+    }), driveApp, { env: {} }));
+    expect(driveShipped.build.graph.contractSources).toEqual(['app.contract', './C:/report.contract']);
+    const withoutDir = JSON.parse(shippedReceipt(JSON.stringify({
+      platform: 'macos',
+      build: { binary: { sha256: 'abc' }, products: [], graph: { contractSources: ['./C:/report.contract', 'C:/Windows/outside.contract'] } },
+    }), null, { env: {} }));
+    expect(withoutDir.build.graph.contractSources).toEqual(['./C:/report.contract', 'outside.contract']);
+  }
 });

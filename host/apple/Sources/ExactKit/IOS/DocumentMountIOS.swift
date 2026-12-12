@@ -16,6 +16,18 @@ import UIKit
 /// UIKit's focus search as the viewport does. The document covers the session
 /// view, so the page has no bands past its area (`Presenter.pageMargins`).
 package final class DocumentMount: UIView {
+    #if os(tvOS)
+    package override init(frame: CGRect) {
+        super.init(frame: frame)
+        // Empty until `hostDocument(fixed: true)` mounts `root` here; staying hidden
+        // prevents tvOS's focus engine from treating this sibling over `viewport` as
+        // visually occluding every focusable control in the document (#4040).
+        isHidden = true
+    }
+    package required init?(coder: NSCoder) { nil }
+    @available(tvOS 18.0, *)
+    package override var isTransparentFocusItem: Bool { true }
+    #endif
     package override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         let hit = super.hitTest(point, with: event)
         return hit === self ? nil : hit
@@ -40,6 +52,9 @@ extension Presenter {
     package func hostDocument(fixed: Bool) {
         let host: UIView = fixed ? documentMount : viewport
         guard root.superview !== host else { return }
+        #if os(tvOS)
+        documentMount.isHidden = !fixed
+        #endif
         host.addSubview(root)
         viewport.isScrollEnabled = !fixed
         // UIKit can keep the hidden edge effect's container views. The
@@ -52,6 +67,11 @@ extension Presenter {
         // What is drawn over the document, and what hears its touches, moves with it.
         menus.rehostPopovers()
         menus.observeTouches()
+        #if os(tvOS)
+        if let view = session?.view, let window = view.window {
+            UIFocusSystem.focusSystem(for: window)?.requestFocusUpdate(to: view)
+        }
+        #endif
     }
 
     /// The mount in the viewport's place: its transform (the agent's own
@@ -64,6 +84,12 @@ extension Presenter {
         if mount.transform != viewport.transform { mount.transform = viewport.transform }
         if mount.bounds != viewport.bounds { mount.bounds = viewport.bounds }
         if mount.center != viewport.center { mount.center = viewport.center }
+        if fixedOverlay.viewportHolder.superview != nil {
+            placeViewportFixedHolder()
+        }
+    }
+
+    func placeViewportFixedHolder() {
         let fixed = fixedOverlay.viewportHolder, m = pageMargins
         let fixedBounds = CGRect(origin: CGPoint(x: -m.left, y: -m.top), size: viewport.bounds.size)
         if fixed.transform != viewport.transform { fixed.transform = viewport.transform }

@@ -1,11 +1,11 @@
-//! Per-key secret read/write observations and bounds across ABI 18.
+//! Per-key secret read/write observations and bounds across the Rust logic ABI.
 
 use super::*;
 
 #[test]
-fn per_key_read_and_write_observations_cross_abi_18_and_ungranted_writes_are_refused() {
-    assert_eq!(ABI, 18);
-    for old in [16u32, 17u32] {
+fn per_key_read_and_write_observations_cross_abi_and_ungranted_writes_are_refused() {
+    assert_eq!(ABI, 20);
+    for old in [17u32, 18u32, 19u32] {
         let mut frame = header(0).into_vec();
         frame[..4].copy_from_slice(&old.to_le_bytes());
         assert!(matches!(reader(&frame), Err(e) if e == "logic ABI version differs"));
@@ -49,6 +49,7 @@ fn per_key_read_and_write_observations_cross_abi_18_and_ungranted_writes_are_ref
     bad.u8(1); // observed
     bad.u32(0); // topics
     bad.u32(0); // entropy
+    bad.u32(0); // facts
     bad.u32(1); // writes
     bad.string("shared");
     bad.u8(1);
@@ -75,6 +76,7 @@ fn call_reply_rejects_observed_key_counts_over_4096_before_decoding() {
         w.u8(1); // observed
         w.u32(0); // topics
         w.u32(0); // entropy
+        w.u32(0); // facts
         w.u32(0); // writes
         w.u8(0); // unkeyed_read
         w.u32(read_count);

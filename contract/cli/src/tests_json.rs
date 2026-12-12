@@ -18,6 +18,31 @@ fn q(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// One test as JSON: `{"name":…,"steps":[{"op":…}]}`.
+pub fn test_json(t: &TestDecl) -> String {
+    let mut s = String::new();
+    write_test_json(t, &mut s);
+    s
+}
+
+fn write_test_json(t: &TestDecl, s: &mut String) {
+    s.push_str("{\"name\":");
+    q(&t.name, s);
+    if !t.hosts.is_empty() {
+        s.push_str(",\"hosts\":[");
+        for (i, h) in t.hosts.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            q(h, s);
+        }
+        s.push(']');
+    }
+    s.push_str(",\"steps\":");
+    steps_json(&t.steps, s);
+    s.push('}');
+}
+
 /// The tests as JSON for the driver: `[{"name":…,"steps":[{"op":…}]}]`,
 /// written by hand — no serde anywhere in the runtime (LLP 1012).
 pub fn tests_json(tests: &[TestDecl]) -> String {
@@ -26,21 +51,7 @@ pub fn tests_json(tests: &[TestDecl]) -> String {
         if ti > 0 {
             s.push(',');
         }
-        s.push_str("{\"name\":");
-        q(&t.name, &mut s);
-        if !t.hosts.is_empty() {
-            s.push_str(",\"hosts\":[");
-            for (i, h) in t.hosts.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                q(h, &mut s);
-            }
-            s.push(']');
-        }
-        s.push_str(",\"steps\":");
-        steps_json(&t.steps, &mut s);
-        s.push('}');
+        write_test_json(t, &mut s);
     }
     s.push(']');
     s
@@ -533,6 +544,14 @@ fn step_json(step: &Step, s: &mut String) {
                 q(method, s);
             }
         }
+        Step::HoldSource { source, .. } => {
+            s.push_str("{\"op\":\"hold-source\",\"source\":");
+            q(source, s);
+        }
+        Step::ReleaseSource { source, .. } => {
+            s.push_str("{\"op\":\"release-source\",\"source\":");
+            q(source, s);
+        }
         Step::PassSource { source, .. } => {
             s.push_str("{\"op\":\"pass-source\",\"source\":");
             q(source, s);
@@ -708,6 +727,11 @@ fn step_json(step: &Step, s: &mut String) {
             s.push_str("{\"op\":\"expect-disabled\",\"target\":");
             q(target, s);
             s.push_str(&format!(",\"disabled\":{disabled}"));
+        }
+        Step::ExpectOpen { target, open, .. } => {
+            s.push_str("{\"op\":\"expect-open\",\"target\":");
+            q(target, s);
+            s.push_str(&format!(",\"open\":{open}"));
         }
         Step::ExpectSample {
             target,
@@ -1072,8 +1096,17 @@ fn midi_step(step: &contract_syntax::MidiStep, s: &mut String) {
 
 /// The test file's scripts and parsed property lines for the driver.
 pub fn authored_json(tests: &[TestDecl], properties: &[contract_syntax::PropertyDecl]) -> String {
+    format!(
+        "{{\"tests\":{},\"properties\":{}}}",
+        tests_json(tests),
+        properties_json(properties)
+    )
+}
+
+/// Parsed property declarations as a JSON array for the driver.
+pub fn properties_json(properties: &[contract_syntax::PropertyDecl]) -> String {
     use contract_syntax::{PropertyForm as F, PropertyKind as K, PropertyTest as T};
-    let mut s = format!("{{\"tests\":{},\"properties\":[", tests_json(tests));
+    let mut s = String::from("[");
     for (i, p) in properties.iter().enumerate() {
         if i > 0 {
             s.push(',');
@@ -1156,7 +1189,7 @@ pub fn authored_json(tests: &[TestDecl], properties: &[contract_syntax::Property
         }
         s.push_str("]}");
     }
-    s.push_str("]}");
+    s.push(']');
     s
 }
 

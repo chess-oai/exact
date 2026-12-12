@@ -76,6 +76,16 @@ pub(crate) fn aria_word_refusal(
 
 /// A prop's literal value grammar, shared by its refusal and `contract vocab`.
 pub fn accepts(prop: PropId) -> Option<Cow<'static, str>> {
+    if prop == PropId::AccessibilityMultiselectable {
+        return Some(Cow::Borrowed(
+            "a bool, \"true\"/\"false\", or `option<bool>` (`none` leaves the attribute out, `some(b)` writes `b`) on an element with a literal `role` of `listbox`, `tree`, `grid`, `treegrid` or `tablist`",
+        ));
+    }
+    if prop == PropId::AccessibilityReadOnly {
+        return Some(Cow::Borrowed(
+            "a bool, \"true\"/\"false\", or `option<bool>` (`none` leaves the attribute out, `some(b)` writes `b`) on a `select`, a `th`, or an element with a literal `role` of `checkbox`, `columnheader`, `combobox`, `grid`, `gridcell`, `listbox`, `radiogroup`, `rowheader`, `searchbox`, `slider`, `spinbutton`, `switch`, `textbox` or `treegrid` (`input` and `textarea` take HTML's `readonly`)",
+        ));
+    }
     if prop.admits_option_bool() {
         if let Some((_, words)) = crate::values::aria_words(prop) {
             let listed = words
@@ -83,14 +93,19 @@ pub fn accepts(prop: PropId) -> Option<Cow<'static, str>> {
                 .map(|w| format!("\"{w}\""))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let extra = if prop == PropId::AccessibilityChecked {
+                "; literal \"mixed\" is refused on `radio`, `menuitemradio` and `switch`"
+            } else {
+                ""
+            };
             return Some(Cow::Owned(
                 if prop.omits_empty(exact_kernel::NodeType::View) {
                     format!(
-                    "a bool, {listed}, \"\", or `option<bool>` (`none` or `\"\"` leaves the attribute out, `some(b)` writes \"true\" or \"false\")"
+                    "a bool, {listed}, \"\", or `option<bool>` (`none` or `\"\"` leaves the attribute out, `some(b)` writes \"true\" or \"false\"){extra}"
                 )
                 } else {
                     format!(
-                    "a bool, {listed}, or `option<bool>` (`none` leaves the attribute out, `some(b)` writes \"true\" or \"false\")"
+                    "a bool, {listed}, or `option<bool>` (`none` leaves the attribute out, `some(b)` writes \"true\" or \"false\"){extra}"
                 )
                 },
             ));
@@ -101,15 +116,16 @@ pub fn accepts(prop: PropId) -> Option<Cow<'static, str>> {
         ));
     }
     match prop {
-        PropId::AccessibilityPosInSet => Some("a one-based whole number through 2147483647 on an element whose role takes it: a literal `role` of `article`, `comment`, `listitem`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, `option`, `radio`, `row`, `tab` or `treeitem`, an `li`, `article`, `option`, `tr` or `input type=\"radio\"` that writes none, or a `button` without an `href` that writes none inside a literal `role=\"menu\"` (a `link` there, or an item a `portal` moves, writes `role=\"menuitem\"`); not where a `list virtualized=true` numbers a row: its root, or the element its `swipeContent` may name, wherever a `portal` may leave it, when the list's role numbers the role written on that element (or a radio `input`'s, an `article`'s or a menu button's) and not every role the root's `role` may give; web only (native, terminal and watchOS builds refuse it by name)"),
-        PropId::AccessibilitySetSize => Some("a whole number from 0 through 2147483647, or -1 for an unknown size, on the elements `aria-posinset` takes; web only (native, terminal and watchOS builds refuse it by name)"),
-        PropId::AccessibilityRowCount => Some("a whole number from 0 through 2147483647 (ARIA's unknown count, -1, is refused) on a `table` or an element with a literal `role` of `table`, `grid` or `treegrid`; web only (native, terminal and watchOS builds refuse it by name)"),
-        PropId::AccessibilityRowIndex => Some("a one-based whole number through 2147483647 on a `tr` or an element with literal `role=\"row\"`; web only (native, terminal and watchOS builds refuse it by name)"),
+        PropId::AccessibilityRoleDescription => Some("a non-empty string on an element that has a semantic role: an element with a literal `role` other than `none`, `presentation` or `generic`, or a semantic HTML tag (`section` needs `aria-label`, `aria-labelledby` or `title`; a decorative `image` with `alt=\"\"` has no role)"),
+        PropId::AccessibilityPosInSet => Some("a one-based whole number through 2147483647 on an element whose role takes it: a literal `role` of `article`, `comment`, `listitem`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, `option`, `radio`, `row`, `tab` or `treeitem`, an `li`, `article`, `option`, `tr` or `input type=\"radio\"` that writes none, or a `button` without an `href` that writes none inside a literal `role=\"menu\"` (a `link` there, or an item a `portal` moves, writes `role=\"menuitem\"`); not where a `list virtualized=true` numbers a row: its root, or the element its `swipeContent` may name, wherever a `portal` may leave it, when the list's role numbers the role written on that element (or a radio `input`'s, an `article`'s or a menu button's) and not every role the root's `role` may give; reported on the web, Linux, Windows and Android (AppKit and UIKit have no public counterpart; terminal, watchOS and snapshot builds refuse it by name)"),
+        PropId::AccessibilitySetSize => Some("a whole number from 0 through 2147483647, or -1 for an unknown size, on the elements `aria-posinset` takes; reported on the web, Linux, Windows and Android (AppKit and UIKit have no public counterpart; terminal, watchOS and snapshot builds refuse it by name)"),
+        PropId::AccessibilityRowCount => Some("a whole number from 0 through 2147483647 (ARIA's unknown count, -1, is refused) on a `table` or an element with a literal `role` of `table`, `grid` or `treegrid`; reported on a real `table` across the web and graphical native hosts, and web only on a grid built from boxes (native, terminal, watchOS and snapshot builds refuse box-built grids by name)"),
+        PropId::AccessibilityRowIndex => Some("a one-based whole number through 2147483647 on a `tr` or an element with literal `role=\"row\"`; reported on a real `tr` across the web and graphical native hosts, and web only on a box-built `role=\"row\"` (native, terminal, watchOS and snapshot builds refuse box-built rows by name)"),
         PropId::ToolbarPlacement => Some("window (Mac window toolbar), keyboard (keyboard accessory), navigation (Mac item group), or bottom. A row role=\"toolbar\" toolbarPlacement=\"bottom\" must be a direct child of the route's column. Put a scroller with flex=1 and min-height=0 before the row. The compiler refuses two unconditional bottom toolbar rows and warns when an unconditional sibling follows a toolbar. On iOS and iPadOS the source row leaves the page. The route owns its buttons and flexible spaces in the native toolbar, which UIKit includes in the safe area. If several rows are live, UIKit uses the first in document order, omits all source rows and journals one line naming the route. Every other host lays out each live row as written"),
         PropId::NavigationDetent => Some("space-separated large, medium, finite positive point heights, or percentages of the sheet's maximum height above 0% and at most 100%; fit-content alone, as fit-content large, or last after ascending stops below large as a content-height ceiling; otherwise ascending, point heights and percentages (or medium) not mixed, large last"),
         PropId::Target => Some("empty, _blank, _self, _parent or _top (HTML's keywords, in any case), or a window's name, which does not start with _ and is not window-<n> (the agent's label for a window without a name)"),
-        PropId::Popover => Some("\"\" (same as \"auto\"), \"auto\" (light dismiss, Escape closes; hides other open auto popovers and open hints except its ancestors, leaving manual popovers open), \"hint\" (a tooltip: on the web and painted hosts (Linux, Windows, Android), light dismiss and Escape close, and showing it hides other open hints except its ancestors and any auto popovers opened from inside a dismissed hint while leaving independent auto popovers open; a browser without \"hint\" shows it as \"manual\", and Apple hosts currently read \"hint\" as \"auto\"), or \"manual\" (closed only by its own controls or hidePopover)"),
-        PropId::Portal => Some("the `id` of the element it is shown in, after that element's own children (LLP 1013.002): the first element with that id in the app root, which must be a plain box (box, view, column, row, spacer, main, section, article, aside, nav or footer with no role, navigationKey or popover) that its parent lays out; empty, it stays where it is written. With no such element it is alive and not shown. The same element moves, keeping its state; its press, pointer-button and key events bubble through where it is written"),
+        PropId::Popover => Some("\"\" (same as \"auto\"), \"auto\" (light dismiss, Escape closes; hides other open auto popovers and open hints except its ancestors, leaving manual popovers open), \"hint\" (a tooltip: light dismiss and Escape close, and showing it hides other open hints except its ancestors and any auto popovers opened from inside a dismissed hint while leaving independent auto popovers open; a browser without \"hint\" shows it as \"manual\"), or \"manual\" (closed only by its own controls or hidePopover)"),
+        PropId::Portal => Some("the `id` of the element it is shown in, after that element's own children (LLP 1013.002): the first element with that id in the app root, which must be a plain box (box, view, column, row, spacer, main, section, article, aside, nav or footer with no role, navigationKey or popover) that its parent lays out and not inside a button; empty, it stays where it is written. With no such element it is alive and not shown. The same element moves, keeping its state; its press, pointer-button and key events bubble through where it is written"),
         PropId::ParagraphDirs => Some("ltr, rtl or auto, HTML's dir words: written, one word for every line; bound, one per source line in order, separated by white space, a line past the last word taking the last"),
         PropId::TransformDragAxis => Some("both (default: free two-axis pan and pinch), x, or y, on a transformDragFor target; on x or y, pinch is disabled, perpendicular pans yield before recognition, and transformgeometry is optional"),
         PropId::TransformDragBounds => Some("two CSS length-percentages `\"<min> <max>\"` (e.g. `\"0px 320px\"`, `\"-100% 0\"`, `\"0 calc(100% - 64px)\"`) on a transformDragFor target with transformDragAxis \"x\" or \"y\"; percentages resolve against the target's border box along the axis at hold begin"),
@@ -289,6 +305,10 @@ pub const CONTEXTUAL: &[(&str, &str)] = &[
         "`list virtualized=true` with one direct `for`",
     ),
     ("reachend", "`list virtualized=true` with one direct `for`"),
+    (
+        "visiblerangechange",
+        "`list virtualized=true` with one direct `for`",
+    ),
     ("text-transform", "any tag but `input` and `textarea`"),
     (
         "transform",
@@ -346,6 +366,11 @@ pub const CONTEXTUAL: &[(&str, &str)] = &[
 /// The compiler and target emitters share the collection-edge refusal.
 pub fn collection_edge_refusal(event: &str) -> String {
     format!("`{event}` belongs to a virtualized list (LLP 1010): write `list virtualized=true` with one direct `for`. Only a non-empty collection has edges in its geometric window; a plain list lays out all its children and has no collection window to report an edge. For a plain feed or masonry, use the web's `intersect=` on a marker at the end of the content, after the columns (docs/reference.md, \"Intersection visibility\"):\nview intersect=loadMore intersect-margin=\"0px 0px 800px 0px\"\n  height=1")
+}
+
+/// The compiler and target emitters share the `visiblerangechange` refusal.
+pub fn collection_visible_range_refusal() -> &'static str {
+    "`visiblerangechange` reports the half-open `[start, end)` row range intersecting a virtualized list's viewport; write `list virtualized=true` with one direct `for`. A plain list lays out all its children and has no collection window"
 }
 
 /// What `transform` is on a box (LLP 1055.000 D5), printed by `contract
@@ -431,20 +456,47 @@ pub fn tags() -> Vec<(&'static str, Tag)> {
 /// names (`style_names::STYLE_NAMES`, LLP 1081 D8). Attributes consumed
 /// earlier are [`COMPILE_ATTRS`].
 pub fn attrs() -> Vec<(&'static str, AttrTarget)> {
-    // A part's declaration (`::placeholder color`) is no attribute to write:
-    // `contract vocab ::placeholder` and `::backdrop` describe the blocks. Nor is lowering's
-    // own row for `:active`'s `opacity` (LLP 1121 D8).
-    let styles: Vec<&'static str> = crate::style_names::STYLE_NAMES
-        .iter()
-        .map(|(n, ..)| *n)
-        .filter(|n| !n.starts_with("::") && *n != crate::states::PRESS_OPACITY_TO)
-        .collect();
-    sorted(&[ATTR_CANDIDATES, &styles, &crate::transfer::ATTRS].concat())
-        .into_iter()
-        // A retired swipe name is a row for what the plan holds, no attribute to write (LLP 1057.001 §8)
-        .filter(|n| crate::handlers::swipe::retired(n).is_none())
-        .filter_map(|n| tags::attr(n).map(|t| (n, t)))
-        .collect()
+    attrs_slice().to_vec()
+}
+
+/// Cached view of [`attrs`], computed once per process.
+pub(crate) fn attrs_slice() -> &'static [(&'static str, AttrTarget)] {
+    static CACHE: std::sync::OnceLock<Vec<(&'static str, AttrTarget)>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        // A part's declaration (`::placeholder color`) is no attribute to write:
+        // `contract vocab ::placeholder` and `::backdrop` describe the blocks. Nor is lowering's
+        // own row for `:active`'s `opacity` (LLP 1121 D8).
+        let styles: Vec<&'static str> = crate::style_names::STYLE_NAMES
+            .iter()
+            .map(|(n, ..)| *n)
+            .filter(|n| !n.starts_with("::") && *n != crate::states::PRESS_OPACITY_TO)
+            .collect();
+        sorted(&[ATTR_CANDIDATES, &styles, &crate::transfer::ATTRS].concat())
+            .into_iter()
+            // A retired swipe name is a row for what the plan holds, no attribute to write (LLP 1057.001 §8)
+            .filter(|n| crate::handlers::swipe::retired(n).is_none())
+            .filter_map(|n| tags::attr(n).map(|t| (n, t)))
+            .collect()
+    })
+}
+
+/// First CSS longhand attribute name in [`attrs_slice`] that writes only `id`.
+pub(crate) fn style_longhand(id: StyleId) -> Option<&'static str> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<StyleId, &'static str>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        for &(name, ref target) in attrs_slice() {
+            if let AttrTarget::Styles(ids) = target {
+                if ids.len() == 1 {
+                    map.entry(ids[0]).or_insert(name);
+                }
+            }
+        }
+        map
+    })
+    .get(&id)
+    .copied()
 }
 
 /// Every old spelling with the name it became.
@@ -722,5 +774,29 @@ mod tests {
         assert!(HTML_CANDIDATES.contains(&"label"));
         assert_eq!(default(StyleId::PaddingTop), Some("0"));
         assert_eq!(default(StyleId::FlexDirection), Some("row"));
+    }
+
+    #[test]
+    fn cached_attrs_and_style_longhand_match_live_scan() {
+        let live = attrs();
+        assert_eq!(attrs_slice(), live.as_slice());
+        assert_eq!(
+            style_longhand(StyleId::BackgroundColor),
+            Some("background-color")
+        );
+        for (name, target) in &live {
+            if let AttrTarget::Styles(ids) = target {
+                if ids.len() == 1 {
+                    let expected = live.iter().find_map(|(n, t)| {
+                        matches!(t, AttrTarget::Styles(s) if *s == [ids[0]]).then_some(*n)
+                    });
+                    assert_eq!(
+                        style_longhand(ids[0]),
+                        expected,
+                        "style_longhand mismatch for `{name}`"
+                    );
+                }
+            }
+        }
     }
 }

@@ -33,7 +33,7 @@ final class KeysCoverIOSTests: XCTestCase {
             let sample = try XCTUnwrap(sampler.sample)
             let keys = try XCTUnwrap(KeyboardWindow.showing(sample.frame, over: window))
             p.menus.invoke(try XCTUnwrap(p.views[5]))
-            let entry = try XCTUnwrap(p.menus.agentOpen["card"]), pop = try XCTUnwrap(p.views[3])
+            let entry = try XCTUnwrap(p.menus.agentOpen[3]), pop = try XCTUnwrap(p.views[3])
             XCTAssertTrue(pop.convert(pop.bounds, to: nil).intersects(sample.frame), "placed over the keys")
             XCTAssertEqual(keys.alpha, 0, "the keys' window is clear")
             let picture = try XCTUnwrap(entry.layer.subviews.first)
@@ -52,7 +52,7 @@ final class KeysCoverIOSTests: XCTestCase {
             XCTAssertNotEqual((row["cover"] as? [String: Any])?["kind"] as? String, "keyboard", "a card row over the cleared keys is over no keyboard")
             // A touch on their picture is outside the popover: it light-dismisses it
             p.menus.lightDismiss(picture)
-            XCTAssertNil(p.menus.agentOpen["card"], "closed")
+            XCTAssertNil(p.menus.agentOpen[3], "closed")
             XCTAssertEqual(keys.alpha, 1, "closed, the keys show at once")
             XCTAssertNil(picture.superview)
             XCTAssertFalse(KeysCover.takes(picture, at: onKeys))
@@ -83,7 +83,7 @@ final class KeysCoverIOSTests: XCTestCase {
             let point = CGPoint(x: box.maxX < sample.frame.maxX - 30 ? sample.frame.maxX - 20 : sample.frame.minX + 20, y: sample.frame.maxY - 30)
             XCTAssertFalse(box.contains(point))
             XCTAssertEqual(try touch.ask(TouchRunner.aim(point, in: window).merging(["op": "tap"]) { _, new in new })["done"] as? Bool, true)
-            waitFor("the popover closes", cap: 5) { p.menus.agentOpen["card"] == nil }
+            waitFor("the popover closes", cap: 5) { p.menus.agentOpen[3] == nil }
             XCTAssertEqual(keys.alpha, 1)
             XCTAssertEqual(field.text ?? "", "", "no key typed under the picture")
             XCTAssertTrue(field.isFirstResponder)
@@ -98,14 +98,14 @@ final class KeysCoverIOSTests: XCTestCase {
             let sample = try XCTUnwrap(sampler.sample)
             let keys = try XCTUnwrap(KeyboardWindow.showing(sample.frame, over: window))
             p.menus.invoke(try XCTUnwrap(p.views[5]))
-            let layer = try XCTUnwrap(p.menus.agentOpen["card"]?.layer)
+            let layer = try XCTUnwrap(p.menus.agentOpen[3]?.layer)
             XCTAssertEqual(keys.alpha, 0)
             let host = try XCTUnwrap(layer.superview)
             host.isHidden = true
             defer { host.isHidden = false }
             waitFor("the cover lets go", cap: 2) { keys.alpha == 1 }
             XCTAssertFalse(layer.keysCover?.isLaid ?? false)
-            p.menus.drop("card")
+            p.menus.drop(3)
         }
     }
 
@@ -117,7 +117,7 @@ final class KeysCoverIOSTests: XCTestCase {
             let sample = try XCTUnwrap(sampler.sample)
             let keys = try XCTUnwrap(KeyboardWindow.showing(sample.frame, over: window))
             p.menus.invoke(try XCTUnwrap(p.views[5]))
-            let layer = try XCTUnwrap(p.menus.agentOpen["card"]?.layer), pop = try XCTUnwrap(p.views[3])
+            let layer = try XCTUnwrap(p.menus.agentOpen[3]?.layer), pop = try XCTUnwrap(p.views[3])
             XCTAssertEqual(keys.alpha, 0)
             XCTAssertTrue(pop.convert(pop.bounds, to: nil).intersects(sample.frame), "over the keys")
             let other = try XCTUnwrap(Self.field(in: try XCTUnwrap(p.views[6])))
@@ -128,7 +128,7 @@ final class KeysCoverIOSTests: XCTestCase {
             p.menus.rehostPopovers()
             XCTAssertEqual(keys.alpha, 1, "no second cover this opening")
             XCTAssertNil(layer.keysCover)
-            p.menus.drop("card")
+            p.menus.drop(3)
         }
     }
 
@@ -142,7 +142,7 @@ final class KeysCoverIOSTests: XCTestCase {
             XCTAssertEqual(keys.alpha, 0)
             NotificationCenter.default.post(name: UIScene.willDeactivateNotification, object: scene)
             XCTAssertEqual(keys.alpha, 1, "at once")
-            p.menus.drop("card")
+            p.menus.drop(3)
         }
     }
 
@@ -190,7 +190,7 @@ final class KeysCoverIOSTests: XCTestCase {
                 let sample = try XCTUnwrap(sampler.sample)
                 let keys = try XCTUnwrap(KeyboardWindow.showing(sample.frame, over: window))
                 p.menus.invoke(try XCTUnwrap(p.views[5]))
-                let layer = try XCTUnwrap(p.menus.agentOpen["card"]?.layer), pop = try XCTUnwrap(p.views[3])
+                let layer = try XCTUnwrap(p.menus.agentOpen[3]?.layer), pop = try XCTUnwrap(p.views[3])
                 let picture = try XCTUnwrap(layer.subviews.first)
                 XCTAssertEqual(keys.alpha, 0, name)
                 let onKeys = CGPoint(x: sample.frame.maxX - 10, y: sample.frame.maxY - 10)
@@ -202,7 +202,7 @@ final class KeysCoverIOSTests: XCTestCase {
                 XCTAssertTrue(layer.keysSpent, name)
                 XCTAssertFalse(KeysCover.takes(picture, at: onKeys), name)
                 XCTAssertLessThanOrEqual(pop.convert(pop.bounds, to: nil).maxY, sample.frame.minY + 0.5, "\(name): placed again above the keys")
-                p.menus.drop("card")
+                p.menus.drop(3)
             }
         }
     }
@@ -216,12 +216,12 @@ final class KeysCoverIOSTests: XCTestCase {
                 let sample = try XCTUnwrap(sampler.sample)
                 let keys = try XCTUnwrap(KeyboardWindow.showing(sample.frame, over: window))
                 p.menus.invoke(try XCTUnwrap(p.views[5]))
-                let layer = try XCTUnwrap(p.menus.agentOpen["card"]?.layer)
+                let layer = try XCTUnwrap(p.menus.agentOpen[3]?.layer)
                 XCTAssertEqual(keys.alpha, 0, name)
                 p.apply(wireBatch([["op": "props", "id": 3, "set": props]]))
                 waitFor("the cover retires, \(name)", cap: 2) { keys.alpha == 1 }
                 XCTAssertTrue(layer.keysSpent, name)
-                p.menus.drop("card")
+                p.menus.drop(3)
             }
         }
     }
@@ -253,7 +253,7 @@ final class KeysCoverIOSTests: XCTestCase {
             p.keyboardTop = nil
             XCTAssertNil(KeyboardWindow.showing(up.frame, over: window), "no keys while they are down")
             p.menus.invoke(try XCTUnwrap(p.views[5]))
-            let layer = try XCTUnwrap(p.menus.agentOpen["card"]?.layer), pop = try XCTUnwrap(p.views[3])
+            let layer = try XCTUnwrap(p.menus.agentOpen[3]?.layer), pop = try XCTUnwrap(p.views[3])
             XCTAssertTrue(layer.keysSpent, "decided without the keys")
             // The guide is down as the hide begins, so the keys still hide here: iOS 26.5 hides their window and shows
             // it again before it ends the hide
@@ -266,7 +266,7 @@ final class KeysCoverIOSTests: XCTestCase {
             XCTAssertEqual(keys.alpha, 1, "no cover this opening")
             XCTAssertNil(layer.keysCover)
             XCTAssertLessThanOrEqual(pop.convert(pop.bounds, to: nil).maxY, up.frame.minY + 0.5, "above the keys")
-            p.menus.drop("card")
+            p.menus.drop(3)
         }
     }
 
@@ -278,7 +278,7 @@ final class KeysCoverIOSTests: XCTestCase {
             let sample = try XCTUnwrap(sampler.sample)
             let keys = try XCTUnwrap(KeyboardWindow.showing(sample.frame, over: window))
             p.menus.invoke(try XCTUnwrap(p.views[5]))
-            let entry = try XCTUnwrap(p.menus.agentOpen["card"]), pop = try XCTUnwrap(p.views[3])
+            let entry = try XCTUnwrap(p.menus.agentOpen[3]), pop = try XCTUnwrap(p.views[3])
             XCTAssertEqual(keys.alpha, 0)
             p.apply(wireBatch([["op": "props", "id": 3, "set": ["accessibilityRole": "alertdialog"]]]))
             XCTAssertTrue(pop.isHidden, "the confirmation is UIKit's")
@@ -286,7 +286,7 @@ final class KeysCoverIOSTests: XCTestCase {
             p.menus.rehostPopovers()
             XCTAssertTrue(pop.isHidden, "not shown again")
             XCTAssertFalse(p.menus.lifts(entry))
-            p.menus.drop("card")
+            p.menus.drop(3)
         }
     }
 
@@ -297,11 +297,11 @@ final class KeysCoverIOSTests: XCTestCase {
             let sample = try XCTUnwrap(sampler.sample)
             let keys = try XCTUnwrap(KeyboardWindow.showing(sample.frame, over: window))
             p.menus.invoke(try XCTUnwrap(p.views[5]))
-            let entry = try XCTUnwrap(p.menus.agentOpen["card"]), pop = try XCTUnwrap(p.views[3])
+            let entry = try XCTUnwrap(p.menus.agentOpen[3]), pop = try XCTUnwrap(p.views[3])
             XCTAssertLessThanOrEqual(pop.convert(pop.bounds, to: nil).maxY, sample.frame.minY + 0.5, "above the keys")
             XCTAssertEqual(keys.alpha, 1)
             XCTAssertNil(entry.layer.keysCover)
-            p.menus.drop("card")
+            p.menus.drop(3)
         }
     }
 

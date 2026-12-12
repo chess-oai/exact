@@ -4,11 +4,12 @@
 // the driver's layout frames and the message text's line boxes (a DOM Range's rects, grouped by line).
 import { test, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, resolve } from 'node:path';
 import { runTests } from '../../../scripts/agent-test.mjs';
 import { serveBuildTree } from '../serve.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const ROOT = resolve(import.meta.dir, '../../..');
 // Bubbles 220 points wide at most: a short message, two lines whose second is short, a short right-to-left one, whose

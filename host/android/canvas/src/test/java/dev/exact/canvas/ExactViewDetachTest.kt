@@ -300,7 +300,7 @@ class ExactViewDetachTest {
             main.width = 100; main.height = 100
             val identity = intArrayOf(1, 1f.toBits(), 0, 0, 1f.toBits(), 0, 0)
             val tint = IntArray(20).also { for (i in 0..3) it[i * 6] = 1f.toBits() }
-            val filter = intArrayOf(53, 26, 10f.toBits(), 0, 80f.toBits(), 80f.toBits(), 1, 1) + tint
+            val filter = intArrayOf(53, 27, 10f.toBits(), 0, 80f.toBits(), 80f.toBits(), 0, 1, 1) + tint
             fun stream(extra: Boolean): IntBuffer {
                 val marker = intArrayOf(2, android.graphics.Color.BLUE, 40f.toBits(), 35f.toBits(), 8f.toBits(), 8f.toBits()) + IntArray(8)
                 val other = if (extra) intArrayOf(17, 91, 0, 0) else intArrayOf()

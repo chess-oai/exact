@@ -3,12 +3,14 @@ import ObjectiveC
 import UIKit
 import XCTest
 @testable import ExactKit
+@testable import ExactHeavyLeaves
 
-/// While UIKit moves a scroller, by a finger's drag or its fling, Exact runs no display link of its own: UIKit's updates
-/// carry the work the scroll owes. On a ProMotion iPhone a link of the app's raises the display's rate above the one
-/// UIKit's deceleration keeps, and the screen shows frames in which the scroll has not moved. The simulator draws at one
-/// rate and shows no such frame, so this test checks the cause, a link Exact's code resumes or runs during the motion,
-/// wherever in Exact it is made, and that the work the scroll owed is done once it rests.
+/// While UIKit moves a scroller, by a finger's drag or its fling, Exact runs no display link of its own and requests
+/// no UI update: UIKit's updates carry the work the scroll owes. On a ProMotion iPhone a link of the app's raises the
+/// display's rate above the one UIKit's deceleration keeps, and the screen shows frames in which the scroll has not
+/// moved. The simulator draws at one rate and shows no such frame, so this test checks the cause, a link Exact's code
+/// resumes or runs during the motion, wherever in Exact it is made, or an update the scroll's owed work requests, and
+/// that the work the scroll owed is done once it rests.
 final class ScrollClockIOSTests: XCTestCase {
     func testFlingsOwingTextAndRowsRunNoExactDisplayLinkAndFinishTheWorkAtRest() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "a fling reaches UIKit through the scene") }
@@ -40,6 +42,44 @@ final class ScrollClockIOSTests: XCTestCase {
             p.collections.fillPending.isEmpty && fixture.rowsCover(list)
         }
         waitFor("the scroll pump gives up its frames after the list") { !p.scrollPump.asksForFrames }
+
+        let videoList = try fixture.scroller("video-list")
+        let leaves = try XCTUnwrap(p.leaves)
+        let savedSamples = HeavyLeaves.saveSamplesForTests()
+        defer { HeavyLeaves.restoreSamplesForTests(savedSamples) }
+        for _ in 0..<6 { HeavyLeaves.record("video", 1.0) }
+        XCTAssertEqual(try fixture.fling(videoList), [], "Exact's display links while UIKit moved a list with heavy leaves")
+        XCTAssertGreaterThan(videoList.contentOffset.y, videoList.bounds.height, "the fling carries the video list past what it began with")
+        waitFor("the video list's rows cover its port", facts: { "pending \(p.collections.fillPending)" }) {
+            p.collections.fillPending.isEmpty && fixture.rowsCover(videoList, prefix: "vrow-")
+        }
+        let shownVideos = { fixture.videos(in: videoList) }
+        XCTAssertFalse(shownVideos().isEmpty, "the fling lands on rows holding videos")
+        waitFor("visible heavy leaves realize at rest", facts: { "pending \(shownVideos().filter { leaves.isPending($0) }.map(\.id))" }) {
+            shownVideos().allSatisfy { !leaves.isPending($0) } && !FrameClock.shared.wants(leaves)
+        }
+        waitFor("the scroll pump gives up its frames after the video list") { !p.scrollPump.asksForFrames }
+
+        // Caught fling: touch down while decelerating and lift without dragging (no scrollEnded after lift).
+        XCTAssertEqual(try fixture.flingAndCatch(videoList), [], "Exact's display links while catching a video list fling")
+        waitFor("video rows cover port after caught fling", facts: { "pending \(p.collections.fillPending)" }) {
+            p.collections.fillPending.isEmpty && fixture.rowsCover(videoList, prefix: "vrow-")
+        }
+        waitFor("visible heavy leaves realize after caught fling", facts: { "pending \(shownVideos().filter { leaves.isPending($0) }.map(\.id))" }) {
+            shownVideos().allSatisfy { !leaves.isPending($0) } && !FrameClock.shared.wants(leaves)
+        }
+
+        // Animated scroll: ends via scrollViewDidEndScrollingAnimation, not scrollEnded.
+        let targetY = min(videoList.contentSize.height - videoList.bounds.height, videoList.contentOffset.y + videoList.bounds.height * 2.5)
+        videoList.setContentOffset(CGPoint(x: 0, y: targetY), animated: true)
+        waitFor("animated scroll settles", cap: 5) { !videoList.isScrollingMotion && abs(videoList.contentOffset.y - targetY) < 2 }
+        waitFor("video rows cover port after animated scroll", facts: { "pending \(p.collections.fillPending)" }) {
+            p.collections.fillPending.isEmpty && fixture.rowsCover(videoList, prefix: "vrow-")
+        }
+        waitFor("visible heavy leaves realize after animated scroll", facts: { "pending \(shownVideos().filter { leaves.isPending($0) }.map(\.id))" }) {
+            shownVideos().allSatisfy { !leaves.isPending($0) } && !FrameClock.shared.wants(leaves)
+        }
+        waitFor("the scroll pump gives up its frames after animated scroll") { !p.scrollPump.asksForFrames }
     }
 }
 
@@ -64,7 +104,7 @@ private final class Fixture {
         XCTAssertNil(session.boot(plan: plan, size: window.bounds.size).error)
         view.layoutIfNeeded()
         test.waitForActivation(session)
-        test.waitFor("the window receives touches") { Agent.frontRefusal(self.window) == nil }
+        touch.waitForWindow(window)
         test.waitFor("the boot's work settles") { !self.session.presenter.scrollPump.asksForFrames }
     }
 
@@ -80,9 +120,7 @@ private final class Fixture {
         var seen: [String] = []
         let moving = { scroll.isTracking || scroll.isDecelerating }
         links.resumed = { callers in if moving() { seen.append("resumed by \(callers)") } }
-        let steps = scroll.observe(\.contentOffset) { [links] scroll, _ in
-            if moving(), let running = links.running.first { seen.append("\(running) running at y \(Int(scroll.contentOffset.y))") }
-        }
+        let steps = watchSteps(of: scroll, moving: moving) { seen.append($0) }
         defer { steps.invalidate(); links.resumed = nil }
         let start = scroll.convert(CGPoint(x: scroll.bounds.midX, y: scroll.bounds.maxY - 30), to: window)
         var request = try TouchRunner.aim(start, in: window)
@@ -93,16 +131,58 @@ private final class Fixture {
         return seen
     }
 
+    /// Notes each write of `scroll`'s offset made with an Exact display link running, and each step UIKit takes with
+    /// the scroll pump's update link requesting updates. The pump sets its link in each step's scroll callback, which
+    /// UIKit calls before this observer. A write that moves nothing has no callback, and the link is set by the next
+    /// update's end.
+    private func watchSteps(of scroll: UIScrollView, moving: @escaping () -> Bool, note: @escaping (String) -> Void) -> NSKeyValueObservation {
+        let pump = session.presenter.scrollPump
+        return scroll.observe(\.contentOffset, options: [.old, .new]) { [links] scroll, change in
+            let y = Int(scroll.contentOffset.y)
+            if moving(), let running = links.running.first { note("\(running) running at y \(y)") }
+            guard change.oldValue != change.newValue else { return }
+            if scroll.scrollsInUpdates, pump.requestsUpdates { note("updates requested at y \(y)") }
+        }
+    }
+
+    /// Fling `scroll`, land a finger while it is still decelerating, and lift without moving.
+    func flingAndCatch(_ scroll: UIScrollView) throws -> [String] {
+        var seen: [String] = []
+        let moving = { scroll.isTracking || scroll.isDecelerating }
+        links.resumed = { callers in if moving() { seen.append("resumed by \(callers)") } }
+        let steps = watchSteps(of: scroll, moving: moving) { seen.append($0) }
+        defer { steps.invalidate(); links.resumed = nil }
+        let start = scroll.convert(CGPoint(x: scroll.bounds.midX, y: scroll.bounds.maxY - 30), to: window)
+        var request = try TouchRunner.aim(start, in: window)
+        let end = try TouchRunner.aim(CGPoint(x: start.x, y: start.y - min(240, scroll.bounds.height - 60)), in: window)
+        request.merge(["op": "drag", "to": end["point"]!, "screenTo": end["screen"]!, "velocity": 3000.0, "press": 0.05, "hold": 0.0]) { _, new in new }
+        XCTAssertEqual(try touch.ask(request)["done"] as? Bool, true)
+        test.waitFor("scroll enters deceleration", cap: 2) { scroll.isDecelerating }
+        let center = scroll.convert(CGPoint(x: scroll.bounds.midX, y: scroll.bounds.midY), to: window)
+        var tapReq = try TouchRunner.aim(center, in: window)
+        tapReq["op"] = "tap"
+        XCTAssertEqual(try touch.ask(tapReq)["done"] as? Bool, true)
+        test.waitFor("caught fling rests", cap: 5) { !moving() }
+        return seen
+    }
+
     /// The paragraphs within `scroll`'s port.
     func paragraphs(in scroll: UIScrollView) -> [NodeView] {
         session.presenter.textViews.values.filter { $0.window != nil && $0.convert($0.bounds, to: scroll).intersects(scroll.bounds) }
     }
 
+    /// The video leaves within `scroll`'s port.
+    func videos(in scroll: UIScrollView) -> [NodeView] {
+        session.presenter.views.values.filter {
+            ($0.props["testId"] ?? "").hasPrefix("video-") && $0.window != nil && $0.convert($0.bounds, to: scroll).intersects(scroll.bounds)
+        }
+    }
+
     /// Whether the list's built rows leave no gap in `scroll`'s port.
-    func rowsCover(_ scroll: UIScrollView) -> Bool {
+    func rowsCover(_ scroll: UIScrollView, prefix: String = "list-") -> Bool {
         let port = scroll.bounds.inset(by: scroll.adjustedContentInset)
         let spans = session.presenter.views.values
-            .filter { ($0.props["testId"] ?? "").hasPrefix("list-") && $0.window != nil }
+            .filter { ($0.props["testId"] ?? "").hasPrefix(prefix) && $0.window != nil }
             .map { $0.convert($0.bounds, to: scroll) }.filter { $0.intersects(port) }.sorted { $0.minY < $1.minY }
         var reached = port.minY
         for span in spans where span.minY <= reached + 1 { reached = max(reached, span.maxY) }
@@ -163,7 +243,7 @@ private final class ExactLinks {
         }
         guard let caller = callers.first, caller.range(of: #"^\$s\d+Exact"#, options: .regularExpression) != nil else { return }
         links.add(link)
-        resumed?(callers.prefix(3).joined(separator: " ← "))
+        resumed?(callers.prefix(8).joined(separator: " ← "))
     }
 
     private static func symbol(_ address: NSNumber) -> String? {

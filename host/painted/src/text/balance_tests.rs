@@ -128,12 +128,12 @@ fn short_paragraphs_bisect_and_what_blink_leaves_alone_stays_greedy() {
     assert!(near(&lines, &[92.5, 35.73]), "trailing {lines:?}");
 }
 
-// A line separator, which Parley breaks at inside a hard line, ends the
-// balanced lines as a line feed does: the heading before it breaks as it
-// does alone, the text after it breaks greedily at the box's width, and
-// every character is drawn.
+// Only a line feed forces a break in Chrome 157 (#436): U+2028 is a soft
+// break opportunity, so balanced paragraphs balance across it while a line
+// feed ends the balanced lines (the heading before it balances, the text
+// after it breaks greedily, and every character is drawn).
 #[test]
-fn a_line_separator_ends_the_balanced_lines() {
+fn a_line_feed_ends_the_balanced_lines_while_u2028_stays_a_soft_break() {
     let mut engine = engine();
     let glyphs = |engine: &mut TextEngine, spec: &Spec, width: f32| {
         let p = engine.paragraph(spec, Some(width));
@@ -141,7 +141,6 @@ fn a_line_separator_ends_the_balanced_lines() {
         let counts = lines.lines.iter().map(|l| lines.glyphs_of(l).len());
         counts.sum::<usize>()
     };
-    // One line before the separator: nothing to balance, under `pre-wrap`.
     let pre_wrap = |balance| {
         StyleProps::default().with_rows(|rows| {
             rows.white_space = exact_kernel::WhiteSpace::PreWrap;
@@ -150,47 +149,70 @@ fn a_line_separator_ends_the_balanced_lines() {
             }
         })
     };
+    // U+2028 does not force a break: at a wide width it stays on one line, and
+    // at 60px balanced wrapping balances across it rather than breaking at it.
     let short = "a a a a\u{2028}b b";
     let greedy = crate::paint::text_spec(&pre_wrap(false), short);
     let balanced = crate::paint::text_spec(&pre_wrap(true), short);
+    assert_eq!(widths(&mut engine, &greedy, 400.0).0.len(), 1);
     let (lines, ..) = widths(&mut engine, &balanced, 60.0);
-    assert!(near(&lines, &[54.48, 25.41]), "short {lines:?}");
+    assert_eq!(lines.len(), 2, "short {lines:?}");
+    assert!(
+        (lines[0] - lines[1]).abs() < 10.0,
+        "balanced across U+2028: {lines:?}"
+    );
     assert_eq!(
         glyphs(&mut engine, &balanced, 60.0),
         glyphs(&mut engine, &greedy, 60.0)
     );
-    // The heading's three lines are Chrome 157's for it alone.
+    // A line feed ends the balanced lines: the heading's three lines are
+    // Chrome 157's for it alone, and the text after `\n` breaks greedily.
     for (rest, after) in [("xx", &[18.94][..]), ("in live typography", &[47.88, 92.0])] {
-        let text = format!("Seven studies in live typography\u{2028}{rest}");
-        let (greedy, ..) = widths(&mut engine, &spec(&text, false, TextAlign::Left), 130.0);
+        let text = format!("Seven studies in live typography\n{rest}");
+        let (greedy, ..) = widths(
+            &mut engine,
+            &crate::paint::text_spec(&pre_wrap(false), &text),
+            130.0,
+        );
         assert!(
             near(&greedy, &[&[112.08, 47.88, 92.0], after].concat()),
             "greedy {greedy:?}"
         );
-        let (lines, ..) = widths(&mut engine, &spec(&text, true, TextAlign::Left), 130.0);
+        let (lines, ..) = widths(
+            &mut engine,
+            &crate::paint::text_spec(&pre_wrap(true), &text),
+            130.0,
+        );
         assert!(
             near(&lines, &[&[49.45, 77.2, 125.28], after].concat()),
             "{rest}: {lines:?}"
         );
         assert_eq!(
-            glyphs(&mut engine, &spec(&text, true, TextAlign::Left), 130.0),
-            glyphs(&mut engine, &spec(&text, false, TextAlign::Left), 130.0)
+            glyphs(
+                &mut engine,
+                &crate::paint::text_spec(&pre_wrap(true), &text),
+                130.0
+            ),
+            glyphs(
+                &mut engine,
+                &crate::paint::text_spec(&pre_wrap(false), &text),
+                130.0
+            )
         );
     }
     // A tab keeps the scorer out only among the lines to balance: after
-    // the separator the heading still balances, before it the lines stay
-    // greedy.
+    // `\n` the heading still balances, before it the lines stay greedy.
     let heading = |engine: &mut TextEngine, text: &str, balance| {
         let spec = crate::paint::text_spec(&pre_wrap(balance), text);
         widths(engine, &spec, 130.0).0
     };
-    let after = "Seven studies in live typography\u{2028}a\tb";
+    let after = "Seven studies in live typography\na\tb";
     let lines = heading(&mut engine, after, true);
     assert!(
         near(&lines, &[49.45, 77.2, 125.28, 50.84]),
-        "a tab after the separator: {lines:?}"
+        "a tab after LF: {lines:?}"
     );
-    let before = "Seven studies in\tlive typography\u{2028}xx";
+    let before = "Seven studies in\tlive typography\nxx";
     let greedy = heading(&mut engine, before, false);
     assert!(
         near(&greedy, &[112.08, 68.89, 92.0, 18.94]),

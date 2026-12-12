@@ -184,9 +184,28 @@ async function work(_source:string, args:unknown[], store:Store, storage:Storage
     try { await native!.later({op: 'ping'}); return {text: 'resolved'}; }
     catch (e: any) { return {text: [native!.available, sync, e.name, e.message].join('|')}; }
   }
+  // What a bake serving several hosts reads to tell a browser from a native host (__exact_binding.mjs `preconditionNow`).
+  if (op === 'browser-globals') return {text: `${typeof (globalThis as any).document}|${typeof (globalThis as any).WorkerGlobalScope}`};
   if (op === 'native-direct') return {text: String(native!.call({value}).text)}; // no bake branch
   // A package's synchronous form beside the app's own native module (native_later.rs).
   if (op === 'native-extension') return {text: String(native!.call({extension: 'pkg', sync: 'echo', args: {value}}).text)};
+  // Android clipboard write-order sync gate and sequence wake (expo/exact#1588, native_later.rs).
+  if (op === 'clipboard-order') {
+    const res = (globalThis as any).__exact_module_sync({ extension: 'clipboard', sync: 'writeOrder', args: JSON.parse(value) });
+    return { text: JSON.stringify(res) };
+  }
+  if (op === 'sequence-wait') {
+    let release = () => {};
+    const out = await new Promise<string>((resolve) => {
+      release = (globalThis as any).__exact_sequence_watch('clipboard:write', (latest: string) => {
+        if (latest !== value) {
+          release();
+          resolve(`superseded:${latest}`);
+        }
+      });
+    });
+    return { text: out };
+  }
   // The app's own call that only carries an `extension` field stays with its module.
   if (op === 'native-extension-field') return {text: String(native!.call({value, extension: '.txt'}).text)};
   // A number each way across the native seam, read back exactly (native_later.rs).

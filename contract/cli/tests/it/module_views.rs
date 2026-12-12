@@ -317,6 +317,9 @@ fn a_view_only_map_accepts_its_declared_tile_preference() {
             include_str!("../../../../packages/maps/exact.json"),
         )],
     );
+    let graph = contract::source_graph(&app.0.join("app.contract"));
+    assert_eq!(graph.packages.len(), 1);
+    assert_eq!(graph.packages[0].name, "@exact/maps");
     let (mut r, told) = boot(&app);
     assert!(r.plan().modules.is_empty());
     r.bind_extensions(&[], &["maps"]);

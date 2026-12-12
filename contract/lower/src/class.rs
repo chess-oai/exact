@@ -59,10 +59,24 @@ impl Lowerer<'_> {
                     attrs.push(a.clone());
                     continue;
                 }
+                // `outline-offset` belongs to `:focus-visible` only: refuse it with
+                // `lower-state-row` in other states even in an unused `style`.
+                if let Some((state, row)) = state_of(&a.name) {
+                    if row == "outline-offset" && state != "focus-visible" {
+                        let written = Attr {
+                            name: row.to_string(),
+                            ..a.clone()
+                        };
+                        if let Some(e) = crate::states::refusal(state, &written, false) {
+                            self.errors.push(e);
+                            continue;
+                        }
+                    }
+                }
                 attrs.push(a.clone());
                 // A state part's row is checked as the row it is; which rows a
                 // state takes is the fold's (`states`, LLP 1121 D8).
-                let name = state_of(&a.name).map_or(a.name.as_str(), |(_, row)| row);
+                let name = crate::states::row_name(&a.name);
                 // Lowering's own row for `:active`'s opacity (LLP 1121 D8).
                 let name = if name == crate::states::PRESS_OPACITY_TO {
                     ""
@@ -152,31 +166,6 @@ pub(crate) fn rows<'s>(
     style: &dyn Fn(&str) -> Option<&'s [Attr]>,
 ) -> Result<Option<(String, Vec<Attr>)>, LowerError> {
     Ok(expand_rows(attrs, style, false)?.map(|(label, rows, _)| (label, rows)))
-}
-
-/// The declarations that can supply one state row after class folding and
-/// node precedence. Each remaining class arm can supply its own declaration.
-pub(crate) fn state_row_sources<'a>(
-    attrs: &'a [Attr],
-    name: &str,
-    style: &impl Fn(&str) -> Option<&'a [Attr]>,
-) -> Vec<&'a Attr> {
-    let winner = |attrs: &'a [Attr]| attrs.iter().rfind(|a| a.name == name);
-    if let Some(own) = winner(attrs) {
-        return vec![own];
-    }
-    let Some(c) = attrs.iter().find(|a| a.name == "class") else {
-        return Vec::new();
-    };
-    let folded = syntax_class::fold_expr(&c.value);
-    syntax_class::leaves(&folded)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|leaf| match leaf {
-            ClassLeaf::Style(name, _) => style(name).and_then(winner),
-            ClassLeaf::None(_) => None,
-        })
-        .collect()
 }
 
 /// [`rows`], plus the `(name, span)` of every choice row where one style

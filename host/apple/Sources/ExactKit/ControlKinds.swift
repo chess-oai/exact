@@ -241,6 +241,10 @@ package struct ButtonFace: Equatable {
     /// Whether the node is a button at all; the rest is empty when not.
     var button = true
     package var title: String?
+    /// Spoken title when an `aria-hidden` inline run makes it differ from `title` (including `""`).
+    package var spokenTitle: String?
+    /// The spoken title of the button's text face: `spokenTitle` when it differs from `title`, else `title`.
+    package var accessibleTitle: String? { spokenTitle ?? title }
     var subtitle: String?
     var placement: String?
     package var rows = ButtonFaceRows()
@@ -281,6 +285,7 @@ package struct ButtonFace: Equatable {
         guard let o = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { return }
         button = o["button"] as? Bool ?? true
         title = o["title"] as? String
+        spokenTitle = o["spokenTitle"] as? String
         subtitle = o["subtitle"] as? String
         placement = o["placement"] as? String
         rows = ButtonFaceRows(o["rows"] as? [String: Any] ?? [:])

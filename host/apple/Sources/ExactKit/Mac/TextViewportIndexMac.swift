@@ -73,4 +73,82 @@ struct TextViewportIndex {
         return result
     }
 }
+
+extension Presenter {
+    /// Fast path for `refreshVisibleText` when no banded paragraphs or region
+    /// readers exist and only a small set of paragraphs (`textWorkOwed`) may
+    /// need rasterization or band admission. Avoids walking every view in the
+    /// document (`selection.shownParagraphs`) and rebuilding `TextViewportIndex`.
+    /// Returns `nil` to fall back to the full viewport-index pass.
+    func refreshOwedText(limit: Int?, inScrollCallback: Bool) -> Bool? {
+        guard !textWorkNeedsScan, visibleText.isEmpty,
+              session?.text.readerParagraphs.isEmpty != false,
+              textWorkOwed.count <= 24 else { return nil }
+        guard !textWorkOwed.isEmpty else { return false }
+        var live: [NodeView] = []
+        var drop: [UInt32] = []
+        live.reserveCapacity(textWorkOwed.count)
+        for id in textWorkOwed {
+            guard let node = views[id], node.isParagraph, !node.held else { drop.append(id); continue }
+            guard !node.isHiddenOrHasHiddenAncestor else { continue }
+            guard node.needsTextRaster else { drop.append(id); continue }
+            if !node.rastersText && node.readerParagraph == nil && node.textIsSmall && node.canvasAbove == nil && node.hasLayoutBox {
+                drop.append(id)
+                continue
+            }
+            live.append(node)
+        }
+        for id in drop { textWorkOwed.remove(id) }
+        guard !live.isEmpty else { return false }
+        let ranked = TextViewportIndex(live).candidates(reach: Self.textRasterReach)
+        guard !ranked.isEmpty else { return false }
+        let candidates = ranked.map(\.node)
+        let replacementsDeferred = !inScrollCallback && textRasters.replaceVisible(candidates, wait: sliceBudget)
+        var rastersDeferred = false
+        var rasters: [NodeView] = []
+        var bandWaiting: [(CGFloat, NodeView)] = []
+        for (distance, node) in ranked {
+            guard node.needsTextRaster else { textWorkOwed.remove(node.id); continue }
+            if node.rastersText {
+                if textIsVisible(node) {
+                    if inScrollCallback {
+                        node.needsDisplay = true
+                        rastersDeferred = true
+                    } else {
+                        textRasters.ensure(node, urgent: true)
+                        if !node.needsTextRaster { textWorkOwed.remove(node.id) }
+                    }
+                } else {
+                    rasters.append(node)
+                }
+            } else if distance < Self.textBandSlack && node.readerParagraph == nil && !node.textIsSmall {
+                let want = textBand(node, reach: Self.textBandSlack)
+                guard !want.isEmpty else { continue }
+                let shown = textBand(node, reach: 0)
+                if !shown.isEmpty {
+                    visibleText[node.id] = admit(node, after: nil)
+                } else {
+                    bandWaiting.append((want.height * want.width, node))
+                }
+            }
+        }
+        var rasterBudget = limit.map { $0 == 0 ? 0 : Self.textRastersPerSlice } ?? rasters.count
+        for node in rasters {
+            guard rasterBudget > 0 else { rastersDeferred = true; break }
+            if textRasters.ensure(node, urgent: false) {
+                rasterBudget -= 1
+                if !node.needsTextRaster { textWorkOwed.remove(node.id) }
+            }
+        }
+        var left = limit ?? bandWaiting.count
+        var deferred = false
+        bandWaiting.sort { $0.0 > $1.0 }
+        for (_, node) in bandWaiting {
+            guard left > 0 else { deferred = true; break }
+            left -= 1
+            visibleText[node.id] = admit(node, after: nil)
+        }
+        return deferred || rastersDeferred || replacementsDeferred
+    }
+}
 #endif

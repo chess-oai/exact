@@ -54,6 +54,12 @@ pub trait FieldMetrics: Sync {
     /// at `width` pixels; `None` is as long as they are, and a single line
     /// never wraps.
     fn measure(&self, face: &FieldFace, text: &str, width: Option<f32>) -> [f32; 3];
+
+    /// `rangeFrame(id, start, end)` (LLP 1114.007 D7) in the shell's pixels
+    /// for hosted field `id` at `generation`, or `None` when unavailable.
+    fn range_frame(&self, _id: u32, _generation: u32, _start: u32, _end: u32) -> Option<[f32; 4]> {
+        None
+    }
 }
 
 /// A shell that hosts text fields, and its pixels a point.

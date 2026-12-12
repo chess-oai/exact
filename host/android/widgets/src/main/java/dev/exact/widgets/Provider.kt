@@ -50,8 +50,8 @@ open class Provider : AppWidgetProvider() {
         /** The provider's own alarm (D5): render, and refresh when due. */
         const val ACTION_TICK = "dev.exact.widgets.TICK"
 
-        /** The app's request as it leaves the foreground (D5): its store may have changed, a sign-out among the
-         * changes, so the kept timeline is dropped before every placement refreshes. */
+        /** The app's request as it leaves the foreground (D5, #3539): its store may have changed, a sign-out among the
+         * changes, so a kept timeline from an earlier store revision is dropped before every placement refreshes. */
         const val ACTION_APP_REFRESH = "dev.exact.widgets.APP_REFRESH"
 
         internal fun kindOf(context: Context, provider: String): String? = runCatching {

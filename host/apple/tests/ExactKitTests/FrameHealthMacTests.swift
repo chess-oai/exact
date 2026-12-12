@@ -3,6 +3,7 @@ import AppKit
 import XCTest
 import QuartzCore
 @testable import ExactKit
+@testable import ExactFrameHealth
 
 final class FrameHealthMacTests: XCTestCase {
     func testClearKeepsPauseAndTheRequestedRateAndDiscardsRetainedHitches() throws {
@@ -45,7 +46,7 @@ final class FrameHealthMacTests: XCTestCase {
         let session = ExactApp.shared.makeSession(label: "platform-trackpad-replay")
         defer { session.destroy() }
         session.clock = nil
-        let health = session.frameHealth
+        let health = session.health
         _ = health.setAgentCapture("start")
         let before = session.presenter.agentPointer
         let reply = session.agentInstance.tap(["id": 1, "wheel": [0.0, 100.0], "gesture": true])
@@ -149,20 +150,20 @@ final class FrameHealthMacTests: XCTestCase {
         window.contentView = host
         exact.frame = host.bounds; host.addSubview(exact)
         defer { window.close(); session.destroy() }
-        session.frameHealth.macContainer = host
+        session.frameHealthContainer = host
         let before = exact.frame
         exact.toggleFrameHealth(nil)
-        let overlay = try XCTUnwrap(session.frameHealth.desktopOverlay)
+        let overlay = try XCTUnwrap(session.health.desktopOverlay)
         overlay.layoutSubtreeIfNeeded()
         XCTAssertEqual(exact.frame, before)
-        XCTAssertTrue(session.frameHealth.hudVisible)
+        XCTAssertTrue(session.health.hudVisible)
         XCTAssertEqual(overlay.card.layer?.cornerCurve, .continuous, "the card's outline is Apple's continuous curve")
         // A drag past the window's edge carries the card part of the way, and on release it springs back
         overlay.card.moved?(CGPoint(x: -10_000, y: -10_000))
         XCTAssertLessThan(overlay.card.frame.minX, 8)
         XCTAssertGreaterThan(overlay.card.frame.minX, 8 - 640)
         overlay.card.released?(.zero)
-        XCTAssertGreaterThanOrEqual(try XCTUnwrap(session.frameHealth.hudBounds).minX, 8)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(session.health.hudBounds).minX, 8)
         XCTAssertNil(overlay.hitTest(CGPoint(x: 600, y: 400)), "outside the card, clicks reach the app")
         XCTAssertNotNil(overlay.hitTest(CGPoint(x: 100, y: 100)), "the opaque card takes the clicks within its bounds")
         // Details takes the place of the charts at the same size; a second click returns them
@@ -178,8 +179,92 @@ final class FrameHealthMacTests: XCTestCase {
         XCTAssertEqual(item.title, "Frame Health")
         XCTAssertEqual(item.state, .on, "the shown card's item is checked")
         exact.toggleFrameHealth(nil)
-        XCTAssertFalse(session.frameHealth.hudVisible)
+        XCTAssertFalse(session.health.hudVisible)
         XCTAssertTrue(overlay.isHidden)
+    }
+
+    /// A build that links no frame health gives its sessions `NoFrameHealth`, and Develop keeps the item, its title
+    /// dimmed in words, since AppKit lets no one choose a disabled item and the item explains instead
+    func testWithoutTheFamilyDevelopsItemReadsDisabled() {
+        _ = NSApplication.shared
+        let link = FrameHealthLink.make
+        FrameHealthLink.make = nil
+        let session = ExactApp.shared.makeSession(label: "no-frame-health")
+        FrameHealthLink.make = link
+        defer { session.destroy() }
+        XCTAssertTrue(session.frameHealth is NoFrameHealth)
+        let exact = ExactView(session: session), host = NSView()
+        session.frameHealthContainer = host
+        let item = NSMenuItem(title: "Frame Health", action: #selector(ExactView.toggleFrameHealth(_:)), keyEquivalent: "")
+        XCTAssertTrue(exact.validateMenuItem(item))
+        XCTAssertEqual(item.title, "Frame Health Disabled")
+        XCTAssertEqual(item.state, .off)
+    }
+
+    func testLiveCaptureRecordsStreamedCommitsAndStaysInactiveWhenIdle() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "mac-live-stream-commits")
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 320, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let exact = ExactView(session: session)
+        exact.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        window.contentView = exact
+        defer { window.close(); session.destroy() }
+        session.clock = nil
+        session.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "text", "props": ["text": "tick 0"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 240.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 120.0, "h": 24.0],
+        ]))
+        XCTAssertNil(session.frames.link)
+        let health = session.health
+        let started = health.setAgentCapture("start", duration: 10_000)
+        XCTAssertEqual(started["capture"] as? Bool, true)
+        let baseline = health.metrics(cursor: nil, extra: [:])
+        let cursor = try XCTUnwrap(baseline["cursor"] as? [String: Any])
+
+        // An idle session with no commits or animations keeps the display link off and stays inactive.
+        session.apply(wireBatch([]))
+        let idle = health.metrics(cursor: cursor, extra: [:])
+        let idleFrames = try XCTUnwrap(idle["frames"] as? [String: Any])
+        XCTAssertEqual(idle["status"] as? String, "inactive")
+        XCTAssertEqual(idleFrames["callbacks"] as? String, "0")
+        XCTAssertEqual(idleFrames["intervals"] as? String, "0")
+        XCTAssertEqual((idle["work"] as? [String: Any])?["records"] as? String, "0")
+        XCTAssertNil(session.frames.link)
+
+        // Streamed data commits outside the frame loop start the display link and record callbacks,
+        // continuous intervals across empty intermediate ticks, and work records.
+        let period = 1.0 / 60.0
+        var t = CACurrentMediaTime() - 4 * period
+        session.apply(wireBatch([["op": "props", "id": 2, "set": ["text": "tick 1"]]]))
+        XCTAssertNotNil(session.frames.link)
+        session.frames.tick(timestamp: t, targetTimestamp: t + period)
+        // Intermediate refresh tick with no new chunk must keep the link running without resetting the interval run.
+        t += period
+        session.frames.tick(timestamp: t, targetTimestamp: t + period)
+        XCTAssertNotNil(session.frames.link)
+        XCTAssertEqual(health.snapshot().callbacks, 1, "intermediate wait tick must not record an idle callback")
+        // Second and third streamed chunks advance intervals and work records continuously.
+        for step in 2...3 {
+            session.apply(wireBatch([["op": "props", "id": 2, "set": ["text": "tick \(step)"]]]))
+            t += period
+            session.frames.tick(timestamp: t, targetTimestamp: t + period)
+        }
+        let delta = health.metrics(cursor: cursor, extra: [:])
+        let frames = try XCTUnwrap(delta["frames"] as? [String: Any])
+        let work = try XCTUnwrap(delta["work"] as? [String: Any])
+        XCTAssertEqual(frames["callbacks"] as? String, "3")
+        XCTAssertEqual(frames["intervals"] as? String, "2")
+        XCTAssertEqual(work["records"] as? String, "3")
+        XCTAssertEqual(frames["missedFrames"] as? String, "0")
+
+        _ = health.setAgentCapture("stop")
+        XCTAssertNil(session.frames.link)
+        XCTAssertEqual(health.snapshot().running, 0)
     }
 }
 #endif

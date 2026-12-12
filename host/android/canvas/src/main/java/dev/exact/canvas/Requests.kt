@@ -19,7 +19,7 @@ import androidx.core.content.ContextCompat
  * What exact2 asks of the platform, acted on (LLP 1115.001 D5): the one channel out. exact2 queues a request and
  * wakes the reader; whoever holds the host takes the queue ([Native.requests], on exact2's thread) and hands it to
  * the main thread, where [perform] reads it. A request with an answer (the share sheet) is answered later by its id
- * ([Exact.answer]). `host/android/README.md` has the kinds and their words; `host/painted/src/presenter/requests.rs`
+ * ([Exact.answer]). `host/android/REQUESTS.md` has the kinds and their words; `host/painted/src/presenter/requests.rs`
  * writes them.
  *
  * Everything here is the platform's own: an `Intent` for a link, `performHapticFeedback` for a haptic, the system's
@@ -111,7 +111,13 @@ internal class Requests(private val activity: ExactActivity) {
                     }
                     AUTH_END -> Auth.end(words[body])
                     HAPTIC -> haptic(words[body])
-                    COPY -> copy(string(words, body).first)
+                    COPY -> {
+                        val (text, next) = string(words, body)
+                        val order = if (i - next >= 2) {
+                            (words[next].toLong() and 0xffffffffL) or (words[next + 1].toLong() shl 32)
+                        } else 0L
+                        copy(text, order)
+                    }
                     SHARE -> share(id, words, body, i)
                     SHOW_FILE -> showFile(id, words, body)
                     BACK -> back(words[body] != 0)
@@ -248,8 +254,8 @@ internal class Requests(private val activity: ExactActivity) {
     }
 
     /** The clipboard. From Android 13 the system shows what was copied itself. */
-    private fun copy(text: String) {
-        AgentClipboard.copy(activity, appTitle, text)
+    private fun copy(text: String, order: Long = 0L) {
+        AgentClipboard.copy(activity, appTitle, text, order)
         if (log) Log.i(TAG, "copied ${text.length} characters")
     }
 

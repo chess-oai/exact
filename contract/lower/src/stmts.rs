@@ -8,13 +8,60 @@
 //! (LLP 1005 §2).
 
 use crate::{expr, LowerError, Lowerer};
-use contract_syntax::{Expr, Node, Span, Stmt};
-use contract_types::{Ref, Scope, Ty};
+use contract_syntax::{inline::Owner, Expr, Node, Span, Stmt};
+use contract_types::{ComponentTypes, Ref, Scope, Ty};
 use exact_plan::asm::Asm;
 use exact_plan::Opcode;
 use std::collections::BTreeSet;
 
 impl Lowerer<'_> {
+    /// Lower action bodies matching `child` (`false`: root actions before
+    /// `nodes` and `before_view`; `true`: lifted child actions after view
+    /// regions so they share their component's cached derive rows).
+    pub(crate) fn lower_actions(
+        &mut self,
+        ex: &contract_syntax::Expanded,
+        root_types: &ComponentTypes,
+        scope: &Scope,
+        child: bool,
+    ) -> Result<(), LowerError> {
+        for (i, a) in ex.root.actions.iter().enumerate() {
+            if (ex.action_owners[i] != Owner::Root) != child {
+                continue;
+            }
+            let mut inner = scope.clone();
+            inner.push(
+                a.params
+                    .iter()
+                    .enumerate()
+                    .map(|(pi, p)| {
+                        (
+                            p.name.clone(),
+                            Ref::Param(pi as u32),
+                            root_types.actions[i][pi].clone(),
+                        )
+                    })
+                    .collect(),
+            );
+            self.sharing.instance = ex.action_instances[i];
+            self.sharing.arm = match ex.action_owners[i] {
+                Owner::Arm { tag, arm } => self.arm_scopes.get(&(tag, arm)).map(|(id, _)| *id),
+                Owner::Root | Owner::Instance => None,
+            };
+            self.sharing.in_action = true;
+            let mut asm = Asm::new();
+            let mut locals = 0u16;
+            let result = self.block(&mut asm, &a.body, &inner, &mut locals);
+            self.sharing.in_action = false;
+            self.sharing.arm = None;
+            self.sharing.instance = 0;
+            result?;
+            let code = self.b.code(asm);
+            self.b.set_action_body(self.actions[i], code);
+        }
+        Ok(())
+    }
+
     /// The slot a state's or a mutation's name writes.
     pub(crate) fn slot_named(&self, name: &str) -> exact_plan::SlotsId {
         match self
@@ -136,13 +183,6 @@ impl Lowerer<'_> {
                 asm.command(name, flat.len() as u16);
             }
             Stmt::Command { name, args, span } => {
-                // Said beside the rest, not in their place: a design's own
-                // refusal (an axis declared twice) comes first.
-                if name == "setMode" {
-                    if let Err(e) = crate::theme::set_mode_args(args, *span) {
-                        self.push(e);
-                    }
-                }
                 if name == "requestPictureInPicture" && args.len() > 1 {
                     self.picture_ids
                         .get_or_init(|| PictureIds::in_view(&self.root.view))
@@ -166,11 +206,22 @@ impl Lowerer<'_> {
                     return crate::err("lower-scroll-by-host", message, *span);
                 }
                 crate::frames::check_command(&self.root.view, name, args)?;
+                if name == "scrollIntoView" {
+                    crate::collection::check_into_view_list(&self.root.view, args)?;
+                }
                 let iframe = name == "postMessage"
                     && !matches!(args.get(1), Some(Expr::Str(target, _)) if self.canvas_targets.contains(target));
-                let args = expr::command_args(name, args);
-                for arg in &args {
-                    expr::compile_or_none(self, asm, *arg, scope, locals)?;
+                let cmd_args = expr::command_args(name, args);
+                let mut arg_types = Vec::with_capacity(cmd_args.len());
+                for arg in &cmd_args {
+                    arg_types.push(expr::compile_or_none(self, asm, *arg, scope, locals)?);
+                }
+                // Said beside the rest, not in their place: a design's own
+                // refusal (an axis declared twice) comes first.
+                if name == "setMode" {
+                    if let Err(e) = crate::theme::set_mode_args(args, &arg_types, *span) {
+                        self.push(e);
+                    }
                 }
                 // An absent iframe must drop, never enter the canvas's pending queue.
                 if iframe {
@@ -183,7 +234,7 @@ impl Lowerer<'_> {
                     )?;
                 }
                 let name = self.b.str(name);
-                asm.command(name, args.len() as u16 + u16::from(iframe));
+                asm.command(name, cmd_args.len() as u16 + u16::from(iframe));
             }
             Stmt::If {
                 cond,
@@ -191,14 +242,33 @@ impl Lowerer<'_> {
                 otherwise,
                 ..
             } => {
-                expr::compile(self, asm, cond, scope, locals)?;
-                let els = asm.label();
+                // Unwind `else if` and value-`match` chains iteratively so
+                // long chains stay off the call stack.
+                let (mut cond, mut then, mut otherwise) =
+                    (cond, then.as_slice(), otherwise.as_slice());
                 let end = asm.label();
-                asm.jump_if_false(els);
-                self.block(asm, then, scope, locals)?;
-                asm.jump(end);
-                asm.place(els);
-                self.block(asm, otherwise, scope, locals)?;
+                loop {
+                    expr::compile(self, asm, cond, scope, locals)?;
+                    let els = asm.label();
+                    asm.jump_if_false(els);
+                    self.block(asm, then, scope, locals)?;
+                    asm.jump(end);
+                    asm.place(els);
+                    if let [Stmt::If {
+                        cond: next_cond,
+                        then: next_then,
+                        otherwise: next_otherwise,
+                        ..
+                    }] = otherwise
+                    {
+                        cond = next_cond;
+                        then = next_then.as_slice();
+                        otherwise = next_otherwise.as_slice();
+                    } else {
+                        self.block(asm, otherwise, scope, locals)?;
+                        break;
+                    }
+                }
                 asm.place(end);
             }
             Stmt::Match {
@@ -313,7 +383,7 @@ impl<'a> PictureIds<'a> {
             return Ok(());
         };
         if self.videos.contains(target.as_str())
-            && !self.images.iter().any(|id| could_name(id, target))
+            && !self.images.iter().any(|id| names_literal(id, target))
         {
             if let Some(Expr::NamedArg(name, _, at)) =
                 args.iter().find(|arg| matches!(arg, Expr::NamedArg(..)))
@@ -329,7 +399,36 @@ impl<'a> PictureIds<'a> {
     }
 }
 
-fn could_name(id: &Expr, target: &str) -> bool {
+/// Whether an `image`'s `id` expression explicitly names `target`. An unrelated
+/// computed image id (`id=status`, `id=item.id`, ``id=`${name}` ``) must not
+/// shadow a literal `video` id; only an image that explicitly names `target`
+/// (such as a branch sharing that id) defers to the runtime check (#1799).
+fn names_literal(id: &Expr, target: &str) -> bool {
+    use contract_syntax::TemplatePart::Text;
+    match id {
+        Expr::Str(value, _) => value == target,
+        Expr::Template(parts, _) => {
+            parts.iter().all(|p| matches!(p, Text(_))) && {
+                let mut joined = String::new();
+                for p in parts {
+                    if let Text(t) = p {
+                        joined.push_str(t);
+                    }
+                }
+                joined == target
+            }
+        }
+        Expr::Ternary(_, then, otherwise, _) => {
+            names_literal(then, target) || names_literal(otherwise, target)
+        }
+        Expr::Match { some, none, .. } => {
+            names_literal(some, target) || names_literal(none, target)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn could_name(id: &Expr, target: &str) -> bool {
     use contract_syntax::TemplatePart::Text;
     match id {
         Expr::Str(value, _) => value == target,

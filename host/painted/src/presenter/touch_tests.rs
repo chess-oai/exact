@@ -1140,3 +1140,185 @@ fn multi_touch_tracks_siblings_same_node_independent_lifts_and_scroll_cancel() {
     p.pointer_cancel(3.).unwrap();
     assert_eq!(log(&p), " a-d:touch2 a-d:touch3 a-c:touch3 a-c:touch2|0");
 }
+
+fn slot_number(p: &Presenter<()>, slot: &str) -> f64 {
+    match p.host().runner().slot(slot) {
+        Some(exact_plan::Value::Number(n)) => *n,
+        other => panic!("expected number in {slot}, got {other:?}"),
+    }
+}
+
+#[test]
+fn reader_fast_flick_crossing_on_lift_fires_pan_and_panrelease_without_press() {
+    let source = r#"
+component App
+  state moved = 0
+  state released = 0
+  state vx = 0
+  state presses = 0
+  action onPan(dx: number, dy: number)
+    let _ = dy
+    moved = moved + dx
+  action onRelease(velX: number, velY: number)
+    let _ = velY
+    released = released + 1
+    vx = velX
+  action onPress
+    presses = presses + 1
+  view
+    column width=300 height=300 pan=onPan panrelease=onRelease touch-action="pan-y"
+      button testId="btn" width=200 height=150 press=onPress
+        text "Tap"
+      button testId="disabled" disabled=true width=200 height=150 press=onPress
+        text "Disabled"
+"#;
+    let mut p = boot(source);
+    p.set_pointer_kind(PointerKind::Touch);
+    p.reader_touch_with_crossing(0, (40., 60.), "touch", (100., 100.), None)
+        .unwrap();
+    p.reader_touch_with_crossing(1, (120., 62.), "touch", (125., 125.), Some(1))
+        .unwrap();
+    assert!(slot_number(&p, "moved") > 0.);
+    assert_eq!(slot_number(&p, "released"), 1.);
+    assert!(slot_number(&p, "vx") > 500.);
+    assert_eq!(slot_number(&p, "presses"), 0.);
+
+    let mut disabled = boot(source);
+    disabled.set_pointer_kind(PointerKind::Touch);
+    disabled
+        .reader_touch_with_crossing(0, (40., 200.), "touch", (100., 100.), None)
+        .unwrap();
+    disabled
+        .reader_touch_with_crossing(1, (120., 202.), "touch", (125., 125.), Some(1))
+        .unwrap();
+    assert!(slot_number(&disabled, "moved") > 0.);
+    assert_eq!(slot_number(&disabled, "released"), 1.);
+    assert_eq!(slot_number(&disabled, "presses"), 0.);
+
+    let mut tap = boot(source);
+    tap.set_pointer_kind(PointerKind::Touch);
+    tap.reader_touch_with_crossing(0, (40., 60.), "touch", (100., 100.), None)
+        .unwrap();
+    tap.reader_touch_with_crossing(1, (42., 60.), "touch", (120., 120.), Some(0))
+        .unwrap();
+    assert_eq!(slot_number(&tap, "moved"), 0.);
+    assert_eq!(slot_number(&tap, "released"), 0.);
+    assert_eq!(slot_number(&tap, "presses"), 1.);
+}
+
+#[test]
+fn reader_disarm_lift_crossing_blocks_pan_and_press_directly_and_from_history() {
+    let source = r#"
+component App
+  state movedX = 0
+  state movedY = 0
+  state released = 0
+  state presses = 0
+  action onPan(dx: number, dy: number)
+    movedX = movedX + dx
+    movedY = movedY + dy
+  action onRelease(velX: number, velY: number)
+    let _ = velX + velY
+    released = released + 1
+  action onPress
+    presses = presses + 1
+  view
+    column width=300 height=300 pan=onPan panrelease=onRelease touch-action="pan-y"
+      scroll width=300 height=300 overflow-x="hidden"
+        column width=300 height=900
+          button testId="btn" width=200 height=200 press=onPress
+            text "Tap"
+"#;
+    // Direct scroller-owned lift crossing (DISARM = 64) disarms plain press and starts no pan.
+    let mut direct = boot(source);
+    direct.set_pointer_kind(PointerKind::Touch);
+    direct
+        .reader_touch_with_crossing(0, (100., 150.), "touch", (100., 100.), None)
+        .unwrap();
+    direct
+        .reader_touch_with_crossing(1, (102., 60.), "touch", (125., 125.), Some(64))
+        .unwrap();
+    assert_eq!(slot_number(&direct, "movedX"), 0.);
+    assert_eq!(slot_number(&direct, "movedY"), 0.);
+    assert_eq!(slot_number(&direct, "released"), 0.);
+    assert_eq!(slot_number(&direct, "presses"), 0.);
+
+    // Batched lift whose historical sample carried DISARM (action=2, 64) before UP (action=1, 0).
+    let mut batched = boot(source);
+    batched.set_pointer_kind(PointerKind::Touch);
+    batched
+        .reader_touch_with_crossing(0, (100., 150.), "touch", (100., 100.), None)
+        .unwrap();
+    batched
+        .reader_touch_with_crossing(2, (101., 90.), "touch", (112., 112.), Some(64))
+        .unwrap();
+    batched
+        .reader_touch_with_crossing(1, (102., 60.), "touch", (125., 125.), Some(0))
+        .unwrap();
+    assert_eq!(slot_number(&batched, "movedX"), 0.);
+    assert_eq!(slot_number(&batched, "movedY"), 0.);
+    assert_eq!(slot_number(&batched, "released"), 0.);
+    assert_eq!(slot_number(&batched, "presses"), 0.);
+
+    // Plain press under touch-action="none" whose crossing landed in lift history must stay disarmed.
+    let plain_source = r#"
+component App
+  state presses = 0
+  action onPress
+    presses = presses + 1
+  view
+    box width=300 height=200 press=onPress touch-action="none"
+      text "Press"
+"#;
+    let mut plain = boot(plain_source);
+    plain.set_pointer_kind(PointerKind::Touch);
+    plain
+        .reader_touch_with_crossing(0, (40., 100.), "touch", (100., 100.), None)
+        .unwrap();
+    plain
+        .reader_touch_with_crossing(2, (120., 100.), "touch", (112., 112.), Some(1))
+        .unwrap();
+    plain
+        .reader_touch_with_crossing(1, (160., 100.), "touch", (125., 125.), Some(0))
+        .unwrap();
+    assert_eq!(slot_number(&plain, "presses"), 0.);
+
+    // Styled press_activates button inside a vertical scroller must also stay disarmed on DISARM.
+    let styled_source = r#"
+component App
+  state presses = 0
+  action onPress
+    presses = presses + 1
+  view
+    scroll width=300 height=300 overflow-x="hidden"
+      column width=300 height=900
+        button width=200 height=200 -exact-press-opacity=0.5 press=onPress
+          text "Styled"
+"#;
+    let mut styled = boot(styled_source);
+    styled.set_pointer_kind(PointerKind::Touch);
+    styled
+        .reader_touch_with_crossing(0, (100., 150.), "touch", (100., 100.), None)
+        .unwrap();
+    styled
+        .reader_touch_with_crossing(1, (102., 90.), "touch", (125., 125.), Some(64))
+        .unwrap();
+    assert_eq!(slot_number(&styled, "presses"), 0.);
+
+    // An active pan started on an unowned MOVE must still receive its final delta and panrelease on DISARM lift.
+    let mut active = boot(source);
+    active.set_pointer_kind(PointerKind::Touch);
+    active
+        .reader_touch_with_crossing(0, (40., 150.), "touch", (100., 100.), None)
+        .unwrap();
+    active
+        .reader_touch_with_crossing(2, (100., 150.), "touch", (112., 112.), Some(32))
+        .unwrap();
+    active
+        .reader_touch_with_crossing(1, (140., 90.), "touch", (125., 125.), Some(64))
+        .unwrap();
+    assert_eq!(slot_number(&active, "movedX"), 100.);
+    assert_eq!(slot_number(&active, "movedY"), -60.);
+    assert_eq!(slot_number(&active, "released"), 1.);
+    assert_eq!(slot_number(&active, "presses"), 0.);
+}

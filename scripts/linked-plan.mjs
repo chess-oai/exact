@@ -106,7 +106,8 @@ function stripTrustGateExtern(text) {
 
 /** Whether this Apple entry can read a linked plan. Standard TypeScript
  * entries bake with exact-js-bake; Rust build scripts opt in with
- * exact_bake::take_linked and register their own compiled executable.
+ * exact_bake::take_linked (a Rust-data app's generated one through
+ * exact_bake::host::app) and register their own compiled executable.
  * Other scripts and entries declaring their own PLAN/COMPAT still embed.
  * Embedding archives keep their plans, since their caller supplies no
  * linked sections. Widget builds link the plan into their shared framework. */
@@ -114,7 +115,9 @@ export function linkable(app, pkg) {
   const read = (target) => { try { return readFileSync(target.src_path, 'utf8'); } catch { return null; } };
   const script = pkg.targets.find(t => t.kind.includes('custom-build')), entry = pkg.targets.find(t => t.kind.some(k => ['lib', 'rlib', 'staticlib'].includes(k)));
   if (!script || !entry) return false;
-  if (read(script)?.includes('exact_bake::take_linked(')) return !/^(?:pub )?const (?:PLAN|COMPAT):/m.test(read(entry) ?? '');
+  // `bakeOutside` runs the registered Rust baker for an app with data/Cargo.toml, where `exact new --rust` puts it.
+  const rust = read(script) ?? '';
+  if (rust.includes('exact_bake::take_linked(') || (rust.includes('exact_bake::host::app(') && existsSync(resolve(app.dir, 'data/Cargo.toml')))) return !/^(?:pub )?const (?:PLAN|COMPAT):/m.test(read(entry) ?? '');
   if (!existsSync(resolve(app.dir, 'app.ts')) || existsSync(resolve(app.dir, 'data/Cargo.toml'))) return false;
   if (![APPLE_BUILD_SCRIPT, EARLIER_APPLE_BUILD_SCRIPT, appleBuildScript('../../..')].includes(stripTrustGateExtern(read(script)))) return false;
   const source = read(entry) ?? '';
@@ -177,13 +180,15 @@ export function compiledBakeDir(dir, root) {
 /** Where an Apple build for `target` keeps the bake it links. */
 export const linkedBakeDir = (env, platform, target) => resolve(env.EXACT_BAKE_OUTPUT, `${platform}-${target}.baked`);
 
-/** What the bake in `dir` read (its watched paths, those absent and its package directories' entries), or null
+/** What the bake in `dir` read (its watched paths, those absent and its package directories' entries), and the
+ * digest of the Rust baker that made it (`baker`, a build script's executable `take_linked` registered), or null
  * without a readable record. The build that links the bake keeps a copy: the next bake rewrites `inputs.json`
- * before its own build has replaced this one. */
+ * and the registration before its own build has replaced this one. */
 export function linkedInputs(dir) {
   try {
     const {paths, digest, missing = [], watchedDirectories = []} = JSON.parse(readFileSync(resolve(dir, 'inputs.json'), 'utf8'));
-    return [paths, missing, watchedDirectories].every(Array.isArray) ? {paths, missing, watchedDirectories, ...(digest === null ? {unstable:resolve(dir, 'inputs.json')} : {})} : null;
+    let baker = null; try { baker = JSON.parse(readFileSync(resolve(dir, 'rust-baker.json'), 'utf8')).sha256 ?? null; } catch { /* no Rust baker */ }
+    return [paths, missing, watchedDirectories].every(Array.isArray) ? {paths, missing, watchedDirectories, ...(digest === null ? {unstable:resolve(dir, 'inputs.json')} : {}), ...(baker ? {baker} : {})} : null;
   } catch { return null; }
 }
 
@@ -206,7 +211,6 @@ function inputDigests(paths, dir, env, {since = Infinity, known = new Set(), out
   }));
 }
 const digestOf = inputs => [...inputs.values()].includes(null) ? null : createHash('sha256').update(JSON.stringify([...inputs])).digest('hex');
-const inputDigest = (paths, dir, env, options) => digestOf(inputDigests(paths, dir, env, options));
 
 /** The linked plan and its compatibility receipt, plus the Android image's module pair when present. */
 export function linkedBakeBlobs(dir, {android}) {
@@ -258,13 +262,6 @@ function fileClock(dir) {
   try { return statSync(stamp).ctimeMs; } finally { rmSync(stamp, { force: true }); }
 }
 
-/** Whether the linked output and its inputs still match the bake's record. */
-function fresh(record, dir, env, tool, outputs, android, snapshots) {
-  if (record?.version !== 2 || record.tool !== tool || !record.pair || record.pair !== pairOf(dir, android)) return false;
-  if (Object.entries(record.env).some(([name, value]) => (env[name] ?? null) !== value)) return false;
-  return record.digest != null && record.digest === inputDigest(record.paths, dir, env, {outputs, snapshots});
-}
-
 function writeInputs(at, record) {
   writeFileSync(`${at}.${process.pid}.tmp`, JSON.stringify(record));
   renameSync(`${at}.${process.pid}.tmp`, at);
@@ -302,18 +299,21 @@ export function bakeOutside(app, platform, target, env, prepareRust, { cargoArgs
   // one line where the first was, as `contract build` says them (18 of them every euxy build).
   const warn = (warnings) => { for (const line of bakeWarnings(app.name, warnings ?? [])) console.error(line); };
   let record = null; try { record = JSON.parse(readFileSync(at, 'utf8')); } catch { /* none yet */ }
+  const cargoOutput = resolve(dir, 'rust-output.txt');
+  const previousOutput = rust && !record?.paths ? readFileSync(cargoOutput, 'utf8') : '';
+  const watched = record?.paths ?? cargoInputPaths(previousOutput, cwd);
+  const reusable = record?.version === 2 && record.digest != null && record.tool === tool && record.pair && record.pair === pairOf(dir, android)
+    && Object.entries(record.env).every(([name, value]) => (runEnv[name] ?? null) === value);
+  // The scan that detects an edit also supplies the pre-bake digests.
   const snapshots = new Map();
-  if (fresh(record, dir, runEnv, tool, outputs, android, snapshots)) {
+  const before = inputDigests(watched, dir, runEnv, {outputs, snapshots:reusable ? snapshots : undefined});
+  if (reusable && record.digest === digestOf(before)) {
     const watchedDirectories = [...snapshots.values()];
     if (JSON.stringify(watchedDirectories) !== JSON.stringify(record.watchedDirectories)) writeInputs(at, {...record, watchedDirectories});
     warn(record.warnings);
     return dir;
   }
   snapshots.clear();
-  const cargoOutput = resolve(dir, 'rust-output.txt');
-  const previousOutput = rust && !record?.paths ? readFileSync(cargoOutput, 'utf8') : '';
-  const watched = record?.paths ?? cargoInputPaths(previousOutput, cwd);
-  const before = inputDigests(watched, dir, runEnv, {outputs});
   rmSync(at, { force: true });
   const started = Date.now(), since = fileClock(dir);
   const r = spawnSync(executable, args, { cwd, env: runEnv, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -499,7 +499,7 @@ export function recordRustBake(env, outputs = [], workspace) {
     ...(workspace ? {link:androidLinkDigest(output, baker.cwd)} : {}),
     env: Object.fromEntries(said('rerun-if-env-changed').map(name => [name, runEnv[name] ?? null])),
     // Cargo's bootstrap predates this call: never certify inputs changed since its read.
-    paths, digest:inputDigest(paths, dir, runEnv, {since:baker.since ?? baker.started, outputs, snapshots}), missing: paths.filter(path => !existsSync(path)), watchedDirectories:[...snapshots.values()] };
+    paths, digest:digestOf(inputDigests(paths, dir, runEnv, {since:baker.since ?? baker.started, outputs, snapshots})), missing: paths.filter(path => !existsSync(path)), watchedDirectories:[...snapshots.values()] };
   writeInputs(at, record);
 }
 

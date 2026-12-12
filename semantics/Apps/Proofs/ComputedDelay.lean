@@ -556,11 +556,9 @@ private def afterTask (ms : Expr) (gate key : Option Expr := .none)
     | .error _ => false
   directAndCalleeOk && forwardedOk && rootCallOk
 
--- Capture pruning runs only on component instances whose own view or rendered
--- slot fill encloses a non-root computed-delay `after` task
--- (`self_computed_delay_components` + per-instance fill tracking). An unrelated
--- `slot` instance keeps every prop, so a trapping prop refuses its press, while
--- a `slot` instance whose fill encloses `Child` prunes unread props.
+-- Each lifted action captures only the props it reads, whatever its instance
+-- encloses (expo/exact#3935): an unread trapping prop refuses no press, in a
+-- `slot` instance with or without a computed-delay child in its fill.
 #guard
   let trappingMs : Expr :=
     .call "length" [.call "range" [.ternary (.var "trap") (Expr.n (-1)) (Expr.n 25)]]
@@ -595,10 +593,6 @@ private def afterTask (ms : Expr) (gate key : Option Expr := .none)
         states := [{ name := "n", ty := .number, init := Expr.n 0 }],
         actions := [{ name := "hit", params := [], body := [.assign "n" (.binary .add (.var "n") (Expr.n 1))] }],
         tasks := [{ name := "t", kind := .after, ms := .var "ms", action := "hit", gate := .some (.bool true) }] }] }
-  let rendered := Expand.renderedSlots cp
-  let selfHas := Expand.selfComputedDelayComponents cp rendered
-  let selected := ["Child", "Wrap"].all selfHas.contains &&
-    !selfHas.contains "Frame" && !selfHas.contains "Btn" && !selfHas.contains "App"
   let presses := match Expand.expand cp with
     | .ok p =>
       let (c0, o0) := boot p {}
@@ -608,17 +602,10 @@ private def afterTask (ms : Expr) (gate key : Option Expr := .none)
       let (cfDelay, ofDelay) := press "frame-delay"
       let (cw, ow) := press "wrap"
       let (cb, ob) := press "btn"
-      check p && ok o0 && ok o1 && !ok ofPlain && ok ofDelay && ok ow && !ok ob &&
-        numAt cfPlain "count" == 0 && numAt cfDelay "count" == 1 &&
-        numAt cw "count" == 1 && numAt cb "count" == 0
+      check p && ok o0 && ok o1 && ok ofPlain && ok ofDelay && ok ow && ok ob &&
+        [cfPlain, cfDelay, cw, cb].all (numAt · "count" == 1)
     | .error _ => false
-  let rootOnly : CProgram := {
-    cp with
-    root := { cp.root with tasks := [{ name := "rt", kind := .after, ms := .var "count", action := "bump", gate := .some (.bool true) }] },
-    components := cp.components.take 3 }
-  selected && presses &&
-    Expand.selfComputedDelayComponents { cp with components := cp.components.take 3 } rendered == [] &&
-    Expand.selfComputedDelayComponents rootOnly rendered == []
+  presses
 
 -- A child's delay reads only names the child declares (the compiler's `type-unknown-name`
 -- in the child's scope): a parent's `ms` is not the child's. The app's locale and format
@@ -915,7 +902,7 @@ theorem negative_literal_not_wellTyped :
     root := {
       name := "App",
       actions := [{ name := "record", params := [("n", .number)], body := [] }],
-      provides := [("twice", .var "record")],
+      provides := [{ name := "twice", expr := .var "record" }],
       view := [.use 0 "Child" [] []] },
     components := [{
       name := "Child",

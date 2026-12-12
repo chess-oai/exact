@@ -17,6 +17,20 @@ pub trait HostWork {
 }
 
 impl crate::Request {
+    /// Hand off a source turn to its executor.
+    #[doc(hidden)]
+    pub fn source_turn<S: HostWork>(token: u64) -> Self {
+        Self {
+            source_turn: true,
+            ..Self::continuation::<S>(token)
+        }
+    }
+
+    /// A wrapper can also schedule a source turn to resume an asynchronous answer.
+    pub(crate) fn immediate_source_turn(&self) -> bool {
+        self.source_turn && self.due_ms.is_none()
+    }
+
     /// Yield to a host-owned executor without inventing a network URL or
     /// grant, for a source `S` that declares it hands out such work
     /// ([`crate::HostWork`], LLP 1047.001 D12).

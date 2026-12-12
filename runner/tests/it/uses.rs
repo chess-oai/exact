@@ -158,6 +158,11 @@ fn materials_and_backdrop_filter_are_linked_by_use() {
         used("component A\n  view\n    box backdrop-filter=\"blur(4px)\"\n")
             .has(Capability::Backdrop)
     );
+    // @ref LLP 1035.001 D11 — a dialog's `::backdrop` filter, its only one
+    assert!(used(
+        "component A\n  view\n    dialog id=\"d\"\n      ::backdrop\n        backdrop-filter=\"blur(4px)\"\n"
+    )
+    .has(Capability::Backdrop));
 }
 
 #[test]

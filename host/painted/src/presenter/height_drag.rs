@@ -268,7 +268,7 @@ impl<D: DataSource> Presenter<D> {
         if let Some(list) = list {
             if list.list_started {
                 if let Some(port) = self.host.kernel().node_by_key(handle).map(|n| n.id) {
-                    if list.list_last && self.reader.lifting_touch {
+                    if list.list_last && self.reader.lifting_slop.is_some() {
                         self.reader.height_scroll_release = Some((handle, measured.y as f32));
                         self.reader.pending_height_end = Some(handle);
                     } else {

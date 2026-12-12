@@ -12,7 +12,7 @@
 //
 // usage: bun packages/maps/test/map-demo.mjs <web|macos|ios> [--browser chromium|firefox|webkit] [--sim <udid>] [--out <dir>]
 //   (Map Demo built for that host first: host/web/build.mjs map-demo, or host/apple/build.mjs [--ios] map-demo-apple)
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { textOf } from '../../../scripts/agent-test.mjs';
@@ -95,12 +95,16 @@ const platform = host === 'ios' ? ['--touch', 'platform'] : [];
 }
 // 5: no tile source, no web build.
 if (host === 'web') {
-  // Under the checkout, so the copy finds the workspace's `node_modules` and its `@exact/maps`.
+  // Under the checkout (without the in-repo Rust crates, which are not members of a copied workspace),
+  // so the copy finds the workspace's `node_modules` and its `@exact/maps`.
+  mkdirSync(resolve(root, 'target'), { recursive: true });
   const dir = mkdtempSync(resolve(root, 'target/maps-tiles-'));
   try {
     const app = join(dir, 'map-demo');
-    cpSync(resolve(root, 'apps/map-demo'), app, { recursive: true, filter: f => !f.includes('/target') && !f.includes('/.exact') });
-    const manifest = JSON.parse(readFileSync(join(app, 'app.json'), 'utf8'));
+    mkdirSync(app, { recursive: true });
+    copyFileSync(resolve(root, 'apps/map-demo/app.contract'), join(app, 'app.contract'));
+    const manifest = JSON.parse(readFileSync(resolve(root, 'apps/map-demo/app.json'), 'utf8'));
+    delete manifest.rust;
     delete manifest.packages['@exact/maps'].web.tiles;
     writeFileSync(join(app, 'app.json'), JSON.stringify(manifest, null, 2));
     const r = spawnSync('bun', ['host/web/build.mjs', 'map-demo', '--render', 'none'], { cwd: root, encoding: 'utf8', env: { ...process.env, EXACT_APP_DIR: app }, maxBuffer: 1 << 26 });

@@ -347,12 +347,13 @@ async function readImage(sqlite, appId, path, id, sizeOnly, maxBytes, range = nu
     };
     const closed = readClosed().catch(async error => {
       // A worker from before filesystem snapshots holds only the path lock.
-      // Let its connection close, then try the same pool under its lock.
+      // Let its connection close, or retry once if it released before locks.query().
       const { held } = await navigator.locks.query();
       if (!['NoModificationAllowedError', 'InvalidStateError'].includes(error.name)
-          || !held.some(lock => lock.name === pathLock(appId, path))
           || held.some(lock => lock.name === databaseLock(appId, path))) throw error;
-      await navigator.locks.request(pathLock(appId, path), { mode: 'shared', signal: abort.signal }, () => {});
+      if (held.some(lock => lock.name === pathLock(appId, path))) {
+        await navigator.locks.request(pathLock(appId, path), { mode: 'shared', signal: abort.signal }, () => {});
+      }
       return readClosed();
     });
     request();

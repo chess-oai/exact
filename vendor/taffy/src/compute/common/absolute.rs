@@ -18,7 +18,10 @@
 use crate::compute::common::sizing_keyword::resolve_absolute_sizing_keywords;
 use crate::compute::ratio::{floors_height, Ratio};
 use crate::geometry::{AbsoluteAxis, Line, Point, Rect, Size};
-use crate::style::{AvailableSpace, BoxSizing, CalcHandle, CoreStyle, Dimension, Direction, Overflow};
+use crate::style::{
+    AlignItemsKeyword, AlignSelf, AlignmentSafety, AvailableSpace, BoxSizing, CalcHandle, CoreStyle, Dimension,
+    Direction, Overflow,
+};
 use crate::style_helpers::TaffyMaxContent;
 #[cfg(feature = "content_size")]
 use crate::compute::common::scrollable_overflow::{
@@ -68,6 +71,10 @@ struct AbsoluteBox {
     contain: crate::style::Contain,
     /// `scrollbar-width`.
     scrollbar_width: f32,
+    /// EXACT PATCH 101: self-alignment and own direction for out-of-flow sizing and placement.
+    align_self: Option<AlignSelf>,
+    justify_self: Option<AlignSelf>,
+    direction: Direction,
 }
 
 /// Where the solver put a box: its border box in the container's coordinates,
@@ -211,6 +218,7 @@ impl AbsolutePass {
                 parent_size: self.area_size,
                 reversed: self.reversed,
                 padding: Rect::ZERO,
+                inflow: Default::default(),
             };
             compute_scrollable_overflow_contribution(
                 location,
@@ -302,6 +310,9 @@ impl AbsoluteBox {
             #[cfg(feature = "content_size")]
             contain: style.contain(),
             scrollbar_width: style.scrollbar_width(),
+            align_self: style.absolute_align_self(),
+            justify_self: style.absolute_justify_self(),
+            direction: style.direction(),
         })
     }
 
@@ -377,10 +388,23 @@ impl AbsoluteBox {
             width: self.size_style.width,
             height: if ratio_height { Dimension::auto() } else { self.size_style.height },
         };
+        // EXACT PATCH 101: explicit self-alignment between both insets opts out of
+        // implicit stretch for non-`stretch` keywords and forces stretch for `stretch`
+        // (CSS Position 3 §5.1).
+        let explicit_align = |a: Option<AlignSelf>| a.filter(|a| a.keyword != AlignItemsKeyword::Normal);
+        let align_x = explicit_align(self.justify_self);
+        let align_y = explicit_align(self.align_self);
+        let stretch_x = align_x.is_some_and(|a| a.keyword == AlignItemsKeyword::Stretch);
+        let stretch_y = align_y.is_some_and(|a| a.keyword == AlignItemsKeyword::Stretch);
         let between_insets = Size {
-            width: (!self.is_replaced && inset.left.is_some() && inset.right.is_some()).then_some(inset_space.width),
-            height: (!self.is_replaced && !ratio_height && inset.top.is_some() && inset.bottom.is_some())
-                .then_some(inset_space.height),
+            width: (inset.left.is_some()
+                && inset.right.is_some()
+                && (stretch_x || (align_x.is_none() && !self.is_replaced)))
+            .then_some(inset_space.width),
+            height: (inset.top.is_some()
+                && inset.bottom.is_some()
+                && (stretch_y || (align_y.is_none() && !self.is_replaced && !ratio_height)))
+            .then_some(inset_space.height),
         };
         let parent_size = area_size.map(Some);
         // EXACT PATCH 78: keyword bounds, which resolve to none as lengths; `fit-content`
@@ -412,6 +436,12 @@ impl AbsoluteBox {
             self.min_size.width = Some(min).maybe_max(self.min_size.width);
         }
         let mut given = self.size;
+        if stretch_x && inset.left.is_some() && inset.right.is_some() && size_style.width.is_auto() {
+            given.width = Some(stretch_size.width);
+        }
+        if stretch_y && inset.top.is_some() && inset.bottom.is_some() && self.size_style.height.is_auto() {
+            given.height = Some(stretch_size.height);
+        }
         if size_style.width.is_sizing_keyword() || size_style.height.is_sizing_keyword() {
             resolve_absolute_sizing_keywords(
                 tree,
@@ -541,6 +571,8 @@ impl AbsoluteBox {
             Line { start: margin.left, end: margin.right },
             true,
             direction.is_rtl(),
+            self.direction.is_rtl(),
+            align_x,
         );
         let y = solve_axis(
             area_size.height,
@@ -549,6 +581,8 @@ impl AbsoluteBox {
             Line { start: margin.top, end: margin.bottom },
             false,
             false,
+            false,
+            align_y,
         );
         let static_position =
             if x.is_none() || y.is_none() { static_position(final_size, non_auto_margin) } else { Point::ZERO };
@@ -587,9 +621,10 @@ impl AbsoluteBox {
     }
 }
 
-/// One axis of CSS 2.1 §10.3.7 / §10.6.4 for a box whose size is known: its
-/// offset from the containing block's start edge and its used margins, or
-/// `None` when neither inset is set (the static position).
+/// One axis of CSS 2.1 §10.3.7 / §10.6.4 and CSS Position 3 §4.1 / §4.4 for a
+/// box whose size is known: its offset from the containing block's start edge
+/// and its used margins, or `None` when neither inset is set (the static position).
+#[allow(clippy::too_many_arguments)]
 fn solve_axis(
     area: f32,
     inset: Line<Option<f32>>,
@@ -597,6 +632,8 @@ fn solve_axis(
     margin: Line<Option<f32>>,
     inline: bool,
     rtl: bool,
+    child_rtl: bool,
+    alignment: Option<AlignSelf>,
 ) -> Option<(f32, Line<f32>)> {
     let non_auto = Line { start: margin.start.unwrap_or(0.0), end: margin.end.unwrap_or(0.0) };
     match (inset.start, inset.end) {
@@ -604,7 +641,13 @@ fn solve_axis(
             // EXACT PATCH 86: an inset-modified containing block is never negative: the
             // inset that gives way is reduced to bring it to zero (CSS Position 3 §4.1),
             // so the auto margins share only what the box itself leaves of it.
-            let free_space = (area - start - end).max(0.0) - size - non_auto.start - non_auto.end;
+            let (imcb_lo, imcb_hi) = if rtl {
+                let hi = area - end;
+                (start.min(hi), hi)
+            } else {
+                (start, (area - end).max(start))
+            };
+            let free_space = (imcb_hi - imcb_lo) - size - non_auto.start - non_auto.end;
             let margin = match (margin.start, margin.end) {
                 (None, None) if inline && free_space < 0.0 => {
                     if rtl {
@@ -616,7 +659,46 @@ fn solve_axis(
                 (None, None) => Line { start: free_space / 2.0, end: free_space / 2.0 },
                 (None, Some(end)) => Line { start: free_space, end },
                 (Some(start), None) => Line { start, end: free_space },
-                (Some(start), Some(end)) => Line { start, end },
+                (Some(m_start), Some(m_end)) => {
+                    // EXACT PATCH 101: explicit self-alignment places non-auto-margin boxes
+                    // inside the inset-modified containing block (CSS Position 3 §4.1, §4.4;
+                    // CSS Box Alignment 3 §5.3).
+                    if let Some(align) = alignment {
+                        let mut kw = match align.keyword {
+                            AlignItemsKeyword::SelfStart if inline && child_rtl != rtl => AlignItemsKeyword::End,
+                            AlignItemsKeyword::SelfStart => AlignItemsKeyword::Start,
+                            AlignItemsKeyword::SelfEnd if inline && child_rtl != rtl => AlignItemsKeyword::Start,
+                            AlignItemsKeyword::SelfEnd => AlignItemsKeyword::End,
+                            AlignItemsKeyword::Left if inline => {
+                                if rtl { AlignItemsKeyword::End } else { AlignItemsKeyword::Start }
+                            }
+                            AlignItemsKeyword::Right if inline => {
+                                if rtl { AlignItemsKeyword::Start } else { AlignItemsKeyword::End }
+                            }
+                            AlignItemsKeyword::Left | AlignItemsKeyword::Right => AlignItemsKeyword::Start,
+                            other => other,
+                        };
+                        if align.safety == AlignmentSafety::Safe && free_space < 0.0 {
+                            kw = AlignItemsKeyword::Start;
+                        }
+                        let mut offset = match kw {
+                            AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd => {
+                                if rtl { imcb_lo + m_start } else { imcb_hi - m_end - size }
+                            }
+                            AlignItemsKeyword::Center => imcb_lo + m_start + free_space / 2.0,
+                            _ => {
+                                if rtl { imcb_hi - m_end - size } else { imcb_lo + m_start }
+                            }
+                        };
+                        if align.safety == AlignmentSafety::Default {
+                            let lo = imcb_lo.min(0.0) + m_start;
+                            let hi = imcb_hi.max(area) - m_end - size;
+                            offset = if rtl { offset.max(lo).min(hi) } else { offset.min(hi).max(lo) };
+                        }
+                        return Some((offset, Line { start: m_start, end: m_end }));
+                    }
+                    Line { start: m_start, end: m_end }
+                }
             };
             // Over-constrained: the end inset gives way (the start inset, in an RTL inline axis).
             let offset = if rtl { area - end - size - margin.end } else { start + margin.start };
@@ -625,5 +707,40 @@ fn solve_axis(
         (Some(start), None) => Some((start + non_auto.start, non_auto)),
         (None, Some(end)) => Some((area - end - size - non_auto.end, non_auto)),
         (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::AlignSelf;
+
+    #[test]
+    fn solve_axis_respects_safe_unsafe_and_default_alignment_safety() {
+        let inset = Line { start: Some(10.0), end: Some(580.0) };
+        let margin = Line { start: Some(0.0), end: Some(0.0) };
+        // Default safety shifts overflowing `end` back to container edge 0.
+        assert_eq!(solve_axis(600.0, inset, 80.0, margin, false, false, false, Some(AlignSelf::END)).unwrap().0, 0.0);
+        // `unsafe end` stays at `imcb_hi - size = 20 - 80 = -60`.
+        assert_eq!(
+            solve_axis(
+                600.0,
+                inset,
+                80.0,
+                margin,
+                false,
+                false,
+                false,
+                Some(AlignSelf::END.with_safety(AlignmentSafety::Unsafe)),
+            )
+            .unwrap()
+            .0,
+            -60.0
+        );
+        // `safe end` falls back to `imcb_lo = 10`.
+        assert_eq!(
+            solve_axis(600.0, inset, 80.0, margin, false, false, false, Some(AlignSelf::SAFE_END)).unwrap().0,
+            10.0
+        );
     }
 }

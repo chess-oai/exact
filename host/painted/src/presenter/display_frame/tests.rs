@@ -1208,6 +1208,55 @@ fn a_press_on_an_svg_element_reaches_its_button_on_an_attached_display() {
     assert_eq!(count(&p), "1");
 }
 
+#[test]
+fn unchanged_hidden_pane_keeps_zero_viewport_while_unrelated_hide_is_pending() {
+    let source = r#"component App
+  state showBox = true
+  action hideBox
+    showBox = false
+  view
+    column width=320 height=240
+      box display="none" testId="pane" width=100 height=40
+      box display=(showBox ? "block" : "none") testId="card" width=100 height=40
+      button "Hide" press=hideBox testId="hide" width=100 height=40
+"#;
+    let (mut p, _, _) = boot_app(source);
+    let pane = id(&p, "pane");
+    let card = id(&p, "card");
+    let hide = id(&p, "hide");
+    let frame1 = submit(&mut p).unwrap();
+    assert!(complete(&mut p, &frame1));
+    let read = |p: &mut Presenter<Empty>, node| -> serde_json::Value {
+        serde_json::from_str(&p.layout_json(Some(node), false)).unwrap()
+    };
+    let pane_before = read(&mut p, pane);
+    assert_eq!(
+        pane_before["node"]["space"]["viewport"],
+        serde_json::json!({"x": 0, "y": 0, "w": 0, "h": 0})
+    );
+    assert_eq!(read(&mut p, card)["node"]["space"]["viewport"]["w"], 100);
+    // Hide the visible box without acknowledging the next display frame yet.
+    let (x, y) = point(&p, hide);
+    assert_eq!(p.press_at(x + 10., y + 10., 1.), Some(hide));
+    let pane_pending = read(&mut p, pane);
+    assert_eq!(
+        pane_pending["node"]["space"]["viewport"],
+        serde_json::json!({"x": 0, "y": 0, "w": 0, "h": 0}),
+        "unchanged hidden pane must keep its acknowledged zero rectangle"
+    );
+    let card_pending = read(&mut p, card);
+    assert!(
+        card_pending["node"]["space"].get("viewport").is_none(),
+        "newly hidden box must lack a viewport until display acknowledgement: {card_pending}"
+    );
+    let frame2 = submit(&mut p).unwrap();
+    assert!(complete(&mut p, &frame2));
+    assert_eq!(
+        read(&mut p, card)["node"]["space"]["viewport"],
+        serde_json::json!({"x": 0, "y": 0, "w": 0, "h": 0})
+    );
+}
+
 #[path = "inline_tests.rs"]
 mod inline;
 

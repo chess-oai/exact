@@ -41,6 +41,15 @@ impl<D: DataSource> Presenter<D> {
             .cloned()
     }
 
+    /// A painted menu still shown by the last acknowledged display frame after
+    /// the live list retired (for example, its `<select>` became disabled) and
+    /// before a frame without the list is acknowledged.
+    pub(super) fn stale_painted_menu(&self) -> Option<display_frame::WitnessMenu> {
+        (self.menu.is_none() && self.display.attached())
+            .then(|| self.display.menu_witness().cloned())
+            .flatten()
+    }
+
     /// The open painted select's currently shown menu: the acknowledged display
     /// frame's snapshot when a display is attached, else freshly computed from
     /// current boxes.

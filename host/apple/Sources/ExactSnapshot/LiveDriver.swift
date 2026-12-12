@@ -25,6 +25,17 @@ public final class LiveModel {
     /// the scene went inactive or after the last inactive timer, which other turns keep.
     @ObservationIgnored private var inactiveNotBefore: Double?
     @ObservationIgnored private let log = Logger(subsystem: "dev.exact.watch", category: "live")
+    @ObservationIgnored private var pendingData = false
+    @ObservationIgnored private var pendingStore = false
+    @ObservationIgnored private var pendingWake = false
+    @ObservationIgnored private var pendingTimer = false
+    @ObservationIgnored private var drainingBusy = false
+
+    package var hasArmedTimer: Bool { timer?.isValid == true }
+    package var armedTimerFireDate: Date? { timer?.fireDate }
+    package var inactiveDeadline: Double? { inactiveNotBefore }
+    package var hasShownFirstFrame: Bool { shown }
+    package var hasPendingNotifications: Bool { pendingData || pendingStore || pendingWake || pendingTimer }
 
     /// While the scene is inactive (a lowered wrist, Always On), timers run at most
     /// this often: `TimelineView`'s minutes cadence (LLP 1126.002 D6, as amended 2026-10-23).
@@ -36,7 +47,13 @@ public final class LiveModel {
         self.session = session; self.phase = phase
         snapshot = try session.snapshot()
         if phase == .inactive { inactiveNotBefore = now() + Self.inactiveInterval * 1000 }
-        session.onWake { [weak self] in self?.run("reply") { try $0.session.pump(at: $0.now()) } }
+        session.onWake { [weak self] in
+            guard let self else { return }
+            if self.run("reply", { try $0.session.pump(at: $0.now()) }) == .busy {
+                self.pendingWake = true
+                self.drainBusyWhenIdle()
+            }
+        }
         schedule()
     }
 
@@ -47,12 +64,21 @@ public final class LiveModel {
     /// does after its first pixel; its replies arrive through the wake.
     public func firstFrame() {
         guard !shown else { return }
+        if run("data", { try $0.session.refresh(at: $0.now()) }) == .busy {
+            pendingData = true
+            drainBusyWhenIdle()
+            return
+        }
         shown = true
-        run("data") { try $0.session.refresh(at: $0.now()) }
     }
     @ObservationIgnored private var shown = false
 
-    public func storeChanged() { run("store") { try $0.session.storeChanged() } }
+    public func storeChanged() {
+        if run("store", { try $0.session.storeChanged() }) == .busy {
+            pendingStore = true
+            drainBusyWhenIdle()
+        }
+    }
 
     public func press(_ node: UInt32) {
         run("press") { try $0.session.press(node, at: $0.now()) }
@@ -109,16 +135,31 @@ public final class LiveModel {
         self.phase = phase
         inactiveNotBefore = phase == .inactive ? now() + Self.inactiveInterval * 1000 : nil
         log.notice("phase \(String(describing: phase), privacy: .public) at \(self.now(), format: .fixed(precision: 0)) ms")
-        if rises { run("resume") { try $0.session.advance(at: $0.now()) } } else { schedule() }
+        if rises {
+            if run("resume", { try $0.session.advance(at: $0.now()) }) == .busy {
+                pendingTimer = true
+                drainBusyWhenIdle()
+            }
+        } else {
+            schedule()
+        }
     }
 
-    private func run(_ label: StaticString, _ turn: (LiveModel) throws -> HeadlessSession.Snapshot) {
+    private enum Outcome { case ok, failed, busy }
+
+    @discardableResult
+    private func run(_ label: StaticString, _ turn: (LiveModel) throws -> HeadlessSession.Snapshot) -> Outcome {
         let start = liveUptime()
-        var failed = false
+        let outcome: Outcome
         do {
             snapshot = try turn(self); failure = nil
+            outcome = .ok
+        } catch let error as ExactFailure where error.busy {
+            // A busy refusal reached no runner turn: preserve armed timers, failure, and commands.
+            log.debug("\(label, privacy: .public) busy: \(error.description, privacy: .public)")
+            return .busy
         } catch {
-            failure = "\(error)"; failed = true
+            failure = "\(error)"; outcome = .failed
             log.error("\(label, privacy: .public) failed: \(String(describing: error), privacy: .public)")
         }
         let ms = (liveUptime() - start) * 1000
@@ -126,7 +167,50 @@ public final class LiveModel {
         for command in session.takeCommands() { onCommand?(command) }
         // A failed turn left the runner's deadline where it was, often past: a second
         // passes before the next try, not none.
-        schedule(after: failed ? 1000 : 0)
+        schedule(after: outcome == .failed ? 1000 : 0)
+        return outcome
+    }
+
+    package func fireTimer() {
+        let previousTimer = timer
+        let previousInactive = inactiveNotBefore
+        if phase == .inactive { inactiveNotBefore = now() + Self.inactiveInterval * 1000 }
+        if run("timer", { try $0.session.advance(at: $0.now()) }) == .busy {
+            inactiveNotBefore = previousInactive
+            if previousTimer?.isValid != true { timer = nil }
+            pendingTimer = true
+            drainBusyWhenIdle()
+        }
+    }
+
+    private func drainBusyWhenIdle() {
+        guard !drainingBusy else { return }
+        drainingBusy = true
+        Owner.shared.whenIdle { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.drainingBusy = false
+                if self.pendingData {
+                    self.pendingData = false
+                    self.firstFrame()
+                }
+                if self.pendingStore {
+                    self.pendingStore = false
+                    self.storeChanged()
+                }
+                if self.pendingWake {
+                    self.pendingWake = false
+                    if self.run("reply", { try $0.session.pump(at: $0.now()) }) == .busy {
+                        self.pendingWake = true
+                        self.drainBusyWhenIdle()
+                    }
+                }
+                if self.pendingTimer {
+                    self.pendingTimer = false
+                    self.schedule()
+                }
+            }
+        }
     }
 
     /// Arms the timer at the runner's deadline, no sooner than `after` ms from now.
@@ -139,11 +223,7 @@ public final class LiveModel {
         log.debug("deadline \(due, format: .fixed(precision: 0)) in \(delay * 1000, format: .fixed(precision: 0)) ms")
         // In the common modes, so a deadline fires while the Crown scrolls a list.
         let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if self.phase == .inactive { self.inactiveNotBefore = self.now() + Self.inactiveInterval * 1000 }
-                self.run("timer") { try $0.session.advance(at: $0.now()) }
-            }
+            MainActor.assumeIsolated { self?.fireTimer() }
         }
         // A tenth of the delay lets the system group this wake with others (Apple's
         // Energy Efficiency Guide: at least 10%), at most 100 ms on an active screen;

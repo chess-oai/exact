@@ -340,7 +340,7 @@ export function groupController({ views, collections, request, applyBatch, now, 
       if (!(g.group || b.section) || !g.keys || b.keyed) return;
       b.keyed = e => keydown(b, e);
       if (!b.el.hasAttribute('tabindex')) { b.el.tabIndex = 0; b.tabbed = true; }
-      if (!b.el.hasAttribute('role')) { b.el.setAttribute('role', 'button'); b.roled = true; }
+      if (!b.el.hasAttribute('role')) { b.el.setAttribute('role', 'button'); b.roled = true; b.el.$gripRole = true; }
       b.el.addEventListener('keydown', b.keyed);
     },
     release(b) {
@@ -348,7 +348,7 @@ export function groupController({ views, collections, request, applyBatch, now, 
       if (!b.keyed) return;
       b.el.removeEventListener('keydown', b.keyed); b.keyed = null;
       if (b.tabbed) b.el.removeAttribute('tabindex');
-      if (b.roled) b.el.removeAttribute('role');
+      if (b.roled) { if (b.el.$gripRole && b.el.getAttribute('role') === 'button') b.el.removeAttribute('role'); delete b.el.$gripRole; }
     },
     /** A batch's `reorder-state`: the hold's ending, the runner's own cancel
      * (the grip went) or its letting the session go (`finished`: the list

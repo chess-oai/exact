@@ -2,8 +2,8 @@
 // Bun (`render.mjs`): elements, text, comments and fragments in a tree,
 // attributes in insertion order, an inline style map, and HTML serialization
 // by the rules `host/web/src/document.rs` writes (escaping, void elements,
-// boolean attributes). Region anchors (comments) are not written: adoption
-// inserts its own.
+// boolean attributes). Comments are written: a region's anchors, and a
+// `portal` placeholder (portal.js), which adoption takes in place.
 import { symbolMask, symbolPlaceholder, symbolSize } from '../web/symbol-geometry.js';
 
 const VOID = new Set(['img', 'input', 'br', 'hr', 'meta', 'link', 'source', 'area', 'col', 'embed', 'wbr']);
@@ -33,7 +33,7 @@ class Node {
       copy.attrs = new Map(this.attrs);
       copy.style.cssText = this.style.cssText;
     } else if (this.nodeType === 3) copy = new Text(this.data);
-    else if (this.nodeType === 8) copy = new Comment();
+    else if (this.nodeType === 8) copy = new Comment(this.data);
     else if (this.nodeType === 11) copy = new Fragment();
     else copy = new Node(this.nodeType);
     if (deep) copy.append(...this.childNodes.map(c => c.cloneNode(true)));
@@ -81,8 +81,9 @@ class Node {
   addEventListener() {} removeEventListener() {} dispatchEvent() {}
 }
 class Text extends Node { constructor(t) { super(3); this.data = String(t); } get textContent() { return this.data; } html() { return esc(this.data); } }
-// A comment is a region's anchor (mount.js `range`): served, so adopting the page makes none.
-class Comment extends Node { constructor() { super(8); } get textContent() { return ''; } html() { return '<!---->'; } }
+// A comment is a region's anchor (mount.js `range`) or a `portal`'s placeholder (portal.js): served, so adopting the page
+// makes none. Its text is the runtime's own, which no `--` or `>` ends early (document_keys.rs `served_key_text`).
+class Comment extends Node { constructor(d = '') { super(8); this.data = d; } get textContent() { return ''; } html() { return `<!--${this.data}-->`; } }
 class Fragment extends Node {
   constructor() { super(11); }
   querySelectorAll(selector) { return elementsByTag(this, '*').filter(el => el.matches(selector)); }
@@ -618,17 +619,22 @@ export function createDocument(shell = '') {
   Object.assign(doc, {
     title: '', head, body, documentElement: body, styleSheets: [],
     createElement: t => new Element(t, fonts), createElementNS: (_, t) => new Element(t, fonts),
-    createTextNode: t => new Text(t), createComment: () => new Comment(), createDocumentFragment: () => new Fragment(),
+    createTextNode: t => new Text(t), createComment: d => new Comment(d), createDocumentFragment: () => new Fragment(),
     getElementById: id => (id === 'exact-root' ? root : id ? root.getElementsByTagName('*').find(e => e.getAttribute('id') === id) ?? null : null), // navigation.js `opens` names a popover or dialog
     querySelector: sel => (/meta\[name="description"\]/.test(sel) ? head.childNodes.find(m => m.getAttribute?.('name') === 'description') ?? null : null),
     querySelectorAll: sel => {
-      if (typeof sel === 'string' && sel.startsWith('#') && !/[\s>+~,[.:]/.test(sel.slice(1).replace(/\\./g, ''))) {
+      // An id selector alone, as `CSS.escape` writes it: each escape, a hex escape with the space that may end it
+      // included, belongs to the id (unescapeCssAttr).
+      if (typeof sel === 'string' && sel.startsWith('#') && !/[\s>+~,[.:]/.test(sel.slice(1).replace(/\\(?:[0-9a-f]{1,6}\s?|.)/gi, ''))) {
         const id = unescapeCssAttr(sel.slice(1));
         return body.getElementsByTagName('*').filter(e => e.getAttribute('id') === id);
       }
       return [];
     },
     root, rootHTML: (direction = 'ltr') => root.childNodes.map(c => c.html({ ...START, direction })).join(''),
+    /** The `portal` holder (portal.js), which follows the root in the body, written as the root is; '' for none. */
+    heldHTML: (direction = 'ltr') => body.childNodes.filter(c => c.nodeType === 1 && c.hasAttribute('data-exact-portals'))
+      .map(c => c.html({ ...START, direction })).join(''),
     /** Marks the hero `<img>` (`heroIn`) at high priority, first among its attributes as document.rs writes it, and
      * returns its preload, which makes the `<img>`'s request: its URL, `crossorigin` and priority, as
      * `HeroImage::preload` writes them. A page's likely largest paint is fetched early, as web.dev's LCP guidance has

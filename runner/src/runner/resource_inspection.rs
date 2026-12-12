@@ -52,15 +52,15 @@ impl<D: DataSource> Runner<D> {
                     successful: generation,
                 };
             }
-            if let Some(at) = self
+            if let Some(pending_origin) = self
                 .pending
-                .iter()
-                .position(|p| p.target == Target::Resource(i))
+                .first_for_target(Target::Resource(i))
+                .map(|p| p.origin)
             {
                 let same = self.resources[i]
                     .state
                     .as_ref()
-                    .is_some_and(|s| s.origin > 0 && s.origin == self.pending[at].origin);
+                    .is_some_and(|s| s.origin > 0 && s.origin == pending_origin);
                 let generation = if same {
                     self.resources[i]
                         .state
@@ -70,13 +70,9 @@ impl<D: DataSource> Runner<D> {
                 } else {
                     self.inspection_id()
                 };
-                for p in self
-                    .pending
-                    .iter_mut()
-                    .filter(|p| p.target == Target::Resource(i))
-                {
+                self.pending.for_target_mut(Target::Resource(i), |p| {
                     p.inspection_generation = generation;
-                }
+                });
                 self.resources[i].inspection.request = generation;
             } else if self.resources[i].failed_args.is_some() {
                 self.resources[i].inspection.request = self.inspection_id();
@@ -147,7 +143,7 @@ impl<D: DataSource> Runner<D> {
                 .and_then(|s| {
                     self.settled
                         .as_ref()
-                        .and_then(|settled| settled.resource_args.get(i))
+                        .and_then(|settled| settled.resource_args(i))
                         .and_then(|args| {
                             (s.answered_args().len() == args.len())
                                 .then(|| s.answered_args() == args)

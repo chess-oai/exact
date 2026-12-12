@@ -263,6 +263,7 @@ fn translate_text_is_a_narrow_css_pixel_subset_with_atomic_refusal() {
         ("-50% -50%", (0.0, 0.0), (-50.0, -50.0)),
         ("12px 25%", (12.0, 0.0), (0.0, 25.0)),
         ("1.5e1% 0", (0.0, 0.0), (15.0, 0.0)),
+        ("calc(1rem + 2%) 0", (16.0, 0.0), (2.0, 0.0)),
     ] {
         for row in [StyleId::Translate, StyleId::TranslatePercent] {
             s.set_dynamic(row, &StyleValue::Text(text.into())).unwrap();
@@ -292,8 +293,9 @@ fn translate_text_is_a_narrow_css_pixel_subset_with_atomic_refusal() {
         "1px 2px 3",
         "10%% 0",
         "% 0",
-        // A `calc()` the two rows cannot hold.
-        "calc(1rem + 2%) 0",
+        // `calc()` and comparison forms the two rows cannot hold.
+        "calc(1em + 2%) 0",
+        "min(1rem, 20px) 0",
         "NaNpx 0",
         "infpx 0",
         "1e39px 0",

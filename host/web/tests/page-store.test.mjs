@@ -4,7 +4,11 @@ import { hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 // are the cache among them (LLP 1027 D4). Its reads: what the first boot
 // reads, and the writes that failed and are still owed (LLP 1018 D2).
 import { test, expect } from 'bun:test';
-import { storeInPage, pageStore, pageEntries, WINDOW_STATE } from '../navigation/store.js';
+import { storeInPage, pageStore, pageEntries, storeName, WINDOW_STATE } from '../navigation/store.js';
+import { buildHostGlue, releaseStatePrefix } from '../../web-js/glue.mjs';
+import { mkdtempSync, readFileSync as readDiskFile, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { glueDeclarations, wasmSource } from './glue-fixture.mjs';
 
@@ -237,4 +241,138 @@ test('failed page writes are fenced by a later realm or acknowledged durable wri
   await apply({ ...write('durable'), durable: true });
   set('exact.secret.token', 'durable'); blocked = false; await apply();
   expect(storage.getItem('exact.secret.token')).toBe('durable');
+});
+
+test('release Wasm state prefix scopes app state, window state, scheme, and locale while keeping runner wire names', async () => {
+  const alpha = releaseStatePrefix('com.exact.alpha');
+  const beta = releaseStatePrefix('com.exact.beta');
+  const local = page(4000, {
+    'exact.state.tone': '"legacy"',
+    'exact.state.#scheme': '"light"',
+    'exact.state.#locale': '"de"',
+    [`${beta}tone`]: '"beta"',
+    [`${beta}#scheme`]: '"light"',
+    [`${beta}#locale`]: '"fr"',
+  });
+  const session = page(4000, {
+    'exact.state.#window.draft': '"legacy draft"',
+    [`${beta}#window.draft`]: '"beta draft"',
+  });
+  const prevLocal = globalThis.localStorage, prevSession = globalThis.sessionStorage;
+  globalThis.localStorage = local;
+  globalThis.sessionStorage = session;
+  try {
+    // Release apps read neither legacy unscoped entries nor another app's keys.
+    expect(pageEntries(false, [], alpha)).toEqual([]);
+    expect(pageEntries(true, [], alpha)).toEqual([]);
+    expect(storeName('exact.state.tone', false, alpha)).toBeNull();
+    expect(storeName('exact.state.#window.draft', true, alpha)).toBeNull();
+    expect(storeName(`${beta}tone`, false, alpha)).toBeNull();
+    expect(storeName(`${alpha}#window.leak`, false, alpha)).toBeNull();
+
+    // Writing through the runner's wire names persists under alpha's scoped keys and reads back as wire names.
+    expect(storeInPage(local, 'exact.state.tone', '"alpha"', () => {}, alpha)).toBe(true);
+    expect(storeInPage(local, 'exact.state.#scheme', '"dark"', () => {}, alpha)).toBe(true);
+    expect(storeInPage(local, 'exact.state.#locale', '"es"', () => {}, alpha)).toBe(true);
+    expect(storeInPage(session, `${WINDOW_STATE}draft`, '"alpha draft"', () => {}, alpha)).toBe(true);
+
+    expect(local.getItem(`${alpha}tone`)).toBe('"alpha"');
+    expect(local.getItem(`${alpha}#scheme`)).toBe('"dark"');
+    expect(local.getItem(`${alpha}#locale`)).toBe('"es"');
+    expect(session.getItem(`${alpha}#window.draft`)).toBe('"alpha draft"');
+    // Legacy and beta keys remain untouched.
+    expect([local.getItem('exact.state.tone'), local.getItem('exact.state.#scheme'), local.getItem('exact.state.#locale'), session.getItem('exact.state.#window.draft')])
+      .toEqual(['"legacy"', '"light"', '"de"', '"legacy draft"']);
+    expect([local.getItem(`${beta}tone`), session.getItem(`${beta}#window.draft`)]).toEqual(['"beta"', '"beta draft"']);
+
+    expect(pageEntries(false, [], alpha)).toEqual([
+      ['exact.state.tone', '"alpha"'],
+      ['exact.state.#scheme', '"dark"'],
+      ['exact.state.#locale', '"es"'],
+    ]);
+    expect(pageEntries(true, [], alpha)).toEqual([
+      ['exact.state.#window.draft', '"alpha draft"'],
+    ]);
+    expect(pageEntries(false, [], beta)).toEqual([
+      ['exact.state.tone', '"beta"'],
+      ['exact.state.#scheme', '"light"'],
+      ['exact.state.#locale', '"fr"'],
+    ]);
+
+    // Failed writes retry under the scoped storage key while reporting wire names in `owed`.
+    let refusing = true;
+    const origSet = local.setItem.bind(local);
+    local.setItem = (k, v) => { if (refusing) throw new Error('unavailable'); origSet(k, v); };
+    const load = async () => (await import('../storage-environment.js')).retrySecretWrite;
+    const locked = [];
+    const store = pageStore(load, n => n.startsWith(WINDOW_STATE) ? session : local, () => {}, {
+      request: (key, work) => { locked.push(key); return work(); },
+    }, alpha);
+    store.set('exact.state.tone', '"retry"');
+    await store.flush();
+    expect(store.owed(false)).toEqual([['exact.state.tone', '"retry"']]);
+    refusing = false;
+    await store.flush();
+    expect(locked).toEqual([`${alpha}tone`]);
+    expect(local.getItem(`${alpha}tone`)).toBe('"retry"');
+    expect(local.getItem('exact.state.tone')).toBe('"legacy"');
+  } finally {
+    if (prevLocal === undefined) delete globalThis.localStorage; else globalThis.localStorage = prevLocal;
+    if (prevSession === undefined) delete globalThis.sessionStorage; else globalThis.sessionStorage = prevSession;
+  }
+});
+
+test('volatile exact.key:mem: handles are never persisted to localStorage and stay live across unrelated peer storage events', async () => {
+  const local = page(4000, { 'exact.secret.dpop': 'stale-persisted', 'exact.state.tone': '"light"' });
+  const prevLocal = globalThis.localStorage;
+  globalThis.localStorage = local;
+  try {
+    const store = pageStore(async () => () => {}, () => local, () => {}, { request: (_k, fn) => fn() });
+    const handle = 'exact.key:mem:11111111-2222-3333-4444-555555555555';
+    store.set('dpop', handle);
+    await store.flush();
+    expect(local.getItem('exact.secret.dpop')).toBeNull();
+    // Unrelated peer storage event keeps this page's live in-memory key handle in pageEntries(false, owed).
+    local.setItem('exact.state.tone', '"dark"');
+    store.heard('exact.state.tone', false);
+    expect(pageEntries(false, store.owed(false))).toEqual([['exact.state.tone', '"dark"'], ['dpop', handle]]);
+    // A fresh reload reads no owed ephemeral entries and ignores any stray volatile handle in localStorage.
+    expect(pageEntries(false)).toEqual([['exact.state.tone', '"dark"']]);
+    local.setItem('exact.secret.dpop', handle);
+    expect(pageEntries(false)).toEqual([['exact.state.tone', '"dark"']]);
+    // Another tab writing the same secret supersedes the in-memory handle.
+    local.setItem('exact.secret.dpop', 'peer-value');
+    store.heard('dpop', false);
+    expect(pageEntries(false, store.owed(false))).toEqual([['exact.state.tone', '"dark"'], ['dpop', 'peer-value']]);
+  } finally {
+    if (prevLocal === undefined) delete globalThis.localStorage; else globalThis.localStorage = prevLocal;
+  }
+});
+
+test('release buildHostGlue binds EXACT_RELEASE_STATE into bundled glue.js and navigation.js', async () => {
+  const root = resolve(import.meta.dir, '../../..');
+  const out = mkdtempSync(resolve(tmpdir(), 'exact-wasm-host-scope-'));
+  try {
+    const alpha = releaseStatePrefix('com.exact.alpha');
+    const beta = releaseStatePrefix('com.exact.beta');
+    const dirA = resolve(out, 'a'), dirB = resolve(out, 'b');
+    await buildHostGlue(root, { production: true, out: dirA, releaseState: alpha });
+    await buildHostGlue(root, { production: true, out: dirB, releaseState: beta });
+    expect(readDiskFile(resolve(dirA, 'glue.js'), 'utf8')).toContain(JSON.stringify(alpha));
+    expect(readDiskFile(resolve(dirA, 'navigation.js'), 'utf8')).toContain(JSON.stringify(alpha));
+    const navA = await import(resolve(dirA, 'navigation.js'));
+    const navB = await import(resolve(dirB, 'navigation.js'));
+    const local = page(4000, { 'exact.state.tone': '"legacy"' });
+    const session = page(4000, { 'exact.state.#window.draft': '"legacy draft"' });
+    expect(navA.storeInPage(local, 'exact.state.tone', '"a"', () => {})).toBe(true);
+    expect(navA.storeInPage(session, `${WINDOW_STATE}draft`, '"a-win"', () => {})).toBe(true);
+    expect(navB.storeInPage(local, 'exact.state.tone', '"b"', () => {})).toBe(true);
+    expect(navB.storeInPage(session, `${WINDOW_STATE}draft`, '"b-win"', () => {})).toBe(true);
+    expect([
+      local.getItem(`${alpha}tone`), local.getItem(`${beta}tone`), local.getItem('exact.state.tone'),
+      session.getItem(`${alpha}#window.draft`), session.getItem(`${beta}#window.draft`), session.getItem('exact.state.#window.draft'),
+    ]).toEqual(['"a"', '"b"', '"legacy"', '"a-win"', '"b-win"', '"legacy draft"']);
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
 });

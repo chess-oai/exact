@@ -141,8 +141,9 @@ export function closeLetGo(inflight, say) {
   }
 }
 export function counted(t, inflight) {
-  if (t.call) { t.call.recount ??= () => counted(t, inflight); t.call.ticket ??= t; } // a fetch's start and end (ts-fetch.js)
-  const waits = !!t.waiting && !t.closed, candidate = waits && t.call?.held > 0;
+  const c = t.call;
+  if (c) { c.recount ??= () => counted(t, inflight); c.ticket ??= t; } // a fetch's start and end (ts-fetch.js)
+  const w = !t.closed && !!t.waiting, waits = w || (!t.closed && !!c?.settled && !c.abandoned && c.m > 0), candidate = w && c?.held > 0;
   // An answer with only its own timers or held fetches out waits on the clock or `release fetch`, not on I/O.
   const held = candidate && !t.call.plain && !loose.n, timed = waits && !held && (t.call?.timers > 0 || t.call?.parked > 0) && !t.call.plain && !t.call.firing && !loose.n;
   // In a render an answer's ticket counts nothing (`answersAtWork` says what holds the page), and nor does a stream's

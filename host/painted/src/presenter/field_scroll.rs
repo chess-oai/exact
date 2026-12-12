@@ -51,7 +51,9 @@ impl<D: DataSource> Presenter<D> {
         let top = rect.1.max(clip.1).max(0.);
         let right = (rect.0 + rect.2).min(clip.0 + clip.2).min(self.viewport.0);
         let bottom = (rect.1 + rect.3).min(clip.1 + clip.3).min(self.viewport.1);
-        (right > left && bottom > top).then_some((left, top, right - left, bottom - top))
+        (right > left && bottom > top)
+            .then_some((left, top, right - left, bottom - top))
+            .filter(|&r| box_.visible_through_shapes(r, self.brush.scale))
     }
 
     /// Set the next paint's caret visibility without changing selection or focus.
@@ -789,6 +791,111 @@ mod tests {
         assert!(!third.shares_spans(0, &first, 0));
         for row in 1..4 {
             assert!(third.shares_spans(row, &first, row), "unchanged row {row}");
+        }
+    }
+
+    #[test]
+    fn caret_frame_respects_shape_clips_for_clip_path_and_rounded_overflow() {
+        let caret_pixels = |p: &mut Presenter<()>| -> usize {
+            let pixels = p.frame();
+            pixels
+                .pixels()
+                .iter()
+                .filter(|px| {
+                    px.red().saturating_sub(px.green()) >= 64
+                        && px.red().saturating_sub(px.blue()) >= 64
+                })
+                .count()
+        };
+        let cases = [
+            (
+                "rounded overflow corner",
+                "",
+                r#"border-radius=40"#,
+                "",
+                196_u32,
+                true,
+            ),
+            (
+                "scroller inset clip-path",
+                "",
+                r#"clip-path="inset(0 20px 0 0)""#,
+                "",
+                196,
+                true,
+            ),
+            (
+                "ancestor polygon clip-path",
+                r#"clip-path="polygon(0 0, 180px 0, 180px 100%, 0 100%)""#,
+                "",
+                "",
+                196,
+                true,
+            ),
+            (
+                "field inset clip-path",
+                "",
+                "",
+                r#"clip-path="inset(0 0 0 20px)""#,
+                10,
+                false,
+            ),
+        ];
+        for scale in [1.0_f32, 2.0] {
+            for (label, outer_attr, scroll_attr, field_attr, left, scrolls_into_view) in cases {
+                let source = format!(
+                    r##"component App
+  view
+    box width=200 height=120 {outer_attr}
+      scroll testId="sc" width=200 height=120 {scroll_attr}
+        box position="relative" width=300 height=120
+          input testId="ed" value="abcdef" appearance="none" outline="none" border-width=0 padding=0 font-size=16 line-height="18px" caret-color="#ff0000" position="absolute" left={left} top=2 width=90 height=18 {field_attr}
+"##
+                );
+                let (mut p, error) = Presenter::boot_with_fixture_fonts(
+                    &crate::test_plan(&source),
+                    (),
+                    (240., 160.),
+                    scale,
+                    PathBuf::new(),
+                    PainterChoice::Cpu,
+                )
+                .unwrap();
+                assert!(error.is_none(), "{error:?}");
+                let (sc, ed) = {
+                    let k = p.host.kernel();
+                    (
+                        k.node_by_key(k.find_by_test_id("sc")[0]).unwrap().id,
+                        k.node_by_key(k.find_by_test_id("ed")[0]).unwrap().id,
+                    )
+                };
+                p.set_focus(Some(ed), 0.);
+                p.mark_field(ed, "abcdef", FieldSelection::caret(0), false);
+                assert_eq!(caret_pixels(&mut p), 0, "{label} scale={scale}: clipped");
+                assert_eq!(
+                    p.caret_frame(),
+                    None,
+                    "{label} scale={scale}: caret_frame must be None when hidden by shape clip"
+                );
+                assert_eq!(
+                    p.ime_cursor_area(),
+                    None,
+                    "{label} scale={scale}: ime_cursor_area must be None when hidden by shape clip"
+                );
+                if scrolls_into_view {
+                    assert_eq!(p.scroll_to(sc, (40., 0.)), Some((40., 0.)));
+                } else {
+                    p.mark_field(ed, "abcdef", FieldSelection::caret(5), false);
+                }
+                assert!(
+                    caret_pixels(&mut p) > 0,
+                    "{label} scale={scale}: visible once clear of shape clip"
+                );
+                let caret = p.caret_frame().unwrap_or_else(|| {
+                    panic!("{label} scale={scale}: caret_frame should be Some once visible")
+                });
+                assert_eq!(p.ime_cursor_area(), Some(caret));
+            }
         }
     }
 }

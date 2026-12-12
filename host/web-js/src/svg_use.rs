@@ -11,7 +11,7 @@
 //! activates.
 
 use crate::style;
-use exact_kernel::{NodeType, PropId};
+use exact_kernel::{NodeType, PropId, StyleId};
 use exact_plan::{BindingKind, NodesRow, Plan};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -36,8 +36,30 @@ pub(crate) enum Scope {
 /// per CSS Selectors Level 4.
 pub(crate) const SELECTOR: &str = ":where([data-exact-use]):not(#_#a)";
 
+fn has_url_call(v: &str) -> bool {
+    v.as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"url("))
+}
+
+/// Style rows that accept an SVG `url(#…)` reference (host/web `element_svg.rs`).
+pub(crate) fn can_url_ref(id: StyleId) -> bool {
+    matches!(
+        id,
+        StyleId::Fill
+            | StyleId::Stroke
+            | StyleId::ClipPath
+            | StyleId::SvgMask
+            | StyleId::Filter
+            | StyleId::MarkerStart
+            | StyleId::MarkerMid
+            | StyleId::MarkerEnd
+    )
+}
+
 pub(crate) struct UseTargets {
     any: bool,
+    has_literal_id: bool,
     ids: HashSet<String>,
     classes: BTreeSet<usize>,
     /// Classes dedicated to inline-styled `<symbol>` nodes: kept in `Em::classes`
@@ -51,9 +73,21 @@ pub(crate) struct UseTargets {
 
 impl UseTargets {
     pub(crate) fn new(plan: &Plan) -> Self {
-        let (mut any, mut ids) = (false, HashSet::new());
+        let (mut any, mut has_literal_id, mut ids) = (false, false, HashSet::new());
         for row in plan.nodes.iter() {
-            if NodeType::from_wire(row.node_type) != Some(NodeType::SvgUse) {
+            let kind = NodeType::from_wire(row.node_type);
+            if kind.is_some_and(|t| t.is_svg_element())
+                && row.bindings.iter().map(|b| plan.binding(b)).any(|b| {
+                    b.kind == BindingKind::Prop
+                        && b.id == PropId::Id as u16
+                        && style::binding_literal(plan, &b)
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .is_some_and(|s| !s.is_empty())
+                })
+            {
+                has_literal_id = true;
+            }
+            if kind != Some(NodeType::SvgUse) {
                 continue;
             }
             let Some(b) = (row.bindings.iter().map(|b| plan.binding(b)))
@@ -72,12 +106,54 @@ impl UseTargets {
         }
         Self {
             any,
+            has_literal_id,
             ids,
             classes: BTreeSet::new(),
             inline_classes: BTreeSet::new(),
             inline_class_at: HashMap::new(),
             media: BTreeSet::new(),
         }
+    }
+
+    pub(crate) fn style_uses_sr(&self, plan: &Plan, id: StyleId, code: &[u8]) -> bool {
+        style::can_be(plan, code, &has_url_call) || (self.has_literal_id && can_url_ref(id))
+    }
+
+    pub(crate) fn prop_helper(
+        &self,
+        node_type: NodeType,
+        prop: PropId,
+        is_link: bool,
+    ) -> &'static str {
+        if self.has_literal_id && node_type.is_svg_element() && prop == PropId::Href && !is_link {
+            "Pr"
+        } else {
+            "P"
+        }
+    }
+
+    /// Whether a dynamic style row or SVG `href` can reference a rewritten element id.
+    pub(crate) fn can_refer(&self, plan: &Plan) -> bool {
+        plan.nodes.iter().any(|row| {
+            let svg = NodeType::from_wire(row.node_type).is_some_and(|t| t.is_svg_element());
+            row.bindings
+                .iter()
+                .map(|b| plan.binding(b))
+                .any(|b| match b.kind {
+                    BindingKind::Style => {
+                        style::literal(plan, plan.code(b.expr)).is_none()
+                            && (style::can_be(plan, plan.code(b.expr), &has_url_call)
+                                || (self.has_literal_id
+                                    && StyleId::from_bit(u32::from(b.id)).is_some_and(can_url_ref)))
+                    }
+                    BindingKind::Prop => {
+                        self.has_literal_id
+                            && svg
+                            && b.id == PropId::Href as u16
+                            && style::literal(plan, plan.code(b.expr)).is_none()
+                    }
+                })
+        })
     }
 
     /// Intern a class index dedicated to an inline-styled `<symbol>` node so it

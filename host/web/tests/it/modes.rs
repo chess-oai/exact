@@ -66,3 +66,34 @@ fn a_boundary_writes_its_inherited_token_text_in_its_own_tuple() {
         created(&batch, "plain")
     );
 }
+
+#[test]
+fn synthetic_color_mix_follows_set_modes() {
+    let dir = std::env::temp_dir().join(format!("exact-web-modes-cm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.forma"),
+        "forma t\n\naxes\n  dark-style = black | dim  under scheme=dark\n\ntheme\n  surface = light-dark(#ffffff, #1c1c1e)\n    when dark-style=dim: light-dark(#ffffff, #2c2c2e)\n  ink = CanvasText\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.contract"),
+        "component App\n  state tint = \"#5A6A6F\"\n  view\n    column\n      box testId=\"plain\" background-color=\"surface\"\n      box testId=\"source\" background-color=\"color-mix(in srgb, #5a6a6f 9%, surface)\"\n      box testId=\"bound\" background-color=`color-mix(in srgb, ${tint} 9%, surface)`\n",
+    )
+    .unwrap();
+    let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut host, _boot) = Host::boot(&plan.encode(), NoData, Default::default(), "/").unwrap();
+    let dim = host.set_modes(&[("dark-style", "dim")]);
+    assert!(
+        dim.contains("0.1887843"),
+        "dim batch missing dim colour: {dim}"
+    );
+    // Both the literal synthetic row (`source`) and the bound row (`bound`) update.
+    let matches = dim.matches("0.1887843").count();
+    assert_eq!(
+        matches, 2,
+        "both source and bound should update to dim: {dim}"
+    );
+}

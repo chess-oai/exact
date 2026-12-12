@@ -179,8 +179,8 @@ macro_rules! canvas_jni {
                 format_locale: jstring,
                 screen_reader: jint,
                 orientation: jint,
-                fine_pointer: jboolean,
-            ) {
+                fine_pointer: jint,
+            ) -> jboolean {
                 let device = $crate::presenter::Device {
                     night: night == JNI_TRUE,
                     font_scale,
@@ -198,11 +198,11 @@ macro_rules! canvas_jni {
                     dates: string(env, dates),
                     format_locale: string(env, format_locale),
                 };
-                let fine = fine_pointer == JNI_TRUE;
-                $crate::canvas::configure(&device, fine);
+                let extra = fine_pointer as u8;
+                $crate::canvas::configure(&device, extra);
                 // What a hosted field measured was under the old settings.
                 $crate::canvas::field::forget();
-                with(|h| h.configure(&device, fine));
+                flag(with(|h| h.configure(&device, extra)).unwrap_or(true))
             }
 
             /// The window (LLP 1115.001 D3.3): its size in pixels, the

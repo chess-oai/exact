@@ -25,6 +25,7 @@ use std::rc::Rc;
 /// (LLP 1094 D7; list.js `MEASURE_NOISE`).
 pub(crate) const MEASURE_NOISE: f64 = 0.01;
 mod gaps;
+mod visible;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IndexError {

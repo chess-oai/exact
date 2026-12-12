@@ -295,6 +295,49 @@ export function iosTabBar(nodes) {
   return bar;
 }
 
+/** BottomToolbarIOS.swift lifts every eligible row, even when UIKit draws only the first row's items. */
+export function iosBottomToolbar(nodes) {
+  const children = n => (n.children ?? []).map(id => nodes.get(id)).filter(Boolean);
+  const rows = [...nodes.values()].filter(n => n.props?.toolbarPlacement === 'bottom' && n.props.accessibilityRole === 'toolbar'
+    && n.style?.display?.value !== 'none' && (n.style?.visibility?.value ?? 'visible') === 'visible');
+  const projected = new Set();
+  if (!rows.length) return projected;
+  const childIds = new Set([...nodes.values()].flatMap(n => n.children ?? []));
+  const root = [...nodes.values()].find(n => n.type !== 'Head' && !childIds.has(n.id));
+  if (root?.props?.navigationBack == null) return projected;
+
+  // The kernel's first tablist naming a panel owns the route stacks. Both must be outside routes.
+  const owned = [], walk = n => {
+    owned.push(n);
+    if (n.props?.navigationKey == null) children(n).forEach(walk);
+  };
+  children(root).forEach(walk);
+  const panels = owned.filter(n => n.props?.accessibilityRole === 'tabpanel');
+  let owners = [root];
+  for (const list of owned.filter(n => n.props?.accessibilityRole === 'tablist')) {
+    const named = children(list).flatMap(tab => {
+      const name = tab.props?.accessibilityControls;
+      if (!name || tab.props.accessibilityRole !== 'tab') return [];
+      const panel = panels.find(p => p.props.id === name);
+      return panel ? [panel] : [];
+    });
+    if (named.length) { owners = named; break; }
+  }
+  const key = root.props.navigationKey ?? '';
+  const stacks = owners.map(owner => children(owner).filter(n => n.props?.navigationKey != null));
+  const stack = stacks.find(routes => routes.some(n => n.props.navigationKey === key));
+  if (!stack) return projected;
+  const active = stack.findIndex(n => n.props.navigationKey === key);
+  const routeChildren = new Set(stack.slice(0, active + 1).flatMap(n => n.children ?? []));
+  const add = n => {
+    if (n.props?.popover != null || n.props?.semanticTag === 'dialog') return;
+    projected.add(n.id);
+    children(n).forEach(add);
+  };
+  rows.filter(n => routeChildren.has(n.id)).forEach(add);
+  return projected;
+}
+
 const WRAP = 'wrap the row: flex-wrap="wrap" with a flex-basis in rem on its items (docs/recipes/responsive-columns.md)';
 /** The remedy for a finding at the largest size: never a smaller or fixed font. A text in a list's row (`inRow`) is cut by
  * the row, which wrapping the row does not change: at the accessibility sizes UIKit's cells wrap a label and grow taller,
@@ -302,10 +345,14 @@ const WRAP = 'wrap the row: flex-wrap="wrap" with a flex-basis in rem on its ite
  * remedy). A grouped list's standard cell already hyphenates as its label does. Elsewhere a UILabel wraps at words and breaks
  * between syllables only a word longer than its line (iOS 27), so `hyphens="auto"` is the remedy for a text of one word;
  * on a heading or sentence it hyphenates words a UILabel keeps whole, which round 26's graders named a tell. */
-export function largeRemedy(f, { inRow = false } = {}) {
+export function largeRemedy(f, { inRow = false, viewportWidth } = {}) {
   const wide = (f.detail?.need ?? f.detail?.cut ?? [0])[0] > 0;
   if (f.kind === 'clipped' && inRow && !f.detail?.edge) {
     return `${wide ? 'give the text more of the row (no px width beside it) and ' : ''}let the row grow taller with its text, as a cell does at this size (no px height on the row or what it holds; no \`line-clamp\`, which cuts what a cell shows whole)`;
+  }
+  // More room alone cannot fix a line wider than the screen. The observation does not say where the line can break.
+  if (f.kind === 'clipped' && wide && f.detail.need && viewportWidth && f.box[2] + f.detail.need[0] > viewportWidth) {
+    return 'let the text wrap. If one word is wider than the line, set `overflow-wrap="break-word"` on the text';
   }
   const oneWord = typeof f.text === 'string' && f.text.trim() !== '' && !/\s/.test(f.text.trim());
   if (f.kind === 'clipped') return f.detail?.edge ? 'let the page scroll there (a scroll with flex=1 min-height=0)'

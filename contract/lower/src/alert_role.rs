@@ -396,19 +396,25 @@ impl<'a> RootIndex<'a> {
                     otherwise,
                     ..
                 } => {
-                    let (locals, root_deps) = self.resolve_expr_deps(cond, lexical);
-                    let then_guard = self.guards.len();
-                    self.guards.push(GuardNode {
-                        kind: GuardKind::If {
-                            cond,
-                            expect_true: true,
-                        },
-                        locals: locals.clone(),
-                        root_deps: root_deps.clone(),
-                        parent: guard,
-                    });
-                    self.index_stmts(then, lexical, Some(then_guard));
-                    if !otherwise.is_empty() {
+                    let (mut cond, mut then, mut otherwise) =
+                        (cond, then.as_slice(), otherwise.as_slice());
+                    let mut parent = guard;
+                    loop {
+                        let (locals, root_deps) = self.resolve_expr_deps(cond, lexical);
+                        let then_guard = self.guards.len();
+                        self.guards.push(GuardNode {
+                            kind: GuardKind::If {
+                                cond,
+                                expect_true: true,
+                            },
+                            locals: locals.clone(),
+                            root_deps: root_deps.clone(),
+                            parent,
+                        });
+                        self.index_stmts(then, lexical, Some(then_guard));
+                        if otherwise.is_empty() {
+                            break;
+                        }
                         let else_guard = self.guards.len();
                         self.guards.push(GuardNode {
                             kind: GuardKind::If {
@@ -417,9 +423,23 @@ impl<'a> RootIndex<'a> {
                             },
                             locals,
                             root_deps,
-                            parent: guard,
+                            parent,
                         });
-                        self.index_stmts(otherwise, lexical, Some(else_guard));
+                        if let [Stmt::If {
+                            cond: nc,
+                            then: nt,
+                            otherwise: no,
+                            ..
+                        }] = otherwise
+                        {
+                            cond = nc;
+                            then = nt.as_slice();
+                            otherwise = no.as_slice();
+                            parent = Some(else_guard);
+                        } else {
+                            self.index_stmts(otherwise, lexical, Some(else_guard));
+                            break;
+                        }
                     }
                 }
                 Stmt::Match {

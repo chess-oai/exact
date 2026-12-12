@@ -437,6 +437,14 @@ export function install({ internals: { Collection, SizeIndex, Lists: windowed, V
     }
     return "gone";
   }
+  function clearSession(s) {
+    // Every row a grouped session hid shows again, and any gap left open closes (D6).
+    for (const c of s.touched) if (Lists.get(c.view) === c) { c.closeIncoming(false); c.setHidden(null); }
+    if (s.timer) { const i = clock.timers.indexOf(s.timer); if (i >= 0) clock.timers.splice(i, 1); s.timer = null; }
+    if (ReorderOwner === s.source) ReorderOwner = null;
+    Session = null;
+    syncTarget();
+  }
   /** The session's commit-end check, before the controller hears its state. */
   function reconcileGroup() {
     if (ReorderOwner?.card?.isConnected && ReorderOwner.preview) {
@@ -451,7 +459,7 @@ export function install({ internals: { Collection, SizeIndex, Lists: windowed, V
       syncTarget();
       return;
     }
-    if (!Lists.has(s.source.view)) { Session = null; syncTarget(); return; }
+    if (Lists.get(s.source.view) !== s.source) { clearSession(s); return; }
     if (s.phase === "holding") { const ending = holdOutcome(s); if (ending) endSession(s, ending, true); return; }
     if (s.phase !== "active") return;
     if (!hasReorder(s.token)) { endSession(s, null, false); return; }
@@ -519,8 +527,7 @@ export function install({ internals: { Collection, SizeIndex, Lists: windowed, V
       if (!ReorderOwner) return false;
       if (!ReorderOwner.finishPreview(token)) return false;
       ReorderOwner = null;
-      // Every row a grouped session hid shows again, and a gap left open closes (D6).
-      if (Session?.token === token) { for (const c of Session.touched) if (Lists.get(c.view) === c) { c.closeIncoming(false); c.setHidden(null); } Session = null; syncTarget(); }
+      if (Session?.token === token) clearSession(Session);
       settled();
       return true;
     },
@@ -634,7 +641,7 @@ export function install({ internals: { Collection, SizeIndex, Lists: windowed, V
   };
   // A preview whose binding is gone ends (runner reconcile_reorder).
   After.push(() => {
-    if (ReorderOwner && !ReorderOwner.card && !Lists.has(ReorderOwner.view)) { ReorderOwner = null; Session = null; syncTarget(); return; }
+    if (ReorderOwner && !ReorderOwner.card && Lists.get(ReorderOwner.view) !== ReorderOwner) { ReorderOwner = null; if (Session) clearSession(Session); else syncTarget(); return; }
     if (Session?.group) return; // the motion piece's flush asks first (`reconcileGroup`)
     const p = ReorderOwner?.preview;
     if (p && !p.terminal && p.pinOwned && !hasReorder(p.token)) ReorderOwner.endPreview();

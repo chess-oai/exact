@@ -2,10 +2,12 @@
 import { test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { fileDependencies, installDifference, installedFileDependencies, mixedCheckoutWarnings } from './file-dependencies.mjs';
+import { fileDependencies, ignoredPackageTest, installDifference, installedFileDependencies, mixedCheckoutWarnings } from './file-dependencies.mjs';
+import { directoryInputSnapshot, packageTests, sameWatchedDirectory } from './cargo-dep-info.mjs';
+import { notBuildInput } from './agent-launch.mjs';
 import { installLock, withInstallLock } from './filesystem.mjs';
 
 // Makes a package inside the app a copy: Bun's own choice is a clone on macOS, which keeps the source's time, and hard
@@ -245,3 +247,89 @@ test('mixedCheckoutWarnings warns only when an @exact/* file: package belongs to
     assert.ok(warnings[0].includes(other) && warnings[0].includes(active) && warnings[0].includes('bun exact.mjs update'), warnings[0]);
   } finally { removeFixture(dir); }
 });
+
+for (const [layout, spec] of [['a copy (inside the app)', './packages/p'], ['links (outside the app)', '../lib/p']]) {
+  test(`package test/ edits stay out of build inputs for ${layout} while keeping symlink, nested package.json and missing declaration cases`, () => {
+    const { dir, app, source, copy } = installed(spec);
+    try {
+      mkdirSync(resolve(source, 'test/sub'), { recursive: true });
+      writeFileSync(resolve(source, 'test/suite.mjs'), 'export const a = 1;\n');
+      writeFileSync(resolve(app, 'app.json'), JSON.stringify({ app: { id: 'com.exact.test-pkg', name: 'Test Pkg' } }));
+      // Unreferenced test/ edits must neither trigger bun install nor count as local build inputs.
+      const run = counted();
+      assert.equal(installDifference(fileDependencies(app)[0]), null);
+      installedFileDependencies(app, run);
+      assert.equal(run.calls.length, 0);
+      writeFileSync(resolve(source, 'test/suite.mjs'), 'export const a = 2;\n');
+      writeFileSync(resolve(source, 'test/extra.swift'), 'let x = 1\n');
+      assert.equal(installDifference(fileDependencies(app)[0]), null);
+      if (spec.startsWith('./')) {
+        assert.equal(ignoredPackageTest(app)(resolve(source, 'test/suite.mjs')), true);
+        assert.equal(notBuildInput(app)(resolve(source, 'test/extra.swift')), true);
+      }
+
+      // Case 1: a file under test/ reached via a symlink from outside test/ still counts, even when retargeted at equal size and mtime.
+      const sameTime = new Date(1_700_000_000_000);
+      writeFileSync(resolve(source, 'test/impl-a.js'), 'export const v = 1;\n');
+      writeFileSync(resolve(source, 'test/impl-b.js'), 'export const v = 2;\n');
+      utimesSync(resolve(source, 'test/impl-a.js'), sameTime, sameTime);
+      utimesSync(resolve(source, 'test/impl-b.js'), sameTime, sameTime);
+      mkdirSync(resolve(source, 'src'), { recursive: true });
+      symlinkSync('../test/impl-a.js', resolve(source, 'src/index.js'));
+      writeFileSync(resolve(source, 'package.json'), JSON.stringify({ name: '@x/p', version: '1.0.0', exports: { '.': './src/index.js' } }));
+      const beforeSrcSnap = directoryInputSnapshot(resolve(source, 'src'));
+      if (spec.startsWith('./')) {
+        installedFileDependencies(app, run);
+        assert.equal(installDifference(fileDependencies(app)[0]), null);
+        assert.equal(ignoredPackageTest(app)(resolve(source, 'test/impl-a.js')), false);
+      }
+      // Retarget the symlink to impl-b.js (same size & mtime, different bytes).
+      unlinkSync(resolve(source, 'src/index.js'));
+      symlinkSync('../test/impl-b.js', resolve(source, 'src/index.js'));
+      assert.equal(sameWatchedDirectory(beforeSrcSnap, directoryInputSnapshot(resolve(source, 'src')), () => false), false);
+      if (spec.startsWith('./')) {
+        assert.ok(installDifference(fileDependencies(app)[0]) !== null, 'retargeted symlink must be detected');
+        installedFileDependencies(app, run);
+        assert.equal(readFileSync(resolve(copy, 'src/index.js'), 'utf8'), 'export const v = 2;\n');
+      } else {
+        // Bun skips symlinks when linking outside-app file: packages; remove the symlink before testing cases 2 & 3 on that layout.
+        unlinkSync(resolve(source, 'src/index.js'));
+      }
+
+      // Case 2: a nested package.json without "name" between an imported test/ file and package root still counts (sideEffects).
+      writeFileSync(resolve(source, 'test/package.json'), JSON.stringify({ sideEffects: false }));
+      writeFileSync(resolve(source, 'test/sub/helper.js'), 'export const h = 1;\n');
+      assert.equal(packageTests(resolve(source, 'test')), resolve(source, 'test'), 'nameless test/package.json must not shadow package root');
+      assert.equal(packageTests(resolve(source, 'test/sub')), resolve(source, 'test'));
+      mkdirSync(resolve(app, '.exact'), { recursive: true });
+      writeFileSync(resolve(app, '.exact/typescript-inputs.json'), JSON.stringify({
+        modules: [['node_modules/@x/p/test/sub/helper.js', resolve(copy, 'test/sub/helper.js')]],
+        types: [],
+        resolution: [],
+        // Case 3: an absent declaration probed for an import stays a watch input.
+        reads: [
+          { kind: 'file', path: resolve(copy, 'test/sub/helper.js') },
+          { kind: 'absent', path: resolve(copy, 'test/sub/helper.d.ts') },
+        ],
+      }));
+      installedFileDependencies(app, run);
+      assert.equal(installDifference(fileDependencies(app)[0]), null);
+      if (spec.startsWith('./')) {
+        assert.equal(ignoredPackageTest(app)(resolve(source, 'test/package.json')), false);
+        assert.equal(ignoredPackageTest(app)(resolve(source, 'test/sub/helper.js')), false);
+        assert.equal(ignoredPackageTest(app)(resolve(source, 'test/sub/helper.d.ts')), false);
+      }
+      writeFileSync(resolve(source, 'test/package.json'), JSON.stringify({ sideEffects: true }));
+      if (spec.startsWith('./')) {
+        assert.equal(installDifference(fileDependencies(app)[0]), 'test/package.json differs');
+        installedFileDependencies(app, run);
+        assert.equal(JSON.parse(readFileSync(resolve(copy, 'test/package.json'), 'utf8')).sideEffects, true);
+      }
+      // Case 3: creating the previously absent declaration triggers reinstall and is not ignored.
+      writeFileSync(resolve(source, 'test/sub/helper.d.ts'), 'export declare const h: number;\n');
+      assert.equal(installDifference(fileDependencies(app)[0]), 'test/sub/helper.d.ts is not installed');
+      installedFileDependencies(app, run);
+      assert.equal(readFileSync(resolve(copy, 'test/sub/helper.d.ts'), 'utf8'), 'export declare const h: number;\n');
+    } finally { removeFixture(dir); }
+  }, 30_000);
+}

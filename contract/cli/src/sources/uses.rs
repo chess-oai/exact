@@ -159,13 +159,30 @@ impl Loader<'_> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "app.contract".into());
+        // `fix_uses` refuses to write outside `app_root`; only advertise
+        // `contract fmt --uses` when the target file lives inside it.
+        let target = &self.sources.paths[index];
+        let writable = match target.canonicalize() {
+            Ok(real) => real.starts_with(self.app_root),
+            Err(_) => {
+                self.root.real.is_none()
+                    && target
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new("."))
+                        .canonicalize()
+                        .is_ok_and(|d| d.starts_with(self.app_root))
+            }
+        };
         match (lines.as_slice(), unresolved.as_slice()) {
             ([one], []) => {
                 message.push_str(&match one.line {
                     Some(line) => format!(": change line {line} to `{}`", one.text),
                     None => format!(": add `{}`", one.text),
                 });
-                message.push_str(&format!("; `contract fmt --uses {root}` writes it"));
+                if writable {
+                    message.push_str(&format!("; `contract fmt --uses {root}` writes it"));
+                }
             }
             _ => {
                 message.push_str(". This file needs:");
@@ -178,7 +195,7 @@ impl Loader<'_> {
                 for why in &unresolved {
                     message.push_str(&format!("\n  by hand: {why}"));
                 }
-                if !lines.is_empty() {
+                if !lines.is_empty() && writable {
                     message.push_str(&format!("\n`contract fmt --uses {root}` writes the lines"));
                 }
             }

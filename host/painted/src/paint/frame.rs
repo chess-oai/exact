@@ -90,7 +90,10 @@ impl Painter {
         scene: &Scene<'_>,
         viewport: (f32, f32),
     ) -> Result<Frame<Option<Arc<Pixmap>>>, String> {
-        let backend = std::mem::replace(&mut self.backend, Box::new(layer::Unpainted::<false>));
+        let backend = std::mem::replace(
+            &mut self.backend,
+            Box::new(layer::Unpainted::<false, false>),
+        );
         let rows = std::mem::take(&mut self.rows);
         let frame = self.paint_selected_for(scene, viewport, None, None, FrameTarget::Geometry);
         self.rows = rows;
@@ -116,11 +119,10 @@ impl Painter {
         target: FrameTarget,
     ) -> Result<Frame<Option<Arc<Pixmap>>>, String> {
         if target == FrameTarget::Geometry && !self.backend.needs_geometry_paint() {
-            let unpainted: Box<dyn Backend> = if self.backend.independent_section_rows() {
-                Box::new(layer::Unpainted::<true>)
-            } else {
-                Box::new(layer::Unpainted::<false>)
-            };
+            let unpainted = layer::Unpainted::boxed(
+                self.backend.independent_section_rows(),
+                self.backend.supports_layers(),
+            );
             let backend = std::mem::replace(&mut self.backend, unpainted);
             let frame = self.paint_selected_for(scene, viewport, None, None, target);
             self.backend = backend;

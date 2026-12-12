@@ -384,7 +384,9 @@ fn resolve_thickness(
     (w.is_finite() && w > 0.0).then_some(w)
 }
 
-fn resolve_underline_offset(kernel: &Kernel, id: ViewId, font_size: f32) -> Option<f32> {
+/// Node `id`'s `text-underline-offset` in CSS px against `font_size`, its own
+/// (CSS Text Decoration 4 §2.5); `None` for `auto`.
+pub(crate) fn resolve_underline_offset(kernel: &Kernel, id: ViewId, font_size: f32) -> Option<f32> {
     let node = kernel.node(id)?;
     let d = node.computed_row(StyleId::TextUnderlineOffset, |s| {
         s.text_underline_offset.clone()
@@ -421,6 +423,305 @@ fn push_merged(lines: &mut Vec<Decoration>, next: Decoration) {
     lines.push(next);
 }
 
+/// Next ancestor box whose `text-decoration` propagates into `node`
+/// (CSS Text Decoration 3 §2.1): walks inline `Text` runs, then in-flow
+/// non-atomic ancestors, stopping at out-of-flow boxes or atomic controls
+/// (`Pressable`, `Control`). Block-level `TextInput` fields receive ancestor
+/// decorations just as `<input>`/`<textarea>` with `display: block` do in CSS
+/// (`field_shadow_tests.rs`).
+fn next_decoration_ancestor<'a>(
+    kernel: &'a Kernel,
+    node: &exact_kernel::NodeRef<'a>,
+    in_paragraph: &mut bool,
+) -> Option<exact_kernel::NodeRef<'a>> {
+    let parent = node.parent.and_then(|parent| kernel.node(parent));
+    let leaving_paragraph = *in_paragraph
+        && parent
+            .as_ref()
+            .is_none_or(|p| p.node_type != NodeType::Text);
+    let out_of_flow = node.layout_position().is_out_of_flow();
+    let atomic =
+        !*in_paragraph && matches!(node.node_type, NodeType::Pressable | NodeType::Control);
+    if (leaving_paragraph || !*in_paragraph) && (out_of_flow || atomic) {
+        return None;
+    }
+    if leaving_paragraph {
+        *in_paragraph = false;
+    }
+    parent
+}
+
+/// Whether `node` has a non-`None` text-decoration line after overlaying its
+/// active `:hover` and `:focus-visible` looks (`shown.looks`, LLP 1121 D8).
+fn has_effective_decoration(
+    node: &exact_kernel::NodeRef<'_>,
+    shown: &super::presented::Presented,
+) -> bool {
+    use exact_kernel::{LOOK_FOCUS_VISIBLE, LOOK_HOVER};
+    let mut line = node.style.text_decoration_line;
+    if shown.looks != [false; 2] && node.props.bool(PropId::Disabled) != Some(true) {
+        for (state, on) in [
+            (LOOK_HOVER, shown.looks[0]),
+            (LOOK_FOCUS_VISIBLE, shown.looks[1]),
+        ] {
+            if !on {
+                continue;
+            }
+            if let Some((_, look)) = node.looks().iter().find(|(s, _)| *s == state) {
+                if look
+                    .mask
+                    .union(look.written)
+                    .has(StyleId::TextDecorationLine)
+                {
+                    line = if look.mask.has(StyleId::TextDecorationLine) {
+                        look.text_decoration_line
+                    } else {
+                        TextDecorationLine::None
+                    };
+                }
+            }
+        }
+    }
+    line != TextDecorationLine::None
+}
+
+/// Whether `node` or any ancestor box whose `text-decoration` propagates into
+/// it has an effective non-`None` line, walking the exact same boundary rules
+/// as [`Painter::text_decorations`].
+pub(super) fn has_propagated_decoration(
+    kernel: &Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    presented: Option<&dyn Fn(ViewId) -> super::presented::Presented>,
+) -> bool {
+    let mut in_paragraph = node.node_type == NodeType::Text;
+    let mut current = kernel.node(node.id);
+    while let Some(cur) = current {
+        let shown = presented
+            .map(|f| f(cur.id))
+            .unwrap_or(super::presented::Presented::IDENTITY);
+        if has_effective_decoration(&cur, &shown) {
+            return true;
+        }
+        current = next_decoration_ancestor(kernel, &cur, &mut in_paragraph);
+    }
+    false
+}
+
+/// Declared text-decoration rows on `node` after overlaying active `:hover`
+/// and `:focus-visible` state looks (`shown.looks`, LLP 1121 D8), keeping
+/// `color` as `None` when the decoration requested `currentcolor` (unset).
+pub(crate) fn declared_decoration(
+    node: &exact_kernel::NodeRef<'_>,
+    shown: &super::presented::Presented,
+    dark: bool,
+) -> Option<(
+    TextDecorationLine,
+    TextDecorationStyle,
+    Option<[u8; 4]>,
+    TextDecorationThickness,
+)> {
+    use exact_kernel::{LOOK_FOCUS_VISIBLE, LOOK_HOVER};
+    let mut line = node.style.text_decoration_line;
+    let mut style = node.style.rare.text_decoration_style;
+    let mut color = node
+        .style
+        .rare
+        .text_decoration_color
+        .map(|c| super::rgba(c.resolve(dark)));
+    let mut thickness = node.style.rare.text_decoration_thickness;
+    if shown.looks != [false; 2] && node.props.bool(PropId::Disabled) != Some(true) {
+        for (state, on) in [
+            (LOOK_HOVER, shown.looks[0]),
+            (LOOK_FOCUS_VISIBLE, shown.looks[1]),
+        ] {
+            if !on {
+                continue;
+            }
+            let Some((_, look)) = node.looks().iter().find(|(s, _)| *s == state) else {
+                continue;
+            };
+            let names = |id| look.mask.union(look.written).has(id);
+            if names(StyleId::TextDecorationLine) {
+                line = if look.mask.has(StyleId::TextDecorationLine) {
+                    look.text_decoration_line
+                } else {
+                    TextDecorationLine::None
+                };
+            }
+            if names(StyleId::TextDecorationStyle) {
+                style = if look.mask.has(StyleId::TextDecorationStyle) {
+                    look.rare.text_decoration_style
+                } else {
+                    TextDecorationStyle::Solid
+                };
+            }
+            if names(StyleId::TextDecorationColor) {
+                color = if look.mask.has(StyleId::TextDecorationColor) {
+                    look.rare
+                        .text_decoration_color
+                        .map(|c| super::rgba(c.resolve(dark)))
+                } else {
+                    None
+                };
+            }
+            if names(StyleId::TextDecorationThickness) {
+                thickness = if look.mask.has(StyleId::TextDecorationThickness) {
+                    look.rare.text_decoration_thickness
+                } else {
+                    TextDecorationThickness::Auto
+                };
+            }
+        }
+    }
+    if line == TextDecorationLine::None {
+        return None;
+    }
+    Some((line, style, color, thickness))
+}
+
+/// One resolved decoration stroke for a hosted native text field (underline or line-through).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct HostedFieldStroke {
+    pub style: TextDecorationStyle,
+    /// Resolved RGBA colour, or `None` when the field's own stroke uses `currentcolor`
+    /// (deferred to the hosted `EditText`'s displayed value or placeholder ink).
+    pub color: Option<[u8; 4]>,
+    /// Physical pixel thickness (`0.0` for `auto`/`from-font`).
+    pub thickness_px: f32,
+}
+
+/// Propagated underline and line-through strokes for a hosted text field (`node`),
+/// walking `node` and its in-flow non-atomic ancestors (`next_decoration_ancestor`,
+/// CSS Text Decoration 3 §2.1): nearest box declaring each line wins, preserving a
+/// parent's underline alongside a field's own line-through (and vice versa).
+pub(crate) fn hosted_field_decorations(
+    kernel: &Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    presented: &dyn Fn(ViewId) -> super::presented::Presented,
+    session_dark: bool,
+    scale: f32,
+    field_font_size_px: f32,
+) -> (Option<HostedFieldStroke>, Option<HostedFieldStroke>) {
+    use exact_kernel::style::TextDecorationThickness as Thickness;
+    let authored = |t: f32| (t.is_finite() && t > 0.0).then_some(t);
+    let mut underline = None;
+    let mut strike = None;
+    let mut in_paragraph = false;
+    let mut current = kernel.node(node.id);
+    while let Some(cur) = current {
+        let cur_shown = presented(cur.id);
+        let decorates = has_effective_decoration(&cur, &cur_shown);
+        // Each box's lines are in its own colours: of its own scheme (LLP 1034
+        // §8) and its own accent.
+        let _accent = decorates.then(|| super::tree_accent_scope(kernel, &cur));
+        let declared = decorates
+            .then(|| {
+                let dark =
+                    super::lift::scheme_of(kernel, presented, cur.id).unwrap_or(session_dark);
+                declared_decoration(&cur, &cur_shown, dark).map(|declared| (declared, dark))
+            })
+            .flatten();
+        if let Some(((line, deco_style, explicit_color, thickness), dark)) = declared {
+            let basis_px = if cur.id == node.id {
+                field_font_size_px
+            } else {
+                cur.computed_row(StyleId::FontSize, |s| s.font_size) * scale
+            };
+            let resolved_thickness = match thickness {
+                Thickness::Auto | Thickness::FromFont => Some(0.0),
+                Thickness::Length(px) => authored(px * scale),
+                Thickness::Percent(p) => authored(basis_px * p / 100.0),
+            };
+            if let Some(thickness_px) = resolved_thickness {
+                // Keep the field's own `currentcolor` unresolved (`None`) so the hosted
+                // `EditText` chooses value ink vs placeholder ink; resolve an ancestor's
+                // `currentcolor` against the ancestor's own presented foreground.
+                let color = explicit_color.or_else(|| {
+                    (cur.id != node.id).then(|| {
+                        super::presented::presented_text_color(
+                            kernel,
+                            &cur,
+                            &cur_shown,
+                            Some(presented),
+                            dark,
+                        )
+                    })
+                });
+                let stroke = HostedFieldStroke {
+                    style: deco_style,
+                    color,
+                    thickness_px,
+                };
+                if line.has_underline() && underline.is_none() {
+                    underline = Some(stroke);
+                }
+                if line.has_line_through() && strike.is_none() {
+                    strike = Some(stroke);
+                }
+                if underline.is_some() && strike.is_some() {
+                    break;
+                }
+            }
+        }
+        current = next_decoration_ancestor(kernel, &cur, &mut in_paragraph);
+    }
+    (underline, strike)
+}
+
+/// Effective text-decoration rows on `node` after overlaying active `:hover`
+/// and `:focus-visible` state looks (`shown.looks`, LLP 1121 D8).
+/// When `placeholder` is true and `node.id == source`, a `currentcolor`
+/// decoration defers to `run.color` (the placeholder's ink) rather than the
+/// field's own or inherited look `color`.
+pub(crate) fn effective_decoration(
+    kernel: &Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    source: ViewId,
+    placeholder: bool,
+    shown: &super::presented::Presented,
+    presented: Option<&dyn Fn(ViewId) -> super::presented::Presented>,
+    dark: bool,
+) -> Option<(
+    TextDecorationLine,
+    TextDecorationStyle,
+    Option<[u8; 4]>,
+    TextDecorationThickness,
+)> {
+    let (line, style, color, thickness) = declared_decoration(node, shown, dark)?;
+    // Resolve `currentcolor` from the decorating node's composed foreground
+    // (motion, an active `:hover`/`:focus-visible` look `color` of its own or
+    // an ancestor's, including `unset`, and `:active` press paint). A leaf no
+    // look recolours — or an empty field showing its placeholder — defers to
+    // its presented run colour (`None`).
+    let color = color.or_else(|| {
+        if node.id == source && placeholder {
+            return None;
+        }
+        let mut current = super::presented::shown_text_color(kernel, node, shown, presented, dark);
+        let look_changed = super::presented::apply_look_text_color(
+            kernel,
+            node,
+            shown,
+            presented,
+            dark,
+            &mut current,
+        );
+        let own_box = node.id != source || node.props.str(PropId::Markup) == Some("markdown");
+        if !look_changed
+            && !own_box
+            && !super::presented::inherits_look_color(kernel, node, shown, presented, dark)
+        {
+            return None;
+        }
+        if node.style.mask.has(StyleId::PressColor) && shown.press_color != 0.0 {
+            let pressed = super::rgba(node.style.press_color.resolve(dark));
+            current = super::presented::press_mix(current, pressed, shown.press_color);
+        }
+        Some(current)
+    });
+    Some((line, style, color, thickness))
+}
+
 impl Painter {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn text_decorations(
@@ -432,6 +733,9 @@ impl Painter {
         selected: std::ops::Range<usize>,
         run_shadows: Option<&[Option<Shadow>]>,
         field_decorations: Option<&[FieldDecorationStyle]>,
+        placeholder: bool,
+        presented: Option<&dyn Fn(ViewId) -> super::presented::Presented>,
+        frame_dark: bool,
     ) -> Decorations {
         // CSS Text Decoration 3 §2.1: a box's lines are drawn through its
         // in-flow descendants' visible text in the box's colour, style and
@@ -450,51 +754,49 @@ impl Painter {
             let start = end;
             end += group.len();
             let source = group[0].source;
-            if !super::paints(kernel, source, reveal) {
+            if !super::visibility::paints_opt(kernel, presented, source, reveal) {
                 continue;
             }
             let mut boxes = Vec::new();
             let mut current = kernel.node(source);
-            let mut in_paragraph = true;
+            let mut in_paragraph = current
+                .as_ref()
+                .is_some_and(|n| n.node_type == NodeType::Text);
             while let Some(node) = current {
-                if node.style.text_decoration_line != TextDecorationLine::None {
-                    let explicit_color = node
-                        .style
-                        .rare
-                        .text_decoration_color
-                        .map(|c| super::rgba(c.resolve(self.dark)));
-                    // A leaf's own `currentcolor` follows the presented run colour;
-                    // Markdown and ancestor boxes supply their own colour.
-                    let color = explicit_color.or_else(|| {
-                        (node.id != source || node.props.str(PropId::Markup) == Some("markdown"))
-                            .then(|| super::rgba(node.text_color().resolve(self.dark)))
-                    });
+                let shown = presented
+                    .map(|f| f(node.id))
+                    .unwrap_or(super::presented::Presented::IDENTITY);
+                let decorates = has_effective_decoration(&node, &shown);
+                // A box's lines are in its own colours: of its own scheme (LLP 1034
+                // §8), the text's being the one the walk carried to it, and of its
+                // own accent, which the walk's scope for the paragraph is not.
+                let dark = match presented {
+                    Some(presented) if node.id != source && decorates => {
+                        super::lift::scheme_of(kernel, presented, node.id).unwrap_or(frame_dark)
+                    }
+                    _ => self.dark,
+                };
+                let _accent = decorates.then(|| super::tree_accent_scope(kernel, &node));
+                if let Some((line, style, color, thickness)) = effective_decoration(
+                    kernel,
+                    &node,
+                    source,
+                    placeholder,
+                    &shown,
+                    presented,
+                    dark,
+                ) {
                     run_ranges.entry(node.id).or_insert((start, end - 1)).1 = end - 1;
                     boxes.push((
                         node,
+                        line,
                         color,
-                        node.style.rare.text_decoration_style,
-                        node.style.rare.text_decoration_thickness,
+                        style,
+                        thickness,
                         node.computed_row(StyleId::FontSize, |s| s.font_size),
                     ));
                 }
-                let parent = node.parent.and_then(|parent| kernel.node(parent));
-                // Once leaving the inline Text subtree into block containers,
-                // stop ascending past an out-of-flow or atomic box.
-                let leaving_paragraph = in_paragraph
-                    && parent
-                        .as_ref()
-                        .is_none_or(|p| p.node_type != NodeType::Text);
-                let out_of_flow = node.layout_position().is_out_of_flow();
-                let atomic = !in_paragraph
-                    && matches!(node.node_type, NodeType::Pressable | NodeType::Control);
-                if (leaving_paragraph || !in_paragraph) && (out_of_flow || atomic) {
-                    break;
-                }
-                if leaving_paragraph {
-                    in_paragraph = false;
-                }
-                current = parent;
+                current = next_decoration_ancestor(kernel, &node, &mut in_paragraph);
             }
             if boxes.is_empty() && !has_marked_run {
                 continue;
@@ -516,10 +818,10 @@ impl Painter {
                 let declarations = boxes
                     .iter()
                     .enumerate()
-                    .map(|(i, (node, color, style, thickness, font_size))| {
+                    .map(|(i, (node, line, color, style, thickness, font_size))| {
                         let color = color.unwrap_or(run.color);
                         DeclaredBox {
-                            line: node.style.text_decoration_line,
+                            line: *line,
                             style: *style,
                             thickness: *thickness,
                             font_size: *font_size,

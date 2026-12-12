@@ -358,3 +358,29 @@ impl super::Request {
         None
     }
 }
+
+impl super::Request {
+    /// Whether the request may change something at its server: an `http:`
+    /// or `https:` request whose method is not safe (RFC 9110 §9.2.1), and
+    /// no stream, socket, long poll or held request. Once sent, it runs
+    /// to its end even if its answer is let go (LLP 1146 D2).
+    pub fn has_effects(&self) -> bool {
+        self.is_unsafe_http()
+            && self.storage.is_none()
+            && self.surface.is_none()
+            && !self.stream
+            && !self.socket
+            && self.long_poll.is_none()
+            && !self.is_held()
+    }
+
+    /// An HTTP request whose method can have effects, including a held request.
+    pub fn is_unsafe_http(&self) -> bool {
+        self.continuation.is_none()
+            && !["GET", "HEAD", "OPTIONS", "TRACE"]
+                .iter()
+                .any(|method| self.method.eq_ignore_ascii_case(method))
+            && exact_grants::origin_of(&self.url)
+                .is_ok_and(|origin| matches!(origin.scheme.as_str(), "http" | "https"))
+    }
+}

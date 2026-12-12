@@ -558,6 +558,61 @@ fn a_view_keyed_by_its_visit_adopts_a_document_rendered_with_another_query() {
     }
 }
 
+/// A rendered page with multiple tabs builds every tab panel ahead of the
+/// runtime (`host/render/src/lib.rs`, LLP 1075.003 §9.14), so the wasm host's
+/// checkpoint boot must build every tab panel too before hashing its first tree.
+#[test]
+fn a_wasm_page_with_an_unselected_tab_panel_is_adopted() {
+    let plan = contract::compile(
+        r#"routes nav
+  tab first "/" render=build
+  tab second "/second" render=build
+component App
+  view
+    main navigationBack="back" navigationKey=top(nav).name
+      row role="tablist"
+        for t in nav.tabs key=t.name
+          button role="tab" aria-controls=`panel-${t.name}`
+            text t.name
+      for t in nav.tabs key=t.name
+        column role="tabpanel" id=`panel-${t.name}`
+          for e in t.stack key=e.id
+            column navigationKey=e.name
+              text `panel ${e.name}`
+"#,
+    )
+    .unwrap()
+    .encode();
+    exact_web::link(exact_web_capabilities::ALL);
+    let mut rendered = Host::boot(&plan, Says(""), Default::default(), "/")
+        .unwrap()
+        .0;
+    rendered.runner_mut().build_every_tab().unwrap();
+    let page = checkpoint(rendered.runner(), "/");
+    let root = rendered.document().unwrap().root;
+    assert!(
+        root.contains("panel first") && root.contains("panel second"),
+        "{root}"
+    );
+    let written = digest(&rendered.runner().plan().encode(), "/", &page, &root);
+    let (host, batch) = Host::boot_checkpoint(
+        &plan,
+        Says(""),
+        &page,
+        &written,
+        Vec::new(),
+        None,
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert!(
+        batch.contains("{\"op\":\"adopt\",\"adopted\":true}"),
+        "{batch}"
+    );
+    assert!(host.runner().unopened_tabs().is_empty());
+}
+
 #[test]
 fn a_build_renders_the_routes_that_ask_and_the_not_found_document() {
     let plan = contract::compile(

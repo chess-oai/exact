@@ -48,6 +48,14 @@ package final class NavigationMarks: NSObject {
         let cold: Bool
         var turnEnded: Double?
         var presented: Double?
+        /// For a platform transition (back swipe): `shown` while no non-reporting work has ended
+        /// after `shown`; cleared once any other work ends.
+        var clear: Double?
+        /// `session.workEndedAt` once the reporting apply has finished (or at `routerChanged` outside
+        /// an apply): `ExactLaunch.readLedger` checks quietness against it.
+        var clearSince: Double?
+        /// Outermost `applyNow` token reporting this platform transition, until its `workEnded` lands.
+        var reportingApply: UInt64?
         init(session: ExactSession, start: Double, committed: Double, fields: [String: Any], cold: Bool) {
             self.session = session
             self.start = start
@@ -109,7 +117,7 @@ package final class NavigationMarks: NSObject {
     /// turn.
     private var platformBegan: Double?
     /// That transition's first frame, in seconds on the `CACurrentMediaTime` clock.
-    private var platformShowing: Double?
+    private(set) var platformShowing: Double?
     private var platformTurnEnded: Double?
     private var platformLink: CADisplayLink?
 
@@ -137,8 +145,13 @@ package final class NavigationMarks: NSObject {
     }
 
     @objc private func platformTick(_ link: CADisplayLink) {
-        defer { platformLink?.invalidate(); platformLink = nil }
-        guard let ended = platformTurnEnded, let g = Vsync(link).next(after: ended) else { return }
+        platformFrame(Vsync(link))
+    }
+
+    /// A platform transition's display-link sample (also driven directly by tests).
+    func platformFrame(_ sample: Vsync) {
+        platformLink?.invalidate(); platformLink = nil
+        guard let ended = platformTurnEnded, let g = sample.next(after: ended) else { return }
         platformShowing = g
         platformTurnEnded = nil
     }
@@ -195,9 +208,16 @@ package final class NavigationMarks: NSObject {
             }
             deadline = item
             DispatchQueue.main.asyncAfter(deadline: .now() + ExactLaunch.ttiTimeout, execute: item)
-            // Nothing outstanding now: nothing was while UIKit animated
-            // either (the screen was there), so it was interactive as shown.
-            evaluate(at: shown)
+            // Take the quietness baseline at `shown`: work that already ended after `shown`
+            // disqualifies backdating TTI to `shown`. Inside `applyNow`, wait for the reporting
+            // apply's own `workEnded` so that apply neither breaks `quiet` nor races `presenter.apply`.
+            if session.workEndedAt <= shown { p.clear = shown }
+            if let apply = session.activeApply {
+                p.reportingApply = apply
+            } else {
+                p.clearSince = p.clear != nil ? session.workEndedAt : nil
+                evaluate()
+            }
             return
         }
         platformShowing = nil
@@ -221,8 +241,22 @@ package final class NavigationMarks: NSObject {
 
     /// Work ended (`ExactSession.workEnded`): re-checks outstanding work once
     /// the change is shown.
-    func workEnded(_ session: ExactSession) {
-        guard let p = pending, p.session === session, p.presented != nil, !evaluateScheduled else { return }
+    func workEnded(_ session: ExactSession, apply: UInt64? = nil) {
+        guard let p = pending, p.session === session, p.presented != nil else { return }
+        if let reporting = p.reportingApply {
+            if apply == reporting {
+                p.reportingApply = nil
+                p.clearSince = p.clear != nil ? session.workEndedAt : nil
+                evaluate()
+            } else {
+                // Other work ended before the reporting apply finished (e.g. a fill landing in `drain()`).
+                p.clear = nil
+            }
+            return
+        }
+        p.clear = nil
+        p.clearSince = nil
+        guard !evaluateScheduled else { return }
         evaluateScheduled = true
         DispatchQueue.main.async { [weak self] in
             self?.evaluateScheduled = false
@@ -258,19 +292,24 @@ package final class NavigationMarks: NSObject {
     private var reading = false, readAgain = false
 
     /// Records TTI once nothing is outstanding after the change was shown:
-    /// at `clear` if no work ended meanwhile, else the ledger's time, never
-    /// before the change showed. Main does not wait for the read
-    /// (`readLedger`), and one is on its way at a time.
-    private func evaluate(at clear: Double? = nil) {
-        guard let p = pending, p.presented != nil, let session = p.session else { return }
+    /// at `p.clear` if no work ended since `shown` (excluding the reporting apply),
+    /// else the ledger's time, never before the change showed. Main does not wait
+    /// for the read (`readLedger`), and one is on its way at a time.
+    private func evaluate() {
+        guard let p = pending, p.presented != nil, p.reportingApply == nil, let session = p.session else { return }
         guard !reading else { readAgain = true; return }
         reading = true
-        ExactLaunch.readLedger(session, while: { [weak self, weak p] in p != nil && self?.pending === p }) { [weak self, weak p] ledger in
+        let clear = p.clear, since = p.clearSince
+        ExactLaunch.readLedger(session, since: since, while: { [weak self, weak p] in p != nil && self?.pending === p }) { [weak self, weak p] ledger in
             guard let self else { return }
             reading = false
             defer { if readAgain { readAgain = false; evaluate() } }
-            guard let p, pending === p, let presented = p.presented,
-                  let ledger, ledger.items.isEmpty, !ledger.poisoned else { return }
+            guard let p, pending === p, let presented = p.presented, let ledger else { return }
+            guard ledger.items.isEmpty, !ledger.poisoned else {
+                p.clear = nil
+                p.clearSince = nil
+                return
+            }
             pending = nil
             readAgain = false
             deadline?.cancel()

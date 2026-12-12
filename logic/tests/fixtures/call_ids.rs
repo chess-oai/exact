@@ -5,10 +5,10 @@
 //! whose call it never parked as `unknown call <id>`. `cont`, `feed` and
 //! `dispatch` log the call id each of their turns sees.
 use exact_runner::{
-    Answer, CacheMode, DataError, DataSource, Dispatch, Outcome, Request, Store, Target, Value,
-    Work,
+    Answer, CacheMode, DataError, DataSource, Dispatch, InFlight, Outcome, Request, Store, Target,
+    Value, Work,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 struct Turn;
@@ -26,6 +26,8 @@ pub struct CallIds {
     parked: HashMap<u64, (Stage, String)>,
     /// `<turn>:<call id>`, one per turn of `feed` and per `dispatch`.
     pub log: Arc<Mutex<Vec<String>>>,
+    /// Sorted surviving call ids received by each [`DataSource::forgotten`] call.
+    pub forgotten_log: Arc<Mutex<Vec<Vec<u64>>>>,
     /// `replace` forgets every parked call, as a replaced instance has; a
     /// module's `replace` answers over the message limit instead, which
     /// replaces its instance.
@@ -71,6 +73,15 @@ impl DataSource for CallIds {
     ) -> Result<Answer, DataError> {
         let (stage, request) = match source {
             "guard" => return Ok(Answer::Now(Value::str("ok"))),
+            "parked" => {
+                let mut ids: Vec<u64> = self.parked.keys().copied().collect();
+                ids.sort_unstable();
+                return Ok(Answer::Now(Value::str(&format!("{ids:?}"))));
+            }
+            "forgottenCount" => {
+                let n = self.forgotten_log.lock().unwrap().len();
+                return Ok(Answer::Now(Value::str(&n.to_string())));
+            }
             "cont" => return Ok(Answer::Later(Request::continuation::<Turn>(1))),
             "feed" => {
                 self.log("ask", store.call());
@@ -145,6 +156,13 @@ impl DataSource for CallIds {
             }
             _ => Err(unavailable("unexpected outcome")),
         }
+    }
+    fn forgotten(&mut self, _: &Store, in_flight: &[InFlight<'_>]) {
+        let live: HashSet<u64> = in_flight.iter().filter_map(|f| f.call).collect();
+        self.parked.retain(|id, _| live.contains(id));
+        let mut ids: Vec<u64> = live.into_iter().collect();
+        ids.sort_unstable();
+        self.forgotten_log.lock().unwrap().push(ids);
     }
     fn dispatch(&mut self, _: u64, store: &Store) -> Dispatch {
         self.log("dispatch", store.call());

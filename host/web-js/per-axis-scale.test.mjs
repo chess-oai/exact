@@ -1,12 +1,13 @@
 // Build exact-web-js before running this test (docs/testing.md).
 import { test as bunTest, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { chromium, suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { need } from '../../scripts/coverage.mjs';
 import { decodePng } from '../../scripts/png.mjs';
 import { EXE } from '../../scripts/paths.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const test = need('chrome', chromium().unavailable, { test: bunTest });
 

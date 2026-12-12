@@ -43,6 +43,7 @@ impl<D: DataSource> Presenter<D> {
         self.host.content_region_fd()
     }
     pub(super) fn poll_content_region(&mut self) -> Option<String> {
+        let _roles = self.host.runner().bind_roles();
         if let Some(error) = self.host.content_region_paint_scale(self.brush.scale) {
             return Some(error);
         }
@@ -86,8 +87,13 @@ impl<D: DataSource> Presenter<D> {
         let _roles = self.host.runner().bind_roles();
         let frame = crate::text::cache::deferring_eviction(|| {
             // The probe draws nothing, so the canvases' tick stays with the frame's own paint.
+            self.carry_snap_layouts();
             let resnap = self.snap_probe_needed();
-            if resnap || self.focus_reveal.is_some() || !self.host.flights.reveal.is_empty() {
+            if resnap
+                || self.focus_reveal.is_some()
+                || !self.host.flights.reveal.is_empty()
+                || self.has_instant_scroll_reveal()
+            {
                 self.paint_frame(FrameTarget::Geometry, false, true);
                 if self.last_frame_succeeded {
                     if resnap {
@@ -136,7 +142,8 @@ impl<D: DataSource> Presenter<D> {
         if preserves_picture {
             self.picture_dirty |= had_damage;
         } else if self.last_frame_succeeded {
-            self.picture_dirty = false;
+            // `paint_frame` cleared `picture_dirty` before its post-paint `sync_images`,
+            // so pixels landed by that sync stay owed for the next frame.
             // A picture no display reports is shown when painted.
             if !self.presents {
                 let painted = self.host.painted_press_generation();
@@ -156,6 +163,21 @@ impl<D: DataSource> Presenter<D> {
     fn carries_press(&self, target: FrameTarget) -> bool {
         target != FrameTarget::Geometry
             && (!self.presents || self.display.submitting() || target == FrameTarget::Window)
+    }
+
+    /// What a paint does first that can move a scroller or what is in it.
+    pub(crate) fn settle_before_paint(&mut self) {
+        if let Some(error) = self.poll_content_region() {
+            self.host.log(error);
+        }
+        if let Some(error) = self.refine_collections() {
+            self.host.log(error);
+        }
+        self.refresh_looks(None); // the focus's ring (LLP 1121 D8)
+        self.brush.focus_presses = self.focus.is_some_and(|id| self.presses_itself(id));
+        self.restore_scroll_anchors();
+        self.arm_scroll_anchors();
+        self.scroll_timelines();
     }
 
     fn paint_frame(
@@ -193,17 +215,7 @@ impl<D: DataSource> Presenter<D> {
         // The display carrier stages the paint's owners/boxes and publishes
         // them only on the matching flip. Headless/agent frames stay immediate.
         let deferred = self.display.submitting();
-        if let Some(error) = self.poll_content_region() {
-            self.host.log(error);
-        }
-        if let Some(error) = self.refine_collections() {
-            self.host.log(error);
-        }
-        self.refresh_looks(None); // the focus's ring (LLP 1121 D8)
-        self.brush.focus_presses = self.focus.is_some_and(|id| self.presses_itself(id));
-        self.restore_scroll_anchors();
-        self.arm_scroll_anchors();
-        self.scroll_timelines();
+        self.settle_before_paint();
         let mut dirty = self.host.take_row_dirty();
         // A ripple paints its node's row again every frame it shows.
         self.brush.ripples.keys().for_each(|key| dirty.node(key));
@@ -263,8 +275,6 @@ impl<D: DataSource> Presenter<D> {
             .then(|| self.host.press_generation());
         self.brush
             .set_drag_row_ancestors(self.host.drag_row_ancestors());
-        self.brush
-            .set_box_transform(self.host.box_transform_enabled());
         let page = if deferred {
             self.model_page()
         } else {
@@ -277,6 +287,10 @@ impl<D: DataSource> Presenter<D> {
             Vec::new()
         };
         let paint_scroll = override_scroll.unwrap_or(&self.scroll);
+        // The CSS offsets `paint_scroll` displaces by the live claims. Replay
+        // clamps them to a retained picture's range and displaces them by
+        // that picture's claims.
+        let css_scroll = model_scroll.as_ref().unwrap_or(&self.scroll);
         let host = &self.host;
         let presented = |id: ViewId| host.presented(id);
         let memo = std::cell::RefCell::new(crate::navigation::HiddenMemo::default());
@@ -329,6 +343,7 @@ impl<D: DataSource> Presenter<D> {
             Some(region) => brush
                 .paint_region(
                     &scene,
+                    css_scroll,
                     self.viewport,
                     region,
                     &collection_limits,
@@ -376,6 +391,7 @@ impl<D: DataSource> Presenter<D> {
                         if self.last_region_scale == Some(self.brush.scale.to_bits()) {
                             std::mem::take(&mut self.boxes)
                         } else {
+                            self.brush.inline_text.clear();
                             Vec::new()
                         },
                     )
@@ -410,8 +426,13 @@ impl<D: DataSource> Presenter<D> {
         if self.last_frame_succeeded && target != FrameTarget::Geometry {
             self.frame_absence();
         }
+        let access_boxes_changed =
+            self.access_boxes_serial == 0 || !same_access_boxes(&self.boxes, &boxes);
         self.boxes = boxes;
         self.boxes_serial += 1;
+        if access_boxes_changed {
+            self.access_boxes_serial += 1;
+        }
         if self.last_frame_succeeded {
             self.boxes_page = page;
             self.ranges.shown.set(self.ranges.session());
@@ -420,23 +441,41 @@ impl<D: DataSource> Presenter<D> {
         if self.last_frame_succeeded {
             self.host.flow_damage.clear();
         }
-        if self.last_frame_succeeded && !deferred {
+        // A reveal probe paints the live tree: nothing in it was clamped by replay.
+        if self.last_frame_succeeded && !deferred && !reveal_probe {
             let mut published = Vec::new();
             if let Some(region) = self.host.content_region() {
                 // Replay clamps against the selected picture BEFORE drawing.
                 // Publish precisely those offsets only after backend success;
                 // failed B must not shrink A's still-visible scroll state.
-                for b in &self.boxes {
-                    if let Some(offset) = b.scroll {
-                        if self.host.kernel().node(b.id).is_some_and(|n| {
-                            self.brush.region_scroll_bounds(region, n.key).is_some()
-                        }) && (offset != (0., 0.) || self.scroll.contains_key(&b.id))
-                        {
-                            let before = self.scroll.insert(b.id, offset).unwrap_or_default();
-                            if before != offset {
-                                published.push(b.id);
-                            }
-                        }
+                // A box holds a claimed scroller's displacement of its offset
+                // (LLP 1123 D14), so the CSS offset is clamped here as replay
+                // clamped it rather than read back from the box.
+                for b in self.boxes.iter().filter(|b| b.scroll.is_some()) {
+                    let Some(key) = self.host.kernel().node(b.id).map(|n| n.key) else {
+                        continue;
+                    };
+                    let (Some(bounds), Some(&before)) = (
+                        self.brush.region_scroll_bounds(region, key),
+                        self.scroll.get(&b.id),
+                    ) else {
+                        continue;
+                    };
+                    let offset = bounds.clamp(before);
+                    debug_assert_eq!(
+                        b.scroll,
+                        Some(
+                            b.claim
+                                .as_deref()
+                                .copied()
+                                .unwrap_or_default()
+                                .displacement(offset)
+                        ),
+                        "replay paints the offset it publishes"
+                    );
+                    if offset != before {
+                        self.scroll.insert(b.id, offset);
+                        published.push(b.id);
                     }
                 }
             }
@@ -471,6 +510,9 @@ impl<D: DataSource> Presenter<D> {
         }
         self.dirty = self.collection.pending();
         if self.last_frame_succeeded {
+            if target != FrameTarget::Geometry {
+                self.picture_dirty = false;
+            }
             self.image_paint_pending = false;
             if target != FrameTarget::Geometry && !reveal_probe && !self.images.reveal.in_screenshot
             {
@@ -478,8 +520,12 @@ impl<D: DataSource> Presenter<D> {
             }
         }
         if !reveal_reports.is_empty() {
-            if let Some(e) = self.host.set_intrinsics(reveal_reports) {
+            let (err, moved) = self.host.set_intrinsics_changed(reveal_reports);
+            if let Some(e) = err {
                 self.host.log(e);
+            }
+            if moved {
+                self.dirty = true;
             }
         }
         if let Some(e) = self.sync_images() {
@@ -487,6 +533,22 @@ impl<D: DataSource> Presenter<D> {
         }
         pixmap
     }
+}
+
+pub(crate) fn same_access_boxes(
+    a: &[crate::paint::PaintedBox],
+    b: &[crate::paint::PaintedBox],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.id == y.id
+                && x.rect == y.rect
+                && x.clip == y.clip
+                && x.scroll == y.scroll
+                && x.visible == y.visible
+                && x.pointer_hit == y.pointer_hit
+                && x.editing == y.editing
+        })
 }
 
 fn retained_surface(old: &Arc<Pixmap>, viewport: (f32, f32), scale: f32) -> Arc<Pixmap> {

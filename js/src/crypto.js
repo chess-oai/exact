@@ -655,10 +655,10 @@
           handle = "exact.key:" + platformUuid();
         keeping.set(key, handle);
         return hostWork(keysDoor.put(handle, { privateKey: pair.privateKey, publicKey: pair.publicKey })).then(
-          function () {
+          function (kept) {
             if (keeping.get(key) !== handle) return;
             keeping.delete(key);
-            env.store().set(name, handle);
+            env.store().set(name, kept || handle);
           },
           function (e) {
             if (keeping.get(key) === handle) keeping.delete(key);

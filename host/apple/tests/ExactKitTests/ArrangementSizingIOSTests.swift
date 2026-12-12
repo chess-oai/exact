@@ -580,5 +580,62 @@ final class ArrangementSizingIOSTests: XCTestCase {
         for _ in 0..<5 { layout(); waitForMainQueue() }
         XCTAssertEqual(session.appliedBatches, batches, "allocation and measurement settle without feedback")
     }
+
+    /// A covered node's `boxFill` sublayer (`hasCoverPastOwn == true`, as on an `ArrangementPane` scroller
+    /// reaching under the Duo's 84pt side rail) must animate with its parent inside an animated arrangement
+    /// instead of snapping under `CATransaction.setDisableActions(true)`.
+    func testCoveredBoxFillAnimatesWithItsParentInsideAnAnimatedArrangement() throws {
+        guard #available(iOS 27.1, *) else { throw XCTSkip("arrangements require iOS 27.1") }
+        guard let scene = hostedWindowScene() else { throw missing("scene", "a frame that shows the pane needs a scene") }
+        let (session, controller, pane) = try fixture(CGSize(width: 1000, height: 600))
+        let primary = try node("primary")
+        guard showAcross(controller, in: scene) else { throw missing("hinge", "the scene must show both panes side by side") }
+        controller.updateArrangement(across(.absolute(300)))
+        waitFor("the pane settles at 300 points", cap: 5) {
+            self.window?.layoutIfNeeded(); controller.view.layoutIfNeeded()
+            return abs(primary.bounds.width - 300) < 1 && session.presenter.showed(primary)
+        }
+        // Give `primary` a translucent background and reach its child `message` past the right edge so
+        // `primary.requiredCover()` keeps `hasCoverPastOwn == true` (`boxFill`) across the resize.
+        let message = try node("message")
+        session.apply(wireBatch([
+            ["op": "style", "id": primary.id, "style": ["background_color": [255, 149, 0, 31]]],
+            ["op": "reach", "id": message.id, "reach": [0.0, 40.0, 0.0, 0.0]],
+        ]))
+        let fill = try XCTUnwrap(primary.boxFill, "covered node with background paints via boxFill")
+        XCTAssertTrue(fill is BoxPartLayer, "boxFill uses BoxPartLayer so geometry follows UIKit animations")
+        let initialWidth = fill.frame.width
+        XCTAssertEqual(initialWidth, primary.ownBox.width, accuracy: 1)
+
+        UIView.animate(withDuration: 0.3) {
+            controller.updateArrangement(self.across(.absolute(400)))
+            controller.view.layoutIfNeeded()
+        }
+        XCTAssertEqual(pane.bounds.width, 400, accuracy: 1)
+        XCTAssertTrue(primary.boxFill === fill, "boxFill stays mounted across covered resize")
+        XCTAssertEqual(fill.frame.width, primary.ownBox.width, accuracy: 1, "boxFill resized with ownBox")
+        XCTAssertGreaterThan(fill.frame.width, initialWidth + 50)
+        XCTAssertNotNil(fill.animation(forKey: "bounds.size") ?? fill.animation(forKey: "bounds") ?? fill.animation(forKey: "position"),
+                        "covered boxFill animates with its parent instead of snapping")
+    }
+
+    /// An unchanged `arrangements.sync()` must neither bump `scrollLayoutEpoch` nor trigger a redundant
+    /// `owners.publish()`, and off-window arrangement entries are skipped during `refreshContentSizes()`.
+    func testUnchangedArrangementSyncDoesNotBumpScrollEpochOrPublishOwners() throws {
+        guard #available(iOS 27.1, *) else { throw XCTSkip("arrangements require iOS 27.1") }
+        let (session, controller, _) = try fixture(CGSize(width: 1000, height: 600))
+        let arrangements = session.presenter.arrangements
+        window?.layoutIfNeeded(); controller.view.layoutIfNeeded()
+        waitForActivation(session)
+        waitFor("arrangement settles") { !session.ownerInFlight && !session.hasPublished() }
+
+        let epochBefore = NodeView.scrollLayoutEpoch
+        let batchesBefore = session.appliedBatches
+        arrangements.sync()
+        XCTAssertEqual(NodeView.scrollLayoutEpoch, epochBefore,
+                       "unchanged arrangement sync must not bump scrollLayoutEpoch")
+        XCTAssertEqual(session.appliedBatches, batchesBefore,
+                       "unchanged arrangement sync must not trigger redundant owner publish batches")
+    }
 }
 #endif

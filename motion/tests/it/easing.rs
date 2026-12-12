@@ -322,3 +322,61 @@ fn steps_takes_at_most_two_arguments() {
         assert!(Keyframes::parse(&frames).is_err(), "keyframe {steps}");
     }
 }
+
+/// A curve's narrowest stretch is the reciprocal of its steepest slope,
+/// which the parametric slope y'(t)/x'(t) reaches somewhere inside, and 0
+/// where its input stands still while its output moves.
+#[test]
+fn a_curves_narrowest_stretch_is_its_steepest_slope() {
+    let curves = [
+        [0.25, 0.1, 0.25, 1.0],
+        [0.42, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 0.58, 1.0],
+        [0.42, 0.0, 0.58, 1.0],
+        [0.2, 0.0, 0.0, 1.0],
+        [0.3, -0.5, 0.7, 1.5],
+        [0.5, 2.0, 0.5, 2.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [0.1, 0.9, 0.9, 0.1],
+        [0.9, 0.1, 0.1, 0.9],
+    ];
+    for [x1, y1, x2, y2] in curves {
+        let derivative = |c1: f64, c2: f64, t: f64| {
+            3.0 * (1.0 - t) * (1.0 - t) * c1
+                + 6.0 * (1.0 - t) * t * (c2 - c1)
+                + 3.0 * t * t * (1.0 - c2)
+        };
+        let steepest = (1..100_000)
+            .map(|i| i as f64 / 100_000.0)
+            .map(|t| (derivative(y1, y2, t) / derivative(x1, x2, t)).abs())
+            .fold(0.0, f64::max);
+        let narrowest = Easing::CubicBezier { x1, y1, x2, y2 }.narrowest();
+        let bound = 1.0 / narrowest;
+        assert!(
+            steepest <= bound * (1.0 + 1e-9) && steepest >= bound * 0.999,
+            "cubic-bezier({x1}, {y1}, {x2}, {y2}): slope {steepest}, bound {bound}"
+        );
+    }
+    // `ease` is steepest early on, `ease-in` at its end.
+    assert!((1.0 / Easing::Ease.narrowest() - 2.28806).abs() < 1e-5);
+    assert!((Easing::EaseIn.narrowest() - 0.58).abs() < 1e-12);
+    assert!((Easing::EaseInOut.narrowest() - 0.58).abs() < 1e-12);
+    for [x1, y1, x2, y2] in [
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 1.0, 0.0],
+        [0.5, 0.0, 1.0, 0.5],
+    ] {
+        let curve = Easing::CubicBezier { x1, y1, x2, y2 };
+        assert_eq!(curve.narrowest(), 0.0, "{}", curve.css());
+    }
+    // Its input climbs 1.1e-16 at its end, where the output climbs 0.5: its
+    // derivative's power form loses that to cancellation.
+    let x2 = 1.0 - f64::EPSILON / 2.0;
+    let curve = Easing::CubicBezier {
+        x1: 0.0006,
+        y1: 0.0,
+        x2,
+        y2: 0.5,
+    };
+    assert_eq!(curve.narrowest(), (1.0 - x2) / 0.5, "{}", curve.css());
+}

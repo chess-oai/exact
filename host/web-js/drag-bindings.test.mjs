@@ -267,3 +267,62 @@ test.each(['transform', 'height', 'reorder'])('%s remains live inside a modal be
     expect((await browser.state()).slots.releases).toBe(1);
   } finally { await browser.close(); }
 }, 30000);
+
+test('ordinary web JS sheet handles accept numeric and CSS pixel string heights', async () => {
+  const pxDir = mkdtempSync(resolve(root, 'target/drag-bindings-px-'));
+  let pxServer, browser;
+  try {
+    writeFileSync(resolve(pxDir, 'app.json'), JSON.stringify({
+      name: 'Pixel Height Sheet', app: { id: 'test.px-sheet', name: 'Pixel Height Sheet' }, host: { web: {} },
+    }));
+    writeFileSync(resolve(pxDir, 'app.contract'), `component App
+  state releases = 0
+  state mode = 0
+  state boundHeight = "192px"
+  action release(h: number, v: number)
+    releases = releases + 1
+  action nextMode
+    mode = mode + 1
+  view
+    column width=390 height=600 position="relative"
+      button "Next" press=nextMode testId="next-mode"
+      if mode == 0
+        column id="sheet" box-sizing="border-box" position="absolute" left=0 right=0 bottom=0 height=192 min-height=120 max-height=420
+          column heightDragFor="sheet" heightrelease=release testId="header" width="100%" height=60 touch-action="none" background-color="#6699aa"
+      else if mode == 1
+        column id="sheet" box-sizing="border-box" position="absolute" left=0 right=0 bottom=0 height="192px" min-height=120 max-height=420
+          column heightDragFor="sheet" heightrelease=release testId="header" width="100%" height=60 touch-action="none" background-color="#6699aa"
+      else
+        column id="sheet" box-sizing="border-box" position="absolute" left=0 right=0 bottom=0 height=boundHeight min-height=120 max-height=420
+          column heightDragFor="sheet" heightrelease=release testId="header" width="100%" height=60 touch-action="none" background-color="#6699aa"
+`);
+    const dist = resolve(pxDir, 'dist');
+    const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', pxDir, '--out', dist, '--render', 'none'], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: pxDir }, stdout: 'pipe', stderr: 'pipe',
+    });
+    const [status, stdout, stderr] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
+    expect(status, stdout + stderr).toBe(0);
+    const mime = p => p.endsWith('.html') ? 'text/html' : p.endsWith('.css') ? 'text/css' : p.endsWith('.wasm') ? 'application/wasm' : 'text/javascript';
+    pxServer = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+      const p = new URL(req.url).pathname.slice(1) || 'index.html';
+      const f = resolve(dist, p);
+      return existsSync(f) ? new Response(Bun.file(f), { headers: { 'Content-Type': mime(p) } }) : new Response('not found', { status: 404 });
+    } });
+    browser = await open({ host: 'web', url: pxServer.url.href, size: [390, 600] });
+    await browser.tap('header', { drag: { dx: 0, dy: -40, over: 200 } });
+    await browser.clock('settle');
+    expect((await browser.state()).slots.releases).toBe(1);
+    await browser.tap('next-mode');
+    await browser.tap('header', { drag: { dx: 0, dy: -40, over: 200 } });
+    await browser.clock('settle');
+    expect((await browser.state()).slots.releases).toBe(2);
+    await browser.tap('next-mode');
+    await browser.tap('header', { drag: { dx: 0, dy: -40, over: 200 } });
+    await browser.clock('settle');
+    expect((await browser.state()).slots.releases).toBe(3);
+  } finally {
+    await browser?.close();
+    pxServer?.stop(true);
+    rmSync(pxDir, { recursive: true, force: true });
+  }
+}, 60_000);

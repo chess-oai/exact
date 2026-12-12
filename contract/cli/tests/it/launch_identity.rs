@@ -97,3 +97,62 @@ fn an_identifying_argument_of_the_launch_is_named_with_with() {
         assert_eq!(warned(&library(call)), [], "{call}");
     }
 }
+
+#[test]
+fn component_uses_with_distinct_prop_values_emit_one_authored_launch_warning() {
+    let app = crate::diagnostics::App::new("launch-identity-prop-dedup");
+    let uses: String = (0..23)
+        .map(|i| format!("      Part(value={i}, label=\"p{i}\")\n"))
+        .collect();
+    let root = app.write(
+        "app.contract",
+        &format!(
+            "shape Time\n  epochAtZero: number\nshape Library\n  ready: bool\ncomponent App\n  view\n    column\n{uses}component Part\n  props\n    value: number\n    label: string\n  resource time = exactTime() as shape Time\n  resource lib = loadLibrary(value, time.epochAtZero) with label as shape Library\n  view\n    text \"ok\"\n"
+        ),
+    );
+    let advised = contract::compile_path_advised(
+        &root,
+        false,
+        contract_lower::Profile::Web,
+        contract_lower::MAX_WARNINGS,
+    );
+    assert!(advised.compiled.0.is_ok(), "{:?}", advised.compiled.0.err());
+    assert_eq!(advised.omitted, 0, "{:?}", advised.compiled.1);
+    let launch: Vec<_> = advised
+        .compiled
+        .1
+        .iter()
+        .filter(|w| w.id == "lower-resource-launch-identity")
+        .collect();
+    assert_eq!(launch.len(), 1, "{launch:?}");
+    let message = &launch[0].message;
+    assert!(
+        message.contains("because `time.epochAtZero` changes every launch")
+            && message
+                .contains("(`resource lib = loadLibrary(value) with time.epochAtZero, label`)"),
+        "{message}"
+    );
+
+    let accepted = app.write(
+        "accepted.contract",
+        &format!(
+            "shape Time\n  epochAtZero: number\nshape Library\n  ready: bool\ncomponent App\n  view\n    column\n{uses}component Part\n  props\n    value: number\n    label: string\n  resource time = exactTime() as shape Time\n  // exact-accept lower-resource-launch-identity\n  resource lib = loadLibrary(value, time.epochAtZero) with label as shape Library\n  view\n    text \"ok\"\n"
+        ),
+    );
+    let advised = contract::compile_path_advised(
+        &accepted,
+        false,
+        contract_lower::Profile::Web,
+        contract_lower::MAX_WARNINGS,
+    );
+    assert!(advised.compiled.0.is_ok(), "{:?}", advised.compiled.0.err());
+    assert!(
+        !advised
+            .compiled
+            .1
+            .iter()
+            .any(|w| w.id == "lower-resource-launch-identity"),
+        "{:?}",
+        advised.compiled.1
+    );
+}

@@ -335,5 +335,93 @@ final class DialogGeometryIOSTests: XCTestCase {
         recognizer.touchesEnded([touch], with: event)
         XCTAssertEqual(downs, [dialog.id], "the dialog hears it and the authored-inert page does not")
     }
+
+    /// Relayed touches from a modal dialog pass over an authored-inert ancestor
+    /// listener to reach a live listening ancestor above it — for pointer,
+    /// double tap, and contextmenu relays, both with and without a listener in
+    /// the dialog — while an authored-inert child inside the dialog silences all.
+    func testRelayedTouchesPassOverAnAuthoredInertAncestorToALiveListenerAbove() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "a dialog's sheet needs a scene's window") }
+        let p = Presenter()
+        let host = UIViewController(), w = UIWindow(windowScene: scene)
+        w.frame = w.screen.bounds; w.rootViewController = host; w.makeKeyAndVisible()
+        p.viewport.frame = host.view.bounds
+        host.view.addSubview(p.viewport)
+        window = w
+        defer { p.menus.reset(); host.dismiss(animated: false) }
+
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "handlers": ["pointerdown", "pointerup", "dblclick", "contextmenu"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["inert": "true"], "handlers": ["pointerdown", "pointerup", "dblclick", "contextmenu"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["id": "sheet", "semanticTag": "dialog"]],
+            ["op": "create", "id": 4, "kind": "view", "props": ["id": "content"]],
+            ["op": "create", "id": 5, "kind": "view", "props": ["inert": "true"]],
+            ["op": "create", "id": 6, "kind": "view", "props": ["id": "inert-child"]],
+            ["op": "children", "id": 5, "ids": [6]],
+            ["op": "children", "id": 3, "ids": [4, 5]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 320.0, "h": 400.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 300.0, "h": 240.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 0.0, "w": 150.0, "h": 80.0],
+            ["op": "frame", "id": 5, "x": 0.0, "y": 90.0, "w": 150.0, "h": 80.0],
+            ["op": "frame", "id": 6, "x": 0.0, "y": 0.0, "w": 150.0, "h": 80.0],
+        ]))
+        p.viewport.layoutIfNeeded()
+        p.dialogCommand("showModal", "sheet")
+        until("the dialog sheet appeared") { host.presentedViewController is DialogSheetController && !p.menus.inTransition }
+
+        let outer = try XCTUnwrap(p.views[1])
+        let inertBox = try XCTUnwrap(p.views[2])
+        let dialog = try XCTUnwrap(p.views[3])
+        let content = try XCTUnwrap(p.views[4])
+        let inertChild = try XCTUnwrap(p.views[6])
+        let sheet = try XCTUnwrap(host.presentedViewController as? DialogSheetController)
+        let mount = try XCTUnwrap(sheet.view)
+        let relayPointer = try XCTUnwrap(mount.gestureRecognizers?.compactMap { $0 as? PointerRecognizer }.first { $0.relay != nil })
+        let relay = try XCTUnwrap(relayPointer.relay)
+        let relayDouble = try XCTUnwrap(mount.gestureRecognizers?.compactMap { $0 as? UITapGestureRecognizer }.first)
+        let relayLong = try XCTUnwrap(mount.gestureRecognizers?.compactMap { $0 as? UILongPressGestureRecognizer }.first)
+
+        XCTAssertFalse(outer.authoredInert)
+        XCTAssertTrue(inertBox.authoredInert)
+        XCTAssertFalse(dialog.authoredInert, "a modal dialog is exempt from ancestors' inert")
+        XCTAssertTrue(inertChild.authoredInert)
+
+        var downs: [UInt32] = []
+        p.onPointer = { id, kind, _ in if kind == .down { downs.append(id) } }
+        let touch = FixedTouch(content, at: CGPoint(x: 20, y: 20)), event = UIEvent()
+
+        // 1. Without a listener in the dialog: pointer, dblclick, and contextmenu relays skip inertBox and reach outer.
+        relayPointer.touchesBegan([touch], with: event)
+        relayPointer.touchesEnded([touch], with: event)
+        XCTAssertEqual(downs, [outer.id], "relayed pointerdown skips inertBox and reaches outer")
+        XCTAssertTrue(relay.listener(content) { $0.handlers.contains("dblclick") } === outer)
+        XCTAssertTrue(relay.longPressListener(content, at: CGPoint(x: 20, y: 20)) === outer)
+        XCTAssertTrue(relay.gestureRecognizer(relayDouble, shouldReceive: touch))
+        XCTAssertTrue(relay.gestureRecognizer(relayLong, shouldReceive: touch))
+
+        // 2. With a pointer listener inside the dialog: the dialog's recognizer delivers to dialog and outer, skipping inertBox.
+        downs = []
+        dialog.handlers.insert("pointerdown"); dialog.syncPointerRecognizer()
+        let dialogPointer = try XCTUnwrap(dialog.gestureRecognizers?.compactMap { $0 as? PointerRecognizer }.first)
+        XCTAssertNil(relay.listener(content) { $0.wantsPointer }, "dialog's own pointer recognizer takes the touch")
+        dialogPointer.touchesBegan([touch], with: event)
+        dialogPointer.touchesEnded([touch], with: event)
+        XCTAssertEqual(downs, [dialog.id, outer.id], "dialog and outer hear pointerdown; inertBox does not")
+
+        // 3. An authored-inert child inside the dialog silences relayed listeners above it.
+        downs = []
+        dialog.handlers = []; dialog.syncPointerRecognizer()
+        let inertTouch = FixedTouch(inertChild, at: CGPoint(x: 20, y: 20))
+        XCTAssertNil(relay.listener(inertChild) { $0.wantsPointer })
+        XCTAssertFalse(relay.gestureRecognizer(relayDouble, shouldReceive: inertTouch))
+        XCTAssertFalse(relay.gestureRecognizer(relayLong, shouldReceive: inertTouch))
+        relayPointer.touchesBegan([inertTouch], with: event)
+        relayPointer.touchesEnded([inertTouch], with: event)
+        XCTAssertTrue(downs.isEmpty, "an authored-inert child inside the dialog reaches no ancestor")
+    }
 }
 #endif

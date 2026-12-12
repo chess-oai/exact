@@ -184,20 +184,55 @@ final class ScrollSnapMacTests: XCTestCase {
     }
 
     func testATypeChangeSettlesTheAxesItsTypeNames() throws {
-        let (_, sv) = try strip((0..<4).map { ("start", Double($0) * 300, 300) })
+        let (_, sv) = try strip((0..<4).map { ("start", Double($0) * 300, 300) }, type: "none")
+        let p = try XCTUnwrap(presenter)
+        p.apply(wireBatch([snapType("none", both: true),
+                           ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 300],
+                           ["op": "content", "id": 1, "w": 1200, "h": 900],
+                           ["op": "frame", "id": 11, "x": 300, "y": 300, "w": 300, "h": 300],
+                           ["op": "props", "id": 1, "set": ["scrollLeft": "260", "scrollTop": "260"]]]))
+        XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 260, y: 260))
+        p.apply(wireBatch([snapType("x mandatory", both: true)]))
+        XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 300, y: 260))
+        p.apply(wireBatch([snapType("none", both: true), ["op": "props", "id": 1, "set": ["scrollLeft": "260", "scrollTop": "260"]]]))
+        XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 260, y: 260))
+        p.apply(wireBatch([snapType("y mandatory", both: true)]))
+        XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 260, y: 300))
+        p.apply(wireBatch([snapType("both mandatory", both: true)]))
+        XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 300, y: 300))
+    }
+
+    /// CSS Scroll Snap 1 §4.1.2 (#2839): authored programmatic offsets (`scrollLeft` / `scrollTop`)
+    /// snap along each axis `scroll-snap-type` names and ignore `scroll-snap-stop: always` on explicit jumps.
+    func testAuthoredOffsetSnapsPerCssScrollSnap() throws {
+        let (_, sv) = try strip((0..<4).map { ("start", Double($0) * 300, 300) }, type: "x mandatory", stop: "always")
         let p = try XCTUnwrap(presenter)
         p.apply(wireBatch([snapType("x mandatory", both: true),
                            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 300],
                            ["op": "content", "id": 1, "w": 1200, "h": 900],
                            ["op": "frame", "id": 11, "x": 300, "y": 300, "w": 300, "h": 300],
                            ["op": "props", "id": 1, "set": ["scrollLeft": "260", "scrollTop": "260"]]]))
-        XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 260, y: 260))
-        p.apply(wireBatch([snapType("none", both: true), snapType("x mandatory", both: true)]))
-        XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 260, y: 260))
-        p.apply(wireBatch([snapType("y mandatory", both: true)]))
+        XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 300, y: 260), "x mandatory snaps scrollLeft and leaves scrollTop")
+
+        // Explicit programmatic jump bypasses intermediate `scroll-snap-stop: always` areas.
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["scrollLeft": "860"]]]))
+        XCTAssertEqual(sv.contentView.bounds.origin.x, 900, accuracy: 0.01)
+
+        // y mandatory snaps scrollTop and leaves scrollLeft.
+        p.apply(wireBatch([snapType("y mandatory", both: true),
+                           ["op": "props", "id": 1, "set": ["scrollLeft": "260", "scrollTop": "260"]]]))
         XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 260, y: 300))
-        p.apply(wireBatch([snapType("both mandatory", both: true)]))
+
+        // both mandatory snaps both axes.
+        p.apply(wireBatch([snapType("both mandatory", both: true),
+                           ["op": "props", "id": 1, "set": ["scrollLeft": "260", "scrollTop": "260"]]]))
         XCTAssertEqual(sv.contentView.bounds.origin, CGPoint(x: 300, y: 300))
+
+        // Proximity snaps within port/3 (100 pt) and leaves farther offsets unsnapped.
+        p.apply(wireBatch([snapType("x", both: true), ["op": "props", "id": 1, "set": ["scrollLeft": "260"]]]))
+        XCTAssertEqual(sv.contentView.bounds.origin.x, 300, accuracy: 0.01)
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["scrollLeft": "150"]]]))
+        XCTAssertEqual(sv.contentView.bounds.origin.x, 150, accuracy: 0.01)
     }
 
     func testEnablingMandatorySnapWaitsForTheAuthoredAnimation() throws {

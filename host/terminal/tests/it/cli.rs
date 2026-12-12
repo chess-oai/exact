@@ -825,6 +825,45 @@ fn an_image_in_text_takes_no_cell_and_leaves_the_runs_after_it_their_paint() {
 }
 
 #[test]
+fn tree_prints_field_values_and_masks_passwords() {
+    let path = crate::Temp::entry(
+        format!("exact-terminal-cli-{}-field-tree", std::process::id()),
+        r#"component App
+  view
+    column
+      input value="typed" testId="field"
+      input type="password" value="secret" testId="pw"
+      input value="" testId="empty"
+"#,
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
+        .arg(&*path)
+        .args(["--size", "40x6", "--drive", "tree"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tree = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        tree.contains("TextInput #field") && tree.contains("\"typed\""),
+        "{tree}"
+    );
+    assert!(
+        tree.contains("TextInput #pw") && tree.contains("\"••••••\""),
+        "{tree}"
+    );
+    assert!(!tree.contains("secret"), "{tree}");
+    assert!(
+        tree.lines()
+            .any(|l| l.contains("TextInput #empty") && !l.contains('"')),
+        "{tree}"
+    );
+}
+
+#[test]
 fn typing_a_disabled_field_never_falls_back_to_previous_focus() {
     let (ok, out, err) = run(
         "disabled-type",

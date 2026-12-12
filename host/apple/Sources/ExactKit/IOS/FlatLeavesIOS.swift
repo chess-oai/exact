@@ -154,14 +154,14 @@ package final class FlatLeaves {
         return r
     }
 
-    func documentOverflow(of host: NodeView, in document: UIView) -> CGRect? {
+    func documentOverflow(of host: NodeView, project: (CGRect) -> CGRect?) -> CGRect? {
         var below = children(of: host.id) ?? [], reach: CGRect?
         while let id = below.popLast() {
             guard let leaf = leaves[id] else { continue }
             below.append(contentsOf: children(of: id) ?? [])
             guard leaf.frame.width > 0, leaf.frame.height > 0,
-                  let frame = frameInHost(id) else { continue }
-            let box = host.drawnRect(frame, in: document)
+                  let frame = frameInHost(id),
+                  let box = project(frame) else { continue }
             reach = reach.map { $0.union(box) } ?? box
         }
         return reach

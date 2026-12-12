@@ -15,6 +15,7 @@ import { need } from '../../scripts/coverage.mjs';
 import { builtFile } from '../web-js/content-names.mjs';
 import { bundleHostModule, localImports } from '../web-js/glue.mjs';
 import { loadEmpty, runtimeSource, stageRuntime, stageHostHelpers } from './tests/stand-ins.mjs';
+import { compilerCargo } from '../../scripts/tools.mjs';
 const { unavailable } = chromium(), chromeTest = need('chrome', unavailable);
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
@@ -23,17 +24,16 @@ const realHelpers = `export { fetchTarget, ownWithout, redirectOf, signalDeadlin
 const sets = new Map();
 const normalizers = new Map();
 function builtNormalizer(target, run = spawnSync) {
-  const result = run('cargo', ['build', '-q', '-p', 'exact-web-js'], { cwd: ROOT, encoding: 'utf8' });
+  const cargo = compilerCargo('build', process.env, process.env.CARGO_TARGET_DIR, { pkg: 'exact-web-js' }), result = run(cargo.cmd, cargo.pre, { cwd: ROOT, env: cargo.env, encoding: 'utf8' });
   if (result.status !== 0) throw new Error(result.stderr || 'grant normalizer build failed');
   return target;
 }
-const normalizerTarget = resolve(process.env.CARGO_TARGET_DIR || resolve(ROOT, 'target'), `debug/exact-web-js${process.platform === 'win32' ? '.exe' : ''}`);
+const normalizerTarget = resolve(ROOT, process.env.CARGO_TARGET_DIR || 'target', `debug/exact-web-js${process.platform === 'win32' ? '.exe' : ''}`);
 normalizers.set(normalizerTarget, builtNormalizer(normalizerTarget));
 function normalized(spec, { target = normalizerTarget, build = spawnSync, run = spawnSync } = {}) {
   if (sets.has(spec)) return sets.get(spec);
   if (!normalizers.has(target)) normalizers.set(target, builtNormalizer(target, build));
-  const scratch = mkdtempSync(resolve(tmpdir(), 'exact-grants-'));
-  const input = resolve(scratch, 'grants.txt');
+  const scratch = mkdtempSync(resolve(tmpdir(), 'exact-grants-')), input = resolve(scratch, 'grants.txt');
   writeFileSync(input, spec);
   const result = run(normalizers.get(target), ['normalize-grants', input], { cwd: ROOT, encoding: 'utf8' });
   rmSync(scratch, { recursive: true });
@@ -63,7 +63,7 @@ test('grant normalization rebuilds when an old binary exists', () => {
       },
     });
     expect(set).toEqual({ grants: [] });
-    expect(calls).toEqual([['cargo', ['build', '-q', '-p', 'exact-web-js']]]);
+    expect(calls).toEqual([['cargo', compilerCargo('build', process.env, process.env.CARGO_TARGET_DIR, { pkg: 'exact-web-js' }).pre]]);
   } finally { rmSync(scratch, { recursive: true }); }
 });
 const text = result => new TextDecoder().decode(result.body);
@@ -461,8 +461,7 @@ test('sealed native tuples still require valid source grammar and exact decoded 
 
 test('the production file command refuses a source outside the admitted fs.read prefix', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-files-admission-'));
-  // The real modules files.js needs, and a stand-in for any other it imports; the test's own below replace some. The
-  // runtime's stand-in states the values files.js reads, and every other name files.js takes from it does nothing.
+  // The real modules files.js needs, plus a minimal rt.js stand-in.
   const runtimeValues = { journal: '[]', clock: '{now:0,agent:true}', inflight: '{n:0}', Hosts: '{}', OnHooks: '{}', Views: 'new Map()', data: "{appId:'test.files'}", nextTicket: '()=>1', viewId: '()=>1', painted: '()=>Promise.resolve()' };
   stageRuntime(dir, ['rt-link.js', 'pointer.js', 'url.js'], { 'rt.js': runtimeValues }, ['files.js']);
   writeFileSync(resolve(dir, 'files.js'), runtimeSource('files.js').replace("from './navigation.js'", "from './navigation-stub.js'"));
@@ -475,14 +474,15 @@ test('the production file command refuses a source outside the admitted fs.read 
   globalThis.exact = {};
   try {
     const admission = await import(pathToFileURL(resolve(dir, 'admission.js')).href);
-    admission.setAppGrantSet(normalized('fs.read app:/elsewhere'));
+    admission.setAppGrantSet(normalized('fs.read app:/cache'));
     const runtime = await import(pathToFileURL(resolve(dir, 'rt.js')).href);
     await import(pathToFileURL(resolve(dir, 'files.js')).href);
     runtime.Hosts.saveFile('export', 'app:/data/notes.json', 'notes.json');
     expect(runtime.journal.at(-1)).toContain('outside the app\'s fs.read grants');
-    // and the admitted prefix is not refused: the grant check itself ran
-    const said = runtime.journal.length;
     runtime.Hosts.saveFile('export', 'app:/elsewhere/ok.json', 'ok.json');
+    expect(runtime.journal.at(-1)).toContain('is not an app:/ file');
+    const said = runtime.journal.length;
+    runtime.Hosts.saveFile('export', 'app:/cache/ok.json', 'ok.json');
     expect(runtime.journal.slice(said).filter(line => line.includes('refused'))).toEqual([]);
   } finally {
     if (documentDescriptor) Object.defineProperty(globalThis, 'document', documentDescriptor); else delete globalThis.document;
@@ -863,17 +863,17 @@ test('rust-data decodes an ABI child scope before the production executor refuse
   const response = fill => {
     const bytes = [], u8 = value => bytes.push(value), u32 = value => bytes.push(value & 255, value >>> 8 & 255, value >>> 16 & 255, value >>> 24 & 255);
     const string = value => { const encoded = new TextEncoder().encode(value); u32(encoded.length); bytes.push(...encoded); };
-    u32(18); fill({ u8, u32, string }); output = Uint8Array.from(bytes); new Uint8Array(memory.buffer, out, output.length).set(output);
+    u32(20); fill({ u8, u32, string }); output = Uint8Array.from(bytes); new Uint8Array(memory.buffer, out, output.length).set(output);
   };
   const exports = {
-    memory, exact_logic_abi: () => 18, exact_logic_create: () => 1, exact_logic_alloc: () => 16, exact_logic_dealloc() {},
+    memory, exact_logic_abi: () => 20, exact_logic_create: () => 1, exact_logic_alloc: () => 16, exact_logic_dealloc() {},
     exact_logic_output: () => out, exact_logic_output_len: () => output.length,
     exact_logic_call(_session, pointer) {
       const code = new Uint8Array(memory.buffer)[pointer + 4];
       if (code === 0) response(w => { w.u8(0); w.string('test.rust'); w.string('  net.fetch https://api.example\n net.fetch https://outside.example\n\n secret.keep token  '); });
       else if (code === 1 || code === 2) response(w => { w.u8(0); w.u8(0); w.u8(3); });
       else if (code === 3) response(w => {
-        w.u8(2); w.u8(0); w.u32(0); w.u32(0); w.u32(0); w.u8(0); w.u32(0); w.u8(0); w.u32(0); w.u32(0); w.u8(0); w.string(''); w.u8(1); w.u8(1); w.string('net.fetch https://api.example'); w.string('GET');
+        w.u8(2); w.u8(0); w.u32(0); w.u32(0); w.u32(0); w.u32(0); w.u8(0); w.u32(0); w.u8(0); w.u32(0); w.u32(0); w.u8(0); w.string(''); w.u8(1); w.u8(1); w.string('net.fetch https://api.example'); w.string('GET');
         w.string('https://outside.example/private'); w.u32(0); w.u32(0);
       });
       else throw new Error(`unexpected logic call ${code}`);

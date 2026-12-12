@@ -105,6 +105,10 @@ impl Facts {
         self.delivering.is_some()
     }
 
+    pub(super) fn list_latched(&self, i: usize) -> bool {
+        self.marked && self.latched_lists.contains(&i)
+    }
+
     /// Row `i`'s record.
     pub(super) fn row(&self, i: usize) -> RowFacts {
         RowFacts {
@@ -280,7 +284,7 @@ impl Facts {
     }
 
     /// Whether row `i` shows the answer the delivery being made installed for `args`.
-    fn installs(&self, i: usize, args: &[Value]) -> bool {
+    pub(super) fn installs(&self, i: usize, args: &[Value]) -> bool {
         self.installed.contains(&i) && self.candidate(i, args).is_some()
     }
 
@@ -332,6 +336,7 @@ impl<D: DataSource> Runner<D> {
         g.fresh.clear();
         g.latched_lists.clear();
         if !on {
+            self.sync_geometry_current_flags();
             return;
         }
         self.geometry.published_at = self.facts_layouts();
@@ -368,6 +373,36 @@ impl<D: DataSource> Runner<D> {
             }
         }
         self.geometry.owed = !self.owed_deliveries().is_empty();
+        self.sync_geometry_current_flags();
+    }
+
+    /// Recompute `current` for geometry rows and geometry families from the
+    /// last settled arguments after `self.geometry.marked` toggles. Leaves
+    /// `self.settled` untouched so derives still observe the change on the
+    /// next settlement.
+    fn sync_geometry_current_flags(&mut self) {
+        let declared = self.plan.resources.len();
+        for i in 0..self.resources.len() {
+            if !self.is_family(i) && facts::is_geometry(self.plan.str(self.resource_row(i).source))
+            {
+                let current = {
+                    let args = self
+                        .settled
+                        .as_ref()
+                        .and_then(|s| s.resource_args(i))
+                        .unwrap_or(&[]);
+                    self.is_current(i, self.resources[i].state.as_ref(), args)
+                };
+                self.resources[i].current = current;
+            }
+        }
+        for i in 0..declared {
+            if self.is_family(i) && facts::is_geometry(self.plan.str(self.resource_row(i).source)) {
+                let members = self.listed(i);
+                let all = members.iter().all(|&m| self.resources[m].current);
+                self.resources[i].current = self.list_current(i, &members, all);
+            }
+        }
     }
 
     /// An external viewport or fold change starts a new unmarked geometry chain at the next layout

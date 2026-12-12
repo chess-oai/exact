@@ -729,3 +729,43 @@ fn fold_with_answers_an_unchanged_design_from_the_last() {
         .unwrap();
     assert!(warm * 2 < cold, "again {warm:?}, the first {cold:?}");
 }
+
+#[test]
+fn ranged_param_out_of_range_is_caught_when_another_tuple_divides_by_zero() {
+    let src = r##"component App
+  params
+    p0: number = "0.5"  range="0..1"
+  view
+    column opacity="param.p0"
+      text "x"
+"##;
+    // Base value folds to 2 at `tone=a` (outside 0..1), while clearing `when`
+    // lines would divide by zero at `tone=b` where `den = 0`.
+    let base_bad = "forma t\n\naxes\n  tone = a | b\n\ndials\n  d: number = 0.5  in 0..1\n\ntheme\n  accent.fill = #0a7aff\n  den: number = 0.5\n    when tone=b: 0\n\nparams\n  App.p0 = calc(1 / den)\n    when tone=b: d\n";
+    let path = app(
+        "range-div0-base",
+        &[("app.contract", src), ("app.forma", base_bad)],
+    );
+    let e = contract::compile_path(&path).unwrap_err();
+    assert_eq!(e.id, "forma-param-range", "{e:?}");
+    assert_eq!(e.span.line, 15, "{e:?}");
+
+    // Same for an out-of-range `when` line whose probe divides by zero at the
+    // other tuple.
+    let when_bad = "forma t\n\naxes\n  tone = a | b\n\ndials\n  d: number = 0.5  in 0..1\n\ntheme\n  accent.fill = #0a7aff\n  den: number = 0\n    when tone=b: 0.5\n\nparams\n  App.p0 = d\n    when tone=b: calc(1 / den)\n";
+    let path = app(
+        "range-div0-when",
+        &[("app.contract", src), ("app.forma", when_bad)],
+    );
+    let e = contract::compile_path(&path).unwrap_err();
+    assert_eq!(e.id, "forma-param-range", "{e:?}");
+    assert_eq!(e.span.line, 16, "{e:?}");
+
+    // When the value stays inside 0..1 in its own tuple (0.5 at tone=a), it compiles.
+    let ok_design = "forma t\n\naxes\n  tone = a | b\n\ndials\n  d: number = 0.5  in 0..1\n\ntheme\n  accent.fill = #0a7aff\n  den: number = 2\n    when tone=b: 0\n\nparams\n  App.p0 = calc(1 / den)\n    when tone=b: d\n";
+    let path = app(
+        "range-div0-ok",
+        &[("app.contract", src), ("app.forma", ok_design)],
+    );
+    contract::compile_path(&path).unwrap();
+}

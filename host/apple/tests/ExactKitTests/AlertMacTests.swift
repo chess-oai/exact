@@ -961,5 +961,97 @@ final class AlertMacTests: XCTestCase {
         XCTAssertEqual(secure.controlSize, .regular)
         XCTAssertEqual(secure.font?.pointSize, NSFont.systemFontSize(for: .regular))
     }
+
+    func testFocusedNodeFindsAlertPromptLentFieldAndConsumesPendingAutofocus() throws {
+        let p = fixture(field: true)
+        defer { p.alerts.reset() }
+        p.launchAutofocusReleased = false
+        let prompt = try XCTUnwrap(p.views[51])
+        let opener = try XCTUnwrap(p.views[2])
+        XCTAssertTrue(window.makeFirstResponder(opener))
+        p.press(2)
+        let sheet = try XCTUnwrap(p.alerts.sheet)
+        let lent = try XCTUnwrap(prompt.field)
+        XCTAssertTrue(lent.window === sheet)
+        XCTAssertTrue(sheet.makeFirstResponder(lent))
+        XCTAssertTrue(p.focusedNode === prompt, "focusedNode must find the prompt field lent to NSAlert's window")
+        p.restarted(foundFocus: p.focusedNode != nil)
+        XCTAssertTrue(p.launchAutofocusReleased, "finding focus in an alert prompt field must end pending launch autofocus")
+    }
+
+    func testClickBehindAnAlertOverAClosedByAnySheetDoesNotCloseSheetOrWithdrawAlert() throws {
+        let p = fixture()
+        p.dialogs.painted = false
+        defer { p.dialogs.reset() }
+        // Add a non-alert `closedby="any"` dialog (id 60) with a checkbox (61) so it opens as a DialogSheet.
+        p.apply(wireBatch([
+            ["op": "create", "id": 60, "kind": "view", "props": ["id": "sheet", "semanticTag": "dialog", "closedby": "any"]],
+            ["op": "create", "id": 61, "kind": "input", "props": ["type": "checkbox"]],
+            ["op": "children", "id": 60, "ids": [61]],
+            ["op": "children", "id": 1, "ids": [2, 3, 60]],
+            ["op": "frame", "id": 60, "x": 0, "y": 0, "w": 220, "h": 120],
+            ["op": "frame", "id": 61, "x": 10, "y": 10, "w": 80, "h": 24],
+        ]))
+        let sheetDialog = try XCTUnwrap(p.views[60])
+        p.dialogCommand("showModal", "sheet")
+        let sheetWindow = try XCTUnwrap(p.dialogs.entries.last?.sheet?.window)
+        XCTAssertTrue(p.dialogs.isOpen(sheetDialog))
+        // Open the alert over the `closedby="any"` sheet.
+        p.dialogCommand("showModal", "ask")
+        let alertWindow = try XCTUnwrap(p.alerts.sheet)
+        XCTAssertTrue(p.alerts.presented?.window === sheetWindow)
+        XCTAssertTrue(sheetWindow.attachedSheet === alertWindow)
+
+        func click(_ target: NSWindow) -> (Bool, Bool) {
+            let down = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 10, y: 10), modifierFlags: [],
+                                          timestamp: 0, windowNumber: target.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+            let up = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: 10, y: 10), modifierFlags: [],
+                                        timestamp: 0, windowNumber: target.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0)!
+            return (p.dialogs.pointer(down), p.dialogs.pointer(up))
+        }
+        // Clicking behind the alert (on the page window or on the sheet beneath it) must do nothing.
+        XCTAssertEqual(click(window).0, false)
+        XCTAssertEqual(click(window).1, false)
+        XCTAssertEqual(click(sheetWindow).0, false)
+        XCTAssertEqual(click(sheetWindow).1, false)
+        p.dialogs.outside()
+        XCTAssertTrue(p.dialogs.isOpen(sheetDialog), "sheet stays open while an alert stands on it")
+        XCTAssertNotNil(p.alerts.presented, "alert is not withdrawn by a click behind it")
+
+        // Once the alert ends, clicking behind the `closedby="any"` sheet closes it as usual.
+        p.alerts.reset()
+        XCTAssertNil(p.alerts.presented)
+        let after = click(window)
+        XCTAssertTrue(after.0 && after.1)
+        XCTAssertFalse(p.dialogs.isOpen(sheetDialog))
+    }
+
+    func testWithdrawingAnAlertClearsADialogSheetShownOverIt() throws {
+        let p = fixture()
+        p.dialogs.painted = false
+        defer { p.dialogs.reset() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 60, "kind": "view", "props": ["id": "over", "semanticTag": "dialog"]],
+            ["op": "create", "id": 61, "kind": "input", "props": ["type": "checkbox"]],
+            ["op": "children", "id": 60, "ids": [61]],
+            ["op": "children", "id": 1, "ids": [2, 3, 60]],
+            ["op": "frame", "id": 60, "x": 0, "y": 0, "w": 220, "h": 120],
+            ["op": "frame", "id": 61, "x": 10, "y": 10, "w": 80, "h": 24],
+        ]))
+        let alertNode = try XCTUnwrap(p.views[3])
+        let overDialog = try XCTUnwrap(p.views[60])
+        p.dialogCommand("showModal", "ask")
+        let alertSheet = try XCTUnwrap(p.alerts.sheet)
+        p.dialogCommand("showModal", "over")
+        let overSheet = try XCTUnwrap(p.dialogs.entries.last?.sheet)
+        XCTAssertTrue(overSheet.over === alertSheet, "dialog sheet attaches over the open alert")
+        XCTAssertTrue(alertSheet.attachedSheet === overSheet.window)
+
+        // Withdrawing the alert must end the dialog sheet standing on it first.
+        XCTAssertTrue(p.alerts.close(alertNode))
+        XCTAssertNil(p.alerts.presented)
+        XCTAssertFalse(p.dialogs.owns(overDialog), "dialog over withdrawn alert is cleared")
+        XCTAssertNil(alertSheet.attachedSheet)
+    }
 }
 #endif

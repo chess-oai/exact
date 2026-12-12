@@ -922,13 +922,28 @@ need('fixture', builtBake())('push --watch pins the physical app directory acros
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 30_000);
 
-test('readCohortReceiptBlob fetches same-origin unchunked cards, returns null for absent/chunked/missing blobs, and rejects invalid URLs', async () => {
+test('readCohortReceiptBlob fetches same-origin unchunked and chunked cards, returns null for absent/missing blobs, and rejects invalid URLs', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'exact-retired-unit-'));
   try {
     const requested = [];
+    const chunk0 = Buffer.from('{"ok":'), chunk1 = Buffer.from('1}');
+    const c0Sha = sha256(chunk0), c1Sha = sha256(chunk1);
+    const manifest = Buffer.from(JSON.stringify({
+      chunks: [
+        { url: `./${c0Sha}`, sha256: c0Sha, bytes: chunk0.length },
+        { url: `./${c1Sha}`, sha256: c1Sha, bytes: chunk1.length },
+      ],
+    }));
+    const mSha = sha256(manifest);
+    const blobs = new Map([
+      ['1'.repeat(64), Buffer.from('{"ok":1}')],
+      [mSha, manifest],
+      [c0Sha, chunk0],
+      [c1Sha, chunk1],
+    ]);
     const origin = {
       url: 'https://updates.example/',
-      getURL: async (url) => { requested.push(url); return Buffer.from('{"ok":1}'); },
+      getURL: async (url) => { requested.push(url); return blobs.get(url.split('/').at(-1)) ?? null; },
     };
     const app = { id: 'com.exact.x', manifest: {} };
     const stream = { channel: 'prod', compatibilityId: 'a'.repeat(32) };
@@ -938,19 +953,25 @@ test('readCohortReceiptBlob fetches same-origin unchunked cards, returns null fo
       .toEqual(Buffer.from('{"ok":1}'));
     expect(requested).toHaveLength(1);
 
+    // Chunked receipt fetches its manifest and every chunk in order.
     requested.length = 0;
-    for (const head of [
-      {},
-      { cohortReceipt: { ...card, chunked: true } },
-    ]) {
-      expect(await readCohortReceiptBlob(origin, { bytes: Buffer.from(JSON.stringify(head)) }, app, stream)).toBeNull();
-    }
+    const chunkedCard = { url: `../../blobs/${mSha}`, sha256: mSha, bytes: manifest.length, chunked: true };
+    expect(await readCohortReceiptBlob(origin, { bytes: Buffer.from(JSON.stringify({ cohortReceipt: chunkedCard })) }, app, stream))
+      .toEqual({ manifest, chunks: [chunk0, chunk1] });
+    expect(requested).toHaveLength(3);
+
+    // Missing chunk returns null; empty head returns null without fetching.
+    requested.length = 0;
+    expect(await readCohortReceiptBlob(origin, { bytes: Buffer.from('{}') }, app, stream)).toBeNull();
     expect(requested).toEqual([]);
+    const missingChunkOrigin = { url: 'https://updates.example/', getURL: async (url) => (url.endsWith(c1Sha) ? null : blobs.get(url.split('/').at(-1)) ?? null) };
+    expect(await readCohortReceiptBlob(missingChunkOrigin, { bytes: Buffer.from(JSON.stringify({ cohortReceipt: chunkedCard })) }, app, stream)).toBeNull();
 
     const missingOrigin = { url: 'https://updates.example/', getURL: async () => null };
     expect(await readCohortReceiptBlob(missingOrigin, { bytes: Buffer.from(JSON.stringify({ cohortReceipt: card })) }, app, stream)).toBeNull();
 
     for (const [badCard, needle] of [
+      [{ ...card, chunked: false }, 'invalid chunked flag'],
       [{ ...card, url: './cohort receipt.json' }, 'must name an HTTP file on the stream origin'],
       [{ ...card, url: 'https://evil.example/blob' }, 'must name an HTTP file on the stream origin'],
       [{ ...card, url: '../../../../etc/passwd' }, 'climbs above the stream origin'],
@@ -973,6 +994,9 @@ test('readCohortReceiptBlob fetches same-origin unchunked cards, returns null fo
     const overReceipt = verifyRetiredHead(noSpawn.script, Buffer.from('{}'), new Uint8Array(MAX_FILE_BYTES + 1), app, stream);
     expect(overReceipt.retired).toBe(false);
     expect(overReceipt.problem).toContain(String(MAX_FILE_BYTES));
+    const overChunk = verifyRetiredHead(noSpawn.script, Buffer.from('{}'), { manifest: Buffer.from('{}'), chunks: [new Uint8Array(MAX_FILE_BYTES + 1)] }, app, stream);
+    expect(overChunk.retired).toBe(false);
+    expect(overChunk.problem).toContain(String(MAX_FILE_BYTES));
     expect(existsSync(noSpawn.marker), 'oversized buffers must be rejected before framing or spawning').toBe(false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -21,23 +21,10 @@ export function fetch(input, options) {
   return fetchReply(fetchInCall(input, options), call);
 }
 export function fetchReply(promise, call = currentContext()) {
-  return owned(promise).then(responseFor, error => {
+  return owned(promise).then(undefined, error => {
     if (globalThis.__exactRender && error?.renderDeferred) return answering.refuseFetch(error.message, call, error.unavailable);
     throw error;
   });
-}
-// A response's body reads and clones in the module's promise domain, without changing the page's Response prototype:
-// the four Hermes's Response has (js/src/binary.js).
-export function responseFor(response) {
-  if (response instanceof Response) for (const name of ['arrayBuffer', 'json', 'text', 'blob', 'bytes', 'clone']) {
-    const read = response[name];
-    if (typeof read !== 'function') continue;
-    response[name] = function (...args) {
-      const value = read.apply(this, args);
-      return name == 'clone' ? responseFor(value) : AnswerPromise.resolve(value);
-    };
-  }
-  return response;
 }
 function fetchInCall(input, options) {
   try { input = fetchTarget(input, options); } catch (error) { return Promise.reject(error); }
@@ -95,8 +82,8 @@ function fetchInCall(input, options) {
   if (globalThis.__exactRender && (options?.exactBodyFrom !== undefined || options?.exactBodyTo !== undefined)) return fetchNow(input, options, undefined, undefined, 0, kept);
   // An upload or a download to a file is never held (Request::is_held).
   const kind = held && options.exactBodyFrom === undefined && options.exactBodyTo === undefined ? 'held' : 'plain';
-  const owner = answering.call ?? currentContext();
-  const wait = answering.call ? { call: answering.call, kind } : { call: owner, loose: answering.loose };
+  const call = answerOwner(), owner = answering.call ?? currentContext();
+  const wait = call ? { call, kind } : { call: owner, loose: answering.loose };
   if (kind !== 'held' && owner && !letGo(owner)) wait.keep = owner;
   return counting(kind, () => fetchNow(input, options, protocols, wait, 0, kept), false, wait);
 }
@@ -109,7 +96,7 @@ let RenderIO = 0;
 export const unfinishedIO = () => RenderIO > 0;
 function counting(kind, start, background, wait) {
   if (globalThis.__exactRender) RenderIO++;
-  const call = answering.call;
+  const call = answerOwner();
   // The hook that counted the start counts the end, so the two always pair.
   const loose = answering.loose;
   const end = () => {
@@ -126,7 +113,8 @@ function counting(kind, start, background, wait) {
 function fetchNow(input, options, protocols, wait, seq = 0, kept = undefined) {
   if (overlaying.on) return Promise.reject(inOverlay('fetch()'));
   // A mapper makes no fetch (D7), in any turn of its call.
-  if (answering.mapper || answering.mapperCall) return Promise.reject(new Error(answering.mapper ? "fetch() is unavailable in a socket's mapper: it answers each frame now" : "fetch() is unavailable in a stream's mapper: fetch in the answer that opens the stream"));
+  const mapped = mapperRefusal();
+  if (mapped) return Promise.reject(mapped);
   const issueSeq = seq || (signalDeadline.seq?.() ?? 0);
   const call = answering.call, lease = (call ?? answering.promiseCall)?.lease;
   if (call?.mutation) {
@@ -296,13 +284,23 @@ export const files = { appId: null };
 // synchronous part, and the bundle's async helper puts it back at each step of an async function the call made
 // (ts-data.js `__exact_async_context`), as Hermes's prelude carries a mapper's `currentCall`.
 export const answering = { call: null, untraced: new Set(), sockets: false, mapper: null, mapperCall: null, loose: () => {}, heldReply: () => {}, ordinary, page: null, entropy: null, random: null, randomInit: null, epoch: null, onClockRead: null, moduleClock: false, moduleEntropy: false, later: null }; // the hooks: held.js's, set by the page's entry; `ordinary` for ts-data.js; `page`, the runtime's clock, journal, `drive` and `time`, set by ts-data.js
-// Entropy in a promise reaction belongs to its pending call. The page keeps its own Promise and prototype.
+// Entropy and answer ownership in a promise reaction belong to its pending call.
 // Storage delivered after an answer ends belongs to background work (LLP 1097 D2), and so does a promise that
 // follows it or that background work settles (a combinator over storage), as a Hermes drain runs both in the
 // background's turn. A let-go fetch's plain reactions have no answer (LLP 1146 D2); its async steps restore their
 // own. Neither grants sockets or watches.
 const backgroundCall = {};
 const currentContext = () => answering.promiseCall ?? answering.mapperCall ?? answering.call;
+const answerOwner = () => { const c = answering.call ?? answering.promiseCall; return c && c !== backgroundCall && !c.mapper ? c : null; };
+export const mapperRefusal = () => answering.mapper || answering.mapperCall || answering.promiseCall?.mapper
+  ? new Error(`fetch() is unavailable in a ${answering.mapper ? "socket's mapper: it answers each frame now" : "stream's mapper: fetch in the answer that opens the stream"}`) : null;
+const prevThen = Promise.prototype.then, rawThen = prevThen._r ?? prevThen;
+export const onRaw = (p, f) => rawThen.call(Promise.resolve(p), f, f);
+const wrap = (at, f) => typeof f == 'function' ? v => asCall(at === backgroundCall || !letGo(at) ? at : null, () => f(v), 'promiseCall') : f;
+Promise.prototype.then = Object.assign(function then(y, n) {
+  const at = (typeof y == 'function' || typeof n == 'function') && currentContext();
+  return at ? rawThen.call(this, wrap(at, y), wrap(at, n)) : prevThen.call(this, y, n);
+}, { _r: rawThen });
 class AnswerPromise extends Promise {
   constructor(run) {
     const own = {}, mark = settle => value => { own.bg ??= currentContext() === backgroundCall; settle(value); };
@@ -320,17 +318,13 @@ class AnswerPromise extends Promise {
     let out;
     const step = (run, pass) => value => asCall((out.own.bg ||= this.own.bg) && (!at || at.settled) ? backgroundCall : at && !letGo(at) ? at : null,
       () => typeof run == 'function' ? run(value) : pass(value), 'promiseCall');
-    return out = super.then(step(yes, value => value), step(no, error => { throw error; }));
+    return out = rawThen.call(this, step(yes, value => value), step(no, error => { throw error; }));
   }
 }
 export { AnswerPromise as Promise };
 // `promise` in the module's domain; `background`: storage, which background work owns once its answer has ended.
 export const owned = (promise, background) => { promise = AnswerPromise.resolve(promise); promise.own.bg ||= background; return promise; };
-// The page's Response, whose bodies the module reads in its own promise domain.
-const ModuleResponse = new Proxy(Response, {
-  construct: (T, args, to) => responseFor(Reflect.construct(T, args, to)),
-  get: (T, name) => typeof T[name] == 'function' ? (...args) => responseFor(T[name](...args)) : T[name],
-});
+const ModuleResponse = Response;
 // The page's Request, recording how many bytes the body of each one it makes sends, a clone's too (admission.js
 // `requestBodies`), so that a keepalive fetch of one is checked before it goes. Its init's body is read once, and sent
 // as measured (admission.js `sentBody`).
@@ -627,13 +621,12 @@ function nextRandom() {
   if (overlaying.on) throw inOverlay('Math.random()');
   answering.moduleEntropy = true;
   globalThis.__exactAmbientEntropy?.();
-  const stream = answering.page ? answering.random : answering.randomInit;
-  if (stream) {
-    if (!stream.said) {
-      stream.said = true;
-      answering.page?.journal.push(`crypto: the driver seeds this launch's randomness (seed ${stream.seed}), so each launch at that seed draws the same bytes; --seed <n> draws others (LLP 1069.005 D2b)`);
+  if (!globalThis.__exactProduction) {
+    const stream = answering.page ? answering.random : answering.randomInit;
+    if (stream) {
+      noteSeed(stream);
+      return randomFloat(stream(7));
     }
-    return randomFloat(stream(7));
   }
   const b = new Uint8Array(7);
   globalThis.crypto.getRandomValues(b);
@@ -702,7 +695,7 @@ const formatUuid = b => {
 };
 let pageProcessId;
 function currentProcessId() {
-  if (answering.processStream) return answering.processId ??= formatUuid(answering.processStream(16));
+  if (!globalThis.__exactProduction && answering.processStream) return answering.processId ??= formatUuid(answering.processStream(16));
   if (!pageProcessId) {
     pageProcessId = globalThis.__exactProcessId ??= (typeof globalThis.crypto?.randomUUID === 'function'
       ? globalThis.crypto.randomUUID()
@@ -713,8 +706,11 @@ function currentProcessId() {
 const guarded = {
   exactHost() { answerOnly('exactHost()'); return 'web'; },
   exactProcess() {
-    answerOnly('exactProcess()');
-    if (globalThis.__exactRender) throw Object.assign(new Error('exactProcess() is unavailable during render'), { code: 'bake', renderDeferred: true, unavailable: 'process identity' });
+    const call = answerOnly('exactProcess()');
+    if (globalThis.__exactRender) {
+      call.fact = true;
+      throw Object.assign(new Error('exactProcess() is unavailable during render'), { code: 'bake', renderDeferred: true, unavailable: 'process identity' });
+    }
     return Object.freeze({ id: currentProcessId() });
   },
   Date: GuardedDate, Math: GuardedMath, Function: NoFunction, eval: noEval, process: minimalProcess,
@@ -752,13 +748,16 @@ const guarded = {
     getRandomValues: a => {
       answerOnly('crypto.getRandomValues()');
       // The browser's call checks the view and its quota, as it always does.
-      const filled = globalThis.crypto.getRandomValues(a), bytes = seeded(filled.byteLength);
-      if (bytes) new Uint8Array(filled.buffer, filled.byteOffset, filled.byteLength).set(bytes);
+      const filled = globalThis.crypto.getRandomValues(a);
+      if (!globalThis.__exactProduction) {
+        const bytes = seeded(filled.byteLength);
+        if (bytes) new Uint8Array(filled.buffer, filled.byteOffset, filled.byteLength).set(bytes);
+      }
       return filled;
     },
     randomUUID: () => {
       answerOnly('crypto.randomUUID()');
-      const b = seeded(16);
+      const b = !globalThis.__exactProduction ? seeded(16) : null;
       if (!b) return globalThis.crypto.randomUUID();
       // The v4 bits and text of js/src/crypto.js `formatUuid`: one seed draws one id on every host.
       return formatUuid(b);
@@ -770,6 +769,12 @@ function answerOnly(api) {
   if (!call || call.settled || (letGo(call) && !call.kept))
     // ts-data.js sets `page` once the app's module has run, as Hermes's prelude ends `initializing` at its first call.
     throw new Error(`${api} is unavailable ${answering.page ? 'outside an answer' : 'during module initialization'}; call it inside an answer`);
+  return call;
+}
+function noteSeed(stream) {
+  if (stream.said) return;
+  stream.said = true;
+  answering.page?.journal.push(`crypto: the driver seeds this launch's randomness (seed ${stream.seed}), so each launch at that seed draws the same bytes; --seed <n> draws others (LLP 1069.005 D2b)`);
 }
 // Under the driver, the launch seed's stream (LLP 1069.005 D2b), which the page's entry sets before the first
 // answer (`answering.entropy`); null outside it. The journal says so once, at the first draw of any bytes, as a
@@ -777,10 +782,7 @@ function answerOnly(api) {
 function seeded(n) {
   const stream = answering.entropy;
   if (!stream) return null;
-  if (n > 0 && !stream.said) {
-    stream.said = true;
-    answering.page?.journal.push(`crypto: the driver seeds this launch's randomness (seed ${stream.seed}), so each launch at that seed draws the same bytes; --seed <n> draws others (LLP 1069.005 D2b)`);
-  }
+  if (n > 0) noteSeed(stream);
   return stream(n);
 }
 export const { Date, Math, Intl, setTimeout, setInterval, requestAnimationFrame, requestIdleCallback, clearTimeout, clearInterval,

@@ -2,7 +2,10 @@
 //! underlying values into a layer the backend keeps apart, so the reader
 //! moves and fades it every frame without the row being recorded again.
 
-use super::{border, gradient, Backend, FrameTarget, Painter, Presented, Rect4, RunPaint, Shape};
+use super::{
+    border, gradient, shape, Backend, FrameTarget, PaintedBox, Painter, Presented, Rect4, RunPaint,
+    Shape,
+};
 use crate::host::lower::{
     LOWER_COLOR, LOWER_DASH, LOWER_DRAG_TRANSFORM, LOWER_MOVE, LOWER_OPACITY, LOWER_R,
     LOWER_TRANSFORM,
@@ -10,13 +13,226 @@ use crate::host::lower::{
 use crate::image::Bitmap;
 use crate::text::{Paragraph, TextEngine};
 use exact_kernel::motion::motion_node;
+use exact_kernel::ViewId;
+use std::rc::Rc;
 use std::sync::Arc;
 use tiny_skia::{Pixmap, Transform};
 
-/// Walk geometry without drawing pixels.
-pub(super) struct Unpainted<const REUSE_ROWS: bool>;
+/// One enclosing reader-played `LOWER_TRANSFORM` layer for hit-time sampling.
+#[derive(Debug, Clone)]
+pub(super) struct PlayedLayer {
+    pub(super) pre: Transform,
+    pub(super) id: ViewId,
+    pub(super) basis: Rect4,
+    pub(super) origin: (f32, f32),
+}
 
-impl<const REUSE_ROWS: bool> Backend for Unpainted<REUSE_ROWS> {
+/// An overflow or `clip-path` clip captured inside one or more reader-played layers.
+#[derive(Debug, Clone)]
+pub(super) struct PlayedClip {
+    pub(super) depth: usize,
+    pub(super) tail: Transform,
+    pub(super) path: Rc<exact_kernel::svg::Path>,
+    pub(super) even_odd: bool,
+}
+
+/// Hit-time transform chain for a box inside reader-played `LOWER_TRANSFORM` layers.
+#[derive(Debug, Clone)]
+pub(super) struct PlayedHit {
+    pub(super) layers: Vec<PlayedLayer>,
+    pub(super) tail: Transform,
+    pub(super) local: Rect4,
+    pub(super) inner_clips: Vec<PlayedClip>,
+}
+
+impl PlayedHit {
+    /// Sample enclosing reader-played transforms at hit time, compose each layer's
+    /// static `transform` list in CSS order, and map any inner clips with it.
+    /// Reports whether any sampled transform along the chain is singular.
+    pub(super) fn resolve_with_singularity(
+        &self,
+        hit_presented: impl Fn(ViewId) -> Presented,
+    ) -> (Transform, Rect4, Vec<shape::HitClip>, bool) {
+        let mut m = Transform::identity();
+        let mut prefix = Vec::with_capacity(self.layers.len());
+        let mut singular = false;
+        for layer in &self.layers {
+            m = m.pre_concat(layer.pre);
+            let mut p = hit_presented(layer.id);
+            p.press_translate = [0.; 4];
+            singular |= p.is_singular();
+            m = m.pre_concat(p.transform(layer.basis, layer.origin));
+            prefix.push(m);
+        }
+        let final_ts = m.pre_concat(self.tail);
+        singular |= super::space::is_singular_affine(final_ts);
+        let clips = if singular {
+            Vec::new()
+        } else {
+            self.inner_clips
+                .iter()
+                .map(|c| {
+                    let ts = prefix[c.depth - 1].pre_concat(c.tail);
+                    shape::HitClip::from_affine(c.path.clone(), c.even_odd, ts)
+                })
+                .collect()
+        };
+        (final_ts, self.local, clips, singular)
+    }
+
+    /// Sample enclosing reader-played transforms at hit time, compose each layer's
+    /// static `transform` list in CSS order, and map any inner clips with it.
+    /// Returns `None` when any sampled transform along the chain is singular.
+    pub(super) fn resolve(
+        &self,
+        hit_presented: impl Fn(ViewId) -> Presented,
+    ) -> Option<(Transform, Rect4, Vec<shape::HitClip>)> {
+        let (ts, local, clips, singular) = self.resolve_with_singularity(hit_presented);
+        (!singular).then_some((ts, local, clips))
+    }
+
+    pub(super) fn translate(&mut self, dx: f32, dy: f32) {
+        if let Some(first) = self.layers.first_mut() {
+            first.pre = Transform::from_translate(dx, dy).pre_concat(first.pre);
+        }
+    }
+}
+
+/// Active reader-played transform layer stack carried on [`super::Walk`].
+#[derive(Default)]
+pub(super) struct PlayedWalk {
+    layers: Vec<PlayedLayer>,
+    pub(super) tail: Transform,
+}
+
+impl PlayedWalk {
+    pub(super) fn active(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
+    pub(super) fn save(&self) -> (usize, Transform) {
+        (self.layers.len(), self.tail)
+    }
+
+    pub(super) fn restore(&mut self, (len, tail): (usize, Transform)) {
+        self.layers.truncate(len);
+        self.tail = tail;
+    }
+
+    pub(super) fn push_layer(
+        &mut self,
+        hit_parent: Transform,
+        id: ViewId,
+        basis: Rect4,
+        origin: (f32, f32),
+    ) {
+        let pre = if self.layers.is_empty() {
+            hit_parent
+        } else {
+            self.tail
+        };
+        self.layers.push(PlayedLayer {
+            pre,
+            id,
+            basis,
+            origin,
+        });
+        self.tail = Transform::identity();
+    }
+
+    pub(super) fn concat_static(&mut self, own: Transform) {
+        if !self.layers.is_empty() {
+            self.tail = self.tail.pre_concat(own);
+        }
+    }
+
+    pub(super) fn snapshot(&self, local: Rect4) -> Option<PlayedHit> {
+        (!self.layers.is_empty()).then(|| PlayedHit {
+            layers: self.layers.clone(),
+            tail: self.tail,
+            local,
+            inner_clips: Vec::new(),
+        })
+    }
+
+    pub(super) fn push_clip(
+        &self,
+        boxes: &mut [PaintedBox],
+        path: exact_kernel::svg::Path,
+        even_odd: bool,
+        translate: (f32, f32),
+    ) {
+        if self.layers.is_empty() || boxes.is_empty() {
+            return;
+        }
+        let path = Rc::new(path);
+        let tail = self.tail.pre_translate(translate.0, translate.1);
+        let depth = self.layers.len();
+        for b in boxes {
+            if let Some(played) = b.hit.as_deref_mut().and_then(|h| h.played.as_mut()) {
+                played.inner_clips.push(PlayedClip {
+                    depth,
+                    tail,
+                    path: Rc::clone(&path),
+                    even_odd,
+                });
+            }
+        }
+    }
+
+    pub(super) fn clip_css(
+        &self,
+        boxes: &mut [PaintedBox],
+        css: &exact_kernel::clip::ClipPath,
+        clip_ts: Transform,
+        hit_ts: Transform,
+        offset: (f32, f32),
+    ) {
+        if !self.layers.is_empty() {
+            if css.has_path() {
+                let eo = css.rule() == exact_kernel::FillRule::Evenodd;
+                self.push_clip(boxes, css.path(), eo, offset);
+            }
+        } else {
+            shape::clip_hits(
+                boxes,
+                css,
+                clip_ts,
+                hit_ts.pre_translate(offset.0, offset.1),
+            );
+        }
+    }
+
+    pub(super) fn clip_overflow(
+        &self,
+        boxes: &mut [PaintedBox],
+        clip: &Shape,
+        ts: Transform,
+        hit_ts: Transform,
+    ) {
+        if !self.layers.is_empty() {
+            self.push_clip(boxes, shape::hit_outline(clip), false, (0., 0.));
+        } else {
+            shape::overflow_hits(boxes, clip, ts, hit_ts);
+        }
+    }
+}
+
+/// Walk geometry without drawing pixels.
+pub(super) struct Unpainted<const REUSE_ROWS: bool, const LAYERS: bool = false>;
+
+impl Unpainted<false, false> {
+    pub(super) fn boxed(reuse_rows: bool, layers: bool) -> Box<dyn Backend> {
+        match (reuse_rows, layers) {
+            (true, true) => Box::new(Unpainted::<true, true>),
+            (true, false) => Box::new(Unpainted::<true, false>),
+            (false, true) => Box::new(Unpainted::<false, true>),
+            (false, false) => Box::new(Unpainted::<false, false>),
+        }
+    }
+}
+
+impl<const REUSE_ROWS: bool, const LAYERS: bool> Backend for Unpainted<REUSE_ROWS, LAYERS> {
     crate::paints_nothing!();
     fn name(&self) -> &'static str {
         "none"
@@ -26,6 +242,19 @@ impl<const REUSE_ROWS: bool> Backend for Unpainted<REUSE_ROWS> {
     }
     fn independent_section_rows(&self) -> bool {
         REUSE_ROWS
+    }
+    fn supports_layers(&self) -> bool {
+        LAYERS
+    }
+    fn layer_begin(
+        &mut self,
+        _: u64,
+        _: Transform,
+        _: (f32, f32),
+        _: (f32, f32),
+        _: [f32; 8],
+    ) -> bool {
+        LAYERS
     }
     fn begin(&mut self, _: f32, _: f32, _: f32) {}
     fn fill(&mut self, _: &Shape, _: [u8; 4], _: Transform) {}
@@ -113,6 +342,7 @@ impl Painter {
     pub(super) fn enter_box_layer(
         &mut self,
         walk: &mut super::Walk<'_, '_>,
+        id: ViewId,
         key: exact_kernel::NodeKey,
         p: &Presented,
         hit_p: &Presented,
@@ -132,27 +362,38 @@ impl Painter {
             walk.in_drag_transform = true;
         }
         let ts = if layer.transform() {
-            // The layer turns it; a layout transition's offset is drawn.
-            ts.pre_translate(p.layout[0], p.layout[1])
+            // The layer turns it; the rest of its transform is drawn.
+            ts.pre_concat(p.unplayed(basis, origin))
         } else if p.moves() && !flat {
             // About `transform-origin`, the centre unless authored (LLP 1061 D6).
             ts.pre_concat(p.transform(basis, origin))
         } else {
             ts
         };
+        // Reader-played `LOWER_TRANSFORM` layers sample their played properties at
+        // hit time and compose the static `transform` list in CSS order (`PlayedHit`).
         let hit_ts = if flat {
             hit_parent
         } else if layer.transform() && !layer.drag_transform() {
-            hit_parent.pre_translate(p.layout[0], p.layout[1])
+            walk.played.push_layer(hit_parent, id, basis, origin);
+            if hit_p.moves() {
+                hit_parent.pre_concat(hit_p.transform(basis, origin))
+            } else {
+                hit_parent
+            }
         } else if !hit_p.moves() {
             hit_parent
         } else {
-            hit_parent.pre_concat(hit_p.transform(basis, origin))
+            let own = hit_p.transform(basis, origin);
+            walk.played.concat_static(own);
+            hit_parent.pre_concat(own)
         };
         // A singular transform draws nothing and takes no hit (CSS Transforms 1 §6).
         let singular = !flat
-            && !layer.transform()
-            && (p.is_singular() || super::space::is_singular_affine(ts));
+            && match layer.transform() {
+                true => p.transform.is_some_and(|m| m.singular),
+                false => p.is_singular() || super::space::is_singular_affine(ts),
+            };
         (layer, ts, hit_ts, prev_drag, singular)
     }
 

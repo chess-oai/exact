@@ -20,15 +20,15 @@ const jsHashedFiles = [
   'app.js', 'assets/InterVariable.ttf', 'assets/card.svg', 'markup-editor.wasm', 'strings-de.json',
 ];
 const jsChunkStems = [
-  'canvas-capture', 'fragment', 'input-glue', 'lazy', 'markup-editor', 'native', 'storage-environment', 'ts-body-from',
+  'canvas-capture', 'fragment', 'input-glue', 'lazy', 'markup-editor', 'native', 'runtime', 'storage-environment', 'ts-body-from',
 ];
 const jsDevelopmentChunkStems = [
-  'agent', 'agent-names', 'dev-data', 'frames', 'image-glue', 'navigation', 'rt', 'ts-sqlite',
+  'agent', 'agent-names', 'dev-data', 'frames', 'image-glue', 'ts-sqlite',
 ];
 const jsFixedFiles = ['data/message.txt', 'modules/index.js', 'modules/later.js'];
 const wasmRequests = [
   'address-space.js', 'alert-message.js', 'assets/InterVariable.ttf', 'assets/card.svg', 'atoms.js',
-  'collection-glue.js', 'data/message.txt', 'drag-accept.js', 'drag-in.js', 'faults.js', 'frames.js', 'geometry-glue.js',
+  'collection-glue.js', 'data/message.txt', 'dom-intrinsics.js', 'drag-accept.js', 'drag-in.js', 'faults.js', 'frames.js', 'geometry-glue.js',
   'glue.js', 'grant-admission.js', 'group-glue.js', 'http-body.js', 'input-glue.js',
   'markup-editor.js', 'markup-editor.wasm', 'menu-rows.js', 'module-binary.js', 'module-glue.js',
   'module-prelude.js', 'motion-glue.js', 'navigation.js', 'page-drag.js', 'presence-glue.js', 'prompt-glue.js',

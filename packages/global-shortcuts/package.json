@@ -1,8 +1,8 @@
 {
   "name": "@exact/global-shortcuts",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "A chord that reaches the app while another app is in front (LLP 1133.025 D3).",
+  "description": "Global keyboard shortcuts and outside pointer button edges (LLP 1133.025 D3, D3a).",
   "exports": {
     ".": "./exact.json",
     "./apple": "./apple/exact.json",

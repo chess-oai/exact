@@ -267,6 +267,22 @@ final class FixedHolderRankIOSTests: XCTestCase {
         let pAuto = mountBare([b(1, s: auto), b(2, 1, s: auto), b(4, at: [0, 20, 200, 40]), b(3, 4, "block:1:1", at: [0, 140, 200, 60])], [(2, [4]), (1, [2, 3])])
         apply([style(1, ["overflow_y": "visible"])])
         XCTAssertTrue(try covers(pAuto, 2))
+        XCTAssertEqual(pAuto.pinnedCover(over: try XCTUnwrap(try v(2).scrollView), field: try v(4)), 60, accuracy: 1)
+        // Even when a ranked FixedHolder precedes the scroller in subviews, pinnedCover still checks covers(_:via:).
+        let hAuto = try holder(3)
+        try v(1).sendSubviewToBack(hAuto)
+        XCTAssertLessThan(try XCTUnwrap(try v(1).subviews.firstIndex(of: hAuto)), try XCTUnwrap(try v(1).subviews.firstIndex(of: try v(2))))
+        XCTAssertEqual(pAuto.pinnedCover(over: try XCTUnwrap(try v(2).scrollView), field: try v(4)), 60, accuracy: 1)
+        // Out-of-batch needScroll() on a swipeOwner block keeps its FixedHolder raised and visible to pinnedCover.
+        let pSwipe = mountBare([b(1, s: auto), b(4, at: [0, 20, 200, 40]), b(3, 4, "block:1:1", at: [0, 140, 200, 60])], [(1, [4, 3])])
+        let block = try v(1)
+        block.swipeOwner = true
+        apply([style(1, ["overflow_y": "visible"]), style(1, auto)])
+        XCTAssertTrue(block.scrollDormant && block.scrollView == nil)
+        block.needScroll()
+        let swipedScroll = try XCTUnwrap(block.scrollView)
+        XCTAssertTrue(block.subviews.last === (try holder(3)))
+        XCTAssertEqual(pSwipe.pinnedCover(over: swipedScroll, field: try v(4)), 60, accuracy: 1)
         for fromHost in ["block:1:1", "viewport:1"] {
             let pRestore = mountBare([b(1), b(2, 1, fromHost, s: auto), b(4, at: [0, 20, 200, 40]), b(3, 4, "block:1:1", at: [0, 140, 200, 60])], [(2, [4]), (1, [2, 3])])
             apply([setHost(2, nil)])
@@ -290,18 +306,51 @@ final class FixedHolderRankIOSTests: XCTestCase {
         apply([op("land", 30)])
         XCTAssertTrue(flyer.superview === h)
         assertOver(try v(2), h, 150, 100, hit: try v(2))
-        // Viewport-fixed and block-fixed flights preserve origin/main's superview behavior when a peer changes rank.
+        // Peer rank changes, fixedHost moves, and restores move a flying box's slot instead of its FlightLayer view.
         add([b(50, 2, "viewport:1", at: [0, 0, 100, 100]), b(51, 4, "viewport:1", at: [0, 0, 100, 100])], [(1, [2, 9, 30, 31, 50, 51])])
         let vpFlyer = try v(50)
         apply(flyOps(50, from: 9))
-        XCTAssertTrue(p.flightHost.isFlying(vpFlyer) && vpFlyer.superview !== vp)
+        let vpSlot = try XCTUnwrap(p.flightHost.slot(of: vpFlyer))
+        XCTAssertTrue(p.flightHost.isFlying(vpFlyer) && vpFlyer.superview !== vp && vpSlot.superview === vp)
         apply([rank(51, 6)])
-        XCTAssertTrue(vpFlyer.superview === vp)
-        apply([op("land", 50)] + flyOps(30, from: 9))
-        apply([rank(31, 6)])
-        XCTAssertTrue(flyer.superview === h)
-        assertOver(try v(2), h, 150, 100, hit: try v(2))
+        XCTAssertTrue(p.flightHost.isFlying(vpFlyer) && vpFlyer.superview !== vp && vpSlot.superview === vp)
+        XCTAssertEqual(vp.subviews, [vpSlot, try v(51)])
+        apply([op("land", 50)])
+        XCTAssertEqual(vp.subviews, [vpFlyer, try v(51)])
+
+        // Block-fixed peer dropping below the flying box reorders the slot after it while leaving the flyer in flight.
+        apply(flyOps(30, from: 9))
+        let blockSlot = try XCTUnwrap(p.flightHost.slot(of: flyer))
+        XCTAssertTrue(p.flightHost.isFlying(flyer) && flyer.superview !== h && blockSlot.superview === h)
+        apply([rank(31, 1)])
+        XCTAssertTrue(p.flightHost.isFlying(flyer) && flyer.superview !== h && blockSlot.superview === h)
+        XCTAssertEqual(h.subviews, [try v(31), blockSlot])
         apply([op("land", 30)])
+        XCTAssertEqual(h.subviews, [try v(31), flyer])
+        apply([rank(31, 4)])
+
+        // Moving fixedHost while flying moves only the slot between holders; landing places the view in the new holder.
+        apply(flyOps(30, from: 9))
+        let movedSlot = try XCTUnwrap(p.flightHost.slot(of: flyer))
+        apply([setHost(30, "viewport:1")])
+        XCTAssertTrue(p.flightHost.isFlying(flyer) && flyer.superview !== h && flyer.superview !== vp)
+        XCTAssertTrue(movedSlot.superview === vp && !h.subviews.contains(movedSlot))
+        assertOver(h, try v(2), 150, 100, hit: try v(31))
+        apply([op("land", 30)])
+        XCTAssertTrue(flyer.superview === vp)
+
+        // Clearing fixedHost while flying restores only the slot to the authored parent below the ranked block holder.
+        apply([setHost(30, "block:1:1")])
+        XCTAssertTrue(flyer.superview === h)
+        apply(flyOps(30, from: 9))
+        let rootBlock = try v(1)
+        let restoredSlot = try XCTUnwrap(p.flightHost.slot(of: flyer))
+        apply([setHost(30, nil)])
+        XCTAssertTrue(p.flightHost.isFlying(flyer) && flyer.superview !== h && flyer.superview !== rootBlock)
+        XCTAssertTrue(restoredSlot.superview === rootBlock && !h.subviews.contains(restoredSlot))
+        XCTAssertLessThan(try XCTUnwrap(rootBlock.subviews.firstIndex(of: restoredSlot)), try XCTUnwrap(rootBlock.subviews.firstIndex(of: h)))
+        apply([op("land", 30)])
+        XCTAssertTrue(flyer.superview === rootBlock)
     }
     func testExitingLifecycleDetachesNestedFixedKeepsFadingPlaneAndResetsCleanly() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "hosted window scene required") }
@@ -394,6 +443,39 @@ final class FixedHolderRankIOSTests: XCTestCase {
         XCTAssertTrue(vpOrphan.superview === vp)
         p.reset()
         XCTAssertTrue(vpOrphan.superview == nil && vp.subviews.isEmpty)
+    }
+
+    func testViewportHolderMountsLazilyAndUnmountsWhenEmpty() throws {
+        let p = Presenter(), frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        presenter = p
+        let w = makeWindow(frame, scene: nil, root: nil)
+        let mount = UIView(frame: frame)
+        w.addSubview(mount)
+        p.viewport.frame = frame
+        p.documentMount.frame = frame
+        mount.addSubview(p.viewport)
+        mount.addSubview(p.documentMount)
+
+        // Ordinary screen without viewport-fixed nodes never mounts viewportHolder.
+        add([b(1), b(2, at: [0, 0, 100, 100])], [(1, [2])], roots: [1])
+        XCTAssertNil(p.fixedOverlay.viewportHolder.superview, "viewportHolder stays unmounted without fixed nodes")
+
+        // First viewport-fixed node mounts viewportHolder above documentMount and receives hits.
+        add([b(3, 4, "viewport:1", at: [20, 20, 80, 80])], [(1, [2, 3])])
+        let vp = p.fixedOverlay.viewportHolder
+        XCTAssertTrue(vp.superview === mount, "viewportHolder mounts when a viewport-fixed node appears")
+        XCTAssertEqual(mount.subviews.firstIndex(of: vp), (mount.subviews.firstIndex(of: p.documentMount) ?? -1) + 1)
+        XCTAssertTrue(try hit(50, 50)?.isDescendant(of: v(3)) == true)
+
+        // Clearing fixedHost restores the node and unmounts the empty viewportHolder.
+        apply([setHost(3, nil)])
+        XCTAssertNil(vp.superview, "viewportHolder unmounts once its last fixed node restores")
+
+        // Re-mounting and destroying also unmounts cleanly.
+        apply([setHost(3, "viewport:1")])
+        XCTAssertTrue(vp.superview === mount)
+        apply([op("destroy", 3)])
+        XCTAssertNil(vp.superview, "viewportHolder unmounts once its last fixed node is destroyed")
     }
 }
 #endif

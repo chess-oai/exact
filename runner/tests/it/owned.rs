@@ -653,3 +653,73 @@ fn the_agent_lists_each_instances_requests_by_its_path() {
     let perf = agent::handle(&r, "{\"op\":\"perf\"}");
     assert!(perf.contains("{\"name\":\"works\",\"asked\":2}"), "{perf}");
 }
+
+/// A chained owned resource whose gate opens after a synchronous sibling
+/// resolves adopts its checkpoint answer during boot instead of re-asking
+/// (LLP 1035.005.004 D8).
+#[test]
+fn a_chained_owned_resource_adopts_its_checkpoint_answer_at_boot() {
+    #[derive(Default)]
+    struct Chained {
+        mirrors: usize,
+    }
+    impl DataSource for Chained {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(
+            &mut self,
+            _: &mut Store,
+            source: &str,
+            args: &[Value],
+        ) -> Result<Answer, DataError> {
+            match source {
+                "immediate" => Ok(Answer::Now(Value::Number(1.0))),
+                "mirror" => {
+                    self.mirrors += 1;
+                    Ok(Answer::Now(args[0].clone()))
+                }
+                other => Err(DataError::UnknownSource(other.into())),
+            }
+        }
+    }
+    const SOURCE: &str = r#"component App
+  view
+    Panel()
+
+component Panel
+  resource first = immediate() as shape number
+  resource second = mirror(range(first - 1).length + 7) when first > 0 as shape number
+  view
+    text `${first}:${second}` testId="chained"
+"#;
+    let plan = contract::compile(SOURCE).unwrap();
+    let rendered = Runner::boot(
+        plan.clone(),
+        Chained::default(),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(text(&rendered, "chained").as_deref(), Some("1:7"));
+    let checkpoint = rendered.document_checkpoint("/");
+
+    let r = Runner::boot_checkpoint(
+        plan,
+        Chained::default(),
+        Kernel::with_monospace(),
+        &checkpoint,
+        Vec::new(),
+        Default::default(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(
+        r.data_ref().mirrors,
+        0,
+        "chained owned resource should adopt its checkpoint answer without re-asking"
+    );
+    assert_eq!(text(&r, "chained").as_deref(), Some("1:7"));
+}

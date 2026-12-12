@@ -159,7 +159,8 @@ test("a repack's receipt names what its own bake read and selected, not its base
     const base = { ...native, backendOrigin: 'https://a.example', settings: settings('a'), typescriptSources: sources('x'), compat: { id: 'base' } };
     writeFileSync(resolve(baked, 'app.module.json'), JSON.stringify({ backendOrigin: 'https://b.example', env: settings('b').env }));
     writeFileSync(resolve(baked, 'app.sources.json'), JSON.stringify(sources('y')));
-    expect(repackedBuild(base, baked, app, { compat: { id: 'new' } })).toEqual({ ...native, backendOrigin: 'https://b.example', settings: settings('b'), typescriptSources: sources('y'), compat: { id: 'new' } });
+    const recorded = { dir: app.dir, env: { API_URL: { source: 'default', length: 1, sha256: createHash('sha256').update('b').digest('hex') } } };
+    expect(repackedBuild(base, baked, app, { compat: { id: 'new' } })).toEqual({ ...native, backendOrigin: 'https://b.example', settings: recorded, typescriptSources: sources('y'), compat: { id: 'new' } });
     // A whole receipt's linked plan and what its bake read are this bake's.
     const inputs = paths => ({ paths, missing: [], watchedDirectories: [] });
     writeFileSync(resolve(baked, 'inputs.json'), JSON.stringify(inputs(['app.ts', 'lib.ts'])));
@@ -207,6 +208,14 @@ test.skipIf(process.platform !== 'darwin')('a repack stamps a new version and bu
     expect(frameworks).toContain('ExactCore.framework');
     for (const framework of frameworks) expect([framework, json(resolve(bundle, 'Frameworks', framework, 'Info.plist'))]).toMatchObject([framework, stamp]);
     expect(json(resolve(bundle, 'PlugIns/ExactWidgets.appex/Info.plist'))).toMatchObject(stamp);
+    const original = resolve(dir, 'original');
+    expect(spawnSync('unzip', ['-q', base, '-d', original]).status).toBe(0);
+    const first = resolve(original, 'Payload', readdirSync(resolve(original, 'Payload'))[0]);
+    for (const archive of [first, bundle]) {
+      for (const plist of ['Info.plist', 'PlugIns/ExactWidgets.appex/Info.plist']) {
+        expect(json(resolve(archive, plist))).not.toHaveProperty('ExactKeychainAccessGroup');
+      }
+    }
     const compat = JSON.parse(readLinkedSections(resolve(bundle, 'Frameworks/ExactCore.framework/ExactCore')).compat.toString('utf8'));
     expect(compat.embedded).toMatchObject({ version: '2.3.4', buildNumber: '57' });
     // Every signature still verifies over what was rewritten.

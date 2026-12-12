@@ -41,7 +41,7 @@ final class ContextMenuKeyboardIOSTests: XCTestCase {
         p.onKey = { id, press in heard.append("key:\(id):\(press.chord)") }
         p.onClipboard = { id, kind, line in
             XCTAssertEqual(kind, 10)
-            XCTAssertEqual(line.split(separator: ",").prefix(2).compactMap { Double($0) }, [100, 40])
+            XCTAssertEqual(line.split(separator: ",").prefix(5).compactMap { Double($0) }, [100, 40, -1, 0, 0])
             heard.append("menu:\(id)")
         }
         XCTAssertTrue(p.keyDown(at: message, "ContextMenu"))
@@ -162,6 +162,52 @@ final class ContextMenuKeyboardIOSTests: XCTestCase {
             until { !scene.windows.contains(where: shows) }
             XCTAssertFalse(p.menus.isOpen(pop))
         }
+    }
+
+    /// LLP 1021 §5.1 (#2778): `preventDefault()` in a `contextmenu` action
+    /// hides only the system menu; a `contextPopover` named on the node still
+    /// opens unless the node becomes inert.
+    func testPreventDefaultStillOpensContextPopoverUnlessInert() throws {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else {
+            throw missing("scene", "a keyboard menu must present in a real window scene")
+        }
+        let p = fixture(scene: scene), message = try XCTUnwrap(p.views[2])
+        defer { p.menus.reset() }
+        p.apply(wireBatch([
+            ["op": "props", "id": 2, "set": ["contextPopover": "actions"]],
+            ["op": "create", "id": 4, "kind": "view", "props": ["id": "actions", "popover": "auto", "accessibilityRole": "menu"]],
+            ["op": "create", "id": 5, "kind": "button", "handlers": ["press"]],
+            ["op": "create", "id": 6, "kind": "text", "props": ["text": "Pin"]],
+            ["op": "children", "id": 5, "ids": [6]], ["op": "children", "id": 4, "ids": [5]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4]],
+        ]))
+        let pop = try XCTUnwrap(p.views[4])
+        var heard = 0, makeInert = false
+        p.onClipboard = { _, kind, _ in
+            XCTAssertEqual(kind, 10)
+            heard += 1
+            p.defaultPrevented = true
+            if makeInert { p.apply(wireBatch([["op": "props", "id": 2, "set": ["inert": "true"]]])) }
+        }
+        func until(_ condition: () -> Bool) {
+            let limit = Date(timeIntervalSinceNow: 5)
+            while !condition(), Date() < limit { _ = RunLoop.main.run(mode: .default, before: limit) }
+        }
+        XCTAssertTrue(message.becomeFirstResponder())
+        XCTAssertTrue(p.keyDown(at: message, "ContextMenu"))
+        XCTAssertFalse(p.defaultPrevented, "preventDefault does not leak out of contextmenu")
+        until { p.menus.isOpen(pop) }
+        XCTAssertEqual(heard, 1)
+        XCTAssertTrue(p.menus.isOpen(pop), "preventDefault does not keep the node's contextPopover shut")
+        p.menus.context.close(pop)
+        until { !p.menus.isOpen(pop) }
+
+        makeInert = true
+        XCTAssertTrue(message.becomeFirstResponder())
+        XCTAssertTrue(p.keyDown(at: message, "F10", held: "Shift+"))
+        XCTAssertFalse(p.defaultPrevented)
+        XCTAssertEqual(heard, 2)
+        XCTAssertFalse(p.menus.isOpen(pop), "an inert node does not open its contextPopover")
     }
 
 }

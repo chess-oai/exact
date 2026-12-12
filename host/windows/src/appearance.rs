@@ -22,10 +22,10 @@ use windows_sys::Win32::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            PostMessageW, SystemParametersInfoW, PBT_APMRESUMEAUTOMATIC,
-            SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETSCREENREADER, WM_NCDESTROY,
-            WM_NULL, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED,
-            WM_TIMECHANGE,
+            PostMessageW, SystemParametersInfoW, DBT_DEVNODES_CHANGED, PBT_APMRESUMEAUTOMATIC,
+            SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SPI_GETSCREENREADER, WM_DEVICECHANGE,
+            WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
+            WM_THEMECHANGED, WM_TIMECHANGE,
         },
     },
 };
@@ -173,7 +173,8 @@ unsafe extern "system" fn changed(
         } else if (matches!(
             message,
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_TIMECHANGE
-        ) || (message == WM_POWERBROADCAST && wparam == PBT_APMRESUMEAUTOMATIC as usize))
+        ) || (message == WM_DEVICECHANGE && wparam == DBT_DEVNODES_CHANGED as usize)
+            || (message == WM_POWERBROADCAST && wparam == PBT_APMRESUMEAUTOMATIC as usize))
             && !(*(data as *const Cell<bool>)).replace(true)
         {
             // Sent broadcasts need a queued message to wake a waiting loop.
@@ -223,6 +224,7 @@ mod tests {
             assert!(!changes.pending());
             for (message, wparam, lparam) in [
                 (WM_SETTINGCHANGE, 0, w!("intl") as isize),
+                (WM_DEVICECHANGE, DBT_DEVNODES_CHANGED as usize, 0),
                 (WM_TIMECHANGE, 0, 0),
                 (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC as usize, 0),
             ] {

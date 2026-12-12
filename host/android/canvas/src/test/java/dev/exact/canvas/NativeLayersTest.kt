@@ -119,6 +119,31 @@ class NativeLayersTest {
     private fun row(id: Int, ops: IntArray = ref) = intArrayOf(15, id, 0, f(64f), f(64f), ops.size + 1) + ops + intArrayOf(16)
     private fun draw(id: Int) = intArrayOf(17, id, 0, 0)
 
+    @Test fun aRowDrawnOutsideAnyScrollGroupKeepsItsNativeViewBesideANestedGroup() {
+        with(Fixture()) {
+            // Its height alone: a layout would tell the native library, which is not here.
+            View::class.java.getDeclaredField("mBottom").apply { isAccessible = true }.setInt(reader, 64)
+            natives.lazy = true
+            fun call(name: String) =
+                ExactView::class.java.getDeclaredMethod(name).apply { isAccessible = true }.invoke(reader)
+            fun show(stream: IntArray) {
+                ingest(stream)
+                ExactView::class.java.getDeclaredField("ops").apply { isAccessible = true }.set(reader, IntBuffer.wrap(stream))
+                call("feedRows"); call("nearNatives")
+            }
+            val pager = intArrayOf(20, 8) + draw(11) + intArrayOf(21)
+            show(row(10, native("red")) + row(11, identity) + intArrayOf(20, 9) + draw(10) + pager + intArrayOf(21))
+            val view = natives.taker(1, 0, 0, 0L)
+            assertNotNull("in its scroller's group", view)
+            // A scroller that a paint must move (one showing a picture's part) opens no group; a pager in it still does.
+            show(draw(10) + pager)
+            assertSame("in view, outside a group", view, natives.taker(1, 0, 0, 0L))
+            show(intArrayOf(17, 10, 0, f(6400f)) + pager)
+            assertNull("far below the view", natives.taker(1, 0, 0, 0L))
+            natives.destroyAll()
+        }
+    }
+
     @Test fun replacingALayersContentsReleasesItsNativeViewWhileTheRowRemains() {
         with(Fixture()) {
             ingest(row(10) + layer(7, native("red")) + draw(10))
@@ -213,6 +238,28 @@ class NativeLayersTest {
             assertEquals(Color.WHITE, pixel(row(12) + layer(7, identity) + draw(12) + intArrayOf(18, 11)))
             ingest(draw(12))
             assertNull("the replacement layer no longer draws the native view", natives.node(1))
+            natives.destroyAll()
+        }
+    }
+
+    @Test fun replacingALayerPreservesItsNativeViewWhenTheSameFrameMovesItElsewhere() {
+        with(Fixture()) {
+            // Layer 7 alone holds the view; moving it to the unrowed top layer in the same frame keeps the view.
+            ingest(ref + layer(7, native("red")))
+            assertEquals(1, creates)
+            assertEquals(0, destroys)
+            assertEquals(Color.BLUE, pixel(layer(7, identity) + native("blue")))
+            assertEquals("same view handles move to top layer", 1, creates)
+            assertEquals(0, destroys)
+
+            // Moving it back into layer 7, then from layer 7 into layer 8 in one frame keeps the same view.
+            ingest(ref + layer(7, native("red")))
+            assertEquals(1, creates)
+            assertEquals(0, destroys)
+            ingest(layer(7, identity) + intArrayOf(29, 8) + layer(8, native("green")))
+            assertEquals("same view handles move between layers", 1, creates)
+            assertEquals(0, destroys)
+            assertEquals(Color.GREEN, pixel(intArrayOf(29, 8)))
             natives.destroyAll()
         }
     }

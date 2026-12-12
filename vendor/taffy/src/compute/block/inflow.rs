@@ -19,6 +19,7 @@ use crate::{LayoutBlockContainer, RequestedAxis, TextAlign};
 #[allow(clippy::too_many_arguments)]
 pub(super) fn perform_final_layout_on_in_flow_children(
     tree: &mut impl LayoutBlockContainer,
+    #[cfg(feature = "content_size")] node_id: crate::NodeId,
     run_mode: RunMode,
     items: &mut [BlockItem],
     container_outer_width: f32,
@@ -42,6 +43,7 @@ pub(super) fn perform_final_layout_on_in_flow_children(
         parent_size: Size { width: container_inner_width + resolved_padding.horizontal_axis_sum(), height: 0.0 },
         reversed: Point { x: direction.is_rtl(), y: false },
         padding: resolved_padding,
+        inflow: Default::default(),
     };
     let container_percentage_resolution_height =
         container_percentage_resolution_height.maybe_sub(resolved_content_box_inset.vertical_axis_sum());
@@ -755,5 +757,9 @@ pub(super) fn perform_final_layout_on_in_flow_children(
 
     committed_y_offset += resolved_content_box_inset.bottom + bottom_y_margin_offset;
     let content_height = f32_max(0.0, committed_y_offset);
+    #[cfg(feature = "content_size")]
+    if is_scroll_container && run_mode == RunMode::PerformLayout {
+        tree.set_inflow_bounds(node_id, overflow_container.inflow.get());
+    }
     (inflow_overflow_rect, content_height, first_child_top_margin_set, last_child_bottom_margin_set, first_baseline)
 }

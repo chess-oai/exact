@@ -524,8 +524,8 @@ fn full_size_bitmap_reuses_its_upload_after_leaving_the_frame() {
     let image = bitmap(&session, size);
     let (mut device, mut images) = (Fake::default(), images::Images::default());
     images.begin(&mut device).unwrap();
-    let full = images.bitmap(&mut device, &image, size).unwrap();
-    let reduced = images.bitmap(&mut device, &image, [17, 2]).unwrap();
+    let full = images.bitmap(&mut device, &image, size, true).unwrap();
+    let reduced = images.bitmap(&mut device, &image, [17, 2], true).unwrap();
     images.end(&mut device).unwrap();
     assert_eq!(
         Arc::strong_count(&image),
@@ -543,7 +543,7 @@ fn full_size_bitmap_reuses_its_upload_after_leaving_the_frame() {
     assert!(!device.retired.contains(&full));
 
     images.begin(&mut device).unwrap();
-    let again = images.bitmap(&mut device, &image, size).unwrap();
+    let again = images.bitmap(&mut device, &image, size, true).unwrap();
     assert_eq!(again, full);
     assert_eq!(device.events.len(), 2);
     images.end(&mut device).unwrap();
@@ -557,7 +557,7 @@ fn full_size_bitmap_reuses_its_upload_after_leaving_the_frame() {
     let replacements: Vec<_> = (0..64).map(|_| bitmap(&session, size)).collect();
     for replacement in &replacements {
         assert_ne!(
-            images.bitmap(&mut device, replacement, size).unwrap(),
+            images.bitmap(&mut device, replacement, size, true).unwrap(),
             again
         );
     }
@@ -574,7 +574,7 @@ fn recently_idle_bitmaps_fit_both_the_mip_byte_and_texture_count_limits() {
         let frame = |images: &mut images::Images, device: &mut Fake, picture: &Arc<Bitmap>| {
             images.begin(device).unwrap();
             let texture = images
-                .bitmap(device, picture, [picture.width(), picture.height()])
+                .bitmap(device, picture, [picture.width(), picture.height()], true)
                 .unwrap();
             images.end(device).unwrap();
             texture
@@ -683,7 +683,7 @@ fn pinning_a_dropped_idle_bitmap_leaves_it_for_retirement() {
     let mut images = images::Images::default();
     let image = bitmap(&session, [4, 4]);
     images.begin(&mut device).unwrap();
-    let texture = images.bitmap(&mut device, &image, [4, 4]).unwrap();
+    let texture = images.bitmap(&mut device, &image, [4, 4], true).unwrap();
     images.end(&mut device).unwrap();
     // Move the texture to idle, then drop the last external Arc before pinning.
     images.begin(&mut device).unwrap();

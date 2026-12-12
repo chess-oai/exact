@@ -184,7 +184,7 @@ const contactCases = [
   { name: 'inline image none', child: 'inline', tag: 'img', policy: 'none', begins: 1 },
   { name: 'inline canvas none', child: 'inline', tag: 'canvas', policy: 'none', begins: 1 },
   { name: 'inline SVG root none', child: 'inline', tag: 'svg', policy: 'none', begins: 1 },
-  ...['inline', 'contents', 'none', 'table-row', 'table-row-group', 'table-column', 'table-column-group'].map(child =>
+  ...['inline', 'contents', 'none', 'table-row', 'table-row-group', 'table-header-group', 'table-footer-group', 'table-column', 'table-column-group'].map(child =>
     ({ name: `${child} child none is inapplicable`, child, policy: 'none', begins: 0 })),
   ...['hidden', 'clip', 'visible'].map(overflow => ({ name: `none above ${overflow}`, root: 'none', overflow, begins: 1 })),
   ...['auto', 'scroll'].map(overflow => ({ name: `none above ${overflow}`, root: 'none', overflow, begins: 0 })),

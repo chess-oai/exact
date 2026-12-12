@@ -22,9 +22,9 @@ export async function compareWithFreshBuild(s, name, notes, failures) {
  * person sees until something re-renders. The restart keeps the app's state but not a component's own `state`, so
  * the boxes are compared only when the tree it builds is the one the steps left (each node's type, props and focus);
  * otherwise `unkept` names the first node that differs. A screen that does not settle, a plan that does not
- * apply again (a request it must wait for), or a keyboard the fresh build does not raise or lower as the steps left
- * it, is `skipped`, with the reason. Returns `{ differences, unkept, skipped }`,
- * the outermost box first.
+ * apply again (a request or host transition that holds replacement past `rebuild`'s retries), or a keyboard
+ * the fresh build does not raise or lower as the steps left it, is `skipped`, with the reason. Returns
+ * `{ differences, unkept, skipped }`, the outermost box first.
  */
 export async function freshBuildDifferences(s) {
   const read = async () => {
@@ -39,8 +39,8 @@ export async function freshBuildDifferences(s) {
   const before = await read();
   if (!before) return { differences: [], skipped: 'the screen the test ended on did not settle' };
   const keysBefore = await keys();
-  const r = await s.op({ op: 'rebuild' });
-  if (r?.error) return { differences: [], skipped: r.error };
+  const refused = await rebuild(s);
+  if (refused) return { differences: [], skipped: refused };
   // What the fresh build sets off after it settles (the keyboard coming back for the focus it kept) is read
   // again until two reads agree; a box the host kept from before stays where it is
   let after = await read();
@@ -56,6 +56,27 @@ export async function freshBuildDifferences(s) {
   if (keysBefore !== await keys()) return { differences: [], skipped: `the keyboard ${keysBefore ? 'up' : 'down'} when the steps ended is not ${keysBefore ? 'up' : 'down'} in the fresh build` };
   const unkept = treeDifference(before.nodes, after.nodes);
   return { differences: unkept ? [] : frameDifferences(before, after), unkept };
+}
+
+/**
+ * Asks the host to rebuild, retrying briefly (up to two seconds) while the host refuses with an error reply
+ * (for example, a transient wall-clock UIKit transition holding replacement). `s.op` throws error replies via
+ * `operationReply`; malformed or transport errors still throw. Returns null once rebuilt, else the last refusal.
+ */
+async function rebuild(s) {
+  for (let tries = 0; ; tries++) {
+    let refusal = null;
+    try {
+      const r = await s.op({ op: 'rebuild' });
+      if (typeof r?.error === 'string') refusal = r.error;
+      else return null;
+    } catch (e) {
+      if (e?.malformed === true || typeof e?.reply?.error !== 'string') throw e;
+      refusal = e.reply.error;
+    }
+    if (tries >= 20) return refusal;
+    await new Promise((done) => setTimeout(done, 100));
+  }
 }
 
 /** `value` with every object's keys in order: a host may write a node's props in any order (a Swift dictionary has none). */
@@ -117,7 +138,8 @@ function readAnchor(value, nodeId, keys) {
  * its nodes anew: `scale`, the display pixel scale; `nodes`, each place's type, props and focus; `boxes`, each shown
  * node's box and coordinate space by its place; `origins` and `sizes`, the unsnapped layout rectangle;
  * `spaceOwners`, each coordinate space's owning node place (or `null` for the window/viewport); `order`, every
- * node's place, parent place and containing-block anchor in preorder; and `byId`, the tree's nodes.
+ * node's place, parent place and containing-block anchor in preorder; `timelines`, the offset of the scroller each
+ * scroll or view timeline's consumer follows, by the consumer's place; and `byId`, the tree's nodes.
  */
 export function placed(tree, reply) {
   if (!plainObject(reply) || !plainObject(reply.boxes)) throw new Error('boxes: missing boxes map');
@@ -130,6 +152,7 @@ export function placed(tree, reply) {
   if (!plainObject(reply.anchors)) throw new Error('boxes: missing anchors map');
   if (!plainObject(reply.stickies)) throw new Error('boxes: missing stickies map');
   if (!plainObject(reply.stickyRules)) throw new Error('boxes: missing stickyRules map');
+  if (!plainObject(reply.timelines)) throw new Error('boxes: missing timelines map');
   const { scale, boxes: frames, origins: rawOrigins, sizes: rawSizes, spaces,
     spaceOwners: rawOwners, spacers, anchors, stickies: rawStickies, stickyRules: rawRules } = reply;
   const nodes = tree.nodes ?? [], keys = new Map(), counts = new Map();
@@ -185,7 +208,13 @@ export function placed(tree, reply) {
     box.sticky = readPoint(sticky.offset, id, 'sticky offset');
     box.stickyRules = sticky.sources.map((source) => stickyRules.get(source)).join('\n');
   }
-  return { scale, nodes: treeNodes, boxes, origins, sizes, spaceOwners, order, byId: new Map(nodes.map((n) => [n.id, n])) };
+  const timelines = new Map();
+  for (const [id, offset] of Object.entries(reply.timelines)) {
+    const key = keys.get(Number(id));
+    if (key === undefined || !Number.isFinite(offset)) throw new Error(`boxes: invalid timeline offset for #${id}`);
+    timelines.set(key, offset);
+  }
+  return { scale, nodes: treeNodes, boxes, origins, sizes, spaceOwners, order, timelines, byId: new Map(nodes.map((n) => [n.id, n])) };
 }
 
 /** The first place whose node is missing, added, or holds other props or focus in the second tree, or null when the trees are the same. */
@@ -277,12 +306,29 @@ function spacerSizeError(capture, key, entry, when) {
 }
 
 /**
+ * The places a scroll offset draws elsewhere in the two captures: each consumer of a scroll or view timeline whose
+ * scroller stands at another offset (a fresh build starts every scroller at its start), and every place under one.
+ */
+function scrollDriven(before, after) {
+  const driven = new Set();
+  for (const [key, { parent }] of before.order) { // preorder: a parent is decided before its children
+    const was = before.timelines.get(key), now = after.timelines.get(key);
+    const moved = was === undefined || now === undefined ? was !== now : Math.abs(r2Cents(was) - r2Cents(now)) >= 1;
+    if (moved || driven.has(parent)) driven.add(key);
+  }
+  return driven;
+}
+
+/**
  * Compare drawn boxes to a point, reporting the outermost differences. A fresh build sizes unmounted rows by
  * estimate, so only a spacer's main-axis size may differ. Accumulate that size difference in layout points,
  * snap the expected displacement on UIKit's pixel grid and express it relative to the enclosing scroller.
+ * A scroll or view timeline's consumer whose scroller stands at another offset is not compared, nor is anything
+ * under it: the offset places it, and the boxes are read without the offset.
  */
 export function frameDifferences(before, after) {
   const spacers = new Set(), differs = new Map();
+  const driven = scrollDriven(before, after);
   const ownerOf = (capture, entry) => capture.spaceOwners.get(entry?.space);
   const sameScale = before.scale === after.scale;
   if (sameScale) {
@@ -300,6 +346,10 @@ export function frameDifferences(before, after) {
   const { drawnShift, drawnSizeShift } = spacerDisplacements(before, after, spacers);
   const scale = after.scale;
   for (const [key, was] of before.boxes) {
+    // The document head supplies metadata and has no visible position (LLP 1048.003 D1)
+    if (was.node.type === 'Head' || driven.has(key)) {
+      continue;
+    }
     const now = after.boxes.get(key);
     const badSpacerSize = spacerSizeError(before, key, was, 'after the steps')
       ?? spacerSizeError(after, key, now, 'when built fresh');

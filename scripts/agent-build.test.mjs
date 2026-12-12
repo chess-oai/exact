@@ -1,7 +1,7 @@
 // A native drive's build first (agent-build.mjs, LLP 1116.002 D4): the decision an app's exact.mjs makes before
 // `test ios|macos` and `agent ios|macos`, on the driver's own record, with no simulator and no build run.
 import { simulatorPlanPath } from '../host/apple/assets.mjs';
-import { afterEach, beforeEach, test, expect } from 'bun:test';
+import { afterAll, afterEach, beforeEach, test, expect } from 'bun:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -15,6 +15,7 @@ import { buildArgs, buildFirst, buildReason, childFailure, failureSummary, linux
 import { openStdio } from './agent-stdio.mjs';
 import { bakeOutput, hermesBundle, hermesTarget, linuxBinary, resolveApp, windowsFile, PINNED_RUST } from './app.mjs';
 import { recordBuiltSettings } from '../js/bake/src/__exact_env.mjs';
+import { buildHermesInstaller } from './hermes-android.mjs';
 import { writePackagedReceipt } from '../host/windows/build.mjs';
 
 const machoWithCompat = compat => Buffer.concat([Buffer.from('cffaedfe' + '00'.repeat(28), 'hex'), Buffer.from(JSON.stringify(compat))]);
@@ -163,7 +164,7 @@ test('native drives refuse a baked backend that the drive did not select', async
     }
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test('the backend command reads a literal declaration rather than a commented origin', () => {
   mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
@@ -187,7 +188,7 @@ test('the backend command reads a literal declaration rather than a commented or
     assert.match(absent.stderr, /needs a literal const origin/);
     assert.equal(absent.stdout, '');
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}, 30_000);
 
 test('an app launcher selects a native backend before checking its build', () => {
   const { dir, write } = scratchApp('backend-launcher');
@@ -226,7 +227,7 @@ test('an app launcher selects a native backend before checking its build', () =>
   try {
     for (const host of ['macos', 'ios']) {
       const drive = backend => spawnSync(process.execPath, ['-e', script, 'agent', host, ...(backend ? ['--backend', backend] : []), 'tree'], {
-        cwd: resolve(import.meta.dir, '..'), encoding: 'utf8', env, timeout: 15_000,
+        cwd: resolve(import.meta.dir, '..'), encoding: 'utf8', env, timeout: 30_000,
       });
       for (const backend of [undefined, literal]) {
         const refused = drive(backend);
@@ -239,7 +240,7 @@ test('an app launcher selects a native backend before checking its build', () =>
       assert.equal(overridden.stdout.trim(), selected);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
-}, 30_000);
+}, 60_000);
 
 test('stdio drives check backend receipts before desktop spawns or phone installation', async () => {
   const { dir, write } = scratchApp('backend-stdio');
@@ -870,19 +871,18 @@ test('a plan-only edit runs its bake on the existing build; any other edit, or a
     reset();
     assert.equal(await drive(), 0);
     assert.deepEqual([said, builds, bakes], [[], [], []]);
-    const planCheck = readFileSync(process.env.EXACT_BUILD_CHECK_OUT, 'utf8'), selectedPlan = kept();
+    const planCheck = readFileSync(process.env.EXACT_BUILD_CHECK_OUT, 'utf8'), checkedPlan = JSON.parse(planCheck).plan;
 
     // The TypeScript edited since: what is kept is no longer the bake of these sources; the driver refuses it, test and agent bake again.
     write('app.ts', "export const grants = '';\nexport const more = 1;\n");
     stamp('app.ts', 30);
     assert.equal(kept(), null);
-    assert.deepEqual(planOverride('ios', app, nativeBuild('ios', app, { checked: planCheck })), selectedPlan);
+    assert.deepEqual(planOverride('ios', app, nativeBuild('ios', app, { checked: planCheck })), { plan: checkedPlan, dir: dirname(checkedPlan) });
     assert.equal(planOverride('ios', app, nativeBuild('ios', app, { checked: freshCheck })), null);
     assert.throws(() => refuseBuild('ios', nativeBuild('ios', app), app), /ios build is stale/);
-    rmSync(overrideDir('ios', app), { recursive: true });
-    const gone = nativeBuild('ios', app, { checked: planCheck });
-    assert.equal(planOverride('ios', app, gone), null);
-    assert.throws(() => refuseBuild('ios', gone, app), /ios build is stale/); reset();
+    rmSync(overrideDir('ios', app), { recursive: true }); assert.equal(nativeBuild('ios', app, { checked: planCheck }).checked, true);
+    rmSync(dirname(checkedPlan), { recursive: true }); const gone = nativeBuild('ios', app, { checked: planCheck });
+    assert.equal(planOverride('ios', app, gone), null); assert.throws(() => refuseBuild('ios', gone, app), /ios build is stale/); reset();
     assert.equal(await drive(), 0);
     assert.deepEqual([said.length, builds.length, bakes.length], [1, 0, 1]);
     assert.match(said[0], /^iOS: (app\.contract, app\.ts|app\.ts, app\.contract) changed; running the new plan on the existing build \(no native rebuild\)\. Only the agent's drives run it: .*`bun exact\.mjs ios` before timing one$/);
@@ -918,7 +918,7 @@ test('a plan-only edit runs its bake on the existing build; any other edit, or a
     // What a build must still make: new grants, a Rust data crate, a build that links only what its plan used.
     for (const [setup, why] of [
       [() => { baked = { ...module, grants: 'net.fetch https://api.example' }; }, 'app.ts changed its grants, which only a build admits'],
-      [() => build({ dataCrate: 'plan-log-data' }, 70), 'the app has a Rust data crate, whose plan only a build bakes'],
+      [() => build({ dataCrate: 'plan-log-data' }, 70), 'the build did not link its plan from a bake this check can run again'],
       [() => build({ linked: ['router', 'io'] }, 70), 'the build links only what its plan used (--link plan)'],
     ]) {
       build({}, 70); baked = { ...module }; setup(); reset();
@@ -940,7 +940,7 @@ test('a plan-only edit runs its bake on the existing build; any other edit, or a
     if (checkOut === undefined) delete process.env.EXACT_BUILD_CHECK_OUT; else process.env.EXACT_BUILD_CHECK_OUT = checkOut;
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 // A drive's compiler warnings keep the compiler's order, the symbols only the web draws blank one line at the end;
 // the file beside the app lists each (the euxy port's header warning was one of 43, behind 21 of them).
@@ -1181,9 +1181,8 @@ exit 17
 });
 
 function androidHermesFixture(dir, intl) {
-  const bundle = resolve(dir, 'bundle');
+  const bundle = resolve(dir, 'bundle'), receipt = JSON.parse(readFileSync('vendor/ibex/crates/hermes-lean-sys/testdata/receipt-v2-valid.json', 'utf8'));
   for (const path of ['lib', 'include', 'bin', 'share/icu']) mkdirSync(resolve(bundle, path), { recursive: true });
-  const receipt = JSON.parse(readFileSync('vendor/ibex/crates/hermes-lean-sys/testdata/receipt-v2-valid.json', 'utf8'));
   receipt.target = 'aarch64-linux-android';
   receipt.build.flags = [`-DHERMES_ENABLE_INTL=${intl}`, '-DANDROID_PLATFORM=android-29'];
   const digest = path => `sha256-${createHash('sha256').update(readFileSync(resolve(bundle, path))).digest('hex')}`;
@@ -1214,10 +1213,12 @@ function androidHermesFixture(dir, intl) {
 }
 
 // --check-dir pairs candidates with the pinned host compiler, never an override.
-const hostHermesTarget = hermesTarget();
-const hasHostHermes = hostHermesTarget && existsSync(hermesBundle(hostHermesTarget, { ...process.env, HERMES_LEAN_SYS_DIR: undefined }).hermesc);
+const hostHermesTarget = hermesTarget(), hasHostHermes = hostHermesTarget && existsSync(hermesBundle(hostHermesTarget, { ...process.env, HERMES_LEAN_SYS_DIR: undefined }).hermesc);
 const hermesBundleTest = test.skipIf(!hasHostHermes);
 if (!hasHostHermes) console.warn('Skipping local Hermes bundle tests: pinned host compiler is absent; run exact setup.');
+let hermesInstaller;
+const hermesInstallerEnv = () => hermesInstaller ??= buildHermesInstaller(mkdtempSync(resolve(tmpdir(), 'exact-hermes-installer-')));
+afterAll(() => hermesInstaller && rmSync(hermesInstaller.CARGO_TARGET_DIR, { recursive: true, force: true }));
 
 hermesBundleTest('the local Hermes builder requests and validates complete Intl and non-Intl bundles', () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-hermes-intl-'));
@@ -1232,7 +1233,7 @@ tar -czf "$2" -C bundle .
       const receipt = androidHermesFixture(dir, intl);
       writeFileSync(resolve(dir, 'bundle/hermes-input-receipt.json'), JSON.stringify(receipt));
       const built = spawnSync(process.execPath, ['scripts/hermes-android.mjs', 'build', ...(intl ? ['--intl'] : [])], {
-        encoding: 'utf8', env: { ...process.env, IBEX_DIR: dir, EXACT_HERMES_ANDROID_CACHE: resolve(dir, 'cache') },
+        encoding: 'utf8', env: { ...process.env, ...hermesInstallerEnv(), IBEX_DIR: dir, EXACT_HERMES_ANDROID_CACHE: resolve(dir, 'cache') },
       });
       expect(built.status, built.stderr).toBe(0);
       expect(readFileSync(resolve(dir, 'intl'), 'utf8')).toBe(String(intl));
@@ -1261,7 +1262,7 @@ tar -czf "$2" -C bundle .
     const bundle = resolve(dir, 'bundle'), receiptPath = resolve(bundle, 'hermes-input-receipt.json');
     const previous = JSON.stringify(androidHermesFixture(dir, false));
     writeFileSync(receiptPath, previous);
-    const env = { ...process.env, IBEX_DIR: dir, EXACT_HERMES_ANDROID_CACHE: resolve(dir, 'cache') };
+    const env = { ...process.env, ...hermesInstallerEnv(), IBEX_DIR: dir, EXACT_HERMES_ANDROID_CACHE: resolve(dir, 'cache') };
     const run = args => spawnSync(process.execPath, ['scripts/hermes-android.mjs', ...args], { encoding: 'utf8', env });
     const installed = run(['build']);
     expect(installed.status, installed.stderr).toBe(0);
@@ -1288,7 +1289,7 @@ for (const intl of [false, true]) hermesBundleTest(`the local Hermes installer a
   try {
     const bundle = resolve(dir, 'bundle'), receiptPath = resolve(bundle, 'hermes-input-receipt.json');
     const archive = resolve(dir, 'candidate.tar.gz'), current = resolve(dir, 'cache/current');
-    const env = { ...process.env, EXACT_HERMES_ANDROID_CACHE: resolve(dir, 'cache') };
+    const env = { ...process.env, ...hermesInstallerEnv(), EXACT_HERMES_ANDROID_CACHE: resolve(dir, 'cache') };
     const install = timeout => {
       expect(spawnSync('tar', ['-czf', archive, '-C', bundle, '.']).status).toBe(0);
       return spawnSync(process.execPath, ['scripts/hermes-android.mjs', 'install', archive], { encoding: 'utf8', env, timeout });

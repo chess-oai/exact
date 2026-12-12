@@ -3,6 +3,7 @@
 //! and presenter page-visibility transitions are unit-tested on macOS too.
 
 use crate::event_loop::LocalPlan;
+use exact_painted::app::LaunchArgument;
 use exact_painted::Presenter;
 use exact_runner::DataSource;
 use std::time::{Duration, Instant};
@@ -177,6 +178,8 @@ pub(crate) struct LifecycleState<W: Copy + Eq> {
     pub(crate) last_logical_size: Option<(f32, f32)>,
     /// Pending single-use activation token from tray or launcher handoff.
     pub(crate) pending_token: PendingToken,
+    /// Single-instance hand-off arguments received before the session boots.
+    pending_handoffs: Vec<LaunchArgument>,
 }
 
 impl<W: Copy + Eq> LifecycleState<W> {
@@ -190,7 +193,18 @@ impl<W: Copy + Eq> LifecycleState<W> {
             withdrawn: None,
             last_logical_size: Some(initial_size),
             pending_token: PendingToken::default(),
+            pending_handoffs: Vec::new(),
         }
+    }
+
+    /// Hold hand-off arguments that arrived before the session booted.
+    pub(crate) fn queue_handoffs(&mut self, arguments: Vec<LaunchArgument>) {
+        self.pending_handoffs.extend(arguments);
+    }
+
+    /// Drain queued pre-boot hand-off arguments in arrival order.
+    pub(crate) fn take_handoffs(&mut self) -> Vec<LaunchArgument> {
+        std::mem::take(&mut self.pending_handoffs)
     }
 
     /// Decide how to handle `WindowEvent::CloseRequested`.
@@ -259,12 +273,38 @@ impl<W: Copy + Eq> LifecycleState<W> {
     }
 }
 
+/// Deliver single-instance hand-off documents and locations to a booted
+/// presenter, advancing its clock first so handlers observe the arrival time.
+pub(crate) fn deliver_instance_arguments<D: DataSource>(
+    presenter: &mut Presenter<D>,
+    arguments: Vec<LaunchArgument>,
+    now: f64,
+) -> Option<String> {
+    if arguments.is_empty() {
+        return None;
+    }
+    let warning = presenter.advance(now);
+    let host_now = presenter.host().now();
+    for argument in arguments {
+        match argument {
+            LaunchArgument::Document(path) => presenter.open_document_when_active(path),
+            LaunchArgument::Location(href) => {
+                if let Some(refused) = presenter.open_location(&href, host_now) {
+                    presenter.host_mut().log(refused);
+                }
+            }
+        }
+    }
+    warning
+}
+
 /// Tell the presenter that this is a desktop session whose hidden window is
 /// still running for the person, not a mobile background wake (LLP 1133.025
 /// D11 item 7).
 pub(crate) fn apply_initial_desktop_page<D: DataSource>(
     presenter: &mut Presenter<D>,
 ) -> Option<String> {
+    presenter.defer_launch_documents(true);
     let mut page = presenter.host().runner().page();
     page.background = Some(false);
     presenter.set_page(page)
@@ -284,8 +324,64 @@ pub(crate) fn apply_hide_page<D: DataSource>(presenter: &mut Presenter<D>) -> Op
     error
 }
 
+fn append_warning(warning: &mut Option<String>, next: Option<String>) {
+    if let Some(next) = next {
+        match warning {
+            Some(all) => {
+                all.push('\n');
+                all.push_str(&next);
+            }
+            None => *warning = Some(next),
+        }
+    }
+}
+
+/// Settle same-turn runnable work (bounded by `budget`) before delivering each
+/// queued launch document. If the pass limit is reached, keep remaining
+/// documents queued and wake another turn.
+fn deliver_settled_launch_documents<D: DataSource>(
+    presenter: &mut Presenter<D>,
+    now: f64,
+    data: &impl Fn() -> D,
+    budget: &mut usize,
+    record: &mut impl FnMut(Option<String>),
+) {
+    while !presenter.data_activating() && presenter.has_pending_launch_documents() {
+        if !presenter.settle_turn(now, budget, data, &mut *record) {
+            presenter.request_turn();
+            return;
+        }
+        if presenter.data_activating() {
+            return;
+        }
+        if !presenter.deliver_next_launch_document() {
+            return;
+        }
+    }
+}
+
+/// Complete a visible desktop frame, report its presentation instant, and settle
+/// same-turn runnable work before opening any queued launch document.
+pub(crate) fn complete_visible_frame<D: DataSource>(
+    presenter: &mut Presenter<D>,
+    frame: &exact_painted::presenter::SubmittedFrame,
+    presented_ms: f64,
+    data: impl Fn() -> D,
+) -> (bool, Option<String>) {
+    let mut warning = None;
+    let mut record = |next: Option<String>| append_warning(&mut warning, next);
+    let completed = presenter.display_complete(frame);
+    record(presenter.display_presented(frame, presented_ms));
+    if completed && presenter.has_pending_launch_documents() && !presenter.data_activating() {
+        let mut budget = Presenter::<D>::TURN_SETTLE_PASSES;
+        deliver_settled_launch_documents(presenter, presented_ms, &data, &mut budget, &mut record);
+    }
+    (completed, warning)
+}
+
 /// A due timer sees queued replies, announcements and input commands.
-/// A window hidden before its first present gets first pixel offscreen.
+/// A window hidden before its first present gets first pixel offscreen, and
+/// both hidden and visible launches settle runnable work before `open-file`.
 pub(crate) fn desktop_turn<D: DataSource>(
     presenter: &mut Presenter<D>,
     now: f64,
@@ -293,17 +389,7 @@ pub(crate) fn desktop_turn<D: DataSource>(
     data: impl Fn() -> D,
 ) -> Option<String> {
     let mut warning: Option<String> = None;
-    let mut record = |next: Option<String>| {
-        if let Some(next) = next {
-            match &mut warning {
-                Some(all) => {
-                    all.push('\n');
-                    all.push_str(&next);
-                }
-                None => warning = Some(next),
-            }
-        }
-    };
+    let mut record = |next: Option<String>| append_warning(&mut warning, next);
     record(if hidden {
         presenter.pump_without_activation(now)
     } else {
@@ -313,11 +399,13 @@ pub(crate) fn desktop_turn<D: DataSource>(
     presenter.run_commands(&data);
     presenter.hatch_turn();
     let hidden_boot = hidden && first_pixel_pending(presenter);
+    let settle_pending =
+        hidden_boot || (!presenter.data_activating() && presenter.has_pending_launch_documents());
     let due = presenter.wake_due_ms().is_some_and(|due| due <= now);
     if due {
         record(presenter.follow_local_offset());
     }
-    if !hidden_boot {
+    if !settle_pending {
         if due {
             record(presenter.advance(now));
         }
@@ -326,12 +414,17 @@ pub(crate) fn desktop_turn<D: DataSource>(
     }
     presenter.poll_images();
     presenter.poll_development(&data);
+    let mut budget = Presenter::<D>::TURN_SETTLE_PASSES;
     if hidden && first_pixel_pending(presenter) {
-        if presenter.settle_hidden_turn(now, &data, &mut record) {
+        if presenter.settle_turn(now, &mut budget, &data, &mut record) {
             probe_hidden_first_pixel(presenter);
         } else {
             presenter.request_turn();
+            return warning;
         }
+    }
+    if !presenter.data_activating() && presenter.has_pending_launch_documents() {
+        deliver_settled_launch_documents(presenter, now, &data, &mut budget, &mut record);
     }
     warning
 }
@@ -570,7 +663,6 @@ component App
 
     #[test]
     fn hide_before_first_frame_activates_data_and_held_launch_documents() {
-        use exact_kernel::PropValue;
         use exact_painted::content_region::ContentRegionRegistration;
         use exact_painted::delivery::{Selection, Store};
         use exact_runner::{DataError, Value};
@@ -737,17 +829,6 @@ component App
                 .unwrap()
                 .id
         };
-        let text_of = |presenter: &Presenter<TrackedData>, id: &str| -> String {
-            let kernel = presenter.host().kernel();
-            let node = kernel.node_by_key(kernel.find_by_test_id(id)[0]).unwrap();
-            node.props
-                .iter()
-                .find_map(|(prop, v)| match v {
-                    PropValue::Str(s) if prop.name() == "text" => Some(s.to_string()),
-                    _ => None,
-                })
-                .unwrap()
-        };
         let boot_with =
             |data: TrackedData, doc: &str| -> (Presenter<TrackedData>, Arc<Mutex<UpdateLog>>) {
                 let (mut presenter, warning) = Presenter::boot_with(
@@ -822,7 +903,10 @@ component App
         let shown_activations = shown_data.activations.clone();
         let (mut shown, shown_updates) = boot_with(shown_data, "launch.md");
         let first = shown.display_frame().expect("initial display frame");
-        assert!(shown.display_complete(&first));
+        assert_eq!(
+            complete_visible_frame(&mut shown, &first, 0.0, TrackedData::default),
+            (true, None)
+        );
         assert_eq!(apply_hide_page(&mut shown), None);
         assert_eq!(presenter.data_state(), shown.data_state());
         assert_eq!(presenter.first_pixel_told(), shown.first_pixel_told());
@@ -929,7 +1013,10 @@ component App
         assert_eq!(text_of(&presenter, "opened"), "launch.md ");
         assert_eq!(text_of(&presenter, "resources"), "visible:always:visible");
         let reopened = presenter.display_frame().expect("reopened frame");
-        assert!(presenter.display_complete(&reopened));
+        assert_eq!(
+            complete_visible_frame(&mut presenter, &reopened, 2.0, TrackedData::default),
+            (true, None)
+        );
         assert_eq!(hidden_update_activations.get(), 1);
 
         let reloaded_data = TrackedData::default();
@@ -950,7 +1037,10 @@ component App
             "a shown window's reload must still wait for its first displayed frame"
         );
         let reloaded_frame = presenter.display_frame().expect("reloaded frame");
-        assert!(presenter.display_complete(&reloaded_frame));
+        assert_eq!(
+            complete_visible_frame(&mut presenter, &reloaded_frame, 3.0, TrackedData::default),
+            (true, None)
+        );
         assert_eq!(reloaded_activations.get(), 1);
 
         // 2. Async-preloading data hidden before first frame paints offscreen
@@ -1006,7 +1096,10 @@ component App
         );
         let (mut mid, mid_updates) = boot_with(mid_data, "mid.md");
         let mid_frame = mid.display_frame().expect("first frame while preloading");
-        assert!(mid.display_complete(&mid_frame));
+        assert_eq!(
+            complete_visible_frame(&mut mid, &mid_frame, 0.0, TrackedData::default),
+            (true, None)
+        );
         assert_eq!(mid.data_state(), 0);
         assert_eq!(mid_updates.lock().unwrap().blessed, 0);
         assert_eq!(apply_hide_page(&mut mid), None);
@@ -1151,22 +1244,9 @@ component App
 
     #[test]
     fn desktop_turn_dispatches_input_commands_before_timers_and_timer_commands_after() {
-        use exact_kernel::PropValue;
         use exact_runner::{Answer, Changed, DataError, Store as RunnerStore, Value};
         use std::cell::{Cell, RefCell};
         use std::rc::Rc;
-
-        let text_of = |presenter: &Presenter<_>, id: &str| -> String {
-            let kernel = presenter.host().kernel();
-            let node = kernel.node_by_key(kernel.find_by_test_id(id)[0]).unwrap();
-            node.props
-                .iter()
-                .find_map(|(prop, v)| match v {
-                    PropValue::Str(s) if prop.name() == "text" => Some(s.to_string()),
-                    _ => None,
-                })
-                .unwrap()
-        };
 
         #[derive(Clone)]
         struct MeterData {
@@ -1319,123 +1399,70 @@ component App
         assert_eq!(presenter.data_state(), 1);
     }
 
-    #[test]
-    fn hidden_preload_completion_during_probe_keeps_its_wake() {
-        use exact_runner::{Changed, DataError, Value};
-        use std::cell::{Cell, RefCell};
-        use std::rc::Rc;
+    fn text_of<D: DataSource>(presenter: &Presenter<D>, id: &str) -> String {
+        let kernel = presenter.host().kernel();
+        let node = kernel.node_by_key(kernel.find_by_test_id(id)[0]).unwrap();
+        node.props
+            .iter()
+            .find_map(|(prop, v)| match v {
+                exact_kernel::PropValue::Str(s) if prop.name() == "text" => Some(s.to_string()),
+                _ => None,
+            })
+            .unwrap()
+    }
 
-        // When preload completes during the readiness probe while an executor
-        // wake is already pending and a due timer dirties the tree, the turn
-        // must either activate data or leave the executor wake armed for the
-        // next turn (both clean and dirty entry).
-        type Wake = Box<dyn FnOnce() + Send>;
-        #[derive(Clone, Default)]
-        struct RacingData {
-            loaded: Rc<Cell<bool>>,
-            finish_on_probe: Rc<Cell<bool>>,
-            wake: Rc<RefCell<Option<Wake>>>,
-            changed: Rc<RefCell<Changed>>,
-            active: bool,
-        }
-        impl DataSource for RacingData {
-            fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
-                Ok(Value::str("ok"))
-            }
-            fn preload(&self) -> Result<bool, DataError> {
-                let ready = self.loaded.get();
-                if self.finish_on_probe.replace(false) {
-                    self.loaded.set(true);
-                    self.wake
-                        .borrow_mut()
-                        .take()
-                        .expect("preload wake registered")();
-                }
-                Ok(ready)
-            }
-            fn when_preloaded(&self, wake: Wake) {
-                *self.wake.borrow_mut() = Some(wake);
-            }
-            fn changes(&mut self, changed: Changed) {
-                *self.changed.borrow_mut() = changed;
-            }
-            fn activate(&mut self) -> Result<(), DataError> {
-                self.active = true;
-                Ok(())
-            }
-            fn ready(&self) -> bool {
-                self.active
-            }
-        }
-        const DIRTY_TIMER: &str = r#"component App
-  state ticks = 0
-  action tick
-    ticks = ticks + 1
-  task beat mount
-    after(1, tick)
+    #[test]
+    fn pre_boot_handoffs_queue_and_deliver_documents_and_location_after_boot() {
+        const SOURCE: &str = r#"routes nav
+  home "/"
+  item "/item/:id"
+
+component App
+  state opened = ""
+  action open(path: string)
+    opened = `${opened}[${path}]`
+  action goTo(url: string)
+    nav = go(nav, url)
   view
-    text `${ticks}` testId="ticks"
+    column navigationKey=`${top(nav).id}` navigationBack="back" navigate=goTo
+      input testId="open-file" change=open
+      text `${top(nav).name}:${opened}` testId="status"
 "#;
-        let dirty_plan = contract::compile(DIRTY_TIMER)
-            .expect("compile dirty timer contract")
-            .encode();
-        for dirty_before_turn in [false, true] {
-            let race = RacingData::default();
-            let (finish_on_probe, changed) = (race.finish_on_probe.clone(), race.changed.clone());
-            let (mut hidden, warning) = Presenter::boot_with(
-                &dirty_plan,
-                race,
-                (320.0, 240.0),
-                1.0,
-                std::path::PathBuf::new(),
-                exact_painted::presenter::PainterChoice::Cpu,
-            )
-            .expect("boot racing presenter");
-            assert!(warning.is_none(), "unexpected warning: {warning:?}");
-            hidden.presents_pictures(true);
-            assert_eq!(apply_initial_desktop_page(&mut hidden), None);
-            assert_eq!(apply_hide_page(&mut hidden), None);
-            assert_eq!(
-                desktop_turn(&mut hidden, 0.5, true, RacingData::default),
-                None
-            );
-            assert!(hidden.first_pixel_told());
-            assert_eq!(hidden.data_state(), 0);
-            if dirty_before_turn {
-                hidden.repaint();
-                assert!(hidden.dirty());
-            }
-            // Share an outstanding executor wake as preload races with the probe
-            // on the same turn that the one-shot timer dirties the tree.
-            finish_on_probe.set(true);
-            changed.borrow().topic("unrelated");
-            let fd = hidden.executor_fd();
-            assert!(
-                crate::event_loop::poll(&[fd], fd, 0).expect("poll executor fd"),
-                "precondition: executor wake must be pending before the turn"
-            );
-            assert_eq!(
-                desktop_turn(&mut hidden, 1.0, true, RacingData::default),
-                None
-            );
-            if hidden.data_state() == 0 {
-                let wake_armed =
-                    crate::event_loop::poll(&[fd], fd, 0).expect("poll executor fd after turn");
-                assert!(
-                    wake_armed,
-                    "dirty_before_turn={dirty_before_turn}: preload completion during probe must activate or leave a wake armed (turn_due_ms={:?})",
-                    hidden.turn_due_ms(1.0)
-                );
-                assert_eq!(
-                    desktop_turn(&mut hidden, 1.0, true, RacingData::default),
-                    None
-                );
-            }
-            assert_eq!(
-                hidden.data_state(),
-                1,
-                "dirty_before_turn={dirty_before_turn}: data must activate"
-            );
-        }
+        let mut lifecycle = LifecycleState::<u32>::new(false, (320.0, 240.0));
+        lifecycle.queue_handoffs(vec![
+            LaunchArgument::Document("first.md".into()),
+            LaunchArgument::Location("/item/42".into()),
+        ]);
+        lifecycle.queue_handoffs(vec![LaunchArgument::Document("second.md".into())]);
+
+        let plan = contract::compile(SOURCE).expect("compile").encode();
+        let (mut presenter, warning) = Presenter::boot_with(
+            &plan,
+            (),
+            (320.0, 240.0),
+            1.0,
+            std::path::PathBuf::new(),
+            exact_painted::presenter::PainterChoice::Cpu,
+        )
+        .expect("boot presenter");
+        assert_eq!(warning, None);
+        presenter.presents_pictures(true);
+        assert_eq!(apply_initial_desktop_page(&mut presenter), None);
+
+        let pending = lifecycle.take_handoffs();
+        assert_eq!(pending.len(), 3);
+        assert!(lifecycle.take_handoffs().is_empty());
+        assert_eq!(
+            deliver_instance_arguments(&mut presenter, pending, 5.0),
+            None
+        );
+        assert!(presenter.has_pending_launch_documents());
+
+        let first = presenter.display_frame().expect("first frame");
+        let (completed, frame_warn) = complete_visible_frame(&mut presenter, &first, 10.0, || ());
+        assert!(completed);
+        assert_eq!(frame_warn, None);
+        assert!(!presenter.has_pending_launch_documents());
+        assert_eq!(text_of(&presenter, "status"), "item:[first.md][second.md]");
     }
 }

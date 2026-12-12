@@ -12,7 +12,9 @@
 // A build stale only in what its plan is made of — the Contract and what
 // app.ts imports, which nothing native reads — is not rebuilt (LLP 1116.003):
 // the bake alone runs (`exact-js-bake`, the web dev loop's producer, about a
-// second), its plan, module and source map are kept beside the build, and the
+// second; for a Rust data crate, the build's own registered baker, while the
+// Contract still generates the Rust the crate compiled), its plan, module and
+// source map are kept beside the build, and the
 // driver launches the build with them as its launch generation (EXACT_PLAN),
 // the first boot a build that baked them would make. A run keeps its selected
 // plan while the checked receipt matches and the plan and module are present.
@@ -22,18 +24,20 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { closeSync, createWriteStream, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { closeSync, copyFileSync, cpSync, createWriteStream, existsSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { slashRelative, within } from './paths.mjs';
 import { fileURLToPath } from 'node:url';
 import { appleArtifacts, appleRunBinary } from '../host/apple/build.mjs';
 import { selectedAppleBuild } from '../host/apple/link.mjs';
 import { compilerError, compilerWarnings, warningLines, depInfoInputs, newerThan, notBuildInput, otherHosts, packagedBuildChanges, receiptChanges, refuseBackendOrigin, refuseStale, staleError } from './agent-launch.mjs';
 import { CONFIG_JSON, DECLARATIONS, moduleGraph } from './module-graph.mjs';
-import { bakeOutput, bakeTarget, claimLive, developmentBuildEnv, executableName, resolveApp, shaderWatchRoots } from './app.mjs';
+import { bakeOutput, bakeTarget, cargoEnvironment, claimLive, developmentBuildEnv, executableName, resolveApp, shaderWatchRoots } from './app.mjs';
+import { buildScriptOutput, generatedBinding } from './cargo-dep-info.mjs';
 import { bakeTool, linkedBakeDir } from './linked-plan.mjs';
-import { buildHasTypescript, childValue, launchNames } from '../js/bake/src/__exact_env.mjs';
-import { simulatorLaunch } from '../host/apple/devices.mjs';
+import { buildHasTypescript, childValue, launchNames, settingChanges } from '../js/bake/src/__exact_env.mjs';
+import { appleImplementations } from '../js/bake/src/typescript.mjs';
+import { forwardedEnv, simulatorLaunch } from '../host/apple/devices.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const label = host => host === 'ios' ? 'iOS' : host === 'windows' ? 'Windows' : 'macOS';
@@ -73,7 +77,10 @@ export function nativeBuild(host, app, { sample = false, checked = null, hashed 
   try { prior = checked ? JSON.parse(checked) : null; } catch { /* a malformed check requires a full check */ }
   const digest = receipt && (prior || hashed) ? digestOf(receipt) : null;
   const same = typeof prior?.receipt === 'string' && prior.receipt === digest
-    && (prior.plan === null || (typeof prior.plan === 'string' && overrideFilesPresent(prior.plan)));
+    && (!prior.host || prior.host === host)
+    && (!prior.built || prior.built === built)
+    && (prior.backendEnv === undefined || prior.backendEnv === (env.EXACT_BACKEND_ORIGIN ?? null))
+    && (prior.plan === null || (typeof prior.plan === 'string' && overrideFilesPresent(prior.plan, prior.planFiles)));
   const bundled = !ios && !sample && receipt
     ? (explicitBuilt && /\.app\/Contents\/MacOS\/[^/]+$/.test(built)
       ? resolve(built, '../../Resources/receipt.json')
@@ -90,7 +97,9 @@ export function nativeBuild(host, app, { sample = false, checked = null, hashed 
   }
   const changed = same || (bundleStale && receipt === bundled) ? [] : receiptChanges(receipt, app, { hashed: !!hashed && hashed === digest, launch });
   if (bundleStale) changed.push(bundled);
-  return { built, receipt, changed, backendOrigin, ...(typescript !== undefined ? { typescript } : {}), ...(same ? { checked: true, plan: prior.plan } : {}) };
+  const checkedOrigin = same && prior.backendOrigin !== undefined ? prior.backendOrigin : backendOrigin;
+  const checkedTs = same && prior.typescript !== undefined ? prior.typescript : typescript;
+  return { built, receipt, changed, backendOrigin: checkedOrigin, ...(checkedTs !== undefined ? { typescript: checkedTs } : {}), ...(same ? { checked: true, plan: prior.plan } : {}) };
 }
 
 /** Whether the macOS build a drive of `app` launches signs the App Sandbox (`mac --sandbox`, LLP 1030.005 D4), as
@@ -236,18 +245,23 @@ export function driveBuildEnv(app, env = process.env, launch = env, { windows = 
   const available = new Set(Object.keys(env).map(fold));
   const omit = [...launchNames(app.manifest?.env)].filter(name =>
     available.has(fold(name)) && !loaded.has(fold(name)) && Boolean(childValue(launch, name, windows)));
-  const { EXACT_LAUNCH_OMIT: _, ...build } = env;
+  const build = windows
+    ? Object.fromEntries(Object.entries(env).filter(([name]) => fold(name) !== 'EXACT_LAUNCH_OMIT'))
+    : (({ EXACT_LAUNCH_OMIT: _, ...rest }) => rest)(env);
   if (omit.length) build.EXACT_LAUNCH_OMIT = omit.sort().join(',');
   return build;
 }
-/** The environment a drive on `host` starts the app with: a simulator's (`simulatorLaunch`), else this process's. */
-const driveLaunch = host => host === 'ios' ? simulatorLaunch() : process.env;
+/** The environment a drive on `host` starts the app with: a simulator's (`simulatorLaunch`), else `env`. */
+const driveLaunch = (host, env = process.env) => host === 'ios' ? simulatorLaunch({}, env) : env;
+/** Plain environment variables the launch receives directly from the shell (on iOS `simctl` forwards `SIMCTL_CHILD_*`
+ * separately, never plain `<NAME>`). */
+const driveBuildLaunch = host => host === 'ios' ? forwardedEnv() : process.env;
 
 /** host/apple/build.mjs with `args`, its output into `log`; its exit code and output. */
 // The bake's warnings whole (`bakeWarnings`): the drive says them in one line itself and lists each in its file.
 const appleBuild = (args, log, say, app) => {
   const host = args.includes('--ios') ? 'ios' : 'macos';
-  const launch = process.env.EXACT_UPDATE_TRUST === 'production' ? {} : driveLaunch(host);
+  const launch = process.env.EXACT_UPDATE_TRUST === 'production' ? {} : driveBuildLaunch(host);
   const env = driveBuildEnv(app, process.env, launch);
   return logged(process.execPath, [resolve(ROOT, 'host/apple/build.mjs'), ...args], log,
     { say, env: { ...env, EXACT_WARNINGS_WHOLE: '1', ...(app.outside ? { EXACT_APP_DIR: app.dir } : {}) } });
@@ -296,16 +310,84 @@ export function planSources(app, graph = graphOf(app)) {
 /** Where a plan-only edit's bake is kept: beside the build it runs on. */
 export const overrideDir = (host, app, env = process.env) => resolve(appleArtifacts(app, { ...(host === 'ios' ? { destination: 'ios-simulator' } : {}), env }).namespace, 'plan');
 
-function overrideFilesPresent(plan) {
+const PLAN_COMPANIONS = ['override.json', 'app.module.json', 'app.hbc', 'app.plan.map.json', 'rust'];
+
+function snapshotDigests(dir, prefix = '') {
+  const out = {};
+  for (const entry of readdirSync(prefix ? resolve(dir, prefix) : dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) Object.assign(out, snapshotDigests(dir, rel));
+    else if (entry.isFile()) out[rel] = digestOf(resolve(dir, rel));
+  }
+  return out;
+}
+
+/** Copy a selected plan and its companions into a run-owned directory and return its path and file digests. */
+export function snapshotPlan(source, intoDir) {
+  const plan = resolve(source), root = dirname(plan), name = basename(plan);
+  rmSync(intoDir, { recursive: true, force: true });
+  mkdirSync(intoDir, { recursive: true });
+  copyFileSync(plan, resolve(intoDir, name));
+  for (const companion of PLAN_COMPANIONS) {
+    if (companion === name) continue;
+    const from = resolve(root, companion);
+    if (existsSync(from)) cpSync(from, resolve(intoDir, companion), { recursive: true, dereference: true });
+  }
+  return { plan: resolve(intoDir, name), files: snapshotDigests(intoDir) };
+}
+
+function checkedAppRecord(app) {
+  return {
+    dir: app.dir, id: app.id, name: app.name, displayName: app.displayName, target: app.target,
+    outside: Boolean(app.outside), manifest: app.manifest,
+    crates: app.crate ? { apple: app.crate('apple'), ios: app.crate('ios'), macos: app.crate('macos') } : null,
+  };
+}
+
+function appDirectoryOf(nameOrCrate, env = process.env) {
+  const path = nameOrCrate && /[\\/]|^\.\.?$/.test(String(nameOrCrate)) ? resolve(String(nameOrCrate)) : null;
+  const outside = path ?? (env.EXACT_APP_DIR ? resolve(env.EXACT_APP_DIR) : null);
+  const name = path ? basename(outside) : nameOrCrate ? String(nameOrCrate).replace(/-(web|apple|ios|macos|linux|windows|gpu)$/, '') : outside ? basename(outside) : 'caltrain';
+  let dir = outside ?? resolve(ROOT, 'apps', name);
+  if (!outside && !existsSync(resolve(dir, 'app.contract')) && existsSync(resolve(ROOT, 'game/games', name, 'app.contract'))) dir = resolve(ROOT, 'game/games', name);
+  try { return realpathSync(dir); } catch { return resolve(dir); }
+}
+
+/** Reuse the startup's resolved app metadata on a checked Apple reload without re-running `resolveApp` or `bun install`. */
+export function checkedApp(host, appArg, checked, env = process.env, { sample = false, bin } = {}) {
+  if (sample || !checked) return null;
+  let prior = null;
+  try { prior = JSON.parse(checked); } catch { return null; }
+  if (!prior?.app?.dir || (prior.host && prior.host !== host)) return null;
+  if (prior.app.dir !== appDirectoryOf(appArg, env)) return null;
+  if (bin && prior.built && resolve(bin) !== prior.built) return null;
+  if (prior.backendEnv !== undefined && prior.backendEnv !== (env.EXACT_BACKEND_ORIGIN ?? null)) return null;
+  if (typeof prior.receipt !== 'string' || typeof prior.receiptPath !== 'string' || digestOf(prior.receiptPath) !== prior.receipt) return null;
+  if (prior.built && !existsSync(prior.built)) return null;
+  if (prior.plan !== null && (typeof prior.plan !== 'string' || !overrideFilesPresent(prior.plan, prior.planFiles))) return null;
+  const { crates, ...fields } = prior.app;
+  return { ...fields, crate: kind => crates?.[kind] ?? `${fields.name}-${kind}` };
+}
+
+function overrideFilesPresent(plan, digests = null) {
   const dir = dirname(plan);
+  // A Rust-data app's is its plan alone: a host boots a module pair beside a plan as TypeScript's.
+  let rust = false; try { rust = JSON.parse(readFileSync(resolve(dir, 'override.json'), 'utf8')).rust === true; } catch {}
   try {
-    return [plan, resolve(dir, 'app.module.json'), resolve(dir, 'app.hbc')].every(file => statSync(file).isFile());
+    if (![plan, ...(rust ? [] : [resolve(dir, 'app.module.json'), resolve(dir, 'app.hbc')])].every(file => statSync(file).isFile())) return false;
+    if (digests && typeof digests === 'object') {
+      for (const [rel, sha] of Object.entries(digests)) {
+        const file = resolve(dir, rel);
+        if (!statSync(file).isFile() || digestOf(file) !== sha) return false;
+      }
+    }
+    return true;
   } catch { return false; }
 }
 
-/** The run's checked plan, or, for an unchecked build, an override whose receipt
- * and sources still match a plan-only edit. Returns null without an override. */
-export function planOverride(host, app, state, graph, env = process.env) {
+/** The run's checked plan, or, for an unchecked build, an override whose receipt,
+ * sources and baked settings still match a plan-only edit. Returns null without an override. */
+export function planOverride(host, app, state, graph, env = process.env, launch = driveLaunch(host, env)) {
   if (state.checked && !state.changed.length) return state.plan ? { plan: state.plan, dir: dirname(state.plan) } : null;
   graph ??= graphOf(app);
   if (state.missing || !state.receipt || !state.changed.length || !state.changed.every(path => planSource(path, app, graph))) return null;
@@ -314,7 +396,12 @@ export function planOverride(host, app, state, graph, env = process.env) {
   if (record.version !== 1 || record.receipt !== digestOf(state.receipt)) return null;
   if (JSON.stringify(record.sources) !== JSON.stringify(planSources(app, graph))) return null;
   const plan = resolve(dir, 'app.plan');
-  return overrideFilesPresent(plan) ? { plan, dir } : null;
+  if (!overrideFilesPresent(plan)) return null;
+  if (!record.rust) {
+    let moduleReceipt; try { moduleReceipt = JSON.parse(readFileSync(resolve(dir, 'app.module.json'), 'utf8')); } catch { return null; }
+    if (moduleReceipt?.env && settingChanges(moduleReceipt.env, env, app.dir, { launch }).length) return null;
+  }
+  return { plan, dir };
 }
 
 /** The module receipt the build baked, found by the plan its receipt names:
@@ -334,16 +421,102 @@ export function builtModule(app, receipt) {
   return null;
 }
 
-/** Why the build cannot run another plan of its app's, or null: what a
- * development build that links every capability and pairs a TypeScript module
- * alone can (a Rust data crate's plan is baked with it, by a build). */
+/** The baker of a Rust-data app's build (bake/src/link.rs `take_linked`): its build script's executable, which links
+ * the data crate the archive linked, registered in the directory the build linked its plan from. `{ baker, linked }`,
+ * or `{ refusal }` when that directory holds another bake (a build that failed after baking) or the registered
+ * executable is not the one the build's receipt names (`linkedInputs.baker`, re-registered by a later build). */
+export function rustBaker(app, receipt) {
+  const plan = receipt.build?.compat?.embedded?.plan?.sha256, platform = receipt.build?.compat?.inputs?.platform;
+  const linked = receipt.target && plan ? linkedBakeDir({ EXACT_BAKE_OUTPUT: bakeOutput(app, developmentBuildEnv()) }, platform, receipt.target) : null;
+  if (!linked || digestOf(resolve(linked, 'app.plan')) !== plan) return { refusal: 'the build did not link its plan from a bake this check can run again' };
+  let baker; try { baker = JSON.parse(readFileSync(resolve(linked, 'rust-baker.json'), 'utf8')); } catch { return { refusal: 'the build registered no baker for its data crate' }; }
+  const recorded = receipt.build?.linkedInputs?.baker;
+  if (!recorded || baker.sha256 !== recorded || digestOf(baker.executable) !== recorded) return { refusal: "the data crate's baker is not the one the build ran" };
+  return { baker, linked };
+}
+
+/** Why the build cannot run another plan of its app's, or null: what a development build that links every capability
+ * can, with the TypeScript module it pairs or the Rust data crate's baker it registered. */
 export function buildRefusal(app, receipt) {
   if ((process.env.EXACT_UPDATE_TRUST ?? 'development') !== 'development') return 'the build is not a development build';
   const inputs = receipt.build?.compat?.inputs ?? {};
-  if (inputs.dataCrate || (inputs.rustMode ?? 'off') !== 'off') return 'the app has a Rust data crate, whose plan only a build bakes';
+  if ((inputs.rustMode ?? 'off') !== 'off') return 'the app has a Rust module, whose plan only a build bakes';
   const uses = new Set([...(receipt.build?.graph?.uses ?? []), ...(app.manifest?.link ?? []), 'io']);
   if (Array.isArray(inputs.linked) && inputs.linked.every(name => uses.has(name))) return 'the build links only what its plan used (--link plan)';
+  if (inputs.dataCrate) return rustBaker(app, receipt).refusal ?? null;
   return builtModule(app, receipt) ? null : 'the build has no module receipt to check a new plan against';
+}
+
+/** What the build compiled from build scripts' generated Rust (`generated:<package>:<target>/<file>` in its receipt),
+ * with each file's digest then, whose name passes `test`. */
+const generatedInputs = (receipt, test) => (receipt.build?.binary?.inputs ?? [])
+  .filter(input => typeof input?.name === 'string' && input.name.startsWith('generated:') && typeof input.path === 'string' && test(input.name));
+
+/** The first path at which `a` and `b` differ, or null. */
+const difference = (a, b, at = '') => {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return a === b ? null : at;
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const found = difference(a[key], b[key], Array.isArray(a) ? `${at}[${key}]` : `${at}.${key}`);
+    if (found !== null) return found;
+  }
+  return null;
+};
+
+/** Where the bake in `stage` differs from the build's own (`linked`) in what a build derives from a plan besides the
+ * plan: compat.json (reach, grants, assets, entries, the cohort's inputs) and artifacts.json (what the plan uses and
+ * loads, its sources, icons, extensions), from which the build composes its Swift products, Info.plist and
+ * entitlements. Only the plan's own digest and size may differ, and what the build adds to its bake's compat.json
+ * afterwards (its id, build host, target cfg and the data crate's resolved inputs, none of them read from the plan).
+ * null when they agree; a file either lacks is a difference. */
+export function derivedChange(stage, linked) {
+  const read = (dir, file) => { try { return JSON.parse(readFileSync(resolve(dir, file), 'utf8')); } catch { return null; } };
+  const compat = ({ id, buildHost, targetCfg, embedded: { plan, ...embedded } = {}, inputs: { dataCrate, ...inputs } = {}, ...rest }) => ({ ...rest, embedded, inputs });
+  const graph = ({ artifacts = [], ...rest }) => ({ ...rest, artifacts: artifacts.map(({ sha256, bytes, ...artifact }) => artifact.name === 'app.plan' ? artifact : { ...artifact, sha256, bytes }) });
+  for (const [file, strip] of [['compat.json', compat], ['artifacts.json', graph]]) {
+    const ours = read(stage, file), theirs = read(linked, file);
+    if (!ours || !theirs) return file;
+    const at = difference(strip(ours), strip(theirs));
+    if (at !== null) return `${file}${at}`;
+  }
+  return null;
+}
+
+/** Bakes a Rust-data app's plan-only edit into `stage` with the build's own baker: `{ made }`, `{ failed }` or
+ * `{ refusal }`. A plan runs against the linked data crate only while the Rust the build compiled from the Contract
+ * (each crate's shapes and sources, `contract::build_rust`) is what the Contract generates now, the bake writes the
+ * entry the archive compiled, and it derives from the plan what the build's bake did. Writes only into `stage`.
+ * `generate` reads what a build script would generate now, writing nothing. */
+async function bakeRust(host, app, receipt, stage, log, generate) {
+  const { baker, linked, refusal } = rustBaker(app, receipt);
+  if (refusal) return { refusal };
+  // A build that composes Swift (host/apple/build.mjs `composing`) compiles Swift it projects from the Contract's
+  // components (`writeSwiftNames`), which no bake writes to compare.
+  const platform = receipt.target.includes('-tvos') ? 'tvos' : receipt.target.includes('-ios') ? 'ios' : 'macos';
+  if (app.modulesFor(platform, platform === 'tvos' ? 'ios' : undefined).apple.length || appleImplementations(app.dir, platform, receipt.build?.graph?.extensions).length) {
+    return { refusal: 'the build compiles Swift it generates from the Contract, which only a build makes' };
+  }
+  const krate = app.manifest?.rust?.data?.crate;
+  const bindings = generatedInputs(receipt, name => /\/(shapes|modules)\.rs$/.test(name));
+  if (!bindings.some(input => input.name.startsWith(`generated:${krate}:`))) return { refusal: `the build records no Rust that ${krate} generated from the Contract, to check a new plan against` };
+  for (const { name, path, sha256 } of bindings) {
+    const crate = name.split(':')[1], file = path.split(sep).pop();
+    let now = null; try { now = generate(buildScriptOutput(dirname(dirname(path))), path); } catch {}
+    if (!now) return { refusal: `${crate}'s build script does not record ${file} as generated from the Contract, to check a new plan against` };
+    if (now.stale) return { refusal: "the Contract compiler is older than its sources, and only a build makes it again" };
+    if (now.error) return { failed: now.error };
+    if (createHash('sha256').update(now.text).digest('hex') !== sha256) return { refusal: `the Contract changed the Rust ${crate} generates from it (${file}), which only a build compiles` };
+  }
+  const entry = generatedInputs(receipt, name => name.endsWith(`:${receipt.target}/entry.rs`));
+  if (entry.length !== 1) return { refusal: 'the build records no generated entry to check a new plan against' };
+  // The build's own bake records stay its: this bake writes only into `stage`.
+  const { EXACT_BAKE_OUTPUT: _, ...env } = cargoEnvironment(driveBuildEnv(app, process.env, driveBuildLaunch(host)));
+  const { code, output = '' } = await logged(baker.executable, [], log, { cwd: baker.cwd, env: { ...env, ...baker.env, OUT_DIR: stage, EXACT_BAKED: stage, EXACT_RUST_BAKE: '1' } });
+  if (code) return { failed: output.trim() || `the bake exited ${code}` };
+  if (digestOf(resolve(stage, 'entry.rs')) !== entry[0].sha256) return { refusal: 'the new plan changes the Rust the archive compiled (its generated entry.rs)' };
+  const derived = derivedChange(stage, linked);
+  if (derived) return { refusal: `the new plan changes what the build derived from its plan (${derived}), which only a build makes` };
+  rmSync(resolve(stage, 'app.hbc'), { force: true });
+  return { made: true, output };
 }
 
 /** Why the new module cannot replace the build's, or null: the runtime's own
@@ -360,13 +533,13 @@ export function moduleRefusal(built, baked) {
 async function bakePlan(app, out, log, host) {
   const options = bakeTool.options(), tool = await logged(bakeTool.command, bakeTool.args, log, options);
   if (tool.code) return { ...tool, tool: true };
-  return logged(bakeTool.built, [app.dir, '--out', out], log, { ...options, env: driveBuildEnv(app, options.env, driveLaunch(host)), append: true });
+  return logged(bakeTool.built, [app.dir, '--out', out], log, { ...options, env: driveBuildEnv(app, options.env, driveBuildLaunch(host)), append: true });
 }
 
 /** Bakes the plan of `state`'s plan-only edit and keeps it beside the build:
  * `{ made }`; `{ failed }`, what the bake said (a build would fail on it too);
  * or `{ refusal }`, why the build needs a rebuild after all. */
-export async function makeOverride(host, app, state, { bake = bakePlan, log } = {}) {
+export async function makeOverride(host, app, state, { bake = bakePlan, log, generate = (output, file) => generatedBinding(output, file) } = {}) {
   let receipt, digest;
   try {
     const bytes = readFileSync(state.receipt);
@@ -378,14 +551,24 @@ export async function makeOverride(host, app, state, { bake = bakePlan, log } = 
   const dir = overrideDir(host, app), stage = `${dir}.${process.pid}.tmp`, sources = planSources(app);
   rmSync(stage, { recursive: true, force: true });
   mkdirSync(dirname(dir), { recursive: true });
+  const rust = Boolean(receipt.build?.compat?.inputs?.dataCrate);
   try {
-    const { code, output = '', tool } = await bake(app, stage, log, host);
-    if (tool) return { refusal: `the bake tool did not build (exit ${code}; its log: ${shown(log)})` };
-    if (code) return { failed: output.trim() || `the bake exited ${code}` };
-    const why = moduleRefusal(builtModule(app, receipt), JSON.parse(readFileSync(resolve(stage, 'app.module.json'), 'utf8')));
-    if (why) return { refusal: why };
+    let output = '';
+    if (rust) {
+      mkdirSync(stage, { recursive: true });
+      const baked = await bakeRust(host, app, receipt, stage, log, generate);
+      if (!baked.made) return baked;
+      output = baked.output;
+    } else {
+      const { code, output: said = '', tool } = await bake(app, stage, log, host);
+      if (tool) return { refusal: `the bake tool did not build (exit ${code}; its log: ${shown(log)})` };
+      if (code) return { failed: said.trim() || `the bake exited ${code}` };
+      const why = moduleRefusal(builtModule(app, receipt), JSON.parse(readFileSync(resolve(stage, 'app.module.json'), 'utf8')));
+      if (why) return { refusal: why };
+      output = said;
+    }
     if (JSON.stringify(planSources(app)) !== JSON.stringify(sources)) return { refusal: 'the sources changed while the plan baked' };
-    writeFileSync(resolve(stage, 'override.json'), JSON.stringify({ version: 1, receipt: digest, sources, changed: state.changed }, null, 2) + '\n');
+    writeFileSync(resolve(stage, 'override.json'), JSON.stringify({ version: 1, receipt: digest, sources, changed: state.changed, ...(rust ? { rust } : {}) }, null, 2) + '\n');
     rmSync(dir, { recursive: true, force: true });
     renameSync(stage, dir);
     return { made: true, output };
@@ -465,16 +648,32 @@ export async function waitForBuild(app, say = line => console.error(line), pause
  * plan-only edit is already baked beside it. A new plan-only edit is baked
  * instead of built, in one line; what its bake refuses fails the command, as
  * the build would have. A build another process claims first is waited for and the check made again. */
-export async function buildFirst(host, app, { say = line => console.error(line), build = appleBuild, wait = waitForBuild, bake = bakePlan, retries = 2 } = {}) {
+export async function buildFirst(host, app, { say = line => console.error(line), build = appleBuild, wait = waitForBuild, bake = bakePlan, generate, retries = 2 } = {}) {
   host = host === 'ios' ? 'ios' : 'macos';
   if (host === 'macos' && process.env.EXACT_MAC_BIN) return 0; // the caller's own binary: the driver says it did not check
   await wait(app, say);
   await reportPrebuild(app, host === 'ios' ? ['--ios'] : [], say);
   const state = nativeBuild(host, app);
   if (!state.missing) refuseBackendOrigin(state, app);
-  // Every launch in this run uses the checked build and its selected plan.
-  const checked = (plan = null, receipt = state.receipt) => {
-    if (process.env.EXACT_BUILD_CHECK_OUT && receipt) writeFileSync(process.env.EXACT_BUILD_CHECK_OUT, JSON.stringify({ receipt: digestOf(receipt), plan }));
+  // Every launch in this run uses the checked build and a run-owned snapshot of its selected plan.
+  const checked = (plan = null, checkedState = state) => {
+    const out = process.env.EXACT_BUILD_CHECK_OUT, receipt = checkedState?.receipt;
+    if (out && receipt) {
+      const planDir = `${out}.plan`;
+      const snapped = plan ? snapshotPlan(plan, planDir) : (rmSync(planDir, { recursive: true, force: true }), null);
+      writeFileSync(out, JSON.stringify({
+        host,
+        receipt: digestOf(receipt),
+        receiptPath: resolve(receipt),
+        built: checkedState.built ? resolve(checkedState.built) : null,
+        plan: snapped?.plan ?? null,
+        ...(snapped ? { planFiles: snapped.files } : {}),
+        backendOrigin: checkedState.backendOrigin ?? null,
+        ...(checkedState.typescript !== undefined ? { typescript: checkedState.typescript } : {}),
+        backendEnv: process.env.EXACT_BACKEND_ORIGIN ?? null,
+        app: checkedAppRecord(app),
+      }));
+    }
     return 0;
   };
   let reason = buildReason(state, app);
@@ -483,18 +682,18 @@ export async function buildFirst(host, app, { say = line => console.error(line),
   if (!state.missing && state.changed.every(path => planSource(path, app, graph))) {
     const override = planOverride(host, app, state, graph);
     if (override) return checked(override.plan);
-    const log = resolve(app.dir, '.exact', `${host}-plan.log`), made = await makeOverride(host, app, state, { bake, log }), what = named(app, state.changed);
+    const log = resolve(app.dir, '.exact', `${host}-plan.log`), made = await makeOverride(host, app, state, { bake, log, ...(generate ? { generate } : {}) }), what = named(app, state.changed);
     if (made.made) {
       const baked = nativeBuild(host, app), override = planOverride(host, app, baked);
       if (!override) {
         refuseBuild(host, baked, app);
-        return checked(null, baked.receipt);
+        return checked(null, baked);
       }
       refuseBackendOrigin(baked, app);
       // The euxy port timed four variants with `simctl launch`, each the installed plan.
       say(`${label(host)}: ${what} changed; running the new plan on the existing build (no native rebuild). Only the agent's drives run it: a launch outside them (\`simctl launch\`, the home screen) runs the installed plan, so \`bun exact.mjs ${host === 'ios' ? 'ios' : 'mac'}\` before timing one`);
       for (const line of warningLines(app.dir, host, compilerWarnings(made.output))) say(line);
-      return checked(override.plan, baked.receipt);
+      return checked(override.plan, baked);
     }
     if (made.failed) {
       say(`${made.failed}\nthe ${label(host)} plan did not bake (${what} changed), so nothing was driven; its whole log: ${shown(log)}`);
@@ -507,14 +706,14 @@ export async function buildFirst(host, app, { say = line => console.error(line),
   say(`building for ${label(host)}: ${reason}; its log: ${shown(log)}`);
   const { code, output } = await build(buildArgs(host, app), log, say, app);
   // Another build took the claim between the check and this one (two started together): wait for it, then decide again.
-  if (code && retries > 0 && /Apple build busy for/.test(output)) return buildFirst(host, app, { say, build, wait, bake, retries: retries - 1 });
+  if (code && retries > 0 && /Apple build busy for/.test(output)) return buildFirst(host, app, { say, build, wait, bake, generate, retries: retries - 1 });
   if (code) say(failureSummary(output, { host, code, log: shown(log) }));
   // The compiler's warnings, which Cargo said for the bake's build script (LLP 1116.004 D7): the new ones in full.
   else for (const line of warningLines(app.dir, host, compilerWarnings(output))) say(line);
   if (code || !process.env.EXACT_BUILD_CHECK_OUT) return code;
   const rebuilt = nativeBuild(host, app);
   refuseBuild(host, rebuilt, app);
-  return checked(null, rebuilt.receipt);
+  return checked(null, rebuilt);
 }
 
 /** What a Windows drive of `app` launches, `dist-windows/<name>.exe`, and its changes since the build that packaged it
@@ -569,7 +768,7 @@ export async function prebuild(app, args, { timeout = 30_000, say = line => cons
   const production = process.env.EXACT_UPDATE_TRUST === 'production' || ['--release', '--distribution', '--appstore'].some(flag => args.includes(flag))
     || (args.includes('--archive') && !args.includes('--development'));
   const drive = !production && host !== 'tvos' && !['--embed', '--device', '--watchos'].some(flag => args.includes(flag));
-  const env = driveBuildEnv(app, process.env, drive ? driveLaunch(host) : {});
+  const env = driveBuildEnv(app, process.env, drive ? driveBuildLaunch(host) : {});
   const child = spawn('/bin/sh', ['-c', '"$0" "$@"; built=$?; "$0" "$TOOL" --tool "$built"; exit $built', process.execPath, ...build],
     { detached: true, stdio: ['ignore', out, out], env: { ...env, TOOL: fileURLToPath(import.meta.url), EXACT_PREBUILD_RECORD: record, EXACT_PREBUILD_LOG: log, EXACT_PREBUILD_ID: id } });
   publish(record, { id, args: built, sources, started: new Date().toLocaleTimeString('en-GB'), pid: child.pid });

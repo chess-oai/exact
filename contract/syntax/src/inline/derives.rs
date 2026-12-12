@@ -70,16 +70,15 @@ pub fn resolved_derives(c: &Component) -> Result<Vec<(&Binding, Expr)>, SyntaxEr
     let n = c.derives.len();
     let mut summaries = vec![Summary::new(n); n];
     for &i in &order {
-        summaries[i] = summarize(&bodies[i], &indices, &summaries);
+        summaries[i] = summarize(&bodies[i], &indices, Some(&summaries));
     }
     let cx = Cx {
         component: &c.name,
         indices: &indices,
         names: c.derives.iter().map(|d| d.name.as_str()).collect(),
         bodies: &bodies,
-        summaries: &summaries,
+        summaries: Some(&summaries),
         rank: &rank,
-        resolve: true,
     };
     let read = read_outside_derives(c);
     let mut reachable: Vec<bool> = c
@@ -112,27 +111,39 @@ pub(super) fn share_props(e: &Expr, names: &BTreeSet<String>) -> Expr {
     if names.is_empty() {
         return e.clone();
     }
-    let indices: BTreeMap<_, _> = names
+    // A prop read only once cannot need a let. Count uses before freshening,
+    // then let place check branches and shadowing for the repeated names.
+    let mut seen = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
+    for expr in e.walk() {
+        if let Expr::Ident(name, _) = expr {
+            if names.contains(name) && !seen.insert(name) {
+                repeated.insert(name);
+            }
+        }
+    }
+    if repeated.is_empty() {
+        return e.clone();
+    }
+    let names: Vec<_> = repeated.into_iter().map(String::as_str).collect();
+    let indices = names
         .iter()
         .enumerate()
-        .map(|(i, name)| (name.as_str(), i))
+        .map(|(i, &name)| (name, i))
         .collect();
-    let n = names.len();
-    let summaries = vec![Summary::new(n); n];
     let e = freshen(e, &mut 0);
     let bodies: Vec<_> = names
         .iter()
-        .map(|name| Expr::Ident(name.clone(), e.span()))
+        .map(|name| Expr::Ident((*name).to_owned(), e.span()))
         .collect();
-    let rank: Vec<_> = (0..n).collect();
+    let rank: Vec<_> = (0..names.len()).collect();
     let cx = Cx {
         component: "",
         indices: &indices,
-        names: names.iter().map(String::as_str).collect(),
+        names,
         bodies: &bodies,
-        summaries: &summaries,
+        summaries: None,
         rank: &rank,
-        resolve: false,
     };
     cx.place(&e, &mut Vec::new(), true, 0, &mut 0)
         .unwrap_or_else(|_| e.clone())
@@ -214,8 +225,8 @@ impl Summary {
 }
 
 /// Summarize `e`, whose derive reads are summarized in `summaries`.
-fn summarize(e: &Expr, indices: &BTreeMap<&str, usize>, summaries: &[Summary]) -> Summary {
-    let mut out = Summary::new(summaries.len());
+fn summarize(e: &Expr, indices: &BTreeMap<&str, usize>, summaries: Option<&[Summary]>) -> Summary {
+    let mut out = Summary::new(indices.len());
     summarize_into(e, indices, summaries, &mut out);
     out
 }
@@ -223,14 +234,16 @@ fn summarize(e: &Expr, indices: &BTreeMap<&str, usize>, summaries: &[Summary]) -
 fn summarize_into(
     e: &Expr,
     indices: &BTreeMap<&str, usize>,
-    summaries: &[Summary],
+    summaries: Option<&[Summary]>,
     out: &mut Summary,
 ) {
     let part = |x: &Expr| summarize(x, indices, summaries);
     match e {
         Expr::Ident(name, _) => {
             if let Some(&d) = indices.get(name.as_str()) {
-                out.add(&summaries[d]);
+                if let Some(summaries) = summaries {
+                    out.add(&summaries[d]);
+                }
                 out.reads[d] = (out.reads[d] + 1).min(2);
                 out.always[d] = true;
             }
@@ -275,32 +288,31 @@ struct Cx<'a> {
     indices: &'a BTreeMap<&'a str, usize>,
     names: Vec<&'a str>,
     bodies: &'a [Expr],
-    summaries: &'a [Summary],
+    summaries: Option<&'a [Summary]>,
     rank: &'a [usize],
-    resolve: bool,
 }
 
 impl<'a> Cx<'a> {
     fn too_deep(&self, span: crate::Span) -> SyntaxError {
-        SyntaxError {
-            id: "syntax-derive-depth",
-            message: format!(
+        SyntaxError::new(
+            "syntax-derive-depth",
+            format!(
                 "derives in `{}` expand more than {MAX_DERIVE_DEPTH} levels deep: shorten the chain or lift shared derives to the parent",
                 self.component
             ),
             span,
-        }
+        )
     }
 
     fn too_large(&self, span: crate::Span) -> SyntaxError {
-        SyntaxError {
-            id: "syntax-derive-size",
-            message: format!(
+        SyntaxError::new(
+            "syntax-derive-size",
+            format!(
                 "derives in `{}` expand past {MAX_DERIVE_NODES} expressions: reduce repeated conditional reads or lift shared derives to the parent",
                 self.component
             ),
             span,
-        }
+        )
     }
 
     /// `e` with every derive it reads resolved; `bound` are the derives an
@@ -317,7 +329,7 @@ impl<'a> Cx<'a> {
     ) -> Result<Expr, SyntaxError> {
         // Chase direct derive aliases iteratively so alias chains take no
         // native stack frames.
-        if self.resolve {
+        if self.summaries.is_some() {
             while let Expr::Ident(name, _) = e {
                 let Some(&d) = self.indices.get(name.as_str()) else {
                     break;
@@ -355,7 +367,7 @@ impl<'a> Cx<'a> {
                 return Err(self.too_large(e.span()));
             }
             for (k, d) in shared.into_iter().enumerate() {
-                let value = if self.resolve {
+                let value = if self.summaries.is_some() {
                     self.place(&self.bodies[d], bound, true, depth + k + 1, nodes)?
                 } else {
                     self.bodies[d].clone()
@@ -485,37 +497,15 @@ pub(super) fn read_outside_derives(c: &Component) -> BTreeSet<&str> {
         e.operands().for_each(|child| expr(child, out));
     }
     fn stmts<'a>(body: &'a [Stmt], out: &mut BTreeSet<&'a str>) {
-        for st in body {
+        for st in Stmt::walk(body) {
             match st {
                 Stmt::Assign { expr: e, .. } | Stmt::Let { expr: e, .. } => expr(e, out),
-                Stmt::Command { args, .. } | Stmt::Send { args, .. } => {
+                Stmt::Command { args, .. } | Stmt::Send { args, .. } | Stmt::Call { args, .. } => {
                     args.iter().for_each(|a| expr(a, out))
                 }
-                Stmt::Call { args, body, .. } => {
-                    args.iter().for_each(|a| expr(a, out));
-                    stmts(body, out);
-                }
+                Stmt::If { cond, .. } => expr(cond, out),
+                Stmt::Match { subject, .. } => expr(subject, out),
                 Stmt::Forget { .. } | Stmt::Refresh { .. } => {}
-                Stmt::If {
-                    cond,
-                    then,
-                    otherwise,
-                    ..
-                } => {
-                    expr(cond, out);
-                    stmts(then, out);
-                    stmts(otherwise, out);
-                }
-                Stmt::Match {
-                    subject,
-                    some,
-                    none,
-                    ..
-                } => {
-                    expr(subject, out);
-                    stmts(&some.1, out);
-                    stmts(none, out);
-                }
             }
         }
     }

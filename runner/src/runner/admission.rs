@@ -36,7 +36,7 @@ impl<D: DataSource> Runner<D> {
         which: Vec<usize>,
         what: &str,
     ) -> Result<CommitReceipt, RunnerError> {
-        self.commit_asks(which, what, None, &[])
+        self.commit_asks(which, what, None, &[], &[])
     }
 
     pub(super) fn commit_asks(
@@ -45,10 +45,12 @@ impl<D: DataSource> Runner<D> {
         what: &str,
         kept: Option<(usize, bool)>,
         waiting: &[usize],
+        owed: &[usize],
     ) -> Result<CommitReceipt, RunnerError> {
         let what = format!("{what} ({} asked again)", which.len());
         let was_poisoned = self.poisoned;
         let checkpoint = self.checkpoint();
+        self.owe(owed);
         self.refresh_next.extend(which);
         self.refresh_next.sort_unstable();
         self.refresh_next.dedup();
@@ -64,7 +66,12 @@ impl<D: DataSource> Runner<D> {
         self.arm_next(result.is_ok());
         self.log_outcome(&what, &result, was_poisoned);
         match result {
-            Err(e) if !self.poisoned && (kept.is_some() || !self.reconciling.is_empty()) => {
+            Err(e)
+                if !self.poisoned
+                    && !e.is_held_at_once()
+                    && (kept.is_some() || !owed.is_empty() || !self.reconciling.is_empty()) =>
+            {
+                self.owe(owed);
                 if let Some((i, _)) = kept {
                     self.owe(&[i]);
                 }
@@ -79,18 +86,41 @@ impl<D: DataSource> Runner<D> {
     /// Marks each resource in `owed` failed, with the refusal as the
     /// reason: it keeps what it shows and is not asked again until `refresh`.
     pub(super) fn give_up(&mut self, owed: &[usize], why: &RunnerError) {
+        let mut expanded = Vec::with_capacity(owed.len());
         for &i in owed {
+            if self.is_family(i) {
+                self.refresh_next.retain(|r| *r != i);
+                self.forget_untraced(i);
+                let before = expanded.len();
+                for m in self.plan.resources.len()..self.resources.len() {
+                    if self
+                        .member(m)
+                        .is_some_and(|row| !row.gone && row.family == i)
+                        && !expanded.contains(&m)
+                    {
+                        expanded.push(m);
+                    }
+                }
+                if expanded.len() == before && !expanded.contains(&i) {
+                    expanded.push(i);
+                }
+            } else if !expanded.contains(&i) {
+                expanded.push(i);
+            }
+        }
+        for i in expanded {
+            self.mark_member_dirty(i);
             self.inspect_request(i);
             self.resources[i].failed_args = self
                 .settled
                 .as_ref()
-                .and_then(|s| s.resource_args.get(i))
+                .and_then(|s| s.resource_args(i))
                 .map(|args| {
                     if self.resources[i].stale {
                         let n = self.identity_len(i).min(args.len());
                         args[..n].to_vec()
                     } else {
-                        args.clone()
+                        args.to_vec()
                     }
                 })
                 .or_else(|| self.resources[i].state.as_ref().map(|s| s.args.clone()));
@@ -115,8 +145,11 @@ impl<D: DataSource> Runner<D> {
     /// Record a host admission refusal on a still-current ticket. Repeating
     /// refusals cannot grow a queue: each request already has its ticket.
     pub fn refuse_request(&mut self, ticket: u64, reason: impl Into<String>, ordered: bool) {
-        if let Some(pending) = self.pending.iter_mut().find(|p| p.ticket == ticket) {
+        if let Some(pending) = self.pending.get_mut(ticket) {
             pending.refusal = Some((reason.into(), ordered));
+            if let Target::Resource(i) = pending.target {
+                self.mark_member_dirty(i);
+            }
         } else if self.is_background(ticket) {
             // The module's background round: settled through its own
             // completion, so its ticket is let go and, if ordered, the host's
@@ -220,6 +253,19 @@ impl<D: DataSource> Runner<D> {
         !self.module_aborts.is_empty()
     }
 
+    /// Whether work waits for the host to take it: requests, waits and commands it runs, sockets'
+    /// sends and failures, and fetches it lets go. An advance can leave some with no receipt, as
+    /// an answer's timer coming due does.
+    pub fn has_host_work(&self) -> bool {
+        !self.requests.is_empty()
+            || !self.commands.is_empty()
+            || self.has_woken()
+            || !self.sockets.is_empty()
+            || !self.failed_sockets.is_empty()
+            || !self.explicit_aborts.is_empty()
+            || self.has_module_aborts()
+    }
+
     /// The tickets answered aborted since the last take: the host cancels
     /// each request, whatever its method (a running one's transport is
     /// aborted, a queued one is dropped unsent), as a browser does.
@@ -310,14 +356,18 @@ impl<D: DataSource> Runner<D> {
                 },
             ));
         }
-        let at = self.pending.iter().position(|p| {
-            p.refusal
-                .as_ref()
-                .is_some_and(|(_, ordered)| !*ordered || allow_ordered)
-        });
+        let pending_ticket = self
+            .pending
+            .iter()
+            .find(|p| {
+                p.refusal
+                    .as_ref()
+                    .is_some_and(|(_, ordered)| !*ordered || allow_ordered)
+            })
+            .map(|p| p.ticket);
         // The background round's refusal, in its turn among the others.
         if let Some(ticket) = self.background_refusal(allow_ordered) {
-            if at.is_none_or(|at| ticket < self.pending[at].ticket) {
+            if pending_ticket.is_none_or(|pt| ticket < pt) {
                 let (_, reason, _) = self.background.refusal.take().unwrap();
                 return Some((
                     ticket,
@@ -328,7 +378,7 @@ impl<D: DataSource> Runner<D> {
                 ));
             }
         }
-        let pending = &mut self.pending[at?];
+        let pending = self.pending.get_mut(pending_ticket?)?;
         let (reason, ordered) = pending.refusal.take().unwrap();
         pending.refused = ordered;
         Some((
@@ -352,7 +402,22 @@ impl<D: DataSource> Runner<D> {
         why: Failure,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
         let cause = self.ticket_cause(ticket);
-        self.as_cause(cause, |r| r.release_failed(ticket, target, why))
+        self.as_cause(cause, |r| {
+            r.release_failed_inner(ticket, target, why, false)
+        })
+    }
+
+    /// [`Self::release_failed_as_asked`] for a ticket whose data module
+    /// retired before its reply: an upload whose start was not yet heard
+    /// waits for the host's word (`uploads_started`) rather than unmarking.
+    pub(super) fn release_failed_retired(
+        &mut self,
+        ticket: u64,
+        target: Target,
+        why: Failure,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
+        let cause = self.ticket_cause(ticket);
+        self.as_cause(cause, |r| r.release_failed_inner(ticket, target, why, true))
     }
 
     /// A reply the source failed to take (it threw, ran over its budget, or
@@ -369,15 +434,28 @@ impl<D: DataSource> Runner<D> {
         target: Target,
         why: Failure,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
-        let ended = (self.pending.iter().position(|p| p.ticket == ticket))
-            .map(|pos| self.pending.remove(pos));
+        self.release_failed_inner(ticket, target, why, false)
+    }
+
+    fn release_failed_inner(
+        &mut self,
+        ticket: u64,
+        target: Target,
+        why: Failure,
+        retired: bool,
+    ) -> Result<Option<CommitReceipt>, RunnerError> {
+        let ended = self.pending.remove_ticket(ticket);
+        if let Target::Resource(i) = target {
+            self.mark_member_dirty(i);
+        }
         self.forget_ticket(target);
         self.forgot = true;
         let failed = match ended {
             // While its source is held, the failure is kept, and the request's
             // end commits without it (LLP 1103 D5a).
             Some(p) if self.should_keep(&p) => {
-                let kept = self.keep_end(p, super::advance::kept::Kept::Failure(why));
+                let arranged = p.faulted;
+                let kept = self.keep_end(p, super::advance::kept::Kept::Failure(why, arranged));
                 // Kept outside the commit, it stands whatever the commit does.
                 self.kept_stands(kept, target, None);
                 return self.commit_again(Vec::new(), "a kept failure").map(Some);
@@ -385,12 +463,23 @@ impl<D: DataSource> Runner<D> {
             // A sent upload's failure stands at the arguments its resource asks (its
             // mark's); any other is recorded at those its source was asked at.
             Some(p) => {
+                if let Target::Resource(i) = target {
+                    self.resources[i].replay_unsafe |= p.replay_unsafe;
+                }
                 let args = if p.sent { &p.args } else { p.source_args() };
-                (Some(args.to_vec()), p.ask_again, p.write, p.upload, p.sent)
+                let ask_host = retired && p.upload && !p.sent && !p.refused && p.refusal.is_none();
+                (
+                    Some(args.to_vec()),
+                    p.ask_again,
+                    p.write,
+                    p.upload,
+                    p.sent,
+                    ask_host,
+                )
             }
             None => Default::default(),
         };
-        self.sync_pending_flags();
+        self.sync_pending_after_remove(target);
         self.fail_target(ticket, target, why, failed)
     }
 
@@ -399,10 +488,11 @@ impl<D: DataSource> Runner<D> {
         ticket: u64,
         target: Target,
         why: Failure,
-        (failed_args, ask_again, write, upload, sent): (
+        (failed_args, ask_again, write, upload, sent, ask_host): (
             Option<Vec<Value>>,
             super::resources::AskAgain,
             Option<u64>,
+            bool,
             bool,
             bool,
         ),
@@ -415,12 +505,17 @@ impl<D: DataSource> Runner<D> {
         let mut again = Vec::new();
         let next = match target {
             Target::Resource(i) => {
+                self.mark_member_dirty(i);
                 // Keep the standing answer's arguments. Failure suppresses
                 // another ask independently of that answer's store revision.
                 // An upload's failure is never asked again at its arguments,
                 // unless it never reached the network (D10).
                 if upload {
-                    self.upload_over(ticket, sent, super::UploadEnd::Failed(why.clone()));
+                    if ask_host {
+                        self.upload_let_go(ticket);
+                    } else {
+                        self.upload_over(ticket, sent, super::UploadEnd::Failed(why.clone()));
+                    }
                 }
                 self.resources[i].failed_args = failed_args;
                 self.resources[i].failed_why = Some(why);
@@ -489,7 +584,7 @@ impl<D: DataSource> Runner<D> {
         if again.untraced {
             self.note_untraced_ask(i);
         }
-        match self.commit_asks(vec![i], "a kept read", Some((i, again.refresh)), &[]) {
+        match self.commit_asks(vec![i], "a kept read", Some((i, again.refresh)), &[], &[]) {
             Ok(next) => Ok(super::owned::merged(landed, next)),
             // Even publication of the follow-up's failure can be refused. Its
             // journal reports that refusal; the host still needs the kept reply.

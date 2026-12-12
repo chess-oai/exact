@@ -3,34 +3,47 @@ use super::*;
 impl<D: DataSource> Presenter<D> {
     pub(in crate::presenter) fn model_page(&self) -> (f32, f32) {
         self.pending_model_scroll(PAGE)
-            .map_or(self.page, |p| (self.page.0, p.top))
+            .map_or(self.page, |p| (p.left.unwrap_or(self.page.0), p.top))
     }
 
     pub(in crate::presenter) fn arm_scroll_anchors(&mut self) {
-        self.collection.cursors.retain(|&view, cursor| {
-            !(cursor.anchored || cursor.staging)
-                || view == PAGE
-                || self
-                    .host
-                    .kernel()
-                    .node(view)
-                    .is_some_and(|n| cursor.key == Some(n.key))
-        });
-        let collections: BTreeSet<_> = self
-            .host
-            .collections_shallow()
-            .iter()
-            .map(|s| s.view)
-            .collect();
+        if self
+            .collection
+            .cursors
+            .values()
+            .any(|cursor| cursor.anchored || cursor.staging)
+        {
+            self.collection.cursors.retain(|&view, cursor| {
+                !(cursor.anchored || cursor.staging)
+                    || view == PAGE
+                    || self
+                        .host
+                        .kernel()
+                        .node(view)
+                        .is_some_and(|n| cursor.key == Some(n.key))
+            });
+        }
+        let collections = self.host.collections_shallow();
+        let is_collection = |id: ViewId| collections.iter().any(|s| s.view == id);
         let model = self.collection_paint_scroll();
-        let mut offsets: Vec<_> = model
-            .as_ref()
-            .unwrap_or(&self.scroll)
+        let shown = model.as_ref().unwrap_or(&self.scroll);
+        let page = self.model_page();
+        let any_scrolled = page.1 > 0.
+            || shown
+                .iter()
+                .any(|(&id, &offset)| id != PAGE && offset.1 > 0. && !is_collection(id));
+        if !any_scrolled {
+            if !self.host.scroll_anchors.is_empty() {
+                self.host.scroll_anchors.clear_anchors();
+            }
+            return;
+        }
+        let mut offsets: Vec<_> = shown
             .iter()
-            .filter(|(id, _)| **id != PAGE && !collections.contains(id))
+            .filter(|(&id, _)| id != PAGE && !is_collection(id))
             .map(|(&id, &offset)| (id, offset))
             .collect();
-        offsets.push((PAGE, self.model_page()));
+        offsets.push((PAGE, page));
         self.host.arm_scroll_anchors(&offsets, self.viewport);
     }
 
@@ -211,7 +224,17 @@ impl<D: DataSource> Presenter<D> {
         pending.rebase += before.1 - after.1;
     }
 
-    pub(in crate::presenter) fn restore_scroll_anchors(&mut self) {
+    pub(in crate::presenter) fn restore_scroll_anchors(&mut self) -> bool {
+        if !self.host.scroll_anchors.has_corrections()
+            && !self
+                .collection
+                .cursors
+                .values()
+                .any(|cursor| cursor.anchored && cursor.model_scroll.is_some())
+        {
+            return false;
+        }
+        let mut changed = false;
         let mut corrections = self.host.scroll_anchors.take();
         for (&view, cursor) in &self.collection.cursors {
             if cursor.anchored && cursor.model_scroll.is_some() {
@@ -281,7 +304,9 @@ impl<D: DataSource> Presenter<D> {
             }
             self.scroll_end_retargeted(view, before_model);
             self.dirty = true;
+            changed = true;
         }
+        changed
     }
 
     /// Drop a renewed scroller's offset and immediately reset what the runner
@@ -294,9 +319,9 @@ impl<D: DataSource> Presenter<D> {
         had
     }
 
-    /// Publish one scroller's (or the page's) current offset to the runner,
-    /// displaced under any safe-area claim so `frame()` and `scrollMetrics()`
-    /// observe it immediately without waiting for `publish_scroll`.
+    /// Publish one scroller's (or the page's) current offset and settled zoom
+    /// to the runner, displaced under any safe-area claim so `frame()` and
+    /// `scrollMetrics()` observe it immediately without waiting for `publish_scroll`.
     pub(in crate::presenter) fn publish_scroll_offset(&mut self, id: ViewId) {
         if id == PAGE {
             let (x, y) = self.page;
@@ -305,10 +330,32 @@ impl<D: DataSource> Presenter<D> {
                 .scrolled(None, f64::from(x), f64::from(y));
         } else {
             let (x, y) = self.shown_offset(id);
-            self.host
-                .runner_mut()
-                .scrolled(Some(id), f64::from(x), f64::from(y));
+            let zoom = self
+                .host
+                .kernel()
+                .node(id)
+                .and_then(|n| self.brush.zoom_of(&n))
+                .map(f64::from);
+            let runner = self.host.runner_mut();
+            runner.scrolled(Some(id), f64::from(x), f64::from(y));
+            runner.scroll_zoom(id, zoom);
         }
+    }
+
+    /// Publish every zoomable scroller's settled zoom factor to the runner.
+    pub(in crate::presenter) fn publish_scroll_zooms(&mut self) {
+        let zooms: Vec<(ViewId, f64)> = {
+            let kernel = self.host.kernel();
+            self.zooms
+                .containers
+                .iter()
+                .filter_map(|&id| {
+                    let z = kernel.node(id).and_then(|n| self.brush.zoom_of(&n))?;
+                    Some((id, f64::from(z)))
+                })
+                .collect()
+        };
+        self.host.runner_mut().set_scroll_zooms(&zooms);
     }
 
     /// Tell the runner where every scroller and the page stand, for
@@ -326,6 +373,7 @@ impl<D: DataSource> Presenter<D> {
         for (id, (left, top)) in shown {
             runner.scrolled(Some(*id), f64::from(*left), f64::from(*top));
         }
+        self.publish_scroll_zooms();
         self.place_split();
         // The owners a scroll moved take their window maps with them
         self.refresh_owner_updates();

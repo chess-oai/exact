@@ -93,6 +93,15 @@ impl Scope {
         }
     }
 
+    pub(crate) fn each_index(&self, region: exact_plan::RegionsId) -> Option<String> {
+        let f = self
+            .frames
+            .iter()
+            .rev()
+            .find(|f| f.region == Some(region))?;
+        Some(self.frame_binding(f.index.as_deref()?, f.depth))
+    }
+
     pub(crate) fn status_owner(&self, node: u32) -> String {
         match self.status_owners.get(&node) {
             Some((name, depth)) if self.capture && *depth > 0 => lexical_operand(name, *depth),
@@ -140,6 +149,8 @@ pub struct Frame {
     pub bound: Option<String>,
     /// Lexical scope depth declaring this frame's bindings (`templates.rs`), or 0 when local.
     pub depth: usize,
+    /// Enclosing `each` region, for matching stack loops (`navigation::split_marker`).
+    pub region: Option<exact_plan::RegionsId>,
 }
 
 /// A step from a resource's value toward a text it shows: a record's field, or every element of the list a `for` row
@@ -173,6 +184,9 @@ pub struct Uses {
     pub consts: BTreeMap<String, String>,
     /// The constants `share` made, by value.
     pub shared: BTreeMap<String, String>,
+    /// Translated shared `Plan.fns` helper definitions, keyed by row index
+    /// (ascending order is callee-first, LLP 1005 §2).
+    pub fns: BTreeMap<usize, crate::fns::FnDef>,
 }
 
 impl Uses {
@@ -206,81 +220,26 @@ impl Uses {
     }
 }
 
-/// The roster entries that build a string past `MAX_STRING`'s reach, and
-/// `sortBy`'s list: budget.js checks their result at the call's pc.
-fn checked(f: Stdlib) -> bool {
-    matches!(
-        f,
-        Stdlib::Join
-            | Stdlib::SortBy
-            | Stdlib::T
-            | Stdlib::EncodeURIComponent
-            | Stdlib::EncodeRouteSegment
-            | Stdlib::EscapeHtml
-            | Stdlib::ReplaceAll
-            | Stdlib::ToLowerCase
-            | Stdlib::ToUpperCase
-            | Stdlib::FoldAccents
-    )
-}
+pub use crate::fns::touches_rows;
+use crate::fns::{checked, metered, stepped};
 
-/// The roster entries that take list steps on the caller's budget: `join`,
-/// and the list builders (LLP 1088 §9.1), which take its `$s` and leave
-/// their own steps in budget.js's `ST`.
-fn stepped(f: u64) -> bool {
-    [
-        Stdlib::Join,
-        Stdlib::Concat,
-        Stdlib::Slice,
-        Stdlib::Includes,
-        Stdlib::IndexOf,
-        Stdlib::Split,
-        Stdlib::Sum,
-        Stdlib::Range,
-        Stdlib::Flat,
-    ]
-    .iter()
-    .any(|&g| f == g as u64)
-}
-
-/// Whether `ins` takes list steps, so its function counts them (D1).
-fn metered(ins: &[Instruction]) -> bool {
-    ins.iter().any(|i| {
-        matches!(i.op, Opcode::Map | Opcode::Filter) || i.op == Opcode::Call && stepped(i.args[0])
-    })
-}
-
-/// Whether `code` reads or writes a row slot.
-pub fn touches_rows(plan: &Plan, code: &[u8]) -> bool {
+/// Whether evaluating `code` (including transitive unsettled rows) can throw a VM `Trap`.
+pub(crate) fn row_can_trap(plan: &Plan, code: &[u8]) -> bool {
     exact_runner::vm::transitive_instructions(plan, code)
         .flatten()
-        .any(|i| {
-            matches!(i.op, Opcode::LoadSlot | Opcode::StoreSlot)
-                && plan.slots[i.args[0] as usize].owner.is_some()
-                || reads_resource(i.op) && plan.resources[i.args[0] as usize].owner.is_some()
-                || reads_mutation(i.op) && plan.mutations[i.args[0] as usize].owner.is_some()
+        .any(|i| match i.op {
+            Opcode::Map
+            | Opcode::Filter
+            | Opcode::Record
+            | Opcode::List
+            | Opcode::Concat
+            | Opcode::NativeProps
+            | Opcode::CallFn => true,
+            Opcode::LoadDerive => plan.at_read_body(i.args[0] as u32).is_some(),
+            Opcode::Call => Stdlib::from_wire(i.args[0] as u8)
+                .is_some_and(|f| f == Stdlib::Join || stepped(f as u64) || checked(f)),
+            _ => false,
         })
-}
-
-/// Whether `op` sends to or reads mutation `args[0]`.
-fn reads_mutation(op: Opcode) -> bool {
-    matches!(
-        op,
-        Opcode::Send | Opcode::PendingMutation | Opcode::FailedMutation | Opcode::FailureMutation
-    )
-}
-
-/// Whether `op` reads or refreshes resource `args[0]`.
-fn reads_resource(op: Opcode) -> bool {
-    matches!(
-        op,
-        Opcode::LoadResource
-            | Opcode::Refresh
-            | Opcode::PendingResource
-            | Opcode::CurrentResource
-            | Opcode::FailedResource
-            | Opcode::FailureResource
-    )
 }
 
 /// A JavaScript function expression for `code` (`() => …`, or `(p0, …) =>`
@@ -298,9 +257,10 @@ pub fn function(
     let before = uses.metered;
     let loads = ins
         .iter()
-        .filter(|i| i.op == Opcode::LoadDerive && plan.unsettled_body(i.args[0] as u32).is_some())
+        .filter(|i| i.op == Opcode::LoadDerive && plan.at_read_body(i.args[0] as u32).is_some())
         .count();
-    let shared = scope.unsettled || loads > 1 || loads != 0 && metered(&ins);
+    let fn_budget = crate::fns::calls_budgeted_fn(plan, &ins);
+    let shared = scope.unsettled || fn_budget || loads > 1 || loads != 0 && metered(&ins);
     let mut t = Translator {
         shared,
         plan,
@@ -313,6 +273,9 @@ pub fn function(
         locals: 0,
         max_local: None,
         base_local: 0,
+        value_fn: false,
+        fn_limit: None,
+        fn_depth: 0,
     };
     let body = t.range(&ins, 0, ins.len())?;
     let ps: Vec<String> = (0..params).map(|i| format!("p{i}")).collect();
@@ -399,7 +362,7 @@ fn wrap(head: &str, t: &Translator<'_>, body: Body) -> String {
     }
 }
 
-fn paren_object(e: &str) -> String {
+pub(crate) fn paren_object(e: &str) -> String {
     if e.starts_with('{') {
         format!("({e})")
     } else {
@@ -407,14 +370,14 @@ fn paren_object(e: &str) -> String {
     }
 }
 
-enum Body {
+pub(crate) enum Body {
     /// Straight-line code whose whole result is one expression.
     Expr(String),
     /// Statements were written to `out` (ending in a return or not).
     Stmts,
 }
 
-struct Translator<'a> {
+pub(crate) struct Translator<'a> {
     shared: bool,
     plan: &'a Plan,
     scope: &'a Scope,
@@ -426,6 +389,9 @@ struct Translator<'a> {
     locals: u16,
     max_local: Option<u16>,
     base_local: u16,
+    value_fn: bool,
+    fn_limit: Option<usize>,
+    fn_depth: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -687,6 +653,15 @@ impl<'a> TernaryScan<'a> {
                     i = nested.else_to;
                     continue;
                 }
+                Opcode::CallFn => {
+                    let fn_idx = x.args[0] as usize;
+                    if fn_idx >= self.plan.fn_count()
+                        || crate::fns::fn_uses_caller_scope(self.plan, fn_idx)
+                    {
+                        return None;
+                    }
+                    depth += 1;
+                }
                 Opcode::Jump
                 | Opcode::JumpIfNone
                 | Opcode::Pop
@@ -697,8 +672,7 @@ impl<'a> TernaryScan<'a> {
                 | Opcode::Command
                 | Opcode::Refresh
                 | Opcode::Return
-                | Opcode::Send
-                | Opcode::CallFn => return None,
+                | Opcode::Send => return None,
             }
             i += 1;
         }
@@ -710,8 +684,45 @@ fn reg(d: usize) -> String {
     format!("s{d}")
 }
 
-impl Translator<'_> {
-    fn decls(&self) -> String {
+impl<'a> Translator<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_fn(
+        shared: bool,
+        plan: &'a Plan,
+        scope: &'a Scope,
+        uses: &'a mut Uses,
+        code_len: usize,
+        arity: u16,
+        fn_limit: Option<usize>,
+        fn_depth: usize,
+    ) -> Self {
+        Self {
+            shared,
+            plan,
+            scope,
+            uses,
+            code_len,
+            out: String::new(),
+            stack: Vec::new(),
+            max_depth: 0,
+            locals: arity,
+            max_local: None,
+            base_local: arity,
+            value_fn: true,
+            fn_limit,
+            fn_depth,
+        }
+    }
+
+    pub(crate) fn out_is_empty(&self) -> bool {
+        self.out.is_empty()
+    }
+
+    pub(crate) fn out(&self) -> &str {
+        &self.out
+    }
+
+    pub(crate) fn decls(&self) -> String {
         let used = |r: &String| self.out.contains(&format!("{r}="));
         let mut names: Vec<String> = (0..self.max_depth).map(reg).filter(used).collect();
         if let Some(m) = self.max_local {
@@ -780,7 +791,12 @@ impl Translator<'_> {
         self.max_depth = self.max_depth.max(depth);
     }
 
-    fn range(&mut self, ins: &[Instruction], from: usize, to: usize) -> Result<Body, String> {
+    pub(crate) fn range(
+        &mut self,
+        ins: &[Instruction],
+        from: usize,
+        to: usize,
+    ) -> Result<Body, String> {
         let end_pc = ins.get(to).map(|i| i.pc).unwrap_or(self.code_len);
         // Top-level jumps and pure ternaries of this range (callback bodies are their own).
         let mut scan = ins[from..to]
@@ -930,14 +946,32 @@ impl Translator<'_> {
                     self.push(format!("{getter}{args}"))
                 }
                 Opcode::LoadDerive => {
-                    let pc = if self.plan.unsettled_body(x.args[0] as u32).is_some() {
+                    let id = x.args[0] as u32;
+                    if self.plan.at_read_body(id).is_some() {
                         self.uses.budget("$atRead");
-                        Some(x.pc.to_string())
+                        let pc = x.pc.to_string();
+                        let args = getter_args(self.scope.capture, self.shared, Some(&pc));
+                        self.push(format!("{}{args}", self.scope.derive(id as usize)));
+                    } else if let Some(row) = self.plan.cached_body(id) {
+                        if row_can_trap(self.plan, self.plan.code(row.body)) {
+                            self.uses.metered += 1;
+                        }
+                        let args = getter_args(self.scope.capture, self.shared, None);
+                        if self.scope.action && row.owner.is_some() {
+                            let rows = self
+                                .scope
+                                .rows
+                                .clone()
+                                .ok_or("a row derive read with no row in force")?;
+                            let key = self.scope.operand(format!("\"d{id}\""));
+                            self.push(format!("{rows}[{key}]{args}"));
+                        } else {
+                            self.push(format!("{}{args}", self.scope.derive(id as usize)));
+                        }
                     } else {
-                        None
-                    };
-                    let args = getter_args(self.scope.capture, self.shared, pc.as_deref());
-                    self.push(format!("{}{args}", self.scope.derive(x.args[0] as usize)));
+                        let args = getter_args(self.scope.capture, self.shared, None);
+                        self.push(format!("{}{args}", self.scope.derive(id as usize)));
+                    }
                 }
                 Opcode::LoadResource => {
                     let r = self.resource(x.args[0])?;
@@ -1061,6 +1095,18 @@ impl Translator<'_> {
                         self.push(regs[0].clone());
                     } else if checked(f) {
                         args.push(x.pc.to_string());
+                        if f == Stdlib::EncodeRouteSegment {
+                            if let Some((route, param)) =
+                                exact_runner::vm::path_parameter_ins(self.plan, ins, x.pc)
+                            {
+                                args.push(
+                                    self.scope.operand(serde_json::to_string(route).unwrap()),
+                                );
+                                args.push(
+                                    self.scope.operand(serde_json::to_string(param).unwrap()),
+                                );
+                            }
+                        }
                         let name = self.uses.budget(&format!("x_{}", f.name()));
                         self.push(format!("{name}({})", args.join(",")))
                     } else {
@@ -1093,6 +1139,9 @@ impl Translator<'_> {
                                 locals: self.locals,
                                 max_local: None,
                                 base_local: self.locals,
+                                value_fn: self.value_fn,
+                                fn_limit: self.fn_limit,
+                                fn_depth: self.fn_depth,
                             };
                             let arm_end_pc = ins.get(a_to).map(|x| x.pc).unwrap_or(self.code_len);
                             match sub.emit_range(ins, a_from, a_to, arm_end_pc, ternaries, &[])? {
@@ -1124,7 +1173,11 @@ impl Translator<'_> {
                     ));
                 }
                 Opcode::Pop => {
-                    self.pop()?;
+                    let e = self.pop()?;
+                    if e.contains("$fn_") || e.starts_with("((") {
+                        self.flush();
+                        self.out.push_str(&format!("{e};"));
+                    }
                 }
                 Opcode::BindLocal => {
                     let v = self.pop()?;
@@ -1156,6 +1209,9 @@ impl Translator<'_> {
                         locals: base + 2,
                         max_local: None,
                         base_local: base + 2,
+                        value_fn: false,
+                        fn_limit: self.fn_limit,
+                        fn_depth: self.fn_depth,
                     };
                     let body = inner.range(ins, i + 1, j)?;
                     let body = match body {
@@ -1257,7 +1313,11 @@ impl Translator<'_> {
                             }
                             self.out.push_str(&format!("return {e};"));
                         }
-                        None => self.out.push_str("return;"),
+                        None => self.out.push_str(if self.value_fn {
+                            "return null;"
+                        } else {
+                            "return;"
+                        }),
                     }
                     dead = true;
                 }
@@ -1290,7 +1350,21 @@ impl Translator<'_> {
                     let np = self.uses.budget("NP");
                     self.push(format!("{np}([{}],{})", f.join(","), x.pc))
                 }
-                Opcode::CallFn => return Err("CallFn is not supported".into()),
+                Opcode::CallFn => {
+                    let call = crate::fns::translate_call(
+                        self.plan,
+                        x.args[0] as usize,
+                        x.args[1] as u16,
+                        x.pc,
+                        self.locals,
+                        self.shared,
+                        self.scope,
+                        self.uses,
+                        self.fn_limit,
+                        self.fn_depth,
+                    )?;
+                    self.push(call);
+                }
             }
             i += 1;
         }
@@ -1339,6 +1413,13 @@ impl Translator<'_> {
         self.flush();
         let r = reg(self.stack.len());
         self.max_depth = self.max_depth.max(self.stack.len() + 1);
+        // On a shared budget, budget.js's `$L` runs the loop below: one call in place of 330 bytes a loop.
+        if self.shared {
+            let l = self.uses.budget("$L");
+            self.out
+                .push_str(&format!("{r}={l}($budget,{list},{f},{pc},{});", map as u8));
+            return r;
+        }
         let t = self.uses.budget("$T");
         let (p, q, eb, u) = (
             self.uses.budget("$p"),
@@ -1352,8 +1433,7 @@ impl Translator<'_> {
         let add = format!(
             "if(typeof $v===\"string\"){{$c++;$b+=$e?{u}($v):3*$v.length}}else if(typeof $v===\"object\"&&$v!==null){{$c+={p}($v,$e);$b+={eb}}}else $c++;if($c>16777216||$b>67108864&&($e||($e=1,$b={q}($o,{kept}))>67108864)){t}(\"ValueTooLarge\",{pc})"
         );
-        let steps = if self.shared { "$budget.s" } else { "$s" };
-        let step = format!("if(++{steps}>65536){t}(\"IterationLimit\",{pc});");
+        let step = format!("if(++$s>65536){t}(\"IterationLimit\",{pc});");
         let each = if map {
             format!("const $v=$f($a[$k],$k);$o[$k]=$v;{add}")
         } else {

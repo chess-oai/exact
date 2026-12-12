@@ -1,5 +1,7 @@
 // @ref LLP 1075.003 §3.7 — each tab's controller, made with the tab container
-// and never replaced. "You can use navigation controllers or custom view
+// and kept across route changes (only replaced when an externally retained
+// `UITab` pins the original controller during handoff or decline recovery).
+// "You can use navigation controllers or custom view
 // controllers as the root view controller for a tab" (UITabBarController): a
 // tab whose panel can hold more than one route, or whose route can show a
 // header, is a navigation controller, which shows that header as the
@@ -61,10 +63,18 @@ final class PlainTab: UIViewController {
             old.bootSurface = nil
         }
         if let old = route {
-            old.willMove(toParent: nil)
-            old.view.removeFromSuperview()
-            old.removeFromParent()
             route = nil
+            if old.parent === self {
+                old.willMove(toParent: nil)
+                if old.parent === self {
+                    if let rootView = viewIfLoaded, old.viewIfLoaded?.superview === rootView {
+                        old.viewIfLoaded?.removeFromSuperview()
+                    }
+                    if old.parent === self { old.removeFromParent() }
+                }
+            } else if let rootView = viewIfLoaded, old.viewIfLoaded?.superview === rootView {
+                old.viewIfLoaded?.removeFromSuperview()
+            }
         }
         guard let next else {
             for edge in [NSDirectionalRectEdge.top, .bottom] { setContentScrollView(nil, for: edge) }
@@ -145,7 +155,7 @@ extension NavigationHost {
     /// the one stack of a root without tabs: a split's two columns.
     var primaryStacks: [UIViewController] {
         if let bootOwner { return [bootOwner] }
-        guard !tabPanels.isEmpty else { return [primaryNavigation, split?.detail, split?.inspector].compactMap { $0 } }
+        guard !tabPanels.isEmpty else { return [primaryNavigation, split?.supplementary, split?.detail, split?.inspector].compactMap { $0 } }
         let held = moreTab
         return tabPanels.indices.flatMap { index -> [UIViewController] in
             if let columns = tabSplits[tabPanels[index]] { return [columns.list, columns.detail] + [columns.inspector].compactMap { $0 } }
@@ -165,11 +175,16 @@ extension NavigationHost {
 
     /// Make the controller the tab's root asks for, even before UIKit shows it.
     func makeTabStack(_ panel: UInt32, _ routes: [RouteController], navigation: Bool) -> UIViewController {
+        let gen = tabHandoff.generation
         if tabWantsSplit(routes.first) {
             // The tab's first route asked (LLP 1127 D19), whatever the runner has yet answered
             let requested = StackSplit(asked: true, list: nil, width: Self.tabSplitWidth(routes.first?.node.props["navigationSplit"]), rows: [:])
             let rule = splitRule(routes.first) ?? nil
             let columns = makeSplit(first: routes, rule: rule ?? requested)
+            guard tabHandoff.generation == gen else {
+                releaseSplitColumns(columns)
+                return columns.controller
+            }
             tabSplits[panel] = columns
             // More pushes a tab's controller. UIKit forbids pushing a split view controller.
             // A tab that can move under More contains its split as a child.
@@ -184,23 +199,46 @@ extension NavigationHost {
             if tabPanels.indices.contains(routerTab), tabPanels[routerTab] == panel {
                 split = columns
                 primaryNavigation = columns.list
-                // A launch no link started shows the list first where the split starts folded (LLP 1127 D4)
-                columns.startDetailUnchosen = routes.count > 1 && presenter.session.map { $0.openedAtStartLocation && $0.firstDrawMs == nil } == true
+                columns.launchTop = SplitIOS.launchTop(presenter.session, routes: routes.count)
             }
-            startSplit(columns, first: routes)
+            startSplit(columns, first: routes, forTab: true)
+            guard tabHandoff.generation == gen else {
+                if tabSplits[panel] === columns { tabSplits.removeValue(forKey: panel) }
+                if split === columns { split = nil }
+                if primaryNavigation === columns.list || primaryNavigation === columns.detail
+                    || (columns.inspector != nil && primaryNavigation === columns.inspector) {
+                    primaryNavigation = nil
+                }
+                releaseSplitColumns(columns)
+                return owner
+            }
             return owner
         }
         guard navigation else {
             let plain = PlainTab()
             plain.host = self
-            setRoutes(routes, in: plain)
+            if !routes.isEmpty {
+                let finalRoutes = prepareRoutes(routes, in: plain, replacesRoutes: true)
+                guard tabHandoff.generation == gen else { return plain }
+                plain.show(finalRoutes.first)
+            }
             return plain
         }
         let nav = makeNavigation(first: routes.first?.node, lazy: routes.isEmpty)
+        guard tabHandoff.generation == gen else {
+            release(nav)
+            return nav
+        }
         if !routes.isEmpty {
-            prepareRoutes(routes, in: nav)
-            nav.setViewControllers(routes, animated: false)
-            watchPops(nav)
+            let finalRoutes = prepareRoutes(routes, in: nav, replacesRoutes: true)
+            guard tabHandoff.generation == gen else {
+                release(nav)
+                return nav
+            }
+            if stacks[ObjectIdentifier(nav)] != nil, !nav.stackRoutes.elementsEqual(finalRoutes, by: ===) {
+                nav.setViewControllers(finalRoutes, animated: false)
+            }
+            if !finalRoutes.isEmpty { watchPops(nav) }
         }
         return nav
     }
@@ -218,11 +256,11 @@ extension NavigationHost {
             nav.setNavigationBarHidden(hidden, animated: false)
             stacks[ObjectIdentifier(nav)]?.hidBar = hidden
         }
-        prepareRoutes(routes, in: stack)
-        if let plain = stack as? PlainTab { return plain.show(routes.first) }
-        guard let nav else { return }
-        if !nav.stackRoutes.elementsEqual(routes, by: ===) { writeStack(nav.stackFront + routes, in: nav, animated: false) }
-        if !routes.isEmpty { watchPops(nav) }
+        let finalRoutes = prepareRoutes(routes, in: stack, replacesRoutes: true)
+        if let plain = stack as? PlainTab { return plain.show(finalRoutes.first) }
+        guard let nav, stacks[ObjectIdentifier(nav)] != nil else { return }
+        if !nav.stackRoutes.elementsEqual(finalRoutes, by: ===) { writeStack(nav.stackFront + finalRoutes, in: nav, animated: false) }
+        if !finalRoutes.isEmpty { watchPops(nav) }
     }
 
     /// Build the tabs More's list shows a row for that the runner has not

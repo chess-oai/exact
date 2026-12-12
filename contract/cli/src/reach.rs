@@ -65,7 +65,9 @@ impl ManifestScope {
         let targets = *self.targets.get_or_init(|| {
             contract_lower::platform_reach::targets_mask_for(&self.dir, profile, target)
         });
-        contract_lower::WarningSelection::new(limit, sources).with_targets(targets)
+        contract_lower::WarningSelection::new(limit, sources)
+            .with_targets(targets)
+            .with_profile(profile)
     }
 }
 
@@ -96,10 +98,11 @@ pub(crate) fn apply_manifest_header(
 pub(crate) fn from_manifest(
     path: &Path,
     scope: &ManifestScope,
+    profile: contract_lower::Profile,
     file: &File,
     plan: &mut Plan,
 ) -> Result<(), Vec<CompileError>> {
-    let app_entry = scope.app_entry;
+    let main_entry = scope.app_entry && profile == contract_lower::Profile::Web;
     let refused = |id: &str, message: String| {
         vec![CompileError {
             pass: "app",
@@ -128,7 +131,7 @@ pub(crate) fn from_manifest(
         (plan.modules.iter()).any(|m| plan.str(m.extension) == extension)
     };
     let navigates = navigation_root(file);
-    if !navigates && ((app_entry && shortcuts.is_some()) || uses(plan, "quick-actions")) {
+    if !navigates && ((main_entry && shortcuts.is_some()) || uses(plan, "quick-actions")) {
         return Err(refused(
             "quick-actions-root",
             "a quick action opens its url at the navigation root, and the root component's outermost node has no `navigate=` (LLP 1133.023 D1; docs/recipes/navigation-stack.md)".into(),
@@ -163,7 +166,7 @@ pub(crate) fn from_manifest(
     if let Some(at) = manifest
         .json
         .pointer("/purchases/catalog")
-        .filter(|_| app_entry || uses(plan, "purchases"))
+        .filter(|_| main_entry || uses(plan, "purchases"))
     {
         let catalog = catalog(&scope.dir, at).map_err(|m| refused("purchases-catalog", m))?;
         for i in 0..plan.modules.len() {
@@ -177,8 +180,8 @@ pub(crate) fn from_manifest(
         }
     }
     // Controls and intents faces are owned exclusively by the main app entry;
-    // alternate and watch entries define none of the main entry's tools.
-    if !app_entry {
+    // alternate, watch and terminal entries define none of the main entry's tools.
+    if !main_entry {
         return Ok(());
     }
     // Controls are the app's own entry's; a watch entry has none.
@@ -209,8 +212,10 @@ fn catalog(app_root: &Path, at: &Value) -> Result<Value, String> {
     let file = at
         .as_str()
         .ok_or("`purchases.catalog` names a JSON file beside app.json")?;
-    let text = std::fs::read_to_string(app_root.join(file))
-        .map_err(|e| format!("`purchases.catalog`: {file}: {e}"))?;
+    let path = app_root.join(file);
+    crate::observe_file(&path);
+    let text =
+        std::fs::read_to_string(&path).map_err(|e| format!("`purchases.catalog`: {file}: {e}"))?;
     let items: Value =
         serde_json::from_str(&text).map_err(|e| format!("`purchases.catalog`: {file}: {e}"))?;
     let list = items

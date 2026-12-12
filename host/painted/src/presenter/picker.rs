@@ -848,11 +848,46 @@ impl<D: DataSource> Presenter<D> {
     /// the data activates (D4); a handle minted before that can take one of
     /// them, and the document kept at it is then forgotten.
     pub fn open_document_when_active(&mut self, path: String) {
+        if self.activation_error().is_some() {
+            self.deliver_one_launch_document(path);
+        } else if self.host.data_pending()
+            || (self.pending_launch.defer_documents && !self.pending_launch.documents.is_empty())
+        {
+            self.pending_launch.documents.push_back(path);
+        } else {
+            self.deliver_one_launch_document(path);
+        }
+    }
+
+    /// Defer landing launch documents out of `activate_first_pixel` so the
+    /// desktop turn can settle work made runnable during activation and clock
+    /// sampling before opening them. Activation failure still refuses queued
+    /// documents immediately.
+    pub fn defer_launch_documents(&mut self, defer: bool) {
+        self.pending_launch.defer_documents = defer;
+    }
+
+    /// Whether any launch documents are still queued for delivery.
+    pub fn has_pending_launch_documents(&self) -> bool {
+        !self.pending_launch.documents.is_empty()
+    }
+
+    /// Deliver the next queued launch document once data is active (or refuse it
+    /// if activation failed). Returns `true` when a document was popped.
+    pub fn deliver_next_launch_document(&mut self) -> bool {
+        if self.host.data_pending() && self.activation_error().is_none() {
+            return false;
+        }
+        let Some(path) = self.pending_launch.documents.pop_front() else {
+            return false;
+        };
+        self.deliver_one_launch_document(path);
+        true
+    }
+
+    fn deliver_one_launch_document(&mut self, path: String) {
         let refusal = if let Some(cause) = self.activation_error() {
             Some(format!("open-file: {path} was not opened: {cause}"))
-        } else if self.host.data_pending() {
-            self.pending_launch.documents.push(path);
-            return;
         } else {
             let opened = self.open_document(path.clone());
             if opened.is_ok() {
@@ -867,8 +902,8 @@ impl<D: DataSource> Presenter<D> {
     }
 
     pub(super) fn land_launch_documents(&mut self) {
-        for path in std::mem::take(&mut self.pending_launch.documents) {
-            self.open_document_when_active(path);
+        while let Some(path) = self.pending_launch.documents.pop_front() {
+            self.deliver_one_launch_document(path);
         }
     }
 
@@ -918,7 +953,10 @@ impl<D: DataSource> Presenter<D> {
 #[derive(Default)]
 pub(super) struct PendingLaunch {
     /// Paths for [`Presenter::open_document_when_active`], in order.
-    documents: Vec<String>,
+    documents: std::collections::VecDeque<String>,
+    /// Keep launch documents queued across `activate_first_pixel` until the
+    /// carrier settles same-turn runnable work.
+    pub(super) defer_documents: bool,
     /// A launch share's copies ([`Presenter::launch_share`]), until storage
     /// is configured.
     share: Option<(exact_runner::share_in::Claimed, crate::picker::Held)>,

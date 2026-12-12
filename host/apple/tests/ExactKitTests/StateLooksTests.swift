@@ -275,6 +275,22 @@ final class StateLooksTests: XCTestCase {
         XCTAssertEqual([node.style["text_color"], kid.style["text_color"]], [ink(white), ink(white)])
     }
 
+    /// On a root node with `:hover color` and `:focus-visible color="unset"`, focusing while hovered
+    /// clears the hover colour lent to descendants instead of keeping the hover's red.
+    func testARootFocusVisibleUnsetColorClearsHoverColorOnDescendants() throws {
+        let (p, v, below) = try colourFixture(["looks": ["hover": ["text_color": red], "focus_visible": ["text_color": NSNull()]]])
+        p.setHoverPath([v])
+        XCTAssertEqual(v.style["text_color"], ink(red))
+        XCTAssertEqual(colours(below), [ink(red), ink(blue), ink(red), ink(red)])
+        v.focusVisible = true
+        XCTAssertNil(v.style["text_color"])
+        XCTAssertEqual(colours(below), [ink(white), ink(blue), ink(white), ink(white)], "focus-visible color=unset clears hover colour on descendants")
+        v.focusVisible = false
+        XCTAssertEqual(colours(below), [ink(red), ink(blue), ink(red), ink(red)], "hover colour returns when focus leaves")
+        p.setHoverPath([])
+        XCTAssertEqual(colours(below), [ink(white), ink(blue), ink(white), ink(white)])
+    }
+
     /// A re-entrant hover (an ancestor's enter replacing the path) publishes
     /// only the newer path's looks.
     func testAReentrantHoverShowsOnlyTheNewerPathsLooks() throws {
@@ -338,6 +354,86 @@ final class StateLooksTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(f.toValue as? Float), -0.4, accuracy: 1e-6, "to 0.6")
         XCTAssertEqual(f.beginTime, try XCTUnwrap(layer(v)).convertTime(v.pressPaint.ease.start, from: nil), accuracy: 1e-6)
         XCTAssertGreaterThan(progress, 0)
+    }
+
+    /// Focusing a child with `:focus-visible { color="unset"; outline="2px solid currentcolor" }`
+    /// leaves its colour inherited for the duration of the look so a subsequent hover colour on its
+    /// parent reaches the child, its focus ring, and its descendants (and restores on leave).
+    func testFocusVisibleUnsetColorFollowsSubsequentParentHoverColorAndUpdatesCurrentColorRing() throws {
+        let (p, _) = try fixture()
+        p.apply(wireBatch([
+            ["op": "create", "id": 20, "kind": "view", "style": [
+                "text_color": blue, "written": ["text_color"],
+                "looks": ["hover": ["text_color": red]],
+            ]],
+            ["op": "create", "id": 21, "kind": "button", "style": [
+                "text_color": green, "written": ["text_color"],
+                "looks": ["focus_visible": [
+                    "text_color": NSNull(),
+                    "outline_style": "solid", "outline_width": 2.0,
+                ]],
+            ]],
+            ["op": "create", "id": 22, "kind": "text", "props": ["text": "Kid"], "style": ["text_color": green]],
+            ["op": "children", "id": 20, "ids": [21]],
+            ["op": "children", "id": 21, "ids": [22]],
+            ["op": "roots", "ids": [1, 20]],
+            ["op": "frame", "id": 20, "x": 0.0, "y": 200.0, "w": 200.0, "h": 80.0],
+            ["op": "frame", "id": 21, "x": 10.0, "y": 10.0, "w": 160.0, "h": 40.0],
+            ["op": "frame", "id": 22, "x": 0.0, "y": 0.0, "w": 120.0, "h": 20.0],
+        ]))
+        let parent = try XCTUnwrap(p.views[20]), child = try XCTUnwrap(p.views[21]), kid = try XCTUnwrap(p.views[22])
+        func ringColor() -> [CGFloat]? {
+            guard let ring = child.layer?.sublayers?.first(where: { $0.name == "exact.authoredFocus" }) as? CAShapeLayer,
+                  let stroke = ring.strokeColor,
+                  let srgb = stroke.converted(to: CGColorSpace(name: CGColorSpace.sRGB)!, intent: .defaultIntent, options: nil) else { return nil }
+            return srgb.components
+        }
+
+        // Order 1: focus child first (inherits parent's blue), then hover parent (turns red), then unhover.
+        child.focusVisible = true
+        XCTAssertEqual(child.style["text_color"], ink(blue))
+        XCTAssertEqual(kid.style["text_color"], ink(blue))
+        XCTAssertEqual(try XCTUnwrap(ringColor())[2], 235.0 / 255.0, accuracy: 0.02, "ring starts parent blue")
+
+        p.setHoverPath([parent])
+        XCTAssertEqual(child.style["text_color"], ink(red), "subsequent parent hover colour reaches unset child")
+        XCTAssertEqual(kid.style["text_color"], ink(red), "and reaches child's inheriting descendant")
+        XCTAssertEqual(try XCTUnwrap(ringColor())[0], 1.0, accuracy: 0.02, "currentcolor focus ring updates to red")
+        XCTAssertEqual(try XCTUnwrap(ringColor())[2], 0.0, accuracy: 0.02)
+
+        p.setHoverPath([])
+        XCTAssertEqual(child.style["text_color"], ink(blue), "leaving parent hover restores blue")
+        XCTAssertEqual(kid.style["text_color"], ink(blue))
+        XCTAssertEqual(try XCTUnwrap(ringColor())[2], 235.0 / 255.0, accuracy: 0.02)
+
+        // Order 2: blur child, hover parent first (red), then focus child (takes live red), then unhover parent.
+        child.focusVisible = false
+        XCTAssertEqual([child.style["text_color"], kid.style["text_color"]], [ink(green), ink(green)])
+        p.setHoverPath([parent])
+        XCTAssertEqual([child.style["text_color"], kid.style["text_color"]], [ink(green), ink(green)], "unfocused child keeps own green")
+        child.focusVisible = true
+        XCTAssertEqual([child.style["text_color"], kid.style["text_color"]], [ink(red), ink(red)])
+        p.setHoverPath([])
+        XCTAssertEqual([child.style["text_color"], kid.style["text_color"]], [ink(blue), ink(blue)])
+        child.focusVisible = false
+        XCTAssertEqual([child.style["text_color"], kid.style["text_color"]], [ink(green), ink(green)])
+    }
+
+    /// Overlapping `:hover { opacity = 0.5 }` and `:focus-visible { opacity = "unset" }` clears the
+    /// hover opacity while focused and hovered, restoring it when focus leaves.
+    func testFocusVisibleUnsetOpacityClearsHoverOpacity() throws {
+        let (p, v) = try fixture()
+        p.apply(wireBatch([["op": "style", "id": 1, "style": [
+            "looks": ["hover": ["opacity": 0.5], "focus_visible": ["opacity": NSNull()]],
+        ]]]))
+        p.setHoverPath([v])
+        XCTAssertEqual(try XCTUnwrap(lookFade(v)), -0.5, accuracy: 1e-6)
+        v.focusVisible = true
+        XCTAssertNil(lookFade(v), "focus-visible opacity=unset clears hover opacity")
+        v.focusVisible = false
+        XCTAssertEqual(try XCTUnwrap(lookFade(v)), -0.5, accuracy: 1e-6, "hover opacity returns on blur")
+        p.setHoverPath([])
+        XCTAssertNil(lookFade(v))
     }
     #endif
 }

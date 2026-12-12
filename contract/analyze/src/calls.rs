@@ -28,7 +28,7 @@ use super::sends::{exclusive, facts, made_in, Frame, Guard};
 use super::{AnalyzeError, Related};
 use contract_syntax::inline::calls::shown;
 use contract_syntax::{BinOp, Component, Expr, Span, Stmt};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// An assignment on some path: its frame, where, under what guard, the
 /// frame's call, the action's own statement that holds it, and the fields
@@ -43,7 +43,134 @@ struct Write<'a> {
     fields: Option<BTreeSet<&'a str>>,
 }
 
-type Written<'a> = BTreeMap<&'a str, Vec<Write<'a>>>;
+#[derive(Default)]
+struct SlotWrites<'a> {
+    list: Vec<Write<'a>>,
+    index: HashMap<(Span, usize), Vec<usize>>,
+}
+
+enum WrittenOp<'a> {
+    Push(&'a str),
+    Mutate(&'a str, usize, Guard),
+}
+
+/// Per-slot writes with rollback across exclusive branch arms, avoiding
+/// per-arm map cloning and quadratic merge scans.
+#[derive(Default)]
+struct Written<'a> {
+    slots: BTreeMap<&'a str, SlotWrites<'a>>,
+    log: Vec<WrittenOp<'a>>,
+}
+
+impl<'a> Written<'a> {
+    fn push(&mut self, slot: &'a str, write: Write<'a>) {
+        let entry = self.slots.entry(slot).or_default();
+        let idx = entry.list.len();
+        entry
+            .index
+            .entry((write.span, write.frame))
+            .or_default()
+            .push(idx);
+        entry.list.push(write);
+        self.log.push(WrittenOp::Push(slot));
+    }
+
+    fn get(&self, slot: &str) -> Option<&[Write<'a>]> {
+        self.slots.get(slot).map(|s| s.list.as_slice())
+    }
+
+    fn mark(&self) -> usize {
+        self.log.len()
+    }
+
+    fn rollback(
+        &mut self,
+        mark: usize,
+        out: &mut Vec<(&'a str, Write<'a>)>,
+        intersections: &mut HashMap<(&'a str, usize), Guard>,
+    ) {
+        let start = out.len();
+        let mut touched: HashMap<(&'a str, usize), Guard> = HashMap::new();
+        while self.log.len() > mark {
+            match self.log.pop().expect("above mark") {
+                WrittenOp::Push(slot) => {
+                    let entry = self.slots.get_mut(slot).expect("pushed slot");
+                    let idx = entry.list.len() - 1;
+                    let mut write = entry.list.pop().expect("pushed write");
+                    if let Some(final_guard) = touched.remove(&(slot, idx)) {
+                        write.guard = final_guard;
+                    }
+                    if let std::collections::hash_map::Entry::Occupied(mut e) =
+                        entry.index.entry((write.span, write.frame))
+                    {
+                        let pos = e.get_mut().pop();
+                        debug_assert_eq!(pos, Some(idx));
+                        if e.get().is_empty() {
+                            e.remove();
+                        }
+                    }
+                    out.push((slot, write));
+                }
+                WrittenOp::Mutate(slot, idx, old_guard) => {
+                    let entry = self.slots.get_mut(slot).expect("mutated slot");
+                    if idx < entry.list.len() {
+                        touched
+                            .entry((slot, idx))
+                            .or_insert_with(|| entry.list[idx].guard.clone());
+                        entry.list[idx].guard = old_guard;
+                    }
+                }
+            }
+        }
+        out[start..].reverse();
+        for (key, guard) in touched {
+            intersections
+                .entry(key)
+                .and_modify(|kept| kept.retain(|f| guard.contains(f)))
+                .or_insert(guard);
+        }
+    }
+
+    fn commit(
+        &mut self,
+        writes: Vec<(&'a str, Write<'a>)>,
+        intersections: HashMap<(&'a str, usize), Guard>,
+    ) {
+        for ((slot, idx), keep) in intersections {
+            let entry = self.slots.get_mut(slot).expect("intersected slot");
+            let current = &mut entry.list[idx].guard;
+            if current.iter().any(|f| !keep.contains(f)) {
+                let old = current.clone();
+                current.retain(|f| keep.contains(f));
+                self.log.push(WrittenOp::Mutate(slot, idx, old));
+            }
+        }
+        for (slot, write) in writes {
+            let entry = self.slots.entry(slot).or_default();
+            if let Some(&idx) = entry
+                .index
+                .get(&(write.span, write.frame))
+                .and_then(|v| v.first())
+            {
+                let current = &mut entry.list[idx].guard;
+                if current.iter().any(|f| !write.guard.contains(f)) {
+                    let old = current.clone();
+                    current.retain(|f| write.guard.contains(f));
+                    self.log.push(WrittenOp::Mutate(slot, idx, old));
+                }
+            } else {
+                let idx = entry.list.len();
+                entry
+                    .index
+                    .entry((write.span, write.frame))
+                    .or_default()
+                    .push(idx);
+                entry.list.push(write);
+                self.log.push(WrittenOp::Push(slot));
+            }
+        }
+    }
+}
 
 struct Walk<'a> {
     action: &'a str,
@@ -87,14 +214,17 @@ impl<'a> Walk<'a> {
                     } else {
                         None
                     };
-                    written.entry(target).or_default().push(Write {
-                        frame: self.frame.0,
-                        span: *span,
-                        guard: guard.clone(),
-                        call: self.frame.1,
-                        top: self.top,
-                        fields,
-                    });
+                    written.push(
+                        target,
+                        Write {
+                            frame: self.frame.0,
+                            span: *span,
+                            guard: guard.clone(),
+                            call: self.frame.1,
+                            top: self.top,
+                            fields,
+                        },
+                    );
                 }
                 Stmt::Command { args, .. } => {
                     for a in args {
@@ -113,16 +243,39 @@ impl<'a> Walk<'a> {
                     otherwise,
                     ..
                 } => {
-                    let tested = facts(cond);
-                    self.reads(cond, guard, &tested, written, bound);
-                    let mut inner = guard.clone();
-                    inner.extend(tested);
-                    let mut other = written.clone();
-                    let mut outer = guard.clone();
-                    self.block(then, &mut inner, written, bound);
-                    self.block(otherwise, &mut outer, &mut other, bound);
-                    merge(written, other);
-                    guard.retain(|f| inner.contains(f) && outer.contains(f));
+                    let base_guard = guard.clone();
+                    let mark = written.mark();
+                    let mut branch = Vec::new();
+                    let mut intersections = HashMap::new();
+                    let (mut cond, mut then, mut otherwise) =
+                        (cond, then.as_slice(), otherwise.as_slice());
+                    loop {
+                        let tested = facts(cond);
+                        self.reads(cond, &base_guard, &tested, written, bound);
+                        let mut inner = base_guard.clone();
+                        inner.extend(tested);
+                        self.block(then, &mut inner, written, bound);
+                        guard.retain(|f| inner.contains(f));
+                        written.rollback(mark, &mut branch, &mut intersections);
+                        if let [Stmt::If {
+                            cond: nc,
+                            then: nt,
+                            otherwise: no,
+                            ..
+                        }] = otherwise
+                        {
+                            cond = nc;
+                            then = nt.as_slice();
+                            otherwise = no.as_slice();
+                        } else {
+                            let mut outer = base_guard;
+                            self.block(otherwise, &mut outer, written, bound);
+                            guard.retain(|f| outer.contains(f));
+                            written.rollback(mark, &mut branch, &mut intersections);
+                            break;
+                        }
+                    }
+                    written.commit(branch, intersections);
                 }
                 Stmt::Match {
                     subject,
@@ -131,13 +284,17 @@ impl<'a> Walk<'a> {
                     ..
                 } => {
                     self.reads(subject, guard, &Guard::new(), written, bound);
-                    let mut other = written.clone();
+                    let mark = written.mark();
+                    let mut branch = Vec::new();
+                    let mut intersections = HashMap::new();
                     let (mut a, mut b) = (guard.clone(), guard.clone());
                     bound.push(&some.0);
                     self.block(&some.1, &mut a, written, bound);
                     bound.pop();
-                    self.block(none, &mut b, &mut other, bound);
-                    merge(written, other);
+                    written.rollback(mark, &mut branch, &mut intersections);
+                    self.block(none, &mut b, written, bound);
+                    written.rollback(mark, &mut branch, &mut intersections);
+                    written.commit(branch, intersections);
                     guard.retain(|f| a.contains(f) && b.contains(f));
                 }
                 // A new frame: its parameters' `let`s, its arguments, read
@@ -282,23 +439,6 @@ pub(super) fn copied<'a>(target: &str, expr: &'a Expr) -> Option<BTreeSet<&'a st
         .collect()
 }
 
-/// The union of two arms' writes; one made before the branch keeps only
-/// what both arms still know of its path.
-fn merge<'a>(into: &mut Written<'a>, from: Written<'a>) {
-    for (slot, ws) in from {
-        let have = into.entry(slot).or_default();
-        for w in ws {
-            match have
-                .iter_mut()
-                .find(|x| x.span == w.span && x.frame == w.frame)
-            {
-                Some(x) => x.guard.retain(|f| w.guard.contains(f)),
-                None => have.push(w),
-            }
-        }
-    }
-}
-
 /// The slots `e` reads, outside the binders in force and written in it,
 /// each with the field read of it when it is a record's (`s.f`).
 pub(super) fn slot_reads<'e>(
@@ -360,7 +500,7 @@ pub(super) fn check(c: &Component) -> Vec<AnalyzeError> {
         walk.block(
             &a.body,
             &mut Guard::new(),
-            &mut BTreeMap::new(),
+            &mut Written::default(),
             &mut Vec::new(),
         );
         // A callee expanded in two callers repeats its warning at one read.
@@ -374,12 +514,32 @@ pub(super) fn check(c: &Component) -> Vec<AnalyzeError> {
 }
 
 fn has_call(body: &[Stmt]) -> bool {
-    body.iter().any(|s| match s {
-        Stmt::Call { .. } => true,
-        Stmt::If {
-            then, otherwise, ..
-        } => has_call(then) || has_call(otherwise),
-        Stmt::Match { some, none, .. } => has_call(&some.1) || has_call(none),
-        _ => false,
-    })
+    let mut stack = vec![body];
+    while let Some(stmts) = stack.pop() {
+        for s in stmts {
+            match s {
+                Stmt::Call { .. } => return true,
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    if !otherwise.is_empty() {
+                        stack.push(otherwise);
+                    }
+                    if !then.is_empty() {
+                        stack.push(then);
+                    }
+                }
+                Stmt::Match { some, none, .. } => {
+                    if !none.is_empty() {
+                        stack.push(none);
+                    }
+                    if !some.1.is_empty() {
+                        stack.push(&some.1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }

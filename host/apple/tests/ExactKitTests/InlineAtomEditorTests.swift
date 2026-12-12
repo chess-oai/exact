@@ -844,7 +844,13 @@ final class InlineAtomEditorMacTests: XCTestCase {
         let (node, f, window) = editor()
         defer { window.close() }
         XCTAssertEqual(f.atomElements.count, 1)
+        // Turning off Markdown while `atoms` stays keeps plain-atom mode (LLP 1045.000).
         node.props["markup"] = nil
+        node.applyTextArea(value: nil)
+        XCTAssertNotNil(f.markup)
+        XCTAssertEqual(f.atomElements.count, 1)
+        // Clearing `atoms` as well leaves a plain field with no editor or atom elements.
+        node.props["atoms"] = nil
         node.applyTextArea(value: nil)
         XCTAssertNil(f.markup)
         XCTAssertTrue(f.atomElements.isEmpty, "no element for an atom that is not drawn")

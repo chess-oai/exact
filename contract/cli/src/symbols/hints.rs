@@ -19,6 +19,26 @@ pub(crate) fn authored_action_hint(file: &File, mut error: CompileError) -> Comp
         }
         return error;
     }
+    // `contract_types::check_all` forwards expander refusals as `TypeError`s
+    // without `related`; recover `SyntaxError.related` for `syntax-slot-name-taken`.
+    if error.id == "syntax-slot-name-taken" && error.related.is_empty() {
+        let (_, errors) = contract_syntax::expand_all(file, false);
+        if let Some(found) = errors
+            .into_iter()
+            .find(|e| e.id == error.id && e.span == error.span)
+        {
+            error.related = found
+                .related
+                .into_iter()
+                .map(|related| RelatedLocation {
+                    span: related.span,
+                    file: None,
+                    note: related.note,
+                })
+                .collect();
+        }
+        return error;
+    }
     if !matches!(
         error.id.as_str(),
         "type-unknown-name" | "type-unknown-function" | "analyze-unknown-action"

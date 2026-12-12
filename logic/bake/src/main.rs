@@ -270,7 +270,7 @@ fn bake(args: &[String]) -> Result<(), String> {
             app: app.clone(),
             grants: grants.clone(),
         });
-        if let Some(base) = compat["inputs"]["base"].as_str() {
+        if let Some(base) = compat["inputs"]["variant"]["base"].as_str() {
             swappable = swappable.named_variant(&app, base);
         }
         let mut source = swappable
@@ -369,5 +369,239 @@ fn main() {
     if let Err(error) = result {
         eprintln!("Rust module bake: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bake;
+
+    fn leb_u32(mut v: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn leb_i32(mut v: i32, out: &mut Vec<u8>) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0);
+            out.push(if done { b } else { b | 0x80 });
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        leb_u32(body.len() as u32, out);
+        out.extend_from_slice(body);
+    }
+
+    /// Minimal valid Wasm module implementing `exact_logic`'s ABI with the given
+    /// metadata `app_id` and empty grants (handling op 0 metadata and op 1 unit).
+    fn metadata_wasm(app_id: &str) -> Vec<u8> {
+        let mut meta = exact_logic::exact_plan::bytes::Writer::default();
+        meta.u32(exact_logic::ABI);
+        meta.u8(0);
+        meta.string(app_id);
+        meta.string("");
+        let meta = meta.into_vec();
+
+        let mut unit = exact_logic::exact_plan::bytes::Writer::default();
+        unit.u32(exact_logic::ABI);
+        unit.u8(1);
+        unit.u8(0);
+        exact_runner::Value::Unit.encode(&mut unit);
+        let unit = unit.into_vec();
+
+        let mut out = b"\0asm\x01\0\0\0".to_vec();
+        // Type section (id 1):
+        // 0: () -> i32, 1: (i32) -> (), 2: (i32) -> i32, 3: (i32, i32) -> (), 4: (i32, i32, i32) -> i32
+        let types: &[u8] = &[
+            5, // count
+            0x60, 0, 1, 0x7f, // () -> i32
+            0x60, 1, 0x7f, 0, // (i32) -> ()
+            0x60, 1, 0x7f, 1, 0x7f, // (i32) -> i32
+            0x60, 2, 0x7f, 0x7f, 0, // (i32, i32) -> ()
+            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, // (i32, i32, i32) -> i32
+        ];
+        section(1, types, &mut out);
+
+        // Function section (id 3): 9 functions
+        // 0: abi, 1: stateless, 2: create, 3: destroy, 4: alloc, 5: dealloc, 6: output, 7: output_len, 8: call
+        section(3, &[9, 0, 0, 0, 1, 2, 3, 2, 2, 4], &mut out);
+
+        // Memory section (id 5): min 1 page
+        section(5, &[1, 0, 1], &mut out);
+
+        // Global section (id 6): two mutable i32 globals ($out = 0, $len = 0)
+        section(
+            6,
+            &[2, 0x7f, 1, 0x41, 0, 0x0b, 0x7f, 1, 0x41, 0, 0x0b],
+            &mut out,
+        );
+
+        // Export section (id 7)
+        let mut exports = vec![10u8];
+        let push_export = |buf: &mut Vec<u8>, name: &str, kind: u8, idx: u32| {
+            leb_u32(name.len() as u32, buf);
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(kind);
+            leb_u32(idx, buf);
+        };
+        push_export(&mut exports, "memory", 2, 0);
+        push_export(&mut exports, "exact_logic_abi", 0, 0);
+        push_export(&mut exports, "exact_logic_stateless", 0, 1);
+        push_export(&mut exports, "exact_logic_create", 0, 2);
+        push_export(&mut exports, "exact_logic_destroy", 0, 3);
+        push_export(&mut exports, "exact_logic_alloc", 0, 4);
+        push_export(&mut exports, "exact_logic_dealloc", 0, 5);
+        push_export(&mut exports, "exact_logic_output", 0, 6);
+        push_export(&mut exports, "exact_logic_output_len", 0, 7);
+        push_export(&mut exports, "exact_logic_call", 0, 8);
+        section(7, &exports, &mut out);
+
+        // Code section (id 10)
+        let mut code = vec![9u8];
+        let push_body = |buf: &mut Vec<u8>, instrs: &[u8]| {
+            let body_len = 1 + instrs.len() + 1;
+            leb_u32(body_len as u32, buf);
+            buf.push(0); // 0 locals
+            buf.extend_from_slice(instrs);
+            buf.push(0x0b); // end
+        };
+        let mut abi_fn = vec![0x41];
+        leb_i32(exact_logic::ABI as i32, &mut abi_fn);
+        push_body(&mut code, &abi_fn); // 0: abi
+        push_body(&mut code, &[0x41, 1]); // 1: stateless = 1
+        push_body(&mut code, &[0x41, 1]); // 2: create = 1
+        push_body(&mut code, &[]); // 3: destroy
+        let mut alloc_fn = vec![0x41];
+        leb_i32(4096, &mut alloc_fn);
+        push_body(&mut code, &alloc_fn); // 4: alloc = 4096
+        push_body(&mut code, &[]); // 5: dealloc
+        push_body(&mut code, &[0x23, 0]); // 6: output -> global.get 0
+        push_body(&mut code, &[0x23, 1]); // 7: output_len -> global.get 1
+                                          // 8: call(session, ptr, len): if mem[ptr + 4] == 0 => (0, meta.len()) else (128, unit.len()); return 0
+        let mut call_fn = vec![
+            0x20, 1, // local.get 1
+            0x2d, 0, 4,    // i32.load8_u align=0 offset=4
+            0x45, // i32.eqz
+            0x04, 0x40, // if (void)
+            0x41, 0, 0x24, 0, // global.set 0 = 0
+            0x41,
+        ];
+        leb_i32(meta.len() as i32, &mut call_fn);
+        call_fn.extend_from_slice(&[
+            0x24, 1,    // global.set 1 = meta.len()
+            0x05, // else
+            0x41,
+        ]);
+        leb_i32(128, &mut call_fn);
+        call_fn.extend_from_slice(&[0x24, 0, 0x41]);
+        leb_i32(unit.len() as i32, &mut call_fn);
+        call_fn.extend_from_slice(&[
+            0x24, 1,    // global.set 1 = unit.len()
+            0x0b, // end if
+            0x41, 0, // return 0
+        ]);
+        push_body(&mut code, &call_fn);
+        section(10, &code, &mut out);
+
+        // Data section (id 11): meta at 0, unit at 128
+        let mut data = vec![2u8];
+        for (offset, bytes) in [(0i32, &meta), (128i32, &unit)] {
+            data.push(0); // memidx 0
+            data.push(0x41);
+            leb_i32(offset, &mut data);
+            data.push(0x0b);
+            leb_u32(bytes.len() as u32, &mut data);
+            data.extend_from_slice(bytes);
+        }
+        section(11, &data, &mut out);
+        out
+    }
+
+    #[test]
+    fn variant_compat_admits_module_naming_base_app_and_refuses_mismatch() {
+        let dir =
+            std::env::temp_dir().join(format!("exact-logic-bake-variant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let contract = dir.join("app.contract");
+        let wasm = dir.join("app.module.wasm");
+        let compat = dir.join("compat.json");
+        let out = dir.join("out.plan");
+        std::fs::write(&contract, "component App\n  view\n    text \"ok\"\n").unwrap();
+        std::fs::write(&wasm, metadata_wasm("test.variant")).unwrap();
+        let args = vec![
+            contract.to_string_lossy().into_owned(),
+            wasm.to_string_lossy().into_owned(),
+            compat.to_string_lossy().into_owned(),
+            out.to_string_lossy().into_owned(),
+        ];
+
+        // Variant compat carrying `inputs.variant.base == "test.variant"` admits the module.
+        std::fs::write(
+            &compat,
+            serde_json::json!({
+                "inputs": {
+                    "app": "test.variant.dev",
+                    "variant": { "name": "dev", "base": "test.variant" },
+                    "rustGrants": "",
+                    "grantCeiling": ""
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        bake(&args).expect("variant compat must admit module naming base app id");
+        assert!(out.is_file());
+
+        // Without `inputs.variant.base`, a module naming `"test.variant"` is refused for `"test.variant.dev"`.
+        std::fs::write(
+            &compat,
+            serde_json::json!({
+                "inputs": {
+                    "app": "test.variant.dev",
+                    "rustGrants": "",
+                    "grantCeiling": ""
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = bake(&args).expect_err("non-variant compat must refuse different app id");
+        assert!(err.contains("module activation"), "{err}");
+
+        // A variant naming an unrelated base is still refused.
+        std::fs::write(
+            &compat,
+            serde_json::json!({
+                "inputs": {
+                    "app": "test.variant.dev",
+                    "variant": { "name": "dev", "base": "test.other" },
+                    "rustGrants": "",
+                    "grantCeiling": ""
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = bake(&args).expect_err("unrelated variant base must be refused");
+        assert!(err.contains("module activation"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

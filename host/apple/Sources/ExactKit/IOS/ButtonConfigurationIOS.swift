@@ -186,9 +186,26 @@ package enum ButtonConfigurationIOS {
         let config = button.configuration
         func row(_ authored: Bool, _ drawn: Any) -> [String: Any] { ["authored": authored, "drawn": drawn] }
         let rows = face.rows
-        // UIKit inks a template image in the configuration's foreground, which is the title's colour. The regular
-        // glass alone keeps its own ink for the image whatever the foreground; the prominent and clear ones take it.
-        let inkedBy = config?.image?.renderingMode == .alwaysOriginal ? "original" : ControlHost.configuration(face).1 == "glass" ? "glass" : "title"
+        // UIKit inks a template image in the configuration's foreground (title colour), except regular glass which
+        // keeps its own ink, multicolor SF Symbols which keep their own layers, and symbols with a written tint or
+        // hierarchical/palette rendering which draw in the resolved tint (`apply`).
+        let rendering = rows.symbol["symbol_rendering"]?.string
+        let sfSymbol = face.symbol.map { !FaceSymbol.isCustom($0) } == true
+        let accent = (button as? NativeButtonIOS)?.owner?.carriedTint ?? button.tintColor
+        let hasWrittenTint = followsAccent(rows.symbol["tint_color"])
+            || color(rows.symbol["tint_color"], traits: button.traitCollection, accent: accent) != nil
+        let inkedBy: String
+        if face.symbol.map(FaceSymbol.isOriginal) == true {
+            inkedBy = "original"
+        } else if sfSymbol && rendering == "multicolor" {
+            inkedBy = "multicolor"
+        } else if hasWrittenTint || (sfSymbol && (rendering == "hierarchical" || rendering == "palette")) {
+            inkedBy = "tint"
+        } else if config?.image?.renderingMode == .alwaysOriginal {
+            inkedBy = "original"
+        } else {
+            inkedBy = ControlHost.configuration(face).1 == "glass" ? "glass" : "title"
+        }
         var result: [String: Any] = [
             "gap": row(rows.imageGap != nil, config?.imagePadding ?? 0),
             "font-size": row(rows.title["font_size"] != nil, button.titleLabel?.font.pointSize ?? 0),

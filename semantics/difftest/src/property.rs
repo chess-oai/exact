@@ -92,6 +92,7 @@ impl<'a> Step<'a> {
                 }
             } else if l.starts_with("resource ")
                 || l.starts_with("command ")
+                || l.starts_with("effect ")
                 || l.starts_with("view ")
             {
                 config = true;

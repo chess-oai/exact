@@ -21,7 +21,7 @@ final class DropAcceptEndingsMacTests: XCTestCase {
       state lastFiles = ""
       action took(e: DragEvent)
         taken = taken + e.files.length
-        lastFiles = e.files.join(",")
+        lastFiles = e.files.map(f => f.path).join(",")
       view
         main
           view testId="zone" drop=took dropAccept="text/csv,.csv" width="12rem" height="3rem"

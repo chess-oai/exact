@@ -130,7 +130,7 @@ impl TitleBar {
     ) -> Result<Option<Self>, String> {
         if !presenter.uses_window_drag_regions()
             || window.fullscreen().is_some()
-            || serde_json::from_str::<serde_json::Value>(compat)
+            || exact_painted::compat_json(compat)
                 .ok()
                 .and_then(|json| json["windowControlsOverlay"].as_bool())
                 != Some(true)

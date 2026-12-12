@@ -4,5 +4,10 @@
 import { listItem, syncListItemRoles } from './navigation.js';
 import { Hooks } from './rt.js';
 
-Hooks.listItem = listItem;
+const HOST_HELPER = Symbol.for('exact.hostHelper');
+Hooks.listItem = (el, owner) => {
+  const w = listItem(el, owner);
+  if (w && w !== el) w[HOST_HELPER] = true;
+  return w;
+};
 Hooks.listRoles = syncListItemRoles;

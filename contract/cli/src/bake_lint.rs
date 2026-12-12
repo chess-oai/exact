@@ -20,6 +20,30 @@ use exact_runner::{DataSource, Runner};
 /// label is a resource's empty zero. A zero-area pressable is still refused
 /// if its own `width` or `height` is explicitly zero.
 pub(crate) fn lint<D: DataSource>(runner: &mut Runner<D>, answered: bool) -> Result<(), BakeError> {
+    // Unanswered (`contract::check`) skips unbounded-scroll checks and only
+    // refuses a pressable or button whose own width or height is explicitly 0.
+    // Skip Taffy layout entirely when no live node can trigger that refusal.
+    if !answered {
+        let kernel = runner.kernel();
+        let needs_layout = kernel
+            .rows(None)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|row| {
+                let Some(node) = kernel.node(row.id) else {
+                    return false;
+                };
+                (node.node_type == NodeType::Pressable
+                    || (node.node_type == NodeType::Control
+                        && node.props.str(exact_kernel::PropId::Type) == Some("button")))
+                    && has_zero_dimension(node)
+                    && !hidden(kernel, node)
+                    && !in_placeholder(kernel, node)
+            });
+        if !needs_layout {
+            return Ok(());
+        }
+    }
     let (w, h) = LINT_VIEWPORT;
     let roots = runner.roots();
     for root in &roots {

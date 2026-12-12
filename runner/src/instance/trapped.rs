@@ -43,7 +43,16 @@ impl NodeInst {
                 Ok(Evaluated::Value(value))
             }
             Err(trap @ Trap::Pending { .. }) => Err(InstanceError::Trap(trap)),
-            Err(trap) => Ok(self.invalid_row(u, b, || format!("{} trapped Trap({trap:?}){}", row_name(&binding), trap.bound()))),
+            Err(trap) => {
+                let detail = crate::vm::path_param::take_detail(&trap);
+                Ok(self.invalid_row(u, b, || {
+                    format!(
+                        "{} trapped Trap({trap:?}){}{detail}",
+                        row_name(&binding),
+                        trap.bound()
+                    )
+                }))
+            }
         }
     }
 
@@ -114,11 +123,14 @@ impl Update<'_> {
     ) -> Result<Value, InstanceError> {
         self.eval(code, frames).map_err(|trap| match trap {
             trap @ Trap::Pending { .. } => InstanceError::Trap(trap),
-            trap => InstanceError::Evaluation {
-                trap,
-                evaluation: label(),
-                view: None,
-            },
+            trap => {
+                let detail = crate::vm::path_param::take_detail(&trap);
+                InstanceError::Evaluation {
+                    trap,
+                    evaluation: format!("{}{detail}", label()),
+                    view: None,
+                }
+            }
         })
     }
 }

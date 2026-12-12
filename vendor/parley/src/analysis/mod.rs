@@ -486,14 +486,24 @@ pub(crate) fn analyze_text<B: Brush>(
         }
 
         // This leaves word boundaries intact. Consumers can only impact line boundaries.
+        let mut overridden = false;
         if let (Some(prev), Some(lb_override)) = (prev_char, line_break_override) {
+            let after_ignored = if matches!(ch, '\r' | '\u{c}') {
+                text[byte_pos..]
+                    .chars()
+                    .find(|c| !matches!(c, '\r' | '\u{c}'))
+            } else {
+                None
+            };
             let forced = lb_override(LineBreakContext {
                 before_before: prev_prev_char,
                 before: prev,
                 after: ch,
+                after_ignored,
             });
             if let Some(forced) = forced {
                 is_line = forced;
+                overridden = true;
             }
         }
         prev_prev_char = prev_char;
@@ -507,7 +517,7 @@ pub(crate) fn analyze_text<B: Brush>(
             Boundary::None
         };
 
-        (boundary, ch)
+        (boundary, overridden, ch)
     });
 
     let properties = |c| lcx.analysis_data_sources.properties(c);
@@ -522,65 +532,68 @@ pub(crate) fn analyze_text<B: Brush>(
         // characters (like '\n') exist at an index position one higher than the respective
         // character's index, but we need our iterators to align, and the rest are simply
         // character-indexed.
-        .fold(false, |is_mandatory_linebreak, (boundary, ch)| {
-            let boundary = if is_mandatory_linebreak {
-                Boundary::Mandatory
-            } else {
-                boundary
-            };
-            #[cfg(feature = "std")]
-            if ch.is_ascii() {
-                let (mut info, next_mandatory_linebreak) = ascii[ch as usize];
-                info.boundary = boundary;
-                lcx.info.push((info, 0));
-                return next_mandatory_linebreak;
-            }
-            let properties = properties(ch);
-            let script = properties.script();
-            let grapheme_cluster_break = properties.grapheme_cluster_break();
-            let bidi_class = properties.bidi_class();
-            let general_category = properties.general_category();
-            let is_emoji_or_pictograph = properties.is_emoji_or_pictograph();
-            let is_variation_selector = properties.is_variation_selector();
-            let is_region_indicator = properties.is_region_indicator();
-            let next_mandatory_linebreak = properties.is_mandatory_linebreak();
-
-            let force_normalize = {
-                // "Extend" break chars should be normalized first, with two exceptions
-                if matches!(grapheme_cluster_break, GraphemeClusterBreak::Extend) &&
-                    ch as u32 != 0x200C && // Is not a Zero Width Non-Joiner &&
-                    !is_variation_selector
-                {
-                    true
+        .fold(
+            (false, false),
+            |(is_mandatory_linebreak, prev_was_lf), (boundary, overridden, ch)| {
+                let boundary = if is_mandatory_linebreak && (!overridden || prev_was_lf) {
+                    Boundary::Mandatory
                 } else {
-                    // All spacing mark break chars should be normalized first.
-                    matches!(grapheme_cluster_break, GraphemeClusterBreak::SpacingMark)
+                    boundary
+                };
+                #[cfg(feature = "std")]
+                if ch.is_ascii() {
+                    let (mut info, next_mandatory_linebreak) = ascii[ch as usize];
+                    info.boundary = boundary;
+                    lcx.info.push((info, 0));
+                    return (next_mandatory_linebreak, ch == '\n');
                 }
-            };
+                let properties = properties(ch);
+                let script = properties.script();
+                let grapheme_cluster_break = properties.grapheme_cluster_break();
+                let bidi_class = properties.bidi_class();
+                let general_category = properties.general_category();
+                let is_emoji_or_pictograph = properties.is_emoji_or_pictograph();
+                let is_variation_selector = properties.is_variation_selector();
+                let is_region_indicator = properties.is_region_indicator();
+                let next_mandatory_linebreak = properties.is_mandatory_linebreak();
 
-            needs_bidi_resolution |= crate::bidi::needs_bidi_resolution(bidi_class);
-            // TODO: maybe extend Properties to u64 to fit BidiMirroringGlyph
-            let bracket = lcx.analysis_data_sources.brackets().get(ch);
+                let force_normalize = {
+                    // "Extend" break chars should be normalized first, with two exceptions
+                    if matches!(grapheme_cluster_break, GraphemeClusterBreak::Extend) &&
+                        ch as u32 != 0x200C && // Is not a Zero Width Non-Joiner &&
+                        !is_variation_selector
+                    {
+                        true
+                    } else {
+                        // All spacing mark break chars should be normalized first.
+                        matches!(grapheme_cluster_break, GraphemeClusterBreak::SpacingMark)
+                    }
+                };
 
-            lcx.info.push((
-                CharInfo::new(
-                    boundary,
-                    script,
-                    grapheme_cluster_break,
-                    bidi_class,
-                    bracket,
-                    is_variation_selector,
-                    is_region_indicator,
-                    general_category == GeneralCategory::Control,
-                    is_emoji_or_pictograph,
-                    contributes_to_shaping(general_category, script),
-                    force_normalize,
-                ),
-                0, // Style index is populated later
-            ));
+                needs_bidi_resolution |= crate::bidi::needs_bidi_resolution(bidi_class);
+                // TODO: maybe extend Properties to u64 to fit BidiMirroringGlyph
+                let bracket = lcx.analysis_data_sources.brackets().get(ch);
 
-            next_mandatory_linebreak
-        });
+                lcx.info.push((
+                    CharInfo::new(
+                        boundary,
+                        script,
+                        grapheme_cluster_break,
+                        bidi_class,
+                        bracket,
+                        is_variation_selector,
+                        is_region_indicator,
+                        general_category == GeneralCategory::Control,
+                        is_emoji_or_pictograph,
+                        contributes_to_shaping(general_category, script),
+                        force_normalize,
+                    ),
+                    0, // Style index is populated later
+                ));
+
+                (next_mandatory_linebreak, false)
+            },
+        );
     lcx.line_boundaries = line_boundary_positions;
 
     // A given right-to-left base level reorders even text with no strong

@@ -5,7 +5,7 @@
 
 use super::shadow::ShadowPaint;
 use super::{bbox, BoxPaint, PaintedBox, ProjectiveHit, Rect4};
-use exact_kernel::StyleProps;
+use exact_kernel::{StyleProps, ViewId};
 use exact_motion::{Property, Value};
 use tiny_skia::Transform;
 
@@ -36,8 +36,13 @@ pub struct Presented {
     /// The box's CSS `transform` row matrix and carried factor singularity
     /// (CSS Transforms 1 §6, 2 §6.1; LLP 1055.000 D5); `None` when unset.
     pub transform: Option<exact_kernel::svg::transform::BoxTransform>,
+    /// An SVG element's presented 2D `transform` matrix while a transition or
+    /// `@keyframes` move it (`[0.0; 6]` when singular); `None` paints the row.
+    pub svg_transform: Option<[f32; 6]>,
     /// Zero to one.
     pub opacity: f32,
+    /// Presented `visibility` while a transition or animation owns it; `None` uses the committed row.
+    pub visibility: Option<exact_kernel::Visibility>,
     /// An SVG shape's presented `r`, `stroke-dashoffset`, `cx`, `cy`, `x`, `y`, `rx`, `ry`.
     pub svg: [Option<f32>; 8],
     /// Presented paint while it moves (LLP 1055.000 D6, LLP 1062): one slot
@@ -76,7 +81,9 @@ impl Presented {
         rotate: 0.0,
         rotate_axis: exact_kernel::style::space::RotateAxis([0.0, 0.0, 1.0]),
         transform: None,
+        svg_transform: None,
         opacity: 1.0,
+        visibility: None,
         svg: [None; 8],
         colors: PaintValues::NONE,
         layout: [0.0; 4],
@@ -87,13 +94,13 @@ impl Presented {
         extension: [0.0; 4],
     };
 
-    /// The box's `transform` row as a matrix and carried singularity; `None` when unset,
-    /// on an SVG child element, or on Android (split to its own lane).
+    /// The box's `transform` row as a matrix and carried singularity; `None` when unset or
+    /// on an SVG child element, whose list is its scene's.
     pub(crate) fn box_transform(
         node_type: exact_kernel::NodeType,
         s: &StyleProps,
     ) -> Option<exact_kernel::svg::transform::BoxTransform> {
-        if cfg!(target_os = "android") || node_type.is_svg_element() || s.transform.0.is_empty() {
+        if node_type.is_svg_element() || s.transform.0.is_empty() {
             return None;
         }
         let matrix = s.transform.matrix_f64();
@@ -105,18 +112,6 @@ impl Presented {
     /// The committed style's values for `node` (excluding box `transform` on SVG elements).
     pub fn from_node(node: &exact_kernel::NodeRef<'_>) -> Presented {
         Self::from_style_for(node.node_type, node.style)
-    }
-
-    /// The committed style's values for `node`, dropping box `transform` when disabled.
-    pub(crate) fn from_node_with(
-        node: &exact_kernel::NodeRef<'_>,
-        box_transform: bool,
-    ) -> Presented {
-        let mut shown = Self::from_node(node);
-        if !box_transform {
-            shown.transform = None;
-        }
-        shown
     }
 
     /// The committed style's values (what the engine starts from).
@@ -155,7 +150,9 @@ impl Presented {
             rotate,
             rotate_axis,
             transform: Self::box_transform(node_type, s),
+            svg_transform: None,
             opacity: s.opacity,
+            visibility: None,
             svg: [None; 8],
             colors: PaintValues::NONE,
             layout: Presented::IDENTITY.layout,
@@ -175,7 +172,7 @@ impl Presented {
     ) -> [u8; 4] {
         BoxPaint::capture(node, kernel, dark)
             .presented(&self.colors)
-            .states(node, self, dark)
+            .states(kernel, node, self, None, dark)
             .background
     }
 
@@ -208,7 +205,7 @@ impl Presented {
                 .is_some_and(|m| m.singular || m.matrix[..4] != [1., 0., 0., 1.])
     }
 
-    pub(super) fn moves(&self) -> bool {
+    pub(crate) fn moves(&self) -> bool {
         self.translate != (0.0, 0.0)
             || self.translate_percent != (0.0, 0.0)
             || self.scale != (1.0, 1.0)
@@ -284,6 +281,23 @@ impl Presented {
         )
     }
 
+    /// What a box whose reader plays its `translate`, `rotate` and `scale` in a layer
+    /// (`paint/layer.rs`) is drawn under in that layer: the layout transition's offset,
+    /// then the `transform` list about `origin`, which CSS composes after the three.
+    pub(crate) fn unplayed(&self, basis: Rect4, origin: (f32, f32)) -> Transform {
+        let moved = Transform::from_translate(self.layout[0], self.layout[1]);
+        match self.transform {
+            Some(list) => moved.pre_concat(
+                Presented {
+                    transform: Some(list),
+                    ..Presented::IDENTITY
+                }
+                .transform(basis, origin),
+            ),
+            None => moved,
+        }
+    }
+
     /// The box's surface — its background, border, shadow and the clip it
     /// puts on its children — at the size a layout transition shows, from
     /// its top-left corner. Its content and children keep the laid-out
@@ -322,9 +336,65 @@ pub(super) struct HitGeometry {
     pub(super) clip: Option<Rect4>,
     pub(super) affine: Option<(Transform, Rect4)>,
     pub(super) projective: Option<Box<ProjectiveHit>>,
+    pub(super) played: Option<super::layer::PlayedHit>,
 }
 
 impl PaintedBox {
+    pub(crate) fn has_played_hit(&self) -> bool {
+        self.hit.as_deref().is_some_and(|h| h.played.is_some())
+    }
+
+    pub(crate) fn resolve_played_hit(
+        &self,
+        hit_presented: impl Fn(exact_kernel::ViewId) -> Presented,
+    ) -> Option<Self> {
+        let played = self.hit.as_deref()?.played.as_ref()?;
+        let (ts, local, extra_clips) = played.resolve(hit_presented)?;
+        let mut out = self.clone();
+        if let Some(hit) = out.hit.as_deref_mut() {
+            hit.rect = super::bbox(ts, local);
+            hit.affine = Some((ts, local));
+            hit.shape_clips.extend(extra_clips);
+            hit.played = None;
+        }
+        Some(out)
+    }
+
+    /// Resolve enclosing reader-played `LOWER_TRANSFORM` layers onto both
+    /// visual (`rect`, `affine`, `shape_clips`) and hit geometry, matching
+    /// sampled presentation including singular (`scale=0`) collapse.
+    pub(crate) fn resolve_played_box(
+        &self,
+        hit_presented: impl Fn(exact_kernel::ViewId) -> Presented,
+    ) -> Self {
+        let Some(played) = self.hit.as_deref().and_then(|h| h.played.as_ref()) else {
+            return self.clone();
+        };
+        let (ts, local, extra_clips, singular) = played.resolve_with_singularity(hit_presented);
+        let mut out = self.clone();
+        let visual_local = self.affine.map_or(local, |(_, r)| r);
+        out.rect = super::bbox(ts, visual_local);
+        out.affine = Some((ts, visual_local));
+        if singular {
+            out.visible = false;
+            out.pointer_hit = false;
+            out.editing = None;
+        } else {
+            out.shape_clips.extend(extra_clips.iter().cloned());
+        }
+        if let Some(hit) = out.hit.as_deref_mut() {
+            hit.rect = super::bbox(ts, local);
+            hit.affine = Some((ts, local));
+            if singular {
+                hit.clip = Some((0., 0., 0., 0.));
+            } else {
+                hit.shape_clips.extend(extra_clips);
+            }
+            hit.played = None;
+        }
+        out
+    }
+
     pub(crate) fn for_hit(&self) -> Self {
         let mut result = self.clone();
         result.use_hit();
@@ -349,6 +419,7 @@ impl PaintedBox {
             clip: self.clip,
             affine: self.affine,
             projective: self.projective.clone(),
+            played: None,
         }
     }
 
@@ -467,7 +538,13 @@ impl BoxPaint {
         let kernel = walk.scene.kernel;
         if let Some(section) = kernel.grouped_card_section(id) {
             if let Some(owner) = kernel.node(section) {
-                return self.section_shadow(&owner, &(walk.scene.presented)(section), dark);
+                return self.section_shadow(
+                    kernel,
+                    &owner,
+                    &(walk.scene.presented)(section),
+                    Some(walk.scene.presented),
+                    dark,
+                );
             }
         } else if kernel.grouped_section_card(id).is_some() {
             self.shadows.clear();
@@ -478,20 +555,22 @@ impl BoxPaint {
     /// Only the shadow projects from a grouped section onto its card.
     fn section_shadow(
         mut self,
+        kernel: &exact_kernel::Kernel,
         section: &exact_kernel::NodeRef<'_>,
         shown: &Presented,
+        presented: Option<&dyn Fn(ViewId) -> Presented>,
         dark: bool,
     ) -> Self {
-        let computed = section.computed_row(exact_kernel::StyleId::TextColor, |s| s.text_color);
-        let mut current = (shown.colors.color(Property::Color))
-            .unwrap_or_else(|| super::rgba(computed.resolve(dark)));
+        let mut current = shown_text_color(kernel, section, shown, presented, dark);
         for (state, on) in [
             (exact_kernel::LOOK_HOVER, shown.looks[0]),
             (exact_kernel::LOOK_FOCUS_VISIBLE, shown.looks[1]),
         ] {
             if let Some((_, look)) = section.looks().iter().find(|(s, _)| *s == state && on) {
-                if look.mask.has(exact_kernel::StyleId::TextColor) {
-                    current = super::rgba(look.text_color.resolve(dark));
+                if step_look_text_color(kernel, section, look, presented, dark, &mut current) {
+                    for s in &mut self.shadows {
+                        s.recolor_current(current);
+                    }
                 }
                 self.look_shadow(look, current, dark);
             }
@@ -548,16 +627,17 @@ impl BoxPaint {
         mut self,
         style: &StyleProps,
         current: [u8; 4],
-        progress: f32,
+        bg_progress: f32,
+        color_progress: f32,
         dark: bool,
     ) -> BoxPaint {
-        if progress != 0.0 && style.mask.has(exact_kernel::StyleId::PressBackgroundColor) {
+        if bg_progress != 0.0 && style.mask.has(exact_kernel::StyleId::PressBackgroundColor) {
             let pressed = super::rgba(style.press_background_color.resolve(dark));
-            self.background = press_mix(self.background, pressed, progress);
+            self.background = press_mix(self.background, pressed, bg_progress);
         }
-        if progress != 0.0 && style.mask.has(exact_kernel::StyleId::PressColor) {
+        if color_progress != 0.0 && style.mask.has(exact_kernel::StyleId::PressColor) {
             let pressed = super::rgba(style.press_color.resolve(dark));
-            let mixed = press_mix(current, pressed, progress);
+            let mixed = press_mix(current, pressed, color_progress);
             for s in &mut self.shadows {
                 s.recolor_current(mixed);
             }
@@ -567,18 +647,37 @@ impl BoxPaint {
 }
 
 impl BoxPaint {
+    /// [`Self::states`] inside a paint walk, supplying `walk.scene.presented`.
+    pub(super) fn states_in(
+        self,
+        walk: &super::Walk<'_, '_>,
+        node: &exact_kernel::NodeRef<'_>,
+        shown: &Presented,
+        dark: bool,
+    ) -> BoxPaint {
+        self.states(
+            walk.scene.kernel,
+            node,
+            shown,
+            Some(walk.scene.presented),
+            dark,
+        )
+    }
+
     /// The box in its states (LLP 1121 D8): its `:hover` then its
     /// `:focus-visible` look while they hold (`shown.looks`), at once, then
     /// the press's paint at its progress (LLP 1061 D7, which `:active`
     /// lowers to).
     pub(super) fn states(
         self,
+        kernel: &exact_kernel::Kernel,
         node: &exact_kernel::NodeRef<'_>,
         shown: &Presented,
+        presented: Option<&dyn Fn(ViewId) -> Presented>,
         dark: bool,
     ) -> BoxPaint {
         // No look holds and no press is under way: nothing changes.
-        if shown.looks == [false; 2] && shown.press_background == 0.0 {
+        if shown.looks == [false; 2] && shown.press_background == 0.0 && shown.press_color == 0.0 {
             return self;
         }
         let look = |state| {
@@ -587,19 +686,16 @@ impl BoxPaint {
                 .find(|(s, _)| *s == state)
                 .map(|(_, l)| l)
         };
-        // `currentcolor` in a look is the node's colour as shown (a colour
-        // transition's), as in its rows.
-        let computed = node.computed_row(exact_kernel::StyleId::TextColor, |s| s.text_color);
-        let mut current = (shown.colors.color(Property::Color))
-            .unwrap_or_else(|| super::rgba(computed.resolve(dark)));
+        // `currentcolor` in a look is the node's colour as shown (including an
+        // inherited colour transition or look), as in its rows.
+        let mut current = shown_text_color(kernel, node, shown, presented, dark);
         let mut paint = self;
         for (state, on) in [
             (exact_kernel::LOOK_HOVER, shown.looks[0]),
             (exact_kernel::LOOK_FOCUS_VISIBLE, shown.looks[1]),
         ] {
             if let Some(l) = look(state).filter(|_| on) {
-                if l.mask.has(exact_kernel::StyleId::TextColor) {
-                    current = super::rgba(l.text_color.resolve(dark));
+                if step_look_text_color(kernel, node, l, presented, dark, &mut current) {
                     for s in &mut paint.shadows {
                         s.recolor_current(current);
                     }
@@ -612,7 +708,13 @@ impl BoxPaint {
         {
             paint
         } else {
-            paint.pressed(node.style, current, shown.press_background, dark)
+            paint.pressed(
+                node.style,
+                current,
+                shown.press_background,
+                shown.press_color,
+                dark,
+            )
         }
     }
 
@@ -654,6 +756,224 @@ impl BoxPaint {
 pub(super) fn press_mix(from: [u8; 4], to: [u8; 4], t: f32) -> [u8; 4] {
     let [a, b] = [from, to].map(|c| Value::rgba8(c[0], c[1], c[2], c[3]));
     a.lerp(b, f64::from(t)).to_rgba8()
+}
+
+/// The `color` `node`'s active `:hover` then `:focus-visible` looks give it:
+/// `Some(Some(_))` where the later one to name it sets it, `Some(None)` where
+/// it clears it (`unset`, on an inherited row `inherit`), `None` where none
+/// names it. A disabled node takes none.
+fn look_text_color(
+    node: &exact_kernel::NodeRef<'_>,
+    shown: &Presented,
+    dark: bool,
+) -> Option<Option<[u8; 4]>> {
+    use exact_kernel::{PropId, StyleId::TextColor, LOOK_FOCUS_VISIBLE, LOOK_HOVER};
+    if shown.looks == [false; 2] || node.props.bool(PropId::Disabled) == Some(true) {
+        return None;
+    }
+    let mut color = None;
+    for (state, on) in [
+        (LOOK_HOVER, shown.looks[0]),
+        (LOOK_FOCUS_VISIBLE, shown.looks[1]),
+    ] {
+        if let Some((_, look)) = node.looks().iter().find(|(s, _)| *s == state && on) {
+            if look.mask.union(look.written).has(TextColor) {
+                color = Some(
+                    look.mask
+                        .has(TextColor)
+                        .then(|| super::rgba(look.text_color.resolve(dark))),
+                );
+            }
+        }
+    }
+    color
+}
+
+/// Whether `node` takes its parent's `color`: it sets none, and no platform
+/// control's start stops it there (LLP 1104 D4).
+fn inherits_text_color(node: &exact_kernel::NodeRef<'_>) -> bool {
+    use exact_kernel::StyleId::TextColor;
+    node.parent.is_some() && !node.style.mask.has(TextColor) && !node.starts(TextColor)
+}
+
+/// Inherited `color` for `node`: its parent's as shown, which is that
+/// parent's active `:active` press colour mixed over its active look's
+/// `color`, else its colour motion, else, where it takes its own parent's,
+/// that one's as shown, else its computed colour; CSS's initial `CanvasText`
+/// above the root. A look that clears `color` (`unset`, on an inherited
+/// property `inherit`) takes the parent's.
+pub(super) fn inherited_text_color(
+    kernel: &exact_kernel::Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    presented: Option<&dyn Fn(ViewId) -> Presented>,
+    dark: bool,
+) -> [u8; 4] {
+    inherited_color(kernel, node, presented, dark).0
+}
+
+/// [`inherited_text_color`], and whether an ancestor's active look set or
+/// cleared `color` on the way to it.
+fn inherited_color(
+    kernel: &exact_kernel::Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    presented: Option<&dyn Fn(ViewId) -> Presented>,
+    dark: bool,
+) -> ([u8; 4], bool) {
+    use exact_kernel::StyleId::PressColor;
+    let mut looked = false;
+    let mut presses: Vec<([u8; 4], f32)> = Vec::new();
+    let mut at = node.parent;
+    let mut base = super::rgba(StyleProps::default().text_color.resolve(dark));
+    // Bounded by the node's depth: each step goes one ancestor up.
+    while let Some(parent) = at.and_then(|id| kernel.node(id)) {
+        at = parent.parent;
+        let Some(get) = presented else {
+            base = super::rgba(parent.text_color().resolve(dark));
+            break;
+        };
+        let parent_shown = get(parent.id);
+        if parent_shown.press_color != 0.0 && parent.style.mask.has(PressColor) {
+            let pressed = super::rgba(parent.style.press_color.resolve(dark));
+            if parent_shown.press_color >= 1.0 {
+                base = pressed;
+                break;
+            }
+            presses.push((pressed, parent_shown.press_color));
+        }
+        match look_text_color(&parent, &parent_shown, dark) {
+            Some(Some(c)) => {
+                base = c;
+                looked = true;
+                break;
+            }
+            Some(None) => {
+                looked = true;
+                continue;
+            }
+            None => {}
+        }
+        if let Some(c) = parent_shown.colors.color(Property::Color) {
+            base = c;
+            break;
+        }
+        if !inherits_text_color(&parent) {
+            base = super::rgba(parent.text_color().resolve(dark));
+            break;
+        }
+    }
+    for (ink, progress) in presses.into_iter().rev() {
+        base = press_mix(base, ink, progress);
+    }
+    (base, looked)
+}
+
+/// Whether `node`'s colour as shown ([`shown_text_color`]) is one an
+/// ancestor's active look gives it: it takes its parent's, with no colour
+/// motion of its own, and a look above it sets or clears `color`. The
+/// painter's run inks leave such a colour out (LLP 1121 D8, "Linux's looks
+/// still paint the box alone"), so what reads `currentcolor` takes it here.
+pub(crate) fn inherits_look_color(
+    kernel: &exact_kernel::Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    shown: &Presented,
+    presented: Option<&dyn Fn(ViewId) -> Presented>,
+    dark: bool,
+) -> bool {
+    shown.colors.color(Property::Color).is_none()
+        && inherits_text_color(node)
+        && inherited_color(kernel, node, presented, dark).1
+}
+
+/// `node`'s colour as shown before its own looks and press: its colour
+/// motion, else, where it takes its parent's, that one's as shown
+/// ([`inherited_text_color`], an ancestor's look and motion included), else
+/// its computed colour. What its looks' and outline's `currentcolor` read.
+pub(crate) fn shown_text_color(
+    kernel: &exact_kernel::Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    shown: &Presented,
+    presented: Option<&dyn Fn(ViewId) -> Presented>,
+    dark: bool,
+) -> [u8; 4] {
+    if let Some(c) = shown.colors.color(Property::Color) {
+        return c;
+    }
+    match presented.is_some() && inherits_text_color(node) {
+        true => inherited_text_color(kernel, node, presented, dark),
+        false => super::rgba(node.text_color().resolve(dark)),
+    }
+}
+
+/// Apply one active state look's `color` row (set or cleared with `unset`)
+/// onto `current`, returning `true` when that look named `TextColor`.
+pub(super) fn step_look_text_color(
+    kernel: &exact_kernel::Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    look: &StyleProps,
+    presented: Option<&dyn Fn(ViewId) -> Presented>,
+    dark: bool,
+    current: &mut [u8; 4],
+) -> bool {
+    use exact_kernel::StyleId::TextColor;
+    if !look.mask.union(look.written).has(TextColor) {
+        return false;
+    }
+    *current = if look.mask.has(TextColor) {
+        super::rgba(look.text_color.resolve(dark))
+    } else {
+        inherited_text_color(kernel, node, presented, dark)
+    };
+    true
+}
+
+/// Overlay `node`'s active `:hover` then `:focus-visible` `color` looks onto
+/// `current`, returning `true` when any active look set or cleared `TextColor`.
+pub(crate) fn apply_look_text_color(
+    kernel: &exact_kernel::Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    shown: &Presented,
+    presented: Option<&dyn Fn(ViewId) -> Presented>,
+    dark: bool,
+    current: &mut [u8; 4],
+) -> bool {
+    let Some(color) = look_text_color(node, shown, dark) else {
+        return false;
+    };
+    *current = color.unwrap_or_else(|| inherited_text_color(kernel, node, presented, dark));
+    true
+}
+
+/// `node`'s presented foreground `color`: its motion or inherited presented
+/// colour ([`shown_text_color`]), overlaid by its own active `:hover` and
+/// `:focus-visible` look `color` (including `unset`), then mixed toward its
+/// own active `:active` press colour.
+pub(crate) fn presented_text_color(
+    kernel: &exact_kernel::Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    shown: &Presented,
+    presented: Option<&dyn Fn(ViewId) -> Presented>,
+    dark: bool,
+) -> [u8; 4] {
+    let base = shown_text_color(kernel, node, shown, presented, dark);
+    overlay_own_text_color(kernel, node, shown, presented, dark, base)
+}
+
+/// Overlay `node`'s own active `:hover`/`:focus-visible` look `color` (including
+/// `unset`) and `:active` press colour onto `current`.
+pub(crate) fn overlay_own_text_color(
+    kernel: &exact_kernel::Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    shown: &Presented,
+    presented: Option<&dyn Fn(ViewId) -> Presented>,
+    dark: bool,
+    mut current: [u8; 4],
+) -> [u8; 4] {
+    apply_look_text_color(kernel, node, shown, presented, dark, &mut current);
+    if shown.press_color != 0.0 && node.style.mask.has(exact_kernel::StyleId::PressColor) {
+        let pressed = super::rgba(node.style.press_color.resolve(dark));
+        current = press_mix(current, pressed, shown.press_color);
+    }
+    current
 }
 
 #[cfg(test)]

@@ -28,6 +28,7 @@ pub(super) fn shape_imports(
             return Err(format!("{path} must export an interface declaration"));
         }
         consulted.push(resolved.key.clone());
+        crate::observe_file(&resolved.key);
         let source: Value =
             serde_json::from_slice(&std::fs::read(resolved.key).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())?;
@@ -89,7 +90,7 @@ pub(super) fn read(
         return Err("an implementation belongs to a package".into());
     };
     let package: Value =
-        serde_json::from_str(&std::fs::read_to_string(manifest).map_err(|e| e.to_string())?)
+        serde_json::from_str(&crate::observed_read_to_string(manifest).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     let mut exports = vec![".".to_owned()];
     exports.extend(
@@ -127,9 +128,10 @@ pub(super) fn read(
     let resolved =
         resolve(&specifier, dir, origin, root, consulted).map_err(|(_, message)| message)?;
     consulted.push(resolved.key.clone());
-    let shared: Value =
-        serde_json::from_str(&std::fs::read_to_string(&resolved.key).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+    let shared: Value = serde_json::from_str(
+        &crate::observed_read_to_string(&resolved.key).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     if shared["kind"] != "interface" || shared["name"] != interface {
         return Err(format!(
             "`{implements}` does not resolve to interface `{interface}`"
@@ -194,8 +196,8 @@ pub(super) fn read(
 /// its `package.json` `exports` (LLP 1133.001 D1: `./apple`, `./android`).
 pub(super) fn endorsed(dir: &Path) -> Result<Vec<(String, Value)>, String> {
     let manifest = dir.join("package.json");
-    let text =
-        std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let text = crate::observed_read_to_string(&manifest)
+        .map_err(|e| format!("{}: {e}", manifest.display()))?;
     let json: Value = serde_json::from_str(&text)
         .map_err(|e| format!("{}: not JSON: {e}", manifest.display()))?;
     let mut out = Vec::new();
@@ -207,7 +209,8 @@ pub(super) fn endorsed(dir: &Path) -> Result<Vec<(String, Value)>, String> {
             continue;
         }
         let at = dir.join(subpath).join("exact.json");
-        let text = std::fs::read_to_string(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+        let text =
+            crate::observed_read_to_string(&at).map_err(|e| format!("{}: {e}", at.display()))?;
         let implementation: Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: not JSON: {e}", at.display()))?;
         if implementation["kind"] == "implementation" {

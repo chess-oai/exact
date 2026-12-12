@@ -597,6 +597,7 @@ int exact_js_harden(void *h, const uint8_t *harden, size_t harden_len, char **ou
         "__exact_foreign_steps",
         "__exact_calls_open",
         "__exact_call_id",
+        "__exact_sequence_advanced",
     };
     state->cached_fns.clear();
     state->cached_fns.reserve(sizeof(kCachedNames) / sizeof(kCachedNames[0]));

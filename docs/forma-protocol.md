@@ -634,7 +634,9 @@ tuple:
   pass it.
 - **A constant tuple** is `{modes, value, light, dark, srgb}`:
   - `modes` is `{axis: value}`;
-  - `value` is the folded CSS (`#rrggbbaa`, `light-dark(…)`, or a wide colour's serialization);
+  - `value` is the folded CSS (`#rrggbbaa`, `light-dark(…)`, a wide colour's serialization, or, for
+    a legacy colour whose 8-bit bytes are not its value, the function it was written in with each
+    component in its unit, *1.21*);
   - `light` and `dark` are each side's CSS, equal for a one-scheme colour;
   - `srgb` is `{light, dark}`, each side clipped to 8-bit sRGB `#rrggbbaa`, which is what a
     contrast ratio is taken on (*1.1*).

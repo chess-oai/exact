@@ -692,7 +692,6 @@ private class OneMap(
             val id = marker.tag as? String ?: return@setOnMarkerClickListener false
             if (id != currentSelected) {
                 log("map ${this.id}: selected $id")
-                props.put("selected", id)
                 applySelection(id, fromUser = true)
                 emit("change", id)
             }
@@ -702,7 +701,6 @@ private class OneMap(
         m.setOnMapClickListener {
             if (currentSelected.isNotEmpty()) {
                 log("map $id: selected none")
-                props.put("selected", "")
                 applySelection("", fromUser = true)
                 emit("change", "")
             }
@@ -964,7 +962,10 @@ private class OneMap(
             }.build()
         ) else null
         if (update != null) if (animate) m.animateCamera(update) else m.moveCamera(update)
-        val selected = next.optString("selected")
+        val authoredSelected = if (next.isNull("selected")) null else next.optString("selected")
+        val prevAuthoredSelected = if (props.isNull("selected")) null else props.optString("selected")
+        val selectedChanged = first || authoredSelected != prevAuthoredSelected
+        val nextSelected = authoredSelected ?: ""
         val assetMemo = HashMap<String, File?>()
         val markersChanged = changed("markers")
         if (markersChanged) {
@@ -974,6 +975,8 @@ private class OneMap(
                 nextSpecs.remove(spec.id)
                 nextSpecs[spec.id] = spec
             }
+            val desiredSelected = if (selectedChanged) nextSelected else currentSelected
+            val targetSelected = if (desiredSelected in nextSpecs || nextSelected.isNotEmpty()) desiredSelected else ""
             val removed = markers.keys.filter { it !in nextSpecs }
             for (id in removed) {
                 markers.remove(id)?.remove()
@@ -984,7 +987,7 @@ private class OneMap(
             specs.putAll(nextSpecs)
             val config = view.resources.configuration
             for (spec in nextSpecs.values) {
-                val isSelected = spec.id == selected
+                val isSelected = spec.id == targetSelected
                 val targetZ = MarkerImageStyle.effectiveZIndex(spec.zIndex, isSelected)
                 val oldSpec = oldSpecs[spec.id]
                 val existing = markers[spec.id]
@@ -1021,13 +1024,13 @@ private class OneMap(
                     }
                 }
             }
-            currentSelected = selected
-        } else if (changed("selected")) {
-            applySelection(selected, fromUser = false, assetMemo = assetMemo)
+            currentSelected = targetSelected
+        } else if (selectedChanged) {
+            applySelection(nextSelected, fromUser = false, assetMemo = assetMemo)
         }
-        if (changed("selected") || markersChanged) {
+        if (selectedChanged || markersChanged) {
             markers.forEach { (id, marker) ->
-                if (id == selected && !specs[id]?.title.isNullOrEmpty()) marker.showInfoWindow()
+                if (id == currentSelected && !specs[id]?.title.isNullOrEmpty()) marker.showInfoWindow()
                 else marker.hideInfoWindow()
             }
         }

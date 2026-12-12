@@ -163,13 +163,15 @@ final class ClickFocusMacTests: XCTestCase {
                 heard.append("blur")
                 p.apply(wireBatch([["op": "destroy", "id": 20], ["op": "destroy", "id": 2]]))
             }
-            p.onFocusEvent = { at, kind, target, related in
-                heard.append("\(at):\(kind):\(target):\(related ?? "-")")
+            p.onFocusEvent = { at, kind, target, related, within in
+                heard.append("\(at):\(kind):\(target):\(related ?? "-"):\(within)")
                 if at == 20 { outgoing.fulfill() }
             }
             XCTAssertTrue(window.makeFirstResponder(moving ? try XCTUnwrap(p.views[4]) : nil))
             wait(for: [outgoing], timeout: 5)
-            XCTAssertEqual(heard, moving ? ["blur", "20:focusout:field:custom", "1:focusin:custom:field"] : ["blur", "20:focusout:field:-"])
+            // The field the blur removed is inside nothing by the time focusin reaches the root (#2782).
+            XCTAssertEqual(heard, moving ? ["blur", "20:focusout:field:custom:false", "1:focusin:custom:field:false"]
+                                         : ["blur", "20:focusout:field:-:false"])
             XCTAssertNil(p.views[20])
         }
     }
@@ -178,7 +180,7 @@ final class ClickFocusMacTests: XCTestCase {
         let p = fixture()
         _ = try edit(p)
         var heard: [String] = []
-        p.onFocusEvent = { _, kind, target, related in heard.append("\(kind):\(target):\(related ?? "-")") }
+        p.onFocusEvent = { _, kind, target, related, _ in heard.append("\(kind):\(target):\(related ?? "-")") }
         p.apply(wireBatch([["op": "props", "id": 2, "set": ["id": "renamed"]]]))
         XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(p.views[4])))
         XCTAssertEqual(heard, ["focusout:renamed:custom", "focusin:custom:renamed"])
@@ -187,18 +189,20 @@ final class ClickFocusMacTests: XCTestCase {
     func testPassiveAncestorHearsFocusMoveBetweenChildren() throws {
         let p = fixture()
         var heard: [String] = []
-        p.onFocusEvent = { at, kind, target, related in
-            heard.append("\(at):\(kind):\(target):\(related ?? "-")")
+        p.onFocusEvent = { at, kind, target, related, within in
+            heard.append("\(at):\(kind):\(target):\(related ?? "-"):\(within)")
         }
         XCTAssertFalse(try XCTUnwrap(p.views[1]).acceptsFirstResponder)
         XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(p.views[4])))
         XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(p.views[6])))
-        XCTAssertEqual(heard, ["1:focusout:field:custom", "1:focusin:custom:field", "1:focusout:custom:keys", "1:focusin:keys:custom"])
+        // A move between two of its children stays within it (#2782).
+        XCTAssertEqual(heard, ["1:focusout:field:custom:true", "1:focusin:custom:field:true",
+                               "1:focusout:custom:keys:true", "1:focusin:keys:custom:true"])
         XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(p.views[4])))
         heard.removeAll()
         p.apply(wireBatch([["op": "children", "id": 1, "ids": [2, 3, 5, 6, 7, 8, 10, 12]], ["op": "destroy", "id": 4]]))
         RunLoop.main.run(until: Date().addingTimeInterval(0.02))
-        XCTAssertEqual(heard, ["1:focusout:custom:-"])
+        XCTAssertEqual(heard, ["1:focusout:custom:-:false"])
     }
 
     func testAClickOnAButtonAPressableOrTheGroundLeavesTheFieldItsEditor() throws {

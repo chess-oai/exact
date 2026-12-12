@@ -737,6 +737,7 @@ fn a_walk_presses_the_keys_its_key_handlers_hold() {
         path: None,
         stored: false,
         prerendered: false,
+        web_host: false,
         launch: Default::default(),
         answers: Vec::new(),
     };
@@ -1150,6 +1151,7 @@ component Child
         path: None,
         stored: false,
         prerendered: false,
+        web_host: false,
         launch: Default::default(),
         answers: Vec::new(),
     };
@@ -1223,5 +1225,275 @@ component Child
         !steps[2].iter().any(|l| l == "untraced configuration moved"),
         "step 1 commands must not leak into step 2's prior snapshot: {:?}",
         steps[2]
+    );
+}
+
+#[test]
+fn web_host_follows_revisited_link_without_popping_and_keeps_prefer_platform() {
+    let source = "\
+routes nav
+  home \"/\" render=build
+  other \"/other\" render=build
+
+shape Page
+  platform: string
+
+component App
+  resource page = exactPage() as shape Page
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main
+      text `${depth(nav)}` testId=\"depth\"
+      text page.platform testId=\"os\"
+      if top(nav).name == \"other\"
+        link href=\"/\" press=follow(\"/\") testId=\"to-home\"
+          text \"Home\"
+      else
+        link href=\"/other\" press=follow(\"/other\") testId=\"to-other\"
+          text \"Other\"
+
+test \"revisit\"
+  prefer platform macos
+  tap \"to-other\"
+  tap \"to-home\"
+";
+    let parsed = contract_syntax::parse(source).unwrap();
+    let test = &parsed.tests[0];
+    let plan = contract::compile(source).unwrap();
+
+    let native =
+        script::test_case_for_host("app.contract", source, None, test, Some(&plan), false).unwrap();
+    let (native_lines, _) = observe::run(
+        plan.clone(),
+        Oracle::for_case(&plan, &native.case),
+        &native.case.events,
+    );
+    let native_last = crate::chunks(&native_lines).pop().unwrap();
+    assert!(
+        native_last.contains(&"view \"depth\" \"1\"".to_string()),
+        "native go pops back to the earlier visit: {native_last:?}"
+    );
+    assert!(
+        native_last.contains(&"view \"os\" \"macos\"".to_string()),
+        "{native_last:?}"
+    );
+
+    let web =
+        script::test_case_for_host("app.contract", source, None, test, Some(&plan), true).unwrap();
+    let (web_lines, _) = observe::run(
+        plan.clone(),
+        Oracle::for_case(&plan, &web.case),
+        &web.case.events,
+    );
+    let web_last = crate::chunks(&web_lines).pop().unwrap();
+    assert!(
+        web_last.contains(&"view \"depth\" \"3\"".to_string()),
+        "web go follows with a new visit (LLP 1115.000 D4.3): {web_last:?}"
+    );
+    assert!(
+        web_last.contains(&"view \"os\" \"macos\"".to_string()),
+        "prefer platform keeps exactPage().platform under Platform::Web: {web_last:?}"
+    );
+}
+
+#[test]
+fn poisoned_answer_source_records_reason_after_ran_source_line() {
+    let source = r#"shape Window
+  open: bool
+  rowEstimate: number
+component App
+  resource win = readWindow() as shape Window else empty(open=false, rowEstimate=40)
+  view
+    column testId="root"
+      if win.open
+        list virtualized=true estimated-item-height=win.rowEstimate height=200 testId="rows"
+          for x in [1, 2] key=x
+            text `${x}`
+
+test "bad-estimate"
+  answer source readWindow with { "open": false, "rowEstimate": 40 }
+  expect tree has "root"
+  answer source readWindow with { "open": true, "rowEstimate": 0 }
+"#;
+    let s = script::scripted("bad-estimate", source, None)
+        .unwrap()
+        .remove(0);
+    let plan = compile(&s.case).unwrap();
+    let (lines, _) = observe::run(
+        plan.clone(),
+        Oracle::for_case(&plan, &s.case),
+        &s.case.events,
+    );
+    let at = lines
+        .iter()
+        .position(|l| l == "ran source readWindow poisoned")
+        .unwrap_or_else(|| panic!("expected ran source line: {lines:?}"));
+    let reason = lines
+        .get(at + 1)
+        .and_then(|l| l.strip_prefix("# "))
+        .unwrap_or_else(|| panic!("expected reason line after ran source: {lines:?}"));
+    assert!(
+        reason.contains("estimated item height must be positive and finite"),
+        "{lines:?}"
+    );
+    let mut census = crate::census::Census::default();
+    let findings = census.observe(&lines);
+    assert_eq!(
+        census.classes.get("unclassified").copied().unwrap_or(0),
+        0,
+        "{:?}",
+        census.classes
+    );
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].line, "ran source readWindow poisoned");
+    assert_eq!(findings[0].reason, reason);
+}
+
+#[test]
+fn before_input_counts_a_refused_queued_next_ending_its_send_as_one_firing() {
+    // At `t = 1`, `stopClock` stops `clock +1` on a refused queued ask, leaving
+    // all remaining `t = 1` tasks due when `tap "noop"` enters `before_input`:
+    //   1. `q1` (`arm1` + `saved1` refused `next` ending its send = 2 firings)
+    //   2. `before_last` `bump` timers (`count` root + `Batch` owned tasks)
+    //   3. `Last` (`arm2` + `saved2` refused `next` ending its send = 2 firings)
+    //   4. `Final` (1 `bump` timer = 1 firing)
+    // Total firings in `before_input` = `before_last + 5`.
+    // When `before_last == TIMER_FIRE_LIMIT - 5` (total 4,096), `before_input`
+    // stands at 4,095 after `saved2` (old double-counting stood at 4,097 and
+    // hit `TimerFireLimit` before `Final` could run).
+    let source = |before_last: usize| {
+        let batches = before_last / 64;
+        let rem = before_last % 64;
+        let mut root_extra = String::new();
+        for i in 0..rem {
+            root_extra.push_str(&format!("  task r{i} mount\n    after(1, bump)\n"));
+        }
+        let mut batch_uses = String::new();
+        for _ in 0..batches {
+            batch_uses.push_str("      Batch(onTick=bump)\n");
+        }
+        let mut batch_tasks = String::new();
+        for i in 0..64 {
+            batch_tasks.push_str(&format!("  task b{i} mount\n    after(1, tick)\n"));
+        }
+        format!(
+            r#"component App
+  mutation stopQ as shape number queue
+  mutation saved1 as shape number queue
+  mutation saved2 as shape number queue
+  state count = 0
+  action stop
+    send stopQ = stopSend(1)
+    send stopQ = stopSend(0 / 0)
+  action arm1
+    send saved1 = save1(1)
+    send saved1 = save1(0 / 0)
+  action arm2
+    send saved2 = save2(1)
+    send saved2 = save2(0 / 0)
+  action bump
+    count = count + 1
+  action noop
+    count = count
+  task stopClock mount
+    after(1, stop)
+  task q1 mount
+    after(1, arm1)
+{root_extra}  view
+    column
+{batch_uses}      Last(onArm=arm2)
+      Final(onTick=bump)
+      button "Noop" press=noop testId="noop"
+      text `${{count}} ${{pending(saved1)}} ${{pending(saved2)}}` testId="out"
+
+component Batch
+  props
+    onTick: action
+  action tick
+    onTick()
+{batch_tasks}  view
+    text ""
+
+component Last
+  props
+    onArm: action
+  action go
+    onArm()
+  task q2 mount
+    after(1, go)
+  view
+    text ""
+
+component Final
+  props
+    onTick: action
+  action tick
+    onTick()
+  task lastTick mount
+    after(1, tick)
+  view
+    text ""
+
+test "queued-next-limit"
+  clock +1
+  tap "noop"
+"#
+        )
+    };
+    let run_to = |before_last: usize| {
+        let src = source(before_last);
+        let s = script::scripted(&format!("queued-next-limit-{before_last}"), &src, None)
+            .unwrap()
+            .remove(0);
+        let plan = compile(&s.case).unwrap();
+        let events = [
+            crate::script::Event::Clock(1.0),
+            crate::script::Event::Tap("noop".into()),
+        ];
+        let (lines, _) = observe::run(plan.clone(), Oracle::for_case(&plan, &s.case), &events);
+        lines
+    };
+
+    // Total 4,096 firings (including 2 refused `next`s that commit `a refused queued send`).
+    let at_limit = run_to(exact_runner::TIMER_FIRE_LIMIT - 5);
+    let due_at_limit = crate::chunks(&at_limit)
+        .into_iter()
+        .find(|c| c.first().map(String::as_str) == Some("== due"))
+        .unwrap_or_else(|| panic!("expected `== due` block: {at_limit:#?}"));
+    assert!(
+        due_at_limit.iter().any(|l| l == "ran queue saved1 refused"),
+        "{due_at_limit:?}"
+    );
+    assert!(
+        due_at_limit.iter().any(|l| l == "ran queue saved2 refused"),
+        "{due_at_limit:?}"
+    );
+    assert!(
+        due_at_limit.iter().any(|l| l == observe::OMITTED_COMMIT),
+        "ending a refused send still emits an omitted commit receipt: {due_at_limit:?}"
+    );
+    assert!(
+        !due_at_limit.iter().any(|l| l.contains("TimerFireLimit")),
+        "4,096 total firings must not hit TimerFireLimit: {due_at_limit:?}"
+    );
+    let after_at_limit = crate::chunks(&at_limit).pop().unwrap();
+    assert!(
+        after_at_limit.contains(&format!(
+            "view \"out\" \"{} false false\"",
+            exact_runner::TIMER_FIRE_LIMIT - 4
+        )),
+        "{after_at_limit:?}"
+    );
+
+    // Total 4,097 firings: after 4,096 firings `Final` is still due and hits TimerFireLimit.
+    let over_limit = run_to(exact_runner::TIMER_FIRE_LIMIT - 4);
+    let due_over_limit = crate::chunks(&over_limit)
+        .into_iter()
+        .find(|c| c.first().map(String::as_str) == Some("== due"))
+        .unwrap_or_else(|| panic!("expected `== due` block: {over_limit:#?}"));
+    assert!(
+        due_over_limit.iter().any(|l| l.contains("TimerFireLimit")),
+        "4,097th due firing must hit TimerFireLimit: {due_over_limit:?}"
     );
 }

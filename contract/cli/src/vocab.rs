@@ -45,10 +45,11 @@ pub fn run(args: &[String]) -> ExitCode {
             }
             "--json" => json = true,
             "--all" => all = true,
-            // Vendor-prefixed names and host custom properties also begin with hyphens.
+            // Vendor-prefixed names, host custom properties, and `--`-prefixed concepts also begin with hyphens.
             _ if !arg.starts_with('-')
                 || (arg.len() > 2 && !arg.starts_with("--"))
-                || arg.starts_with(HOST_PREFIX) =>
+                || arg.starts_with(HOST_PREFIX)
+                || concepts::concept(arg).is_some() =>
             {
                 names.push(arg.as_str())
             }
@@ -194,19 +195,6 @@ struct Event {
     handlers: Vec<(&'static str, String)>,
 }
 
-/// The records a handler hands by the control it is on, which
-/// `event_record` (one record a handler) does not say: the type checker's
-/// `payload` and `edits_text` rules.
-const CONTROL_RECORDS: &[(&str, &str, &str)] = &[
-    ("InputEvent", "select", "`select=act` on a text field calls `action act(event: InputEvent)`"),
-    ("InputEvent", "selectionchange", "`selectionchange=act` on a text field or textarea hands its action the `InputEvent` as an optional last parameter"),
-    ("MarkdownSelection", "select", "`select=act` on the Markdown editor calls `action act(selection: MarkdownSelection)`; its `atom` is the selected atom's source"),
-    ("FrameNavigation", "navigate", "`navigate=act` on an `iframe` calls `action act`, or `action act(event: FrameNavigation)` for its `FrameNavigation` (LLP 1020.002 D2)"),
-    ("Picked", "change", "`change=act` on `input type=\"file\"` calls `action act(files: Picked[])` (LLP 1069.002)"),
-    ("Picked", "drop", "`drop=act` hands `DragEvent.files` as `Picked[]`: `path` is a `doc:` handle, `name` is its last segment, `size` is the bytes (0 and `type` `\"\"` for a folder), and `width`, `height` and `duration` are `none` (LLP 1094.001 D1)"),
-    ("Picked", "paste", "`paste=act` hands `ClipboardEvent.files` as `Picked[]`: `path` is a `doc:` handle and `width`, `height` and `duration` are `none` (LLP 1069.010)"),
-];
-
 fn event(name: &str) -> Option<Event> {
     let mut handlers: Vec<(&'static str, String)> = vocab::attrs()
         .into_iter()
@@ -223,7 +211,7 @@ fn event(name: &str) -> Option<Event> {
         })
         .collect();
     handlers.extend(
-        CONTROL_RECORDS
+        notes::CONTROL_RECORDS
             .iter()
             .filter(|(record, _, _)| *record == name)
             .map(|(_, h, calls)| (*h, calls.to_string())),
@@ -512,7 +500,7 @@ fn one_text(name: &str, shown: &mut Shown) -> bool {
             println!("  on a sheet route (`navigationPresentation=\"modal\"`), the word of its `navigationDetent` the sheet opens at: `navigationDetent=\"medium large\" navigationInitialDetent=\"large\"` opens tall with a half-height stop below, React Navigation's `sheetInitialDetentIndex`. Unsaid or empty (as `navigationDetent=\"\"` is), the sheet opens at its first, the shortest, as UIKit does. It is read when the sheet's detents are set (when it opens, and when `navigationDetent` changes), so a change to it alone leaves the sheet where it is. Off a route, or as a literal that is not one of the route's words, it is refused; a bound one that names none of the detents iOS kept is journaled (`logs`), and the sheet opens at its first. UIKit's `selectedDetentIdentifier`; hosts whose sheets have one height ignore it");
         }
         if name == "navigationHistory" {
-            println!("  on the navigation root (LLP 1115.000 D5.5), the ways through history it offers now: \"back forward\", the default, offers each wherever the router has somewhere to go; \"back\", \"forward\" or \"none\" withholds the rest. Bind it when the app's own Back and Forward go less far than its router's visits (a palette open over the page, a history it caps, a visit it will not return to). On macOS a way withheld is no two-finger swipe AppKit tracks (so no `historyswipe`), no three-finger swipe, no Go ▸ Back or Forward and no mouse side button; with Back withheld the toolbar's Back is disabled. The web's Back and Forward are the browser's, and other hosts ignore it");
+            println!("  on the navigation root (LLP 1115.000 D5.5), the ways through history it offers now: \"back forward\", the default, offers each wherever the router has somewhere to go; \"back\", \"forward\" or \"none\" withholds the rest. Bind it when the app's own Back and Forward go less far than its router's visits (a palette open over the page, a history it caps, a visit it will not return to). On macOS a way withheld is no two-finger swipe AppKit tracks (so no `historyswipe`), no three-finger swipe, no Go ▸ Back or Forward and no mouse side button; with Back withheld and no Forward ahead, the stack installs no toolbar and adds no Back chevron, while \"forward\" with a visit ahead shows the back/forward group with Back disabled. The web's Back and Forward are the browser's, and other hosts ignore it");
         }
         if name == "-exact-return-presses" {
             println!("  on a container (LLP 1115.000 D7.3). On the Mac, Return presses no focused button: it is a dialog's default button's, as in AppKit, and Space presses the focused one. \"descendants\" asks for Chromium's keys under this node: Return presses the focused button or pressable as Space does, before a dialog's default button, as a focused `<button>` takes Enter on the web. For an app that copies a web app's keys (a port of an Electron app); \"none\", the default, keeps AppKit's rule. The web already presses a focused button on Enter, and other hosts ignore it");
@@ -857,17 +845,17 @@ const NOTIFICATIONS: &str = "a name of the standard module `@exact/notifications
 /// A host command: an action statement, never a value.
 fn command_text(name: &str) -> String {
     let what = match name {
-        "preventDefault" => "; `preventDefault()` cancels the default action of the event that ran this action (a key, a wheel scroll, `beforeinput`, `pointerdown` focus/selection, `contextmenu`'s browser menu, `beforeunload`, clipboard, or a `dialog`'s `cancel`). On a `dialog`'s `cancel` (web JS target; other hosts are stated as each is built), a synchronous call keeps the dialog open while the browser's `cancel` event is cancelable: HTML's close-watcher rule makes Escape cancelable once per user activation, so a second Escape with no click or key between still closes the dialog, whereas a backdrop press under `closedby=\"any\"` is always cancelable. `close(id)` and `command=\"close\"` fire no `cancel`; `close` still fires whenever the dialog closes, so reset there what `cancel` set (LLP 1021 §4)",
+        "preventDefault" => "; `preventDefault()` cancels the default action of the event that ran this action (a key, a wheel scroll, `beforeinput`, `pointerdown` focus/selection, `contextmenu`'s browser menu, `beforeunload`, clipboard, or a `dialog`'s `cancel`). On a `dialog`'s `cancel` (the web, macOS, iOS, tvOS, Linux, Windows and Android; not yet the terminal), a synchronous call keeps the dialog open when the close request is cancelable: on the web HTML's close-watcher rule makes Escape cancelable once per user activation, so a second Escape with no click or key between still closes the dialog, whereas a backdrop press under `closedby=\"any\"` is always cancelable; on Apple Escape, Command-period, tvOS Menu, a `closedby=\"any\"` backdrop press and an iOS sheet swipe ask `cancel` before dismissal (an alert-shaped `dialog` on iOS/tvOS whose `cancel` calls `preventDefault()` presents as a sheet rather than `UIAlertController`). `close(id)` and `command=\"close\"` fire no `cancel`; `close` still fires whenever the dialog closes, so reset there what `cancel` set (LLP 1021 §4)",
         "requestMIDIAccess" | "sendMIDI" => "; `sendMIDI` to an output that is not connected drops the message; to `\"\"`, no output, it reaches no device and `exactMIDI().sent` lists it, with no access needed (`contract vocab exactMIDI`); MIDI answers only under the grant `device.midi purpose.midi` (a line of app.ts's `export const grants`), whose second word is a strings key: `\"purpose.midi\": \"…\"` in strings/en.json, the text the person is shown when asked (apps/metronome)",
         "setRangeText" =>"; `setRangeText(id, text[, start, end[, selectionMode]])`: web/macOS/iOS/Linux plain text field replacement, and on web/macOS/iOS the Markdown editor's, over its source; UTF-16 offsets, selectionMode preserve (default), select, start or end; one input (InputEvent.inputType insertReplacementText); no undo step on a plain field, one undo step each on the Markdown editor (LLP 1045 D1). Markdown on Linux, Windows, Android and terminal are not supported yet (LLP 1069.001)",
         "startTrace_EXPERIMENTAL" | "stopTrace_EXPERIMENTAL" => "; experimental: `startTrace_EXPERIMENTAL()` records each display-link callback from now, in any build; `stopTrace_EXPERIMENTAL()` ends the recording and puts its trace on the clipboard as JSON: on iOS each drag and glide of an element's scroller, a route's page or the document with an estimate of its hitch time ratio, and each late frame with what the main thread did in it; `stopTrace_EXPERIMENTAL(maxBytes)` copies it cut to that many bytes, the frames late the longest first, for a conversation that limits a message (a budget too small for its totals copies a note naming the size that fits them). Apple hosts (tvOS, with no clipboard, only saves the file); the web and Linux refuse it in the journal",
         "setMode" => "; `setMode(\"dark-style\", \"dim\")` sets one of the window's app modes, an axis of the app's design (`app.forma`) and one of its values; a subtree pins its own with `-exact-mode` (LLP 1121 D5)",
         "setPageZoom" => "; `setPageZoom(factor)` sets the window's page zoom, as View ▸ Zoom In does and Electron's `webContents.setZoomFactor`: CSS px per point, so the viewport, media queries, `px` and `rem` all follow (`setPageZoom(1)` is Actual Size). The Mac's own; iOS, Linux, Windows and the web refuse it in the journal (LLP 1021 §5.3.1)",
-        "requestFullscreen" => "; `requestFullscreen()` asks the session's window to fill its current monitor without a frame on Windows. Other hosts refuse bare entry in the journal. `requestFullscreen(id)` asks the video with that string id to take the screen where supported (LLP 1069.010, LLP 1042 §3)",
-        "exitFullscreen" => "; `exitFullscreen()` leaves the session's full-screen window on Windows and macOS, or the document's full screen on the web. Windows restores the window's previous frame and state. Read the confirmed mode from `exactViewport().displayMode` (LLP 1069.010, LLP 1039 D7)",
+        "requestFullscreen" => "; `requestFullscreen()` asks the session's window (or document root on the web) to enter full screen: on Windows a borderless frame over its current monitor, on macOS its own full-screen space (as ⌃⌘F gives it), on desktop Linux a borderless full-screen window via the compositor/WM, and on the web `document.documentElement.requestFullscreen()` (requiring user activation). Hidden or minimized windows, Mac windows AppKit keeps out of full screen (panels, or any window of an accessory app such as a drive's or menu-bar app), and iOS, tvOS, Android, headless and DRM hosts refuse bare entry in the journal. `requestFullscreen(id)` asks the video with that string id to take the screen where supported (LLP 1069.010, LLP 1042 §3)",
+        "exitFullscreen" => "; `exitFullscreen()` leaves the session's full-screen window on Windows, macOS and desktop Linux, or the document's full screen on the web. Windows restores the window's previous frame and state. Read the confirmed state from `exactViewport().fullscreen` (LLP 1069.010, LLP 1039 D7)",
         "setLocale" => "; `setLocale(\"de\")` makes the app's `t(…)` texts read the strings table that tag resolves to (the same lookup as the host's locale: `de-AT`, then `de`, then the base), with `lang`, `exactPage().lang` and `exactTime().resolvedLocale`; `dir` and `exactPage().dir` follow that table's script direction except where the host fixes its process direction at launch (such as macOS); `exactTime().locale` and `formatLocale` stay the device's. The choice is kept across launches and read before the first frame; `setLocale(\"\")` forgets it and follows the host's locale again. An app with strings tables only",
         "setRootFontSize" => "; `setRootFontSize(px)` sets CSS's `:root { font-size }`, the size every `rem` follows (px above 0), over the host's own; `setRootFontSize(\"125%\")` sets a percentage of the host's size that keeps following it (Dynamic Type, the browser's setting); `setRootFontSize(\"medium\")` hands it back (LLP 1069.000 D3, LLP 1121 D6)",
-        "scrollBy" => "; `scrollBy(x, y)` scrolls the document viewport (`Window.scrollBy`) and `scrollBy(id, x, y)` scrolls a named container (`Element.scrollBy`), in CSS pixels, clamped to its travel (zero travel moves zero). Both web targets (JS and wasm) and painted hosts (Linux, Android, Windows) run both. Terminal (no page scroller) and watchOS refuse `scrollBy(x, y)` at compile time (`lower-scroll-by-host`). iOS, macOS, tvOS and watchOS refuse it in `exact-bake` and at boot. The terminal also refuses it at boot. In a dev loop a save that adds `scrollBy(x, y)` reaches an Apple client, which refuses the plan by name at boot. `scrollBy(x, y)` neither follows nor releases a `scroll document` with `scrollFollowEnd` (LLP 1010 §6.5, LLP 1101.004 R3). Terminal runs `scrollBy(id, x, y)`",
+        "scrollBy" => "; `scrollBy(x, y)` scrolls the document viewport (`Window.scrollBy`) and `scrollBy(id, x, y)` scrolls a named container (`Element.scrollBy`), in CSS pixels, clamped to its travel (zero travel moves zero). Both web targets (JS and wasm), painted hosts (Linux, Android, Windows), and macOS, iOS and tvOS run both. Terminal (no page scroller) and watchOS refuse `scrollBy(x, y)` at compile time (`lower-scroll-by-host`); watchOS also refuses it in `exact-bake`, and the terminal refuses it at boot. On the web `scrollBy(x, y)` neither follows nor releases a `scroll document` with `scrollFollowEnd` (LLP 1010 §6.5, LLP 1101.004 R3). Terminal runs `scrollBy(id, x, y)`",
         _ => frames::command(name).or_else(|| window::command(name)).unwrap_or(""),
     };
     format!("host command, an action statement (docs/contract-grammar.md#host-commands){what}")
@@ -920,7 +908,7 @@ const LINE_HEIGHT: &str = "on iOS a text style's line height is the pitch UIKit 
 
 const SCALE: &str = "one or two factors, x then y, as CSS scale: `scale=\"1 0.5\"` keeps width and halves height; one value applies to both axes. Numbers and percentages work on rows and in keyframes, transitions and springs. `none` is `1 1`.";
 
-const TRANSLATE: &str = "one or two lengths, x then y, and an optional z length, as CSS's `translate`: each of x and y is px (unitless zero allowed), `rem`, a percentage of the box's own border box, or a `calc()` of them (`translate=\"calc(50% - 12px) 0\"`, `translate=\"calc(1rem - 4px) 0px\"`), and z is px, `rem`, or a `calc()` of them; `rem` resolves against the root font size and updates when it changes, and transitions interpolate the length and the percentage separately, as CSS does a `calc()`. Viewport, `em` and `env()` lengths are refused (and `@keyframes` takes px and percentages only)";
+const TRANSLATE: &str = "one or two lengths, x then y, and an optional z length, as CSS's `translate`: each of x and y is px (unitless zero allowed), `rem`, a viewport unit (`vw`, `vh`, `vmin`, `vmax`, `svw`, `svh`, `lvw`, `lvh`, `dvw`, `dvh`), a percentage of the box's own border box, or a `calc()` of px/`rem`/`%` or one viewport unit and `%` (`translate=\"calc(50% - 12px) 0\"`, `translate=\"calc(1rem - 4px) 0px\"`, `translate=\"0 calc(50svh - 25%)\"`), and z is px, `rem`, or a `calc()` of them; `rem` resolves against the root font size and viewport units against the viewport size, updating when either changes, and transitions interpolate the length and the percentage separately, as CSS does a `calc()`. Container (`cqw`..`cqmax`), `em` and `env()` lengths, and mixing a viewport unit with px, `rem` or another viewport unit are refused (`@keyframes` takes px and percentages only)";
 /// Charlie, 2026-11-10 (issues/20261021-scroll-drag-events-and-hit-slop.md).
 const HIT_SLOP: &str = "not CSS: how far past its box a pointer still reaches the node, one to four nonnegative lengths as `padding` takes them (React Native's `hitSlop`): `-exact-hit-slop=\"8px\"` on a 28px icon button takes a tap 8px outside it. Layout, paint and accessibility never see it, and `tap <target>` still aims at the box's middle. Where boxes overlap the front one takes the pointer, slop and all; an `overflow` other than `visible` on the node or an ancestor clips it. On the web a positioned pseudo-element is the slop: it reaches from the padding edge, so a border's width comes off it, and a node that says no `position` becomes `position: relative`. An `image`, `input` or other replaced element refuses it (`lower-hit-slop`): give the slop to the box or button that holds it";
 /// LLP 1057.001.000 D1–D4.
@@ -950,8 +938,8 @@ const APPEARANCE: &str = "Explicit none on a header or root tablist keeps the au
 
 /// Where an attribute is admitted, if not on every tag.
 fn only_on(name: &str) -> Option<&'static str> {
-    if name == "atoms" || name == "atomFaces" {
-        return Some("a `text` or `textarea` with `markup=\"markdown\"`: `atoms` lists the `atom` kinds it recognizes, `atomFaces` the app's `AtomFace(source, label, icon, title, color, backgroundColor, direction, ariaLabel)` records by each atom's source, a face's colours over its kind's, its direction over its line's and its `ariaLabel` over its label as the accessible name; web, macOS and iOS draw pills, Linux, Windows and Android the source (LLP 1045.000)");
+    if matches!(name, "atoms" | "atomFaces" | "atompress") {
+        return Some("a `text` or `textarea`: `atoms` lists the `atom` kinds it recognizes (default `role=\"button\"`, or `role=\"link\"`, or `role=\"none\"` for a display-only token read once inline with no button stop and no `atompress`), `atomFaces` supplies `AtomFace(source, label, icon, title, color, backgroundColor, direction, ariaLabel)` records by source, and `atompress` handles a press. On the web, macOS, iOS, and tvOS, omit `markup=\"markdown\"` for pills in literal text. With Markdown, web, macOS, iOS, and tvOS draw pills, and Linux, Windows, and Android show the source in the editor (LLP 1045.000)");
     }
     if name == "paragraphDirs" {
         return Some("a `textarea` with `markup=\"markdown\"`: one HTML `dir` word per source line (a Markdown paragraph broken over three source lines takes three), in order, which the web, macOS and iOS draw as that line's base direction; a line past the last word takes the last, so one word sets every line. A list is bound to what the app derives from the value: a literal says one word (`lower-paragraph-dirs-literal`). Words stay with their lines through edits until the app's next words, and a line an edit adds takes the word above it. A line without a word takes the field's `direction`; `auto` is the line's first strong letter outside its syntax and atoms. Linux, Windows and Android show the source as a plain field and ignore it (LLP 1045 D11)");
@@ -1074,6 +1062,10 @@ fn attr_json(name: &str, a: &AttrTarget) -> Value {
             if name == "navigate" {
                 doc["note"] = NAVIGATE.into();
             }
+            if name == "load" {
+                doc["note"] = notes::note(name).unwrap().into();
+                doc["image"] = json!({ "calls": notes::IMAGE_LOAD_CALLS, "params": [], "record": "ImageLoadEvent" });
+            }
             if name == "playing" {
                 doc["note"] = PLAYING.into();
             }
@@ -1145,6 +1137,9 @@ fn attr_json(name: &str, a: &AttrTarget) -> Value {
     }
     if matches!(name, "reachstart" | "reachend") {
         doc["note"] = vocab::collection_edge_refusal(name).into();
+    }
+    if name == "visiblerangechange" {
+        doc["note"] = notes::note(name).unwrap().into();
     }
     doc
 }

@@ -524,23 +524,9 @@ fn choice(node: &Node) -> Vec<(Option<&Expr>, &[Node])> {
 
 /// Every state a statement list assigns, through branches and calls.
 fn assigned(body: &[Stmt], out: &mut BTreeSet<String>) {
-    for s in body {
-        match s {
-            Stmt::Assign { target, .. } | Stmt::Forget { target, .. } => {
-                out.insert(target.clone());
-            }
-            Stmt::If {
-                then, otherwise, ..
-            } => {
-                assigned(then, out);
-                assigned(otherwise, out);
-            }
-            Stmt::Match { some, none, .. } => {
-                assigned(&some.1, out);
-                assigned(none, out);
-            }
-            Stmt::Call { body, .. } => assigned(body, out),
-            Stmt::Let { .. } | Stmt::Command { .. } | Stmt::Send { .. } | Stmt::Refresh { .. } => {}
+    for s in Stmt::walk(body) {
+        if let Stmt::Assign { target, .. } | Stmt::Forget { target, .. } = s {
+            out.insert(target.clone());
         }
     }
 }

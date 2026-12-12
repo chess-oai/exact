@@ -121,14 +121,6 @@ extension Presenter {
     /// `fastSeek(id, seconds)` and `load(id)` on the video or audio with that
     /// HTML `id`, as `focus(id)` names one.
     func mediaCommand(_ name: String, _ args: [Any]) {
-        if name == "requestFullscreen" && args.isEmpty {
-            #if os(macOS)
-            session?.log("requestFullscreen refused: not built on this host yet")
-            #else
-            session?.log("requestFullscreen refused: this host has no window")
-            #endif
-            return
-        }
         if name == "requestPictureInPicture" || name == "exitPictureInPicture" {
             guard let picture = MediaLink.pictureCommand else { return pictureUnlinked(name, args) }
             return picture(self, name, args)

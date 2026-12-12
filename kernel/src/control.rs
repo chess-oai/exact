@@ -536,6 +536,10 @@ pub struct PressFace {
     /// Its first `text` child's text, processed by its effective `white-space`
     /// style; none when empty.
     pub title: Option<String>,
+    /// Spoken title when an `aria-hidden` run makes what is spoken differ from
+    /// `title` (including `Some("")` when every word is `aria-hidden`). `None`
+    /// when identical to `title`.
+    pub spoken_title: Option<String>,
     /// The second text, the platform's semantic subtitle (LLP 1069.011.001 D3).
     pub subtitle: Option<String>,
     /// Axis and child order resolved to the platform's image placement.
@@ -820,6 +824,27 @@ impl Kernel {
             .collect()
     }
 
+    fn display_or_inert_hidden(&self, slot: u32, check_inert: bool, shown: &[ViewId]) -> bool {
+        let arena = self.arena();
+        let mut at = Some(slot);
+        for _ in 0..arena.live_count() {
+            let Some(s) = at else {
+                return false;
+            };
+            if arena.style(s).display == crate::Display::None
+                || (check_inert && arena.props(s).bool(PropId::Inert) == Some(true))
+            {
+                return true;
+            }
+            if shown.contains(&arena.local_id(s)) {
+                return false;
+            }
+            at = arena.parent(s);
+        }
+        debug_assert!(at.is_none(), "parent chain exceeded live node count");
+        at.is_some()
+    }
+
     pub(crate) fn hidden_in(
         &self,
         id: ViewId,
@@ -832,23 +857,34 @@ impl Kernel {
         {
             return Some(true);
         }
-        let mut at = Some(slot);
+        Some(self.display_or_inert_hidden(slot, check_inert, shown))
+    }
+
+    /// Effective `visibility` of `id`, reading active presented `visibility`
+    /// overrides from `presented` before falling back to computed/inherited
+    /// style rows (CSS Transitions 1 §7; CSS 2.2 §11.2).
+    pub fn effective_visibility(
+        &self,
+        id: ViewId,
+        presented: impl Fn(crate::NodeKey) -> Option<crate::Visibility>,
+    ) -> crate::Visibility {
+        let arena = self.arena();
+        let mut at = arena.slot_of(id);
         for _ in 0..arena.live_count() {
-            let Some(s) = at else {
-                return Some(false);
+            let Some(slot) = at else {
+                return crate::Visibility::Visible;
             };
-            if arena.style(s).display == crate::Display::None
-                || (check_inert && arena.props(s).bool(PropId::Inert) == Some(true))
-            {
-                return Some(true);
+            if let Some(v) = presented(arena.key(slot)) {
+                return v;
             }
-            if shown.contains(&arena.local_id(s)) {
-                return Some(false);
+            let style = arena.style(slot);
+            if style.mask.has(StyleId::Visibility) {
+                return style.visibility;
             }
-            at = arena.parent(s);
+            at = arena.parent(slot);
         }
         debug_assert!(at.is_none(), "parent chain exceeded live node count");
-        Some(at.is_some())
+        crate::Visibility::Visible
     }
 
     /// Whether `view` is rendered and reachable: computed `visibility: visible`,
@@ -863,10 +899,37 @@ impl Kernel {
         self.hidden_in(id, false, shown) == Some(true)
     }
 
+    /// [`Self::css_hidden`] reading active presented `visibility` overrides.
+    pub fn css_hidden_with(
+        &self,
+        id: ViewId,
+        shown: &[ViewId],
+        presented: impl Fn(crate::NodeKey) -> Option<crate::Visibility>,
+    ) -> bool {
+        let Some(slot) = self.arena().slot_of(id) else {
+            return false;
+        };
+        if self.effective_visibility(id, presented) != crate::Visibility::Visible {
+            return true;
+        }
+        self.display_or_inert_hidden(slot, false, shown)
+    }
+
     /// Whether `id` loses focus under HTML's focus fixup: CSS-hidden, or a
     /// disabled form control when `keep_disabled` is false (non-TV hosts).
     pub fn focus_lost(&self, id: ViewId, keep_disabled: bool, shown: &[ViewId]) -> bool {
-        if self.css_hidden(id, shown) {
+        self.focus_lost_with(id, keep_disabled, shown, |_| None)
+    }
+
+    /// [`Self::focus_lost`] reading active presented `visibility` overrides.
+    pub fn focus_lost_with(
+        &self,
+        id: ViewId,
+        keep_disabled: bool,
+        shown: &[ViewId],
+        presented: impl Fn(crate::NodeKey) -> Option<crate::Visibility>,
+    ) -> bool {
+        if self.css_hidden_with(id, shown, presented) {
             return true;
         }
         !keep_disabled
@@ -1231,8 +1294,9 @@ impl Kernel {
             .into_iter()
             .filter(|id| allowed(*id) && self.role_eligible(*id))
             .partition(|id| {
-                self.node(*id)
-                    .is_some_and(|n| n.props.bool(entry) == Some(true))
+                self.node(*id).is_some_and(|n| {
+                    n.props.bool(entry) == Some(true) || n.props.str(entry) == Some("true")
+                })
             });
         Some(stop(false, named.into_iter().chain(rest).collect()))
     }
@@ -1278,73 +1342,8 @@ impl Kernel {
     }
 }
 
-/// A textarea's API value has one LF for each CRLF or lone CR in its raw
-/// value. Selection, editing and layout use those same characters.
-pub fn textarea_value(value: &str) -> std::borrow::Cow<'_, str> {
-    if value.contains('\r') {
-        value.replace("\r\n", "\n").replace('\r', "\n").into()
-    } else {
-        value.into()
-    }
-}
-
-/// Whether an input's `type` is one whose value HTML holds as a line of text.
-pub fn is_text_input_type(props: &PropList) -> bool {
-    matches!(
-        props.str(PropId::Type).unwrap_or("text"),
-        "text" | "search" | "url" | "tel" | "email" | "password"
-    )
-}
-
-/// The value a text field shows when its binding supplies its text: its
-/// [`field_value`].
-pub fn bound_field_value(props: &PropList) -> std::borrow::Cow<'_, str> {
-    field_value(props, props.str(PropId::Value).unwrap_or(""))
-}
-
-/// `value` as a field holds it: a textarea's API value, and a text input's
-/// value without U+000A and U+000D, as HTML's [value sanitization algorithm]
-/// strips them. A number field holds its value as written. The result
-/// borrows `value` where the field holds it as written, so an owned one
-/// differs from it.
-///
-/// [value sanitization algorithm]: https://html.spec.whatwg.org/multipage/input.html#value-sanitization-algorithm
-pub fn field_value<'a>(props: &PropList, value: &'a str) -> std::borrow::Cow<'a, str> {
-    if props.str(PropId::SemanticTag) == Some("textarea") {
-        textarea_value(value)
-    } else if is_text_input_type(props) && value.contains(['\n', '\r']) {
-        value.replace(['\n', '\r'], "").into()
-    } else {
-        value.into()
-    }
-}
-
-/// HTML's maxlength applies to text field types and textarea, not number or controls.
-pub fn text_maxlength(props: &crate::PropList) -> Option<usize> {
-    if props.str(PropId::SemanticTag) != Some("textarea") && !is_text_input_type(props) {
-        return None;
-    }
-    props
-        .get(PropId::Maxlength)
-        .and_then(crate::PropValue::as_int)
-        .and_then(|n| usize::try_from(n).ok())
-}
-
-/// A user-entered replacement truncated on a scalar boundary to the HTML UTF-16 limit.
-/// Authored value updates never call this; they may be longer than maxlength.
-pub fn limit_text<'a>(props: &crate::PropList, text: &'a str) -> &'a str {
-    let Some(limit) = text_maxlength(props) else {
-        return text;
-    };
-    let mut length = 0;
-    for (index, scalar) in text.char_indices() {
-        length += scalar.len_utf16();
-        if length > limit {
-            return &text[..index];
-        }
-    }
-    text
-}
+mod fields;
+pub use fields::*;
 
 #[cfg(test)]
 mod tests;

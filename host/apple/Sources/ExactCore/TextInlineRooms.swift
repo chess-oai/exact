@@ -30,20 +30,23 @@ package final class InlineRoomRun: NSObject, @unchecked Sendable {
     package let end: CGFloat
     package let rtl: Bool
     package let left: CGFloat
+    package let startAt: Int
     package let clone: InlineCloneEdges
     package let sourceLength: Int
     package init(index: Int, range: NSRange, start: CGFloat, end: CGFloat, rtl: Bool, left: CGFloat = 0,
-                 clone: InlineCloneEdges = InlineCloneEdges(), sourceLength: Int = 0) {
+                 startAt: Int? = nil, clone: InlineCloneEdges = InlineCloneEdges(), sourceLength: Int = 0) {
         self.index = index; self.range = range; self.start = start; self.end = end; self.rtl = rtl; self.left = left
+        self.startAt = startAt ?? range.location
         self.clone = clone; self.sourceLength = sourceLength
     }
-    func with(left: CGFloat) -> InlineRoomRun {
-        InlineRoomRun(index: index, range: range, start: start, end: end, rtl: rtl, left: left, clone: clone, sourceLength: sourceLength)
+    func with(left: CGFloat? = nil, startAt: Int? = nil) -> InlineRoomRun {
+        InlineRoomRun(index: index, range: range, start: start, end: end, rtl: rtl,
+                      left: left ?? self.left, startAt: startAt ?? self.startAt, clone: clone, sourceLength: sourceLength)
     }
     override package func isEqual(_ object: Any?) -> Bool {
         guard let other = object as? InlineRoomRun else { return false }
         return index == other.index && range == other.range && start == other.start && end == other.end
-            && rtl == other.rtl && left == other.left && clone == other.clone && sourceLength == other.sourceLength
+            && rtl == other.rtl && left == other.left && startAt == other.startAt && clone == other.clone && sourceLength == other.sourceLength
     }
     override package var hash: Int { index }
 }
@@ -139,8 +142,8 @@ extension TextEngine {
             }
         }
         for run in runs.values.sorted(by: { $0.index < $1.index }) {
-            if run.start != 0, run.range.location >= range.location, run.range.location < lineEnd {
-                place(run, kind: .start, width: run.start, anchor: run.range.location, inset: run.range.location == range.location)
+            if run.start != 0, run.startAt >= range.location, run.startAt < lineEnd {
+                place(run, kind: .start, width: run.start, anchor: run.startAt, inset: run.startAt == range.location)
             }
             if run.end != 0, NSMaxRange(run.range) > range.location, NSMaxRange(run.range) <= lineEnd {
                 place(run, kind: .end, width: run.end, anchor: NSMaxRange(run.range) - 1, inset: false)
@@ -189,14 +192,17 @@ extension TextEngine {
     /// it draws them (`placedRooms`) rather than in logical order. The
     /// source's prefix keeps every UTF-16 index where it was; a soft hyphen
     /// that ends the line is ink, as `inkedSoftHyphen` made it.
-    package static func placingRooms(_ line: CTLine, source: NSAttributedString, range: CFRange) -> CTLine {
+    package static func placingRooms(_ line: CTLine, source: NSAttributedString, range: CFRange,
+                                     insets: LineInsets? = nil) -> CTLine {
         let end = range.location + range.length
         guard range.length > 0, end <= source.length else { return line }
+        let movedOut = insets?.movedSpaceStart(endingAt: end, from: range.location)
+        let movedIn = insets?.movedSpaceStart(startingAt: range.location)
         var any = false
         source.enumerateAttribute(.exactRoomRun, in: NSRange(location: range.location, length: range.length)) { value, _, stop in
             if value != nil { any = true; stop.pointee = true }
         }
-        guard any else { return line }
+        guard any || movedOut != nil || movedIn != nil else { return line }
         // Each room the line draws elsewhere than its logical kern (or adds for
         // a cloned break): `from` is nil for a dynamic cloned end room.
         var moves: [(from: Int?, to: Int?, room: PlacedRoom)] = []
@@ -208,7 +214,15 @@ extension TextEngine {
                 if placed.kernAt != from { moves.append((from, placed.kernAt, placed)) }
             }
         }
-        guard !moves.isEmpty else { return line }
+        var shiftedRuns: [Int: InlineRoomRun] = [:]
+        if let movedIn {
+            source.enumerateAttribute(.exactRoomRun, in: NSRange(location: range.location, length: range.length)) { value, _, _ in
+                if let run = value as? InlineRoomRun, run.start != 0, run.range.location == movedIn.offset {
+                    shiftedRuns[run.index] = run
+                }
+            }
+        }
+        guard !moves.isEmpty || movedOut != nil || !shiftedRuns.isEmpty else { return line }
         let prefix = NSMutableAttributedString(attributedString: source.attributedSubstring(from: NSRange(location: 0, length: end)))
         let text = prefix.string as NSString
         func add(_ amount: CGFloat, at index: Int) {
@@ -225,6 +239,14 @@ extension TextEngine {
             if let to = move.to { add(move.room.width, at: to) } else {
                 left[move.room.run.index, default: (move.room.run, 0)].1 += move.room.width
             }
+        }
+        if let movedOut, movedOut.offset > 0 {
+            add(-movedOut.room, at: movedOut.offset - 1)
+        }
+        for (index, run) in shiftedRuns {
+            let extraLeft = left.removeValue(forKey: index)?.1 ?? 0
+            let updated = run.with(left: extraLeft, startAt: range.location)
+            prefix.addAttribute(.exactRoomRun, value: updated, range: NSIntersectionRange(run.range, NSRange(location: 0, length: end)))
         }
         for (run, width) in left.values {
             prefix.addAttribute(.exactRoomRun, value: run.with(left: width), range: NSIntersectionRange(run.range, NSRange(location: 0, length: end)))

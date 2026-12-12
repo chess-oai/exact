@@ -371,7 +371,9 @@ const bars = withLook(readFileSync(resolve(WEB, 'index.html'), 'utf8')).match(/<
   ].map(([id, how, mark, flow, before, after]) => `<div navigationKey="${id}" id="${id}"${how ? ` navigationPresentation="${how}"` : ''} style="display:flex;flex-direction:column">
     <header style="display:flex;align-items:center;padding:8px 16px;${flow}" ${mark}>${before.replace('<button', '<button style="flex:none;width:60px"')}<h2 id="${id}-title">Create an event</h2>${after.replace('<button', '<button style="flex:none;width:60px"')}</header><div style="height:100px"><input id="${id}-field" aria-label="Field"></div></div>`).join('\n  ')}
 </div>
-<script>
+<script type="module">
+  import { syncDialogFrame } from './navigation.js';
+  for (const el of document.querySelectorAll('[navigationKey]')) syncDialogFrame(el);
   // Where each part is in the route: a title by its words, which its padding moves, a button by its box.
   window.place = id => {
     const r = document.getElementById(id).getBoundingClientRect(), range = document.createRange();
@@ -479,10 +481,12 @@ const clear = page.match(/^<style>[\s\S]*?<\/style>/)[0] + `
   </main>
 </div>
 <script type="module">
-  import { navigation } from './navigation.js';
+  import { navigation, treeWatch } from './navigation.js';
   const root = document.getElementById('exact-root');
   navigation.connect(root, () => false, () => {});
   window.project = () => navigation.project(root, () => {});
+  // The generation of the host's tree (navigation/watch.js), which the passes after a commit compare.
+  window.generation = () => treeWatch(root).generation();
   window.look = () => {
     const header = document.querySelector('#photo > header'), style = getComputedStyle(header), top = document.getElementById('photo').getBoundingClientRect().top;
     return { ground: style.backgroundColor, line: style.borderBottomColor, header: header.getBoundingClientRect().height, content: document.getElementById('scroller').getBoundingClientRect().top - top, below: document.getElementById('below').getBoundingClientRect().top - top };
@@ -491,6 +495,88 @@ const clear = page.match(/^<style>[\s\S]*?<\/style>/)[0] + `
   project();
   window.ready = true;
 </script>`;
+
+// The focus's arrival and picture discovery skip a commit whose tree is as the last one left it (#3718), and every
+// commit projects. Measuring a clear bar in the frame after a projection writes what its route and header already
+// have, which changes nothing.
+check('a clear bar measured after each projection leaves the tree as it was', () => inChrome(async (evaluate) => {
+  expect(await evaluate(`(async () => {
+    const frames = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    for (let i = 0; i < 2; i++) { project(); await frames(); }
+    const at = generation();
+    for (let i = 0; i < 5; i++) { project(); await frames(); }
+    return [generation() - at, document.querySelector('#photo > header').getAttribute('data-exact-clear')];
+  })()`)).toEqual([0, '']);
+}, clear), 60000);
+
+// A root whose tabs share a Back control in no route, after a pushed route that carries the control's id itself, and
+// a form among the root's own elements whose controls shadow the form's `children` and `getAttribute`.
+const shared = page.match(/^<style>[\s\S]*?<\/style>/)[0] + `
+<div id="exact-root">
+  <main id="nav" navigationKey="2" navigationBack="back" style="display:block">
+    <form id="form"><input name="children"><input name="getAttribute"></form>
+    <div role="tabpanel" id="p1">
+      <div navigationKey="1" data-exact-visit="1" id="r1"><header><h1>Chats</h1></header></div>
+      <section navigationKey="2" data-exact-visit="2" id="back"><header><h2>Chat</h2></header><p>Body</p></section>
+    </div>
+    <div role="tabpanel" id="p2"><div navigationKey="10" data-exact-visit="10" id="t1"><header><h1>Other</h1></header></div></div>
+    <div role="tablist"><button role="tab" aria-controls="p1">Chats</button><button role="tab" aria-controls="p2">Other</button></div>
+    <footer><button id="back" data-t="shared">Back</button></footer>
+  </main>
+</div>
+<script type="module">
+  import { navigation, panelsOf, routeScroller } from './navigation.js';
+  const root = document.getElementById('exact-root'), nav = document.getElementById('nav');
+  window.routeScroller = routeScroller;
+  window.calls = [];
+  // Each query for an id over a box that holds the route, which reads every row such a box holds.
+  window.queries = [];
+  const contains = Node.prototype.contains, body = document.querySelector('section > p');
+  for (const proto of [Element.prototype, Document.prototype]) for (const name of ['querySelector', 'querySelectorAll']) {
+    const own = proto[name];
+    proto[name] = function (selector) { if (String(selector).includes('id=') && contains.call(this, body)) queries.push(selector); return own.call(this, selector); };
+  }
+  navigation.connect(root, () => false, line => calls.push('log ' + line), id => calls.push('host back ' + id));
+  document.querySelector('[data-t="shared"]').addEventListener('click', () => calls.push('pressed shared'));
+  document.getElementById('back').addEventListener('click', event => { if (event.target === event.currentTarget) calls.push('pressed route'); });
+  window.project = () => navigation.project(root, () => {});
+  window.panels = () => panelsOf(nav).map(panel => panel.id);
+  window.press = () => document.querySelector('section > header').shadowRoot.querySelector('button').click();
+  window.ready = true;
+</script>`;
+
+// A route's Back control is the first in it with the root's name, else the first in the document in no route (LLP
+// 1035.001 D1), and its named scroller the first in it that scrolls, neither the route itself. Each is found among the
+// document's elements with the id (#3718), not by a query over the route and the document on each projection; and
+// the tab walk reads a form as any element.
+check('a shared Back control is pressed though the route itself carries its id, found with no query', () => inChrome(async (evaluate) => {
+  expect(await evaluate(`(() => {
+    project();
+    queries.length = 0;
+    for (let i = 0; i < 3; i++) project();
+    const projected = queries.splice(0);
+    press();
+    const route = document.getElementById('t1');
+    route.setAttribute('data-navigationscroll', 't1');
+    route.style.overflowY = 'auto';
+    const alone = routeScroller(route);
+    const inner = route.appendChild(Object.assign(document.createElement('div'), { id: 't1' }));
+    inner.style.overflowY = 'auto';
+    // A route rendered as a <form> with an input shadowing contains still resolves Back and its scroller.
+    const formRoute = document.createElement('form');
+    formRoute.setAttribute('navigationKey', '3');
+    formRoute.setAttribute('data-exact-visit', '3');
+    formRoute.setAttribute('data-navigationscroll', 'feed');
+    formRoute.innerHTML = '<header><h2>Form</h2></header><input name="contains"><button id="back" type="button">Back</button><div id="feed" style="overflow-y:auto"></div>';
+    formRoute.querySelector('#back').addEventListener('click', () => calls.push('pressed form'));
+    document.getElementById('p1').append(formRoute);
+    nav.setAttribute('navigationKey', '3');
+    project();
+    formRoute.querySelector('header').shadowRoot.querySelector('button').click();
+    const formScroller = routeScroller(formRoute) === formRoute.querySelector('#feed');
+    return { panels: panels(), projected, calls: calls.splice(0), scroller: [alone, routeScroller(route) === inner, formScroller] };
+  })()`)).toEqual({ panels: ['p1', 'p2'], projected: [], calls: ['pressed shared', 'pressed form'], scroller: [null, true, true] });
+}, shared), 60000);
 
 // With a top inset of 47 a route's bar holds the band: its box starts at the route's top, and its title and Back
 // stand below 47. What follows an opaque bar starts at the bar's bottom and still reads 47. What follows a transparent

@@ -7,24 +7,83 @@ enum Languages {
     /// The agent's languages, every pair of two distinct ones `available` (§9).
     static let agent = ["ar", "de", "en", "es", "fr", "hi", "it", "ja", "ko", "pt", "ru", "zh", "zh-Hant"]
 
-    /// `tag` canonicalised as BCP 47 is (`zh-tw` is `zh-TW`), or nil for no tag. `zh_tw` is not
-    /// structurally valid BCP 47, so it is refused as the web refuses it (D7).
+    private static func isAsciiLetter(_ c: Character) -> Bool { c.isASCII && c.isLetter }
+    private static func isAsciiDigit(_ c: Character) -> Bool { c.isASCII && c.isNumber }
+    private static func isAsciiAlnum(_ c: Character) -> Bool { c.isASCII && (c.isLetter || c.isNumber) }
+
+    /// `tag` canonicalised as BCP 47 is (`zh-tw` is `zh-TW`), or nil for no tag. `zh_tw` and
+    /// dangling extensions such as `en-a` are not structurally valid BCP 47, so they are refused
+    /// as the web refuses them (D7).
     static func canonical(_ tag: String) -> String? {
         let parts = tag.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
-        guard let first = parts.first, (2...8).contains(first.count), first.allSatisfy(\.isLetter),
-              parts.allSatisfy({ !$0.isEmpty && $0.count <= 8 && $0.allSatisfy { $0.isLetter || $0.isNumber } }) else { return nil }
-        return parts.enumerated().map { i, p in
-            i == 0 ? p.lowercased() : p.count == 4 ? p.prefix(1).uppercased() + p.dropFirst().lowercased() : p.count == 2 ? p.uppercased() : p.lowercased()
-        }.joined(separator: "-")
+        guard let first = parts.first,
+              ((2...3).contains(first.count) || (5...8).contains(first.count)),
+              first.allSatisfy(isAsciiLetter) else { return nil }
+        var out = [first.lowercased()]
+        var i = 1
+        if i < parts.count, parts[i].count == 4, parts[i].allSatisfy(isAsciiLetter) {
+            out.append(parts[i].prefix(1).uppercased() + parts[i].dropFirst().lowercased())
+            i += 1
+        }
+        if i < parts.count,
+           (parts[i].count == 2 && parts[i].allSatisfy(isAsciiLetter))
+           || (parts[i].count == 3 && parts[i].allSatisfy(isAsciiDigit)) {
+            out.append(parts[i].uppercased())
+            i += 1
+        }
+        var seenVariants = Set<String>()
+        while i < parts.count {
+            let p = parts[i]
+            let isVariant = ((5...8).contains(p.count) && p.allSatisfy(isAsciiAlnum))
+                || (p.count == 4 && p.first.map(isAsciiDigit) == true && p.allSatisfy(isAsciiAlnum))
+            guard isVariant else { break }
+            let lower = p.lowercased()
+            guard seenVariants.insert(lower).inserted else { return nil }
+            out.append(lower)
+            i += 1
+        }
+        var seenSingletons = Set<String>()
+        while i < parts.count {
+            let singleton = parts[i].lowercased()
+            guard singleton.count == 1, singleton.allSatisfy(isAsciiAlnum) else { return nil }
+            if singleton == "x" { break }
+            guard seenSingletons.insert(singleton).inserted else { return nil }
+            out.append(singleton)
+            i += 1
+            var count = 0
+            while i < parts.count, (2...8).contains(parts[i].count), parts[i].allSatisfy(isAsciiAlnum) {
+                out.append(parts[i].lowercased())
+                i += 1
+                count += 1
+            }
+            guard count > 0 else { return nil }
+        }
+        if i < parts.count {
+            guard parts[i].lowercased() == "x" else { return nil }
+            out.append("x")
+            i += 1
+            guard i < parts.count else { return nil }
+            while i < parts.count {
+                guard (1...8).contains(parts[i].count), parts[i].allSatisfy(isAsciiAlnum) else { return nil }
+                out.append(parts[i].lowercased())
+                i += 1
+            }
+        }
+        return out.joined(separator: "-")
     }
 
     /// D7's table: the script a region implies made explicit (`zh-TW` is `zh-Hant`; bare `zh`, `zh-Hans`), then the region dropped.
     static func scripted(_ tag: String) -> String {
         let parts = tag.split(separator: "-").map(String.init)
         guard let language = parts.first else { return tag }
-        var script = parts.dropFirst().first { $0.count == 4 }
+        var i = 1
+        var script: String?
+        if i < parts.count, parts[i].count == 4, parts[i].allSatisfy(isAsciiLetter) {
+            script = parts[i]
+            i += 1
+        }
         if language == "zh", script == nil {
-            let region = parts.dropFirst().first { $0.count == 2 }
+            let region = i < parts.count && parts[i].count == 2 && parts[i].allSatisfy(isAsciiLetter) ? parts[i] : nil
             script = ["TW", "HK", "MO"].contains(region ?? "") ? "Hant" : "Hans"
         }
         return [language, script].compactMap { $0 }.joined(separator: "-")
@@ -46,11 +105,11 @@ enum Languages {
     /// share dropped, stopping once they sum to 0.99, and `und` last with the
     /// unknown share.
     static func results(_ hypotheses: [String: Double]) -> [[String: Any]] {
-        let total = hypotheses.values.reduce(0, +)
-        let unknown = max(0, 1 - total)
+        let known = hypotheses.filter { $0.key != "und" }
+        let unknown = hypotheses["und"] ?? max(0, 1 - known.values.reduce(0, +))
         var out: [[String: Any]] = [], sum = 0.0
-        for (language, confidence) in hypotheses.sorted(by: { $0.value > $1.value }) {
-            if confidence < unknown || sum >= 0.99 { break }
+        for (language, confidence) in known.sorted(by: { $0.value > $1.value }) {
+            if confidence == 0 || confidence < unknown || sum >= 0.99 { break }
             out.append(["detectedLanguage": language, "confidence": confidence])
             sum += confidence
         }
@@ -58,12 +117,24 @@ enum Languages {
         return out
     }
 
-    /// The agent's detection (§9): any kana is Japanese, then any Hangul
-    /// Korean, else the first letter's script; nil where there is no letter.
+    /// The agent's detection (§9): any kana letter is Japanese, then any Hangul
+    /// letter Korean, else the first letter's script; nil where there is no letter.
     static func ruled(_ input: String) -> String? {
         let scalars = input.unicodeScalars
-        let kana = { (s: Unicode.Scalar) in (0x3040...0x30FF).contains(s.value) || (0x31F0...0x31FF).contains(s.value) || (0xFF66...0xFF9D).contains(s.value) }
-        let hangul = { (s: Unicode.Scalar) in (0xAC00...0xD7AF).contains(s.value) || (0x1100...0x11FF).contains(s.value) || (0x3130...0x318F).contains(s.value) }
+        // Match Unicode Script=Hiragana / Script=Katakana (excluding Common prolonged sound marks U+30FC, U+FF70
+        // and non-letter punctuation such as U+30FB `・` and U+30A0 `゠`).
+        let kana = { (s: Unicode.Scalar) in
+            s.properties.isAlphabetic && s.value != 0x30FC && s.value != 0xFF70 && (
+                (0x3041...0x309F).contains(s.value) || (0x30A1...0x30FF).contains(s.value) ||
+                (0x31F0...0x31FF).contains(s.value) || (0xFF66...0xFF9D).contains(s.value)
+            )
+        }
+        let hangul = { (s: Unicode.Scalar) in
+            s.properties.isAlphabetic && (
+                (0xAC00...0xD7A3).contains(s.value) || (0x1100...0x11FF).contains(s.value) ||
+                (0x3131...0x318E).contains(s.value)
+            )
+        }
         if scalars.contains(where: kana) { return "ja" }
         if scalars.contains(where: hangul) { return "ko" }
         guard let first = scalars.first(where: { $0.properties.isAlphabetic }) else { return nil }

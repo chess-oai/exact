@@ -132,10 +132,10 @@ impl Primed {
         p: &mut crate::presenter::Presenter<D>,
         tracks: &mut super::tracks::Tracks,
         presents: &mut Pictures,
-        present: bool,
+        extra: u8,
         on_discard: impl FnOnce(),
     ) -> (bool, Option<String>) {
-        let (committed, error) = p.set_fine_pointer(present);
+        let (committed, error) = p.set_fine_pointer(extra);
         if committed && self.0.take().is_some() {
             reset_primed_recording(p, tracks, presents);
             on_discard();
@@ -153,7 +153,7 @@ impl Primed {
         tracks: &mut super::tracks::Tracks,
         presents: &mut Pictures,
         device: &crate::presenter::Device,
-        fine_pointer: bool,
+        fine_pointer: u8,
         on_discard: impl FnOnce(),
     ) -> (bool, Option<String>) {
         let (changed, error) = p.set_device_with_pointer(device, fine_pointer);
@@ -960,13 +960,14 @@ component App
         primed.set(Some(stale.clone()));
         assert!(primed.is_queued());
 
+        let mouse = exact_runner::Preferences::EXTRA_FINE | exact_runner::Preferences::EXTRA_HOVER;
         // Unchanged pointer and device readings preserve the queued primed frame.
         assert_eq!(
-            primed.set_fine_pointer(&mut p, &mut tracks, &mut pictures, false, || discards += 1),
+            primed.set_fine_pointer(&mut p, &mut tracks, &mut pictures, 0, || discards += 1),
             (false, None)
         );
         assert_eq!(
-            primed.configure(&mut p, &mut tracks, &mut pictures, &phone, false, || {
+            primed.configure(&mut p, &mut tracks, &mut pictures, &phone, 0, || {
                 discards += 1
             }),
             (false, None)
@@ -976,7 +977,7 @@ component App
 
         // Mouse attaches while primed frame is queued: production Primed discards it and resets drawing.
         assert_eq!(
-            primed.set_fine_pointer(&mut p, &mut tracks, &mut pictures, true, || discards += 1),
+            primed.set_fine_pointer(&mut p, &mut tracks, &mut pictures, mouse, || discards += 1),
             (true, None)
         );
         assert_eq!(discards, 1);
@@ -1003,7 +1004,7 @@ component App
 
         // Subsequent frame after delivery reuses already-defined faces (incremental stream).
         assert_eq!(
-            primed.set_fine_pointer(&mut p, &mut tracks, &mut pictures, false, || discards += 1),
+            primed.set_fine_pointer(&mut p, &mut tracks, &mut pictures, 0, || discards += 1),
             (true, None)
         );
         assert_eq!(discards, 1, "no queued primed frame to discard");
@@ -1018,7 +1019,7 @@ component App
         // Device change to TV with a mouse while a primed frame is queued discards it in one
         // atomic preferences update (never committing hover) and re-emits definitions.
         assert_eq!(
-            primed.set_fine_pointer(&mut p, &mut tracks, &mut pictures, false, || discards += 1),
+            primed.set_fine_pointer(&mut p, &mut tracks, &mut pictures, 0, || discards += 1),
             (false, None)
         );
         p.reset_drawing(Box::new(crate::canvas::Recorder::new()));
@@ -1026,7 +1027,7 @@ component App
         pictures.painted(p.picture_carried(), true, None, false, false);
         primed.set(Some(phone_primed.clone()));
         assert_eq!(
-            primed.configure(&mut p, &mut tracks, &mut pictures, &tv, true, || {
+            primed.configure(&mut p, &mut tracks, &mut pictures, &tv, mouse, || {
                 discards += 1
             }),
             (true, None)
@@ -1063,7 +1064,7 @@ component App
         plain_slot.set(Some(plain_primed.clone()));
         let mut plain_discards = 0u32;
         assert_eq!(
-            plain_slot.set_fine_pointer(&mut plain, &mut tracks, &mut pictures, true, || {
+            plain_slot.set_fine_pointer(&mut plain, &mut tracks, &mut pictures, mouse, || {
                 plain_discards += 1
             }),
             (false, None)

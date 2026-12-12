@@ -1,6 +1,26 @@
 #if os(macOS)
 import AppKit
 
+private final class ToolbarInkButtonCell: NSButtonCell {
+    override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
+        if let button = controlView as? ToolbarInkButton,
+           let spoken = button.spokenLabel, spoken != button.title,
+           attribute == .title || attribute == .description {
+            return spoken
+        }
+        return super.accessibilityAttributeValue(attribute)
+    }
+}
+
+private final class ToolbarInkButton: NSButton {
+    override class var cellClass: AnyClass? { get { ToolbarInkButtonCell.self } set {} }
+    var spokenLabel: String?
+    override func accessibilityTitle() -> String? {
+        if let spokenLabel, spokenLabel != title { return spokenLabel }
+        return super.accessibilityTitle()
+    }
+}
+
 /// Authored toolbar ink uses a native button in the item's public view slot.
 final class ToolbarInkMac {
     func button(_ item: NSToolbarItem, node: NodeView, face: ButtonFace?, painted: Bool, enabled: Bool, target: AnyObject, action: Selector) {
@@ -16,7 +36,7 @@ final class ToolbarInkMac {
             }
             return
         }
-        let button = (item.view as? NSButton) ?? NSButton(title: "", target: target, action: action)
+        let button = (item.view as? ToolbarInkButton) ?? ToolbarInkButton(title: "", target: target, action: action)
         button.tag = Int(node.id)
         button.bezelStyle = .texturedRounded
         button.isBordered = item.isBordered
@@ -27,12 +47,9 @@ final class ToolbarInkMac {
         button.attributedTitle = NSAttributedString(string: button.title,
             attributes: titleInk.map { [.foregroundColor: $0] } ?? [:])
         button.isEnabled = enabled
-        if let label = node.props["accessibilityLabel"] ?? face?.title {
-            button.setAccessibilityLabel(label)
-        } else {
-            let spoken = node.spokenContent
-            button.setAccessibilityLabel(spoken.isEmpty ? item.label : spoken)
-        }
+        let spoken = WindowToolbarHost.spokenLabel(of: node, face: face)
+        button.spokenLabel = spoken
+        button.setAccessibilityLabel(spoken)
         button.sizeToFit()
         item.view = button
     }

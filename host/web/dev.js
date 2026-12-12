@@ -1070,15 +1070,17 @@ if (es) {
       report({ kind: "unsupported", what: frame.kind });
     }).catch((error) => console.error("exact dev:", String(error)));
   };
+  let announced;
   es.onmessage = (event) => {
     let message;
     try { message = JSON.parse(event.data); } catch { show("the dev stream sent invalid JSON"); return; }
+    if (message.error === null) { show(null, message.source ?? "build"); return; }
     if (message.error) {
       if (message.surfaceAttempt && globalThis.exact.gpu?.reloadAssets) {
         const {name,text} = message.surfaceAttempt;
         globalThis.exact.gpu.reloadAssets(new Map([[name,{bytes:new TextEncoder().encode(text)}]]),[name]).catch(error=>console.error(String(error)));
       }
-      show(message.error, message.source); console.error("exact dev:", message.error); return; }
+      show(message.error, message.source ?? "build"); console.error("exact dev:", message.error); return; }
     if (message.fresh) { if (!driven()) location.reload(); return; }
     if (message.gpu !== undefined) {
       // A drive owns its clock and code. Do not change either behind the driver.
@@ -1122,5 +1124,12 @@ if (es) {
     }
     if (message.ready === false) return;
     client.receive(message);
+    // A retry can discover the next plan before the stream reconnects.
+    // Compare a hello with what the stream last announced.
+    if (validIdentity(message) && client.current(message)) {
+      const key = `${message.epoch}:${message.seq}`;
+      if (!message.hello || key !== announced) show(null, "build");
+      announced = key;
+    }
   };
 }

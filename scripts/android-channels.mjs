@@ -3,8 +3,9 @@
 // (`xml/exact_channels.xml`, `Channels.kt`), their names and descriptions as string resources per strings table,
 // their sounds in `res/raw`, the status bar's small icon from the manifest's `monochrome` icon, and Firebase's
 // options from `google-services.json` for an app that pushes.
-import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, extname, resolve } from 'node:path';
+import { androidImplementations } from '../js/bake/src/typescript.mjs';
 import { pickIcon, placeRgba, readPng, resize } from './app-icons.mjs';
 import { encodePng } from './png.mjs';
 
@@ -48,23 +49,47 @@ export function notificationIcon(manifest, dir) {
   }));
 }
 
+function readGoogleServices(dir, id, path) {
+  const files = [];
+  for (const file of new Set([path, 'google-services.json'].filter((f) => typeof f === 'string'))) {
+    const full = resolve(dir, file);
+    files.push(full);
+    let json;
+    try { json = JSON.parse(readFileSync(full, 'utf8')); } catch { continue; }
+    const client = (Array.isArray(json?.client) ? json.client : []).find((c) => c?.client_info?.android_client_info?.package_name === id);
+    if (typeof client?.client_info?.mobilesdk_app_id !== 'string') continue;
+    const project = json.project_info ?? {};
+    const values = Object.fromEntries(Object.entries({ google_app_id: client.client_info.mobilesdk_app_id, gcm_defaultSenderId: project.project_number,
+      google_api_key: client.api_key?.[0]?.current_key, project_id: project.project_id, google_storage_bucket: project.storage_bucket })
+      .filter(([, v]) => typeof v === 'string' && v));
+    return { values, files };
+  }
+  return { values: null, files };
+}
+
 /** Firebase's options for the client in `google-services.json` whose `package_name` is `id` (D6), as the string
  * resources the Google Services Gradle plugin would write, name to text
  * ([the plugin's processing](https://developers.google.com/android/guides/google-services-plugin)), read without
  * the plugin. `path` is `packages["@exact/push"].android.googleServices`, relative to the app, tried before the file
  * beside app.json. Null when neither yields that client. */
-export function googleServices(dir, id, path) {
-  for (const file of new Set([path, 'google-services.json'].filter((f) => typeof f === 'string'))) {
-    let json;
-    try { json = JSON.parse(readFileSync(resolve(dir, file), 'utf8')); } catch { continue; }
-    const client = (Array.isArray(json?.client) ? json.client : []).find((c) => c?.client_info?.android_client_info?.package_name === id);
-    if (typeof client?.client_info?.mobilesdk_app_id !== 'string') continue;
-    const project = json.project_info ?? {};
-    return Object.fromEntries(Object.entries({ google_app_id: client.client_info.mobilesdk_app_id, gcm_defaultSenderId: project.project_number,
-      google_api_key: client.api_key?.[0]?.current_key, project_id: project.project_id, google_storage_bucket: project.storage_bucket })
-      .filter(([, v]) => typeof v === 'string' && v));
-  }
-  return null;
+export const googleServices = (dir, id, path) => readGoogleServices(dir, id, path).values;
+
+/** Candidate Firebase files consulted for `id` in priority order, up to and including the first match. */
+export const googleServicesInputs = (dir, id, path) => readGoogleServices(dir, id, path).files;
+
+/** Binary-input paths for Android's Firebase options when the build uses `@exact/push` or `device.calls-push` (#1326). */
+export function androidGoogleServicesInputs(app, { compat, extensions, env = process.env } = {}) {
+  const wantsPush = Boolean(extensions?.push);
+  const wantsCallsPush = (compat?.reach?.rows ?? []).some((r) => r.grant === 'device.calls-push');
+  if (!wantsPush && !wantsCallsPush) return [];
+  const development = (compat?.embedded?.trust ?? env.EXACT_UPDATE_TRUST) !== 'production';
+  const pick = (name) => {
+    const base = app.manifest?.packages?.[name]?.android;
+    const ov = development ? app.manifest?.development?.packages?.[name]?.android : undefined;
+    return (ov && 'googleServices' in ov ? ov : base)?.googleServices;
+  };
+  const id = (app.manifest?.host?.android?.id ?? app.manifest?.app?.id ?? app.id ?? '').replaceAll('-', '_');
+  return googleServicesInputs(app.dir, id, pick('@exact/push') ?? pick('@exact/calls'));
 }
 
 /** Writes the notification resources under `res` (emptied first) and returns what the build says: `null` when the
@@ -76,13 +101,16 @@ export function googleServices(dir, id, path) {
 export function androidNotificationResources(manifest, dir, res, { channels, locales, base, firebase = null, activities = null }) {
   rmSync(res, { recursive: true, force: true });
   const usesChannels = Array.isArray(channels);
+  if (!usesChannels && manifest.audio_session !== 'playback' && !firebase) return null;
+  const write = (path, text) => { mkdirSync(dirname(resolve(res, path)), { recursive: true }); writeFileSync(resolve(res, path), text); };
+  if (firebase) write('values/exact_google_services.xml', `<resources>\n${Object.entries(firebase)
+    .map(([name, text]) => `    <string name="${name}" translatable="false">${resourceText(text)}</string>\n`).join('')}</resources>\n`);
   if (!usesChannels && manifest.audio_session !== 'playback') return null;
   const icon = notificationIcon(manifest, dir);
   if (icon) for (const [density, image] of Object.entries(icon)) {
     mkdirSync(resolve(res, `drawable-${density}`), { recursive: true });
     writeFileSync(resolve(res, `drawable-${density}`, 'exact_notification.png'), encodePng(image));
   }
-  const write = (path, text) => { mkdirSync(dirname(resolve(res, path)), { recursive: true }); writeFileSync(resolve(res, path), text); };
   if (icon && manifest.audio_session === 'playback') {
     write('values/exact_playback_icon.xml', '<resources><item type="drawable" name="exact_playback_icon">@drawable/exact_notification</item></resources>\n');
   }
@@ -110,10 +138,52 @@ export function androidNotificationResources(manifest, dir, res, { channels, loc
   write('xml/exact_channels.xml', `<channels>\n${items.map((l) => `${l}\n`).join('')}</channels>\n`);
   // The live activities Android shows as ongoing notifications, which the reader's `Activities` reads (LLP 1126 D13).
   if (Array.isArray(activities) && activities.length) write('raw/exact_activities.json', `${JSON.stringify(activities)}\n`);
-  if (firebase) write('values/exact_google_services.xml', `<resources>\n${Object.entries(firebase)
-    .map(([name, text]) => `    <string name="${name}" translatable="false">${resourceText(text)}</string>\n`).join('')}</resources>\n`);
   if (!icon) write('drawable/exact_notification.xml', '<inset xmlns:android="http://schemas.android.com/apk/res/android" android:drawable="@android:drawable/ic_popup_reminder" />\n');
   return { icon: !!icon };
+}
+
+/** Shipped Android reader sources, Gradle scripts, and host packagers whose edits require a new APK (LLP 1030.007 §6). */
+const ANDROID_READER_INPUTS = [
+  'host/android/app/src/main', 'host/android/app/src/car', 'host/android/app/src/compose',
+  'host/android/app/src/nocompose', 'host/android/app/src/novideo', 'host/android/app/src/playback', 'host/android/app/src/video',
+  'host/android/canvas/src/main', 'host/android/video/src/main', 'host/android/widgets/src/main',
+  'host/android/soundarm/sound_arm.c', 'host/android/soundarm/sound_wav.c', 'host/android/soundarm/sound_wav.h',
+  'host/apple/soundarm/sound_mixer.c', 'host/apple/soundarm/sound_mixer.h', 'host/apple/soundarm/sound_render.c', 'host/apple/soundarm/sound_render.h',
+  'host/android/settings.gradle.kts', 'host/android/build.gradle.kts', 'host/android/gradle.properties',
+  'host/android/app/build.gradle.kts', 'host/android/app/proguard-rules.pro', 'host/android/app/proguard-development.pro', 'host/android/app/proguard-legacy.pro',
+  'host/android/canvas/build.gradle.kts', 'host/android/canvas/proguard-rules.pro',
+  'host/android/video/build.gradle.kts', 'host/android/widgets/build.gradle.kts', 'host/android/widgets/proguard-rules.pro',
+  'scripts/agent-android.mjs', 'scripts/android-abi.mjs', 'scripts/android-channels.mjs',
+];
+
+/** Binary-input paths for an Android APK build receipt: reader Kotlin/Gradle, app Kotlin/locks, bound package Kotlin, and Firebase config. */
+export function androidHostInputs(root, app, { compat, extensions, env = process.env } = {}) {
+  const required = ANDROID_READER_INPUTS.map((path) => resolve(root, path));
+  const optional = [
+    resolve(app.dir, 'modules/android'),
+    resolve(app.dir, 'gradle.lockfile'),
+    resolve(app.dir, 'gradle-verification.xml'),
+    ...androidGoogleServicesInputs(app, { compat, extensions, env }),
+  ];
+  for (const impl of extensions ? androidImplementations(app.dir, extensions) : []) {
+    required.push(...impl.dirs, impl.mavenSource);
+  }
+  return { required, optional };
+}
+
+/** Atomically write Android `.build.json` and packaging receipts after Gradle succeeds. */
+export function writeAndroidBakeOutputs(dir, bakes, stringify) {
+  mkdirSync(dir, { recursive: true });
+  const atomic = (to, data) => { writeFileSync(`${to}.${process.pid}.tmp`, data); renameSync(`${to}.${process.pid}.tmp`, to); };
+  for (const r of bakes) {
+    const stem = `android-${r.compat.target}`, out = r.androidOut;
+    if (out && existsSync(out)) {
+      for (const [f, s] of [['compat.json', '.json'], ['app.plan', '.plan'], ['artifacts.json', '.artifacts.json']]) if (existsSync(resolve(out, f))) atomic(resolve(dir, stem + s), readFileSync(resolve(out, f)));
+      const map = resolve(out, 'app.plan.map.json'), copy = resolve(dir, `${stem}.plan.map.json`);
+      if (existsSync(map)) atomic(copy, readFileSync(map)); else rmSync(copy, { force: true });
+    }
+    atomic(resolve(dir, `${stem}.build.json`), `${stringify(r)}\n`);
+  }
 }
 
 /** The receiver that makes the channels again when the app is updated, with no session (D1), inside the manifest

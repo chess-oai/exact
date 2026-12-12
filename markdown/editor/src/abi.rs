@@ -62,9 +62,9 @@ pub extern "C" fn mde_input(len: u32) -> *mut u16 {
     })
 }
 
-/// A new, empty editor's handle.
+/// A new, empty editor's handle, with literal source when `plain_atoms` is set.
 #[no_mangle]
-pub extern "C" fn mde_new() -> u32 {
+pub extern "C" fn mde_new(plain_atoms: bool) -> u32 {
     ABI.with(|abi| {
         let editors = &mut abi.borrow_mut().editors;
         let free = editors
@@ -74,7 +74,11 @@ pub extern "C" fn mde_new() -> u32 {
         if free == editors.len() {
             editors.push(None);
         }
-        editors[free] = Some(Editor::new());
+        editors[free] = Some(if plain_atoms {
+            Editor::plain_atoms()
+        } else {
+            Editor::new()
+        });
         free as u32
     })
 }
@@ -181,14 +185,6 @@ pub extern "C" fn mde_before_input(
 #[no_mangle]
 pub extern "C" fn mde_move(h: u32, from: u32, to: u32, at: u32, len: u32, now: f64) -> u32 {
     with(h, len, |e, text| bits(e.move_text(from, to, at, text, now)))
-}
-
-/// The platform changed the text to the input itself.
-#[no_mangle]
-pub extern "C" fn mde_reconcile(h: u32, len: u32, sel_from: u32, sel_to: u32, now: f64) -> u32 {
-    with(h, len, |e, text| {
-        bits(e.reconcile(text, pair(sel_from, sel_to), now))
-    })
 }
 
 /// The platform changed only `from..to`; input carries its replacement.
@@ -434,8 +430,8 @@ pub extern "C" fn mde_atoms(h: u32, kinds_len: u32, faces_len: u32) -> u32 {
     })
 }
 
-/// Each atom's kind name, label, icon, title, role (`button` or `link`),
-/// destination, source, and its face's `color`, `backgroundColor`,
+/// Each atom's kind name, label, icon, title, role (`button`, `link`, or
+/// `none`), destination, source, and its face's `color`, `backgroundColor`,
 /// `direction` and `ariaLabel`, a field per line and a blank line after each
 /// atom's, in source order, into [`mde_text`]; returns its length. No field
 /// holds a line break: an atom's source never does, and a label's white space
@@ -448,10 +444,7 @@ pub extern "C" fn mde_atom_faces(h: u32) -> u32 {
         for a in e.atoms() {
             let kind = &e.atom_kinds()[a.kind];
             let face = e.atom_face(&a.source);
-            let role = match kind.role {
-                exact_markdown::AtomRole::Button => "button",
-                exact_markdown::AtomRole::Link => "link",
-            };
+            let role = kind.role.as_str();
             for field in [
                 kind.name.as_str(),
                 &flat(&a.label),

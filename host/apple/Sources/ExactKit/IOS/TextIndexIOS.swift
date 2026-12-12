@@ -167,6 +167,9 @@ final class TextIndex {
         // can move that clip without invalidating the index.
         var clip = port
         while !clip.clipsTextRaster {
+            #if os(iOS)
+            if clip is ContextMenuHost.PreviewView { return .infinite }
+            #endif
             guard let parent = clip.superview else { return .infinite }
             clip = parent
         }

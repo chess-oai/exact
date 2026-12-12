@@ -41,14 +41,14 @@ fn a_module_less_session_forgets_the_origin_of_a_request_that_landed() {
     r.act_from(CallOrigin::Tool, "go", vec![]).unwrap();
     let sent = r.take_requests();
     assert_eq!(sent.len(), 1);
-    assert_eq!(r.origins.tickets.len(), 1);
+    assert_eq!(r.origins.tables.tickets().len(), 1);
     let ok = Outcome::Response(Response {
         status: 200,
         headers: Vec::new(),
         body: b"{}".to_vec(),
     });
     r.fulfill(sent[0].ticket, ok).unwrap();
-    assert!(r.origins.tickets.is_empty());
+    assert!(r.origins.tables.tickets().is_empty());
 }
 
 #[test]

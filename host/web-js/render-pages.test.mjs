@@ -6,6 +6,7 @@ import { webCompiler } from './module.mjs';
 import { buildTreeFile } from '../web/serve.mjs';
 import { generationOf } from '../web/generations.mjs';
 import { builtFile } from './content-names.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 const contract = (call, extra = '') => `routes nav
@@ -34,6 +35,135 @@ async function builtPages(source, data, check) {
     await check({ status, output: stdout + stderr, dist });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
+
+test('a public module POST settles during render and stays closed at adoption', async () => {
+  const requests = [];
+  const api = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    requests.push([request.method, await request.text()]);
+    return new Response('public result');
+  } });
+  try {
+    await builtPages(`routes nav
+  home "/" render=request
+component App
+  resource publicResult = publicQuery() as shape string
+  resource flag = regionFlag() as shape bool
+  resource callback = register() as shape string
+  view
+    column
+      text publicResult
+      text callback
+      if flag
+        if false
+          text "other arm"
+        else
+          Conditional()
+source postOrder(tag: string) as shape string
+  url "${api.url.origin}/order"
+  method "POST"
+  body json
+component Conditional
+  resource order = postOrder("conditional") as shape string
+  view
+    column
+      text "mounted in render"
+      text order
+`, `
+export const grants = ${JSON.stringify(`net.fetch ${api.url.origin}\nauth.session https://login.invalid`)};
+export async function answer(name: string) {
+  if (name === 'regionFlag') {
+    try { exactProcess(); }
+    catch { return true; }
+    return false;
+  }
+  if (name === 'register') {
+    await Promise.resolve();
+    const body = authCallback();
+    return (await fetch('${api.url.origin}/register', { method: 'POST', credentials: 'omit', body })).text();
+  }
+  const response = await fetch('${api.url.origin}/graphql', { method: 'POST', credentials: 'omit', body: 'query' });
+  return response.text();
+}
+`, async ({ status, output, dist }) => {
+      expect(status, output).toBe(0);
+      const { renderer } = await import('./render.mjs');
+      const page = await renderer(dist)('/');
+      expect(page.html).toContain('>public result<');
+      expect(page.html).toContain('>mounted in render<');
+      const checkpoint = JSON.parse(/data-entry="[^"]+">([^<]+)<\/script>/.exec(page.html)[1]);
+      expect(checkpoint.answers).toContainEqual(['publicResult', 'publicQuery', [], 'public result']);
+      expect(checkpoint.effects).toEqual([0]);
+      expect(requests).toEqual([['POST', 'query']]);
+    });
+  } finally { api.stop(true); }
+}, { timeout: 60000 });
+
+test('a child state initializer retains device facts after its source settles again', async () => {
+  const requests = [];
+  const api = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    if (request.method === 'GET') return Response.json(true);
+    requests.push(new URL(request.url).pathname);
+    return Response.json('created');
+  } });
+  try {
+    await builtPages(`routes nav
+  home "/" render=request
+source getGate() as shape bool
+  url "${api.url.origin}/gate"
+source postOrder(kind: string, value: string) as shape string
+  url "${api.url.origin}/{kind}/{value}"
+  method "POST"
+  body json
+component App
+  state shown = true
+  resource gate = getGate() as shape bool
+  resource flag = maybeFact(gate) as shape string
+  resource visitor = maybeFact(false) as shape string
+  resource direct = postOrder("direct", visitor) as shape string
+  resource control = postOrder("public", "safe") as shape string
+  view
+    column
+      text control
+      text direct
+      Child(kind="inline", flag=flag)
+      if shown
+        Child(kind="conditional", flag=flag)
+      for route in stack(nav) key=visitor
+        Child(kind="route row", flag="safe")
+component Child
+  props
+    kind: string
+    flag: string
+  state remembered = flag
+  resource order = postOrder(kind, remembered) as shape string
+  view
+    column
+      text kind
+      text remembered
+      text order
+`, `
+export const grants = '';
+export function answer(_name: string, [safe]: [boolean]) {
+  if (safe) return 'safe';
+  try { return exactProcess().id; }
+  catch (error) {
+    if (!(error instanceof Error) || !error.message.includes('unavailable during render')) throw error;
+    return 'visitor';
+  }
+}
+`, async ({ status, output, dist }) => {
+      expect(status, output).toBe(0);
+      const { renderer } = await import('./render.mjs');
+      const page = await renderer(dist)('/');
+      expect(page.html).toContain('>created<');
+      expect(page.html).toContain('>inline<');
+      expect(page.html).toContain('>conditional<');
+      expect(page.html).toContain('>route row<');
+      expect(page.html.match(/>visitor</g)).toHaveLength(2);
+      expect(requests).toEqual(['/public/safe']);
+    });
+  } finally { api.stop(true); }
+}, { timeout: 60000 });
 
 test('the JS build enumerates its only build route with the source arguments and renders encoded parameters', async () => {
   const samples = [
@@ -583,7 +713,8 @@ component App
   state badOffset = "none 2px"
   state bad3dOffset = "1rem 0px 8px"
   state badEmOffset = "2em 0px"
-  state badVwOffset = "10vw 0px"
+  state vwOffset = "10vw 0px"
+  state badCqwOffset = "10cqw 0px"
   state badInheritOffset = "inherit"
   state badCommentNoneOffset = "/* a */ none"
   state badMixedMinOffset = "min(1rem, 20px) 0px"
@@ -684,9 +815,12 @@ component App
       view press=noop testId="invalid-em-press" translate="0px 0px"
         :active
           translate = badEmOffset
-      view press=noop testId="invalid-vw-press" translate="0px 0px"
+      view press=noop testId="vw-press" translate="0px 0px"
         :active
-          translate = badVwOffset
+          translate = vwOffset
+      view press=noop testId="invalid-cqw-press" translate="0px 0px"
+        :active
+          translate = badCqwOffset
       view press=noop testId="invalid-inherit-press" translate=badInheritPos scale=badInheritZoom
         :active
           translate = badInheritOffset
@@ -763,10 +897,11 @@ component App
     expect(styleOf('unclosed-tail-press')).toContain('--exact-press-translate:calc(1rem + -4px)');
     expect(styleOf('unclosed-tail-press')).toContain('--exact-press-x:calc(1rem + -4px)');
     expect(styleOf('unclosed-tail-press')).not.toContain('/*');
+    expect(styleOf('vw-press')).toContain('--exact-press-translate:10vw 0px');
     for (const id of [
       'invalid-3d-press',
       'invalid-em-press',
-      'invalid-vw-press',
+      'invalid-cqw-press',
       'invalid-inherit-press',
       'invalid-comment-none-press',
       'invalid-mixed-min-press',
@@ -871,5 +1006,30 @@ component App
     expect(html).toMatch(/min-height:\s*var\(--exact-said-height,\s*var\(--exact-button-floor\)\)/);
     expect(html).toMatch(/\[data-exact-height\]\)\s*\{\s*--exact-said-height:\s*;?\s*\}/);
     expect(html).toMatch(/@media \(min-width:900px\)\{[^{}]*\{height:20px;--exact-said-height:\s*;?\}/);
+  });
+}, 120000);
+
+test('the JS renderer parses scheme-less // and backslash locations as paths without dropping the first segment', async () => {
+  await builtPages(`routes nav
+  home "/" render=request
+  guide "/guide" render=request
+  docs "/docs/guide" render=request
+  notfound render=request
+
+component App
+  view
+    main
+      text \`\${top(nav).name}:\${top(nav).url}\` testId="route"
+`, null, async ({ status, output, dist }) => {
+    expect(status, output).toBe(0);
+    const { renderer } = await import('./render.mjs');
+    const render = renderer(dist);
+    for (const input of ['//docs/guide?q=x', '\\\\docs\\guide?q=x', '/\\docs/guide?q=x']) {
+      const page = await render(input);
+      expect(page.html, input).not.toContain('>guide:/guide');
+      expect(/data-path="([^"]*)"/.exec(page.html)?.[1], input).toBe('/docs/guide');
+      const checkpoint = JSON.parse(/<script type="application\/vnd.exact.checkpoint"[^>]*>([^<]*)<\/script>/.exec(page.html)[1]);
+      expect(checkpoint.location, input).toBe('//docs/guide?q=x');
+    }
   });
 }, 120000);

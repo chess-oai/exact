@@ -2,8 +2,8 @@
 // the wall clock `drive` and `paint` move it, under the agent the driver does.
 import { rt as Link } from './rt-link.js';
 import { beatAfter, timerOrder } from './beat.js';
-import { commit, journal, say, Poisoned, Rev, Sched, Clocked, Writes, Listener, Now, read, Origin, deferForReplacement, FocusQueue } from './rt.js';
-import { Mutations, Ticket } from './resources.js';
+import { commit, journal, say, Poisoned, Rev, Sched, Clocked, Writes, Listener, Now, read, deferForReplacement, FocusQueue } from './rt.js';
+import { Resources, Mutations, Ticket } from './resources.js';
 import { start } from './mount.js';
 import { Sh } from './pieces.js';
 export const clock = { now: 0, timers: [], agent: false, generation: 1, epoch: 0 };
@@ -40,6 +40,8 @@ function agentLaunchURL() {
 /** Whether the agent drives this page (or a render does): the clock is then the driver's. The admission is asked
  * here too, so a release build's is a constant and its entry keeps no `agentLaunchURL`. */
 export const agentMode = () => !!globalThis.__exactRender || (AGENT_ADMITTED && !!agentLaunchURL());
+/** Whether the agent launched this page for a cold tool call (LLP 1133.023 D7a). */
+export const agentColdCall = () => !globalThis.__exactRender && AGENT_ADMITTED && agentLaunchURL()?.searchParams.get('coldCall') === '1';
 /** The launch seed under a loopback agent drive, or -1 (LLP 1069.005 D2b). */
 export function agentSeed() {
   if (globalThis.__exactRender) return -1;
@@ -247,9 +249,10 @@ function advanceDue(to, wall, stop, timers) {
         next.gen === gen && next.due === due
           ? beatAfter(at, next.ms, Math.max(clock.now, wall ? to : clock.now))
           : clock.now + next.ms;
+    if (ok !== true && typeof ok !== 'string') ok = journal.at(-1);
     drainAdvanceFocus?.();
     if (FireRefusal) return FireRefusal;
-    if (ok !== true) return journal.at(-1);
+    if (ok !== true) return ok;
     if (!head && !then && next.change) return true;
     if (stop?.()) {
       stopped = true;
@@ -275,12 +278,16 @@ export function fire(f) {
   }
 }
 let driving = 0,
-  painting = 0;
+  painting = 0,
+  landing = false;
+/** Whether a `change()` a commit made due has yet to run: a list's events wait for it (list-visible.js). */
+export const changeDue = () => !clock.stopped && clock.timers.some(t => t.change && t.ready);
 export function drive() {
   const wait = TimerWait;
   if (wait?.admitting()) return;
   clearTimeout(driving);
   if (clock.agent || Poisoned) return;
+  if (changeDue()) return landChanges();
   const [mutation, at, queued] = mutationDue();
   const canWake = Mut && !queued && Mut.isHeld(mutation)
     ? Mut.timerBeforeHeld(at, Math.max(clock.now, performance.now() - start)) : null;
@@ -304,6 +311,22 @@ export function drive() {
     },
     Math.min(2147483647, Math.max(0, next - (performance.now() - start))),
   );
+}
+// A `change()` a commit made due runs in a microtask after that commit, before the browser renders it, so the frame
+// that shows the commit shows what the change did, as `useLayoutEffect` runs before paint (LLP 1092 D14). The work due
+// before it runs first, in order, as on a timer's turn; the next change runs in the microtask its commit's scan queues.
+function landChanges() {
+  // A call while one is queued loses nothing: it runs all the work due by its time
+  if (landing) return;
+  landing = true;
+  const token = TimerWait?.generation();
+  queueMicrotask(() => {
+    landing = false;
+    if (clock.agent || Poisoned || token !== TimerWait?.generation()) return;
+    const cutoff = Math.max(clock.now, performance.now() - start), wait = TimerWait;
+    if (wait && !clock.stopped) wait.check(false, cutoff, false);
+    else { advance(cutoff, true); drive(); }
+  });
 }
 // Presented frames: before each paint, timers due by the frame's time, then
 // every frame task once at it (Runner::frame).
@@ -391,3 +414,216 @@ export const x_performanceNow = () => {
   if (!Writes) time();
   return clock.now;
 };
+// Provenance on the JS target (LLP 1133.002 D12, LLP 1133.023 D7a, LLP 1133.035 D16; runner/src/runner/provenance.rs):
+// a single immutable cause value carrying folded origin, invocation/owner, full cause bitset, D4a call flag,
+// background-action flag, data-code flag and user-input flag, restored by one helper (`Origin.as`).
+const PROVENANCE = true, TOOL_PROVENANCE = true;
+const ORIGIN_RANK = { device: 0, wake: 1, tool: 2, action: 3, app: 4 };
+const ORIGIN_BIT = { device: 1, wake: 2, tool: 4, action: 8, app: 16 };
+const mkCause = (origin, id = 0, call = false, extra = null) =>
+  Object.freeze({
+    origin,
+    id,
+    owner: id,
+    causes: ORIGIN_BIT[origin] ?? 1,
+    call,
+    backgroundAction: false,
+    data: false,
+    input: false,
+    none: false,
+    ...extra,
+  });
+const PERSON = mkCause('app', 0, false);
+const PERSON_INPUT = mkCause('app', 0, false, { input: true });
+const DEVICE = mkCause('device', 0, false);
+const NO_CAUSE = mkCause('device', 0, false, { none: true });
+const MODEL_TOOL = mkCause('tool', 0, false);
+const defaultNow = () => (Origin.current ?? PERSON).origin;
+const isLive = id => !!id && (!!Origin.callLive?.(id) || !!Origin.wakeLive?.(id));
+const showsWindow = (name, args) =>
+  name === 'focus' || name === 'reload'
+    ? !args?.length || args[0] == null
+    : name === 'panel' || name === 'relaunch' || name === 'openDevTools';
+const hiddenShowReason = c => (Origin.has(c, 'tool') ? 'tool call' : c.backgroundAction ? 'background action' : null);
+const MINIMAL_ORIGIN = {
+  current: null,
+  input: false,
+  now: () => 'app',
+  person: (input = false) => (input ? PERSON_INPUT : PERSON),
+  boot: () => PERSON,
+  device: () => DEVICE,
+  none: () => NO_CAUSE,
+  from: x => (x && typeof x === 'object' ? x : PERSON),
+  has: () => false,
+  only: (c, word) => word === 'app',
+  unowned: c => c,
+  ownedBy: c => c,
+  withoutInvocation: c => c,
+  noInput: c => c,
+  withInput: c => c,
+  inputStarted: c => !!c?.input,
+  persons: () => true,
+  join: (a, b) => a ?? b,
+  pageShown: () => globalThis.document?.visibilityState !== 'hidden',
+  cause: () => PERSON,
+  as: (cause, f) => f(),
+  shownCause: () => PERSON,
+  asShown: (shown, f) => f(),
+  asNone: f => f(),
+  run: (origin, f) => f(),
+};
+export const Origin = PROVENANCE ? {
+  least: (a, b) => ((ORIGIN_RANK[b] ?? 0) < (ORIGIN_RANK[a] ?? 0) ? b : a),
+  current: null,
+  input: false,
+  ...(TOOL_PROVENANCE ? {
+    dispatchingHidden: false,
+    toolCauses: new Set(),
+    wakeCause: id => mkCause('wake', id, false),
+    backgroundAction: id => mkCause('action', id, false, { backgroundAction: true }),
+    callCause: (id, press = false, foreground = true) =>
+      mkCause(press ? 'action' : 'tool', id, true, press && !foreground ? { backgroundAction: true } : null),
+    modelTool: () => MODEL_TOOL,
+    withoutInvocation: c => (c.id || c.owner ? Object.freeze({ ...c, id: 0, owner: 0 }) : c),
+    inputStarted: c => !!c?.input && Origin.only(c, 'app'),
+    refused(name, from, args) {
+      const c = Origin.from(from);
+      if ((!Origin.pageShown() || Origin.dispatchingHidden) && showsWindow(name, args)) {
+        const reason = hiddenShowReason(c);
+        if (reason) {
+          if (c.call) Origin.callSkipped?.(name, c);
+          say(`${name}: refused: hidden page (${reason})`);
+          return true;
+        }
+      }
+      if (c.call && Origin.callRefuses?.(name, c)) return true;
+      if ((Origin.has(c, 'wake') || Origin.has(c, 'action')) && Origin.wakeRefuses?.(name, c, args)) return true;
+      return false;
+    },
+  } : {}),
+  now: defaultNow,
+  person: (input = false) => (input ? PERSON_INPUT : PERSON),
+  boot: () => PERSON,
+  device: () => DEVICE,
+  none: () => NO_CAUSE,
+  ofOrigin(origin, id = 0, input = false) {
+    if (origin === 'app') return id ? mkCause('app', id, false, { input }) : input ? PERSON_INPUT : PERSON;
+    if (TOOL_PROVENANCE) {
+      if (origin === 'action') return mkCause('action', id, false, { backgroundAction: true });
+      if (origin === 'tool') return mkCause('tool', id, true);
+      if (origin === 'wake') return mkCause('wake', id, false);
+    }
+    return mkCause('device', id, false);
+  },
+  from: x => (x && typeof x === 'object' && 'causes' in x ? x : Origin.ofOrigin(x ?? 'device')),
+  has: (c, word) => ((c?.causes ?? 0) & (ORIGIN_BIT[word] ?? 0)) !== 0,
+  only: (c, word) => c?.causes === (ORIGIN_BIT[word] ?? 0),
+  unowned: c => (c.owner ? Object.freeze({ ...c, owner: 0 }) : c),
+  ownedBy: (c, owner) => (c.owner === owner ? c : Object.freeze({ ...c, owner })),
+  noInput: c => (c.input ? Object.freeze({ ...c, input: false }) : c),
+  withInput: (c, on) =>
+    on && Origin.only(c, 'app') ? (c.input ? c : Object.freeze({ ...c, input: true })) : Origin.noInput(c),
+  persons: c => c.origin === 'app' || (TOOL_PROVENANCE && c.origin === 'action' && isLive(c.id)),
+  join(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    if (a === b) return a;
+    const grants = c => c.origin === 'app' || (TOOL_PROVENANCE && c.origin === 'action');
+    const ra = ORIGIN_RANK[a.origin] ?? 0, rb = ORIGIN_RANK[b.origin] ?? 0;
+    const pa = !grants(a) || Origin.persons(a), pb = !grants(b) || Origin.persons(b);
+    const least = rb < ra || (rb === ra && !pb && pa) ? b : a;
+    return Object.freeze({
+      origin: least.origin,
+      id: least.id,
+      owner: a.owner === b.owner ? a.owner : 0,
+      causes: a.causes | b.causes,
+      call: a.call || b.call,
+      backgroundAction: a.backgroundAction || b.backgroundAction,
+      data: a.data || b.data,
+      input: a.input && b.input,
+      none: false,
+    });
+  },
+  pageShown: () => {
+    const state = clock.agent
+      ? (globalThis.exact?.page?.read?.()['visibility-state'] ?? (agentColdCall() ? 'hidden' : globalThis.document?.visibilityState))
+      : globalThis.document?.visibilityState;
+    return state !== 'hidden';
+  },
+  cause() {
+    if (Origin.now !== defaultNow) return Origin.ofOrigin(Origin.now(), Invocation.id, Origin.input);
+    if (Origin.current) return Origin.current;
+    return Origin.input ? PERSON_INPUT : PERSON;
+  },
+  as(cause, f) {
+    const c = cause ? Origin.from(cause) : null;
+    const prev = Origin.current, prevId = Invocation.id, prevInput = Origin.input;
+    Origin.current = c;
+    Invocation.id = c?.owner ?? 0;
+    Origin.input = !!c?.input;
+    try {
+      return f();
+    } finally {
+      Origin.current = prev;
+      Invocation.id = prevId;
+      Origin.input = prevInput;
+    }
+  },
+  shownCause: shown => shown ? PERSON : (Origin.current ?? NO_CAUSE),
+  asShown: (shown, f) => Origin.as(Origin.shownCause(shown), f),
+  asNone: f => Origin.as(NO_CAUSE, f),
+  run(origin, f, input = false) {
+    const base = Origin.from(origin);
+    return Origin.as(input ? Origin.withInput(base, true) : base, f);
+  },
+  // Data code's cause (runner `data_cause`): folds the running commit (if any), every still-held pending ticket
+  // (including open streams and parallel mutations), and every awaiting module tool handler; none -> device.
+  dataCause(extra = null) {
+    let folded = null;
+    const fold = c => {
+      if (c) folded = folded ? Origin.join(folded, c) : c;
+    };
+    if (Origin.now !== defaultNow) fold(Origin.ofOrigin(Origin.now(), Invocation.id, Origin.input));
+    else if (Origin.current && !Origin.current.none) fold(Origin.current);
+    if (extra) fold(Origin.from(extra));
+    for (const r of Resources) {
+      const t = !r.gone && r.ticket;
+      if (t?.cause && (!t.held || t.held())) fold(t.cause);
+    }
+    for (const m of Mutations) {
+      if (m.gone) continue;
+      const list = m.parallel ? m.tickets : m.ticket ? [m.ticket] : [];
+      for (const t of list) if (t?.cause && (!t.held || t.held())) fold(t.cause);
+    }
+    if (TOOL_PROVENANCE) for (const entry of Origin.toolCauses) if (entry.cause) fold(entry.cause);
+    const base = folded ?? NO_CAUSE;
+    return Object.freeze({ ...base, owner: 0, data: true, none: false });
+  },
+} : MINIMAL_ORIGIN;
+/** A call's id follows its requests, replies, queued sends and `then`s (LLP 1133.023 D7); a person's commit has 0.
+ * `letGo` is calls.js's once the app has tools: until then every commit is a person's. `pending` is what a
+ * call waits for besides its requests, each with the call's `id`: a supersession a replacing commit has not published,
+ * and a tree update of its own that a view transition defers (shared.js). */
+export const Invocation = TOOL_PROVENANCE ? {
+  id: 0,
+  pending: new Set(),
+  run(id, f) {
+    const prev = Origin.current, prevId = Invocation.id, nextId = id ?? 0;
+    Invocation.id = nextId;
+    if (Origin.current && Origin.current.owner !== nextId) {
+      Origin.current =
+        nextId && Origin.current.id === 0 && Origin.current.origin === 'tool'
+          ? Origin.callCause(nextId)
+          : Origin.ownedBy(Origin.current, nextId);
+    }
+    try {
+      return f();
+    } finally {
+      Origin.current = prev;
+      Invocation.id = prevId;
+    }
+  },
+  letGo() {},
+} : { id: 0, pending: new Set(), run: (id, f) => f(), letGo() {} };
+// Put on the link here, once both exist: rt.js imports clock.js before resources.js.
+Object.assign(Link, { Origin, Invocation });

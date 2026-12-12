@@ -44,6 +44,25 @@ extension NavigationHost {
         return selection.at > (lower == 0 ? split.base : lower) ? (root, route) : nil
     }
 
+    /// The selected route while the inspector's column shows it beside the window's pushed route, with its root: a
+    /// pop of the window's route takes it too (the inspector, LLP 1127 §7), so Back goes from it past both.
+    private var inspectorSource: (root: NodeView, route: NodeView)? {
+        guard let selection, let inspector = split.activeInspectorRoute, selection.stack.indices.contains(selection.at),
+              selection.stack[selection.at] == inspector.id, let window = windowRoute, window.pushed else { return nil }
+        return (window.root, inspector)
+    }
+
+    /// Back beside the inspector's column: a history selection from the inspector's route to the visit beneath the
+    /// window's route, as iOS's Back there goes (`goBack(from:to:)`), where the inspector's route's own Back goes
+    /// and the visit beneath has a router location.
+    private var inspectorJump: (root: NodeView, from: String, to: String, location: String)? {
+        guard let selection, let (root, inspector) = inspectorSource, way(from: root, inspector) != nil,
+              let window = windowRoute, let at = selection.stack.firstIndex(of: window.route.id), at > 0,
+              let from = inspector.props["navigationKey"], let to = presenter.views[selection.stack[at - 1]]?.props["navigationKey"],
+              let location = presenter.session?.runtime.visitLocation(to) else { return nil }
+        return (root, from, to, location)
+    }
+
     /// The Back controls a route declares: the live elements in it whose
     /// `id` is the root's `navigationBack`.
     private func backControls(in route: NodeView, of root: NodeView) -> [NodeView] {
@@ -59,7 +78,7 @@ extension NavigationHost {
     /// router's place beneath can, and a router op says so (the window's
     /// bar presents for it); `locationBeneath` comes with that op's batch.
     var backFacts: [UInt32] {
-        guard let (root, route) = pushedRoute else { return [offers(back: true) ? 1 : 0] }
+        guard let (root, route) = pushedRoute ?? inspectorSource else { return [offers(back: true) ? 1 : 0] }
         let controls: [UInt32] = backControls(in: route, of: root).flatMap { control -> [UInt32] in
             [control.id, (control.disabled ? 1 : 0) | (control.handlers.contains("press") ? 2 : 0)]
         }
@@ -82,12 +101,13 @@ extension NavigationHost {
     /// `navigationBack`, named or empty).
     var hasStack: Bool { !presenter.carrying("navigationBack").isEmpty }
 
-    /// Whether the stack has anywhere Back could go: its route table
-    /// declares more than one location, or the window's route is pushed.
+    /// Whether the stack has anywhere Back could go: the root offers Back
+    /// (`navigationHistory`) and either its route table declares more than one
+    /// location or the window's route is pushed.
     /// A one-screen app has no chevron, as a hand-built one has none, until something
     /// pushes onto its stack (its one location with another query, or a
     /// location nothing matches); its toolbar is not held for Back until then.
-    var backPossible: Bool { !oneLocation || windowRoute?.pushed == true }
+    var backPossible: Bool { offers(back: true) && (!oneLocation || windowRoute?.pushed == true) }
 
     /// Whether the window's toolbar shows the chevron: the window's route,
     /// pushed or the first of its stack, did not ask for a screen with no
@@ -155,7 +175,7 @@ extension NavigationHost {
     /// Whether Back goes now: a way back the root offers, and nothing modal
     /// over the page (a dialog in the top layer, a sheet on the window).
     var canGoBack: Bool {
-        guard back != nil, offers(back: true), presenter.alerts.modal == nil else { return false }
+        guard back != nil || inspectorJump != nil, offers(back: true), presenter.alerts.modal == nil else { return false }
         if let dialog = presenter.dialogs.active {
             return pushedRoute?.route === dialog && presenter.dialogs.routeActive && dialog.window?.attachedSheet == nil
         }
@@ -165,9 +185,15 @@ extension NavigationHost {
     /// The platform's Back, taken: the authored control pressed, else the
     /// root's `navigate` with the location beneath, else the runner's `back`.
     @discardableResult func goBack() -> Bool {
-        guard canGoBack, let how = back else { return false }
+        guard canGoBack else { return false }
+        if let jump = inspectorJump, let session = presenter.session {
+            if jump.root.handlers.contains("navigate") { session.navigate("\u{01}\(jump.from):\(jump.to)", at: jump.root) }
+            else { session.hostBack(from: jump.from, to: jump.to) }
+            return true
+        }
+        guard let how = back else { return false }
         if let (root, route) = pushedRoute { take(how, from: root, route) }
-        else if case .navigate(let location) = how, let root = routerRoot { presenter.session?.navigate(location, at: root) }
+        else if case .navigate = how, let root = routerRoot { presenter.session?.navigate("\u{01}", at: root) }
         return true
     }
 
@@ -175,7 +201,9 @@ extension NavigationHost {
         switch how {
         // A Back control its sheet's row stands for is pressed as that row presses it (RouteSheetMac.swift).
         case .press(let id): presenter.press(id, fromNativeMenu: presenter.views[id].flatMap(presenter.dialogs.rowShows) != nil)
-        case .navigate(let location): presenter.session?.navigate(location, at: root)
+        case .navigate(let location):
+            let payload = route.props["navigationKey"].map { "\u{01}\($0)" } ?? location
+            presenter.session?.navigate(payload, at: root)
         case .pop:
             if let key = route.props["navigationKey"] { presenter.session?.hostBack(key) }
         }
@@ -242,10 +270,14 @@ extension NavigationHost {
     /// refused. A sheet, an alert and a dialog keep their own.
     func closeFullscreen(_ event: NSEvent, in window: NSWindow?) -> Bool {
         guard event.type == .keyDown, !event.isARepeat, DialogHost.isCloseRequest(event),
-              let window, window === presenter.viewport.window, window.attachedSheet == nil,
-              presenter.ownsPagePresentationKeys(in: window),
-              presenter.alerts.modal == nil, presenter.dialogs.active == nil,
-              (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
+              let window, presenter.alerts.modal == nil,
+              (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return false }
+        if window === popoverWindow, let base = routePopover?.base, base.props["closedby"] == "none" {
+            _ = dismiss(base)
+            return true
+        }
+        guard window === presenter.viewport.window, window.attachedSheet == nil,
+              presenter.ownsPagePresentationKeys(in: window), presenter.dialogs.active == nil,
               let selection, selection.at > 0, selection.stack.indices.contains(selection.at),
               let selected = presenter.views[selection.stack[selection.at]], selected.window === window,
               !selected.isHiddenOrHasHiddenAncestor,
@@ -261,11 +293,25 @@ extension NavigationHost {
     func agentBack() -> (way: String, refused: String)? {
         if let route = backFromRoute() { return route }
         if routerRoot != nil, back != nil { return ("route", goBack() ? "" : backWithheld) }
-        // A split's detail has no Back (LLP 1115.002 D4). A person leaves
-        // it by taking the selection off its row, and the pane's routes go
-        // as their stack goes back: that is the way back from it.
-        guard split.active, split.shown?.detail != nil else { return nil }
-        return ("route", split.closeDetail() ? "" : "the detail's stack did not go back: its navigationBack control is disabled or has no press handler")
+        // A split's detail and middle columns have no Back (LLP 1115.002 D4).
+        // A person leaves each by taking the selection off its row, and the pane's
+        // routes go as their stack goes back: that is the way back from them.
+        guard split.active else { return nil }
+        if split.shown?.detail != nil {
+            return ("route", split.closeDetail() ? "" : "the detail's stack did not go back: its navigationBack control is disabled or has no press handler")
+        }
+        if split.shown?.middle != nil {
+            return ("route", split.closeMiddle() ? "" : "the middle column's stack did not go back: its navigationBack control is disabled or has no press handler")
+        }
+        return nil
+    }
+
+    private func refuseDismissal(_ route: NodeView, _ reason: String) -> String {
+        presenter.session?.log("modal dismissal refused: \(reason)")
+        if presenter.views[route.id] === route, route.handlers.contains("cancel") {
+            personAct(in: presenter) { presenter.onCancel?(route.id) }
+        }
+        return reason
     }
 
     /// The platform's dismissal of a modal route: Escape or Command-period
@@ -275,12 +321,18 @@ extension NavigationHost {
     @discardableResult func dismiss(_ route: NodeView) -> String? {
         let route = presenter.dialogs.dismissalOwner(of: route)
         guard let selection, let root = presenter.views[selection.root] else { return "its stack has no navigation root" }
-        if NavigationRules.modalRefusesDismissal(closedby: route.props["closedby"]) { return "its closedby is \"none\"" }
-        guard let how = way(from: root, route) else { return "its navigationBack control is disabled or has no press handler" }
+        if NavigationRules.modalRefusesDismissal(closedby: route.props["closedby"]) {
+            return refuseDismissal(route, "its closedby is \"none\"")
+        }
+        guard let how = way(from: root, route) else {
+            return refuseDismissal(route, "its navigationBack control is disabled or has no press handler")
+        }
         if case .press(let id) = how, presenter.dialogs.active !== route, presenter.dialogs.entries.contains(where: { $0.routeBase === route }) {
             // A pushed child hides and gates the base's control. Dismissing its sheet still invokes that control's action.
             guard let control = presenter.views[id], !sequence(first: control as NSView, next: { self.presenter.menus.parent(of: $0) })
-                .contains(where: { ($0 as? NodeView)?.props["inert"] == "true" }) else { return "its navigationBack control is inert" }
+                .contains(where: { ($0 as? NodeView)?.props["inert"] == "true" }) else {
+                return refuseDismissal(route, "its navigationBack control is inert")
+            }
             presenter.commitPendingEdit()
             presenter.dispatchPress(id)
         } else { take(how, from: root, route) }
@@ -289,7 +341,7 @@ extension NavigationHost {
 
     /// `state.navigation.back` (the agent): how Back goes now, or that it does not.
     var backObservation: Any {
-        guard canGoBack, let how = back else { return NSNull() }
+        guard canGoBack, let how = back ?? inspectorSource.flatMap({ way(from: $0.root, $0.route) }) else { return NSNull() }
         switch how {
         case .press(let id): return ["press": Int(id)]
         case .navigate(let location): return ["navigate": location]

@@ -274,19 +274,116 @@ pub fn type_properties(plan: &Plan, every: bool) -> Vec<(String, StyleId, String
     out
 }
 
-/// Each type token's size property whose size is a text style in the
-/// default tuple, with that style's name: a bound `font` naming it writes
-/// the style's weight and leading where the token writes none, as the
-/// literal's name does (`rows.rs`), so a development build matches release.
+fn type_text_style(value: &str) -> Option<(&str, u8)> {
+    let size = exact_kernel::style::theme::typeface::parts(value)?.size;
+    let index = relative::text_style(size)?;
+    Some((size, index))
+}
+
+/// Whether a type token's size names a text style in at least one app tuple
+/// and does not name the same text style in every tuple.
+pub fn varying_size_style(plan: &Plan, row: &exact_plan::ThemeRow) -> bool {
+    if row.slices.len == 0 {
+        return false;
+    }
+    let first = type_text_style(value_at(plan, row, 0)).map(|(_, i)| i);
+    let mut any = first.is_some();
+    let mut differs = false;
+    for tuple in 1..row.slices.len {
+        let current = type_text_style(value_at(plan, row, tuple)).map(|(_, i)| i);
+        any |= current.is_some();
+        if current != first {
+            differs = true;
+        }
+    }
+    any && differs
+}
+
+/// Per-tuple custom properties for the weight and leading that a varying type
+/// token's text-style size fills (`--x-<name>-style-weight`, `-style-leading`).
+pub fn type_style_properties(plan: &Plan, every: bool) -> Vec<(String, StyleId, String)> {
+    let mut out: Vec<(String, StyleId, String)> = Vec::new();
+    let taken = crate::modes::properties(plan);
+    let types = type_properties(plan, every);
+    for r in plan.theme.iter() {
+        if kind(r) != Some(Kind::Type) || !varying_size_style(plan, r) {
+            continue;
+        }
+        let name = plan.str(r.name);
+        let base: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        for (id, suffix) in [
+            (StyleId::FontWeight, "style-weight"),
+            (StyleId::LineHeight, "style-leading"),
+        ] {
+            if font_part(plan, Kind::Type, id, value_at(plan, r, 0)).is_some() {
+                continue;
+            }
+            let first = format!("--x-{base}-{suffix}");
+            let (mut prop, mut n) = (first.clone(), 1);
+            while taken.iter().any(|(_, p)| *p == prop)
+                || types.iter().any(|(.., p)| *p == prop)
+                || out.iter().any(|(.., p)| *p == prop)
+            {
+                prop = format!("{first}-{n}");
+                n += 1;
+            }
+            out.push((name.to_string(), id, prop));
+        }
+    }
+    out
+}
+
+/// The weight or leading CSS that type token `name`'s size fills in `tuple`:
+/// the tuple's text style value, or `initial` where that tuple's size is not a
+/// text style.
+pub fn style_fill_at(plan: &Plan, name: &str, id: StyleId, tuple: u32) -> Option<String> {
+    let row = plan.theme.iter().find(|r| plan.str(r.name) == name)?;
+    if kind(row) != Some(Kind::Type) {
+        return None;
+    }
+    let val = value_at(plan, row, tuple);
+    Some(match type_text_style(val) {
+        Some((_, style)) => match id {
+            StyleId::FontWeight => {
+                relative::text_style_weight(style, exact_kernel::style::metrics::Column::Web)
+                    .to_string()
+            }
+            _ => relative::text_style_leading(
+                style,
+                exact_kernel::style::metrics::Column::Web,
+                relative::MEDIUM,
+            )
+            .css(),
+        },
+        None => "initial".to_string(),
+    })
+}
+
+/// Each type token's size property whose size is the same text style in every
+/// tuple, with that style's name: a bound `font` naming it writes the style's
+/// weight and leading where the token writes none, as the literal's name does
+/// (`rows.rs`), so a development build matches release. Tokens whose text style
+/// varies by mode resolve weight and leading through [`type_style_properties`].
 pub fn size_styles(plan: &Plan, every: bool) -> Vec<(String, String)> {
     type_properties(plan, every)
         .into_iter()
         .filter(|(_, id, _)| *id == StyleId::FontSize)
         .filter_map(|(name, _, prop)| {
             let row = plan.theme.iter().find(|r| plan.str(r.name) == name)?;
-            let size = exact_kernel::style::theme::typeface::parts(value_at(plan, row, 0))?.size;
-            let style = size.starts_with("-exact-") || size.starts_with("-apple-system-");
-            style.then(|| (format!("var({prop})"), size.to_string()))
+            if varying_size_style(plan, row) {
+                return None;
+            }
+            let (size, _) = type_text_style(value_at(plan, row, 0))?;
+            Some((format!("var({prop})"), size.to_string()))
         })
         .collect()
 }

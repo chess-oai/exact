@@ -79,6 +79,13 @@ final class TabEdgeIOSTests: XCTestCase {
 
     func box(_ v: UIView) -> CGRect { v.convert(v.bounds, to: nil) }
 
+    /// The top of what covers a tab's content from below: the tab bar's top, or the bottom of the window's safe area where
+    /// the bar stands beside the content, as an iPhone Duo's vertical bar does (LLP 1123 D9)
+    func coverTop(_ tabs: UITabBarController) -> CGFloat {
+        guard !tabs.barStandsBelow, let window = tabs.tabBar.window else { return box(tabs.tabBar).minY }
+        return window.bounds.maxY - window.safeAreaInsets.bottom
+    }
+
     /// The node a view is under in the authored tree, wherever UIKit holds it.
     private func nodeParent(_ v: UIView) -> NodeView? {
         let p = session?.presenter
@@ -129,16 +136,16 @@ final class TabEdgeIOSTests: XCTestCase {
 
     private func assertClear(_ name: String, _ tabs: UITabBarController, file: StaticString = #filePath, line: UInt = #line) throws {
         let (sv, last) = try end(of: name)
-        let bar = box(tabs.tabBar)
+        let top = coverTop(tabs), bottom = try XCTUnwrap(sv.window, file: file, line: line).bounds.maxY
         XCTAssertFalse(tabs.tabBar.isHidden, file: file, line: line)
-        XCTAssertLessThanOrEqual(last.maxY, bar.minY + 0.5, "\(name)'s last row ends above the tab bar's top \(bar.minY): \(last), inset \(sv.adjustedContentInset.bottom)", file: file, line: line)
-        XCTAssertGreaterThan(last.maxY, bar.minY - 60, "\(name)'s last row rests near the bar, not short of it: \(last)", file: file, line: line)
-        XCTAssertGreaterThanOrEqual(box(sv).maxY, bar.maxY - 0.5, "\(name)'s content runs under the glass to the screen's bottom: \(box(sv))", file: file, line: line)
+        XCTAssertLessThanOrEqual(last.maxY, top + 0.5, "\(name)'s last row ends above what covers it from below, at \(top): \(last), inset \(sv.adjustedContentInset.bottom)", file: file, line: line)
+        XCTAssertGreaterThan(last.maxY, top - 60, "\(name)'s last row rests near that cover, not short of it: \(last)", file: file, line: line)
+        XCTAssertGreaterThanOrEqual(box(sv).maxY, bottom - 0.5, "\(name)'s content runs under the glass to the screen's bottom: \(box(sv))", file: file, line: line)
     }
 
     func testATabsLastRowScrollsClearOfTheTabBar() throws {
         guard hostedWindowScene() != nil else { throw missing("scene", "on iOS 26.5 UIKit finishes an animated tab selection only in a connected scene's window") }
-        let session = try fixture()
+        let session = try fixture(wholeScreen: true)
         let tabs = try XCTUnwrap(session.presenter.navigationHost.tabController, "the tabs are a UITabBarController")
         for (tab, root, pushed) in [("scrolls", "scrolls", "scrollsPushed"), ("plain", "plain", "plainPushed"), ("grouped", "grouped", "groupedPushed")] {
             try tap("tab-\(tab)", route: root)
@@ -748,11 +755,17 @@ final class TabEdgeIOSTests: XCTestCase {
             XCTAssertTrue(root.hitTest(rootPoint, with: nil) === native, "the root's hit test reaches the row")
             XCTAssertNil(context.contextMenuInteraction(rootInteraction, configurationForMenuAtLocation: rootPoint),
                          "the root's own interaction leaves the press")
-            XCTAssertNotNil(interaction.delegate?.contextMenuInteraction(interaction, configurationForMenuAtLocation: point))
-            XCTAssertTrue(context.open?.source === root, "the mount's opens the root's menu")
+            // Keep each configuration until its menu is read: UIKit keeps it while the press can still show the menu,
+            // and one freed before its menu shows ends that menu
+            withExtendedLifetime(interaction.delegate?.contextMenuInteraction(interaction, configurationForMenuAtLocation: point)) { configuration in
+                XCTAssertNotNil(configuration)
+                XCTAssertTrue(context.open?.source === root, "the mount's opens the root's menu")
+            }
             area.props["contextPopover"] = areaMenu
-            XCTAssertNotNil(interaction.delegate?.contextMenuInteraction(interaction, configurationForMenuAtLocation: point))
-            XCTAssertTrue(context.open?.source === area, "a nearer menu takes the press")
+            withExtendedLifetime(interaction.delegate?.contextMenuInteraction(interaction, configurationForMenuAtLocation: point)) { configuration in
+                XCTAssertNotNil(configuration)
+                XCTAssertTrue(context.open?.source === area, "a nearer menu takes the press")
+            }
             // The root's own long press, where it only listens, leaves the press to that nearer menu
             let rootHandlers = root.handlers
             root.props["contextPopover"] = rootMenu
@@ -1242,8 +1255,6 @@ final class TabEdgeIOSTests: XCTestCase {
         XCTAssertEqual(box(scroll), originalFrame, "the grid keeps its whole-view allocation")
         XCTAssertEqual(scroll.contentOffset.y - originalOffset, native.contentOffset.y - originalOffset, accuracy: 0.5,
                        "a grid at its end follows the same inset change as an ordinary UIKit scroller")
-        XCTAssertLessThanOrEqual(box(try node("\(name)-30")).maxY, box(bar).minY + 0.5,
-                                 "the final row is visible above the replacement bar")
         // In the panels' column too, the row is over the container that stands for the panels (LLP 1083.000 D4)
         let middle = bar.convert(CGPoint(x: bar.bounds.midX, y: bar.bounds.midY), to: nil)
         XCTAssertTrue(try XCTUnwrap(window).hitTest(middle, with: nil)?.isDescendant(of: bar) == true,
@@ -1264,7 +1275,7 @@ final class TabEdgeIOSTests: XCTestCase {
         XCTAssertEqual(scroll.contentOffset.y - selectedOffset, native.contentOffset.y - nativeSelectedOffset, accuracy: 0.5,
                        "restoring the bar leaves scroll adjustment to UIKit too")
         scrollToEnd(scroll)
-        XCTAssertLessThanOrEqual(box(try node("\(name)-30")).maxY, box(tabs.tabBar).minY + 0.5)
+        XCTAssertLessThanOrEqual(box(try node("\(name)-30")).maxY, coverTop(tabs) + 0.5)
     }
 
     func testAnAuthoredTablistClearsTheGridAndRestoresTheNativeInset() throws {

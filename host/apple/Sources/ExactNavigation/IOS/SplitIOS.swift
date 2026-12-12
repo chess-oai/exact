@@ -17,22 +17,34 @@ import ExactKit
 /// laid out wide from the start sends its delegate no expansion.
 private final class SplitController: UISplitViewController {
     var laidOut: () -> Void = {}
+    var appeared: () -> Void = {}
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         laidOut()
+    }
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        appeared()
     }
 }
 
 final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     private let write: ([UIViewController], UINavigationController, Bool) -> Bool
-    let controller: UISplitViewController = SplitController(style: .doubleColumn)
+    /// Whether this split was built in UIKit's `.tripleColumn` style (LLP 1127 D1, #3502).
+    let triple: Bool
+    let controller: UISplitViewController
     /// The list's column, N0: the stack's root route.
     let list: UINavigationController
-    /// The detail's column, N1: the routes above the root.
+    /// The middle column, N1 (`.supplementary`), when `triple` is true.
+    let supplementary: UINavigationController?
+    /// The detail's column (`.secondary`): N2 when `triple`, N1 when double.
     let detail: UINavigationController
-    /// The detail while the stack is at its root: keeps N1's bar (and with it UIKit's
-    /// sidebar button) and mounts the root route's `navigationSplit="placeholder"` box when
-    /// one is authored and the split is expanded (LLP 1127 D17).
+    /// Keeps `.supplementary`'s bar (and UIKit's sidebar button in portrait) while an expanded
+    /// triple split stands at its root with no middle route selected.
+    private let emptySupplementary: UIViewController?
+    /// The detail while the stack is at its root (or at a middle route with no detail): keeps
+    /// `.secondary`'s bar (and with it UIKit's sidebar button) and mounts the `navigationSplit="placeholder"`
+    /// box when one is authored and the split is expanded (LLP 1127 D17).
     let empty = SplitPlaceholderController()
     /// What UIKit shows changed: it collapsed or expanded, or showed or hid the list.
     var changed: () -> Void = {}
@@ -68,7 +80,7 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
 
     private func holdsResultsTransfer(_ search: HeaderSearch) -> Bool {
         releasingResults || controller.transitionCoordinator != nil
-            || list.transitionCoordinator != nil || detail.transitionCoordinator != nil
+            || list.transitionCoordinator != nil || supplementary?.transitionCoordinator != nil || detail.transitionCoordinator != nil
             || search.presenting || search.dismissing || search.controller.transitionCoordinator != nil
     }
 
@@ -81,7 +93,7 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     }
 
     private func detailProjection(_ stack: [RouteController], expanded: Bool) -> [UIViewController] {
-        let routes = Array(stack.dropFirst())
+        let routes = partition(stack).detail
         guard let search = pairedSearch, search.placesResultsInDetail, search.resultsHoldDetail, let results = search.results else {
             return routes.isEmpty ? [empty] : routes
         }
@@ -192,9 +204,30 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     }
     private(set) var writing = false
     var columnsAboutToMove: Bool { aboutToMove != nil }
-    var showsList: Bool { !controller.isCollapsed && controller.displayMode != .secondaryOnly }
-    var overlaysDetail: Bool { !controller.isCollapsed && [.oneOverSecondary, .twoOverSecondary].contains(controller.displayMode) }
-    var projectedDetailTop: RouteController? { stack.dropFirst().last }
+    var showsList: Bool {
+        guard !controller.isCollapsed else { return false }
+        if triple { return [.twoBesideSecondary, .twoOverSecondary, .twoDisplaceSecondary].contains(controller.displayMode) }
+        return controller.displayMode != .secondaryOnly
+    }
+    var overlaysDetail: Bool {
+        !controller.isCollapsed && [.oneOverSecondary, .twoOverSecondary, .twoDisplaceSecondary].contains(controller.displayMode)
+    }
+    /// Partition a nonmodal stack prefix `[r0, ...]` into primary (`root`), optional supplementary
+    /// (`middle` when `triple` and the runner marks `r1` as a middle site), and secondary (`detail`).
+    struct Columns {
+        let root: RouteController?
+        let middle: RouteController?
+        let detail: [RouteController]
+    }
+    func partition(_ stack: [RouteController]) -> Columns {
+        guard let root = stack.first else { return Columns(root: nil, middle: nil, detail: []) }
+        if triple, stack.count > 1, rule?.middleSplit?.route == stack[1].node.id {
+            return Columns(root: root, middle: stack[1], detail: Array(stack.dropFirst(2)))
+        }
+        return Columns(root: root, middle: nil, detail: Array(stack.dropFirst()))
+    }
+    var projectedMiddle: RouteController? { partition(stack).middle }
+    var projectedDetailTop: RouteController? { partition(stack).detail.last }
 
     /// UIKit is moving the columns, inside its animation (`moveAlong`).
     var columnsMove: () -> Void = {}
@@ -213,12 +246,18 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     var listNode: UInt32?
     /// The row the sidebar list was last told is the detail's (`syncSplit`).
     var sidebarRow: UInt32?
+    /// The row the supplementary list was last told is the detail's (`syncSplit`).
+    var supplementaryRow: UInt32?
     /// Each base a row's press brought or moved, by its route, with the row
     /// and the base's location then (`NavigationHost.listPress`).
     var pressedRows: [UInt32: (row: UInt32, at: String?)] = [:]
+    /// Each detail base a row's press in the supplementary column brought or moved.
+    var pressedSupplementaryRows: [UInt32: (row: UInt32, at: String?)] = [:]
     /// The rows' presses, oldest first, until the session holds none of
     /// their batches (`NavigationHost.listPress`).
     var presses: [Press] = []
+    /// Presses from the supplementary column's list, tracked separately from `list`'s.
+    var supplementaryPresses: [Press] = []
     struct Press {
         let row: UInt32
         /// The batches the press made, numbered above `after` and through
@@ -235,6 +274,8 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     /// The base, by its route, and its location, as the last batch synced
     /// left them (`NavigationHost.creditPresses`).
     var lastBase: (id: UInt32, at: String?)?
+    /// The detail base (P[2]) as the last batch synced left it, for supplementary list press attribution.
+    var lastDetailBase: (id: UInt32, at: String?)?
     /// The runner's rule as this sync's `reshape` read it, and the location
     /// of N1's top when it was last shown: a `replace` keeps the route and
     /// moves its location, and is a new detail all the same (`show`).
@@ -247,13 +288,13 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     /// What `changed` last reported.
     private var told: Showing?
     private struct Showing: Equatable {
-        let collapsed: Bool, mode: UISplitViewController.DisplayMode, nested: Bool
+        let collapsed: Bool, mode: UISplitViewController.DisplayMode, nested: Bool, supplementaryNested: Bool
         // The list column's ground follows the style, which an embedder may change in place (LLP 1127 D3)
         let material: Bool
     }
-    /// Whether the detail is the launch's start location, which no act or link chose, and N1 has not shown yet: the
-    /// split's first collapse then keeps it behind the list (LLP 1127 D4). Set by the host at the launch's install.
-    var startDetailUnchosen = false
+    /// The column the split's first collapse shows while the launch's detail has not shown yet (LLP 1127 D4), set by
+    /// the host at the launch's install (`launchTop(_:routes:)`); nil when UIKit's proposal stands.
+    var launchTop: UISplitViewController.Column?
     /// The questions UIKit is asking the delegate before it collapses or expands, nested ones included (`adapting`).
     private var questionDepth = 0
     /// The split's transition coordinator when UIKit last asked a question: UIKit moves N1 between the columns after
@@ -269,11 +310,23 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
         return current === questionCoordinator
     }
 
-    init(list: UINavigationController, detail: UINavigationController,
+    init(list: UINavigationController, supplementary: UINavigationController? = nil, detail: UINavigationController,
          write: @escaping ([UIViewController], UINavigationController, Bool) -> Bool) {
         self.write = write
+        self.triple = supplementary != nil
+        self.controller = SplitController(style: supplementary != nil ? .tripleColumn : .doubleColumn)
         self.list = list
+        self.supplementary = supplementary
         self.detail = detail
+        if supplementary != nil {
+            let vc = UIViewController()
+            #if os(iOS)
+            vc.view.backgroundColor = .systemBackground
+            #endif
+            self.emptySupplementary = vc
+        } else {
+            self.emptySupplementary = nil
+        }
         super.init()
         empty.split = self
         #if os(iOS)
@@ -291,8 +344,35 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
         controller.primaryBackgroundStyle = .sidebar
         #endif
         (controller as? SplitController)?.laidOut = { [weak self] in self?.laidOut() }
+        #if os(iOS)
+        (controller as? SplitController)?.appeared = { [weak self] in
+            guard let self, self.paired, self.searchState.paused, self.controller.viewIfLoaded?.window != nil else { return }
+            self.changed()
+        }
+        #endif
         controller.setViewController(list, for: .primary)
+        if let supplementary { controller.setViewController(supplementary, for: .supplementary) }
         controller.setViewController(detail, for: .secondary)
+    }
+
+    /// The column navigation controllers owned by this split, leading to trailing.
+    var columnNavigations: [UINavigationController] {
+        [list] + [supplementary].compactMap { $0 } + [detail]
+    }
+    /// Every navigation controller owned by this split, including the optional inspector.
+    var allNavigations: [UINavigationController] {
+        columnNavigations + [inspector].compactMap { $0 }
+    }
+    /// Whether `nav` is a pushed column of this split (`.supplementary` or `.secondary`).
+    func isPushedColumn(_ nav: UINavigationController) -> Bool {
+        nav === detail || (supplementary != nil && nav === supplementary)
+    }
+    /// Whether `nav` is currently nested inside `list` (`.primary`) while collapsed.
+    func isNested(_ nav: UINavigationController?) -> Bool {
+        guard let nav else { return false }
+        if nav === detail { return detailNested }
+        if let supplementary, nav === supplementary { return supplementaryNested }
+        return false
     }
 
     /// Whether UIKit is moving N1 between the columns, read from UIKit's state, not stored (LLP 1127 D23): a question is
@@ -310,7 +390,7 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     /// Whether neither UIKit's move nor a transition of the split or its columns runs: the split may be written.
     var atRest: Bool {
         !adapting && controller.transitionCoordinator == nil
-            && NavigationHost.pushOrPop(on: list) == nil && NavigationHost.pushOrPop(on: detail) == nil
+            && columnNavigations.allSatisfy { NavigationHost.pushOrPop(on: $0) == nil }
     }
     /// UIKit is transferring navigation items between columns. Laying out their bars here can assert.
     var laysOutItself: Bool { adapting || aboutToMove != nil }
@@ -331,43 +411,59 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
         return controller.traitCollection.horizontalSizeClass != .compact
     }
     var settledCollapsed: Bool { controller.isCollapsed && !adapting }
-    var nested: Bool { list.viewControllers.contains { $0 === detail } }
-    /// Whether N1's routes are in the stack UIKit shows: in their column, or
-    /// nested in N0. Collapsed, a pop of N1 off N0 leaves its routes in it.
-    var showsDetail: Bool { adapting || !controller.isCollapsed || nested }
-    /// Whether N0's pop of N1 keeps N1's routes or is r1's Back, asked once for each pop (LLP 1127 D12)
+    /// Whether `.supplementary` is currently nested inside `.primary` (collapsed triple split).
+    var supplementaryNested: Bool { supplementary.map { s in list.viewControllers.contains { $0 === s } } ?? false }
+    /// Whether `.secondary` is currently nested inside `.primary`.
+    var detailNested: Bool { list.viewControllers.contains { $0 === detail } }
+    /// Whether any trailing column is nested inside `.primary`.
+    var nested: Bool { detailNested || supplementaryNested }
+    /// Whether `.supplementary`'s routes are in the stack UIKit shows: in their column, or nested in N0.
+    var showsSupplementary: Bool { supplementary != nil && (adapting || !controller.isCollapsed || supplementaryNested) }
+    /// Whether `.secondary`'s routes are in the stack UIKit shows: in their column, or
+    /// nested in N0. Collapsed, a pop of N2/N1 off N0 leaves its routes in it.
+    var showsDetail: Bool { adapting || !controller.isCollapsed || detailNested }
+    /// Whether N0's pop of `.secondary` keeps its routes or is its first route's Back (LLP 1127 D12).
     var keepsOnPop: () -> Bool = { true }
+    /// Whether N0's pop of `.supplementary` keeps its routes or is its route's Back (LLP 1127 D12).
+    var keepsOnSupplementaryPop: () -> Bool = { true }
     enum ListPop { case keeps, closes }
-    /// Whether N1 has been nested in N0 since the split last expanded or a pop of it was decided
-    private var armed = false
-    private var decided: ListPop?
-    /// Whether the host is taking N1 off N0 itself (`reveal(.primary)`, collapsed), which is no pop: the list it then
-    /// shows decides nothing, and N1's routes behind it are kept
-    private var detaching = false
-
-    /// What N0's pop of N1 decided, collapsed (LLP 1127 D12): N1 keeps its routes, out of sight, or the pop was r1's
-    /// Back and closes them. It is decided once, the first time the collapsed split shows the list after N1 was nested
-    /// in N0, so a fact that changes later decides nothing. Nil while N1 shows, and where the list came on top with N1
-    /// never nested since the split collapsed, as after a fold UIKit answered with the list, which holds its routes.
-    func listPop() -> ListPop? {
-        if !controller.isCollapsed {
-            armed = false; decided = nil; detaching = false
-        } else if nested {
-            // N1's routes are in the stack the person sees again, where a refused Back leaves them with no move of their
-            // own, so the next pop of them is followed too (`NavigationHost.followPops`)
-            if !detaching, !armed { for route in detailRoutes { route.held = true } }
-            if !detaching { armed = true; decided = nil }
-        } else {
-            detaching = false
+    private struct PopLatch {
+        var armed = false
+        var decided: ListPop?
+        var detaching = false
+        mutating func update(collapsed: Bool, nested: Bool, adapting: Bool, routes: [RouteController], keeps: () -> Bool) -> ListPop? {
+            if !collapsed {
+                armed = false; decided = nil; detaching = false
+            } else if nested {
+                if !detaching, !armed { for route in routes { route.held = true } }
+                if !detaching { armed = true; decided = nil }
+            } else {
+                detaching = false
+            }
+            guard collapsed, !nested, !adapting else { return nil }
+            if armed { decided = keeps() ? .keeps : .closes; armed = false }
+            return decided
         }
-        guard controller.isCollapsed, !nested, !adapting else { return nil }
-        if armed { decided = keepsOnPop() ? .keeps : .closes; armed = false }
-        return decided
     }
-    /// Forgets what N0's pop of N1 decided, for a pop the router followed as a Back to a search's results, which is
-    /// the result branch's own Back whatever the pop decided (LLP 1127.000 D3): the routes N1 then holds behind the
-    /// results are kept, out of sight
-    func forgetListPop() { armed = false; decided = nil }
+    private var detailPopLatch = PopLatch()
+    private var suppPopLatch = PopLatch()
+
+    /// What N0's pop of `.secondary` decided, collapsed (LLP 1127 D12): `.secondary` keeps its routes, out of sight,
+    /// or the pop was its first route's Back and closes them. Decided once when `.secondary` leaves N0 after being
+    /// nested there.
+    func listPop() -> ListPop? {
+        detailPopLatch.update(collapsed: controller.isCollapsed, nested: detailNested, adapting: adapting,
+                              routes: detailRoutes, keeps: keepsOnPop)
+    }
+    /// What N0's pop of `.supplementary` decided, collapsed (LLP 1127 D12).
+    func supplementaryPop() -> ListPop? {
+        guard supplementary != nil else { return nil }
+        return suppPopLatch.update(collapsed: controller.isCollapsed, nested: supplementaryNested, adapting: adapting,
+                                   routes: supplementaryRoutes, keeps: keepsOnSupplementaryPop)
+    }
+    /// Forgets what N0's pop of `.secondary` decided, for a pop the router followed as a Back to a search's results
+    /// (LLP 1127.000 D3): the routes `.secondary` then holds behind the results are kept, out of sight.
+    func forgetListPop() { detailPopLatch.armed = false; detailPopLatch.decided = nil }
     /// Whether the list's column has UIKit's sidebar material (`primaryBackgroundStyle`, which tvOS has not).
     var material: Bool {
         #if os(iOS)
@@ -381,19 +477,29 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     func paintSidebar() {
         (list.stackRoutes.first as? RouteController)?.paintBackdrop()
     }
-    /// The routes N1 holds.
+    /// The routes `.supplementary` holds (empty for `.doubleColumn`).
+    var supplementaryRoutes: [RouteController] { supplementary?.stackRoutes.compactMap { $0 as? RouteController } ?? [] }
+    /// The routes `.secondary` holds.
     var detailRoutes: [RouteController] { detail.stackRoutes.compactMap { $0 as? RouteController } }
     /// The controller whose top the person sees.
-    var front: UINavigationController { showsDetail && !detailRoutes.isEmpty ? detail : list }
+    var front: UINavigationController {
+        if showsDetail && !detailRoutes.isEmpty { return detail }
+        if showsSupplementary && !supplementaryRoutes.isEmpty, let supplementary { return supplementary }
+        return list
+    }
     /// The routes the columns hold, root first, shown or kept out of sight (`kept`): what a write of the router's
-    /// stack is compared with. N1's routes after a pop that was r1's Back are in neither.
+    /// stack is compared with. Routes after a pop that was a route's Back are in neither.
     var held: [RouteController] {
-        let kept = self.kept
-        return list.stackRoutes.prefix(1).compactMap { $0 as? RouteController } + (showsDetail ? detailRoutes : kept)
+        let keptSupp = keptSupplementary, keptDet = keptDetail
+        return list.stackRoutes.prefix(1).compactMap { $0 as? RouteController }
+            + (showsSupplementary ? supplementaryRoutes : keptSupp)
+            + (showsDetail ? detailRoutes : keptDet)
     }
     /// The routes UIKit shows as one stack, root first.
     var shown: [RouteController] {
-        list.stackRoutes.prefix(1).compactMap { $0 as? RouteController } + (showsDetail ? detailRoutes : [])
+        list.stackRoutes.prefix(1).compactMap { $0 as? RouteController }
+            + (showsSupplementary ? supplementaryRoutes : [])
+            + (showsDetail ? detailRoutes : [])
     }
     #if os(iOS)
     func setSearchOwner(_ owner: RouteController, children: [UInt32]) {
@@ -596,19 +702,19 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     }
 
     /// Whether `nav` is one of the columns'.
-    func holds(_ nav: UINavigationController) -> Bool { nav === list || nav === detail || nav === inspector }
+    func holds(_ nav: UINavigationController) -> Bool { nav === list || nav === supplementary || nav === detail || nav === inspector }
 
     /// Whether UIKit is moving the columns or their stacks: a push or pop in
-    /// either, the split's own transition (`show(_:)`, a rotation), or an
+    /// any column, the split's own transition (`show(_:)`, a rotation), or an
     /// expansion or a collapse (LLP 1127 D15).
     var inTransition: Bool {
         adapting || controller.transitionCoordinator != nil
-            || [list, detail].contains { $0.transitionCoordinator?.presentationStyle == UIModalPresentationStyle.none }
+            || columnNavigations.contains { $0.transitionCoordinator?.presentationStyle == UIModalPresentationStyle.none }
     }
 
     /// Whether UIKit is running an interactive navigation transition on the on-window split or its columns.
     var interactiveTransition: Bool {
-        controller.viewIfLoaded?.window != nil && [controller, list, detail].contains {
+        controller.viewIfLoaded?.window != nil && ([controller] + columnNavigations).contains {
             guard $0.viewIfLoaded?.window != nil, let coordinator = $0.transitionCoordinator else { return false }
             return coordinator.isInteractive && coordinator.presentationStyle == .none
         }
@@ -616,53 +722,100 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
 
     /// How deep the stack is that `nav`'s pop recognizer pops, for the gate
     /// (`NavigationHost.popMayBegin`, LLP 1127 D10); nil for a stack not the
-    /// split's. N1's pops its routes while it shows them. Collapsed, N0's pops
-    /// N1 only while N1 holds just one route: with more, it would take them
-    /// all, bypassing a refused Back on the top one.
+    /// split's. Each trailing column's pops its routes while it shows them.
+    /// Collapsed, N0's pops the topmost nested column only while it holds just
+    /// one route: with more, it would take them all, bypassing a refused Back
+    /// on the top one.
     func popDepth(_ nav: UINavigationController) -> Int? {
         if nav === detail { return showsDetail ? detail.viewControllers.count : 0 }
+        if let supplementary, nav === supplementary { return showsSupplementary ? supplementary.viewControllers.count : 0 }
         guard nav === list else { return nil }
-        return nested && detailRoutes.count == 1 ? 2 : 0
+        if detailNested { return detailRoutes.count == 1 ? list.viewControllers.count : 0 }
+        if supplementaryNested { return supplementaryRoutes.count == 1 ? list.viewControllers.count : 0 }
+        return 0
     }
 
     /// The controller whose bar holds Back for the stack, and how many
     /// routes that Back goes through: collapsed, N0's over the whole stack;
-    /// expanded, N1's over its own routes.
+    /// expanded, `.secondary`'s over its own routes.
     var backBar: (nav: UINavigationController, depth: Int) {
         controller.isCollapsed && !adapting ? (list, shown.count) : (detail, detail.viewControllers.count)
     }
 
+    /// Whether UIKit lays the primary sidebar directly over the supplementary column (iPadOS 26/27
+    /// Liquid Glass `.twoOverSecondary`, where primary and supplementary share x = 0) rather than
+    /// side-by-side (`f0.maxX <= f1.midX`).
+    private var primaryOverlaysSupplementary: Bool {
+        guard let supplementary, let pView = list.viewIfLoaded, let sView = supplementary.viewIfLoaded,
+              pView.window != nil, sView.window != nil, let host = controller.viewIfLoaded else { return false }
+        return pView.convert(pView.bounds, to: host).maxX > sView.convert(sView.bounds, to: host).midX
+    }
+
     /// How UIKit shows the columns against the stack's top while nothing is
-    /// presented over them (LLP 1127 D5): beside the detail the list is live
-    /// with it, and over the detail only the list is. With the detail alone
-    /// only N1's top is live, so a list the stack's top is shows and is not
-    /// live there. Collapsed, the routes are one stack.
+    /// presented over them (LLP 1127 D5): every visible non-dimmed column's top
+    /// is live (`beside`); any dimmed column (overlaid or displaced detail, or
+    /// supplementary covered by an overlaid primary) or hidden selected column
+    /// is inert (`under`). Collapsed, the routes are one stack, except for the
+    /// visible top over routes kept behind it (`kept`).
     var showing: (beside: [RouteController], under: [RouteController]) {
         guard let root = list.stackRoutes.first as? RouteController else { return ([], []) }
-        // Collapsed, the routes are one stack, but for the list UIKit shows over the detail it keeps (`kept`)
-        if controller.isCollapsed { return kept.isEmpty ? ([], []) : ([root], []) }
+        if controller.isCollapsed {
+            guard !kept.isEmpty else { return ([], []) }
+            let visibleTop: RouteController = (detailNested ? detailRoutes.last : nil)
+                ?? (supplementaryNested ? supplementaryRoutes.first : nil) ?? root
+            return ([visibleTop], [])
+        }
+        let mid = supplementaryRoutes.first
         let top = detailRoutes.last
+        if triple {
+            let leading = [root, mid].compactMap { $0 }
+            let active = [mid, top].compactMap { $0 }
+            switch controller.displayMode {
+            case .twoBesideSecondary:
+                return (leading + (top.map { [$0] } ?? []), [])
+            case .twoOverSecondary, .twoDisplaceSecondary:
+                if primaryOverlaysSupplementary {
+                    return ([root], [mid, top].compactMap { $0 })
+                }
+                return (leading, top.map { [$0] } ?? [])
+            case .oneBesideSecondary:
+                // Supplementary + secondary are tiled and live; primary is hidden.
+                return (active, active.isEmpty ? [root] : [])
+            case .oneOverSecondary:
+                // Supplementary overlays secondary; primary is hidden.
+                return (mid.map { [$0] } ?? [], (top.map { [$0] } ?? []) + (mid == nil && top == nil ? [root] : []))
+            case .secondaryOnly:
+                return (inspecting != nil ? top.map { [$0] } ?? [] : [], top == nil ? [mid ?? root] : [])
+            default:
+                return (leading + (top.map { [$0] } ?? []), [])
+            }
+        }
         if inspecting != nil {
             switch controller.displayMode {
-            case .oneOverSecondary, .twoOverSecondary: return ([root], top.map { [$0] } ?? [])
+            case .oneOverSecondary, .twoOverSecondary, .twoDisplaceSecondary: return ([root], top.map { [$0] } ?? [])
             case .secondaryOnly: return (top.map { [$0] } ?? [], [])
             default: return ([root] + (top.map { [$0] } ?? []), [])
             }
         }
         switch controller.displayMode {
-        case .oneOverSecondary, .twoOverSecondary: return ([root], top.map { [$0] } ?? [])
+        case .oneOverSecondary, .twoOverSecondary, .twoDisplaceSecondary: return ([root], top.map { [$0] } ?? [])
         case .secondaryOnly: return ([], top == nil ? [root] : [])
         default: return ([root], [])
         }
     }
 
-    /// N1's routes UIKit keeps out of sight while the collapsed split shows its list, which the router keeps too and
-    /// the runner is told are hidden (LLP 1127 D5, D12).
-    var kept: [RouteController] {
-        // Every read takes the decision's step, while N1 is nested too, so a nest is seen in the turn it happens
-        let pop = listPop()
-        return controller.isCollapsed && !adapting && !nested && pop != .closes ? detailRoutes : []
+    var keptSupplementary: [RouteController] {
+        let pop = supplementaryPop()
+        return controller.isCollapsed && !adapting && !supplementaryNested && pop != .closes ? supplementaryRoutes : []
     }
+    var keptDetail: [RouteController] {
+        // Every read takes the decision's step, while N2/N1 is nested too, so a nest is seen in the turn it happens
+        let pop = listPop()
+        return controller.isCollapsed && !adapting && !detailNested && pop != .closes ? detailRoutes : []
+    }
+    /// Trailing columns' routes UIKit keeps out of sight while the collapsed split shows an earlier column,
+    /// which the router keeps too and the runner is told are hidden (LLP 1127 D5, D12).
+    var kept: [RouteController] { keptSupplementary + keptDetail }
 
     /// The stack, root first, in the two columns; what UIKit shows of it is
     /// UIKit's. A push or pop within the detail is animated as a stack's is;
@@ -688,15 +841,21 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
         guard let root = stack.first else {
             keepTransition([])
             if !list.viewControllers.isEmpty, !write([], list, false) { return false }
+            if let supplementary, !supplementary.viewControllers.isEmpty, !write([], supplementary, false) { return false }
             return Self.same(detail.viewControllers, [empty]) || write([empty], detail, false)
         }
+        let cols = partition(stack)
+        let middle = cols.middle
+        let detailStack = cols.detail
         let rest = Array(stack.dropFirst())
         // Compare with the routes the columns hold, so a request kept during a move still reveals its detail, and so does
-        // a detail the router keeps after refusing r1's Back
+        // a detail the router keeps after refusing a column's Back
         let current = Array(held.dropFirst())
+        let currentDetail = showsDetail ? detailRoutes : keptDetail
         let moved = relocated || list.stackRoutes.first !== root || !current.elementsEqual(rest, by: ===)
         let hadDetail = !current.isEmpty
-        let column: [UIViewController] = [root] + (nested ? [detail] : [])
+        let nestedColumns: [UIViewController] = list.viewControllers.dropFirst().filter { $0 === supplementary || $0 === detail }
+        let column: [UIViewController] = [root] + nestedColumns
         if !Self.same(list.viewControllers, column), !write(column, list, false) { return false }
         let collapsed = controller.isCollapsed
         let revealDetail = revealsDetail ?? moved
@@ -707,41 +866,73 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
             showsPrimary = showsPrimary || searchState.collapseToPrimary
         }
         #endif
-        // The host's own detach is held only while the projection asks for the list over nested N1 (`listPop`)
-        if !(collapsed && nested && showsPrimary) { detaching = false }
+        let returnsToMiddle = triple && collapsed && detailNested && supplementaryNested
+            && middle != nil && supplementaryRoutes.first === middle && detailStack.isEmpty && !showsPrimary
+        // The host's own detach is held only while the projection asks to pop nested columns (`listPop`)
+        if !(collapsed && nested && showsPrimary) && !returnsToMiddle {
+            detailPopLatch.detaching = false
+            suppPopLatch.detaching = false
+        }
         if collapsed, nested, showsPrimary {
-            // Let UIKit pop nested N1 with its routes and zoom still in place
+            // Let UIKit pop nested column(s) with their routes and zoom still in place
             reveal(.primary, animated: animated)
             #if os(iOS)
             if needsResultsProjection { return false }
             #endif
             return true
         }
+        if returnsToMiddle {
+            // Let UIKit pop nested `.secondary` off N0 back to `.supplementary` with its routes still in place
+            reveal(.supplementary, animated: animated)
+            return true
+        }
+        if let supplementary {
+            let nextSupplementary: [UIViewController]
+            if let middle {
+                nextSupplementary = [middle]
+            } else if !collapsed, detailStack.isEmpty, let emptySupplementary {
+                nextSupplementary = [emptySupplementary]
+            } else {
+                nextSupplementary = []
+            }
+            if !Self.same(supplementary.viewControllers, nextSupplementary),
+               !write(nextSupplementary, supplementary, false) { return false }
+            if collapsed, supplementaryNested, middle == nil, !detailStack.isEmpty {
+                // Switched from a middle-column branch to a direct destination while collapsed: drop empty N1 from N0.
+                suppPopLatch.armed = false; suppPopLatch.decided = nil; suppPopLatch.detaching = false
+                let direct: [UIViewController] = [root] + (detailNested ? [detail] : [])
+                if !Self.same(list.viewControllers, direct), !write(direct, list, false) { return false }
+            } else if collapsed, !supplementaryNested, detailNested, middle != nil {
+                // Switched from a direct destination to a middle-column branch while collapsed: restore N1 under N2.
+                let stacked: [UIViewController] = [root, supplementary] + (detailStack.isEmpty ? [] : [detail])
+                if !Self.same(list.viewControllers, stacked), !write(stacked, list, false) { return false }
+            }
+        }
         #if os(iOS)
         let next = detailProjection(stack, expanded: !collapsed)
         guard prepareResults(for: next) else { return false }
         #else
-        let next: [UIViewController] = rest.isEmpty ? [empty] : rest
+        let next: [UIViewController] = detailStack.isEmpty ? [empty] : detailStack
         #endif
         let projected = next.compactMap { $0 as? RouteController }
         let writingDetail = !Self.same(detail.viewControllers, next)
         if !collapsed || !projected.isEmpty || writingDetail { keepTransition(projected) }
         if writingDetail {
-            // Animate within N1 when it is nested or expanded. Expanded, a replacement over the
+            // Animate within `.secondary` when it is nested or expanded. Expanded, a replacement over the
             // same base arrives as a push and a replacement of the base swaps in place.
-            let arrives = !current.isEmpty && !current.contains { $0 === projected.last }
-            let within = !current.isEmpty && !projected.isEmpty
-                && NavigationRules.isPushOrPop(from: current.map(ObjectIdentifier.init), to: projected.map(ObjectIdentifier.init))
+            let arrives = !currentDetail.isEmpty && !currentDetail.contains { $0 === projected.last }
+            let within = !currentDetail.isEmpty && !projected.isEmpty
+                && NavigationRules.isPushOrPop(from: currentDetail.map(ObjectIdentifier.init), to: projected.map(ObjectIdentifier.init))
             #if os(iOS)
             let choosingResult = detail.topViewController is HeaderSearchResults && next.first is HeaderSearchResults && next.count > 1
             #else
             let choosingResult = false
             #endif
-            let movesWithinDetail = collapsed ? nested && (within || arrives)
-                : within || (arrives && projected.count > 1 && current.first === projected.first)
+            let movesWithinDetail = collapsed ? detailNested && (within || arrives)
+                : within || (arrives && projected.count > 1 && currentDetail.first === projected.first)
                     || choosingResult
-            if movesWithinDetail, let top = projected.last, !current.contains(where: { $0 === top }), collapsed || projected.count > 1 {
-                willPush(top, projected.count > 1 ? projected[projected.count - 2] : root)
+            if movesWithinDetail, let top = projected.last, !currentDetail.contains(where: { $0 === top }), collapsed || projected.count > 1 {
+                willPush(top, projected.count > 1 ? projected[projected.count - 2] : (middle ?? root))
             }
             #if os(iOS)
             let departingResults = detail.viewControllers.compactMap { $0 as? HeaderSearchResults }
@@ -766,10 +957,22 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
         // projects again with the reveal still owed (`NavigationHost.reconcileSplits`)
         guard controller.isCollapsed == collapsed, !laysOutItself else { return false }
         if collapsed {
-            // UIKit animates the push of N1 itself when it is outside N0
-            if !rest.isEmpty, !nested, revealDetail { reveal(.secondary, animated: animated) }
+            if !detailStack.isEmpty, !detailNested, revealDetail {
+                if triple && middle == nil {
+                    // Direct sidebar destination without a middle column: push `.secondary` onto N0 skipping empty N1.
+                    _ = write([root, detail], list, animated)
+                } else {
+                    reveal(.secondary, animated: animated)
+                }
+            } else if triple, middle != nil, detailStack.isEmpty, revealDetail {
+                if !supplementaryNested || detailNested { reveal(.supplementary, animated: animated) }
+            }
         } else if moved || revealDetail {
-            if !rest.isEmpty, revealDetail, overlaysDetail { reveal(.secondary, animated: animated) }
+            if !detailStack.isEmpty, revealDetail, overlaysDetail { reveal(.secondary, animated: animated) }
+            else if triple, middle != nil, detailStack.isEmpty, revealDetail,
+                    [.secondaryOnly, .twoOverSecondary, .twoDisplaceSecondary].contains(controller.displayMode) {
+                reveal(.supplementary, animated: animated)
+            }
             if rest.isEmpty, hadDetail, controller.displayMode == .secondaryOnly { reveal(.primary, animated: animated) }
         }
         return true
@@ -795,7 +998,14 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     /// UIKit's `show(_:)`, animated as UIKit animates it only where `animated`
     /// (not under the agent's frozen clock, nor before the split's first frame).
     private func reveal(_ column: UISplitViewController.Column, animated: Bool) {
-        if column == .primary, controller.isCollapsed, nested { armed = false; decided = nil; detaching = true }
+        if controller.isCollapsed {
+            if column == .primary, nested {
+                detailPopLatch.armed = false; detailPopLatch.decided = nil; detailPopLatch.detaching = true
+                suppPopLatch.armed = false; suppPopLatch.decided = nil; suppPopLatch.detaching = true
+            } else if column == .supplementary, detailNested {
+                detailPopLatch.armed = false; detailPopLatch.decided = nil; detailPopLatch.detaching = true
+            }
+        }
         if animated { controller.show(column) } else { UIView.performWithoutAnimation { controller.show(column) } }
     }
 
@@ -805,10 +1015,12 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     /// UIKit ended without a report may have come to rest.
     private func laidOut() {
         _ = listPop()
+        _ = supplementaryPop()
         mayRest()
-        // N1 has shown beside the list, so the next fold follows UIKit's proposal
-        if startDetailUnchosen, !adapting, !controller.isCollapsed, detail.viewIfLoaded?.window != nil { startDetailUnchosen = false }
-        let now = Showing(collapsed: controller.isCollapsed, mode: controller.displayMode, nested: nested, material: material)
+        // A trailing column has shown beside the list, so the next fold follows UIKit's proposal
+        if launchTop != nil, !adapting, !controller.isCollapsed, detail.viewIfLoaded?.window != nil { launchTop = nil }
+        let now = Showing(collapsed: controller.isCollapsed, mode: controller.displayMode,
+                          nested: detailNested, supplementaryNested: supplementaryNested, material: material)
         guard now != told else { return }
         told = now
         DispatchQueue.main.async { [weak self] in self?.changed() }
@@ -894,10 +1106,22 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
 
     // Collapsed, the detail is on top while N1 holds a route (LLP 1127 D3's
     // answer), wherever a presentation over the split was opened from.
+    /// The column a split installed with `routes` routes shows on top at its launch's first collapse (LLP 1127 D4):
+    /// the list over the start location's detail, which no act or link chose, so it shows once the split expands, as
+    /// after a fold UIKit answered with the list (D12); the detail a link or the routes' `launch=` named, which a link's
+    /// reveal owes (D14, LLP 1038 D5). UIKit proposes the list for a split installed expanded in a compact window.
+    static func launchTop(_ session: ExactSession?, routes: Int) -> UISplitViewController.Column? {
+        guard routes > 1, let session, session.firstDrawMs == nil else { return nil }
+        return switch session.openedAt {
+        case .start: .primary
+        case .named: .secondary
+        case nil: nil
+        }
+    }
     func splitViewController(_ svc: UISplitViewController,
                              topColumnForCollapsingToProposedTopColumn proposedTopColumn: UISplitViewController.Column) -> UISplitViewController.Column {
-        // Collapsing, N0's own transition ends and then N1's
-        asked(finishing: [list, detail], beginUnbegun: true) { collapseAnswer(proposedTopColumn) }
+        // Collapsing, each column's own transition ends in leading-to-trailing order
+        asked(finishing: columnNavigations, beginUnbegun: true) { collapseAnswer(proposedTopColumn) }
     }
     private func collapseAnswer(_ proposedTopColumn: UISplitViewController.Column) -> UISplitViewController.Column {
         columnsWillChange()
@@ -905,18 +1129,24 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
         if #available(iOS 26.0, *), let inspector, controller.viewController(for: .inspector) === inspector {
             controller.setViewController(nil, for: .inspector)
         }
-        // UIKit's proposal stands (LLP 1127 D4), but for two answers of the app's: nothing selected, the list; the
-        // search's results in front, the list they then cover, so that a fold keeps the search in front, the selected
-        // detail behind it (LLP 1127.000 D3)
+        // UIKit's proposal stands (LLP 1127 D4), but for answers of the app's: nothing selected, the list;
+        // middle selected with no detail, the supplementary column; search results in front, the list.
         let resultsInFront = pairedSearch.map { $0.open && searchState.primaryForeground && $0.results?.visible == true } ?? false
         #else
         let resultsInFront = false
         #endif
-        // The start location's detail stays behind the list at the launch's first collapse, as after a fold UIKit
-        // answered with the list (D12): no act or link chose it, so it shows once the split expands
-        let startsOnList = startDetailUnchosen
-        startDetailUnchosen = false
-        let top: UISplitViewController.Column = projectedDetailTop == nil || resultsInFront || startsOnList ? .primary : proposedTopColumn
+        // The launch's first collapse shows what the launch chose (`launchTop`), whichever column UIKit proposes
+        let launchTop = self.launchTop
+        self.launchTop = nil
+        let cols = partition(stack)
+        let top: UISplitViewController.Column
+        if resultsInFront || launchTop == .primary || (cols.middle == nil && cols.detail.isEmpty) {
+            top = .primary
+        } else if cols.middle != nil && cols.detail.isEmpty {
+            top = .supplementary
+        } else {
+            top = launchTop ?? proposedTopColumn
+        }
         #if os(iOS)
         if paired {
             pairedSearch?.preparePostureMove()
@@ -930,15 +1160,14 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
             return top
         }
         #endif
-        if top == .secondary { listWillBeCovered() }
+        if top == .secondary || top == .supplementary { listWillBeCovered() }
         return top
     }
     func splitViewController(_ svc: UISplitViewController,
                              displayModeForExpandingToProposedDisplayMode proposedDisplayMode: UISplitViewController.DisplayMode) -> UISplitViewController.DisplayMode {
-        // Expanding, N0's own transition ends and then N1's, neither laid out: N0's pop of N1 asked for in the
-        // question's turn leaves N1 N0's child as UIKit moves it to its column, which crashes plain UIKit
-        // (`UIViewControllerHierarchyInconsistency`) unless the call has ended it (LLP 1127 D23)
-        asked(finishing: [list, detail], beginUnbegun: false) { expandAnswer(proposedDisplayMode) }
+        // Expanding, each column's own transition ends without laying out: N0's pop asked for in the
+        // question's turn leaves its nested column as N0's child, which crashes plain UIKit unless ended (LLP 1127 D23)
+        asked(finishing: columnNavigations, beginUnbegun: false) { expandAnswer(proposedDisplayMode) }
     }
     private func expandAnswer(_ proposedDisplayMode: UISplitViewController.DisplayMode) -> UISplitViewController.DisplayMode {
         columnsWillChange()

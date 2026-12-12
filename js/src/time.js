@@ -236,8 +236,10 @@
     }
     function arm(api, run, ms, args) {
       var call = owner(api),
-        id = next++;
-      armed.set(id, { call: call, due: Math.ceil(time() + ms), run: run, args: args });
+        id = next++,
+        at = time();
+      // The runner's wire uses whole milliseconds. A zero delay is already due.
+      armed.set(id, { call: call, due: ms === 0 ? Math.floor(at) : Math.ceil(at + ms), run: run, args: args });
       return id;
     }
     fixed("setTimeout", function setTimeout(callback, delay) {

@@ -23,7 +23,10 @@ extension Agent {
             return view(req).map { ($0, $0, nil) }
         }
         func seen(_ target: Target) -> CGRect? {
-            if target.rect == nil, case .view(let drawn, _)? = presenter.groupedLists?.shown(target.node) { return box(drawn) }
+            if target.rect == nil, let aim = presenter.groupedLists?.shown(target.node) {
+                if case .view(let drawn, _) = aim { return box(drawn) }
+                return nil
+            }
             if target.node.window == nil || target.rect == nil && presenter.groupedLists?.draws(target.node.id) == true { return nil }
             return box(target.view, region: target.rect)
         }

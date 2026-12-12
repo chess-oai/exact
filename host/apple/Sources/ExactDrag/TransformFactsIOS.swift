@@ -58,7 +58,7 @@ extension Presenter {
                 if !view.transform.isIdentity || !view.layer.affineTransform().isIdentity
                     || !(view.layer.presentation()?.affineTransform().isIdentity ?? true) { return nil }
                 if (view.layer.animationKeys() ?? []).contains(where: { $0.contains("transform") || $0.contains("position") || $0.contains("bounds") }) { return nil }
-            } else if target.rotate != 0 || !target.contextTransform.isIdentity { return nil }
+            } else if target.rotate != 0 || !target.contextTransform.isIdentity || target.style["transform"] != nil { return nil }
             ancestor = view.superview
         }
         // UIView.frame is undefined under a nonidentity transform. Bounds and

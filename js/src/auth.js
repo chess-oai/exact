@@ -5,7 +5,8 @@
   "use strict";
   global.__exact_auth = function (env) {
     var host = env.host,
-      answerOnly = env.answerOnly;
+      answerOnly = env.answerOnly,
+      storageError = env.storageError;
     // `authCallback()` is this carrier's callback, known before PAR: a native
     // build's granted `auth.callback`, the web's `<origin>/.exact/auth/callback`
     // (D2); a device fact, so bake compiles no answer that asks.
@@ -16,6 +17,7 @@
     global.authCallback = function authCallback() {
       answerOnly("authCallback()");
       var callback = host(12, "callback", "");
+      if (callback === "render") throw storageError("authCallback() is unavailable during render", "render", true);
       if (callback === undefined) throw new Error("authCallback(): the grants name no auth.callback");
       return callback;
     };

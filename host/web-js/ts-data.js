@@ -7,7 +7,7 @@
 // use); `openAuthSession` is auth.js.
 // The runtime's bindings load before the app's module and what it imports, so ts-fetch.js takes the page's own
 // functions before any app code runs.
-import { activeCall, answering, dropTimers, files as bodyFiles, letGo, Promise as AnswerPromise, SOCKET_AND_FETCH, useFetch } from './ts-fetch.js';
+import { activeCall, answering, dropTimers, files as bodyFiles, letGo, mapperRefusal, onRaw, Promise as AnswerPromise, SOCKET_AND_FETCH, useFetch } from './ts-fetch.js';
 // The sources' `fetch`: ts-fetch.js's, or ts-fetch-refused.js's where no source holds a network grant (the build names it).
 import { fetch as sourceFetch } from '__FETCH_MODULE__';
 import * as source from '__APP_TS__';
@@ -268,45 +268,60 @@ const moduleWatched = new Map(); // module key -> sources
 // failed (LLP 1162 D2). Only a call's start waits: its arguments, its cause and whether input started its answer are
 // read as it is made. One whose turn comes after its answer was let go or given up (`call.abandoned`) is never made,
 // as the native prelude withdraws a request it has not handed over (js/src/prelude.js `__exact_forget`).
-const moduleQueues = new WeakMap(); // an answer's call with a package call out -> the turns of its calls that wait
-// A waiting call's arguments: copied whole, or their own fields alone where a value in them cannot be copied.
-const argumentsNow = args => { try { return structuredClone(args); } catch { return { ...args }; } };
-function nextModuleCall(owner) {
-  const waiting = moduleQueues.get(owner);
-  if (owner.abandoned || (!owner.settled && letGo(owner))) for (const turn of waiting.splice(0)) turn(false);
-  if (waiting.length) waiting.shift()(true); else moduleQueues.delete(owner);
+const moduleQueues = new WeakMap(), queuedOwners = new Set(), ABORT = { error: 'AbortError', message: 'the call was let go' };
+const moduleGone = o => !!o && (o.abandoned || (!o.settled && letGo(o)));
+const cloneArgs = a => { if (a == null) return a; try { return structuredClone(a); } catch { return { ...a }; } };
+const dropQueue = o => { queuedOwners.delete(o); for (const t of moduleQueues.get(o)?.splice(0) ?? []) t(0); };
+const pruneQueues = () => {
+  let retry;
+  for (const o of queuedOwners) {
+    const r = o.ticket?.r;
+    if ((r?.family ?? r)?.unheard?.some(([, a]) => a.call === o)) retry = 1;
+    else if (moduleGone(o)) dropQueue(o);
+  }
+  if (retry) queueMicrotask(pruneQueues);
+};
+function nextModuleCall(o) {
+  const w = moduleQueues.get(o);
+  if (!w) return;
+  if (moduleGone(o)) dropQueue(o);
+  const t = w.shift();
+  if (!w.length) queuedOwners.delete(o);
+  if (t) t(1); else moduleQueues.delete(o);
 }
-// Whether the answer that made the call still wants its reply is its call's `wanted`, its ticket's `held` (rt.js
-// `reply`), which a registration's reply reads (LLP 1133.011 D11).
 globalThis.__exact_module = body => {
-  const key = `${body.extension}.${body.source}${body.owner ? `#${body.owner}` : ''}`, call = activeCall(), before = answering.call;
+  const mapped = mapperRefusal();
+  if (mapped) return Promise.reject(mapped);
+  const key = `${body.extension}.${body.source}${body.owner ? `#${body.owner}` : ''}`, before = answering.call;
   if (body.source && watching) (moduleWatched.get(key) ?? moduleWatched.set(key, new Set()).get(key)).add(watching);
-  // Background work's context has no name and is no answer (ts-fetch.js `backgroundCall`).
   const context = answering.call ?? answering.promiseCall, owner = context?.name === undefined ? null : context;
+  if (moduleGone(owner)) return Promise.resolve(ABORT);
   const live = c => !!c && !c.settled && (c.turn || (c.wanted ? c.wanted() : true));
-  const startedByInput = context?.input === true && live(context);
-  const sent = !rt.Origin.dataCause && live(call) ? { ...body, origin: call.origin } : body;
-  const start = sent => {
-    const before = answering.call;
-    answering.call = call;
+  const startedByInput = context?.input === true && live(context), call = owner ?? (context ? null : activeCall());
+  const sent = { ...body, args: cloneArgs(body.args), ...(!rt.Origin.dataCause && live(call) ? { origin: call.origin } : null) };
+  const kept = () => !owner || (!owner.abandoned && (owner.settled || (owner.wanted?.() ?? true)));
+  const step = d => { if (owner) { owner.m = (owner.m | 0) + d; owner.recount?.(); } if ((!owner || owner.unticketed) && rt.inflight) rt.inflight.n += d; };
+  const start = s => {
+    const b = answering.call; answering.call = call;
     try {
-      const reply = rt.Origin.callData?.(sent, () => call?.wanted?.() ?? true, startedByInput, tsGrantSet) ?? Promise.resolve({ error: 'NotSupportedError' });
-      if (owner) { const next = () => nextModuleCall(owner); Promise.resolve(reply).then(next, next); }
+      const reply = rt.Origin.callData?.(s, kept, startedByInput, tsGrantSet) ?? Promise.resolve({ error: 'NotSupportedError' });
+      if (owner) onRaw(reply, () => nextModuleCall(owner));
       return reply;
-    } catch (e) { if (owner) nextModuleCall(owner); throw e; }
-    finally { answering.call = before; }
+    } catch (e) { if (owner) nextModuleCall(owner); throw e; } finally { answering.call = b; }
   };
   answering.call = call;
   try {
-    // Counted from when it is made, its wait included.
-    return ordinary(() => {
-      const waiting = owner && moduleQueues.get(owner);
-      if (!waiting) { if (owner) moduleQueues.set(owner, []); return start(sent); }
-      // What `callData` reads as a call starts, read now: its arguments, and its cause, since the answer or handler
-      // that made it may have ended by then. The start folds that cause with the ones in flight.
-      const later = { ...sent, args: argumentsNow(sent.args), cause: rt.Origin.dataCause?.(sent.cause ?? sent.origin) };
-      return new Promise(resolve => waiting.push(mine => resolve(mine ? new Promise(started => started(start(later))) : { error: 'AbortError', message: 'the call was let go' })));
+    const out = ordinary(() => {
+      const w = owner && moduleQueues.get(owner);
+      if (!w) { if (owner) moduleQueues.set(owner, []); return start(sent); }
+      const later = { ...sent, cause: rt.Origin.dataCause?.(sent.cause ?? sent.origin) };
+      return new Promise(r => {
+        w.push(m => r(m ? new Promise(s => s(start(later))) : ABORT));
+        queuedOwners.add(owner);
+      });
     });
+    step(1); onRaw(out, () => step(-1));
+    return out;
   } finally { answering.call = before; }
 };
 (globalThis.exact ??= {}).announceModule = topic => announce(topic, 'module');
@@ -323,7 +338,11 @@ const pageModule = () => loadOnce(moduleLoads, "page", () => load().then(m => m.
   changed: topic => announce(topic, 'native'),
 })));
 const native = Object.freeze({
-  get available() { return true; },
+  get available() {
+    const call = answering.call ?? answering.promiseCall;
+    if (globalThis.__exactRender && call) call.fact = true;
+    return true;
+  },
   call() { if (overlaying.on) throw inOverlay('native.call()'); throw new Error('native.call: the web has no synchronous module call; use native.later'); },
   watch(topic) { if (overlaying.on) throw inOverlay('native.watch()'); if (!watching) throw new Error('native.watch outside an answer'); watch(String(topic)); },
   // Counted on its answer as an ordinary fetch is (ts-fetch.js `ordinary`, LLP 1016.000 D9).
@@ -459,8 +478,8 @@ function compressLimits(from, to, options) {
 const optionsRefusal = (...args) => { const out = imageOptions(...args); return out instanceof Error ? out : null; };
 const isDocument = args => args.slice(0, 2).some(p => typeof p === 'string' && p.startsWith('doc:/'));
 // A write's `expect` (LLP 1069.010.000 D2a) is the glue's, documents only.
-const expecting = (m, args) => ['writeFile', 'atomicWriteFile', 'appendFile'].includes(m) && args[2]?.expect;
-const expectRefusal = (m, args) => expecting(m, args) && !isDocument(args) ? new TypeError(`storage.fs.${m}(): expect is for doc:/ paths`) : null;
+const writesBytes = m => ['writeFile', 'atomicWriteFile', 'appendFile'].includes(m);
+const expectRefusal = (m, args) => writesBytes(m) && args[2]?.expect && !isDocument(args) ? new TypeError(`storage.fs.${m}(): expect is for doc:/ paths`) : null;
 const READ_BYTES = 12_582_900;
 const RESULT_LIMIT = 'storage result exceeds its byte limit';
 // Stateless bounded range-read arguments (#3640), checked and snapshotted once before queueing.
@@ -493,7 +512,7 @@ function readRangeArgs(args) {
 // call keeps its refusal, which lists that answer in `open` (checkpoint.js `answers`); a stream is listed by its ticket.
 function refuseInRender(api, owner, unavailable = 'storage') {
   rt.journal.push(`t=${rt.clock.now} ${unavailable} refused (render): ${owner?.name ?? owner?.streamName ?? 'background work'}: ${api}: a page rendered on the server has no ${unavailable}; the reader's page asks again`);
-  if (owner) { owner.refused = api; owner.recount?.(); }
+  if (owner) { owner.refused = api; owner.recount?.(); globalThis.__exactHttpChanged?.(); }
   answering.onSettle?.();
   return new Promise(() => {});
 }
@@ -659,7 +678,10 @@ function storageOf(grants) {
         }
         const wrongExpect = expectRefusal(m, args);
         if (wrongExpect) return Promise.reject(wrongExpect);
-        const captured = structuredClone(args);
+        const data = args[1];
+        const captured = writesBytes(m) && args.length === 2 && typeof args[0] === 'string' && ArrayBuffer.isView(data)
+          ? [args[0], new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()]
+          : structuredClone(args);
         if (captured.slice(0, /^(rename|copyFile)$/.test(m) ? 2 : 1).some(knownFolderPath)) {
           return Promise.reject(Object.assign(new Error('NotSupportedError: well-known folders are unavailable on this host'), { name: 'NotSupportedError', code: 'failed' })).catch(refused);
         }
@@ -689,6 +711,7 @@ export function install(data, rustSources = null, modules = null) {
   // What an answer's timers run on (ts-fetch.js `arm`). Set once the app's module has run: a draw from then on
   // outside an answer is refused as outside one, not as during initialization (ts-fetch.js `answerOnly`).
   answering.page = { clock: rt.clock, journal: rt.journal, drive: rt.drive, time: rt.time, Origin: rt.Origin };
+  rt.LetGo?.push(pruneQueues);
   const clockWarned = new Set();
   // LLP 1195.000 D2.4 / Q2: mark clock-reading calls and warn once per app resource.
   answering.onClockRead = () => {
@@ -831,7 +854,7 @@ export function install(data, rustSources = null, modules = null) {
       pendingAnswers++;
       // Once: an answer let go while its timers were armed never settles, and ends here (ts-fetch.js `dropTimers`).
       // `abandoned`: it ended without answering, let go or given up, so a package call it left waiting is not made.
-      const settle = abandoned => { if (call.settled) return; call.abandoned = abandoned === true || letGo(call); call.settled = true; dropTimers(call); answering.untraced.delete(call); pendingAnswers--; if (!pendingAnswers && owed) { owed = false; leftOpen(); } };
+      const settle = abandoned => { if (call.settled) return; call.abandoned = abandoned === true || letGo(call); call.settled = true; if (call.abandoned) dropQueue(call); dropTimers(call); answering.untraced.delete(call); call.recount?.(); pendingAnswers--; if (!pendingAnswers && owed) { owed = false; leftOpen(); } };
       call.abandon = () => settle(true);
       // A stream opened in a later turn (ts-fetch.js `stream`) is the answer, as one opened by its source is: its ticket
       // opens it (request-send.js `late`), and what the async function goes on to return is not the answer. An upload's
@@ -853,6 +876,7 @@ export function install(data, rustSources = null, modules = null) {
       return { promise: r.then(v => (settle(), conv(shaped(v), result, target_)), e => { settle(); leftOpen(); throw e; }), store: seen.read, clock: clocked, effects: [...(effects ?? []), stood], call, watches: call.watches, madeBy: call };
     }
     call.settled = true; dropTimers(call); answering.untraced.delete(call);
+    if (call.m > 0 && rt.inflight) { call.unticketed = true; rt.inflight.n += call.m; }
     let value;
     try { value = conv(shaped(r), result, target_); } catch (e) { answering.discardSocketOps?.(call.socketOps, e?.message ?? e); throw e; }
     return { v: value, store: seen.read, clock: clocked, effects, watches: call.watches, madeBy: call };
@@ -887,7 +911,7 @@ export function install(data, rustSources = null, modules = null) {
     if (typeof handler !== 'function') return null;
     const cause = rt.Origin.from ? rt.Origin.from(from) : null;
     const origin = cause ? cause.origin : (from ?? 'tool');
-    const before = answering.call, call = answering.call = { stream: null, mutation: true, name, turn: true, cause, origin };
+    const before = answering.call, call = answering.call = { stream: null, mutation: true, name, turn: true, cause, origin, unticketed: true };
     if (origin !== 'app') answering.untraced.add(call);
     const entry = cause ? { cause } : null;
     if (entry) rt.Origin.toolCauses?.add(entry);

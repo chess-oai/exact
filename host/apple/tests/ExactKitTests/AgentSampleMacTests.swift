@@ -891,7 +891,7 @@ final class AgentSampleGlassMacTests: XCTestCase {
             func scopesChanged() {}
             func flushScopes() {}
             func windowLeaving(_ window: FocusWindow?) {}
-            var hasTabHatches: Bool { false }
+            var hasTabContainerHatch: Bool { false }
             func tabsHatch(_ controller: AnyObject?, event: UInt32, index: Int) {}
             func tabContainerHatch(names: [String], nodes: [UInt32], selected: Int, controllers: [AnyObject]) -> AnyObject? { nil }
             func tabNodesChanged(_ nodes: [UInt32]) {}

@@ -230,7 +230,8 @@ final class ScrollSnapIOSTests: XCTestCase {
             let (node, scroll) = try strip([("center", 0, 150), ("center", 300, 150), ("center", 450, 450)], vertical: vertical)
             XCTAssertEqual(scroll.decelerationRate, .fast)
             for (projection, expected): (CGFloat, CGFloat) in [(40, 0), (190, 225), (500, 500), (700, 600)] {
-                var target = vertical ? CGPoint(x: 17, y: projection) : CGPoint(x: projection, y: 17)
+                // UIKit proposes no move along the axis the strip does not scroll, which has no range
+                var target = vertical ? CGPoint(x: scroll.contentOffset.x, y: projection) : CGPoint(x: projection, y: scroll.contentOffset.y)
                 node.scrollViewWillEndDragging(scroll, withVelocity: .zero, targetContentOffset: &target)
                 XCTAssertEqual(vertical ? target.y : target.x, expected, accuracy: 0.01)
                 XCTAssertEqual(vertical ? target.x : target.y, vertical ? scroll.contentOffset.x : scroll.contentOffset.y)
@@ -406,19 +407,62 @@ final class ScrollSnapIOSTests: XCTestCase {
 
     func testATypeChangeSettlesTheAxesItsTypeNames() throws {
         let p = Presenter()
-        let (_, sv) = try strip((0..<3).map { ("start", Double($0) * 300, 300) }, presenter: p)
-        p.apply(wireBatch([snapType("x mandatory", both: true),
+        let (_, sv) = try strip((0..<3).map { ("start", Double($0) * 300, 300) }, type: "none", presenter: p)
+        p.apply(wireBatch([snapType("none", both: true),
                            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 300],
                            ["op": "content", "id": 1, "w": 900, "h": 900],
                            ["op": "frame", "id": 11, "x": 300, "y": 300, "w": 300, "h": 300],
                            ["op": "props", "id": 1, "set": ["scrollLeft": "260", "scrollTop": "260"]]]))
         XCTAssertEqual(sv.contentOffset, CGPoint(x: 260, y: 260))
-        p.apply(wireBatch([snapType("none", both: true), snapType("x mandatory", both: true)]))
+        p.apply(wireBatch([snapType("x mandatory", both: true)]))
+        XCTAssertEqual(sv.contentOffset, CGPoint(x: 300, y: 260))
+        p.apply(wireBatch([snapType("none", both: true), ["op": "props", "id": 1, "set": ["scrollLeft": "260", "scrollTop": "260"]]]))
         XCTAssertEqual(sv.contentOffset, CGPoint(x: 260, y: 260))
         p.apply(wireBatch([snapType("y mandatory", both: true)]))
         XCTAssertEqual(sv.contentOffset, CGPoint(x: 260, y: 300))
         p.apply(wireBatch([snapType("both mandatory", both: true)]))
         XCTAssertEqual(sv.contentOffset, CGPoint(x: 300, y: 300))
+    }
+
+    /// CSS Scroll Snap 1 §4.1.2 (#2839): authored programmatic offsets (`scrollLeft` / `scrollTop`)
+    /// snap along each axis `scroll-snap-type` names and ignore `scroll-snap-stop: always` on explicit jumps.
+    func testAuthoredOffsetSnapsPerCssScrollSnap() throws {
+        let p = Presenter()
+        let (node, sv) = try strip((0..<4).map { ("start", Double($0) * 300, 300) }, type: "x mandatory", stop: "always", presenter: p)
+        p.apply(wireBatch([snapType("x mandatory", both: true),
+                           ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 300],
+                           ["op": "content", "id": 1, "w": 1200, "h": 900],
+                           ["op": "frame", "id": 11, "x": 300, "y": 300, "w": 300, "h": 300],
+                           ["op": "props", "id": 1, "set": ["scrollLeft": "260", "scrollTop": "260"]]]))
+        XCTAssertEqual(sv.contentOffset, CGPoint(x: 300, y: 260), "x mandatory snaps scrollLeft and leaves scrollTop")
+
+        // Explicit programmatic jump bypasses intermediate `scroll-snap-stop: always` areas.
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["scrollLeft": "860"]]]))
+        XCTAssertEqual(sv.contentOffset.x, 900, accuracy: 0.01, "explicit jump reaches nearest area without stopping at page 2")
+
+        // y mandatory snaps scrollTop and leaves scrollLeft.
+        p.apply(wireBatch([snapType("y mandatory", both: true),
+                           ["op": "props", "id": 1, "set": ["scrollLeft": "260", "scrollTop": "260"]]]))
+        XCTAssertEqual(sv.contentOffset, CGPoint(x: 260, y: 300))
+
+        // both mandatory snaps both axes.
+        p.apply(wireBatch([snapType("both mandatory", both: true),
+                           ["op": "props", "id": 1, "set": ["scrollLeft": "260", "scrollTop": "260"]]]))
+        XCTAssertEqual(sv.contentOffset, CGPoint(x: 300, y: 300))
+
+        // Proximity snaps within port/3 (100 pt) and leaves farther offsets unsnapped.
+        p.apply(wireBatch([snapType("x", both: true), ["op": "props", "id": 1, "set": ["scrollLeft": "260"]]]))
+        XCTAssertEqual(sv.contentOffset.x, 300, accuracy: 0.01, "proximity snaps within threshold")
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["scrollLeft": "150"]]]))
+        XCTAssertEqual(sv.contentOffset.x, 150, accuracy: 0.01, "proximity leaves far offset unsnapped")
+
+        // Carried scroll positions (`pendingScrollTransfer`) are reader positions and stay unsnapped.
+        p.apply(wireBatch([snapType("x mandatory", both: true)]))
+        node.pendingScrollLeft = 260
+        node.more.pendingScrollTransfer = true
+        node.applyPendingScroll()
+        node.more.pendingScrollTransfer = false
+        XCTAssertEqual(sv.contentOffset.x, 260, accuracy: 0.01, "carried offset must not snap")
     }
 
     func testEnablingMandatorySnapWaitsForTheAuthoredAnimation() throws {
@@ -436,13 +480,14 @@ final class ScrollSnapIOSTests: XCTestCase {
         defer { window.isHidden = true }
         window.layoutIfNeeded()
         waitForMainQueue("the scroller's first layout")
-        p.apply(wireBatch([snapType("x mandatory", smooth: true), scrollLeft(260)]))
+        p.apply(wireBatch([snapType("none", smooth: true), scrollLeft(260)]))
+        p.apply(wireBatch([snapType("x mandatory", smooth: true)]))
         XCTAssertTrue(node.authoredScrollAnimating)
         XCTAssertTrue(node.scrollSnap?.typeChangeOwed == true)
         XCTAssertEqual(sv.contentOffset.x, 0, accuracy: 0.01)
         waitFor("the scroll animation and re-snap", facts: {
             "offset \(sv.contentOffset.x), UIKit motion \(sv.scrollsItself), authored motion \(node.authoredScrollAnimating), window \(sv.window === window)"
-        }) { !node.authoredScrollAnimating && sv.contentOffset.x == 300 }
+        }) { !node.authoredScrollAnimating && sv.contentOffset.x == 300 && node.scrollSnap?.typeChangeOwed != true }
         XCTAssertFalse(node.scrollSnap?.typeChangeOwed == true)
     }
 

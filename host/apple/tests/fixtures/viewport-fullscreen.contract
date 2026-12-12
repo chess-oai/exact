@@ -1,0 +1,10 @@
+shape Viewport
+  displayMode: string
+  fullscreen: bool
+
+component App
+  resource viewport = exactViewport() as shape Viewport
+  view
+    column
+      text viewport.displayMode testId="mode"
+      text `${viewport.fullscreen}` testId="fullscreen"

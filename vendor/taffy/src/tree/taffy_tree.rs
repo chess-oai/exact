@@ -100,6 +100,47 @@ impl Default for TaffyConfig {
     }
 }
 
+/// EXACT PATCH 102: bit flags cached on `NodeData` for fast leaf-input normalization.
+const LEAF_NORM_MEASURED_BY_WIDTH: u8 = 1 << 0;
+const LEAF_NORM_PURE: u8 = 1 << 1;
+const LEAF_NORM_NON_BLOCK: u8 = 1 << 2;
+const LEAF_NORM_AUTO_SIZE: u8 = 1 << 3;
+
+#[inline]
+fn compute_leaf_norm_flags(style: &Style) -> u8 {
+    if !style.item_measured_by_width {
+        return 0;
+    }
+    let mut flags = LEAF_NORM_MEASURED_BY_WIDTH;
+    if style.aspect_ratio.is_none()
+        && !style.padding.left.0.uses_percentage()
+        && !style.padding.right.0.uses_percentage()
+        && !style.padding.top.0.uses_percentage()
+        && !style.padding.bottom.0.uses_percentage()
+        && !style.border.left.0.uses_percentage()
+        && !style.border.right.0.uses_percentage()
+        && !style.border.top.0.uses_percentage()
+        && !style.border.bottom.0.uses_percentage()
+    {
+        flags |= LEAF_NORM_PURE;
+        if style.display != Display::Block {
+            flags |= LEAF_NORM_NON_BLOCK;
+        }
+        if style.size.width.is_auto()
+            && style.size.height.is_auto()
+            && style.min_size.width.is_auto()
+            && style.min_size.height.is_auto()
+            && style.max_size.width.is_auto()
+            && style.max_size.height.is_auto()
+            && style.rare.content_min_size.width.is_none()
+            && style.rare.content_min_size.height.is_none()
+        {
+            flags |= LEAF_NORM_AUTO_SIZE;
+        }
+    }
+    flags
+}
+
 /// Layout information for a given [`Node`](crate::node::Node)
 ///
 /// Stored in a [`TaffyTree`].
@@ -132,6 +173,15 @@ struct NodeData {
     /// subtree's algorithms read (`tree/memo.rs`).
     pub(crate) memo_root: bool,
 
+    /// EXACT PATCH 102: precomputed leaf-normalization eligibility flags for `style`,
+    /// avoiding repeated style field reads in `compute_child_layout`.
+    /// Bit 0: `item_measured_by_width`.
+    /// Bit 1: `item_measured_by_width` with no `aspect_ratio` and no percentage/calc padding or border.
+    /// Bit 2: bit 1 + `display != Display::Block` (safe to normalize `axis` to `Both` on `ComputeSize`).
+    /// Bit 3: bit 1 + `size`, `min_size`, `max_size` all `auto` and `content_min_size` none
+    ///        (`InherentSize` and `ContentSize` are identical).
+    pub(crate) leaf_norm_flags: u8,
+
     /// EXACT PATCH 31: cached layout results, allocated on their first store.
     pub(crate) cache: super::cache::LazyCache,
 
@@ -144,6 +194,7 @@ impl NodeData {
     /// Create the data for a new node
     #[must_use]
     pub fn new(style: Rc<Style>) -> Self {
+        let leaf_norm_flags = compute_leaf_norm_flags(&style);
         Self {
             style,
             cache: super::cache::LazyCache::new(),
@@ -152,6 +203,7 @@ impl NodeData {
             has_context: false,
             replay_tracked: false,
             memo_root: false,
+            leaf_norm_flags,
             #[cfg(feature = "detailed_layout_info")]
             detailed_layout_info: DetailedLayoutInfo::None,
         }
@@ -214,6 +266,8 @@ pub struct TaffyTree<NodeContext = ()> {
     multicol_bounds: SecondaryMap<DefaultKey, (Option<f32>, Option<f32>)>,
     // EXACT PATCH 69: where each grid item's box was last placed from (`grid_origin`).
     grid_origins: SecondaryMap<DefaultKey, Point<f32>>,
+    // EXACT PATCH 101: each scroll container's padded in-flow bounds (`inflow_bounds`).
+    inflow_bounds: SecondaryMap<DefaultKey, Rect<f32>>,
     /// EXACT PATCH 80: each outset box's padding as its subtree was last laid out with it.
     outset_paddings: SecondaryMap<DefaultKey, Rect<f32>>,
     /// EXACT PATCH 81: each bar's slot depth on its parent's last final layout.
@@ -467,14 +521,41 @@ where
         inputs: LayoutInput,
         #[cfg(feature = "block_layout")] block_ctx: Option<&mut BlockContext<'_>>,
     ) -> LayoutOutput {
-        // EXACT PATCH 87: a leaf measured by its width alone is asked under no height constraint, so
-        // the heights its parent offers it (min-content, max-content, a line's) share one answer.
-        let inputs = match self.taffy.heights_free
-            && inputs.available_space.height != AvailableSpace::MaxContent
-            && self.taffy.nodes[node_id.into()].style.item_measured_by_width
-        {
-            true => LayoutInput { available_space: Size { height: AvailableSpace::MaxContent, ..inputs.available_space }, ..inputs },
-            false => inputs,
+        // EXACT PATCH 87 + 102: a leaf measured by its width alone answers ComputeSize from its
+        // width constraint alone (when it has no aspect ratio and no percentage/calc padding/border):
+        // - available height is ignored (Patch 87)
+        // - parent_size and known_dimensions_are_definite are ignored for ContentSize (and InherentSize
+        //   when size/min/max are all auto and content_min_size is none)
+        // - known height is ignored for Horizontal-axis ComputeSize probes
+        // - non-block leaves normalize axis to Both so Horizontal/Vertical probes share one cache entry
+        let inputs = if self.taffy.heights_free {
+            let flags = self.taffy.nodes[node_id.into()].leaf_norm_flags;
+            if flags != 0 {
+                let mut norm = inputs;
+                if norm.available_space.height != AvailableSpace::MaxContent {
+                    norm.available_space.height = AvailableSpace::MaxContent;
+                }
+                if (flags & LEAF_NORM_PURE) != 0
+                    && norm.run_mode == RunMode::ComputeSize
+                    && (norm.sizing_mode == crate::SizingMode::ContentSize || (flags & LEAF_NORM_AUTO_SIZE) != 0)
+                    && self.taffy.children[node_id.into()].is_empty()
+                {
+                    norm.sizing_mode = crate::SizingMode::ContentSize;
+                    norm.parent_size = Size::NONE;
+                    norm.known_dimensions_are_definite = Size { width: true, height: true };
+                    if norm.axis == RequestedAxis::Horizontal {
+                        norm.known_dimensions.height = None;
+                    }
+                    if (flags & LEAF_NORM_NON_BLOCK) != 0 {
+                        norm.axis = RequestedAxis::Both;
+                    }
+                }
+                norm
+            } else {
+                inputs
+            }
+        } else {
+            inputs
         };
         #[cfg(all(feature = "flexbox", feature = "grid", feature = "block_layout"))]
         if self.rec.is_some() {
@@ -954,6 +1035,7 @@ where
                 Event::Static { node, position } => self.set_static_position(nodes[*node as usize], *position),
                 Event::Bounds { node, min, max } => self.set_multicol_bounds(nodes[*node as usize], *min, *max),
                 Event::Origin { node, origin } => self.set_grid_origin(nodes[*node as usize], *origin),
+                Event::Inflow { node, bounds } => self.set_inflow_bounds(nodes[*node as usize], *bounds),
                 Event::End { output } => break Some(*output),
                 Event::Visit { .. } | Event::Query { .. } => {
                     let root = (at == memo.first).then_some(inputs);
@@ -1231,6 +1313,16 @@ where
             self.taffy.changed_layout_indices.insert(key, self.taffy.changed_layouts.len());
             self.taffy.changed_layouts.push(node_id);
         }
+    }
+
+    #[inline(always)]
+    fn set_inflow_bounds(&mut self, node_id: NodeId, bounds: Rect<f32>) {
+        if let Some(rec) = self.rec.as_mut() {
+            if let Some(node) = rec.index(node_id) {
+                rec.events.push(Event::Inflow { node, bounds });
+            }
+        }
+        self.taffy.inflow_bounds.insert(node_id.into(), bounds);
     }
 
     #[inline(always)]
@@ -1570,6 +1662,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
             static_positions: SecondaryMap::default(),
             multicol_bounds: SecondaryMap::default(),
             grid_origins: SecondaryMap::default(),
+            inflow_bounds: SecondaryMap::default(),
             outset_paddings: SecondaryMap::default(),
             bar_depths: SecondaryMap::default(),
             bar_slots: SecondaryMap::default(),
@@ -1678,6 +1771,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         self.static_positions.clear();
         self.multicol_bounds.clear();
         self.grid_origins.clear();
+        self.inflow_bounds.clear();
         self.outset_paddings.clear();
         self.bar_depths.clear();
         self.bar_slots.clear();
@@ -1713,6 +1807,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         self.static_positions.remove(key);
         self.multicol_bounds.remove(key);
         self.grid_origins.remove(key);
+        self.inflow_bounds.remove(key);
         self.outset_paddings.remove(key);
         self.bar_depths.remove(key);
         self.bar_slots.remove(key);
@@ -1921,7 +2016,10 @@ impl<NodeContext> TaffyTree<NodeContext> {
     /// Sets the [`Style`] of the provided `node`
     #[inline]
     pub fn set_style(&mut self, node: NodeId, style: impl Into<Rc<Style>>) -> TaffyResult<()> {
-        self.nodes[node.into()].style = style.into();
+        let node_data = &mut self.nodes[node.into()];
+        let style = style.into();
+        node_data.leaf_norm_flags = compute_leaf_norm_flags(&style);
+        node_data.style = style;
         self.mark_dirty(node)?;
         Ok(())
     }
@@ -1929,7 +2027,10 @@ impl<NodeContext> TaffyTree<NodeContext> {
     /// EXACT PATCH 9: [`Self::set_style`] without invalidation. The caller
     /// marks `node` dirty (`mark_dirty` or `mark_dirty_to`) before any layout.
     pub fn set_style_unmarked(&mut self, node: NodeId, style: impl Into<Rc<Style>>) {
-        self.nodes[node.into()].style = style.into();
+        let node_data = &mut self.nodes[node.into()];
+        let style = style.into();
+        node_data.leaf_norm_flags = compute_leaf_norm_flags(&style);
+        node_data.style = style;
     }
 
     /// EXACT PATCH 9: [`Self::set_children`] without invalidation, for children
@@ -2047,6 +2148,14 @@ impl<NodeContext> TaffyTree<NodeContext> {
     /// an absolutely positioned child's grid area's origin; `None` for a node no grid placed.
     pub fn grid_origin(&self, node: NodeId) -> Option<Point<f32>> {
         self.grid_origins.get(node.into()).copied()
+    }
+
+    /// EXACT PATCH 101: a scroll container's in-flow bounds as its last final layout padded them,
+    /// in its padding box's frame (`LayoutPartialTree::set_inflow_bounds`); `None` for a node
+    /// never laid out as one. What its scrollable overflow holds beyond its children's
+    /// contributions, which a caller that moves a contribution recomputes around.
+    pub fn inflow_bounds(&self, node: NodeId) -> Option<Rect<f32>> {
+        self.inflow_bounds.get(node.into()).copied()
     }
 
     /// EXACT PATCH 80: the padding an outset box's subtree was last laid out with, which its
@@ -2538,6 +2647,134 @@ mod tests {
         let ((keyed, exact), (shared, by_width)) = (lay_out(false), lay_out(true));
         assert_eq!(by_width, exact);
         assert!(shared < keyed, "{shared} measures by width, {keyed} by every height");
+    }
+
+    /// EXACT PATCH 102: a leaf measured by its width alone in nested flex rows and columns shares
+    /// ComputeSize cache entries across parent-size, sizing-mode, definiteness, axis, and
+    /// horizontal known-height differences, matching the unnormalized layout bit for bit.
+    #[test]
+    fn nested_flex_leaf_measured_by_width_reuses_compute_size_entries() {
+        let lay_out = |heights_free: bool| {
+            let mut taffy: TaffyTree<()> = TaffyTree::new();
+            taffy.disable_rounding();
+            taffy.set_heights_free(heights_free);
+            let leaf_style = Style {
+                display: Display::Flex,
+                box_sizing: crate::BoxSizing::BorderBox,
+                item_measured_by_width: true,
+                ..Default::default()
+            };
+            let pad = Rect { left: length(4.0), right: length(4.0), top: length(4.0), bottom: length(4.0) };
+            let leaf = taffy.new_leaf_with_context(leaf_style, ()).unwrap();
+            let mut cur = leaf;
+            for depth in 0..4 {
+                let dir = if depth % 2 == 0 { FlexDirection::Row } else { FlexDirection::Column };
+                cur = taffy
+                    .new_with_children(
+                        Style {
+                            display: Display::Flex,
+                            flex_direction: dir,
+                            box_sizing: crate::BoxSizing::BorderBox,
+                            padding: pad,
+                            ..Default::default()
+                        },
+                        &[cur],
+                    )
+                    .unwrap();
+            }
+            let root = taffy
+                .new_with_children(
+                    Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        box_sizing: crate::BoxSizing::BorderBox,
+                        size: Size { width: length(400.0), height: auto() },
+                        ..Default::default()
+                    },
+                    &[cur],
+                )
+                .unwrap();
+
+            let calls = Cell::new(0);
+            taffy
+                .compute_layout_with_measure(root, Size::MAX_CONTENT, |inputs, _, context, style| {
+                    compute_leaf_layout(inputs, style, |_, _| 0.0, |known, space| {
+                        if context.is_none() {
+                            return Size::ZERO;
+                        }
+                        calls.set(calls.get() + 1);
+                        let natural = 175.0_f32;
+                        let word = 56.0_f32;
+                        let at = match (known.width, space.width) {
+                            (Some(w), _) => w.max(word),
+                            (None, AvailableSpace::MinContent) => word,
+                            (None, AvailableSpace::Definite(w)) => w.max(word),
+                            (None, AvailableSpace::MaxContent) => natural,
+                        };
+                        let lines = (natural / at).ceil().max(1.0);
+                        Size {
+                            width: known.width.unwrap_or(natural.min(at)),
+                            height: known.height.unwrap_or(lines * 16.0),
+                        }
+                    })
+                })
+                .unwrap();
+            (calls.get(), *taffy.unrounded_layout(leaf), *taffy.unrounded_layout(root))
+        };
+
+        let (baseline_calls, base_leaf, base_root) = lay_out(false);
+        let (cached_calls, cached_leaf, cached_root) = lay_out(true);
+        assert_eq!(cached_leaf, base_leaf);
+        assert_eq!(cached_root, base_root);
+        assert!(
+            cached_calls * 2 < baseline_calls,
+            "expected >2x fewer leaf measures: cached={cached_calls}, baseline={baseline_calls}"
+        );
+        assert!(cached_calls <= 6, "expected <=6 leaf measures, got {cached_calls}");
+    }
+
+    /// EXACT PATCH 102: a leaf with percentage padding does not drop parent_size during
+    /// ComputeSize normalization, so its layout still matches the unnormalized pass.
+    #[test]
+    fn leaf_with_percent_padding_preserves_parent_size_in_cache_key() {
+        let lay_out = |heights_free: bool| {
+            let mut taffy: TaffyTree<()> = TaffyTree::new();
+            taffy.disable_rounding();
+            taffy.set_heights_free(heights_free);
+            let leaf = taffy
+                .new_leaf_with_context(
+                    Style {
+                        display: Display::Flex,
+                        item_measured_by_width: true,
+                        padding: Rect { left: percent(0.1), right: percent(0.1), top: length(0.0), bottom: length(0.0) },
+                        ..Default::default()
+                    },
+                    (),
+                )
+                .unwrap();
+            let row = taffy
+                .new_with_children(
+                    Style {
+                        display: Display::Flex,
+                        size: Size { width: length(200.0), height: auto() },
+                        ..Default::default()
+                    },
+                    &[leaf],
+                )
+                .unwrap();
+            taffy
+                .compute_layout_with_measure(row, Size::MAX_CONTENT, |inputs, _, context, style| {
+                    compute_leaf_layout(inputs, style, |_, _| 0.0, |known, _| {
+                        if context.is_none() {
+                            return Size::ZERO;
+                        }
+                        Size { width: known.width.unwrap_or(50.0), height: known.height.unwrap_or(20.0) }
+                    })
+                })
+                .unwrap();
+            *taffy.unrounded_layout(leaf)
+        };
+        assert_eq!(lay_out(true), lay_out(false));
     }
 
     /// EXACT PATCH 95: a text centred in a column, whose max-content width fits the column, is not

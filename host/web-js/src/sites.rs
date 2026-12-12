@@ -1,5 +1,7 @@
 //! The plan's child sites, in the order the runner mounts them.
-use exact_plan::{BindingKind, EventKind, Plan, RegionKind};
+use exact_kernel::{NodeType, PropId};
+use exact_plan::{BindingKind, EventKind, NodesId, Plan, RegionKind, RenderPolicy};
+use exact_web::host::template::Parts;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -233,4 +235,209 @@ pub(super) fn instance_paths(plan: &Plan) -> Vec<bool> {
         }
     }
     paths
+}
+
+fn ineligible_slice_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "td"
+            | "th"
+            | "caption"
+            | "colgroup"
+            | "col"
+            | "option"
+            | "optgroup"
+    )
+}
+
+fn ineligible_slice_parent_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "table" | "thead" | "tbody" | "tfoot" | "tr" | "select" | "optgroup" | "colgroup"
+    )
+}
+
+/// Mark single-element subtrees that may yield between adoption slices (`sl` in
+/// `mount.js`, LLP 1048.001 D5). Only plans with rendered routes and without
+/// `portal` emit `sl`; small containers stay unwrapped.
+pub(super) fn sliceable_nodes(
+    plan: &Plan,
+    sites: &Sites,
+    parts: &[Option<Parts>],
+    panels: &[NodesId],
+    routes: &[NodesId],
+    portals: bool,
+    status_owner: impl Fn(u32) -> bool,
+) -> Vec<bool> {
+    let mut slice = vec![false; plan.nodes.len()];
+    let rendered = plan
+        .routes
+        .iter()
+        .any(|r| r.notfound || r.render != RenderPolicy::Client);
+    if !rendered || portals {
+        return slice;
+    }
+
+    fn site_weight(plan: &Plan, sites: &Sites, site: Site, memo: &mut [u32]) -> u32 {
+        match site {
+            Site::Node(n) => {
+                let cached = memo[n as usize];
+                if cached != 0 {
+                    return cached;
+                }
+                let mut w: u32 = 1;
+                for &child in sites.of_node(n) {
+                    w = w.saturating_add(site_weight(plan, sites, child, memo));
+                }
+                memo[n as usize] = w;
+                w
+            }
+            Site::Region(r) => {
+                let row = plan.region(exact_plan::RegionsId(r));
+                let mut best = 0u32;
+                for arm in row.arms.iter() {
+                    let mut sum = 0u32;
+                    for &child in sites.of_arm(arm.0) {
+                        sum = sum.saturating_add(site_weight(plan, sites, child, memo));
+                    }
+                    best = best.max(sum);
+                }
+                1 + best
+            }
+        }
+    }
+
+    let mut weights = vec![0u32; plan.nodes.len()];
+    site_weight(plan, sites, Site::Node(sites.root), &mut weights);
+
+    let is_markdown = |n: u32| -> bool {
+        let row = plan.node(NodesId(n));
+        row.node_type == NodeType::Text as u8
+            && row.bindings.iter().any(|b| {
+                let b = plan.binding(b);
+                b.kind == BindingKind::Prop
+                    && b.id == PropId::Markup as u16
+                    && matches!(
+                        crate::style::literal(plan, plan.code(b.expr)),
+                        Some(v) if v.as_str() == Some("markdown")
+                    )
+            })
+    };
+
+    let parent_ok = |parent: Option<NodesId>| -> bool {
+        let Some(p) = parent else { return true };
+        if is_markdown(p.0) {
+            return false;
+        }
+        parts
+            .get(p.0 as usize)
+            .and_then(|o| o.as_ref())
+            .is_none_or(|part| !ineligible_slice_parent_tag(&part.tag))
+    };
+
+    let node_ok = |n: u32| -> bool {
+        if n == sites.root || status_owner(n) {
+            return false;
+        }
+        if panels.binary_search(&NodesId(n)).is_ok() || routes.binary_search(&NodesId(n)).is_ok() {
+            return false;
+        }
+        let Some(part) = parts.get(n as usize).and_then(|o| o.as_ref()) else {
+            return false;
+        };
+        let Some(nt) = NodeType::from_wire(plan.node(NodesId(n)).node_type) else {
+            return false;
+        };
+        if nt == NodeType::Head || format!("{nt:?}").starts_with("Svg") {
+            return false;
+        }
+        !ineligible_slice_tag(&part.tag)
+    };
+
+    let mut mark_list = |list: &[Site], parent: Option<NodesId>| {
+        if list.len() < 2 || !parent_ok(parent) {
+            return;
+        }
+        let total: u32 = list
+            .iter()
+            .map(|&s| site_weight(plan, sites, s, &mut weights))
+            .fold(0u32, u32::saturating_add);
+        if total < 32 {
+            return;
+        }
+        let min_child = if list.len() >= 16 { 2 } else { 6 };
+        for &s in list {
+            if let Site::Node(n) = s {
+                if weights[n as usize] >= min_child && node_ok(n) {
+                    slice[n as usize] = true;
+                }
+            }
+        }
+    };
+
+    for n in 0..plan.nodes.len() as u32 {
+        mark_list(sites.of_node(n), Some(NodesId(n)));
+    }
+    for a in 0..plan.arms.len() as u32 {
+        let region = plan.region(plan.arm(exact_plan::ArmsId(a)).region);
+        mark_list(sites.of_arm(a), region.parent);
+    }
+    slice
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::emit::emit;
+
+    fn plan(src: &str) -> exact_plan::Plan {
+        contract::compile(src).expect("compile")
+    }
+
+    #[test]
+    fn emits_sl_only_for_heavy_rendered_subtrees() {
+        let panels = "          Panel()\n".repeat(20);
+        let rendered = format!(
+            "routes nav\n  home \"/\" render=build\n\ncomponent App\n  state tab = \"home\"\n  view\n    column\n      if tab == \"home\"\n        column\n{panels}\ncomponent Panel\n  view\n    column\n      text \"A\"\n      text \"B\"\n      text \"C\"\n      text \"D\"\n      text \"E\"\n"
+        );
+        let out = emit(&plan(&rendered), false, false).expect("emit rendered");
+        assert!(
+            out.js.contains("sl("),
+            "rendered heavy grid should emit sl()"
+        );
+
+        let client_only = rendered.replace("render=build", "render=client");
+        let out = emit(&plan(&client_only), false, false).expect("emit client");
+        assert!(
+            !out.js.contains("sl("),
+            "client-only route must not emit sl()"
+        );
+
+        let small = "routes nav\n  home \"/\" render=build\n\ncomponent App\n  view\n    column\n      text \"Hi\"\n      text \"There\"\n";
+        let out = emit(&plan(small), false, false).expect("emit small");
+        assert!(
+            !out.js.contains("sl("),
+            "small rendered page must not emit sl()"
+        );
+
+        let small_notfound = "routes nav\n  home \"/\"\n  notfound\n\ncomponent App\n  view\n    column\n      if top(nav).name == \"notfound\"\n        column\n          header padding=16 gap=8 background-color=\"#fff\"\n            text \"Not Found\" font-size=24 font-weight=700\n          column padding=16 gap=12\n            text \"Missing\" font-size=16 color=\"#333\"\n            text \"There is no page here\" font-size=14\n            link href=\"/\" padding=8\n              text \"Go Home\"\n      else\n        text \"Home\"\n";
+        let out = emit(&plan(small_notfound), false, false).expect("emit small notfound");
+        assert!(
+            !out.js.contains("sl("),
+            "small notfound page with static styles must not emit sl()"
+        );
+
+        let table_rows = "          tr\n            td\n              text \"A\"\n            td\n              text \"B\"\n            td\n              text \"C\"\n            td\n              text \"D\"\n            td\n              text \"E\"\n".repeat(12);
+        let table = format!(
+            "routes nav\n  home \"/\" render=build\n\ncomponent App\n  view\n    table\n      tbody\n{table_rows}"
+        );
+        let out = emit(&plan(&table), false, false).expect("emit table");
+        assert!(
+            !out.js.contains("sl("),
+            "table-internal rows must not be wrapped in sl()"
+        );
+    }
 }

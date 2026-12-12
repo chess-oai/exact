@@ -3,6 +3,7 @@
 // runtime clock (ms / 1000 since `ExactEnv.t0`); a held one (authored
 // `paused`, or any under an agent-owned clock) is `speed = 0` at its local
 // time, so a screenshot and a `clock` seek are deterministic.
+import CExact
 import ExactCore
 import ExactKit
 import Foundation
@@ -37,6 +38,7 @@ extension CssAnimations {
     /// A spec's keyframe values, key times and timing functions: plain
     /// values, built on the owner as the batch is decoded (`SvgPrepare`).
     static func lowered(_ spec: [String: Any]) -> (values: [Any], keyTimes: [NSNumber], timing: [CAMediaTimingFunction]?) {
+        if let spring = spec["sp"] { return sprung(nums(spring), frames: (spec["f"] as? NSNumber)?.intValue ?? 0) }
         let key = spec["k"] as? String ?? ""
         let colors = key == "fillColor" || key == "strokeColor" || key == "backgroundColor"
         // A colour track's values are [r,g,b,a] bytes (LLP 1055.000 D6).
@@ -56,6 +58,20 @@ extension CssAnimations {
         return (values, nums(spec["t"]).map { NSNumber(value: $0) }, timing)
     }
 
+    /// A spring a spec names (`sp`: stiffness, damping, mass, the offset from
+    /// its target at release, its velocity there, and the value the offsets
+    /// are added to) as `frames` evenly spaced keyframes, sampled by the
+    /// engine's own spring on its grid, the last its target.
+    static func sprung(_ spring: [Double], frames: Int) -> (values: [Any], keyTimes: [NSNumber], timing: [CAMediaTimingFunction]?) {
+        guard spring.count == 6, frames >= 2 else { return ([], [], nil) }
+        var offsets = [Double](repeating: 0, count: frames)
+        offsets.withUnsafeMutableBufferPointer {
+            exact_spring_offsets(spring[0], spring[1], spring[2], spring[3], spring[4], $0.baseAddress, frames - 1)
+        }
+        let base = spring[5], last = Double(frames - 1)
+        return (offsets.map { NSNumber(value: base + $0) }, (0..<frames).map { NSNumber(value: Double($0) / last) }, nil)
+    }
+
     /// `offscreen`: for a tree `CARenderer` draws (a live filter picture) at
     /// that instant, which plays running animations but not one held at
     /// `speed` 0: a held one runs from where it is held at that instant.
@@ -72,6 +88,7 @@ extension CssAnimations {
         a.setValue(values, forKey: "values")
         if let timing { a.timingFunctions = timing }
         a.calculationMode = spec.discrete ? .discrete : .linear
+        a.isAdditive = spec.additive
         a.duration = duration
         a.repeatCount = repeatCount < 0 ? .infinity : Float(repeatCount)
         let fill = spec.fill
@@ -96,6 +113,9 @@ extension CssAnimations {
                 a.speed = 0
                 a.timeOffset = at
                 a.beginTime = 0
+                #if EXACT_AGENT
+                a.holdsContractMotion = true
+                #endif
             }
         } else {
             a.beginTime = layer.convertTime(ExactEnv.t0 + start + delay, from: nil)

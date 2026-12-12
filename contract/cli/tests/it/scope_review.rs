@@ -17,6 +17,14 @@ impl Dir {
         std::fs::write(&path, source).unwrap();
         path
     }
+    /// A real font at `name`, since the compiler reads a face's file.
+    fn font(&self, name: &str) {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/fixtures/fonts/assets/DejaVuSans.ttf");
+        std::fs::copy(fixture, path).unwrap();
+    }
 }
 impl Drop for Dir {
     fn drop(&mut self) {
@@ -75,7 +83,7 @@ fn bindings_primitives_and_the_roster_are_never_another_files_names() {
 #[test]
 fn alike_fonts_in_two_files_are_one() {
     let dir = Dir::new("fonts");
-    dir.write("assets/Inter.ttf", "");
+    dir.font("assets/Inter.ttf");
     dir.write(
         "ui.contract",
         "\n\nfont \"Inter\"\n  400 = \"assets/Inter.ttf\"\ncomponent Title\n  view\n    text \"t\" font-family=\"Inter\"\n",
@@ -257,8 +265,8 @@ fn a_computed_token_does_not_hide_the_literal_name_and_keywords_match_in_any_cas
 #[test]
 fn alike_fonts_merge_whatever_the_order_of_their_faces() {
     let dir = Dir::new("font-order");
-    dir.write("assets/A.ttf", "");
-    dir.write("assets/B.ttf", "");
+    dir.font("assets/A.ttf");
+    dir.font("assets/B.ttf");
     dir.write(
         "ui.contract",
         "font \"Inter\"\n  700 = \"assets/B.ttf\"\n  400 = \"assets/A.ttf\"\ncomponent Title\n  view\n    text \"t\" font-family=\"Inter\"\n",

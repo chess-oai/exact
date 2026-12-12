@@ -2,6 +2,7 @@
 //! delivery waits for the authored deadline. Replacing a rule cannot alter a
 //! reply already selected for a ticket.
 
+use super::super::faults::counts_as_failure;
 use super::super::*;
 use crate::{CompletionTiming, FailureKind, Outcome, Response};
 use std::sync::Arc;
@@ -142,12 +143,7 @@ impl<D: DataSource> Runner<D> {
         if f.due <= self.now_ms {
             let f = self.clock.fixtures.remove(i);
             if let Some(credit) = f.fetch_credit {
-                self.faults.count_fetch_delivery(
-                    &credit.prefix,
-                    &credit.fixture,
-                    timed_out,
-                    &credit.url,
-                );
+                self.credit_fetch_fixture(ticket, credit, timed_out);
             }
             return Some((outcome, timing));
         }
@@ -155,6 +151,16 @@ impl<D: DataSource> Runner<D> {
             f.reply = Some((outcome, timing));
         }
         None
+    }
+
+    /// Counts a delayed fixture's delivery to `ticket` in the fault table,
+    /// and marks its ask when the fixture failed it.
+    fn credit_fetch_fixture(&mut self, ticket: u64, credit: FetchCredit, timed_out: bool) {
+        self.faults
+            .count_fetch_delivery(&credit.prefix, &credit.fixture, timed_out, &credit.url);
+        if timed_out || counts_as_failure(Some(&credit.fixture)) {
+            self.fault_failed(ticket);
+        }
     }
 
     pub(in crate::runner) fn prune_fixture_replies(&mut self) {
@@ -197,12 +203,7 @@ impl<D: DataSource> Runner<D> {
                 continue;
             }
             if let Some(credit) = f.fetch_credit {
-                self.faults.count_fetch_delivery(
-                    &credit.prefix,
-                    &credit.fixture,
-                    f.timeout.is_some(),
-                    &credit.url,
-                );
+                self.credit_fetch_fixture(f.ticket, credit, f.timeout.is_some());
             }
             if let Some(credit) = f.stream_credit {
                 self.record_stream_credit(

@@ -46,15 +46,14 @@ in window CSS pixels (null without a window). Each call writes fresh
 files. Remove them after use.
 
 An agent drive needs `--storage <name>`. It uses the display-list fixture
-or `prefer extension screen-capture.screens=[…]` to include a
-`clientRect`. Its window covers the primary display and its pointer sits
-at the centre. On macOS, `prefer permission.screen-recording granted`
-grants the fixture ticket. `--bind screen-capture` uses the OS and
-requires a person present. Web and Linux support fixture captures only.
-Windows takes all-display stills via GDI `BitBlt` and single-display,
-region, window, and cursor stills via Windows.Graphics.Capture, along with
-`getWindowAtPoint` and `getFrontmostWindow`.
+or `prefer extension screen-capture.screens=[…]` for a `clientRect`. Its
+window covers the primary display, pointer at the centre. On macOS,
+`prefer permission.screen-recording granted` grants the fixture ticket.
+`--bind screen-capture` uses the OS (person present). Web and Linux support
+fixture captures only. Windows captures all displays via GDI `BitBlt` and
+single-display, region, window, and cursor stills via Windows.Graphics.Capture,
+plus `getWindowAtPoint` and `getFrontmostWindow`.
 
-For encoding, image limits, errors and platform differences, see the
-[package README](../../packages/screen-capture/README.md) and
+For a control's name and frame, call `elementAtPoint({ x, y })` (`@exact/desktop-accessibility`).
+See the [README](../../packages/screen-capture/README.md) and
 [reference](../reference.md#still-desktop-capture-exactscreen-capture).

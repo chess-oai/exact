@@ -78,11 +78,11 @@ extension Agent {
     }
 
     /// Land due `then`s and change actions, applying each `needsApply` batch before continuing.
-    func landDue(at now: () -> Double) -> (Batch, Double) {
+    func landDue(data: Bool = false, at now: () -> Double) -> (Batch, Double) {
         var batch = Batch(ops: [], timers: false, motion: false, clock: nil, error: nil)
         var time = 0.0
         for _ in 0...64 {
-            batch = session.runtime.landThen()
+            batch = session.runtime.landDue(data ? .data : .replies)
             session.apply(batch)
             time = now()
             session.apply(session.runtime.tick(now: time))
@@ -92,22 +92,23 @@ extension Agent {
     }
 
     /// `clock data`: the app's data lands — its deferred module activated
-    /// (the turn after first draw) and every request in flight answered,
-    /// each answer's `then` landed — at the clock as it stands, no timer
-    /// fired. A test's first step waits for it (habits, pomodoro, kanban:
-    /// storage opened after the first step, which then read the placeholder).
+    /// (the turn after first draw), requests answered, and answer timers due
+    /// at the current clock released. A test's first step waits for it.
     func landData(at from: Double) -> [String: Any] {
         let deadline = Date(timeIntervalSinceNow: Agent.settleBound)
-        for _ in 0..<16 {
+        var answerTimerDue = false
+        for round in 0...16 {
             while !session.dataActivated && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
             if !session.dataActivated { return ["clock": from, "settled": false, "reason": "data"] }
             if !drainLaunch(until: deadline) { return ["clock": from, "settled": false, "reason": "data"] }
-            if !waitForReplies(until: deadline) { return ["clock": from, "settled": false, "reason": "requests"] }
-            let (batch, _) = landDue(at: { from })
+            if !waitForReplies(until: deadline, orAnswerTimer: true) { return ["clock": from, "settled": false, "reason": "requests"] }
+            let (batch, _) = landDue(data: round < 16, at: { from })
             if let e = batch.error { return ["error": "clock: \(e)", "clock": from] }
+            let pending = pendingData()
+            answerTimerDue = pending.answerTimerDue
             // A `then` that sent asks again; what it sends lands in the next round.
-            if pendingCount() == 0 { return ["clock": from, "settled": true] }
+            if !batch.landing && !pending.requests && !answerTimerDue { return ["clock": from, "settled": true] }
         }
-        return ["clock": from, "settled": false, "reason": "requests"]
+        return ["clock": from, "settled": false, "reason": answerTimerDue ? "answer-timers" : "requests"]
     }
 }

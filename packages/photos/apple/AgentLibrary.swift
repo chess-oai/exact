@@ -29,6 +29,7 @@ final class AgentLibrary {
         /// Content version for immutable fixtures; `nil` for app-writable imports
         /// backed by shared `app:/tmp`.
         let version: String?
+        let location: PhotoLocation?
         var screenshot = false
     }
 
@@ -38,6 +39,7 @@ final class AgentLibrary {
     static let defaultSelection = ["agent-1", "agent-2", "agent-3"]
 
     private(set) var assets: [Asset] = []
+    private var nextNumber = 1
     var access = "none"
     /// A new selection names a new store, so a token from before it expires.
     var selection = AgentLibrary.defaultSelection {
@@ -59,17 +61,18 @@ final class AgentLibrary {
     /// another launch expires.
     private(set) var epoch = UUID().uuidString
 
-    init() {
+    init(fixtures: URL = AgentLibrary.fixtures) {
         // 2026-0(7-n)-1n 10:(7n):00 UTC, as the fixtures' EXIF dates say.
         for n in 1...6 {
-            let file = Self.fixtures.appendingPathComponent("agent-\(n).jpg")
+            let file = fixtures.appendingPathComponent("agent-\(n).jpg")
             var parts = DateComponents()
             parts.year = 2026; parts.month = 7 - n; parts.day = 10 + n; parts.hour = 10; parts.minute = 7 * n
             parts.timeZone = TimeZone(identifier: "UTC")
             let created = (Calendar(identifier: .gregorian).date(from: parts)?.timeIntervalSince1970 ?? 0) * 1000
-            if let (w, h, type) = Self.size(file), let data = try? Data(contentsOf: file) {
-                assets.append(Asset(id: "agent-\(n)", file: file, width: w, height: h, created: created, own: false, type: type,
-                                    version: String(Self.sha256(data).prefix(16)), screenshot: n == 2))
+            if let meta = Self.metadata(file), let data = try? Data(contentsOf: file) {
+                assets.append(Asset(id: "agent-\(n)", file: file, width: meta.width, height: meta.height, created: created, own: false,
+                                    type: meta.type, version: String(Self.sha256(data).prefix(16)), location: meta.location, screenshot: n == 2))
+                nextNumber = max(nextNumber, n + 1)
             }
         }
     }
@@ -100,21 +103,24 @@ final class AgentLibrary {
     func add(_ data: Data, directory: URL, now: Double) -> Asset? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil), let uti = CGImageSourceGetType(source),
               let type = UTType(uti as String), type.conforms(to: .image), CGImageSourceGetCount(source) > 0 else { return nil }
-        let id = "agent-\(assets.count + 1)"
+        let highest = assets.compactMap { $0.id.hasPrefix("agent-") ? Int($0.id.dropFirst("agent-".count)) : nil }.max() ?? 0
+        nextNumber = max(nextNumber, highest + 1)
+        let id = "agent-\(nextNumber)"
         let file = directory.appendingPathComponent("\(id).\(type.preferredFilenameExtension ?? "img")")
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: file)
         } catch { return nil }
-        guard let (w, h, mime) = Self.size(file) else { return nil }
+        guard let meta = Self.metadata(file) else { return nil }
         // The session's clock counts from 0 under the agent, so an add is dated
         // a day after the newest fixture, plus that clock: newer than all of them,
         // as a photo saved today is.
         let newest = assets.filter { !$0.own }.map(\.created).max() ?? 0
         // Imported photos live in app-writable `app:/tmp/photos-library/` shared across sessions,
         // so the substitute cannot guarantee the backing bytes stay unchanged.
-        let asset = Asset(id: id, file: file, width: w, height: h, created: newest + 86_400_000 + now, own: true, type: mime,
-                          version: nil)
+        let asset = Asset(id: id, file: file, width: meta.width, height: meta.height, created: newest + 86_400_000 + now, own: true,
+                          type: meta.type, version: nil, location: meta.location)
+        nextNumber += 1
         assets.append(asset)
         journal.append((id, true))
         return asset
@@ -158,14 +164,57 @@ final class AgentLibrary {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    /// A file's upright size and media type.
-    static func size(_ file: URL) -> (Int, Int, String)? {
+    /// A file's upright size, media type, and optional EXIF GPS location.
+    static func metadata(_ file: URL) -> (width: Int, height: Int, type: String, location: PhotoLocation?)? {
         guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
               let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               var w = p[kCGImagePropertyPixelWidth] as? Int, var h = p[kCGImagePropertyPixelHeight] as? Int else { return nil }
         if let o = p[kCGImagePropertyOrientation] as? Int, o >= 5 { swap(&w, &h) }
         let type = (CGImageSourceGetType(source)).flatMap { UTType($0 as String)?.preferredMIMEType } ?? "image/jpeg"
-        return (w, h, type)
+        return (w, h, type, location(from: p))
+    }
+
+    /// A file's upright size and media type.
+    static func size(_ file: URL) -> (Int, Int, String)? {
+        metadata(file).map { ($0.width, $0.height, $0.type) }
+    }
+
+    /// Parse EXIF GPS coordinates from an ImageIO properties dictionary.
+    static func location(from properties: [CFString: Any]) -> PhotoLocation? {
+        guard let gps = properties[kCGImagePropertyGPSDictionary] as? [CFString: Any],
+              let rawLat = (gps[kCGImagePropertyGPSLatitude] as? NSNumber)?.doubleValue,
+              let rawLon = (gps[kCGImagePropertyGPSLongitude] as? NSNumber)?.doubleValue,
+              rawLat.isFinite, rawLon.isFinite, rawLat >= 0, rawLon >= 0,
+              let latRef = (gps[kCGImagePropertyGPSLatitudeRef] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              latRef == "N" || latRef == "S",
+              let lonRef = (gps[kCGImagePropertyGPSLongitudeRef] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              lonRef == "E" || lonRef == "W" else { return nil }
+        let signedLat = latRef == "S" ? -rawLat : rawLat
+        let signedLon = lonRef == "W" ? -rawLon : rawLon
+        guard (-90.0...90.0).contains(signedLat), (-180.0...180.0).contains(signedLon) else { return nil }
+        let lat = signedLat == 0 ? 0.0 : signedLat
+        let lon = signedLon == 0 ? 0.0 : signedLon
+        let altitude: Double?
+        if let rawAlt = (gps[kCGImagePropertyGPSAltitude] as? NSNumber)?.doubleValue, rawAlt.isFinite, rawAlt >= 0 {
+            let ref: Int?
+            if let n = gps[kCGImagePropertyGPSAltitudeRef] as? NSNumber {
+                ref = n.intValue
+            } else if let s = gps[kCGImagePropertyGPSAltitudeRef] as? String {
+                ref = Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+            } else if gps[kCGImagePropertyGPSAltitudeRef] == nil {
+                ref = 0
+            } else {
+                ref = nil
+            }
+            switch ref {
+            case 0: altitude = rawAlt == 0 ? 0.0 : rawAlt
+            case 1: altitude = rawAlt == 0 ? 0.0 : -rawAlt
+            default: altitude = nil
+            }
+        } else {
+            altitude = nil
+        }
+        return PhotoLocation(latitude: lat, longitude: lon, altitude: altitude)
     }
 
     static func sha256(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }

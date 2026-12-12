@@ -2,19 +2,30 @@
 //!
 //! @ref LLP 1055 D5 — each entry travels with its resolved keyframes, so a
 //! decoded row is complete without the plan.
-//! @ref LLP 1003.003 D4 — list-valued keyframes (`clip-path`, tag 30) travel
-//! as bounds-checked typed binary payloads alongside the 4-float values.
+//! @ref LLP 1003.003 D4, LLP 1055.000 D5 — list-valued keyframes (`clip-path`,
+//! tag 31; `transform`, tag 32) travel as bounds-checked typed binary payloads
+//! alongside the 4-float values.
 
 use super::codec::{Reader, Writer};
 use crate::error::DecodeError;
 use exact_motion::animation::{Keyframe, ListValue};
 use exact_motion::{
     Animation, Animations, ClipLength, ClipRadius, ClipValue, Direction, FillMode, Keyframes,
-    PathCommand, PathValue, Property, TimingFunction, Value, MAX_ANIMATIONS, MAX_KEYFRAMES,
-    MAX_PATH_COMMANDS, MAX_POLYGON_POINTS, MAX_VALUES,
+    PathCommand, PathValue, Property, TimingFunction, TransformFn, TransformValue, Value,
+    MAX_ANIMATIONS, MAX_KEYFRAMES, MAX_PATH_COMMANDS, MAX_POLYGON_POINTS, MAX_TRANSFORM_FUNCTIONS,
+    MAX_VALUES,
 };
 
 const CLIP_TAG: u8 = Property::ClipPath as u8;
+const TRANSFORM_TAG: u8 = Property::Transform as u8;
+
+const TRANSFORM_KIND_MATRIX: u8 = 0;
+const TRANSFORM_KIND_TRANSLATE: u8 = 1;
+const TRANSFORM_KIND_SCALE: u8 = 2;
+const TRANSFORM_KIND_ROTATE: u8 = 3;
+const TRANSFORM_KIND_SKEW_X: u8 = 4;
+const TRANSFORM_KIND_SKEW_Y: u8 = 5;
+const TRANSFORM_KIND_SKEW: u8 = 6;
 
 const CLIP_KIND_NONE: u8 = 0;
 const CLIP_KIND_PATH: u8 = 1;
@@ -130,6 +141,45 @@ impl Reader<'_> {
         }
     }
 
+    fn finite_f64(&mut self) -> Result<f64, DecodeError> {
+        let v = f64::from(self.f32()?);
+        if !v.is_finite() {
+            return Err(DecodeError::BadAnimation);
+        }
+        Ok(if v == 0.0 { 0.0 } else { v })
+    }
+
+    fn transform_value(&mut self) -> Result<TransformValue, DecodeError> {
+        let len = usize::from(self.u8()?);
+        if len > MAX_TRANSFORM_FUNCTIONS {
+            return Err(DecodeError::BadAnimation);
+        }
+        let mut fns = Vec::with_capacity(len);
+        for _ in 0..len {
+            let f = match self.u8()? {
+                TRANSFORM_KIND_MATRIX => TransformFn::Matrix([
+                    self.finite_f64()?,
+                    self.finite_f64()?,
+                    self.finite_f64()?,
+                    self.finite_f64()?,
+                    self.finite_f64()?,
+                    self.finite_f64()?,
+                ]),
+                TRANSFORM_KIND_TRANSLATE => {
+                    TransformFn::Translate(self.finite_f64()?, self.finite_f64()?)
+                }
+                TRANSFORM_KIND_SCALE => TransformFn::Scale(self.finite_f64()?, self.finite_f64()?),
+                TRANSFORM_KIND_ROTATE => TransformFn::Rotate(self.finite_f64()?),
+                TRANSFORM_KIND_SKEW_X => TransformFn::SkewX(self.finite_f64()?),
+                TRANSFORM_KIND_SKEW_Y => TransformFn::SkewY(self.finite_f64()?),
+                TRANSFORM_KIND_SKEW => TransformFn::Skew(self.finite_f64()?, self.finite_f64()?),
+                _ => return Err(DecodeError::BadAnimation),
+            };
+            fns.push(f);
+        }
+        Ok(TransformValue(fns))
+    }
+
     /// Read an `animation` row and validate it as the sampler will.
     #[inline(never)]
     pub fn animations(&mut self) -> Result<Animations, DecodeError> {
@@ -175,6 +225,10 @@ impl Reader<'_> {
                     let tag = self.u8()?;
                     if tag == CLIP_TAG {
                         lists.push(ListValue::Clip(self.clip_value()?));
+                        continue;
+                    }
+                    if tag == TRANSFORM_TAG {
+                        lists.push(ListValue::Transform(self.transform_value()?));
                         continue;
                     }
                     let p = Property::from_wire(tag).ok_or(DecodeError::BadAnimation)?;
@@ -299,6 +353,48 @@ impl Writer {
         }
     }
 
+    fn transform_value(&mut self, value: &TransformValue) {
+        debug_assert!(value.0.len() <= MAX_TRANSFORM_FUNCTIONS);
+        self.u8(value.0.len() as u8);
+        for f in &value.0 {
+            match *f {
+                TransformFn::Matrix(m) => {
+                    self.u8(TRANSFORM_KIND_MATRIX);
+                    for v in m {
+                        self.f32(v as f32);
+                    }
+                }
+                TransformFn::Translate(x, y) => {
+                    self.u8(TRANSFORM_KIND_TRANSLATE);
+                    self.f32(x as f32);
+                    self.f32(y as f32);
+                }
+                TransformFn::Scale(x, y) => {
+                    self.u8(TRANSFORM_KIND_SCALE);
+                    self.f32(x as f32);
+                    self.f32(y as f32);
+                }
+                TransformFn::Rotate(deg) => {
+                    self.u8(TRANSFORM_KIND_ROTATE);
+                    self.f32(deg as f32);
+                }
+                TransformFn::SkewX(deg) => {
+                    self.u8(TRANSFORM_KIND_SKEW_X);
+                    self.f32(deg as f32);
+                }
+                TransformFn::SkewY(deg) => {
+                    self.u8(TRANSFORM_KIND_SKEW_Y);
+                    self.f32(deg as f32);
+                }
+                TransformFn::Skew(ax, ay) => {
+                    self.u8(TRANSFORM_KIND_SKEW);
+                    self.f32(ax as f32);
+                    self.f32(ay as f32);
+                }
+            }
+        }
+    }
+
     /// Append an `animation` row.
     #[inline(never)]
     pub fn animations(&mut self, a: &Animations) {
@@ -348,6 +444,10 @@ impl Writer {
                         ListValue::Clip(clip) => {
                             self.u8(CLIP_TAG);
                             self.clip_value(clip);
+                        }
+                        ListValue::Transform(transform) => {
+                            self.u8(TRANSFORM_TAG);
+                            self.transform_value(transform);
                         }
                     }
                 }

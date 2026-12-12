@@ -174,6 +174,7 @@ impl Collection {
         // no other. Owing a correction, neither: the host's report after it lands does both
         self.settle_start();
         self.note_settled();
+        self.sync_visible_range_pending();
         // The slack fills the last report's port, or the smaller one the list's box has shrunk to since. A box that
         // grew may stand only by its slack's excess, which filling it would keep; a host reports a port it grew to
         let laid = kernel
@@ -263,6 +264,7 @@ impl Collection {
         self.reveal_shown(u);
         self.settle_start();
         self.note_settled();
+        self.sync_visible_range_pending();
         let mut now = self.snapshot();
         now.scroll_sequence = previous.scroll_sequence;
         let slack_changed = (self.slack_spacer.map_or(0.0, |(_, h)| h) - prev_slack).abs() > 0.01;

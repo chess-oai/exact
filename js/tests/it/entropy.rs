@@ -13,7 +13,8 @@ const HBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/entropy.hbc"));
 const APP: &str = "test.entropy";
 /// `crypto`'s shape, the same string the browser realms answer.
 const GLOBALS: &str = "object/function/function/[object Crypto]/getRandomValues,randomUUID,subtle/[object SubtleCrypto]";
-const GRANTS: &str = "net.fetch https://fixture.exact.test\n";
+const GRANTS: &str =
+    "net.fetch https://fixture.exact.test\nsecret.keep session\nauth.callback test.entropy:/cb\n";
 
 const SRC: &str = r#"
 component App
@@ -592,4 +593,848 @@ fn under_the_agent_two_runs_draw_the_same_stream_and_outside_it_the_os() {
         text(baked.answer(&mut store, "uuid", &[]).unwrap()),
         SEED_1_UUID
     );
+}
+
+/// LLP 1069.005 D2 (expo/exact#3597): a device fact (`exactHost()`,
+/// `exactProcess()`, `native.available`, `authCallback()`) is no read of what
+/// the store holds, so another answer's reply writing the store asks none of
+/// those readers again and lets no in-flight GET go; a reader that also read a
+/// secret is still asked again.
+#[test]
+fn a_reply_writing_the_store_asks_no_device_fact_reader_again() {
+    let src = r#"
+component App
+  resource host = factHost() as shape string
+  resource proc = factProcess() as shape string
+  resource nat = factNative() as shape string
+  resource cb = factCallback() as shape string
+  resource both = factAndSecret() as shape string
+  resource inflight = factHostInFlight() as shape string
+  resource writer = writeOnReply("ada") as shape string
+  view
+    column
+      text host
+      text proc
+      text nat
+      text cb
+      text both
+      text inflight
+      text writer
+"#;
+    let plan = contract::compile(src).expect("fact fixture compiles");
+    let mut module = Module::loaded(HBC.to_vec(), APP, GRANTS).expect("entropy fixture loads");
+    module.set_budget_ms(f64::INFINITY);
+    module.bind(&plan);
+    let mut r = Runner::boot(
+        plan,
+        module,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(r.resource("host"), Some(&Value::str("native:1")));
+    assert_eq!(r.resource("proc"), Some(&Value::str("36:1")));
+    assert_eq!(r.resource("nat"), Some(&Value::str("false:1")));
+    assert_eq!(r.resource("cb"), Some(&Value::str("test.entropy:/cb:1")));
+    assert_eq!(r.resource("both"), Some(&Value::str("native:none:1")));
+
+    let requests = r.take_requests();
+    let inflight_ticket = requests
+        .iter()
+        .find(|o| o.target == "inflight")
+        .expect("inflight GET")
+        .ticket;
+    let writer_ticket = requests
+        .iter()
+        .find(|o| o.target == "writer")
+        .expect("writer GET")
+        .ticket;
+    let ok = || {
+        Outcome::Response(Response {
+            status: 200,
+            headers: vec![],
+            body: vec![],
+        })
+    };
+
+    r.fulfill(writer_ticket, ok()).unwrap();
+    assert_eq!(r.resource("writer"), Some(&Value::str("wrote")));
+    assert_eq!(r.store().get("session"), Some("ada"));
+
+    assert_eq!(r.resource("host"), Some(&Value::str("native:1")));
+    assert_eq!(r.resource("proc"), Some(&Value::str("36:1")));
+    assert_eq!(r.resource("nat"), Some(&Value::str("false:1")));
+    assert_eq!(r.resource("cb"), Some(&Value::str("test.entropy:/cb:1")));
+    assert_eq!(r.resource("both"), Some(&Value::str("native:ada:2")));
+    assert!(
+        r.holds(inflight_ticket),
+        "a store write must not let go an in-flight GET that only read exactHost()"
+    );
+    assert!(
+        r.take_requests().is_empty(),
+        "no replacement GET should be issued for inflight"
+    );
+
+    r.fulfill(inflight_ticket, ok()).unwrap();
+    assert_eq!(r.resource("inflight"), Some(&Value::str("native:1")));
+    for name in ["host", "proc", "nat", "cb", "inflight", "both"] {
+        assert!(
+            r.resource_reads_store(name),
+            "{name} stays a device reader for bake"
+        );
+    }
+}
+
+/// A rendered page defers `exactProcess().id` (whether called directly or after
+/// an `await`) so the checkpoint never carries the renderer's process id and a
+/// client booted from it supplies its own id once at launch (expo/exact#3597).
+#[test]
+fn exact_process_is_deferred_during_render_so_the_client_supplies_its_own_id() {
+    let src = r#"
+component App
+  resource pid = processId() as shape string
+  resource after = processIdAfterFetch() as shape string
+  view
+    column
+      text pid
+      text after
+"#;
+    let plan = contract::compile(src).unwrap();
+    let ok = || {
+        Outcome::Response(Response {
+            status: 200,
+            headers: vec![],
+            body: vec![],
+        })
+    };
+
+    let mut render_mod = Module::loaded(HBC.to_vec(), APP, GRANTS)
+        .unwrap()
+        .with_agent_seed(Some(1));
+    render_mod.set_budget_ms(f64::INFINITY);
+    render_mod.bind(&plan);
+    render_mod.render_web(None);
+    let mut rendered = Runner::boot(
+        plan.clone(),
+        render_mod,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let reqs = rendered.take_requests();
+    assert_eq!(reqs.len(), 1, "processIdAfterFetch issues its fetch");
+    rendered.fulfill(reqs[0].ticket, ok()).unwrap();
+
+    let checkpoint = rendered.document_checkpoint("/");
+    assert!(
+        checkpoint.answers.is_empty(),
+        "render must not place the renderer's process id in checkpoint answers: {:?}",
+        checkpoint.answers
+    );
+    assert!(checkpoint.pending.iter().any(|n| n == "pid"));
+    assert!(checkpoint.pending.iter().any(|n| n == "after"));
+
+    let mut expected_mod = Module::loaded(HBC.to_vec(), APP, GRANTS)
+        .unwrap()
+        .with_agent_seed(Some(2));
+    expected_mod.set_budget_ms(f64::INFINITY);
+    expected_mod.bind(&plan);
+    let mut probe_store = Store::new(GRANTS, vec![]);
+    let Answer::Now(client_id) = expected_mod
+        .answer(&mut probe_store, "processId", &[])
+        .unwrap()
+    else {
+        panic!("probe client process id");
+    };
+
+    for snapshot in [vec![("session".to_string(), b"ada".to_vec())], vec![]] {
+        let mut client_mod = Module::loaded(HBC.to_vec(), APP, GRANTS)
+            .unwrap()
+            .with_agent_seed(Some(2));
+        client_mod.set_budget_ms(f64::INFINITY);
+        client_mod.bind(&plan);
+        let mut client = Runner::boot_checkpoint(
+            plan.clone(),
+            client_mod,
+            Kernel::with_monospace(),
+            &checkpoint,
+            snapshot,
+            Default::default(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let reqs = client.take_requests();
+        assert_eq!(reqs.len(), 1);
+        client.fulfill(reqs[0].ticket, ok()).unwrap();
+        assert_eq!(client.resource("pid"), Some(&client_id));
+        assert_eq!(client.resource("after"), Some(&client_id));
+
+        // Once supplied on the client, a store change does not ask either again.
+        client
+            .store_changed(
+                vec![("session".into(), b"next".to_vec())],
+                exact_plan::PersistScope::App,
+                None,
+            )
+            .unwrap();
+        assert!(
+            client.take_requests().is_empty(),
+            "store change must not re-ask process-identity readers"
+        );
+    }
+}
+
+/// A main-thread TypeScript module sharing `secret.keep` with a worker-placed
+/// Rust source keeps the device-fact exemption across ordered turns (LLP
+/// 1069.005 D2, expo/exact#3597).
+#[test]
+fn mixed_main_thread_fact_reader_is_not_reasked_when_sharing_secret_with_rust_worker() {
+    use exact_data::{Mixed, Placed};
+    use exact_runner::{DataError, Placement};
+
+    #[derive(Clone, Default)]
+    struct RustWorker;
+    impl DataSource for RustWorker {
+        fn app_id(&self) -> &str {
+            APP
+        }
+        fn grants(&self) -> &str {
+            "secret.keep session\n"
+        }
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn answer(
+            &mut self,
+            store: &mut Store,
+            source: &str,
+            args: &[Value],
+        ) -> Result<Answer, DataError> {
+            match source {
+                "rustWrite" => {
+                    store
+                        .set("session", args[0].as_str().unwrap_or("x"))
+                        .map_err(|e| DataError::Unavailable(format!("{e:?}")))?;
+                    Ok(Answer::Now(Value::str("written")))
+                }
+                _ => Err(DataError::UnknownSource(source.into())),
+            }
+        }
+    }
+
+    let src = r#"
+component App
+  resource host = factHost() as shape string
+  resource both = factAndSecret() as shape string
+  mutation wrote as shape string
+  action write
+    send wrote = rustWrite("ada")
+  view
+    column
+      text host
+      text both
+"#;
+    let plan = contract::compile(src).unwrap();
+    let mut js_mod = Module::loaded(HBC.to_vec(), APP, GRANTS).unwrap();
+    js_mod.set_budget_ms(f64::INFINITY);
+    let rust_worker = Placed::new(RustWorker, Placement::Worker);
+    let mut mixed = Mixed::new(
+        js_mod,
+        rust_worker,
+        &["factHost", "factAndSecret"],
+        &["rustWrite"],
+    )
+    .unwrap();
+    mixed.bind(&plan);
+    mixed.activate().unwrap();
+
+    let mut r = Runner::boot(
+        plan,
+        mixed,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let run_work = |work: exact_runner::Work| match work {
+        exact_runner::Work::Now(run) => run(),
+        exact_runner::Work::HttpResponse(run) => run(),
+        exact_runner::Work::Later(start) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            start(exact_runner::Reply::new(move |o| tx.send(o).unwrap()));
+            rx.recv().unwrap()
+        }
+    };
+    let drain = |r: &mut Runner<Mixed<Module, Placed<RustWorker>>>| {
+        let mut parked = std::collections::BTreeMap::new();
+        for _ in 0..32 {
+            let mut progressed = false;
+            for req in r.take_requests() {
+                if let Some(token) = req.request.continuation {
+                    match r.dispatch_work(token) {
+                        Dispatch::Run(work) => {
+                            let outcome = run_work(work);
+                            r.fulfill(req.ticket, outcome).unwrap();
+                            progressed = true;
+                        }
+                        Dispatch::Again => {
+                            r.fulfill(req.ticket, Dispatch::again_outcome()).unwrap();
+                            progressed = true;
+                        }
+                        Dispatch::Held => {
+                            parked.insert(token, req.ticket);
+                        }
+                        Dispatch::Missing | Dispatch::Host(_) => {}
+                    }
+                }
+            }
+            for (token, dispatch) in r.release_work() {
+                if let Some(ticket) = parked.remove(&token) {
+                    match dispatch {
+                        Dispatch::Run(work) => {
+                            let outcome = run_work(work);
+                            r.fulfill(ticket, outcome).unwrap();
+                            progressed = true;
+                        }
+                        Dispatch::Again => {
+                            r.fulfill(ticket, Dispatch::again_outcome()).unwrap();
+                            progressed = true;
+                        }
+                        Dispatch::Held => {
+                            parked.insert(token, ticket);
+                        }
+                        Dispatch::Missing | Dispatch::Host(_) => {}
+                    }
+                }
+            }
+            if !progressed && !r.has_pending() {
+                break;
+            }
+        }
+        assert!(!r.has_pending(), "mixed turns must settle");
+    };
+    drain(&mut r);
+    assert_eq!(r.resource("host"), Some(&Value::str("native:1")));
+    assert_eq!(r.resource("both"), Some(&Value::str("native:none:1")));
+
+    r.act("write", vec![]).unwrap();
+    drain(&mut r);
+    assert_eq!(
+        r.resource("host"),
+        Some(&Value::str("native:1")),
+        "main-thread exactHost() in an ordered set must not be re-asked on store write"
+    );
+    assert_eq!(
+        r.resource("both"),
+        Some(&Value::str("native:ada:2")),
+        "secret+fact reader in the same ordered set must still be re-asked"
+    );
+}
+
+/// Async `DeferredAtBake` after an argument change replaces `state` with a
+/// placeholder at `p.args` instead of re-fetching in a loop (LLP 1048.000 D6,
+/// expo/exact#3597).
+#[test]
+fn async_deferred_at_bake_after_arg_change_does_not_loop_fetching() {
+    let src = r#"
+component App
+  resource first = fetchFirst() as shape string
+  resource afterArg = processIdFor(first) as shape string
+  view
+    column
+      text first
+      text afterArg
+"#;
+    let plan = contract::compile(src).unwrap();
+    let reply = |body: &str| {
+        Outcome::Response(Response {
+            status: 200,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        })
+    };
+    let mut render_mod = Module::loaded(HBC.to_vec(), APP, GRANTS)
+        .unwrap()
+        .with_agent_seed(Some(1));
+    render_mod.set_budget_ms(f64::INFINITY);
+    render_mod.bind(&plan);
+    render_mod.render_web(None);
+    let mut rendered = Runner::boot(
+        plan,
+        render_mod,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let reqs = rendered.take_requests();
+    let first_ticket = reqs
+        .iter()
+        .find(|r| r.target == "first")
+        .expect("first fetch")
+        .ticket;
+    rendered.fulfill(first_ticket, reply("ready")).unwrap();
+    let after_reqs = rendered.take_requests();
+    assert_eq!(after_reqs.len(), 1);
+    rendered.fulfill(after_reqs[0].ticket, reply("")).unwrap();
+    assert!(
+        rendered.take_requests().is_empty(),
+        "async DeferredAtBake after an argument change must not re-fetch"
+    );
+    assert_eq!(rendered.resource("afterArg"), Some(&Value::str("")));
+    let checkpoint = rendered.document_checkpoint("/");
+    assert_eq!(checkpoint.answers.len(), 1);
+    assert_eq!(checkpoint.answers[0].0, "first");
+    assert!(checkpoint.pending.iter().any(|n| n == "afterArg"));
+}
+
+/// During `render_web()`, `exactHost()` answers `"web"`, `authCallback()`
+/// defers (sync and async), and async `DeferredAtBake` after an argument change
+/// replaces `state` with a placeholder without re-fetching (expo/exact#3597).
+#[test]
+fn render_web_handles_exact_host_auth_callback_and_async_process_deferral_without_looping() {
+    let src = r#"
+component App
+  resource host = factHost() as shape string
+  resource cb = factCallback() as shape string
+  resource first = fetchFirst() as shape string
+  resource afterArg = processIdFor(first) as shape string
+  resource cbAfter = callbackAfterFetch(first) as shape string
+  view
+    column
+      text host
+      text cb
+      text first
+      text afterArg
+      text cbAfter
+"#;
+    let plan = contract::compile(src).unwrap();
+    let reply = |body: &str| {
+        Outcome::Response(Response {
+            status: 200,
+            headers: vec![],
+            body: body.as_bytes().to_vec(),
+        })
+    };
+
+    let mut render_mod = Module::loaded(HBC.to_vec(), APP, GRANTS)
+        .unwrap()
+        .with_agent_seed(Some(1));
+    render_mod.set_budget_ms(f64::INFINITY);
+    render_mod.bind(&plan);
+    render_mod.render_web(None);
+    let mut rendered = Runner::boot(
+        plan.clone(),
+        render_mod,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(
+        rendered.resource("host"),
+        Some(&Value::str("web:1")),
+        "render_web() must answer web for exactHost()"
+    );
+    assert_eq!(
+        rendered.resource("cb"),
+        Some(&Value::str("")),
+        "render_web() must defer authCallback()"
+    );
+
+    // Fulfill `first` so `afterArg` and `cbAfter` are re-asked at args = ["ready"]
+    // while their existing state still carries args = [""].
+    let initial_reqs = rendered.take_requests();
+    let first_ticket = initial_reqs
+        .iter()
+        .find(|r| r.target == "first")
+        .expect("first fetch")
+        .ticket;
+    rendered.fulfill(first_ticket, reply("ready")).unwrap();
+    let after_first_reqs = rendered.take_requests();
+    assert_eq!(
+        after_first_reqs.len(),
+        2,
+        "afterArg and cbAfter re-ask at [\"ready\"]"
+    );
+    for req in after_first_reqs {
+        rendered.fulfill(req.ticket, reply("")).unwrap();
+    }
+    assert!(
+        rendered.take_requests().is_empty(),
+        "async DeferredAtBake after an argument change must not loop re-fetching"
+    );
+    assert_eq!(rendered.resource("afterArg"), Some(&Value::str("")));
+    assert_eq!(rendered.resource("cbAfter"), Some(&Value::str("")));
+
+    let checkpoint = rendered.document_checkpoint("/");
+    assert_eq!(
+        checkpoint
+            .answers
+            .iter()
+            .map(|(n, _, _, v)| (n.as_str(), v.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("host", Some("web:1")), ("first", Some("ready"))],
+        "checkpoint keeps web host and first, omitting deferred authCallback/exactProcess rows"
+    );
+    for deferred in ["cb", "afterArg", "cbAfter"] {
+        assert!(
+            checkpoint.pending.iter().any(|n| n == deferred),
+            "{deferred} must be pending in checkpoint"
+        );
+    }
+
+    // A client with existing secrets adopts `host` as "web:1" without overwriting
+    // it with native, and asks deferred `cb`/`afterArg`/`cbAfter` once.
+    let mut client_mod = Module::loaded(HBC.to_vec(), APP, GRANTS)
+        .unwrap()
+        .with_agent_seed(Some(2));
+    client_mod.set_budget_ms(f64::INFINITY);
+    client_mod.bind(&plan);
+    let mut client = Runner::boot_checkpoint(
+        plan,
+        client_mod,
+        Kernel::with_monospace(),
+        &checkpoint,
+        vec![("session".into(), b"ada".to_vec())],
+        Default::default(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(client.resource("host"), Some(&Value::str("web:1")));
+    assert_eq!(
+        client.resource("cb"),
+        Some(&Value::str("test.entropy:/cb:1"))
+    );
+    let client_reqs = client.take_requests();
+    assert_eq!(client_reqs.len(), 2);
+    for req in client_reqs {
+        client.fulfill(req.ticket, reply("")).unwrap();
+    }
+    assert_eq!(
+        client.resource("cbAfter"),
+        Some(&Value::str("test.entropy:/cb"))
+    );
+    assert_eq!(
+        client
+            .resource("afterArg")
+            .and_then(Value::as_str)
+            .map(str::len),
+        Some(36)
+    );
+    client
+        .store_changed(
+            vec![("session".into(), b"next".to_vec())],
+            exact_plan::PersistScope::App,
+            None,
+        )
+        .unwrap();
+    assert!(
+        client.take_requests().is_empty(),
+        "store change must not re-ask fact readers adopted or answered on client"
+    );
+    assert_eq!(
+        client.resource("cb"),
+        Some(&Value::str("test.entropy:/cb:1"))
+    );
+}
+
+/// Candidate validation runs without a live native module, so synchronous `else`
+/// fallbacks reading `native.available` still succeed and live activation
+/// recomputes their answers once on both baked and unbaked plans (expo/exact#3597).
+#[test]
+fn candidate_validation_defers_native_available_so_live_activation_answers_once() {
+    use std::sync::Arc;
+
+    let src = r#"
+component App
+  resource nat = factNative() as shape string
+  resource fallback = fetchFirst() as shape string else factNative()
+  view
+    column
+      text nat
+      text fallback
+"#;
+    let unbaked = contract::compile(src).unwrap();
+    let mut bake_mod = Module::inspect(HBC.to_vec()).unwrap();
+    bake_mod.set_budget_ms(f64::INFINITY);
+    let baked = contract::bake(unbaked.clone(), bake_mod).unwrap();
+
+    for (label, plan) in [("unbaked", unbaked), ("baked", baked)] {
+        let mut validation = Module::new(HBC.to_vec(), APP, GRANTS);
+        validation.set_budget_ms(f64::INFINITY);
+        validation.bind(&plan);
+        validation.activate_for_validation().unwrap();
+        let validated_runner = Runner::boot(
+            plan.clone(),
+            validation,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap_or_else(|e| panic!("{label}: validation must accept else factNative(): {e:?}"));
+        assert_eq!(
+            validated_runner.resource("nat"),
+            Some(&Value::str("false:1"))
+        );
+        assert_eq!(
+            validated_runner.resource("fallback"),
+            Some(&Value::str("false:2"))
+        );
+        let carried =
+            exact_runner::Carried::default().with_validated_answers(validated_runner.carry());
+
+        // Ready live activation recomputes both `nat` and `else factNative()` immediately.
+        let mut live_mod = Module::new(HBC.to_vec(), APP, GRANTS);
+        live_mod.set_budget_ms(f64::INFINITY);
+        live_mod.bind(&plan);
+        live_mod.native().unwrap().host(Some(Arc::new(|_, _| {})));
+        live_mod.activate().unwrap();
+        let mut live = Runner::boot_carrying(
+            plan.clone(),
+            live_mod,
+            Kernel::with_monospace(),
+            &carried,
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        assert_eq!(
+            live.resource("nat"),
+            Some(&Value::str("true:1")),
+            "{label}: live activation must recompute native.available"
+        );
+        assert_eq!(
+            live.resource("fallback"),
+            Some(&Value::str("true:2")),
+            "{label}: live activation must recompute else factNative() placeholder"
+        );
+        let reply = |body: &str| {
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+            })
+        };
+        let reqs = live.take_requests();
+        assert_eq!(reqs.len(), 1);
+        live.fulfill(reqs[0].ticket, reply("live-fetch")).unwrap();
+        assert_eq!(live.resource("fallback"), Some(&Value::str("live-fetch")));
+        live.store_changed(
+            vec![("session".into(), b"ada".to_vec())],
+            exact_plan::PersistScope::App,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            live.resource("nat"),
+            Some(&Value::str("true:1")),
+            "{label}: store write must not re-ask native.available after live activation"
+        );
+
+        // Deferred live activation (`data.ready() == false` at boot, then `data_ready()`).
+        let mut deferred_mod = Module::new(HBC.to_vec(), APP, GRANTS);
+        deferred_mod.set_budget_ms(f64::INFINITY);
+        deferred_mod.bind(&plan);
+        deferred_mod
+            .native()
+            .unwrap()
+            .host(Some(Arc::new(|_, _| {})));
+        let mut deferred = Runner::boot_carrying(
+            plan,
+            deferred_mod,
+            Kernel::with_monospace(),
+            &carried,
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        deferred.data().activate().unwrap();
+        deferred.data_ready().unwrap();
+        assert_eq!(
+            deferred.resource("nat"),
+            Some(&Value::str("true:1")),
+            "{label}: deferred live activation must recompute native.available"
+        );
+    }
+}
+
+/// During `render_web()`, `fetch(..., { credentials: "include" })` (and `Request`
+/// with `credentials: "include"`) defers to the browser instead of freezing an
+/// anonymous reply into the checkpoint (expo/exact#3597).
+#[test]
+fn render_web_defers_credentialed_fetches_so_guest_replies_are_never_frozen() {
+    let src = r#"
+component App
+  resource me = webMe() as shape string
+  resource meReq = webMeReq() as shape string
+  resource caught = webMeCaught() as shape string
+  resource pubRes = webPublic() as shape string
+  view
+    column
+      text me
+      text meReq
+      text caught
+      text pubRes
+"#;
+    let plan = contract::compile(src).unwrap();
+    let mut render_mod = Module::loaded(HBC.to_vec(), APP, GRANTS).unwrap();
+    render_mod.set_budget_ms(f64::INFINITY);
+    render_mod.render_web(None);
+    render_mod.bind(&plan);
+    let mut rendered = Runner::boot(
+        plan.clone(),
+        render_mod,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let reqs = rendered.take_requests();
+    assert_eq!(
+        reqs.iter()
+            .map(|r| r.request.url.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://fixture.exact.test/pub"],
+        "only credentials:omit fetch may run during render_web(); credentialed fetches must defer"
+    );
+    let reply = |body: &str| {
+        Outcome::Response(Response {
+            status: 200,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+        })
+    };
+    rendered.fulfill(reqs[0].ticket, reply("public")).unwrap();
+    let checkpoint = rendered.document_checkpoint("/");
+    assert_eq!(
+        checkpoint
+            .answers
+            .iter()
+            .map(|(n, _, _, v)| (n.as_str(), v.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("caught", Some("guest")), ("pubRes", Some("public"))],
+        "credentialed uncaught fetches must stay out of checkpoint.answers"
+    );
+    for deferred in ["me", "meReq"] {
+        assert!(
+            checkpoint.pending.iter().any(|n| n == deferred),
+            "{deferred} must be pending in checkpoint"
+        );
+    }
+    assert!(
+        checkpoint
+            .open
+            .iter()
+            .any(|&idx| checkpoint.answers[idx].0 == "caught"),
+        "caught credentialed fetch must still be in checkpoint.open for hydration"
+    );
+    assert!(
+        !checkpoint
+            .open
+            .iter()
+            .any(|&idx| checkpoint.answers[idx].0 == "pubRes"),
+        "anonymous public fetch must stay adopted without hydration re-fetch"
+    );
+
+    let mut client_mod = Module::loaded(HBC.to_vec(), APP, GRANTS).unwrap();
+    client_mod.set_budget_ms(f64::INFINITY);
+    client_mod.bind(&plan);
+    let mut client = Runner::boot_checkpoint(
+        plan,
+        client_mod,
+        Kernel::with_monospace(),
+        &checkpoint,
+        vec![("session".into(), b"ada".to_vec())],
+        Default::default(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let mut urls: Vec<String> = client
+        .take_requests()
+        .into_iter()
+        .map(|r| r.request.url)
+        .collect();
+    urls.sort();
+    assert_eq!(
+        urls,
+        vec![
+            "https://fixture.exact.test/me",
+            "https://fixture.exact.test/me-caught",
+            "https://fixture.exact.test/me-req",
+        ],
+        "client must fetch deferred and caught credentialed endpoints at hydration, never pubRes"
+    );
+}
+
+/// Checkpoint adoption asks `native.available` readers once at hydration even
+/// with empty `readers` and with or without secrets (expo/exact#3597).
+#[test]
+fn checkpoint_adoption_reasks_native_available_without_secret_invalidation() {
+    use std::sync::Arc;
+
+    let src = r#"
+component App
+  resource nat = factNative() as shape string
+  view
+    text nat
+"#;
+    let plan = contract::compile(src).unwrap();
+    let mut render_mod = Module::loaded(HBC.to_vec(), APP, GRANTS).unwrap();
+    render_mod.set_budget_ms(f64::INFINITY);
+    render_mod.render_web(None);
+    render_mod.bind(&plan);
+    let rendered = Runner::boot(
+        plan.clone(),
+        render_mod,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(rendered.resource("nat"), Some(&Value::str("false:1")));
+    let checkpoint = rendered.document_checkpoint("/");
+    assert!(checkpoint.readers.is_empty());
+    assert_eq!(checkpoint.open, vec![0]);
+
+    for secrets in [vec![], vec![("session".into(), b"ada".to_vec())]] {
+        let mut client_mod = Module::new(HBC.to_vec(), APP, GRANTS);
+        client_mod.set_budget_ms(f64::INFINITY);
+        client_mod.bind(&plan);
+        client_mod.native().unwrap().host(Some(Arc::new(|_, _| {})));
+        client_mod.activate().unwrap();
+        let mut client = Runner::boot_checkpoint(
+            plan.clone(),
+            client_mod,
+            Kernel::with_monospace(),
+            &checkpoint,
+            secrets,
+            Default::default(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        assert_eq!(
+            client.resource("nat"),
+            Some(&Value::str("true:1")),
+            "client with native module must replace rendered native.available == false at hydration"
+        );
+        client
+            .store_changed(
+                vec![("session".into(), b"next".to_vec())],
+                exact_plan::PersistScope::App,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            client.resource("nat"),
+            Some(&Value::str("true:1")),
+            "secret store write must not re-ask native.available after hydration"
+        );
+    }
 }

@@ -58,15 +58,15 @@ for (const engine of engines) engineTest[engine](`${engine}: a kept pair signs w
     const shut = await refused(keyStore(name, failing(request => { request.error = new DOMException('shut', 'InvalidStateError'); request.onerror(); }), say), pair);
     const saidForRefusals = [...said];
 
-    await keys.put('first', pair);
-    await keys.put('second', pair);
+    const firstHandle = await keys.put('exact.key:first', pair);
+    const secondHandle = await keys.put('exact.key:second', pair);
     pair.privateKey = (await generate()).privateKey;
-    const first = await keys.get('first'), second = await keys.get('second');
+    const first = await keys.get(firstHandle), second = await keys.get(secondHandle);
     // Another store of the name has what IndexedDB kept, and nothing of this one's memory.
-    const again = await keyStore(name, indexedDB, say).get('second');
+    const again = await keyStore(name, indexedDB, say).get(secondHandle);
     return {
-      proxy, full, shut, saidForRefusals, said,
-      distinct: first !== await keys.get('first'),
+      proxy, full, shut, saidForRefusals, said, firstHandle, secondHandle,
+      distinct: first !== await keys.get(firstHandle),
       extractable: first.privateKey.extractable,
       first: await verifies(first.privateKey, publicKey),
       second: await verifies(second.privateKey, publicKey),
@@ -76,6 +76,8 @@ for (const engine of engines) engineTest[engine](`${engine}: a kept pair signs w
   });
   expect(result).toEqual({
     proxy: 'DataCloneError, null', full: 'QuotaExceededError, null', shut: 'InvalidStateError, null', saidForRefusals: [],
+    firstHandle: engine === 'chromium' ? 'exact.key:first' : 'exact.key:mem:first',
+    secondHandle: engine === 'chromium' ? 'exact.key:second' : 'exact.key:mem:second',
     distinct: true, extractable: false, first: true, second: true, unknown: null,
     again: engine === 'chromium' ? true : null,
     said: expectedLines(engine),
@@ -132,8 +134,8 @@ for (const engine of engines) for (const placement of ['main', 'worker']) {
         return { first, second, verified, lines: lines.filter(line => line.includes('store.keepKey')) };
       } finally { realm.dispose(); }
     }, placement);
-    expect(result.first).toMatch(/^exact\.key:/);
-    expect(result.second).toMatch(/^exact\.key:/);
+    expect(result.first).toMatch(engine === 'webkit' ? /^exact\.key:mem:/ : /^exact\.key:(?!mem:)/);
+    expect(result.second).toMatch(engine === 'webkit' ? /^exact\.key:mem:/ : /^exact\.key:(?!mem:)/);
     expect(result.second).not.toBe(result.first);
     expect(result.verified).toBe(true);
     expect(result.lines).toEqual(expectedLines(engine));

@@ -20,12 +20,29 @@ impl Shared {
     pub(super) fn opened(&self) -> bool {
         !self.open.is_empty()
     }
+    pub(super) fn layers_base(&self) -> usize {
+        self.open.last().map_or(0, |o| o.layers)
+    }
 }
+
+/// The body ops of a `SET` op (`op` is `&ops[at..end]`).
+pub(super) fn set_body(op: &[u32]) -> Option<&[u32]> {
+    let payload = op.get(2..)?;
+    let layers = *payload.get(30)? as usize;
+    let parents_at = 31usize.checked_add(layers)?;
+    let parents = *payload.get(parents_at)? as usize;
+    let body_at = parents_at
+        .checked_add(1)?
+        .checked_add(parents.checked_mul(2)?)?;
+    payload.get(body_at..)
+}
+
 struct Open {
     header: Vec<u32>,
     ops: Vec<u32>,
     clips: Vec<clip::Clip>,
     matrix: Option<[f32; 6]>,
+    layers: usize,
 }
 
 impl Recorder {
@@ -147,6 +164,7 @@ impl Recorder {
             ops: std::mem::take(&mut self.ops),
             clips: std::mem::take(&mut self.clips),
             matrix: self.matrix.take(),
+            layers: self.layers.open_len(),
         });
         self.direct.isolation += 1;
         true
@@ -173,6 +191,7 @@ impl Recorder {
             ops,
             clips,
             matrix,
+            layers: _,
         }) = self.shared.open.pop()
         else {
             return;

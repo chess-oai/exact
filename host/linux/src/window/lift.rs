@@ -510,9 +510,11 @@ impl Icon {
                 &picture.rgba[row * picture.width as usize * 4..][..picture.width as usize * 4];
             let to = &mut argb[((top as usize + row) * width as usize + left as usize) * 4..]
                 [..picture.width as usize * 4];
-            for (to, from) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+            let (to, _) = to.as_chunks_mut::<4>();
+            let (from, _) = from.as_chunks::<4>();
+            for (to, from) in to.iter_mut().zip(from) {
                 let pixel = u32::from_be_bytes([from[3], from[0], from[1], from[2]]);
-                to.copy_from_slice(&pixel.to_ne_bytes());
+                *to = pixel.to_ne_bytes();
             }
         }
         Icon {
@@ -596,19 +598,21 @@ pub(super) struct Pointer {
     wheel: Wheel,
 }
 
-/// A frame's wheel: its distance in points and its discrete steps, on each
-/// axis, by Wayland's sign (down and right are positive).
+/// A frame's wheel: its distance in points, its discrete steps on each axis
+/// (down and right positive), and its `wl_pointer.axis_source` when sent.
 #[derive(Default)]
 struct Wheel {
     distance: (f64, f64),
     steps: (i32, i32),
+    source: Option<wl_pointer::AxisSource>,
     turned: bool,
 }
 
 /// What a seat's pointer did on the window's surface, in the seat's order:
 /// it entered at a point, left, moved to a point, a button by its Linux
 /// code went down or up with its serial, the wheel turned (by lines when
-/// the frame had discrete steps, else by points, by Wayland's sign), or the
+/// a wheel frame had discrete steps, else by points, by Wayland's sign;
+/// `touchpad` marks `finger` and `continuous` axis sources), or the
 /// seat's pointer went away.
 pub(in crate::window) enum Pointed {
     Entered((f32, f32)),
@@ -622,6 +626,7 @@ pub(in crate::window) enum Pointed {
     },
     Wheel {
         lines: bool,
+        touchpad: bool,
         x: f32,
         y: f32,
     },
@@ -1016,6 +1021,8 @@ impl Dispatch<WlSeat, ()> for Listener {
             _ => {}
         }
         let pointer = capabilities.contains(wl_seat::Capability::Pointer);
+        entry.touch = capabilities.contains(wl_seat::Capability::Touch);
+        entry.capabilities_known = true;
         match (pointer, entry.pointer.is_some()) {
             (true, false) => {
                 entry.pointer = Some(Pointer {
@@ -1036,6 +1043,7 @@ impl Dispatch<WlSeat, ()> for Listener {
             }
             _ => {}
         }
+        state.report_capabilities();
     }
 }
 
@@ -1144,6 +1152,7 @@ impl Dispatch<WlPointer, u32> for Listener {
                     .then(|| Pointed::Entered(point(surface_x, surface_y)))
             }
             wl_pointer::Event::Leave { .. } => {
+                pointer.wheel = Wheel::default();
                 std::mem::take(&mut pointer.on).then_some(Pointed::Left)
             }
             wl_pointer::Event::Motion {
@@ -1203,6 +1212,12 @@ impl Dispatch<WlPointer, u32> for Listener {
                 // A pointer older than frames ends each axis event's frame itself
                 (wl.version() < 5).then(|| pointer.wheel.take()).flatten()
             }
+            wl_pointer::Event::AxisSource {
+                axis_source: WEnum::Value(source),
+            } if pointer.on => {
+                pointer.wheel.source = Some(source);
+                None
+            }
             wl_pointer::Event::AxisDiscrete { axis, discrete } if pointer.on => {
                 match axis {
                     WEnum::Value(wl_pointer::Axis::HorizontalScroll) => {
@@ -1225,25 +1240,38 @@ impl Dispatch<WlPointer, u32> for Listener {
 }
 
 impl Wheel {
-    /// The frame's wheel, by lines when it had discrete steps, as winit reads
-    /// it; none when the wheel did not turn.
+    /// The frame's wheel: `finger` and `continuous` sources go as touchpad
+    /// points, discrete wheel steps as lines, and other axis events (high-res
+    /// wheel parts or pre-v5 pointers) as wheel points. None when the wheel
+    /// did not turn.
     fn take(&mut self) -> Option<Pointed> {
         let Wheel {
             distance,
             steps,
+            source,
             turned,
         } = std::mem::take(self);
-        turned.then(|| match steps {
-            (0, 0) => Pointed::Wheel {
+        let touchpad = matches!(
+            source,
+            Some(wl_pointer::AxisSource::Finger | wl_pointer::AxisSource::Continuous)
+        );
+        if !turned {
+            return None;
+        }
+        Some(if !touchpad && steps != (0, 0) {
+            Pointed::Wheel {
+                lines: true,
+                touchpad: false,
+                x: steps.0 as f32,
+                y: steps.1 as f32,
+            }
+        } else {
+            Pointed::Wheel {
                 lines: false,
+                touchpad,
                 x: distance.0 as f32,
                 y: distance.1 as f32,
-            },
-            (x, y) => Pointed::Wheel {
-                lines: true,
-                x: x as f32,
-                y: y as f32,
-            },
+            }
         })
     }
 }

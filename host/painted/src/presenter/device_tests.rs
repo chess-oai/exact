@@ -439,6 +439,44 @@ fn a_touch_screen_alone_is_the_primary_pointer() {
     assert!(!touch_only(&[touchpad]));
     assert!(!touch_only(&[kvm]));
     assert!(!touch_only(&[]));
+    assert_eq!(
+        pointing_input(&[touch]),
+        (exact_runner::Pointer::Coarse, exact_runner::Hover::None, 0)
+    );
+    assert_eq!(
+        pointing_input(&[touch, mouse]),
+        (
+            exact_runner::Pointer::Fine,
+            exact_runner::Hover::Hover,
+            exact_runner::Preferences::EXTRA_COARSE
+        ),
+        "touch screen beside a mouse keeps coarse in anyPointer"
+    );
+    assert_eq!(
+        pointing_input(&[touch, touchpad]),
+        (
+            exact_runner::Pointer::Fine,
+            exact_runner::Hover::Hover,
+            exact_runner::Preferences::EXTRA_COARSE
+        ),
+        "touch screen beside a touchpad keeps coarse in anyPointer"
+    );
+    assert_eq!(
+        pointing_input(&[mouse]),
+        (exact_runner::Pointer::Fine, exact_runner::Hover::Hover, 0)
+    );
+    assert_eq!(
+        pointing_input(&[touchpad]),
+        (exact_runner::Pointer::Fine, exact_runner::Hover::Hover, 0)
+    );
+    assert_eq!(
+        pointing_input(&[kvm]),
+        (exact_runner::Pointer::Fine, exact_runner::Hover::Hover, 0)
+    );
+    assert_eq!(
+        pointing_input(&[]),
+        (exact_runner::Pointer::Fine, exact_runner::Hover::Hover, 0)
+    );
 }
 
 /// Android's shell tells its locale with the hour cycle the person forces

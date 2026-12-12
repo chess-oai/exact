@@ -36,7 +36,7 @@ component MarginsScreen
       // exact-accept lower-list-beside-fixed
       column id="sa-margins-readable" -exact-directional-layout-margins="0 30 0 5" padding-left="var(--exact-readable-content-inset-left, 16px)" padding-right="var(--exact-readable-content-inset-right, 16px)" testId="sa-margins-readable"
         text "A readable column: its width less its own margins, centred"
-      scroll id="sa-margins-scroll" flex=1 min-height=0 testId="sa-margins-scroll"
+      scroll id="sa-margins-scroll" flex=1 min-height=0 overflow-x="hidden" testId="sa-margins-scroll"
         column padding=16 gap=4
           Readout(label="UIKit's safe area, and the controller's minimum margins", value=`${insetsSaid(raw)} · ${insetsSaid(minimum)}`, expected="", ok=true, testId="sa-margins-raw")
           Readout(label="The route's margins", value=insetsSaid(marginsOf(route)), expected=(native ? `sides ${pt(leftOf(raw) + leftOf(minimum))} and ${pt(rightOf(raw) + rightOf(minimum))}: the safe area and the minimum` : "unavailable on the web"), ok=(native ? near(leftOf(marginsOf(route)), leftOf(raw) + leftOf(minimum)) and near(rightOf(marginsOf(route)), rightOf(raw) + rightOf(minimum)) : true), testId="sa-margins-route")

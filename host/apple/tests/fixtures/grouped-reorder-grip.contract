@@ -1,0 +1,21 @@
+component Griplist
+  state rows = ["a", "b", "c"]
+  action drop(item: string, before: option<string>, event: ReorderEvent)
+    let rest = rows.filter(v => v != item)
+    let at = match before { case some(key) => rest.indexOf(key), case none => rest.length }
+    rows = rest.slice(0, at).concat([item]).concat(rest.slice(at))
+  action expand
+    rows = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14"]
+  view
+    column testId="root" height="100%" padding-top="env(safe-area-inset-top)"
+      button press=expand testId="expand" height=32
+        text "Expand"
+      list id="items" testId="items" appearance="auto" listStyle="inset-grouped" reorderdrop=drop flex=1
+        section
+          header
+            text "Items"
+          for name in rows key=name
+            row testId=`row-${name}`
+              input value="" placeholder=`Note ${name}` aria-label=`Note ${name}` testId=`note-${name}` flex=1
+              box reorderFor="items" testId=`grip-${name}` aria-label=`Move ${name}` width="2.5rem" height=36 touch-action="none"
+                text "≡"

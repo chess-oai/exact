@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tiny_skia::Transform;
 
 /// Fixed badge face diameter inside the 48 dp top-bar icon target (matches
-/// Apple's `BadgeFace.size`, fits within the 40 dp ripple and 64 dp bar).
+/// Apple's `BadgeFace.edge`, fits within the 40 dp ripple and 64 dp bar).
 pub const BADGE_SIZE: f32 = 36.0;
 
 /// A decoded badge picture and its CSS placement inputs.

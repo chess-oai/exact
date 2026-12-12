@@ -151,9 +151,159 @@ component App
     assert!(errs[0].message.contains("runner-owned source"), "{errs:?}");
 
     // Refuse geometry fact sources too (LLP 1123 D6)
-    let geom_file = contract_syntax::parse("test \"geom\"\n  fail source exactGeometry\n").unwrap();
-    let errs = contract::check_test_substitutes(&app_path, &geom_file, Some(&plan)).unwrap_err();
-    assert!(errs[0].message.contains("geometry fact"), "{errs:?}");
+    for geom in [
+        "exactGeometry",
+        "exactNativeChain",
+        "exactSafeAreaUnsettled",
+    ] {
+        let geom_file =
+            contract_syntax::parse(&format!("test \"geom\"\n  fail source {geom}\n")).unwrap();
+        let errs =
+            contract::check_test_substitutes(&app_path, &geom_file, Some(&plan)).unwrap_err();
+        assert!(
+            errs[0].message.contains("geometry fact") && errs[0].message.contains(geom),
+            "{geom}: {errs:?}"
+        );
+    }
+}
+
+/// `hold source` / `release source` (LLP 1103 D5a, #3073): a leading hold is a
+/// launch line the file's may supply, a later one a step; each emits its own
+/// driver op, and only a source some resource reads may be held.
+#[test]
+fn hold_and_release_source_parse_serialize_inherit_and_validate() {
+    let parsed = contract::tests(
+        "\
+hold source feedWindow
+hold source liveRow
+
+test \"inherits one hold, overrides the other\"
+  hold source \"liveRow\"
+  expect text \"live\" == \"true\"
+  release source feedWindow
+  hold source feedWindow
+  release source \"feedWindow\"
+",
+    )
+    .unwrap();
+    let held = |step: &Step| match step {
+        Step::HoldSource { source, span } => Some(("hold", source.clone(), span.line)),
+        Step::ReleaseSource { source, span } => Some(("release", source.clone(), span.line)),
+        _ => None,
+    };
+    let steps: Vec<_> = parsed[0].steps.iter().filter_map(held).collect();
+    let step = |verb, source: &str, line| (verb, source.to_string(), line);
+    assert_eq!(
+        steps,
+        [
+            step("hold", "feedWindow", 1),
+            step("hold", "liveRow", 5),
+            step("release", "feedWindow", 7),
+            step("hold", "feedWindow", 8),
+            step("release", "feedWindow", 9),
+        ]
+    );
+    let json = contract::tests_json(&parsed);
+    for op in [
+        "{\"op\":\"hold-source\",\"source\":\"feedWindow\",\"line\":1}",
+        "{\"op\":\"hold-source\",\"source\":\"liveRow\",\"line\":5}",
+        "{\"op\":\"release-source\",\"source\":\"feedWindow\",\"line\":7}",
+    ] {
+        assert!(json.contains(op), "{op} in {json}");
+    }
+
+    for (bad, line, why) in [
+        (
+            "test \"t\"\n  hold source a\n  hold source a\n",
+            3,
+            "declared twice",
+        ),
+        (
+            "hold source a\nhold source a\ntest \"t\"\n  clock data\n",
+            2,
+            "declared twice",
+        ),
+        (
+            "test \"t\"\n  clock data\n  release source\n",
+            3,
+            "`release source` takes a source name",
+        ),
+        (
+            "test \"t\"\n  hold \"/api\"\n",
+            2,
+            "`hold` takes `fetch` or `source`",
+        ),
+        (
+            "test \"t\"\n  release items\n",
+            2,
+            "`release` takes `fetch` or `source`",
+        ),
+        (
+            "test \"t\"\n  hold source a extra\n",
+            2,
+            "expected end of line",
+        ),
+        (
+            "release source a\ntest \"t\"\n  clock data\n",
+            1,
+            "expected",
+        ),
+    ] {
+        let e = contract::tests(bad).unwrap_err();
+        assert!(
+            e.span.line == line && e.message.contains(why),
+            "{bad}: {e:?}"
+        );
+    }
+
+    let dir = crate::scratch::Scratch::new("exact-hold-source-test");
+    let app_path = dir.join("app.contract");
+    std::fs::write(
+        &app_path,
+        "\
+shape Line
+  text: string
+
+component App
+  resource items = loadItems() as shape Line else empty()
+  mutation save as shape Line
+  action run
+    send save = saveItem(\"x\")
+  view
+    column
+      text items.text testId=\"items\"
+      button \"Save\" press=run testId=\"save\"
+",
+    )
+    .unwrap();
+    let plan = contract::compile_path(&app_path).unwrap();
+    let check = |steps: &str| {
+        let file = contract_syntax::parse(&format!("test \"t\"\n{steps}")).unwrap();
+        contract::check_test_substitutes(&app_path, &file, Some(&plan))
+            .map_err(|errs| errs.into_iter().map(|e| e.message).collect::<Vec<_>>())
+    };
+    check("  hold source loadItems\n  release source loadItems\n").unwrap();
+    for (steps, why) in [
+        (
+            "  hold source saveItem\n",
+            "`hold source saveItem`: no resource reads `saveItem`, and a hold keeps only a resource's result (a mutation's reply is not held); its resources read loadItems",
+        ),
+        (
+            "  clock data\n  release source missing\n",
+            "`release source missing`: unknown source `missing`; declared sources: loadItems, saveItem",
+        ),
+        (
+            "  hold source exactPage\n",
+            "`hold source exactPage`: `exactPage` is a runner-owned source and cannot be held",
+        ),
+        (
+            "  hold source exactGeometry\n",
+            "`hold source exactGeometry`: `exactGeometry` is a geometry fact and cannot be held",
+        ),
+    ] {
+        let errs = check(steps).unwrap_err();
+        assert!(errs.len() == 1 && errs[0].starts_with(why), "{steps}: {errs:?}");
+    }
 }
 
 #[test]

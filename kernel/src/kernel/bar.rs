@@ -286,7 +286,7 @@ fn zero_raw_bar_depth(
     let zero_lp = taffy::style::LengthPercentage::length(0.0);
     let zero_lpa = taffy::style::LengthPercentageAuto::length(0.0);
     let zero_dim = taffy::style::Dimension::length(0.0);
-    if edge % 2 == 0 {
+    if edge.is_multiple_of(2) {
         if is_raw(StyleId::Height) {
             s.size.height = zero_dim;
         }

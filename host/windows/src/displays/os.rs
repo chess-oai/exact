@@ -1,7 +1,7 @@
 //! The monitors, the pointer and their changes, read from Windows.
 #![allow(unsafe_code)]
 use super::{Client, Monitor};
-use exact_painted::desktop::{Pointer, Screens};
+use exact_painted::desktop::{Pointer, Screens, WindowBounds, WindowBoundsError};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::mem::{align_of, offset_of, size_of};
 use std::ptr::null_mut;
@@ -687,6 +687,30 @@ pub(crate) fn monitors_best_effort() -> Result<Vec<Monitor>, String> {
     monitors_snapshot(text_size).best_effort()
 }
 
+/// Convert a CSS-pixel `setBounds` rectangle into `(physical_outer, work_area, target_dpi)`
+/// using the same monitor layout and Text size setting as `getScreenDetails()`.
+pub(crate) fn target_monitor_for_css(
+    css: [f64; 4],
+) -> Result<([i32; 4], [i32; 4], u32), &'static str> {
+    let monitors = monitors_best_effort().map_err(|_| "no display")?;
+    let (phys, best) = super::css_rect_to_physical(&monitors, css)?;
+    let monitor = &monitors[best];
+    let (mut dpi, mut unused) = (96, 96);
+    if unsafe {
+        GetDpiForMonitor(
+            monitor.id.0 as HMONITOR,
+            MDT_EFFECTIVE_DPI,
+            &mut dpi,
+            &mut unused,
+        )
+    } < 0
+        || dpi == 0
+    {
+        dpi = (monitor.scale * 96.0).round().max(96.0) as u32;
+    }
+    Ok((phys, monitor.work, dpi))
+}
+
 /// No HWND is needed to enumerate the real desktop. A hidden window's
 /// clientRect is where it will show, at the DPI it will then have
 /// (`crate::placement`); a session without one reports null clientRect.
@@ -973,6 +997,15 @@ impl exact_painted::desktop::Displays for Displays {
         let holder = unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) } as isize;
         let on = read.iter().position(|m| m.id.0 == holder)?;
         super::pointer(&read, current, on, [at.x, at.y], self.client())
+    }
+
+    fn window_bounds(&self) -> Result<WindowBounds, WindowBoundsError> {
+        let outer = crate::placement::outer_bounds_now(self.hwnd, self.minimum).ok_or(
+            WindowBoundsError::InvalidState("getWindowBounds needs a session window"),
+        )?;
+        let (read, current) = self.read();
+        super::physical_rect_to_css(&read, current, outer)
+            .ok_or(WindowBoundsError::NotSupported("no display"))
     }
 
     fn watch_displays(&self, session: &str, changed: Box<dyn Fn() + Send>) {

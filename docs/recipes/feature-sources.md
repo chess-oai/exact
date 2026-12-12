@@ -36,4 +36,4 @@ test "feature data answers its resource"
 
 - Run `bun exact.mjs contract build app.contract`. It catches a missing source when you omit `...feature` and an unknown source in the feature's `Pick` or table literal.
 - Export grant lines as constants from feature files, then import and join them in `app.ts` with `export const grants = [featureGrants].join('\n')`. Exact reads `grants` from `app.ts` only.
-- Two tables can answer the same source name. The later spread in `{ ...first, ...second }` supplies the answer.
+- Each source name may be answered once: overlapping spreads in `app.ts` (such as two tables both answering the same source) are refused at build.

@@ -1,0 +1,12 @@
+component App
+  view
+    column
+      Child()
+
+component Child
+  resource answer = fetchValue() as shape string else fallback()
+  view
+    text answer testId="answer"
+
+test "a child resource with a source-backed placeholder expands and settles"
+  expect tree has "answer"

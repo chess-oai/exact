@@ -15,14 +15,14 @@ const PLAY: &str = "`play(tracks, bpm=120, from=-4, countIn=clicks, ended=finish
 pub(crate) fn check(c: &Component, root: bool, scope: &Scope, shapes: &Shapes, sink: &mut Sink) {
     if !root {
         if let Some(q) = c.sequences.first() {
-            sink.push(TypeError {
-                id: "type-child-resource",
-                message: format!(
+            sink.push(TypeError::rejected(
+                "type-child-resource",
+                format!(
                     "only the root, the root file's first component, may declare a `sequence`; `{}` is a child. Move `sequence {}` into the root and pass what `{}` needs as props",
                     c.name, q.name, c.name
                 ),
-                span: q.span,
-            });
+                q.span,
+            ));
         }
         return;
     }
@@ -42,11 +42,11 @@ pub(crate) fn check(c: &Component, root: bool, scope: &Scope, shapes: &Shapes, s
 }
 
 fn err<T>(message: impl Into<String>, span: Span) -> Result<T, TypeError> {
-    Err(TypeError {
-        id: "type-sequence-play",
-        message: message.into(),
-        span,
-    })
+    Err(TypeError::rejected("type-sequence-play", message, span))
+}
+
+fn err_if_unknown<T>(ty: &Ty, message: impl Into<String>, span: Span) -> Result<T, TypeError> {
+    Err(TypeError::rejected("type-sequence-play", message, span).provisional_if(ty))
 }
 
 fn play(q: &contract_syntax::Sequence, scope: &Scope, shapes: &Shapes) -> Result<(), TypeError> {
@@ -63,7 +63,8 @@ fn play(q: &contract_syntax::Sequence, scope: &Scope, shapes: &Shapes) -> Result
             }
         },
         other => {
-            return err(
+            return err_if_unknown(
+                &other,
                 format!("`play` takes a list of tracks, not `{other}`: {PLAY}"),
                 tracks.span(),
             )
@@ -107,7 +108,8 @@ fn play(q: &contract_syntax::Sequence, scope: &Scope, shapes: &Shapes) -> Result
                     }
                 },
                 other => {
-                    return err(
+                    return err_if_unknown(
+                        &other,
                         format!("`countIn=` is a list of steps, not `{other}`: {STEP}"),
                         value.span(),
                     )

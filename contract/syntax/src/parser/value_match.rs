@@ -6,7 +6,31 @@
 //! which applies the rules that need the subject's type.
 
 use super::*;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Hashable key matching [`Expr`] case-literal equality (`-0.0 == 0.0`).
+#[derive(Hash, PartialEq, Eq)]
+enum CaseKey {
+    Str(String),
+    Num(u64),
+    Bool(bool),
+}
+
+impl CaseKey {
+    fn from_expr(e: &Expr) -> Self {
+        match e {
+            Expr::Str(s, _) => Self::Str(s.clone()),
+            Expr::Number(n, _) => Self::Num(if *n == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                n.to_bits()
+            }),
+            Expr::Bool(b, _) => Self::Bool(*b),
+            _ => unreachable!("value_case only produces string, number or bool literals"),
+        }
+    }
+}
 
 /// One `case` literal and where it was written.
 #[derive(Clone)]
@@ -66,7 +90,11 @@ impl Parser {
 
     /// `case` and its literal, refusing a literal of another kind than the
     /// first arm's and one already written.
-    fn value_case(&mut self, cases: &[Case]) -> R<Case> {
+    fn value_case(
+        &mut self,
+        first_kind: &mut Option<&'static str>,
+        seen: &mut HashMap<CaseKey, Span>,
+    ) -> R<Case> {
         let span = self.expect_word("case")?;
         let negative = self.eat_punct("-");
         let token = self.next();
@@ -83,6 +111,7 @@ impl Parser {
                               (`case \"a\"`), not both"
                         .into(),
                     span: token.span,
+                    related: Vec::new(),
                 });
             }
             TokenKind::Ident(w) if !negative && w == "_" => {
@@ -90,6 +119,7 @@ impl Parser {
                     id: "syntax-refused-idiom",
                     message: "a value `match`'s last arm is `else`: `else => …`".into(),
                     span: token.span,
+                    related: Vec::new(),
                 });
             }
             other => {
@@ -100,30 +130,36 @@ impl Parser {
                         describe(&other)
                     ),
                     span: token.span,
+                    related: Vec::new(),
                 });
             }
         };
         let case = Case { literal, span };
-        if let Some(first) = cases.first() {
-            if first.kind() != case.kind() {
+        let kind = case.kind();
+        if let Some(first) = *first_kind {
+            if first != kind {
                 return Err(SyntaxError {
                     id: "contract-match-arms",
                     message: format!(
-                        "this `match`'s cases are {}s, so this one cannot be a {}",
-                        first.kind(),
-                        case.kind()
+                        "this `match`'s cases are {first}s, so this one cannot be a {kind}"
                     ),
                     span: case.literal.span(),
+                    related: Vec::new(),
                 });
             }
+        } else {
+            *first_kind = Some(kind);
         }
-        if let Some(earlier) = cases.iter().find(|c| same(&c.literal, &case.literal)) {
+        let key = CaseKey::from_expr(&case.literal);
+        if let Some(&earlier) = seen.get(&key) {
             return Err(SyntaxError {
                 id: "contract-match-duplicate",
-                message: format!("this case is written twice; first at {}", earlier.span),
+                message: format!("this case is written twice; first at {earlier}"),
                 span: case.span,
+                related: Vec::new(),
             });
         }
+        seen.insert(key, case.span);
         Ok(case)
     }
 
@@ -133,6 +169,8 @@ impl Parser {
     pub(super) fn value_match(&mut self, subject: Expr, below: usize, span: Span) -> R<Expr> {
         let mut below = below;
         let mut arms: Vec<(Case, Expr)> = Vec::new();
+        let mut first_kind = None;
+        let mut seen = HashMap::new();
         let mut otherwise = None;
         loop {
             if self.at_ident("else") {
@@ -146,8 +184,7 @@ impl Parser {
             if self.at_punct("}") && !arms.is_empty() {
                 break;
             }
-            let cases: Vec<Case> = arms.iter().map(|(c, _)| c.clone()).collect();
-            let case = self.value_case(&cases)?;
+            let case = self.value_case(&mut first_kind, &mut seen)?;
             self.expect_punct("=>")?;
             let e = self.expr()?;
             below = below.max(self.last);
@@ -199,6 +236,8 @@ impl Parser {
         debug_assert!(matches!(self.peek_kind(), TokenKind::Indent));
         self.next(); // the block's Indent
         let mut arms: Vec<(Case, Vec<T>)> = Vec::new();
+        let mut first_kind = None;
+        let mut seen = HashMap::new();
         let mut otherwise = None;
         loop {
             match self.peek_kind() {
@@ -222,8 +261,7 @@ impl Parser {
                 otherwise = Some(self.required_block(at, "else", &mut parse)?);
                 continue;
             }
-            let cases: Vec<Case> = arms.iter().map(|(c, _)| c.clone()).collect();
-            let case = self.value_case(&cases)?;
+            let case = self.value_case(&mut first_kind, &mut seen)?;
             self.newline()?;
             let body = if allow_empty_case {
                 self.block(&mut parse)?
@@ -306,14 +344,4 @@ pub fn value_match_cases<'a, T>(
         at = next;
     }
     out
-}
-
-/// Two case literals that are the same value.
-fn same(a: &Expr, b: &Expr) -> bool {
-    match (a, b) {
-        (Expr::Str(x, _), Expr::Str(y, _)) => x == y,
-        (Expr::Number(x, _), Expr::Number(y, _)) => x == y,
-        (Expr::Bool(x, _), Expr::Bool(y, _)) => x == y,
-        _ => false,
-    }
 }

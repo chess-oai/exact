@@ -93,6 +93,8 @@ pub(super) fn run_edges(spec: &Spec, pieces: &[SplitLine<'_>]) -> Vec<Edges> {
                     (at, RoomKind::Before)
                 } else if let Some((before, _)) = text[..at].char_indices().last() {
                     (before, RoomKind::After)
+                } else if text.is_empty() && pieces[h].3.is_empty() {
+                    (0, RoomKind::Before)
                 } else {
                     continue;
                 };

@@ -5,11 +5,12 @@
 // move a plain logical area, and checks an Exact web JS build against the same
 // rectangles.
 import { expect } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { engineTests } from '../../../scripts/coverage.mjs';
+mkdirSync(join(import.meta.dir, '../../../target'), { recursive: true });
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const engine = await engineTests(['chromium']);

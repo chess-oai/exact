@@ -335,6 +335,7 @@ function setTokens(frame) {
       const base = tupleKey(hasContrast ? (i >> 1) : i);
       const k = hasContrast && (i & 1) ? (base ? `${base},contrast=more` : "contrast=more") : base;
       rules.get(k)?.style.setProperty(t.prop, css);
+      if (t.mixProp && Array.isArray(t.mixCss) && t.mixCss[i] != null) rules.get(k)?.style.setProperty(t.mixProp, t.mixCss[i]);
       // Its accent companion: the token's colour where it is one, else the
       // accent around (no companion, as the build writes none).
       const companion = AccentRules.get(`${k}|${t.prop}`)?.style;

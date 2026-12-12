@@ -91,16 +91,30 @@ pub fn map_node(
     if !source.hint.is_empty() {
         node.set_description(source.hint.clone());
     }
+    if !source.role_description.is_empty() {
+        node.set_role_description(source.role_description.clone());
+    }
+    if !source.test_id.is_empty() {
+        node.set_author_id(source.test_id.clone());
+    }
     let flags = source.flags;
     if flags & flag::DISABLED != 0 {
         node.set_disabled();
     }
     if flags & flag::CHECKABLE != 0 {
-        node.set_toggled(if flags & flag::CHECKED != 0 {
+        node.set_toggled(if flags & flag::MIXED != 0 {
+            Toggled::Mixed
+        } else if flags & flag::CHECKED != 0 {
             Toggled::True
         } else {
             Toggled::False
         });
+    }
+    if flags & flag::MULTISELECTABLE != 0 {
+        node.set_multiselectable();
+    }
+    if readonly || flags & flag::READ_ONLY != 0 {
+        node.set_read_only();
     }
     if flags & flag::SELECTED != 0 {
         node.set_selected(true);
@@ -127,10 +141,34 @@ pub fn map_node(
         node.set_live(Live::Off);
     }
     if source.set.0 > 0 {
-        node.set_position_in_set(source.set.0 as usize);
+        node.set_position_in_set((source.set.0 - 1) as usize);
     }
     if source.set.1 > 0 {
         node.set_size_of_set(source.set.1 as usize);
+    }
+    match source.role {
+        role::TABLE if source.grid[1] > 0 || source.grid[3] > 0 => {
+            node.set_row_count(source.grid[1].max(0) as usize);
+            if source.grid[3] > 0 {
+                node.set_column_count(source.grid[3] as usize);
+            }
+        }
+        role::ROW if source.grid[0] > 0 => {
+            node.set_row_index((source.grid[0] - 1) as usize);
+        }
+        role::CELL | role::COLUMN_HEADER | role::ROW_HEADER
+            if source.grid[0] > 0 && source.grid[2] > 0 =>
+        {
+            node.set_row_index((source.grid[0] - 1) as usize);
+            if source.grid[1] > 0 {
+                node.set_row_span(source.grid[1] as usize);
+            }
+            node.set_column_index((source.grid[2] - 1) as usize);
+            if source.grid[3] > 0 {
+                node.set_column_span(source.grid[3] as usize);
+            }
+        }
+        _ => {}
     }
     if flags & flag::CLICK != 0 {
         node.add_action(Action::Click);
@@ -142,9 +180,7 @@ pub fn map_node(
         node.add_action(Action::ShowContextMenu);
     }
     if matches!(source.role, role::EDIT | role::FIELD) {
-        if readonly {
-            node.set_read_only();
-        } else {
+        if !readonly {
             node.add_action(Action::SetValue);
         }
         if !password {
@@ -259,6 +295,7 @@ mod tests {
             value: "a🦀e\u{301}".into(),
             hint: "Draft".into(),
             test_id: String::new(),
+            role_description: String::new(),
             action_owner: 1,
             actions: Vec::new(),
         }
@@ -401,5 +438,69 @@ mod tests {
         assert_eq!(list.scroll_y_max(), Some(900.));
         assert!(list.supports_action(Action::ScrollDown));
         assert!(!list.supports_action(Action::Focus));
+    }
+
+    #[test]
+    fn accessibility_mixed_multiselectable_readonly_and_roledescription_map_to_accesskit() {
+        let mut cb = source(role::CHECKBOX);
+        cb.flags = flag::CLICK | flag::CHECKABLE | flag::MIXED | flag::READ_ONLY;
+        cb.role_description = "tri-state".into();
+        let mapped_cb = map_node(&cb, (0., 0.), false, false, false);
+        assert_eq!(mapped_cb.toggled(), Some(Toggled::Mixed));
+        assert!(mapped_cb.is_read_only());
+        assert_eq!(mapped_cb.role_description(), Some("tri-state"));
+
+        let mut lb = source(role::LIST_BOX);
+        lb.flags = flag::MULTISELECTABLE;
+        let mapped_lb = map_node(&lb, (0., 0.), false, false, false);
+        assert!(mapped_lb.is_multiselectable());
+        assert!(!mapped_lb.is_read_only());
+        assert_eq!(mapped_lb.role_description(), None);
+    }
+
+    #[test]
+    fn accessibility_set_positions_and_table_grid_map_to_zero_based_accesskit() {
+        let mut item = source(role::OPTION);
+        item.set = (5, 100);
+        let mapped_item = map_node(&item, (0., 0.), false, false, false);
+        assert_eq!(mapped_item.position_in_set(), Some(4));
+        assert_eq!(mapped_item.size_of_set(), Some(100));
+
+        let mut unknown = source(role::OPTION);
+        unknown.set = (3, -1);
+        let mapped_unknown = map_node(&unknown, (0., 0.), false, false, false);
+        assert_eq!(mapped_unknown.position_in_set(), Some(2));
+        assert_eq!(mapped_unknown.size_of_set(), None);
+
+        let mut table = source(role::TABLE);
+        table.grid = [0, 1000, 0, 3];
+        let mapped_table = map_node(&table, (0., 0.), false, false, false);
+        assert_eq!(mapped_table.row_count(), Some(1000));
+        assert_eq!(mapped_table.column_count(), Some(3));
+
+        let mut row = source(role::ROW);
+        row.grid = [40, 1, 1, 3];
+        let mapped_row = map_node(&row, (0., 0.), false, false, false);
+        assert_eq!(mapped_row.row_index(), Some(39));
+
+        let mut cell = source(role::ROW_HEADER);
+        cell.grid = [40, 2, 1, 1];
+        let mapped_cell = map_node(&cell, (0., 0.), false, false, false);
+        assert_eq!(mapped_cell.row_index(), Some(39));
+        assert_eq!(mapped_cell.row_span(), Some(2));
+        assert_eq!(mapped_cell.column_index(), Some(0));
+        assert_eq!(mapped_cell.column_span(), Some(1));
+    }
+
+    #[test]
+    fn accessibility_test_id_maps_to_author_id() {
+        let mut with_id = source(role::BUTTON);
+        with_id.test_id = "save-button".into();
+        let mapped = map_node(&with_id, (0., 0.), false, false, false);
+        assert_eq!(mapped.author_id(), Some("save-button"));
+
+        let without_id = source(role::BUTTON);
+        let mapped_empty = map_node(&without_id, (0., 0.), false, false, false);
+        assert_eq!(mapped_empty.author_id(), None);
     }
 }

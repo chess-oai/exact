@@ -148,6 +148,135 @@ fn a_bound_design_name_and_synthetic_token_write_their_values() {
     );
 }
 
+/// LLP 1095 D10 (#3188) — a token named as a `color-mix()` operand bound at
+/// run time is its colour, so the browser mixes it as the native runner
+/// does; a `light-dark()` half still names nothing (D1).
+#[test]
+fn a_token_in_a_bound_mix_writes_its_value() {
+    let dir = crate::TestDir::new("exact-web-js-mix");
+    std::fs::write(
+        dir.join("app.forma"),
+        "forma t\n\ntheme\n  surface = light-dark(#ffffff, #1c1c1e)\n  surface.card = #000000\n  pale = hsl(120 0% 100%)\n  canvastext = hsl(120 0% 100%)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.contract"),
+        "component App\n  state c: string = \"surface\"\n  view\n    column\n      text \"a\" color=c\n",
+    )
+    .unwrap();
+    let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+    let surface = "light-dark(#ffffffff, #1c1c1eff)";
+    let values = [
+        "color-mix(in srgb, #5a6a6f 9%, surface)",
+        "Color-Mix(In sRGB, surface.card 9%, #5a6a6f)",
+        "color-mix(surface, #5a6a6f)",
+        "light-dark(color-mix(in srgb, #5a6a6f 30%, surface), #000)",
+        "linear-gradient(90deg, color-mix(in srgb, #5a6a6f 30%, surface), #fff)",
+        "color-mix(in srgb, color-mix(in oklab, surface 50%, white), black)",
+        "color-mix(in srgb, #5a6a6f, light-dark(surface, #000))",
+        "light-dark(surface, #000)",
+        "color-mix(in srgb, rgb(1 2 3), url(surface))",
+        "color-mix(in srgb, /* ( */ surface, red)",
+        "color-mix(/* in srgb, */ in srgb /* , */, surface, red)",
+        "color-mix(in srgb, rgb(1 2 3) /* ) */, surface) surface",
+        "color-mix(in hsl, pale, red) pale",
+        "color-mix(in hsl, red, CanvasText) CanvasText",
+        "color-mix(in hsl, red, canvastext)",
+        "linear-gradient(in hsl, pale, red) pale",
+        "Repeating-Radial-Gradient(pale, surface 10px)",
+        "linear-gradient(CanvasText, light-dark(pale, red))",
+    ];
+    assert_eq!(
+        run(&color_map(&plan), &values),
+        serde_json::json!([
+            format!("color-mix(in srgb, #5a6a6f 9%, {surface})"),
+            "Color-Mix(In sRGB, #000000ff 9%, #5a6a6f)",
+            format!("color-mix({surface}, #5a6a6f)"),
+            format!("light-dark(color-mix(in srgb, #5a6a6f 30%, {surface}), #000)"),
+            format!("linear-gradient(90deg, color-mix(in srgb, #5a6a6f 30%, {surface}), #fff)"),
+            format!("color-mix(in srgb, color-mix(in oklab, {surface} 50%, white), black)"),
+            "color-mix(in srgb, #5a6a6f, light-dark(surface, #000))",
+            "light-dark(surface, #000)",
+            "color-mix(in srgb, rgb(1 2 3), url(surface))",
+            format!("color-mix(in srgb, /* ( */ {surface}, red)"),
+            format!("color-mix(/* in srgb, */ in srgb /* , */, {surface}, red)"),
+            format!("color-mix(in srgb, rgb(1 2 3) /* ) */, {surface}) {surface}"),
+            // A token whose bytes are not its value is written as the build
+            // carried it in a mix, which reads its hue, and as the literal
+            // path writes it elsewhere.
+            "color-mix(in hsl, hsl(120 0% 100%), red) #ffffffff",
+            // So is a role's override, in any case.
+            "color-mix(in hsl, red, hsl(120 0% 100%)) #ffffffff",
+            "color-mix(in hsl, red, hsl(120 0% 100%))",
+            // A gradient's stop is the token's text, or a role's
+            // override's, as the kernel reads one, so its hue is
+            // interpolated.
+            "linear-gradient(in hsl, hsl(120 0% 100%), red) #ffffffff",
+            format!("Repeating-Radial-Gradient(hsl(120 0% 100%), {surface} 10px)"),
+            "linear-gradient(hsl(120 0% 100%), light-dark(pale, red))",
+        ])
+    );
+}
+
+/// A bound gradient's stops are written as the kernel reads them under the
+/// theme: the page's text, read with no theme, is the native gradient, a
+/// role's override in either case included.
+#[test]
+fn a_bound_gradients_stops_are_what_the_kernel_reads() {
+    let dir = crate::TestDir::new("exact-web-js-stops");
+    std::fs::write(
+        dir.join("app.forma"),
+        "forma t\n\ntheme\n  surface = light-dark(#ffffff, #1c1c1e)\n  pale = hsl(120 0% 100%)\n  veil = rgb(0 136 255 / 0.12)\n  canvastext = hsl(120 0% 100%)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.contract"),
+        "component App\n  state c: string = \"surface\"\n  view\n    column\n      text \"a\" color=c\n",
+    )
+    .unwrap();
+    let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+    let values = [
+        "linear-gradient(in hsl, CanvasText, red)",
+        "linear-gradient(in hsl, canvastext, red)",
+        "linear-gradient(in hsl, pale, red)",
+        "Radial-Gradient(pale, surface 10px)",
+        "linear-gradient(90deg, veil, surface 40%, CanvasText)",
+    ];
+    let mapped: Vec<String> = serde_json::from_value(run(&color_map(&plan), &values)).unwrap();
+    let read = |css: &str| exact_kernel::gradient::BackgroundImage::check(css).map(|g| g.css());
+    for (value, web) in values.iter().zip(&mapped) {
+        let native = {
+            let _theme =
+                exact_kernel::style::theme::bind(&exact_runner::bridge::theme_table(&plan));
+            read(value)
+        };
+        assert!(native.is_ok(), "{value}: {native:?}");
+        assert_eq!(read(web), native, "{value} is written {web}");
+    }
+}
+
+/// A varying token whose bytes are not its value is its written text in
+/// each tuple's rule, so a mix the browser makes over its property reads
+/// what the build's fold reads (LLP 1095 D10).
+#[test]
+fn a_varying_written_token_is_its_text_in_each_rule() {
+    let dir = crate::TestDir::new("exact-web-js-written");
+    std::fs::write(
+        dir.join("app.forma"),
+        "forma t\n\naxes\n  palette = paper | night\n\ntheme\n  veil = rgb(0 136 255 / 0.12)\n    when palette=night: #000000\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.contract"),
+        "component App\n  view\n    column background-color=\"veil\"\n",
+    )
+    .unwrap();
+    let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+    let css = crate::emit::emit(&plan, false, false).unwrap().css;
+    assert!(css.contains("--x-veil:rgb(0 136 255 / 0.12);"), "{css}");
+    assert!(css.contains("--x-veil:#000000ff;"), "{css}");
+}
+
 #[test]
 fn a_bound_accent_role_leaves_the_inherited_accent_unset() {
     let writes = style_writes(StyleId::AccentColor as u16, false, true).unwrap();
@@ -221,6 +350,32 @@ fn mapped_clears_and_invalid_values_keep_declarations_but_none_removes_them() {
             "{id:?}: {observed}"
         );
     }
+    // Bare `outline-style` clears (`""`, `"   "`, `"unset"`) and refusals (`"initial"`, `"solid"`)
+    // return `null` (and `clear_css` is empty) so the inline declaration is removed rather than
+    // setting `outline-style: unset` and hiding the UA `:focus-visible` ring.
+    assert!(clear_css(StyleId::OutlineStyle, false, false).is_empty());
+    let writes = style_writes(StyleId::OutlineStyle as u16, false, true).unwrap();
+    let map = writes[0].map.unwrap();
+    let script = format!("globalThis.exact={{journal:[],now:()=>0}};const m={map};console.log(JSON.stringify({{values:[null,'','   ','none','unset','initial','solid'].map(m),journal:exact.journal}}))");
+    let out = std::process::Command::new(std::env::var("BUN").unwrap_or_else(|_| "bun".into()))
+        .args(["-e", &script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let observed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        observed["values"],
+        serde_json::json!([null, null, null, "none", null, null, null]),
+    );
+    assert_eq!(
+        observed["journal"].as_array().unwrap().len(),
+        2,
+        "{observed}"
+    );
 }
 
 #[test]
@@ -386,6 +541,11 @@ fn a_bound_backdrop_colour_writes_the_private_property() {
         ),
         serde_json::json!([null, "initial", "#123456"])
     );
+    // And its filter, the property neutral.css's `::backdrop` rule reads
+    assert_eq!(
+        css_property(StyleId::BackdropPartFilter),
+        "--exact-backdrop-filter"
+    );
 }
 
 #[test]
@@ -403,6 +563,39 @@ fn a_bound_tint_clear_restores_the_symbol_role() {
             "var(--exact-symbol, var(--exact-accent, AccentColor))",
             "#123456"
         ])
+    );
+}
+
+#[test]
+fn a_bound_text_decoration_color_maps_currentcolor_and_unset_to_decoration_current() {
+    let writes = style_writes(StyleId::TextDecorationColor as u16, false, true).unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].name, "text-decoration-color");
+    let map = writes[0].map.unwrap();
+    assert_eq!(
+        run(
+            &format!("v=>({map})(JSON.parse(v))"),
+            &[
+                "null",
+                "\"currentcolor\"",
+                "\"currentColor\"",
+                "\"unset\"",
+                "\"\"",
+                "\"#0000ff\""
+            ]
+        ),
+        serde_json::json!([
+            null,
+            "var(--exact-decoration-current,currentcolor)",
+            "var(--exact-decoration-current,currentcolor)",
+            "var(--exact-decoration-current,currentcolor)",
+            "var(--exact-decoration-current,currentcolor)",
+            "#0000ff"
+        ])
+    );
+    assert_eq!(
+        clear_css(StyleId::TextDecorationColor, false, false),
+        "text-decoration-color:var(--exact-decoration-current,currentcolor);"
     );
 }
 
@@ -653,6 +846,31 @@ fn control_font_size_matches_the_kernel_validation_and_normalization() {
     );
 }
 
+pub(crate) fn computed_transitions() -> String {
+    let spring = transition_spring();
+    let parser = crate::paint::transitions(&crate::paint::motion_words(), &spring);
+    transition_entries(&spring, &parser)
+}
+
+#[test]
+fn bound_none_is_checked_before_lowering_or_composing_the_dom_transition() {
+    exact_kernel::style::link_all();
+    let values = [
+        "none 1s",
+        "1s /**/ NONE ease",
+        "none -exact-spring(300, 30, 1), opacity 1s",
+        "scale 1s, none",
+        "none -1s",
+    ];
+    for compose in [false, true] {
+        let map = transition_map(&computed_transitions(), compose, compose);
+        assert_eq!(
+            run(&map, &values),
+            serde_json::json!(["none", "none", "unset", "unset", "unset"])
+        );
+    }
+}
+
 #[test]
 fn a_computed_transition_is_checked_as_an_authors() {
     // LLP 1081 D5: the new tint becomes the property the browser
@@ -669,7 +887,7 @@ fn a_computed_transition_is_checked_as_an_authors() {
     ];
     assert_eq!(
         run(
-            &transition_map(&transition_entries(&transition_spring()), false, false),
+            &transition_map(&computed_transitions(), false, false),
             &values
         ),
         serde_json::json!([
@@ -687,7 +905,7 @@ fn a_computed_transition_is_checked_as_an_authors() {
 fn bound_spring_transitions_match_the_static_css_writer() {
     exact_kernel::style::link_all();
     assert_spring_transitions(
-        &transition_map(&transition_entries(&transition_spring()), false, false),
+        &transition_map(&computed_transitions(), false, false),
         false,
     );
 }
@@ -1098,5 +1316,185 @@ fn computed_font_family_string_error_suggests_style_classes() {
     assert!(
         msg.contains("computed `font-family`") && msg.contains("`style` classes"),
         "{msg}"
+    );
+}
+
+#[test]
+fn bound_animation_range_matches_kernel_parser_and_journals_once() {
+    exact_kernel::timeline::link();
+    let writes = style_writes(StyleId::AnimationRange as u16, false, true).unwrap();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].name, "--exact-animation-range");
+    assert_eq!(writes[1].name, "animation-range");
+    let primary = writes[0].map.unwrap();
+    let silent = writes[1].map.unwrap();
+    let inputs = [
+        serde_json::Value::Null,
+        serde_json::json!(""),
+        serde_json::json!("   "),
+        serde_json::json!("unset"),
+        serde_json::json!(" UNSET "),
+        serde_json::json!("normal"),
+        serde_json::json!("normal normal"),
+        serde_json::json!("0%"),
+        serde_json::json!("0% 100%"),
+        serde_json::json!("normal 100%"),
+        serde_json::json!("0% normal"),
+        serde_json::json!("0px 300px"),
+        serde_json::json!("0 300px"),
+        serde_json::json!("normal 300px"),
+        serde_json::json!("exit"),
+        serde_json::json!("exit -100% exit 0%"),
+        serde_json::json!("entry 10% cover"),
+        serde_json::json!("ENTRY-CROSSING 20px exit-crossing"),
+        serde_json::json!("contain 0"),
+        serde_json::json!("ENTRY 10PX"),
+        serde_json::json!("10Px 20PX"),
+        serde_json::json!("0.3px 10px"),
+        // Invalid values refused by the kernel:
+        serde_json::json!("0 100"),
+        serde_json::json!("1em"),
+        serde_json::json!("1em 2em"),
+        serde_json::json!("5.px"),
+        serde_json::json!("0px 5.px"),
+        serde_json::json!("1.%"),
+        serde_json::json!("10px 10px"),
+        serde_json::json!("exit 0% exit 0%"),
+        serde_json::json!("100%"),
+        serde_json::json!("contain 50"),
+        serde_json::json!("10 20px"),
+        serde_json::json!("a b"),
+        serde_json::json!("1px 2px 3px"),
+        serde_json::json!("entry exit cover"),
+        serde_json::json!("1e39px 2px"),
+        serde_json::json!(42),
+    ];
+    let script = format!(
+        r#"globalThis.exact={{journal:[],now:()=>0}};
+const p={primary},s={silent};
+const out=({inputs}).map(v=>{{
+  const before=exact.journal.length;
+  const a=p(v),b=s(v);
+  return {{a,b,logged:exact.journal.slice(before)}};
+}});
+console.log(JSON.stringify(out));"#,
+        inputs = serde_json::to_string(&inputs[..]).unwrap()
+    );
+    let out = std::process::Command::new(std::env::var("BUN").unwrap_or_else(|_| "bun".into()))
+        .args(["-e", &script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let observed: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    for (input, got) in inputs.iter().zip(&observed) {
+        let (expected_css, expected_invalid) = match input {
+            serde_json::Value::Null => (serde_json::Value::Null, false),
+            serde_json::Value::String(text) => {
+                if exact_kernel::StyleValue::text_unsets(text, StyleId::AnimationRange) {
+                    (serde_json::Value::Null, false)
+                } else {
+                    match exact_kernel::timeline::AnimationRange::parse(text) {
+                        Some(r) if r.0.is_some() => (serde_json::json!(r.css()), false),
+                        Some(_) => (serde_json::Value::Null, false),
+                        None => (serde_json::Value::Null, true),
+                    }
+                }
+            }
+            _ => (serde_json::Value::Null, true),
+        };
+        assert_eq!(got["a"], expected_css, "primary for {input:?}");
+        assert_eq!(got["b"], expected_css, "silent for {input:?}");
+        let logged = got["logged"].as_array().unwrap();
+        if expected_invalid {
+            assert_eq!(
+                logged.len(),
+                1,
+                "expected 1 journal line for {input:?}: {got}"
+            );
+            assert!(
+                logged[0]
+                    .as_str()
+                    .unwrap()
+                    .contains("invalid animation-range value"),
+                "{got}"
+            );
+        } else {
+            assert!(logged.is_empty(), "unexpected journal for {input:?}: {got}");
+        }
+    }
+}
+
+#[test]
+fn a_bound_position_area_admits_only_schema_names_and_clears() {
+    let writes = style_writes(StyleId::PositionArea as u16, false, true).unwrap();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].name, "position-area");
+    let map = writes[0].map.expect("position-area guard map");
+    let runner = format!(
+        "v=>{{const j=[];globalThis.exact={{journal:j,now:()=>0}};return [({map})(v),j.length]}}"
+    );
+    let inputs: &[serde_json::Value] = &[
+        serde_json::Value::Null,
+        serde_json::json!(""),
+        serde_json::json!(" \t "),
+        serde_json::json!("unset"),
+        serde_json::json!(" UNSET "),
+        serde_json::json!("none"),
+        serde_json::json!("bottom"),
+        serde_json::json!("  BOTTOM\t SPAN-RIGHT  "),
+        serde_json::json!("block-end span-inline-end"),
+        serde_json::json!("BLOCK-START  INLINE-START"),
+        // Unadmitted CSS strings and non-strings must reject with journal + unset.
+        serde_json::json!("self-inline-start"),
+        serde_json::json!("span-right bottom"),
+        serde_json::json!("inherit"),
+        serde_json::json!("bottom span-right extra"),
+        serde_json::json!("top\u{00a0}left"),
+        serde_json::json!("bloc\u{212a}-end"),
+        serde_json::json!("bogus"),
+        serde_json::json!(42),
+    ];
+    let got: Vec<(serde_json::Value, usize)> = {
+        let script = format!(
+            "const f={runner},xs={};console.log(JSON.stringify(xs.map(f)));",
+            serde_json::to_string(inputs).unwrap()
+        );
+        let out = std::process::Command::new("bun")
+            .args(["-e", &script])
+            .output()
+            .expect("bun runs position-area guard");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(
+        got,
+        vec![
+            (serde_json::Value::Null, 0),
+            (serde_json::json!("unset"), 0),
+            (serde_json::json!("unset"), 0),
+            (serde_json::json!("unset"), 0),
+            (serde_json::json!("unset"), 0),
+            (serde_json::json!("none"), 0),
+            (serde_json::json!("bottom"), 0),
+            (serde_json::json!("bottom span-right"), 0),
+            (serde_json::json!("block-end span-inline-end"), 0),
+            (serde_json::json!("block-start inline-start"), 0),
+            (serde_json::json!("unset"), 1),
+            (serde_json::json!("unset"), 1),
+            (serde_json::json!("unset"), 1),
+            (serde_json::json!("unset"), 1),
+            (serde_json::json!("unset"), 1),
+            (serde_json::json!("unset"), 1),
+            (serde_json::json!("unset"), 1),
+            (serde_json::json!("unset"), 1),
+        ]
     );
 }

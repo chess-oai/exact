@@ -72,18 +72,24 @@ impl<D: DataSource + Default> CanvasHost<D> {
         let now = self.now();
         let (x, y) = (x / self.scale, y / self.scale);
         self.p.bar_tool(which, what, (x, y), tool, now);
+        #[cfg(target_os = "android")]
+        self.hovering.bar_changed(which, what, tool);
     }
 
     /// What happened in the window the reader made for surface `serial`
     /// ([`crate::presenter::top::event`]): a touch (0 down, 1 up, 2 move,
     /// 3 cancel) at (`x`, `y`), pixels from the window's own top left, with
     /// Android's `MotionEvent` tool type on down and up; the system dismissed it (8);
-    /// the reader could not make it (9); a key (16 and up).
+    /// the reader could not make it (9); a press on the backdrop outside an alert
+    /// (10); a key (16 and up).
     pub fn surface(&mut self, serial: u32, what: i32, x: f32, y: f32, tool: i32) {
         self.end_scroll();
         let now = self.now();
         let (x, y) = (x / self.scale, y / self.scale);
         self.p.surface_tool(serial, what, (x, y), tool, now);
+        #[cfg(target_os = "android")]
+        self.hovering
+            .surface_changed(&mut self.p, serial, what, tool);
         // A row's press may have committed: the page paints with it.
         self.force = true;
     }

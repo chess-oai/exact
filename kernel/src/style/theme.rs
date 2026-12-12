@@ -4,9 +4,11 @@
 //! (`profiled::declarations`): the compiler binds them to check a row, the
 //! runner to set one, so `color="brand"` and a string from data naming
 //! `brand` read the same colour. A name is read as a whole component (a row,
-//! a shadow's colour, a gradient stop, a palette entry), never inside a
-//! `light-dark()` half or another function, as LLP 1095 D1 says; names
-//! inside expressions are RFC 1121's synthetic tokens, built by the crate.
+//! a shadow's colour, a gradient stop, a palette entry, or an operand of a
+//! `color-mix()` built at run time, which `style::color_mix` makes, LLP 1095
+//! D10), never inside a `light-dark()` half or another function, as LLP 1095
+//! D1 says; a name inside any other expression is RFC 1121's synthetic
+//! token, built by the crate.
 
 use super::metrics::{self, Column};
 use std::cell::RefCell;

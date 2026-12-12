@@ -442,17 +442,19 @@ final class ElementHatches: ElementHatching {
         return presenter.hatchAct(id, action)
         #else
         guard let node = presenter.views[id] else { return false }
+        // Still showing the item it showed when asked: an act before it may renew a list row (`still`).
+        let incarnation = node.incarnation
         switch action {
         case 0:
             guard node.handlers.contains("press"), !node.disabled else { return false }
             return later(id, "click") { [weak self, weak node] in
-                guard let self, let node, self.presenter.views[id] === node else { return }
+                guard let self, let node, node.still(incarnation) else { return }
                 self.said(id, "click (delivery: hatch)")
                 NavigationMarks.shared.acting(.program) { self.presenter.press(id) }
             }
         case 1, 2:
             return later(id, action == 1 ? "focus" : "blur") { [weak self, weak node] in
-                guard let self, let node, self.presenter.views[id] === node, let window = node.window else { return }
+                guard let self, let node, node.still(incarnation), let window = node.window else { return }
                 self.said(id, "\(action == 1 ? "focus" : "blur") (delivery: hatch)")
                 let responder: NSView = node.textArea ?? node.field ?? node
                 if action == 1 {

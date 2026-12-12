@@ -422,3 +422,165 @@ fn a_deep_scroll_rebase_lands_visible_and_pinned_rows_before_new_overscan() {
         assert!(complete.rows.iter().any(|row| row.index == 110));
     }
 }
+
+/// Unchanged surviving keyed rows keep their measured heights, epochs, and a
+/// valid built window across both equal-length sliding-window shifts
+/// (`rekey_full`) and length-changing prepends (`rekey_shared`). Only a
+/// surviving row whose item changed or a newly entered row becomes unmeasured.
+#[test]
+fn keyed_shifts_preserve_measurements_for_unchanged_survivors() {
+    let mut h = Harness::new(200, false, false);
+    let reading = CollectionFill {
+        deep: true,
+        scrolling: true,
+        ..Default::default()
+    };
+    h.send_filled(
+        h.feedback(5890.0),
+        CollectionFill {
+            deep: true,
+            ..Default::default()
+        },
+    );
+    let before = h.snapshot();
+    let mut measured = h.feedback(5890.0);
+    measured.measurements = before
+        .rows
+        .iter()
+        .map(|row| RowMeasurement {
+            view: row.view,
+            epoch: row.epoch,
+            size: 32.0,
+        })
+        .collect();
+    h.send_filled(measured, reading);
+    assert!(h.collection().live);
+    let settled = h.snapshot();
+    assert!(settled.rows.iter().all(|row| row.measured));
+
+    // Equal-length 100-row sliding-window shift (`rekey_full`).
+    h.slots[0] = Value::list((100..300).map(|i| Value::Number(f64::from(i))).collect());
+    h.update().unwrap();
+    let shifted = h.snapshot();
+    assert!(
+        shifted.window.is_some(),
+        "unchanged surviving measurements keep a valid built window on the rebase snapshot"
+    );
+    for row in &shifted.rows {
+        let prior = settled
+            .rows
+            .iter()
+            .find(|old| old.index == row.index + 100)
+            .expect("surviving shifted row");
+        assert_eq!(row.view, prior.view);
+        assert!(
+            row.measured,
+            "unchanged survivor {} stays measured",
+            row.index
+        );
+        assert_eq!(
+            row.epoch, prior.epoch,
+            "unchanged survivor {} keeps epoch",
+            row.index
+        );
+        assert_eq!(row.size, 32.0);
+    }
+
+    // First offscreen fill slice mounts newly entered rows as unmeasured.
+    h.send_filled(
+        h.feedback(shifted.correction.unwrap().offset),
+        CollectionFill {
+            limit: Some(2),
+            ..reading
+        },
+    );
+    let filled = h.snapshot();
+    let new_rows: Vec<_> = filled
+        .rows
+        .iter()
+        .filter(|row| !shifted.rows.iter().any(|s| s.view == row.view))
+        .collect();
+    assert_eq!(new_rows.len(), 2);
+    assert!(new_rows.iter().all(|row| !row.measured));
+
+    // Measure the two newly mounted rows, then verify a length-changing prepend
+    // (`rekey_shared`) keeps all unchanged survivors measured and keeps `window`.
+    let mut measure_new = h.feedback(shifted.correction.unwrap().offset);
+    measure_new.measurements = new_rows
+        .iter()
+        .map(|row| RowMeasurement {
+            view: row.view,
+            epoch: row.epoch,
+            size: 32.0,
+        })
+        .collect();
+    h.send_filled(
+        measure_new,
+        CollectionFill {
+            limit: Some(0),
+            ..reading
+        },
+    );
+    let mut prepended: Vec<Value> = (80..100).map(|i| Value::Number(f64::from(i))).collect();
+    prepended.extend((100..300).map(|i| Value::Number(f64::from(i))));
+    h.slots[0] = Value::list(prepended);
+    h.update().unwrap();
+    let after_prepend = h.snapshot();
+    assert!(after_prepend.window.is_some());
+    for row in &shifted.rows {
+        let now = after_prepend
+            .rows
+            .iter()
+            .find(|r| r.view == row.view)
+            .expect("prepended survivor");
+        assert_eq!(now.index, row.index + 20);
+        assert!(now.measured, "unchanged prepended survivor stays measured");
+        assert_eq!(now.epoch, row.epoch);
+    }
+}
+
+/// When a row body reads its index (`reads_position()`), moving surviving rows
+/// to new indices invalidates their measurements so positional sizing updates.
+#[test]
+fn positional_body_invalidates_moved_survivors_on_keyed_shift() {
+    let mut h = Harness::new(200, false, false);
+    std::sync::Arc::get_mut(&mut h.sites.data)
+        .unwrap()
+        .deps
+        .bodies
+        .set_opaque(0);
+    assert!(h.sites.data.deps.bodies[0].reads_position());
+    let resting = CollectionFill {
+        deep: true,
+        ..Default::default()
+    };
+    h.send_filled(h.feedback(4320.0), resting);
+    let before = h.snapshot();
+    let mut measured = h.feedback(4320.0);
+    measured.measurements = before
+        .rows
+        .iter()
+        .map(|row| RowMeasurement {
+            view: row.view,
+            epoch: row.epoch,
+            size: 36.0,
+        })
+        .collect();
+    h.send_filled(measured, resting);
+    let settled = h.snapshot();
+    assert!(settled.rows.iter().all(|row| row.measured));
+
+    h.slots[0] = Value::list((100..300).map(|i| Value::Number(f64::from(i))).collect());
+    h.update().unwrap();
+    let shifted = h.snapshot();
+    for row in &shifted.rows {
+        if let Some(prior) = settled.rows.iter().find(|old| old.view == row.view) {
+            assert!(
+                !row.measured,
+                "moved survivor {} must re-measure when body reads position",
+                row.index
+            );
+            assert!(row.epoch > prior.epoch);
+        }
+    }
+}

@@ -150,9 +150,10 @@ final class KeyboardSheetIOSTests: XCTestCase {
         XCTAssertTrue(risen, "the keyboard rose while the sheet was being presented")
         XCTAssertGreaterThan(frames, 0, "frames were drawn while the sheet slid up")
         let sheet = try XCTUnwrap(p.modalHost.coordinateView), route = try XCTUnwrap(p.modalHost.routes.last?.node)
+        // The route's native view reaches past the keys to the sheet's edge (LLP 1123 D13)
         until("then the route ends at the keys") {
             guard let top = p.keyboardTop else { return false }
-            return abs(route.convert(route.bounds, to: nil).maxY - top) < 1
+            return abs(route.convert(route.laidOutBox, to: nil).maxY - top) < 1
         }
         let laid = Dictionary(p.views.values.filter { $0.window != nil }.map { ($0.id, $0.convert(CGPoint.zero, to: sheet)) }) { a, _ in a }
         let off = drawn.compactMap { d in laid[d.id].map { (d, max(abs(d.at.x - $0.x), abs(d.at.y - $0.y))) } }.max { $0.1 < $1.1 }
@@ -183,7 +184,7 @@ final class KeyboardSheetIOSTests: XCTestCase {
         let route = try XCTUnwrap(p.modalHost.routes.last?.node)
         let container = try XCTUnwrap(session.presenter.navigationHost.controllers[route.id]?.view)
         XCTAssertTrue(list.isDescendant(of: container), "the list lies in the presented route's view")
-        let side = container.safeAreaInsets.right, box = list.convert(list.bounds, to: container).maxX
+        let side = container.safeAreaInsets.right, box = list.convert(list.laidOutBox, to: container).maxX
         let reached = try XCTUnwrap(collection.superview).convert(collection.frame, to: container).maxX
         if try XCTUnwrap(window).traitCollection.placesVerticalBar {
             // On an iPhone Duo the case is the one this tests: the list's edge meets the sheet's clearance of the strip

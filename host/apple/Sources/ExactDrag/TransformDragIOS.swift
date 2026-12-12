@@ -6,11 +6,11 @@ import QuartzCore
 
 extension NodeView {
     func transformDragModel() -> TransformDragPosition? {
-        guard scale.x == scale.y else { return nil }
+        guard scale.x == scale.y, style["transform"] == nil else { return nil }
         return TransformDragPosition(x: Double(translate.x), y: Double(translate.y), scale: Double(scale.x))
     }
     func transformDragPresentation() -> TransformDragPosition? {
-        guard rotate == 0, contextTransform.isIdentity else { return nil }
+        guard rotate == 0, contextTransform.isIdentity, style["transform"] == nil else { return nil }
         // UIView applies its anchor separately; this matrix already excludes
         // the center translation unlike the AppKit layer mapping.
         // The render tree's copy only while Core Animation runs a curve on it.
@@ -104,12 +104,13 @@ extension NodeView {
         while let current = view {
             if let node = current as? NodeView {
                 let action = node.style["touch_action"]?.string ?? "auto"
-                if !(action == "auto" || action == "manipulation" || action.hasSuffix("pinch-zoom")) { return false }
+                if !(action == "auto" || action == "manipulation" || action.split(separator: " ").contains("pinch-zoom")) { return false }
             }
             view = current.superview
         }
         return true
     }
+    @objc(gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:)
     package func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         guard presenter?.transformBindings[id]?.axis == .both else { return false }
         let pair: [UIGestureRecognizer?] = [transformRecognizer, contact?.pinch]

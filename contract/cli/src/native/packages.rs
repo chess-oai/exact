@@ -289,11 +289,12 @@ pub(crate) struct AndroidManifestPermissions {
 
 fn read_app_manifest(app_root: &Path) -> Result<Value, String> {
     let resolved = app_root.join(".shells/app.json");
-    let path = if resolved.is_file() {
+    let path = if crate::observed_is_file(&resolved) {
         resolved
     } else {
         app_root.join("app.json")
     };
+    crate::observe_file(&path);
     if !path.exists() {
         return Ok(Value::Null);
     }

@@ -1271,11 +1271,13 @@ dependencies = [
  "exact-color",
  "exact-forma",
  "exact-kernel",
+ "exact-markdown",
  "exact-motion",
  "exact-num",
  "exact-plan",
  "exact-runner",
  "exact-svg-file",
+ "exact-woff2",
  "icu_locale",
  "serde_json",
  "sha2 0.10.9",
@@ -1864,6 +1866,7 @@ dependencies = [
  "exact-runner",
  "exact-svg-file",
  "exact-textflow",
+ "exact-woff2",
  "foldhash 0.2.0",
  "group",
  "ibex2",
@@ -1939,6 +1942,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "url",
 ]
 
 [[package]]
@@ -2416,6 +2420,7 @@ dependencies = [
  "exact-svg-raster",
  "exact-textflow",
  "exact-update",
+ "exact-woff2",
  "fontconfig-parser",
  "fontique",
  "getrandom 0.3.4",
@@ -2705,6 +2710,7 @@ name = "exact-web-js"
 version = "0.1.0"
 dependencies = [
  "contract",
+ "exact-color",
  "exact-kernel",
  "exact-motion",
  "exact-plan",
@@ -2757,6 +2763,13 @@ dependencies = [
  "webview2-com",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "exact-woff2"
+version = "0.1.0"
+dependencies = [
+ "brotli-decompressor",
 ]
 
 [[package]]
@@ -6308,9 +6321,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

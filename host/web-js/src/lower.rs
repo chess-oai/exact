@@ -62,7 +62,7 @@ pub(super) struct Seen {
 pub(crate) enum Refusal {
     /// R1: it hears an event, or is a control or link.
     Pressable,
-    /// R2: `display` (the grouped separator's `[style*="display:none"]`).
+    /// R2: `display` (sets `data-exact-hidden` and is read inline by navigation.js).
     Display,
     /// R3: a custom property a selector or reader finds in the inline text.
     CustomProperty,

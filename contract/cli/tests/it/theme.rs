@@ -189,6 +189,51 @@ fn a_theme_is_checked_where_it_is_declared() {
     assert!(format!("{:?}", contract::compile(&src).unwrap_err()).contains("forma-unknown-token"));
 }
 
+/// A theme name refused says the rule it broke: a hyphen in a name is
+/// followed by a letter, and a role drawn in the tint is not a theme's.
+#[test]
+fn a_refused_theme_name_says_the_rule() {
+    let refusal = |body: &str| {
+        let src = format!("theme\n{body}\ncomponent App\n  view\n    text \"a\"\n");
+        let error = contract::compile(&src).unwrap_err();
+        (error.id, error.message)
+    };
+    let (id, message) = refusal("  accent-22 = \"#000\"\n");
+    assert_eq!(id, "syntax-theme-entry");
+    assert!(
+        message.contains("so `accent-22` reads as `accent` minus `22`: write `accent22`"),
+        "{message}"
+    );
+    // Digits not written as a whole number are not quoted back.
+    for name in ["accent-2.50", "accent-2px"] {
+        let (_, message) = refusal(&format!("  {name} = \"#000\"\n"));
+        assert!(
+            message.ends_with("so this name ends at `accent`"),
+            "{message}"
+        );
+    }
+    // Spaced, it is not one name written as one.
+    let (_, message) = refusal("  accent - 22 = \"#000\"\n");
+    assert!(message.ends_with("found `accent`"), "{message}");
+    let (id, message) = refusal("  accent-04 = \"#000\"\n");
+    assert_eq!(id, "syntax-bad-number");
+    assert!(
+        message.ends_with("so `accent-04` is `accent` minus `04`"),
+        "{message}"
+    );
+    let (id, message) = refusal("  link = \"#000\"\n");
+    assert_eq!(id, "lower-theme-tint");
+    assert!(
+        message.starts_with("`link` is a role drawn in the app's tint, as `"),
+        "{message}"
+    );
+    assert_eq!(message.matches("`link`").count(), 1, "{message}");
+    assert!(
+        message.contains("`LinkText`") && message.ends_with("(the roles: `contract vocab color`)"),
+        "{message}"
+    );
+}
+
 /// The lint, which reports beside a type error, binds a token named like a
 /// role (`background`, `separator`) by the name a row writes, as the build
 /// does, from a design file and from an inline `theme`.

@@ -150,7 +150,7 @@ def rosterTy (name : String) (ts : List Ty) : Option Ty :=
   else if name = "toString" then
     match ts with | [t] => if t.displayable then .some .string else .none | _ => .none
   else if name = "floor" then match ts with | [.number] => .some .number | _ => .none
-  else if name = "ceil" ∨ name = "round" ∨ name = "sin" ∨ name = "cos" ∨ name = "cbrt" then match ts with | [.number] => .some .number | _ => .none
+  else if name = "ceil" ∨ name = "round" ∨ name = "sin" ∨ name = "cos" ∨ name = "cbrt" ∨ name = "sqrt" ∨ name = "exp" then match ts with | [.number] => .some .number | _ => .none
   else if name = "sum" then
     match ts with | [.list .number] | [.list .unknown] => .some .number | _ => .none
   else if name = "range" then match ts with | [.number] => .some (.list .number) | _ => .none
@@ -465,11 +465,25 @@ owns. Its name (`x#N`) cannot be written in the root's source. -/
 def lifted (p : Program) (x : String) : Bool :=
   p.states.any fun s => s.name == x && (s.late || s.owner.isSome)
 
-/-- What a derive's body or a resource's argument reads: the root's own
+/-- An arm-owned state lifted from a child component (`s.owner.isSome`). -/
+def ownedState (p : Program) (x : String) : Bool :=
+  p.states.any fun s => s.name == x && s.owner.isSome
+
+/-- What a derive's body or a non-late root resource reads: the root's own
 names — no lifted state (the expander substitutes a child's derive where
-it is read, and a resource lives in the root). So settlement, which boot
-runs before the late slots are initialized, reads none of them. -/
+it is read). So boot's first settlement, which runs before the late slots
+are initialized, reads none of them. -/
 def settleScope (p : Program) : Scope := (compScope p).filter fun q => !lifted p q.1
+
+/-- What settlement reads once the late slots are initialized: the root's own
+names and its late slots (no arm-owned state). -/
+def lateSettleScope (p : Program) : Scope := (compScope p).filter fun q => !ownedState p q.1
+
+/-- The scope in which a root resource (`r.owner = .none`) is typed: before
+the late slots at boot (`settleScope`), or with them for a late child
+resource (`lateSettleScope`, LLP 1035.005.004 D2). -/
+def resourceScope (p : Program) (r : ResourceDecl) : Scope :=
+  if r.late then lateSettleScope p else settleScope p
 
 /-- A resource's arguments typed as `ts` in `G`. Over a list (LLP 1017.000
 P4c, amended 2026-11-04) the list is a list of some `te`, and the key and
@@ -522,9 +536,11 @@ structure WellTyped (p : Program) : Prop where
   lateInits : ∀ i st, p.states[i]? = .some st → st.owner = .none → st.late = true →
     ∃ t, HasTy p (lateScope p i) [] st.init t ∧ t.le st.ty = true
   derives : ∀ d ∈ p.derives, ∃ t, HasTy p (settleScope p) [] d.body t ∧ t.le d.ty = true
-  /-- A resource's arguments type, and meet its source's one signature. -/
-  resources : ∀ r ∈ p.resources, ∃ ts, ResTy p (settleScope p) r ts ∧
+  /-- A root resource's arguments type, and meet its source's one signature. -/
+  resources : ∀ r ∈ p.resources, r.owner = .none → ∃ ts, ResTy p (resourceScope p r) r ts ∧
     sourceOk p r.source ts r.answer = true
+  /-- A resource over a list is declared at the root (never owned or late). -/
+  resourceEachRoot : ∀ r ∈ p.resources, r.each.isSome = true → r.owner = .none ∧ r.late = false
   actions : ∀ a ∈ p.actions, StmtsTy p (compScope p) a.params.reverse a.body
   tasks : ∀ t ∈ p.tasks, t.owner = .none → ∃ u, HasTy p (compScope p) [] t.ms u ∧ u.le .number = true
   /-- A task names an action, which takes no parameters (the analyzer's
@@ -540,9 +556,10 @@ structure WellTyped (p : Program) : Prop where
   taskGates : ∀ t ∈ p.tasks, t.owner = .none → ∀ e ∈ t.gate.toList ++ t.key.toList, ∃ u, HasTy p (compScope p) [] e u
   /-- An owned task names an arm declared in the view. -/
   taskOwners : ∀ t ∈ p.tasks, ∀ o, t.owner = .some o → o ∈ viewArms p.view
-  /-- A resource's `when` is well typed where its arguments are (the
+  /-- A root resource's `when` is well typed where its arguments are (the
   compiler's `type-when-not-bool`; LLP 1161.002 D1). -/
-  resourceGates : ∀ r ∈ p.resources, ∀ g, r.gate = .some g → ∃ u, HasTy p (settleScope p) [] g u
+  resourceGates : ∀ r ∈ p.resources, r.owner = .none → ∀ g, r.gate = .some g →
+    ∃ u, HasTy p (resourceScope p r) [] g u
   /-- A mutation's `then` takes the captured props and may also take its reply. -/
   thenActions : ∀ m ∈ p.mutations, ∀ a, m.andThen = .some a →
     ∃ ad, p.actions.find? (·.name == a) = .some ad ∧ ThenSignature m ad

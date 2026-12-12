@@ -2,19 +2,17 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { marked } from 'marked';
 import { site } from '../constants/site.ts';
+import { archivedVersions, LATEST_VERSION } from '../constants/versions.ts';
 import { proseLines } from '../markdown-fences.ts';
-
-// Checks the Markdown that tools/postbuild.ts wrote into dist, as an agent reads it: one .md file for each
-// page and nothing else, each with its frontmatter, the llms.txt pointer, an H1 with the feedback block
-// below it, closed code fences, no HTML or CSS leaked into the prose, and links and images that reach a
-// file in dist. llms.txt and sitemap.md list every page. Exits 1 on the first build that breaks one. docs.expo.dev's
-// scripts/check-markdown-pages.ts is the model.
 
 const SITE = resolve(import.meta.dir, '..');
 const DIST = resolve(SITE, process.argv[2] ?? 'dist');
 const ORIGIN = site.origin;
-type Page = { path: string; title: string; description: string };
+type Page = { version?: string; path: string; title: string; description: string };
 const pages: Page[] = JSON.parse(readFileSync(join(SITE, 'content/pages.json'), 'utf8'));
+const versionOf = (p: Page) => p.version ?? LATEST_VERSION;
+const isArchived = (p: Page) => versionOf(p) !== LATEST_VERSION;
+const latestPages = pages.filter(p => !isArchived(p));
 
 const problems: string[] = [];
 const fail = (where: string, what: string) => problems.push(`${where}: ${what}`);
@@ -22,7 +20,6 @@ const markdownPath = (path: string) => `${path === '/' ? '/index' : path}.md`;
 
 const LEAKED_HTML = /<\/?(div|span|p|a|img|br|section|details|summary|table|tr|td|pre|code|button)\b[^>]*>/i;
 const LEAKED_CSS = /\b(class|className|style)="[^"]*"/;
-// A code span may wrap onto the next line of its paragraph, but not past a blank line.
 const CODE_SPAN = /(`+)(?:(?!\n\s*\n)[\s\S])*?\1/g;
 const LINK = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
 
@@ -52,11 +49,22 @@ for (const p of pages) {
   }));
   if (fields.title !== p.title) fail(where, `frontmatter title ${JSON.stringify(fields.title)} is not the page title`);
   if (typeof fields.description !== 'string' || !fields.description.trim()) fail(where, 'frontmatter description is missing or empty');
+  const archived = isArchived(p);
+  if (archived) {
+    if (fields.version !== versionOf(p)) fail(where, `archived frontmatter version is ${JSON.stringify(fields.version)}, expected ${JSON.stringify(versionOf(p))}`);
+    if (fields.archived !== true) fail(where, 'archived frontmatter is missing archived: true');
+  }
   const body = text.slice(front[0].length);
-  if (!body.includes(`> Fetch the complete documentation index at: ${ORIGIN}/llms.txt`)) fail(where, 'no llms.txt pointer');
+  if (archived) {
+    if (!body.includes(`For the latest documentation, fetch: ${ORIGIN}/llms.txt`)) fail(where, 'no archived latest llms.txt callout');
+    if (!body.includes(`${ORIGIN}/docs/${versionOf(p)}/llms.txt`)) fail(where, 'no archived version llms.txt pointer');
+  } else if (!body.includes(`> Fetch the complete documentation index at: ${ORIGIN}/llms.txt`)) {
+    fail(where, 'no llms.txt pointer');
+  }
   const lines = prose(where, body);
-  // The generated index and feedback headings sit outside the article's outline.
-  const article = body.replace(/^\n*> ## Documentation index\n> Fetch the complete documentation index at: .*\n(?:> .*\n)*/, '');
+  const article = archived
+    ? body.replace(/^\n*> ## Archived documentation\n(?:> .*\n)*/, '')
+    : body.replace(/^\n*> ## Documentation index\n> Fetch the complete documentation index at: .*\n(?:> .*\n)*/, '');
   const feedbackBlock = /^(\n*# .*\n)(?<gap>\n?)<AgentInstructions>\n(?<instructions>[\s\S]*?)\n<\/AgentInstructions>\n/;
   const anyFeedbackBlock = /^<AgentInstructions>\n[\s\S]*?\n<\/AgentInstructions>$/m;
   const feedback = article.match(feedbackBlock)?.groups;
@@ -96,11 +104,31 @@ if (!written.includes('/404.md')) fail('/404.md', 'missing');
 
 const llms = existsSync(join(DIST, 'llms.txt')) ? readFileSync(join(DIST, 'llms.txt'), 'utf8') : '';
 if (!llms) fail('/llms.txt', 'missing');
-else for (const p of pages) if (!llms.includes(`](${ORIGIN}${markdownPath(p.path)})`)) fail('/llms.txt', `does not list ${markdownPath(p.path)}`);
+else {
+  for (const p of latestPages) if (!llms.includes(`](${ORIGIN}${markdownPath(p.path)})`)) fail('/llms.txt', `does not list ${markdownPath(p.path)}`);
+  for (const p of pages.filter(isArchived)) if (llms.includes(`](${ORIGIN}${markdownPath(p.path)})`)) fail('/llms.txt', `lists archived page ${markdownPath(p.path)}`);
+  for (const v of archivedVersions) {
+    if (!llms.includes(`${ORIGIN}/docs/${v.id}/llms.txt`)) fail('/llms.txt', `missing archived version footnote for ${v.id}`);
+  }
+}
+
+for (const v of archivedVersions) {
+  const versionLlmsPath = join(DIST, 'docs', v.id, 'llms.txt');
+  const versionLlms = existsSync(versionLlmsPath) ? readFileSync(versionLlmsPath, 'utf8') : '';
+  if (!versionLlms) fail(`/docs/${v.id}/llms.txt`, 'missing');
+  else {
+    for (const p of pages.filter(page => versionOf(page) === v.id)) {
+      if (!versionLlms.includes(`](${ORIGIN}${markdownPath(p.path)})`)) fail(`/docs/${v.id}/llms.txt`, `does not list ${markdownPath(p.path)}`);
+    }
+  }
+}
 
 const sitemap = existsSync(join(DIST, 'sitemap.md')) ? readFileSync(join(DIST, 'sitemap.md'), 'utf8') : '';
 if (!sitemap) fail('/sitemap.md', 'missing');
-else for (const p of pages) if (!sitemap.includes(`](${ORIGIN}${markdownPath(p.path)}) | Type: `)) fail('/sitemap.md', `does not list ${markdownPath(p.path)}`);
+else {
+  for (const p of latestPages) if (!sitemap.includes(`](${ORIGIN}${markdownPath(p.path)}) | Type: `)) fail('/sitemap.md', `does not list ${markdownPath(p.path)}`);
+  for (const p of pages.filter(isArchived)) if (sitemap.includes(`](${ORIGIN}${markdownPath(p.path)})`)) fail('/sitemap.md', `lists archived page ${markdownPath(p.path)}`);
+}
 
 if (problems.length) {
   console.error(`markdown-check: ${problems.length} problems\n${problems.map(p => `  ${p}`).join('\n')}`);

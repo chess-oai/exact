@@ -249,6 +249,52 @@ extension NavigationBarIOSTests {
         p.apply(wireBatch([["op": "style", "id": heading.id, "style": ["text_color": [255, 0, 0, 255]]]]))
         XCTAssertEqual(item.scrollEdgeAppearance, NavigationHost.clearScrollEdge)
     }
+
+    /// A route hatch's edits to its item's appearances survive subsequent preparations on a
+    /// route with no header family that styles its bar (and when authored styling clears).
+    func testRouteHatchAppearanceEditsSurviveNextPrepareWithoutHeaderFamily() throws {
+        let session = try fixture("hatch-appearance-ink", module: false)
+        let p = session.presenter
+        let heading = try node(session, "title-home")
+        let route = try node(session, "route-home")
+        let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
+        let item = try XCTUnwrap(nav.topViewController?.navigationItem)
+
+        // Author a title colour (no header family) so NavigationTitleInk.update owns the item appearances.
+        p.apply(wireBatch([["op": "style", "id": heading.id,
+            "style": ["text_color": [10, 20, 30, 255], "written": ["text_color"]]]]))
+        let baseStandard = try XCTUnwrap(item.standardAppearance)
+        let hatchStandard = baseStandard.copy()
+        hatchStandard.backgroundColor = .systemYellow
+        hatchStandard.titleTextAttributes[.kern] = NSNumber(value: 2.0)
+        item.standardAppearance = hatchStandard
+
+        // A later preparation with no header-family change must preserve the hatch's edits.
+        p.apply(wireBatch([["op": "props", "id": heading.id, "set": ["accessibilityLabel": "Edited"]]]))
+        let afterPrepare = try XCTUnwrap(item.standardAppearance)
+        XCTAssertEqual(afterPrepare.backgroundColor, .systemYellow, "hatch backgroundColor survives next prepare")
+        XCTAssertEqual(afterPrepare.titleTextAttributes[.kern] as? NSNumber, NSNumber(value: 2.0), "hatch title attribute survives next prepare")
+        XCTAssertEqual((afterPrepare.titleTextAttributes[.foregroundColor] as? UIColor)?.cgColor.components?.prefix(3).map { Int(($0 * 255).rounded()) }, [10, 20, 30])
+
+        // Clearing authored colour keeps the hatch's backgroundColor and kern while dropping Exact's title ink.
+        p.apply(wireBatch([["op": "style", "id": heading.id, "style": ["text_color": [10, 20, 30, 255]]]]))
+        let afterClear = try XCTUnwrap(item.standardAppearance)
+        XCTAssertEqual(afterClear.backgroundColor, .systemYellow, "hatch backgroundColor remains after authored ink clears")
+        XCTAssertEqual(afterClear.titleTextAttributes[.kern] as? NSNumber, NSNumber(value: 2.0))
+
+        // On a transparent bar, a hatch overriding scrollEdgeAppearance survives the next prepare
+        // until the route stops asking for a transparent bar.
+        p.apply(wireBatch([["op": "props", "id": route.id, "set": ["navigationBar": "transparent"]]]))
+        XCTAssertEqual(item.scrollEdgeAppearance, NavigationHost.clearScrollEdge)
+        let hatchEdge = UINavigationBarAppearance()
+        hatchEdge.configureWithOpaqueBackground()
+        hatchEdge.backgroundColor = .systemTeal
+        item.scrollEdgeAppearance = hatchEdge
+        p.apply(wireBatch([["op": "props", "id": heading.id, "set": ["accessibilityLabel": "Edited again"]]]))
+        XCTAssertEqual(item.scrollEdgeAppearance?.backgroundColor, .systemTeal, "hatch scrollEdgeAppearance survives next prepare")
+        p.apply(wireBatch([["op": "props", "id": route.id, "clear": ["navigationBar"]]]))
+        XCTAssertEqual(item.scrollEdgeAppearance?.backgroundColor, .systemTeal, "restores hatch appearance when transparent clears")
+    }
 }
 
 extension NavigationBasicsIOSTests {

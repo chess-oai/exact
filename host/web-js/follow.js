@@ -5,7 +5,7 @@
 // §15): the follow moves nothing meanwhile, `scrollFollowEnd` turning true in the same commit included, and where
 // the scroll rests decides whether the end is followed. A commit's follow settles once its commands have run.
 import { After, Before, Hosts, PropHooks, clock, onEnd, onMount } from "./rt.js";
-import { liveById, scrollFollowers } from "./navigation.js";
+import { liveById, scrollFollowers, scrollPort } from "./navigation.js";
 
 /** Installs the follow over the runtime's hooks; returns the follower table and the commit's settle, for tests. */
 export function endFollow(rt, nav, styleOf = (e) => getComputedStyle(e), timers = []) {
@@ -20,9 +20,11 @@ export function endFollow(rt, nav, styleOf = (e) => getComputedStyle(e), timers 
   let authored = [], queued = false;
   const settle = () => {
     queued = false;
-    for (const [e, behavior] of authored.splice(0)) {
-      for (const s of F.own(e)) {
-        if (behavior === "instant" || (behavior === "auto" && styleOf(s.el).scrollBehavior !== "smooth")) F.release(s);
+    for (const [e, behavior, direct = false] of authored.splice(0)) {
+      for (const s of F.own(e, direct)) {
+        const port = nav.scrollPort ? nav.scrollPort(s.el) : s.el;
+        const styleEl = port === globalThis.document?.scrollingElement ? globalThis.document.documentElement : port;
+        if (behavior === "instant" || (behavior === "auto" && styleOf(styleEl).scrollBehavior !== "smooth")) F.release(s);
       }
     }
     for (const s of [...F.followedScrolls.values()]) {
@@ -61,12 +63,26 @@ export function endFollow(rt, nav, styleOf = (e) => getComputedStyle(e), timers 
     };
   }
   const element = rt.Hosts.scrollIntoView;
-  rt.Hosts.scrollIntoView = (...a) => {
-    const e = a.length !== 7 ? nav.liveById(a[0]) : null;
-    if (e) { authored.push([e, a[3] ?? "auto"]); queue(); }
-    return element(...a);
-  };
+  if (element) {
+    rt.Hosts.scrollIntoView = (...a) => {
+      const e = a.length !== 7 ? nav.liveById(a[0]) : null;
+      if (e) { authored.push([e, a[3] ?? "auto"]); queue(); }
+      return element(...a);
+    };
+  }
+  const relative = rt.Hosts.scrollBy;
+  if (relative) {
+    rt.Hosts.scrollBy = (...a) => {
+      const docScroll = a.length === 2;
+      const [x, y] = docScroll ? a : a.slice(1);
+      const e = docScroll
+        ? (globalThis.document?.scrollingElement ?? globalThis.document?.documentElement ?? globalThis)
+        : nav.liveById(a[0]);
+      if (e) { authored.push([e, x || y ? (rt.clock?.agent ? "instant" : "auto") : "instant", true]); queue(); }
+      return relative(...a);
+    };
+  }
   return { F, settle };
 }
 
-endFollow({ After, Before, Hosts, PropHooks, clock, onEnd, onMount }, { liveById, scrollFollowers });
+endFollow({ After, Before, Hosts, PropHooks, clock, onEnd, onMount }, { liveById, scrollFollowers, scrollPort });

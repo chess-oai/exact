@@ -12,6 +12,7 @@ fn embedded_data() -> ExactEmbeddedData {
             .with_canvas_surfaces(CANVAS_SURFACES)
             .placed(TYPESCRIPT_PLACEMENT),
         RUST_PLACEMENT,
+        APP_BASE,
     )
 }
 include!(concat!(env!("OUT_DIR"), "/logic.rs"));

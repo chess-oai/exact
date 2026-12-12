@@ -33,11 +33,11 @@ component SheetDetentsScreen
         scroll flex=1 min-height=0 testId="sheet-detents-sheet-scroll"
           column padding=16 gap=8
             row gap=8 flex-wrap="wrap"
-              button press=choose("300") testId="sheet-detents-300"
+              button press=choose("300") buttonStyle=(selected == "300" ? "filled" : "bordered") aria-pressed=(selected == "300") testId="sheet-detents-300"
                 text "300"
-              button press=choose("large") testId="sheet-detents-large"
+              button press=choose("large") buttonStyle=(selected == "large" ? "filled" : "bordered") aria-pressed=(selected == "large") testId="sheet-detents-large"
                 text "Large"
-              button press=back testId="sheet-detents-done"
+              button press=back buttonStyle="bordered" testId="sheet-detents-done"
                 text "Done"
             Reading(id="sheet-detents-selected", label="Chosen detent", value=selected)
             Reading(id="sheet-detents-height", label="Content root height", value=said(frameHeight(root)))
@@ -50,11 +50,11 @@ component SheetDetentsScreen
         scroll flex=1 min-height=0 testId="sheet-detents-medium-scroll"
           column padding=16 gap=8
             row gap=8 flex-wrap="wrap"
-              button press=chooseMedium("medium") testId="sheet-detents-medium"
+              button press=chooseMedium("medium") buttonStyle=(mediumSelected == "medium" ? "filled" : "bordered") aria-pressed=(mediumSelected == "medium") testId="sheet-detents-medium"
                 text "Medium"
-              button press=chooseMedium("large") testId="sheet-detents-medium-large"
+              button press=chooseMedium("large") buttonStyle=(mediumSelected == "large" ? "filled" : "bordered") aria-pressed=(mediumSelected == "large") testId="sheet-detents-medium-large"
                 text "Large"
-              button press=back testId="sheet-detents-medium-done"
+              button press=back buttonStyle="bordered" testId="sheet-detents-medium-done"
                 text "Done"
             Reading(id="sheet-detents-medium-selected", label="Chosen detent", value=mediumSelected)
             Reading(id="sheet-detents-medium-height", label="Content root height", value=said(frameHeight(mediumRoot)))
@@ -67,11 +67,11 @@ component SheetDetentsScreen
         scroll flex=1 min-height=0 testId="sheet-detents-scroll"
           column padding=16 gap=8
             text "Open the custom sheet (300 and large) or the separate medium sheet (medium and large). At 300 the custom sheet dims nothing, so this screen stays live: the button below counts its presses with the sheet up."
-            button press=open("/safe-areas/sheet-detents/sheet") testId="sheet-detents-open"
+            button press=open("/safe-areas/sheet-detents/sheet") buttonStyle="tinted" align-self="flex-start" testId="sheet-detents-open"
               text "Open the 300 / large sheet"
-            button press=open("/safe-areas/sheet-detents/medium") testId="sheet-detents-open-medium"
+            button press=open("/safe-areas/sheet-detents/medium") buttonStyle="tinted" align-self="flex-start" testId="sheet-detents-open-medium"
               text "Open the medium / large sheet"
-            button press=tap testId="sheet-detents-behind"
+            button press=tap buttonStyle="bordered" align-self="flex-start" testId="sheet-detents-behind"
               text "Press behind the sheet"
             Reading(id="sheet-detents-taps", label="Presses behind", value=`${taps}`)
             ContentRoot(id="sheet-detents-root", name="sheet-detents")

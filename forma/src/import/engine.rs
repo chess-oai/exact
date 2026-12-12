@@ -1,7 +1,7 @@
 //! What the CSS importers share once each declaration has its blocks: the
-//! winner of each block (the last, as in CSS), each block's colour (a
-//! literal, or a reference resolved where the block reads it), and the
-//! tokens: a `light-dark()` of each theme's sides, `when` lines for themes.
+//! winner of each block (by CSS specificity, then source order), each block's
+//! colour (a literal, or a reference resolved where the block reads it), and
+//! the tokens: a `light-dark()` of each theme's sides, `when` lines for themes.
 
 use super::Mapped;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -10,9 +10,32 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 /// it is the dark side.
 pub type Target = (Option<String>, bool);
 
+/// Selector specificity for theme selectors (no ID selectors):
+/// `(classes + attributes + pseudo-classes, type selectors)`.
+pub type Weight = (u16, u16);
+
+/// A target paired with the CSS specificity of the selector that matched it.
+pub type WeightedTarget = (Target, Weight);
+
 /// One declaration as read: its block (as the report names it), variable,
-/// value and the blocks it sets.
-pub type Decl = (String, String, String, Vec<Target>);
+/// value and the blocks it sets with each selector's specificity.
+pub type Decl = (String, String, String, Vec<WeightedTarget>);
+
+/// CSS selector specificity `(B, C)` for theme selectors made of classes,
+/// attributes, pseudo-classes, and element types (CSS Selectors Level 4 §16).
+pub fn specificity(selector: &str) -> Weight {
+    let (mut b, mut c) = (0u16, 0u16);
+    for word in selector.split_whitespace() {
+        for part in split_compound(word) {
+            if part.starts_with(['.', ':', '[']) {
+                b = b.saturating_add(1);
+            } else if !part.is_empty() {
+                c = c.saturating_add(1);
+            }
+        }
+    }
+    (b, c)
+}
 
 /// What became of a declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +46,8 @@ pub enum Fate {
     Collided(String),
     /// A later declaration wins every block it sets.
     Superseded,
+    /// An earlier, more specific selector wins every block it sets.
+    Outweighed,
     /// It wins a block but is a colour in none.
     NotColour,
     /// Its variable makes no token; it is read only through references.
@@ -91,10 +116,7 @@ pub fn block_name(t: &Target) -> String {
 
 /// `var(--x)`'s name.
 pub fn reference(value: &str) -> Option<&str> {
-    value
-        .trim()
-        .strip_prefix("var(")?
-        .strip_suffix(')')
+    exact_color::function_args(value.trim(), "var")
         .map(str::trim)
         .filter(|n| n.starts_with("--") && !n.contains(','))
 }
@@ -273,15 +295,20 @@ pub fn assemble(
     themes: &[String],
     literal: &dyn Fn(&str) -> Option<String>,
 ) -> (Vec<Mapped>, Vec<Fate>) {
-    let mut winners: BTreeMap<(Target, String), usize> = BTreeMap::new();
+    let mut best: BTreeMap<(Target, String), (usize, Weight)> = BTreeMap::new();
     for (k, (_, var, _, targets)) in decls.iter().enumerate() {
         if names.collided.contains_key(var) {
             continue;
         }
-        for t in targets {
-            winners.insert((t.clone(), var.clone()), k);
+        for (t, w) in targets {
+            let key = (t.clone(), var.clone());
+            if best.get(&key).is_none_or(|(_, prev)| *w >= *prev) {
+                best.insert(key, (k, *w));
+            }
         }
     }
+    let winners: BTreeMap<(Target, String), usize> =
+        best.into_iter().map(|(key, (k, _))| (key, k)).collect();
     let read = Read {
         decls,
         winners,
@@ -370,10 +397,20 @@ pub fn assemble(
             }
             let won: Vec<&Target> = targets
                 .iter()
+                .map(|(t, _)| t)
                 .filter(|t| read.winners.get(&((*t).clone(), var.clone())) == Some(&k))
                 .collect();
             if won.is_empty() {
-                Fate::Superseded
+                let later = targets.iter().any(|(t, _)| {
+                    read.winners
+                        .get(&(t.clone(), var.clone()))
+                        .is_some_and(|&w| w > k)
+                });
+                if later {
+                    Fate::Superseded
+                } else {
+                    Fate::Outweighed
+                }
             } else if won
                 .iter()
                 .any(|t| deep.contains(&((*t).clone(), var.clone())))
@@ -544,7 +581,7 @@ mod tests {
                     "@theme".into(),
                     format!("--color-c{k}"),
                     value,
-                    vec![(None, false), (None, true)],
+                    vec![((None, false), (1, 0)), ((None, true), (1, 0))],
                 )
             })
             .collect();
@@ -559,7 +596,9 @@ mod tests {
                 .iter()
                 .enumerate()
                 .flat_map(|(k, (_, var, _, targets))| {
-                    targets.iter().map(move |at| ((at.clone(), var.clone()), k))
+                    targets
+                        .iter()
+                        .map(move |(at, _)| ((at.clone(), var.clone()), k))
                 })
                 .collect(),
             decls: &decls,
@@ -584,5 +623,12 @@ mod tests {
             assert!(read.seen(&at, &format!("--color-c{n}")).0.is_some());
             assert_eq!(visits.get(), 0, "the resolved tail is memoized");
         }
+    }
+
+    #[test]
+    fn reference_matches_var_in_any_ascii_case() {
+        assert_eq!(reference("var(--ink)"), Some("--ink"));
+        assert_eq!(reference("VAR( --ink )"), Some("--ink"));
+        assert_eq!(reference("Var(--ink, #000)"), None);
     }
 }

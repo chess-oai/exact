@@ -237,21 +237,93 @@ export function rosterRoutes({ tv, device, packageDir, missingSlice, platform = 
 /** The app's own sources copied into `dir` as they are when the build begins: the
  * arms compile the copies, so an edit made while the build runs lands in the next
  * build instead of failing this one (swiftc: "input file … was modified during the
- * build"). `key` names a copy by its author's path, so the arm cache keys as before;
- * `authored` puts the author's paths back into a compiler's output. */
+ * build"). Unchanged copies are left untouched so their mtimes stay stable for
+ * incremental `swiftc`, and removed sources are pruned from `dir`. `key` names a
+ * copy by its author's path, so the arm cache keys as before; `authored` puts the
+ * author's paths back into a compiler's output. */
 export function snapshotSources(files, dir) {
   mkdirSync(dir, { recursive: true });
-  const real = realpathSync(dir), authored = new Map();
+  const real = realpathSync(dir), authored = new Map(), kept = new Set();
   const copies = files.map((file) => {
-    const copy = resolve(dir, basename(file));
-    copyFileSync(file, copy);
-    authored.set(resolve(real, basename(file)), file).set(copy, file); // the longer /private/var… first
+    const name = basename(file), copy = resolve(dir, name);
+    kept.add(name);
+    const next = readFileSync(file);
+    if (!existsSync(copy) || !readFileSync(copy).equals(next)) writeFileSync(copy, next);
+    authored.set(resolve(real, name), file).set(copy, file); // the longer /private/var… first
     return copy;
   });
+  for (const entry of readdirSync(dir)) {
+    if (!kept.has(entry)) rmSync(resolve(dir, entry), { force: true });
+  }
   return {
     copies,
     key: (arg) => authored.get(arg) ?? arg,
     authored: (text) => [...authored].reduce((out, [copy, file]) => out.replaceAll(copy, file), text),
+  };
+}
+
+const INCREMENTAL_EXTENSIONS = ['.o', '.swiftdeps', '.d', '.dia'];
+
+/** Prepare a persistent incremental `swiftc` state directory for a multi-file Swift module (LLP 1215).
+ * Wipes the directory whenever `stamp` (compiler version, SDK, target triple, optimization flag,
+ * or package/framework stamp) changes, prunes `.o`/`.swiftdeps`/`.d`/`.dia` for any removed source
+ * before `swiftc` runs so deleted symbols can never survive, and writes `output-file-map.json`
+ * mapping `""` to `master.swiftdeps` and each source to its per-file outputs.
+ * Returns the extra `swiftc` arguments to append (`-incremental`, `-enable-batch-mode`,
+ * `-output-file-map <map>`) along with the map path and active output stems. */
+export function prepareIncrementalSwiftDir(dir, sources, stamp) {
+  const stampFile = resolve(dir, '.stamp');
+  const stampText = typeof stamp === 'string' ? stamp : JSON.stringify(stamp);
+  const stampHash = createHash('sha256').update(stampText).digest('hex');
+  const previousStamp = existsSync(stampFile) ? readFileSync(stampFile, 'utf8') : null;
+  if (previousStamp !== stampHash) {
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(stampFile, stampHash);
+  } else {
+    mkdirSync(dir, { recursive: true });
+  }
+  const map = { '': { 'swift-dependencies': resolve(dir, 'master.swiftdeps') } };
+  const activeStems = new Set();
+  for (const source of sources) {
+    const base = basename(source, '.swift').replace(/[^A-Za-z0-9._-]/g, '_');
+    const hash = createHash('sha256').update(source).digest('hex').slice(0, 12);
+    const stem = `${base}-${hash}`;
+    activeStems.add(stem);
+    const prefix = resolve(dir, stem);
+    map[source] = {
+      object: `${prefix}.o`,
+      dependencies: `${prefix}.d`,
+      'swift-dependencies': `${prefix}.swiftdeps`,
+    };
+  }
+  // Prune stale per-source artifacts before swiftc runs so removed sources' objects never linger.
+  for (const entry of readdirSync(dir)) {
+    const ext = INCREMENTAL_EXTENSIONS.find((e) => entry.endsWith(e));
+    if (!ext) continue;
+    const stem = entry.slice(0, -ext.length);
+    if (stem === 'master' || activeStems.has(stem)) continue;
+    rmSync(resolve(dir, entry), { force: true });
+  }
+  const mapPath = resolve(dir, 'output-file-map.json');
+  const mapText = JSON.stringify(map, null, 2) + '\n';
+  if (!existsSync(mapPath) || readFileSync(mapPath, 'utf8') !== mapText) writeFileSync(mapPath, mapText);
+  return {
+    args: ['-incremental', '-enable-batch-mode', '-output-file-map', mapPath],
+    mapPath,
+    stems: activeStems,
+  };
+}
+
+/** Build the incremental Swift configuration for `ExactAppModules` in development builds, or `null`
+ * for production/distribution builds or single-file modules (LLP 1215). */
+export function appModuleIncrementalConfig({ production, distribution, moduleSources, linkRoot, sdkName, target, optimization, swiftc, frameworkStamp, packageStamp }) {
+  if (production || distribution || moduleSources.length <= 1) return null;
+  const dirKey = createHash('sha256').update(JSON.stringify([sdkName, target, optimization])).digest('hex').slice(0, 12);
+  return {
+    dir: resolve(linkRoot, 'module-incremental', dirKey),
+    sources: moduleSources,
+    stamp: { swiftc, sdkName, target, optimization, frameworkStamp, packageStamp },
   };
 }
 

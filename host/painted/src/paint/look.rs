@@ -150,6 +150,13 @@ pub(crate) fn over(fill: [u8; 4], base: [u8; 4]) -> [u8; 4] {
     result
 }
 
+/// WCAG 2.x contrast ratio of `ink` composited over an opaque `ground`.
+pub(crate) fn contrast_ratio(ink: [u8; 4], ground: [u8; 4]) -> f32 {
+    let fg = luminance(over(ink, ground)) + 0.05;
+    let bg = luminance(ground) + 0.05;
+    fg.max(bg) / fg.min(bg)
+}
+
 /// The ink that reads on `fill`: white, until the fill is light enough that
 /// black reads better (CIE lightness above 49, the sheet's own threshold).
 pub(crate) fn ink_on(fill: [u8; 4]) -> [u8; 4] {

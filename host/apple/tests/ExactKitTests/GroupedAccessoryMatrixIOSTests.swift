@@ -309,7 +309,7 @@ final class GroupedAccessoryMatrixIOSTests: XCTestCase {
                 case "press": XCTAssertTrue(try node("title-press-\(markdown)").accessibilityActivate(), "its press is its own: \(name)")
                 default:
                     // The image is drawn as written, and a tap on it runs its press, once for each twin.
-                    XCTAssertNotNil(control.symbolView?.image, name)
+                    XCTAssertNotNil(control.symbolView?.image ?? control.symbolLayer?.renderedImage, name)
                     XCTAssertNil(agent.tap(["id": Int(control.id)])["error"], name)
                     settle()
                     XCTAssertEqual(try node("control-image-\(markdown)").props["accessibilityLabel"], "More, pressed \(markdown ? 2 : 1)", name)

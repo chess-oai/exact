@@ -103,7 +103,7 @@ impl Machine {
             Some(scope) => fetch.with_grants(scope),
             None => fetch,
         };
-        let fetch = super::super::reach::gate_fetch(fetch, request.reach);
+        let fetch = super::super::reach::gate_fetch(fetch, &request, Some((&self.shared, run.0)));
         let limit = super::super::body_to::limit(&request);
         if request.body_from.is_some() || request.body_to.is_some() {
             let file = FileJob {

@@ -435,5 +435,40 @@ final class RoleKeysMacTests: XCTestCase {
         try f.press("open-dialog")
         try walk("dialog-", in: try XCTUnwrap(f.window.attachedSheet, "the dialog is a sheet"))
     }
+
+    /// Arrow-keying in a radio group onto a handlerless native radio tests its
+    /// centre against a pressable ancestor, matching Space on that radio.
+    func testArrowOntoAnOverflowingHandlerlessNativeRadioTestsItsCentre() throws {
+        keyboardNavigation(true)
+        let (p, w) = try fixture(plan: try compile("""
+        component App
+          state hits = 0
+          action outer
+            hits = hits + 1
+          view
+            column width=100 press=outer testId="outer"
+              column role="radiogroup" appearance="none" aria-label="Pick" width=100 testId="group"
+                button appearance="auto" role="radio" aria-checked="true" width=60 testId="r-in-1"
+                  text "One"
+                button appearance="auto" role="radio" aria-checked="false" width=120 margin-left=80 testId="r-out"
+                  text "Two"
+                button appearance="auto" role="radio" aria-checked="false" width=60 testId="r-in-2"
+                  text "Three"
+        """))
+        var sawPoint: [Bool] = []
+        let prev = p.onPress
+        p.onPress = { [unowned p] id in
+            sawPoint.append(p.pressPoint != nil)
+            prev?(id)
+        }
+        XCTAssertTrue(w.makeFirstResponder(p.keyView(of: try node(p, "r-in-1"))))
+        try key("ArrowDown", p, w)
+        XCTAssertEqual(focused(p, w), "r-out")
+        XCTAssertEqual(pressed, [], "radio whose centre overflows outside the pressable ancestor does not press it")
+        try key("ArrowDown", p, w)
+        XCTAssertEqual(focused(p, w), "r-in-2")
+        XCTAssertEqual(pressed, ["outer"], "radio whose centre lies inside the pressable ancestor presses it")
+        XCTAssertEqual(sawPoint, [false], "arrow-key press remains eventless")
+    }
 }
 #endif

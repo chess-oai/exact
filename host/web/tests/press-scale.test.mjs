@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { withLook } from '../look.mjs';
 import { engineTests } from '../../../scripts/coverage.mjs';
 import { webCompiler } from '../../web-js/module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const engineTest = await engineTests();
 
@@ -179,6 +180,10 @@ component App
           translate = "0px 5px"
           transition = timing
         text "Computed press"
+      column testId="timing-only" press=hit
+        :active
+          transition = timing
+        text "Timing only"
 `);
     const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', 'press-timing', '--out', dist, '--render', 'none'], {
       cwd: ROOT, env: { ...process.env, EXACT_APP_DIR: dir }, stdout: 'pipe', stderr: 'pipe',
@@ -222,11 +227,17 @@ component App
     }
     const journal = () => page.evaluate(() => exact.journal.filter(line => line.includes('invalid press-transition value')));
     const timing = () => page.getByTestId('computed').evaluate(el => el.style.getPropertyValue('--exact-press-timing-in'));
+    const timingOnly = () => page.getByTestId('timing-only').evaluate(el => el.style.getPropertyValue('--exact-press-timing-in'));
     expect(await timing()).toBe('{}');
+    expect(await timingOnly()).toBe('');
     expect(await journal()).toEqual([]);
     await page.getByTestId('change-timing').click();
     expect(await timing()).toBe('{}');
-    expect(await journal()).toEqual([expect.stringMatching(/view \d+: invalid press-transition value "translate bogus"; unset$/)]);
+    expect(await timingOnly()).toBe('');
+    expect(await journal()).toEqual([
+      expect.stringMatching(/view \d+: invalid press-transition value "translate bogus"; unset$/),
+      expect.stringMatching(/view \d+: invalid press-transition value "translate bogus"; unset$/),
+    ]);
   } finally {
     await browser?.close();
     site?.stop(true);

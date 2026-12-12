@@ -118,9 +118,14 @@ impl<D: DataSource> Runner<D> {
         // registration: a join keeps evidence only where every contributor
         // has it (LLP 1133.023 D7a).
         let heard = registered.filter(|r| {
+            let allowed = if r.listed {
+                r.cause.only_app_or_device()
+            } else {
+                r.cause.only(CallOrigin::App)
+            };
             r.kinds != 0
                 && matches!(origin, CallOrigin::App | CallOrigin::Device)
-                && r.cause.only(CallOrigin::App)
+                && allowed
                 && !r.cause.is_data()
         });
         if let Some(registrar) = heard {
@@ -282,6 +287,7 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn say_person_required(
         &mut self,
         row: &ModulesRow,
+        args: &Json,
         send: bool,
         cause: Cause,
     ) -> bool {
@@ -289,7 +295,7 @@ impl<D: DataSource> Runner<D> {
         if origin == CallOrigin::App {
             return false;
         }
-        let sub = self.substitute(row);
+        let sub = self.substitute_for(row, args);
         let Some(name) = sub["permission"]["name"].as_str() else {
             return false;
         };
@@ -297,6 +303,7 @@ impl<D: DataSource> Runner<D> {
             && self.asks(row, send)
             && sub["admission"] != "none";
         if refused {
+            self.call_person_required();
             self.log(format!(
                 "{}: refused, person-required ({} origin)",
                 self.key(row),

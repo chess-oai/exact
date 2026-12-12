@@ -106,6 +106,73 @@ final class AgentCanvasCaptureIOSTests: XCTestCase {
         }
     }
 
+    /// Capturing a subtree holding a nested canvas whose own node draws its box (`boxDrawn`,
+    /// e.g. `background-clip: padding-box`) composites the canvas readback over the box fill
+    /// on both the CPU (`Capture.draw`) and GPU (`Shadow.render`) capture paths, with or without `clipBox`.
+    func testNestedCanvasCaptureCompositesReadbackOverBoxDrawnFillOnCpuAndGpu() throws {
+        let session = ExactApp.shared.makeSession(label: "nested-canvas-box-drawn")
+        defer { session.destroy() }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 120, height: 120))
+        let p = session.presenter
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        let paddedBlue: [String: Any] = [
+            "background_color": [0, 0, 255, 255],
+            "background_clip": "padding-box",
+        ]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255, 255, 255, 255]]],
+            ["op": "create", "id": 6, "kind": "canvas", "style": paddedBlue],
+            ["op": "children", "id": 1, "ids": [6]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 120.0, "h": 120.0],
+            ["op": "frame", "id": 6, "x": 10.0, "y": 10.0, "w": 60.0, "h": 60.0],
+        ]))
+        let root = try XCTUnwrap(p.views[1])
+        let canvas = try XCTUnwrap(p.views[6])
+        let entry = CanvasesHost.Entry(view: canvas, name: "nested", values: Data("[]".utf8))
+        entry.id = 6
+        entry.module = module(id: 6)
+        session.surfaceHost.entries[6] = entry
+        window.layoutIfNeeded()
+        canvas.layer.displayIfNeeded()
+        XCTAssertTrue(canvas.boxDrawn, "background-clip: padding-box draws its fill in draw(_:)")
+
+        func sample(_ bitmap: Bitmap) throws -> [Int] {
+            let bytes = try XCTUnwrap(bitmap.bytes).assumingMemoryBound(to: UInt8.self)
+            let offset = 40 * bitmap.bytesPerRow + 40 * 4
+            return [Int(bytes[offset]), Int(bytes[offset + 1]), Int(bytes[offset + 2])]
+        }
+
+        // CPU capture path: readback composites over blue boxDrawn fill -> (128, 0, 127).
+        let cpu = try XCTUnwrap(Bitmap.blank(width: 120, height: 120))
+        Capture.draw(root, scale: 1, into: cpu)
+        assertRGB(try sample(cpu), [128, 0, 127], "CPU capture composites readback over boxDrawn fill")
+
+        // GPU capture path (`Shadow.render`) without clipBox, right after a CPU capture too.
+        if let shadow = Shadow.shared {
+            let gpu = try XCTUnwrap(Bitmap.blank(width: 120, height: 120))
+            XCTAssertTrue(shadow.render(root, scale: 1, into: gpu))
+            assertRGB(try sample(gpu), [128, 0, 127], "GPU capture composites readback over boxDrawn fill without clipBox")
+
+            // With an outer shadow (`clipBox != nil`), readback still composites over the boxDrawn fill.
+            var shadowed = paddedBlue
+            shadowed["overflow_x"] = "hidden"
+            shadowed["overflow_y"] = "hidden"
+            shadowed["box_shadow"] = [["o": [0, 2], "b": 4, "s": 0, "c": [0, 0, 0, 80]]]
+            p.apply(wireBatch([["op": "style", "id": 6, "style": shadowed]]))
+            window.layoutIfNeeded()
+            canvas.layer.displayIfNeeded()
+            XCTAssertNotNil(canvas.clipBox)
+            let gpuClipped = try XCTUnwrap(Bitmap.blank(width: 120, height: 120))
+            XCTAssertTrue(shadow.render(root, scale: 1, into: gpuClipped))
+            assertRGB(try sample(gpuClipped), [128, 0, 127], "GPU capture composites readback over boxDrawn fill with clipBox")
+        }
+    }
+
     private func assertRGB(_ actual: [Int], _ expected: [Int], _ label: String, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(zip(actual, expected).allSatisfy { abs($0.0 - $0.1) <= 1 },
                       "\(label): got \(actual), expected \(expected) within one level", file: file, line: line)

@@ -125,6 +125,7 @@ component SafeAreaRoute
     step: string
     over: string
     native: bool
+    autoEdit: bool
     open: action
     back: action
   view
@@ -175,11 +176,11 @@ component SafeAreaRoute
     if screen == "keyboard"
       KeyboardScreen(routeKey=routeKey)
     if screen == "keyboard-resize"
-      KeyboardResizeScreen(routeKey=routeKey)
+      KeyboardResizeScreen(routeKey=routeKey, autoEdit=autoEdit)
     if screen == "keyboard-tracking"
-      KeyboardTrackingScreen(routeKey=routeKey)
+      KeyboardTrackingScreen(routeKey=routeKey, autoEdit=autoEdit)
     if screen == "composer"
-      ComposerScreen(routeKey=routeKey)
+      ComposerScreen(routeKey=routeKey, autoEdit=autoEdit)
     if screen == "edge-art"
       EdgeArtScreen(routeKey=routeKey)
     if screen == "ignore"

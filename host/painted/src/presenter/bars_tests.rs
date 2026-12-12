@@ -202,7 +202,7 @@ fn id(p: &Presenter<Nothing>, name: &str) -> ViewId {
     kernel.node_by_key(found[0]).unwrap().id
 }
 
-fn text(p: &Presenter<Nothing>, name: &str) -> String {
+pub(in crate::presenter) fn text(p: &Presenter<Nothing>, name: &str) -> String {
     let node = p.host().kernel().node(id(p, name)).unwrap();
     node.text_runs().iter().map(|r| &*r.text).collect()
 }
@@ -603,6 +603,8 @@ mod scheme;
 mod scroll;
 #[path = "bars_tests/subtitle.rs"]
 mod subtitle;
+#[path = "bars_tests/tab_room.rs"]
+mod tab_room;
 #[path = "bars_tests/title_opacity.rs"]
 mod title_opacity;
 

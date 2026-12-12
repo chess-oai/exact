@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 mod sharing;
-pub use sharing::{sharing_context, SharedExpression, SharedRegion, SharingContext};
+pub use sharing::{sharing_context, SharedAction, SharedExpression, SharedRegion, SharingContext};
 
 mod components;
 pub use components::{lean_components, lean_components_path};
@@ -34,7 +34,13 @@ pub fn lean_path(path: &Path, name: &str) -> Result<String, CompileError> {
 
 /// Emit `def <name> : Contract.Program` for a file already compiled and loaded.
 pub fn lean_loaded_file(path: &Path, file: &File, name: &str) -> Result<String, CompileError> {
-    emit_file(file, name, strings_beside(path)?, true)
+    emit_file(
+        file,
+        name,
+        strings_beside(path)?,
+        declared_views_beside(path)?,
+        true,
+    )
 }
 
 /// The component expansion before row-delete lowering, with its uses'
@@ -55,13 +61,19 @@ fn lean_source(src: &str, name: &str, ascribed: bool) -> Result<String, CompileE
     let mut file = contract_syntax::parse(src)?;
     contract_syntax::resolve_clock_timelines(&mut file)?;
     crate::params(&mut file)?;
-    emit_file(&file, name, None, ascribed)
+    emit_file(&file, name, None, Default::default(), ascribed)
 }
 
 fn lean_file(path: &Path, name: &str, ascribed: bool) -> Result<String, CompileError> {
     let src = read(path)?;
     crate::compile_path_source(path, &src)?;
-    emit_file(&load(path, &src)?, name, strings_beside(path)?, ascribed)
+    emit_file(
+        &load(path, &src)?,
+        name,
+        strings_beside(path)?,
+        declared_views_beside(path)?,
+        ascribed,
+    )
 }
 
 /// The strings tables beside the root source, as the compile reads them.
@@ -69,6 +81,26 @@ fn strings_beside(
     path: &Path,
 ) -> Result<Option<std::sync::Arc<contract_types::strings::Strings>>, CompileError> {
     crate::strings::load(&app_root(path)?, path).map_err(|mut all| all.swap_remove(0))
+}
+
+/// Package views declared for the app owning `path`, matching lowering's
+/// `split_declared` (`contract/lower/src/nodes.rs`).
+pub(super) fn declared_views_beside(
+    path: &Path,
+) -> Result<std::collections::BTreeMap<String, contract_lower::DeclaredView>, CompileError> {
+    let root = app_root(path)?;
+    let manifest = crate::reach::ManifestScope::resolve(path, &root, None)
+        .map_err(|mut all| all.swap_remove(0))?;
+    crate::package_views::declared(&manifest.dir)
+        .map(|views| views.into_iter().map(|(k, v)| (k, v.declared)).collect())
+        .map_err(|e| CompileError {
+            pass: "use",
+            id: e.id.into(),
+            message: e.message,
+            span: Span::default(),
+            file: Some(path.into()),
+            related: Box::new([]),
+        })
 }
 
 /// The file at `path` with its `use`s merged in, as `compile_path` loads it.
@@ -111,12 +143,13 @@ fn emit_file(
     file: &File,
     name: &str,
     strings: Option<std::sync::Arc<contract_types::strings::Strings>>,
+    declared_views: std::collections::BTreeMap<String, contract_lower::DeclaredView>,
     ascribed: bool,
 ) -> Result<String, CompileError> {
     let checked = contract_types::check_all(file, false, contract_lower::tags::style, strings)
         .map_err(|mut all| CompileError::from(all.swap_remove(0)))?;
     if ascribed {
-        emit_checked(&checked, name)
+        emit_checked_with(&checked, name, declared_views)
     } else {
         let mut e = Emitter {
             out: String::new(),
@@ -124,6 +157,7 @@ fn emit_file(
             root: checked.expanded.root.clone(),
             format_used: Default::default(),
             records: Default::default(),
+            declared_views,
         };
         e.program(name)?;
         Ok(e.out)
@@ -135,6 +169,14 @@ fn emit_file(
 /// expansion the checker refused, typed by the program it was mutated
 /// from, to give the Lean checker the mutant to judge.
 pub fn emit_checked(checked: &Checked, name: &str) -> Result<String, CompileError> {
+    emit_checked_with(checked, name, Default::default())
+}
+
+fn emit_checked_with(
+    checked: &Checked,
+    name: &str,
+    declared_views: std::collections::BTreeMap<String, contract_lower::DeclaredView>,
+) -> Result<String, CompileError> {
     // The same expansion, every prop's and inject's argument ascribed its
     // declared type: the checker's judgment of each use rides along.
     let (mut typed, _) = contract_syntax::expand_typed(checked.file);
@@ -145,6 +187,7 @@ pub fn emit_checked(checked: &Checked, name: &str) -> Result<String, CompileErro
         root: typed.root,
         format_used: Default::default(),
         records: Default::default(),
+        declared_views,
     };
     e.program(name)?;
     Ok(e.out)
@@ -160,6 +203,8 @@ struct Emitter<'a> {
     format_used: std::cell::Cell<bool>,
     /// [`Emitter::format_records`], once asked.
     records: std::cell::OnceCell<Option<Vec<(String, String)>>>,
+    /// Package views declared for the app (`contract/lower/src/nodes.rs` `split_declared`).
+    declared_views: std::collections::BTreeMap<String, contract_lower::DeclaredView>,
 }
 
 /// The name of the resolved locale's slot, as the plan names it.
@@ -343,6 +388,9 @@ impl Emitter<'_> {
                 &format!("{locale},\n    {}", self.format_state()),
                 1,
             );
+        }
+        if let Some(effects) = self.module_effects_list() {
+            let _ = writeln!(o, "  moduleEffects := {effects},");
         }
         let _ = writeln!(o, "  sources := {}", self.sources_list(ct));
         o.push_str("}\n");
@@ -1113,12 +1161,29 @@ impl Emitter<'_> {
                 then,
                 otherwise,
                 ..
-            } => format!(
-                "(.ifS {} {} {})",
-                self.expr(cond)?,
-                self.stmts(then)?,
-                self.stmts(otherwise)?
-            ),
+            } => {
+                let (mut c, mut t, mut o) = (cond, then.as_slice(), otherwise.as_slice());
+                let mut links = Vec::new();
+                let tail = loop {
+                    links.push((self.expr(c)?, self.stmts(t)?));
+                    if let [Stmt::If {
+                        cond: nc,
+                        then: nt,
+                        otherwise: no,
+                        ..
+                    }] = o
+                    {
+                        (c, t, o) = (nc, nt.as_slice(), no.as_slice());
+                    } else {
+                        break self.stmts(o)?;
+                    }
+                };
+                let mut it = links.into_iter().rev();
+                let (lc, lt) = it.next().expect("at least one link");
+                it.fold(format!("(.ifS {lc} {lt} {tail})"), |next, (c, t)| {
+                    format!("(.ifS {c} {t} [{next}])")
+                })
+            }
             Stmt::Match {
                 subject,
                 some,
@@ -1148,6 +1213,19 @@ impl Emitter<'_> {
             let Some(name) = contract_lower::vocab::swipe_row(tag, &a.name) else {
                 continue;
             };
+            // A prop a package declares for its view lowers to the module alone
+            // (`contract/lower/src/nodes.rs` `split_declared`), never as a box
+            // attribute (for instance `navigationKey` in `Contract.Tabs`).
+            if contract_lower::is_module_tag(tag)
+                && a.name != "class"
+                && !a.name.starts_with("data-")
+                && self
+                    .declared_views
+                    .get(tag)
+                    .is_some_and(|v| v.props.contains_key(&a.name))
+            {
+                continue;
+            }
             match contract_lower::tags::attr_valued(name, &a.value) {
                 Some(contract_lower::tags::AttrTarget::Handler(event)) => {
                     let event = if event == "swipe" {
@@ -1326,6 +1404,7 @@ component Child
             root,
             format_used: Default::default(),
             records: Default::default(),
+            declared_views: Default::default(),
         };
         emitter.program("childZero").expect("emit flat program");
         assert!(
@@ -1407,6 +1486,7 @@ component App
             root,
             format_used: Default::default(),
             records: Default::default(),
+            declared_views: Default::default(),
         };
         emitter.program("literals").expect("emit");
         assert!(

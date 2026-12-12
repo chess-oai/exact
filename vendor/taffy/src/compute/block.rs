@@ -740,6 +740,8 @@ fn compute_inner(
         mut first_baseline,
     ) = perform_final_layout_on_in_flow_children(
         tree,
+        #[cfg(feature = "content_size")]
+        node_id,
         run_mode,
         &mut items,
         flow_outer_width,
@@ -825,6 +827,7 @@ fn compute_inner(
                     parent_size: final_outer_size - resolved_border.sum_axes() - scrollbar_gutter.sum_axes(),
                     reversed: Point { x: direction.is_rtl(), y: false },
                     padding: resolved_padding,
+                    inflow: Default::default(),
                 };
                 for item in items.iter() {
                     if let Some(layout) = item.final_layout.as_ref() {
@@ -852,6 +855,9 @@ fn compute_inner(
                             Some((unoffset_location, end_padding_margin)),
                         ));
                     }
+                }
+                if is_scroll_container && run_mode == RunMode::PerformLayout {
+                    tree.set_inflow_bounds(node_id, overflow_container.inflow.get());
                 }
             }
         }

@@ -54,7 +54,7 @@ const png = (dir, src, side, { hole = false } = {}) => {
 const rect = (dir, src, width, height) => put(dir, src, encodePng(image(width, height)));
 const svg = (dir, src, box = '0 0 24 24') => put(dir, src, `<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box}"/>`);
 /** A PNG of any form from its header fields, chunks and unfiltered rows, as no encoder here writes. */
-const raw = (width, height, depth, colour, rows, { interlace = 0, chunks = [] } = {}) => {
+const raw = (width, height, depth, colour, rows, { interlace = 0, chunks = [], filters = [] } = {}) => {
   const chunk = (type, data) => {
     const body = Buffer.concat([Buffer.from(type, 'latin1'), data]), length = Buffer.alloc(4), crc = Buffer.alloc(4);
     length.writeUInt32BE(data.length); crc.writeUInt32BE(crc32(body));
@@ -63,7 +63,7 @@ const raw = (width, height, depth, colour, rows, { interlace = 0, chunks = [] } 
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width); ihdr.writeUInt32BE(height, 4); ihdr[8] = depth; ihdr[9] = colour; ihdr[12] = interlace;
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), ...chunks.map(([type, data]) => chunk(type, Buffer.from(data))),
-    chunk('IDAT', deflateSync(Buffer.from(rows.flatMap((row) => [0, ...row])))), chunk('IEND', Buffer.alloc(0))]);
+    chunk('IDAT', deflateSync(Buffer.from(rows.flatMap((row, i) => [filters[i] ?? 0, ...row])))), chunk('IEND', Buffer.alloc(0))]);
 };
 const IOS = { purposes: ['maskable', 'any'], px: 1024, formats: ['png'], native: true, opaque: 'refuse', name: 'the iOS icon' };
 
@@ -138,6 +138,9 @@ test("each alternate icon is checked as the app's icons are, under its own name 
 
 test('PNG decodes every form to RGBA, opacity and the tinted icon read its alpha, resizing premultiplies, and compositing is over', () => inDir((dir) => {
   const at = (bytes) => [...readPng(put(dir, 'x.png', bytes)).data];
+  // The Up predictor reads the decoded row above, even after removing its filter byte.
+  const up = raw(1, 2, 8, 6, [[3, 2, 1, 255], [7, 6, 5, 1]], { filters: [0, 2] });
+  assert.deepEqual(decodePng(up, { checkOpacity: true }), { width: 1, height: 2, data: Uint8Array.of(3, 2, 1, 255, 10, 8, 6, 0), opaque: false });
   // A palette with transparency, 16-bit grey with alpha, 1-bit grey, and an interlaced 2×2 RGB image.
   assert.deepEqual(at(raw(2, 1, 8, 3, [[0, 1]], { chunks: [['PLTE', [255, 0, 0, 0, 0, 255]], ['tRNS', [128]]] })), [255, 0, 0, 128, 0, 0, 255, 255]);
   assert.deepEqual(at(raw(1, 1, 16, 4, [[0x80, 0, 0xff, 0xff]])), [128, 128, 128, 255]);

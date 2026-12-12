@@ -4,6 +4,107 @@ import { fixture, requestClock, deferred, source } from './glue-fixture.mjs';
 import { glueDeclarations } from './tests/glue-fixture.mjs';
 import { waitForInflight as realWaitForInflight } from './http-body.js';
 
+test('clock data releases answer timers in bounded rounds while land keeps them pending', async () => {
+  const f = fixture();
+  requestClock(f);
+  for (const [timers, expected] of [[2, { settled: true }], [16, { settled: true }], [Infinity, { settled: false, reason: 'answer-timers' }]]) {
+    let fired = 0;
+    f.wasm.exact_answer_timer_due = () => Number(fired < timers);
+    f.wasm.exact_advance = (to, mode) => {
+      const landing = mode === 3 && fired < timers;
+      if (landing) fired++;
+      return JSON.stringify({ ops: [], clock: to, timers: true, timer_due_ms: 0, landing });
+    };
+    expect(await f.exact.agent({ op: 'clock', land: true })).toMatchObject({ clock: 0 });
+    expect(fired).toBe(0);
+    expect(await f.exact.agent({ op: 'clock', data: true })).toMatchObject({ clock: 0, ...expected });
+    expect(fired).toBe(Math.min(timers, 16));
+  }
+});
+
+test('clock data releases a due answer timer during a request wait', async () => {
+  const f = fixture();
+  requestClock(f);
+  f.performance = performance;
+  f.setTimeout = setTimeout;
+  f.clearTimeout = clearTimeout;
+  f.SETTLE_DEADLINE_MS = 1000;
+  const http = deferred(), waiting = deferred();
+  f.inflight.add(http.promise);
+  f.httpHelpers = async () => ({
+    waitForInflight: (...args) => {
+      const done = realWaitForInflight(...args);
+      waiting.resolve();
+      return done;
+    },
+  });
+  let due = false, fired = false;
+  f.wasm.exact_answer_timer_due = () => Number(due);
+  f.wasm.exact_advance = (to, mode) => {
+    const landing = mode === 3 && due;
+    if (landing) {
+      due = false;
+      fired = true;
+      f.inflight.delete(http.promise);
+      http.resolve();
+    }
+    return JSON.stringify({ ops: [], clock: to, landing });
+  };
+  const clock = f.exact.agent({ op: 'clock', data: true });
+  await waiting.promise;
+  due = true;
+  expect(await clock).toMatchObject({ clock: 0, settled: true });
+  expect(fired).toBe(true);
+});
+
+test('clock settle releases a due answer timer during a request wait and bounds runaway timers', async () => {
+  const f = fixture();
+  requestClock(f);
+  f.performance = performance;
+  f.setTimeout = setTimeout;
+  f.clearTimeout = clearTimeout;
+  f.SETTLE_DEADLINE_MS = 1000;
+  const baseAsk = f.ask;
+  f.ask = q => (q.op === 'holds' ? { holds: [], tickets: [] } : baseAsk(q));
+  const http = deferred(), waiting = deferred();
+  f.inflight.add(http.promise);
+  f.httpHelpers = async () => ({
+    waitForInflight: (...args) => {
+      const done = realWaitForInflight(...args);
+      waiting.resolve();
+      return done;
+    },
+  });
+  let due = false, fired = false;
+  f.wasm.exact_answer_timer_due = () => Number(due);
+  f.wasm.exact_advance = (to, mode) => {
+    const landing = mode === 3 && due;
+    if (landing) {
+      due = false;
+      fired = true;
+      f.inflight.delete(http.promise);
+      http.resolve();
+    }
+    return JSON.stringify({ ops: [], clock: to, landing });
+  };
+  const clock = f.exact.agent({ op: 'clock', settle: true });
+  await waiting.promise;
+  due = true;
+  expect(await clock).toMatchObject({ clock: 0, settled: true });
+  expect(fired).toBe(true);
+
+  const runaway = fixture();
+  requestClock(runaway);
+  let rounds = 0;
+  runaway.wasm.exact_answer_timer_due = () => 1;
+  runaway.wasm.exact_advance = (to, mode) => {
+    if (mode === 3) rounds++;
+    return JSON.stringify({ ops: [], clock: to, landing: mode === 3 });
+  };
+  expect(await runaway.exact.agent({ op: 'clock', settle: true })).toMatchObject({ clock: 0, settled: false, reason: 'answer-timers' });
+  expect(rounds).toBe(16);
+});
+
 test('clock land, data, seek and settle continue after a needsApply batch so due change actions fire', async () => {
   for (const [req, clock, settled] of [[{ land: true }, 0], [{ data: true }, 0, true], [{ to: 100 }, 100], [{ settle: true }, 0, true]]) {
     const f = fixture(); requestClock(f);
@@ -204,7 +305,7 @@ test('superseded slow POST keeps transport ownership while clock data applies an
     });
     let settledAnswer = false;
     f.wasm.exact_advance = (_to, mode) => {
-      expect(mode).toBe(2);
+      expect(mode).toBe(3);
       if (!settledAnswer) {
         settledAnswer = true;
         active = keepsPost ? 1 : 0;

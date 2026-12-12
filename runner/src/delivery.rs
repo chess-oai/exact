@@ -228,8 +228,10 @@ impl Delivery {
 }
 
 /// One immediate JSON object member, bounded to its value. Nested publisher
-/// receipts and asset objects cannot supply the binary's own sequence.
-fn member<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+/// receipts and asset objects cannot supply the binary's own sequence, and
+/// unrelated keys such as a literal `$serde_json::private::RawValue` are
+/// skipped without invoking `serde_json::Value`.
+pub fn member<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     let mut rest = json.trim().strip_prefix('{')?;
     loop {
         rest = rest.trim_start();

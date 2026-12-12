@@ -1,3 +1,5 @@
+use Rect from "./safe-areas/facts.contract"
+
 // A route's header as the web and the agent draw it: one row of Back, the title and the bar's buttons, clear of the
 // panel's corners, at least 3.5rem tall on every screen (56 points at the default text size). That holds a large
 // title's line, which grows with the text, and a Back button sized for a finger (44 points); a long title shortens with
@@ -28,6 +30,12 @@ shape PaneViewport
   verticalViewportSegments: number
   prefersReducedMotion: bool
   segments: Segment[]
+
+shape DuoPage
+  platform: string
+
+shape PaneFrame
+  frame: option<Rect>
 
 // A fold, for boxes laid out in CSS: across it the narrower segment's width, and down the viewport where it starts and
 // ends. A browser drops `env(viewport-segment-*)` as the device opens, before Exact commits the new segments; until then
@@ -86,7 +94,7 @@ component ArrangementScreen
   action layout(value: string)
     mode = value
   view
-    column navigationKey=routeKey navigationBar=(anchored ? "none" : "auto") -exact-safe-area-ignore=(anchored ? "container" : sidesOff ? "container left right" : none) testId=`screen-${routeName}` position="absolute" inset=0
+    column id=`${prefix}-screen` navigationKey=routeKey navigationBar=(anchored ? "none" : "auto") -exact-safe-area-ignore=(anchored ? "container" : sidesOff ? "container left right" : none) testId=`screen-${routeName}` position="absolute" inset=0
       if not anchored
         ArrangementChrome(title=title, nextTitle=nextTitle, pushed=pushed, prefix=prefix, mode=mode, controls=nativeArrangement, bar=true, openNext=openNext, showSplit=layout("split"), showOverlay=layout("overlay"), showAuthored=layout("css"))
       // Segment edges are viewport-relative. Keep the chrome inside the first pane whenever the panes anchor, so it adds no
@@ -104,7 +112,7 @@ component ArrangementScreen
           if not anchored and nativeArrangement
             text layoutDescription(true, mode) color="-exact-secondary-label" testId=`${prefix}-policy`
         // Where the app's CSS lays both panes out on one segment, they meet at a line between them, across or below the
-        // first in either reading direction; UIKit spaces its own Split and Overlay
+        // first in either reading direction
         if not folded and not native
           Seam(vertical=(direction == "row"), testId=`${prefix}-divider`)
         Pane(name="Activity", prefix=`${prefix}-activity`, routeKey=routeKey, anchored=anchored, flowed=flowed, leading=false, across=across, down=down, sidesOff=sidesOff, native=native, segment=foldWidth(viewport), lowerTop=foldBottom(viewport), foldPadding=(across ? foldPaddingX(viewport) : foldPaddingY(viewport)), spring=spring)
@@ -114,8 +122,36 @@ component ArrangementScreen
         if folded
           column position="absolute" pointer-events="none" flex-direction=(across ? "row" : "column") left=(across ? bandMiddleX(viewport) : "0px") right=(across ? "auto" : "0px") top=(across ? "0px" : bandMiddleY(viewport)) bottom=(across ? "0px" : "auto")
             Seam(vertical=across, testId=`${prefix}-hinge-line`)
+      if native
+        NativePaneSeam(prefix=prefix)
       if flowed and down
         column flex="none" height=`calc(100% - ${foldTop(viewport)})`
+
+component NativePaneSeam
+  props
+    prefix: string
+  resource screenBox = exactGeometry(`${prefix}-screen`, "window") as shape PaneFrame
+  resource workspaceBox = exactGeometry(`${prefix}-workspace-pane`, "window") as shape PaneFrame
+  resource activityBox = exactGeometry(`${prefix}-activity-pane`, "window") as shape PaneFrame
+  derive screen = paneFrame(screenBox)
+  derive workspace = paneFrame(workspaceBox)
+  derive activity = paneFrame(activityBox)
+  derive left = max(workspace.x, activity.x)
+  derive right = min(workspace.x + workspace.width, activity.x + activity.width)
+  derive top = max(workspace.y, activity.y)
+  derive bottom = min(workspace.y + workspace.height, activity.y + activity.height)
+  derive middleX = (left + right) / 2
+  derive middleY = (top + bottom) / 2
+  derive vertical = right <= left + 0.5 and bottom > top + 0.5 and middleX > screen.x and middleX < screen.x + screen.width
+  derive horizontal = bottom <= top + 0.5 and right > left + 0.5 and middleY > screen.y and middleY < screen.y + screen.height
+  derive bothPlaced = workspace.width > 0 and workspace.height > 0 and activity.width > 0 and activity.height > 0
+  view
+    // Draw in the gap between UIKit's allocations only when both panes appear side by side or stacked
+    if bothPlaced and (vertical or horizontal)
+      column position="absolute" pointer-events="none" flex-direction=(vertical ? "row" : "column") left=`${(vertical ? middleX : left) - screen.x}px` top=`${(vertical ? top : middleY) - screen.y}px` width=(vertical ? "1px" : `${right - left}px`) height=(vertical ? `${bottom - top}px` : "1px")
+        Seam(vertical=vertical, testId=`${prefix}-native-divider`)
+
+fn paneFrame(box: PaneFrame): Rect = match box.frame { case some(frame) => frame, case none => Rect(x=0, y=0, width=0, height=0) }
 
 component ArrangementChrome
   props
@@ -172,11 +208,11 @@ component ChromeItems
     // as its tint; the row in the pane, whose words are tinted already, fills the chosen button lightly. The buttons show
     // on iOS only, where an unsaid button is `plain`
     if controls
-      button appearance="auto" press=showSplit aria-pressed=(mode == "split") buttonStyle=(mode == "split" ? "tinted" : "plain") color=(mode == "split" ? "AccentColor" : none) testId=`${prefix}-split`
+      button appearance="auto" press=showSplit aria-pressed=(mode == "split") buttonStyle=(mode == "split" ? "tinted" : bar ? "plain" : "bordered") color=(mode == "split" ? "AccentColor" : none) testId=`${prefix}-split`
         text "Split"
-      button appearance="auto" press=showOverlay aria-pressed=(mode == "overlay") buttonStyle=(mode == "overlay" ? "tinted" : "plain") color=(mode == "overlay" ? "AccentColor" : none) testId=`${prefix}-overlay`
+      button appearance="auto" press=showOverlay aria-pressed=(mode == "overlay") buttonStyle=(mode == "overlay" ? "tinted" : bar ? "plain" : "bordered") color=(mode == "overlay" ? "AccentColor" : none) testId=`${prefix}-overlay`
         text "Overlay"
-      button appearance="auto" press=showAuthored aria-pressed=(mode == "css") buttonStyle=(mode == "css" ? "tinted" : "plain") color=(mode == "css" ? "AccentColor" : none) testId=`${prefix}-css`
+      button appearance="auto" press=showAuthored aria-pressed=(mode == "css") buttonStyle=(mode == "css" ? "tinted" : bar ? "plain" : "bordered") color=(mode == "css" ? "AccentColor" : none) testId=`${prefix}-css`
         text "Authored"
     // Gray, so it shows as a button on the web, where a bar's word button is a bare word. iOS's bar draws its own item;
     // the row in the first pane (Authored, folded) shows it gray too, beside toggles that stay plain. A pushed screen has
@@ -202,22 +238,21 @@ component Pane
     foldPadding: string
     spring: string
   slot
-  // Below the chrome, the second pane down a fold takes the lower segment
-  derive lower = flowed and down and not leading
   derive folded = anchored or flowed
-  derive paneTop = anchored ? (down and not leading ? "env(viewport-segment-top 0 1)" : "0px") : lower ? lowerTop : "auto"
-  derive paneLeft = (anchored and not across) or lower ? "0px" : "auto"
-  derive paneRight = (anchored and not across) or lower ? "0px" : "auto"
-  derive paneBottom = (anchored and not (down and leading)) or lower ? "0px" : "auto"
+  derive lower = folded and down and not leading
+  derive paneTop = lower ? (anchored ? "env(viewport-segment-top 0 1)" : lowerTop) : anchored ? "0px" : "auto"
+  derive paneSide = (anchored and not across) or lower ? "0px" : "auto"
+  derive paneBottom = lower ? "0px" : "auto"
   derive paneWidth = anchored ? (across ? "min(env(viewport-segment-width 0 0), env(viewport-segment-width 1 0))" : "auto") : flowed and across ? segment : "100%"
-  derive paneHeight = anchored ? (down and leading ? "env(viewport-segment-height 0 0)" : "auto") : lower ? "auto" : "100%"
+  // Only the lower pane stretches between two edges. Side by side, each scroller fills the height of the route
+  derive paneHeight = lower ? "auto" : anchored and down ? "env(viewport-segment-height 0 0)" : "100%"
   derive paneBasis = flowed and across ? "auto" : "0%"
   // Pad content 16 points in, plus the safe-area inset at an outer edge the route leaves to the panes. Where the route
   // clears no edge (anchored) or no side (on a book fold), read the inset from `--exact-safe-area-inset-*`, which keeps
   // UIKit's inset where an agent's explicit size zeros `env(safe-area-inset-*)`. Pad an edge that meets the fold by
   // `foldPadding` instead, and side by side both side edges by at least it, as the reading direction picks which one
   // meets the fold.
-  derive paddingTop = anchored and (across or leading) ? "calc(16px + max(var(--exact-safe-area-inset-top), var(--exact-safe-area-corners-inset-top, var(--exact-safe-area-inset-top))))" : folded and down and not leading ? foldPadding : "16px"
+  derive paddingTop = anchored and (across or leading) ? "calc(16px + max(var(--exact-safe-area-inset-top), var(--exact-safe-area-corners-inset-top, var(--exact-safe-area-inset-top))))" : lower ? foldPadding : "16px"
   derive paddingBottom = anchored and (across or not leading) ? "calc(16px + max(var(--exact-safe-area-inset-bottom), var(--exact-safe-area-corners-inset-bottom, var(--exact-safe-area-inset-bottom))))" : flowed and (across or not leading) ? "calc(16px + max(env(safe-area-inset-bottom), var(--exact-safe-area-corners-inset-bottom, var(--exact-safe-area-inset-bottom))))" : folded and down and leading ? foldPadding : "16px"
   derive paddingLeftBase = folded ? (sidesOff or anchored ? "calc(16px + max(var(--exact-safe-area-inset-left), var(--exact-safe-area-corners-inset-left, var(--exact-safe-area-inset-left))))" : "calc(16px + max(env(safe-area-inset-left), var(--exact-safe-area-corners-inset-left, var(--exact-safe-area-inset-left))))") : native ? "calc(16px + var(--exact-safe-area-inset-left))" : "16px"
   derive paddingLeft = folded and across ? `max(${paddingLeftBase}, ${foldPadding})` : paddingLeftBase
@@ -235,7 +270,7 @@ component Pane
   action clear
     draft = ""
   view
-    scroll id=`${prefix}-pane` testId=`${prefix}-pane` flex-grow=(paneBasis == "auto" ? 0 : 1) flex-shrink=1 flex-basis=paneBasis min-width=0 min-height=0 position=(anchored or lower ? "absolute" : "relative") top=paneTop left=paneLeft right=paneRight align-self=(anchored and across ? (leading ? "flex-start" : "flex-end") : "auto") bottom=paneBottom width=paneWidth height=paneHeight -exact-layout-transition=spring background-color="Canvas"
+    scroll id=`${prefix}-pane` testId=`${prefix}-pane` overflow-x="hidden" -exact-safe-area-ignore=(anchored ? "container" : sidesOff ? "container left right" : none) flex-grow=(paneBasis == "auto" ? 0 : 1) flex-shrink=1 flex-basis=paneBasis min-width=0 min-height=0 position=(anchored or lower ? "absolute" : "relative") top=paneTop left=paneSide right=paneSide align-self=(anchored and across ? (leading ? "flex-start" : "flex-end") : "auto") bottom=paneBottom width=paneWidth height=paneHeight -exact-layout-transition=spring background-color="Canvas"
       column padding-top=paddingTop padding-bottom=paddingBottom padding-left=paddingLeft padding-right=paddingRight gap=12
         children
         text name role="heading" aria-level=2 testId=`${prefix}-heading`
@@ -245,10 +280,10 @@ component Pane
         // the strip (`break-word` can draw a dictionary hyphen on iOS)
         text draft overflow-wrap="anywhere" testId=`${prefix}-echo`
         row gap=12 align-items="center" flex-wrap="wrap"
-          button press=increment testId=`${prefix}-increment`
+          button press=increment buttonStyle="tinted" testId=`${prefix}-increment`
             text "Add one"
           text `${count}` font-variant-numeric="tabular-nums" testId=`${prefix}-count`
-          button press=confirm testId=`${prefix}-clear`
+          button press=confirm buttonStyle="bordered" testId=`${prefix}-clear`
             text "Clear draft"
         dialog role="alertdialog" aria-label="Clear draft?" id=`${prefix}-${routeKey}-confirmation` testId=`${prefix}-confirmation`
           text "Clear this draft?"
@@ -258,7 +293,7 @@ component Pane
             text "Clear"
         for row in rows key=row
           column padding-top=12 padding-bottom=12 gap=4 testId=`${prefix}-row-${row}`
-            text `${name} ${row}` role="heading" aria-level=3
+            text `${name} ${row}` role="heading" aria-level=3 font-variant-numeric="tabular-nums"
             text "Each pane scrolls independently. Try rotating, folding, opening the keyboard, and returning from another screen."
 
 // A line between panes: a hairline border, which a host draws at least a device pixel thick, though Safari can draw
@@ -269,5 +304,21 @@ component Seam
   props
     vertical: bool
     testId: string
+  resource page = exactPage() as shape DuoPage
+  derive color = paneSeparatorColor(page.platform)
+  derive castsShadow = page.platform == "ios" and not vertical
   view
-    column flex="none" align-self="stretch" box-sizing="border-box" pointer-events="none" width=(vertical ? "1px" : "auto") height=(vertical ? "auto" : "1px") border-left=(vertical ? "-exact-hairline solid -exact-separator" : none) border-top=(vertical ? none : "-exact-hairline solid -exact-separator") testId=testId
+    // Keep the fade above the lower pane's background where the panes touch
+    column position="relative" z-index=(castsShadow ? 1 : none) flex="none" align-self="stretch" box-sizing="border-box" pointer-events="none" aria-hidden=true width=(vertical ? "1px" : "auto") height=(vertical ? "auto" : "1px") border-left=(vertical ? "-exact-hairline solid" : none) border-top=(vertical ? none : "-exact-hairline solid") border-left-color=color border-top-color=color -exact-safe-area-reach=(vertical ? none : "left right") testId=testId
+      if castsShadow
+        PaneSeparatorFade(color=color, top=0, testId=`${testId}-shadow`)
+
+fn paneSeparatorColor(platform: string): string = platform == "ios" ? "-exact-opaque-separator" : "-exact-separator"
+
+component PaneSeparatorFade
+  props
+    color: string
+    top: number
+    testId: string
+  view
+    column position="absolute" pointer-events="none" top=top left=0 right=0 height=4 background-image=`linear-gradient(to bottom, ${color}, transparent)` -exact-safe-area-reach="left right" testId=testId

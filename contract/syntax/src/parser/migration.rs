@@ -13,6 +13,7 @@ impl Parser {
             margin_ranges: Vec::new(),
             depth: 0,
             stmt_depth: 0,
+            else_ifs: 0,
             view_depth: 0,
             platform_matches: Vec::new(),
             last: 0,
@@ -38,6 +39,7 @@ impl Parser {
                 "a view repeats with `for`: write `for x in xs key=x.id`".into()
             },
             span,
+            related: Vec::new(),
         });
         self.edits.push(Edit::new(span, span, replacement));
     }

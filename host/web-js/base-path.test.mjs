@@ -11,6 +11,7 @@ import { builtFile } from './content-names.mjs';
 import { renderer, sitePages } from './render.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { engineTests } from '../../scripts/coverage.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const engineTest = await engineTests();
 
@@ -19,7 +20,9 @@ const manifest = base => ({ name: 'Mounted', app: { id: 'test.mounted', name: 'M
 const workspace = () => mkdtempSync(resolve(root, 'target/base-path-'));
 const save = (dir, name, text) => writeFileSync(resolve(dir, name), text);
 async function build(dir, args = []) {
-  const child = Bun.spawn([process.execPath, 'host/web-js/build.mjs', dir, '--out', resolve(dir, 'dist'), ...(args.includes('--render') ? [] : ['--render', 'js']), ...args], { cwd: root, stdout: 'pipe', stderr: 'pipe' });
+  const env = { ...process.env };
+  if (args.includes('--production')) delete env.EXACT_UPDATE_TRUST;
+  const child = Bun.spawn([process.execPath, 'host/web-js/build.mjs', dir, '--out', resolve(dir, 'dist'), ...(args.includes('--render') ? [] : ['--render', 'js']), ...args], { cwd: root, env, stdout: 'pipe', stderr: 'pipe' });
   const [status, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   return { status, output: out + err };
 }
@@ -290,7 +293,7 @@ test('unsupported renderers, update bakes and authentication refuse a non-root b
       const made = await build(dir, args); expect(made.status).not.toBe(0); expect(made.output).toContain(message);
     }
     for (const [script, args, message] of [
-      ['host/web/build.mjs', [dir, '--wasm', '--out', resolve(dir, 'wasm')], 'wasm target and native update store require /'],
+      ['host/web/build.mjs', [dir, '--wasm', '--out', resolve(dir, 'dist/wasm')], 'wasm target and native update store require /'],
       ['scripts/deploy.mjs', [dir], 'signed update store require /'],
       ['host/web/dev.mjs', ['--app', dir], 'web/native development loop requires /'],
     ]) {

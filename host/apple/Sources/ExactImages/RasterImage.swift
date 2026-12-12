@@ -81,9 +81,6 @@ package struct RasterMetadata: Equatable, Sendable {
     /// An SVG document (LLP 1011.001): its size is the file's natural size
     /// in CSS pixels, and it is drawn at any size the plan asks.
     var svg = false
-    /// Multi-frame animated raster (GIF, animated WebP, APNG): never waited
-    /// for by a D6 reveal (LLP 1145 D6).
-    var animated = false
     /// The variant when nothing limits it. For an HDR source's SDR rendition
     /// the header's depth is a guess at ImageIO's, which it can't say.
     var variant: UInt32 { deep ? RasterVariant.deep : RasterVariant.own8 }
@@ -123,10 +120,8 @@ package struct RasterMetadata: Equatable, Sendable {
         // prefix of a large WebP (the Bluesky CDN serves every image as one)
         // answers from the header itself.
         if prefix.count < encodedBytes, let (width, height) = webpSize(prefix) {
-            var metadata = try validated(width: width, height: height, orientation: 1,
-                                         encodedBytes: encodedBytes, headerBytes: prefix.count)
-            metadata.animated = webpAnimated(prefix)
-            return metadata
+            return try validated(width: width, height: height, orientation: 1,
+                                 encodedBytes: encodedBytes, headerBytes: prefix.count)
         }
         // A plain 8-bit PNG has no iCCP, cICP, acTL, or non-upright eXIf before
         // IDAT, so it cannot be HDR, oriented, or animated and needs no ImageIO probe.
@@ -163,37 +158,10 @@ package struct RasterMetadata: Equatable, Sendable {
         let hdrSpace = needsColorSpaceHDRCheck(type: type, properties: properties, depth: depth, float: float)
             && (CGImageSourceCreateImageAtIndex(source, 0, nil)?.colorSpace.map(isHDRSpace) ?? false)
         let hdr = hdrSpace || (mayCarryGainMap(type: type) && hasGainMap(source, prefix: prefix))
-        var metadata = try validated(width: width.intValue, height: height.intValue,
+        return try validated(width: width.intValue, height: height.intValue,
             orientation: (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1,
             encodedBytes: encodedBytes, headerBytes: prefix.count, deep: depth > 8 || float, hdr: hdr)
-        metadata.animated = CGImageSourceGetCount(source) > 1 || webpAnimated(prefix) || apngAnimated(prefix)
-        return metadata
     }
-}
-
-private func webpAnimated(_ data: Data) -> Bool {
-    guard data.count >= 21 else { return false }
-    let b = [UInt8](data.prefix(21))
-    return b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46
-        && b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50
-        && b[12] == 0x56 && b[13] == 0x50 && b[14] == 0x38 && b[15] == 0x58
-        && (b[20] & 0x02) != 0
-}
-
-private func apngAnimated(_ data: Data) -> Bool {
-    guard data.count >= 24 else { return false }
-    let sig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-    guard Array(data.prefix(8)) == sig else { return false }
-    var offset = 8
-    while offset + 8 <= data.count {
-        let len = (Int(data[offset]) << 24) | (Int(data[offset + 1]) << 16) | (Int(data[offset + 2]) << 8) | Int(data[offset + 3])
-        let c0 = data[offset + 4], c1 = data[offset + 5], c2 = data[offset + 6], c3 = data[offset + 7]
-        if c0 == 0x61 && c1 == 0x63 && c2 == 0x54 && c3 == 0x4C { return true } // acTL
-        if c0 == 0x49 && c1 == 0x44 && c2 == 0x41 && c3 == 0x54 { return false } // IDAT
-        if len < 0 || offset + 12 + len > data.count { break }
-        offset += 12 + len
-    }
-    return false
 }
 
 /// Whether `source` may carry a PQ or HLG base colour space that requires
@@ -737,6 +705,8 @@ final class RasterImage: ImageBitmap, @unchecked Sendable {
             return documents.draw(els, rect: CGRect(origin: .zero, size: css), width: plan.width, height: plan.height, scale: plan.scale,
                                   transform: transform, fonts: flags & 1 != 0 ? .some(spec["fonts"]) : .none)
         }
+        // Render a scene with text on main. The first show's wait for decodes can hold main, so that wait counts no SVG's
+        // decode (`RasterBackend.decode`, LLP 1011 §4).
         let context = flags & 1 != 0 && !Thread.isMainThread ? DispatchQueue.main.sync(execute: render) : render()
         guard let context else { throw RasterFailure.svg("the picture did not render at \(plan.width)×\(plan.height)") }
         guard let drawn = context.makeImage(), let image = normalized(drawn, plan: plan) else { throw RasterFailure.svg("the picture's storage was not made") }

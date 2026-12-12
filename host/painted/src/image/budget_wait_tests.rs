@@ -198,9 +198,10 @@ fn named_budget_wait_cases() {
     // 9 & 11. Changed box replaces before TooLarge; wide SVG canvas halves past MAX_SIDE.
     let (g, _, mut i, mut k) = setup(1, &[], None);
     ses(&i).set_budget(80 * M);
-    let held = hold(&i, 40 * M);
+    let held = hold(&i, 45 * M);
     ask(&mut i, &mut k, 1..=1, (2048., 2048.), "p11");
     park(&g, &mut i);
+    assert!(waiting(&i, 1));
     ses(&i).set_budget(48 * M);
     drop(held);
     i.ask_canvas("wide.svg".into());
@@ -395,4 +396,298 @@ fn plan_and_decode_plan_match_origin_main_over_the_grid() {
             }
         }
     }
+}
+
+#[test]
+fn budget_downsized_picture_redecodes_sharper_when_pressure_clears() {
+    let (g, _, mut i, mut k) = setup(2, &["a.png"], None);
+    let sp = sizing::plan(h("mid"), (1024., 768.), 28 * M)
+        .unwrap()
+        .pixels;
+    assert!(sp.width < 1024);
+
+    // View 1 pins 4 MiB (`a.png`), leaving 28 MiB unheld; view 2 downsizes `mid`.
+    ask(&mut i, &mut k, 2..=2, (1024., 768.), "mid");
+    assert!(g.next_decode().is_none());
+    i.poll();
+    assert!(deliver(&g));
+    i.poll();
+    assert_eq!(
+        (i.bitmaps[&2].width(), i.bitmaps[&2].height()),
+        (sp.width, sp.height)
+    );
+    assert_eq!(events(&i, "mid"), [(2, None)]);
+
+    // Settled while pressure stays: another poll queues nothing.
+    i.poll();
+    assert!(g.next_decode().is_none());
+
+    // View 1 drops `a.png`; without resizing view 2's box, view 2 upgrades to full size
+    // while keeping its smaller bitmap drawn until the sharper decode lands.
+    ask(&mut i, &mut k, 1..=1, (1024., 1024.), "");
+    assert_eq!(
+        (i.bitmaps[&2].width(), i.bitmaps[&2].height()),
+        (sp.width, sp.height)
+    );
+    assert!(deliver(&g));
+    i.poll();
+    assert_eq!((i.bitmaps[&2].width(), i.bitmaps[&2].height()), (1024, 768));
+    assert_eq!(events(&i, "mid"), [(2, None)]);
+
+    // Settled at full size: no oscillation or extra decodes.
+    i.poll();
+    assert!(g.next_decode().is_none());
+}
+
+#[test]
+fn larger_session_budget_is_shared_by_planning_resize_and_ready_lookup() {
+    let (g, _, mut i, mut k) = setup(3, &[], None);
+    i.backend.session.set_budget(64 * M);
+    assert!(
+        DecodePlan::new(h("mid"), (2048, 1536))
+            .unwrap()
+            .peak_bytes()
+            > SESSION_BYTES
+    );
+
+    // 1. Planning uses the session's 64 MiB budget instead of capping at 32 MiB.
+    ask(&mut i, &mut k, 1..=1, (2048., 1536.), "mid");
+    assert!(deliver(&g));
+    i.poll();
+    assert_eq!(
+        (i.bitmaps[&1].width(), i.bitmaps[&1].height()),
+        (2048, 1536)
+    );
+
+    // 2. `resize_changes_view` shares the 64 MiB budget: growing 1024×768 -> 2048×1536
+    // re-requests at 2048×1536 (and hits view 1's cached decode immediately).
+    ask(&mut i, &mut k, 2..=2, (1024., 768.), "mid");
+    assert!(deliver(&g));
+    i.poll();
+    assert_eq!((i.bitmaps[&2].width(), i.bitmaps[&2].height()), (1024, 768));
+    ask(&mut i, &mut k, 2..=2, (2048., 1536.), "mid");
+    assert!(g.next_decode().is_none());
+    assert_eq!(
+        (i.bitmaps[&2].width(), i.bitmaps[&2].height()),
+        (2048, 1536)
+    );
+
+    // 3. Reveal's ready lookup (`try_accept_ready`) shares the 64 MiB budget and
+    // takes the cached 2048×1536 picture immediately without a new decode.
+    put(&mut k, 3, (2048., 1536.), "mid");
+    i.decode_enabled = false;
+    i.sync_visible(&k, &k.roots(), 1., |_| true);
+    while i.backend.prepare() {}
+    i.poll();
+    assert!(!i.bitmaps.contains_key(&3));
+    i.decode_enabled = true;
+    let (mut landed, mut parts_released, mut reports) = (0, false, Vec::new());
+    i.accept_ready_for_view(3, &mut parts_released, &mut reports, &mut landed);
+    assert_eq!(landed, 1);
+    assert_eq!(
+        (i.bitmaps[&3].width(), i.bitmaps[&3].height()),
+        (2048, 1536)
+    );
+    assert!(g.next_decode().is_none());
+
+    // 4. Growing a 32 MiB session to 64 MiB upgrades a previously capped picture.
+    let (g, _, mut i, mut k) = setup(1, &[], None);
+    ask(&mut i, &mut k, 1..=1, (2048., 1536.), "mid");
+    assert!(deliver(&g));
+    i.poll();
+    assert_eq!((i.bitmaps[&1].width(), i.bitmaps[&1].height()), (1024, 768));
+    i.backend.session.set_budget(64 * M);
+    i.poll();
+    assert!(deliver(&g));
+    i.poll();
+    assert_eq!(
+        (i.bitmaps[&1].width(), i.bitmaps[&1].height()),
+        (2048, 1536)
+    );
+}
+
+#[test]
+fn detached_renderer_bitmap_bytes_do_not_downsize_waiter_before_next_paint() {
+    // Budget 32 MiB: view 2 holds an 8 MiB cached picture (`c.png`), view 3 holds a
+    // 4 MiB detached picture (`b.png`) retained by the renderer until the next paint.
+    let wide = encoded(2048, 1024, [7, 8, 9, 255]);
+    let (g, mut k) = (Gate::new(), kernel(3));
+    let w = workers::Workers::isolated(g.clone());
+    let get = move |name: &str| {
+        if name == "c.png" {
+            Ok(Some(wide.clone()))
+        } else {
+            Ok(pool().get(name).cloned())
+        }
+    };
+    let mut i = Images::make(
+        Assets::selected(PathBuf::new(), Arc::new(get)),
+        Backend::for_workers_local(&w),
+    );
+    put(&mut k, 2, (2048., 1024.), "c.png");
+    put(&mut k, 3, (1024., 1024.), "b.png");
+    i.sync_visible(&k, &k.roots(), 1., |_| true);
+    while i.backend.prepare() || deliver(&g) {
+        i.poll();
+    }
+    assert_eq!(i.stats().pinned_bytes, 12 * M);
+    i.backend.forget_source(i.generation, "b.png");
+    let renderer_held = i.bitmaps[&3].clone();
+
+    // All three ask for `mid` at 1024×768 (30.5 MiB peak; 256×192 fits in 28 MiB).
+    // Releasing both view 3 (retiring 4 MiB) and view 2 (freed 8 MiB) leaves
+    // `unheld = 28 MiB` until the scheduled paint drops `renderer_held`.
+    ask(&mut i, &mut k, 1..=3, (1024., 768.), "mid");
+    assert!(g.next_decode().is_none());
+    i.poll();
+    assert_eq!(i.stats().pinned_bytes, 0);
+    assert_eq!(i.stats().retiring_bytes, 4 * M);
+    assert_eq!(i.backend.session.unheld_bytes(), 28 * M);
+
+    // Even after `posters_changed` is drained and another poll runs before paint,
+    // view 1 keeps its full 1024×768 request rather than downsizing to 256×192.
+    i.posters_changed.clear();
+    i.poll();
+    assert!(waiting(&i, 1));
+    assert_eq!(
+        i.views[&1].request.unwrap().1,
+        PixelSize {
+            width: 1024,
+            height: 768,
+        }
+    );
+    assert!(g.next_decode().is_none());
+
+    // Scheduled paint drops the old scene's bitmap and submits the frame; full
+    // 1024×768 now decodes without downsizing.
+    drop(renderer_held);
+    i.frame_submitted();
+    assert!(deliver(&g));
+    i.poll();
+    assert_eq!((i.bitmaps[&1].width(), i.bitmaps[&1].height()), (1024, 768));
+
+    // Safety valve: if `frame_submitted` runs while an external clone outlives the
+    // paint, subsequent polls stop crediting it and adapt to the actual budget.
+    let (g, mut k) = (Gate::new(), kernel(3));
+    let w = workers::Workers::isolated(g.clone());
+    let wide2 = encoded(2048, 1024, [7, 8, 9, 255]);
+    let get2 = move |name: &str| {
+        if name == "c.png" {
+            Ok(Some(wide2.clone()))
+        } else {
+            Ok(pool().get(name).cloned())
+        }
+    };
+    let mut i = Images::make(
+        Assets::selected(PathBuf::new(), Arc::new(get2)),
+        Backend::for_workers_local(&w),
+    );
+    put(&mut k, 2, (2048., 1024.), "c.png");
+    put(&mut k, 3, (1024., 1024.), "b.png");
+    i.sync_visible(&k, &k.roots(), 1., |_| true);
+    while i.backend.prepare() || deliver(&g) {
+        i.poll();
+    }
+    i.backend.forget_source(i.generation, "b.png");
+    let _leaked = i.bitmaps[&3].clone();
+    ask(&mut i, &mut k, 1..=3, (1024., 768.), "mid");
+    assert!(g.next_decode().is_none());
+    i.poll();
+    i.frame_submitted();
+    i.poll();
+    assert!(deliver(&g));
+    i.poll();
+    let sp = sizing::plan(h("mid"), (1024., 768.), 28 * M)
+        .unwrap()
+        .pixels;
+    assert_eq!(
+        (i.bitmaps[&1].width(), i.bitmaps[&1].height()),
+        (sp.width, sp.height)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_second_view_reuses_resident_streamed_thumbnail_before_waiting() {
+    // 3-component 8000×6000 27 MiB baseline JPEG: DCT at 256×192 peaks ~30.4 MiB
+    // (> 29 MiB), streamed peaks ~28.25 MiB (<= 29 MiB).
+    let mut j = b"\xff\xd8\xff\xc0\0\x11\x08\x17\x70\x1f\x40\x03\x01\x22\0\x02\x11\x01\x03\x11\x01\xff\xda\0\x0c\x03\x01\0\x02\x11\x03\x11\0\x3f\0".to_vec();
+    j.resize((27 * M) as usize, 0);
+    let jpeg: Arc<[u8]> = j.into();
+    let header = png_decode::inspect(&mut Cursor::new(&jpeg), jpeg.len() as u64).unwrap();
+    let preferred = DecodePlan::new(header, (256, 192)).unwrap();
+    let streamed = preferred.streamed().unwrap();
+    assert_eq!(preferred.storage(), variant::SRGB8);
+    assert_eq!(streamed.storage(), variant::WIC_STREAMED_SRGB8);
+    assert!(preferred.peak_bytes() > 29 * M && preferred.peak_bytes() <= SESSION_BYTES);
+    assert!(streamed.peak_bytes() <= 29 * M);
+
+    let (g, _, mut i, mut k) = setup(2, &[], Some(jpeg.clone()));
+    let _h1 = i
+        .backend
+        .session
+        .reserve_allocation(3 * M)
+        .unwrap()
+        .commit(3 * M)
+        .unwrap();
+    ask(&mut i, &mut k, 1..=1, (200., 150.), "big.jpg");
+    assert!(g.next_decode().is_none());
+    i.poll();
+    assert!(deliver(&g));
+    i.poll();
+    assert_eq!((i.bitmaps[&1].width(), i.bitmaps[&1].height()), (256, 192));
+    assert_eq!(
+        i.views[&1].requested_demand.unwrap().key.variant,
+        variant::WIC_STREAMED_SRGB8
+    );
+
+    // Pin 2 MiB more: unheld (~26.8 MiB) cannot admit a fresh streamed decode, yet
+    // view 2 takes the already-resident streamed thumbnail without waiting.
+    let _h2 = i
+        .backend
+        .session
+        .reserve_allocation(2 * M)
+        .unwrap()
+        .commit(2 * M)
+        .unwrap();
+    assert!(i.backend.session.unheld_bytes() < streamed.peak_bytes());
+    ask(&mut i, &mut k, 2..=2, (200., 150.), "big.jpg");
+    assert!(!waiting(&i, 2));
+    assert!(g.next_decode().is_none());
+    assert_eq!((i.bitmaps[&2].width(), i.bitmaps[&2].height()), (256, 192));
+    assert_eq!(
+        i.views[&2].requested_demand.unwrap().key.variant,
+        variant::WIC_STREAMED_SRGB8
+    );
+    assert_eq!(events(&i, "big.jpg"), [(1, None), (2, None)]);
+
+    // Staggered case: view 2 parks under DCT while view 1 is still decoding streamed,
+    // then takes the resident streamed thumbnail once view 1's decode lands.
+    let (g, _, mut i, mut k) = setup(2, &[], Some(jpeg));
+    let _h1 = i
+        .backend
+        .session
+        .reserve_allocation(3 * M)
+        .unwrap()
+        .commit(3 * M)
+        .unwrap();
+    ask(&mut i, &mut k, 1..=1, (200., 150.), "big.jpg");
+    i.poll(); // view 1 now queued as streamed
+    let _h2 = i
+        .backend
+        .session
+        .reserve_allocation(2 * M)
+        .unwrap()
+        .commit(2 * M)
+        .unwrap();
+    ask(&mut i, &mut k, 2..=2, (200., 150.), "big.jpg");
+    assert!(waiting(&i, 2));
+    assert!(deliver(&g)); // completes view 1's streamed decode
+    i.poll();
+    assert!(!waiting(&i, 2));
+    assert_eq!((i.bitmaps[&2].width(), i.bitmaps[&2].height()), (256, 192));
+    assert_eq!(
+        i.views[&2].requested_demand.unwrap().key.variant,
+        variant::WIC_STREAMED_SRGB8
+    );
 }

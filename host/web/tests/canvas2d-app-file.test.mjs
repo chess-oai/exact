@@ -135,3 +135,99 @@ for (const target of ['js', 'wasm']) test(`${target}: a 2D canvas draws an app:/
     expect(second).toEqual({ pixel: [0, 0, 255, 255], fresh: true, revoked: true, inflight: 0 });
   } finally { await browser.close(); server.stop(true); }
 }, 30000);
+
+test('a retained CanvasPattern repaints with the new picture after its app:/ file is replaced', async () => {
+  const server = serve(), browser = await suiteBrowser();
+  try {
+    const page = await browser.newPage({ deviceScaleFactor: 1 });
+    await page.goto(`${server.url}?agent=1&storage=canvas-pattern-replace`);
+    await page.evaluate(async () => {
+      const appId = 'canvas-pattern-replace', path = 'app:/tmp/shots/tile.png';
+      globalThis.exact = { compat: { inputs: { app: appId } } };
+      const { storageKey } = await import('/storage-environment.js');
+      const { createFileStore } = await import('/storage-fs.js');
+      const { packageFiles } = await import('/package-session.js');
+      const store = createFileStore(storageKey(appId)), files = packageFiles(async () => store);
+      globalThis.put = async color => {
+        const picture = new OffscreenCanvas(4, 4), ctx = picture.getContext('2d');
+        ctx.fillStyle = color; ctx.fillRect(0, 0, 4, 4);
+        await files.putAll([{ path, blob: await picture.convertToBlob({ type: 'image/png' }) }]);
+      };
+      await put('rgb(255, 0, 0)');
+
+      const el = document.createElement('div'), surface = document.createElement('canvas');
+      el.dataset.view = '1'; el.dataset.bitmapWidth = '20'; el.dataset.bitmapHeight = '20';
+      el.style.cssText = 'position:relative;width:20px;height:20px';
+      surface.dataset.surface = ''; surface.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
+      el.append(surface); document.getElementById('exact-root').append(el);
+      const encode = records => {
+        const bytes = new Uint8Array(8 + records.reduce((n, [, k]) => n + 8 + k.length * 8, 0)), v = new DataView(bytes.buffer);
+        v.setUint32(0, 0x44324345, true); v.setUint32(4, 1, true);
+        let at = 8;
+        for (const [code, k] of records) {
+          v.setUint32(at, code, true); v.setUint32(at + 4, k.length, true); at += 8;
+          for (const n of k) { v.setFloat64(at, n, true); at += 8; }
+        }
+        return bytes;
+      };
+      const { pieces, views } = await import('/canvas2d-wasm.js');
+      views.set(1, el);
+      const memory = { buffer: new ArrayBuffer(8) };
+      let payload = '', seq = 1, answers = [], heard = () => {};
+      const send = records => {
+        const bytes = encode(records);
+        memory.buffer = bytes.buffer;
+        pieces.canvas2d({ id: 1, lifetime: 1, generation: 0, seq: seq++, lists: [[0, bytes.length]] });
+      };
+      globalThis.answer = async n => { while (answers.length < n) await new Promise(r => { heard = r; }); return answers[n - 1]; };
+      globalThis.pixel = () => Array.from(el.querySelector('canvas').getContext('2d').getImageData(10, 10, 1, 1).data);
+      globalThis.replay = send;
+      exact.send = () => {};
+      exact.writeIn = text => { payload = text; return 0; };
+      exact.wasm = {
+        memory, exact_canvas_fonts: () => 0,
+        exact_canvas_geometry() {
+          pieces.canvas2d({ id: 1, fresh: true, lifetime: 1, generation: 0, w: 20, h: 20, scale: 1, stretch: true, lists: [] });
+          pieces.canvas2d({ images: [path] });
+          return 0;
+        },
+        exact_canvas_image() {
+          const a = payload.split('\0');
+          if (a[3] === '1') {
+            // First decode defines the pattern and sets fillStyle; later decodes only fill using the retained pattern.
+            if (answers.length === 0) {
+              send([
+                [70, [1, ...Array.from(path, c => c.codePointAt(0))]],
+                [34, [2, 1, 0]],
+                [35, [2, 1, 0, 0, 1, 0, 0]],
+                [36, [2]],
+                [53, [0, 0, 20, 20]],
+              ]);
+            } else {
+              send([[53, [0, 0, 20, 20]]]);
+            }
+          }
+          answers.push(a); heard();
+          return 0;
+        },
+      };
+      pieces.canvas2d({ id: 1, watch: true });
+    });
+    await page.evaluate(() => answer(1));
+    expect(await page.evaluate(() => pixel())).toEqual([255, 0, 0, 255]);
+    // Replace the file and repaint with ONLY fillRect (no op 34/36).
+    await page.evaluate(async () => { await put('rgb(0, 0, 255)'); await answer(2); });
+    expect(await page.evaluate(() => pixel())).toEqual([0, 0, 255, 255]);
+    // Save over fillPattern with a color, restore after replacing the file again, and verify restored pattern refreshes too.
+    await page.evaluate(async () => {
+      replay([[1, []], [10, [0, 128, 0, 1]], [53, [0, 0, 20, 20]]]);
+    });
+    expect(await page.evaluate(() => pixel())).toEqual([0, 128, 0, 255]);
+    await page.evaluate(async () => {
+      await put('rgb(255, 255, 0)');
+      await answer(3);
+      replay([[2, []], [53, [0, 0, 20, 20]]]);
+    });
+    expect(await page.evaluate(() => pixel())).toEqual([255, 255, 0, 255]);
+  } finally { await browser.close(); server.stop(true); }
+}, 30000);

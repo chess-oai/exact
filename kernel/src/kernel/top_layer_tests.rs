@@ -796,3 +796,258 @@ fn modal_dialog_centers_in_top_layer_and_observes_session_band_overlap() {
     assert_eq!(k.top_layer_origin(2, (390.0, 844.0)).unwrap().1, 0.0);
     assert_eq!(k.observation(2).unwrap()[0], Some(47.0));
 }
+
+#[test]
+fn modal_dialog_implied_block_shrinks_above_docked_session_keyboard_under_resizes_content() {
+    use crate::{Keyboard, KeyboardPolicy};
+
+    let mut k = Kernel::with_monospace();
+    let ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        },
+        Op::CreateView {
+            id: 2,
+            node_type: NodeType::View,
+        },
+        Op::CreateView {
+            id: 3,
+            node_type: NodeType::View,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: PropId::SemanticTag,
+            value: "dialog".into(),
+        },
+        Op::SetProp {
+            id: 3,
+            prop: PropId::SemanticTag,
+            value: "dialog".into(),
+        },
+        Op::SetProp {
+            id: 3,
+            prop: PropId::Popover,
+            value: "auto".into(),
+        },
+        style(
+            1,
+            &[(StyleId::Width, n(390.0)), (StyleId::Height, n(844.0))],
+        ),
+        style(
+            2,
+            &[
+                (StyleId::Width, StyleValue::Percent(100.0)),
+                (StyleId::Height, StyleValue::Percent(100.0)),
+                (StyleId::MaxWidth, StyleValue::Percent(100.0)),
+                (StyleId::MaxHeight, StyleValue::Percent(100.0)),
+                (
+                    StyleId::PaddingLeft,
+                    t("var(--exact-safe-area-inset-top, 0px)"),
+                ),
+            ],
+        ),
+        style(
+            3,
+            &[
+                (StyleId::Width, StyleValue::Percent(100.0)),
+                (StyleId::Height, StyleValue::Percent(100.0)),
+            ],
+        ),
+        Op::SetChildren {
+            id: 1,
+            children: vec![2, 3],
+        },
+        Op::AttachRoot { id: 1 },
+    ];
+    k.apply(0, 1, &ops).unwrap();
+    k.set_viewport_basis(390.0, 844.0).unwrap();
+    k.measure_dialog(2, true);
+    k.measure_dialog(3, true);
+    k.set_session_band([47.0, 0.0, 34.0, 0.0]).unwrap();
+    k.set_keyboard_policy(Some(KeyboardPolicy::ResizesContent));
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+
+    // No keyboard: full viewport height, observing both top and bottom safe areas.
+    assert_eq!(frame(&k, 2).height, 844.0);
+    assert_eq!(k.top_layer_origin(2, (390.0, 844.0)), Some((0.0, 0.0)));
+    assert_eq!(
+        k.observation(2).unwrap(),
+        [Some(47.0), Some(0.0), Some(34.0), Some(0.0)]
+    );
+
+    // Docked session keyboard on an unshrunk viewport (iOS with navigation root or open dialog):
+    // modal dialog shrinks above the keyboard, keeps top safe area, clears bottom home indicator;
+    // popover dialog is unaffected.
+    let docked = Keyboard {
+        frame: [0.0, 544.0, 390.0, 300.0],
+        docked: true,
+    };
+    assert!(k.set_session_keyboard(Some(docked)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(
+        k.host_block(2).map(|b| (b.width, b.height)),
+        Some((BlockAxis::Fit(390.0), BlockAxis::Fit(544.0)))
+    );
+    assert_eq!(frame(&k, 2).height, 544.0);
+    assert_eq!(k.top_layer_origin(2, (390.0, 844.0)), Some((0.0, 0.0)));
+    assert_eq!(
+        k.observation(2).unwrap(),
+        [Some(47.0), Some(0.0), Some(0.0), Some(0.0)]
+    );
+    assert_eq!(frame(&k, 3).height, 844.0, "popover dialog is unaffected");
+
+    // Undocked (floating) keyboard does not shrink the dialog.
+    let undocked = Keyboard {
+        frame: [40.0, 500.0, 310.0, 260.0],
+        docked: false,
+    };
+    assert!(k.set_session_keyboard(Some(undocked)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+
+    // Restored docked keyboard + policy switch to overlays-content / resizes-visual leaves full height.
+    assert!(k.set_session_keyboard(Some(docked)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 544.0);
+    for policy in [
+        KeyboardPolicy::OverlaysContent,
+        KeyboardPolicy::ResizesVisual,
+    ] {
+        assert!(k.set_keyboard_policy(Some(policy)));
+        k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+        assert_eq!(frame(&k, 2).height, 844.0);
+        assert!(k.set_keyboard_policy(Some(KeyboardPolicy::ResizesContent)));
+        k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+        assert_eq!(frame(&k, 2).height, 544.0);
+    }
+
+    // Opting out of keyboard avoidance keeps full height under resizes-content.
+    k.apply(
+        0,
+        2,
+        &[style(2, &[(StyleId::SafeAreaIgnore, t("keyboard"))])],
+    )
+    .unwrap();
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+    k.apply(0, 3, &[style(2, &[(StyleId::SafeAreaIgnore, t("none"))])])
+        .unwrap();
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 544.0);
+
+    // Already-shrunk viewport (Android window.rs): keyboard lies at viewport bottom, zero overlap,
+    // so the dialog does not double-shrink.
+    let android_keys = Keyboard {
+        frame: [0.0, 544.0, 390.0, 300.0],
+        docked: true,
+    };
+    k.set_viewport_basis(390.0, 544.0).unwrap();
+    let _ = k.set_session_keyboard(Some(android_keys)).unwrap();
+    k.compute_layout(1, Offer::definite(390.0, 544.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 544.0);
+
+    // Restoring unshrunk viewport and dismissing keyboard restores full height and bottom safe area.
+    k.set_viewport_basis(390.0, 844.0).unwrap();
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 544.0);
+    assert!(k.set_session_keyboard(None).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+    assert_eq!(
+        k.observation(2).unwrap(),
+        [Some(47.0), Some(0.0), Some(34.0), Some(0.0)]
+    );
+
+    // Explicit host block (sheet dialog) takes precedence and owes no spurious layout on keyboard change.
+    let sheet = HostBlock {
+        tactic: Default::default(),
+        width: BlockAxis::Is(390.0),
+        height: BlockAxis::Fit(420.0),
+    };
+    k.set_host_block(2, Some(sheet)).unwrap();
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 420.0);
+    assert!(!k.set_session_keyboard(Some(docked)).unwrap());
+    assert_eq!(k.host_block(2), Some(sheet));
+}
+
+#[test]
+fn modal_dialog_ignores_empty_docked_session_keyboard_frames() {
+    use crate::{Keyboard, KeyboardPolicy};
+
+    let mut k = Kernel::with_monospace();
+    let ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        },
+        Op::CreateView {
+            id: 2,
+            node_type: NodeType::View,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: PropId::SemanticTag,
+            value: "dialog".into(),
+        },
+        style(
+            1,
+            &[(StyleId::Width, n(390.0)), (StyleId::Height, n(844.0))],
+        ),
+        style(
+            2,
+            &[
+                (StyleId::Width, StyleValue::Percent(100.0)),
+                (StyleId::Height, StyleValue::Percent(100.0)),
+                (StyleId::MaxWidth, StyleValue::Percent(100.0)),
+                (StyleId::MaxHeight, StyleValue::Percent(100.0)),
+            ],
+        ),
+        Op::SetChildren {
+            id: 1,
+            children: vec![2],
+        },
+        Op::AttachRoot { id: 1 },
+    ];
+    k.apply(0, 1, &ops).unwrap();
+    k.set_viewport_basis(390.0, 844.0).unwrap();
+    k.measure_dialog(2, true);
+    k.set_keyboard_policy(Some(KeyboardPolicy::ResizesContent));
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+    assert_eq!(k.top_layer_origin(2, (390.0, 844.0)), Some((0.0, 0.0)));
+
+    // Zero-height and zero-width docked keyboard frames inside the viewport have zero area
+    // and must not shrink modal dialogs.
+    let zero_height = Keyboard {
+        frame: [0.0, 544.0, 390.0, 0.0],
+        docked: true,
+    };
+    assert!(!k.set_session_keyboard(Some(zero_height)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+    assert_eq!(k.top_layer_origin(2, (390.0, 844.0)), Some((0.0, 0.0)));
+
+    let zero_width = Keyboard {
+        frame: [100.0, 544.0, 0.0, 300.0],
+        docked: true,
+    };
+    assert!(!k.set_session_keyboard(Some(zero_width)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+    assert_eq!(k.top_layer_origin(2, (390.0, 844.0)), Some((0.0, 0.0)));
+
+    // Collapsing from a real docked keyboard to a zero-height frame restores full height.
+    let docked = Keyboard {
+        frame: [0.0, 544.0, 390.0, 300.0],
+        docked: true,
+    };
+    assert!(k.set_session_keyboard(Some(docked)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 544.0);
+
+    assert!(k.set_session_keyboard(Some(zero_height)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+}

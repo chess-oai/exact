@@ -1,0 +1,35 @@
+// A tab bar's items from the authored tabs: a text tab keeps its title, an
+// image-only tab named by `aria-label` draws no title (its glyph centres and
+// the item speaks the name), a text-only tab named by `aria-label` still draws
+// the name, and a bundled raster that says multicolor keeps its own colours
+// instead of the bar's tint. The last tab is the search tab, so on iOS 18 a
+// phone builds the bar from `UITab`s (LLP 1141.002 D2).
+routes nav
+  tab home "/"
+  tab agent "/agent"
+  tab photo "/photo"
+  tab notes "/notes"
+  tab find "/find"
+
+component TabFaces
+  action pick(name: string)
+    nav = select(nav, name)
+  view
+    main navigationKey=`${top(nav).id}` testId="app" width="100%" height="100%" display="flex" flex-direction="column"
+      column flex=1 min-height=0 position="relative"
+        for t in nav.tabs key=t.name
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0
+            for e in t.stack key=e.id
+              column navigationKey=`${e.id}` testId=`route-${e.name}` position="absolute" inset=0
+                text e.name
+      row role="tablist" testId="tabs"
+        button role="tab" aria-controls="panel-home" aria-selected=(nav.tab == "home") press=pick("home") testId="tab-home" flex=1
+          image "symbol:home"
+          text "Home"
+        button role="tab" aria-controls="panel-agent" aria-selected=(nav.tab == "agent") press=pick("agent") testId="tab-agent" flex=1 aria-label="Agent"
+          image "symbol:person"
+        button role="tab" aria-controls="panel-photo" aria-selected=(nav.tab == "photo") press=pick("photo") testId="tab-photo" flex=1 aria-label="Photo"
+          image "assets/tab-icon.png" -exact-symbol-rendering="multicolor"
+        button role="tab" aria-controls="panel-notes" aria-selected=(nav.tab == "notes") press=pick("notes") testId="tab-notes" flex=1 aria-label="Notes"
+        button role="tab" rel="search" aria-controls="panel-find" aria-selected=(nav.tab == "find") press=pick("find") testId="tab-find" flex=1 aria-label="Search"
+          image "symbol:search"

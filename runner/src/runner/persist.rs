@@ -184,7 +184,7 @@ impl<D: DataSource> Runner<D> {
                 let value = self.restore_persisted(i, self.persist_initial[&i].clone(), false);
                 any |= !crate::compare::equivalent(&value, &self.slots[i]);
                 self.slots[i] = value;
-                self.settled = None;
+                self.replace_settled(None);
             }
         }
         any

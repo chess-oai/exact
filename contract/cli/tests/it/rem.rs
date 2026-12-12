@@ -319,10 +319,79 @@ fn translate_and_active_translate_resolve_rem_and_calc_against_root() {
     r.act("reset", vec![]).unwrap();
     assert_eq!(node(&r, "thumb").style.translate, Vec2 { x: 20.0, y: 0.0 });
 
+    // Viewport units in `translate` and `:active translate` compile and retain viewport length specs.
+    let vp_plan = contract::compile(
+        r#"component App
+  state open = false
+  action toggle
+    open = not open
+  view
+    main
+      view testId="card" press=toggle translate=(open ? "0 calc(50svh - 25%)" : "5vw 50vh")
+        :active
+          translate = "5vw calc(10dvh + 25%)"
+      view testId="mixed" translate="1rem 50vh 2rem"
+"#,
+    )
+    .unwrap();
+    let mut vp_runner = Runner::boot(
+        vp_plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    vp_runner
+        .kernel_mut()
+        .set_viewport_basis(400.0, 200.0)
+        .unwrap();
+    assert_eq!(
+        node(&vp_runner, "card").style.translate,
+        Vec2 { x: 20.0, y: 100.0 }
+    );
+    assert_eq!(
+        node(&vp_runner, "card").style.press_translate,
+        Vec2 { x: 20.0, y: 20.0 }
+    );
+    assert_eq!(
+        node(&vp_runner, "card").style.press_translate_percent,
+        Vec2 { x: 0.0, y: 25.0 }
+    );
+    assert_eq!(
+        node(&vp_runner, "mixed").style.translate,
+        Vec2 { x: 16.0, y: 100.0 }
+    );
+    assert_eq!(node(&vp_runner, "mixed").style.translate_z, 32.0);
+    vp_runner
+        .kernel_mut()
+        .set_viewport_basis(800.0, 600.0)
+        .unwrap();
+    assert_eq!(
+        node(&vp_runner, "card").style.translate,
+        Vec2 { x: 40.0, y: 300.0 }
+    );
+    assert_eq!(
+        node(&vp_runner, "card").style.press_translate,
+        Vec2 { x: 40.0, y: 60.0 }
+    );
+    vp_runner.act("toggle", vec![]).unwrap();
+    assert_eq!(
+        node(&vp_runner, "card").style.translate,
+        Vec2 { x: 0.0, y: 300.0 }
+    );
+    assert_eq!(
+        node(&vp_runner, "card").style.translate_percent,
+        Vec2 { x: 0.0, y: -25.0 }
+    );
+
     // Refused forms stay refused with clear diagnostics.
     for (bad, needle) in [
         ("translate=\"1em 0px\"", "lower-attr-value"),
-        ("translate=\"50vw 0px\"", "lower-attr-value"),
+        ("translate=\"50cqw 0px\"", "lower-attr-value"),
+        ("translate=\"calc(50vh - 12px) 0px\"", "lower-attr-value"),
+        ("translate=\"calc(10vw + 20vh) 0px\"", "lower-attr-value"),
+        ("translate=\"0 0 50vh\"", "lower-attr-value"),
         ("translate=\"0 0 calc(10% + 1rem)\"", "lower-attr-value"),
     ] {
         let src = format!("component App\n  view\n    view {bad}\n");

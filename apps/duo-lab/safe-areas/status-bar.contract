@@ -17,7 +17,7 @@ component StatusBarScreen
       scroll flex=1 min-height=0 testId="status-bar-scroll"
         column padding=16 gap=8
           text "Hide the status bar, then show it again. The band's top changes by the status bar's height, and the route's content root follows it in the same commit, so the content moves once."
-          button press=toggle testId="status-bar-toggle"
+          button press=toggle buttonStyle=(hidden ? "filled" : "tinted") aria-pressed=hidden align-self="flex-start" testId="status-bar-toggle"
             text (hidden ? "Show the status bar" : "Hide the status bar")
           Reading(id="status-bar-state", label="Status bar", value=(hidden ? "hidden" : "shown"))
           ContentRoot(id="status-bar-root", name="status-bar")

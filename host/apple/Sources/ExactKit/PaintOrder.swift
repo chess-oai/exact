@@ -8,6 +8,10 @@ import UIKit
 package typealias PaintView = UIView
 #endif
 
+protocol BoxDecorationHost: AnyObject {
+    func syncBoxDecorationDepth(_ z: CGFloat)
+}
+
 private var paintRanksKey: UInt8 = 0
 private var paintForegroundKey: UInt8 = 0
 private var paintUnderlayKey: UInt8 = 0
@@ -15,6 +19,9 @@ private final class DensePaintRanks {
     var positions: [Int64: CGFloat] = [0: 0]
     /// The highest depth a child was placed at.
     var top: CGFloat = 0
+    /// Depth applied to this container's own box decoration layers when a
+    /// negatively ranked authored child sits above them (CSS 2.1 Appendix E).
+    var boxDecorationZ: CGFloat = 0
     /// The one child's layer, left at depth 0 though its rank's is above it (`alone`)
     weak var alone: CALayer?
     static func existing(_ parent: PaintView) -> DensePaintRanks? {
@@ -115,6 +122,7 @@ extension NodeView {
         refreshPaintOrder()
         #if os(macOS)
         followShadowStand() // a backdrop's shadow moves, or leaves, with it
+        followBackdropStand()
         #endif
     }
 
@@ -128,9 +136,7 @@ extension NodeView {
     }
 
     fileprivate static func rankChildren(of parent: PaintView) {
-        #if os(iOS) || os(tvOS)
         if let holder = parent as? FixedHolder { holder.onChildrenChanged?() }
-        #endif
         let all = parent.subviews
         if DensePaintRanks.existing(parent) == nil {
             var allZero = true
@@ -139,14 +145,13 @@ extension NodeView {
             let shadowActive = Shadow.active != nil
             #endif
             for child in all {
-                guard child is NodeView || child is FlightClip || child.paintForeground else { continue }
+                let node = child as? NodeView
+                guard node != nil || child is FlightClip || child.paintForeground else { continue }
                 if child.siblingPaintRank != 0 { allZero = false; break }
-                let probe = child as? ZeroRankProbe
-                if probe?.zeroRankBlocked == true { allZero = false; break }
                 #if os(macOS)
-                if (child.layer?.zPosition ?? 0) != 0 || probe?.zeroRankNeedsReset == true { needsReset = true }
+                if (child.layer?.zPosition ?? 0) != 0 || node?.zeroRankNeedsReset == true { needsReset = true }
                 #else
-                if shadowActive || child.layer.zPosition != 0 || probe?.zeroRankNeedsReset == true { needsReset = true }
+                if shadowActive || child.layer.zPosition != 0 || node?.zeroRankNeedsReset == true { needsReset = true }
                 #endif
             }
             if allZero {
@@ -189,7 +194,12 @@ extension NodeView {
         // place — the routes' place in the tree (`placeOwner`) — orders it,
         // as CSS paints positioned siblings in tree order.
         #if os(macOS)
-        let depths = children.map { position($0.siblingPaintRank)! }
+        let depths = children.map { (child: PaintView) -> CGFloat in
+            let own = position(child.siblingPaintRank)!
+            // Place a qualifying fixed holder just past its plane so ties (plane 1 vs rank 1) win without reordering subviews.
+            if child is FixedHolder { return own + 0.00095 }
+            return own
+        }
         #else
         // A child beside the routes can clear the native navigation view, whose box extends beyond them.
         // Its peers at the navigation rank already in front of that view share the top of the same step.
@@ -223,11 +233,16 @@ extension NodeView {
         dense?.alone = alone ? children[0].layer : nil
         #endif
         var top: CGFloat = 0
+        var minAuthored: CGFloat = 0
         for (child, z) in zip(children, depths) {
             child.setPaintPosition(z)
             top = max(top, z)
+            if child.paintPlane != Int64.min { minAuthored = min(minAuthored, z) }
         }
         dense?.top = top
+        let boxZ: CGFloat = minAuthored < 0 ? minAuthored - 0.0005 : 0
+        dense?.boxDecorationZ = boxZ
+        (parent as? any BoxDecorationHost)?.syncBoxDecorationDepth(boxZ)
         if let under = parent.paintUnderlay {
             let z = min(0, depths.min() ?? 0) - 0.001
             if under.zPosition != z { under.zPosition = z }
@@ -304,6 +319,10 @@ extension PaintView {
     }
     #endif
 
+    /// Depth for this container's own box decoration layers: 0 unless a
+    /// negatively ranked authored child requires them beneath it.
+    var boxDecorationDepth: CGFloat { DensePaintRanks.existing(self)?.boxDecorationZ ?? 0 }
+
     /// A layer of this container's own that lies under every child, a negatively ranked one included, as
     /// column rules lie just above their container's border (`layoutColumnRules`). It joins a step under
     /// the origin, where the children of a container with no table of ranks all are: their ranking places
@@ -346,6 +365,9 @@ extension PaintView {
     package func setPaintBehind() { setPaintPlane(Int64.min) }
 
     func setPaintPlane(_ plane: Int64?) {
+        #if os(macOS)
+        if plane != nil { wantsLayer = true }
+        #endif
         objc_setAssociatedObject(self, &paintForegroundKey, plane, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         // A view leaving the plane leaves the ranking too: back to the origin.
         if plane == nil, !(self is NodeView) { setPaintPosition(0) }
@@ -361,15 +383,21 @@ extension PaintView {
         if layer.zPosition != value { layer.zPosition = value }
         Shadow.active?.rank(layer, value)
         #endif
-        if let picture = (self as? NodeView)?.boxFilter?.picture {
-            if picture.zPosition != value { picture.zPosition = value }
-            #if os(iOS) || os(tvOS)
-            Shadow.active?.rank(picture, value)
+        if let node = self as? NodeView {
+            if let picture = node.boxFilter?.picture {
+                #if os(macOS)
+                let z = picture.superlayer === layer || (picture.superlayer == nil && node.frameHolder != nil) ? 0 : value
+                if picture.zPosition != z { picture.zPosition = z }
+                #else
+                if picture.zPosition != value { picture.zPosition = value }
+                Shadow.active?.rank(picture, value)
+                #endif
+            }
+            #if os(macOS)
+            if let stand = node.shadowStand, stand.zPosition != value { stand.zPosition = value }
+            if let stand = node.backdropStand, stand.zPosition != value { stand.zPosition = value }
             #endif
         }
-        #if os(macOS)
-        if let stand = (self as? NodeView)?.shadowStand, stand.zPosition != value { stand.zPosition = value }
-        #endif
     }
 }
 
@@ -441,19 +469,20 @@ final class FlatHit {
     let frames: [CGRect]
     init(owner: NodeView, frames: [CGRect]) { self.owner = owner; self.frames = frames }
 }
-protocol FlatHitLayer: CALayer {
-    var flatHitValue: FlatHit? { get set }
-}
-final class FlatLeafLayer: CALayer, FlatHitLayer {
+final class FlatLeafLayer: CALayer {
     var flatHitValue: FlatHit?
 }
-final class FlatRunLayer: CAShapeLayer, FlatHitLayer {
+final class FlatRunLayer: CAShapeLayer {
     var flatHitValue: FlatHit?
 }
 extension CALayer {
+    // Casts to the two classes: a cast to a protocol looks up each layer class's conformance, which a hit test over a
+    // screen of new layers pays in milliseconds
     var flatHit: FlatHit? {
-        get { (self as? FlatHitLayer)?.flatHitValue }
-        set { (self as? FlatHitLayer)?.flatHitValue = newValue }
+        get { (self as? FlatLeafLayer)?.flatHitValue ?? (self as? FlatRunLayer)?.flatHitValue }
+        set {
+            if let leaf = self as? FlatLeafLayer { leaf.flatHitValue = newValue } else if let run = self as? FlatRunLayer { run.flatHitValue = newValue }
+        }
     }
 }
 
@@ -468,7 +497,7 @@ extension NodeView {
             return view.hitTest(holder.convert(point, to: view), with: event)
         }
         let layoutHits = LayoutHits.at(holder)
-        let hasFlat = holder.layer.sublayers?.contains(where: { ($0 as? FlatHitLayer)?.flatHitValue != nil }) == true
+        let hasFlat = holder.layer.sublayers?.contains(where: { $0.flatHit != nil }) == true
         guard layoutHits != nil || hasFlat else {
             if views.count > 1 { holder.settleAlone() }
             if !NodeView.depthsDiffer(views) {
@@ -504,16 +533,10 @@ extension NodeView {
 }
 #endif
 
-private protocol ZeroRankProbe: AnyObject {
-    var zeroRankBlocked: Bool { get }
-    var zeroRankNeedsReset: Bool { get }
-}
-
-extension NodeView: ZeroRankProbe {
-    fileprivate var zeroRankBlocked: Bool { false }
+extension NodeView {
     fileprivate var zeroRankNeedsReset: Bool {
         #if os(macOS)
-        return boxFilter?.picture != nil || shadowStand != nil
+        return boxFilter?.picture != nil || shadowStand != nil || backdropStand != nil
         #else
         return boxFilter?.picture != nil
         #endif

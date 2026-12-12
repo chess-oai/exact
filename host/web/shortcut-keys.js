@@ -1,6 +1,6 @@
 // Declared `aria-keyshortcuts` matching, layer selection, and WAI-ARIA radio-group keyboard handling for input-glue.js.
 // Tree-shaken when `SHORTCUTS` or `RADIO_GROUPS` is rewritten false on the JS target (left-out.test.mjs).
-import { clickFromInput, inertAncestor, knowsPopoverOpen, openLayers, openPopover, shortcutKeyboard, viewChildren, viewParent } from "./navigation.js";
+import { clickFromInput, inertAncestor, knowsPopoverOpen, menuRowFocusable, openLayers, openPopover, shortcutKeyboard, viewChildren, viewParent } from "./navigation.js";
 
 const shortcutKeys = /* @__PURE__ */ new Set([
   "Enter", "Tab", "Escape", "Backspace", "Delete", "Insert",
@@ -58,6 +58,9 @@ export function performShortcut(event, root, inertAncestor, backButton, focus = 
     const onArrowControl = el => el?.matches?.(ARROW_CONTROL) || el?.closest?.("[role=menu],[role=menubar]") != null;
     if (onArrowControl(focus) || path.some(onArrowControl)) return false;
   }
+  // A field being typed into keeps every key but Escape and, without AltGraph, a chord with Meta or Control (`matches`),
+  // so a key that can press no shortcut there reads nothing of the page, which costs more with every row it holds.
+  if (editing && (altGraph || !event.metaKey && !event.ctrlKey) && event.key?.toLowerCase() !== "escape") return false;
   const physical = physicalKeys(event, editing, altGraph);
   const matches = (chord) => {
     const parts = chord.split("+");
@@ -163,7 +166,7 @@ export function replayShortcuts(keys, root, inertAncestor, backButton) {
  * disabled ones (Left and Right mirrored right to left), focused and pressed. */
 const radiosOf = group => viewChildren(group).filter(el => el.getAttribute?.("role") === "radio");
 // Eligible as LLP 1166.000 D1 has it; the box test stands where a browser has no `checkVisibility`.
-export const radioUsable = el => !el.disabled && el.getAttribute("aria-disabled") !== "true" && !el.closest("[inert]")
+export const radioUsable = el => !el.disabled && !el.matches?.(":disabled") && el.getAttribute("aria-disabled") !== "true" && !el.closest("[inert]")
   && el.checkVisibility?.({ visibilityProperty: true }) !== false && el.getClientRects().length > 0;
 // Both renderers keep authored updates here, even when the DOM already has roving's -1.
 export const roveAllowed = el => {
@@ -197,28 +200,116 @@ const MENUS = '[role="menu"], [data-exact-chooser]';
 const ariaDisabled = el => el.closest('[aria-disabled="true"], [aria-disabled="false"]')?.getAttribute("aria-disabled") === "true";
 const menuButtonUsable = el => el?.isConnected && !el.matches(":disabled") && !ariaDisabled(el)
   && !inertAncestor(el) && el.checkVisibility?.({ visibilityProperty: true }) !== false;
-const linearTransform = (from, stop) => {
-  const L = new DOMMatrix();
-  for (let n = from; n && n !== stop; n = n.parentElement) {
-    const cs = getComputedStyle(n), M = new DOMMatrix();
-    if (cs.rotate && cs.rotate !== "none") {
-      const t = cs.rotate.split(/\s+/);
-      M.multiplySelf(new DOMMatrix(t.length === 1 ? `rotate(${t[0]})` : t.length === 2 ? `rotate${t[0].toUpperCase()}(${t[1]})` : `rotate3d(${t[0]},${t[1]},${t[2]},${t[3]})`));
-    }
-    if (cs.scale && cs.scale !== "none") {
-      const [sx, sy = sx, sz = 1] = cs.scale.split(/\s+/).map(s => (s.endsWith("%") ? parseFloat(s) / 100 : Number(s)));
-      M.scaleSelf(sx, sy, sz);
-    }
-    if (cs.transform && cs.transform !== "none") M.multiplySelf(new DOMMatrix(cs.transform));
-    L.preMultiplySelf(M);
-  }
-  return L;
+const parseLength = (s, ref) => (s.endsWith("%") ? (parseFloat(s) / 100) * ref : parseFloat(s) || 0);
+const parseOrigin = (s, w, h) => {
+  const parts = (s || "").trim().split(/\s+/);
+  return [parts[0] ? parseLength(parts[0], w) : w / 2, parts[1] ? parseLength(parts[1], h) : h / 2, parts[2] ? parseFloat(parts[2]) || 0 : 0];
 };
+function ownTransform(el, cs) {
+  const M = new DOMMatrix();
+  const hasT = cs.translate && cs.translate !== "none";
+  const hasR = cs.rotate && cs.rotate !== "none";
+  const hasS = cs.scale && cs.scale !== "none";
+  const hasM = cs.transform && cs.transform !== "none";
+  if (!hasT && !hasR && !hasS && !hasM) return M;
+  const w = el.offsetWidth || 0, h = el.offsetHeight || 0;
+  const [ox, oy, oz] = parseOrigin(cs.transformOrigin, w, h);
+  M.translateSelf(ox, oy, oz);
+  if (hasT) {
+    const t = cs.translate.trim().split(/\s+/);
+    M.translateSelf(parseLength(t[0], w), t[1] ? parseLength(t[1], h) : 0, t[2] ? parseFloat(t[2]) || 0 : 0);
+  }
+  if (hasR) {
+    const t = cs.rotate.trim().split(/\s+/);
+    M.multiplySelf(new DOMMatrix(t.length === 1 ? `rotate(${t[0]})` : t.length === 2 ? `rotate${t[0].toUpperCase()}(${t[1]})` : `rotate3d(${t[0]},${t[1]},${t[2]},${t[3]})`));
+  }
+  if (hasS) {
+    const [sx, sy = sx, sz = 1] = cs.scale.trim().split(/\s+/).map(s => (s.endsWith("%") ? parseFloat(s) / 100 : Number(s)));
+    M.scaleSelf(sx, sy, sz);
+  }
+  if (hasM) M.multiplySelf(new DOMMatrix(cs.transform));
+  M.translateSelf(-ox, -oy, -oz);
+  return M;
+}
+function perspectiveMatrix(el, cs) {
+  if (!cs.perspective || cs.perspective === "none") return null;
+  const d = parseFloat(cs.perspective);
+  if (!(d > 0)) return null;
+  const [px, py] = parseOrigin(cs.perspectiveOrigin, el.offsetWidth || 0, el.offsetHeight || 0);
+  const P = new DOMMatrix();
+  P.m34 = -1 / d;
+  return new DOMMatrix().translateSelf(px, py).multiplySelf(P).translateSelf(-px, -py);
+}
+function layoutOffset(child, parent, cs) {
+  const pz = parent.currentCSSZoom || 1;
+  const scrollsWith = (cs.position !== "absolute" && cs.position !== "fixed") || child.offsetParent === parent || parent.contains(child.offsetParent);
+  const sl = scrollsWith ? parent.scrollLeft : 0, st = scrollsWith ? parent.scrollTop : 0;
+  if (child.offsetParent === parent) {
+    const zr = (child.currentCSSZoom || 1) / pz;
+    return [child.offsetLeft * zr + parent.clientLeft - sl, child.offsetTop * zr + parent.clientTop - st];
+  }
+  const sumTo = (el, stop) => {
+    let x = 0, y = 0;
+    for (let n = el; n && n !== stop; n = n.offsetParent) {
+      const z = (n.currentCSSZoom || 1) / pz;
+      x += n.offsetLeft * z;
+      y += n.offsetTop * z;
+      if (n.offsetParent && n.offsetParent !== stop) {
+        const oz = (n.offsetParent.currentCSSZoom || 1) / pz;
+        x += n.offsetParent.clientLeft * oz;
+        y += n.offsetParent.clientTop * oz;
+      }
+    }
+    return [x, y];
+  };
+  const pChain = new Set();
+  for (let n = parent; n; n = n.offsetParent) pChain.add(n);
+  let common = null;
+  for (let n = child.offsetParent; n; n = n.offsetParent) if (pChain.has(n)) { common = n; break; }
+  const [cx, cy] = sumTo(child, common), [px, py] = sumTo(parent, common);
+  return [cx - px - sl, cy - py - st];
+}
+/** Maps `row`'s corners into `box`'s pre-perspective scrollport coordinates using full 4x4 CSS transforms. */
+function projectRowInBox(row, box) {
+  const chain = [];
+  for (let n = row; n && n !== box; n = n.parentElement) {
+    if (getComputedStyle(n).display !== "contents") chain.push(n);
+  }
+  const M = new DOMMatrix();
+  for (let i = 0; i < chain.length; i++) {
+    const n = chain[i], parent = chain[i + 1] ?? box;
+    const cs = getComputedStyle(n), pcs = getComputedStyle(parent);
+    const zr = (n.currentCSSZoom || 1) / (parent.currentCSSZoom || 1);
+    M.preMultiplySelf(ownTransform(n, cs));
+    if (zr !== 1) M.preMultiplySelf(new DOMMatrix().scaleSelf(zr, zr, 1));
+    const [dx, dy] = layoutOffset(n, parent, cs);
+    M.preMultiplySelf(new DOMMatrix().translateSelf(dx, dy));
+    if (parent !== box) {
+      const P = perspectiveMatrix(parent, pcs);
+      if (P) M.preMultiplySelf(P);
+      if (pcs.transformStyle !== "preserve-3d") M.m13 = M.m23 = M.m33 = M.m43 = 0;
+    }
+  }
+  M.preMultiplySelf(new DOMMatrix().translateSelf(-box.clientLeft, -box.clientTop));
+  const w = row.offsetWidth, h = row.offsetHeight;
+  return [[0, 0], [w, 0], [0, h], [w, h]].map(([x, y]) => {
+    const p = M.transformPoint({ x, y, z: 0, w: 1 });
+    return p.w && Math.abs(p.w) > 1e-9 ? [p.x / p.w, p.y / p.w, p.z / p.w] : [p.x, p.y, p.z];
+  });
+}
 /** Scrolls only scroll containers within and including `menu` so `row`'s rendered bounds are visible in each container's coordinates. */
 function revealInMenu(menu, row) {
-  if (typeof DOMMatrix !== "function") return;
-  const step = (hi, a, b) => {
-    const d = a < 0 ? a : b > hi ? Math.min(b - hi, a) : 0;
+  if (typeof DOMMatrix !== "function" || typeof row.offsetWidth !== "number") return;
+  const scrollDelta = (pts, axis, hi, origin, persp) => {
+    let topBound = Infinity, botNeed = -Infinity;
+    for (const pt of pts) {
+      const w = persp > 0 ? 1 - pt[2] / persp : 1;
+      if (!(w > 1e-6)) return 0;
+      const v = pt[axis];
+      topBound = Math.min(topBound, (v - origin) + origin * w);
+      botNeed = Math.max(botNeed, (v - origin) - (hi - origin) * w);
+    }
+    const d = topBound < 0 ? topBound : botNeed > 0 ? Math.min(botNeed, topBound) : 0;
     return Math.abs(d) < 1e-6 ? 0 : d;
   };
   for (let box = row.parentElement; box && menu.contains(box); box = box === menu ? null : box.parentElement) {
@@ -226,30 +317,11 @@ function revealInMenu(menu, row) {
     const y = box.scrollHeight > box.clientHeight && /^(auto|scroll|hidden|overlay)$/.test(cs.overflowY);
     const x = box.scrollWidth > box.clientWidth && /^(auto|scroll|hidden|overlay)$/.test(cs.overflowX);
     if (!x && !y) continue;
-    const B = linearTransform(box, menu.parentElement), bz = box.currentCSSZoom || 1;
-    B.preMultiplySelf(new DOMMatrix().scaleSelf(bz, bz));
-    const det = B.a * B.d - B.b * B.c;
-    if (!Number.isFinite(det) || Math.abs(det) < 1e-9) continue;
-    const inv = (vx, vy) => [(B.d * vx - B.c * vy) / det, (-B.b * vx + B.a * vy) / det];
-    const br = box.getBoundingClientRect(), rr = row.getBoundingClientRect();
-    const bcx = (br.left + br.right) / 2, bcy = (br.top + br.bottom) / 2;
-    const ox = box.offsetWidth / 2 - box.clientLeft, oy = box.offsetHeight / 2 - box.clientTop;
-    const axisAligned = Math.abs(B.b) + Math.abs(B.c) < 1e-9 || Math.abs(B.a) + Math.abs(B.d) < 1e-9;
-    let x0, x1, y0, y1;
-    if (!axisAligned && typeof row.offsetWidth === "number" && row.getClientRects().length <= 1) {
-      const [cx, cy] = inv((rr.left + rr.right) / 2 - bcx, (rr.top + rr.bottom) / 2 - bcy);
-      const R = linearTransform(row, box), rz = (row.currentCSSZoom || 1) / bz;
-      const rw = row.offsetWidth * rz, rh = row.offsetHeight * rz;
-      const hx = (Math.abs(R.a) * rw + Math.abs(R.c) * rh) / 2;
-      const hy = (Math.abs(R.b) * rw + Math.abs(R.d) * rh) / 2;
-      x0 = cx + ox - hx; x1 = cx + ox + hx; y0 = cy + oy - hy; y1 = cy + oy + hy;
-    } else {
-      const pts = [[rr.left, rr.top], [rr.right, rr.top], [rr.left, rr.bottom], [rr.right, rr.bottom]].map(([px, py]) => inv(px - bcx, py - bcy));
-      x0 = Math.min(...pts.map(q => q[0])) + ox; x1 = Math.max(...pts.map(q => q[0])) + ox;
-      y0 = Math.min(...pts.map(q => q[1])) + oy; y1 = Math.max(...pts.map(q => q[1])) + oy;
-    }
-    const dy = y ? step(box.clientHeight, y0, y1) : 0;
-    const dx = x ? step(box.clientWidth, x0, x1) : 0;
+    const pts = projectRowInBox(row, box);
+    const persp = cs.perspective && cs.perspective !== "none" ? parseFloat(cs.perspective) : 0;
+    const [px, py] = persp > 0 ? parseOrigin(cs.perspectiveOrigin, box.offsetWidth || 0, box.offsetHeight || 0) : [0, 0];
+    const dy = y ? scrollDelta(pts, 1, box.clientHeight, py - box.clientTop, persp) : 0;
+    const dx = x ? scrollDelta(pts, 0, box.clientWidth, px - box.clientLeft, persp) : 0;
     if (Number.isFinite(dx) && Number.isFinite(dy) && (dx || dy)) box.scrollBy({ left: dx, top: dy, behavior: "instant" });
   }
 }
@@ -270,6 +342,37 @@ function closedMenuOf(root, el) {
     && !openPopover(target) && typeof target.showPopover === "function" ? target : null;
 }
 let trackingToggle = false, pendingMenuKey = null;
+const replayedMenuKeys = /* @__PURE__ */ new WeakSet();
+function triggerMenuButton(root, invoker, key, isTrusted, ready, onActivate) {
+  if (!ready() || !closedMenuOf(root, invoker)
+    || (knowsPopoverOpen() && root.querySelector?.(`:is(${MENUS}):popover-open`))) return false;
+  onActivate?.();
+  const end = key === "ArrowUp" ? -1 : 0, opened = new Set();
+  const track = ev => { if (ev.newState === "open" && root.contains(ev.target) && ev.target.matches('[popover][role="menu"]')) opened.add(ev.target); };
+  addEventListener("beforetoggle", track, true);
+  try { clickFromInput(invoker, isTrusted); }
+  finally {
+    removeEventListener("beforetoggle", track, true);
+    const live = [...opened]
+      .filter(m => m.isConnected && openPopover(m))
+      .sort((a, b) => (a.exactOpened ?? 0) - (b.exactOpened ?? 0))
+      .map(m => [m, m.exactOpened]);
+    if (live.length) {
+      if (!trackingToggle) {
+        trackingToggle = true;
+        addEventListener("toggle", ev => {
+          if (!ev.isTrusted) return;
+          const c = globalThis.exact?.menuArrow?.get(ev.target);
+          if (c) c.pending = false;
+        }, true);
+      }
+      const claims = ((globalThis.exact ??= {}).menuArrow ??= new WeakMap());
+      const topOf = () => live.findLast(([m, o]) => m.isConnected && openPopover(m) && m.exactOpened === o)?.[0] ?? null;
+      for (const [m, o] of live) claims.set(m, { invoker, end, opened: o, reveal: revealInMenu, pending: true, isTop: () => topOf() === m });
+    }
+  }
+  return true;
+}
 /** ArrowDown and ArrowUp on a focused menu button activate it at the end of window bubbling and hand the top still-open menu's entry end to menu-rows.js (WAI-ARIA APG Menu Button pattern). */
 export function openMenuButton(root, event, ready = () => true) {
   if ((event.key !== "ArrowDown" && event.key !== "ArrowUp")
@@ -289,36 +392,92 @@ export function openMenuButton(root, event, ready = () => true) {
     }
     removeEventListener("keydown", after);
     if (pendingMenuKey === after) pendingMenuKey = null;
-    if (e.defaultPrevented || !ready() || !closedMenuOf(root, e.target)
-      || (knowsPopoverOpen() && root.querySelector?.(`:is(${MENUS}):popover-open`))) return;
-    e.preventDefault();
-    const invoker = e.target, end = e.key === "ArrowUp" ? -1 : 0, opened = new Set();
-    const track = ev => { if (ev.newState === "open" && root.contains(ev.target) && ev.target.matches('[popover][role="menu"]')) opened.add(ev.target); };
-    addEventListener("beforetoggle", track, true);
-    try { clickFromInput(invoker, e.isTrusted); }
-    finally {
-      removeEventListener("beforetoggle", track, true);
-      const live = [...opened]
-        .filter(m => m.isConnected && openPopover(m))
-        .sort((a, b) => (a.exactOpened ?? 0) - (b.exactOpened ?? 0))
-        .map(m => [m, m.exactOpened]);
-      if (live.length) {
-        if (!trackingToggle) {
-          trackingToggle = true;
-          addEventListener("toggle", ev => {
-            if (!ev.isTrusted) return;
-            const c = globalThis.exact?.menuArrow?.get(ev.target);
-            if (c) c.pending = false;
-          }, true);
-        }
-        const claims = ((globalThis.exact ??= {}).menuArrow ??= new WeakMap());
-        const topOf = () => live.findLast(([m, o]) => m.isConnected && openPopover(m) && m.exactOpened === o)?.[0] ?? null;
-        for (const [m, o] of live) claims.set(m, { invoker, end, opened: o, reveal: revealInMenu, pending: true, isTop: () => topOf() === m });
-      }
-    }
+    if (e.defaultPrevented) return;
+    triggerMenuButton(root, e.target, e.key, e.isTrusted, ready, () => e.preventDefault());
   };
   after.event = event;
   pendingMenuKey = after;
   addEventListener("keydown", after);
   return true;
+}
+
+/** Moves menu focus with real pointer movement (ignoring layout-induced `pointerover` beneath a parked cursor),
+ * and returns focus to what held it before when the pointer leaves the menu's rows. */
+export function watchMenuHover(root, topMenu) {
+  const ROW = 'button, a[href], [role^="menuitem"]';
+  const elementOf = n => (n instanceof Element ? n : n?.parentElement ?? null);
+  let focusBefore = null, lastPoint = null, pendingMenus = new WeakSet();
+  const stationary = e => lastPoint !== null && e.clientX === lastPoint[0] && e.clientY === lastPoint[1];
+  const focusRow = target => {
+    const row = elementOf(target)?.closest(ROW), menu = row && row.closest(MENUS);
+    if (!menu || menu !== topMenu(root) || !radioUsable(row) || !menuRowFocusable(row)) return;
+    menu.removeAttribute("data-exact-quiet");
+    if (document.activeElement !== row) row.focus({ preventScroll: true, focusVisible: false });
+  };
+  addEventListener("pointerdown", e => { if (e.pointerType !== "touch") lastPoint = [e.clientX, e.clientY]; }, true);
+  addEventListener("pointermove", e => {
+    if (e.pointerType === "touch" || stationary(e)) return;
+    lastPoint = [e.clientX, e.clientY];
+    pendingMenus = new WeakSet();
+    if (root.contains(elementOf(e.target))) focusRow(e.target);
+  }, true);
+  root.addEventListener("beforetoggle", e => {
+    if (e.newState === "open" && e.target?.matches?.(MENUS)) pendingMenus.add(e.target);
+    else if (e.newState === "closed") pendingMenus.delete(e.target);
+  }, true);
+  root.addEventListener("focusin", e => {
+    const menu = e.target.closest?.(MENUS);
+    if (menu && !menu.contains(e.relatedTarget)) focusBefore = e.relatedTarget;
+  }, true);
+  root.addEventListener("pointerover", e => {
+    if (e.pointerType === "touch" || stationary(e)) return;
+    const row = elementOf(e.target)?.closest(ROW), menu = row && row.closest(MENUS);
+    if (!menu || pendingMenus.has(menu)) return;
+    lastPoint = [e.clientX, e.clientY];
+    focusRow(e.target);
+  }, true);
+  root.addEventListener("pointerout", e => {
+    if (e.pointerType === "touch") return;
+    const row = elementOf(e.target)?.closest(ROW), menu = row && row.closest(MENUS);
+    if (!menu || (pendingMenus.has(menu) && (!lastPoint || stationary(e))) || row !== document.activeElement
+      || elementOf(e.relatedTarget)?.closest(ROW)?.closest(MENUS) === menu) return;
+    if (focusBefore?.isConnected && focusBefore !== document.body) focusBefore.focus({ preventScroll: true, focusVisible: false });
+    else row.blur();
+    focusBefore = null;
+  }, true);
+}
+
+/** Replays menu-button ArrowDown/ArrowUp keys captured before input-glue.js installed (capture.js, document-glue.js),
+ * once per KeyboardEvent and after authored keycapture/key handlers had their chance to cancel it. */
+export function replayMenuKeys(keys, root, ready = () => true) {
+  const eventKey = Object.getOwnPropertyDescriptor(KeyboardEvent.prototype, "key").get;
+  const eventType = Object.getOwnPropertyDescriptor(Event.prototype, "type").get;
+  for (const kept of keys) {
+    let event, target, beforeBoot, key;
+    try {
+      [event, target, beforeBoot] = kept;
+      key = eventKey.call(event);
+      if (eventType.call(event) !== "keydown" || replayedMenuKeys.has(event)) continue;
+      if ((key !== "ArrowDown" && key !== "ArrowUp")
+        || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey
+        || event.repeat || event.isComposing || event.keyCode === 229) continue;
+      if (!(target instanceof Element)) continue;
+    } catch { continue; }
+    replayedMenuKeys.add(event);
+    if (beforeBoot && target.isConnected && root.contains(target)) {
+      const chain = [];
+      for (let n = target; n && root.contains(n); n = n.parentElement) chain.push(n);
+      const synthetic = {
+        type: "keydown", key, code: event.code ?? "",
+        shiftKey: false, ctrlKey: false, altKey: false, metaKey: false,
+        repeat: false, isComposing: false, keyCode: event.keyCode,
+        $stopped: false, defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true; },
+      };
+      for (const n of [...chain].reverse()) { if (synthetic.$stopped) break; n.$body?.keycapture?.(synthetic); }
+      for (const n of chain) { if (synthetic.$stopped) break; n.$body?.key?.(synthetic); }
+      if (synthetic.defaultPrevented) continue;
+    }
+    triggerMenuButton(root, target, key, event.isTrusted, ready);
+  }
 }

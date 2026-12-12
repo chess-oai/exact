@@ -61,20 +61,25 @@ final class RevealKeyboardIOSTests: XCTestCase {
         return v.convert(CGPoint(x: v.bounds.midX, y: v.bounds.midY), to: nil).y
     }
 
-    func testARevealDoesNotLoseAOnePixelCorrectionAfterRounding() throws {
+    /// A field the port shows whole does not move, however close it is to the port's end, as in a UIKit table; one
+    /// the port covers moves by the least that shows it with eight points of air, on the device's pixel grid.
+    func testARevealLeavesAShownFieldAndMovesACoveredOneOnThePixelGrid() throws {
         let (session, window) = session("reveal-one-pixel", widget: "overlays-content", scroller: true)
         defer { window.isHidden = true; session.destroy() }
         let p = session.presenter, scroll = try XCTUnwrap(p.views[2]?.scroll)
         scroll.traitOverrides.displayScale = 2
         scroll.updateTraitsIfNeeded()
         XCTAssertEqual(scroll.traitCollection.displayScale, 2)
-        // The field ends at 740; its eight-point clearance ends at 748.
-        // A port ending at 747.4 therefore asks for 0.6 points, one pixel rounded.
+        // The field ends at 740, and a port ending at 747.4 shows it whole
         scroll.contentInset.bottom = 52.6
         scroll.contentOffset = .zero
         let field = try XCTUnwrap(p.views[3])
         p.reveal(field, rect: field.bounds)
-        XCTAssertEqual(scroll.contentOffset.y, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 1e-6, "a field shown whole stays where it is")
+        // A port ending at 739.4 covers 0.6 points of it: those and the air are 8.6 points, 8.5 on the 2x grid
+        scroll.contentInset.bottom = 60.6
+        p.reveal(field, rect: field.bounds)
+        XCTAssertEqual(scroll.contentOffset.y, 8.5, accuracy: 1e-6, "a covered field moves by the least, with its air")
     }
 
     func testRevealScrollsAnActionUnderTheKeyboardAboveItUnderResizesVisual() throws {
@@ -465,8 +470,11 @@ final class RevealKeyboardIOSTests: XCTestCase {
         let route = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "route-home" })
         // Measure `laidOutBox`: the route's covering frame may extend through the keyboard layer for a reaching vertical scroller (LLP 1123 D13)
         let bottom = { route.convert(route.laidOutBox, to: nil).maxY }
-        let safeBottom = window.bounds.height - host.view.safeAreaInsets.bottom
-        XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5, "the whole safe window without a keyboard")
+        // The home tab ends above a bottom tab bar. On a Duo the bar can stand beside it instead.
+        let controller = try XCTUnwrap(p.navigationHost.controllers[route.id])
+        let surface = try XCTUnwrap(controller.viewIfLoaded)
+        let safeBottom = surface.convert(surface.safeAreaLayoutGuide.layoutFrame, to: nil).maxY
+        XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5, "the whole safe area of the route without a keyboard")
         setKeyboard(p, top: 574)
         spin(0.3)
         XCTAssertEqual(p.viewportSize, window.bounds.size, "native navigation keeps the application root full-size")
@@ -485,7 +493,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertEqual(p.keyboardPolicy, "resizes-visual")
         setKeyboard(p, top: 574)
         spin(0.3)
-        let scrollport = try XCTUnwrap(p.navigationHost.controllers[route.id]?.contentViewport)
+        let scrollport = try XCTUnwrap(controller.contentViewport)
         XCTAssertEqual(scrollport.contentInset.bottom, 300, accuracy: 0.5, "the route's scrollport takes the overlap")
         XCTAssertEqual(p.viewport.contentInset.bottom, 0, "the outer page gains no keyboard range")
         XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5, "laid out as without a keyboard")
@@ -604,6 +612,149 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertLessThanOrEqual(field.convert(field.bounds, to: window).maxY, 460)
     }
 
+    /// #3514: when a vertical scroll's focused field has trailing chrome overflowing the scrollport
+    /// while its editing area already fits horizontally, bottom-keyboard avoidance reveals vertically
+    /// without shifting `contentOffset.x`; a field whose editing area sits off-port still shifts x.
+    func testBottomKeyboardAvoidanceKeepsHorizontalOffsetWhenFieldEditingAreaFits() throws {
+        let p = Presenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
+        window.addSubview(p.viewport)
+        p.viewport.frame = window.bounds
+        window.isHidden = false
+        defer { window.isHidden = true; p.reset() }
+
+        // Border box of field 3 is x=16..398 (8pt trailing chrome past 390pt scrollport), creating
+        // horizontal range (contentSize.width = 398), while editing area is x=28..386 (fits in 0..390).
+        // Field 4 sits off-port horizontally (x=420..620) as the positive control.
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "scroll", "style": ["overflow_x": "auto", "overflow_y": "auto"]],
+            ["op": "create", "id": 3, "kind": "input", "props": ["type": "text", "value": "hello"]],
+            ["op": "create", "id": 4, "kind": "input", "props": ["type": "text", "value": "far"]],
+            ["op": "children", "id": 2, "ids": [3, 4]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 390.0, "h": 600.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 390.0, "h": 600.0],
+            ["op": "content", "id": 2, "w": 398.0, "h": 900.0],
+            ["op": "frame", "id": 3, "x": 16.0, "y": 500.0, "w": 382.0, "h": 44.0],
+            ["op": "fieldContent", "id": 3, "rect": [12.0, 6.0, 358.0, 32.0]],
+            ["op": "frame", "id": 4, "x": 420.0, "y": 500.0, "w": 200.0, "h": 44.0],
+            ["op": "fieldContent", "id": 4, "rect": [12.0, 6.0, 176.0, 32.0]],
+        ]))
+        window.layoutIfNeeded()
+        let scroll = try XCTUnwrap(p.views[2]?.scroll)
+        let node3 = try XCTUnwrap(p.views[3]), node4 = try XCTUnwrap(p.views[4])
+        let field3 = try XCTUnwrap(node3.field)
+        XCTAssertLessThanOrEqual(field3.convert(field3.editingRect(forBounds: field3.bounds), to: scroll).maxX, 390,
+                                 "field editing area fits inside 390pt scrollport while border box reaches 398")
+        XCTAssertGreaterThan(scroll.contentSize.width, scroll.bounds.width, "trailing chrome creates horizontal scroll range")
+
+        // Simulate bottom keyboard inset covering y = 360..600 (240pt bottom inset).
+        scroll.contentInset.bottom = 240
+        scroll.contentOffset = .zero
+        p.reveal(node3)
+        XCTAssertGreaterThan(scroll.contentOffset.y, 100, "field revealed vertically above keyboard")
+        XCTAssertEqual(scroll.contentOffset.x, 0, accuracy: 0.5, "contentOffset.x stays 0 when editing area already fits")
+
+        // Also check the writer-held path (`showWriterHeld`).
+        scroll.writtenWhole = true
+        scroll.contentOffset = .zero
+        p.reveal(node3)
+        XCTAssertGreaterThan(scroll.contentOffset.y, 100, "writer-held path reveals field vertically")
+        XCTAssertEqual(scroll.contentOffset.x, 0, accuracy: 0.5, "writer-held path keeps contentOffset.x at 0")
+        scroll.writtenWhole = false
+
+        // Positive control: when the editing area itself lies past the scrollport, reveal scrolls x.
+        p.apply(wireBatch([["op": "content", "id": 2, "w": 640.0, "h": 900.0]]))
+        scroll.contentOffset = .zero
+        p.reveal(node4)
+        XCTAssertGreaterThan(scroll.contentOffset.x, 100, "off-port editing area still reveals horizontally")
+    }
+
+    /// A target taller than the visible port converges to the `UIScrollView.scrollRectToVisible`
+    /// fixed point (far edge aligned to the port's far edge) without alternating between top and
+    /// bottom across repeated reveal passes over a grouped list or scroll view.
+    func testRevealOnTallTargetConvergesWithoutAlternating() throws {
+        // Measure UIKit's converged fixed point for a 300 pt rect in a 200 pt scroll view.
+        let oracle = UIScrollView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+        oracle.contentSize = CGSize(width: 300, height: 1200)
+        oracle.contentOffset = .zero
+        let rect = CGRect(x: 0, y: 400, width: 300, height: 300)
+        oracle.scrollRectToVisible(rect, animated: false)
+        let firstOracleY = oracle.contentOffset.y
+        oracle.scrollRectToVisible(rect, animated: false)
+        XCTAssertEqual(oracle.contentOffset.y, firstOracleY, accuracy: 0.5, "UIKit's scrollRectToVisible fixed point")
+        XCTAssertEqual(firstOracleY, 500, accuracy: 0.5)
+
+        let session = ExactApp.shared.makeSession(label: "reveal-tall-target")
+        let p = session.presenter
+        p.viewport.frame = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let window = UIWindow(frame: p.viewport.frame)
+        window.addSubview(p.viewport)
+        window.isHidden = false
+        defer { window.isHidden = true; session.destroy() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 3, "kind": "view"],
+            ["op": "create", "id": 4, "kind": "input", "props": ["multiline": "true"]],
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 200.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 300.0, "h": 200.0],
+            ["op": "content", "id": 2, "w": 300.0, "h": 1200.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 300.0, "h": 1200.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 400.0, "w": 300.0, "h": 300.0],
+        ]))
+        let scroll = try XCTUnwrap(p.views[2]?.scroll)
+        let tall = try XCTUnwrap(p.views[4])
+
+        // Verify both plain `show` and writer-held `showWriterHeld` converge across 3 passes from every start.
+        for writerHeld in [false, true] {
+            scroll.writtenWhole = writerHeld
+            for startY in [CGFloat(0), 450, 500, 800] {
+                scroll.contentOffset = CGPoint(x: 0, y: startY)
+                p.reveal(tall)
+                let after1 = scroll.contentOffset.y
+                XCTAssertEqual(after1, firstOracleY, accuracy: 0.5, "writerHeld=\(writerHeld) start=\(startY) pass 1")
+                p.reveal(tall)
+                XCTAssertEqual(scroll.contentOffset.y, after1, accuracy: 0.5, "writerHeld=\(writerHeld) start=\(startY) pass 2 stays fixed")
+                p.reveal(tall)
+                XCTAssertEqual(scroll.contentOffset.y, after1, accuracy: 0.5, "writerHeld=\(writerHeld) start=\(startY) pass 3 stays fixed")
+            }
+        }
+        scroll.writtenWhole = false
+
+        // Grouped list (`GroupedScroller`): the 3-pass loop inside a single `reveal` must converge without alternating.
+        let layout = UICollectionViewFlowLayout()
+        layout.itemSize = CGSize(width: 300, height: 1200)
+        let grouped = TallRevealGroupedScroller(frame: CGRect(x: 0, y: 0, width: 300, height: 200), collectionViewLayout: layout)
+        grouped.contentSize = CGSize(width: 300, height: 1200)
+        window.addSubview(grouped)
+        defer { grouped.removeFromSuperview() }
+        let groupedField = NodeView(id: 99, kind: "input", presenter: p)
+        groupedField.frame = CGRect(x: 0, y: 400, width: 300, height: 300)
+        grouped.addSubview(groupedField)
+        for startY in [CGFloat(0), 450, 500, 800] {
+            grouped.contentOffset = CGPoint(x: 0, y: startY)
+            grouped.offsetWrites = []
+            p.reveal(groupedField)
+            XCTAssertEqual(grouped.contentOffset.y, firstOracleY, accuracy: 0.5, "grouped start=\(startY) settles on fixed point")
+            XCTAssertLessThanOrEqual(grouped.offsetWrites.count, 1, "grouped start=\(startY) converges without alternating: \(grouped.offsetWrites)")
+        }
+    }
+
+}
+
+private final class TallRevealGroupedScroller: UICollectionView, GroupedScroller {
+    var scrollingNode: NodeView? { nil }
+    var offsetWrites: [CGFloat] = []
+    override var contentOffset: CGPoint {
+        didSet { if abs(contentOffset.y - oldValue.y) > 0.5 { offsetWrites.append(contentOffset.y) } }
+    }
 }
 private final class KeyboardGuideSampler: NSObject {
     let inspect: () -> Void

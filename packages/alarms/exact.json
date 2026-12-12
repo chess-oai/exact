@@ -63,7 +63,9 @@
           "linux": { "available": false, "state": "unknown", "countdown": false },
           "tvos": { "available": false, "state": "unknown", "countdown": false },
           "windows": { "available": false, "state": "unknown", "countdown": false },
-          "terminal": { "available": false, "state": "unknown", "countdown": false }
+          "terminal": { "available": false, "state": "unknown", "countdown": false },
+          "watchos": { "available": false, "state": "unknown", "countdown": false },
+          "visionos": { "available": false, "state": "unknown", "countdown": false }
         },
         "web": { "available": false, "state": "unknown", "countdown": false }
       }
@@ -94,7 +96,7 @@
       },
       "answers": null,
       "substitute": {
-        "unsupported": ["web", "macos", "linux", "tvos", "windows", "terminal"],
+        "unsupported": ["web", "macos", "linux", "tvos", "watchos", "visionos", "windows", "terminal"],
         "checks": [
           { "one": ["at", "duration"], "error": "TypeError" },
           { "after": "at", "error": "TypeError" },
@@ -127,7 +129,7 @@
       "options": { "tag": "string" },
       "answers": null,
       "substitute": {
-        "unsupported": ["web", "macos", "linux", "tvos", "windows", "terminal"],
+        "unsupported": ["web", "macos", "linux", "tvos", "watchos", "visionos", "windows", "terminal"],
         "unlist": "tag"
       }
     },
@@ -137,7 +139,7 @@
       "options": { "tag": "string" },
       "answers": null,
       "substitute": {
-        "unsupported": ["web", "macos", "linux", "tvos", "windows", "terminal"],
+        "unsupported": ["web", "macos", "linux", "tvos", "watchos", "visionos", "windows", "terminal"],
         "update": {
           "state": "alarms",
           "key": "tag",
@@ -156,7 +158,7 @@
       "options": { "tag": "string" },
       "answers": null,
       "substitute": {
-        "unsupported": ["web", "macos", "linux", "tvos", "windows", "terminal"],
+        "unsupported": ["web", "macos", "linux", "tvos", "watchos", "visionos", "windows", "terminal"],
         "update": {
           "state": "alarms",
           "key": "tag",
@@ -173,7 +175,7 @@
       "grants": ["device.alarms"],
       "answers": "AlarmStatus",
       "substitute": {
-        "unsupported": ["web", "macos", "linux", "tvos", "windows", "terminal"],
+        "unsupported": ["web", "macos", "linux", "tvos", "watchos", "visionos", "windows", "terminal"],
         "answers": "alarmStatus",
         "deniedAnswers": true
       }

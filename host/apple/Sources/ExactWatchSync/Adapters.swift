@@ -18,8 +18,8 @@ final class WatchReceiver {
         var open: (Result<Void, Error>) -> Void
         var refresh: () -> Void
         var reloadComplications: () -> Void
-        /// Whether WatchConnectivity took the key for the phone.
-        var publish: ([String: Any]) -> Bool
+        /// Whether WatchConnectivity took the key for the phone (or refused transiently / permanently).
+        var publish: ([String: Any]) -> WatchReceive.PublishResult
         var schedule: (_ seconds: Int, _ work: @escaping () -> Void) -> Void
     }
     private(set) var state = WatchReceive.State()
@@ -52,7 +52,8 @@ final class WatchReceiver {
                     return .published(false)
                 }
                 deferredCleanup = loaded.deferred
-                return .published((try? loaded.key.context()).map(ports.publish) ?? false)
+                let result = (try? loaded.key.context()).map(ports.publish) ?? .retryable
+                return .published(result == .published, permanent: result == .permanent)
             case let .schedule(seconds): ports.schedule(seconds) { [weak self] in self?.feed(.retry) }
             }
             return nil

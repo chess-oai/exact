@@ -10,25 +10,12 @@ mod script_paths;
 use super::{Loader, Package};
 use crate::resolve::{resolve, Origin};
 use contract_syntax::Span;
-use script_paths::ScriptPaths;
+use script_paths::{ImportKind, ResolvedImport, ScriptPaths};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 impl Loader<'_> {
-    /// Reserve data calls before implicit module declarations take their names.
-    pub(super) fn data_sources(&self) -> BTreeSet<String> {
-        self.units
-            .iter()
-            .enumerate()
-            .flat_map(|(index, unit)| {
-                contract_syntax::scope::sources(&mut unit.file.clone())
-                    .into_iter()
-                    .filter(move |name| !self.names_module(index, name))
-            })
-            .collect()
-    }
-
-    fn names_module(&self, index: usize, name: &str) -> bool {
+    pub(super) fn names_module(&self, index: usize, name: &str) -> bool {
         let unit = &self.units[index];
         unit.file.modules.iter().any(|m| m.name == name)
             || unit
@@ -49,7 +36,7 @@ impl Loader<'_> {
     /// import that is not a module declaration (a library, a component package)
     /// is left to the bake; an entry in `rust.data.packages` must resolve to a
     /// module package.
-    pub(super) fn load_data_packages(&mut self) -> Result<(), Vec<crate::CompileError>> {
+    fn load_data_packages(&mut self) -> Result<(), Vec<crate::CompileError>> {
         if self
             .root
             .given
@@ -59,21 +46,6 @@ impl Loader<'_> {
             return Ok(());
         }
         self.load_packages(imported(self.app_root), true, None)?;
-        self.load_rust_data_packages()
-    }
-
-    /// Load packages declared in `app.json`'s `rust.data.packages` and record
-    /// `app.json` in `consulted` so `source_graph` and Cargo rebuild triggers
-    /// notice edits to the list.
-    pub(super) fn load_rust_data_packages(&mut self) -> Result<(), Vec<crate::CompileError>> {
-        if self
-            .root
-            .given
-            .file_name()
-            .is_none_or(|n| n != "app.contract")
-        {
-            return Ok(());
-        }
         let Some(manifest_path) = crate::Manifest::file_in(self.app_root) else {
             return Ok(());
         };
@@ -120,9 +92,9 @@ impl Loader<'_> {
         Ok(())
     }
 
-    /// Read view packages' declarations without marking their names used:
-    /// lowering decides which views the expanded root actually places.
-    pub(super) fn load_view_packages(&mut self) -> Result<(), Vec<crate::CompileError>> {
+    pub(super) fn load_implicit_packages(&mut self) -> Result<(), Vec<crate::CompileError>> {
+        self.load_data_packages()?;
+        // Lowering decides which views the expanded root actually places.
         let tags: BTreeSet<String> = self
             .units
             .iter()
@@ -266,7 +238,7 @@ fn walk_imports(app: &Path) -> (BTreeSet<String>, BTreeMap<PathBuf, String>) {
         return (names, scripts);
     };
     let entry = app.join("app.ts");
-    if !entry.is_file() {
+    if !crate::observed_is_file(&entry) {
         return (names, scripts);
     }
     let paths = ScriptPaths::new(app);
@@ -287,12 +259,20 @@ fn walk_imports(app: &Path) -> (BTreeSet<String>, BTreeMap<PathBuf, String>) {
         let Some(source) = paths.source(&file) else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(source) else {
+        let Ok(text) = crate::observed_read_to_string(&source) else {
             continue;
         };
-        for spec in specifiers(&text) {
+        for (spec, kind) in specifiers(&text) {
             if spec.starts_with('.') {
                 next.extend(paths.relative(&file, &spec));
+            } else if spec.starts_with('#') {
+                match paths.package_import(&file, &spec, kind) {
+                    Some(ResolvedImport::File(resolved)) => next.push(resolved),
+                    Some(ResolvedImport::Package(pkg)) => {
+                        names.insert(pkg);
+                    }
+                    None => {}
+                }
             } else if let Some(resolved) = paths.mapped(&spec) {
                 next.push(resolved);
             } else if !spec.starts_with("exact:") && !spec.starts_with("node:") {
@@ -459,14 +439,55 @@ fn tokens(text: &str) -> Vec<Token<'_>> {
     out
 }
 
-/// The specifiers `code` imports and re-exports from, read from its tokens
-/// as the bake reads them from its syntax tree: `import … from "x"` and
-/// `export … from "x"` (not `import type` or `export type`), `import "x"`
-/// and `import("x")`.
-fn specifiers(code: &str) -> Vec<String> {
+/// Whether a named import/export clause (`{ … }`, with no default or namespace
+/// binding) contains at least one specifier and marks every specifier `type`.
+fn is_type_only_named(clause: &[Token<'_>]) -> bool {
+    if clause.first() != Some(&Token::Punct(b'{')) || clause.last() != Some(&Token::Punct(b'}')) {
+        return false;
+    }
+    let inner = &clause[1..clause.len() - 1];
+    let mut count = 0;
+    for item in inner.split(|t| *t == Token::Punct(b',')) {
+        if item.is_empty() {
+            continue;
+        }
+        count += 1;
+        let typed = item.first() == Some(&Token::Word("type"))
+            && (item.len() == 2 || (item.len() == 4 && item[2] == Token::Word("as")));
+        if !typed {
+            return false;
+        }
+    }
+    count > 0
+}
+
+/// The specifiers `code` imports, re-exports, or `require`s from, read from
+/// its tokens as the bake reads them from its syntax tree: `import … from "x"`
+/// and `export … from "x"` (skipping `import type`, `export type`, and named
+/// clauses whose every specifier is `type`-only), `import "x"`, `import("x")`,
+/// and literal `require("x")`.
+fn specifiers(code: &str) -> Vec<(String, ImportKind)> {
     let tokens = tokens(code);
     let mut out = Vec::new();
     for (at, token) in tokens.iter().enumerate() {
+        if let Token::Word("require") = token {
+            let member_or_decl = at > 0
+                && matches!(
+                    tokens[at - 1],
+                    Token::Punct(b'.') | Token::Word("function" | "class" | "get" | "set")
+                );
+            if !member_or_decl {
+                if let (
+                    Some(Token::Punct(b'(')),
+                    Some(Token::Str(spec)),
+                    Some(Token::Punct(b')')),
+                ) = (tokens.get(at + 1), tokens.get(at + 2), tokens.get(at + 3))
+                {
+                    out.push((spec.to_string(), ImportKind::Require));
+                }
+            }
+            continue;
+        }
         let Token::Word(keyword @ ("import" | "export")) = token else {
             continue;
         };
@@ -479,7 +500,7 @@ fn specifiers(code: &str) -> Vec<String> {
             match (tokens.get(k), tokens.get(k + 1)) {
                 (Some(Token::Str(spec)), _)
                 | (Some(Token::Punct(b'(')), Some(Token::Str(spec))) => {
-                    out.push(spec.to_string());
+                    out.push((spec.to_string(), ImportKind::Import));
                     continue;
                 }
                 (Some(Token::Punct(b'(' | b'.')), _) => continue,
@@ -498,12 +519,15 @@ fn specifiers(code: &str) -> Vec<String> {
         // The clause, to its `from "x"`; a `;`, a string that is no name
         // (`{ "a-b" as ab }`) or the next statement's keyword ends one that
         // has none (`export const`).
+        let clause_start = k;
         while let Some(token) = tokens.get(k) {
             let named =
                 tokens[k - 1] == Token::Word("as") || tokens.get(k + 1) == Some(&Token::Word("as"));
             match (token, tokens.get(k + 1)) {
                 (Token::Word("from"), Some(Token::Str(spec))) => {
-                    out.push(spec.to_string());
+                    if !is_type_only_named(&tokens[clause_start..k]) {
+                        out.push((spec.to_string(), ImportKind::Import));
+                    }
                     break;
                 }
                 (Token::Str(_), _) if !named => break,
@@ -800,13 +824,28 @@ mod tests {
 
     #[test]
     fn imports_are_read_as_the_bake_reads_them() {
+        let read = |code: &str| {
+            specifiers(code)
+                .into_iter()
+                .map(|(spec, _)| spec)
+                .collect::<Vec<_>>()
+        };
         let code = "import { a } from '@exact/notifications';\n\
              import type { B } from '@exact/clipboard';\n\
              import { type C } from \"zod/v4\";\n\
+             import { type C1, type C2 as C3, } from 'all-type-named';\n\
+             import { type X, y } from 'mixed-type-and-value';\n\
+             import def, { type Z } from 'default-plus-type';\n\
+             import { type as kind } from 'value-named-type';\n\
+             import { type type as T } from 'type-named-type';\n\
              export * from './local.js';\n\
              export type { D } from 'types-only';\n\
+             export { type E, type F as G } from 'export-named-type-only';\n\
+             export { type E, keep } from 'export-mixed';\n\
              import './side';\n\
              const later = await import(\"lazy-pkg\");\n\
+             const cjs = require('./cjs-helper');\n\
+             const ignored = obj.require('./not-a-require');\n\
              // import { d } from 'commented';\n\
              /* import { e } from 'blocked'; */\n\
              const url = 'https://example.com'; import x from 'after-url';\n\
@@ -814,13 +853,17 @@ mod tests {
              import { \"a-b\" as ab } from 'string-name';\n\
              const meta = import.meta.url;\n";
         assert_eq!(
-            specifiers(code),
+            read(code),
             [
                 "@exact/notifications",
-                "zod/v4",
+                "mixed-type-and-value",
+                "default-plus-type",
+                "value-named-type",
                 "./local.js",
+                "export-mixed",
                 "./side",
                 "lazy-pkg",
+                "./cjs-helper",
                 "after-url",
                 "named-type",
                 "string-name"
@@ -832,7 +875,12 @@ mod tests {
     /// neither imports nor hides an import (ECMA-262 §12).
     #[test]
     fn a_string_or_a_comment_neither_adds_nor_drops_an_import() {
-        let read = |code: &str| specifiers(code);
+        let read = |code: &str| {
+            specifiers(code)
+                .into_iter()
+                .map(|(spec, _)| spec)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
             read("const note = \"/*\";\nimport { rows } from \"@exact/ledger\";\nconst end = \"*/\";\n"),
             ["@exact/ledger"]
@@ -860,6 +908,87 @@ mod tests {
         assert_eq!(
             read("\u{feff}// notes\u{2028}import\u{a0}{ open } from \"@exact/hid\";\n"),
             ["@exact/hid"]
+        );
+    }
+
+    #[test]
+    fn walk_follows_package_imports_directory_main_and_cjs_require_and_skips_type_only_named() {
+        let fixture = Fixture::new("pkg-imports-main-cjs");
+        let app = &fixture.0;
+        fixture.write(&[
+            (
+                "package.json",
+                r##"{
+                  "imports": {
+                    "#capture": { "browser": "./lib/capture.ts", "default": "./lib/legacy.ts" },
+                    "#mode": { "import": "./lib/esm.ts", "require": "./lib/cjs-entry.cjs" },
+                    "#parts/*": "./lib/parts/*.ts",
+                    "#pkg": "@exact/camera"
+                  },
+                  "browser": {
+                    "./lib/replaced.js": "./lib/browser-hit.ts"
+                  }
+                }"##,
+            ),
+            (
+                "app.ts",
+                "import '#capture';\n\
+                 import '#mode';\n\
+                 import '#parts/lens';\n\
+                 import '#pkg';\n\
+                 import './client';\n\
+                 import './lib/replaced.js';\n\
+                 import { type Ghost } from './lib/type-only-local';\n\
+                 import { type OnlyType } from '@exact/clipboard';\n\
+                 export { type AlsoType } from '@exact/contacts';\n\
+                 const cjs = require('#mode');\n",
+            ),
+            ("lib/capture.ts", "import '@exact/media-capture';"),
+            ("lib/legacy.ts", "import '@exact/legacy-unused';"),
+            ("lib/esm.ts", "export const esm = 1;"),
+            (
+                "lib/cjs-entry.cjs",
+                "const helper = require('./cjs-leaf');\nconst ext = require('@exact/notifications');\nmodule.exports = helper;\n",
+            ),
+            ("lib/cjs-leaf.cjs", "module.exports = require('@exact/location');"),
+            ("lib/parts/lens.ts", "export const lens = 1;"),
+            ("lib/replaced.js", "import '@exact/replaced-unused';"),
+            ("lib/browser-hit.ts", "import '@exact/bluetooth';"),
+            ("lib/type-only-local.ts", "import '@exact/erased-local'; export type Ghost = number;"),
+            (
+                "client/package.json",
+                r#"{"main":"legacy.js","module":"entry.js"}"#,
+            ),
+            ("client/legacy.js", "import '@exact/client-legacy';"),
+            ("client/entry.js", "import './sub';"),
+            ("client/sub/package.json", r#"{"main":"./main-only.cjs"}"#),
+            ("client/sub/main-only.cjs", "module.exports = require('@exact/microphone');"),
+        ]);
+        assert_eq!(
+            fixture.scripts(app),
+            [
+                "app.ts",
+                "client/entry.js",
+                "client/sub/main-only.cjs",
+                "lib/browser-hit.ts",
+                "lib/capture.ts",
+                "lib/cjs-entry.cjs",
+                "lib/cjs-leaf.cjs",
+                "lib/esm.ts",
+                "lib/parts/lens.ts",
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(
+            imported(app),
+            BTreeSet::from([
+                "@exact/bluetooth".into(),
+                "@exact/camera".into(),
+                "@exact/location".into(),
+                "@exact/media-capture".into(),
+                "@exact/microphone".into(),
+                "@exact/notifications".into(),
+            ])
         );
     }
 }

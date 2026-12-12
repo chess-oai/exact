@@ -801,6 +801,11 @@ fn encode(mut packet: Value) -> String {
 
 #[path = "frame_health/android.rs"]
 pub(crate) mod android;
+#[path = "frame_health/display.rs"]
+pub mod display;
+#[cfg(test)]
+#[path = "frame_health/display_tests.rs"]
+mod display_tests;
 #[cfg(test)]
 #[path = "frame_health/tests.rs"]
 mod tests;

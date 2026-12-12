@@ -345,6 +345,32 @@ final class TextBalanceTests: XCTestCase {
         let clamped = engine.paragraph(spec(sentence, balance: true, clamp: 3), width: 180)
         XCTAssertEqual(lines(clamped, sentence)[1], "this section and keep the ")
     }
+
+    /// At a balanced break on a space-led run, the start room moves to the next line even when
+    /// it would have fit on the previous line (Chromium 159, #437).
+    func testBalancedBreakMovesSpaceLedStartRoomEvenWhenItFits() {
+        let pair = spans([("aa bb", 0, 0), (" cc dd", 20, 0)], size: 10)
+        XCTAssertEqual(balanced(pair, 70), ["aa bb ", "cc dd"])
+        let p70 = engine.paragraph(pair, width: 70)
+        XCTAssertEqual(p70.origin(1, align: 0, width: 70), 20, accuracy: 0.05, "balanced break moves 20px onto line 2 even though 30.1+20<=70")
+
+        // `aaaa<span style="padding-left:30px"> bbbb cc</span>` at 75px:
+        // greedy keeps 30px on line 1 (x=0 on line 2), balanced moves 30px to line 2 (x=30 on line 2).
+        var aaaaGreedy = spans([("aaaa", 0, 0), (" bbbb cc", 30, 0)], size: 10)
+        aaaaGreedy.balance = false
+        let greedy75 = engine.paragraph(aaaaGreedy, width: 75)
+        XCTAssertEqual(greedy75.origin(1, align: 0, width: 75), 0, accuracy: 0.05)
+        let aaaaBalanced = spans([("aaaa", 0, 0), (" bbbb cc", 30, 0)], size: 10)
+        let bal75 = engine.paragraph(aaaaBalanced, width: 75)
+        XCTAssertEqual(bal75.origin(1, align: 0, width: 75), 30, accuracy: 0.05)
+
+        // The queue's padded-runs example matches greedy and region worker.
+        let studies = spans([("a studies", 4, 12), (" lines of", 30, 4), (" we", 4, 0)], size: 10)
+        var studiesGreedy = studies
+        studiesGreedy.balance = false
+        XCTAssertEqual(lines(engine.paragraph(studiesGreedy, width: 62), "a studies lines of we"), ["a ", "studies ", "lines ", "of we"])
+        _ = balanced(studies, 62)
+    }
 }
 
 #if os(macOS)

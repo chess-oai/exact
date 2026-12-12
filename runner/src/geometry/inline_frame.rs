@@ -51,7 +51,11 @@ pub(super) fn inline_frame(kernel: &Kernel, scrolled: &Scrolled, view: ViewId) -
             rects,
             provisional: stale,
         } => {
-            let m = client_map(kernel, scrolled, owner, owner_frame);
+            let (left, top) = scrolled.offset(owner_key);
+            let m = mul(
+                client_map(kernel, scrolled, owner, owner_frame),
+                shift(-left, -top),
+            );
             bound_rects(m, rects, provisional || stale)
         }
         InlineAnswer::Viewport(mut answer) => {
@@ -97,11 +101,16 @@ pub(super) fn bound_rects(
             return GeometryAnswer::UNAVAILABLE;
         }
         first.get_or_insert(r);
-        // Prefer fragments with positive mapped area (a rotated zero-width
-        // ligature tail has positive viewport bounds, as in Chrome). When `m`
-        // collapses every fragment (e.g. `scale="0 1"`), fall back to
-        // intrinsically nonempty fragments before `first`.
-        if r[2] > r[0] && r[3] > r[1] {
+        // Prefer fragments whose linear extent under `m` has positive area (a
+        // 45°-rotated zero-width ligature tail has positive viewport bounds, as
+        // in Chrome, while a quarter-turn rotated one does not). Classifying
+        // by the linear part before translation keeps the decision invariant to
+        // scroll and box position. When `m` collapses every fragment (e.g.
+        // `scale="0 1"`), fall back to intrinsically nonempty fragments before
+        // `first`.
+        let linear_w = m[0].abs() * rect[2] + m[2].abs() * rect[3];
+        let linear_h = m[1].abs() * rect[2] + m[3].abs() * rect[3];
+        if linear_w > 0.0 && linear_h > 0.0 {
             union_rect(&mut mapped_bound, r);
         }
         if rect[2] > 0.0 && rect[3] > 0.0 {

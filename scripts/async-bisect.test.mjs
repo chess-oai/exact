@@ -31,7 +31,7 @@ test('only a finished probe can clear a failure; a failure it found still counts
   expect(probeOutcomes({ failures: [], checks: { test: { complete: true, status: 1 } } }, ['test: absent'])).toEqual({ 'test: absent': 'pass' });
 });
 
-import { checkout, withLaneEdits, run as runCheck, failureSelection, nothing, probeSteps, extraChecks, checks, fullCoverage, hostFullCoverage, shouldRunFull, nextFullState, gatedOutcome, covers, failureAffected, failures, owners, retainSkippedFailures, scrollRenderProbe, unfinishedAttribution, unfinishedStreak } from './async.mjs';
+import { checkout, withLaneEdits, run as runCheck, failureSelection, nothing, probeSteps, extraChecks, checks, fullCoverage, hostFullCoverage, shouldRunFull, nextFullState, gatedOutcome, covers, failureAffected, failures, owners, retainSkippedFailures, scrollRenderProbe, skippedTests, unfinishedAttribution, unfinishedStreak } from './async.mjs';
 import { Store, fingerprint } from './async-inputs.mjs';
 import { stoppedEarly } from './known.mjs';
 import { WALK_CASE } from '../bench/scroll-render/cases.mjs';
@@ -450,4 +450,27 @@ test('a case the bench found unfinished on three of its runs in a row is due a l
   expect(Object.keys(counts)).toEqual([unmeasured], 'a runtime the baseline is not for has its one issue already');
   // A run that measured it ends the streak
   expect(unfinishedStreak({ [unmeasured]: 2 }, { failures: [] }, new Set()).counts).toEqual({});
+});
+
+test('a skipped test at a probe is unknown rather than pass, and bisect does not clear or misblame it', async () => {
+  const log = [
+    "Test Case '-[ExactKitTests.MenuBarAdapterMacTests testMenuFocus]' skipped (0.012 seconds).",
+    "Test case 'WindowFocusMacTests.testWindowActivation()' skipped on 'My Mac' (0.004 seconds)",
+    "Test Case '-[ExactKitTests.OtherMacTests testHealthy]' passed (0.002 seconds).",
+  ].join('\n');
+  const skipped = skippedTests('macos', log);
+  const f1 = 'macos: ExactKitTests.MenuBarAdapterMacTests testMenuFocus failed';
+  const f2 = 'macos: ExactKitTests.WindowFocusMacTests testWindowActivation failed';
+  const f3 = 'macos: ExactKitTests.OtherMacTests testHealthy failed';
+  expect(skipped).toEqual([f1, f2]);
+  const probe = { failures: [], checks: { macos: { status: 0, complete: true, skippedTests: skipped } } };
+  expect(probeOutcomes(probe, [f1, f2, f3])).toEqual({ [f1]: 'unknown', [f2]: 'unknown', [f3]: 'pass' });
+  const bisected = await bisectFailures(['base', 'mid', 'tip'], [f1], async sha =>
+    sha === 'tip' ? { [f1]: 'fail' } : sha === 'mid' ? probeOutcomes(probe, [f1]) : { [f1]: 'pass' });
+  expect(bisected[f1]).toEqual({ unresolved: 'probe did not finish at mid', good: 'base', bad: 'tip' });
+  const hourly = { full: false, failures: [], owners: {}, checks: { macos: { status: 0, complete: true, skippedTests: [f1] } } };
+  retainSkippedFailures([f1, f3], hourly, { [f1]: ['xctest:macos:MenuBarAdapterMacTests'], [f3]: ['xctest:macos:OtherMacTests'] });
+  expect(hourly.failures).toEqual([f1]);
+  const bunSkipped = skippedTests('glue', 'bun test v1.4.2\n(skip) skipped case [0.10ms]\n');
+  expect(bunSkipped).toEqual(['glue: skipped case']);
 });

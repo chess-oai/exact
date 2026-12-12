@@ -380,7 +380,7 @@ impl<D: DataSource> Presenter<D> {
         self.advance_overdue(now);
         let before = self.chosen.get(&id).cloned();
         // Watched from here: a commit of these actions that writes the value ends the watch.
-        self.host.values.watch(id, Some(self.bound_text(id)));
+        self.host.watch_value(id);
         let (error, after) = self.defer_role_recovery(|p| {
             let mut error = None;
             let mut dispatched = false;
@@ -415,11 +415,11 @@ impl<D: DataSource> Presenter<D> {
         // until its bound value changes, as the web build's does
         // (`paint::control::choice`; kanban2 #5).
         if shown != value && !committed {
-            self.host.values.watch(id, Some(shown.clone()));
+            self.host.watch_value(id);
             self.chosen.insert(id, (value.to_owned(), shown.clone()));
             shown = value.to_owned();
         } else {
-            self.host.values.watch(id, None);
+            self.host.unwatch_value(id);
             self.chosen.remove(&id);
         }
         // A choice nothing binds shows without a commit.
@@ -491,6 +491,7 @@ impl<D: DataSource> Presenter<D> {
         let witness = display_frame::WitnessMenu {
             select: id,
             key: node.key,
+            serial: self.top.menu_serial,
             rect,
             row,
             offset,

@@ -123,7 +123,7 @@ impl<D: DataSource + 'static> Placed<D> {
         let unsent = owner.lock().unwrap().turn(Job::KeptReply {
             token: child,
             outcome,
-            snapshot: envelope::snapshot(store, &self.grants),
+            snapshot: envelope::snapshot_parsed(store, &self.parsed_grants),
             facts: store.facts(),
             guard: TurnGuard(record),
             reply,

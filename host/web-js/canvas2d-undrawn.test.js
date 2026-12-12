@@ -40,3 +40,20 @@ test("a canvas nothing draws says so in its state and the journal", async () => 
     }
   } finally { for (const [name, d] of kept) d ? Object.defineProperty(globalThis, name, d) : delete globalThis[name]; }
 });
+
+test("canvas2d agent advance wrapper forwards all arguments including timers", async () => {
+  const kept = ["getComputedStyle", "matchMedia", "MutationObserver", "document", "exact"].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  try {
+    globalThis.getComputedStyle = () => ({ color: "rgb(0, 0, 0)", direction: "ltr" });
+    globalThis.document = { documentElement: {}, addEventListener() {} };
+    const seen = [];
+    globalThis.exact = {
+      canvas2dGlue: () => ({ op() {} }),
+      advance: (...args) => { seen.push(args); return "ok"; },
+    };
+    const { engine } = await import("./canvas2d.js");
+    engine({ data: { logic: null, ready() {} }, clock: { now: 0, agent: true }, inflight: { n: 0 }, journal: [], After: [], views: new Map(), viewId: () => 1 });
+    expect(globalThis.exact.advance(0, false, undefined, false)).toBe("ok");
+    expect(seen).toEqual([[0, false, undefined, false]]);
+  } finally { for (const [name, d] of kept) d ? Object.defineProperty(globalThis, name, d) : delete globalThis[name]; }
+});

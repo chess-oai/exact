@@ -19,6 +19,12 @@ package protocol HeavyLeafHolding: AnyObject {
     func batchApplied(moved: Bool)
     /// The list moved.
     func scrolled()
+    #if os(iOS) || os(tvOS)
+    /// A finger began dragging a scroller: drop any display link while UIKit drives motion.
+    func dragBegan()
+    /// Scrolling came to rest: resume paced release if no scroller still moves and near leaves wait.
+    func scrollEnded()
+    #endif
     /// After a video node's create ops.
     func created(_ node: NodeView)
     /// Whether `node`'s platform view waits.

@@ -120,9 +120,51 @@ fn number(text: &str) -> Option<f64> {
 
 /// A length's number, a math function's folded by the kernel's `calc()`;
 /// `None` when the text is neither (a keyword, a token's name, a percentage
-/// inside a function, which only layout resolves).
+/// or viewport unit inside a function, which only layout resolves).
 fn length(text: &str) -> Option<f64> {
-    number(text).or_else(|| exact_kernel::style::scale::fold(text).map(f64::from))
+    number(text)
+        .or_else(|| exact_kernel::style::scale::fold(text).map(f64::from))
+        .or_else(|| math_font_px(text))
+}
+
+/// Evaluate a viewport-independent CSS math length (`max(23px, 1.3529rem)`,
+/// `min(...)`, `clamp(...)`, `calc(...)`) at CSS's default root font size.
+fn math_font_px(text: &str) -> Option<f64> {
+    if !text.contains('(') {
+        return None;
+    }
+    let mut probe = exact_kernel::StyleProps::default();
+    probe
+        .set_dynamic(
+            exact_kernel::StyleId::FontSize,
+            &exact_kernel::StyleValue::Text(text.into()),
+        )
+        .ok()?;
+    let spec = probe.relative.get_spec(exact_kernel::StyleId::FontSize)?;
+    if spec.is_container() {
+        return None;
+    }
+    let env0 = exact_kernel::Env::default();
+    let env1 = exact_kernel::Env {
+        viewport_width: 1000.0,
+        viewport_height: 1000.0,
+        ..Default::default()
+    };
+    let a = spec.px(
+        exact_kernel::StyleId::FontSize,
+        relative::MEDIUM,
+        relative::MEDIUM,
+        1.0,
+        &env0,
+    );
+    let b = spec.px(
+        exact_kernel::StyleId::FontSize,
+        relative::MEDIUM,
+        relative::MEDIUM,
+        1.0,
+        &env1,
+    );
+    (a == b && a.is_finite()).then_some(f64::from(a))
 }
 
 /// Why `value` on chain row `row` (a deny-list row, `font`, `transform`, or
@@ -171,9 +213,13 @@ pub fn denied(row: &str, value: &str) -> Option<String> {
             match length(v) {
                 Some(n) => (n == 0.0).then(|| format!("`{row}: {v}` gives it no room")),
                 None if keyword() => None,
-                // A text style's (its WebKit alias too) or a named length's.
+                // A text style's (its WebKit alias too), a capped text style, or a named length's.
                 None if relative::text_style(v).is_some()
-                    || relative::named_length(v).is_some() =>
+                    || relative::named_length(v).is_some()
+                    || matches!(
+                        relative::parse(v),
+                        Some((relative::Unit::TextStyleAtMost(_), _))
+                    ) =>
                 {
                     None
                 }
@@ -334,6 +380,7 @@ fn chain_rows(
     out: &mut Vec<LowerError>,
 ) -> Option<Vec<(String, Vec<Row>)>> {
     let chain = placement(c, out)?;
+    let transform_kfs = crate::box_transform::keyframe_names_from_decls(&file.keyframes);
     let mut in_svg = false;
     Some(
         chain
@@ -398,9 +445,12 @@ fn chain_rows(
                 for a in &combined {
                     if !svg && contract_syntax::media::base_attr(&a.name) == "transform" {
                         if a.name == "transform" {
-                            if let Some(rewritten) =
-                                crate::box_transform::rewrite_rows(&combined, a)
-                            {
+                            if let Some(rewritten) = crate::box_transform::rewrite_rows(
+                                tag,
+                                &combined,
+                                a,
+                                &transform_kfs,
+                            ) {
                                 rewritten.iter().for_each(&mut push_attr);
                                 continue;
                             }

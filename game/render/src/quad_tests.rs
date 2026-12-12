@@ -29,9 +29,12 @@ fn retained_quad_history_survives_removals_slot_reuse_and_lower_index_arrivals()
     }
     let mut sim = Sim::<Labels>::new(()).unwrap();
     let mut items = Vec::<crate::quads::Item<Placed>>::new();
-    crate::quads::feed(sim.world(), &mut items, true, false, false);
+    let mut parents = crate::world::ParentChanges::default();
+    parents.begin(sim.world());
+    crate::quads::feed(sim.world(), &mut items, true, false, None);
+    parents.commit();
     sim.run(20.);
-    crate::quads::feed(sim.world(), &mut items, false, true, false);
+    crate::quads::feed(sim.world(), &mut items, false, true, None);
     let w = sim.world_mut();
     let ids = [0, 1, 2, 3].map(|i| w.resolve(&format!("label-{i}")).unwrap());
     assert_eq!(items[2].poses.map(|p| p.position.x), [0., 1.]);
@@ -44,7 +47,7 @@ fn retained_quad_history_survives_removals_slot_reuse_and_lower_index_arrivals()
     assert_eq!(replacement.index(), ids[3].index());
     assert_ne!(replacement, ids[3]);
     w.propagate();
-    crate::quads::feed(w, &mut items, false, false, false);
+    crate::quads::feed(w, &mut items, false, false, None);
     assert_eq!(
         items.iter().map(|i| i.entity).collect::<Vec<_>>(),
         [ids[2], replacement, added]
@@ -58,7 +61,7 @@ fn retained_quad_history_survives_removals_slot_reuse_and_lower_index_arrivals()
     w.remove::<Visible>(ids[1]);
     w.remove::<Placed>(replacement);
     w.propagate();
-    crate::quads::feed(w, &mut items, false, false, false);
+    crate::quads::feed(w, &mut items, false, false, None);
     assert_eq!(
         items.iter().map(|i| i.entity).collect::<Vec<_>>(),
         [ids[0], ids[1], ids[2], added]
@@ -67,13 +70,18 @@ fn retained_quad_history_survives_removals_slot_reuse_and_lower_index_arrivals()
     assert_eq!(items[1].poses.map(|p| p.position.x), [1., 1.]);
     assert_eq!(items[2].poses.map(|p| p.position.x), [0., 1.]);
 
+    // Reparenting `ids[2]` snaps `ids[2]` without snapping an unrelated moving quad.
+    w.get_mut::<Transform>(ids[1]).unwrap().position.x = 5.;
     w.insert(ids[2], Parent(ids[0]));
     w.propagate();
-    crate::quads::feed(w, &mut items, false, false, true);
+    parents.begin(w);
+    crate::quads::feed(w, &mut items, false, true, Some(&parents));
+    parents.commit();
+    assert_eq!(items[1].poses.map(|p| p.position.x), [1., 5.]);
     assert_eq!(items[2].poses.map(|p| p.position.x), [11., 11.]);
     let saved = w.save();
     w.load(&saved).unwrap();
-    crate::quads::feed(w, &mut items, true, false, false);
+    crate::quads::feed(w, &mut items, true, false, None);
     assert!(items.iter().all(|i| i.poses[0] == i.poses[1]));
     assert_eq!(w.save(), saved, "presentation must not change saved state");
 }

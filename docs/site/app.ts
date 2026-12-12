@@ -1,8 +1,8 @@
 import type { Answer, Result, Sources } from './app.contract.d.ts';
-import { pages } from './content/index.ts';
+import { overview, pages } from './content/index.ts';
 import nav from './content/nav.ts';
-import moved from './content/redirects.ts';
 import { search } from './constants/search.ts';
+import { archivedVersions, LATEST_VERSION, resolveArchivedIndexAlias, resolveLatestAlias, versionPrefix } from './constants/versions.ts';
 import type { markdownHeadings } from './tools/markdown-headings.ts';
 
 export const appId = 'dev.exact.docs';
@@ -123,6 +123,7 @@ const suggested: SearchSection[] = numbered(
 const none = { title: '', href: '' };
 const missing: Page = {
   slug: 'notfound',
+  version: LATEST_VERSION,
   path: '',
   canonical: '',
   movedFrom: [],
@@ -151,6 +152,8 @@ const missing: Page = {
 
 const words = (s: string) => s.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length > 2);
 
+const movedPages = async () => (await import('./content/redirects.ts')).default;
+
 const cleaned = (url: string) => {
   const path = url.split(/[?#]/)[0].replace(/^\/+/, '/').replace(/\/index\.html$/, '/').replace(/\.(html|md)$/, '');
   return path.length > 1 ? path.replace(/\/+$/, '') : path;
@@ -160,11 +163,17 @@ const cleaned = (url: string) => {
 // or .md, no trailing slash. A listed old path gives its page; a page's own path (reached with a trailing slash
 // or an extension) gives itself. Else the pages sharing the most words with the URL are suggested, as
 // expo/docs' worker/url-recovery.ts suggests them.
-function resolve(url: string): Result<'resolveMoved'> {
+async function resolve(url: string): Promise<Result<'resolveMoved'>> {
   if (!url) return { to: '', go: '', suggestions: [] };
+  const moved = await movedPages();
   const clean = cleaned(url);
   const go = (to: string) => ({ to, go: `${to}?from=${encodeURIComponent(clean)}`, suggestions: [] });
   if (moved.redirects[clean]) return go(moved.redirects[clean]);
+  const alias = resolveLatestAlias(clean) ?? resolveArchivedIndexAlias(clean);
+  if (alias) {
+    const location = `${alias}${url.slice(url.search(/[?#]|$/))}`;
+    return { to: location, go: location, suggestions: [] };
+  }
   if (clean !== url && moved.pages.some(p => p.path === clean)) return { to: clean, go: clean, suggestions: [] };
   const asked = new Set(words(clean));
   const suggestions = moved.pages
@@ -193,12 +202,14 @@ async function textAt(url: string, cache?: RequestCache) {
   return await response.text();
 }
 
-function pageAt(given: string) {
+async function pageAt(given: string) {
+  const moved = await movedPages();
   const here = new URL(import.meta.url);
   const url = (given.startsWith('/') || /^https?:\/\//i.test(given)) && URL.canParse(given, here) ? new URL(given, here) : null;
   if (!url || ![here.origin, moved.origin].includes(url.origin)) throw new Error('path must start with "/", or be a URL of these docs.');
   const clean = cleaned(url.pathname);
-  const path = moved.redirects[clean] ?? (clean === '/index' ? '/' : clean);
+  const aliased = resolveLatestAlias(clean) ?? resolveArchivedIndexAlias(clean) ?? clean;
+  const path = moved.redirects[aliased] ?? (aliased === '/index' ? '/' : aliased);
   const page = moved.pages.find(page => page.path === path);
   if (!page) throw new Error(`No page is at ${clean}. search_docs and list_sections return the paths of the pages.`);
   return { ...page, location: `${path}${url.search}${url.hash}` };
@@ -272,26 +283,39 @@ async function searchResults(query: string, limit: number) {
   });
 }
 
+const archivedBannerMarkdown = (path: string, origin: string) => {
+  const archived = archivedVersions.find(v => {
+    const prefix = versionPrefix(v.id);
+    return path === prefix || path.startsWith(`${prefix}/`);
+  });
+  if (!archived) return '';
+  const prefix = versionPrefix(archived.id);
+  return `> ## Archived documentation\n> You are reading archived ${archived.label} documentation. For the latest documentation, fetch: ${origin}/llms.txt\n> Fetch the archived ${archived.label} index at: ${origin}${prefix}/llms.txt\n\n`;
+};
+
 const tools: Record<string, (path: string, text: string, count: number) => Promise<string>> = {
   search_docs: async (_path, query, limit) => JSON.stringify(await searchResults(query, limit)),
   get_page_markdown: async (given, section) => {
-    const { path, route } = pageAt(given);
-    if (!section) return markdownAt(route);
+    const { path, route } = await pageAt(given);
+    const { origin } = await movedPages();
+    const banner = archivedBannerMarkdown(path, origin || new URL(import.meta.url).origin);
+    if (!section) return banner + (await markdownAt(route));
     for (const cache of ['default', 'reload'] as const) {
       const { headings, digest } = await pageInfoAt(route, cache);
       const markdown = await markdownAt(route, cache);
       const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(markdown));
       const hex = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
-      if (hex === digest) return sectionsOf(markdown, headings, section, path);
+      if (hex === digest) return banner + sectionsOf(markdown, headings, section, path);
     }
     throw new Error(`The Markdown for ${path} changed while it was being read. Try again.`);
   },
   get_page_info: async given => {
-    const { route } = pageAt(given);
+    const { route } = await pageAt(given);
     const { path, title, description, modificationDate, headings } = await pageInfoAt(route);
     return JSON.stringify({ path, title, description, modificationDate, headings: headings.map(({ level, text }) => ({ level, text })) });
   },
-  get_site_overview: () => textAt('/assets/llms.txt'),
+  // Serve the overview from the same build as `moved.pages` rather than fetching unversioned `llms.txt` (#1388).
+  get_site_overview: async () => (await overview()).default,
   list_sections: async (area, section) => JSON.stringify(sectionsIn(area, section)),
 };
 
@@ -306,7 +330,7 @@ const sources: Sources = {
   resolveMoved: async ([url]): Promise<Result<'resolveMoved'>> => resolve(url),
   resolveToolPage: async ([given]): Promise<Result<'resolveToolPage'>> => {
     try {
-      return { url: pageAt(given).location, error: '' };
+      return { url: (await pageAt(given)).location, error: '' };
     } catch (error) {
       return { url: '', error: error instanceof Error ? error.message : String(error) };
     }

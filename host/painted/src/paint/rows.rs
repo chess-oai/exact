@@ -23,79 +23,8 @@ use exact_ink::counters::{self, Counter};
 use exact_kernel::id::{IdMap, IdSet};
 use exact_kernel::{NodeKey, PositionType};
 
-/// Node changes awaiting row invalidation, and the last unpainted commit's time.
-#[derive(Default)]
-pub struct Dirty {
-    hard: Vec<NodeKey>,
-    destroyed: bool,
-    moved: Vec<NodeKey>,
-    /// Nodes a commit bound to another item (LLP 1078).
-    renewed: Vec<NodeKey>,
-    /// When the latest commit landed, ms (where a numeric roll starts).
-    committed: Option<f64>,
-    /// A list a transition moves (a `d`, a `filter`, a clip) presented a
-    /// new value: a retained region's picture of it is stale.
-    moving: bool,
-}
-
-impl Dirty {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(crate) fn restore_commit(&mut self, at: Option<f64>) {
-        self.committed = self.committed.into_iter().chain(at).reduce(f64::max);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_nodes(&self) -> usize {
-        self.hard.len() + self.moved.len() + self.renewed.len()
-    }
-
-    /// Take node changes while keeping the commit time for the next paint's numeric roll.
-    pub(crate) fn take_changes(&mut self) -> Self {
-        let changes = std::mem::take(self);
-        self.committed = changes.committed;
-        changes
-    }
-
-    /// The changed nodes when the damage is known and none has lost its ancestry.
-    pub(crate) fn known_nodes(&self) -> Option<impl Iterator<Item = NodeKey> + '_> {
-        let nodes = self.hard.iter().chain(&self.moved).chain(&self.renewed);
-        (!self.destroyed && nodes.clone().next().is_some()).then(|| nodes.copied())
-    }
-
-    /// A commit's nodes, and when it landed (ms).
-    pub fn commit(&mut self, r: &exact_kernel::CommitReceipt, at: f64) {
-        self.committed = Some(at);
-        self.hard.extend(&r.touched);
-        self.hard.extend(&r.created);
-        self.hard.extend(&r.destroyed);
-        self.destroyed |= !r.destroyed.is_empty();
-        self.renewed.extend(&r.renewed);
-    }
-
-    /// A layout's moved frames; paragraphs whose exclusions changed, boxes
-    /// the kernel restyled in place, and nodes it published anew beside a
-    /// frame that stayed, as changed.
-    pub fn layout(&mut self, r: &exact_kernel::LayoutReceipt) {
-        let moved: IdSet<NodeKey> = r.changed.iter().copied().collect();
-        self.moved.extend(&r.changed);
-        self.hard.extend(&r.flow_changed);
-        self.hard.extend(&r.restyled);
-        self.hard
-            .extend(r.updated.iter().filter(|key| !moved.contains(*key)));
-    }
-
-    /// A node whose presentation changed.
-    pub fn node(&mut self, key: NodeKey) {
-        self.hard.push(key);
-    }
-
-    /// A node whose list value a transition moves presented a new one
-    /// (LLP 1003.003 D7): its row, and a retained region's picture, redraw.
-    pub fn moving(&mut self, key: NodeKey) {
-        self.hard.push(key);
-        self.moving = true;
-    }
-}
+mod dirty;
+pub use dirty::Dirty;
 
 struct RowFrame {
     node: NodeKey,
@@ -213,11 +142,17 @@ type Refer = (Recorder, (f32, f32));
 
 /// A kept row a drawing kept apart holds: its free waits until no drawing
 /// holds it.
-pub(crate) struct RowPin(u32);
+pub(crate) struct RowPin(u32, std::cell::Cell<bool>);
 
 impl RowPin {
     pub(crate) fn id(&self) -> u32 {
         self.0
+    }
+    pub(crate) fn is_live(&self) -> bool {
+        self.1.get()
+    }
+    pub(super) fn release(&self) {
+        self.1.set(false);
     }
 }
 
@@ -251,8 +186,8 @@ pub(super) struct Rows {
     /// [`sticky_parents`] and the walk it was found for.
     sections: Option<(u64, Rc<IdSet<ViewId>>)>,
     pub(super) sticky_scrollers: Option<IdSet<ViewId>>,
-    /// Nodes that are, or contain, a vertical scroller eligible for its own group.
-    pub(super) scroller_ancestors: Option<(u64, Rc<IdSet<ViewId>>)>,
+    /// Nodes that are, or contain, a scroller eligible for its own group.
+    pub(super) scroller_ancestors: Option<super::lift::ScrollerAncestors>,
     /// The controls' own states and choices the kept rows drew
     /// ([`Scene::controls`], [`Scene::chosen`]).
     controls: std::collections::BTreeMap<ViewId, bool>,
@@ -264,7 +199,7 @@ pub(super) struct Rows {
     pub(super) part_ancestors: IdSet<ViewId>,
     freed: Vec<u32>,
     /// The rows drawings kept apart hold, by id.
-    pins: HashMap<u32, std::rc::Weak<RowPin>>,
+    pub(super) pins: HashMap<u32, std::rc::Weak<RowPin>>,
     /// Rows no longer kept whose free waits for the drawings holding them.
     held: Vec<u32>,
     /// A drawing is being kept with rows by reference.
@@ -293,7 +228,12 @@ impl Rows {
     pub(super) fn pinned(&self) -> impl Iterator<Item = u32> + '_ {
         self.pins
             .iter()
-            .filter_map(|(&id, pin)| (pin.strong_count() > 0).then_some(id))
+            .filter_map(|(&id, pin)| pin.upgrade().is_some_and(|p| p.is_live()).then_some(id))
+    }
+
+    /// Whether a row is currently being recorded.
+    pub(super) fn recording(&self) -> bool {
+        self.recording.is_some()
     }
 
     /// Whether the last walk kept rows.
@@ -501,6 +441,44 @@ impl Painter {
                 }
             }
         }
+        if !dirty.inherited.is_empty() {
+            let inherited: IdSet<NodeKey> = dirty.inherited.into_iter().collect();
+            let mut ancestor_dirty: IdMap<NodeKey, bool> = IdMap::default();
+            let mut chain = Vec::new();
+            for (&row_key, row) in &mut self.rows.kept {
+                if row.stale {
+                    continue;
+                }
+                let mut at = kernel
+                    .node_by_key(row_key)
+                    .and_then(|n| n.parent)
+                    .and_then(|p| kernel.node(p))
+                    .map(|p| p.key);
+                let hit = loop {
+                    let Some(k) = at else {
+                        break false;
+                    };
+                    if let Some(&cached) = ancestor_dirty.get(&k) {
+                        break cached;
+                    }
+                    if inherited.contains(&k) {
+                        break true;
+                    }
+                    chain.push(k);
+                    at = kernel
+                        .node_by_key(k)
+                        .and_then(|n| n.parent)
+                        .and_then(|p| kernel.node(p))
+                        .map(|p| p.key);
+                };
+                for k in chain.drain(..) {
+                    ancestor_dirty.insert(k, hit);
+                }
+                if hit {
+                    row.stale = true;
+                }
+            }
+        }
         // A row bound to another item is a new row (LLP 1078): its kept
         // recording is the other item's, and a backend told the row was that
         // one draws it in the row's place until the new one is made. The
@@ -602,6 +580,7 @@ impl Painter {
             let all: Vec<u32> = self.rows.kept.drain().map(|(_, r)| r.id).collect();
             self.rows.freed.extend(all);
         }
+        self.release_dead_row_pins(scene.kernel);
     }
 
     /// At a walk's end: free what no longer draws.
@@ -628,13 +607,18 @@ impl Painter {
         }
         let held = std::mem::take(&mut self.rows.held);
         for id in std::mem::take(&mut self.rows.freed).into_iter().chain(held) {
-            if (self.rows.pins.get(&id)).is_some_and(|pin| pin.strong_count() > 0) {
+            if (self.rows.pins.get(&id))
+                .and_then(std::rc::Weak::upgrade)
+                .is_some_and(|p| p.is_live())
+            {
                 self.rows.held.push(id);
             } else {
                 self.backend.row_free(id);
             }
         }
-        self.rows.pins.retain(|_, pin| pin.strong_count() > 0);
+        self.rows
+            .pins
+            .retain(|_, pin| pin.upgrade().is_some_and(|p| p.is_live()));
     }
 
     /// A scroller's rows begin: the backend groups them; their boxes are noted.
@@ -649,6 +633,12 @@ impl Painter {
             .groups
             .push((id, walk.boxes.len(), walk.boxes.len()));
         self.rows.open_groups.push(at);
+    }
+
+    /// Rows on, whatever `EXACT_ROWS` the test runs under.
+    #[cfg(test)]
+    pub(crate) fn pin_rows(&mut self) {
+        self.rows.off = Some(false);
     }
 
     pub(super) fn group_end(&mut self, walk: &Walk<'_, '_>) {
@@ -692,7 +682,9 @@ impl Painter {
             && (self.rows.refer.is_some() || self.backend.rows() || self.backend.geometry_rows())
             && node.node_type.can_hold_children()
             && node.node_type.lays_out_children()
-            && (scrolls(y) || self.rows_wrapper(node.key))
+            && (scrolls(y)
+                || (scrolls(x) && self.backend.sideways_rows())
+                || self.rows_wrapper(node.key))
             && zoom::range(node).is_none()
     }
 
@@ -729,11 +721,16 @@ impl Painter {
             !std::env::var("EXACT_WRAPPED_ROWS").is_ok_and(|v| v == "0")
         });
         let [only] = children else { return false };
+        // A sole child that keeps rows of its own (a carousel) is no wrapper.
+        let keeps_rows = |n: &NodeRef<'_>| {
+            let (x, y) = effective_overflow(n);
+            scrolls(y) || (scrolls(x) && self.backend.sideways_rows())
+        };
         *ON && walk
             .scene
             .kernel
             .node(*only)
-            .is_some_and(|n| n.children().len() > 1 && !scrolls(effective_overflow(&n).1))
+            .is_some_and(|n| n.children().len() > 1 && !keeps_rows(&n))
     }
 
     /// A column with a sticky heading keeps its body rows apart.
@@ -987,14 +984,24 @@ impl Painter {
         if self.rows.recording.is_none() {
             return;
         }
-        let (x, y, w, h) = super::text_shadow::line_bounds(text);
-        let lines = (x + at.0, y + at.1, w, h);
-        if intersect(lines, content) == lines {
+        let (lx, ly, lw, lh) = super::text_shadow::line_bounds(text);
+        let lines = (lx + at.0, ly + at.1, lw, lh);
+        let (area, margin) = match text.paint_bounds(self.scale) {
+            Some((ix, iy, iw, ih)) => {
+                let area = if iw > 0.0 && ih > 0.0 {
+                    union(Some(lines), (ix + at.0, iy + at.1, iw, ih))
+                } else {
+                    lines
+                };
+                (area, 0.0)
+            }
+            None => (lines, MARGIN),
+        };
+        if intersect(area, content) == area {
             return;
         }
-        let (x, y, w, h) = bbox(ts, lines);
-        // Give the lines the same room for glyph overhang as the layout box.
-        self.row_reach((x - MARGIN, y - MARGIN, w + 2. * MARGIN, h + 2. * MARGIN));
+        let (x, y, w, h) = bbox(ts, area);
+        self.row_reach((x - margin, y - margin, w + 2. * margin, h + 2. * margin));
     }
 
     /// Whether a kept row draws what it would record now; `pictures`: its
@@ -1070,6 +1077,7 @@ impl Painter {
         let split_sections = self.backend.independent_section_rows();
         let geometry = self.backend.geometry_rows();
         if !(self.backend.rows() || geometry)
+            || (!geometry && self.backend.clipped_out())
             || walk.hit_space.is_some()
             || ts.kx != 0.0
             || ts.ky != 0.0
@@ -1079,7 +1087,7 @@ impl Painter {
             || (!split_sections
                 && self.backend.rows()
                 && self.backend.can_group()
-                && self.holds_nested_group(walk.scene.kernel, id))
+                && self.walks_for_nested_group(walk, &node, ts, offset, clip_rect))
         {
             // A backend that splits sections keeps one row group, the outer
             // scroller's, and none opens inside a layer capture. Another
@@ -1415,10 +1423,16 @@ impl Painter {
         {
             self.rows.referred.0 += 1;
         }
-        let pin = match self.rows.pins.get(&rid).and_then(std::rc::Weak::upgrade) {
+        let pin = match self
+            .rows
+            .pins
+            .get(&rid)
+            .and_then(std::rc::Weak::upgrade)
+            .filter(|p| p.is_live())
+        {
             Some(pin) => pin,
             None => {
-                let pin = Rc::new(RowPin(rid));
+                let pin = Rc::new(RowPin(rid, std::cell::Cell::new(true)));
                 self.rows.pins.insert(rid, Rc::downgrade(&pin));
                 pin
             }
@@ -1466,6 +1480,14 @@ fn same_picture(now: Option<&Arc<Bitmap>>, kept: &Option<std::sync::Weak<Bitmap>
             .and_then(std::sync::Weak::upgrade)
             .is_some_and(|t| Arc::ptr_eq(&t, n))
     })
+}
+
+/// The scrollers a sticky box sticks in. On a pixel grid (the Canvas
+/// recorder's) none of them has a row group ([`Painter::group_can_move`]).
+pub(crate) fn sticky_scrollers(kernel: &Kernel) -> IdSet<ViewId> {
+    (kernel.sticky_nodes().into_iter())
+        .filter_map(|key| kernel.sticky_constraint(key).map(|c| c.scroller))
+        .collect()
 }
 
 /// Whether an overflow scrolls: `scroll`, or `auto` (a scroller's default

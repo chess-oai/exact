@@ -5,6 +5,40 @@ struct TestWork;
 impl exact_runner::HostWork for TestWork {}
 
 #[test]
+fn fact_observations_cross_answer_and_parse_without_subscribing_to_secrets() {
+    struct Facts;
+    impl DataSource for Facts {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(&mut self, store: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            store.observe_fact();
+            Ok(Answer::Later(Request::get("https://example.test/")))
+        }
+        fn parse(
+            &mut self,
+            store: &mut Store,
+            _: &str,
+            _: &[Value],
+            _: Outcome,
+        ) -> Result<Answer, DataError> {
+            store.observe_fact_reads(2);
+            Err(DataError::Unavailable("fixture failure".into()))
+        }
+    }
+    let mut module = Session::new(Facts);
+    let mut store = Store::new("secret.keep session", []);
+    for (outcome, landed, facts) in [(None, true, 1), (Some(Outcome::Storage(vec![])), false, 3)] {
+        module
+            .dispatch(&call_request(None, &store, "facts", &[], outcome.as_ref()).unwrap())
+            .unwrap();
+        assert_eq!(call_reply(module.output(), &mut store).is_ok(), landed);
+        assert_eq!(store.fact_reads(), facts);
+        assert_eq!(store.take_secret_reads(), exact_runner::StoreReadSet::None);
+    }
+}
+
+#[test]
 fn a_module_store_obeys_the_hosts_scope_in_answers_and_parses() {
     struct Scoped;
     impl DataSource for Scoped {
@@ -543,6 +577,7 @@ fn reserved_store_writes_are_refused_before_any_other_write_is_applied() {
     encoded.u8(1);
     encoded.u32(0);
     encoded.u32(0);
+    encoded.u32(0);
     encoded.u32(2);
     for (name, value) in [("token", "first"), ("exact.kept.hidden", "not allowed")] {
         encoded.string(name);
@@ -824,6 +859,7 @@ fn invalid_held_results_are_refused_before_effects() {
         w.u8(1);
         w.u32(0); // topics
         w.u32(0); // draws of randomness
+        w.u32(0); // device facts
         w.u32(1);
         w.string("token");
         w.u8(1);
@@ -1049,7 +1085,7 @@ fn a_locked_name_crosses_the_seam_as_occupancy_alone() {
 
 #[test]
 fn cache_modes_cross_the_rust_module_seam() {
-    assert_eq!(ABI, 18);
+    assert_eq!(ABI, 20);
     let mut old = header(0).into_vec();
     old[..4].copy_from_slice(&(ABI - 1).to_le_bytes());
     assert!(matches!(reader(&old), Err(e) if e == "logic ABI version differs"));

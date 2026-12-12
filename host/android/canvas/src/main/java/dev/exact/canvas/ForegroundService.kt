@@ -107,11 +107,14 @@ class ForegroundClaim internal constructor(
     /** The types the service last promoted with that [promoted] was told of: it hears each new set once. */
     internal var told: Set<String> = emptySet()
 
-    /** Promote the service again with [types], which Android allows to add types (D2). */
+    /** Promote the service again with [types], which Android allows to add types (D2).
+     * When the service is already promoted and Android refuses the added types, the claim keeps its previous types
+     * rather than tearing down the live service. */
     fun types(types: Set<String>) {
         if (released || types == this.types) return
+        val previous = this.types
         this.types = types
-        Claims.changed(this)
+        if (!Claims.changedTypes(this, previous)) this.types = previous
     }
 
     /** The notification changed: [build] sets its parts again over the module's. */
@@ -131,6 +134,15 @@ class ForegroundClaim internal constructor(
 /** What [ExtensionContext.foregroundService] gives a package: claims on the host's services (LLP 1133.033 D2). */
 class ForegroundServices internal constructor(private val application: Context, private val extension: String, private val agent: () -> Boolean) {
     companion object {
+        /** Host-side foreground service claims outside an active [ExtensionContext] (e.g. cold FCM `exact-call`
+         * delivery before the session boots, LLP 1133.033 D12). */
+        fun forHost(application: Context, extension: String): ForegroundServices =
+            ForegroundServices(application.applicationContext, extension) { false }
+
+        /** Ensure the notification channel for [kind] exists and return its id, so a secondary ringing call posts
+         * on the same channel as the `Call` foreground service (LLP 1133.033 D11). */
+        fun ensureChannel(application: Context, kind: String): String = Claims.ensureChannel(application, kind)
+
         /** The media service reports its own promotion after Android accepts the foreground notification. */
         fun playbackPromoted(promoted: Boolean) {
             if (Claims.playback == promoted) return
@@ -283,17 +295,24 @@ internal object Claims {
         if (due.isNotEmpty()) Handler(Looper.getMainLooper()).post { due.filter { !it.released }.forEach { it.promoted(it) } }
     }
 
+    /** Ensure the notification channel for [kind] exists and return its id (`exact.<kind>`). */
+    fun ensureChannel(context: Context, kind: String): String {
+        val title = purpose(context, kind)
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val channel = "exact.$kind"
+        // A channel's importance cannot be raised once made: a call's rings (D11), a capture's is silent.
+        if (manager != null && manager.getNotificationChannel(channel) == null) {
+            val importance = if (kind == "call") NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_LOW
+            manager.createNotificationChannel(NotificationChannel(channel, title, importance))
+        }
+        return channel
+    }
+
     /** The service's notification: the oldest live claim's (D2), the module's parts first, then the claimant's (D4). */
     private fun notification(service: ForegroundService): Notification {
         val kind = service.kind
         val title = purpose(service, kind)
-        val manager = service.getSystemService(NotificationManager::class.java)
-        val channel = "exact.$kind"
-        // A channel's importance cannot be raised once made: a call's rings (D11), a capture's is silent.
-        if (manager.getNotificationChannel(channel) == null) {
-            val importance = if (kind == "call") NotificationManager.IMPORTANCE_HIGH else NotificationManager.IMPORTANCE_LOW
-            manager.createNotificationChannel(NotificationChannel(channel, title, importance))
-        }
+        val channel = ensureChannel(service, kind)
         val launch = service.packageManager.getLaunchIntentForPackage(service.packageName)
         val tap = launch?.let { PendingIntent.getActivity(service, 0, it, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT) }
         val icon = service.applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.ic_btn_speak_now
@@ -348,10 +367,36 @@ internal object Claims {
         }
     }
 
-    /** A claim's types or notification changed. */
+    /** A claim's notification changed. */
     fun changed(claim: ForegroundClaim) {
         if (claim.agent) return promoted(listOf(claim), claim.types)
         services[claim.kind]?.let { promote(it) }
+    }
+
+    /** A claim asked to change its types: validate manifest declaration and runtime grants, then re-promote.
+     * Returns false (leaving any already-promoted service intact) when the added types are not permitted. */
+    fun changedTypes(claim: ForegroundClaim, previous: Set<String>): Boolean {
+        if (claim.agent) { promoted(listOf(claim), claim.types); return true }
+        val app = claim.application
+        val added = claim.types - previous
+        if (added.any { !declared(app, claim.kind, it) }) return false
+        if ("microphone" in added && app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return false
+        if ("location" in added &&
+            app.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED &&
+            app.checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) return false
+        val service = services[claim.kind] ?: return true
+        return try {
+            val types = types(service.kind)
+            val mask = mask(types)
+            service.startForeground(ids.getValue(service.kind), notification(service), mask)
+            remember(service.kind, mask)
+            promoted(held.filter { it.kind == service.kind && !it.agent }, types)
+            true
+        } catch (e: Exception) {
+            Log.i("exact", "foreground service ${service.kind}: type upgrade refused: ${e.javaClass.simpleName}: ${e.message}")
+            false
+        }
     }
 
     fun release(claim: ForegroundClaim) {

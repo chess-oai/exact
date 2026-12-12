@@ -31,6 +31,36 @@ impl Kernel {
             .map(|slot| arena.local_id(slot))
     }
 
+    /// [`Self::resolve_id`] among the nodes `keep` admits, reusing `index` across repeated lookups
+    /// that share one filter (such as one document write).
+    pub fn resolve_id_among_in(
+        &self,
+        index: &IdIndex<u32>,
+        from: ViewId,
+        id: &str,
+        keep: impl Fn(ViewId) -> bool,
+    ) -> Option<ViewId> {
+        let arena = self.arena();
+        let named = self.selectors.lookup_id(id);
+        if named.is_empty() {
+            return None;
+        }
+        index
+            .resolve_cached_empty(
+                id,
+                arena.slot_of(from),
+                || {
+                    named
+                        .iter()
+                        .copied()
+                        .filter(|s| arena.is_live(*s) && keep(arena.local_id(*s)))
+                },
+                |slot| arena.parent(slot),
+                |slot| arena.children(slot).iter().copied(),
+            )
+            .map(|slot| arena.local_id(slot))
+    }
+
     /// [`Self::resolve_id`] among the nodes `keep` admits, for a host whose document names only some of
     /// them by this id.
     pub fn resolve_id_among(
@@ -39,17 +69,7 @@ impl Kernel {
         id: &str,
         keep: impl Fn(ViewId) -> bool,
     ) -> Option<ViewId> {
-        let arena = self.arena();
-        let named = self.selectors.lookup_id(id).iter().copied();
-        IdIndex::default()
-            .resolve(
-                id,
-                arena.slot_of(from),
-                || named.filter(|s| arena.is_live(*s) && keep(arena.local_id(*s))),
-                |slot| arena.parent(slot),
-                |slot| arena.children(slot).iter().copied(),
-            )
-            .map(|slot| arena.local_id(slot))
+        self.resolve_id_among_in(&IdIndex::default(), from, id, keep)
     }
 }
 
@@ -94,10 +114,45 @@ impl<K: Copy + Ord + Hash> IdIndex<K> {
         C: IntoIterator<Item = K>,
         I: IntoIterator<Item = K>,
     {
+        self.resolve_inner(id, from, candidates, parent, children, false)
+    }
+
+    /// Like [`Self::resolve`], also caching an empty filtered candidate set so repeated references
+    /// to an id whose live nodes were all filtered out stay O(1) without rescanning candidates.
+    /// Callers must only invoke this for ids known to exist in the tree so missing ids do not grow
+    /// the index.
+    pub fn resolve_cached_empty<C, I>(
+        &self,
+        id: &str,
+        from: Option<K>,
+        candidates: impl FnOnce() -> C,
+        parent: impl Fn(K) -> Option<K>,
+        children: impl Fn(K) -> I,
+    ) -> Option<K>
+    where
+        C: IntoIterator<Item = K>,
+        I: IntoIterator<Item = K>,
+    {
+        self.resolve_inner(id, from, candidates, parent, children, true)
+    }
+
+    fn resolve_inner<C, I>(
+        &self,
+        id: &str,
+        from: Option<K>,
+        candidates: impl FnOnce() -> C,
+        parent: impl Fn(K) -> Option<K>,
+        children: impl Fn(K) -> I,
+        cache_empty: bool,
+    ) -> Option<K>
+    where
+        C: IntoIterator<Item = K>,
+        I: IntoIterator<Item = K>,
+    {
         let mut entries = self.entries.borrow_mut();
         if !entries.contains_key(id) {
             let candidates: Vec<_> = candidates().into_iter().collect();
-            if candidates.is_empty() {
+            if candidates.is_empty() && !cache_empty {
                 return None;
             }
             let mut entry = Nearest {
@@ -224,5 +279,99 @@ mod tests {
             assert_eq!(siblings.get(), 3 * n as usize);
             assert_eq!(candidates_read.get(), n as usize);
         }
+    }
+
+    #[test]
+    fn filtered_index_caches_empty_and_keeps_repeated_bound_ids_linear() {
+        use crate::{NodeType, Op, PropId, PropValue};
+        let mut k = Kernel::with_monospace();
+        let n = 128u32;
+        let mut ops = Vec::with_capacity(n as usize * 5 + 8);
+        ops.push(Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        });
+        let mut children = Vec::with_capacity(n as usize + 1);
+        for i in 0..n {
+            let chart = 10 + i * 3;
+            let def = 11 + i * 3;
+            let use_node = 12 + i * 3;
+            ops.push(Op::CreateView {
+                id: chart,
+                node_type: NodeType::View,
+            });
+            ops.push(Op::CreateView {
+                id: def,
+                node_type: NodeType::View,
+            });
+            ops.push(Op::CreateView {
+                id: use_node,
+                node_type: NodeType::View,
+            });
+            ops.push(Op::SetProp {
+                id: def,
+                prop: PropId::Id,
+                value: PropValue::Str("shade".into()),
+            });
+            ops.push(Op::SetChildren {
+                id: chart,
+                children: vec![def, use_node],
+            });
+            children.push(chart);
+        }
+        // Add one literal fallback node outside the charts.
+        let literal = 9000u32;
+        ops.push(Op::CreateView {
+            id: literal,
+            node_type: NodeType::View,
+        });
+        ops.push(Op::SetProp {
+            id: literal,
+            prop: PropId::Id,
+            value: PropValue::Str("shade".into()),
+        });
+        children.push(literal);
+        ops.push(Op::SetChildren { id: 1, children });
+        ops.push(Op::AttachRoot { id: 1 });
+        k.apply(0, 1, &ops).unwrap();
+
+        // 1. All candidates filtered out: `keep` runs once per candidate, not once per reference.
+        let index_empty = IdIndex::default();
+        let calls_empty = Cell::new(0usize);
+        for i in 0..n {
+            let from = 12 + i * 3;
+            assert_eq!(
+                k.resolve_id_among_in(&index_empty, from, "shade", |_| {
+                    calls_empty.set(calls_empty.get() + 1);
+                    false
+                }),
+                None
+            );
+        }
+        assert_eq!(calls_empty.get(), (n + 1) as usize);
+
+        // 2. Literal fallback kept while N bound ids are excluded: resolves to `literal` in O(N).
+        let index_literal = IdIndex::default();
+        let calls_literal = Cell::new(0usize);
+        for i in 0..n {
+            let from = 12 + i * 3;
+            assert_eq!(
+                k.resolve_id_among_in(&index_literal, from, "shade", |v| {
+                    calls_literal.set(calls_literal.get() + 1);
+                    v == literal
+                }),
+                Some(literal)
+            );
+        }
+        assert_eq!(calls_literal.get(), (n + 1) as usize);
+
+        // 3. Missing ids do not grow the index.
+        for i in 0..64 {
+            assert_eq!(
+                k.resolve_id_among_in(&index_empty, 12, &format!("missing-{i}"), |_| true),
+                None
+            );
+        }
+        assert_eq!(index_empty.entries.borrow().len(), 1);
     }
 }

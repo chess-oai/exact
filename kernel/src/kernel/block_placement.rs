@@ -389,20 +389,24 @@ impl crate::Kernel {
         if !self.host_block_implied(view) {
             return None;
         }
+        let height = self.arena.slot_of(view).map_or(height, |slot| {
+            (height
+                - super::super::keyboard::modal_dialog_occupancy(
+                    &self.arena,
+                    slot,
+                    (width, height),
+                ))
+            .max(0.0)
+        });
         self.viewport_origin(view, (width, height))
     }
 
     /// Viewport border-box origin for a top-layer box (CSS 2 §10.3.7 and
     /// §10.6.4), whether its block is implied or host-supplied (e.g.
     /// `BlockAxis::Inset`).
-    pub fn viewport_origin(
-        &self,
-        view: crate::ViewId,
-        (width, height): (f32, f32),
-    ) -> Option<(f32, f32)> {
+    pub fn viewport_origin(&self, view: crate::ViewId, viewport: (f32, f32)) -> Option<(f32, f32)> {
         let node = self.node(view)?;
-        let env = self.arena.env_of(node.key.index);
-        let (s, f, env) = (node.style, node.frame, &*env);
+        let f = node.frame;
         let used = self.host_block_size(view)?;
         // Margins as laid out: `keep_inline` leaves `f.x` at `left + margin.left`.
         let tree = self
@@ -410,16 +414,31 @@ impl crate::Kernel {
             .as_deref()
             .and_then(crate::layout::LayoutMirror::tree_ref);
         let laid = self.arena.taffy(node.key.index).zip(tree);
-        let (starts, ends) = laid.map_or(
-            (
-                (f.x, f.y),
-                (used.0 - f.x - f.width, used.1 - f.y - f.height),
-            ),
+        let margin = laid.map_or(
+            [f.y, used.0 - f.x - f.width, used.1 - f.y - f.height, f.x],
             |(n, t)| {
-                let margin = t.layout(n).margin;
-                ((margin.left, margin.top), (margin.right, margin.bottom))
+                let m = t.layout(n).margin;
+                [m.top, m.right, m.bottom, m.left]
             },
         );
+        self.viewport_origin_measured(view, viewport, (f.width, f.height), margin)
+    }
+
+    /// Viewport border-box origin for a top-layer box given its measured
+    /// border-box `size` and resolved `[top, right, bottom, left]` `margin`
+    /// (CSS 2 §10.3.7 and §10.6.4), without requiring the trial block to be
+    /// committed onto the kernel first.
+    pub fn viewport_origin_measured(
+        &self,
+        view: crate::ViewId,
+        (width, height): (f32, f32),
+        size: (f32, f32),
+        margin: [f32; 4],
+    ) -> Option<(f32, f32)> {
+        let node = self.node(view)?;
+        let env = self.arena.env_of(node.key.index);
+        let (s, env) = (node.style, &*env);
+        let (starts, ends) = ((margin[3], margin[0]), (margin[1], margin[2]));
         let length = |d: crate::Dimension, basis: f32| {
             (d.resolve(env) != crate::Dimension::Auto).then(|| d.at_basis(env, basis))
         };
@@ -484,10 +503,10 @@ impl crate::Kernel {
             }
         };
         let x = axis(
-            [s.left.clone(), s.right.clone()],
+            node.physical_sides(crate::style::sides::Pair::Inset),
             node.physical_sides(crate::style::sides::Pair::Margin),
             starts.0,
-            f.width,
+            size.0,
             ends.0,
             width,
             true,
@@ -496,7 +515,7 @@ impl crate::Kernel {
             [s.top.clone(), s.bottom.clone()],
             [s.margin_top.clone(), s.margin_bottom.clone()],
             starts.1,
-            f.height,
+            size.1,
             ends.1,
             height,
             false,

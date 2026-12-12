@@ -43,18 +43,20 @@ final class CollectionOpeningIOSTests: XCTestCase {
     }
 
     func testTheShopWindowFinishesOpeningAndRestingOnDisplayFrames() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit runs UI updates, which build a list's owed rows, only for a window its scene shows") }
         let previous = ExactSession.asyncFills
         defer { ExactSession.asyncFills = previous }
         for asynchronous in [false, true] {
             ExactSession.asyncFills = asynchronous
-            try shopWindowOnDisplayFrames(asynchronous: asynchronous)
+            try shopWindowOnDisplayFrames(asynchronous: asynchronous, in: scene)
         }
     }
 
-    private func shopWindowOnDisplayFrames(asynchronous: Bool) throws {
+    private func shopWindowOnDisplayFrames(asynchronous: Bool, in scene: UIWindowScene) throws {
         let session = ExactApp.shared.makeSession(label: "shop-window-frames")
         let p = session.presenter
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 700))
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 400, height: 700)
         defer { session.destroy(); window.isHidden = true }
         window.addSubview(p.viewport); p.viewport.frame = window.bounds; window.makeKeyAndVisible()
         XCTAssertNil(session.boot(plan: try fixturePlan("SHOP_SCROLL"), size: window.bounds.size).error)

@@ -231,12 +231,19 @@ export function proofInputs(root, app, cachePath) {
     });
     if (ignored.status === 0) for (const path of ignored.stdout.split('\0').filter(Boolean)) ignoredMixed.add(resolve(path));
   }
+  // Shared non-app directories whose direct children include excluded build
+  // outputs (lines 38-39: root `target/`, `host/apple/.build/`, `host/web/dist`,
+  // `game/render/target`, …) bump their mtime when a first build creates or
+  // rotates those outputs. Keep their directory identity (as `ignoredMixed`
+  // does); every authored file inside them still carries its full stat.
+  const outputParents = new Set(['', 'game/', 'host/apple/', 'host/web/', 'game/render/']);
   for (const dir of directories) {
     const path = relative(root, dir).replaceAll('\\', '/'), file = path ? path + '/' : '';
     // Generated manifest/asset entry changes still require a rerun.
     const state = file === prefix || file.startsWith(prefix + 'assets/') ? assetState : authoredState;
     const key = statKey(dir);
-    state.push([file, ignoredMixed.has(dir) ? key.split(':').slice(0, 2).join(':') : key]);
+    const identityOnly = ignoredMixed.has(dir) || (!file.startsWith(prefix) && outputParents.has(file));
+    state.push([file, identityOnly ? key.split(':').slice(0, 2).join(':') : key]);
   }
   groups.authored.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   return {...Object.fromEntries(Object.entries({...groups,authoredState,assetState}).map(([kind,rows])=>[kind,createHash('sha256').update(JSON.stringify(rows)).digest('hex')])),reads,assetRows:assetState};

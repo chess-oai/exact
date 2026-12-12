@@ -1,6 +1,7 @@
 // The driver's keys and typed input: a chord as CDP's key event, the browser's and the
 // native carriers' key paths, a held key, a held device request's target, and the CLI's
 // `type` and `tap` forms. Split from agent.mjs, which re-exports each.
+import { shortcutKeyboard } from '../host/web/navigation/environment.js';
 import { randomBytes } from 'node:crypto';
 import { resolve } from 'node:path';
 import { dragArguments, dragWords } from './agent-drag.mjs';
@@ -151,11 +152,32 @@ export function cdpKey(chord) {
   return { code, key, vk, modifiers, text, location };
 }
 
+// The driver also accepts physical names (KeyK) outside aria-keyshortcuts'
+// vocabulary. Resolve only the portable modifier, preserving key spelling and order.
+function driverChord(chord, primary) {
+  const parts = chord.split('+'), index = parts.indexOf('Mod');
+  if (index < 0) return chord;
+  if (index === parts.length - 1 || index !== parts.lastIndexOf('Mod') ||
+      parts.includes('Meta') || parts.includes('Control') || (chord.endsWith('+') && !chord.endsWith('++'))) {
+    throw new MalformedOperation(`key: invalid Mod chord ${chord}`);
+  }
+  parts[index] = primary;
+  return parts.join('+');
+}
+
+/** Resolve against the browser under test, which may run on a different OS (#4075). */
+export async function browserChord(chord, evaluate) {
+  if (typeof chord !== 'string' || !chord.split('+').includes('Mod')) return chord;
+  const platform = await evaluate('navigator.userAgentData?.platform || navigator.platform');
+  return driverChord(chord, shortcutKeyboard({ platform }) === 1 ? 'Meta' : 'Control');
+}
+
 /** Validate before resolving a target, using the selected carrier's key vocabulary. */
 export async function validateKey(key, { host, browser }) {
-  const chord = String(key);
   // A native host parses the name itself and labels an unknown one in its reply; its vocabulary is its own.
   if (host !== 'web') return;
+  // The two concrete modifiers accept the same keys. Only delivery needs the page.
+  const chord = driverChord(String(key), 'Control');
   if (!browser || browser === 'chrome') cdpKey(chord);
   else {
     const { chordKeys } = await import('./agent-playwright.mjs');
@@ -401,11 +423,17 @@ export function mouseContact() {
   };
 }
 
+const TAP_FORMS = new Set([
+  'modifiers', 'at', 'down', 'hover', 'hold-state', 'history', 'mediasession', 'pictureinpicture',
+  'pinch', 'swipe', 'fingers', 'drop', 'dragenter', 'dragleave', 'into', 'wheel',
+  'mouse', 'contextmenu', 'auxclick', 'dblclick', 'clicks', 'stick',
+]);
+
 /** The CLI `tap` line's words after `tap` (LLP 1012 §1): `[target, opts]` for `s.tap`, or `[null, opts]` for a
  * held contact's phase when `held` says one is down (`move [by] <x> <y> [over <ms>]`, `hold [<ms>]`, `up`, `cancel`).
  * Strict: a word no form uses, a word twice, or a number that is none is refused by name, never dropped (so
  * `tap probe auxclick` is not sent as a left click). `drag` and a held request's `tap @N` are the caller's. */
-export function tapWords(args, held = false) {
+export function tapWords(args, held = false, { quoted = false } = {}) {
   const [first, form, ...rest] = args;
   const refuse = (why) => { throw new MalformedOperation(`tap${args.length ? ' ' + args.join(' ') : ''}: ${why}`); };
   if (first == null) refuse('needs a target');
@@ -438,10 +466,14 @@ export function tapWords(args, held = false) {
     return opts;
   };
   // A MIDI input's message (LLP 1125 §4): `tap midi "<input>" 90 3c 64`, each byte two hex digits; or its clock (D9):
-  // `tap midi "<input>" clock <bpm> <ms>`. The input may be quoted, as a test step quotes it.
-  const input = /^".*"$/.test(form ?? '') ? inputJSON(form) : form;
-  if (first === 'midi' && form !== undefined && rest.length && rest.every((w) => /^[0-9a-f]{2}$/i.test(w))) return [null, { midi: { input, data: rest.map((w) => parseInt(w, 16)) } }];
-  if (first === 'midi' && form !== undefined && rest[0] === 'clock') {
+  // `tap midi "<input>" clock <bpm> <ms>`. The input may be quoted, as a test step quotes it. A quoted `"midi"` target
+  // or an unquoted tap form keyword (`tap midi at 40 30`) taps the view named `midi`; quote a MIDI input whose name
+  // collides with a form (`tap midi "at" 90 3c 64`).
+  const quotedForm = /^".*"$/.test(form ?? '');
+  const input = quotedForm ? inputJSON(form) : form;
+  const midiForm = !quoted && first === 'midi' && form !== undefined && (quotedForm || !TAP_FORMS.has(form));
+  if (midiForm && rest.length && rest.every((w) => /^[0-9a-f]{2}$/i.test(w))) return [null, { midi: { input, data: rest.map((w) => parseInt(w, 16)) } }];
+  if (midiForm && rest[0] === 'clock') {
     const [bpm, ms] = [number(rest[1], 'clock'), number(rest[2], 'clock')];
     if (rest.length !== 3 || !(bpm > 0 && ms >= 0)) refuse('tap midi "<input>" clock <bpm> <ms> takes a tempo above 0 and a length');
     return [null, { midi: { input, clock: { bpm, ms } } }];
@@ -486,7 +518,7 @@ export function tapWords(args, held = false) {
     // A press at a point in the target, from its top left: whatever a finger there reaches (LLP 1012 §1), never aimed.
     case 'at': return [first, options(args.slice(1), ['at', 'modifiers'])];
     case 'down': return [first, { down: true, ...options(rest, ['at', 'modifiers']) }];
-    case 'hover': return [first, { hover: true, ...options(rest, []) }];
+    case 'hover': return [first, { hover: true, ...options(rest, ['at']) }];
     // A held state (LLP 1122 D8): `tap <target> hold-state active|hover|focus-visible|none`, as the host's own.
     case 'hold-state':
       if (rest.length !== 1 || !['active', 'hover', 'focus-visible', 'none'].includes(rest[0])) refuse('hold-state takes active, hover, focus-visible or none');
@@ -570,7 +602,7 @@ export function tapWords(args, held = false) {
       if (!['left', 'right'].includes(rest[0]) || !(rest.length === 3 || (rest.length === 5 && rest[3] === 'for'))) refuse('stick takes left or right, x and y in [-1, 1], and optionally for <ms>');
       return [first, { stick: rest[0], value: [number(rest[1], 'stick'), number(rest[2], 'stick')], ...(rest[3] === 'for' ? { for: number(rest[4], 'for') } : {}) }];
     // Most often a target of several words left unquoted (sb4 farm wave 4, 053: `tap Why are my…`).
-    default: refuse(`unknown word ${JSON.stringify(form)}; a target of several words is quoted inside the op (\`tap "${args.join(' ').replace(/["\\]/g, '\\$&')}"\`), and after a target come only: tap <target> [at <x> <y> [modifiers <M>] | modifiers <M> | down [at <x> <y>] [modifiers <M>] | wheel <dx> <dy> [gesture | fling | paced [plan <dx>,<dy>,<ms>;…] | hold] [at <x> <y>] [modifiers <M>] | wheel 0 0 release | mouse | dblclick [touch] | contextmenu | auxclick | clicks <1-3> (each [at <x> <y>] [modifiers <M>]) | hover | drop [<path…>] [--file <path>] [--item <type>=<value>] [--text "…"] [--url "…"] | dragenter [<path…>] [--file <path>] [--item <type>=<value>] [--text "…"] [--url "…"] | dragleave | into <key> … | pinch <scale> [at <x> <y>] | swipe <left|right|up|down> [at <x> <y>] | fingers <2-5> [at <x> <y>] | history <n> | mediasession <action> [seconds] | pictureinpicture <control> | drag …]`);
+    default: refuse(`unknown word ${JSON.stringify(form)}; a target of several words is quoted inside the op (\`tap "${args.join(' ').replace(/["\\]/g, '\\$&')}"\`), and after a target come only: tap <target> [at <x> <y> [modifiers <M>] | modifiers <M> | down [at <x> <y>] [modifiers <M>] | wheel <dx> <dy> [gesture | fling | paced [plan <dx>,<dy>,<ms>;…] | hold] [at <x> <y>] [modifiers <M>] | wheel 0 0 release | mouse | dblclick [touch] | contextmenu | auxclick | clicks <1-3> (each [at <x> <y>] [modifiers <M>]) | hover [at <x> <y>] | drop [<path…>] [--file <path>] [--item <type>=<value>] [--text "…"] [--url "…"] | dragenter [<path…>] [--file <path>] [--item <type>=<value>] [--text "…"] [--url "…"] | dragleave | into <key> … | pinch <scale> [at <x> <y>] | swipe <left|right|up|down> [at <x> <y>] | fingers <2-5> [at <x> <y>] | history <n> | mediasession <action> [seconds] | pictureinpicture <control> | drag …]`);
   }
 }
 
@@ -626,7 +658,7 @@ export function tapArguments(opts) {
   if (button.length > 1) throw new MalformedOperation(`tap: one of mouse, dblclick, contextmenu, auxclick and clicks at a time, not ${button.join(' and ')}`);
   if (opts.clicks !== undefined && ![1, 2, 3].includes(opts.clicks)) throw new MalformedOperation('tap … clicks: 1, 2 or 3');
   // A drag in's `dragenter` and `drop` take the point in the target's box where the drag is (LLP 1094.000 D18)
-  if (opts.at !== undefined && ((opts.hover && !opts.wheel) || opts.history !== undefined || opts.dragleave || opts.into)) throw new MalformedOperation('at is a point on a press, a click (mouse, dblclick, contextmenu, auxclick, clicks), a wheel, a contact, a pinch, a swipe, a tap of several fingers, a drag, or a drag in\'s dragenter or drop');
+  if (opts.at !== undefined && (opts.history !== undefined || opts.dragleave || opts.into)) throw new MalformedOperation('at is a point on a press, a hover, a click (mouse, dblclick, contextmenu, auxclick, clicks), a wheel, a contact, a pinch, a swipe, a tap of several fingers, a drag, or a drag in\'s dragenter or drop');
   if (opts.at !== undefined && (!Array.isArray(opts.at) || opts.at.length !== 2 || !opts.at.every(Number.isFinite))) throw new MalformedOperation('tap at needs two finite numbers');
   const modifiers = opts.modifiers ?? opts.drag?.modifiers;
   if (modifiers !== undefined && !String(modifiers).split('+').filter(Boolean).every(k => ['Shift', 'Control', 'Alt', 'Meta'].includes(k))) throw new MalformedOperation(`tap … modifiers: ${modifiers} is not Shift, Control, Alt and Meta joined by +`);

@@ -57,23 +57,25 @@ pub const LOOK_HOVER: u8 = 1;
 /// A look's state: `:focus-visible`.
 pub const LOOK_FOCUS_VISIBLE: u8 = 2;
 
-/// The rows a state look may set (LLP 1121 D8, stage 8 A's lowering).
-pub fn look_rows() -> StyleMask {
+/// The rows a state look may set for `state`, derived from `tables/schema.json`
+/// (LLP 1121 D8). Returns [`StyleMask::EMPTY`] for an unknown state.
+pub fn look_rows_for(state: u8) -> StyleMask {
+    let rows = match state {
+        LOOK_HOVER => crate::generated::LOOK_HOVER_ROWS,
+        LOOK_FOCUS_VISIBLE => crate::generated::LOOK_FOCUS_VISIBLE_ROWS,
+        _ => return StyleMask::EMPTY,
+    };
     let mut mask = StyleMask::EMPTY;
-    for id in [
-        crate::StyleId::BackgroundColor,
-        crate::StyleId::TextColor,
-        crate::StyleId::BorderColorTop,
-        crate::StyleId::BorderColorRight,
-        crate::StyleId::BorderColorBottom,
-        crate::StyleId::BorderColorLeft,
-        crate::StyleId::Opacity,
-        crate::StyleId::Scale,
-        crate::StyleId::BoxShadow,
-    ] {
+    for &id in rows {
         mask.set(id);
     }
     mask
+}
+
+/// The union of every row any state look may set, derived from `tables/schema.json`
+/// (LLP 1121 D8).
+pub fn look_rows() -> StyleMask {
+    look_rows_for(LOOK_HOVER).union(look_rows_for(LOOK_FOCUS_VISIBLE))
 }
 
 impl Op {

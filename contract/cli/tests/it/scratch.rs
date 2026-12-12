@@ -62,3 +62,29 @@ impl Drop for Scratch {
         }
     }
 }
+
+/// Copies `from` into `to` without following symlinks or descending into
+/// hidden directories, `node_modules`, or `target`.
+pub fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let name = entry.file_name();
+        let dest = to.join(&name);
+        if ft.is_dir() {
+            if name
+                .to_str()
+                .is_some_and(|n| matches!(n, "node_modules" | "target") || n.starts_with('.'))
+            {
+                continue;
+            }
+            copy_tree(&path, &dest);
+        } else if ft.is_file() {
+            std::fs::copy(&path, &dest).unwrap();
+        }
+    }
+}

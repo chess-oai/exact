@@ -17,7 +17,7 @@ package enum HostLog {
             note(session, "plan uses an unavailable capability; link \(product) and call \(product).install() before creating sessions")
         }
         for op in batch.ops {
-            if MarkdownLink.installed == nil, op.props["markup"] == "markdown" {
+            if MarkdownLink.installed == nil, op.props["markup"] == "markdown" || (op.props["atoms"].map { !$0.isEmpty && $0 != "[]" } ?? false) {
                 missing("ExactMarkdown")
             }
             if DragLink.installed == nil, op.op == .heightDrag || op.op == .transformDrag {

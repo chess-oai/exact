@@ -3,13 +3,12 @@
 //! as the web's same-document link and Apple's `ExactSession.follow` do. A
 //! path naming one of the app's routes is a location for the navigation
 //! root's `navigate`; an `http`, `https`, `mailto` or `tel` target leaves
-//! the app: the host's shell opens it (LLP 1115.001 D5), and a host with no
-//! shell, which has no browser, logs it instead.
+//! the app: the host's shell (LLP 1115.001 D5) or its URL opener opens it,
+//! and a host with neither, which has no browser, logs it instead.
 use super::*;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-pub(super) type UrlOpener = Box<dyn Fn(&str) -> Result<(), String>>;
 pub(super) type FileViewer =
     Box<dyn Fn(&str, &str, Option<&[std::path::PathBuf; 3]>, &str) -> Result<(), String>>;
 
@@ -40,11 +39,6 @@ pub(super) enum InlineHit {
 pub(super) type InlineBoxes = HashMap<ViewId, Rc<crate::paint::inline_frame::PaintedInline>>;
 
 impl<D: DataSource> Presenter<D> {
-    /// Use the window's default browser, mail app or dialer for external links.
-    pub fn set_url_opener(&mut self, open: impl Fn(&str) -> Result<(), String> + 'static) {
-        self.url_opener = Some(Box::new(open));
-    }
-
     /// Use the desktop carrier's native file previewer for `showFile(path, title=)` (LLP 1069.012).
     pub fn set_file_viewer(
         &mut self,
@@ -193,7 +187,7 @@ impl<D: DataSource> Presenter<D> {
         link: PressLink,
         now_ms: f64,
     ) -> Option<ViewId> {
-        self.follow(from, &link.href?, now_ms);
+        self.follow(link.owner, &link.href?, now_ms);
         Some(from)
     }
 
@@ -242,7 +236,7 @@ impl<D: DataSource> Presenter<D> {
         let retained = self.brush.region_blocks_action(id);
         let live = mode == PaintHit::Current && !retained;
         let slop = (!b.projected()).then(|| inline.slop_read(kernel, live, retained));
-        let allowed = |view| self.display.allows(kernel, view);
+        let allowed = |view| self.display.allows(kernel, view) && (!live || self.host.paints(view));
         let hit = inline.run_at(kernel, sx, sy, live, slop, false, allowed)?;
         let valid = live || (inline.node_intact(kernel, hit) && allowed(hit));
         let mut at = Some(hit);
@@ -411,7 +405,10 @@ impl<D: DataSource> Presenter<D> {
                     }))
             {
                 return Some(
-                    if child_restricts || !inline.is_eligible(kernel, leaf_id, mode.live) {
+                    if child_restricts
+                        || !inline
+                            .is_eligible(kernel, leaf_id, mode.live, &mut |v| self.host.paints(v))
+                    {
                         hit
                     } else {
                         leaf_id
@@ -458,7 +455,8 @@ impl<D: DataSource> Presenter<D> {
             return InlineHit::Miss;
         }
         let slop = (!b.projected()).then(|| inline.slop_read(kernel, mode.live, mode.retained));
-        let allowed = |view| self.display.allows(kernel, view);
+        let allowed =
+            |view| self.display.allows(kernel, view) && (!mode.live || self.host.paints(view));
         let Some(run) = inline.run_at(kernel, sx, sy, mode.live, slop, mode.outer, allowed) else {
             return InlineHit::Miss;
         };
@@ -582,7 +580,7 @@ impl<D: DataSource> Presenter<D> {
     ) -> Option<PaintedBox> {
         let kernel = self.host.kernel();
         let node = kernel.node(id)?;
-        if node.node_type != NodeType::Text || !crate::paint::paints(kernel, id, None) {
+        if node.node_type != NodeType::Text || !self.host.paints(id) {
             return None;
         }
         let parent = self.inline_block_in(id, boxes)?;
@@ -606,6 +604,39 @@ impl<D: DataSource> Presenter<D> {
                 .is_some_and(positive)
     }
 
+    /// Add focusable inline descendants in `inside` whose paragraphs shape to a
+    /// positive rectangle before the dialog's first frame is painted or acknowledged.
+    pub(super) fn extend_inline_boxes(
+        &self,
+        inside: &[ViewId],
+        boxed: &mut std::collections::BTreeSet<ViewId>,
+    ) {
+        let kernel = self.host.kernel();
+        let has_inline = inside.iter().any(|&cand| {
+            !boxed.contains(&cand)
+                && !self.alert_message(cand)
+                && kernel
+                    .node(cand)
+                    .is_some_and(|n| n.node_type == NodeType::Text && n.is_inline_run())
+                && self.focusable(cand)
+                && self.focus_refusal(cand).is_none()
+        });
+        if !has_inline {
+            return;
+        }
+        let (boxes, inline) = self.geometry_probe(&self.stage_shows(), false);
+        for &cand in inside {
+            if !boxed.contains(&cand)
+                && !self.alert_message(cand)
+                && self
+                    .inline_box_in(cand, &boxes, &inline)
+                    .is_some_and(|b| b.rect.2 > 0.0 && b.rect.3 > 0.0)
+            {
+                boxed.insert(cand);
+            }
+        }
+    }
+
     /// Each non-empty wrapped line fragment of inline node `id`, paired with a
     /// glyph-aligned viewport aim point inside `PaintedInline::under_run_at`'s glyph band.
     pub(super) fn inline_fragment_boxes(&self, id: ViewId) -> Vec<(PaintedBox, (f32, f32))> {
@@ -613,7 +644,7 @@ impl<D: DataSource> Presenter<D> {
         let Some(node) = kernel.node(id) else {
             return Vec::new();
         };
-        if node.node_type != NodeType::Text || !crate::paint::paints(kernel, id, None) {
+        if node.node_type != NodeType::Text || !self.host.paints(id) {
             return Vec::new();
         }
         let Some(parent) = self.inline_block(id) else {
@@ -706,9 +737,9 @@ impl<D: DataSource> Presenter<D> {
         if self.leave(target) {
             return;
         }
-        // No browser, mail or phone app on the headless/DRM host.
+        // Neither a shell nor a URL opener: no browser, mail app or dialer.
         self.host.log(format!(
-            "openURL {target}: the Linux host has no browser to open it in"
+            "openURL {target}: this host has no browser to open it in"
         ));
     }
 
@@ -797,3 +828,66 @@ impl<D: DataSource> Presenter<D> {
 #[cfg(test)]
 #[path = "links_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod owner_follow_tests {
+    use super::*;
+
+    #[test]
+    fn inner_press_handler_removing_its_node_still_follows_enclosing_route_link() {
+        let source = r#"routes nav
+  home "/"
+    next "/next"
+
+component App
+  state showInner = true
+  action follow(loc: string)
+    nav = go(nav, loc)
+  action hideInner
+    showInner = false
+  view
+    main navigationKey="home" navigate=follow width=320 height=240
+      text top(nav).url testId="url"
+      link href="/next" testId="wrap" width=200 height=60
+        if showInner
+          box testId="inner" press=hideInner width=200 height=60
+            text "Go"
+        else
+          text "Gone"
+"#;
+        let (mut p, error) = Presenter::boot_with_fixture_fonts(
+            &crate::test_plan(source),
+            (),
+            (320., 240.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.frame();
+        let k = p.host.kernel();
+        let inner = k.node_by_key(k.find_by_test_id("inner")[0]).unwrap().id;
+        let (x, y, w, h) = p.rect_of(inner).unwrap();
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+        assert!(p.pointer_down(cx, cy, 1.).is_ok());
+        assert!(p.pointer_up(cx, cy, 2.).is_ok());
+        assert_eq!(
+            p.host.runner().slot("showInner"),
+            Some(&exact_plan::Value::Bool(false))
+        );
+        let url = p
+            .host
+            .kernel()
+            .node_by_key(p.host.kernel().find_by_test_id("url")[0])
+            .unwrap()
+            .props
+            .str(PropId::Text);
+        assert_eq!(url, Some("/next"));
+        let logs: Vec<&str> = p.host.runner().journal().collect();
+        assert!(
+            !logs.iter().any(|line| line.contains("no navigation root")),
+            "expected no stranded-link log: {logs:?}"
+        );
+    }
+}

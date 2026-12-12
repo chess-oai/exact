@@ -67,7 +67,7 @@ impl<D: DataSource> Runner<D> {
         if answer.get(LISTS) != Some(&Json::Bool(true)) {
             return answer;
         }
-        let refused = match self.effect_refusal(row, args) {
+        let refused = match self.effect_refusal(row, args, &[]) {
             Some(refusal) => Err(refusal),
             None => self.apply_effect(row, args),
         };

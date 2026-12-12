@@ -68,7 +68,8 @@ package enum TextStyle {
                         color: color,
                         overflowWrap: style["overflow_wrap"]?.string == "anywhere" ? 2 : style["overflow_wrap"]?.string == "break-word" ? 1 : 0, direction: rtl ? 1 : 0, whiteSpace: whiteSpace, strut: strut.scaled(fit))
         spec.ellipsis = lineClamp == 0 && clips && style["text_overflow"]?.string == "ellipsis"
-        spec.natural = isNatural(style) && props["markup"] != "markdown" // its source is not what it shows, as the kernel measures it
+        let hasAtoms = props["atoms"].map { !$0.isEmpty && $0 != "[]" } ?? false
+        spec.natural = isNatural(style) && props["markup"] != "markdown" && !hasAtoms // its source is not what it shows, as the kernel measures it
         spec.source = source
         spec.textIndent = CGFloat(Float(number("text_indent")))
         switch style["hyphens"]?.string {

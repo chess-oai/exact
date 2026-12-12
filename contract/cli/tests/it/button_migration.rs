@@ -8,17 +8,27 @@ use std::path::{Path, PathBuf};
 fn sources(path: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(path)
         .unwrap()
-        .map(|e| e.unwrap().path())
+        .map(|e| e.unwrap())
         .collect();
-    entries.sort();
-    for path in entries {
-        // An installed package's copy is the package's, not the app's source.
-        if path.is_dir() && path.file_name().is_some_and(|n| n == "node_modules") {
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let Ok(ft) = entry.file_type() else {
             continue;
-        }
-        if path.is_dir() {
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            // Skip installed packages, build output, and hidden directories
+            // such as `.exact`.
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| matches!(n, "node_modules" | "target") || n.starts_with('.'))
+            {
+                continue;
+            }
             sources(&path, out);
-        } else if path.extension().is_some_and(|e| e == "contract")
+        } else if ft.is_file()
+            && path.extension().is_some_and(|e| e == "contract")
             && !path.to_string_lossy().ends_with(".test.contract")
         {
             out.push(path);
@@ -191,4 +201,54 @@ fn every_app_corpus_and_example_compiles_and_the_button_migration_is_complete() 
     );
     assert!(compiled > 80, "no roots found");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sources_and_copy_tree_do_not_follow_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = Scratch::new(format!("exact-sweep-symlinks-{}", std::process::id()));
+    let root = dir.canonicalize().unwrap();
+    let app = root.join("app.contract");
+    let nested_dir = root.join("nested");
+    let nested = nested_dir.join("part.contract");
+    let nested_test = nested_dir.join("part.test.contract");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::write(&app, "component App\n  view\n    text \"ok\"\n").unwrap();
+    std::fs::write(&nested, "component Part\n  view\n    text \"part\"\n").unwrap();
+    std::fs::write(&nested_test, "test \"skip\"\n").unwrap();
+
+    // Direct self-cycle, `.exact/checkout` cycle, hidden file, package copy,
+    // and file symlink must all be skipped without looping.
+    symlink(&root, root.join("cycle")).unwrap();
+    std::fs::create_dir_all(root.join(".exact")).unwrap();
+    symlink(&root, root.join(".exact/checkout")).unwrap();
+    std::fs::write(root.join(".exact/hidden.contract"), "component Hidden\n").unwrap();
+    std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    std::fs::write(
+        root.join("node_modules/pkg/pkg.contract"),
+        "component Pkg\n",
+    )
+    .unwrap();
+    symlink(&app, root.join("alias.contract")).unwrap();
+
+    let mut found = Vec::new();
+    sources(&root, &mut found);
+    assert_eq!(found, vec![app, nested]);
+
+    let copied = Scratch::new(format!("exact-copy-symlinks-{}", std::process::id()));
+    crate::scratch::copy_tree(&root, &copied);
+    assert!(copied.join("app.contract").is_file());
+    assert!(copied.join("nested/part.contract").is_file());
+    assert!(!copied.join("cycle").exists());
+    assert!(!copied.join(".exact").exists());
+    assert!(!copied.join("node_modules").exists());
+    assert!(!copied.join("alias.contract").exists());
+
+    let text = contract::native::app_text(&root);
+    assert!(text.contains("component App"));
+    assert!(text.contains("component Part"));
+    assert!(!text.contains("component Hidden"));
+    assert!(!text.contains("component Pkg"));
 }

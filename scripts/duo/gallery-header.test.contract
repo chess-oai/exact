@@ -1,0 +1,25 @@
+// Run on an iPhone Duo simulator with `bun scripts/agent.mjs ios --app ui-gallery --chrome platform --touch platform --test scripts/duo/gallery-header.test.contract`
+test "the range control moves with the large title and content after opening the Duo" on ios
+  fold 0
+  rotate portrait
+  type "gallery-nav" "/demo/css"
+  clock settle
+  tap "gallery" drag 0 -240 from 125 280 over 320
+  clock settle
+  fold 180
+  rotate portrait
+  clock settle
+  tap "gallery" drag 0 490 from 125 140 over 350
+  // Let UIKit's scroll and large-title animations finish on the platform clock.
+  clock +1100 real
+  expect layout "range-bar-css" bottom == layout "gallery" top within 1
+  expect layout "intro-css" top == layout "range-bar-css" bottom + 12 within 1
+  // The scrollport stays in place. While the finger is down, the range bar moves away from it and keeps its gap to the content.
+  tap "gallery" drag 0 105 from 125 110 over 350 hold 800 during "expect layout \"range-bar-css\" bottom >= layout \"gallery\" top + 24" "expect layout \"intro-css\" top == layout \"range-bar-css\" bottom + 12 within 2"
+  clock +900 real
+  expect layout "range-bar-css" bottom == layout "gallery" top within 1
+  tap "range-css-standard"
+  expect state limit == "standard"
+  // Compare the final layout with a fresh detail route, whose UIKit title starts inline on the open Duo.
+  tap "gallery" drag 0 -250 from 125 300 over 350
+  clock +900 real

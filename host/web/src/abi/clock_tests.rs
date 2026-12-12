@@ -338,12 +338,12 @@ fn kind_eight_carries_one_message_or_those_that_arrived_together() {
 }
 
 /// On the wasm target, `contextmenu` goes through the ordinary `exact_dispatch` path: the batch
-/// carries `"menu":"open"` only when the arriving `contextmenu` ran synchronously and did not call
-/// `preventDefault()`, never when it called `preventDefault()`, was queued behind a `change()` task,
-/// or failed at NaN; due timers and earlier held inputs calling `preventDefault()` never cancel it,
-/// and the flag is consumed once (LLP 1021 §5.1).
+/// carries `"prevented"` only when the arriving `contextmenu` ran synchronously, `true` when it
+/// called `preventDefault()`, and none when it was queued behind a `change()` task or failed at
+/// NaN; due timers and earlier held inputs calling `preventDefault()` never answer for it, and the
+/// answer is consumed once (LLP 1021 §5.1).
 #[test]
-fn contextmenu_batch_reports_open_only_when_arriving_action_answers_without_preventing() {
+fn contextmenu_batch_reports_only_the_arriving_actions_prevent_default() {
     let src = r#"component App
   state log = ""
   state armed = 0
@@ -426,19 +426,19 @@ fn contextmenu_batch_reports_open_only_when_arriving_action_answers_without_prev
     let after_timer = view_of(&bridge, "afterTimer");
     let inherits = view_of(&bridge, "inherits");
 
-    // 1. Listening action answers synchronously -> `"menu":"open"`.
+    // 1. Listening action answers synchronously -> not prevented.
     let b1 = send(&mut bridge, listens, 10, "4,4,2,2,0.5,mouse,1,4,4", 10.0);
-    assert_eq!(b1["menu"], "open");
+    assert_eq!(b1["prevented"], false);
 
-    // 2. Non-contextmenu event after listening menu never inherits `"menu"`.
+    // 2. Non-contextmenu event after listening menu never inherits `"prevented"`.
     let bw = send(&mut bridge, listens, 37, "4,4,0,10,0,", 10.0);
-    assert!(bw.get("menu").is_none());
+    assert!(bw.get("prevented").is_none());
 
-    // 3. Claiming action answers synchronously with preventDefault -> omits `"menu"`.
+    // 3. Claiming action answers synchronously with preventDefault -> prevented.
     let b2 = send(&mut bridge, claims, 10, "4,4,2,2,0.5,mouse,1,4,4", 20.0);
-    assert!(b2.get("menu").is_none());
+    assert_eq!(b2["prevented"], true);
 
-    // 4. Due `after(1)` timer calling preventDefault before listening contextmenu -> still `"open"`.
+    // 4. Due `after(1)` timer calling preventDefault before listening contextmenu -> not prevented.
     let _ = send(
         &mut bridge,
         after_timer,
@@ -453,35 +453,35 @@ fn contextmenu_batch_reports_open_only_when_arriving_action_answers_without_prev
         "4,4,2,2,0.5,mouse,1,4,4",
         31.0,
     );
-    assert_eq!(b3["menu"], "open");
+    assert_eq!(b3["prevented"], false);
     assert!(log(&bridge).ends_with("timer;listen;"));
 
     // 5. Held pointerdown calling preventDefault on the same node (`inherits`) before listening
-    //    contextmenu -> still `"open"`, because only the arriving contextmenu's commands count.
+    //    contextmenu -> not prevented, because only the arriving contextmenu's commands count.
     let _ = send(&mut bridge, inherits, 2, "", 40.0);
     let _ = send(&mut bridge, inherits, 29, "4,4,2,2,0.5,mouse,1,4,4", 40.0);
     let b4 = send(&mut bridge, inherits, 10, "4,4,2,2,0.5,mouse,1,4,4", 40.0);
-    assert_eq!(b4["menu"], "open");
+    assert_eq!(b4["prevented"], false);
     assert!(
         log(&bridge).ends_with("primed;grab;listen;"),
         "log={}",
         log(&bridge)
     );
 
-    // 6. Queued behind a due `change()` task (`chained`) -> omits `"menu"` (listener prevents);
-    //    the later `advance` running the queued contextmenu also omits `"menu"`.
+    // 6. Queued behind a due `change()` task (`chained`) -> no answer (the listener prevents);
+    //    the later `advance` running the queued contextmenu answers nothing either.
     let _ = send(&mut bridge, chained, 29, "4,4,2,2,0.5,mouse,1,4,4", 50.0);
     let b5 = send(&mut bridge, chained, 10, "4,4,2,2,0.5,mouse,1,4,4", 50.0);
-    assert!(b5.get("menu").is_none());
+    assert!(b5.get("prevented").is_none());
     let b5_adv = advance(&mut bridge, 50.0);
-    assert!(b5_adv.get("menu").is_none());
+    assert!(b5_adv.get("prevented").is_none());
     assert!(log(&bridge).ends_with("changed;claim;"));
 
-    // 7. Refused at NaN inside Runner -> `take_contextmenu_prevented()` is `None`.
+    // 7. Refused at NaN inside Runner -> `take_arrival_prevented()` is `None`.
     let runner = bridge.host.as_mut().unwrap().runner_mut();
     let refused = runner.dispatch_at(listens, exact_runner::Event::Contextmenu, f64::NAN);
     assert!(refused.error.is_some());
-    assert_eq!(runner.take_contextmenu_prevented(), None);
+    assert_eq!(runner.take_arrival_prevented(), None);
 }
 
 /// When a due timer pushes host commands before an arriving `contextmenu` poisons the runner
@@ -528,5 +528,222 @@ fn contextmenu_render_error_after_due_timer_command_does_not_panic() {
         batch.get("error").and_then(|v| v.as_str()).is_some(),
         "expected render error batch, got {batch}"
     );
-    assert_eq!(batch["menu"], "open");
+    assert_eq!(batch["prevented"], false);
+}
+
+/// A dialog's `cancel` (kind 27) answers whether its own action called `preventDefault()`, which
+/// its DOM listener reads to keep the dialog open (LLP 1021 §4). Held behind a due `change()` task,
+/// it answers nothing, then or when it runs; so the listener first advances to its arrival,
+/// applying each batch the runner yields, and the action it then dispatches still answers.
+#[test]
+fn a_dialog_cancel_batch_reports_its_own_prevent_default() {
+    let src = r#"component App
+  state refuse = true
+  state armed = 0
+  action asked
+    if refuse
+      preventDefault()
+  action allow(e: PointerEvent)
+    refuse = false
+  action arm(e: PointerEvent)
+    armed = armed + 1
+  action changed
+    refuse = true
+  task watch when armed > 0 key=armed
+    change(changed)
+  view
+    column
+      box testId="allow" pointerdown=allow
+      box testId="arm" pointerdown=arm
+      dialog testId="d" cancel=asked
+        text "Draft"
+"#;
+    let plan = contract::compile(src).unwrap().encode();
+    let mut bridge = Bridge::<NoData>::new();
+    bridge.boot(&plan, NoData, 400., 400., "/");
+    let mut send = |test_id: &str, kind: u32, at: f64| -> serde_json::Value {
+        let view = {
+            let k = bridge.host.as_ref().unwrap().runner().kernel();
+            k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
+        };
+        let len = bridge.input_write(b"4,4,2,2,0.5,mouse,1,4,4");
+        let out_len = match kind {
+            0 => bridge.advance(at, 0),
+            _ => bridge.dispatch(view, kind, len, at),
+        } as usize;
+        serde_json::from_slice(&bridge.output[..out_len]).expect("json batch")
+    };
+    assert_eq!(send("d", 27, 10.)["prevented"], true);
+    send("allow", 29, 20.);
+    assert_eq!(send("d", 27, 20.)["prevented"], false);
+    send("arm", 29, 30.);
+    assert!(send("d", 27, 30.).get("prevented").is_none(), "held");
+    assert!(send("d", 0, 30.).get("prevented").is_none(), "run late");
+    send("allow", 29, 40.);
+    send("arm", 29, 40.);
+    // As the listener does: `changed` runs first, and refuses again.
+    for yields in 0.. {
+        assert!(yields < 8, "the change task yields once");
+        if send("d", 0, 40.).get("needsApply").is_none() {
+            break;
+        }
+    }
+    assert_eq!(send("d", 27, 40.)["prevented"], true);
+}
+
+/// Draining due `change()` tasks via `advance(at, 0)` before dispatching a cancelable input
+/// (`keydown`, `wheel`, `beforeinput`, `pointerdown`, `contextmenu`) lets the input answer
+/// synchronously inside its DOM listener while keeping any `change()` task's own `preventDefault()`
+/// isolated to the advance batch (#2778).
+#[test]
+fn cancelable_inputs_answer_synchronously_after_draining_due_change_tasks() {
+    let src = r#"component App
+  state armed = 0
+  state log = ""
+  action arm
+    armed = armed + 1
+  action sneak
+    log = `${log}sneak;`
+    preventDefault()
+  task watch when armed > 0 key=armed
+    change(sneak)
+  action onKey(k: string)
+    log = `${log}key;`
+    preventDefault()
+    stopPropagation()
+  action onWheel(e: WheelEvent)
+    log = `${log}wheel;`
+    preventDefault()
+    stopPropagation()
+  action onBefore(e: InputEvent)
+    log = `${log}before;`
+    preventDefault()
+  action onDown(e: PointerEvent)
+    log = `${log}down;`
+    preventDefault()
+    stopPropagation()
+  action onMenu(e: PointerEvent)
+    log = `${log}menu;`
+  view
+    column
+      button "Arm" testId="arm" press=arm
+      box testId="pad" key=onKey wheel=onWheel pointerdown=onDown contextmenu=onMenu
+      input value="abc" aria-label="Field" testId="field" beforeinput=onBefore
+"#;
+    let plan = contract::compile(src).unwrap().encode();
+    let mut bridge = Bridge::<NoData>::new();
+    let boot_len = bridge.boot(&plan, NoData, 400., 400., "/") as usize;
+    assert!(
+        bridge.host.is_some(),
+        "boot failed: {}",
+        String::from_utf8_lossy(&bridge.output[..boot_len])
+    );
+    let view = |b: &Bridge<NoData>, test_id: &str| {
+        let k = b.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
+    };
+    let (arm_id, pad_id, field_id) = (
+        view(&bridge, "arm"),
+        view(&bridge, "pad"),
+        view(&bridge, "field"),
+    );
+    let send = |b: &mut Bridge<NoData>,
+                target: u32,
+                kind: u32,
+                payload: &str,
+                at: f64|
+     -> serde_json::Value {
+        let len = b.input_write(payload.as_bytes());
+        let out_len = b.dispatch(target, kind, len, at) as usize;
+        serde_json::from_slice(&b.output[..out_len]).expect("json batch")
+    };
+    let drain = |b: &mut Bridge<NoData>, at: f64| {
+        let mut saw_yield = false;
+        for _ in 0..8 {
+            let out_len = b.advance(at, 0) as usize;
+            let batch: serde_json::Value = serde_json::from_slice(&b.output[..out_len]).unwrap();
+            if batch.get("needsApply").and_then(|v| v.as_bool()) == Some(true) {
+                saw_yield = true;
+            } else {
+                break;
+            }
+        }
+        assert!(saw_yield, "expected due change() task to yield needsApply");
+    };
+    let commands = |batch: &serde_json::Value| -> Vec<String> {
+        batch["ops"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|op| op["op"] == "command")
+            .filter_map(|op| op["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    let cases: &[(u32, u32, &str, &[&str], Option<bool>, f64)] = &[
+        (
+            pad_id,
+            6,
+            "a\nKeyA\nfalse\nfalse",
+            &["preventDefault", "stopPropagation"],
+            None,
+            10.,
+        ),
+        (
+            pad_id,
+            37,
+            "4,4,0,10,0,",
+            &["preventDefault", "stopPropagation"],
+            None,
+            20.,
+        ),
+        (
+            field_id,
+            53,
+            "insertText,1,0,1,x0,0,forward,abc",
+            &["preventDefault"],
+            None,
+            30.,
+        ),
+        (
+            pad_id,
+            29,
+            "4,4,2,2,0.5,mouse,1,4,4",
+            &["preventDefault", "stopPropagation"],
+            None,
+            40.,
+        ),
+        (pad_id, 10, "4,4,2,2,0.5,mouse,1,4,4", &[], Some(false), 50.),
+    ];
+    for &(target, kind, payload, want_cmds, want_prevented, at) in cases {
+        let _ = send(&mut bridge, arm_id, 0, "", at);
+        drain(&mut bridge, at);
+        let batch = send(&mut bridge, target, kind, payload, at);
+        assert!(
+            batch.get("needsApply").is_none(),
+            "kind {kind} must run synchronously after drain: {batch}"
+        );
+        let cmds = commands(&batch);
+        for &cmd in want_cmds {
+            assert!(
+                cmds.iter().any(|c| c == cmd),
+                "kind {kind} missing {cmd} in {cmds:?}"
+            );
+        }
+        if let Some(prev) = want_prevented {
+            assert_eq!(batch["prevented"], prev, "kind {kind} prevented mismatch");
+        }
+    }
+    let log = bridge
+        .host
+        .as_ref()
+        .unwrap()
+        .runner()
+        .slot("log")
+        .and_then(|v| v.as_str())
+        .unwrap();
+    assert_eq!(
+        log,
+        "sneak;key;sneak;wheel;sneak;before;sneak;down;sneak;menu;"
+    );
 }

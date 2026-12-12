@@ -402,6 +402,59 @@ fn a_rejected_enum_initializer_is_independent_of_another_state_error() {
 }
 
 #[test]
+fn a_rejected_enum_assignment_quoting_unknown_is_independent_of_another_state_error() {
+    // An unrelated state refusal leaves `bad` unknown (`?`), while assigning
+    // `"`?`"` to `mode` quotes `` `?` `` in its message. Provisionality is
+    // tracked structurally from `Ty::Unknown`, not by substring search, so
+    // `type-assign` is kept while genuine cascades from `bad` stay suppressed.
+    let file = contract_syntax::parse(
+        r#"component App
+  state bad: number = "wrong"
+  state mode: enum<"on", "off"> = "on"
+  action flip
+    mode = "`?`"
+  action cascade
+    if bad
+      mode = "on"
+  view
+    text `${bad}`
+    button "Flip" press=flip
+"#,
+    )
+    .unwrap();
+    let errors = crate::check_all(&file, false, |_| false, None)
+        .err()
+        .expect("expected initializer and assignment refusals");
+    let ids: Vec<_> = errors.iter().map(|e| e.id).collect();
+    assert_eq!(ids, ["type-state-initializer", "type-assign"], "{errors:?}");
+    assert!(
+        errors[1]
+            .message
+            .contains(r#""`?`" is not a declared member"#),
+        "{:?}",
+        errors[1]
+    );
+
+    // An enum member literally named `` `?` `` does not hide a real mismatch either.
+    let enum_member = contract_syntax::parse(
+        r#"component App
+  state bad: number = "wrong"
+  state tag: enum<"`?`", "off"> = "off"
+  action set
+    tag = "other"
+  view
+    button "Set" press=set
+"#,
+    )
+    .unwrap();
+    let errors = crate::check_all(&enum_member, false, |_| false, None)
+        .err()
+        .expect("expected initializer and assignment refusals");
+    let ids: Vec<_> = errors.iter().map(|e| e.id).collect();
+    assert_eq!(ids, ["type-state-initializer", "type-assign"], "{errors:?}");
+}
+
+#[test]
 fn typed_arms_and_state_writes_still_complete_derives() {
     for expr in [
         "true ? none : some(1)",
@@ -436,6 +489,32 @@ fn a_refused_build_types_the_roots_uses_with_one_scope() {
     assert_eq!(errors[0].id, "type-unknown-name", "{errors:?}");
     let builds = crate::component::SCOPE_BUILDS.with(|count| count.get());
     assert!(builds < 100, "{builds} declaration scopes for 400 states");
+}
+
+#[test]
+fn a_refused_build_rechecks_only_readers_of_changed_derives() {
+    let mut source = String::from("component App\n");
+    for i in (1..128).rev() {
+        source.push_str(&format!("  derive d{i} = d{}\n", i - 1));
+    }
+    source.push_str("  derive d0 = 1\n  view\n    Child(label=d127)\n");
+    source.push_str("component Child\n  props\n    label: string\n  view\n    text label\n");
+    let file = contract_syntax::parse(&source).unwrap();
+    crate::INFER_CALLS.set(0);
+    let Err(errors) = crate::check_all(&file, false, |_| false, None) else {
+        panic!("expected a mistyped argument");
+    };
+    assert_eq!(errors[0].id, "type-prop", "{errors:?}");
+    let calls = crate::INFER_CALLS.get();
+    assert!(calls < 32 * 128, "{calls} inferences for 128 derives");
+}
+
+#[test]
+fn provisional_readers_follow_the_first_of_duplicate_declarations() {
+    let source = "component App\n  derive b = a\n  derive a = 1\n  derive a = missing\n  view\n    Child(label=b)\ncomponent Child\n  props\n    label: string\n  view\n    text label\n";
+    let file = contract_syntax::parse(source).unwrap();
+    let error = crate::check(&file, |_| false).err().unwrap();
+    assert_eq!(error.id, "type-prop", "{error:?}");
 }
 
 #[test]
@@ -795,4 +874,253 @@ fn option_error_and_data_fields_name_failure_and_match() {
             "{err:?}"
         );
     }
+}
+
+#[test]
+fn settled_untyped_state_rechecks_earlier_reads_in_state_initializers() {
+    // Exact #3477 scenario: `raw` starts as `[]` (unknown element type), is read by
+    // `showKinds(raw)` in another state's initializer, and settles to `string[]` from a write.
+    let direct = r#"fn showKinds(xs: enum<"apple", "orange">[]): string = `${xs.length}`
+component App
+  state raw = [] persist
+  state label = showKinds(raw)
+  action remember
+    raw = ["pear"]
+  view
+    text label
+"#;
+    let file = contract_syntax::parse(direct).unwrap();
+    let err = crate::check(&file, |_| false)
+        .err()
+        .expect("showKinds(raw) must be refused once raw settles to string[]");
+    assert_eq!(err.id, "type-argument", "{err:?}");
+    assert_eq!(err.span.line, 4, "{err:?}");
+
+    // Multi-hop copy through another untyped state (`raw` -> `copy` -> `showKinds(copy)`).
+    let chained = r#"fn showKinds(xs: enum<"apple", "orange">[]): string = `${xs.length}`
+component App
+  state raw = [] persist
+  state copy = raw
+  state label = showKinds(copy)
+  action remember
+    raw = ["pear"]
+  view
+    text label
+"#;
+    let file = contract_syntax::parse(chained).unwrap();
+    let err = crate::check(&file, |_| false)
+        .err()
+        .expect("chained read of settled untyped state must be refused");
+    assert_eq!(err.id, "type-argument", "{err:?}");
+    assert_eq!(err.span.line, 5, "{err:?}");
+
+    // Explicitly typed state initialized from an untyped state that settles incompatibly.
+    let annotated = r#"component App
+  state raw = [] persist
+  state kinds: enum<"apple", "orange">[] = raw
+  action remember
+    raw = ["pear"]
+  view
+    text `${kinds.length}`
+"#;
+    let file = contract_syntax::parse(annotated).unwrap();
+    let err = crate::check(&file, |_| false)
+        .err()
+        .expect("Kind[] state initialized from string[] state must be refused");
+    assert_eq!(err.id, "type-state-initializer", "{err:?}");
+    assert_eq!(err.span.line, 3, "{err:?}");
+
+    // Handler-typed write settling `raw` after owned/child initializers ran.
+    let handler_typed = r#"fn showKinds(xs: enum<"apple", "orange">[]): string = `${xs.length}`
+component App
+  state raw = [] persist
+  state label = showKinds(raw)
+  action remember(v)
+    raw = [v]
+  view
+    column
+      input value="" input=remember
+      text label
+"#;
+    let file = contract_syntax::parse(handler_typed).unwrap();
+    let err = crate::check(&file, |_| false)
+        .err()
+        .expect("handler-typed write must also invalidate earlier Kind[] read");
+    assert_eq!(err.id, "type-argument", "{err:?}");
+    assert_eq!(err.span.line, 4, "{err:?}");
+
+    // Valid: `raw` settles to `enum<"apple", "orange">[]`, so `showKinds(raw)` remains admitted.
+    let valid = r#"fn showKinds(xs: enum<"apple", "orange">[]): string = `${xs.length}`
+component App
+  state raw: enum<"apple", "orange">[] = [] persist
+  state label = showKinds(raw)
+  action remember
+    raw = ["apple"]
+  view
+    text label
+"#;
+    let file = contract_syntax::parse(valid).unwrap();
+    assert!(crate::check(&file, |_| false).is_ok());
+
+    // Valid: untyped `raw = []` written with enum values settles to `enum<"apple", "orange">[]`.
+    let valid_inferred = r#"fn showKinds(xs: enum<"apple", "orange">[]): string = `${xs.length}`
+component App
+  state raw = [] persist
+  state label = showKinds(raw)
+  action remember(k: enum<"apple", "orange">)
+    raw = [k]
+  view
+    column
+      button "Add" press=remember("apple")
+      text label
+"#;
+    let file = contract_syntax::parse(valid_inferred).unwrap();
+    assert!(crate::check(&file, |_| false).is_ok());
+
+    // Owned child component state initializer reading an untyped state settled by a handler write.
+    let owned_child = r#"fn showKinds(xs: enum<"apple", "orange">[]): string = `${xs.length}`
+component Child
+  state raw = []
+  state label = showKinds(raw)
+  action remember(v)
+    raw = [v]
+  view
+    column
+      input value="" input=remember
+      text label
+component App
+  view
+    Child()
+"#;
+    let file = contract_syntax::parse(owned_child).unwrap();
+    let err = crate::check(&file, |_| false)
+        .err()
+        .expect("owned child state initializer must recheck after handler-typed write");
+    assert_eq!(err.id, "type-argument", "{err:?}");
+}
+
+#[test]
+fn lifted_state_and_mutation_diagnostics_use_authored_names() {
+    // State `type-assign` inside a lifted action passed as an action prop to a child.
+    let assign_src = r#"component App
+  state s = "hello"
+  view
+    A(mode=s)
+component A
+  props
+    mode: string
+  state picked: enum<"idle", "busy"> = "idle"
+  action pick(x)
+    picked = x
+  view
+    column
+      button "Own" press=pick("idle")
+      B(run=pick, mode=mode)
+component B
+  props
+    run: action
+    mode: string
+  view
+    button "Run" press=run(mode)
+"#;
+    let file = contract_syntax::parse(assign_src).unwrap();
+    let err = crate::check(&file, |_| false).err().unwrap();
+    assert_eq!(err.id, "type-assign", "{err:?}");
+    assert!(err.message.contains("`picked`"), "{err:?}");
+    assert!(!err.message.contains("picked#"), "{err:?}");
+
+    // Mutation `type-assign` inside a lifted action.
+    let mutation_src = r#"component App
+  state bad = "wrong"
+  view
+    Child(value=bad)
+component Child
+  props
+    value: string
+  mutation saving as shape enum<"idle", "busy">
+  action set(v)
+    saving = v
+  view
+    column
+      button "Own" press=set(some("idle"))
+      Pass(run=set, value=value)
+component Pass
+  props
+    run: action
+    value: string
+  view
+    button "Bad" press=run(some(value))
+"#;
+    let file = contract_syntax::parse(mutation_src).unwrap();
+    let err = crate::check(&file, |_| false).err().unwrap();
+    assert_eq!(err.id, "type-assign", "{err:?}");
+    assert!(err.message.contains("`saving`"), "{err:?}");
+    assert!(!err.message.contains("saving#"), "{err:?}");
+
+    // `type-cannot-infer` on an uninitialized lifted state in the expanded root.
+    let infer_src = r#"component App
+  view
+    Child()
+component Child
+  state empty = []
+  view
+    text `${empty.length}`
+"#;
+    let file = contract_syntax::parse(infer_src).unwrap();
+    let expanded = contract_syntax::expand(&file).unwrap();
+    assert!(
+        expanded.root.states[0].name.starts_with("empty#"),
+        "expected lifted state name: {:?}",
+        expanded.root.states[0].name
+    );
+    let mut sink = Sink::default();
+    crate::component::check_component(
+        &expanded.root,
+        &Types::default(),
+        &crate::component::Expansion::default(),
+        &[],
+        &mut sink,
+    );
+    let infer_err = sink
+        .errors
+        .iter()
+        .find(|e| e.id == "type-cannot-infer")
+        .unwrap_or_else(|| panic!("expected type-cannot-infer: {:?}", sink.errors));
+    assert!(infer_err.message.contains("`empty`"), "{infer_err:?}");
+    assert!(!infer_err.message.contains("empty#"), "{infer_err:?}");
+}
+
+#[test]
+fn lifted_state_only_needs_the_regions_on_its_path() {
+    let src = r#"component App
+  state titles = ["first"]
+  view
+    column
+      for other in titles key=other
+        text other
+      for title in titles key=title
+        if title != ""
+          match some(title)
+            case some(label)
+              Card(value=label)
+            case none
+              Card(value=title)
+component Card
+  props
+    value: string
+  state copy = value
+  view
+    text copy
+"#;
+    let file = contract_syntax::parse(src).unwrap();
+    let checked = crate::check(&file, |_| false).unwrap();
+    let ct = &checked.types.components[0];
+    assert_eq!(ct.slots[1..], [Ty::String, Ty::String]);
+    let scopes = crate::checks::owned_scopes(
+        &checked.expanded.root,
+        ct,
+        &checked.types,
+        &checked.expanded.owners,
+    );
+    assert_eq!(scopes.len(), 5, "the other list has no lifted state");
 }

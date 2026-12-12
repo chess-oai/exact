@@ -58,7 +58,7 @@ function preloadRuntime(checkpoint) {
 
 function documentBoot(options) {
   const root = options.root;
-  let { views, dispatch, log = console.warn } = options;
+  let { views, dispatch, within, log = console.warn } = options;
   let holding = true, adopted, adopting = null, releaseAfterComposition = null, restoringFocus = false;
   const held = [], events = [], composing = new Set(), wakeOff = [];
   // A field's ended composition, recorded once its committing `input`s are (Firefox and WebKit send them after
@@ -84,9 +84,16 @@ function documentBoot(options) {
   const identity = el => ({ id: Number(el.dataset.view), tag: el.localName,
     name: el.getAttribute("name"), test: el.getAttribute("data-testid"), type: el.getAttribute("type"),
     text: /^(input|textarea)$/.test(el.localName) ? null : el.textContent });
-  const chain = target => {
+  // The views an event at `target` goes up through. A focus event's leave a moved view by its declaration (LLP 1013.002
+  // D1), as the runtime's do once it holds the mover (wasm/input.js `declare`): the renderer writes that declaration
+  // parent's view as `data-exact-declared`.
+  const chain = (target, declared = false) => {
     const out = [];
-    for (let el = target.closest("[data-view]"); el && root.contains(el); el = el.parentElement?.closest("[data-view]")) out.push(el);
+    for (let el = target.closest("[data-view]"); el && root.contains(el); ) {
+      out.push(el);
+      const parent = declared && el.dataset.exactDeclared;
+      el = parent ? root.querySelector(`[data-view="${parent}"]`) : el.parentElement?.closest("[data-view]");
+    }
     return out;
   };
   const matches = (el, at, sameDispatch = false) => el && el.localName === at.tag && el.getAttribute("name") === at.name
@@ -94,6 +101,68 @@ function documentBoot(options) {
     && (sameDispatch || at.text === null || el.textContent === at.text);
   const usable = target => target instanceof Element && root.contains(target)
     && !inertAncestor(target) && !target.closest(":disabled,[disabled='true']");
+  const menuOpen = el => { try { return el.matches(":popover-open"); } catch { return false; } };
+  const closedMenuButton = el => {
+    if (!el || el.localName !== "button" || el !== (el.getRootNode?.().activeElement ?? document.activeElement)
+      || !root.contains(el) || el.isContentEditable || el.closest('[role="tablist"], [role="menu"], [data-exact-chooser]')
+      || !el.isConnected || el.matches(":disabled")
+      || el.closest('[aria-disabled="true"], [aria-disabled="false"]')?.getAttribute("aria-disabled") === "true"
+      || inertAncestor(el) || el.checkVisibility?.({ visibilityProperty: true }) === false
+      || (el.form && el.getAttribute("type")?.toLowerCase() !== "button")) return null;
+    const byId = id => (id ? el.getRootNode().getElementById?.(id) ?? null : null);
+    const commanded = "commandForElement" in el ? el.commandForElement : byId(el.getAttribute("commandfor"));
+    const raw = commanded ? ("command" in el ? el.command : (el.getAttribute("command") ?? "").toLowerCase()) : "";
+    const command = raw.startsWith("--") || /^(show|hide|toggle)-popover$/.test(raw) && commanded instanceof HTMLElement
+      || /^(show-modal|close|request-close)$/.test(raw) && commanded instanceof HTMLDialogElement ? raw : "";
+    if (command && command !== "show-popover" && command !== "toggle-popover") return null;
+    const target = command ? commanded : ("popoverTargetElement" in el ? el.popoverTargetElement : byId(el.getAttribute("popovertarget")));
+    const action = "popoverTargetAction" in el ? el.popoverTargetAction : (el.getAttribute("popovertargetaction") ?? "").toLowerCase();
+    if (!command && action === "hide") return null;
+    let anyOpen = false;
+    try { anyOpen = !!root.querySelector?.(':is([role="menu"], [data-exact-chooser]):popover-open'); } catch {}
+    return target?.isConnected && root.contains(target) && target.matches('[popover][role="menu"]')
+      && !menuOpen(target) && !anyOpen && typeof target.showPopover === "function" ? target : null;
+  };
+  const pendingMenuKeys = [];
+  let menuReplay = null, pendingMenuBubble = null;
+  const deliverMenuKey = item => {
+    if (menuReplay) menuReplay([item]);
+    else pendingMenuKeys.push(item);
+  };
+  const armMenuArrow = (event, keyEvent) => {
+    if ((event.key !== "ArrowDown" && event.key !== "ArrowUp")
+      || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey
+      || event.repeat || event.isComposing || event.keyCode === 229
+      || event.defaultPrevented || event.target?.localName !== "button"
+      || !root.contains(event.target)) return;
+    if (pendingMenuBubble?.event.eventPhase === 0) {
+      removeEventListener("keydown", pendingMenuBubble);
+      pendingMenuBubble = null;
+    }
+    const after = ev => {
+      if (ev !== event) {
+        if (event.eventPhase === 0) {
+          removeEventListener("keydown", after);
+          if (pendingMenuBubble === after) pendingMenuBubble = null;
+        }
+        return;
+      }
+      removeEventListener("keydown", after);
+      if (pendingMenuBubble === after) pendingMenuBubble = null;
+      if (ev.defaultPrevented || !closedMenuButton(ev.target)) return;
+      ev.preventDefault();
+      if (holding) {
+        events.push({ at: identity(ev.target), kind: "menuarrow", value: ev.key, scope: keyEvent, domEvent: ev, target: ev.target });
+        start();
+      } else {
+        deliverMenuKey([ev, ev.target, false]);
+      }
+    };
+    after.event = event;
+    pendingMenuBubble = after;
+    addEventListener("keydown", after);
+  };
+  const postMenuKey = event => { if (!holding) armMenuArrow(event, null); };
   const enqueue = (el, kind, value = "", scope = null) => {
     const event = { at: identity(el), kind, value, scope };
     const previous = events.at(-1);
@@ -130,11 +199,13 @@ function documentBoot(options) {
     } else if (event.type === "focusin" || event.type === "focusout") {
       const kind = event.type === "focusin" ? "focus" : "blur";
       if (hears(event.target, kind)) enqueue(event.target, kind);
-      const target = event.target?.id ?? "";
-      const related = event.relatedTarget?.id;
-      const payload = `${new TextEncoder().encode(target).length}:${target}${related === undefined ? "0" : `1${related}`}`;
+      // `Event::focus_payload`'s parts. Its `within` is the runtime's, read for each listener as the event replays,
+      // after the handlers before it: the related element is named by its view.
+      const related = event.relatedTarget;
+      const focus = { target: event.target?.id ?? "", related: related?.id,
+        view: related instanceof Element && root.contains(related) ? related.closest("[data-view]")?.dataset.view : undefined };
       const scope = { exactStopped: false, preventDefault() {} };
-      for (const el of els) if (hears(el, event.type)) enqueue(el, event.type, payload, scope);
+      for (const el of chain(event.target, true)) if (hears(el, event.type)) enqueue(el, event.type, focus, scope);
     } else if (event.type === "keydown") {
       // One keydown's phases share cancellation; its default replays last.
       const keyEvent = { type: "keydown", exactStopped: false, defaultPrevented: false,
@@ -150,6 +221,7 @@ function documentBoot(options) {
           event.preventDefault(); enqueue(el, "submit", "", keyEvent);
         }
       }
+      armMenuArrow(event, keyEvent);
     } else if (event.type === "keyup") {
       // A key's release, kind 43, as glue.js's `keyup` sends it.
       for (const el of els) if (hears(el, "keyup")) enqueue(el, "keyup", keyChord(event));
@@ -224,6 +296,15 @@ function documentBoot(options) {
   }
   const kinds = ["click", "input", "change", "focusin", "focusout", "keydown", "keyup", "compositionstart", "compositionend"];
   for (const kind of kinds) root.addEventListener(kind, record, true);
+  globalThis.exact ??= {};
+  globalThis.exact.menuKeys?.();
+  root.addEventListener("keydown", postMenuKey, true);
+  globalThis.exact.menuKeys = replay => {
+    root.removeEventListener("keydown", postMenuKey, true);
+    if (pendingMenuBubble) { removeEventListener("keydown", pendingMenuBubble); pendingMenuBubble = null; }
+    if (typeof replay === "function") menuReplay = replay;
+    return pendingMenuKeys.splice(0);
+  };
   for (const kind of ["pointerdown", "keydown", "focusin"]) root.addEventListener(kind, intent, true);
   // Opening a grouped alert or a menu is intent too, even by an invoker with no handler: the alert's message's Tab stop
   // and the menu's focus and arrows wait for the runtime (alert-message.js, menu-rows.js, input-glue.js)
@@ -248,16 +329,35 @@ function documentBoot(options) {
     const idle = () => (globalThis.requestIdleCallback ?? (f => setTimeout(f, IDLE_FALLBACK_MS)))(go);
     if (document.readyState === "complete") idle(); else addEventListener("load", idle, { once: true });
   } else {
-    // The server is anonymous. Kept device state must still restore without a click.
-    try { for (let i = 0; i < localStorage.length; i++) if (localStorage.key(i)?.startsWith("exact.secret.")) { start(); break; } } catch {}
-    const full = JSON.parse(script?.dataset.wake || "[]").find(([q]) => q === "fullscreen");
-    if (full) {
-      const on = () => Boolean(document.documentElement && document.fullscreenElement === document.documentElement);
-      if (on() !== full[1]) start();
-      else {
-        const fn = () => { if (on() !== full[1]) start(); };
-        document.addEventListener("fullscreenchange", fn);
-        wakeOff.push(() => document.removeEventListener("fullscreenchange", fn));
+    // The server is anonymous. Kept device secrets and persisted state must still restore without a click.
+    const stateMeta = document.head?.querySelector('meta[name="exact-state"]');
+    const statePrefix = stateMeta?.content ?? "";
+    const secretPrefix = stateMeta?.dataset.secret ?? "exact.secret.";
+    const appSlots = statePrefix && stateMeta.dataset.app ? stateMeta.dataset.app.split(" ") : [];
+    const windowSlots = statePrefix && stateMeta.dataset.window ? stateMeta.dataset.window.split(" ") : [];
+    let hasKept = false;
+    try {
+      const store = globalThis.localStorage;
+      for (let i = 0; i < store.length; i++) if (store.key(i)?.startsWith(secretPrefix)) { hasKept = true; break; }
+      if (!hasKept) hasKept = appSlots.some(k => store.getItem(statePrefix + k) != null);
+    } catch {}
+    if (!hasKept && windowSlots.length) {
+      try {
+        const store = globalThis.sessionStorage;
+        hasKept = windowSlots.some(k => store.getItem(statePrefix + "#window." + k) != null);
+      } catch {}
+    }
+    if (hasKept) start();
+    else {
+      const full = JSON.parse(script?.dataset.wake || "[]").find(([q]) => q === "fullscreen");
+      if (full) {
+        const on = () => Boolean(document.documentElement && document.fullscreenElement === document.documentElement);
+        if (on() !== full[1]) start();
+        else {
+          const fn = () => { if (on() !== full[1]) start(); };
+          document.addEventListener("fullscreenchange", fn);
+          wakeOff.push(() => document.removeEventListener("fullscreenchange", fn));
+        }
       }
     }
   }
@@ -275,9 +375,23 @@ function documentBoot(options) {
   // While events replay: the focus moves that the handler of the event replaying commands (`page.aim`), and each field
   // a handler has written a value to (`page.wrote`).
   let aims = null, written = null;
+  // `Event::focus_payload` for the listener `el`: the related element's mark is 2 when it is `el` or inside it.
+  const focusPayload = (el, { target, related, view }) => `${new TextEncoder().encode(target).length}:${target}${
+    related === undefined ? "0" : `${view !== undefined && within(el, views.get(Number(view))) ? 2 : 1}${related}`}`;
   const replay = event => {
-    if (event.scope?.exactStopped && event.kind !== "submit") return;
+    if (event.scope?.exactStopped && event.kind !== "submit" && event.kind !== "menuarrow") return;
     if (event.scope?.defaultPrevented && event.kind === "submit") return;
+    if (event.kind === "menuarrow") {
+      if (event.scope?.defaultPrevented) return;
+      const targets = event.scope?.identities && (event.scope.targets ??= new Map(event.scope.identities
+        .filter(at => matches(views.get(at.id), at)).map(at => [at.id, views.get(at.id)])));
+      const tracked = Number.isFinite(event.at?.id);
+      const el = tracked ? views.get(event.at.id) : (event.target?.isConnected && root.contains(event.target) ? event.target : null);
+      if (el && (!tracked || ((!targets || targets.get(event.at.id) === el) && matches(el, event.at, !!targets))) && usable(el)) {
+        deliverMenuKey([event.domEvent, el, false]);
+      }
+      return;
+    }
     const at = event.at;
     const el = at && views.get(at.id);
     const refusal = refused.get(at?.id);
@@ -315,7 +429,8 @@ function documentBoot(options) {
     aims = [];
     if (handles(event.kind)) {
       const box = at.type === "checkbox";
-      dispatch(at.id, { press: 0, change: box ? 24 : 1, input: box ? 25 : 23, focus: 4, blur: 5, focusin: 46, focusout: 47, key: 6, keycapture: 44, keyup: 43, submit: 7, compositionstart: 74, compositionend: 75 }[event.kind], event.value ?? "", event.scope);
+      const value = event.kind === "focusin" || event.kind === "focusout" ? focusPayload(el, event.value) : event.value;
+      dispatch(at.id, { press: 0, change: box ? 24 : 1, input: box ? 25 : 23, focus: 4, blur: 5, focusin: 46, focusout: 47, key: 6, keycapture: 44, keyup: 43, submit: 7, compositionstart: 74, compositionend: 75 }[event.kind], value ?? "", event.scope);
     }
     const moves = aims;
     aims = null;
@@ -335,7 +450,7 @@ function documentBoot(options) {
   };
   const page = {
     started,
-    connect(next) { ({ views, dispatch, log } = next); return page; },
+    connect(next) { ({ views, dispatch, within, log } = next); return page; },
     answers,
     get checkpoint() { return script?.textContent ? `${script.dataset.digest ?? ""}\n${script.textContent}` : ""; },
     get holding() { return holding; },
@@ -526,9 +641,16 @@ function syncThemeColor(headColor) {
 // other tag is a server's or the app's (`host.web.head`), and stays. Each is found by its name, wherever a server that
 // rewrote the head left it, and a tag whose value alone differs is rewritten in place, so a head that still says what
 // the page was served with is not written at all.
-let headSaid = {};
+let headSaid = {}, headThemeSynced = false;
 function documentHead([title, name, address], op) {
-  if (op) { headSaid = op; syncThemeColor(op.themeColor ?? null); }
+  if (op) {
+    const prevTheme = headSaid.themeColor ?? null, nextTheme = op.themeColor ?? null;
+    headSaid = op;
+    if (!headThemeSynced || nextTheme !== prevTheme) {
+      headThemeSynced = true;
+      syncThemeColor(nextTheme);
+    }
+  }
   const tags = headTags(headSaid, title, name, address, ORIGIN), value = key => key === "rel" ? "href" : "content";
   const head = document.head, own = [...head.querySelectorAll("[data-exact-head]")];
   const at = tags.map(([key, name]) => own.find(e => e.getAttribute(key) === name));

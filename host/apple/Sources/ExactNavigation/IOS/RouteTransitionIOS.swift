@@ -16,18 +16,43 @@ final class RouteTransition: NSObject, UIViewControllerAnimatedTransitioning {
     /// The owner arrives (a push, a presentation) rather than leaves.
     let arriving: Bool
     private var animator: UIViewPropertyAnimator?
+    #if os(iOS)
+    /// Navigation controllers currently transitioning via `RouteTransition`, so `NavigationPopsIOS.crossFlights`
+    /// lets this animator pair, lift, and drive cross-route flights after placing and laying out `to`.
+    private static var activeNavs: Set<ObjectIdentifier> = []
+    static func owns(_ nav: UINavigationController) -> Bool { activeNavs.remove(ObjectIdentifier(nav)) != nil }
+    private let navKey: ObjectIdentifier?
+    private let onStart: ((UIViewControllerContextTransitioning, @escaping () -> CGFloat) -> RouteCrossing?)?
+    private let onCut: ((UIViewControllerContextTransitioning) -> Void)?
+    private var activeCrossing: RouteCrossing?
 
+    init(part: RoutePart, arriving: Bool, nav: UINavigationController? = nil,
+         onStart: ((UIViewControllerContextTransitioning, @escaping () -> CGFloat) -> RouteCrossing?)? = nil,
+         onCut: ((UIViewControllerContextTransitioning) -> Void)? = nil) {
+        self.part = part
+        self.arriving = arriving
+        self.navKey = nav.map(ObjectIdentifier.init)
+        self.onStart = onStart
+        self.onCut = onCut
+        if let navKey { Self.activeNavs.insert(navKey) }
+    }
+
+    deinit {
+        if let navKey { Self.activeNavs.remove(navKey) }
+        activeCrossing?.finish(false)
+    }
+    #else
     init(part: RoutePart, arriving: Bool) {
         self.part = part
         self.arriving = arriving
     }
+    #endif
 
     func transitionDuration(using context: UIViewControllerContextTransitioning?) -> TimeInterval {
         part.plays ? part.seconds : 0
     }
 
-    func interruptibleAnimator(using context: UIViewControllerContextTransitioning) -> UIViewImplicitlyAnimating {
-        if let animator { return animator }
+    private func placeDestination(in context: UIViewControllerContextTransitioning) {
         let container = context.containerView
         let from = context.view(forKey: .from)
         // A presentation over the full screen leaves the presenting view
@@ -35,17 +60,64 @@ final class RouteTransition: NSObject, UIViewControllerAnimatedTransitioning {
         if let to = context.view(forKey: .to), let controller = context.viewController(forKey: .to) {
             to.frame = context.finalFrame(for: controller)
             if arriving || from == nil { container.addSubview(to) } else if let from { container.insertSubview(to, belowSubview: from) }
+            to.layoutIfNeeded()
+        }
+    }
+
+    func interruptibleAnimator(using context: UIViewControllerContextTransitioning) -> UIViewImplicitlyAnimating {
+        if let animator { return animator }
+        let container = context.containerView
+        let from = context.view(forKey: .from)
+        #if os(iOS)
+        if let navKey { Self.activeNavs.remove(navKey) }
+        #endif
+        // UIViewPropertyAnimator completes on the next frame if its block animates no UIView property
+        // (CALayer.add does not count). A 1x1 pass-through view keeps the animator running for the
+        // full `part.seconds` so `part.animation()` plays to completion while keeping `interruptibleAnimator`
+        // for UIKit's `keyboardLayoutGuide` (LLP 1123 D7).
+        let pace = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        pace.isUserInteractionEnabled = false
+        pace.alpha = 0
+        UIView.performWithoutAnimation {
+            placeDestination(in: context)
+            if part.plays { container.insertSubview(pace, at: 0) }
         }
         let owner = arriving ? context.view(forKey: .to) : from
         let duration = transitionDuration(using: context)
+        #if os(iOS)
+        var startedAt: CFTimeInterval?
+        let progress: () -> CGFloat = { [weak self] in
+            guard duration > 0 else { return 1 }
+            if let anim = self?.animator, anim.state == .active, !anim.isRunning {
+                return min(1, max(0, anim.fractionComplete))
+            }
+            guard let startedAt else { return 0 }
+            let t = min(1, max(0, CGFloat((CACurrentMediaTime() - startedAt) / duration)))
+            // Smooth cubic ease-in-out so flights lift off and land softly alongside the route's part.
+            return t * t * (3 - 2 * t)
+        }
+        let crossing = onStart?(context, progress)
+        activeCrossing = crossing
+        #endif
         let anim = UIViewPropertyAnimator(duration: duration, curve: .linear) { [part] in
+            if part.plays { pace.alpha = 1 }
+            #if os(iOS)
+            startedAt = CACurrentMediaTime()
+            crossing?.start()
+            #endif
             guard let owner, part.plays else { return }
             owner.layer.add(part.animation(), forKey: Self.key)
         }
         anim.addCompletion { [weak self, weak owner] _ in
+            pace.removeFromSuperview()
             owner?.layer.removeAnimation(forKey: Self.key)
+            let completed = !context.transitionWasCancelled
+            #if os(iOS)
+            self?.activeCrossing = nil
+            crossing?.finish(completed)
+            #endif
             self?.animator = nil
-            context.completeTransition(!context.transitionWasCancelled)
+            context.completeTransition(completed)
         }
         animator = anim
         return anim
@@ -53,12 +125,13 @@ final class RouteTransition: NSObject, UIViewControllerAnimatedTransitioning {
 
     func animateTransition(using context: UIViewControllerContextTransitioning) {
         guard part.plays else {
-            let container = context.containerView
-            let from = context.view(forKey: .from)
-            if let to = context.view(forKey: .to), let controller = context.viewController(forKey: .to) {
-                to.frame = context.finalFrame(for: controller)
-                if arriving || from == nil { container.addSubview(to) } else if let from { container.insertSubview(to, belowSubview: from) }
-            }
+            #if os(iOS)
+            if let navKey { Self.activeNavs.remove(navKey) }
+            #endif
+            UIView.performWithoutAnimation { placeDestination(in: context) }
+            #if os(iOS)
+            onCut?(context)
+            #endif
             context.completeTransition(!context.transitionWasCancelled)
             return
         }
@@ -72,20 +145,54 @@ final class RouteTransition: NSObject, UIViewControllerAnimatedTransitioning {
 /// holds a transitioning delegate weakly: its controller keeps this.
 final class RoutePresenting: NSObject, UIViewControllerTransitioningDelegate {
     let entrance: RoutePart?, exit: RoutePart?
+    #if os(iOS)
+    private weak var controller: ModalController?
+    #endif
 
-    init?(entrance: RoutePart?, exit: RoutePart?) {
+    init?(entrance: RoutePart?, exit: RoutePart?, controller: ModalController? = nil) {
         guard entrance != nil || exit != nil else { return nil }
         self.entrance = entrance
         self.exit = exit
+        #if os(iOS)
+        self.controller = controller
+        #endif
     }
 
     func animationController(forPresented presented: UIViewController, presenting: UIViewController,
                              source: UIViewController) -> UIViewControllerAnimatedTransitioning? {
-        entrance.map { RouteTransition(part: $0, arriving: true) }
+        entrance.map { makeTransition(part: $0, arriving: true) }
     }
 
     func animationController(forDismissed dismissed: UIViewController) -> UIViewControllerAnimatedTransitioning? {
-        exit.map { RouteTransition(part: $0, arriving: false) }
+        exit.map { makeTransition(part: $0, arriving: false) }
+    }
+
+    private func makeTransition(part: RoutePart, arriving: Bool) -> RouteTransition {
+        #if os(iOS)
+        let modal = controller
+        return RouteTransition(
+            part: part,
+            arriving: arriving,
+            onStart: { [weak modal] context, progress in
+                guard let modal, modal.modalPresentationStyle == .overFullScreen,
+                      let presenter = modal.host?.presenter,
+                      let leaving = context.view(forKey: .from) ?? context.viewController(forKey: .from)?.view,
+                      let arrivingView = context.view(forKey: .to) ?? context.viewController(forKey: .to)?.view else { return nil }
+                return presenter.flightHost.cross(in: context.containerView, progress: progress, leaving: leaving,
+                                                  arriving: arrivingView, zoom: modal.zoomSource,
+                                                  picture: arriving ? nil : modal.pixels)
+            },
+            onCut: { [weak modal] context in
+                guard let modal, let presenter = modal.host?.presenter,
+                      let arrivingView = context.view(forKey: .to) ?? context.viewController(forKey: .to)?.view else { return }
+                let leaving = context.view(forKey: .from) ?? context.viewController(forKey: .from)?.view
+                presenter.flightHost.dropHolds(leaving: leaving)
+                presenter.flightHost.rehome(inside: arrivingView, clearHolds: false)
+            }
+        )
+        #else
+        return RouteTransition(part: part, arriving: arriving)
+        #endif
     }
 }
 
@@ -113,16 +220,47 @@ extension NavigationHost {
         case .push:
             guard let route = pushedRoute(to),
                   let part = presenter.session?.routePart(route.node, exit: false, size: nav.view.bounds.size) else { return nil }
-            return RouteTransition(part: part, arriving: true)
+            return makeNavTransition(part: part, arriving: true, nav: nav, from: from, to: to)
         case .pop:
             #if os(iOS)
             if nav.interactivePopGestureRecognizer?.state == .began { return nil }
             #endif
             guard let part = pushedRoute(from)?.exitPart else { return nil }
-            return RouteTransition(part: part, arriving: false)
+            return makeNavTransition(part: part, arriving: false, nav: nav, from: from, to: to)
         default:
             return nil
         }
+    }
+
+    private func makeNavTransition(part: RoutePart, arriving: Bool, nav: UINavigationController,
+                                   from: UIViewController, to: UIViewController) -> RouteTransition {
+        #if os(iOS)
+        let fromRoute = from as? RouteController
+        let toRoute = to as? RouteController
+        let zoom = (arriving ? toRoute : fromRoute)?.zoomSource
+        return RouteTransition(
+            part: part,
+            arriving: arriving,
+            nav: nav,
+            onStart: { [weak self, weak fromRoute] context, progress in
+                guard let presenter = self?.livePresenter,
+                      let leaving = context.view(forKey: .from) ?? context.viewController(forKey: .from)?.view,
+                      let arrivingView = context.view(forKey: .to) ?? context.viewController(forKey: .to)?.view else { return nil }
+                return presenter.flightHost.cross(in: context.containerView, progress: progress, leaving: leaving,
+                                                  arriving: arrivingView, zoom: zoom,
+                                                  picture: arriving ? nil : fromRoute?.frozen)
+            },
+            onCut: { [weak self] context in
+                guard let presenter = self?.livePresenter,
+                      let arrivingView = context.view(forKey: .to) ?? context.viewController(forKey: .to)?.view else { return }
+                let leaving = context.view(forKey: .from) ?? context.viewController(forKey: .from)?.view
+                presenter.flightHost.dropHolds(leaving: leaving)
+                presenter.flightHost.rehome(inside: arrivingView, clearHolds: false)
+            }
+        )
+        #else
+        return RouteTransition(part: part, arriving: arriving)
+        #endif
     }
 
     /// Keep the exit the top route of `routes` declares: the route is gone

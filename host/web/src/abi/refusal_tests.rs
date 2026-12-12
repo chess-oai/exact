@@ -244,6 +244,84 @@ fn module_replacement_while_pending() {
 }
 
 #[test]
+fn module_replacement_waits_for_unsent_send_before_activation() {
+    #[derive(Default)]
+    struct Deferred {
+        ready: bool,
+        fail_activate: bool,
+        saves: usize,
+    }
+    impl DataSource for Deferred {
+        fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+            assert_eq!(name, "save");
+            self.saves += 1;
+            Ok(Value::Bool(true))
+        }
+        fn ready(&self) -> bool {
+            self.ready
+        }
+        fn activate(&mut self) -> Result<(), DataError> {
+            if self.fail_activate {
+                Err(DataError::Unavailable("activation failed".into()))
+            } else {
+                self.ready = true;
+                Ok(())
+            }
+        }
+        fn replacement(&self, _: &[u8], _: &str, _: Vec<u8>) -> Result<Self, DataError> {
+            Ok(Self::default())
+        }
+    }
+    crate::link::link_for_tests();
+    let plan = contract::compile(
+        "component App\n  mutation saved as shape bool\n  action go\n    send saved = save()\n  view\n    button \"Save\" press=go testId=\"save\"\n",
+    )
+    .unwrap()
+    .encode();
+
+    for fail_activate in [false, true] {
+        let mut bridge = Bridge::<Deferred>::new();
+        bridge.boot(
+            &plan,
+            Deferred {
+                fail_activate,
+                ..Deferred::default()
+            },
+            390.,
+            844.,
+            "/",
+        );
+        let kernel = bridge.host.as_ref().unwrap().runner().kernel();
+        let view = kernel
+            .node_by_key(kernel.find_by_test_id("save")[0])
+            .unwrap()
+            .id;
+        bridge.dispatch(view, 0, 0, 10.);
+        // Waiting send is unsent (no ticket yet), so `requests_pending` is 0 while `holds_replacement` is 1.
+        assert_eq!(bridge.requests_pending(), 0);
+        assert_eq!(bridge.holds_replacement(), 1);
+        let mut swap = plan.clone();
+        swap.extend_from_slice(b"module");
+        bridge.input_write(&swap);
+        let refused = bridge.boot_module([plan.len(), 0, 6], Deferred::default(), false);
+        assert!(output(&bridge, refused)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("in-flight requests"));
+
+        // Activating either runs the waiting send and settles it, or marks activation failed so a swap can recover.
+        bridge.data_ready();
+        assert_eq!(bridge.holds_replacement(), 0);
+        if !fail_activate {
+            assert_eq!(bridge.host.as_ref().unwrap().runner().data_ref().saves, 1);
+        }
+        bridge.input_write(&swap);
+        let swapped = bridge.boot_module([plan.len(), 0, 6], Deferred::default(), false);
+        assert_eq!(output(&bridge, swapped)["error"], json!(null));
+    }
+}
+
+#[test]
 fn refusal_before_boot_has_no_wake() {
     let mut bridge = Bridge::<Data>::new();
     let len = bridge.refuse("not booted");
@@ -683,4 +761,97 @@ fn compositionstart_and_compositionend_dispatch_through_web_abi() {
         .iter()
         .find_map(|op| op["set"]["text"].as_str());
     assert_eq!(log_text, Some("[s:seed][e:seed日]"));
+}
+
+#[test]
+fn wasm_mid_drive_fault_arming_reports_bytes_and_enforces_combined_64kib_bound() {
+    crate::link::link_for_tests();
+    let plan = contract::compile(
+        "component App\n  resource feed = feed() as shape string\n  view\n    text feed\n",
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    bridge.set_links(crate::HostLinks::ALL);
+    bridge.launch_facts.faults = Some(String::new());
+    let len = bridge.boot(&plan, Data, 400., 400., "/");
+    assert_eq!(output(&bridge, len)["error"], Json::Null);
+
+    let ask = |bridge: &mut Bridge<Data>, q: &str| -> Json {
+        let n = bridge.input_write(q.as_bytes());
+        let out = bridge.agent(n);
+        output(bridge, out)
+    };
+
+    // Empty runner table reports 0 bytes and no payload.
+    let empty = ask(&mut bridge, r#"{"op":"prefer","faults":{"bytes":true}}"#);
+    assert_eq!(empty["faultBytes"], 0);
+    assert_eq!(empty["hasPayload"], false);
+
+    // Arming `answerSource` with `pageBytes` exceeding 64 KiB combined is refused without mutating.
+    let val = "a".repeat(20_000);
+    let over = ask(
+        &mut bridge,
+        &format!(
+            r#"{{"op":"prefer","faults":{{"answerSource":"feed","value":"{val}","pageBytes":50000}}}}"#
+        ),
+    );
+    assert_eq!(over["error"], "answer fetch: launch fixtures exceed 64 KiB");
+    assert_eq!(
+        ask(&mut bridge, r#"{"op":"prefer","faults":{"bytes":true}}"#)["faultBytes"],
+        0
+    );
+
+    // Fitting within 64 KiB combined succeeds and reports exact `faultBytes` + `hasPayload`.
+    let fit = ask(
+        &mut bridge,
+        &format!(
+            r#"{{"op":"prefer","faults":{{"answerSource":"feed","value":"{val}","pageBytes":40000}}}}"#
+        ),
+    );
+    assert_eq!(fit["error"], Json::Null, "{fit}");
+    let reported = ask(&mut bridge, r#"{"op":"prefer","faults":{"bytes":true}}"#);
+    let bytes = reported["faultBytes"].as_u64().unwrap() as usize;
+    assert!(bytes > 20_000 && bytes < 21_000, "{reported}");
+    assert_eq!(reported["hasPayload"], true);
+    assert_eq!(
+        bytes,
+        bridge
+            .host
+            .as_ref()
+            .unwrap()
+            .runner()
+            .faults()
+            .table_bytes()
+    );
+
+    // Exact boundary check on `failSource` (including a message containing `"bytes":true`).
+    let msg = r#"err \"bytes\":true"#;
+    let probe = ask(
+        &mut bridge,
+        &format!(r#"{{"op":"prefer","faults":{{"failSource":"feed","message":"{msg}"}}}}"#),
+    );
+    assert_eq!(probe["error"], Json::Null, "{probe}");
+    let fail_bytes = ask(&mut bridge, r#"{"op":"prefer","faults":{"bytes":true}}"#)["faultBytes"]
+        .as_u64()
+        .unwrap() as usize;
+    let at_cap = 65536 - fail_bytes;
+    let ok_cap = ask(
+        &mut bridge,
+        &format!(
+            r#"{{"op":"prefer","faults":{{"failSource":"feed","message":"{msg}","pageBytes":{at_cap}}}}}"#
+        ),
+    );
+    assert_eq!(ok_cap["error"], Json::Null, "{ok_cap}");
+    let past_cap = ask(
+        &mut bridge,
+        &format!(
+            r#"{{"op":"prefer","faults":{{"failSource":"feed","message":"{msg}","pageBytes":{}}}}}"#,
+            at_cap + 1
+        ),
+    );
+    assert_eq!(
+        past_cap["error"],
+        "answer fetch: launch fixtures exceed 64 KiB"
+    );
 }

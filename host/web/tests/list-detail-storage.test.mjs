@@ -1,11 +1,12 @@
 import { beforeAll, afterAll, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve, join } from 'node:path';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { engineTests } from '../../../scripts/coverage.mjs';
 import { serveBuildTree } from '../serve.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../../..'), engineTest = await engineTests(['chromium', 'firefox']);
 let dir, server, url;

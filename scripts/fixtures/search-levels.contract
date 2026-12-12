@@ -37,6 +37,7 @@ component App
   state refocus = false
   state cancelWrites = false
   state ownBack = true
+  state marginRoute = false
   derive target = mode == "ordinary" ? "" : (mode == "alternate" ? "alternate" : "found")
   derive resultsShown = mode == "suggestions" or (query.trim() != "" and mode != "hidden")
   action follow(url: string)
@@ -60,6 +61,8 @@ component App
       cancelWrites = true
     else if url == "/no-back"
       ownBack = false
+    else if url == "/margin-route"
+      marginRoute = true
     else if url == "/take-query"
       keep = false
     else if url == "/detail-search"
@@ -93,7 +96,7 @@ component App
       splits = false
     else if url == "/replace-owner"
       ownerVariant = ownerVariant + 1
-    else if ["/missing", "/hidden", "/ambiguous", "/alternate", "/suggestions", "/normal", "/ordinary", "/nested", "/ineligible", "/clearance"].includes(url)
+    else if ["/missing", "/hidden", "/ambiguous", "/alternate", "/suggestions", "/normal", "/ordinary", "/nested", "/ineligible", "/clearance", "/dates"].includes(url)
       mode = url.slice(1)
     else
       nav = open(nav, url)
@@ -162,6 +165,10 @@ component App
                 view position="absolute" right=16 bottom=16 width=32 height=32 pointer-events="none" testId="sidebar-footer"
               if !["missing", "nested", "ineligible"].includes(mode)
                 column id="found" display=(resultsShown ? "flex" : "none") flex-direction="column" flex=1 min-height=0 testId="results" keyboardAvoidance=(noAvoidance ? "none" : "auto")
+                  // `/dates`: a short scroller with a date field and blank ground above the results' list
+                  if mode == "dates"
+                    scroll height=160 flex-shrink=0 testId="results-scroll"
+                      input type="date" testId="results-date"
                   if mode == "clearance"
                     scroll flex=1 min-height=0 testId="clearance-outer"
                       scroll height=640 flex-shrink=0 testId="clearance-inner"
@@ -191,12 +198,15 @@ component App
                 text "Ineligible" id="found" testId="ineligible-results"
         if e.name == "book" or e.name == "chapter"
           for name in [e.name] key=name
-            column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column" testId=`${name}-${e.params.id}`
+            // `/margin-route`: the route set in from its block, its controller's view showing beside it, with a field
+            column navigationKey=`${e.id}` position="absolute" inset=(marginRoute ? 40 : 0) display="flex" flex-direction="column" testId=`${name}-${e.params.id}`
               header
                 text `${name} ${e.params.id}` role="heading" aria-level=2
                 if ownBack
                   button id="back" press=back aria-label="Back"
                     image "symbol:back"
+              if marginRoute
+                input aria-label="Note" testId="route-field"
               scroll flex=1 min-height=0 testId="detail-scroll"
                 text "Reading"
                 if detailSearch and e.name == "book"

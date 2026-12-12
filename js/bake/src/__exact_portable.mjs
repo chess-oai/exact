@@ -550,13 +550,22 @@ export function packageRefusals(code, label, parse, warnings=[], lang='js', wher
  * comment that spells an import is none: `import … from "x"` and `export … from "x"` (not `import type` or `export
  * type`), `import "x"` and `import("x")`. The compiler reads the same set by tokens (`contract/cli/src/sources/data.rs`). */
 export function moduleSpecifiers(file, text, parseSync) {
-  const { program } = parseSync(file, text, { sourceType: 'module' });
+  const { program } = parseSync(file, text, { sourceType: /\.cjs$/i.test(file) ? 'script' : 'module' });
   const out = [];
+  const typeOnlyNamed = (node) => Array.isArray(node.specifiers) && node.specifiers.length > 0
+    && node.specifiers.every(s => (s.importKind ?? s.exportKind) === 'type');
   const visit = (node) => {
     if (Array.isArray(node)) { for (const n of node) visit(n); return; }
     if (!node || typeof node !== 'object') return;
-    if (/^(Import|ExportNamed|ExportAll)Declaration$/.test(node.type) && node.source && (node.importKind ?? node.exportKind) !== 'type') out.push(node.source.value);
-    if (node.type === 'ImportExpression' && typeof node.source?.value === 'string') out.push(node.source.value);
+    if (/^(Import|ExportNamed|ExportAll)Declaration$/.test(node.type) && node.source
+        && (node.importKind ?? node.exportKind) !== 'type' && !typeOnlyNamed(node)) {
+      out.push([node.source.value, 'import']);
+    }
+    if (node.type === 'ImportExpression' && typeof node.source?.value === 'string') out.push([node.source.value, 'import']);
+    if (node.type === 'CallExpression' && node.callee?.type === 'Identifier' && node.callee.name === 'require'
+        && node.arguments?.length === 1 && node.arguments[0]?.type === 'Literal' && typeof node.arguments[0].value === 'string') {
+      out.push([node.arguments[0].value, 'require']);
+    }
     for (const key in node) visit(node[key]);
   };
   visit(program);

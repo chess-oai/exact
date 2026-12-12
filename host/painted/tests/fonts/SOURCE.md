@@ -74,3 +74,11 @@ Copyright 2022 The Noto Project Authors; SIL Open Font License 1.1,
 
 Source: [NotoNastaliqUrdu[wght].ttf](https://github.com/google/fonts/blob/900d04478c1245a3474c056d095eae15cdb3c8fd/ofl/notonastaliqurdu/NotoNastaliqUrdu%5Bwght%5D.ttf),
 SHA-256 `98a4787f34eb6fde57fb9a1121a8f216301196ab0da98ea110cad581be8abbcd`.
+
+# Monospace fixture
+
+`JetBrainsMono-Regular.ttf` is JetBrains Mono 2.304 Regular, subset to Latin, Greek, punctuation,
+arrows, math, box drawing and symbols with pyftsubset, keeping hinting, glyph names and OpenType
+features. `installed_normal_monospace_is_used_for_normal_code` (`src/text.rs`) installs it as the
+monospace face. Copyright 2020 The JetBrains Mono Project Authors; SIL Open Font License 1.1,
+`JetBrainsMono-LICENSE`. SHA-256 `6d82ff020a21449727f96138b0138f5419803adfe4df7674d5be528e0b8e6662`.

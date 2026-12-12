@@ -9,7 +9,7 @@
 //! (its first entries); a child's carry the types the checker gave the
 //! child standalone (`Types::components`, file order).
 
-use super::{list, load, read, string, strings_beside, ty, Emitter};
+use super::{declared_views_beside, list, load, read, string, strings_beside, ty, Emitter};
 use crate::CompileError;
 use contract_syntax::{Component, File, Node, TypeExpr};
 use contract_types::{Checked, ComponentTypes};
@@ -21,29 +21,27 @@ pub fn lean_components(src: &str, name: &str) -> Result<String, CompileError> {
     crate::compile(src)?;
     let mut file = contract_syntax::parse(src)?;
     crate::params(&mut file)?;
-    emit_file(&file, name, None)
+    emit_file(&file, name, None, Default::default())
 }
 
 /// [`lean_components`] for a file, resolving its `use`s.
 pub fn lean_components_path(path: &Path, name: &str) -> Result<String, CompileError> {
     let src = read(path)?;
     crate::compile_path_source(path, &src)?;
-    emit_file(&load(path, &src)?, name, strings_beside(path)?)
+    emit_file(
+        &load(path, &src)?,
+        name,
+        strings_beside(path)?,
+        declared_views_beside(path)?,
+    )
 }
 
 fn emit_file(
     file: &File,
     name: &str,
     strings: Option<std::sync::Arc<contract_types::strings::Strings>>,
+    declared_views: std::collections::BTreeMap<String, contract_lower::DeclaredView>,
 ) -> Result<String, CompileError> {
-    // `Contract.Components` has no `slot` lines yet (LLP 1006 §2); the
-    // expanded program `contract lean` emits holds none.
-    if let Some(first) = file.components.iter().find_map(|c| c.exposes.first()) {
-        return Err(super::refuse(
-            "the Lean component model does not hold a `slot`'s names yet; `contract lean` emits the expanded program",
-            first.span,
-        ));
-    }
     let checked = contract_types::check_all(file, false, contract_lower::tags::style, strings)
         .map_err(|mut all| CompileError::from(all.swap_remove(0)))?;
     let e = Emitter {
@@ -52,6 +50,7 @@ fn emit_file(
         root: checked.expanded.root.clone(),
         format_used: Default::default(),
         records: Default::default(),
+        declared_views,
     };
     e.components(name)
 }
@@ -69,6 +68,30 @@ fn is_action(t: &Option<TypeExpr>) -> bool {
 }
 
 impl Emitter<'_> {
+    /// `Program.moduleEffects`: sorted sends from imported modules that answer nothing.
+    pub(super) fn module_effects_list(&self) -> Option<String> {
+        let mut effects: Vec<&str> = self
+            .checked
+            .types
+            .shapes
+            .effects
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if effects.is_empty() {
+            return None;
+        }
+        effects.sort_unstable();
+        Some(format!(
+            "[{}]",
+            effects
+                .into_iter()
+                .map(string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
+
     pub(super) fn components(&self, name: &str) -> Result<String, CompileError> {
         let checked: &Checked = self.checked;
         let file = checked.file;
@@ -91,6 +114,9 @@ impl Emitter<'_> {
         let _ = writeln!(o, "  router := {},", self.router());
         let _ = writeln!(o, "  strings := {},", self.strings_list());
         let _ = writeln!(o, "  locale := {},", self.locale());
+        if let Some(effects) = self.module_effects_list() {
+            let _ = writeln!(o, "  moduleEffects := {effects},");
+        }
         let _ = writeln!(o, "  format := {}", self.format());
         o.push_str("}\n");
         let head = format!(
@@ -124,9 +150,24 @@ impl Emitter<'_> {
         };
         let props: Vec<String> = c.props.iter().map(prop).collect();
         let injects: Vec<String> = c.injects.iter().map(prop).collect();
+        let provider = |b: &contract_syntax::Binding| -> Result<String, CompileError> {
+            Ok(format!(
+                "{{ name := {}, expr := {}, span := .some {{ sourceId := {}, line := {}, col := {}, endCol := {} }} }}",
+                string(&b.name),
+                self.expr(&b.expr)?,
+                b.span.source_id,
+                b.span.line,
+                b.span.col,
+                b.span.end_col,
+            ))
+        };
         let mut provides = Vec::new();
         for b in &c.provides {
-            provides.push(format!("({}, {})", string(&b.name), self.expr(&b.expr)?));
+            provides.push(provider(b)?);
+        }
+        let mut exposes = Vec::new();
+        for b in &c.exposes {
+            exposes.push(provider(b)?);
         }
         let mut states = Vec::new();
         for (i, s) in c.states.iter().enumerate() {
@@ -154,7 +195,7 @@ impl Emitter<'_> {
         let mutations = self.mutations_list(c, ct, &[], &[])?;
         let tasks = self.tasks_list(c, &[], &[], &[])?;
         Ok(format!(
-            "{{\n      name := {}, props := [{}], injects := [{}], provides := [{}], slot := {},\n      \
+            "{{\n      name := {}, props := [{}], injects := [{}], provides := [{}], slot := {}, exposes := [{}],\n      \
              states := [{}],\n      derives := {},\n      resources := {},\n      mutations := {},\n      \
              actions := {},\n      tasks := {},\n      view := {} }}",
             string(&c.name),
@@ -162,6 +203,7 @@ impl Emitter<'_> {
             injects.join(", "),
             provides.join(", "),
             c.slot,
+            exposes.join(", "),
             states.join(",\n        "),
             self.derives_list(c, ct)?,
             resources,
@@ -381,9 +423,16 @@ component Child
         )
         .expect("parse");
         let strings = strings(&[("greeting", "Hello, {$name}!")]);
-        let flat =
-            super::super::emit_file(&file, "flat", Some(strings.clone()), true).expect("flat");
-        let components = emit_file(&file, "components", Some(strings)).expect("components");
+        let flat = super::super::emit_file(
+            &file,
+            "flat",
+            Some(strings.clone()),
+            Default::default(),
+            true,
+        )
+        .expect("flat");
+        let components =
+            emit_file(&file, "components", Some(strings), Default::default()).expect("components");
         for (emitted, placeholders) in [
             (&flat, [r#"(.var "n")"#, r#"(.num 0x4039000000000000)"#]),
             (&components, [r#"(.var "n")"#, r#"(.var "ms")"#]),
@@ -415,8 +464,13 @@ component Child
 ",
         )
         .expect("parse");
-        let emitted =
-            emit_file(&file, "localized", Some(strings(&[("title", "Ready")]))).expect("emit");
+        let emitted = emit_file(
+            &file,
+            "localized",
+            Some(strings(&[("title", "Ready")])),
+            Default::default(),
+        )
+        .expect("emit");
         for slot in ["#locale", "#format"] {
             assert!(
                 emitted.contains(&format!(r#"(.var "{slot}")"#)),

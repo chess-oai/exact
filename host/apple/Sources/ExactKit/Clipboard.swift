@@ -285,23 +285,53 @@ final class RootEdits: NSResponder, NSMenuItemValidation {
 }
 #endif
 
+/// A captured leave shares this with the enter that may still be queued.
+package final class DragEnterDelivery {
+    fileprivate var delivered = false
+    package init() {}
+}
+
 extension Presenter {
-    /// A `drop` (kind 38, LLP 1094.001 D1) with its line at node `id`, handed to `onDrop`: now or, while a batch
-    /// is being applied, after it if the node survives it, as the presenter's other events are. `settled` hears
-    /// once whether the runner took it: false when the node is gone, nothing hears drops, or the session could not
-    /// deliver it (`ExactSession.deliverDrop`), so the drag ends with the taker's `dragleave`.
-    package func drop(_ id: UInt32, _ line: String, settled: @escaping (Bool) -> Void) {
+    /// A queued hover event belongs to the mount that heard the drag.
+    @discardableResult
+    package func dragHoverEvent(
+        _ node: NodeView, _ kind: UInt32, _ line: String, enter: DragEnterDelivery? = nil,
+        leaveAfter: DragEnterDelivery? = nil, still: @escaping (NodeView) -> Bool
+    ) -> Bool {
+        let id = node.id, incarnation = node.incarnation
+        guard views[id] === node, still(node) else { return false }
         #if os(macOS)
-        guard !resetting, textHost(id) != nil, let onDrop else { return settled(false) }
-        guard applying else { return settled(onDrop(id, line)) }
-        waiting.append((id, { [weak self] in settled(self?.onDrop?(id, line) == true) }, { settled(false) }))
+        guard !resetting else { return false }
+        #endif
+        send(id) { [weak self, weak node] in
+            guard let self, let node, views[id] === node, node.incarnation == incarnation,
+                  still(node), leaveAfter?.delivered != false, let onClipboard else { return }
+            assert((enter == nil || kind == 55) && (leaveAfter == nil || kind == 56))
+            enter?.delivered = true
+            onClipboard(id, kind, line)
+        }
+        return true
+    }
+
+    /// Build the drop line only after the taker survives the batch. Building it can keep documents.
+    package func drop(_ id: UInt32, payload: @escaping () -> String?, settled: @escaping (Bool) -> Void) {
+        guard let node = views[id], onDrop != nil else { return settled(false) }
+        let incarnation = node.incarnation
+        let deliver = { [weak self, weak node] in
+            guard let self, let node, views[id] === node, node.incarnation == incarnation,
+                  node.handlers.contains("drop"), !node.inert, !node.disabled,
+                  let onDrop, let line = payload() else { return settled(false) }
+            settled(onDrop(id, line))
+        }
+        #if os(macOS)
+        guard !resetting else { return settled(false) }
+        guard applying else { return deliver() }
+        waiting.append((id, deliver, { settled(false) }))
         #else
-        guard textHost(id) != nil, let onDrop else { return settled(false) }
-        guard applying else { navigation.finishBootOwner(); return settled(onDrop(id, line)) }
+        guard applying else { navigation.finishBootOwner(); return deliver() }
         // The person's act it is sent in, which it lands as part of, or which its dropping releases (`send`)
         let act = session?.carryAct()
         waiting.append((id, { [weak self] in
-            let deliver = { settled(self?.onDrop?(id, line) == true) }
             self?.session?.resumeAct(act, deliver) ?? deliver()
         }, { [weak self] in self?.session?.releaseAct(act); settled(false) }))
         #endif

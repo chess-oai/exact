@@ -407,62 +407,278 @@ fn singular_box_suppresses_scrollbars_and_reveal_walk_pictures() {
     );
 }
 
-#[test]
-fn android_canvas_backend_keeps_box_transform_disabled() {
-    let source = r##"component App
-  view
-    box width=200 height=200 background-color="#ffffff"
-      box testId="skewed" width=120 height=60 transform="skewX(20deg)" transform-origin="0 0" background-color="#2563eb"
-      scroll testId="scroller" width=100 height=100 overflow="auto"
-        box width=100 height=60 transform="skewX(45deg)" transform-origin="0 0"
-"##;
-    let plan = crate::test_plan(source);
+/// Android's Canvas reader, as it boots there: its recorder, its reader layers
+/// and its shared-element flights on.
+fn boot_canvas(source: &str, size: (f32, f32)) -> Presenter<()> {
     let (mut p, error) = Presenter::boot_with(
-        &plan,
+        &crate::test_plan(source),
         (),
-        (200., 200.),
+        size,
         1.,
         std::path::PathBuf::new(),
         PainterChoice::Canvas,
     )
     .unwrap();
     assert!(error.is_none(), "{error:?}");
-    p.host_mut().lowering = true;
+    p.host_mut().pin_lowering(true);
+    p.host_mut().flights.enabled = true;
     let _ = p.frame();
+    p
+}
 
-    let skewed = p
-        .host()
-        .kernel()
-        .node_by_key(p.host().kernel().find_by_test_id("skewed")[0])
+fn id_of(p: &Presenter<()>, test_id: &str) -> exact_kernel::ViewId {
+    let kernel = p.host().kernel();
+    kernel
+        .node_by_key(kernel.find_by_test_id(test_id)[0])
         .unwrap()
-        .id;
+        .id
+}
+
+#[test]
+fn the_canvas_reader_draws_a_sheared_box_and_takes_hits_where_drawn() {
+    let source = r##"component App
+  state hits = 0
+  action hit
+    hits = hits + 1
+  view
+    column width=300 height=200 padding=40 background-color="#ffffff"
+      box testId="skew" width=120 height=60 background-color="#2563eb" transform="skewX(20deg)" transform-origin="0 0" press=hit
+      text testId="hits" `hits: ${hits}`
+"##;
+    let mut p = boot_canvas(source, (300., 200.));
+    let skew = id_of(&p, "skew");
+    assert!(p.host().presented(skew).transform.is_some());
+    let painted = p.boxes().iter().find(|b| b.id == skew).unwrap().rect;
+    // The parallelogram's bounds: `60 * tan(20deg)` wider than the upright box.
+    let wide = 120. + 60. * 20f32.to_radians().tan();
     assert!(
-        p.host().presented(skewed).transform.is_none(),
-        "Android/Canvas backend must leave Presented.transform unset"
+        (painted.0 - 40.).abs() < 1e-3 && (painted.2 - wide).abs() < 1e-3,
+        "{painted:?}"
     );
-    let painted = p
-        .boxes()
-        .iter()
-        .find(|b| b.id == skewed)
-        .expect("skewed box painted");
-    assert!(
-        (painted.rect.2 - 120.0).abs() < 1e-3,
-        "Android/Canvas backend must keep upright 120px width: {:?}",
-        painted.rect
+    // As the desktop's taps (`sheared_box_draws_parallelogram_and_takes_hits_where_drawn`).
+    tap(&mut p, 56., 95., 0.);
+    tap(&mut p, 166., 45., 50.);
+    assert_eq!(text_of(&p, "hits"), "hits: 0");
+    tap(&mut p, 64., 95., 100.);
+    tap(&mut p, 176., 95., 150.);
+    tap(&mut p, 157., 45., 200.);
+    assert_eq!(text_of(&p, "hits"), "hits: 3");
+}
+
+/// The overflow a transform makes is measured once for every host: the Canvas
+/// reader's scrollers, lists and collapsed scales reach as Chromium's do.
+#[test]
+fn the_canvas_reader_measures_overflow_under_transforms_as_chromium_does() {
+    let cases = [
+        (
+            r##"component App
+  view
+    scroll testId="sc" width=100 height=100 overflow="auto"
+      box width=100 height=60 transform="skewX(45deg)" transform-origin="0 0"
+"##,
+            (60., 0.),
+        ),
+        (
+            r##"component App
+  view
+    list testId="sc" display="flex" flex-direction="row" width=100 height=60
+      for i in range(1) key=i
+        box width=100 height=60 transform="skewX(45deg)" transform-origin="0 0"
+"##,
+            (60., 0.),
+        ),
+        (
+            r##"component App
+  view
+    scroll testId="sc" width=100 height=100 overflow="auto"
+      box width=300 height=50 scale=0
+"##,
+            (200., 0.),
+        ),
+    ];
+    for (source, max) in cases {
+        let mut p = boot_canvas(source, (100., 100.));
+        let scroller = id_of(&p, "sc");
+        let shown = (p.scrollers_at(10., 10.).chain.into_iter())
+            .find(|s| s.id == scroller)
+            .map(|s| s.max);
+        assert_eq!(shown, Some(max), "{source}");
+    }
+}
+
+/// A layer whose reader plays `scale` draws the `transform` list inside it, as
+/// CSS composes the list after `rotate` and `scale`, and takes hits through
+/// the box's `rotate` and `scale` and then the list.
+#[test]
+fn a_reader_played_scale_keeps_the_list_drawn_and_hit() {
+    let source = r##"keyframes hold
+  from scale=1
+  to scale=1
+component App
+  state hits = 0
+  state held = false
+  action hit
+    hits = hits + 1
+  action hold
+    held = true
+  view
+    column width=300 height=300 padding=40 background-color="#ffffff"
+      box testId="skew" width=100 height=100 background-color="#2563eb" rotate="90deg" transform="skewX(45deg)" animation=(held ? "hold 10s linear both" : "none") press=hit
+      box testId="hold" width=20 height=20 press=hold
+      text testId="hits" `hits: ${hits}`
+"##;
+    let mut p = boot_canvas(source, (300., 300.));
+    let hold = id_of(&p, "hold");
+    assert!(p
+        .host_mut()
+        .dispatch_at(hold, exact_runner::Event::Press, 0.)
+        .is_none());
+    p.after_commit();
+    let key = p.host().kernel().find_by_test_id("skew")[0];
+    assert_eq!(
+        p.host().lowered_mask(key),
+        crate::host::lower::LOWER_TRANSFORM,
+        "the reader plays the scale"
     );
-    let scroller = p
-        .host()
-        .kernel()
-        .node_by_key(p.host().kernel().find_by_test_id("scroller")[0])
-        .unwrap()
-        .id;
-    let max = p
-        .scrollers_at(10., 80.)
-        .chain
-        .into_iter()
-        .find(|s| s.id == scroller)
-        .map_or((0., 0.), |s| s.max);
-    assert_eq!(max, (0., 0.), "Android/Canvas scroller overflow unchanged");
+    let _ = p.frame();
+    // About the centre (90, 90), a point (u, v) from it is drawn at
+    // (90 - v, 90 + u + v): the shear, then the quarter turn.
+    tap(&mut p, 130., 130., 0.);
+    assert_eq!(text_of(&p, "hits"), "hits: 0", "under the shear alone");
+    tap(&mut p, 130., 50., 50.);
+    assert_eq!(text_of(&p, "hits"), "hits: 1");
+}
+
+/// A reader-played transform samples at hit time and composes the static
+/// `transform` list in CSS order: resting `translate="100px 0px"` held at zero
+/// by keyframes hits at `(20, 20)` and misses `(120, 20)`, a moving slide
+/// composed with `skewX(45deg)` hits where it moved at 500 ms without repainting,
+/// and a played `scale=0` takes no hit.
+#[test]
+fn a_reader_played_transform_samples_at_hit_time_and_composes_the_list() {
+    let start_go = |p: &mut Presenter<()>| {
+        let go = id_of(p, "go");
+        assert!(p
+            .host_mut()
+            .dispatch_at(go, exact_runner::Event::Press, 0.)
+            .is_none());
+        p.after_commit();
+        let _ = p.frame();
+    };
+    // Astra #1: resting translate="100px 0px" overridden by keyframes holding 0.
+    {
+        let source = r##"keyframes at_zero
+  from translate="0px 0px"
+  to translate="0px 0px"
+component App
+  state on = false
+  state hits = 0
+  action go
+    on = true
+  action hit
+    hits = hits + 1
+  view
+    box width=200 height=80 background-color="#ffffff"
+      box testId="t" position="absolute" left=0 top=0 width=40 height=40 background-color="#2563eb" translate="100px 0px" animation=(on ? "at_zero 10s linear both" : "none") press=hit
+      box testId="go" position="absolute" left=160 top=50 width=20 height=20 press=go
+      text testId="hits" `hits: ${hits}`
+"##;
+        let mut p = boot_canvas(source, (200., 80.));
+        start_go(&mut p);
+        let key = p.host().kernel().find_by_test_id("t")[0];
+        assert_eq!(
+            p.host().lowered_mask(key),
+            crate::host::lower::LOWER_TRANSFORM,
+        );
+        tap(&mut p, 120., 20., 0.);
+        assert_eq!(
+            text_of(&p, "hits"),
+            "hits: 0",
+            "resting translate base must miss"
+        );
+        tap(&mut p, 20., 20., 50.);
+        assert_eq!(text_of(&p, "hits"), "hits: 1", "played origin must hit");
+    }
+
+    // Moving keyframes + static skewX(45deg) sampled at 500 ms without repainting.
+    {
+        let source = r##"keyframes slide
+  from translate="0px 0px"
+  to translate="100px 0px"
+component App
+  state on = false
+  state hits = 0
+  action go
+    on = true
+  action hit
+    hits = hits + 1
+  view
+    box width=220 height=80 background-color="#ffffff"
+      box testId="s" position="absolute" left=0 top=0 width=40 height=40 background-color="#2563eb" transform="skewX(45deg)" transform-origin="0 0" animation=(on ? "slide 1s linear both" : "none") press=hit
+      box testId="go" position="absolute" left=180 top=50 width=20 height=20 press=go
+      text testId="hits" `hits: ${hits}`
+"##;
+        let mut p = boot_canvas(source, (220., 80.));
+        start_go(&mut p);
+        let key = p.host().kernel().find_by_test_id("s")[0];
+        assert_eq!(
+            p.host().lowered_mask(key),
+            crate::host::lower::LOWER_TRANSFORM,
+        );
+        // At t=0: skewX(45deg) maps y=30 to x ∈ [30..70]. At t=500ms: x ∈ [80..120].
+        tap(&mut p, 50., 30., 0.);
+        assert_eq!(
+            text_of(&p, "hits"),
+            "hits: 1",
+            "at t=0 hits sheared box at origin"
+        );
+        // No p.frame() call: hit-time sampling at 500 ms moves hit region by +50 px.
+        tap(&mut p, 50., 30., 500.);
+        assert_eq!(
+            text_of(&p, "hits"),
+            "hits: 1",
+            "at t=500ms old origin misses"
+        );
+        tap(&mut p, 100., 30., 500.);
+        assert_eq!(
+            text_of(&p, "hits"),
+            "hits: 2",
+            "at t=500ms shifted sheared box hits"
+        );
+    }
+
+    // Reader-played scale held at 0 (singular) takes no hit.
+    {
+        let source = r##"keyframes gone
+  from scale=0
+  to scale=0
+component App
+  state on = false
+  state hits = 0
+  action go
+    on = true
+  action hit
+    hits = hits + 1
+  view
+    box width=100 height=100 background-color="#ffffff"
+      box testId="z" position="absolute" left=0 top=0 width=40 height=40 background-color="#2563eb" animation=(on ? "gone 10s linear both" : "none") press=hit
+      box testId="go" position="absolute" left=70 top=70 width=20 height=20 press=go
+      text testId="hits" `hits: ${hits}`
+"##;
+        let mut p = boot_canvas(source, (100., 100.));
+        start_go(&mut p);
+        let key = p.host().kernel().find_by_test_id("z")[0];
+        assert_eq!(
+            p.host().lowered_mask(key),
+            crate::host::lower::LOWER_TRANSFORM,
+        );
+        tap(&mut p, 20., 20., 0.);
+        assert_eq!(
+            text_of(&p, "hits"),
+            "hits: 0",
+            "singular played scale=0 must take no hit"
+        );
+    }
 }
 
 #[test]
@@ -686,186 +902,6 @@ fn a_warp_into_a_sheared_picture_allocates_no_more_than_the_picture() {
 }
 
 #[test]
-fn android_canvas_retained_region_swipe_collection_and_scale_zero_stay_unchanged() {
-    use crate::content_region::ContentRegionRegistration;
-    use std::time::{Duration, Instant};
-
-    let _service = crate::content_region::test_service();
-    crate::content_region::test_wait_idle();
-
-    // 1. Retained content_region with box transform disabled (Android / lowering)
-    //    must keep scroll_bounds at (0, 0) and accept swipe_matches for a sheared box.
-    {
-        let source = r##"component App
-  state n = 0
-  action act
-    n = 1
-  view
-    box id="owner" width=100 height=60 overflow="hidden"
-      scroll id="content" width=100 height=60 overflow="auto"
-        box testId="item" width=100 height=60 transform="skewX(45deg)" transform-origin="0 0" swipe=act swipe-follow="right" touch-action="pan-y"
-      text "Pending" id="pending" position="absolute"
-"##;
-        let plan = crate::test_plan(source);
-        let (mut p, error) = Presenter::boot_region_with_fixture_fonts(
-            &plan,
-            (),
-            (100., 60.),
-            1.,
-            std::path::PathBuf::new(),
-            PainterChoice::Cpu,
-            ContentRegionRegistration {
-                activate: None,
-                owner: "owner",
-                content: "content",
-                pending: "pending",
-            },
-        )
-        .unwrap();
-        assert!(error.is_none(), "{error:?}");
-        p.host_mut().lowering = true;
-        let _ = p.frame();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !p
-            .host()
-            .content_region()
-            .unwrap()
-            .receipt()
-            .unwrap()
-            .current
-        {
-            assert!(Instant::now() < deadline, "content_region watchdog");
-            assert!(p.host().content_region().unwrap().refusal().is_none());
-            std::thread::sleep(Duration::from_millis(1));
-            assert!(p.pump(0.0).is_none());
-        }
-        let _ = p.frame();
-        let region = p.host().content_region().unwrap();
-        let bounds = p
-            .brush
-            .region_scroll_bounds(region, region.binding().content)
-            .expect("retained Picture captured under Canvas");
-        assert_eq!(
-            bounds.max,
-            (0., 0.),
-            "Canvas retained region must not inflate scroll bounds for sheared box"
-        );
-        let item = p
-            .host()
-            .kernel()
-            .node_by_key(p.host().kernel().find_by_test_id("item")[0])
-            .unwrap();
-        let (_, action) = p
-            .brush
-            .retained_action_node(region, item.id)
-            .expect("retained action captured");
-        assert!(
-            action.swipe_matches(&item, p.host().kernel(), p.host().box_transform_enabled()),
-            "Canvas retained ActionNode must keep swipe policy when box transform is disabled"
-        );
-    }
-
-    // 2. Virtualized horizontal list under PainterChoice::Canvas must not inflate collection max.
-    let list_src = r##"component App
-  view
-    list testId="list" display="flex" flex-direction="row" width=100 height=60
-      for i in range(1) key=i
-        box width=100 height=60 transform="skewX(45deg)" transform-origin="0 0"
-"##;
-    // Scope each Presenter so only one role session lives on this thread at a time.
-    {
-        let mut pl = {
-            let (pl, error) = Presenter::boot_with(
-                &crate::test_plan(list_src),
-                (),
-                (100., 60.),
-                1.,
-                std::path::PathBuf::new(),
-                PainterChoice::Canvas,
-            )
-            .unwrap();
-            assert!(error.is_none(), "{error:?}");
-            pl
-        };
-        let _ = pl.frame();
-        let list_id = pl
-            .host()
-            .kernel()
-            .node_by_key(pl.host().kernel().find_by_test_id("list")[0])
-            .unwrap()
-            .id;
-        let limit = pl
-            .scrollers_at(10., 10.)
-            .chain
-            .into_iter()
-            .find(|s| s.id == list_id)
-            .map_or((0., 0.), |s| s.max);
-        assert_eq!(
-            limit,
-            (0., 0.),
-            "Canvas collection::geometry must not inflate scroll limit for sheared item"
-        );
-    }
-
-    // 3. Scale-only scale=0 child under PainterChoice::Canvas preserves origin/main zero travel,
-    //    while desktop PainterChoice::Cpu matches Chromium's 200px travel.
-    let scale_zero = r##"component App
-  view
-    scroll testId="sc" width=100 height=100 overflow="auto"
-      box width=300 height=50 scale=0
-"##;
-    {
-        let (mut pc, error) = Presenter::boot_with(
-            &crate::test_plan(scale_zero),
-            (),
-            (100., 100.),
-            1.,
-            std::path::PathBuf::new(),
-            PainterChoice::Canvas,
-        )
-        .unwrap();
-        assert!(error.is_none(), "{error:?}");
-        let _ = pc.frame();
-        let sc_c = pc
-            .host()
-            .kernel()
-            .node_by_key(pc.host().kernel().find_by_test_id("sc")[0])
-            .unwrap()
-            .id;
-        let max_c = pc
-            .scrollers_at(10., 10.)
-            .chain
-            .into_iter()
-            .find(|s| s.id == sc_c)
-            .map_or((0., 0.), |s| s.max);
-        assert_eq!(
-            max_c,
-            (0., 0.),
-            "Canvas reader path must preserve scale=0 zero overflow"
-        );
-    }
-
-    {
-        let mut pd = boot_raster(scale_zero, (100., 100.));
-        let _ = pd.frame();
-        let sc_d = pd
-            .host()
-            .kernel()
-            .node_by_key(pd.host().kernel().find_by_test_id("sc")[0])
-            .unwrap()
-            .id;
-        let max_d = pd
-            .scrollers_at(10., 10.)
-            .chain
-            .into_iter()
-            .find(|s| s.id == sc_d)
-            .expect("desktop scroller keeps layout width")
-            .max;
-        assert_eq!(max_d, (200., 0.), "desktop scroller matches Chromium");
-    }
-}
-
-#[test]
 fn reflected_3d_image_with_hidden_backface_stays_visible_in_reveal_walk() {
     let source = r##"component App
   view
@@ -908,5 +944,114 @@ fn reflected_3d_image_with_hidden_backface_stays_visible_in_reveal_walk() {
     assert!(
         !ids.contains(&back_reflect),
         "rotateY(180deg) + 2D reflection with hidden backface must be culled in reveal_walk: {ids:?}"
+    );
+}
+
+#[test]
+fn animated_skew_and_scale_box_paints_and_hits_at_midpoint() {
+    let source = r##"keyframes slant
+  from transform="none"
+  to transform="skewX(20deg) scaleY(1.2)"
+
+component App
+  state hits = 0
+  action hit
+    hits = hits + 1
+  view
+    column width=300 height=200 padding=40 background-color="#ffffff"
+      box testId="skew" width=120 height=60 background-color="#2563eb" transform-origin="0 0" animation="slant 1s linear both" press=hit
+      text testId="hits" `hits: ${hits}`
+"##;
+    let mut p = boot_raster(source, (300., 200.));
+    let _ = p.frame();
+    // Advance to t = 500ms: skewX(10deg) scaleY(1.1) about (0, 0).
+    p.advance(500.);
+    let pixmap = p.frame();
+
+    let blue_span = |y: u32| {
+        let mut lo = None;
+        let mut hi = 0;
+        for x in 0..pixmap.width() {
+            let [r, _, b, _] = pixel(&pixmap, x, y);
+            if b > 180 && r < 100 {
+                lo.get_or_insert(x);
+                hi = x;
+            }
+        }
+        (lo.unwrap(), hi)
+    };
+    // At t = 0.5, scaleY = 1.1 makes box height 66 (y in [40, 106]), and skewX(10deg)
+    // shifts row y = 40 + dy right by dy * tan(10deg) ~= dy * 0.1763.
+    // At y = 100 (dy = 60): x in [40 + 10.58, 160 + 10.58] = [51, 170].
+    let (lo, hi) = blue_span(100);
+    assert!((50..=52).contains(&lo), "expected left edge ~51, got {lo}");
+    assert!(
+        (169..=171).contains(&hi),
+        "expected right edge ~170, got {hi}"
+    );
+
+    // Outside left sheared edge at y = 100 (x = 46) misses; inside right overhang (x = 166) hits.
+    tap(&mut p, 46., 100., 500.);
+    assert_eq!(text_of(&p, "hits"), "hits: 0");
+    tap(&mut p, 166., 100., 500.);
+    assert_eq!(text_of(&p, "hits"), "hits: 1");
+
+    // Advance to t = 1000ms: full skewX(20deg) scaleY(1.2), height 72 (y in [40, 112]).
+    p.advance(1000.);
+    let pixmap_end = p.frame();
+    let [r, _, b, _] = pixel(&pixmap_end, 178, 108);
+    assert!(
+        b > 180 && r < 100,
+        "full skewX(20deg) scaleY(1.2) reaches (178, 108)"
+    );
+}
+
+#[test]
+fn transition_box_transform_interpolates_and_clears_to_none() {
+    let source = r##"component App
+  state open = false
+  action toggle
+    open = !open
+  view
+    column width=300 height=200 padding=40 background-color="#ffffff"
+      box testId="card" width=120 height=60 background-color="#2563eb" transform-origin="0 0" transform=(open ? "skewX(20deg)" : "none") transition="transform 1s linear" press=toggle
+"##;
+    let mut p = boot_raster(source, (300., 200.));
+    let _ = p.frame();
+    let card_id = {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_test_id("card")[0]).unwrap().id
+    };
+    assert!(p.host().presented(card_id).transform.is_none());
+
+    // Tap to start transition from `none` to `skewX(20deg)` (`pointer_up` fires at t = 16ms).
+    tap(&mut p, 80., 60., 0.);
+    let _ = p.frame();
+    p.advance(516.);
+    let _ = p.frame();
+    let mid = p
+        .host()
+        .presented(card_id)
+        .transform
+        .expect("midpoint transform");
+    let expected_c = (10.0_f64.to_radians()).tan();
+    assert!(
+        (mid.matrix[2] - expected_c).abs() < 1e-4,
+        "midpoint skewX(10deg) c={}, got {}",
+        expected_c,
+        mid.matrix[2]
+    );
+    assert!(!mid.singular);
+
+    // Finish at t = 1016ms, then toggle back to `none` (`pointer_up` at 1032ms).
+    p.advance(1016.);
+    let _ = p.frame();
+    tap(&mut p, 100., 60., 1016.);
+    let _ = p.frame();
+    p.advance(2032.);
+    let _ = p.frame();
+    assert!(
+        p.host().presented(card_id).transform.is_none(),
+        "transition back to none clears presented box transform"
     );
 }

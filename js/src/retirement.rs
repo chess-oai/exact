@@ -225,6 +225,7 @@ mod tests {
                 args,
                 fetch: requests[n].fetch,
                 continuation: None,
+                call: None,
             })
             .collect();
         let instance = module.identity.instance();

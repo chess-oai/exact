@@ -784,4 +784,101 @@ mod tests {
         assert!(p.scroll_of(bar.id).1 > 0.);
         p.pointer_cancel(2.).unwrap();
     }
+
+    #[test]
+    fn a_padded_select_with_authored_background_or_border_covers_the_scrollbar() {
+        for style in [
+            r##"padding=10 background-color="#e1eddf""##,
+            r##"padding=10 border-width=2 border-style="solid" border-color="#222222""##,
+            r##"padding=10 background-color="#e1eddf" border-radius="50%""##,
+        ] {
+            let mut p = covered(&format!(
+                r##"      select pointerdown=click position="absolute" left=206 top=40 width=120 height=60 z-index=10 {style}
+        option "One" value="one""##
+            ));
+            p.frame();
+            let kernel = p.host.kernel();
+            let editor = kernel
+                .node_by_key(kernel.find_by_test_id("editor")[0])
+                .unwrap()
+                .id;
+            // (214, 70) lies inside the select's 10-point left padding (outside
+            // the inset Material control face starting at x = 216) and directly
+            // over the textarea's vertical scrollbar track.
+            p.pointer_down(214., 70., 0.).unwrap();
+            p.pointer_move(214., 110., 1.).unwrap();
+            p.pointer_up(214., 110., 2.).unwrap();
+            assert_eq!(
+                (p.host.runner().slot("count"), p.scroll_of(editor).1),
+                (Some(&exact_runner::Value::Number(1.)), 0.),
+                "padding on select with `{style}` must cover scrollbar"
+            );
+        }
+    }
+
+    #[test]
+    fn a_removed_cover_still_blocks_the_scrollbar_until_its_removal_is_acknowledged() {
+        let source = r##"component App
+  state shown = true
+  action hide
+    shown = false
+  view
+    column width=400 height=260 position="relative" background-color="#ffffff"
+      textarea testId="editor" value="one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nfourteen\nfifteen\nsixteen\nseventeen\neighteen\nnineteen\ntwenty" position="absolute" left=20 top=15 width=200 height=180 box-sizing="border-box" font-size=16 line-height=1.4 resize="none"
+      if shown
+        column testId="cover" position="absolute" left=150 top=25 width=132 height=145 z-index=10 background-color="#e1eddf"
+      button "Hide" testId="hide" press=hide position="absolute" left=20 top=210
+"##;
+        let (mut p, error) = Presenter::boot_with_fixture_fonts(
+            &crate::test_plan(source),
+            (),
+            (400., 260.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.set_scrollbars(false);
+        let first = p.display_frame().unwrap();
+        assert!(p.display_complete(&first));
+        let kernel = p.host.kernel();
+        let editor = kernel
+            .node_by_key(kernel.find_by_test_id("editor")[0])
+            .unwrap()
+            .id;
+        let hide = kernel
+            .node_by_key(kernel.find_by_test_id("hide")[0])
+            .unwrap()
+            .id;
+
+        // Remove the covering panel in the live tree and submit (but do not yet
+        // acknowledge) the frame that shows it gone.
+        assert_eq!(p.host.dispatch_at(hide, Event::Press, 1.), None);
+        assert_eq!(p.after_commit(), None);
+        assert!(p.host.kernel().find_by_test_id("cover").is_empty());
+        let removed = p.display_frame().unwrap();
+
+        // While the old frame is still on screen, the removed cover keeps
+        // blocking presses on the scrollbar thumb beneath it.
+        p.pointer_down(215., 53., 2.).unwrap();
+        p.pointer_move(215., 93., 3.).unwrap();
+        p.pointer_up(215., 93., 4.).unwrap();
+        assert_eq!(
+            p.scroll_of(editor).1,
+            0.,
+            "scrollbar must stay covered until the removal frame is acknowledged"
+        );
+
+        // Once the display acknowledges the frame without the cover, the thumb
+        // takes drags immediately.
+        assert!(p.display_complete(&removed));
+        p.pointer_down(215., 53., 5.).unwrap();
+        p.pointer_move(215., 93., 6.).unwrap();
+        p.pointer_up(215., 93., 7.).unwrap();
+        assert!(
+            p.scroll_of(editor).1 > 0.,
+            "exposed thumb takes presses once the cover's removal is acknowledged"
+        );
+    }
 }

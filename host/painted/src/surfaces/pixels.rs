@@ -18,6 +18,30 @@ impl<D: DataSource> Presenter<D> {
     }
 }
 
+impl Abi {
+    /// Raster scale relative to device pixels, defaulting to 1 when an older module lacks the export.
+    pub(super) fn render_scale(&self, id: u32) -> f32 {
+        let address = *self
+            .symbols
+            .borrow_mut()
+            .entry(b"gpu_render_scale")
+            .or_insert_with(|| {
+                unsafe { self.library.get::<usize>(b"gpu_render_scale") }.map_or(0, |s| *s)
+            });
+        let scale = if address == 0 {
+            1.0
+        } else {
+            // SAFETY: gpu/src/native.rs declares `gpu_render_scale(u32) -> f32`.
+            unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u32) -> f32>(address)(id) }
+        };
+        if scale.is_finite() && scale > 0.0 && scale <= 1.0 {
+            scale
+        } else {
+            1.0
+        }
+    }
+}
+
 impl Surfaces {
     pub(crate) fn has_rendered_canvas(&self) -> bool {
         self.canvases
@@ -94,7 +118,8 @@ impl Surfaces {
                 }
                 continue;
             }
-            let extent = (canvas.id, width, height, scale);
+            let draw_scale = scale * abi.render_scale(canvas.id);
+            let extent = (canvas.id, width, height, draw_scale);
             if self.rested_pixels.get(&view) == Some(&extent)
                 && previous.contains_key(&view)
                 && !abi.frame_dirty(canvas.id, host.now())
@@ -106,8 +131,8 @@ impl Surfaces {
             }
             self.rested_pixels.remove(&view);
             let (w, h) = (
-                (width * scale).round() as u32,
-                (height * scale).round() as u32,
+                ((width * draw_scale).round() as u32).max(1),
+                ((height * draw_scale).round() as u32).max(1),
             );
             let Some(size) = IntSize::from_wh(w, h) else {
                 continue;

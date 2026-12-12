@@ -84,4 +84,34 @@ impl NodeArena {
         let start = self.bar_text.start.as_deref()?;
         self.hosted_readout(slot).then_some(start)
     }
+
+    /// Whether an unwritten `color` row on `slot` (such as a theme boundary's
+    /// implied inherited token colour) would carry an ancestor's colour into a
+    /// hosted readout where the bar's label colour should win (LLP 1141.004 D3).
+    pub(crate) fn bar_overrides_implied_color(&self, slot: u32) -> bool {
+        if self.bar_text.start.is_none() {
+            return false;
+        }
+        let own = self.style(slot);
+        if !own.mask.has(StyleId::TextColor)
+            || own.written.has(StyleId::TextColor)
+            || !(own.mask.has(StyleId::ColorScheme)
+                || own.mask.has(StyleId::Mode)
+                || own.written.has(StyleId::ColorScheme)
+                || own.written.has(StyleId::Mode))
+        {
+            return false;
+        }
+        let mut cur = Some(slot);
+        while let Some(s) = cur {
+            if self.styles[s as usize].written.has(StyleId::TextColor) {
+                return false;
+            }
+            if self.hosted_readout(s) {
+                return true;
+            }
+            cur = self.parents[s as usize];
+        }
+        false
+    }
 }

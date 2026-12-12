@@ -40,6 +40,7 @@ impl Parser {
                     ACTIONS.join(", ")
                 ),
                 span: at,
+                related: Vec::new(),
             });
         }
         Ok((action, at))
@@ -70,13 +71,11 @@ impl Parser {
             None if action == "seekto" => Err(SyntaxError {
                 id: "syntax-expected-step",
                 message: "`mediasession \"seekto\"` takes the time to seek to, in seconds: `mediasession \"seekto\" 600`".into(),
-                span: at,
-            }),
+                span: at, related: Vec::new() }),
             Some(n) if !(n.is_finite() && n >= 0.0) => Err(SyntaxError {
                 id: "syntax-expected-step",
                 message: format!("`mediasession \"{action}\"` takes seconds of 0 or more, not {n}"),
-                span: at,
-            }),
+                span: at, related: Vec::new() }),
             _ => Ok(TapForm::MediaSession { action, seconds }),
         }
     }

@@ -236,8 +236,8 @@ extension NavigationHost {
     func barSettlement(for c: RouteController, in nav: UINavigationController?, departing: Bool) -> (search: Bool, barAbove: Bool, settled: Bool) {
         let search = searching(c)
         let barAbove = nav.map { c.parent is PlainTab ? !$0.isNavigationBarHidden : routeShowsBar(c, in: $0) } ?? false
-        // Nested in a split's list column, the detail's routes are under that column's bar (LLP 1127 §1, item 2)
-        let barNav = split.flatMap { $0.nested && nav === $0.detail ? $0.list : nil } ?? nav
+        // Nested in a split's list column, a pushed column's routes are under that column's bar (LLP 1127 §1, item 2)
+        let barNav = split.flatMap { $0.isNested(nav) ? $0.list : nil } ?? nav
         // A departing route holds its settled cover through the stack transition: sliding it
         // away clears its side safe area (e.g. an open iPhone Duo's vertical bar) mid-swipe (#1942).
         let settled = !c.safeAreaNeedsLayout && c.surface.window != nil && !departing && (search || (barNav?.isNavigationBarHidden ?? true) != barAbove)
@@ -502,8 +502,8 @@ extension NavigationHost {
         // no hatch, so the `hatched` guard skips it
         for nav in allNavigations {
             guard let stack = stacks[ObjectIdentifier(nav)], stack.hatched else { continue }
-            // Nested, a split's detail column's bar is UIKit's to hide
-            if nav.transitionCoordinator == nil, split.map({ !$0.nested || nav !== $0.detail }) ?? true, !searching(nav.topViewController as? RouteController), nav.isNavigationBarHidden == topShowsBar(nav) { say("navigation \(stack.label)", "navigation bar visibility") }
+            // Nested, a split's pushed column's bar is UIKit's to hide
+            if nav.transitionCoordinator == nil, split.map({ !$0.isNested(nav) }) ?? true, !searching(nav.topViewController as? RouteController), nav.isNavigationBarHidden == topShowsBar(nav) { say("navigation \(stack.label)", "navigation bar visibility") }
             #if !os(tvOS)
             if let pop = nav.interactivePopGestureRecognizer, pop.delegate !== self { say("navigation \(stack.label)", "the pop gesture's delegate") }
             if #available(iOS 26.0, tvOS 26.0, *), let pop = nav.interactiveContentPopGestureRecognizer, pop.delegate !== self {
@@ -519,17 +519,19 @@ extension NavigationHost {
     }
 
     /// The tabs and their controllers Exact made with its container, hooked
-    /// or not (LLP 1075.003 §3.7): Exact never replaces a tab's controller,
-    /// and makes a container's `UITab`s again only when an app's
-    /// `tabContainer` took their stacks and returned no container
+    /// or not (LLP 1075.003 §3.7): Exact never replaces a tab's controller
+    /// except when an externally retained `UITab` still pins the old controller
+    /// during `replayTabs`, `installTabs`, or `DrawnTabContainer` decline recovery (`unpinSingleStack`), and
+    /// rebuilds a container's `UITab`s only when `replayTabs` releases them for
+    /// `tabContainer` and restores them after a declined handoff
     /// (`restoreBuiltTabs`). They are compared as members, since More's Edit
     /// reorders them as UIKit lets a person do. A container built from
     /// `UITab`s holds them in its `tabs`, and its `viewControllers` reads nil,
     /// so it is compared by its tabs. One built from controllers is compared
     /// by its `viewControllers`, which reads nil once the app sets `tabs` on it.
     private func checkTabs() {
-        // Skip during a sync, which can set `builtTabs` before the container's tabs: the next batch checks them
-        guard !syncing, let tabs = tabController, tabOwner === tabs else { return }
+        // Skip during a sync or transient `UITab` handoff detach: the next batch checks them once settled.
+        guard !syncing, tabHandoff.detachedBuiltSearch == nil, let tabs = tabController, tabOwner === tabs else { return }
         // Skip within UIKit's change of its tabs, where it can list the moving tab twice
         if let changing = tabs as? TabController, changing.changes > 0 || changing.ends > 0 { return }
         // Compare by identity as sets: Exact's are distinct, so equal counts and equal sets are the same members

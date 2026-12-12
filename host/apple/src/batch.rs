@@ -11,8 +11,8 @@ mod bin;
 mod ops;
 pub use bin::bind_binary_wire;
 pub(crate) use bin::{
-    bind_wire_mode_only, is_binary_wire, mark_needs_apply, mark_wait_continue, peek_binary_wire,
-    put_binary_wire, take_binary_wire, write_timer_schedule_json, BinaryWireGuard, BIN_MARKER,
+    bind_wire_mode_only, is_binary_wire, mark_wait_continue, peek_binary_wire, put_binary_wire,
+    take_binary_wire, write_timer_schedule_json, BinaryWireGuard, BIN_MARKER,
 };
 use ops::OpsBuf;
 
@@ -114,6 +114,8 @@ pub struct Batch {
     pub segment_groups: Option<String>,
     /// Each Mac route’s full-height trailing aside, when those panes change.
     pub route_inspectors: Option<String>,
+    /// Geometry `present` ops written to this batch, to replay after a provisional withhold.
+    geometry_presents: Vec<(u32, &'static str)>,
 }
 
 pub use exact_runner::json::quote;
@@ -419,7 +421,9 @@ impl Batch {
         Ok(out)
     }
     pub(crate) fn append_checked(&mut self, other: Self, max: usize) -> Result<(), String> {
-        self.ops.append_checked(other.ops, max)
+        self.ops.append_checked(other.ops, max)?;
+        self.geometry_presents.extend(other.geometry_presents);
+        Ok(())
     }
     pub(crate) fn region(&mut self, json: &str) {
         self.ops.push(json);
@@ -658,12 +662,19 @@ impl Batch {
     }
 
     fn note_present(&mut self, id: u32, property: &'static str) {
+        if matches!(property, "translate" | "scale" | "rotate" | "layout") {
+            self.geometry_presents.push((id, property));
+        }
         if self.created.contains(&id) {
             let p = self.presented_new.entry(id).or_default();
             if !p.contains(&property) {
                 p.push(property);
             }
         }
+    }
+
+    pub(crate) fn take_geometry_presents(&mut self) -> Vec<(u32, &'static str)> {
+        std::mem::take(&mut self.geometry_presents)
     }
 
     /// `{"op":"props","id":…,"set":{…},"clear":[…]}`.

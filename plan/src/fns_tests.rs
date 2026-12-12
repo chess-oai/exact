@@ -309,6 +309,63 @@ fn structure_distinguishes_overlapping_str_inside_number_operand() {
 }
 
 #[test]
+fn structure_keeps_overlapping_str_that_shares_a_theme_value() {
+    // Regression for misaligned overlapping Code ranges when the hidden Str
+    // operand also supplies a theme value: the linear pool scan skips the
+    // embedded Str, so structure() must scan the misaligned Code range too.
+    let build = |text: &str, paper: &str, via_fn: bool| -> Plan {
+        let mut b = PlanBuilder::new(0, 0);
+        let num_ty = b.primitive(TypeKind::Number);
+        let str_ty = b.primitive(TypeKind::String);
+        let word = b.str(text);
+        b.theme_entry("ink", "", text);
+        b.theme_entry("paper", "", paper);
+        let mut payload = [0u8; 8];
+        payload[0] = Opcode::Str as u8;
+        payload[1..5].copy_from_slice(&word.0.to_le_bytes());
+        payload[5] = Opcode::Return as u8;
+        let mut num_asm = Asm::new();
+        num_asm.number(f64::from_le_bytes(payload));
+        let lit_code = b.code(num_asm);
+        b.derive("num", num_ty, lit_code);
+        let hidden = crate::Code {
+            offset: lit_code.offset + 1,
+            len: 6,
+        };
+        if via_fn {
+            let mut stub = Asm::new();
+            stub.number(0.0);
+            let fn_id = b.fn_row(0, true, &stub.finish());
+            let mut call_asm = Asm::new();
+            call_asm.call_fn(fn_id, 0);
+            let call_code = b.code(call_asm);
+            b.derive("word", str_ty, call_code);
+            let mut plan = b.finish().unwrap();
+            plan.fns[0].body = hidden;
+            Plan::decode(&plan.encode()).unwrap()
+        } else {
+            b.derive("word", str_ty, lit_code);
+            let mut plan = b.finish().unwrap();
+            plan.derives[1].body = hidden;
+            Plan::decode(&plan.encode()).unwrap()
+        }
+    };
+
+    for via_fn in [false, true] {
+        assert_ne!(
+            build("red", "#ffffff", via_fn).structure(),
+            build("blue", "#ffffff", via_fn).structure(),
+            "hidden Str sharing a theme value must distinguish structure() (via_fn={via_fn})",
+        );
+        assert_eq!(
+            build("red", "#ffffff", via_fn).structure(),
+            build("red", "#eeeeee", via_fn).structure(),
+            "unrelated theme edit still keeps equal structure() (via_fn={via_fn})",
+        );
+    }
+}
+
+#[test]
 fn structure_falls_back_on_unresolvable_call_fn_byte() {
     // A seven-byte pool with an unused `CallFn` byte (`54`) followed by the
     // only derive's `Str(id); Return` (where `id` also supplies a theme value)

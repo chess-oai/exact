@@ -317,3 +317,26 @@ fn tab_at_an_unfocused_root_canvas_reaches_its_key_handler_and_the_first_stop() 
         done(p, path);
     }
 }
+
+/// With nothing focused, a hardware Tab at an input-taking root canvas with
+/// `tabindex=0` stops on the canvas itself rather than focusing and moving past it.
+#[test]
+fn hardware_tab_with_nothing_focused_stops_on_tabindex_zero_input_canvas() {
+    let source = r#"component Keys
+  state clicks = 0
+  action press
+    clicks = clicks + 1
+  view
+    canvas testId="world" tabindex=0 width=100 height=100
+      button testId="hud" press=press width=100 height=30
+"#;
+    let (mut p, path) = boot(source, &["world"]);
+    assert_eq!(p.focus, None);
+    p.hardware_key("Tab", "Tab", true, false);
+    p.hardware_key("Tab", "Tab", false, false);
+    assert_eq!(p.focus, Some(find(&p, "world")));
+    p.hardware_key("Tab", "Tab", true, false);
+    p.hardware_key("Tab", "Tab", false, false);
+    assert_eq!(p.focus, Some(find(&p, "hud")));
+    done(p, path);
+}

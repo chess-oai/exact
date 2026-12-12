@@ -5,6 +5,9 @@ use super::*;
 impl<D: DataSource> Runner<D> {
     pub(super) fn instance_update<'a>(&'a self, ids: &'a mut Ids) -> Update<'a> {
         let mut update = Update::new(self.env(&[], &[]), &self.sites, ids);
+        if self.data.rendering_document() {
+            update.initializer_facts = Some(self);
+        }
         update.fonts = Some(self.fonts.clone());
         update.roles = Some(self.roles());
         update.viewport_width = self.viewport.width;
@@ -131,7 +134,8 @@ impl<D: DataSource> Runner<D> {
             u.rows = rows;
             u.owned = owned;
             u.owned_sends = owned_sends;
-            u.reuse = self.reuse;
+            u.reuse = self.reuse.scroll;
+            u.reuse_on_update = self.reuse.on_update;
             let r = update(&mut tree, &mut u)
                 .map(|_| (u.ops, u.surfaces, u.notes, u.renewed, u.shown, u.work));
             (r, u.patch_pool)

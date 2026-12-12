@@ -77,7 +77,8 @@ extension NavigationHost {
             }
             guard let firstHolder = holders.first else { return }
             let views = { (i: Int) -> NodeView? in if case let .view(v) = children[i] { return v } else { return nil } }
-            let end = holders.compactMap(views).map { $0.convert($0.bounds, to: root).maxY }.max() ?? 0
+            // A holder’s background can reach behind the next row without moving it in the layout
+            let end = holders.compactMap(views).map { $0.convert($0.laidOutBox, to: root).maxY }.max() ?? 0
             // The parent's paint order (LLP 1083.000 §2.4): rank, then tree order; a flat leaf
             // is rank 0
             let rank = { (i: Int) -> Int64 in views(i)?.paintRank ?? 0 }

@@ -59,7 +59,7 @@ fn boot_with(source: &str, test_id: &str) -> (Runner<Later>, exact_kernel::ViewI
 fn a_load_the_host_observes_is_the_apps() {
     let (mut r, frame) = boot();
     r.take_requests();
-    r.dispatch(frame, Event::Load).unwrap();
+    r.dispatch(frame, Event::Load(None)).unwrap();
     let sent = r.take_requests();
     assert_eq!(sent[0].request.reach.origin, CallOrigin::App);
 }
@@ -253,6 +253,97 @@ fn a_cold_tool_call_in_a_hidden_session_issues_no_window_command() {
     );
     assert_eq!(hidden_refusals(&r, "tool call"), 1);
     assert!(r.take_commands().is_empty());
+}
+
+#[test]
+fn a_cold_hidden_call_boot_refuses_startup_timers_showing_the_window() {
+    const STARTUP_CALL: &str = "component App\n  tool nop writes \"No-op.\" = noop\n  task boot mount\n    after(5, bring)\n  action noop\n    focus(\"x\")\n  action bring\n    focus()\n  view\n    text \"window\" testId=\"x\"\n";
+    let plan = contract::compile(STARTUP_CALL).unwrap();
+    for (entry, reason) in [
+        (crate::time::ColdEntry::ToolCall, "tool call"),
+        (
+            crate::time::ColdEntry::BackgroundAction,
+            "background action",
+        ),
+    ] {
+        let launch = crate::time::Launch {
+            cold_entry: Some(entry),
+            ..crate::time::Launch::NONE
+        };
+        let mut r = crate::time::launching_with(launch, || {
+            Runner::boot(
+                plan.clone(),
+                Later,
+                Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+            .unwrap()
+        });
+        assert!(r.page().hidden, "{entry:?} boots hidden");
+        assert!(r.take_commands().is_empty());
+
+        let launched: serde_json::Value = serde_json::from_str(
+            &r.call_agent("launchEntry", r#"{"launch":"call","entry":"nop {}"}"#)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        r.advance(r.now_ms()).unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(
+            &r.call_agent(
+                "called",
+                &serde_json::json!({"id": launched["call"]}).to_string(),
+            )
+            .unwrap()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["outcome"], "ok", "{entry:?}: {receipt}");
+
+        // The call ended, the page stays hidden, and startup's 5 ms timer fires `focus()`.
+        r.advance(5.0).unwrap();
+        assert!(
+            r.take_commands().is_empty(),
+            "{entry:?}: startup timer must not show a hidden window: {:?}",
+            r.journal().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            hidden_refusals(&r, reason),
+            1,
+            "{entry:?}: {:?}",
+            r.journal().collect::<Vec<_>>()
+        );
+    }
+
+    // Once the person shows the window, a cold tool-call boot's startup timer is no longer hidden-refused.
+    let launch = crate::time::Launch {
+        cold_entry: Some(crate::time::ColdEntry::ToolCall),
+        ..crate::time::Launch::NONE
+    };
+    let mut r = crate::time::launching_with(launch, || {
+        Runner::boot(
+            plan,
+            Later,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap()
+    });
+    r.set_page(crate::Page {
+        hidden: false,
+        ..r.page()
+    })
+    .unwrap();
+    r.advance(5.0).unwrap();
+    assert_eq!(
+        r.take_commands()
+            .into_iter()
+            .map(|c| c.name)
+            .collect::<Vec<_>>(),
+        vec!["focus".to_owned()]
+    );
 }
 
 #[test]
@@ -520,7 +611,7 @@ fn what_a_hidden_page_arms_or_loads_is_no_ones() {
     };
     r.set_page(hidden).unwrap();
     r.advance(1.0).unwrap();
-    r.dispatch(deck, Event::Load).unwrap();
+    r.dispatch(deck, Event::Load(None)).unwrap();
     let sent = r.take_requests();
     assert_eq!(sent.len(), 2);
     for s in sent {

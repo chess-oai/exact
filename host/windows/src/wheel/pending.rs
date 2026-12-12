@@ -7,6 +7,7 @@ pub(crate) enum Delta {
     Pixels(f64, f64),
 }
 
+#[cfg(test)]
 impl Delta {
     pub fn lines(x: f32, y: f32, counts: [u32; 2]) -> Self {
         if super::whole_lines(x, y) {
@@ -40,16 +41,102 @@ pub(crate) struct Run {
     pub advanced: bool,
 }
 
+const RAW_WHEEL_CAP: usize = 16;
+
+#[derive(Clone, Copy)]
+struct RawMouseWheel {
+    x: f32,
+    y: f32,
+    at_ms: f64,
+}
+
+/// Distinguishes Windows mouse wheels (standard and high-resolution) from
+/// precision touchpads using winit's `RIM_TYPEMOUSE` raw-input wheel events
+/// alongside fractional-tick continuity inside an active touchpad gesture.
 #[derive(Default)]
-pub(crate) struct Pending(Option<Run>);
+struct Source {
+    raw: std::collections::VecDeque<RawMouseWheel>,
+    last_touchpad_ms: Option<f64>,
+}
+
+impl Source {
+    fn evict(&mut self, at_ms: f64) {
+        let quiet = exact_painted::presenter::snap::WHEEL_SNAP_QUIET_MS;
+        self.raw.retain(|entry| {
+            at_ms.is_finite() && at_ms >= entry.at_ms && at_ms < entry.at_ms + quiet
+        });
+    }
+
+    fn record_raw_mouse_wheel(&mut self, x: f32, y: f32, at_ms: f64) {
+        if !x.is_finite() || !y.is_finite() || !at_ms.is_finite() || (x == 0. && y == 0.) {
+            return;
+        }
+        self.evict(at_ms);
+        while self.raw.len() >= RAW_WHEEL_CAP {
+            self.raw.pop_front();
+        }
+        self.raw.push_back(RawMouseWheel { x, y, at_ms });
+    }
+
+    fn record_touchpad_at(&mut self, at_ms: f64) {
+        if at_ms.is_finite() {
+            self.last_touchpad_ms = Some(at_ms);
+        }
+    }
+
+    fn classify_lines(&mut self, x: f32, y: f32, counts: [u32; 2], at_ms: f64) -> Delta {
+        self.evict(at_ms);
+        if let Some(index) = self
+            .raw
+            .iter()
+            .position(|r| (r.x - x).abs() <= 1e-4 && (r.y - y).abs() <= 1e-4)
+        {
+            self.raw.remove(index);
+            self.last_touchpad_ms = None;
+            return Delta::Lines { x, y, counts };
+        }
+        let quiet = exact_painted::presenter::snap::WHEEL_SNAP_QUIET_MS;
+        let in_touchpad_run = at_ms.is_finite()
+            && self
+                .last_touchpad_ms
+                .is_some_and(|t| at_ms >= t && at_ms < t + quiet);
+        if !super::whole_lines(x, y) || in_touchpad_run {
+            self.record_touchpad_at(at_ms);
+            Delta::FineLines { x, y, counts }
+        } else {
+            Delta::Lines { x, y, counts }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Pending {
+    run: Option<Run>,
+    source: Source,
+}
 
 impl Pending {
     pub fn waiting(&self) -> bool {
-        self.0.is_some()
+        self.run.is_some()
     }
 
     pub fn take(&mut self) -> Option<Run> {
-        self.0.take()
+        self.run.take()
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn record_raw_mouse_wheel(&mut self, x: f32, y: f32, at_ms: f64) {
+        self.source.record_raw_mouse_wheel(x, y, at_ms);
+    }
+
+    #[cfg(windows)]
+    pub fn record_touchpad_at(&mut self, at_ms: f64) {
+        self.source.record_touchpad_at(at_ms);
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn classify_lines(&mut self, x: f32, y: f32, counts: [u32; 2], at_ms: f64) -> Delta {
+        self.source.classify_lines(x, y, counts, at_ms)
     }
 
     pub fn accept<C>(
@@ -80,7 +167,7 @@ impl Pending {
             advanced: due,
         };
         if can_draw {
-            self.0 = Some(run);
+            self.run = Some(run);
         } else {
             deliver(ctx, Delivery::Wheel(run));
         }

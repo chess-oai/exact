@@ -112,6 +112,52 @@ fn reader_over_every_app_key_and_row_fact() {
     assert_eq!(read_listed(&plain, 0).unwrap().map(|k| k.bits()), Some(7));
     assert!(boot(plain).is_ok());
 
+    // Live sources admit valid `"raises"` registration metadata; non-live/send or malformed `"raises"` is refused.
+    let make_live = |send: bool, live: bool, sub: &str| {
+        let mut b = PlanBuilder::from_plan(base.clone());
+        let s = b.primitive(TypeKind::String);
+        let id = b.source("listed.watch", &[], s);
+        b.module(id, (e1, p1), "watch", send, live, "never", "", sub);
+        b.finish().unwrap()
+    };
+    let good_raises = r#"{"origin":{"input":["window","shortcut"]},"nameGrants":["device.global-pointer"],"raises":{"events":["globalpointerdown","globalpointerup"],"installed":"listening"}}"#;
+    let live_plan = make_live(false, true, good_raises);
+    assert_eq!(
+        read_listed(&live_plan, 0).unwrap().map(|k| k.bits()),
+        Some(3)
+    );
+    assert!(boot(live_plan).is_ok());
+    refuse(
+        "raises on non-live source",
+        make_live(false, false, good_raises),
+        "raises",
+    );
+    refuse(
+        "raises on send",
+        make_live(true, true, good_raises),
+        "raises",
+    );
+    for (label, bad) in [
+        (
+            "empty events",
+            r#"{"origin":{"input":["window"]},"raises":{"events":[],"installed":"listening"}}"#,
+        ),
+        (
+            "duplicate events",
+            r#"{"origin":{"input":["window"]},"raises":{"events":["a","a"],"installed":"listening"}}"#,
+        ),
+        (
+            "empty installed",
+            r#"{"origin":{"input":["window"]},"raises":{"events":["a"],"installed":""}}"#,
+        ),
+        (
+            "extra key",
+            r#"{"origin":{"input":["window"]},"raises":{"events":["a"],"installed":"listening","extra":true}}"#,
+        ),
+    ] {
+        refuse(label, make_live(false, true, bad), "raises");
+    }
+
     // A sibling sync alias or duplicate physical extension.declared name is refused.
     let mut b = PlanBuilder::from_plan(base.clone());
     let s = b.primitive(TypeKind::String);

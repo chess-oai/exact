@@ -1,16 +1,17 @@
 // Persisted state (LLP 1116 D5) lives in the page's `localStorage`.
 // `persist window` uses `sessionStorage` and adds "#window." to the key.
-// The encoding is the runner's (runner/src/runner/persist.rs): JSON text, a number as JSON's (non-finite
-// ones as "NaN", "Infinity", "-Infinity", -0 as `-0`), an option as `null`
-// or its value, a list as an array. Read as the slot is made, before the
-// first commit; a key absent at launch stays absent until a standing commit
-// leaves the slot at another storable value, and from then on every standing
-// value is stored. Types are the emitter's `surface_type_json`: "n",
-// "s", "b", ["e", members] for an enum, ["?", t], ["[", t].
+// The encoding is the runner's (runner/src/runner/persist.rs): JSON text, a
+// finite number as JSON's (-0 as `-0`), an option as `null` or its value, a
+// list as an array. Read as the slot is made, before the first commit; a key
+// absent at launch stays absent until a standing commit leaves the slot at
+// another storable value, and from then on every standing value is stored.
+// Types are the emitter's `surface_type_json`: "n", "s", "b", ["e", members]
+// for an enum, ["?", t], ["[", t].
 import { After, statePrefix, W, recommit, say, Origin, usePersistCommit, deferForReplacement, Writes } from './rt.js';
 
 const LIMIT = 16384, APP = statePrefix(), WINDOW = APP + '#window.', Kept = [], Initial = new Map(), BootRead = new Map(), PeerEvents = new Map();
-const NONFINITE = { NaN: NaN, Infinity: Infinity, '-Infinity': -Infinity };
+// A kept slot's value before its first encoding (`encoding`).
+const UNENCODED = Symbol();
 const UTF8 = new TextEncoder();
 const bytes = text => UTF8.encode(text).length;
 // Every UTF-16 code unit encodes to at most 3 UTF-8 bytes, so short strings skip TextEncoder.
@@ -18,6 +19,20 @@ const overLimit = text => (text.length * 3 > LIMIT ? bytes(text) : 0);
 // A type as the runner's journal names it (`type_name`, runner/src/runner/persist.rs).
 const name = t => typeof t === 'string' ? { n: 'number', s: 'string', b: 'bool' }[t]
   : t[0] === 'e' ? `enum<${t[1].map(m => JSON.stringify(m)).join(', ')}>` : t[0] === '?' ? `option<${name(t[1])}>` : `${name(t[1])}[]`;
+// Dev-checkpoint metadata (`devPersist`) is carried only outside production:
+// 0 = resting at current value, string = resting at earlier rest text, 1 = absent with failed write,
+// { r: [area, key], o?: observed, w?: rest } = pending removal, { s: [area, key, saved?] } = last observed stored text.
+const isRemoval = v => typeof v === 'object' && v !== null && !!v.r;
+const isStored = v => typeof v === 'object' && v !== null && !!v.s;
+const hasForeignRemoval = k => isRemoval(k.s.n.devPersist) && (k.s.n.devPersist.r[0] !== k.area || k.s.n.devPersist.r[1] !== k.key);
+const devStored = (area, key, text) => ({ s: overLimit(text) > LIMIT ? [area, key] : [area, key, text] });
+const setDevState = k => {
+  if (isRemoval(k.s.n.devPersist)) return;
+  k.s.n.devPersist = k.rest !== undefined
+    ? (k.restSize <= LIMIT && encoding(k) !== k.rest ? k.rest : 0)
+    : k.last === null ? 1
+    : k.saved != null ? devStored(k.area, k.key, k.saved) : undefined;
+};
 // `saved` is the last observed storage value (null means absent, undefined means unread).
 // `last` can also suppress a repeated attempt to store an oversized value.
 const leaveRest = k => {
@@ -26,12 +41,15 @@ const leaveRest = k => {
   k.restSize = 0;
   k.oversized = null;
   k.unread = false;
-  k.s.n.devPersist = k.last === null ? 1 : undefined;
+  if (!globalThis.__exactProduction && !hasForeignRemoval(k)) {
+    k.s.n.devPersist = k.last === null ? 1 : k.saved != null ? devStored(k.area, k.key, k.saved) : undefined;
+  }
 };
 
 /** `v`, parsed JSON, as a value of type `t`; `undefined` when it is not one. */
 function revive(v, t) {
-  if (t === 'n') return typeof v === 'number' ? v : typeof v === 'string' && Object.hasOwn(NONFINITE, v) ? NONFINITE[v] : undefined;
+  // Match `Value::conforms` (plan/src/value.rs) and `sig` (resources.js): persisted numbers are finite.
+  if (t === 'n') return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
   if (t === 's') return typeof v === 'string' ? v : undefined;
   if (t === 'b') return typeof v === 'boolean' ? v : undefined;
   // A member a later version of the app dropped does not fit, as the runner's `conforms` has it.
@@ -47,7 +65,7 @@ function decode(text, t) {
 }
 
 function encode(v, t) {
-  if (t === 'n') return Number.isFinite(v) ? (Object.is(v, -0) ? '-0' : JSON.stringify(v)) : `"${v}"`;
+  if (t === 'n') return Object.is(v, -0) ? '-0' : JSON.stringify(v);
   if (typeof t === 'string' || t[0] === 'e') return JSON.stringify(v);
   if (t[0] === '?') return v == null ? 'null' : encode(v, t[1]);
   return `[${v.map(x => encode(x, t[1])).join(',')}]`;
@@ -88,8 +106,8 @@ export function stored(slot, initial, t, windowScoped = false) {
 /** Keep signal `s` (persisted slot `slot` of type `t`) in the store; a key absent at launch stays absent until it changes. */
 export function keep(s, slot, t, windowScoped = false) {
   const area = windowScoped ? 'sessionStorage' : 'localStorage', key = (windowScoped ? WINDOW : APP) + slot;
-  const carried = s.n.devPersistCarried;
-  delete s.n.devPersistCarried;
+  const carried = !globalThis.__exactProduction ? s.n.devPersistCarried : undefined;
+  if (!globalThis.__exactProduction) delete s.n.devPersistCarried;
   const bootRead = BootRead.get(key);
   BootRead.delete(key);
   let last = null, saved = bootRead, absent = bootRead === null, unread = false;
@@ -99,6 +117,7 @@ export function keep(s, slot, t, windowScoped = false) {
   } catch {
     if (bootRead === undefined) { absent = true; unread = true; }
   }
+  if (carried === undefined && bootRead != null && saved === null) s.n.v = Initial.get(slot);
   let rest, restSize = 0;
   if (absent && carried !== 1) {
     const carriedSize = typeof carried === 'string' ? overLimit(carried) : LIMIT + 1;
@@ -107,27 +126,71 @@ export function keep(s, slot, t, windowScoped = false) {
   } else {
     unread = false;
   }
-  s.n.devPersist = rest !== undefined
-    ? (restSize <= LIMIT && typeof carried === 'string' && encode(s.n.v, t) !== rest ? rest : 0)
-    : last === null && carried === 1 ? 1 : undefined;
-  const k = { s, slot, t, area, key, last, saved, rest, restSize, unread, oversized: null, failed: null };
+  const k = { s, slot, t, area, key, last, saved, rest, restSize, unread, oversized: null, failed: null, encoded: UNENCODED, text: null };
   Kept.push(k);
   if (Kept.length === 1) {
     usePersistCommit(onCommitted);
     After.push(retryPeers);
     globalThis.addEventListener?.('storage', peer);
+    globalThis.addEventListener?.('pageshow', e => {
+      if (!e.persisted) return;
+      for (const k of Kept) (PeerEvents.get(k.area) ?? PeerEvents.set(k.area, new Set()).get(k.area)).add(undefined);
+      retryPeers();
+    });
   }
-  if (!globalThis.__exactProduction && Array.isArray(carried)) {
-    // The replacement reads the store before it decides whether the old reset still applies.
-    const observed = carried[0];
-    if (saved === undefined || saved === null || saved === observed) {
-      s.n.v = Initial.get(slot);
-      rememberAbsent(k);
-      if (saved !== null) queueRemoval(k, observed);
-    } else {
-      const current = decode(saved, t);
-      s.n.v = current === undefined ? Initial.get(slot) : current;
-      k.last = encode(s.n.v, t);
+  if (!globalThis.__exactProduction) {
+    k.s.n.devPersist = rest !== undefined
+      ? (restSize <= LIMIT && typeof carried === 'string' && encode(s.n.v, t) !== rest ? rest : 0)
+      : last === null && carried === 1 ? 1
+      : saved != null ? devStored(area, key, saved) : undefined;
+    if (isRemoval(carried)) {
+      // The replacement reads the store before deciding whether the old reset still applies.
+      const [remArea, remKey] = carried.r;
+      const observed = carried.o;
+      if (remArea === area && remKey === key) {
+        if (saved === undefined || saved === null || saved === observed) {
+          const hadOversized = Object.hasOwn(carried, 'w');
+          if (!hadOversized) s.n.v = Initial.get(slot);
+          rememberAbsent(k);
+          if (hadOversized) {
+            const carriedRest = typeof carried.w === 'string' ? overLimit(carried.w) : LIMIT + 1;
+            if (carriedRest <= LIMIT) { k.rest = carried.w; k.restSize = carriedRest; }
+            k.oversized = encoding(k);
+            k.s.n.devPersist = k.restSize <= LIMIT && k.oversized !== k.rest ? k.rest : 0;
+          }
+          if (saved !== null) queueRemoval(k, observed, remArea, remKey, hadOversized ? carried.w : undefined);
+        } else {
+          const current = decode(saved, t);
+          s.n.v = current === undefined ? Initial.get(slot) : current;
+          if (current !== undefined) k.last = encode(s.n.v, t);
+          k.s.n.devPersist = devStored(area, key, saved);
+        }
+      } else {
+        // The slot moved between `persist` and `persist window`: keep the new target's own state and retry the old key.
+        if (saved != null) {
+          const current = decode(saved, t);
+          s.n.v = current === undefined ? Initial.get(slot) : current;
+          if (current !== undefined) k.last = encode(s.n.v, t);
+        } else {
+          s.n.v = Initial.get(slot);
+          if (saved === null) rememberAbsent(k);
+          else { k.rest = encode(s.n.v, t); k.restSize = overLimit(k.rest); }
+        }
+        let oldSaved;
+        try { oldSaved = globalThis[remArea].getItem(remKey) ?? null; } catch {}
+        if (oldSaved === undefined || (oldSaved !== null && oldSaved === observed))
+          queueRemoval(k, observed, remArea, remKey);
+      }
+    } else if (isStored(carried) && carried.s[0] === area && carried.s[1] === key) {
+      if (saved === null) {
+        // A peer removed the key after the old tab froze its checkpoint.
+        s.n.v = Initial.get(slot);
+        rememberAbsent(k);
+      } else if (saved != null && carried.s.length > 2 && saved !== carried.s[2]) {
+        const current = decode(saved, t);
+        s.n.v = current === undefined ? Initial.get(slot) : current;
+        if (current !== undefined) k.last = encode(s.n.v, t);
+      }
     }
   }
 }
@@ -138,7 +201,7 @@ function rememberAbsent(k) {
   k.unread = false;
   k.rest = encode(Initial.get(k.slot), k.t);
   k.restSize = overLimit(k.rest);
-  k.s.n.devPersist = 0;
+  if (!globalThis.__exactProduction && !hasForeignRemoval(k)) k.s.n.devPersist = 0;
 }
 
 function reset(k, publish) {
@@ -148,15 +211,15 @@ function reset(k, publish) {
   });
 }
 
-function remove(k, retry) {
+function remove(k, retry, entry = k) {
   try {
-    const area = globalThis[k.area];
+    const area = globalThis[entry.area];
     if (retry) {
-      const text = area.getItem(k.key);
-      if (text !== null && text !== removals.get(k)) return null;
-      if (text !== null) area.removeItem(k.key);
-    } else area.removeItem(k.key);
-    k.saved = null;
+      const text = area.getItem(entry.key);
+      if (text !== null && text !== entry.observed) return null;
+      if (text !== null) area.removeItem(entry.key);
+    } else area.removeItem(entry.key);
+    if (globalThis.__exactProduction || (entry.area === k.area && entry.key === k.key)) k.saved = null;
     return true;
   } catch (e) {
     if (!retry) say(`persisted state ${k.slot}: removal failed: ${e}`);
@@ -165,19 +228,27 @@ function remove(k, retry) {
 }
 
 let removals;
-function queueRemoval(k, observed) {
+function queueRemoval(k, observed, area = k.area, key = k.key, rest) {
   if (!removals) { removals = new Map(); After.push(retryRemovals); }
-  removals.set(k, observed);
-  if (!globalThis.__exactProduction)
-    k.s.n.devPersist = observed === undefined || (observed !== null && overLimit(observed) > LIMIT) ? [] : [observed];
+  removals.set(k, { area, key, observed });
+  if (!globalThis.__exactProduction) {
+    const marker = { r: [area, key] };
+    if (observed !== undefined && (observed === null || overLimit(observed) <= LIMIT)) marker.o = observed;
+    if (rest !== undefined) marker.w = rest;
+    k.s.n.devPersist = marker;
+  }
 }
 
 function retryRemovals() {
-  for (const k of removals.keys()) {
-    const removed = k.rest === undefined || remove(k, true);
+  for (const [k, entry] of removals) {
+    const same = globalThis.__exactProduction || (entry.area === k.area && entry.key === k.key);
+    const removed = (same && k.rest === undefined) || remove(k, true, entry);
     if (removed === false) continue;
     removals.delete(k);
-    if (!globalThis.__exactProduction && removed && Array.isArray(k.s.n.devPersist)) k.s.n.devPersist = 0;
+    if (!globalThis.__exactProduction && removed && isRemoval(k.s.n.devPersist)) {
+      k.s.n.devPersist = undefined;
+      setDevState(k);
+    }
   }
 }
 
@@ -186,8 +257,9 @@ export function forget(slot) {
   const k = Kept.find(k => k.slot === slot);
   if (!k) throw new Error(`forget ${slot}: missing persisted slot`);
   reset(k, () => {
-    if (remove(k, false)) removals?.delete(k);
-    else queueRemoval(k, k.saved);
+    if (remove(k, false)) {
+      if (globalThis.__exactProduction || !hasForeignRemoval(k)) removals?.delete(k);
+    } else queueRemoval(k, k.saved);
   });
 }
 
@@ -239,13 +311,15 @@ function reconcile(area) {
     for (const [k, text, value] of batch) {
       // Remember the observed bytes even if a derive refuses the update.
       k.saved = k.peerSeen = text;
+      if (!globalThis.__exactProduction && text !== null && k.rest === undefined && !isRemoval(k.s.n.devPersist))
+        k.s.n.devPersist = devStored(k.area, k.key, text);
       if (text === null) reset(k, () => { k.saved = null; });
       else persistedWrite(k, value, () => {
         k.last = encode(value, k.t);
         k.peerSeen = undefined;
         k.failed = null;
         leaveRest(k);
-        k.s.n.devPersist = undefined;
+        if (!globalThis.__exactProduction && !hasForeignRemoval(k)) setDevState(k);
       });
     }
   }, "another tab's persisted state");
@@ -257,9 +331,19 @@ function reconcile(area) {
   });
 }
 
+// The slot's value as stored. A value is never changed in place (a write that changes it makes a new one, shape.js
+// `eq`), so one a commit left as it was is not encoded again: a long persisted list costs a keystroke nothing.
+function encoding(k) {
+  if (!Object.is(k.s.n.v, k.encoded)) {
+    k.encoded = k.s.n.v;
+    k.text = encode(k.encoded, k.t);
+  }
+  return k.text;
+}
+
 function flush() {
   for (const k of Kept) {
-    const text = encode(k.s.n.v, k.t);
+    const text = encoding(k);
     if (text === k.failed) {
       // The storage event for a newer choice or removal may still be queued.
       try {
@@ -282,9 +366,12 @@ function flush() {
         if (existing !== null) leaveRest(k);
       }
     }
-    if (!globalThis.__exactProduction && text === k.rest && Array.isArray(k.s.n.devPersist)) continue;
+    if (!globalThis.__exactProduction && text === k.rest && isRemoval(k.s.n.devPersist)) {
+      delete k.s.n.devPersist.w;
+      continue;
+    }
     if (text === k.rest && k.restSize <= LIMIT) {
-      k.s.n.devPersist = 0;
+      if (!globalThis.__exactProduction) k.s.n.devPersist = 0;
       continue;
     }
     const size = text === k.rest ? k.restSize : overLimit(text);
@@ -295,14 +382,24 @@ function flush() {
       if (k.rest === undefined) k.last = text;
       else {
         k.oversized = text;
-        k.s.n.devPersist = k.restSize <= LIMIT && text !== k.rest ? k.rest : 0;
+        if (!globalThis.__exactProduction) {
+          const rest = k.restSize <= LIMIT && text !== k.rest ? k.rest : 0;
+          if (isRemoval(k.s.n.devPersist)) k.s.n.devPersist.w = rest;
+          else k.s.n.devPersist = rest;
+        }
       }
       continue;
     }
     leaveRest(k);
-    try { globalThis[k.area].setItem(k.key, text); k.last = k.saved = text; k.peerSeen = undefined; k.failed = null; k.s.n.devPersist = undefined; say(`store ${k.key}`); }
-    catch (e) {
-      if (k.last === null) k.s.n.devPersist = 1;
+    try {
+      globalThis[k.area].setItem(k.key, text);
+      k.last = k.saved = text;
+      k.peerSeen = undefined;
+      k.failed = null;
+      if (!globalThis.__exactProduction && !hasForeignRemoval(k)) setDevState(k);
+      say(`store ${k.key}`);
+    } catch (e) {
+      if (!globalThis.__exactProduction && k.last === null && !hasForeignRemoval(k)) k.s.n.devPersist = 1;
       if (k.failed !== text) { k.failed = text; say(`persisted state ${k.slot}: write failed: ${e}`); }
     }
   }

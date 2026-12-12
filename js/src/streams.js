@@ -34,6 +34,49 @@
   function rejected(e) { return PromiseC.reject(e); }
   function handled(p) { then.call(p, undefined, noop); return p; }
   function upon(p, onFulfilled, onRejected) { return then.call(p, onFulfilled, onRejected); }
+  function currentAt() {
+    var context = global.__exact_async_context;
+    return context ? context.current() : undefined;
+  }
+  function liveAt(at) {
+    return !!at && !at.background && !at.stream && !at.module && at.status === "pending" && !at.replied && !at.letGo;
+  }
+  function pickAt(preferred, fallback) {
+    if (liveAt(preferred)) return preferred;
+    if (liveAt(fallback)) return fallback;
+    return preferred !== undefined ? preferred : fallback;
+  }
+  // Streams capture raw `Promise.prototype.then` before prelude.js wraps it, so
+  // internal continuations that drive underlying pulls restore the reader's
+  // answer context (`__exact_async_context`, routing to its own turn when needed).
+  function runAt(at, fn, arg) {
+    var context = global.__exact_async_context;
+    if (!context || at === undefined) return fn(arg);
+    if (context.route) {
+      var d;
+      if (context.route(at, function (_, v) {
+        var before = context.swap(at);
+        try { d.resolve(fn(v)); }
+        catch (e) { d.reject(e); }
+        finally { context.swap(before); }
+      }, undefined, arg)) {
+        d = deferred();
+        return d.promise;
+      }
+    }
+    if (at === context.current()) return fn(arg);
+    var before = context.swap(at);
+    try { return fn(arg); } finally { context.swap(before); }
+  }
+  function uponAt(at, p, onFulfilled, onRejected) {
+    var context = global.__exact_async_context;
+    if (!context || at === undefined) return upon(p, onFulfilled, onRejected);
+    return upon(
+      p,
+      typeof onFulfilled === "function" ? function (v) { return runAt(at, onFulfilled, v); } : onFulfilled,
+      typeof onRejected === "function" ? function (e) { return runAt(at, onRejected, e); } : onRejected
+    );
+  }
   function deferred() {
     var d = { state: "pending" };
     d.promise = new PromiseC(function (resolve, reject) {
@@ -135,27 +178,37 @@
   function setUpReadableController(stream, c, start, pull, cancel, hwm, size) {
     c._stream = stream; resetQueue(c);
     c._started = c._closeRequested = c._pullAgain = c._pulling = false;
+    c._pullAgainAt = undefined;
     c._size = size; c._hwm = hwm; c._pull = pull; c._cancel = cancel;
     stream._controller = c;
-    var started = start();
-    upon(resolved(started), function () { c._started = true; callPullIfNeeded(c); }, function (r) { readableControllerError(c, r); });
+    var started = start(), startAt = currentAt();
+    uponAt(startAt, resolved(started), function () { c._started = true; callPullIfNeeded(c); }, function (r) { readableControllerError(c, r); });
   }
-  function callPullIfNeeded(c) {
+  function callPullIfNeeded(c, at) {
     if (!shouldCallPull(c)) return;
-    if (c._pulling) { c._pullAgain = true; return; }
+    if (c._pulling) {
+      c._pullAgain = true;
+      c._pullAgainAt = pickAt(at, c._pullAgainAt);
+      return;
+    }
     c._pulling = true;
-    upon(pullFor(c), function () {
+    upon(pullFor(c, at), function () {
       c._pulling = false;
-      if (c._pullAgain) { c._pullAgain = false; callPullIfNeeded(c); }
+      if (c._pullAgain) {
+        var nextAt = c._pullAgainAt;
+        c._pullAgain = false;
+        c._pullAgainAt = undefined;
+        callPullIfNeeded(c, nextAt);
+      }
     }, function (e) { readableControllerError(c, e); });
   }
   // A pull a waiting read asked for runs as the code that asked (prelude.js `__exact_async_context`), not as the
   // turn the pull before it settled in: a fetch body's read is that code's answer's.
-  function pullFor(c) {
-    var reader = c._stream._reader, waiting = reader && reader._readRequests[0], context = global.__exact_async_context;
-    if (!waiting || !context || waiting.at === context.current()) return c._pull();
-    var before = context.swap(waiting.at);
-    try { return c._pull(); } finally { context.swap(before); }
+  function pullFor(c, at) {
+    var reader = c._stream._reader, waiting = reader && reader._readRequests[0];
+    var target = pickAt(waiting ? waiting.at : undefined, at);
+    if (target === undefined) return c._pull();
+    return runAt(target, function () { return c._pull(); });
   }
   function shouldCallPull(c) {
     var s = c._stream;
@@ -171,14 +224,17 @@
   }
   function readableControllerEnqueue(c, chunk) {
     if (!canCloseOrEnqueue(c)) return;
-    var s = c._stream;
-    if (s._reader && s._reader._readRequests.length > 0) s._reader._readRequests.shift().chunk(chunk);
-    else {
+    var s = c._stream, at;
+    if (s._reader && s._reader._readRequests.length > 0) {
+      var req = s._reader._readRequests.shift();
+      at = req.at;
+      req.chunk(chunk);
+    } else {
       var size;
       try { size = c._size(chunk); enqueueValueWithSize(c, chunk, size); }
       catch (e) { readableControllerError(c, e); throw e; }
     }
-    callPullIfNeeded(c);
+    callPullIfNeeded(c, at);
   }
   function readableControllerError(c, e) {
     if (c._stream._state !== "readable") return;
@@ -194,13 +250,13 @@
     if (c._queue.length > 0) {
       var chunk = dequeueValue(c);
       if (c._closeRequested && c._queue.length === 0) { clearReadableAlgorithms(c); readableStreamClose(c._stream); }
-      else callPullIfNeeded(c);
+      else callPullIfNeeded(c, currentAt());
       request.chunk(chunk);
     } else {
       var context = global.__exact_async_context;
       if (context) request.at = context.current();
       c._stream._reader._readRequests.push(request);
-      callPullIfNeeded(c);
+      callPullIfNeeded(c, request.at);
     }
   }
   getters(ReadableStreamDefaultController.prototype, { desiredSize: function () { brand(this, ReadableStreamDefaultController, "ReadableStreamDefaultController"); return readableDesiredSize(this); } });
@@ -302,38 +358,54 @@
   // ReadableStreamDefaultTee; Fetch clones the second branch's chunks.
   function tee(stream, cloneForBranch2) {
     var reader = new ReadableStreamDefaultReader(stream);
-    var reading = false, readAgain = false, canceled1 = false, canceled2 = false, reason1, reason2, branch1, branch2;
+    var reading = false, readAgain = false, readAgainAt, canceled1 = false, canceled2 = false, reason1, reason2, branch1, branch2;
     var cancelled = deferred();
+    function branchAt(branch) {
+      var r = branch && branch._reader, waiting = r && r._readRequests[0];
+      return waiting ? waiting.at : undefined;
+    }
     function pull() {
-      if (reading) { readAgain = true; return resolved(); }
+      var at = currentAt();
+      if (reading) {
+        readAgain = true;
+        readAgainAt = pickAt(at, readAgainAt);
+        return resolved();
+      }
       reading = true;
-      readerRead(reader, {
-        chunk: function (chunk) {
-          global.queueMicrotask(function () {
-            readAgain = false;
-            var second = chunk;
-            if (!canceled2 && cloneForBranch2) {
-              try { second = global.structuredClone(chunk); }
-              catch (e) {
-                readableControllerError(branch1._controller, e);
-                readableControllerError(branch2._controller, e);
-                cancelled.resolve(readableStreamCancel(stream, e));
-                return;
+      var pullAt = pickAt(at, pickAt(branchAt(branch1), branchAt(branch2)));
+      runAt(pullAt, function () {
+        readerRead(reader, {
+          chunk: function (chunk) {
+            global.queueMicrotask(function () {
+              readAgain = false;
+              readAgainAt = undefined;
+              var second = chunk;
+              if (!canceled2 && cloneForBranch2) {
+                try { second = global.structuredClone(chunk); }
+                catch (e) {
+                  readableControllerError(branch1._controller, e);
+                  readableControllerError(branch2._controller, e);
+                  cancelled.resolve(readableStreamCancel(stream, e));
+                  return;
+                }
               }
-            }
-            if (!canceled1) readableControllerEnqueue(branch1._controller, chunk);
-            if (!canceled2) readableControllerEnqueue(branch2._controller, second);
+              if (!canceled1) readableControllerEnqueue(branch1._controller, chunk);
+              if (!canceled2) readableControllerEnqueue(branch2._controller, second);
+              reading = false;
+              if (readAgain) {
+                var nextAt = pickAt(readAgainAt, pickAt(branchAt(branch1), branchAt(branch2)));
+                runAt(nextAt, pull);
+              }
+            });
+          },
+          close: function () {
             reading = false;
-            if (readAgain) pull();
-          });
-        },
-        close: function () {
-          reading = false;
-          if (!canceled1) readableControllerClose(branch1._controller);
-          if (!canceled2) readableControllerClose(branch2._controller);
-          if (!canceled1 || !canceled2) cancelled.resolve(undefined);
-        },
-        error: function () { reading = false; },
+            if (!canceled1) readableControllerClose(branch1._controller);
+            if (!canceled2) readableControllerClose(branch2._controller);
+            if (!canceled1 || !canceled2) cancelled.resolve(undefined);
+          },
+          error: function () { reading = false; },
+        });
       });
       return resolved();
     }
@@ -356,6 +428,7 @@
 
   function pipe(source, dest, preventClose, preventAbort, preventCancel, signal) {
     var reader = new ReadableStreamDefaultReader(source), writer = new WritableStreamDefaultWriter(dest);
+    var pipeAt = currentAt();
     source._disturbed = true;
     var shuttingDown = false, currentWrite = resolved(undefined), d = deferred(), abort;
     if (signal !== undefined) {
@@ -371,11 +444,14 @@
     function pipeStep() {
       if (shuttingDown) return resolved(true);
       return upon(writer._ready.promise, function () {
-        return new PromiseC(function (resolveRead, rejectRead) {
-          readerRead(reader, {
-            chunk: function (chunk) { currentWrite = upon(writerWrite(writer, chunk), undefined, noop); resolveRead(false); },
-            close: function () { resolveRead(true); },
-            error: rejectRead,
+        return runAt(pickAt(writer._readyAt, pipeAt), function () {
+          if (shuttingDown) return true;
+          return new PromiseC(function (resolveRead, rejectRead) {
+            readerRead(reader, {
+              chunk: function (chunk) { currentWrite = upon(writerWrite(writer, chunk), undefined, noop); resolveRead(false); },
+              close: function () { resolveRead(true); },
+              error: rejectRead,
+            });
           });
         });
       });
@@ -455,8 +531,13 @@
       return d.promise;
     }
     var it = {
-      next: function () { ongoing = ongoing ? upon(ongoing, nextSteps, nextSteps) : nextSteps(); return ongoing; },
+      next: function () {
+        var at = currentAt();
+        ongoing = ongoing ? uponAt(at, ongoing, nextSteps, nextSteps) : nextSteps();
+        return ongoing;
+      },
       return: function (value) {
+        var at = currentAt();
         function steps() {
           if (finished) return resolved({ value: value, done: true });
           finished = true;
@@ -468,7 +549,7 @@
           readerRelease(reader);
           return resolved({ value: value, done: true });
         }
-        return ongoing ? upon(ongoing, steps, steps) : steps();
+        return ongoing ? uponAt(at, ongoing, steps, steps) : steps();
       },
     };
     if (typeof Symbol.asyncIterator === "symbol") it[Symbol.asyncIterator] = function () { return this; };
@@ -531,9 +612,9 @@
         return upon(resolved(result.value), function (v) { return { value: v, done: result.done }; });
       }
       stream = createReadableStream(noop, function () {
-        var r;
+        var at = currentAt(), r;
         try { r = resolved(step(next.call(it))); } catch (e) { return rejected(e); }
-        return upon(r, function (result) {
+        return uponAt(at, r, function (result) {
           if (result === null || typeof result !== "object") throw new TypeError("ReadableStream.from: an iterator result is not an object");
           if (result.done) readableControllerClose(stream._controller);
           else readableControllerEnqueue(stream._controller, result.value);
@@ -573,7 +654,7 @@
   function initializeWritableStream(s) {
     s._state = "writable"; s._storedError = undefined; s._writer = undefined; s._controller = undefined;
     s._inFlightWrite = s._closeRequest = s._inFlightClose = s._pendingAbort = undefined;
-    s._writeRequests = []; s._backpressure = false;
+    s._writeRequests = []; s._backpressure = false; s._writeAt = undefined;
   }
   function createWritableStream(start, write, close, abort, hwm, size) {
     var s = Object.create(WritableStream.prototype);
@@ -610,12 +691,15 @@
       clearWritableAlgorithms(c);
       upon(closing, function () { finishInFlightClose(s); }, function (r) { finishInFlightCloseWithError(s, r); });
     } else {
+      var writeAt = s._writeAt;
       s._inFlightWrite = s._writeRequests.shift();
       upon(c._write(value), function () {
-        s._inFlightWrite.resolve(undefined); s._inFlightWrite = undefined;
-        dequeueValue(c);
-        if (!closeQueuedOrInFlight(s) && s._state === "writable") updateBackpressure(s, writableBackpressure(c));
-        advanceQueueIfNeeded(c);
+        return runAt(pickAt(s._writeAt, writeAt), function () {
+          s._inFlightWrite.resolve(undefined); s._inFlightWrite = undefined;
+          dequeueValue(c);
+          if (!closeQueuedOrInFlight(s) && s._state === "writable") updateBackpressure(s, writableBackpressure(c));
+          advanceQueueIfNeeded(c);
+        });
       }, function (r) {
         if (s._state === "writable") clearWritableAlgorithms(c);
         s._inFlightWrite.reject(r); s._inFlightWrite = undefined;
@@ -696,8 +780,8 @@
   }
   function updateBackpressure(s, bp) {
     if (s._writer && bp !== s._backpressure) {
-      if (bp) s._writer._ready = deferred();
-      else s._writer._ready.resolve(undefined);
+      if (bp) { s._writer._ready = deferred(); s._writer._readyAt = undefined; }
+      else { s._writer._readyAt = currentAt(); s._writer._ready.resolve(undefined); }
     }
     s._backpressure = bp;
   }
@@ -722,7 +806,7 @@
     if (!(this instanceof WritableStreamDefaultWriter)) throw new TypeError("Constructor requires 'new'");
     if (!(stream instanceof WritableStream)) throw new TypeError("WritableStreamDefaultWriter: not a WritableStream");
     if (stream._writer) throw new TypeError("WritableStreamDefaultWriter: the stream is locked to another writer");
-    this._stream = stream; stream._writer = this;
+    this._stream = stream; stream._writer = this; this._readyAt = undefined;
     var state = stream._state;
     if (state === "writable") {
       this._ready = !closeQueuedOrInFlight(stream) && stream._backpressure ? deferred() : settledWith(true);
@@ -843,6 +927,10 @@
   }
   function clearTransformAlgorithms(c) { c._transform = c._flush = c._cancel = undefined; }
   function setBackpressure(s, bp) {
+    if (!bp) {
+      var at = currentAt();
+      if (liveAt(at)) s._writable._writeAt = at;
+    }
     if (s._backpressureChange) s._backpressureChange.resolve(undefined);
     s._backpressureChange = deferred();
     s._backpressure = bp;
@@ -867,7 +955,7 @@
     if (s._backpressure) {
       return upon(s._backpressureChange.promise, function () {
         if (s._writable._state === "erroring") throw s._writable._storedError;
-        return performTransform(c, chunk);
+        return runAt(s._writable._writeAt, function () { return performTransform(c, chunk); });
       });
     }
     return performTransform(c, chunk);
@@ -1021,7 +1109,7 @@
         if (out.length) transformEnqueue(c, out);
         return resolved();
       } catch (e) { return rejected(e); }
-    });
+    }, function () { return resolved(); });
     defineProperty(this, "_decoder", { value: decoder });
     defineProperty(this, "_transform", { value: s });
   }
@@ -1064,7 +1152,7 @@
         }
         return resolved();
       } catch (e) { return rejected(e); }
-    });
+    }, function () { return resolved(); });
     defineProperty(this, "_transform", { value: s });
   }
   getters(TextEncoderStream.prototype, {
@@ -1086,6 +1174,7 @@
   });
   function consumeStreamBody(stream, asText) {
     if (stream._reader || stream._disturbed) return rejected(new TypeError("Response: the ReadableStream is locked or was read already"));
+    var at = currentAt();
     var reader = new ReadableStreamDefaultReader(stream), chunks = [], length = 0, result = deferred();
     var decoder = asText ? new NativeTextDecoder() : null;
     function next() {
@@ -1099,7 +1188,7 @@
               var copy = new Uint8Array(chunk);
               chunks.push(copy); length += copy.byteLength;
             }
-            upon(resolved(), next, result.reject);
+            uponAt(at, resolved(), next, result.reject);
           } catch (e) { result.reject(e); }
         },
         close: function () {
@@ -1108,8 +1197,8 @@
               chunks.push(tdDecode.call(decoder));
               result.resolve(chunks.join(""));
             } else {
-              var all = new Uint8Array(length), at = 0;
-              chunks.forEach(function (chunk) { all.set(chunk, at); at += chunk.byteLength; });
+              var all = new Uint8Array(length), offset = 0;
+              chunks.forEach(function (chunk) { all.set(chunk, offset); offset += chunk.byteLength; });
               result.resolve(all.buffer);
             }
           } catch (e) { result.reject(e); }

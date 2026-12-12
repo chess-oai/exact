@@ -97,10 +97,26 @@ export const listening = {
 // dom.js renders pages; a drive also needs listeners and the few element
 // reads rt.js's handlers make. They go on dom.js's prototypes, which every
 // document of the process shares, so only a process that drives installs them.
+const NODE_CONSTANTS = {
+  ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11,
+  DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4,
+  DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32,
+};
+let DOMNode, DOMElement;
 function installDOM() {
   const probe = createDocument();
   const ElementProto = Object.getPrototypeOf(probe.createElement('div'));
   const NodeProto = Object.getPrototypeOf(ElementProto);
+  DOMNode = Object.assign(NodeProto.constructor, NODE_CONSTANTS);
+  DOMElement = ElementProto.constructor;
+  // Expose `parentNode` as a prototype getter so runtime code reading
+  // `Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode').get` works as in the DOM.
+  const parents = new WeakMap();
+  Object.defineProperty(NodeProto, 'parentNode', {
+    get() { return parents.get(this) ?? null; },
+    set(v) { parents.set(this, v); },
+    configurable: true,
+  });
   Object.assign(NodeProto, listening, {
     contains(n) { for (; n; n = n.parentNode) if (n === this) return true; return false; },
     getRootNode() { let n = this; while (n.parentNode) n = n.parentNode; return n; },
@@ -218,12 +234,13 @@ async function runtime(dir) {
   stageHostHelpers(dir);
   writeFileSync(resolve(dir, 'navigation.js'), await bundleHostModule(root, 'navigation.js', { grants: true }));
   writeFileSync(resolve(dir, 'grant-admission.js'), await bundleHostModule(root, 'grant-admission.js'));
-  // `sin`, `cos`, `cbrt` and `atan2` answer the runner's bits (`trig` below), not `Math`'s.
+  // `sin`, `cos`, `cbrt`, `atan2` and `exp` answer the runner's bits (`trig` below), not `Math`'s.
   const roster = resolve(dir, 'roster.js');
   let text = readFileSync(roster, 'utf8');
   for (const [from, to] of [
     ['export const x_sin = Math.sin, x_cos = Math.cos;', 'export const x_sin = x => globalThis.__trig.sin(x), x_cos = x => globalThis.__trig.cos(x);'],
     ['export const x_cbrt = Math.cbrt, x_atan2 = Math.atan2;', 'export const x_cbrt = x => globalThis.__trig.cbrt(x), x_atan2 = (y, x) => globalThis.__trig.atan2(y, x);'],
+    ['export const x_sqrt = Math.sqrt, x_exp = Math.exp;', 'export const x_sqrt = Math.sqrt, x_exp = x => globalThis.__trig.exp(x);'],
   ]) {
     if (!text.includes(from)) throw new Error(`roster.js no longer has \`${from}\``);
     text = text.replace(from, to);
@@ -293,16 +310,15 @@ async function drive(script, c, hostSources, css = '') {
     addEventListener() {}, removeEventListener() {}, navigator: {},
     // Default viewport and CSS globals matching render.mjs / runner/src/viewport.rs.
     innerWidth: 390, innerHeight: 844, devicePixelRatio: 1, CSS: createCSS(),
-    Node: { ELEMENT_NODE: 1, TEXT_NODE: 3, COMMENT_NODE: 8, DOCUMENT_NODE: 9, DOCUMENT_FRAGMENT_NODE: 11,
-      DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4,
-      DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 },
+    Node: DOMNode,
+    Element: DOMElement,
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }),
     getComputedStyle: el => {
       const display = el?.style?.getPropertyValue('display') || (el?.classList?.some(k => hiddenClasses.has(k)) ? 'none' : '');
       return { getPropertyValue: k => k === 'display' ? display : (el?.style?.getPropertyValue(k) ?? ''), display };
     },
     // No network replies land in a drive: declared fetch requests stay pending, as the runner leaves unanswered RequestOuts pending.
-    setTimeout, clearTimeout, queueMicrotask, performance, structuredClone, console: quiet, fetch: () => new Promise(() => {}), URL, URLSearchParams, TextEncoder, TextDecoder, Headers, Request, Response, AbortController, AbortSignal,
+    setTimeout, clearTimeout, queueMicrotask, performance, structuredClone, console: quiet, fetch: () => new Promise(() => {}), URL, URLSearchParams, TextEncoder, TextDecoder, Headers, Request, Response, ReadableStream, Blob, FormData, AbortController, AbortSignal,
     Event: class {}, CustomEvent: class {},
     // No browser layout runs here; symbol projection's observer has nothing to report.
     MutationObserver: class { observe() {} disconnect() {} },
@@ -311,7 +327,7 @@ async function drive(script, c, hostSources, css = '') {
       ['HTMLButtonElement', 'button'], ['HTMLIFrameElement', 'iframe']].map(([name, tag]) => [name, { [Symbol.hasInstance]: el => el?.localName === tag }])),
   });
   ctx.globalThis = ctx; ctx.self = ctx; ctx.window = ctx;
-  // The JS target's `sin`, `cos`, `cbrt` and `atan2` are the engine's `Math`
+  // The JS target's `sin`, `cos`, `cbrt`, `atan2` and `exp` are the engine's `Math`
   // functions, held to the runner's libm by value, not by bits (LLP 1003 §7).
   // Here they answer the runner's bits for each input the harness computed
   // (`c.trig`, by `<fn>:<bits>` or `atan2:<ybits>:<xbits>`); an input it has
@@ -328,6 +344,7 @@ async function drive(script, c, hostSources, css = '') {
     cos: x => answer('cos', x),
     cbrt: x => answer('cbrt', x),
     atan2: (y, x) => answer('atan2', y, x),
+    exp: x => answer('exp', x),
   };
   script.runInContext(ctx);
   const { app, names, types, data, journal, clock, advance, advanceBeforeInput, Hosts, Mutations, Sounds, Resources, sourceChanged, commit } = ctx.__drive;
@@ -353,8 +370,14 @@ async function drive(script, c, hostSources, css = '') {
     Object.defineProperty(data.reserved, s, { get: () => f, set() {}, enumerable: true });
   }
   // Every command, in order: the runtime's own and any it does not carry.
-  let commands = [];
+  // Declared module effects run through `modules.js` and are observed separately (`effect <name> …`).
+  const moduleEffects = new Set(c.moduleEffects ?? []);
+  let commands = [], effects = [];
   const record = name => (...args) => { commands.push([name, args]); };
+  const recordEffect = (name, f) => Object.assign((...raw) => {
+    effects.push([name, f.cause || f.origin ? raw.slice(1) : raw]);
+    return f(...raw);
+  }, { cause: f.cause, origin: f.origin });
   // A keyboard command acts on the event currently being delivered as well as appearing in the trace.
   const eventCommand = name => name === 'stopPropagation' || name === 'preventDefault';
   const recording = (name, f) => {
@@ -378,8 +401,8 @@ async function drive(script, c, hostSources, css = '') {
   Object.defineProperty(Sounds, 'apply', {
     configurable: true,
     get: () => cmds => {
-      // `setMode` and a row's `scrollIntoView` were never recorded (above), and the runner tells no host of them.
-      const shown = cmds.filter(([name, args]) => name !== 'setMode' && !rowScroll(name, args));
+      // `setMode`, a row's `scrollIntoView`, and declared module effects are never host commands.
+      const shown = cmds.filter(([name, args]) => name !== 'setMode' && !rowScroll(name, args) && !moduleEffects.has(name));
       if (shown.some(([name]) => Sounds.own.has(name))) {
         const hosts = shown.filter(([name]) => !Sounds.own.has(name)).length;
         commands.splice(commands.length - hosts, hosts, ...shown);
@@ -392,6 +415,7 @@ async function drive(script, c, hostSources, css = '') {
     get: (_, name) => typeof name === 'string' ? record(name) : undefined,
     set: (_, name, f) => {
       if (eventCommand(name)) Object.defineProperty(Hosts, name, { value: recording(name, f), configurable: true, writable: true });
+      else if (moduleEffects.has(name)) Object.defineProperty(Hosts, name, { value: recordEffect(name, f), configurable: true, writable: true });
       return true;
     },
   }));
@@ -454,21 +478,38 @@ async function drive(script, c, hostSources, css = '') {
     });
     // Each queue's waiting sends (LLP 1092 D12), in declaration order, as observe.rs writes them.
     for (const m of Mutations) if (m.queue) out.push(`queued ${m.name} ${m.wait?.length ?? 0}`);
-    const stepCommands = c.commandTypes?.[stepIndex++] ?? [];
+    const stepCommands = c.commandTypes?.[stepIndex] ?? [];
+    const stepEffects = c.effectTypes?.[stepIndex] ?? [];
+    stepIndex++;
     commands.forEach(([name, args], idx) => {
       const spec = stepCommands[idx];
       const argTypes = spec && spec[0] === name && spec[1].length === args.length ? spec[1] : null;
       out.push(`command ${name}${args.map((a, k) => ' ' + (argTypes ? typed(a, argTypes[k]) : untyped(a))).join('')}`);
     });
     commands = [];
+    effects.forEach(([name, args], idx) => {
+      const spec = stepEffects[idx];
+      const argTypes = spec && spec[0] === name && spec[1].length === args.length ? spec[1] : null;
+      out.push(`effect ${name}${args.map((a, k) => ' ' + (argTypes ? typed(a, argTypes[k]) : untyped(a))).join('')}`);
+    });
+    effects = [];
     walk(root, e => {
       const id = e.getAttribute('data-testid');
       if (id == null) return;
-      // A text, an inline run (agent.js `run`), an option (its label) or an SVG text reads as its own value, and
-      // `-` with none, as the runner's node has a `Text` or has none (observe.rs, Observe.lean `viewLines`). What
-      // it holds, its runs or a slot's region, reads on its own lines.
-      const run = e.parentElement?.hasAttribute('data-exact-text') && e.parentElement.getAttribute('markup') !== 'markdown';
-      const textual = e.hasAttribute('data-exact-text') || e.localName === 'option' || e.localName === 'text' || e.localName === 'tspan' || run;
+      // A text, an inline run at any depth inside a plain paragraph (agent.js `run`), an option (its label) or an SVG
+      // text reads as its own value, and `-` with none, as the runner's node has a `Text` or has none (observe.rs,
+      // Observe.lean `viewLines`). What it holds, its runs or a slot's region, reads on its own lines.
+      const nonRun = n => /^(img|button|input|textarea|select|option|progress|video|audio|iframe|canvas|svg)$/.test(n.localName)
+        || n.hasAttribute('data-exact-progress') || n.hasAttribute('data-hatch') || n.hasAttribute('data-scroll') || n.hasAttribute('data-exact-list');
+      const isRun = n => {
+        if (n.hasAttribute('data-exact-text') || nonRun(n)) return false;
+        for (let p = n.parentElement; p; p = p.parentElement) {
+          if (p.hasAttribute('data-exact-text')) return p.getAttribute('markup') !== 'markdown' && !p.hasAttribute('data-atoms');
+          if (nonRun(p)) return false;
+        }
+        return false;
+      };
+      const textual = e.hasAttribute('data-exact-text') || e.localName === 'option' || e.localName === 'text' || e.localName === 'tspan' || isRun(e);
       // A live `time`'s text is a host presentation the runner's observation leaves out (observe.rs).
       const liveTime = e.localName === 'time' && e.hasAttribute('datetime');
       const own = e.$source ?? e.childNodes.filter(c => c.nodeType === 3).map(c => c.data).join('');

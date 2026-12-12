@@ -271,11 +271,26 @@ test('exactViewport().fullscreen tracks root fullscreen on both web targets with
       '  displayMode: string',
       'component App',
       '  resource viewport = exactViewport() as shape Viewport',
+      '  state armTimer = false',
+      '  action toggle',
+      '    if viewport.fullscreen',
+      '      exitFullscreen()',
+      '    else',
+      '      requestFullscreen()',
+      '  action enter',
+      '    requestFullscreen()',
+      '  action scheduleEnter',
+      '    armTimer = true',
+      '  task delayed when armTimer',
+      '    after(10, enter)',
       '  view',
       '    column',
       '      text (viewport.fullscreen ? "full" : "window") testId="fs"',
       '      text viewport.displayMode testId="mode"',
       '      text `${viewport.width}x${viewport.height}:${viewport.fullscreen}` testId="snap"',
+      '      button "Toggle" press=toggle testId="toggle"',
+      '      button "Enter" press=enter testId="enter"',
+      '      button "Timer" press=scheduleEnter testId="timer"',
       '      video src="" id="clip" width=160 height=90',
       '',
     ].join('\n'));
@@ -329,6 +344,8 @@ test('exactViewport().fullscreen tracks root fullscreen on both web targets with
             const initial = await read();
             expect([target, engine, initial.vpFull, initial.devFull, initial.text, initial.vpMode, initial.devMode])
               .toEqual([target, engine, false, false, 'window', initial.media, initial.media]);
+            const pageErrors = [];
+            page.on('pageerror', e => pageErrors.push(e.message));
 
             // Root full screen entry from a click.
             await page.evaluate(() => {
@@ -393,6 +410,27 @@ test('exactViewport().fullscreen tracks root fullscreen on both web targets with
                 const afterVideo = await read();
                 expect([target, engine, afterVideo.vpFull, afterVideo.devFull]).toEqual([target, engine, false, false]);
               }
+
+              // Bare Contract `requestFullscreen()` / `exitFullscreen()` toggle from a user gesture
+              // and repeated entry no-op while already full screen.
+              await page.evaluate(() => { window.fsChanged = new Promise(r => document.addEventListener('fullscreenchange', r, { once: true })); });
+              await page.getByTestId('toggle').click();
+              await page.evaluate(() => window.fsChanged);
+              await page.waitForFunction(() => document.querySelector('[data-testid="fs"]')?.textContent === 'full');
+              const cmdFull = await read();
+              expect([target, engine, cmdFull.tag, cmdFull.vpFull, cmdFull.devFull, cmdFull.text])
+                .toEqual([target, engine, 'HTML', true, true, 'full']);
+              const beforeRepeat = await page.evaluate(async () => (await exact.agentSettled({ op: 'logs' })).next);
+              await page.getByTestId('enter').click();
+              const repeatLogs = await page.evaluate(async since => (await exact.agentSettled({ op: 'logs', since })).lines, beforeRepeat);
+              expect(repeatLogs.some(l => l.includes('requestFullscreen refused')), `${target}/${engine} repeat`).toBe(false);
+              await page.evaluate(() => { window.fsChanged = new Promise(r => document.addEventListener('fullscreenchange', r, { once: true })); });
+              await page.getByTestId('toggle').click();
+              await page.evaluate(() => window.fsChanged);
+              await page.waitForFunction(() => document.querySelector('[data-testid="fs"]')?.textContent === 'window');
+              const cmdExited = await read();
+              expect([target, engine, cmdExited.tag, cmdExited.vpFull, cmdExited.devFull, cmdExited.text, pageErrors])
+                .toEqual([target, engine, null, false, false, 'window', []]);
             }
 
             // `prefer display-mode fullscreen` sets `displayMode` to `fullscreen` and leaves `fullscreen` false.
@@ -402,6 +440,52 @@ test('exactViewport().fullscreen tracks root fullscreen on both web targets with
             expect([target, engine, preferred.vpMode, preferred.devMode, preferred.vpFull, preferred.devFull, preferred.text])
               .toEqual([target, engine, 'fullscreen', 'fullscreen', false, false, 'window']);
             await page.close();
+
+            // Timer-driven `requestFullscreen()` without user activation refuses cleanly without flipping `fullscreen`.
+            // Driven inside an init script before any `page.evaluate` so Playwright's synthetic CDP userGesture is absent.
+            const timerPage = await browser.newPage();
+            const timerErrors = [];
+            timerPage.on('pageerror', e => timerErrors.push(e.message));
+            await timerPage.addInitScript(t => {
+              window.timerRefusal = (async () => {
+                const end = performance.now() + 15000;
+                while (typeof globalThis.exact?.agentSettled !== 'function' && performance.now() < end) {
+                  await new Promise(r => setTimeout(r, 10));
+                }
+                if (t === 'wasm') {
+                  await exact.ready;
+                  const bytes = await fetch('/__plan').then(r => r.arrayBuffer());
+                  await exact.reload(new Uint8Array(bytes), true);
+                }
+                const since = (await exact.agentSettled({ op: 'logs' })).next;
+                document.querySelector('[data-testid="timer"]').click();
+                await exact.agentSettled({ op: 'clock', to: 50 });
+                let lines = [];
+                while (performance.now() < end) {
+                  ({ lines } = await exact.agentSettled({ op: 'logs', since }));
+                  if (lines.some(l => l.includes('requestFullscreen refused:'))) break;
+                  await new Promise(r => setTimeout(r, 10));
+                }
+                const state = await exact.agentSettled({ op: 'state' });
+                const result = {
+                  refused: lines.some(l => l.includes('requestFullscreen refused:')),
+                  lines,
+                  tag: document.fullscreenElement?.tagName ?? null,
+                  vpFull: state.resources.viewport.fullscreen,
+                  devFull: state.device.fullscreen,
+                  text: document.querySelector('[data-testid="fs"]')?.textContent,
+                };
+                console.log('exact-timer-refusal-done');
+                return result;
+              })();
+            }, target);
+            const timerDone = timerPage.waitForEvent('console', m => m.text() === 'exact-timer-refusal-done');
+            await timerPage.goto(`http://127.0.0.1:${server.port}/?agent`);
+            await timerDone;
+            const afterTimer = await timerPage.evaluate(() => window.timerRefusal);
+            expect([target, engine, afterTimer.refused, afterTimer.tag, afterTimer.vpFull, afterTimer.devFull, afterTimer.text, timerErrors], `${target}/${engine} timer: ${afterTimer.lines.join(' | ')}`)
+              .toEqual([target, engine, true, null, false, false, 'window', []]);
+            await timerPage.close();
 
             // LLP 1039 D2, D7: on the web, a full-screen transition and the resize it causes are
             // separate browser events and commit in the order the engine delivers them without

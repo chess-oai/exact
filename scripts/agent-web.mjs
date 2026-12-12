@@ -31,8 +31,8 @@ import {
   netFlags,
 } from './agent-launch.mjs';
 import { worldFile } from './agent-inspect.mjs';
-import { LAUNCH_MEDIA, displayModeCarrier, preferWeb } from './agent-prefer.mjs';
-import { spawn, spawnSync } from 'node:child_process';
+import { LAUNCH_MEDIA, anyInputCarrier, displayModeCarrier, preferWeb } from './agent-prefer.mjs';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -40,9 +40,10 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pageAim, pagePoint, pageOutside } from './agent-aim.mjs';
 import { fileDrag, driverFiles, pageContact } from './agent-drag.mjs';
+import { faultOperationError } from '../host/web/agent-parameters.js';
 import {
   MalformedOperation,
-  cdpKey,
+  browserChord, cdpKey,
   browserKey,
   withHeldModifiers,
   deliverClipboard,
@@ -56,6 +57,7 @@ import { withBase } from '../host/web-js/route-pattern.js';
 import { builtAppMatches, jsTargetBuild, serveBuildTree, serveStatic } from '../host/web/serve.mjs';
 import { buildBase, bootedGeneration, leaseGeneration } from '../host/web/generations.mjs';
 import { resolveApp, webDist as defaultWebDist } from './app.mjs';
+import { preparePlanWebBuild } from './agent-web-plan.mjs';
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 /** Every desktop carrier's viewport unless a drive names one (LLP 1012.001.000 D8, Charlie 2026-09-30: 900, the
@@ -89,6 +91,35 @@ export const unbootedPage = () => {
 /** The line of a boot failure that gives `read`'s page state, or why it could not be read. */
 export const pageStateLine = read => read.then(seen => `page: ${seen}`, error => `page state unreadable: ${String(error?.message ?? error).split('\n')[0]}`);
 
+const MISSING_ADAPTER = '__EXACT_MISSING_AGENT_ADAPTER__';
+const sanitizedPageUrl = raw => {
+  if (!raw) return '';
+  try {
+    const at = new URL(raw);
+    at.username = at.password = at.search = at.hash = '';
+    return at.href;
+  } catch {
+    return '';
+  }
+};
+/** Whether an evaluation failure came from a top-level navigation destroying the page's execution context. */
+export const isNavigationContextError = error =>
+  /Execution context was destroyed|Cannot find context|Inspected target navigated|most likely because of a navigation/i.test(error?.message ?? '');
+/** Error reported when an operation cannot find `exact.agentSettled` on the driven page. */
+export function missingAdapterError({ replaced = false, url = '', cause } = {}) {
+  if (replaced) {
+    const at = sanitizedPageUrl(url);
+    return new Error(
+      `a navigation replaced the driven document${at ? ` (${at})` : ''}: the page no longer has an agent adapter`,
+      cause ? { cause } : undefined,
+    );
+  }
+  return new Error(
+    'the page has no agent adapter: open a development build with ?agent=1',
+    cause ? { cause } : undefined,
+  );
+}
+
 /** Package substitutes belong only to the driven top-level document. */
 export function substitutesScript(values, origin, restore) {
   return `if (window === window.top && location.origin === ${JSON.stringify(origin)}) globalThis.__exactLaunchSubstitutes = JSON.parse(${JSON.stringify(JSON.stringify({ values, restore }))});`;
@@ -102,13 +133,19 @@ export function storedScript(env, origin) {
     if (window !== window.top || location.origin !== origin) return;
     globalThis.__exactSeedStored = (prefix, secret, plainSecrets) => {
       delete globalThis.__exactSeedStored;
-      const allowed = Array.isArray(plainSecrets) ? new Set(plainSecrets) : null;
+      const allowed = new Set(Array.isArray(plainSecrets) ? plainSecrets : []);
+      for (const [name] of entries) {
+        if (!name.startsWith('#oauth.') && !name.startsWith('#secret.')) continue;
+        const key = name.startsWith('#oauth.') ? name.slice('#oauth.'.length) : name.slice('#secret.'.length);
+        if (!allowed.has(key)) {
+          const message = `stored: secret "${key}" requires a plain secret.keep grant`;
+          globalThis.__exactSeedError = message;
+          throw new Error(message);
+        }
+      }
       for (const [name, json] of entries) {
         if (name.startsWith('#oauth.') || name.startsWith('#secret.')) {
           const key = name.startsWith('#oauth.') ? name.slice('#oauth.'.length) : name.slice('#secret.'.length);
-          if (allowed && !allowed.has(key)) {
-            throw new Error(`stored: secret "${key}" requires a plain secret.keep grant`);
-          }
           localStorage.setItem(secret + key, json);
           continue;
         }
@@ -121,8 +158,20 @@ export function storedScript(env, origin) {
 }
 
 export const openWeb = async options => {
-  const { browser, reuse, url, facts, mediaClock = 'wall', lineHeight = null } = options,
+  const { browser, reuse, url, facts, mediaClock = 'wall', lineHeight = null, webPool } = options,
     selected = resolveApp(options.app);
+  if (webPool && browser === 'chrome' && !reuse && (!url || url.startsWith('/'))) {
+    return webPool.openTarget({
+      size: options.size ?? VIEWPORT,
+      facts,
+      storage: options.storage,
+      env: options.env,
+      location: url?.startsWith('/') ? url : null,
+      world: options.world,
+      mediaClock,
+      lineHeight,
+    });
+  }
   if (!url || url.startsWith('/'))
     await (
       await import('./agent-test.mjs')
@@ -163,10 +212,9 @@ export const webFrame = (evaluate, ms = 250) =>
   const timer = setTimeout(() => finish(false), ${ms});
   const first = requestAnimationFrame(() => { second = requestAnimationFrame(() => finish(true)); });
 })`);
-// Serialize req.faults as a JS expression so own keys (including __proto__ and undefined-valued
+// Serialize a fault value as a JS expression so own keys (including __proto__ and undefined-valued
 // keys) and non-JSON numbers (NaN, Infinity) reach the page intact for host validation.
 function jsFaultValue(value, depth = 0) {
-  if (depth > 64) throw new Error('agent fault request exceeds nesting bound');
   if (value === undefined) return 'void 0';
   if (typeof value === 'number') {
     if (Number.isNaN(value)) return 'NaN';
@@ -175,12 +223,23 @@ function jsFaultValue(value, depth = 0) {
     return Object.is(value, -0) ? '-0' : String(value);
   }
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
+  if (depth >= 64) throw new Error('agent fault request exceeds nesting bound');
   if (Array.isArray(value)) return `[${Array.from(value, item => jsFaultValue(item, depth + 1)).join(',')}]`;
   if (typeof value === 'object') {
     const entries = Object.entries(value).map(([k, v]) => `[${JSON.stringify(k)},${jsFaultValue(v, depth + 1)}]`);
     return `Object.fromEntries([${entries.join(',')}])`;
   }
   throw new TypeError(`unsupported agent fault value: ${typeof value}`);
+}
+
+/** Serialize `req.faults` without counting the enclosing object against a value's 64-level nesting limit,
+ * and preserving unknown operation keys before walking deep values so host validation names them first. */
+export function jsFaultRequest(faults, canDropStream = false) {
+  if (faultOperationError(faults, canDropStream)) {
+    return `Object.fromEntries(${JSON.stringify(Object.keys(faults).map(k => [k, null]))})`;
+  }
+  const entries = Object.entries(faults).map(([k, v]) => `[${JSON.stringify(k)},${jsFaultValue(v, 0)}]`);
+  return `Object.fromEntries([${entries.join(',')}])`;
 }
 
 async function openWebUnlocked({
@@ -193,6 +252,7 @@ async function openWebUnlocked({
   webDist,
   beforeSpawn,
   onProcess,
+  onExitConfirmed,
   reuse,
   storage,
   fresh = false,
@@ -201,6 +261,8 @@ async function openWebUnlocked({
   mediaClock = 'wall',
   lineHeight = null,
   port: fixed = null,
+  planCache = null,
+  noCache = false,
 }) {
   env = { ...process.env, ...env };
   const selected = resolveApp(app),
@@ -226,6 +288,8 @@ async function openWebUnlocked({
       facts,
       env,
       port: fixed,
+      planCache,
+      noCache,
       parity: parityScript({ mediaClock, lineHeight }),
     });
   }
@@ -248,35 +312,10 @@ async function openWebUnlocked({
   // it has one), served instead of the app's; on the wasm target the page
   // boots the app and swaps the plan in (`exact.reload`).
   const js = !pageURL && jsTargetBuild(dist);
-  let served = dist,
-    planBuild = null;
-  if (js && plan) {
-    planBuild = mkdtempSync(resolve(tmpdir(), 'exact-agent-plan-'));
-    const b = spawnSync(
-      process.execPath,
-      [
-        resolve(ROOT, 'host/web-js/build.mjs'),
-        selected.name,
-        '--resolved-app-id',
-        selected.id,
-        '--plan',
-        resolve(plan),
-        '--out',
-        planBuild,
-        '--render',
-        'none',
-        ...(existsSync(resolve(dist, 'rust/wasm/app.module.wasm')) ? ['--data', dist] : []),
-      ],
-      { cwd: ROOT, env: { ...process.env, EXACT_APP_DIR: selected.dir }, encoding: 'utf8', maxBuffer: 64 << 20 },
-    );
-    if (b.status !== 0) {
-      rmSync(planBuild, { recursive: true, force: true });
-      throw new Error(
-        `--plan ${plan}: its JS build failed: ${(b.stderr ?? '').trim().split('\n').slice(-3).join(' ')}`,
-      );
-    }
-    served = planBuild;
-  }
+  const preparedPlan = js && plan
+    ? preparePlanWebBuild({ selected, dist, plan, env, noCache, cache: planCache })
+    : null;
+  const served = preparedPlan?.served ?? dist;
   // The drive's build: the generation it boots, leased while it runs, so another build put in place meanwhile (a dev
   // loop's, another `test web`'s) never answers this page (generations.mjs). One kept no more (a lease a crash lost)
   // ends the drive: it never moves to another build on its own.
@@ -308,6 +347,9 @@ async function openWebUnlocked({
   if (kept && fresh) await removeBrowserProfile(kept.profile);
   const pagePort = drivePagePort(fixed, pageURL ? null : kept, env?.EXACT_AGENT_EPHEMERAL_PORT === '1', env);
   await listenOn(server, pagePort, '127.0.0.1', undefined, !!fixed, env).catch(e => {
+    server.close();
+    preparedPlan?.close();
+    release();
     throw e.code !== 'EADDRINUSE' || fixed || pagePort !== kept?.port
       ? e
       : new Error(
@@ -373,6 +415,8 @@ async function openWebUnlocked({
   } catch (error) {
     server.close();
     if (!kept) rmSync(profile, { recursive: true, force: true });
+    preparedPlan?.close();
+    release();
     throw new Error(missing(error));
   }
   onProcess?.(child);
@@ -405,7 +449,8 @@ async function openWebUnlocked({
       r();
     });
   });
-  const close = async () => {
+  let browserClosed;
+  const close = () => browserClosed ??= (async () => {
     try {
       if (process.platform === 'win32') await closeWindowsBrowser(child, cdp, exited, profile);
       else {
@@ -419,10 +464,11 @@ async function openWebUnlocked({
     }
     if (child.exitCode === null && child.signalCode === null)
       throw new Error(`Chrome ${child.pid} did not exit; owned profile retained at ${profile}`);
+    onExitConfirmed?.();
     if (!kept) await removeBrowserProfile(profile);
-    if (planBuild) rmSync(planBuild, { recursive: true, force: true });
+    preparedPlan?.close();
     release();
-  };
+  })();
   try {
     // A Chrome that dies at launch says why only on its stderr; the pipe just closes.
     const { targetInfos } = await cdp.send('Target.getTargets').catch(async error => {
@@ -436,8 +482,89 @@ async function openWebUnlocked({
     const target =
       targetInfos.find(t => t.type === 'page') ?? (await cdp.send('Target.createTarget', { url: 'about:blank' }));
     const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+    return await attachWebTarget({
+      cdp,
+      sessionId,
+      close,
+      hostLines,
+      port,
+      served,
+      dist,
+      js,
+      plan,
+      world,
+      pageURL,
+      location,
+      size,
+      scale,
+      facts,
+      storage,
+      env,
+      mediaClock,
+      lineHeight,
+      isGone: () => gone,
+    });
+  } catch (e) {
+    try {
+      await close();
+    } catch (failure) {
+      retainCleanupError(e, failure);
+    }
+    throw e;
+  }
+}
+
+/** Attach an Exact agent carrier to an existing CDP target session (owned browser or shared BrowserContext pool). */
+export async function attachWebTarget({
+  cdp,
+  sessionId,
+  close: closeTarget,
+  hostLines,
+  port,
+  served,
+  dist,
+  js,
+  plan,
+  world,
+  pageURL,
+  location,
+  size,
+  scale,
+  facts,
+  storage,
+  env,
+  mediaClock = 'wall',
+  lineHeight = null,
+  isGone = () => null,
+}) {
+  size = [...size];
+  const listeners = [];
+  const listen = fn => {
+    listeners.push(fn);
+    cdp.listeners.push(fn);
+  };
+  const detachListeners = () => {
+    for (const fn of listeners.splice(0)) {
+      const i = cdp.listeners.indexOf(fn);
+      if (i >= 0) cdp.listeners.splice(i, 1);
+    }
+  };
+  let closed;
+  const close = () => closed ??= (async () => {
+    detachListeners();
+    await closeTarget();
+  })();
+  try {
     const heldKeys = new Map();
     let documentLoader = null;
+    let bootedLoader = null;
+    let documentUrl = '';
+    const localOrigin = pageURL ? new URL(pageURL).origin : `http://127.0.0.1:${port}`;
+    const isExternalUrl = raw => {
+      if (typeof raw !== 'string' || !raw || /^(?:about|data|blob|javascript):/i.test(raw)) return false;
+      try { return new URL(raw, localOrigin).origin !== localOrigin; } catch { return true; }
+    };
+    let externalNetwork = false;
     const call = async (method, params, timeoutMs) => {
       const reply = await cdp.send(method, withHeldModifiers(method, params, heldKeys), sessionId, timeoutMs);
       if (method === 'Input.dispatchKeyEvent') {
@@ -446,10 +573,12 @@ async function openWebUnlocked({
       }
       return reply;
     };
-    cdp.listeners.push(msg => {
+    listen(msg => {
       if (msg.sessionId !== sessionId) return;
-      if (msg.method === 'Page.frameNavigated' && !msg.params.frame.parentId)
+      if (msg.method === 'Page.frameNavigated' && !msg.params.frame.parentId) {
         documentLoader = msg.params.frame.loaderId;
+        documentUrl = msg.params.frame.url ?? '';
+      }
       if (msg.method === 'Runtime.consoleAPICalled')
         hostLines.push(
           `console.${msg.params.type}: ` + msg.params.args.map(a => a.value ?? a.description ?? a.type).join(' '),
@@ -460,10 +589,19 @@ async function openWebUnlocked({
         );
       else if (msg.method === 'Log.entryAdded' && msg.params.entry.level !== 'verbose')
         hostLines.push(`${msg.params.entry.level}: ${msg.params.entry.text}`);
+      else if (msg.method === 'Network.requestWillBeSent' && isExternalUrl(msg.params?.request?.url))
+        externalNetwork = true;
+      else if (msg.method === 'Network.webSocketCreated' && isExternalUrl(msg.params?.url))
+        externalNetwork = true;
+      else if (msg.method === 'Network.eventSourceMessageReceived')
+        externalNetwork = true;
     });
     await call('Runtime.enable');
     await call('Log.enable');
     await call('Page.enable');
+    await call('Network.enable', { maxPostDataSize: 0, maxResourceBufferSize: 0, maxTotalBufferSize: 0 }).catch(() => {
+      externalNetwork = true;
+    });
     // Timestamp the actual browser input before a lazy surface module exists.
     // Its first-frame latency belongs in state.world.perf, outside the clock/hash.
     await call('Page.addScriptToEvaluateOnNewDocument', {
@@ -530,7 +668,9 @@ async function openWebUnlocked({
     const seedScript = stored && await call('Page.addScriptToEvaluateOnNewDocument', { source: stored });
     let faultScript, faultHeader = '';
     const { frameTree } = await call('Page.getFrameTree');
-    cdp.listeners.push(msg => {
+    documentLoader ??= frameTree.frame.loaderId;
+    documentUrl ||= frameTree.frame.url ?? '';
+    listen(msg => {
       if (msg.sessionId !== sessionId || msg.method !== 'Fetch.requestPaused') return;
       const { requestId, request, frameId } = msg.params, url = new URL(request.url);
       const carried = faultHeader && frameId === frameTree.frame.id && url.origin === page.origin
@@ -559,9 +699,11 @@ async function openWebUnlocked({
     await installFaults(facts.failFetch);
     // `prefer display-mode`'s substitute (LLP 1039 D7), set in each new document before the page's scripts run, as
     // CDP's emulated media are in place at boot: a reload keeps it, and a new session starts without it.
-    const carrierState = { touch: false, displayMode: null, safeArea: undefined, fold: { posture: 'continuous', cols: 1, rows: 1, gap: 0 } };
+    const carrierState = { touch: false, displayMode: null, anyInput: null, safeArea: undefined, fold: { posture: 'continuous', cols: 1, rows: 1, gap: 0 } };
     const carryDisplayMode = displayModeCarrier(call, carrierState, value =>
       `if (window === window.top && location.origin === ${JSON.stringify(page.origin)}) globalThis.__exactDisplayMode = ${JSON.stringify(value)};`);
+    const carryAnyInput = anyInputCarrier(call, carrierState, value =>
+      `if (window === window.top && location.origin === ${JSON.stringify(page.origin)}) globalThis.__exactAnyInput = ${JSON.stringify(value)};`);
     // Display preferences are the agent's from launch, never the machine's (LLP 1069.007 D2); `prefer` changes them.
     const emulated = { ...LAUNCH_MEDIA };
     await call('Emulation.setEmulatedMedia', {
@@ -580,13 +722,18 @@ async function openWebUnlocked({
     while (boot == null) {
       if (Date.now() - t > 30000) throw await neverBooted('the page never booted');
       await sleep(15);
-      boot = await evaluate("document.getElementById('exact-root')?.dataset.bootMs ?? null").catch(() => null);
+      const seen = await evaluate("({ boot: document.getElementById('exact-root')?.dataset.bootMs ?? null, seedError: globalThis.__exactSeedError ?? null })").catch(() => null);
+      if (seen?.seedError) throw Object.assign(new Error(seen.seedError), { testFailure: true });
+      boot = seen?.boot ?? null;
     }
     if (seedScript) {
       await call('Page.removeScriptToEvaluateOnNewDocument', { identifier: seedScript.identifier });
-      if (await evaluate('!!globalThis.__exactSeedStored')) throw new Error('stored: the web build did not load the initial persisted state');
+      const seed = await evaluate('({ pending: !!globalThis.__exactSeedStored, error: globalThis.__exactSeedError ?? null })');
+      if (seed.error) throw Object.assign(new Error(seed.error), { testFailure: true });
+      if (seed.pending) throw Object.assign(new Error('stored: the web build did not load the initial persisted state'), { testFailure: true });
     }
     await ready('the page never booted', t + 30000);
+    bootedLoader = documentLoader;
     if (plan && !js) {
       const carry = world
         ? `exact.worldCarry = Uint8Array.from(atob(${JSON.stringify(worldFile(world).toString('base64'))}), c => c.charCodeAt(0));`
@@ -601,6 +748,7 @@ async function openWebUnlocked({
     let contact = null;
     let dragged = null; // a file drag `tap … dragenter` holds over the page: its point and its DragData
     const rawAsk = async req => {
+      const gone = isGone();
       if (gone)
         throw new Error(`the build this drive booted (generation ${gone}) is no longer kept: run the drive again`);
       // The existing resize input uses Chrome's real viewport and resize event.
@@ -642,14 +790,26 @@ async function openWebUnlocked({
       const hasFaults = req.faults && typeof req.faults === 'object' && !Array.isArray(req.faults);
       // JSON.parse keeps own __proto__ keys; jsFaultValue also keeps undefined-valued keys and non-JSON numbers.
       const expr = hasFaults
-        ? `{...JSON.parse(${JSON.stringify(JSON.stringify({ ...req, faults: null }))}),faults:${jsFaultValue(req.faults)}}`
+        ? `{...JSON.parse(${JSON.stringify(JSON.stringify({ ...req, faults: null }))}),faults:${jsFaultRequest(req.faults, !js)}}`
         : `JSON.parse(${JSON.stringify(JSON.stringify(req))})`;
-      return JSON.parse(
-        await evaluate(
-          `(typeof globalThis.exact?.agentSettled === 'function' ? exact.agentSettled(${expr}) : Promise.reject(new Error('the page has no agent adapter: open a development build with ?agent=1'))).then((r) => JSON.stringify(r))`,
+      let reply;
+      try {
+        reply = await evaluate(
+          `typeof globalThis.exact?.agentSettled === 'function' ? exact.agentSettled(${expr}).then((r) => JSON.stringify(r)) : Promise.resolve(${JSON.stringify(MISSING_ADAPTER)})`,
           timeout,
-        ),
-      );
+        );
+      } catch (error) {
+        const replaced = bootedLoader != null && documentLoader !== bootedLoader;
+        if (replaced || isNavigationContextError(error)) {
+          throw missingAdapterError({ replaced: true, url: replaced ? documentUrl : '', cause: error });
+        }
+        throw error;
+      }
+      if (reply === MISSING_ADAPTER) {
+        const replaced = bootedLoader != null && documentLoader !== bootedLoader;
+        throw missingAdapterError({ replaced, url: replaced ? documentUrl : '' });
+      }
+      return JSON.parse(reply);
     };
     const ask = req => rawAsk(req).then(MalformedOperation.reply);
     return {
@@ -677,7 +837,25 @@ async function openWebUnlocked({
             await call('Emulation.setSafeAreaInsetsOverride', { insets: {} });
             carrierState.safeArea = undefined;
           }
+          if (carrierState.fold.posture !== 'continuous') {
+            await call('Emulation.clearDevicePostureOverride').catch(e => {
+              if (!/wasn't found|not found|unknown/i.test(String(e?.message ?? e))) throw e;
+            });
+          }
+          if (carrierState.fold.cols > 1 || carrierState.fold.rows > 1 || carrierState.fold.gap > 0) {
+            await call('Emulation.clearDisplayFeaturesOverride').catch(e => {
+              if (!/wasn't found|not found|unknown/i.test(String(e?.message ?? e))) throw e;
+            });
+            await call('Emulation.setDeviceMetricsOverride', {
+              width: size[0],
+              height: size[1],
+              deviceScaleFactor: scale ? 0 : 1,
+              mobile: false,
+            });
+          }
+          carrierState.fold = { posture: 'continuous', cols: 1, rows: 1, gap: 0 };
           await carryDisplayMode(null);
+          await carryAnyInput(null);
           for (const name of Object.keys(emulated)) delete emulated[name];
           Object.assign(emulated, LAUNCH_MEDIA);
           await call('Emulation.setEmulatedMedia', {
@@ -727,6 +905,7 @@ async function openWebUnlocked({
           await sleep(15);
         }
         await ready('the reused page never booted', deadline);
+        bootedLoader = documentLoader;
         this.boot = Number(boot);
       },
       ask,
@@ -736,15 +915,18 @@ async function openWebUnlocked({
         return r;
       },
       // the browser's emulation through CDP, the glue's substitute where it offers none (agent-prefer.mjs)
-      prefer(media, page, fold, mode) {
-        return preferWeb({ media, page, fold, mode, emulated, state: carrierState, carryDisplayMode, call, evaluate, frame, ask, scale });
+      prefer(media, page, fold, mode, tag = null) {
+        return preferWeb({ media, page, fold, mode, emulated, state: carrierState, carryDisplayMode, carryAnyInput, call, evaluate, frame, ask, scale, tag });
       },
       // A click with modifiers named holds them as a keyboard does (`heldForClick`; Charlie, 2026-10-07).
       input(id, kind, opts) {
         return heldForClick(call, kind, opts, () => this.deliverInput(id, kind, opts));
       },
       async deliverInput(id, kind, opts) {
-        if (kind === 'key') cdpKey(opts.key); // Refuse before focus or browser input.
+        if (kind === 'key') {
+          opts = { ...opts, key: await browserChord(opts.key, evaluate) };
+          cdpKey(opts.key); // Refuse before focus or browser input.
+        }
         // @ref LLP 1038 D11 — history.go delivers popstate in the page.
         if (kind === 'history') {
           const reply = await ask({ op: 'tap', id, history: opts.history });
@@ -766,14 +948,17 @@ async function openWebUnlocked({
           kind === 'key' &&
           (opts.phase != null ||
             (await evaluate(
-              `exact.gpu?.wantsInput(${id}) || exact.views.get(${id})?.matches('button, a[href], [role="button"], [role="link"]') || false`,
-            )))
+              `globalThis.exact?.gpu?.wantsInput(${id}) || globalThis.exact?.views?.get(${id})?.matches('button, a[href], [role="button"], [role="link"]') || false`,
+            ).catch(error => {
+              if (isNavigationContextError(error)) return false;
+              throw error;
+            })))
         ) {
           return browserKey({ id, opts, evaluate, ask, call, frame });
         }
         const r = id == null ? null : (await ask({ op: 'layout' })).nodes.find(n => n.id === id);
         if (id != null && (!r || (r.w === 0 && r.h === 0))) throw new Error(`view ${id} has no box on screen`);
-        const point = ['contextmenu', 'mouse', 'auxclick', 'clicks', 'dblclick', 'wheel', 'press', 'drop', 'dragenter'].includes(kind)
+        const point = ['contextmenu', 'mouse', 'auxclick', 'clicks', 'dblclick', 'wheel', 'press', 'hover', 'drop', 'dragenter'].includes(kind)
           ? opts.at
           : null;
         // CDP's bits for the modifiers held: Alt 1, Control 2, Meta 4, Shift 8.
@@ -817,12 +1002,14 @@ async function openWebUnlocked({
             return { ...guest, at: [x, y] };
           }
         }
-        if (id != null && ['press', 'contextmenu', 'dblclick', 'auxclick', 'clicks', 'mouse'].includes(kind)) {
+        const outOfBox = r != null && point != null && (point[0] < 0 || point[1] < 0 || point[0] >= r.w || point[1] >= r.h);
+        const placed = point != null || opts.x != null || opts.y != null;
+        if (id != null && (['press', 'contextmenu', 'dblclick', 'auxclick', 'clicks', 'mouse'].includes(kind) || (kind === 'hover' && outOfBox))) {
           // An ancestor under the point takes the press itself, never the target's handlers: a miss, unless the target
           // passes its presses through (`pointer-events: none`), as a person's would be (reader: a tap between a run's
-          // lines reported success).
+          // lines reported success). Out-of-box points (candidate SVG overflow) must hit the target or a descendant.
           const why = await evaluate(
-            `(() => { const view = exact.views.get(${id}), el = exact.backButton?.(view) ?? view, hit = (el?.getRootNode() ?? document).elementFromPoint(${x}, ${y}), name = hit && (hit.dataset?.view ? 'node #' + hit.dataset.view : hit.tagName.toLowerCase()); return !el ? null : !hit ? (${pageOutside})({ id: ${id} }) : el === hit || el.contains(hit) || hit.contains(el) && getComputedStyle(el).pointerEvents === 'none' ? null : hit.contains(el) ? name + ', which holds it, is under the point and would take the press: no box the target draws is there' : name + ' covers its middle'; })()`,
+            `(() => { const view = exact.views.get(${id}), el = exact.backButton?.(view) ?? view, hit = (el?.getRootNode() ?? document).elementFromPoint(${x}, ${y}), name = hit && (hit.dataset?.view ? 'node #' + hit.dataset.view : hit.tagName.toLowerCase()); return !el ? null : !hit ? (${pageOutside})({ id: ${id} }) : el === hit || el.contains(hit) || (!${outOfBox} && hit.contains(el) && getComputedStyle(el).pointerEvents === 'none') ? null : hit.contains(el) ? name + ', which holds it, is under the point and would take the ${kind === 'hover' ? 'hover' : 'press'}: no box the target draws is there' : name + ' covers ${placed ? 'that point' : 'its middle'}'; })()`,
           );
           if (why) throw new Error(`tap #${id} at (${x}, ${y}): ${why}`);
         }
@@ -889,21 +1076,27 @@ async function openWebUnlocked({
           if (!contact) throw new Error('no contact is down');
           // A clock moved while the contact was down (`clock +500` between legs) moves its timestamps too, so a
           // velocity read from them sees the pause; the move's own time ends at the clock's.
-          const caught = async (ms) => { contact.t = Math.max(contact.t, (contact.origin + (await ask({ op: 'tags' })).clock - ms) / 1000); };
+          const caught = async (ms, own = contact) => { own.t = Math.max(own.t, (own.origin + (await ask({ op: 'tags' })).clock - ms) / 1000); };
           if (kind === 'move') {
-            const to = { x: opts.x ?? contact.x + (opts.dx ?? 0), y: opts.y ?? contact.y + (opts.dy ?? 0) };
+            const own = contact, from = { x: own.x, y: own.y };
+            const to = { x: opts.x ?? from.x + (opts.dx ?? 0), y: opts.y ?? from.y + (opts.dy ?? 0) };
             const ms = Math.max(0, opts.ms ?? 0);
-            await caught(ms);
+            await caught(ms, own);
+            if (contact !== own) return { error: 'contact ended during move', delivery: 'platform' };
             const steps = Math.max(1, Math.round(ms / 16));
+            own.modifiers = held;
             for (let i = 1; i <= steps; i++) {
+              if (contact !== own) return { error: 'contact ended during move', at: [own.x, own.y], delivery: 'platform' };
               const t = i / steps;
-              contact.t += (ms || 16) / steps / 1000;
-              const at = { x: contact.x + (to.x - contact.x) * t, y: contact.y + (to.y - contact.y) * t };
-              if (mouse) await button('mouseMoved', at, contact.t, 1);
-              else await finger('touchMove', [at], contact.t);
+              own.t += (ms || 16) / steps / 1000;
+              const at = { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t };
+              if (mouse) await button('mouseMoved', at, own.t, 1);
+              else await finger('touchMove', [at], own.t);
+              own.x = at.x; own.y = at.y;
               if (ms) await sleep(ms / steps);
             }
-            contact = { ...contact, ...to, mouse, modifiers: held };
+            if (contact !== own) return { error: 'contact ended during move', at: [own.x, own.y], delivery: 'platform' };
+            own.x = to.x; own.y = to.y; own.mouse = mouse; own.modifiers = held;
             await frame();
             return { phase: 'move', at: [to.x, to.y], delivery: 'platform' };
           }
@@ -914,12 +1107,14 @@ async function openWebUnlocked({
             }
             return { phase: 'hold', at: [contact.x, contact.y], delivery: 'platform' };
           }
-          await caught(0);
-          // A mouse has no cancel: its button comes up where it is.
-          if (mouse) await button('mouseReleased', contact, contact.t + 0.008, 0);
-          else await finger(kind === 'up' ? 'touchEnd' : 'touchCancel', [], contact.t + 0.008);
-          const at = [contact.x, contact.y];
+          const own = contact;
+          await caught(0, own);
+          if (contact !== own) throw new Error('no contact is down');
           contact = null;
+          // A mouse has no cancel: its button comes up where it is.
+          if (mouse) await button('mouseReleased', own, own.t + 0.008, 0);
+          else await finger(kind === 'up' ? 'touchEnd' : 'touchCancel', [], own.t + 0.008);
+          const at = [own.x, own.y];
           await frame();
           const note = mouse ? null : await evaluate(`(${pageContact})('finish')`);
           return { phase: kind, at, delivery: 'platform', ...(note ? { note } : {}) };
@@ -1078,7 +1273,9 @@ async function openWebUnlocked({
           if (f.error) throw new Error(f.error);
           await call('Input.insertText', { text: opts.text });
         }
-        await frame();
+        await frame().catch(error => {
+          if (!isNavigationContextError(error)) throw error;
+        });
         return { at: [x, y], ...(avoided ? { avoided } : {}) };
       },
       async screenshot(path, window = false, film = false) {
@@ -1112,19 +1309,24 @@ async function openWebUnlocked({
         if (settled.error) throw new Error(settled.error);
         const held = film ? 0 : Math.max(heldFirst, typeof settled.moving === 'number' ? settled.moving : 0);
         // A viewport-only capture can retain a rounded background painted before its image became opaque.
-        const { cssVisualViewport: v, cssLayoutViewport: l, cssContentSize: c } = await call('Page.getLayoutMetrics');
-        // That capture's origin is the left edge of the page's scrollable overflow, which a right-to-left page has
-        // left of 0. The body's direction is the page's (CSS Writing Modes 4 §8) and inherits the root's.
-        const rtl = await evaluate("getComputedStyle(document.body).direction === 'rtl'");
-        const left = rtl ? Math.max(0, c.width - l.clientWidth) : 0;
-        const { data } = await call('Page.captureScreenshot', {
-          format: 'png', captureBeyondViewport: true,
-          clip: { x: v.pageX + left, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale: v.scale },
-        });
+        // Invalidate the root composite layer without `captureBeyondViewport`, which transiently resets
+        // Chromium's emulated viewport metrics and restarts finished `@media` `display` animations.
+        await evaluate(`(() => {
+          const root = document.documentElement;
+          if (!root || typeof CSSStyleSheet !== 'function' || !('adoptedStyleSheets' in document)) return;
+          const sheet = new CSSStyleSheet();
+          sheet.replaceSync(':root{will-change:' + (getComputedStyle(root).willChange === 'transform' ? 'auto' : 'transform') + '!important}');
+          document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+          try { getComputedStyle(root).willChange; } finally {
+            document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== sheet);
+          }
+        })()`);
+        const { data } = await call('Page.captureScreenshot', { format: 'png' });
         writeFileSync(path, Buffer.from(data, 'base64'));
         const note = held > 0 ? `held ${held} finite animation${held === 1 ? '' : 's'} at end for this still screenshot (LLP 1116.003 D8); use \`screenshot <png> over <ms> every <ms>\` to capture mid-flight motion` : undefined;
         return { ...tags, screenshot: path, w: size[0], h: size[1], ...(pending ? { imagesPending: pending } : {}), ...(note ? { note } : {}) };
       },
+      get externalNetwork() { return externalNetwork; },
       close,
     };
   } catch (e) {

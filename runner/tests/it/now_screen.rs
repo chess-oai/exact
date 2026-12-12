@@ -802,7 +802,7 @@ fn an_iframe_message_records_its_string_payload() {
         .unwrap();
     assert_eq!(r.slot("received"), Some(&Value::str("deck-ready")));
     assert!(matches!(
-        r.dispatch(iframe, Event::Load),
+        r.dispatch(iframe, Event::Load(None)),
         Err(RunnerError::NoHandler { event: "load", .. })
     ));
 }

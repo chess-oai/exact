@@ -16,6 +16,7 @@ fn make_case(source: &str) -> Case {
         path: None,
         stored: false,
         prerendered: false,
+        web_host: false,
         launch: Default::default(),
         answers: Vec::new(),
     }

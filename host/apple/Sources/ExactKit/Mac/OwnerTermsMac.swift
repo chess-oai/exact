@@ -268,14 +268,15 @@ package final class OwnerTermsMac {
         return ids.sorted { (depths[$0] ?? 0) < (depths[$1] ?? 0) }
     }
 
-    /// Returns the scroller's current band when its claim is absent, its owner changed, or its band
-    /// moved past half a thousandth of a point; `nil` when no rewrite is needed.
+    /// Returns the scroller's current band when its claim, owner or band changed, or AppKit no longer supplies
+    /// the owner's clearance. Returns `nil` when no rewrite is needed.
     private func changedBand(_ id: UInt32) -> [CGFloat]? {
         guard let node = presenter.views[id], let sv = node.scroll, sv.window != nil,
               let owner = ownerView(of: node), sv.isDescendant(of: owner) else { return nil }
         let band = ScrollInsetsMac.band(of: sv, in: owner)
         let claim = ScrollInsetsMac.claim(of: sv)
         if claim == nil || claim?.owner !== owner { return band }
+        if sv.automaticallyAdjustsContentInsets && !ScrollInsetsMac.matchesPlatformBand(sv, band) { return band }
         guard let prev = lastBand[id], prev.count == 4 else { return band }
         return zip(prev, band).contains(where: { abs($0 - $1) > 1e-3 }) ? band : nil
     }

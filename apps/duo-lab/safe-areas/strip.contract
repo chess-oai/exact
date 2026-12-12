@@ -24,4 +24,4 @@ component StripScreen
           Expect(id="strip-row-observes-left", says="It observes no safe area on the left", got=safe(row, "left"), want=some(0))
           Expect(id="strip-row-observes-right", says="nor on the right", got=safe(row, "right"), want=some(0))
           for n in range(16) key=n
-            text `Row ${n + 1}` padding-top=12 padding-bottom=12
+            text `Row ${n + 1}` font-variant-numeric="tabular-nums" padding-top=12 padding-bottom=12

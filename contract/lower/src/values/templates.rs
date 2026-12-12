@@ -91,6 +91,40 @@ pub(crate) fn fold_attr_templates(
     }
 }
 
+/// Constant-template folder built from a file's declarations, for passes that
+/// run before type checking (`terminal::check`).
+pub struct TemplateFolder<'a> {
+    file: &'a contract_syntax::File,
+    scope: Scope,
+    shapes: Shapes,
+}
+
+impl<'a> TemplateFolder<'a> {
+    /// Build a folder from `file`'s enums, shapes and functions.
+    pub fn new(file: &'a contract_syntax::File) -> Self {
+        Self {
+            file,
+            scope: Scope::default(),
+            shapes: Shapes::from_decls(file),
+        }
+    }
+
+    /// Fold constant templates in `attrs`, borrowing when none need folding.
+    pub fn fold_attrs<'b>(&self, attrs: &'b [Attr]) -> Cow<'b, [Attr]> {
+        let mut folded = Cow::Borrowed(attrs);
+        if attrs
+            .iter()
+            .any(|a| a.value.walk().any(|e| matches!(e, Expr::Template(..))))
+        {
+            let ctx = crate::keyframes::Context::new(&self.file.fns, &self.scope, &self.shapes);
+            fold_attr_templates(&mut folded, &|e, string_only| {
+                ctx.template_constant(e, string_only)
+            });
+        }
+        folded
+    }
+}
+
 /// Numeric interpolations with no text between them or unit beside them.
 pub(crate) fn number_holes<'a>(
     parts: &'a [TemplatePart],

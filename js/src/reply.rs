@@ -31,14 +31,14 @@ impl Module {
         })
     }
 
-    /// `deferring`: the module has no device (the bake's, or a validation
-    /// pass's), so a refusal coded `bake` leaves its answer to the device.
+    /// `defer_code`: the refusal code (`"bake"` or `"render"`) that defers an
+    /// answer's placeholder to the device or client instead of failing.
     pub(super) fn step(
         sig: &Sig,
         engine: &mut Engine,
         source: &str,
         decoded: exact_js_value::Reply,
-        deferring: bool,
+        defer_code: Option<&str>,
     ) -> Step {
         let exact_js_value::Reply {
             fields: mut reply,
@@ -106,12 +106,13 @@ impl Module {
                     Some("UnknownSource") => DataError::UnknownSource(message),
                     Some("BadArguments") => DataError::BadArguments(message),
                     Some("Unavailable")
-                        if deferring
-                            && reply.get("code").and_then(Json::as_str) == Some("bake") =>
+                        if defer_code.is_some()
+                            && reply.get("code").and_then(Json::as_str) == defer_code =>
                     {
                         DataError::DeferredAtBake {
                             message,
                             warning: reply.get("bakeWarning").and_then(Json::as_bool) == Some(true),
+                            fact: reply.get("fact").and_then(Json::as_bool) == Some(true),
                         }
                     }
                     // What it let through, by class (LLP 1109 D3; reply.js `failureCode`).

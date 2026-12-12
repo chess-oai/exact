@@ -266,6 +266,7 @@ final class ContentOwnersIOSTests: XCTestCase {
         let session = try fixture("arranged-policies", scene.coordinateSpace.bounds.size, plan: "EXACT_EDGE_EFFECT_PLAN")
         let p = session.presenter
         XCTAssertNil(Agent(session: session).tap(["id": Int(try node(session, "tab-panes").id)])["error"])
+        until("the panes tab shows its route") { p.navigationHost.activeRoute?.node.props["testId"] == "route-panes" && !Agent(session: session).nativeInFlight() }
         let root = try node(session, "arrangement")
         let route = try XCTUnwrap(p.navigationHost.activeRoute)
         XCTAssertTrue(root.isDescendant(of: route.view))
@@ -335,6 +336,7 @@ final class ContentOwnersIOSTests: XCTestCase {
         let p = session.presenter
         let reply = Agent(session: session).tap(["id": Int(try node(session, "tab-panes").id)])
         XCTAssertNil(reply["error"], "\(reply)")
+        until("the panes tab shows its route") { p.navigationHost.activeRoute?.node.props["testId"] == "route-panes" && !Agent(session: session).nativeInFlight() }
         let root = try node(session, "arrangement")
         let first = try node(session, "pane-first"), second = try node(session, "pane-second")
         let route = try XCTUnwrap(p.navigationHost.primaryNavigation?.topViewController as? RouteController)
@@ -727,7 +729,7 @@ final class ContentOwnersIOSTests: XCTestCase {
         let root = try XCTUnwrap(p.navigationHost.container)
         root.handlers.formUnion(["focusin", "focusout"])
         var heard: [String] = []
-        p.onFocusEvent = { at, kind, target, related in
+        p.onFocusEvent = { at, kind, target, related, _ in
             if at == root.id { heard.append("\(kind):\(target):\(related ?? "-")") }
         }
         let a = try XCTUnwrap(try node(session, "sheet-field-a").field)
@@ -889,7 +891,7 @@ final class ContentOwnersIOSTests: XCTestCase {
         // timer's would be: the editor resigns and focus leaves it
         root.handlers.insert("focusout")
         var heard: [String] = []
-        p.onFocusEvent = { at, kind, target, _ in
+        p.onFocusEvent = { at, kind, target, _, _ in
             if at == root.id { heard.append("\(kind):\(target)") }
         }
         let editor = try XCTUnwrap(field.field)

@@ -50,6 +50,7 @@ impl Parser {
                                 describe(&token.kind)
                             ),
                             span: token.span,
+                            related: Vec::new(),
                         });
                     };
                     let slot = match word.as_str() {
@@ -71,8 +72,7 @@ impl Parser {
                             message: format!(
                                 "a voice ends by `end`, `group`, `cut`, `stop`, `cancelled`, `edit` or `clock`, not `{how}`"
                             ),
-                            span: how_span,
-                        });
+                            span: how_span, related: Vec::new() });
                     }
                     by.replace(how).is_some()
                 }
@@ -81,6 +81,7 @@ impl Parser {
                         id: "syntax-expected-step",
                         message: format!("`expect sound` has no clause `{other}`: {USAGE}"),
                         span: clause,
+                        related: Vec::new(),
                     })
                 }
             };
@@ -89,6 +90,7 @@ impl Parser {
                     id: "syntax-expected-step",
                     message: format!("`{word}` is given twice"),
                     span: clause,
+                    related: Vec::new(),
                 });
             }
         }

@@ -180,6 +180,9 @@ structure Settled where
   args : List (String × List Value) := []
   /-- The resources whose `when` was false (LLP 1161.002 D2). -/
   idle : List String := []
+  /-- Resources still holding their placeholder (never answered by their own
+  source yet), so a changed `#else` placeholder row updates them while idle. -/
+  placeholders : List String := []
   deriving Inhabited
 
 /-- An unrefined type's zero: `0`, `""`, `false`, `()`, `none`, `[]`, and
@@ -199,14 +202,33 @@ def zeroOf (shapes : List Shape) : Nat → Ty → Value
     | .some sh => .record s (sh.fields.map fun f => zeroOf shapes n f.ty)
     | .none => .record s []
 
-/-- A resource's value before its first answer (LLP 1054.000.002). -/
-def placeholderValue (p : Program) (r : ResourceDecl) : Value :=
-  r.placeholder.getD (zeroOf p.shapes (p.shapes.length + 1) r.ty)
+/-- The synthetic placeholder row `x#else` for resource `r`, when `p` declares
+one (`else quote(…)` rather than `else empty(…)`, LLP 1048.003 D6). -/
+def placeholderRow? (p : Program) (r : ResourceDecl) : Option String :=
+  let row := r.name ++ "#else"
+  if p.resources.any (·.name == row) then .some row else .none
+
+/-- Whether idle resource `r` needs its `#else` placeholder row to settle
+before it can take its placeholder value (`settlement.rs`). -/
+def needsPlaceholderRow (p : Program) (prev st : Settled) (r : ResourceDecl) : Bool :=
+  ((lookup r.name prev.resources).isNone || prev.placeholders.contains r.name) &&
+    (placeholderRow? p r).any fun row => (lookup row st.resources).isNone
+
+/-- A resource's value before its first answer (LLP 1054.000.002, LLP 1048.003 D6):
+its settled `#else` placeholder row when it has one, else its materialized
+`else empty(…)` placeholder or the type's zero. -/
+def placeholderValue (p : Program) (r : ResourceDecl) (settled : List (String × Value) := []) : Value :=
+  ((placeholderRow? p r).bind (lookup · settled)).getD
+    (r.placeholder.getD (zeroOf p.shapes (p.shapes.length + 1) r.ty))
 
 /-- What an idle resource holds (LLP 1161.002 D2, D5): its previous
-value, else its placeholder. -/
-def idleValue (p : Program) (prev : Settled) (r : ResourceDecl) : Value :=
-  (lookup r.name prev.resources).getD (placeholderValue p r)
+answer, else its placeholder. -/
+def idleValue (p : Program) (prev : Settled) (r : ResourceDecl)
+    (settled : List (String × Value) := []) : Value :=
+  if prev.placeholders.contains r.name then
+    placeholderValue p r settled
+  else
+    (lookup r.name prev.resources).getD (placeholderValue p r settled)
 
 /-- Whether a resource's `when` holds (LLP 1161.002 D1): with none it
 always does; a value other than `true` closes it, as the runner reads it. -/
@@ -362,10 +384,18 @@ def settle (p : Program) (o : Oracle) (slots : List (String × Value)) (now : F6
         | .error .pending => waiting := true
         | .error e => throw e
         | .ok false =>
-          if !conforms p (idleValue p prev r) r.ty then
-            throw (.refused s!"resource `{r.name}` of the wrong shape")
-          st := { st with resources := st.resources ++ [(r.name, idleValue p prev r)], idle := st.idle ++ [r.name] }
-          progress := true
+          if needsPlaceholderRow p prev st r then
+            waiting := true
+          else
+            let v := idleValue p prev r st.resources
+            if !conforms p v r.ty then
+              throw (.refused s!"resource `{r.name}` of the wrong shape")
+            let kept := (lookup r.name prev.resources).isSome && !prev.placeholders.contains r.name
+            st := { st with
+              resources := st.resources ++ [(r.name, v)],
+              idle := st.idle ++ [r.name],
+              placeholders := if kept then st.placeholders else st.placeholders ++ [r.name] }
+            progress := true
         | .ok true =>
         match evalList fuel env false [] r.args with
         | .ok args =>

@@ -96,3 +96,75 @@ chromeTest('a launch presents the served document\'s first paint only when its b
     }
   } finally { await browser.close(); server.stop(true); }
 }, 30000);
+
+chromeTest('a task armed on page.presented holds TTI even when buffered first-contentful-paint fires before the first animation frame', async () => {
+  const server = Bun.serve({ port: 0, fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === '/') return new Response('<div id="exact-root"><p>rendered</p></div>', { headers: { 'content-type': 'text/html' } });
+    if (path.endsWith('/names.js')) return new Response('export const sourceTypes = {};', { headers: { 'content-type': 'text/javascript' } });
+    const local = resolve(ROOT, '.' + path), file = existsSync(local) ? local : resolve(ROOT, 'host/web', basename(path));
+    return new Response(hostFixtureFile(file), { headers: { 'content-type': 'text/javascript' } });
+  } });
+  const browser = await suiteBrowser();
+  try {
+    const page = await browser.newPage();
+    await page.goto(server.url.href);
+    const result = await page.evaluate(async () => {
+      // Wait for buffered FCP before loading the runtime so `served_fcp` arrives ahead of the first rAF.
+      await new Promise(resolve => {
+        const observer = new PerformanceObserver(list => {
+          if (list.getEntries().some(e => e.name === 'first-contentful-paint')) { observer.disconnect(); resolve(); }
+        });
+        observer.observe({ type: 'paint', buffered: true });
+      });
+      // Hold the first rAF so we can inspect `exact.observe()` after `served_fcp` fires and before `presented` delivers.
+      const realRaf = globalThis.requestAnimationFrame;
+      let heldRaf = null;
+      globalThis.requestAnimationFrame = cb => {
+        if (!heldRaf) { heldRaf = cb; return 1; }
+        return realRaf(cb);
+      };
+      const cp = document.createElement('script');
+      cp.type = 'application/vnd.exact.checkpoint';
+      cp.textContent = JSON.stringify({ location: '/', answers: [] });
+      document.head.append(cp);
+      await import('/host/web-js/page-checkpoint.js');
+      const rt = await import('/host/web-js/rt.js');
+      const facts = await import('/host/web-js/facts.js');
+      const marks = (await import('/host/web-js/marks.js')).install([]);
+      let timer = null, armed = false;
+      facts.page({ page: [['presented']] });
+      rt.mount(root => {
+        const p = rt.res('page', 'exactPage', () => [], undefined, undefined, { presented: 'b' }, [false]);
+        rt.effect(() => {
+          if (p()[0] && !armed) {
+            armed = true;
+            timer = { once: true, ms: 250 };
+            rt.clock.timers.push(timer);
+          }
+        });
+        return rt.h(root, 'p', 0, null, 'rendered');
+      });
+      marks.mounted();
+      while (!exact.observe().marks.presentMethod) await new Promise(r => setTimeout(r, 10));
+      await new Promise(r => setTimeout(r, 20));
+      const beforePresented = { method: exact.observe().marks.presentMethod, outcome: exact.observe().outcome, armed };
+      // Deliver the first rAF: `page.presented` flips true and arms the 250 ms one-shot task.
+      globalThis.requestAnimationFrame = realRaf;
+      heldRaf(performance.now());
+      await new Promise(r => setTimeout(r, 20));
+      const whileTimerLive = { armed, outcome: exact.observe().outcome };
+      // Finish the one-shot task and commit; TTI settles only now.
+      rt.clock.timers.splice(rt.clock.timers.indexOf(timer), 1);
+      rt.commit(() => {}, 'task');
+      while (!exact.observe().outcome) await new Promise(r => setTimeout(r, 10));
+      const afterTask = { outcome: exact.observe().outcome, interactive: exact.observe().marks.interactive, present: exact.observe().marks.present };
+      return { beforePresented, whileTimerLive, afterTask };
+    });
+    expect(result.beforePresented).toEqual({ method: 'served_fcp', outcome: null, armed: false });
+    expect(result.whileTimerLive).toEqual({ armed: true, outcome: null });
+    expect(result.afterTask.outcome).toBe('settled');
+    expect(result.afterTask.interactive).toBeGreaterThanOrEqual(result.afterTask.present);
+    await page.close();
+  } finally { await browser.close(); server.stop(true); }
+}, 30000);

@@ -1,5 +1,5 @@
 //! @ref LLP 1126.001 WP9 — reserved mutation sends, available in every plan.
-use crate::{err, infer, Scope, Shapes, Ty, TypeError};
+use crate::{err, err_if_unknown, infer, Scope, Shapes, Ty, TypeError};
 use contract_syntax::{Expr, Span};
 
 pub(crate) fn send(
@@ -37,10 +37,12 @@ pub(crate) fn send(
     if !count {
         return err("type-activity-send", usage, span);
     }
-    if !infer(&args[0], scope, shapes)?.is_string()
-        || !matches!(infer(&args[1], scope, shapes)?, Ty::Record(_))
-    {
-        return err(
+    let t0 = infer(&args[0], scope, shapes)?;
+    let t1 = infer(&args[1], scope, shapes)?;
+    if !t0.is_string() || !matches!(t1, Ty::Record(_)) {
+        let unknown = if t0 == Ty::Unknown { &t0 } else { &t1 };
+        return err_if_unknown(
+            unknown,
             "type-activity-send",
             format!("{usage}: a string kind or id, then a state record"),
             span,

@@ -7,6 +7,7 @@
 // under each text, LLP 1116.006 D5); where no fill is known, the background a text stands on is read from a capture's
 // pixels; this file only judges. `check dark` (or `light`) runs it under that `prefers-color-scheme`, `check both` under each.
 import { MalformedOperation } from './agent-keys.mjs';
+import { readBox } from './agent-inspect.mjs';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
@@ -39,10 +40,13 @@ const near = (a, b, d) => a && b && [0, 1, 2].every((i) => Math.abs(a[i] - b[i])
 const r0 = (n) => Math.round(n);
 
 /** Samples a capture in the observer's coordinates. */
-function sampler(png, { x = 0, y = 0, w, h }) {
-  const sx = png.width / w, sy = h > 0 ? png.height / h : sx;
+function sampler(png, rect) {
+  const r = rect && typeof rect === 'object' ? readBox({ x: rect.x ?? 0, y: rect.y ?? 0, w: rect.w, h: rect.h }) : null;
+  if (!r || r.w <= 0) return null;
+  const sx = png.width / r.w, sy = r.h > 0 ? png.height / r.h : sx;
   return (px, py) => {
-    const col = Math.floor((px + x) * sx), row = Math.floor((py + y) * sy);
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return null;
+    const col = Math.floor((px + r.x) * sx), row = Math.floor((py + r.y) * sy);
     if (col < 0 || row < 0 || col >= png.width || row >= png.height) return null;
     const i = (row * png.width + col) * 4;
     return [png.data[i], png.data[i + 1], png.data[i + 2]];
@@ -52,9 +56,10 @@ function sampler(png, { x = 0, y = 0, w, h }) {
 /** What a text stands on: the commonest of its box's four corners (a glyph rarely reaches one), or null where they disagree (an image).
  *  A corner the host says another view is drawn over (`drawnOver`), or that lies under a control in `above`, is not read. */
 function backdrop(pixel, it, above = []) {
+  if (!readBox(it)) return null;
   const inset = Math.min(1.5, it.w / 4, it.h / 4);
   const corners = [[it.x + inset, it.y + inset], [it.x + it.w - inset, it.y + inset], [it.x + inset, it.y + it.h - inset], [it.x + it.w - inset, it.y + it.h - inset]]
-    .map(([x, y], k) => (it.drawnOver?.includes(k) || above.some((c) => x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h) ? null : pixel(x, y))).filter(Boolean);
+    .map(([x, y], k) => (it.drawnOver?.includes(k) || above.some((c) => readBox(c) && x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h) ? null : pixel(x, y))).filter(Boolean);
   let best = null, count = 0;
   for (const c of corners) { const n = corners.filter((d) => near(c, d, 12)).length; if (n > count || (n === count && best && ratio(c, it.fg) > ratio(best, it.fg))) { best = c; count = n; } }
   return count >= 2 ? best : null;
@@ -90,15 +95,19 @@ function drawnRole(fg, scheme = 'light', palette = APPLE) {
 
 /** What is presented of an item's box: the host's `vis` (a clipping view, or a bar drawn over it, cuts it), less what the
  * keyboard (its top, `kb`) covers; and whether none is (LLP 1116.007 D3). */
-const shown = (it, kb) => { const v = it.vis ? { ...it, ...it.vis } : it; return kb != null && v.y + v.h > kb ? { ...v, h: Math.max(0, kb - v.y) } : v; };
-const covers = (it, kb) => { const v = shown(it, kb); return v.w <= 0 || v.h <= 0; };
-const holds = (a, b) => a.x <= b.x + 0.5 && a.y <= b.y + 0.5 && a.x + a.w >= b.x + b.w - 0.5 && a.y + a.h >= b.y + b.h - 0.5;
+const shown = (it, kb) => {
+  const v = readBox(it.vis ? { ...it, ...it.vis } : it);
+  if (!v) return null;
+  return typeof kb === 'number' && Number.isFinite(kb) && v.y + v.h > kb ? { ...v, h: Math.max(0, kb - v.y) } : v;
+};
+const covers = (it, kb) => { const v = shown(it, kb); return !v || v.w <= 0 || v.h <= 0; };
+const holds = (a, b) => !!(readBox(a) && readBox(b)) && a.x <= b.x + 0.5 && a.y <= b.y + 0.5 && a.x + a.w >= b.x + b.w - 0.5 && a.y + a.h >= b.y + b.h - 0.5;
 
 // A front sibling can leave an L or two disjoint strips. Find the rectangle that fits the
 // largest square, breaking ties by area. The histogram heights are uninterrupted tap space
 // above this edge. Its columns follow the host's edges, independent of the screen's resolution.
 function tapTarget(it) {
-  const rects = it.reach ?? [[it.x, it.y, it.x + it.w, it.y + it.h]];
+  const rects = (it.reach ?? (readBox(it) ? [[it.x, it.y, it.x + it.w, it.y + it.h]] : [])).filter((r) => readBox(r));
   if (!rects.length) return { rects, w: 0, h: 0 };
   const xs = [...new Set(rects.flatMap(r => [r[0], r[2]]))].sort((a, b) => a - b);
   const ys = [...new Set(rects.flatMap(r => [r[1], r[3]]))].sort((a, b) => a - b);
@@ -143,10 +152,10 @@ function spacedTarget(target, targets, min) {
 /** The findings for one observation (`obs`, the host's reply) and its capture (`png`, decoded; null skips what needs pixels),
  *  with node types from the tree shown in the same scheme (`nodes`, by id). */
 export function judge(obs, png, { host = 'web', nodes = new Map(), capture = obs.capture ?? obs.viewport } = {}) {
-  const vp = obs.viewport, items = obs.items ?? [], found = [], palette = paletteOf(obs);
+  const vp = obs.viewport, items = (obs.items ?? []).filter((it) => readBox(it)), found = [], palette = paletteOf(obs);
   const pixel = png && capture ? sampler(png, capture) : null;
   const add = (kind, it, detail, hint) => found.push({ kind, id: it.id ?? null, ...(it.of != null ? { of: it.of } : {}), name: it.name, text: it.text, box: [r0(it.x), r0(it.y), r0(it.w), r0(it.h)], detail, ...(hint ? { hint } : {}) });
-  const unit = host === 'web' ? 'px' : 'pt';
+  const unit = host === 'web' ? 'px' : host === 'android' ? 'dp' : 'pt';
   const targets = new Map(items.filter(it => it.control && !it.disabled).map(it => [it, tapTarget(it)]));
   // A control observed by its slop alone (`tapAreaOnly`) shows none of its box: it holds no label and stays over nothing.
   const controls = items.filter((it) => it.control && !it.overlay && !it.tapAreaOnly);
@@ -257,9 +266,13 @@ export function judge(obs, png, { host = 'web', nodes = new Map(), capture = obs
   // within what a scroller presents of its box (`vis`) and above the keyboard: a rectangle, or one a line for a run of a
   // paragraph that wraps (`lines`), whose box takes in the ends of lines it shares with its neighbours.
   const drawn = (it) => {
-    if (it.lines) { const v = shown(it, obs.keyboard); return it.lines.map((l) => meet(l, v)).filter((r) => r.w > 0 && r.h > 0); }
+    const v = shown(it, obs.keyboard);
+    if (!v) return [];
+    if (it.lines) return it.lines.filter((l) => readBox(l)).map((l) => meet(l, v)).filter((r) => r.w > 0 && r.h > 0);
+    if (it.ink && !readBox(it.ink)) return [];
     const k = it.ink ?? it;
-    return [meet(k, shown(it.vis ? it : { ...it, ...k }, obs.keyboard))];
+    const clip = it.vis ? v : shown({ ...it, ...k }, obs.keyboard);
+    return clip ? [meet(k, clip)] : [];
   };
   // Where two items' rectangles meet most.
   const meeting = (as, bs) => {
@@ -274,7 +287,11 @@ export function judge(obs, png, { host = 'web', nodes = new Map(), capture = obs
   // it): neither holds the other and they share more than a sliver of what is presented of each (`vis`: a row its list
   // or scroller cuts overlaps nothing past that edge, LLP 1116.006 D5). A pressable run of a paragraph that wraps meets
   // others only where its lines are, and a control observed by its slop alone nowhere.
-  const where = (it) => (it.tapAreaOnly ? [] : it.control && !it.lines ? [shown(it, obs.keyboard)] : drawn(it));
+  const where = (it) => {
+    if (it.tapAreaOnly) return [];
+    if (it.control && !it.lines) { const v = shown(it, obs.keyboard); return v ? [v] : []; }
+    return drawn(it);
+  };
   for (const { it, kind, detail } of regionFindings(obs)) {
     const part = kind === 'hinge' && host === 'ios' && detail.axis === 'x' && partAfterScroller(it, nodes, items);
     if (part) add(kind, it, { ...detail, unit, part: part.id, beside: part.with }, `move it to one side of the hinge: put just ${named(part.id, nodes)} and then ${named(part.with, nodes)} in a box with its own size and the route's whole width, and split it only while the phone is open, with \`arrangement=(viewport.horizontalViewportSegments == 2 ? "split" : "none")\`. Open, the two then stand either side of the hinge; closed, they stay stacked, since a split on the outer display shows only ${named(part.id, nodes)} (contract vocab arrangement)`);
@@ -430,7 +447,7 @@ export function report(runs, trees, host) {
 export async function checkOp(s, args = [], { shots, accept = [] } = {}) {
   const word = args[0] ?? 'current';
   if (!['current', 'light', 'dark', 'both'].includes(word) || args.length > 1) throw new MalformedOperation('check [light|dark|both]: the presented screen, judged in text; `check dark` under prefers-color-scheme dark, `check both` under each');
-  if (!['web', 'ios', 'host-ios'].includes(s.host)) throw new Error(`check: the web and iOS hosts carry it, not ${s.host}`);
+  if (!['web', 'ios', 'host-ios', 'android'].includes(s.host)) throw new Error(`check: the web, iOS and Android hosts carry it, not ${s.host}`);
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-check-'));
   // The web's wasm target answers the runner's op table, which has no `check`: name that, not the wire's reply.
   const first = await s.op({ op: 'check' }).catch((e) => {
@@ -443,7 +460,12 @@ export async function checkOp(s, args = [], { shots, accept = [] } = {}) {
   try {
     for (const scheme of asked) {
       let obs = first;
-      if (scheme !== first.scheme || preferred) { await s.prefer({ 'prefers-color-scheme': scheme }); preferred = scheme; obs = await s.op({ op: 'check' }); }
+      if (scheme !== first.scheme || preferred) {
+        await s.prefer({ 'prefers-color-scheme': scheme });
+        if (s.host === 'android') await s.clock('settle').catch(() => {});
+        preferred = scheme;
+        obs = await s.op({ op: 'check' });
+      }
       const pathFor = viewport => shots?.(viewport, scheme) ?? resolve(dir, `${scheme}.png`);
       let picture = await checkPicture(s, obs, pathFor);
       if (picture.incomplete) {
@@ -462,15 +484,20 @@ export async function checkOp(s, args = [], { shots, accept = [] } = {}) {
       // The tree as this scheme shows it: a view only one scheme shows is named, and accepted, by its own testId.
       const nodes = new Map(((await s.op({ op: 'tree' })).nodes ?? []).map((n) => [n.id, n]));
       trees.push(nodes);
-      runs.push({ ...run, findings: judge(obs, png, { host: s.host === 'web' ? 'web' : 'ios', nodes, capture }), ...(obs.advice ? { advice: obs.advice } : {}) });
+      const judgeHost = s.host === 'web' ? 'web' : s.host === 'android' ? 'android' : 'ios';
+      runs.push({ ...run, findings: judge(obs, png, { host: judgeHost, nodes, capture }), ...(obs.advice ? { advice: obs.advice } : {}) });
       // A capture kept for a person or an agent to look at is a pixel a point once judged, as `agent`'s are: a third of an iPhone's pixels each way.
-      if (shots && taken?.scale > 1) {
-        const w = display ? taken.w : png.width / taken.scale, h = display ? taken.h : png.height / taken.scale;
+      const scale = taken?.scale ?? (capture?.w > 0 ? png.width / capture.w : 1);
+      if (shots && scale > 1.01) {
+        const w = display ? taken.w : png.width / scale, h = display ? taken.h : png.height / scale;
         writeFileSync(path, encodePng(shrink(png, Math.round(w), Math.round(h))));
       }
     }
   } finally {
-    if (preferred && preferred !== first.scheme) await s.prefer({ 'prefers-color-scheme': first.scheme }).catch(() => {});
+    if (preferred && preferred !== first.scheme) {
+      await s.prefer({ 'prefers-color-scheme': first.scheme }).catch(() => {});
+      if (s.host === 'android') await s.clock('settle').catch(() => {});
+    }
     rmSync(dir, { recursive: true, force: true });
   }
   const result = settle(runs, trees, accept, s.host);
@@ -479,7 +506,7 @@ export async function checkOp(s, args = [], { shots, accept = [] } = {}) {
 
 async function checkPicture(s, obs, pathFor) {
   // Keep UIKit's menu substitutes hidden through capture and release them before a retry.
-  const held = s.host !== 'web';
+  const held = s.host === 'ios' || s.host === 'host-ios';
   let path, taken, releaseFailed = false;
   try {
     if (held) obs = await s.op({ op: 'check', capture: true });
@@ -496,7 +523,7 @@ async function checkPicture(s, obs, pathFor) {
   if (!display) return { obs, path, taken, display, capture: obs.capture };
   if (taken.front !== true || releaseFailed) return { obs, incomplete: 'app focus could not be confirmed during display capture' };
   const screen = obs.capture?.screen;
-  if (!screen || screen.w !== taken.w || screen.h !== taken.h)
+  if (!screen || !readBox({ x: screen.x ?? 0, y: screen.y ?? 0, w: screen.w, h: screen.h }) || screen.w !== taken.w || screen.h !== taken.h)
     return { obs, incomplete: 'screen geometry changed between observation and capture' };
   return { obs, path, taken, display, capture: screen };
 }

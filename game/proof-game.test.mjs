@@ -116,3 +116,20 @@ test('a proof script run from / names its commands by absolute path', () => {
   const said = spawnSync(process.execPath, ['-e', `import {proofCommand} from ${JSON.stringify(resolve(import.meta.dir, 'proof.mjs'))}; console.log(proofCommand(${JSON.stringify(resolve(import.meta.dir, 'prove.mjs'))}, 'reef'))`], {cwd:'/', encoding:'utf8'});
   expect(said.stdout.trim()).toBe(`bun ${resolve(import.meta.dir, 'prove.mjs')} reef`);
 });
+
+test('skinned-fixture CLI drive isolates --storage per checkout on native hosts', async () => {
+  const { cliDriveArgs } = await import('./games/skinned-fixture/proof.mjs');
+  const a = cliDriveArgs('linux', '/tmp/checkout-a/artifacts/run-1', 1001);
+  const b = cliDriveArgs('linux', '/tmp/checkout-b/artifacts/run-1', 1001);
+  const c = cliDriveArgs('macos', '/tmp/checkout-a/artifacts/run-1', 1002);
+  const web = cliDriveArgs('web', '/tmp/checkout-a/artifacts/run-1', 1001);
+  expect(a.storage).toBeTruthy();
+  expect(a.storage).not.toBe('default');
+  expect(a.storage).not.toBe(b.storage);
+  expect(a.storage).not.toBe(c.storage);
+  expect(a.args).toContain('--storage');
+  expect(a.args).toContain(a.storage);
+  expect(a.args).toContain('--reset-storage');
+  expect(web.storage).toBeNull();
+  expect(web.args).not.toContain('--storage');
+});

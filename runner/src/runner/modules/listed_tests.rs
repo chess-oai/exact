@@ -404,7 +404,12 @@ fn report_ticket_and_source_answer_cannot_bypass_listed_admission() {
             self.timer_req.take().map(|req| (99, req))
         }
     }
-    fn hook(data: &mut HookApp, source: &str, _: &[Value]) -> Option<Result<Value, DataError>> {
+    fn hook(
+        data: &mut HookApp,
+        source: &str,
+        _: &[Value],
+        _: exact_plan::TypesId,
+    ) -> Option<Result<Value, DataError>> {
         (source == "get").then(|| {
             *data.hook_calls.lock().unwrap() += 1;
             Ok(Value::str("hook"))
@@ -818,4 +823,311 @@ fn unreadable_module_settings_refused_at_runner_boot() {
         let k = Kernel::with_monospace();
         assert!(Runner::boot(p, App, k, Default::default(), "/").is_err());
     }
+}
+
+#[test]
+fn listed_permission_checks_state_after_input_without_tickets() {
+    let base = contract::compile("component App\n  mutation m as shape string\n  action run\n    send m = act()\n  view\n    text \"ok\"\n").unwrap();
+    let act_id = src_id(&base, "act");
+    let ty = base.sources[act_id.0 as usize].ty;
+    let perm = json!({
+        "origin": { "input": ["window"] },
+        "from": "act",
+        "permission": {
+            "name": "ax",
+            "initial": "prompt",
+            "targets": ["macos"],
+            "status": "axStatus",
+            "field": "state",
+            "denied": "NotAllowedError",
+            "whilePrompt": { "error": "NotAllowedError", "message": "requestAx first" }
+        }
+    });
+    let mut b = PlanBuilder::from_plan(base);
+    add_row(&mut b, act_id, "act", true, false, &perm.to_string());
+    let plan = b.finish().unwrap();
+
+    // Unbound macOS drive: input origin runs before permission; prompt/denied refuse without tickets.
+    let (mut r, calls) = boot_listed(plan.clone());
+    r.set_module_target("macos");
+    let no_input = under(&mut r, "app", |r| {
+        r.module_target(Target::Mutation(0), "act", &[], ty)
+    });
+    let Err(DataError::Failed(_, msg, code)) = no_input else {
+        panic!("expected person-required: {no_input:?}");
+    };
+    assert_eq!(code, "NotAllowedError");
+    assert!(msg.contains("person-required"), "{msg}");
+
+    let prompt = under(&mut r, "window", |r| {
+        r.module_target(Target::Mutation(0), "act", &[], ty)
+    });
+    let Err(DataError::Failed(_, msg, code)) = prompt else {
+        panic!("expected whilePrompt: {prompt:?}");
+    };
+    assert_eq!(code, "NotAllowedError");
+    assert!(msg.contains("requestAx first"), "{msg}");
+    assert!(r.device_holds().is_empty());
+
+    // Setting a preferred answer does not bypass a prompt or denied permission.
+    let _ = r.extension_agent_linked(r#"{"op":"prefer","extension":{"listed.act":"scripted"}}"#);
+    let still_prompt = under(&mut r, "window", |r| {
+        r.module_target(Target::Mutation(0), "act", &[], ty)
+    });
+    assert!(
+        matches!(still_prompt, Err(DataError::Failed(_, ref m, ref c)) if c == "NotAllowedError" && m.contains("requestAx first"))
+    );
+
+    let _ = r.extension_agent_linked(r#"{"op":"prefer","permission":{"ax":"denied"}}"#);
+    let denied = under(&mut r, "window", |r| {
+        r.module_target(Target::Mutation(0), "act", &[], ty)
+    });
+    assert!(
+        matches!(denied, Err(DataError::Failed(_, ref m, ref c)) if c == "NotAllowedError" && !m.contains("requestAx first"))
+    );
+
+    // Once granted, preferred answers without forwarding; clearing preferred on unbound fails NotSupportedError.
+    let _ = r.extension_agent_linked(r#"{"op":"prefer","permission":{"ax":"granted"}}"#);
+    let ok = under(&mut r, "window", |r| {
+        r.module_target(Target::Mutation(0), "act", &[], ty)
+    });
+    assert_eq!(ok.unwrap(), Answer::Now(Value::str("scripted")));
+
+    let _ = r.extension_agent_linked(r#"{"op":"prefer","extension":{"listed.act":"clear"}}"#);
+    let unbound = under(&mut r, "window", |r| {
+        r.module_target(Target::Mutation(0), "act", &[], ty)
+    });
+    assert!(
+        matches!(unbound, Err(DataError::Failed(_, ref m, ref c)) if c == "NotSupportedError" && m.contains("no implementation bound"))
+    );
+    assert_eq!(*calls.lock().unwrap(), 0);
+
+    // Bound Route::Real: without explicit prefer permission, initial prompt lets the platform decide;
+    // with preferred set, answers preferred and never forwards; with prefer permission denied, refuses.
+    let (mut bound, bound_calls) = boot_listed(plan.clone());
+    bound.set_module_target("macos");
+    bound.bind_extensions(&["listed"], &[]);
+    let forwarded = under(&mut bound, "window", |r| {
+        r.module_target(Target::Mutation(0), "act", &[], ty)
+    });
+    assert!(matches!(forwarded, Ok(Answer::Later(_))));
+    let _ =
+        bound.extension_agent_linked(r#"{"op":"prefer","extension":{"listed.act":"scripted"}}"#);
+    let scripted = under(&mut bound, "window", |r| {
+        r.module_target(Target::Mutation(0), "act", &[], ty)
+    });
+    assert_eq!(scripted.unwrap(), Answer::Now(Value::str("scripted")));
+    assert_eq!(*bound_calls.lock().unwrap(), 0);
+    let _ = bound.extension_agent_linked(r#"{"op":"prefer","permission":{"ax":"denied"}}"#);
+    let bound_denied = under(&mut bound, "window", |r| {
+        r.module_target(Target::Mutation(0), "act", &[], ty)
+    });
+    assert!(matches!(bound_denied, Err(DataError::Failed(_, _, ref c)) if c == "NotAllowedError"));
+
+    // Target filtering: on Windows, macOS-only permission is stripped and never blocks.
+    let (mut win, _) = boot_listed(plan);
+    win.set_module_target("windows");
+    let _ = win.extension_agent_linked(r#"{"op":"prefer","extension":{"listed.act":"win-hit"}}"#);
+    let win_ok = under(&mut win, "window", |r| {
+        r.module_target(Target::Mutation(0), "act", &[], ty)
+    });
+    assert_eq!(win_ok.unwrap(), Answer::Now(Value::str("win-hit")));
+}
+
+/// A runner-issued Contract module read (non-registration) keeps its ask's cause at
+/// `native_work` and is not re-admitted under `arriving_data_cause` when an unrelated
+/// tool request is in flight, while replays, forged bodies, and data-code calls still are.
+#[test]
+fn contract_module_read_keeps_ask_cause_when_tool_request_is_in_flight() {
+    struct WithTool;
+    impl DataSource for WithTool {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            Ok(Value::str("ok"))
+        }
+        fn answer(&mut self, _: &mut Store, name: &str, _: &[Value]) -> Result<Answer, DataError> {
+            if name == "slowTool" {
+                return Ok(Answer::Later(Request::native(b"{}".to_vec())));
+            }
+            Ok(Answer::Now(Value::str("ok")))
+        }
+        fn parse(
+            &mut self,
+            _: &mut Store,
+            _: &str,
+            _: &[Value],
+            _: Outcome,
+        ) -> Result<Answer, DataError> {
+            Ok(Answer::Now(Value::str("done")))
+        }
+    }
+
+    let src = "\
+component App
+  state open = false
+  resource r = readVal() when open as shape string else empty()
+  mutation m as shape string
+  action runTool
+    send m = slowTool()
+  action openRead
+    open = true
+  view
+    text r
+";
+    let base = contract::compile(src).unwrap();
+    let rid = src_id(&base, "readVal");
+    let mut b = PlanBuilder::from_plan(base);
+    b.module(
+        rid,
+        ("sensor", "@fixture/sensor"),
+        "readVal",
+        false,
+        false,
+        "never",
+        "",
+        r#"{"origin":{"none":["tool"]}}"#,
+    );
+    let mut r = Runner::boot(
+        b.finish().unwrap(),
+        WithTool,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let seen_origins: Arc<Mutex<Vec<String>>> = Default::default();
+    let seen = seen_origins.clone();
+    r.native_slot()
+        .host(Some(Arc::new(move |body, reply: Reply| {
+            let v: Json = serde_json::from_slice(&body).unwrap();
+            seen.lock()
+                .unwrap()
+                .push(v["origin"].as_str().unwrap_or("").to_owned());
+            reply.send(super::response(&json!("reading")));
+        })));
+    r.bind_extensions(&["sensor"], &[]);
+
+    // Put an unrelated tool request in flight so `arriving_data_cause` carries Tool.
+    r.act_from(CallOrigin::Tool, "runTool", vec![]).unwrap();
+    let tool_reqs = r.take_requests();
+    assert_eq!(tool_reqs.len(), 1);
+
+    // Ask the Contract module read as the person/app while the tool request stays in flight.
+    r.as_person(|r| r.act_named("openRead", vec![]).unwrap());
+    let read_reqs = r.take_requests();
+    assert_eq!(read_reqs.len(), 1);
+    let read_req = &read_reqs[0];
+    assert_eq!(read_req.request.mutation_ticket, Some(read_req.ticket));
+
+    // A forged call reusing the read's ticket with a different body is refused as data code.
+    let mut forged =
+        Request::native(br#"{"extension":"sensor","source":"readVal","args":{"x":1}}"#.to_vec());
+    forged.mutation_ticket = read_req.request.mutation_ticket;
+    let forged_ans = outcome(r.native_work(&forged));
+    assert_eq!(forged_ans["error"], "NotAllowedError");
+    assert_eq!(forged_ans["message"], "person-required");
+    assert!(seen_origins.lock().unwrap().is_empty());
+
+    // A data-code call (no ticket) while the tool request is in flight is refused.
+    let data_req =
+        Request::native(br#"{"extension":"sensor","source":"readVal","args":{}}"#.to_vec());
+    let data_ans = outcome(r.native_work(&data_req));
+    assert_eq!(data_ans["error"], "NotAllowedError");
+    assert_eq!(data_ans["message"], "person-required");
+    assert!(seen_origins.lock().unwrap().is_empty());
+
+    // Dispatching the runner-issued Contract read succeeds under its ask's app cause.
+    let ans = outcome(r.native_work(&read_req.request));
+    assert_eq!(ans, json!("reading"));
+    assert_eq!(*seen_origins.lock().unwrap(), vec!["app".to_owned()]);
+
+    // Replaying the same issued request a second time falls through to `arriving_data_cause`.
+    let replay = outcome(r.native_work(&read_req.request));
+    assert_eq!(replay["error"], "NotAllowedError");
+    assert_eq!(replay["message"], "person-required");
+    assert_eq!(seen_origins.lock().unwrap().len(), 1);
+
+    // Fulfilling both settles the resource and clears the tool cause for later data calls.
+    r.fulfill(read_req.ticket, super::response(&ans)).unwrap();
+    assert_eq!(r.resource("r"), Some(&Value::str("reading")));
+    r.fulfill(tool_reqs[0].ticket, super::response(&json!("done")))
+        .unwrap();
+    let after_tool = outcome(r.as_person(|r| r.native_work(&data_req)));
+    assert_eq!(after_tool, json!("reading"));
+}
+
+#[test]
+fn release_idle_preserves_exact_float_args_in_grouped_release() {
+    let src = "\
+shape Opts
+  threshold: number
+component App
+  state threshold = 0.10000000000000005
+  resource r = watchVal(Opts(threshold=threshold)) as shape string
+  action shift(next: number)
+    threshold = next
+  view
+    text r
+";
+    let base = contract::compile(src).unwrap();
+    let wid = src_id(&base, "watchVal");
+    let mut b = PlanBuilder::from_plan(base);
+    b.module(
+        wid,
+        ("sensor", "@fixture/sensor"),
+        "watchVal",
+        false,
+        true,
+        "never",
+        "",
+        "{}",
+    );
+    let mut r = Runner::boot(
+        b.finish().unwrap(),
+        App,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let seen_raw: Arc<Mutex<Vec<String>>> = Default::default();
+    let seen = seen_raw.clone();
+    r.native_slot()
+        .host_packages(Some(Arc::new(move |body, reply: Reply| {
+            seen.lock()
+                .unwrap()
+                .push(String::from_utf8(body).expect("UTF-8 envelope"));
+            reply.send(super::response(&json!("ok")));
+        })));
+    r.bind_extensions(&["sensor"], &[]);
+    assert!(r.apply_announced().1.is_none());
+
+    let drain = |r: &mut Runner<App>| {
+        for out in r.take_requests() {
+            let ans = outcome(r.native_work(&out.request));
+            r.fulfill(out.ticket, super::response(&ans)).unwrap();
+        }
+    };
+    drain(&mut r);
+    // Change threshold while the live source stays read so release_idle emits
+    // a grouped release envelope for the previous argument group.
+    r.act("shift", vec![Value::Number(0.5)]).unwrap();
+    drain(&mut r);
+
+    let envelopes = seen_raw.lock().unwrap().clone();
+    let release = envelopes
+        .iter()
+        .find(|body| body.contains("\"release\":\"watchVal\""))
+        .expect("grouped release envelope");
+    assert!(
+        release.contains("0.10000000000000005"),
+        "grouped release rounded float: {release}"
+    );
+    assert!(
+        !release.contains("0.10000000000000003"),
+        "grouped release lost float precision: {release}"
+    );
+    assert!(
+        !release.contains("\"after\""),
+        "grouped release must not carry cursor field: {release}"
+    );
 }

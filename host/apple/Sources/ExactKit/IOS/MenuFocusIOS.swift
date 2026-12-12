@@ -165,6 +165,9 @@ final class MenuButton: InvokerButton {
     var toggled: ((Bool) -> Void)?
     private(set) var isMenuOpen = false { didSet { notePresenting() } }
     private var menuConfiguration: UIContextMenuConfiguration? { didSet { notePresenting() } }
+    private(set) var presentationGeneration: UInt64 = 0
+    private var configurationPresentations = NSMapTable<UIContextMenuConfiguration, NSNumber>.weakToStrongObjects()
+    var activePresentation: KeptMenu.Presentation { .button(ObjectIdentifier(self), presentationGeneration) }
     private func notePresenting() { menus?.kept.notePullDown(self, presenting: isPresentingMenu) }
     /// Monotonic: set once UIKit asks this overlay for any menu callback or its popover is shown;
     /// never cleared for the life of the button, so only an untouched overlay at rest parks.
@@ -182,9 +185,11 @@ final class MenuButton: InvokerButton {
     func dismissMenu() {
         let wasOpen = isMenuOpen
         guard wasOpen || menuConfiguration != nil else { return }
+        let endedPresentation = activePresentation
         isMenuOpen = false
         if !wasOpen || window == nil {
             menuConfiguration = nil
+            menus?.kept.end(endedPresentation)
             releasePress()
             returnFill()
             if wasOpen { focus?.restore() }
@@ -195,8 +200,10 @@ final class MenuButton: InvokerButton {
     override func willMove(toWindow newWindow: UIWindow?) {
         if newWindow == nil {
             let wasOpen = isMenuOpen
+            let endedPresentation = activePresentation
             isMenuOpen = false
             menuConfiguration = nil
+            menus?.kept.end(endedPresentation)
             releasePress()
             if wasOpen { toggled?(false) }
             returnFill()
@@ -209,6 +216,8 @@ final class MenuButton: InvokerButton {
         markTouched()
         guard window != nil else { return nil }
         guard let configuration = super.contextMenuInteraction(interaction, configurationForMenuAtLocation: location) else { return nil }
+        presentationGeneration &+= 1
+        configurationPresentations.setObject(NSNumber(value: presentationGeneration), forKey: configuration)
         menuConfiguration = configuration
         return configuration
     }
@@ -283,11 +292,18 @@ final class MenuButton: InvokerButton {
     override func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration, animator: UIContextMenuInteractionAnimating?) {
         markTouched()
         super.contextMenuInteraction(interaction, willEndFor: configuration, animator: animator)
-        guard self.menuConfiguration === configuration else { return }
+        let endedToken = configurationPresentations.object(forKey: configuration)?.uint64Value ?? presentationGeneration
+        let endedPresentation = KeptMenu.Presentation.button(ObjectIdentifier(self), endedToken)
+        guard self.menuConfiguration === configuration else {
+            menus?.kept.end(endedPresentation)
+            return
+        }
         releasePress()
         if isMenuOpen { isMenuOpen = false; toggled?(false) }
         let ended: () -> Void = { [weak self] in
-            guard let self, self.menuConfiguration === configuration else { return }
+            guard let self else { return }
+            self.menus?.kept.end(endedPresentation)
+            guard self.menuConfiguration === configuration else { return }
             self.menuConfiguration = nil
             self.returnFill()
             self.focus?.restore()

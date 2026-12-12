@@ -29,7 +29,7 @@ impl Em<'_> {
                             let (_, region) = self.collection_region(i)?;
                             let subject = self.subject(region, scope, None)?;
                             let mut inner = scope.clone();
-                            inner.frames.push(self.each_frame());
+                            inner.frames.push(self.each_frame(exact_plan::RegionsId(region)));
                             let (key, _) = self.each_key(region, &inner)?;
                             let gate = panel.map_or(String::new(), |f| format!("{f}()&&"));
                             children.push(format!(
@@ -100,7 +100,7 @@ impl Em<'_> {
                     for (k, arm) in row.arms.iter().map(|a| a.0).enumerate() {
                         let mut inner = scope.clone();
                         inner.frames.push(match row.kind {
-                            RegionKind::Each => self.each_frame(),
+                            RegionKind::Each => self.each_frame(exact_plan::RegionsId(r)),
                             RegionKind::Match if k == 0 => Frame {
                                 bound: Some("b".into()),
                                 depth: arm_depth,

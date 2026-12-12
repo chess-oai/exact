@@ -92,8 +92,10 @@ impl<D: DataSource> Runner<D> {
             .map(|h| (h.token, h.hold))
             .collect();
         for (token, hold) in held {
-            self.retire_hold(hold);
             self.release(token, json!({ "error": "AbortError", "message": message }));
+            if !self.has_hold_waiter(hold) {
+                self.retire_hold(hold);
+            }
         }
     }
 
@@ -105,15 +107,26 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
-    pub(super) fn implementation_here(&self, row: &ModulesRow) -> bool {
-        let sub = self.substitute(row);
+    /// Whether `row`'s own implementation targets cover this target
+    /// (`implementationTargets` absent or listing it).
+    pub(super) fn implementation_targets_here(&self, row: &ModulesRow) -> bool {
         let target = self.host_target();
-        sub["implementationTargets"]
+        self.substitute(row)["implementationTargets"]
             .as_array()
             .is_none_or(|targets| targets.iter().any(|t| t == target))
-            && !sub["implementationOverrides"]
-                .as_array()
-                .is_some_and(|targets| targets.iter().any(|t| t == target))
+    }
+
+    /// Whether `app.json` overrides `row`'s implementation with another on
+    /// this target (`implementationOverrides`).
+    pub(super) fn implementation_overridden_here(&self, row: &ModulesRow) -> bool {
+        let target = self.host_target();
+        self.substitute(row)["implementationOverrides"]
+            .as_array()
+            .is_some_and(|targets| targets.iter().any(|t| t == target))
+    }
+
+    pub(super) fn implementation_here(&self, row: &ModulesRow) -> bool {
+        self.implementation_targets_here(row) && !self.implementation_overridden_here(row)
     }
 
     /// Whether an implementation answers `row` under the agent on `self.host_target()`
@@ -151,23 +164,27 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
-    /// Admission checks shared by dispatch and verify's unanswered-source check:
-    /// value grants, declared options, grant/origin/foreground rules, and member rules.
-    fn admit_gate(
+    /// Admission checks shared by dispatch, effects, and verify's unanswered-source check:
+    /// value grants, declared options (skipped when `skip_arg_checks` holds on a declared
+    /// unsupported answerless send), grant/origin/foreground rules, and member rules.
+    pub(super) fn admit_gate(
         &self,
         row: &ModulesRow,
         args: &Json,
         cause: Cause,
+        skip_arg_checks: bool,
     ) -> Result<(), (Json, String, bool)> {
         if let Err((code, why)) = self.value_grants(row, args) {
             return Err((json!({ "error": code, "message": why }), why, false));
         }
-        if let Some((err, why)) = self.undeclared_refusal(row, args) {
-            return Err((err, why, false));
-        }
-        if let Some(why) = self.registration_malformed(row, args) {
-            let err = json!({ "error": "TypeError", "message": why });
-            return Err((err, why.to_owned(), false));
+        if !skip_arg_checks {
+            if let Some((err, why)) = self.undeclared_refusal(row, args) {
+                return Err((err, why, false));
+            }
+            if let Some(why) = self.registration_malformed(row, args) {
+                let err = json!({ "error": "TypeError", "message": why });
+                return Err((err, why.to_owned(), false));
+            }
         }
         if let Err(why) = self.admit(row, args, cause) {
             let person = why.starts_with("person-required");
@@ -221,7 +238,7 @@ impl<D: DataSource> Runner<D> {
                 Ok(None) => return,
                 Ok(Some(grants)) => {
                     let prev = self.extensions.call_grants.replace(grants);
-                    let ok = self.admit_gate(row, args, cause).is_ok()
+                    let ok = self.admit_gate(row, args, cause, false).is_ok()
                         && matches!(self.agent_decide(row, send, args, asks), Decision::Forward);
                     self.extensions.call_grants = prev;
                     if !ok {
@@ -241,6 +258,33 @@ impl<D: DataSource> Runner<D> {
             Err(err) => Err(grant_err.unwrap_or(err)),
         };
         note(&mut self.data, outcome);
+    }
+
+    /// Refusals that run before `admit_gate` on every module call (reads, sends,
+    /// and effects): a member-only row called directly, or `"origin": "person"`
+    /// called outside the app (LLP 1133.010 D12).
+    pub(super) fn admit_prefix(&mut self, row: &ModulesRow, cause: Cause) -> Option<Json> {
+        let origin = cause.origin();
+        // A member is an option of its owner's call, never a call of its own.
+        if let Some(owner) = self.substitute(row)["memberOf"].as_str() {
+            let why = format!(
+                "{} is a member of {owner}: pass it to that call",
+                self.key(row)
+            );
+            return Some(json!({ "error": "NotSupportedError", "message": why }));
+        }
+        // Presence is not delegable (LLP 1133.010 D12): a person's check
+        // fails for a tool or a wake before anything is asked, in every state.
+        if self.substitute(row)["origin"] == "person" && origin != CallOrigin::App {
+            self.log(format!(
+                "{}: refused, person-required ({} origin)",
+                self.key(row),
+                origin.word()
+            ));
+            self.call_person_required();
+            return Some(json!({ "error": "PERMISSION_DENIED", "message": "person-required" }));
+        }
+        None
     }
 
     /// Admission (module doc) and then what answers: a refusal or the
@@ -272,36 +316,29 @@ impl<D: DataSource> Runner<D> {
         timeout: Option<f64>,
     ) -> Decision {
         let origin = cause.origin();
-        // A member is an option of its owner's call, never a call of its own.
-        if let Some(owner) = self.substitute(row)["memberOf"].as_str() {
-            let why = format!(
-                "{} is a member of {owner}: pass it to that call",
-                self.key(row)
-            );
-            return Decision::Now(json!({ "error": "NotSupportedError", "message": why }));
-        }
-        // Presence is not delegable (LLP 1133.010 D12): a person's check
-        // fails for a tool or a wake before anything is asked, in every state.
-        if self.substitute(row)["origin"] == "person" && origin != CallOrigin::App {
-            self.log(format!(
-                "{}: refused, person-required ({} origin)",
-                self.key(row),
-                origin.word()
-            ));
-            self.call_person_required();
-            return Decision::Now(
-                json!({ "error": "PERMISSION_DENIED", "message": "person-required" }),
-            );
+        if let Some(refused) = self.admit_prefix(row, cause) {
+            return Decision::Now(refused);
         }
         // A name whose grants are per argument asks permission only for an
         // argument it was given: `getUserMedia(audio=false)` asks for no
         // device, and its implementation refuses it at once (LLP 1133.009
-        // D3).
+        // D3). Object value-grant specs (`ceremony.rs`) are checked in
+        // `admit_gate` before permission prompts and do not suppress them.
         let asks = match &self.substitute(row)["nameGrants"] {
-            Json::Object(by_argument) => (by_argument.keys()).any(|a| given(args, a)),
+            Json::Object(by_argument) => {
+                let per_argument = by_argument.values().any(|spec| !spec.is_object());
+                !per_argument
+                    || by_argument.iter().any(|(a, spec)| {
+                        if spec.is_object() {
+                            self.value_grant_active(args, a, spec)
+                        } else {
+                            given(args, a)
+                        }
+                    })
+            }
             _ => true,
         };
-        let gate = self.admit_gate(row, args, cause);
+        let gate = self.admit_gate(row, args, cause, false);
         self.note_unanswered_module(row, send, args, cause, asks, &gate);
         if let Err((err, why, person)) = gate {
             self.log(format!("{}: refused, {why}", self.key(row)));
@@ -311,7 +348,7 @@ impl<D: DataSource> Runner<D> {
             return Decision::Now(err);
         }
         if let Some(kinds) = self.listed_kinds(row) {
-            return self.decide_listed(row, cause, kinds);
+            return self.decide_listed(row, args, cause, kinds);
         }
         if self.registers(row) && !self.registration_room(row, args) {
             self.log(format!(
@@ -670,9 +707,6 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn admit(&self, row: &ModulesRow, args: &Json, cause: Cause) -> Result<(), String> {
         let origin = cause.origin();
         let sub = self.substitute(row);
-        if sub["origin"] == "input" && (!cause.input_started() || self.page.hidden) {
-            return Err(format!("person-required ({} origin)", origin.word()));
-        }
         let grants = self.module_grants();
         let lines: Vec<&str> = (grants.lines())
             .filter_map(|l| l.split_whitespace().next())
@@ -777,6 +811,9 @@ impl<D: DataSource> Runner<D> {
                     })?;
                 }
             }
+        }
+        if sub["origin"] == "input" && (!cause.input_started() || self.page.hidden) {
+            return Err(format!("person-required ({} origin)", origin.word()));
         }
         let applies = sub["when"]
             .as_object()

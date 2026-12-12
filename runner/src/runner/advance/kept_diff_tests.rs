@@ -741,3 +741,125 @@ fn hold_armed_and_released_at_each_step_boundary_matches_unheld() {
         }
     }
 }
+
+/// When a timer beats an admitted POST (`timer_before_reply`),
+/// clearing `p.effects` must fold `admitted_effects()` into `p.replay_unsafe` so a
+/// subsequent overrun, `DeferredAtBake`, or landed fact read never replays the POST.
+#[test]
+fn timer_raced_post_preserves_replay_unsafe_across_overrun_and_landing() {
+    #[derive(Clone, Copy)]
+    enum AfterTimer {
+        Overrun,
+        Deferred,
+        LandWithFact,
+    }
+    struct RacedPost {
+        mode: AfterTimer,
+        posts: usize,
+    }
+    impl DataSource for RacedPost {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            self.posts += 1;
+            let mut req = Request::post_json("https://example.test/order", "{}");
+            req.wake_ms = Some(100);
+            Ok(Answer::Later(req))
+        }
+        fn timer_before_reply(
+            &mut self,
+            _: &Store,
+            _: crate::InFlight<'_>,
+            _: Option<u64>,
+        ) -> Option<(u64, Request)> {
+            Some((1, Request::get("https://example.test/timer-resume")))
+        }
+        fn parse(
+            &mut self,
+            store: &mut Store,
+            _: &str,
+            _: &[Value],
+            _: Outcome,
+        ) -> Result<Answer, DataError> {
+            match self.mode {
+                AfterTimer::Overrun => Err(DataError::Overrun("budget exceeded".into())),
+                AfterTimer::Deferred => Err(DataError::DeferredAtBake {
+                    message: "deferred".into(),
+                    warning: false,
+                    fact: false,
+                }),
+                AfterTimer::LandWithFact => {
+                    store.observe_fact();
+                    Ok(Answer::Now(Value::str("timed-out")))
+                }
+            }
+        }
+    }
+    let plan = contract::compile(
+        "component App\n  resource order = order() as shape string\n  view\n    text order\n",
+    )
+    .unwrap();
+    let run = |mode| {
+        let mut r = Runner::boot(
+            plan.clone(),
+            RacedPost { mode, posts: 0 },
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let reqs = r.take_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].request.method, "POST");
+        r.advance(200.0).unwrap();
+        let resumed = r.take_requests();
+        assert_eq!(
+            resumed.len(),
+            1,
+            "timer_before_reply must enqueue continuation"
+        );
+        let _ = r.fulfill(
+            resumed[0].ticket,
+            Outcome::Response(crate::Response {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            }),
+        );
+        r
+    };
+
+    let overrun = run(AfterTimer::Overrun);
+    assert!(
+        !overrun.pending().iter().any(|(n, _)| n == "order") && overrun.reask_due_ms().is_none(),
+        "overrun after timer-raced POST must not schedule re-ask wait: {:?}",
+        overrun.pending()
+    );
+    assert_eq!(overrun.data_ref().posts, 1);
+
+    let deferred = run(AfterTimer::Deferred);
+    assert!(
+        deferred
+            .failed_resources()
+            .iter()
+            .any(|(n, _)| *n == "order"),
+        "DeferredAtBake after timer-raced POST must fail instead of re-pending"
+    );
+    assert!(
+        !deferred
+            .document_checkpoint("/")
+            .pending
+            .iter()
+            .any(|n| n == "order"),
+        "DeferredAtBake after timer-raced POST must not enter checkpoint.pending: {:?}",
+        deferred.document_checkpoint("/")
+    );
+
+    let landed = run(AfterTimer::LandWithFact);
+    assert!(
+        landed.document_checkpoint("/").open.is_empty(),
+        "fact-reading landing after timer-raced POST must not enter checkpoint.open: {:?}",
+        landed.document_checkpoint("/")
+    );
+}

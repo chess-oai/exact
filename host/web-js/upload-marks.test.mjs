@@ -1,8 +1,9 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // LLP 1016.000 D10 on the JS target, as the runner keeps it: an upload is asked once for its arguments while the page
 // runs. The stand-in counts each upload it is sent, by `n`, and holds `n=2`'s until the test lets it answer.
@@ -63,11 +64,11 @@ export function answer(name: string, args: any[], store: Store): any {
     if (n === 5) { const k = ++fives; return fetch(${JSON.stringify(origin)} + '/plain?k=' + k).then(r => r.text()).then(t => t + ' ' + k); }
     // Outside the grants: refused before it goes out.
     if (n === 6) { const k = ++sixes; return fetch('https://elsewhere.example/up', { method: 'POST', body: 'x', exactUploadProgress: true,
-      exactStream: (e: any) => e.type + ' ' + k } as RequestInit); }
+      exactStream: (e: any) => e.type + ' ' + k }); }
     store.get('marks.token');
     // (12 asks what 2 asks: the same request)
     return fetch(${JSON.stringify(origin)} + '/up?n=' + (n % 10), { method: 'POST', body: 'x', exactUploadProgress: true,
-      exactStream: (e: any) => e.type === 'load' ? 'load ' + e.data + ' ask ' + args.join(' ') : e.type } as RequestInit);
+      exactStream: (e: any) => e.type === 'load' ? 'load ' + e.data + ' ask ' + args.join(' ') : e.type });
   }
   if (name === 'bad') {
     if (args[0]) throw Object.assign(new Error('refused'), { refuse: true });

@@ -39,7 +39,6 @@ public final class ExactView: NSView {
     @objc public func stopSpeaking(_ sender: Any?) { Self.speech.stopSpeaking(at: .immediate) }
     private static let speech = AVSpeechSynthesizer()
     private weak var hud: NSVisualEffectView?
-    private var lastSize = CGSize.zero
     private var lastScreen: CGSize?
     private var fitPending = false
     private var lastDisplayScale: CGFloat = 0
@@ -49,6 +48,73 @@ public final class ExactView: NSView {
     private var windowTitleVisibilityObservation: NSKeyValueObservation?
     private var geometryObservers: [NSObjectProtocol] = []
     private var insetsPending = false
+    /// The display mode every preferences word carries, `fullscreen` exactly when it is that mode (LLP 1039
+    /// D7): the window's as the runtime took it from `fit`, or, before a boot, as the boot is to take it.
+    package private(set) var published: UInt32 = 0
+    /// Between the window owner's `holdFullScreenTransition` calls the extent waits, and so does a
+    /// replacement (`ReplacementQueue`).
+    private(set) var transitionHeld = false
+    /// Recorded direction of an active full-screen transition (`true` entering, `false` exiting, `nil`
+    /// none/unspecified): AppKit can leave `.fullScreen` clear inside `windowWillEnterFullScreen`, so
+    /// `ExactWindowCommands` checks this before `styleMask`.
+    private(set) var fullScreenTransitionEntering: Bool? = nil
+    /// Advances at each full-screen transition edge so a held selected-plan reload knows whether a
+    /// transition crossed its wait (`Replacement.swift`).
+    private(set) var fullScreenTransitionEpoch: UInt64 = 0
+    /// Depth of synchronous view reparentings (`holdWindowReport`): suppresses transient window reports
+    /// without holding `ReplacementQueue`.
+    private var windowReportHoldDepth = 0
+    private var windowReportHeld: Bool { transitionHeld || windowReportHoldDepth > 0 }
+    /// The window's `.fullScreen`, read at mount and when a transition ends: the mask can be set from
+    /// `willEnterFullScreen`, so an overlay change alone keeps this reading (LLP 1039 D7).
+    private var windowFullscreen = false
+    /// The window's display mode: `fullscreen` in its full screen, `window-controls-overlay` under the owner's overlay, else `standalone`.
+    private var reading: UInt32 { windowFullscreen ? 2 : controlsOverlay ? 4 : 0 }
+    /// The runtime has yet to take the window's display mode, which goes with the next extent it takes.
+    var modePending: Bool { reading != published }
+
+    /// The window's delegate holds from `windowWillEnter/ExitFullScreen` to `windowDidEnter/Exit…` or
+    /// `windowDidFailTo…`, so the extent reaches the runtime with the display mode and `fullscreen`.
+    /// Only a delegate hears a failure: a window whose delegate does not call this holds nothing.
+    package func holdFullScreenTransition(_ held: Bool, entering: Bool? = nil) {
+        if held != transitionHeld { fullScreenTransitionEpoch &+= 1 }
+        transitionHeld = held
+        fullScreenTransitionEntering = held ? entering : nil
+        guard !held else { return }
+        if windowReportHoldDepth == 0 {
+            readingChanged(sampleWindow: true)
+            // Batches applied while held left the document to this commit (`Presenter.apply`); there may be none
+            if !session.presenter.applying, !session.presenter.viewport.hasCurrentDocumentFit { session.presenter.fitDocument() }
+        }
+        session.app.replacements.changed()
+    }
+
+    /// Hold window mode, extent and inset reports across a synchronous view reparenting (such as
+    /// `DocumentWindow.compose()`), then sample the window once after reattachment. A permanent detach
+    /// still samples `window == nil` on exit and reports `fullscreen = false`.
+    package func holdWindowReport<T>(_ body: () throws -> T) rethrows -> T {
+        windowReportHoldDepth += 1
+        defer {
+            windowReportHoldDepth -= 1
+            assert(windowReportHoldDepth >= 0, "unbalanced holdWindowReport")
+            if windowReportHoldDepth == 0, !transitionHeld {
+                readingChanged(sampleWindow: true)
+                if !session.booted, window != nil { fit() }
+                session.tellPreferences()
+                session.tellPage()
+            }
+        }
+        return try body()
+    }
+
+    /// The window's reading may have changed (at mount, `didEnter`/`didExitFullScreen`, the overlay, a
+    /// transition's end): `fit` tells it, or the boot to come takes it. All but the overlay read `.fullScreen` again.
+    private func readingChanged(sampleWindow: Bool = false) {
+        if windowReportHeld { return }
+        if sampleWindow { windowFullscreen = window?.styleMask.contains(.fullScreen) == true }
+        guard session.booted else { published = reading; return }
+        fit()
+    }
 
     private func scheduleInsets() {
         guard !insetsPending else { return }
@@ -71,6 +137,7 @@ public final class ExactView: NSView {
             view.postsBoundsChangedNotifications = true
             for name in [NSView.frameDidChangeNotification, NSView.boundsDidChangeNotification] {
                 geometryObservers.append(NotificationCenter.default.addObserver(forName: name, object: view, queue: .main) { [weak self] _ in
+                    self?.session.presenter.titleBarRegions.sync()
                     self?.scheduleInsets()
                 })
             }
@@ -137,7 +204,7 @@ public final class ExactView: NSView {
     /// title bar (LLP 1039 D8): the title-bar area is beside the traffic
     /// lights in its band, and the display mode is that overlay.
     public var controlsOverlay = false {
-        didSet { if controlsOverlay != oldValue { session.tellPreferences() } }
+        didSet { if controlsOverlay != oldValue { readingChanged() } }
     }
     public var hasWindowToolbar: Bool {
         guard let toolbar = session.presenter.toolbar.toolbar else { return false }
@@ -177,10 +244,12 @@ public final class ExactView: NSView {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 MainActor.assumeIsolated {
                     guard let self, note.object == nil || note.object as AnyObject? === self.window || note.object is NSApplication else { return }
-                    self.session.tellPreferences()
+                    let fullScreen = note.name == NSWindow.didEnterFullScreenNotification || note.name == NSWindow.didExitFullScreenNotification
+                    if fullScreen { self.readingChanged(sampleWindow: true) } else { self.session.tellPreferences() }
                     self.session.rasters?.displayChanged()
-                    // The title bar leaves the window in full screen and comes back after it.
-                    if note.name == NSWindow.didEnterFullScreenNotification || note.name == NSWindow.didExitFullScreenNotification { self.syncInsets() }
+                    // The title bar leaves the window in full screen and comes back after it; a booted
+                    // view already delivered insets and chrome in `readingChanged` -> `fit()`.
+                    if fullScreen, !self.session.booted { self.syncInsets() }
                 }
             }
         }
@@ -247,6 +316,7 @@ public final class ExactView: NSView {
         session.presenter.menus.reset()
         session.presenter.dialogs.reset()
         session.presenter.toolbar.detach()
+        session.presenter.titleBarRegions.reset()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -270,10 +340,11 @@ public final class ExactView: NSView {
     }
 
     /// Boot at the first real size (an embedder's view), else resize; the
-    /// insets follow. Owed while a restart holds the runtime, the last-told
-    /// size untouched: ResetGate replays it after the batch.
+    /// insets go in the same commit and chrome follows. Owed while a restart
+    /// holds the runtime, the last-told size untouched: ResetGate replays it
+    /// after the batch. Owed too while a full-screen transition or reparenting holds reports.
     package func fit() {
-        if session.runtime.holds("resize(width:height:)") { return }
+        if windowReportHeld || session.runtime.holds("resize(width:height:)") { return }
         if Owner.shared.isServingMain {
             if !fitPending {
                 fitPending = true
@@ -290,7 +361,11 @@ public final class ExactView: NSView {
         session.presenter.dialogs.layout()
         session.presenter.menus.layout()
         let size = session.presenter.viewportSize
-        guard size.width > 0, size.height > 0 else { return }
+        // A collapsed view keeps the extent the runtime has: its window's reading and insets go alone
+        guard size.width > 0, size.height > 0 else {
+            if tell(Runtime.ViewChange()) != .refused { syncChrome() }
+            return
+        }
         let scale = session.devicePixelScale
         session.rasters?.fit(size: size, scale: scale)
         if scale != lastDisplayScale {
@@ -305,28 +380,107 @@ public final class ExactView: NSView {
             // A refused boot is terminal (LLP 1031 D8): the session says why
             // in `bootError`, and a layout does not ask again.
             if case .failed = session.state { return }
+            // Prime the resolved window span before boot so viewport units and
+            // `exactViewport()` see `windowSpan` on the first batch.
+            let bootScreen = resolvedScreen(for: size)
+            let primed = session.primeView(Runtime.ViewChange(screen: .some(bootScreen)),
+                                           fold: session.presenter.fold, displayScale: Double(scale))
             // An embedder's view boots the session at its first real size;
             // the standalone adapter booted it before the window showed.
-            lastSize = size
             session.boot(size: size)
             guard session.booted else { return }
+            if primed { lastScreen = bootScreen }
         }
         var change = Runtime.ViewChange()
-        // The span's width counts once it is laid out in this view's window
-        let span = windowSpan.flatMap { $0.window != nil && $0.window === window && $0.bounds.width > 0 ? $0.bounds.width / session.presenter.viewport.magnification : nil }
-        let screen = CGSize(width: span ?? size.width, height: size.height)
+        let screen = resolvedScreen(for: size)
         if screen != lastScreen {
-            lastScreen = screen
             change.screen = .some(screen)
         }
-        let resized = size != lastSize
+        let resized = size != session.committedViewportSize
         if resized {
-            lastSize = size
             change.size = size
         }
-        session.view(change)
-        if resized { session.natives.scopesChanged() }
-        syncInsets()
+        let outcome = tell(change, screen: screen)
+        if outcome == .accepted, resized { session.natives.scopesChanged() }
+        if outcome != .refused { syncChrome() }
+    }
+
+    /// Route `ExactSession.resize(_:)` through the view's combined size, window span, safe-area inset
+    /// and display-mode report so a pending or refused full-screen transition preserves all of them.
+    package func resize(to size: CGSize) {
+        if windowReportHeld || session.runtime.holds("resize(width:height:)") { return }
+        var change = Runtime.ViewChange()
+        var screen: CGSize?
+        if size.width > 0, size.height > 0 {
+            let nextScreen = resolvedScreen(for: size)
+            screen = nextScreen
+            if nextScreen != lastScreen { change.screen = .some(nextScreen) }
+        }
+        let resized = size != session.committedViewportSize
+        if resized || !(size.width > 0 && size.height > 0) {
+            change.size = size
+        }
+        let outcome = tell(change, screen: screen)
+        if outcome == .accepted, resized { session.natives.scopesChanged() }
+        if outcome != .refused { syncChrome() }
+    }
+
+    private var cssZoom: CGFloat { session.presenter.viewport.magnification }
+
+    private func resolvedScreen(for size: CGSize) -> CGSize {
+        // The span's width counts once it is laid out in this view's window.
+        let span = windowSpan.flatMap { $0.window != nil && $0.window === window && $0.bounds.width > 0 ? $0.bounds.width / cssZoom : nil }
+        return CGSize(width: span ?? size.width, height: size.height)
+    }
+
+    private func safeInsets() -> NSEdgeInsets {
+        // In CSS px: the view's points over the page zoom, as a browser's `env()` lengths are.
+        let zoom = cssZoom
+        let safe = (viewportFit == "cover" || fullSizeContent == true) ? safeAreaInsets : NSEdgeInsetsZero
+        return NSEdgeInsets(top: safe.top / zoom, left: safe.left / zoom, bottom: safe.bottom / zoom, right: safe.right / zoom)
+    }
+
+    private static func insetsEqual(_ a: NSEdgeInsets, _ b: NSEdgeInsets) -> Bool {
+        a.top == b.top && a.left == b.left && a.bottom == b.bottom && a.right == b.right
+    }
+
+    private enum TellOutcome { case unchanged, accepted, refused }
+
+    /// `change`, with changed safe-area insets, layout regions and the window's mode when owed: the
+    /// runtime commits extent, insets and mode in one, keeps what it has, or refuses them together
+    /// (LLP 1039 D7, D9). Cached presenter/view state advances only when the runtime takes the call.
+    @discardableResult
+    private func tell(_ change: Runtime.ViewChange, screen: CGSize? = nil) -> TellOutcome {
+        guard session.booted else { return .unchanged }
+        var change = change
+        let nextInsets = safeInsets()
+        if !Self.insetsEqual(nextInsets, session.presenter.insets) {
+            change.insets = (nextInsets.top, nextInsets.right, nextInsets.bottom, nextInsets.left)
+        }
+        let zoom = cssZoom
+        let nextRegions = LayoutRegionsMac.insets(of: self).map { $0 / zoom }
+        if !regionsTold || nextRegions != session.presenter.regions {
+            change.regions = .some(nextRegions)
+        }
+        let next = reading
+        let owed = next != published
+        if owed {
+            let held = published
+            published = next // what the word is made from, until the runtime takes it
+            change.windowMode = session.preferenceBits()
+            published = held
+        }
+        guard !change.isEmpty else { return .unchanged }
+        var outcome = TellOutcome.refused
+        session.view(change) { taken in
+            outcome = taken ? .accepted : .refused
+            guard taken else { return }
+            if let screen, change.screen != nil { self.lastScreen = screen }
+            if change.insets != nil { self.session.presenter.insets = nextInsets }
+            if change.regions != nil { self.regionsTold = true; self.session.presenter.regions = nextRegions }
+            if owed { self.published = next }
+        }
+        return outcome
     }
 
     public override func viewDidChangeBackingProperties() {
@@ -340,12 +494,12 @@ public final class ExactView: NSView {
     /// CSS px, its device pixels another scale, and its insets other lengths.
     func zoomChanged() {
         fit()
-        syncInsets()
+        if !session.booted { syncInsets() }
         session.presenter.svg?.rescale(clock: session.clock)
     }
 
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow !== window { session.natives.windowLeaving(window); rootEdits.leave(window) }   // its window hatch ends while the window is there
+        if newWindow !== window { session.natives.windowLeaving(window); rootEdits.leave(window); session.presenter.titleBarRegions.windowLeaving(window) }   // its window hatch ends while the window is there
         if newWindow !== window { session.presenter.releaseEarlyPress(nil) } // its monitor goes, which would release it (LLP 1005)
         super.viewWillMove(toWindow: newWindow)
     }
@@ -378,8 +532,13 @@ public final class ExactView: NSView {
         }
         session.natives.scopesChanged()
         if window == nil { session.presenter.menus.reset(); session.presenter.dialogs.reset(); FileDrag.left(session.presenter) }
-        session.tellPreferences()
-        session.tellPage() // `hasFocus` is this window's
+        if !windowReportHeld {
+            session.tellPreferences()
+            readingChanged(sampleWindow: true)
+        }
+        if windowReportHoldDepth == 0 {
+            session.tellPage() // `hasFocus` is this window's
+        }
         session.rasters?.setPaused(window == nil)
         session.canvases.refreshLifecycle()
         if session.presenter.toolbar.window !== window { session.presenter.toolbar.detach() }
@@ -389,12 +548,24 @@ public final class ExactView: NSView {
         if window != nil {
             // Text editors can consume control chords before the responder chain.
             // Route declared commands first, scoped to this session's focused view.
-            shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .rightMouseUp, .otherMouseUp]) { [weak self] event in
+            shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .rightMouseUp, .rightMouseDragged, .otherMouseDown, .otherMouseUp, .otherMouseDragged, .mouseMoved, .scrollWheel, .magnify]) { [weak self] event in
                 guard let self else { return event }
                 #if EXACT_INSPECT
                 // Inspect mode's monitor has every event (InspectMac.swift): none is the app's.
                 if Inspect.on || InspectHost.draining { return event }
                 #endif
+                // A `focusout` a blur still owes, in any session (another's monitor may take the event
+                // first), goes before anything hears this event (`FocusEvents.deliverOwed`), and so does
+                // one a `focusout` handler's own blur owes; a few rounds, should a handler always blur.
+                var rounds = 0
+                while FocusEvents.owing > 0, rounds < 3 {
+                    rounds += 1
+                    for session in ExactApp.shared.sessions { session.presenter.focusEvents.deliverOwed() }
+                }
+                switch event.type {
+                case .otherMouseDown, .mouseMoved, .scrollWheel, .magnify: return event
+                default: break
+                }
                 // An early press in an editor no tracking took is released at its up, wherever it goes;
                 // its up while its down still bubbles waits for the down (LLP 1005).
                 if event.type == .leftMouseUp, self.session.presenter.releaseEarlyPress(event) { return nil }
@@ -409,11 +580,18 @@ public final class ExactView: NSView {
                         presenter.flushDeferredBlurs(in: win)
                     }
                 }
-                // AppKit can route an up to no view after the pressed subtree leaves its window
-                // (an early press still bubbling is released when it has bubbled).
-                if [.leftMouseUp, .rightMouseUp, .otherMouseUp].contains(event.type), self.session.presenter.mouseChain.early == nil,
-                   let source = self.session.presenter.pointerSource, source.window == nil {
-                    source.pointerReleased(event)
+                // AppKit routes drags and ups to no view once the pressed view (or an ancestor of it)
+                // leaves its window or hides (`display: none`); forward matching-button events here.
+                if self.session.presenter.mouseChain.early == nil, self.session.presenter.mouseChain.tracked == nil,
+                   let source = self.session.presenter.pointerSource,
+                   source.window == nil || source.isHiddenOrHasHiddenAncestor {
+                    if [.leftMouseDragged, .rightMouseDragged, .otherMouseDragged].contains(event.type),
+                       self.session.presenter.mouseChain.matchesHeldDrag(event) {
+                        source.pointerDragged(event)
+                    } else if [.leftMouseUp, .rightMouseUp, .otherMouseUp].contains(event.type),
+                              self.session.presenter.mouseChain.matchesHeldUp(event) {
+                        source.pointerReleased(event)
+                    }
                 }
                 guard self.session.presenter.hosts(event.window) else { return event }
                 // The reader's press in a list, before any handler here can make a request in answer.
@@ -470,41 +648,43 @@ public final class ExactView: NSView {
         // In a window's sidebar pane, or out of it: the sidebar stands for
         // the tablist only while it is in a window (SidebarMac.swift).
         session.presenter.sidebar.sync()
+        session.presenter.titleBarRegions.sync()
     }
 
     /// The insets the kernel gets: under `viewport-fit=cover` the view's own
     /// safe area (the titlebar, when the window's content includes it);
     /// zero otherwise. Then AppKit's layout regions (LLP 1123 D10) and the
-    /// title-bar area beside the window's controls.
+    /// title-bar area beside the window's controls. Held during a full-screen
+    /// transition or reparenting so insets reach the runtime with the new mode.
     public func syncInsets() {
-        if session.runtime.holds("insets(top:right:bottom:left:)") { return } // (owed, as `fit`: ResetGate)
+        if windowReportHeld || session.runtime.holds("insets(top:right:bottom:left:)") { return } // (owed, as `fit`: ResetGate)
         if session.presenter.deferGeometry({ [weak self] in self?.fit() }) { return }
-        // In CSS px: the view's points over the page zoom, as a browser's `env()` lengths are.
-        let zoom = session.presenter.viewport.magnification
-        func css(_ points: CGFloat) -> CGFloat { points / zoom }
-        let safe = (viewportFit == "cover" || fullSizeContent == true) ? safeAreaInsets : NSEdgeInsetsZero
-        let next = NSEdgeInsets(top: css(safe.top), left: css(safe.left), bottom: css(safe.bottom), right: css(safe.right))
-        let prev = session.presenter.insets
-        if next.top != prev.top || next.left != prev.left || next.bottom != prev.bottom || next.right != prev.right {
-            session.presenter.insets = next
-            session.insets(top: next.top, right: next.right, bottom: next.bottom, left: next.left)
+        if session.booted {
+            let size = session.presenter.viewportSize
+            if modePending || (size.width > 0 && size.height > 0 && (size != session.committedViewportSize || resolvedScreen(for: size) != lastScreen)) {
+                fit()
+                return
+            }
+            if tell(Runtime.ViewChange()) == .refused { return }
         }
+        syncChrome()
+    }
+
+    private func syncChrome() {
         session.presenter.insetScrollersFromChrome()
         session.presenter.ownerTerms.rewriteAll()
         session.presenter.toolbar.fitListSeparator()
+        session.presenter.titleBarRegions.sync()
         guard session.booted else { return }
         session.presenter.blocks.publishSession()
-        let regions = LayoutRegionsMac.insets(of: self).map(css)
-        if !regionsTold || regions != session.presenter.regions {
-            regionsTold = true
-            session.presenter.regions = regions
-            session.regions(regions)
-        }
-        let area = TitleBarAreaMac.rect(of: self, cover: underlapsChrome, overlay: controlsOverlay)?.map(css)
+        guard !windowReportHeld, !modePending else { return }
+        let zoom = cssZoom
+        let area = TitleBarAreaMac.rect(of: self, cover: underlapsChrome, overlay: controlsOverlay)?.map { $0 / zoom }
         if !titlebarTold || area != session.presenter.titlebarArea {
-            titlebarTold = true
-            session.presenter.titlebarArea = area
-            session.titlebarArea(area)
+            if session.reportTitlebarArea(area) {
+                titlebarTold = true
+                session.presenter.titlebarArea = area
+            }
         }
     }
     /// Whether the runner has the layout regions (LLP 1123 D10) and the title-bar area.
@@ -517,7 +697,11 @@ public final class ExactView: NSView {
     func rebooted() {
         lastScreen = nil
         let i = session.presenter.insets
-        if i.top != 0 || i.left != 0 || i.bottom != 0 || i.right != 0 { session.insets(top: i.top, right: i.right, bottom: i.bottom, left: i.left) }
+        if i.top != 0 || i.left != 0 || i.bottom != 0 || i.right != 0 {
+            if !session.reportInsets(top: i.top, right: i.right, bottom: i.bottom, left: i.left) {
+                session.presenter.insets = NSEdgeInsetsZero
+            }
+        }
         regionsTold = false; titlebarTold = false  // the next fit tells the new runner
         session.segments(session.presenter.fold)
         viewDidChangeEffectiveAppearance()

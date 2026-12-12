@@ -12,7 +12,10 @@ pub(crate) fn fetch(
     let ticket = ticket
         .parse::<u64>()
         .map_err(|_| "fetch: a ticket that is not a number")?;
-    let request = wire::request_from_json(wire, body).map_err(|e| format!("fetch: {e}"))?;
+    let (request, same) = wire::request_from_json(wire, body).map_err(|e| format!("fetch: {e}"))?;
+    if let Some(r) = state.render.as_ref().filter(|_| same) {
+        r.same_origin_fetches.lock().unwrap().insert(ticket);
+    }
     state.requests.push((ticket, request));
     Ok(None)
 }
@@ -116,12 +119,9 @@ pub(crate) unsafe extern "C" fn host_door(
                 // A native executor can always link a module; no read.
                 Ok(Some("native".into()))
             } else if a == "available" {
-                // Only a linked, configured module: `native.available` is false
-                // at bake, in agent mode, and when the app links none. Whether
-                // there is one is the device's fact, not the build's: an answer
-                // that asks is not compiled, and the host asks it again.
+                // Only a linked, configured module: false at bake, validation, agent, or unlinked.
                 if let Some(store) = state.store {
-                    (*store).observe_external_read();
+                    (*store).observe_fact();
                 }
                 Ok((state.native.is_some() || state.hosted).then(|| "native".into()))
             } else if a == "watch" {
@@ -158,10 +158,9 @@ pub(crate) unsafe extern "C" fn host_door(
                 }
                 // A synchronous package read belongs to the host, even when
                 // the app has a native data module of its own.
-                let extension = state.hosted_call.is_some()
-                    && serde_json::from_str::<serde_json::Value>(&b)
-                        .ok()
-                        .is_some_and(|v| exact_runner::Native::sync_form(&v).is_some());
+                let parsed = serde_json::from_str::<serde_json::Value>(&b).ok();
+                let sync_form = parsed.as_ref().and_then(exact_runner::Native::sync_form);
+                let extension = state.hosted_call.is_some() && sync_form.is_some();
                 let deferring = state.deferring();
                 match (&mut state.native, state.store) {
                     // Bake and candidate validation link no live app module:
@@ -169,10 +168,40 @@ pub(crate) unsafe extern "C" fn host_door(
                     // validation defers the resource until live activation
                     // adopts the module (LLP 1067 D4, #2470).
                     _ if deferring => Err("bake".into()),
-                    (_, Some(_)) if extension => {
-                        let call = state.hosted_call.as_ref().expect("checked above");
-                        call(b.as_bytes())
-                            .map(|reply| Some(String::from_utf8_lossy(&reply).into_owned()))
+                    (_, Some(store)) if extension => {
+                        // A clipboard write-order reservation checks origin and any resolved
+                        // `app:/` read paths before taking an Android sequence ticket, so a
+                        // tool, wake, or ungranted-path call never supersedes an admitted write
+                        // (LLP 1133.006 D2). Refused calls skip reservation and fall through to
+                        // normal runner admission for the exact error and journal entry.
+                        let skip = sync_form == Some(("clipboard", "writeOrder")) && {
+                            let args = parsed.as_ref().map(|v| &v["args"]);
+                            let checking = args
+                                .and_then(|a| a["order"].as_str())
+                                .is_some_and(|o| !o.is_empty());
+                            !checking && {
+                                let denied_path = args
+                                    .and_then(|a| a["paths"].as_array())
+                                    .is_some_and(|paths| {
+                                        paths.iter().any(|p| {
+                                            p.as_str().is_none_or(|path| {
+                                                !super::storage::admit_app_read(
+                                                    &state.io_grants,
+                                                    path,
+                                                )
+                                            })
+                                        })
+                                    });
+                                !(*store).app_origin() || denied_path
+                            }
+                        };
+                        if skip {
+                            Ok(Some(r#"{"skip":true}"#.into()))
+                        } else {
+                            let call = state.hosted_call.as_ref().expect("checked above");
+                            call(b.as_bytes())
+                                .map(|reply| Some(String::from_utf8_lossy(&reply).into_owned()))
+                        }
                     }
                     (Some(module), Some(_)) => exact_js_value::json::parse(b.as_bytes())
                         .map(serde_json::Value::from)
@@ -243,23 +272,32 @@ pub(crate) unsafe extern "C" fn host_door(
         // Whether this is a bake: the prelude marks a stream's refused
         // options there, as storage's refusal is (LLP 1016.000 D11).
         12 if a == "bake" => Ok(state.baking.then(|| "1".into())),
-        12 if a == "host" => {
-            if let Some(store) = state.store {
-                (*store).observe_external_read();
+        12 if a == "host" || a == "process" => {
+            if let Some(s) = state
+                .store
+                .filter(|_| a == "process" || state.render.is_none() || state.deferring())
+            {
+                (*s).observe_fact();
             }
-            Ok((state.store.is_some() && !state.deferring()).then(|| "native".into()))
+            let live = state.store.is_some() && !state.deferring();
+            Ok(live.then(|| match (a.as_ref(), state.render.is_some()) {
+                ("host", true) => "web".into(),
+                ("host", false) => "native".into(),
+                (_, true) => "render".into(),
+                (_, false) => exact_data::crypto::process_id(state.agent_seed),
+            }))
         }
-        12 if a == "process" => {
-            if let Some(store) = state.store {
-                (*store).observe_external_read();
+        12 if a == "render-origin" => Ok(state.render.as_ref().map(|r| {
+            if let Some(s) = state.store.filter(|_| b == "1") {
+                (*s).observe_fact();
             }
-            Ok((state.store.is_some() && !state.deferring())
-                .then(|| exact_data::crypto::process_id(state.agent_seed)))
-        }
+            r.origin.clone().unwrap_or_default()
+        })),
+        12 if a == "render-base" => Ok(state.render.as_ref().and_then(|r| r.url.clone())),
         // A render's default locale (`render_web`), which the prelude gives a
         // formatter that names none; elsewhere none, and the engine's own is
         // the platform's.
-        12 if a == "locale" => Ok(state.render.then(|| {
+        12 if a == "locale" => Ok(state.render.is_some().then(|| {
             if state.language.is_empty() {
                 "en-US".into()
             } else {

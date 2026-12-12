@@ -22,8 +22,8 @@ final class MarkdownHost: MarkdownCapability {
         MarkupRuns.editor(source, base: base, atoms: atoms, width: width, reveal: reveal, font: font)
     }
     func editor() -> MarkdownEditing { MarkupEditor() }
-    func plain(_ source: String, range: NSRange?, atoms: String, faces: String, spoken: Bool) -> String? {
-        MarkupCommands.plain(source, atoms: AtomHandle.of(MarkdownAtoms(kinds: atoms, faces: faces)), range: range, spoken: spoken)
+    func plain(_ source: String, range: NSRange?, atoms: String, faces: String, plain: Bool, spoken: Bool) -> String? {
+        MarkupCommands.plain(source, atoms: AtomHandle.of(MarkdownAtoms(kinds: atoms, faces: faces, plain: plain)), range: range, spoken: spoken)
     }
     func format(_ node: NodeView, command: String, argument: String, selection: NSRange?) -> Bool {
         node.markdownFormat(command, argument: argument, selection: selection)

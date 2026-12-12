@@ -1,0 +1,16 @@
+component PressSheet
+  state px = 320
+  state releases = 0
+  state opened = -1
+  action snap(height: number, velocity: number)
+    px = height < 400 ? 320 : 480
+    releases = releases + 1
+  action open(n: number)
+    opened = n
+  view
+    column height="100%" position="relative"
+      column id="sheet" testId="sheet" position="absolute" bottom=0 left=0 right=0 height=px min-height=160 max-height=480 box-sizing="border-box" transition="height -exact-spring(300,30,1)"
+        list testId="port" heightDragFor="sheet" heightrelease=snap flex=1 min-height=0
+          for n in range(24) key=n
+            row press=open(n) height=50 testId=`row-${n}`
+              text `Row ${n}`

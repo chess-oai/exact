@@ -1,17 +1,22 @@
 // LLP 1116.003 D2.1: workout-log's inline set form at the foot of a tab's
 // grouped list — number fields with their Add button below them, a second
-// exercise's form under the first. Focused, a field and its Add button stay
-// above the keyboard, the floating tab bar under it, and Return with
-// `enterkeyhint="next"` moves on to the next field and shows it likewise
-// (KeyboardFormIOSTests). The other tab's empty state gives way in place to
-// a grouped list, as workout-log's active workout did (LLP 1116.003 D2.2).
+// exercise's form under the first. Focused, a field's row stays above the
+// keyboard and the Add button stays under the keys, as in UIKit's list, the
+// floating tab bar under them too, and Return with `enterkeyhint="next"` moves
+// on to the next field and shows it likewise (KeyboardFormIOSTests). Reps' row
+// grows a hint as it is typed into. The other tab's empty state gives way in
+// place to a grouped list, as workout-log's active workout did (LLP 1116.003
+// D2.2).
 // A third tab is a form in a scroll under an absolute bar pinned to the
 // bottom (book-club's Add button, LLP 1116.008 D8): the focused field, the
-// last of the form, is shown above the bar, not under it.
+// last of the form, is shown above the bar, not under it. A fourth tab has
+// the Landmarks collection editor's shape: headed fields in one page column
+// taller than the space above the keys.
 routes nav
   tab log "/"
   tab other "/other"
   tab pinned "/pinned"
+  tab editor "/editor"
 
 component KeyboardForm
   state reps = ""
@@ -21,6 +26,9 @@ component KeyboardForm
   state added = 0
   state author = ""
   state memo = ""
+  state title = "Towering Peaks"
+  state description = "Gorgeous mountain peaks!"
+  state notes = ""
   action pick(name: string)
     nav = select(nav, name)
   action editReps(v: string)
@@ -37,6 +45,12 @@ component KeyboardForm
     author = v
   action editMemo(v: string)
     memo = v
+  action editTitle(v: string)
+    title = v
+  action editDescription(v: string)
+    description = v
+  action editNotes(v: string)
+    notes = v
   view
     main navigationKey=`${top(nav).id}` testId="app" width="100%" height="100%" display="flex" flex-direction="column"
       column flex=1 min-height=0 position="relative"
@@ -45,7 +59,7 @@ component KeyboardForm
             for e in t.stack key=e.id
               column navigationKey=`${e.id}` navigationScroll=`content-${e.id}` testId=`route-${e.name}` position="absolute" inset=0 display="flex" flex-direction="column"
                 header display="flex" align-items="center" padding="8px 16px"
-                  text (e.name == "log" ? "Workout" : e.name == "pinned" ? "Pinned" : "Other") role="heading" aria-level=1
+                  text (e.name == "log" ? "Workout" : e.name == "pinned" ? "Pinned" : e.name == "editor" ? "Editor" : "Other") role="heading" aria-level=1
                 if e.name == "log"
                   list id=`content-${e.id}` appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="form-list"
                     section
@@ -66,10 +80,15 @@ component KeyboardForm
                         text "Squat"
                       row
                         text "8 × 150 lb"
-                      row
+                      // Typed into, the row grows a line above its field and one under it, in its own cell
+                      row flex-wrap="wrap"
+                        if reps != ""
+                          text "Rest 90 seconds between sets." width="100%" testId="reps-hint"
                         text "Reps"
                         input appearance="none" value=reps input=editReps inputmode="numeric" placeholder="8"
                           aria-label="Reps" enterkeyhint="next" text-align="end" testId="reps" flex=1 min-width=0
+                        if reps != ""
+                          text "Log each set as you finish it." width="100%"
                       row
                         text "Weight (lb)"
                         input appearance="none" value=weight input=editWeight inputmode="decimal" placeholder="150"
@@ -114,6 +133,17 @@ component KeyboardForm
                   row padding=16 position="absolute" bottom=0 left=0 right=0 background-color="-exact-secondary-background" testId="pinned-bar"
                     button press=add flex=1 testId="pinned-add"
                       text "Add to shelf"
+                else if e.name == "editor"
+                  scroll id=`content-${e.id}` flex=1 min-height=0 testId="editor-scroll"
+                    column padding-left=26 padding-right=26 padding-bottom=26 gap=8
+                      text "Title" font="-exact-title2" padding-top=16 testId="editor-title-heading"
+                      input value=title input=editTitle aria-label="Name" placeholder="Name" padding=16 testId="editor-title"
+                      text "Description" font="-exact-title2" padding-top=16
+                      textarea value=description input=editDescription aria-label="Description" height=72 padding="24px 21px"
+                        testId="editor-description"
+                      input value=notes input=editNotes aria-label="Notes" placeholder="Notes" padding=16 testId="editor-notes"
+                      text "Landmarks" font="-exact-title2" padding-top=16
+                      column height=900
                 else if added == 0
                   scroll id=`content-${e.id}` flex=1 min-height=0
                     button press=add testId="fill"
@@ -133,3 +163,6 @@ component KeyboardForm
         button role="tab" aria-controls="panel-pinned" aria-selected=(nav.tab == "pinned") press=pick("pinned") testId="tab-pinned" flex=1
           image "symbol:add"
           text "Pinned"
+        button role="tab" aria-controls="panel-editor" aria-selected=(nav.tab == "editor") press=pick("editor") testId="tab-editor" flex=1
+          image "symbol:add"
+          text "Editor"

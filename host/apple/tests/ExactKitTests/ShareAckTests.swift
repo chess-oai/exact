@@ -278,7 +278,7 @@ final class ShareAckTests: XCTestCase {
         let claimData = try JSONSerialization.data(withJSONObject: claimReq)
         let claimBatch = session.runtime.share(String(decoding: claimData, as: UTF8.self), now: session.now())
         XCTAssertNil(claimBatch.error)
-        session.apply(claimBatch, barrier: true)
+        session.apply(claimBatch)
         ShareAckCoordinator.shared.begin(
             session: session, inbox: inbox, dir: dir1, uuid: uuid1, dev: dev1, ino: ino1, lockFd: lockFd1
         )
@@ -287,7 +287,7 @@ final class ShareAckTests: XCTestCase {
 
         // An unarmed/canceled `shareAck` wire batch must be refused by `ack-admit` before
         // touching disk so a canceled ticket can never retire an active share (LLP 1133.024 D4).
-        session.apply(decoded, barrier: true)
+        session.apply(decoded)
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
         XCTAssertTrue(fm.fileExists(atPath: dir1.path), "unarmed/canceled shareAck must not retire share dir on disk")
         XCTAssertEqual(statusText(), "share:\(uuid1):hello-e2e", "unarmed/canceled shareAck must not revoke shareId")
@@ -307,7 +307,7 @@ final class ShareAckTests: XCTestCase {
         let revokeData = try JSONSerialization.data(withJSONObject: ["op": "revoke", "id": uuid1])
         let revokeBatch = session.runtime.share(String(decoding: revokeData, as: UTF8.self), now: session.now())
         XCTAssertNil(revokeBatch.error)
-        session.apply(revokeBatch, barrier: true)
+        session.apply(revokeBatch)
         XCTAssertFalse(fm.fileExists(atPath: dir1.path), "durable retirement must remove share dir on disk")
         XCTAssertEqual(statusText(), "share::hello-e2e", "revoke must clear shareId in runner")
         XCTAssertFalse(ShareAckCoordinator.shared.hasLiveActive())
@@ -474,4 +474,38 @@ final class ShareAckTests: XCTestCase {
         let combining = "/share?\u{0301}&_exact_share=forged&keep=1#frag"
         XCTAssertEqual(ExactSession.stripShareIdParam(combining), "/share?\u{0301}&keep=1#frag")
     }
+
+    func testBootPlanClaimsColdShare() {
+        let previous = ShareLink.installed
+        let spy = ColdShareSpy()
+        ShareLink.installed = spy
+        defer { ShareLink.installed = previous }
+        let session = ExactApp.shared.makeSession(label: "boot-plan-cold-share")
+        defer { session.destroy() }
+        _ = session.boot(plan: Data(), size: CGSize(width: 320, height: 480))
+        XCTAssertEqual(spy.coldClaims, 1, "boot(plan:size:) must claim any cold share just as boot(size:) does")
+    }
+}
+
+private final class ColdShareSpy: ShareHosting {
+    var coldClaims = 0
+    func share(_ session: ExactSession, _ args: [Any], source: UInt32?) {}
+    func claimCold(_ session: ExactSession) { coldClaims += 1 }
+    func land(_ session: ExactSession) {}
+    func claimPending(_ session: ExactSession) {}
+    func acknowledgeShare(_ session: ExactSession, ticket: UInt64, id: String, issued: SessionLease) {}
+    func cancelShareAck(_ session: ExactSession, ticket: UInt64) {}
+    func reconcileAfterBoot(_ session: ExactSession) {}
+    func sessionDestroyed(_ session: ExactSession) {}
+    #if os(iOS)
+    func shareLink(_ url: URL, from view: UIView, at rect: CGRect, log: @escaping (String) -> Void) {}
+    #endif
+    #if EXACT_AGENT
+    func answered(_ session: ExactSession, _ reply: [String: Any]) {}
+    func receive(_ session: ExactSession, _ request: [String: Any]) -> [String: Any] { [:] }
+    #if os(iOS)
+    func agentBack(_ session: ExactSession) -> Bool { false }
+    func arriving(_ session: ExactSession) -> Bool { false }
+    #endif
+    #endif
 }

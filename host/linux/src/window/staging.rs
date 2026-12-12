@@ -52,13 +52,14 @@ pub(super) struct Copies {
 }
 
 /// A copy: the entry it copies, its path, its folder's and its own name in
-/// the drag's folder, and the file it is (device and inode).
+/// the drag's folder, and a path-only descriptor held open from creation so
+/// the file system cannot reuse its inode number while the drag keeps it.
 struct Copied {
     entry: String,
     path: PathBuf,
     own: CString,
     leaf: CString,
-    id: (u64, u64),
+    held: OwnedFd,
 }
 
 impl Copies {
@@ -101,9 +102,10 @@ impl Copies {
         .map_err(|e| e.to_string())?;
         let found = rfs::openat(&own, copied.leaf.as_c_str(), FOUND, Mode::empty())
             .map_err(|e| e.to_string())?;
+        let expected = rfs::fstat(&copied.held).map_err(|e| e.to_string())?;
         let stat = rfs::fstat(&found).map_err(|e| e.to_string())?;
         let regular = rfs::FileType::from_raw_mode(stat.st_mode) == rfs::FileType::RegularFile;
-        if !regular || (stat.st_dev, stat.st_ino) != copied.id {
+        if !regular || (stat.st_dev, stat.st_ino) != (expected.st_dev, expected.st_ino) {
             return Err(format!(
                 "{} is no longer the copy the drag made",
                 copied.path.display()
@@ -250,14 +252,14 @@ fn stage_in(
         };
         let own = CString::new(n.to_string()).expect("a number holds no NUL");
         match copy_into(&held, &own, &leaf, name, assets, app) {
-            Ok(id) => files.push(Copied {
+            Ok(held) => files.push(Copied {
                 entry: name.clone(),
                 path: path
                     .join(OsStr::from_bytes(own.as_bytes()))
                     .join(OsStr::from_bytes(leaf.as_bytes())),
                 own,
                 leaf,
-                id,
+                held,
             }),
             Err(why) => journal(format!("drag: {name} was not copied: {why}")),
         }
@@ -269,7 +271,8 @@ fn stage_in(
 }
 
 /// Copy the file `name` names to `leaf` in a new folder `own` in `folder`:
-/// the copy's device and inode. A copy that fails is removed, with its folder.
+/// a path-only descriptor (`O_PATH`) pinning the copy's inode for the drag's
+/// lifetime. A copy that fails is removed, with its folder.
 fn copy_into(
     folder: &OwnedFd,
     own: &CStr,
@@ -277,7 +280,7 @@ fn copy_into(
     name: &str,
     assets: &Assets,
     app: Option<&AppFiles>,
-) -> Result<(u64, u64), String> {
+) -> Result<OwnedFd, String> {
     rfs::mkdirat(folder, own, Mode::from_raw_mode(0o777)).map_err(|e| e.to_string())?;
     let copied = rfs::openat(folder, own, FOUND.union(OFlags::DIRECTORY), Mode::empty())
         .map_err(|e| e.to_string())
@@ -291,12 +294,28 @@ fn copy_into(
                 rfs::openat(&inner, leaf, made, Mode::from_raw_mode(0o666))
                     .map_err(|e| e.to_string())?,
             );
-            let stat = rfs::fstat(&target).map_err(|e| e.to_string())?;
+            // Open a path-only descriptor on the new file before `copy_one` closes
+            // `target`, pinning its inode without keeping a writable descriptor open.
+            let pinned = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&target));
+            let held = match rfs::open(
+                pinned.as_str(),
+                OFlags::PATH.union(OFlags::CLOEXEC),
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    drop(target);
+                    let _ = rfs::unlinkat(&inner, leaf, AtFlags::empty());
+                    return Err(e.to_string());
+                }
+            };
             let copied = copy_one(name, assets, app, target);
             if copied.is_err() {
+                drop(held);
                 let _ = rfs::unlinkat(&inner, leaf, AtFlags::empty());
+                return Err(copied.unwrap_err());
             }
-            copied.map(|()| (stat.st_dev, stat.st_ino))
+            Ok(held)
         });
     if copied.is_err() {
         let _ = rfs::unlinkat(folder, own, AtFlags::REMOVEDIR);
@@ -407,7 +426,7 @@ pub(super) fn sweep(cache: &Path, now: SystemTime) {
         };
         let old = now.duration_since(newest).is_ok_and(|age| age > AGE);
         // The folder itself unused since it was aged, then emptied of what was aged
-        let unused = || used(&folder, c"").is_some_and(|(time, ..)| time <= own);
+        let unused = || used(&folder, c"").is_some_and(|s| s.used <= own);
         if old && unused() && remove(&folder, &inside).is_some() && same(&root, &name, &folder) {
             let _ = rfs::unlinkat(&root, name.as_c_str(), AtFlags::REMOVEDIR);
         }
@@ -440,12 +459,20 @@ fn names(folder: &OwnedFd) -> Option<Vec<CString>> {
 }
 
 /// What [`survey`] found in a folder: each entry's name, identity (device
-/// and inode) and last use, and, for a folder, what it holds.
+/// and inode), size, last use, and, for a folder, what it holds.
 struct Aged {
     name: CString,
     id: (u64, u64),
+    size: u64,
     used: SystemTime,
     inside: Option<Vec<Aged>>,
+}
+
+struct EntryStat {
+    used: SystemTime,
+    id: (u64, u64),
+    size: u64,
+    is_folder: bool,
 }
 
 /// The newest of the times `tmpfiles` ages by over `folder` and all
@@ -454,14 +481,13 @@ struct Aged {
 /// folder's access, birth and modification. None when a part cannot be
 /// read, or not without touching its access time.
 fn survey(folder: &OwnedFd) -> Option<(SystemTime, SystemTime, Vec<Aged>)> {
-    let (own, ..) = used(folder, c"")?;
+    let own = used(folder, c"")?.used;
     let mut newest = own;
     let mut found = Vec::new();
     for name in names(folder)? {
-        let (time, id, is_folder) = used(folder, &name)?;
-        newest = newest.max(time);
-        let used = time;
-        let inside = match is_folder {
+        let stat = used(folder, &name)?;
+        newest = newest.max(stat.used);
+        let inside = match stat.is_folder {
             true => {
                 let inner = rfs::openat(folder, name.as_c_str(), FOLDER, Mode::empty()).ok()?;
                 let (time, _, inside) = survey(&inner)?;
@@ -472,8 +498,9 @@ fn survey(folder: &OwnedFd) -> Option<(SystemTime, SystemTime, Vec<Aged>)> {
         };
         found.push(Aged {
             name,
-            id,
-            used,
+            id: stat.id,
+            size: stat.size,
+            used: stat.used,
             inside,
         });
     }
@@ -482,8 +509,8 @@ fn survey(folder: &OwnedFd) -> Option<(SystemTime, SystemTime, Vec<Aged>)> {
 
 /// When `name` in `folder` (empty: the folder itself) was last used, by the
 /// times `tmpfiles` ages by, its link not followed; the entry's identity
-/// (device and inode); and whether it is a folder.
-fn used(folder: &OwnedFd, name: &CStr) -> Option<(SystemTime, (u64, u64), bool)> {
+/// (device and inode), size, and whether it is a folder.
+fn used(folder: &OwnedFd, name: &CStr) -> Option<EntryStat> {
     let flags = match name.is_empty() {
         true => AtFlags::SYMLINK_NOFOLLOW | AtFlags::EMPTY_PATH,
         false => AtFlags::SYMLINK_NOFOLLOW,
@@ -507,26 +534,32 @@ fn used(folder: &OwnedFd, name: &CStr) -> Option<(SystemTime, (u64, u64), bool)>
         newest = newest.max(time(x.stx_ctime));
     }
     let device = rustix::fs::makedev(x.stx_dev_major, x.stx_dev_minor);
-    Some((newest, (device, x.stx_ino), is_folder))
+    Some(EntryStat {
+        used: newest,
+        id: (device, x.stx_ino),
+        size: x.stx_size,
+        is_folder,
+    })
 }
 
 /// Remove from `folder`, through descriptors and following no link, the
 /// entries [`survey`] found there, each only while its name still holds
-/// the entry found, a file only while it is no newer than it was found, a
+/// the entry found, a file only while its size and times are unchanged, a
 /// folder once it is empty: none when a part could not be removed, or was
 /// replaced, used or added to since.
 fn remove(folder: &OwnedFd, found: &[Aged]) -> Option<()> {
     let unchanged = |entry: &Aged, newer: bool| {
-        let (time, id, _) = used(folder, &entry.name)?;
-        (id == entry.id && (newer || time <= entry.used)).then_some(())
+        let stat = used(folder, &entry.name)?;
+        let same_file = newer || (stat.used <= entry.used && stat.size == entry.size);
+        (stat.id == entry.id && same_file).then_some(())
     };
     for entry in found {
         let name = entry.name.as_c_str();
         match &entry.inside {
             Some(inside) => {
                 let inner = rfs::openat(folder, name, FOLDER, Mode::empty()).ok()?;
-                let (time, id, _) = used(&inner, c"")?;
-                if id != entry.id || time > entry.used {
+                let stat = used(&inner, c"")?;
+                if stat.id != entry.id || stat.used > entry.used {
                     return None;
                 }
                 remove(&inner, inside)?;

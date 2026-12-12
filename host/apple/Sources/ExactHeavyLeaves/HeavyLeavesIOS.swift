@@ -5,8 +5,11 @@
 // video, web view or native-module view whose measured creation cost
 // exceeds the frame gets no platform view while its row is built. Its node
 // exists, its box is laid out and painted, the rest of its row is built;
-// when the list slows under that speed or comes to rest, the view is made,
-// one a frame, with the node's latest props. Defined:
+// when the list slows under that speed, a coalesced post-scroll turn (or a
+// still-motion timer after `ScrollPump.travelLifetime`) makes one leaf per turn
+// without running `FrameClock` during motion (expo/exact#2180), and once the
+// list rests `FrameClock` finishes remaining near leaves one a frame at
+// `.default` rate, with the node's latest props. Defined:
 // - props: the latest at creation; the ones between are never applied, as a
 //   batch coalesces them;
 // - events: none before creation (`load`, `canplay`, a module's own come
@@ -42,6 +45,12 @@ package final class HeavyLeaves: NSObject, UIGestureRecognizerDelegate, HeavyLea
     static let held: Set<String> = ["video", "iframe", "native"]
     private static var samples: [String: [TimeInterval]] = [:]
     private static var cold = Set<String>()
+    #if DEBUG
+    package static func saveSamplesForTests() -> ([String: [TimeInterval]], Set<String>) { (samples, cold) }
+    package static func restoreSamplesForTests(_ saved: ([String: [TimeInterval]], Set<String>)) {
+        samples = saved.0; cold = saved.1
+    }
+    #endif
     /// A creation of `kind` took `seconds`.
     package static func record(_ kind: String, _ seconds: TimeInterval) {
         if cold.insert(kind).inserted { return }
@@ -58,9 +67,17 @@ package final class HeavyLeaves: NSObject, UIGestureRecognizerDelegate, HeavyLea
 
     private struct Pending { weak var node: NodeView?; let press: UILongPressGestureRecognizer }
     private var pending: [UInt32: Pending] = [:]
+    private var releaseQueued = false
+    private var releaseEpoch = 0
+    /// One-shot timer releasing near leaves when scroll motion blocks `FrameClock` past `ScrollPump.travelLifetime`.
+    private var stillTimer: Timer?
     /// Since launch: heavy leaves held, made after waiting, and retired
     /// before they were made (`state`).
     private(set) var deferred = 0, released = 0, cancelled = 0
+
+    deinit {
+        stillTimer?.invalidate()
+    }
 
     /// A new node's embedded view (a video's and a module's from
     /// `NodeView.init`, an iframe's from `embedFrame` once it has its props):
@@ -87,11 +104,59 @@ package final class HeavyLeaves: NSObject, UIGestureRecognizerDelegate, HeavyLea
         releaseNear(limit: .max)
         if !pending.isEmpty { start() }
     }
+    /// A finger began dragging a scroller: UIKit's scroll updates drive near releases until rest.
+    package func dragBegan() {
+        FrameClock.shared.drop(self)
+    }
+    /// Scrolling came to rest: resume paced release only while no scroller moves and near or focused leaves still wait.
+    package func scrollEnded() {
+        stillTimer?.invalidate(); stillTimer = nil
+        start()
+    }
     /// The list moved: a held leaf may have come near, a made one gone far.
     package func scrolled() {
         guard !pending.isEmpty || presenter.session?.natives.isEmpty == false else { return }
         hideFar()
-        if !pending.isEmpty { start() }
+        guard !pending.isEmpty else { stillTimer?.invalidate(); stillTimer = nil; return }
+        if let timer = stillTimer, timer.isValid {
+            timer.fireDate = Date(timeIntervalSinceNow: ScrollPump.travelLifetime)
+        }
+        scheduleReleaseAfterScroll()
+    }
+    /// Realize at most one near leaf outside `scrollViewDidScroll` / UIKit's layout pass,
+    /// without waking `FrameClock` while UIKit moves a scroller (expo/exact#2180).
+    private func scheduleReleaseAfterScroll() {
+        guard !releaseQueued else { return }
+        releaseQueued = true
+        let epoch = releaseEpoch
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.releaseEpoch == epoch else { return }
+            self.releaseQueued = false
+            guard !self.presenter.applying, !self.pending.isEmpty else { return }
+            self.releaseFocusOrGone()
+            self.releaseNear(limit: 1)
+            self.start()
+        }
+    }
+    /// When scroll motion blocks `FrameClock` (a finger held still mid-drag, or an outer
+    /// scroller animating whose end sends no `scrollEnded`), check again after `delay`
+    /// without waking `FrameClock`.
+    private func armStillTimer(after delay: TimeInterval) {
+        if let timer = stillTimer, timer.isValid {
+            timer.fireDate = Date(timeIntervalSinceNow: delay)
+            return
+        }
+        let epoch = releaseEpoch
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self, self.releaseEpoch == epoch else { return }
+            self.stillTimer = nil
+            guard !self.presenter.applying, !self.pending.isEmpty else { return }
+            self.releaseFocusOrGone()
+            self.releaseNear(limit: 1)
+            self.start(stillDelay: self.frame)
+        }
+        stillTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
     /// A made module view in a collection's row hides beyond the margin a
     /// leaf is made within (a quarter viewport), and shows inside it; one
@@ -136,7 +201,7 @@ package final class HeavyLeaves: NSObject, UIGestureRecognizerDelegate, HeavyLea
         node.addGestureRecognizer(press)
         pending[node.id] = Pending(node: node, press: press)
         deferred += 1
-        start()
+        if !presenter.applying { start() }
         return true
     }
     /// After the node's create ops: a video whose box waits on its metadata
@@ -209,28 +274,52 @@ package final class HeavyLeaves: NSObject, UIGestureRecognizerDelegate, HeavyLea
     package func settle() { for id in pending.keys.sorted() { release(id) } }
     package func reset() {
         for entry in pending.values { entry.press.view?.removeGestureRecognizer(entry.press) }
-        pending.removeAll(); FrameClock.shared.drop(self)
+        pending.removeAll(); releaseQueued = false; releaseEpoch &+= 1
+        stillTimer?.invalidate(); stillTimer = nil
+        FrameClock.shared.drop(self)
     }
 
-    private func start() {
+    private var anyScrolling: Bool {
+        presenter.scrollPump.isScrollingMotion || pending.values.contains { entry in
+            guard let node = entry.node, let scroll = list(holding: node)?.scroll else { return false }
+            return scroll.window != nil && scroll.isScrollingMotion
+        }
+    }
+    private var needsTick: Bool {
+        pending.contains { id, entry in
+            guard let node = entry.node, presenter.views[id] === node else { return true }
+            return near(node).near || presenter.pendingFocusNode === node || presenter.editing === node
+        }
+    }
+    private func releaseFocusOrGone() {
+        for (id, entry) in pending.sorted(by: { $0.key < $1.key }) {
+            guard let node = entry.node, presenter.views[id] === node else { release(id); continue }
+            if presenter.pendingFocusNode === node || presenter.editing === node { release(id) }
+        }
+    }
+    private func start(stillDelay: TimeInterval = ScrollPump.travelLifetime) {
+        guard !pending.isEmpty, needsTick else {
+            stillTimer?.invalidate(); stillTimer = nil
+            FrameClock.shared.drop(self)
+            return
+        }
+        if anyScrolling {
+            armStillTimer(after: stillDelay)
+            return
+        }
+        stillTimer?.invalidate(); stillTimer = nil
         guard !FrameClock.shared.wants(self) else { return }
-        FrameClock.shared.want(self, .heavyLeaves, rate: FrameClock.full(on: presenter.viewport.window?.screen)) { [weak self] _ in self?.tick() }
+        FrameClock.shared.want(self, .heavyLeaves, rate: .default) { [weak self] _ in self?.tick() }
     }
     /// One leaf a frame, visible first, once its list is still enough — or
     /// at once when focus moved into it or its row went.
     private func tick() {
         guard !presenter.applying else { return }
-        for (id, entry) in pending.sorted(by: { $0.key < $1.key }) {
-            guard let node = entry.node, presenter.views[id] === node else { release(id); continue }
-            if presenter.pendingFocusNode === node || presenter.editing === node { release(id) }
-        }
+        if anyScrolling { FrameClock.shared.drop(self); start(); return }
+        releaseFocusOrGone()
         releaseNear(limit: 1)
         // Far leaves wait for the list to move (`scrolled`), not a frame each.
-        let waiting = pending.values.contains { entry in
-            guard let node = entry.node else { return false }
-            return near(node).near || list(holding: node).map { $0.scroll?.isDragging == true || $0.scroll?.isDecelerating == true } ?? false
-        }
-        if pending.isEmpty || !waiting { FrameClock.shared.drop(self) }
+        if pending.isEmpty || !needsTick { FrameClock.shared.drop(self) }
     }
     @objc private func pressed(_ press: UILongPressGestureRecognizer) {
         guard press.state == .began, let id = pending.first(where: { $0.value.press === press })?.key else { return }

@@ -2,7 +2,8 @@
 // never matches a path `resolve` made there, whose separator is `\`; these take
 // the platform's path module, a parameter so a test can pass `path.win32`.
 import nodePath, { basename, delimiter, dirname, isAbsolute, parse, relative, resolve, sep } from 'node:path';
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { takeLock } from '../host/web/build-lock.mjs';
@@ -311,8 +312,42 @@ export function checkoutSeed(app, checkout = CHECKOUT) {
   return nodePath.isAbsolute(hint) ? '../' + basename(named) : hint;
 }
 
+/** Git variables that pick a repository, index or object store instead of `-C <checkout>`'s own.
+ * Caller Git config controls (`GIT_CONFIG_*`, `HOME`, etc.) stay intact. */
+const GIT_REPO_SELECTION = new Set([
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_IMPLICIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_GRAFT_FILE',
+  'GIT_SHALLOW_FILE',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+  'GIT_SUPER_PREFIX',
+  'GIT_CEILING_DIRECTORIES',
+]);
+
+/** Environment for Git lookups against a specific checkout, cleared of ambient repository-selection variables. */
+export function checkoutGitEnv(env = process.env, extra = undefined) {
+  const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !GIT_REPO_SELECTION.has(key.toUpperCase())));
+  return extra ? { ...clean, ...extra } : clean;
+}
+
+/** Run `git -C <checkout> <args>` isolated from ambient repository-selection variables (`GIT_DIR`, `GIT_COMMON_DIR`, …). */
+export function checkoutGit(checkout, args, options = {}) {
+  const { env, extraEnv, ...rest } = options;
+  return spawnSync('git', ['-C', checkout, ...args], {
+    encoding: 'utf8',
+    ...rest,
+    env: checkoutGitEnv(env ?? process.env, extraEnv),
+  });
+}
+
 export function checkoutHead(checkout = CHECKOUT) {
-  const head = spawnSync('git', ['-C', checkout, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout?.trim();
+  const head = checkoutGit(checkout, ['rev-parse', 'HEAD']).stdout?.trim();
   return /^[0-9a-f]{40}$/.test(head ?? '') ? head : null;
 }
 
@@ -480,17 +515,71 @@ function gitCheckoutOf(dir) {
   }
 }
 
-/** Refuse a target directory inside another checkout of the same repository:
- * worktrees sharing one target/ have failed with inputs that have no captured
- * source identity and with stale generated files. A private CARGO_TARGET_DIR
- * outside any checkout, or another repository's (an app consuming exact2 by
- * path), is fine. */
-export function assertOwnTarget(target, workspace) {
-  if (!existsSync(target)) return;
-  const real = realpathSync(target), mine = gitCheckoutOf(realpathSync(workspace)), theirs = gitCheckoutOf(real);
-  if (mine && theirs && theirs.common === mine.common && theirs.top !== mine.top) {
-    throw new Error(`target directory ${target} resolves to ${real}, inside ${theirs.top}, another checkout of this repository. Give ${mine.top} its own target/ (remove the symlink), or set CARGO_TARGET_DIR to a directory outside every checkout.`);
+function resolveThroughAncestor(target, seen = new Set()) {
+  const abs = resolve(target);
+  const tail = [];
+  for (let at = abs; ; ) {
+    if (existsSync(at)) return resolve(realpathSync(at), ...tail.reverse());
+    let link = null;
+    try { if (lstatSync(at).isSymbolicLink()) link = readlinkSync(at); } catch { /* absent */ }
+    if (link !== null) {
+      const key = `${at}\0${link}`;
+      if (seen.has(key)) return abs;
+      seen.add(key);
+      return resolveThroughAncestor(resolve(dirname(at), link, ...tail.reverse()), seen);
+    }
+    const parent = dirname(at);
+    if (parent === at) return abs;
+    tail.push(basename(at));
+    at = parent;
   }
+}
+
+function cargoConfiguredDir(workspace, key, envVar, env = process.env) {
+  const cargoHome = resolve(env.CARGO_HOME || resolve(homedir(), '.cargo'));
+  const expand = (raw, base) => resolve(base, raw
+    .replaceAll('{workspace-root}', workspace)
+    .replaceAll('{cargo-cache-home}', cargoHome)
+    .replaceAll('{workspace-path-hash}', 'workspace-path-hash'));
+  if (typeof env[envVar] === 'string' && env[envVar].trim()) return expand(env[envVar].trim(), workspace);
+  const configs = [];
+  for (let at = resolve(workspace); ; at = dirname(at)) {
+    configs.push(resolve(at, '.cargo/config.toml'), resolve(at, '.cargo/config'));
+    if (dirname(at) === at) break;
+  }
+  configs.push(resolve(cargoHome, 'config.toml'), resolve(cargoHome, 'config'));
+  for (const file of configs) {
+    if (!existsSync(file)) continue;
+    let parsed;
+    try { parsed = Bun.TOML.parse(readFileSync(file, 'utf8')); } catch { continue; }
+    const value = parsed?.build?.[key];
+    if (typeof value === 'string' && value.trim()) return expand(value.trim(), dirname(dirname(file)));
+  }
+  return null;
+}
+
+/** Refuse a target or build directory inside another checkout of the same repository:
+ * worktrees sharing one target/ or build-dir have failed with inputs that have no captured
+ * source identity and with stale generated files. Checks through the nearest existing
+ * ancestor so directories Cargo would create inside another checkout are refused too.
+ * A private CARGO_TARGET_DIR or CARGO_BUILD_BUILD_DIR outside any checkout, or another
+ * repository's (an app consuming exact2 by path), is fine. */
+export function assertOwnTarget(target, workspace, env = process.env) {
+  const mine = gitCheckoutOf(resolveThroughAncestor(workspace));
+  if (!mine) return;
+  const check = (dir, label, envName) => {
+    const real = resolveThroughAncestor(dir), theirs = gitCheckoutOf(real);
+    if (theirs && theirs.common === mine.common && theirs.top !== mine.top) {
+      throw new Error(`${label} ${dir} resolves to ${real}, inside ${theirs.top}, another checkout of this repository. Give ${mine.top} its own target/ (remove the symlink), or set ${envName} to a directory outside every checkout.`);
+    }
+  };
+  check(target, 'target directory', 'CARGO_TARGET_DIR');
+  if (!env.CARGO_TARGET_DIR) {
+    const configuredTarget = cargoConfiguredDir(workspace, 'target-dir', 'CARGO_TARGET_DIR', env);
+    if (configuredTarget) check(configuredTarget, 'target directory', 'CARGO_TARGET_DIR');
+  }
+  const buildDir = cargoConfiguredDir(workspace, 'build-dir', 'CARGO_BUILD_BUILD_DIR', env);
+  if (buildDir) check(buildDir, 'build directory', 'CARGO_BUILD_BUILD_DIR');
 }
 
 /** Refuse any repeated object member name at any depth in validated JSON `text`
@@ -529,3 +618,39 @@ export function parseManifest(text, reviver) {
 
 /** Wait for `stream.write` to flush buffered pipe bytes before an immediate `process.exit`, leaving write errors unchanged. */
 export const writeStream = (stream, text) => (!text?.length ? Promise.resolve() : new Promise((done) => stream.write(text, () => done())));
+
+const WRITE_WAIT = new Int32Array(new SharedArrayBuffer(4));
+const RETRY_WRITE = new Set(['EAGAIN', 'EWOULDBLOCK', 'EINTR']);
+
+/** Write `text` directly to descriptor `fd` without touching `process.stdout`/`process.stderr`,
+ * keeping inherited blocking pipes blocking while draining already non-blocking pipes on EAGAIN. */
+export async function writeFd(fd, text) {
+  if (!text?.length) return;
+  const buf = Buffer.isBuffer(text) ? text : Buffer.from(String(text));
+  for (let off = 0; off < buf.length; ) {
+    try {
+      const n = writeSync(fd, buf, off, buf.length - off);
+      if (n <= 0) await new Promise((done) => setTimeout(done, 1));
+      else off += n;
+    } catch (e) {
+      if (RETRY_WRITE.has(e?.code)) { await new Promise((done) => setTimeout(done, 1)); continue; }
+      return;
+    }
+  }
+}
+
+/** Synchronous counterpart of `writeFd` for synchronous CLI refusal/exit paths (`guardFlags`, `reportBuilt`). */
+export function writeFdSync(fd, text) {
+  if (!text?.length) return;
+  const buf = Buffer.isBuffer(text) ? text : Buffer.from(String(text));
+  for (let off = 0; off < buf.length; ) {
+    try {
+      const n = writeSync(fd, buf, off, buf.length - off);
+      if (n <= 0) Atomics.wait(WRITE_WAIT, 0, 0, 1);
+      else off += n;
+    } catch (e) {
+      if (RETRY_WRITE.has(e?.code)) { Atomics.wait(WRITE_WAIT, 0, 0, 1); continue; }
+      return;
+    }
+  }
+}

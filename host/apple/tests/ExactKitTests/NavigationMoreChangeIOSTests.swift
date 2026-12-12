@@ -578,6 +578,64 @@ extension NavigationMoreIOSTests {
         proxy.give(nil)
         waitForMainQueue()
     }
+
+    func testPendingTabEditorKeepsFocusWhenMovedBetweenBarAndMore() throws {
+        let (session, tabs, more) = try moreFixture("more-pending-tab-editor")
+        let p = session.presenter, navigation = p.navigationHost
+        let controller = try XCTUnwrap(tabs as? TabController)
+        let five = try XCTUnwrap(tabs.viewControllers?[4] as? UINavigationController)
+        let pending = PendingTab(navigation: true)
+        var vcs = try XCTUnwrap(tabs.viewControllers)
+        vcs[4] = pending
+        tabs.setViewControllers(vcs, animated: false)
+        pending.install(five)
+        navigation.tabStacks[navigation.tabPanels[4]] = pending
+        tapTab(tabs, of: more)
+        pickRow(tabs, 4)
+        waitFor("Five is shown inside PendingTab") { navigation.routerTab == 4 && five.stackRoutes.count == 1 && settled(navigation) }
+        try tapNode(session, "open-editor")
+        waitFor("the editor is pushed in PendingTab's stack") { five.stackRoutes.count == 2 && settled(navigation) }
+        let route = try XCTUnwrap(five.topViewController as? RouteController)
+        let node = try node(session, "editor"), editor = try XCTUnwrap(node.textArea)
+        XCTAssertTrue(navigation.tabStack(4) is PendingTab)
+        XCTAssertEqual(navigation.selectedKey, route.key)
+        XCTAssertTrue(editor.becomeFirstResponder())
+        XCTAssertEqual(p.focusEvents.focused, node.id)
+
+        // Move the editor's route from PendingTab's unwrapped stack into More: carryTabEditor
+        // must unwrap PendingTab so the move arms carriedFocus and restores first responder.
+        let moreRoot = more.viewControllers.first ?? UIViewController()
+        let savedFive = five.stackRoutes
+        var armed = false
+        navigation.whileTabsChange(controller, sizeClassChange: true) {
+            armed = p.carriedFocus != nil
+            five.setViewControllers([], animated: false)
+            more.setViewControllers([moreRoot] + savedFive, animated: false)
+            _ = editor.resignFirstResponder()
+        }
+        XCTAssertTrue(armed, "carryTabEditor must unwrap PendingTab when moving into More")
+        XCTAssertEqual(p.focusEvents.focused, node.id, "page focus stays held while moving into More")
+        waitForMainQueue()
+        XCTAssertTrue(editor.isFirstResponder, "editor regains first responder in More")
+        XCTAssertEqual(p.focusEvents.focused, node.id)
+        XCTAssertNil(p.carriedFocus)
+
+        // Move the route back from More into PendingTab's unwrapped stack: carryTabEditor must
+        // recognize the unwrapped destination stack and restore first responder again.
+        armed = false
+        navigation.whileTabsChange(controller, sizeClassChange: true) {
+            armed = p.carriedFocus != nil
+            more.setViewControllers([moreRoot, pending], animated: false)
+            five.setViewControllers(savedFive, animated: false)
+            _ = editor.resignFirstResponder()
+        }
+        XCTAssertTrue(armed, "carryTabEditor must unwrap PendingTab when returning from More")
+        XCTAssertEqual(p.focusEvents.focused, node.id, "page focus stays held while returning from More")
+        waitForMainQueue()
+        XCTAssertTrue(editor.isFirstResponder, "editor regains first responder back in PendingTab")
+        XCTAssertEqual(p.focusEvents.focused, node.id)
+        XCTAssertNil(p.carriedFocus)
+    }
 }
 
 /// An app's navigation delegate that hears `willShow` and `didShow`.

@@ -1185,7 +1185,7 @@ fn nested_inline_backgrounds_each_keep_their_own_box() {
     let node = kernel
         .node_by_key(kernel.find_by_test_id("paragraph")[0])
         .unwrap();
-    let backgrounds = text_backgrounds(kernel, &node, false, None);
+    let backgrounds = text_backgrounds(kernel, None, &node, false, None);
     assert_eq!(backgrounds.len(), 4);
     let values: Vec<_> = backgrounds.into_iter().map(Option::unwrap).collect();
     assert_eq!(values[0].id, values[2].id);
@@ -1216,7 +1216,7 @@ fn nested_inline_backgrounds_each_keep_their_own_box() {
         let node = kernel
             .node_by_key(kernel.find_by_test_id("paragraph")[0])
             .unwrap();
-        let backgrounds = text_backgrounds(kernel, &node, false, None);
+        let backgrounds = text_backgrounds(kernel, None, &node, false, None);
         assert_eq!(
             backgrounds[0].as_ref().unwrap().radii,
             [const { Dimension::Points(6.0) }; 4],
@@ -1236,7 +1236,7 @@ fn an_inline_background_reaches_over_its_padding_and_not_its_margin() {
     let node = kernel
         .node_by_key(kernel.find_by_test_id("paragraph")[0])
         .unwrap();
-    let backgrounds = text_backgrounds(kernel, &node, false, None);
+    let backgrounds = text_backgrounds(kernel, None, &node, false, None);
     let code = backgrounds[1].as_ref().expect("its background");
     assert_eq!(
         code.reach,
@@ -1261,7 +1261,7 @@ fn a_hidden_run_takes_no_colour_or_background_from_the_next() {
     text_palette(kernel, &node, false, None, &mut palette);
     let colors: Vec<_> = palette.iter().skip(1).map(|run| run.color).collect();
     assert_eq!(colors, [[0, 0, 255, 255]]);
-    let backgrounds = text_backgrounds(kernel, &node, false, None);
+    let backgrounds = text_backgrounds(kernel, None, &node, false, None);
     let fills: Vec<_> = backgrounds
         .iter()
         .map(|b| b.as_ref().map(|b| b.color))

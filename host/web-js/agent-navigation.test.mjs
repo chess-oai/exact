@@ -1,10 +1,11 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
 import { judge, line } from '../../scripts/agent-check.mjs';
 import { largestText } from '../../scripts/verify.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const inPanel = source => source.replace(/^( {6,})/gm, '  $1').replace(/(    main.*)\n/, `$1
       row role="tablist"
@@ -198,6 +199,29 @@ for (const [name, bar, kept, nested] of [['the root tab bar', '', false], ['an a
   expect(large.lines.some(l => l.includes('body-home'))).toBe(true);
 }), 120_000);
 
+test('largest-text comparison: a route bottom toolbar on an iOS app', () => onPhone(`component BottomToolbarAgent
+  view
+    main navigationKey="home" navigationBack="back" width="100%" height="100%"
+      column navigationKey="home" position="absolute" inset=0
+        text "BodyOverflow" width=60 testId="body-home"
+        row role="toolbar" toolbarPlacement="bottom" testId="tools"
+          button "Configuration" width=60 testId="tool-action"
+`, async (browser) => {
+  await browser.prefer({ 'root-font-size': 53 });
+  const nodes = (await browser.op({ op: 'tree' })).nodes;
+  const tools = nodes.find(n => n.props?.testId === 'tools');
+  expect(tools?.props?.toolbarPlacement).toBe('bottom');
+  expect(tools?.style?.display?.value).not.toBe('none');
+  expect(tools?.style?.visibility?.value).toBe('visible');
+  const forIos = await largestText(browser, 'toolbar-ios', { manifest: { host: { ios: {}, web: {} } } });
+  expect(forIos.error).toBeUndefined();
+  expect(forIos.lines.some(l => l.includes('tool-action')), forIos.lines.join('\n')).toBe(false);
+  expect(forIos.lines.some(l => l.includes('body-home')), forIos.lines.join('\n')).toBe(true);
+  const forWebOnly = await largestText(browser, 'toolbar-web', { manifest: { host: { web: {} } } });
+  expect(forWebOnly.error).toBeUndefined();
+  expect(forWebOnly.lines.some(l => l.includes('tool-action')), forWebOnly.lines.join('\n')).toBe(true);
+}), 120_000);
+
 test('a route bottom toolbar uses ordinary row layout', async () => {
   async function frames(placement, size) {
     let rects;
@@ -224,5 +248,81 @@ test('a route bottom toolbar uses ordinary row layout', async () => {
     expect(placed[0].height).toBe(height);
     expect(placed[1].y - placed[0].y).toBe(height);
     expect(placed[1].height).toBe(48);
+  }
+}, 120_000);
+
+test('a covered route hides a visibility="visible" descendant in SSR and live navigation', async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const { readFileSync } = await import('node:fs');
+  const { decodePng } = await import('../../scripts/png.mjs');
+  const root = resolve(import.meta.dir, '../..');
+  const dir = mkdtempSync(resolve(root, 'target/agent-nav-covered-'));
+  let browser;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Covered Visible', app: { id: 'test.covered-visible', name: 'Covered Visible', origin: 'https://covered.invalid' }, host: { web: {} } }));
+    writeFileSync(resolve(dir, 'app.contract'), `routes nav
+  home "/" render=build
+    other "/other" render=build
+
+component CoveredVisible
+  action follow(url: string)
+    nav = go(nav, url)
+  action leave
+    nav = back(nav)
+  view
+    main navigationKey=\`\${top(nav).id}\` navigate=follow width="100%" height="100%" background-color="#ffffff"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=\`\${e.id}\` position="absolute" inset=0 testId="page-home"
+            row height=48 padding="0 16px" align-items="center" background-color="#d00000" visibility="visible" testId="row"
+              text "Filters" color="#ffffff"
+            column padding=16
+              link href="/other" testId="open-other"
+                text "Open the other page"
+        else
+          column navigationKey=\`\${e.id}\` position="absolute" inset=0 testId="page-other"
+            text "Other page" padding=16 testId="title-other"
+            button press=leave testId="go-back"
+              text "Back"
+`);
+    const dist = resolve(dir, 'dist');
+    const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', 'covered-visible', '--out', dist, '--render', 'js'], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, stdout: 'pipe', stderr: 'pipe',
+    });
+    const [status, stdout, stderr] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
+    expect({ status, error: status ? stdout + stderr : '' }).toEqual({ status: 0, error: '' });
+    // Pre-boot SSR HTML for /other marks the covered home route with data-exact-route-hidden.
+    const otherHtml = readFileSync(resolve(dist, 'other/index.html'), 'utf8');
+    expect(otherHtml).toMatch(/<div[^>]*data-testid="page-home"[^>]*data-exact-route-hidden/);
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+      const path = new URL(req.url).pathname, file = Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1)));
+      return await file.exists() ? new Response(file) : new Response(Bun.file(resolve(dist, 'index.html')));
+    } });
+    try {
+      browser = await open({ host: 'web', url: server.url.href, size: [390, 844] });
+      const dpr = await browser.carrier.evaluate('devicePixelRatio');
+      await browser.tap('open-other');
+      await browser.clock('settle');
+      expect((await browser.layout('row')).node.visible.hidden).toBe(true);
+      const coveredShot = resolve(dir, 'covered.png');
+      await browser.screenshot(coveredShot);
+      const sample = (file, x, y) => {
+        const png = decodePng(readFileSync(file));
+        const at = (Math.round(y * dpr) * png.width + Math.round(x * dpr)) * 4;
+        return [png.data[at], png.data[at + 1], png.data[at + 2]];
+      };
+      expect(sample(coveredShot, 300, 24)).toEqual([255, 255, 255]);
+      await browser.tap('go-back');
+      await browser.clock('settle');
+      expect((await browser.layout('row')).node.visible.hidden).toBe(false);
+      const restoredShot = resolve(dir, 'restored.png');
+      await browser.screenshot(restoredShot);
+      expect(sample(restoredShot, 300, 24)).toEqual([208, 0, 0]);
+    } finally {
+      server.stop(true);
+    }
+  } finally {
+    await browser?.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 }, 120_000);

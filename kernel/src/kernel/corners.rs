@@ -43,12 +43,14 @@ const INSET_PER_RADIUS: f64 = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
 /// corners into its enclosing container via the view's window map (including mirrored, rotated,
 /// and scaled transforms), clips that axis-aligned bounding box to the container, and computes
 /// radii and insets directly in container/window points without dividing by transform scale.
+type CornerRadiiAndInsets = (WindowMap, [f64; 4], [f64; 4], [f32; 4], [f32; 4]);
+
 fn compute(
     arena: &NodeArena,
     slot: u32,
     space: &Space,
     corners: &WindowCorners,
-) -> Option<(WindowMap, [f64; 4], [f64; 4], [f32; 4], [f32; 4])> {
+) -> Option<CornerRadiiAndInsets> {
     let (map, [x, y, w, h]) = placed(arena, slot, space)?;
     let [cx, cy] = corners.origin.map(f64::from);
     let [width, height] = corners.size.map(f64::from);

@@ -1,8 +1,9 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { runTests } from '../../scripts/agent-test.mjs';
 import { blueskyServer, FAILING_TESTS, TESTS } from '../../scripts/live-reads-fixture.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // What the Bluesky clone's three live-read tests prove, on the wasm target, through the wasm module's `fetch`, the
 // runner and glue.js, against a server of this machine that answers only 300 ms into a clock step

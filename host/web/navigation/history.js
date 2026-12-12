@@ -3,10 +3,75 @@
 // browser makes, delivered with its entry's stamp so that a `go` there returns to that visit (LLP 1038 §3, a traversal's
 // `go`) and settled by that delivery's own result.
 import { root, log, last, navigate, hostGo, canonicalOf, backControl, pressBack, navigation, historyURL, sheetBack, shownSheet, underlayOf, NAV_ROOTS } from "./routes.js";
-import { launchVisits, launchLocation } from "./environment.js";
+import { launchLocation } from "./environment.js";
 import { firstDisplay, landed, misplaced, placeOf, replaces, restamped } from "./history-replace.js";
 
-let memory = false, written = [], gone = new Set(), cursor = 0, first = null, echo = null, draining = false, popping = false, deliveries = 0;
+let memory = false, written = [], gone = new Set(), cursor = 0, first = null, echo = null, draining = false, popping = false, deliveries = 0, syncingTarget = false;
+/** True while `syncTarget` is running a same-document `location.replace` to update CSS `:target`. */
+export const isSyncingTarget = () => syncingTarget;
+function decodeFragment(fragment) {
+  const bytes = [], utf8 = new TextEncoder();
+  for (let i = 0; i < fragment.length; i++) {
+    if (fragment[i] === "%" && /^[0-9a-f]{2}$/i.test(fragment.slice(i + 1, i + 3))) { bytes.push(parseInt(fragment.slice(i + 1, i + 3), 16)); i += 2; }
+    else bytes.push(...utf8.encode(fragment[i]));
+  }
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(new Uint8Array(bytes)); } catch { return null; }
+}
+function indicatedElement(fragment) {
+  if (!fragment || typeof document?.getElementById !== "function") return null;
+  const direct = document.getElementById(fragment);
+  if (direct) return direct;
+  const decoded = decodeFragment(fragment);
+  return decoded && decoded !== fragment ? document.getElementById(decoded) : null;
+}
+/** Sync the browser's CSS `:target` pseudo-class with the current history entry's fragment (LLP 1153 D5).
+ * `history.pushState`/`replaceState` leave `:target` unchanged per HTML §7.4.6.1, so a same-document
+ * `location.replace` updates `:target` without reloading or adding an entry, while preserving scroll positions
+ * (which `fragment.js` owns), active form-field focus, and `history.state`. */
+export function syncTarget(entry = written[cursor], url = entry ? historyURL(entry.url) : typeof location === "object" ? location.href : "") {
+  if (memory || !url || typeof location !== "object" || typeof document !== "object" || typeof location.replace !== "function" || typeof document.querySelector !== "function") return;
+  const hashAt = url.indexOf("#"), hasFragment = hashAt >= 0 && hashAt < url.length - 1;
+  const rawFragment = hasFragment ? url.slice(hashAt + 1) : "";
+  const currentTarget = document.querySelector(":target");
+  if (!hasFragment && !currentTarget) return;
+  const targetEl = hasFragment ? indicatedElement(rawFragment) : null;
+  if (hasFragment && targetEl && currentTarget === targetEl) return;
+  if (hasFragment && !targetEl && !currentTarget) return;
+  // Require identical non-fragment URL so `location.replace` is guaranteed same-document even with `<base href>`.
+  const base = hashAt < 0 ? url : url.slice(0, hashAt);
+  const here = location.href, hereBase = here.includes("#") ? here.slice(0, here.indexOf("#")) : here;
+  if (base !== hereBase) return;
+  const saved = [], docEl = document.scrollingElement;
+  if (docEl) saved.push([docEl, docEl.scrollTop, docEl.scrollLeft]);
+  if (root?.querySelectorAll) {
+    for (const el of [root, ...root.querySelectorAll("*")]) {
+      if (el !== docEl && (el.scrollTop || el.scrollLeft || el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth)) {
+        saved.push([el, el.scrollTop, el.scrollLeft]);
+      }
+    }
+  }
+  const active = document.activeElement;
+  const keepFocus = active?.matches?.("input, textarea, select, [contenteditable]") ? active : null;
+  syncingTarget = true;
+  try {
+    location.replace(hasFragment ? url : `${base}#`);
+    if (entry && (!hasFragment || history.state?.exact !== entry.exact || history.state?.id !== entry.id)) {
+      try { history.replaceState(entry, "", url); } catch {}
+    }
+  } catch {
+    // Opaque or restricted frame: leave history untouched.
+  } finally {
+    syncingTarget = false;
+    for (const [el, top, left] of saved) {
+      if (Math.abs(el.scrollTop - top) > 0.5 || Math.abs(el.scrollLeft - left) > 0.5) {
+        el.scrollTo({ top, left, behavior: "instant" });
+      }
+    }
+    if (keepFocus?.isConnected && document.activeElement !== keepFocus) {
+      keepFocus.focus({ preventScroll: true });
+    }
+  }
+}
 /** The Back or Forward being delivered (`popped`), until it is judged. */
 export let pop = null;
 export const queue = [], waiters = new Set();
@@ -41,8 +106,13 @@ export function delivery(stamp, url = stamp?.url ?? "") {
 /** The delivery `id`'s input ran: the runtime's word for one it held (wasm/commit.js, rt.js `act`). */
 export const ran = (id) => { if (pop?.record.delivery === id) pop.record.ran(); };
 
-/** The entry shown: the one a Back or Forward goes to while it is delivered. */
-export const entryShown = () => pop?.entry ?? written[cursor];
+/** The entry shown: the one a Back or Forward goes to while it is delivered, with its live visit id. */
+export const entryShown = () => {
+  const e = pop?.entry ?? written[cursor];
+  if (!e) return e;
+  const id = pop ? resolved(e.id, pop, pop.op) : now(e.id);
+  return id === e.id ? e : { ...e, id };
+};
 /** The entry beneath the shown one, when this page wrote both and they hold visit `id` and the visit beneath it, `below`. */
 export const entryBeneath = (id, below) => cursor > first && now(written[cursor]?.id) === id && now(written[cursor - 1]?.id) === below ? written[cursor - 1] : null;
 /** The newest entry before `cursor` holding visit `id`, or null when none does. */
@@ -82,6 +152,7 @@ function writeEntry(method, entry) {
   try { history[method](entry, "", url); } catch {
     try { history[method]({ ...entry, address: launchLocation() }, ""); } catch { memory = true; }
   }
+  if (!memory) syncTarget(entry, url);
   const current = globalThis.navigation?.currentEntry, ours = history.state?.exact === entry.exact && history.state.id === entry.id;
   entry.nid = memory ? "memory" : ours ? current?.id ?? "written" : undefined;
   entry.key = ours ? current?.key : undefined;
@@ -135,7 +206,7 @@ function backIndex(op) {
   while (j > first && (gone.has(now(written[j]?.id)) || op.removed.includes(now(written[j]?.id)))) {
     j--;
     if (now(written[j]?.id) === op.top) return j;
-    if (written[j]?.reconstructed) return null;
+    if (written[j]?.reconstructed && (op.roots?.length ?? 0) > 1) return null;
   }
   return null;
 }
@@ -151,20 +222,21 @@ export function commit(op, carried) {
     first = cursor = !memory && !globalThis.navigation?.currentEntry && Number.isInteger(history.state?.exact) ? history.state.exact : 0;
     written[cursor] = stamp(cursor, op);
     writeEntry("replaceState", written[cursor]);
-    // After a reload, this document's entries before the current one (`launchVisits`) are paired with visits beneath
-    // on the selected tab, newest first, when the reloaded entry's recorded tab agrees with the rebuilt tab and each
-    // entry is at the URL of the visit beneath the one after it: Back, the app bar's as well as the browser's, then
-    // steps back to it rather than pushing it (#527). Browser traversals also verify the entry's recorded tab (`popped`).
-    const before = launchVisits(), beneath = op.visits ?? [], listed = globalThis.navigation?.entries?.() ?? [], at = globalThis.navigation?.currentEntry?.index;
-    const topAt = beneath.findIndex(([id]) => id === op.top);
-    const tabRoot = topAt < 0 || !op.roots ? 0 : Math.max(0, beneath.findLastIndex(([id], i) => i <= topAt && op.roots.includes(id)));
-    if (priorTab === null || op.tab === undefined || priorTab === op.tab) {
-      for (let k = 1, v = topAt - 1; k <= before.length && v >= tabRoot; k++, v--) {
-        const prevUrl = fullCanonical(before[before.length - k]);
-        if (prevUrl.split("#")[0] !== beneath[v][1]) {
-          break;
-        }
-        const entry = stamp(cursor - k, { ...op, top: beneath[v][0], url: prevUrl });
+    // After a reload, each earlier same-document entry the launch replayed (`op.launched`, oldest first) is paired
+    // with its visit, tab, fragment and beneath stack when the reloaded entry's recorded tab agrees with the rebuilt
+    // tab, carrying the browser's key so Back, Forward and the app bar's Back address that visit (#527; LLP 1038 D7).
+    const launched = op.launched ?? [], listed = globalThis.navigation?.entries?.() ?? [], at = globalThis.navigation?.currentEntry?.index;
+    if (launched.length && (priorTab === null || op.tab === undefined || priorTab === op.tab)) {
+      for (let k = 1; k <= launched.length; k++) {
+        const item = launched[launched.length - k];
+        if (!item) continue;
+        const entry = {
+          exact: cursor - k,
+          id: item.id,
+          url: item.url,
+          tab: item.tab,
+          ...item.beneath?.length && { beneath: item.beneath.join(), under: item.under },
+        };
         const key = at !== undefined ? listed[at - k]?.key : undefined;
         if (key) {
           entry.key = key;
@@ -423,6 +495,7 @@ export function applied(op) {
 }
 /** The browser's Back or Forward, or the echo of a step this history made. */
 export function popstate(event) {
+  if (syncingTarget) return;
   // The browser restores the entry's scroll position once this event is dispatched, in the same task (HTML, "update
   // document for history step application")
   popping = true;

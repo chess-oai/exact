@@ -182,4 +182,52 @@ final class ScrollAnchoringTests: XCTestCase {
         changes.reset()
         XCTAssertTrue(changes.layout.isEmpty && changes.positioned.isEmpty)
     }
+
+    func testOwnerTellGuardAllowsConvergenceAndTripsOnSelfDirtyOscillation() {
+        var guardState = OwnerTellGuard()
+
+        // Many consecutive clean tells in one run-loop turn (e.g. XCTest layout loops) never defer.
+        for _ in 0..<50 {
+            guardState.depth = 1
+            XCTAssertFalse(guardState.recordTell(selfDirtied: false))
+            guardState.depth = 0
+            XCTAssertEqual(guardState.streak, 0)
+            XCTAssertFalse(guardState.deferNext)
+        }
+
+        // Legitimate multi-pass convergence below the threshold resets once a pass finishes clean.
+        for expected in 1..<OwnerTellGuard.maxSelfDirtyPasses {
+            guardState.depth = 1
+            XCTAssertFalse(guardState.recordTell(selfDirtied: true))
+            guardState.depth = 0
+            XCTAssertEqual(guardState.streak, expected)
+            XCTAssertFalse(guardState.deferNext)
+        }
+        guardState.depth = 1
+        XCTAssertFalse(guardState.recordTell(selfDirtied: false))
+        guardState.depth = 0
+        XCTAssertEqual(guardState.streak, 0)
+        XCTAssertFalse(guardState.deferNext)
+
+        // Empty or refused tells also clear an in-progress streak.
+        guardState.depth = 1
+        XCTAssertFalse(guardState.recordTell(selfDirtied: true))
+        guardState.depth = 0
+        XCTAssertEqual(guardState.streak, 1)
+        guardState.recordEmptyOrRefused()
+        XCTAssertEqual(guardState.streak, 0)
+
+        // Six consecutive self-dirtying passes trip deferral to break CA::Transaction::commit() freezes.
+        for pass in 1...OwnerTellGuard.maxSelfDirtyPasses {
+            guardState.depth = 1
+            let tripped = guardState.recordTell(selfDirtied: true)
+            guardState.depth = 0
+            XCTAssertEqual(tripped, pass == OwnerTellGuard.maxSelfDirtyPasses)
+            XCTAssertEqual(guardState.deferNext, pass == OwnerTellGuard.maxSelfDirtyPasses)
+        }
+
+        guardState.resumeAfterAsync()
+        XCTAssertFalse(guardState.deferNext)
+        XCTAssertEqual(guardState.streak, 0)
+    }
 }

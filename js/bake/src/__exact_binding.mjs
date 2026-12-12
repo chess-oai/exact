@@ -4,9 +4,10 @@
 // item 1). typescript.mjs writes one per declaration into the stage; the bake
 // writes this file beside typescript.mjs in its stage, under this name.
 
-import { readdirSync, readFileSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { bare, propertyName, walkRuntime } from './__exact_portable.mjs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
+import { canonicalPath, relativeWithin } from './__exact_env.mjs';
+import { bare, lineColumn, propertyName, walkRuntime } from './__exact_portable.mjs';
 
 const OWN_CODE=/\.[cm]?[jt]sx?$/;
 
@@ -24,11 +25,14 @@ function namesLanguageModel(dir) {
 /** Collect the app's own code in the bundler's runtime graph, whatever declarations the checker read for it;
  * erased imports introduce no tools. */
 export async function languageModelToolSources(stage, options) {
+  stage=canonicalPath(stage);
   if (!namesLanguageModel(stage)) return [];
   const { rolldown } = await import('rolldown');
   const own=id=>{
-    const at=relative(stage,id), path=at.split(sep);
-    return !isAbsolute(at) && path[0]!=='..' && !path.includes('node_modules') && !path.at(-1).startsWith('__exact_')
+    const at=relativeWithin(stage,canonicalPath(id));
+    if (!at) return false;
+    const path=at.split(sep);
+    return !path.includes('node_modules') && !path.at(-1).startsWith('__exact_')
       && OWN_CODE.test(id) && !/\.d\.[cm]?ts$/.test(id);
   };
   const sources=[];
@@ -59,6 +63,107 @@ export async function unownedTools(checker, module, names, { SymbolFlags, TypeFl
       unowned.push(name);
   }
   return unowned;
+}
+
+/** Source names declared in `app.contract.d.ts`'s `SourceMap`, or an empty set. */
+export function declaredSourceNames(stage) {
+  let text='';
+  try { text=readFileSync(resolve(stage,'app.contract.d.ts'),'utf8'); } catch { return new Set(); }
+  const map=text.match(/export interface SourceMap \{\n([\s\S]*?)\n\}/)?.[1] ?? '';
+  return new Set([...map.matchAll(/^\s+("[^"]+"|[A-Za-z_$][\w$]*):/gm)].map(m=>m[1].replace(/^"|"$/g,'')));
+}
+
+/** Declared source names when `app.ts` contains a spread object literal that could be a source table; otherwise null. */
+export function sourceSpreadCandidates(stage, parse) {
+  const names=declaredSourceNames(stage);
+  if (!names.size) return null;
+  const appPath=resolve(stage,'app.ts');
+  if (!existsSync(appPath)) return null;
+  const code=readFileSync(appPath,'utf8');
+  if (!code.includes('...')) return null;
+  const parsed=parse('app.ts',code);
+  if (parsed.errors?.length) return null;
+  let found=false;
+  const visit=node=>{
+    if (found || !node || typeof node!=='object') return;
+    if (Array.isArray(node)) { for (const child of node) visit(child); return; }
+    if (node.type==='ObjectExpression' && node.properties.length>=2 && node.properties.some(p=>p.type==='SpreadElement')) {
+      const directOk=node.properties.every(p=>p.type==='SpreadElement' || (propertyName(p)!==null && names.has(propertyName(p))));
+      if (directOk) { found=true; return; }
+    }
+    for (const key in node) visit(node[key]);
+  };
+  visit(parsed.program ?? parsed);
+  return found ? names : null;
+}
+
+/** Refuse object literals in `app.ts` that compose Contract source tables with overlapping source names (#3304). */
+export async function overlappingSourceSpreads(stage, checker, api, program, sourceNames) {
+  const appPath=resolve(stage,'app.ts');
+  const file=await program.getSourceFile(appPath);
+  if (!file) return [];
+  const code=readFileSync(appPath,'utf8'), at=lineColumn(code), errors=[];
+  const tokenStart=(pos,end)=>{
+    const m=/^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*/.exec(code.slice(pos,end));
+    return pos+(m ? m[0].length : 0);
+  };
+  const isCallable=async sym=>{
+    const t=await checker.getTypeOfSymbol(sym);
+    return Boolean(t && (await checker.getSignaturesOfType(t,api.SignatureKind.Call)).length>0);
+  };
+  const operandKeys=async type=>{
+    if (!type || type.flags & (api.TypeFlags.Any | api.TypeFlags.Unknown | api.TypeFlags.Never)) return [];
+    const parts=api.isUnionType(type) ? type.types : [type];
+    const keys=new Set();
+    for (const part of parts) {
+      if (!part || part.flags & (api.TypeFlags.Any | api.TypeFlags.Unknown | api.TypeFlags.Never)) continue;
+      for (const sym of await checker.getPropertiesOfType(part)) {
+        if (sourceNames.has(sym.name)) keys.add(sym.name);
+      }
+    }
+    return [...keys];
+  };
+  const walk=async node=>{
+    if (!node) return;
+    if (Array.isArray(node.properties) && node.properties.length>=2 && node.properties.some(p=>!p.name && p.expression)) {
+      const objType=await checker.getTypeAtLocation(node);
+      const objProps=objType ? await checker.getPropertiesOfType(objType) : [];
+      let isTable=objProps.length>0;
+      if (isTable) {
+        for (const sym of objProps) {
+          if (!sourceNames.has(sym.name) || !(await isCallable(sym))) { isTable=false; break; }
+        }
+      }
+      if (isTable) {
+        const seen=new Map();
+        for (const p of node.properties) {
+          const where=at(tokenStart(p.pos,p.end));
+          if (!p.name && p.expression) {
+            const label=`\`...${code.slice(p.expression.pos,p.expression.end).trim()}\``;
+            const spreadType=await checker.getTypeAtLocation(p.expression);
+            for (const name of await operandKeys(spreadType)) {
+              if (seen.has(name)) errors.push(`app.ts:${where}: duplicate source ${JSON.stringify(name)}: answered by both ${seen.get(name)} and ${label}`);
+              else seen.set(name,label);
+            }
+          } else if (p.name) {
+            const name=p.name.text ?? p.name.expression?.text;
+            if (name && sourceNames.has(name)) {
+              const label=`property \`${name}\``;
+              if (seen.has(name)) errors.push(`app.ts:${where}: duplicate source ${JSON.stringify(name)}: answered by both ${seen.get(name)} and ${label}`);
+              else seen.set(name,label);
+            }
+          }
+        }
+      }
+    }
+    if (typeof node.forEachChild==='function') {
+      const kids=[];
+      node.forEachChild(c=>{ kids.push(c); });
+      for (const c of kids) await walk(c);
+    }
+  };
+  await walk(file);
+  return errors;
 }
 
 /** Literal model tools in reachable data code; unresolved expressions retain the runtime check. */
@@ -351,7 +456,16 @@ function binding(name, declaration, implementations, dom=()=>[], members={}, tar
     const args = params ? `{ ${platformOptions ? '...options, ' : ''}${params.join(', ')} }` : 'options';
     const body=`{ extension: ${JSON.stringify(extension)}, ${imported}${verb}: ${JSON.stringify(fn)}, args: ${args} }`;
     const takesKeyed=Object.values(entry.options ?? {}).some(t=>keyed(pathless(t)));
-    const made=takesKeyed || entry.sequence ? `ordered(${JSON.stringify(entry.sequence ?? null)}, ${body}${decoded})` : `call(${body}${decoded})`;
+    // A target the send does not support keeps the host's NotSupportedError: its record keys and size limits say
+    // nothing of it (LLP 1133.004 D5). The precondition is still validated at bake time (`precondition` throws).
+    const checked=entry.precondition===undefined ? '' : precondition(entry, declaration, extension, imported, keyed, target);
+    const implTargets=declaration.kind==='implementation' && Array.isArray(declaration.targets) ? declaration.targets : null;
+    const unsupported=Array.isArray(entry.substitute?.unsupported) ? entry.substitute.unsupported : [];
+    const absentHere=entry.answers===null && !!target && (unsupported.includes(target) || (implTargets!==null && !implTargets.includes(target)));
+    const absentSpec=entry.answers===null && !target && (unsupported.length || implTargets!==null) ? JSON.stringify({ unsupported, targets: implTargets }) : null;
+    const pre=entry.substitute?.unsupported?.includes(target) || !checked ? '' : checked;
+    const orderedArgs=[JSON.stringify(entry.sequence ?? null), body, ...(wired ? [decoded ? 'true' : 'false'] : []), ...(pre || absentSpec ? [pre || 'undefined'] : []), ...(absentSpec ? [absentSpec] : [])];
+    const made=absentHere ? `absentCall(${body}${wired ? ', false' : ''})` : takesKeyed || entry.sequence ? `ordered(${orderedArgs.join(', ')})` : `call(${body}${decoded})`;
     const result = keyedList ? `.then((items: ${itemShape}Result[]) => items.map(item => new ${itemShape}<${itemShape}Result>(Object.fromEntries(Object.entries(item).filter(([, v]) => v != null)))))` : entry.answers === null ? '.then(() => undefined)' : '';
     lines.push(`export function ${fn}(${signature}): Promise<${promised}> {`,
       `  return ${made}${result};`, '}');
@@ -388,13 +502,28 @@ function binding(name, declaration, implementations, dom=()=>[], members={}, tar
     '  }',
     '  const o: any = {}; for (const k of keys) o[k] = fromWire(v[k]); return o;',
     '}');
-  if (anyKeyed || (declaration.names ?? []).some(e=>e.sequence)) lines.push(...ORDERED(shapes,keyed,wired,extension,declaration.names ?? []));
+  const clipboardOrdering = (target === 'android' || target === null) && extension === 'clipboard';
+  const anyAbsentCall = (declaration.names ?? []).some(e => e.answers === null && !e.event && (
+    (!!target && (!!e.substitute?.unsupported?.includes(target) || (declaration.kind === 'implementation' && Array.isArray(declaration.targets) && !declaration.targets.includes(target))))
+    || (!target && ((e.substitute?.unsupported?.length ?? 0) > 0 || (declaration.kind === 'implementation' && Array.isArray(declaration.targets))))
+  ));
+  if (anyKeyed || (declaration.names ?? []).some(e=>e.sequence) || anyAbsentCall) lines.push(...ORDERED(shapes,keyed,wired,extension,declaration.names ?? [],clipboardOrdering));
   lines.push(
+    'function wireBody(body: { extension: string; owner?: string; source?: string; send?: string; args: unknown }): string {',
+    '  const nonFinite: string[] = [];',
+    '  let args: unknown = null;',
+    '  const text = JSON.stringify(body, function(this: any, k: string, v: any) {',
+    '    if (this === body && k === "args") args = v && typeof v === "object" && !Array.isArray(v) ? v : null;',
+    '    else if (this === args && k && typeof v === "number" && !Number.isFinite(v)) nonFinite.push(k);',
+    '    return v;',
+    '  });',
+    '  return nonFinite.length ? `${text.slice(0, -1)},"exact:nonFinite":${JSON.stringify(nonFinite)}}` : text;',
+    '}',
     `function call(body: { extension: string; owner?: string; source?: string; send?: string; args: unknown }${wired ? ', bytes = false' : ''}): Promise<any> {`,
     ...(wired ? ['  body = { ...body, args: toWire(body.args) };'] : []),
     '  const name = `${body.extension}.${body.source ?? body.send}`;',
     '  const via = (globalThis as any).__exact_module;',
-    `  const answer: Promise<any> = via ? via(body) : fetch("exact-native:", { method: "POST", body: JSON.stringify(body), exactIndependentHttp: { maxResponseBytes: ${extension === 'clipboard' ? '(body.send === "read" || body.send === "readText") ? 8388608 : 1048576' : '1048576'} } } as any)`,
+    `  const answer: Promise<any> = via ? via(body) : fetch("exact-native:", { method: "POST", body: wireBody(body), exactIndependentHttp: { maxResponseBytes: ${extension === 'clipboard' ? '(body.send === "read" || body.send === "readText") ? 8388608 : 1048576' : '1048576'} } } as any)`,
     '    .then((r: any) => r.text().then((t: string) => {',
     '      if (r.status === 200) return JSON.parse(t);',
     '      if (r.status === 500 && r.headers?.get("content-type")?.split(";", 1)[0].trim().toLowerCase() === "application/json") {',
@@ -469,14 +598,54 @@ function keyedClass(shape, keys, returned, supported) {
     '}'];
 }
 
+/** A `sequence` send's precondition (LLP 1133.006 D2, D8; expo/exact#1588): what a call may hold, `{types,
+ * promised}`, decided when the call is made and before it takes its place. A bake that knows its target answers it
+ * here: `types` are the call's record keys whose `targets` admit the target, `promised` the source substitute's for
+ * the target. A bake serving several hosts asks the source's synchronous form when the call is made
+ * (`preconditionNow`). */
+function precondition(entry, declaration, extension, imported, keyed, target) {
+  const source=(declaration.names ?? []).find(e=>e.source===entry.precondition);
+  const fields=source && declaration.shapes?.[String(source.answers)];
+  // What the Contract check accepts (contract/cli/src/declaration/precondition.rs): a non-empty `sequence`, one option
+  // of a keyed record shape (`"record"` an object), and a source with a non-empty synchronous name, no options, an
+  // answer of types and promised, and implementation targets, where it names them, that are a non-empty list.
+  const records=Object.values(entry.options ?? {}).map(t=>keyed(t && typeof t==='object' ? t.type : t)).filter(r=>r && !Array.isArray(r));
+  const natives=source?.substitute?.implementationTargets;
+  const nativesOk=natives==null || (Array.isArray(natives) && natives.length>0 && natives.every(t=>typeof t==='string'));
+  if (typeof entry.sequence!=='string' || !entry.sequence || records.length!==1 || typeof source?.sync?.name!=='string' || !source.sync.name || !nativesOk || Object.keys(source.options ?? {}).length || fields?.types!=='string[]' || fields?.promised!=='bool')
+    throw new Error(`${entry.send ?? entry.source}'s precondition ${JSON.stringify(entry.precondition)} needs a sequence, one keyed option, and a source of this interface with a synchronous form, no options, an answer of types and promised and, if it names them, some implementation targets`);
+  const record=records[0];
+  // A target's answer is its entry laid over the default, as the runner answers it (runner/src/runner/modules.rs
+  // `value_of`, `admit::overlay`: an object field merges, any other field replaces).
+  const overlay=(base, over)=>{
+    if (!over || typeof over!=='object' || Array.isArray(over) || !base || typeof base!=='object' || Array.isArray(base)) return over===undefined ? base : over;
+    const out={ ...base };
+    for (const [k, v] of Object.entries(over)) out[k]=overlay(base[k], v);
+    return out;
+  };
+  const answerOf=(t)=>overlay(source.substitute?.default ?? {}, source.substitute?.targets?.[t]) ?? {};
+  // The answers of the targets that answer natively: where the host cannot be asked, it may be one of them.
+  const answers=Array.isArray(natives) ? natives.map(answerOf)
+    : [source.substitute?.default ?? {}, ...Object.keys(source.substitute?.targets ?? {}).map(answerOf)];
+  if (target) {
+    const promised=answerOf(target).promised ?? true;
+    const types=Object.keys(record).filter(k=>!record[k]?.targets || record[k].targets.includes(target));
+    return `() => (${JSON.stringify({ types, promised })})`;
+  }
+  // Where the host cannot be asked: what every one of those answers admits.
+  const closed={ types: Object.keys(record).filter(k=>answers.every(a=>!Array.isArray(a.types) || a.types.includes(k))), promised: answers.every(a=>a.promised!==false) };
+  return `() => preconditionNow({ extension: ${JSON.stringify(extension)}, ${imported}sync: ${JSON.stringify(source.sync.name)}, args: {} }, ${JSON.stringify(closed)})`;
+}
+
 /** The calls taken in order (LLP 1133.006 D2): a call of a `sequence` supersedes the one before it that has not
  * gone to the module, which rejects `AbortError`; a keyed shape's data is read at the call (its views' bytes
  * copied) and awaited after, each key's bytes or text held to its `maxBytes`, and so is an option's. What is given
  * at once is held to its bounds before the call takes its place, so a call refused then supersedes nothing; the
  * settled call is held to the native module request's 4 MiB, its bytes counted as base64 (D2). */
-function ORDERED(shapes, keyed, wired, extension, names) {
+function ORDERED(shapes, keyed, wired, extension, names, clipboardOrdering = false) {
   const most=(entries)=>Object.fromEntries(entries.filter(([,t])=>t?.maxBytes).map(([k,t])=>[k,t.maxBytes]));
   const bounds=Object.fromEntries(Object.keys(shapes).filter(s=>keyed(s)).map(s=>[s,most(Object.entries(keyed(s)))]));
+  const pathKeys=Object.fromEntries(Object.keys(shapes).filter(s=>keyed(s)).map(s=>[s,Object.entries(keyed(s)).filter(([,t])=>t?.type==='path').map(([k])=>k)]).filter(([,ks])=>ks.length));
   const options=Object.fromEntries(names.filter(e=>!e.event).map(e=>[`${extension}.${e.send ?? e.source}`,most(Object.entries(e.options ?? {}))]).filter(([,b])=>Object.keys(b).length));
   return [
     // One registry for every binding: an interface's keyed value passed to its implementation's call keeps its data.
@@ -485,18 +654,33 @@ function ORDERED(shapes, keyed, wired, extension, names) {
     `const OPTION_BOUNDS: Record<string, Record<string, number>> = ${JSON.stringify(options)};`,
     // The host's bound counts the request's grants, URL and headers beside the body: they are left 64 KiB.
     'const MOST_REQUEST = 4 * 1024 * 1024 - 64 * 1024;',
-    'function utf8(s: string): number { let n = 0; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xdc00 ? (i++, 4) : 3; } return n; }',
+    'const ENCODER = typeof (globalThis as any).TextEncoder === "function" ? new (globalThis as any).TextEncoder() : null;',
+    // A surrogate pair is 4 bytes; a lone surrogate is U+FFFD's 3, as TextEncoder writes it, and the unit after it counts alone.
+    'function utf8(s: string): number {',
+    '  if (!s.length) return 0;',
+    '  if (ENCODER) { try { return ENCODER.encode(s).length; } catch {} }',
+    '  let bytes = 0;',
+    '  for (let i = 0; i < s.length; i++) {',
+    '    const c = s.charCodeAt(i);',
+    '    if (c >= 0xd800 && c <= 0xdbff) {',
+    '      const next = s.charCodeAt(i + 1);',
+    '      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++; continue; }',
+    '    }',
+    '    bytes += c < 0x80 ? 1 : c < 0x800 ? 2 : 3;',
+    '  }',
+    '  return bytes;',
+    '}',
     'const sizeOf = (d: any): number => d instanceof Uint8Array ? d.length : typeof d === "string" ? utf8(d) : 0;',
-    'const over = (name: string, t: string, d: any, most: number) => failed(`${name}: ${t} is ${sizeOf(d)} bytes, over ${most}${typeof d === "string" ? "" : ": pass an app:/ path"}`, "DataError");',
+    'const over = (name: string, t: string, d: any, size: number, most: number) => failed(`${name}: ${t} is ${size} bytes, over ${most}${typeof d === "string" ? "" : ": pass an app:/ path"}`, "DataError");',
     '/** What is given now, held to its bounds; a promise is held when it resolves (`settled`). */',
     'function bounded(v: any, name: string): void {',
-    '  for (const [o, most] of Object.entries(OPTION_BOUNDS[name] ?? {})) { const d = v?.[o]; if (d != null && typeof d.then !== "function" && sizeOf(d) > most) throw over(name, o, d, most); }',
+    '  for (const [o, most] of Object.entries(OPTION_BOUNDS[name] ?? {})) { const d = v?.[o]; if (d != null && typeof d.then !== "function") { const n = sizeOf(d); if (n > most) throw over(name, o, d, n, most); } }',
     '  const each = (x: any): void => {',
     '    if (Array.isArray(x)) return x.forEach(each);',
     '    if (!x || typeof x !== "object" || x instanceof Uint8Array) return;',
     '    if (typeof x.keyed !== "string") return Object.values(x).forEach(each);',
     '    const most = BOUNDS[x.keyed] ?? {};',
-    '    for (const t of Object.keys(x.items)) { const d = x.items[t]; if (d != null && typeof d.then !== "function" && most[t] != null && sizeOf(d) > most[t]) throw over(name, t, d, most[t]); }',
+    '    for (const t of Object.keys(x.items)) { const d = x.items[t]; if (d != null && typeof d.then !== "function" && most[t] != null) { const n = sizeOf(d); if (n > most[t]) throw over(name, t, d, n, most[t]); } }',
     '  };',
     '  each(v);',
     '}',
@@ -525,7 +709,7 @@ function ORDERED(shapes, keyed, wired, extension, names) {
     '    for (const t of Object.keys(v.items)) {',
     '      let d: any;',
     '      try { d = copied(await v.items[t]); } catch (e: any) { throw failed(`${name}: the data for ${t} was refused: ${e?.message ?? e}`, "NotAllowedError"); }',
-    '      if (most[t] != null && sizeOf(d) > most[t]) throw over(name, t, d, most[t]);',
+    '      if (most[t] != null) { const n = sizeOf(d); if (n > most[t]) throw over(name, t, d, n, most[t]); }',
     '      out[t] = d;',
     '    }',
     '    return out;',
@@ -533,18 +717,192 @@ function ORDERED(shapes, keyed, wired, extension, names) {
     '  if (v && typeof v === "object" && !(v instanceof Uint8Array)) { const o: any = {}; for (const f of Object.keys(v)) o[f] = await settled(v[f], name); return o; }',
     '  return v;',
     '}',
-    `function ordered(group: string | null, body: { extension: string; owner?: string; send?: string; source?: string; args: unknown }${wired ? ', bytes = false' : ''}): Promise<any> {`,
+    '// The door\'s refusal where the host installs no synchronous call at all (js/src/door.rs), word for word.',
+    'const NO_SYNCHRONOUS_CALL = "NotSupportedError: no app native module is installed for native.call";',
+    '/** A precondition asked of the host when the call is made, by a bake serving several hosts. In a browser, with no',
+    ' * sync global, and where the host has no synchronous call at all (a painted desktop), the host is not one a',
+    ' * precondition restricts, and nothing is refused. Any other failure (outside an answer, in background work, an',
+    ' * error or a malformed answer) refuses what the answers of the source\'s implementation targets refuse (`closed`). */',
+    'function preconditionNow(body: { extension: string; owner?: string; sync: string; args: unknown }, closed: { types: string[]; promised: boolean }): any {',
+    '  const g = globalThis as any;',
+    '  if (typeof g.document === "object" || typeof g.WorkerGlobalScope === "function") return null;',
+    '  if (typeof g.__exact_module_sync !== "function") return null;',
+    '  let v: any;',
+    '  try { v = g.__exact_module_sync(body); }',
+    '  catch (e: any) {',
+    '    const why = String(e?.message ?? e);',
+    '    if (why === NO_SYNCHRONOUS_CALL) return null;',
+    '    return { ...closed, why };',
+    '  }',
+    '  if (v && Array.isArray(v.types) && v.types.every((t: unknown) => typeof t === "string") && typeof v.promised === "boolean") return v;',
+    '  return { ...closed, why: `${body.extension}.${body.sync} answered ${JSON.stringify(v)}` };',
+    '}',
+    '/** The call refused by its precondition\'s answer: every type of the whole call first, before any value is read,',
+    ' * then promised data. */',
+    'function admitted(args: any, answer: any, name: string): void {',
+    '  if (!answer) return;',
+    '  const items: Record<string, unknown>[] = [];',
+    '  const each = (x: any): void => {',
+    '    if (Array.isArray(x)) return x.forEach(each);',
+    '    if (!x || typeof x !== "object" || x instanceof Uint8Array) return;',
+    '    if (typeof x.keyed !== "string") return Object.values(x).forEach(each);',
+    '    items.push(x.items);',
+    '  };',
+    '  each(args);',
+    '  const why = answer.why ? ` (a development build serving several hosts could not ask this one: ${answer.why})` : "";',
+    '  const type = items.flatMap(i => Object.keys(i)).find(t => !answer.types.includes(t));',
+    '  if (type !== undefined) answered({ error: "NotAllowedError", message: `Type ${type} not supported on write.${why}` }, name);',
+    '  const promised = items.some(i => Object.values(i).some((d: any) => d != null && typeof d.then === "function"));',
+    '  if (promised && !answer.promised) answered({ error: "NotSupportedError", message: `data given as a promise is not written on this host yet${why}` }, name);',
+    '}',
+    ...(clipboardOrdering ? [
+      `const PATH_KEYS: Record<string, string[]> = ${JSON.stringify(pathKeys)};`,
+      'const SKIP_ORDER = Symbol("skip-order");',
+      'function hasPromise(v: any): boolean {',
+      '  if (Array.isArray(v)) return v.some(hasPromise);',
+      '  if (!v || typeof v !== "object" || v instanceof Uint8Array) return false;',
+      '  if (typeof v.keyed === "string" && v.items) return Object.values(v.items).some((d: any) => d != null && typeof d.then === "function");',
+      '  return Object.values(v).some(hasPromise);',
+      '}',
+      'function resolvedPaths(v: any, out: string[] = []): string[] {',
+      '  if (Array.isArray(v)) { v.forEach(x => resolvedPaths(x, out)); return out; }',
+      '  if (!v || typeof v !== "object" || v instanceof Uint8Array) return out;',
+      '  if (typeof v.keyed === "string" && v.items) {',
+      '    for (const k of PATH_KEYS[v.keyed] ?? []) { const d = v.items[k]; if (typeof d === "string") out.push(d); }',
+      '    return out;',
+      '  }',
+      '  Object.values(v).forEach(x => resolvedPaths(x, out));',
+      '  return out;',
+      '}',
+      'function unwrapSync(v: any, stripPromises: boolean): any {',
+      '  if (Array.isArray(v)) return v.map(x => unwrapSync(x, stripPromises));',
+      '  if (!v || typeof v !== "object" || v instanceof Uint8Array) return v;',
+      '  if (typeof v.keyed === "string" && v.items) {',
+      '    const out: any = {};',
+      '    for (const k of Object.keys(v.items)) { const d = v.items[k]; out[k] = stripPromises && d != null && typeof d.then === "function" ? "" : d; }',
+      '    return out;',
+      '  }',
+      '  const out: any = {}; for (const k of Object.keys(v)) out[k] = unwrapSync(v[k], stripPromises); return out;',
+      '}',
+      'function clipboardShapeAdmitted(send: string | undefined, args: any): boolean {',
+      '  if (send === "writeText") return typeof args?.data === "string";',
+      '  if (send !== "write") return true;',
+      '  if (!Array.isArray(args?.data) || args.data.length !== 1) return false;',
+      '  const item = args.data[0];',
+      '  if (!item || typeof item.keyed !== "string" || !item.items) return false;',
+      '  const keys = Object.keys(item.items);',
+      '  if (!keys.length) return false;',
+      '  for (const k of keys) {',
+      '    const d = item.items[k];',
+      '    if (d != null && typeof d.then === "function") continue;',
+      '    if ((k === "text/plain" || k === "text/html") && typeof d !== "string") return false;',
+      '    if (k === "image/png" && typeof d !== "string" && !(d instanceof Uint8Array)) return false;',
+      '  }',
+      '  return true;',
+      '}',
+      '/** Reserve an Android clipboard write sequence ticket before awaiting promised data (LLP 1133.006 D2). */',
+      'function clipboardOrder(waiting: boolean, paths: string[]): string | symbol | null {',
+      '  const g = globalThis as any;',
+      '  if (typeof g.document === "object" || typeof g.WorkerGlobalScope === "function") return null;',
+      '  if (typeof g.__exact_module_sync !== "function") return null;',
+      '  let v: any;',
+      '  try { v = g.__exact_module_sync({ extension: "clipboard", sync: "writeOrder", args: { waiting, paths } }); }',
+      '  catch { return null; }',
+      '  if (v && v.skip === true) return SKIP_ORDER;',
+      '  return v && typeof v.order === "string" && v.order.length ? v.order : null;',
+      '}',
+      'function clipboardOrderCurrent(order: string): boolean {',
+      '  const g = globalThis as any;',
+      '  if (typeof g.__exact_module_sync !== "function") return true;',
+      '  try {',
+      '    const v = g.__exact_module_sync({ extension: "clipboard", sync: "writeOrder", args: { order } });',
+      '    if (v && typeof v.current === "boolean") return v.current;',
+      '  } catch {}',
+      '  return true;',
+      '}',
+      'function watchClipboardOrder(order: string, onSuperseded: () => void): () => void {',
+      '  const g = globalThis as any;',
+      '  if (typeof g.__exact_sequence_watch === "function") {',
+      '    return g.__exact_sequence_watch("clipboard:write", (latest: string) => { if (latest !== order) onSuperseded(); });',
+      '  }',
+      '  return () => {};',
+      '}',
+    ] : []),
+    'function unwrapAbsent(v: any): any {',
+    '  if (v == null) return v;',
+    '  if (typeof v === "string") return utf8(v) > MOST_REQUEST ? "" : v;',
+    '  if (v instanceof Uint8Array || v instanceof ArrayBuffer || ArrayBuffer.isView(v) || typeof v.then === "function") return null;',
+    '  if (Array.isArray(v)) return v.map(unwrapAbsent);',
+    '  if (typeof v === "object") {',
+    '    const k = KEYED.get(v);',
+    '    const items = k ? k.items : typeof v.keyed === "string" && v.items ? v.items : null;',
+    '    if (items) { const o: any = {}; for (const t of Object.keys(items)) { const d = items[t]; if (typeof d === "string" && utf8(d) <= MOST_REQUEST) o[t] = d; } return o; }',
+    '    const o: any = {}; for (const f of Object.keys(v)) o[f] = unwrapAbsent(v[f]); return o;',
+    '  }',
+    '  return v;',
+    '}',
+    `function absentCall(body: { extension: string; owner?: string; send?: string; source?: string; args: unknown }${wired ? ', bytes = false' : ''}): Promise<any> {`,
+    `  return call({ ...body, args: unwrapAbsent(body.args) }${wired ? ', bytes' : ''});`,
+    '}',
+    'let CACHED_TARGET: string | null | undefined;',
+    'function hostTargetSync(): string | null {',
+    '  if (CACHED_TARGET !== undefined) return CACHED_TARGET;',
+    '  const g = globalThis as any;',
+    '  if (typeof g.document === "object" || typeof g.WorkerGlobalScope === "function") return (CACHED_TARGET = "web");',
+    '  if (typeof g.__exact_module_sync === "function") {',
+    '    try { const t = g.__exact_module_sync({ extension: "exact", sync: "target", args: {} }); if (typeof t === "string" && t) return (CACHED_TARGET = t); } catch {}',
+    '  }',
+    '  return null;',
+    '}',
+    'function hostTargetAsync(): Promise<string | null> {',
+    '  const sync = hostTargetSync();',
+    '  if (sync !== null) return Promise.resolve(sync);',
+    '  const via = (globalThis as any).__exact_module;',
+    '  if (via) return Promise.resolve(null);',
+    '  return fetch("exact-native:", { method: "POST", body: JSON.stringify({ extension: "exact", query: "target" }) } as any)',
+    '    .then((r: any) => r.status === 200 ? r.text().then((t: string) => { const v = JSON.parse(t); return typeof v === "string" ? (CACHED_TARGET = v) : null; }) : null)',
+    '    .catch(() => null);',
+    '}',
+    'function matchesAbsent(target: string | null, spec?: { unsupported: string[]; targets: string[] | null }): boolean {',
+    '  return !!spec && !!target && (spec.unsupported.includes(target) || (spec.targets !== null && !spec.targets.includes(target)));',
+    '}',
+    `function ordered(group: string | null, body: { extension: string; owner?: string; send?: string; source?: string; args: unknown }${wired ? ', bytes = false' : ''}, pre?: () => any, absent?: { unsupported: string[]; targets: string[] | null }): Promise<any> {`,
     '  const name = `${body.extension}.${body.send ?? body.source}`, args = taken(body.args);',
-    '  try { bounded(args, name); } catch (e) { return Promise.reject(e); }',
-    '  if (group === null) return settled(args, name).then(a => call({ ...body, args: sendable(a, name, body) }' + (wired ? ', bytes' : '') + '));',
+    `  if (absent && matchesAbsent(hostTargetSync(), absent)) return absentCall({ ...body, args }${wired ? ', bytes' : ''});`,
+    `  const orAbsent = (e: unknown): Promise<any> => !absent ? Promise.reject(e) : hostTargetAsync().then(t => matchesAbsent(t, absent) ? absentCall({ ...body, args }${wired ? ', bytes' : ''}) : Promise.reject(e));`,
+    '  try { if (pre) admitted(args, pre(), name); bounded(args, name); } catch (e) { return orAbsent(e); }',
+    '  if (group === null) return settled(args, name).then(a => call({ ...body, args: sendable(a, name, body) }' + (wired ? ', bytes' : '') + '), orAbsent);',
+    ...(clipboardOrdering ? [
+      '  const promised = hasPromise(args);',
+      '  if (!promised) {',
+      '    try { sendable(unwrapSync(args, false), name, body); } catch (e) { return orAbsent(e); }',
+      '  }',
+      '  if (!clipboardShapeAdmitted(body.send, args)) {',
+      '    return settled(args, name).then(a => call({ ...body, args: sendable(a, name, body) }' + (wired ? ', bytes' : '') + '), orAbsent);',
+      '  }',
+      '  const order = clipboardOrder(promised, resolvedPaths(args));',
+      '  if (order === SKIP_ORDER) {',
+      '    return call({ ...body, args: unwrapSync(args, true) }' + (wired ? ', bytes' : '') + ');',
+      '  }',
+    ] : []),
     '  const n = (LATEST[group] = (LATEST[group] ?? 0) + 1);',
     '  SUPERSEDE[group]?.();',
     '  return new Promise((resolve, reject) => {',
     '    let live = true;',
-    '    const done = () => { live = false; if (LATEST[group] === n) SUPERSEDE[group] = undefined; };',
-    '    SUPERSEDE[group] = () => { live = false; reject(failed(`${name}: a later call superseded it`, "AbortError")); };',
-    '    settled(args, name).then(a => { if (!live) return; done(); let sent: any; try { sent = sendable(a, name, body); } catch (e) { return reject(e); } call({ ...body, args: sent }' + (wired ? ', bytes' : '') + ').then(resolve, reject); },',
-    '      e => { if (live) { done(); reject(e); } });',
+    '    let releaseWatch: (() => void) | null = null;',
+    '    const done = () => { live = false; if (releaseWatch) { const r = releaseWatch; releaseWatch = null; r(); } if (LATEST[group] === n) SUPERSEDE[group] = undefined; };',
+    '    const supersede = () => { if (!live) return; done(); reject(failed(`${name}: a later call superseded it`, "AbortError")); };',
+    '    SUPERSEDE[group] = supersede;',
+    ...(clipboardOrdering ? ['    if (typeof order === "string" && promised) releaseWatch = watchClipboardOrder(order, supersede);'] : []),
+    '    settled(args, name).then(a => {',
+    '      if (!live) return;',
+    '      done();',
+    ...(clipboardOrdering ? ['      if (typeof order === "string" && !clipboardOrderCurrent(order)) return reject(failed(`${name}: a later call superseded it`, "AbortError"));'] : []),
+    '      let sent: any;',
+    '      try { sent = sendable(a, name, body); } catch (e) { orAbsent(e).then(resolve, reject); return; }',
+    ...(clipboardOrdering ? ['      if (typeof order === "string") sent = { ...sent, "exact:clipboardOrder": order };'] : []),
+    '      call({ ...body, args: sent }' + (wired ? ', bytes' : '') + ').then(resolve, reject);',
+    '    }, e => { if (live) { done(); orAbsent(e).then(resolve, reject); } });',
     '  });',
     '}',
   ];

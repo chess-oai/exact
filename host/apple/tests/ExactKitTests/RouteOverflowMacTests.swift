@@ -4,7 +4,9 @@ import XCTest
 @testable import ExactKit
 
 final class RouteOverflowMacTests: XCTestCase {
-    func testScaledRouteKeepsItsOriginalBorderAndExtendsEachAxis() throws {
+    /// A scaled route counts where it is drawn on each axis, its laid-out box
+    /// no more, as Chromium's document counts a transformed root.
+    func testAScaledRouteCountsWhereItIsDrawnOnEachAxis() throws {
         #if os(macOS)
         _ = NSApplication.shared
         #endif
@@ -21,8 +23,8 @@ final class RouteOverflowMacTests: XCTestCase {
         let reach = route.documentOverflow(in: p.root)
         XCTAssertEqual(reach.minX, -100, accuracy: 0.01)
         XCTAssertEqual(reach.maxX, 200, accuracy: 0.01)
-        XCTAssertEqual(reach.minY, 0, accuracy: 0.01)
-        XCTAssertEqual(reach.maxY, 100, accuracy: 0.01)
+        XCTAssertEqual(reach.minY, 25, accuracy: 0.01)
+        XCTAssertEqual(reach.maxY, 75, accuracy: 0.01)
     }
 
     func testWindowOverflowAfterFirstPixelAndAfterAResize() throws {

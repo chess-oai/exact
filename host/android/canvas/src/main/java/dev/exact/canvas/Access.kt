@@ -62,7 +62,7 @@ internal class Access(private val host: View) {
         /** Where a table's row or cell stands, from 1, and what it covers; a table's rows and columns in [rows] and
          * [columns]. 0: none. */
         val row: Int, val rows: Int, val column: Int, val columns: Int,
-        val name: String, val value: String, val hint: String, val testId: String,
+        val name: String, val value: String, val hint: String, val testId: String, val roleDescription: String,
         val targets: List<Pair<Int, String>>,
     ) {
         val children = ArrayList<Int>(0)
@@ -106,7 +106,7 @@ internal class Access(private val host: View) {
                 nodes.add(Node(
                     w[i], w[i + 1], w[i + 2], w[i + 3], w[i + 4], w[i + 5], w[i + 6], w[i + 7], w[i + 8],
                     float(i + 9), float(i + 10), float(i + 11), w[i + 12], w[i + 13],
-                    w[i + 14], w[i + 15], w[i + 16], w[i + 17], string(), string(), string(), string(),
+                    w[i + 14], w[i + 15], w[i + 16], w[i + 17], string(), string(), string(), string(), string(),
                     List(w[at++]) { w[at++] to string() },
                 ))
             }
@@ -124,6 +124,7 @@ internal class Access(private val host: View) {
             if (node.parent == 0) info.setParent(host) else info.setParent(host, node.parent)
             node.actions.forEach(info::addAction)
             if (node.name.isNotEmpty()) info.hintText = node.name
+            if (node.roleDescription.isNotEmpty()) info.extras.putCharSequence(ROLE, node.roleDescription)
             applyId(info, host, node.testId)
         }
 
@@ -133,6 +134,7 @@ internal class Access(private val host: View) {
             if (node.parent == 0) info.setParent(host) else info.setParent(host, node.parent)
             node.actions.forEach(info::addAction)
             if (node.name.isNotEmpty()) info.contentDescription = node.name
+            if (node.roleDescription.isNotEmpty()) info.extras.putCharSequence(ROLE, node.roleDescription)
             applyId(info, host, node.testId)
         }
     }
@@ -156,6 +158,8 @@ internal class Access(private val host: View) {
     var others: () -> List<View> = { emptyList() }
     /** A media node's controller, by the node's view id, where the reader hosts one ([Natives.controller]). */
     var controller: (Int) -> View? = { null }
+    /** A hosted `iframe`'s `WebView`, by the node's view id ([Natives.webView]), so its `testId` is reported once. */
+    var webView: (Int) -> View? = { null }
     private var placed = ArrayList<FieldText>()
     /** Controllers told where they stand, and what each was told. */
     private val standing = HashMap<View, Stand>()
@@ -172,7 +176,7 @@ internal class Access(private val host: View) {
         val n = nodes[id] ?: return "node $id (gone)"
         val state = buildList {
             if (n.role == HEADING) add("heading"); if (n.role == LINK) add("link"); if (n.role == TAB) add("tab ${n.at} of ${n.of}")
-            if (n.has(CHECKABLE)) add(if (n.has(CHECKED)) "checked" else "not checked")
+            if (n.has(CHECKABLE)) add(if (n.has(MIXED)) "mixed" else if (n.has(CHECKED)) "checked" else "not checked")
             if (n.has(SELECTED)) add("selected"); if (n.has(DISABLED)) add("disabled")
             if (n.has(EXPANDABLE)) add(if (n.has(EXPANDED)) "expanded" else "collapsed")
             if (n.has(RANGE)) add("${n.now} in ${n.min}..${n.max}")
@@ -366,7 +370,7 @@ internal class Access(private val host: View) {
         val info = if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo(host, n.id) else Legacy.node(host, n.id)
         info.packageName = host.context.packageName
         info.className = kind(n)
-        applyId(info, host, n.testId)
+        if (n.view == 0 || webView(n.view)?.let(::webViewTestId) != n.testId) applyId(info, host, n.testId)
         if (n.parent == 0 || n.parent !in nodes) info.setParent(host) else info.setParent(host, n.parent)
         host.getLocationOnScreen(at)
         box.set(at[0] + n.x, at[1] + n.y, at[0] + n.x + n.w, at[1] + n.y + n.h)
@@ -393,45 +397,67 @@ internal class Access(private val host: View) {
         val state = if (n.role == SPIN_BUTTON && n.value.isEmpty() && n.has(RANGE)) java.text.NumberFormat.getInstance().format(n.now.toDouble()) else n.value
         if (n.role != EDIT && state.isNotEmpty()) { if (Build.VERSION.SDK_INT >= 30) info.stateDescription = state else Legacy.state(info, state) }
         if (n.hint.isNotEmpty()) info.tooltipText = n.hint
+        val selectionMode = if (n.has(MULTISELECTABLE)) AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_MULTIPLE else AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_SINGLE
+        fun childCount(n: Node): Int {
+            if (n.of != 0) return n.of
+            var sawUnknown = false
+            var max = 0
+            for (child in n.children) {
+                val of = nodes[child]?.of ?: 0
+                if (of > max) max = of else if (of < 0) sawUnknown = true
+            }
+            return if (max > 0) max else if (sawUnknown) -1 else 0
+        }
         when (n.role) {
             HEADING -> info.isHeading = true
             LINK -> info.extras.putCharSequence(ROLE, "link")
             TAB -> {
                 // As Material's own tabs and navigation bar items say it: a tab, its place, and whether it is selected.
                 info.extras.putCharSequence(ROLE, "Tab")
-                if (n.of > 0) info.collectionItemInfo = item(0, n.at - 1, n.has(SELECTED))
+                if (n.at > 0) info.collectionItemInfo = item(0, n.at - 1, n.has(SELECTED))
             }
-            TABLIST -> if (n.of > 0) info.collectionInfo = collection(1, n.of, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_SINGLE)
+            TABLIST -> if (n.of > 0 || n.of == -1) info.collectionInfo = collection(1, n.of, selectionMode)
             SLIDER, SPIN_BUTTON, PROGRESS -> if (n.has(RANGE)) info.rangeInfo = if (Build.VERSION.SDK_INT >= 30) AccessibilityNodeInfo.RangeInfo(AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT, n.min, n.max, n.now) else Legacy.range(n.min, n.max, n.now)
-            // An open select's menu, as a Spinner's popup list has it: all its options counted, one of them selected.
+            // An open select's menu or listbox: all its options counted (or -1 when unknown), one or more selectable.
             LIST_BOX -> {
                 info.isScrollable = n.has(FORWARD) || n.has(BACKWARD)
-                info.collectionInfo = collection(n.children.maxOfOrNull { nodes[it]?.of ?: 0 } ?: 0, 1, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_SINGLE)
+                info.collectionInfo = collection(childCount(n), 1, selectionMode)
             }
             SCROLLER -> {
                 info.isScrollable = n.has(FORWARD) || n.has(BACKWARD)
                 // A list's rows say their place and how many they are: the scroller is that list.
-                val rows = n.children.maxOfOrNull { nodes[it]?.of ?: 0 } ?: 0
-                if (rows > 0) info.collectionInfo = collection(if (n.has(SIDEWAYS)) 1 else rows, if (n.has(SIDEWAYS)) rows else 1, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE)
+                val rows = childCount(n)
+                if (rows > 0 || rows == -1) info.collectionInfo = collection(if (n.has(SIDEWAYS)) 1 else rows, if (n.has(SIDEWAYS)) rows else 1, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE)
             }
             // A table, as Chrome tells TalkBack an HTML table: its rows and columns, each cell its place and spans,
             // a header cell a heading (LLP 1153 D7.3). A row is no item; its cells are.
-            TABLE -> if (n.rows > 0 && n.columns > 0) info.collectionInfo = collection(n.rows, n.columns, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE)
+            TABLE -> if (n.rows > 0 || n.columns > 0) info.collectionInfo = collection(n.rows, n.columns, if (n.has(MULTISELECTABLE)) AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_MULTIPLE else AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE)
             CELL, COLUMN_HEADER, ROW_HEADER -> {
                 info.isHeading = n.role != CELL
                 if (n.row > 0 && n.column > 0) info.collectionItemInfo = item(n.row - 1, n.column - 1, false, n.rows, n.columns, n.role != CELL)
             }
             // A description list or static list counts its items below.
-            DESCRIPTION_LIST, LIST -> if (n.of > 0) info.collectionInfo = collection(n.of, 1, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE)
+            DESCRIPTION_LIST, LIST -> if (n.of > 0 || n.of == -1) info.collectionInfo = collection(n.of, 1, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE)
+            GROUP -> if (n.of > 0 || n.of == -1) info.collectionInfo = collection(n.of, 1, if (n.has(MULTISELECTABLE)) AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_MULTIPLE else AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE)
         }
-        if (n.role != TAB && n.role != CELL && n.role != COLUMN_HEADER && n.role != ROW_HEADER && n.of > 0 && n.at > 0) {
+        if (n.roleDescription.isNotEmpty()) info.extras.putCharSequence(ROLE, n.roleDescription)
+        if (n.role != TAB && n.role != CELL && n.role != COLUMN_HEADER && n.role != ROW_HEADER && n.at > 0) {
             val sideways = nodes[n.parent]?.has(SIDEWAYS) == true
             info.collectionItemInfo = item(if (sideways) 0 else n.at - 1, if (sideways) n.at - 1 else 0, n.role == OPTION && n.has(SELECTED))
         }
         if (n.has(CHECKABLE)) {
             info.isCheckable = true
-            if (Build.VERSION.SDK_INT >= 36) info.checked = if (n.has(CHECKED)) AccessibilityNodeInfo.CHECKED_STATE_TRUE else AccessibilityNodeInfo.CHECKED_STATE_FALSE
-            else @Suppress("DEPRECATION") { info.isChecked = n.has(CHECKED) }
+            if (Build.VERSION.SDK_INT >= 36) info.checked = when {
+                n.has(MIXED) -> AccessibilityNodeInfo.CHECKED_STATE_PARTIAL
+                n.has(CHECKED) -> AccessibilityNodeInfo.CHECKED_STATE_TRUE
+                else -> AccessibilityNodeInfo.CHECKED_STATE_FALSE
+            } else @Suppress("DEPRECATION") {
+                info.isChecked = n.has(CHECKED)
+                if (n.has(MIXED) && n.role != EDIT && state.isEmpty()) {
+                    if (Build.VERSION.SDK_INT >= 30) info.stateDescription = "partially checked"
+                    else Legacy.state(info, "partially checked")
+                }
+            }
         }
         info.isSelected = n.has(SELECTED)
         if (n.has(POLITE)) info.liveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
@@ -469,7 +495,7 @@ internal class Access(private val host: View) {
      * class, its heading flag and its role description; its name, value and states as the node says them; its box
      * in points; and the view it is, which is exact2's to join.
      */
-    fun ax(out: org.json.JSONArray, limit: Int): Int {
+    fun ax(out: org.json.JSONArray, limit: Int, onFieldCut: () -> Unit = {}): Int {
         val density = Device.scale(host.context)
         var more = 0
         // What a controller holds, as Android reports it: each shown view a service would reach, under the nearest
@@ -482,7 +508,7 @@ internal class Access(private val host: View) {
                 if (!child.isImportantForAccessibility) { inside(child, parent, n); continue }
                 if (out.length() >= limit) { more++; continue }
                 val i = out.length()
-                out.put(element(i, parent, n, child.createAccessibilityNodeInfo(), density))
+                out.put(element(i, parent, n, child.createAccessibilityNodeInfo(), density, onFieldCut))
                 inside(child, i, n)
             }
         }
@@ -493,7 +519,7 @@ internal class Access(private val host: View) {
                 val info = (if (real != null) real.createAccessibilityNodeInfo() else if (n.role == FIELD) null else provider.createAccessibilityNodeInfo(id)) ?: continue
                 if (out.length() >= limit) { more++; continue }
                 val i = out.length()
-                out.put(element(i, parent, n, info, density))
+                out.put(element(i, parent, n, info, density, onFieldCut))
                 if (real != null && n.role == MEDIA) inside(real, i, n)
                 walk(n.children, i)
             }
@@ -503,7 +529,14 @@ internal class Access(private val host: View) {
     }
 
     @Suppress("DEPRECATION")
-    private fun element(i: Int, parent: Int?, n: Node, info: AccessibilityNodeInfo, density: Float): org.json.JSONObject {
+    private fun element(
+        i: Int,
+        parent: Int?,
+        n: Node,
+        info: AccessibilityNodeInfo,
+        density: Float,
+        onFieldCut: () -> Unit,
+    ): org.json.JSONObject {
         val kind = info.className?.toString().orEmpty()
         val said = info.extras.getCharSequence(ROLE)?.toString()
         val field = kind.endsWith("EditText")
@@ -549,11 +582,14 @@ internal class Access(private val host: View) {
                 else -> null
             }
         }))
+        var nameCut = false
+        val shownName = cutAxField(name) { nameCut = true; onFieldCut() }
         val e = org.json.JSONObject().put("i", i).put("parent", parent ?: org.json.JSONObject.NULL)
             .put("id", if (n.view != 0) n.view else org.json.JSONObject.NULL).put("via", if (n.view != 0) "self" else "none")
-            .put("role", role).put("name", name)
-        if (!value.isNullOrEmpty() && !info.isPassword) e.put("value", value)
-        info.tooltipText?.let { e.put("description", it.toString()) }
+            .put("role", role).put("name", shownName)
+        if (nameCut) e.put("nameTruncated", true)
+        if (!value.isNullOrEmpty() && !info.isPassword) e.put("value", cutAxField(value, onFieldCut))
+        info.tooltipText?.let { e.put("description", cutAxField(it.toString(), onFieldCut)) }
         // A range steps by Android's scroll actions, as a SeekBar does. A scroller has the same actions and is a
         // container, which needs no name, as on the web.
         val steps = info.rangeInfo != null && (AccessibilityNodeInfo.ACTION_SCROLL_FORWARD in actions
@@ -787,6 +823,9 @@ internal class Access(private val host: View) {
         const val SETTABLE = 1 shl 14
         const val DRAG = 1 shl 16
         const val FOCUSABLE = 1 shl 17
+        const val MIXED = 1 shl 19
+        const val MULTISELECTABLE = 1 shl 20
+        const val READ_ONLY = 1 shl 21
 
         /** What changed of a node (`presenter::access::change`). */
         private const val SUBTREE = 1
@@ -807,7 +846,7 @@ internal class Access(private val host: View) {
         private val probe = View.AccessibilityDelegate()
 
         // Native View emits package:id/name (AccessibilityNodeInfo.setViewIdResourceName), matched by UI Automator By.res(pkg, id) and Maestro id:; probe FLAG_REPORT_VIEW_IDS via Delegate.
-        private fun applyId(info: AccessibilityNodeInfo, host: View, testId: String) {
+        internal fun applyId(info: AccessibilityNodeInfo, host: View, testId: String) {
             if (testId.isEmpty() || !host.isAttachedToWindow) return
             val content = host.rootView.findViewById<View>(android.R.id.content)
             val view = content ?: host
@@ -824,6 +863,23 @@ internal class Access(private val host: View) {
             } finally {
                 if (content == null) view.id = saved
                 if (Build.VERSION.SDK_INT < 34) @Suppress("DEPRECATION") probed.recycle()
+            }
+        }
+
+        internal fun webViewTestId(view: View): String = (view as? FrameWebView)?.testId ?: ""
+
+        internal fun setWebViewTestId(view: View, testId: String) {
+            val web = view as? FrameWebView ?: return
+            if (web.testId == testId) return
+            web.testId = testId
+            val manager = view.context.getSystemService(AccessibilityManager::class.java)
+            val parent = view.parent
+            if (manager != null && manager.isEnabled && parent != null) {
+                val e = if (Build.VERSION.SDK_INT >= 30) AccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+                else Legacy.event(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+                view.onInitializeAccessibilityEvent(e)
+                e.contentChangeTypes = AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED
+                parent.requestSendAccessibilityEvent(view, e)
             }
         }
 
@@ -1004,6 +1060,12 @@ internal fun axTargetScope(tree: org.json.JSONObject, targetId: Int): AxTargetSc
 private const val AX_FIELD = 200
 private const val AX_EXCLUDED = 8
 
+private fun cutAxField(value: String, onCut: () -> Unit): String {
+    if (value.length <= AX_FIELD) return value
+    onCut()
+    return if (value.isBlank()) "" else value.substring(0, AX_FIELD - 1) + "\u2026"
+}
+
 /** Build the reader's `tree --ax` reply, naming any visible hosted views omitted by [Access.ax] on the page window. */
 internal fun axReply(
     access: Access,
@@ -1015,13 +1077,10 @@ internal fun axReply(
     scope: AxTargetScope? = null,
 ): org.json.JSONObject {
     val elements = org.json.JSONArray()
-    val more = access.ax(elements, limit)
     var fields = 0
-    fun cut(value: String): String {
-        if (value.length <= AX_FIELD) return value
-        fields++
-        return if (value.isBlank()) "" else value.substring(0, AX_FIELD - 1) + "\u2026"
-    }
+    val onCut = { fields++; Unit }
+    val more = access.ax(elements, limit, onCut)
+    fun cut(value: String): String = cutAxField(value, onCut)
     val excluded = org.json.JSONArray()
     var excludedMore = 0
     if (!surface) {
@@ -1074,4 +1133,53 @@ internal fun axReply(
         ax.put("truncated", org.json.JSONObject().put("elements", more).put("fields", fields))
     }
     return ax
+}
+
+/**
+ * Hosted `WebView` that applies an `iframe`'s `testId` once to its root accessibility node while keeping Chromium's
+ * own DOM `AccessibilityNodeProvider` and child nodes intact. (`WebView.getAccessibilityNodeProvider` returns its
+ * provider before consulting `View.AccessibilityDelegate`, so wrapping must live on the `WebView` subclass.)
+ */
+internal open class FrameWebView(context: Context) : android.webkit.WebView(context) {
+    internal var testId: String = ""
+    private var inProvider = false
+    private var cachedInner: AccessibilityNodeProvider? = null
+    private var cachedWrapper: AccessibilityNodeProvider? = null
+
+    protected open fun innerAccessibilityNodeProvider(): AccessibilityNodeProvider? = super.getAccessibilityNodeProvider()
+
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        if (!inProvider) Access.applyId(info, this, testId)
+    }
+
+    override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider? {
+        val inner = innerAccessibilityNodeProvider() ?: return null
+        if (inner === cachedInner) return cachedWrapper
+        val wrapper = object : AccessibilityNodeProvider() {
+            override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
+                val was = inProvider
+                inProvider = true
+                val info = try { inner.createAccessibilityNodeInfo(virtualViewId) } finally { inProvider = was }
+                    ?: return null
+                if (virtualViewId == Access.HOST) Access.applyId(info, this@FrameWebView, testId)
+                return info
+            }
+
+            override fun addExtraDataToAccessibilityNodeInfo(
+                virtualViewId: Int, info: AccessibilityNodeInfo, extraDataKey: String, arguments: Bundle?,
+            ) = inner.addExtraDataToAccessibilityNodeInfo(virtualViewId, info, extraDataKey, arguments)
+
+            override fun performAction(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean =
+                inner.performAction(virtualViewId, action, arguments)
+
+            override fun findAccessibilityNodeInfosByText(text: String, virtualViewId: Int): MutableList<AccessibilityNodeInfo>? =
+                inner.findAccessibilityNodeInfosByText(text, virtualViewId)
+
+            override fun findFocus(focus: Int): AccessibilityNodeInfo? = inner.findFocus(focus)
+        }
+        cachedInner = inner
+        cachedWrapper = wrapper
+        return wrapper
+    }
 }

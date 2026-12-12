@@ -34,6 +34,8 @@ impl Identity {
             .map(|s| hash(s.as_bytes()))
             .unwrap_or_else(|e| format!("unavailable ({e})"));
         let commit = Command::new("git")
+            .arg("--git-dir")
+            .arg(contract::root::sdk_root().join(".git"))
             .args(["rev-parse", "HEAD"])
             .output()
             .ok()

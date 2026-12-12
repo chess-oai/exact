@@ -274,4 +274,93 @@ fn the_drawn_line_hides_an_atoms_source_and_lists_the_atom() {
     let mut t = Page::open("hi @x now", r#"[{"source":"@x","label":"Ex"}]"#);
     t.e.set_selection(3, 5);
     assert_eq!(t.e.plain(3, 5), "Ex");
+    // A `role="none"` atom keeps its role and atomic editing rules.
+    let mut passive = Page::open("hi @a now", "[]");
+    passive.e.set_atoms(Atoms::parse(
+        r#"[{"name":"mention","prefix":"@","role":"none"}]"#,
+        r#"[{"source":"@a","label":"Alice"}]"#,
+    ));
+    assert_eq!(passive.e.atoms().len(), 1);
+    assert_eq!(
+        passive.e.atom_kinds()[passive.e.atoms()[0].kind].role,
+        exact_markdown::AtomRole::None
+    );
+    passive.e.set_selection(3, 5);
+    assert_eq!(passive.e.plain(0, n("hi @a now")), "hi Alice now");
+    let now = passive.now();
+    passive.e.replace(3, 5, &[], SelectionMode::End, now);
+    assert_eq!(passive.source(), "hi  now");
+
+    let multi = format!("**one\n{CITE}**\n\n{CITE}");
+    let lines = Page::open(&multi, "[]").e.lines();
+    assert_eq!(lines[1].atoms[0].3, exact_markdown::BOLD);
+    assert!(lines[2].atoms.is_empty());
+    assert_eq!(lines[3].atoms[0].3, exact_markdown::LINK);
+}
+
+#[test]
+fn plain_atoms_use_literal_lines_and_the_same_atomic_edits() {
+    let source = "# title\n*word* [site](/elsewhere) `code`\n- @ada [**quote**](cite:1) ";
+    let mut e = Editor::plain_atoms();
+    e.load(&u(source));
+    e.set_atoms(Atoms::parse(
+        r#"[{"name":"mention","prefix":"@"},{"name":"citation","link":"cite:"}]"#,
+        r#"[{"source":"@ada","label":"Ada"}]"#,
+    ));
+    assert_eq!(
+        e.visible_text(),
+        "# title\n*word* [site](/elsewhere) `code`\n- Ada **quote** "
+    );
+    assert!(e.lines().iter().all(|l| l.heading == 0 && l.flags == 0));
+    assert_eq!(e.plain(0, e.source().len() as u32), e.visible_text());
+    assert_eq!(e.facts().formats, "");
+    assert!(!e.command("bold", "", 0.0).source);
+    let mut page = Page { e, now: 0.0 };
+    page.handled(Input::Paragraph, "");
+    assert_eq!(page.source(), format!("{source}\n"));
+    let mention = page.e.atoms()[0].range;
+    page.caret(mention.end);
+    page.handled(Input::Backward, "");
+    assert_eq!(page.source(), format!("{}\n", source.replace("@ada", "")));
+    page.undo();
+    assert_eq!(page.source(), format!("{source}\n"));
+
+    page.e.load(&u("X# title"));
+    assert!(page.e.move_text(0, 1, 2, &u("X"), 0.0).source);
+    assert_eq!(page.source(), "#X title");
+    page.undo();
+    assert_eq!(page.source(), "X# title");
+}
+
+#[test]
+fn a_plain_atom_drag_moves_source() {
+    let mut e = Editor::plain_atoms();
+    e.load(&u("start move @ada text\nend"));
+    e.set_atoms(Atoms::parse(
+        r#"[{"name":"mention","prefix":"@"}]"#,
+        r#"[{"source":"@ada","label":"A"}]"#,
+    ));
+    let end = e.source().len() as u32;
+    assert!(e.move_text(6, 16, end, &u("move  "), 1.0).source);
+    assert_eq!(
+        String::from_utf16_lossy(e.source()),
+        "start text\nendmove @ada "
+    );
+    assert!(e.undo().source);
+    assert_eq!(
+        String::from_utf16_lossy(e.source()),
+        "start move @ada text\nend"
+    );
+}
+
+#[test]
+fn a_plain_atom_selection_reports_disabled_commands() {
+    let e = Editor::plain_atoms();
+    let unavailable = e.facts().unavailable;
+    for cmd in ["bold", "link", "codeblock", "indent", "outdent", "newline"] {
+        assert!(
+            unavailable.split_whitespace().any(|name| name == cmd),
+            "{cmd}"
+        );
+    }
 }

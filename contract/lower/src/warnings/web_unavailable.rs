@@ -21,7 +21,9 @@ pub(super) fn check(
     reach: VarReach<'_>,
     out: &mut Vec<LowerError>,
 ) {
-    if !crate::icons::shipped().iter().any(|t| t.name == "web") {
+    if reach.reach & exact_plan::Plan::hatch_platform_bit("web") == 0
+        || !crate::icons::shipped().iter().any(|t| t.name == "web")
+    {
         return;
     }
     let mut seen = BTreeSet::new();

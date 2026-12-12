@@ -58,9 +58,11 @@ final class ScrollZoomMac: NSObject {
     @objc func magnifyEnded() {
         magnifying = false
         if owner?.scroll?.liveScrolling != true { owner?.scrollEnd?.live = false }
-        // A write the gesture held, now at rest, then the end.
+        // A write the gesture held, now at rest, then the end: none for an
+        // item a list renewed the scroller for meanwhile, as for a new one.
+        let incarnation = owner?.incarnation
         DispatchQueue.main.async { [weak self] in
-            guard let owner = self?.owner else { return }
+            guard let owner = self?.owner, owner.incarnation == incarnation else { return }
             if self?.pending != nil, owner.scroll?.scrollsItself != true { owner.settleZoom() }
             owner.endScroll()
         }
@@ -68,10 +70,13 @@ final class ScrollZoomMac: NSObject {
 }
 
 extension NodeView {
-    /// The scroller's one element child, or nil.
+    /// The scroller's one element child, or nil (including a child lifted into a flight whose slot stays here).
     private func zoomChild(_ sv: ChainingScrollView) -> NodeView? {
-        let children = NodeView.committed(sv.documentView?.subviews ?? [])
-        return children.count == 1 ? children[0] : nil
+        guard let doc = sv.documentView else { return nil }
+        let children = NodeView.committed(doc.subviews)
+        let flying = presenter?.flightHost.flyingChildren(in: doc) ?? []
+        guard children.count + flying.count == 1 else { return nil }
+        return children.first ?? flying.first
     }
 
     /// After a batch, before its offsets (`Presenter.applyBatch`): the range,
@@ -138,12 +143,14 @@ extension NodeView {
             placeZoom()
             return scrollZoomed(sv, to: CGPoint(x: at.x - focal.x / z, y: at.y - focal.y / z))
         }
+        let incarnation = incarnation // a list may renew it for another item before the end
         NSAnimationContext.runAnimationGroup({ c in
             c.duration = 0.3
             sv.animator().setMagnification(z, centeredAt: at)
         }, completionHandler: { [weak self] in
-            self?.placeZoom()
-            self?.endScroll()
+            guard let self, self.incarnation == incarnation else { return }
+            self.placeZoom()
+            self.endScroll()
         })
     }
 
@@ -196,10 +203,7 @@ extension NodeView {
     /// extents in zoomed points, and the zoom.
     func sendZoomScrollEvent(_ sv: ChainingScrollView, _ zoom: ScrollZoomMac) {
         guard handlers.contains("scroll"), presenter?.views[id] === self, hasLayoutBox else { return }
-        let clip = sv.contentView, i = sv.contentInsets, z = sv.magnification, o = clip.bounds.origin
-        let document = sv.documentView?.frame.size ?? .zero, port = clip.frame.size
-        let extent = CGSize(width: max(port.width, i.left + document.width * z + i.right), height: max(port.height, i.top + document.height * z + i.bottom))
-        let event = [o.x * z + i.left, o.y * z + i.top, extent.width, extent.height, port.width, port.height, z].map(Double.init)
+        let event = liveScrollMetrics(sv) + [Double(sv.magnification)]
         guard event != zoom.lastEvent else { return }
         zoom.lastEvent = event
         zoom.reported.append(event[6])

@@ -25,8 +25,10 @@ extension TextEngine {
     /// (`text-align-last: auto`). Indices stay the source's, so hit testing,
     /// selection and later layouts read the same ranges. The reader diary
     /// found both missing only on Apple.
-    package static func finishedLine(_ line: CTLine, source: NSAttributedString, range: CFRange, justify width: Double?, offset: Double = 0) -> CTLine {
-        let line = placingRooms(inkedSoftHyphen(line, source: source, range: range, offset: offset), source: source, range: range)
+    package static func finishedLine(_ line: CTLine, source: NSAttributedString, range: CFRange, justify width: Double?,
+                                     offset: Double = 0, insets: LineInsets? = nil) -> CTLine {
+        let line = placingRooms(inkedSoftHyphen(line, source: source, range: range, offset: offset),
+                                source: source, range: range, insets: insets)
         return width.map { justified(line, source: source, range: range, width: $0) } ?? line
     }
 
@@ -289,7 +291,7 @@ extension Run {
 /// marker hung before it — the `padding-left` and outside marker the web
 /// lays the same item out with (LLP 1045 D4). Measure, layout, paint, hits
 /// and raster workers all start lines here.
-package struct LineInsets {
+package struct LineInsets: Sendable {
     package var textIndent: CGFloat = 0
     package var rtl = false
     /// Natural text's paragraphs (LLP 1060.000 D3), UTF-16 starts in order,
@@ -298,9 +300,22 @@ package struct LineInsets {
     /// The indented paragraphs (each ends after its newline), UTF-16
     /// [start, end), in order: the first line's inset and the others'.
     package var heads: [(start: Int, end: Int, first: CGFloat, rest: CGFloat)] = []
+    /// A run with an inline start room that begins with hanging spaces at `offset`;
+    /// keyed by the first UTF-16 offset after those spaces (`spaceEdgeStarts`).
+    package struct SpaceEdgeStart: Hashable, Sendable {
+        package let offset: Int
+        package let room: CGFloat
+    }
+
     /// Where a later run with an inline box's start room begins, the room a
     /// line starting there takes (`TextEngine.kernInlineEdges`).
     package var edgeStarts: [Int: CGFloat] = [:]
+    /// Space-led start rooms, keyed by the UTF-16 offset right after their
+    /// leading hanging spaces (`LineInsets.collectEdgeStarts`).
+    package var spaceEdgeStarts: [Int: SpaceEdgeStart] = [:]
+    /// Break offsets in `spaceEdgeStarts` whose start room moved from the
+    /// previous line onto the line starting there.
+    package var movedSpaceStarts: Set<Int> = []
     /// Per-run cloned break insets (`box-decoration-break: clone`, LLP 1093 §5).
     package var cloneSpans: [CloneSpanEntry] = []
 
@@ -309,7 +324,7 @@ package struct LineInsets {
     /// the paragraph's own source shapes it.
     package init(_ spec: Spec, marker: (CFRange) -> CGFloat) {
         textIndent = spec.firstLineIndent; rtl = spec.direction == 1
-        edgeStarts = Self.edgeStarts(spec.runs)
+        (edgeStarts, spaceEdgeStarts) = Self.collectEdgeStarts(spec.runs)
         cloneSpans = Self.cloneSpans(spec.runs)
         if spec.natural { bases = TextEngine.naturalBases(spec.runs.map(\.text).joined(), fallback: spec.direction) }
         guard spec.runs.contains(where: { $0.indent != 0 || $0.continuationIndent != 0 }) else { return }
@@ -358,9 +373,43 @@ package struct LineInsets {
     /// The inset of the line that starts at UTF-16 `location`: how far
     /// right its start moves (`left`) and how much room it gives (`width`).
     package func at(_ location: Int) -> (left: CGFloat, width: CGFloat) {
-        var width: CGFloat = location == 0 ? textIndent : (edgeStarts[location] ?? 0) + cloneStart(at: location)
+        let moved = movedSpaceStarts.contains(location) ? (spaceEdgeStarts[location]?.room ?? 0) : 0
+        var width: CGFloat = location == 0 ? textIndent : (edgeStarts[location] ?? 0) + moved + cloneStart(at: location)
         width += headInset(at: location)
         return (rtl(at: location) ? 0 : width, width)
+    }
+
+    /// Total start room kerned before UTF-16 `offset`, including space-led runs beginning at `offset`.
+    package func startRoom(at offset: Int) -> CGFloat {
+        var total = edgeStarts[offset] ?? 0
+        for entry in spaceEdgeStarts.values where entry.offset == offset { total += entry.room }
+        return total
+    }
+
+    /// The moved space-led start room leaving a line `start..<end`, if any.
+    package func movedSpaceStart(endingAt end: Int, from start: Int) -> SpaceEdgeStart? {
+        guard movedSpaceStarts.contains(end), let entry = spaceEdgeStarts[end], entry.offset > start else { return nil }
+        return entry
+    }
+
+    /// The moved space-led start room entering a line starting at `location`, if any.
+    package func movedSpaceStart(startingAt location: Int) -> SpaceEdgeStart? {
+        movedSpaceStarts.contains(location) ? spaceEdgeStarts[location] : nil
+    }
+
+    /// Moves a space-led start room from `start..<end` onto the line starting at `end`
+    /// when `force` (a balanced break) or when keeping it on `start..<end` exceeds `room`.
+    @discardableResult
+    package mutating func moveSpaceStartIfNeeded(typesetter: CTTypesetter, start: Int, end: Int, length: Int,
+                                                 room: Double, force: Bool) -> Bool {
+        guard end < length, let entry = spaceEdgeStarts[end], entry.offset > start else { return false }
+        if !force {
+            let raw = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: end - start))
+            let withRoom = CTLineGetTypographicBounds(raw, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth(raw)
+            guard withRoom > LineBreakPlan.snapRoom(room) else { return false }
+        }
+        movedSpaceStarts.insert(end)
+        return true
     }
 
     /// Whether the line that starts at UTF-16 `location` has a right-to-left

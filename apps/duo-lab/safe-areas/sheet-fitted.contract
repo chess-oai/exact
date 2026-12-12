@@ -35,14 +35,14 @@ component SheetFittedScreen
         column padding=16 gap=8
           text "The sheet is as tall as this content with its bands around it. Add rows and take them away: the sheet follows."
           row gap=8 flex-wrap="wrap"
-            button press=more testId="sheet-fitted-more"
+            button press=more buttonStyle="tinted" testId="sheet-fitted-more"
               text "More rows"
-            button press=fewer testId="sheet-fitted-fewer"
+            button press=fewer buttonStyle="tinted" testId="sheet-fitted-fewer"
               text "Fewer rows"
-            button press=back testId="sheet-fitted-done"
+            button press=back buttonStyle="bordered" testId="sheet-fitted-done"
               text "Done"
           for n in range(rows) key=n
-            text `Row ${n + 1}`
+            text `Row ${n + 1}` font-variant-numeric="tabular-nums"
           column id="sheet-fitted-cqw" width="100cqw" height=1 testId="sheet-fitted-cqw"
           column id="sheet-fitted-cqh" width=1 height="10cqh" testId="sheet-fitted-cqh"
           ExpectNear(id="sheet-fitted-allocation", says="The sheet's allocation is its content root's height with its top and bottom bands, rounded up", got=allocationHeight(chain), want=plus(plus(frameHeight(root), band(chain, "top")), band(chain, "bottom")), within=1)
@@ -57,6 +57,6 @@ component SheetFittedScreen
         scroll flex=1 min-height=0 testId="sheet-fitted-scroll"
           column padding=16 gap=8
             text "Open a sheet as tall as its content."
-            button press=open("/safe-areas/sheet-fitted/sheet") testId="sheet-fitted-open"
+            button press=open("/safe-areas/sheet-fitted/sheet") buttonStyle="tinted" align-self="flex-start" testId="sheet-fitted-open"
               text "Open the fitted sheet"
             ContentRoot(id="sheet-fitted-root", name="sheet-fitted")

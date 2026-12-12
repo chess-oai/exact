@@ -1,0 +1,41 @@
+// Declared module effects (sends answering nothing, LLP 1133.004 D5) are
+// consumed off host commands and observed as `effect <name> …` once a commit
+// stands; refused actions run none, and host commands stay `command <name> …`.
+use setContentIndex, ContentDescription from "@exact/search-index"
+use setAppShortcuts, ShortcutItem from "@exact/quick-actions"
+
+component App
+  state n = 1
+  state d = 1
+  task index mount
+    after(1, reindex)
+  action reindex
+    setContentIndex(kind="book", entries=[])
+    setAppShortcuts(shortcuts=[])
+  action mixed
+    copyText("before")
+    setContentIndex(kind="shelf", entries=[])
+    haptic("selection")
+    n = n + 1
+  action broken
+    setContentIndex(kind="never", entries=[])
+    n = n / (d - 1)
+  view
+    column
+      text "Shelf" testId="shelf"
+      text `${n}` testId="n"
+      button "mixed" press=mixed testId="mixed"
+      button "broken" press=broken testId="broken"
+
+test "the index and shortcuts are module effects"
+  clock +1
+
+test "mixed host command and module effect"
+  tap "mixed"
+  expect state n == 2
+
+test "refused action runs no module effect"
+  tap "broken"
+  expect state n == 1
+  tap "mixed"
+  expect state n == 2

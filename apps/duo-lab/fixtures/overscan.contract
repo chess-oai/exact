@@ -33,7 +33,7 @@ component Overscan
           text "Overscan compensation" role="heading" aria-level=1
           row gap=16
             for m in ["scale", "inset-bounds", "none"] key=m
-              button press=choose(m) aria-pressed=(mode == m) testId=`overscan-${m}`
+              button press=choose(m) buttonStyle=(mode == m ? "filled" : "bordered") aria-pressed=(mode == m) testId=`overscan-${m}`
                 text m
           text `In effect: ${inEffect}, expected ${mode}` testId="overscan-effect"
-          text `The route's band: ${band}; it clears the overscan zone once, in each mode` testId="overscan-band"
+          text `The route's band: ${band}; it clears the overscan zone once, in each mode` font-variant-numeric="tabular-nums" testId="overscan-band"

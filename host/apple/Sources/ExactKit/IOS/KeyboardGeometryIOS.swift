@@ -396,6 +396,14 @@ package final class KeyboardGeometryCoordinatorIOS: NSObject {
         return session.presenter.hasKeyboardEditor
     }
 
+    /// The latest keyboard end frame for the window's active Exact editor, in window coordinates.
+    /// Notifications cover the whole screen, so require an editor in this window. Every writer of
+    /// `keyboardEndFrame` refits the session and samples the owners again, even if the guide stays put.
+    package func shownKeys(in window: UIWindow) -> CGRect? {
+        guard let end = sessionOwningKeys(in: window)?.presenter.keyboardEndFrame else { return nil }
+        return window.convert(end, from: window.screen.coordinateSpace)
+    }
+
     private func sessionOwningKeys(in window: UIWindow) -> ExactSession? {
         if let owner = ownerSession, owner.state != .destroyed, owner.booted,
            owner.view?.window === window, hasKeys(owner) {

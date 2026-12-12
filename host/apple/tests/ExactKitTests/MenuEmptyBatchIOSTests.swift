@@ -2,6 +2,7 @@
 import UIKit
 import XCTest
 @testable import ExactDialogs
+@testable import ExactGroupedLists
 @testable import ExactKit
 
 /// Regression tests for native UIKit hierarchy mutations between idle empty batches (#3189).
@@ -257,7 +258,7 @@ final class MenuEmptyBatchIOSTests: XCTestCase {
         XCTAssertEqual(overlayA.accessibilityLabel ?? "", "", "lifted popover leaves parent label empty during mountsChanged()")
 
         for p in [actual, oracle] {
-            p.menus.drop("float-pop")
+            p.menus.drop(3)
         }
 
         let beforeCloseBatch = actual.menus.kept.syncCount
@@ -482,6 +483,292 @@ final class MenuEmptyBatchIOSTests: XCTestCase {
         let afterRetarget = p.menus.kept.syncCount
         p.apply(wireBatch([]))
         XCTAssertEqual(p.menus.kept.syncCount, afterRetarget, "second empty batch after retarget skips MenuHost.sync")
+    }
+
+    /// A grouped section carrying its custom row into a collection cell still supplies that row's text
+    /// when referenced by a menu button's `aria-labelledby`, across a full menu sync and empty batches.
+    func testGroupedSectionKeepsCarriedRowsTextWhenLabelingAMenuButton() throws {
+        if ExactEnv.agentPaints { throw XCTSkip("UIKit menus are disabled while agent paints") }
+        ExactGroupedLists.install()
+        let (p, window, _) = hostedPresenter()
+        defer { p.reset(); window.isHidden = true }
+        let host = try XCTUnwrap(p.groupedLists as? GroupedListHost)
+        host.model = { id in
+            guard id == 2 else { return nil }
+            return GroupedListModel(style: "inset-grouped", sections: [
+                .init(view: 3, header: nil, footer: nil, rows: [
+                    .init(view: 5, custom: true, pressable: true),
+                ]),
+            ])
+        }
+        let ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "list", "props": ["listStyle": "inset-grouped"], "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["id": "sec", "semanticTag": "section"]],
+            ["op": "create", "id": 4, "kind": "view"],
+            ["op": "create", "id": 5, "kind": "button", "handlers": ["press"]],
+            ["op": "create", "id": 6, "kind": "text", "props": ["text": "Carried Row"]],
+            ["op": "create", "id": 7, "kind": "button", "props": ["popovertarget": "menu", "accessibilityLabelledBy": "sec"]],
+            ["op": "create", "id": 10, "kind": "view", "props": ["id": "menu", "popover": "auto", "accessibilityRole": "menu"]],
+        ] + labelButton(11, textID: 12, "Edit", props: ["popovertarget": "menu", "popovertargetaction": "hide"], handlers: ["press"]) + [
+            ["op": "children", "id": 5, "ids": [6]],
+            ["op": "children", "id": 4, "ids": [5]],
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 10, "ids": [11]],
+            ["op": "children", "id": 1, "ids": [2, 7, 10]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 390.0, "h": 844.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 390.0, "h": 240.0],
+            ["op": "frame", "id": 5, "x": 16.0, "y": 16.0, "w": 320.0, "h": 50.0],
+            ["op": "frame", "id": 7, "x": 16.0, "y": 260.0, "w": 120.0, "h": 44.0],
+        ]
+        p.apply(wireBatch(ops))
+        let list = try XCTUnwrap(host.lists[2])
+        list.collection.layoutIfNeeded()
+        let carriedRow = try XCTUnwrap(p.views[5])
+        XCTAssertTrue(host.cell(carrying: carriedRow) != nil, "UIKit carries the custom row into a collection cell")
+        p.menus.sync()
+        let overlay = try XCTUnwrap(menuOverlay(in: p, buttonID: 7))
+        XCTAssertEqual(overlay.accessibilityLabel, "Carried Row", "section keeps its carried row's text")
+        p.apply(wireBatch([]))
+        XCTAssertEqual(overlay.accessibilityLabel, "Carried Row", "empty batch preserves the label")
+    }
+
+    /// An arrangement's authored box still supplies its panes' text when referenced by a menu button's
+    /// `aria-labelledby` while UIKit holds those panes in its pane controllers.
+    func testArrangementBoxKeepsPanesTextWhenLabelingAMenuButton() throws {
+        guard #available(iOS 27.1, *) else { throw XCTSkip("arrangements require iOS 27.1") }
+        if ExactEnv.agentPaints { throw XCTSkip("UIKit menus are disabled while agent paints") }
+        let (p, window, _) = hostedPresenter()
+        defer { p.reset(); window.isHidden = true }
+        let ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "props": ["id": "arr-box", "hatch": "arr-label"]],
+            ["op": "create", "id": 3, "kind": "view"],
+            ["op": "create", "id": 4, "kind": "text", "props": ["text": "Primary"]],
+            ["op": "create", "id": 5, "kind": "view"],
+            ["op": "create", "id": 6, "kind": "text", "props": ["text": "Secondary"]],
+            ["op": "create", "id": 7, "kind": "button", "props": ["popovertarget": "menu", "accessibilityLabelledBy": "arr-box"]],
+            ["op": "create", "id": 10, "kind": "view", "props": ["id": "menu", "popover": "auto", "accessibilityRole": "menu"]],
+        ] + labelButton(11, textID: 12, "Edit", props: ["popovertarget": "menu", "popovertargetaction": "hide"], handlers: ["press"]) + [
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "children", "id": 5, "ids": [6]],
+            ["op": "children", "id": 2, "ids": [3, 5]],
+            ["op": "children", "id": 10, "ids": [11]],
+            ["op": "children", "id": 1, "ids": [2, 7, 10]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 390.0, "h": 844.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 390.0, "h": 400.0],
+            ["op": "frame", "id": 7, "x": 16.0, "y": 420.0, "w": 120.0, "h": 44.0],
+        ]
+        p.apply(wireBatch(ops))
+        let controller = UIArrangementViewController()
+        controller.updateArrangement(.overlay, animated: false)
+        XCTAssertTrue(p.arrangements.set(2, controller: controller))
+        window.layoutIfNeeded(); controller.view.layoutIfNeeded()
+        p.menus.sync()
+        let overlay = try XCTUnwrap(menuOverlay(in: p, buttonID: 7))
+        XCTAssertEqual(overlay.accessibilityLabel, "Primary Secondary", "arrangement box keeps its panes' text")
+        p.apply(wireBatch([]))
+        XCTAssertEqual(overlay.accessibilityLabel, "Primary Secondary", "empty batch preserves the label")
+    }
+
+    /// A parked context-menu row sitting idle in `ContextMenuHost.parkedViews` must not force
+    /// `MenuHost.sync()` on every empty batch; lending it back via `taken(_:)` marks menus owed once.
+    func testParkedContextMenuRowSkipsEmptyBatchesUntilTaken() throws {
+        if ExactEnv.agentPaints { throw XCTSkip("UIKit menus are disabled while agent paints") }
+        let (p, window, _) = hostedPresenter()
+        defer { p.reset(); window.isHidden = true }
+
+        let ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "handlers": ["contextmenu"], "props": ["contextPopover": "ctx"]],
+            ["op": "create", "id": 10, "kind": "view", "props": ["id": "ctx", "popover": "auto", "accessibilityRole": "menu"]],
+        ] + labelButton(11, textID: 12, "Edit", props: ["popovertarget": "ctx", "popovertargetaction": "hide"], handlers: ["press"]) + [
+            ["op": "children", "id": 10, "ids": [11]],
+            ["op": "children", "id": 1, "ids": [2, 10]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 390.0, "h": 844.0],
+            ["op": "frame", "id": 2, "x": 16.0, "y": 16.0, "w": 200.0, "h": 44.0],
+        ]
+        p.apply(wireBatch(ops))
+        let row = try XCTUnwrap(p.views[2])
+        p.menus.context.parked(row)
+
+        p.apply(wireBatch([]))
+        let settled = p.menus.kept.syncCount
+        p.apply(wireBatch([]))
+        XCTAssertEqual(p.menus.kept.syncCount, settled, "idle parked context-menu row must skip empty batches")
+
+        // Lending the parked view back to a live node marks menus owed for one sync, then settles.
+        p.menus.context.taken(row)
+        p.apply(wireBatch([]))
+        XCTAssertEqual(p.menus.kept.syncCount, settled + 1, "taken parked view reconciles menus on next empty batch")
+        let afterTake = p.menus.kept.syncCount
+        p.apply(wireBatch([]))
+        XCTAssertEqual(p.menus.kept.syncCount, afterTake, "subsequent idle batch skips again")
+    }
+
+    /// Abandoning an unshown context-menu configuration/preview controller cleans up independently
+    /// without keeping empty batches syncing or clearing an unrelated visible pull-down's `KeptMenu`.
+    func testAbandonedContextMenuConfigurationReapsWithoutClearingPullDownKeptMenu() throws {
+        if ExactEnv.agentPaints { throw XCTSkip("UIKit menus are disabled while agent paints") }
+        let (p, window, _) = hostedPresenter()
+        defer { p.reset(); window.isHidden = true }
+
+        let ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "button", "handlers": ["contextmenu"],
+             "props": ["popovertarget": "menu", "contextPopover": "menu", "accessibilityLabel": "Both"]],
+            ["op": "create", "id": 10, "kind": "view", "props": ["id": "menu", "popover": "auto", "accessibilityRole": "menu", "keepsMenuPresented": "true"]],
+            // Item under keepsMenuPresented without popovertargetaction="hide" keeps menu presented (`keeps = true`).
+        ] + labelButton(11, textID: 12, "Pin", props: ["accessibilityRole": "menuitemcheckbox", "accessibilityChecked": "false"], handlers: ["press"]) + [
+            ["op": "children", "id": 10, "ids": [11]],
+            ["op": "children", "id": 1, "ids": [2, 10]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 390.0, "h": 844.0],
+            ["op": "frame", "id": 2, "x": 16.0, "y": 16.0, "w": 120.0, "h": 44.0],
+        ]
+        p.apply(wireBatch(ops))
+
+        let opener = try XCTUnwrap(p.views[2])
+        let pop = try XCTUnwrap(p.views[10])
+        let pullButton = try XCTUnwrap(menuOverlay(in: p, buttonID: 2))
+        let pullInteraction = try XCTUnwrap(pullButton.contextMenuInteraction)
+        let ctxInteraction = try XCTUnwrap(opener.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
+
+        // 1. Open the pull-down so KeptMenu holds its `.button` presentation with `keeps == true`.
+        let pullCfg = try XCTUnwrap(pullButton.contextMenuInteraction(pullInteraction, configurationForMenuAtLocation: .zero))
+        _ = p.menus.items(of: pop, opener: opener, presentation: pullButton.activePresentation)
+        XCTAssertTrue(p.menus.kept.keeps, "pull-down records keepsMenuPresented under its own presentation token")
+
+        // 2. Ask for a context-menu configuration on the same button & popover, then abandon it without willDisplay/willEnd.
+        autoreleasepool {
+            let abandoned = p.menus.context.contextMenuInteraction(ctxInteraction, configurationForMenuAtLocation: .zero)
+            XCTAssertNotNil(abandoned)
+            XCTAssertNotNil(p.menus.context.open)
+        }
+        // Once UIKit releases the unshown configuration (no preview controller either), context.open reaps cleanly.
+        p.apply(wireBatch([]))
+        XCTAssertNil(p.menus.context.open, "abandoned unshown context configuration must be reaped")
+        XCTAssertTrue(p.menus.kept.keeps, "reaping an abandoned context menu must not clear the pull-down's KeptMenu")
+
+        // 3. Competing context-menu open + dismissal on the same button & popover also leaves pull-down's KeptMenu intact.
+        let competing = try XCTUnwrap(p.menus.context.contextMenuInteraction(ctxInteraction, configurationForMenuAtLocation: .zero))
+        p.menus.context.contextMenuInteraction(ctxInteraction, willEndFor: competing, animator: nil)
+        XCTAssertNil(p.menus.context.open)
+        XCTAssertTrue(p.menus.kept.keeps, "competing context dismissal must not clear the pull-down's KeptMenu")
+
+        // 4. Closing the pull-down itself clears its KeptMenu entry and stops empty-batch menu syncing.
+        pullButton.contextMenuInteraction(pullInteraction, willEndFor: pullCfg, animator: nil)
+        XCTAssertFalse(p.menus.kept.keeps, "closing the pull-down clears its own KeptMenu entry")
+
+        p.apply(wireBatch([]))
+        let settled = p.menus.kept.syncCount
+        p.apply(wireBatch([]))
+        XCTAssertEqual(p.menus.kept.syncCount, settled, "empty batches skip MenuHost.sync after pull-down closes")
+    }
+
+    /// `ContextMenuHost.detach` cleans up recorded companion interactions even when
+    /// `interaction.view` is already nil, and `syncMounts` replaces nil-view mount entries.
+    func testContextMenuDetachCleansCompanionsWithNilViewAndSyncMountsReplacesDetachedEntry() throws {
+        if ExactEnv.agentPaints { throw XCTSkip("UIKit menus are disabled while agent paints") }
+        let (p, window, _) = hostedPresenter()
+        defer { p.reset(); window.isHidden = true }
+
+        let ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "view", "handlers": ["contextmenu"], "props": ["contextPopover": "ctx"]],
+            ["op": "create", "id": 2, "kind": "view", "handlers": ["press"]],
+            ["op": "create", "id": 10, "kind": "view", "props": ["id": "ctx", "popover": "auto", "accessibilityRole": "menu"]],
+        ] + labelButton(11, textID: 12, "Edit", props: ["popovertarget": "ctx", "popovertargetaction": "hide"], handlers: ["press"]) + [
+            ["op": "children", "id": 10, "ids": [11]],
+            ["op": "children", "id": 1, "ids": [2, 10]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 390.0, "h": 844.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 390.0, "h": 400.0],
+        ]
+        p.apply(wireBatch(ops))
+
+        let source = try XCTUnwrap(p.views[1])
+        let route = try XCTUnwrap(p.views[2])
+        let interaction = try XCTUnwrap(source.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
+
+        // Install a mount relay interaction for `route` under ancestor `source`.
+        let mountView = PresentationMount(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        window.addSubview(mountView)
+        p.menus.context.syncMountList([(mountView, route)], presenter: p, sources: [source])
+        let mount = try XCTUnwrap(p.menus.context.mountInteractions[ObjectIdentifier(mountView)])
+        XCTAssertTrue(mount.view === mountView)
+
+        // Remove `interaction` directly so `interaction.view == nil`, then detach:
+        // recorded companion interactions must still be removed using the retained weak view reference.
+        source.removeInteraction(interaction)
+        XCTAssertNil(interaction.view)
+        XCTAssertFalse(source.interactions.isEmpty, "UIKit leaves a companion interaction after removing only UIContextMenuInteraction")
+        p.menus.context.detach(interaction)
+        XCTAssertTrue(source.interactions.isEmpty, "detach must clean up companion interactions even when interaction.view is nil")
+
+        // Detach the mount interaction directly so `mount.view == nil`; syncMountList must replace it and clear its companions.
+        let staleCompanions = mountView.interactions.filter { $0 !== mount }
+        XCTAssertFalse(staleCompanions.isEmpty)
+        mountView.removeInteraction(mount)
+        XCTAssertNil(mount.view)
+        p.menus.context.syncMountList([(mountView, route)], presenter: p, sources: [source])
+        let replaced = try XCTUnwrap(p.menus.context.mountInteractions[ObjectIdentifier(mountView)])
+        XCTAssertTrue(replaced !== mount, "syncMounts must replace nil-view mountInteractions entry")
+        XCTAssertTrue(replaced.view === mountView, "replacement mount interaction must be attached to mountView")
+        let remainingStale = mountView.interactions.filter { current in staleCompanions.contains { $0 === current } }
+        XCTAssertTrue(remainingStale.isEmpty, "syncMounts must clean up stale mount companion interactions before replacing")
+    }
+
+    /// A link inside a carried grouped row under an authored section `contextPopover` must follow
+    /// authored ancestry and not receive a native link context-menu interaction underneath.
+    func testCarriedGroupedRowsLinkUnderAuthoredSectionContextMenuGetsNoNativeLinkMenu() throws {
+        if ExactEnv.agentPaints { throw XCTSkip("UIKit menus are disabled while agent paints") }
+        ExactGroupedLists.install()
+        let (p, window, _) = hostedPresenter()
+        defer { p.reset(); window.isHidden = true }
+
+        let host = try XCTUnwrap(p.groupedLists as? GroupedListHost)
+        host.model = { id in
+            guard id == 2 else { return nil }
+            return GroupedListModel(style: "inset-grouped", sections: [
+                .init(view: 3, header: nil, footer: nil, rows: [
+                    .init(view: 5, custom: true, pressable: true),
+                ]),
+            ])
+        }
+        let ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "list", "props": ["listStyle": "inset-grouped"], "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 3, "kind": "view", "handlers": ["contextmenu"], "props": ["semanticTag": "section", "contextPopover": "sec-menu"]],
+            ["op": "create", "id": 4, "kind": "view"],
+            ["op": "create", "id": 5, "kind": "button", "handlers": ["press"]],
+            ["op": "create", "id": 6, "kind": "button", "handlers": ["press"], "props": ["href": "https://example.com", "accessibilityLabel": "Docs"]],
+            ["op": "create", "id": 10, "kind": "view", "props": ["id": "sec-menu", "popover": "auto", "accessibilityRole": "menu"]],
+        ] + labelButton(11, textID: 12, "Edit", props: ["popovertarget": "sec-menu", "popovertargetaction": "hide"], handlers: ["press"]) + [
+            ["op": "children", "id": 5, "ids": [6]],
+            ["op": "children", "id": 4, "ids": [5]],
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 10, "ids": [11]],
+            ["op": "children", "id": 1, "ids": [2, 10]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 390.0, "h": 844.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 390.0, "h": 240.0],
+            ["op": "frame", "id": 5, "x": 16.0, "y": 16.0, "w": 320.0, "h": 50.0],
+            ["op": "frame", "id": 6, "x": 0.0, "y": 0.0, "w": 120.0, "h": 44.0],
+        ]
+        p.apply(wireBatch(ops))
+        let list = try XCTUnwrap(host.lists[2])
+        list.collection.layoutIfNeeded()
+        let carriedRow = try XCTUnwrap(p.views[5])
+        let link = try XCTUnwrap(p.views[6])
+        XCTAssertTrue(host.cell(carrying: carriedRow) != nil, "UIKit carries the custom row into a collection cell")
+        p.menus.sync()
+        XCTAssertTrue(link.interactions.compactMap { $0 as? UIContextMenuInteraction }.isEmpty,
+                      "carried grouped row's link under section contextPopover must not install a native link menu")
     }
 }
 #endif

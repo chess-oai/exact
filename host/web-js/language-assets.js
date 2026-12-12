@@ -113,6 +113,7 @@ export function languageHead(rows, key, entry) {
       const page = globalThis.exact;
       const ready = page.ready ??= import(url);
       Promise.resolve(ready).catch(error => {
+        if (page.ready === ready) page.ready = undefined;
         launch.finish();
         launch.report('adoption failed: ' + error, html.lang);
       });
@@ -278,9 +279,10 @@ export async function renderedAnswers(named) {
         if (!text) throw new Error('checkpoint unavailable');
         named.textContent = text;
       }
-      checkpoint();
+      checkpoint(!!named.dataset.src);
       return;
     } catch (error) {
+      if (error?.launchFault) throw error;
       launch.report('checkpoint read failed: ' + error, document.documentElement.lang);
       launch.reveal();
       await retryAdoption();

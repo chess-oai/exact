@@ -29,6 +29,7 @@
 // an enumerated value, as idb's FBSimulatorControl (MIT) sends it
 // (`SimulatorVendorHIDTransport`, `SimulatorHIDTypes`).
 //
+//   hinge_helper angle
 //   hinge_helper set <degrees>
 //   hinge_helper sweep <from> <to> <seconds>
 //   hinge_helper orient portrait|pud|landscape-left|landscape-right
@@ -104,10 +105,10 @@ static void send_angle(IOHIDEventSystemClientRef client, double degrees) {
 - (void)stopAngleUpdates;
 @end
 
-static int fold(IOHIDEventSystemClientRef client, double degrees) {
+static int wait_for_angle(IOHIDEventSystemClientRef client, double degrees) {
     Class angleManager = NSClassFromString(@"CMAngleManager");
     if (![angleManager isAvailable]) {
-        fprintf(stderr, "fold needs an iOS simulator with a hinge (iPhone Duo)\n");
+        fprintf(stderr, "Reading or setting the angle needs an iOS simulator with a hinge (iPhone Duo)\n");
         return 1;
     }
     CMAngleManager *manager = [angleManager new];
@@ -116,16 +117,20 @@ static int fold(IOHIDEventSystemClientRef client, double degrees) {
         if (angle) last = angle.mechanicalAngleDegrees;
         CFRunLoopStop(CFRunLoopGetMain());
     }];
-    send_angle(client, degrees);
+    if (client) send_angle(client, degrees);
     const double deadline = NSProcessInfo.processInfo.systemUptime + 10;
-    while (last != (float)degrees) {
+    while (client ? last != (float)degrees : !isfinite(last)) {
         double remaining = deadline - NSProcessInfo.processInfo.systemUptime;
         if (remaining <= 0) break;
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, remaining, false);
     }
     [manager stopAngleUpdates];
-    if (last != (float)degrees) {
+    if (client && last != (float)degrees) {
         fprintf(stderr, "fold: wanted %g degrees, last reported %.9g within 10 s\n", degrees, last);
+        return 1;
+    }
+    if (!isfinite(last)) {
+        fprintf(stderr, "angle: CoreMotion reported no hinge angle within 10 s. Check that the simulator is booted and retry.\n");
         return 1;
     }
     printf("%.9g\n", last);
@@ -145,7 +150,8 @@ static int send_orientation(IOHIDEventSystemClientRef client, const char *name) 
 }
 
 static int usage(void) {
-    fprintf(stderr, "usage: hinge_helper set <degrees>\n"
+    fprintf(stderr, "usage: hinge_helper angle\n"
+                    "       hinge_helper set <degrees>\n"
                     "       hinge_helper fold <degrees>\n"
                     "       hinge_helper sweep <from> <to> <seconds>\n"
                     "       hinge_helper orient portrait|pud|landscape-left|landscape-right\n");
@@ -153,6 +159,7 @@ static int usage(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "angle") == 0) return wait_for_angle(NULL, 0);
     if (argc < 3) return usage();
 
     IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreateWithType(NULL, kClientTypeSimple, NULL);
@@ -161,7 +168,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (strcmp(argv[1], "fold") == 0 && argc == 3) return fold(client, atof(argv[2]));
+    if (strcmp(argv[1], "fold") == 0 && argc == 3) return wait_for_angle(client, atof(argv[2]));
     if (strcmp(argv[1], "set") == 0 && argc == 3) {
         send_angle(client, atof(argv[2]));
     } else if (strcmp(argv[1], "sweep") == 0 && argc == 5) {

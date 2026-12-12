@@ -726,5 +726,48 @@ final class ContextMenuIOSTests: XCTestCase {
         }
         XCTAssertNotNil(NodeView.linkURL("HTTP://example.com", relativeTo: nil))
     }
+
+    func testSidebarBackgroundShapeMatchesSelectedRadiusOnCompactRow() throws {
+        let cell = UICollectionViewListCell(frame: CGRect(x: 0, y: 0, width: 280, height: 69))
+        var ground = cell.defaultBackgroundConfiguration()
+        ground.cornerRadius = 26
+        cell.backgroundConfiguration = ground
+        let shape = try XCTUnwrap(LiftTarget.backgroundShape(of: cell))
+        // A 26-pt radius at dy = 2 pt starts near x = 16 pt, not a bloated 34.5-pt capsule (~23 pt).
+        XCTAssertTrue(shape.contains(CGPoint(x: 18, y: 2)), "corner keeps its 26-pt radius rather than expanding into a capsule")
+        XCTAssertFalse(shape.contains(CGPoint(x: 10, y: 2)), "corner stays rounded at 26 pt")
+    }
+
+    func testContextMenuPreviewPublishesTextInHiddenOffscreenPortalContainer() throws {
+        let session = try boot()
+        let p = session.presenter
+        let host = p.menus.context
+        let source = try node(session, "peek")
+        let menu = try XCTUnwrap(source.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
+        let config = try XCTUnwrap(host.contextMenuInteraction(menu, configurationForMenuAtLocation: CGPoint(x: 10, y: 10)))
+        let owner = try XCTUnwrap(host.open)
+        let controller = try XCTUnwrap(host.lift(owner))
+        // UIKit hosts a context-menu preview controller inside a hidden, offscreen UITransitionView
+        // and portals it into the platter on screen.
+        let window = try XCTUnwrap(p.viewport.window)
+        let transitionHost = UIView(frame: CGRect(x: -window.bounds.width, y: 0, width: 320, height: 400))
+        transitionHost.isHidden = true
+        window.addSubview(transitionHost)
+        defer {
+            controller.view.removeFromSuperview()
+            transitionHost.removeFromSuperview()
+        }
+        controller.view.frame = transitionHost.bounds
+        transitionHost.addSubview(controller.view)
+        controller.view.layoutIfNeeded()
+        XCTAssertTrue(p.presentations(includingRetiring: true).contains { $0 === controller.view },
+                      "preview controller view is exposed as a presentation surface")
+        let paragraphs = p.textViews.values.filter { $0.isDescendant(of: controller.view) && $0.usesTextRaster }
+        XCTAssertFalse(paragraphs.isEmpty, "the preview carries at least one text paragraph")
+        waitFor("preview text rasters settle inside hidden offscreen portal host", late: 1, cap: 2) {
+            paragraphs.allSatisfy(\.textRasterSettled)
+        }
+        host.contextMenuInteraction(menu, willEndFor: config, animator: nil)
+    }
 }
 #endif

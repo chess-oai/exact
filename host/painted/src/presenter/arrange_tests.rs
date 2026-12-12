@@ -1412,3 +1412,72 @@ fn scroll_end_at_the_group_boundary_completes_once() {
     assert_eq!(p.group_edge(), None);
     assert_eq!(p.host.runner().slot("ends"), Some(&AppValue::Number(1.)));
 }
+
+#[test]
+fn a_dropped_rows_landing_that_ended_lets_go_of_it_before_an_act() {
+    let mut p = board();
+    p.host.mark_inputs();
+    let b2 = centre(&mut p, "grip-b2");
+    let target = (b2.0, b2.1 - 10.);
+    carry(&mut p, "a1", target, 0.);
+    assert!(p.pointer_up(target.0, target.1, 30.).unwrap());
+    let end = p.group_settles_at().expect("landing spring");
+    // The lists' own passes, owed since the drop, would finish a commit too
+    while p.collection.pending() {
+        assert!(p.refine_collections().is_none());
+    }
+    assert!(p.group.is_some(), "it lands");
+    let held = p.person(end + 1., |p| {
+        (p.group.is_some(), p.collection_interaction().is_some())
+    });
+    assert_eq!(held, (false, false));
+}
+
+#[test]
+fn reorder_ghost_paints_above_open_dialog_surface() {
+    let source = r##"component App
+  resource rows = rows() as shape string[]
+  action drop(item: string, before: option<string>)
+    let _ = item
+  view
+    column width=400 height=500
+      button "Open" testId="open" commandfor="dlg" command="show-modal"
+      dialog id="dlg" testId="dlg" width=400 height=500 padding=0 background-color="#0000ff"
+        list testId="list" id="items" width=400 height=240 virtualized=true reorderGroup="cards" reorderdrop=drop
+          for item in rows key=item
+            box height=40 width=400 padding-left=0 padding-right=0 background-color=(item == "0" ? "#ff0000" : "#0000ff") testId=`row-${item}`
+              box height=40 width="100%" reorderFor="items" testId=`grip-${item}`
+"##;
+    let mut p = boot_source(source);
+    let dlg = id(&p, "dlg");
+    let dlg_key = p.host.kernel().node(dlg).unwrap().key;
+    assert!(p.alert_present(Some(dlg_key), "dlg", None, None, true, 0.));
+    p.queue_collections();
+    while p.collection.pending() {
+        assert!(p.refine_collections().is_none());
+    }
+    for _ in 0..3 {
+        p.frame();
+    }
+    assert!(p.alert_root().is_some());
+    let g = p.rect_of(id(&p, "grip-0")).unwrap();
+    let (cx, cy) = (g.0 + g.2 * 0.5, g.1 + g.3 * 0.5);
+    p.pointer_down(cx, cy, 0.).unwrap();
+    p.pointer_move(cx, cy + 16., 10.).unwrap();
+    p.pointer_move(cx, cy + 80., 20.).unwrap();
+    let ghost = p.brush.lift.ghost.expect("grouped drag lifts a ghost");
+    let pixmap = p.frame();
+    let (px, py) = (
+        (ghost.at.0 + g.2 * 0.5) as usize,
+        (ghost.at.1 + g.3 * 0.5) as usize,
+    );
+    let pixel = pixmap.pixels()[py * pixmap.width() as usize + px];
+    assert!(
+        pixel.red() > 180 && pixel.blue() < 80 && pixel.alpha() > 200,
+        "ghost pixel above open dialog should be red, got rgba=({},{},{},{})",
+        pixel.red(),
+        pixel.green(),
+        pixel.blue(),
+        pixel.alpha()
+    );
+}

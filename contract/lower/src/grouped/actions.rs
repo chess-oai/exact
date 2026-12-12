@@ -56,27 +56,24 @@ pub(super) fn mark(action: Option<RowAction>, span: Span) -> Option<Attr> {
     })
 }
 
-/// Resolve the sheet's `ua:grouped-action` marker once `scope`/`locals` are
-/// known. For a dynamic `option<bool>` `aria-selected`, rewrites the sheet's
+/// Resolve the sheet's `ua:grouped-action` marker once `scope` is known.
+/// For a dynamic `option<bool>` `aria-selected`, rewrites the sheet's
 /// `color` row to select action ink iff `aria-selected == none` and returns
 /// `Some(true)` so the kernel's live `!props.contains(AccessibilitySelected)`
 /// check classifies the row.
 pub(crate) fn resolve(
-    lower: &mut crate::Lowerer<'_>,
+    lower: &crate::Lowerer<'_>,
     raw_attrs: &[Attr],
     own_attrs: &[Attr],
     sheet: &mut [Attr],
     scope: &Scope,
-    locals: u16,
 ) -> Option<bool> {
     let attr = raw_attrs.iter().find(|a| a.name == ACTION_MARK)?;
     if let Expr::Bool(b, _) = attr.value {
         return Some(b);
     }
-    let mut asm = crate::Asm::new();
-    let mut scratch = locals;
     let is_option_bool = matches!(
-        crate::expr::compile(lower, &mut asm, &attr.value, scope, &mut scratch),
+        crate::expr::probe_type(lower, &attr.value, scope),
         Ok(Ty::Option(inner)) if matches!(*inner, Ty::Bool | Ty::Unknown)
     );
     if !is_option_bool {

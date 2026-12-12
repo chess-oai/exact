@@ -113,7 +113,7 @@ component Page
       list virtualized=true appearance="none" role="radiogroup" key=ignoreKey height=96 width="20rem" estimated-item-height=32 testId="native-radio"
         for n in range(size) key=(n + start)
           input type="radio" aria-label=`Row ${n + start}` testId="item" height=32
-      // item presentational-radio radiogroup - - -
+      // item presentational-radio radiogroup - - item
       list virtualized=true appearance="none" role="radiogroup" key=ignoreKey height=96 width="20rem" estimated-item-height=32 testId="presentational-radio"
         for n in range(size) key=(n + start)
           input type="radio" role="presentation" disabled=swapped testId="item" height=32
@@ -145,7 +145,7 @@ component Page
       list virtualized=true appearance="none" role="tree" key=ignoreKey height=96 width="20rem" estimated-item-height=32 testId="tree"
         for n in range(size) key=(n + start)
           text `Row ${n + start}` role="treeitem" aria-level=2 testId="item" height=32
-      // item keyed-article feed - - -
+      // item keyed-article feed - - item
       list virtualized=true appearance="none" role="feed" key=ignoreKey height=96 width="20rem" estimated-item-height=32 testId="keyed-article"
         for n in range(size) key=(n + start)
           article role="none" key=ignoreKey testId="item" height=32

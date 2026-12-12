@@ -134,6 +134,7 @@ impl Paints<'_> {
                     id: "syntax-migrate-press",
                     message: format!("cannot move `{}`: {why}", attr.name),
                     span: attr.span,
+                    related: Vec::new(),
                 }]);
             }
         }

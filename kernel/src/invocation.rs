@@ -11,7 +11,8 @@
 //!
 //! The kernel's header rule (`bars.rs`) and the hosts that read the kernel's
 //! tree resolve through here; the Apple hosts resolve their own view mirror
-//! by the same rule (`Invocation.swift`). Both read one table of cases,
+//! by the same rule, in the tree order their batches state
+//! (`Invocation.swift`). Both read one table of cases,
 //! `kernel/tests/it/fixtures/invocation.tsv`.
 
 use crate::generated::PropId;
@@ -153,9 +154,32 @@ pub fn element(kernel: &Kernel, name: &str) -> Option<NodeKey> {
     }
 }
 
+/// Whether an action's `showModal(id)` opens `node`: a `dialog`, or a
+/// popover whose role is `alertdialog`, as the web's dialog commands and
+/// iOS's confirmations take one. HTML's `showModal` is a dialog's alone.
+pub fn shows_modally(node: &NodeRef<'_>) -> bool {
+    node.props.str(PropId::SemanticTag) == Some("dialog")
+        || PopoverKind::of(node).is_some()
+            && node.props.str(PropId::AccessibilityRole) == Some("alertdialog")
+}
+
+/// The journal's line when an action's `command` names `name` and more than
+/// one element in the tree carries that `id`. HTML's ids are unique, so the
+/// author meant one; the command takes the first in tree order ([`element`]),
+/// as `document.getElementById` does. `None` when one or none does.
+pub fn duplicate_note(kernel: &Kernel, command: &str, name: &str) -> Option<String> {
+    let keys = kernel.find_by_id(name);
+    if keys.len() < 2 {
+        return None;
+    }
+    let carriers = keys.into_iter().filter(|key| kernel.in_tree(*key)).count();
+    (carriers > 1).then(|| {
+        format!("{command} \"{name}\": {carriers} elements have that id; it names the first in tree order")
+    })
+}
+
 /// The element a popover's `source` names by `id`, including an inline run of a
-/// paragraph (`text` inside `text`). Among duplicates, a view still wins over a
-/// run, then the lowest node id, matching [`element`].
+/// paragraph (`text` inside `text`), first in tree order, matching [`element`].
 pub fn source(kernel: &Kernel, name: &str) -> Option<NodeKey> {
     match named(kernel, name)? {
         Named::View(node) | Named::Run(node) => Some(node.key),
@@ -163,30 +187,26 @@ pub fn source(kernel: &Kernel, name: &str) -> Option<NodeKey> {
 }
 
 /// What an `id` names: a view, or a run of a paragraph (accepted as a popover
-/// `source`, refused as a command target).
+/// `source`, refused as a command target; the Apple hosts fold runs into their
+/// paragraph's text).
 enum Named<'a> {
     View(NodeRef<'a>),
     Run(NodeRef<'a>),
 }
 
-/// The element an `id` names: among several, a view before an inline run
-/// (a `text` inside a paragraph), then the lowest node id, as the Apple hosts
-/// resolve it. HTML takes the first in tree order; the two differ only for
-/// duplicate ids, which HTML forbids.
+/// The element an `id` names: of the views and paragraph runs that carry
+/// it, the first in tree order, as HTML's `document.getElementById` takes it
+/// (an author's duplicate `id`, which HTML forbids and a build refuses where
+/// it can see one: LLP 1021). A run first names an element no command acts
+/// on, as a `span` first does on the web.
 fn named<'a>(kernel: &'a Kernel, name: &str) -> Option<Named<'a>> {
-    let run = |node: &NodeRef<'_>| {
-        node.node_type == NodeType::Text
-            && node
-                .parent
-                .and_then(|parent| kernel.node(parent))
-                .is_some_and(|p| p.node_type == NodeType::Text)
-    };
-    let (run, node) = kernel
-        .find_by_id(name)
-        .into_iter()
-        .filter_map(|key| kernel.node_by_key(key))
-        .map(|node| (run(&node), node))
-        .min_by_key(|(run, node)| (*run, node.id))?;
+    let carriers = kernel.find_by_id(name);
+    let ids = carriers.iter().filter_map(|key| kernel.node_by_key(*key));
+    let node = kernel.node(kernel.first_in_tree_order(ids.map(|node| node.id))?)?;
+    let run = node.node_type == NodeType::Text
+        && (node.parent)
+            .and_then(|parent| kernel.node(parent))
+            .is_some_and(|p| p.node_type == NodeType::Text);
     Some(if run {
         Named::Run(node)
     } else {

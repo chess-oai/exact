@@ -41,6 +41,28 @@ private extension TranslationModule {
         check("the creates wait for the download", created.isEmpty, created)
         agent.preferred(["translatorAvailability": ["availability": "available"]])
         check("both are made when it finishes", created.count == 2 && created.allSatisfy { $0["id"] is String }, created)
+
+        // LLP 1133.027 D7 & §9: dangling extensions are refused, same-language agent pairs are refused,
+        // and punctuation-only `・` detects as `und`.
+        let matchAgent = TranslationModule(context: context)
+        var detAvail: [String: Any] = [:]
+        matchAgent.later("languageDetectorAvailability", ["expectedInputLanguages": ["en-a"]], preferred: nil) { detAvail = $0 }
+        check("detector refuses dangling extension en-a",
+              (detAvail["availability"] as? String) == "unavailable" && (detAvail["reason"] as? String) == "unsupported-options", detAvail)
+        var samePairAvail: [String: Any] = [:]
+        matchAgent.later("translatorAvailability", ["sourceLanguage": "en-Latn", "targetLanguage": "en"], preferred: nil) { samePairAvail = $0 }
+        check("agent refuses en-Latn -> en availability",
+              (samePairAvail["availability"] as? String) == "unavailable" && (samePairAvail["reason"] as? String) == "unsupported-options", samePairAvail)
+        var samePairCreate: [String: Any] = [:]
+        matchAgent.later("createTranslator", ["sourceLanguage": "en-Latn", "targetLanguage": "en"], preferred: nil) { samePairCreate = $0 }
+        check("agent refuses en-Latn -> en createTranslator", (samePairCreate["error"] as? String) == "NotSupportedError", samePairCreate)
+        var detId = ""
+        matchAgent.later("createLanguageDetector", [:], preferred: nil) { detId = $0["id"] as? String ?? "" }
+        var dotResult: [String: Any] = [:]
+        matchAgent.later("detectLanguage", ["detector": detId, "input": "・"], preferred: nil) { dotResult = $0 }
+        let dotRows = dotResult["results"] as? [[String: Any]] ?? []
+        check("agent detects punctuation-only ・ as und",
+              dotRows.count == 1 && (dotRows[0]["detectedLanguage"] as? String) == "und" && (dotRows[0]["confidence"] as? Double) == 1.0, dotRows)
         return failures
     }
 }

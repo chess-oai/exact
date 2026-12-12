@@ -239,7 +239,7 @@ pub trait Surface {
     }
     /// Presented raster size relative to device pixels; layout stays in CSS pixels.
     /// The compositor stretches it to the canvas box. Finite (0, 1]; invalid values
-    /// use 1. Explicit readback/fixture sizes are unaffected.
+    /// use 1. Direct fixture captures stay at their explicit size.
     fn render_scale(&self) -> f32 {
         1.0
     }
@@ -1409,7 +1409,11 @@ impl Module {
     /// surface wants another frame. Nothing before the first bind.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn readback(&mut self, id: u32, frame: &Frame) -> Option<(fixture::Pixels, bool)> {
-        let (width, height) = frame.pixels();
+        let (width, height) = Frame {
+            scale: frame.scale * self.render_scale(id),
+            ..*frame
+        }
+        .pixels();
         let len = (width as usize)
             .checked_mul(height as usize)?
             .checked_mul(4)?;

@@ -14,6 +14,7 @@ pub mod colors;
 pub mod compat;
 mod controls;
 mod drop_accept_endings;
+mod font_formats;
 pub mod host;
 mod icon_rules;
 mod link;
@@ -41,6 +42,29 @@ pub use path_crates::host::{rustc_for_compat, TargetCfg, BUILD_HOST_RUSTC, TARGE
 pub use path_crates::DataCrateReplay;
 pub use receipt::{plan_graph, plan_graph_entry, write_development_artifacts};
 pub use windows_resources::link_windows_resources;
+
+static SUPPRESS_CARGO_DIRECTIVES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Suppress `cargo:` stdout directives in CLI subcommands (`exact-bake compat`)
+/// so an inherited `OUT_DIR` never prepends build-script lines ahead of `--json` output.
+pub fn suppress_cargo_directives() {
+    SUPPRESS_CARGO_DIRECTIVES.store(true, std::sync::atomic::Ordering::Relaxed);
+    contract::Manifest::suppress_cargo_directives();
+}
+
+pub(crate) fn cargo_directives_enabled() -> bool {
+    !SUPPRESS_CARGO_DIRECTIVES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+macro_rules! cargo_line {
+    ($($arg:tt)*) => {
+        if $crate::cargo_directives_enabled() {
+            println!($($arg)*);
+        }
+    };
+}
+pub(crate) use cargo_line;
 
 /// Pair a `DataSource` expression with its Rust type path, checked at compile time against the external crate root
 /// (`::crate_name::…`), so [`host::app`] and `exact_js_bake::build_mixed_with` accept `pub use` re-exports and type

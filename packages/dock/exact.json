@@ -10,7 +10,7 @@
       "answers": null,
       "substitute": {
         "set": { "state": "attention", "from": "critical", "absent": false },
-        "unsupported": ["web", "linux", "ios", "android", "tvos", "terminal"]
+        "unsupported": ["web", "linux", "ios", "android", "tvos", "watchos", "visionos", "terminal"]
       }
     }
   ]

@@ -23,7 +23,7 @@ pub(super) static NO_ENV: Env = Env::new(0.0, 0.0, 0.0, 0.0);
 /// A box's radii from top-left clockwise, and the environment the box's rows
 /// resolve against where one of them reads it: a length may read the safe
 /// area where the box is (LLP 1123 D9). Most read none, and keep no copy.
-pub(super) fn radii(
+pub(crate) fn radii(
     node: &NodeRef<'_>,
     kernel: &Kernel,
     s: &StyleProps,
@@ -104,6 +104,23 @@ impl BoxPaint {
         let (w, p) = (self.widths, self.padding);
         let inset = [w[0] + p[0], w[1] + p[1], w[2] + p[2], w[3] + p[3]];
         super::field::inset_sides(&geometry.outer, inset)
+    }
+
+    /// The shape painted by an authored background or border on `surface`,
+    /// unioned with an inset control face for scrollbar coverage.
+    pub(super) fn authored_cover(&self, surface: &BoxGeometry) -> Option<Shape> {
+        let has_border = (0..4).any(|side| {
+            self.widths[side] > 0.0
+                && !matches!(self.styles[side], BorderStyle::None | BorderStyle::Hidden)
+                && self.colors[side][3] > 0
+        });
+        if has_border {
+            return Some(surface.outer);
+        }
+        if self.background[3] > 0 || !self.gradients.is_empty() {
+            return self.background_shape(surface);
+        }
+        None
     }
 
     /// The outer `box-shadow`s, under everything else (LLP 1064 D2), the

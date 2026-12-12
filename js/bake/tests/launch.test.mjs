@@ -2,11 +2,12 @@
 // (`__exact_env.mjs` `inlineSettings`, `__exact_launch_setting.mjs`), what a launch's environment is to the check of a
 // build's freshness, and how js/src/launch.js names the setting in a grant refusal.
 import { expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, resolve, sep } from 'node:path';
+import { dirname, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 test('a setting checks as a string across build values, native launches and web bundles', async () => {
   const {check,configure,injectBackendOrigin,staticFacts} = await import('../src/typescript.mjs');
@@ -624,7 +625,7 @@ test('discovery and freshness use the bake across mounted imports and checker-on
 }, 30000);
 
 test('checker paths track the sources of a published web build', async () => {
-  const { checkerOutput, packageOrigin, recordSourceInputs } = await import('../src/__exact_env.mjs');
+  const { checkerOutput, recordSourceInputs } = await import('../src/__exact_env.mjs');
   const { shown, webChanges, webInputDigests } = await import('../../../scripts/agent-launch.mjs');
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-checker-paths-'));
   const app = { dir, manifest: {} };
@@ -635,15 +636,16 @@ test('checker paths track the sources of a published web build', async () => {
     mkdirSync(stage, { recursive: true });
     writeFileSync(resolve(dir, 'app.ts'), 'export const value = 1;\n');
     writeFileSync(resolve(stage, '__exact_paths.json'), JSON.stringify({ app: dir }));
+    writeFileSync(resolve(stage, '__exact_declarations.json'), JSON.stringify({ packages: [['node_modules/pkg', resolve(dir, 'installed')]] }));
     const loaded = ['__exact_entry.ts', '__exact_env.d.ts', 'app.contract.d.ts', 'app.ts'];
     for (const file of loaded) writeFileSync(resolve(stage, file), file === 'app.ts' ? readFileSync(resolve(dir, file)) : '');
     const { files, resolution } = checkerOutput([
       ...loaded.map(file => checkerPath(resolve(stage, file))),
-      `File '${checkerPath(resolve(stage, 'app.contract.ts'))}' does not exist.`,
+      ...['app.contract.ts', 'node_modules/pkg/index.ts'].map(file => `File '${checkerPath(resolve(stage, file))}' does not exist.`),
     ].join('\r\n'));
     recordSourceInputs(stage, 'modules', [resolve(stage, 'app.ts')]);
-    recordSourceInputs(stage, 'types', files.map(path => [path, packageOrigin(stage, path)]));
-    recordSourceInputs(stage, 'resolution', resolution.map(path => [path, packageOrigin(stage, path)]));
+    recordSourceInputs(stage, 'types', files);
+    recordSourceInputs(stage, 'resolution', resolution);
     const sourceInputs = JSON.parse(readFileSync(resolve(stage, '__exact_inputs.json'), 'utf8'));
     writeFileSync(resolve(pending, '.exact-build.json'), JSON.stringify({
       target: 'js', inputs: webInputDigests(app, true, [], sourceInputs), inputRoots: [], sourceInputs,
@@ -651,6 +653,7 @@ test('checker paths track the sources of a published web build', async () => {
     renameSync(pending, dist);
     expect(webChanges(dist, app).all).toEqual([]);
     expect(sourceInputs.reads).toContainEqual({ kind: 'absent', path: resolve(dir, 'app.contract.ts') });
+    expect(sourceInputs.reads).toContainEqual({ kind: 'absent', path: resolve(dir, 'installed/index.ts') });
     const old = new Date('2020-01-01');
     for (const file of ['app.contract.ts', 'app.ts']) {
       writeFileSync(resolve(dir, file), 'export const value = 2;\n');
@@ -1057,4 +1060,155 @@ test('setting freshness follows current imports, including added and removed mod
     put('.exact/typescript-inputs.json',JSON.stringify({modules:[['app.ts',resolve(dir,'app.ts')]],types:[]}));
     expect(digest()[key]).toBeNull();
   } finally { rmSync(dir, {recursive:true,force:true}); }
+});
+
+test('Windows path normalization handles verbatim prefixes, separators, drive case and containment (#3846)', async () => {
+  const { canonicalPath, checkerOutput, normalizePath, relativeWithin, resolutionCandidates, withinPath } = await import('../src/__exact_env.mjs');
+  const opts = { path: win32 };
+  expect(normalizePath('\\\\?\\C:\\Users\\runner\\stage\\', opts)).toBe('C:\\Users\\runner\\stage');
+  expect(normalizePath('\\\\?\\c:/Users/runner/stage/app.ts', opts)).toBe('C:\\Users\\runner\\stage\\app.ts');
+  expect(normalizePath('\\\\?\\UNC\\server\\share\\dir\\', opts)).toBe('\\\\server\\share\\dir');
+  expect(normalizePath('c:/', opts)).toBe('C:\\');
+  expect(canonicalPath('\\\\?\\c:/tmp/stage/app.ts', opts)).toBe('C:\\tmp\\stage\\app.ts');
+  expect(relativeWithin('C:\\Tmp\\Stage', '\\\\?\\c:/tmp/stage/src/app.ts', opts)).toBe('src\\app.ts');
+  expect(relativeWithin('C:\\tmp\\stage', 'c:/tmp/stage/', opts)).toBe('');
+  expect(withinPath('C:\\tmp\\stage', 'C:\\tmp\\stage2\\app.ts', opts)).toBe(false);
+  expect(withinPath('C:\\tmp\\stage', 'D:\\tmp\\stage\\app.ts', opts)).toBe(false);
+  expect(resolutionCandidates('./helper', '\\\\?\\c:/tmp/stage/app.ts', 'c:/tmp/stage/helper.ts', undefined, opts))
+    .toContain('C:\\tmp\\stage\\helper.ts');
+  const out = checkerOutput([
+    'c:/Users/runner/stage/app.ts',
+    "File '\\\\?\\c:/Users/runner/stage/helper.ts' exist - use it as a name resolution result.",
+    "Resolving module './helper' from 'c:/Users/runner/stage/app.ts'.",
+  ].join('\r\n'), opts);
+  expect(out.files).toEqual(['C:\\Users\\runner\\stage\\app.ts']);
+  expect(out.resolution).toContain('C:\\Users\\runner\\stage\\helper.ts');
+  expect(out.resolution.every(p => !p.includes('/') && !p.startsWith('\\\\?\\'))).toBe(true);
+});
+
+test('configure, check and recordSourceInputs keep app.ts across aliased and Windows-spelled stage paths (#3846)', async () => {
+  const { check, configure, dataBundle } = await import('../src/typescript.mjs');
+  const { canonicalPath, recordSourceInputs, withinPath } = await import('../src/__exact_env.mjs');
+  const { parseSync } = await import('rolldown/utils');
+  const { rolldown } = await import('rolldown');
+  const libraries = resolve(dirname(fileURLToPath(import.meta.resolve(`@typescript/typescript-${process.platform}-${process.arch}/package.json`))), 'lib');
+  const tsc = resolve(libraries, process.platform === 'win32' ? 'tsc.exe' : 'tsc');
+  const root = mkdtempSync(resolve(tmpdir(), 'exact-issue-3846-'));
+  const app = resolve(root, 'app'), realStage = resolve(root, 'stage'), linkedStage = resolve(root, 'stage-link');
+  const put = (dir, file, text) => { const p = resolve(dir, file); mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, text); };
+  const appTs = "import { tag } from '@/helper';\nconst origin = import.meta.env.API_BASE_URL ?? 'https://example.com';\nexport const grants = '';\nexport const url = origin + tag;\n";
+  const seed = (stageDir) => {
+    rmSync(stageDir, { recursive: true, force: true });
+    const appPath = process.platform === 'win32' ? '\\\\?\\' + realpathSync.native(app) : app;
+    put(stageDir, '__exact_paths.json', JSON.stringify({ app: appPath, mounts: [], privateInputs: true }));
+    put(stageDir, '__exact_entry.ts', "export * from './app';\n");
+    put(stageDir, 'tsconfig.json', JSON.stringify({ compilerOptions: { paths: { '@/*': ['./src/*'] } } }));
+    put(stageDir, 'app.ts', appTs);
+    put(stageDir, 'src/helper.ts', "export const tag = '/v1';\n");
+  };
+  try {
+    put(app, 'app.json', JSON.stringify({ env: ['API_BASE_URL'] }));
+    put(app, 'app.ts', appTs);
+    put(app, 'src/helper.ts', "export const tag = '/v1';\n");
+    mkdirSync(realStage, { recursive: true });
+    symlinkSync(realStage, linkedStage, process.platform === 'win32' ? 'junction' : 'dir');
+    const canonicalReal = realpathSync.native(realStage);
+    const variants = [linkedStage];
+    if (process.platform === 'win32') {
+      variants.push(
+        canonicalReal[0].toLowerCase() + canonicalReal.slice(1),
+        canonicalReal.replace(/\\/g, '/'),
+        '\\\\?\\' + canonicalReal,
+      );
+      if (realStage !== canonicalReal) variants.push(realStage);
+    }
+    for (const stagePath of variants) {
+      seed(realStage);
+      await configure(stagePath, false, parseSync, false, rolldown);
+      await check(stagePath, tsc, libraries);
+      const envRecord = JSON.parse(readFileSync(resolve(realStage, '__exact_env.json'), 'utf8'));
+      expect(envRecord.API_BASE_URL?.source).toBe('default');
+      const inputs = JSON.parse(readFileSync(resolve(realStage, '__exact_inputs.json'), 'utf8'));
+      const moduleNames = inputs.modules.map(([name]) => name);
+      expect(moduleNames).toContain('app.ts');
+      expect(moduleNames).toContain('src/helper.ts');
+      for (const entry of inputs.reads) {
+        expect(withinPath(canonicalReal, canonicalPath(entry.path))).toBe(false);
+      }
+      const bundle = await rolldown({ ...dataBundle(stagePath), cwd: canonicalReal, input: resolve(canonicalReal, '__exact_entry.ts'), tsconfig: resolve(canonicalReal, '__exact_tsconfig.json'), logLevel: 'silent' });
+      try {
+        const out = (await bundle.generate({ format: 'esm' })).output[0].code;
+        expect(out).toContain('https://example.com');
+      } finally { await bundle.close(); }
+    }
+    // Direct module recording through a non-canonical alias keeps app.ts and maps it back to app.
+    seed(realStage);
+    recordSourceInputs(canonicalReal, 'modules', [resolve(linkedStage, 'app.ts')]);
+    const direct = JSON.parse(readFileSync(resolve(realStage, '__exact_inputs.json'), 'utf8'));
+    expect(direct.modules.map(([name]) => name)).toContain('app.ts');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 30000);
+
+test('extensionless ./shared resolves mounted shared/index.ts over sibling shared.json in both tsc and Rolldown', async () => {
+  const { check, configure, dataBundle } = await import('../src/typescript.mjs');
+  const { parseSync } = await import('rolldown/utils');
+  const { rolldown } = await import('rolldown');
+  const libraries = resolve(dirname(fileURLToPath(import.meta.resolve(`@typescript/typescript-${process.platform}-${process.arch}/package.json`))), 'lib');
+  const tsc = resolve(libraries, process.platform === 'win32' ? 'tsc.exe' : 'tsc');
+  const root = mkdtempSync(resolve(tmpdir(), 'exact-shared-mount-resolution-'));
+  const app = resolve(root, 'app'), shared = resolve(root, 'shared'), stage = resolve(root, 'stage');
+  const put = (dir, file, text) => { const p = resolve(dir, file); mkdirSync(dirname(p), { recursive: true }); writeFileSync(p, text); };
+  const runCase = async (appTs) => {
+    rmSync(stage, { recursive: true, force: true });
+    put(app, 'app.json', JSON.stringify({ typescript: { sources: { shared: '../shared' } } }));
+    put(app, 'shared.json', JSON.stringify({ from: 'json' }));
+    put(app, 'dup.ts', "export const picked = 'ts';\n");
+    put(app, 'dup.tsx', "export const picked = 'tsx';\n");
+    put(app, 'app.ts', appTs);
+    put(shared, 'index.ts', "export const from = 'mount';\n");
+    put(stage, '__exact_paths.json', JSON.stringify({ app, mounts: [['shared', shared]], privateInputs: true }));
+    put(stage, '__exact_entry.ts', "export * from './app';\n");
+    put(stage, 'shared.json', JSON.stringify({ from: 'json' }));
+    put(stage, 'dup.ts', "export const picked = 'ts';\n");
+    put(stage, 'dup.tsx', "export const picked = 'tsx';\n");
+    put(stage, 'shared/index.ts', "export const from = 'mount';\n");
+    put(stage, 'app.ts', appTs);
+    await configure(stage, false, parseSync, true, rolldown);
+    await check(stage, tsc, libraries);
+    const bundle = await rolldown({ ...dataBundle(stage), cwd: stage, input: resolve(stage, '__exact_entry.ts'), tsconfig: resolve(stage, '__exact_tsconfig.json'), logLevel: 'silent' });
+    try {
+      const code = (await bundle.generate({ format: 'iife', name: 'mod' })).output[0].code;
+      const mod = vm.runInNewContext(`${code}; mod`);
+      const inputs = JSON.parse(readFileSync(resolve(stage, '__exact_inputs.json'), 'utf8'));
+      return { mod, modules: inputs.modules.map(([name]) => name) };
+    } finally { await bundle.close(); }
+  };
+  try {
+    // Extensionless `./shared` resolves `shared/index.ts` in both tsc and Rolldown, ignoring sibling `shared.json`.
+    const mountedOnly = await runCase("import { from } from './shared';\nimport { picked } from './dup';\nexport const result = `${from}:${picked}`;\n");
+    expect(mountedOnly.mod.result).toBe('mount:ts');
+    expect(mountedOnly.modules).toContain('shared/index.ts');
+    expect(mountedOnly.modules).toContain('dup.ts');
+    expect(mountedOnly.modules).not.toContain('shared.json');
+    expect(mountedOnly.modules).not.toContain('dup.tsx');
+
+    // Explicit `./shared.json` still resolves the sibling JSON file alongside `./shared`.
+    const both = await runCase("import { from } from './shared';\nimport raw from './shared.json';\nexport const result = `${from}:${raw.from}`;\n");
+    expect(both.mod.result).toBe('mount:json');
+    expect(both.modules).toContain('shared/index.ts');
+    expect(both.modules).toContain('shared.json');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 30000);
+
+test('app settings named EXACT_LAUNCH_OMIT or EXACT_BUN_LOADED are refused as reserved', async () => {
+  const { inlineSettings } = await import('../src/__exact_env.mjs');
+  const { parseSync } = await import('rolldown/utils');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-reserved-env-'));
+  try {
+    for (const reserved of ['EXACT_LAUNCH_OMIT', 'EXACT_BUN_LOADED']) {
+      writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ env: [reserved] }));
+      expect(() => inlineSettings(`const X = import.meta.env.${reserved} ?? 'x';`, dir, parseSync, {}))
+        .toThrow(`${reserved} is reserved for the build's internal setting list: rename the setting`);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

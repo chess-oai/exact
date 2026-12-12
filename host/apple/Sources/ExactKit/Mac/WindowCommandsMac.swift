@@ -1,7 +1,8 @@
-// The commands an app gives its own window (@ref LLP 1069.010): a quit the
-// app holds leaves full screen and fades the window first, as Electron's
-// `setFullScreen(false)` and `setOpacity(0)` do for T3 Code's ⌘Q hold; a
-// utility that keeps running puts its window away (@ref LLP 1133.025 D4).
+// The commands an app gives its own window (@ref LLP 1069.010): a viewer's F
+// key takes it into full screen; a quit the app holds leaves full screen and
+// fades the window first, as Electron's `setFullScreen(false)` and
+// `setOpacity(0)` do for T3 Code's ⌘Q hold; a utility that keeps running puts
+// its window away (@ref LLP 1133.025 D4).
 // The window's owner (the Mac app's delegate) calls them, as it does `close()`.
 #if os(macOS)
 import AppKit
@@ -124,10 +125,8 @@ public enum ExactWindowCommands {
     /// An app command for this window. The caller handles names this returns false for.
     public static func perform(_ name: String, _ args: [Any], on window: NSWindow, log: (String) -> Void) -> Bool {
         switch name {
-        case "exitFullscreen":
-            // AppKit animates the window out of its space; a window that is
-            // not full screen stays as it is, as the web's call does nothing then.
-            if window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) }
+        case "requestFullscreen", "exitFullscreen":
+            if let refusal = fullScreen(enter: name == "requestFullscreen", window) { log("\(name) refused: \(refusal)") }
         case "setBounds":
             window.placement.setBounds(args, on: window, log: log)
         case "setWindowAlwaysOnTop", "setWindowIgnoreMouseEvents":
@@ -175,6 +174,30 @@ public enum ExactWindowCommands {
             return false
         }
         return true
+    }
+
+    /// Bare `requestFullscreen()` and `exitFullscreen()`, the web's names: AppKit animates the window into
+    /// or out of its own full-screen space, as ⌃⌘F does. A window already there, or on its way, stays as it
+    /// is, as the web's call resolves then. `toggleFullScreen` "may simply do nothing" (NSWindow.h): for a
+    /// window its collection behavior or style keeps out, and, as measured on macOS 27.2, in an app that is
+    /// not `.regular`, as a drive's (LLP 1012) and a menu-bar app are. While it animates it ignores another
+    /// toggle, so a command against the transition the window's owner holds (`ExactView.holdFullScreenTransition`)
+    /// is refused using the recorded direction (AppKit can leave `.fullScreen` clear inside
+    /// `windowWillEnterFullScreen`). Returns the refusal.
+    private static func fullScreen(enter: Bool, _ window: NSWindow) -> String? {
+        if let held = ExactApp.shared.sessions.first(where: { $0.view?.window === window && $0.view?.transitionHeld == true })?.view {
+            let entering = held.fullScreenTransitionEntering ?? window.styleMask.contains(.fullScreen)
+            if entering == enter { return nil }
+            return entering ? "the window is entering full screen" : "the window is leaving full screen"
+        }
+        if window.styleMask.contains(.fullScreen) == enter { return nil }
+        guard enter else { window.toggleFullScreen(nil); return nil }
+        if window.isMiniaturized { return "the window is minimized" }
+        if !window.isVisible { return "the window is hidden" }
+        window.toggleFullScreen(nil)
+        if window.styleMask.contains(.fullScreen) { return nil }
+        return NSApplication.shared.activationPolicy() == .regular ? "AppKit keeps this window out of full screen (its collectionBehavior or style mask)"
+            : "the app is an accessory (a drive's or a menu-bar app), whose windows AppKit keeps out of full screen"
     }
 
     /// `hideWindow()` (LLP 1133.025 D4): `window` is put away as the

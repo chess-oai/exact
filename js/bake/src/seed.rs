@@ -7,14 +7,24 @@ use exact_runner::{Answer, DataError, InFlight, Outcome, Overlaid, Store, Target
 use std::collections::BTreeMap;
 use std::path::Path;
 
-type SeedEntry = Result<(exact_plan::Value, Vec<exact_plan::Value>), String>;
+#[derive(Clone)]
+enum SeedValue {
+    Baked {
+        value: Value,
+        args: Vec<Value>,
+        reader: bool,
+    },
+    OmittedReader,
+}
+
+type SeedEntry = Result<SeedValue, String>;
 
 /// What the development producer knows about the Rust half it cannot run:
 /// the previous generation's plan and the sources Rust owns (from the last
 /// Cargo bake's receipt). A Rust-owned resource keeps its previous
-/// first-frame value for the same arguments until the next Cargo bake; one
-/// the bake omits (LLP 1133 D7) shows its placeholder, as at launch; any
-/// other that has none refuses by name.
+/// first-frame value for the same arguments (or intentional reader omission)
+/// until the next Cargo bake; one the bake omits (LLP 1133 D7) shows its
+/// placeholder, as at launch; any other that has none refuses by name.
 #[derive(Clone)]
 pub struct Seed {
     values: BTreeMap<String, SeedEntry>,
@@ -26,22 +36,29 @@ impl Seed {
     /// From the previous plan's bytes and the receipt's `rustSources`.
     pub fn new(plan: &[u8], rust_sources: &[String]) -> Result<Seed, String> {
         let plan = exact_plan::Plan::decode(plan).map_err(|e| format!("previous plan: {e:?}"))?;
+        let prev_tainted = exact_runner::plan_tainted_for_bake(&plan);
         let mut values: BTreeMap<String, SeedEntry> = BTreeMap::new();
         let mut sites: BTreeMap<(String, String), SeedEntry> = BTreeMap::new();
-        for row in plan.resources.iter() {
+        for (i, row) in plan.resources.iter().enumerate() {
             let source = plan.str(row.source).to_string();
             if !rust_sources.contains(&source) {
                 continue;
             }
             let name = plan.str(row.name).to_string();
-            let value = if row.initial.len > 0 {
+            let entry = if row.initial.len > 0 {
                 let v = Value::from_bytes(plan.bytes(row.initial))
                     .map_err(|e| format!("`{name}`: previous value: {e:?}"));
                 match (v, Value::from_bytes(plan.bytes(row.initial_args))) {
-                    (Ok(v), Ok(Value::List(args))) => Ok((v, args.to_vec())),
+                    (Ok(value), Ok(Value::List(args))) => Ok(SeedValue::Baked {
+                        value,
+                        args: args.to_vec(),
+                        reader: row.reader,
+                    }),
                     (Ok(_), other) => Err(format!("`{name}`: previous initial_args: {other:?}")),
                     (Err(e), _) => Err(e),
                 }
+            } else if row.reader && !prev_tainted[i] {
+                Ok(SeedValue::OmittedReader)
             } else {
                 Err(format!(
                     "`{name}` has no baked value; a Cargo bake supplies it"
@@ -54,15 +71,18 @@ impl Seed {
                         "`{name}` shares its site with another resource; a Cargo bake resolves it"
                     ))
                 })
-                .or_insert_with(|| value.clone());
+                .or_insert_with(|| entry.clone());
             values
                 .entry(source)
-                .and_modify(|v| {
-                    *v = Err(format!(
-                        "`{name}` shares its Rust source with another resource; a Cargo bake resolves it"
-                    ))
+                .and_modify(|v| match (v, &entry) {
+                    (Ok(SeedValue::OmittedReader), Ok(SeedValue::OmittedReader)) => {}
+                    (v, _) => {
+                        *v = Err(format!(
+                            "`{name}` shares its Rust source with another resource; a Cargo bake resolves it"
+                        ))
+                    }
                 })
-                .or_insert(value);
+                .or_insert(entry);
         }
         for source in rust_sources {
             values.entry(source.clone()).or_insert_with(|| {
@@ -78,12 +98,38 @@ impl Seed {
         })
     }
 
-    fn lookup(entry: Option<&SeedEntry>, label: &str, args: &[Value]) -> Result<Value, DataError> {
+    fn lookup(
+        entry: Option<&SeedEntry>,
+        store: Option<&mut Store>,
+        label: &str,
+        args: &[Value],
+    ) -> Result<Value, DataError> {
         match entry {
-            Some(Ok((value, baked_args))) if baked_args.as_slice() == args => Ok(value.clone()),
-            Some(Ok(_)) => Err(DataError::Unavailable(format!(
+            Some(Ok(SeedValue::Baked {
+                value,
+                args: baked_args,
+                reader,
+            })) if baked_args.as_slice() == args => {
+                if *reader {
+                    if let Some(store) = store {
+                        store.observe_external_read();
+                    }
+                }
+                Ok(value.clone())
+            }
+            Some(Ok(SeedValue::Baked { .. })) => Err(DataError::Unavailable(format!(
                 "`{label}`'s arguments changed; a Cargo bake supplies it"
             ))),
+            Some(Ok(SeedValue::OmittedReader)) => {
+                if let Some(store) = store {
+                    store.observe_fact();
+                }
+                Err(DataError::DeferredAtBake {
+                    message: format!("`{label}` is deferred until launch"),
+                    warning: false,
+                    fact: true,
+                })
+            }
             Some(Err(message)) => Err(DataError::Unavailable(message.clone())),
             None => Err(DataError::Unavailable(format!(
                 "`{label}` has no baked value; a Cargo bake supplies it"
@@ -159,7 +205,7 @@ impl Seeded {
 impl exact_runner::DataSourceWrapper for Seeded {
     fn query(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
         if self.seeds(source) {
-            Seed::lookup(self.seed.values.get(source), source, args)
+            Seed::lookup(self.seed.values.get(source), None, source, args)
         } else {
             self.module.query(source, args)
         }
@@ -177,6 +223,9 @@ impl exact_runner::DataSourceWrapper for Seeded {
     fn abandoned_work_in_flight(&self) -> bool {
         self.module.abandoned_work_in_flight()
     }
+    fn sequence_advanced(&mut self, key: &str, order: &str) -> bool {
+        self.module.sequence_advanced(key, order)
+    }
     fn answer(
         &mut self,
         store: &mut Store,
@@ -184,7 +233,8 @@ impl exact_runner::DataSourceWrapper for Seeded {
         args: &[Value],
     ) -> Result<Answer, DataError> {
         if self.seeds(source) {
-            return DataSource::query(self, source, args).map(Answer::Now);
+            return Seed::lookup(self.seed.values.get(source), Some(store), source, args)
+                .map(Answer::Now);
         }
         self.module.answer(store, source, args)
     }
@@ -196,7 +246,8 @@ impl exact_runner::DataSourceWrapper for Seeded {
         args: &[Value],
     ) -> Result<Answer, DataError> {
         if self.seeds(source) {
-            return DataSource::query(self, source, args).map(Answer::Now);
+            return Seed::lookup(self.seed.values.get(source), Some(store), source, args)
+                .map(Answer::Now);
         }
         self.module.answer_for(target, store, source, args)
     }
@@ -215,7 +266,8 @@ impl exact_runner::DataSourceWrapper for Seeded {
         }
         let declared = site.and_then(|i| self.sites.get(i).map(|s| (i, s)));
         let (Target::Resource(row), Some((site, s))) = (target, declared) else {
-            return DataSource::query(self, source, args).map(Answer::Now);
+            return Seed::lookup(self.seed.values.get(source), Some(store), source, args)
+                .map(Answer::Now);
         };
         // A site the plan keeps out of every bake has no seed, whatever an older plan
         // compiled for it: each generation defers it alike, as the Cargo bake omits it.
@@ -223,11 +275,12 @@ impl exact_runner::DataSourceWrapper for Seeded {
             return Err(DataError::DeferredAtBake {
                 message: format!("`{}` is the device's to answer", s.name),
                 warning: false,
+                fact: false,
             });
         }
         let entry = (self.seed.sites.get(&(source.to_owned(), s.name.clone())))
             .or_else(|| s.alone.then(|| self.seed.values.get(source)).flatten());
-        match Seed::lookup(entry, &s.name, args) {
+        match Seed::lookup(entry, Some(store), &s.name, args) {
             Ok(value) => {
                 self.deferred.remove(&row);
                 self.matched.insert(row, site);
@@ -240,6 +293,7 @@ impl exact_runner::DataSourceWrapper for Seeded {
                 Err(DataError::DeferredAtBake {
                     message,
                     warning: false,
+                    fact: false,
                 })
             }
             Err(err) => Err(err),
@@ -369,8 +423,12 @@ impl exact_runner::DataSourceWrapper for Seeded {
     fn set_document_owner(&mut self, owner: u64) {
         self.module.set_document_owner(owner)
     }
-    fn render_web(&mut self) {
-        self.module.render_web()
+    fn rendering_document(&self) -> bool {
+        self.module.rendering_document()
+    }
+
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
+        self.module.render_web(render)
     }
     fn configure_storage(
         &mut self,
@@ -534,8 +592,125 @@ impl exact_runner::DataSourceWrapper for Seeded {
 mod tests {
     use super::Seed;
     use crate::{bake_in, BakeMode, Composer, MixedSource, Producer, Scratch, Tools};
-    use exact_runner::{DataError, DataSource, Value};
+    use exact_runner::{Answer, DataError, DataSource, Store, Value};
     use std::path::{Path, PathBuf};
+
+    /// A mixed-app Cargo bake intentionally leaves a Rust
+    /// device-fact reader (and its downstream dependents / `else` placeholder) with
+    /// an empty `initial`; the TypeScript development producer seeded from that
+    /// plan must preserve those intentional omissions rather than failing.
+    #[test]
+    fn mixed_dev_producer_preserves_unbaked_rust_fact_reader_and_else_placeholder() {
+        if !exact_js::ENGINE_LINKED {
+            return;
+        }
+        struct RustFact;
+        impl DataSource for RustFact {
+            fn app_id(&self) -> &str {
+                "test.mixed.fact"
+            }
+            fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+                Err(DataError::UnknownSource(source.into()))
+            }
+            fn answer(
+                &mut self,
+                store: &mut Store,
+                source: &str,
+                _: &[Value],
+            ) -> Result<Answer, DataError> {
+                match source {
+                    "rustFact" | "rustElseFact" => {
+                        let id = exact_data::crypto::process_identity(store);
+                        Ok(Answer::Now(Value::str(&format!("{source}:{id}"))))
+                    }
+                    other => Err(DataError::UnknownSource(other.into())),
+                }
+            }
+        }
+        let app = Scratch::new(&std::env::temp_dir()).unwrap();
+        let stage = Scratch::new(&std::env::temp_dir()).unwrap();
+        std::fs::write(
+            app.0.join("app.contract"),
+            "component App\n  resource r = rustFact() as shape string\n  resource copy = tsCopy(r) as shape string\n  resource slow = tsSlow() as shape string else rustElseFact()\n  view\n    column\n      text r\n      text copy\n      text slow\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.0.join("app.ts"),
+            "import type { TypeScriptSources, TypeScriptAnswer } from './app.contract.d.ts';\nexport const appId = 'test.mixed.fact';\nexport const grants = 'net.fetch https://example.test';\nconst sources: TypeScriptSources = {\n  tsCopy: ([x]) => `copy:${x}`,\n  tsSlow: () => fetch('https://example.test/slow').then(r => r.text()),\n};\nexport const answer: TypeScriptAnswer = (source, args, store, storage, native) => sources[source](args, store, storage, native);\n",
+        )
+        .unwrap();
+        let rust_sources = vec!["rustFact".into(), "rustElseFact".into()];
+        let composer = Composer {
+            rust_sources: rust_sources.clone(),
+            compose: Box::new(|module| {
+                Box::new(
+                    exact_data::Mixed::new(
+                        module,
+                        RustFact,
+                        &["tsCopy", "tsSlow"],
+                        &["rustFact", "rustElseFact"],
+                    )
+                    .unwrap(),
+                )
+            }),
+        };
+        let tools = Tools::default();
+        let baked = bake_in(
+            &app.0,
+            &tools,
+            &stage.0,
+            &mut Default::default(),
+            BakeMode::Production(None),
+            Some(MixedSource {
+                rust: &RustFact,
+                composer: Some(composer),
+            }),
+            None,
+        )
+        .unwrap();
+        let output = app.0.join("dist");
+        baked.write_new(&output).unwrap();
+        let mut seed = Seed::read(
+            Some(&output.join("app.plan")),
+            Some(&output.join("app.module.json")),
+        )
+        .unwrap()
+        .unwrap();
+        let mut producer = Producer::new(tools).unwrap();
+        for round in 0..2 {
+            let dev = producer
+                .bake(&app.0, Some(&seed))
+                .unwrap_or_else(|e| panic!("dev bake round {round} failed: {e}"));
+            assert!(
+                dev.warnings.is_empty(),
+                "dev bake round {round} emitted unexpected warnings: {:?}",
+                dev.warnings
+            );
+            assert_eq!(
+                dev.plan, baked.plan,
+                "round {round} dev plan must match Cargo-baked plan byte for byte"
+            );
+            let plan = exact_plan::Plan::decode(&dev.plan).unwrap();
+            for (name, reader) in [
+                ("r", true),
+                ("copy", true),
+                ("slow", false),
+                ("slow#else", true),
+            ] {
+                let row = plan
+                    .resources
+                    .iter()
+                    .find(|r| plan.str(r.name) == name)
+                    .unwrap();
+                assert_eq!(
+                    (row.initial.len, row.initial_args.len, row.reader),
+                    (0, 0, reader),
+                    "round {round} resource `{name}`"
+                );
+            }
+            seed = Seed::new(&dev.plan, &rust_sources).unwrap();
+        }
+    }
 
     fn copy_local_auth(app: &Path) {
         let package = app.join("node_modules/@exact/local-auth");

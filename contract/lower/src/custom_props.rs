@@ -17,6 +17,7 @@ pub(crate) fn merged(
     attrs: &[Attr],
     scope: &Scope,
     shapes: &Shapes,
+    mut is_whole: impl FnMut(&Attr) -> bool,
 ) -> (Option<Attr>, Vec<LowerError>) {
     let mut errors = Vec::new();
     let mut parts: Vec<TemplatePart> = Vec::new();
@@ -33,7 +34,7 @@ pub(crate) fn merged(
             });
             continue;
         }
-        if let Some(e) = refusal(&a.name, &value) {
+        if let Some(e) = refusal(&a.name, &value, is_whole(a)) {
             errors.push(e);
             continue;
         }
@@ -87,8 +88,13 @@ fn is_color(literal: &str) -> bool {
 
 /// The refusal of the custom property `name` whose value, its tokens folded, has a literal in
 /// any arm that is no one length; the lint checks a written attribute by it as lowering does.
-pub(crate) fn refusal(name: &str, value: &Expr) -> Option<LowerError> {
+pub(crate) fn refusal(name: &str, value: &Expr, is_whole: bool) -> Option<LowerError> {
     let (literal, span) = refused(value)?;
+    if is_whole && matches!(value, Expr::Str(..)) {
+        if let Some(e) = crate::theme::custom_prop_token_error(name, &literal, span) {
+            return Some(e);
+        }
+    }
     let mode = if is_color(&literal) {
         crate::var_tokens::COLOR_MODE_HINT
     } else {

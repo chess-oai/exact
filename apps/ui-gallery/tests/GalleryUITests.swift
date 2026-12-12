@@ -39,8 +39,10 @@ final class GalleryUITests: XCTestCase {
         let scroll = app.otherElements["gallery"].firstMatch
         var readings: [[String: Any]] = []
         func record(_ step: String) {
-            let rangeTitle = app.staticTexts["range-css-title"], title = bar.staticTexts["CSS color spaces"].firstMatch
-            readings.append(["step": step, "headerBottom": bar.frame.maxY, "barShown": title.exists && title.isHittable,
+            // A large title can keep the previous page's accessibility label on iOS 27.1. The bar itself
+            // has the current title and stops accepting touches when it hides, even though it keeps its frame.
+            let rangeTitle = app.staticTexts["range-css-title"]
+            readings.append(["step": step, "headerBottom": bar.frame.maxY, "barShown": bar.isHittable,
                              "barTop": app.otherElements["range-bar-css"].firstMatch.frame.minY,
                              "rangeTop": range.frame.minY,
                              "titleControlGap": range.frame.minX - rangeTitle.frame.maxX,
@@ -66,13 +68,13 @@ final class GalleryUITests: XCTestCase {
             XCTAssertTrue(abs(top - expanded) < 1 || abs(top - collapsed) < 1,
                           "A swipe of either velocity leaves the header expanded or collapsed: \(reading)")
         }
-        // Read the bar's foot only while it shows its title: a bar UIKit hides keeps its accessibility frame
         for reading in readings where reading["barShown"] as? Bool == true {
             XCTAssertEqual(try XCTUnwrap(reading["barTop"] as? CGFloat),
                            try XCTUnwrap(reading["headerBottom"] as? CGFloat), accuracy: 1,
                            "The range bar starts at the bottom of the header: \(reading)")
         }
         XCTAssertEqual(readings.first?["barShown"] as? Bool, true)
+        XCTAssertEqual(readings[3]["barShown"] as? Bool, true, "The header shows again after scrolling back to the top")
         for reading in readings {
             XCTAssertEqual(reading["hittable"] as? Bool, true)
             XCTAssertEqual(try XCTUnwrap(reading["titleControlGap"] as? CGFloat), 16, accuracy: 0.5,
@@ -226,12 +228,25 @@ final class GalleryUITests: XCTestCase {
         XCTAssertTrue(card.waitForExistence(timeout: 10))
         // A container is never hittable itself, so its middle says whether it is on screen, clear of the bars
         let scroll = app.otherElements["gallery"].firstMatch, shown = app.windows.firstMatch.frame.insetBy(dx: 0, dy: 60)
-        let middle = { (e: XCUIElement) in CGPoint(x: e.frame.midX, y: e.frame.midY) }
-        for _ in 0..<10 where !(shown.contains(middle(card)) && shown.contains(middle(zone))) {
-            if middle(zone).y > shown.maxY { scroll.swipeUp(velocity: .slow) } else { scroll.swipeDown(velocity: .slow) }
+        // A full swipe can jump past the narrow span where both centers fit. Drag their midpoint to the center
+        // of the window, starting in the page margin so the scroll does not lift a card.
+        let origin = app.windows.firstMatch.coordinate(withNormalizedOffset: .zero)
+        func visible(_ frame: CGRect) -> Bool { shown.contains(CGPoint(x: frame.midX, y: frame.midY)) }
+        for _ in 0..<10 {
+            let source = card.frame, target = zone.frame
+            if visible(source) && visible(target) { break }
+            let distance = (source.midY + target.midY) / 2 - shown.midY
+            let limit = shown.height / 2
+            let offset = min(limit, max(-limit, distance))
+            let start = origin.withOffset(CGVector(dx: scroll.frame.minX + 8, dy: shown.midY + offset / 2))
+            start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -offset)), withVelocity: .slow, thenHoldForDuration: 0.25)
         }
-        XCTAssertTrue(shown.contains(middle(card)) && shown.contains(middle(zone)), "the card and the zone are both on screen: card \(card.frame), zone \(zone.frame)")
-        card.press(forDuration: 1.2, thenDragTo: zone)
+        let source = card.frame, target = zone.frame
+        XCTAssertTrue(visible(source) && visible(target), "the card and the zone are both on screen: card \(source), zone \(target)")
+        // Drag between the visible centers. Asking XCTest to reveal the entire drop zone can scroll the card offscreen.
+        let start = origin.withOffset(CGVector(dx: source.midX, dy: source.midY))
+        let end = origin.withOffset(CGVector(dx: target.midX, dy: target.midY))
+        start.press(forDuration: 1.2, thenDragTo: end)
         let text = app.staticTexts["drop-text"]
         XCTAssertTrue(text.waitForExistence(timeout: 10), "the drop arrived")
         XCTAssertEqual(text.label, "Text: Turn dragging on or off")

@@ -17,6 +17,7 @@ impl Painter {
         &mut self,
         node: &exact_kernel::NodeRef<'_>,
         kernel: &Kernel,
+        presented: Option<&dyn Fn(ViewId) -> super::presented::Presented>,
         paragraph: &Paragraph,
         palette: &[RunPaint],
         origin: (f32, f32),
@@ -27,7 +28,7 @@ impl Painter {
     ) {
         // The clip is this element's own background. A hidden element paints
         // none, and a hidden run's glyphs do not punch a hole for it.
-        if !super::paints(kernel, node.id, reveal)
+        if !super::visibility::paints_opt(kernel, presented, node.id, reveal)
             || node.style.background_clip != BackgroundClip::Text
             || rect.2 <= 0.0
             || rect.3 <= 0.0
@@ -64,7 +65,9 @@ impl Painter {
             .iter()
             .enumerate()
             .map(|(i, r)| RunPaint {
-                color: if selected.contains(&i) && super::paints(kernel, r.source, reveal) {
+                color: if selected.contains(&i)
+                    && super::visibility::paints_opt(kernel, presented, r.source, reveal)
+                {
                     [255; 4]
                 } else {
                     [0; 4]

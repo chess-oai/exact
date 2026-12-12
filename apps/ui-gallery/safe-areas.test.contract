@@ -10,7 +10,7 @@ test "the safe areas section opens its scenarios, each with its safe area" on we
   tap "safe-open-cover"
   clock settle
   expect text "inset-cover" == "Safe area: top 47 · right 16 · bottom 34 · left 24"
-  tap "safe-done"
+  tap "safe-cover-back"
   clock settle
   tap "safe-open-sheet"
   clock settle
@@ -22,6 +22,8 @@ test "the safe areas section opens its scenarios, each with its safe area" on we
   clock settle
   expect focused "safe-done"
   expect text "inset-fitted" == "Safe area: top 0 · right 16 · bottom 34 · left 24"
+  expect layout "strip-bottom" height == 34
+  expect layout "strip-right" width == 16
   expect tree has "safe-fitted-row-2"
   tap "safe-fitted-more"
   clock settle
@@ -29,6 +31,13 @@ test "the safe areas section opens its scenarios, each with its safe area" on we
   tap "safe-done"
   clock settle
   expect state nav.tabs.0.stack.length == 2
+  tap "safe-open-popover-start"
+  clock settle
+  expect layout "strip-top" height == 47
+  expect layout "strip-right" width == 16
+  expect layout "strip-bottom" height == 34
+  tap "safe-done"
+  clock settle
   // A popover reads the window's four insets, where a narrow sheet would read 0 at its top
   tap "safe-open-popover-end"
   clock settle
@@ -84,6 +93,18 @@ test "the safe areas section opens its scenarios, each with its safe area" on we
   expect tree missing "safe-row-9"
   expect tree missing "safe-row-20"
   expect no failures
+
+test "the keyboard demo follows the last message and its close button ends editing" on ios
+  at "/demo/safe-areas/keyboard"
+  await keyboard overlap
+  expect focused "safe-message"
+  expect layout "safe-message-row-8" bottom <= layout "safe-keyboard-composer" top
+  tap "safe-dismiss-keyboard"
+  await keyboard no overlap
+  tap "safe-message"
+  await keyboard overlap
+  expect focused "safe-message"
+  expect layout "safe-message-row-8" bottom <= layout "safe-keyboard-composer" top
 
 // A scenario's address opens it over its section's page, cold or delivered while another section shows, and a section
 // chosen while a scenario shows replaces the section and its scenario. The browser keeps the scenario's entry, as it

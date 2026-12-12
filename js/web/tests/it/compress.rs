@@ -412,7 +412,12 @@ const checks = async (origin, sets, app) => {
     return { size: [b.width, b.height], points: points.map(([x, y]) => [...c.getImageData(x, y, 1, 1).data]) };
   };
   const t = report.transform = {};
-  const turned = await fs.transformImage('app:/tmp/in.jpg', 'app:/data/turned', { rotate: 90, metadata: 'keep' });
+  const encode = OffscreenCanvas.prototype.convertToBlob;
+  let surface;
+  OffscreenCanvas.prototype.convertToBlob = function (options) { surface = this; return encode.call(this, options); };
+  const turned = await fs.transformImage('app:/tmp/in.jpg', 'app:/data/turned', { rotate: 90, metadata: 'keep' })
+    .finally(() => { OffscreenCanvas.prototype.convertToBlob = encode; });
+  if (surface.width !== 0) throw new Error('transform kept its output canvas');
   const [top, bottom] = (await at(turned.path, 'image/jpeg', [[32, 2], [32, 45]])).points;
   const turnedTags = tags(await fs.readFile(turned.path));
   t.turned = { record: turned, top, bottom, exif: Boolean(turnedTags[0x8825] || turnedTags[0x9003]) };
@@ -481,8 +486,22 @@ try {
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: page.targetId, flatten: true });
   const call = (method, params) => cdp.send(method, params, sessionId);
   await call('Page.enable');
-  await call('Page.navigate', { url: origin + '/' });
-  await new Promise(r => setTimeout(r, 300));
+  let listener, onClose;
+  const loaded = new Promise((ok, fail) => {
+    listener = (msg) => { if (msg.sessionId === sessionId && msg.method === 'Page.loadEventFired') ok(); };
+    onClose = (why) => fail(new Error(why));
+    cdp.listeners.push(listener);
+    cdp.closeListeners.add(onClose);
+  });
+  try {
+    const nav = await call('Page.navigate', { url: origin + '/' });
+    if (nav?.errorText) throw new Error(`Page.navigate failed: ${nav.errorText}`);
+    await loaded;
+  } finally {
+    const i = cdp.listeners.indexOf(listener);
+    if (i >= 0) cdp.listeners.splice(i, 1);
+    cdp.closeListeners.delete(onClose);
+  }
   const result = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
   if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
   reports.chrome = JSON.parse(result.result.value);

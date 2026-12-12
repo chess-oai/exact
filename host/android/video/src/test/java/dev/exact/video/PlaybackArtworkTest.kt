@@ -60,7 +60,12 @@ class PlaybackArtworkTest {
                     val input = socket.getInputStream().bufferedReader()
                     while (!input.readLine().isNullOrEmpty()) {}
                     socket.getOutputStream().apply {
-                        write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na".toByteArray())
+                        // Omit Content-Length under Robolectric's OpenJDK HttpURLConnection:
+                        // OpenJDK wraps fixed-length bodies in MeteredStream, whose close()
+                        // blocks on readLock held by an active read() until readTimeout,
+                        // whereas Android's OkHttp-backed HttpURLConnection closes the socket
+                        // directly on disconnect().
+                        write("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\na".toByteArray())
                         flush()
                     }
                     started.countDown()

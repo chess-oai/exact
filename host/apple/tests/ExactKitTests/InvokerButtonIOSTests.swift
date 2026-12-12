@@ -186,5 +186,53 @@ final class InvokerButtonIOSTests: XCTestCase {
         button.removeFromSuperview()
         XCTAssertFalse(invoker.pressed, "a button taken away lets go")
     }
+
+    func testAnOverflowingHandlerlessNativeInvokerChecksTheLiftPointBeforePressingItsAncestor() throws {
+        let p = Presenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        self.window = window
+        defer { p.menus.reset() }
+        p.buttonFace = { id in
+            guard id == 2 else { return ButtonFace() }
+            var face = ButtonFace()
+            face.title = "Open"
+            return face
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "handlers": ["press"]],
+            ["op": "create", "id": 2, "kind": "control", "props": ["type": "button", "accessibilityRole": "button", "popovertarget": "choices"],
+             "handlers": [], "style": ["appearance": "auto"]],
+            ["op": "create", "id": 4, "kind": "view", "props": ["id": "choices", "popover": "manual"]],
+            ["op": "children", "id": 1, "ids": [2, 4]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 100.0, "h": 44.0],
+            ["op": "frame", "id": 2, "x": 80.0, "y": 0.0, "w": 120.0, "h": 44.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 60.0, "w": 180.0, "h": 80.0],
+        ]))
+        p.viewport.layoutIfNeeded()
+        let invoker = try XCTUnwrap(p.views[2]), pop = try XCTUnwrap(p.views[4])
+        var pressed: [UInt32] = []
+        p.onPress = { pressed.append($0) }
+
+        // Touch lifts where the invoker overflows outside the pressable ancestor (x = 190 > 100): opens the popover without pressing the ancestor.
+        invoker.activateNative(at: invoker.convert(CGPoint(x: 110, y: 22), to: nil))
+        XCTAssertTrue(p.menus.isOpen(pop))
+        XCTAssertEqual(pressed, [])
+        p.menus.reset()
+
+        // Assistive/key activation tests the button's centre (x = 140 > 100): opens the popover without pressing the ancestor.
+        invoker.activateNative()
+        XCTAssertTrue(p.menus.isOpen(pop))
+        XCTAssertEqual(pressed, [])
+        p.menus.reset()
+
+        // Touch lifts inside the ancestor's box (x = 90 <= 100): opens the popover and presses the ancestor.
+        invoker.activateNative(at: invoker.convert(CGPoint(x: 10, y: 22), to: nil))
+        XCTAssertTrue(p.menus.isOpen(pop))
+        XCTAssertEqual(pressed, [1])
+    }
 }
 #endif

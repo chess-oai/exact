@@ -32,6 +32,8 @@ impl ClusterData {
     const LIGATURE_START: u8 = 1;
     const LIGATURE_COMPONENT: u8 = 2;
     const INLINE_GLYPH: u8 = 4;
+    const NON_NEWLINE: u8 = 8;
+    const IGNORED_CONTROL: u8 = 16;
 
     pub(crate) fn has_inline_glyph(self) -> bool {
         self.info.flags & Self::INLINE_GLYPH != 0
@@ -70,7 +72,19 @@ impl ClusterInfo {
 
     // Returns the whitespace type of the cluster.
     pub(crate) fn whitespace(self) -> Whitespace {
+        if self.flags & ClusterData::NON_NEWLINE != 0 {
+            return Whitespace::None;
+        }
         to_whitespace(self.source_char)
+    }
+
+    pub(crate) fn is_ignored_control(self) -> bool {
+        self.flags & ClusterData::IGNORED_CONTROL != 0
+    }
+
+    pub(crate) fn mark_ignored_control(&mut self) {
+        self.flags &= !ClusterData::INLINE_GLYPH;
+        self.flags |= ClusterData::IGNORED_CONTROL;
     }
 
     /// Returns if the cluster is a line boundary.
@@ -238,7 +252,7 @@ impl LineItemData {
             .iter()
             .rev()
         {
-            if cluster.info.is_whitespace() {
+            if cluster.info.is_whitespace() || cluster.info.is_ignored_control() {
                 self.has_trailing_whitespace = true;
             } else {
                 self.is_whitespace = false;
@@ -331,6 +345,8 @@ pub(crate) struct LayoutData<B: Brush> {
     pub(crate) justified: Vec<(usize, f32)>,
     /// Exact patch 25: per-run cloned break insets (`box-decoration-break: clone`).
     pub(crate) clone_spans: Vec<CloneSpan>,
+    /// When a line-break override is installed, only `\n` forces a newline cluster.
+    pub(crate) lf_only_newlines: bool,
 }
 
 impl<B: Brush> Default for LayoutData<B> {
@@ -365,6 +381,7 @@ impl<B: Brush> Default for LayoutData<B> {
             tabs: Vec::new(),
             justified: Vec::new(),
             clone_spans: Vec::new(),
+            lf_only_newlines: false,
         }
     }
 }
@@ -394,6 +411,24 @@ impl<B: Brush> LayoutData<B> {
         self.tabs.clear();
         self.justified.clear();
         self.clone_spans.clear();
+        self.lf_only_newlines = false;
+    }
+
+    /// Zero advance and drop glyphs for preserved CR (`\r`) and FF (`\u{c}`).
+    pub(crate) fn zero_preserved_controls(&mut self) {
+        for run in &mut self.runs {
+            let mut removed = 0.0f32;
+            for cluster in &mut self.clusters[run.cluster_range.clone()] {
+                if matches!(cluster.info.source_char(), '\r' | '\u{c}') {
+                    removed += cluster.advance;
+                    cluster.advance = 0.0;
+                    cluster.glyph_len = 0;
+                    cluster.glyph_offset = 0;
+                    cluster.info.mark_ignored_control();
+                }
+            }
+            run.advance = (run.advance - removed).max(0.0);
+        }
     }
 
     /// Exact patch 25: cloned start room when a continuation line begins at
@@ -660,9 +695,11 @@ impl<B: Brush> LayoutData<B> {
         let cluster_range_start = self.clusters.len();
         self.clusters.reserve(char_infos.len());
         let is_rtl = bidi_level & 1 == 1;
+        let lf_only = self.lf_only_newlines;
         if !is_rtl {
             run.advance = process_clusters(
                 Direction::Ltr,
+                lf_only,
                 &mut self.clusters,
                 &mut self.glyphs,
                 scale_factor,
@@ -675,6 +712,7 @@ impl<B: Brush> LayoutData<B> {
         } else {
             run.advance = process_clusters(
                 Direction::Rtl,
+                lf_only,
                 &mut self.clusters,
                 &mut self.glyphs,
                 scale_factor,
@@ -894,7 +932,7 @@ impl<B: Brush> LayoutData<B> {
                         if whitespace.is_space_or_nbsp() || whitespace == Whitespace::Tab {
                             trailing_whitespace += min_advance;
                             trailing_max += max_advance;
-                        } else {
+                        } else if !cluster.info.is_ignored_control() {
                             trailing_whitespace = 0.0;
                             trailing_max = 0.0;
                         }
@@ -1109,6 +1147,7 @@ impl BreakOpportunity {
 ///   Should be in logical order (forward for LTR, reverse for RTL).
 fn process_clusters<I: Iterator<Item = (usize, char)>>(
     direction: Direction,
+    lf_only: bool,
     clusters: &mut Vec<ClusterData>,
     glyphs: &mut Vec<Glyph>,
     scale_factor: f32,
@@ -1118,6 +1157,13 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
     char_infos: &[(CharInfo, u16)],
     char_indices_iter: I,
 ) -> f32 {
+    let is_newline_char = |c: char| {
+        if lf_only {
+            c == '\n'
+        } else {
+            to_whitespace(c) == Whitespace::Newline
+        }
+    };
     let mut char_indices_iter = char_indices_iter.peekable();
     let mut cluster_start_char = char_indices_iter.next().unwrap();
     let mut total_glyphs: u32 = 0;
@@ -1175,7 +1221,7 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
             run_advance += cluster_advance;
             let num_components = num_components(glyph_info.cluster, cluster_id, last_cluster_id);
             cluster_advance /= num_components as f32;
-            let is_newline = to_whitespace(cluster_start_char.1) == Whitespace::Newline;
+            let is_newline = is_newline_char(cluster_start_char.1);
             let cluster_type = if num_components > 1 {
                 debug_assert!(!is_newline);
                 ClusterType::LigatureStart
@@ -1208,6 +1254,7 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
                     cluster_glyph_offset,
                     cluster_advance,
                     total_glyphs,
+                    lf_only,
                 );
                 cluster_glyph_offset = total_glyphs;
             } else {
@@ -1220,6 +1267,7 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
                     total_glyphs,
                     cluster_type,
                     inline_glyph_id,
+                    lf_only,
                 );
                 cluster_glyph_offset = total_glyphs;
             }
@@ -1244,6 +1292,7 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
                         total_glyphs,
                         ClusterType::LigatureComponent,
                         None,
+                        lf_only,
                     );
                 }
             }
@@ -1313,6 +1362,7 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
                     cluster_glyph_offset,
                     ligature_advance,
                     total_glyphs,
+                    lf_only,
                 );
                 return run_advance;
             }
@@ -1325,6 +1375,7 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
                 total_glyphs,
                 ClusterType::LigatureStart,
                 None,
+                lf_only,
             );
 
             cluster_glyph_offset = total_glyphs;
@@ -1347,10 +1398,11 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
                     total_glyphs,
                     ClusterType::LigatureComponent,
                     None,
+                    lf_only,
                 );
             }
         } else {
-            let is_newline = to_whitespace(cluster_start_char.1) == Whitespace::Newline;
+            let is_newline = is_newline_char(cluster_start_char.1);
             let cluster_type = if is_newline {
                 ClusterType::Newline
             } else {
@@ -1381,6 +1433,7 @@ fn process_clusters<I: Iterator<Item = (usize, char)>>(
                 total_glyphs,
                 cluster_type,
                 inline_glyph_id,
+                lf_only,
             );
         }
     }
@@ -1421,6 +1474,7 @@ impl From<&ClusterType> for u8 {
 /// `CharInfo`. Pairing the start's info with the last character instead put
 /// the cluster's line boundary inside it (between a letter and its mark) and
 /// lost the boundary before it.
+#[allow(clippy::too_many_arguments)]
 fn push_rtl_ligature<I: Iterator<Item = (usize, char)>>(
     clusters: &mut Vec<ClusterData>,
     char_infos: &[(CharInfo, u16)],
@@ -1431,6 +1485,7 @@ fn push_rtl_ligature<I: Iterator<Item = (usize, char)>>(
     glyph_offset: u32,
     advance: f32,
     total_glyphs: u32,
+    lf_only: bool,
 ) {
     let mut ch = last_char;
     for k in 0..num_components - 1 {
@@ -1445,6 +1500,7 @@ fn push_rtl_ligature<I: Iterator<Item = (usize, char)>>(
                 total_glyphs,
                 ClusterType::LigatureComponent,
                 None,
+                lf_only,
             );
         }
         ch = chars.next().unwrap();
@@ -1458,6 +1514,7 @@ fn push_rtl_ligature<I: Iterator<Item = (usize, char)>>(
         total_glyphs,
         ClusterType::LigatureStart,
         None,
+        lf_only,
     );
 }
 
@@ -1470,9 +1527,16 @@ fn push_cluster(
     total_glyphs: u32,
     cluster_type: ClusterType,
     inline_glyph_id: Option<u32>,
+    lf_only: bool,
 ) {
     let glyph_len = total_glyphs - glyph_offset;
-    let mut flags = (&cluster_type).into();
+    let mut flags: u8 = (&cluster_type).into();
+    if lf_only
+        && cluster_start_char.1 != '\n'
+        && to_whitespace(cluster_start_char.1) == Whitespace::Newline
+    {
+        flags |= ClusterData::NON_NEWLINE;
+    }
 
     let (final_glyph_len, final_glyph_offset, final_advance) = match cluster_type {
         ClusterType::LigatureComponent => {

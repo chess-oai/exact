@@ -1,12 +1,26 @@
 import { host, loadAfterPaint, localAssetURL, agentMode, launchURL, now, collections, followOffset, readOut, root, log, pageNative, loadPageNative, pieces, mutate, REPLACE_SETTLE_MS, replacementWaiting, encoder, writeIn, loadStage, focus, ask, presence, arrange, motion, views, retiredViews, followedScrolls, followScroll, pendingScrolls, lists, messageFrames, messageViews, controllers, forgettable, inflight, heldAsks, pageFacts, pageGeometry, loadGpuIfNeeded, moduleCall, rustImports, dataImports, t0, agentKeepsStore, pendingStore, decoder, assetNamespace, documentsGlue, AGENT_ADMITTED, httpHelpers, track } from "../glue.js";
 import { send, applyBatch, settleGeometry } from "./commit.js";
 import { navigation, shortcutKeyboard, launchLocation, launchVisits, reportTime, reportPlace, preferences, updateCode, orientationCode, anyInputCode, foldBits, appRootFontSize, releaseAssets, afterPaint, grantOrigins, modalLayers, inertAncestor, editMenu } from "../navigation.js";
-import { setInputReady } from "./input.js";
-import { pageEntries, storeName, wellFormed } from "../navigation/store.js";
+import { setInputReady, within } from "./input.js";
+import { pageEntries, statePrefix, storeName, wellFormed } from "../navigation/store.js";
 import { startClock } from "./flow.js";
 import { forgetList } from "./views.js";
 import { engagement } from "../engagement.js";
 import { loadOnce } from '../load-once.js';
+
+/** Plain `secret.keep` grant names baked into `compat.inputs.grantCeiling` (excluding presence-locked names). */
+export function plainSecretGrants(ceiling) {
+  const plain = new Set(), presence = new Set();
+  for (const raw of String(ceiling ?? "").split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    let words = line.split(/\s+/);
+    if (words[0] === "development") words = words.slice(1);
+    if (words[0] === "secret.keep" && words.length >= 2) (words.length === 2 ? plain : presence).add(words[1]);
+  }
+  for (const name of presence) plain.delete(name);
+  return [...plain];
+}
 
 // A trap leaves the module as it stopped (a Rust borrow held, a batch half
 // applied), so every later call traps again. The first one stops the page's
@@ -150,6 +164,7 @@ function commitFonts(faces) {
 }
 function activateData() {
   const batch = JSON.parse(readOut(host.wasm.exact_data_ready()));
+  replacements.changed();
   if (batch.error) {
     throw new Error(batch.error);
   }
@@ -165,6 +180,7 @@ function activateData() {
     collections.dataReady();
     root.dataset.moduleReady = "true";
     inputOpen();
+    if (host.pendingMenuKeys?.length && host.inputHandlers) host.inputHandlers.replayMenuKeys?.(host.pendingMenuKeys.splice(0));
     if (pageNative) {
       loadPageNative().then((native) => native.drain()).catch((error) => log(`native: ${error}`));
     }
@@ -286,7 +302,7 @@ async function bootNow(bytes, assets = host.devAssets, current = () => true, mod
   // asks again for what it has not settled (LLP 1029.000.002 D9, LLP 1007 §6).
   let left = [], timed = false, letGo = false;
   const requests = module && (() => {
-    if (letGo || !replacementWaiting().length && !host.wasm.exact_requests_pending()) return null;
+    if (letGo || !replacementWaiting().length && !(host.wasm.exact_holds_replacement?.() ?? host.wasm.exact_requests_pending())) return null;
     if (module.letGo && !timed) {
       timed = true;
       setTimeout(() => { letGo = true; replacements.changed(); }, REPLACE_SETTLE_MS);
@@ -325,6 +341,7 @@ async function bootNow(bytes, assets = host.devAssets, current = () => true, mod
   reportColors();
   let len, bootedFullscreen;
   host.wasm.exact_live_clock?.(agentMode ? 0 : 1);
+  host.wasm.exact_set_page_protocol?.(globalThis.location?.protocol === "https:" ? 2 : globalThis.location?.protocol === "http:" ? 1 : 0);
   // The page's clock owns time, the agent's when it drives (the timers RFC, D1); kept for every boot.
   if (module) {
     const id = module.rust ?? new TextEncoder().encode(JSON.stringify(module.realm.id));
@@ -559,6 +576,7 @@ export async function main() {
       views,
       log,
       early: host.page.early,
+      within,
       dispatch: (id, kind = 0, value = "", event = null) => {
         const outer = host.keyEvent;
         host.keyEvent = event;
@@ -676,7 +694,7 @@ export async function main() {
   setInputReady(false);
   // Every data executor activates after the baked first pixel.
   if (agentKeepsStore) {
-    if (agentMode) globalThis.__exactSeedStored?.("exact.state.", "exact.secret.");
+    if (agentMode) globalThis.__exactSeedStored?.(statePrefix(), "exact.secret.", plainSecretGrants(globalThis.exact.compat?.inputs?.grantCeiling));
     // Another tab's write or `forget`, or another frame's in this tab's `sessionStorage` (LLP 1018 D2): the area as it
     // is now, not the event's value, so two tabs that write at once end on the value the store holds, and the key the
     // event names, whose slot takes the store's value even when it looks unchanged. Before the first boot there is
@@ -791,6 +809,13 @@ export async function main() {
         documents: () => documentsGlue()
       });
       if (host.hasDropTarget) host.inputHandlers.guardDrop?.(root.ownerDocument ?? globalThis.document);
+      const replayMenu = items => {
+        if (!items?.length) return;
+        if (host.inputReady && host.inputHandlers) host.inputHandlers.replayMenuKeys?.(items);
+        else (host.pendingMenuKeys ??= []).push(...items);
+      };
+      replayMenu(globalThis.exact.menuKeys?.(replayMenu) ?? []);
+      if (host.pendingMenuKeys?.length && host.inputReady) host.inputHandlers.replayMenuKeys?.(host.pendingMenuKeys.splice(0));
     }).then(() => host.inputHandlers.arrive()).catch(console.error);
     // the stack as it stands, for the focus to follow (LLP 1115.000 D4.2)
     try {

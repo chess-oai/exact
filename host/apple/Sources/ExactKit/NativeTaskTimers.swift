@@ -110,14 +110,17 @@ final class NativeTaskTimers {
 
 extension ExactSession {
     /// A batch that changes nothing: it shows nothing new (`showsNothing`), has no orientation
-    /// readback or error and moves no wake lock (LLP 1125 D11) or work the app must
-    /// finish (`Holds.swift`). Its timer deadline is the caller's to compare. Its alerts and
-    /// journal lines are no change: a caller that skips it logs them (`logSkipped`).
+    /// readback or non-refusal error and moves no wake lock (LLP 1125 D11) or work the app must
+    /// finish (`Holds.swift`). A refused call's empty error batch changes nothing either: its error
+    /// is logged by `logSkipped` without running a presentation pass that would re-publish owners.
+    /// Its timer deadline is the caller's to compare. Its alerts and journal lines are no change:
+    /// a caller that skips it logs them (`logSkipped`).
     func changesNothing(_ batch: Batch) -> Bool {
-        showsNothing(batch) && batch.orientation == nil && batch.error == nil && batch.wakelock == nil && batch.mustFinish == nil && batch.deliveryHold == nil
+        showsNothing(batch) && batch.orientation == nil && (batch.error == nil || batch.refused) && batch.wakelock == nil && batch.mustFinish == nil && batch.deliveryHold == nil
     }
-    /// A skipped batch's alerts and journal lines, written as `apply` writes them (LLP 1171 D1: never dropped).
+    /// A skipped batch's error, alerts and journal lines, written as `apply` writes them (LLP 1171 D1: never dropped).
     func logSkipped(_ batch: Batch) {
+        if let e = batch.error { FileHandle.standardError.write(Data("exact: \(e)\n".utf8)) }
         reportAlerts(batch); logJournal(batch.journal)
         #if DEBUG
         onSkippedLogForTests?(batch.alerts, batch.journal)

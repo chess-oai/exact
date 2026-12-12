@@ -61,9 +61,22 @@ impl Lowerer<'_> {
                 _ => {}
             }
         }
+        // A listed input-origin row (`"origin": {"input": [...]}`) enters the plan
+        // only when used directly or via a data-code package import: unused listed
+        // siblings (like `globalPointer` beside `globalShortcut`) are already
+        // checked at declaration load and must not taint web builds or native cohorts.
+        let is_listed = |m: &contract_syntax::ModuleDecl| {
+            serde_json::from_str::<serde_json::Value>(&m.substitute)
+                .ok()
+                .and_then(|v| v.get("origin").and_then(|o| o.get("input")).cloned())
+                .is_some()
+        };
         for m in file.modules.iter().filter(|m| {
             used.contains(&declaration(m)) && m.kind != contract_syntax::ModuleKind::Event
         }) {
+            if is_listed(m) && !sources.contains_key(&m.name) && !m.imported {
+                continue;
+            }
             let options = format!("{}__options", m.name);
             let params = match self.types.shapes.map.contains_key(&options) {
                 true => vec![Ty::Record(options)],

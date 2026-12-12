@@ -98,6 +98,13 @@ impl MediaFrames {
                     drawing.layers.insert(id());
                 }
                 LAYER_FREE => self.freeing_layers.push(id()),
+                shared::SET => {
+                    if let Some(body) = shared::set_body(&ops[at..next]) {
+                        let inner = self.ingest(body);
+                        drawing.records.extend(inner.records);
+                        drawing.layers.extend(inner.layers);
+                    }
+                }
                 NATIVE
                     if [NativeKind::Video as u32, NativeKind::Module as u32]
                         .contains(&(ops[at + 2] & 255)) =>
@@ -924,6 +931,76 @@ fn mounted_sheet_closing_tape(closing_opacity: u8) {
 }
 
 #[test]
+fn a_removed_routes_player_in_a_retained_row_frees_immediately_on_back() {
+    let mut frames = MediaFrames::default();
+    let mut p = phone(
+        r#"routes nav
+  home "/"
+    detail "/detail"
+component App
+  action open
+    nav = push(nav, "/detail")
+  action back
+    nav = back(nav)
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=`${e.id}` position="absolute" inset=0
+            button "Open" press=open testId="open"
+        if e.name == "detail"
+          column navigationKey=`${e.id}` position="absolute" inset=0 testId="detail"
+            button "Back" press=back testId="back"
+            list height=140
+              column height=80 testId="row"
+                audio "assets/row.mp3" controls=true width=40 height=40 paused=false testId="row-radio"
+                test-map width=30 height=30 testId="map"
+              text "Another row" height=40
+"#,
+    );
+    frames.frame(&mut p);
+    tap(&mut p, "open");
+    let opened = p.stage_settles_at().unwrap();
+    p.tick(opened);
+    let (row_radio, map) = (id(&p, "row-radio"), id(&p, "map"));
+    let row_key = p.host().kernel().node(id(&p, "row")).unwrap().key;
+    let shown = frames.frame(&mut p);
+    assert_eq!(once(&shown, row_radio).size, (40., 40.));
+    assert_eq!(once(&shown, map).size, (30., 30.));
+    let row = p
+        .brush
+        .retained_row_id(row_key)
+        .expect("detail keeps its list row");
+
+    // Back removes `detail` from the tree while its outgoing tape crosses out.
+    tap(&mut p, "back");
+    assert!(p.host().kernel().node(row_radio).is_none());
+    let settled = p.stage_settles_at().expect("back crossing in flight");
+    let now = p.host().now();
+    assert!(now < settled);
+
+    // First crossing frame immediately emits ROW_FREE and stops drawing the kept row.
+    let first = frames.frame(&mut p);
+    assert!(
+        !frames.drawn.contains(&row),
+        "removed row must not ROW_DRAW"
+    );
+    assert!(
+        frames.freeing_rows.contains(&row),
+        "ROW_FREE must not wait for the crossing tape to settle"
+    );
+    assert!(first.iter().all(|r| r.id != row_radio && r.id != map));
+
+    // Next frame during the same crossing drops the freed row and its players.
+    p.tick(now + 16.);
+    assert!(p.host().now() < settled);
+    let mid = frames.frame(&mut p);
+    assert!(mid.iter().all(|r| r.id != row_radio && r.id != map));
+    assert!(!frames.holds(row_radio));
+    assert!(!frames.holds(map));
+}
+
+#[test]
 fn a_lifted_navigation_source_keeps_its_audio_and_module_through_push_and_back() {
     let mut frames = MediaFrames::default();
     let mut p = phone(
@@ -987,7 +1064,8 @@ fn sized_audio_and_modules_survive_transparent_and_software_picture_painters() {
     for effect in [
         "opacity=0",
         r#"rotate="y 30deg""#,
-        r#"filter="blur(2px)" rotate="5deg""#,
+        // Too faint a blur for HWUI: the CPU chain's picture.
+        r#"filter="blur(0.25px)" rotate="5deg""#,
     ] {
         let mut frames = MediaFrames::default();
         let mut p = boot(

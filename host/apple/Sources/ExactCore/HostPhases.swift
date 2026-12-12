@@ -47,23 +47,32 @@ package final class HostPhases: @unchecked Sendable {
 
     /// Operation counts are process-wide: the owner and host phases are shared
     /// by sessions. Node ids are session-local, so these counters claim no site.
-    package enum Operation: String, CaseIterable {
+    package enum Operation: Int, CaseIterable {
         case ownerSync, intrinsicReports, intrinsicLayoutRequests, nativeControlMeasurements, nodeLayouts
+
+        fileprivate var name: String {
+            switch self {
+            case .ownerSync: "ownerSync"
+            case .intrinsicReports: "intrinsicReports"
+            case .intrinsicLayoutRequests: "intrinsicLayoutRequests"
+            case .nativeControlMeasurements: "nativeControlMeasurements"
+            case .nodeLayouts: "nodeLayouts"
+            }
+        }
     }
-    private var counts: [Operation: Int] = [:]
+    private var counts = [Int](repeating: 0, count: Operation.allCases.count)
     private var countSince: Double?
     package func count(_ operation: Operation, by amount: Int = 1) {
         guard on, Thread.isMainThread else { return }
-        if countSince == nil { countSince = clock() }
-        counts[operation, default: 0] += amount
+        counts[operation.rawValue] += amount
     }
     /// How many times `operation` has been counted while recording.
-    package func counted(_ operation: Operation) -> Int { counts[operation, default: 0] }
+    package func counted(_ operation: Operation) -> Int { counts[operation.rawValue] }
 
     package func work() -> [String: Any] {
         ["scope": "process", "site": "unknown", "measured": on, "interval": interval,
          "since": countSince.map { $0 * 1000 } ?? NSNull(), "timebase": "media-clock-ms",
-         "counts": Dictionary(uniqueKeysWithValues: Operation.allCases.map { ($0.rawValue, counts[$0, default: 0]) }),
+         "counts": Dictionary(uniqueKeysWithValues: Operation.allCases.map { ($0.name, counted($0)) }),
          "coverage": ["ownerSync": "main-thread calls submitted to the runtime owner",
                       "intrinsicReports": "sizes submitted through Runtime.intrinsics",
                       "intrinsicLayoutRequests": "Runtime.intrinsics calls, including unchanged sizes",

@@ -179,7 +179,7 @@ fn custom_variant(css: &str) -> Option<String> {
 /// Whether a selector is a whole theme block: the root's (`None`), or its
 /// dark side (`Some(true)`): `.dark`, `[data-theme=dark]`, alone or on the
 /// root. Anything narrower (`:not(.dark)`, `.card`, a state) is an error.
-fn block_of(selector: &str) -> Result<bool, String> {
+fn block_of(selector: &str) -> Result<(bool, engine::Weight), String> {
     let mut dark = false;
     for word in selector.split_whitespace() {
         for part in engine::split_compound(word) {
@@ -195,7 +195,7 @@ fn block_of(selector: &str) -> Result<bool, String> {
             }
         }
     }
-    Ok(dark)
+    Ok((dark, engine::specificity(selector)))
 }
 
 /// Whether `reset` (`--*`, `--color-*`, or one name) clears `var`, as
@@ -270,6 +270,7 @@ struct Entry {
     name: String,
     value: String,
     dark: bool,
+    weight: engine::Weight,
     default: bool,
     inline: bool,
 }
@@ -363,6 +364,8 @@ fn import_with_unbounded(
                     name,
                     value,
                     dark: false,
+                    // `@theme` emits `:root` declarations (specificity (1, 0)).
+                    weight: (1, 0),
                     default: options.contains(&"default"),
                     inline: options.contains(&"inline"),
                 });
@@ -388,14 +391,17 @@ fn import_with_unbounded(
         let side = if !rules.is_empty() && selectors.is_empty() {
             Err("a selector list too long to read".to_string())
         } else if selectors.iter().all(|s| s.trim().is_empty()) {
-            Ok(false)
+            Ok((false, (1, 0)))
         } else {
             selectors
                 .iter()
                 .map(|s| block_of(s))
-                .collect::<Result<Vec<bool>, String>>()
-                .and_then(|sides| match sides.iter().all(|d| *d == sides[0]) {
-                    true => Ok(sides[0]),
+                .collect::<Result<Vec<(bool, engine::Weight)>, String>>()
+                .and_then(|sides| match sides.iter().all(|(d, _)| *d == sides[0].0) {
+                    true => Ok((
+                        sides[0].0,
+                        sides.iter().map(|(_, w)| *w).max().unwrap_or((1, 0)),
+                    )),
                     false => Err("a selector list of both the root and its dark side".to_string()),
                 })
         };
@@ -423,12 +429,13 @@ fn import_with_unbounded(
                 continue;
             }
             match &side {
-                Ok(dark) => own.push(Entry {
+                Ok((dark, weight)) => own.push(Entry {
                     seq,
                     block: label.clone(),
                     name,
                     value,
                     dark: *dark || ats.iter().any(|p| dark_media(p) || variant_dark(p)),
+                    weight: *weight,
                     default: false,
                     inline: false,
                 }),
@@ -555,11 +562,12 @@ fn import_with_unbounded(
         .filter(|(k, e)| e.dark && own_gone[*k].is_none())
         .map(|(_, e)| e.name.clone())
         .collect();
-    let both = |name: &String, dark: bool| match (dark, dark_set.contains(name)) {
-        (true, _) => vec![(None, true)],
-        (false, true) => vec![(None, false)],
-        (false, false) => vec![(None, false), (None, true)],
-    };
+    let both =
+        |name: &String, dark: bool, weight: engine::Weight| match (dark, dark_set.contains(name)) {
+            (true, _) => vec![((None, true), weight)],
+            (false, true) => vec![((None, false), weight)],
+            (false, false) => vec![((None, false), weight), ((None, true), weight)],
+        };
     let mut decls: Vec<(usize, Decl)> = Vec::new();
     let mut others: Vec<Other> = Vec::new();
     let mut redefined: Vec<(String, String)> = Vec::new();
@@ -581,7 +589,7 @@ fn import_with_unbounded(
                     e.block.clone(),
                     e.name.clone(),
                     e.value.clone(),
-                    both(&e.name, false),
+                    both(&e.name, false, e.weight),
                 ),
             )),
             // A variable in no namespace backs keys that name it.
@@ -591,7 +599,7 @@ fn import_with_unbounded(
                     e.block.clone(),
                     e.name.clone(),
                     e.value.clone(),
-                    both(&e.name, false),
+                    both(&e.name, false, e.weight),
                 ),
             )),
             Kind::Other(kind, segs) => {
@@ -650,7 +658,7 @@ fn import_with_unbounded(
         // declaration sets both, unless the variable has a dark declaration,
         // which then holds the dark side (Tailwind's dark variant reaches the
         // descendants of `.dark`, whatever a later root rule says).
-        let targets = both(&e.name, e.dark);
+        let targets = both(&e.name, e.dark, e.weight);
         decls.push((
             e.seq,
             (e.block.clone(), e.name.clone(), e.value.clone(), targets),
@@ -695,6 +703,10 @@ fn import_with_unbounded(
             ),
             Fate::Superseded => (
                 "declared again later for the same block, which wins".to_string(),
+                None,
+            ),
+            Fate::Outweighed => (
+                "overridden by a more specific selector for the same block".to_string(),
                 None,
             ),
             Fate::Deep => ("an alias chain longer than 256".to_string(), None),

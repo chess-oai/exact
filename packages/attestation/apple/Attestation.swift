@@ -22,6 +22,7 @@ import CryptoKit
 import DeviceCheck
 import ExactPackage
 import Foundation
+import Security
 
 public final class AttestationModule: ExactPackage {
     let context: ExactPackageContext
@@ -104,21 +105,54 @@ public final class AttestationModule: ExactPackage {
         return ["available": supported, "provider": supported ? "app-attest" : "none", "apple": supported ? apple : NSNull()]
     }
 
-    /// The environment the build's provisioning profile signs for: a
-    /// development profile allows a debugger, a distribution one does not.
-    /// None without a profile (a simulator, an ad-hoc Mac build).
+    /// The App Attest environment this build signs for: `"development"` or `"production"`.
+    /// macOS reads the signed entitlement first, falling back to an embedded profile without
+    /// treating an absent profile (an ad-hoc Mac build) as production. iOS and tvOS devices
+    /// read `embedded.mobileprovision` and return `"production"` when the file is absent
+    /// (App Store and TestFlight installs, LLP 1133.028 D6).
     static func environment() -> String? {
         #if os(macOS)
-        let url = Bundle.main.bundleURL.appendingPathComponent("Contents/embedded.provisionprofile")
+        if let signed = validEnvironment(macEntitlement) { return signed }
+        return profileEnvironment(at: Bundle.main.bundleURL.appendingPathComponent("Contents/embedded.provisionprofile"),
+                                  missingIsProduction: false)
+        #elseif targetEnvironment(simulator)
+        return nil
         #else
-        let url = Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision")
+        return profileEnvironment(at: Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision"),
+                                  missingIsProduction: true)
         #endif
-        guard let data = try? Data(contentsOf: url),
-              let start = data.range(of: Data("<?xml".utf8)), let end = data.range(of: Data("</plist>".utf8)),
-              let plist = try? PropertyListSerialization.propertyList(from: data[start.lowerBound..<end.upperBound], format: nil) as? [String: Any],
-              let entitlements = plist["Entitlements"] as? [String: Any] else { return nil }
+    }
+
+    static func profileEnvironment(at url: URL, missingIsProduction: Bool = true) -> String? {
+        switch ExactProvisioningProfile.read(at: url) {
+        case .entitlements(let entitlements): return environment(from: entitlements)
+        case .missing: return missingIsProduction ? "production" : nil
+        case .unreadable: return nil
+        }
+    }
+
+    static func parseProfileEnvironment(_ data: Data) -> String? {
+        ExactProvisioningProfile.parse(data).map(environment(from:))
+    }
+
+    private static func environment(from entitlements: [String: Any]) -> String {
+        if let explicit = validEnvironment(entitlements["com.apple.developer.devicecheck.appattest-environment"]) {
+            return explicit
+        }
         return entitlements["get-task-allow"] as? Bool == true ? "development" : "production"
     }
+
+    static func validEnvironment(_ value: Any?) -> String? {
+        guard let word = value as? String, word == "development" || word == "production" else { return nil }
+        return word
+    }
+
+    #if os(macOS)
+    private static let macEntitlement: Any? = {
+        guard let task = SecTaskCreateFromSelf(nil) else { return nil }
+        return SecTaskCopyValueForEntitlement(task, "com.apple.developer.devicecheck.appattest-environment" as CFString, nil)
+    }()
+    #endif
 
     private func prepare(_ account: String, _ reply: @escaping ([String: Any]) -> Void) {
         let service = DCAppAttestService.shared

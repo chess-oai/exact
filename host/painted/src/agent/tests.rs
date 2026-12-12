@@ -1478,3 +1478,23 @@ fn buffered_answer_source_runs_due_change_action_across_clocks() {
         assert!(answer(&mut p, r#"{"op":"tree"}"#).contains("5:5"), "{op}");
     }
 }
+
+#[test]
+fn state_reports_router_navigation_url_and_tracks_push() {
+    let plan = crate::test_plan(
+        "routes nav\n  home \"/\" render=build\n  settings \"/settings\" render=build\ncomponent App\n  action go\n    nav = push(nav, \"/settings\")\n  view\n    button press=go testId=\"go\"\n      text `${top(nav).url}`\n",
+    );
+    let (mut p, _) =
+        Presenter::boot_with(&plan, Echo, (300., 300.), 1., "".into(), PainterChoice::Cpu).unwrap();
+    let nav = |p: &mut Presenter<_>| {
+        serde_json::from_str::<serde_json::Value>(&handle(p, r#"{"op":"state"}"#)).unwrap()
+            ["navigation"]["url"]
+            .clone()
+    };
+    assert_eq!(nav(&mut p), "/");
+    let k = p.host().kernel();
+    let go = k.node_by_key(k.find_by_test_id("go")[0]).unwrap().id;
+    let tap = handle(&mut p, &format!(r#"{{"op":"tap","id":{go}}}"#));
+    assert!(!tap.contains("\"error\""), "{tap}");
+    assert_eq!(nav(&mut p), "/settings");
+}

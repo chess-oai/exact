@@ -149,6 +149,7 @@ fn grant_sets() -> String {
         "",
         "secret.keep token",
         "net.fetch https://fixture.exact.test\n",
+        "net.fetch https://fixture.exact.test\nsecret.keep session\nauth.callback test.entropy:/cb\n",
         "secret.keep dpop\n",
         "net.fetch https://api.castle.xyz\nsecret.keep castle.session\n",
         // js/tests/fixtures/storage.ts's declared grants.
@@ -445,7 +446,7 @@ try {
     if(!dropped)throw new Error('disposed continuation executed');
     // LLP 1069.005 D2/D3, as js/tests/it/entropy.rs holds Hermes to: a draw is
     // a counted read, refused at initialization, and no realm has `subtle`.
-    const entropyIdentity=admit({appId:'test.entropy',grants:'net.fetch https://fixture.exact.test\n'});
+    const entropyIdentity=admit({appId:'test.entropy',grants:'net.fetch https://fixture.exact.test\nsecret.keep session\nauth.callback test.entropy:/cb\n'});
     for(const placement of ['main','worker']){
       const realm=await prepare(await payload(fixtures.entropy,entropyIdentity),{...entropyIdentity,placement});
       const ask=(source,args=[],outcome)=>{
@@ -1049,7 +1050,7 @@ try {
     globalThis.exact??={};globalThis.exact.moduleDigest=sha;
     const {prepare,call,run}=await import('/module-glue.js');
     const {createGrantSet}=await import('/grant-admission.js');
-    const identity={appId:'test.entropy',grants:'net.fetch https://fixture.exact.test\n',grantSet:createGrantSet(grantSetValue)};
+    const identity={appId:'test.entropy',grants:'net.fetch https://fixture.exact.test\nsecret.keep session\nauth.callback test.entropy:/cb\n',grantSet:createGrantSet(grantSetValue)};
     const script=encode(fixture);
     const payload={script,receipt:encode(JSON.stringify({version:1,abi:1,...identity,module:{sha256:'a'.repeat(64)},web:{file:'app.js',bytes:script.length,sha256:await sha(script)}}))};
     const seen=[];
@@ -1068,7 +1069,7 @@ try {
     }
     return seen;
   };
-  const lan=await call('Runtime.evaluate',{expression:`(${lanProbe.toString()})(${JSON.stringify(fixtures.entropy)},${JSON.stringify(fixtures.agentStream.split(" ")[0])},${JSON.stringify(fixtures.grantSets['net.fetch https://fixture.exact.test\n'])})`,returnByValue:true,awaitPromise:true});
+  const lan=await call('Runtime.evaluate',{expression:`(${lanProbe.toString()})(${JSON.stringify(fixtures.entropy)},${JSON.stringify(fixtures.agentStream.split(" ")[0])},${JSON.stringify(fixtures.grantSets['net.fetch https://fixture.exact.test\nsecret.keep session\nauth.callback test.entropy:/cb\n'])})`,returnByValue:true,awaitPromise:true});
   assert.equal(lan.exceptionDetails,undefined,JSON.stringify(lan.exceptionDetails));
   const abc='ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
   assert.deepEqual(lan.result.value,[`main ${abc}/NotSupportedError true true`,`worker ${abc}/NotSupportedError true true`],'a LAN page digests SHA-256 through the dev protocol and has no agent stream');

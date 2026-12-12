@@ -46,7 +46,7 @@ final class MetalCanvasView: UIView {
         let resized = metalLayer.frame.size != .zero && metalLayer.frame.size != bounds.size
         metalLayer.frame = bounds
         // A canvas at rest draws again at its new size; after a layout nothing else asks for a frame.
-        if resized { (superview as? NodeView)?.canvases?.session?.frames.requestCanvas() }
+        if resized { canvasMetalOwner?.canvases?.session?.frames.requestCanvas() }
     }
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -54,7 +54,7 @@ final class MetalCanvasView: UIView {
         guard metalLayer.contentsScale != scale else { return }
         metalLayer.contentsScale = scale
         // A resting canvas draws again at its new scale.
-        (superview as? NodeView)?.canvases?.session?.frames.requestCanvas()
+        canvasMetalOwner?.canvases?.session?.frames.requestCanvas()
     }
     /// The canvas's first frame is with the compositor: the layer shows it.
     func reveal() {
@@ -623,12 +623,15 @@ final class CanvasesHost {
     /// what a canvas nested under a canvas painted through its surface paints
     /// into its ancestor's capture, since its Metal layer is not seen there.
     func readback(view: NodeView) -> UIImage? {
-        guard let e = live(view.id), let m = e.module, e.presentable, e.view === view, let metal = view.canvasMetal else { return nil }
-        let scale = CGFloat(metal.metalLayer.contentsScale)
-        let w = Int((metal.bounds.width * scale).rounded()), h = Int((metal.bounds.height * scale).rounded())
+        guard let e = live(view.id), let m = e.module, e.presentable, e.view === view, let metal = view.canvasMetal,
+              metal.bounds.width > 0, metal.bounds.height > 0 else { return nil }
+        let scale = Float(metal.metalLayer.contentsScale)
+        let drawScale = scale * m.effectiveRenderScale(e.id)
+        let w = max(1, Int((Float(metal.bounds.width) * drawScale).rounded()))
+        let h = max(1, Int((Float(metal.bounds.height) * drawScale).rounded()))
         guard let bitmap = Bitmap.blank(width: w, height: h), let data = bitmap.bytes else { return nil }
         let at = frameNow ?? session?.now() ?? 0
-        let r = m.readback(e.id, Float(metal.bounds.width), Float(metal.bounds.height), Float(scale), at, data.assumingMemoryBound(to: UInt8.self), w * h * 4)
+        let r = m.readback(e.id, Float(metal.bounds.width), Float(metal.bounds.height), scale, at, data.assumingMemoryBound(to: UInt8.self), w * h * 4)
         defer { messages(e) }
         e.readAt = at
         if r == 3 { rendered(e, 3); return nil }

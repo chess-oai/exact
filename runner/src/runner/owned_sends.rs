@@ -48,6 +48,23 @@ pub(super) struct OwnedSend {
     shown: (bool, Option<crate::failure::Failure>),
 }
 
+type SlotUndo = (RowSlots, u32, Option<Value>, Option<u8>);
+
+pub(super) fn restore_slots(undo: Vec<SlotUndo>) {
+    for (rows, slot, old, fact) in undo.into_iter().rev() {
+        let mut rows = rows.borrow_mut();
+        match old {
+            Some(v) => rows.slots.insert(slot, v),
+            None => rows.slots.remove(&slot),
+        };
+        if let Some(fact) = fact {
+            rows.initializer_facts.insert(slot, fact);
+        } else {
+            rows.initializer_facts.remove(&slot);
+        }
+    }
+}
+
 impl<D: DataSource> Runner<D> {
     /// Mutation row `m`'s plan mutation: `m` itself, or the one a child's
     /// send row was made for.
@@ -185,7 +202,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// The frames of the live instance that holds `storage`.
-    fn owner_frames(&self, storage: &Rc<RefCell<vm::Owned>>) -> Option<Vec<Frame>> {
+    pub(super) fn owner_frames(&self, storage: &Rc<RefCell<vm::Owned>>) -> Option<Vec<Frame>> {
         let owners = self.tree.as_ref()?.owners();
         owners
             .into_iter()
@@ -193,20 +210,16 @@ impl<D: DataSource> Runner<D> {
             .map(|o| o.frames)
     }
 
-    /// Whether an action's row writes (`(row, slot, old)`) assigned row
+    /// Whether an action's row writes assigned row
     /// `m`'s slot: an assignment in its instance's action.
-    pub(super) fn assigned_in(
-        &self,
-        m: usize,
-        row_writes: &[(RowSlots, u32, Option<Value>)],
-    ) -> bool {
+    pub(super) fn assigned_in(&self, m: usize, row_writes: &[SlotUndo]) -> bool {
         let slot = self.mutation_row(m).slot.0;
         let Some(storage) = self.send_storage(m) else {
             return false;
         };
         row_writes
             .iter()
-            .any(|(rows, s, _)| *s == slot && Rc::ptr_eq(rows, &storage))
+            .any(|(rows, s, _, _)| *s == slot && Rc::ptr_eq(rows, &storage))
     }
 
     /// The resources a send of row `m` refreshes: the declared ones for the

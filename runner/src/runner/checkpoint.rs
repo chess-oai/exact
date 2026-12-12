@@ -28,13 +28,13 @@ pub struct Checkpoint {
     pub pending: Vec<String>,
     /// Development-only HTTP URLs fetched for each answer, in `answers` order.
     pub urls: Vec<Vec<String>>,
-    /// The indices in `answers` of those whose stream was still open (LLP
-    /// 1016.000 D5): the runtime shows each and asks it again, which
-    /// subscribes the runtime to it.
+    /// The indices in `answers` of answers to show and ask again at hydration,
+    /// including open streams (LLP 1016.000 D5) and device-fact readers
+    /// (LLP 1069.005 D2). An answer whose request may have had effects stays closed.
     pub open: Vec<usize>,
     /// The indices in `answers` of those whose own ask read what the store
-    /// holds, not only randomness: the runtime takes each as a store
-    /// reader's, since the render never had the device's store. One that
+    /// holds, not only randomness or device facts: the runtime takes each as a
+    /// store reader's, since the render never had the device's store. One that
     /// read the store only through its arguments is not: it is asked when
     /// they change (`Runner::asks_on_store_change`).
     pub readers: Vec<usize>,
@@ -122,25 +122,93 @@ impl FaultRow {
     }
 }
 
+/// SSR dispatch policy for an outgoing request: `Allow`, `Defer`, or `Wait`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum RenderHttpPolicy {
+    Allow,
+    Defer,
+    Wait,
+}
+
 impl<D: DataSource> Runner<D> {
+    fn pending_req(&self, ticket: u64) -> Option<&super::PendingReq> {
+        self.pending.iter().find(|p| p.ticket == ticket)
+    }
+
+    /// Pending tickets sharing `ticket`'s target (or `[ticket]` if none).
+    pub fn sibling_tickets(&self, ticket: u64) -> Vec<u64> {
+        let Some(p) = self.pending_req(ticket) else {
+            return vec![ticket];
+        };
+        self.pending
+            .iter()
+            .filter(|q| q.target == p.target)
+            .map(|q| q.ticket)
+            .collect()
+    }
+
+    /// SSR dispatch policy for `r` (capabilities, refused long polls, and unsafe HTTP).
+    pub fn render_http_policy(&self, r: &crate::RequestOut) -> RenderHttpPolicy {
+        use RenderHttpPolicy::*;
+        let q = &r.request;
+        if q.surface.is_some() || q.storage.is_some() || q.long_poll_refusal().is_some() {
+            return Defer;
+        }
+        if !q.is_unsafe_http() {
+            return Allow;
+        }
+        match self.pending_req(r.ticket).map(|p| p.target) {
+            Some(Target::Resource(i)) => self.render_resource_policy(i),
+            _ => Allow,
+        }
+    }
+
+    /// Whether any unsent request queued for `ticket`'s target must defer in SSR.
+    pub fn ticket_deferred_by_queued(&self, ticket: u64) -> bool {
+        let s = self.sibling_tickets(ticket);
+        self.requests
+            .iter()
+            .any(|r| s.contains(&r.ticket) && self.render_http_policy(r) == RenderHttpPolicy::Defer)
+    }
+
     /// Record a render's HTTP dependency against the resource owning this request.
     pub fn record_render_request(&mut self, request: &crate::RequestOut) {
-        if self.delivery.production
-            || (!request.request.url.starts_with("http://")
-                && !request.request.url.starts_with("https://"))
-        {
+        let Some(p) = self.pending.get_mut(request.ticket) else {
             return;
-        }
-        if let Some(Target::Resource(i)) = self
-            .pending
-            .iter()
-            .find(|p| p.ticket == request.ticket)
-            .map(|p| p.target)
-        {
-            let urls = &mut self.resources[i].render_urls;
-            if !urls.contains(&request.request.url) {
-                urls.push(request.request.url.clone());
+        };
+        // The render learns about effects from the transport's admission,
+        // including requests that the ordinary cancellation rule would let go.
+        p.effects = false;
+        p.held_http_write = false;
+        let Target::Resource(i) = p.target else {
+            return;
+        };
+        if !self.delivery.production {
+            let recorded = super::faults::canonical_http_url(&request.request.url).or_else(|| {
+                let raw = request.request.url.trim_matches(|c: char| c <= ' ');
+                (raw.get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+                    || raw
+                        .get(..8)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("https://")))
+                .then(|| request.request.url.clone())
+            });
+            if let Some(url) = recorded {
+                let urls = &mut self.resources[i].render_urls;
+                if !urls.contains(&url) {
+                    urls.push(url);
+                }
             }
+        }
+    }
+
+    /// A request with effects passed the transport's first-hop admission.
+    pub fn record_render_dispatch(&mut self, ticket: u64) {
+        if let Some(target) = self.pending_req(ticket).map(|p| p.target) {
+            self.pending.for_target_mut(target, |p| {
+                p.replay_unsafe = true;
+            });
         }
     }
 
@@ -225,8 +293,19 @@ impl<D: DataSource> Runner<D> {
     /// device would never be read.
     pub fn document_checkpoint(&self, location: &str) -> Checkpoint {
         let mut pending: Vec<String> = (self.pending().into_iter())
-            .filter(|(_, ticket)| !self.is_open_stream(*ticket))
+            .filter(|(_, ticket)| {
+                !self.is_open_stream(*ticket)
+                    && !self.pending_req(*ticket).is_some_and(|p| p.replay_unsafe)
+            })
             .map(|(name, _)| name)
+            .collect();
+        let sent: HashMap<_, _> = self
+            .pending
+            .iter()
+            .filter_map(|p| match p.target {
+                Target::Resource(i) if p.replay_unsafe => Some((i, p.source_args())),
+                _ => None,
+            })
             .collect();
         let mut open_rows = vec![false; self.resources.len()];
         for p in self.pending.iter().filter(|p| !p.in_flight()) {
@@ -263,10 +342,11 @@ impl<D: DataSource> Runner<D> {
                     let failure = (resource.failed_args.clone()).zip(resource.failed_why.clone());
                     let again = failure.is_none() && !s.asleep && reask;
                     let pending_args = || {
-                        (self.pending.iter().rev())
-                            .find(|p| p.target == Target::Resource(i))
-                            .map(|p| &p.args)
-                            .or_else(|| self.settled.as_ref()?.resource_args.get(i))
+                        self.pending
+                            .for_target(Target::Resource(i))
+                            .last()
+                            .map(|p| p.args.as_slice())
+                            .or_else(|| self.settled.as_ref()?.resource_args(i))
                     };
                     // A build-time answer standing in at other arguments answers
                     // none of this session's asks, so a boot asks even at the
@@ -293,8 +373,8 @@ impl<D: DataSource> Runner<D> {
                         asked: again
                             .then(pending_args)
                             .flatten()
-                            .filter(|a| a.as_slice() != answered)
-                            .cloned(),
+                            .filter(|&a| a != answered)
+                            .map(<[Value]>::to_vec),
                         asleep: s.asleep,
                         slept: s.slept,
                         failure,
@@ -313,23 +393,44 @@ impl<D: DataSource> Runner<D> {
                     || self.holds_kept(i, s)
                     || (resource.store_reader && s.value.is_compiled())
             };
-            let state = resource.state.as_ref().filter(|s| !provisional(s));
-            if resource.stale && state.is_none() {
+            let effects_args = sent.get(&i).copied().or_else(|| {
+                resource
+                    .replay_unsafe
+                    .then_some(resource.failed_args.as_deref())
+                    .flatten()
+            });
+            let unsafe_answer = resource.replay_unsafe || effects_args.is_some();
+            let state = resource.state.as_ref();
+            let ordinary = state
+                .filter(|s| !provisional(s))
+                .and_then(|s| self.saved_answer(i, s));
+            let answer = match effects_args {
+                Some(args) => {
+                    // A request may have had effects even if its answer failed or ran
+                    // past the deadline. Keep the shown value at those arguments.
+                    state
+                        .map(|s| s.value.get(&self.plan).clone())
+                        .or_else(|| super::zero(&self.plan, row.ty))
+                        .map(|value| (args.to_vec(), value))
+                }
+                None => ordinary,
+            };
+            if resource.stale && answer.is_none() {
                 if !pending.iter().any(|p| p == name) {
                     pending.push(name.to_string());
                 }
                 continue;
             }
-            if let Some((args, value)) = state.and_then(|s| self.saved_answer(i, s)) {
+            if let Some((args, value)) = answer {
                 if dev {
                     urls.push(resource.render_urls.clone());
                 }
+                let idx = answers.len();
                 answers.push((name.to_string(), source.to_string(), args, value));
-                let idx = answers.len() - 1;
-                if reask {
+                if !unsafe_answer && (reask || resource.fact_reader) {
                     open.push(idx);
                 }
-                if self.asks_on_store_change(i) {
+                if !unsafe_answer && self.asks_on_store_change(i) {
                     readers.push(idx);
                 }
                 if let Some(o) = self.owned_row(i) {
@@ -544,5 +645,99 @@ impl<D: DataSource> Runner<D> {
     /// runner's own facts and a module's names.
     fn device_answers(&self, source: &str) -> bool {
         exact_plan::runner_owned_source(source) || self.plan.module_named(source).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::faults::{canonical_http_url, Faults};
+    use crate::{Outcome, Response, Runner};
+    use exact_kernel::Kernel;
+
+    #[test]
+    fn canonical_http_url_matches_whatwg_url_serialization() {
+        for (raw, want) in [
+            ("http://LOCALHOST:80", Some("http://localhost/")),
+            (
+                "http://LOCALHOST:80/a/../greeting/hello%20world",
+                Some("http://localhost/greeting/hello%20world"),
+            ),
+            (
+                "HTTP://LOCALHOST:8080/greeting/hello%20world",
+                Some("http://localhost:8080/greeting/hello%20world"),
+            ),
+            (
+                "http://LOCALHOST:8080/greeting/hello world",
+                Some("http://localhost:8080/greeting/hello%20world"),
+            ),
+            (
+                "https://Example.COM:443/café/a|b?q='",
+                Some("https://example.com/caf%C3%A9/a|b?q=%27"),
+            ),
+            (
+                "http://LOCALHOST:8080#frag",
+                Some("http://localhost:8080/#frag"),
+            ),
+            ("ws://LOCALHOST:8080/feed", None),
+        ] {
+            assert_eq!(
+                canonical_http_url(raw).as_deref(),
+                want,
+                "canonical_http_url({raw:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn record_render_request_and_fault_prefixes_normalize_declared_http_urls() {
+        let plan = contract::compile(
+            r#"routes nav
+  home "/" render=build
+shape Greeting
+  text: string
+source greeting(name: string) as shape Greeting
+  url "HTTP://LOCALHOST:8080/v1/../greeting/{name}"
+component App
+  resource greeting = greeting("hello world") as shape Greeting
+  view
+    text greeting.text
+"#,
+        )
+        .unwrap();
+        let mut runner =
+            Runner::boot(plan, (), Kernel::with_monospace(), Default::default(), "/").unwrap();
+        let requests = runner.take_requests();
+        assert_eq!(requests.len(), 1);
+        runner.record_render_request(&requests[0]);
+        runner
+            .fulfill(
+                requests[0].ticket,
+                Outcome::Response(Response {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"text":"Live"}"#.to_vec(),
+                }),
+            )
+            .unwrap();
+        let cp = runner.document_checkpoint("/");
+        assert_eq!(
+            cp.urls,
+            vec![vec![
+                "http://localhost:8080/greeting/hello%20world".to_string()
+            ]]
+        );
+
+        let faults = Faults::default();
+        faults
+            .arm("http://localhost:8080/greeting/hello%20world", None)
+            .unwrap();
+        // Both raw declared request URLs (uppercase host, dot segments, empty path) and canonical URLs match.
+        assert!(faults.take(&requests[0].request.url));
+        assert!(faults.take(&cp.urls[0][0]));
+
+        let slash_faults = Faults::default();
+        slash_faults.arm("http://localhost:8080/", None).unwrap();
+        assert!(slash_faults.take("http://LOCALHOST:8080"));
+        assert!(slash_faults.take("http://LOCALHOST:8080/v1/../"));
     }
 }

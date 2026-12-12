@@ -47,7 +47,7 @@ class PointerWatchTest {
         Host.finePointers.clear(); Host.pointerEvents.clear(); Host.mainPointerEvents.clear(); Host.renderOrder.clear()
         Host.onColors = null; Host.onFinePointer = null; Host.backgroundAudioProps = null
         DeviceTest.EnabledInputDevice.disabled.clear()
-        Host.asyncStarted = null; Host.finePointerCommits = true
+        Host.asyncStarted = null; Host.configureCommits = true; Host.finePointerCommits = true
         Host.configuredFinePointer = null; Host.startAsyncFinePointer = null
         Host.beforeBackgroundConfigure = null; Host.beforeStartAsync = null; Host.backgroundDue = -1.0
         Host.pageHidden = false; Host.bootResult = true; Host.bootEntered = null; Host.releaseBoot = null
@@ -114,7 +114,7 @@ class PointerWatchTest {
             Host.finePointerCommits = true
             PointerWatch.onInputDeviceAdded(21)
             settle()
-            assertEquals(listOf(true), Host.finePointers.map { it.first })
+            assertEquals(listOf(6), Host.finePointers.map { it.first })
             assertTrue("a committed report while running produces a frame: ${Host.told}", "frame" in Host.told)
 
             Host.finePointers.clear()
@@ -122,7 +122,7 @@ class PointerWatchTest {
             Host.finePointerCommits = false
             PointerWatch.onInputDeviceChanged(21)
             settle()
-            assertEquals(listOf(true), Host.finePointers.map { it.first })
+            assertEquals(listOf(6), Host.finePointers.map { it.first })
             assertFalse("a report no reader took produces no frame while running: ${Host.told}", "frame" in Host.told)
             Host.finePointerCommits = true
 
@@ -132,7 +132,7 @@ class PointerWatchTest {
             Host.told.clear()
             PointerWatch.onInputDeviceChanged(21)
             settle()
-            assertEquals(listOf(false), Host.finePointers.map { it.first })
+            assertEquals(listOf(0), Host.finePointers.map { it.first })
             assertTrue("a committed disable while running produces a frame: ${Host.told}", "frame" in Host.told)
             DeviceTest.EnabledInputDevice.disabled.remove(21)
 
@@ -148,7 +148,7 @@ class PointerWatchTest {
             Host.finePointerCommits = true
             PointerWatch.onInputDeviceRemoved(21)
             settle()
-            assertEquals(listOf(false), Host.finePointers.map { it.first })
+            assertEquals(listOf(0), Host.finePointers.map { it.first })
             assertTrue("a committed report while stopped runs a background turn: ${Host.turns}", "background" in Host.turns)
             assertFalse("a stopped host draws no frame: ${Host.told}", "frame" in Host.told)
 
@@ -158,7 +158,7 @@ class PointerWatchTest {
             Host.finePointerCommits = false
             PointerWatch.onInputDeviceRemoved(21)
             settle()
-            assertEquals(listOf(false), Host.finePointers.map { it.first })
+            assertEquals(listOf(0), Host.finePointers.map { it.first })
             assertFalse("an uncommitted report while stopped runs no background turn: ${Host.turns}", "background" in Host.turns)
             assertFalse("an uncommitted report while stopped draws no frame: ${Host.told}", "frame" in Host.told)
             Host.finePointerCommits = true
@@ -181,10 +181,10 @@ class PointerWatchTest {
             val controller = start(Intent(Intent.ACTION_MAIN))
             settle()
             val bootEvents = Host.pointerEvents.toList()
-            val bootConfigure = bootEvents.indexOf("configure reduced=false tv=false finePointer=true")
+            val bootConfigure = bootEvents.indexOf("configure reduced=false tv=false finePointer=6")
             val bootStart = bootEvents.indexOf("start")
             assertTrue("launch with a mouse tells device+pointer together before boot: $bootEvents",
-                bootConfigure in 0 until bootStart && "finePointer true" !in bootEvents)
+                bootConfigure in 0 until bootStart && "finePointer 6" !in bootEvents)
 
             // Stop phone with mouse -> detach mouse + enable Remove Animations -> restart sends both in one configure.
             Host.pointerEvents.clear()
@@ -196,13 +196,13 @@ class PointerWatchTest {
             controller.restart().resume()
             settle()
             val detachEvents = Host.pointerEvents.toList()
-            val configureReduced = detachEvents.indexOf("configure reduced=true tv=false finePointer=false")
+            val configureReduced = detachEvents.indexOf("configure reduced=true tv=false finePointer=0")
             val restartStart = detachEvents.indexOf("start")
             assertTrue("restart sends reduced+pointer together before start: $detachEvents",
-                configureReduced in 0 until restartStart && "finePointer false" !in detachEvents)
+                configureReduced in 0 until restartStart && "finePointer 0" !in detachEvents)
 
             // Stop touch phone with NO mouse -> switch to TV mode + attach mouse -> restart sends one
-            // configure with tv=true and finePointer=false, never a separate finePointer(true) on the old phone config.
+            // configure with tv=true and finePointer=0, never a separate finePointer(true) on the old phone config.
             Host.pointerEvents.clear()
             controller.pause().stop()
             android.provider.Settings.Global.putFloat(
@@ -213,10 +213,10 @@ class PointerWatchTest {
             controller.restart().resume()
             settle()
             val tvEvents = Host.pointerEvents.toList()
-            val tvConfigure = tvEvents.indexOf("configure reduced=false tv=true finePointer=false")
+            val tvConfigure = tvEvents.indexOf("configure reduced=false tv=true finePointer=0")
             val tvStart = tvEvents.indexOf("start")
-            assertTrue("phone->TV+mouse restart never commits finePointer true: $tvEvents",
-                tvConfigure in 0 until tvStart && "finePointer true" !in tvEvents)
+            assertTrue("phone->TV+mouse restart never commits finePointer 6: $tvEvents",
+                tvConfigure in 0 until tvStart && "finePointer 6" !in tvEvents)
 
             // Stop TV with mouse -> switch back to phone with mouse -> restart restores phone + mouse in one configure.
             Host.pointerEvents.clear()
@@ -225,10 +225,10 @@ class PointerWatchTest {
             controller.restart().resume()
             settle()
             val phoneEvents = Host.pointerEvents.toList()
-            val phoneConfigure = phoneEvents.indexOf("configure reduced=false tv=false finePointer=true")
+            val phoneConfigure = phoneEvents.indexOf("configure reduced=false tv=false finePointer=6")
             val phoneStart = phoneEvents.indexOf("start")
             assertTrue("TV->phone+mouse restart restores both in one configure: $phoneEvents",
-                phoneConfigure in 0 until phoneStart && "finePointer true" !in phoneEvents)
+                phoneConfigure in 0 until phoneStart && "finePointer 6" !in phoneEvents)
         } finally {
             config.uiMode = previousUiMode
             android.provider.Settings.Global.putFloat(
@@ -246,10 +246,10 @@ class PointerWatchTest {
         try {
             headless()
             val events = Host.pointerEvents.toList()
-            val configureAt = events.indexOf("configure reduced=false tv=false finePointer=true")
+            val configureAt = events.indexOf("configure reduced=false tv=false finePointer=6")
             val startAt = events.indexOf("start")
             assertTrue("headless boot with mouse tells device+pointer together before start: $events",
-                configureAt in 0 until startAt && "finePointer true" !in events)
+                configureAt in 0 until startAt && "finePointer 6" !in events)
             assertTrue("headless boot registers PointerWatch on InputManager",
                 PointerWatch in registeredInputListeners(manager))
 
@@ -258,7 +258,7 @@ class PointerWatchTest {
             Host.finePointers.clear()
             PointerWatch.onInputDeviceRemoved(21)
             settle()
-            assertEquals(listOf(false), Host.finePointers.map { it.first })
+            assertEquals(listOf(0), Host.finePointers.map { it.first })
 
             // Re-attach, then unplug without delivering an InputDeviceListener callback: a subsequent
             // headless wake with an unchanged device uses the commit-checked finePointer path before activating.
@@ -272,14 +272,14 @@ class PointerWatchTest {
             settle()
             assertEquals(true, secondReady)
             val unplugEvents = Host.pointerEvents.toList()
-            val unplugPointer = unplugEvents.indexOf("finePointer false")
+            val unplugPointer = unplugEvents.indexOf("finePointer 0")
             val unplugActive = unplugEvents.indexOf("dataActive true")
             assertTrue("headless wake refreshes unplugged pointer via finePointer before owner.active: $unplugEvents",
                 unplugPointer in 0 until unplugActive && unplugEvents.none { it.startsWith("configure ") })
         } finally {
             shadow.removeInputDevice(21)
         }
-        // Television headless cold-start tells tv=true and finePointer=false in one configure call before start,
+        // Television headless cold-start tells tv=true and finePointer=0 in one configure call before start,
         // and a subsequent wake after switching to touch-phone mode refreshes device and pointer together before owner.active.
         Exact.owner?.let { owner ->
             val thread = Owner::class.java.getDeclaredField("thread").apply { isAccessible = true }.get(owner) as LooperThread
@@ -295,10 +295,10 @@ class PointerWatchTest {
             config.uiMode = (previousUiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_TELEVISION
             headless()
             val events = Host.pointerEvents.toList()
-            val configureAt = events.indexOf("configure reduced=false tv=true finePointer=false")
+            val configureAt = events.indexOf("configure reduced=false tv=true finePointer=0")
             val startAt = events.indexOf("start")
-            assertTrue("headless TV boot tells tv=true and finePointer=false before start: $events",
-                configureAt in 0 until startAt && "finePointer true" !in events)
+            assertTrue("headless TV boot tells tv=true and finePointer=0 before start: $events",
+                configureAt in 0 until startAt && "finePointer 6" !in events)
 
             config.uiMode = (previousUiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_NORMAL
             Host.pointerEvents.clear()
@@ -307,10 +307,10 @@ class PointerWatchTest {
             settle()
             assertEquals(true, phoneWakeReady)
             val wakeEvents = Host.pointerEvents.toList()
-            val wakeConfigure = wakeEvents.indexOf("configure reduced=false tv=false finePointer=true")
+            val wakeConfigure = wakeEvents.indexOf("configure reduced=false tv=false finePointer=6")
             val wakeActive = wakeEvents.indexOf("dataActive true")
             assertTrue("headless TV->phone wake with mouse refreshes device+pointer together before owner.active: $wakeEvents",
-                wakeConfigure in 0 until wakeActive && "finePointer true" !in wakeEvents)
+                wakeConfigure in 0 until wakeActive && "finePointer 6" !in wakeEvents)
         } finally {
             config.uiMode = previousUiMode
             shadow.removeInputDevice(21)
@@ -344,7 +344,7 @@ class PointerWatchTest {
             controller.create()
             // Initial snapshot must already be published on the main thread before create() returns
             // so a mouse attachment callback before startAsync is never overwritten by a stale configure(false).
-            val publishedBeforeReturn = "configure reduced=false tv=false finePointer=false" in Host.mainPointerEvents
+            val publishedBeforeReturn = "configure reduced=false tv=false finePointer=0" in Host.mainPointerEvents
             // Attach a mouse while the loader is paused before startAsync.
             if (!publishedBeforeReturn) {
                 assertTrue("background loader reached configure", loaderEnteredConfigure.await(5, TimeUnit.SECONDS))
@@ -358,11 +358,11 @@ class PointerWatchTest {
             assertTrue("exact-load reached startAsync", started.await(5, TimeUnit.SECONDS))
             assertTrue("initial owner=0 snapshot published on main thread before loader runs: ${Host.mainPointerEvents}",
                 publishedBeforeReturn)
-            assertEquals("boot sees mouse attached before startAsync: ${Host.pointerEvents}", true, Host.startAsyncFinePointer)
-            assertEquals("configured state stays true after loader runs: ${Host.pointerEvents}", true, Host.configuredFinePointer)
+            assertEquals("boot sees mouse attached before startAsync: ${Host.pointerEvents}", 6, Host.startAsyncFinePointer)
+            assertEquals("configured state stays true after loader runs: ${Host.pointerEvents}", 6, Host.configuredFinePointer)
             val events = Host.pointerEvents.toList()
-            val initialConfigure = events.indexOf("configure reduced=false tv=false finePointer=false")
-            val attachCallback = events.indexOf("finePointer true")
+            val initialConfigure = events.indexOf("configure reduced=false tv=false finePointer=0")
+            val attachCallback = events.indexOf("finePointer 6")
             assertTrue("initial configure precedes attach callback: $events",
                 initialConfigure in 0 until attachCallback)
             assertFalse("attach before adoption produces no premature frame: ${Host.told}", "frame" in Host.told)
@@ -379,14 +379,14 @@ class PointerWatchTest {
             Host.finePointers.clear()
             Host.finePointerCommits = true
             PointerWatch.onInputDeviceChanged(21)
-            assertEquals(listOf(true), Host.finePointers.map { it.first })
+            assertEquals(listOf(6), Host.finePointers.map { it.first })
             assertTrue("running owner=0 reader pumps a frame on commit: ${Host.told}", "frame" in Host.told)
 
             Host.told.clear()
             Host.finePointers.clear()
             Host.finePointerCommits = false
             PointerWatch.onInputDeviceChanged(21)
-            assertEquals(listOf(true), Host.finePointers.map { it.first })
+            assertEquals(listOf(6), Host.finePointers.map { it.first })
             assertFalse("running owner=0 reader skips frame without commit: ${Host.told}", "frame" in Host.told)
             Host.finePointerCommits = true
 
@@ -400,7 +400,7 @@ class PointerWatchTest {
             Host.backgroundDue = 50.0
             shadow.addInputDevice(makeMouse(21))
             PointerWatch.onInputDeviceAdded(21)
-            assertEquals(listOf(true), Host.finePointers.map { it.first })
+            assertEquals(listOf(6), Host.finePointers.map { it.first })
             assertEquals("stopped owner=0 commit runs one background turn immediately: ${Host.turns}",
                 listOf("background"), Host.turns.toList())
             assertFalse("stopped owner=0 commit draws no frame: ${Host.told}", "frame" in Host.told)
@@ -417,7 +417,7 @@ class PointerWatchTest {
             Host.finePointers.clear()
             Host.finePointerCommits = false
             PointerWatch.onInputDeviceChanged(21)
-            assertEquals(listOf(true), Host.finePointers.map { it.first })
+            assertEquals(listOf(6), Host.finePointers.map { it.first })
             assertFalse("uncommitted stopped owner=0 callback runs no background turn: ${Host.turns}", "background" in Host.turns)
             assertFalse("uncommitted stopped owner=0 callback draws no frame: ${Host.told}", "frame" in Host.told)
             Host.finePointerCommits = true
@@ -451,14 +451,14 @@ class PointerWatchTest {
             reader.view.draw(Canvas(bitmap))
             val events = Host.mainPointerEvents.toList()
             val adoptAt = events.indexOf("adopt")
-            val configureAt = events.indexOf("configure reduced=false tv=false finePointer=true")
+            val configureAt = events.indexOf("configure reduced=false tv=false finePointer=6")
             val frameAt = events.indexOf("frame")
             assertTrue("adoption applies device+pointer in one update on main thread before frame: $events",
-                adoptAt >= 0 && configureAt > adoptAt && frameAt > configureAt && "finePointer true" !in events)
+                adoptAt >= 0 && configureAt > adoptAt && frameAt > configureAt && "finePointer 6" !in events)
             assertEquals(Color.BLUE, bitmap.getPixel(12, 12))
 
             // Recreating an owner=0 activity from touch phone (no mouse) into TV mode with a mouse attached
-            // applies tv=true and finePointer=false in one configure call on the adopting main thread,
+            // applies tv=true and finePointer=0 in one configure call on the adopting main thread,
             // never committing finePointer(true) against the retained phone configuration.
             shadow.removeInputDevice(21)
             val recreated = CountDownLatch(1)
@@ -477,11 +477,11 @@ class PointerWatchTest {
             tvReader.view.draw(Canvas(bitmap))
             val tvEvents = Host.mainPointerEvents.toList()
             val tvAdopt = tvEvents.indexOf("adopt")
-            val tvConfigure = tvEvents.indexOf("configure reduced=false tv=true finePointer=false")
+            val tvConfigure = tvEvents.indexOf("configure reduced=false tv=true finePointer=0")
             val tvFrame = tvEvents.indexOf("frame")
             assertTrue("recreated owner=0 TV applies device+pointer atomically before frame: $tvEvents",
                 tvAdopt >= 0 && tvConfigure > tvAdopt && tvFrame > tvConfigure &&
-                "finePointer true" !in Host.pointerEvents)
+                "finePointer 6" !in Host.pointerEvents)
             assertEquals(Color.GREEN, bitmap.getPixel(12, 12))
         } finally {
             config.uiMode = previousUiMode
@@ -502,17 +502,17 @@ class PointerWatchTest {
         }
         shadow.addInputDevice(makeMouse(21))
         try {
-            assertTrue(Device.reportsFinePointer(app))
+            assertEquals(6, Device.reportsFinePointer(app))
             for (mode in listOf("1", "live")) {
                 Environment.values["EXACT_AGENT"] = mode
-                assertFalse(mode, Device.reportsFinePointer(unread))
+                assertEquals(mode, 0, Device.reportsFinePointer(unread))
                 PointerWatch.start(unread)
             }
             start(Intent(Intent.ACTION_MAIN))
             settle()
-            assertTrue("drive boot sends finePointer=false: ${Host.pointerEvents}",
-                Host.pointerEvents.any { it.endsWith("finePointer=false") } &&
-                Host.pointerEvents.none { it.contains("finePointer=true") || it == "finePointer true" })
+            assertTrue("drive boot sends finePointer=0: ${Host.pointerEvents}",
+                Host.pointerEvents.any { it.endsWith("finePointer=0") } &&
+                Host.pointerEvents.none { it.contains("finePointer=6") || it == "finePointer 6" })
         } finally {
             shadow.removeInputDevice(21)
         }
@@ -532,14 +532,14 @@ class PointerWatchTest {
             config.uiMode = (previousUiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_TELEVISION
             reader.onConfigurationChanged(Configuration(config))
             settle()
-            assertEquals(listOf("configure reduced=false tv=true finePointer=false"),
+            assertEquals(listOf("configure reduced=false tv=true finePointer=0"),
                 Host.pointerEvents.filter { !it.startsWith("frame") })
 
             Host.pointerEvents.clear()
             config.uiMode = (previousUiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_NORMAL
             reader.onConfigurationChanged(Configuration(config))
             settle()
-            assertEquals(listOf("configure reduced=false tv=false finePointer=true"),
+            assertEquals(listOf("configure reduced=false tv=false finePointer=6"),
                 Host.pointerEvents.filter { !it.startsWith("frame") })
         } finally {
             config.uiMode = previousUiMode
@@ -560,10 +560,10 @@ class PointerWatchTest {
             config.touchscreen = Configuration.TOUCHSCREEN_NOTOUCH
             headless()
             val bootEvents = Host.pointerEvents.toList()
-            val bootConfigure = bootEvents.indexOf("configure reduced=false tv=true finePointer=false")
+            val bootConfigure = bootEvents.indexOf("configure reduced=false tv=true finePointer=0")
             val bootStart = bootEvents.indexOf("start")
-            assertTrue("headless TV boot tells tv=true and finePointer=false before start: $bootEvents",
-                bootConfigure in 0 until bootStart && "finePointer true" !in bootEvents)
+            assertTrue("headless TV boot tells tv=true and finePointer=0 before start: $bootEvents",
+                bootConfigure in 0 until bootStart && "finePointer 6" !in bootEvents)
 
             // Switch to touch-phone mode and attach a mouse without any second Headless.session wake.
             config.uiMode = (previousUiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_NORMAL
@@ -575,7 +575,7 @@ class PointerWatchTest {
             settle()
             val phoneEvents = Host.pointerEvents.toList()
             assertEquals("TV->phone input callback sends device and pointer together: $phoneEvents",
-                listOf("configure reduced=false tv=false finePointer=true"), phoneEvents)
+                listOf("configure reduced=false tv=false finePointer=6"), phoneEvents)
             assertTrue("headless TV->phone callback schedules background turn: ${Host.turns}", "background" in Host.turns)
 
             // Detaching the mouse in the same device class uses the pointer-only fast path.
@@ -583,7 +583,7 @@ class PointerWatchTest {
             shadow.removeInputDevice(21)
             PointerWatch.onInputDeviceRemoved(21)
             settle()
-            assertEquals(listOf("finePointer false"), Host.pointerEvents.toList())
+            assertEquals(listOf("finePointer 0"), Host.pointerEvents.toList())
 
             // Switching back to TV mode and attaching a mouse without a second wake suppresses secondary input atomically.
             config.uiMode = (previousUiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_TELEVISION
@@ -592,7 +592,7 @@ class PointerWatchTest {
             shadow.addInputDevice(makeMouse(21))
             PointerWatch.onInputDeviceAdded(21)
             settle()
-            assertEquals(listOf("configure reduced=false tv=true finePointer=false"), Host.pointerEvents.toList())
+            assertEquals(listOf("configure reduced=false tv=true finePointer=0"), Host.pointerEvents.toList())
         } finally {
             config.uiMode = previousUiMode
             config.touchscreen = previousTouchscreen
@@ -716,8 +716,8 @@ class PointerWatchTest {
             // Committed pointer callback pauses detached audio via Exact.mainThreadTurned() even with no reader.
             Host.turns.clear()
             Host.finePointerCommits = true
-            Host.onFinePointer = { present ->
-                if (present) Host.backgroundAudioProps = JSONObject(audio.toString()).put("paused", true).toString()
+            Host.onFinePointer = { bits ->
+                if (bits != 0) Host.backgroundAudioProps = JSONObject(audio.toString()).put("paused", true).toString()
             }
             PointerWatch.onInputDeviceChanged(21)
             main.idle()
@@ -749,7 +749,7 @@ class PointerWatchTest {
             appConfig.uiMode = (previousAppUi and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_TELEVISION
             PointerWatch.onInputDeviceChanged(21)
             settle()
-            assertEquals(listOf("configure reduced=false tv=true finePointer=false"),
+            assertEquals(listOf("configure reduced=false tv=true finePointer=0"),
                 Host.pointerEvents.filter { !it.startsWith("frame") })
 
             // Switch back to phone mode and deliver a configuration change to the stopped activity:
@@ -760,7 +760,7 @@ class PointerWatchTest {
             reader.onConfigurationChanged(Configuration(activityConfig))
             settle()
             assertEquals("return to phone must not be skipped by stale activity cache: ${Host.pointerEvents}",
-                listOf("configure reduced=false tv=false finePointer=true"),
+                listOf("configure reduced=false tv=false finePointer=6"),
                 Host.pointerEvents.filter { !it.startsWith("frame") })
         } finally {
             appConfig.uiMode = previousAppUi
@@ -777,8 +777,8 @@ class PointerWatchTest {
         shadow.addInputDevice(makeMouse(21))
         try {
             headless()
-            assertTrue("headless phone boot with mouse reports finePointer=true: ${Host.pointerEvents}",
-                "configure reduced=false tv=false finePointer=true" in Host.pointerEvents)
+            assertTrue("headless phone boot with mouse reports finePointer=6: ${Host.pointerEvents}",
+                "configure reduced=false tv=false finePointer=6" in Host.pointerEvents)
 
             // Switch to TV mode without moving/reconnecting the mouse: Application.onConfigurationChanged updates both.
             Host.pointerEvents.clear()
@@ -786,8 +786,8 @@ class PointerWatchTest {
             config.uiMode = (previousUi and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_TELEVISION
             app.onConfigurationChanged(Configuration(config))
             settle()
-            assertEquals("headless phone->TV config change submits tv=true and finePointer=false together",
-                listOf("configure reduced=false tv=true finePointer=false"), Host.pointerEvents.toList())
+            assertEquals("headless phone->TV config change submits tv=true and finePointer=0 together",
+                listOf("configure reduced=false tv=true finePointer=0"), Host.pointerEvents.toList())
             assertTrue("headless config change schedules background turn: ${Host.turns}", "background" in Host.turns)
 
             // Switch back to phone mode without moving/reconnecting the mouse: restores phone + mouse together.
@@ -795,8 +795,8 @@ class PointerWatchTest {
             config.uiMode = previousUi
             app.onConfigurationChanged(Configuration(config))
             settle()
-            assertEquals("headless TV->phone config change restores tv=false and finePointer=true together",
-                listOf("configure reduced=false tv=false finePointer=true"), Host.pointerEvents.toList())
+            assertEquals("headless TV->phone config change restores tv=false and finePointer=6 together",
+                listOf("configure reduced=false tv=false finePointer=6"), Host.pointerEvents.toList())
 
             // Once a foreground activity runs, Application.onConfigurationChanged defers to the activity.
             start(Intent(Intent.ACTION_MAIN))
@@ -913,7 +913,7 @@ class PointerWatchTest {
                 Host.pointerEvents.any { it.startsWith("configure ") })
             assertFalse("unchanged headless wake must not call Native.frame: ${Host.told}",
                 "frame" in Host.told)
-            val fpAt = Host.pointerEvents.indexOf("finePointer false")
+            val fpAt = Host.pointerEvents.indexOf("finePointer 0")
             val activeAt = Host.pointerEvents.indexOf("dataActive false")
             assertTrue("unchanged wake uses commit-checked finePointer before active: ${Host.pointerEvents}",
                 fpAt in 0 until activeAt)
@@ -930,8 +930,8 @@ class PointerWatchTest {
             assertFalse("pointer-only headless wake must not call configure: ${Host.pointerEvents}",
                 Host.pointerEvents.any { it.startsWith("configure ") })
             assertTrue("committed pointer-only wake produces a frame: ${Host.told}", "frame" in Host.told)
-            assertTrue("pointer-only wake reports finePointer true before active: ${Host.pointerEvents}",
-                Host.pointerEvents.indexOf("finePointer true") in 0 until Host.pointerEvents.indexOf("dataActive false"))
+            assertTrue("pointer-only wake reports finePointer 6 before active: ${Host.pointerEvents}",
+                Host.pointerEvents.indexOf("finePointer 6") in 0 until Host.pointerEvents.indexOf("dataActive false"))
 
             // Device changed (phone -> TV with mouse attached): sends combined configure report before active.
             config.uiMode = (previousUi and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_TELEVISION
@@ -941,14 +941,171 @@ class PointerWatchTest {
             Headless.session(app) { ready = it }
             settle()
             assertEquals(true, ready)
-            val cfgAt = Host.pointerEvents.indexOf("configure reduced=false tv=true finePointer=false")
+            val cfgAt = Host.pointerEvents.indexOf("configure reduced=false tv=true finePointer=0")
             val tvActiveAt = Host.pointerEvents.indexOf("dataActive false")
             assertTrue("device-changed wake sends combined configure before active: ${Host.pointerEvents}",
-                cfgAt in 0 until tvActiveAt && "finePointer true" !in Host.pointerEvents)
+                cfgAt in 0 until tvActiveAt && "finePointer 6" !in Host.pointerEvents)
         } finally {
             config.uiMode = previousUi
             Host.finePointerCommits = true
             shadow.removeInputDevice(21)
+        }
+    }
+
+    @Test fun refusedConfigureDoesNotRecordLastDeviceAndRetriesUnchangedReport() {
+        val app = RuntimeEnvironment.getApplication()
+        val controller = start(Intent(Intent.ACTION_MAIN))
+        settle()
+        val reader = controller.get()
+        val config = reader.resources.configuration
+        val previousUi = config.uiMode
+        val committedInitial = PointerWatch.lastDevice
+        assertTrue("committed boot recorded PointerWatch.lastDevice", committedInitial != null)
+        try {
+            // Refuse a configuration change: Native.configure returns false so PointerWatch.lastDevice
+            // is not recorded as the refused device, and repeating the exact same configuration retries it.
+            Host.configureCommits = false
+            Host.pointerEvents.clear()
+            config.uiMode = (previousUi and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_TELEVISION
+            reader.onConfigurationChanged(Configuration(config))
+            settle()
+            assertEquals(
+                listOf("configure reduced=false tv=true finePointer=0"),
+                Host.pointerEvents.filter { !it.startsWith("frame") },
+            )
+            assertNull("refused configure must not record PointerWatch.lastDevice", PointerWatch.lastDevice)
+
+            // Resending the exact same unchanged configuration retries Native.configure once the refusal clears.
+            Host.configureCommits = true
+            Host.pointerEvents.clear()
+            reader.onConfigurationChanged(Configuration(config))
+            settle()
+            assertEquals(
+                listOf("configure reduced=false tv=true finePointer=0"),
+                Host.pointerEvents.filter { !it.startsWith("frame") },
+            )
+            assertEquals(true, PointerWatch.lastDevice?.tv)
+
+            // Once accepted, sending the same configuration again is deduplicated.
+            Host.pointerEvents.clear()
+            reader.onConfigurationChanged(Configuration(config))
+            settle()
+            assertTrue(
+                "accepted configure deduplicates unchanged resend: ${Host.pointerEvents}",
+                Host.pointerEvents.none { it.startsWith("configure ") },
+            )
+
+            // Ownerless (main-thread) path also leaves PointerWatch.lastDevice unset on refusal and retries.
+            Host.configureCommits = false
+            config.uiMode = previousUi
+            val phone = Device.read(app, config)
+            assertFalse("refused main-thread tell returns false", phone.tell(0))
+            assertNull("refused main-thread tell does not record lastDevice", PointerWatch.lastDevice)
+            assertFalse("refused device is not treated as current", PointerWatch.isCurrent(phone))
+
+            Host.configureCommits = true
+            assertTrue("accepted main-thread tell returns true", phone.tell(0))
+            assertEquals(phone, PointerWatch.lastDevice)
+            assertTrue("accepted device is current", PointerWatch.isCurrent(phone))
+        } finally {
+            Host.configureCommits = true
+            config.uiMode = previousUi
+        }
+    }
+
+    @Test fun stylusAndTrackballCallbacksReportDistinctSecondaryPointerBits() {
+        val manager = RuntimeEnvironment.getApplication().getSystemService(Context.INPUT_SERVICE) as InputManager
+        val shadow = shadowOf(manager)
+        val controller = start(Intent(Intent.ACTION_MAIN))
+        settle()
+        fun makeDevice(id: Int, name: String, sources: Int, external: Boolean): InputDevice =
+            ShadowInputDevice.makeInputDeviceNamed(name).also {
+                ReflectionHelpers.setField(it, "mId", id)
+                ReflectionHelpers.setField(it, "mSources", sources)
+                ReflectionHelpers.setField(it, "mIsExternal", external)
+            }
+        try {
+            val stylus = makeDevice(31, "S Pen", InputDevice.SOURCE_STYLUS, external = false)
+            val trackball = makeDevice(32, "Trackball", InputDevice.SOURCE_TRACKBALL, external = true)
+            shadow.addInputDevice(stylus)
+            Host.finePointers.clear()
+            PointerWatch.onInputDeviceAdded(31)
+            settle()
+            assertEquals(listOf(Device.EXTRA_FINE), Host.finePointers.map { it.first })
+
+            shadow.addInputDevice(trackball)
+            Host.finePointers.clear()
+            PointerWatch.onInputDeviceAdded(32)
+            settle()
+            assertEquals(listOf(Device.EXTRA_FINE or Device.EXTRA_HOVER), Host.finePointers.map { it.first })
+
+            shadow.removeInputDevice(32)
+            Host.finePointers.clear()
+            PointerWatch.onInputDeviceRemoved(32)
+            settle()
+            assertEquals(listOf(Device.EXTRA_FINE), Host.finePointers.map { it.first })
+
+            shadow.removeInputDevice(31)
+            Host.finePointers.clear()
+            PointerWatch.onInputDeviceRemoved(31)
+            settle()
+            assertEquals(listOf(0), Host.finePointers.map { it.first })
+        } finally {
+            shadow.removeInputDevice(31)
+            shadow.removeInputDevice(32)
+        }
+    }
+
+    @Test @Config(sdk = [34], shadows = [Host::class, Environment::class, DeviceTest.EnabledInputDevice::class, DeviceTest.LaggingValueAnimator::class])
+    fun foregroundAnimatorDurationScaleChangeAppliesImmediatelyAndRegistersApi33Listener() {
+        val app = RuntimeEnvironment.getApplication()
+        val saved = try {
+            android.provider.Settings.Global.getFloat(
+                app.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+            )
+        } catch (_: android.provider.Settings.SettingNotFoundException) {
+            null
+        }
+        val controller = start(Intent(Intent.ACTION_MAIN))
+        settle()
+        val reader = controller.get()
+        try {
+            val stopDurationField = ExactActivity::class.java.getDeclaredField("stopDurationScaleUpdates").apply {
+                isAccessible = true
+            }
+            assertTrue("API 33+ onStart registers duration scale listener", stopDurationField.get(reader) != null)
+
+            // Simulate Android 16 where the ContentObserver fires before WindowManagerService updates ValueAnimator.
+            DeviceTest.LaggingValueAnimator.enabled = true
+            Host.pointerEvents.clear()
+            android.provider.Settings.Global.putFloat(
+                app.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 0f,
+            )
+            assertTrue("ValueAnimator still reports enabled while lagging", android.animation.ValueAnimator.areAnimatorsEnabled())
+            val settingsObserver = ExactActivity::class.java.getDeclaredField("settings").apply {
+                isAccessible = true
+            }.get(reader) as android.database.ContentObserver
+            settingsObserver.onChange(false)
+            settle()
+            assertEquals(
+                listOf("configure reduced=true tv=false finePointer=0"),
+                Host.pointerEvents.filter { !it.startsWith("frame") },
+            )
+
+            controller.pause().stop()
+            settle()
+            assertNull("API 33+ onStop unregisters duration scale listener", stopDurationField.get(reader))
+        } finally {
+            DeviceTest.LaggingValueAnimator.enabled = null
+            if (saved == null) {
+                android.provider.Settings.Global.putString(
+                    app.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, null,
+                )
+            } else {
+                android.provider.Settings.Global.putFloat(
+                    app.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, saved,
+                )
+            }
         }
     }
 }

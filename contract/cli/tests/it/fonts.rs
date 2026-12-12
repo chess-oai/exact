@@ -44,6 +44,10 @@ impl AppDir {
             dir.join("assets/InterVariable.ttf"),
         )
         .unwrap();
+        let woff2 = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../host/woff2/fixtures");
+        for name in ["DejaVuSans-Hi.woff2", "InterVariable-Hi.woff2"] {
+            std::fs::copy(woff2.join(name), dir.join("assets").join(name)).unwrap();
+        }
         std::fs::write(dir.join("app.contract"), source).unwrap();
         AppDir(dir)
     }
@@ -297,6 +301,110 @@ fn refusal(source: &str, id: &str) {
     assert_eq!(error.id, id, "{error}");
 }
 
+/// LLP 1019 D5: a WOFF2 face is the font it compresses. The plan names the
+/// file as written, which the web serves as it is, and a face that leaves
+/// its weights unsaid takes the decoded font's range.
+#[test]
+fn a_woff2_face_is_the_font_it_compresses() {
+    let app = AppDir::new(
+        "font \"Brand\"\n  700 = \"assets/DejaVuSans-Hi.woff2\"\nfont \"Inter\" = \"assets/InterVariable-Hi.woff2\"\ncomponent App\n  view\n    box width=\"600px\" height=\"200px\"\n      text \"Hi\" font-family=\"Brand\" font-size=\"96px\" font-weight=700\n      text \"Hi\" font-family=\"Inter\" font-weight=650\n",
+    );
+    let plan = app.compile().unwrap();
+    let faces: Vec<_> = plan
+        .faces
+        .iter()
+        .map(|f| (plan.str(f.source), f.weight, f.weight_max))
+        .collect();
+    assert_eq!(
+        faces,
+        [
+            ("assets/DejaVuSans-Hi.woff2", 700, 700),
+            ("assets/InterVariable-Hi.woff2", 100, 900),
+        ]
+    );
+}
+
+/// A face's file that is not one font of the format its name says is
+/// refused when it is built, never drawn in a fallback face: a WOFF2 file
+/// that does not decode, a collection where a face is one font, bytes that
+/// are no font at all, a font without a table every font needs, and a file
+/// whose name says another format (LLP 1019 D5).
+#[test]
+fn a_face_file_that_is_not_one_font_is_refused() {
+    let read =
+        |path: &str| std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap();
+    let woff2 = read("../../host/woff2/fixtures/DejaVuSans-Hi.woff2");
+    let ttf = read("../../scripts/fixtures/fonts/assets/DejaVuSans.ttf");
+    let edited = |bytes: &[u8], at: usize, with: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        bytes[at..at + with.len()].copy_from_slice(with);
+        bytes
+    };
+    // The font with its `cmap` table's record renamed.
+    let cmap = (0..usize::from(u16::from_be_bytes([ttf[4], ttf[5]])))
+        .map(|i| 12 + 16 * i)
+        .find(|&record| &ttf[record..record + 4] == b"cmap")
+        .unwrap();
+    let collection = "it is a font collection, and a face is one font";
+    let no_font = "it is not a TrueType, OpenType or WOFF2 font";
+    for (name, bytes, why) in [
+        ("brand.woff2", edited(&woff2, 4, b"ttcf"), collection),
+        (
+            "brand.woff2",
+            woff2[..woff2.len() / 2].to_vec(),
+            "it is not a valid WOFF2 file: its header's length is not the file's",
+        ),
+        (
+            "brand.woff2",
+            edited(&woff2, 4, b"JUNK"),
+            "it is not a valid WOFF2 file: its flavor is neither TrueType's nor OpenType's",
+        ),
+        ("brand.woff2", b"not a font".to_vec(), no_font),
+        ("brand.woff2", edited(&woff2, 0, b"wOFF"), no_font),
+        ("brand.ttf", Vec::new(), no_font),
+        ("brand.ttf", edited(&ttf, 0, b"ttcf"), collection),
+        (
+            "brand.ttf",
+            ttf[..ttf.len() / 2].to_vec(),
+            "it is not a valid TrueType or OpenType font: a table lies outside the file",
+        ),
+        (
+            "brand.ttf",
+            edited(&ttf, cmap, b"Xmap"),
+            "it has no `cmap` table, which every font needs",
+        ),
+        (
+            "brand.ttf",
+            woff2.clone(),
+            "it is a WOFF2 file, so its name must end in `.woff2`",
+        ),
+        (
+            "brand.woff2",
+            ttf.clone(),
+            "it is a TrueType or OpenType font, so its name must end in `.ttf` or `.otf`",
+        ),
+    ] {
+        let app = AppDir::new(&format!(
+            "font \"Brand\" = \"assets/{name}\"\ncomponent App\n  view\n    text \"x\"\n"
+        ));
+        std::fs::write(app.0.join("assets").join(name), bytes).unwrap();
+        let error = app.compile().unwrap_err();
+        assert_eq!(error.id, "lower-font-format", "{name}: {error}");
+        assert!(
+            error
+                .message
+                .ends_with(&format!("`assets/{name}` is refused: {why}")),
+            "{error}"
+        );
+    }
+    // A directory under a font's name is no file to read.
+    let app = AppDir::new(
+        "font \"Brand\" = \"assets/brand.ttf\"\ncomponent App\n  view\n    text \"x\"\n",
+    );
+    std::fs::create_dir(app.0.join("assets/brand.ttf")).unwrap();
+    assert_eq!(app.compile().unwrap_err().id, "lower-font-unreadable");
+}
+
 #[test]
 fn family_identity_and_sources_fail_closed() {
     // An empty family clears the row (borders.rs); an empty member is refused.
@@ -330,7 +438,7 @@ fn family_identity_and_sources_fail_closed() {
         "lower-font-unreadable",
     );
     refusal(
-        "font \"Web Only\" = \"assets/font.woff2\"\ncomponent App\n  view\n    text \"x\"\n",
+        "font \"Web Only\" = \"assets/font.woff\"\ncomponent App\n  view\n    text \"x\"\n",
         "lower-font-format",
     );
     refusal(

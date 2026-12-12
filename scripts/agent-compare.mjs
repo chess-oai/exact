@@ -38,7 +38,7 @@ export function flatten({ width, height, data }) {
  *  the cell's 3×3 neighbourhood (`lo`, `hi`), against which the other image's cell is matched. */
 export function grid(png, w, h) {
   const flat = flatten(png), img = png.width === w && png.height === h ? flat : shrink(flat, w, h);
-  const n = w * h, rgb = new Float32Array(n * 3), lo = new Float32Array(n * 3), hi = new Float32Array(n * 3);
+  const n = w * h, rgb = new Uint8Array(n * 3), lo = new Uint8Array(n * 3), hi = new Uint8Array(n * 3);
   for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) rgb[i * 3 + c] = img.data[i * 4 + c];
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) for (let c = 0; c < 3; c++) {
     let l = 255, g = 0;
@@ -495,13 +495,20 @@ export function referenceScale(ref, w, h) {
   return sx;
 }
 
-/** The current viewport in points and its unscaled PNG. */
+/** The current viewport in points, its unscaled PNG, and where the viewport sits in the capture. */
 async function viewportPixels(s) {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-viewport-'));
   try {
     const shot = await s.screenshot(resolve(dir, 'viewport.png'));
     if (!(shot.w > 0 && shot.h > 0)) throw new Error('the host returned an empty viewport');
-    return { png: decodePng(readFileSync(shot.screenshot)), w: shot.w, h: shot.h };
+    const png = decodePng(readFileSync(shot.screenshot));
+    const c = shot.capture;
+    const capture = c && typeof c === 'object' && Number.isFinite(c.x) && Number.isFinite(c.y) && c.w > 0 && c.h > 0
+      ? c : { x: 0, y: 0, w: shot.w, h: shot.h };
+    const sx = png.width / capture.w, sy = png.height / capture.h;
+    if (Math.abs(sx - sy) / Math.max(sx, sy) > 0.02)
+      throw new Error(`screenshot capture is ${png.width}×${png.height} px for ${capture.w}×${capture.h} pt (the window changed size under the capture)`);
+    return { png, w: shot.w, h: shot.h, capture };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -509,10 +516,14 @@ async function viewportPixels(s) {
 export async function samplePoints(s, points, strict = false) {
   if (['mac', 'macos', 'ios', 'tvos', 'host', 'host-ios'].includes(s.host))
     return s.op({ op: 'sample', points, strict });
-  const { png, w, h } = await viewportPixels(s);
+  const { png, w, h, capture } = await viewportPixels(s);
   const values = points.map(([x, y]) => {
     if (!(x >= 0 && x < w && y >= 0 && y < h)) throw new Error(`sample (${x}, ${y}) is outside the ${w}×${h} viewport`);
-    const i = 4 * (Math.floor(y * png.height / h) * png.width + Math.floor(x * png.width / w));
+    const px = Math.floor((x + capture.x) * png.width / capture.w);
+    const py = Math.floor((y + capture.y) * png.height / capture.h);
+    if (px < 0 || py < 0 || px >= png.width || py >= png.height)
+      throw new Error(`sample (${x}, ${y}) falls outside the ${capture.w}×${capture.h} capture`);
+    const i = 4 * (py * png.width + px);
     return Array.from(png.data.subarray(i, i + 4), v => v / 255);
   });
   return { space: 'srgb', values };
@@ -520,12 +531,15 @@ export async function samplePoints(s, points, strict = false) {
 
 /** Compare the target's border box on the same point grid as a full-screen reference. */
 export async function compareBox(s, box, path) {
-  const { png, w, h } = await viewportPixels(s);
+  const { png, w, h, capture } = await viewportPixels(s);
   if (!(box.w > 0 && box.h > 0 && box.x >= 0 && box.y >= 0 && box.x + box.w <= w && box.y + box.h <= h))
     throw new Error('the full border box must be visible in the viewport to compare it');
   const pos = (v, pixels, points) => Math.round(v * pixels / points);
-  const x = pos(box.x, png.width, w), y = pos(box.y, png.height, h);
-  const width = pos(box.x + box.w, png.width, w) - x, height = pos(box.y + box.h, png.height, h) - y;
+  const x = pos(box.x + capture.x, png.width, capture.w), y = pos(box.y + capture.y, png.height, capture.h);
+  const width = pos(box.x + capture.x + box.w, png.width, capture.w) - x;
+  const height = pos(box.y + capture.y + box.h, png.height, capture.h) - y;
+  if (x < 0 || y < 0 || x + width > png.width || y + height > png.height)
+    throw new Error('the target falls outside the capture');
   const cols = Math.round(box.w), rows = Math.round(box.h);
   if (cols < 1 || rows < 1 || width < cols || height < rows) throw new Error('the capture needs at least one pixel per point of the target');
   const ref = decodePng(readFileSync(path));

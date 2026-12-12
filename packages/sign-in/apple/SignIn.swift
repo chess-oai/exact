@@ -234,7 +234,7 @@ final class AppleSignInCeremony: NSObject, ASAuthorizationControllerDelegate, AS
 final class SignInButton: NSObject, ExactPackageView {
     let view: ExactPackagePlatformView
     private let events: ExactPackageEvents
-    private var shown: (provider: String, context: String)?
+    private var shown: (provider: String, context: String, text: String?)?
 
     init(events: ExactPackageEvents) {
         self.events = events
@@ -246,12 +246,12 @@ final class SignInButton: NSObject, ExactPackageView {
     }
 
     func setProps(_ props: [String: String]) throws {
-        let provider = props["provider"] ?? "apple", context = props["context"] ?? "signin"
+        let provider = props["provider"] ?? "apple", context = props["context"] ?? "signin", text = props["text"]
         guard provider == "apple" || provider == "google" else { throw ExactPackageRefusal("provider \(provider)") }
-        if shown?.provider == provider, shown?.context == context { return }
-        shown = (provider, context)
+        if shown?.provider == provider, shown?.context == context, shown?.text == text { return }
+        shown = (provider, context, text)
         for sub in view.subviews { sub.removeFromSuperview() }
-        let made = provider == "apple" ? appleButton(context, radius: props["cornerRadius"].flatMap(Double.init)) : googleButton(context)
+        let made = provider == "apple" ? appleButton(context, radius: props["cornerRadius"].flatMap(Double.init)) : googleButton(context, text: text)
         made.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(made)
         NSLayoutConstraint.activate([
@@ -278,8 +278,14 @@ final class SignInButton: NSObject, ExactPackageView {
         return button
     }
 
-    private func googleButton(_ context: String) -> ExactPackagePlatformView {
-        let words = context == "signup" ? "Sign up with Google" : context == "continue" ? "Continue with Google" : "Sign in with Google"
+    private func googleButton(_ context: String, text: String?) -> ExactPackagePlatformView {
+        let words: String = switch text {
+        case "signin": "Sign in"
+        case "signin_with": "Sign in with Google"
+        case "signup_with": "Sign up with Google"
+        case "continue_with": "Continue with Google"
+        default: context == "signup" ? "Sign up with Google" : context == "continue" ? "Continue with Google" : "Sign in with Google"
+        }
         #if os(macOS)
         let button = NSButton(title: words, image: Self.mark(), target: self, action: #selector(pressed))
         button.imagePosition = .imageLeading

@@ -375,3 +375,101 @@ fn popover_follows_the_invoker_in_the_next_display_frame() {
     let moved = p.rect_of(root).unwrap();
     assert_eq!(moved, (before.0 + 120., before.1, before.2, before.3));
 }
+
+#[test]
+fn tab_skips_inline_link_moved_between_wrappers_until_display_acknowledges() {
+    let source = r#"component App
+  view
+    column width=360 height=240 gap=12 padding=16
+      button "First" testId="first" width=100 height=32
+      text testId="para"
+        text testId="w1"
+          text "A "
+          text "Docs" href="https://example.com" testId="link"
+        text testId="w2"
+          text " B"
+      button "Last" testId="last" width=100 height=32
+"#;
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &contract::compile(source).unwrap().encode(),
+        NoData,
+        (360., 240.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let frame_a = p.display_frame().unwrap();
+    assert!(p.display_complete(&frame_a));
+
+    let first = named(&p, "first");
+    let last = named(&p, "last");
+    let w1 = named(&p, "w1");
+    let w2 = named(&p, "w2");
+    let link = named(&p, "link");
+    assert_eq!(p.set_focus(Some(first), 1.), None);
+    assert_eq!(p.move_focus(false, 2.), None);
+    assert_eq!(
+        p.focus(),
+        Some(link),
+        "acknowledged inline link is a Tab stop"
+    );
+
+    // Move the same inline link node from wrapper `w1` to wrapper `w2` inside
+    // the same paragraph before the next display acknowledgement.
+    let w1_kids: Vec<ViewId> = p
+        .host
+        .kernel()
+        .node(w1)
+        .unwrap()
+        .children()
+        .into_iter()
+        .filter(|&c| c != link)
+        .collect();
+    let mut w2_kids = p.host.kernel().node(w2).unwrap().children();
+    w2_kids.push(link);
+    let root = p.host.roots()[0];
+    let next_epoch = p.host.kernel().epoch() + 1;
+    p.host
+        .runner_mut()
+        .kernel_mut()
+        .apply(
+            root,
+            next_epoch,
+            &[
+                exact_kernel::Op::SetChildren {
+                    id: w1,
+                    children: w1_kids,
+                },
+                exact_kernel::Op::SetChildren {
+                    id: w2,
+                    children: w2_kids,
+                },
+            ],
+        )
+        .unwrap();
+    assert!(
+        p.inline_box(link).is_some(),
+        "acknowledged paragraph still holds the old inline box for `link`"
+    );
+    assert!(
+        !p.display.allows(p.host.kernel(), link),
+        "display witness must reject `link` under its new parent before ack"
+    );
+
+    assert_eq!(p.set_focus(Some(first), 3.), None);
+    assert_eq!(p.move_focus(false, 4.), None);
+    assert_eq!(
+        p.focus(),
+        Some(last),
+        "unacknowledged moved inline link must not be a Tab stop"
+    );
+
+    // After Frame B is acknowledged, Tab reaches the moved inline link again.
+    let frame_b = p.display_frame().unwrap();
+    assert!(p.display_complete(&frame_b));
+    assert_eq!(p.set_focus(Some(first), 5.), None);
+    assert_eq!(p.move_focus(false, 6.), None);
+    assert_eq!(p.focus(), Some(link));
+}

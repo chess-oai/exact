@@ -96,4 +96,19 @@ fn a_password_value_is_masked_in_every_reply() {
         serde_json::from_str(&handle(&mut p, r#"{"op":"state","reveal":true}"#)).unwrap();
     assert_eq!(revealed["slots"]["secret"], "hunter2");
     assert_eq!(revealed["slots"]["draft"], "draft-only");
+
+    // Host-appended sections (`storage.store`) mask matching live password
+    // values (both bound and unbound editor text) and leave other stores alone.
+    for secret in ["hunter2", "draft-only"] {
+        let masked_store = state(handle_state(&mut p, request, Some(secret)));
+        assert_eq!(masked_store["storage"]["store"], "•••", "{secret}");
+        let revealed_store = state(handle_state(
+            &mut p,
+            r#"{"op":"state","reveal":true}"#,
+            Some(secret),
+        ));
+        assert_eq!(revealed_store["storage"]["store"], secret);
+    }
+    let plain_store = state(handle_state(&mut p, request, Some("visible")));
+    assert_eq!(plain_store["storage"]["store"], "visible");
 }

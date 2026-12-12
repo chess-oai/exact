@@ -83,17 +83,22 @@ extension Agent {
         #if os(iOS)
         if let (bar, item) = presenter.segments.barItem(of: node) { return presentedTabItem(item, in: bar) }
         let nav = presenter.navigation
-        guard nav.tabBarShows, let tabs = nav.container.flatMap({ NavigationTabs.of($0, presenter) }),
-              let index = tabs.tabs.firstIndex(where: { node === $0 || node.isDescendant(of: $0) }),
-              let controller = nav.tabController else { return nil }
+        guard !ExactEnv.authoredChrome, let tabs = nav.container.flatMap({ NavigationTabs.of($0, presenter) }),
+              nav.tabBarShows || nav.adopts(tablist: tabs.tablist),
+              let index = tabs.tabs.firstIndex(where: { node === $0 || node.isDescendant(of: $0) }) else { return nil }
+        let panel = tabs.panels.indices.contains(index) ? tabs.panels[index] : nil
+        guard let controller = tabBarController(forTab: index, panel: panel) else { return nil }
         // Find the tab's item by its controller: a tab whose item the bar does not show is a row of More's list
-        guard let item = nav.barItem(ofTab: index) else {
+        guard let item = tabBarItem(ofTab: index, in: controller, panel: panel) else {
             return .failure(AimRefusal(why: "its tab is a row of UIKit's More list, which the bar has no item for; tap More, then its row"))
         }
         let bar = controller.shownTabBar
         if forPress, let id = tabs.tabs[index].props["testId"], !id.isEmpty {
             for (other, peer) in tabs.tabs.enumerated() where other != index && peer.props["testId"] == id {
-                if let otherItem = nav.barItem(ofTab: other), case .success = presentedTabItem(otherItem, in: bar, controller: controller) {
+                let otherPanel = tabs.panels.indices.contains(other) ? tabs.panels[other] : nil
+                let otherController = tabBarController(forTab: other, panel: otherPanel) ?? controller
+                if let otherItem = tabBarItem(ofTab: other, in: otherController, panel: otherPanel),
+                   case .success = presentedTabItem(otherItem, in: otherController.shownTabBar, controller: otherController) {
                     return .failure(AimRefusal(why: "multiple visible tabs have the test id \(id); give each tab its own testId"))
                 }
             }

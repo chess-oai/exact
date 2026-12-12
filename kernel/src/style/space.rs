@@ -5,7 +5,7 @@
 use super::{
     parse_pixel_length,
     relative::{LengthSpec, TranslateLength},
-    Dimension, StyleId, StyleProps, StyleValue, StyleValueError, Vec2,
+    Dimension, StyleId, StyleProps, StyleValue, StyleValueError, Vec2, ViewportUnit,
 };
 
 impl StyleValue<'_> {
@@ -54,10 +54,16 @@ pub fn link() {
     let _ = LINKED.set((rotate_grammar, RotateAxis::grammar));
 }
 
+/// An `f32` read from CSS's number grammar: no `5.`, `inf`, `NaN` or `1_0`.
+fn css_f32(n: &str) -> Option<f32> {
+    super::parse_css_number(n)?;
+    exact_num::parse_f32(n).ok()
+}
+
 pub(super) fn velocity(text: &str) -> Result<Vec2, StyleValueError> {
-    let mut numbers = text.split_whitespace().map(str::parse::<f32>);
+    let mut numbers = text.split_whitespace().map(css_f32);
     match (numbers.next(), numbers.next(), numbers.next()) {
-        (Some(Ok(x)), Some(Ok(y)), None) if x.is_finite() && y.is_finite() => Ok(Vec2 { x, y }),
+        (Some(Some(x)), Some(Some(y)), None) if x.is_finite() && y.is_finite() => Ok(Vec2 { x, y }),
         _ => Err(StyleValueError::WrongKind {
             style: StyleId::TranslateVelocity,
             expected: "two finite numbers, x and y velocity in CSS px/s",
@@ -141,7 +147,7 @@ fn axis_only(text: &str) -> Option<[f32; 3]> {
             _ => None,
         },
         [x, y, z] => {
-            let v = [x, y, z].map(|n| exact_num::parse_f32(n).ok().filter(|n| n.is_finite()));
+            let v = [x, y, z].map(|n| css_f32(n).filter(|n| n.is_finite()));
             let [Some(x), Some(y), Some(z)] = v else {
                 return None;
             };
@@ -166,8 +172,8 @@ fn split_three(text: &str) -> Option<([&str; 3], usize)> {
     (n > 0).then_some((parts, n))
 }
 
-const TRANSLATE_EXPECTED: &str = "one or two lengths, each px (unitless zero allowed), rem, a percentage of the box, or a calc() of them such as calc(50% - 12px) or calc(1rem - 4px), then an optional z length in px or rem";
-const PRESS_TRANSLATE_EXPECTED: &str = "one or two lengths (x and optional y), each px (unitless zero allowed), rem, a percentage of the box, or a calc() of them";
+const TRANSLATE_EXPECTED: &str = "one or two lengths, each px (unitless zero allowed), rem, a viewport unit (vw, vh, vmin, vmax, svw, svh, lvw, lvh, dvw, dvh), a percentage of the box, or a calc() of them such as calc(50% - 12px), calc(1rem - 4px) or calc(50svh - 25%), then an optional z length in px or rem";
+const PRESS_TRANSLATE_EXPECTED: &str = "one or two lengths (x and optional y), each px (unitless zero allowed), rem, a viewport unit, a percentage of the box, or a calc() of them";
 const TRANSLATE_Z_EXPECTED: &str = "a z length in px or rem, or a calc() of them, after x and y";
 const PRESS_2D_EXPECTED: &str =
     "x and optional y only: a press is a 2D offset; use transitions for 3D motion";
@@ -176,7 +182,7 @@ const PRESS_2D_EXPECTED: &str =
 /// `:active translate` value (CSS Transforms 2 §5.1; LLP 1077 D8; LLP 1061 D7).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Translation {
-    /// x and y lengths (fixed px or root-font-relative `rem` + `px`).
+    /// x and y lengths (fixed px, viewport unit, or root-font-relative `rem` + `px`).
     pub axes: [TranslateLength; 2],
     /// x and y percentages of the border box.
     pub percent: Vec2,
@@ -388,7 +394,30 @@ fn parse_rem_token(token: &str) -> Option<TranslateLength> {
     TranslateLength::rem(0.0, n)
 }
 
-/// One axis of `translate` as its length (px or `rem` + px) and its percentage.
+fn parse_viewport_token(token: &str) -> Option<TranslateLength> {
+    for unit in ViewportUnit::ALL {
+        if unit.is_container() {
+            continue;
+        }
+        let suffix = unit.name();
+        let Some(cut) = token.len().checked_sub(suffix.len()) else {
+            continue;
+        };
+        if cut == 0
+            || !token
+                .get(cut..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(suffix))
+        {
+            continue;
+        }
+        if let Some(n) = super::parse_css_number(&token[..cut]) {
+            return TranslateLength::viewport(unit, n);
+        }
+    }
+    None
+}
+
+/// One axis of `translate` as its length (px, viewport unit, or `rem` + px) and its percentage.
 fn translate_axis(token: &str) -> Option<(TranslateLength, f32)> {
     if let Some(l) = parse_px_fast(token) {
         return Some((TranslateLength::Points(l), 0.0));
@@ -403,13 +432,20 @@ fn translate_axis(token: &str) -> Option<(TranslateLength, f32)> {
     if let Some(r) = parse_rem_token(token) {
         return Some((r, 0.0));
     }
+    if let Some(v) = parse_viewport_token(token) {
+        return Some((v, 0.0));
+    }
     match Dimension::parse_calc(token)? {
         Dimension::Points(l) => Some((TranslateLength::Points(l), 0.0)),
         Dimension::Percent(p) => Some((TranslateLength::Points(0.0), p)),
+        Dimension::Viewport(u, n) => Some((TranslateLength::viewport(u, f64::from(n))?, 0.0)),
         Dimension::Calc(p, l) => Some((TranslateLength::Points(l), p)),
         Dimension::Compare(c) => {
-            let (px, rem, pct) = c.linear_px_rem_percent()?;
-            Some((TranslateLength::rem(px, rem)?, pct))
+            if let Some((px, rem, pct)) = c.linear_px_rem_percent() {
+                return Some((TranslateLength::rem(px, rem)?, pct));
+            }
+            let (unit, vp, pct) = c.linear_viewport_percent()?;
+            Some((TranslateLength::viewport(unit, vp)?, pct))
         }
         _ => None,
     }
@@ -684,23 +720,37 @@ mod tests {
         assert_eq!(pressed.axes, [rem(-4.0, 1.0), rem(0.0, 0.5)]);
         assert_eq!(pressed.percent, v(0.0, 50.0));
         assert_eq!(pressed.z, TranslateLength::Points(0.0));
-        // What linear px + rem + percentage rows cannot hold, multi-byte UTF-8, and z's percentage.
+        // What linear px + rem + percentage or single-viewport + percentage rows cannot hold,
+        // multi-byte UTF-8, and z's percentage or viewport unit.
         for refused in [
-            "calc(10vw)",
+            "calc(10cqw)",
+            "calc(50vh - 12px)",
+            "calc(50vh + 0px)",
             "calc(1rem + 1vw)",
+            "calc(10vw + 20vh)",
+            "min(10vh, 20vw)",
+            "min(10vh, 20px)",
+            "min(calc(10vh + 0px), 20vh)",
             "min(1rem, 20px)",
             "clamp(8px, 1rem, 24px)",
             "max(10px, 50%)",
             "env(safe-area-inset-top)",
             "calc(50% * 50%)",
             "calc(1rem / 0)",
+            "calc(1vh / 0)",
+            "calc(0vh / 0)",
             "1e38rem",
+            "1e39vh",
             "1.rem",
+            "1.vh",
             "rem",
+            "vh",
             "1💡",
             "éé",
             "0 0 éé",
             "1🎉",
+            "0 0 50vh",
+            "0 0 calc(50vh)",
             "0 0 calc(10% + 1px)",
             "0 0 calc(0% + 1rem)",
             "0 0 0 0",
@@ -793,11 +843,15 @@ mod tests {
         // before the translate reader runs; every row reports its own StyleId
         // and translate's diagnostic.
         for text in [
-            "50vw",
-            "50vh",
-            "50vw 0",
-            "0 50vh",
-            "calc(50vh)",
+            "50cqw",
+            "50cqh",
+            "50cqi 0",
+            "calc(50cqw)",
+            "calc(50vh - 12px)",
+            "calc(50vh + 1rem)",
+            "calc(10vw + 20vh)",
+            "calc(50vh + 0px)",
+            "min(10vh, 20vw)",
             "1em",
             "1em 0",
             "1ch",
@@ -968,9 +1022,28 @@ mod tests {
     #[test]
     fn kernel_and_motion_translate_parsers_agree() {
         let envs = [
-            crate::Env::default(),
+            crate::Env {
+                root_font_size: 16.0,
+                viewport_width: 400.0,
+                viewport_height: 200.0,
+                ..crate::Env::default()
+            },
             crate::Env {
                 root_font_size: 24.0,
+                viewport_width: 800.0,
+                viewport_height: 600.0,
+                ..crate::Env::default()
+            },
+            crate::Env {
+                root_font_size: 16.005,
+                viewport_width: 390.0,
+                viewport_height: 844.0,
+                ..crate::Env::default()
+            },
+            crate::Env {
+                root_font_size: 100.0,
+                viewport_width: 0.0,
+                viewport_height: 0.0,
                 ..crate::Env::default()
             },
         ];
@@ -978,6 +1051,22 @@ mod tests {
             "0",
             "10px 20px",
             "1rem 0px",
+            "50vw",
+            "0 50vh",
+            "50svw -25svh",
+            "10lvw 20lvh",
+            "10dvw 20dvh",
+            "10vmin 20vmax",
+            "0vw -0vh",
+            "1rem 50vh",
+            "10% 50vh 2rem",
+            "calc(50svh - 25%) calc(10dvh + 50%)",
+            "calc(0.1vh) calc(50vh * 2)",
+            "calc(10vh - 10vh) calc(10vh - 10vh + 25%)",
+            "min(10vh, 20vh) max(10svw, 20svw)",
+            "clamp(none, 50vh, 20vh) clamp(10vw, 5vw, 20vw)",
+            "calc(10v\\68 + 25%) 0",
+            "calc(50vh",
             "calc(1rem - 4px) 0px",
             "calc(min(1rem, 2rem) - 4px) 0px",
             "min(8px, 16px) max(1rem, 2rem)",
@@ -1015,11 +1104,25 @@ mod tests {
             "1e-400",
             "1.px",
             "1.rem",
+            "1.vh",
             "1💡",
             "éé",
             "0 0 éé",
             "2em",
-            "10vw",
+            "10cqw",
+            "calc(50cqw)",
+            "calc(50vh - 12px)",
+            "calc(50vh + 0px)",
+            "calc(50vh + 1rem)",
+            "calc(10vw + 20vh)",
+            "min(10vh, 20vw)",
+            "min(10vh, 20px)",
+            "min(calc(10vh + 0px), 20vh)",
+            "calc(1vh / 0)",
+            "calc(0vh / 0)",
+            "1e39vh",
+            "0 0 50vh",
+            "0 0 calc(50vh)",
             "min(1rem, 20px)",
             "clamp(8px, 1rem, 24px)",
             "max(10px, 50%)",
@@ -1036,36 +1139,51 @@ mod tests {
         ] {
             let k = translation(text, false).ok();
             for env in &envs {
-                let m = exact_motion::length::translate_with_root_info(
+                let m = exact_motion::length::translate_with_env_info(
                     text,
                     true,
                     Some(f64::from(env.root_font_size)),
+                    Some((
+                        f64::from(env.viewport_width),
+                        f64::from(env.viewport_height),
+                    )),
                 );
                 assert_eq!(
                     k.is_some(),
                     m.is_some(),
-                    "{text:?} @ {}",
-                    env.root_font_size
+                    "{text:?} @ {} ({}x{})",
+                    env.root_font_size,
+                    env.viewport_width,
+                    env.viewport_height
                 );
-                if let (Some(kt), Some((mv, reads_rem))) = (k, m) {
+                if let (Some(kt), Some((mv, flags))) = (k, m) {
                     assert_eq!(
                         mv.x as f32,
                         kt.axes[0].px(env),
-                        "x {text:?} @ {}",
-                        env.root_font_size
+                        "x {text:?} @ {} ({}x{})",
+                        env.root_font_size,
+                        env.viewport_width,
+                        env.viewport_height
                     );
                     assert_eq!(
                         mv.y as f32,
                         kt.axes[1].px(env),
-                        "y {text:?} @ {}",
-                        env.root_font_size
+                        "y {text:?} @ {} ({}x{})",
+                        env.root_font_size,
+                        env.viewport_width,
+                        env.viewport_height
                     );
                     assert_eq!(mv.z as f32, kt.percent.x, "px {text:?}");
                     assert_eq!(mv.w as f32, kt.percent.y, "py {text:?}");
                     assert_eq!(
-                        reads_rem,
+                        flags & exact_motion::length::READS_REM != 0,
                         kt.axes.iter().any(|a| a.reads_rem()),
                         "reads_rem {text:?}"
+                    );
+                    assert_eq!(
+                        flags & exact_motion::length::READS_VIEWPORT != 0,
+                        kt.axes.iter().any(|a| a.reads_viewport()),
+                        "reads_viewport {text:?}"
                     );
                 }
             }

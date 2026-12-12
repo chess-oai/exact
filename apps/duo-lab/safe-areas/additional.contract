@@ -44,15 +44,15 @@ component AdditionalScreen
       scroll id="sa-additional-scroll" flex=1 min-height=0 testId="sa-additional-scroll"
         column padding=16 gap=4
           row gap=8 flex-wrap="wrap"
-            button press=choose("none") aria-pressed=(mode == "none") testId="sa-additional-none"
+            button press=choose("none") buttonStyle=(mode == "none" ? "filled" : "bordered") aria-pressed=(mode == "none") testId="sa-additional-none"
               text "Removed"
-            button press=choose("positive") aria-pressed=(mode == "positive") testId="sa-additional-positive"
+            button press=choose("positive") buttonStyle=(mode == "positive" ? "filled" : "bordered") aria-pressed=(mode == "positive") testId="sa-additional-positive"
               text "+20 bottom"
-            button press=choose("negative") aria-pressed=(mode == "negative") testId="sa-additional-negative"
+            button press=choose("negative") buttonStyle=(mode == "negative" ? "filled" : "bordered") aria-pressed=(mode == "negative") testId="sa-additional-negative"
               text "−20 bottom"
-            button press=choose("route-negative") aria-pressed=(mode == "route-negative") testId="sa-additional-route-negative"
+            button press=choose("route-negative") buttonStyle=(mode == "route-negative" ? "filled" : "bordered") aria-pressed=(mode == "route-negative") testId="sa-additional-route-negative"
               text "Route −20 top"
-            button press=choose("route-positive") aria-pressed=(mode == "route-positive") testId="sa-additional-route-positive"
+            button press=choose("route-positive") buttonStyle=(mode == "route-positive" ? "filled" : "bordered") aria-pressed=(mode == "route-positive") testId="sa-additional-route-positive"
               text "Route +20 top"
           Readout(label="UIKit's safe area for this route", value=insetsSaid(raw), expected="", ok=true, testId="sa-additional-raw")
           Readout(label="The content root's top", value=pt(frameOf(root).y), expected=(native ? pt(routeTopWant) : ""), ok=(native ? near(frameOf(root).y, routeTopWant) and near(topOf(raw), routeTopWant) : true), testId="sa-additional-content")
@@ -62,6 +62,5 @@ component AdditionalScreen
       // exact-accept lower-list-beside-fixed
       column id="sa-additional-box" -exact-safe-area-ignore="container bottom" class=(mode == "positive" ? AddBottom : mode == "negative" ? TakeBottom : none) background-color="-exact-secondary-background" testId="sa-additional-box"
         // The child fills the extended box so it still reaches the reduced band under −20, and ignores any positive addition
-        // exact-accept lower-value-moves-reader
         column id="sa-additional-child" flex=1 -exact-safe-area-ignore="container bottom" padding-top=8 padding-left=16 padding-right=16 padding-bottom="calc(var(--exact-safe-area-inset-bottom) + 8px)" background-color="-exact-tertiary-background" testId="sa-additional-child"
           text "The child pads by the depth it observes"

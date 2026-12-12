@@ -1182,5 +1182,38 @@ final class AgentCheckTapAreaIOSTests: XCTestCase {
         }
         }
     }
+
+    func testScrollGainIncludesHitSlopOfScrollPortCutControl() throws {
+        let slop: [String: Any] = ["hit_slop_top": 4, "hit_slop_bottom": 4]
+        let (_, _, agent) = mounted([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "scroll", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 3, "kind": "view", "handlers": ["press"], "style": slop],
+            ["op": "create", "id": 4, "kind": "view", "handlers": ["press"], "style": slop],
+            ["op": "create", "id": 5, "kind": "view", "handlers": ["press"], "style": slop],
+            ["op": "children", "id": 2, "ids": [3, 4, 5]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 800],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 400, "h": 110],
+            ["op": "content", "id": 2, "w": 400, "h": 400],
+            // 10 pt into box (14 pt with top slop) -> 30 pt scroll gain reaches 44 pt.
+            ["op": "frame", "id": 3, "x": 16, "y": 100, "w": 120, "h": 36],
+            // Only 2 pt of top slop inside the 110 pt port -> 42 pt scroll gain reaches 44 pt.
+            ["op": "frame", "id": 4, "x": 160, "y": 112, "w": 120, "h": 36],
+            // At scroll top 0, top 4 pt slop above port cannot scroll into view -> no vertical gain.
+            ["op": "frame", "id": 5, "x": 16, "y": 0, "w": 120, "h": 36],
+        ])
+        let items = try XCTUnwrap(agent.check([:])["items"] as? [[String: Any]])
+        func item(_ id: Int) throws -> [String: Any] {
+            try XCTUnwrap(items.first { $0["id"] as? Int == id && $0["control"] != nil }, "#\(id)")
+        }
+        XCTAssertEqual(try item(3)["reach"] as? [[Double]], [[16, 96, 136, 110]])
+        XCTAssertEqual(try item(3)["scrollGain"] as? [Double], [0, 30])
+        XCTAssertEqual(try item(4)["reach"] as? [[Double]], [[160, 108, 280, 110]])
+        XCTAssertEqual(try item(4)["scrollGain"] as? [Double], [0, 42])
+        XCTAssertEqual(try item(5)["reach"] as? [[Double]], [[16, 0, 136, 40]])
+        XCTAssertNil(try item(5)["scrollGain"])
+    }
 }
 #endif

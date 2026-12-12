@@ -17,13 +17,7 @@ impl<D: exact_runner::DataSource> crate::host::Host<D> {
         viewport: (f32, f32),
     ) {
         let mut state = std::mem::take(&mut self.scroll_anchors);
-        state.arm(
-            self.kernel(),
-            &self.roots(),
-            offsets,
-            viewport,
-            self.box_transform_enabled(),
-        );
+        state.arm(self.kernel(), &self.roots(), offsets, viewport);
         self.scroll_anchors = state;
     }
 }
@@ -44,7 +38,6 @@ struct Anchor {
     stamp: (u64, u64, u64),
     requested: Option<f64>,
     scroller: Option<(NodeKey, StyleProps)>,
-    box_transform: bool,
 }
 
 impl State {
@@ -54,7 +47,6 @@ impl State {
         roots: &[ViewId],
         offsets: &[(ViewId, (f32, f32))],
         viewport: (f32, f32),
-        box_transform: bool,
     ) {
         let mut armed = std::mem::take(&mut self.anchors);
         self.anchors = offsets
@@ -65,16 +57,7 @@ impl State {
                     .remove(&id)
                     .filter(|a| a.stamp == kernel.layout_stamp())
                     .map(|a| a.positioned);
-                capture(
-                    kernel,
-                    roots,
-                    id,
-                    offset,
-                    viewport,
-                    positioned,
-                    box_transform,
-                )
-                .map(|anchor| (id, anchor))
+                capture(kernel, roots, id, offset, viewport, positioned).map(|anchor| (id, anchor))
             })
             .collect();
     }
@@ -92,16 +75,7 @@ impl State {
                     offset.1 += shift;
                     *self.corrections.entry(id).or_default() += shift;
                 }
-                capture(
-                    kernel,
-                    roots,
-                    id,
-                    offset,
-                    anchor.viewport,
-                    None,
-                    anchor.box_transform,
-                )
-                .map(|next| (id, next))
+                capture(kernel, roots, id, offset, anchor.viewport, None).map(|next| (id, next))
             })
             .collect();
     }
@@ -115,6 +89,18 @@ impl State {
             }
             stays
         });
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.anchors.is_empty()
+    }
+
+    pub(crate) fn has_corrections(&self) -> bool {
+        !self.corrections.is_empty()
+    }
+
+    pub(crate) fn clear_anchors(&mut self) {
+        self.anchors.clear();
     }
 
     pub(crate) fn take(&mut self) -> BTreeMap<ViewId, f32> {
@@ -213,12 +199,7 @@ fn scrolls(node: NodeRef<'_>) -> bool {
 }
 
 // Frames share layout coordinates; transforms compose only below the scrollport.
-fn bounds(
-    kernel: &Kernel,
-    node: NodeRef<'_>,
-    scroller: ViewId,
-    box_transform: bool,
-) -> Option<(f32, f32, f32, f32)> {
+fn bounds(kernel: &Kernel, node: NodeRef<'_>, scroller: ViewId) -> Option<(f32, f32, f32, f32)> {
     let f = node.frame;
     let mut transform = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
     let mut at = Some(node.id);
@@ -226,7 +207,7 @@ fn bounds(
         .filter(|&id| id != scroller)
         .and_then(|id| kernel.node(id))
     {
-        let local = space::mapping(kernel, &n, &Presented::from_node_with(&n, box_transform));
+        let local = space::mapping(kernel, &n, &Presented::from_node(&n));
         transform = space::mul3(&local, &transform);
         at = n.parent;
     }
@@ -238,13 +219,7 @@ fn bounds(
     (bounds.2 > 0. && bounds.3 > 0.).then_some(bounds)
 }
 
-fn select(
-    kernel: &Kernel,
-    nodes: &[ViewId],
-    scroller: ViewId,
-    port: [f32; 4],
-    box_transform: bool,
-) -> Option<NodeKey> {
+fn select(kernel: &Kernel, nodes: &[ViewId], scroller: ViewId, port: [f32; 4]) -> Option<NodeKey> {
     let [x, y, w, h] = port;
     for &id in nodes {
         let Some(node) = kernel.node(id) else {
@@ -253,7 +228,7 @@ fn select(
         if excluded(kernel, node, scroller) {
             continue;
         }
-        let Some((nx, ny, nw, nh)) = bounds(kernel, node, scroller, box_transform) else {
+        let Some((nx, ny, nw, nh)) = bounds(kernel, node, scroller) else {
             continue;
         };
         if nw <= 0. || nh <= 0. || nx >= x + w || ny >= y + h || nx + nw <= x || ny + nh <= y {
@@ -261,7 +236,7 @@ fn select(
         }
         let fully = nx >= x && ny >= y && nx + nw <= x + w && ny + nh <= y + h;
         if !fully && !scrolls(node) {
-            if let Some(child) = select(kernel, &node.children(), scroller, port, box_transform) {
+            if let Some(child) = select(kernel, &node.children(), scroller, port) {
                 return Some(child);
             }
         }
@@ -286,7 +261,6 @@ fn capture(
     offset: (f32, f32),
     viewport: (f32, f32),
     positioned: Option<BTreeMap<NodeKey, bool>>,
-    box_transform: bool,
 ) -> Option<Anchor> {
     if offset.1 <= 0. {
         return None;
@@ -320,9 +294,9 @@ fn capture(
             Some((node.key, node.style.clone())),
         )
     };
-    let key = select(kernel, &nodes, id, port, box_transform)?;
+    let key = select(kernel, &nodes, id, port)?;
     let node = kernel.node_by_key(key)?;
-    let y = bounds(kernel, node, id, box_transform)?.1 - kernel.node(id).map_or(0., |n| n.frame.y);
+    let y = bounds(kernel, node, id)?.1 - kernel.node(id).map_or(0., |n| n.frame.y);
     let mut chain = Vec::new();
     let mut at = Some(node.id);
     while let Some(node) = at.filter(|&n| n != id).and_then(|n| kernel.node(n)) {
@@ -344,7 +318,6 @@ fn capture(
         stamp: kernel.layout_stamp(),
         requested: requested(kernel, id),
         scroller,
-        box_transform,
     })
 }
 
@@ -382,7 +355,7 @@ impl Anchor {
             }
         }
         Some(
-            bounds(kernel, node, scroller, self.box_transform)?.1
+            bounds(kernel, node, scroller)?.1
                 - kernel.node(scroller).map_or(0., |n| n.frame.y)
                 - self.y,
         )
@@ -430,7 +403,6 @@ fn an_anchor_crossing_the_viewer_keeps_its_visible_half() {
         (0., 100.),
         (400., 400.),
         None,
-        p.host().box_transform_enabled(),
     )
     .unwrap();
     assert_eq!(anchor.key, key);
@@ -466,7 +438,6 @@ fn a_rearm_walks_the_scroller_again_only_when_the_stamp_moved() {
             &p.host().roots(),
             &[(port, (0., 100.))],
             (400., 400.),
-            p.host().box_transform_enabled(),
         )
     };
     let mut state = State::default();

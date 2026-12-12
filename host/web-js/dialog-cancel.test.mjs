@@ -448,3 +448,132 @@ chromeTest('a close request made while another commit writes joins that commit a
     many: { ran: 400, followed: 400, open: 0, later: 1, poisoned: false },
   });
 }, 30_000);
+
+// An `id` two live elements carry names the first in tree order, as `getElementById` takes it, and the journal says
+// so, as on the native hosts: for `showModal`, `close`, and a popover command's source. A leaving element is not one.
+chromeTest('a shared id names the first in tree order and the journal says so', async () => {
+  const res = await inRuntime(async () => {
+    const { modalCommand, popoverCommand } = await import('/host/web/navigation/popover.js');
+    const { liveById } = await import('/host/web/navigation/routes.js');
+    document.body.insertAdjacentHTML('beforeend', '<dialog id="edit"></dialog><dialog id="edit"></dialog>'
+      + '<div id="menu" popover></div><div id="menu" popover data-exiting></div><button id="at"></button><button id="at"></button>');
+    const said = [];
+    const say = (line) => said.push(line);
+    modalCommand(liveById('edit'), 'edit', 'showModal', say);
+    const opened = [...document.querySelectorAll('dialog')].map((d) => d.open);
+    modalCommand(liveById('edit'), 'edit', 'close', say);
+    popoverCommand('showPopover', 'menu', 'at', say);
+    return { opened, closed: [...document.querySelectorAll('dialog')].some((d) => d.open), said };
+  });
+  const note = (what) => `${what}: 2 elements have that id; it names the first in tree order`;
+  expect(res).toEqual({
+    opened: [true, false],
+    closed: false,
+    said: [note('showModal "edit"'), note('close "edit"'), note('showPopover source "at"')],
+  });
+}, 30_000);
+
+// A nested commit triggered during `settle()` (e.g. a custom element constructed while `PrepareTasks` prepares a
+// branch) lands its writes, sends and derives in the same commit; a nested refusal or cycle rolls back the whole
+// commit cleanly with no uncaught page errors, and a nested commit during rollback is refused.
+chromeTest('nested commits during settle land writes, roll back on failure, and refuse cycles', async () => {
+  const res = await inRuntime(async () => {
+    const rt = await import('/host/web-js/rt.js');
+    const ev = await import('/host/web-js/events.js');
+    const cmds = await import('/host/web-js/commands.js');
+    const sched = await import('/host/web-js/schedule.js');
+    rt.useCommands({ preventDefault: cmds.preventDefault });
+    sched.ownedTasks();
+    const root = document.querySelector('#exact-root');
+    const pageErrors = [];
+    addEventListener('error', e => pageErrors.push(e.message));
+    const out = {};
+
+    // 1. Custom element in a PrepareTasks branch triggers both focus() and dialog.requestClose() during settle().
+    {
+      const show = rt.sig(false), focused = rt.sig(0), cancelled = rt.sig(0);
+      const summary = rt.memo(() => `${focused()}:${cancelled()}`);
+      const d = document.createElement('dialog'), field = document.createElement('input');
+      d.append(document.createElement('button'), field);
+      root.append(d);
+      d.showModal();
+      ev.on(field, 'focus', () => rt.commit(() => { rt.W(focused, focused() + 1); rt.C('preventDefault', []); }, 'focus'), ev.onFocus);
+      ev.on(d, 'cancel', () => rt.commit(() => { rt.W(cancelled, cancelled() + 1); rt.C('preventDefault', []); }, 'cancel'), ev.onCancel);
+      let trigger = null;
+      customElements.define('x-settle-trigger', class extends HTMLElement {
+        constructor() { super(); trigger?.(); }
+      });
+      const host = document.createElement('div');
+      root.append(host);
+      rt.when(host, show, p => { p.append(document.createElement('x-settle-trigger')); });
+      rt.commit(() => {}, 'mount');
+      trigger = () => { field.focus(); d.requestClose(); };
+      const ok = rt.commit(() => rt.W(show, true), 'open');
+      out.landed = { ok, show: show(), focused: focused(), cancelled: cancelled(), summary: summary(), open: d.open };
+      d.remove(); host.remove();
+    }
+
+    // 2. A nested commit during settle() that throws a Refusal inside dispatchEvent rolls back the outer commit without page errors.
+    {
+      const show = rt.sig(false), outer = rt.sig('before'), nested = rt.sig(0);
+      const d = document.createElement('dialog');
+      root.append(d);
+      d.showModal();
+      ev.on(d, 'cancel', () => rt.commit(() => {
+        rt.W(nested, 1);
+        throw new rt.Refusal('nested cancel failed');
+      }, 'cancel'), ev.onCancel);
+      let arm = false;
+      customElements.define('x-settle-fail', class extends HTMLElement {
+        constructor() { super(); if (arm) { arm = false; d.requestClose(); } }
+      });
+      const host = document.createElement('div');
+      root.append(host);
+      rt.when(host, show, p => { p.append(document.createElement('x-settle-fail')); });
+      rt.commit(() => {}, 'mount');
+      arm = true;
+      const ok = rt.commit(() => { rt.W(outer, 'after'); rt.W(show, true); }, 'outer-fail');
+      out.refused = { ok, outer: outer(), show: show(), nested: nested(), why: rt.refused()?.message };
+      d.remove(); host.remove();
+    }
+
+    // 3. An infinite cycle of nested commits during settle() refuses at the pass bound and rolls back cleanly.
+    {
+      const step = rt.sig(0);
+      const bump = rt.memo(() => {
+        const n = step();
+        if (n > 0) rt.commit(() => rt.W(step, n + 1), 'loop');
+        return n;
+      });
+      rt.commit(() => {}, 'mount');
+      const ok = rt.commit(() => rt.W(step, 1), 'start-loop');
+      out.cycle = { ok, step: step(), bump: bump(), why: rt.refused()?.message, poisoned: rt.Poisoned };
+    }
+
+    // 4. A nested commit attempted during rollback (Restoring) is refused without clobbering the outer refusal.
+    {
+      const gate = rt.sig(0), side = rt.sig(0);
+      let armed = false, rollbackResult = null;
+      rt.memo(() => {
+        const g = gate();
+        if (g === 1) throw new rt.Refusal('outer boom');
+        if (armed && g === 0 && rollbackResult === null) rollbackResult = rt.commit(() => rt.W(side, 99), 'during-restore');
+        return g;
+      });
+      rt.commit(() => {}, 'mount');
+      armed = true;
+      const ok = rt.commit(() => rt.W(gate, 1), 'trigger-rollback');
+      out.restoring = { ok, gate: gate(), side: side(), rollbackResult, why: rt.refused()?.message };
+    }
+
+    out.pageErrors = pageErrors;
+    return out;
+  });
+  expect(res).toEqual({
+    landed: { ok: true, show: true, focused: 1, cancelled: 1, summary: '1:1', open: false },
+    refused: { ok: false, outer: 'before', show: false, nested: 0, why: 'nested cancel failed' },
+    cycle: { ok: false, step: 0, bump: 0, why: 'nested commits did not settle', poisoned: false },
+    restoring: { ok: false, gate: 0, side: 0, rollbackResult: false, why: 'outer boom' },
+    pageErrors: [],
+  });
+}, 30_000);

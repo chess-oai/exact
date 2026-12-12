@@ -5,6 +5,7 @@ import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { engineTests, need } from '../../../scripts/coverage.mjs';
 import { webCompiler } from '../../web-js/module.mjs';
 import { renderedPages } from '../../web-js/rendered-pages.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../../..');
 const wasmDist = process.env.EXACT_WEB_DIST;
@@ -15,16 +16,40 @@ beforeAll(async () => {
   dir = mkdtempSync(resolve(root, 'target/event-records-'));
   const id = wasmDist ? JSON.parse(readFileSync(resolve(wasmDist, 'exact.json'))).app.id : 'test.event-records';
   writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Events', app: { id, name: 'Events' } }));
-  writeFileSync(resolve(dir, 'app.contract'), `component App
+  writeFileSync(resolve(dir, 'app.contract'), `keyframes leave
+  to opacity=0
+
+component App
   state presses = ""
   state pointers = ""
   state menus = ""
+  state left = ""
+  state shownLeft = ""
+  state order = ""
+  state shownF = true
+  state shownA = true
+  state shownP = true
+  state body = ""
   action pressed(e: MouseEvent)
     presses = \`\${presses}\${e.detail}:\${e.pointerType};\`
   action down(e: PointerEvent)
     pointers = \`\${pointers}\${e.pointerType}:\${e.isPrimary ? "yes" : "no"};\`
   action menu(e: PointerEvent)
     menus = \`\${menus}\${e.isPrimary ? "yes" : "no"};\`
+  action leave(e: FocusEvent)
+    left = \`\${left}\${e.within ? "in" : "out"};\`
+  action shownLeave(e: FocusEvent)
+    shownLeft = \`\${shownLeft}\${e.within ? "in" : "out"};\`
+  action heard(who: string, e: FocusEvent)
+    order = \`\${order}\${who}:\${e.within ? "in" : "out"};\`
+  action dropF(e: FocusEvent)
+    shownF = false
+  action dropA
+    shownA = false
+  action dropP(key: string)
+    shownP = false
+  action edit(value: string)
+    body = value
   view
     column
       button "Press" testId="button" press=pressed contextmenu=menu touch-action="manipulation"
@@ -39,6 +64,40 @@ beforeAll(async () => {
       text presses testId="presses"
       text pointers testId="pointers"
       text menus testId="menus"
+      column focusout=leave
+        input testId="field"
+        button "Inside" testId="inside"
+        box portal="shown"
+          button "Moved" testId="moved"
+      button "Outside" testId="outside"
+      box id="shown" focusout=shownLeave
+      text left testId="left"
+      text shownLeft testId="shown-left"
+      column focusout=heard("w1")
+        if shownF
+          input testId="f1" focusout=dropF
+        input testId="after1"
+      column focusin=heard("w2")
+        if shownA
+          column -exact-exit-animation="leave 10s linear both"
+            input testId="a2" blur=dropA
+        input testId="b2"
+      column focusout=heard("w3")
+        if shownP
+          column portal="shown3"
+            input testId="p3" key=dropP
+      column id="shown3" focusout=heard("shown3")
+      column id="far"
+      column id="B" focusout=heard("B") portal="X"
+        column id="A" focusout=heard("A") portal="far"
+          column portal="B"
+            input testId="t4"
+      column id="X" portal="A"
+      column focusin=heard("w5") focusout=heard("w5")
+        input testId="s5"
+        textarea testId="md5" value=body input=edit markup="markdown" portal="shown5"
+      column id="shown5" focusin=heard("shown5") focusout=heard("shown5")
+      text order testId="order"
 `);
   const dist = resolve(dir, 'dist');
   const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', 'event-records', '--out', dist], {
@@ -114,6 +173,76 @@ for (const [engine, wasm] of [['chromium', false], ['firefox', false], ['webkit'
       });
       await page.getByTestId('a').click();
       await heard('pointers', 'touch:yes;touch:no;touch:no;mouse:yes;');
+    } finally { await browser.close(); }
+  }, 30_000);
+  // #2782: a wrapper's `focusout` tells a move inside it from one out of it with no `id` on either side. A `portal`
+  // element shown elsewhere is inside the wrapper that declares it, whose handlers hear its focus while those of the
+  // box that shows it do not (LLP 1013.002 D1). A page's `<form>` whose controls shadow `parentNode` and the expandos
+  // the walk reads is outside it.
+  check(`${engine} ${wasm ? 'wasm' : 'JS'} FocusEvent.within answers for each listener`, async () => {
+    const browser = await suiteBrowser(engine);
+    try {
+      const page = await browser.newPage();
+      await page.goto(new URL('?agent', (wasm ? wasmServer : jsServer).url).href);
+      if (wasm) {
+        await page.waitForFunction(() => globalThis.exact?.reload && document.getElementById('exact-root')?.dataset.bootMs != null);
+        await page.evaluate(async () => {
+          await exact.ready;
+          await exact.reload(new Uint8Array(await (await fetch('/event-records.plan')).arrayBuffer()), true);
+        });
+      }
+      await page.waitForFunction(() => document.getElementById('shown')?.contains(document.querySelector('[data-testid="moved"]')));
+      await page.evaluate(() => {
+        const form = document.createElement('form');
+        form.innerHTML = '<input id="parentNode"><input name="$portal"><input name="exactPortalParent"><input name="dataset">';
+        document.body.append(form);
+      });
+      for (const step of ['field', 'inside', 'outside', 'field', 'blur', 'field', 'moved', 'outside', 'field', 'form']) {
+        await page.evaluate(id => id === 'blur' ? document.activeElement.blur()
+          : id === 'form' ? document.getElementById('parentNode').focus()
+          : document.querySelector(`[data-testid="${id}"]`).focus(), step);
+      }
+      await page.waitForFunction(() => document.querySelector('[data-testid="left"]')?.textContent.split(';').length > 6, null, { timeout: 5000 });
+      expect(await page.getByTestId('left').textContent()).toBe('in;out;out;in;out;out;');
+      expect(await page.getByTestId('shown-left').textContent()).toBe('');
+    } finally { await browser.close(); }
+  }, 30_000);
+  // #2782: the handlers on a focus event's declaration path hear it once each, in that order, with `within` read as
+  // each runs (LLP 1013.002 D1). The path is read before a handler can change the tree, so a field whose `focusout`
+  // removes it still reaches its wrapper; a field a `blur` removes, though an exit keeps it on the page, is inside
+  // nothing; nested movers hear in declaration order; a Markdown editor is moved in its field's place.
+  check(`${engine} ${wasm ? 'wasm' : 'JS'} focus events go up their declaration path in order`, async () => {
+    const browser = await suiteBrowser(engine);
+    try {
+      const page = await browser.newPage();
+      await page.goto(new URL('?agent', (wasm ? wasmServer : jsServer).url).href);
+      if (wasm) {
+        await page.waitForFunction(() => globalThis.exact?.reload && document.getElementById('exact-root')?.dataset.bootMs != null);
+        await page.evaluate(async () => {
+          await exact.ready;
+          await exact.reload(new Uint8Array(await (await fetch('/event-records.plan')).arrayBuffer()), true);
+        });
+      }
+      await page.waitForFunction(() => document.getElementById('shown5')?.querySelector('.exact-markdown-editor'));
+      const order = page.getByTestId('order');
+      const heard = async (steps, expected) => {
+        const before = await order.textContent();
+        for (const step of steps) {
+          if (step === 'key') await page.keyboard.press('x');
+          else await page.evaluate(id => (id === 'editor' ? document.querySelector('.exact-markdown-editor')
+            : document.querySelector(`[data-testid="${id}"]`)).focus(), step);
+        }
+        await page.waitForFunction(length => document.querySelector('[data-testid="order"]').textContent.length >= length,
+          before.length + expected.length, { timeout: 5000 });
+        expect((await order.textContent()).slice(before.length)).toBe(expected);
+      };
+      await heard(['f1', 'after1'], 'w1:in;');
+      await heard(['a2', 'b2'], 'w1:out;w2:out;w2:out;');
+      // Chromium fires `focusout` as it removes the focused element; Firefox fires none.
+      await heard(['p3', 'key'], engine === 'chromium' ? 'w3:out;' : '');
+      await heard(['t4', 'outside'], 'A:out;B:out;');
+      await heard(['s5', 'editor', 'outside'], 'w5:out;w5:in;w5:in;w5:out;');
+      expect(await page.evaluate(() => document.getElementById('shown5').querySelectorAll('textarea').length)).toBe(0);
     } finally { await browser.close(); }
   }, 30_000);
 }

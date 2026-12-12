@@ -64,9 +64,9 @@ pub fn runtime_kept(plan: &Plan) -> bool {
         source.starts_with("exact") && !WAITS.contains(&source)
     });
     let mut shortcut_cap = false;
-    plan.each_code(&mut |body| {
+    plan.each_shared(&mut |body| {
         shortcut_cap = shortcut_cap
-            || crate::vm::instructions(plan.read_code(plan.code(body)).0)
+            || crate::vm::instructions(plan.read_code(plan.shared(body)).0)
                 .flatten()
                 .any(|i| i.op == Opcode::Call && i.args[0] == Stdlib::FormatShortcut as u64);
     });

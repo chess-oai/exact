@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 mod receipt_schema;
 
 pub(crate) const RELEASE_TAG: &str = "hermes-vanilla-d412d3bd8512-v7";
-const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/expo/ibex/releases/download";
+const DEFAULT_RELEASE_BASE_URL: &str = "https://github.com/expo/ibex2/releases/download";
 pub(crate) const CACHE_ARCHIVE: &str = ".hermes-lean-sys-bundle.tar.gz";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -560,9 +560,10 @@ fn install_layout(root: PathBuf, target: &str, origin: InstallOrigin) -> Install
     } else {
         ("libhermesvm_a.a", "libhermesvmlean_a.a")
     };
-    let bundled_icu = target.ends_with("-unknown-linux-gnu") || target.ends_with("-linux-android");
+    let bundled_icu =
+        target.ends_with("-unknown-linux-gnu") || receipt_schema::is_android_target(target);
     let intl_data = target.ends_with("-unknown-linux-gnu")
-        || (target.ends_with("-linux-android")
+        || (receipt_schema::is_android_target(target)
             && read_regular_file(&root.join("hermes-input-receipt.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
@@ -776,7 +777,7 @@ fn validate_bundle_files(layout: &InstallLayout) -> Result<(), String> {
         verify(&icu.trimmed_filter_path, &icu.trimmed_filter_digest)?;
         verify(&icu.en_filter_path, &icu.en_filter_digest)?;
     }
-    if layout.target.ends_with("-linux-android") {
+    if receipt_schema::is_android_target(&layout.target) {
         for name in [
             "libjsi.a",
             "libboost_context.a",
@@ -896,7 +897,7 @@ fn validate_receipt(
     let receipt_path = layout.root.join("hermes-input-receipt.json");
     let Some(receipt) = read_receipt_claims(layout)? else {
         if layout.target.ends_with("-unknown-linux-gnu")
-            || layout.target.ends_with("-linux-android")
+            || receipt_schema::is_android_target(&layout.target)
         {
             return Err(format!(
                 "Hermes install {} has no canonical receipt binding its ICU code and base/English-Intl/full data archives",
@@ -2923,7 +2924,11 @@ mod internal_tests {
 
     #[test]
     fn android_receipt_selects_intl_and_authenticates_english_data() {
-        for target in ["aarch64-linux-android", "x86_64-linux-android"] {
+        for target in [
+            "aarch64-linux-android",
+            "x86_64-linux-android",
+            "armv7-linux-androideabi",
+        ] {
             check_android_intl_receipt(target);
         }
     }
@@ -3063,7 +3068,11 @@ mod internal_tests {
 
     #[test]
     fn android_published_bundle_needs_no_intl_data() {
-        for target in ["aarch64-linux-android", "x86_64-linux-android"] {
+        for target in [
+            "aarch64-linux-android",
+            "x86_64-linux-android",
+            "armv7-linux-androideabi",
+        ] {
             check_android_base_receipt(target);
         }
     }

@@ -25,6 +25,8 @@ pub(super) struct State {
     // Edge scrolling starts with the first drag sample after the row lifts.
     point: Option<(f32, f32)>,
     edge_clock: Option<f64>,
+    sample_ms: Option<f64>,
+    velocity_ms: Option<f64>,
 }
 impl<D: DataSource> Presenter<D> {
     pub(super) fn cancel_reorder(&mut self, id: &str) -> Result<(), String> {
@@ -140,6 +142,11 @@ impl<D: DataSource> Presenter<D> {
         let keep =
             matches!(candidate,Some(Candidate::Arrange(b)) if b.wrapper == old.binding.wrapper);
         if keep {
+            let list = self
+                .host
+                .kernel()
+                .node_by_key(old.binding.list)
+                .map(|n| n.id);
             if let Some(id) = self
                 .host
                 .kernel()
@@ -147,7 +154,11 @@ impl<D: DataSource> Presenter<D> {
                 .map(|n| n.id)
             {
                 self.set_collection_interaction(Some(id));
-                if let Some(e) = self.refine_collections() {
+                let refined = match list {
+                    Some(list) => self.refine_collection(list),
+                    None => self.refine_collections(),
+                };
+                if let Some(e) = refined {
                     return Err(e);
                 }
             }
@@ -166,7 +177,11 @@ impl<D: DataSource> Presenter<D> {
             return Ok(None);
         };
         self.set_collection_interaction(Some(pin));
-        if let Some(e) = self.refine_collections() {
+        let refined = match self.host.kernel().node_by_key(binding.list).map(|n| n.id) {
+            Some(list) => self.refine_collection(list),
+            None => self.refine_collections(),
+        };
+        if let Some(e) = refined {
             return Err(e);
         }
         let Some(mapping) = self.arrange_mapping(binding) else {
@@ -193,26 +208,36 @@ impl<D: DataSource> Presenter<D> {
             phase: Phase::Active,
             point: None,
             edge_clock: None,
+            sample_ms: None,
+            velocity_ms: None,
         });
         self.brush.lift.arrange = Some((binding.list, binding.wrapper));
-        let mut velocity = VelocityTracker::new();
-        let base = self.arrange_base(binding.wrapper).unwrap();
-        velocity.push(
-            now / 1000.,
-            Value {
-                x: base.x + primary.value.x,
-                y: base.y + primary.value.y,
-                ..Value::ZERO
-            },
-        );
         self.dirty = true;
         Ok(Some(Hold {
             primary: Some(primary),
-            velocity,
+            velocity: VelocityTracker::new(),
             kind: HeldKind::Arrange(token),
             sampled: None,
             lifting: false,
         }))
+    }
+    pub(super) fn seed_arrange_velocity(&mut self, held: &mut Hold, event_ms: f64) {
+        let Some(wrapper) = self.arrange.as_ref().map(|s| s.binding.wrapper) else {
+            return;
+        };
+        let Some(base) = self.arrange_base(wrapper) else {
+            return;
+        };
+        let primary = held.motion();
+        let visual = Value {
+            x: base.x + primary.value.x,
+            y: base.y + primary.value.y,
+            ..Value::ZERO
+        };
+        held.sample(event_ms, visual, visual);
+        if let Some(s) = self.arrange.as_mut() {
+            s.velocity_ms = held.sampled.map(|(at, _)| at);
+        }
     }
     pub(super) fn move_arrange(
         &mut self,
@@ -222,13 +247,13 @@ impl<D: DataSource> Presenter<D> {
         now: f64,
         event_ms: f64,
     ) -> Result<bool, String> {
-        let accepted = self.sample_arrange(held, dy, point, now)?;
+        let accepted = self.sample_arrange_at(held, dy, point, now, event_ms)?;
         // The page's edge scroll runs on animation frames. A live move's frames
         // are `tick`'s; an agent drag's moves carry their own times while the
         // runner's clock stands and no frame runs, so each stands for the
         // frames the page runs between two of the driver's events.
         if event_ms > now && self.step_arrange(event_ms) {
-            return self.sample_arrange(held, dy, point, now);
+            return self.sample_arrange_at(held, dy, point, now, event_ms);
         }
         // Out of the band, the edge's clock stops, as the page's pump does at
         // its next frame: coming back starts it again.
@@ -245,6 +270,21 @@ impl<D: DataSource> Presenter<D> {
         dy: f64,
         point: (f32, f32),
         now: f64,
+    ) -> Result<bool, String> {
+        let event_ms = self
+            .arrange
+            .as_mut()
+            .and_then(|s| s.sample_ms.take())
+            .unwrap_or(now);
+        self.sample_arrange_at(held, dy, point, now, event_ms)
+    }
+    fn sample_arrange_at(
+        &mut self,
+        held: &mut Hold,
+        dy: f64,
+        point: (f32, f32),
+        now: f64,
+        event_ms: f64,
     ) -> Result<bool, String> {
         let HeldKind::Arrange(token) = held.kind else {
             unreachable!()
@@ -270,8 +310,7 @@ impl<D: DataSource> Presenter<D> {
         // A hold seek may advance a concurrent Height curve. Refine actual layout
         // before certifying this point, and never discard the other dirty properties.
         self.clamp_scroll();
-        self.queue_collections();
-        if let Some(e) = self.refine_collections() {
+        if let Some(e) = self.refine_collection(list) {
             return Err(e);
         }
         if !self.arrange_live(token) {
@@ -283,8 +322,9 @@ impl<D: DataSource> Presenter<D> {
             y: base.y + value.y,
             ..Value::ZERO
         };
-        held.velocity.push(now / 1000., visual);
+        held.sample(event_ms, visual, visual);
         let s = self.arrange.as_mut().unwrap();
+        s.velocity_ms = held.sampled.map(|(at, _)| at);
         s.point = Some(point);
         let port = s.mapping.port;
         let g = self.host.runner().reorder_geometry(b.list).unwrap();
@@ -316,8 +356,13 @@ impl<D: DataSource> Presenter<D> {
         } else {
             self.host.now()
         };
+        let sample_ms = self
+            .arrange
+            .as_ref()
+            .and_then(|s| s.velocity_ms)
+            .unwrap_or(now);
         let velocity = if let Some(tracker) = drop_velocity.filter(|_| live) {
-            tracker.estimate(now / 1000.)
+            tracker.estimate(sample_ms / 1000.)
         } else {
             Value::ZERO
         };
@@ -438,6 +483,9 @@ impl<D: DataSource> Presenter<D> {
         self.host
             .motion_due_ms()
             .is_some_and(|due| due <= self.host.now())
+            || self
+                .lowered_svg_hover_due_ms()
+                .is_some_and(|due| due <= self.live_time().unwrap_or_else(|| self.host.now()))
             || self.host.canvas_wants_frame()
             || self.wants_frames()
             || self.arrange_edge().is_some()
@@ -486,6 +534,10 @@ impl<D: DataSource> Presenter<D> {
         self.tick_group(now);
         if !self.step_arrange(now) {
             return;
+        }
+        let sample_ms = self.contact_event_ms(Some(now)).unwrap_or(now);
+        if let Some(s) = self.arrange.as_mut() {
+            s.sample_ms = Some(sample_ms);
         }
         if let Err(e) = self.resample_arrange(now) {
             self.host.log(e);
@@ -550,3 +602,83 @@ impl<D: DataSource> Presenter<D> {
 #[cfg(test)]
 #[path = "arrange_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "arrange_mouse_tests.rs"]
+mod mouse_tests;
+
+#[cfg(test)]
+mod velocity_tests {
+    use super::*;
+    use exact_motion::Property;
+    use exact_runner::{DataError, Value as AppValue};
+
+    struct Rows(Vec<AppValue>);
+    impl DataSource for Rows {
+        fn query(&mut self, _: &str, _: &[AppValue]) -> Result<AppValue, DataError> {
+            Ok(AppValue::list(self.0.clone()))
+        }
+    }
+
+    #[test]
+    fn arrange_drop_velocity_follows_event_time_under_a_still_clock() {
+        let source = r##"component App
+  state count = 0
+  resource items = rows() as shape string[]
+  action drop(item: string, before: option<string>)
+    count = count + 1
+  view
+    column width="100%" height="100%"
+      list id="items" testId="list" width=240 height=320 virtualized=true reorderdrop=drop
+        for id in items key=id
+          box height=40 padding-left=0 padding-right=0 testId=`row-${id}`
+            box height=40 width="100%" reorderFor="items" testId=`grip-${id}`
+"##;
+        let run = |hold_before_lift: bool| -> f64 {
+            let (mut p, error) = Presenter::boot_with(
+                &crate::test_plan(source),
+                Rows((0..10).map(|i| AppValue::str(&i.to_string())).collect()),
+                (320., 360.),
+                1.,
+                PathBuf::new(),
+                PainterChoice::Cpu,
+            )
+            .unwrap();
+            assert!(error.is_none(), "{error:?}");
+            for _ in 0..3 {
+                p.frame();
+            }
+            let grip = p.host().kernel().find_by_test_id("grip-0")[0];
+            let grip_id = p.host().kernel().node_by_key(grip).unwrap().id;
+            let rect = p.rect_of(grip_id).unwrap();
+            let (x, y) = (rect.0 + rect.2 / 2., rect.1 + rect.3 / 2.);
+            let wrapper = p
+                .host()
+                .runner()
+                .reorder_binding(grip)
+                .expect("reorder binding")
+                .wrapper;
+            // Drag briskly downward with advancing event times while the driver clock stays at 0 ms.
+            p.pointer_down_at(x, y, 0., 0.).unwrap();
+            assert!(p.pointer_move_at(x, y + 10., 0., 16.).unwrap());
+            assert!(p.pointer_move_at(x, y + 34., 0., 32.).unwrap());
+            assert!(p.pointer_move_at(x, y + 58., 0., 48.).unwrap());
+            assert!(p.pointer_move_at(x, y + 82., 0., 64.).unwrap());
+            let lift_ms = if hold_before_lift { 300. } else { 64. };
+            assert!(p.pointer_up_at(x, y + 82., 0., lift_ms).unwrap());
+            assert_eq!(p.host().now(), 0., "driver clock stayed still");
+            p.advance(16.);
+            p.host()
+                .engine()
+                .value(motion_node(wrapper), Property::Translate)
+                .expect("settling spring value")
+                .y
+        };
+        let brisk = run(false);
+        let still = run(true);
+        assert!(
+            brisk > still + 5.,
+            "brisk downward drag under a still driver clock must carry positive drop velocity (brisk={brisk}, still={still})"
+        );
+    }
+}

@@ -1,4 +1,4 @@
-//! Inline atoms' declarations and a Markdown node's `atoms` and `atomFaces`
+//! Inline atoms' declarations and a node's `atoms` and `atomFaces`
 //! (LLP 1045.000 D3): the forms and paint as compiled tables, the faces as
 //! a typed record list.
 use super::*;
@@ -14,29 +14,47 @@ pub(crate) struct Declared {
     paint: Vec<(&'static str, Vec<Value>)>,
 }
 
-/// Refuse `atoms` and `atomFaces` except on a `text` or `textarea` with a
-/// literal `markup="markdown"` (`lower-atom-field`).
-pub(super) fn check_field(tag: &str, attrs: &[Attr]) -> Result<(), LowerError> {
+/// Atoms decorate the source of a reader or editor.
+pub(super) fn check_field(tag: &str, attrs: &[Attr], profile: Profile) -> Result<(), LowerError> {
     let Some(atom) = attrs
         .iter()
-        .find(|a| a.name == "atoms" || a.name == "atomFaces")
+        .find(|a| matches!(a.name.as_str(), "atoms" | "atomFaces" | "atompress"))
     else {
         return Ok(());
     };
-    let markdown = attrs.iter().any(|a| {
-        a.name == "markup" && matches!(&a.value, Expr::Str(word, _) if word == "markdown")
-    });
-    if !matches!(tag, "text" | "textarea") || !markdown {
-        return err(
-            "lower-atom-field",
-            format!(
-                "`{}` belongs on a `text` or `textarea` with `markup=\"markdown\"`: an atom is a span of Markdown source (LLP 1045.000)",
-                atom.name
-            ),
-            atom.span,
-        );
+    let refuse = |message| err("lower-atom-field", message, atom.span);
+    if !matches!(tag, "text" | "textarea") {
+        return refuse(format!(
+            "`{}` belongs on a `text` or `textarea` with inline atoms",
+            atom.name
+        ));
     }
-    Ok(())
+    if let Some(markup) = attrs.iter().rev().find(|a| a.name == "markup") {
+        match &markup.value {
+            Expr::Str(word, _) if word == "markdown" => return Ok(()),
+            Expr::Str(word, _) if word == "none" => {}
+            _ => {
+                return refuse(format!(
+                    "`{}` takes literal `markup=\"markdown\"` or `markup=\"none\"`",
+                    atom.name
+                ))
+            }
+        }
+    }
+    if !attrs.iter().any(|a| a.name == "atoms") {
+        return refuse(format!(
+            "`{}` requires `atoms` on a plain `{tag}`",
+            atom.name
+        ));
+    }
+    let host = match profile {
+        Profile::Web => return Ok(()),
+        Profile::Terminal => "the terminal",
+        Profile::Watch => "watchOS",
+    };
+    refuse(format!(
+        "`atoms` without `markup=\"markdown\"` is unavailable on {host}"
+    ))
 }
 
 /// A URL scheme with its colon, by RFC 3986 §3.1.
@@ -105,14 +123,23 @@ impl Lowerer<'_> {
                         row.insert(attr.name.clone(), json!(value));
                     }
                     "role" => match text {
-                        Some(role @ ("button" | "link")) => {
+                        Some(role @ ("button" | "link" | "none")) => {
                             row.insert("role".into(), json!(role));
+                        }
+                        Some("text") => {
+                            return err(
+                                "lower-atom-style",
+                                format!(
+                                    "`atom {name}`'s `role` is `button` (the default), `link` or `none`; `text` is not a WAI-ARIA role — use `role=\"none\"` for a token that only shows"
+                                ),
+                                attr.span,
+                            )
                         }
                         _ => {
                             return err(
                                 "lower-atom-style",
                                 format!(
-                                    "`atom {name}`'s `role` is `button` (the default) or `link`"
+                                    "`atom {name}`'s `role` is `button` (the default), `link` or `none`"
                                 ),
                                 attr.span,
                             )

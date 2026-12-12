@@ -1,6 +1,6 @@
 //! `t("key", name=value)` against the app's strings tables (LLP 1060 D2).
 
-use super::{err, infer, Ref, Scope, Shapes, Ty, TypeError};
+use super::{err, err_if_unknown, infer, Ref, Scope, Shapes, Ty, TypeError};
 use contract_syntax::{Expr, Span};
 use std::collections::BTreeMap;
 
@@ -104,7 +104,8 @@ pub(crate) fn check_call(
         }
         let t = infer(value, scope, shapes)?;
         if !t.is_string() && !matches!(t, Ty::Number | Ty::Bool) {
-            return err(
+            return err_if_unknown(
+                &t,
                 "type-strings-argument",
                 format!("`{name}` fills in text, so it is a number, string, or bool, not `{t}`"),
                 value.span(),

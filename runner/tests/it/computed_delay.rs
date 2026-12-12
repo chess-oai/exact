@@ -645,13 +645,12 @@ component ByDerive
     }
 }
 
-/// Capture pruning applies per enclosing component instance: changing a dead
-/// sibling `if false` subtree from `after(250, hit)` to `after(200 + 50, hit)`
-/// does not alter an unrelated `slot` component's handler, while a `slot`
-/// instance (or nested slot forwarder) whose rendered fill actually encloses a
-/// computed-delay task omits unread trapping props.
+/// A lifted action takes only the props it reads, whatever its instance
+/// encloses: an unread trapping prop refuses no press, under a literal or a
+/// computed delay, through a `slot` component and a nested slot forwarder
+/// (expo/exact#3935).
 #[test]
-fn slot_capture_pruning_tracks_enclosing_instances_only() {
+fn an_unread_trapping_prop_refuses_no_press() {
     let make = |delay: &str| {
         format!(
             r#"component App
@@ -725,23 +724,18 @@ component Retry
         r.dispatch(view, exact_runner::Event::Press)
     };
 
-    // Unrelated `Panel` and `Outer`/`Inner` instances fail identically under both
-    // literal and computed delays when `bad == true`.
-    let mut lit = boot(&make("250"));
-    assert!(press_id(&mut lit, "plain").is_err());
-    assert!(press_id(&mut lit, "outer-plain").is_err());
-    assert!(press_id(&mut lit, "inner-outer-plain").is_err());
-    assert_eq!(lit.slot("count"), Some(&Value::Number(0.0)));
-
-    let mut comp = boot(&make("200 + 50"));
-    assert!(press_id(&mut comp, "plain").is_err());
-    assert!(press_id(&mut comp, "outer-plain").is_err());
-    assert!(press_id(&mut comp, "inner-outer-plain").is_err());
-    assert_eq!(comp.slot("count"), Some(&Value::Number(0.0)));
-
-    // Instances whose rendered slot fill encloses `Retry` prune unread `unused`.
-    press_id(&mut comp, "enclosing").unwrap();
-    press_id(&mut comp, "outer-enclosing").unwrap();
-    press_id(&mut comp, "inner-outer-enclosing").unwrap();
-    assert_eq!(comp.slot("count"), Some(&Value::Number(3.0)));
+    for delay in ["250", "200 + 50"] {
+        let mut r = boot(&make(delay));
+        for id in [
+            "plain",
+            "outer-plain",
+            "inner-outer-plain",
+            "enclosing",
+            "outer-enclosing",
+            "inner-outer-enclosing",
+        ] {
+            press_id(&mut r, id).unwrap_or_else(|e| panic!("{delay}: {id}: {e:?}"));
+        }
+        assert_eq!(r.slot("count"), Some(&Value::Number(6.0)), "{delay}");
+    }
 }

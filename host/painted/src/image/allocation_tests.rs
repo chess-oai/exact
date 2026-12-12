@@ -289,3 +289,57 @@ fn measured_pure_rust_decoder_capacity_stays_under_reserved_peak() {
         );
     }
 }
+
+/// Regression for #3222 review: a 4000x3000 baseline JPEG (279,392 encoded bytes)
+/// must not sum phase-1 decoder scratch with phase-2 resampling scratch and blow
+/// a 1440x900 viewport's 41,472,000-byte budget, and real decoding must stay
+/// under the reserved peak.
+#[cfg(not(any(windows, target_os = "android")))]
+#[test]
+fn pure_baseline_jpeg_4000x3000_fits_1440x900_viewport_budget_and_stays_under_reservation() {
+    use super::{
+        jpeg_decode::pure,
+        png_decode::{inspect, pure_platform_scratch, DecodePlan, Header, PlatformFormat},
+    };
+    use std::io::Cursor;
+
+    let budget = 1440u64 * 900 * 4 * 8;
+    let synthetic = Header::platform_format(
+        exact_raster::Metadata {
+            natural: exact_raster::PixelSize {
+                width: 4000,
+                height: 3000,
+            },
+            encoded_bytes: 279_392,
+            header_bytes: 64,
+        },
+        PlatformFormat::Jpeg,
+    );
+    let min_peak = pure_platform_scratch(synthetic, (1, 1)).unwrap() + 4;
+    let thumb_peak = pure_platform_scratch(synthetic, (64, 48)).unwrap() + 64 * 48 * 4;
+    assert!(
+        min_peak <= budget && thumb_peak <= budget,
+        "4000x3000 baseline JPEG must fit 1440x900 budget ({budget}): min={min_peak} thumb={thumb_peak}"
+    );
+
+    let mut big = Vec::new();
+    jpeg_encoder::Encoder::new(&mut big, 80)
+        .encode(
+            &vec![140u8; 4000 * 3000 * 3],
+            4000,
+            3000,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .unwrap();
+    let header = inspect(&mut Cursor::new(&big), big.len() as u64).unwrap();
+    let plan = DecodePlan::new(header, (64, 48)).unwrap();
+    let reserved_peak = pure_platform_scratch(header, (64, 48)).unwrap() + plan.output_bytes();
+    let (succeeded, peak, remaining) =
+        measure_allocations(|| pure::decode(Cursor::new(&big), &plan, || false).is_ok());
+    assert!(succeeded);
+    assert_eq!(remaining, 0);
+    assert!(
+        peak as u64 <= reserved_peak,
+        "4000x3000 baseline JPEG measured peak {peak} > reserved {reserved_peak}"
+    );
+}

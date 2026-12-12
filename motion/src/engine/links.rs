@@ -12,6 +12,7 @@ use crate::animation::Animations;
 use crate::clip::ClipValue;
 use crate::filter::FilterValue;
 use crate::path::PathValue;
+use crate::transform::TransformValue;
 
 /// An entry point's answer.
 type Answer<T> = Result<T, EngineError>;
@@ -52,6 +53,8 @@ pub struct EngineLinks {
     pub(super) observe_filter: fn(&mut Engine, u64, Option<FilterValue>, bool),
     pub(super) observe_clip: fn(&mut Engine, u64, Option<ClipValue>, bool),
     pub(super) presented_clip: fn(&Engine, u64) -> Option<ClipValue>,
+    pub(super) observe_transform: fn(&mut Engine, u64, Option<TransformValue>, bool),
+    pub(super) presented_transform: fn(&Engine, u64) -> Option<TransformValue>,
     pub(super) begin_transform_hold: BeginTransformHold,
     pub(super) update_transform_hold:
         fn(&mut Engine, TransformHold, f64, f64, [Value; 2]) -> Answer<bool>,
@@ -89,6 +92,8 @@ impl EngineLinks {
         observe_filter: Engine::observe_filter_full,
         observe_clip: Engine::observe_clip_full,
         presented_clip: Engine::presented_clip_full,
+        observe_transform: Engine::observe_transform_full,
+        presented_transform: Engine::presented_transform_full,
         begin_transform_hold: Engine::begin_transform_hold_full,
         update_transform_hold: Engine::update_transform_hold_full,
         begin_hold: Engine::begin_hold_full,
@@ -127,6 +132,8 @@ impl EngineLinks {
         observe_filter: |_, _, _, _| {},
         observe_clip: |_, _, _, _| {},
         presented_clip: |_, _| None,
+        observe_transform: |_, _, _, _| {},
+        presented_transform: |_, _| None,
         begin_transform_hold: |_, _, _, _, _| Ok(None),
         update_transform_hold: |_, _, _, _, _| Ok(false),
         begin_hold: |_, _, _, _, _| Ok(None),
@@ -156,7 +163,6 @@ impl Engine {
             unpresentable: Default::default(),
             carried: Default::default(),
             pending: Default::default(),
-            unshown: Default::default(),
             transitions: Default::default(),
             slots: Default::default(),
             running: Default::default(),
@@ -166,7 +172,7 @@ impl Engine {
             animating: Default::default(),
             replaced: Default::default(),
             newly_clocked: Default::default(),
-            lowered: Default::default(),
+            lowered: [false; Property::SLOTS],
             forced: Default::default(),
             held: Default::default(),
             held_clamps: Default::default(),
@@ -178,6 +184,8 @@ impl Engine {
             paths: Default::default(),
             filters: Default::default(),
             clips: Default::default(),
+            transforms: Default::default(),
+            box_sizes: Default::default(),
             picture_hold: false,
             links,
         }

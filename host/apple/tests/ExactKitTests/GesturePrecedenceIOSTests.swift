@@ -291,9 +291,13 @@ final class GesturePrecedenceIOSTests: XCTestCase {
         XCTAssertEqual(pan.maximumNumberOfTouches, 2)
         XCTAssertTrue(pan.view === window && pinch.view === window,
                       "both are on the handle's window: the pan on \(String(describing: pan.view)), the pinch on \(String(describing: pinch.view))")
-        XCTAssertTrue(handle.gestureRecognizer(pan, shouldRecognizeSimultaneouslyWith: pinch), "the pan with the pinch")
-        XCTAssertTrue(handle.gestureRecognizer(pinch, shouldRecognizeSimultaneouslyWith: pan), "the pinch with the pan")
-        XCTAssertFalse(handle.gestureRecognizer(pinch, shouldRecognizeSimultaneouslyWith: UIPanGestureRecognizer()), "the pinch with another pan")
+        let panDelegate = try XCTUnwrap(pan.delegate)
+        let pinchDelegate = try XCTUnwrap(pinch.delegate)
+        XCTAssertTrue(panDelegate.responds(to: #selector(UIGestureRecognizerDelegate.gestureRecognizer(_:shouldRecognizeSimultaneouslyWith:))),
+                      "UIKit sees the Objective-C delegate selector on NodeView")
+        XCTAssertEqual(panDelegate.gestureRecognizer?(pan, shouldRecognizeSimultaneouslyWith: pinch), true, "the pan with the pinch")
+        XCTAssertEqual(pinchDelegate.gestureRecognizer?(pinch, shouldRecognizeSimultaneouslyWith: pan), true, "the pinch with the pan")
+        XCTAssertEqual(pinchDelegate.gestureRecognizer?(pinch, shouldRecognizeSimultaneouslyWith: UIPanGestureRecognizer()), false, "the pinch with another pan")
         XCTAssertEqual(handle.transformShouldBegin(pinch), true, "touch-action none: the app pinches")
         XCTAssertNil(handle.transformShouldBegin(UIPinchGestureRecognizer()), "not the binding's")
         withExtendedLifetime(p) {
@@ -316,6 +320,26 @@ final class GesturePrecedenceIOSTests: XCTestCase {
             let pinch = try XCTUnwrap(handle.contact?.pinch)
             XCTAssertEqual(handle.transformShouldBegin(pinch), app, "\(handleAction) under \(clipAction)")
             XCTAssertEqual(handle.transformShouldBegin(try XCTUnwrap(handle.transformRecognizer)), true, "the pan is unaffected")
+            withExtendedLifetime(p) {}
+        }
+    }
+
+    /// LLP 1057.001 §4: the agent's recognized pinch must also refuse handles whose `touch-action`
+    /// allows `pinch-zoom`, matching real touches (`--touch platform`).
+    func testRecognizedPinchRequiresTouchActionToExcludePinchZoom() throws {
+        for (handleAction, clipAction, allowed) in [("auto", "auto", false), ("manipulation", "auto", false),
+                                                    ("pinch-zoom", "auto", false), ("pan-y pinch-zoom", "auto", false),
+                                                    ("pinch-zoom pan-y", "auto", false), ("none", "auto", true),
+                                                    ("pan-x pan-y", "auto", true), ("auto", "pan-y", true)] {
+            let (p, handle) = photo(handle: handleAction, clip: clipAction)
+            let refusal = TransformDragHold.recognizedPinch(handle, scale: 2, focal: .zero)
+            if allowed {
+                XCTAssertNotEqual(refusal, "pinch is disabled while touch-action allows pinch-zoom",
+                                  "\(handleAction) under \(clipAction) excludes pinch-zoom")
+            } else {
+                XCTAssertEqual(refusal, "pinch is disabled while touch-action allows pinch-zoom",
+                               "\(handleAction) under \(clipAction) must refuse recognized pinch")
+            }
             withExtendedLifetime(p) {}
         }
     }
@@ -582,6 +606,87 @@ final class GesturePrecedenceIOSTests: XCTestCase {
         let stray = UIScreenEdgePanGestureRecognizer()
         UIView().addGestureRecognizer(stray)
         XCTAssertFalse(row.gestureRecognizer(swipe, shouldRequireFailureOf: stray), "nor another edge pan")
+    }
+
+    /// Real two-finger travel and spread on a photo handle: UIKit asks the
+    /// Objective-C delegate selector and recognizes the binding's pan and
+    /// pinch simultaneously (LLP 1057.001 §4).
+    func testRealTwoFingerPinchAndPanRecognizeSimultaneouslyOnAPhoto() throws {
+        guard ProcessInfo.processInfo.environment["EXACT_TOUCH_PORT"] != nil else {
+            throw missing("touch", "two real fingers must travel and spread on a photo handle")
+        }
+        let scene = try XCTUnwrap(hostedWindowScene())
+        let p = Presenter()
+        let host = UIViewController()
+        let w = UIWindow(windowScene: scene)
+        w.frame = w.screen.bounds; w.rootViewController = host; w.makeKeyAndVisible()
+        p.viewport.frame = host.view.bounds
+        host.view.addSubview(p.viewport)
+        window = w
+        defer { w.isHidden = true; window = nil }
+
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["touch_action": "auto"]],
+            ["op": "create", "id": 2, "kind": "view"],
+            ["op": "create", "id": 3, "kind": "view", "style": ["touch_action": "none"]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 20.0, "y": 120.0, "w": 320.0, "h": 360.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 320.0, "h": 360.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 320.0, "h": 360.0],
+            ["op": "transform-drag", "id": 3, "runtime": "1", "handleKey": "2", "target": 2, "targetKey": "4", "clip": 1, "clipKey": "6"]
+        ]))
+        p.viewport.layoutIfNeeded()
+        let handle = try XCTUnwrap(p.views[3])
+        let pan = try XCTUnwrap(handle.transformRecognizer)
+        let pinch = try XCTUnwrap(handle.contact?.pinch)
+
+        final class PairProbe: NSObject {
+            weak var pan: UIPanGestureRecognizer?
+            weak var pinch: UIPinchGestureRecognizer?
+            weak var window: UIWindow?
+            var panActive = false, pinchActive = false, simultaneous = false
+            var maxScale: CGFloat = 1, maxShift: CGFloat = 0
+            @objc func saw(_: UIGestureRecognizer) {
+                guard let pan, let pinch else { return }
+                let panLive = pan.state == .began || pan.state == .changed
+                let pinchLive = pinch.state == .began || pinch.state == .changed
+                if panLive {
+                    panActive = true
+                    let t = pan.translation(in: window)
+                    maxShift = max(maxShift, hypot(t.x, t.y))
+                }
+                if pinchLive {
+                    pinchActive = true
+                    maxScale = max(maxScale, pinch.scale)
+                }
+                if panLive && pinchLive { simultaneous = true }
+            }
+        }
+        let probe = PairProbe()
+        probe.pan = pan; probe.pinch = pinch; probe.window = w
+        pan.addTarget(probe, action: #selector(PairProbe.saw(_:)))
+        pinch.addTarget(probe, action: #selector(PairProbe.saw(_:)))
+
+        let runner = try TouchRunner(self)
+        runner.waitForWindow(w)
+        let a0 = try TouchRunner.aim(CGPoint(x: 130, y: 240), in: w)
+        let b0 = try TouchRunner.aim(CGPoint(x: 190, y: 240), in: w)
+        let a1 = try TouchRunner.aim(CGPoint(x: 150, y: 330), in: w)
+        let b1 = try TouchRunner.aim(CGPoint(x: 290, y: 330), in: w)
+        _ = try runner.ask([
+            "op": "pinch",
+            "screen": [try XCTUnwrap(a0["screen"]), try XCTUnwrap(b0["screen"])],
+            "screenTo": [try XCTUnwrap(a1["screen"]), try XCTUnwrap(b1["screen"])],
+            "over": 0.4,
+            "display": try XCTUnwrap(a0["display"]),
+        ])
+        XCTAssertTrue(probe.panActive, "pan recognized during two-finger travel+spread")
+        XCTAssertTrue(probe.pinchActive, "pinch recognized during two-finger travel+spread")
+        XCTAssertTrue(probe.simultaneous, "pan and pinch recognized simultaneously")
+        XCTAssertGreaterThan(probe.maxScale, 1.25, "pinch spread scale: \(probe.maxScale)")
+        XCTAssertGreaterThan(probe.maxShift, 20, "pan travel shift: \(probe.maxShift)")
+        withExtendedLifetime(p) {}
     }
 }
 /// A touch whose phase a test ends: UIKit's end of it never reached the recognizer.

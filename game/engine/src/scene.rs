@@ -1356,46 +1356,58 @@ fn follow_inner(world: &World, placement_only: bool) {
             target
         };
         let aim = next - follow.offset + follow.look_at_offset;
-        let (scale, rotation, _) = current.to_scale_rotation_translation();
+        let Some(local) = world.get::<Transform>(e).map(|t| *t) else {
+            continue;
+        };
+        let caller = std::panic::Location::caller();
+        let parent = world
+            .get::<Parent>(e)
+            .and_then(|p| world.current_global_at(p.0, caller));
+        let (position, local_aim, world_up, fallback_up) = match parent {
+            Some(parent) => {
+                let inv = parent.inverse();
+                if !inv.is_finite() {
+                    continue;
+                }
+                (
+                    inv.transform_point3(next),
+                    inv.transform_point3(aim),
+                    inv.transform_vector3(Vec3::Y).normalize_or_zero(),
+                    inv.transform_vector3(Vec3::Z).normalize_or_zero(),
+                )
+            }
+            None => (next, aim, Vec3::Y, Vec3::Z),
+        };
         let mut pose = Transform {
-            position: next,
-            rotation,
-            scale,
+            position,
+            rotation: local.rotation,
+            scale: local.scale,
         };
         if next != aim {
-            let forward = (aim - next).normalize();
-            let previous_up = if follow.initialized {
-                rotation * Vec3::Y
-            } else {
-                Vec3::Y
-            };
-            let transported = previous_up - forward * previous_up.dot(forward);
-            let up = if transported.length_squared() > 1e-12 {
-                transported.normalize()
-            } else if forward.cross(Vec3::Y).length_squared() > 1e-6 {
-                Vec3::Y
-            } else {
-                Vec3::Z
-            };
-            pose = pose.looking_at(aim, up);
+            let forward = (local_aim - position).normalize_or_zero();
+            let aligned = follow.initialized
+                && local.rotation.is_normalized()
+                && (local.rotation * Vec3::NEG_Z - forward).length_squared() <= 1e-12;
+            if forward != Vec3::ZERO && !aligned {
+                let previous_up = if follow.initialized {
+                    local.rotation * Vec3::Y
+                } else {
+                    world_up
+                };
+                let transported = previous_up - forward * previous_up.dot(forward);
+                let up = if transported.length_squared() > 1e-12 {
+                    transported.normalize()
+                } else if forward.cross(world_up).length_squared() > 1e-6 {
+                    world_up
+                } else if forward.cross(fallback_up).length_squared() > 1e-12 {
+                    fallback_up
+                } else {
+                    forward.any_orthonormal_vector()
+                };
+                pose = pose.looking_at(local_aim, up);
+            }
         }
-        let caller = std::panic::Location::caller();
-        if let Some(parent) = world
-            .get::<Parent>(e)
-            .and_then(|p| world.current_global_at(p.0, caller))
-        {
-            let (scale, rotation, position) =
-                (parent.inverse() * pose.affine()).to_scale_rotation_translation();
-            pose = Transform {
-                position,
-                rotation,
-                scale,
-            };
-        }
-        if world
-            .get::<Transform>(e)
-            .is_some_and(|current| *current != pose)
-        {
+        if local != pose {
             *world.require_mut::<Transform>(e) = pose;
         }
         if !follow.initialized {

@@ -77,6 +77,7 @@ component Version
             &|| NoData,
             Default::default(),
             "/",
+            render_ctx(None, "/", None),
             DEADLINE,
             false,
             1700000123456.,

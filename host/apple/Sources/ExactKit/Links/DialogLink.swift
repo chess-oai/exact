@@ -28,7 +28,6 @@ package protocol DialogHosting: AnyObject {
     func fittedPublication(for dialogID: UInt32, block: HostBlock) -> FittedPublication?
     func rollbackFittedPublications()
     func commitFittedPublications()
-    var hasClearedFitUnsettled: Bool { get }
     func takeClearedFitUnsettled() -> [UInt32]
     func rollbackClearedFitUnsettled()
     func commitClearedFitUnsettled()
@@ -93,7 +92,6 @@ package final class NoDialogs: DialogHosting {
     package func fittedPublication(for dialogID: UInt32, block: HostBlock) -> FittedPublication? { nil }
     package func rollbackFittedPublications() {}
     package func commitFittedPublications() {}
-    package var hasClearedFitUnsettled: Bool { false }
     package func takeClearedFitUnsettled() -> [UInt32] { [] }
     package func rollbackClearedFitUnsettled() {}
     package func commitClearedFitUnsettled() {}

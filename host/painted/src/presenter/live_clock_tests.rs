@@ -1041,10 +1041,12 @@ component App
         let text = node.props.str(exact_kernel::PropId::Text).unwrap();
         text.parse::<f64>().unwrap()
     };
-    p.set_live_clock(Some(Rc::new(|| 5000.0)));
+    p.set_live_clock(Some(Rc::new(|| 5000.375)));
     let zero = || {
         let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-        wall.unwrap().as_secs_f64() * 1000.0 - 5000.0
+        (wall.unwrap().as_secs_f64() * 1000.0 - 5000.375)
+            .floor()
+            .max(0.0)
     };
     let offset = crate::zone::local_offset_minutes();
     // Less than a second away is the same date.
@@ -1052,13 +1054,18 @@ component App
     assert!(p.set_time(near, offset).is_none());
     assert!(p.follow_local_offset().is_none());
     assert_eq!(p.host().runner().wall_time().epoch_at_zero, near);
-    // An hour's sleep, through which the live clock stood at 5000, and a
-    // clock set back a day: each is retold at the next check.
+    // An hour's sleep, through which the live clock stood at 5000.375, and a
+    // clock set back a day: each is retold at the next check as whole milliseconds.
     for told in [zero() - 3_600_000.0, zero() + 86_400_000.0] {
         assert!(p.set_time(told, offset).is_none());
         assert_eq!(shown(&p), told);
         assert!(p.follow_local_offset().is_none());
         let retold = p.host().runner().wall_time().epoch_at_zero;
+        assert_eq!(
+            retold.fract(),
+            0.0,
+            "retold epoch_at_zero must be whole ms: {retold}"
+        );
         assert!((retold - zero()).abs() < 1000.0, "{retold} for {told}");
         assert_eq!(shown(&p), retold);
     }
@@ -1171,7 +1178,7 @@ fn a_background_readers_waits_ignore_paint_but_respect_main_work_and_clock_takeo
             assert_eq!(ticks(&p), 0., "main-thread work has not completed");
             p.timer_observation(true, true, false);
             p.serve_requests();
-            p.request(super::super::Request::Copy("pending".into()));
+            p.request(super::super::Request::Copy("pending".into(), 0));
             assert!(p.admit_idle_timer(1000.).is_none());
             assert_eq!(ticks(&p), 0., "a reader command has not been delivered");
             assert!(p.take_requests().is_some());
@@ -1199,11 +1206,12 @@ component App
 "#,
     );
     let unix_ms = || {
-        std::time::SystemTime::now()
+        (std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64()
-            * 1000.
+            * 1000.)
+            .floor()
     };
     for live in [false, true] {
         let (mut p, error) = Presenter::boot_with(
@@ -1232,6 +1240,11 @@ component App
             .and_then(Value::as_number)
             .unwrap();
         if live {
+            assert_eq!(
+                p.host().runner().wall_time().epoch_at_zero.fract(),
+                0.0,
+                "live epoch_at_zero must be whole ms"
+            );
             assert!(
                 (before..=after).contains(&observed),
                 "observed {observed}, expected {before}..={after}"
@@ -1443,5 +1456,37 @@ fn apply_yield_limits_allow_exact_bound_and_refuse_one_over() {
     assert_eq!(
         over_seek.clock(3000.0).1.as_deref(),
         Some("clock advance exceeded 4096 apply yields")
+    );
+}
+
+#[test]
+fn admit_idle_timer_preserves_wait_refusal_and_stops_before_idle() {
+    let source = "component App\n  state count = 0\n  state bad = 0\n  action boom\n    bad = 1 / 0\n  action onIdle\n    count = count + 1\n  task first mount\n    after(10, boom, wait=scrollend, max=100)\n  task second mount\n    after(10, onIdle, wait=idle, max=100)\n  view\n    text `${count}`\n";
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        NoData,
+        (400., 400.),
+        1.,
+        PathBuf::from("."),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none());
+    let wall = Rc::new(Cell::new(0.0));
+    let read = wall.clone();
+    p.set_live_clock(Some(Rc::new(move || read.get())));
+    // Hold both `scrollend` and `idle` while scrolling, then stop scrolling and admit idle.
+    p.timer_observation(true, false, false);
+    wall.set(10.0);
+    assert!(p.advance(10.0).is_none());
+    p.timer_observation(false, false, false);
+    let err = p.admit_idle_timer(10.0);
+    assert!(
+        err.as_deref().is_some_and(|e| e.contains("NonFinite")),
+        "{err:?}"
+    );
+    assert_eq!(
+        p.host().runner().slot("count"),
+        Some(&exact_plan::Value::Number(0.0))
     );
 }

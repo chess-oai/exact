@@ -6,6 +6,7 @@ import { engineTests } from '../../scripts/coverage.mjs';
 import { glueDeclarations, wasmSource } from '../web/tests/glue-fixture.mjs';
 import { guardFileDrops } from '../web/drag-input.js';
 import { createDocument } from './dom.js';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const root = resolve(import.meta.dir, '../..');
 const engines = ['chromium', 'firefox', 'webkit'];
@@ -62,6 +63,13 @@ component Guard
       box role="button" press=toggle testId="pressed"
       box role="doc-noteref link" testId="noteref"
       box testId="mutable"
+      box testId="svg-editable"
+        text "hello "
+        svg width=40 height=24 viewBox="0 0 40 24"
+          rect width=40 height=24 fill="#cccccc" testId="editable-svg-rect"
+        box testId="svg-noneditable"
+          svg width=40 height=24 viewBox="0 0 40 24"
+            rect width=40 height=24 fill="#999999" testId="noneditable-svg-rect"
       input aria-label="Text" testId="text"
       textarea aria-label="Area" testId="area"
       input type="file" aria-label="File" testId="file"
@@ -664,6 +672,10 @@ describe('page guard', () => {
         });
         expectNativeDrop(await dragAt(shadowPoint, { items: [], files: [pngPath], dragOperationsMask: 1 }), 'foreign-shadow');
         expect(await page.evaluate(() => [...window.__foreignShadowInput.files].map(f => f.name))).toEqual(['untagged.png']);
+        // Running inspector `tree` assigns a view ID to the foreign span without making the drop guard claim it.
+        await page.evaluate(() => (globalThis.exact?.agentSettled ?? globalThis.exact?.agent)?.({ op: 'tree' }));
+        expectNativeDrop(await dragAt(shadowPoint, { items: [], files: [samplePath], dragOperationsMask: 1 }), 'foreign-shadow-after-tree');
+        expect(await page.evaluate(() => [...window.__foreignShadowInput.files].map(f => f.name))).toEqual(['sample.txt']);
         // Mixed `Files` + `text/html` inserts into both foreign and Exact `contenteditable` targets, while empty `text/html` cancels at drop.
         await page.evaluate(() => {
           const foreign = document.createElement('span');
@@ -685,6 +697,15 @@ describe('page guard', () => {
           foreign: document.getElementById('foreign-editable').innerHTML,
           exact: probeDrops.at('mutable').innerHTML,
         }))).toEqual({ foreign: '<b>dropped</b>', exact: '<b>dropped</b>' });
+        // Exact inline SVG inside `contenteditable` resolves editability from its nearest HTML ancestor while respecting `contenteditable="false"`.
+        await page.evaluate(() => {
+          probeDrops.at('svg-editable').contentEditable = 'true';
+          probeDrops.at('svg-noneditable').contentEditable = 'false';
+        });
+        const svgPlain = { items: [{ mimeType: 'text/plain', data: 'svg-drop' }], files: [pngPath], dragOperationsMask: 1 };
+        expectNativeDrop(await dragAt(await centerOf('[data-testid="editable-svg-rect"]'), svgPlain), 'editable-svg');
+        expect(await page.evaluate(() => probeDrops.at('svg-editable').textContent)).toContain('svg-drop');
+        expectGuardedDragOver(await dragAt(await centerOf('[data-testid="noneditable-svg-rect"]'), svgPlain), 'noneditable-svg');
         // A file drag advertising empty `text/plain` cancels at drop without opening a tab; a non-empty caption still inserts.
         const emptyPlain = { items: [{ mimeType: 'text/plain', data: '' }], files: [pngPath], dragOperationsMask: 1 };
         expectGuardedDrop(await dragAt(await centerOf('[data-testid="text"]'), emptyPlain), 'text empty plain');
@@ -725,9 +746,11 @@ engineTest.chromium('wasm batches with multiple hold ops keep declaration parent
     'holdMovers', 'settleMovers', 'headOp', 'headTitle', 'headAddress', 'apply',
   ]);
   const dragSource = readFileSync(resolve(root, 'host/web/drag-input.js'), 'utf8');
+  const domSource = readFileSync(resolve(root, 'host/web/dom-intrinsics.js'), 'utf8');
   const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
     const path = new URL(req.url).pathname;
     if (path === '/drag-input.js') return new Response(dragSource, { headers: { 'Content-Type': 'text/javascript' } });
+    if (path === '/dom-intrinsics.js') return new Response(domSource, { headers: { 'Content-Type': 'text/javascript' } });
     return new Response(`<!doctype html><div id="exact-root"></div><script type="module">
       import { guardFileDrops } from '/drag-input.js';
       globalThis.exact = {};
@@ -742,7 +765,7 @@ engineTest.chromium('wasm batches with multiple hold ops keep declaration parent
       const refreshSymbols = () => {}, syncLists = () => {}, focusAutofocus = () => {}, positionContexts = () => {};
       const markScrollDocument = () => {}, listView = () => {}, noteFit = () => {}, noteSymbolEffect = () => {};
       const settleValue = () => {}, forgetList = () => {}, followScroll = () => {}, dropSurface = () => {};
-      const sheetLeaves = () => false, rootStop = () => {}, loadLiveTime = () => {}, nativeCreate = () => {}, syncViewportFit = () => {};
+      const sheetLeaves = () => false, dismissalLeaves = () => false, rootStop = () => {}, loadLiveTime = () => {}, nativeCreate = () => {}, syncViewportFit = () => {};
       const applyProps = (el, set) => {
         for (const [k, v] of Object.entries(set ?? {})) {
           if (k === 'data-hatch' && (!host.hatchWords || host.hatchWords.includes(v))) el.$exactHatch = true;
@@ -750,6 +773,7 @@ engineTest.chromium('wasm batches with multiple hold ops keep declaration parent
         }
       };
       const attach = (el, id) => { el.dataset.view = String(id); };
+      const declare = (el, parent) => { el.exactPortalParent = parent; };
       const errors = [];
       console.error = (...args) => errors.push(args.join(' '));
       ${applySource}
@@ -820,6 +844,133 @@ engineTest.chromium('wasm batches with multiple hold ops keep declaration parent
   }
 }, 30_000);
 
+engineTest.chromium('inline SVG editability respects plaintext-only foreignObject and shadow boundaries, and wasm markdown replacement keeps exactPortalParent', async () => {
+  const syncSource = glueDeclarations(wasmSource, ['syncMarkup']);
+  const dragSource = readFileSync(resolve(root, 'host/web/drag-input.js'), 'utf8');
+  const domSource = readFileSync(resolve(root, 'host/web/dom-intrinsics.js'), 'utf8');
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+    const path = new URL(req.url).pathname;
+    if (path === '/drag-input.js') return new Response(dragSource, { headers: { 'Content-Type': 'text/javascript' } });
+    if (path === '/dom-intrinsics.js') return new Response(domSource, { headers: { 'Content-Type': 'text/javascript' } });
+    return new Response(`<!doctype html><div id="exact-root"></div><script type="module">
+      import { guardFileDrops } from '/drag-input.js';
+      const root = document.getElementById('exact-root');
+      const views = new Map(), retiredViews = new Set(), markupPending = new WeakSet(), composing = new WeakSet();
+      const host = { hatchWords: ['drop-receiver'] };
+      const moduleReady = Promise.resolve();
+      const loadDecorations = () => {};
+      let runReplace;
+      const install = (textarea, opts) => {
+        const editor = document.createElement('div');
+        editor.className = 'exact-markdown-editor';
+        editor.exactMarkup = {
+          sync() {
+            const native = document.createElement('textarea');
+            opts.replace(native);
+            editor.replaceWith(native);
+          },
+        };
+        textarea.replaceWith(editor);
+        opts.replace(editor);
+        runReplace = () => editor.exactMarkup.sync();
+      };
+      const loadAfterPaint = () => Promise.resolve(install);
+      const attach = (el, id, handlers) => { el.dataset.view = String(id); el.exactHandlers = handlers; };
+      const declare = (el, parent) => { el.exactPortalParent = parent; };
+      const send = () => {}, writeIn = () => 0, now = () => 0;
+      ${syncSource}
+      const isDropView = el => views.get(Number(el.dataset?.view)) === el || retiredViews.has(el) || !!el.exactNative;
+      guardFileDrops(root, isDropView, () => true, node => node.exactPortalParent, () => host.hatchWords);
+      const makeView = (id, tag, attrs = {}) => {
+        const el = document.createElement(tag);
+        for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+        attach(el, id, []);
+        views.set(id, el);
+        return el;
+      };
+      const hatch = makeView(1, 'div', { 'data-hatch': 'drop-receiver' });
+      const plain = makeView(2, 'div');
+      const dest = makeView(3, 'div');
+      const mdHatch = makeView(4, 'textarea', { markup: 'markdown' });
+      const mdPlain = makeView(5, 'textarea', { markup: 'markdown' });
+      declare(mdHatch, hatch);
+      declare(mdPlain, plain);
+      dest.append(mdHatch, mdPlain);
+      root.append(hatch, plain, dest);
+
+      const sendDrop = (target, extras = {}) => {
+        const dt = new DataTransfer();
+        dt.items.add(new File(['hi'], 'a.txt', { type: 'text/plain' }));
+        for (const [mime, text] of Object.entries(extras)) dt.setData(mime, text);
+        Object.defineProperty(dt, 'effectAllowed', { value: 'all' });
+        Object.defineProperty(dt, 'dropEffect', { writable: true, value: 'move' });
+        const ev = new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true, composed: true });
+        target.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+
+      const beforeHatch = sendDrop(views.get(4));
+      const beforePlain = sendDrop(views.get(5));
+      syncMarkup(mdHatch);
+      await new Promise(r => setTimeout(r, 0));
+      const afterFirstHatch = [sendDrop(views.get(4)), views.get(4).localName, views.get(4).exactPortalParent === hatch];
+      runReplace();
+      const afterSecondHatch = [sendDrop(views.get(4)), views.get(4).localName, views.get(4).exactPortalParent === hatch];
+      syncMarkup(mdPlain);
+      await new Promise(r => setTimeout(r, 0));
+      const afterFirstPlain = [sendDrop(views.get(5)), views.get(5).exactPortalParent === plain];
+      runReplace();
+      const afterSecondPlain = [sendDrop(views.get(5)), views.get(5).exactPortalParent === plain];
+
+      // Plaintext-only inline SVG + Shadow DOM boundary inside contenteditable (with Exact views so editingKind runs).
+      const ns = 'http://www.w3.org/2000/svg';
+      const pt = makeView(6, 'div', { contenteditable: 'plaintext-only' });
+      const svg = document.createElementNS(ns, 'svg');
+      const rect = document.createElementNS(ns, 'rect');
+      attach(rect, 7, []); views.set(7, rect);
+      svg.append(rect); pt.append(svg);
+      const rich = makeView(8, 'div', { contenteditable: 'true' });
+      const shadowHost = makeView(9, 'div');
+      const sr = shadowHost.attachShadow({ mode: 'open' });
+      const shadowSvg = document.createElementNS(ns, 'svg');
+      const shadowRect = document.createElementNS(ns, 'rect');
+      attach(shadowRect, 10, []); views.set(10, shadowRect);
+      shadowSvg.append(shadowRect); sr.append(shadowSvg); rich.append(shadowHost);
+      root.append(pt, rich);
+      const plainHtmlOnly = sendDrop(rect, { 'text/html': '<b>x</b>' });
+      const plainText = sendDrop(rect, { 'text/plain': 'x' });
+      const shadowBlocked = sendDrop(shadowRect, { 'text/plain': 'x' });
+      window.__result = {
+        beforeHatch, beforePlain, afterFirstHatch, afterSecondHatch, afterFirstPlain, afterSecondPlain,
+        plainHtmlOnly, plainText, shadowBlocked,
+      };
+    </script>`, { headers: { 'Content-Type': 'text/html' } });
+  } });
+  const browser = await suiteBrowser('chromium');
+  try {
+    const page = await browser.newPage();
+    const pageErrors = [];
+    page.on('pageerror', e => pageErrors.push(String(e)));
+    await page.goto(server.url.href);
+    await page.waitForFunction(() => window.__result != null || window.__err != null, null, { timeout: 5000 });
+    expect(pageErrors).toEqual([]);
+    expect(await page.evaluate(() => window.__result)).toEqual({
+      beforeHatch: false,
+      beforePlain: true,
+      afterFirstHatch: [false, 'div', true],
+      afterSecondHatch: [false, 'textarea', true],
+      afterFirstPlain: [true, true],
+      afterSecondPlain: [true, true],
+      plainHtmlOnly: true,
+      plainText: false,
+      shadowBlocked: true,
+    });
+  } finally {
+    await browser.close();
+    server.stop(true);
+  }
+}, 30_000);
+
 test('a picker-only production JS bundle omits the file drop guard', async () => {
   const picker = mkdtempSync(resolve(root, 'target/drop-guard-picker-'));
   try {
@@ -859,3 +1010,198 @@ test('a document with no window, such as the JS differential runner renders into
   const retire = guardFileDrops(document.root, () => true, () => true, () => null, () => null);
   retire();
 });
+
+engineTest.chromium('forged helper attributes and DOM-clobbering markup do not mislead the drop guard or drag crossings', async () => {
+  const webDir = resolve(root, 'host/web');
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+    const name = new URL(req.url).pathname.slice(1);
+    if (!name) {
+      return new Response(`<!doctype html>
+        <img name="body" alt="">
+        <img name="elementFromPoint" alt="">
+        <div id="exact-root"></div>
+        <script type="module">
+          import { HOST_HELPER } from '/dom-intrinsics.js';
+          import { guardFileDrops } from '/drag-input.js';
+          globalThis.exact = {};
+          await import('/documents-glue.js');
+          const root = document.getElementById('exact-root');
+          const views = new Set();
+          const markView = el => { views.add(el); return el; };
+          const list = markView(document.createElement('div'));
+          list.setAttribute('data-exact-list', '');
+          const realWrap = document.createElement('div');
+          realWrap.setAttribute('data-exact-list-item', '');
+          const realRow = markView(document.createElement('div'));
+          realWrap.append(realRow);
+          list.append(realWrap);
+
+          const realHelper = document.createElement('div');
+          realHelper[HOST_HELPER] = true;
+          const realHelperChild = document.createElement('p');
+          realHelper.append(realHelperChild);
+
+          const forgedAttrs = ['data-exact-list-item', 'data-flow-fragment', 'data-gpu-refusal', 'data-exact-zoom-layer'];
+          const forged = forgedAttrs.map(attr => {
+            const host = document.createElement('div');
+            host.setAttribute(attr, '');
+            const sr = host.attachShadow({ mode: 'closed' });
+            const input = document.createElement('input');
+            input.type = 'file';
+            sr.append(input);
+            return [attr, host, input];
+          });
+          // Foreign element with data-exact-list-item injected directly inside a real Exact list.
+          const forgedInList = document.createElement('div');
+          forgedInList.setAttribute('data-exact-list-item', '');
+          const listShadow = forgedInList.attachShadow({ mode: 'closed' });
+          const listShadowFile = document.createElement('input');
+          listShadowFile.type = 'file';
+          listShadow.append(listShadowFile);
+          list.append(forgedInList);
+
+          // DOM clobbering form inside a drop zone with dragenter/dragleave.
+          const zone = markView(document.createElement('div'));
+          zone.style.cssText = 'width:120px;height:80px';
+          const clobberForm = document.createElement('form');
+          clobberForm.style.cssText = 'width:100px;height:60px';
+          for (const prop of ['parentNode', 'parentElement', 'hasAttribute', 'getAttribute', 'isConnected', 'closest', 'contains', 'nodeType', 'localName']) {
+            const inp = document.createElement('input');
+            inp.name = prop;
+            clobberForm.append(inp);
+          }
+          const inner = document.createElement('span');
+          inner.style.cssText = 'display:inline-block;width:40px;height:40px';
+          clobberForm.append(inner);
+          zone.append(clobberForm);
+
+          let entered = 0, left = 0;
+          zone.exactDrop = { allowed: () => true, capture: () => [0, 0] };
+          globalThis.exact.documents.registerDrop(zone);
+          globalThis.exact.documents.hearDrags(zone, 'dragenter', () => true, () => { entered++; }, () => [0, 0]);
+          globalThis.exact.documents.hearDrags(zone, 'dragleave', () => true, () => { left++; }, () => [0, 0]);
+
+          root.append(list, realHelper, zone, ...forged.map(([, h]) => h));
+          guardFileDrops(root, el => views.has(el), () => true, () => null, () => null);
+
+          const sendFile = (el, type = 'dragover') => {
+            const dt = new DataTransfer();
+            dt.items.add(new File(['hi'], 'a.txt', { type: 'text/plain' }));
+            Object.defineProperty(dt, 'effectAllowed', { value: 'all' });
+            Object.defineProperty(dt, 'dropEffect', { writable: true, value: 'move' });
+            const ev = new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true, composed: true });
+            el.dispatchEvent(ev);
+            return [ev.defaultPrevented, dt.dropEffect];
+          };
+
+          // Verify document.body and document.elementFromPoint really are clobbered by <img name=...>.
+          const clobbered = [document.body?.localName, document.elementFromPoint?.localName, clobberForm.parentNode?.localName];
+          const forgedResults = Object.fromEntries(forged.map(([attr, , inp]) => [attr, sendFile(inp, 'drop')]));
+          const forgedInListResult = sendFile(listShadowFile, 'drop');
+          const realResults = {
+            wrap: sendFile(realWrap, 'drop'),
+            helper: sendFile(realHelper, 'drop'),
+            helperChild: sendFile(realHelperChild, 'drop'),
+            pageBg: sendFile(document.documentElement, 'drop'),
+          };
+          sendFile(inner, 'dragenter');
+          sendFile(inner, 'dragleave');
+          window.__result = { clobbered, forgedResults, forgedInListResult, realResults, entered, left };
+        </script>`, { headers: { 'Content-Type': 'text/html' } });
+    }
+    const file = resolve(webDir, name);
+    if (!existsSync(file)) return new Response('not found', { status: 404 });
+    return new Response(Bun.file(file), { headers: { 'Content-Type': 'text/javascript' } });
+  } });
+  const browser = await suiteBrowser('chromium');
+  try {
+    const page = await browser.newPage();
+    const errors = [];
+    page.on('pageerror', err => errors.push(String(err)));
+    await page.goto(server.url.href);
+    await page.waitForFunction(() => window.__result != null);
+    expect(errors).toEqual([]);
+    const r = await page.evaluate(() => window.__result);
+    expect(r.clobbered).toEqual(['img', 'img', 'input']);
+    expect(r.forgedResults).toEqual({
+      'data-exact-list-item': [false, 'move'],
+      'data-flow-fragment': [false, 'move'],
+      'data-gpu-refusal': [false, 'move'],
+      'data-exact-zoom-layer': [false, 'move'],
+    });
+    expect(r.forgedInListResult).toEqual([false, 'move']);
+    expect(r.realResults).toEqual({
+      wrap: [true, 'none'],
+      helper: [true, 'none'],
+      helperChild: [true, 'none'],
+      pageBg: [true, 'none'],
+    });
+    expect([r.entered, r.left]).toEqual([1, 1]);
+  } finally {
+    await browser.close();
+    server.stop(true);
+  }
+}, 30_000);
+
+engineTest.chromium('dropping a file on a Markdown textarea with drop=handler calls the handler after editor replacement', async () => {
+  const mdDir = mkdtempSync(resolve(root, 'target/drop-guard-md-'));
+  let srv, browser;
+  try {
+    writeFileSync(resolve(mdDir, 'app.json'), JSON.stringify({
+      name: 'Markdown Drop', app: { id: 'com.exact.mddrop', name: 'Markdown Drop' }, host: { web: {} },
+    }));
+    writeFileSync(resolve(mdDir, 'app.contract'), `component MarkdownDrop
+  state drops = 0
+  state names = ""
+  state enters = 0
+  action onEnter(e: DragEvent)
+    enters = enters + 1
+  action onDrop(e: DragEvent)
+    drops = drops + 1
+    names = match e.files.at(0) { case some(f) => f.name, case none => "" }
+  view
+    column padding=8 gap=8
+      textarea value="**Notes**" markup="markdown" drop=onDrop dragenter=onEnter aria-label="Editor" testId="md-drop" width=240 height=120
+      text \`\${enters}:\${drops}:\${names}\` testId="out"
+`);
+    const dist = resolve(mdDir, 'dist');
+    const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', mdDir, '--out', dist, '--render', 'none'], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: mdDir }, stdout: 'pipe', stderr: 'pipe',
+    });
+    const [status, stdout, stderr] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
+    expect(status, stdout + stderr).toBe(0);
+    const mime = p => p.endsWith('.html') ? 'text/html' : p.endsWith('.css') ? 'text/css' : p.endsWith('.wasm') ? 'application/wasm' : 'text/javascript';
+    srv = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+      const p = new URL(req.url).pathname.slice(1) || 'index.html';
+      const f = resolve(dist, p);
+      return existsSync(f) ? new Response(Bun.file(f), { headers: { 'Content-Type': mime(p) } }) : new Response('not found', { status: 404 });
+    } });
+    browser = await suiteBrowser('chromium');
+    const page = await browser.newPage();
+    const errors = [];
+    page.on('pageerror', err => errors.push(String(err)));
+    await page.goto(srv.url.href);
+    await page.waitForFunction(() => document.querySelector('.exact-markdown-editor[data-testid="md-drop"]') != null);
+    await page.evaluate(() => {
+      const editor = document.querySelector('.exact-markdown-editor[data-testid="md-drop"]');
+      const target = editor.querySelector('.md-line') ?? editor;
+      const send = type => {
+        const dt = new DataTransfer();
+        dt.items.add(new File(['hello'], 'note.txt', { type: 'text/plain' }));
+        Object.defineProperty(dt, 'effectAllowed', { value: 'all' });
+        Object.defineProperty(dt, 'dropEffect', { writable: true, value: 'move' });
+        const ev = new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true, composed: true, clientX: 40, clientY: 40 });
+        target.dispatchEvent(ev);
+      };
+      send('dragenter');
+      send('dragover');
+      send('drop');
+    });
+    await page.waitForFunction(() => document.querySelector('[data-testid="out"]')?.textContent === '1:1:note.txt');
+    expect(errors).toEqual([]);
+  } finally {
+    await browser?.close();
+    srv?.stop(true);
+    rmSync(mdDir, { recursive: true, force: true });
+  }
+}, 45_000);

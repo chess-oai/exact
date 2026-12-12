@@ -132,17 +132,31 @@ test.each(['ios', 'macos'])('%s refuses an explicit plan that displaces the chec
   }
 `));
 
-test.each(['app.module.json', 'app.hbc', 'app.plan'])('a checked override requires %s as a file', name => withPlanBuild(`
+test.each(['app.module.json', 'app.hbc', 'app.plan'])('a checked override snapshots %s into a run-owned directory and requires its bytes intact', name => withPlanBuild(`
+  const { overrideDir } = await import('./scripts/agent-build.mjs');
   assert.equal(await setup('ios')(), 0);
   const checked = readFileSync(check, 'utf8'), plan = JSON.parse(checked).plan;
+  const liveDir = overrideDir('ios', app), name = ${JSON.stringify(name)};
+  assert.notEqual(dirname(plan), liveDir, 'checked plan must live in a run-owned copy');
   const state = () => nativeBuild('ios', app, { checked });
   assert.equal(state().checked, true);
-  const name = ${JSON.stringify(name)}, file = resolve(dirname(plan), name);
-  rmSync(file);
-  if (name === 'app.plan') mkdirSync(file);
+  // Replacing the live override file in place must not reach or invalidate the checked snapshot.
+  const originalLive = readFileSync(resolve(liveDir, name));
+  writeFileSync(resolve(liveDir, name), 'replaced in place');
+  assert.equal(state().checked, true);
+  assert.deepEqual(readFileSync(resolve(dirname(plan), name)), originalLive);
+  // Mutating the run-owned snapshot invalidates the check via its recorded digest.
+  const snapshotFile = resolve(dirname(plan), name);
+  writeFileSync(snapshotFile, 'tampered snapshot');
+  assert.equal(state().checked, undefined);
+  rmSync(snapshotFile);
+  if (name === 'app.plan') mkdirSync(snapshotFile);
   const missing = state();
   assert.equal(missing.checked, undefined);
   assert.ok(missing.changed.some(path => path.endsWith('app.contract')));
+  // Removing the live override file invalidates unchecked planOverride too.
+  rmSync(resolve(liveDir, name));
+  if (name === 'app.plan') mkdirSync(resolve(liveDir, name));
   assert.equal(planOverride('ios', app, missing), null);
 `));
 
@@ -191,7 +205,7 @@ test('test and agent carry one native startup check to every test file on iOS an
   `, dir); } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.platform === 'win32')('test ios checks a warm seed once, keeps a checked bake after test failure, and refuses a reusable seed for another backend', () => {
+test.skipIf(process.platform === 'win32')('test ios checks a warm seed once, keeps a checked bake after test failure, and rebuilds when a reusable seed has another backend (#1313)', () => {
   const dir = fixture();
   try { run(`
     import assert from 'node:assert/strict';
@@ -228,15 +242,19 @@ test.skipIf(process.platform === 'win32')('test ios checks a warm seed once, kee
     const build = () => {
       builds++;
       const paths = appleArtifacts(app, { destination: 'ios-simulator' });
-      const receipt = resolve(paths.bundle, 'receipt.json'), time = new Date(Date.now() + 60_000);
+      const receipt = resolve(paths.bundle, 'receipt.json'), time = new Date(Date.now() + 60_000 * builds);
       const linked = linkedBakeDir(process.env, 'ios', paths.target);
       mkdirSync(linked, { recursive: true });
       writeFileSync(resolve(linked, 'app.plan'), 'original plan');
       writeFileSync(resolve(linked, 'app.module.json'), module);
+      const compat = { id: hash('compat-' + builds).slice(0, 32), inputs: { app: app.id, platform: 'ios' },
+        embedded: { typescript: true, plan: { sha256: hash('original plan') } } };
+      const machO = Buffer.alloc(32);
+      machO.writeUInt32LE(0xfeedfacf, 0);
       mkdirSync(paths.bundle, { recursive: true });
+      writeFileSync(resolve(paths.bundle, paths.executable), Buffer.concat([machO, Buffer.from(JSON.stringify(compat), 'utf8')]));
       writeFileSync(receipt, JSON.stringify({ target: paths.target, started: time.toISOString(),
-        build: { trust: 'development', backendOrigin: process.env.EXACT_BACKEND_ORIGIN ?? origin,
-          compat: { inputs: { platform: 'ios' }, embedded: { plan: { sha256: hash('original plan') } } },
+        build: { trust: 'development', backendOrigin: process.env.EXACT_BACKEND_ORIGIN ?? origin, compat,
           binary: { inputs: [{ path: source, name: 'source.swift', sha256: hash(readFileSync(source)) }], missing: [], directories: [] } } }));
       utimesSync(receipt, time, time);
       return { code: 0, output: '' };
@@ -285,22 +303,30 @@ test.skipIf(process.platform === 'win32')('test ios checks a warm seed once, kee
 
     const cache = resolve(app.target, 'native-reuse', hash(app.dir).slice(0, 16), 'ios/development/current/artifact.json');
     const before = readFileSync(cache, 'utf8');
-    await drive(1, '--backend', other);
-    assert.equal(readFileSync(cache, 'utf8'), before);
-    assert.equal(launches, 1);
+    // A fresh reusable seed baked for another backend is treated as a miss and rebuilt (#1313).
+    await drive(0, '--backend', other);
+    const forOther = readFileSync(cache, 'utf8');
+    assert.notEqual(forOther, before);
+    assert.deepEqual({ launches, builds, bakes }, { launches: 2, builds: 2, bakes: 0 });
+    // A plan-only-stale reusable seed baked for another backend is likewise treated as a miss and rebuilt.
     writeFileSync(contract, 'component App\\n  text "changed"\\n');
-    const later = new Date(Date.now() + 120_000);
+    const later = new Date(Date.now() + 150_000);
     utimesSync(contract, later, later);
-    await drive(1, '--backend', other);
-    assert.equal(readFileSync(cache, 'utf8'), before);
-    assert.deepEqual({ launches, builds, bakes }, { launches: 1, builds: 1, bakes: 0 });
-
     delete process.env.EXACT_BACKEND_ORIGIN;
+    await drive(0);
+    const forOrigin = readFileSync(cache, 'utf8');
+    assert.notEqual(forOrigin, forOther);
+    assert.deepEqual({ launches, builds, bakes }, { launches: 3, builds: 3, bakes: 0 });
+
+    // Plan-only stale for the same backend keeps the checked override bake after a test failure.
+    writeFileSync(contract, 'component App\\n  text "changed again"\\n');
+    const evenLater = new Date(Date.now() + 210_000);
+    utimesSync(contract, evenLater, evenLater);
     testCode = 1;
     await drive(1);
     await drive(1);
-    assert.deepEqual({ launches, builds, bakes }, { launches: 3, builds: 1, bakes: 1 });
-    assert.notEqual(readFileSync(cache, 'utf8'), before);
+    assert.deepEqual({ launches, builds, bakes }, { launches: 5, builds: 3, bakes: 1 });
+    assert.notEqual(readFileSync(cache, 'utf8'), forOrigin);
 
     const override = readFileSync(cache, 'utf8');
     utimesSync(contract, 1, 1);
@@ -309,7 +335,7 @@ test.skipIf(process.platform === 'win32')('test ios checks a warm seed once, kee
     assert.notEqual(readFileSync(cache, 'utf8'), override);
     testCode = 0;
     await drive(0, '--backend', other);
-    assert.deepEqual({ launches, builds, bakes }, { launches: 5, builds: 2, bakes: 1 });
+    assert.deepEqual({ launches, builds, bakes }, { launches: 7, builds: 4, bakes: 1 });
   `, dir); } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -434,7 +460,7 @@ test('two iOS launches check once and look up each device once; reinstalls refre
       jsonLines: () => ({
         next: async () => ({ ready: true }),
         ask: async (req) => req?.op === 'boxes'
-          ? { scale: 2, boxes: {}, origins: {}, sizes: {}, spaces: {}, spaceOwners: {}, spacers: {}, anchors: {}, stickies: {}, stickyRules: {} }
+          ? { scale: 2, boxes: {}, origins: {}, sizes: {}, spaces: {}, spaceOwners: {}, spacers: {}, anchors: {}, stickies: {}, stickyRules: {}, timelines: {} }
           : req?.op === 'tree' ? { nodes: [] } : { mutationRequests: 0 },
         fail() {},
       }),
@@ -548,10 +574,11 @@ test('two iOS launches check once and look up each device once; reinstalls refre
 });
 
 test('macOS freshness checks the full product receipt when the bundle carries a reduced receipt', async () => {
-  const checkOut = process.env.EXACT_BUILD_CHECK_OUT;
+  const checkOut = process.env.EXACT_BUILD_CHECK_OUT, macBin = process.env.EXACT_MAC_BIN;
   const previous = process.env.EXACT_APP_DIR, target = process.env.CARGO_TARGET_DIR, dir = fixture();
   const write = (path, text) => writeFileSync(resolve(dir, path), text);
   delete process.env.CARGO_TARGET_DIR;
+  delete process.env.EXACT_MAC_BIN;
   try {
     process.env.EXACT_APP_DIR = dir;
     const app = resolveApp(dir), source = resolve(dir, 'source.swift');
@@ -585,6 +612,7 @@ test('macOS freshness checks the full product receipt when the bundle carries a 
     write('source.swift', 'before');
   } finally {
     if (checkOut === undefined) delete process.env.EXACT_BUILD_CHECK_OUT; else process.env.EXACT_BUILD_CHECK_OUT = checkOut;
+    if (macBin === undefined) delete process.env.EXACT_MAC_BIN; else process.env.EXACT_MAC_BIN = macBin;
     if (previous === undefined) delete process.env.EXACT_APP_DIR; else process.env.EXACT_APP_DIR = previous;
     if (target === undefined) delete process.env.CARGO_TARGET_DIR; else process.env.CARGO_TARGET_DIR = target;
     rmSync(dir, { recursive: true, force: true });
@@ -592,11 +620,12 @@ test('macOS freshness checks the full product receipt when the bundle carries a 
 });
 
 test('a development drive rebuilds after a first macOS release build with a stripped receipt', async () => {
-  const saved = { app: process.env.EXACT_APP_DIR, target: process.env.CARGO_TARGET_DIR, trust: process.env.EXACT_UPDATE_TRUST, check: process.env.EXACT_BUILD_CHECK_OUT };
+  const saved = { app: process.env.EXACT_APP_DIR, target: process.env.CARGO_TARGET_DIR, trust: process.env.EXACT_UPDATE_TRUST, check: process.env.EXACT_BUILD_CHECK_OUT, macBin: process.env.EXACT_MAC_BIN };
   const dir = fixture();
   delete process.env.CARGO_TARGET_DIR;
   delete process.env.EXACT_UPDATE_TRUST;
   delete process.env.EXACT_BUILD_CHECK_OUT;
+  delete process.env.EXACT_MAC_BIN;
   try {
     process.env.EXACT_APP_DIR = dir;
     const app = resolveApp(dir), paths = appleArtifacts(app);
@@ -634,6 +663,7 @@ test('a development drive rebuilds after a first macOS release build with a stri
     assert.ok(nativeBuild('macos', app, { sample: true }).changed.length > 0);
   } finally {
     if (saved.check === undefined) delete process.env.EXACT_BUILD_CHECK_OUT; else process.env.EXACT_BUILD_CHECK_OUT = saved.check;
+    if (saved.macBin === undefined) delete process.env.EXACT_MAC_BIN; else process.env.EXACT_MAC_BIN = saved.macBin;
     if (saved.trust === undefined) delete process.env.EXACT_UPDATE_TRUST; else process.env.EXACT_UPDATE_TRUST = saved.trust;
     if (saved.app === undefined) delete process.env.EXACT_APP_DIR; else process.env.EXACT_APP_DIR = saved.app;
     if (saved.target === undefined) delete process.env.CARGO_TARGET_DIR; else process.env.CARGO_TARGET_DIR = saved.target;
@@ -762,4 +792,226 @@ test('losing the verification read cannot undo a turn the scene reported', async
     async land(result) { return { ...result, epoch: 3 }; },
   }, 'landscapeRight');
   assert.deepEqual(result, { orientation: 'landscapeRight', epoch: 3 });
+});
+
+test('app-cli snapshots an explicit --plan fixture into a run-owned directory for checked Apple runs', () => {
+  const dir = fixture();
+  for (const name of ['one', 'two']) writeFileSync(resolve(dir, `${name}.test.contract`), 'test "opens"\n');
+  const fixturePlan = resolve(dir, 'fixture.plan');
+  writeFileSync(fixturePlan, 'original fixture bytes');
+  writeFileSync(resolve(dir, 'app.module.json'), '{"original":true}');
+  try { run(`
+    import assert from 'node:assert/strict';
+    import { mock } from 'bun:test';
+    import * as processes from 'node:child_process';
+    import * as shells from './scripts/app-shells.mjs';
+    import * as builds from './scripts/web-build.mjs';
+    import { readFileSync, writeFileSync } from 'node:fs';
+    import { basename, dirname, resolve } from 'node:path';
+    const spawn = processes.spawn, seenPlans = [];
+    mock.module('./scripts/app-shells.mjs', () => ({ ...shells, platformOf: () => null }));
+    mock.module('./scripts/web-build.mjs', () => ({ ...builds, privateNativeBuild: () => ({ env: {}, seed() {}, close() {} }) }));
+    mock.module('node:child_process', () => ({ ...processes, spawn(command, args, options) {
+      if (basename(args[0]) === 'agent-build.mjs') {
+        writeFileSync(options.env.EXACT_BUILD_CHECK_OUT, '{"checked":true}');
+      } else if (basename(args[0]) === 'agent.mjs') {
+        const plan = args[args.indexOf('--plan') + 1];
+        seenPlans.push({ plan, bytes: readFileSync(plan, 'utf8'), mod: readFileSync(resolve(dirname(plan), 'app.module.json'), 'utf8') });
+        // Recompile the original fixture in place between test launches.
+        writeFileSync(${JSON.stringify(fixturePlan)}, 'recompiled between launches');
+        writeFileSync(resolve(process.env.EXACT_APP_DIR, 'app.module.json'), '{"original":false}');
+      }
+      return spawn(command, ['-e', ''], options);
+    } }));
+    const { run } = await import('./scripts/app-cli.mjs');
+    const listeners = process.listeners('exit');
+    assert.equal(await run({ dir: process.env.EXACT_APP_DIR, name: 'launch-once', exact2: process.cwd(), args: ['test', 'macos', '--plan', ${JSON.stringify(fixturePlan)}] }), 0);
+    for (const fn of process.listeners('exit').filter(fn => !listeners.includes(fn))) { process.off('exit', fn); fn(0); }
+    assert.equal(seenPlans.length, 2);
+    for (const seen of seenPlans) {
+      assert.notEqual(seen.plan, ${JSON.stringify(fixturePlan)});
+      assert.equal(seen.bytes, 'original fixture bytes');
+      assert.equal(seen.mod, '{"original":true}');
+    }
+  `, dir); } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('checked reloads keep startup app info, backend origin and app.id without re-resolving file: deps', () => {
+  const dir = fixture();
+  try { run(`
+    import assert from 'node:assert/strict';
+    import { createHash } from 'node:crypto';
+    import { mkdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs';
+    import { dirname, resolve } from 'node:path';
+    import { appleArtifacts, appleRunBinary } from './host/apple/build.mjs';
+    import { buildFirst, checkedApp, nativeBuild } from './scripts/agent-build.mjs';
+    import { resolveApp } from './scripts/app.mjs';
+    const dir = process.env.EXACT_APP_DIR;
+    const pkgSrc = resolve(dir, 'packages/p'), pkgInstalled = resolve(dir, 'node_modules/@x/p');
+    mkdirSync(pkgSrc, { recursive: true }); mkdirSync(pkgInstalled, { recursive: true });
+    writeFileSync(resolve(pkgSrc, 'package.json'), '{"name":"@x/p","version":"1.0.0"}');
+    writeFileSync(resolve(pkgInstalled, 'package.json'), '{"name":"@x/p","version":"1.0.0"}');
+    writeFileSync(resolve(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, dependencies: { '@x/p': 'file:./packages/p' } }));
+    writeFileSync(resolve(dir, 'app.ts'), "export const origin = 'http://127.0.0.1:4400';\\n");
+    const app = resolveApp(dir);
+    const paths = appleArtifacts(app), bin = appleRunBinary(app);
+    mkdirSync(dirname(bin), { recursive: true });
+    const compat = { id: 'a'.repeat(32), inputs: { app: app.id, platform: 'macos' }, embedded: { typescript: true } };
+    const machO = Buffer.alloc(32); machO.writeUInt32LE(0xfeedfacf, 0);
+    writeFileSync(bin, Buffer.concat([machO, Buffer.from(JSON.stringify(compat), 'utf8')]));
+    const time = new Date(Date.now() + 60_000);
+    const receipt = resolve(paths.products, 'receipt.json'), bundled = resolve(paths.bundle, 'Contents/Resources/receipt.json');
+    const body = JSON.stringify({ target: paths.target, started: time.toISOString(), build: { trust: 'development', backendOrigin: 'http://127.0.0.1:4400', compat, binary: { sha256: 'dev', inputs: [], missing: [], directories: [] } } });
+    for (const file of [receipt, bundled]) { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, body); utimesSync(file, time, time); }
+    process.env.EXACT_BUILD_CHECK_OUT = resolve(dir, '.exact/checked');
+    mkdirSync(dirname(process.env.EXACT_BUILD_CHECK_OUT), { recursive: true });
+    assert.equal(await buildFirst('macos', app, { wait() {} }), 0);
+    const checked = readFileSync(process.env.EXACT_BUILD_CHECK_OUT, 'utf8');
+    // Rename file: dependency source, change app.id, and edit .exact/backend-origin mid-run.
+    renameSync(pkgSrc, resolve(dir, 'packages/p-moved'));
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'launch-once', app: { id: 'com.exact.renamed', name: 'Launch Once' } }));
+    writeFileSync(resolve(dir, '.exact/backend-origin'), 'http://127.0.0.1:9999\\n');
+    const reused = checkedApp('macos', dir, checked, process.env);
+    assert.ok(reused);
+    assert.equal(reused.id, 'com.exact.launch-once');
+    const state = nativeBuild('macos', reused, { checked });
+    assert.equal(state.checked, true);
+    assert.deepEqual(state.changed, []);
+    assert.equal(state.backendOrigin, 'http://127.0.0.1:4400');
+  `, dir); } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('default -> explicit B -> default follows .exact/simulator, bootstatus retries on recovery, failed keyboard probe is uncached, and unexpected disconnect evicts cache', () => {
+  const dir = fixture();
+  try { run(`
+    import assert from 'node:assert/strict';
+    import { mock } from 'bun:test';
+    import { EventEmitter } from 'node:events';
+    import { PassThrough } from 'node:stream';
+    import * as processes from 'node:child_process';
+    import * as net from 'node:net';
+    import * as devices from './host/apple/devices.mjs';
+    import * as builds from './host/apple/build.mjs';
+    import * as launch from './scripts/agent-launch.mjs';
+    import * as wire from './scripts/agent-wire.mjs';
+    import * as touches from './host/apple/touches.mjs';
+    import * as cleanup from './scripts/sweep.mjs';
+    import * as tools from './scripts/tools.mjs';
+    import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+    import { dirname, resolve } from 'node:path';
+    import { appleExecutableName, resolveApp } from './scripts/app.mjs';
+    const dir = process.env.EXACT_APP_DIR, app = resolveApp(dir), records = resolve(dir, 'kb');
+    const paths = builds.appleArtifacts(app, { destination: 'ios-simulator' });
+    const receipt = resolve(paths.products, 'receipt.json'), time = new Date(Date.now() + 60000);
+    mkdirSync(paths.bundle, { recursive: true }); mkdirSync(dirname(receipt), { recursive: true });
+    writeFileSync(receipt, JSON.stringify({ target: paths.target, started: time.toISOString(), build: { trust: 'development' } }));
+    utimesSync(receipt, time, time);
+    const states = { A: 'Booted', B: 'Booted' };
+    let bootstatusFailOnce = false, kbReads = 0, kbFailFirst = true, activeSocket = null, testIndex = 0;
+    const container = udid => resolve(dir, udid + '.app');
+    for (const udid of ['A', 'B']) {
+      mkdirSync(resolve(container(udid), '_CodeSignature'), { recursive: true });
+      for (const part of [appleExecutableName(app, true), 'receipt.json', '_CodeSignature/CodeResources']) {
+        const f = resolve(container(udid), part); writeFileSync(f, 'installed'); utimesSync(f, 1, 1);
+      }
+    }
+    mkdirSync(resolve(paths.bundle, '_CodeSignature'), { recursive: true });
+    for (const part of [appleExecutableName(app, true), 'receipt.json', '_CodeSignature/CodeResources']) {
+      const f = resolve(paths.bundle, part); writeFileSync(f, 'installed'); utimesSync(f, 1, 1);
+    }
+    const simctl = args => {
+      if (args[1] === 'list') return { status: 0, stdout: JSON.stringify({ devices: { 'com.apple.CoreSimulator.SimRuntime.iOS-27-0': ['A', 'B'].map(udid => ({
+        udid, name: udid, state: states[udid], deviceTypeIdentifier: 'com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro',
+      })) } }), stderr: '' };
+      if (args[1] === 'get_app_container') return { status: 0, stdout: container(args[2]), stderr: '' };
+      if (args[1] === 'boot') { states[args[2]] = 'Booted'; return { status: 0, stdout: '', stderr: '' }; }
+      if (args[1] === 'bootstatus') {
+        if (bootstatusFailOnce) { bootstatusFailOnce = false; return { status: 1, stdout: '', stderr: 'transient bootstatus failure' }; }
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      if (args[1] === 'shutdown') { states[args[2]] = 'Shutdown'; return { status: 0, stdout: '', stderr: '' }; }
+      if (args[1] === 'spawn' && args[3] === 'defaults' && args[4] === 'read') {
+        kbReads++;
+        if (kbFailFirst) { kbFailFirst = false; return { status: 1, stdout: '', stderr: 'simctl busy' }; }
+        return { status: 0, stdout: '0', stderr: '' };
+      }
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const file = resolve(dir, 'edge.test.contract');
+    const authored = ['active-drop', 'bootstatus-recover', 'passes'].map(name => ({ name, steps: [{ op: 'clock', arg: 'data', line: 2 }] }));
+    const realSpawnSync = processes.spawnSync;
+    mock.module('./scripts/tools.mjs', () => ({ ...tools, contractTool: () => ({ cmd: 'contract', pre: [] }) }));
+    mock.module('./scripts/sweep.mjs', () => ({ ...cleanup, startSweep() {} }));
+    mock.module('node:child_process', () => ({ ...processes,
+      spawnSync(cmd, args, opts) {
+        if (cmd === 'git') return realSpawnSync(cmd, args, opts);
+        if (cmd === 'contract') return { status: 0, stdout: JSON.stringify({ tests: authored, properties: [] }), stderr: '' };
+        return simctl(args);
+      },
+      spawn(cmd, args) {
+        const child = new EventEmitter(); child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => {};
+        const r = simctl(args);
+        queueMicrotask(() => { if (r.stdout) child.stdout.write(r.stdout); if (r.stderr) child.stderr.write(r.stderr); child.emit('close', r.status); });
+        return child;
+      },
+    }));
+    mock.module('node:net', () => ({ ...net, connect() {
+      const socket = new EventEmitter(); socket.end = () => socket.emit('close');
+      activeSocket = socket;
+      queueMicrotask(() => socket.emit('connect'));
+      return socket;
+    } }));
+    mock.module('./scripts/agent-launch.mjs', () => ({ ...launch, exclusiveIOS: (u, i, open) => open() }));
+    const { withSoftwareKeyboard } = devices;
+    mock.module('./host/apple/devices.mjs', () => ({ ...devices,
+      withSoftwareKeyboard: (dev, open) => withSoftwareKeyboard(dev, open, { records }),
+      showSimulator() {}, crashWatch: () => () => [], keepInstalledRelease: () => ({ install: false }),
+    }));
+    mock.module('./host/apple/touches.mjs', () => ({ ...touches, withAccessibilityRuntime: (u, e, open) => open() }));
+    mock.module('./scripts/agent-wire.mjs', () => ({ ...wire,
+      simulatorConsole: () => ({ done: states[process.env.EXACT_SIM || 'B'] !== 'Booted', retry: () => false, exited: Promise.resolve(0), process: { kill() {} } }),
+      jsonLines: () => {
+        let rejectPending = null;
+        return {
+          next: async () => ({ ready: true }),
+          ask: (req) => new Promise((ok, fail) => {
+            if (req?.op === 'clock' && testIndex === 0) {
+              testIndex++;
+              rejectPending = fail;
+              // Simulate simulator shutdown mid-test while the carrier is active.
+              states.B = 'Shutdown';
+              bootstatusFailOnce = true;
+              queueMicrotask(() => activeSocket.emit('close'));
+              return;
+            }
+            ok(req?.op === 'boxes' ? { scale: 2, boxes: {}, origins: {}, sizes: {}, spaces: {}, spaceOwners: {}, spacers: {}, anchors: {}, stickies: {}, stickyRules: {}, timelines: {} } : req?.op === 'tree' ? { nodes: [] } : { mutationRequests: 0 });
+          }),
+          fail(msg) { rejectPending?.(new Error(msg)); },
+        };
+      },
+    }));
+    const fsAssets = await import('./host/apple/assets.mjs');
+    mock.module('./host/apple/assets.mjs', () => ({ ...fsAssets, simulatorAssetRoot: installed => installed }));
+    // 1. default -> explicit B -> default must follow updated .exact/simulator to B.
+    mkdirSync(resolve(dir, '.exact'), { recursive: true });
+    writeFileSync(resolve(dir, '.exact/simulator'), 'A\\n');
+    const opts = { app: app.id, dir, cached: true };
+    assert.equal(devices.chooseSimulator(undefined, opts).udid, 'A');
+    assert.equal(devices.chooseSimulator('B', opts).udid, 'B');
+    assert.equal(readFileSync(resolve(dir, '.exact/simulator'), 'utf8').trim(), 'B');
+    assert.equal(devices.chooseSimulator(undefined, opts).udid, 'B');
+    // 2. Failed keyboard probe must not stay cached; next launch retries and succeeds.
+    const c1 = await withSoftwareKeyboard({ udid: 'B' }, () => ({ close() {} }), { records }); await c1.close();
+    assert.equal(kbReads, 1);
+    const c2 = await withSoftwareKeyboard({ udid: 'B' }, () => ({ close() {} }), { records }); await c2.close();
+    assert.equal(kbReads, 2);
+    const c3 = await withSoftwareKeyboard({ udid: 'B' }, () => ({ close() {} }), { records }); await c3.close();
+    assert.equal(kbReads, 2, 'successful probe is cached');
+    // 3. Unexpected carrier disconnect evicts B with retryBoot; transient bootstatus -b failure fails one test and third test recovers.
+    process.env.EXACT_SIM = 'B';
+    const { runTests } = await import('./scripts/agent-test.mjs');
+    const res = await runTests({ host: 'ios', app: dir, file });
+    assert.deepEqual(res.results.map(t => [t.name, t.failures.length]), [['active-drop', 1], ['bootstatus-recover', 1], ['passes', 0]], JSON.stringify(res.results));
+    assert.match(res.results[1].failures[0], /simctl bootstatus: transient bootstatus failure/);
+  `, dir); } finally { rmSync(dir, { recursive: true, force: true }); }
 });

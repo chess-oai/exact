@@ -42,11 +42,12 @@ extension ExactSidebarController {
     func applyItemControls() {
         let presenter = exactView.session.presenter
         let split = presenter.navigationHost.split
-        let items = [sidebarItem, pageItem, detailItem, inspectorItem].compactMap { $0 }
+        let items = [sidebarItem, pageItem, middleItem, detailItem, inspectorItem].compactMap { $0 }
         // An item gone, as an inspector its route no longer has, gives back the accessories it showed
         releaseItemControls(except: Set(items.map(ObjectIdentifier.init)))
         if let sidebarItem { apply(sidebarItem, from: presenter.sidebarHost.tablist) }
         apply(pageItem, from: split.pageRoute)
+        if let middleItem { apply(middleItem, from: split.shown?.middle) }
         apply(detailItem, from: split.detailBase)
         if let inspectorItem { apply(inspectorItem, from: inspectorNode) }
     }

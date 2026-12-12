@@ -43,7 +43,7 @@ impl<D: DataSource> Presenter<D> {
             if p.scale != (1., 1.)
                 || p.rotate != 0.
                 || p.transform.is_some()
-                || [Property::Scale, Property::Rotate]
+                || [Property::Scale, Property::Rotate, Property::Transform]
                     .into_iter()
                     .any(|prop| self.host.engine().is_active(motion_node(child.key), prop))
                 || (child.key != b.wrapper
@@ -118,9 +118,14 @@ impl<D: DataSource> Presenter<D> {
                 || p.scale != (1., 1.)
                 || p.rotate != 0.
                 || p.transform.is_some()
-                || [Property::Translate, Property::Scale, Property::Rotate]
-                    .into_iter()
-                    .any(|prop| self.host.engine().is_active(motion_node(node.key), prop))
+                || [
+                    Property::Translate,
+                    Property::Scale,
+                    Property::Rotate,
+                    Property::Transform,
+                ]
+                .into_iter()
+                .any(|prop| self.host.engine().is_active(motion_node(node.key), prop))
             {
                 return None;
             }

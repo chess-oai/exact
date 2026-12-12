@@ -114,6 +114,9 @@ fn tree(element: &Element) -> (Kernel, BTreeMap<String, ViewId>) {
                 _ => panic!("unknown case attribute {name}"),
             };
             let value = match value {
+                serde_json::Value::Bool(v) if p.kind() == exact_kernel::PropKind::Str => {
+                    PropValue::Str(if *v { "true" } else { "false" }.into())
+                }
                 serde_json::Value::Bool(v) => PropValue::Bool(*v),
                 serde_json::Value::Number(v) => PropValue::Int(v.as_i64().unwrap()),
                 serde_json::Value::String(v) => PropValue::Str(v.as_str().into()),

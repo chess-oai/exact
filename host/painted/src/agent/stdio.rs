@@ -122,6 +122,8 @@ fn handle_request<D: DataSource + Default>(
     // painted below.
     #[cfg(target_os = "linux")]
     p.web_turn(true);
+    #[cfg(not(target_os = "linux"))]
+    p.refuse_web_frames();
     let reply = p.settle_scroll_commands(line, reply);
     // The moments this command's commits caused, after them and before its picture.
     p.hatch_moments();
@@ -166,6 +168,8 @@ pub(super) fn each_request<D: DataSource + Default>(
         // a request or a wake committed.
         #[cfg(target_os = "linux")]
         p.web_turn(true);
+        #[cfg(not(target_os = "linux"))]
+        p.refuse_web_frames();
         #[cfg(target_os = "linux")]
         let web = p.web_wake_fd().unwrap_or(-1);
         #[cfg(not(target_os = "linux"))]

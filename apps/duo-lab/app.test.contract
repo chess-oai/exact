@@ -16,13 +16,16 @@ test "flat and wide, the list and its detail take a book fold's halves" on web
   expect layout "pane-detail" right == 951
   expect layout "pane-detail" top == layout "pane-list" top
   expect layout "pane-list" right == layout "pane-detail" left
-  // The scrollers reach the line and the display's edges; inside them the content rests off the band a fold would
-  // make, 455.5 to 495.5
+  // Flat, there is no fold band: the scrollers meet at 50% with normal inner gutters, and the detail pane does not
+  // scroll horizontally
   expect layout "item-list" left == 0
   expect layout "item-list" right == 475.5 within 0.5
   expect layout "detail-scroll" right == 951
-  expect layout "fold-readout" right == 443.5 within 0.5
-  expect layout "detail-title" left == 512 within 1
+  expect layout "fold-readout" right == 463.5 within 0.5
+  expect layout "detail-title" left == 491.5 within 1
+  tap "detail-scroll" wheel 80 0
+  clock settle
+  expect layout "detail-title" left == 491.5 within 1
   // The line is a point just left of the detail, drawn by its right border, and each scroller meets its pane's edge at
   // the line
   expect layout "pane-line" right == layout "pane-detail" left

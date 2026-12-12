@@ -72,14 +72,19 @@ struct SheetHeader: SheetHeading {
     private static let prominent: Set<String> = ["filled", "bordered-prominent", "prominent-glass", "prominent-clear-glass"]
 
     /// The words on a button: its title, else its name (a close symbol's `aria-label`).
-    static func words(of button: NodeView) -> String {
+    /// `unshown`: a stack's Back control that `visibility` hides still gives its authored words,
+    /// or `"Cancel"` where it has neither words nor `aria-label`.
+    static func words(of button: NodeView, unshown: Bool = false) -> String {
         let shown = button.isNativeButton ? button.face?.title ?? "" : button.drawnContent
-        return shown.isEmpty ? button.authoredLabel ?? "" : shown
+        let named = shown.isEmpty ? button.authoredLabel ?? "" : shown
+        guard named.isEmpty, unshown else { return named }
+        let hidden = button.childNodes.map(\.unshownContent).filter { !$0.isEmpty }.joined(separator: " ")
+        return hidden.isEmpty ? "Cancel" : hidden
     }
 
     /// `route`'s header as its sheet shows it. `back` names the stack's Back control.
     static func read(route: NodeView, back: String?) -> Read {
-        read(route, back: back) { rule, button in back.flatMap { name in rule.items.first { $0.props["id"] == name && button($0) } } }
+        read(route, back: back) { rule, button in back.flatMap { name in rule.items.first { $0.props["id"] == name && button($0, true) } } }
     }
 
     /// `dialog`'s header as its sheet shows it, where it is one (LLP 1141.004
@@ -88,7 +93,7 @@ struct SheetHeader: SheetHeading {
     static func read(dialog: NodeView) -> SheetHeader? {
         let shown = read(dialog, back: nil) { rule, button in
             rule.items.first { item in
-                guard button(item), let invocation = item.presenter?.invocation(of: item) else { return false }
+                guard button(item, false), let invocation = item.presenter?.invocation(of: item) else { return false }
                 return invocation.action == .close && invocation.target === dialog
             }
         }
@@ -96,19 +101,19 @@ struct SheetHeader: SheetHeading {
         return header
     }
 
-    private static func read(_ node: NodeView, back: String?, cancel: (HeaderRule, (NodeView) -> Bool) -> NodeView?) -> Read {
+    private static func read(_ node: NodeView, back: String?, cancel: (HeaderRule, (NodeView, Bool) -> Bool) -> NodeView?) -> Read {
         // The sheet's row stands for the stack's Back control even when CSS hides the authored button.
         guard let rule = HeaderRule(route: node, back: back, backIsPlatforms: true, projected: true) else { return .none }
         if let tap = rule.tap { return .kept("its heading is inside a pressable (#\(tap.id)), and a sheet's title is not pressed") }
         let children = { (node: NodeView) in node.childNodes }
         // A push button says words and presses: one that opens a menu, shows no word or is not shown is not one.
-        let button = { (node: NodeView) in
+        let button = { (node: NodeView, isBack: Bool) in
             node.pressable && node.presenter?.invocation(of: node).map({ $0.opens && $0.target.props["popover"] != nil }) != true
-                && node.style["display"]?.string != "none" && !words(of: node).isEmpty
+                && node.style["display"]?.string != "none" && !words(of: node, unshown: isBack && node.cssVisibilityHidden).isEmpty
         }
         let cancel = cancel(rule, button)
         let accented = rule.items.filter { $0 !== cancel && prominent.contains($0.face?.style ?? "") && $0.props["destructive"] != "true" }
-        let confirm = accented.count == 1 && button(accented[0]) ? accented[0] : nil
+        let confirm = accented.count == 1 && button(accented[0], false) ? accented[0] : nil
         // An unseen button shows nothing, so the rows stand for a header that holds one; one its author keeps
         // (`appearance: none`, LLP 1075.003 §9.10) stays in the page with its box.
         let unseen = Set(rule.unseen.filter { !($0.wrote("appearance") && $0.style["appearance"]?.string == "none") }.map(ObjectIdentifier.init))
@@ -145,13 +150,31 @@ final class RouteChromeLine: NSView {
     }
 }
 
+/// A sheet button's cell: exposes the spoken label when it differs from the drawn title.
+private final class RouteChromeButtonCell: NSButtonCell {
+    override func accessibilityAttributeValue(_ attribute: NSAccessibility.Attribute) -> Any? {
+        if let button = controlView as? RouteChromeButton,
+           let spoken = button.spokenLabel, spoken != button.title,
+           attribute == .title || attribute == .description {
+            return spoken
+        }
+        return super.accessibilityAttributeValue(attribute)
+    }
+}
+
 /// A sheet's own push button. It is a Tab stop as Keyboard Navigation has
 /// an `NSButton`, by the setting the session reads (a drive's or a test's
 /// stands in for the person's, KeyViewLoopMac.swift).
 final class RouteChromeButton: NSButton, InspectionOwned {
+    override class var cellClass: AnyClass? { get { RouteChromeButtonCell.self } set {} }
+    var spokenLabel: String?
     var inspectionViewId: UInt32? { tag > 0 ? UInt32(exactly: tag) : nil }
     override var acceptsFirstResponder: Bool { KeyboardNavigation.on && isEnabled }
     override var canBecomeKeyView: Bool { acceptsFirstResponder && !isHiddenOrHasHiddenAncestor }
+    override func accessibilityTitle() -> String? {
+        if let spokenLabel, spokenLabel != title { return spokenLabel }
+        return super.accessibilityTitle()
+    }
 }
 
 /// The title row's label, which shows the heading the sheet takes out of its header: the heading's element
@@ -161,7 +184,11 @@ final class RouteChromeButton: NSButton, InspectionOwned {
 final class RouteChromeTitle: NSTextField, InspectionOwned {
     weak var heading: NodeView?
     var inspectionViewId: UInt32? { heading?.id }
+    override func isAccessibilityElement() -> Bool {
+        heading.map { !$0.accessibleName.isEmpty } ?? super.isAccessibilityElement()
+    }
     override func accessibilityLabel() -> String? { heading?.accessibleName ?? super.accessibilityLabel() }
+    override func accessibilityValue() -> String? { heading?.accessibleName ?? super.accessibilityValue() }
 }
 
 /// A modal route's sheet, as its window's content: the title row, the
@@ -417,18 +444,28 @@ extension DialogHost {
         reportRouteCovers()
         // The sheet's window is named as its title row says, for whoever asks AppKit (VoiceOver, the Window menu).
         let name = header?.title ?? ""
+        let spokenTitle = header?.heading?.accessibleName ?? name
         if sheet.window.title != name { sheet.window.title = name }
-        let row = { (node: NodeView?) in node.map { (SheetHeader.words(of: $0), $0.id, !$0.disabled) } }
+        if sheet.window.accessibilityTitle() != spokenTitle { sheet.window.setAccessibilityTitle(spokenTitle) }
+        let row = { (node: NodeView?, unshown: Bool) in
+            node.map { (SheetHeader.words(of: $0, unshown: unshown && $0.cssVisibilityHidden), $0.id, !$0.disabled) }
+        }
         chrome.onBack = { [weak presenter] in _ = presenter?.navigationHost.goBack() }
         let back = entry.route && entry.dialog.props["navigationBar"] != "none" && entry.routeBase !== entry.dialog && presenter.navigationHost.backOffered
         chrome.back.isEnabled = presenter.navigationHost.back != nil
         // The heading's authored typography on the title's words (LLP 1115 §2).
         let font = header?.heading?.authoredTitleFont(over: RouteChrome.titleFont) ?? RouteChrome.titleFont
         // A dialog's Escape is its own close request, which fires `cancel` (DialogsMac.swift), not its Cancel's press.
-        let changed = chrome.show(title: header?.title, font: font, back: back, cancel: back ? nil : row(header?.cancel), confirm: row(header?.confirm),
+        let changed = chrome.show(title: header?.title, font: font, back: back, cancel: back ? nil : row(header?.cancel, entry.route), confirm: row(header?.confirm, false),
                                   escapes: entry.route && dismissalOwner(of: entry.dialog).props["closedby"] != "none")
         chrome.title.heading = header?.heading
-        chrome.cancel.setAccessibilityIdentifier(back ? nil : header?.cancel?.props["testId"])
+        let cancelNode = back ? nil : header?.cancel
+        let cancelSpoken = cancelNode.flatMap { $0.accessibleName.isEmpty ? nil : $0.accessibleName }
+        (chrome.cancel as? RouteChromeButton)?.spokenLabel = cancelSpoken
+        chrome.cancel.setAccessibilityLabel(cancelSpoken)
+        chrome.cancel.setAccessibilityIdentifier(cancelNode?.props["testId"])
+        (chrome.confirm as? RouteChromeButton)?.spokenLabel = header?.confirm?.accessibleName
+        chrome.confirm.setAccessibilityLabel(header?.confirm?.accessibleName)
         chrome.confirm.setAccessibilityIdentifier(header?.confirm?.props["testId"])
         guard fits, changed else { return }
         // Its rows take another height: the content's maximum and the window's size follow.

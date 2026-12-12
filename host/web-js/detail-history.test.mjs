@@ -3,10 +3,11 @@
 // list, as the app's own Back does, rather than to a page the app no longer holds. With an entry ahead, which only a
 // push drops, or two new visits in its place, it is pushed.
 import { test, expect, beforeAll, afterAll } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const SOURCE = `routes nav
   home "/"

@@ -216,6 +216,7 @@ struct State {
     /// when the fence lifts), for a worker to destroy, as queued jobs are.
     discard: Vec<OwnedWork>,
     notified: bool,
+    pumping: u32,
     wake: Option<Wake>,
     /// The asynchronous core's bookkeeping (LLP 1120); idle with workers.
     book: asynch::Book,
@@ -249,6 +250,7 @@ struct Shared {
     before_stream_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Open two-way sockets by stream ticket (LLP 1016.000 D7; `stream.rs`).
     sockets: Mutex<std::collections::HashMap<u64, stream::Socket>>,
+    render: Mutex<reach::RenderGates>,
     /// Long polls waiting to ask again, by stream ticket (LLP 1016.000 D8;
     /// `longpoll.rs`): the attempt, when it asks, and what failed.
     retrying: Mutex<std::collections::HashMap<u64, (u32, std::time::Instant, String)>>,
@@ -464,6 +466,7 @@ impl Core {
             #[cfg(test)]
             before_stream_release: Mutex::default(),
             sockets: Mutex::default(),
+            render: Mutex::default(),
             retrying: Mutex::default(),
             fetch_fault: Mutex::default(),
             #[cfg(test)]
@@ -675,7 +678,7 @@ impl Core {
         self.shared.processes.drained.notify_all();
         place_waiting(&mut state);
         cache::serve_ready(&mut state);
-        if has_ready(&state) {
+        if state.pumping == 0 && has_ready(&state) {
             wake(&mut state);
         }
         // The independent lane's bytes and perhaps a stream's place, which
@@ -733,20 +736,6 @@ impl Core {
     pub fn waker(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
         let shared = self.shared.clone();
         std::sync::Arc::new(move || wake(&mut shared.state.lock().unwrap()))
-    }
-
-    /// Acknowledge a coalesced wake, including turns used by refusal
-    /// settlement.
-    pub fn begin_pump(&self) {
-        // A refusal made by waiting admission keeps its wake (LLP 1162 D1).
-        self.shared.state.lock().unwrap().notified = false;
-        self.resume_waiting();
-        let mut state = self.shared.state.lock().unwrap();
-        // A refusal may use this turn instead of a completion. Preserve the
-        // completion wake even in that case. An extra empty pump is harmless.
-        if has_ready(&state) {
-            wake(&mut state);
-        }
     }
 
     fn retire(&mut self) {
@@ -1287,7 +1276,7 @@ fn execute(
     let limit = body_to::limit(&request);
     let within = overlap || reads_within_ceiling(&request);
     let timeout = request.timeout_ms;
-    let fetch = reach::gate_fetch(fetch.clone(), request.reach);
+    let fetch = reach::gate_fetch(fetch.clone(), &request, Some((cache_job.0, cache_job.1)));
     // The whole exchange, headers and body, ends by the deadline: the
     // platform's idle timeout alone would let a server that trickles bytes
     // hold the ordered lane for as long as it likes. It is armed before a
@@ -1471,6 +1460,7 @@ mod forget;
 mod lane;
 mod reach;
 use lane::Lane;
+pub use reach::RenderHttpStarts;
 mod admission;
 mod body;
 mod body_to;

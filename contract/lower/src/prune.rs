@@ -236,6 +236,9 @@ fn drop_dead_declarations(
         retain_mask(&mut ex.root.actions, &keep);
         retain_mask(&mut ex.action_owners, &keep);
         retain_mask(&mut ex.action_instances, &keep);
+        if ex.action_captures.len() == keep.len() {
+            retain_mask(&mut ex.action_captures, &keep);
+        }
         retain_mask(&mut root_types.actions, &keep);
     }
     ex.thunks.retain(|t| {

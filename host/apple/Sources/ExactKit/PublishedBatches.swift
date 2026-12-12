@@ -4,17 +4,25 @@ import Foundation
 /// one; that queued drain still owns scheduling until it has checked for work.
 final class PublishedBatches {
     typealias Item = (kind: ExactSession.Published, completion: RuntimeCompletion)
+    enum AppendAction { case none, land, flushDeferred }
+
+    let aligner = FillLandingAligner()
     private let lock = NSLock()
     private var items: [Item?] = []
     private var cursor = 0
     private var count = 0
     private var scheduled = false
+    private var deferred = false
     #if DEBUG
     private var drains = 0
     var scheduledDrains: Int { lock.withLock { drains } }
     #endif
 
     func append(_ item: Item) -> Bool {
+        appendItem(item, wakeDeferred: false) == .land
+    }
+
+    func appendItem(_ item: Item, wakeDeferred: Bool) -> AppendAction {
         lock.withLock {
             if count == items.count {
                 var grown = [Item?](repeating: nil, count: max(1, items.count * 2))
@@ -24,11 +32,53 @@ final class PublishedBatches {
             }
             items[(cursor + count) % items.count] = item
             count += 1
-            guard !scheduled else { return false }
-            scheduled = true
-            #if DEBUG
-            drains += 1
-            #endif
+            if !scheduled {
+                scheduled = true
+                #if DEBUG
+                drains += 1
+                #endif
+                return .land
+            }
+            if deferred && wakeDeferred { return .flushDeferred }
+            return .none
+        }
+    }
+
+    var hasNonFill: Bool {
+        lock.withLock {
+            for offset in 0..<count {
+                if case .fill = items[(cursor + offset) % items.count]!.kind { continue }
+                return true
+            }
+            return false
+        }
+    }
+
+    func deferDrain() -> Bool {
+        lock.withLock {
+            guard count > 0, scheduled, !deferred else { return false }
+            for offset in 0..<count {
+                if case .fill = items[(cursor + offset) % items.count]!.kind { continue }
+                return false
+            }
+            deferred = true
+            return true
+        }
+    }
+
+    func takeDeferred() -> Bool {
+        lock.withLock {
+            guard deferred else { return false }
+            deferred = false
+            return true
+        }
+    }
+
+    func cancelDeferred() -> Bool {
+        lock.withLock {
+            guard deferred else { return false }
+            deferred = false
+            scheduled = false
             return true
         }
     }
@@ -97,34 +147,45 @@ extension ExactSession {
             batch.sequence = runtime.sequence.next()
             completion = RuntimeCompletion(lease: completion.lease, batch: batch)
         }
-        guard published.append((kind, completion)) else { return }
-        DispatchQueue.main.async { [weak self] in self?.landPublished() }
+        let isFill: Bool
+        if case .fill = kind { isFill = true } else { isFill = false }
+        switch published.appendItem((kind, completion), wakeDeferred: !isFill) {
+        case .land:
+            DispatchQueue.main.async { [weak self] in self?.landPublished() }
+        case .flushDeferred:
+            DispatchQueue.main.async { [weak self] in self?.flushDeferredFillLanding(onlyIfNonFill: true) }
+        case .none:
+            break
+        }
     }
     /// Wait for the slice in flight and land it: what shows, the agent and
     /// every read that must see it (T5, T7, T9).
     /// The outer drain reaches a fixed point with nothing left to land (T13).
     /// A callback inside a landing leaves queued batches to that landing.
     public func drainFill() {
+        cancelDeferredFillLanding()
         while true {
-            while stage != nil { finishStage() }
-            guard !landing, ownerInFlight || hasPublished() || !pending.isEmpty else { return }
+            guard !landing, ownerInFlight || hasPublished() || !pending.isEmpty || presenter.collections.waitingForOwner else { return }
             Owner.shared.sync {}
-            let hadWork = hasPublished() || !pending.isEmpty
+            let hadWork = hasPublished() || !pending.isEmpty || presenter.collections.waitingForOwner
             landFill()
-            if stage == nil, !hasPublished(), pending.isEmpty, !(ownerInFlight && hadWork) { return }
+            if presenter.collections.waitingForOwner { presenter.collections.resumeAfterOwnerIdle() }
+            if !hasPublished(), pending.isEmpty, !presenter.collections.waitingForOwner, !(ownerInFlight && hadWork) { return }
         }
     }
 
-    /// Before a carrier's request is served: every slice lands, then the views a reveal took down leave
+    /// Before a carrier's request is served: every slice lands, then the views a batch took down leave
     /// the window (§3.5), where `layout agree` calls one a stray. An apply in progress keeps what it holds.
     func drainForRead() {
         drainFill()
         if !applying, !landing { presenter.finishTeardown() }
     }
 
-    func landPublished() {
-        // Stopped at a staged batch: its reveal lands the rest (`finishStage`).
-        if landing || landFill() { published.yieldDrain(); return }
+    func landPublished(aligned: Bool = false) {
+        if !aligned, deferLateFillLanding() { return }
+        if !aligned { noteImmediatePublishedLanding() }
+        if landing { published.yieldDrain(); return }
+        landFill()
         if published.finishDrain() { DispatchQueue.main.async { [weak self] in self?.landPublished() } }
     }
 

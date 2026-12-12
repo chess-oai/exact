@@ -90,12 +90,12 @@ fn validate(arena: &NodeArena, ops: &[Op]) -> Result<capacity::Batch, ApplyError
             }
             Op::SetLooks { id, looks } => {
                 staged.require(op_index, *id)?;
-                let rows = crate::look_rows();
                 let mut last = None;
                 for (state, patch) in looks {
-                    // Each state once, ascending; only the look rows, set
-                    // or cleared.
-                    if !(crate::LOOK_HOVER..=crate::LOOK_FOCUS_VISIBLE).contains(state)
+                    // Each state once, ascending; only the rows `schema.json` admits for
+                    // that state, set or cleared.
+                    let rows = crate::look_rows_for(*state);
+                    if rows.is_empty()
                         || last.is_some_and(|l| l >= *state)
                         || !patch.mask.union(patch.written).minus(rows).is_empty()
                         || patch.validate_domain().is_err()
@@ -110,6 +110,15 @@ fn validate(arena: &NodeArena, ops: &[Op]) -> Result<capacity::Batch, ApplyError
             }
             Op::SetStyle { id, patch } => {
                 staged.require(op_index, *id)?;
+                // `outline-style: solid` is admitted in `:focus-visible` looks alone (LLP 1104 D6).
+                if patch.mask.has(crate::StyleId::OutlineStyle)
+                    && patch.outline_style == crate::OutlineStyle::Solid
+                {
+                    return Err(ApplyError::KeywordNotAdmitted {
+                        op_index,
+                        style: crate::StyleId::OutlineStyle,
+                    });
+                }
                 if let Err(error) = patch.validate_domain() {
                     return Err(match error {
                         StyleDomainError::InvalidLineHeight => {
@@ -394,6 +403,9 @@ pub(crate) fn continue_document(
     // phase. Earlier creations must be resynced when this phase moves them.
     // Keep the ordinary single-phase path's duplicate avoidance allocation-free.
     let earlier_creations = !created.is_empty();
+    // Cached parent cascades across `SetChildren` ops in a top-down mount,
+    // invalidated on any style/prop/detach mutation (LLP 1214).
+    let mut cascade_cache: IdMap<u32, crate::arena::defaults::ParentCascade> = IdMap::default();
 
     let applied = (|| -> Result<(), ApplyError> {
         for (op_index, op) in ops.iter().enumerate() {
@@ -441,6 +453,7 @@ pub(crate) fn continue_document(
                 Op::DestroyView { id } => {
                     let slot = live_slot(arena, op_index, *id)?;
                     selectors.references.clear();
+                    cascade_cache.clear();
                     if let Some(exit) = exit(arena, created, left, slot) {
                         receipt.exits.push(exit);
                     }
@@ -480,6 +493,25 @@ pub(crate) fn continue_document(
                     let slot = live_slot(arena, op_index, *id)?;
                     if arena.props(slot).get(*prop) == Some(value) {
                         continue;
+                    }
+                    if !cascade_cache.is_empty()
+                        && matches!(
+                            prop,
+                            PropId::SemanticTag
+                                | PropId::NavigationKey
+                                | PropId::AccessibilityRole
+                                | PropId::AccessibilityControls
+                                | PropId::AccessibilityOrientation
+                                | PropId::Type
+                                | PropId::ButtonStyle
+                                | PropId::Popover
+                                | PropId::DefaultSurface
+                                | PropId::AlertPart
+                                | PropId::ContextPreview
+                                | PropId::FontShorthand
+                        )
+                    {
+                        cascade_cache.clear();
                     }
                     let starts = defaults::before_prop(arena, slot, *prop);
                     let font = relative::before_prop(arena, slot);
@@ -544,6 +576,9 @@ pub(crate) fn continue_document(
                 }
                 Op::ClearProp { id, prop } => {
                     let slot = live_slot(arena, op_index, *id)?;
+                    if !cascade_cache.is_empty() {
+                        cascade_cache.clear();
+                    }
                     let starts = defaults::before_prop(arena, slot, *prop);
                     let font = relative::before_prop(arena, slot);
                     let was_out_of_flow = text_style::is_out_of_flow(arena, slot);
@@ -605,6 +640,14 @@ pub(crate) fn continue_document(
                     if changed.is_empty() {
                         continue;
                     }
+                    if !cascade_cache.is_empty()
+                        && (changed.intersects(StyleMask::INHERITED)
+                            || changed.has(crate::StyleId::Appearance)
+                            || changed.has(crate::StyleId::ControlSize))
+                        && (cascade_cache.contains_key(&slot) || !arena.children(slot).is_empty())
+                    {
+                        cascade_cache.clear();
+                    }
                     let before = crate::kernel::owner::before_style(arena, slot, changed);
                     let excluded = crate::flow::is_exclusion(arena, slot);
                     let named = arena.named_text_style(slot).is_some();
@@ -634,6 +677,9 @@ pub(crate) fn continue_document(
                     let changed = arena.style(slot).cleared_mask(*mask, *written);
                     if changed.is_empty() {
                         continue;
+                    }
+                    if !cascade_cache.is_empty() {
+                        cascade_cache.clear();
                     }
                     let before = crate::kernel::owner::before_style(arena, slot, changed);
                     let excluded = crate::flow::is_exclusion(arena, slot);
@@ -669,7 +715,11 @@ pub(crate) fn continue_document(
                         continue;
                     }
                     selectors.references.clear();
-                    let context = arena.default_context(slot);
+                    let slot_gp = arena.parent(slot).and_then(|p| cascade_cache.get(&p));
+                    let slot_fast_ctx = slot_gp
+                        .filter(|gp| arena.child_can_use_parent_cascade(slot, gp))
+                        .map(|gp| arena.child_default_context_from_parent(slot, gp));
+                    let context = slot_fast_ctx.unwrap_or_else(|| arena.default_context(slot));
                     let (old, retained, detached) = if arena.children(slot).is_empty() {
                         (Vec::new(), IdSet::default(), Vec::new())
                     } else {
@@ -724,13 +774,19 @@ pub(crate) fn continue_document(
                     for &n in &new {
                         let parent = arena.parent(n);
                         if parent != Some(slot) {
-                            let before = arena.computed_inherited(n);
+                            let (before, before_ctx) = if parent.is_none() {
+                                arena.simple_orphan_before(n).unwrap_or_else(|| {
+                                    (arena.computed_inherited(n), arena.default_context(n))
+                                })
+                            } else {
+                                (arena.computed_inherited(n), arena.default_context(n))
+                            };
                             if lists && parent != held.0 {
                                 let in_list = prose::list_ancestors(arena, parent).next().is_some();
                                 held = (parent, in_list);
                             }
                             let list_changed = lists && held.1 != nested;
-                            moved.push((n, before, arena.default_context(n), list_changed));
+                            moved.push((n, before, before_ctx, list_changed));
                         }
                     }
                     for o in &old {
@@ -791,6 +847,7 @@ pub(crate) fn continue_document(
                         arena.set_parent(*n, Some(slot));
                     }
                     crate::kernel::restyle_cover(arena, layout, &rooms);
+                    let slot_has_reparented = !detached.is_empty() || !sources.is_empty();
                     for (p, context) in sources {
                         if arena.node_type(p) == NodeType::Text {
                             invalidate_text(arena, layout, p);
@@ -819,19 +876,43 @@ pub(crate) fn continue_document(
                     }
                     touched.push(arena.key(slot));
                     receipt.layout_invalidated = true;
-                    defaults::changed(arena, layout, slot, context, touched, receipt);
+                    if let Some(after_slot_ctx) = slot_fast_ctx {
+                        defaults::changed_with_after(
+                            arena,
+                            layout,
+                            slot,
+                            context,
+                            after_slot_ctx,
+                            touched,
+                            receipt,
+                        );
+                    } else {
+                        defaults::changed(arena, layout, slot, context, touched, receipt);
+                    }
                     for (orphan, before, context) in detached {
                         if matches!(arena.node_type(orphan), NodeType::Text | NodeType::Image) {
                             text_nodes.push(arena.key(orphan));
                         }
                         defaults::changed(arena, layout, orphan, context, touched, receipt);
                         inherited_after_move(
-                            arena, layout, orphan, before, &written, touched, receipt,
+                            arena, layout, orphan, before, None, &written, touched, receipt,
                         );
                         if nested {
                             prose::restyle_outer_lists(arena, layout, orphan, touched);
                         }
                     }
+                    // Pre-compute `slot`'s cascade once for all arriving children
+                    // (reusing its parent's cached cascade in top-down mounts)
+                    // so simple newly attached children derive their post-move
+                    // `DefaultContext` and `InheritedStyle` in O(1) instead of
+                    // re-walking `slot`'s ancestors per child (LLP 1214).
+                    if slot_has_reparented {
+                        cascade_cache.clear();
+                    }
+                    let parent_cascade = (!moved.is_empty()).then(|| {
+                        let gp = arena.parent(slot).and_then(|p| cascade_cache.get(&p));
+                        arena.parent_cascade_from_cached(slot, gp)
+                    });
                     for (m, before, context, list_changed) in moved {
                         if arena.node_type(m) == NodeType::Image
                             || arena.node_type(m) == NodeType::Text
@@ -839,11 +920,38 @@ pub(crate) fn continue_document(
                         {
                             text_nodes.push(arena.key(m));
                         }
-                        defaults::changed(arena, layout, m, context, touched, receipt);
-                        inherited_after_move(arena, layout, m, before, &written, touched, receipt);
+                        let fast = parent_cascade
+                            .as_ref()
+                            .filter(|pc| arena.child_can_use_parent_cascade(m, pc));
+                        if let Some(pc) = fast {
+                            let after_ctx = arena.child_default_context_from_parent(m, pc);
+                            defaults::changed_with_after(
+                                arena, layout, m, context, after_ctx, touched, receipt,
+                            );
+                            let after_inh = arena.child_inherited_from_parent(m, pc);
+                            let dir_written = arena.child_direction_written_from_parent(m, pc);
+                            inherited_after_move(
+                                arena,
+                                layout,
+                                m,
+                                before,
+                                Some((after_inh, dir_written)),
+                                &written,
+                                touched,
+                                receipt,
+                            );
+                        } else {
+                            defaults::changed(arena, layout, m, context, touched, receipt);
+                            inherited_after_move(
+                                arena, layout, m, before, None, &written, touched, receipt,
+                            );
+                        }
                         if list_changed {
                             prose::restyle_outer_lists(arena, layout, m, touched);
                         }
+                    }
+                    if let Some(pc) = parent_cascade {
+                        cascade_cache.insert(slot, pc);
                     }
                 }
                 Op::AttachRoot { id } => {
@@ -1226,6 +1334,7 @@ fn inherited_after_move(
     layout: &mut dyn LayoutMirror,
     slot: u32,
     before: InheritedStyle,
+    precomputed: Option<(InheritedStyle, bool)>,
     written: &[u32],
     touched: &mut Vec<NodeKey>,
     receipt: &mut CommitReceipt,
@@ -1238,16 +1347,20 @@ fn inherited_after_move(
     invalidate_text_sources(arena, slot);
     receipt.layout_invalidated |=
         crate::kernel::owner::moved(arena, layout, slot, touched, receipt);
-    let after = arena.computed_inherited(slot);
+    let (after, dir_written) = match precomputed {
+        Some((after, dir_written)) => (after, dir_written),
+        None => (
+            arena.computed_inherited(slot),
+            arena.natural_text
+                && arena
+                    .inherited_source(slot, crate::StyleId::Direction)
+                    .is_some(),
+        ),
+    };
     let mut changed = before.changed_mask(&after);
     // Natural text turns on whether a `direction` is authored above, which a
     // move can change while every value stays (LLP 1060.000 D3).
-    if arena.natural_text
-        && written.contains(&slot)
-            != arena
-                .inherited_source(slot, crate::StyleId::Direction)
-                .is_some()
-    {
+    if arena.natural_text && written.contains(&slot) != dir_written {
         changed = changed.union(StyleMask::of(crate::StyleId::Direction));
     }
     if !changed.is_empty() {

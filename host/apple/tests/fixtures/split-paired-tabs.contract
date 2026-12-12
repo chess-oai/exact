@@ -1,0 +1,53 @@
+// A paired split with header search results inside a tab beside a non-split tab (SplitTabsIOSTests).
+routes nav
+  tab library "/"
+    item "/book/:id"
+  tab profile "/profile"
+
+component SplitPairedTabs
+  state query = ""
+  action follow(url: string)
+    nav = go(nav, url)
+  action pick(name: string)
+    nav = nav.tab == name ? nav : select(nav, name)
+  action search(v: string)
+    query = v
+  action back
+    nav = back(nav)
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow display="flex" flex-direction="column" width="100%" height="100%"
+      column position="relative" flex=1 min-height=0
+        for t in nav.tabs key=t.name
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0
+            for e in t.stack key=e.id
+              if e.name == "library"
+                column navigationKey=`${e.id}` navigationSplit="split" position="absolute" inset=0 display="flex" flex-direction="column" testId="library"
+                  header
+                    text "Library" role="heading" aria-level=1
+                    input type="search" id="tab-search" value=query input=search aria-controls="found" searchResultsPlacement="detail" placeholder="Search" aria-label="Search" testId="search"
+                  list appearance="auto" flex=1 min-height=0 testId="list-library"
+                    section
+                      for name in ["North", "South"] key=name
+                        link href=path("item", name) testId=`library-${name}`
+                          text name
+                  column id="found" display=(query != "" ? "flex" : "none") flex-direction="column" flex=1 min-height=0 testId="results"
+                    list appearance="auto" flex=1 min-height=0 testId="results-list"
+                      section
+                        link href="/book/South" testId="result-South"
+                          text "South"
+              else if e.name == "item"
+                column navigationKey=`${e.id}` position="absolute" inset=0 testId=`book-${e.params.id}`
+                  header
+                    text e.params.id role="heading" aria-level=2
+                    button id="back" press=back aria-label="Back"
+                      image "symbol:back"
+                  text `Book ${e.params.id}`
+              else
+                column navigationKey=`${e.id}` position="absolute" inset=0 testId="profile"
+                  header
+                    text "Profile" role="heading" aria-level=1
+                  text "Profile body"
+      row role="tablist"
+        for name in ["library", "profile"] key=name
+          button role="tab" aria-controls=`panel-${name}` aria-selected=(nav.tab == name) press=pick(name) testId=`tab-${name}`
+            text (name == "library" ? "Library" : "Profile")

@@ -1,5 +1,5 @@
 //! The fixed record order of `textarea decorations=` (LLP 1114.007) and of
-//! a Markdown field's `atomFaces` and `atompress` (LLP 1045.000 D2, D7).
+//! `atomFaces` and `atompress` on a `text` or `textarea` with `atoms` (LLP 1045.000 D2, D7).
 //! The producer bridge serializes `TextDecorations` and `AtomFace` as named
 //! JSON fields.
 

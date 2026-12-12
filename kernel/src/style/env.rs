@@ -1327,7 +1327,13 @@ pub fn uses_env(style: &crate::StyleProps) -> bool {
                 | Dimension::Compare(..)
         )
     };
-    style.mask.iter().any(|id| match style.get(id) {
+    style.relative.iter_specs().any(|(_, spec)| match spec {
+        super::relative::LengthSpec::Scaled(super::relative::Unit::Viewport(u), _) => {
+            !u.is_container()
+        }
+        super::relative::LengthSpec::Math(c) => c.reads_viewport(),
+        _ => false,
+    }) || style.mask.iter().any(|id| match style.get(id) {
         crate::RowValue::Dimension(d) => reads(&d),
         crate::RowValue::ObjectPosition(p) => {
             reads(&p.x)

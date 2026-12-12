@@ -1,9 +1,9 @@
 // The person's acts (LLP 1123 D6). A session keeps one budget of geometry corrections from its
 // boot, which only an input the host identifies as the person's renews. The host opens one act
 // where only a person can begin it; each dispatch the act makes carries the act's mark
-// (`Runtime.actMark`), those it queues or a staged apply holds included, and the act ends once
-// they have landed, with one `actEnd` that renews the budget. An act whose dispatch the input
-// gate refuses ends with no renewal. Only the dispatches the act's source makes are marked: a
+// (`Runtime.actMark`), those it queues included, and the act ends once
+// they have landed, with one `actEnd` that renews the budget. An act whose work a reset drops
+// ends with no renewal. Only the dispatches the act's source makes are marked: a
 // batch being applied, a scripted press and the router's own doors are not.
 import Foundation
 
@@ -13,8 +13,8 @@ package final class PersonAct {
     fileprivate var scoped = true
     /// Its dispatches queued or held, not yet landed or dropped.
     fileprivate var pending = 0
-    /// The input gate refused one of them (`ExactSession.admits`): it ends with no renewal.
-    fileprivate(set) var refused = false
+    /// Its work was dropped with its source's lease (`cancelAct`): it ends with no renewal.
+    fileprivate(set) var dropped = false
     fileprivate(set) var ended = false
 }
 
@@ -52,9 +52,6 @@ extension ExactSession {
         endIfLanded(act)
     }
 
-    /// The input gate refused the current act's dispatch: the act renews nothing.
-    func refuseAct() { currentAct?.refused = true }
-
     /// A native change the person makes, which the host observes where it starts (LLP 1123 D6): a rotation or a
     /// resize of the scene, a sheet's detent the person picks, a hinge. Its act ends once the owner sample it brings
     /// has been told, an unchanged one included (`OwnersIOS.awaitSample`), never at a later idle turn.
@@ -64,7 +61,7 @@ extension ExactSession {
 
     /// Work `carryAct` counted for `act` is dropped with its source's lease (a reset): the act renews nothing.
     package func cancelAct(_ act: PersonAct?) {
-        act?.refused = true
+        act?.dropped = true
         releaseAct(act)
     }
 
@@ -98,14 +95,14 @@ extension ExactSession {
     private func endIfLanded(_ act: PersonAct) {
         guard !act.scoped, act.pending == 0, !act.ended else { return }
         act.ended = true
-        guard !act.refused else {
+        guard !act.dropped else {
             #if DEBUG
-            log("host: act: the input gate refused a dispatch of the person's act, which renews nothing")
+            log("host: act: a reset dropped the person's act's work, which renews nothing")
             #endif
             return
         }
         guard state != .destroyed, booted else { return }
-        apply(runtime.clipboard(0, 0xFFFF_FFFF, "", now: now()))
+        applyUnlessEmpty(runtime.clipboard(0, 0xFFFF_FFFF, "", now: now()))
     }
 }
 
@@ -184,8 +181,12 @@ package final class WindowActs {
 
     /// Dispatch `event` with `send`, its acts open around it.
     package static func dispatching(_ event: UIEvent, _ send: () -> Void) {
-        let personal: Set<UIEvent.EventType> = [.touches, .presses, .scroll, .hover, .transform]
-        guard current == nil, personal.contains(event.type) else { return send() }
+        // A switch, not a `Set` of the types: the window's first event would pay to instantiate the set's generic type
+        switch event.type {
+        case .touches, .presses, .scroll, .hover, .transform: break
+        default: return send()
+        }
+        guard current == nil else { return send() }
         let acts = WindowActs()
         current = acts
         defer {
@@ -198,12 +199,9 @@ package final class WindowActs {
                 _ = acts.act(for: session)
             }
         } else if event.type == .presses, let presses = event as? UIPressesEvent {
-            // Open acts on remote and hardware key presses too so tvOS focus moves and key events renew the budget (LLP 1123 D6)
-            let windows = Set(presses.allPresses.compactMap(\.window).map(ObjectIdentifier.init))
-            for session in ExactApp.shared.sessions {
-                if let win = session.view?.window, windows.contains(ObjectIdentifier(win)) {
-                    _ = acts.act(for: session)
-                }
+            // Open acts on remote and hardware key presses too, so they renew the budget (LLP 1123 D6)
+            for session in ExactApp.shared.sessions where presses.allPresses.contains(where: { $0.window != nil && $0.window === session.view?.window }) {
+                _ = acts.act(for: session)
             }
         }
         acts.dispatch(send)

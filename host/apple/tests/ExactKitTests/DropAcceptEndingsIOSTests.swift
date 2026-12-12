@@ -74,10 +74,15 @@ final class DropAcceptEndingsIOSTests: XCTestCase {
         var heard: [(kind: UInt32, payload: String)] = []
         let runner = p.onClipboard
         p.onClipboard = { id, kind, line in
-            if kind == 38 || kind == 55 || kind == 56 {
+            if kind == 55 || kind == 56 {
                 heard.append((kind, line.split(separator: "\n").last.map(String.init) ?? ""))
             }
             runner?(id, kind, line)
+        }
+        let dropRunner = p.onDrop
+        p.onDrop = { id, line in
+            heard.append((38, line.split(separator: "\n").last.map(String.init) ?? ""))
+            return dropRunner?(id, line) ?? true
         }
         let drag = try XCTUnwrap(p.dragIn as? DropTarget), drops = try XCTUnwrap(drag.drops)
         let center = zone.convert(CGPoint(x: zone.bounds.midX, y: zone.bounds.midY), to: nil)

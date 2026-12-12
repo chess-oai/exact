@@ -37,7 +37,7 @@ function pagesFromFolder(folder: string, routePrefix: string, descriptionOverrid
       if (previous) throw new Error(`${previous} and ${source} both use route ${route}`);
       sources.set(route, source);
       const description = Object.hasOwn(descriptionOverrides, name) ? descriptionOverrides[name] : undefined;
-      return { route, path: `/${folder}/${name}`, source, description };
+      return { route, path: `/docs/${folder}/${name}`, source, description };
     });
 }
 
@@ -47,9 +47,16 @@ export const sections: NavSection[] = [
     tab: 'home',
     pages: [
       {
+        route: 'docs',
+        path: '/docs',
+        source: 'site/pages/home.md',
+        landing: true,
+        description: 'Documentation for Exact, the agent-native, all-platform app framework from Expo. Build fast, native apps for the web, iOS, macOS, Android, Linux, and more.',
+      },
+      {
         route: 'home',
         path: '/',
-        source: 'site/pages/home.md',
+        source: 'site/pages/root.md',
         landing: true,
         description: 'Exact is an agent-native, all-platform app framework from Expo. Build fast, native apps for the web, iOS, macOS, Android, Linux, and more.',
       },
@@ -62,13 +69,13 @@ export const sections: NavSection[] = [
     pages: [
       {
         route: 'startHere',
-        path: '/start',
+        path: '/docs/start',
         source: 'start-here.md',
         description: 'Build an app with Exact: the idea, the workflow, and the one screen every app starts from.',
       },
       {
         route: 'startHereSite',
-        path: '/start-site',
+        path: '/docs/start-site',
         source: 'start-here-site.md',
         description: 'What a website needs from Exact: HTML tags, CSS attributes, routes as pages, the site pattern and its commands, the data module, server rendering and refused CSS.',
       },
@@ -81,7 +88,7 @@ export const sections: NavSection[] = [
     pages: [
       {
         route: 'contractForHumans',
-        path: '/learn/contract-for-humans',
+        path: '/docs/learn/contract-for-humans',
         source: 'contract-for-humans.md',
         split: true,
         description: 'Contract, the language of an Exact app, from the first component to delivery.',
@@ -108,7 +115,7 @@ export const sections: NavSection[] = [
       },
       {
         route: 'contractForAgents',
-        path: '/learn/contract-for-agents',
+        path: '/docs/learn/contract-for-agents',
         source: 'contract-for-agents.md',
         split: true,
         description: 'Contract for an agent building an app: lookup by section for what no recipe covers.',
@@ -138,7 +145,7 @@ export const sections: NavSection[] = [
     pages: [
       {
         route: 'modules',
-        path: '/modules',
+        path: '/docs/modules',
         source: 'modules.md',
         description: 'Every prebuilt module an Exact app can add, grouped by what it does, and how to add one.',
       },
@@ -156,7 +163,7 @@ export const sections: NavSection[] = [
       'authenticated-images': 'Avatars behind a token or rotating URL: stream each file to an account-scoped cache path, show it from disk, clear it on sign-out, and answer it in tests.',
       'background-transfers': '@exact/background-transfer hands an upload or download to the system, which finishes it after the app is suspended or terminated.',
       'background-work': 'Registering sync and periodicsync tags with @exact/background, handling them on the root during a timed wake, what a wake may not do, and running wakes from the driver.',
-      'camera-calibration': 'Intrinsic matrix, distortion and sensor data for a camera track, read on Android through Camera2CameraInfo and on iOS from AVCaptureVideoDataOutput samples.',
+      'camera-calibration': 'Intrinsic matrix for a camera track, read on iOS from AVCaptureVideoDataOutput samples and on Android through Camera2CameraInfo, which also gives distortion and sensor data.',
       'chat-header': 'A header row with an avatar, name, status and call button above the transcript, day pills from formatDay, and a timestamp tucked into a bubble\'s last line.',
       'chat-thread': 'Message bubbles in a virtualized list that follows new messages, a growing textarea composer that stays above the keyboard, and a send that scrolls to the end.',
       combobox: 'Filter options while a field keeps focus and names its active option.',
@@ -211,6 +218,7 @@ export const sections: NavSection[] = [
       'number-field': 'Keypads per inputmode and number type, parsing the field\'s raw text with parseNumber, committing on Enter or blur, saying why a value is bad, and negative ranges on iOS.',
       'numeric-readout': 'A big live number: tabular-nums, rem sizes that follow Dynamic Type, -exact-fit shrink to stay on one line, color limits, rolling digits and a VoiceOver label.',
       oauth: '@exact/oauth signs a person in and keeps them signed in: PKCE in the system browser, refresh, requests with the token, sign-out.',
+      observe: 'Send Expo Observe the startup and navigation metrics an Expo app sends, and your own events, errors and user feedback.',
       'over-the-air-updates': 'Signing keys, the deploy block in app.json (store, channels, keys, activation), the genesis release build, push and deploy, and an Update banner from exactDelivery.',
       performance: 'Measure a slow screen, a slow transition or a hitch on a release build, then fix the part that is yours, report Exact\'s and leave the platform\'s.',
       permissions: 'Using @exact/geolocation: a grant line with its purpose string, the four permission states, asking from a press, a denied screen, and answering prompts under the agent.',
@@ -262,7 +270,7 @@ export const sections: NavSection[] = [
       website: 'A website in Exact: when a page is made, how to serve it, and a setting.',
       'website-hosting': 'Building and serving dist/ locally, then mounting the site under host.web.base in app.json: root discovery files, app-relative routes, and features that need the root.',
       'white-label': 'Several branded store apps sharing one Bun workspace of screens and data code: each brand\'s root, token overrides in app.forma, launch images, grants and signing.',
-      'window-bounds': 'Reading a window\'s frame with getWindowBounds, docking it inside the Mac work area with setBounds, locking its aspect ratio, and how AppKit restores the saved frame.',
+      'window-bounds': 'Reading a window\'s frame with getWindowBounds, docking it inside a display\'s work area with setBounds, locking its aspect ratio, and macOS/Windows/Linux host behavior.',
     }),
   },
   {
@@ -284,13 +292,13 @@ export const sections: NavSection[] = [
     pages: [
       {
         route: 'controls',
-        path: '/reference/controls',
+        path: '/docs/reference/controls',
         source: 'controls.md',
         description: 'Native and composed UI control coverage across platforms, machine-readable vocabulary, and shadcn theme import.',
       },
       {
         route: 'contractGrammar',
-        path: '/reference/contract-grammar',
+        path: '/docs/reference/contract-grammar',
         source: 'contract-grammar.md',
         split: true,
         description: 'The Contract grammar and vocabulary the compiler accepts: every declaration, element and attribute.',
@@ -310,7 +318,7 @@ export const sections: NavSection[] = [
       },
       {
         route: 'reference',
-        path: '/reference/developer',
+        path: '/docs/reference/developer',
         source: 'reference.md',
         split: true,
         description: 'Setup and toolchain pins (Bun, nightly Rust, Hermes), Windows and Linux host specifics, the Contract command line, data sources, over-the-air updates and Apple metadata.',
@@ -344,7 +352,7 @@ export const sections: NavSection[] = [
       },
       {
         route: 'agentPitfalls',
-        path: '/reference/pitfalls',
+        path: '/docs/reference/pitfalls',
         source: 'agent-pitfalls.md',
         split: true,
         description: 'Verified footguns in writing Exact apps, each as symptom, cause and what to do.',
@@ -369,7 +377,7 @@ export const sections: NavSection[] = [
       },
       {
         route: 'gamePitfalls',
-        path: '/reference/game-pitfalls',
+        path: '/docs/reference/game-pitfalls',
         source: 'game-pitfalls.md',
         description: 'Verified footguns in writing Exact games, each as symptom, cause and what to do.',
       },
@@ -381,7 +389,7 @@ export const sections: NavSection[] = [
     pages: [
       {
         route: 'agents',
-        path: '/agents',
+        path: '/docs/agents',
         source: 'site/pages/agents.md',
         description: 'Give your coding agent these docs, or let it read any page as Markdown.',
       },
@@ -397,23 +405,70 @@ export const searchSuggestions: { title: string; routes: string[] }[] = [
 ];
 
 export const headTitles: Record<string, string> = {
-  '/recipes/authenticated-images': 'Recipe: authenticated images and presigned URLs',
-  '/recipes/declared-source': 'Recipe: a read declared in Contract',
-  '/recipes/keep-a-playing-video': 'Recipe: a video that keeps playing into its detail',
-  '/recipes/porting-and-release': 'Recipe: porting an app and its release build',
-  '/recipes/safe-areas': 'Recipe: content owners and local safe areas',
-  '/recipes/socket-ticket': 'Recipe: a WebSocket with a single-use ticket',
-  '/recipes/supabase': 'Recipe: a Supabase backend',
-  '/recipes/suspending-feed': 'Recipe: release a desktop feed before suspension',
-  '/reference/developer/controls-control-center-the-lock-screen-the-action-button-quick-settings': 'Controls outside the app',
-  '/reference/developer/install-a-development-build-beside-the-release-one-variants': 'Install a development build beside the release one',
-  '/reference/pitfalls/access-hatches': 'Access hatch pitfalls',
+  '/docs': 'Documentation',
+  '/docs/recipes/authenticated-images': 'Recipe: authenticated images and presigned URLs',
+  '/docs/recipes/declared-source': 'Recipe: a read declared in Contract',
+  '/docs/recipes/keep-a-playing-video': 'Recipe: a video that keeps playing into its detail',
+  '/docs/recipes/porting-and-release': 'Recipe: porting an app and its release build',
+  '/docs/recipes/safe-areas': 'Recipe: content owners and local safe areas',
+  '/docs/recipes/socket-ticket': 'Recipe: a WebSocket with a single-use ticket',
+  '/docs/recipes/supabase': 'Recipe: a Supabase backend',
+  '/docs/recipes/suspending-feed': 'Recipe: release a desktop feed before suspension',
+  '/docs/reference/developer/controls-control-center-the-lock-screen-the-action-button-quick-settings': 'Controls outside the app',
+  '/docs/reference/developer/install-a-development-build-beside-the-release-one-variants': 'Install a development build beside the release one',
+  '/docs/reference/pitfalls/access-hatches': 'Access hatch pitfalls',
 };
 
 export const tabs: { id: NavTab; title: string; icon: string }[] = [
   { id: 'home', title: 'Home', icon: 'symbol:icon.home' },
   { id: 'learn', title: 'Learn', icon: 'symbol:icon.book' },
   { id: 'reference', title: 'Reference', icon: 'symbol:icon.file' },
+];
+
+// Curated cards for the home page's Explore the docs grid (and its Markdown).
+export const homeCards: { route: string; path: string; title: string; description: string; icon: string }[] = [
+  {
+    route: 'startHere',
+    path: '/docs/start',
+    title: 'Start here',
+    description: 'Build an app with Exact: the idea, the workflow, and the one screen every app starts from.',
+    icon: 'symbol:icon.home',
+  },
+  {
+    route: 'startHereSite',
+    path: '/docs/start-site',
+    title: 'Websites',
+    description: 'Prerendered and per-request pages, semantic HTML, CSS layout, and a ~20 KB web runtime.',
+    icon: 'symbol:icon.globe',
+  },
+  {
+    route: 'contractForHumans',
+    path: '/docs/learn/contract-for-humans',
+    title: 'Learn Contract',
+    description: 'Contract, the language of an Exact app, from your first component to delivery.',
+    icon: 'symbol:icon.book',
+  },
+  {
+    route: 'recipeAfterAWrite',
+    path: '/docs/recipes/after-a-write',
+    title: 'Recipes',
+    description: 'Short answers to common questions, one page each: forms, lists, timers, sign-in, storage, and more.',
+    icon: 'symbol:icon.layers',
+  },
+  {
+    route: 'modules',
+    path: '/docs/modules',
+    title: 'Standard modules',
+    description: 'Prebuilt native modules for camera, audio, maps, geolocation, OAuth, and sensors.',
+    icon: 'symbol:icon.package',
+  },
+  {
+    route: 'contractGrammar',
+    path: '/docs/reference/contract-grammar',
+    title: 'Reference',
+    description: 'Complete Contract grammar, native control coverage, developer reference, and pitfalls.',
+    icon: 'symbol:icon.file',
+  },
 ];
 
 // The home page's For AI agents rows, in its HTML and its Markdown. Each opens a section of pages/agents.md.
@@ -423,6 +478,7 @@ export const agentRows: { title: string; detail: string; anchor: string }[] = [
   { title: 'llms.txt', detail: 'Every page in one index', anchor: 'llmstxt' },
   { title: 'sitemap.md', detail: 'Pages with type and prerequisites', anchor: 'sitemapmd' },
   { title: 'Open in your agent', detail: 'Claude, ChatGPT, Cursor, Codex', anchor: 'open-in-your-agent' },
+  { title: 'MCP server', detail: 'Read-only Streamable HTTP at /mcp', anchor: 'mcp-server' },
   { title: 'Terminal lookups', detail: "Answers from an app's folder", anchor: 'terminal-lookups' },
   { title: 'Feedback', detail: 'Report an error in a page', anchor: 'feedback' },
 ];

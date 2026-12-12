@@ -71,7 +71,8 @@ extension NodeView {
     /// The share of the tint the symbol's ink is, nil where it is a colour of its own: a list cell's
     /// image's `tint-color` (unset, the tint itself), else its `color` (unset, the label colour)
     var inkTintShare: Double? {
-        drawsListSymbol ? style["tint_color"].map { $0.tintAlpha } ?? 1 : style["text_color"]?.tintAlpha
+        let base = drawsListSymbol ? style["tint_color"].map { $0.tintAlpha } ?? 1 : style["text_color"]?.tintAlpha
+        return base.map { $0 * accentTintShare }
     }
     #endif
 
@@ -132,7 +133,7 @@ extension NodeView {
         #if os(iOS) || os(tvOS)
         // A face is baked into a bitmap, in the tint as a value (`carriedTint`); else the tint as UIKit
         // draws it (`SystemColor.tint`), which follows the view the symbol is drawn in
-        let tint = face ? carriedTint : inkTintShare.map(SystemColor.tint) ?? drawnSymbolInk ?? SystemColor.tint(1)
+        let tint = face ? carriedTint : inkTintShare.map(SystemColor.tint) ?? drawnSymbolInk ?? SystemColor.tint(accentTintShare)
         #else
         let tint = (face ? nil : drawnSymbolInk) ?? inheritedTint
         #endif
@@ -144,7 +145,7 @@ extension NodeView {
             let colors = (style["symbol_palette"]?.array ?? []).compactMap { c -> PlatformColor? in
                 #if os(iOS) || os(tvOS)
                 if face { return c.channels(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated, tint: c.namesTint ? carriedTint : nil).map(TextEngine.color) }
-                if let alpha = c.tintAlpha { return SystemColor.tint(alpha) }
+                if let alpha = c.tintAlpha { return SystemColor.tint(alpha * accentTintShare) }
                 return c.channels(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated).map(TextEngine.color)
                 #else
                 return c.channels(dark: drawsDark, contrast: drawsHighContrast, elevated: drawsElevated, tint: ownTint(for: c)).map(TextEngine.color)

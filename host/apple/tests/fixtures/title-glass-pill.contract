@@ -1,0 +1,20 @@
+// A route whose title is a glass pill (LLP 1075.003 §9.10): a sized mark and
+// an inline heading in a glass row, which the iOS bar draws as
+// `UINavigationItem.titleView`.
+routes nav
+  home "/"
+
+component TitlePill
+  state taps = 0
+  action pressTitle
+    taps = taps + 1
+  view
+    main navigationKey=`${top(nav).id}` width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` position="absolute" inset=0
+          header testId="header-home"
+            row press=pressTitle backgroundMaterial="glass" border-radius=22 height=44 padding="0 14px 0 6px" display="flex" flex-direction="row" align-items="center" gap=8 testId="title-pill"
+              image "symbol:sf/paintbrush.pointed.fill" width=32 height=32 testId="title-mark"
+              text "Studio" role="heading" aria-level=2 testId="title-heading"
+          column flex=1
+            text "Content"

@@ -5,7 +5,7 @@
 // cause of the commit that sent it, and is asked under it in a `next` commit of its own once the
 // mutation is free. A running `then` keeps the queue occupied through its host commands.
 // A gated task is in `clock.timers` only while its gate holds; a new key re-arms it from the commit's time.
-import { Mutations, Tasks, commit, recommit, M, journal, clock, drive, paint, order, write, eq, untracked, useSchedule, refused, Refusal, armedAt, Origin, onEnd, taskRegions, owner, taskScopeLive, PrepareTasks, setQuiet, Poisoned } from "./rt.js";
+import { Mutations, Tasks, commit, recommit, M, journal, clock, drive, paint, order, write, eq, untracked, useSchedule, refused, Refusal, armedAt, Origin, onEnd, taskRegions, owner, taskScopeLive, PrepareTasks, setQuiet, Poisoned, bindingMemo } from "./rt.js";
 import { Sh } from './pieces.js';
 import { timerOrder } from './beat.js';
 const say = line => journal.push(`t=${clock.now} ${line}`);
@@ -92,18 +92,24 @@ const Q = {
     const e = refused();
     if (!e) return ok; // the commit poisoned the runner: `forget` ran
     m.next = Infinity;
+    let refusal;
     if (Q.own) {
       m.wait.shift();
       const shown = m.ended(); // its write ends: the resources it showed in drop it (overlay.js)
       say(`${m.name} queued send refused: ${e.message}`);
+      refusal = journal.at(-1);
       // Nothing waits behind it and nothing is in flight: the view hears `pending` end, as after a failed reply.
-      if ((!m.wait.length && !m.ticket && !m.unsent.length) || shown) { pending(m); sender(() => recommit(() => {}, "a refused queued send")); }
+      if ((!m.wait.length && !m.ticket && !m.unsent.length) || shown) {
+        pending(m);
+        if (sender(() => recommit(() => {}, "a refused queued send")) === false) refusal = journal.at(-1);
+      }
     } else {
       m.stall = untracked(basis);
       say(`${m.name} next refused (${e.message}); waits for a change`);
+      refusal = journal.at(-1);
     }
     Q.scan(false);
-    return false;
+    return refusal;
   },
 };
 /** Prepare owning instances inside the commit's refusal boundary. */
@@ -134,7 +140,10 @@ function step(g, on, kt, ms = g.ms) {
 }
 /** `task name when gate key=key` (LLP 1092 D7): idle until its gate holds over the state at mount or at a commit. */
 export function gated(ms, action, once, frame, gate, key, name, wait = 0, max = 0, tolerance = 0, change = false, index = order(), path = null, delay = null) {
-  const g = { ms, delay: delay || null, task: name, action, wait, max, tolerance, change: !!change, once: !!once, frame: !!frame, gate, key: key || null, name: path === null ? name : name + "@" + path, i: index, path, scope: path === null ? null : owner(), armed: false, kt: undefined, cause: null, due: Infinity };
+  // The gate and key are pulled as a derive is: each runs again only after a commit changes what it read, so a commit
+  // that changes none of it reads none of it, however long a list it is. A rollback writes back what it undoes, which
+  // they hear as any write.
+  const g = { ms, delay: delay || null, task: name, action, wait, max, tolerance, change: !!change, once: !!once, frame: !!frame, gate: bindingMemo(gate), key: key ? bindingMemo(key) : null, name: path === null ? name : name + "@" + path, i: index, path, scope: path === null ? null : owner(), armed: false, kt: undefined, cause: null, due: Infinity };
   g.instance = path === null ? 0 : order();
   Gates.push(g); Tasks.push(g);
   if (path !== null) onEnd(() => {
@@ -146,7 +155,7 @@ export function gated(ms, action, once, frame, gate, key, name, wait = 0, max = 
   });
   useSchedule(Q);
   if (path !== null && PrepareTasks) return;
-  const on = untracked(() => gate() === true), kt = on && g.key ? keyText(untracked(g.key)) : undefined;
+  const on = untracked(() => g.gate() === true), kt = on && g.key ? keyText(untracked(g.key)) : undefined;
   if (kt === null) throw new Refusal(`TaskKey { task: ${JSON.stringify(name)} }`);
   const armedMs = on && g.delay ? delayMs(untracked(g.delay), name) : g.ms;
   step(g, on, kt, armedMs);

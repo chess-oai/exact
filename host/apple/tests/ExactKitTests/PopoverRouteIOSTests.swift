@@ -104,6 +104,28 @@ final class PopoverRouteIOSTests: XCTestCase {
         XCTAssertTrue(scroll.bounds.contains(anchor.convert(anchor.bounds, to: scroll)), "the anchor in view: \(scroll.bounds)")
     }
 
+    func testASizedPopoverCanRestWithTheLastRowVisibleBelowItsBar() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit presents a popover from a window a scene holds") }
+        let session = try fixture(scene)
+        try press(session, "anchor")
+        until("the popover presents with overflowing content") {
+            guard self.presented?.popoverPresentationController?.arrowDirection != .unknown,
+                  let scroll = self.node(session, "popover-scroll")?.scrollView else { return false }
+            return scroll.contentSize.height > scroll.bounds.height
+        }
+        let controller = try XCTUnwrap(presented)
+        let scroll = try XCTUnwrap(node(session, "popover-scroll")?.scrollView)
+        let lastRow = try XCTUnwrap(node(session, "popover-end"))
+        let end = scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height
+        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: end), animated: false)
+        controller.view.layoutIfNeeded()
+        let viewport = scroll.convert(scroll.bounds.inset(by: scroll.adjustedContentInset), to: controller.view)
+        let row = lastRow.convert(lastRow.bounds, to: controller.view)
+        XCTAssertLessThanOrEqual(viewport.maxY, controller.view.bounds.maxY + 0.5, "the scroller ends inside the popover")
+        XCTAssertGreaterThanOrEqual(row.minY, viewport.minY - 0.5, "the last row clears the bar")
+        XCTAssertLessThanOrEqual(row.maxY, viewport.maxY + 0.5, "the whole last row is visible at the resting offset")
+    }
+
     func testAPopoverRouteWaitsForItsAnchor() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit presents a popover from a window a scene holds") }
         let session = try fixture(scene)

@@ -231,6 +231,7 @@ fn program(kind: &str, old: bool) -> Trace {
                 args: c.args.as_slice(),
                 fetch: c.requests.first().and_then(|r| r.fetch),
                 continuation: c.requests.first().and_then(|r| r.continuation),
+                call: None,
             })
             .collect();
         let kept = if kind == "module" {
@@ -241,6 +242,7 @@ fn program(kind: &str, old: bool) -> Trace {
                 args: c.args.as_slice(),
                 fetch: c.requests[0].fetch,
                 continuation: None,
+                call: None,
             }]
         } else {
             vec![]

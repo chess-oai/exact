@@ -26,6 +26,7 @@ use crate::clip::ClipValue;
 use crate::filter::FilterValue;
 use crate::path::PathValue;
 use crate::property::{Property, Value};
+use crate::transform::TransformValue;
 use crate::transition::{Curve, Running};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -72,6 +73,11 @@ static NO_FILTER: std::sync::LazyLock<Arc<FilterValue>> =
 /// per-node allocation.
 static NO_CLIP: std::sync::LazyLock<Arc<ClipValue>> =
     std::sync::LazyLock::new(|| Arc::new(ClipValue::None));
+
+/// `none`, shared across every node with no `transform` list: zero per-node
+/// allocation.
+static NO_TRANSFORM: std::sync::LazyLock<Arc<TransformValue>> =
+    std::sync::LazyLock::new(|| Arc::new(TransformValue::default()));
 
 impl Tracked for PathValue {
     const PROPERTY: Property = Property::D;
@@ -161,6 +167,46 @@ impl Tracked for ClipValue {
     }
 }
 
+impl Tracked for TransformValue {
+    const PROPERTY: Property = Property::Transform;
+    fn interpolable(&self, other: &Self) -> bool {
+        TransformValue::interpolable(self, other)
+    }
+    fn lerp(&self, to: &Self, progress: f64) -> Self {
+        TransformValue::lerp(self, to, progress)
+    }
+    fn is_finite(&self) -> bool {
+        TransformValue::is_finite(self)
+    }
+    fn tracks(engine: &Engine) -> &BTreeMap<u64, Track<Self>> {
+        &engine.transforms
+    }
+    fn tracks_mut(engine: &mut Engine) -> &mut BTreeMap<u64, Track<Self>> {
+        &mut engine.transforms
+    }
+    fn shared(self) -> Arc<Self> {
+        if self.is_none() {
+            NO_TRANSFORM.clone()
+        } else {
+            Arc::new(self)
+        }
+    }
+    fn kept(&self) -> bool {
+        !self.is_none()
+    }
+    fn default_underlying() -> Option<Arc<Self>> {
+        Some(NO_TRANSFORM.clone())
+    }
+    fn sample_animation(
+        animation: &Animation,
+        t: f64,
+        underlying: &Self,
+        _dark: bool,
+    ) -> Option<Self> {
+        animation.sample_transform(t, underlying)
+    }
+}
+
 /// One node's value and its transition's ends.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Track<T> {
@@ -230,6 +276,24 @@ impl Engine {
 
     pub(super) fn observe_clip_full(&mut self, node: u64, clip: Option<ClipValue>, new: bool) {
         self.observe_track(node, clip, (!new).then(ClipValue::default))
+    }
+
+    /// A node's committed 2D CSS `transform` (LLP 1055.000 D5), `none`
+    /// included: `None` when not rendered, which forgets the transform and
+    /// stops its transition. `new`: the engine has not heard of the node
+    /// before (created, renewed, or booted), so its first transform starts
+    /// nothing; a node it knew and kept no transform for had `none`.
+    pub fn observe_transform(&mut self, node: u64, transform: Option<TransformValue>, new: bool) {
+        (self.links.observe_transform)(self, node, transform, new)
+    }
+
+    pub(super) fn observe_transform_full(
+        &mut self,
+        node: u64,
+        transform: Option<TransformValue>,
+        new: bool,
+    ) {
+        self.observe_track(node, transform, (!new).then(TransformValue::default))
     }
 
     /// CSS Transitions §3 for a list value. `before`: what a node with no
@@ -357,6 +421,7 @@ impl Engine {
             now,
             Value::scalar(0.0),
             factor,
+            None,
         );
         T::tracks_mut(self).insert(
             node,
@@ -446,6 +511,17 @@ impl Engine {
     }
 
     pub(super) fn presented_clip_full(&self, node: u64) -> Option<ClipValue> {
+        self.presented_track(node)
+    }
+
+    /// The 2D `transform` list a host draws for `node` now (LLP 1055.000 D5):
+    /// a running transition's value, else a sampled keyframe animation's value,
+    /// or `None` while nothing moves (the row shows).
+    pub fn presented_transform(&self, node: u64) -> Option<TransformValue> {
+        (self.links.presented_transform)(self, node)
+    }
+
+    pub(super) fn presented_transform_full(&self, node: u64) -> Option<TransformValue> {
         self.presented_track(node)
     }
 

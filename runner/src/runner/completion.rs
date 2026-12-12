@@ -245,20 +245,36 @@ impl<D: DataSource> Runner<D> {
         if let Some((owner, slot)) = self.mapper_turns.completion(ticket) {
             return Some((owner, slot));
         }
-        let p = self.pending.iter_mut().find(|p| p.ticket == ticket)?;
+        let p = self.pending.get_mut(ticket)?;
         Some((Owner::Ui(p.target), &mut p.completion))
     }
 
     pub(super) fn request_completion(&mut self, ticket: u64) -> Option<CompletionReply> {
-        self.completion_record(ticket)?.1.clone()
+        if self.is_background(ticket) {
+            return self.background.completion.clone();
+        }
+        if self.is_tool(ticket) {
+            return self.tool_completion(ticket)?.clone();
+        }
+        if self.is_module_work(ticket) {
+            return self.module_work.completion(ticket)?.clone();
+        }
+        if let Some((_, slot)) = self.mapper_turns.completion(ticket) {
+            return slot.clone();
+        }
+        self.pending.get(ticket)?.completion.clone()
+    }
+
+    pub(super) fn owns_ticket(&mut self, ticket: u64) -> bool {
+        self.completion_record(ticket).is_some()
     }
 
     pub(super) fn issue_completions(&mut self, requests: &mut [RequestOut]) {
         for request in requests {
             let subscription = self
                 .pending
-                .iter()
-                .any(|p| p.ticket == request.ticket && p.stream.is_some());
+                .get(request.ticket)
+                .is_some_and(|p| p.stream.is_some());
             let identity = self
                 .completion_identity
                 .get_or_init(Identity::default)

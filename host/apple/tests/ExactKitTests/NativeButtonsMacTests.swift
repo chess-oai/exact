@@ -442,6 +442,129 @@ final class NativeButtonsMacTests: XCTestCase {
         XCTAssertEqual(pressed, [4], "a key's activation, at the centre, 140: outside it")
     }
 
+    /// A native button inside a sheared box takes clicks where it is drawn:
+    /// AppKit's own tracking converts mouse events without ancestor layer
+    /// transforms, so tracking maps each down, drag and release through
+    /// `pressInside` and fires the action once.
+    func testANativeButtonUnderSkewXFiresOnceWhereDrawn() throws {
+        // Parent 300×300 with top-left `skewX(45deg)` (`[1, 0, 1, 1, 0, 0]`);
+        // 80×30 native button at `(0, 80)` draws centered at `(40 + 95, 95) = (135, 95)`.
+        let p = presenter(
+            [["op": "create", "id": 1, "kind": "view", "style": [
+                "transform_origin": [0.0, 0.0],
+                "transform": [1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            ]],
+             ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+             ["op": "create", "id": 2, "kind": "control", "props": ["type": "button"], "handlers": ["press"], "style": [:]],
+             ["op": "frame", "id": 2, "x": 0.0, "y": 80.0, "w": 80.0, "h": 30.0],
+             ["op": "children", "id": 1, "ids": [2]],
+             ["op": "roots", "ids": [1]]],
+            faces: [2: face("Go")])
+        let parent = try XCTUnwrap(p.views[1]), node = try XCTUnwrap(p.views[2])
+        let button = try XCTUnwrap(p.controls.controls[2] as? NativeButtonMac)
+        showForClicks(p)
+        var pressed: [UInt32] = []
+        p.onPress = { pressed.append($0) }
+
+        let drawnCenter = parent.convert(NSPoint(x: 135, y: 95), to: nil)
+        let uprightCenter = parent.convert(NSPoint(x: 40, y: 95), to: nil)
+        XCTAssertTrue(window.contentView?.hitTest(drawnCenter) === button, "drawn center hits native button")
+        XCTAssertTrue(node.pressInside(drawnCenter), "drawn center is inside sheared button")
+        XCTAssertFalse(node.pressInside(uprightCenter), "upright center is outside sheared button")
+
+        // Send a full click sequence through `NSApp.sendEvent` at the drawn center `(135, 95)`
+        // (which is `(135, 15)` in untransformed button coordinates).
+        func sendClick(down: NSPoint, drags: [NSPoint] = [], up: NSPoint) {
+            let number = AgentMouseRelease.nextEventNumber(), time = ProcessInfo.processInfo.systemUptime
+            func ev(_ type: NSEvent.EventType, _ at: NSPoint) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: time,
+                                   windowNumber: window.windowNumber, context: nil, eventNumber: number,
+                                   clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+            }
+            let release = ev(.leftMouseUp, up)
+            NSApp.postEvent(release, atStart: true)
+            for drag in drags.reversed() {
+                NSApp.postEvent(ev(.leftMouseDragged, drag), atStart: true)
+            }
+            NSApp.sendEvent(ev(.leftMouseDown, down))
+            if AgentMouseRelease(release)?.takeQueued(from: NSApp) != nil { NSApp.sendEvent(release) }
+        }
+
+        // Click at drawn center `(135, 95)` fires once, with release consumed by button tracking
+        // (and works even for a handlerless button bubbling to its sheared pressable parent).
+        sendClick(down: drawnCenter, up: drawnCenter)
+        XCTAssertEqual(pressed, [2], "clicking drawn center fires once")
+
+        // Click at laid-out upright center `(40, 95)` fires nothing.
+        sendClick(down: uprightCenter, up: uprightCenter)
+        XCTAssertEqual(pressed, [2], "clicking upright frame outside shear fires nothing")
+
+        // Press on drawn center, drag off to upright center and release: fires nothing.
+        sendClick(down: drawnCenter, drags: [uprightCenter], up: uprightCenter)
+        XCTAssertEqual(pressed, [2], "releasing outside sheared face fires nothing")
+
+        // Press on drawn center, drag off to upright center, drag back to drawn center and release: fires once.
+        sendClick(down: drawnCenter, drags: [uprightCenter, drawnCenter], up: drawnCenter)
+        XCTAssertEqual(pressed, [2, 2], "dragging back into sheared face fires once")
+
+        // Handlerless native button under sheared pressable parent: must still fire via button action,
+        // NOT drop the action when AppKit tracks `(135, 15)` outside bounds.
+        let p2 = presenter(
+            [["op": "create", "id": 1, "kind": "view", "handlers": ["press"], "style": [
+                "transform_origin": [0.0, 0.0],
+                "transform": [1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            ]],
+             ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+             ["op": "create", "id": 2, "kind": "control", "props": ["type": "button"], "handlers": [], "style": [:]],
+             ["op": "frame", "id": 2, "x": 0.0, "y": 80.0, "w": 80.0, "h": 30.0],
+             ["op": "children", "id": 1, "ids": [2]],
+             ["op": "roots", "ids": [1]]],
+            faces: [2: face("Go")])
+        let parent2 = try XCTUnwrap(p2.views[1])
+        let button2 = try XCTUnwrap(p2.controls.controls[2] as? NativeButtonMac)
+        showForClicks(p2)
+        var pressed2: [UInt32] = [], carried2: [NSEvent.EventType?] = []
+        p2.onPress = { pressed2.append($0); carried2.append(p2.nativeClick?.type) }
+        let drawn2 = parent2.convert(NSPoint(x: 135, y: 95), to: nil)
+        XCTAssertTrue(window.contentView?.hitTest(drawn2) === button2)
+        // Direct `button2.mouseDown` with queued `.leftMouseUp` (AppKit tracking path without fallback `mouseUp`).
+        let num = AgentMouseRelease.nextEventNumber(), t = ProcessInfo.processInfo.systemUptime
+        let up2 = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: drawn2, modifierFlags: [], timestamp: t,
+                                                   windowNumber: window.windowNumber, context: nil, eventNumber: num, clickCount: 1, pressure: 0))
+        let down2 = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: drawn2, modifierFlags: [], timestamp: t,
+                                                     windowNumber: window.windowNumber, context: nil, eventNumber: num, clickCount: 1, pressure: 1))
+        NSApp.postEvent(up2, atStart: true)
+        button2.mouseDown(with: down2)
+        XCTAssertNil(AgentMouseRelease(up2)?.takeQueued(from: NSApp), "button tracking must consume the release")
+        XCTAssertEqual(pressed2, [1], "handlerless sheared button bubbles via native action once")
+        XCTAssertEqual(carried2, [.leftMouseUp], "action carries the release event")
+
+        // Partially overlapping shear (`skewX(20deg)`): press in the overlap (50, 95), drag to
+        // the sheared wing (100, 95) outside the upright [0..80] frame, and release -> fires once.
+        let shear20 = tan(20.0 * Double.pi / 180.0)
+        let p3 = presenter(
+            [["op": "create", "id": 1, "kind": "view", "style": [
+                "transform_origin": [0.0, 0.0],
+                "transform": [1.0, 0.0, shear20, 1.0, 0.0, 0.0],
+            ]],
+             ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 300.0, "h": 300.0],
+             ["op": "create", "id": 2, "kind": "control", "props": ["type": "button"], "handlers": ["press"], "style": [:]],
+             ["op": "frame", "id": 2, "x": 0.0, "y": 80.0, "w": 80.0, "h": 30.0],
+             ["op": "children", "id": 1, "ids": [2]],
+             ["op": "roots", "ids": [1]]],
+            faces: [2: face("Go")])
+        let parent3 = try XCTUnwrap(p3.views[1]), node3 = try XCTUnwrap(p3.views[2])
+        showForClicks(p3)
+        var pressed3: [UInt32] = []
+        p3.onPress = { pressed3.append($0) }
+        let overlap = parent3.convert(NSPoint(x: 50, y: 95), to: nil)
+        let wing = parent3.convert(NSPoint(x: 100, y: 95), to: nil)
+        XCTAssertTrue(node3.pressInside(overlap))
+        XCTAssertTrue(node3.pressInside(wing))
+        sendClick(down: overlap, drags: [wing], up: wing)
+        XCTAssertEqual(pressed3, [2], "releasing on the sheared wing outside the upright frame fires once")
+    }
+
     /// A native button moving with its layout (LLP 1069.011 D6) takes one press for a click on the face it shows there,
     /// and none for one on the frame it was laid out at. AppKit declines a press outside the frame its own conversion
     /// places the button at, so the node's own mouse-up takes it, as a custom button's.
@@ -881,6 +1004,41 @@ final class NativeButtonsMacTests: XCTestCase {
             class_getMethodImplementation(NSButtonCell.self, #selector(NSView.isAccessibilityExpanded)),
             "NativeButtonCellMac must not override isAccessibilityExpanded"
         )
+    }
+
+    func testAnOverflowingHandlerlessInvokerChecksTheClickPointBeforePressingItsAncestor() throws {
+        let p = presenter(box(1, handlers: ["press"]) + native(2, ["popovertarget": "choices"], handlers: [], x: 80)
+            + box(4, ["id": "choices", "popover": "manual"]) + [
+                ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 100.0, "h": 40.0],
+                ["op": "children", "id": 1, "ids": [2, 4]], ["op": "roots", "ids": [1]],
+            ], faces: [2: face("Open")])
+        p.menus.painted = true
+        defer { p.menus.reset() }
+        let invoker = try XCTUnwrap(p.views[2]), pop = try XCTUnwrap(p.views[4])
+        var pressed: [UInt32] = []
+        p.onPress = { pressed.append($0) }
+        func click(at localX: CGFloat) throws -> NSEvent {
+            let point = invoker.convert(NSPoint(x: localX, y: 12), to: nil)
+            return try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0))
+        }
+
+        // Click where the invoker overflows outside the pressable ancestor (x = 190 > 100): opens the popover without pressing the ancestor.
+        invoker.activateNative(mouse: try click(at: 110))
+        XCTAssertTrue(p.menus.isOpen(pop))
+        XCTAssertEqual(pressed, [])
+        p.menus.reset()
+
+        // Keyboard/pointless activation tests the button's centre (x = 140 > 100): still opens the popover without pressing the ancestor.
+        invoker.activateNative(mouse: nil)
+        XCTAssertTrue(p.menus.isOpen(pop))
+        XCTAssertEqual(pressed, [])
+        p.menus.reset()
+
+        // Click inside the ancestor's box (x = 90 <= 100): opens the popover and presses the ancestor.
+        invoker.activateNative(mouse: try click(at: 10))
+        XCTAssertTrue(p.menus.isOpen(pop))
+        XCTAssertEqual(pressed, [1])
     }
 
 }

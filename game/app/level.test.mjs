@@ -284,6 +284,7 @@ test('a game shares the Apple host only when the build will bake the shared entr
     expect(sharesAppleEntry({link:['sqlite']}, {EXACT_APPLE_LINK:'all', EXACT_UPDATE_TRUST:'production'})).toBe(true);
     expect(sharesAppleEntry({preload:{feed:{url:'https://example.com/feed'}}}, {})).toBe(false);
     expect(sharesAppleEntry({preload:{}}, {})).toBe(true);
+    expect(sharesAppleEntry({frame_health:{mode:'off'}}, {})).toBe(false);
   } finally { rmSync(dir, {recursive:true, force:true}); }
 });
 

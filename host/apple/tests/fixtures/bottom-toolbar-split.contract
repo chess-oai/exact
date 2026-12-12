@@ -3,11 +3,14 @@
 routes nav
   library "/"
     detail "/detail"
+      leaf "/detail/leaf"
 
 component App
   state step = 0
   action open
     nav = push(nav, "/detail")
+  action openLeaf
+    nav = push(nav, "/detail/leaf")
   action back
     nav = back(nav)
   action advance
@@ -21,11 +24,12 @@ component App
               text "Library" role="heading" aria-level=1
             row role="toolbar" toolbarPlacement="bottom"
               button "Open" testId="open" press=open
-        else
+        else if e.name == "detail"
           column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column"
             header
               text "Detail" role="heading" aria-level=2
             button "Advance" testId="advance" press=advance
+            button "Open Leaf" testId="open-leaf" press=openLeaf
             button "Back" testId="back" press=back
             if step == 0 or step == 3
               row role="toolbar" toolbarPlacement="bottom"
@@ -33,3 +37,10 @@ component App
             if step == 1
               row role="toolbar" toolbarPlacement="bottom"
                 spacer
+        else
+          column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column"
+            header
+              text "Leaf" role="heading" aria-level=2
+            button "Back" testId="leaf-back" press=back
+            row role="toolbar" toolbarPlacement="bottom"
+              button "Leaf Save" testId="leaf-save" press=advance

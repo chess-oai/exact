@@ -62,15 +62,6 @@ impl Engine {
         Ok(started)
     }
 
-    /// The nodes no presented frame shows yet, though they are committed:
-    /// what is pending on them is not started by a present until they leave
-    /// the set, and starts at the first present after (D1). A host that
-    /// prepares a batch off screen names its nodes until it reveals them
-    /// (LLP 1072 §3.5); motion already running on any node runs on.
-    pub fn set_unshown(&mut self, nodes: impl IntoIterator<Item = u64>) {
-        self.unshown = nodes.into_iter().collect();
-    }
-
     /// Whether anything will present what a commit begins (D9, "The bound").
     /// Not (the page is hidden or frozen, the host has no surface), every
     /// hold is released at its own begin and none is made until it will
@@ -284,10 +275,6 @@ impl Engine {
             let Some(begin) = curve.pending else {
                 continue;
             };
-            if self.unshown.contains(&key.0) {
-                self.pending.insert(key);
-                continue;
-            }
             match at(begin) {
                 Some(t) => {
                     curve.start += t - begin;
@@ -303,9 +290,6 @@ impl Engine {
         let mut started = Vec::new();
         let nodes: Vec<u64> = self.animating.iter().copied().collect();
         for node in nodes {
-            if self.unshown.contains(&node) {
-                continue;
-            }
             let starts = self.animations.get(&node).is_some_and(|plays| {
                 plays
                     .iter()

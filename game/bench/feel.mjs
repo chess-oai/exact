@@ -8,6 +8,7 @@ import { gzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { edge, keys } from './probes/input.mjs';
 import { chromium } from '../../scripts/agent-launch.mjs';
+import { processCommands, processParents } from '../../scripts/processes.mjs';
 
 const here = import.meta.dir, resultsDir = join(here, 'results');
 // Brief F3's half-physical-pixel reporting threshold; not a universal visibility JND.
@@ -209,12 +210,9 @@ async function stop(owned) {
   await owned.exit;
 }
 function processAudit(pid, profile) {
-  const ps = spawnSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' });
-  if (ps.status !== 0) throw new Error('ps cleanup audit failed');
-  const remaining = ps.stdout.split('\n').filter(line => {
-    const match = line.trim().match(/^(\d+)\s+(.*)$/);
-    return match && (+match[1] === pid || (profile && match[2].includes(profile)));
-  });
+  const remaining = processCommands()
+    .filter(row => row.pid === pid || (profile && row.command.includes(profile)))
+    .map(row => row.line);
   if (remaining.length) throw new Error(`Owned processes remain after exit:\n${remaining.join('\n')}`);
   console.error(`Exit confirmed; ps clear for PID ${pid}${profile ? ` and ${profile}` : ''}`);
 }
@@ -482,11 +480,10 @@ export async function prepareExact(options) {
   const output = data => { lastOutput = performance.now(); process.stderr.write(data); };
   child.stdout.on('data', output); child.stderr.on('data', output);
   const monitor = setInterval(() => {
-    const ps = spawnSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' });
-    const rows = ps.stdout.trim().split('\n').map(line => line.trim().split(/\s+/).map(Number));
+    const parents = processParents();
     for (let more = true; more;) {
       more = false;
-      for (const [pid, parent] of rows) if (recorded.has(parent) && !recorded.has(pid)) { recorded.add(pid); more = true; }
+      for (const [pid, parent] of parents) if (recorded.has(parent) && !recorded.has(pid)) { recorded.add(pid); more = true; }
     }
     if (performance.now() - lastOutput > 60000 || interrupted) {
       stalled = !interrupted;

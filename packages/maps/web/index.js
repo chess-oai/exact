@@ -23,7 +23,7 @@ const TILE = 256;
 const MIN_ZOOM = 1;
 const REST_MS = 250;
 const STYLE = `
-:where(exact-map) { position: relative; }
+:where(exact-map) { position: relative; contain: layout; }
 .exact-map { position: absolute; inset: 0; overflow: hidden; isolation: isolate; background: #dfe6ea; touch-action: none; user-select: none; cursor: grab; outline-offset: -2px; color-scheme: inherit; }
 .exact-map.dragging { cursor: grabbing; }
 .exact-map .tile { position: absolute; width: ${TILE}px; height: ${TILE}px; transform-origin: 0 0; pointer-events: none; }
@@ -444,6 +444,9 @@ class ExactMap {
       this.baseZ = rankMarkerZOrder(this.markers);
     }
     if (selectedChanged) this.selected = props.selected ?? '';
+    else if (markersChanged && !(props.selected ?? '') && this.selected && !this.markers.some(m => m.id === this.selected)) {
+      this.selected = '';
+    }
     if (markersChanged) this.syncUrlState();
     else if (selectedChanged) this.syncImageLoads();
     this.last = { ...props };

@@ -42,7 +42,7 @@ use trapped::Evaluated;
 
 use crate::bridge;
 use crate::vm::{self, Env, Frame, RowSlots, Trap};
-pub use anchors::Anchors;
+pub use anchors::{Anchor, Anchors};
 use children::{update_all, Children};
 use deps::{Bits, Reads, Seen};
 pub(crate) use deps::{Deps, Reads as DepReads};
@@ -276,6 +276,8 @@ pub struct Ids {
     pub(crate) tabs: tabs::Tabs, // tab panels waiting for their first selection (tabs.rs)
     /// Viewport width crossed a `Plan.media` breakpoint since the last commit (LLP 1048.003 D3).
     pub(crate) media_changed: bool,
+    /// Display scale moved a display-dependent length (`-exact-hairline` or snapped border): invalidate cached collection extents on this commit.
+    pub(crate) scale_changed: bool,
     /// `Plan.media` rules are evaluated by the page's stylesheet (`data-exact-media`), not overlaid inline.
     pub(crate) defer_media: bool,
 }
@@ -289,6 +291,7 @@ pub(crate) struct IdsCheckpoint {
     theme: theme::ThemeIndex,
     tabs: tabs::Tabs,
     media_changed: bool,
+    scale_changed: bool,
 }
 
 impl Ids {
@@ -300,6 +303,7 @@ impl Ids {
             theme: self.theme.clone(),
             tabs: self.tabs.clone(),
             media_changed: self.media_changed,
+            scale_changed: self.scale_changed,
         }
     }
 
@@ -310,6 +314,7 @@ impl Ids {
         self.theme = saved.theme;
         self.tabs = saved.tabs;
         self.media_changed = saved.media_changed;
+        self.scale_changed = saved.scale_changed;
     }
 
     fn fresh(&mut self) -> Result<ViewId, InstanceError> {
@@ -483,8 +488,13 @@ pub struct InstanceWork {
     pub rows_built: usize,
 }
 
+pub(crate) trait InitializerFacts {
+    fn provenance(&self, code: exact_plan::Code, frames: &[crate::vm::Frame]) -> u8;
+}
+
 /// Per-commit evaluation context and deterministic work counters.
 pub struct Update<'a> {
+    pub(crate) initializer_facts: Option<&'a dyn InitializerFacts>,
     pub(crate) list_seeds: Option<&'a CandidateLists>,
     /// The environment every expression sees.
     pub env: Env<'a>,
@@ -541,10 +551,10 @@ pub struct Update<'a> {
     /// 1048.004): bindings are evaluated and kept, and no style or prop op
     /// is built. The document is written from the tree ([`Tree::document`]).
     pub discard: bool,
-    /// A discarded update changed a text row (`StyleMask::TEXT`), which a
-    /// kept update would have written as a style op: what tells a list its
-    /// rows' typography changed ([`Tree::update`]).
-    text_styled: bool,
+    /// A discarded update changed a text row (`StyleMask::TEXT`), or the display
+    /// scale moved a display-dependent length: invalidate cached collection
+    /// extents and restore scroll anchors in [`Tree::update`].
+    invalidate_extents: bool,
     /// The views of list rows rebound to another item (LLP 1078), every one
     /// a fresh mount to motion and to the host: the commit's receipt names
     /// them `renewed`.
@@ -554,6 +564,8 @@ pub struct Update<'a> {
     /// Rebind retiring list rows to new items (LLP 1078), as the runner was
     /// told ([`crate::Runner::set_row_reuse`]).
     pub reuse: bool,
+    /// And rows whose items left the data ([`crate::Runner::set_row_reuse_on_update`]).
+    pub reuse_on_update: bool,
     /// Reuse operand and local storage while visiting this update's bindings.
     scratch: vm::Scratch,
     /// Empty lexical-frame buffers, reused within this update only.
@@ -585,7 +597,9 @@ impl<'a> Update<'a> {
             ..Default::default()
         };
         let media_changed = std::mem::take(&mut ids.media_changed);
+        let invalidate_extents = std::mem::take(&mut ids.scale_changed);
         Update {
+            initializer_facts: None,
             env,
             fonts: None,
             roles: None,
@@ -607,10 +621,11 @@ impl<'a> Update<'a> {
             notes: Vec::new(),
             refused: Vec::new(),
             discard: false,
-            text_styled: false,
+            invalidate_extents,
             renewed: Vec::new(),
             shown: Default::default(),
             reuse: false,
+            reuse_on_update: false,
             scratch: vm::Scratch::default(),
             frame_buffers: Vec::new(),
             child_buffer: Vec::new(),
@@ -974,9 +989,20 @@ impl NodeInst {
         let mut dirty_layered = exact_kernel::StyleMask::default();
         let mut changed_layered = Vec::new();
         let mut dup_last: Option<(u32, Value)> = None;
+        let static_key =
+            (fresh && !themed_plan && layered.is_empty() && !u.discard && u.fonts.is_none())
+                .then(|| self.static_style_key(plan, u.sites, &row))
+                .flatten();
+        let skip_styles = static_key
+            .as_deref()
+            .is_some_and(|key| self.try_cached_static_styles(u, &row, key, &mut patch));
+        let mut style_clean = static_key.is_some() && !skip_styles;
         let order = Self::binding_order(u.sites, self.node, &row, mode, fresh || force || u.full);
         for i in order {
             let b = exact_plan::BindingsId(row.bindings.start + i as u32);
+            if skip_styles && plan.binding(b).kind == BindingKind::Style {
+                continue;
+            }
             if !tuned && Some(i) != mode {
                 let pin = mode.and_then(|m| self.emitted(plan, u.sites, m));
                 self.tuple = theme::tuple_of(plan, pin.as_ref(), around);
@@ -1053,7 +1079,7 @@ impl NodeInst {
                     && exact_kernel::StyleId::from_bit(binding.id as u32)
                         .is_some_and(|style| exact_kernel::StyleMask::TEXT.has(style))
                 {
-                    u.text_styled = true;
+                    u.invalidate_extents = true;
                 }
                 if let Some(slot) = slot {
                     self.set_emitted(slot, Some(value));
@@ -1076,45 +1102,23 @@ impl NodeInst {
             let node_type = exact_kernel::NodeType::from_wire(row.node_type)
                 .unwrap_or(exact_kernel::NodeType::View);
             match binding.kind {
-                BindingKind::Prop => match bridge::prop_value(node_type, binding.id, &value) {
-                    Ok((prop, pv)) => {
-                        let id = self.view;
-                        let pv = bridge::icon_source(plan, prop, pv);
-                        let value = match prop {
-                            exact_kernel::PropId::AtomFaces => self.faces(u, i, pv),
-                            exact_kernel::PropId::DecorationStyles => {
-                                Some(self.decoration_styles(u, i, pv))
-                            }
-                            _ => Some(pv),
-                        };
-                        if let Some(value) = value {
-                            u.ops.push(Op::SetProp { value, id, prop })
-                        }
-                    }
-                    Err(
-                        e @ (bridge::BridgeError::PropKind { prop, .. }
-                        | bridge::BridgeError::Unset(prop)),
-                    ) => {
-                        let id = self.view;
-                        if prop == exact_kernel::PropId::AtomFaces {
-                            self.unthemed_faces(u, i);
-                        }
-                        u.ops.push(Op::ClearProp { id, prop });
-                        if matches!(e, bridge::BridgeError::PropKind { .. }) {
-                            u.notes.push(invalid(id, prop.name(), &value));
-                        }
-                    }
-                    Err(e) => return Err(InstanceError::Bridge(e)),
-                },
+                BindingKind::Prop => self.apply_prop_binding(u, i, node_type, &binding, &value)?,
                 BindingKind::Style => {
                     let redo = fresh || forced;
                     if !self.skip_zero_translate(redo, meta, patch.as_deref(), &value, slot) {
+                        let (ops_s, notes_s) = (u.ops.len(), u.notes.len());
                         self.apply_style_binding(u, i, &binding, &value, themed_plan, &mut patch)?;
+                        style_clean &= u.ops.len() == ops_s && u.notes.len() == notes_s;
                     }
                 }
             }
             if let Some(slot) = slot {
                 self.set_emitted(slot, Some(value));
+            }
+        }
+        if style_clean {
+            if let (Some(key), Some(p)) = (static_key, patch.as_deref()) {
+                self.cache_static_styles(u, &row, key, p);
             }
         }
         if !dirty_layered.is_empty() {
@@ -1357,7 +1361,7 @@ impl Tree {
         }
         self.open_tabs(u)?;
         if self.has_collections
-            && (u.text_styled
+            && (u.invalidate_extents
                 || u.ops.iter().any(|op| {
                     let (id, mask) = match op {
                         Op::SetStyle { id, patch } => (id, &patch.mask),

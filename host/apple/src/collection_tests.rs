@@ -1122,7 +1122,7 @@ fn a_build_measures_its_rows_in_its_commit_without_retirement() {
         assert_eq!(state(&bridge), before);
     }
     let mut bytes = measurement.encode().unwrap();
-    let flags = u32::from_le_bytes(bytes[92..96].try_into().unwrap()) | 1024;
+    let flags = u32::from_le_bytes(bytes[92..96].try_into().unwrap()) | 2048;
     bytes[92..96].copy_from_slice(&flags.to_le_bytes());
     bridge.input_write(&bytes);
     let len = bridge.collection_feedback(bytes.len(), 1000.);

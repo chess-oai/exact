@@ -86,7 +86,16 @@ impl<D: DataSource> Runner<D> {
             failed_mutations: &self.failed_mut,
             store_dependent_derives: &[],
             store_dependent_resources: (&[]).into(),
+            child_derives: Some(crate::vm::ChildDerives::new(
+                self.sites.deps(),
+                &self.child_derives,
+            )),
         }
+    }
+
+    /// Number of cached child derive evaluations (cache misses) since boot.
+    pub fn child_derives_evaluated(&self) -> u64 {
+        self.child_derives.evaluations()
     }
 
     pub(super) fn eval(
@@ -122,11 +131,12 @@ impl<D: DataSource> Runner<D> {
         let source = self.plan.str(row.source).to_string();
         let resource = self.plan.str(row.name).to_string();
         check_arguments(&resource, args)?;
+        let ty = row.ty;
         if let Some(answer) = (!self.is_listed_source(&source))
             .then(|| {
                 self.seams
                     .source_answer
-                    .and_then(|f| f(&mut self.data, &source, args))
+                    .and_then(|f| f(&mut self.data, &source, args, ty))
             })
             .flatten()
         {
@@ -501,6 +511,7 @@ mod tests {
             Some(DataError::DeferredAtBake {
                 message: "at bake".into(),
                 warning: false,
+                fact: false,
             }),
             None,
         ] {
@@ -512,6 +523,7 @@ mod tests {
         let mut warned = boot(Some(DataError::DeferredAtBake {
             message: why.into(),
             warning: true,
+            fact: false,
         }))
         .unwrap();
         for _ in 0..2 {
@@ -524,6 +536,7 @@ mod tests {
         warned.data.0 = Some(DataError::DeferredAtBake {
             message: "exactIdleTimeout must be an integer".into(),
             warning: true,
+            fact: false,
         });
         warned.refresh_next.push(0);
         warned.settle(false).unwrap();
@@ -563,6 +576,7 @@ mod tests {
             Some(DataError::DeferredAtBake {
                 message: "at bake".into(),
                 warning: false,
+                fact: false,
             }),
         )
         .err();

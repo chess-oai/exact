@@ -68,7 +68,7 @@ pub fn bake(platform: &str, app_dir: &str) {
     bake_empty(platform, app_dir, false);
 }
 
-/// A game's host crates: the Rust replacement off and the desktop packages composed without hatches.
+/// A game's host crates: the Rust replacement off, desktop packages from the plan, and desktop hatches composed.
 const GAME: Shape = Shape {
     replacement: false,
     composed: false,

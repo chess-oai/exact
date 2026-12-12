@@ -6,6 +6,11 @@
 //! place of the node's, under the press's paint; a disabled node takes none.
 use super::*;
 
+#[path = "looks_hosted_tests.rs"]
+mod hosted;
+#[path = "looks_outline_tests.rs"]
+mod outline;
+
 const APP: &str = r##"component App
   state presses = 0
   action go

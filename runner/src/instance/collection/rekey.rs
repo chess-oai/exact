@@ -18,7 +18,10 @@ thread_local! {
 
 impl Collection {
     /// Key every item, reusing a key only where the list kept its length and an item its
-    /// position ([`Self::rekey_shared`] handles the rest). Whether any key changed.
+    /// position ([`Self::rekey_shared`] handles the rest). Returns whether any key changed and,
+    /// when `track_survivors` is true and no duplicate keys exist, the surviving positions whose
+    /// item or (when `reads_position`) position changed.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn rekey_full(
         &mut self,
         u: &mut Update<'_>,
@@ -27,7 +30,9 @@ impl Collection {
         items: &[Value],
         compare_previous: bool,
         keys_stale: bool,
-    ) -> Result<bool, InstanceError> {
+        track_survivors: bool,
+        reads_position: bool,
+    ) -> Result<(bool, Option<Vec<usize>>), InstanceError> {
         let reuse_items = compare_previous && !keys_stale;
         // No candidate N-vector or canonical strings until an actual key
         // mismatch. All equal results reuse the existing uniqueness proof.
@@ -123,7 +128,21 @@ impl Collection {
             keys.push(key);
             text_keys.push(ident);
         }
+        let mut stale_survivors = None;
         if changed {
+            if track_survivors && self.dups.is_empty() && dups.is_empty() {
+                let mut stale = Vec::new();
+                for (new_pos, ident) in text_keys.iter().enumerate() {
+                    if let Some(old) = self.index.position(ident) {
+                        if (reads_position && new_pos != old)
+                            || !crate::compare::same(&items[new_pos], &self.items[old])
+                        {
+                            stale.push(new_pos);
+                        }
+                    }
+                }
+                stale_survivors = Some(stale);
+            }
             self.index
                 .replace_keys_indexed(text_keys, unique)
                 .map_err(index_error)?;
@@ -131,30 +150,35 @@ impl Collection {
             self.keys = keys;
             self.dups = dups;
         }
-        Ok(changed)
+        Ok((changed, stale_survivors))
     }
     /// Re-key `items` from the previous keys where items are the same
-    /// objects. `false` (nothing changed) when the full path must run.
+    /// objects. `None` (nothing changed) when the full path must run; `Some(stale)`
+    /// gives surviving positions whose item or (when `reads_position`) position changed
+    /// when `track_survivors` is true.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn rekey_shared(
         &mut self,
         u: &mut Update<'_>,
         frames: &[Frame],
         key: exact_plan::Code,
         items: &[Value],
-    ) -> Result<bool, InstanceError> {
+        track_survivors: bool,
+        reads_position: bool,
+    ) -> Result<Option<Option<Vec<usize>>>, InstanceError> {
         #[cfg(test)]
         if FULL_REKEY.with(|full| full.get()) {
-            return Ok(false);
+            return Ok(None);
         }
         if !self.dups.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         // Shared objects can move. A positional key must be evaluated at
         // the new position, including the otherwise-reused suffix.
         if vm::transitive_instructions(u.env.plan, u.env.plan.code(key))
             .any(|i| i.is_ok_and(|i| i.op == exact_plan::Opcode::LoadIndex))
         {
-            return Ok(false);
+            return Ok(None);
         }
         let shared = crate::compare::shared(&self.items, items, true);
         let start = shared.prefix;
@@ -163,7 +187,7 @@ impl Collection {
         // reference.
         let found = shared.middle.iter().filter(|m| m.is_some()).count();
         if 2 * (start + shared.suffix + found) < items.len() {
-            return Ok(false);
+            return Ok(None);
         }
         let mut kept = vec![false; old_end - start];
         let mut keys = Vec::with_capacity(shared.middle.len());
@@ -176,7 +200,7 @@ impl Collection {
                 Some(old) => {
                     if std::mem::replace(&mut kept[old - start], true) {
                         // One object at two new positions: a repeated key.
-                        return Ok(false);
+                        return Ok(None);
                     }
                     keys.push(self.keys[old].clone());
                     idents.push((self.index.shared_key(old).unwrap().clone(), Some(old)));
@@ -216,14 +240,40 @@ impl Collection {
                 .position(ident)
                 .is_some_and(|old| old < start || old >= old_end || kept[old - start]);
             if repeats_kept || !seen.insert(ident) {
-                return Ok(false);
+                return Ok(None);
             }
         }
+        let stale_survivors = track_survivors.then(|| {
+            let mut stale = Vec::new();
+            for (k, (ident, from)) in idents.iter().enumerate() {
+                let new_pos = start + k;
+                match *from {
+                    Some(old) => {
+                        if reads_position && new_pos != old {
+                            stale.push(new_pos);
+                        }
+                    }
+                    None => {
+                        if let Some(old) = self.index.position(ident) {
+                            if (reads_position && new_pos != old)
+                                || !crate::compare::same(&items[new_pos], &self.items[old])
+                            {
+                                stale.push(new_pos);
+                            }
+                        }
+                    }
+                }
+            }
+            if reads_position && items.len() != self.items.len() {
+                stale.extend(start + idents.len()..items.len());
+            }
+            stale
+        });
         self.index
             .splice_keys(start, old_end, idents)
             .map_err(index_error)?;
         self.keys.splice(start..old_end, keys);
         self.string_keys = self.keys.iter().all(|key| key.as_str().is_some());
-        Ok(true)
+        Ok(Some(stale_survivors))
     }
 }

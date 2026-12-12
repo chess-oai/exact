@@ -35,6 +35,7 @@ extension NodeView {
     /// The transform drag's pan and pinch on the window for a passing
     /// handle, else on the handle itself.
     package func hostTransformGestures() {
+        guard transformRecognizer != nil || transformContact?.pinchRecognizer != nil else { return }
         let host: UIView = passesTaps ? window ?? self : self
         for g in transformGestures where g.view !== host {
             g.view?.removeGestureRecognizer(g)

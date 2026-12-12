@@ -38,6 +38,15 @@ pub(crate) struct Ghost {
     pub(crate) shadow: f32,
 }
 
+/// [`Painter::holds_nested_group`]'s answers for one walk (`frame`): the
+/// nodes that are, or contain, a scroller that scrolls down (`down`) or only
+/// across (`across`) and can open its own group.
+pub(super) struct ScrollerAncestors {
+    pub(super) frame: u64,
+    pub(super) down: std::rc::Rc<exact_kernel::id::IdSet<ViewId>>,
+    pub(super) across: std::rc::Rc<exact_kernel::id::IdSet<ViewId>>,
+}
+
 impl Painter {
     /// A row kept before a ghost stood for its wrapper holds the wrapper's players, which
     /// are the ghost's from this frame: record it again.
@@ -187,52 +196,46 @@ impl Painter {
             return false;
         }
         !self.pixel_grid
-            || !self
-                .rows
-                .sticky_scrollers
-                .get_or_insert_with(|| {
-                    kernel
-                        .sticky_nodes()
-                        .into_iter()
-                        .filter_map(|key| kernel.sticky_constraint(key).map(|c| c.scroller))
-                        .collect()
-                })
+            || !(self.rows.sticky_scrollers)
+                .get_or_insert_with(|| super::rows::sticky_scrollers(kernel))
                 .contains(&id)
     }
 
-    /// Whether `id` is, or contains, a visible vertical scroller that can open
-    /// its own row group (so an enclosing scroller walks `id` directly instead
-    /// of baking the inner scroller into an outer row recording).
-    pub(super) fn holds_nested_group(&mut self, kernel: &Kernel, id: ViewId) -> bool {
+    /// Whether `id` is, or contains, a visible scroller that can open its
+    /// own row group (so an enclosing scroller walks `id` directly instead of
+    /// baking the inner scroller into an outer row recording): one that
+    /// scrolls down, then one that scrolls only across.
+    pub(super) fn holds_nested_group(&mut self, kernel: &Kernel, id: ViewId) -> (bool, bool) {
         let frame = self.rows.frame;
-        if let Some((_, set)) = self
-            .rows
-            .scroller_ancestors
-            .as_ref()
-            .filter(|(f, _)| *f == frame)
-        {
-            return set.contains(&id);
+        if let Some(known) = (self.rows.scroller_ancestors.as_ref()).filter(|a| a.frame == frame) {
+            return (known.down.contains(&id), known.across.contains(&id));
         }
-        let mut ancestors = exact_kernel::id::IdSet::default();
+        let mut down = exact_kernel::id::IdSet::default();
+        let mut across = exact_kernel::id::IdSet::default();
+        let sideways = self.backend.sideways_rows();
         let arena = kernel.arena();
         for slot in arena.iter_live() {
             let sid = arena.local_id(slot);
             let Some(n) = kernel.node(sid) else {
                 continue;
             };
-            let (_, oy) = super::effective_overflow(&n);
+            let (ox, oy) = super::effective_overflow(&n);
+            let scrolls = |o| {
+                matches!(
+                    o,
+                    exact_kernel::Overflow::Scroll | exact_kernel::Overflow::Auto
+                )
+            };
             let eligible = n.node_type.can_hold_children()
                 && n.node_type.lays_out_children()
                 && !n.children().is_empty()
-                && matches!(
-                    oy,
-                    exact_kernel::Overflow::Scroll | exact_kernel::Overflow::Auto
-                )
+                && (scrolls(oy) || (scrolls(ox) && sideways))
                 && super::zoom::range(&n).is_none()
                 && self.group_can_move(kernel, sid);
             if !eligible {
                 continue;
             }
+            let ancestors = if scrolls(oy) { &mut down } else { &mut across };
             let mut chain = Vec::new();
             let mut cur = Some(sid);
             while let Some(v) = cur {
@@ -251,9 +254,42 @@ impl Painter {
             }
             ancestors.extend(chain);
         }
-        let hit = ancestors.contains(&id);
-        self.rows.scroller_ancestors = Some((frame, std::rc::Rc::new(ancestors)));
+        let hit = (down.contains(&id), across.contains(&id));
+        self.rows.scroller_ancestors = Some(ScrollerAncestors {
+            frame,
+            down: std::rc::Rc::new(down),
+            across: std::rc::Rc::new(across),
+        });
         hit
+    }
+
+    /// Whether row `node` is walked rather than kept, for a nested scroller
+    /// in it to open its own group. One that scrolls only across does so while
+    /// the row shows: a strip out of view takes no swipe, and walking each
+    /// such row at every paint of a feed costs more than its kept drawing.
+    pub(super) fn walks_for_nested_group(
+        &mut self,
+        walk: &Walk<'_, '_>,
+        node: &NodeRef<'_>,
+        ts: Transform,
+        offset: PaintOffset,
+        clip_rect: Option<Rect4>,
+    ) -> bool {
+        let (down, across) = self.holds_nested_group(walk.scene.kernel, node.id);
+        if down || !across {
+            return down;
+        }
+        // A row its own transform moves may show where its layout does not:
+        // walked, as if it showed.
+        if (walk.scene.presented)(node.id).moves() {
+            return true;
+        }
+        let r = self.drawn_rect(node, offset);
+        let (x, y) = (ts.sx * r.0 + ts.tx, ts.sy * r.1 + ts.ty);
+        let (w, h) = (ts.sx * r.2, ts.sy * r.3);
+        let port = (0., 0., self.viewport.0, self.viewport.1);
+        let (cx, cy, cw, ch) = clip_rect.map_or(port, |c| super::space::intersect(c, port));
+        x < cx + cw && x + w > cx && y < cy + ch && y + h > cy
     }
 
     /// The row a list carries within itself, painted after its siblings.

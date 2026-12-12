@@ -91,9 +91,15 @@ extension NavigationHost {
     /// More, or belongs to a plain tab. Moving the route out of its window resigns the editor. The closure runs when
     /// the outermost tab change ends. If UIKit moved the route, the editor takes focus back after the next turn's sync
     /// if its route is still selected and on top (`Presenter.landFocusForTabMove`). Only more than five tabs have a More.
+    /// Tab `index`'s own route stack with any iPad `PendingTab` wrapper unwrapped, matching `routesStack`.
+    private func unwrappedTabStack(_ index: Int) -> UIViewController? {
+        let owner = tabStack(index)
+        return (owner as? PendingTab)?.children.first ?? owner
+    }
+
     private func carryTabEditor(_ tabs: TabController) -> (() -> Void)? {
         let index = routerTab
-        guard tabPanels.count > 5, let own = tabStack(index), let stack = routesStack(index),
+        guard tabPanels.count > 5, let own = unwrappedTabStack(index), let stack = routesStack(index),
               let top = (stack as? UINavigationController)?.topViewController ?? (stack as? PlainTab),
               let route = (top as? RouteController) ?? (top as? PlainTab)?.route, route.key == selectedKey,
               let source = holderOfTabEditor(top, own: own, tabs: tabs),
@@ -111,7 +117,7 @@ extension NavigationHost {
                 guard let carry else { return }
                 var surface: UIView?
                 if let self, let tabs, let own, let top, let route, self.tabController === tabs,
-                   self.routerTab == index, self.selectedKey == route.key, self.tabStack(index) === own,
+                   self.routerTab == index, self.selectedKey == route.key, self.unwrappedTabStack(index) === own,
                    self.holderOfTabEditor(top, own: own, tabs: tabs) != nil,
                    (top as? PlainTab).map({ $0.route === route }) ?? true {
                     surface = route.viewIfLoaded
@@ -193,7 +199,7 @@ extension NavigationHost {
         let ids = logicalChildren[root.id] ?? []
         let panels = tabPanels.compactMap { presenter.views[$0] }
         let region = ids.firstIndex { id in
-            routeIDs.contains(id) || presenter.views[id].map { child in panels.contains { $0 === child || $0.isDescendant(of: child) } } == true
+            routeIDSet.contains(id) || presenter.views[id].map { child in panels.contains { $0 === child || $0.isDescendant(of: child) } } == true
         }
         let after = Set(region.map { ids[($0 + 1)...] } ?? [])
         guard let next = mount.subviews.first(where: { ($0 as? NodeView).map { after.contains($0.id) } == true }) else {

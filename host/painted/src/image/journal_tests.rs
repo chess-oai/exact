@@ -1085,3 +1085,184 @@ fn standalone_images_retains_no_refusal_history() {
     );
     assert!(images.take_journal().is_empty());
 }
+
+#[test]
+fn overlong_non_data_source_writes_journal_line_and_renews_when_recycled() {
+    let overlong = format!(
+        "https://user:secret@example.com/assets/{}?token=xyz",
+        "a".repeat(4100)
+    );
+    let mut kernel = Kernel::with_monospace();
+    kernel
+        .apply(
+            0,
+            1,
+            &[
+                Op::CreateView {
+                    id: 1,
+                    node_type: NodeType::View,
+                },
+                Op::CreateView {
+                    id: 2,
+                    node_type: NodeType::Image,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: PropId::ImageSource,
+                    value: overlong.as_str().into(),
+                },
+                Op::SetChildren {
+                    id: 1,
+                    children: vec![2],
+                },
+                Op::AttachRoot { id: 1 },
+            ],
+        )
+        .unwrap();
+    kernel
+        .compute_layout(1, exact_kernel::Offer::definite(128., 128.))
+        .unwrap();
+
+    let mut images = Images::local(Assets::selected(PathBuf::new(), Arc::new(|_| Ok(None))));
+    images.enable_journal();
+    images.sync(&kernel, &[2]);
+    let events = std::mem::take(&mut images.load_events);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].error.as_deref(), Some("a source over 4096 bytes"));
+    let lines = images.take_journal();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with("image https://example.com/assets/")
+            && lines[0].ends_with(": a source over 4096 bytes"),
+        "expected redacted journal line: {:?}",
+        lines[0]
+    );
+    assert!(!lines[0].contains("secret") && !lines[0].contains("token=xyz"));
+
+    // Repeating sync on the same row emits neither a second event nor a second line.
+    images.sync(&kernel, &[2]);
+    assert!(images.load_events.is_empty());
+    assert!(images.take_journal().is_empty());
+
+    // Recycling the pixel-less row to the same over-long source resets state and re-emits error + journal.
+    images.renew(&kernel, &[2]);
+    images.sync(&kernel, &[2]);
+    let events = std::mem::take(&mut images.load_events);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].error.as_deref(), Some("a source over 4096 bytes"));
+    assert_eq!(images.take_journal().len(), 1);
+}
+
+#[test]
+fn renew_resets_event_state_for_pixel_less_same_source_recycled_rows() {
+    let small_bytes = cached_small_png();
+    let big_bytes = cached_wide_oversized_png();
+    let mut kernel = Kernel::with_monospace();
+    let mut style = StyleProps::default();
+    style.mask.set(StyleId::Width);
+    style.mask.set(StyleId::Height);
+    style.width = Dimension::Points(800.);
+    style.height = Dimension::Points(600.);
+    kernel
+        .apply(
+            0,
+            1,
+            &[
+                Op::CreateView {
+                    id: 1,
+                    node_type: NodeType::View,
+                },
+                Op::CreateView {
+                    id: 2,
+                    node_type: NodeType::Image,
+                },
+                Op::SetStyle {
+                    id: 2,
+                    patch: Box::new(style),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: PropId::ImageSource,
+                    value: "big.png".into(),
+                },
+                Op::SetChildren {
+                    id: 1,
+                    children: vec![2],
+                },
+                Op::AttachRoot { id: 1 },
+            ],
+        )
+        .unwrap();
+    kernel
+        .compute_layout(1, exact_kernel::Offer::definite(800., 600.))
+        .unwrap();
+
+    let small_for_loader = small_bytes.clone();
+    let big_for_loader = big_bytes.clone();
+    let mut images = Images::local(Assets::selected(
+        PathBuf::new(),
+        Arc::new(move |name| match name {
+            "small.png" => Ok(Some(small_for_loader.clone())),
+            "big.png" => Ok(Some(big_for_loader.clone())),
+            _ => Ok(None),
+        }),
+    ));
+    images.enable_journal();
+    images.backend.session.set_budget(SESSION_BYTES);
+
+    // 1. Pixel-less budget refusal: renewing to the same source re-emits error= and journals again.
+    images.sync(&kernel, &[2]);
+    images.wait(SETTLED);
+    assert!(!images.bitmaps.contains_key(&2));
+    let events = std::mem::take(&mut images.load_events);
+    assert_eq!(events.len(), 1);
+    assert!(events[0].error.is_some());
+    assert_eq!(images.take_journal().len(), 1);
+
+    images.renew(&kernel, &[2]);
+    images.sync(&kernel, &[2]);
+    images.wait(SETTLED);
+    let events = std::mem::take(&mut images.load_events);
+    assert_eq!(events.len(), 1, "recycled row must emit a fresh error=");
+    assert!(events[0].error.is_some());
+    assert_eq!(images.take_journal().len(), 1);
+
+    // 2. Metadata-only (`display: none`, pixel-less) load: renewing to the same source re-emits load=.
+    let mut hidden = StyleProps::default();
+    hidden.mask.set(StyleId::Display);
+    hidden.display = exact_kernel::Display::None;
+    kernel
+        .apply(
+            0,
+            2,
+            &[
+                Op::SetStyle {
+                    id: 2,
+                    patch: Box::new(hidden),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: PropId::ImageSource,
+                    value: "small.png".into(),
+                },
+            ],
+        )
+        .unwrap();
+    images.sync(&kernel, &[2]);
+    images.wait(SETTLED);
+    assert!(!images.bitmaps.contains_key(&2));
+    let events = std::mem::take(&mut images.load_events);
+    assert_eq!(events.len(), 1);
+    assert!(events[0].error.is_none());
+
+    images.renew(&kernel, &[2]);
+    images.sync(&kernel, &[2]);
+    images.wait(SETTLED);
+    let events = std::mem::take(&mut images.load_events);
+    assert_eq!(
+        events.len(),
+        1,
+        "recycled pixel-less row must emit a fresh metadata load="
+    );
+    assert!(events[0].error.is_none());
+}

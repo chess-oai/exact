@@ -230,6 +230,8 @@ impl Painter {
             pointer_hit: pointer_events != exact_kernel::PointerEvents::None && visible,
             visible,
             masked: false,
+            hit_slop: super::fragments::node_hit_slop(walk.scene.kernel, node),
+            is_svg: node.node_type == NodeType::Svg,
             projective: None,
             affine: Some((box_ts, rect)),
             hit: None,
@@ -271,15 +273,15 @@ mod tests {
     use exact_kernel::ViewId;
     use std::collections::BTreeMap;
 
-    fn box_summary(
-        boxes: &[PaintedBox],
-    ) -> Vec<(
+    type BoxSummary = (
         ViewId,
         bool,
         bool,
         (f32, f32, f32, f32),
         Option<(tiny_skia::Transform, (f32, f32, f32, f32))>,
-    )> {
+    );
+
+    fn box_summary(boxes: &[PaintedBox]) -> Vec<BoxSummary> {
         boxes
             .iter()
             .map(|b| (b.id, b.visible, b.pointer_hit, b.rect, b.affine))

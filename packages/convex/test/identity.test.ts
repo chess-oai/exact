@@ -118,6 +118,27 @@ test('a request that could not be sent counts no token ahead of it', () => {
   ]);
 });
 
+test('a full socket buffer on a mutation keeps an already-staged Authenticate (#564)', () => {
+  const sync = connected();
+  sync.setAuth('alice');
+  const sent: Frame[] = [];
+  expect(() => sync.request('Mutation', 'me:note', { body: 'big' }, frames => {
+    for (const f of frames) {
+      if (f.type === 'Mutation') throw Object.assign(new Error('socket buffer full'), { name: 'QuotaExceededError' });
+      sent.push(f);
+    }
+  })).toThrow('socket buffer full');
+  expect(sent).toEqual([{ type: 'Authenticate', tokenType: 'User', value: 'alice', baseVersion: 1 }]);
+  // Convex acknowledges both the original setAuth (version 1) and the staged guard Authenticate (version 2) without ProtocolError.
+  sync.frame(transition(version(1, 0, T1), version(1, 1, T1), [updated(0, 'alice')]));
+  sync.frame(transition(version(1, 1, T1), version(1, 2, T1)));
+  expect(whoami(sync)).toEqual({ ok: true, value: 'alice' });
+  // Confirmed at version 2: the next mutation goes alone with requestId 0 (the failed one was not recorded).
+  expect(sync.request('Mutation', 'me:note', {}).frames).toEqual([
+    { type: 'Mutation', requestId: 0, udfPath: 'me:note', args: [{}] },
+  ]);
+});
+
 test('a token whose frame never left leaves no request running as the person before', async () => {
   // `setAuth(undefined)` in a mutation that then fetched: the runner refused it, and its frame was not sent.
   const sync = connected('alice');

@@ -115,6 +115,7 @@ pub(crate) fn answer<D: DataSource>(p: &mut Presenter<D>, request: &Value) -> St
         .agent_contact
         .kind()
         .or_else(|| p.contact_owner())
+        .or_else(|| p.pointer_owner())
         .or_else(|| p.stage_owner());
     let explicit = request.get("mouse").and_then(Value::as_bool);
     let kind = match explicit {
@@ -158,7 +159,9 @@ fn perform<D: DataSource>(
     // that state without dispatching to the new owner or advancing time.
     if matches!(phase, "up" | "cancel")
         && (p.agent_contact.is_superseded()
-            || (!p.agent_contact.is_held() && p.contact_position().is_none()))
+            || (!p.agent_contact.is_held()
+                && p.contact_position().is_none()
+                && p.pointer_owner().is_none()))
     {
         return Ok(reply(p, phase, false, None, None));
     }
@@ -167,7 +170,11 @@ fn perform<D: DataSource>(
     let mut at;
     let mut wait_ms = None;
     if phase == "down" {
-        if p.agent_contact.is_held() || p.contact_position().is_some() || chrome_held(p) {
+        if p.agent_contact.is_held()
+            || p.contact_position().is_some()
+            || p.pointer_owner().is_some()
+            || chrome_held(p)
+        {
             return Err("a contact is already down".into());
         }
         let id = request["id"]
@@ -222,6 +229,7 @@ fn perform<D: DataSource>(
         let (x, y) = p
             .contact_position()
             .or_else(|| p.agent_contact.position())
+            .or_else(|| p.pointer_primary_position())
             .ok_or("no contact is down")?;
         let event_from = p.contact_event_ms(live.then_some(from)).unwrap_or(from);
         at = (x, y);
@@ -257,7 +265,9 @@ fn perform<D: DataSource>(
                     p.pointer_move_at(sample.0, sample.1, from, event_from + ms * f)?;
                     at = sample;
                     if p.agent_contact.is_superseded()
-                        || (!p.agent_contact.is_held() && p.contact_position().is_none())
+                        || (!p.agent_contact.is_held()
+                            && p.contact_position().is_none()
+                            && p.pointer_owner().is_none())
                     {
                         break;
                     }
@@ -292,7 +302,8 @@ fn perform<D: DataSource>(
     if !live {
         p.land_presses();
     }
-    let contact = p.agent_contact.is_held() || p.contact_position().is_some();
+    let contact =
+        p.agent_contact.is_held() || p.contact_position().is_some() || p.pointer_owner().is_some();
     Ok(reply(p, phase, contact, Some(at), wait_ms))
 }
 fn reply<D: DataSource>(

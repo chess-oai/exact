@@ -73,7 +73,7 @@ public extension ExactSession {
         guard drainingForQuit, booted, state != .destroyed, !advancingDue, !applying, !landing, !holdingReports, !ownerInFlight else { return }
         advancingDue = true
         defer { advancingDue = false }
-        let batch = runtime.landThen(queuesOnly: true)
+        let batch = runtime.landDue(.queues)
         guard !batch.held, !batch.busy else { return }
         applyUnlessEmpty(batch)
     }

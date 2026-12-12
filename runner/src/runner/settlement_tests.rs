@@ -1,6 +1,6 @@
 //! Settlement: reuse, stand-ins, refusals and their rollback.
 use super::*;
-use crate::{CallOrigin, Carried, Outcome, Store};
+use crate::{CallOrigin, Carried, Outcome, Request, Store};
 use exact_kernel::{Kernel, NodeType};
 use exact_plan::{asm::Asm, builder::PlanBuilder, Items, Plan, Stdlib, TypeKind};
 use std::cell::Cell;

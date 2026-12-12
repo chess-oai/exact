@@ -164,6 +164,12 @@ impl<D: DataSource> Runner<D> {
         Some(asks.then_some(super::Decision::Hold(super::Waits::Permission)))
     }
 
+    /// Whether any held request or held effect still waits on ticket `hold`.
+    pub(super) fn has_hold_waiter(&self, hold: u64) -> bool {
+        self.extensions.held.iter().any(|h| h.hold == hold)
+            || self.extensions.declared.has_hold(hold)
+    }
+
     /// The ticket a request waiting on permission `permission` shares: one
     /// already held for it, whichever interface's request asked first (D19
     /// item 2: two interfaces declaring one name share its decision, as the
@@ -176,6 +182,7 @@ impl<D: DataSource> Runner<D> {
         let hold = (self.extensions.held.iter())
             .filter(|h| h.waits == waits && h.permission == permission)
             .map(|h| h.hold)
+            .chain(self.extensions.declared.held_for(permission))
             .find(|hold| self.device_holds().iter().any(|d| d.ticket == *hold))?;
         self.log(format!("permission {permission}: joins ticket {hold}"));
         Some(hold)

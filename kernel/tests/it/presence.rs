@@ -676,3 +676,171 @@ fn continuation_keeps_creation_identity_and_detached_exit_parents() {
     assert_eq!(r.exits.len(), 1);
     assert_eq!(r.exits[0].parent, k.node(1).unwrap().key);
 }
+
+/// LLP 1063 D6: showing a `display: none` box (directly or through a hidden
+/// ancestor) and turning its layout transition on in the same commit starts no
+/// transition from a stale zero-size box; a later move plays as usual.
+#[test]
+fn showing_a_hidden_box_and_enabling_layout_transition_starts_no_motion() {
+    use exact_kernel::motion::{layout_presented, LayoutMotion};
+    use exact_kernel::{Offer, StyleValue};
+
+    let rows = |id, pairs: &[(StyleId, &str)]| {
+        let mut s = StyleProps::default();
+        for (row, value) in pairs {
+            s.set_dynamic(*row, &StyleValue::Text((*value).into()))
+                .unwrap();
+        }
+        Op::SetStyle {
+            id,
+            patch: Box::new(s),
+        }
+    };
+
+    // Case 1: directly hidden from boot, then shown + layout-transition enabled in one commit.
+    let mut k = Kernel::with_monospace();
+    let boot = k
+        .apply(
+            0,
+            1,
+            &[
+                view(1),
+                view(2),
+                view(3),
+                rows(2, &[(StyleId::Height, "40px")]),
+                rows(
+                    3,
+                    &[
+                        (StyleId::Display, "none"),
+                        (StyleId::Width, "120px"),
+                        (StyleId::Height, "50px"),
+                    ],
+                ),
+                Op::SetChildren {
+                    id: 1,
+                    children: vec![2, 3],
+                },
+                Op::AttachRoot { id: 1 },
+            ],
+        )
+        .unwrap();
+    k.compute_layout(1, Offer::definite(400.0, 600.0)).unwrap();
+    let key = k.node(3).unwrap().key;
+    let node = motion_node(key);
+    let mut engine = Engine::new();
+    let mut layout = LayoutMotion::default();
+    k.motion_sync(&boot).apply(&mut engine).unwrap();
+    layout.adopt(&k, [key]);
+
+    let reveal = k
+        .apply(
+            0,
+            2,
+            &[rows(
+                3,
+                &[
+                    (StyleId::Display, "block"),
+                    (StyleId::Width, "120px"),
+                    (StyleId::Height, "50px"),
+                    (StyleId::LayoutTransition, "1s linear"),
+                ],
+            )],
+        )
+        .unwrap();
+    k.motion_sync(&reveal).apply(&mut engine).unwrap();
+    layout.seed(&k, &reveal, &mut engine);
+    assert_eq!(
+        engine.target(node, Property::Layout),
+        None,
+        "hidden box has no old box to seed from"
+    );
+    k.compute_layout(1, Offer::definite(400.0, 600.0)).unwrap();
+    layout.observe_all(&k, &mut engine, false);
+    assert_eq!(engine.value(node, Property::Layout), k.layout_box(key));
+    assert!(
+        !engine.is_active(node, Property::Layout),
+        "first-seen box starts no transition"
+    );
+    assert_eq!(
+        layout_presented(&engine, node, engine.value(node, Property::Layout).unwrap()),
+        [0.0; 4]
+    );
+
+    // Subsequent move animates normally.
+    let moved = k
+        .apply(0, 3, &[rows(2, &[(StyleId::Height, "90px")])])
+        .unwrap();
+    k.motion_sync(&moved).apply(&mut engine).unwrap();
+    layout.seed(&k, &moved, &mut engine);
+    k.compute_layout(1, Offer::definite(400.0, 600.0)).unwrap();
+    layout.observe_all(&k, &mut engine, false);
+    assert!(engine.is_active(node, Property::Layout));
+    assert_eq!(
+        layout_presented(&engine, node, engine.value(node, Property::Layout).unwrap()),
+        [0.0, -50.0, 0.0, 0.0]
+    );
+
+    // Case 2: previously visible box hidden via an ancestor, then ancestor shown + child transition enabled in one commit.
+    let mut k = Kernel::with_monospace();
+    let boot = k
+        .apply(
+            0,
+            1,
+            &[
+                view(1),
+                view(2),
+                view(3),
+                rows(3, &[(StyleId::Width, "100px"), (StyleId::Height, "40px")]),
+                Op::SetChildren {
+                    id: 2,
+                    children: vec![3],
+                },
+                Op::SetChildren {
+                    id: 1,
+                    children: vec![2],
+                },
+                Op::AttachRoot { id: 1 },
+            ],
+        )
+        .unwrap();
+    k.compute_layout(1, Offer::definite(400.0, 600.0)).unwrap();
+    let key = k.node(3).unwrap().key;
+    let node = motion_node(key);
+    let mut engine = Engine::new();
+    let mut layout = LayoutMotion::default();
+    k.motion_sync(&boot).apply(&mut engine).unwrap();
+    layout.adopt(&k, [key]);
+
+    let hide = k
+        .apply(0, 2, &[rows(2, &[(StyleId::Display, "none")])])
+        .unwrap();
+    k.motion_sync(&hide).apply(&mut engine).unwrap();
+    layout.seed(&k, &hide, &mut engine);
+    k.compute_layout(1, Offer::definite(400.0, 600.0)).unwrap();
+    layout.observe_all(&k, &mut engine, false);
+
+    let reveal = k
+        .apply(
+            0,
+            3,
+            &[
+                rows(2, &[(StyleId::Display, "block")]),
+                rows(
+                    3,
+                    &[
+                        (StyleId::Width, "100px"),
+                        (StyleId::Height, "40px"),
+                        (StyleId::LayoutTransition, "1s linear"),
+                    ],
+                ),
+            ],
+        )
+        .unwrap();
+    k.motion_sync(&reveal).apply(&mut engine).unwrap();
+    layout.seed(&k, &reveal, &mut engine);
+    assert_eq!(engine.target(node, Property::Layout), None);
+    k.compute_layout(1, Offer::definite(400.0, 600.0)).unwrap();
+    layout.observe_all(&k, &mut engine, false);
+    assert!(!engine.is_active(node, Property::Layout));
+    assert_eq!(engine.value(node, Property::Layout), k.layout_box(key));
+}

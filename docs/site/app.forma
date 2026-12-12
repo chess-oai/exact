@@ -6,21 +6,33 @@ theme
   color-text-secondary = light-dark(#60646c, #b0b4ba)
   color-text-tertiary = light-dark(#80838d, #777b84)
   color-text-quaternary = light-dark(#8b8d98, #696e77)
-  color-text-success = #00824d  scheme=fixed
+  color-text-success = light-dark(#007545, #3dd68c)
   color-text-mark = light-dark(#113264, #c2e6ff)
   color-icon-default = light-dark(#60646c, #b0b4ba)
   color-icon-tertiary = light-dark(#8b8d98, #696e77)
-  color-icon-warning = #ad6200  scheme=fixed
+  color-icon-info = light-dark(#0969da, #58a6ff)
+  color-icon-warning = light-dark(#9a5500, #f0b429)
   color-background-default = light-dark(#ffffff, #18191b)
   color-background-subtle = light-dark(#f9f9fb, #212225)
+  color-background-code = light-dark(#f9f9fb, #131416)
   color-background-element = light-dark(#f0f0f3, #272a2d)
   color-background-selected = light-dark(#e7e8ec, #2e3135)
   color-background-screen = light-dark(#fbfcfd, #111113)
+  color-background-info = light-dark(#f0f7ff, #112238)
+  color-background-tip = light-dark(#eefaf2, #11291e)
+  color-background-warning = light-dark(#fff9eb, #2b2111)
   color-background-success = light-dark(#e6f6eb, #132d21)
   color-background-danger = light-dark(#feebec, #3b1219)
   color-background-mark = light-dark(#d5efff, #104d87)
   color-border-default = light-dark(#d9d9e0, #363a3f)
   color-border-secondary = light-dark(#e0e1e6, #2e3135)
+  color-border-hover = light-dark(#c7c8d1, #474c54)
+  color-border-info = light-dark(#b8d8fc, #1e426e)
+  color-border-tip = light-dark(#a6dec0, #23593f)
+  color-border-warning = light-dark(#f2d291, #5c4217)
+  color-border-success = light-dark(#8eceaa, #2b6e4e)
+  color-border-danger = light-dark(#e5484d, #ff6369)
+  color-border-avatar = light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.1))
   color-accent = #1e8fff  scheme=fixed
   spacing-1 = 4px
   spacing-1-5 = 6px
@@ -33,8 +45,10 @@ theme
   spacing-8 = 32px
   spacing-12 = 48px
   spacing-16 = 64px
+  radius-md = 6px
   radius-lg = 8px
   radius-xl = 16px
+  radius-2xl = 20px
   radius-3xl = 24px
   radius-full = 9999px
   font-sans = Inter, ui-sans-serif, system-ui, sans-serif
@@ -84,6 +98,10 @@ icons
   icon.openai = icon(svg "icons/openai.svg")
   icon.codex = icon(svg "icons/codex.svg")
   icon.grok = icon(svg "icons/grok.svg")
-  // Not in Expo's set: Algolia's logo, and Meta AI's (Lobe Icons, MIT, assets/icons/lobe-icons-LICENSE.txt).
+  // Not in Expo's set: Algolia's logo, Meta AI's (Lobe Icons, MIT, assets/icons/lobe-icons-LICENSE.txt), and Exact site geometric icons.
   icon.algolia = icon(svg "icons/algolia.svg")
   icon.metaai = icon(svg "icons/metaai.svg")
+  icon.terminal = icon(svg "icons/terminal.svg")
+  icon.arrowright = icon(svg "icons/arrow-right.svg")
+  icon.globe = icon(svg "icons/globe.svg")
+  icon.package = icon(svg "icons/package.svg")

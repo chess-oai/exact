@@ -3,13 +3,38 @@ use Blocks, tabShown from "./blocks.contract"
 use Rail, PageActions, Helpful from "./toc.contract"
 use Footer from "./footer.contract"
 use Home from "./home.contract"
+use ArchivedBanner from "./version.contract"
 use wideFrom, roomyFrom, below, atLeast from "./widths.contract"
 
 style Eyebrow
-  text-transform="uppercase" font-family="var(--font-mono)" font-size="var(--text-xs)" color="var(--color-text-secondary)" margin-bottom=8
+  text-transform="uppercase" font-family="var(--font-mono)" font-size="var(--text-xs)" font-weight=500 letter-spacing="-0.25px" color="var(--color-text-secondary)" margin-bottom=8
 
 style Title
-  font-size="var(--text-3xl)" font-weight=600 letter-spacing="-1px" line-height=1.25 color="var(--color-text-default)"
+  font-size="var(--text-3xl)" font-weight=600 letter-spacing="-0.03em" line-height=1.2 text-wrap="balance" color="var(--color-text-default)"
+
+style PagerCard
+  display="flex" flex-direction="column" gap=6 padding="20px 24px"
+  border="0.5px solid var(--color-border-default)" border-radius="var(--radius-lg)"
+  background-color="var(--color-background-default)" transition="background-color 140ms ease, border-color 140ms ease"
+  :hover
+    background-color="var(--color-background-subtle)"
+    border-color="var(--color-border-hover)"
+  :active
+    background-color="var(--color-background-element)"
+
+style CrumbLink
+  padding="3px 6px" border-radius="var(--radius-md)" color="var(--color-text-secondary)" transition="background-color 120ms ease, color 120ms ease"
+  :hover
+    background-color="var(--color-background-element)"
+    color="var(--color-text-default)"
+
+style MissingCard
+  flex="1 1 12rem" padding="14px 16px" border="0.5px solid var(--color-border-default)" border-radius="var(--radius-lg)" background-color="var(--color-background-default)" transition="background-color 120ms ease, border-color 120ms ease"
+  :hover
+    background-color="var(--color-background-subtle)"
+    border-color="var(--color-border-hover)"
+  :active
+    background-color="var(--color-background-element)"
 
 component PageLink
   props
@@ -17,42 +42,57 @@ component PageLink
     label: string
     end: bool
   view
-    link href=link.href flex="1 1 14rem" display="flex" flex-direction="column" align-items=(end ? "flex-end" : "flex-start") gap=4 padding=24 border="0.5px solid var(--color-border-default)" border-radius="var(--radius-lg)" testId=`page-${label.toLowerCase()}`
+    link href=link.href class=PagerCard grid-column=(end ? "-2 / -1" : "auto") align-items=(end ? "flex-end" : "flex-start") testId=`page-${label.toLowerCase()}`
       row gap=4 align-items="center"
         if not end
-          image "symbol:icon.chevronleft" aria-hidden=true width="1rem" height="1rem" color="var(--color-icon-tertiary)"
-        text label text-transform="uppercase" font-family="var(--font-mono)" font-size="var(--text-xs)" font-weight=500 line-height=1 letter-spacing="-0.5px" color="var(--color-text-secondary)"
+          image "symbol:icon.chevronleft" aria-hidden=true width="0.95rem" height="0.95rem" color="var(--color-icon-tertiary)"
+        text label text-transform="uppercase" font-family="var(--font-mono)" font-size="var(--text-xs)" font-weight=500 line-height=1 letter-spacing="-0.25px" color="var(--color-text-secondary)"
         if end
-          image "symbol:icon.chevronleft" aria-hidden=true width="1rem" height="1rem" color="var(--color-icon-tertiary)" transform="rotate(180deg)"
+          image "symbol:icon.chevronright" aria-hidden=true width="0.95rem" height="0.95rem" color="var(--color-icon-tertiary)"
       text link.title font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-default)" text-align=(end ? "end" : "start")
 
 style Vote
-  padding="4px 12px" border="1px solid var(--color-border-secondary)" border-radius="var(--radius-lg)" font-size="var(--text-sm)"
+  padding="6px 14px" border="0.5px solid var(--color-border-default)" border-radius="var(--radius-full)" background-color="var(--color-background-subtle)" font-size="var(--text-sm)" font-weight=500 transition="background-color 120ms ease, border-color 120ms ease"
+  :hover
+    background-color="var(--color-background-element)"
+    border-color="var(--color-border-hover)"
+  :active
+    background-color="var(--color-background-selected)"
+
+style CrumbLabel
+  font-size="var(--text-xs)" line-height=1.6
 
 style CrumbText
-  font-size="var(--text-xs)" line-height=1.6 color="var(--color-text-secondary)" white-space="nowrap"
+  padding="3px 6px" border-radius="var(--radius-md)" box-decoration-break="clone" font-size="var(--text-xs)" line-height=1.6 color="var(--color-text-secondary)" white-space="normal"
 
 style CurrentCrumb
-  font-size="var(--text-xs)" font-weight=500 line-height=1.6 color="var(--color-text-default)" padding="2px 6px"
+  font-size="var(--text-xs)" font-weight=500 line-height=1.6 color="var(--color-text-default)" padding="3px 6px"
+
+fn noLineBreak(): string = "\u{2060}"
 
 component Breadcrumbs
   props
     crumbs: Crumb[]
     title: string
   view
-    nav aria-label="Breadcrumb" margin="0 0 12px -6px" testId="breadcrumbs"
+    nav aria-label="Breadcrumb" margin="0 0 10px -6px" testId="breadcrumbs"
       row flex-wrap="wrap" align-items="center" row-gap=4
         for c in crumbs key=c.title
-          if c.href != ""
-            link href=c.href padding="2px 6px" border-radius=4 testId=`crumb-${c.title}`
-              row align-items="center" gap=4
-                if c.icon != ""
-                  image c.icon aria-hidden=true width=12 height=12 color="var(--color-icon-default)"
-                text c.title class=CrumbText
+          if c.icon != ""
+            row align-items="center"
+              link href=c.href class=CrumbLink testId=`crumb-${c.title}`
+                row align-items="center" gap=4
+                  image c.icon aria-hidden=true width=12 height=12
+                  text c.title class=CrumbLabel
+              image "symbol:icon.chevronright" aria-hidden=true width=12 height=12 color="var(--color-text-tertiary)"
           else
-            view padding="2px 6px" testId=`crumb-${c.title}`
-              text c.title class=CrumbText
-          image "symbol:icon.chevronright" aria-hidden=true width=12 height=12 color="var(--color-text-tertiary)"
+            text white-space="nowrap" font-size="var(--text-xs)" line-height="calc(1.2rem + 6px)"
+              if c.href != ""
+                text c.title href=c.href class=CrumbText testId=`crumb-${c.title}`
+              else
+                text c.title class=CrumbText testId=`crumb-${c.title}`
+              text noLineBreak()
+              image "symbol:icon.chevronright" aria-hidden=true width=12 height=12 vertical-align="-0.13em" color="var(--color-text-tertiary)"
         text title class=CurrentCrumb testId="crumb-current"
 
 component NotFound
@@ -82,15 +122,18 @@ component NotFound
                   text s.title font-size="var(--text-base)" color="var(--color-text-default)" text-decoration="underline"
         text "Or start from" class=Eyebrow
         row flex-wrap="wrap" gap=12
-          link href="/start" flex="1 1 12rem" padding="12px 16px" border="1px solid var(--color-border-secondary)" border-radius="var(--radius-lg)" testId="missing-home"
-            row
+          link href="/docs/start" class=MissingCard testId="missing-home"
+            row align-items="center" justify-content="space-between"
               text "Start here" font-size="var(--text-sm)" font-weight=600 color="var(--color-text-default)"
-          link href="/learn/contract-for-humans" flex="1 1 12rem" padding="12px 16px" border="1px solid var(--color-border-secondary)" border-radius="var(--radius-lg)"
-            row
+              image "symbol:icon.arrowright" aria-hidden=true width=13 height=13 color="var(--color-icon-tertiary)"
+          link href="/docs/learn/contract-for-humans" class=MissingCard
+            row align-items="center" justify-content="space-between"
               text "Learn Contract" font-size="var(--text-sm)" font-weight=600 color="var(--color-text-default)"
-          link href="/recipes/website" flex="1 1 12rem" padding="12px 16px" border="1px solid var(--color-border-secondary)" border-radius="var(--radius-lg)"
-            row
+              image "symbol:icon.arrowright" aria-hidden=true width=13 height=13 color="var(--color-icon-tertiary)"
+          link href="/docs/recipes/website" class=MissingCard
+            row align-items="center" justify-content="space-between"
               text "Website recipe" font-size="var(--text-sm)" font-weight=600 color="var(--color-text-default)"
+              image "symbol:icon.arrowright" aria-hidden=true width=13 height=13 color="var(--color-icon-tertiary)"
 
 // A page that exists but whose download failed (a dropped connection, a deploy that replaced its
 // module): not a 404, so it offers the same page again.
@@ -103,7 +146,7 @@ component LoadFailed
         text "This page didn't load"
       text "The connection may have dropped. Try again, or reload the page." font-size="var(--text-base)" color="var(--color-text-secondary)" margin-top=12
       row margin-top=24
-        button press=retry class=Vote testId="load-retry"
+        button press=retry appearance="none" class=Vote testId="load-retry"
           text "Try Again"
 
 component Article
@@ -119,6 +162,8 @@ component Article
     moved: string
     suggestions: Link[]
     from: string
+    archivedLabel: string
+    latestHref: string
     opened: string[]
     toggle: action
     pick: action
@@ -132,6 +177,12 @@ component Article
     copyBlock: action
     voted: string
     vote: action
+    jump: action
+    tocBarY: number
+    tocBarH: number
+    tocBarReady: bool
+    tocBarAnimated: bool
+    resizeToc: action
     roomy: bool
     sidebar: bool
     sliding: bool
@@ -143,7 +194,7 @@ component Article
   view
     // Keep the outer row fixed at the viewport's left edge so `main` and `Rail` transition from their true
     // horizontal centers when `main` keeps a constant width, without resizing into `Rail` or past the frame edge.
-    row justify-content="center" box-sizing="border-box" padding-top="clamp(24px, 5vw, 64px)" padding-right="calc(clamp(20px, 3vw, 32px) + var(--exact-safe-area-inset-right))" padding-bottom="max(24px, var(--exact-safe-area-inset-bottom))" padding-left=`calc(clamp(20px, 3vw, 32px) + var(--exact-safe-area-inset-left) + ${atLeast(wideFrom(), sidebar ? "266px" : "56px")})` testId="page-layout"
+    row justify-content="center" box-sizing="border-box" padding-top=(home ? "clamp(8px, 1.5vw, 20px)" : "clamp(24px, 5vw, 64px)") padding-right="calc(clamp(20px, 3vw, 32px) + var(--exact-safe-area-inset-right))" padding-bottom="max(24px, var(--exact-safe-area-inset-bottom))" padding-left=`calc(clamp(20px, 3vw, 32px) + var(--exact-safe-area-inset-left) + ${atLeast(wideFrom(), sidebar ? "266px" : "56px")})` testId="page-layout"
       main flex=1 min-width=0 max-width=(home ? "60rem" : "48rem") -exact-layout-transition=(not sliding or still or not steady ? "none" : sidebar ? "240ms cubic-bezier(0.32, 0.72, 0, 1)" : "200ms cubic-bezier(0.32, 0.72, 0, 1)") testId="page"
         // Not shown, but in the page's text: an agent that reads the HTML learns where the Markdown is.
         text position="absolute" width="0.0625rem" height="0.0625rem" overflow="hidden" white-space="nowrap" data-markdown-ignore="true" testId="agent-note"
@@ -156,19 +207,21 @@ component Article
           LoadFailed(retry=retry)
         else if ready
           if home
-            Home(page=page, nav=nav, copiedId=copiedId, copyBlock=copyBlock)
+            Home(page=page, nav=nav, copiedId=copiedId, copyBlock=copyBlock, still=still)
           else
+            if archivedLabel != ""
+              ArchivedBanner(label=archivedLabel, latestHref=latestHref)
             if from != ""
-              row gap=8 align-items="center" margin-bottom=20 padding="8px 12px" border-radius="var(--radius-lg)" background-color="var(--color-background-element)" testId="redirected"
-                image "symbol:icon.info" aria-hidden=true width="1.05rem" height="1.05rem" color="var(--color-icon-default)"
+              row gap=8 align-items="center" margin-bottom=20 padding="10px 14px" border="0.5px solid var(--color-border-info)" border-radius="var(--radius-lg)" background-color="var(--color-background-info)" testId="redirected"
+                image "symbol:icon.info" aria-hidden=true width="1.05rem" height="1.05rem" color="var(--color-icon-info)"
                 text `You were redirected from ${from}.` font-size="var(--text-sm)" color="var(--color-text-secondary)"
             if page.crumbs.length > 0
               Breadcrumbs(crumbs=page.crumbs, title=page.title)
-            row flex-wrap="wrap" align-items="flex-start" column-gap=8 row-gap=16
+            row flex-wrap="wrap" align-items="flex-start" column-gap=8 row-gap=6
               h1 class=Title flex="1 1 20rem" min-width=0
                 text page.title
               PageActions(page=page, copyLink=copyLink, linked=linked, copyMarkdown=copyMarkdown, copied=copied)
-            text page.description font-size="var(--text-base)" color="var(--color-text-secondary)" margin-top=10
+            text page.description font-size="var(--text-base)" line-height=1.55 color="var(--color-text-secondary)" margin-top=10 testId="page-summary"
             view height=1 background-color="var(--color-border-secondary)" margin="28px 0 20px" testId="header-rule"
             for b in page.blocks key=b.id
               view display=((b.group == "" or tabShown(b.group, opened)) ? "block" : "none") padding-left=((b.group != "" and not b.group.startsWith("tabs-")) ? 16 : 0) testId=((b.group != "" and tabShown(b.group, opened)) ? `open-${b.group}` : `block-${b.id}`)
@@ -176,7 +229,7 @@ component Article
             view overflow="hidden" inert=roomy max-height=below(roomyFrom(), "400px") margin-top=`max(36px, ${below(roomyFrom(), "48px")})`
               Helpful(href=page.feedbackUrl, voted=voted, vote=vote, place="-end")
             view height=1 background-color="var(--color-border-secondary)" margin-top=below(roomyFrom(), "36px") margin-bottom=36 testId="pager-rule"
-            row flex-wrap="wrap" gap=16 data-markdown-ignore="true"
+            view display="grid" grid-template-columns="repeat(auto-fill, minmax(min(100%, 17rem), 1fr))" gap=16 data-markdown-ignore="true" testId="pager"
               if page.prev.href != ""
                 PageLink(link=page.prev, label="Previous", end=false)
               if page.next.href != ""
@@ -187,4 +240,4 @@ component Article
           view height=36
           Footer(year=year, theme=theme, choose=chooseTheme)
       if ready and not missing and not failed and not home
-        Rail(page=page, roomy=roomy, active=active, voted=voted, vote=vote, sidebar=sidebar, sliding=sliding, steady=steady, still=still)
+        Rail(page=page, roomy=roomy, active=active, voted=voted, vote=vote, jump=jump, tocBarY=tocBarY, tocBarH=tocBarH, tocBarReady=tocBarReady, tocBarAnimated=tocBarAnimated, resizeToc=resizeToc, sidebar=sidebar, sliding=sliding, steady=steady, still=still)

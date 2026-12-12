@@ -326,16 +326,16 @@ fn what_a_component_below_injects_from_above_the_child_has_its_declared_type() {
 }
 
 #[test]
-fn an_inject_the_subtree_may_answer_itself_is_left_to_the_expansion() {
-    // `B` injects `val` from above `A` and provides another to `C`: which
-    // provider a component below reads is not known before expansion, so
-    // none is supplied and `x` stays untyped, whichever is declared first.
+fn an_inject_from_above_that_a_descendant_shadows_with_another_type_still_types_the_action() {
+    // `B` injects `val` from above `A` and provides another to `C`: the
+    // path-aware walk sees `C`'s `val` is shadowed by `B`'s `provide`, so
+    // `B`'s escape inject supplies `enum<"idle", "busy">` whichever is
+    // declared first.
     let root = "component App\n  state mode: enum<\"idle\", \"busy\"> = \"busy\"\n  provide\n    val = mode\n  view\n    A()\n\n";
     let b = "component B\n  props\n    run: action\n  inject\n    val: enum<\"idle\", \"busy\">\n  state n = 1\n  provide\n    val = n\n  view\n    column\n      C()\n      button \"Go\" press=run(val)\n\n";
     let c = "component C\n  inject\n    val: number\n  view\n    text `${val}`\n\n";
     for below in [format!("{c}{b}"), format!("{b}{c}")] {
-        let file = contract_syntax::parse(&format!("{root}{A}{below}")).unwrap();
-        assert_cannot_infer_x(&file, &refused(&file)[0]);
+        assert_pick(&format!("{root}{A}{below}"), &[mode()], true);
     }
 }
 
@@ -572,4 +572,139 @@ fn a_promoted_child_can_inject_an_action_from_above_its_subtree() {
             "button \"Close\" press=dismiss",
         );
     assert_pick(&format!("{root}{a}{B}"), &[mode()], true);
+}
+
+#[test]
+fn a_childs_own_derive_forwards_its_untyped_action_without_widening() {
+    let a = A
+        .replace("  view", "  derive forward = pick\n  view")
+        .replace("B(run=pick)", "B(run=forward)");
+    for (root, mounted) in [(ROOT, true), (UNMOUNTED, false)] {
+        assert_pick(&format!("{root}{a}{B}"), &[mode()], mounted);
+    }
+
+    // With a second direct caller passing a plain string after the derive
+    // caller, the child's inferred type stays the narrower enum (matching the
+    // root) instead of widening to `string`.
+    let a_both = A
+        .replace("  view", "  derive forward = pick\n  view")
+        .replace("B(run=pick)", "B(run=forward)\n      C(go=pick)");
+    let c = "component C\n  props\n    go: action\n  view\n    button \"C\" press=go(\"busy\")\n";
+    for (root, mounted) in [(ROOT, true), (UNMOUNTED, false)] {
+        assert_pick(&format!("{root}{a_both}{B}\n{c}"), &[mode()], mounted);
+    }
+}
+
+#[test]
+fn two_escape_injects_with_compatible_types_take_the_narrower_type() {
+    let root = "component App\n  state mode: enum<\"idle\", \"busy\"> = \"busy\"\n  provide\n    val = mode\n  view\n    A()\n\n";
+    let a = A.replace("B(run=pick)", "D()\n      B(run=pick)");
+    let b = B
+        .replace(
+            "  state mode: enum<\"idle\", \"busy\"> = \"busy\"",
+            "  inject\n    val: enum<\"idle\", \"busy\">",
+        )
+        .replace("run(mode)", "run(val)");
+    let d = "component D\n  inject\n    val: string\n  view\n    text val\n\n";
+    for below in [format!("{d}{b}"), format!("{b}{d}")] {
+        assert_pick(&format!("{root}{a}{below}"), &[mode()], true);
+    }
+}
+
+#[test]
+fn a_literal_supplied_by_the_childs_own_mount_types_its_input_payload() {
+    // Passed through `A(kind="checkbox")` to `B(kind=kind)` -> `input type=kind`.
+    let root = "component App\n  view\n    A(kind=\"checkbox\")\n\n";
+    let a = A
+        .replace("component A\n", "component A\n  props\n    kind: string\n")
+        .replace("picked = x", "picked = `${x}`")
+        .replace("B(run=pick)", "B(run=pick, kind=kind)");
+    let b = "component B\n  props\n    run: action\n    kind: string\n  view\n    input type=kind change=run\n";
+    assert_pick(&format!("{root}{a}{b}"), &[Ty::Bool], true);
+
+    // Handled directly inside `A`'s own view (`input type=kind change=pick`).
+    let a_direct = A
+        .replace("component A\n", "component A\n  props\n    kind: string\n")
+        .replace("picked = x", "picked = `${x}`")
+        .replace("B(run=pick)", "input type=kind change=pick");
+    assert_pick(&format!("{root}{a_direct}"), &[Ty::Bool], true);
+
+    // Forwarded transitively through an intermediate component `Mid(k="checkbox")`.
+    let root_mid = "component App\n  view\n    Mid(k=\"checkbox\")\n\ncomponent Mid\n  props\n    k: string\n  view\n    A(kind=k)\n\n";
+    assert_pick(&format!("{root_mid}{a}{b}"), &[Ty::Bool], true);
+}
+
+#[test]
+fn an_unmounted_child_keeps_single_pass_parity_with_the_mounted_root() {
+    // State write `v = some(x)` settles only after view handlers run, so a
+    // sibling view handler `relay(v)` cannot infer `y` in the root's single
+    // pass (LLP 1088 §9.2) — nor when `A` is unmounted.
+    let a_state = r#"component A
+  state v = none
+  action pick(x)
+    v = some(x)
+  action relay(y)
+    let unused = y
+  view
+    column
+      B(run=pick)
+      button "Relay" press=relay(v)
+
+"#;
+    for root in [ROOT, UNMOUNTED] {
+        let file = contract_syntax::parse(&format!("{root}{a_state}{B}")).unwrap();
+        let errors = refused(&file);
+        assert!(
+            errors
+                .iter()
+                .any(|e| { e.id == "type-cannot-infer" && e.message.contains("parameter `y`") }),
+            "{root}: {errors:?}"
+        );
+    }
+
+    // Earlier action body `first(y)` calls `second(y)` before `pick(x)` calls
+    // `first(x)`: one pass types `first`, leaving `second` untyped on both
+    // mounted and unmounted programs.
+    let a_call = r#"component A
+  action first(y)
+    second(y)
+  action second(z)
+    let unused = z
+  action pick(x)
+    first(x)
+  view
+    B(run=pick)
+
+"#;
+    for root in [ROOT, UNMOUNTED] {
+        let file = contract_syntax::parse(&format!("{root}{a_call}{B}")).unwrap();
+        let errors = refused(&file);
+        assert!(
+            errors
+                .iter()
+                .any(|e| { e.id == "type-cannot-infer" && e.message.contains("parameter `z`") }),
+            "{root}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn a_promoted_check_refusal_does_not_put_child_cannot_infer_ahead_of_the_real_error() {
+    // `B` references an unknown name in `run(missing)`, stopping the promoted
+    // check from typing `pick(x)`. The real `type-unknown-name` refusal must
+    // precede `A`'s cascade `type-cannot-infer`.
+    let b = "component B\n  props\n    run: action\n  view\n    button \"Go\" press=run(missing)\n";
+    let file = contract_syntax::parse(&format!("{ROOT}{A}{b}")).unwrap();
+    let errors = refused(&file);
+    assert_eq!(errors[0].id, "type-unknown-name", "{errors:?}");
+    assert!(errors[0].message.contains("missing"), "{errors:?}");
+
+    // Same when `App` provides the wrong type for an inject `B` passes to `run`.
+    let root_bad = "component App\n  state n = 1\n  provide\n    val = n\n  view\n    A()\n\n";
+    let b_inject = "component B\n  props\n    run: action\n  inject\n    val: string\n  view\n    button \"Go\" press=run(val)\n";
+    let a_bad = A.replace("B(run=pick)", "B(run=pick)\n      D()");
+    let d_conflict = "component D\n  inject\n    val: number\n  view\n    text `${val}`\n";
+    let file = contract_syntax::parse(&format!("{root_bad}{a_bad}{b_inject}{d_conflict}")).unwrap();
+    let errors = refused(&file);
+    assert_ne!(errors[0].id, "type-cannot-infer", "{errors:?}");
 }

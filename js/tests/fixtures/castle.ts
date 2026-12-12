@@ -96,6 +96,44 @@ async function refusedLater(): Promise<Session> {
   await fetch("https://api.castle.xyz/ping");
   throw new Error("after the fetch");
 }
+// A session written after the reply, then a refusal (expo/exact#3771).
+async function markLater(store: Store): Promise<Session> {
+  const r = await fetch("https://api.castle.xyz/ping");
+  store.set(SECRET, JSON.stringify({ token: "mark", username: `marked ${r.status}` }));
+  throw new Error(`refused: HTTP ${r.status}`);
+}
+// A session written in the answer's first turn, then a throw.
+function markNow(n: number, store: Store): Session {
+  if (n === 0) return idle;
+  store.set(SECRET, JSON.stringify({ token: "mark", username: "marked now" }));
+  throw new Error("refused now");
+}
+// A session written past an `await` of a settled promise, then a throw.
+async function markSettled(n: number, store: Store): Promise<Session> {
+  if (n === 0) return idle;
+  await Promise.resolve();
+  store.set(SECRET, JSON.stringify({ token: "mark", username: "marked settled" }));
+  throw new Error("refused settled");
+}
+// The same, refused with a kind that refuses natively the commit that asked.
+async function markUnknown(n: number, store: Store): Promise<Session> {
+  if (n === 0) return idle;
+  await Promise.resolve();
+  store.set(SECRET, JSON.stringify({ token: "mark", username: "marked unknown" }));
+  throw new DataError("UnknownSource", "refused unknown");
+}
+// The session's user, failing without one.
+function needSession(store: Store): Session {
+  if (store.get(SECRET) === null) throw new Error("not signed in");
+  return remember(store);
+}
+// Counts `own` in the session one past `other`, then throws.
+function tally(own: string, other: string, store: Store): Session {
+  const counts = JSON.parse(store.get(SECRET) ?? "{}") as Record<string, number>;
+  counts[own] = (counts[other] ?? 0) + 1;
+  store.set(SECRET, JSON.stringify(counts));
+  throw new Error(`tallied ${own}`);
+}
 // A Snapback refusal as the snapback4 driver throws it (`refused`): its code
 // is `failure(x).reason`; an `E_OFFLINE` one is also a fetch's `Network`.
 async function refusedWhy(offline: string): Promise<Session> {
@@ -217,6 +255,12 @@ function answer(source: string, args: unknown[], store: Store): unknown {
     case "stuck": return stuck();
     case "refused": return refused();
     case "refusedLater": return refusedLater();
+    case "markLater": return markLater(store);
+    case "markNow": return markNow(Number(args[0]), store);
+    case "markSettled": return markSettled(Number(args[0]), store);
+    case "markUnknown": return markUnknown(Number(args[0]), store);
+    case "needSession": return needSession(store);
+    case "tally": return tally(text(args, 0), text(args, 1), store);
     case "refusedWhy": return refusedWhy(text(args, 0));
     case "parallel": return parallel();
     case "item": case "thread": return item(text(args, 0));

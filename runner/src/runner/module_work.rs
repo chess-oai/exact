@@ -36,16 +36,35 @@ pub(super) struct ModuleWork {
     /// Requests with effects the commit being made let go, offered to the
     /// source when it ends.
     letting: Vec<(PendingReq, Authority)>,
-    /// The store as the turn of a reply to a request with effects left it:
-    /// a refused commit goes back to here, not to before the reply.
-    pub(super) standing: Option<StoreCheckpoint>,
+    /// The store as a reply's turn whose writes stand left it (`reply.rs`),
+    /// and the revision from which those writes ask failed readers again: a
+    /// refused commit goes back to here, not to before the reply.
+    pub(super) standing: Option<(StoreCheckpoint, u64)>,
+    /// The writes past an answer's first `await` that the commit being made
+    /// holds after `standing`: a refused commit makes them again
+    /// (`Store::continue_answer`).
+    pub(super) continued: Vec<Continued>,
     /// The resource whose reply's turn read the store in the commit being
     /// made, and which secrets it read: a refusal keeps that read, as it
     /// keeps the reply's failure.
     pub(super) reply_reader: Option<(usize, crate::StoreReadSet)>,
+    /// A refused commit's kept writes moved the store: the next settlement
+    /// asks their readers, and is owed at once
+    /// ([`Runner::keep_refused_writes`]).
+    pub(super) readers_owed: bool,
     /// Kept tickets the host refused at admission, settled as failures, and
     /// whether each was ordered.
     refused: Vec<(u64, String, bool)>,
+}
+
+/// A write past an answer's first `await` in the commit being made.
+pub(super) struct Continued {
+    /// Whose answer made it: its own write does not ask it again.
+    pub(super) writer: Target,
+    pub(super) write: crate::StoreWrite,
+    /// Its answer read, past that `await`, what the commit wrote before it
+    /// (`Store::take_read_uncommitted`).
+    pub(super) read_uncommitted: bool,
 }
 
 impl ModuleWork {
@@ -124,21 +143,16 @@ impl<D: DataSource> Runner<D> {
     /// the answer without it (`data_timers.rs`). A module's send in it is
     /// not cancelled: as a browser's `Promise.race`, the loser runs on.
     pub(super) fn keep_running(&mut self, ticket: u64, token: u64, fetch: Option<u64>) {
-        let completion = self
+        let (completion, module) = self
             .pending
-            .iter()
-            .find(|p| p.ticket == ticket)
-            .and_then(|p| p.completion.clone());
+            .get(ticket)
+            .map_or((None, None), |p| (p.completion.clone(), p.module.clone()));
         if let Some(reply) = &completion {
             reply.retain();
         }
         let authority = Authority {
             completion,
-            module: self
-                .pending
-                .iter()
-                .find(|p| p.ticket == ticket)
-                .and_then(|p| p.module.clone()),
+            module,
             cause: self.ticket_cause(ticket),
         };
         self.module_work.tickets.insert(ticket, (token, authority));
@@ -254,24 +268,120 @@ impl<D: DataSource> Runner<D> {
         self.module_work.letting.truncate(len);
     }
 
-    /// Put the store back for a refused commit: to where the turn of a reply
-    /// to a request with effects left it, when one ran, journaling what so
-    /// stands.
-    /// Whether it kept any write.
-    pub(super) fn restore_store_refused(&mut self, c: StoreCheckpoint) -> bool {
+    /// Put the store back for a refused commit: to where a reply's turn
+    /// whose writes stand left it, when one ran, journaling what so stands.
+    /// When it kept any write, the revision from which they ask failed
+    /// readers again.
+    pub(super) fn restore_store_refused(&mut self, c: StoreCheckpoint) -> Option<u64> {
         let since = c.writes;
         match self.module_work.standing.take() {
-            Some(standing) => {
+            Some((standing, asks_from)) => {
                 let kept = standing.writes > since;
                 self.store.restore(standing);
                 self.log_store_writes(since);
-                kept
+                kept.then_some(asks_from)
             }
             None => {
                 self.store.restore(c);
-                false
+                None
             }
         }
+    }
+
+    /// After a refused commit has put the store back and its `refresh_next`
+    /// with it: what a reply's turn whose writes stand left (`kept`, the
+    /// revision they ask from), and what it then makes again
+    /// ([`Self::rewrite_continued`]), ask the failed readers of their names
+    /// again. When they moved the store from where the commit found it
+    /// (`refused_from`), the readers they made stale, live or failed, are
+    /// owed a settlement at once ([`Self::readers_owed_due`]), as a browser
+    /// commits after a write it makes outside every commit.
+    pub(super) fn keep_refused_writes(&mut self, kept: Option<u64>, refused_from: u64) {
+        if let Some(since) = kept {
+            self.ask_failed_readers(None, since);
+        }
+        self.rewrite_continued();
+        self.module_work.readers_owed |= self.store.revision() != refused_from;
+    }
+
+    /// When the settlement [`Self::keep_refused_writes`] owes is due: at once.
+    pub(super) fn readers_owed_due(&self) -> Option<f64> {
+        self.module_work.readers_owed.then_some(self.now_ms)
+    }
+
+    /// What settlement asks again as it starts (`refresh_next`). It asks
+    /// every store reader now out of date too, so it makes the settlement
+    /// [`Self::keep_refused_writes`] owes; a refused commit puts the debt
+    /// back with the rest.
+    pub(super) fn take_refresh_next(&mut self) -> Vec<usize> {
+        self.module_work.readers_owed = false;
+        std::mem::take(&mut self.refresh_next)
+    }
+
+    /// Make the commit [`Self::keep_refused_writes`] owes, if no settlement
+    /// has since. One refused in turn leaves the readers to the next
+    /// settlement, so the owed commits end.
+    pub(super) fn ask_owed_readers(&mut self) -> Option<Result<CommitReceipt, RunnerError>> {
+        if !self.module_work.readers_owed {
+            return None;
+        }
+        let result = self.commit_again(Vec::new(), "store readers a kept write made stale");
+        self.module_work.readers_owed = false;
+        Some(result)
+    }
+
+    /// Hold the writes from the `at`th, which `writer`'s answer made past its
+    /// first `await` in the commit being made, for a refusal to make again.
+    pub(super) fn hold_continued(&mut self, writer: Target, at: usize) {
+        let read_uncommitted = self.store.take_read_uncommitted();
+        self.hold_continued_with(writer, at, read_uncommitted);
+    }
+
+    pub(super) fn hold_continued_with(
+        &mut self,
+        writer: Target,
+        at: usize,
+        read_uncommitted: bool,
+    ) {
+        let held = self.store.writes()[at..].iter().map(|write| Continued {
+            writer,
+            write: write.clone(),
+            read_uncommitted,
+        });
+        self.module_work.continued.extend(held);
+    }
+
+    /// After a refused commit has put the store back, make again, in order,
+    /// the writes past an answer's first `await` that it held, journaling
+    /// them: a browser makes them outside every commit. Each asks the failed
+    /// readers of its name again, but the answer that made it, whose own
+    /// write does not ask it again (LLP 1146 §2.3). A write from what its
+    /// answer read there of the commit's own writes is lost with the commit,
+    /// since a browser would have read what the refusal put back.
+    pub(super) fn rewrite_continued(&mut self) {
+        let since = self.store.writes().len();
+        for c in std::mem::take(&mut self.module_work.continued) {
+            let revision = self.store.revision();
+            // The grants that let it be made let it be made again; only a
+            // presence name's occupancy, put back with the commit, can differ.
+            let made = match c.read_uncommitted {
+                true => Err("its answer read what the commit wrote".to_string()),
+                false => (self.store.rewrite(&c.write))
+                    .map_err(|e| crate::DataError::from(e).to_string()),
+            };
+            if let Err(why) = made {
+                self.log(super::lines::store_write_lost(&c.write.name, &why));
+                continue;
+            }
+            if self.store.revision() != revision {
+                self.ask_failed_readers(Some(c.writer), revision);
+            }
+            // A re-ask whose write stands ends its streak (`overrun.rs`).
+            if matches!(self.overrun.reasking, Some((i, ..)) if c.writer == Target::Resource(i)) {
+                self.overrun.wrote = true;
+            }
+        }
+        self.log_store_writes(since);
     }
 
     /// A reply's turn wrote the store, as a browser's continuation writes it
@@ -332,6 +442,7 @@ impl<D: DataSource> Runner<D> {
         };
         self.module_work.fetches.retain(|_, t| *t != ticket);
         self.as_cause(authority.cause, |r| {
+            r.sync_store_clock();
             let (revision, writes) = (r.store.revision(), r.store.writes().len());
             r.log(format!("{NAME} {ticket}: {}", outcome.summary()));
             match r.data.module_delivery(&mut r.store, token, outcome) {
@@ -375,9 +486,10 @@ impl<D: DataSource> Runner<D> {
     /// topic's reader waits for its reply too, but another write asks it
     /// again at once.
     pub(super) fn asks_again_after_reply(&self, i: usize) -> bool {
-        self.pending.iter().any(|p| {
-            p.target == Target::Resource(i)
-                && p.module_again.is_some_and(|rev| !self.store_stale(i, rev))
+        self.pending.for_target(Target::Resource(i)).any(|p| {
+            #[cfg(test)]
+            super::each::count_asks_again_scan();
+            p.module_again.is_some_and(|rev| !self.store_stale(i, rev))
         })
     }
 
@@ -401,20 +513,18 @@ impl<D: DataSource> Runner<D> {
                 .collect();
             for i in readers {
                 let mut again = Vec::new();
-                for p in self.pending.iter_mut() {
-                    if p.target == Target::Resource(i)
-                        && p.stream.is_none()
-                        && !p.long_poll
-                        && !p.held
-                    {
+                self.pending.for_target_mut(Target::Resource(i), |p| {
+                    if p.stream.is_none() && !p.long_poll && !p.held {
                         p.ask_again.refresh = true;
                         p.ask_again.untraced |= untraced;
                         p.module_again = Some(revision);
                         again.push(p.ticket);
                     }
-                }
+                });
                 if again.is_empty() {
                     now.push(i);
+                } else {
+                    self.mark_member_dirty(i);
                 }
                 // Its next ask reads what this work wrote (LLP 1133.023 D7a).
                 for ticket in again {

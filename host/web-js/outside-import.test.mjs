@@ -89,7 +89,7 @@ export type S = Stats;
     ));
     checkAllModes(noteLine);
 
-    // Both nodeNote and mountNote travel through the same `^note: ` path in webBuildFailure when a multiline TS2322 precedes them.
+    // Both nodeNote and mountNote preserve preceding multiline TS2322 continuation lines in webBuildFailure.
     const closing = "error: repro: app.ts failed the type check every host's build runs";
     const nodeNoteLine = nodeNote("app.ts(2,28): error TS2591: Cannot find name 'node:fs'.").trim();
     writeFileSync(resolve(app, 'app.ts'), `import type { Answer, Result, Sources } from './app.contract.d.ts';
@@ -106,8 +106,10 @@ export const z: { n: number } = bad;
     const nodeSummary = webBuildFailure(nodeWithMulti.stderr);
     expect(nodeSummary).toHaveLength(1);
     const nodeLines = nodeSummary[0].split('\n');
-    expect(nodeLines.slice(-3)).toEqual([
+    expect(nodeLines.slice(-5)).toEqual([
       "app.ts(8,14): error TS2322: Type '{ n: string; }' is not assignable to type '{ n: number; }'.",
+      "  Types of property 'n' are incompatible.",
+      "    Type 'string' is not assignable to type 'number'.",
       nodeNoteLine,
       closing,
     ]);
@@ -121,6 +123,8 @@ export const z: { n: number } = bad;
     expect(webBuildFailure(webWithMulti.stderr)).toEqual([[
       "app.ts(2,31): error TS2307: Cannot find module '../shared/types.ts' or its corresponding type declarations.",
       "app.ts(7,14): error TS2322: Type '{ n: string; }' is not assignable to type '{ n: number; }'.",
+      "  Types of property 'n' are incompatible.",
+      "    Type 'string' is not assignable to type 'number'.",
       noteLine,
       closing,
     ].join('\n')]);
@@ -191,6 +195,21 @@ export const answer: Answer = (source, args, store, storage, native) => sources[
     expect(buildWho('./shared', 'const _check: "MOUNT_INDEX" = who;')).toContain('MOUNT_INDEX');
     expect(buildWho('./shared.mjs')).toContain('APP_MJS');
     expect(buildWho('./shared/index.ts', 'const _check: "MOUNT_INDEX" = who;')).toContain('MOUNT_INDEX');
+
+    // With shared.json beside app.ts, ./shared still resolves shared/index.ts in both the checker and the web bundle,
+    // while explicit ./shared.json selects the sibling JSON file.
+    rmSync(resolve(app, 'shared.mjs'));
+    writeFileSync(resolve(app, 'shared.json'), JSON.stringify({ who: 'APP_JSON' }));
+    expect(buildWho('./shared', 'const _check: "MOUNT_INDEX" = who;')).toContain('MOUNT_INDEX');
+    writeFileSync(resolve(app, 'app.ts'), `import type { Answer, Result, Sources } from './app.contract.d.ts';
+import data from './shared.json';
+export const grants = '';
+const sources: Sources = { zone: (): Result<'zone'> => ({ name: data.who, offset: 0 }) };
+export const answer: Answer = (source, args, store, storage, native) => sources[source](args, store, storage, native);
+`);
+    const jsonRes = build();
+    expect(jsonRes.status, jsonRes.stdout + jsonRes.stderr).toBe(0);
+    expect(bundle()).toContain('APP_JSON');
   } finally {
     if (process.platform !== 'win32') {
       try { chmodSync(lockedDir, 0o755); } catch {}

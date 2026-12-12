@@ -25,7 +25,7 @@ use super::sends::{exclusive, scoped_facts, Guard};
 use super::{AnalyzeError, Related};
 use contract_syntax::inline::calls::shown;
 use contract_syntax::{BinOp, Component, Expr, Span, Stmt};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// An assignment on some path: where, under what tests of the starting
 /// state, and the fields it replaces when it copies its own slot's record.
@@ -36,7 +36,67 @@ struct Write<'a> {
     fields: Option<BTreeSet<&'a str>>,
 }
 
-type Written<'a> = BTreeMap<&'a str, Vec<Write<'a>>>;
+#[derive(Default)]
+struct SlotWrites<'a> {
+    list: Vec<Write<'a>>,
+    spans: HashMap<Span, usize>,
+}
+
+/// Append-only per-slot writes with rollback across exclusive branch arms,
+/// avoiding per-arm map cloning and quadratic merge scans.
+#[derive(Default)]
+struct Written<'a> {
+    slots: BTreeMap<&'a str, SlotWrites<'a>>,
+    log: Vec<&'a str>,
+}
+
+impl<'a> Written<'a> {
+    fn push(&mut self, slot: &'a str, write: Write<'a>) {
+        let entry = self.slots.entry(slot).or_default();
+        *entry.spans.entry(write.span).or_insert(0) += 1;
+        entry.list.push(write);
+        self.log.push(slot);
+    }
+
+    fn get(&self, slot: &str) -> Option<&[Write<'a>]> {
+        self.slots.get(slot).map(|s| s.list.as_slice())
+    }
+
+    fn mark(&self) -> usize {
+        self.log.len()
+    }
+
+    fn rollback(&mut self, mark: usize, out: &mut Vec<(&'a str, Write<'a>)>) {
+        let start = out.len();
+        while self.log.len() > mark {
+            let slot = self.log.pop().expect("above mark");
+            let entry = self.slots.get_mut(slot).expect("pushed slot");
+            let write = entry.list.pop().expect("pushed write");
+            if let std::collections::hash_map::Entry::Occupied(mut e) =
+                entry.spans.entry(write.span)
+            {
+                if *e.get() <= 1 {
+                    e.remove();
+                } else {
+                    *e.get_mut() -= 1;
+                }
+            }
+            out.push((slot, write));
+        }
+        out[start..].reverse();
+    }
+
+    fn commit(&mut self, writes: Vec<(&'a str, Write<'a>)>) {
+        for (slot, write) in writes {
+            let entry = self.slots.entry(slot).or_default();
+            if !entry.spans.contains_key(&write.span) {
+                entry.spans.insert(write.span, 1);
+                entry.list.push(write);
+                self.log.push(slot);
+            }
+        }
+    }
+}
 
 struct Walk<'a> {
     slots: &'a BTreeSet<&'a str>,
@@ -66,11 +126,14 @@ impl<'a> Walk<'a> {
                     } else {
                         None
                     };
-                    written.entry(target).or_default().push(Write {
-                        span: *span,
-                        guard: guard.clone(),
-                        fields,
-                    });
+                    written.push(
+                        target,
+                        Write {
+                            span: *span,
+                            guard: guard.clone(),
+                            fields,
+                        },
+                    );
                 }
                 Stmt::Command { args, .. } | Stmt::Send { args, .. } => {
                     for a in args {
@@ -84,14 +147,34 @@ impl<'a> Walk<'a> {
                     otherwise,
                     ..
                 } => {
-                    let tested = scoped_facts(cond, &self.binders);
-                    self.reads(cond, guard, &tested, written, bound);
-                    let mut inner = guard.clone();
-                    inner.extend(tested);
-                    let mut other = written.clone();
-                    self.block(then, &inner, written, bound);
-                    self.block(otherwise, guard, &mut other, bound);
-                    merge(written, other);
+                    let mark = written.mark();
+                    let mut branch = Vec::new();
+                    let (mut cond, mut then, mut otherwise) =
+                        (cond, then.as_slice(), otherwise.as_slice());
+                    loop {
+                        let tested = scoped_facts(cond, &self.binders);
+                        self.reads(cond, guard, &tested, written, bound);
+                        let mut inner = guard.clone();
+                        inner.extend(tested);
+                        self.block(then, &inner, written, bound);
+                        written.rollback(mark, &mut branch);
+                        if let [Stmt::If {
+                            cond: nc,
+                            then: nt,
+                            otherwise: no,
+                            ..
+                        }] = otherwise
+                        {
+                            cond = nc;
+                            then = nt.as_slice();
+                            otherwise = no.as_slice();
+                        } else {
+                            self.block(otherwise, guard, written, bound);
+                            written.rollback(mark, &mut branch);
+                            break;
+                        }
+                    }
+                    written.commit(branch);
                 }
                 Stmt::Match {
                     subject,
@@ -100,14 +183,17 @@ impl<'a> Walk<'a> {
                     span,
                 } => {
                     self.reads(subject, guard, &Guard::new(), written, bound);
-                    let mut other = written.clone();
+                    let mark = written.mark();
+                    let mut branch = Vec::new();
                     self.binders.push((&some.0, *span));
                     bound.push(&some.0);
                     self.block(&some.1, guard, written, bound);
                     bound.pop();
                     self.binders.pop();
-                    self.block(none, guard, &mut other, bound);
-                    merge(written, other);
+                    written.rollback(mark, &mut branch);
+                    self.block(none, guard, written, bound);
+                    written.rollback(mark, &mut branch);
+                    written.commit(branch);
                 }
             }
         }
@@ -179,18 +265,6 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// The union of two arms' writes; one made before the branch is in both.
-fn merge<'a>(into: &mut Written<'a>, from: Written<'a>) {
-    for (slot, ws) in from {
-        let have = into.entry(slot).or_default();
-        for w in ws {
-            if !have.iter().any(|x| x.span == w.span) {
-                have.push(w);
-            }
-        }
-    }
-}
-
 /// Every read, in an action of the expanded root, of a state or mutation
 /// slot the action's own body assigned before it on a path to it.
 pub(super) fn check(c: &Component) -> Vec<AnalyzeError> {
@@ -210,7 +284,7 @@ pub(super) fn check(c: &Component) -> Vec<AnalyzeError> {
         walk.block(
             &a.body,
             &Guard::new(),
-            &mut BTreeMap::new(),
+            &mut Written::default(),
             &mut Vec::new(),
         );
         // A child's action, lifted once a use, repeats its warning at one read.

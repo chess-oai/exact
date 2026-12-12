@@ -1,6 +1,7 @@
 import {test, expect} from 'bun:test';
-import {existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync} from 'node:fs';
+import {existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import {resolve} from 'node:path';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 test('R15 real fast and shipping game proofs refuse profile drift without changing pins', async () => {
   const {createGame} = await import('./new.mjs');

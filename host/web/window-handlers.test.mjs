@@ -25,7 +25,7 @@ test.each(['destroy', 'reload', 'editor replacement'])('beforeunload listeners e
     inputHandlers: { mouse: (el, kind, event, fire) => fire(36, ''), arrive() {} },
     keyEvent: null, prepareContexts() {}, listSelection: null, pendingStore: { flush() {} },
     focusAutofocus() {}, positionContexts() {}, markScrollDocument() {}, refreshSymbols() {}, syncLists() {},
-    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dropSurface() {},
+    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dismissalLeaves: () => false, dropSurface() {},
     markupPending: new WeakSet(), composing: new WeakSet(),
   });
   f.pieces.canvas2d = () => {};
@@ -33,7 +33,7 @@ test.each(['destroy', 'reload', 'editor replacement'])('beforeunload listeners e
   f.navigation.project = () => {};
   f.collections.restyled = () => {};
   f.wasm.exact_dispatch = id => { heard.push(id); };
-  vm.runInContext(['attach', 'apply', 'syncMarkup'].map(declaration).join('\n'), f);
+  vm.runInContext(['drainDue', 'attach', 'apply', 'syncMarkup'].map(declaration).join('\n'), f);
   const box = () => ({ localName: 'div', dataset: {}, isConnected: true, addEventListener() {}, remove() {} });
   const mount = async id => {
     const el = mode === 'editor replacement' ? Object.assign(new f.HTMLTextAreaElement(), box(), {
@@ -82,7 +82,7 @@ test.each(['destroy', 'reload'])('a pan retires with its view on %s', async mode
     inputHandlers: { pan: (el, id) => Object.assign(() => {}, { retire: () => retired.push(id) }), arrive() {} },
     keyEvent: null, prepareContexts() {}, listSelection: null, pendingStore: { flush() {} },
     focusAutofocus() {}, positionContexts() {}, markScrollDocument() {}, refreshSymbols() {}, syncLists() {},
-    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dropSurface() {},
+    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dismissalLeaves: () => false, dropSurface() {},
     markupPending: new WeakSet(), composing: new WeakSet(),
   });
   f.pieces.canvas2d = () => {};
@@ -152,7 +152,7 @@ test('wasm scroll document forwards window scroll and scrollend only to live non
     writeIn: value => value,
     keyEvent: null, prepareContexts() {}, listSelection: null, pendingStore: { flush() {} },
     focusAutofocus() {}, positionContexts() {}, refreshSymbols() {}, syncLists() {},
-    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dropSurface() {},
+    forgetList() {}, followScroll() {}, sheetLeaves: () => false, dismissalLeaves: () => false, dropSurface() {},
     markupPending: new WeakSet(), composing: new WeakSet(),
   });
   f.pieces.canvas2d = () => {};
@@ -237,4 +237,14 @@ test('wasm scroll document forwards window scroll and scrollend only to live non
   windowTarget.dispatchEvent(new Event('scroll'));
   windowTarget.dispatchEvent(new Event('scrollend'));
   expect(dispatched).toEqual([]);
+
+  // 3) A disconnected element fires no element or document `scrollend` (lifetime parity with rt.js).
+  const detached = makeNode({});
+  f.views.set(3, detached);
+  f.attach(detached, 3, ['scrollend']);
+  detached.isConnected = false;
+  detached.listeners.scrollend({});
+  for (const fn of detached.exactDocScrollEnd ?? []) fn();
+  expect(dispatched).toEqual([]);
+  f.views.delete(3);
 });

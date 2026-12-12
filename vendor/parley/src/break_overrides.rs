@@ -15,6 +15,9 @@ pub struct LineBreakContext {
     pub before: char,
     /// The code point after the potential break.
     pub after: char,
+    /// First code point at or after `after` that is neither `\r` nor `\u{c}`,
+    /// populated only when `after` is one of those controls.
+    pub after_ignored: Option<char>,
 }
 
 /// Line break opportunity override.

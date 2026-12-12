@@ -96,7 +96,7 @@ fn a_page_is_rendered_for_its_reader_s_viewport_and_kept_per_class() {
         .map(|(_, v)| v.as_str())
         .collect();
     assert!(
-        vary.contains(&"Sec-CH-Viewport-Width, Sec-CH-UA-Mobile, User-Agent"),
+        vary.contains(&"Sec-CH-Viewport-Width, Viewport-Width, Sec-CH-UA-Mobile, User-Agent"),
         "{vary:?}"
     );
     assert!(header(&headers, "content-security-policy").is_some());
@@ -111,6 +111,13 @@ fn a_page_is_rendered_for_its_reader_s_viewport_and_kept_per_class() {
     let (_, headers, narrow) = get(addr, "/plain", "Sec-CH-Viewport-Width: 600\r\n");
     assert!(header(&headers, "age").is_none(), "{headers:?}");
     assert!(narrow.contains(">narrow<"), "{narrow}");
+    // Legacy Viewport-Width chooses the same classes and is named in Vary.
+    let (_, headers, legacy_wide) = get(addr, "/plain", "Viewport-Width: 1440\r\n");
+    assert!(legacy_wide.contains(">wide<"), "{legacy_wide}");
+    assert!(header(&headers, "age").is_some(), "{headers:?}");
+    let (_, headers, legacy_narrow) = get(addr, "/plain", "Viewport-Width: 600\r\n");
+    assert!(legacy_narrow.contains(">narrow<"), "{legacy_narrow}");
+    assert!(header(&headers, "age").is_some(), "{headers:?}");
     // A desktop browser without the width hint: its class, wide — the kept
     // page of that class.
     let (_, headers, desktop) = get(addr, "/plain", "Sec-CH-UA-Mobile: ?0\r\n");
@@ -136,7 +143,7 @@ fn a_page_is_rendered_for_its_reader_s_viewport_and_kept_per_class() {
         .map(|(_, v)| v.as_str())
         .collect();
     assert!(
-        vary.contains(&"Sec-CH-Viewport-Width, Sec-CH-UA-Mobile, User-Agent"),
+        vary.contains(&"Sec-CH-Viewport-Width, Viewport-Width, Sec-CH-UA-Mobile, User-Agent"),
         "{vary:?}"
     );
 }

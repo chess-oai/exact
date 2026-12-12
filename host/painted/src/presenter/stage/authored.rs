@@ -263,8 +263,13 @@ impl<D: DataSource> Presenter<D> {
             .and_then(|s| self.host.kernel().node_by_key(s.incoming))
             .map(|n| n.id);
         if arriving != self.stage.arriving {
+            let landed = self.stage.arriving.is_some() && arriving.is_none();
             self.stage.arriving = arriving;
             self.host.navigation.arriving = arriving;
+            if landed {
+                self.host.flights.landed = true;
+                self.dirty = true;
+            }
         }
     }
 }

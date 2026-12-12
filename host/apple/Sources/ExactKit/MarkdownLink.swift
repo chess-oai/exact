@@ -24,11 +24,12 @@ package protocol MarkdownCapability: AnyObject {
     /// A Markdown text area's styler.
     func editor() -> MarkdownEditing
     /// `range` (UTF-16, the whole source when nil) of `source` without its
-    /// Markdown syntax, each atom the whole source recognizes inside it its
-    /// label (Copy Plain Text); or, `spoken`, what VoiceOver reads: the whole
-    /// source as the reader draws it, each atom its accessible name, `range`
-    /// unread. `atoms` and `faces` are the node's (LLP 1045.000).
-    func plain(_ source: String, range: NSRange?, atoms: String, faces: String, spoken: Bool) -> String?
+    /// Markdown syntax (or literal source when `plain` is true), each atom the
+    /// whole source recognizes inside it its label (Copy Plain Text); or,
+    /// `spoken`, what VoiceOver reads: the whole source as the reader draws it,
+    /// each atom its accessible name, `range` unread. `atoms` and `faces` are
+    /// the node's (LLP 1045.000).
+    func plain(_ source: String, range: NSRange?, atoms: String, faces: String, plain: Bool, spoken: Bool) -> String?
     /// Apply a formatting command to `node`'s editor.
     func format(_ node: NodeView, command: String, argument: String, selection: NSRange?) -> Bool
     /// Toggle the task checkbox at `range` without stealing focus or moving selection (LLP 1045 D5/D6, #2418).
@@ -52,6 +53,12 @@ package protocol MarkdownCapability: AnyObject {
     /// The edit menu's Markdown items for `textView`.
     func menu(_ node: NodeView, _ textView: UITextView, range: NSRange, suggested: [UIMenuElement]) -> UIMenu?
     #endif
+}
+
+package extension MarkdownCapability {
+    func plain(_ source: String, range: NSRange?, atoms: String, faces: String, spoken: Bool) -> String? {
+        plain(source, range: range, atoms: atoms, faces: faces, plain: false, spoken: spoken)
+    }
 }
 
 /// A Markdown text area's styler, as the core's text areas see it.
@@ -158,8 +165,10 @@ package struct MarkdownAtoms: Hashable {
     /// The source offset where the atom under the pointer starts, or -1:
     /// its kind's `:hover` paint draws on it.
     package var hovered = -1
-    package init(kinds: String = "", faces: String = "", styles: String = "", dark: Bool = false, contrast: Bool = false, rtl: Bool = false) {
-        (self.kinds, self.faces, self.styles, self.dark, self.contrast, self.rtl) = (kinds, faces, styles, dark, contrast, rtl)
+    /// Literal-source atom matching without Markdown parsing (LLP 1045.000).
+    package var plain = false
+    package init(kinds: String = "", faces: String = "", styles: String = "", dark: Bool = false, contrast: Bool = false, rtl: Bool = false, plain: Bool = false) {
+        (self.kinds, self.faces, self.styles, self.dark, self.contrast, self.rtl, self.plain) = (kinds, faces, styles, dark, contrast, rtl, plain)
     }
     package var isEmpty: Bool { kinds.isEmpty || kinds == "[]" }
 }
@@ -328,7 +337,7 @@ extension ExactSession {
     /// after a plan replacement so retained views claim their entries and
     /// remeasure when their drawn reveal disagrees with the candidate measure.
     func syncRetainedEditors() {
-        for node in presenter.views.values where node.props["markup"] == "markdown" {
+        for node in presenter.views.values where node.usesAtomMarkup {
             guard let f = node.textArea as? TextArea, let editor = f.markup else { continue }
             let reveal: NSRange?
             if editor.pressing {
@@ -350,11 +359,28 @@ extension ExactSession {
 }
 
 extension NodeView {
+    /// Whether this node parses Markdown (`markup="markdown"`).
+    package var isMarkdown: Bool { props["markup"] == "markdown" }
+    /// Whether this node declares inline `atoms` without `markup="markdown"` (LLP 1045.000).
+    package var hasPlainAtoms: Bool {
+        !isMarkdown && (props["atoms"].map { !$0.isEmpty && $0 != "[]" } ?? false)
+    }
+    /// Whether this node renders or edits through the Markdown/atom capability.
+    package var usesAtomMarkup: Bool { isMarkdown || hasPlainAtoms }
+    /// Text alignment for plain-atom editors (natural for Markdown).
+    package var markupAlignment: NSTextAlignment {
+        guard !isMarkdown else { return .natural }
+        #if os(macOS)
+        return isNativeTextControl || style["text_align"] != nil ? fieldAlignment : .natural
+        #else
+        return NSTextAlignment(rawValue: textAlignmentCode) ?? .left
+        #endif
+    }
     /// Its inline atoms (LLP 1045.000), as its props hold them, for the
     /// appearance it draws in.
     package var markdownAtoms: MarkdownAtoms {
         MarkdownAtoms(kinds: props["atoms"] ?? "", faces: props["atomFaces"] ?? "", styles: props["atomStyles"] ?? "",
-                      dark: drawsDark, contrast: drawsHighContrast == true)
+                      dark: drawsDark, contrast: drawsHighContrast == true, plain: !isMarkdown)
     }
     @discardableResult func formatMarkup(_ command: String, argument: String = "", selection: NSRange? = nil) -> Bool {
         MarkdownLink.installed?.format(self, command: command, argument: argument, selection: selection) ?? false
@@ -399,8 +425,9 @@ extension NodeView {
     func restyleMarkupProps() {
         guard let editor = (textArea as? TextArea)?.markup else { return }
         let drawn = editor.atoms
-        guard editor.paragraphDirs != props["paragraphDirs"] ?? "" || drawn.kinds != props["atoms"] ?? ""
-            || drawn.faces != props["atomFaces"] ?? "" || drawn.styles != props["atomStyles"] ?? "" else { return }
+        guard editor.paragraphDirs != (isMarkdown ? props["paragraphDirs"] ?? "" : "") || drawn.kinds != props["atoms"] ?? ""
+            || drawn.faces != props["atomFaces"] ?? "" || drawn.styles != props["atomStyles"] ?? ""
+            || drawn.plain != !isMarkdown else { return }
         restyleMarkup()
     }
 }

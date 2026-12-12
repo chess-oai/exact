@@ -13,7 +13,9 @@ impl DataSource for Empty {
     }
 }
 fn boot(measurer: Box<dyn TextMeasurer>) -> Host<Empty> {
-    Host::boot(&contract::compile("component App\n  view\n    box width=400 height=300\n      box testId=\"panel\" width=300 height=180 box-sizing=\"border-box\" transition=\"height -exact-spring(300,30,1), translate -exact-spring(300,30,1)\"\n        text \"words wrapping in the panel\"\n").unwrap().encode(), Empty, measurer, 400., 300.).unwrap().0
+    let mut h = Host::boot(&contract::compile("component App\n  view\n    box width=400 height=300\n      box testId=\"panel\" width=300 height=180 box-sizing=\"border-box\" transition=\"height -exact-spring(300,30,1), translate -exact-spring(300,30,1)\"\n        text \"words wrapping in the panel\"\n").unwrap().encode(), Empty, measurer, 400., 300.).unwrap().0;
+    h.pin_lowering(false);
+    h
 }
 fn panel(h: &Host<Empty>) -> ViewId {
     h.kernel()
@@ -276,6 +278,7 @@ fn viewport_translate_receipt_free_resize_set_window_display_and_press_present()
     )
     .unwrap();
     assert!(err.is_none(), "{err:?}");
+    p.host.pin_lowering(false);
     let id_of = |p: &Presenter<()>, name| {
         let k = p.host.kernel();
         k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
@@ -314,7 +317,7 @@ fn viewport_translate_receipt_free_resize_set_window_display_and_press_present()
     assert_eq!(p.host.presented(anim_id).translate, (0., 300.));
 
     assert_eq!(
-        p.set_window_display((400., 800.), 2., DisplayMode::Fullscreen, None),
+        p.set_window_display((400., 800.), 2., DisplayMode::Fullscreen, true, None),
         None
     );
     assert!(p.host.kernel().restated_is_empty());
@@ -358,6 +361,7 @@ fn viewport_translate_basis_before_commit_mounts_at_new_size_coalesces_equal_tar
     )
     .unwrap()
     .0;
+    h.pin_lowering(false);
     let (root, existing, mounted_id) = (h.roots()[0], panel(&h), 999);
     // 1. Mount a `50vh` node during a resize to 1000 px: starts at 500 px with no transition.
     let err = resize_with(&mut h, 400., 1000., |r| {
@@ -444,6 +448,7 @@ fn viewport_translate_basis_before_commit_mounts_at_new_size_coalesces_equal_tar
             500.,
             2.,
             exact_runner::viewport::DisplayMode::Fullscreen,
+            true,
             None,
         )
         .is_some());
@@ -466,9 +471,7 @@ fn viewport_translate_restates_lowered_android_animation_base() {
     )
     .unwrap()
     .0;
-    h.lowering = true;
-    h.engine
-        .set_lowered_properties(&crate::host::lower::LOWERED);
+    h.pin_lowering(true);
     let id = panel(&h);
     let key = h.kernel().node(id).unwrap().key;
     commit_style(&mut h, id, vp_patch(StyleId::Translate, Vh, 50.));
@@ -482,7 +485,7 @@ fn viewport_translate_restates_lowered_android_animation_base() {
     assert_eq!(h.dispatch_at(go, exact_runner::Event::Press, 0.), None);
     assert_ne!(h.lowered_mask(key), 0);
     let epoch_before = h.lowered_epoch();
-    let tracks_before = h.layer_tracks(key, &h.presented(id), (40., 40.));
+    let tracks_before = h.layer_tracks(key, &h.presented(id), (40., 40.), &[]);
     assert!(tracks_before.contains(&100.0f32.to_bits()));
 
     assert_eq!(h.resize(400., 600.), None);
@@ -490,7 +493,7 @@ fn viewport_translate_restates_lowered_android_animation_base() {
     assert!(h.lowered_epoch() > epoch_before);
     assert!(h.lowered_changed_after(key, epoch_before));
     assert_eq!(h.presented(id).translate, (0., 300.));
-    let tracks_after = h.layer_tracks(key, &h.presented(id), (40., 40.));
+    let tracks_after = h.layer_tracks(key, &h.presented(id), (40., 40.), &[]);
     assert_ne!(tracks_after, tracks_before);
     assert!(tracks_after.contains(&300.0f32.to_bits()));
 }
@@ -545,6 +548,7 @@ fn viewport_translate_press_only_resize_presents_completed_fade() {
     )
     .unwrap();
     assert!(err.is_none(), "{err:?}");
+    p.host.pin_lowering(false);
     let id_of = |p: &Presenter<()>, name| {
         let k = p.host.kernel();
         k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
@@ -646,7 +650,7 @@ component App
             .is_err());
         assert!(p.host.kernel().region_text_request() == Some(&pending));
         assert!(p
-            .set_window_display((400., 600.), 1., DisplayMode::Fullscreen, None)
+            .set_window_display((400., 600.), 1., DisplayMode::Fullscreen, true, None)
             .is_some());
         assert!(p.host.kernel().region_text_request() == Some(&pending));
     }

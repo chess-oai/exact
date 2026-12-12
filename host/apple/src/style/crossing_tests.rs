@@ -71,6 +71,65 @@ fn a_text_style_sends_its_computed_size_even_at_the_kernel_default() {
 }
 
 #[test]
+fn a_type_token_math_size_sends_points_for_ios_default_and_dynamic_type() {
+    use exact_kernel::style::theme::{bind, kinded, Kind};
+    use exact_kernel::{Kernel, Op};
+
+    let table = kinded([(
+        "type.section",
+        "max(23px, 1.3529rem)/1.2174 #0",
+        false,
+        Kind::Type,
+        false,
+    )]);
+    let _scope = bind(&table);
+    let mut patch = StyleProps::default();
+    patch
+        .set_dynamic(StyleId::FontSize, &StyleValue::Text("type.section".into()))
+        .unwrap();
+    patch
+        .set_dynamic(
+            StyleId::LineHeight,
+            &StyleValue::Text("type.section".into()),
+        )
+        .unwrap();
+    let mut kernel = Kernel::with_monospace();
+    kernel
+        .apply(
+            0,
+            0,
+            &[
+                Op::CreateView {
+                    id: 1,
+                    node_type: NodeType::Text,
+                },
+                Op::SetStyle {
+                    id: 1,
+                    patch: Box::new(patch),
+                },
+            ],
+        )
+        .unwrap();
+    for (epoch, (root, expected)) in [(17.0, 23.0), (20.0, 20.0 * 1.3529), (14.0, 23.0)]
+        .into_iter()
+        .enumerate()
+    {
+        kernel.set_root_font_size(root).unwrap();
+        kernel.apply(0, epoch as u64 + 1, &[]).unwrap();
+        let node = kernel.node(1).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&style_json_for(&node, &Env::default()).0).unwrap();
+        let sent = json["font_size"].as_f64().unwrap();
+        assert!(
+            (sent - expected).abs() < 1e-3,
+            "root={root}: got {sent}, expected {expected}"
+        );
+        let lh = json["line_height"].as_f64().unwrap();
+        assert!((lh - 1.2174).abs() < 1e-4, "root={root}: line_height={lh}");
+    }
+}
+
+#[test]
 fn video_fit_distinguishes_an_absent_declaration_from_an_authored_clear() {
     for (declaration, expected) in [
         ("", "contain"),
@@ -794,7 +853,7 @@ fn a_scrollers_d14_rows_cross_by_name_in_points_and_words() {
 }
 
 #[test]
-fn anchor_insets_are_recorded_as_skipped_on_apple_until_wired() {
+fn anchor_insets_cross_to_apple_as_canonical_css() {
     let mut style = StyleProps::default();
     style
         .set_dynamic(
@@ -810,9 +869,42 @@ fn anchor_insets_are_recorded_as_skipped_on_apple_until_wired() {
         .unwrap();
     let (json, skipped) = style_json(&style, &Env::default());
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert!(parsed.get("anchor_top").is_none(), "{json}");
-    assert!(parsed.get("anchor_bottom").is_none(), "{json}");
-    let rows: Vec<_> = skipped.iter().map(|s| s.row).collect();
-    assert_eq!(rows, [StyleId::AnchorTop, StyleId::AnchorBottom]);
-    assert!(skipped.iter().all(|s| !s.reason.is_empty()));
+    assert_eq!(parsed["anchor_top"], "anchor(bottom)", "{json}");
+    assert_eq!(parsed["anchor_bottom"], "anchor(top)", "{json}");
+    assert!(skipped.is_empty(), "{skipped:?}");
+}
+
+/// A cleared `outline` is no `outline_style`: the platform's focus ring stays,
+/// as it does where the author wrote none (LLP 1104 D6). Only an authored
+/// `none` takes it off.
+#[test]
+fn a_cleared_outline_keeps_the_platform_ring_and_an_authored_none_takes_it_off() {
+    let source = r#"component App
+  view
+    column
+      view testId="cleared" tabindex=0 outline="unset" width=40 height=40
+        :focus-visible
+          outline-offset = "4px"
+      view testId="none" tabindex=0 outline="none" width=40 height=40
+      view testId="unsaid" tabindex=0 width=40 height=40
+"#;
+    let plan = contract::bake(contract::compile(source).unwrap(), NoData).unwrap();
+    let r = Runner::boot(
+        plan,
+        NoData,
+        exact_kernel::Kernel::new(Box::new(exact_kernel::MonospaceMeasurer::default())),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let outline = |t: &str| -> serde_json::Value {
+        let k = r.kernel();
+        let node = k.node_by_key(k.find_by_test_id(t)[0]).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&style_json_for(&node, &Env::default()).0).unwrap();
+        json.get("outline_style").cloned().unwrap_or_default()
+    };
+    assert_eq!(outline("cleared"), serde_json::Value::Null);
+    assert_eq!(outline("none"), serde_json::json!("none"));
+    assert_eq!(outline("unsaid"), serde_json::Value::Null);
 }

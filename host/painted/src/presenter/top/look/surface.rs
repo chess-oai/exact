@@ -1,18 +1,12 @@
 //! Authored menu container overrides and WCAG-legible ink resolution for
 //! Android's projected Material 3 dropdown menus (LLP 1115.001 D10, #1956).
 use super::Role;
-use crate::paint::look::{ink_on, luminance, over};
+use crate::paint::look::{contrast_ratio, ink_on, over};
 use crate::presenter::top::shape::MenuSurface;
 
 const TEXT_CONTRAST: f32 = 4.5;
 const SYMBOL_CONTRAST: f32 = 3.0;
 const RULE_CONTRAST: f32 = 1.2;
-
-fn contrast_ratio(ink: [u8; 4], ground: [u8; 4]) -> f32 {
-    let fg = luminance(over(ink, ground)) + 0.05;
-    let bg = luminance(ground) + 0.05;
-    fg.max(bg) / fg.min(bg)
-}
 
 fn readable(
     candidate: [u8; 4],
@@ -56,7 +50,13 @@ impl MenuPalette {
             icon_variant: Role::OnSurfaceVariant.color(scheme),
             error: Role::Error.color(scheme),
             error_icon: Role::Error.color(scheme),
-            disabled: Role::Disabled.color(scheme),
+            disabled: if desktop {
+                // LLP 1115.004: WinUI MenuFlyoutItemForegroundDisabled and
+                // MenuFlyoutSubItemChevronDisabled resolve to TextFillColorDisabled.
+                crate::paint::look::role("GrayText", scheme)
+            } else {
+                Role::Disabled.color(scheme)
+            },
             rule: Role::OutlineVariant.color(scheme),
             state_layer: Role::OnSurface.color(scheme),
         };
@@ -202,4 +202,23 @@ pub(super) fn menu_radius(
     }
     let max_radius = (width.min(height) / 2.0).max(0.0);
     (first.clamp(0.0, max_radius), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_flyout_disabled_ink_uses_gray_text() {
+        if !crate::presenter::control::range_tests::in_neutral_child() {
+            return;
+        }
+        for dark in [false, true] {
+            let gray = crate::paint::look::role("GrayText", dark);
+            let tertiary = Role::Disabled.color(dark);
+            assert_ne!(gray, tertiary, "neutral column distinguishes GrayText");
+            assert_eq!(MenuPalette::resolve(None, dark, true).disabled, gray);
+            assert_eq!(MenuPalette::resolve(None, dark, false).disabled, tertiary);
+        }
+    }
 }

@@ -597,3 +597,461 @@ fn optional_bool_aria_attributes_omit_and_toggle_in_wasm_and_document() {
         assert!(!dyn_tag.contains(attr), "clear doc {attr}: {dyn_tag}");
     }
 }
+
+#[test]
+fn aria_mixed_multiselectable_readonly_and_roledescription_write_and_clear() {
+    let plan = contract::compile(
+        r#"component App
+  state desc = "slide"
+  state mode = "mixed"
+  action clear
+    desc = "   "
+    mode = ""
+  view
+    column
+      button "Select all" role="checkbox" aria-checked=mode testId="chk"
+      column role="listbox" aria-multiselectable=true aria-readonly=true testId="lb"
+        text "Apple" role="option" aria-selected=true
+      section aria-label="Intro" aria-roledescription=desc testId="sec"
+      button "Clear" press=clear testId="clear"
+"#,
+    )
+    .unwrap();
+    let (mut host, batch) = Host::boot(
+        &plan.encode(),
+        caltrain_data::Caltrain,
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let doc = host.document().unwrap().root;
+    for attr in [
+        "\"aria-checked\":\"mixed\"",
+        "\"aria-multiselectable\":\"true\"",
+        "\"aria-readonly\":\"true\"",
+        "\"aria-roledescription\":\"slide\"",
+    ] {
+        assert!(batch.contains(attr), "{attr}: {batch}");
+    }
+    for attr in [
+        "aria-checked=\"mixed\"",
+        "aria-multiselectable=\"true\"",
+        "aria-readonly=\"true\"",
+        "aria-roledescription=\"slide\"",
+    ] {
+        assert!(doc.contains(attr), "{attr}: {doc}");
+    }
+    let clear_id = {
+        let k = host.runner().kernel();
+        k.node_by_key(k.find_by_test_id("clear")[0]).unwrap().id
+    };
+    let cleared = host.dispatch(clear_id, exact_runner::Event::Press);
+    let doc_cleared = host.document().unwrap().root;
+    assert!(
+        cleared.contains("\"aria-roledescription\"")
+            && !cleared.contains("\"aria-roledescription\":\"")
+            && cleared.contains("\"aria-checked\"")
+            && !cleared.contains("\"aria-checked\":\""),
+        "{cleared}"
+    );
+    assert!(
+        !doc_cleared.contains("aria-roledescription") && !doc_cleared.contains("aria-checked"),
+        "{doc_cleared}"
+    );
+}
+
+#[test]
+fn virtualized_focusable_none_roles_swipe_buttons_and_dynamic_menu_roles() {
+    exact_web::link(exact_web_capabilities::ALL);
+    let plan = contract::compile(
+        r#"component App
+  state r = "button"
+  state off = false
+  state many = false
+  state items = ["a", "b"]
+  action ignoreKey(name: string)
+    let unused = name
+  action toTab
+    r = "tab"
+  action toMenuItem
+    r = "menuitem"
+  action toButton
+    r = "button"
+  action disableRadios
+    off = true
+  action toggleMany
+    many = !many
+  view
+    column
+      list virtualized=true role="menu" height=120 estimated-item-height=32 testId="vmenu"
+        for item in items key=item
+          scroll height=32 swipeContent="body" swipeTrailing=`act-${item}` overflow-x="scroll" overflow-y="hidden"
+            button `First ${item}` id="body" testId=`first-${item}`
+            button `Second ${item}` id="body" testId=`second-${item}`
+            button "Delete" id=`act-${item}`
+      list virtualized=true role="feed" height=120 estimated-item-height=32 testId="vfeed"
+        for item in items key=item
+          article role="none" key=ignoreKey testId=`feed-key-${item}`
+            text item
+      list virtualized=true role="feed" height=120 estimated-item-height=32 testId="vfeed-tab"
+        for item in items key=item
+          article role="presentation" tabindex=-1 testId=`feed-tab-${item}`
+            text item
+      list virtualized=true role="feed" height=120 estimated-item-height=32 testId="vfeed-plain"
+        for item in items key=item
+          article role="none" testId=`feed-plain-${item}`
+            text item
+      list virtualized=true role="radiogroup" height=120 estimated-item-height=32 testId="vrg"
+        for item in items key=item
+          input type="radio" role="none" disabled=off aria-label=item testId=`rg-${item}`
+      column role="menu" aria-label="Edit"
+        button "Copy" role=r testId="dyn-btn"
+        link role="button" testId="menu-link-btn"
+          text "StaticLinkBtn"
+        link role=r testId="dyn-link-btn"
+          text "DynLinkBtn"
+      select multiple=many role="combobox" testId="dyn-sel"
+        option value="a"
+          text "A"
+      link href="javascript:alert(1)" role="link" testId="bad-link"
+        text "Bad"
+      button "Tab" press=toTab testId="to-tab"
+      button "MenuItem" press=toMenuItem testId="to-menuitem"
+      button "Button" press=toButton testId="to-button"
+      button "Disable" press=disableRadios testId="disable"
+      button "Many" press=toggleMany testId="many"
+"#,
+    )
+    .unwrap();
+    let (mut host, create) = Host::boot(
+        &plan.encode(),
+        caltrain_data::Caltrain,
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let tag_of = |html: &str, test_id: &str| {
+        html.split('<')
+            .find(|s| s.contains(&format!("data-testid=\"{test_id}\"")))
+            .unwrap_or_else(|| panic!("missing {test_id} in {html}"))
+            .to_owned()
+    };
+    let press = |host: &mut Host<caltrain_data::Caltrain>, test_id: &str| {
+        let k = host.runner().kernel();
+        let id = k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id;
+        host.dispatch(id, exact_runner::Event::Press)
+    };
+
+    let doc = host.document().unwrap().root;
+    // Both swipeContent buttons in a virtualized menu get `menuitem`; only the first bears positions.
+    let first_a = tag_of(&doc, "first-a");
+    let second_a = tag_of(&doc, "second-a");
+    assert!(
+        first_a.contains("role=\"menuitem\"")
+            && first_a.contains("data-exact-menuitem")
+            && first_a.contains("aria-posinset=\"1\"")
+            && first_a.contains("aria-setsize=\"2\""),
+        "{first_a}"
+    );
+    assert!(
+        second_a.contains("role=\"menuitem\"")
+            && second_a.contains("data-exact-menuitem")
+            && !second_a.contains("aria-posinset")
+            && !second_a.contains("aria-setsize"),
+        "{second_a}"
+    );
+
+    // Focusable `role="none"` / `role="presentation"` virtualized rows keep positions; plain ones do not.
+    let feed_key = tag_of(&doc, "feed-key-a");
+    let feed_tab = tag_of(&doc, "feed-tab-a");
+    let feed_plain = tag_of(&doc, "feed-plain-a");
+    assert!(
+        feed_key.contains("aria-posinset=\"1\"")
+            && feed_key.contains("aria-setsize=\"2\"")
+            && feed_key.contains("tabindex=\"0\""),
+        "{feed_key}"
+    );
+    assert!(
+        feed_tab.contains("aria-posinset=\"1\"") && feed_tab.contains("aria-setsize=\"2\""),
+        "{feed_tab}"
+    );
+    assert!(
+        !feed_plain.contains("aria-posinset") && !feed_plain.contains("aria-setsize"),
+        "{feed_plain}"
+    );
+    let rg_a = tag_of(&doc, "rg-a");
+    assert!(
+        rg_a.contains("aria-posinset=\"1\"") && rg_a.contains("aria-setsize=\"2\""),
+        "{rg_a}"
+    );
+    press(&mut host, "disable");
+    let rg_a_dis = tag_of(&host.document().unwrap().root, "rg-a");
+    assert!(
+        !rg_a_dis.contains("aria-posinset") && !rg_a_dis.contains("aria-setsize"),
+        "{rg_a_dis}"
+    );
+
+    // Dynamic `button role=r` in a menu strips `button` (projected menuitem), keeps authored roles, and clears back.
+    let dyn_btn_id = {
+        let k = host.runner().kernel();
+        k.node_by_key(k.find_by_test_id("dyn-btn")[0]).unwrap().id
+    };
+    let btn_create = create
+        .split("{\"op\":\"create\"")
+        .find(|s| s.starts_with(&format!(",\"id\":{dyn_btn_id},")))
+        .expect(&create);
+    assert!(!btn_create.contains("\"role\":"), "{btn_create}");
+    let btn_init = tag_of(&doc, "dyn-btn");
+    assert!(
+        btn_init.contains("role=\"menuitem\"") && btn_init.contains("data-exact-menuitem"),
+        "{btn_init}"
+    );
+
+    // `link role="button"` with no `href` inside a menu keeps `role="button"` instead of projecting `menuitem` (#2782).
+    let static_link_btn = tag_of(&doc, "menu-link-btn");
+    assert!(
+        static_link_btn.starts_with("button ")
+            && static_link_btn.contains("role=\"button\"")
+            && !static_link_btn.contains("data-exact-menuitem"),
+        "{static_link_btn}"
+    );
+    let dyn_link_btn_id = {
+        let k = host.runner().kernel();
+        k.node_by_key(k.find_by_test_id("dyn-link-btn")[0])
+            .unwrap()
+            .id
+    };
+    let dyn_link_create = create
+        .split("{\"op\":\"create\"")
+        .find(|s| s.starts_with(&format!(",\"id\":{dyn_link_btn_id},")))
+        .expect(&create);
+    assert!(
+        dyn_link_create.contains("\"role\":\"button\""),
+        "{dyn_link_create}"
+    );
+    let dyn_link_init = tag_of(&doc, "dyn-link-btn");
+    assert!(
+        dyn_link_init.contains("role=\"button\"") && !dyn_link_init.contains("data-exact-menuitem"),
+        "{dyn_link_init}"
+    );
+
+    let tab_batch = press(&mut host, "to-tab");
+    assert!(tab_batch.contains("\"role\":\"tab\""), "{tab_batch}");
+    let btn_tab = tag_of(&host.document().unwrap().root, "dyn-btn");
+    assert!(
+        btn_tab.contains("role=\"tab\"") && !btn_tab.contains("data-exact-menuitem"),
+        "{btn_tab}"
+    );
+    let link_tab = tag_of(&host.document().unwrap().root, "dyn-link-btn");
+    assert!(
+        link_tab.contains("role=\"tab\"") && !link_tab.contains("data-exact-menuitem"),
+        "{link_tab}"
+    );
+
+    let mi_batch = press(&mut host, "to-menuitem");
+    assert!(mi_batch.contains("\"role\":\"menuitem\""), "{mi_batch}");
+    let btn_mi = tag_of(&host.document().unwrap().root, "dyn-btn");
+    assert!(
+        btn_mi.contains("role=\"menuitem\"") && !btn_mi.contains("data-exact-menuitem"),
+        "{btn_mi}"
+    );
+
+    let back_batch = press(&mut host, "to-button");
+    assert!(back_batch.contains("\"clear\":[\"role\"]"), "{back_batch}");
+    assert!(back_batch.contains("\"role\":\"button\""), "{back_batch}");
+    let btn_back = tag_of(&host.document().unwrap().root, "dyn-btn");
+    assert!(
+        btn_back.contains("role=\"menuitem\"") && btn_back.contains("data-exact-menuitem"),
+        "{btn_back}"
+    );
+    let link_back = tag_of(&host.document().unwrap().root, "dyn-link-btn");
+    assert!(
+        link_back.contains("role=\"button\"") && !link_back.contains("data-exact-menuitem"),
+        "{link_back}"
+    );
+
+    // `select multiple=false role="combobox"` omits its native role; `multiple=true` keeps it; refused `href` keeps `role="link"`.
+    let sel_single = tag_of(&doc, "dyn-sel");
+    assert!(!sel_single.contains("role=\"combobox\""), "{sel_single}");
+    press(&mut host, "many");
+    let sel_multi = tag_of(&host.document().unwrap().root, "dyn-sel");
+    assert!(sel_multi.contains("role=\"combobox\""), "{sel_multi}");
+    let bad_link = tag_of(&doc, "bad-link");
+    assert!(
+        !bad_link.contains("href=") && bad_link.contains("role=\"link\""),
+        "{bad_link}"
+    );
+}
+
+#[test]
+fn link_roles_follow_authored_intent_across_href_transitions_and_documents() {
+    exact_web::link(exact_web_capabilities::ALL);
+    // expo/exact#2782: unauthored links never emit `role="link"` on empty/missing/refused
+    // `href` (or inside a menu before `href` arrives), while authored `role="link"` persists
+    // when `href` is empty/refused or when the link is a modal route root or reorder grip.
+    let plan = contract::compile(
+        r#"component App
+  state url = "/ok"
+  state menuUrl = ""
+  state rows = ["a"]
+  action empty
+    url = ""
+  action refuse
+    url = "ftp://example.com/"
+  action restore
+    url = "/ok"
+  action fillMenu
+    menuUrl = "/open"
+  action moved(item: string, before: option<string>)
+    rows = rows
+  view
+    column
+      link testId="bare"
+        text "Bare"
+      link href="" testId="lit-empty"
+        text "Empty"
+      link href="ftp://example.com/" role="link" testId="lit-refused"
+        text "Refused"
+      link href=url testId="plain"
+        text "Plain"
+      link href=url role="link" testId="authored"
+        text "Authored"
+      link href=url navigationKey="m1" navigationPresentation="modal" testId="modal-plain"
+        text "ModalPlain"
+      link href=url role="link" navigationKey="m2" navigationPresentation="modal" testId="modal-authored"
+        text "ModalAuthored"
+      list id="rows" virtualized=true estimated-item-height=40 height=200 reorderdrop=moved
+        for item in rows key=item
+          row height=40
+            link href=url reorderFor="rows" testId="grip-plain"
+              text "GripPlain"
+            link href=url role="link" reorderFor="rows" testId="grip-authored"
+              text "GripAuthored"
+      column role="menu"
+        link href=menuUrl testId="menu-link"
+          text "MenuLink"
+      button "Empty" press=empty testId="empty"
+      button "Refuse" press=refuse testId="refuse"
+      button "Restore" press=restore testId="restore"
+      button "Fill" press=fillMenu testId="fill"
+"#,
+    )
+    .unwrap();
+    let (mut host, create) = Host::boot(
+        &plan.encode(),
+        caltrain_data::Caltrain,
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let tag_of = |doc: &str, test_id: &str| {
+        let needle = format!("data-testid=\"{test_id}\"");
+        let end = doc
+            .find(&needle)
+            .unwrap_or_else(|| panic!("{test_id}: {doc}"));
+        let start = doc[..end].rfind('<').unwrap() + 1;
+        let close = end + doc[end..].find('>').unwrap();
+        doc[start..close].to_string()
+    };
+    let node_id = |host: &Host<caltrain_data::Caltrain>, test_id: &str| {
+        let k = host.runner().kernel();
+        k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
+    };
+    let batch_entry = |batch: &str, id: u32| {
+        batch
+            .split("{\"op\":")
+            .find(|s| s.contains(&format!("\"id\":{id},")) || s.contains(&format!("\"id\":{id}}}")))
+            .map(str::to_string)
+    };
+    let press = |host: &mut Host<caltrain_data::Caltrain>, test_id: &str| {
+        let id = node_id(host, test_id);
+        host.dispatch(id, exact_runner::Event::Press)
+    };
+
+    // Initial boot + document: bare, empty, plain, modal-plain, grip-plain, and menu-link have no `role="link"`.
+    let doc = host.document().unwrap().root;
+    for tid in [
+        "bare",
+        "lit-empty",
+        "plain",
+        "modal-plain",
+        "grip-plain",
+        "menu-link",
+    ] {
+        let tag = tag_of(&doc, tid);
+        assert!(!tag.contains("role=\"link\""), "{tid}: {tag}");
+        let id = node_id(&host, tid);
+        let entry = batch_entry(&create, id).unwrap();
+        assert!(!entry.contains("\"role\":\"link\""), "{tid}: {entry}");
+    }
+    for tid in ["lit-refused", "modal-authored", "grip-authored"] {
+        let tag = tag_of(&doc, tid);
+        assert!(tag.contains("role=\"link\""), "{tid}: {tag}");
+        let id = node_id(&host, tid);
+        let entry = batch_entry(&create, id).unwrap();
+        assert!(entry.contains("\"role\":\"link\""), "{tid}: {entry}");
+    }
+    assert!(
+        !tag_of(&doc, "lit-refused").contains("href="),
+        "{}",
+        tag_of(&doc, "lit-refused")
+    );
+    // Authored plain link with valid `href` omits native `role="link"`.
+    assert!(!tag_of(&doc, "authored").contains("role=\"link\""));
+
+    // Transition to `url = ""`: only `authored` gains `role="link"`; unauthored plain/modal/grip stay role-free.
+    let to_empty = press(&mut host, "empty");
+    let doc_empty = host.document().unwrap().root;
+    for tid in ["plain", "modal-plain", "grip-plain"] {
+        assert!(!tag_of(&doc_empty, tid).contains("role=\"link\""), "{tid}");
+        let entry = batch_entry(&to_empty, node_id(&host, tid)).unwrap_or_default();
+        assert!(!entry.contains("\"role\":"), "{tid}: {entry}");
+    }
+    for tid in ["authored", "modal-authored", "grip-authored"] {
+        assert!(tag_of(&doc_empty, tid).contains("role=\"link\""), "{tid}");
+    }
+    assert!(batch_entry(&to_empty, node_id(&host, "authored"))
+        .unwrap()
+        .contains("\"role\":\"link\""));
+
+    // Transition to refused `url = "ftp://example.com/"`: same role state as empty.
+    let to_refused = press(&mut host, "refuse");
+    let doc_refused = host.document().unwrap().root;
+    for tid in ["plain", "modal-plain", "grip-plain"] {
+        assert!(
+            !tag_of(&doc_refused, tid).contains("role=\"link\""),
+            "{tid}"
+        );
+        let entry = batch_entry(&to_refused, node_id(&host, tid)).unwrap_or_default();
+        assert!(!entry.contains("\"role\":"), "{tid}: {entry}");
+    }
+    for tid in ["authored", "modal-authored", "grip-authored"] {
+        assert!(tag_of(&doc_refused, tid).contains("role=\"link\""), "{tid}");
+    }
+
+    // Transition back to valid `url = "/ok"`: `authored` clears `role`; modal/grip authored keep `role="link"`;
+    // unauthored modal/grip never emit `clear: ["role"]`.
+    let to_ok = press(&mut host, "restore");
+    let doc_ok = host.document().unwrap().root;
+    assert!(!tag_of(&doc_ok, "authored").contains("role=\"link\""));
+    assert!(batch_entry(&to_ok, node_id(&host, "authored"))
+        .unwrap()
+        .contains("\"clear\":[\"role\"]"));
+    for tid in ["modal-plain", "grip-plain"] {
+        let entry = batch_entry(&to_ok, node_id(&host, tid)).unwrap_or_default();
+        assert!(!entry.contains("\"role\""), "{tid}: {entry}");
+    }
+    for tid in ["modal-authored", "grip-authored"] {
+        assert!(tag_of(&doc_ok, tid).contains("role=\"link\""), "{tid}");
+    }
+
+    // Menu link starting with empty `href` gains `role="menuitem"` once `href` arrives.
+    press(&mut host, "fill");
+    let menu_tag = tag_of(&host.document().unwrap().root, "menu-link");
+    assert!(
+        menu_tag.contains("href=\"/open\"")
+            && menu_tag.contains("role=\"menuitem\"")
+            && menu_tag.contains("data-exact-menuitem"),
+        "{menu_tag}"
+    );
+}

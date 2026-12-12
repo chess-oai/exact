@@ -73,5 +73,10 @@ struct WindowedTableSections {
         guard row >= 0, row < count, let run = run(at: row, by: \.row), !run.headers.isEmpty else { return false }
         return run.headers[(row - run.row) % run.headers.count]
     }
+
+    func rowCount(atRow row: Int) -> Int? {
+        guard row >= 0, row < count, let run = run(at: row, by: \.row), !run.headers.isEmpty else { return nil }
+        return run.headers.count
+    }
 }
 #endif

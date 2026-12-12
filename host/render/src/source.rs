@@ -12,24 +12,58 @@
 //! `net.fetch local-network` (LLP 1133.036 D5) and `net.fetch loopback`
 //! (LLP 1016 D6): with either, a visitor could point the server at the
 //! operator's own network or host.
+#[path = "../../../vendor/whatwg/entities.rs"]
+mod entities;
+
 use exact_plan::{Plan, Value};
 use exact_runner::{
     Answer, DataError, DataSource, Dispatch, InFlight, Interrupt, Outcome, Placement, Store, Target,
 };
+use std::sync::Arc;
+
+pub(super) fn render_ctx(
+    origin: Option<&str>,
+    location: &str,
+    shell: Option<&str>,
+) -> Arc<exact_runner::RenderWeb> {
+    let mut ctx = exact_runner::RenderWeb::default();
+    (ctx.url, ctx.origin) = origin
+        .and_then(|o| url::Url::parse(o).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        .and_then(|u| {
+            let o = u.origin().ascii_serialization();
+            let pq = location.split('#').next().unwrap_or("");
+            let full =
+                url::Url::parse(&format!("{o}/{}", pq.strip_prefix('/').unwrap_or(pq))).ok()?;
+            let base = shell
+                .and_then(super::stream::base_href)
+                .and_then(|href| full.join(&entities::decode(href)).ok())
+                .filter(|base| matches!(base.scheme(), "http" | "https"))
+                .unwrap_or(full);
+            Some((String::from(base), o))
+        })
+        .unzip();
+    Arc::new(ctx)
+}
 
 /// The app's data source in a render's environment.
 pub struct Anonymous<D> {
     inner: D,
     grants: String,
+    base: Option<url::Url>,
 }
 
 impl<D: DataSource> Anonymous<D> {
     /// Wrap `inner`; its grants narrow to what a render holds, and it reads
     /// what the browser's bundle reads (`render_web`).
     pub fn new(mut inner: D) -> Self {
-        inner.render_web();
+        inner.render_web(None);
         let grants = held(inner.grants());
-        Self { inner, grants }
+        Self {
+            inner,
+            grants,
+            base: None,
+        }
     }
 
     /// Intersect a valid source scope with what a render holds, leaving an
@@ -37,6 +71,18 @@ impl<D: DataSource> Anonymous<D> {
     /// keeping an empty narrowed scope as `Some("")` rather than widening to
     /// `None`.
     fn narrow_request(&self, request: &mut exact_runner::Request) {
+        let relative = request.continuation.is_none()
+            && request.surface.is_none()
+            && request.storage.is_none()
+            && url::Url::parse(&request.url) == Err(url::ParseError::RelativeUrlWithoutBase);
+        if let Some(url) = self
+            .base
+            .as_ref()
+            .filter(|_| relative)
+            .and_then(|base| base.join(&request.url).ok())
+        {
+            request.url = url.into();
+        }
         let Some(scope) = request.grants.as_deref() else {
             return;
         };
@@ -92,7 +138,7 @@ fn a_render_source_is_told_it_renders_the_web() {
         fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
             Err(DataError::UnknownSource(source.into()))
         }
-        fn render_web(&mut self) {
+        fn render_web(&mut self, _: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
             self.0 = true;
         }
     }
@@ -199,11 +245,23 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Anonymous<D> {
         self.inner.note_storage_changed();
     }
 
+    fn sequence_advanced(&mut self, key: &str, order: &str) -> bool {
+        self.inner.sequence_advanced(key, order)
+    }
+
     // A render acquires no host storage, secrets or document handles.
     fn set_document_owner(&mut self, _: u64) {}
 
-    fn render_web(&mut self) {
-        self.inner.render_web();
+    fn rendering_document(&self) -> bool {
+        true
+    }
+
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
+        self.base = render
+            .as_ref()
+            .and_then(|ctx| ctx.url.as_deref())
+            .map(|url| url::Url::parse(url).expect("absolute render base"));
+        self.inner.render_web(render);
     }
 
     fn ambient_taint(&self, source: &str) -> (bool, bool) {
@@ -507,5 +565,130 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Anonymous<D> {
 
     fn changes(&mut self, changed: exact_runner::Changed) {
         self.inner.changes(changed);
+    }
+}
+#[cfg(test)]
+#[test]
+fn ssr_resolves_a_linked_rust_request_before_grant_admission() {
+    struct Relative(String, &'static str);
+    impl DataSource for Relative {
+        fn grants(&self) -> &str {
+            &self.0
+        }
+
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            Ok(Answer::Later(exact_runner::Request::get(self.1)))
+        }
+
+        fn parse(
+            &mut self,
+            _: &mut Store,
+            _: &str,
+            _: &[Value],
+            outcome: Outcome,
+        ) -> Result<Answer, DataError> {
+            let Outcome::Response(reply) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(reply.status, 200);
+            Ok(Answer::Now(Value::str(
+                std::str::from_utf8(&reply.body).unwrap(),
+            )))
+        }
+    }
+
+    use std::io::{BufRead, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let request = std::thread::spawn(move || {
+        std::array::from_fn::<_, 2, _>(|_| {
+            let (mut client, _) = listener.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(&client)
+                .read_line(&mut line)
+                .unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata")
+                .unwrap();
+            line
+        })
+    });
+    let plan = contract::compile(
+        "component App\n  resource data = load() as shape string\n  view\n    text data\n",
+    )
+    .unwrap();
+    let site = exact_web::document::Site {
+        name: "relative",
+        origin: Some(&origin),
+    };
+    for reference in ["data.json", ""] {
+        let page = crate::render(
+            &plan,
+            || Relative(format!("net.fetch {origin}"), reference),
+            Default::default(),
+            "/guides/one?page=3",
+            &site,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(
+            page.document.root.contains(">data<"),
+            "{reference:?}: {}",
+            page.document.root
+        );
+    }
+    assert_eq!(
+        request.join().unwrap(),
+        [
+            "GET /guides/data.json HTTP/1.1\r\n",
+            "GET /guides/one?page=3 HTTP/1.1\r\n"
+        ]
+    );
+}
+
+#[test]
+fn ssr_uses_the_first_html_base_outside_templates() {
+    for (prefix, path) in [
+        (
+            concat!(
+                "<svg data-path=/art/><![CDATA[</svg><base href='/cdata/'>]]>",
+                "<base href='/svg/'></base></svg>",
+                "<math><base href='/math/'/></math><svg viewBox='0 0 1 1'/>",
+                "<template><base href='/template/'></template>"
+            ),
+            "right",
+        ),
+        (
+            "<svg><foreignObject><base href='/embedded/'></foreignObject></svg>",
+            "embedded",
+        ),
+        (
+            "<svg><title><base href='/embedded/'></title></svg>",
+            "embedded",
+        ),
+        ("<math><mi><base href='/embedded/'></mi></math>", "embedded"),
+        (
+            "<math><annotation-xml encoding='text/html'><base href='/embedded/'></annotation-xml></math>",
+            "embedded",
+        ),
+        ("<svg><g></p><base href='/embedded/'></g></svg>", "embedded"),
+    ] {
+        let shell =
+            format!("{prefix}<base target='_blank'><base href='/right&#47;'><base href='/later/'>");
+        let ctx = render_ctx(Some("https://site.test"), "/guides?page=3", Some(&shell));
+        assert_eq!(
+            ctx.url,
+            Some(format!("https://site.test/{path}/")),
+            "{prefix}"
+        );
     }
 }

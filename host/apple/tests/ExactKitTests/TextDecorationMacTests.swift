@@ -216,5 +216,34 @@ final class TextDecorationMacTests: XCTestCase {
             }
         }
     }
+
+    /// A dotted span narrower than the stroke thickness (e.g. a single `i` under a 16pt dotted
+    /// underline) draws one centered round dot of diameter `min(width, thickness)`, not a tall slice.
+    func testShortSpanDottedUnderlineDrawsOneRoundDotSizedToTheSpan() throws {
+        let (w, h) = (60, 60)
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                          space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let red = NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1).cgColor
+        TextDecorationPaint.strokeLine(in: ctx, from: 20, to: 25, centerY: 30, thickness: 16,
+                                       style: .dotted, color: red, yUp: false, isUnderline: true)
+        let raw = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+        var minX = w, maxX = -1, minY = h, maxY = -1
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                if raw[i + 3] > 60 && raw[i] > 180 && raw[i + 1] < 80 && raw[i + 2] < 80 {
+                    minX = min(minX, x); maxX = max(maxX, x)
+                    minY = min(minY, y); maxY = max(maxY, y)
+                }
+            }
+        }
+        XCTAssertGreaterThanOrEqual(maxX, minX, "short dotted span must paint a visible dot")
+        let drawnW = maxX - minX + 1
+        let drawnH = maxY - minY + 1
+        XCTAssertLessThanOrEqual(drawnW, 7, "dot width matches 5pt span, got \(drawnW)")
+        XCTAssertLessThanOrEqual(drawnH, 7, "dot height matches 5pt span (not 16pt thickness), got \(drawnH)")
+        XCTAssertLessThanOrEqual(abs(drawnW - drawnH), 2, "dot must be round (\(drawnW)x\(drawnH))")
+    }
 }
 #endif

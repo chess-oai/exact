@@ -12,7 +12,7 @@ publish = false
 
 [[bin]]
 name = "material-specimens"
-path = "src/main.rs"
+path = "src/bin/material-specimens.rs"
 
 [dependencies]
 contract = { path = "../../../contract/cli" }

@@ -652,7 +652,7 @@ impl Core {
         // The re-asks that waited enter after the requests held before them.
         let mut state = self.shared.state.lock().unwrap();
         place_waiting(&mut state);
-        if has_ready(&state) {
+        if state.pumping == 0 && has_ready(&state) {
             wake(&mut state);
         }
         refused

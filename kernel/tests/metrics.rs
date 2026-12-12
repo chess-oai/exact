@@ -255,11 +255,14 @@ fn a_host_that_says_its_platform_reads_that_platforms_column() {
         );
     }
 
-    // iOS's is the web's, cell for cell (neither moved when the sheet's
-    // numbers became rows), so a sheet read there is the one read above.
+    // iOS matches the web except for `grouped-row-min-height`, which follows
+    // UIKit's Dynamic Type minimum height ramp (LLP 1084 §2).
     metrics::set_column(Column::Ios);
     let ios = read();
-    assert_eq!(ios.min_height, web.min_height);
+    assert_eq!(
+        ios.relative.get(StyleId::MinHeight),
+        exact_kernel::style::relative::parse("-exact-list-row-min-height")
+    );
     assert_eq!(ios.background_color, web.background_color);
     assert_eq!(ios.text_color, web.text_color);
     assert_eq!(ios.appearance, web.appearance);

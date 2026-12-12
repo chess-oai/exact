@@ -12,12 +12,11 @@ use tiny_skia::Transform;
 
 /// Tabs select panels; radios check a value. Their paint shares the same state.
 pub(super) fn chosen(node: &NodeRef<'_>) -> bool {
-    let state = if node.props.str(PropId::AccessibilityRole) == Some("tab") {
-        PropId::AccessibilitySelected
+    if node.props.str(PropId::AccessibilityRole) == Some("tab") {
+        node.props.bool(PropId::AccessibilitySelected) == Some(true)
     } else {
-        PropId::AccessibilityChecked
-    };
-    node.props.bool(state) == Some(true)
+        node.props.str(PropId::AccessibilityChecked) == Some("true")
+    }
 }
 
 /// Material's check (`Icons.Filled.Check`), in 24 units.

@@ -3,7 +3,7 @@
 use crate::anatomy::{Anatomy, Mark, PartDecl};
 use crate::members::{Deferred, Members, MembersLine};
 use crate::params::{ComponentParam, ParamAttr, ParamValue, Params};
-use crate::parser::SyntaxError;
+use crate::parser::{Related, SyntaxError};
 use crate::tool::{Consequence, Tool};
 use crate::{ast::*, sequence::Sequence, ModuleDecl, ModuleKind, PlatformWords, Span};
 use std::sync::Arc;
@@ -165,7 +165,8 @@ structs! {
         available, span }
     Members { lines, props, outer }
     Deferred { name, if_action, in_block, error }
-    SyntaxError { id, message, span }
+    Related { span, note }
+    SyntaxError { id, message, span, related }
     MembersLine { path, at, span }
     Anatomy { parts, marks }
     PartDecl { name, groups, span }
@@ -202,8 +203,9 @@ record_variants! {
         Scroll { target, span }, Tap { target, form, at, modifiers, span }, Drag { target, dx, dy, to, from, mouse, into, press, over, hold, during, modifiers, path, span },
         Size { width, height, span }, At { location, span }, Epoch { value, span }, TimeZone { zone, span },
         Locale { tag, span }, Prefer { name, value, span }, PreferExtension { key, value, span }, PreferPlatform { platform, span }, Seed { seed, span }, SignedIn { key, account, span }, Secret { name, value, span }, Stored { name, value, window, span }, Fresh { seed, span }, BeforeData { span }, FailFetch { prefix, times, span }, FailSource { source, message, times, span }, AnswerFetch { prefix, method, response, span }, AnswerStream { prefix, method, stream, span }, AnswerSource { source, value, span }, PassFetch { prefix, span }, HoldFetch { prefix, method, span }, ReleaseFetch { prefix, method, span }, PassSource { source, span }, PassStream { prefix, span }, Request { method, path, body, persona, status, span }, Type { target, text, append, span }, Key { target, key, phase, duration, span },
+        HoldSource { source, span }, ReleaseSource { source, span },
         DropStream { prefix, span }, Pick { target, paths, span }, Authorize { cancel, span }, Presence { answer, span }, Ticket { target, answer, span }, TapListed { state, key, kind, choice, key_field, span }, Clipboard { target, edit, text, span },
-        Clock { arg, span }, Background { ms, span }, Fold { degrees, span }, Rotate { orientation, span }, KeyboardHeight { points, span }, AwaitKeyboard { overlap, span }, Reload { span }, Close { span }, Back { span }, Session { label, span }, Resize { width, height, span }, Screenshot { path, span }, ExpectRefusal { target, span }, ExpectTree { target, present, span }, ExpectDisabled { target, disabled, span }, ExpectFocused { target, span },
+        Clock { arg, span }, Background { ms, span }, Fold { degrees, span }, Rotate { orientation, span }, KeyboardHeight { points, span }, AwaitKeyboard { overlap, span }, Reload { span }, Close { span }, Back { span }, Session { label, span }, Resize { width, height, span }, Screenshot { path, span }, ExpectRefusal { target, span }, ExpectTree { target, present, span }, ExpectDisabled { target, disabled, span }, ExpectOpen { target, open, span }, ExpectFocused { target, span },
         ExpectSample { target, x, y, color, tolerance, span }, ExpectScreenshot { target, reference, span },
         ExpectLayout { target, dimension, comparison, value, tolerance, span },
         ExpectText { target, value, span }, ExpectName { target, value, span }, ExpectState { name, comparison, value, span }, ExpectSent { source, path, times, comparison, value, span }, ExpectFetch { prefix, method, check, span },
@@ -232,12 +234,102 @@ impl VisitSpans for crate::DragLeg {
         self.during.visit_spans(visit);
     }
 }
-record_variants! {
-    Stmt {
-        Let { name, expr, span }, Assign { target, expr, span }, Command { name, args, span },
-        Send { target, source, args, span }, Refresh { target, span }, Forget { target, span },
-        If { cond, then, otherwise, span }, Match { subject, some, none, span },
-        Call { action, args, body, authored, curried, binding, span },
+impl VisitSpans for Stmt {
+    fn visit_spans(&mut self, visit: &mut impl FnMut(&mut Span)) {
+        match self {
+            Stmt::Let { name, expr, span } => {
+                name.visit_spans(visit);
+                expr.visit_spans(visit);
+                span.visit_spans(visit);
+            }
+            Stmt::Assign { target, expr, span } => {
+                target.visit_spans(visit);
+                expr.visit_spans(visit);
+                span.visit_spans(visit);
+            }
+            Stmt::Command { name, args, span } => {
+                name.visit_spans(visit);
+                args.visit_spans(visit);
+                span.visit_spans(visit);
+            }
+            Stmt::Send {
+                target,
+                source,
+                args,
+                span,
+            } => {
+                target.visit_spans(visit);
+                source.visit_spans(visit);
+                args.visit_spans(visit);
+                span.visit_spans(visit);
+            }
+            Stmt::Refresh { target, span } | Stmt::Forget { target, span } => {
+                target.visit_spans(visit);
+                span.visit_spans(visit);
+            }
+            Stmt::If {
+                cond,
+                then,
+                otherwise,
+                span,
+            } => {
+                let (mut cond, mut then, mut otherwise, mut span) =
+                    (cond, then.as_mut_slice(), otherwise.as_mut_slice(), span);
+                loop {
+                    cond.visit_spans(visit);
+                    for stmt in then {
+                        stmt.visit_spans(visit);
+                    }
+                    if let [Stmt::If {
+                        cond: next_cond,
+                        then: next_then,
+                        otherwise: next_otherwise,
+                        span: next_span,
+                    }] = otherwise
+                    {
+                        span.visit_spans(visit);
+                        cond = next_cond;
+                        then = next_then.as_mut_slice();
+                        otherwise = next_otherwise.as_mut_slice();
+                        span = next_span;
+                    } else {
+                        for stmt in otherwise {
+                            stmt.visit_spans(visit);
+                        }
+                        span.visit_spans(visit);
+                        break;
+                    }
+                }
+            }
+            Stmt::Match {
+                subject,
+                some,
+                none,
+                span,
+            } => {
+                subject.visit_spans(visit);
+                some.visit_spans(visit);
+                none.visit_spans(visit);
+                span.visit_spans(visit);
+            }
+            Stmt::Call {
+                action,
+                args,
+                body,
+                authored,
+                curried,
+                binding,
+                span,
+            } => {
+                action.visit_spans(visit);
+                args.visit_spans(visit);
+                body.visit_spans(visit);
+                authored.visit_spans(visit);
+                curried.visit_spans(visit);
+                binding.visit_spans(visit);
+                span.visit_spans(visit);
+            }
+        }
     }
 }
 record_variants! {
@@ -372,6 +464,8 @@ impl Step {
             | Step::PassFetch { span, .. }
             | Step::HoldFetch { span, .. }
             | Step::ReleaseFetch { span, .. }
+            | Step::HoldSource { span, .. }
+            | Step::ReleaseSource { span, .. }
             | Step::PassSource { span, .. }
             | Step::PassStream { span, .. }
             | Step::DropStream { span, .. }
@@ -399,6 +493,7 @@ impl Step {
             | Step::ExpectRefusal { span, .. }
             | Step::ExpectTree { span, .. }
             | Step::ExpectDisabled { span, .. }
+            | Step::ExpectOpen { span, .. }
             | Step::ExpectFocused { span, .. }
             | Step::ExpectLayout { span, .. }
             | Step::ExpectSample { span, .. }

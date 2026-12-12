@@ -67,6 +67,11 @@ fn engine_fault_rebuild_reapplies_projection_and_equal_sample_stays_clean() {
         !k.tree().is_dirty(node),
         "equal projection must not call Taffy set_style"
     );
+    k.compute_layout_presented(1, offer, &samples[1..]).unwrap();
+    assert_eq!(k.node(1).unwrap().frame.height, 180.0);
+    assert_eq!(k.node(2).unwrap().frame.height, 90.0);
+    k.compute_layout(1, offer).unwrap();
+    k.compute_layout_presented(1, offer, &samples).unwrap();
     // Target measurement recovers the derived tree without publishing the
     // authored endpoint, and restores every active sample after rebuilding.
     let before = k.export(None).unwrap();

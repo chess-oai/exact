@@ -269,11 +269,50 @@ theorem exec_ret : ExecOk .ret := by
     obtain ⟨rfl, rfl, rfl⟩ := hx
     simp [Out, TrapRel]
 
+private theorem opOfName_sound {s : String} {op : Op} (h : LHost.opOfName s = some op) :
+    s = opName op := by
+  unfold LHost.opOfName at h
+  split at h <;> cases h <;> rfl
+
+private theorem trapOf_rel {pc : Usize} {t : Contract.Vm.Trap} {t' : Trap}
+    (h : LHost.trapOf pc t = some t') : TrapRel t' t := by
+  cases t with
+  | typeMismatch s =>
+    simp only [LHost.trapOf] at h
+    cases ho : LHost.opOfName s with
+    | none => simp [ho] at h
+    | some op =>
+      simp only [ho, Option.map_some, Option.some.injEq] at h
+      subst h
+      exact opOfName_sound ho
+  | outOfFuel => simp [LHost.trapOf] at h
+  | _ =>
+    simp only [LHost.trapOf, Option.some.injEq] at h
+    subst h
+    simp [TrapRel]
+
 theorem exec_callFn (f b : Nat) : ExecOk (.callFn f b) := by
   vm_intro
-  simp at hx
-  obtain ⟨rfl, rfl, rfl⟩ := hx
-  simp [Contract.Vm.exec, Out, TrapRel]
+  have hv := (operand_ok hx0).1
+  have hyv := (operand_ok hy0).1
+  simp only [arr3_1, deref_val, hloc, hostInst, LHost.callFn, he, hfx, hv, hyv] at hx
+  simp only [Contract.Vm.exec]
+  cases hcall : Contract.Vm.evalFn Contract.Vm.maxFnDepth none env f b L M.fx with
+  | ok p =>
+    obtain ⟨v, fx'⟩ := p
+    simp only [hcall, bind_ok, branch_ok, uncurry_apply_pair, push_eq] at hx
+    split at hx
+    · simp at hx; obtain ⟨rfl, rfl, rfl⟩ := hx
+      simp_all [Out, Rel]
+    · simp at hx
+  | error t =>
+    simp only [hcall] at hx
+    cases ht : LHost.trapOf m.pos t with
+    | none => simp [ht] at hx
+    | some t' =>
+      simp only [ht, bind_ok, branch_err, residual_err, ok.injEq, Prod.mk.injEq] at hx
+      obtain ⟨rfl, rfl, rfl⟩ := hx
+      exact ⟨t', rfl, trapOf_rel ht⟩
 
 theorem exec_dropLocal : ExecOk .dropLocal := by
   vm_intro

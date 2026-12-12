@@ -37,11 +37,19 @@ pub fn helper() -> Option<i32> {
 pub(crate) fn copy_app_file(source: OwnedFd, target: File) -> Result<(), String> {
     let mut helper = Command::new("/proc/self/exe");
     helper.arg(HELPER);
+    inherit_stdio_only(&mut helper);
+    copy_through(&mut helper, source, target)
+}
+
+/// Have `command`'s child inherit only stdin, stdout and stderr. Another
+/// descriptor this process holds without close-on-exec, such as a pipe its
+/// launcher passed it, would stay open in the child and in what the child
+/// starts, after this process has exited.
+pub(crate) fn inherit_stdio_only(command: &mut Command) {
     // SAFETY: close_on_exec_beyond_stdio makes only system calls, which a closure run between fork and exec may.
     unsafe {
-        helper.pre_exec(close_on_exec_beyond_stdio);
+        command.pre_exec(close_on_exec_beyond_stdio);
     }
-    copy_through(&mut helper, source, target)
 }
 
 /// Mark every descriptor but stdin, stdout and stderr close-on-exec, so the

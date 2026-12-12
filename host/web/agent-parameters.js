@@ -12,7 +12,8 @@ export const agentParameters = [
   "storage",
   "failFetch",
   "authFixture",
-  "hatches"
+  "hatches",
+  "coldCall"
 ];
 
 /** `search`, a URL's query with or without its "?", without the parts whose name is in `drop`, then `set`'s pairs as a

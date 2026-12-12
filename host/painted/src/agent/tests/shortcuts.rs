@@ -96,7 +96,14 @@ fn aria_keyshortcuts_press_their_button_before_the_key_handlers() {
     let key = |p: &mut Presenter<()>, id: u32, chord: &str| {
         handle(p, &format!(r#"{{"op":"type","id":{id},"key":"{chord}"}}"#))
     };
+    for invalid in ["Mod", "Mod+", "Mod+Mod+O", "Control+Mod+O", "Mod+Meta+O"] {
+        let before = log(&mut p);
+        assert!(key(&mut p, pad, invalid).contains("malformed"), "{invalid}");
+        assert_eq!(log(&mut p), before);
+    }
     for (chord, want) in [
+        ("Mod+Shift+O", "key:Control;key:Shift;choose;"),
+        ("Shift+Mod+O", "key:Shift;key:Control;choose;"),
         ("Control+Shift+O", "key:Control;key:Shift;choose;"),
         ("F13", "f13;"),
         ("Shift+F24", "key:Shift;f24;"),
@@ -111,8 +118,8 @@ fn aria_keyshortcuts_press_their_button_before_the_key_handlers() {
     }
     let radio = p.host().kernel().node(named(&p, "s")).unwrap();
     assert_eq!(
-        radio.props.bool(exact_kernel::PropId::AccessibilityChecked),
-        Some(true)
+        radio.props.str(exact_kernel::PropId::AccessibilityChecked),
+        Some("true")
     );
     let focused = named(&p, "focused");
     for (chord, name) in [("Enter", "Enter"), ("Space", " ")] {

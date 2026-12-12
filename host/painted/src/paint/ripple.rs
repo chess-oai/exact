@@ -343,18 +343,25 @@ impl Painter {
     /// ripple, in its own `color`.
     pub(super) fn pressable(
         &mut self,
+        kernel: &exact_kernel::Kernel,
         node: &NodeRef<'_>,
         outer: &Shape,
         focused: bool,
+        shown: &super::presented::Presented,
         ts: Transform,
     ) {
         let (hovered, pressed) = (
             self.feedback.0 == Some(node.id),
             self.ripples.on(node).is_some() || self.held_press == Some(node.id),
         );
+        let platform_focus = matches!(
+            super::control::focus_ring_for(kernel, node, shown, None, self.dark),
+            super::control::FocusRing::Platform { .. }
+        );
         let focused = focused
             && self.focus_presses
-            && !self.unringed(node)
+            && self.ringless != Some(node.id)
+            && platform_focus
             && node.props.bool(exact_kernel::PropId::Disabled) != Some(true)
             // Its player marks the focus on its controller's own button.
             && self.media.focused != Some(node.key);

@@ -326,6 +326,7 @@ fn run_reach_key(node: &NodeRef<'_>) -> RunReachKey {
 struct InlineRun {
     key: exact_kernel::NodeKey,
     parent: Option<ViewId>,
+    order: usize,
     runs: Range<usize>,
     metrics: (f32, f32),
     reach: crate::text::BoxReach,
@@ -361,6 +362,7 @@ impl Captured {
 
     pub(super) fn new(
         kernel: &Kernel,
+        presented: Option<&dyn Fn(ViewId) -> super::Presented>,
         owner: &NodeRef<'_>,
         paragraph: &Rc<Paragraph>,
         palette: &[RunPaint],
@@ -373,8 +375,112 @@ impl Captured {
         let mut needs_rect_exact = false;
         let mut max_slop = [0.0f32; 4];
         let (mut max_above, mut max_below, mut max_sides) = (0.0f32, 0.0f32, 0.0f32);
-        // The palette already maps canonical runs to their source nodes.
-        // Ancestors keep their own font, even when every leaf is larger.
+        let mut capture_node = |node: &NodeRef<'_>, order: usize, range: Range<usize>| {
+            let style = node.computed_style(StyleMask::INHERITED);
+            let style = exact_kernel::TextStyle::from_style(&style).scaled(owner.fit_scale());
+            let (above, below) = node.inline_background_block_reach();
+            let metrics = paragraph.inline_metrics(style);
+            let sides = node.inline_background_reach();
+            let is_text = node.node_type == NodeType::Text;
+            let painted_paints =
+                is_text && super::visibility::paints_opt(kernel, presented, node.id, None);
+            let painted_eligible = painted_paints
+                && node.computed_row(StyleId::PointerEvents, |s| s.pointer_events)
+                    != exact_kernel::PointerEvents::None;
+            if is_text {
+                max_above = max_above.max(metrics.0 + above);
+                max_below = max_below.max(metrics.1 + below);
+                max_sides = max_sides.max(sides.start.max(sides.end));
+                if sides.start > 0.0
+                    || sides.end > 0.0
+                    || above > 0.0
+                    || below > 0.0
+                    || metrics.0 > style.font_size * 1.05
+                    || metrics.1 > style.font_size * 0.35
+                {
+                    needs_rect_exact = true;
+                }
+            }
+            let (slop, is_env_slop) = CapturedSlop::capture(kernel, node);
+            let resolved_slop = slop.resolved();
+            if is_env_slop {
+                has_env_slop = true;
+                may_have_slop = true;
+            }
+            if resolved_slop[0] + resolved_slop[1] + resolved_slop[2] + resolved_slop[3] > 0.0 {
+                may_have_slop = true;
+                has_slop = true;
+                for (m, s) in max_slop.iter_mut().zip(resolved_slop) {
+                    *m = m.max(s);
+                }
+            }
+            InlineRun {
+                key: node.key,
+                parent: node.parent.filter(|&p| p != owner.id),
+                order,
+                runs: range,
+                metrics,
+                reach: crate::text::BoxReach {
+                    sides,
+                    above,
+                    below,
+                    clone_reaches: Vec::new(),
+                },
+                reach_key: run_reach_key(node),
+                is_text,
+                painted_eligible,
+                slop,
+            }
+        };
+        // Walk the owner's shown inline subtree in document preorder so bare
+        // `text id="empty"` nodes (no text literal, zero canonical runs) are
+        // captured at their exact canonical boundary alongside palette runs.
+        if owner.props.str(PropId::Text).is_none() {
+            #[allow(clippy::too_many_arguments)]
+            fn walk_inline(
+                kernel: &Kernel,
+                parent: &NodeRef<'_>,
+                cursor: &mut usize,
+                order: &mut usize,
+                runs: &mut HashMap<ViewId, InlineRun>,
+                capture: &mut impl FnMut(&NodeRef<'_>, usize, Range<usize>) -> InlineRun,
+            ) {
+                for child_id in parent.children() {
+                    let Some(child) = kernel.node(child_id) else {
+                        continue;
+                    };
+                    if child.node_type == NodeType::Text && child.is_shown_run() {
+                        let my_order = *order;
+                        *order += 1;
+                        let first = *cursor;
+                        if child.props.str(PropId::Text).is_some() {
+                            *cursor += 1;
+                        } else {
+                            walk_inline(kernel, &child, cursor, order, runs, capture);
+                        }
+                        runs.insert(child.id, capture(&child, my_order, first..*cursor));
+                    } else if child.inline_box().is_some() {
+                        let my_order = *order;
+                        *order += 1;
+                        let first = *cursor;
+                        *cursor += 1;
+                        runs.insert(child.id, capture(&child, my_order, first..*cursor));
+                    }
+                }
+            }
+            let (mut cursor, mut order) = (0usize, 0usize);
+            walk_inline(
+                kernel,
+                owner,
+                &mut cursor,
+                &mut order,
+                &mut runs,
+                &mut capture_node,
+            );
+            debug_assert_eq!(cursor, palette.len());
+        }
+        // Populate per-run clone reaches and ancestor font-size checks from the
+        // canonical palette. Ancestors keep their own font, even when every leaf is larger.
         for (i, paint) in palette.iter().enumerate() {
             let mut at = paint.source;
             let mut leaf_font_size = None;
@@ -388,76 +494,19 @@ impl Captured {
                     let style = node.computed_style(StyleMask::INHERITED);
                     leaf_font_size = Some(style.font_size * owner.fit_scale());
                 }
-                let entry = runs.entry(at).or_insert_with(|| {
-                    let style = node.computed_style(StyleMask::INHERITED);
-                    let style =
-                        exact_kernel::TextStyle::from_style(&style).scaled(owner.fit_scale());
-                    let (above, below) = node.inline_background_block_reach();
-                    let metrics = paragraph.inline_metrics(style);
-                    let sides = node.inline_background_reach();
-                    let is_text = node.node_type == NodeType::Text;
-                    let painted_paints = is_text && super::paints(kernel, at, None);
-                    let painted_eligible = painted_paints
-                        && node.computed_row(StyleId::PointerEvents, |s| s.pointer_events)
-                            != exact_kernel::PointerEvents::None;
-                    if is_text {
-                        max_above = max_above.max(metrics.0 + above);
-                        max_below = max_below.max(metrics.1 + below);
-                        max_sides = max_sides.max(sides.start.max(sides.end));
-                        if sides.start > 0.0
-                            || sides.end > 0.0
-                            || above > 0.0
-                            || below > 0.0
-                            || metrics.0 > style.font_size * 1.05
-                            || metrics.1 > style.font_size * 0.35
-                        {
-                            needs_rect_exact = true;
+                if let Some(entry) = runs.get_mut(&at) {
+                    if at != paint.source {
+                        if let Some(fs) = leaf_font_size {
+                            if entry.metrics.0 + entry.reach.above > fs * 1.05
+                                || entry.metrics.1 + entry.reach.below > fs * 0.35
+                            {
+                                needs_rect_exact = true;
+                            }
                         }
                     }
-                    let (slop, is_env_slop) = CapturedSlop::capture(kernel, &node);
-                    let resolved_slop = slop.resolved();
-                    if is_env_slop {
-                        has_env_slop = true;
-                        may_have_slop = true;
+                    if !cr.is_empty() || !jr.is_empty() {
+                        entry.reach.clone_reaches.push((i, cr, jr));
                     }
-                    if resolved_slop[0] + resolved_slop[1] + resolved_slop[2] + resolved_slop[3]
-                        > 0.0
-                    {
-                        may_have_slop = true;
-                        has_slop = true;
-                        for (m, s) in max_slop.iter_mut().zip(resolved_slop) {
-                            *m = m.max(s);
-                        }
-                    }
-                    InlineRun {
-                        key: node.key,
-                        parent: node.parent.filter(|&p| p != owner.id),
-                        runs: i..i + 1,
-                        metrics,
-                        reach: crate::text::BoxReach {
-                            sides,
-                            above,
-                            below,
-                            clone_reaches: Vec::new(),
-                        },
-                        reach_key: run_reach_key(&node),
-                        is_text,
-                        painted_eligible,
-                        slop,
-                    }
-                });
-                if at != paint.source {
-                    if let Some(fs) = leaf_font_size {
-                        if entry.metrics.0 + entry.reach.above > fs * 1.05
-                            || entry.metrics.1 + entry.reach.below > fs * 0.35
-                        {
-                            needs_rect_exact = true;
-                        }
-                    }
-                }
-                entry.runs.end = i + 1;
-                if !cr.is_empty() || !jr.is_empty() {
-                    entry.reach.clone_reaches.push((i, cr, jr));
                 }
                 let Some(parent) = node.parent else { break };
                 at = parent;
@@ -506,23 +555,13 @@ impl Captured {
     /// The paragraph's text runs in tree order (preorder), with their per-line border boxes.
     fn hit_runs(&self) -> &[HitRun] {
         self.hit_runs.get_or_init(|| {
-            let limit = self.runs.len();
-            let depth = |run: &InlineRun| {
-                std::iter::successors(run.parent, |p| self.runs.get(p).and_then(|r| r.parent))
-                    .take(limit)
-                    .count()
-            };
             let mut entries: Vec<(ViewId, &InlineRun)> = self
                 .runs
                 .iter()
                 .filter(|(_, run)| run.is_text)
                 .map(|(&view, run)| (view, run))
                 .collect();
-            // A run's range holds its descendants' and precedes its later
-            // siblings'; an ancestor sharing its only child's range is shallower.
-            entries.sort_by_cached_key(|&(_, run)| {
-                (run.runs.start, std::cmp::Reverse(run.runs.end), depth(run))
-            });
+            entries.sort_by_key(|&(_, run)| run.order);
             let rects = self.paragraph.inline_rects_batch(
                 entries
                     .iter()
@@ -826,7 +865,13 @@ impl PaintedInline {
             .is_some_and(|run| run.painted_eligible)
     }
 
-    pub(crate) fn is_eligible(&self, kernel: &Kernel, view: ViewId, live: bool) -> bool {
+    pub(crate) fn is_eligible(
+        &self,
+        kernel: &Kernel,
+        view: ViewId,
+        live: bool,
+        paints: &mut impl FnMut(ViewId) -> bool,
+    ) -> bool {
         let Some(run) = self.captured.runs.get(&view) else {
             return false;
         };
@@ -839,7 +884,7 @@ impl PaintedInline {
         kernel.node(view).is_some_and(|n| {
             n.computed_row(StyleId::PointerEvents, |s| s.pointer_events)
                 != exact_kernel::PointerEvents::None
-                && super::paints(kernel, view, None)
+                && paints(view)
         })
     }
 
@@ -929,7 +974,7 @@ impl PaintedInline {
                     if view == target {
                         break;
                     }
-                    if allowed(view) && self.is_eligible(kernel, view, live) {
+                    if allowed(view) && self.is_eligible(kernel, view, live, &mut |_| true) {
                         return true;
                     }
                     at = self.parent_of(view);
@@ -988,23 +1033,12 @@ impl PaintedInline {
         })
     }
 
-    /// Whether run `a` comes after run `b` in tree order: a run's range
-    /// holds its descendants' and precedes its later siblings'.
+    /// Whether run `a` comes after run `b` in tree order (document preorder).
     fn later(&self, a: ViewId, b: ViewId) -> bool {
         let runs = &self.captured.runs;
-        let (Some(ra), Some(rb)) = (runs.get(&a), runs.get(&b)) else {
-            return false;
-        };
-        let (x, y) = (&ra.runs, &rb.runs);
-        debug_assert!(
-            x.end <= y.start
-                || y.end <= x.start
-                || (x.start <= y.start && y.end <= x.end)
-                || (y.start <= x.start && x.end <= y.end),
-            "inline runs nest or are disjoint: {x:?}, {y:?}"
-        );
-        let order = |r: &InlineRun| (r.runs.start, std::cmp::Reverse(r.runs.end));
-        order(ra) > order(rb) || (x == y && self.is_strict_descendant(a, b))
+        runs.get(&a)
+            .zip(runs.get(&b))
+            .is_some_and(|(ra, rb)| ra.order > rb.order)
     }
 
     fn eligible(
@@ -1015,7 +1049,7 @@ impl PaintedInline {
         allowed: &mut impl FnMut(ViewId) -> bool,
     ) -> bool {
         if live {
-            allowed(view) && self.is_eligible(kernel, view, true)
+            allowed(view) && self.is_eligible(kernel, view, true, &mut |_| true)
         } else {
             self.is_painted_eligible(view)
         }
@@ -1168,7 +1202,7 @@ impl PaintedInline {
         if !self.node_intact(kernel, target) {
             return false;
         }
-        let target_eligible = self.is_eligible(kernel, target, live);
+        let target_eligible = self.is_eligible(kernel, target, live, &mut |v| allowed(v));
         if self.glyph_hits_subtree(kernel, target, target_eligible, live, sx, sy, &mut allowed) {
             return true;
         }
@@ -1180,7 +1214,9 @@ impl PaintedInline {
             if is_self && !target_eligible {
                 continue;
             }
-            if !is_self && !(self.is_eligible(kernel, run.view, live) && allowed(run.view)) {
+            if !is_self
+                && !(allowed(run.view) && self.is_eligible(kernel, run.view, live, &mut |_| true))
+            {
                 continue;
             }
             let [t, sr, bt, l] = if allow_slop {

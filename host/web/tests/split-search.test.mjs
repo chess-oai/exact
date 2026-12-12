@@ -8,7 +8,8 @@ import { hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 // nothing about one or says "none"), at a phone's width and a desktop's; over a live page changed in each
 // way the answer reads (a list added and removed, a class that lays a list sideways, an ancestor hidden, the colour
 // scheme, a sheet swapped, the route replaced, a push and a pop, the retained list emptied); and in the scope the walk
-// had (`children`: the light DOM, slotted elements included, not a shadow root's or a frame's).
+// had (`children`: the light DOM, slotted elements included, not a shadow root's or a frame's). A row is also told from
+// the element up (`isListRow`), as a split's detail finds its own, and held to be one exactly when the walk reaches it.
 import { test, expect } from 'bun:test';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
@@ -27,10 +28,11 @@ const page = `<!doctype html><style>
   [navigationKey] { position: absolute; inset: 0 }
 </style><div id="exact-root"><main id="nav" navigationKey="1" navigationBack="back" style="position:relative;width:100%;height:100%"></main></div>
 <script type="module">
-  import { navigation, pushingList, splitOf } from './navigation.js';
+  import { navigation, pushingList, isListRow, splitOf } from './navigation.js';
   // The router's matcher, with a hook a test sets to change the page while the search runs (production's is pure: router.js routeMatches, glue.js's exact_route_match).
   const linkedPaths = href => { window.onLinked?.(href); return href.startsWith('/in/') && href !== '/in/hook'; };
   navigation.connect(document.getElementById('exact-root'), () => false, () => {}, null, null, linkedPaths);
+  window.connect = root => navigation.connect(root, () => false, () => {}, null, null, linkedPaths);
   // The walk navigation.js had before the search, verbatim but for its inputs (retained, linked) passed in, and passing over the split's placeholder as the runner's does.
   const excluded = el => el.hasAttribute('popover') || el.hasAttribute('data-exiting') || el.getAttribute('navigationSplit') === 'placeholder' || getComputedStyle(el).display === 'none';
   const linked = href => href?.startsWith('/') && !href.startsWith('//') && linkedPaths(href);
@@ -61,20 +63,28 @@ const page = `<!doctype html><style>
   function walkedSplit([route]) {
     const said = route?.getAttribute('navigationSplit'), named = /^[1-9][0-9]{0,5}$/.test(said ?? '');
     const asked = named || said === 'split' || [...(route?.children ?? [])].some(box => box.getAttribute('navigationSplit') === 'placeholder' && !box.hasAttribute('navigationKey'));
-    const found = route && said !== 'none' && !sheet(route) ? walkedList(route, refLists.get(route)) : null;
+    const found = asked && route && said !== 'none' && !sheet(route) ? walkedList(route, refLists.get(route)) : null;
     const width = route && asked && said !== 'none' && !sheet(route) && wide() && /^(absolute|fixed)$/.test(getComputedStyle(route).position)
       ? named ? Number(said) : 320 : 0;
     if (route) { if (found && (width || refLists.has(route))) refLists.set(route, found.list); else refLists.delete(route); }
     return { width, list: found?.list, rows: found?.rows ?? [] };
   }
   // Answers as comparable values: elements by their test ids.
+  // The search answers a list and the walk its rows as well: the list's rows are those navigation.js tells from the
+  // element up.
   const id = el => el ? el.dataset.t : null;
-  const shape = s => s && { list: id(s.list), width: s.width, rows: s.rows.map(r => [id(r.el), r.press, r.href]) };
-  const found = f => f && { list: id(f.list), rows: f.rows.map(r => [id(r.el), r.press, r.href]) };
+  const rows = s => s.rows ?? (s.list ? [...s.list.querySelectorAll('*')].filter(el => isListRow(s.list, el))
+    .map(el => ({ el, press: el.getAttribute('data-exact-router-press'), href: el.getAttribute('href') || null })) : []);
+  const shape = s => s && { list: id(s.list), width: s.width, rows: rows(s).map(r => [id(r.el), r.press, r.href]) };
+  const found = f => f && { list: id(f.list), rows: rows(f).map(r => [id(r.el), r.press, r.href]) };
   window.compare = routes => [shape(splitOf(routes)), shape(walkedSplit(routes))];
   window.compareList = (route, retained) => [found(pushingList(route, retained)), found(walkedList(route, retained))];
   compareList.walkOnly = (route, retained = null) => found(walkedList(route, retained));
   window.answeredBy = route => pushingList(route, null)?.list ?? null;
+  window.splitOf = splitOf;
+  // navigation.js's row read up from an element, and the walk's rows down from a list.
+  window.isListRow = isListRow;
+  window.walkedRows = listRows;
   // mulberry32, its full 32 bits.
   const rng = seed => () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
   let tid = 0; // unique test ids across routes; each route has its own element budget
@@ -159,6 +169,44 @@ async function inChrome(test, w = 1280) {
   }
 }
 
+check('a route moved under a root connected later answers the lists it holds there', () => inChrome(async evaluate => {
+  expect(await evaluate(`(() => {
+    const route = document.getElementById('nav');
+    route.innerHTML = '<div data-exact-list data-t="first"><a href="/in/a">A</a></div>';
+    const before = answeredBy(route)?.dataset.t;
+    const later = document.body.appendChild(document.createElement('div'));
+    connect(later);
+    later.append(route);
+    route.innerHTML = '<div data-exact-list data-t="second"><a href="/in/b">B</a></div>';
+    return [before, answeredBy(route)?.dataset.t];
+  })()`)).toEqual(['first', 'second']);
+}));
+
+check('disabling a split or clearing a list releases detached lists and links', () => inChrome(async (evaluate, _size, call) => {
+  await evaluate(`(() => {
+    const route = document.getElementById('nav');
+    route.setAttribute('navigationSplit', 'split');
+    route.innerHTML = '<div data-exact-list data-t="l"><a href="/in/a">A</a></div>';
+    splitOf([route]);
+    window._listRef = new WeakRef(route.firstElementChild);
+    window._linkRef = new WeakRef(route.firstElementChild.firstElementChild);
+    route.firstElementChild.replaceChildren();
+  })()`);
+  await evaluate('new Promise(r => setTimeout(r, 0))');
+  await call('HeapProfiler.collectGarbage');
+  const linkAfterClear = await evaluate('!!window._linkRef.deref()');
+  await evaluate(`(() => {
+    const route = document.getElementById('nav');
+    route.removeAttribute('navigationSplit');
+    route.replaceChildren();
+    splitOf([route]);
+  })()`);
+  await evaluate('new Promise(r => setTimeout(r, 0))');
+  await call('HeapProfiler.collectGarbage');
+  const listAfterDisable = await evaluate('!!window._listRef.deref()');
+  expect([linkAfterClear, listAfterDisable]).toEqual([false, false]);
+}));
+
 check('fragment and query rows do not make a pushing list', () => inChrome(async evaluate => {
   expect(await evaluate(`(() => {
     const route = document.getElementById('nav');
@@ -186,18 +234,18 @@ check('section labels do not open a split or own its detail', () => inChrome(asy
       card.replaceChildren();
       const labelsOnly = find();
       card.innerHTML = '<section><header><a data-t="person" href="/in/person">Person</a></header></section>';
-      cases.push([labelsOnly, find()]);
+      cases.push([labelsOnly, find(), [...list.querySelectorAll('*')].filter(el => isListRow(list, el)).map(el => el.dataset.t)]);
     }
     return cases;
   })()`);
-  for (const result of rows) expect(result).toEqual([null, { list: 'list', rows: [['person', null, '/in/person']] }]);
+  for (const result of rows) expect(result).toEqual([null, { list: 'list', rows: [['person', null, '/in/person']] }, ['person']]);
 }));
 
 check('seeded random routes: the search answers what the walk answered, at a phone width and a desktop width', () => inChrome(async (evaluate, size) => {
   for (const width of [390, 1280]) {
     await size(width);
     const tally = await evaluate(`(() => {
-      const t = { trees: 0, found: 0, emptyRetained: 0, none: 0, wide: 0, empty: 0, branches: {}, mismatches: [] };
+      const t = { trees: 0, found: 0, emptyRetained: 0, none: 0, wide: 0, empty: 0, upward: 0, branches: {}, mismatches: [] };
       for (let seed = 1; seed <= 400; seed++) {
         const { route, lists, made } = grow(seed * 7919 + ${width}, 40 + (seed % 7) * 40, [null, 'split', '280', 'none', 'placeholder'][seed % 5]);
         if (!made) t.empty++;
@@ -209,6 +257,14 @@ check('seeded random routes: the search answers what the walk answered, at a pho
           const [a, b] = compareList(route, retained);
           if (JSON.stringify(a) !== JSON.stringify(b)) t.mismatches.push({ seed, retained: retained?.dataset.t, a, b });
           if (a?.rows.length) t.found++; else if (a) t.emptyRetained++; else t.none++;
+        }
+        // Read up from each element of a list, a row is one exactly when the walk down reaches it.
+        for (const list of lists.slice(0, 6)) {
+          const rows = new Set(walkedRows(list).map(r => r.el));
+          for (const el of list.querySelectorAll('*')) {
+            t.upward++;
+            if (isListRow(list, el) !== rows.has(el)) t.mismatches.push({ seed, list: list.dataset.t, el: el.dataset.t, row: rows.has(el) });
+          }
         }
         for (const list of lists.slice(0, 3)) {
           const kept = [...list.children]; list.replaceChildren();
@@ -223,6 +279,7 @@ check('seeded random routes: the search answers what the walk answered, at a pho
     })()`);
     expect(tally.mismatches.slice(0, 3)).toEqual([]);
     expect(tally.trees).toBe(400);
+    expect(tally.upward).toBeGreaterThan(2000);
     // The generator reached every kind of answer: a list found, the retained list with no rows, none.
     expect(tally.found).toBeGreaterThan(200);
     expect(tally.emptyRetained).toBeGreaterThan(50);

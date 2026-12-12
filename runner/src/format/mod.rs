@@ -48,6 +48,11 @@ pub fn formatting(f: Stdlib, args: &[Value], plan: &Plan) -> Option<Value> {
                 "medium" => Style::Medium,
                 "month-year" => Style::MonthYear,
                 "month-day" => Style::MonthDay,
+                "weekday" => Style::Weekday,
+                "weekday-short" => Style::WeekdayShort,
+                "weekday-narrow" => Style::WeekdayNarrow,
+                "month" => Style::Month,
+                "month-short" => Style::MonthShort,
                 "iso" => Style::Iso,
                 _ => return None,
             };
@@ -121,16 +126,34 @@ enum Style {
     Medium,
     MonthYear,
     MonthDay,
+    Weekday,
+    WeekdayShort,
+    WeekdayNarrow,
+    Month,
+    MonthShort,
     Iso,
 }
 
 /// `Sep 26, 2026` (`{ dateStyle: "medium" }`), `September 2026`
 /// (`{ month: "long", year: "numeric" }`), `Sep 26` (`{ month: "short", day:
-/// "numeric" }`) or `2026-09-26` (LLP 1102 §3.4: the
-/// date part of `toISOString`) of a wall time in range. `en-US`'s short months are the first three letters of
-/// the long ones.
+/// "numeric" }`), standalone weekday (`Friday`, `Fri`, `F`) and month
+/// (`October`, `Oct`) fields (LLP 1054.000.003 D2), or `2026-09-26` (LLP 1102
+/// §3.4: the date part of `toISOString`) of a wall time in range. `en-US`'s
+/// short names are the first three letters of the long ones, and narrow
+/// weekdays the first letter.
 fn date(wall: f64, style: Style) -> String {
-    let (year, month, day) = civil((wall / 86_400_000.0).floor() as i64);
+    let days = (wall / 86_400_000.0).floor() as i64;
+    match style {
+        Style::Weekday => return WEEKDAYS[(days + 4).rem_euclid(7) as usize].to_owned(),
+        Style::WeekdayShort => {
+            return WEEKDAYS[(days + 4).rem_euclid(7) as usize][..3].to_owned();
+        }
+        Style::WeekdayNarrow => {
+            return WEEKDAYS[(days + 4).rem_euclid(7) as usize][..1].to_owned();
+        }
+        _ => {}
+    }
+    let (year, month, day) = civil(days);
     let mut out = String::with_capacity(16);
     if style == Style::Iso {
         // `wall_ms` admits years 1–9999 only (D7), so four digits always.
@@ -148,11 +171,16 @@ fn date(wall: f64, style: Style) -> String {
         return out;
     }
     let name = MONTHS[month as usize - 1];
-    if style == Style::MonthDay {
-        out.push_str(&name[..3]);
-        out.push(' ');
-        push_number(f64::from(day), &mut out);
-        return out;
+    match style {
+        Style::Month => return name.to_owned(),
+        Style::MonthShort => return name[..3].to_owned(),
+        Style::MonthDay => {
+            out.push_str(&name[..3]);
+            out.push(' ');
+            push_number(f64::from(day), &mut out);
+            return out;
+        }
+        _ => {}
     }
     if style == Style::MonthYear {
         out.push_str(name);

@@ -304,9 +304,13 @@ component App
         assert_eq!(commits.len(), 1);
         assert!(r.take_requests().is_empty());
     }
-    assert_eq!(r.refresh_next.len(), 1);
+    assert!(
+        r.refresh_next.is_empty(),
+        "departed row must not stay in refresh_next: {:?}",
+        r.refresh_next
+    );
 
-    // Restoring the departed key while siblings are still in flight keeps cache bypass.
+    // A member taking the departed row does not inherit a refresh owed to the departed row.
     r.act(
         "show",
         vec![Value::list(vec![
@@ -320,7 +324,10 @@ component App
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].request.method, "GET");
     assert_eq!(request_key(&restored[0]), "read");
-    assert!(restored[0].forced, "reused departed row must bypass cache");
+    assert!(
+        !restored[0].forced,
+        "member reusing a departed row must not inherit a forced refresh"
+    );
     r.fulfill(restored[0].ticket, reply(&restored[0]))
         .unwrap()
         .unwrap();
@@ -386,14 +393,18 @@ component App
         assert_eq!(commits.len(), 1);
         assert!(r.take_requests().is_empty());
     }
-    assert_eq!(r.refresh_next.len(), 1);
+    assert!(
+        r.refresh_next.is_empty(),
+        "departed row must not stay in refresh_next: {:?}",
+        r.refresh_next
+    );
     r.act("show", vec![Value::list(vec![Value::str("read")])])
         .unwrap();
     let requests = r.take_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].request.method, "GET");
     assert_eq!(requests[0].request.url, first.request.url);
-    assert!(requests[0].forced);
+    assert!(!requests[0].forced);
 }
 
 #[test]

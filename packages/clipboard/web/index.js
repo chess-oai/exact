@@ -173,8 +173,19 @@ export function implementation({ agent, log, files, clipboard = { item: null } }
     if (number > shownNumber) { shownNumber = number; last = shown; }
     return null;
   }
+  const parseReadTypes = args => {
+    if (args === undefined) return READ_TYPES;
+    if (!args || typeof args !== 'object' || Array.isArray(args)) {
+      return { error: 'TypeError', message: 'read options must be an object' };
+    }
+    if (args.types === undefined) return READ_TYPES;
+    if (!Array.isArray(args.types) || args.types.some(t => typeof t !== 'string')) {
+      return { error: 'TypeError', message: 'types must be a list of MIME type strings' };
+    }
+    return READ_TYPES.filter(t => args.types.includes(t));
+  };
   const reads = new Map();
-  async function read(textOnly, request) {
+  async function read(textOnly, request, args) {
     const token = {};
     reads.set(request, token);
     const cancelled = () => reads.get(request) !== token ? new DOMException('clipboard read cancelled', 'AbortError') : undefined;
@@ -186,6 +197,8 @@ export function implementation({ agent, log, files, clipboard = { item: null } }
         return text.length <= MOST_TEXT && new TextEncoder().encode(text).length <= MOST_TEXT ? text : { error: 'DataError', message: 'text/plain is over 1 MiB' };
       }
       if (!agent && !navigator.clipboard?.read) return { error: 'NotSupportedError' };
+      const allowed = parseReadTypes(args);
+      if (allowed.error) return allowed;
       const own = clipboard.item;
       const items = agent ? (own ? [{ types: Object.keys(own), getType: type => own[type] }] : []) : await navigator.clipboard.read();
       const records = [], copies = [];
@@ -193,7 +206,7 @@ export function implementation({ agent, log, files, clipboard = { item: null } }
       for (const item of items) {
         if (cancelled()) return { error: 'AbortError' };
         const record = {};
-        for (const type of item.types.filter(type => READ_TYPES.includes(type))) {
+        for (const type of item.types.filter(type => allowed.includes(type))) {
           const data = await item.getType(type);
           if (type === 'text/plain') {
             const tooLarge = { error: 'DataError', message: 'text/plain is over 1 MiB' };
@@ -234,7 +247,7 @@ export function implementation({ agent, log, files, clipboard = { item: null } }
   const disclosed = () => ({ writes, ...(last ? { lastWrite: last } : {}) });
 
   return {
-    read: (_, { request = Symbol() } = {}) => read(false, request),
+    read: (args, { request = Symbol() } = {}) => read(false, request, args),
     readText: (_, { request = Symbol() } = {}) => read(true, request),
     write: ({ data }, told) => write(data, told),
     writeText: ({ data }, told) => typeof data === 'string' ? write([{ 'text/plain': data }], told) : refused('TypeError', 'writeText takes a string'),

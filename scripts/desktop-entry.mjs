@@ -31,14 +31,29 @@ function actionIds(items) {
   });
 }
 
+/** Unique MIME types declared by `file_handlers`, in declaration order. */
+function mimeTypes(handlers) {
+  const seen = new Set();
+  for (const handler of handlers ?? []) {
+    for (const type of Object.keys(handler?.accept ?? {})) {
+      const trimmed = String(type).trim();
+      if (trimmed) seen.add(trimmed);
+    }
+  }
+  return [...seen];
+}
+
 /** The desktop entry of `app`'s Linux build at `binary`. */
 export function desktopEntry(app, binary) {
   const items = app.manifest.shortcuts ?? [];
   const ids = actionIds(items);
+  const mimes = mimeTypes(app.manifest.file_handlers);
   const name = app.displayName ?? app.manifest.app?.name ?? app.manifest.name ?? app.id;
-  const lines = ['[Desktop Entry]', 'Type=Application', `Name=${value(name)}`, `Exec=${value(execArgument(binary))}`, 'Terminal=false', 'StartupNotify=true'];
+  const exec = mimes.length ? `${execArgument(binary)} %U` : execArgument(binary);
+  const lines = ['[Desktop Entry]', 'Type=Application', `Name=${value(name)}`, `Exec=${value(exec)}`, 'Terminal=false', 'StartupNotify=true'];
   if (app.dir) lines.push(`Path=${value(app.dir).replace(/^ +| +$/g, (s) => '\\s'.repeat(s.length))}`);
   if (app.id) lines.push(`StartupWMClass=${value(app.id)}`);
+  if (mimes.length) lines.push(`MimeType=${mimes.map((m) => value(m).replace(/;/g, '\\;')).join(';')};`);
   if (items.length) lines.push(`Actions=${ids.join(';')};`);
   items.forEach((item, i) => {
     lines.push('', `[Desktop Action ${ids[i]}]`, `Name=${value(item.name)}`, `Exec=${value(`${execArgument(binary)} ${execArgument(item.url)}`)}`);

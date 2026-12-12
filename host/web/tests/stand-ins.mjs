@@ -1,11 +1,16 @@
 // Stand-ins for the JS runtime's modules a test does not load. Each exports every name the test's real modules take
 // from it, read from their source, so a name the runtime comes to import cannot leave a stand-in short ("export
 // 'svgGeometry' not found") and fail every test in the file.
-import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import '../../../scripts/installed.mjs';
+import { parseSync } from 'rolldown/utils';
 import { localImports } from '../../web-js/glue.mjs';
+import { walkPattern } from './free-references.mjs';
 
 const WEB_JS = resolve(import.meta.dirname, '../../web-js');
+const WEB = resolve(WEB_JS, '../web');
+const SIBLING = /^\.\/([\w-]+\.js)$/;
 // These pure helpers keep their promise and cache contracts even beside inert modules.
 export const ALWAYS_REAL = ['load-once.js'];
 // URL helpers bundled into navigation.js in builds (glue.mjs `localImports`).
@@ -14,7 +19,7 @@ const NAVIGATION_URL_HELPERS = new Set([
   'linkHref', 'locationOf', 'mountedHref', 'refreshLinkHref', 'refreshLinkHrefs', 'withBase', 'writeLinkHref',
 ]);
 
-export const hostHelperSource = file => readFileSync(resolve(WEB_JS, '../web', file), 'utf8');
+export const hostHelperSource = file => readFileSync(resolve(WEB, file), 'utf8');
 
 /** The pure host helpers beside a manually copied runtime. */
 export function stageHostHelpers(dir) {
@@ -35,17 +40,87 @@ export function runtimeSource(file) {
   if (ALWAYS_REAL.includes(file)) return hostHelperSource(file);
   const source = readFileSync(resolve(WEB_JS, file), 'utf8');
   const forwarded = new RegExp(`^export \\* from (['"])\\.\\./web/${file}\\1;?$`).test(source.trim());
-  return localImports(forwarded ? readFileSync(resolve(WEB_JS, '../web', file), 'utf8') : source);
+  return localImports(forwarded ? readFileSync(resolve(WEB, file), 'utf8') : source);
 }
 
-/** Each binding `file` of host/web-js imports or re-exports from a sibling module: the name the module exports, the
- * name `file` binds it to (null for a re-export, which binds none), and the module. */
-export function imports(file) {
-  const out = [];
-  for (const [, verb, names, from] of runtimeSource(file).matchAll(/(import|export)\s*\{([^}]*)\}\s*from\s*['"]\.\/([\w-]+\.js)['"]/g)) {
-    for (const [name, local = name] of names.split(',').map(n => n.trim().split(/\s+as\s+/)).filter(([n]) => n)) out.push({ name, local: verb === 'import' ? local : null, from });
+const identName = node => node?.name ?? node?.value;
+
+function resolveModuleFile(file) {
+  const inJs = resolve(WEB_JS, file);
+  if (existsSync(inJs)) {
+    const source = readFileSync(inJs, 'utf8');
+    const forwarded = new RegExp(`^export \\* from (['"])\\.\\./web/${file}\\1;?$`).test(source.trim());
+    return forwarded ? resolve(WEB, file) : inJs;
   }
-  return out;
+  const inWeb = resolve(WEB, file);
+  return existsSync(inWeb) ? inWeb : null;
+}
+
+function exportedFromPath(path, seen = new Set()) {
+  const names = new Set();
+  let hasDefault = false;
+  if (!path || seen.has(path) || !existsSync(path)) return { names, hasDefault };
+  seen.add(path);
+  const body = parseSync(path, readFileSync(path, 'utf8')).program.body;
+  for (const entry of body) {
+    if (entry.type === 'ExportDefaultDeclaration') {
+      hasDefault = true;
+    } else if (entry.type === 'ExportNamedDeclaration') {
+      if (entry.declaration) {
+        const decl = entry.declaration;
+        if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') && decl.id) names.add(decl.id.name);
+        else if (decl.type === 'VariableDeclaration') for (const d of decl.declarations) walkPattern(d.id, n => names.add(n));
+      }
+      for (const s of entry.specifiers ?? []) {
+        const exp = identName(s.exported);
+        if (exp === 'default') hasDefault = true;
+        else if (exp) names.add(exp);
+      }
+    } else if (entry.type === 'ExportAllDeclaration') {
+      if (entry.exported) {
+        const exp = identName(entry.exported);
+        if (exp === 'default') hasDefault = true;
+        else if (exp) names.add(exp);
+      } else if (entry.source?.value?.startsWith('.')) {
+        const target = resolve(dirname(path), entry.source.value);
+        for (const n of exportedFromPath(target, seen).names) names.add(n);
+      }
+    }
+  }
+  return { names, hasDefault };
+}
+
+function parsedBindings(file) {
+  const bindings = [], sideEffects = [];
+  const body = parseSync(file, runtimeSource(file)).program.body;
+  for (const entry of body) {
+    const match = entry.source?.value && SIBLING.exec(entry.source.value);
+    if (!match) continue;
+    const from = match[1];
+    if (entry.type === 'ImportDeclaration') {
+      if (!entry.specifiers.length) {
+        sideEffects.push(from);
+        continue;
+      }
+      for (const s of entry.specifiers) {
+        if (s.type === 'ImportSpecifier') bindings.push({ name: identName(s.imported), local: s.local.name, from });
+        else if (s.type === 'ImportDefaultSpecifier') bindings.push({ name: 'default', local: s.local.name, from });
+        else if (s.type === 'ImportNamespaceSpecifier') bindings.push({ name: '*', local: s.local.name, from });
+      }
+    } else if (entry.type === 'ExportNamedDeclaration') {
+      for (const s of entry.specifiers ?? []) bindings.push({ name: identName(s.local), local: null, from });
+    } else if (entry.type === 'ExportAllDeclaration') {
+      bindings.push({ name: '*', local: null, from, namespace: Boolean(entry.exported) });
+    }
+  }
+  return { bindings, sideEffects };
+}
+
+/** Each binding `file` of host/web-js imports or re-exports from a sibling module: the name the module exports
+ * (`'default'` for a default import, `'*'` for `export *` or a namespace import), the name `file` binds it to
+ * (null for a re-export, which binds none), and the module. */
+export function imports(file) {
+  return parsedBindings(file).bindings;
 }
 
 /** Each module the `real` files of host/web-js import from and `real` does not hold, as a stand-in's source;
@@ -54,21 +129,40 @@ export function imports(file) {
  * module to names whose values it states as source text, exported whether or not `real` imports them. */
 export function standIns(real, given = {}) {
   const taken = new Map(Object.keys(given).map(file => [file, new Set()]));
+  const ensure = file => {
+    let set = taken.get(file);
+    if (!set) taken.set(file, set = new Set());
+    return set;
+  };
   for (const file of real) {
-    for (const { name, from } of imports(file)) if (!real.includes(from)) taken.set(from, (taken.get(from) ?? new Set()).add(name));
+    const { bindings, sideEffects } = parsedBindings(file);
+    for (const { name, local, from, namespace } of bindings) {
+      if (real.includes(from)) continue;
+      const set = ensure(from);
+      if (name === '*') {
+        const mod = exportedFromPath(resolveModuleFile(from));
+        for (const n of mod.names) set.add(n);
+        if ((local !== null || namespace) && mod.hasDefault) set.add('default');
+      } else {
+        set.add(name);
+      }
+    }
     // A module imported for its side effects alone (native.js's `import './native-glue.js'`): an empty stand-in.
-    for (const [, from] of runtimeSource(file).matchAll(/import\s*['"]\.\/([\w-]+\.js)['"]/g)) if (!real.includes(from) && !taken.has(from)) taken.set(from, new Set());
+    for (const from of sideEffects) if (!real.includes(from)) ensure(from);
   }
   let needsUrls = false;
   const sources = new Map([...taken].map(([file, names]) => {
     const stated = { ...VALUES[file], ...given[file] };
-    const lines = Object.entries(stated).map(([n, value]) => `export const ${n} = ${value};`);
+    const lines = Object.entries(stated).map(([n, value]) => n === 'default' ? `export default ${value};` : `export const ${n} = ${value};`);
     const urls = file === 'navigation.js' ? [...names].filter(n => !(n in stated) && NAVIGATION_URL_HELPERS.has(n)) : [];
     if (urls.length) {
       needsUrls = true;
       lines.push(`export { ${urls.join(', ')} } from './navigation-urls.js';`);
     }
-    for (const n of names) if (!(n in stated) && !(file === 'navigation.js' && NAVIGATION_URL_HELPERS.has(n))) lines.push(`export function ${n}() {}`);
+    for (const n of names) {
+      if (n in stated || (file === 'navigation.js' && NAVIGATION_URL_HELPERS.has(n))) continue;
+      lines.push(n === 'default' ? 'export default function () {}' : `export function ${n}() {}`);
+    }
     return [file, lines.join('\n')];
   }));
   for (const file of ALWAYS_REAL) sources.set(file, hostHelperSource(file));

@@ -471,6 +471,42 @@ final class IframeAutomationTests: XCTestCase {
         }
     }
 
+    func testRenamingALiveFrameKeepsInFlightPostsOriginalSource() throws {
+        // Both normal same-turn posts and a busy turn that outlives the 50 ms queue deadline keep the
+        // frame id that the turn began with; a post from a later turn carries the renamed element id.
+        for busyTurn in [false, true] {
+            let arm = try arm(), seen = Seen(), player = Seen()
+            let (handle, web) = mount(arm, seen)
+            defer {
+                _ = run(arm, "releaseScriptChannels", ["channelSession": "rename-\(busyTurn)"])
+                arm.destroy(handle)
+            }
+            let channel: [String: Any] = ["type": "channel", "value": ["channel": "playback"]]
+            let args: [String: Any] = ["sandbox": "player", "arguments": [channel], "channelSession": "rename-\(busyTurn)",
+                                       "functionDeclaration": "post => { window.send = post }"]
+            let realm = try XCTUnwrap(run(arm, "callFunction", args, message: { record in
+                if record["json"] as? String == "0" {
+                    self.json(["element": "next", "partition": "memory-automation", "owner": Self.owner], arm.configure, handle)
+                } else if record["json"] is String {
+                    player.records.append(("post", record as! [String: Any]))
+                }
+            })["realm"] as? String)
+            let script = busyTurn
+                ? "send(0); const end = performance.now() + 90; while (performance.now() < end) {} send('pause')"
+                : "send(0); send('pause')"
+            web.evaluateJavaScript(script, in: nil, in: .world(name: "player"), completionHandler: nil)
+            spin { player.records.count == 1 }
+            XCTAssertEqual(player.records[0].record["json"] as? String, "\"pause\"")
+            XCTAssertEqual(player.records[0].record["source"] as? [String: String],
+                           ["origin": baseURL, "context": "tab", "realm": realm], "busyTurn=\(busyTurn)")
+            web.evaluateJavaScript("send('after')", in: nil, in: .world(name: "player"), completionHandler: nil)
+            spin { player.records.count == 2 }
+            XCTAssertEqual(player.records[1].record["json"] as? String, "\"after\"")
+            XCTAssertEqual(player.records[1].record["source"] as? [String: String],
+                           ["origin": baseURL, "context": "next", "realm": realm], "busyTurn=\(busyTurn)")
+        }
+    }
+
     private typealias DeliveryHold = @convention(block) (Bool) -> Void
 
     private func channel(_ session: String, _ function: String) -> [String: Any] {

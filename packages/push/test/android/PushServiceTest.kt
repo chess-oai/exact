@@ -82,6 +82,7 @@ class PushServiceTest {
     }
 
     @After fun cleanup() {
+        dev.exact.canvas.CallsPush.resetForTest()
         worker.shutdownNow()
         worker.awaitTermination(5, TimeUnit.SECONDS)
         Exact.owner?.let { owner ->
@@ -437,5 +438,26 @@ class PushServiceTest {
         service.receive(notificationMessage(navigate = "/conversations/c1"))
         assertEquals(0, posted())
         assertEquals(1, Session.asked)
+    }
+
+    @Test fun exactCallDataMessageRoutesToCallsCarrierWhenCallsPushGranted() {
+        var deliveredId: String? = null
+        dev.exact.canvas.CallsPush.grantedOverrideForTest = true
+        dev.exact.canvas.CallsPush.carrierForTest = object : dev.exact.canvas.CallsPushCarrier {
+            override fun deliverPush(app: Context, data: Map<String, String>, settled: () -> Unit) {
+                deliveredId = dev.exact.canvas.CallsPush.parsePayload(data)?.id
+                settled()
+            }
+            override fun notificationAction(app: Context, id: String, action: String) {}
+            override fun onActivityResumed(app: Context) {}
+        }
+        val service = Robolectric.buildService(PushService::class.java).get()
+        val message = RemoteMessage.Builder("sender").setMessageId("call-99")
+            .addData("exact-call", """{"id":"call-99","handle":"+15555550100"}""")
+            .build()
+        val delivery = worker.submit { service.onMessageReceived(message) }
+        delivery.get(5, TimeUnit.SECONDS)
+        assertEquals("call-99", deliveredId)
+        assertTrue("exact-call must not also fire generic push wake", Session.wakes.isEmpty())
     }
 }

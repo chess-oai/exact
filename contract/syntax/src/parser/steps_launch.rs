@@ -53,6 +53,7 @@ pub(super) fn launch_word(step: &Step) -> &'static str {
         Step::AnswerStream { .. } => "answer stream",
         Step::AnswerSource { .. } => "answer source",
         Step::HoldFetch { .. } => "hold fetch",
+        Step::HoldSource { .. } => "hold source",
         _ => "",
     }
 }
@@ -125,6 +126,9 @@ pub fn same_launch(a: &Step, b: &Step) -> bool {
     if let (Step::AnswerSource { source: x, .. }, Step::AnswerSource { source: y, .. }) = (a, b) {
         return x == y;
     }
+    if let (Step::HoldSource { source: x, .. }, Step::HoldSource { source: y, .. }) = (a, b) {
+        return x == y;
+    }
     if let (Some(x), Some(y)) = (secret_slot(a), secret_slot(b)) {
         return x == y;
     }
@@ -167,6 +171,8 @@ pub(super) fn prefer_key(name: &str) -> &str {
         "dynamic-range",
         "pointer",
         "hover",
+        "any-pointer",
+        "any-hover",
         "frozen",
         "visibility-state",
         "online",
@@ -232,6 +238,25 @@ test "canonical overrides"
         assert!(matches!(
             inherited.as_slice(),
             [Step::AnswerFetch { method: Some(method), .. }] if method == "POST"
+        ));
+    }
+
+    #[test]
+    fn launch_prefer_any_pointer_and_any_hover_deduplicate_near_spellings() {
+        let file = parse(
+            r#"prefer any-pointer "coarse fine"
+prefer any-hover hover
+
+test "override any-pointer"
+  prefer anyPointer fine
+  expect state ok == "ok"
+"#,
+        )
+        .unwrap();
+        let inherited: Vec<_> = inherited_launch(&file.launch, &file.tests[0].steps).collect();
+        assert!(matches!(
+            inherited.as_slice(),
+            [Step::Prefer { name, value, .. }] if name == "any-hover" && value == "hover"
         ));
     }
 }

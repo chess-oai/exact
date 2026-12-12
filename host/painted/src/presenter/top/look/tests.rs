@@ -3,7 +3,7 @@ use super::*;
 fn assert_text_bounds(layout: &Layout) {
     let texts = layout.texts();
     let painted = layout.items.iter().filter_map(|item| match item {
-        Item::Text(p, at, _, node) => Some((p, at, node)),
+        Item::Text(p, at, _, node, _) => Some((p, at, node)),
         _ => None,
     });
     for ((node, rect), (p, at, painted_node)) in texts.iter().zip(painted) {
@@ -166,7 +166,7 @@ fn rtl_surfaces_keep_each_projected_labels_direction() {
         let layout = Layout::of(&mut engine, &plan, id, &inputs);
         assert_text_bounds(&layout);
         for item in &layout.items {
-            let Item::Text(paragraph, _, _, _) = item else {
+            let Item::Text(paragraph, _, _, _, _) = item else {
                 continue;
             };
             for run in paragraph.layout_runs() {
@@ -275,7 +275,7 @@ fn truncated_rtl_surface_labels_fit_their_content_boxes() {
         );
         for (layout, is_alert) in [(&menu, false), (&alert, true)] {
             for item in &layout.items {
-                let Item::Text(p, at, _, node) = item else {
+                let Item::Text(p, at, _, node, _) = item else {
                     continue;
                 };
                 assert!(p
@@ -346,7 +346,7 @@ fn rtl_select_menu_keeps_labels_and_symbols_at_its_widened_start() {
     for item in &layout.items {
         match item {
             Item::Symbol(_, rect, _, _) => assert_eq!(rect.0 + rect.2, 288.),
-            Item::Text(p, at, _, node) => {
+            Item::Text(p, at, _, node, _) => {
                 let bounds = text_rect(p, *at);
                 let end = if *node == 1 { 288. } else { 252. };
                 assert!((bounds.0 + bounds.2 - end).abs() < 0.01);
@@ -421,8 +421,10 @@ fn material_surface_paragraphs_measure_with_one_bold_text_step() {
     let alert = Plan::Alert {
         font_family: None,
         title: Some("Headline".into()),
+        title_node: None,
         title_direction: Direction::Ltr,
         message: Some("Supporting text".into()),
+        message_nodes: Vec::new(),
         message_directions: vec![Direction::Ltr],
         rows: vec![row.clone()],
         cancellable: true,
@@ -469,7 +471,7 @@ fn material_surface_paragraphs_measure_with_one_bold_text_step() {
                 .items
                 .iter()
                 .filter_map(|item| {
-                    let Item::Text(p, _, _, _) = item else {
+                    let Item::Text(p, _, _, _, _) = item else {
                         return None;
                     };
                     Some(p.runs()[0].weight)
@@ -532,4 +534,96 @@ fn desktop_flyout_preserves_authored_symbol_direction() {
             ("checkmark", Direction::Ltr),
         ]
     );
+}
+
+#[test]
+fn narrow_desktop_menu_clips_ellipsis_off_the_submenu_chevron() {
+    let mut engine = crate::text::fixtures::engine();
+    let row = Row {
+        node: 1,
+        title: "Long submenu item label".into(),
+        menu_label: None,
+        subtitle: None,
+        direction: Direction::Ltr,
+        symbol: Some("settings".into()),
+        symbol_direction: Direction::Ltr,
+        destructive: false,
+        enabled: true,
+        cancel: false,
+        checked: false,
+        checkable: false,
+        opens: Some(super::super::shape::Opens {
+            target: exact_kernel::NodeKey {
+                index: 2,
+                generation: 1,
+            },
+            menu: true,
+        }),
+    };
+    let entries = [Entry::Item(row)];
+    for window_w in [80., 106.] {
+        let inputs = Inputs {
+            dark: false,
+            direction: Direction::Ltr,
+            contrast: None,
+            font_scale: 1.5,
+            bold_text: false,
+            window: (window_w, 300.),
+            room: 300.,
+        };
+        let layout = menu(&mut engine, &entries, None, &inputs, true);
+        let chevron_rect = layout
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Symbol(role, rect, _, _) if role == "forward-chevron" => Some(*rect),
+                _ => None,
+            })
+            .expect("submenu chevron");
+        let text_item = layout
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Text(_, _, _, 1, clip) => Some(*clip),
+                _ => None,
+            })
+            .expect("label item");
+        let clip = text_item.expect("narrow label must carry a clip rect");
+        assert!(
+            clip.2 == 0. || clip.0 + clip.2 <= chevron_rect.0 - 24. + 0.01,
+            "window={window_w}: label clip {clip:?} must stay clear of chevron {chevron_rect:?}"
+        );
+        let texts = layout.texts();
+        let rect = texts[0].1;
+        assert!(
+            rect.2 <= 0. || rect.0 + rect.2 <= chevron_rect.0 - 24. + 0.01,
+            "window={window_w}: text rect {rect:?} must not cross chevron {chevron_rect:?}"
+        );
+        // Painting with a long label must match painting with an empty label on the chevron region.
+        let paint = |layout: &Layout, engine: &mut TextEngine| {
+            let mut raster = crate::raster::Raster::transparent();
+            raster.begin(layout.size.0, layout.size.1, 1.);
+            layout.paint(&mut raster, engine, Feedback::default());
+            raster.finish().unwrap()
+        };
+        let mut blank_row = entries[0].clone();
+        if let Entry::Item(r) = &mut blank_row {
+            r.title.clear();
+        }
+        let blank = menu(&mut engine, &[blank_row], None, &inputs, true);
+        let pixels = paint(&layout, &mut engine);
+        let expected = paint(&blank, &mut engine);
+        let x0 = (chevron_rect.0.floor() as u32).min(pixels.width());
+        let x1 = ((chevron_rect.0 + chevron_rect.2).ceil() as u32).min(pixels.width());
+        for y in (chevron_rect.1.floor() as u32)..((chevron_rect.1 + chevron_rect.3).ceil() as u32)
+        {
+            for x in x0..x1 {
+                assert_eq!(
+                    pixels.pixel(x, y).unwrap(),
+                    expected.pixel(x, y).unwrap(),
+                    "window={window_w}: ellipsis overlapped chevron at ({x},{y})"
+                );
+            }
+        }
+    }
 }

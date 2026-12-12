@@ -104,23 +104,11 @@ pub(super) fn undeclared(checking: &Checking<'_>, out: &mut Vec<LowerError>) {
 /// Each value `body` assigns to one of `names`, through `if`, `match` and a
 /// call's `then`.
 fn assigned(body: &[Stmt], names: &BTreeSet<String>, out: &mut BTreeSet<*const Expr>) {
-    for st in body {
-        match st {
-            Stmt::Assign { target, expr, .. } if names.contains(target) => {
+    for st in Stmt::walk(body) {
+        if let Stmt::Assign { target, expr, .. } = st {
+            if names.contains(target) {
                 out.insert(expr as *const Expr);
             }
-            Stmt::If {
-                then, otherwise, ..
-            } => {
-                assigned(then, names, out);
-                assigned(otherwise, names, out);
-            }
-            Stmt::Match { some, none, .. } => {
-                assigned(&some.1, names, out);
-                assigned(none, names, out);
-            }
-            Stmt::Call { body, .. } => assigned(body, names, out),
-            _ => {}
         }
     }
 }

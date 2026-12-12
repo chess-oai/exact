@@ -77,33 +77,44 @@ export function packageServices() {
 }
 
 export function packageFiles(fileStore) {
-  // A 2D canvas that draws a written file decodes it again (canvas2d-glue.js `fileChanged`).
-  const fileChanged = path => globalThis.exact?.canvas2dHost?.fileChanged?.(path);
+  // Mounted 2D canvases (`canvas2d-glue.js`) and `app:/` media/images (`picker-glue.js`) reload replaced files.
+  const fileChanged = path => {
+    globalThis.exact?.canvas2dHost?.fileChanged?.(path);
+    return globalThis.exact?.appFileChanged?.(path);
+  };
   return {
     // A file's first write makes its directory, as a recorder's writer needs it.
     write: (path, bytes) => fileStore("fs.write", path).then(async s => {
       await s.mkdir(path.slice(0, path.lastIndexOf("/")));
       const result = await s.writeFile(path, bytes);
-      fileChanged(path);
+      await fileChanged(path);
       return result;
     }),
-    append: (path, bytes) => fileStore("fs.write", path).then(s => s.appendFile(path, bytes)),
+    append: (path, bytes) => fileStore("fs.write", path).then(async s => {
+      const result = await s.appendFile(path, bytes);
+      await fileChanged(path);
+      return result;
+    }),
     read: path => fileStore("fs.read", path).then(s => s.readFile(path)),
     // A directory a handle fills (LLP 1133.012 D12 item 7): emptied, made, and listed.
-    remove: path => fileStore("fs.write", path).then(s => s.rm(path)),
+    remove: path => fileStore("fs.write", path).then(async s => {
+      const result = await s.rm(path);
+      await fileChanged(path);
+      return result;
+    }),
     mkdir: path => fileStore("fs.write", path).then(s => s.mkdir(path)),
     // A Blob made the file's entry by reference, as a picked file is (LLP 1133.008.000 D2): the page reads none of it.
     // `refusal` is asked inside the store's transaction, and what it returns stops the write.
     put: (path, blob, refusal) => fileStore("fs.write", path).then(async s => {
       await s.mkdir(path.slice(0, path.lastIndexOf("/")));
       const result = await s.putBlob(path, blob, refusal);
-      fileChanged(path);
+      await fileChanged(path);
       return result;
     }),
     putAll: (entries, refusal) => fileStore("fs.write", ...entries.map(e => e.path)).then(async s => {
       await Promise.all([...new Set(entries.map(e => e.path.slice(0, e.path.lastIndexOf("/"))))].map(path => s.mkdir(path)));
       const result = await s.putBlobs(entries, refusal);
-      for (const { path } of entries) fileChanged(path);
+      await Promise.all(entries.map(({ path }) => fileChanged(path)));
       return result;
     }),
     list: path => fileStore("fs.read", path).then(s => s.readdir(path)).catch(error => {

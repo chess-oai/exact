@@ -116,14 +116,17 @@ impl Layout {
     fn pending_resource(&self, i: usize) -> usize {
         self.slots + self.derives + self.resources + i
     }
-    fn pending_mutation(&self, i: usize) -> usize {
+    fn current_resource(&self, i: usize) -> usize {
         self.slots + self.derives + 2 * self.resources + i
     }
+    fn pending_mutation(&self, i: usize) -> usize {
+        self.slots + self.derives + 3 * self.resources + i
+    }
     fn failed_resource(&self, i: usize) -> usize {
-        self.slots + self.derives + 2 * self.resources + self.mutations + i
+        self.slots + self.derives + 3 * self.resources + self.mutations + i
     }
     fn clock(&self) -> usize {
-        self.slots + self.derives + 3 * self.resources + self.mutations
+        self.slots + self.derives + 4 * self.resources + self.mutations
     }
     fn width(&self) -> usize {
         self.clock() + 1
@@ -148,6 +151,8 @@ pub struct Reads {
     pub(crate) positions: u64,
     /// Whether any row slot is among `bits`.
     pub(crate) row_slots: bool,
+    /// Whether any arm-owned resource or mutation is read.
+    pub(crate) owned_reads: bool,
     /// Reads a parameter or has an effect: never skipped.
     pub(crate) opaque: bool,
 }
@@ -155,7 +160,16 @@ pub struct Reads {
 impl Reads {
     /// Reads no input, frame, row slot or parameter: the same value always.
     pub(crate) fn is_constant(&self) -> bool {
-        !self.opaque && !self.row_slots && self.frames == 0 && self.bits.is_empty()
+        !self.opaque
+            && !self.row_slots
+            && !self.owned_reads
+            && self.frames == 0
+            && self.bits.is_empty()
+    }
+
+    /// Fold another read set at the same frame depth into `self`.
+    pub(crate) fn merge(&mut self, other: &Reads) {
+        self.union(other, 0);
     }
 
     fn union(&mut self, other: &Reads, shift: u32) {
@@ -171,6 +185,7 @@ impl Reads {
         self.frames |= frames;
         self.positions |= out_of(other.positions, shift);
         self.row_slots |= other.row_slots;
+        self.owned_reads |= other.owned_reads;
         self.opaque |= other.opaque;
     }
     /// Reads nothing that can change: the value it had at creation stands.
@@ -283,8 +298,18 @@ pub struct Deps {
     pub(crate) regions: ReadsTable,
     /// Each derive's body.
     pub(crate) derives: Vec<Reads>,
-    /// Each resource's arguments together.
+    /// Each resource's arguments together. For a keyed resource family
+    /// (`r.each.len != 0`), parameter 0 is the element itself, so only its
+    /// non-element inputs are tracked here.
     pub(crate) resource_args: Vec<Reads>,
+    /// Each keyed resource family's `list` and `key` expressions together
+    /// (excluding parameter 0 in `key`, which is the element of `list`).
+    pub(crate) resource_each: Vec<Reads>,
+    /// Each resource's `when` gate expression.
+    pub(crate) resource_gate: Vec<Reads>,
+    /// Per-argument non-element reads for each keyed resource family
+    /// (`r.each.len != 0`), in evaluation order (empty for non-family resources).
+    pub(crate) resource_family_args: Vec<Vec<Reads>>,
     /// Whether any body above, or a resource's `when`, list or key, reads the
     /// clock.
     pub(crate) reads_clock: bool,
@@ -301,6 +326,8 @@ pub enum Input {
     Resource(usize),
     /// A resource's pending flag.
     PendingResource(usize),
+    /// A resource's current flag.
+    CurrentResource(usize),
     /// A mutation's pending flag and failure state.
     PendingMutation(usize),
     /// A resource's failure state.
@@ -340,9 +367,10 @@ impl Deps {
         };
         let mut derive_reads = Vec::with_capacity(plan.derives.len());
         for d in &plan.derives {
-            derive_reads.push(scan(plan, layout, d.body, d.owner, &derive_reads));
+            derive_reads.push(scan(plan, layout, d.body, d.owner, &derive_reads, false));
         }
-        let scan = |code: Code, arm| scan(plan, layout, code, arm, &derive_reads);
+        let scan_root = |code: Code, arm| scan(plan, layout, code, arm, &derive_reads, false);
+        let scan_member = |code: Code| scan(plan, layout, code, None, &derive_reads, true);
         let mut binding_arms = vec![None; plan.bindings.len()];
         let mut surface_arms = vec![None; plan.surface_args.len()];
         for node in plan.nodes.iter() {
@@ -365,30 +393,54 @@ impl Deps {
                 binding_arms[b.0 as usize] = plan.node(media.node).arm;
             }
         }
+        let mut resource_args = Vec::with_capacity(plan.resources.len());
+        let mut resource_family_args = Vec::with_capacity(plan.resources.len());
+        for r in &plan.resources {
+            let mut reads = Reads::default();
+            let member = r.each.len != 0;
+            let mut per_arg = if member {
+                Vec::with_capacity(r.args.len as usize)
+            } else {
+                Vec::new()
+            };
+            for a in r.args.iter() {
+                let code = plan.arg(a).expr;
+                let part = if member {
+                    let scanned = scan_member(code);
+                    per_arg.push(scanned.clone());
+                    scanned
+                } else {
+                    scan_root(code, None)
+                };
+                reads.union(&part, 0);
+            }
+            resource_args.push(reads);
+            resource_family_args.push(per_arg);
+        }
         let mut deps = Deps {
             layout: Some(layout),
             bindings: plan
                 .bindings
                 .iter()
                 .zip(binding_arms)
-                .map(|(b, arm)| scan(b.expr, arm))
+                .map(|(b, arm)| scan_root(b.expr, arm))
                 .collect(),
             surface_args: plan
                 .surface_args
                 .iter()
                 .zip(surface_arms)
-                .map(|(a, arm)| scan(a.expr, arm))
+                .map(|(a, arm)| scan_root(a.expr, arm))
                 .collect(),
             nodes: ReadsTable::default(),
             subjects: plan
                 .regions
                 .iter()
-                .map(|r| scan(r.subject, r.arm))
+                .map(|r| scan_root(r.subject, r.arm))
                 .collect(),
             keys: plan
                 .regions
                 .iter()
-                .map(|r| scan(r.key, r.arms.iter().next()))
+                .map(|r| scan_root(r.key, r.arms.iter().next()))
                 .collect(),
             index_keys: plan
                 .regions
@@ -398,17 +450,31 @@ impl Deps {
             bodies: ReadsTable::default(),
             regions: ReadsTable::default(),
             derives: derive_reads.clone(),
-            resource_args: plan
+            resource_args,
+            resource_each: plan
                 .resources
                 .iter()
                 .map(|r| {
                     let mut reads = Reads::default();
-                    for a in r.args.iter() {
-                        reads.union(&scan(plan.arg(a).expr, None), 0);
+                    if let Some((list, key)) = plan.resource_each(r) {
+                        reads.union(&scan_root(list, None), 0);
+                        reads.union(&scan_member(key), 0);
                     }
                     reads
                 })
                 .collect(),
+            resource_gate: plan
+                .resources
+                .iter()
+                .map(|r| {
+                    let mut reads = Reads::default();
+                    for g in r.gate.iter() {
+                        reads.union(&scan_root(plan.arg(g).expr, None), 0);
+                    }
+                    reads
+                })
+                .collect(),
+            resource_family_args,
             reads_clock: false,
         };
         deps.reads_clock = [
@@ -421,14 +487,9 @@ impl Deps {
         .flat_map(|table| &table.reads)
         .chain(&deps.derives)
         .chain(&deps.resource_args)
-        .any(|reads| reads.bits.get(layout.clock()))
-            // A resource's `when`, list and key settle at every commit too;
-            // the compiler refuses the clock only in a task's.
-            || plan
-                .resources
-                .iter()
-                .flat_map(|r| r.gate.iter().chain(r.each.iter()))
-                .any(|a| scan(plan.arg(a).expr, None).bits.get(layout.clock()));
+        .chain(&deps.resource_each)
+        .chain(&deps.resource_gate)
+        .any(|reads| reads.bits.get(layout.clock()));
         // Post-order over the site tree without recursing to the plan's depth;
         // the sites' reads are tabled once every one is known.
         let mut nodes = vec![Reads::default(); plan.nodes.len()];
@@ -495,6 +556,57 @@ impl Deps {
         deps
     }
 
+    /// Record one executed VM instruction's input reads into `reads`.
+    ///
+    /// Used when evaluating a keyed resource family's `list` and `key`
+    /// expressions so untaken branches do not create spurious dependencies.
+    pub(crate) fn record_observed(
+        &self,
+        plan: &Plan,
+        reads: &mut Reads,
+        ins: &vm::Instruction,
+        allow_param0: bool,
+    ) {
+        let layout = self.layout.expect("built from a plan");
+        let index = ins.args[0] as usize;
+        match ins.op {
+            Opcode::LoadSlot => {
+                reads.bits.set(index);
+                reads.row_slots |= plan.slots.get(index).is_none_or(|s| s.owner.is_some());
+            }
+            Opcode::LoadDerive => {
+                // Unsettled derives run inline under the same observer; only
+                // settled derives live in `Progress::derives`.
+                if plan.unsettled_body(index as u32).is_none() {
+                    reads.bits.set(layout.derive(index));
+                }
+            }
+            Opcode::LoadResource => reads.bits.set(layout.resource(index)),
+            Opcode::PendingResource => reads.bits.set(layout.pending_resource(index)),
+            Opcode::CurrentResource => reads.bits.set(layout.current_resource(index)),
+            Opcode::PendingMutation | Opcode::FailedMutation | Opcode::FailureMutation => {
+                reads.bits.set(layout.pending_mutation(index));
+            }
+            Opcode::FailedResource | Opcode::FailureResource => {
+                reads.bits.set(layout.failed_resource(index));
+            }
+            Opcode::Call if Stdlib::from_wire(index as u8) == Some(Stdlib::PerformanceNow) => {
+                reads.bits.set(layout.clock());
+            }
+            Opcode::Call if is_opaque_stdlib(index as u8) => reads.opaque = true,
+            Opcode::LoadItem | Opcode::LoadBound | Opcode::LoadIndex => {
+                reads.frames |= 1 << index.min(63);
+            }
+            Opcode::LoadParam if allow_param0 && index == 0 => {}
+            Opcode::LoadParam
+            | Opcode::StoreSlot
+            | Opcode::Command
+            | Opcode::Send
+            | Opcode::Refresh => reads.opaque = true,
+            _ => {}
+        }
+    }
+
     /// What one code body reads, as the table's rows are scanned.
     pub(crate) fn reads_of(&self, plan: &Plan, code: Code) -> Reads {
         scan(
@@ -503,6 +615,7 @@ impl Deps {
             code,
             None,
             &self.derives,
+            false,
         )
     }
 
@@ -514,14 +627,19 @@ impl Deps {
             .set_indices()
             .take_while(move |i| *i < l.width())
             .map(move |i| {
-                let (d, r, m) = (l.derive(0), l.resource(0), l.pending_resource(0));
-                let (pm, clock) = (l.pending_mutation(0), l.clock());
-                let failed = l.failed_resource(0);
+                let (d, r, pr, cr) = (
+                    l.derive(0),
+                    l.resource(0),
+                    l.pending_resource(0),
+                    l.current_resource(0),
+                );
+                let (pm, failed, clock) = (l.pending_mutation(0), l.failed_resource(0), l.clock());
                 match i {
                     _ if i < d => Input::Slot(i),
                     _ if i < r => Input::Derive(i - d),
-                    _ if i < m => Input::Resource(i - r),
-                    _ if i < pm => Input::PendingResource(i - m),
+                    _ if i < pr => Input::Resource(i - r),
+                    _ if i < cr => Input::PendingResource(i - pr),
+                    _ if i < pm => Input::CurrentResource(i - cr),
                     _ if i < failed => Input::PendingMutation(i - pm),
                     _ if i < clock => Input::FailedResource(i - failed),
                     _ => Input::Clock,
@@ -534,6 +652,7 @@ impl Deps {
         let layout = self.layout.expect("built from a plan");
         bits.set(layout.resource(i));
         bits.set(layout.pending_resource(i));
+        bits.set(layout.current_resource(i));
         bits.set(layout.failed_resource(i));
     }
 
@@ -563,13 +682,14 @@ impl Deps {
             }
         }
         for (i, (old, new)) in seen.resources.iter().zip(env.resources).enumerate() {
-            let same = match (old, new) {
-                (Some(a), Some(b)) => Held::same(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            if !same {
-                bits.set(layout.resource(i));
+            if old.is_some() != new.is_some() {
+                // `pending`/`current`/`failed` trap `Pending` while a resource
+                // has no value, so presence transitions affect flag readers too.
+                self.mark_resource(&mut bits, i);
+            } else if let (Some(a), Some(b)) = (old, new) {
+                if !Held::same(a, b) {
+                    bits.set(layout.resource(i));
+                }
             }
         }
         for (i, (old, new)) in seen
@@ -582,8 +702,8 @@ impl Deps {
                 bits.set(layout.pending_resource(i));
             }
         }
-        // `current(x)` reads the pending input too (LLP 1161.001): its flag
-        // can turn without the value or the pending flag moving.
+        // `current(x)` tracks its own flag bit (LLP 1161.001), independent of
+        // the resource's value and `pending(x)`.
         for (i, (old, new)) in seen
             .current_resources
             .iter()
@@ -591,7 +711,7 @@ impl Deps {
             .enumerate()
         {
             if old != new {
-                bits.set(layout.pending_resource(i));
+                bits.set(layout.current_resource(i));
             }
         }
         // A child's sends have rows after the declared ones, whose readers
@@ -631,112 +751,154 @@ fn is_index_key(plan: &Plan, code: Code, arm: Option<exact_plan::ArmsId>) -> boo
         && code.next().is_none()
 }
 
+fn is_opaque_stdlib(wire: u8) -> bool {
+    matches!(
+        Stdlib::from_wire(wire),
+        Some(
+            Stdlib::SharedFiles
+                | Stdlib::ShareId
+                | Stdlib::Open
+                | Stdlib::Push
+                | Stdlib::Replace
+                | Stdlib::Back
+                | Stdlib::Select
+                | Stdlib::Go
+        )
+    )
+}
+
 fn scan(
     plan: &Plan,
     layout: Layout,
     code: Code,
     arm: Option<exact_plan::ArmsId>,
     rows: &[Reads],
+    allow_param0: bool,
 ) -> Reads {
     let mut reads = Reads::default();
-    let mut code = vm::instructions(plan.code(code)).peekable();
-    while let Some(instruction) = code.next() {
-        let Ok(i) = instruction else {
-            reads.opaque = true;
-            return reads;
-        };
-        let index = i.args[0] as usize;
-        match i.op {
-            Opcode::LoadSlot => {
-                reads.bits.set(index);
-                reads.row_slots |= plan.slots.get(index).is_none_or(|s| s.owner.is_some());
-            }
-            Opcode::LoadDerive => match plan.unsettled_body(index as u32) {
-                None => reads.bits.set(layout.derive(index)),
-                Some(row) => {
-                    let Some(body) = rows.get(index) else {
-                        reads.opaque = true;
-                        continue;
-                    };
-                    let mut body = body.clone();
-                    match plan.frame_cut(arm, row.owner) {
-                        Some(cut) => {
-                            let shift = |mask: u64| {
-                                if cut < 64 {
-                                    (mask << cut)
-                                        | if cut > 0 && mask >> (64 - cut) != 0 {
-                                            1 << 63
-                                        } else {
-                                            0
-                                        }
-                                } else if mask == 0 {
-                                    0
-                                } else {
-                                    1 << 63
+    let mut bodies = vec![plan.code(code)];
+    let mut seen_fns = std::collections::BTreeSet::new();
+    while let Some(bytes) = bodies.pop() {
+        let mut code = vm::instructions(bytes).peekable();
+        while let Some(instruction) = code.next() {
+            let Ok(i) = instruction else {
+                reads.opaque = true;
+                return reads;
+            };
+            let index = i.args[0] as usize;
+            match i.op {
+                Opcode::LoadSlot => {
+                    reads.bits.set(index);
+                    reads.row_slots |= plan.slots.get(index).is_none_or(|s| s.owner.is_some());
+                }
+                Opcode::LoadDerive => match plan.unsettled_body(index as u32) {
+                    None => reads.bits.set(layout.derive(index)),
+                    Some(row) => {
+                        let Some(body) = rows.get(index) else {
+                            reads.opaque = true;
+                            continue;
+                        };
+                        let mut body = body.clone();
+                        match plan.frame_cut(arm, row.owner) {
+                            Some(cut) => {
+                                let shift = |mask: u64| {
+                                    if cut < 64 {
+                                        (mask << cut)
+                                            | if cut > 0 && mask >> (64 - cut) != 0 {
+                                                1 << 63
+                                            } else {
+                                                0
+                                            }
+                                    } else if mask == 0 {
+                                        0
+                                    } else {
+                                        1 << 63
+                                    }
+                                };
+                                body.frames = shift(body.frames);
+                                body.positions = shift(body.positions);
+                                if cut != 0 {
+                                    body.fields = 0;
                                 }
-                            };
-                            body.frames = shift(body.frames);
-                            body.positions = shift(body.positions);
-                            if cut != 0 {
-                                body.fields = 0;
+                            }
+                            None => {
+                                body.opaque = true;
+                                body.frames = !0;
                             }
                         }
-                        None => {
-                            body.opaque = true;
-                            body.frames = !0;
-                        }
+                        reads.union(&body, 0);
                     }
-                    reads.union(&body, 0);
-                }
-            },
-            Opcode::LoadResource => reads.bits.set(layout.resource(index)),
-            Opcode::PendingResource | Opcode::CurrentResource => {
-                // Known only once the resource settled, like its value.
-                reads.bits.set(layout.resource(index));
-                reads.bits.set(layout.pending_resource(index));
-            }
-            Opcode::PendingMutation | Opcode::FailedMutation | Opcode::FailureMutation => {
-                reads.bits.set(layout.pending_mutation(index))
-            }
-            Opcode::FailedResource | Opcode::FailureResource => {
-                reads.bits.set(layout.resource(index));
-                reads.bits.set(layout.failed_resource(index));
-            }
-            Opcode::Call if Stdlib::from_wire(index as u8) == Some(Stdlib::PerformanceNow) => {
-                reads.bits.set(layout.clock())
-            }
-            // A share's files and acknowledged share id arrive after the location
-            // (LLP 1133.024 D3): no input the scan sees changes with them.
-            Opcode::Call
-                if matches!(
-                    Stdlib::from_wire(index as u8),
-                    Some(Stdlib::SharedFiles | Stdlib::ShareId)
-                ) =>
-            {
-                reads.opaque = true
-            }
-            Opcode::LoadItem | Opcode::LoadBound | Opcode::LoadIndex => {
-                reads.frames |= 1 << index.min(63);
-                if i.op == Opcode::LoadIndex {
-                    reads.positions |= 1 << index.min(63);
-                }
-                if index == 0 {
-                    // One field of the innermost frame's value, or all of it
-                    // (its position, LLP 1062 D8, counts as all of it).
-                    reads.fields |= match code.peek() {
-                        Some(Ok(next)) if i.op != Opcode::LoadIndex && next.op == Opcode::Field => {
-                            1 << next.args[0].min(63)
+                },
+                Opcode::CallFn => {
+                    if index < plan.fn_count() {
+                        if seen_fns.insert(index) {
+                            let row = plan.fn_row(exact_plan::FnsId(index as u32));
+                            bodies.push(plan.shared(row.body));
                         }
-                        _ => !0,
-                    };
+                    } else {
+                        reads.opaque = true;
+                    }
                 }
+                Opcode::LoadResource => {
+                    reads.bits.set(layout.resource(index));
+                    reads.owned_reads |=
+                        plan.resources.get(index).is_some_and(|r| r.owner.is_some());
+                }
+                Opcode::PendingResource => {
+                    reads.bits.set(layout.pending_resource(index));
+                    reads.owned_reads |=
+                        plan.resources.get(index).is_some_and(|r| r.owner.is_some());
+                }
+                Opcode::CurrentResource => {
+                    reads.bits.set(layout.current_resource(index));
+                    reads.owned_reads |=
+                        plan.resources.get(index).is_some_and(|r| r.owner.is_some());
+                }
+                Opcode::PendingMutation | Opcode::FailedMutation | Opcode::FailureMutation => {
+                    reads.bits.set(layout.pending_mutation(index));
+                    reads.owned_reads |=
+                        plan.mutations.get(index).is_some_and(|m| m.owner.is_some());
+                }
+                Opcode::FailedResource | Opcode::FailureResource => {
+                    reads.bits.set(layout.failed_resource(index));
+                    reads.owned_reads |=
+                        plan.resources.get(index).is_some_and(|r| r.owner.is_some());
+                }
+                Opcode::Call if Stdlib::from_wire(index as u8) == Some(Stdlib::PerformanceNow) => {
+                    reads.bits.set(layout.clock())
+                }
+                // A share's files and acknowledged share id arrive after the location
+                // (LLP 1133.024 D3): no input the scan sees changes with them.
+                // Router transition verbs can record a journal refusal during
+                // evaluation (`RouterContext::refuse_once`), so skipping them would
+                // drop journal entries that full evaluation records.
+                Opcode::Call if is_opaque_stdlib(index as u8) => reads.opaque = true,
+                Opcode::LoadItem | Opcode::LoadBound | Opcode::LoadIndex => {
+                    reads.frames |= 1 << index.min(63);
+                    if i.op == Opcode::LoadIndex {
+                        reads.positions |= 1 << index.min(63);
+                    }
+                    if index == 0 {
+                        // One field of the innermost frame's value, or all of it
+                        // (its position, LLP 1062 D8, counts as all of it).
+                        reads.fields |= match code.peek() {
+                            Some(Ok(next))
+                                if i.op != Opcode::LoadIndex && next.op == Opcode::Field =>
+                            {
+                                1 << next.args[0].min(63)
+                            }
+                            _ => !0,
+                        };
+                    }
+                }
+                Opcode::LoadParam if allow_param0 && index == 0 => {}
+                Opcode::LoadParam
+                | Opcode::StoreSlot
+                | Opcode::Command
+                | Opcode::Send
+                | Opcode::Refresh => reads.opaque = true,
+                _ => {}
             }
-            Opcode::LoadParam
-            | Opcode::StoreSlot
-            | Opcode::Command
-            | Opcode::Send
-            | Opcode::Refresh => reads.opaque = true,
-            _ => {}
         }
     }
     reads
@@ -830,7 +992,7 @@ mod tests {
         };
         let mut reads = Reads::default();
         assert_eq!(deps.inputs(&reads).next(), None);
-        for bit in [191, 140, 128, 63, 137, 129, 64, 135, 65, 132] {
+        for bit in [191, 143, 140, 128, 63, 138, 135, 129, 64, 132, 65] {
             reads.bits.set(bit);
         }
         assert_eq!(
@@ -842,6 +1004,7 @@ mod tests {
                 Input::Derive(63),
                 Input::Resource(0),
                 Input::PendingResource(0),
+                Input::CurrentResource(0),
                 Input::PendingMutation(0),
                 Input::FailedResource(0),
                 Input::Clock,
@@ -919,5 +1082,194 @@ mod tests {
             ..Reads::default()
         }
         .reads_position());
+    }
+
+    #[test]
+    fn keyed_family_deps_exclude_item_param_and_keep_shared_and_higher_param_reads() {
+        let plan = contract::compile(
+            r#"component App
+  state prefix = "p"
+  state gateOn = true
+  state tag = "v1"
+  derive shown = [1, 2, 3]
+  resource files = mediaPath(i, tag) for i in shown key=`${prefix}:${i}` as shape string
+  resource gated = one(tag) when gateOn as shape string
+  view
+    text "ok"
+"#,
+        )
+        .unwrap();
+        let sites = crate::instance::SiteIndex::new(&plan);
+        let deps = sites.deps();
+        let each = &deps.resource_each[0];
+        let args = &deps.resource_args[0];
+        let gate = &deps.resource_gate[1];
+        assert!(!each.opaque, "key LoadParam(0) must not make each opaque");
+        assert!(!args.opaque, "args LoadParam(0) must not make args opaque");
+        assert!(!gate.opaque, "gate reads only slot");
+        let each_inputs: Vec<_> = deps.inputs(each).collect();
+        let args_inputs: Vec<_> = deps.inputs(args).collect();
+        let gate_inputs: Vec<_> = deps.inputs(gate).collect();
+        assert_eq!(each_inputs, [Input::Slot(0), Input::Derive(0)]);
+        assert_eq!(args_inputs, [Input::Slot(2)]);
+        assert_eq!(gate_inputs, [Input::Slot(1)]);
+
+        // Parameter 1 in a member expression still marks reads opaque.
+        let mut b = exact_plan::builder::PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+        let string = b.primitive(exact_plan::TypeKind::String);
+        let list_ty = b.list(string);
+        let mut p1 = exact_plan::asm::Asm::new();
+        p1.load_param(1);
+        let p1 = b.code(p1);
+        let mut list_code = exact_plan::asm::Asm::new();
+        list_code.load_param(0);
+        let list_code = b.code(list_code);
+        let mut key_code = exact_plan::asm::Asm::new();
+        key_code.load_param(0);
+        let key_code = b.code(key_code);
+        let res = b.resource("f", "src", &[p1], list_ty, None);
+        b.set_resource_each(res, list_code, key_code);
+        b.node(
+            exact_kernel::NodeType::View as u8,
+            None,
+            None,
+            0,
+            &[],
+            &[],
+            None,
+        );
+        let plan2 = b.finish().unwrap();
+        let sites2 = crate::instance::SiteIndex::new(&plan2);
+        assert!(
+            sites2.deps().resource_args[0].opaque,
+            "LoadParam(1) is opaque"
+        );
+        assert!(
+            sites2.deps().resource_each[0].opaque,
+            "LoadParam(0) in list is opaque"
+        );
+
+        // Item-dependent branching in keyed-family arguments and router verbs.
+        let plan3 = contract::compile(
+            r#"routes nav
+  home "/"
+  page_a "/a"
+
+component App
+  state flag = true
+  resource late = get_late() as shape string
+  resource direct = src(i, late) for i in [0, 1] key=i as shape string
+  resource shared_branch = src(i, flag ? late : "x") for i in [0, 1] key=i as shape string
+  resource item_branch = src(i, i == 0 ? late : "x") for i in [0, 1] key=i as shape string
+  resource routed = routed_src(p, depth(push(nav, p))) for p in ["/a"] key=p as shape string
+  view
+    text "ok"
+"#,
+        )
+        .unwrap();
+        let sites3 = crate::instance::SiteIndex::new(&plan3);
+        let deps3 = sites3.deps();
+        assert!(deps3.resource_family_args[0].is_empty());
+        assert_eq!(deps3.resource_family_args[1].len(), 2);
+        assert!(
+            deps3.resource_family_args[1][0].is_constant(),
+            "element-only arg reads no shared inputs"
+        );
+        assert_eq!(
+            deps3
+                .inputs(&deps3.resource_family_args[1][1])
+                .collect::<Vec<_>>(),
+            [Input::Resource(0)],
+            "shared arg reads only the declared resource"
+        );
+        assert!(
+            deps3.resource_args[4].opaque,
+            "router transition verb in keyed-family arg must be opaque"
+        );
+    }
+
+    #[test]
+    fn resource_flags_ignore_value_changes_but_invalidate_on_presence_transitions() {
+        let plan = contract::compile(
+            r#"component App
+  resource item = load() as shape string
+  derive p = pending(item)
+  derive c = current(item)
+  derive f = failed(item)
+  derive v = item
+  view
+    text `${p}:${c}:${f}:${v}`
+"#,
+        )
+        .unwrap();
+        let sites = crate::instance::SiteIndex::new(&plan);
+        let deps = sites.deps();
+        let strings = crate::vm::intern(&plan);
+        fn mk_env<'a>(
+            plan: &'a Plan,
+            strings: &'a crate::vm::Strings,
+            val: &'a [Option<Held>],
+            pending: &'a [bool],
+            current: &'a [bool],
+        ) -> Env<'a> {
+            Env {
+                plan,
+                strings,
+                router: None,
+                traversal: None,
+                lists: None,
+                format: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                fold_accents: None,
+                geometry: None,
+                slots: &[],
+                derives: &[],
+                resources: val.into(),
+                params: &[],
+                frames: &[],
+                now_ms: 0.0,
+                pending_resources: pending.into(),
+                current_resources: current.into(),
+                failed_resources: (&[None][..]).into(),
+                failed_why: (&[None][..]).into(),
+                pending_mutations: &[],
+                failed_mutations: &[],
+                store_dependent_derives: &[],
+                store_dependent_resources: (&[false][..]).into(),
+                child_derives: None,
+            }
+        }
+        let v1 = [Some(Held::new(Value::str("a")))];
+        let v2 = [Some(Held::new(Value::str("b")))];
+        let absent: [Option<Held>; 1] = [None];
+        let false_flag = [false];
+
+        // Some("a") -> Some("b") with unchanged flags invalidates only value readers.
+        let seen_some = Seen::of(&mk_env(&plan, &strings, &v1, &false_flag, &false_flag));
+        let changed_val = deps.changed(
+            &seen_some,
+            &mk_env(&plan, &strings, &v2, &false_flag, &false_flag),
+        );
+        assert!(!changed_val.intersects(&deps.derives[0].bits), "pending");
+        assert!(!changed_val.intersects(&deps.derives[1].bits), "current");
+        assert!(!changed_val.intersects(&deps.derives[2].bits), "failed");
+        assert!(changed_val.intersects(&deps.derives[3].bits), "value");
+
+        // None -> Some("a") and Some("a") -> None flip Pending trap state for all flags.
+        let seen_none = Seen::of(&mk_env(&plan, &strings, &absent, &false_flag, &false_flag));
+        let appeared = deps.changed(
+            &seen_none,
+            &mk_env(&plan, &strings, &v1, &false_flag, &false_flag),
+        );
+        let vanished = deps.changed(
+            &seen_some,
+            &mk_env(&plan, &strings, &absent, &false_flag, &false_flag),
+        );
+        for bits in [appeared, vanished] {
+            assert!(bits.intersects(&deps.derives[0].bits), "pending presence");
+            assert!(bits.intersects(&deps.derives[1].bits), "current presence");
+            assert!(bits.intersects(&deps.derives[2].bits), "failed presence");
+            assert!(bits.intersects(&deps.derives[3].bits), "value presence");
+        }
     }
 }

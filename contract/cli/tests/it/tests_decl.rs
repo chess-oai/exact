@@ -27,6 +27,7 @@ fn a_test_answers_a_pending_presence_prompt() {
 
 mod drag;
 mod fetch;
+mod open;
 mod state;
 
 #[test]

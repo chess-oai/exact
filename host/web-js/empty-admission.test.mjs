@@ -73,13 +73,20 @@ export const answer: Answer = ${usesFetch ? `async () => {
       ['isLocalNetwork', ['192.168.1.1']], ['isCloudMetadata', ['169.254.169.254']],
     ]) expect(stub[name](...args), name).toEqual(parser[name](...args));
     for (const name of ['createGrantSet', 'scopedGrantSet', 'unionGrantSets']) expect(stub[name](empty, 'app.ts'), name).toEqual(empty);
-    // A grant brings the parser back.
+    // A grant brings the parser back, while `faults.js` stays dropped from the production build.
     app('net.fetch https://api.example');
-    const granted = build(resolve(dir, 'granted'), ['--production']);
+    const grantedOut = resolve(dir, 'granted');
+    const granted = build(grantedOut, ['--production']);
     expect(granted.admission).toContain('function validateGrantSet');
     expect(granted.entry).toContain(PARSER);
     expect(granted.entry).toContain(REQUESTS);
-    expect(existsSync(resolve(dir, 'granted/.gen/ts-fetch-refused.js'))).toBe(false);
+    expect(granted.entry).not.toContain(FAULTS);
+    expect(Object.keys(JSON.parse(readFileSync(resolve(grantedOut, '.gen/modules.json'), 'utf8')))).not.toContain('faults.js');
+    expect(Object.values(JSON.parse(readFileSync(resolve(grantedOut, '.gen/module-bytes.json'), 'utf8'))).flatMap(Object.keys)).not.toContain('faults.js');
+    for (const file of readdirSync(grantedOut).filter(name => name.endsWith('.js'))) {
+      expect(readFileSync(resolve(grantedOut, file), 'utf8'), file).not.toContain(FAULTS);
+    }
+    expect(existsSync(resolve(grantedOut, '.gen/ts-fetch-refused.js'))).toBe(false);
     if (!usesFetch) return;
     let ungranted = 0;
     server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
@@ -114,7 +121,7 @@ test('a page has the stream reader only where a module spells exactStream, and r
     const build = (out, args) => {
       const result = spawnSync(process.execPath, ['host/web-js/build.mjs', 'stream-names', '--out', out, '--render', 'none', ...args], { cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8' });
       expect(result.status, result.stdout + result.stderr).toBe(0);
-      return { out, entry: readFileSync(resolve(out, builtFile(out, 'app.js')), 'utf8'), reader: readdirSync(out).some(f => f.startsWith('ts-stream-')) };
+      return { out, entry: readFileSync(resolve(out, builtFile(out, 'app.js')), 'utf8'), css: readFileSync(resolve(out, builtFile(out, 'style.css')), 'utf8'), reader: readdirSync(out).some(f => f.startsWith('ts-stream-')) };
     };
     // What the page built in `out` says, at its own origin.
     const said = async ({ out }) => {
@@ -132,9 +139,12 @@ test('a page has the stream reader only where a module spells exactStream, and r
     };
     // No grant admits the URL.
     const url = JSON.stringify('http://127.0.0.1:1/events');
-    // A name made at run time.
-    writeFileSync(resolve(dir, 'app.ts'), `export const grants = '';
+    // A name made at run time beside an imported data module mentioning `exactStream` in prose and code strings.
+    writeFileSync(resolve(dir, 'prose.ts'), 'export default { text: "exactStream", code: "fetch(u, { exactStream: f })" };\n');
+    writeFileSync(resolve(dir, 'app.ts'), `import prose from './prose';
+export const grants = '';
 export const answer = async () => {
+  void prose.text;
   try { await fetch(${url}, { ['exact' + 'Stream']: (e: any) => e.type } as RequestInit); return 'answered'; }
   catch (error) { return String(error); }
 };
@@ -144,6 +154,7 @@ export const answer = async () => {
       expect(unnamed.reader, args.join()).toBe(false);
       expect(unnamed.entry).not.toContain('ts-stream');
       expect(unnamed.entry).not.toContain(UPLOADS);
+      expect(unnamed.css).not.toContain('#exact-root iframe');
       expect(await said(unnamed)).toStartWith('TypeError: fetch() with exactStream: no module app.ts reaches spells exactStream');
     }
     // The name spelled only in a module app.ts imports.
@@ -371,3 +382,77 @@ test('a production page whose plan asks no Rust source links neither the module 
     rmSync(dir, { recursive: true, force: true });
   }
 }, 120000);
+
+test('a production page with no network grant checks exactHeld and exactBodyTo on its own assets', async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  mkdirSync(resolve(root, 'target'), { recursive: true });
+  const dir = mkdtempSync(resolve(root, 'target/web-js-refused-opts-')), servers = [];
+  let browser;
+  try {
+    mkdirSync(resolve(dir, 'assets'));
+    writeFileSync(resolve(dir, 'assets/a.txt'), 'asset payload');
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({
+      name: 'Refused Opts', id: 'test.refused-opts', app: { id: 'test.refused-opts', name: 'Refused Opts' },
+    }));
+    writeFileSync(resolve(dir, 'app.contract'), 'component App\n  resource said = said() as shape string\n  view\n    text said testId="said"\n');
+    const runPage = async (out) => {
+      const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+        const path = new URL(req.url).pathname;
+        return new Response(Bun.file(resolve(out, path === '/' ? 'index.html' : path.slice(1))));
+      } });
+      servers.push(server);
+      const page = await (browser ??= await suiteBrowser()).newPage();
+      await page.goto(server.url.href);
+      await page.waitForFunction(() => document.querySelector('[data-testid=said]')?.textContent, null, { timeout: 30000 });
+      const text = await page.getByTestId('said').textContent();
+      await page.close();
+      return text;
+    };
+
+    // 1. Unspelled dynamic keys on a no-network-grant production page are refused by name rather than silently ignored.
+    writeFileSync(resolve(dir, 'app.ts'), `export const grants = '';
+export const answer = async () => {
+  const results: string[] = [];
+  for (const [label, init] of [
+    ['badHeld', { ['exact' + 'Held']: 'yes' }],
+    ['held', { ['exact' + 'Held']: true }],
+    ['bodyTo', { ['exact' + 'BodyTo']: 'app:/data/a.txt' }],
+  ] as const) {
+    try { await fetch('/assets/a.txt', init as RequestInit); results.push(label + ':ok'); }
+    catch (error) { results.push(label + ':' + String(error)); }
+  }
+  return results.join(' | ');
+};
+`);
+    const out1 = resolve(dir, 'unspelled');
+    const b1 = spawnSync(process.execPath, ['host/web-js/build.mjs', 'refused-opts', '--out', out1, '--render', 'none', '--production'], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8',
+    });
+    expect(b1.status, b1.stdout + b1.stderr).toBe(0);
+    expect(existsSync(resolve(out1, '.gen/ts-fetch-refused.js'))).toBe(true);
+    const r1 = await runPage(out1);
+    expect(r1).toContain('badHeld:TypeError: exactHeld is true or false');
+    expect(r1).toContain('held:TypeError: fetch() with exactHeld: no module app.ts reaches spells exactHeld');
+    expect(r1).toContain('bodyTo:TypeError: fetch() with exactBodyTo: no module app.ts reaches spells exactBodyTo');
+
+    // 2. Spelled `exactBodyTo` links full `ts-fetch` in production too and writes the asset body to app storage.
+    writeFileSync(resolve(dir, 'app.ts'), `export const grants = 'fs.read app:/data\\nfs.write app:/data';
+export const answer = async (_name: string, _args: unknown[], _store: unknown, storage: any) => {
+  await fetch('/assets/a.txt', { exactBodyTo: 'app:/data/a.txt' } as RequestInit);
+  const bytes = await storage.fs.readFile('app:/data/a.txt');
+  return new TextDecoder().decode(bytes);
+};
+`);
+    const out2 = resolve(dir, 'spelled');
+    const b2 = spawnSync(process.execPath, ['host/web-js/build.mjs', 'refused-opts', '--out', out2, '--render', 'none', '--production'], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8',
+    });
+    expect(b2.status, b2.stdout + b2.stderr).toBe(0);
+    expect(existsSync(resolve(out2, '.gen/ts-fetch-refused.js'))).toBe(false);
+    expect(await runPage(out2)).toBe('asset payload');
+  } finally {
+    await browser?.close();
+    for (const server of servers) server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 120_000);

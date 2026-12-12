@@ -69,14 +69,18 @@ final class FrameClockIOSTests: XCTestCase {
 
     func testUsersTickInOrderAndADroppedOneDoesNot() throws {
         let clock = FrameClock()
-        let session = Owner(), scroll = Owner(), leaves = Owner()
+        let session = Owner(), scroll = Owner(), leaves = Owner(), fill = Owner()
         var ticks: [String] = []
         clock.want(scroll, .scroll) { _ in ticks.append("scroll") }
         clock.want(leaves, .heavyLeaves) { _ in ticks.append("leaves") }
         clock.want(session, .session) { _ in ticks.append("session"); clock.drop(session); clock.drop(scroll) }
+        clock.want(fill, .fillAlign) { _ in ticks.append("fill"); clock.drop(fill) }
+        // Each user's bit in a Frame Health row, from bit 40 (`docs/contract-for-agents.md`)
+        XCTAssertEqual(clock.asking, 1 << 0 | 1 << 3 | 1 << 4 | 1 << 11, "the session's clock, the scroll pump, heavy leaves, and an aligned fill after every documented user")
+        XCTAssertEqual([FrameClock.Order.offsetDriver, .navigationReveal, .svgFilter, .resizeGrip].map(\.rawValue), [1, 2, 5, 6])
         let link = try XCTUnwrap(clock.link)
         clock.fire(link)
-        XCTAssertEqual(ticks, ["session", "leaves"])
+        XCTAssertEqual(ticks, ["fill", "session", "leaves"], "an aligned fill lands before the session's frame")
         XCTAssertTrue(clock.running)
         clock.drop(leaves)
         XCTAssertFalse(clock.running)

@@ -13,7 +13,7 @@ component App
       button "Older messages" press=prepend testId="prepend"
       button "Empty transcript" press=clear testId="clear"
       list virtualized=true appearance="none" width=300 height=200 estimated-item-height=40 scrollFollowEnd=true testId="chat"
-        text "Conversation" height=600 margin-bottom=20 testId="lead"
+        text "Conversation" height=800 margin-bottom=20 testId="lead"
         for n in rows key=n
           text `Message ${n}` height=40 testId=`message-${n}`
         view height=tail display="flex" flex-direction="column" justify-content="flex-end" testId="trail"

@@ -250,6 +250,70 @@ extension SplitIOSTests {
         XCTAssertGreaterThan(session.appliedBatches, before, "the turn is told as the transition ends")
     }
 
+    /// A split's owner is sized by `fitOwner()` alone: as the window unfolds and folds, every width UIKit gives the
+    /// owner's layer is the window's before or after, never one with the container's change added on top
+    /// (autoresizing) or taken away.
+    func testASplitOwnerSizesOnceAsTheWindowUnfoldsAndFolds() throws { try ownerSizesOnce("SPLIT_BACK") }
+
+    /// Each place that writes the navigation container's frame (`Presenter.frame` through `applyFrame` and
+    /// `regridAll`, and `applyCoverFrame`) fits the primary owner at once, so the owner stays over the viewport.
+    func testTheContainersFrameWritesFitThePrimaryOwner() throws {
+        let session = try boot(size: CGSize(width: 466, height: 678), width: .compact)
+        let split = try split(session), agent = Agent(session: session)
+        let window = try XCTUnwrap(window)
+        until("the split rests collapsed") { split.settledCollapsed && !agent.nativeInFlight() }
+        let owner = try XCTUnwrap(split.controller.view)
+        let folded = CGSize(width: 466, height: 678)
+        let presenter = session.presenter
+        let container = try XCTUnwrap(presenter.navigation.container)
+        let savedGrid = try XCTUnwrap(container.grid)
+        let expectedWinRect = presenter.viewport.convert(presenter.viewport.pageBounds, to: window)
+        // 1. Direct `applyFrame` (`Presenter.frame`) path:
+        presenter.applyFrame(container, CGRect(x: 24, y: 0, width: folded.width, height: folded.height))
+        XCTAssertEqual(owner.convert(owner.bounds, to: window).minX, expectedWinRect.minX, accuracy: 0.5, "Presenter.frame re-fits primary owner synchronously")
+        XCTAssertEqual(owner.frame.size, expectedWinRect.size, "Presenter.frame keeps primary owner sized to viewport")
+        // 2. `regridAll` path (scale/origin re-placement through `Presenter.frame`):
+        container.grid = PixelGrid.place(CGRect(x: 12, y: 0, width: folded.width, height: folded.height), in: .zero, scale: 2)
+        presenter.regridAll()
+        XCTAssertEqual(owner.convert(owner.bounds, to: window).minX, expectedWinRect.minX, accuracy: 0.5, "regridAll re-fits primary owner synchronously")
+        // 3. Deferred cover frame (`applyCoverFrame` -> `applyReachFrame`) path:
+        container.grid = savedGrid
+        presenter.applyFrame(container, savedGrid.layout)
+        XCTAssertTrue(container.storeCover(UIEdgeInsets(top: 0, left: 24, bottom: 0, right: 0)))
+        XCTAssertTrue(container.applyCoverFrame())
+        XCTAssertEqual(container.frame.minX, savedGrid.drawn.minX - 24, accuracy: 0.5)
+        XCTAssertEqual(owner.convert(owner.bounds, to: window).minX, expectedWinRect.minX, accuracy: 0.5, "applyCoverFrame re-fits primary owner synchronously")
+        _ = container.storeCover(.zero)
+        _ = container.applyCoverFrame()
+        XCTAssertEqual(owner.convert(owner.bounds, to: window).minX, expectedWinRect.minX, accuracy: 0.5)
+    }
+
+    /// The same for a tab owner and a plain stack's owner.
+    func testATabOwnerSizesOnceAsTheWindowUnfoldsAndFolds() throws { try ownerSizesOnce("BOOT_TABS") }
+
+    func testAStackOwnerSizesOnceAsTheWindowUnfoldsAndFolds() throws { try ownerSizesOnce("BARLESS_ROUTE") }
+
+    private func ownerSizesOnce(_ fixture: String) throws {
+        let session = try boot(fixture, size: CGSize(width: 466, height: 678), width: .compact)
+        let navigation = session.presenter.navigationHost, agent = Agent(session: session)
+        until("\(fixture)'s owner is installed") { navigation.primaryOwner != nil && !agent.nativeInFlight() }
+        let owner = try XCTUnwrap(navigation.primaryOwner?.view), view = try XCTUnwrap(session.view)
+        let window = try XCTUnwrap(window)
+        var widths: [CGFloat] = []
+        let observation = owner.layer.observe(\.bounds) { layer, _ in widths.append(layer.bounds.width) }
+        defer { observation.invalidate() }
+        for (size, width) in [(CGSize(width: 951, height: 669), UIUserInterfaceSizeClass.regular), (CGSize(width: 466, height: 678), .compact)] {
+            window.frame = CGRect(origin: .zero, size: size)
+            view.frame = window.bounds
+            window.traitOverrides.horizontalSizeClass = width
+            window.updateTraitsIfNeeded()
+            window.layoutIfNeeded()
+            until("\(fixture)'s owner rests at \(size.width)") { abs(owner.frame.width - size.width) < 0.5 && !agent.nativeInFlight() }
+        }
+        XCTAssertFalse(widths.isEmpty, "the owner was resized")
+        XCTAssertTrue(widths.allSatisfy { abs($0 - 466) < 0.5 || abs($0 - 951) < 0.5 }, "\(fixture)'s owner takes only the window's widths: \(widths)")
+    }
+
     /// A size transition's coordinator whose animation ends when the test says (`end`)
     final class SizeTransition: NSObject, UIViewControllerTransitionCoordinator {
         private var completions: [(any UIViewControllerTransitionCoordinatorContext) -> Void] = []

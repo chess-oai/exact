@@ -38,15 +38,15 @@ component WebOwnersScreen
             column id="sa-web-right" width=4 height="var(--exact-safe-area-inset-right, 1px)" testId="sa-web-right"
             column id="sa-web-bottom" width=4 height="var(--exact-safe-area-inset-bottom, 1px)" testId="sa-web-bottom"
             column id="sa-web-left" width=4 height="var(--exact-safe-area-inset-left, 1px)" testId="sa-web-left"
-          button command="show-modal" commandfor="sa-web-sheet" testId="sa-web-open"
+          button command="show-modal" commandfor=`sa-web-sheet-${routeKey}` buttonStyle="tinted" align-self="flex-start" testId="sa-web-open"
             text "Read the band from a sheet"
           Readout(label="The document and the composer's bottom", value=`${pt(viewport.width)}×${pt(viewport.height)}, ${pt(bottomEdge(composer))}`, expected="the composer ends at the route's end, above the keys while they show", ok=near(bottomEdge(composer), bottomEdge(route)), testId="sa-web-composer")
       row id="sa-web-composer" padding=8 gap=8 padding-bottom="calc(8px + var(--exact-keyboard-inset-bottom, 0px))" testId="sa-web-composer"
         input value=note input=write placeholder="Message" aria-label="Message" flex=1 testId="sa-web-field"
-      dialog id="sa-web-sheet" testId="sa-web-sheet"
+      dialog id=`sa-web-sheet-${routeKey}` testId="sa-web-sheet"
         header
           text "A Sheet" role="heading" aria-level=2
-          button command="close" commandfor="sa-web-sheet" testId="sa-web-done"
+          button command="close" commandfor=`sa-web-sheet-${routeKey}` testId="sa-web-done"
             text "Done"
         SheetBand()
 

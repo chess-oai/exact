@@ -225,7 +225,7 @@ fn desktop_linux_has_no_shell_and_keeps_what_each_command_did() {
     assert_eq!(
         says(
             &p,
-            "openURL mailto:someone@example.com: the Linux host has no browser"
+            "openURL mailto:someone@example.com: this host has no browser"
         ),
         1
     );
@@ -257,7 +257,9 @@ fn each_request_is_queued_taken_once_and_answered_by_its_id() {
     tap(&mut p, "copy");
     let taken = decode(p.take_requests());
     assert_eq!((taken[0].0, taken[0].1), (3, 2), "ids go up by one");
-    assert_eq!(strings(&taken[0].2, 0), ["Copied from a test"]);
+    let (text_words, order_words) = taken[0].2.split_at(taken[0].2.len() - 2);
+    assert_eq!(strings(text_words, 0), ["Copied from a test"]);
+    assert_eq!(order_words, [0, 0]);
     // A link out of the app: a command's, a `mailto` link's and a `tel`
     // link's, each as written; a scheme that does not leave is refused.
     tap(&mut p, "web");

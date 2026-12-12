@@ -265,11 +265,39 @@ impl<D: DataSource> Forma<'_, D> {
             }
             Some((unit, n)) => {
                 let device = self.runner.kernel().device_pixel();
-                Some(f64::from(
-                    unit.basis(root, reference, device, &self.runner.kernel().env()) * n,
-                ))
+                Some(f64::from(unit.px(
+                    n,
+                    root,
+                    reference,
+                    device,
+                    &self.runner.kernel().env(),
+                )))
             }
-            None => exact_num::parse_f64(text.trim().trim_end_matches("px")).ok(),
+            None => {
+                if text.contains('(') {
+                    let mut probe = exact_kernel::StyleProps::default();
+                    if probe
+                        .set_dynamic(
+                            exact_kernel::StyleId::FontSize,
+                            &exact_kernel::StyleValue::Text(text.into()),
+                        )
+                        .is_ok()
+                    {
+                        return match probe.relative.get_spec(exact_kernel::StyleId::FontSize) {
+                            Some(spec) if !spec.is_container() => Some(f64::from(spec.px(
+                                exact_kernel::StyleId::FontSize,
+                                root,
+                                reference,
+                                self.runner.kernel().device_pixel(),
+                                &self.runner.kernel().env(),
+                            ))),
+                            Some(_) => None,
+                            None => Some(f64::from(probe.font_size)),
+                        };
+                    }
+                }
+                exact_num::parse_f64(text.trim().trim_end_matches("px")).ok()
+            }
         }
     }
 

@@ -6,7 +6,7 @@ use exact_color::{Space, Wide};
 use std::sync::Arc;
 
 /// One colour, or a `light-dark()` pair with at least one wide half.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WideValue {
     /// The colour, or the light half.
     pub light: Wide,
@@ -116,7 +116,7 @@ fn half(text: &str) -> Option<Wide> {
 }
 
 /// Exact 8-bit sRGB bytes of a `Space::Srgb` colour without `none`.
-pub(crate) fn exact_srgb8(w: &Wide) -> Option<Color> {
+fn exact_srgb8(w: &Wide) -> Option<Color> {
     if w.space != Space::Srgb || w.missing != [false; 4] {
         return None;
     }
@@ -161,16 +161,18 @@ fn hex(c: exact_color::Rgba8) -> String {
 /// gray's written hue), interned as written. `None` for any other, which its
 /// bytes give exactly.
 pub fn parse_written(text: &str) -> Option<ColorValue> {
-    intern(text, true)
+    admit(value(text, true)?)
 }
 
 /// A modern colour, or a `light-dark()` with a modern half, interned.
 pub fn parse_wide(text: &str) -> Option<ColorValue> {
-    intern(text, false)
+    admit(value(text, false)?)
 }
 
-/// What [`parse_wide`] interns, or with `legacy`, what [`parse_written`] does.
-fn intern(text: &str, legacy: bool) -> Option<ColorValue> {
+/// What [`parse_wide`] interns, or with `legacy`, what [`parse_written`]
+/// does, not yet interned: a parse that may yet refuse what holds it (a
+/// gradient's later stop) takes no slot ([`admit`]).
+pub(crate) fn value(text: &str, legacy: bool) -> Option<WideValue> {
     let text = text.trim();
     let modern = |t: &str| matches!(exact_color::parse(t), Some(exact_color::Parsed::Wide(_)));
     // A legacy colour that its bytes do not give exactly.
@@ -215,12 +217,17 @@ fn intern(text: &str, legacy: bool) -> Option<ColorValue> {
             return None;
         }
     }
-    let value = WideValue {
+    Some(WideValue {
         light,
         dark,
         text: canonical.into(),
         modern,
-    };
+    })
+}
+
+/// `value` interned; `None` when every slot is held, which the table counts
+/// among its refusals.
+pub(crate) fn admit(value: WideValue) -> Option<ColorValue> {
     let mut table = table().ok()?;
     let interned = table.intern(value);
     drop(table);

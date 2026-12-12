@@ -64,7 +64,12 @@ pub(super) fn bare(value: &str, token: impl Fn(&str) -> Option<String>) -> Resul
             out.push(' ');
             continue;
         }
-        if chars[i..].starts_with(&['v', 'a', 'r', '(']) {
+        if i + 4 <= chars.len()
+            && chars[i].eq_ignore_ascii_case(&'v')
+            && chars[i + 1].eq_ignore_ascii_case(&'a')
+            && chars[i + 2].eq_ignore_ascii_case(&'r')
+            && chars[i + 3] == '('
+        {
             let mut depth = 1;
             let mut j = i + 4;
             while j < chars.len() && depth > 0 {
@@ -392,6 +397,12 @@ mod tests {
                 .then(|| "t.radius".into())),
             Ok("calc(t.radius - 4px)".into())
         );
+        assert_eq!(
+            bare("CALC(VAR(--radius) - 4px)", |v| (v == "--radius")
+                .then(|| "t.radius".into())),
+            Ok("CALC(t.radius - 4px)".into())
+        );
+        assert!(bare("VAR(--x, 1px)", |_| None).is_err());
         assert!(bare("var(--x, 1px)", |_| None).is_err());
         assert_eq!(
             bare("\"A  var(--x)\",   serif", |_| None),

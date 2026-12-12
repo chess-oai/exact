@@ -273,3 +273,58 @@ test('delayed drops landing in one update anchor a row neither moved', async () 
   // Row 12 keeps its place in the port.
   expect(evaluated.result.value).toEqual({drops:[['10', '15'], ['11', '14']], order:['12', '13', '11', '14', '10'], offset:167, before:33, after:33});
 }, 60_000);
+
+test('removing a grouped reorder source list closes the gap opened in another list', async () => {
+  const {sessionId, targetId} = await suite.page();
+  const call = (method, params) => suite.cdp.send(method, params, sessionId);
+  await call('Page.navigate', {url:`http://127.0.0.1:${server.port}`});
+  const evaluated = await call('Runtime.evaluate', {returnByValue:true, awaitPromise:true, expression:`(async () => {
+    const rt = await import('/rt.js'), list = await import('/list.js'), {install} = await import('/reorder.js');
+    rt.clock.agent = true;
+    const mk = id => {
+      const port = document.createElement('div');
+      port.id = id; port.dataset.reordergroup = 'cards';
+      port.style.cssText = 'height:100px;width:320px;overflow:auto';
+      rt.onDrop(port, rt.act(() => {}, ['s', '?s']));
+      return port;
+    };
+    const portA = mk('source'), portB = mk('target');
+    document.getElementById('exact-root').append(portA, portB);
+    const rowsA = rt.sig(['a0', 'a1', 'a2']), rowsB = rt.sig(['b0', 'b1', 'b2']);
+    const mount = (port, rows, id) => rt.scope(() => list.vl(port, rows, i => i(), (w, i) => {
+      const row = document.createElement('div'); row.textContent = i(); row.style.height = '20px';
+      row.dataset.reorderfor = id; row.dataset.view = rt.viewId(row); w.append(row);
+    }, {est:20, pw:[], ph:[100]}));
+    const ownA = mount(portA, rowsA, 'source'), ownB = mount(portB, rowsB, 'target');
+    rt.settled(); await rt.pieces(); await exact.lists.pending(); await exact.lists.settle();
+    const reorder = install(exact.lists, {}, rt.After);
+    const grip = portA.querySelector('[data-listitemkey="s1:a0"]').firstElementChild;
+    grip.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true, pointerId:1}));
+    await exact.lists.settle();
+    const binding = reorder.binding(rt.viewId(grip)), geometry = reorder.geometry(binding.list);
+    const {token} = reorder.beginGroup(binding, geometry, false);
+    const stepped = reorder.step(token, 4);
+    const wrapperB0 = portB.querySelector('[data-listitemkey="s1:b0"]');
+    const openedTranslate = wrapperB0.style.translate;
+    portB.$list.setHidden('s:b0');
+    const hiddenBefore = wrapperB0.style.visibility;
+    // Remove source list while target's gap is open and a row is hidden.
+    rt.commit(() => { rt.end(ownA); portA.remove(); }, 'remove source list');
+    reorder.reconcileGroup();
+    const closedTranslate = wrapperB0.style.translate;
+    const visibility = wrapperB0.style.visibility;
+    const session = reorder.json();
+    rt.end(ownB); portB.remove(); rt.settled();
+    return {stepped, openedTranslate, hiddenBefore, closedTranslate, visibility, session};
+  })()`});
+  await suite.cdp.send('Target.closeTarget', {targetId});
+  if (evaluated.exceptionDetails) throw Error(evaluated.exceptionDetails.exception?.description ?? evaluated.exceptionDetails.text);
+  expect(evaluated.result.value).toEqual({
+    stepped: true,
+    openedTranslate: '0px 20px',
+    hiddenBefore: 'hidden',
+    closedTranslate: '0px',
+    visibility: 'visible',
+    session: null,
+  });
+}, 60_000);

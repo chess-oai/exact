@@ -66,27 +66,62 @@ public final class TextDetectionModule: ExactPackage {
     /// The default request's languages.
     static let defaults: [String] = VNRecognizeTextRequest().recognitionLanguages
 
+    private static func letters(_ part: String, count: Int) -> Bool {
+        part.count == count && part.allSatisfy { $0.isASCII && $0.isLetter }
+    }
+
+    /// The tag's explicit BCP 47 script subtag, if any (RFC 5646 §2.1: up to three
+    /// three-letter extlangs may precede a four-letter script after a 2–3-letter language).
+    static func explicitScript(_ parts: [String]) -> String? {
+        guard let first = parts.first, first.allSatisfy({ $0.isASCII && $0.isLetter }) else { return nil }
+        var index = 1
+        if (2...3).contains(first.count) {
+            let limit = min(parts.count, 4)
+            while index < limit, letters(parts[index], count: 3) { index += 1 }
+        } else if !(5...8).contains(first.count) {
+            return nil
+        }
+        guard index < parts.count, letters(parts[index], count: 4) else { return nil }
+        return parts[index].lowercased()
+    }
+
+    /// A recognizer tag's script: explicit if written, otherwise the locale's likely script.
+    static func resolvedScript(_ tag: String) -> String? {
+        let parts = tag.replacingOccurrences(of: "_", with: "-").split(separator: "-").map(String.init)
+        if let explicit = explicitScript(parts) { return explicit }
+        return Locale.Language(identifier: tag).script?.identifier.lowercased()
+    }
+
     /// `tag`'s script made explicit where its region implies one (`zh-TW` is `zh-Hant`), as D7's table says.
     static func scripted(_ tag: String) -> [String] {
         var parts = tag.replacingOccurrences(of: "_", with: "-").split(separator: "-").map(String.init)
         guard let language = parts.first?.lowercased() else { return [] }
         parts[0] = language
-        if language == "zh", !parts.dropFirst().contains(where: { $0.count == 4 }) {
-            let region = parts.dropFirst().first { $0.count == 2 }?.uppercased()
-            parts.insert(["TW", "HK", "MO"].contains(region ?? "") ? "Hant" : "Hans", at: 1)
+        if language == "zh", explicitScript(parts) == nil {
+            var index = 1
+            let limit = min(parts.count, 4)
+            while index < limit, letters(parts[index], count: 3) { index += 1 }
+            let region = index < parts.count && letters(parts[index], count: 2) ? parts[index].uppercased() : nil
+            parts.insert(["TW", "HK", "MO"].contains(region ?? "") ? "Hant" : "Hans", at: index)
         }
         return parts
     }
 
     /// The recognizer's language for `tag`: the tag truncated as LLP 1060 truncates until Vision lists it, else a
-    /// listed language of the same language and script.
-    static func match(_ tag: String) -> String? {
+    /// listed language of the same language and script. An explicit script in `tag` is never dropped to match a
+    /// recognizer language of another script (LLP 1133.027 D6).
+    static func match(_ tag: String, supported: [String] = supported) -> String? {
         var parts = scripted(tag)
+        let requestedScript = explicitScript(parts)
+        let scriptMatches = { (candidate: String) -> Bool in
+            guard let requestedScript else { return true }
+            return resolvedScript(candidate) == requestedScript
+        }
         let listed = Dictionary(supported.map { ($0.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
         while !parts.isEmpty {
             let t = parts.joined(separator: "-").lowercased()
-            if let hit = listed[t] { return hit }
-            if let hit = supported.first(where: { $0.lowercased().hasPrefix(t + "-") }) { return hit }
+            if let hit = listed[t], scriptMatches(hit) { return hit }
+            if let hit = supported.first(where: { $0.lowercased().hasPrefix(t + "-") && scriptMatches($0) }) { return hit }
             parts.removeLast()
         }
         return nil

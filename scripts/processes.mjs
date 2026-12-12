@@ -13,12 +13,30 @@ export const commandLine = (pid) => (process.platform === 'win32'
   // -ww: without a terminal, ps may cut the line at 80 columns.
   : spawnSync('ps', ['-ww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' })).stdout?.trim() ?? '';
 
+const PROCESS_LIST_BUFFER = 64 << 20;
+
+/** Every process's pid and command line (`ps -axo pid=,command=`). On a busy machine the full table exceeds
+ * `spawnSync`'s 1 MiB default and `ENOBUFS` cuts off the newest processes before listing them. */
+export function processCommands({ spawn = spawnSync } = {}) {
+  const listed = spawn('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', maxBuffer: PROCESS_LIST_BUFFER });
+  if (listed.error || listed.status !== 0) {
+    const detail = listed.error?.message ?? listed.stderr?.trim() ?? `exit ${listed.status}`;
+    throw new Error(`ps did not list the processes: ${detail}`);
+  }
+  const rows = [];
+  for (const line of (listed.stdout ?? '').split('\n')) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (match) rows.push({ pid: Number(match[1]), command: match[2], line });
+  }
+  return rows;
+}
+
 /** Every process's parent, by pid: `ps` has no Windows build, where CIM's Win32_Process reports them, as for
  * `commandLine`. Empty when neither answers. */
 export function processParents() {
   const r = process.platform === 'win32'
-    ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'], { encoding: 'utf8' })
-    : spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' });
+    ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }'], { encoding: 'utf8', maxBuffer: PROCESS_LIST_BUFFER })
+    : spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', maxBuffer: PROCESS_LIST_BUFFER });
   return parentsOf(r.stdout ?? '');
 }
 

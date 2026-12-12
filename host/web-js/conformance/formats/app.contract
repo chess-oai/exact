@@ -18,6 +18,7 @@ component Formats
       text `${formatNumber(n, "decimal")} | ${formatNumber(n / 10000, "percent")} | ${formatNumber(-n, "currency", "EUR")} | ${formatNumber(n, "currency", "CHF")}` testId="numbers"
       text `${formatNumber(n, "compact")} | ${formatNumber(n * 1000, "compact")} | ${formatNumber(3000, "compact")} | ${formatNumber(-n * 1e9, "compact")}` testId="compact"
       text `${formatDate(at, -420, "medium")} | ${formatDate(at, -420, "month-year")} | ${formatDate(at, -420, "iso")} | ${formatTime(at, -420, "short")}` testId="dates"
+      text `${formatDate(at, -420, "weekday")} | ${formatDate(at, -420, "weekday-short")} | ${formatDate(at, -420, "weekday-narrow")} | ${formatDate(at, -420, "month")} | ${formatDate(at, -420, "month-short")}` testId="fields"
       text `${formatDay(at, 1791762120000, -420, "day")} | ${formatDay(at, 1791762120000, -420, "day-time")} | ${formatDay(at, 1791762120000, -420, "list")}` testId="days"
       button press=grow testId="grow"
         text "Grow"

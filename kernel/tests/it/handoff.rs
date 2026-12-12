@@ -288,3 +288,70 @@ fn routes_pair_names_each_holds_once_and_renders() {
         vec![(key(3), key(8))]
     );
 }
+
+#[test]
+fn shared_element_epoch_skips_unrelated_edits_and_bumps_on_unnamed_parent_move() {
+    // root 1 -> [route_a 2 -> [unnamed_wrap 3 -> [named 4 "hero"]],
+    //            route_b 5 -> [named 6 "hero"],
+    //            label 7]
+    let mut k = Kernel::with_monospace();
+    let mut ops: Vec<Op> = (1..=7).map(view).collect();
+    ops.push(name(4, "hero"));
+    ops.push(name(6, "hero"));
+    ops.push(Op::SetProp {
+        id: 7,
+        prop: PropId::Text,
+        value: PropValue::Str("initial".into()),
+    });
+    for (id, children) in [(1, vec![2, 5, 7]), (2, vec![3]), (3, vec![4]), (5, vec![6])] {
+        ops.push(Op::SetChildren { id, children });
+    }
+    ops.push(Op::AttachRoot { id: 1 });
+    k.apply(0, 1, &ops).unwrap();
+    let key = |k: &Kernel, id| k.node(id).unwrap().key;
+    assert_eq!(
+        exact_kernel::handoff::pair_routes(&k, key(&k, 2), key(&k, 5)),
+        vec![(key(&k, 4), key(&k, 6))]
+    );
+    let stamp = k.shared_element_epoch();
+
+    // Unrelated text prop update bumps kernel epoch but not shared_element_epoch.
+    k.apply(
+        0,
+        2,
+        &[Op::SetProp {
+            id: 7,
+            prop: PropId::Text,
+            value: PropValue::Str("updated".into()),
+        }],
+    )
+    .unwrap();
+    assert_eq!(k.shared_element_epoch(), stamp);
+
+    // Moving unnamed_wrap (3) from route_a (2) into route_b (5) moves its named child (4)
+    // across routes and must bump shared_element_epoch.
+    k.apply(
+        0,
+        3,
+        &[Op::SetChildren {
+            id: 5,
+            children: vec![6, 3],
+        }],
+    )
+    .unwrap();
+    assert!(k.shared_element_epoch() > stamp);
+    assert!(exact_kernel::handoff::pair_routes(&k, key(&k, 2), key(&k, 5)).is_empty());
+
+    // Clearing PropId::SharedElement bumps shared_element_epoch too.
+    let stamp2 = k.shared_element_epoch();
+    k.apply(
+        0,
+        4,
+        &[Op::ClearProp {
+            id: 6,
+            prop: PropId::SharedElement,
+        }],
+    )
+    .unwrap();
+    assert!(k.shared_element_epoch() > stamp2);
+}

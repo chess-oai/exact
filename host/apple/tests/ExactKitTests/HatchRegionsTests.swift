@@ -177,4 +177,39 @@ final class HatchRegionsTests: XCTestCase {
         regions.undeclared(under: root, by: "window") { had.contains(ObjectIdentifier($0)) }
         XCTAssertEqual(regions.reported, ["window\n\(String(describing: HatchRecognizer.self))"])
     }
+
+    #if os(macOS)
+    @MainActor func testMacPlainDragPressOnPartRecordsPartLanding() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "mac-part-drag")
+        defer { session.destroy() }
+        let p = session.presenter
+        let bounds = CGRect(x: 0, y: 0, width: 300, height: 240)
+        let window = NSWindow(contentRect: bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = ExactView(session: session)
+        defer { window.close() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "handlers": ["press"]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 240],
+            ["op": "frame", "id": 2, "x": 20, "y": 30, "w": 200, "h": 160],
+        ]))
+        let node = try XCTUnwrap(p.views[2])
+        let package = PackagePartsView(frame: node.bounds)
+        node.addSubview(package)
+        package.addSubview(package.marker)
+        let agent = Agent(session: session)
+        let aim = try XCTUnwrap(agent.partTap(["id": 2, "part": "ferry", "aim": true])["aimed"] as? [String: Any])
+        let token = try XCTUnwrap(aim["token"] as? String)
+        let at = try XCTUnwrap(aim["at"] as? [Double])
+        let down = agent.tap(["id": 2, "phase": "down", "x": 20 + at[0], "y": 30 + at[1]])
+        XCTAssertNil(down["error"], "\(down)")
+        _ = agent.tap(["phase": "up"])
+        let landed = agent.partTap(["id": 2, "part": "ferry", "landed": token])
+        XCTAssertNil(landed["error"], "\(landed)")
+        XCTAssertEqual(landed["landed"] as? String, "part", "\(landed)")
+    }
+    #endif
 }

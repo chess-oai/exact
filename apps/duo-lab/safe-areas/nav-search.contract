@@ -23,4 +23,4 @@ component NavSearchScreen
           Expect(id="nav-search-first-top", says="The first box starts at the root's top, below the field", got=frameTop(first), want=frameTop(root))
           Expect(id="nav-search-first-observes", says="It observes no safe area at the top", got=safe(first, "top"), want=some(0))
           for n in range(16) key=n
-            text `Row ${n + 1}` padding-top=12 padding-bottom=12
+            text `Row ${n + 1}` font-variant-numeric="tabular-nums" padding-top=12 padding-bottom=12

@@ -38,6 +38,8 @@ shape Viewport
   prefersColorScheme: string
   pointer: string
   hover: string
+  anyPointer: string[]
+  anyHover: string
   displayMode: string
   gpuTier: string
   devicePosture: string
@@ -59,6 +61,7 @@ component App
   view
     column background-color="surface.page" testId="root"
       text \`\${vp.prefersReducedMotion}|\${vp.prefersColorScheme}|\${vp.pointer}|\${vp.hover}|\${vp.displayMode}|\${vp.gpuTier}|\${vp.devicePosture}|\${vp.horizontalViewportSegments}x\${vp.verticalViewportSegments}|\${vp.safeAreaTop},\${vp.safeAreaRight},\${vp.safeAreaBottom},\${vp.safeAreaLeft}\` testId="vp"
+      text \`\${vp.anyPointer.join(",")}|\${vp.anyHover}\` testId="any"
       text \`\${vp.segments.map((s) => s.width).join(",")}\` testId="segw"
       text \`\${pg.onLine}|\${pg.presented}\` testId="pg"
       view width="1rem" height="1rem" testId="rem"
@@ -233,15 +236,18 @@ for (const target of ['js', 'wasm']) {
       expect(badPostureErr?.malformed).toBe(true);
       expect(await session.carrier.evaluate(() => globalThis.__coarseEvents)).toEqual([]);
 
-      // 4. Posture across reload: keep retains folded; session tests rollback against whichever posture reset leaves.
-      await session.prefer({ posture: 'folded' });
+      // 4. Fold emulations across reload: keep retains posture + segments; session clears Emulation.setDevicePostureOverride and displayFeature.
+      await session.prefer({ posture: 'folded', segments: '2x1', gap: '40' });
       for (const resetOpts of [{ keep: true }, { session: true }]) {
         await session.carrier.reset(resetOpts);
         const beforeReloadRefusal = await observe(session);
-        if (resetOpts.keep) expect(beforeReloadRefusal.env.posture).toBe('folded');
-        const postReset = beforeReloadRefusal.env.posture;
-        const opposite = postReset === 'folded' ? 'continuous' : 'folded';
+        const postReset = resetOpts.keep ? 'folded' : 'continuous';
+        expect(beforeReloadRefusal.env.posture).toBe(postReset);
+        expect(beforeReloadRefusal.env.hSeg).toBe(resetOpts.keep ? 2 : 1);
+        expect(beforeReloadRefusal.env.segments.length).toBe(resetOpts.keep ? 2 : 0);
         expect(await session.carrier.evaluate(`matchMedia('(device-posture: ${postReset})').matches`)).toBe(true);
+        expect(await session.carrier.evaluate(`matchMedia('(horizontal-viewport-segments: 2)').matches`)).toBe(Boolean(resetOpts.keep));
+        const opposite = postReset === 'folded' ? 'continuous' : 'folded';
         await session.carrier.evaluate(() => {
           const orig = exact.agentSettled;
           exact.agentSettled = async req => { exact.agentSettled = orig; return { error: 'late posture refusal' }; };
@@ -765,6 +771,50 @@ for (const target of ['js', 'wasm']) {
       expect(await observe(session)).toEqual(beforeGap);
       expect((await session.carrier.evaluate(() => document.querySelector('[data-testid="segw"]')?.textContent))).toBe('190,190');
       await session.prefer({ segments: '1x1', gap: '0' });
+
+      // `prefer any-pointer` and `prefer any-hover` (LLP 1069.000 D6): substitute, survive reload,
+      // clear when primary changes alone, refuse inconsistent pairs, roll back on late refusal, and clear on session reset.
+      const readAny = () => session.carrier.evaluate(() => document.querySelector('[data-testid="any"]')?.textContent);
+      expect(await readAny()).toBe('fine|hover');
+      const rHybrid = await session.prefer({ 'any-pointer': 'fine coarse' });
+      expect([rHybrid.media['any-pointer'], rHybrid.media['any-hover'], await readAny()]).toEqual(['coarse fine', 'hover', 'coarse,fine|hover']);
+      await session.carrier.reset({ keep: true });
+      expect(await readAny()).toBe('coarse,fine|hover');
+
+      // Conflict with primary pointer or hover refuses without changing the live page.
+      await expect(session.prefer({ 'any-pointer': 'coarse' })).rejects.toThrow('primary pointer (fine)');
+      await expect(session.prefer({ 'any-hover': 'none' })).rejects.toThrow('primary input hovers');
+      expect(await readAny()).toBe('coarse,fine|hover');
+
+      // Changing primary pointer + hover without naming any-pointer / any-hover resets both overrides.
+      const rTouch = await session.prefer({ pointer: 'coarse', hover: 'none' });
+      expect([rTouch.media['any-pointer'], rTouch.media['any-hover'], await readAny()]).toEqual(['coarse', 'none', 'coarse|none']);
+
+      // Coarse primary with secondary fine + hover, then late refusal rollback preserves it across reload.
+      const rMixed = await session.prefer({ 'any-pointer': 'coarse fine', 'any-hover': 'hover' });
+      expect([rMixed.media['any-pointer'], rMixed.media['any-hover'], await readAny()]).toEqual(['coarse fine', 'hover', 'coarse,fine|hover']);
+      await expect(session.prefer({ pointer: 'fine', hover: 'hover', 'any-pointer': 'fine', mode: 'bogus=nope' })).rejects.toThrow(/prefer mode:/);
+      expect(await readAny()).toBe('coarse,fine|hover');
+      await session.carrier.reset({ keep: true });
+      expect(await readAny()).toBe('coarse,fine|hover');
+
+      // Session reset clears anyInput and touch emulation back to desktop defaults.
+      await session.carrier.reset({ session: true });
+      expect(await readAny()).toBe('fine|hover');
+
+      // Post-apply tag read failure rolls back both page state (via rollback: true) and browser emulations.
+      const beforeTagFail = await observe(session);
+      await session.carrier.evaluate(() => {
+        const orig = exact.agentSettled;
+        exact.agentSettled = async req => {
+          if (req.op === 'tags') { exact.agentSettled = orig; return { error: 'injected post-prefer tags failure' }; }
+          return orig(req);
+        };
+      });
+      const tagErr = await session.prefer({ 'prefers-color-scheme': 'dark', pointer: 'coarse', hover: 'none', online: 'false', 'root-font-size': '22', mode: 'density=compact' }).then(() => null, e => e);
+      expect(tagErr?.message).toContain('injected post-prefer tags failure');
+      expect(tagErr?.message).not.toContain('prefer applied');
+      expect(await observe(session)).toEqual(beforeTagFail);
     } finally { await session.close(); }
   }, 240_000);
 }

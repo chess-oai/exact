@@ -1205,3 +1205,293 @@ fn simple_svg_uses_binary_op_and_complex_falls_back_to_json() {
     b.withhold(false);
     assert!(b.is_empty(), "withhold must drop OP_SVG_SIMPLE");
 }
+
+#[test]
+fn svg_hover_cursor_use_retargeting_and_simple_binary() {
+    let app = r##"component App
+  state log = ""
+  action note(tag: string, over: bool)
+    log = log == "" ? `${tag}${over ? "+" : "-"}` : `${log} ${tag}${over ? "+" : "-"}`
+  action pick(s: string)
+    log = `${log}!${s}`
+  view
+    svg width=260 height=100 viewBox="0 0 260 100" hover=note("s") cursor="crosshair"
+      defs
+        path id="piece" d="M0 0 L40 0 L40 40 L0 40 Z" fill="#ec4899" press=pick("piece") hover=note("piece") cursor="grab"
+      g testId="g" hover=note("g")
+        path testId="a" d="M10 10 L90 10 L90 90 Z" fill="#2563eb" hover=note("a")
+        path testId="b" d="M10 10 L10 90 L90 90 Z" fill="#16a34a" press=pick("b") hover=note("b") cursor="pointer"
+      use testId="u" href="#piece" x=110 y=10 press=pick("u") hover=note("u") cursor="pointer"
+      text testId="tx" x=10 y=90 hover=note("tx") cursor="text"
+        tspan cursor="grab" "go"
+        tspan pointer-events="none" "skip"
+"##;
+    let plan = contract::compile(app).unwrap().encode();
+    let (mut host, initial) = Host::boot(
+        &plan,
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        300.,
+        200.,
+    )
+    .unwrap();
+    let id_of = |h: &Host<NoData>, tid: &str| {
+        let k = h.runner.kernel();
+        k.node_by_key(k.find_by_test_id(tid)[0]).unwrap().id
+    };
+    let (g_id, a_id, b_id, u_id, tx_id) = (
+        id_of(&host, "g"),
+        id_of(&host, "a"),
+        id_of(&host, "b"),
+        id_of(&host, "u"),
+        id_of(&host, "tx"),
+    );
+    let els = scene(&initial)["els"].as_array().unwrap().clone();
+    assert_eq!(els.len(), 3, "g, use, text: {els:?}");
+
+    // Group `g` carries `hv`, children `a` (inherited crosshair) and `b` (`h`, `hv`, pointer).
+    assert_eq!(els[0]["n"], g_id);
+    assert_eq!(els[0]["hv"], 1);
+    let gc = els[0]["c"].as_array().unwrap();
+    assert_eq!(gc[0]["n"], a_id);
+    assert_eq!(gc[0]["hv"], 1);
+    assert!(gc[0].get("h").is_none());
+    assert_eq!(gc[0]["cu"], "crosshair");
+    assert_eq!(gc[1]["n"], b_id);
+    assert_eq!(gc[1]["h"], 1);
+    assert_eq!(gc[1]["hv"], 1);
+    assert_eq!(gc[1]["cu"], "pointer");
+
+    // `<use>` keeps its own `h`/`hv`; its shadow `#piece` suppresses handlers while keeping CSS `cursor`.
+    assert_eq!(els[1]["n"], u_id);
+    assert_eq!(els[1]["h"], 1);
+    assert_eq!(els[1]["hv"], 1);
+    let shadow = &els[1]["c"].as_array().unwrap()[0];
+    assert!(
+        shadow.get("h").is_none(),
+        "shadow must not take press: {shadow}"
+    );
+    assert!(
+        shadow.get("hv").is_none(),
+        "shadow must not take hover: {shadow}"
+    );
+    assert_eq!(
+        shadow["cu"], "grab",
+        "shadow keeps CSS cursor inheritance: {shadow}"
+    );
+
+    // `<text>` carries `hv`; runs carry `cu` and `pn`.
+    assert_eq!(els[2]["n"], tx_id);
+    assert_eq!(els[2]["hv"], 1);
+    let runs = els[2]["tx"][0]["runs"].as_array().unwrap();
+    assert_eq!(runs[0]["cu"], "grab");
+    assert!(runs[0].get("pn").is_none());
+    assert_eq!(runs[1]["pn"], 1);
+    assert_eq!(runs[1]["cu"], "text");
+
+    // Dispatching Hover directly to an SVG shape's ViewId runs its Contract action.
+    host.dispatch(a_id, exact_runner::Event::Hover(true));
+    host.dispatch(a_id, exact_runner::Event::Hover(false));
+    assert_eq!(
+        host.runner.slot("log").and_then(Value::as_str),
+        Some("a+ a-")
+    );
+
+    // Flat static SVG with `hover=` and `cursor="auto"` uses OP_SVG_SIMPLE (bit 7 = hoverable).
+    let simple_hover = r##"component App
+  state on = false
+  action enter(h: bool)
+    on = h
+  view
+    svg width=40 height=40 viewBox="0 0 40 40"
+      rect width=40 height=40 fill="#ff0000" hover=enter
+"##;
+    let simple_bytes = {
+        let _wire = crate::batch::bind_binary_wire(true);
+        let (_, reply) = Host::boot(
+            &contract::compile(simple_hover).unwrap().encode(),
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            100.,
+            100.,
+        )
+        .unwrap();
+        assert_eq!(reply, "\x1bB");
+        crate::batch::take_binary_wire().expect("binary wire payload")
+    };
+    assert!(
+        !simple_bytes.windows(10).any(|w| w == b"{\"op\":\"svg"),
+        "auto-cursor hover SVG must stay on OP_SVG_SIMPLE"
+    );
+
+    // Non-auto cursor on a flat static shape falls back to the JSON `svg` op carrying `"cu"`.
+    let cursor_svg = r##"component App
+  view
+    svg width=40 height=40 viewBox="0 0 40 40"
+      rect width=40 height=40 fill="#ff0000" cursor="pointer"
+"##;
+    let cursor_bytes = {
+        let _wire = crate::batch::bind_binary_wire(true);
+        let (_, reply) = Host::boot(
+            &contract::compile(cursor_svg).unwrap().encode(),
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            100.,
+            100.,
+        )
+        .unwrap();
+        assert_eq!(reply, "\x1bB");
+        crate::batch::take_binary_wire().expect("binary wire payload")
+    };
+    assert!(
+        cursor_bytes.windows(14).any(|w| w == b"\"cu\":\"pointer\""),
+        "custom shape cursor must encode in JSON svg op"
+    );
+
+    // `pointer-events="bounding-box"` is preserved in both JSON (`"hp":[0,0,1]`) and `OP_SVG_SIMPLE`.
+    let bb_json_src = r##"component App
+  view
+    svg width=160 height=120 viewBox="0 0 160 120"
+      path d="M80 60 L120 60 L120 100 Z" fill="#2563eb" pointer-events="bounding-box" cursor="pointer"
+"##;
+    let (_, bb_json_reply) = Host::boot(
+        &contract::compile(bb_json_src).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        200.,
+        200.,
+    )
+    .unwrap();
+    let bb_scene = scene(&bb_json_reply);
+    assert_eq!(
+        bb_scene["els"][0]["hp"],
+        serde_json::json!([0, 0, 1]),
+        "JSON scene must preserve pointer-events=bounding-box: {bb_scene}"
+    );
+
+    let bb_simple_src = r##"component App
+  view
+    svg width=160 height=120 viewBox="0 0 160 120"
+      path d="M80 60 L120 60 L120 100 Z" fill="#2563eb" pointer-events="bounding-box"
+"##;
+    let bb_simple_bytes = {
+        let _wire = crate::batch::bind_binary_wire(true);
+        let (_, reply) = Host::boot(
+            &contract::compile(bb_simple_src).unwrap().encode(),
+            NoData,
+            Box::new(MonospaceMeasurer::default()),
+            200.,
+            200.,
+        )
+        .unwrap();
+        assert_eq!(reply, "\x1bB");
+        crate::batch::take_binary_wire().expect("binary wire payload")
+    };
+    // Locate the OP_SVG_SIMPLE (0x16) op and verify `sflags` has bits 2|3|4 set (`bounding-box`).
+    assert!(
+        !bb_simple_bytes.windows(10).any(|w| w == b"{\"op\":\"svg"),
+        "flat bounding-box shape with auto cursor stays on OP_SVG_SIMPLE"
+    );
+    assert!(
+        bb_simple_bytes.contains(&0x1cu8),
+        "OP_SVG_SIMPLE sflags must encode bounding-box (bits 2|3|4 = 0x1c)"
+    );
+
+    // Rotated `vector-effect="non-scaling-stroke"` + `pointer-events="bounding-box"` preserves
+    // local object bounds and the inverse CTM in `"bb"` instead of taking post-rotation path bounds.
+    let bb_ns_src = r##"component App
+  view
+    svg width=100 height=100 viewBox="0 0 100 100"
+      rect x=30 y=30 width=40 height=40 fill="#2563eb" stroke="#111111" stroke-width=2 vector-effect="non-scaling-stroke" transform="rotate(45 50 50)" pointer-events="bounding-box"
+"##;
+    let (_, bb_ns_reply) = Host::boot(
+        &contract::compile(bb_ns_src).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        100.,
+        100.,
+    )
+    .unwrap();
+    let bb_ns_scene = scene(&bb_ns_reply);
+    let bb = bb_ns_scene["els"][0]["bb"]
+        .as_array()
+        .expect("non-scaling bounding-box must emit bb");
+    assert_eq!(bb.len(), 10, "bb must carry [x,y,w,h, inv0..inv5]: {bb:?}");
+    assert_eq!(bb[0].as_f64().unwrap(), 30.0);
+    assert_eq!(bb[1].as_f64().unwrap(), 30.0);
+    assert_eq!(bb[2].as_f64().unwrap(), 40.0);
+    assert_eq!(bb[3].as_f64().unwrap(), 40.0);
+    // Point (25, 25) is inside the rotated diamond's AABB but outside the local [30..70, 30..70] box.
+    let (a, b, c, d, tx, ty) = (
+        bb[4].as_f64().unwrap(),
+        bb[5].as_f64().unwrap(),
+        bb[6].as_f64().unwrap(),
+        bb[7].as_f64().unwrap(),
+        bb[8].as_f64().unwrap(),
+        bb[9].as_f64().unwrap(),
+    );
+    let lx = a * 25.0 + c * 25.0 + tx;
+    let ly = b * 25.0 + d * 25.0 + ty;
+    assert!(
+        !(30.0..=70.0).contains(&lx) || !(30.0..=70.0).contains(&ly),
+        "(25,25) inverse-mapped to ({lx}, {ly}) must lie outside local [30..70, 30..70]"
+    );
+    let lx_in = a * 50.0 + c * 25.0 + tx;
+    let ly_in = b * 50.0 + d * 25.0 + ty;
+    assert!(
+        (30.0..=70.0).contains(&lx_in) && (30.0..=70.0).contains(&ly_in),
+        "(50,25) inverse-mapped to ({lx_in}, {ly_in}) must lie inside local [30..70, 30..70]"
+    );
+
+    // `<g pointer-events="bounding-box" cursor="pointer">` emits `"gbb":1` and `"cu":"pointer"`.
+    let gbb_src = r##"component App
+  view
+    svg width=100 height=100 viewBox="0 0 100 100"
+      g pointer-events="bounding-box" cursor="pointer"
+        rect x=10 y=70 width=20 height=20 fill="#2563eb"
+        rect x=70 y=70 width=20 height=20 fill="#16a34a"
+"##;
+    let (_, gbb_reply) = Host::boot(
+        &contract::compile(gbb_src).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        100.,
+        100.,
+    )
+    .unwrap();
+    let gbb_scene = scene(&gbb_reply);
+    assert_eq!(
+        gbb_scene["els"][0]["gbb"], 1,
+        "group bounding-box flag: {gbb_scene}"
+    );
+    assert_eq!(
+        gbb_scene["els"][0]["cu"], "pointer",
+        "group bounding-box cursor: {gbb_scene}"
+    );
+
+    // A `<text pointer-events="bounding-box">` carries the flag too: its gaps
+    // between runs hit it.
+    let text_src = r##"component App
+  view
+    svg width=200 height=100 viewBox="0 0 200 100"
+      text x=10 y=40 pointer-events="bounding-box" cursor="pointer"
+        tspan "AB"
+        tspan x=110 "CD"
+"##;
+    let (_, text_reply) = Host::boot(
+        &contract::compile(text_src).unwrap().encode(),
+        NoData,
+        Box::new(MonospaceMeasurer::default()),
+        100.,
+        100.,
+    )
+    .unwrap();
+    let text_scene = scene(&text_reply);
+    let text = &text_scene["els"][0];
+    assert!(text["tx"].is_array(), "a text element: {text_scene}");
+    assert_eq!(text["gbb"], 1, "text bounding-box flag: {text_scene}");
+    assert_eq!(
+        text["cu"], "pointer",
+        "text bounding-box cursor: {text_scene}"
+    );
+}

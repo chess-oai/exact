@@ -101,7 +101,7 @@ private final class NativeActivationFixture {
         let metadata = header + [0] + string(app) + string(grants)
         let unit = header + [1, 0, 3]
         let number = withUnsafeBytes(of: Double(99).bitPattern.littleEndian) { Array($0) }
-        let answer = header + [2, 0] + Array(repeating: UInt8(0), count: 26) + [0] + string("") + [0, 0] + number
+        let answer = header + [2, 0] + Array(repeating: UInt8(0), count: 30) + [0] + string("") + [0, 0] + number
         var c = try String(contentsOf: root.appendingPathComponent("logic/tests/fixtures/activation.c"), encoding: .utf8)
         let substitutions = ["@ABI@": String(abi), "@REFUSE@": refuse ? "1" : "0",
             "@ENTERED@": String(entered.fileHandleForWriting.fileDescriptor), "@RELEASE@": String(release.fileHandleForReading.fileDescriptor),

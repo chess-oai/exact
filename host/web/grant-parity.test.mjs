@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { coversPath, createGrantSet, rawGrantText, scopedGrantSet } from './grant-admission.js';
@@ -7,6 +7,7 @@ import { hostFixtureFile } from './tests/glue-fixture.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { webCompiler } from '../web-js/module.mjs';
 import { renderedPages } from '../web-js/rendered-pages.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const ROOT = resolve(import.meta.dir, '../..');
 function normalized(spec) {

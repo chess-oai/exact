@@ -233,6 +233,7 @@ final class HeaderSegments: NSObject {
     private(set) var tablist: UInt32?
     private(set) var tabs: [UInt32] = []
     private var titles: [String] = []
+    private var labels: [String] = []
     private var generation = 0
     /// After a segment's press: the bar reads the app's answer.
     var onChosen: (() -> Void)?
@@ -243,17 +244,17 @@ final class HeaderSegments: NSObject {
     /// group, under a new identifier.
     func update(_ header: WindowHeader?, enabled: Bool) -> NSToolbarItemGroup? {
         guard let header, let list = header.segments else {
-            (item, tablist, tabs, titles) = (nil, nil, [], [])
+            (item, tablist, tabs, titles, labels) = (nil, nil, [], [], [])
             return nil
         }
         for tab in header.tabs { tab.rejectNativeActiveProperties(on: "NSToolbarItemGroup segment") }
-        let ids = header.tabs.map(\.id), names = header.tabs.map(\.drawnContent)
-        if item == nil || tablist != list.id || ids != tabs || names != titles {
+        let ids = header.tabs.map(\.id), names = header.tabs.map(\.drawnContent), spoken = header.tabs.map(\.segmentName)
+        if item == nil || tablist != list.id || ids != tabs || names != titles || spoken != labels {
             generation += 1
             let group = NSToolbarItemGroup(itemIdentifier: .init("exact.segments.\(list.id).\(generation)"), titles: names,
-                                           selectionMode: .selectOne, labels: nil, target: self, action: #selector(chose(_:)))
+                                           selectionMode: .selectOne, labels: spoken != names ? spoken : nil, target: self, action: #selector(chose(_:)))
             group.autovalidates = false
-            (item, tablist, tabs, titles) = (group, list.id, ids, names)
+            (item, tablist, tabs, titles, labels) = (group, list.id, ids, names, spoken)
         }
         guard let item else { return nil }
         // The tablist's name: what the overflow menu and VoiceOver call the group.

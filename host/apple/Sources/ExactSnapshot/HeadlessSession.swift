@@ -130,10 +130,10 @@ public final class HeadlessSession {
 
     /// The commands the turns since the last call sent, in order.
     public func takeCommands() -> [Command] {
-        Owner.shared.sync {
+        Owner.shared.sync({
             defer { commands.removeAll() }
             return commands
-        }
+        }, busy: [])
     }
 
     /// Boots the supplied plan, or the linked app's baked plan when nil. A `live` session
@@ -236,7 +236,7 @@ public final class HeadlessSession {
 
     /// The tree after the most recent successful turn. Asynchronous replies need `refresh`.
     public func snapshot() throws -> Snapshot {
-        try Owner.shared.sync { Result { try snapshotOnOwner() } }.get()
+        try Owner.shared.sync({ Result { try snapshotOnOwner() } }, busy: .failure(Self.busyFailure)).get()
     }
 
     @discardableResult
@@ -254,10 +254,10 @@ public final class HeadlessSession {
         public let minimumWidth: CGFloat
     }
     public func placementBox(_ node: UInt32) -> PlacementBox? {
-        Owner.shared.sync {
+        Owner.shared.sync({
             guard !core.runtime.destroyed, let v = core.runtime.placementBox(node) else { return nil }
             return PlacementBox(margins: (v[0], v[1], v[2], v[3]), authoredWidth: v[4] > 0.5, minimumWidth: v[5])
-        }
+        }, busy: nil)
     }
 
     /// Activate deferred data, drain ready replies and lay out their store changes.
@@ -320,9 +320,11 @@ public final class HeadlessSession {
     /// runner's own back of the router. Nil when Back is refused.
     @discardableResult
     public func back(root: UInt32, route key: String, at now: Double) throws -> Snapshot? {
-        switch Owner.shared.sync({ way(root: root, route: key) }) {
+        let choice = try Owner.shared.sync({ Result<NavigationBack.Way?, Error>.success(way(root: root, route: key)) },
+                                           busy: .failure(Self.busyFailure)).get()
+        switch choice {
         case .press(let control)?: return try press(control, at: now)
-        case .navigate(let location)?: return try turn { core.runtime.navigate(root, location, now: now) }
+        case .navigate?: return try turn { core.runtime.navigate(root, "\u{01}\(key)", now: now) }
         case .pop?:
             guard let batch = core.runtime.hostBack(key, now: now) else { return nil }
             return try turn { batch }
@@ -338,7 +340,9 @@ public final class HeadlessSession {
     public func back(root: UInt32, routes keys: [String], at now: Double) throws -> Snapshot? {
         var last: Snapshot?
         for key in keys {
-            guard Owner.shared.sync({ nodes[root]?.props["navigationKey"] }) == key,
+            let current = try Owner.shared.sync({ Result<String?, Error>.success(nodes[root]?.props["navigationKey"]) },
+                                                busy: .failure(Self.busyFailure)).get()
+            guard current == key,
                   let next = try back(root: root, route: key, at: now) else { break }
             last = next
             if next.nodes[root]?.props["navigationKey"] == key { break }
@@ -366,9 +370,11 @@ public final class HeadlessSession {
     @discardableResult
     public func follow(_ href: String, at now: Double) throws -> Snapshot? {
         guard href.hasPrefix("/"), !href.hasPrefix("//"), core.runtime.routeMatches(href) else { return nil }
-        let root = Owner.shared.sync {
-            nodes.values.filter { $0.props["navigationBack"] != nil && $0.handlers.contains("navigate") }.map(\.id).min()
-        }
+        let root = try Owner.shared.sync({
+            Result<UInt32?, Error>.success(
+                nodes.values.filter { $0.props["navigationBack"] != nil && $0.handlers.contains("navigate") }.map(\.id).min()
+            )
+        }, busy: .failure(Self.busyFailure)).get()
         // With no root that hears `navigate`, the runner's router goes there itself, as iOS's.
         guard let root else { return try turn { core.runtime.hostGo(href, now: now) } }
         return try turn { core.runtime.navigate(root, href, now: now) }
@@ -391,14 +397,14 @@ public final class HeadlessSession {
     /// An agent request answered by the runner (LLP 1012): `tree`, `state`, `logs`, `tags`.
     /// A development build's only: the widget extension links this session too.
     public func agent(_ request: String) -> String {
-        Owner.shared.sync { core.runtime.agent(request) }
+        Owner.shared.sync({ core.runtime.agent(request) }, busy: Runtime.busyAgent)
     }
     #endif
 
     /// A live session calls `wake` on the main queue when a request's reply is
     /// ready; the host then calls `pump(at:)`. One wake per session; nil removes it.
     public func onWake(_ wake: (() -> Void)?) {
-        Owner.shared.sync { HeadlessWakes.callbacks[wakeKey] = wake }
+        Owner.shared.syncOrLater { HeadlessWakes.callbacks[self.wakeKey] = wake }
     }
 
     private let wakeKey = HeadlessWakes.key()
@@ -414,22 +420,25 @@ public final class HeadlessSession {
         return (try? JSONSerialization.jsonObject(with: bytes) as? [String: Any]) ?? [:]
     }
 
+    private static var busyFailure: ExactFailure {
+        ExactFailure(description: Runtime.busy.error ?? "busy: the owner is waiting on this callback (LLP 1072 T5)", busy: true)
+    }
+
     private func turn(size: CGSize? = nil, _ body: () throws -> Batch) throws -> Snapshot {
-        try Owner.shared.sync {
+        try Owner.shared.sync({
             Result {
                 guard !core.runtime.destroyed else { throw ExactFailure(description: "headless session is closed") }
                 core.text.refusedMarkdown = nil
                 let batch = try body()
+                if batch.busy { throw ExactFailure(description: batch.error ?? Self.busyFailure.description, busy: true) }
                 if let error = batch.error { throw ExactFailure(description: error) }
-                if !batch.busy {
-                    assert(batch.timers == (batch.timerDueMs != nil), "non-busy headless batch timers flag must match timer_due_ms")
-                    timerDue = batch.timerDueMs
-                }
+                assert(batch.timers == (batch.timerDueMs != nil), "non-busy headless batch timers flag must match timer_due_ms")
+                timerDue = batch.timerDueMs
                 if let size { self.size = size }
                 try apply(batch)
                 return try snapshotOnOwner()
             }
-        }.get()
+        }, busy: .failure(Self.busyFailure)).get()
     }
 
     private func apply(_ batch: Batch) throws {
@@ -490,12 +499,14 @@ public final class HeadlessSession {
             // its runs carry the font the kernel measured it in.
             guard let node = nodes[id], node.kind == "text" || node.kind == "time" else { continue }
             var markdown: [ExactCore.Run]?
-            if node.props["markup"] == "markdown" {
+            let isMarkdown = node.props["markup"] == "markdown"
+            let hasAtoms = node.props["atoms"].map { !$0.isEmpty && $0 != "[]" } ?? false
+            if isMarkdown || hasAtoms {
                 let source = TextStyle.run(node.props["text"] ?? node.inline.map(\.text).joined(),
                                            style: node.style, defaultSize: rootFontSize)
-                markdown = core.text.presentation?.markdown(core.text, source: source, lineHeightRatio: node.style["line_height"]?.number,
+                markdown = core.text.presentation?.markdown(core.text, source: source, lineHeightRatio: isMarkdown ? node.style["line_height"]?.number : nil,
                                                             atoms: node.props["atoms"] ?? "", faces: node.props["atomFaces"] ?? "",
-                                                            rtl: node.style["direction"]?.string == "rtl")
+                                                            rtl: node.style["direction"]?.string == "rtl", plain: !isMarkdown)
                 if markdown == nil { core.text.refusedMarkdown = id }
             }
             nodes[id]?.textLines = HeadlessLines(node: node, engine: core.text, language: language,
@@ -524,10 +535,14 @@ private enum HeadlessWakes {
     static func key() -> UInt { lock.withLock { last += 1; return last } }
     static let call: ExactWakeFn = { ctx in
         let key = UInt(bitPattern: ctx)
-        DispatchQueue.main.async {
-            let wake = Owner.shared.sync { callbacks[key] }
+        func deliver() {
+            guard let wake = Owner.shared.sync({ Optional(callbacks[key]) }, busy: nil) else {
+                Owner.shared.whenIdle { deliver() }
+                return
+            }
             wake?()
         }
+        DispatchQueue.main.async { deliver() }
     }
 }
 
@@ -539,7 +554,7 @@ fileprivate final class HeadlessLines {
     private var build: (() -> (Value, settled: Bool))?
     typealias Value = (lines: [HeadlessSession.Line], runs: [HeadlessSession.Run])
     private var cached: Value?
-    var computed: Bool { Owner.shared.sync { cached != nil } }
+    var computed: Bool { Owner.shared.sync({ cached != nil }, busy: false) }
     var value: Value {
         Owner.shared.sync {
             if let cached { return cached }

@@ -188,6 +188,7 @@ fn replaced_rust_module_deadlines_time_out_on_native_executor() {
         w.u8(0); // observed
         w.u32(0); // topics
         w.u32(0); // entropy
+        w.u32(0); // facts
         w.u32(0); // writes
         w.u8(0); // unkeyed_read
         w.u32(0); // read_keys
@@ -579,6 +580,7 @@ fn replaced_rust_module_keepalive_enforces_contract_on_native_executor() {
         w.u8(0); // observed
         w.u32(0); // topics
         w.u32(0); // entropy
+        w.u32(0); // facts
         w.u32(0); // writes
         w.u8(0); // unkeyed_read
         w.u32(0); // read_keys

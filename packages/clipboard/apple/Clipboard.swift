@@ -42,6 +42,8 @@ public final class ClipboardModule: ExactPackage {
     /// Reads in flight on `readQueue` (kept separate from `queue` so a paste-permission sheet never stalls writes).
     private var reads: [Int: (request: Int?, reply: ([String: Any]) -> Void)] = [:]
     private var readSerial = 0
+    /// Opaque session-local token cached for the last probed native change count (LLP 1133.006 D6a).
+    private var observedChange: (board: String, count: Int, token: String)?
     private var writes = 0
     private let queue = DispatchQueue(label: "exact.clipboard", qos: .userInitiated)
     private let readQueue = DispatchQueue(label: "exact.clipboard.read", qos: .userInitiated)
@@ -58,7 +60,7 @@ public final class ClipboardModule: ExactPackage {
         case "has", "changeCount":
             reply(probe(name, args))
         case "read", "readText":
-            read(textOnly: name == "readText", reply: reply)
+            read(textOnly: name == "readText", args: args, reply: reply)
         case "write":
             guard let items = args["data"] as? [Any] else { return reply(refused("TypeError", "write takes a list of ClipboardItem")) }
             write(items, apple: args["apple"], reply: reply)
@@ -86,6 +88,7 @@ public final class ClipboardModule: ExactPackage {
         if let w = inFlight { inFlight = nil; latest += 1; w.reply(refused("AbortError", "the session ended")) }
         let pendingReads = reads
         reads.removeAll()
+        observedChange = nil
         for r in pendingReads.values { r.reply(["error": "AbortError", "message": "the session ended"]) }
         done()
     }
@@ -333,7 +336,16 @@ public final class ClipboardModule: ExactPackage {
         // https://developer.apple.com/documentation/uikit/uipasteboard#Using-pasteboards
         // https://developer.apple.com/documentation/uikit/uipasteboard/changecount
         #endif
-        if name == "changeCount" { return ["exact:answer": String(board.changeCount)] }
+        if name == "changeCount" {
+            let boardName = board.name.rawValue
+            let count = board.changeCount
+            if let seen = observedChange, seen.board == boardName, seen.count == count {
+                return ["exact:answer": seen.token]
+            }
+            let token = UUID().uuidString
+            observedChange = (boardName, count, token)
+            return ["exact:answer": token]
+        }
         assert(name == "has")
         guard let type = args["type"] as? String else {
             return ["error": "TypeError", "message": "has takes a MIME type string"]
@@ -358,13 +370,27 @@ public final class ClipboardModule: ExactPackage {
         return ["error": "NotReadableError", "message": "pasteboard types unavailable"]
     }
 
-    private func read(textOnly: Bool, reply: @escaping ([String: Any]) -> Void) {
+    private struct ReadSelection {
+        let text: Bool
+        let image: Bool
+        static let all = ReadSelection(text: true, image: true)
+    }
+
+    private static func readSelection(_ args: [String: Any]) throws -> ReadSelection {
+        guard let raw = args["types"] else { return .all }
+        guard let list = raw as? [String] else {
+            throw FileRefusal(code: "TypeError", message: "types must be a list of MIME type strings")
+        }
+        return ReadSelection(text: list.contains("text/plain"), image: list.contains("image/png"))
+    }
+
+    private func read(textOnly: Bool, args: [String: Any], reply: @escaping ([String: Any]) -> Void) {
         readSerial += 1
         let token = readSerial
         reads[token] = (context.request, reply)
         readQueue.async { [weak self] in
             guard let self else { return }
-            let (answer, files) = self.readSync(textOnly: textOnly)
+            let (answer, files) = self.readSync(textOnly: textOnly, args: args)
             DispatchQueue.main.async { [weak self] in
                 guard let self, let pending = self.reads.removeValue(forKey: token) else {
                     for url in files { try? FileManager.default.removeItem(at: url) }
@@ -375,10 +401,14 @@ public final class ClipboardModule: ExactPackage {
         }
     }
 
-    private func readSync(textOnly: Bool) -> ([String: Any], [URL]) {
+    private func readSync(textOnly: Bool, args: [String: Any]) -> ([String: Any], [URL]) {
         var files: [URL] = []
         do {
+            let want = textOnly ? ReadSelection(text: true, image: false) : try Self.readSelection(args)
             let items = try readItems()
+            if !want.text && !want.image {
+                return (["exact:answer": [[String: String]]()], [])
+            }
             if textOnly {
                 for item in items {
                     if let text = try plainText(item) { return (["exact:answer": text], []) }
@@ -390,12 +420,12 @@ public final class ClipboardModule: ExactPackage {
             do {
                 for item in items {
                     var record: [String: String] = [:]
-                    if let text = try plainText(item, loaded: !records.isEmpty) {
+                    if want.text, let text = try plainText(item, loaded: !records.isEmpty) {
                         textBytes += text.utf8.count
                         guard textBytes <= Self.mostText else { throw FileRefusal(code: "DataError", message: "text/plain is over 1 MiB") }
                         record["text/plain"] = text
                     }
-                    if let image = Self.imageType(types(item)) {
+                    if want.image, let image = Self.imageType(types(item)) {
                         guard let data = try data(item, image.identifier) else { throw readFailure(loaded: !record.isEmpty || !records.isEmpty) }
                         let (path, url) = try keepPNG(data, type: image.format, total: &imageBytes)
                         files.append(url)

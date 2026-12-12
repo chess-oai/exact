@@ -162,6 +162,9 @@ package final class Shadow {
     /// has that number only once this tree is the renderer's.
     private func mirror(_ view: UIView, in pass: Pass, width w: Int, height h: Int, scale: CGFloat) -> Bool {
         self.pass = pass
+        let wasLayered = Capture.canvasesLayered
+        Capture.canvasesLayered = true
+        defer { Capture.canvasesLayered = wasLayered }
         let root = pass.root
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -280,18 +283,30 @@ package final class Shadow {
         let sublayers = layer.settledSublayers ?? []
         var children: [CALayer] = []
         if let node = view as? NodeView, node.kind == "canvas" {
-            // The canvas's own picture, read back from the module — the last
-            // one while nothing on it changed.
-            let picture = node.canvases?.picture(of: node)
-            if (shadow.contents as AnyObject?) !== picture { shadow.contents = picture }
-            if shadow.contentsGravity != .resize { shadow.contentsGravity = .resize }
-            for sub in sublayers {
-                guard let subView = sub.delegate as? UIView, subView !== node.metal else { continue }
-                if subView === node.overlay, subView.alpha == 0 { continue }
+            // When `node.metal` exists, its mirror carries the canvas readback above
+            // `node.layer`'s backing store (preserving any `boxDrawn` background or
+            // border, and obeying `clipBox`'s clip while `focusRing` stays unclipped
+            // on `node.layer`).
+            if node.metal == nil, !node.cssVisibilityHidden, let picture = node.canvases?.picture(of: node) {
+                let readback = CALayer()
+                readback.frame = node.laidOutBox
+                readback.contents = picture
+                readback.contentsGravity = .resize
+                children.append(readback)
+            }
+            for sub in sublayers where !(sub is CAMetalLayer) {
+                if let subView = sub.delegate as? UIView, subView === node.overlay, subView.alpha == 0 { continue }
                 children.append(mirror(sub))
             }
+        } else if let owner = view?.canvasMetalOwner {
+            let picture = owner.cssVisibilityHidden ? nil : owner.canvases?.picture(of: owner)
+            if (shadow.contents as AnyObject?) !== picture { shadow.contents = picture }
+            if picture != nil, shadow.contentsGravity != .resize { shadow.contentsGravity = .resize }
         } else {
-            for sub in sublayers where !(sub is CAMetalLayer) { children.append(mirror(sub)) }
+            for sub in sublayers where !(sub is CAMetalLayer) {
+                if let subView = sub.delegate as? UIView, subView.canvasOverlayOwner != nil, subView.alpha == 0 { continue }
+                children.append(mirror(sub))
+            }
         }
         // The sublayers, re-attached only when the list changed: during a
         // scroll nothing here does.

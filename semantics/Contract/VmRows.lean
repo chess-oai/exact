@@ -231,6 +231,14 @@ theorem owned_slot_nearest (root : Option Value) (r slot : Nat) (arm : Option Na
       (slots.find? (·.1 == slot)).map (·.2) := by
   simp [slotValue]
 
+structure FnCaller where
+  code : Code
+  machine : Machine
+  callbackExtents : List Extent := []
+  fnLimit : Option Nat := none
+  fnArity : Option Nat := none
+  deriving Inhabited
+
 structure Caller where
   code : Code
   env : Vm.Env
@@ -239,6 +247,9 @@ structure Caller where
   /-- Extents of in-flight callbacks, innermost first, parallel to
   `machine.cbs`. -/
   callbackExtents : List Extent := []
+  fnCallers : List FnCaller := []
+  fnLimit : Option Nat := none
+  fnArity : Option Nat := none
   deriving Inhabited
 
 structure State extends Caller where
@@ -250,6 +261,30 @@ structure State extends Caller where
   resourceOwners : List (Option (Nat × Nat)) := []
   deriving Inhabited
 
+def enterFn (s : State) (fnIdx : Nat) (row : Vm.FnRow) (win : List Value) : State :=
+  let saved : FnCaller :=
+    { code := s.code, machine := s.machine, callbackExtents := s.callbackExtents,
+      fnLimit := s.fnLimit, fnArity := s.fnArity }
+  { s with
+    code := row.body
+    machine := { pc := 0, stack := [], locals := win, cbs := [], fx := s.machine.fx }
+    callbackExtents := []
+    fnCallers := saved :: s.fnCallers
+    fnLimit := some fnIdx
+    fnArity := some row.arity }
+
+def resumeFn (s : State) (v : Value) (fx : Vm.Effects) (caller : FnCaller) (rest : List FnCaller) : State :=
+  { s with
+    code := caller.code
+    machine := { caller.machine with
+      pc := caller.machine.pc + 1
+      stack := v :: caller.machine.stack
+      fx }
+    callbackExtents := caller.callbackExtents
+    fnCallers := rest
+    fnLimit := caller.fnLimit
+    fnArity := caller.fnArity }
+
 def enter (s : State) (row : Row) (frames : List InstanceFrame) : State :=
   { code := row.code
     env := { s.env with
@@ -259,6 +294,9 @@ def enter (s : State) (row : Row) (frames : List InstanceFrame) : State :=
     regions := frames
     machine := .init
     callbackExtents := []
+    fnCallers := []
+    fnLimit := none
+    fnArity := none
     callers := s.toCaller :: s.callers
     calls := s.calls + 1
     listSteps := s.listSteps
@@ -816,6 +854,17 @@ def advanceState (rows : List (Option Row)) (s : State) : AdvanceResult :=
           | some fs => .next (enter s row fs)
           | none => .trapped Trap.badScope called
       | none => stepCharged rows s callbackEnd
+    | some (.callFn fnIdx base) =>
+      if s.fnCallers.length ≥ Vm.maxFnDepth || s.fnLimit.any (fun lim => fnIdx ≥ lim) then
+        .trapped .malformed s
+      else match s.env.fns[fnIdx]? with
+        | none => .trapped .malformed s
+        | some row =>
+          if !row.value || base + row.arity > s.machine.locals.length then
+            .trapped .malformed s
+          else
+            let win := (s.machine.locals.drop base).take row.arity
+            .next (enterFn s fnIdx row win)
     | _ => stepCharged rows s callbackEnd
   else stepCharged rows s callbackEnd
 where
@@ -843,9 +892,16 @@ where
             | _, _ => s.callbackExtents
         .next { s with machine := m, callbackExtents }
       | .ok (.done v fx) =>
-        match s.callers with
-        | [] => .done v fx s
-        | c :: cs => .next (resume s v c cs)
+        match s.fnCallers with
+        | fc :: fcs =>
+          if s.fnArity.any (fun a => s.machine.locals.length ≠ a) || s.machine.stack.length > 1 then
+            .trapped .malformed s
+          else
+            .next (resumeFn s v fx fc fcs)
+        | [] =>
+          match s.callers with
+          | [] => .done v fx s
+          | c :: cs => .next (resume s v c cs)
 
 inductive Result where
   | next (s : State)

@@ -343,3 +343,129 @@ test('a non-driven JS-target boot preserves memberKeys when discarding fault row
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('the JS renderer carries remaining source rules, faultRows, and memberKeys so hydration does not spend them again', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { pageServer } = await import('../web-js/render.mjs');
+  const { suiteBrowser } = await import('../../scripts/agent-launch.mjs');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-js-render-faults-'));
+  let server;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({
+      name: 'FaultRenderCheck',
+      app: { name: 'FaultRenderCheck', id: 'dev.exact.faultrendercheck' },
+    }));
+    writeFileSync(resolve(dir, 'app.ts'), [
+      'export const grants = "";',
+      'export async function answer(source: string, args: unknown[]) {',
+      '  if (source === "feed") return `LIVE:${args[0]}`;',
+      '  if (source === "stub") return { label: "LIVE_STUB" };',
+      '  if (source === "extra") return "EXTRA_LIVE";',
+      '  throw new Error(`unknown ${source}`);',
+      '}',
+      '',
+    ].join('\n'));
+    writeFileSync(resolve(dir, 'app.contract'), [
+      'shape Badge',
+      '  label: string',
+      '',
+      'routes nav',
+      '  home "/" render=request',
+      '',
+      'component App',
+      '  state items = ["k1", "k2"]',
+      '  state arg = "a"',
+      '  resource one = feed(arg) as shape string',
+      '  resource rows = feed(x) for x in items key=x as shape string',
+      '  resource badge = stub() as shape Badge',
+      '  resource ok = extra() as shape string',
+      '  action retry',
+      '    arg = "b"',
+      '    items = ["k1", "k2"]',
+      '  view',
+      '    column',
+      '      text id="one" (failed(one) ? "ONE:FAIL" : `ONE:${one}`)',
+      '      text id="rows" `${failed(rows) ? "R:FAIL" : "R:OK"}|${rows.join(",")}`',
+      '      text id="badge" badge.label',
+      '      text id="ok" ok',
+      '      button id="retry" press=retry',
+      '        text "Retry"',
+      '',
+    ].join('\n'));
+
+    const dist = resolve(dir, 'dist');
+    const built = spawnSync('bun', [resolve(ROOT, 'host/web-js/build.mjs'), 'app', '--render', 'js', '--out', dist], {
+      env: { ...process.env, EXACT_APP_DIR: dir },
+      encoding: 'utf8',
+    });
+    expect(built.status, built.stderr).toBe(0);
+
+    // `fail source feed times 2` fails `one` and `rows` member `k1`, leaving `k2` live; `answer source stub` answers `badge`.
+    const launchFaults = [
+      'feed\t2\t2\t0\t1\t{"source":true}\t0',
+      'stub\t-\t-\t0\t1\t{"source":true,"answer":{"label":"FIXTURE"}}\t0',
+    ].join('\n');
+    const page = pageServer(dist, undefined, () => {});
+    const headerVal = Buffer.from(launchFaults).toString('base64');
+    const rendered = await page('/?agent=1&failFetch=1', name => name === 'x-exact-faults' ? headerVal : undefined);
+    expect(rendered.status).toBe(200);
+    const html = String(rendered.body);
+
+    const cpMatch = /<script type="application\/vnd\.exact\.checkpoint"[^>]*>([\s\S]*?)<\/script>/.exec(html);
+    expect(cpMatch).toBeTruthy();
+    const cp = JSON.parse(cpMatch[1]);
+
+    // Fault-settled rows are omitted from `answers` and carried in `faultRows` alongside remaining `faults` and `memberKeys`.
+    expect(cp.answers.map(r => r[0])).toEqual(['rows', 'ok']);
+    expect(cp.memberKeys).toEqual([[0, 's:k2']]);
+    expect(cp.faults).toContain('feed\t2\t0\t2\t1\t{"source":true}\t2');
+    expect(cp.faults).toContain('stub\t-\t-\t1\t1\t{"source":true,"answer":{"label":"FIXTURE"}}\t0');
+    expect(cp.faultRows.map(r => [r[0][0], r[1], r[2], r[6] !== null, r[8]])).toEqual([
+      ['one', null, true, true, false],
+      ['rows', 's:k1', true, true, false],
+      ['badge', null, false, false, true],
+    ]);
+
+    // Hydrate the rendered page in Chromium under the original unspent launch faults: the spent `feed` rule must NOT fire again.
+    server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === '/') return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+        return new Response(Bun.file(resolve(dist, u.pathname.slice(1))));
+      },
+    });
+    const browser = await suiteBrowser();
+    const tab = await browser.newPage();
+    await tab.addInitScript(spec => { globalThis.__exactLaunchFaults = spec; }, launchFaults);
+    await tab.goto(`http://127.0.0.1:${server.port}/?agent=1&failFetch=1`, { waitUntil: 'networkidle' });
+    await tab.waitForSelector('#one');
+
+    const before = await tab.evaluate(() => ({
+      one: document.getElementById('one').textContent,
+      rows: document.getElementById('rows').textContent,
+      badge: document.getElementById('badge').textContent,
+      ok: document.getElementById('ok').textContent,
+      feedRule: globalThis.__exactFaults?.entries?.find(e => e.prefix === 'feed'),
+    }));
+    expect(before.one).toBe('ONE:FAIL');
+    expect(before.rows).toBe('R:FAIL|,LIVE:k2');
+    expect(before.badge).toBe('FIXTURE');
+    expect(before.ok).toBe('EXTRA_LIVE');
+    expect(before.feedRule).toMatchObject({ family: 'source', prefix: 'feed', times: 2, left: 0, hits: 2, failureHits: 2 });
+
+    // Changing `arg` to `"b"` asks `feed("b")`; since `left` was already 0 from the checkpoint, it succeeds live!
+    await tab.click('#retry');
+    await tab.waitForFunction(() => document.getElementById('one')?.textContent === 'ONE:LIVE:b');
+    const after = await tab.evaluate(() => ({
+      one: document.getElementById('one').textContent,
+      feedRule: globalThis.__exactFaults?.entries?.find(e => e.prefix === 'feed'),
+    }));
+    expect(after.one).toBe('ONE:LIVE:b');
+    expect(after.feedRule.hits).toBe(2);
+    await tab.close();
+  } finally {
+    server?.stop?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20000);

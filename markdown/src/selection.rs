@@ -15,8 +15,18 @@ pub struct Selection {
     pub mixed: bool,
     /// The common link target, or empty when there is none or it is mixed.
     pub link: String,
-    /// Space-separated command names unavailable in a fenced code block.
+    /// Space-separated command names unavailable at this selection.
     pub unavailable: String,
+}
+
+impl Selection {
+    /// Literal text has no formatting commands.
+    pub fn literal() -> Self {
+        Self {
+            unavailable: "bold italic code strike link heading bullet ordered task quote codeblock footnote figure indent outdent toggleTask newline".into(),
+            ..Self::default()
+        }
+    }
 }
 
 fn block_formats(kind: &BlockKind, quote: u8) -> Vec<String> {

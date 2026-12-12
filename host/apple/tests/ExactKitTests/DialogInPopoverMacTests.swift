@@ -259,8 +259,9 @@ class DialogInPopoverMacTests: XCTestCase {
         XCTAssertTrue(window.attachedSheet === alert.window)
         XCTAssertTrue(p.menus.isOpen(pop))
         XCTAssertTrue(p.dialogs.focusOwner(window) === previous)
-        XCTAssertEqual(p.openTopLayer.frames.map { $0.0 }, [3, 5])
-        XCTAssertEqual(p.openTopLayer.modal, 1)
+        // The `manual` popover stays open beneath the modal, as HTML's `showModal` leaves it.
+        XCTAssertEqual(p.openTopLayer.frames.map { $0.0 }, [3, 16, 5])
+        XCTAssertEqual(p.openTopLayer.modal, 2)
         p.apply(wireBatch([]))
         click(NSPoint(x: 450, y: 40), in: window, presenter: p)
         escape(in: window, presenter: p)
@@ -268,8 +269,8 @@ class DialogInPopoverMacTests: XCTestCase {
         if !painted {
             p.dialogCommand("showModal", "inner")
             let front = try XCTUnwrap(alert.window.attachedSheet)
-            XCTAssertEqual(p.openTopLayer.frames.map { $0.0 }, [3, 5, 11])
-            XCTAssertEqual(p.openTopLayer.modal, 2)
+            XCTAssertEqual(p.openTopLayer.frames.map { $0.0 }, [3, 16, 5, 11])
+            XCTAssertEqual(p.openTopLayer.modal, 3)
             XCTAssertFalse(p.views[12]!.inert)
             XCTAssertTrue(p.dialogs.focusOwner(front) === p.views[12]?.field)
             escape(in: front, presenter: p)
@@ -283,7 +284,7 @@ class DialogInPopoverMacTests: XCTestCase {
         XCTAssertFalse(p.alerts.isOpen(dialog))
         XCTAssertTrue(p.menus.isOpen(pop) && !pop.inert)
         XCTAssertTrue(p.dialogs.focusOwner(window) === focusBeforeClosing)
-        XCTAssertEqual(p.openTopLayer.frames.map { $0.0 }, [3])
+        XCTAssertEqual(p.openTopLayer.frames.map { $0.0 }, [3, 16])
         click(NSPoint(x: 450, y: 40), in: window, presenter: p)
         XCTAssertFalse(p.menus.isOpen(pop))
     }
@@ -535,8 +536,9 @@ extension SheetHostMacTests {
         XCTAssertLessThan(sheetDepth, popupDepth, "window levels \(sheet.level.rawValue), \(popup.level.rawValue)")
         XCTAssertTrue(popup.ignoresMouseEvents)
         XCTAssertEqual(native.popover.behavior, .applicationDefined)
-        XCTAssertEqual(p.openTopLayer.frames.map { $0.0 }, [pop.id, dialog.id])
-        XCTAssertEqual(p.openTopLayer.modal, 1)
+        // The `manual` one stays open beneath the modal, as HTML's `showModal` leaves it.
+        XCTAssertEqual(p.openTopLayer.frames.map { $0.0 }, [painted.id, pop.id, dialog.id])
+        XCTAssertEqual(p.openTopLayer.modal, 2)
         XCTAssertTrue(p.dialogs.focusOwner(sheet) === (try f.node("edit")).field)
         clicksArriveAsInTheKeyWindow()
         let reply = f.session.agentInstance.tap(["id": Int(try f.node("edit").id)])
@@ -576,7 +578,7 @@ extension SheetHostMacTests {
         XCTAssertFalse(reopened === outgoing)
         XCTAssertTrue(pop.superview === reopened.content)
         XCTAssertFalse(pop.isDescendant(of: outgoing.content))
-        XCTAssertEqual(p.openTopLayer.frames.map { $0.0 }, [pop.id])
+        XCTAssertEqual(p.openTopLayer.frames.map { $0.0 }, [painted.id, pop.id])
     }
 
     func testTheNativePopoverAndSheetExchangeTheKeyWindow() throws {

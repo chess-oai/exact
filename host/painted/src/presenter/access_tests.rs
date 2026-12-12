@@ -350,22 +350,20 @@ fn shelfs_library_is_read_bar_then_page_then_navigation_bar() {
         ]
     );
     assert_eq!(nodes[2].value, "Search", "a hosted field's placeholder");
-    // The page: the filter's tabs, which stand over the list and are no
-    // row of it (LLP 1115.000 D16), then the list, a scroller that can go
-    // on and holds each row that shows, a row one node named by its words,
-    // which opens and has a menu.
-    let filter = &nodes[3];
+    // The page: the list, a scroller that can go on and holds the filter's
+    // tabs at the top (no row of it, LLP 1115.000 D16) followed by each row
+    // that shows, a row one node named by its words, which opens and has a
+    // menu.
+    let list = &nodes[3];
+    assert_eq!(list.view, id(&p, "library-list"));
+    assert_eq!((list.role, list.parent), (role::SCROLLER, 0));
+    assert_eq!(list.flags, flag::FORWARD);
+    let filter = &nodes[4];
     assert_eq!(filter.name, "Filter");
     assert_eq!(
         (filter.role, filter.parent, filter.set),
-        (role::TABLIST, 0, (0, 4))
+        (role::TABLIST, list.id, (0, 4))
     );
-    let list = nodes
-        .iter()
-        .find(|n| n.view == id(&p, "library-list"))
-        .expect("the list");
-    assert_eq!((list.role, list.parent), (role::SCROLLER, 0));
-    assert_eq!(list.flags, flag::FORWARD);
     let all = named(&nodes, "All");
     assert_eq!(
         (all.role, all.parent, all.set),

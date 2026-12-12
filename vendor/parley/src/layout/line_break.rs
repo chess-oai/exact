@@ -784,6 +784,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         && text_wrap_mode == TextWrapMode::Wrap
                         // If we're at the start of the line, this particular cluster will never fit, so it's not a valid emergency break opportunity.
                         && self.state.line.x != 0.0
+                        // Keep preserved ignored controls (`\r`, `\u{c}`) grouped with what follows them.
+                        && !self
+                            .state
+                            .cluster_idx
+                            .checked_sub(1)
+                            .and_then(|i| self.layout.data.clusters.get(i))
+                            .is_some_and(|c| c.info.is_ignored_control())
                         {
                             let clone_fits = if has_clone && self.state.emergency_boundary.is_some()
                             {
@@ -843,7 +850,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             self.state.append_cluster_to_line(next_x, line_height);
                             if whitespace != Whitespace::None {
                                 self.state.line.trailing_ws += advance;
-                            } else {
+                            } else if !cluster.data.info.is_ignored_control() {
                                 self.state.line.trailing_ws = 0.0;
                             }
                             if is_space {
@@ -872,7 +879,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             // Case: cluster is a space character (and wrapping is enabled)
                             //
                             // We hang any overflowing whitespace and then line-break.
-                            if whitespace == Whitespace::Space
+                            let ignored = cluster.data.info.is_ignored_control();
+                            if (whitespace == Whitespace::Space
+                                || (ignored && self.state.line.trailing_ws > 0.0))
                                 && text_wrap_mode == TextWrapMode::Wrap
                                 && !space_clone_overflows
                             {
@@ -881,10 +890,12 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 }
                                 self.state.append_cluster_to_line(next_x, line_height);
                                 self.state.line.trailing_ws += advance;
-                                // Spaces that end the text or a hard line all hang on
-                                // this line: there is nothing after them to wrap, and
-                                // starting a line here would add an empty one.
-                                if self.only_spaces_until_hard_break() {
+                                // Spaces (and preserved ignored controls among them) that
+                                // end the text or a hard line, or continue a hanging run
+                                // across an ignored control, stay on this line.
+                                if self.only_spaces_until_hard_break()
+                                    || self.next_continues_ignored_hanging(ignored)
+                                {
                                     continue;
                                 }
                                 return self.start_new_line(
@@ -939,7 +950,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 self.state.append_cluster_to_line(next_x, line_height);
                                 if whitespace != Whitespace::None {
                                     self.state.line.trailing_ws += advance;
-                                } else {
+                                } else if !cluster.data.info.is_ignored_control() {
                                     self.state.line.trailing_ws = 0.0;
                                 }
                             }
@@ -1133,6 +1144,22 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         }
     }
 
+    /// Whether the next cluster continues a hanging space run across a
+    /// preserved ignored control (`\r` or `\u{c}`) without opening a break.
+    fn next_continues_ignored_hanging(&self, current_ignored: bool) -> bool {
+        let Some(next) = self.layout.data.clusters.get(self.state.cluster_idx) else {
+            return false;
+        };
+        if matches!(
+            next.info.boundary(),
+            Boundary::Line | Boundary::Mandatory
+        ) {
+            return false;
+        }
+        next.info.is_ignored_control()
+            || (current_ignored && next.info.whitespace() == Whitespace::Space)
+    }
+
     /// Whether every cluster after the current one, up to the next newline or
     /// the end of the text, is a space (and no inline box follows).
     fn only_spaces_until_hard_break(&self) -> bool {
@@ -1145,9 +1172,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         }
         data.clusters[self.state.cluster_idx..]
             .iter()
-            .map(|c| c.info.whitespace())
-            .take_while(|w| *w != Whitespace::Newline)
-            .all(|w| w == Whitespace::Space)
+            .take_while(|c| c.info.whitespace() != Whitespace::Newline)
+            .all(|c| c.info.whitespace() == Whitespace::Space || c.info.is_ignored_control())
     }
 
     #[inline]
@@ -1184,8 +1210,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         if range.is_empty() || range.end != self.lines.line_items.len() {
             return;
         }
-        let is_ws =
-            |c: &ClusterData| matches!(c.info.whitespace(), Whitespace::Space | Whitespace::Tab);
+        let is_ws = |c: &ClusterData| {
+            matches!(c.info.whitespace(), Whitespace::Space | Whitespace::Tab)
+                || c.info.is_ignored_control()
+        };
         let mut idx = range.end;
         while idx > range.start {
             idx -= 1;
@@ -1309,27 +1337,38 @@ impl<'a, B: Brush> BreakLines<'a, B> {
 
         // Compute size of line's trailing whitespace. "Trailing" is considered the right edge
         // for LTR text and the left edge for RTL text (the line box's direction).
-        let run = if self.layout.data.line_level & 1 != 0 {
-            self.lines.line_items[line.item_range.clone()].first()
-        } else {
-            self.lines.line_items[line.item_range.clone()].last()
-        };
-        line.metrics.trailing_whitespace = run
-            .filter(|item| item.is_text_run() && item.has_trailing_whitespace)
-            .map(|run| {
-                fn whitespace_advance<'c, I: Iterator<Item = &'c ClusterData>>(clusters: I) -> f32 {
-                    clusters
-                        .take_while(|cluster| cluster.info.whitespace() != Whitespace::None)
-                        .map(|cluster| cluster.advance)
-                        .sum()
+        let items = &self.lines.line_items[line.item_range.clone()];
+        let mut trailing_ws = 0.0;
+        let walk = |item: &LineItemData, trailing_ws: &mut f32| -> bool {
+            if !item.is_text_run() {
+                return false;
+            }
+            let clusters = &self.layout.data.clusters[item.cluster_range.clone()];
+            for cluster in clusters.iter().rev() {
+                if cluster.info.whitespace() != Whitespace::None
+                    || cluster.info.is_ignored_control()
+                {
+                    *trailing_ws += cluster.advance;
+                } else {
+                    return false;
                 }
-
-                // Clusters are in logical order in RTL runs too: trailing
-                // whitespace is at the logical end of the run.
-                let clusters = &self.layout.data.clusters[run.cluster_range.clone()];
-                whitespace_advance(clusters.iter().rev())
-            })
-            .unwrap_or(0.0);
+            }
+            true
+        };
+        if self.layout.data.line_level & 1 != 0 {
+            for item in items {
+                if !walk(item, &mut trailing_ws) {
+                    break;
+                }
+            }
+        } else {
+            for item in items.iter().rev() {
+                if !walk(item, &mut trailing_ws) {
+                    break;
+                }
+            }
+        }
+        line.metrics.trailing_whitespace = trailing_ws;
 
         if !have_metrics {
             // Line consisting entirely of whitespace?

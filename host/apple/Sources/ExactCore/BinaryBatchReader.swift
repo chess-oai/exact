@@ -681,6 +681,7 @@ package struct BinaryBatchReader {
             let hasRequest = f2 & (1 << 1) != 0
             let hasLastRequest = f2 & (1 << 2) != 0
             let hasFixed = f2 & (1 << 3) != 0
+            let hasVisibleRange = f2 & (1 << 4) != 0
 
             let revision = try varU64()
             let sequence = try varU64()
@@ -699,11 +700,25 @@ package struct BinaryBatchReader {
                 let mask = Int(try u8())
                 let leadSeconds = try f64()
                 let maxLead = try f64()
-                if mask <= 15 && b0 <= b1 && leadSeconds >= 0 && maxLead >= 0 {
+                var visibleRange: [Double]? = nil
+                var visibleRangeMask = 0
+                var visibleRangeValid = true
+                if hasVisibleRange {
+                    let vr0 = try f64(), vr1 = try f64()
+                    let vMask = Int(try u8())
+                    if vr0 <= vr1 && vMask <= 3 {
+                        visibleRange = [vr0, vr1]
+                        visibleRangeMask = vMask
+                    } else {
+                        visibleRangeValid = false
+                    }
+                }
+                if mask <= 15 && b0 <= b1 && leadSeconds >= 0 && maxLead >= 0 && visibleRangeValid {
                     window = CollectionSnapshot.Window(
                         built: [b0, b1], retire: [r0, r1], reveal: [v0, v1],
                         edges: [e0, e1], margin: [m0, m1], mask: mask,
-                        leadSeconds: leadSeconds, maxLead: maxLead
+                        leadSeconds: leadSeconds, maxLead: maxLead,
+                        visibleRange: visibleRange, visibleRangeMask: visibleRangeMask
                     )
                 }
             }

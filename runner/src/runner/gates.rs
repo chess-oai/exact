@@ -32,7 +32,7 @@ struct DeadlineInputs {
     waits: WaitKinds,
     takeover: Option<f64>,
     stopped: bool,
-    other: [Option<f64>; 19],
+    other: [Option<f64>; 20],
 }
 
 impl<D: DataSource> Runner<D> {
@@ -168,7 +168,7 @@ impl<D: DataSource> Runner<D> {
         due
     }
 
-    fn timer_deadline(&self, stopped: bool, other: [Option<f64>; 19]) -> Option<f64> {
+    fn timer_deadline(&self, stopped: bool, other: [Option<f64>; 20]) -> Option<f64> {
         self.timers
             .iter()
             .enumerate()
@@ -220,7 +220,7 @@ impl<D: DataSource> Runner<D> {
             .reduce(f64::min)
     }
 
-    fn other_timer_inputs(&self) -> [Option<f64>; 19] {
+    fn other_timer_inputs(&self) -> [Option<f64>; 20] {
         [
             self.wake_due(),
             // An input held behind a change action's receipt (`inputs.rs`).
@@ -231,6 +231,8 @@ impl<D: DataSource> Runner<D> {
             self.presence_due_ms(),
             // A resource a turn over its budget refused, asked again (`overrun.rs`).
             self.reask_due_ms(),
+            // Store readers a refused commit's kept writes made stale (`module_work.rs`).
+            self.readers_owed_due(),
             // An answer waiting on its own timer (`data_timers.rs`).
             self.data_timer_due_ms()
                 .filter(|_| !self.invocation_stops_timers()),

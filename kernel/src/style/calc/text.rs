@@ -11,11 +11,16 @@ pub(crate) fn ident(name: &str, out: &mut String) {
     let _ = cssparser::serialize_identifier(name, out);
 }
 
-/// A length's tree as CSS: a lone value as itself, anything else as a
-/// math function.
+/// Whether `v` can be written as a bare numeric CSS token without `calc()`.
+fn bare(v: f64) -> bool {
+    v.is_finite() && !(v == 0.0 && v.is_sign_negative())
+}
+
+/// A length's tree as CSS: a lone finite, non-negative-zero value as itself,
+/// anything else as a math function.
 pub(crate) fn length(root: &Node, out: &mut String) {
     match root {
-        Node::Value(v, unit) => value(*v, *unit, out),
+        Node::Value(v, unit) if bare(*v) => value(*v, *unit, out),
         _ => math_function(root, out),
     }
 }
@@ -220,4 +225,58 @@ fn value(v: f64, unit: Unit, out: &mut String) {
 /// A finite number in its shortest form that reads back as itself.
 pub(super) fn number(v: f64) -> String {
     exact_num::Shortest(v).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::style::calc::Var;
+    use crate::style::viewport::ViewportUnit;
+
+    fn length_str(node: &Node) -> String {
+        let mut out = String::new();
+        length(node, &mut out);
+        out
+    }
+
+    #[test]
+    fn lone_nonfinite_and_negative_zero_values_serialize_inside_calc() {
+        for (value, unit, expected) in [
+            (f64::INFINITY, Unit::Px, "calc(infinity * 1px)"),
+            (f64::NEG_INFINITY, Unit::Px, "calc(-infinity * 1px)"),
+            (f64::NAN, Unit::Px, "calc(NaN * 1px)"),
+            (-0.0, Unit::Px, "calc(-1 * 0px)"),
+            (f64::INFINITY, Unit::Percent, "calc(infinity * 1%)"),
+            (
+                f64::NEG_INFINITY,
+                Unit::Viewport(ViewportUnit::Vw),
+                "calc(-infinity * 1vw)",
+            ),
+            (f64::NAN, Unit::Rem, "calc(NaN * 1rem)"),
+            (-0.0, Unit::Percent, "calc(-1 * 0%)"),
+            (f64::INFINITY, Unit::Number, "calc(infinity)"),
+            (f64::NEG_INFINITY, Unit::Number, "calc(-infinity)"),
+            (f64::NAN, Unit::Number, "calc(NaN)"),
+            (-0.0, Unit::Number, "calc(-1 * 0)"),
+            (0.0, Unit::Px, "0px"),
+            (12.0, Unit::Px, "12px"),
+            (-4.0, Unit::Percent, "-4%"),
+        ] {
+            assert_eq!(length_str(&Node::Value(value, unit)), expected);
+        }
+        for (v, expected) in [
+            (f64::INFINITY, "var(--x, calc(infinity * 1px))"),
+            (f64::NEG_INFINITY, "var(--x, calc(-infinity * 1px))"),
+            (f64::NAN, "var(--x, calc(NaN * 1px))"),
+            (-0.0, "var(--x, calc(-1 * 0px))"),
+        ] {
+            let var = Node::Var(Var {
+                name: Arc::from("--x"),
+                fallback: Some(Box::new(Node::Value(v, Unit::Px))),
+            });
+            assert_eq!(length_str(&var), expected);
+        }
+    }
 }

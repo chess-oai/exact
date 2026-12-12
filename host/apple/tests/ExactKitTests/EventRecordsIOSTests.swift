@@ -164,7 +164,7 @@ final class EventRecordsIOSTests: XCTestCase {
         XCTAssertEqual(openerReply["tapped"] as? Int, Int(opener.id), "\(openerReply)")
         let openerAt = try XCTUnwrap(openerReply["at"] as? [Double])
         XCTAssertTrue(s.presenter.menus.platformMenus.contains { $0.popover === menu })
-        XCTAssertEqual(s.presenter.menus.agentOpen["row-menu"]?.substitutesMenu, true)
+        XCTAssertEqual(s.presenter.menus.agentOpen[menu.id]?.substitutesMenu, true)
         waitForMainQueue()
 
         // Tapping a row inside that substituted menu also reports (0, "") while keeping its coordinates.
@@ -176,17 +176,17 @@ final class EventRecordsIOSTests: XCTestCase {
         XCTAssertGreaterThan(tappedAt[1], 0)
 
         // A custom pull-down opener (`appearance="none"`) opening the same menu also reports (0, "").
-        s.presenter.menus.drop("row-menu")
+        s.presenter.menus.drop(menu.id)
         let customOpenerReply = Agent(session: s).tap(["id": Int(customOpener.id)])
         XCTAssertEqual(customOpenerReply["tapped"] as? Int, Int(customOpener.id), "\(customOpenerReply)")
-        XCTAssertEqual(s.presenter.menus.agentOpen["row-menu"]?.substitutesMenu, true)
+        XCTAssertEqual(s.presenter.menus.agentOpen[menu.id]?.substitutesMenu, true)
         waitForMainQueue()
 
         // Control: a script-opened popover (`substitutesMenu == false`) is painted in production too,
         // so tapping its row reports (1, "touch").
-        s.presenter.menus.drop("row-menu")
+        s.presenter.menus.drop(menu.id)
         s.presenter.menus.action("showPopover", ["row-menu"])
-        XCTAssertEqual(s.presenter.menus.agentOpen["row-menu"]?.substitutesMenu, false)
+        XCTAssertEqual(s.presenter.menus.agentOpen[menu.id]?.substitutesMenu, false)
         waitForMainQueue()
         let paintedReply = Agent(session: s).tap(["id": Int(menuRow.id)])
         XCTAssertEqual(paintedReply["tapped"] as? Int, Int(menuRow.id), "\(paintedReply)")

@@ -99,9 +99,15 @@ function answer(source: string, args: any[]): unknown {
     case "hour12": {
       const midnight = Date.UTC(2020, 0, 1, 0, 5);
       const formatter = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", hour12: false, timeZone: "UTC" });
+      const uncached = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", hour12: false });
+      const explicitH24 = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", hourCycle: "h24", timeZone: "UTC" });
+      const localeH24 = new Intl.DateTimeFormat("en-US-u-hc-h24", { hour: "numeric", minute: "2-digit", timeZone: "UTC" });
       return [
         formatter.format(midnight), formatter.resolvedOptions().hourCycle,
         new Date(midnight).toLocaleTimeString("en-US", { hour12: false, timeZone: "UTC" }),
+        uncached.resolvedOptions().hourCycle,
+        explicitH24.resolvedOptions().hourCycle,
+        localeH24.resolvedOptions().hourCycle,
       ].join("/");
     }
     case "localDates": {

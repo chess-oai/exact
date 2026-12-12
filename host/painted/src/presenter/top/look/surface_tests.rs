@@ -167,7 +167,7 @@ fn authored_background_color_and_uniform_radius_honor_contrast_and_theme() {
 
     for item in &open.layout.items {
         match item {
-            Item::Text(_, _, color, node) => {
+            Item::Text(_, _, color, node, _) => {
                 let enabled = open
                     .layout
                     .targets
@@ -226,7 +226,7 @@ fn authored_background_color_and_uniform_radius_honor_contrast_and_theme() {
         assert!((shape.0 - clamped).abs() < 0.01);
         for item in &open.layout.items {
             match item {
-                Item::Text(_, _, color, _) => {
+                Item::Text(_, _, color, _, _) => {
                     assert!(
                         contrast(*color, expected_bg) >= 4.5,
                         "dark={dark}: text {color:?} on {expected_bg:?}"
@@ -620,7 +620,7 @@ fn midtone_background_keeps_text_contrast_under_focus_state_layer() {
     let lit = over(tint, container);
     for item in &open.layout.items {
         match item {
-            Item::Text(_, _, color, _) => {
+            Item::Text(_, _, color, _, _) => {
                 assert!(
                     contrast(*color, container) >= 4.5 && contrast(*color, lit) >= 4.5,
                     "text {color:?} fails 4.5:1 on container {container:?} or focused {lit:?}"
@@ -813,15 +813,14 @@ fn windows_submenu_rows_draw_a_trailing_chevron() {
     assert_eq!(
         inks,
         [
-            Role::OnSurfaceVariant,
-            Role::Disabled,
-            Role::OnSurfaceVariant
+            Role::OnSurfaceVariant.color(false),
+            crate::paint::look::role("GrayText", false),
+            Role::OnSurfaceVariant.color(false),
         ]
-        .map(|r| r.color(false))
     );
     assert!(label_end(layout, 4) <= drawn[2].0 - 24. + 0.01);
     assert!(layout.items.iter().any(|item| match item {
-        Item::Text(p, _, _, node) if *node == layout.targets[4].node => p
+        Item::Text(p, _, _, node, _) if *node == layout.targets[4].node => p
             .layout_runs()
             .flat_map(|run| run.glyphs)
             .any(|glyph| glyph.start == glyph.end),
@@ -954,4 +953,54 @@ fn system_role_background_refreshes_on_palette_update_and_keeps_scroll_and_press
         Some(2),
         "paint-only palette refresh preserves active press"
     );
+}
+
+#[test]
+fn lazy_toggle_submenu_row_draws_chevron_and_exposes_expandable_before_open() {
+    use crate::presenter::access::flag;
+    let src = r#"component App
+  state loaded = false
+  action loadSub(e: ToggleEvent)
+    if e.newState == "open"
+      loaded = true
+  action noop
+    let _ = 0
+  view
+    column
+      button "Open" popovertarget="m" testId="open"
+      column id="m" popover="auto" role="menu"
+        button "Plain" press=noop
+        button "Lazy" popovertarget="sub"
+        button "Empty" popovertarget="empty"
+      column id="sub" popover="auto" role="menu" toggle=loadSub
+        if loaded
+          button "Deeper" press=noop
+      column id="empty" popover="auto" role="menu"
+"#;
+    let (mut p, _) = boot(src, "windows", (400., 400.), false);
+    p.tap(id(&p, "open")).unwrap();
+    p.run_commands(|| ());
+    p.frame();
+
+    let open = p.top.open.as_ref().unwrap();
+    let rows: Vec<_> = (open.plan.rows())
+        .map(|row| (row.title.as_str(), row.opens.map(|opens| opens.menu)))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("Plain", None),
+            ("Lazy", Some(true)),
+            ("Empty", Some(false)),
+        ]
+    );
+    assert_eq!(
+        chevrons(&open.layout).0.len(),
+        1,
+        "only the lazy toggle role=menu submenu gets a trailing chevron before opening"
+    );
+    p.reader_access(1., true);
+    let row = |name| p.access_told().iter().find(|n| n.name == name).unwrap();
+    assert_ne!(row("Lazy").flags & flag::EXPANDABLE, 0);
+    assert_eq!(row("Empty").flags & flag::EXPANDABLE, 0);
 }

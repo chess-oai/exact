@@ -39,6 +39,8 @@ exact-svg-raster = { path = "../svg-raster" }
 # An SVG file as an image (LLP 1011.001 D2): parsed into the kernel's SVG
 # nodes and resolved to the scene the painter draws as an island.
 exact-svg-file = { path = "../svg-file" }
+# A declared WOFF2 face, decoded to the font it compresses (LLP 1019 D5).
+exact-woff2 = { path = "../woff2" }
 exact-route = { path = "../../route" }
 # A `markup="markdown"` text's pieces (LLP 1045 D4): the painter links Rust,
 # so the reader expands its source here, as Apple's archive does.

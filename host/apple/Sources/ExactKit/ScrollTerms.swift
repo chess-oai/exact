@@ -11,15 +11,16 @@ package struct ScrollTerms: Equatable {
     package var keyboard: [CGFloat] = [0, 0, 0, 0]
     package var bandReaches: [Bool] = [true, true, true, true]
     package var container: [Bool] = [true, true, true, true]
+    package var crossAxisX: Bool = false
     package var pinnedDepth: CGFloat? = nil
 
     package init(reach: [CGFloat] = [0, 0, 0, 0], reserved: [CGFloat?] = [nil, nil, nil, nil],
                  carried: [CGFloat?] = [nil, nil, nil, nil],
                  bandExtra: [CGFloat?] = [nil, nil, nil, nil],
                  keyboard: [CGFloat] = [0, 0, 0, 0], bandReaches: [Bool] = [true, true, true, true],
-                 container: [Bool] = [true, true, true, true], pinnedDepth: CGFloat? = nil) {
-        (self.reach, self.reserved, self.carried, self.bandExtra, self.keyboard, self.bandReaches, self.container, self.pinnedDepth) =
-            (reach, reserved, carried, bandExtra, keyboard, bandReaches, container, pinnedDepth)
+                 container: [Bool] = [true, true, true, true], crossAxisX: Bool = false, pinnedDepth: CGFloat? = nil) {
+        (self.reach, self.reserved, self.carried, self.bandExtra, self.keyboard, self.bandReaches, self.container, self.crossAxisX, self.pinnedDepth) =
+            (reach, reserved, carried, bandExtra, keyboard, bandReaches, container, crossAxisX, pinnedDepth)
     }
 
     /// The terms the runner's `node` reply carries as `scrollTerms`, or `nil` for a box with
@@ -46,6 +47,13 @@ package struct ScrollTerms: Equatable {
         } else {
             bandExtra = [nil, nil, nil, nil]
         }
+        let crossAxisX: Bool
+        if let raw = object["crossAxisX"] {
+            guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+            crossAxisX = n.boolValue
+        } else {
+            crossAxisX = false
+        }
         let pinned: CGFloat?
         if let raw = object["pinnedDepth"], !(raw is NSNull) {
             guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
@@ -56,7 +64,7 @@ package struct ScrollTerms: Equatable {
             pinned = nil
         }
         self.init(reach: reach.map { $0 ?? 0 }, reserved: reserved, carried: carried, bandExtra: bandExtra,
-                  keyboard: keyboard.map { $0 ?? 0 }, bandReaches: reaches, container: container, pinnedDepth: pinned)
+                  keyboard: keyboard.map { $0 ?? 0 }, bandReaches: reaches, container: container, crossAxisX: crossAxisX, pinnedDepth: pinned)
     }
 
     /// D14's container term on each edge: where a reservation stacks additively onto the live band

@@ -2,7 +2,7 @@
 use super::*;
 use ibex2::{host::Host, kv::MemoryStore, secrets};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 
@@ -840,4 +840,98 @@ fn downgrading_last_presence_policy_to_plain_unblocks_watch_sync() {
         .unwrap()["applied"],
         true
     );
+}
+
+#[test]
+fn snapshot_skips_sealing_and_revision_when_accepted_digest_matches() {
+    let _fixture = SealFixture::new("digest-skip");
+    let plan = plan().encode();
+    let bindings = crate::store::endow("secret.keep seed").unwrap();
+    bindings.secrets.set("seed", "alpha").unwrap();
+
+    static SEAL_CALLS: AtomicUsize = AtomicUsize::new(0);
+    SEAL_CALLS.store(0, Ordering::SeqCst);
+
+    extern "C" fn reply(bytes: *const u8, len: usize, context: usize) {
+        // SAFETY: call owns its bytes, and this test owns the reply until it returns.
+        unsafe {
+            *(context as *mut Vec<u8>) = std::slice::from_raw_parts(bytes, len).to_vec();
+        }
+    }
+    extern "C" fn seal(bytes: *const u8, len: usize, reply: Reply, context: usize) {
+        SEAL_CALLS.fetch_add(1, Ordering::SeqCst);
+        let input: Value =
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).unwrap();
+        let envelope = json!({
+            "format": input["format"],
+            "recipient": input["recipient"],
+            "sender": input["snapshot"]["sender"],
+            "revision": input["snapshot"]["revision"],
+            "state": {},
+            "names": ["seed"],
+            "encapsulated": "fixture",
+            "ciphertext": "sealed-fixture",
+        });
+        let output = serde_json::to_vec(&envelope).unwrap();
+        reply(output.as_ptr(), output.len(), context);
+    }
+    let run = |req: &Value| -> Value {
+        let input = serde_json::to_vec(req).unwrap();
+        let mut output = Vec::<u8>::new();
+        unsafe {
+            call(
+                plan.as_ptr(),
+                plan.len(),
+                input.as_ptr(),
+                input.len(),
+                Some(seal),
+                reply,
+                &mut output as *mut _ as usize,
+            );
+        }
+        serde_json::from_slice(&output).unwrap()
+    };
+
+    let mut req = request("snapshot");
+    req["app"] = json!("");
+    req["grants"] = json!("secret.keep seed");
+    req["recipient"] = json!("watch-a");
+    req["publicKey"] = json!("key-a");
+    req["acceptedDigest"] = json!("");
+    let first = run(&req);
+    let digest = first["digest"]
+        .as_str()
+        .expect("snapshot digest")
+        .to_string();
+    assert_eq!(first["revision"], 1);
+    assert_eq!(SEAL_CALLS.load(Ordering::SeqCst), 1);
+
+    // Passing the same acceptedDigest with unchanged selected values returns unchanged without sealing.
+    req["acceptedDigest"] = json!(digest);
+    let unchanged = run(&req);
+    assert_eq!(unchanged["unchanged"], true);
+    assert_eq!(
+        SEAL_CALLS.load(Ordering::SeqCst),
+        1,
+        "unchanged snapshot must not seal"
+    );
+
+    // Changing the recipient key invalidates the digest even with unchanged values.
+    req["publicKey"] = json!("key-b");
+    let rotated = run(&req);
+    assert_ne!(rotated["unchanged"], true);
+    let rotated_digest = rotated["digest"]
+        .as_str()
+        .expect("rotated digest")
+        .to_string();
+    assert_ne!(rotated_digest, digest);
+    assert_eq!(SEAL_CALLS.load(Ordering::SeqCst), 2);
+
+    // Changing a selected value invalidates the digest.
+    req["acceptedDigest"] = json!(rotated_digest);
+    bindings.secrets.set("seed", "beta").unwrap();
+    let changed = run(&req);
+    assert_ne!(changed["unchanged"], true);
+    assert_ne!(changed["digest"].as_str(), Some(rotated_digest.as_str()));
+    assert_eq!(SEAL_CALLS.load(Ordering::SeqCst), 3);
 }

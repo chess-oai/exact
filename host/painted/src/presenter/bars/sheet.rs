@@ -18,9 +18,10 @@ impl<D: DataSource> Presenter<D> {
             ..self.top_plan(r)
         };
         let dark = self.dark_at(r.shape.header);
-        let mut authored = self.bar_colors(Some(r.shape.header), dark);
+        let mut authored =
+            self.bar_colors_over(Some(r.shape.header), dark, || self.sheet_backdrop(route));
         if authored.container.is_none() && !plan.scrolled {
-            let ground = super::super::top::look::Role::SurfaceContainerLow.color(dark);
+            let ground = self.sheet_backdrop(route);
             authored.container = Some(look::BarFill {
                 paint: [0, 0, 0, 0],
                 ground,
@@ -57,11 +58,25 @@ impl<D: DataSource> Presenter<D> {
         };
         let epoch = self.host.kernel().epoch();
         let scroller = match self.bars.sheet_key {
-            Some((r, e, _, _, s)) if r == route && e == epoch => s,
+            Some(k) if k.route == route && k.epoch == epoch => k.scroller,
             _ => self.content_scroller(route),
         };
         let scrolled = scroller.is_some_and(|s| self.scroll.get(&s).is_some_and(|at| at.1 > 0.5));
-        let key = (route, epoch, rect.2.to_bits(), scrolled, scroller);
+        let dark = self
+            .sheet_route_header(route)
+            .map_or_else(|| self.dark(), |r| self.dark_at(r.shape.header));
+        let backdrop = self.sheet_backdrop(route);
+        let key = SheetKey {
+            route,
+            epoch,
+            width_bits: rect.2.to_bits(),
+            scrolled,
+            scroller,
+            dark,
+            backdrop,
+            roles_gen: exact_kernel::style::roles::generation(),
+            contrast: crate::paint::look::contrast().is_some(),
+        };
         if self.bars.sheet_key != Some(key) {
             self.bars.sheet_key = Some(key);
             self.bars.sheet_top = self
@@ -96,7 +111,7 @@ impl<D: DataSource> Presenter<D> {
                 && self
                     .bars
                     .sheet_key
-                    .is_some_and(|(_, _, w, _, _)| w == width.to_bits())
+                    .is_some_and(|k| k.width_bits == width.to_bits())
         }) {
             Some((_, shown)) => shown,
             None => {

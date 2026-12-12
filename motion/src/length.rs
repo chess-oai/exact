@@ -3,18 +3,23 @@
 //! seam, which reads a bound `translate` without the kernel. Each axis is a
 //! `<length-percentage>` of the box (CSS Transforms 2 §5.1): a length, a
 //! percentage, or a CSS math function (`calc()`, `min()`, `max()`, `clamp()`)
-//! that simplifies to a linear combination of `px`, `rem` (when a root font
-//! size is supplied), and `%`, held as resolved px plus a percentage, which is
-//! how CSS interpolates it.
+//! that simplifies to `px` + `rem` (when a root font size is supplied) + `%`
+//! or a single viewport unit (when a viewport basis is supplied) + `%`, held
+//! as resolved px plus a percentage, which is how CSS interpolates it.
 
 use crate::parse::split_top_level;
 use crate::{word, Value};
+
+/// Flag bit: `x` or `y` carries a non-zero `rem` coefficient.
+pub const READS_REM: u8 = 1;
+/// Flag bit: `x` or `y` carries a non-zero viewport length.
+pub const READS_VIEWPORT: u8 = 2;
 
 /// `translate` as lengths in px then percentages of the box: x, y, x%, y%.
 /// One or two axes; with `z`, a third value, a px length, which the engine
 /// does not animate (it is the kernel's `translate_z` row).
 pub fn translate(text: &str, z: bool) -> Option<Value> {
-    translate_parts(text, z, None, true).map(|(v, _)| v)
+    translate_parts(text, z, None, None, true).map(|(v, _)| v)
 }
 
 /// [`translate`] resolving `rem` (bare or inside CSS math) against `root_px`
@@ -30,22 +35,94 @@ pub fn translate_with_root_info(
     z: bool,
     root_px: Option<f64>,
 ) -> Option<(Value, bool)> {
-    translate_parts(text, z, root_px, false)
+    translate_parts(text, z, root_px, None, false).map(|(v, f)| (v, f & READS_REM != 0))
+}
+
+/// [`translate_with_root`] also resolving viewport lengths (`vw`, `vh`,
+/// `vmin`, `vmax`, `svw`, `svh`, `lvw`, `lvh`, `dvw`, `dvh`) on `x` and `y`
+/// against `viewport` (`(width, height)` in CSS pixels, finite and nonnegative),
+/// returning [`READS_REM`] and [`READS_VIEWPORT`] flags for `x` and `y`.
+pub fn translate_with_env_info(
+    text: &str,
+    z: bool,
+    root_px: Option<f64>,
+    viewport: Option<(f64, f64)>,
+) -> Option<(Value, u8)> {
+    translate_parts(text, z, root_px, viewport, false)
 }
 
 /// One CSS `<length-percentage>` token as `(px, pct)`: unitless `0`, `<number>px`,
 /// `<number>%`, or CSS math of them. Rejects nonzero unitless numbers and preserves
 /// full `f64` precision for drag-bound order checks.
 pub fn parse_length_percentage(token: &str) -> Option<(f64, f64)> {
-    let parsed = parse_axis(token, false, false, false)?;
+    let parsed = parse_axis(token, false, false, false, false)?;
     debug_assert_eq!(parsed.rem, 0.0);
+    debug_assert!(parsed.vp.is_none());
     (parsed.px.is_finite() && parsed.pct.is_finite()).then_some((parsed.px, parsed.pct))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VpUnit {
+    Vw,
+    Vh,
+    Vmin,
+    Vmax,
+    Svw,
+    Svh,
+    Lvw,
+    Lvh,
+    Dvw,
+    Dvh,
+}
+
+impl VpUnit {
+    const ALL: [(Self, &'static str); 10] = [
+        (Self::Vmin, "vmin"),
+        (Self::Vmax, "vmax"),
+        (Self::Svw, "svw"),
+        (Self::Svh, "svh"),
+        (Self::Lvw, "lvw"),
+        (Self::Lvh, "lvh"),
+        (Self::Dvw, "dvw"),
+        (Self::Dvh, "dvh"),
+        (Self::Vw, "vw"),
+        (Self::Vh, "vh"),
+    ];
+
+    fn from_lower(s: &str) -> Option<Self> {
+        match s {
+            "vw" => Some(Self::Vw),
+            "vh" => Some(Self::Vh),
+            "vmin" => Some(Self::Vmin),
+            "vmax" => Some(Self::Vmax),
+            "svw" => Some(Self::Svw),
+            "svh" => Some(Self::Svh),
+            "lvw" => Some(Self::Lvw),
+            "lvh" => Some(Self::Lvh),
+            "dvw" => Some(Self::Dvw),
+            "dvh" => Some(Self::Dvh),
+            _ => None,
+        }
+    }
+
+    fn resolve_px(self, n: f32, (w, h): (f64, f64)) -> f64 {
+        let w = f64::from(w as f32);
+        let h = f64::from(h as f32);
+        let basis = match self {
+            Self::Vw | Self::Svw | Self::Lvw | Self::Dvw => w,
+            Self::Vh | Self::Svh | Self::Lvh | Self::Dvh => h,
+            Self::Vmin => w.min(h),
+            Self::Vmax => w.max(h),
+        };
+        narrow_px(basis * f64::from(n) / 100.0)
+    }
 }
 
 #[derive(Clone, Copy)]
 struct AxisParts {
     px: f64,
     rem: f64,
+    vp: Option<(VpUnit, f32)>,
     pct: f64,
     has_pct: bool,
 }
@@ -54,11 +131,33 @@ impl AxisParts {
     const ZERO: Self = Self {
         px: 0.0,
         rem: 0.0,
+        vp: None,
         pct: 0.0,
         has_pct: false,
     };
 
-    fn resolve(self, root_px: Option<f64>, check_f32_default: bool) -> Option<(f64, f64)> {
+    fn resolve(
+        self,
+        root_px: Option<f64>,
+        viewport: Option<(f64, f64)>,
+        check_f32_default: bool,
+    ) -> Option<(f64, f64)> {
+        if let Some((unit, n)) = self.vp {
+            debug_assert_eq!(self.px, 0.0);
+            debug_assert_eq!(self.rem, 0.0);
+            if !n.is_finite() || !self.pct.is_finite() {
+                return None;
+            }
+            if check_f32_default && !(self.pct as f32).is_finite() {
+                return None;
+            }
+            let px = if n == 0.0 {
+                0.0
+            } else {
+                unit.resolve_px(n, viewport?)
+            };
+            return (px.is_finite() && self.pct.is_finite()).then_some((px + 0.0, self.pct + 0.0));
+        }
         if !self.px.is_finite() || !self.rem.is_finite() || !self.pct.is_finite() {
             return None;
         }
@@ -94,12 +193,24 @@ fn translate_parts(
     text: &str,
     z: bool,
     root_px: Option<f64>,
+    viewport: Option<(f64, f64)>,
     allow_bare_px: bool,
-) -> Option<(Value, bool)> {
+) -> Option<(Value, u8)> {
     if root_px.is_some_and(|r| !r.is_finite() || r <= 0.0) {
         return None;
     }
+    if viewport.is_some_and(|(w, h)| {
+        !w.is_finite()
+            || !h.is_finite()
+            || w < 0.0
+            || h < 0.0
+            || !(w as f32).is_finite()
+            || !(h as f32).is_finite()
+    }) {
+        return None;
+    }
     let allow_rem = root_px.is_some();
+    let allow_vp = viewport.is_some();
     let check_default = !allow_bare_px;
     let parts: Vec<&str> = split_top_level(text, ' ')
         .into_iter()
@@ -107,38 +218,45 @@ fn translate_parts(
         .collect();
     let (x, y) = match parts[..] {
         [x] => (
-            parse_axis(x, allow_rem, allow_bare_px, true)?,
+            parse_axis(x, allow_rem, allow_vp, allow_bare_px, true)?,
             AxisParts::ZERO,
         ),
         [x, y] => (
-            parse_axis(x, allow_rem, allow_bare_px, true)?,
-            parse_axis(y, allow_rem, allow_bare_px, true)?,
+            parse_axis(x, allow_rem, allow_vp, allow_bare_px, true)?,
+            parse_axis(y, allow_rem, allow_vp, allow_bare_px, true)?,
         ),
         [x, y, d] if z => {
-            let depth = parse_axis(d, allow_rem, allow_bare_px, true)?;
-            if depth.has_pct || depth.resolve(root_px, check_default).is_none() {
+            let depth = parse_axis(d, allow_rem, false, allow_bare_px, true)?;
+            if depth.has_pct || depth.resolve(root_px, None, check_default).is_none() {
                 return None;
             }
             (
-                parse_axis(x, allow_rem, allow_bare_px, true)?,
-                parse_axis(y, allow_rem, allow_bare_px, true)?,
+                parse_axis(x, allow_rem, allow_vp, allow_bare_px, true)?,
+                parse_axis(y, allow_rem, allow_vp, allow_bare_px, true)?,
             )
         }
         _ => return None,
     };
-    let (x_px, x_pct) = x.resolve(root_px, check_default)?;
-    let (y_px, y_pct) = y.resolve(root_px, check_default)?;
-    let reads_rem = x.rem != 0.0 || y.rem != 0.0;
-    Some((Value::four(x_px, y_px, x_pct, y_pct), reads_rem))
+    let (x_px, x_pct) = x.resolve(root_px, viewport, check_default)?;
+    let (y_px, y_pct) = y.resolve(root_px, viewport, check_default)?;
+    let mut flags = 0u8;
+    if x.rem != 0.0 || y.rem != 0.0 {
+        flags |= READS_REM;
+    }
+    if x.vp.is_some_and(|(_, n)| n != 0.0) || y.vp.is_some_and(|(_, n)| n != 0.0) {
+        flags |= READS_VIEWPORT;
+    }
+    Some((Value::four(x_px, y_px, x_pct, y_pct), flags))
 }
 
-/// One axis as linear `(px, rem, pct)` plus whether any percentage token appeared.
+/// One axis as linear `(px, rem, vp, pct)` plus whether any percentage token appeared.
 /// Bare nonzero numbers are admitted only when `allow_bare_px` is true (keyframes).
 /// Lone-`px` calculations narrow to `f32` layout precision only when `narrow_lone_px`
 /// is true (`translate`); drag bounds preserve `f64` so equal bounds stay comparable.
 fn parse_axis(
     token: &str,
     allow_rem: bool,
+    allow_vp: bool,
     allow_bare_px: bool,
     narrow_lone_px: bool,
 ) -> Option<AxisParts> {
@@ -148,6 +266,7 @@ fn parse_axis(
             return Some(AxisParts {
                 px: 0.0,
                 rem: 0.0,
+                vp: None,
                 pct,
                 has_pct: true,
             });
@@ -157,15 +276,34 @@ fn parse_axis(
                 return Some(AxisParts {
                     px: 0.0,
                     rem,
+                    vp: None,
                     pct: 0.0,
                     has_pct: false,
                 });
+            }
+        }
+        if allow_vp {
+            for (unit, suffix) in VpUnit::ALL {
+                if let Some(n) = word::strip_unit(token, suffix).and_then(number) {
+                    let n32 = n as f32 + 0.0;
+                    if !n32.is_finite() {
+                        return None;
+                    }
+                    return Some(AxisParts {
+                        px: 0.0,
+                        rem: 0.0,
+                        vp: (n32 != 0.0).then_some((unit, n32)),
+                        pct: 0.0,
+                        has_pct: false,
+                    });
+                }
             }
         }
         if let Some(px) = word::strip_unit(token, "px").and_then(number) {
             return Some(AxisParts {
                 px,
                 rem: 0.0,
+                vp: None,
                 pct: 0.0,
                 has_pct: false,
             });
@@ -179,6 +317,7 @@ fn parse_axis(
                 return Some(AxisParts {
                     px: n,
                     rem: 0.0,
+                    vp: None,
                     pct: 0.0,
                     has_pct: false,
                 });
@@ -193,6 +332,7 @@ fn parse_axis(
         depth: 0,
         values: 0,
         allow_rem,
+        allow_vp,
     };
     p.space();
     if !p.starts_math_function() {
@@ -206,6 +346,8 @@ fn parse_axis(
                 px,
                 has_px: true,
                 has_rem: false,
+                vp_unit: None,
+                vp_mixed: false,
                 has_pct: false,
                 ..
             },
@@ -213,13 +355,41 @@ fn parse_axis(
         ) if narrow_lone_px => Some(AxisParts {
             px: narrow_px(px),
             rem: 0.0,
+            vp: None,
             pct: 0.0,
             has_pct: false,
         }),
         (
             Term::Length {
+                vp,
+                vp_unit: Some(unit),
+                vp_mixed: false,
+                pct,
+                has_px: false,
+                has_rem: false,
+                has_pct,
+                ..
+            },
+            true,
+        ) if vp.is_finite() && pct.is_finite() => {
+            let n32 = vp as f32 + 0.0;
+            if !n32.is_finite() {
+                return None;
+            }
+            Some(AxisParts {
+                px: 0.0,
+                rem: 0.0,
+                vp: (n32 != 0.0).then_some((unit, n32)),
+                pct,
+                has_pct,
+            })
+        }
+        (
+            Term::Length {
                 px,
                 rem,
+                vp_unit: None,
+                vp_mixed: false,
                 pct,
                 has_pct,
                 ..
@@ -228,6 +398,7 @@ fn parse_axis(
         ) if px.is_finite() && rem.is_finite() && pct.is_finite() => Some(AxisParts {
             px,
             rem,
+            vp: None,
             pct,
             has_pct,
         }),
@@ -257,6 +428,9 @@ enum Term {
     Length {
         px: f64,
         rem: f64,
+        vp: f64,
+        vp_unit: Option<VpUnit>,
+        vp_mixed: bool,
         pct: f64,
         has_px: bool,
         has_rem: bool,
@@ -269,6 +443,7 @@ enum CompUnit {
     Number,
     Px,
     Rem,
+    Vp(VpUnit),
 }
 
 impl Term {
@@ -283,6 +458,8 @@ impl Term {
                 px,
                 has_px: true,
                 has_rem: false,
+                vp_unit: None,
+                vp_mixed: false,
                 has_pct: false,
                 ..
             } => Some((CompUnit::Px, px)),
@@ -290,9 +467,20 @@ impl Term {
                 rem,
                 has_px: false,
                 has_rem: true,
+                vp_unit: None,
+                vp_mixed: false,
                 has_pct: false,
                 ..
             } => Some((CompUnit::Rem, rem)),
+            Self::Length {
+                vp,
+                vp_unit: Some(unit),
+                vp_mixed: false,
+                has_px: false,
+                has_rem: false,
+                has_pct: false,
+                ..
+            } => Some((CompUnit::Vp(unit), vp)),
             Self::Length { .. } => None,
         }
     }
@@ -303,6 +491,9 @@ impl Term {
             CompUnit::Px => Self::Length {
                 px: v,
                 rem: 0.0,
+                vp: 0.0,
+                vp_unit: None,
+                vp_mixed: false,
                 pct: 0.0,
                 has_px: true,
                 has_rem: false,
@@ -311,9 +502,23 @@ impl Term {
             CompUnit::Rem => Self::Length {
                 px: 0.0,
                 rem: v,
+                vp: 0.0,
+                vp_unit: None,
+                vp_mixed: false,
                 pct: 0.0,
                 has_px: false,
                 has_rem: true,
+                has_pct: false,
+            },
+            CompUnit::Vp(vp_unit) => Self::Length {
+                px: 0.0,
+                rem: 0.0,
+                vp: v,
+                vp_unit: Some(vp_unit),
+                vp_mixed: false,
+                pct: 0.0,
+                has_px: false,
+                has_rem: false,
                 has_pct: false,
             },
         }
@@ -323,6 +528,9 @@ impl Term {
         let Self::Length {
             px,
             rem,
+            vp,
+            vp_unit,
+            vp_mixed,
             pct,
             has_px,
             has_rem,
@@ -343,6 +551,9 @@ impl Term {
         Some(Self::Length {
             px: apply(px, has_px),
             rem: apply(rem, has_rem),
+            vp: apply(vp, vp_unit.is_some()),
+            vp_unit,
+            vp_mixed,
             pct: apply(pct, has_pct),
             has_px,
             has_rem,
@@ -382,6 +593,7 @@ struct Calc<'a> {
     depth: usize,
     values: usize,
     allow_rem: bool,
+    allow_vp: bool,
 }
 
 fn is_valid_escape_at(s: &[u8], i: usize) -> bool {
@@ -548,6 +760,9 @@ impl Calc<'_> {
                     Term::Length {
                         px: x1,
                         rem: r1,
+                        vp: v1,
+                        vp_unit: vu1,
+                        vp_mixed: vm1,
                         pct: p1,
                         has_px: hp1,
                         has_rem: hr1,
@@ -556,19 +771,34 @@ impl Calc<'_> {
                     Term::Length {
                         px: x2,
                         rem: r2,
+                        vp: v2,
+                        vp_unit: vu2,
+                        vp_mixed: vm2,
                         pct: p2,
                         has_px: hp2,
                         has_rem: hr2,
                         has_pct: hc2,
                     },
-                ) => Term::Length {
-                    px: x1 + sign * x2,
-                    rem: r1 + sign * r2,
-                    pct: p1 + sign * p2,
-                    has_px: hp1 || hp2,
-                    has_rem: hr1 || hr2,
-                    has_pct: hc1 || hc2,
-                },
+                ) => {
+                    let (vp_unit, vp, vp_mixed) = match (vu1, vu2) {
+                        (None, None) => (None, 0.0, false),
+                        (Some(u), None) => (Some(u), v1, vm1),
+                        (None, Some(u)) => (Some(u), sign * v2, vm2),
+                        (Some(a), Some(b)) if a == b => (Some(a), v1 + sign * v2, vm1 || vm2),
+                        (Some(_), Some(_)) => (vu1, f64::NAN, true),
+                    };
+                    Term::Length {
+                        px: x1 + sign * x2,
+                        rem: r1 + sign * r2,
+                        vp,
+                        vp_unit,
+                        vp_mixed,
+                        pct: p1 + sign * p2,
+                        has_px: hp1 || hp2,
+                        has_rem: hr1 || hr2,
+                        has_pct: hc1 || hc2,
+                    }
+                }
                 _ => return None,
             };
         }
@@ -783,6 +1013,9 @@ impl Calc<'_> {
             return Some(Term::Length {
                 px: 0.0,
                 rem: 0.0,
+                vp: 0.0,
+                vp_unit: None,
+                vp_mixed: false,
                 pct: n,
                 has_px: false,
                 has_rem: false,
@@ -794,11 +1027,28 @@ impl Calc<'_> {
         } else {
             return Some(Term::Number(n));
         };
-        let px = match unit.to_ascii_lowercase().as_str() {
+        let lower = unit.to_ascii_lowercase();
+        if let Some(vp_unit) = VpUnit::from_lower(&lower) {
+            return self.allow_vp.then_some(Term::Length {
+                px: 0.0,
+                rem: 0.0,
+                vp: n,
+                vp_unit: Some(vp_unit),
+                vp_mixed: false,
+                pct: 0.0,
+                has_px: false,
+                has_rem: false,
+                has_pct: false,
+            });
+        }
+        let px = match lower.as_str() {
             "rem" => {
                 return self.allow_rem.then_some(Term::Length {
                     px: 0.0,
                     rem: n,
+                    vp: 0.0,
+                    vp_unit: None,
+                    vp_mixed: false,
                     pct: 0.0,
                     has_px: false,
                     has_rem: true,
@@ -819,6 +1069,9 @@ impl Calc<'_> {
         Some(Term::Length {
             px: n * px,
             rem: 0.0,
+            vp: 0.0,
+            vp_unit: None,
+            vp_mixed: false,
             pct: 0.0,
             has_px: true,
             has_rem: false,
@@ -998,6 +1251,80 @@ mod tests {
         ] {
             assert_eq!(
                 translate_with_root(refused, true, Some(16.0)),
+                None,
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn translate_with_env_resolves_viewport_units_and_flags() {
+        let vp = Some((400.0, 200.0));
+        assert_eq!(
+            translate_with_env_info("0 50vh", true, Some(16.0), vp),
+            Some((Value::four(0.0, 100.0, 0.0, 0.0), READS_VIEWPORT))
+        );
+        assert_eq!(
+            translate_with_env_info("50svw 25dvh", true, Some(16.0), vp),
+            Some((Value::four(200.0, 50.0, 0.0, 0.0), READS_VIEWPORT))
+        );
+        assert_eq!(
+            translate_with_env_info("10vmin 10vmax", true, Some(16.0), vp),
+            Some((Value::four(20.0, 40.0, 0.0, 0.0), READS_VIEWPORT))
+        );
+        assert_eq!(
+            translate_with_env_info("1rem 50vh", true, Some(16.0), vp),
+            Some((
+                Value::four(16.0, 100.0, 0.0, 0.0),
+                READS_REM | READS_VIEWPORT
+            ))
+        );
+        assert_eq!(
+            translate_with_env_info("calc(50svh - 25%) calc(10lvw + 50%)", true, Some(16.0), vp),
+            Some((Value::four(100.0, 40.0, -25.0, 50.0), READS_VIEWPORT))
+        );
+        assert_eq!(
+            translate_with_env_info(
+                "min(10vh, 20vh) clamp(none, 50vh, 20vh)",
+                true,
+                Some(16.0),
+                vp
+            ),
+            Some((Value::four(20.0, 40.0, 0.0, 0.0), READS_VIEWPORT))
+        );
+        // Zero viewport terms collapse and do not set READS_VIEWPORT.
+        assert_eq!(
+            translate_with_env_info("0vw calc(10vh - 10vh + 25%)", true, Some(16.0), vp),
+            Some((Value::four(0.0, 0.0, 0.0, 25.0), 0))
+        );
+        // Keyframes (`translate`) and missing/invalid viewports refuse viewport units.
+        assert_eq!(translate("0 50vh", false), None);
+        assert_eq!(
+            translate_with_env_info("0 50vh", true, Some(16.0), None),
+            None
+        );
+        assert_eq!(
+            translate_with_env_info("0 50vh", true, Some(16.0), Some((-1.0, 200.0))),
+            None
+        );
+        assert_eq!(
+            translate_with_env_info("0 50vh", true, Some(16.0), Some((f64::NAN, 200.0))),
+            None
+        );
+        for refused in [
+            "50cqw",
+            "calc(50vh - 12px)",
+            "calc(50vh + 0px)",
+            "calc(50vh + 1rem)",
+            "calc(10vw + 20vh)",
+            "min(10vh, 20vw)",
+            "calc(1vh / 0)",
+            "1e39vh",
+            "0 0 50vh",
+            "0 0 calc(50vh)",
+        ] {
+            assert_eq!(
+                translate_with_env_info(refused, true, Some(16.0), vp),
                 None,
                 "{refused}"
             );

@@ -6,7 +6,9 @@
 //! Every face is a memory source over a lazily mapped file, never a path
 //! source: the face's blob then names its file (the Canvas host's `FONT` op
 //! needs it, LLP 1076 §3.3), and two catalogs or threads that share a blob
-//! share one mapping, so what was measured is what is drawn.
+//! share one mapping, so what was measured is what is drawn. A declared
+//! WOFF2 face is the exception: its blob is the decoded font, which no file
+//! holds.
 use fontique::{
     Blob, Collection, CollectionOptions, FontInfo, FontStyle, FontWeight, FontWidth, GenericFamily,
     SourceId, SourceInfo, SourceKind,
@@ -184,6 +186,25 @@ impl Registry {
         source
     }
 
+    /// A declared face's file (LLP 1019 D5): its [`Self::source`], unless
+    /// the file is WOFF2, whose source is then the font it compresses,
+    /// decoded once per path. No file holds those bytes, so no path names
+    /// their blob, and a painter that opens faces by path takes the bytes.
+    pub fn declared(&mut self, path: &Arc<Path>) -> Result<SourceInfo, exact_woff2::Error> {
+        let source = self.source(path);
+        let SourceKind::Memory(blob) = source.kind() else {
+            unreachable!("a file's source is a memory source");
+        };
+        if !exact_woff2::is_woff2(blob.data()) {
+            return Ok(source);
+        }
+        self.files.remove(&blob.id());
+        self.sources.remove(path);
+        let decoded = memory(exact_woff2::decode(blob.data())?);
+        self.sources.insert(path.clone(), decoded.clone());
+        Ok(decoded)
+    }
+
     /// Register a directory's faces, each family's together. A file listed
     /// by two directories (a link) registers once.
     pub fn add(&mut self, faces: Vec<Described>) {
@@ -205,6 +226,26 @@ impl Registry {
             self.collection.register_described(&family, fonts);
         }
     }
+}
+
+/// A declared face's bytes, read whole: a WOFF2 file's are the font it
+/// compresses, decoded (LLP 1019 D5).
+pub(super) fn bytes_source(bytes: Arc<[u8]>) -> Result<SourceInfo, exact_woff2::Error> {
+    Ok(if exact_woff2::is_woff2(&bytes) {
+        memory(exact_woff2::decode(&bytes)?)
+    } else {
+        SourceInfo::new(
+            SourceId::new(),
+            SourceKind::Memory(Blob::new(Arc::new(bytes))),
+        )
+    })
+}
+
+fn memory(font: Vec<u8>) -> SourceInfo {
+    SourceInfo::new(
+        SourceId::new(),
+        SourceKind::Memory(Blob::new(Arc::new(font))),
+    )
 }
 
 /// The directories fontdb scanned for system fonts, and the generic families

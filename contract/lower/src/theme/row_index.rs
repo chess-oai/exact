@@ -420,6 +420,201 @@ fn reached_slice<'r>(rows: &'r [Row], hit: &HashSet<String>) -> (Vec<&'r Row>, b
     (reached, stale)
 }
 
+/// Rewrite `var(--name[, fallback])` calls in `a` whose `name` is declared in
+/// `declared` (and not a host property) to `name`, matching `var_tokens::rewrite`
+/// so `rows::check` judges fallback rows that a newly added token claims.
+pub(super) fn rewrite_attr<'a>(
+    a: &'a contract_syntax::Attr,
+    declared: &HashSet<String>,
+) -> std::borrow::Cow<'a, contract_syntax::Attr> {
+    match rewrite_var_expr(&a.value, declared) {
+        Some(value) => std::borrow::Cow::Owned(contract_syntax::Attr { value, ..a.clone() }),
+        None => std::borrow::Cow::Borrowed(a),
+    }
+}
+
+fn rewrite_var_expr(expr: &Expr, declared: &HashSet<String>) -> Option<Expr> {
+    match expr {
+        Expr::Str(text, span) => {
+            rewrite_var_text(text, declared).map(|next| Expr::Str(next, *span))
+        }
+        Expr::Ternary(cond, yes, no, span) => {
+            let y = rewrite_var_expr(yes, declared);
+            let n = rewrite_var_expr(no, declared);
+            (y.is_some() || n.is_some()).then(|| {
+                Expr::Ternary(
+                    cond.clone(),
+                    Box::new(y.unwrap_or_else(|| (**yes).clone())),
+                    Box::new(n.unwrap_or_else(|| (**no).clone())),
+                    *span,
+                )
+            })
+        }
+        Expr::Match {
+            subject,
+            var,
+            some,
+            none,
+            span,
+        } => {
+            let s = rewrite_var_expr(some, declared);
+            let n = rewrite_var_expr(none, declared);
+            (s.is_some() || n.is_some()).then(|| Expr::Match {
+                subject: subject.clone(),
+                var: var.clone(),
+                some: Box::new(s.unwrap_or_else(|| (**some).clone())),
+                none: Box::new(n.unwrap_or_else(|| (**none).clone())),
+                span: *span,
+            })
+        }
+        Expr::Template(parts, span) => {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(parts.len());
+            for part in parts {
+                match part {
+                    contract_syntax::TemplatePart::Text(t) => {
+                        if let Some(rewritten) = rewrite_var_text(t, declared) {
+                            changed = true;
+                            next.push(contract_syntax::TemplatePart::Text(rewritten));
+                        } else {
+                            next.push(part.clone());
+                        }
+                    }
+                    contract_syntax::TemplatePart::Expr(e) => {
+                        if let Some(rewritten) = rewrite_var_expr(e, declared) {
+                            changed = true;
+                            next.push(contract_syntax::TemplatePart::Expr(rewritten));
+                        } else {
+                            next.push(part.clone());
+                        }
+                    }
+                }
+            }
+            changed.then_some(Expr::Template(next, *span))
+        }
+        _ => None,
+    }
+}
+
+fn rewrite_var_text(text: &str, declared: &HashSet<String>) -> Option<String> {
+    if !text
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"var("))
+    {
+        return None;
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let token_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let mut out = String::new();
+    let (mut at, mut i, mut changed) = (0usize, 0usize, false);
+    let mut quote: Option<char> = None;
+    while let Some(c) = text[i..].chars().next() {
+        if let Some(q) = quote {
+            i += c.len_utf8();
+            if c == '\\' {
+                if let Some(esc) = text[i..].chars().next() {
+                    i += esc.len_utf8();
+                }
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(c, '"' | '\'') {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        let is_var = text
+            .get(i..i + 4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("var("))
+            && !text[..i].chars().next_back().is_some_and(word);
+        if !is_var {
+            i += c.len_utf8();
+            continue;
+        }
+        let open = i + 4;
+        let (mut j, mut depth, mut inner_quote) = (open, 1usize, None::<char>);
+        while let Some(ic) = text[j..].chars().next() {
+            if let Some(q) = inner_quote {
+                j += ic.len_utf8();
+                if ic == '\\' {
+                    if let Some(esc) = text[j..].chars().next() {
+                        j += esc.len_utf8();
+                    }
+                } else if ic == q {
+                    inner_quote = None;
+                }
+                continue;
+            }
+            if matches!(ic, '"' | '\'') {
+                inner_quote = Some(ic);
+            } else if ic == '(' {
+                depth += 1;
+            } else if ic == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            j += ic.len_utf8();
+        }
+        if depth != 0 {
+            break;
+        }
+        let close = j;
+        let inner = &text[open..close];
+        let trimmed = inner.trim_start();
+        let lead = inner.len() - trimmed.len();
+        if let Some(after_dashes) = trimmed.strip_prefix("--") {
+            let name_len = after_dashes
+                .find(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+                .unwrap_or(after_dashes.len());
+            let name = &after_dashes[..name_len];
+            let rest = &after_dashes[name_len..];
+            let rest_trimmed = rest.trim_start();
+            let valid_tail = rest_trimmed.is_empty() || rest_trimmed.starts_with(',');
+            if valid_tail && !name.is_empty() {
+                let host = exact_kernel::style::calc::host_name(&format!("--{name}"));
+                if !host && declared.contains(name) {
+                    out.push_str(&text[at..i]);
+                    if out.chars().next_back().is_some_and(token_char) {
+                        out.push(' ');
+                    }
+                    out.push_str(name);
+                    if text[close + 1..].chars().next().is_some_and(token_char) {
+                        out.push(' ');
+                    }
+                    at = close + 1;
+                    i = close + 1;
+                    changed = true;
+                    continue;
+                }
+                if let Some(fb) = rest_trimmed.strip_prefix(',') {
+                    if let Some(rewritten_fb) = rewrite_var_text(fb, declared) {
+                        let comma_offset =
+                            open + lead + 2 + name_len + (rest.len() - rest_trimmed.len()) + 1;
+                        out.push_str(&text[at..comma_offset]);
+                        out.push_str(&rewritten_fb);
+                        out.push(')');
+                        at = close + 1;
+                        i = close + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        i = close + 1;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[at..]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

@@ -629,10 +629,16 @@ def taskNoClock (p : Program) (clockEnv : List (String × ClockVal)) (t : TaskDe
   (match t.gate with | .some g => !readsClock p clockEnv g | .none => true) &&
   (match t.key with | .some k => !readsClock p clockEnv k | .none => true)
 
+def checkOwnedResource (p : Program) (G Γ : Scope) (r : ResourceDecl) : Bool :=
+  r.each.isNone && !r.late &&
+  (match r.gate with | .none => true | .some g => inferLe p G Γ g .bool) &&
+  match inferList p G Γ r.args with | .some ts => sourceOk p r.source ts r.ty | .none => false
+
 def checkArm (p : Program) (G Γ : Scope) (clockEnv : List (String × ClockVal)) (owner : Nat × Nat) : Bool :=
   p.states.all (fun st => !decide (st.owner = .some owner) || inferLe p G Γ st.init st.ty) &&
   p.tasks.all (fun t => !decide (t.owner = .some owner) ||
-    (inferLe p G Γ t.ms .number && taskNoClock p clockEnv t))
+    (inferLe p G Γ t.ms .number && taskNoClock p clockEnv t)) &&
+  p.resources.all (fun r => !decide (r.owner = .some owner) || checkOwnedResource p G Γ r)
 
 def checkHandler (p : Program) (G Γ : Scope) (h : String × String × List Expr) : Bool :=
   match p.actions.find? (·.name == h.2.1), inferList p G Γ h.2.2 with
@@ -710,33 +716,38 @@ def checkDerive (p : Program) (d : DeriveDecl) : Bool := inferLe p (settleScope 
 /-- A resource's `when` is a bool, read where its arguments are (the
 compiler's `type-when-not-bool`); a resource over a list has none
 (`syntax-resource-for-when`; LLP 1161.002 D1). -/
-def resourceGate (p : Program) (r : ResourceDecl) : Bool :=
+def resourceGate (p : Program) (G : Scope) (r : ResourceDecl) : Bool :=
   match r.gate with
   | .none => true
-  | .some g => r.each.isNone && inferLe p (settleScope p) [] g .bool
+  | .some g => r.each.isNone && inferLe p G [] g .bool
 /-- A resource's `when`, its arguments, and over a list its list and key
 (a string, number or bool: the compiler's `type-resource-for-key`), and
-its source's one signature. -/
+its source's one signature. Owned resources are checked in their arm's scope. -/
 def checkResource (p : Program) (r : ResourceDecl) : Bool :=
-  resourceGate p r &&
-  match r.each with
+  match r.owner with
+  | .some o => r.each.isNone && !r.late && (viewArms p.view).contains o
   | .none =>
-    match inferList p (settleScope p) [] r.args with
-    | .some ts => sourceOk p r.source ts r.ty
-    | .none => false
-  | .some e =>
-    match infer p (settleScope p) [] e.list with
-    | .some (.list te) =>
-      let keyed : Ty → Bool := fun
-        | .string | .number | .bool => true
-        | _ => false
-      (match e.key with
-        | .some k => (infer p (settleScope p) [(e.item, te)] k).any keyed
-        | .none => keyed te) &&
-      match inferList p (settleScope p) [(e.item, te)] r.args with
-      | .some ts => sourceOk p r.source ts r.answer
+    let G := resourceScope p r
+    resourceGate p G r &&
+    match r.each with
+    | .none =>
+      match inferList p G [] r.args with
+      | .some ts => sourceOk p r.source ts r.ty
       | .none => false
-    | _ => false
+    | .some e =>
+      !r.late &&
+      match infer p G [] e.list with
+      | .some (.list te) =>
+        let keyed : Ty → Bool := fun
+          | .string | .number | .bool => true
+          | _ => false
+        (match e.key with
+          | .some k => (infer p G [(e.item, te)] k).any keyed
+          | .none => keyed te) &&
+        match inferList p G [(e.item, te)] r.args with
+        | .some ts => sourceOk p r.source ts r.answer
+        | .none => false
+      | _ => false
 def checkAction (p : Program) (a : ActionDecl) : Bool := checkStmts p (compScope p) a.params.reverse a.body
 /-- A task's action accepts its captured props. -/
 def taskAction (p : Program) (t : TaskDecl) : Bool :=
@@ -1225,10 +1236,10 @@ theorem checkArm_sound {p : Program} {G Γ clockEnv owner} (h : checkArm p G Γ 
     ArmInits p G Γ owner := by
   simp only [checkArm, Bool.and_eq_true, List.all_eq_true] at h
   refine ⟨fun st hst ho => ?_, fun tk htk ho => ?_⟩
-  · have := h.1 st hst
+  · have := h.1.1 st hst
     simp only [ho, decide_true, Bool.not_true, Bool.false_or] at this
     exact inferLe_sound this
-  · have := h.2 tk htk
+  · have := h.1.2 tk htk
     simp only [ho, decide_true, Bool.not_true, Bool.false_or, Bool.and_eq_true] at this
     exact inferLe_sound this.1
 
@@ -1301,7 +1312,7 @@ theorem check_sound {p : Program} (h : check p = true) : WellTyped p := by
   refine {
     shapes := ?_, names := hnames, routeShapes := hrs, routerSlot := hrslot, states := hst, derivesComplete := hdt, resourcesComplete := hrt,
     mutations := hmt, params := ?_, fns := ?_, rootInits := ?_, lateInits := ?_, derives := ?_,
-    resources := ?_, actions := ?_, tasks := ?_, taskActions := ?_, taskLiterals := ?_, taskGates := ?_,
+    resources := ?_, resourceEachRoot := ?_, actions := ?_, tasks := ?_, taskActions := ?_, taskLiterals := ?_, taskGates := ?_,
     taskOwners := ?_, resourceGates := ?_, thenActions := ?_,
     view := checkNodes_sound _ hview }
   · intro sh hs f hf
@@ -1319,9 +1330,9 @@ theorem check_sound {p : Program} (h : check p = true) : WellTyped p := by
     simp only [checkState, hi, ho, hl] at this
     exact inferLe_sound this
   · intro d hd; exact inferLe_sound (hderives d hd)
-  · intro r hr
+  · intro r hr hown
     have := hres r hr
-    simp only [checkResource, Bool.and_eq_true] at this
+    simp only [checkResource, hown, Bool.and_eq_true] at this
     obtain ⟨-, this⟩ := this
     split at this
     · next he =>
@@ -1332,6 +1343,8 @@ theorem check_sound {p : Program} (h : check p = true) : WellTyped p := by
         · simpa [ResourceDecl.answer, he] using this
       · simp at this
     · next e he =>
+      simp only [Bool.and_eq_true] at this
+      obtain ⟨-, this⟩ := this
       split at this
       · next te hl =>
         simp only [Bool.and_eq_true] at this
@@ -1347,6 +1360,19 @@ theorem check_sound {p : Program} (h : check p = true) : WellTyped p := by
           exact ⟨u, infer_sound _ hu⟩
         · simp at this
       · simp at this
+  · intro r hr heach
+    have := hres r hr
+    cases hown : r.owner with
+    | some o =>
+      simp only [checkResource, hown, Bool.and_eq_true] at this
+      cases he : r.each <;> simp [he] at heach this
+    | none =>
+      refine ⟨rfl, ?_⟩
+      cases he : r.each with
+      | none => simp [he] at heach
+      | some e =>
+        simp only [checkResource, hown, he, Bool.and_eq_true, Bool.not_eq_true'] at this
+        exact this.2.1
   · intro a ha; exact checkStmts_sound _ (hacts a ha)
   · intro t ht ho
     simp only [checkTask, Bool.and_eq_true] at htasks
@@ -1411,9 +1437,9 @@ theorem check_sound {p : Program} (h : check p = true) : WellTyped p := by
     simp only [checkTask, Bool.and_eq_true] at htasks
     have := (htasks t ht).2
     simpa [ho] using this
-  · intro r hr g hg
+  · intro r hr hown g hg
     have := hres r hr
-    simp only [checkResource, resourceGate, hg, Bool.and_eq_true] at this
+    simp only [checkResource, hown, resourceGate, hg, Bool.and_eq_true] at this
     obtain ⟨u, hu, -⟩ := inferLe_sound this.1.2
     exact ⟨u, hu⟩
   · intro m hm a ha

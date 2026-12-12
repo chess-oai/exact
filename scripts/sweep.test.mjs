@@ -13,6 +13,7 @@ import { clean, startSweep, sweep } from './sweep.mjs';
 import * as sweepModule from './sweep.mjs';
 import * as tools from './tools.mjs';
 import { leaseGeneration } from '../host/web/generations.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 const DAY = 86_400_000;
 const A = '0123456789abcdef', B = 'fedcba9876543210';

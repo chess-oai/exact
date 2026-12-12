@@ -1,0 +1,19 @@
+# A WOFF2 font file decoded to the SFNT font it compresses (LLP 1019 D5):
+# the native hosts' font engines read TrueType and OpenType only, so a
+# `.woff2` face reaches them decoded, as it reaches a browser's. A plain
+# dependency of the compiler (which reads a face's axes and refuses a file
+# that is not one font) and of the Apple and painted hosts.
+[package]
+name = "exact-woff2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A WOFF2 font file decoded to the SFNT font it compresses"
+publish = false
+
+[lib]
+name = "exact_woff2"
+
+[dependencies]
+# WOFF2 compresses its table data with Brotli (RFC 7932).
+brotli-decompressor = "6"

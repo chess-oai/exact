@@ -13,6 +13,7 @@ import { chromium, suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { withLook } from '../web/look.mjs';
 import { serveBuildTree } from '../web/serve.mjs';
 import { engineTests, need } from '../../scripts/coverage.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const engineTest = await engineTests(['chromium', 'firefox', 'webkit']);
 const test = need('chrome', chromium().unavailable, { test: bunTest });

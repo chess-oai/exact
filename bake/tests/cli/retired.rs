@@ -521,3 +521,123 @@ fn retired_proof_refuses_every_unproven_case_and_equal_reordered_tables() {
         .unwrap_err()
         .contains("trailing bytes"));
 }
+
+#[test]
+fn retired_proof_accepts_chunked_receipts_and_normalized_inputs_with_local_exact_inputs() {
+    let k = keys();
+
+    // 1. Chunked cohort receipt split across two chunks.
+    let inputs_a = inputs_for(APP, "production", "ios", json!({ "a": k.a_pub }));
+    let id_a = exact_bake::compatibility_digest(&inputs_a);
+    let receipt_a = receipt_bytes_for(&id_a, &inputs_a);
+    let mid = receipt_a.len() / 2;
+    let (chunk0, chunk1) = (&receipt_a[..mid], &receipt_a[mid..]);
+    let manifest_bytes = serde_json::to_vec(&json!({
+        "chunks": [
+            { "url": format!("./{}", sha256_hex(chunk0)), "sha256": sha256_hex(chunk0), "bytes": chunk0.len() },
+            { "url": format!("./{}", sha256_hex(chunk1)), "sha256": sha256_hex(chunk1), "bytes": chunk1.len() },
+        ]
+    }))
+    .unwrap();
+    let mut manifest_card = card_for(&manifest_bytes);
+    manifest_card["chunked"] = json!(true);
+    let head_chunked = unsigned_head(&id_a, Some(manifest_card), None);
+
+    // 2. Normalized published receipt (`1.0` published as `1`) whose exact inputs hash to `id_rank`.
+    let exact_rank_inputs: Value = serde_json::from_str(&format!(
+        r#"{{"app":{APP:?},"platform":"macos","store":{{"L":"A"}},"executors":[],"trust":"production","keys":{{"a":{:?}}},"rank":1.0}}"#,
+        k.a_pub
+    ))
+    .unwrap();
+    let norm_rank_inputs: Value = serde_json::from_str(&format!(
+        r#"{{"app":{APP:?},"platform":"macos","store":{{"L":"A"}},"executors":[],"trust":"production","keys":{{"a":{:?}}},"rank":1}}"#,
+        k.a_pub
+    ))
+    .unwrap();
+    let id_rank = exact_bake::compatibility_digest(&exact_rank_inputs);
+    assert_ne!(id_rank, exact_bake::compatibility_digest(&norm_rank_inputs));
+    let norm_receipt = receipt_bytes_for(&id_rank, &norm_rank_inputs);
+    let head_norm = unsigned_head(&id_rank, Some(card_for(&norm_receipt)), None);
+
+    let signed = sign_all(vec![
+        (&k.a_pem, "a", head_chunked),
+        (&k.a_pem, "a", head_norm),
+    ]);
+
+    // Chunked receipt succeeds when manifest and both chunks match.
+    let req_b = json!({ "app": APP, "channel": CHANNEL, "compatibilityId": id_a, "keys": { "b": k.b_pub } });
+    let req_b_bytes = serde_json::to_vec(&req_b).unwrap();
+    let ok = run_retired_raw(&frame(&[
+        &req_b_bytes,
+        &signed[0],
+        &manifest_bytes,
+        chunk0,
+        chunk1,
+    ]))
+    .unwrap();
+    assert_eq!(ok, json!({ "retired": true, "platform": "ios" }));
+
+    // Missing chunk or tampered chunk is refused.
+    let missing_chunk =
+        run_retired_raw(&frame(&[&req_b_bytes, &signed[0], &manifest_bytes, chunk0])).unwrap();
+    assert!(
+        missing_chunk["problem"]
+            .as_str()
+            .unwrap()
+            .contains("manifest names 2"),
+        "{missing_chunk}"
+    );
+    let mut bad_chunk1 = chunk1.to_vec();
+    bad_chunk1[0] ^= 0xff;
+    let tampered = run_retired_raw(&frame(&[
+        &req_b_bytes,
+        &signed[0],
+        &manifest_bytes,
+        chunk0,
+        &bad_chunk1,
+    ]))
+    .unwrap();
+    assert!(
+        tampered["problem"]
+            .as_str()
+            .unwrap()
+            .contains("does not match"),
+        "{tampered}"
+    );
+
+    // Normalized published receipt fails without local exact inputs, succeeds with them,
+    // and refuses local inputs that differ beyond JS number spelling.
+    let req_norm = json!({ "app": APP, "channel": CHANNEL, "compatibilityId": id_rank, "keys": { "b": k.b_pub } });
+    let without_exact = run_retired(&req_norm, &signed[1], &norm_receipt);
+    assert!(
+        without_exact["problem"]
+            .as_str()
+            .unwrap()
+            .contains("hashes to"),
+        "{without_exact}"
+    );
+
+    let req_with_exact = format!(
+        r#"{{"app":{APP:?},"channel":{CHANNEL:?},"compatibilityId":{id_rank:?},"keys":{{"b":{:?}}},"inputs":{{"app":{APP:?},"platform":"macos","store":{{"L":"A"}},"executors":[],"trust":"production","keys":{{"a":{:?}}},"rank":1.0}}}}"#,
+        k.b_pub, k.a_pub
+    );
+    let with_exact = run_retired_raw(&frame(&[
+        req_with_exact.as_bytes(),
+        &signed[1],
+        &norm_receipt,
+    ]))
+    .unwrap();
+    assert_eq!(with_exact, json!({ "retired": true, "platform": "macos" }));
+
+    let req_different_rank = format!(
+        r#"{{"app":{APP:?},"channel":{CHANNEL:?},"compatibilityId":{id_rank:?},"keys":{{"b":{:?}}},"inputs":{{"app":{APP:?},"platform":"macos","store":{{"L":"A"}},"executors":[],"trust":"production","keys":{{"a":{:?}}},"rank":2.0}}}}"#,
+        k.b_pub, k.a_pub
+    );
+    let wrong_exact = run_retired_raw(&frame(&[
+        req_different_rank.as_bytes(),
+        &signed[1],
+        &norm_receipt,
+    ]))
+    .unwrap();
+    assert!(wrong_exact.get("retired").is_none(), "{wrong_exact}");
+}

@@ -45,6 +45,35 @@ inductive CNode where
   | children (id : Nat)
   deriving Repr, Inhabited
 
+/-- A token range in one source file (`contract_syntax::Span`). -/
+structure Span where
+  sourceId : Nat := 0
+  line : Nat := 0
+  col : Nat := 0
+  endCol : Nat := 0
+  deriving Repr, Inhabited, BEq, DecidableEq
+
+/-- A `provide` or `slot` binding: its name, value expression, and authored
+source span (`use_node.rs` compares spans to distinguish a nested use of
+the same component's `slot` line from another supplier, LLP 1006 §2). -/
+structure Provider where
+  name : String
+  expr : Expr
+  span : Option Span := .none
+  deriving Repr, Inhabited
+
+/-- Identity of a `provide` or `slot` line: its emitted source span when
+present, or `(component, isSlot, index)` for a hand-built `CComponent`. -/
+inductive ProvideSite where
+  | span (s : Span)
+  | decl (component : String) (isSlot : Bool) (index : Nat)
+  deriving Repr, Inhabited, BEq, DecidableEq
+
+def Provider.site (component : String) (isSlot : Bool) (index : Nat) (p : Provider) : ProvideSite :=
+  match p.span with
+  | .some s => .span s
+  | .none => .decl component isSlot index
+
 /-- A component. Each instance owns its tasks. A child's resource is a
 device fact, which the root holds once for the component, or a request
 each instance owns (LLP 1035.005.004 D1); each instance sends a child's
@@ -55,8 +84,13 @@ structure CComponent where
   injects : List PropDecl := []
   /-- The `provide` section: each fills the same-named inject of every
   component used in this one's view, unless a nearer one provides it. -/
-  provides : List (String × Expr) := []
+  provides : List Provider := []
   slot : Bool := false
+  /-- The `slot` section's exposed names (LLP 1006 §2): each fills the
+  same-named inject of every component used in this component's fill, and
+  never overrides a name an enclosing `provide` or another component's
+  `slot` supplies. -/
+  exposes : List Provider := []
   states : List StateDecl := []
   derives : List DeriveDecl := []
   resources : List ResourceDecl := []
@@ -71,9 +105,26 @@ def CComponent.deviceResources (c : CComponent) : List ResourceDecl :=
   c.resources.filter fun r =>
     (r.source == "exactViewport" || r.source == "exactPage") && r.args.isEmpty && r.each.isNone
 
-/-- A child's requests: every resource but its device facts. -/
+/-- The base resource name of a synthetic placeholder row `x#else`. -/
+def placeholderBase? (name : String) : Option String :=
+  if name.endsWith "#else" then
+    .some (toString (name.dropSuffix "#else"))
+  else
+    .none
+
+/-- A child's requests: every resource but its device facts and synthetic
+placeholder rows (`x#else`). -/
 def CComponent.ownedResources (c : CComponent) : List ResourceDecl :=
-  c.resources.filter fun r => !c.deviceResources.any (·.name == r.name)
+  c.resources.filter fun r =>
+    !r.name.endsWith "#else" && !c.deviceResources.any (·.name == r.name)
+
+/-- Synthetic source-backed placeholder rows (`x#else`) emitted for a child's
+requests (`lean.rs` `resources_list`). -/
+def CComponent.placeholderResources (c : CComponent) : List ResourceDecl :=
+  c.resources.filter fun r =>
+    match placeholderBase? r.name with
+    | .some base => c.ownedResources.any (·.name == base)
+    | .none => false
 
 /-- One root resource for a child declaration, shared by all its instances. -/
 def hoisted (component name : String) : String := s!"{name}@{component}"
@@ -101,6 +152,9 @@ structure CProgram where
   /-- The format locale's slot, when a formatter reads a table's format data
   (LLP 1054.000.003 D6; the tables carry the data under `Format.formatKey`). -/
   format : Option String := .none
+  /-- Sends declared by imported native modules that answer nothing
+  (`Program.moduleEffects`). -/
+  moduleEffects : List String := []
   deriving Repr, Inhabited
 
 /-- Root resources followed by every child's device facts in declaration
@@ -111,7 +165,16 @@ def CProgram.resources (p : CProgram) (owned : List ResourceDecl := []) : List R
   let (root, placeholders) := p.root.resources.partition fun r => !r.name.endsWith "#else"
   let children := p.components.flatMap fun c =>
     c.deviceResources.map fun r => { r with name := hoisted c.name r.name }
-  root ++ children ++ owned ++ placeholders
+  let childPlaceholders := p.components.flatMap fun c =>
+    c.resources.filterMap fun r =>
+      match placeholderBase? r.name with
+      | .some base =>
+        if c.deviceResources.any (·.name == base) then
+          .some { r with name := s!"{hoisted c.name base}#else" }
+        else .none
+      | .none => .none
+  let (owned, ownedPlaceholders) := owned.partition fun r => !r.name.endsWith "#else"
+  root ++ children ++ owned ++ placeholders ++ childPlaceholders ++ ownedPlaceholders
 
 /-- The resolved locale's slot, as `contract lean` writes it: a root state
 of the base locale (the first table's), after the router's. -/

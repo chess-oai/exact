@@ -103,6 +103,7 @@ fn cases() -> Vec<(&'static str, String)> {
                     traversed: None,
                     delivery: None,
                     previous: None,
+                    launched: vec![],
                 })
             }),
         ),
@@ -131,6 +132,7 @@ fn cases() -> Vec<(&'static str, String)> {
                     }),
                     delivery: Some(4),
                     previous: Some((22, "/a?q=1#top".into())),
+                    launched: vec![],
                 })
             }),
         ),
@@ -851,6 +853,78 @@ fn stream_open_is_marked_and_refused_where_the_native_hosts_refuse_it() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn router_launched_entries_serialize_preserving_holes_tabs_and_fragments() {
+    let text = one(|b| {
+        b.router(&exact_runner::RouterChange {
+            top: 3,
+            url: "/b".into(),
+            external: false,
+            fragment: String::new(),
+            scroll: false,
+            activation: 0,
+            removed: vec![],
+            visits: vec![
+                (0, "/".into()),
+                (1, "/a".into()),
+                (2, "/more".into()),
+                (3, "/b".into()),
+            ],
+            roots: vec![0, 2],
+            tab: "home".into(),
+            chain: vec![destination("/", "home"), destination("/b", "home")],
+            pattern: String::new(),
+            params: vec![],
+            due: false,
+            traversed: None,
+            delivery: None,
+            previous: None,
+            launched: vec![
+                Some(exact_runner::LaunchedEntry {
+                    id: 0,
+                    url: "/".into(),
+                    tab: "home".into(),
+                    beneath: vec![],
+                    under: vec![],
+                }),
+                None,
+                Some(exact_runner::LaunchedEntry {
+                    id: 1,
+                    url: "/a".into(),
+                    tab: "home".into(),
+                    beneath: vec![0],
+                    under: vec!["/".into()],
+                }),
+                Some(exact_runner::LaunchedEntry {
+                    id: 1,
+                    url: "/a#notes".into(),
+                    tab: "home".into(),
+                    beneath: vec![0],
+                    under: vec!["/".into()],
+                }),
+                Some(exact_runner::LaunchedEntry {
+                    id: 2,
+                    url: "/more".into(),
+                    tab: "more".into(),
+                    beneath: vec![],
+                    under: vec![],
+                }),
+            ],
+        })
+    });
+    let batch: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        batch["ops"][0]["launched"],
+        serde_json::json!([
+            { "id": 0, "url": "/", "tab": "home", "beneath": [], "under": [] },
+            null,
+            { "id": 1, "url": "/a", "tab": "home", "beneath": [0], "under": ["/"] },
+            { "id": 1, "url": "/a#notes", "tab": "home", "beneath": [0], "under": ["/"] },
+            { "id": 2, "url": "/more", "tab": "more", "beneath": [], "under": [] }
+        ])
+    );
 }
 
 fn destination(url: &str, tab: &str) -> exact_route::Destination {

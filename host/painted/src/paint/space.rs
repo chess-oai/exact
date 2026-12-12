@@ -837,21 +837,16 @@ pub(super) fn sticky_scroll(
     (x as f32, y as f32)
 }
 
-pub(crate) fn content_size_for(
-    node: &NodeRef<'_>,
-    kernel: &Kernel,
-    box_transform: bool,
-) -> (f32, f32) {
+pub(crate) fn content_size_for(node: &NodeRef<'_>, kernel: &Kernel) -> (f32, f32) {
     let (_, _, w, h) = content_extent_with(
         node,
         kernel,
         &|id| {
-            kernel.node(id).map_or(Presented::IDENTITY, |n| {
-                Presented::from_node_with(&n, box_transform)
-            })
+            kernel
+                .node(id)
+                .map_or(Presented::IDENTITY, |n| Presented::from_node(&n))
         },
         &Default::default(),
-        box_transform,
     );
     (w, h)
 }
@@ -863,13 +858,7 @@ pub(crate) fn content_size_with(
     presented: &dyn Fn(ViewId) -> Presented,
     transformed_presented: &std::collections::BTreeSet<ViewId>,
 ) -> (f32, f32) {
-    let (_, _, w, h) = content_extent_with(
-        node,
-        kernel,
-        presented,
-        transformed_presented,
-        !cfg!(target_os = "android"),
-    );
+    let (_, _, w, h) = content_extent_with(node, kernel, presented, transformed_presented);
     (w, h)
 }
 
@@ -893,7 +882,6 @@ fn transformed_overflow(
     root: &NodeRef<'_>,
     kernel: &Kernel,
     presented: &dyn Fn(ViewId) -> Presented,
-    box_transform: bool,
 ) -> (f32, f32, f32, f32) {
     let edges = |f: exact_kernel::Frame| [f.x, f.y, f.x + f.width, f.y + f.height];
     // `bounds` holds the box's border box and its descendants' mapped bounds;
@@ -1027,11 +1015,6 @@ fn transformed_overflow(
             p.translate = (0., 0.);
             p.translate_percent = (0., 0.);
         }
-        // Canvas discards a fully collapsed scale before it can add any layout overflow.
-        if !box_transform && (p.scale.0 == 0. || p.scale.1 == 0.) {
-            nodes[cb].3 = true;
-            continue;
-        }
         let (after, scaled) = map_box(&c, &p, &mut bounds, scaled_below);
         if cb == 0 {
             if !c.layout_position().is_out_of_flow() {
@@ -1079,10 +1062,9 @@ pub(crate) fn content_extent_with(
     kernel: &Kernel,
     presented: &dyn Fn(ViewId) -> Presented,
     transformed_presented: &std::collections::BTreeSet<ViewId>,
-    box_transform: bool,
 ) -> (f32, f32, f32, f32) {
     // An unrelated swipe indicator does not make every scroller search its subtree.
-    let transformed = kernel.has_scroll_transform_descendant(node.key, box_transform)
+    let transformed = kernel.has_scroll_transform_descendant(node.key)
         || transformed_presented.iter().any(|&id| {
             std::iter::successors(kernel.node(id).and_then(|n| n.parent), |&p| {
                 kernel.node(p)?.parent
@@ -1145,7 +1127,7 @@ pub(crate) fn content_extent_with(
         }
         return (min_x, min_y, size.0, size.1);
     }
-    transformed_overflow(node, kernel, presented, box_transform)
+    transformed_overflow(node, kernel, presented)
 }
 
 impl PaintedBox {
@@ -1185,8 +1167,28 @@ impl PaintedBox {
             } else {
                 hit.affine = hit.affine.map(mapping);
             }
+            if let Some(played) = &mut hit.played {
+                played.translate(dx, dy);
+            }
         }
     }
+}
+
+/// CSS object-fit and object-position in the content box (LLP 1011 §4).
+pub fn object_fit(
+    natural: (u32, u32),
+    fit: exact_kernel::ObjectFit,
+    position: &exact_kernel::object::Position,
+    content: crate::paint::Rect4,
+    env: &exact_kernel::Env,
+) -> Option<crate::paint::Rect4> {
+    exact_kernel::object::placed(
+        (natural.0 as f32, natural.1 as f32),
+        fit,
+        position,
+        content,
+        env,
+    )
 }
 
 #[cfg(test)]
@@ -1228,7 +1230,7 @@ mod tests {
             .node_by_key(kernel.find_by_test_id("port")[0])
             .unwrap();
         assert!(kernel.has_scale());
-        assert!(!kernel.has_scaled_descendant(node.key));
+        assert!(!kernel.has_scroll_transform_descendant(node.key));
         let expected = (160., 20_000.);
         let reads = Cell::new(0);
         let presented = |id| {

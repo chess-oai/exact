@@ -218,9 +218,9 @@ struct RowEntry {
 #[derive(Default)]
 struct RowStore {
     slab: Vec<u8>,
+    end: usize,
     entries: Vec<RowEntry>,
     buckets: HashMap<(usize, u64), (u32, u8), BuildHasherDefault<RowHasher>>,
-    live_count: usize,
 }
 
 /// Elements kept under one key at most: elements alike in their first bytes
@@ -230,65 +230,52 @@ const BUCKET: usize = 8;
 
 impl RowStore {
     fn reserve_est(&mut self, rows: usize, bytes: usize) {
-        self.slab.reserve(bytes);
+        self.slab.reserve(bytes + (self.end - self.slab.len()));
         self.entries.reserve(rows);
         self.buckets.reserve(rows);
     }
 
-    fn put_bytes(&mut self, key: (usize, u64), bytes: &[u8], value: Value) {
-        let Some(new_end) = self.slab.len().checked_add(bytes.len()) else {
-            return;
-        };
-        if new_end > u32::MAX as usize || self.entries.len() >= u32::MAX as usize {
+    fn put_bytes(&mut self, key: (usize, u64), bytes: &[u8], value: Value, old: &[u8]) {
+        if bytes.len() > u32::MAX as usize - self.end || self.entries.len() >= u32::MAX as usize {
             return;
         }
-        match self.buckets.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                let (head, count) = e.get_mut();
-                if usize::from(*count) >= BUCKET {
-                    return;
-                }
-                let idx = self.entries.len() as u32;
-                let start = self.slab.len() as u32;
-                self.slab.extend_from_slice(bytes);
-                self.entries.push(RowEntry {
-                    start,
-                    len: bytes.len() as u32,
-                    value,
-                    next: *head,
-                    live: true,
-                });
-                *head = idx;
-                *count += 1;
-                self.live_count += 1;
-            }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let idx = self.entries.len() as u32;
-                let start = self.slab.len() as u32;
-                self.slab.extend_from_slice(bytes);
-                self.entries.push(RowEntry {
-                    start,
-                    len: bytes.len() as u32,
-                    value,
-                    next: u32::MAX,
-                    live: true,
-                });
-                e.insert((idx, 1));
-                self.live_count += 1;
-            }
+        let (head, count) = self.buckets.entry(key).or_insert((u32::MAX, 0));
+        if usize::from(*count) >= BUCKET {
+            return;
         }
+        // Consecutive hits already occupy these offsets in the old slab. Copy
+        // that prefix only if a new row or a move breaks the run.
+        let follows = self.end < old.len() && old[self.end..].as_ptr() == bytes.as_ptr();
+        if !self.slab.is_empty() || !follows {
+            if self.slab.is_empty() {
+                self.slab.reserve(self.end + bytes.len());
+                self.slab.extend_from_slice(&old[..self.end]);
+            }
+            self.slab.extend_from_slice(bytes);
+        }
+        let idx = self.entries.len() as u32;
+        self.entries.push(RowEntry {
+            start: self.end as u32,
+            len: bytes.len() as u32,
+            value,
+            next: *head,
+            live: true,
+        });
+        *head = idx;
+        *count += 1;
+        self.end += bytes.len();
     }
 }
 
 impl Rows {
     /// The elements kept, for tests and memory reports.
     pub fn len(&self) -> usize {
-        self.held.live_count
+        self.held.entries.len()
     }
 
     /// No element kept.
     pub fn is_empty(&self) -> bool {
-        self.held.live_count == 0
+        self.held.entries.is_empty()
     }
 
     fn key(shape: &Shape, bytes: &[u8]) -> (usize, u64) {
@@ -313,7 +300,7 @@ impl Rows {
     /// length. A kept element is a whole JSON value, so input that begins with
     /// its bytes holds exactly that value there.
     fn get(&mut self, shape: &Shape, rest: &[u8]) -> Option<(Value, usize)> {
-        if self.held.live_count == 0 {
+        if self.held.entries.is_empty() {
             return None;
         }
         let key = Self::key(shape, rest);
@@ -328,9 +315,9 @@ impl Rows {
                 if rest.starts_with(kept) {
                     // Moved to this reply's, not copied: an element answered twice in one reply decodes again.
                     entry.live = false;
-                    self.held.live_count -= 1;
                     let value = std::mem::replace(&mut entry.value, Value::Unit);
-                    self.next.put_bytes(key, kept, value.clone());
+                    self.next
+                        .put_bytes(key, kept, value.clone(), &self.held.slab);
                     return Some((value, len));
                 }
             }
@@ -343,8 +330,9 @@ impl Rows {
         // A lookup hashes the input's next 64 bytes, so an element shorter than that is never found:
         // it isn't kept (decoding one costs about what looking it up would).
         if bytes.len() >= 64 {
+            let key = Self::key(shape, bytes);
             self.next
-                .put_bytes(Self::key(shape, bytes), bytes, value.clone());
+                .put_bytes(key, bytes, value.clone(), &self.held.slab);
         }
     }
 
@@ -352,6 +340,13 @@ impl Rows {
     /// decode keeps nothing of its own and drops the last reply's too).
     fn settle(&mut self, ok: bool) {
         self.held = if ok {
+            if self.next.slab.is_empty() && self.next.end != 0 {
+                self.next.slab = if self.next.end == self.held.slab.len() {
+                    std::mem::take(&mut self.held.slab)
+                } else {
+                    self.held.slab[..self.next.end].to_vec()
+                };
+            }
             std::mem::take(&mut self.next)
         } else {
             self.next = RowStore::default();
@@ -856,25 +851,15 @@ impl Visit for Node<'_> {
         }
         loop {
             let item = if let (Some(shape), Some(fields)) = (inner, dedup_fields) {
-                let Some(start) = items.next_start()? else {
-                    break;
-                };
-                let item = items.visit_at(
-                    start,
-                    ListRecord {
-                        shape,
-                        fields,
-                        flags: self.1,
-                        dedup: &mut dedup_slots,
-                    },
-                )?;
-                if !sized && item.is_ok() && error.is_none() {
-                    sized = true;
-                    let row_len = items.at() - start;
-                    let est = (items.bytes_remaining() / (row_len + 1).max(1)).min(65536);
-                    values.reserve(est);
+                match items.next(ListRecord {
+                    shape,
+                    fields,
+                    flags: self.1,
+                    dedup: &mut dedup_slots,
+                })? {
+                    Some(item) => item,
+                    None => break,
                 }
-                item
             } else if node.needs_tree() {
                 match items.next(Tree)? {
                     Some(tree) => node.decode_lean(&tree),
@@ -1082,6 +1067,9 @@ mod tests {
         assert_eq!(rows.borrow().len(), 8, "one bucket, its first 8");
         // Every row under one key, so the bucket keeps the first 8: each row of the next reply finds
         // the bucket by key, and the byte compare tells its own entry from the others.
+        let slab = rows.borrow().held.slab.as_ptr();
+        reply_reusing(&text(0), &shape, &rows).unwrap();
+        assert_eq!(rows.borrow().held.slab.as_ptr(), slab);
         for n in [0, 100, 0] {
             let cached = reply_reusing(&text(n), &shape, &rows).unwrap();
             let full = reply_from_json_text(&text(n), &shape).unwrap();

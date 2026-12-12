@@ -5,6 +5,71 @@ use exact_kernel::{Kernel, MonospaceMeasurer};
 use fixture::{plan, Replies};
 
 #[test]
+fn a_render_lands_an_answer_that_yields_at_its_boot_time() {
+    use exact_runner::{Answer, DataError, Dispatch, Outcome, Request, Store, Value};
+    use std::{cell::Cell, time::Duration};
+
+    struct Yield;
+    impl exact_runner::HostWork for Yield {}
+    impl DataSource for Yield {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!("the resource uses answer")
+        }
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            Ok(Answer::Later(Request::continuation::<Self>(1).due(0)))
+        }
+        fn dispatch(&mut self, token: u64, _: &Store) -> Dispatch {
+            assert_eq!(token, 1);
+            Dispatch::Again
+        }
+        fn parse(
+            &mut self,
+            _: &mut Store,
+            _: &str,
+            _: &[Value],
+            _: Outcome,
+        ) -> Result<Answer, DataError> {
+            Ok(Answer::Now(Value::str("hi")))
+        }
+    }
+    let plan = contract::compile(
+        "component App\n  resource greeting = greeting() as shape string\n  view\n    text greeting\n",
+    )
+    .unwrap();
+    let mut runner = Runner::boot(
+        plan,
+        crate::Anonymous::new(Yield),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let executor = Executor::start("");
+    let now = Instant::now();
+    let deadline = now + Duration::from_secs(5);
+    let clock = Cell::new(now);
+    assert_eq!(
+        settle_with_clock(
+            &mut runner,
+            &executor,
+            deadline,
+            || clock.get(),
+            || {
+                let ready = executor.drain().pop();
+                if ready.is_none() {
+                    clock.set(deadline);
+                }
+                ready
+            }
+        )
+        .unwrap(),
+        Settled::Complete
+    );
+    assert_eq!(runner.resource("greeting"), Some(&Value::str("hi")));
+    assert_eq!(runner.now_ms(), 0.0);
+}
+
+#[test]
 fn ready_replies_share_a_render_pump_with_count_and_time_bounds() {
     for (count, advance_after, first) in [(20, None, 20), (40, None, 32), (10, Some(3), 3)] {
         let mut source = Replies::new();

@@ -148,6 +148,10 @@ pub fn watch_sources(path: &Path) -> SourceGraph {
 }
 
 fn watch_graph(path: &Path, images: impl FnOnce(&File) -> Vec<String>) -> SourceGraph {
+    if !crate::manifest::cargo_directives_enabled() {
+        return crate::graph_base_for(path, None, images)
+            .map_or_else(|refused| *refused, |base| base.tail());
+    }
     // The builder also detects restored bytes whose mtime predates the bake.
     println!("cargo:rerun-if-env-changed=EXACT_BAKE_INPUTS");
     println!("cargo:rerun-if-env-changed=EXACT_BAKE_PACKAGE_DIR");

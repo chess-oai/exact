@@ -10,6 +10,9 @@ use exact_plan::Value;
 pub use exact_runner::Placement;
 use exact_runner::{DataError, DataSource};
 
+/// Update Lab's base app identity.
+pub const APP: &str = "com.exact.updatelab";
+
 /// The source names the Rust half owns: the composer's list and the bake's.
 pub const RUST_SOURCES: &[&str] = &["rustProbe", "rustExecutor", "rustConstants"];
 
@@ -39,8 +42,28 @@ impl DataSource for Probe {
     }
 
     fn app_id(&self) -> &str {
-        "com.exact.updatelab"
+        APP
     }
+}
+
+/// Compose a TypeScript module with the embedded `Probe`, naming the Rust half
+/// for `javascript`'s app (or its variant `base`, LLP 1030.008 D2).
+pub fn compose_probe<J: DataSource>(
+    javascript: J,
+    placement: Placement,
+    base: Option<&str>,
+) -> Lab<J, Placed<Probe>> {
+    let app = javascript.app_id().to_owned();
+    compose(
+        javascript,
+        Placed::new(Probe, placement).named(&app, base),
+        false,
+        |placed| {
+            let app = placed.app_id();
+            let base = (app != APP).then_some(APP);
+            Ok(Placed::new(Probe, placed.given_placement()).named(app, base))
+        },
+    )
 }
 
 /// The app declares ownership without executing either source to discover it.

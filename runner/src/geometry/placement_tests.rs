@@ -332,6 +332,8 @@ fn box_transform_frame_and_hits_follow_the_composed_parallelogram() {
       box id="tiny-clipped" position="absolute" left=280 top=110 width=100 height=100 overflow="hidden" scale=0.0000001 transform-origin="0 0"
         box id="tiny-clipped-child" width=100 height=100 scale=10000000 transform-origin="0 0"
       box id="skew90" position="absolute" left=20 top=320 width=60 height=40 transform="skewX(90deg) skewX(-90deg)"
+      svg id="moved-svg" position="absolute" left=0 top=340 width=50 height=50 transform="translate(120,0)"
+        rect width=50 height=50 transform="translate(300,0)"
 "#;
     let mut r = Runner::boot(
         contract::compile(source).unwrap(),
@@ -404,6 +406,14 @@ fn box_transform_frame_and_hits_follow_the_composed_parallelogram() {
     assert!(
         (content_pct_rect.x - 40.0).abs() < 1e-5,
         "content-box translate 50% of 80px content width: {content_pct_rect:?}"
+    );
+    // An outer `svg` applies its own `transform` once to its viewport, leaving inner shape
+    // transforms to the SVG scene.
+    let moved_svg = view_of(r.kernel(), "moved-svg").unwrap();
+    let svg_rect = kernel_frame(r.kernel(), &scrolled, moved_svg);
+    assert!(
+        (svg_rect.x - 120.0).abs() < 1e-5 && (svg_rect.width - 50.0).abs() < 1e-5,
+        "outer svg translate(120,0) frame: {svg_rect:?}"
     );
 
     // Sheared parallelogram hits: inside sheared corner hits; outside sheared edge inside bbox misses.

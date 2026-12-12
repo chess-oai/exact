@@ -418,7 +418,7 @@ final class NativeFieldsMacTests: XCTestCase {
         p.onChange = { _, _ in events.append("change") }
         p.onFocus = { _ in events.append("focus") }
         p.onBlur = { _ in events.append("blur") }
-        p.onFocusEvent = { _, kind, _, _ in events.append(kind) }
+        p.onFocusEvent = { _, kind, _, _, _ in events.append(kind) }
         p.fieldSelections.onSelect = { _, _, _ in events.append("select") }
         XCTAssertTrue(window.makeFirstResponder(try XCTUnwrap(node.field)))
         let editor = try XCTUnwrap(node.editingEditor)
@@ -925,6 +925,145 @@ final class NativeFieldsMacTests: XCTestCase {
         try isGreen(text.placeholderColor, "a textarea")
         area.applyStyle([:])
         XCTAssertNil(text.placeholderColor, "no row: AppKit's again")
+    }
+
+    /// Issue #3902: focusing a single-line input (plain, password, url; authored
+    /// or native; placeholder or entered text; default or explicit line-height)
+    /// must not shift its glyphs vertically between unfocused cell drawing and
+    /// the focused field editor on 1x or 2x Retina backing scales.
+    func testFocusingInputDoesNotShiftTextAtRetinaScale() throws {
+        _ = NSApplication.shared
+        let dir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("../../target/focus-shift-test-" + UUID().uuidString).standardizedFileURL
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = """
+        component App
+          state emptyText = ""
+          state filledText = "Hreader"
+          state emptyPass = ""
+          state filledPass = "secret"
+          state filledUrl = "https://ex"
+          state fixedText = "Hreader"
+          state smallText = "Hreader"
+          action noop(v: string)
+            emptyText = emptyText
+          view
+            column padding=12 gap=8 width=360 background-color="#ffffff"
+              input testId="text-ph" type="text" value=emptyText input=noop placeholder="Hplace" width="100%" height=50 padding="0 16px" background-color="#ffffff" border="1px solid #cccccc" font-size=16 color="#000000" border-radius=12
+                ::placeholder
+                  color="#000000"
+              input testId="text-val" type="text" value=filledText input=noop placeholder="Hplace" width="100%" height=50 padding="0 16px" background-color="#ffffff" border="1px solid #cccccc" font-size=16 color="#000000" border-radius=12
+              input testId="text-ph-no-ring" type="text" value=emptyText input=noop placeholder="Hplace" outline="none" width="100%" height=50 padding="0 16px" background-color="#ffffff" border="1px solid #cccccc" font-size=16 color="#000000" border-radius=12
+                ::placeholder
+                  color="#000000"
+              input testId="text-val-no-ring" type="text" value=filledText input=noop placeholder="Hplace" outline="none" width="100%" height=50 padding="0 16px" background-color="#ffffff" border="1px solid #cccccc" font-size=16 color="#000000" border-radius=12
+              input testId="pass-ph" type="password" value=emptyPass input=noop placeholder="Hplace" outline="none" width="100%" height=50 padding="0 16px" background-color="#ffffff" border="1px solid #cccccc" font-size=16 color="#000000" border-radius=12
+                ::placeholder
+                  color="#000000"
+              input testId="pass-val" type="password" value=filledPass input=noop placeholder="Hplace" outline="none" width="100%" height=50 padding="0 16px" background-color="#ffffff" border="1px solid #cccccc" font-size=16 color="#000000" border-radius=12
+              input testId="url-val" type="url" value=filledUrl input=noop placeholder="Hplace" outline="none" width="100%" height=50 padding="0 16px" background-color="#ffffff" border="1px solid #cccccc" font-size=16 color="#000000" border-radius=12
+              input testId="text-lh22" type="text" value=fixedText input=noop placeholder="Hplace" outline="none" line-height="22px" width="100%" height=50 padding="0 16px" background-color="#ffffff" border="1px solid #cccccc" font-size=16 color="#000000" border-radius=12
+              input testId="text-15" type="text" value=smallText input=noop placeholder="Hplace" width="100%" height=48 padding="0 16px" background-color="#ffffff" border="1px solid #cccccc" font-size=15 color="#000000" border-radius=12
+              input testId="native-text" type="text" value=filledText input=noop width="100%" height=50 font-size=16 color="#000000"
+              input testId="native-pass" type="password" value=filledPass input=noop width="100%" height=50 font-size=16 color="#000000"
+              input testId="native-search" type="search" value=filledText input=noop width="100%" height=50 font-size=16 color="#000000"
+
+        """
+        let contract = dir.appendingPathComponent("app.contract"), plan = dir.appendingPathComponent("app.plan")
+        try source.write(to: contract, atomically: true, encoding: .utf8)
+        let compiler = Process(), stderr = Pipe()
+        compiler.executableURL = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_CONTRACT"]))
+        compiler.arguments = ["build", contract.path, "-o", plan.path]
+        compiler.standardError = stderr
+        try compiler.run(); compiler.waitUntilExit()
+        XCTAssertEqual(compiler.terminationStatus, 0, String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+
+        let session = ExactApp.shared.makeSession(label: "focus-shift")
+        defer { session.destroy() }
+        let view = ExactView(session: session)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 860), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = view
+        defer { window.close() }
+        XCTAssertNil(session.boot(plan: try Data(contentsOf: plan), size: CGSize(width: 400, height: 820)).error)
+
+        let ids = ["text-ph", "text-val", "text-ph-no-ring", "text-val-no-ring", "pass-ph", "pass-val", "url-val", "text-lh22", "text-15", "native-text", "native-pass", "native-search"]
+        func topInkPx(_ field: NSTextField, scale: CGFloat) throws -> Int {
+            let rect = field.bounds.integral
+            let w = Int((rect.width * scale).rounded()), h = Int((rect.height * scale).rounded())
+            let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            rep.size = rect.size
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            NSColor.white.setFill(); rect.fill()
+            NSGraphicsContext.restoreGraphicsState()
+            field.cacheDisplay(in: rect, to: rep)
+            // Skip border/bezel outer edges (top/bottom 4px and left/right 8px at 1x).
+            let insetY = Int(4 * scale), insetX = Int(8 * scale)
+            for y in insetY ..< max(insetY, h - insetY) {
+                for x in insetX ..< max(insetX, w - insetX) {
+                    if let c = rep.sRGBColorAt(x: x, y: y), (1 - c.brightnessComponent) * c.alphaComponent > 0.35 { return y }
+                }
+            }
+            return -1
+        }
+        func checkField(_ field: NSTextField, label: String, scale: CGFloat) throws {
+            window.makeFirstResponder(nil)
+            window.layoutIfNeeded()
+            let unfocused = try topInkPx(field, scale: scale)
+            XCTAssertGreaterThan(unfocused, 0, "\(label) drew unfocused ink")
+            XCTAssertTrue(window.makeFirstResponder(field), label)
+            let editor = try XCTUnwrap(field.currentEditor() as? NSTextView, label)
+            editor.selectedRange = NSRange(location: editor.string.utf16.count, length: 0)
+            editor.insertionPointColor = .clear
+            window.layoutIfNeeded()
+            let focused = try topInkPx(field, scale: scale)
+            let clip = try XCTUnwrap(editor.superview as? NSClipView, label)
+            let cell = try XCTUnwrap(field.cell, label)
+            let title = cell.titleRect(forBounds: field.bounds)
+            let editorOriginY = clip.frame.minY + editor.frame.minY - clip.bounds.minY
+            XCTAssertEqual(focused, unfocused,
+                "\(label) shifted by \(focused - unfocused)px (title=\(title) clipF=\(clip.frame) clipB=\(clip.bounds) edF=\(editor.frame))")
+            XCTAssertEqual(clip.bounds.minY, clip.frame.minY, accuracy: 0.001,
+                "\(label) clip view scrolled vertically (clipF=\(clip.frame) clipB=\(clip.bounds))")
+            XCTAssertEqual(editorOriginY, title.minY, accuracy: 0.001,
+                "\(label) editor y drifted from cell titleRect (editorY=\(editorOriginY) title=\(title))")
+            XCTAssertLessThanOrEqual(editor.frame.height, clip.frame.height + 0.001,
+                "\(label) editor taller than clip view (edF=\(editor.frame) clipF=\(clip.frame))")
+            window.makeFirstResponder(nil)
+        }
+        let backing = max(1, window.backingScaleFactor)
+        for targetScale in [CGFloat(2), CGFloat(1)] {
+            let zoom = targetScale / backing
+            session.presenter.viewport.allowsMagnification = true
+            session.presenter.viewport.minMagnification = min(0.5, zoom)
+            session.presenter.viewport.maxMagnification = max(4.0, zoom)
+            session.presenter.viewport.magnification = zoom
+            window.layoutIfNeeded()
+            for testId in ids {
+                let node = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == testId }, testId)
+                let field = try XCTUnwrap(node.field, testId)
+                XCTAssertEqual(node.pixelScale ?? 0, targetScale, accuracy: 0.01, testId)
+                try checkField(field, label: "\(testId)@\(Int(targetScale))x", scale: targetScale)
+            }
+            // Borderless native fields (grouped form `fieldInCell`) for plain, password, and search.
+            for (kind, type) in [("cell-text", "text"), ("cell-pass", "password"), ("cell-search", "search")] {
+                let node = NodeView(id: 900, kind: "input", presenter: session.presenter)
+                node.frame = NSRect(x: 12, y: 12, width: 300, height: 50)
+                try XCTUnwrap(session.presenter.viewport.documentView).addSubview(node)
+                defer { node.removeFromSuperview() }
+                node.applyProps(set: ["type": type, "value": type == "password" ? "secret" : "Hreader"], clear: [])
+                node.applyStyle(["font_size": .number(16), "text_color": .array([.number(0), .number(0), .number(0), .number(255)])])
+                node.applyFieldContent(["rect": [6.0, 0.0, 288.0, 50.0], "cell": true])
+                let field = try XCTUnwrap(node.field, kind)
+                XCTAssertTrue(node.isNativeTextControl && !field.isBezeled, kind)
+                try checkField(field, label: "\(kind)@\(Int(targetScale))x", scale: targetScale)
+            }
+        }
     }
 }
 /// A field offers a combobox's expanded state and a stepper's bounds and

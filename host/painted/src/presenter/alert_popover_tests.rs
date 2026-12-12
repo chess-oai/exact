@@ -1125,6 +1125,61 @@ fn a_dialogs_first_stop_is_never_in_the_pages_text() {
     assert_eq!(actual, expected);
 }
 
+#[test]
+fn an_opening_dialog_focuses_a_link_in_its_own_text_before_its_first_frame() {
+    let popover = r#"component App
+  view
+    column width="100%" height="100%"
+      button "Open" testId="open" popovertarget="box" width=120 height=30
+      dialog id="box" popover="auto" width=200
+        text
+          text "See the "
+          text "" href="https://example.com/empty" testId="empty"
+          text "terms" href="https://example.com/terms" testId="terms"
+        button "Save" testId="save" height=30
+"#;
+    let modal = popover
+        .replace(
+            "popovertarget=\"box\"",
+            "commandfor=\"box\" command=\"show-modal\"",
+        )
+        .replace(" popover=\"auto\"", "");
+    for source in [popover, modal.as_str()] {
+        for attached in [false, true] {
+            let mut p = boot(source);
+            if attached {
+                let first = p.display_frame().unwrap();
+                assert!(p.display_complete(&first));
+            }
+            tap(&mut p, "open");
+            assert!(!p.alerts.is_empty());
+            assert_eq!(
+                p.focus,
+                Some(id(&p, "terms")),
+                "attached={attached}: dialog focus delegate must choose the non-empty inline link"
+            );
+        }
+    }
+
+    // An empty inline link before a button is skipped in favour of the button,
+    // and an autofocused inline link after a button wins over the button.
+    let autofocus = r#"component App
+  view
+    column width="100%" height="100%"
+      button "Open" testId="open" popovertarget="box" width=120 height=30
+      dialog id="box" popover="auto" width=200
+        text
+          text "" href="https://example.com/empty" testId="empty"
+        button "Save" testId="save" height=30
+        text
+          text "Read "
+          text "more" href="https://example.com/more" autofocus=true testId="more"
+"#;
+    let mut p = boot(autofocus);
+    tap(&mut p, "open");
+    assert_eq!(p.focus, Some(id(&p, "more")));
+}
+
 /// LLP 1035.001 D11: a modal dialog's `::backdrop` colour is what lies over the
 /// page beneath it, in place of the scrim; `transparent` lays nothing.
 #[test]
@@ -1155,6 +1210,34 @@ fn a_dialogs_backdrop_colour_replaces_the_scrim() {
     );
     let (r, g, b) = page("        ::backdrop\n          background-color=\"transparent\"\n");
     assert_eq!((r, g, b), (255, 255, 255));
+}
+
+/// LLP 1035.001 D11: a modal dialog's `::backdrop` filter blurs the page
+/// beneath its colour: across a black and white edge the column beside it
+/// reads grey, where the colour alone leaves it black.
+#[test]
+fn a_dialogs_backdrop_filter_blurs_beneath_its_colour() {
+    let page = |filter: &str| {
+        let mut p = boot(&format!(
+            r##"component App
+  view
+    row width="100%" height="100%"
+      column flex=1 background-color="#000000"
+      column flex=1 background-color="#FFFFFF"
+      button "Open" testId="open" commandfor="box" command="show-modal" position="absolute" top=0 left=0 width=120 height=30
+      dialog id="box" testId="box" width=100 height=40
+        ::backdrop
+          background-color="transparent"
+{filter}        text "Hi"
+"##
+        ));
+        tap(&mut p, "open");
+        // The edge is at x 240 of the 480 × 400 window.
+        p.frame().pixel(236, 380).unwrap().red()
+    };
+    assert_eq!(page(""), 0, "no filter: black beside the edge");
+    let grey = page("          backdrop-filter=\"blur(8px)\"\n");
+    assert!((40..215).contains(&grey), "blurred: {grey}");
 }
 
 #[test]
@@ -1281,4 +1364,45 @@ fn manual_popover_survives_other_popovers_selects_and_modal_dialogs() {
     // Explicitly toggling the manual panel closes it.
     tap(&mut p, "open-panel");
     assert!(p.alert_roots().is_empty());
+}
+
+#[test]
+fn open_popover_recomputes_authored_insets_and_switches_to_position_area() {
+    let mut p = boot(
+        r##"component App
+  state mode = "inset"
+  action toArea
+    mode = "area"
+  action toMovedInset
+    mode = "moved"
+  view
+    column width=400 height=300 padding-top=140 padding-left=150 align-items="flex-start"
+      button "Open" popovertarget="card" testId="open" width=80 height=30
+      button "Area" press=toArea testId="area" width=80 height=24
+      button "Moved" press=toMovedInset testId="moved" width=80 height=24
+      column id="card" testId="card" popover="manual" width=90 height=40 background-color="#222" left=(mode == "inset" ? 12 : (mode == "moved" ? 260 : "auto")) top=(mode == "inset" ? 16 : (mode == "moved" ? 200 : "auto")) position-area=(mode == "area" ? "top" : "none")
+        text "Card"
+"##,
+    );
+    let _ = p.frame();
+    let trigger = p.rect_of(id(&p, "open")).unwrap();
+    tap(&mut p, "open");
+    let _ = p.frame();
+    let at_inset = p.rect_of(id(&p, "card")).unwrap();
+    assert_eq!((at_inset.0, at_inset.1), (12., 16.));
+
+    // Switching from left/top insets to position-area while open places relative to the invoker.
+    tap(&mut p, "area");
+    let _ = p.frame();
+    let at_area = p.rect_of(id(&p, "card")).unwrap();
+    assert!(
+        at_area.1 + at_area.3 <= trigger.1 + 0.5 && (at_area.0 - trigger.0).abs() < 20.,
+        "expected popover above trigger {trigger:?}, got {at_area:?}"
+    );
+
+    // Switching back to different insets while open moves to the new inset coordinates.
+    tap(&mut p, "moved");
+    let _ = p.frame();
+    let at_moved = p.rect_of(id(&p, "card")).unwrap();
+    assert_eq!((at_moved.0, at_moved.1), (260., 200.));
 }

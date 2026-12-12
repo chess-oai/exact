@@ -24,6 +24,8 @@ struct Entry {
     dispatched: bool,
     requested: bool,
     started: bool,
+    /// Its holder wrote under it or made a request with effects ([`Shared::arm`]).
+    armed: bool,
     fetches: HashSet<u64>,
 }
 
@@ -65,7 +67,9 @@ impl Shared {
 
     pub(crate) fn begin_effect(&self, call: u64) -> Result<(), String> {
         if self.holds(call) {
-            self.lease(call)?.1.begin_effect()?;
+            let lease = self.lease(call)?.1;
+            self.arm(call)?;
+            lease.begin_effect()?;
         }
         Ok(())
     }
@@ -170,6 +174,15 @@ impl Shared {
             .collect()
     }
 
+    /// What `call`'s holder does next may change the secret, so its failure
+    /// from here loses it (LLP 1146 D5).
+    fn arm(&self, call: u64) -> Result<(), String> {
+        (self.0.lock().unwrap().calls.get_mut(&call))
+            .ok_or("secret lease was retired")?
+            .armed = true;
+        Ok(())
+    }
+
     fn lease(&self, call: u64) -> Result<(String, Arc<dyn SecretLease>), String> {
         let state = self.0.lock().unwrap();
         let entry = state.calls.get(&call).ok_or("secret lease was retired")?;
@@ -188,11 +201,8 @@ impl Shared {
             store
                 .check_exclusive(&name)
                 .map_err(super::door::store_error)?;
-            match lease.read()? {
-                Some(value) => store.set_durable(&name, &value),
-                None => store.forget_durable(&name),
-            }
-            .map_err(super::door::store_error)?;
+            (store.sync_leased(&name, lease.read()?.as_deref()))
+                .map_err(super::door::store_error)?;
             self.0
                 .lock()
                 .unwrap()
@@ -221,11 +231,28 @@ impl Shared {
         let call = a.parse::<u64>().map_err(|_| "secret lease: invalid call")?;
         if op == 25 {
             let entry = self.0.lock().unwrap().calls.remove(&call);
-            if b == "commit" {
-                if let Some(Ok(lease)) = entry.and_then(|entry| entry.result) {
-                    lease.finish()?;
-                }
+            let Some(Entry {
+                name,
+                result: Some(Ok(lease)),
+                armed,
+                ..
+            }) = entry
+            else {
+                return Ok(None);
+            };
+            let finished = match b {
+                "commit" => lease.finish().map(|()| true),
+                _ => Ok(false),
+            };
+            // An armed lease whose callback failed loses the secret: its
+            // backend forgets it before the next holder reads it
+            // (`SecretLease::finish`), and the store forgets it now, as the
+            // wasm web host does before it releases the lock (LLP 1146 D5).
+            if armed && !matches!(finished, Ok(true)) {
+                let store = store.ok_or_else(|| super::door::no_store("store.exclusive"))?;
+                (store.sync_leased(&name, None)).map_err(super::door::store_error)?;
             }
+            finished?;
             return Ok(None);
         }
         let store = store.ok_or_else(|| super::door::no_store("store.exclusive"))?;
@@ -249,6 +276,7 @@ impl Shared {
                     dispatched: false,
                     requested: false,
                     started: false,
+                    armed: false,
                     fetches: HashSet::new(),
                 },
             );
@@ -260,6 +288,7 @@ impl Shared {
             }
             // A request with effects the holder makes (store.js `secretEffect`).
             if write["effect"] == true {
+                self.arm(call)?;
                 lease.begin_effect()?;
                 return Ok(None);
             }
@@ -275,6 +304,7 @@ impl Shared {
             if lease.read()?.as_deref() == value {
                 return Ok(None);
             }
+            self.arm(call)?;
             lease.write(value)?;
             match value {
                 Some(value) => store.set_durable(&name, value),

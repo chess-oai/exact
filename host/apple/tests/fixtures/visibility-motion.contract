@@ -1,0 +1,28 @@
+keyframes blink
+  from visibility="hidden"
+  to visibility="visible"
+
+component App
+  state hidden = false
+  state delayed = true
+  state animating = false
+  state clicks = 0
+  action toggleHide
+    hidden = not hidden
+  action showDelayed
+    delayed = false
+  action startAnim
+    animating = true
+  action hit
+    clicks = clicks + 1
+  view
+    column width=300 height=400 background-color="#ffffff"
+      row height=40
+        button "Hide" testId="hide-btn" press=toggleHide width=80 height=30
+        button "Show" testId="show-btn" press=showDelayed width=80 height=30
+        button "Anim" testId="anim-btn" press=startAnim width=80 height=30
+      box testId="parent" width=240 height=80 background-color="#ff0000" visibility=(hidden ? "hidden" : "visible") transition="opacity 200ms linear, visibility 200ms linear" opacity=(hidden ? 0 : 1) position="relative"
+        box testId="child" width=60 height=40 background-color="#0000ff" position="absolute" left=10 top=10
+        box testId="keep" width=60 height=40 background-color="#00ff00" visibility="visible" position="absolute" left=90 top=10
+      box testId="delayed" width=100 height=40 background-color="#00ff00" visibility=(delayed ? "hidden" : "visible") transition="visibility 200ms linear 100ms"
+      box testId="keyed" width=100 height=40 background-color="#0088ff" animation=(animating ? "blink 200ms linear forwards" : "none")

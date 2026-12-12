@@ -428,6 +428,22 @@ check('a keyboard-opened menu focuses its first usable item and Escape restores 
   expect(await evaluate(`[focus()[0], document.getElementById('menu').matches(':popover-open')]`)).toEqual(['menu-open', false]);
 }), 60000);
 
+check('Enter and Space in a pointer-opened quiet menu press nothing until a row is highlighted', () => inChrome(async (evaluate, press, key) => {
+  await evaluate(`import('./menu-rows.js').then(() => exact.menuRows())`);
+  await evaluate(`window.menuClicks = []; for (const b of document.querySelectorAll('#menu button')) { b.setAttribute('data-button-style', 'plain'); b.addEventListener('click', () => window.menuClicks.push(b.id)); }`);
+  await press('menu-open');
+  await evaluate(`new Promise(resolve => document.getElementById('menu').matches(':popover-open') && document.getElementById('menu').hasAttribute('data-exact-quiet') ? resolve() : document.getElementById('menu').addEventListener('toggle', resolve, { once: true }))`);
+  expect(await evaluate(`[document.getElementById('menu').hasAttribute('data-exact-quiet'), document.activeElement.id]`)).toEqual([true, 'm-1']);
+  await enter(key);
+  await key(' ', 'Space', 32);
+  expect(await evaluate(`[window.menuClicks, document.getElementById('menu').hasAttribute('data-exact-quiet')]`)).toEqual([[], true]);
+  // Highlighting the first row with ArrowDown lifts quiet mode, and Enter then chooses it.
+  await key('ArrowDown', 'ArrowDown', 40);
+  expect(await evaluate(`[document.getElementById('menu').hasAttribute('data-exact-quiet'), document.activeElement.id]`)).toEqual([false, 'm-1']);
+  await enter(key);
+  expect(await evaluate('window.menuClicks')).toEqual(['m-1']);
+}), 60000);
+
 check('a tablist\'s tabs and a menu\'s items move by the arrow keys', () => inChrome(async (evaluate, press, key, move) => {
   const arrow = name => key(name, name, { ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35 }[name]);
   const after = async (name) => { await arrow(name); return evaluate('document.activeElement.id + " " + nav.getAttribute("navigationKey")'); };
@@ -610,15 +626,22 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
       await page.evaluate(underDialog, place);
       const focused = () => page.evaluate(() => document.activeElement.id);
       const tabindex = id => page.locator(`#${id}`).getAttribute('tabindex');
-      // Enter presses each button: at a pointer's press WebKit moves the focus from a button to its dialog.
+      // Pointer clicks inside a modal dialog move focus to the new step's heading across all engines (including WebKit,
+      // where clicking a button moves focus onto the ancestor dialog rather than the button).
+      await page.click('#dialog-0');
+      expect([place, await focused()]).toEqual([place, 'step-title-1']);
+      // Enter presses each button as well.
       const press = async id => { await page.focus(`#${id}`); await page.keyboard.press('Enter'); };
-      await press('both-0');
-      expect([place, await focused(), await tabindex('title-under-1')]).toEqual([place, 'step-title-1', null]);
+      await press('both-1');
+      expect([place, await focused(), await tabindex('title-under-1')]).toEqual([place, 'step-title-2', null]);
       // The pressed button holds the focus, so only the page's being inert keeps the focus from its new route.
       await press('page');
       expect([place, await focused(), await tabindex('title-under-2')]).toEqual([place, 'page', null]);
-      await press('dialog-1');
-      expect([place, await focused()]).toEqual([place, 'step-title-2']);
+      await press('dialog-2');
+      expect([place, await focused()]).toEqual([place, 'step-title-3']);
+      // Pointer click on Back inside the dialog pops back to step 2's heading when the opener is in the dialog.
+      await page.click('#back-3');
+      expect([place, await focused()]).toEqual([place, 'dialog-2']);
       await page.close();
     }
   } finally {
@@ -722,3 +745,91 @@ for (const engine of ['chromium', 'firefox', 'webkit']) engineTest[engine](`${en
     expect([engine, seen]).toEqual([engine, [['frame', 'add', 'add'], ['shadow field', 'add', 'add'], ['shadow frame', 'add', 'add']]]);
   } finally { await browser.close(); server.close(); }
 }, 90000);
+
+check('pushing a sheet keeps focus inside a live modal dialog in the covered route, while hiding the route blurs it', () => inChrome(async (evaluate) => {
+  await evaluate(`(() => {
+    const dlg = document.createElement('dialog');
+    dlg.id = 'covered-modal';
+    dlg.innerHTML = '<button id="dlg-btn">Stay</button>';
+    document.getElementById('list').append(dlg);
+    dlg.showModal();
+    document.getElementById('dlg-btn').focus();
+  })()`);
+  expect(await evaluate('focus()[0]')).toBe('dlg-btn');
+  expect(await evaluate(`push('s', '/s', { sheet: true }); [focus()[0], document.getElementById('covered-modal').open]`)).toEqual(['dlg-btn', true]);
+  expect(await evaluate(`pop(); focus()[0]`)).toBe('dlg-btn');
+  // Pushing a full-screen route hides #list (not painted), so focus leaves the dialog.
+  expect(await evaluate(`push('1', '/item/1'); focus()[0]`)).not.toBe('dlg-btn');
+  // Switching tabs hides the tabpanel, so focus leaves a modal dialog in the inactive tab too.
+  await evaluate(`pop(); document.getElementById('dlg-btn').focus(); show('other');`);
+  expect(await evaluate('focus()[0]')).not.toBe('dlg-btn');
+}), 60000);
+
+check('a hidden route or inactive tab panel hides descendants that set visibility: visible', () => inChrome(async (evaluate, _press, _key, _move, call) => {
+  const { decodePng } = await import('../../../scripts/png.mjs');
+  const pixel = async (x, y) => {
+    const { data } = await call('Page.captureScreenshot', { format: 'png' });
+    const png = decodePng(Buffer.from(data, 'base64'));
+    const dpr = await evaluate('devicePixelRatio');
+    const at = (Math.round(y * dpr) * png.width + Math.round(x * dpr)) * 4;
+    return [png.data[at], png.data[at + 1], png.data[at + 2]];
+  };
+  await evaluate(`(() => {
+    document.body.style.background = '#ffffff';
+    document.getElementById('exact-root').style.background = '#ffffff';
+    const row = document.createElement('div');
+    row.id = 'vis-row';
+    row.style.cssText = 'position:absolute;left:0;top:0;width:300px;height:48px;background:#d00000;visibility:visible;z-index:5';
+    const host = document.createElement('div');
+    host.id = 'vis-shadow';
+    host.style.cssText = 'position:absolute;left:0;top:48px;width:300px;height:48px';
+    const inner = document.createElement('div');
+    inner.style.cssText = 'width:100%;height:100%;background:#00a000;visibility:visible';
+    host.attachShadow({ mode: 'open' }).append(inner);
+    document.getElementById('list').append(row, host);
+    document.getElementById('scroller').scrollTop = 250;
+  })()`);
+  expect(await pixel(150, 24)).toEqual([208, 0, 0]);
+  expect(await pixel(150, 72)).toEqual([0, 160, 0]);
+  // Push a transparent route on top: the covered route is marked hidden and neither descendant paints.
+  await evaluate(`push('1', '/item/1', { heading: '' });`);
+  expect(await evaluate(`(() => {
+    const list = document.getElementById('list'), row = document.getElementById('vis-row');
+    return {
+      mark: list.hasAttribute('data-exact-route-hidden'),
+      vis: getComputedStyle(row).visibility,
+      check: row.checkVisibility({ visibilityProperty: true }),
+      rect: row.getBoundingClientRect().height,
+      scroll: document.getElementById('scroller').scrollTop,
+    };
+  })()`)).toEqual({ mark: true, vis: 'hidden', check: false, rect: 48, scroll: 250 });
+  expect(await pixel(150, 24)).toEqual([255, 255, 255]);
+  expect(await pixel(150, 72)).toEqual([255, 255, 255]);
+  // Popping back restores both the row and shadow child and keeps scroll position.
+  await evaluate('pop()');
+  expect(await evaluate(`(() => {
+    const list = document.getElementById('list'), row = document.getElementById('vis-row');
+    return {
+      mark: list.hasAttribute('data-exact-route-hidden'),
+      vis: getComputedStyle(row).visibility,
+      check: row.checkVisibility({ visibilityProperty: true }),
+      scroll: document.getElementById('scroller').scrollTop,
+    };
+  })()`)).toEqual({ mark: false, vis: 'visible', check: true, scroll: 250 });
+  expect(await pixel(150, 24)).toEqual([208, 0, 0]);
+  expect(await pixel(150, 72)).toEqual([0, 160, 0]);
+  // Switching tabs hides the inactive tabpanel and its visibility:visible descendants too.
+  await evaluate(`show('other')`);
+  expect(await evaluate(`(() => {
+    const p1 = document.getElementById('p1'), row = document.getElementById('vis-row');
+    return { mark: p1.hasAttribute('data-exact-route-hidden'), vis: getComputedStyle(row).visibility, check: row.checkVisibility({ visibilityProperty: true }) };
+  })()`)).toEqual({ mark: true, vis: 'hidden', check: false });
+  expect(await pixel(150, 24)).toEqual([255, 255, 255]);
+  expect(await pixel(150, 72)).toEqual([255, 255, 255]);
+  // Switching back restores tab 1; pushing a modal sheet keeps the route beneath visible (not route-hidden).
+  await evaluate(`show('list'); push('s', '/s', { sheet: true });`);
+  expect(await evaluate(`(() => {
+    const list = document.getElementById('list'), row = document.getElementById('vis-row');
+    return { mark: list.hasAttribute('data-exact-route-hidden'), vis: getComputedStyle(row).visibility, check: row.checkVisibility({ visibilityProperty: true }) };
+  })()`)).toEqual({ mark: false, vis: 'visible', check: true });
+}), 60000);

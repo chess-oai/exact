@@ -58,3 +58,65 @@ impl<C: Fn() -> Instant> Pump<C> {
         })
     }
 }
+
+/// Guard for one host pump turn: suppresses redundant per-drain wakes and emits
+/// at most one trailing wake on drop if ready completions still remain.
+pub struct PumpScope {
+    shared: std::sync::Arc<super::Shared>,
+}
+
+impl Drop for PumpScope {
+    fn drop(&mut self) {
+        end_pump_state(&self.shared);
+    }
+}
+
+fn end_pump_state(shared: &super::Shared) {
+    let mut state = shared.state.lock().unwrap();
+    state.pumping = state.pumping.saturating_sub(1);
+    if state.pumping == 0 && super::has_ready(&state) {
+        super::wake(&mut state);
+    }
+}
+
+impl super::Core {
+    /// Acknowledge a coalesced wake, including turns used by refusal
+    /// settlement.
+    pub fn begin_pump(&self) {
+        // A refusal made by waiting admission keeps its wake (LLP 1162 D1).
+        self.shared.state.lock().unwrap().notified = false;
+        self.resume_waiting();
+        let mut state = self.shared.state.lock().unwrap();
+        // A refusal may use this turn instead of a completion. Preserve the
+        // completion wake even in that case. An extra empty pump is harmless.
+        if super::has_ready(&state) {
+            super::wake(&mut state);
+        }
+    }
+
+    /// Acknowledge a coalesced wake for a pump turn without re-arming wakes
+    /// after each drained item. Pair with [`Self::end_pump_batch`] or use
+    /// [`Self::pump_scope`].
+    pub fn begin_pump_batch(&self) {
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            state.notified = false;
+            state.pumping = state.pumping.saturating_add(1);
+        }
+        self.resume_waiting();
+    }
+
+    /// End a pump turn started by [`Self::begin_pump_batch`], emitting one
+    /// wake if ready completions still remain.
+    pub fn end_pump_batch(&self) {
+        end_pump_state(&self.shared);
+    }
+
+    /// Begin a pump turn and automatically call [`Self::end_pump_batch`] on drop.
+    pub fn pump_scope(&self) -> PumpScope {
+        self.begin_pump_batch();
+        PumpScope {
+            shared: std::sync::Arc::clone(&self.shared),
+        }
+    }
+}

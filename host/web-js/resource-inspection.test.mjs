@@ -1,6 +1,6 @@
 import { hostFixtureFile } from '../web/tests/glue-fixture.mjs';
 import { test as bunTest, expect } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { chromium, suiteBrowser } from '../../scripts/agent-launch.mjs';
@@ -9,6 +9,7 @@ import { perfDelta } from '../../scripts/agent-inspect.mjs';
 import { browserMissing } from '../../scripts/agent-playwright.mjs';
 import { need } from '../../scripts/coverage.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 const test = need('chrome', chromium().unavailable, { test: bunTest });
 
 function runtimeServer(development = false, names = [[], [], []], types = [[], [], []], map = null) {
@@ -156,6 +157,12 @@ test('agent diagnostics distinguish list members through reordering, removal and
     expect(empty.resourceStatus).toEqual({ single: before.resourceStatus.single });
     expect(empty.failed).toEqual({ single: 'singleton error' });
     expect(empty.failures).toEqual({ single: before.failures.single });
+    // A list member added, asked, and removed inside one perf window still counts its ask.
+    const perfBeforeEphemeral = await browser.perf();
+    await evaluate(() => fixture.change(['ephemeral']));
+    await finish('ephemeral');
+    await evaluate(() => fixture.change([]));
+    expect(perfDelta(perfBeforeEphemeral, await browser.perf()).resources).toEqual([{ name: 'items', asked: 1 }]);
   } finally { await browser?.close(); server.stop(true); }
 }, 30000);
 

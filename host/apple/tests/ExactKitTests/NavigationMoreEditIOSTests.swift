@@ -47,7 +47,8 @@ extension NavigationMoreIOSTests {
         let item = try XCTUnwrap(tabs.viewControllers?.last?.tabBarItem)
         let six = try XCTUnwrap(outside(tabs).first { ($0 as? UILabel)?.text == "Six" && !$0.isDescendant(of: bar) }, "the panel's Six")
         let place = { six.convert(CGPoint(x: six.bounds.midX, y: six.bounds.midY), to: nil) }
-        waitFor("the window receives touches") { Agent.frontRefusal(window) == nil && place().y > 100 }
+        waitFor("the panel's Six is placed") { place().y > 100 }
+        touch.waitForWindow(window)
         let places = controls(tabs).map { $0.convert(CGPoint(x: $0.bounds.midX, y: $0.bounds.midY), to: nil) }.sorted { $0.x < $1.x }
         XCTAssertEqual(places.count, bar.items?.count)
         let before = bar.items ?? [], others = Set(bar.subviews.map(ObjectIdentifier.init)), to = try XCTUnwrap(places.dropFirst().first)

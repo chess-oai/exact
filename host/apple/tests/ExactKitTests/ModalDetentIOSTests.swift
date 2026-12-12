@@ -585,7 +585,7 @@ final class ModalDetentIOSTests: XCTestCase {
         let center = bump.convert(CGPoint(x: bump.bounds.midX, y: bump.bounds.midY), to: window)
         XCTAssertLessThan(center.y, presented.view.convert(presented.view.bounds, to: window).minY, "Bump lies above the sheet")
         let before = try XCTUnwrap(count())
-        waitFor("the window receives touches") { Agent.frontRefusal(window) == nil }
+        touch.waitForWindow(window)
         XCTAssertEqual(try touch.ask(TouchRunner.aim(center, in: window).merging(["op": "tap"]) { _, new in new })["done"] as? Bool, true)
         until("a person's tap presses Bump under the sheet") { count() == before + 1 }
         // A person's drag takes it above its undimmed detent, and it is modal again

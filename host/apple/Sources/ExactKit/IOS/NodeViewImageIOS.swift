@@ -21,7 +21,7 @@ extension NodeView {
     func loadImage(_ source: String) {
         let previousSource = imageSource, previousGeneration = loadGeneration
         imageSource = source
-        if source.hasPrefix("symbol:") { presenter?.session?.rasters?.cancel(id); raster = nil; updateSymbol(); return }
+        if source.hasPrefix("symbol:") { presenter?.session?.rasters?.cancel(id); raster = nil; if imageLayer != nil { applyImageLayer() }; updateSymbol(); return }
         loadGeneration += 1
         clearSymbol(); image = nil
         if previousSource?.hasPrefix("symbol:") == true { presenter?.intrinsic(id, nil) }

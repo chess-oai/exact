@@ -120,10 +120,10 @@ extension NodeView {
         return mapped
     }
 
-    /// Whether a point in this view's space hits a fragmented box: only
-    /// inside a fragment, never in its union's gap (LLP 1093 D8).
+    /// Whether a point in this view's space hits a fragmented box: inside a
+    /// fragment, or inside an inline run's hit slop reaching past its fragment.
     func fragmentHit(_ point: CGPoint) -> Bool {
-        columnRecord?.fragments.isEmpty != false || paragraphPoint(point) != nil
+        columnRecord?.fragments.isEmpty != false || paragraphPoint(point) != nil || inlineSlopContains(point)
     }
 
     #if os(macOS)
@@ -205,29 +205,46 @@ extension NodeView {
         // The records are where the kernel puts the columns' boxes; AppKit
         // draws those boxes `kernelDocumentOrigin` from there
         // (`frameInScrollDocument`), and the rules go with them.
-        let origin = scroll?.kernelDocumentOrigin ?? .zero
+        let origin = view === self ? .zero : (scroll?.kernelDocumentOrigin ?? .zero)
         #else
         let view: UIView = own ? self : scroll?.content ?? self
-        let host = view.layer, origin = CGPoint.zero
+        // On iOS a reached non-scrolling box keeps `bounds.origin == .zero` and places
+        // its laid-out box at `laidOutOrigin` (`BoxReachIOS.swift`).
+        let host = view.layer, origin = view === self ? CGPoint(x: -laidOutOrigin.x, y: -laidOutOrigin.y) : .zero
         #endif
         let rules = columnRulesLayer ?? CALayer()
         if rules.superlayer !== host {
             leaveColumnRulesHost()
             rules.name = "exact-column-rules"
             rules.zPosition = 0
-            host.insertSublayer(rules, at: 0)
             columnRulesLayer = rules
-            // A scroller's children join that view at any time, at any rank:
-            // their ranking keeps the rules under them all (`paintUnderlay`).
-            if view !== self { view.paintUnderlay = rules }
+            if view === self {
+                // CSS Multi-column Layout §4.4: column rules sit just above the
+                // box's border and beneath its inline content and children.
+                insertBoxSublayer(rules)
+            } else {
+                host.insertSublayer(rules, at: 0)
+                // A scroller's children join that view at any time, at any rank:
+                // their ranking keeps the rules under them all (`paintUnderlay`).
+                view.paintUnderlay = rules
+            }
         }
         let c = channels("column_rule_color") ?? channels("text_color") ?? [0, 0, 0, 255]
+        #if os(macOS)
+        let gridOrigin = own ? (grid?.origin ?? .zero) : contentGridOrigin
+        let gridScale = presenter?.gridScale(under: gridOrigin) ?? PixelGrid.scale(pixelScale ?? 1)
+        #endif
         rules.sublayers = zip(columns, columns.dropFirst()).compactMap { a, b in
             guard a.holds && b.holds else { return nil }
             // The gap's middle, whichever side the next column is on.
             let (left, right) = b.rect.minX >= a.rect.minX ? (a.rect.maxX, b.rect.minX) : (b.rect.maxX, a.rect.minX)
-            let box = CGRect(x: (left + right - width) / 2 - origin.x, y: a.rect.minY - origin.y,
+            let raw = CGRect(x: (left + right - width) / 2, y: a.rect.minY,
                              width: width, height: max(a.rect.height, b.rect.height))
+            #if os(macOS)
+            let box = PixelGrid.place(raw, in: gridOrigin, scale: gridScale).drawn.offsetBy(dx: -origin.x, dy: -origin.y)
+            #else
+            let box = raw.offsetBy(dx: -origin.x, dy: -origin.y)
+            #endif
             let rule = CALayer()
             #if os(macOS)
             // The view says which way its layer's y runs, in a window's layer tree or not.

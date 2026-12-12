@@ -41,7 +41,7 @@ struct HeaderFamily {
                 continue
             }
             if let back = fonts?.back, Self.backAttributes.contains(path) {
-                copy[keyPath: path][.font] = font(back)
+                copy[keyPath: path][.font] = HeaderShape.Item.barAttributeFont(font(back), traits: traits)
                 continue
             }
             let stock = Self.stock[keyPath: path][.font] as? UIFont
@@ -65,7 +65,8 @@ struct HeaderFamily {
                 let heavier: UIFont.Weight = weight >= 700 ? .black : weight >= 600 ? .heavy : weight >= 500 ? .bold : .semibold
                 source = .systemFont(ofSize: size, weight: heavier)
             }
-            copy[keyPath: path][.font] = font(source)
+            let resolved = font(source)
+            copy[keyPath: path][.font] = title ? resolved : HeaderShape.Item.barAttributeFont(resolved, traits: traits)
         }
         return copy
     }
@@ -74,10 +75,11 @@ struct HeaderFamily {
     /// Clearing just the font keeps colours and any other per-state attributes.
     static func applyItems(in route: RouteController, shape: HeaderShape?, family: HeaderFamily?) {
         let shapes = (shape?.leading ?? []) + (shape?.trailing ?? [])
+        let traits = route.node.presenter?.session?.view?.traitCollection ?? route.traitCollection
         var authored: [ObjectIdentifier: UIFont] = [:]
         for entry in shapes {
             if let font = entry.font, let item = route.barItemsMade[entry.id]?.bar {
-                authored[ObjectIdentifier(item)] = family?.font(font) ?? font
+                authored[ObjectIdentifier(item)] = family.map { HeaderShape.Item.barAttributeFont($0.font(font), traits: traits) } ?? entry.barFont
             }
         }
         let navigationItem = route.navigationItem
@@ -108,7 +110,7 @@ struct HeaderFamily {
 
     /// An app can change one field on a copy of the item appearance. Import just
     /// its edits into the native slot, including removal of an attribute.
-    static func nativeEdit(_ edit: Appearance?, after last: Appearance?, base: Appearance) -> Appearance? {
+    static func nativeEdit(_ edit: Appearance?, after last: Appearance?, base: Appearance, ownFonts: Bool = true) -> Appearance? {
         guard let edit else { return nil }
         let last = last ?? base
         let result = edit.copy()
@@ -119,7 +121,7 @@ struct HeaderFamily {
             let before = last[keyPath: path], after = edit[keyPath: path], underlying = base[keyPath: path]
             var values = after
             for key in Set(before.keys).union(after.keys).union(underlying.keys) {
-                let owned = key == .font && (titleAttributes.contains(path) || itemAttributes.contains(path))
+                let owned = ownFonts && key == .font && (titleAttributes.contains(path) || itemAttributes.contains(path))
                 let unchanged = (before[key] as? NSObject)?.isEqual(after[key]) ?? (after[key] == nil)
                 if owned || unchanged { values[key] = underlying[key] }
             }

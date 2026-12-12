@@ -348,7 +348,7 @@ fn async_activation_is_provisional_and_a_context_change_supersedes_its_full_requ
         "the committed activation consumes admission"
     );
     assert_eq!(state(&r).args, [Value::str("A")]);
-    assert_eq!(r.pending[0].args, full("A", "100", 0.));
+    assert_eq!(r.pending.iter().next().unwrap().args, full("A", "100", 0.));
     provisional(&r);
     r.act("tick", vec![Value::Number(1.)]).unwrap();
     assert_eq!(r.data.asks.len(), 1, "an identical full ask is reused");
@@ -356,7 +356,7 @@ fn async_activation_is_provisional_and_a_context_change_supersedes_its_full_requ
     let second = r.take_requests().remove(0).ticket;
     assert_ne!(first, second);
     assert!(!r.holds(first));
-    assert_eq!(r.pending[0].args, full("A", "200", 0.));
+    assert_eq!(r.pending.iter().next().unwrap().args, full("A", "200", 0.));
     assert_eq!(state(&r).args, [Value::str("A")]);
     provisional(&r);
     assert!(r
@@ -391,7 +391,7 @@ fn identical_transport_keeps_its_ticket_but_parses_with_the_latest_full_argument
     assert_eq!(r.data.asks.len(), 3);
     assert!(r.take_requests().is_empty());
     assert!(r.holds(ticket));
-    assert_eq!(r.pending[0].args, full("A", "200", 2.));
+    assert_eq!(r.pending.iter().next().unwrap().args, full("A", "200", 2.));
     provisional(&r);
     r.fulfill(ticket, Outcome::Storage(vec![])).unwrap();
     assert_eq!(r.data.parses, [full("A", "200", 2.)]);
@@ -1169,6 +1169,72 @@ fn baked_resource_survives_failed_refresh_in_document_checkpoint_and_reopen() {
     client.fulfill(ticket, Outcome::Storage(vec![])).unwrap();
     assert_eq!(client.resource("answer"), Some(&Value::str("baked")));
     assert!(client.resources[0].failed_args.is_some());
+}
+
+#[test]
+fn refresh_and_wake_before_data_ready_keep_the_pages_answer_pending() {
+    for with_compiled in [false, true] {
+        let mut plan = contract::compile(
+            r#"component App
+  state open = true
+  resource feed = feed() when open as shape string else empty()
+  action reload
+    refresh feed
+  action toggle(next: bool)
+    open = next
+  derive waiting = pending(feed)
+  view
+    text feed
+"#,
+        )
+        .unwrap();
+        if with_compiled {
+            let mut b = PlanBuilder::from_plan(plan);
+            b.set_resource_initial(exact_plan::ResourcesId(0), &Value::str("compiled"));
+            b.set_resource_initial_args(exact_plan::ResourcesId(0), &[]);
+            plan = b.finish().unwrap();
+        }
+        let checkpoint = super::Checkpoint {
+            answers: vec![("feed".into(), "feed".into(), vec![], Value::str("page"))],
+            ..Default::default()
+        };
+        let mut r = Runner::boot_checkpoint(
+            plan,
+            Source::default(),
+            Kernel::with_monospace(),
+            &checkpoint,
+            vec![],
+            Default::default(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        assert_eq!(r.resource("feed"), Some(&Value::str("page")));
+        assert_eq!(r.derive("waiting"), Some(&Value::Bool(false)));
+
+        // Refresh before data_ready keeps the rendered page's answer pending.
+        r.act("reload", vec![]).unwrap();
+        assert_eq!(r.resource("feed"), Some(&Value::str("page")));
+        assert_eq!(r.derive("waiting"), Some(&Value::Bool(true)));
+        assert!(state(&r).from_page && !state(&r).placeholder);
+        assert!(r.data.asks.is_empty());
+
+        // Closing and reopening `when` before data_ready also keeps the page's answer pending.
+        r.act("toggle", vec![Value::Bool(false)]).unwrap();
+        r.act("toggle", vec![Value::Bool(true)]).unwrap();
+        assert_eq!(r.resource("feed"), Some(&Value::str("page")));
+        assert_eq!(r.derive("waiting"), Some(&Value::Bool(true)));
+        assert!(state(&r).from_page && !state(&r).placeholder);
+        assert!(r.data.asks.is_empty());
+
+        // Once the source is ready, data_ready asks and replaces the page's answer.
+        r.data.ready = true;
+        assert!(r.data_ready().unwrap().is_some());
+        assert_eq!(r.data.asks.len(), 1);
+        assert_eq!(r.resource("feed"), Some(&Value::str("fresh")));
+        assert_eq!(r.derive("waiting"), Some(&Value::Bool(false)));
+        assert!(!state(&r).from_page);
+    }
 }
 
 #[path = "kept_stream_tests.rs"]

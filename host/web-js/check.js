@@ -7,12 +7,113 @@
 // the viewport's sides. Read from the page, never a second model; the
 // background a text stands on is the nearest fill painted under it (LLP
 // 1116.006 D5), else the driver's, from the pixels.
-import { inertAncestor, knowsPopoverOpen, viewChildren } from './navigation.js';
+import { inertAncestor, keyboardInset, knowsPopoverOpen, openLayers, viewChildren } from './navigation.js';
 const CONTROL = 'button, a[href], input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="menuitem"], [data-exact-on~="press"]';
 // A user agent's own control at its own size (WCAG 2.5.8's exception), unless the author sized it.
 const AGENT_SIZED = 'input[type="checkbox"], input[type="radio"], input[type="range"], input[type="color"], input[type="date"], input[type="time"], input[type="datetime-local"], select, progress';
 const SIZE = ['width', 'height', 'min-width', 'min-height', 'max-width', 'max-height', 'padding-top', 'padding-bottom', 'padding-left', 'padding-right', 'padding-inline-start', 'padding-inline-end', 'flex-basis'];
 const isControl = el => el.matches(CONTROL) && !el.parentElement?.closest('button, a[href]');
+// CSS Text 3 §4.1.3: under `white-space: pre-wrap`, preserved spaces (U+0020), tabs (U+0009) and
+// ideographic spaces (U+3000) at a line's end hang without overflowing the box, whereas `Range`
+// still includes their advance past the line box. Exclude them from the horizontal ink bounds.
+const HANGING_WS = /[ \t\u3000]/;
+const REPLACED_INLINE = /^(img|svg|canvas|video|audio|iframe|picture|object|embed|input|select|textarea|button|progress|meter)$/;
+const isHangingOrBreak = (ch) => ch === ' ' || ch === '\t' || ch === '\u3000' || ch === '\r' || ch === '\n';
+const hasPreWrap = (node, cs) => cs.whiteSpace === 'pre-wrap'
+  || (node.childElementCount > 0 && [...node.querySelectorAll('*')].some((d) => getComputedStyle(d).whiteSpace === 'pre-wrap'));
+
+function textInk(el, cs = getComputedStyle(el), bounds = null) {
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  const full = range.getBoundingClientRect();
+  if (!full.width || !full.height || cs.writingMode !== 'horizontal-tb'
+      || !HANGING_WS.test(el.textContent ?? '') || !hasPreWrap(el, cs)) return full;
+  if (bounds && full.left >= bounds.left - 0.5 && full.right <= bounds.right + 0.5) return full;
+  let minL = Infinity, maxR = -Infinity;
+  const include = (r) => {
+    if (r.width > 0 && r.height > 0) {
+      if (r.left < minL) minL = r.left;
+      if (r.right > maxR) maxR = r.right;
+    }
+  };
+  const measurePreWrap = (node, style, padL, padR) => {
+    const s = node.data;
+    // Skip the single-line `getClientRects()` shortcut when line-height < 2 px, where stacked
+    // lines share nearly the same `top`/`bottom` and could be mistaken for one line.
+    const allowSingle = style.writingMode === 'horizontal-tb'
+      && (style.lineHeight === 'normal' || parseFloat(style.lineHeight) >= 2);
+    const visit = (a, b) => {
+      while (a < b && isHangingOrBreak(s[a])) a++;
+      while (b > a && isHangingOrBreak(s[b - 1])) b--;
+      if (a >= b) return;
+      range.setStart(node, a);
+      range.setEnd(node, b);
+      const bound = range.getBoundingClientRect();
+      if (bound.width <= 0 || bound.height <= 0 || (bound.left >= minL && bound.right <= maxR)) return;
+      if (bounds && bound.left - padL >= bounds.left - 0.5 && bound.right + padR <= bounds.right + 0.5) {
+        include(bound);
+        return;
+      }
+      // A single-line range whose ends are non-whitespace cannot contain line-end hanging whitespace.
+      if (allowSingle && !/[\r\n]/.test(s.slice(a, b))) {
+        let minT = Infinity, maxT = -Infinity, minB = Infinity, maxB = -Infinity;
+        for (const rc of range.getClientRects()) {
+          if (rc.width <= 0 || rc.height <= 0) continue;
+          if (rc.top < minT) minT = rc.top;
+          if (rc.top > maxT) maxT = rc.top;
+          if (rc.bottom < minB) minB = rc.bottom;
+          if (rc.bottom > maxB) maxB = rc.bottom;
+        }
+        if (minT <= maxT && maxT - minT < 1 && maxB - minB < 1) { include(bound); return; }
+      }
+      const mid = (a + b) >> 1;
+      let split = -1;
+      for (let d = 0; mid - d >= a || mid + d < b; d++) {
+        if (mid + d < b && isHangingOrBreak(s[mid + d])) { split = mid + d; break; }
+        if (mid - d >= a && isHangingOrBreak(s[mid - d])) { split = mid - d; break; }
+      }
+      if (split < 0) { include(bound); return; }
+      visit(a, split);
+      visit(split + 1, b);
+    };
+    visit(0, s.length);
+  };
+  const walk = (node, style, padL = 0, padR = 0) => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) {
+        if (style.whiteSpace === 'pre-wrap') measurePreWrap(child, style, padL, padR);
+        else { range.selectNodeContents(child); include(range.getBoundingClientRect()); }
+      } else if (child.nodeType === 1) {
+        const ccs = getComputedStyle(child);
+        if (ccs.display === 'none' || child.localName === 'br' || child.localName === 'wbr') continue;
+        if ((ccs.display !== 'inline' && ccs.display !== 'contents') || REPLACED_INLINE.test(child.localName)) {
+          include(child.getBoundingClientRect());
+          continue;
+        }
+        const cPadL = ccs.display === 'inline' ? (parseFloat(ccs.paddingLeft) || 0) + (parseFloat(ccs.borderLeftWidth) || 0) : 0;
+        const cPadR = ccs.display === 'inline' ? (parseFloat(ccs.paddingRight) || 0) + (parseFloat(ccs.borderRightWidth) || 0) : 0;
+        if (cPadL || cPadR) {
+          const sr = child.getBoundingClientRect();
+          if (!HANGING_WS.test(child.textContent ?? '') || !hasPreWrap(child, ccs)) { include(sr); continue; }
+          const prevL = minL, prevR = maxR;
+          minL = Infinity; maxR = -Infinity;
+          walk(child, ccs, padL + cPadL, padR + cPadR);
+          if (minL < maxR) {
+            minL = Math.min(prevL, Math.max(sr.left, minL - cPadL));
+            maxR = Math.max(prevR, Math.min(sr.right, maxR + cPadR));
+          } else {
+            minL = prevL; maxR = prevR;
+          }
+        } else {
+          walk(child, ccs, padL, padR);
+        }
+      }
+    }
+  };
+  walk(el, cs);
+  if (minL >= maxR) return full;
+  return { left: minL, right: maxR, top: full.top, bottom: full.bottom, width: maxR - minL, height: full.height, x: minL, y: full.top };
+}
 
 // The browser lays the slop pseudo-element out from its containing block's padding edge.
 // A box with its used insets gives its bounds through transforms and scroll offsets too:
@@ -41,9 +142,9 @@ function* slopBoxes(e, b, cs, probeLayout) {
 // Partition a target at the edges where another box, a clip or a hit-slop pseudo-element can
 // change the hit. A strip belongs to the control elementFromPoint actually reaches. Joining
 // adjacent strips keeps the usual rectangular target one rectangle, however many labels it holds.
-function targetReach(el, bounds, edges, curved, owner) {
+function targetReach(el, bounds, edges, curved, owner, maxBottom = innerHeight) {
   const left = Math.max(0, bounds.left), right = Math.min(innerWidth, bounds.right);
-  const top = Math.max(0, bounds.top), bottom = Math.min(innerHeight, globalThis.visualViewport?.height ?? innerHeight, bounds.bottom);
+  const top = Math.max(0, bounds.top), bottom = Math.min(maxBottom, bounds.bottom);
   if (right <= left || bottom <= top) return [];
   const nearby = edges.filter(b => b.left < right && left < b.right && b.top < bottom && top < b.bottom);
   const fine = curved.filter(b => b.left < right && left < b.right && b.top < bottom && top < b.bottom);
@@ -96,14 +197,16 @@ export function observe(views, inactive = () => false) {
   for (const sheet of document.styleSheets) { try { gather(sheet.cssRules); } catch { /* another origin's sheet */ } }
   const authored = (el, prop) => { for (const c of [...(el.classList ?? [])].reverse()) for (const st of rules.get(c) ?? []) { const v = st.getPropertyValue(prop); if (v) return v; } return el.style?.getPropertyValue(prop) ?? ''; };
   const role = (el, prop) => /^var\(--exact-([\w-]+)/.exec(authored(el, prop))?.[1];
-  const W = innerWidth, H = innerHeight, r2 = (x) => Math.round(x * 100) / 100;
-  const modal = document.querySelector('dialog:modal');
+  const W = innerWidth, H = innerHeight, overlap = keyboardInset(), visibleH = Math.max(0, H - overlap), r2 = (x) => Math.round(x * 100) / 100;
+  // Active modal dialog (HTML §6.3 "Modal dialogs and inert subtrees"): frontmost in top-layer
+  // stacking order, not merely first in DOM order.
+  const { modal } = openLayers();
   // Folded text has line boxes but no element box. Its nearest box controls rendering; its own visibility can
   // override that box's, as an ordinary descendant's can.
   const box = el => {
-    if (!el.hasAttribute('data-exact-text') || getComputedStyle(el).display !== 'contents') return el.getBoundingClientRect();
-    const words = document.createRange(); words.selectNodeContents(el);
-    return words.getBoundingClientRect();
+    const cs = el.hasAttribute('data-exact-text') ? getComputedStyle(el) : null;
+    if (!cs || cs.display !== 'contents') return el.getBoundingClientRect();
+    return textInk(el, cs);
   };
   const shown = (el, b, allowEmpty = false) => {
     let rendered = el;
@@ -368,7 +471,10 @@ export function observe(views, inactive = () => false) {
     if (lines.length > 1) item.lines = lines.map((r) => ({ x: r2(r.left), y: r2(r.top), w: r2(r.width), h: r2(r.height) }));
     if (padded) item.padded = padded;
     if (outside) {
-      if (offscreen) Object.assign(item, { control: el.localName, sized: 'platform', cover: { kind: 'offscreen', name: b.bottom <= 0 ? 'the top of the screen' : 'the bottom of the screen' } });
+      if (offscreen) {
+        controlFacts(el, item);
+        item.cover = { kind: 'offscreen', name: b.bottom <= 0 ? 'the top of the screen' : 'the bottom of the screen' };
+      }
       items.push(item);
       continue;
     }
@@ -425,8 +531,7 @@ export function observe(views, inactive = () => false) {
         const dx = el.scrollWidth - el.clientWidth, dy = el.scrollHeight - el.clientHeight;
         if (dx > 1 || dy > 1) { item.over = [Math.max(0, dx), Math.max(0, dy)]; item.clips = true; }
       } else {
-        const range = document.createRange(); range.selectNodeContents(el);
-        const rr = range.getBoundingClientRect();
+        const rr = cs.display === 'contents' ? b : textInk(el, cs, b);
         if (rr.width && rr.height) {
           ink = rr;
           const dx = Math.max(rr.right - b.right, b.left - rr.left), dy = Math.max(rr.bottom - b.bottom, b.top - rr.top);
@@ -442,7 +547,7 @@ export function observe(views, inactive = () => false) {
       else {
         // The driver then reads the ground at the corners of the presented box (agent-check.mjs `backdrop`, in its order);
         // a corner another view is drawn over shows that view (a card laid over this text's card), not the ground.
-        const v = visible(el, b), vh = globalThis.visualViewport?.height ?? H, h = vh < H ? Math.min(v.h, Math.max(0, vh - v.y)) : v.h;
+        const v = visible(el, b), h = overlap > 0 ? Math.min(v.h, Math.max(0, visibleH - v.y)) : v.h;
         const i = Math.min(1.5, v.w / 4, h / 4);
         const over = [[v.x + i, v.y + i], [v.x + v.w - i, v.y + i], [v.x + i, v.y + h - i], [v.x + v.w - i, v.y + h - i]]
           .flatMap(([x, y], k) => (drawnOver(el, x, y) ? [k] : []));
@@ -620,19 +725,24 @@ export function observe(views, inactive = () => false) {
           const x = left + fx * (right - left - min), y = top + fy * (bottom - top - min);
           if (owner(document.elementFromPoint(x + min / 2, y + min / 2)) !== el) continue;
           const square = { left: x, top: y, right: x + min, bottom: y + min };
-          const witness = targetReach(el, square, edges, curved, owner);
+          const witness = targetReach(el, square, edges, curved, owner, visibleH);
           if (witness.length === 1 && witness[0][0] === x && witness[0][1] === y && witness[0][2] === x + min && witness[0][3] === y + min) {
             squares.add(el); measured.set(el, witness); break;
           }
         }
       }
-      if (!measured.has(el)) measured.set(el, targetReach(el, b, edges, curved, owner));
+      if (!measured.has(el)) measured.set(el, targetReach(el, b, edges, curved, owner, visibleH));
       // A scrollport can cut an otherwise reachable row. Only extend a single hit rectangle
-      // at the port edge, up to the drawn box. Slop and overflowing children need a measured hit.
+      // at the port edge, up to the drawn box and its hit slop. Overflowing children need a measured hit.
       const hits = measured.get(el);
       if (hits.length !== 1) continue;
-      const seen = hits[0], box = el.getBoundingClientRect();
+      const seen = hits[0], box = el.getBoundingClientRect(), elCs = getComputedStyle(el);
       let dx = 0, dy = 0, reveal = { left: box.left, top: box.top, right: box.right, bottom: box.bottom };
+      for (const [slop, pe] of slopBoxes(el, box, elCs, transformed.has(el))) {
+        if (pe === 'none') continue;
+        if (elCs.overflowX === 'visible') { reveal.left = Math.min(reveal.left, slop.left); reveal.right = Math.max(reveal.right, slop.right); }
+        if (elCs.overflowY === 'visible') { reveal.top = Math.min(reveal.top, slop.top); reveal.bottom = Math.max(reveal.bottom, slop.bottom); }
+      }
       for (let e = el; e; e = e.parentElement) {
         const cs = getComputedStyle(e);
         const port = e === page ? { left: 0, top: 0, right: W, bottom: H, sx: 1, sy: 1 } : ports.get(e);
@@ -657,7 +767,7 @@ export function observe(views, inactive = () => false) {
       const y = (Math.min(...rs.map(r => r[1])) + Math.max(...rs.map(r => r[3]))) / 2;
       const circleBox = { left: x - min / 2, right: x + min / 2, top: y - min / 2, bottom: y + min / 2 };
       for (const el of squares) if (intersects(bounds.get(el), circleBox)) {
-        measured.get(el).push(...targetReach(el, circleBox, edges, curved, owner));
+        measured.get(el).push(...targetReach(el, circleBox, edges, curved, owner, visibleH));
       }
     }
     for (const [el, it] of targets) {
@@ -686,7 +796,6 @@ export function observe(views, inactive = () => false) {
     for (const name of JSON.parse(names).split(' ')) { probe.style.color = `var(--exact-${name})`; palette[scheme][name] = rgba(getComputedStyle(probe).color); }
   }
   probe.remove();
-  const overlap = Math.max(0, H - (globalThis.visualViewport?.height ?? H));
-  return { viewport: { w: W, h: H, scrollW: page.scrollWidth }, scheme: used, ...(names ? { palette } : {}), target: min, ...(overlap ? { keyboard: r2(H - overlap) } : {}),
+  return { viewport: { w: W, h: H, scrollW: page.scrollWidth }, scheme: used, ...(names ? { palette } : {}), target: min, ...(overlap ? { keyboard: r2(visibleH) } : {}),
     items: items.filter(it => !it.tapAreaOnly || it.reach.length), ...(advice.length ? { advice } : {}) };
 }

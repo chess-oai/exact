@@ -97,8 +97,6 @@ final class NavigationBootIOSTests: XCTestCase {
         return (object as? UIView)?.subviews.flatMap(accessibilityOrder) ?? []
     }
 
-    /// A command arriving during the temporary owner's layout requires the
-    /// real owner as soon as the held sync runs.
     /// A route's root lies at its content root, its block less the band its host clears (LLP 1123
     /// D3): the launch holder keeps a route whose block fills the root, as it keeps one whose frame does.
     func testTheLaunchHolderKeepsARouteWhoseBlockFillsTheRoot() throws {
@@ -107,11 +105,14 @@ final class NavigationBootIOSTests: XCTestCase {
         let holder = try XCTUnwrap(presenter.navigationHost.bootOwner, "the launch holder holds the route")
         let route = try XCTUnwrap(holder.route?.node), band = session.view?.safeAreaInsets ?? .zero
         try XCTSkipIf(band == .zero, "no band to clear on this device")
-        XCTAssertLessThan(route.frame.width * route.frame.height, presenter.root.bounds.width * presenter.root.bounds.height,
+        let placed = route.placedFrame
+        XCTAssertLessThan(placed.width * placed.height, presenter.root.bounds.width * presenter.root.bounds.height,
                           "the route's root lies at its content root, inside its block")
         XCTAssertNil(session.firstDrawMs)
     }
 
+    /// A command arriving during the temporary owner's layout requires the
+    /// real owner as soon as the held sync runs.
     func testACommandDuringBootLayoutInstallsTheNavigationOwner() throws {
         guard hostedWindowScene() != nil else { throw missing("scene", "the boot owner needs a visible scene") }
         let session = try fixture("BARLESS_ROUTE"), presenter = session.presenter
@@ -158,8 +159,10 @@ final class NavigationBootIOSTests: XCTestCase {
                 committed = true
                 self.commitTransaction()
             }
-            link.addAction(to: .afterUpdateComplete) { [unowned self] _, _ in
-                guard committed, !event, let session = self.session else { return }
+            link.addAction(to: .afterUpdateComplete) { [unowned self] link, _ in
+                guard committed, let session = self.session else { return }
+                // Ask once: work asked after the hand-off runs at once, and would end the test before the held work runs
+                link.isEnabled = false
                 XCTAssertNotNil(session.firstDrawMs, "the commit drew the content")
                 session.afterBootOwner {
                     XCTAssertNotNil(session.presenter.navigationHost.primaryOwner)
@@ -173,6 +176,24 @@ final class NavigationBootIOSTests: XCTestCase {
         })
         XCTAssertNil(session.presenter.navigationHost.primaryOwner, "no navigation controller in the boot apply")
         waitFor("the first commit and following event") { event }
+    }
+
+    /// Work asked while the holder holds waits through the hand-off for the main queue's next turn. It and work asked
+    /// after the hand-off, before that turn, each run once with the navigation owner.
+    func testWorkAskedAroundTheHandoffRunsWithTheOwner() throws {
+        guard hostedWindowScene() != nil else { throw missing("scene", "the boot owner needs a visible scene") }
+        let session = try fixture("BARLESS_ROUTE"), nav = session.presenter.navigationHost
+        XCTAssertNotNil(nav.bootOwner)
+        var held: [Bool] = [], later: [Bool] = []
+        session.afterBootOwner { held.append(nav.primaryOwner != nil) }
+        nav.finishBootOwner()
+        XCTAssertEqual(held, [], "the hand-off queues held work on the main queue")
+        XCTAssertNil(nav.bootOwner)
+        session.afterBootOwner { later.append(nav.primaryOwner != nil) }
+        waitFor("both pieces of work") { !held.isEmpty && !later.isEmpty }
+        waitForMainQueue()
+        XCTAssertEqual(held, [true], "the held work runs once, with the owner")
+        XCTAssertEqual(later, [true], "the later work runs once, with the owner")
     }
 
     func testRunLoopFlushReturnsBeforeHandoffInTheSameTurn() throws {
@@ -762,6 +783,11 @@ final class NavigationBootIOSTests: XCTestCase {
             XCTAssertNotNil(nav.primaryOwner)
             XCTAssertTrue(nav.bootOwnerNotifications.isEmpty)
             session.destroy()
+            // Put the foreground back for the next case and later tests: `AppBackground` keeps the edge posted here
+            if name == UIScene.didEnterBackgroundNotification {
+                NotificationCenter.default.post(name: UIScene.willEnterForegroundNotification, object: window?.windowScene)
+                AppBackground.invalidate()
+            }
         }
     }
 

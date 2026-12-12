@@ -11,11 +11,6 @@ use exact_plan::Stdlib;
 const STYLE: &str = "type-format-style";
 const DIGITS: &str = "type-literal-digits";
 
-/// These refusals depend only on the argument's syntax, even if its type is unknown.
-pub(crate) fn is_refusal(id: &str) -> bool {
-    matches!(id, STYLE | DIGITS)
-}
-
 /// A value supplied by an expression can become a literal after component substitution.
 pub(crate) fn has_computed_format_value(name: &str, args: &[Expr]) -> bool {
     let arg = if name == Stdlib::FormatNumber.name() {
@@ -629,14 +624,20 @@ component Show
             (
                 "formatDate(0, 0, 1)",
                 "type-format-style",
-                r#"argument 3 of `formatDate` is one of `"medium"`, `"month-year"`, `"month-day"`, `"iso"`"#,
+                r#"argument 3 of `formatDate` is one of `"medium"`, `"month-year"`, `"month-day"`, `"weekday"`, `"weekday-short"`, `"weekday-narrow"`, `"month"`, `"month-short"`, `"iso"`"#,
                 "given `1`",
             ),
             (
                 r#"formatDate(0, 0, "a\n\"b\"")"#,
                 "type-format-style",
-                r#"argument 3 of `formatDate` is one of `"medium"`, `"month-year"`, `"month-day"`, `"iso"`"#,
+                r#"argument 3 of `formatDate` is one of `"medium"`, `"month-year"`, `"month-day"`, `"weekday"`, `"weekday-short"`, `"weekday-narrow"`, `"month"`, `"month-short"`, `"iso"`"#,
                 r#"given `"a\n\"b\""`"#,
+            ),
+            (
+                r#"formatDate(0, 0, "month-narrow")"#,
+                "type-format-style",
+                r#"argument 3 of `formatDate` is one of `"medium"`, `"month-year"`, `"month-day"`, `"weekday"`, `"weekday-short"`, `"weekday-narrow"`, `"month"`, `"month-short"`, `"iso"`"#,
+                r#"given `"month-narrow"`"#,
             ),
             (
                 "formatTime(0, 0, true)",

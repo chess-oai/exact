@@ -45,7 +45,7 @@ fn data_names_added_by_attribute_and_canvas_writers_are_reserved() {
     props.insert("poster".into(), "app:/poster.png".into());
     props.insert("autofocus".into(), "false".into());
     for tag in ["img", "video", "audio", "iframe", "input"] {
-        attrs.extend(super::attributes(tag, &props).0);
+        attrs.extend(super::attributes(tag, &props, None).0);
     }
     let names: std::collections::BTreeSet<_> = attrs
         .iter()
@@ -54,7 +54,7 @@ fn data_names_added_by_attribute_and_canvas_writers_are_reserved() {
         .collect();
     let mut picture = exact_kernel::SortedMap::default();
     picture.insert("src".into(), "swatch:red".into());
-    let picture_attrs = super::attributes("img", &picture).0;
+    let picture_attrs = super::attributes("img", &picture, None).0;
     assert!(picture_attrs.contains(&("decoding".into(), "async".into())));
     assert!(
         !picture_attrs.iter().any(|(name, _)| name == "src"),
@@ -108,6 +108,18 @@ fn the_page_ignores_literal_and_bound_apple_frame_options() {
     }
 }
 
+/// LLP 1116.003 D7: a page has no pad bar, so `keyboardDoneButton` is left
+/// off the page whether it is written or bound.
+#[test]
+fn keyboard_done_button_is_left_off_the_page() {
+    let plan = contract::compile(
+        "component App\n  state own = true\n  action flip\n    own = !own\n  view\n    column\n      input type=\"tel\" keyboardDoneButton=false aria-label=\"Phone\"\n      input type=\"tel\" keyboardDoneButton=own aria-label=\"Code\"\n      button \"Flip\" press=flip\n",
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    assert!(!js.contains("keyboardDoneButton"), "{js}");
+}
+
 #[test]
 fn a_literal_data_frame_is_shown_by_its_sandbox() {
     // A literal opaque sandbox decides here; a bound one, in rt.js `P`,
@@ -119,7 +131,7 @@ fn a_literal_data_frame_is_shown_by_its_sandbox() {
         if let Some(s) = sandbox {
             props.insert("sandbox".to_string(), s.to_string());
         }
-        let (attrs, _, _) = super::attributes("iframe", &props);
+        let (attrs, _, _) = super::attributes("iframe", &props, None);
         attrs.into_iter().find(|(k, _)| k == "src").map(|a| a.1)
     };
     assert_eq!(attrs(Some("allow-scripts")).unwrap(), "data:text/html,hi");
@@ -152,11 +164,8 @@ fn a_pressed_nodes_computed_transition_is_checked_as_an_authors() {
     exact_kernel::style::link_all();
     // LLP 1081 D5, as `style`'s map, then `scale` moved to the press's
     // `--exact-scale`.
-    let map = crate::style::transition_map(
-        &crate::style::transition_entries(&crate::style::transition_spring()),
-        true,
-        false,
-    );
+    let map =
+        crate::style::transition_map(&crate::style::tests::computed_transitions(), true, false);
     assert_eq!(
         crate::style::tests::run(
             &map,
@@ -708,7 +717,7 @@ fn retained_viewport_translate_emits_web_wasm_and_js_targets() {
         )
         .unwrap()
         .css;
-        let inline_style = super::presence_decls(&mut class_css);
+        let inline_style = super::presence_decls(&mut class_css, &[]);
         serde_json::json!({ "classCss": class_css, "inlineStyle": inline_style })
     };
     let units: Vec<_> = ViewportUnit::ALL
@@ -865,5 +874,60 @@ fn rem_translate_and_active_translate_emit_in_web_js() {
     assert!(
         combined.contains("--exact-press-x:calc(1rem + -4px)"),
         "{combined}"
+    );
+}
+
+#[test]
+fn viewport_translate_and_active_translate_emit_in_web_js() {
+    let plan = contract::compile(
+        r#"component App
+  state open = false
+  action toggle
+    open = not open
+  view
+    main
+      view press=toggle testId="dyn" translate=(open ? "0 calc(50svh - 25%)" : "0 50vh")
+        :active
+          translate = (open ? "5vw 10dvh" : "0 10vh")
+      view press=toggle testId="static" translate="1rem calc(50svh - 25%)"
+        :active
+          translate = "5vw calc(10dvh + 25%)"
+"#,
+    )
+    .unwrap();
+    let out = crate::emit::emit(&plan, false, false).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(out.js.contains("pressTranslateParts"), "{}", out.js);
+    assert!(out.js.contains("translateValue"), "{}", out.js);
+    assert!(out.js.contains("0 calc(50svh - 25%)"), "{}", out.js);
+    let combined = format!("{}\n{}", out.css, out.js);
+    assert!(combined.contains("1rem calc(50svh + -25%)"), "{combined}");
+    assert!(
+        combined.contains("--exact-press-x:5vw")
+            && combined.contains("--exact-press-y:calc(10dvh + 25%)"),
+        "{combined}"
+    );
+}
+
+#[test]
+fn computed_active_transition_alone_validates_on_web_js() {
+    let plan = contract::compile(
+        r#"component App
+  state timing = "translate 60ms ease-out"
+  action invalidate
+    timing = "translate bogus"
+  view
+    column press=invalidate testId="timing-only"
+      :active
+        transition = timing
+      text "Timing only"
+"#,
+    )
+    .unwrap();
+    let out = crate::emit::emit(&plan, false, false).unwrap();
+    assert!(
+        out.js.contains("invalid press-transition value") && out.js.contains("$parseTransition"),
+        "{}",
+        out.js
     );
 }

@@ -12,12 +12,16 @@ afterEach(() => { for (const impl of implementations.splice(0)) impl.destroy(); 
 
 function browser(promptStreaming, invoke = async () => ({ text: 'null' }), beforeCreate = () => {}, append = async () => {},
   { foreground = () => true, availability = () => 'available', changed = () => {}, log, beforeClone, measure } = {}) {
-  const created = [], prompts = [], destroyed = [];
+  const created = [], prompts = [], destroyed = [], platformSessions = new Map();
   let clones = 0;
   function session(id) {
+    const events = new EventTarget();
     const made = {
       contextWindow: 4096,
-      promptStreaming(input, options) { prompts.push({ id, input }); return promptStreaming(input, options); },
+      addEventListener: (...args) => events.addEventListener(...args),
+      removeEventListener: (...args) => events.removeEventListener(...args),
+      dispatchEvent: event => events.dispatchEvent(event),
+      promptStreaming(input, options) { prompts.push({ id, input }); return promptStreaming(input, options, made); },
       append(messages) { return append(id, messages); },
       destroy() { destroyed.push(id); },
     };
@@ -27,6 +31,7 @@ function browser(promptStreaming, invoke = async () => ({ text: 'null' }), befor
       await beforeClone(id);
       return session(cloneId);
     };
+    platformSessions.set(id, made);
     return made;
   }
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'LanguageModel');
@@ -47,7 +52,7 @@ function browser(promptStreaming, invoke = async () => ({ text: 'null' }), befor
     else delete globalThis.LanguageModel;
   }
   implementations.push(impl);
-  return { impl, created, prompts, destroyed };
+  return { impl, created, prompts, destroyed, platformSessions };
 }
 
 test('refused options stay unavailable while a model downloads', async () => {
@@ -765,4 +770,91 @@ test('an unscripted constrained prompt under the agent returns each enum field\'
     state: 'unknown',
     presenceSecrets: false,
   });
+});
+
+test('browser contextoverflow marks the active response overflowed and ignores replaced sessions', async () => {
+  const held = Promise.withResolvers(), release = Promise.withResolvers();
+  const { impl, platformSessions } = browser(async function* (input, _options, platformSession) {
+    if (input === 'overflow-whole') {
+      platformSession.dispatchEvent(new Event('contextoverflow'));
+      yield 'Evicted.';
+      return;
+    }
+    if (input === 'overflow-stream') {
+      yield 'Part 1.';
+      platformSession.dispatchEvent(new Event('contextoverflow'));
+      held.resolve();
+      await release.promise;
+      yield ' Part 2.';
+      return;
+    }
+    yield 'Clean.';
+  });
+  const { id: session } = await impl.createLanguageModel({}, app);
+
+  // A browser contextoverflow during a whole prompt marks both the session and that response.
+  const first = await impl.prompt({ session, input: 'overflow-whole' }, app);
+  expect(first).toMatchObject({ text: 'Evicted.', overflowed: true });
+  expect(impl.state().sessions[0].overflowed).toBe(true);
+
+  // A subsequent prompt without overflow reads overflowed: false.
+  expect(await impl.prompt({ session, input: 'plain' }, app)).toMatchObject({ text: 'Clean.', overflowed: false });
+
+  // A browser contextoverflow during a streaming prompt is visible on the live response and sticks on completion.
+  const { id: streamed } = await impl.promptStreaming({ session, input: 'overflow-stream' }, app);
+  await held.promise;
+  expect(await impl.languageModelResponse({ response: streamed })).toMatchObject({ state: 'generating', overflowed: true });
+  release.resolve();
+  expect(await impl.prompt({ session, input: 'after-stream' }, app)).toMatchObject({ text: 'Clean.', overflowed: false });
+  expect(await impl.languageModelResponse({ response: streamed })).toMatchObject({ state: 'complete', overflowed: true });
+
+  // Aborting a prompt invalidates and replaces the platform session on the next prompt; a late event on the old
+  // platform session must not mark the new response overflowed.
+  const oldPlatform = platformSessions.get(0);
+  const { id: aborted } = await impl.promptStreaming({ session, input: 'overflow-stream' }, app);
+  await impl.abortLanguageModelResponse({ response: aborted });
+  expect(await impl.prompt({ session, input: 'post-rebuild' }, app)).toMatchObject({ text: 'Clean.', overflowed: false });
+  expect(platformSessions.size).toBe(2);
+  const { id: fresh } = await impl.promptStreaming({ session, input: 'plain-stream' }, app);
+  oldPlatform.dispatchEvent(new Event('contextoverflow'));
+  expect(await impl.languageModelResponse({ response: fresh })).toMatchObject({ overflowed: false });
+});
+
+test('turnCost counts full replayed tool arguments and results rather than 4 KB previews', async () => {
+  const bigArg = 'a'.repeat(5000);
+  const bigResult = 'r'.repeat(10000);
+  const bigTools = [{ name: 'fetchDoc', description: 'Read a document', inputSchema: {
+    type: 'object', properties: { query: { type: 'string' } }, required: ['query'],
+  } }];
+  const impl = implementation({
+    agent: true, now: () => 0, foreground: () => true, changed() {},
+    invoke: async () => ({ text: bigResult }),
+  });
+  implementations.push(impl);
+  impl.preferred({
+    rate: 0,
+    contextWindow: 5000,
+    responses: [
+      { toolCalls: [{ name: 'fetchDoc', arguments: { query: bigArg } }], text: 'Got it.' },
+      { text: 'Second reply.' },
+    ],
+  });
+  const { id: session } = await impl.createLanguageModel({ tools: bigTools }, app);
+  const { id: first } = await impl.promptStreaming({ session, input: 'Load doc' }, app);
+  // Wait for the agent's asynchronous tool call dispatch to finish.
+  for (let i = 0; i < 20; i++) {
+    const info = await impl.languageModelResponse({ response: first });
+    if (info.state === 'complete') {
+      // Response state keeps 4 KB previews, but contextUsage counts the full replayed bytes (~15 KB => > 3,750 tokens).
+      expect(info.toolCalls[0].truncated).toBe(true);
+      expect(info.toolCalls[0].arguments.length).toBeLessThanOrEqual(4096);
+      expect(info.toolCalls[0].result.length).toBeLessThanOrEqual(4096);
+      expect(info.contextUsage).toBeGreaterThan(3750);
+      break;
+    }
+    await new Promise(r => setTimeout(r, 5));
+  }
+  const second = await impl.prompt({ session, input: 'x'.repeat(6000) }, app);
+  // 1,504 tokens of new input + >3,750 tokens of turn 1 exceeds the 5,000-token window, evicting turn 1.
+  expect(second).toMatchObject({ text: 'Second reply.', overflowed: true });
 });

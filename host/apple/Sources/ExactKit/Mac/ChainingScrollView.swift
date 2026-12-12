@@ -199,13 +199,15 @@ package final class ChainingScrollView: NSScrollView {
         var gutter = (right: (r.maxY - r.minY) * z > horizontal ? vertical : 0,
                       bottom: (r.maxX - r.minX) * z > vertical ? horizontal : 0)
         if legacy { keepGutter(&gutter, content: owner.content) } else { kept = nil }
-        if gutter != reported { claimed = (reported, owner.content) }
+        let moved = gutter != reported
+        if moved { claimed = (reported, owner.content) }
         reported = gutter
         owner.presenter?.covers.report("scroller-\(owner.id)", [owner.id: .gutter(right: gutter.right, bottom: gutter.bottom)])
+        if moved, owner.scroll === self, owner.usesContentTransformBox { owner.applyTransform() } // `transformReferenceBox`
     }
 
     /// The gutter last reported.
-    private var reported: (right: CGFloat, bottom: CGFloat) = (0, 0)
+    private(set) var reported: (right: CGFloat, bottom: CGFloat) = (0, 0)
     /// The gutter before the last change and the content it was laid out with.
     private var claimed: (gutter: (right: CGFloat, bottom: CGFloat), content: CGSize)?
     /// Content and frame for which a gutter is kept although its scroller hid.
@@ -474,7 +476,7 @@ package final class ChainingScrollView: NSScrollView {
     /// The phase a scroll track records for a move this scroller's wheel handler makes (`FrameHealth.trackScrolled`):
     /// `d` momentum, `t` a finger's phased scroll, `-` a plain wheel or a phase's end. The clip's bounds change is
     /// posted inside the handler, so it is set for that move alone and is `-` for any other (a layout's).
-    var trackPhase: Character = "-"
+    package var trackPhase: Character = "-"
     /// The trackpad drag this scroller took, until its lift (`ScrollDragMac.swift`).
     var dragTrack: ScrollDragTrack?
     /// Easing to a snap position (`ScrollSnapMac.swift`).
@@ -486,6 +488,23 @@ package final class ChainingScrollView: NSScrollView {
     var snap = ScrollSnap.State()
     /// Between AppKit's live scroll notifications: a gesture or its momentum moves it.
     var liveScrolling = false
+    /// Inside `super.scrollWheel(with:)`: AppKit may move the clip directly without a live-scroll notification.
+    private var appKitWheel = false
+    /// How many of the host's own offset writes are under way (`writingOffset`).
+    private static var offsetWrites = 0
+    /// Run a host or script scroll write without holding hidden axes (CSS `overflow: hidden` scrolls from a script alone).
+    package static func writingOffset(_ write: () -> Void) {
+        offsetWrites += 1
+        defer { offsetWrites -= 1 }
+        write()
+    }
+    /// Whether a clip write is AppKit's scroll gesture and must hold axes whose style hides scrolling.
+    var holdsHiddenAxes: Bool { Self.offsetWrites == 0 && (appKitWheel || liveScrolling) }
+    private func forwardWheelToAppKit(_ event: NSEvent) {
+        appKitWheel = true
+        defer { appKitWheel = false }
+        super.scrollWheel(with: event)
+    }
     /// When it last saw a wheel event (system uptime): a re-snap waits for its gesture.
     var wheelAt: TimeInterval = 0
     /// Mouse-wheel notches waiting to snap: where the first found it, and the snap.
@@ -548,7 +567,7 @@ package final class ChainingScrollView: NSScrollView {
                 if driver { Self.handedDriverWheel(self) }
                 Self.repostedWheel = event
                 NSApp.postEvent(event, atStart: true)
-                super.scrollWheel(with: first)
+                forwardWheelToAppKit(first)
                 return
             }
             if over { Self.unsentBegan = nil }
@@ -564,7 +583,7 @@ package final class ChainingScrollView: NSScrollView {
         case .appKit:
             collectionWillScroll?()
             if driver { Self.handedDriverWheel(self) }
-            super.scrollWheel(with: event)
+            forwardWheelToAppKit(event)
         case .chain:
             nextResponder?.scrollWheel(with: event)
         case .here:
@@ -585,9 +604,10 @@ extension NodeView {
     /// Kernel frames include the gutter; the document starts at the clip. A
     /// zoomable scroller's child is its document's box (`ScrollZoomMac.swift`).
     package func frameInScrollDocument(_ frame: NSRect) -> NSRect {
-        guard let clip = superview?.superview as? NSClipView,
+        let host = presenter?.flightHost.slot(of: self)?.superview ?? superview
+        guard let clip = host?.superview as? NSClipView,
               let scroll = clip.superview as? ChainingScrollView,
-              scroll.documentView === superview else { return frame }
+              scroll.documentView === host else { return frame }
         if scroll.zoom?.child === self { return NSRect(origin: .zero, size: frame.size) }
         let origin = scroll.kernelDocumentOrigin
         return frame.offsetBy(dx: -origin.x, dy: -origin.y)
@@ -604,8 +624,30 @@ extension NodeView {
 /// than a device pixel outside the range is that alignment, not an
 /// overscroll, and goes to the range's edge; an elastic overscroll is AppKit's.
 class RangeClipView: DropClipView {
+    /// A person's scroll leaves an axis the style hides where it is (CSS `overflow: hidden` scrolls from a
+    /// script alone, matching `ScrollView.bounds` on iOS): AppKit's writes through a gesture and its momentum
+    /// keep the offset there while it lies inside the axis's range, while host writes land through `writingOffset`.
+    private func holdHidden(_ proposed: NSPoint) -> NSPoint {
+        guard let scroll = enclosingScrollView as? ChainingScrollView, scroll.holdsHiddenAxes else { return proposed }
+        let r = scroll.scrollRange, old = bounds.origin
+        let inside = { (at: CGFloat, low: CGFloat, high: CGFloat) in at >= low - 0.5 && at <= max(low, high) + 0.5 }
+        return NSPoint(
+            x: !scroll.scrollsX && inside(old.x, r.minX, r.maxX) ? old.x : proposed.x,
+            y: !scroll.scrollsY && inside(old.y, r.minY, r.maxY) ? old.y : proposed.y)
+    }
+
+    override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
+        let constrained = super.constrainBoundsRect(proposedBounds)
+        return NSRect(origin: holdHidden(constrained.origin), size: constrained.size)
+    }
+
+    override func setBoundsOrigin(_ newOrigin: NSPoint) {
+        super.setBoundsOrigin(holdHidden(newOrigin))
+    }
+
     override func scroll(to newOrigin: NSPoint) {
-        guard let document = documentView?.frame else { return super.scroll(to: newOrigin) }
+        let held = holdHidden(newOrigin)
+        guard let document = documentView?.frame else { return super.scroll(to: held) }
         let z = max(enclosingScrollView?.magnification ?? 1, 0.01)
         let pixel = 1 / (max(1, pixelScale ?? 1) * z), inset = contentInsets, size = bounds.size
         func clamp(_ origin: CGFloat, _ low: CGFloat, _ high: CGFloat) -> CGFloat {
@@ -614,8 +656,8 @@ class RangeClipView: DropClipView {
             if origin > high, origin - high < pixel { return high }
             return origin
         }
-        super.scroll(to: NSPoint(x: clamp(newOrigin.x, document.minX - inset.left / z, document.maxX + inset.right / z - size.width),
-                                 y: clamp(newOrigin.y, document.minY - inset.top / z, document.maxY + inset.bottom / z - size.height)))
+        super.scroll(to: NSPoint(x: clamp(held.x, document.minX - inset.left / z, document.maxX + inset.right / z - size.width),
+                                 y: clamp(held.y, document.minY - inset.top / z, document.maxY + inset.bottom / z - size.height)))
     }
 }
 /// A clip whose scroll view AppKit scrolls on the main thread. Responsive

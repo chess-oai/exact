@@ -586,6 +586,269 @@ class OverflowClipTests: XCTestCase {
                        CGRect(x: 12, y: 16, width: 96, height: 48))
     }
 
+    /// A Metal-backed `canvas` with `overflow="hidden"` and `:focus-visible outline` moves both
+    /// `metal` and `overlay` (in order) into `clipBox` so children stay clipped while the outward
+    /// focus ring on `node.layer` stays unclipped, and restores both directly to `node` when removed.
+    func testAMetalCanvasWithOverflowHiddenKeepsAuthoredFocusOutlineUnclipped() throws {
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
+        let p = Presenter()
+        let root = NodeView(id: 1, kind: "view", presenter: p)
+        root.frame = CGRect(x: 0, y: 0, width: 200, height: 200)
+        root.applyStyle(["background_color": [255, 255, 255, 255]])
+        #if os(iOS)
+        let window = UIWindow(frame: root.bounds)
+        window.addSubview(root)
+        window.isHidden = false
+        defer { window.isHidden = true; root.removeFromSuperview() }
+        #else
+        let window = NSWindow(contentRect: root.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = root
+        defer { window.close() }
+        #endif
+        let n = NodeView(id: 2, kind: "canvas", presenter: p)
+        n.frame = CGRect(x: 50, y: 50, width: 60, height: 60)
+        root.addSubview(n)
+        let metal = try XCTUnwrap(n.metal, "canvas created with Metal view")
+        let overlay = try XCTUnwrap(n.overlay, "canvas created with overlay")
+        let child = NodeView(id: 3, kind: "view", presenter: p)
+        child.frame = CGRect(x: -20, y: -20, width: 100, height: 100)
+        child.applyStyle(["background_color": [0, 200, 0, 255]])
+        n.container.addSubview(child)
+        let outlineStyle: NodeStyle = [
+            "overflow_x": "hidden", "overflow_y": "hidden", "border_radius": 8,
+            "looks": ["focus_visible": [
+                "outline_style": "solid", "outline_width": 4,
+                "outline_color": [255, 0, 0, 255],
+            ]],
+        ]
+        n.applyStyle(n.presented(outlineStyle))
+        let box = try XCTUnwrap(n.clipBox, "canvas with focus outline clips inside clipBox")
+        XCTAssertFalse(n.clipsToBounds, "canvas layer stays unclipped for outward ring")
+        XCTAssertTrue(box.clipsToBounds, "clipBox clips canvas content")
+        XCTAssertTrue(metal.superview === box, "metal moved into clipBox")
+        XCTAssertTrue(overlay.superview === box, "overlay moved into clipBox")
+        XCTAssertTrue(metal.canvasMetalOwner === n)
+        XCTAssertTrue(overlay.canvasOverlayOwner === n)
+        let metalIndex = try XCTUnwrap(box.subviews.firstIndex(where: { $0 === metal }))
+        let overlayIndex = try XCTUnwrap(box.subviews.firstIndex(where: { $0 === overlay }))
+        XCTAssertLessThan(metalIndex, overlayIndex, "metal stays underneath overlay")
+        #if os(iOS)
+        n.showFocusRing(true)
+        let ring = try XCTUnwrap(n.focusRing, "iOS focusRing installed on canvas layer")
+        XCTAssertTrue(ring.superlayer === n.layer)
+        let ringBox = try XCTUnwrap(ring.path?.boundingBoxOfPath)
+        XCTAssertLessThan(ringBox.minX, 0, "ring extends past left edge")
+        XCTAssertGreaterThan(ringBox.maxX, n.bounds.maxX, "ring extends past right edge")
+        #else
+        n.lookState(focus: true)
+        XCTAssertEqual(n.layer?.masksToBounds, false)
+        let ring = try XCTUnwrap(n.layer?.sublayers?.first { $0.name == "exact.authoredFocus" } as? CAShapeLayer)
+        let ringBox = try XCTUnwrap(ring.path?.boundingBoxOfPath)
+        XCTAssertLessThan(ringBox.minX, 0, "ring extends past left edge")
+        XCTAssertGreaterThan(ringBox.maxX, n.bounds.maxX, "ring extends past right edge")
+        #endif
+        let image = try pixels(root)
+        XCTAssertEqual(image(CGPoint(x: 42, y: 80)), [255, 255, 255, 255], "overflowing green child stays clipped outside ring")
+        XCTAssertEqual(image(CGPoint(x: 48, y: 80)), [255, 0, 0, 255], "outward red focus ring paints unclipped")
+
+        // Removing the focus outline removes clipBox and restores metal + overlay directly onto n in order.
+        n.applyStyle(n.presented(["overflow_x": "hidden", "overflow_y": "hidden", "border_radius": 8]))
+        XCTAssertNil(n.clipBox)
+        XCTAssertTrue(n.clipsToBounds)
+        XCTAssertTrue(metal.superview === n, "metal restored directly onto canvas, never into overlay")
+        XCTAssertTrue(overlay.superview === n, "overlay restored directly onto canvas")
+        let restoredMetal = try XCTUnwrap(n.subviews.firstIndex(where: { $0 === metal }))
+        let restoredOverlay = try XCTUnwrap(n.subviews.firstIndex(where: { $0 === overlay }))
+        XCTAssertLessThan(restoredMetal, restoredOverlay)
+    }
+
+    /// A guest's capture picture (`Capture.web`) is drawn where its page is: inside the clip box
+    /// that a rounded `overflow="hidden"` node with an outward focus ring clips in, so never in
+    /// its corners.
+    func testAGuestsCapturePictureStaysInsideTheClipBox() throws {
+        let session = ExactApp.shared.makeSession(label: "guest-picture-clipbox")
+        defer { session.destroy() }
+        let p = session.presenter
+        #if os(iOS)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.isHidden = false
+        defer { window.isHidden = true; p.viewport.removeFromSuperview() }
+        #else
+        _ = NSApplication.shared
+        p.viewport.frame = NSRect(x: 0, y: 0, width: 200, height: 200)
+        let window = NSWindow(contentRect: p.viewport.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = p.viewport
+        defer { window.close() }
+        #endif
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255, 255, 255, 255]]],
+            ["op": "create", "id": 2, "kind": "view", "style": [
+                "overflow_x": "hidden", "overflow_y": "hidden", "border_radius": 20,
+                "looks": ["focus_visible": ["outline_style": "solid", "outline_width": 4, "outline_color": [255, 0, 0, 255]]],
+            ]],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 200, "h": 200],
+            ["op": "frame", "id": 2, "x": 50, "y": 50, "w": 80, "h": 80],
+        ]))
+        let root = try XCTUnwrap(p.views[1]), node = try XCTUnwrap(p.views[2])
+        XCTAssertNotNil(node.clipBox, "the ring leaves the clip to a box")
+        defer { Capture.web = [:] }
+        #if os(iOS)
+        Capture.web[2] = UIGraphicsImageRenderer(size: node.bounds.size).image { context in
+            UIColor.blue.setFill(); context.fill(CGRect(origin: .zero, size: node.bounds.size))
+        }
+        // As the agent's picture does: the guest's picture is drawn into the node's layer.
+        Capture.capturing = true
+        node.setNeedsDisplay(); node.layer.displayIfNeeded()
+        Capture.capturing = false
+        #else
+        Capture.web[ObjectIdentifier(node)] = NSImage(size: node.bounds.size, flipped: false) { rect in
+            NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1).setFill(); rect.fill(); return true
+        }
+        #endif
+        let image = try pixels(root)
+        let inside = image(CGPoint(x: 90, y: 90))
+        XCTAssertTrue(inside[0] < 8 && inside[1] < 8 && inside[2] > 247, "the guest's picture shows inside \(inside)")
+        // (51, 51) lies outside `border-radius="20px"`'s corner: the root's white.
+        XCTAssertEqual(image(CGPoint(x: 51, y: 51)), [255, 255, 255, 255], "the guest's picture stays clipped to border-radius")
+    }
+
+    /// A video that clips its overflow in a bevelled box and has an outward focus ring clips in
+    /// a box of its own, so the bevel clips its player there; the player moves back onto the
+    /// node when the box goes.
+    func testAClippedVideosPlayerIsHeldByTheClipBox() throws {
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
+        let p = Presenter()
+        defer { p.reset() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "video", "props": ["muted": "true", "paused": "true", "playsinline": "true"], "style": [
+                "overflow_x": "hidden", "overflow_y": "hidden", "border_radius": 20, "corner_shape": [0.0, 0.0, 0.0, 0.0],
+                "looks": ["focus_visible": ["outline_style": "solid", "outline_width": 2, "outline_color": [255, 0, 0, 255]]],
+            ]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 200, "h": 100],
+        ]))
+        let node = try XCTUnwrap(p.views[1])
+        let player = try XCTUnwrap(node.video?.platformView, "the video arm made a player view")
+        let box = try XCTUnwrap(node.clipBox, "the ring leaves the clip to a box")
+        XCTAssertTrue(player.superview === box, "the bevel clips the player")
+        node.applyStyle(node.presented(["overflow_x": "hidden", "overflow_y": "hidden", "border_radius": 20, "corner_shape": [0.0, 0.0, 0.0, 0.0]]))
+        XCTAssertNil(node.clipBox)
+        XCTAssertTrue(player.superview === node, "the node clips its player again")
+    }
+
+    #if os(iOS)
+    /// CPU (`Capture.draw`) and then GPU (`Shadow`) captures of one frame of a focused `canvas`
+    /// with `overflow="hidden"` and `border-radius` clip its half-transparent readback inside
+    /// `clipBox`, composite it once, and keep the outward `focusRing` on `node.layer` unclipped.
+    func testMetalCanvasCaptureClipsPictureInsideClipBoxAndKeepsFocusRing() throws {
+        try withFocusedCanvas(overflow: ("hidden", "hidden"), readback: [0, 0, 128, 128]) { root in
+            func verify(_ image: (CGPoint) -> [UInt8], _ label: String) {
+                // Half-transparent blue over the white root once; composited twice, red and green fall to about 64.
+                let inside = image(CGPoint(x: 90, y: 90))
+                XCTAssertEqual(Double(inside[0]), 127, accuracy: 3, "\(label): readback composited once \(inside)")
+                XCTAssertEqual(Double(inside[1]), 127, accuracy: 3, "\(label): readback composited once \(inside)")
+                XCTAssertEqual(inside[2...], [255, 255], "\(label): readback over white \(inside)")
+                // (51, 51) lies outside `border-radius="20px"`'s corner: the root's white.
+                XCTAssertEqual(image(CGPoint(x: 51, y: 51)), [255, 255, 255, 255], "\(label): canvas picture stays clipped to border-radius")
+                XCTAssertEqual(image(CGPoint(x: 48, y: 90)), [255, 0, 0, 255], "\(label): outward focusRing paints unclipped")
+            }
+            // The CPU capture first: what it draws into the canvas's layer is not the GPU capture's to copy.
+            verify(try pixels(root), "cpu")
+            if let gpu = try gpuPixels(root) { verify(gpu, "gpu after cpu") }
+        }
+    }
+
+    /// A one-axis clip (`overflow-x="clip"`) is square (CSS Overflow 3 §3.1): both captures keep
+    /// the readback in the canvas's corners, as `clipBox` does on screen, despite `border-radius`.
+    func testOneAxisClippedMetalCanvasCaptureKeepsSquareCorners() throws {
+        try withFocusedCanvas(overflow: ("clip", "visible"), readback: [0, 0, 255, 255]) { root in
+            func verify(_ image: (CGPoint) -> [UInt8], _ label: String) {
+                XCTAssertEqual(image(CGPoint(x: 51, y: 51)), [0, 0, 255, 255], "\(label): a one-axis clip's corner shows the readback")
+                XCTAssertEqual(image(CGPoint(x: 128, y: 128)), [0, 0, 255, 255], "\(label): a one-axis clip's corner shows the readback")
+                XCTAssertEqual(image(CGPoint(x: 48, y: 90)), [255, 0, 0, 255], "\(label): outward focusRing paints unclipped")
+            }
+            verify(try pixels(root), "cpu")
+            if let gpu = try gpuPixels(root) { verify(gpu, "gpu after cpu") }
+        }
+    }
+
+    /// A white 200 by 200 root holding a keyboard-focused `canvas`, 80 by 80 at (50, 50), with
+    /// `border-radius="20px"`, the given overflow and a 4px red `:focus-visible` outline, whose
+    /// module reads back `rgba` (premultiplied) at every pixel.
+    private func withFocusedCanvas(overflow: (x: String, y: String), readback rgba: [UInt8], _ body: (NodeView) throws -> Void) throws {
+        precondition(rgba.count == 4 && rgba[0...2].allSatisfy { $0 <= rgba[3] }, "premultiplied RGBA")
+        Self.readbackPixel = rgba
+        let session = ExactApp.shared.makeSession(label: "canvas-clipbox-capture-ios")
+        defer { session.destroy() }
+        let m = GpuModule(
+            create: { _, _, _, _, _ in 7 }, bind: { _, _, _ in 0 }, render: { _, _, _, _, _ in 0 }, dirty: { _ in 0 }, destroy: { _ in },
+            texture: { _, _, _, _, _ in 0 }, textureMetal: nil, sync: { 0 },
+            childrenMode: { _ in 0 },
+            readback: { _, _, _, _, _, ptr, len in
+                // A C function pointer captures nothing: the pixel comes from `readbackPixel`.
+                guard let ptr, len >= 4 else { return 0 }
+                let rgba = OverflowClipTests.readbackPixel
+                for i in stride(from: 0, to: len - 3, by: 4) {
+                    (ptr[i], ptr[i + 1], ptr[i + 2], ptr[i + 3]) = (rgba[0], rgba[1], rgba[2], rgba[3])
+                }
+                return 0
+            },
+            child: { _, _, _, _, _, _, _, _, _, _, _, _ in 0 }, childrenCount: { _, _ in 0 }, placement: { _, _, _, _ in 0 },
+            shader: nil, validateShader: nil, clearShaders: nil, errorLen: { 0 }, errorPtr: { nil },
+            wantsInput: nil, input: nil, messages: nil, published: nil, agent: nil, outPtr: nil
+        )
+        session.surfaceHost.modules[""] = m; session.surfaceHost.attempted = [""]
+        m.canvases.add(session.surfaceHost)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        session.presenter.viewport.frame = window.bounds
+        window.addSubview(session.presenter.viewport)
+        window.isHidden = false
+        defer { window.isHidden = true; session.presenter.viewport.removeFromSuperview() }
+        let outlineStyle: [String: Any] = [
+            "overflow_x": overflow.x, "overflow_y": overflow.y, "border_radius": 20.0,
+            "looks": ["focus_visible": [
+                "outline_style": "solid", "outline_width": 4.0,
+                "outline_color": [255.0, 0.0, 0.0, 255.0],
+            ]],
+        ]
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["background_color": [255.0, 255.0, 255.0, 255.0]]],
+            ["op": "create", "id": 2, "kind": "canvas", "style": outlineStyle],
+            ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 200.0, "h": 200.0],
+            ["op": "frame", "id": 2, "x": 50.0, "y": 50.0, "w": 80.0, "h": 80.0],
+        ]))
+        let root = try XCTUnwrap(session.presenter.views[1])
+        let canvas = try XCTUnwrap(session.presenter.views[2])
+        let entry = CanvasesHost.Entry(view: canvas, name: "solid", values: Data("[]".utf8))
+        entry.id = 7; entry.module = m
+        session.surfaceHost.entries[2] = entry
+        canvas.showFocusRing(true)
+        window.layoutIfNeeded()
+        XCTAssertNotNil(canvas.clipBox)
+        XCTAssertNotNil(canvas.focusRing)
+        try body(root)
+    }
+
+    nonisolated(unsafe) private static var readbackPixel: [UInt8] = [0, 0, 0, 0]
+
+    /// The GPU capture (`Shadow`) of `root`; nil where the device has no Metal.
+    private func gpuPixels(_ root: NodeView) throws -> ((CGPoint) -> [UInt8])? {
+        guard let shadow = Shadow.shared else { return nil }
+        let bitmap = try XCTUnwrap(Bitmap.blank(width: 200, height: 200))
+        XCTAssertTrue(shadow.render(root, scale: 1, into: bitmap))
+        return try sampled(try XCTUnwrap(bitmap.image?.cgImage))
+    }
+    #endif
+
     private func hit(_ root: NodeView, _ point: CGPoint) -> AnyObject? {
         #if os(iOS)
         root.hitTest(point, with: nil)
@@ -605,6 +868,11 @@ class OverflowClipTests: XCTestCase {
         let rep = try XCTUnwrap(Capture.picture(of: root, scale: 1))
         let image = try XCTUnwrap(rep.cgImage)
         #endif
+        return try sampled(image)
+    }
+
+    /// `image`'s premultiplied sRGB RGBA at a point of its 200 by 200 pixels.
+    private func sampled(_ image: CGImage) throws -> (CGPoint) -> [UInt8] {
         let context = try XCTUnwrap(CGContext(data: nil, width: 200, height: 200, bitsPerComponent: 8,
             bytesPerRow: 800, space: CGColorSpace(name: CGColorSpace.sRGB)!,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))

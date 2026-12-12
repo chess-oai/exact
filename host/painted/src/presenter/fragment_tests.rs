@@ -807,3 +807,96 @@ fn scroll_into_view_reveals_the_visible_part_of_a_projective_target() {
         "{actual:?}"
     );
 }
+
+/// LLP 1153 D5.1: fragment-less arrival resets each `scroll-start="end"` list
+/// to the end of its own axis and direction (virtualized horizontal row list,
+/// RTL row, `row-reverse`, and `column-reverse`).
+#[test]
+fn scroll_start_end_arrives_at_end_for_horizontal_ltr_rtl_and_reversed_lists() {
+    let boxes: String = (0..6)
+        .map(|i| format!("                box width=80 height=80 flex-shrink=0 id=\"i-{i}\"\n"))
+        .collect();
+    let source = format!(
+        r##"routes nav
+  home "/"
+    detail "/detail"
+component App
+  state rows = [0, 1, 2, 3, 4, 5]
+  action open(url: string)
+    nav = push(nav, url)
+  action follow(url: string)
+    nav = go(nav, url)
+  action back
+    nav = back(nav)
+  view
+    main navigationKey=`${{top(nav).id}}` navigationBack="back" navigate=follow width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${{e.id}}` position="absolute" inset=0
+          if e.name == "home"
+            button press=open("/detail") testId="go"
+              text "Go"
+          if e.name == "detail"
+            list virtualized=true estimated-item-width=80 scroll-start="end" display="flex" width=160 height=80 overflow-x="scroll" overflow-y="hidden" testId="vrow"
+              for x in rows key=x
+                box width=80 height=80 flex-shrink=0
+            scroll testId="rtl" direction="rtl" display="flex" flex-direction="row" width=160 height=80 overflow-x="auto" overflow-y="hidden"
+{boxes}            scroll testId="rrev" display="flex" flex-direction="row-reverse" width=160 height=80 overflow-x="auto" overflow-y="hidden"
+{boxes}            scroll testId="crev" display="flex" flex-direction="column-reverse" width=80 height=160 overflow-x="hidden" overflow-y="auto"
+{boxes}"##
+    );
+    let mut p = boot_plan(&crate::test_plan(&source));
+    p.tap(id(&p, "go")).unwrap();
+    settle(&mut p);
+
+    let vrow = id(&p, "vrow");
+    let rtl = id(&p, "rtl");
+    let rrev = id(&p, "rrev");
+    let crev = id(&p, "crev");
+    // Stamp `scroll-start="end"` on the reversed scrollers (as non-virtualized
+    // hosts / Apple `FragmentTests` exercise direction & axis reversal).
+    let ops: Vec<_> = [rtl, rrev, crev]
+        .into_iter()
+        .map(|view| exact_kernel::Op::SetProp {
+            id: view,
+            prop: PropId::ScrollStart,
+            value: "end".into(),
+        })
+        .collect();
+    p.host.runner_mut().kernel_mut().apply(0, 99, &ops).unwrap();
+
+    // Move the virtualized row list away from its end and ensure all four
+    // start at 0, then trigger a fragment-less route arrival.
+    for view in [vrow, rtl, rrev, crev] {
+        p.scroll.insert(view, (0., 0.));
+    }
+    let visit = p.host.router_op().unwrap().top as f64;
+    let next = p.fragment_seen as f64 + 1.;
+    p.scroll_to_fragment(&[
+        exact_plan::Value::Number(visit),
+        exact_plan::Value::str(""),
+        exact_plan::Value::Number(next),
+    ]);
+    settle(&mut p);
+
+    // Six 80px items in a 160px port => 320px travel on the main axis.
+    assert!(
+        (p.scroll_of(vrow).0 - 320.).abs() < 1.,
+        "vrow={:?}",
+        p.scroll_of(vrow)
+    );
+    assert!(
+        (p.scroll_of(rtl).0 + 320.).abs() < 1.,
+        "rtl={:?}",
+        p.scroll_of(rtl)
+    );
+    assert!(
+        (p.scroll_of(rrev).0 + 320.).abs() < 1.,
+        "rrev={:?}",
+        p.scroll_of(rrev)
+    );
+    assert!(
+        (p.scroll_of(crev).1 + 320.).abs() < 1.,
+        "crev={:?}",
+        p.scroll_of(crev)
+    );
+}

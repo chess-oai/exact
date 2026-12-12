@@ -152,7 +152,7 @@ public enum DevMenu {
     nonisolated(unsafe) private static var windowKeyObserver: NSObjectProtocol?
     nonisolated(unsafe) private static var widgetGenerationObserver: NSObjectProtocol?
     public static func install(session: ExactSession, planPath: String?, frameHealthContainer: NSView? = nil) {
-        if let frameHealthContainer { session.frameHealth.macContainer = frameHealthContainer }
+        if let frameHealthContainer { session.frameHealthContainer = frameHealthContainer }
         if windowKeyObserver == nil {
             windowKeyObserver = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { note in
                 guard DevMenu.session != nil, let window = note.object as? NSWindow, let root = window.contentView else { return }
@@ -590,6 +590,27 @@ extension Presenter {
             guard let self, self.mouseChain.upPrevented !== event else { return }
             if event.buttonNumber == 3 { self.navigation.goBack() } else { self.navigation.goForward() }
         }
+    }
+}
+extension ExactView {
+    /// The developer menu's Frame Health: the card, or why there is none. AppKit lets no one choose a disabled menu
+    /// item, so the item stays enabled and explains instead.
+    @objc func toggleFrameHealth(_ sender: Any?) {
+        guard let container = session.frameHealthContainer else { return }
+        if let unavailable = session.frameHealth.unavailableExplanation {
+            let alert = NSAlert()
+            alert.messageText = unavailable.title
+            alert.informativeText = unavailable.message
+            if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
+            return
+        }
+        session.frameHealth.toggleCard(in: container, session: session)
+    }
+
+    func validateFrameHealthItem(_ item: NSMenuItem) -> Bool {
+        item.title = session.frameHealth.unavailableExplanation == nil ? "Frame Health" : "Frame Health Disabled"
+        item.state = session.frameHealth.hudVisible ? .on : .off
+        return session.frameHealthContainer != nil
     }
 }
 #endif

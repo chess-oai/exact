@@ -7,7 +7,7 @@
 // (js/bake/src/resident.rs `ENV`); the web build and the scripts import it from here.
 import fs, { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import nodePath, { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { parseEnv } from 'node:util';
 import { dlopen, FFIType } from 'bun:ffi';
 import { createRequire } from 'node:module';
@@ -16,10 +16,11 @@ import { createRequire } from 'node:module';
 export const ENV_FILES = ['.env.local', '.env'];
 const NAME = /^[A-Z][A-Z0-9_]*$/;
 
-// Shared by the settings scan and the bundles. Rolldown adds the import kind and `default` conditions.
+// Shared by the settings scan and the bundles. Matches TypeScript's `bundler` extensionless order
+// (explicit `.json` still resolves); Rolldown adds the import kind and `default` conditions.
 export const moduleResolution = {
   mainFields: ['browser', 'module', 'main'], aliasFields: [['browser']], conditionNames: ['browser'],
-  extensions: ['.tsx', '.ts', '.jsx', '.js', '.json'],
+  extensions: ['.ts', '.tsx', '.js', '.jsx'],
   extensionAlias: {'.js':['.js','.ts','.tsx'], '.jsx':['.jsx','.tsx'], '.mjs':['.mjs','.mts'], '.cjs':['.cjs','.cts']},
 };
 
@@ -35,11 +36,85 @@ export function productionManifest(source) {
   manifest.development = Object.hasOwn(manifest.development, 'packages') ? { packages: {} } : {};
   return JSON.stringify(manifest);
 }
+/** Normalize a path for containment checks: on Windows, normalize separators,
+ * strip `\\?\` / `\\?\UNC\` verbatim prefixes, uppercase ASCII drive letters,
+ * and drop a trailing separator except at a root. */
+export function normalizePath(file, { path = nodePath, windows = path.sep === '\\' } = {}) {
+  if (typeof file !== 'string' || !file) return file;
+  let value = file;
+  if (windows) {
+    value = value.replace(/\//g, '\\');
+    if (/^\\\\\?\\UNC\\/i.test(value)) value = '\\\\' + value.slice(8);
+    else if (/^\\\\\?\\[A-Za-z]:\\/.test(value)) value = value.slice(4);
+  }
+  value = path.normalize(value);
+  if (windows && /^[a-z]:/.test(value)) value = value[0].toUpperCase() + value.slice(1);
+  const root = path.parse(value).root;
+  return value !== root ? value.replace(/[\\/]+$/, '') : value;
+}
+
+/** Resolve the longest existing ancestor with `realpathSync.native` (expanding
+ * Windows 8.3 short paths, junctions, drive case and `\\?\` prefixes, and
+ * POSIX symlinks) and re-attach any missing tail segments. Relative, virtual
+ * (`\0`) and non-native paths stay normalized without touching disk. */
+export function canonicalPath(file, opts = {}) {
+  const path = opts.path ?? nodePath, windows = opts.windows ?? path.sep === '\\', cache = opts.cache;
+  if (typeof file !== 'string' || !file || file.startsWith('\0') || !path.isAbsolute(file)) return file;
+  const cleaned = normalizePath(file, { path, windows });
+  if (path !== nodePath) return cleaned;
+  const hit = cache?.get(cleaned);
+  if (typeof hit === 'string') return hit;
+  const tail = [];
+  for (let at = cleaned;;) {
+    const cached = cache?.get(at);
+    if (typeof cached === 'string') {
+      const resolved = tail.length ? normalizePath(path.join(cached, ...tail.reverse()), { path, windows }) : cached;
+      cache?.set(cleaned, resolved);
+      return resolved;
+    }
+    if (cached !== null) {
+      try {
+        const real = normalizePath(realpathSync.native(at), { path, windows });
+        cache?.set(at, real);
+        const resolved = tail.length ? normalizePath(path.join(real, ...tail.reverse()), { path, windows }) : real;
+        cache?.set(cleaned, resolved);
+        return resolved;
+      } catch { cache?.set(at, null); }
+    }
+    const parent = path.dirname(at);
+    if (parent === at) return cleaned;
+    tail.push(path.basename(at));
+    at = parent;
+  }
+}
+
+/** Relative path from `dir` to `file` when `file` is `dir` or beneath it (`''`
+ * when equal), else `null`. Both inputs are normalized (`normalizePath`), and
+ * Windows comparisons ignore case as `path.win32.relative` does. */
+export function relativeWithin(dir, file, opts = {}) {
+  const path = opts.path ?? nodePath, windows = opts.windows ?? path.sep === '\\';
+  if (typeof dir !== 'string' || typeof file !== 'string' || !dir || !file) return null;
+  const base = normalizePath(dir, { path, windows }), target = normalizePath(file, { path, windows });
+  if (!path.isAbsolute(base) || !path.isAbsolute(target)) return null;
+  const rel = path.relative(base, target);
+  if (rel === '') return '';
+  if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('..' + path.sep)) return null;
+  return rel;
+}
+
+/** Whether `file` is `dir` or beneath it (`relativeWithin`). */
+export const withinPath = (dir, file, opts) => relativeWithin(dir, file, opts) !== null;
+
+const pathKey = (file, opts = {}) => {
+  const path = opts.path ?? nodePath, windows = opts.windows ?? path.sep === '\\';
+  const normalized = normalizePath(file, { path, windows });
+  return windows ? normalized.toLowerCase() : normalized;
+};
+
 /** Web package code can import the authored manifest or the resolved manifest a game keeps beside its shells. */
 export function productionManifestImports(app) {
-  const files = new Set([resolve(app), realpathSync(app)].flatMap(dir => ['app.json', '.shells/app.json'].map(file => resolve(dir, file))));
-  for (const file of [...files]) if (existsSync(file)) files.add(realpathSync(file));
-  return id => files.has(id) ? productionManifest(readFileSync(id, 'utf8')) : null;
+  const files = new Set([resolve(app), canonicalPath(app)].flatMap(dir => ['app.json', '.shells/app.json'].map(file => canonicalPath(resolve(dir, file)))));
+  return id => files.has(canonicalPath(id)) ? productionManifest(readFileSync(id, 'utf8')) : null;
 }
 const manifestOf = app => {
   let manifest = {};
@@ -50,8 +125,7 @@ const manifestOf = app => {
 // The `env` of the variant selected for the app in `app` (scripts/variants.mjs `selectedVariant`; this module stays
 // self-contained, since the native bake copies it alone), with its name, or null.
 const variantEnv = (app, env) => {
-  const real = path => { try { return realpathSync(path); } catch { return path; } };
-  if (!env.EXACT_VARIANT || !env.EXACT_VARIANT_APP || real(env.EXACT_VARIANT_APP) !== real(app)) return null;
+  if (!env.EXACT_VARIANT || !env.EXACT_VARIANT_APP || pathKey(canonicalPath(env.EXACT_VARIANT_APP)) !== pathKey(canonicalPath(app))) return null;
   return { name: env.EXACT_VARIANT, values: manifestOf(app).variants?.[env.EXACT_VARIANT]?.env ?? {} };
 };
 
@@ -183,65 +257,76 @@ export function settingInputs(app, env = process.env, { modules = new Map(), res
 }
 
 const capturedStageMaps = new Map();
-/** Drop the cached stage package-origin record for `path`. */
+/** Forget one edited map, or all maps when starting a new build. */
 export function invalidatePackageOriginCache(path) {
-  capturedStageMaps.delete(path);
+  if (path === undefined) capturedStageMaps.clear();
+  else capturedStageMaps.delete(pathKey(canonicalPath(path)));
 }
-function readCapturedMap(path, parse) {
+function readCapturedMap(path, parse, opts = {}) {
+  const key = pathKey(canonicalPath(path, opts), opts);
   let stat;
   try { stat = statSync(path, { bigint: true }); }
-  catch { capturedStageMaps.delete(path); return null; }
-  const cached = capturedStageMaps.get(path);
+  catch { capturedStageMaps.delete(key); return null; }
+  const cached = capturedStageMaps.get(key);
   if (cached && cached.mtimeNs === stat.mtimeNs && cached.ctimeNs === stat.ctimeNs && cached.size === stat.size && cached.ino === stat.ino) {
     return cached.value;
   }
   try {
     const value = parse(JSON.parse(fs.readFileSync(path, 'utf8')));
     if (capturedStageMaps.size >= 64) capturedStageMaps.delete(capturedStageMaps.keys().next().value);
-    capturedStageMaps.set(path, { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, ino: stat.ino, value });
+    capturedStageMaps.set(key, { mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, ino: stat.ino, value });
     return value;
   } catch {
-    capturedStageMaps.delete(path);
+    capturedStageMaps.delete(key);
     return null;
   }
 }
 
 /** The source of a captured package file or a probe beneath it, including checker-only declarations. */
-export function packageOrigin(stage, file) {
-  const validRoots = pairs => pairs.every(([at, from]) => typeof at === 'string' && typeof from === 'string') ? pairs.sort((a, b) => b[0].length - a[0].length) : null;
+export function packageOrigin(stage, file, opts = {}) {
+  const pathMod = opts.path ?? nodePath, windows = opts.windows ?? pathMod.sep === '\\';
+  const normOpts = { path: pathMod, windows, cache: opts.cache };
+  const stageDir = normalizePath(stage, normOpts), baseStage = canonicalPath(stageDir, normOpts), target = canonicalPath(file, normOpts);
+  const validRoots = pairs => pairs.every(([at, from]) => typeof at === 'string' && typeof from === 'string')
+    ? pairs.map(([at, from]) => [canonicalPath(at, normOpts), normalizePath(from, normOpts)]).sort((a, b) => b[0].length - a[0].length) : null;
   for (const [name, rootsOf] of [
-    ['__exact_declarations.json', record => validRoots(record.packages.map(([at, from]) => [resolve(stage, at), from]))],
-    ['__exact_packages.json', record => validRoots(record.packages.map(([key, from]) => [resolve(stage, 'node_modules/.packages', key), from]))],
+    ['__exact_declarations.json', record => validRoots(record.packages.map(([at, from]) => [pathMod.resolve(baseStage, at), from]))],
+    ['__exact_packages.json', record => validRoots(record.packages.map(([key, from]) => [pathMod.resolve(baseStage, 'node_modules/.packages', key), from]))],
   ]) {
-    const roots = readCapturedMap(resolve(stage, name), rootsOf);
+    const roots = readCapturedMap(pathMod.resolve(stageDir, name), rootsOf, normOpts);
     if (!roots) continue;
-    const match = roots.find(([at]) => file === at || file.startsWith(at + sep));
-    if (match) return resolve(match[1], relative(match[0], file));
+    for (const [at, from] of roots) {
+      const rel = relativeWithin(at, target, normOpts);
+      if (rel !== null) return normalizePath(pathMod.resolve(from, rel), normOpts);
+    }
   }
-  if (file.startsWith(stage + sep) && relative(stage, file).split(sep).includes('node_modules')) {
-    const app = readCapturedMap(resolve(stage, '__exact_paths.json'), record => typeof record.app === 'string' ? record.app : null);
-    if (app) return resolve(app, relative(stage, file));
+  const rel = relativeWithin(baseStage, target, normOpts);
+  if (rel && rel.split(pathMod.sep).includes('node_modules')) {
+    const app = readCapturedMap(pathMod.resolve(stageDir, '__exact_paths.json'), record => typeof record.app === 'string' ? normalizePath(record.app, normOpts) : null, normOpts);
+    if (app) return normalizePath(pathMod.resolve(app, rel), normOpts);
   }
-  return file;
+  return target;
 }
 
 /** The names a resolution of `source` from `importer` would have chosen, wherever it searched: the specifier with
  * each extension and extension alias of the bundle's `moduleResolution`, as a directory (`package.json`, `index.*`),
  * a bare name in each `node_modules` up the chain, and a package's main fields. Each is recorded present, with its
  * digest, or absent, so a file that would now win makes the build stale and an unrelated one does not. */
-export function resolutionCandidates(source, importer, target, packageJsonPath, {base, paths = {}} = {}) {
+export function resolutionCandidates(source, importer, target, packageJsonPath, {base, paths = {}, path: pathMod = nodePath, windows = pathMod.sep === '\\'} = {}) {
+  const normOpts = { path: pathMod, windows }, norm = p => normalizePath(p, normOpts);
   const {extensions, extensionAlias, mainFields} = moduleResolution, names = new Set();
   const candidate = path => {
+    path = norm(path);
     names.add(path);
-    const ext = extname(path);
+    const ext = pathMod.extname(path);
     for (const alias of extensionAlias[ext] ?? []) names.add(path.slice(0, -ext.length) + alias);
     for (const extension of extensions) names.add(path + extension);
-    names.add(resolve(path, 'package.json'));
-    for (const extension of extensions) names.add(resolve(path, 'index' + extension));
+    names.add(norm(pathMod.resolve(path, 'package.json')));
+    for (const extension of extensions) names.add(norm(pathMod.resolve(path, 'index' + extension)));
   };
-  const from = dirname(importer);
-  if (source.startsWith('.') || isAbsolute(source)) {
-    candidate(resolve(from, source));
+  const from = pathMod.dirname(norm(importer));
+  if (source.startsWith('.') || pathMod.isAbsolute(source)) {
+    candidate(pathMod.resolve(from, source));
   } else if (!source.startsWith('\0') && !source.startsWith('node:')) {
     // The checker may stop at a declaration in an earlier alias target while the bundle falls back to another.
     const alias = Object.keys(paths).find(key => key === source) ?? Object.keys(paths).filter(key => {
@@ -250,23 +335,24 @@ export function resolutionCandidates(source, importer, target, packageJsonPath, 
     }).sort((a,b) => b.indexOf('*') - a.indexOf('*') || b.length - a.length)[0];
     if (alias) {
       const star = alias.indexOf('*'), matched = star < 0 ? '' : source.slice(star,source.length-(alias.length-star-1));
-      for (const value of paths[alias]) candidate(resolve(base,value.replace('*',matched)));
+      for (const value of paths[alias]) candidate(pathMod.resolve(norm(base),value.replace('*',matched)));
     }
     const name = source.split('/').slice(0, source.startsWith('@') ? 2 : 1).join('/');
-    for (let at = from;; at = dirname(at)) {
-      const modules = resolve(at, 'node_modules');
-      names.add(resolve(modules, name));
-      names.add(resolve(modules, name, 'package.json'));
-      if (source !== name) candidate(resolve(modules, source));
-      if (at === dirname(at)) break;
+    for (let at = from;; at = pathMod.dirname(at)) {
+      const modules = pathMod.resolve(at, 'node_modules');
+      names.add(norm(pathMod.resolve(modules, name)));
+      names.add(norm(pathMod.resolve(modules, name, 'package.json')));
+      if (source !== name) candidate(pathMod.resolve(modules, source));
+      if (at === pathMod.dirname(at)) break;
     }
   }
-  if (target && isAbsolute(target)) names.add(target);
+  if (target && pathMod.isAbsolute(target)) names.add(norm(target));
   if (packageJsonPath) {
     // Rolldown reports the selected entry, but a missing earlier main field can win after a file is added.
-    const manifest = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
-    names.add(packageJsonPath);
-    for (const field of mainFields) if (typeof manifest[field] === 'string') candidate(resolve(dirname(packageJsonPath), manifest[field]));
+    const pkgPath = norm(packageJsonPath);
+    const manifest = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    names.add(pkgPath);
+    for (const field of mainFields) if (typeof manifest[field] === 'string') candidate(pathMod.resolve(pathMod.dirname(pkgPath), manifest[field]));
   }
   return [...names];
 }
@@ -281,43 +367,56 @@ export function orderImportEdges(edges, modules) {
 }
 
 /** Record build inputs, mapping the captured layout back to its sources. */
-export function recordSourceInputs(stage, field, files, edges) {
-  const {app,mounts=[],privateInputs=false} = existsSync(resolve(stage,'__exact_paths.json')) ? JSON.parse(readFileSync(resolve(stage,'__exact_paths.json'),'utf8')) : {app:stage};
-  const roots = [...mounts.map(([name,path]) => [resolve(stage,name),path]),[stage,app]];
-  const reads = new Map();
-  let declarations = {};
+export function recordSourceInputs(stage, field, files, edges, opts = {}) {
+  const pathMod = opts.path ?? nodePath, windows = opts.windows ?? pathMod.sep === '\\';
+  const normOpts = { path: pathMod, windows, cache: opts.cache ?? new Map() };
+  stage = canonicalPath(stage, normOpts);
+  const pathsFile = pathMod.resolve(stage, '__exact_paths.json');
+  const {app: rawApp, mounts = [], privateInputs = false} = existsSync(pathsFile) ? JSON.parse(readFileSync(pathsFile, 'utf8')) : {app: stage};
+  const app = normalizePath(rawApp, normOpts);
+  const roots = [...mounts.map(([name, path]) => [canonicalPath(pathMod.resolve(stage, name), normOpts), normalizePath(path, normOpts)]), [stage, app]];
+  const reads = new Map(), declarations = new Map();
   if (field === 'types' || field === 'resolution') {
-    try { declarations = JSON.parse(readFileSync(resolve(stage,'__exact_declarations.json'),'utf8')).digests ?? {}; } catch { /* no staged declarations */ }
+    try {
+      const raw = JSON.parse(readFileSync(pathMod.resolve(stage, '__exact_declarations.json'), 'utf8')).digests ?? {};
+      for (const [key, digest] of Object.entries(raw)) declarations.set(pathKey(key, normOpts), digest);
+    } catch { /* no staged declarations */ }
   }
-  const paths = files.map(input => {
-    const [path,original] = Array.isArray(input) ? input : [input,null];
-    if (!path) return null;
-    const keep = (file,from) => {
+  const paths = files.map(rawPath => {
+    if (!rawPath) return null;
+    const path = canonicalPath(rawPath, normOpts);
+    const keep = (file, from) => {
       if (!from) return null;
+      from = normalizePath(from, normOpts);
       // Declaration capture deliberately omits implementation sources. Such a checker probe is absent only
       // in the stage; the source's presence and bytes are still resolution inputs.
       let captured; try { captured = statSync(path); } catch { /* absent, or under a file (ENOTDIR) */ }
-      const entry = inputEntry(from, captured?.isFile() ? path : from, declarations[from]);
-      reads.set(from, entry);
+      const entry = inputEntry(from, captured?.isFile() ? path : from, declarations.get(pathKey(from, normOpts)));
+      reads.set(pathKey(from, normOpts), entry);
       // Absent names and directories are freshness entries (`reads`) only; the lists name files read.
-      return entry.kind === 'file' ? [file,from] : null;
+      return entry.kind === 'file' ? [file, from] : null;
     };
-    if (path !== stage && !path.startsWith(stage+sep)) return field !== 'modules' ? keep(path,original ?? path) : null;
-    const file = relative(stage,path).split(sep).join('/');
+    const rel = relativeWithin(stage, path, normOpts);
+    if (rel === null) return field !== 'modules' ? keep(path, path) : null;
+    const file = rel.split(pathMod.sep).join('/');
     if (file.startsWith('__exact_') || file === 'app.contract.d.ts') return null;
-    if (file.split('/').includes('node_modules')) return field === 'types' || field === 'resolution' ? keep(file,original ?? packageOrigin(stage,path)) : null;
+    if (file.split('/').includes('node_modules')) return field === 'types' || field === 'resolution' ? keep(file, packageOrigin(stage, path, normOpts)) : null;
     if (field === 'modules' && /\.d\.[cm]?ts$/.test(file)) return null;
-    const [at,from] = roots.find(([at]) => path === at || path.startsWith(at+sep));
-    return keep(file,resolve(from,relative(at,path)));
+    let mapped = null;
+    for (const [at, from] of roots) {
+      const sub = relativeWithin(at, path, normOpts);
+      if (sub !== null) { mapped = pathMod.resolve(from, sub); break; }
+    }
+    return keep(file, mapped);
   }).filter(Boolean).sort(([a],[b]) => a.localeCompare(b));
-  const path = resolve(stage,'__exact_inputs.json');
+  const path = pathMod.resolve(stage, '__exact_inputs.json');
   let record = {};
-  try { record = JSON.parse(readFileSync(path,'utf8')); } catch { /* first phase */ }
-  record[field] = field === 'resolution' ? [...new Map([...(record[field] ?? []),...paths])] : paths;
+  try { record = JSON.parse(readFileSync(path, 'utf8')); } catch { /* first phase */ }
+  record[field] = field === 'resolution' ? [...new Map([...(record[field] ?? []), ...paths])] : paths;
   if (edges) record.edges = edges;
-  record.reads = [...new Map([...reads, ...(record.reads ?? []).map(entry => [entry.path,entry])]).values()].sort((a,b) => a.path.localeCompare(b.path));
-  writeFileSync(path,JSON.stringify(record));
-  if (app !== stage && !privateInputs) writeSourceInputs(app, record);
+  record.reads = [...new Map([...reads, ...(record.reads ?? []).map(entry => [pathKey(entry.path, normOpts), entry])]).values()].sort((a, b) => a.path.localeCompare(b.path));
+  writeFileSync(path, JSON.stringify(record));
+  if (pathKey(canonicalPath(app, normOpts), normOpts) !== pathKey(stage, normOpts) && !privateInputs) writeSourceInputs(app, record);
 }
 
 /** The same discovery record for web, Cargo and Apple builds, including a reused bake. */
@@ -343,16 +442,18 @@ export const sourceInputChanges = inputs => (inputs?.reads ?? []).filter(entry =
 }).map(entry => entry.path);
 
 /** TypeScript's resolver reports successful and failed file probes separately from its loaded source list. */
-export function checkerOutput(stdout) {
+export function checkerOutput(stdout, opts = {}) {
+  const pathMod = opts.path ?? nodePath, windows = opts.windows ?? pathMod.sep === '\\';
+  const normOpts = { path: pathMod, windows }, norm = p => normalizePath(p, normOpts);
   const lines = String(stdout ?? '').split(/\r?\n/);
-  const source = line => isAbsolute(line) && /\.[cm]?[jt]sx?$/.test(line);
+  const source = line => pathMod.isAbsolute(line) && /\.[cm]?[jt]sx?$/.test(line);
   // TypeScript spells Windows paths with `/`; the capture uses native paths.
-  const files = lines.filter(source).map(normalize);
+  const files = lines.filter(source).map(norm);
   const probes = lines.flatMap(line => Array.from(line.matchAll(/(?:File |file |Directory |directory |at )'([^']+)'/g), match => match[1]));
-  const resolution = new Set(probes.filter(isAbsolute).map(normalize));
+  const resolution = new Set(probes.filter(pathMod.isAbsolute).map(norm));
   for (const line of lines) {
     const imported = /Resolving (?:module|type reference directive) '([^']+)'(?: from |, containing file )'([^']+)'/.exec(line);
-    if (imported) for (const path of resolutionCandidates(imported[1], normalize(imported[2]))) resolution.add(path);
+    if (imported) for (const path of resolutionCandidates(imported[1], norm(imported[2]), undefined, undefined, normOpts)) resolution.add(path);
   }
   const diagnostics = (lines.some(line => /error TS\d+:/.test(line)) ? lines.filter(line => /error TS\d+:|^\s+\S/.test(line)) : lines.filter(line => !source(line))).join('\n');
   return {files,resolution:[...resolution],diagnostics};
@@ -360,6 +461,7 @@ export function checkerOutput(stdout) {
 
 /** The app-local code already in a producer's stage. Package code is captured separately by `capturedSources`. */
 export function settingSources(stage) {
+  stage = canonicalPath(stage);
   const files = new Map();
   const walk = dir => {
     for (const entry of readdirSync(dir, {withFileTypes:true})) {
@@ -399,39 +501,97 @@ const READ = 'import.meta.env is read only in a top-level const of an app-local 
  * `launchModule`), else `value`, the build's. Each reading file imports it as `local` on a line of its own after its last, so no
  * line moves. */
 const launchRead = (local, name, value) => `(${local}[${JSON.stringify(name)}] ?? ${JSON.stringify(value)})`;
-// Follow the grant's bindings through app-local imports without evaluating module code (LLP 1153.002 D3).
-const constsRead = (modules, name, resolveImport) => {
-  const seen = new Map(), exportsSeen = new Set();
-  const exported = (file, name) => {
-    const module = modules.get(file);
-    if (!module || exportsSeen.has(file + ':' + name)) return;
-    exportsSeen.add(file + ':' + name);
-    for (const s of module.body) {
-      if (s.exportKind === 'type') continue;
-      if (s.type === 'ExportDefaultDeclaration' && name === 'default') walk(file, s.declaration);
-      if (s.type === 'ExportNamedDeclaration') {
-        if (s.declaration?.declarations?.some(d => d.id.name === name)) binding(file, name);
-        for (const x of s.specifiers ?? []) if (x.exportKind !== 'type' && (x.exported.name ?? x.exported.value) === name) {
-          if (s.source) exported(resolveImport(file, s.source.value), x.local.name ?? x.local.value);
-          else binding(file, x.local.name ?? x.local.value);
-        }
+const named = node => node?.name ?? node?.value;
+const bound = (pattern, names = []) => {
+  if (pattern?.type === 'Identifier') names.push(pattern.name);
+  else if (pattern?.type === 'ObjectPattern') for (const p of pattern.properties) bound(p.type === 'RestElement' ? p.argument : p.value, names);
+  else if (pattern?.type === 'ArrayPattern') for (const p of pattern.elements) bound(p, names);
+  else if (pattern?.type === 'AssignmentPattern') bound(pattern.left, names);
+  else if (pattern?.type === 'RestElement') bound(pattern.argument, names);
+  return names;
+};
+// Index a module's value declarations, imports, explicit exports and star re-exports for ECMA-262 ResolveExport.
+const moduleExports = body => {
+  const vars = new Map(), imports = new Map(), exported = new Map(), stars = [];
+  for (const statement of body) {
+    const s = ['ExportNamedDeclaration', 'ExportDefaultDeclaration'].includes(statement.type) ? statement.declaration ?? statement : statement;
+    if (s.type === 'VariableDeclaration' && statement.exportKind !== 'type') for (const d of s.declarations) {
+      if (d.id.type !== 'Identifier') {
+        if (statement.type === 'ExportNamedDeclaration') for (const name of bound(d.id)) exported.set(name, { local: name });
+        continue;
       }
-      if (s.type === 'ExportAllDeclaration') exported(resolveImport(file, s.source.value), s.exported ? '*' : name);
+      vars.set(d.id.name, d.init);
+      if (statement.type === 'ExportNamedDeclaration') exported.set(d.id.name, { local: d.id.name });
     }
+    if (statement.type === 'ImportDeclaration' && statement.importKind !== 'type') for (const x of statement.specifiers) {
+      if (x.importKind !== 'type') imports.set(x.local.name, { source: statement.source.value, imported: x.type === 'ImportDefaultSpecifier' ? 'default' : named(x.imported), namespace: x.type === 'ImportNamespaceSpecifier' });
+    }
+    if (statement.type === 'ExportNamedDeclaration' && statement.exportKind !== 'type') {
+      if (s.id?.name) exported.set(s.id.name, { local: s.id.name });
+      for (const x of statement.specifiers ?? []) if (x.exportKind !== 'type') exported.set(named(x.exported), statement.source
+        ? { source: statement.source.value, imported: named(x.local) } : { local: named(x.local) });
+    }
+    if (statement.type === 'ExportDefaultDeclaration') exported.set('default', { node: s });
+    if (statement.type === 'ExportAllDeclaration' && statement.exportKind !== 'type') {
+      if (statement.exported) exported.set(named(statement.exported), { namespace: true });
+      else stars.push(statement.source.value);
+    }
+  }
+  return { vars, imports, exported, stars };
+};
+// Follow the grant's bindings through app-local imports without evaluating module code (LLP 1153.002 D3),
+// resolving exports by ECMA-262 ResolveExport as `__exact_facts.mjs` `resolveExport` does.
+const constsRead = (modules, resolveImport) => {
+  const seen = new Map(), cache = new Map(), ambiguous = Symbol();
+  const info = file => {
+    if (!file || !modules.has(file)) return null;
+    if (!cache.has(file)) cache.set(file, moduleExports(modules.get(file).body));
+    return cache.get(file);
+  };
+  const resolveLocal = (file, local, resolveSet) => {
+    const m = info(file);
+    if (!m) return undefined;
+    const imp = m.imports.get(local);
+    if (!imp) return { file, local };
+    if (imp.namespace) return undefined;
+    return resolveExport(resolveImport(file, imp.source), imp.imported, resolveSet);
+  };
+  const resolveExport = (file, name, resolveSet = new Set()) => {
+    const m = info(file);
+    if (!m) return undefined;
+    const id = `${file}\0${name}`;
+    if (resolveSet.has(id)) return undefined;
+    resolveSet.add(id);
+    const entry = m.exported.get(name);
+    if (entry?.namespace) return undefined;
+    if (entry && 'local' in entry) return resolveLocal(file, entry.local, resolveSet);
+    if (entry && 'source' in entry) return resolveExport(resolveImport(file, entry.source), entry.imported, resolveSet);
+    if (entry?.node) return { file, node: entry.node };
+    if (name === 'default') return undefined;
+    let found;
+    for (const source of m.stars) {
+      const next = resolveExport(resolveImport(file, source), name, resolveSet);
+      if (next === ambiguous) return ambiguous;
+      if (!next) continue;
+      if (found && (found.file !== next.file || (found.local ? found.local !== next.local : found.node !== next.node))) return ambiguous;
+      found = next;
+    }
+    return found;
+  };
+  const exported = (file, name) => {
+    const target = resolveExport(file, name);
+    if (!target || target === ambiguous) return;
+    if (target.local) binding(target.file, target.local);
+    else walk(target.file, target.node);
   };
   const binding = (file, name) => {
-    const module = modules.get(file);
-    if (!module || seen.get(file)?.has(name)) return;
+    const m = info(file);
+    if (!m || seen.get(file)?.has(name)) return;
     if (!seen.has(file)) seen.set(file, new Set());
     seen.get(file).add(name);
-    for (const s of module.body) {
-      const declaration = s.type === 'ExportNamedDeclaration' ? s.declaration : s;
-      if (declaration?.type === 'VariableDeclaration') for (const d of declaration.declarations) if (d.id.name === name) walk(file, d.init);
-      if (s.type === 'ImportDeclaration' && s.importKind !== 'type') for (const x of s.specifiers) {
-        if (x.local.name !== name || x.importKind === 'type') continue;
-        exported(resolveImport(file, s.source.value), x.type === 'ImportDefaultSpecifier' ? 'default' : x.imported?.name ?? x.imported?.value ?? '*');
-      }
-    }
+    if (m.vars.has(name)) walk(file, m.vars.get(name));
+    const imp = m.imports.get(name);
+    if (imp && !imp.namespace) exported(resolveImport(file, imp.source), imp.imported);
   };
   const walk = (file, node) => {
     if (!node || typeof node !== 'object') return;
@@ -439,25 +599,17 @@ const constsRead = (modules, name, resolveImport) => {
     if (node.type === 'Identifier') { binding(file, node.name); return; }
     // A namespace import reads the selected export, rather than unrelated exports in that file.
     if (node.type === 'MemberExpression' && bare(node.object)?.type === 'Identifier' && key(node) !== null) {
-      const imported = modules.get(file).body.find(s => s.type === 'ImportDeclaration' && s.specifiers.some(x => x.type === 'ImportNamespaceSpecifier' && x.local.name === bare(node.object).name));
-      if (imported) { exported(resolveImport(file, imported.source.value), key(node)); return; }
+      const imp = info(file)?.imports.get(bare(node.object).name);
+      if (imp?.namespace) { exported(resolveImport(file, imp.source), key(node)); return; }
     }
     for (const k in node) if (k !== 'parent' && !(k === 'property' && node.type === 'MemberExpression' && !node.computed) && !(k === 'key' && node.type === 'Property' && !node.computed)) walk(file, node[k]);
   };
-  binding('app.ts', name);
-  const init = modules.get('app.ts')?.body.flatMap(s => (s.type === 'ExportNamedDeclaration' ? s.declaration : s)?.declarations ?? []).find(d => d.id.name === name)?.init;
+  const target = resolveExport('app.ts', 'grants');
+  if (!target || target === ambiguous) return null;
+  if (target.local) binding(target.file, target.local);
+  else walk(target.file, target.node);
+  const init = target.local ? info(target.file)?.vars.get(target.local) : target.node;
   return { seen, init };
-};
-
-// The local name of the binding app.ts exports as `grants`, as `staticFacts` reads it.
-const grantsBinding = body => {
-  for (const statement of body) {
-    if (statement.type !== 'ExportNamedDeclaration' || statement.source) continue;
-    if (statement.declaration?.declarations?.some(d => d.id.name === 'grants')) return 'grants';
-    const named = (statement.specifiers ?? []).find(x => (x.exported.name ?? x.exported.value) === 'grants');
-    if (named) return named.local.name ?? named.local.value;
-  }
-  return null;
 };
 
 /** Rewrite top-level setting consts in app.ts's transitive app-local imports and return app.ts's code
@@ -472,6 +624,7 @@ export function inlineSettings(code, app, parse, env = process.env, { launches =
     ? `app.json's "env": ${JSON.stringify(name)} is not a setting: write its name, or { "name": "API_BASE_URL", "launch": true } for one a launch may give`
     : `app.json's "env": ${JSON.stringify(name)} is not a setting's name (import.meta.env names are [A-Z][A-Z0-9_]*)`);
   for (const name of launch) if (name.startsWith('EXACT_')) refusals.push(`app.json's "env": ${name} is marked "launch": true, and a name that begins with EXACT_ is the host's: rename the setting`);
+  for (const name of declared) if (!launch.has(name) && (name === 'EXACT_BUN_LOADED' || name === 'EXACT_LAUNCH_OMIT')) refusals.push(`app.json's "env": ${name} is reserved for the build's internal setting list: rename the setting`);
   for (const name of launch) if (entries.some(entry => entry === name || entryName(entry) === name && entry.launch !== true)) refusals.push(`app.json's "env" names ${name} twice, once marked "launch": true: name it once`);
   const reads = [], parsed = new Map();
   for (const [file, source] of modules) {
@@ -498,7 +651,7 @@ export function inlineSettings(code, app, parse, env = process.env, { launches =
   }
   // Grants are the build's (LLP 1153.002 D3): over a marked name's const they would hold the build's value, which a
   // launch replaces. Keyed grants select by `const origin`.
-  const grants = grantsBinding(parsed.get('app.ts')?.body ?? []), dependencies = grants ? constsRead(parsed, grants, resolveImport) : null;
+  const dependencies = constsRead(parsed, resolveImport);
   for (const read of reads) {
     if (!launch.has(read.name) || !dependencies || !(dependencies.seen.get(read.file)?.has(read.id) || read.file === 'app.ts' && read.id === 'origin' && bare(dependencies.init)?.type === 'ObjectExpression')) continue;
     refusals.push(`${read.file}:${read.at}: grants read ${read.id}, and import.meta.env.${read.name} is one a launch may give ("launch": true in app.json), while grants are fixed at build: grant what a launch may name (net.fetch https:, net.fetch http:, or each origin it may give) without ${read.id}`);
@@ -758,18 +911,20 @@ export function boundSettings(executable, sha = null, ordinary = null) {
   return null;
 }
 
-/** A web build's settings and module/checker inputs: from the JS capture, or the paired native build. */
+/** A web build's settings, module/checker inputs, and resolved backend origin: from the JS capture, or the paired native build. */
 export function builtSettings(out) {
-  let record = {}, sourceInputs;
+  let record = {}, sourceInputs, backendOrigin = null;
   try { sourceInputs = JSON.parse(readFileSync(resolve(out,'.gen/typescript/__exact_inputs.json'),'utf8')); } catch { /* native receipt below */ }
+  try { backendOrigin = JSON.parse(readFileSync(resolve(out,'.gen/typescript/__exact_backend.json'),'utf8')).origin ?? null; } catch { /* native receipt below */ }
   try { record = JSON.parse(readFileSync(resolve(out, '.gen/typescript/__exact_env.json'), 'utf8')); } catch {
     try {
       const receipt = JSON.parse(readFileSync(resolve(out, 'app.module.json'), 'utf8'));
       record = receipt.env ?? {};
+      backendOrigin ??= receipt.backendOrigin ?? null;
       sourceInputs = JSON.parse(readFileSync(resolve(out,'app.sources.json'),'utf8'));
     } catch { /* no data module */ }
   }
-  return { ...(Object.keys(record).length ? { env: redactSettings(record) } : {}), ...(sourceInputs ? {sourceInputs} : {}) };
+  return { ...(Object.keys(record).length ? { env: redactSettings(record) } : {}), ...(sourceInputs ? {sourceInputs} : {}), backendOrigin };
 }
 
 /** What the agent's `logs` and the build say of each setting a build inlined: `import.meta.env.NAME (source)`,
@@ -806,9 +961,8 @@ const STAGE_ALIAS = {
 
 function resolveStageTarget(stage, candidate) {
   const inside = file => {
-    const rel = relative(stage, file);
-    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) return null;
-    if (rel.split(sep).includes('node_modules')) return null;
+    const rel = relativeWithin(stage, file);
+    if (!rel || rel.split(sep).includes('node_modules')) return null;
     try { return statSync(file).isFile() ? file : null; } catch { return null; }
   };
   const direct = inside(candidate);
@@ -838,6 +992,7 @@ function resolveStageTarget(stage, candidate) {
  * by `__exact_tsconfig.json`) so unrelated files inside mounted `typescript.sources`
  * folders do not pull in conflicting package declarations. */
 export function stagedSourceFiles(stage) {
+  stage = canonicalPath(stage);
   const mirrors = [], all = [], declarations = [];
   const walk = dir => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -895,4 +1050,260 @@ export function stagedSourceFiles(stage) {
   }
   const files = [...seen].filter(path => !basename(path).startsWith('__exact_') && path !== resolve(stage, 'app.js'));
   return { mirrors, files };
+}
+
+/** Captured-layout TypeScript import resolver for an app directory, matching
+ * `contract/cli/src/sources/data/script_paths.rs`: resolves `typescript.sources`
+ * mounts from `app.json` and `tsconfig.json` `paths` / `baseUrl` / `extends`. */
+export function appScriptPaths(rawApp) {
+  const app = canonicalPath(rawApp);
+  const mounts = new Map();
+  try {
+    const resolved = join(app, '.shells/app.json');
+    const file = statSync(resolved, { throwIfNoEntry: false })?.isFile() ? resolved : join(app, 'app.json');
+    const sources = JSON.parse(readFileSync(file, 'utf8'))?.typescript?.sources;
+    if (sources && typeof sources === 'object' && !Array.isArray(sources)) {
+      for (const [name, target] of Object.entries(sources)) {
+        if (typeof name !== 'string' || !name || name.startsWith('.') || /[/\\]/.test(name) || ['node_modules', 'target', 'dist'].includes(name) || typeof target !== 'string' || !target) continue;
+        try {
+          const dir = canonicalPath(resolve(app, target));
+          if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) mounts.set(name, dir);
+        } catch {}
+      }
+    }
+  } catch {}
+
+  const source = capturedPath => {
+    const rel = relative(app, capturedPath);
+    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('..' + sep)) return null;
+    const parts = rel.split(sep);
+    if (parts.some(p => p === 'node_modules' || p === 'target' || p === 'dist')) return null;
+    if (parts.slice(0, -1).some(p => p.startsWith('.'))) return null;
+    const mounted = mounts.get(parts[0]);
+    return mounted ? join(mounted, ...parts.slice(1)) : capturedPath;
+  };
+
+  const captured = diskPath => {
+    const norm = canonicalPath(diskPath);
+    for (const [name, dir] of mounts) {
+      const rel = relative(dir, norm);
+      if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
+        return rel ? join(app, name, rel) : join(app, name);
+      }
+    }
+    const rel = relative(app, norm);
+    if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
+      return rel ? join(app, rel) : app;
+    }
+    return null;
+  };
+
+  const readPackageJson = dir => {
+    const disk = source(join(dir, 'package.json'));
+    if (!disk || !statSync(disk, { throwIfNoEntry: false })?.isFile()) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(disk, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch { return null; }
+  };
+
+  const browserAlias = (hit, depth) => {
+    for (let dir = dirname(hit); withinPath(app, dir); dir = dirname(dir)) {
+      const manifest = readPackageJson(dir);
+      if (manifest) {
+        const browser = manifest.browser;
+        if (browser && typeof browser === 'object' && !Array.isArray(browser)) {
+          const key = './' + relative(dir, hit).replaceAll('\\', '/');
+          if (Object.hasOwn(browser, key)) {
+            if (browser[key] === false) return null;
+            if (typeof browser[key] === 'string') {
+              const next = resolve(dir, browser[key]);
+              if (next !== hit) return tsFile(next, depth + 1);
+            }
+          }
+        }
+        break;
+      }
+      if (dir === app) break;
+    }
+    return hit;
+  };
+
+  const tsFile = (capturedBase, depth = 0) => {
+    if (depth >= 6) return null;
+    const candidates = ['', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'].map(e => capturedBase + e);
+    for (const [from, to] of [['.js', ['.ts', '.tsx']], ['.jsx', ['.tsx']], ['.mjs', ['.mts']], ['.cjs', ['.cts']]]) {
+      if (capturedBase.endsWith(from)) {
+        const stem = capturedBase.slice(0, -from.length);
+        for (const ext of to) candidates.push(stem + ext);
+      }
+    }
+    for (const cand of candidates) {
+      const disk = source(cand);
+      if (disk && statSync(disk, { throwIfNoEntry: false })?.isFile()) return browserAlias(cand, depth);
+    }
+    const manifest = readPackageJson(capturedBase);
+    if (manifest) {
+      for (const field of ['browser', 'module', 'main']) {
+        if (typeof manifest[field] === 'string') {
+          const next = resolve(capturedBase, manifest[field]);
+          if (next !== capturedBase) {
+            const hit = tsFile(next, depth + 1);
+            if (hit) return hit;
+          }
+        }
+      }
+    }
+    for (const index of ['index.ts', 'index.tsx', 'index.mts', 'index.cts', 'index.js', 'index.jsx', 'index.mjs', 'index.cjs']) {
+      const cand = join(capturedBase, index);
+      const disk = source(cand);
+      if (disk && statSync(disk, { throwIfNoEntry: false })?.isFile()) return browserAlias(cand, depth);
+    }
+    return null;
+  };
+
+  const resolveImportTarget = (dir, value, wildcard, kind, depth) => {
+    if (depth >= 8) return null;
+    if (typeof value === 'string') {
+      const target = wildcard === null ? value : value.replace('*', wildcard);
+      if (target.startsWith('.')) return tsFile(resolve(dir, target));
+      return target && !target.startsWith('exact:') && !target.startsWith('node:') ? { package: target } : null;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const hit = resolveImportTarget(dir, item, wildcard, kind, depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (value && typeof value === 'object') {
+      for (const cond of ['browser', kind === 'require' ? 'require' : 'import', 'default']) {
+        if (Object.hasOwn(value, cond)) {
+          const hit = resolveImportTarget(dir, value[cond], wildcard, kind, depth + 1);
+          if (hit) return hit;
+        }
+      }
+    }
+    return null;
+  };
+
+  const packageImport = (capturedImporter, spec, kind) => {
+    if (!spec.startsWith('#')) return null;
+    for (let dir = dirname(capturedImporter); withinPath(app, dir); dir = dirname(dir)) {
+      const manifest = readPackageJson(dir);
+      if (manifest) {
+        const imports = manifest.imports;
+        if (!imports || typeof imports !== 'object' || Array.isArray(imports)) return null;
+        if (Object.hasOwn(imports, spec)) return resolveImportTarget(dir, imports[spec], null, kind, 0);
+        let best = null;
+        for (const [key, value] of Object.entries(imports)) {
+          if (key.split('*').length !== 2) continue;
+          const star = key.indexOf('*'), prefix = key.slice(0, star), suffix = key.slice(star + 1);
+          if (!spec.startsWith(prefix) || !spec.endsWith(suffix) || spec.length < prefix.length + suffix.length) continue;
+          if (!best || prefix.length > best.p || (prefix.length === best.p && key.length > best.k)) {
+            best = { p: prefix.length, k: key.length, value, w: spec.slice(prefix.length, spec.length - suffix.length) };
+          }
+        }
+        return best ? resolveImportTarget(dir, best.value, best.w, kind, 0) : null;
+      }
+      if (dir === app) break;
+    }
+    return null;
+  };
+
+  const readConfig = (capturedPath, chain) => {
+    if (chain.has(capturedPath)) return null;
+    const disk = source(capturedPath);
+    if (!disk || !statSync(disk, { throwIfNoEntry: false })?.isFile()) return null;
+    chain.add(capturedPath);
+    let json;
+    try { json = Bun.JSONC.parse(readFileSync(disk, 'utf8')); } catch { return null; }
+    if (!json || typeof json !== 'object' || Array.isArray(json)) return null;
+    const dir = dirname(disk);
+    let base = null, paths = null;
+    const parents = json.extends === undefined ? [] : Array.isArray(json.extends) ? json.extends : [json.extends];
+    for (const parent of parents) {
+      if (typeof parent !== 'string' || !parent.startsWith('.')) return null;
+      let target = captured(resolve(dir, parent));
+      if (!target) return null;
+      if (!statSync(source(target) ?? '', { throwIfNoEntry: false })?.isFile() && !target.endsWith('.json')) target += '.json';
+      const inherited = readConfig(target, chain);
+      if (!inherited) return null;
+      if (inherited.base) base = inherited.base;
+      if (inherited.paths) paths = inherited.paths;
+    }
+    const opts = json.compilerOptions ?? {};
+    if (opts && typeof opts === 'object' && !Array.isArray(opts)) {
+      if (typeof opts.baseUrl === 'string') {
+        const resolvedBase = resolve(dir, opts.baseUrl);
+        if (!captured(resolvedBase)) return null;
+        base = resolvedBase;
+      }
+      if (opts.paths && typeof opts.paths === 'object' && !Array.isArray(opts.paths)) {
+        paths = { dir, map: opts.paths };
+      }
+    }
+    chain.delete(capturedPath);
+    return { base, paths };
+  };
+
+  const aliasPaths = new Map();
+  let aliasBase = null;
+  const cfg = readConfig(join(app, 'tsconfig.json'), new Set());
+  if (cfg) {
+    let valid = true;
+    if (cfg.paths) {
+      const baseDir = cfg.base ?? cfg.paths.dir;
+      for (const [key, values] of Object.entries(cfg.paths.map)) {
+        if (key.split('*').length > 2 || !Array.isArray(values) || !values.length) { valid = false; break; }
+        const list = [];
+        for (const value of values) {
+          if (typeof value !== 'string' || isAbsolute(value) || value.split('*').length > 2) { valid = false; break; }
+          const hit = captured(resolve(baseDir, value));
+          if (!hit) { valid = false; break; }
+          list.push(relative(app, hit));
+        }
+        if (!valid) break;
+        if (cfg.base && !captured(resolve(cfg.base, key))) { valid = false; break; }
+        aliasPaths.set(key, list);
+      }
+    }
+    if (valid && cfg.base) aliasBase = captured(cfg.base);
+    if (!valid) { aliasPaths.clear(); aliasBase = null; }
+  }
+
+  const mapped = spec => {
+    let targets = aliasPaths.get(spec), wildcard = null;
+    if (!targets) {
+      let best = null;
+      for (const [key, list] of aliasPaths) {
+        const star = key.indexOf('*');
+        if (star < 0) continue;
+        const prefix = key.slice(0, star), suffix = key.slice(star + 1);
+        if (!spec.startsWith(prefix) || !spec.endsWith(suffix) || spec.length < prefix.length + suffix.length) continue;
+        if (!best || prefix.length > best.p || (prefix.length === best.p && key.length > best.k)) {
+          best = { p: prefix.length, k: key.length, list, w: spec.slice(prefix.length, spec.length - suffix.length) };
+        }
+      }
+      if (best) { targets = best.list; wildcard = best.w; }
+    }
+    if (targets) {
+      for (const target of targets) {
+        const hit = tsFile(resolve(app, wildcard === null ? target : target.replace('*', wildcard)));
+        if (hit) return hit;
+      }
+    }
+    return aliasBase ? tsFile(resolve(aliasBase, spec)) : null;
+  };
+
+  return {
+    app,
+    source,
+    tsFile,
+    resolve(capturedImporter, spec, kind = 'import') {
+      return spec.startsWith('.') ? tsFile(resolve(dirname(capturedImporter), spec))
+        : spec.startsWith('#') ? packageImport(capturedImporter, spec, kind)
+        : mapped(spec);
+    },
+  };
 }

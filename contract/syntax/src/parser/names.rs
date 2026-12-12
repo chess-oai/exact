@@ -288,16 +288,26 @@ impl Parser {
 
     /// The platform word [`Self::platform_attr_ahead`] saw, through its `=`.
     pub(super) fn platform_attr_name(&mut self) -> (String, Span) {
-        let span = self.peek().span;
+        let start = self.peek().span;
+        let mut end = start;
         let mut name = String::new();
         for _ in 0..3 {
-            match self.next().kind {
+            let tok = self.next();
+            end = tok.span;
+            match tok.kind {
                 TokenKind::Ident(w) => name.push_str(&w),
                 _ => name.push('.'),
             }
         }
         self.next();
-        (name, span)
+        debug_assert_eq!(start.line, end.line);
+        (
+            name,
+            Span {
+                end_col: end.end_col,
+                ..start
+            },
+        )
     }
 
     pub(super) fn field_name(&mut self) -> R<(String, Span)> {

@@ -32,6 +32,7 @@ impl DataSource for Desk {
     }
     fn answer(&mut self, _: &mut Store, name: &str, args: &[Value]) -> Result<Answer, DataError> {
         match name {
+            "sleep" => Ok(Answer::Later(Request::native(vec![]).due(50))),
             "later" => Ok(Answer::Later(Request::post_json(
                 "https://desk.example/",
                 "",
@@ -42,11 +43,14 @@ impl DataSource for Desk {
     fn parse(
         &mut self,
         _: &mut Store,
-        _: &str,
+        name: &str,
         _: &[Value],
         _: Outcome,
     ) -> Result<Answer, DataError> {
-        Ok(Answer::Now(Value::record(vec![Value::Number(0.0)])))
+        Ok(Answer::Now(match name {
+            "sleep" => Value::str("ready"),
+            _ => Value::record(vec![Value::Number(0.0)]),
+        }))
     }
 }
 
@@ -103,6 +107,44 @@ const TICKER: &str = r#"component App
   view
     text "x"
 "#;
+
+#[test]
+fn a_live_advance_releases_an_overdue_answer_timer_before_later_tasks() {
+    let mut r = boot(
+        r#"component App
+  resource sleeper = sleep() as shape string
+  state ticks = 0
+  action sample
+    ticks = 0
+  action tick
+    ticks = ticks + 1
+  task ticker mount
+    after(60, tick)
+  view
+    text "x"
+"#,
+    );
+    clock(&mut r, &[80.0]);
+    assert!(r.take_requests().is_empty());
+    r.act("sample", vec![]).unwrap();
+    assert_eq!(r.now_ms(), 80.0);
+    let advance = r.advance_until_request(50.0);
+    assert!(advance.error.is_none());
+    assert!(advance.stopped_on_request);
+    let request = r.take_requests().pop().expect("the answer's continuation");
+    assert_eq!(r.now_ms(), 80.0);
+    assert_eq!(number(&r, "ticks"), 0.0);
+    r.fulfill(
+        request.ticket,
+        Outcome::Failed {
+            kind: FailureKind::Network,
+            message: "fixture".into(),
+        },
+    )
+    .unwrap();
+    assert!(r.advance_until_request(60.0).error.is_none());
+    assert_eq!(number(&r, "ticks"), 1.0);
+}
 
 #[test]
 fn missed_beats_fire_once_observing_when_they_run() {

@@ -51,9 +51,15 @@ fn go_reporting<D: DataSource>(r: &mut Runner<D>, kind: &str) -> (Option<String>
     r.act("go", vec![Value::str(kind)]).unwrap();
     let mut reports = pump(r);
     let to = r.now_ms() + 1.;
-    r.advance_until_request(to);
-    reports.extend(pump(r));
-    (answer(r), reports)
+    for _ in 0..4096 {
+        let advance = r.advance_until_request(to);
+        assert!(advance.error.is_none(), "{:?}", advance.error);
+        reports.extend(pump(r));
+        if !advance.stopped_on_request {
+            return (answer(r), reports);
+        }
+    }
+    panic!("{kind}: timer turns did not finish");
 }
 
 fn answer<D: DataSource>(r: &Runner<D>) -> Option<String> {

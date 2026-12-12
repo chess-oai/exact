@@ -193,14 +193,14 @@ final class ShareInboxPingTests: XCTestCase {
         XCTAssertEqual(landed, 1)
         XCTAssertEqual(dropped, 2)
 
-        // A queued batch behind a pending entry invokes onDropped when cancelStage() runs.
+        // Waiting batches invoke onDropped when what waits is dropped (a reset).
         var blocked = Batch(ops: [], timers: false, motion: false, clock: nil, error: nil)
         blocked.sequence = 100
         var queued = Batch(ops: [], timers: false, motion: false, clock: nil, error: nil)
         queued.sequence = 101
         session.wait(PendingBatch(batch: blocked, landed: { landed += 10 }, dropped: { dropped += 10 }))
         session.wait(PendingBatch(batch: queued, landed: { landed += 100 }, dropped: { dropped += 100 }))
-        session.cancelStage()
+        session.dropWaiting()
         XCTAssertEqual(landed, 1)
         XCTAssertEqual(dropped, 112)
     }

@@ -167,8 +167,8 @@ package struct LineBreakPlan {
             count = TextEngine.fitSoftHyphen(start: start, count: suggest(room), room: room, boundaries: boundaries, source: source,
                                              typesetter: typesetter, length: length, retry: suggest)
         }
-        let adjusted = TextEngine.breakBeforeRoom(typesetter, source: source, start: start, count: count, room: room, boundaries: boundaries,
-                                                  hard: hardIndex < hardEnds.count ? hardEnds[hardIndex] : length)
+        let adjusted = TextEngine.breakBeforeRoom(typesetter, source: source, start: start, count: count, room: room, boundaries: boundaries[boundaryIndex...],
+                                                  hard: hardIndex < hardEnds.count ? hardEnds[hardIndex] : length, insets: insets)
         return TextEngine.fitCloneEnd(typesetter, source: source, text: text, start: start, count: adjusted, room: room,
                                       offerWidth: offerWidth, breakWord: breakWord, length: length, insets: insets, retry: suggest)
     }
@@ -263,44 +263,53 @@ package struct LineBreakPlan {
     /// there whatever fits; scored lines of which one would overflow are not
     /// taken.
     package func balance(_ limit: Double, length: Int, fontSize: CGFloat, justified: Bool, insets: LineInsets,
-                 line: (CFRange) -> CTLine, removed: (CTLine, CGFloat) -> CGFloat, next: (inout LineBreakPlan, Int, Double) -> Int,
+                 line: (CFRange, LineInsets) -> CTLine, removed: (CTLine, CGFloat) -> CGFloat,
+                 next: (inout LineBreakPlan, Int, Double, LineInsets) -> Int,
                  typesetter: CTTypesetter, source: NSAttributedString) -> (counts: [Int], widest: CGFloat)? {
         let until = hardEnds.first ?? length, ends = Set(chosen.boundaries)
-        func inset(_ start: Int) -> Double { Double(insets.at(start).width) }
+        func inset(_ start: Int, _ active: LineInsets) -> Double { Double(active.at(start).width) }
         // What the line of `count` from `start` takes of its `room`: Core
         // Text's own line, its rooms kerned in logical order, where a room
-        // kerned on a space hangs with the space.
-        func taken(_ start: Int, _ count: Int, _ room: Double) -> CGFloat {
+        // kerned on a space hangs with the space, minus any space-led start
+        // room moved onto the next line.
+        func taken(_ start: Int, _ count: Int, _ room: Double, _ active: LineInsets) -> CGFloat {
             let range = CFRangeMake(start, count)
             let own = TextEngine.inkedSoftHyphen(CTTypesetterCreateLine(typesetter, range), source: source, range: range)
-            let ce = insets.cloneEnd(endingAt: start + count, text: source.string as NSString, length: length)
-            return CGFloat(CTLineGetTypographicBounds(own, nil, nil, nil)) - removed(own, CGFloat(room)) + ce
+            let movedOut = active.movedSpaceStart(endingAt: start + count, from: start)?.room ?? 0
+            let ce = active.cloneEnd(endingAt: start + count, text: source.string as NSString, length: length)
+            return CGFloat(CTLineGetTypographicBounds(own, nil, nil, nil)) - removed(own, CGFloat(room)) - movedOut + ce
         }
         // The greedy lines' lengths at `limit`, with their widths' sum, or
         // nil for more than six or one that overflows its room.
-        func greedy(_ limit: Double) -> (counts: [Int], total: CGFloat)? {
-            var plan = self, start = 0, counts: [Int] = [], total: CGFloat = 0
+        func greedy(_ limit: Double) -> (counts: [Int], total: CGFloat, insets: LineInsets)? {
+            var plan = self, active = insets, start = 0, counts: [Int] = [], total: CGFloat = 0
             while start < until {
                 guard counts.count < TextEngine.balanceMaxLines else { return nil }
-                let room = limit - inset(start)
-                var count = next(&plan, start, room)
+                let room = limit - inset(start, active)
+                var count = next(&plan, start, room, active)
                 if count <= 0 { count = length - start }
-                let content = taken(start, count, room)
-                // A word wider than its room, or one broken inside (`break-word`, at an emergency hyphen too).
                 let end = start + count
+                active.moveSpaceStartIfNeeded(typesetter: typesetter, start: start, end: end, length: length, room: room, force: false)
+                let content = taken(start, count, room, active)
+                // A word wider than its room, or one broken inside (`break-word`, at an emergency hyphen too).
                 if content > CGFloat(room) + 1.0 / 64 || (end < until && !ends.contains(end)) { return nil }
-                total += content + CGFloat(inset(start))
+                total += content + CGFloat(inset(start, active))
                 counts.append(count); start = end
             }
-            return (counts, total)
+            return (counts, total, active)
         }
-        // Whether lines of these lengths each fit the box.
+        // Whether balanced lines of these lengths each fit the box (moving any
+        // space-led start room onto the line after a balanced break).
         func fit(_ counts: [Int]) -> Bool {
-            var start = 0
-            for count in counts {
-                let room = limit - inset(start)
-                if taken(start, count, room) > CGFloat(room) + 1.0 / 64 { return false }
-                start += count
+            var active = insets, start = 0
+            for (index, count) in counts.enumerated() {
+                let end = start + count
+                let room = limit - inset(start, active)
+                if index + 1 < counts.count {
+                    active.moveSpaceStartIfNeeded(typesetter: typesetter, start: start, end: end, length: length, room: room, force: true)
+                }
+                if taken(start, count, room, active) > CGFloat(room) + 1.0 / 64 { return false }
+                start = end
             }
             return true
         }
@@ -311,7 +320,7 @@ package struct LineBreakPlan {
         // leaves out.
         var widest: CGFloat = 0, start = 0
         for count in lines.counts {
-            let drawn = line(CFRangeMake(start, count)), indent = CGFloat(inset(start))
+            let drawn = line(CFRangeMake(start, count), lines.insets), indent = CGFloat(inset(start, lines.insets))
             widest = max(widest, CGFloat(CTLineGetTypographicBounds(drawn, nil, nil, nil)) - removed(drawn, CGFloat(limit) - indent) + indent)
             start += count
         }
@@ -322,7 +331,7 @@ package struct LineBreakPlan {
         guard hardEnds.isEmpty,
               let room = TextEngine.balancedLimit(limit, count: lines.counts.count, total: Double(lines.total), fits: {
                   greedy($0).map { $0.counts.count <= lines.counts.count } ?? false
-              }), let narrow = greedy(room) else { return nil }
+              }), let narrow = greedy(room), fit(narrow.counts) else { return nil }
         return (narrow.counts, widest)
     }
 
@@ -413,9 +422,9 @@ extension TextEngine {
         return { i in
             assert(i >= 0 && i < text.length)
             if i == 0, insets.textIndent != 0 { return true }
-            if insets.edgeStarts[i] != nil { return true }
+            if insets.startRoom(at: i) != 0 { return true }
             let room = source.attribute(.exactEdgeRoom, at: i, effectiveRange: nil) as? CGFloat ?? 0
-            if room - (insets.edgeStarts[i + 1] ?? 0) != 0 { return true }
+            if room - insets.startRoom(at: i + 1) != 0 { return true }
             return insets.cloneStart(at: i) != 0 || insets.cloneEnd(endingAt: i + 1, text: text, length: text.length) != 0
         }
     }
@@ -676,7 +685,8 @@ extension TextEngine {
             let range = value.rangeOfComposedCharacterSequence(at: start)
             start = NSMaxRange(range)
             let first = value.character(at: range.location)
-            let indent = (range.location == 0 ? spec.firstLineIndent : (insets.edgeStarts[range.location] ?? 0))
+            let indent = (range.location == 0 ? spec.firstLineIndent
+                          : (insets.edgeStarts[range.location] ?? 0) + (insets.spaceEdgeStarts[range.location]?.room ?? 0))
                 + insets.headInset(at: range.location)
             if forcedBreak(first) {
                 // No advance, and no break before it (UAX #14 LB6): it starts
@@ -687,7 +697,7 @@ extension TextEngine {
                 // so only the boxes that go on clone their end.
                 let empty = range.location == 0 || forcedBreak(value.character(at: range.location - 1))
                 let room = source.attribute(.exactEdgeRoom, at: range.location, effectiveRange: nil) as? CGFloat ?? 0
-                let end = max(0, room - (insets.edgeStarts[NSMaxRange(range)] ?? 0)) + insets.cloneEnd(afterBreak: range, length: value.length)
+                let end = max(0, room - insets.startRoom(at: NSMaxRange(range))) + insets.cloneEnd(afterBreak: range, length: value.length)
                 widest = max(widest, end + (empty ? insets.cloneStart(at: range.location) + indent : 0))
                 continue
             }
@@ -700,7 +710,7 @@ extension TextEngine {
                 // do not: its run's end room counts, and the next run's start room
                 // goes to the next line unless LB6 forbids breaking before a forced break.
                 let room = source.attribute(.exactEdgeRoom, at: range.location, effectiveRange: nil) as? CGFloat ?? 0
-                let leaves = nextIsBreak ? 0 : (insets.edgeStarts[start] ?? 0)
+                let leaves = nextIsBreak ? 0 : insets.startRoom(at: start)
                 widest = max(widest, max(0, room - leaves) + extra)
                 continue
             }

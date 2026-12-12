@@ -10,7 +10,7 @@ use exact_markdown as md;
 use md::{Range, Styled};
 
 use crate::projection::Projection;
-use crate::text::{self, clean, splice, utf16, utf8, Map, Rep};
+use crate::text::{self, clean, splice, trimmed, utf16, utf8, Map, Rep};
 
 /// A host input event, by its `beforeinput` input type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,7 +111,7 @@ pub struct Facts {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Format {
+pub(crate) enum Format {
     // In name order: the order pending markers nest.
     Bold,
     Code,
@@ -132,7 +132,7 @@ impl Format {
         })
     }
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Bold => "bold",
             Self::Code => "code",
@@ -193,19 +193,18 @@ struct Edit16 {
 
 /// One editor: its source, selection, pending formats and history.
 pub struct Editor {
-    source: Vec<u16>,
-    utf8: String,
+    pub(crate) source: Vec<u16>,
+    pub(crate) markdown: bool,
+    pub(crate) utf8: String,
     pub(crate) styled: Styled,
     pub(crate) proj: Projection,
     /// The field's atom kinds and the app's faces (LLP 1045.000 D2).
     atoms: md::Atoms,
-    sel: (u32, u32),
-    /// A caret deliberately after an inline closer.
-    sticky: Option<u32>,
+    pub(crate) sel: (u32, u32),
     /// Formats toggled on or off at a caret, for the next insertion.
-    pending: [Option<bool>; 4],
+    pub(crate) pending: [Option<bool>; 4],
     /// Emphasis closers before whitespace typed at their inner edge.
-    continuation: Option<(u32, u32)>,
+    pub(crate) continuation: Option<(u32, u32)>,
     undo: Vec<Snapshot>,
     undo_units: usize,
     redo: Vec<Snapshot>,
@@ -227,14 +226,23 @@ impl Default for Editor {
 impl Editor {
     /// An empty editor.
     pub fn new() -> Self {
+        Self::with_markdown(true)
+    }
+
+    /// An empty editor with literal text and inline atoms.
+    pub fn plain_atoms() -> Self {
+        Self::with_markdown(false)
+    }
+
+    fn with_markdown(markdown: bool) -> Self {
         let mut editor = Self {
+            markdown,
             source: Vec::new(),
             utf8: String::new(),
             styled: Styled::default(),
             proj: Projection::default(),
             atoms: md::Atoms::default(),
             sel: (0, 0),
-            sticky: None,
             pending: [None; 4],
             continuation: None,
             undo: Vec::new(),
@@ -255,47 +263,13 @@ impl Editor {
         self.source = clean(text);
         self.forget();
         self.restyle();
-        let end = self.len();
+        let end = self.canonical_caret(self.len());
         self.sel = (end, end);
     }
 
     /// The Markdown source.
     pub fn source(&self) -> &[u16] {
         &self.source
-    }
-
-    /// The selection, in source code units, start before end.
-    pub fn selection(&self) -> (u32, u32) {
-        self.sel
-    }
-
-    /// The source with every hidden code unit removed and each atom as its
-    /// label: what a person reads.
-    pub fn visible_text(&self) -> String {
-        // Hidden clusters drop out; each atom is its label. Neither overlaps
-        // the other, and both are sorted.
-        let mut skips: Vec<(u32, u32, Option<&str>)> = self
-            .proj
-            .clusters
-            .iter()
-            .map(|&(a, b)| (a, b, None))
-            .collect();
-        skips.extend(
-            self.styled
-                .atoms
-                .iter()
-                .map(|a| (a.range.start, a.range.end, Some(a.label.as_str()))),
-        );
-        skips.sort_by_key(|k| k.0);
-        let mut out = String::new();
-        let mut at = 0;
-        for (a, b, label) in skips {
-            out.push_str(&utf8(&self.source[at as usize..a as usize]));
-            out.push_str(label.unwrap_or(""));
-            at = b;
-        }
-        out.push_str(&utf8(&self.source[at as usize..]));
-        out
     }
 
     /// The atoms the styler recognized, in source order.
@@ -349,19 +323,21 @@ impl Editor {
 
     /// A field's declared kinds and the app's faces changed (`atoms`,
     /// `atomFaces`, LLP 1045.000 D2): restyle. The source and its history
-    /// stay; a selection now inside an atom moves by the caret and range rules.
+    /// stay; a caret already on a valid side of hidden syntax stays there,
+    /// while a selection now in an invalid place moves at once.
     pub fn set_atoms(&mut self, atoms: md::Atoms) -> Change {
         if atoms == self.atoms {
             return Change::default();
         }
         self.atoms = atoms;
         self.restyle();
-        let (s, e) = self.sel;
-        let sel = if s == e {
-            (self.snap(s), self.snap(s))
-        } else {
-            self.proj.outward((s, e))
-        };
+        if self
+            .continuation
+            .is_some_and(|c| self.emphasis_closers(c.0) != Some(c))
+        {
+            self.continuation = None;
+        }
+        let sel = self.keep_selection(self.sel);
         let place = sel != self.sel;
         self.sel = sel;
         Change {
@@ -372,7 +348,11 @@ impl Editor {
 
     /// The plain text of the source's `from..to`, each atom its label (⌘⇧C).
     pub fn plain(&self, from: u32, to: u32) -> String {
-        md::plain_range(&self.utf8, Range::new(from, to), &self.atoms)
+        if self.markdown {
+            md::plain_range(&self.utf8, Range::new(from, to), &self.atoms)
+        } else {
+            self.plain_atom_labels(self.clamp((from, to)))
+        }
     }
 
     /// An input method begins composing (LLP 1045.000 D5): over a range that
@@ -391,25 +371,14 @@ impl Editor {
         }
     }
 
-    /// Which side of hidden syntax a caret at `p` is drawn on: true for after.
-    pub fn draws_after(&self, p: u32) -> bool {
-        let c = self.proj.cluster(p);
-        c.0 != c.1 && p == c.1
-    }
-
-    fn pending(&self) -> impl Iterator<Item = (Format, bool)> + '_ {
+    pub(crate) fn pending(&self) -> impl Iterator<Item = (Format, bool)> + '_ {
         FORMATS
             .into_iter()
             .filter_map(|f| self.pending[f as usize].map(|on| (f, on)))
     }
 
-    fn len(&self) -> u32 {
+    pub(crate) fn len(&self) -> u32 {
         self.source.len() as u32
-    }
-
-    fn clamp(&self, (a, b): (u32, u32)) -> (u32, u32) {
-        let len = self.len();
-        (a.min(b).min(len), a.max(b).min(len))
     }
 
     fn forget(&mut self) {
@@ -418,18 +387,17 @@ impl Editor {
         self.redo.clear();
         self.pending = [None; 4];
         self.continuation = None;
-        self.sticky = None;
         self.last = None;
     }
 
     fn restyle(&mut self) {
         self.utf8 = utf8(&self.source);
-        self.styled = md::style_with(&self.utf8, None, &self.atoms);
+        self.styled = if self.markdown {
+            md::style_with(&self.utf8, None, &self.atoms)
+        } else {
+            md::style_atoms(&self.utf8, &self.atoms)
+        };
         self.proj = Projection::new(&self.source, &self.styled);
-    }
-
-    fn snap(&self, p: u32) -> u32 {
-        self.proj.canonical(p)
     }
     /// Replace the changed middle and clear undo (LLP 1045 D1).
     pub fn set_value(&mut self, text: &[u16]) -> Change {
@@ -441,26 +409,10 @@ impl Editor {
         if text == self.source {
             return Change::default();
         }
-        let old = &self.source;
-        let (mut a, mut z) = (0, 0);
-        while a < old.len() && a < text.len() && old[a] == text[a] {
-            a += 1;
-        }
-        while z < old.len() - a
-            && z < text.len() - a
-            && old[old.len() - 1 - z] == text[text.len() - 1 - z]
-        {
-            z += 1;
-        }
-        if a > 0 && text::high(old[a - 1]) {
-            a -= 1;
-        }
-        if z > 0 && text::low(old[old.len() - z]) {
-            z -= 1;
-        }
+        let (a, z) = text::diff_edges(&self.source, &text);
         let (a, end, inserted) = (
             a as i64,
-            (old.len() - z) as i64,
+            (self.source.len() - z) as i64,
             (text.len() - z) as i64 - a as i64,
         );
         let carry = |p: u32| {
@@ -479,34 +431,9 @@ impl Editor {
         self.source = text;
         self.forget();
         self.restyle();
-        let (s, e) = self.clamp((s, e));
-        self.sel = if s == e {
-            (self.snap(s), self.snap(s))
-        } else {
-            (s, e)
-        };
+        self.sel = self.keep_selection((s, e));
         Change {
             source: true,
-            place: true,
-        }
-    }
-
-    /// The app's `setSelectionRange`, in source code units. A caret in hidden
-    /// syntax moves to the visible edge the platform can draw it at
-    /// (LLP 1045 D6); a range is kept as given, but for an end inside an
-    /// atom, which goes to the atom's outer edge (LLP 1045.000 D5).
-    pub fn set_selection(&mut self, from: u32, to: u32) -> Change {
-        let (from, to) = self.clamp((from, to));
-        self.pending = [None; 4];
-        self.continuation = None;
-        self.sticky = None;
-        self.sel = if from == to {
-            (self.snap(from), self.snap(from))
-        } else {
-            self.proj.outward((from, to))
-        };
-        Change {
-            source: false,
             place: true,
         }
     }
@@ -543,23 +470,19 @@ impl Editor {
             SelectionMode::End => (after, after),
         };
         let (result, _) = splice(&self.source, &[(from, to, text)]);
-        let change = self.commit(result, sel, false, Kind::Edit);
+        let change = self.commit(result, sel, Kind::Edit);
         self.pending = [None; 4];
         self.continuation = None;
-        let (s, e) = self.sel;
-        if s == e {
-            self.sel = (self.snap(s), self.snap(s));
-        }
         change
     }
 
     /// Move a dragged range to `at`, all in the original source coordinates.
-    /// The platform supplies the dropped text; deletion and insertion share
-    /// one undo step and the same hidden-syntax cleanup.
+    /// Deletion and insertion share one undo step. A plain move keeps the
+    /// source even when the platform's drag payload omits a pill.
     pub fn move_text(&mut self, from: u32, to: u32, at: u32, text: &[u16], now: f64) -> Change {
         self.now = now;
         let (from, to) = self.proj.outward(self.clamp((from, to)));
-        let at = self.snap(at.min(self.len()));
+        let at = self.canonical_caret(at);
         if (from..=to).contains(&at) {
             return Change::default();
         }
@@ -577,70 +500,17 @@ impl Editor {
         let mut moved = Self {
             source: removed.result,
             atoms: self.atoms.clone(),
-            ..Self::new()
+            ..Self::with_markdown(self.markdown)
         };
         moved.restyle();
         moved.set_selection(at, at);
         let (at, _) = moved.selection();
-        moved.insert(&clean(text), at, at);
-        self.commit(moved.source, moved.sel, moved.sticky.is_some(), Kind::Edit)
-    }
-
-    /// Select everything.
-    pub fn select_all(&mut self) -> Change {
-        self.sel = (0, self.len());
-        self.pending = [None; 4];
-        self.continuation = None;
-        self.sticky = None;
-        Change {
-            source: false,
-            place: true,
-        }
-    }
-
-    /// The platform selection moved to `from..to`. `placed` is the selection
-    /// the host last put there itself, whose echo changes nothing.
-    pub fn select(&mut self, from: u32, to: u32, placed: Option<(u32, u32)>) -> Selected {
-        let (from, to) = self.clamp((from, to));
-        let proj = &self.proj;
-        if let Some(p) = placed {
-            let p = self.clamp(p);
-            if p == (from, to)
-                || (proj.visible(p.0) == proj.visible(from)
-                    && proj.visible(p.1) == proj.visible(to))
-            {
-                return Selected::Ignore;
-            }
-        }
-        let moved = proj.visible(from) != proj.visible(self.sel.0)
-            || to != from
-            || self.sel.1 != self.sel.0;
-        if moved {
-            self.pending = [None; 4];
-            self.continuation = None;
-            self.sticky = None;
-        }
-        if from == to {
-            if self
-                .sticky
-                .is_some_and(|s| proj.visible(s) == proj.visible(from))
-            {
-                return Selected::Emit;
-            }
-            let c = proj.canonical(from);
-            self.sel = (c, c);
-            if c != from {
-                return Selected::Place;
-            }
+        if self.markdown {
+            moved.insert(&clean(text), at, at);
         } else {
-            let inside = |p: u32| Some(proj.cluster(p)).filter(|c| c.0 < p && p < c.1);
-            let (a, b) = proj.outward((from, to));
-            self.sel = (inside(a).map_or(a, |c| c.0), inside(b).map_or(b, |c| c.1));
-            if self.sel != (from, to) && (a, b) != (from, to) {
-                return Selected::Place;
-            }
+            moved.insert(&self.source[from as usize..to as usize], at, at);
         }
-        Selected::Emit
+        self.commit(moved.source, moved.sel, Kind::Edit)
     }
 
     /// A `beforeinput` event. `data` is its text; `target` its first target
@@ -665,16 +535,7 @@ impl Editor {
             _ => {}
         }
         let (mut from, mut to) = self.sel;
-        let deleting = matches!(
-            input,
-            Input::Backward
-                | Input::Forward
-                | Input::OtherBackward
-                | Input::OtherForward
-                | Input::WordBackward
-                | Input::WordForward
-        );
-        let collapsed = matches!(input, Input::Backward | Input::Forward) && from == to;
+        let collapsed_step = matches!(input, Input::Backward | Input::Forward) && from == to;
         if matches!(input, Input::WordBackward | Input::WordForward) && from == to {
             if let Some(range) = self.word_atom(from, input == Input::WordBackward) {
                 let parts = self.proj.visible_parts(range.0, range.1);
@@ -682,30 +543,34 @@ impl Editor {
                 return handled(self.commit_reps(reps, range.0, true, Kind::Delete));
             }
         }
-        if let Some(t) = target.filter(|_| !collapsed && (deleting || input == Input::Replacement))
-        {
-            // A platform range ending inside an atom takes it whole.
-            (from, to) = self.proj.outward(self.clamp(t));
+        let mut targeted = false;
+        if let Some(t) = target.filter(|_| !collapsed_step) {
+            let range = self.target_range(t);
+            targeted = range != self.sel;
+            (from, to) = range;
+            if targeted {
+                self.pending = [None; 4];
+                self.continuation = None;
+            }
         }
         match input {
             Input::Paragraph => handled(self.newline(from, to)),
             Input::Text | Input::Replacement | Input::Paste => {
                 let data = clean(data);
-                let p = self.sticky.unwrap_or(from);
-                let c = self.proj.cluster(p);
+                let c = self.proj.cluster(from);
                 // Beside an atom the editor types, so no text lands in it.
-                let quiet = self.continuation.is_none()
+                let quiet = !targeted
+                    && self.continuation.is_none()
                     && self.pending().next().is_none()
                     && from == to
                     && c.0 == c.1
                     && !data.contains(&10)
-                    && self.proj.atom_ending(p).is_none()
-                    && self.proj.atom_starting(p).is_none();
+                    && self.proj.atom_ending(from).is_none()
+                    && self.proj.atom_starting(from).is_none();
                 if quiet && input == Input::Text {
                     return Outcome::Native;
                 }
-                let (a, b) = if p == from { (from, to) } else { (p, p) };
-                handled(self.insert(&data, a, b))
+                handled(self.insert(&data, from, to))
             }
             _ => {
                 let backward = matches!(
@@ -756,10 +621,41 @@ impl Editor {
         let (from, to) = self.clamp((from, to));
         let text = clean(text);
         if text == self.source[from as usize..to as usize] {
-            if let Some(s) = sel {
-                self.sel = self.clamp(s);
+            let Some(s) = sel else {
+                let cur = self.keep_selection(self.sel);
+                let place = cur != self.sel;
+                self.sel = cur;
+                return Change {
+                    source: false,
+                    place,
+                };
+            };
+            let s = self.clamp(s);
+            let same_caret = s.0 == s.1
+                && self.sel.0 == self.sel.1
+                && self.proj.visible(s.0) == self.proj.visible(self.sel.0);
+            if same_caret {
+                let cur = self.keep_caret(self.sel.0);
+                let place = !self.is_legal_caret(s.0) || cur != self.sel.0;
+                self.sel = (cur, cur);
+                return Change {
+                    source: false,
+                    place,
+                };
             }
-            return Change::default();
+            self.pending = [None; 4];
+            self.continuation = None;
+            let next = if s.0 == s.1 {
+                let c = self.canonical_caret(s.0);
+                (c, c)
+            } else {
+                self.proj.outward(s)
+            };
+            self.sel = next;
+            return Change {
+                source: false,
+                place: next != s,
+            };
         }
         // Composition leaves marked text native. Once committed, an insertion
         // at the waiting caret uses the same continuation as keyed text.
@@ -779,21 +675,24 @@ impl Editor {
         }
         self.continuation = None;
         self.push_undo(Kind::Typing);
-        let before = std::mem::take(&mut self.proj);
+        let (pre, suf) = text::diff_edges(&self.source[from as usize..to as usize], &text);
+        let (ins_a, ins_b) = (pre as u32, (text.len() - suf) as u32);
         self.source.splice(from as usize..to as usize, text);
         self.restyle();
-        self.sel = self.clamp(sel.unwrap_or(self.sel));
-        let p = self.sel.0;
-        if self.sel.0 == self.sel.1 {
+        let raw = self.clamp(sel.unwrap_or(self.sel));
+        self.sel = if raw.0 == raw.1 {
+            let p = raw.0;
             // Typing a closer (a Markdown shortcut) leaves the caret outside it.
-            if p > 0 && self.proj.is_hidden(p - 1) && !before.is_hidden(p - 1) {
-                self.sticky = Some(p);
-            } else {
-                self.sticky = None;
-                let c = self.snap(p);
-                self.sel = (c, c);
-            }
-        }
+            let closed = ins_b > ins_a
+                && p == from + ins_b
+                && p > 0
+                && self.proj.is_hidden(p - 1)
+                && self.is_legal_caret(p);
+            let c = if closed { p } else { self.canonical_caret(p) };
+            (c, c)
+        } else {
+            self.proj.outward(raw)
+        };
         Change {
             source: true,
             place: true,
@@ -810,6 +709,9 @@ impl Editor {
             "undo" => return self.undo(),
             "redo" => return self.redo(),
             _ => {}
+        }
+        if !self.markdown {
+            return Change::default();
         }
         if let Some(format) = Format::named(name).filter(|_| from == to) {
             if self.continuation.is_some() {
@@ -842,7 +744,7 @@ impl Editor {
             return Change::default();
         };
         let sim = self.simulate(&edit.reps, false);
-        let change = self.commit(sim.result, edit.sel, false, Kind::Edit);
+        let change = self.commit(sim.result, edit.sel, Kind::Edit);
         self.sel = self.proj.settle(self.sel);
         change
     }
@@ -854,7 +756,7 @@ impl Editor {
             return Change::default();
         };
         let (result, _) = splice(&self.source, &edit.reps);
-        self.commit(result, self.sel, false, Kind::Edit)
+        self.commit(result, self.sel, Kind::Edit)
     }
 
     /// Remove the selection's visible text, after a host copied it.
@@ -865,64 +767,6 @@ impl Editor {
             return Change::default();
         }
         self.remove(from, to, true, None)
-    }
-
-    /// The source a copy of the selection takes: whole syntax at its edges.
-    pub fn copy_range(&self) -> Option<(u32, u32)> {
-        let (mut a, mut b) = self.sel;
-        if a == b {
-            return None;
-        }
-        let ca = self.proj.cluster(a);
-        if ca.1 == a {
-            a = ca.0;
-        }
-        let cb = self.proj.cluster(b);
-        if cb.0 == b {
-            b = cb.1;
-        }
-        Some((a, b))
-    }
-
-    /// The selection's formats for a toolbar, pending formats applied.
-    pub fn facts(&self) -> Facts {
-        let sel = self.continuation.map_or(self.sel, |(a, _)| (a, a));
-        let s = md::selection(&self.utf8, Range::new(sel.0, sel.1));
-        let mut formats: Vec<&str> = s.formats.split_whitespace().collect();
-        for (format, on) in self.pending() {
-            formats.retain(|f| *f != format.name());
-            if on {
-                formats.push(format.name());
-            }
-        }
-        let mut facts = Facts {
-            formats: formats.join(" "),
-            mixed: s.mixed,
-            link: s.link,
-            unavailable: s.unavailable,
-            atom: String::new(),
-        };
-        // Exactly one atom: its source, its destination as a link's (one
-        // link, so not mixed, as `wire::selection_with` reports it), and no
-        // `link` command over it (LLP 1045.000 D3, D5).
-        if let Some(atom) = self
-            .proj
-            .one_atom(self.sel.0, self.sel.1)
-            .and_then(|(a, _)| self.styled.atoms.iter().find(|x| x.range.start == a))
-        {
-            facts.atom.clone_from(&atom.source);
-            if !atom.href.is_empty() {
-                facts.link.clone_from(&atom.href);
-                facts.mixed = false;
-            }
-            if !facts.unavailable.split(' ').any(|c| c == "link") {
-                if !facts.unavailable.is_empty() {
-                    facts.unavailable.push(' ');
-                }
-                facts.unavailable.push_str("link");
-            }
-        }
-        facts
     }
 
     /// Undo one step.
@@ -962,10 +806,7 @@ impl Editor {
         self.pending = [None; 4];
         self.continuation = None;
         self.restyle();
-        self.sel = self.clamp(to.sel);
-        // Undo keeps the edit's chosen side of hidden markers.
-        self.sticky =
-            (self.sel.0 == self.sel.1 && self.snap(self.sel.0) != self.sel.0).then_some(self.sel.0);
+        self.sel = self.keep_selection(to.sel);
         Change {
             source: true,
             place: true,
@@ -998,16 +839,15 @@ impl Editor {
         self.last_at = self.now;
     }
 
-    fn commit(&mut self, result: Vec<u16>, sel: (u32, u32), sticky: bool, kind: Kind) -> Change {
+    fn commit(&mut self, result: Vec<u16>, sel: (u32, u32), kind: Kind) -> Change {
         let changed = result != self.source;
         if changed {
             self.push_undo(kind);
             self.source = result;
             self.restyle();
         }
-        self.sel = self.clamp(sel);
+        self.sel = self.keep_selection(sel);
         self.continuation = None;
-        self.sticky = sticky.then_some(self.sel.0);
         Change {
             source: changed,
             place: true,
@@ -1017,7 +857,7 @@ impl Editor {
     fn commit_reps(&mut self, reps: Vec<Rep>, caret: u32, cleanup: bool, kind: Kind) -> Change {
         let sim = self.simulate(&reps, cleanup);
         let c = sim.caret(caret);
-        self.commit(sim.result, (c, c), false, kind)
+        self.commit(sim.result, (c, c), kind)
     }
 
     /// Remove emptied inline pairs before reparsing, then hidden syntax exposed
@@ -1102,6 +942,9 @@ impl Editor {
 
     /// A shared edit command against the current source.
     fn edit(&self, name: &str, argument: &str, (a, b): (u32, u32)) -> Option<Edit16> {
+        if !self.markdown {
+            return None;
+        }
         let command = md::wire::command(name, argument)?;
         let range = Range::new(a, b);
         if md::selection(&self.utf8, range)
@@ -1144,11 +987,12 @@ impl Editor {
             .collect();
         let (result, map) = splice(&with_label, &reps);
         let end = map.caret(range.end);
-        self.commit(result, (end, end), false, Kind::Edit)
+        self.commit(result, (end, end), Kind::Edit)
     }
 
     fn insert(&mut self, text: &[u16], from: u32, to: u32) -> Change {
         if from != to {
+            self.pending = [None; 4];
             return self.replace_visible(from, to, text);
         }
         if self.pending().next().is_some() {
@@ -1160,7 +1004,7 @@ impl Editor {
         let c = self
             .emphasis_closers(from)
             .unwrap_or(self.proj.cluster(from));
-        // (replacements, caret, sticky), best first.
+        // (replacements, caret, outside), best first.
         let mut candidates: Vec<(Vec<Rep>, u32, bool)> =
             vec![(vec![(from, from, text.to_vec())], from, false)];
         let core = trimmed(text);
@@ -1177,14 +1021,14 @@ impl Editor {
         if c.0 < from {
             candidates.push((vec![(c.0, c.0, text.to_vec())], c.0, false));
         }
-        for (reps, caret, sticky) in &candidates {
+        for (reps, caret, outside) in &candidates {
             let sim = self.simulate(reps, true);
             if sim.orphans == 0 {
                 let caret = sim.caret(*caret);
                 let continued =
-                    (*sticky && core < text.len() && self.emphasis_closers(c.0) == Some(c))
+                    (*outside && core < text.len() && self.emphasis_closers(c.0) == Some(c))
                         .then(|| (sim.caret(c.0), c.1 - c.0));
-                let change = self.commit(sim.result, (caret, caret), *sticky, Kind::Typing);
+                let change = self.commit(sim.result, (caret, caret), Kind::Typing);
                 if let Some((a, len)) = continued {
                     self.continuation = Some((a, a + len));
                 }
@@ -1194,7 +1038,7 @@ impl Editor {
         // No clean placement: as typed, its syntax showing until it completes.
         let sim = self.simulate(&candidates[0].0, false);
         let caret = sim.caret(from);
-        self.commit(sim.result, (caret, caret), false, Kind::Typing)
+        self.commit(sim.result, (caret, caret), Kind::Typing)
     }
 
     fn emphasis_closers(&self, a: u32) -> Option<(u32, u32)> {
@@ -1217,7 +1061,7 @@ impl Editor {
         if core == 0 {
             let sim = self.simulate(&[(p, p, text.to_vec())], true);
             let caret = sim.caret(p);
-            let change = self.commit(sim.result, (caret, caret), true, Kind::Typing);
+            let change = self.commit(sim.result, (caret, caret), Kind::Typing);
             self.continuation = (line == text.len()).then_some((a, b));
             return Some(change);
         }
@@ -1252,7 +1096,7 @@ impl Editor {
         }
         let trailing = core < text.len();
         let caret = if trailing { sim.caret(p) } else { end };
-        let change = self.commit(sim.result, (caret, caret), trailing, Kind::Typing);
+        let change = self.commit(sim.result, (caret, caret), Kind::Typing);
         if trailing && line == text.len() {
             self.continuation = Some((end, end + b - a));
         }
@@ -1260,7 +1104,7 @@ impl Editor {
     }
 
     fn insert_pending(&mut self, text: &[u16], p: u32) -> Change {
-        let (mut open, mut close, mut place, mut stick) = (Vec::new(), Vec::new(), p, false);
+        let (mut open, mut close, mut place) = (Vec::new(), Vec::new(), p);
         let (mut before, mut after) = (Vec::new(), Vec::new());
         let pending: Vec<_> = self.pending().collect();
         let emphasis = pending.iter().any(|(f, on)| *on && *f != Format::Code);
@@ -1274,7 +1118,7 @@ impl Editor {
             let at = if closer { self.proj.cluster(p).1 } else { p };
             let sim = self.simulate(&[(at, at, text.to_vec())], !closer);
             let caret = sim.caret(at);
-            return self.commit(sim.result, (caret, caret), true, Kind::Typing);
+            return self.commit(sim.result, (caret, caret), Kind::Typing);
         }
         let leading = if emphasis {
             utf8(&text[..core])
@@ -1298,7 +1142,6 @@ impl Editor {
             let c = self.proj.cluster(p);
             if c.1 > c.0 && c.0 == p && self.source[c.0 as usize..c.1 as usize].starts_with(m) {
                 place = c.1;
-                stick = true;
             } else if let Some(edit) = self.edit(format.name(), "", (p, p)) {
                 match edit.reps.as_slice() {
                     [(oa, ob, _), (ca, cb, _)] if (*ob..=*ca).contains(&p) => {
@@ -1345,12 +1188,7 @@ impl Editor {
             .caret(place)
             .saturating_sub((text.len() - core + close.len()) as u32);
         let caret = if trailing { sim.caret(place) } else { end };
-        let change = self.commit(
-            sim.result,
-            (caret, caret),
-            trailing || stick && open.is_empty(),
-            Kind::Typing,
-        );
+        let change = self.commit(sim.result, (caret, caret), Kind::Typing);
         let range = (end, end + close.len() as u32);
         if trailing && self.emphasis_closers(range.0) == Some(range) {
             self.continuation = Some(range);
@@ -1364,11 +1202,11 @@ impl Editor {
         // hidden constructs attached to a completely new document.
         if from == 0 && to == self.len() {
             let caret = text.len() as u32;
-            return self.commit(text.to_vec(), (caret, caret), false, Kind::Edit);
+            return self.commit(text.to_vec(), (caret, caret), Kind::Edit);
         }
         let parts = self.proj.visible_parts(from, to);
         let Some(&(first, _)) = parts.first() else {
-            let at = self.snap(from);
+            let at = self.canonical_caret(from);
             return self.commit_reps(vec![(at, at, text.to_vec())], at, true, Kind::Edit);
         };
         let mut reps: Vec<Rep> = parts.iter().map(|&(a, b)| (a, b, Vec::new())).collect();
@@ -1467,6 +1305,9 @@ impl Editor {
     /// Return: continue or end a list or quote. At a caret before hidden
     /// closers, try after them too, and keep whichever leaves no orphans.
     fn newline(&mut self, from: u32, to: u32) -> Change {
+        if !self.markdown {
+            return self.commit_reps(vec![(from, to, vec![10])], from, false, Kind::Edit);
+        }
         let mut positions = vec![(from, to)];
         let c = self.proj.cluster(from);
         if from == to && c.1 > from {
@@ -1482,18 +1323,9 @@ impl Editor {
                 // The shared edit already mapped its selection through the first splice.
                 let mapped = |p| sim.maps[1..].iter().fold(p, |p, m| m.caret(p));
                 let sel = (mapped(edit.sel.0), mapped(edit.sel.1));
-                // Keep the shared edit's side of an opener through DOM selection echoes.
-                return self.commit(sim.result, sel, true, Kind::Edit);
+                return self.commit(sim.result, sel, Kind::Edit);
             }
         }
         Change::default()
     }
-}
-
-/// The length of `text` without trailing white space.
-fn trimmed(text: &[u16]) -> usize {
-    let s = utf8(text);
-    s.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
-        .encode_utf16()
-        .count()
 }

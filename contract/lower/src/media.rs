@@ -3,7 +3,7 @@ use crate::{err, expr, values::numeric_literal, LowerError, Lowerer};
 use contract_syntax::{Attr, Expr, Span};
 use contract_types::{Scope, Ty};
 use exact_kernel::PropId;
-use exact_plan::{asm::Asm, BindingsRow};
+use exact_plan::BindingsRow;
 use std::sync::Arc;
 
 pub(crate) fn may_continue(value: &Expr) -> bool {
@@ -261,7 +261,7 @@ impl Lowerer<'_> {
         locals: u16,
         bindings: &mut Vec<BindingsRow>,
     ) -> Result<(), LowerError> {
-        let ty = expr::compile(self, &mut Asm::new(), &a.value, scope, &mut { locals })?;
+        let ty = expr::probe_type(self, &a.value, scope)?;
         if ty != Ty::Record("MediaMetadata".into()) {
             return err(
                 "lower-attr-type",

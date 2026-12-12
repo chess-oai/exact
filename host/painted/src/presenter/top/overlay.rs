@@ -6,6 +6,7 @@ struct PaintedMenuPress {
     origin: (f32, f32),
     direct: bool,
     moved: bool,
+    absorb: bool,
 }
 
 impl PaintedMenuPress {
@@ -26,6 +27,7 @@ pub(in crate::presenter) struct State {
     pub enabled: bool,
     pub(in crate::presenter) pressed: Option<PointerKind>,
     painted_menu: Option<PaintedMenuPress>,
+    painted_menu_aux: u32,
     select_back_held: bool,
     keyboard: bool,
     pixels: Option<((u32, u32, u32), Arc<Pixmap>)>,
@@ -56,6 +58,7 @@ impl<D: DataSource> Presenter<D> {
     pub(in crate::presenter) fn overlay_pointer_cancel(&mut self) {
         self.top.overlay.pressed = None;
         self.top.overlay.painted_menu = None;
+        self.top.overlay.painted_menu_aux = 0;
         self.top.overlay.select_back_held = false;
         if !self.top.overlay.enabled {
             return;
@@ -75,6 +78,42 @@ impl<D: DataSource> Presenter<D> {
 
     pub(in crate::presenter) fn clear_painted_menu_pointer(&mut self) {
         self.top.overlay.painted_menu = None;
+    }
+
+    pub(crate) fn clear_painted_menu_aux(&mut self) {
+        self.top.overlay.painted_menu_aux = 0;
+    }
+
+    /// Absorb non-back auxiliary mouse buttons while a neutral painted select
+    /// list is open (or still shown in the last acknowledged display frame at
+    /// `(x, y)`), unless the press hits a hint above the list.
+    pub(crate) fn painted_menu_aux(&mut self, bit: u32, down: bool, x: f32, y: f32) -> bool {
+        if !down {
+            let held = self.top.overlay.painted_menu_aux & bit != 0;
+            self.top.overlay.painted_menu_aux &= !bit;
+            return held;
+        }
+        if self.top.overlay.enabled {
+            return false;
+        }
+        let in_rect = |r: Rect4| x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3;
+        let cover = if self.live_painted_menu().is_some() {
+            let in_menu = self.shown_painted_menu().is_some_and(|m| in_rect(m.rect));
+            let min_serial = if in_menu { self.top.menu_serial } else { 0 };
+            !self.hint_over_surface(x, y, min_serial, !in_menu)
+        } else {
+            self.stale_painted_menu().is_some_and(|m| {
+                self.point_in_viewport(x, y)
+                    && in_rect(m.rect)
+                    && self.box_above(m.serial, x, y).is_none()
+            })
+        };
+        if cover {
+            self.top.overlay.painted_menu_aux |= bit;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn overlay_pointer_held(&self) -> bool {
@@ -224,6 +263,7 @@ impl<D: DataSource> Presenter<D> {
                 .backdrop(open.node, open.inputs.dark)
                 .unwrap_or([0, 0, 0, 80]),
         };
+        let filter = self.backdrop_filter(open.node);
         let manual = self.manual_surface();
         let shadow = &mut self.top.overlay.shadow;
         if cfg!(target_os = "windows")
@@ -247,6 +287,7 @@ impl<D: DataSource> Presenter<D> {
             pixels: self.top.overlay.pixels.as_ref().unwrap().1.clone(),
             modal: open.kind == SurfaceKind::Alert,
             scrim,
+            filter,
             shadow: shadow
                 .as_ref()
                 .map(|s| (s.pixels.clone(), s.rect((x, y, w, h)))),
@@ -282,16 +323,39 @@ impl<D: DataSource> Presenter<D> {
                         if in_menu {
                             self.alert_close_hints(Some(select), 0, now);
                         }
+                        self.top.overlay.painted_menu =
+                            self.point_in_viewport(x, y).then_some(PaintedMenuPress {
+                                owner: self.pointer_kind,
+                                origin: (x, y),
+                                direct: self.contact_is_direct(),
+                                moved: false,
+                                absorb: false,
+                            });
+                        return true;
                     }
-                    self.top.overlay.painted_menu = (open.is_some()
-                        && self.point_in_viewport(x, y))
-                    .then_some(PaintedMenuPress {
-                        owner: self.pointer_kind,
-                        origin: (x, y),
-                        direct: self.contact_is_direct(),
-                        moved: false,
-                    });
-                    open.is_some()
+                    self.top.overlay.painted_menu = None;
+                    // While the last acknowledged display frame still shows a retired
+                    // painted menu, absorb presses inside its rectangle without choosing.
+                    if let Some(stale) = self.stale_painted_menu().filter(|m| {
+                        self.point_in_viewport(x, y)
+                            && x >= m.rect.0
+                            && y >= m.rect.1
+                            && x < m.rect.0 + m.rect.2
+                            && y < m.rect.1 + m.rect.3
+                    }) {
+                        if self.box_above(stale.serial, x, y).is_some() {
+                            return false;
+                        }
+                        self.top.overlay.painted_menu = Some(PaintedMenuPress {
+                            owner: self.pointer_kind,
+                            origin: (x, y),
+                            direct: self.contact_is_direct(),
+                            moved: false,
+                            absorb: true,
+                        });
+                        return true;
+                    }
+                    false
                 }
                 2 => {
                     let Some(press) = self
@@ -313,7 +377,7 @@ impl<D: DataSource> Presenter<D> {
                         return false;
                     };
                     press.check_slop(x, y, self.slop);
-                    if press.moved || !self.point_in_viewport(x, y) {
+                    if press.absorb || press.moved || !self.point_in_viewport(x, y) {
                         return true;
                     }
                     let choice = self.menu_choice_at(x, y);

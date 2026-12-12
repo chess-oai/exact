@@ -34,6 +34,9 @@ fn balance_and_the_part_colours_are_written_for_the_browser() {
     assert_eq!(ink, "--exact-placeholder-color:rgba(0,128,0,0.5019608);");
     let dim = text(StyleId::BackdropColor, "#00000000");
     assert_eq!(dim, "--exact-backdrop-color:rgba(0,0,0,0);");
+    exact_kernel::style::link_backdrop_filter();
+    let frost = text(StyleId::BackdropPartFilter, "blur(10px)");
+    assert_eq!(frost, "--exact-backdrop-filter:blur(10px);");
 }
 
 /// CSS Fonts 4 §6.12: `font-feature-settings` is written as CSS serializes it.
@@ -831,7 +834,7 @@ fn non_viewport_translate_declarations_match_origin_main() {
                 (StyleId::Translate, t("10px 20px 30px")),
                 (StyleId::TranslateZ, t("10px 20px 30px")),
             ],
-            "translate:10px 20px 30px;",
+            "translate:10px 20px 30px;--exact-translate-z:30px;",
         ),
         (
             "z-only",
@@ -839,7 +842,7 @@ fn non_viewport_translate_declarations_match_origin_main() {
                 (StyleId::Translate, t("0 0 8px")),
                 (StyleId::TranslateZ, t("0 0 8px")),
             ],
-            "translate:0px 0px 8px;",
+            "translate:0px 0px 8px;--exact-translate-z:8px;",
         ),
         (
             "pct-px",
@@ -874,7 +877,7 @@ fn non_viewport_translate_declarations_match_origin_main() {
                 (StyleId::TranslatePercent, t("calc(10px + 25%) 4px 12px")),
                 (StyleId::TranslateZ, t("calc(10px + 25%) 4px 12px")),
             ],
-            "translate:calc(10px + 25%) 4px 12px;",
+            "translate:calc(10px + 25%) 4px 12px;--exact-translate-z:12px;",
         ),
         (
             "press-alone",

@@ -509,6 +509,14 @@ impl NodeWrapper<'_> {
             properties.write_bool_property("multiline", true).unwrap();
         }
 
+        if let Some(row_count) = self.node.data().row_count() {
+            properties.write_usize_property("rowcount", row_count).unwrap();
+        }
+        if let Some(row_index) = self.node.data().row_index() {
+            properties
+                .write_usize_property("rowindex", row_index.saturating_add(1))
+                .unwrap();
+        }
         if let Some(rowindextext) = self.node.row_index_text() {
             properties
                 .write_property("rowindextext", rowindextext)
@@ -692,7 +700,8 @@ impl NodeWrapper<'_> {
 
     fn size_of_set(&self) -> Option<i32> {
         self.node
-            .size_of_set_from_container(&filter)
+            .size_of_set()
+            .or_else(|| self.node.size_of_set_from_container(&filter))
             .and_then(|s| s.try_into().ok())
     }
 

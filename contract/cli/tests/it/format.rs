@@ -176,10 +176,45 @@ fn the_roster_names_are_the_roster_s() {
     assert_eq!(e.id, "type-arity", "{e}");
     assert!(
         e.message.contains(
-            r#"formatDate(number | string, number, "medium" | "month-year" | "month-day" | "iso")"#
+            r#"formatDate(number | string, number, "medium" | "month-year" | "month-day" | "weekday" | "weekday-short" | "weekday-narrow" | "month" | "month-short" | "iso")"#
         ),
         "{e}"
     );
+}
+
+/// LLP 1054.000.003 D2 & D6.1 (expo/exact#2786): the five standalone weekday
+/// and month `formatDate` styles work on epoch ms and day keys in `en-US` and
+/// localized tables, link the `format` capability, and keep `"month-narrow"`
+/// and non-literal styles refused.
+#[test]
+fn standalone_weekday_and_month_styles_compile_and_format() {
+    let src = r#"component App
+  state at = 1792108800000
+  state day = "2026-10-16"
+  view
+    column
+      text `${formatDate(at, 0, "weekday")} | ${formatDate(at, 0, "weekday-short")} | ${formatDate(at, 0, "weekday-narrow")} | ${formatDate(at, 0, "month")} | ${formatDate(at, 0, "month-short")}` testId="epoch"
+      text `${formatDate(day, -420, "weekday")} | ${formatDate(day, 840, "weekday-short")} | ${formatDate(day, 0, "weekday-narrow")} | ${formatDate(day, 0, "month")} | ${formatDate(day, 0, "month-short")}` testId="day"
+"#;
+    let plan = contract::compile(src).unwrap();
+    assert_eq!(exact_runner::uses(&plan).to_string(), "format");
+    let r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(text(&r, "epoch"), "Friday | Fri | F | October | Oct");
+    assert_eq!(text(&r, "day"), "Friday | Fri | F | October | Oct");
+    for bad in [r#""month-narrow""#, r#""weekday-long""#, "style"] {
+        let e = contract::compile(&format!(
+            "component A\n  state style = \"weekday\"\n  view\n    text formatDate(0, 0, {bad})\n"
+        ))
+        .unwrap_err();
+        assert_eq!(e.id, "type-format-style", "{bad}: {e}");
+    }
 }
 
 /// LLP 1102 §3.1–§3.4: a birthday field's text read as a number, a total

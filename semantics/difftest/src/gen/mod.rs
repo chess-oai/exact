@@ -87,6 +87,7 @@ pub fn case(seed: u64, size: &Size) -> Case {
         path: None,
         stored: true,
         prerendered: false,
+        web_host: false,
         launch: Default::default(),
         answers: Vec::new(),
     }

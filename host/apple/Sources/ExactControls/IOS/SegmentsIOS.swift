@@ -32,9 +32,23 @@ private final class ExactSegmentedControl: LabelledSegmentedControl {
     var settled = UISegmentedControl.noSegment
     /// Whether the control holds a choice it has not reported: a finger is on it or its selection is not `settled`.
     var pending: Bool { isTracking || selectedSegmentIndex != settled }
+    var onDirty: (() -> Void)?
     init(ownerID: UInt32) {
         self.ownerID = ownerID
         super.init(items: [])
+    }
+    override func tintColorDidChange() {
+        super.tintColorDidChange()
+        onDirty?()
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onDirty?()
+        #if DEBUG
+        if window != nil {
+            assert(autoresizingMask.isEmpty, "ExactSegmentedControl must not set autoresizingMask (bypasses moveOrPlace unanimated placement)")
+        }
+        #endif
     }
     required init?(coder: NSCoder) { nil }
 }
@@ -42,6 +56,7 @@ private final class ExactSegmentedControl: LabelledSegmentedControl {
 private final class ExactTabBar: UITabBar {
     let ownerID: UInt32
     var onMeasure: (() -> Void)?
+    var onDirty: (() -> Void)?
     private var room: CGFloat = 0
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -58,6 +73,19 @@ private final class ExactTabBar: UITabBar {
     init(ownerID: UInt32) {
         self.ownerID = ownerID
         super.init(frame: .zero)
+    }
+    override func tintColorDidChange() {
+        super.tintColorDidChange()
+        onDirty?()
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onDirty?()
+        #if DEBUG
+        if window != nil {
+            assert(!(items?.isEmpty ?? true), "ExactTabBar entered a window before its items were populated")
+        }
+        #endif
     }
     required init?(coder: NSCoder) { nil }
 }
@@ -108,7 +136,7 @@ private struct TabBarFace: Equatable {
             guard let face = tab.face, face.fits, let symbol = face.symbol, let title = face.title else { return nil }
             self.symbol = symbol
             self.title = title
-            label = tab.props["accessibilityLabel"] ?? title
+            label = tab.authoredLabel ?? face.accessibleTitle ?? ""
             tint = tab.ownTintColor("accent_color")
             return
         }
@@ -122,7 +150,7 @@ private struct TabBarFace: Equatable {
         let spoken = paragraph.spokenContent
         self.symbol = image.faceSymbol ?? ""
         self.title = title
-        label = tab.props["accessibilityLabel"] ?? (spoken.isEmpty ? title : spoken)
+        label = tab.authoredLabel ?? spoken
         tint = image.ownColor("text_color") == nil ? nil : image.ownTintColor("text_color")
     }
 }
@@ -132,7 +160,14 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
     private var controls: [UInt32: ExactSegmentedControl] = [:]
     #if DEBUG
     package var syncCount = 0
+    package var segmentSyncCount = 0
+    package var barSyncCount = 0
     #endif
+    private var adoptionDirty = true
+    private var segmentsDirty = true
+    private var barsDirty = true
+    private var hadPendingTracking = false
+    private var claimedIDs: Set<UInt32> = []
     /// The segmented control a tablist or radio group projects to, if any:
     /// a hatched node's platform object (LLP 1075.003.000 §3.2).
     func control(of id: UInt32) -> UISegmentedControl? { controls[id] }
@@ -197,15 +232,20 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
     }
 
     @objc private func longPressed(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began, let tab = contextTab(gesture),
-              let control = gesture.view as? ExactSegmentedControl else { return }
+        guard gesture.state == .began, let control = gesture.view as? ExactSegmentedControl else { return }
+        deliverLongPress(at: gesture.location(in: control), in: control)
+    }
+
+    func deliverLongPress(at point: CGPoint, in control: UISegmentedControl) {
+        guard let control = control as? ExactSegmentedControl,
+              let tab = contextTab(at: point, in: control) else { return }
         // UIKit cancels the pending segment tap. Opening a context action must
         // not first navigate to that tab, nor commit selection when lifted.
         control.cancelTracking(with: nil)
         #if !os(tvOS)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         #endif
-        presenter.contextmenu(tab.id)
+        tab.deliverContext(at: tab.convert(point, from: control))
     }
 
     /// The chosen member: a tab `aria-selected`, a radio `aria-checked`.
@@ -423,8 +463,16 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
             value.onMeasure = { [weak self, weak owner, weak value] in
                 if let owner, let value { self?.measure(owner, value) }
             }
+            value.onDirty = { [weak self] in self?.barsDirty = true }
             // A path's glyph is sized by the idiom and the size class (`FaceSymbol.tabBarPoints`): drawn again as either changes.
-            value.registerForTraitChanges([UITraitUserInterfaceIdiom.self, UITraitHorizontalSizeClass.self]) { (bar: ExactTabBar, _: UITraitCollection) in bar.redrawPaths() }
+            value.registerForTraitChanges([
+                UITraitUserInterfaceIdiom.self, UITraitHorizontalSizeClass.self,
+                UITraitUserInterfaceStyle.self, UITraitPreferredContentSizeCategory.self,
+                UITraitLegibilityWeight.self, UITraitAccessibilityContrast.self, UITraitLayoutDirection.self,
+            ]) { [weak self] (bar: ExactTabBar, _: UITraitCollection) in
+                bar.redrawPaths()
+                self?.barsDirty = true
+            }
             bars[owner.id] = value
             return value
         }()
@@ -489,73 +537,202 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
     /// What the kernel decides UIKit draws for each tablist and radio group a batch says changed (`Batch.segmentGroups`),
     /// taken before the batch's ops apply: `sync` draws exactly that, and the kernel has laid each group out for it.
     func take(_ said: [SegmentGroup]) {
-        for group in said { groups[group.id] = group.kind == nil ? nil : group }
+        guard !said.isEmpty else { return }
+        adoptionDirty = true
+        for group in said {
+            let oldKind = groups[group.id]?.kind
+            let touchesBar = group.kind == .tabBar || oldKind == .tabBar || bars[group.id] != nil
+            let touchesSegment = (group.kind != nil && group.kind != .tabBar)
+                || (oldKind != nil && oldKind != .tabBar) || controls[group.id] != nil
+            if touchesBar { barsDirty = true }
+            if touchesSegment || !touchesBar { segmentsDirty = true }
+            groups[group.id] = group.kind == nil ? nil : group
+        }
     }
 
-    func sync() {
+    func markDirty() {
+        adoptionDirty = true
+        segmentsDirty = true
+        barsDirty = true
+    }
+
+    private func isClaimed(_ owner: NodeView) -> Bool {
+        owner.props["accessibilityRole"] == "tablist" && (presenter.navigationAdopts(tablist: owner) || presenter.navigationScopes(tablist: owner))
+    }
+
+    private func groupAffected(_ group: SegmentGroup, changed: Set<UInt32>, touched: Set<UInt32>) -> Bool {
+        if changed.contains(group.id) || touched.contains(group.id) { return true }
+        if group.members.contains(where: { changed.contains($0) || touched.contains($0) }) { return true }
+        guard let owner = presenter.views[group.id] else { return true }
+        if touched.count > 16 { return true }
+        return touched.contains { id in
+            guard let ancestor = presenter.views[id] else { return false }
+            return presenter.logicalAncestry(of: owner).contains { $0 === ancestor }
+        }
+    }
+
+    func syncBatch(empty: Bool, changed: Set<UInt32>, touched: Set<UInt32>, controlReads: Set<UInt32>?, controls controlsFlag: Bool, rootTabs: Bool, splitChanged: Bool) {
+        if !empty {
+            let hasBars = !bars.isEmpty || groups.values.contains { $0.kind == .tabBar }
+            let hasSegments = !controls.isEmpty || groups.values.contains { $0.kind != .tabBar }
+            if rootTabs || splitChanged {
+                adoptionDirty = true
+                if hasBars { barsDirty = true }
+                if hasSegments || !presenter.carrying("role:tablist").isEmpty { segmentsDirty = true }
+            }
+            if controlsFlag && controlReads == nil {
+                if hasBars { barsDirty = true }
+                if hasSegments { segmentsDirty = true }
+            } else if let reads = controlReads, !reads.isEmpty {
+                for group in groups.values {
+                    if reads.contains(group.id) || group.members.contains(where: reads.contains) {
+                        if group.kind == .tabBar { barsDirty = true } else { segmentsDirty = true }
+                    }
+                }
+            }
+            if !changed.isEmpty || !touched.isEmpty {
+                for group in groups.values {
+                    if group.kind == .tabBar {
+                        if !barsDirty, groupAffected(group, changed: changed, touched: touched) { barsDirty = true }
+                    } else if !segmentsDirty, groupAffected(group, changed: changed, touched: touched) {
+                        segmentsDirty = true
+                    }
+                }
+                for id in controls.keys where !segmentsDirty && (changed.contains(id) || touched.contains(id) || presenter.views[id] == nil) {
+                    segmentsDirty = true
+                }
+                for id in bars.keys where !barsDirty && (changed.contains(id) || touched.contains(id) || presenter.views[id] == nil) {
+                    barsDirty = true
+                }
+                if !adoptionDirty {
+                    for tablist in presenter.carrying("role:tablist") where changed.contains(tablist.id) || touched.contains(tablist.id) {
+                        adoptionDirty = true
+                        break
+                    }
+                }
+            }
+        }
+        let currentAdopted = presenter.carrying("role:tablist").first { presenter.navigationAdopts(tablist: $0) }
+        var adoptionChanged = currentAdopted !== adoptedList
+        for group in groups.values {
+            let owner = presenter.views[group.id]
+            let claimed = owner.map(isClaimed) ?? false
+            if owner == nil || claimed != claimedIDs.contains(group.id) {
+                adoptionChanged = true
+                if group.kind == .tabBar { barsDirty = true } else { segmentsDirty = true }
+            }
+        }
+        let hasPending = controls.values.contains(where: \.pending)
+        let runSegments = segmentsDirty || hasPending || hadPendingTracking
+        let runBars = barsDirty
+        let runAdoption = adoptionDirty || adoptionChanged
+        guard runAdoption || runSegments || runBars else { return }
+        sync(segments: runSegments, bars: runBars, adoption: runAdoption)
+    }
+
+    func sync() { sync(segments: true, bars: true, adoption: true) }
+
+    private func sync(segments runSegments: Bool, bars runBars: Bool, adoption runAdoption: Bool) {
         #if DEBUG
         syncCount += 1
         #endif
-        // A tablist whose place a tab container's bar takes is the container's (LLP 1075.003 §3.7), and a search
-        // bar's scope bar takes a filter: either is hidden, and draws nothing of its own. One tablist at most is
-        // adopted (`NavigationHost.adoptedTablist`), known by its view: after a restart the new tablist has the old
-        // one's id. The old one is shown again only while the presenter holds it: a leaving view keeps its look until
-        // its exit ends.
-        let adopted = presenter.carrying("role:tablist").first { presenter.navigationAdopts(tablist: $0) }
-        if adopted !== adoptedList {
-            if let old = adoptedList, presenter.views[old.id] === old { old.hiddenByHost = false }
-            adopted?.hiddenByHost = true
-            adoptedList = adopted
+        if runAdoption {
+            // A tablist whose place a tab container's bar takes is the container's (LLP 1075.003 §3.7), and a search
+            // bar's scope bar takes a filter: either is hidden, and draws nothing of its own. One tablist at most is
+            // adopted (`NavigationHost.adoptedTablist`), known by its view: after a restart the new tablist has the old
+            // one's id. The old one is shown again only while the presenter holds it: a leaving view keeps its look until
+            // its exit ends.
+            let adopted = presenter.carrying("role:tablist").first { presenter.navigationAdopts(tablist: $0) }
+            if adopted !== adoptedList {
+                if let old = adoptedList, presenter.views[old.id] === old { old.hiddenByHost = false }
+                adopted?.hiddenByHost = true
+                adoptedList = adopted
+            }
         }
-        var drawn = Set<UInt32>()
-        for group in Array(groups.values) {
-            guard let owner = presenter.views[group.id] else { groups[group.id] = nil; continue }
-            let claimed = owner.props["accessibilityRole"] == "tablist" && (presenter.navigationAdopts(tablist: owner) || presenter.navigationScopes(tablist: owner))
-            // Its members by their ids, wherever their views are
-            let tabs = group.members.compactMap { presenter.views[$0] }
-            guard !claimed, tabs.count == group.members.count else { continue }
-            drawn.insert(owner.id)
-            owner.accessibilityTraits.remove(.tabBar)
-            let dragEvents: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
-            let hearsDrags = !owner.handlers.isDisjoint(with: dragEvents) || tabs.contains { !$0.handlers.isDisjoint(with: dragEvents) }
-            if group.kind == .tabBar {
+        let dragEvents: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
+        if runBars {
+            #if DEBUG
+            barSyncCount += 1
+            #endif
+            var drawnBars = Set<UInt32>()
+            for group in Array(groups.values) where group.kind == .tabBar {
+                guard let owner = presenter.views[group.id] else { groups[group.id] = nil; claimedIDs.remove(group.id); continue }
+                let claimed = isClaimed(owner)
+                if claimed { claimedIDs.insert(group.id) } else { claimedIDs.remove(group.id) }
+                // Its members by their ids, wherever their views are
+                let tabs = group.members.compactMap { presenter.views[$0] }
+                guard !claimed, tabs.count == group.members.count else { continue }
+                let hearsDrags = !owner.handlers.isDisjoint(with: dragEvents) || tabs.contains { !$0.handlers.isDisjoint(with: dragEvents) }
                 // Keep the group authored when it or a tab hears a drag, as a drop over `UITabBar` reaches no tab
                 // (LLP 1094.002 D5); a tab that only springs keeps its item
-                guard !hearsDrags else {
-                    drawn.remove(owner.id)
-                    continue
-                }
+                guard !hearsDrags else { continue }
+                drawnBars.insert(owner.id)
+                owner.accessibilityTraits.remove(.tabBar)
                 decide(owner, "projected to UITabBar (\(tabs.count) items)")
                 for tab in tabs { tab.rejectNativeActiveProperties(on: "UITabBarItem") }
                 project(owner, tabs, tabs.map(TabBarFace.of))
-                continue
             }
-            // Keep the group authored when it or a tab declares `springload` or a drag event handler,
-            // so that `UISegmentedControl` does not hide the nodes that declare them (LLP 1094.002 D5)
-            if hearsDrags || owner.props["springload"] != nil || tabs.contains(where: { $0.props["springload"] != nil }) {
-                drawn.remove(owner.id)
-                continue
+            for id in Array(bars.keys) where !drawnBars.contains(id) {
+                if controls[id] == nil { restore(owner: id) } else { removeBar(owner: id) }
             }
-            removeBar(owner: owner.id)
-            decide(owner, "projected to UISegmentedControl (\(tabs.count) segments)")
-            for tab in tabs { tab.rejectNativeActiveProperties(on: "UISegmentedControl") }
-            adopt(owner, tabs)
-            // The control's content, box and segments' layout follow the tablist's (`moveOrPlace`): a control new
-            // under it takes its place at once, one that showed moves and lays its segments out in an animation UIKit
-            // has open, as UIKit's own control resized in one does, and with none open it is laid out at once, as
-            // its parts would otherwise slide from where an earlier layout put them. A new choice on a control that
-            // showed is UIKit's to animate, at its next layout, so it is set after the control is laid out; any
-            // other choice is set with its content.
-            let new = controls[owner.id]?.superview !== owner, shown = !new && presenter.showed(owner)
-            UIView.performWithoutAnimation { segment(owner, tabs, choosing: !shown) }
-            owner.moveOrPlace(new: new) { place(owner) }
-            if shown, let control = controls[owner.id] { choose(control, tabs) }
+            for id in Array(decisions.keys) where !drawnBars.contains(id) && controls[id] == nil && (groups[id] == nil || groups[id]?.kind == .tabBar) {
+                decisions.removeValue(forKey: id)
+            }
+            barsDirty = false
         }
-        for id in Array(controls.keys) + Array(bars.keys) where !drawn.contains(id) { restore(owner: id) }
-        for id in Array(decisions.keys) where !drawn.contains(id) { decisions.removeValue(forKey: id) }
+        if runSegments {
+            #if DEBUG
+            segmentSyncCount += 1
+            #endif
+            var drawnSegments = Set<UInt32>()
+            for group in Array(groups.values) where group.kind != .tabBar {
+                guard let owner = presenter.views[group.id] else { groups[group.id] = nil; claimedIDs.remove(group.id); continue }
+                let claimed = isClaimed(owner)
+                if claimed { claimedIDs.insert(group.id) } else { claimedIDs.remove(group.id) }
+                // Its members by their ids, wherever their views are
+                let tabs = group.members.compactMap { presenter.views[$0] }
+                guard !claimed, tabs.count == group.members.count else { continue }
+                let hearsDrags = !owner.handlers.isDisjoint(with: dragEvents) || tabs.contains { !$0.handlers.isDisjoint(with: dragEvents) }
+                // Keep the group authored when it or a tab declares `springload` or a drag event handler,
+                // so that `UISegmentedControl` does not hide the nodes that declare them (LLP 1094.002 D5)
+                if hearsDrags || owner.props["springload"] != nil || tabs.contains(where: { $0.props["springload"] != nil }) {
+                    continue
+                }
+                drawnSegments.insert(owner.id)
+                owner.accessibilityTraits.remove(.tabBar)
+                removeBar(owner: owner.id)
+                decide(owner, "projected to UISegmentedControl (\(tabs.count) segments)")
+                for tab in tabs { tab.rejectNativeActiveProperties(on: "UISegmentedControl") }
+                adopt(owner, tabs)
+                // The control's content, box and segments' layout follow the tablist's (`moveOrPlace`): a control new
+                // under it takes its place at once, one that showed moves and lays its segments out in an animation UIKit
+                // has open, as UIKit's own control resized in one does, and with none open it is laid out at once, as
+                // its parts would otherwise slide from where an earlier layout put them. A new choice on a control that
+                // showed is UIKit's to animate, at its next layout, so it is set after the control is laid out; any
+                // other choice is set with its content.
+                let new = controls[owner.id]?.superview !== owner, shown = !new && presenter.showed(owner)
+                UIView.performWithoutAnimation { segment(owner, tabs, choosing: !shown) }
+                owner.moveOrPlace(new: new) { place(owner) }
+                if shown, let control = controls[owner.id] { choose(control, tabs) }
+            }
+            for id in Array(controls.keys) where !drawnSegments.contains(id) {
+                if bars[id] == nil { restore(owner: id) } else if let control = controls.removeValue(forKey: id) {
+                    control.removeFromSuperview()
+                    presenter.views[id]?.applyBoxLayer()
+                    presenter.views[id]?.setNeedsDisplay()
+                }
+            }
+            for id in Array(decisions.keys) where !drawnSegments.contains(id) && bars[id] == nil {
+                decisions.removeValue(forKey: id)
+            }
+            hadPendingTracking = controls.values.contains(where: \.pending)
+            segmentsDirty = hadPendingTracking
+        }
+        adoptionDirty = false
         // A tablist UIKit draws no control for keeps its authored tabs and tells VoiceOver it is a tab bar
         // (LLP 1035.001 D10)
-        for tablist in presenter.carrying("role:tablist") where !drawn.contains(tablist.id) && Self.kept(tablist) && tablist !== adopted {
+        let drawn = Set(controls.keys).union(bars.keys)
+        for tablist in presenter.carrying("role:tablist") where !drawn.contains(tablist.id) && Self.kept(tablist) && tablist !== adoptedList {
             tablist.accessibilityTraits.insert(.tabBar)
         }
     }
@@ -576,8 +753,15 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
             let context = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
             context.delegate = self
             value.addGestureRecognizer(context)
+            value.onDirty = { [weak self] in self?.segmentsDirty = true }
             // A path segment is drawn at the body size: again as the text size changes.
-            value.registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (control: ExactSegmentedControl, _: UITraitCollection) in control.redrawPaths() }
+            value.registerForTraitChanges([
+                UITraitPreferredContentSizeCategory.self, UITraitUserInterfaceStyle.self,
+                UITraitLegibilityWeight.self, UITraitAccessibilityContrast.self, UITraitLayoutDirection.self,
+            ]) { [weak self] (control: ExactSegmentedControl, _: UITraitCollection) in
+                control.redrawPaths()
+                self?.segmentsDirty = true
+            }
             controls[owner.id] = value
             return value
         }()
@@ -727,6 +911,8 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
     func forgetReports() {
         sizes.removeAll()
         groups.removeAll()
+        claimedIDs.removeAll()
+        markDirty()
         presenter.intrinsicSizes.removeAll { $0.view.map(SegmentGroups.owns) ?? true }
     }
 
@@ -746,6 +932,9 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
         naturals.removeAll()
         decisions.removeAll()
         groups.removeAll()
+        claimedIDs.removeAll()
+        hadPendingTracking = false
+        markDirty()
     }
 }
 #endif

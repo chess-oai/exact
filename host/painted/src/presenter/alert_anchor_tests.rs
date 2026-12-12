@@ -37,6 +37,18 @@ struct Table {
     unanchored: Vec<Unanchored>,
 }
 
+struct BlankSurface;
+impl top::SurfacePainter for BlankSurface {
+    fn record(
+        &mut self,
+        _size: (f32, f32),
+        _scale: f32,
+        _paint: &mut dyn FnMut(&mut dyn crate::paint::Backend),
+    ) -> Vec<u32> {
+        Vec::new()
+    }
+}
+
 fn boot(source: &str, size: (f32, f32), overlays: bool) -> Presenter<()> {
     let (mut p, error) = Presenter::boot_with_fixture_fonts(
         &crate::test_plan(source),
@@ -174,7 +186,7 @@ fn placement_table_matches_chromium() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    inset_point_is_read_before_pointer_cancel();
+    inset_point_recomputes_after_pointer_cancel();
     source_without_a_box_leaves_the_inset_auto();
 }
 
@@ -252,9 +264,9 @@ component App
     assert!(close(rem_got, [14., 280., 372., 33.6], 0.05), "{rem_got:?}");
 }
 
-/// Outside the form a card opens as before: at a pointer point, as a menu,
-/// and on a presenter that serves no overlays (Android's); an inline-run
-/// source is in the form and anchors to its fragment bounds.
+/// Outside the form a card opens as before: at a pointer point, as a menu when
+/// `position-area` governs it, and on a presenter with neither overlays nor
+/// windows; an inline-run source is in the form and anchors to its fragment bounds.
 #[test]
 fn outside_the_form_a_card_opens_as_before() {
     let source = format!(
@@ -273,7 +285,7 @@ component App
         text "Slowing" id="s-inline" testId="s-inline"
       column id="card" testId="card" popover="manual" padding=0 border-width=0 left=14 right=14 width=372 top="anchor(bottom)" height=80 position-try-fallbacks="flip-block"
         text "Card"
-      column id="menu" testId="menu" popover="auto" left=14 top="anchor(bottom)"
+      column id="menu" testId="menu" popover="auto" position-area="bottom span-right"
         button "Copy" press=closeMenu
 "#
     );
@@ -312,14 +324,15 @@ component App
     assert!(android.alerts.is_empty() && !android.surface_open());
 }
 
-/// The authored inset point and the source's box are read before a
-/// synchronous `pointercancel` handler runs, as `origin/main` reads them for
-/// a card's ordinary placement. An anchored card reads its source again at
-/// each layout, so a source that handler shows anchors it, on an attached
-/// display too. An open card lays out nothing on a frame where nothing changed.
+/// The source's box for an ordinary popover is read before a synchronous
+/// `pointercancel` handler runs, while authored `left`/`top` insets recompute
+/// from computed style while open (matching CSS and Chromium). An anchored card
+/// reads its source again at each layout, so a source that handler shows
+/// anchors it, on an attached display too. An open card lays out nothing on a
+/// frame where nothing changed.
 #[test]
 fn pointer_cancel_runs_before_an_anchored_card_reads_its_source() {
-    inset_point_is_read_before_pointer_cancel();
+    inset_point_recomputes_after_pointer_cancel();
     let source = |shown: bool, card: &str| {
         format!(
             r#"
@@ -374,7 +387,7 @@ component App
     }
 }
 
-fn inset_point_is_read_before_pointer_cancel() {
+fn inset_point_recomputes_after_pointer_cancel() {
     let source = r#"
 component App
   state x = 14
@@ -393,7 +406,7 @@ component App
     p.run_commands(|| ());
     p.frame();
     let got = p.rect_of(id(&p, "card"));
-    assert!(got.is_some_and(|r| r.0 == 14.), "{got:?}");
+    assert!(got.is_some_and(|r| r.0 == 90.), "{got:?}");
 }
 
 /// Under `flip-block` a card flips only where its margin box fits between
@@ -1118,17 +1131,6 @@ component App
     // Part B: Android-shaped windowed shell (`serve_windows()`, no `serve_overlays()`)
     // driven through the tapped word's press action (`showPopover` -> `present` ->
     // `present_overlay` -> `alert_present`, LLP 1035.001 D11).
-    struct BlankSurface;
-    impl top::SurfacePainter for BlankSurface {
-        fn record(
-            &mut self,
-            _size: (f32, f32),
-            _scale: f32,
-            _paint: &mut dyn FnMut(&mut dyn crate::paint::Backend),
-        ) -> Vec<u32> {
-            Vec::new()
-        }
-    }
     let windowed_source = r##"
 component App
   state picked = ""
@@ -1195,26 +1197,40 @@ component App
     );
     assert_eq!(p.host.runner().slot("pageClicks"), Some(&Value::Number(1.)));
 
-    // Opening a painted popover while a modal dialog is open is refused by name
-    // and leaves the modal dialog open (LLP 1035.001 D11).
+    // Opening a painted popover while a modal dialog is open keeps the modal
+    // dialog open and stacks the popover in the page top layer (#3179).
     let mbox = p.rect_of(id(&p, "modal-btn")).unwrap();
     p.pointer_down(mbox.0 + 10., mbox.1 + 10., 20.).unwrap();
     p.pointer_up(mbox.0 + 10., mbox.1 + 10., 21.).unwrap();
     p.run_commands(|| ());
     p.frame();
-    assert_eq!(p.alert_root(), Some(id(&p, "dlg")));
+    let dlg = id(&p, "dlg");
+    assert_eq!(p.alert_root(), Some(dlg));
     act(&mut p, "define", vec![Value::str("Slowing")]);
-    assert_eq!(p.alert_root(), Some(id(&p, "dlg")), "modal stays open");
+    assert_eq!(p.alert_root(), Some(dlg), "modal stays open");
+    assert_eq!(p.alert_roots(), vec![dlg, card]);
     assert!(
-        p.rect_of(card).is_none(),
-        "painted popover refused under modal"
+        p.rect_of(card).is_some(),
+        "painted popover opens above modal"
     );
     assert!(
-        p.host
+        p.top_inert(card),
+        "sibling popover outside modal stays inert under HTML modal inertness"
+    );
+    assert!(
+        !p.host
             .runner()
             .journal()
             .any(|line| line.contains("popover \"card\" refused")),
-        "refusal names the popover"
+        "no refusal logged"
+    );
+    p.key_down("Escape", 30.);
+    p.run_commands(|| ());
+    p.frame();
+    assert_eq!(
+        p.alert_roots(),
+        vec![dlg],
+        "Escape closes the popover before the modal dialog"
     );
 }
 

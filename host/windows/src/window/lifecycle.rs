@@ -167,6 +167,18 @@ pub(super) fn window_commands<D: DataSource>(
             .send_event(crate::accessibility::Event::Fullscreen(enter))
             .map_err(|_| "the window's event loop has ended".to_owned())
     });
+    let bounds = proxy.clone();
+    p.set_window_bounds(move |rect, animate| {
+        bounds
+            .send_event(crate::accessibility::Event::SetBounds(rect, animate))
+            .map_err(|_| "the window's event loop has ended".to_owned())
+    });
+    let aspect = proxy.clone();
+    p.set_window_aspect_ratio(move |ratio| {
+        aspect
+            .send_event(crate::accessibility::Event::SetAspectRatio(ratio))
+            .map_err(|_| "the window's event loop has ended".to_owned())
+    });
 }
 
 impl<D: DataSource + Default + 'static> App<D> {
@@ -290,6 +302,7 @@ impl<D: DataSource + Default + 'static> App<D> {
 
     /// The window hidden by the person's close, the session running on.
     pub(super) fn hide(&mut self) {
+        self.bounds.cancel();
         let Some(window) = &self.window else {
             return;
         };

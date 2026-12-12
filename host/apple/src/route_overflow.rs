@@ -52,6 +52,12 @@ impl<D: DataSource> Host<D> {
         }
     }
 
+    /// Whether a route-overflow check wake has been posted and has not yet
+    /// run `journal_route_overflow` (drained before `clock settle` returns).
+    pub(super) fn route_overflow_requested(&self) -> bool {
+        self.route_overflow.requested
+    }
+
     /// The deadline of an owed check, if one is owed: the agent's `settle`
     /// takes it too, so a frozen clock advances to it.
     pub(super) fn route_overflow_owed_ms(&self) -> Option<f64> {
@@ -175,7 +181,8 @@ impl<D: DataSource> Host<D> {
                 Some(parent) => id = parent,
                 None => {
                     return !self.native_protected_id(id)
-                        && bottom <= node.frame.y + layout::document_extent(&node, kernel).1 + 0.5;
+                        && bottom
+                            <= node.frame.y + layout::document_extent(&node, kernel)[3] + 0.5;
                 }
             }
         }

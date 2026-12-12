@@ -6,7 +6,7 @@
 // and needs a wasm Caltrain dist, so the async lane's web-build-test step
 // runs it; the glue step skips it.
 import { afterAll, test, expect } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
@@ -17,6 +17,7 @@ import { resolveApp } from '../../../scripts/app.mjs';
 import { jsTargetBuild } from '../serve.mjs';
 import { need, notApplicable } from '../../../scripts/coverage.mjs';
 import { fileURLToPath } from 'node:url';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const ROOT = resolve(fileURLToPath(new URL('../../..', import.meta.url)));
 const compiler = resolve(process.env.CARGO_TARGET_DIR ?? resolve(ROOT, 'target'), 'debug', process.platform === 'win32' ? 'contract.exe' : 'contract');

@@ -169,6 +169,15 @@ final class ExactSwitch: UISwitch {
         get { owner.flatMap { $0.presenter?.dragIn?.dropPoints(of: $0) } ?? super.accessibilityDropPointDescriptors }
         set { super.accessibilityDropPointDescriptors = newValue }
     }
+    #if DEBUG
+    var isConfiguring = false
+    override func setOn(_ on: Bool, animated: Bool) {
+        if isConfiguring, animated {
+            assert(owner?.presenter?.showed(owner!) == true, "ExactSwitch animated initial state before its owner was shown")
+        }
+        super.setOn(on, animated: animated)
+    }
+    #endif
 }
 #endif
 
@@ -206,7 +215,12 @@ final class BuiltInControlKinds: ControlKinding {
     func configure(_ control: UIControl, _ owner: NodeView, checked on: Bool?) {
         #if !os(tvOS)
         if let s = control as? UISwitch {
-            (s as? ExactSwitch)?.owner = owner
+            let exact = s as? ExactSwitch
+            exact?.owner = owner
+            #if DEBUG
+            exact?.isConfiguring = true
+            defer { exact?.isConfiguring = false }
+            #endif
             if let on, s.isOn != on { s.setOn(on, animated: s.window != nil && owner.presenter?.showed(owner) == true) }
             assign(s, \.onTintColor, owner.accentUIColor())
             return

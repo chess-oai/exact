@@ -133,8 +133,154 @@ pub(crate) fn fit_rect(rect: Rect, work: Rect, minimum: (i32, i32)) -> Rect {
     [left, top, left + width, top + height]
 }
 
+/// Fit a requested physical outer rectangle inside `work`, enforcing at least
+/// `minimum` outer dimensions (at least 1×1 physical pixel).
+pub(crate) fn clamp_bounds_rect(rect: Rect, work: Rect, minimum: (i32, i32)) -> Rect {
+    let min_w = minimum.0.max(1);
+    let min_h = minimum.1.max(1);
+    let width = (rect[2] - rect[0]).max(min_w);
+    let height = (rect[3] - rect[1]).max(min_h);
+    fit_rect(
+        [
+            rect[0],
+            rect[1],
+            rect[0].saturating_add(width),
+            rect[1].saturating_add(height),
+        ],
+        work,
+        (min_w, min_h),
+    )
+}
+
+/// Win32 `WM_SIZING` edge identifiers, verified against `windows_sys` in `os`.
+pub(crate) const WMSZ_LEFT: u32 = 1;
+pub(crate) const WMSZ_RIGHT: u32 = 2;
+pub(crate) const WMSZ_TOP: u32 = 3;
+pub(crate) const WMSZ_TOPLEFT: u32 = 4;
+pub(crate) const WMSZ_TOPRIGHT: u32 = 5;
+pub(crate) const WMSZ_BOTTOM: u32 = 6;
+pub(crate) const WMSZ_BOTTOMLEFT: u32 = 7;
+pub(crate) const WMSZ_BOTTOMRIGHT: u32 = 8;
+
+/// Constrain a proposed outer `WM_SIZING` rectangle so its client area keeps
+/// `width / height == ratio` while respecting `min_client` and anchoring the
+/// edge or corner opposite the handle `edge`.
+pub(crate) fn constrain_aspect_sizing(
+    proposed: Rect,
+    prev_client: Option<(i32, i32)>,
+    edge: u32,
+    chrome: (i32, i32),
+    min_client: (i32, i32),
+    ratio: f64,
+) -> Rect {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return proposed;
+    }
+    let chrome_w = chrome.0.max(0);
+    let chrome_h = chrome.1.max(0);
+    let min_cw = min_client.0.max(1);
+    let min_ch = min_client.1.max(1);
+    let eff_min_cw = min_cw.max((f64::from(min_ch) * ratio).ceil() as i32).max(1);
+    let eff_min_ch = min_ch
+        .max((f64::from(eff_min_cw) / ratio).round() as i32)
+        .max(1);
+    let cw = (proposed[2] - proposed[0] - chrome_w).max(eff_min_cw);
+    let ch = (proposed[3] - proposed[1] - chrome_h).max(eff_min_ch);
+    let width_drives = match edge {
+        WMSZ_LEFT | WMSZ_RIGHT => true,
+        WMSZ_TOP | WMSZ_BOTTOM => false,
+        WMSZ_TOPLEFT | WMSZ_TOPRIGHT | WMSZ_BOTTOMLEFT | WMSZ_BOTTOMRIGHT => match prev_client {
+            Some((pw, ph)) => (f64::from((cw - pw).abs()) / ratio) >= f64::from((ch - ph).abs()),
+            None => true,
+        },
+        _ => return proposed,
+    };
+    let (target_cw, target_ch) = if width_drives {
+        let mut tw = cw.max(eff_min_cw);
+        let th = (f64::from(tw) / ratio).round().max(f64::from(eff_min_ch)) as i32;
+        if th == eff_min_ch {
+            tw = (f64::from(th) * ratio).round().max(f64::from(eff_min_cw)) as i32;
+        }
+        (tw, th)
+    } else {
+        let mut th = ch.max(eff_min_ch);
+        let tw = (f64::from(th) * ratio).round().max(f64::from(eff_min_cw)) as i32;
+        if tw == eff_min_cw {
+            th = (f64::from(tw) / ratio).round().max(f64::from(eff_min_ch)) as i32;
+        }
+        (tw, th)
+    };
+    let out_w = target_cw.saturating_add(chrome_w);
+    let out_h = target_ch.saturating_add(chrome_h);
+    let [mut left, mut top, mut right, mut bottom] = proposed;
+    match edge {
+        WMSZ_LEFT => {
+            left = right - out_w;
+            bottom = top + out_h;
+        }
+        WMSZ_RIGHT => {
+            right = left + out_w;
+            bottom = top + out_h;
+        }
+        WMSZ_TOP => {
+            top = bottom - out_h;
+            right = left + out_w;
+        }
+        WMSZ_BOTTOM => {
+            bottom = top + out_h;
+            right = left + out_w;
+        }
+        WMSZ_TOPLEFT => {
+            left = right - out_w;
+            top = bottom - out_h;
+        }
+        WMSZ_TOPRIGHT => {
+            right = left + out_w;
+            top = bottom - out_h;
+        }
+        WMSZ_BOTTOMLEFT => {
+            left = right - out_w;
+            bottom = top + out_h;
+        }
+        WMSZ_BOTTOMRIGHT => {
+            right = left + out_w;
+            bottom = top + out_h;
+        }
+        _ => {}
+    }
+    [left, top, right, bottom]
+}
+
+/// Smooth cubic ease-in-out curve on `[0, 1]`.
+pub(crate) fn ease_in_out_cubic(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Interpolate a physical outer rectangle from `start` to `target` at eased `progress`.
+pub(crate) fn interpolate_rect(start: Rect, target: Rect, progress: f64) -> Rect {
+    if progress <= 0.0 {
+        return start;
+    }
+    if progress >= 1.0 {
+        return target;
+    }
+    let mix = |a: i32, b: i32| (f64::from(a) + f64::from(b - a) * progress).round() as i32;
+    let left = mix(start[0], target[0]);
+    let top = mix(start[1], target[1]);
+    let width = mix(start[2] - start[0], target[2] - target[0]).max(1);
+    let height = mix(start[3] - start[1], target[3] - target[1]).max(1);
+    [left, top, left + width, top + height]
+}
+
 #[cfg(windows)]
-pub(crate) use os::{fit, shown_now, take_dpi};
+pub(crate) use os::{
+    apply_outer_rect, fit, minimum_outer_at_dpi, outer_bounds_now, shown_now, take_dpi,
+};
 
 #[cfg(all(windows, test))]
 pub(crate) use os::frame as test_frame;
@@ -157,8 +303,10 @@ mod os {
                 AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
             },
             WindowsAndMessaging::{
-                GetClientRect, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed,
-                SetWindowPos, GWL_EXSTYLE, GWL_STYLE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+                GetClientRect, GetWindowLongW, GetWindowPlacement, GetWindowRect, IsIconic,
+                IsWindowVisible, IsZoomed, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, SWP_NOACTIVATE,
+                SWP_NOSIZE, SWP_NOZORDER, WINDOWPLACEMENT, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+                WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
             },
         },
     };
@@ -166,6 +314,17 @@ mod os {
         raw_window_handle::{HasWindowHandle, RawWindowHandle},
         window::Window,
     };
+
+    const _: () = assert!(
+        super::WMSZ_LEFT == WMSZ_LEFT
+            && super::WMSZ_RIGHT == WMSZ_RIGHT
+            && super::WMSZ_TOP == WMSZ_TOP
+            && super::WMSZ_TOPLEFT == WMSZ_TOPLEFT
+            && super::WMSZ_TOPRIGHT == WMSZ_TOPRIGHT
+            && super::WMSZ_BOTTOM == WMSZ_BOTTOM
+            && super::WMSZ_BOTTOMLEFT == WMSZ_BOTTOMLEFT
+            && super::WMSZ_BOTTOMRIGHT == WMSZ_BOTTOMRIGHT
+    );
 
     fn rect(r: RECT) -> Rect {
         [r.left, r.top, r.right, r.bottom]
@@ -256,6 +415,85 @@ mod os {
     /// Where the window `hwnd` is, or will be once it shows.
     pub(crate) fn shown_now(hwnd: isize, minimum: (f32, f32)) -> Option<Shown> {
         frame(hwnd as HWND).map(|frame| super::shown(&frame, minimum))
+    }
+
+    /// The window's outer physical bounds for `getWindowBounds()`: returns the
+    /// live/foreseen outer rect, or the restored normal frame when minimized
+    /// (avoiding Windows' iconic `(-32000, -32000)` sentinel).
+    pub(crate) fn outer_bounds_now(hwnd: isize, minimum: (f32, f32)) -> Option<Rect> {
+        let raw = hwnd as HWND;
+        let f = frame(raw)?;
+        if f.state == State::Minimized {
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetWindowPlacement(raw, &mut wp) } != 0 {
+                let normal = rect(wp.rcNormalPosition);
+                if let Some((bounds, work)) = monitor(raw) {
+                    let dx = work[0] - bounds[0];
+                    let dy = work[1] - bounds[1];
+                    return Some([
+                        normal[0] + dx,
+                        normal[1] + dy,
+                        normal[2] + dx,
+                        normal[3] + dy,
+                    ]);
+                }
+                return Some(normal);
+            }
+        }
+        Some(super::shown(&f, minimum).outer)
+    }
+
+    /// Physical minimum outer dimensions for `hwnd` at `dpi` given logical
+    /// minimum client size `minimum`.
+    pub(crate) fn minimum_outer_at_dpi(
+        hwnd: isize,
+        minimum: (f32, f32),
+        dpi: u32,
+        custom_titlebar: bool,
+    ) -> (i32, i32) {
+        let raw = hwnd as HWND;
+        let dpi = dpi.max(96);
+        let scale = f64::from(dpi) / 96.0;
+        let min_cw = (f64::from(minimum.0.max(0.0)) * scale).ceil() as i32;
+        let min_ch = (f64::from(minimum.1.max(0.0)) * scale).ceil() as i32;
+        let mut margins = RECT::default();
+        let style = unsafe { GetWindowLongW(raw, GWL_STYLE) } as u32;
+        let extended = unsafe { GetWindowLongW(raw, GWL_EXSTYLE) } as u32;
+        let (chrome_w, chrome_h) =
+            if unsafe { AdjustWindowRectExForDpi(&mut margins, style, 0, extended, dpi) } != 0 {
+                let top = if custom_titlebar { 0 } else { -margins.top };
+                (-margins.left + margins.right, top + margins.bottom)
+            } else {
+                (0, 0)
+            };
+        ((min_cw + chrome_w).max(1), (min_ch + chrome_h).max(1))
+    }
+
+    /// Place `hwnd` at physical outer rectangle `target`. If moving across
+    /// monitors triggers synchronous `WM_DPICHANGED` and winit overrides the
+    /// size, apply `target` a second time at the destination DPI.
+    pub(crate) fn apply_outer_rect(hwnd: isize, target: Rect) -> Result<(), String> {
+        let raw = hwnd as HWND;
+        let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        let [left, top, right, bottom] = target;
+        let width = (right - left).max(1);
+        let height = (bottom - top).max(1);
+        if unsafe { SetWindowPos(raw, std::ptr::null_mut(), left, top, width, height, flags) } == 0
+        {
+            return Err(format!("SetWindowPos: {}", std::io::Error::last_os_error()));
+        }
+        let mut actual = RECT::default();
+        if unsafe { GetWindowRect(raw, &mut actual) } != 0
+            && rect(actual) != target
+            && unsafe { SetWindowPos(raw, std::ptr::null_mut(), left, top, width, height, flags) }
+                == 0
+        {
+            return Err(format!("SetWindowPos: {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     /// While the window `hwnd` is shown under DWM's cloak, before its first

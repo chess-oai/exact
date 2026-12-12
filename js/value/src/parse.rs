@@ -650,50 +650,42 @@ impl<'a> Parser<'a> {
     fn string(&mut self) -> Result<&str, Error> {
         let start = self.at;
         let end = scan_string_plain(self.bytes, start);
-        if self.bytes.get(end) == Some(&b'"') {
+        let text = if self.bytes.get(end) == Some(&b'"') {
             self.at = end + 1;
             if let Some(src) = self.source {
                 return Ok(&src[start..end]);
             }
-            return std::str::from_utf8(&self.bytes[start..end])
-                .map_err(|_| self.error_at(self.at, Code::InvalidUnicodeCodePoint));
-        }
-        self.string_slow(start, end)
+            &self.bytes[start..end]
+        } else {
+            self.string_slow(start, end)?;
+            &self.scratch
+        };
+        std::str::from_utf8(text).map_err(|err| {
+            // serde_json counts back from the closing quote using the decoded length.
+            let tail = text.len() - err.valid_up_to();
+            self.error_at(self.at - tail, Code::InvalidUnicodeCodePoint)
+        })
     }
 
     #[cold]
-    fn string_slow(&mut self, mut start: usize, mut at: usize) -> Result<&str, Error> {
+    fn string_slow(&mut self, mut start: usize, at: usize) -> Result<(), Error> {
         self.scratch.clear();
         self.at = at;
         loop {
-            match self.peek() {
+            let end = self.at;
+            match self.next() {
                 None => return Err(self.error(Code::EofWhileParsingString)),
                 Some(b'"') => {
-                    let end = self.at;
-                    self.at = end + 1;
-                    if self.scratch.is_empty() {
-                        if let Some(src) = self.source {
-                            return Ok(&src[start..end]);
-                        }
-                        return std::str::from_utf8(&self.bytes[start..end])
-                            .map_err(|_| self.error_at(self.at, Code::InvalidUnicodeCodePoint));
-                    }
                     self.scratch.extend_from_slice(&self.bytes[start..end]);
-                    return std::str::from_utf8(&self.scratch)
-                        .map_err(|_| self.error_at(self.at, Code::InvalidUnicodeCodePoint));
+                    return Ok(());
                 }
                 Some(b'\\') => {
-                    self.scratch.extend_from_slice(&self.bytes[start..self.at]);
-                    self.at += 1;
+                    self.scratch.extend_from_slice(&self.bytes[start..end]);
                     self.escape()?;
                     start = self.at;
-                    at = scan_string_plain(self.bytes, start);
-                    self.at = at;
+                    self.at = scan_string_plain(self.bytes, start);
                 }
-                Some(_) => {
-                    self.at += 1;
-                    return Err(self.error(Code::ControlCharacterWhileParsingString));
-                }
+                Some(_) => return Err(self.error(Code::ControlCharacterWhileParsingString)),
             }
         }
     }

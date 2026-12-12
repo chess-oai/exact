@@ -823,6 +823,17 @@ pub(crate) fn scan_keyframes(
                     continue;
                 };
                 let value = crate::motion::folded(&a.name, &value, motion_tokens).unwrap_or(value);
+                let value = if a.name == "transform" {
+                    match crate::box_transform::validate_literal(&value) {
+                        Ok(normalized) => normalized.unwrap_or(value),
+                        Err(_) => {
+                            ok = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    value
+                };
                 for name in names {
                     let css_val = match Property::from_author_name(name) {
                         Some(p) if p.is_color() => "transparent",
@@ -1046,6 +1057,8 @@ fn check_timeline_rows(
                             | Property::Translate
                             | Property::Scale
                             | Property::Rotate
+                            | Property::Transform
+                            | Property::Visibility
                     ) && !Property::PAINT.contains(p)
                 })
             });
@@ -1053,7 +1066,7 @@ fn check_timeline_rows(
                 return crate::err(
                     "lower-timeline-row",
                     format!(
-                        "`keyframes {}` animates `{}`, and this `animation` follows an `animation-timeline`: a timeline drives paint rows only (opacity, translate, scale, rotate, the colours, box-shadow), never layout or geometry (LLP 1057.003 Q1)",
+                        "`keyframes {}` animates `{}`, and this `animation` follows an `animation-timeline`: a timeline drives paint rows only (opacity, translate, scale, rotate, transform, the colours, box-shadow), never layout or geometry (LLP 1057.003 Q1)",
                         a.name,
                         p.name()
                     ),

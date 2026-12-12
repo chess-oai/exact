@@ -265,7 +265,8 @@ pub(crate) fn kind(arena: &NodeArena, slot: u32) -> Kind {
         NodeType::Text if sized => Kind::Monolithic(Some(FragmentRefusal::Height)),
         NodeType::Text
             if crate::text::Markup::from_prop(arena.props(slot).str(crate::PropId::Markup))
-                == crate::text::Markup::Markdown =>
+                == crate::text::Markup::Markdown
+                || arena.has_atoms(slot) =>
         {
             Kind::Monolithic(Some(FragmentRefusal::Markdown))
         }

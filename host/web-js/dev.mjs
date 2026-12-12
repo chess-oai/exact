@@ -21,10 +21,10 @@ import { compilerError, compilerWarnings, developmentStoreName, INPUT_TREE, OUTP
 import { builtSettings } from '../../js/bake/src/__exact_env.mjs';
 import { alsoOnIPv6Loopback, appManifestDigest, appSources, buildFileCards, listenDelay, replaceBuild, saveTrace, sendStaticBody, watchLauncher, webContentType, authCallbackHeaders } from '../web/serve.mjs';
 import { sendDevBody } from '../web/compression.mjs';
-import { generationFile, generationOf, generationPath, servedFile } from '../web/generations.mjs';
+import { foreignBeside, generationFile, generationOf, generationPath, servedFile } from '../web/generations.mjs';
 import { besidePattern } from '../web/beside.mjs';
 import { agentParameters, editQuery } from '../web/agent-parameters.js';
-import { cargoContractReads, changedContractReads, contractReadReceipt } from '../../scripts/web-build.mjs';
+import { cargoContractReads, changedContractReads, contractReadReceipt, createOutputStage, resolveOutputParent, webOutputRefusal } from '../../scripts/web-build.mjs';
 import { partitionWebRoots, webSourceRoots } from '../web/build.mjs';
 import { applyManifest, cargoEnvironment, currentManifest, shaderWatchRoots, withManifest } from '../../scripts/app.mjs';
 import { within } from '../../scripts/paths.mjs';
@@ -36,7 +36,7 @@ import { projectCanvas } from '../../scripts/forma-canvas.mjs';
 import { mapCard, residentPlanMaps } from '../../scripts/forma-inspect.mjs';
 import { serveCommands, serveReport, streamFrame } from '../../scripts/forma-builds.mjs';
 import { EXE, depInfoOf, fresh, freshCompiler, webCompiler, webCompilerFrom } from './module.mjs';
-import { RustMissing, launch, rustMissing, toolEnv } from '../../scripts/tools.mjs';
+import { RustMissing, compilerCargo, hasDevFlags, launch, rustMissing, toolEnv } from '../../scripts/tools.mjs';
 import { developmentStatePrefix, hostModuleSources } from './glue.mjs';
 import { engagement, whenRendered } from '../web/engagement.js';
 import { schemeHead } from '../web/look.mjs';
@@ -47,6 +47,7 @@ import { DEV_STATUS_TYPE, FAILED, PHASE, gist } from '../web/dev-phase.mjs';
 import { startupBuilds, stopBuildTree } from '../web/dev-startup.mjs';
 import { findMovedInput, watchDirectoryInputs } from '../web/dev-watch.mjs';
 import { devAttach } from './dev-attach.mjs';
+import { createCargoWatcher, earlyEventMoved, resetBuildWorker, resolveWatchEvent, runDevBuild, stopBuildWorker } from './dev-incremental.mjs';
 import { fileURLToPath } from 'node:url';
 import { declaredSources, installedFileDependencies } from '../../scripts/file-dependencies.mjs';
 
@@ -120,7 +121,12 @@ function devDesign(stage) {
 function mapDesignSource(app, dir) {
   try {
     const file = realpathSync(designPath(app.dir));
-    return JSON.parse(readFileSync(resolve(dir, '.gen', 'app.plan.map.json'), 'utf8')).sources?.find((s) => { try { return realpathSync(s.file) === file; } catch { return false; } })?.sha256 ?? null;
+    const sidecar = resolve(dir, '.gen', 'plan-sources.json'), mapPath = resolve(dir, '.gen', 'app.plan.map.json');
+    if (existsSync(sidecar) && (!existsSync(mapPath) || statSync(sidecar).mtimeMs >= statSync(mapPath).mtimeMs)) {
+      const list = JSON.parse(readFileSync(sidecar, 'utf8'));
+      if (Array.isArray(list)) return list.find(([p]) => { try { return realpathSync(p) === file; } catch { return false; } })?.[1] ?? null;
+    }
+    return JSON.parse(readFileSync(mapPath, 'utf8')).sources?.find((s) => { try { return realpathSync(s.file) === file; } catch { return false; } })?.sha256 ?? null;
   } catch { return null; }
 }
 
@@ -135,37 +141,33 @@ function mapDesignSource(app, dir) {
  * With none, it is published whatever moved. `cancelled()` still sets it
  * aside during shutdown, including the final startup attempt. */
 export function build(app, dist, keep = () => false, compiler = null, superseded = null, cancelled = () => false) {
-  // One stage per dist: two loops on one target/ (two apps outside a workspace, or one CARGO_TARGET_DIR) never
-  // build into each other's.
-  const stage = resolve(app.target, 'web-js-dev-stage', createHash('sha256').update(resolve(dist)).digest('hex').slice(0, 16));
-  rmSync(stage, { recursive: true, force: true });
+  // Stage beside dist (on its volume, so replaceBuild never hits EXDEV) after checking destination ownership.
+  let target, stage, checkOutput;
+  try { ({ target, stage, checkOutput } = createOutputStage(dist, foreignBeside)); }
+  catch (error) { return Promise.resolve({ packages: { trees: [], shallow: [], sources: [] }, error: error.message }); }
+  let liveStage = stage;
+  const dropStage = () => { if (!liveStage) return; rmSync(liveStage, { recursive: true, force: true }); liveStage = null; process.removeListener('exit', dropStage); };
+  process.once('exit', dropStage);
   // The app's `file:` packages as their directories hold them, before the build begins: installed during it, they
   // would be sources moved since it began, and it would be set aside (#115).
-  try { installedFileDependencies(app.dir); } catch (error) { applyManifest(app, currentManifest(app), { idOnly: true }); return Promise.resolve({ packages: devPackages(stage), error: error.message }); }
-  const began = Date.now(), sources = appSources(app.dir, resolve(dist)).digest, manifest = currentManifest(app), shown = withManifest(app, manifest);
+  try { installedFileDependencies(app.dir); } catch (error) { dropStage(); applyManifest(app, currentManifest(app), { idOnly: true }); return Promise.resolve({ packages: { trees: [], shallow: [], sources: [] }, error: error.message }); }
+  const began = Date.now(), sources = appSources(app.dir, target, { stat: false }).digest, manifest = currentManifest(app), shown = withManifest(app, manifest);
   // The app's own inputs beside its Contract sources, and which were there.
   const own = [designPath(app.dir) ?? resolve(app.dir, 'app.forma'), resolve(app.dir, 'app.ts'), resolve(app.dir, 'app.json'), resolve(app.dir, '.exact/backend-origin'), resolve(app.dir, '.env.local'), resolve(app.dir, '.env')];
   const there = new Set(own.filter((path) => existsSync(path)));
   const known = new Set(lastSources.filter((path) => existsSync(path)));
   return new Promise((resolveDone) => {
     const done = (result) => { if (!result.superseded) applyManifest(app, manifest, { idOnly: Boolean(result.error) }); resolveDone(result); };
-    // The JS target's shell-only build, with host/web/build.mjs's completion marker.
-    const child = building = spawn(process.execPath, [resolve(root, 'host/web-js/build.mjs'), app.name, ...(manifest ? ['--resolved-app-id', manifest.app.id] : []), '--out', stage, '--render', 'none', '--dev'],
-      { cwd: root, env: { ...process.env, EXACT_APP_DIR: app.dir, ...(compiler ? { EXACT_WEB_COMPILER: compiler } : {}) }, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true });
-    let log = '';
-    child.stdout.on('data', (d) => { log += d; });
-    child.stderr.on('data', (d) => { log += d; });
-    // EXACT_DEV_BUILD_HOLD_MS (a test's): the build's end taken that much later, as a slow one ends.
+    const buildArgs = [app.name, ...(manifest ? ['--resolved-app-id', manifest.app.id] : []), '--out', stage, '--render', 'none', '--dev'];
+    const buildEnv = { ...process.env, EXACT_APP_DIR: app.dir, ...(compiler ? { EXACT_WEB_COMPILER: compiler } : {}) };
     const hold = Number(process.env.EXACT_DEV_BUILD_HOLD_MS) || 0;
-    // Its end is its whole group's (cargo and the compilers it ran, which
-    // outlive a stopped leader for a moment, holding Cargo's lock): waited
-    // for, 5 s at most before they are killed.
     const groupGone = (then, until = Date.now() + 5000) => {
       try { process.kill(-child.pid, 0); } catch (e) { if (e.code === 'ESRCH') { clearTimeout(child.escalate); return then(); } }
       if (Date.now() > until) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }
       setTimeout(() => groupGone(then, until), 20);
     };
-    child.on('exit', (code) => groupGone(() => setTimeout(() => {
+    const onDone = (code, log, exited) => {
+      const finish = () => setTimeout(() => {
       building = null;
       const packages = devPackages(stage);
       // Or a source it read moved since it began (a watcher's event can come
@@ -177,7 +179,7 @@ export function build(app, dist, keep = () => false, compiler = null, superseded
       lastSources = packages.sources;
       const newer = () => packages.sources.some((path) => { try { return since(path); } catch { return known.has(path); } })
         || own.some((path) => { try { lstatSync(path); } catch { return there.has(path); } return !there.has(path) || since(path); });
-      const setAside = () => { rmSync(stage, { recursive: true, force: true }); done({ superseded: true, packages }); };
+      const setAside = () => { dropStage(); done({ superseded: true, packages }); };
       const moved = () => cancelled() || (superseded && (superseded() || newer()));
       // A failed one too: its errors may be of files since edited.
       if (moved()) return setAside();
@@ -186,39 +188,50 @@ export function build(app, dist, keep = () => false, compiler = null, superseded
       if (types) console.log(types);
       // What it said: its last 12 lines, or from the compiler's first error when those leave it out.
       const said = log.split('\n').filter((l) => l.trim() && !/^\s*(Compiling|Finished|Running|warning)/.test(l) && !compilerWarnings(l).length), first = said.findIndex(compilerError);
-      if (code !== 0) { rmSync(stage, { recursive: true, force: true }); return done({ packages, error: said.slice(first >= 0 ? Math.min(first, Math.max(0, said.length - 12)) : -12).join('\n') || `build exited ${code}` }); }
+      const attachRoots = (roots, complete) => {
+        packages.roots = roots;
+        packages.complete = complete;
+        packages.sources = [...new Set([...packages.sources, ...roots.filter(r => r.file).map(r => r.file)])];
+        lastSources = packages.sources;
+      };
+      if (code !== 0) {
+        dropStage();
+        try { attachRoots(webSourceRoots(shown, true), false); } catch { /* manifest or cargo metadata itself broken */ }
+        return done({ packages, error: said.slice(first >= 0 ? Math.min(first, Math.max(0, said.length - 12)) : -12).join('\n') || `build exited ${code}`, ...(/^error \[rust-missing\]:/m.test(log) ? { rustMissing: true } : {}) });
+      }
       let cargo, roots;
       try { roots = webSourceRoots(shown, true); cargo = cargoContractReads(roots, began); }
-      catch (error) { rmSync(stage, { recursive: true, force: true }); return done({ packages, error: error.message }); }
-      packages.roots = roots;
-      const files = roots.filter(root => root.file).map(root => root.file);
-      packages.sources = [...new Set([...packages.sources, ...files])];
-      lastSources = packages.sources;
+      catch (error) { dropStage(); return done({ packages, error: error.message, ...(error?.rustMissing ? { rustMissing: error } : {}) }); }
+      attachRoots(roots, true);
       if (changedContractReads(cargo).length) return setAside();
       const logic = readFileSync(resolve(stage, '.exact-dev-logic.json'), 'utf8').trim();
       const design = devDesign(stage), designSource = mapDesignSource(app, stage);
       if (keep(design, logic)) {
         return setImmediate(() => {
           if (moved() || changedContractReads(cargo).length) return setAside();
-          rmSync(stage, { recursive: true, force: true }); done({ error: null, logic, packages, design, designSource, kept: true, warnings: compilerWarnings(log) });
+          dropStage(); done({ error: null, logic, packages, design, designSource, kept: true, warnings: compilerWarnings(log) });
         });
       }
       let filesBuilt;
       try {
         // `sources` as host/web/build.mjs records it: null when a file came or went while it built.
-        const after = appSources(app.dir, resolve(dist)).digest;
+        const after = appSources(app.dir, target, { stat: false }).digest;
         filesBuilt = buildFileCards(stage);
         writeFileSync(resolve(stage, '.exact-build.json'), JSON.stringify({ exactBuild: 1, target: 'js', app: { id: shown.id, name: shown.displayName },
           manifestSha256: appManifestDigest(shown), files: filesBuilt, sources: after === sources ? after : null,
           reads: { contract: contractReadReceipt(resolve(stage, '.gen')), cargo }, ...builtSettings(stage) }) + '\n');
-      } catch (error) { rmSync(stage, { recursive: true, force: true }); return done({ packages, error: error.message }); }
+      } catch (error) { dropStage(); return done({ packages, error: error.message, ...(error?.rustMissing ? { rustMissing: error } : {}) }); }
       // Once more after the watchers' events queued meanwhile are taken.
       setImmediate(() => {
         if (moved() || changedContractReads(cargo).length) return setAside();
-        replaceBuild(stage, dist);
+        try { replaceBuild(stage, target, checkOutput); liveStage = null; process.removeListener('exit', dropStage); }
+        catch (error) { dropStage(); return done({ packages, error: error.message }); }
         done({ error: null, logic, packages, design, designSource, files: filesBuilt, warnings: compilerWarnings(log) });
       });
-    }, hold)));
+    }, hold);
+      if (exited) groupGone(finish); else finish();
+    };
+    const child = building = runDevBuild({ root, args: buildArgs, env: buildEnv, compilerPath: compiler, hasMounts: Object.keys(manifest?.typescript?.sources ?? {}).length > 0, isEdit: Boolean(superseded), onDone });
   });
 }
 
@@ -246,12 +259,14 @@ const compilerCopy = (app) => resolve(app.target, `web-js-dev-compiler-${app.nam
 
 /** Build `app` on the JS target and serve it with reload, until the process ends. */
 export async function devJs({ app, dist, port, host, origins, gate, lan, allowHosts = [], remoteAsked = { remote: null, tunnel: null, plugin: false, hosts: [] }, residentPort = 0, pairTtlMs, devFlags = {} }) {
+  const distRefusal = (() => { dist = resolveOutputParent(resolve(dist)); return webOutputRefusal({ arg: process.env.EXACT_WEB_DIST || dist, path: dist }) ?? foreignBeside(dist); })();
+  if (distRefusal) { console.error(distRefusal); process.exit(2); }
   let stopping = false, shutdown = null, controls = null;
   // A design (`exact-web-js design`), read from the compiler with no build: a value-only edit's and a scrub's.
   // Optimised (host-dev), built as the loop starts and again after any edit that is not a design's, so it is the
   // compiler the builds use; until it is, the debug compiler answers. A verified tool set can supply the reader
   // while the optimized build is stale (LLP 1174 D5).
-  const ownTool = resolve(process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : resolve(root, 'target'), `host-dev/exact-web-js${EXE}`);
+  const targetDir = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : resolve(root, 'target'), ownTool = resolve(targetDir, `host-dev/exact-web-js${EXE}`), debugTool = resolve(targetDir, `debug/exact-web-js${EXE}`);
   const tool = { path: ownTool, ready: false, built: null, child: null, cleaner: null };
   const readerCompiler = () => webCompilerFrom(process.env, { rehash: true });
   let checkedUntil = 0, current = false;
@@ -274,7 +289,7 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
   };
   const stopCompilers = () => {
     for (const child of [building, tool.child, tool.cleaner, patcher.child, ...readers]) stopGroup(child);
-    return Promise.all(toolExits);
+    return Promise.all([...toolExits, stopBuildWorker()]);
   };
   const startup = startupBuilds();
   startup.handoff(() => shutdown ??= (async () => { stopping = true; await stopCompilers(); process.exit(); })());
@@ -291,10 +306,10 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
   for (let moved = false, tries = 1; ; moved = false, tries++) {
     const begun = Date.now();
     const earlyWatch = (base, input) => watch(base, { recursive: true }, (_, name) => {
-      if (!moved && name && input(name) && movedSince(resolve(base, name), begun)) moved = true;
+      if (!moved && earlyEventMoved(base, name, begun, { input, skipped, movedSince, findMovedInput })) moved = true;
     });
     const early = [
-      earlyWatch(app.dir, name => (!skipped.test(name) && name !== 'app.contract.d.ts') || backendFile(name) || settingsFile(name)),
+      earlyWatch(app.dir, name => { const p = resolve(app.dir, name); return !within(dist, p) && !p.startsWith(`${dist}.`) && ((!skipped.test(name) && name !== 'app.contract.d.ts') || backendFile(name) || settingsFile(name)); }),
       earlyWatch(resolve(root, 'host/web-js'), name => !skipped.test(name)),
     ];
     try { built = await build(app, dist, () => false, null, tries < 3 ? () => moved : null, () => stopping); } finally { for (const w of early) w.close(); }
@@ -334,7 +349,11 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
     else console.log('the compiler warns of nothing now');
     warned = warnings.join('\n');
   };
-  if (error) console.log(`JS target: ${app.name} does not build; its errors show in the page\n${error}`);
+  const reportBuildError = (res, prefix) => {
+    const say = (line) => console.log(`${prefix}\n${line}`);
+    if (res.rustMissing?.say) res.rustMissing.say(false, '', say); else { if (res.rustMissing) process.exitCode ||= 1; say(res.error); }
+  };
+  if (error) reportBuildError(built, `JS target: ${app.name} does not build; its errors show in the page`);
   else console.log(`JS target: ${app.name} built in ${Date.now() - t0} ms`);
   warn(built.warnings);
   // Ready lines wait for the server to answer (and its doors), as a test or an agent connects on them.
@@ -437,7 +456,8 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
     const started = new Date();
     // In the scripts' Cargo environment (`cargoEnvironment`): Cargo builds ibex2 and all above it again whenever a
     // build into host-dev names another macOS deployment target than the last, and a design edit waits that out.
-    const child = tool.child = spawn('cargo', ['build', '-q', '--profile', 'host-dev', '-p', 'exact-web-js'], { cwd: root, env: cargoEnvironment(), stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32', windowsHide: true });
+    const cargo = compilerCargo('build', process.env, targetDir, { pkg: 'exact-web-js', extra: ['--profile', 'host-dev'] });
+    const child = tool.child = spawn(cargo.cmd, cargo.pre, { cwd: root, env: cargo.env, stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32', windowsHide: true });
     let err = '';
     child.stderr.on('data', (d) => { err = (err + d).slice(-64000); });
     child.on('error', (e) => { if (tool.child === child) { tool.child = null; console.log(`the design reader did not build (design edits take the full build): ${e.message}`); resumeAfterReader(); } });
@@ -459,7 +479,8 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
         cleaned = true;
         console.log(`the design reader did not link (stale incremental state in ${stale.join(', ')}): cleaning ${stale.length === 1 ? 'it' : 'them'} from host-dev and building it again`);
         // A group of its own, which the loop's stop ends too.
-        const clean = tool.cleaner = spawn('cargo', ['clean', '-q', '--profile', 'host-dev', ...stale.flatMap((c) => ['-p', c])], { cwd: root, stdio: 'ignore', detached: process.platform !== 'win32', windowsHide: true });
+        const cleanCargo = compilerCargo('clean', process.env, targetDir, { pkg: null, extra: ['--profile', 'host-dev', ...stale.flatMap((c) => ['-p', c])] });
+        const clean = tool.cleaner = spawn(cleanCargo.cmd, cleanCargo.pre, { cwd: root, env: cleanCargo.env, stdio: 'ignore', detached: process.platform !== 'win32', windowsHide: true });
         clean.on('exit', (code) => {
           if (tool.cleaner !== clean) return;
           tool.cleaner = null;
@@ -596,7 +617,7 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
   const previewOptions = { app, root, appDist: dist, channel: () => forma?.channel, design: () => design?.digest ?? null, idleMs: Number(process.env.EXACT_DEV_GALLERY_IDLE_MS) || undefined,
     // (The reader's binary while it is fresh, asked without building it or the reader again; else no table yet.)
     tableTool: () => (tool.ready && tool.path && toolCurrent() ? launch(tool.path) : null),
-    compiler: () => { const copy = compilerCopy(app); return freshCompiler(copy) ? copy : null; },
+    compiler: () => { const copy = compilerCopy(app); return !(hasDevFlags(process.env) && freshCompiler(debugTool)) && freshCompiler(copy) ? copy : null; },
   };
   const gallery = galleryLoop({ ...previewOptions,
     client: (n, epoch, numbered) => client(n, null, { epoch, numbered, base: '/__dev/gallery', stream: '/__dev/gallery/stream', page: 'gallery' }) });
@@ -700,7 +721,7 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
     // target/ may have linked one since, not yet dated to its start).
     if (tool.ready && tool.built !== null && freshCompiler(tool.path)) copyCompiler(tool.path, copy, tool.built);
     const explicit = process.env.EXACT_WEB_COMPILER;
-    const compiler = explicit && freshCompiler(explicit) ? explicit : freshCompiler(copy) ? copy : null;
+    const compiler = explicit && freshCompiler(explicit) ? explicit : !(hasDevFlags(process.env) && freshCompiler(debugTool)) && freshCompiler(copy) ? copy : null;
     // Anything else may move the compiler: the design tool is built again.
     if (!designOnly) buildTool();
     // What a full build reads from disk is what changed since it began.
@@ -712,6 +733,7 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
       && next.structure === design.structure && next.tokens.length === design.tokens.length
       && next.tokens.every((t, i) => t.name === design.tokens[i].name && String(t.accent) === String(design.tokens[i].accent) && (!t.inline || same(t, design.tokens[i])));
     buildBegan = Date.now();
+    if (pendingEdits.some(p => within(resolve(root, 'host/web-js'), p) || within(resolve(root, 'host/web'), p))) resetBuildWorker();
     console.log(`edit → building${checking ? ' (checking the batch)' : ''}`);
     built = await build(app, dist, keep, compiler, () => inputs !== began, () => stopping);
     if (stopping) return;
@@ -739,7 +761,7 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
     if (error) {
       for (const p of pendingEdits) edited.add(p);
       for (const p of pendingAppeared) appeared.add(p);
-      console.log(`build failed in ${Date.now() - t} ms; the page keeps the last good build\n${error}`); push({ error });
+      reportBuildError(built, `build failed in ${Date.now() - t} ms; the page keeps the last good build`); push({ error });
     }
     else if (built.kept) {
       const tokens = built.design.tokens.filter((t, i) => !same(t, from.tokens[i]));
@@ -786,7 +808,7 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
       publishedGeneration = generationOf(dist);
       sayReady(`edit → plan ready ${Date.now() - at} ms (rebuilt in ${Date.now() - t} ms) · ${clients.size} page${clients.size === 1 ? '' : 's'} reloading`);
       warn(built.warnings); pending.set(++seq, { written: wrote, seen: at, published: Date.now() }); while (pending.size > 8) pending.delete(pending.keys().next().value);
-      push({ reload: seq, revision: logicRevision }); gallery.appChanged(); // after the app's reload is published
+      push({ reload: seq, revision: logicRevision, app: app.id }); gallery.appChanged(); // after the app's reload is published
     }
     if (again) { again = false; rebuild(); }
   };
@@ -813,33 +835,22 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
   };
   // A build reading a tree (the assets it copies) is reported too on macOS:
   // a path not modified since the last build started is no edit.
-  const changed = (base, skip = skipped, fresh = true, only = null, scanRoot = base) => (_, name) => {
+  const changed = (base, skip = skipped, fresh = true, only = null, scanRoot = base) => (_, rawName) => {
     if (stopping) return;
-    let path = resolve(base, name ?? '');
     const appDir = base === app.dir;
     const isFrameOnly = (n, p) => appDir && (n === 'frames' || (n?.startsWith('frames/') && (n.endsWith('.contract') || n.endsWith('.fixture.mts')))) && !compilerInput(p);
     // Skip build outputs, editor temporaries, and generated app.contract.d.ts; keep compiler inputs, settings, and backend-origin.
     const ignored = (n, p) => ((skip.test(n) || skipCargoTarget(p)) && !compilerInput(p) && !(appDir && (backendFile(n) || settingsFile(n))))
       || (appDir && (n === 'app.contract.d.ts' || (OUTPUT.test(n) && !outputIsInput(n)))) || temporaryOfSource(p);
-    if (name && ignored(name, path)) return;
-    let backendMoved = false;
-    if (appDir && name && backendFile(name)) { if (backendOf() === backendSeen) return; backendMoved = true; }
-    // A nameless watch event (e.g. Windows ReadDirectoryChangesW overflow during target/ writes) is an edit only if an input moved.
-    if (fresh && !name) {
-      if (only) { if (!movedSince(only, since)) return; path = only; }
-      else if (appDir && backendOf() !== backendSeen) { path = resolve(app.dir, '.exact/backend-origin'); backendMoved = true; }
-      else {
-        const hit = findMovedInput(scanRoot, since, { movedSince, sources: presentSources,
-          skipSource: (src) => appDir && (src === resolve(app.dir, 'app.contract.d.ts') || backendFile(relative(base, src).replaceAll(sep, '/'))),
-          skipDir: (rel, full) => skip.test(rel) || skipCargoTarget(full),
-          isSkipped: (rel, full) => ignored(rel, full) || isFrameOnly(rel, full) });
-        if (!hit) return;
-        name = relative(scanRoot, hit).replaceAll(sep, '/');
-        path = scanRoot === base ? hit : resolve(base, name);
-      }
-    }
-    // A package's events are all edits: a link replaced by one to an older file is newer than nothing.
-    if (fresh && name && !backendMoved && !movedSince(path, since)) return;
+    const resolved = resolveWatchEvent({
+      base, rawName, fresh, only, scanRoot, since, appDir, appRoot: app.dir,
+      ignored, isFrameOnly, backendFile, backendMovedCheck: () => backendOf() !== backendSeen,
+      movedSince, findMovedInput, presentSources,
+      skipDir: (rel, full) => skip.test(rel) || skipCargoTarget(full),
+      known: p => compilerInput(p) || presentSources.has(p),
+    });
+    if (!resolved) return;
+    const { name, path } = resolved;
     if (isFrameOnly(name, path)) { if (name !== 'frames') frames.changed([path]); return; }
     if (!timer) written = saved = Date.now();
     edited.add(path);
@@ -877,10 +888,11 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
   let skipCargoTarget = () => false;
   // A source, or a directory holding one (its event names the directory).
   const compilerInput = path => compilerSources.has(path) || [...compilerSources].some(s => s.startsWith(path + sep));
-  const watchPackages = ({ trees = [], shallow = [], sources = [], roots } = {}) => {
+  const watchCargoRoots = createCargoWatcher({ packages, watchers, watch, changed, skipped, compilerInput });
+  const watchPackages = ({ trees = [], shallow = [], sources = [], roots, complete = Boolean(roots) } = {}) => {
     // A successful build replaces the input set. A failed build can still
-    // report new reads whose next edit will repair it.
-    if (roots) { compilerSources.clear(); presentSources.clear(); }
+    // report new reads and Cargo roots whose next edit will repair it.
+    if (complete) { compilerSources.clear(); presentSources.clear(); }
     for (const source of sources) { const full = resolve(source); compilerSources.add(full); if (existsSync(full)) presentSources.add(full); }
     for (const own of ['.env', '.env.local', 'app.forma', 'app.json', 'app.ts']) { const full = resolve(app.dir, own); if (existsSync(full)) presentSources.add(full); }
     for (const dir of trees) {
@@ -898,8 +910,8 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
     }
     for (const [dir, old] of packageEntries) {
       const names = directories.get(dir);
-      if (!roots && !names) continue;
-      if (!roots) for (const name of old.names) names.add(name);
+      if (!complete && !names) continue;
+      if (!complete) for (const name of old.names) names.add(name);
       if (names?.size === old.names.size && [...names].every(name => old.names.has(name))) {
         directories.delete(dir);
         continue;
@@ -916,29 +928,10 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
     // changed entry or link target, rather than every notification. An
     // installed `file:` package is watched at its declared directory too,
     // where its files are edited: an install of links reports none of that.
-    const watchCargo = (dir, at, file) => {
-      const key = `cargo:${at}:${file ?? ''}`;
-      if (packages.has(key) || !existsSync(at)) return;
-      packages.add(key);
-      const notify = changed(dir, skipped, true, file ? resolve(at, basename(file)) : null, at);
-      watchers.push(watch(at, { recursive: !file }, (event, name) => {
-        if (file && !name) name = basename(file);
-        if (file && name !== basename(file)) return;
-        const path = resolve(dir, name ?? '');
-        if (/(?:^|[\\/])\.exact[\\/]shells(?:[\\/]|$)/.test(path)) return;
-        if (name && !compilerInput(path) && !existsSync(path)) return;
-        notify(event, name);
-      }));
-    };
     if (!roots) return;
     const { active, skipTarget } = partitionWebRoots(roots);
     skipCargoTarget = skipTarget;
-    const declared = declaredSources(app.dir);
-    for (const input of active) {
-      const file = input.file, dir = file ? dirname(file) : input, source = declared(dir);
-      watchCargo(dir, dir, file);
-      if (source && source !== dir) watchCargo(dir, source, file);
-    }
+    watchCargoRoots(active, declaredSources(app.dir));
   };
   watchPackages(built.packages);
   // The first build was served though a source moved during its last try:
@@ -959,7 +952,7 @@ export async function devJs({ app, dist, port, host, origins, gate, lan, allowHo
   // new whatever its number. A loop that has published none (0) leaves the page its document and ends a reload held
   // for the loop before it.
   // A gallery page's (dev-gallery.mjs): its own stream, design and checkpoint routes, `page: 'gallery'`, no `navigate`.
-  const client = (n, revision, { base = '/__dev', stream = '/__dev/page', page = null, key = page, epoch = pageEpoch, numbered = true } = {}) => `<script>(()=>{const fetch=globalThis.fetch.bind(globalThis),seq=${n},logicRevision=${JSON.stringify(revision)},es=new EventSource('${stream}');let reloading=false,latest;const boundary=globalThis.__exactDevReplacement=(${replacementBoundary.toString()})(${engagement.toString()});Promise.resolve().then(()=>ready()).then(()=>Object.assign(globalThis.exact,{replacementBoundary:boundary,devError:show}));
+  const client = (n, revision, { base = '/__dev', stream = '/__dev/page', page = null, key = page, epoch = pageEpoch, numbered = true } = {}) => `<script>(()=>{const fetch=globalThis.fetch.bind(globalThis),seq=${n},logicRevision=${JSON.stringify(revision)},appId=${JSON.stringify(app.id)},loopId=${JSON.stringify(epoch)},es=new EventSource('${stream}');let reloading=false,latest;const boundary=globalThis.__exactDevReplacement=(${replacementBoundary.toString()})(${engagement.toString()});Promise.resolve().then(()=>ready()).then(()=>Object.assign(globalThis.exact,{replacementBoundary:boundary,devError:show}));
 let overlay;
 const errors=new Map(),show=(message,source='app')=>{
   if(message)errors.set(source,message);else if(!errors.delete(source))return;
@@ -972,9 +965,9 @@ const errors=new Map(),show=(message,source='app')=>{
   overlay.textContent=[...errors.values()].join('\\n\\n')+'\\n(click to dismiss)';
 };
 const encode=v=>typeof v==='number'&&(!Number.isFinite(v)||Object.is(v,-0))?{$exactNumber:Object.is(v,-0)?'-0':String(v)}:Array.isArray(v)?v.map(encode):v;
-const capture=logic=>{const x=globalThis.exact;return{generation:x.clock.generation,epoch:x.clock.epoch,time:x.clock.now,slots:[...x.state[0],...[...(globalThis.__exactDevPanels?.live??[])].filter(s=>!s.n.gone)].map(s=>s.n.devPersist!==undefined?[s.n.devName,s.n.devType,encode(s()),s.n.devPersist]:[s.n.devName,s.n.devType,encode(s())]).concat(globalThis.__exactDevPanels?.left()??[]),answers:logic?[]:x.resources.filter(r=>!r.owned&&!r.failed&&!r.ticket&&!r.waiting&&!r.ov&&r.settled!==undefined).map(r=>[r.name,r.source,encode(r.settled),encode(r.value),r.devType,!!r.store]),carryAnswers:!logic,modes:ch.before?.mode??x.modes?.read()??null,...globalThis.__exactDevRecords()}};
+const capture=logic=>{const x=globalThis.exact;return{app:appId,generation:x.clock.generation,epoch:x.clock.epoch,time:x.clock.now,slots:[...x.state[0],...[...(globalThis.__exactDevPanels?.live??[])].filter(s=>!s.n.gone)].map(s=>s.n.devPersist!==undefined?[s.n.devName,s.n.devType,encode(s()),s.n.devPersist]:[s.n.devName,s.n.devType,encode(s())]).concat(globalThis.__exactDevPanels?.left()??[]),answers:logic?[]:x.resources.filter(r=>!r.owned&&!r.failed&&!r.ticket&&!r.waiting&&!r.ov&&r.settled!==undefined).map(r=>[r.name,r.source,encode(r.settled),encode(r.value),r.devType,!!r.store]),carryAnswers:!logic,modes:ch.before?.mode??x.modes?.read()??null,...globalThis.__exactDevRecords()}};
 const restored=document.querySelector('script[type="application/vnd.exact.dev-checkpoint"]'),q=new URLSearchParams(location.search),devKeys=new Set(${JSON.stringify(agentParameters)}),admission=['','1'].includes(q.get('agent'))?[...q].filter(([k])=>devKeys.has(k)):null;
-if(restored){const restoredSeq=Number(restored.dataset.seq);console.info('exact dev reload: restored',restoredSeq);const t=setInterval(()=>{const b=document.getElementById('exact-root')?.dataset.bootMs;if(b!=null){clearInterval(t);Promise.resolve(globalThis.exact?.ready).then(()=>{console.info('exact dev reload: runtime up',restoredSeq);fetch('${base}/reloaded?seq='+restoredSeq+'&boot='+b+'&at='+Date.now(),{method:'POST'})})}},2)}
+if(restored){console.info('exact dev reload: restored',seq);const t=setInterval(()=>{const b=document.getElementById('exact-root')?.dataset.bootMs;if(b!=null){clearInterval(t);Promise.resolve(globalThis.exact?.ready).then(()=>{console.info('exact dev reload: runtime up',seq);fetch('${base}/reloaded?seq='+seq+'&boot='+b+'&at='+Date.now(),{method:'POST'})})}},2)}
 const ready=()=>globalThis.exact?Promise.resolve(globalThis.exact.ready):new Promise(ok=>{const t=setInterval(()=>{if(globalThis.exact){clearInterval(t);Promise.resolve(globalThis.exact.ready).then(ok)}},2)});
 let liveQ=Promise.resolve(),liveStatus=null;const live=m=>{liveQ=liveQ.then(async()=>{const x=await ready().then(()=>globalThis.exact),was=x?.designDigest;let sc=m.scrub;const out=x?.design?.(m);if(out?.live==='stale'){const r=await fetch('${base}/design',{cache:'no-store'});if(r.status===200){const f=await r.json();sc=f.scrub;x.design(f)}}if(x?.designDigest!==was&&ch.nonce){clearTimeout(liveStatus);if(sc)liveStatus=setTimeout(status,150);else status()}}).catch(e=>console.error('exact dev:',e))};
 const ch={nonce:null,registered:null,revision:null,before:null,told:null},cp=window!==parent&&/^exact-copy-\\d{1,2}$/.test(window.name),bk=${key ? `(cp?'exact.dev.build:'+window.name:'exact.dev.build')+':${key}'` : "cp?'exact.dev.build:'+window.name:'exact.dev.build'"},bid=(async()=>{const fresh=()=>'web-js-'+crypto.getRandomValues(new Uint32Array(2)).join('');let i;try{i=sessionStorage.getItem(bk)}catch{return fresh()}const t=typeof BroadcastChannel==='function'?new BroadcastChannel('exact.dev.build'):null;if(i&&t){const mine=i;if(await new Promise(done=>{t.onmessage=e=>{if(e.data==='taken:'+mine)done(true)};t.postMessage('who:'+mine);setTimeout(()=>done(false),60)}))i=null}i??=fresh();if(t){const own=i;t.onmessage=e=>{if(e.data==='who:'+own)t.postMessage('taken:'+own)}}try{sessionStorage.setItem(bk,i)}catch{}return i})(),post=(n,b,ms)=>fetch('/__dev/report',{method:'POST',body:JSON.stringify({nonce:n,...b}),...(ms?{signal:AbortSignal.timeout(ms)}:{})}),rep=b=>{const{nonce:n,registered:r}=ch;if(!n)return Promise.resolve();if(ch.queue?.n!==n)ch.queue={n,tail:Promise.resolve()};const q=ch.queue;return q.tail=q.tail.then(async()=>{if(!(await r)||ch.nonce!==n||ch.registered!==r)return;if(!ch.owns||latest)delete b.rendered;await post(n,b,10000).catch(()=>{})})};
@@ -988,10 +981,10 @@ const inspector=ready().then(()=>import('/__dev/inspect.js')).then(m=>{m.install
 let due=false;const moved=()=>{if(due||!ch.nonce)return;due=true;setTimeout(()=>{due=false;const b=facts();if(JSON.stringify(b)!==ch.told){ch.told=JSON.stringify(b);rep(b)}},0)},seen=new MutationObserver(moved);if(cp)ready().then(()=>{globalThis.exact.onAsked=moved});seen.observe(document.documentElement,{attributes:true,attributeFilter:['style','data-x-modes']});seen.observe(document.head,{childList:true,subtree:true,characterData:true});for(const k of['pushState','replaceState']){const w=history[k];history[k]=function(...a){const o=w.apply(this,a);moved();return o}}addEventListener('popstate',moved);addEventListener('hashchange',moved);
 const nav=m=>{liveQ=liveQ.then(async()=>{await ready();const mine=()=>m.stream===ch.nonce;if(!mine())return;const x=globalThis.exact,u=new URL(m.location,location.origin),to=u.pathname+u.search,no=d=>{if(mine())rep({kind:'unsupported',what:'navigate',detail:String(d).slice(0,1024),revision:m.seq})};if(u.origin!==location.origin||u.pathname.startsWith('//'))return no("the location is no path on this page's origin");const there=()=>history.state?.url===to||location.pathname+location.search===to,before=history.state?.url;try{if(!there()){const why=typeof x?.goTo==='function'?x.goTo(to):'this page has no router';if(why)return no(why)}for(let i=0;i<100&&!there()&&history.state?.url===before;i++)await new Promise(ok=>setTimeout(ok,10));if(mine()&&there()&&u.hash!==location.hash)history.replaceState(history.state,'',location.origin+location.pathname+location.search+u.hash)}catch(e){return no(String(e))}moved()}).catch(e=>console.error('exact dev:',e))};
 const pin=m=>{liveQ=liveQ.then(async()=>{await ready();const r=document.documentElement.style,p=m.pin,x=globalThis.exact,was=x.held;let rm=0;x.held=cp&&p?Object.fromEntries([['scheme',!!p.scheme],['rootFontSize',!!p.rootFontSize],...Object.keys(p.mode??{}).map(a=>['mode:'+a,true])]):null;ch.before??={fontSize:r.fontSize,hostFont:r.getPropertyValue('--exact-host-font-size'),mode:x?.modes?.read?.()??{}};const sh=document.getElementById('exact-dev-pin')??document.head.appendChild(Object.assign(document.createElement('style'),{id:'exact-dev-pin'}));const fx=document.querySelector('meta[name="color-scheme"]')?.content,sc=p?.scheme&&(cp||!['light','dark'].includes(fx))?p.scheme:null;sh.textContent=sc?':root{color-scheme:'+sc+(cp?'!important':'')+'}':'';if(cp)x.asked?.scheme?.apply();if((x.systemScheme??null)!==sc){x.systemScheme=sc;dispatchEvent(new Event('resize'))}r.removeProperty('font-size');if(cp&&p?.rootFontSize)r.setProperty('font-size',p.rootFontSize+'px','important');else r.fontSize=p?.rootFontSize?p.rootFontSize+'px':ch.before.fontSize;if(p?.rootFontSize)r.setProperty('--exact-host-font-size',r.fontSize);else if(ch.before.hostFont)r.setProperty('--exact-host-font-size',ch.before.hostFont);else r.removeProperty('--exact-host-font-size');const last=ch.pin?.mode??{},back=Object.fromEntries(Object.entries(ch.before.mode??{}).filter(([a])=>a in last&&!(a in(p?.mode??{}))&&!(cp&&x.asked?.['mode:'+a]))),mode=Object.entries(p?(cp?{...back,...(p.mode??{})}:{...ch.before.mode,...(p.mode??{})}):back);if(mode.length&&x?.modes?.set){const why=x.modes.set(mode);if(why){rm=1;rep({kind:'unsupported',what:'pin.mode',detail:why,revision:m.revision});if(!cp)x.modes.set(Object.entries(ch.before.mode));if(x.held){for(const k of Object.keys(x.held))if(k.startsWith('mode:'))delete x.held[k];for(const [k,on]of Object.entries(was??{}))if(on&&k.startsWith('mode:'))x.held[k]=true}}dispatchEvent(new Event('resize'))}if(p?.contrast)rep({kind:'unsupported',what:'pin.contrast',detail:"a web page cannot pin the browser's contrast",revision:m.revision});for(const [f,on]of Object.entries(was??{}))if(on&&!x.held?.[f])x.asked?.[f]?.apply();if(!p)ch.before=null;ch.pin=p?(cp&&rm?{...p,mode:last}:p):null;ch.revision=m.revision;status()}).catch(e=>console.error('exact dev:',e))};
-es.addEventListener('error',()=>am?.then(a=>a.reset()));es.onmessage=e=>{const m=JSON.parse(e.data),other=!!e.lastEventId&&e.lastEventId!=='${epoch}',newer=m.reload>(other?0:seq);if(newer)latest=m;else if(other&&m.reload===0)latest=null;if('attach' in m&&m.attach!==at){at=window===parent&&!admission?m.attach:null;am?.then(a=>a.reset())}if(String(m.kind).startsWith('attach-')){if(at)attacher().then(a=>a.frame(m));return}if(m.kind==='forma-batch'||m.kind==='forma-snapshot'){live(m);return}if(m.kind==='pin'){pin(m);return}if(m.kind==='navigate'){m.stream=ch.nonce;nav(m);return}if(m.kind==='inspect'||m.kind==='outline'||m.kind==='hold'){m.stream=ch.nonce;inspector.then(i=>i.frame(m)).catch(e=>rep({kind:'unsupported',what:m.kind,detail:String(e)}));return}if(m.nonce&&m.nonce!==ch.nonce){const n=ch.nonce=m.nonce;ch.owns=e.lastEventId==='${epoch}';ch.registered=ready().then(async()=>{const id=await bid,got=await post(n,{kind:'register',id,host:'web-js',capabilities:${page ? `['pin','inspect','copies','hold'],page:'${page}'` : "['pin','inspect','copies','hold','navigate']"},plan:null,planDigest:globalThis.exact?.plan??null,design:globalThis.exact?.designDigest??null}),ok=got.ok;if(!ok)console.warn('exact dev: the dev loop refused the register of this page ('+got.status+'), so no tool sees it');if(ok&&window!==parent)parent.postMessage({type:'exact-build',id},'*');return ok}).catch(e=>{console.warn('exact dev: this page could not register with the dev loop, so no tool sees it: '+e);return false});status()}if(m.error!==undefined)show(m.error);if(newer&&!reloading)reload()};
+es.addEventListener('error',()=>am?.then(a=>a.reset()));es.onmessage=e=>{const m=JSON.parse(e.data),mLoop=e.lastEventId||loopId,other=!!e.lastEventId&&e.lastEventId!==loopId,foreign=!!m.app&&m.app!==appId,newer=m.reload>(other?0:seq);if(newer)latest={...m,loop:mLoop,foreign};else if(other&&m.reload===0)latest=null;if('attach' in m&&m.attach!==at){at=window===parent&&!admission?m.attach:null;am?.then(a=>a.reset())}if(String(m.kind).startsWith('attach-')){if(at)attacher().then(a=>a.frame(m));return}if(m.kind==='forma-batch'||m.kind==='forma-snapshot'){live(m);return}if(m.kind==='pin'){pin(m);return}if(m.kind==='navigate'){m.stream=ch.nonce;nav(m);return}if(m.kind==='inspect'||m.kind==='outline'||m.kind==='hold'){m.stream=ch.nonce;inspector.then(i=>i.frame(m)).catch(e=>rep({kind:'unsupported',what:m.kind,detail:String(e)}));return}if(m.nonce&&m.nonce!==ch.nonce){const n=ch.nonce=m.nonce;ch.owns=e.lastEventId===loopId;ch.registered=ready().then(async()=>{const id=await bid,got=await post(n,{kind:'register',id,host:'web-js',capabilities:${page ? `['pin','inspect','copies','hold'],page:'${page}'` : "['pin','inspect','copies','hold','navigate']"},plan:null,planDigest:globalThis.exact?.plan??null,design:globalThis.exact?.designDigest??null}),ok=got.ok;if(!ok)console.warn('exact dev: the dev loop refused the register of this page ('+got.status+'), so no tool sees it');if(ok&&window!==parent)parent.postMessage({type:'exact-build',id},'*');return ok}).catch(e=>{console.warn('exact dev: this page could not register with the dev loop, so no tool sees it: '+e);return false});status()}if(m.error!==undefined)show(m.error);if(newer&&!reloading)reload()};
 // The back-forward cache kept this document: a reload its leaving abandoned runs now.
 addEventListener('pageshow',e=>{if(e.persisted&&latest&&!reloading)reload()});
-const reload=()=>{reloading=true;if(!globalThis.exact){location.reload();return}ready().then(async()=>{let m;
+const reload=()=>{reloading=true;if(!globalThis.exact){location.reload();return}let m;ready().then(async()=>{
 // Clock ticks alone do not change the state handed to the new document.
 const stable=({time,...state})=>JSON.stringify(state);
 for(;;){
@@ -1001,18 +994,17 @@ for(;;){
   if(!await clear||!latest){reloading=false;return}
   boundary.freeze();
   m=latest;
-  const logic=m.revision!==logicRevision,checkpoint=capture(logic),state=stable(checkpoint),id=crypto.getRandomValues(new Uint32Array(4)).join('-');
-  console.info('exact dev reload: checkpoint',m.reload);
-  const saved=await fetch('${base}/checkpoint?id='+id+'&seq='+m.reload+'&revision='+encodeURIComponent(m.revision??''),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(checkpoint)});
+  if(m.foreign){console.info('exact dev reload: another app on this port; a fresh load');location.reload();return}
+  const logic=m.revision!==logicRevision,checkpoint=capture(logic),state=stable(checkpoint),id=crypto.getRandomValues(new Uint32Array(4)).join('-');console.info('exact dev reload: checkpoint',m.reload);
+  let saved;try{saved=await fetch('${base}/checkpoint?id='+id+'&seq='+m.reload+'&revision='+encodeURIComponent(m.revision??'')+'&loop='+encodeURIComponent(m.loop)+'&app='+encodeURIComponent(appId),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(checkpoint)})}catch(e){if(latest&&latest!==m)continue;throw e}
   // Input and builds can arrive during the handoff. Only a current checkpoint may leave this document.
   if(boundary.reason||m!==latest||stable(capture(logic))!==state)continue;
   if(saved.status===403){console.info('exact dev reload: no checkpoint at this scope; a fresh load');location.reload();return}
   if(!saved.ok)throw new Error('checkpoint handoff answered '+saved.status);
   // The app's own query stays as written (editQuery); a drive's parameters the address lost are put back.
-  const has=new URLSearchParams(location.search),lost=(admission??[]).filter(([k])=>!has.has(k));
-  location.replace(location.pathname+(${editQuery})(location.search,['__exactDev'],[['__exactDev',id],...lost])+location.hash);return;
+  const has=new URLSearchParams(location.search),lost=(admission??[]).filter(([k])=>!has.has(k));location.replace(location.pathname+(${editQuery})(location.search,['__exactDev'],[['__exactDev',id],...lost])+location.hash);return;
 }
-}).catch(e=>{boundary.thaw();reloading=false;console.error('exact dev reload: current page retained; checkpoint handoff failed',e)})}})()</script>`;
+}).catch(e=>{boundary.thaw();reloading=false;console.error('exact dev reload: current page retained; checkpoint handoff failed',e);if(latest&&latest!==m)reload()})}})()</script>`;
   const checkpoints = new Map();
   /** A scrub's design: the compiler's, with its text in place of the design file's; written nowhere. */
   const scrubDesign = designOf;
@@ -1239,7 +1231,7 @@ for(;;){
       const end = () => { if (done) return; done = true; opened?.close(); attach.ended(doc); clients.delete(res); };
       req.on('close', end);
       res.on('close', end);
-      res.write(`id: ${pageEpoch}\ndata: ${JSON.stringify({ ...(error ? { error } : {}), reload: seq, revision: logicRevision, ...(opened ? { nonce: opened.nonce } : {}), attach: doc?.token ?? null })}\n\n`);
+      res.write(`id: ${pageEpoch}\ndata: ${JSON.stringify({ ...(error ? { error } : {}), reload: seq, revision: logicRevision, app: app.id, ...(opened ? { nonce: opened.nonce } : {}), attach: doc?.token ?? null })}\n\n`);
       // The design the pages run, after value-only edits since the build.
       if (snapshot) res.write(`data: ${JSON.stringify(notice(snapshot))}\n\n`);
       clients.add(res);
@@ -1253,8 +1245,9 @@ for(;;){
       return;
     }
     if (url.pathname === '/__dev/checkpoint' && req.method === 'POST') {
-      const id = url.searchParams.get('id') ?? '', n = Number(url.searchParams.get('seq')), revision = url.searchParams.get('revision') ?? '', chunks = [];
+      const id = url.searchParams.get('id') ?? '', n = Number(url.searchParams.get('seq')), revision = url.searchParams.get('revision') ?? '', cpLoop = url.searchParams.get('loop'), cpApp = url.searchParams.get('app'), chunks = [];
       if (!/^\d+(?:-\d+){3}$/.test(id) || !Number.isSafeInteger(n)) { res.writeHead(400); res.end(); return; }
+      if ((cpLoop !== null && cpLoop !== pageEpoch) || (cpApp !== null && cpApp !== app.id)) { res.writeHead(409); res.end(); return; }
       // Bounded: a checkpoint is at most the hosts' 16 MiB surface carry, and the
       // loop keeps the newest few (a page reloads one at a time).
       let size = 0, over = false;
@@ -1309,7 +1302,7 @@ for(;;){
           const c = JSON.parse(text);
           if (c.carryAnswers || c.answers?.length) { c.carryAnswers = false; c.answers = []; text = JSON.stringify(c); }
         }
-        const checkpoint = `<script type="application/vnd.exact.dev-checkpoint" data-seq="${carried.seq}">${text.replaceAll('<', '\\u003c')}</script><script>history.replaceState(history.state,'',location.pathname+(${editQuery})(location.search,['__exactDev'])+location.hash)</script>`;
+        const checkpoint = `<script type="application/vnd.exact.dev-checkpoint" data-seq="${seq}" data-app="${app.id.replaceAll('"', '&quot;')}">${text.replaceAll('<', '\\u003c')}</script><script>history.replaceState(history.state,'',location.pathname+(${editQuery})(location.search,['__exactDev'])+location.hash)</script>`;
         body = body.replace('<script type="module"', () => checkpoint + '<script type="module"');
       }
       body += client(seq, logicRevision, { numbered: !!found.id && found.id === publishedGeneration && !/^\/(assets|deck)\//.test(found.route) });
@@ -1338,33 +1331,28 @@ for(;;){
           { cwd: root, env: { ...process.env, EXACT_APP_DIR: app.dir, EXACT_WEB_DIST: residentDist, EXACT_BAKE_OUTPUT: `${residentDist}-bake`, EXACT_LAUNCHER_PID: String(process.pid), EXACT_MAP_FD: '3' }, stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
         // Its errors as before (piped, so a slow terminal holds it back), the
         // last of them kept: what a start that fails says to the client.
-        let errors = '';
+        let errors = '', errBuf = '', residentRustMissing = false;
         residentChild.stderr.pipe(process.stderr, { end: false });
-        residentChild.stderr.on('data', (d) => { errors = (errors + d).slice(-8000); });
-        // Its plans and their maps' cards, on the pipe given for that alone.
+        residentChild.stderr.on('data', (d) => { errors = (errors + d).slice(-8000); errBuf += d; const lines = errBuf.split('\n'); errBuf = lines.pop(); if (lines.some((l) => /^error \[rust-missing\]:/.test(l))) residentRustMissing = true; });
         let cards = '';
-        residentChild.stdio[3].on('data', (d) => {
-          cards += d; const lines = cards.split('\n'); cards = lines.pop();
-          for (const l of lines) { const card = mapCard(l); if (card) void residentMaps.keep(internal, card); }
-        });
+        residentChild.stdio[3].on('data', (d) => { cards += d; const lines = cards.split('\n'); cards = lines.pop(); for (const l of lines) { const card = mapCard(l); if (card) void residentMaps.keep(internal, card); } });
         let buf = '';
         residentChild.stdout.on('data', (d) => {
           buf += d; const lines = buf.split('\n'); buf = lines.pop();
           for (const l of lines) {
             console.log(`  [resident] ${l}`);
-            // A step it said failed before its first plan is the start's error;
-            // the resident stays, and builds again at an edit.
             if (l.startsWith(FAILED)) {
-              if (!starting.ready) { starting.failure = l.slice(FAILED.length); for (const w of starting.waiting) w(); starting.waiting.clear(); }
-            }
-            else if (l.startsWith(PHASE)) starting.phase = l.slice(PHASE.length);
+              const reason = l.slice(FAILED.length);
+              if (/error \[rust-missing\]:/.test(reason)) { residentRustMissing = true; if (!starting.ready) process.exitCode ||= 1; }
+              if (!starting.ready) { starting.failure = reason; for (const w of starting.waiting) w(); starting.waiting.clear(); }
+            } else if (l.startsWith(PHASE)) starting.phase = l.slice(PHASE.length);
             if (/^(?:plan ready|module generation ready|Rust generation \w+ ready)/.test(l)) { starting.ready = true; starting.failure = null; ok(internal); }
           }
         });
-        // At `close`, its last lines read: a failed step it said is the error.
         residentChild.on('close', (code) => {
+          if (/^error \[rust-missing\]:/m.test(errBuf)) residentRustMissing = true;
           const why = `the resident loop exited ${code}`;
-          if (!starting.ready && code && rustMissing()) process.exitCode ||= code;
+          if (!starting.ready && code && residentRustMissing) process.exitCode ||= code;
           if (!starting.ready) starting.failure ??= errors.trim() ? `${why}: ${gist(errors)}` : why;
           resident = null; residentChild = null; starting.ready = false; starting.phase = null; fail(new Error(why));
         });

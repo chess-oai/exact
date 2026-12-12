@@ -14,7 +14,7 @@ use super::taffy_tree::{TaffyTreeChildIter, TaffyView};
 use crate::compute::compute_grid_layout;
 #[cfg(feature = "detailed_layout_info")]
 use crate::compute::grid::DetailedGridInfo;
-use crate::geometry::Point;
+use crate::geometry::{Point, Rect};
 use crate::style::{CalcHandle, Style};
 use crate::sys::DefaultCheapStr;
 use crate::tree::{
@@ -61,6 +61,7 @@ pub(crate) trait GridTree {
     fn compute_child_layout(&mut self, node: NodeId, inputs: LayoutInput) -> LayoutOutput;
     fn set_static_position(&mut self, node: NodeId, position: StaticPosition);
     fn set_grid_origin(&mut self, node: NodeId, origin: Point<f32>);
+    fn set_inflow_bounds(&mut self, node: NodeId, bounds: Rect<f32>);
     fn set_multicol_bounds(&mut self, node: NodeId, min: Option<f32>, max: Option<f32>);
     fn hoisted_absolute_count(&self, node: NodeId) -> usize;
     fn hoisted_absolute(&self, node: NodeId, index: usize) -> Option<(NodeId, StaticPosition, Point<f32>)>;
@@ -124,6 +125,10 @@ impl LayoutPartialTree for GridView<'_> {
 
     fn set_grid_origin(&mut self, node: NodeId, origin: Point<f32>) {
         self.0.set_grid_origin(node, origin)
+    }
+
+    fn set_inflow_bounds(&mut self, node: NodeId, bounds: Rect<f32>) {
+        self.0.set_inflow_bounds(node, bounds)
     }
 
     fn set_multicol_bounds(&mut self, node: NodeId, min: Option<f32>, max: Option<f32>) {
@@ -205,6 +210,10 @@ where
 
     fn set_grid_origin(&mut self, node: NodeId, origin: Point<f32>) {
         LayoutPartialTree::set_grid_origin(self, node, origin)
+    }
+
+    fn set_inflow_bounds(&mut self, node: NodeId, bounds: Rect<f32>) {
+        LayoutPartialTree::set_inflow_bounds(self, node, bounds)
     }
 
     fn set_multicol_bounds(&mut self, node: NodeId, min: Option<f32>, max: Option<f32>) {

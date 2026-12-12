@@ -204,3 +204,22 @@ fn windows_streams_a_large_baseline_jpeg_when_the_dct_buffer_is_over_budget() {
         Err(exact_raster::Refusal::ConflictingMetadata)
     ));
 }
+
+#[test]
+fn windows_rotated_12mp_jpeg_uses_larger_session_budget() {
+    let turned = photo(4000, 3000, 12 << 20, PlatformFormat::Jpeg).oriented(6);
+    let capped = sizing::plan(turned, (1401., 1868.), SESSION_BYTES).unwrap();
+    assert_eq!((capped.pixels.width, capped.pixels.height), (1365, 1820));
+    assert!(capped.peak_bytes() <= SESSION_BYTES);
+
+    let larger = 64 << 20;
+    let full = sizing::plan(turned, (1401., 1868.), larger).unwrap();
+    assert_eq!((full.pixels.width, full.pixels.height), (1440, 1920));
+    assert!(full.peak_bytes() > SESSION_BYTES && full.peak_bytes() <= larger);
+    assert!(sizing::resize_changes_decode(
+        turned,
+        (700., 934.),
+        (1401., 1868.),
+        larger,
+    ));
+}

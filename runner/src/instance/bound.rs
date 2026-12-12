@@ -103,6 +103,141 @@ impl NodeInst {
         fallback
     }
 
+    /// Key for caching all-constant style patches on a fresh unthemed mount.
+    pub(super) fn static_style_key(
+        &self,
+        plan: &Plan,
+        sites: &SiteIndex,
+        row: &exact_plan::NodesRow,
+    ) -> Option<Vec<(u16, exact_plan::Code, bool)>> {
+        let len = row.bindings.len as usize;
+        let mut key = Vec::new();
+        for i in 0..len {
+            let b = exact_plan::BindingsId(row.bindings.start + i as u32);
+            let binding = plan.binding(b);
+            if binding.kind != BindingKind::Style {
+                continue;
+            }
+            if sites.data.node_binding(self.node, i).slot != u32::MAX {
+                return None;
+            }
+            if matches!(
+                exact_kernel::StyleId::from_bit(binding.id as u32),
+                Some(
+                    exact_kernel::StyleId::Animation
+                        | exact_kernel::StyleId::ExitAnimation
+                        | exact_kernel::StyleId::ViewTransitionNew
+                        | exact_kernel::StyleId::ViewTransitionOld
+                )
+            ) {
+                return None;
+            }
+            key.push((binding.id, binding.expr, binding.written));
+        }
+        (!key.is_empty()).then_some(key)
+    }
+
+    /// Reuse a cached static `StyleProps` patch for this node's constant style
+    /// bindings, recording identical evaluation counters and constant values.
+    pub(super) fn try_cached_static_styles(
+        &self,
+        u: &mut Update<'_>,
+        row: &exact_plan::NodesRow,
+        key: &[(u16, exact_plan::Code, bool)],
+        patch: &mut Option<Box<StyleProps>>,
+    ) -> bool {
+        let cached = u.sites.static_styles.borrow().get(key).cloned();
+        let Some((values, styles)) = cached else {
+            return false;
+        };
+        let mut constants = u.sites.constants.borrow_mut();
+        let mut vals = values.into_iter();
+        for i in 0..row.bindings.len {
+            let b_id = row.bindings.start + i;
+            if u.env.plan.binding(exact_plan::BindingsId(b_id)).kind != BindingKind::Style {
+                continue;
+            }
+            let Some(val) = vals.next() else {
+                break;
+            };
+            if let std::collections::btree_map::Entry::Vacant(e) = constants.entry(b_id) {
+                u.work.bindings_evaluated += 1;
+                u.ids.evaluated(self.node, false);
+                e.insert(val);
+            }
+        }
+        *patch = Some(styles);
+        true
+    }
+
+    /// Store a cleanly computed static `StyleProps` patch for reuse by sibling nodes.
+    pub(super) fn cache_static_styles(
+        &self,
+        u: &Update<'_>,
+        row: &exact_plan::NodesRow,
+        key: Vec<(u16, exact_plan::Code, bool)>,
+        patch: &StyleProps,
+    ) {
+        let constants = u.sites.constants.borrow();
+        let mut values = Vec::with_capacity(key.len());
+        for i in 0..row.bindings.len {
+            let b_id = row.bindings.start + i;
+            if u.env.plan.binding(exact_plan::BindingsId(b_id)).kind != BindingKind::Style {
+                continue;
+            }
+            let Some(val) = constants.get(&b_id) else {
+                return;
+            };
+            values.push(val.clone());
+        }
+        u.sites
+            .static_styles
+            .borrow_mut()
+            .insert(key, (values, Box::new(patch.clone())));
+    }
+
+    /// Emit one evaluated prop binding onto `u.ops` or `u.notes`.
+    pub(super) fn apply_prop_binding(
+        &mut self,
+        u: &mut Update<'_>,
+        i: usize,
+        node_type: exact_kernel::NodeType,
+        binding: &exact_plan::BindingsRow,
+        value: &Value,
+    ) -> Result<(), InstanceError> {
+        let plan = u.env.plan;
+        match bridge::prop_value(node_type, binding.id, value) {
+            Ok((prop, pv)) => {
+                let id = self.view;
+                let pv = bridge::icon_source(plan, prop, pv);
+                let value = match prop {
+                    exact_kernel::PropId::AtomFaces => self.faces(u, i, pv),
+                    exact_kernel::PropId::DecorationStyles => {
+                        Some(self.decoration_styles(u, i, pv))
+                    }
+                    _ => Some(pv),
+                };
+                if let Some(value) = value {
+                    u.ops.push(Op::SetProp { value, id, prop });
+                }
+            }
+            Err(
+                e @ (bridge::BridgeError::PropKind { prop, .. } | bridge::BridgeError::Unset(prop)),
+            ) => {
+                let id = self.view;
+                if prop == exact_kernel::PropId::AtomFaces {
+                    self.unthemed_faces(u, i);
+                }
+                u.ops.push(Op::ClearProp { id, prop });
+                if matches!(e, bridge::BridgeError::PropKind { .. }) {
+                    u.notes.push(invalid(id, prop.name(), value));
+                }
+            }
+            Err(e) => return Err(InstanceError::Bridge(e)),
+        }
+        Ok(())
+    }
+
     /// Emit one evaluated style binding (`i`) onto `patch` or `u.ops`.
     pub(super) fn apply_style_binding(
         &mut self,
@@ -216,19 +351,20 @@ impl NodeInst {
                 });
                 let name = style.name().replace('_', "-");
                 let line = super::invalid(self.view, &name, value);
-                if matches!(
-                    e,
+                // A refusal that says why names it before the line.
+                let why = match e {
+                    bridge::BridgeError::Style(exact_kernel::StyleValueError::BadAnchorInset {
+                        ..
+                    }) => Some(exact_kernel::position_try::anchor::BOUND_ANCHOR),
                     bridge::BridgeError::Style(
-                        exact_kernel::StyleValueError::BadAnchorInset { .. }
-                    )
-                ) {
-                    u.notes.push(format!(
-                        "{}: {line}",
-                        exact_kernel::position_try::anchor::BOUND_ANCHOR
-                    ));
-                } else {
-                    u.notes.push(line);
-                }
+                        exact_kernel::StyleValueError::PlatformColorMix { .. },
+                    ) => Some(exact_kernel::style::color_mix::PLATFORM_OPERAND),
+                    _ => None,
+                };
+                u.notes.push(match why {
+                    Some(why) => format!("{why}: {line}"),
+                    None => line,
+                });
             }
             Err(e) => return Err(InstanceError::Bridge(e)),
         }
@@ -641,5 +777,100 @@ component App
         assert_eq!(index.data.node_binding(n0, 1).dup_of, 0);
         assert_eq!(index.data.node_binding(n1, 0).slot, 0);
         assert_eq!(index.data.node_binding(n1, 0).dup_of, u32::MAX);
+    }
+
+    #[test]
+    fn static_style_cache_preserves_prop_and_style_constants_across_differing_binding_offsets() {
+        use exact_kernel::{Kernel, PropId, StyleId, Visibility};
+        use exact_plan::{BindingKind, BindingsId};
+
+        let plan = contract::compile(
+            r#"
+component App
+  view
+    column
+      view visibility="hidden"
+      text "Card" visibility="hidden"
+"#,
+        )
+        .unwrap();
+        // Verify the fixture hits differing local binding offsets for the same style key:
+        // child 0 puts `visibility` at index 0; child 1 puts `PropId::Text` at 0 and `visibility` at 1.
+        let bindings_of = |row: exact_plan::NodesRow| {
+            (0..row.bindings.len)
+                .map(|i| plan.binding(BindingsId(row.bindings.start + i)))
+                .collect::<Vec<_>>()
+        };
+        assert!(plan.nodes.iter().any(|n| {
+            let b = bindings_of(n);
+            b.len() == 1 && b[0].kind == BindingKind::Style && b[0].id == StyleId::Visibility as u16
+        }));
+        assert!(plan.nodes.iter().any(|n| {
+            let b = bindings_of(n);
+            b.len() == 2
+                && b[0].kind == BindingKind::Prop
+                && b[0].id == PropId::Text as u16
+                && b[1].kind == BindingKind::Style
+                && b[1].id == StyleId::Visibility as u16
+        }));
+
+        let strings = crate::vm::intern(&plan);
+        let sites = SiteIndex::new(&plan);
+        let mut ids = Ids::default();
+        let env = Env {
+            plan: &plan,
+            strings: &strings,
+            slots: &[],
+            router: None,
+            traversal: None,
+            lists: Some(&LISTS),
+            format: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fold_accents: None,
+            geometry: None,
+            derives: &[],
+            child_derives: None,
+            resources: (&[]).into(),
+            params: &[],
+            frames: &[],
+            now_ms: 0.0,
+            pending_resources: (&[]).into(),
+            current_resources: (&[]).into(),
+            failed_resources: (&[]).into(),
+            failed_why: (&[]).into(),
+            pending_mutations: &[],
+            failed_mutations: &[],
+            store_dependent_derives: &[],
+            store_dependent_resources: (&[]).into(),
+        };
+        let mut u = Update::new(env, &sites, &mut ids);
+        let tree = Tree::create(&mut u).unwrap();
+        let mut kernel = Kernel::with_monospace();
+        kernel.apply(0, 1, &u.ops).unwrap();
+
+        let Child::Node(root) = &tree.children[0] else {
+            panic!("expected root node");
+        };
+        let Child::Node(view) = &root.children[0] else {
+            panic!("expected view child");
+        };
+        let Child::Node(text) = &root.children[1] else {
+            panic!("expected text child");
+        };
+        assert_eq!(
+            view.bound_style(&plan, &sites, StyleId::Visibility),
+            Some(Value::str("hidden"))
+        );
+        assert_eq!(
+            text.bound_prop(&plan, &sites, PropId::Text),
+            Some(Value::str("Card"))
+        );
+        assert_eq!(
+            text.bound_style(&plan, &sites, StyleId::Visibility),
+            Some(Value::str("hidden"))
+        );
+        let k_text = kernel.node(text.view).expect("mounted text node");
+        assert_eq!(k_text.props.str(PropId::Text), Some("Card"));
+        assert_eq!(k_text.style.visibility, Visibility::Hidden);
     }
 }

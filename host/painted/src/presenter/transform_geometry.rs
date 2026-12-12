@@ -134,98 +134,101 @@ impl<D: DataSource> Presenter<D> {
         if self.transform_geometry.busy {
             return None;
         }
-        self.transform_geometry.busy = true;
         let mut error = None;
-        // A callback may change geometry once. Defer any further change until
-        // another external turn; no notification or self-sustaining idle loop.
-        for _ in 0..2 {
-            let bindings = self.host.transform_bindings();
-            let live: std::collections::BTreeSet<_> = bindings.iter().map(|b| b.handle).collect();
-            self.transform_geometry
-                .entries
-                .retain(|key, _| live.contains(key));
-            let mut actions = Vec::new();
-            for binding in bindings {
-                let geometry = self.transform_geometry(binding);
-                let changed = self
-                    .transform_geometry
+        if !self.host.transform_bindings_empty() || !self.transform_geometry.entries.is_empty() {
+            self.transform_geometry.busy = true;
+            // A callback may change geometry once. Defer any further change until
+            // another external turn; no notification or self-sustaining idle loop.
+            for _ in 0..2 {
+                let bindings = self.host.transform_bindings();
+                let live: std::collections::BTreeSet<_> =
+                    bindings.iter().map(|b| b.handle).collect();
+                self.transform_geometry
                     .entries
-                    .get(&binding.handle)
-                    .is_none_or(|e| e.binding != binding || e.geometry != geometry);
-                if changed {
-                    let Some(next) = self.transform_geometry.next.checked_add(1) else {
-                        error = Some("transform geometry revision exhausted".into());
-                        break;
-                    };
-                    self.transform_geometry.next = next;
-                    let previous = self.transform_geometry.entries.remove(&binding.handle);
-                    let announced = previous
-                        .filter(|e| e.binding == binding)
-                        .and_then(|e| e.announced);
-                    self.transform_geometry.entries.insert(
-                        binding.handle,
-                        Entry {
-                            binding,
-                            geometry,
-                            revision: next,
-                            announced,
-                        },
-                    );
-                }
-                if let Some(entry) = self.transform_geometry.entries.get_mut(&binding.handle) {
-                    if let Some(g) = &entry.geometry {
-                        if entry.announced != Some(g.dimensions) {
-                            entry.announced = Some(g.dimensions);
-                            actions.push((binding, g.dimensions));
+                    .retain(|key, _| live.contains(key));
+                let mut actions = Vec::new();
+                for binding in bindings {
+                    let geometry = self.transform_geometry(binding);
+                    let changed = self
+                        .transform_geometry
+                        .entries
+                        .get(&binding.handle)
+                        .is_none_or(|e| e.binding != binding || e.geometry != geometry);
+                    if changed {
+                        let Some(next) = self.transform_geometry.next.checked_add(1) else {
+                            error = Some("transform geometry revision exhausted".into());
+                            break;
+                        };
+                        self.transform_geometry.next = next;
+                        let previous = self.transform_geometry.entries.remove(&binding.handle);
+                        let announced = previous
+                            .filter(|e| e.binding == binding)
+                            .and_then(|e| e.announced);
+                        self.transform_geometry.entries.insert(
+                            binding.handle,
+                            Entry {
+                                binding,
+                                geometry,
+                                revision: next,
+                                announced,
+                            },
+                        );
+                    }
+                    if let Some(entry) = self.transform_geometry.entries.get_mut(&binding.handle) {
+                        if let Some(g) = &entry.geometry {
+                            if entry.announced != Some(g.dimensions) {
+                                entry.announced = Some(g.dimensions);
+                                actions.push((binding, g.dimensions));
+                            }
                         }
                     }
                 }
-            }
-            // Cancel the old mapping BEFORE any authored geometry callback.
-            self.retire_pointer();
-            if error.is_some() || actions.is_empty() {
-                break;
-            }
-            for (binding, dimensions) in actions {
-                if self.host.transform_drag_binding(binding.handle) != Some(binding)
-                    || self
-                        .transform_geometry(binding)
-                        .as_ref()
-                        .map(|g| g.dimensions)
-                        != Some(dimensions)
-                {
-                    continue;
+                // Cancel the old mapping BEFORE any authored geometry callback.
+                self.retire_pointer();
+                if error.is_some() || actions.is_empty() {
+                    break;
                 }
-                let view = self
-                    .host
-                    .kernel()
-                    .node_by_key(binding.handle)
-                    .expect("live handle")
-                    .id;
-                if !self
-                    .host
-                    .runner()
-                    .handlers_of(view)
-                    .contains(&EventKind::Transformgeometry)
-                {
-                    continue;
+                for (binding, dimensions) in actions {
+                    if self.host.transform_drag_binding(binding.handle) != Some(binding)
+                        || self
+                            .transform_geometry(binding)
+                            .as_ref()
+                            .map(|g| g.dimensions)
+                            != Some(dimensions)
+                    {
+                        continue;
+                    }
+                    let view = self
+                        .host
+                        .kernel()
+                        .node_by_key(binding.handle)
+                        .expect("live handle")
+                        .id;
+                    if !self
+                        .host
+                        .runner()
+                        .handlers_of(view)
+                        .contains(&EventKind::Transformgeometry)
+                    {
+                        continue;
+                    }
+                    let [box_width, box_height, port_width, port_height] = dimensions;
+                    let dispatched = self.host.dispatch_at(
+                        view,
+                        Event::TransformGeometry {
+                            box_width,
+                            box_height,
+                            port_width,
+                            port_height,
+                        },
+                        self.host.now(),
+                    );
+                    let after = self.after_commit();
+                    error = error.or(dispatched).or(after);
                 }
-                let [box_width, box_height, port_width, port_height] = dimensions;
-                let dispatched = self.host.dispatch_at(
-                    view,
-                    Event::TransformGeometry {
-                        box_width,
-                        box_height,
-                        port_width,
-                        port_height,
-                    },
-                    self.host.now(),
-                );
-                let after = self.after_commit();
-                error = error.or(dispatched).or(after);
             }
+            self.transform_geometry.busy = false;
         }
-        self.transform_geometry.busy = false;
         // A second callback can change mapping; refuse/cancel immediately even
         // though its dimensions are intentionally deferred to an external turn.
         self.retire_pointer();

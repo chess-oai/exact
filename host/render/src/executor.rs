@@ -3,7 +3,7 @@
 //! its workers), with a wake the rendering thread waits on instead of a UI
 //! loop. Dropping it aborts whatever is still in flight.
 pub use exact_executor::pump;
-use exact_executor::{Core, SharedHttpCache, StreamHost, WorkerBudget};
+use exact_executor::{Core, RenderHttpStarts, SharedHttpCache, StreamHost, WorkerBudget};
 use exact_runner::{CompletionTiming, Outcome, RequestOut, Work};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -100,6 +100,15 @@ impl Executor {
     /// Admit work, or refuse it (a limit, the core retired).
     pub fn run(&self, request: RequestOut, work: Option<Work>) -> Result<(), String> {
         self.core.run_owned(request, work)
+    }
+
+    /// Bind the active render's [`exact_runner::RenderWeb`] context for transport hop checks.
+    pub fn set_render(&self, render: Option<Arc<exact_runner::RenderWeb>>) {
+        self.core.set_render(render);
+    }
+
+    pub(crate) fn set_render_http_starts(&self, starts: Option<Arc<RenderHttpStarts>>) {
+        self.core.set_render_http_starts(starts);
     }
 
     /// Acknowledge the wake before draining a bounded group of replies.

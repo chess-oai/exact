@@ -254,23 +254,23 @@ component PhotoEditor
                   text "The camera is off for Photo Editor. Turn it on in Settings." font-size=13 color="-exact-secondary-label" flex=1
                   button press=openSettings testId="open-settings" aria-label="Open Settings"
                     text "Open Settings"
-              row gap=10 flex-wrap="wrap"
-                // Apple's AccentColorText stays white on this pale dark-scheme accent.
-                button press=rotate testId="rotate" aria-label="Rotate the photo 90 degrees clockwise" padding-left=16 padding-right=16 padding-top=10 padding-bottom=10 border-radius=8 background-color="AccentColor" color="light-dark(#ffffff, #000000)"
-                  text "Rotate 90°" font-size=15 font-weight=600
-                button press=reset testId="reset" aria-label="Reset zoom, rotation, position and crop" padding-left=16 padding-right=16 padding-top=10 padding-bottom=10 border-radius=8 background-color="-exact-fill" color="-exact-label"
-                  text "Reset" font-size=15 font-weight=600
-                if camera.available and camera.state != "denied"
-                  button press=takePicture testId="take-photo" aria-label="Take a photo to edit" padding-left=16 padding-right=16 padding-top=10 padding-bottom=10 border-radius=8 background-color="-exact-fill" color="-exact-label"
-                    text "Take Photo" font-size=15 font-weight=600
-                if wallet.canMakePayment
-                  button press=orderPrint testId="order-print" aria-label="Order a print of this photo" padding-left=16 padding-right=16 padding-top=10 padding-bottom=10 border-radius=8 background-color="-exact-fill" color="-exact-label"
-                    text "Order a Print" font-size=15 font-weight=600
-                if canSave
-                  button press=save testId="save" aria-label="Save the edited photo to Photos" disabled=pending(saved) padding-left=16 padding-right=16 padding-top=10 padding-bottom=10 border-radius=8 background-color="-exact-fill" color="-exact-label"
-                    text "Save to Photos" font-size=15 font-weight=600
-              if saveLine != ""
-                text saveLine testId="save-line" aria-live="polite" font-size=13 color="-exact-secondary-label"
+              column
+                row gap=10 flex-wrap="wrap"
+                  // Apple's AccentColorText stays white on this pale dark-scheme accent.
+                  button press=rotate testId="rotate" aria-label="Rotate the photo 90 degrees clockwise" padding-left=16 padding-right=16 padding-top=10 padding-bottom=10 border-radius=8 background-color="AccentColor" color="light-dark(#ffffff, #000000)"
+                    text "Rotate 90°" font-size=15 font-weight=600
+                  button press=reset testId="reset" aria-label="Reset zoom, rotation, position and crop" padding-left=16 padding-right=16 padding-top=10 padding-bottom=10 border-radius=8 background-color="-exact-fill" color="-exact-label"
+                    text "Reset" font-size=15 font-weight=600
+                  if camera.available and camera.state != "denied"
+                    button press=takePicture testId="take-photo" aria-label="Take a photo to edit" padding-left=16 padding-right=16 padding-top=10 padding-bottom=10 border-radius=8 background-color="-exact-fill" color="-exact-label"
+                      text "Take Photo" font-size=15 font-weight=600
+                  if wallet.canMakePayment
+                    button press=orderPrint testId="order-print" aria-label="Order a print of this photo" padding-left=16 padding-right=16 padding-top=10 padding-bottom=10 border-radius=8 background-color="-exact-fill" color="-exact-label"
+                      text "Order a Print" font-size=15 font-weight=600
+                  if canSave
+                    button press=save testId="save" aria-label="Save the edited photo to Photos" disabled=pending(saved) padding-left=16 padding-right=16 padding-top=10 padding-bottom=10 border-radius=8 background-color="-exact-fill" color="-exact-label"
+                      text "Save to Photos" font-size=15 font-weight=600
+                text saveLine testId="save-line" aria-live="polite" margin-top=(saveLine == "" ? 0 : 10) font-size=13 color="-exact-secondary-label"
               if library.available and library.addState == "denied"
                 row align-items="center" gap=12 flex-wrap="wrap" testId="save-denied"
                   text "Photo Editor can’t add to your photos. Turn it on in Settings." font-size=13 color="-exact-secondary-label" flex=1
@@ -320,23 +320,21 @@ component PhotoEditor
               button press=back testId="close-print" aria-label="Close"
                 text "Close"
               text "Order a Print" role="heading" aria-level=2
-            column flex=1 min-height=0 overflow-y="auto" gap=12 padding=16
+            column flex=1 min-height=0 overflow-y="auto" padding=16
               row gap=8 role="radiogroup" aria-label="Print size"
                 for size in ["4x6", "5x7", "8x10"] key=size
                   button press=chooseSize(size) testId=`size-${size}` role="radio" aria-checked=(printSize == size) padding-left=14 padding-right=14 padding-top=8 padding-bottom=8 border-radius=8 background-color=(printSize == size ? "AccentColor" : "-exact-fill") color=(printSize == size ? "light-dark(#ffffff, #000000)" : "-exact-label")
                     text size.replaceAll("x", "×") font-size=15 font-weight=600
               if checkout.error != ""
-                text checkout.error testId="print-error" font-size=13 color="-exact-secondary-label"
+                text checkout.error testId="print-error" margin-top=12 font-size=13 color="-exact-secondary-label"
               if checkout.id != ""
-                text `${checkout.size.replaceAll("x", "×")} print: $${checkout.price}, plus shipping` testId="print-price" font-size=15 font-variant-numeric="tabular-nums"
+                text `${checkout.size.replaceAll("x", "×")} print: $${checkout.price}, plus shipping` testId="print-price" margin-top=12 font-size=15 font-variant-numeric="tabular-nums"
                 if wallet.canMakePayment
-                  exact-payment-button buttonType="order" checkout=checkout.button press=pay testId="pay" disabled=pending(ordered) height=44
-              if printLine != ""
-                text printLine testId="print-line" aria-live="polite" font-size=13 color="-exact-secondary-label"
-              if payFailure != ""
-                text payFailure testId="print-failure" aria-live="polite" font-size=13 color="-exact-secondary-label"
+                  exact-payment-button buttonType="order" checkout=checkout.button press=pay testId="pay" disabled=pending(ordered) margin-top=12 height=44
+              text printLine testId="print-line" aria-live="polite" margin-top=(printLine == "" ? 0 : 12) font-size=13 color="-exact-secondary-label"
+              text payFailure testId="print-failure" aria-live="polite" margin-top=(payFailure == "" ? 0 : 12) font-size=13 color="-exact-secondary-label"
               if orders.orders.length > 0
-                column gap=6 testId="orders"
+                column gap=6 margin-top=12 testId="orders"
                   text "Orders" role="heading" aria-level=3 font-size=12 font-weight=600 color="-exact-secondary-label"
                   for o in orders.orders key=o.id
                     row gap=8 testId=`order-${o.id}`

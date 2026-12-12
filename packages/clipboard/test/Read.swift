@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 private final class PromisedText: NSObject, NSPasteboardItemDataProvider {
     func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
-        preconditionFailure("the clipboard probe fetched a promised representation")
+        preconditionFailure("the clipboard fetched a promised \(type.rawValue) representation")
     }
 }
 
@@ -172,5 +172,72 @@ struct ReadTests {
         precondition(board.writeObjects([item(full, .string), item("x", plain)]))
         precondition(call("read")["error"] as? String == "DataError")
         precondition(call("readText")["exact:answer"] as? String == full)
+
+        // changeCount() returns an opaque session token, never the raw system counter or delta (#3239).
+        let token1 = changeToken()
+        precondition(token1 != String(board.changeCount), "changeCount leaked raw counter: \(token1)")
+        precondition(changeToken() == token1)
+        for i in 0..<3 {
+            board.clearContents()
+            precondition(board.writeObjects([item("bump-\(i)", .string)]))
+        }
+        let token2 = changeToken()
+        precondition(token2 != token1 && token2 != String(board.changeCount))
+        precondition(Int(token1) == nil && Int(token2) == nil, "changeCount token must be opaque")
+
+        // read({ types }) fetches only requested representations (#3239):
+        // 1. Mixed item with promised text + real PNG: image-only read never invokes PromisedText.
+        let imageWithPromisedText = NSPasteboardItem()
+        precondition(imageWithPromisedText.setData(image.png, forType: .png))
+        precondition(imageWithPromisedText.setDataProvider(PromisedText(), forTypes: [.string]))
+        board.clearContents()
+        precondition(board.writeObjects([imageWithPromisedText]))
+        let imgOnlyReply = call("read", ["types": ["image/png", "image/png", "text/html"]])
+        let imgOnly = imgOnlyReply["exact:answer"] as? [[String: String]]
+        precondition(imgOnly?.count == 1 && Set(imgOnly![0].keys) == ["image/png"], "image-only read: \(imgOnlyReply)")
+        precondition((call("read", ["types": [] as [String]])["exact:answer"] as? [[String: String]])?.isEmpty == true)
+        precondition((call("read", ["types": ["text/html"]])["exact:answer"] as? [[String: String]])?.isEmpty == true)
+
+        // 2. Mixed item with promised PNG + real text: text-only read never invokes PromisedText (image provider).
+        let textWithPromisedImage = NSPasteboardItem()
+        precondition(textWithPromisedImage.setString("caption", forType: .string))
+        precondition(textWithPromisedImage.setDataProvider(PromisedText(), forTypes: [.png]))
+        board.clearContents()
+        precondition(board.writeObjects([textWithPromisedImage]))
+        let textOnlyReply = call("read", ["types": ["text/plain"]])
+        precondition(textOnlyReply["exact:answer"] as? [[String: String]] == [["text/plain": "caption"]], "text-only read: \(textOnlyReply)")
+
+        // 3. Oversized >1 MiB text beside a valid PNG succeeds for image-only read, still fails DataError for read().
+        let oversizedTextWithPng = NSPasteboardItem()
+        precondition(oversizedTextWithPng.setString(String(repeating: "a", count: 1_048_577), forType: .string))
+        precondition(oversizedTextWithPng.setData(image.png, forType: .png))
+        board.clearContents()
+        precondition(board.writeObjects([oversizedTextWithPng]))
+        precondition((call("read", ["types": ["image/png"]])["exact:answer"] as? [[String: String]])?.count == 1)
+        precondition(call("read")["error"] as? String == "DataError")
+
+        // 4. Corrupt PNG beside valid text succeeds for text-only read, still fails DataError for read().
+        let corruptPngWithText = NSPasteboardItem()
+        precondition(corruptPngWithText.setString("kept", forType: .string))
+        precondition(corruptPngWithText.setData(Data("not a png".utf8), forType: .png))
+        board.clearContents()
+        precondition(board.writeObjects([corruptPngWithText]))
+        precondition(call("read", ["types": ["text/plain"]])["exact:answer"] as? [[String: String]] == [["text/plain": "kept"]])
+        precondition(call("read")["error"] as? String == "DataError")
+
+        // 5. Text-only clipboard answers [] to image-only read; invalid types reject TypeError (including JSON-bridged values).
+        board.clearContents()
+        precondition(board.writeObjects([item("plain", .string)]))
+        precondition((call("read", ["types": ["image/png"]])["exact:answer"] as? [[String: String]])?.isEmpty == true)
+        for json in [
+            #"{"types":null}"#,
+            #"{"types":"image/png"}"#,
+            #"{"types":[123]}"#,
+            #"{"types":[true]}"#,
+            #"{"types":["text/plain",null]}"#,
+        ] {
+            let decoded = try! JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any]
+            precondition(call("read", decoded)["error"] as? String == "TypeError", "expected TypeError for \(json)")
+        }
     }
 }

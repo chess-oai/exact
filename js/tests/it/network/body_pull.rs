@@ -520,3 +520,663 @@ fn a_body_read_from_background_work_is_refused() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn body_reads_keep_store_and_exact_host_across_all_response_consumers() {
+    let gzip_bytes = vec![
+        31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 175, 210, 205, 207, 6, 0, 179, 6, 34, 225, 5, 0, 0,
+        0,
+    ];
+
+    for (mode, body, value) in [
+        ("arrayBuffer", b"ab1".to_vec(), "ab1"),
+        ("bytes", b"by1".to_vec(), "by1"),
+        ("blob", b"bl1".to_vec(), "bl1"),
+        ("forAwait", b"fa1".to_vec(), "fa1"),
+        ("pipeText", b"pt1".to_vec(), "pt1"),
+        ("pipeGzip", gzip_bytes, "gz-ok"),
+        ("clone", br#"{"value":"cl1"}"#.to_vec(), "cl1+cl1"),
+    ] {
+        let server = Server::start();
+        let (mut r, executor) = boot_with_token(
+            &server,
+            &format!(
+                "component App\n  resource feed = bodyWithStore(\"ORIGIN\", \"{mode}\", \"x\") as shape Result\n  view\n    text feed.text\n"
+            ),
+        );
+        assert_eq!(submit(&mut r, &executor), 1);
+        let mut arrival = server.take(1).remove(0);
+        assert_eq!(arrival.path, format!("{mode}/x"));
+        write!(
+            arrival.stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        arrival.stream.write_all(&body[..1]).unwrap();
+        arrival.stream.flush().unwrap();
+        let mut parked = std::collections::BTreeMap::new();
+        pump_until_body_pull(&mut r, &executor, &mut parked, Some("feed"));
+        arrival.stream.write_all(&body[1..]).unwrap();
+        arrival.stream.shutdown(Shutdown::Write).unwrap();
+        pump_until(&mut r, &executor, &mut parked, |r| !r.has_pending());
+        assert_eq!(
+            r.resource("feed"),
+            Some(&result(&format!("{value}|tok-1|native|36"), mode)),
+            "{mode}"
+        );
+        assert_eq!(r.store().get("seen"), Some(value), "{mode}");
+    }
+}
+
+#[test]
+fn a_cloned_response_branch_keeps_its_own_answer_when_the_cloner_is_superseded() {
+    let server = Server::start();
+    let (mut r, executor) = boot_with_token(
+        &server,
+        "component App\n  state key = \"old\"\n  resource a = cloneHolder(\"ORIGIN\", key) as shape Result\n  resource b = cloneUser(\"ORIGIN\") as shape Result\n  action switch(next: string)\n    key = next\n  view\n    text b.text\n",
+    );
+    let mut parked = std::collections::BTreeMap::new();
+    submit_parked(&mut r, &executor, &mut parked);
+    let mut old = server.take(1).remove(0);
+    assert_eq!(old.path, "clone/old");
+    let body = r#"{"value":"cloned-ok"}"#;
+    head(&mut old, body);
+    // Pull 1 delivers the head byte under `a`; pull 2 is driven by `b`'s branch.
+    assert_eq!(
+        pump_until_body_pull(&mut r, &executor, &mut parked, None),
+        "a"
+    );
+    assert_eq!(
+        pump_until_body_pull(&mut r, &executor, &mut parked, None),
+        "b"
+    );
+    r.act("switch", vec![Value::str("new")]).unwrap();
+    submit_parked(&mut r, &executor, &mut parked);
+    let mut new = server.take(1).remove(0);
+    assert_eq!(new.path, "clone/new");
+    let new_body = r#"{"value":"fresh"}"#;
+    head(&mut new, new_body);
+    finish(new, new_body);
+    finish(old, body);
+    pump_until(&mut r, &executor, &mut parked, |r| !r.has_pending());
+    assert!(
+        r.failed_resources().is_empty(),
+        "failed: {:?}",
+        r.failed_resources()
+    );
+    assert_eq!(r.resource("a"), Some(&result("fresh", "holder")));
+    assert_eq!(
+        r.resource("b"),
+        Some(&result("cloned-ok|tok-1|native", "cloneUser"))
+    );
+    assert_eq!(r.store().get("seen"), Some("cloned-ok"));
+}
+
+#[test]
+fn a_piped_stream_keeps_its_reader_answer_when_the_piper_is_superseded() {
+    let server = Server::start();
+    let (mut r, executor) = boot_with_token(
+        &server,
+        "component App\n  state key = \"old\"\n  resource a = pipeHolder(\"ORIGIN\", key) as shape Result\n  resource b = pipeUser(\"ORIGIN\") as shape Result\n  action switch(next: string)\n    key = next\n  view\n    text b.text\n",
+    );
+    let mut parked = std::collections::BTreeMap::new();
+    submit_parked(&mut r, &executor, &mut parked);
+    let mut old = server.take(1).remove(0);
+    assert_eq!(old.path, "pipe/old");
+    let body = "piped-body-ok";
+    head(&mut old, body);
+    // Pull 1 delivers the head byte under `a`; after `TextDecoderStream` hands it to `b`,
+    // backpressure lifts under `b`, so pull 2 belongs to `b`.
+    assert_eq!(
+        pump_until_body_pull(&mut r, &executor, &mut parked, None),
+        "a"
+    );
+    let hold = server.take(1).remove(0);
+    assert_eq!(hold.path, "pipeHold/old");
+    assert_eq!(
+        pump_until_body_pull(&mut r, &executor, &mut parked, None),
+        "b"
+    );
+    // Now supersede `a` while `b` owns the in-flight pull on the piped stream.
+    r.act("switch", vec![Value::str("new")]).unwrap();
+    submit_parked(&mut r, &executor, &mut parked);
+    let mut new_pipe = server.take(1).remove(0);
+    assert_eq!(new_pipe.path, "pipe/new");
+    head(&mut new_pipe, "x");
+    finish(new_pipe, "x");
+    finish(old, body);
+    drop(hold);
+    let peer = std::thread::spawn(move || {
+        let mut new_hold = server.take(1).remove(0);
+        assert_eq!(new_hold.path, "pipeHold/new");
+        head(&mut new_hold, "y");
+        finish(new_hold, "y");
+    });
+    pump_until(&mut r, &executor, &mut parked, |r| !r.has_pending());
+    peer.join().unwrap();
+    assert!(
+        r.failed_resources().is_empty(),
+        "failed: {:?}",
+        r.failed_resources()
+    );
+    assert_eq!(
+        r.resource("b"),
+        Some(&result("piped-body-ok|tok-1|native", "pipeUser"))
+    );
+    assert_eq!(r.store().get("seen"), Some("piped-body-ok"));
+}
+
+#[test]
+fn a_superseded_piper_aborts_text_decoder_stream_cleanly() {
+    let server = Server::start();
+    let (mut r, executor) = boot_with_token(
+        &server,
+        "component App\n  state key = \"old\"\n  resource a = pipeHolder(\"ORIGIN\", key) as shape Result\n  resource b = pipeUser(\"ORIGIN\") as shape Result\n  action switch(next: string)\n    key = next\n  view\n    text b.text\n",
+    );
+    let mut parked = std::collections::BTreeMap::new();
+    submit_parked(&mut r, &executor, &mut parked);
+    let mut old = server.take(1).remove(0);
+    assert_eq!(old.path, "pipe/old");
+    // Send headers only (no bytes yet) so pull 1 stays in flight under `a`.
+    write!(
+        old.stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    old.stream.flush().unwrap();
+    assert_eq!(
+        pump_until_body_pull(&mut r, &executor, &mut parked, None),
+        "a"
+    );
+    let hold = server.take(1).remove(0);
+    assert_eq!(hold.path, "pipeHold/old");
+    // Superseding `a` aborts pull 1 and must propagate the error through `TextDecoderStream`
+    // rather than crashing in missing `cancel` and stranding `b` ("pending on nothing").
+    r.act("switch", vec![Value::str("new")]).unwrap();
+    submit_parked(&mut r, &executor, &mut parked);
+    let mut new_pipe = server.take(1).remove(0);
+    assert_eq!(new_pipe.path, "pipe/new");
+    head(&mut new_pipe, "x");
+    finish(new_pipe, "x");
+    drop(old);
+    drop(hold);
+    let peer = std::thread::spawn(move || {
+        let mut new_hold = server.take(1).remove(0);
+        assert_eq!(new_hold.path, "pipeHold/new");
+        head(&mut new_hold, "y");
+        finish(new_hold, "y");
+    });
+    pump_until(&mut r, &executor, &mut parked, |r| !r.has_pending());
+    peer.join().unwrap();
+    assert_eq!(r.resource("a"), Some(&result("held", "pipeHolder")));
+    let failed = r.failed_resources();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].0, "b");
+    assert!(
+        !failed[0].1.contains("pending on nothing"),
+        "b must fail with abort propagation, not strand: {:?}",
+        failed[0].1
+    );
+}
+
+#[test]
+fn worker_placement_and_mixed_ordered_sets_preserve_store_across_body_reads_and_promise_all() {
+    struct QuietWithSecret;
+    impl DataSource for QuietWithSecret {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn app_id(&self) -> &str {
+            "test.network"
+        }
+        fn grants(&self) -> &str {
+            "secret.keep token\n"
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestSecrets(Arc<Mutex<Option<String>>>);
+    struct TestWait(TestSecrets);
+    struct TestLease(TestSecrets);
+    impl exact_runner::SharedSecrets for TestSecrets {
+        fn acquire(
+            &self,
+            _: &str,
+            _: Arc<dyn Fn() + Send + Sync>,
+        ) -> Box<dyn exact_runner::SecretWait> {
+            Box::new(TestWait(self.clone()))
+        }
+    }
+    impl exact_runner::SecretWait for TestWait {
+        fn take(&mut self) -> Option<Result<Arc<dyn exact_runner::SecretLease>, String>> {
+            Some(Ok(Arc::new(TestLease(self.0.clone()))))
+        }
+    }
+    impl exact_runner::SecretLease for TestLease {
+        fn read(&self) -> Result<Option<String>, String> {
+            Ok(self.0 .0.lock().unwrap().clone())
+        }
+        fn write(&self, value: Option<&str>) -> Result<(), String> {
+            *self.0 .0.lock().unwrap() = value.map(str::to_owned);
+            Ok(())
+        }
+    }
+
+    // 1. Worker placement: bodyWithStore + promiseAllJson + exclusiveJson
+    for (source_call, paths, expected_text, expected_order) in [
+        (
+            r#"bodyWithStore("ORIGIN", "json", "w")"#,
+            vec![("json/w", r#"{"value":"wj"}"#)],
+            "wj|tok-1|native|36",
+            "json",
+        ),
+        (
+            r#"promiseAllJson("ORIGIN")"#,
+            vec![
+                ("all/a", r#"{"value":"wa"}"#),
+                ("all/b", r#"{"value":"wb"}"#),
+            ],
+            "wa+wb|tok-1|native",
+            "all",
+        ),
+        (
+            r#"promiseAllBodies("ORIGIN")"#,
+            vec![
+                ("bodies/a", r#"{"value":"ba"}"#),
+                ("bodies/b", r#"{"value":"bb"}"#),
+            ],
+            "ba+bb|tok-1|native",
+            "bodies",
+        ),
+        (
+            r#"exclusiveJson("ORIGIN")"#,
+            vec![("exclusive", r#"{"value":"tok-2"}"#)],
+            "tok-1->tok-2|native",
+            "exclusive",
+        ),
+    ] {
+        let server = Server::start();
+        let mut module = Module::new(HBC.to_vec(), "test.network", MODULE_GRANTS);
+        module.set_budget_ms(f64::INFINITY);
+        let secrets = TestSecrets(Arc::new(Mutex::new(Some("tok-1".into()))));
+        let mut data = exact_data_host::Storage::new(module.placed(Placement::Worker));
+        data.configure_secrets(Arc::new(secrets)).unwrap();
+        let component = format!(
+            "component App\n  resource feed = {source_call} as shape Result\n  view\n    text feed.text\n"
+        );
+        let (mut r, executor) = boot_source(&server, &component, data);
+        r.data().activate().unwrap();
+        r.data_ready().unwrap();
+        let mut parked = std::collections::BTreeMap::new();
+        let peer = std::thread::spawn(move || {
+            let arrivals = server.take(paths.len());
+            for mut a in arrivals {
+                let (_, body) = paths.iter().find(|(p, _)| *p == a.path).unwrap();
+                head(&mut a, body);
+                finish(a, body);
+            }
+        });
+        pump_until(&mut r, &executor, &mut parked, |r| !r.has_pending());
+        peer.join().unwrap();
+        assert!(
+            r.failed_resources().is_empty(),
+            "worker {source_call}: {:?}",
+            r.failed_resources()
+        );
+        assert_eq!(
+            r.resource("feed"),
+            Some(&result(expected_text, expected_order)),
+            "worker {source_call}"
+        );
+    }
+
+    // 2. Mixed ordered sets (JS Main + Rust Worker, and JS Worker + Rust Main) with both
+    // `promiseAllJson` and `promiseAllBodies` (two body pulls yielded in one turn via `more_for`).
+    for (js_place, rust_place) in [
+        (Placement::Main, Placement::Worker),
+        (Placement::Worker, Placement::Main),
+    ] {
+        for (source_name, path_a, path_b, expected_text, expected_order) in [
+            (
+                "promiseAllJson",
+                "all/a",
+                "all/b",
+                "ma+mb|tok-1|native",
+                "all",
+            ),
+            (
+                "promiseAllBodies",
+                "bodies/a",
+                "bodies/b",
+                "ma+mb|tok-1|native",
+                "bodies",
+            ),
+        ] {
+            let server = Server::start();
+            let mut module = Module::new(HBC.to_vec(), "test.network", MODULE_GRANTS);
+            module.set_budget_ms(f64::INFINITY);
+            let mixed = exact_data::Mixed::new(
+                module.placed(js_place),
+                exact_data::Placed::new(QuietWithSecret, rust_place),
+                &[source_name],
+                &["rustOnly"],
+            )
+            .unwrap();
+            let data = exact_data_host::Storage::new(mixed);
+            let component = format!(
+                "component App\n  resource feed = {source_name}(\"ORIGIN\") as shape Result\n  view\n    text feed.text\n"
+            );
+            let (mut r, executor) = boot_source(&server, &component, data);
+            r.data().activate().unwrap();
+            r.data_ready().unwrap();
+            let mut parked = std::collections::BTreeMap::new();
+            let peer = std::thread::spawn(move || {
+                let arrivals = server.take(2);
+                for mut a in arrivals {
+                    let body = if a.path == path_a {
+                        r#"{"value":"ma"}"#
+                    } else {
+                        assert_eq!(a.path, path_b);
+                        r#"{"value":"mb"}"#
+                    };
+                    head(&mut a, body);
+                    finish(a, body);
+                }
+            });
+            pump_until(&mut r, &executor, &mut parked, |r| !r.has_pending());
+            peer.join().unwrap();
+            assert!(
+                r.failed_resources().is_empty(),
+                "mixed {source_name} ({js_place:?}, {rust_place:?}): {:?}",
+                r.failed_resources()
+            );
+            assert_eq!(
+                r.resource("feed"),
+                Some(&result(expected_text, expected_order)),
+                "mixed {source_name} ({js_place:?}, {rust_place:?})"
+            );
+            assert_eq!(r.store().get("seen"), Some("ma+mb"));
+        }
+    }
+}
+
+#[test]
+fn timed_json_before_and_after_fetch_keeps_store_and_exact_host() {
+    for before in [false, true] {
+        let server = Server::start();
+        let (mut r, executor) = boot_with_token(
+            &server,
+            &format!(
+                "component App\n  resource feed = timedJson(\"ORIGIN\", {before}) as shape Result\n  view\n    text feed.text\n"
+            ),
+        );
+        let mut parked = std::collections::BTreeMap::new();
+        submit_parked(&mut r, &executor, &mut parked);
+        let mut arrival = server.take(1).remove(0);
+        let body = r#"{"value":"tj"}"#;
+        if before {
+            // Timer fires BEFORE response headers arrive!
+            r.advance(50.).unwrap();
+            submit_parked(&mut r, &executor, &mut parked);
+            head(&mut arrival, body);
+            finish(arrival, body);
+        } else {
+            // Timer fires DURING body pull!
+            head(&mut arrival, body);
+            pump_until_body_pull(&mut r, &executor, &mut parked, Some("feed"));
+            r.advance(50.).unwrap();
+            submit_parked(&mut r, &executor, &mut parked);
+            finish(arrival, body);
+        }
+        pump_until(&mut r, &executor, &mut parked, |r| !r.has_pending());
+        assert!(
+            r.failed_resources().is_empty(),
+            "before={before}: {:?}",
+            r.failed_resources()
+        );
+        assert_eq!(
+            r.resource("feed"),
+            Some(&result("tj|tok-1|native", "timedJson")),
+            "before={before}"
+        );
+        assert_eq!(r.store().get("seen"), Some("tj"));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apple_executor_concurrent_prospre_shape_loads_on_main_and_worker_with_http_cache() {
+    for placement in [Placement::Main, Placement::Worker] {
+        let server = Server::start();
+        let mut module = Module::new(HBC.to_vec(), "test.network", MODULE_GRANTS);
+        module.set_budget_ms(f64::INFINITY);
+        let data = exact_data_host::Storage::new(module.placed(placement));
+        let src = format!(
+            "{SHAPE}{}",
+            r#"
+component App
+  state day = "2026-12-09"
+  state cacheKey = "diary_cache"
+  resource diary = prospreLoad("ORIGIN", day, cacheKey) as shape Result
+  resource plan = prospreLoad("ORIGIN", "plan", "plan_cache") as shape Result
+  action rereadCached
+    cacheKey = "seen"
+  view
+    column
+      text diary.text
+      text plan.text
+"#
+            .replace("ORIGIN", &server.origin())
+        );
+        let mut r = Runner::boot_stored(
+            contract::compile(&src).unwrap(),
+            data,
+            Kernel::with_monospace(),
+            vec![("token".into(), "tok-1".into())],
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        r.data().activate().unwrap();
+        r.data_ready().unwrap();
+        let executor = Executor::apple(MODULE_GRANTS);
+        let mut parked = std::collections::BTreeMap::new();
+        let padding = "x".repeat(60_000);
+        let diary_body = format!(r#"{{"value":"diary-ok","pad":"{padding}"}}"#);
+        let plan_body = format!(r#"{{"value":"plan-ok","pad":"{padding}"}}"#);
+        let (diary_body_clone, plan_body_clone) = (diary_body.clone(), plan_body.clone());
+        let peer = std::thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let mut a = server.take(1).remove(0);
+                let body = if a.path == "2026-12-09" {
+                    diary_body_clone.clone()
+                } else {
+                    plan_body_clone.clone()
+                };
+                handles.push(std::thread::spawn(move || {
+                    write!(
+                        a.stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .unwrap();
+                    for chunk in body.as_bytes().chunks(16_384) {
+                        a.stream.write_all(chunk).unwrap();
+                        a.stream.flush().unwrap();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    a.stream.shutdown(Shutdown::Write).unwrap();
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        pump_until(&mut r, &executor, &mut parked, |r| !r.has_pending());
+        peer.join().unwrap();
+        assert!(
+            r.failed_resources().is_empty(),
+            "placement={placement:?}: {:?}",
+            r.failed_resources()
+        );
+        assert_eq!(
+            r.resource("diary"),
+            Some(&result("diary-ok|tok-1|native", "diary_cache")),
+            "placement={placement:?}"
+        );
+        assert_eq!(
+            r.resource("plan"),
+            Some(&result("plan-ok|tok-1|native", "plan_cache")),
+            "placement={placement:?}"
+        );
+        assert_eq!(r.store().get("diary_cache"), Some(diary_body.as_str()));
+        assert_eq!(r.store().get("plan_cache"), Some(plan_body.as_str()));
+        // Re-asking `diary` with a different cacheKey (not a forced `refresh`) fetches the
+        // same URL + Authorization header, hitting the HTTP cache (`Cache-Control: max-age=60`)
+        // with no second server round-trip while keeping store and `exactHost()`.
+        r.act("rereadCached", vec![]).unwrap();
+        pump_until(&mut r, &executor, &mut parked, |r| !r.has_pending());
+        assert!(
+            r.failed_resources().is_empty(),
+            "cache hit placement={placement:?}: {:?}",
+            r.failed_resources()
+        );
+        assert_eq!(
+            r.resource("diary"),
+            Some(&result("diary-ok|tok-1|native", "seen")),
+            "cache hit placement={placement:?}"
+        );
+        assert_eq!(r.store().get("seen"), Some(diary_body.as_str()));
+    }
+}
+
+#[test]
+fn a_tool_handler_under_storage_reads_a_streamed_get_body_and_keeps_store_and_host() {
+    use exact_runner::{RequestClass, RequestOut, Store};
+
+    struct QuietWithSecret;
+    impl DataSource for QuietWithSecret {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn app_id(&self) -> &str {
+            "test.network"
+        }
+        fn grants(&self) -> &str {
+            "secret.keep token\n"
+        }
+    }
+
+    fn drive_tool<D: DataSource>(label: &str, mut data: D) {
+        let server = Server::start();
+        data.activate().unwrap();
+        let mut store = Store::new(MODULE_GRANTS, [("token".into(), b"tok-1".to_vec())]);
+        let executor = Executor::start(MODULE_GRANTS);
+        let source = "tool:fetchJson";
+        let args = [Value::str(&format!(
+            r#"{{"origin":"{}","path":"tool-json"}}"#,
+            server.origin()
+        ))];
+        let body = r#"{"value":"tool-ok"}"#;
+        let peer = std::thread::spawn(move || {
+            let mut arrival = server.take(1).remove(0);
+            assert_eq!(arrival.path, "tool-json");
+            head(&mut arrival, body);
+            finish(arrival, body);
+        });
+        let mut answer = data.answer(&mut store, source, &args).unwrap();
+        let mut ticket = 1u64;
+        let until = Instant::now() + LIMIT;
+        let value = loop {
+            match answer {
+                exact_runner::Answer::Now(v) => break v,
+                exact_runner::Answer::Later(request) => {
+                    // Simulate an unrelated resource commit triggering `forgotten(&store, &[])`
+                    // while this untargeted tool's continuation is still pending.
+                    data.forgotten(&store, &[]);
+                    let fetch = request.fetch;
+                    let continuation = request.continuation;
+                    let work = continuation.map(|t| match data.dispatch(t, &store) {
+                        Dispatch::Run(w) => w,
+                        Dispatch::Missing => {
+                            panic!("{label}: tool continuation {t} dispatch returned Missing")
+                        }
+                        Dispatch::Held => {
+                            panic!("{label}: tool continuation {t} dispatch returned Held")
+                        }
+                        Dispatch::Again => {
+                            panic!("{label}: tool continuation {t} dispatch returned Again")
+                        }
+                        _ => panic!("{label}: tool continuation {t} returned unexpected variant"),
+                    });
+                    // Second `forgotten` after dispatch (while waiting on the reply).
+                    data.forgotten(&store, &[]);
+                    let out = RequestOut {
+                        completion: None,
+                        class: RequestClass::Ordered,
+                        ticket,
+                        target: "tool".into(),
+                        request,
+                        forced: false,
+                    };
+                    ticket += 1;
+                    executor.run(out, work).unwrap();
+                    let outcome = loop {
+                        if let Some((_, outcome, _)) = executor.drain().into_iter().next() {
+                            break outcome;
+                        }
+                        assert!(Instant::now() < until, "{label}: tool request timed out");
+                        executor.wait(until);
+                    };
+                    answer = data
+                        .parse_tool(fetch, continuation, &mut store, source, &args, outcome)
+                        .unwrap();
+                }
+            }
+        };
+        peer.join().unwrap();
+        assert_eq!(
+            value.as_str(),
+            Some(r#"{"value":"tool-ok","token":"tok-1","host":"native"}"#),
+            "{label}"
+        );
+        assert_eq!(store.get("seen"), Some("tool-ok"), "{label}");
+    }
+
+    let make_module = || {
+        let mut m = Module::loaded(HBC.to_vec(), "test.network", MODULE_GRANTS).unwrap();
+        m.set_budget_ms(f64::INFINITY);
+        m
+    };
+    drive_tool(
+        "storage(main)",
+        exact_data_host::Storage::new(make_module()),
+    );
+    drive_tool(
+        "storage(worker)",
+        exact_data_host::Storage::new(make_module().placed(Placement::Worker)),
+    );
+    for (label, js_place, rust_place) in [
+        (
+            "storage(mixed main+worker)",
+            Placement::Main,
+            Placement::Worker,
+        ),
+        (
+            "storage(mixed worker+main)",
+            Placement::Worker,
+            Placement::Main,
+        ),
+    ] {
+        let mixed = exact_data::Mixed::new(
+            make_module().placed(js_place),
+            exact_data::Placed::new(QuietWithSecret, rust_place),
+            &["tool:fetchJson"],
+            &["rustOnly"],
+        )
+        .unwrap();
+        drive_tool(label, exact_data_host::Storage::new(mixed));
+    }
+}

@@ -22,16 +22,32 @@ extension Presenter {
     /// only a cursor this set is ever taken away. As cursor rects are, it is
     /// the key window's. The agent's pointer is not the system's cursor,
     /// which stays the person's: under the agent only the answer is kept.
-    func pointerCursor(over leaf: NodeView?, at point: NSPoint, region: Bool = false) {
-        let text = region || leaf?.takesTextCursor(at: point) == true
+    func pointerCursor(over leaf: NodeView?, at point: NSPoint, region: Bool = false, svgCursor: String? = nil, window: NSWindow? = nil) {
+        let svgDynamic: NSCursor?
+        if let leaf, !leaf.cursorInert, leaf.hasSvgShapeCursor {
+            svgCursorName = svgCursor
+            svgDynamic = svgCursor.map { CSSCursor.value($0) ?? .arrow } ?? (leaf.cursorRect(at: point) ?? .arrow)
+        } else if let leaf, !leaf.cursorInert, leaf.kind == "svg", !leaf.bounds.contains(leaf.local(point)),
+                  let svgCursor, let cursor = CSSCursor.value(svgCursor) {
+            svgCursorName = svgCursor
+            svgDynamic = cursor
+        } else {
+            svgCursorName = nil
+            svgDynamic = nil
+        }
+        let text = svgDynamic == nil && (region || leaf?.takesTextCursor(at: point) == true)
         pointerOverText = text
+        let desired = svgDynamic ?? (text ? .iBeam : nil)
+        let hostWindow = window ?? leaf?.window ?? viewport.window
+        let cursorActive = hostWindow?.isKeyWindow == true
+            || (hostWindow != nil && hostWindow !== viewport.window && hosts(hostWindow!) && viewport.window?.isKeyWindow == true)
         guard agentPointer == nil, !ExactEnv.agentMode else { return }
-        if text, viewport.window?.isKeyWindow == true {
-            if NSCursor.current !== NSCursor.iBeam { NSCursor.iBeam.set() }
-            textCursorSet = true
-        } else if textCursorSet {
-            textCursorSet = false
-            if NSCursor.current === NSCursor.iBeam { (leaf?.cursorRect(at: point) ?? .arrow).set() }
+        if let desired, cursorActive {
+            if NSCursor.current !== desired { desired.set() }
+            dynamicCursor = desired
+        } else if let previous = dynamicCursor {
+            dynamicCursor = nil
+            if NSCursor.current === previous { (leaf?.cursorRect(at: point) ?? .arrow).set() }
         }
     }
 
@@ -71,8 +87,14 @@ extension NodeView {
         return props["accessibilityRole"] == "link" || !(props["href"] ?? "").isEmpty ? .pointingHand : nil
     }
 
-    var hasCursorRects: Bool { boxCursor != nil || inlineText.contains { $0.isLink && !$0.hidden } }
-    var hasInlineLinkCursorRects: Bool { boxCursor == nil && inlineText.contains { $0.isLink && !$0.hidden } }
+    var svgRootCursor: String { style["cursor"]?.string ?? "auto" }
+    var hasSvgShapeCursor: Bool {
+        guard kind == "svg", let svg = presenter?.svg else { return false }
+        if svg.hasShapeCursor(id, rootCursor: svgRootCursor) { return true }
+        return boxCursor != nil && svgOverflowTrackingRect() != nil
+    }
+    var hasCursorRects: Bool { boxCursor != nil || hasSvgShapeCursor || inlineText.contains { $0.isLink && isInlinePointerTarget($0) } }
+    var hasInlineLinkCursorRects: Bool { boxCursor == nil && inlineText.contains { $0.isLink && isInlinePointerTarget($0) } }
 
     /// Whether a point over this node, in window points, shows the I-beam:
     /// it is text a drag from here selects (`selectsText`, `textSelectable`:

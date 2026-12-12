@@ -149,6 +149,7 @@ fn a_request_has_effects_only_when_its_method_is_unsafe_over_http() {
     assert!(with(
         |r| (r.method, r.url) = ("delete".into(), "HTTP://example.test/x".into())
     ));
+    assert!(with(|r| r.url = " \tht\ntp:example.test/x ".into()));
     for safe in ["GET", "HEAD", "OPTIONS", "TRACE"] {
         assert!(!with(|r| r.method = safe.into()), "{safe}");
     }

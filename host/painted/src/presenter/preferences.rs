@@ -124,7 +124,7 @@ impl<D: DataSource> Presenter<D> {
     /// drive's (`agent.rs` `retell_offset`), never this.
     pub fn follow_local_offset(&mut self) -> Option<String> {
         let clock = self.live_clock.as_ref()?;
-        let epoch = unix_ms() - clock();
+        let epoch = (unix_ms() - clock()).floor().max(0.0);
         let time = self.host.runner().wall_time();
         let offset = crate::zone::local_offset_minutes();
         let moved = (epoch - time.epoch_at_zero).abs() >= 1000.0;
@@ -165,6 +165,7 @@ impl<D: DataSource> Presenter<D> {
         if page.hidden != was_hidden {
             if page.hidden {
                 self.brush.trim(true);
+                self.images.trim_app_files(true);
             } else {
                 self.repaint();
             }
@@ -304,6 +305,7 @@ impl<D: DataSource> Presenter<D> {
         // View reports are paint state, outside the kernel's commit epoch.
         if before != self.host.presented(view).dark {
             self.window.status_bar.invalidate();
+            self.bars.invalidate_scheme();
         }
         self.dirty = true;
     }
@@ -316,7 +318,10 @@ impl<D: DataSource> Presenter<D> {
     /// What a `light-dark()` colour resolves to here (LLP 1034 D2).
     fn apply_scheme(&mut self) {
         let dark = self.scheme.0.unwrap_or(self.scheme.1);
-        self.dirty |= self.brush.dark != dark;
+        if self.brush.dark != dark {
+            self.dirty = true;
+            self.bars.invalidate_scheme();
+        }
         self.host.set_scheme(dark);
         self.brush.dark = dark;
         if let Some(error) = self.host.content_region_appearance(dark) {

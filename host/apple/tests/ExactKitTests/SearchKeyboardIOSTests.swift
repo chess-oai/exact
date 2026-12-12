@@ -380,6 +380,91 @@ final class SearchKeyboardIOSTests: XCTestCase {
         XCTAssertEqual(draft.bar.text, "B", "the held value shows in the edit's turn")
     }
 
+    /// A script's replacement during an ordinary search close survives dismissal instead of being overwritten by the
+    /// pre-close text or emptied when UIKit finishes dismissing.
+    func testScriptReplacementDuringCloseSurvivesDismissal() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents search in a scene's window") }
+        let draft = try draftSearch()
+        typeSearch("xyz", in: draft)
+        waitForPresentation(draft)
+
+        // 1. `setRangeText` from the field's `input` action as it hears the close empty the field. The search's own
+        //    `willDismissSearchController` tells the app so as it resigns the editor: after it decides that the close
+        //    empties the field, and before UIKit empties the bar.
+        draft.session.presenter.press(try node(draft.session, "replace-on-clear").id)
+        draft.search.controller.isActive = false
+        waitForDismissal(draft)
+        XCTAssertEqual(draft.bar.text, "kept-value", "didDismissSearchController must keep script-replaced text")
+        XCTAssertEqual(draft.slot("heard") as? String, "kept-value", "the app hears the replacement, not the close's emptying")
+
+        // 2. `setRangeText` from the field's `cancel` action, which the search's own `willDismissSearchController` runs
+        //    before it decides whether the close empties the field and before it resigns the editor
+        typeSearch("abc", in: draft)
+        waitForPresentation(draft)
+        draft.session.presenter.press(try node(draft.session, "replace-on-cancel").id)
+        draft.search.controller.isActive = false
+        waitForDismissal(draft)
+        XCTAssertEqual(draft.bar.text, "kept-range", "didDismissSearchController must keep replaceFieldRange text")
+        XCTAssertEqual(draft.slot("heard") as? String, "kept-range", "the app hears the replacement, not the close's emptying")
+    }
+
+    /// The bar's search field does not share edit state with its hidden page `UITextField`:
+    /// 1) a `value` patch over marked text does not clear `toldText`, so committing a candidate equal to the held
+    ///    value still reports `input` to the app;
+    /// 2) `endComposition()` reads the bar's field instead of the hidden field;
+    /// 3) a person's close whose `input("")` assigns a value reports `""` once, not twice.
+    func testBarSearchKeepsOwnToldTextOverMarkedTextAndClose() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents search in a scene's window") }
+
+        // 1. A `value` patch over marked text does not clear `toldText`, so committing a candidate equal to the held
+        //    value ("B") still reports `input` to the app.
+        let first = try draftSearch()
+        typeSearch("", in: first)
+        waitForPresentation(first)
+        first.editor.setMarkedText("に", selectedRange: NSRange(location: 1, length: 0))
+        first.session.presenter.press(try node(first.session, "assign").id)
+        waitFor("the app writes over marked text") { first.input.props["value"] == "B" }
+        XCTAssertEqual(first.input.toldText, "に", "hidden applyField must not clear toldText while bar holds value")
+        first.editor.insertText("B")
+        XCTAssertNil(first.editor.markedTextRange)
+        XCTAssertEqual(first.slot("heard") as? String, "B", "committing candidate equal to held value must report input")
+        XCTAssertEqual(first.bar.text, "B")
+
+        // 2. `endComposition()` must read the bar's field ("xyzに"), not the hidden field ("B"), and flush held "B".
+        let second = try draftSearch()
+        try holdValueOverMarkedText(in: second)
+        XCTAssertEqual(second.input.field?.text, "B")
+        second.input.toldText = "stale"
+        var reported: [String] = []
+        let previousInput = second.session.presenter.onInput
+        second.session.presenter.onInput = { id, text in
+            if id == second.input.id { reported.append(text) }
+            previousInput?(id, text)
+        }
+        second.input.endComposition()
+        second.session.presenter.onInput = previousInput
+        XCTAssertNil(second.editor.markedTextRange)
+        XCTAssertEqual(reported, ["xyzに"], "endComposition must read the bar's search field, not the hidden field")
+        XCTAssertEqual(second.bar.text, "B", "held value flushes after endComposition reports committed text")
+
+        // 3. A person's close whose `input("")` assigns a value must tell the app `""` once, not twice.
+        let third = try draftSearch()
+        typeSearch("xyz", in: third)
+        waitForPresentation(third)
+        var closeInputs: [String] = []
+        let previousCloseInput = third.session.presenter.onInput
+        third.session.presenter.onInput = { id, text in
+            if id == third.input.id { closeInputs.append(text) }
+            previousCloseInput?(id, text)
+        }
+        defer { third.session.presenter.onInput = previousCloseInput }
+        third.session.presenter.press(try node(third.session, "keep").id)
+        third.search.controller.isActive = false
+        waitForDismissal(third)
+        XCTAssertEqual(closeInputs.filter(\.isEmpty).count, 1, "close whose input(\"\") writes value must report \"\" once")
+        XCTAssertEqual(third.bar.text, "A")
+    }
+
     /// The bar takes a value that differs from its text only in UTF-16 units (é, and e with U+0301), as a page
     /// field does.
     func testValueWriteDistinguishesCanonicallyEquivalentText() throws {

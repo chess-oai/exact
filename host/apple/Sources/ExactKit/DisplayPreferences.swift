@@ -119,7 +119,7 @@ package enum DisplayPreferences {
     /// iPadOS answers, while keeping its touch screen in `anyPointer` (LLP
     /// 1069.000 D1).
     static var input: Preferences {
-        if let agentInput { return agentInput.intersection([.coarsePointer, .noPointer, .noHover]) }
+        if let agentInput { return agentInput.normalizedInput }
         #if os(iOS)
         return touchScreenInput(mouse: mouse.flatMap { ($0 as AnyObject).perform(NSSelectorFromString("current"))?.takeUnretainedValue() })
         #else
@@ -182,10 +182,11 @@ package enum DisplayPreferences {
         let displayGamut = agentGamut ?? ((view?.window?.screen ?? UIScreen.main).traitCollection.displayGamut == .P3 ? "p3" : "srgb")
         #endif
         let high = view.map { DisplayRange.headroom($0) > 1 } ?? highDynamicRange
+        // The window's full screen is the reading that selects its display mode (LLP 1039 D7)
+        let mode = Preferences.DisplayMode(rawValue: displayMode(view)) ?? .standalone
         return Preferences(reducedMotion: reducedMotion, reducedTransparency: reducedTransparency,
             contrast: contrast, dark: systemDark, input: input, gamut: displayGamut, highDynamicRange: high,
-            displayMode: Preferences.DisplayMode(rawValue: displayMode(view)) ?? .standalone, boldText: boldText,
-            screenReader: screenReader).rawValue | orientationBits(view)
+            displayMode: mode, boldText: boldText, screenReader: screenReader, fullscreen: mode == .fullscreen).rawValue | orientationBits(view)
     }
 
     /// Bits 20–24 carry the screen reading (runner/src/viewport.rs).
@@ -230,8 +231,7 @@ package enum DisplayPreferences {
     static let displayModes = ["standalone", "browser", "fullscreen", "minimal-ui", "window-controls-overlay", "picture-in-picture", "tabbed"]
     static func displayMode(_ view: PlatformView?) -> UInt32 {
         #if os(macOS)
-        if view?.window?.styleMask.contains(.fullScreen) == true { return 2 }
-        return (view as? ExactView)?.controlsOverlay == true ? 4 : 0
+        return (view as? ExactView)?.published ?? 0
         #else
         return 0
         #endif

@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // A page rendered ahead of time runs the app's module where no browser is (render.mjs's VM has no
 // ResizeObserver): an ordinary scroller's `scrollFollowEnd` (follow.js) renders, and follows once the page boots.

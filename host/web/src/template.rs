@@ -12,13 +12,14 @@ use exact_plan::Plan;
 
 pub use super::element::{
     as_popover_position, attribute_rows, attributes_by_data, button_size_words, image_decoding,
-    is_native_button, mark_padding, omits_empty, tab_stop, tags_by_data,
+    is_native_button, mark_padding, media_face_rows, omits_empty, tab_stop, tags_by_data,
 };
 pub use super::fonts::font_names;
 // A node's state looks as page rules (LLP 1121 D8), for the JS target's sheet.
 use super::mode::looks;
 pub use super::mode::looks::{
-    colour_below as look_colour_below, marked as look_marks, rules as look_rules,
+    colour_below as look_colour_below, marked as look_marks, media_outline_revert_rules,
+    rules as look_rules,
 };
 
 /// An element as the live host would create it.
@@ -38,6 +39,9 @@ pub struct Parts {
     /// Authored width media rules `(canonical_query, css_declarations)` in
     /// source cascade order (LLP 1048.003 D3).
     pub media: Vec<(String, String)>,
+    /// Literal SVG references resolved in the template tree: `(row, authored_id, target_view)`,
+    /// where `row == 0` is SVG `href` and `row == style_id as u16 + 1` is a CSS URL row.
+    pub svg_refs: Vec<(u16, String, ViewId)>,
 }
 
 /// The kernel the web host keeps: no layout engine.
@@ -65,7 +69,7 @@ pub fn parts_with(
 ) -> Option<Parts> {
     let node = kernel.node(id)?;
     let tag = tag_for(&node, in_button(kernel, &node));
-    let mut props = props_for(&node);
+    let mut props = props_for(&node, None);
     // A decoration's and an atom kind's paint rows as CSS text by name (LLP 1114.007, 1045.000 D3).
     for name in ["data-decoration-styles", "data-atom-styles"] {
         if let Some(raw) = props.get(name) {
@@ -73,6 +77,7 @@ pub fn parts_with(
             props.insert(name.into(), css);
         }
     }
+    let svg_refs = super::element::svg_refs(kernel, &node);
     svg_props(kernel, &node, &mut props);
     let style = super::element::css_style_of(
         &|from, target| kernel.resolve_id(from, target),
@@ -85,7 +90,8 @@ pub fn parts_with(
     if style.mask.has(exact_kernel::StyleId::Opacity) {
         props.insert("data-exact-opacity".into(), String::new());
     }
-    let (mut text, skipped) = crate::css::css_text_in(&style, &font_names(plan), true, bound_press);
+    let (mut text, skipped) =
+        crate::css::css_text_in(&style, &font_names(plan), true, bound_press, false);
     crate::css::text_style::fills(&node.facts(), &mut text);
     let css = super::element::contents(
         host_css(kernel, &node, text, tag),
@@ -106,5 +112,6 @@ pub fn parts_with(
             crate::css::css_text_relative(l, &font_names(plan)).0
         }),
         media: Vec::new(),
+        svg_refs,
     })
 }

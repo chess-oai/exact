@@ -49,7 +49,13 @@ fn checked(r: &Runner<Source>, test_id: &str) -> (Option<bool>, Option<bool>) {
     let node = r.kernel().node(view_of(r, test_id)).unwrap();
     (
         node.props.bool(PropId::Checked),
-        node.props.bool(PropId::AccessibilityChecked),
+        node.props
+            .str(PropId::AccessibilityChecked)
+            .and_then(|s| match s {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            }),
     )
 }
 
@@ -591,6 +597,42 @@ fn autocomplete_names_a_field_to_autofill() {
         let src = format!("component App\n  view\n    input {name}=\"email\"\n");
         let e = format!("{:?}", contract::compile(&src).unwrap_err());
         assert!(e.contains("autocomplete"), "{name}: {e}");
+    }
+}
+
+/// LLP 1116.003 D7: `keyboardDoneButton=false` takes the Done button off a
+/// text field's pad, written or bound. Only a text `input` has that pad.
+#[test]
+fn keyboard_done_button_belongs_to_a_text_input() {
+    let r = boot(
+        r#"component App
+  state own = true
+  action flip
+    own = !own
+  view
+    column
+      input type="tel" autocomplete="tel" keyboardDoneButton=false testId="phone" aria-label="Phone"
+      input inputmode="numeric" keyboardDoneButton=own testId="code" aria-label="Code"
+      button "Flip" press=flip
+"#,
+    );
+    let done = |id: &str| {
+        let node = r.kernel().node(view_of(&r, id)).unwrap();
+        node.props.bool(PropId::KeyboardDoneButton)
+    };
+    assert_eq!(done("phone"), Some(false));
+    assert_eq!(done("code"), Some(true));
+    for line in [
+        r#"textarea keyboardDoneButton=false aria-label="Notes""#,
+        r#"input type="checkbox" keyboardDoneButton=false aria-label="Agree""#,
+        r#"column keyboardDoneButton=false"#,
+    ] {
+        let src = format!("component App\n  view\n    column\n      {line}\n");
+        let e = contract::compile(&src).unwrap_err().to_string();
+        assert!(
+            e.contains("lower-attr-tag") && e.contains("keyboardDoneButton"),
+            "{line}: {e}"
+        );
     }
 }
 

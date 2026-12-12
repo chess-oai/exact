@@ -3,10 +3,10 @@ import Foundation
 import QuartzCore
 
 /// Diagnostic spans use fixed storage; workers hold the lock only to read a token or write one span.
-final class TextRenderMetrics {
-    static let shared = TextRenderMetrics()
+package final class TextRenderMetrics {
+    package static let shared = TextRenderMetrics()
     enum Kind: Int, CaseIterable {
-        case coveragePaint, prepareGlyphs, preparePixels, prepareFailed, publishSingleColor, publishPixels, workerWait, prepareCoverage
+        case coveragePaint, prepareGlyphs, preparePixels, prepareFailed, publishSingleColor, publishPixels, workerWait, prepareCoverage, capturePaint
     }
     struct Stamp { let capture: UInt64; let start: Double }
     struct Event {
@@ -34,13 +34,13 @@ final class TextRenderMetrics {
         return capture != 0
     }
 
-    func start() {
+    package func start() {
         lock.lock(); defer { lock.unlock() }
         if events.isEmpty { events = Array(repeating: Event(), count: capacity) }
         nextCapture += 1; capture = nextCapture; written = 0
     }
 
-    func stop() {
+    package func stop() {
         lock.lock(); defer { lock.unlock() }
         capture = 0
     }
@@ -63,14 +63,14 @@ final class TextRenderMetrics {
     }
 
     /// Copy only after recording stops; encoding never runs in a rendering callback.
-    func snapshot(origin: Double) -> [String: Any] {
+    package func snapshot(origin: Double) -> [String: Any] {
         lock.lock()
         let count = written, capacity = self.capacity
         let kept = (max(0, count - capacity)..<count).map { events[$0 % capacity] }
         lock.unlock()
         return ["capacity": capacity, "written": count, "overwritten": max(0, count - capacity),
             "columns": ["start_us", "end_us", "kind", "node", "main_thread", "width_px", "height_px", "image_bytes", "detail"],
-            "kinds": ["coveragePaint", "prepareGlyphs", "preparePixels", "prepareFailed", "publishSingleColor", "publishPixels", "workerWait", "prepareCoverage"],
+            "kinds": ["coveragePaint", "prepareGlyphs", "preparePixels", "prepareFailed", "publishSingleColor", "publishPixels", "workerWait", "prepareCoverage", "capturePaint"],
             "rows": kept.map { e -> [Any] in
                 [Int(((e.start - origin) * 1e6).rounded()), Int(((e.end - origin) * 1e6).rounded()), e.kind.rawValue,
                  e.node, e.main, e.width, e.height, e.bytes, e.detail]

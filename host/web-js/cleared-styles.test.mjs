@@ -1,13 +1,14 @@
 import { expect } from 'bun:test';
 import { EXE } from '../../scripts/paths.mjs';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { serveStatic } from '../web/serve.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { engineTests, need } from '../../scripts/coverage.mjs';
 import { withLook } from '../web/look.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const engineTest = await engineTests();
 

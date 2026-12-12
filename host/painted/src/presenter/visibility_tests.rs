@@ -598,3 +598,291 @@ component App
     );
     assert!(check(&p, "pushed"));
 }
+
+#[test]
+fn visibility_transition_and_keyframes_gate_paint_hit_focus_and_access() {
+    let source = r##"keyframes blink
+  from visibility="hidden"
+  to visibility="visible"
+
+component App
+  state hidden = false
+  state delayed = true
+  state animating = false
+  state clicks = 0
+  state childClicks = 0
+  state overrideClicks = 0
+  action toggleHide
+    hidden = not hidden
+  action showDelayed
+    delayed = false
+  action startAnim
+    animating = true
+  action hitTarget
+    clicks = clicks + 1
+  action hitChild
+    childClicks = childClicks + 1
+  action hitOverride
+    overrideClicks = overrideClicks + 1
+  view
+    column width=300 height=400 background-color="#ffffff"
+      row height=40
+        button "Hide" testId="hide-btn" press=toggleHide width=80 height=30
+        button "Show" testId="show-btn" press=showDelayed width=80 height=30
+        button "Anim" testId="anim-btn" press=startAnim width=80 height=30
+      text `${clicks} ${childClicks} ${overrideClicks}` testId="counts" height=20
+      box testId="parent" width=240 height=80 background-color="#ff0000" visibility=(hidden ? "hidden" : "visible") transition="opacity 200ms linear, visibility 200ms linear" opacity=(hidden ? 0 : 1) position="relative"
+        button "Target" testId="target" press=hitTarget position="absolute" left=4 top=4 width=60 height=40 background-color="#00aa00"
+        button "Child" testId="child" press=hitChild position="absolute" left=80 top=4 width=60 height=40 background-color="#0000ff"
+        button "Keep" testId="keep" press=hitOverride visibility="visible" position="absolute" left=160 top=4 width=60 height=40 background-color="#ff00ff"
+      button "Delayed" testId="delayed" press=hitTarget width=100 height=40 background-color="#00ff00" visibility=(delayed ? "hidden" : "visible") transition="visibility 200ms linear 100ms"
+      button "Keyed" testId="keyed" press=hitTarget width=100 height=40 background-color="#0088ff" animation=(animating ? "blink 200ms linear forwards" : "none")
+"##;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        (),
+        (300., 400.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let tap_id = |p: &mut Presenter<()>, name: &str, t: f64| {
+        let target = id(p, name);
+        let (x, y) = p.box_of(target).unwrap().center();
+        p.pointer_down(x, y, t).unwrap();
+        p.pointer_up(x, y, t + 1.).unwrap();
+    };
+    let tap_center_of = |p: &mut Presenter<()>, rect: Rect4, t: f64| {
+        let (x, y) = (rect.0 + rect.2 / 2., rect.1 + rect.3 / 2.);
+        p.pointer_down(x, y, t).unwrap();
+        p.pointer_up(x, y, t + 1.).unwrap();
+    };
+    let counts = |p: &Presenter<()>| {
+        let k = p.host().kernel();
+        k.node(id(p, "counts"))
+            .unwrap()
+            .props
+            .str(exact_kernel::PropId::Text)
+            .unwrap()
+            .to_string()
+    };
+    let access_has = |p: &mut Presenter<()>, test_id: &str| {
+        let _ = p.reader_access(1., false);
+        p.access_told().iter().any(|n| n.test_id == test_id)
+    };
+
+    // Initial frame & accessibility tree.
+    let _ = p.frame();
+    let _ = p.reader_access(1., true);
+    let parent_id = id(&p, "parent");
+    let target_id = id(&p, "target");
+    let child_id = id(&p, "child");
+    let keep_id = id(&p, "keep");
+    let delayed_id = id(&p, "delayed");
+    let keyed_id = id(&p, "keyed");
+    let parent_box = p.box_of(parent_id).unwrap().rect;
+    let target_box = p.box_of(target_id).unwrap().rect;
+    let child_box = p.box_of(child_id).unwrap().rect;
+    let keep_box = p.box_of(keep_id).unwrap().rect;
+    let delayed_box = p.box_of(delayed_id).unwrap().rect;
+
+    assert!(access_has(&mut p, "target"));
+    assert!(access_has(&mut p, "child"));
+    assert!(access_has(&mut p, "keep"));
+    assert!(!access_has(&mut p, "delayed"));
+
+    // 1. Trigger visible -> hidden (200ms) at t = 100ms, then focus target while mid-transition.
+    tap_id(&mut p, "hide-btn", 100.);
+    assert!(p.set_focus(Some(target_id), 110.).is_none());
+    assert_eq!(p.focus(), Some(target_id));
+    // Halfway through (t = 200ms, elapsed 99ms): still painted, hit-testable, focused, and in a11y!
+    p.tick(200.);
+    let _ = p.frame();
+    assert_ne!(
+        rgba(&mut p, parent_box.0 + 2., parent_box.1 + 60.),
+        [255, 255, 255, 255],
+        "parent stays painted during visible->hidden transition"
+    );
+    assert_eq!(p.focus(), Some(target_id), "focus survives while visible");
+    assert!(
+        access_has(&mut p, "target"),
+        "a11y keeps target mid-transition"
+    );
+    assert!(
+        access_has(&mut p, "child"),
+        "a11y keeps inheriting child mid-transition"
+    );
+    tap_center_of(&mut p, child_box, 210.);
+    assert_eq!(
+        counts(&p),
+        "0 1 0",
+        "inheriting child still hit-tests mid-transition"
+    );
+
+    // End of transition (t = 310ms, elapsed > 200ms): flips to hidden!
+    p.tick(310.);
+    let _ = p.frame();
+    assert_eq!(
+        rgba(&mut p, parent_box.0 + 2., parent_box.1 + 60.),
+        [255, 255, 255, 255],
+        "parent unpaints at end of visible->hidden"
+    );
+    assert_eq!(
+        p.focus(),
+        None,
+        "focus drops automatically when visibility flips hidden"
+    );
+    assert!(
+        !access_has(&mut p, "target"),
+        "target leaves a11y at transition end"
+    );
+    assert!(
+        !access_has(&mut p, "child"),
+        "inheriting child leaves a11y at transition end"
+    );
+    assert!(
+        access_has(&mut p, "keep"),
+        "explicit visibility=visible child stays in a11y"
+    );
+    tap_center_of(&mut p, target_box, 320.);
+    tap_center_of(&mut p, child_box, 325.);
+    assert_eq!(
+        counts(&p),
+        "0 1 0",
+        "hidden parent & inheriting child refuse clicks"
+    );
+    tap_center_of(&mut p, keep_box, 330.);
+    assert_eq!(
+        counts(&p),
+        "0 1 1",
+        "explicit visibility=visible child still takes clicks"
+    );
+
+    // 2. Mid-transition reversal: visible -> hidden interrupted back to visible stays visible.
+    tap_id(&mut p, "hide-btn", 400.); // hidden -> visible (200ms)
+    p.tick(450.);
+    assert!(
+        access_has(&mut p, "target"),
+        "hidden->visible flips at start"
+    );
+    tap_id(&mut p, "hide-btn", 460.); // reverse back to hidden (~60ms shortened)
+    p.tick(480.);
+    assert!(
+        access_has(&mut p, "target"),
+        "reversing back to hidden stays visible until end"
+    );
+    p.tick(600.);
+    assert!(
+        !access_has(&mut p, "target"),
+        "reversed transition settles hidden"
+    );
+
+    // 3. Delayed hidden -> visible (delay 100ms, duration 200ms).
+    tap_id(&mut p, "show-btn", 700.);
+    p.tick(750.);
+    let _ = p.frame();
+    assert_eq!(
+        rgba(&mut p, delayed_box.0 + 10., delayed_box.1 + 10.),
+        [255, 255, 255, 255],
+        "delayed hidden->visible stays unpainted during delay"
+    );
+    assert!(!access_has(&mut p, "delayed"));
+    tap_center_of(&mut p, delayed_box, 760.);
+    assert_eq!(counts(&p), "0 1 1", "unclickable during delay");
+    p.tick(820.);
+    let _ = p.frame();
+    assert_eq!(
+        rgba(&mut p, delayed_box.0 + 10., delayed_box.1 + 10.),
+        [0, 255, 0, 255],
+        "delayed hidden->visible paints immediately after delay"
+    );
+    assert!(access_has(&mut p, "delayed"));
+    tap_center_of(&mut p, delayed_box, 830.);
+    assert_eq!(counts(&p), "1 1 1", "clickable immediately after delay");
+
+    // 4. @keyframes animating visibility (hidden -> visible).
+    tap_id(&mut p, "anim-btn", 1000.);
+    let _ = p.frame();
+    assert!(
+        !access_has(&mut p, "keyed"),
+        "at t=0 of hidden->visible keyframes, hidden"
+    );
+    assert!(!p.host().paints(keyed_id));
+    p.tick(1020.);
+    let _ = p.frame();
+    assert!(
+        p.host().paints(keyed_id),
+        "after t>0 of hidden->visible keyframes, visible"
+    );
+    assert!(access_has(&mut p, "keyed"));
+}
+
+#[test]
+fn inset_inline_places_and_hit_tests_by_direction() {
+    let source = r##"component App
+  state rtl = false
+  state hits = 0
+  action flip
+    rtl = not rtl
+  action hit
+    hits = hits + 1
+  view
+    main width=400 height=200
+      button "Flip" press=flip testId="flip"
+      text `${hits}` testId="hits"
+      view testId="stage" direction=(rtl ? "rtl" : "ltr") position="relative" width=400 height=100
+        button "Go" press=hit testId="btn" position="absolute" top=0 inset-inline-start=10 width=60 height=40
+        view testId="stretch" position="absolute" top=50 inset-inline="10 30" height=20
+"##;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        (),
+        (400., 200.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert_eq!(error, None);
+    let _ = p.frame();
+    let rel_x = |p: &mut Presenter<()>, name: &str| {
+        let sid = id(p, "stage");
+        let bid = id(p, name);
+        let s = p.box_of(sid).unwrap().rect;
+        let b = p.box_of(bid).unwrap().rect;
+        (b.0 - s.0, b.2)
+    };
+    assert_eq!(rel_x(&mut p, "btn"), (10., 60.));
+    assert_eq!(rel_x(&mut p, "stretch"), (10., 360.));
+
+    // Flip direction to RTL: button moves to right edge (x = 330) and hit-tests there.
+    let flip_id = id(&p, "flip");
+    let (fx, fy) = p.box_of(flip_id).unwrap().center();
+    p.pointer_down(fx, fy, 10.).unwrap();
+    p.pointer_up(fx, fy, 11.).unwrap();
+    let _ = p.frame();
+    assert_eq!(rel_x(&mut p, "btn"), (330., 60.));
+    assert_eq!(rel_x(&mut p, "stretch"), (30., 360.));
+
+    // Clicking the old LTR position misses; clicking the placed RTL position hits!
+    let stage_id = id(&p, "stage");
+    let stage = p.box_of(stage_id).unwrap().rect;
+    p.pointer_down(stage.0 + 30., stage.1 + 20., 20.).unwrap();
+    p.pointer_up(stage.0 + 30., stage.1 + 20., 21.).unwrap();
+    let hits = |p: &Presenter<()>| {
+        p.host()
+            .kernel()
+            .node(id(p, "hits"))
+            .unwrap()
+            .props
+            .str(exact_kernel::PropId::Text)
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(hits(&p), "0", "old LTR spot misses under RTL");
+    p.pointer_down(stage.0 + 360., stage.1 + 20., 30.).unwrap();
+    p.pointer_up(stage.0 + 360., stage.1 + 20., 31.).unwrap();
+    assert_eq!(hits(&p), "1", "placed RTL spot takes click");
+}

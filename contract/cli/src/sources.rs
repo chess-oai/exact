@@ -7,11 +7,13 @@ mod library;
 mod load;
 use load::digest;
 mod members;
+pub(crate) mod parse_cache;
 pub(crate) use members::standalone_members;
 pub(crate) mod packages;
 mod refused;
 mod tail;
 mod uses;
+pub(crate) use tail::graph_from_loaded;
 pub use tail::GraphBase;
 
 pub(crate) use refused::Refused;
@@ -19,7 +21,7 @@ pub(crate) use refused::Refused;
 use crate::resolve::{resolve_with, Origin};
 use crate::CompileError;
 use contract_lower::motion;
-use contract_syntax::scope::{rescope, Elsewhere, Kind, Scope};
+use contract_syntax::scope::{collect, rescope, Elsewhere, Kind, Scope};
 use contract_syntax::{File, NameSpans, Span, UseDecl, UseName};
 use std::{
     collections::{HashMap, HashSet},
@@ -33,14 +35,20 @@ type ByLocal = HashMap<String, Vec<(Kind, String)>>;
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static IMAGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) struct Sources {
+    /// Canonical directory of a linked-out entry's real file, when it lies
+    /// outside `app_root` (LLP 1091 D9).
+    pub(crate) real_dir: Option<PathBuf>,
     pub(crate) frame_components: Option<Vec<contract_syntax::Component>>,
     paths: Vec<PathBuf>,
     /// Where each source came from, by source id (LLP 1091 D10).
     pub(crate) origins: Vec<Origin>,
+    /// The entry's real parent directory when linked out of `app_root` and used to admit app imports.
+    pub(crate) entry_real_dir: Option<PathBuf>,
     /// Every name a `use` brought, resolved, for navigation.
     pub(crate) imports: Vec<Import>,
     /// Every package a `use` reached, by each name it was reached by (one
@@ -172,7 +180,7 @@ pub(crate) fn load_partial(
     app_root: &Path,
     refused: &mut Refused,
 ) -> Result<(File, Sources), Vec<CompileError>> {
-    load_partial_with(path, src, app_root, refused, None, None)
+    load_partial_with(path, src, app_root, None, refused, None, None)
 }
 
 pub(crate) type ViewVisitor<'a> = &'a mut dyn FnMut(&Sources, &File);
@@ -182,22 +190,12 @@ pub(crate) fn load_partial_with(
     path: &Path,
     src: &str,
     app_root: &Path,
+    manifest_dir: Option<&Path>,
     refused: &mut Refused,
     visit: Option<ViewVisitor<'_>>,
     frame: Option<&Path>,
 ) -> Result<(File, Sources), Vec<CompileError>> {
-    #[cfg(test)]
-    LOADS.with(|loads| loads.set(loads.get() + 1));
-    let root_key = path.canonicalize().unwrap_or_else(|_| {
-        path.file_name()
-            .map(|name| app_root.join(name))
-            .unwrap_or_else(|| app_root.to_path_buf())
-    });
-    let mut loader = Loader::new(app_root, path, path.to_path_buf(), src, &root_key);
-    loader.view_ranges = visit.is_some();
-    let loaded = loader.load_all(path, src, root_key, visit, frame);
-    *refused = std::mem::take(&mut loader.refused);
-    loaded.map(|file| (file, loader.sources))
+    Loader::run_partial(path, src, app_root, manifest_dir, refused, visit, frame)
 }
 
 /// Every source [`load_partial`] would read, read on past a `use` or
@@ -229,8 +227,7 @@ impl Loader<'_> {
         };
         if let Err(all) = self
             .load_entries(&root_key, src, frame)
-            .and_then(|()| self.load_data_packages())
-            .and_then(|()| self.load_view_packages())
+            .and_then(|()| self.load_implicit_packages())
             .and_then(|()| self.name_sources(&root_key))
         {
             return Err(resolve(&self.sources, all));
@@ -354,13 +351,13 @@ fn searches_app_design(root: &Path) -> bool {
 /// `"forma"` names, else `app.forma` beside the app's `app.contract`.
 pub fn design_path(root: &Path) -> Option<PathBuf> {
     let dir = root.parent()?;
-    let named = std::fs::read_to_string(dir.join("app.json"))
+    let named = crate::observed_read_to_string(&dir.join("app.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|app| app.get("forma")?.as_str().map(|p| dir.join(p)));
     named.or_else(|| {
         let beside = dir.join("app.forma");
-        (searches_app_design(root) && beside.is_file()).then_some(beside)
+        (searches_app_design(root) && crate::observed_is_file(&beside)).then_some(beside)
     })
 }
 
@@ -381,6 +378,7 @@ pub fn design_name_error(root: &Path) -> Option<String> {
         .collect();
     former.sort();
     if let Some(path) = former.first() {
+        crate::observe_file(path);
         return Some(format!(
             "rename {} to {}",
             path.file_name()?.to_string_lossy(),
@@ -388,7 +386,7 @@ pub fn design_name_error(root: &Path) -> Option<String> {
         ));
     }
     let manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("app.json")).ok()?).ok()?;
+        serde_json::from_str(&crate::observed_read_to_string(&dir.join("app.json")).ok()?).ok()?;
     manifest.get("tamber")?;
     Some("rename app.json's tamber key to forma".into())
 }
@@ -497,7 +495,7 @@ fn design(
             .as_ref()
             .and_then(|(p, text)| (*p == key).then(|| text.clone()))
     });
-    let read = scrubbed.map_or_else(|| std::fs::read_to_string(&path), Ok);
+    let read = scrubbed.map_or_else(|| crate::observed_read_to_string(&path), Ok);
     let text = read.map_err(|e| CompileError {
         pass: "use",
         id: "forma-unreadable".into(),
@@ -541,10 +539,10 @@ fn design(
 /// `contract_lower::names_tokens_outside_views`.
 pub fn code_beside(root: &Path) -> bool {
     let dir = root.parent().unwrap_or(Path::new("."));
-    if code_files(dir).iter().any(|path| path.is_file()) {
+    if code_files(dir).iter().any(|p| crate::observed_is_file(p)) {
         return true;
     }
-    let manifest = std::fs::read_to_string(dir.join("app.json"))
+    let manifest = crate::observed_read_to_string(&dir.join("app.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
     manifest.is_some_and(|m| {
@@ -574,10 +572,10 @@ pub struct Source {
     pub origin: Origin,
 }
 
-/// A package a `use` reached: the name it was reached by, and where it is.
+/// A package reached by a `use`, data code or a view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
-    /// The name `use` wrote.
+    /// The name the package was reached by.
     pub name: String,
     /// Its version, as its `package.json` says.
     pub version: String,
@@ -632,7 +630,7 @@ pub(crate) fn graph_base(
     let mut loader = Loader::new(app_root, path, root_key.clone(), src, &root_key);
     let loaded = loader
         .load_entries(&root_key, src, frame)
-        .and_then(|()| loader.load_rust_data_packages());
+        .and_then(|()| loader.load_implicit_packages());
     let named = loader.name_sources(&root_key);
     let loaded = loaded.and(named);
     // The components' params (LLP 1121 D15), named as the build names them
@@ -742,14 +740,18 @@ struct Loader<'a> {
 impl<'a> Loader<'a> {
     /// A loader of the root `src`, the file `first` names, canonically `root_key`.
     fn new(app_root: &'a Path, path: &Path, first: PathBuf, src: &str, root_key: &Path) -> Self {
+        let root = Root::new(path, root_key, app_root);
+        let real_dir = root.real.clone();
         Loader {
             app_root,
-            root: Root::new(path, root_key, app_root),
+            root,
             entry: 0,
             sources: Sources {
+                real_dir,
                 frame_components: None,
                 paths: vec![first],
                 origins: vec![Origin::App],
+                entry_real_dir: None,
                 digests: vec![digest(src)],
                 homes: Vec::new(),
                 texts: vec![src.into()],
@@ -809,12 +811,13 @@ impl Loader<'_> {
         // Every syntax refusal in this file, not only its first; what parsed
         // is still loaded and checked, unless the file's declarations
         // cannot be told apart.
-        let parse = if self.view_ranges {
-            contract_syntax::parse_source_with_view_ranges
-        } else {
-            contract_syntax::parse_source_partial
-        };
-        let file = match parse(src, source_id) {
+        let digest = self
+            .sources
+            .digests
+            .get(source_id as usize)
+            .map(String::as_str)
+            .unwrap_or("");
+        let file = match parse_cache::parse(src, digest, source_id, self.view_ranges) {
             Ok(file) => file,
             Err(partial) => {
                 let sources = &self.sources;
@@ -1122,33 +1125,29 @@ impl Loader<'_> {
     /// first, then depth-first `use` order) has it in that namespace, else
     /// `{name}__{file stem}`, numbered until unique. One file's two
     /// declarations of a name keep it, so the passes that refuse that refuse it.
-    fn unique_names(&self) -> Vec<HashMap<(Kind, String), String>> {
-        let mut taken: HashSet<(Kind, String)> = self
-            .data_sources()
-            .into_iter()
-            .map(|name| (Kind::Call, name))
-            .collect();
-        // Each file's local bindings: another file's `fn` or shape of one of
-        // these names is renamed, or the binding's calls would reach it. A
-        // members block's are its listing file's (LLP 1091.002 D4).
+    fn unique_names(&mut self) -> Vec<HashMap<(Kind, String), String>> {
+        let mut taken = HashSet::new();
+        let mut bound_by: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut in_blocks_by: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut called = Vec::with_capacity(self.units.len());
         let listed = self.listed_by();
-        let (bound, in_blocks) = self.bindings_by_file();
-        // Collision checks need only the files that bind this spelling.
-        let by_name = |files: &[HashSet<String>]| {
-            let mut by: HashMap<String, Vec<usize>> = HashMap::new();
-            for (file, names) in files.iter().enumerate() {
-                for name in names {
-                    by.entry(name.clone()).or_default().push(file);
+        for index in 0..self.units.len() {
+            let names = collect(&mut self.units[index].file);
+            // Reserve data calls before implicit module declarations take their names.
+            for name in names.sources {
+                if !self.names_module(index, &name) {
+                    taken.insert((Kind::Call, name));
                 }
             }
-            by
-        };
-        let (bound_by, in_blocks_by) = (by_name(&bound), by_name(&in_blocks));
-        let called: Vec<HashSet<String>> = self
-            .units
-            .iter()
-            .map(|unit| contract_syntax::scope::calls(&mut unit.file.clone()))
-            .collect();
+            // Collision checks need only the files that bind this spelling.
+            for name in names.bound {
+                bound_by.entry(name).or_default().push(index);
+            }
+            for name in names.members {
+                in_blocks_by.entry(name).or_default().push(index);
+            }
+            called.push(names.called);
+        }
         self.units
             .iter()
             .enumerate()

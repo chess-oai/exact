@@ -356,7 +356,11 @@ impl<D: DataSource + Default + 'static> App<D> {
         }
         layer.resize([size.width, size.height], self.scale);
         // A resize of the window is a native change, which renews the budget (LLP 1123 D6)
-        let now = p.host().now();
+        let now = if !self.live {
+            p.host().now()
+        } else {
+            self.started.elapsed().as_secs_f64() * 1000.
+        };
         if let Some(e) = p.person_resized(now, viewport, self.scale as f32) {
             eprintln!("resize: {e}");
         }

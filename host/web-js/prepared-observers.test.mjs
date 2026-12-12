@@ -12,6 +12,7 @@ import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { webCompiler } from './module.mjs';
 import { engineTests } from '../../scripts/coverage.mjs';
 import { scrollFollowers } from '../web/navigation.js';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // Stage an isolated copy of host/web-js with navigation.js and names.js so
 // process-global `mock.module('./rt.js', ...)` in sibling test files cannot
@@ -256,7 +257,7 @@ test('dynamic package pictures wait for mount, survive intervening After passes,
     getBoundingClientRect: () => (connected ? { width: 48, height: 32 } : { width: 0, height: 0 }),
   };
   try {
-    globalThis.document = { querySelectorAll: () => (connected && attrs.has('data-exact-picture') ? [img] : []) };
+    globalThis.document = { getElementById: () => null, querySelectorAll: () => (connected && attrs.has('data-exact-picture') ? [img] : []) };
     globalThis.getComputedStyle = () => ({ objectFit: 'cover' });
     URL.createObjectURL = () => 'blob:mock-picture';
     URL.revokeObjectURL = () => {};
@@ -666,8 +667,17 @@ test('media installation and appSource coalesce pre-mount updates and ignore sta
 
     // Cycle app:/a -> app:/b -> app:/a while detached: coalesced to 1 lookup on mount,
     // and an out-of-order stale response after a subsequent live switch never wins.
-    const resolvers = [];
-    globalThis.__mockAppURL = v => new Promise(res => resolvers.push({ v, res }));
+    const resolvers = [], waiters = [];
+    const waitForResolvers = (n) => resolvers.length >= n
+      ? Promise.resolve()
+      : new Promise(ok => waiters.push({ n, ok }));
+    const flushMicrotasks = async () => { for (let i = 0; i < 4; i++) await Promise.resolve(); };
+    globalThis.__mockAppURL = v => new Promise(res => {
+      resolvers.push({ v, res });
+      for (let i = waiters.length - 1; i >= 0; i--) {
+        if (resolvers.length >= waiters[i].n) waiters.splice(i, 1)[0].ok();
+      }
+    });
     const live = makeVideo();
     const s2 = scope(() => {
       media(live, { 'data-app-src': 'app:/a' });
@@ -677,31 +687,31 @@ test('media installation and appSource coalesce pre-mount updates and ignore sta
     expect(resolvers.length).toBe(0);
     live.isConnected = true;
     mounted(s2);
-    await new Promise(r => setTimeout(r, 10));
+    await waitForResolvers(1);
     expect(resolvers.length).toBe(1);
     expect(resolvers[0].v).toBe('app:/a');
     // Switch live to app:/b and back to app:/a before the first lookup settles.
     mediaProp(live, 'src', 'app:/b');
     mediaProp(live, 'src', 'app:/a');
-    await new Promise(r => setTimeout(r, 10));
+    await waitForResolvers(3);
     expect(resolvers.length).toBe(3);
     // Resolve newest first, oldest last: newest URL must stay.
     resolvers[2].res('blob:newest-a');
-    await new Promise(r => setTimeout(r, 0));
+    await flushMicrotasks();
     resolvers[0].res('blob:stale-a');
     resolvers[1].res('blob:stale-b');
-    await new Promise(r => setTimeout(r, 0));
+    await flushMicrotasks();
     expect(live.attrs.get('src')).toBe('blob:newest-a');
     // Two explicit load() commands against the same app:/ source while the first lookup
     // is pending must enqueue both load commands when the latest lookup resolves.
     live.$media.command('load');
     live.$media.command('load');
-    await new Promise(r => setTimeout(r, 10));
+    await waitForResolvers(5);
     expect(resolvers.length).toBe(5);
     resolvers[4].res('blob:reloaded-a');
-    await new Promise(r => setTimeout(r, 0));
+    await flushMicrotasks();
     resolvers[3].res('blob:older-reload-a');
-    await new Promise(r => setTimeout(r, 0));
+    await flushMicrotasks();
     expect(live.attrs.get('src')).toBe('blob:reloaded-a');
     expect((live.exactMedia.commands ?? []).filter(c => c[0] === 'load').length).toBe(2);
 
@@ -709,13 +719,15 @@ test('media installation and appSource coalesce pre-mount updates and ignore sta
     // FIFO order (`load` then `fastSeek`) instead of letting `fastSeek` overtake `load`.
     live.exactMedia.commands = [];
     let resolveLoadOrder;
-    globalThis.__mockAppURL = () => new Promise(r => { resolveLoadOrder = r; });
+    const loadStarted = new Promise(started => {
+      globalThis.__mockAppURL = () => new Promise(r => { resolveLoadOrder = r; started(); });
+    });
     live.$media.command('load');
     live.$media.command('fastSeek', 42);
-    await new Promise(r => setTimeout(r, 0));
+    await loadStarted;
     expect(live.exactMedia.commands).toEqual([]);
     resolveLoadOrder('blob:ordered-a');
-    await new Promise(r => setTimeout(r, 0));
+    await flushMicrotasks();
     expect(live.exactMedia.commands).toEqual([['load', undefined], ['fastSeek', 42]]);
 
     // Source switch to an HTTP URL after a lookup queued `load` in exactMedia.commands
@@ -909,6 +921,7 @@ test('retired pictures skip adapters, image switches clear template tint and ref
       head: { append() {} },
       styleSheets: [],
       createElement: () => ({ textContent: '' }),
+      getElementById: () => null,
       querySelectorAll: sel => (sel === '#exact-root img[data-exact-picture]' ? imgs : []),
     };
 
@@ -1208,7 +1221,7 @@ test('v7 regressions: same-flush GPU order, immediate mount poison, dynamic ghos
     };
     URL.createObjectURL = () => `blob:dyn-ghost-${++seq}`;
     URL.revokeObjectURL = u => revoked.push(u);
-    globalThis.document = { querySelectorAll: () => [] };
+    globalThis.document = { getElementById: () => null, querySelectorAll: () => [] };
     globalThis.getComputedStyle = () => ({ objectFit: 'contain' });
     const makeDynImg = () => {
       const attrs = new Map();

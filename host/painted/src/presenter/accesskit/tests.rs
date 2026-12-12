@@ -258,3 +258,217 @@ fn show_context_menu_request_dispatches_bare_contextmenu_without_pointer_state()
         Some(&exact_runner::Value::str("0,0@0,0|0:0:0|mouse#1|false"))
     );
 }
+
+#[test]
+fn aria_mixed_multiselectable_readonly_and_roledescription_reach_accesskit() {
+    let mut p = window(
+        r#"component App
+  view
+    column padding="16px" gap="8px"
+      button "Select all" role="checkbox" aria-checked="mixed" aria-readonly=true width=160 height=32
+      column role="listbox" aria-label="Fruits" aria-multiselectable=true width=160 height=60
+        text "Apple" role="option" aria-selected=true
+      box role="slider" aria-label="Locked" aria-valuemin=0 aria-valuemax=100 aria-valuenow=40 aria-readonly=true width=160 height=20
+      section aria-label="Intro" aria-roledescription="slide" width=160 height=40
+        text "Hello"
+"#,
+    );
+    p.frame();
+    let mut tree = WindowTree::default();
+    let first = update(&mut tree, &mut p).unwrap();
+    let find = |label: &str| {
+        first
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| panic!("missing node `{label}` in {:?}", first.nodes))
+    };
+    let cb = find("Select all");
+    assert_eq!(cb.toggled(), Some(::accesskit::Toggled::Mixed));
+    assert!(cb.is_read_only());
+
+    let lb = find("Fruits");
+    assert_eq!(lb.role(), ::accesskit::Role::ListBox);
+    assert!(lb.is_multiselectable());
+
+    let slider = find("Locked");
+    assert!(slider.is_read_only());
+    assert!(!slider.supports_action(Action::Increment));
+    assert!(!slider.supports_action(Action::Decrement));
+
+    let sec = find("Intro");
+    assert_eq!(sec.role_description(), Some("slide"));
+}
+
+#[test]
+fn authored_set_positions_and_table_row_numbers_reach_accesskit() {
+    let mut p = window(
+        r#"component App
+  view
+    column padding="8px" gap="8px"
+      table aria-label="Ledger" aria-rowcount=1000
+        thead
+          tr
+            th
+              text "Item"
+            th
+              text "Price"
+        tbody
+          tr aria-rowindex=40
+            th scope="row" rowspan=2
+              text "Ember"
+            td
+              text "50"
+          tr aria-rowindex=41
+            td
+              text "60"
+      table aria-label="Empty" aria-rowcount=0
+      row role="tablist" aria-label="Pages"
+        button "Page 4" role="tab" aria-posinset=4 aria-setsize=10
+        button "Page 5" role="tab" aria-posinset=5 aria-setsize=10
+      column role="listbox" aria-label="Stream"
+        text "Item 7" role="option" aria-posinset=7 aria-setsize=-1
+"#,
+    );
+    p.frame();
+    let mut tree = WindowTree::default();
+    let first = update(&mut tree, &mut p).unwrap();
+    let find = |label: &str| {
+        first
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .map(|(id, n)| (*id, n))
+            .unwrap_or_else(|| panic!("missing `{label}` in {:?}", first.nodes))
+    };
+    let parent_of = |child_id: NodeId| {
+        first
+            .nodes
+            .iter()
+            .find(|(_, n)| n.children().contains(&child_id))
+            .map(|(id, n)| (*id, n))
+            .expect("parent")
+    };
+
+    let (_, ledger) = find("Ledger");
+    assert_eq!(ledger.role(), Role::Table);
+    assert_eq!(ledger.row_count(), Some(1000));
+    assert_eq!(ledger.column_count(), Some(2));
+
+    let (ember_text, _) = find("Ember");
+    let (_, ember_cell) = parent_of(ember_text);
+    assert_eq!(ember_cell.role(), Role::RowHeader);
+    assert_eq!(ember_cell.row_index(), Some(39));
+    assert_eq!(ember_cell.row_span(), Some(2));
+    assert_eq!(ember_cell.column_index(), Some(0));
+
+    let (sixty_text, _) = find("60");
+    let (sixty_cell_id, sixty_cell) = parent_of(sixty_text);
+    assert_eq!(sixty_cell.row_index(), Some(40));
+    assert_eq!(sixty_cell.column_index(), Some(1));
+    let (_, sixty_row) = parent_of(sixty_cell_id);
+    assert_eq!(sixty_row.role(), Role::Row);
+    assert_eq!(sixty_row.row_index(), Some(40));
+
+    let (_, empty) = find("Empty");
+    assert_eq!(empty.row_count(), Some(0));
+
+    let (_, pages) = find("Pages");
+    assert_eq!(pages.size_of_set(), Some(10));
+    let (_, page4) = find("Page 4");
+    assert_eq!(page4.position_in_set(), Some(3));
+    assert_eq!(page4.size_of_set(), Some(10));
+
+    let (_, stream) = find("Stream");
+    assert_eq!(stream.size_of_set(), None);
+    let (_, item7) = find("Item 7");
+    assert_eq!(item7.position_in_set(), Some(6));
+    assert_eq!(item7.size_of_set(), None);
+}
+
+#[test]
+fn bitmap_only_picture_updates_skip_accesskit_rebuild_and_geometry_repaint() {
+    let mut p = window(
+        r#"component App
+  state count = 0
+  action inc
+    count = count + 1
+  view
+    column width=320 height=240
+      button aria-label=`Tile ${count}` press=inc width=100 height=100
+        image "pictures/a.png" alt="" width="100%" height="100%" testId="pic"
+"#,
+    );
+    let _ = p.frame();
+    let mut tree = WindowTree::default();
+    let first = update(&mut tree, &mut p).expect("initial tree");
+    let tile_id = first
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Tile 0"))
+        .expect("tile button")
+        .0;
+    let pic_id = {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_test_id("pic")[0]).unwrap().id
+    };
+
+    // Fixed-size image intrinsic update repaints pixels without moving any box.
+    assert!(p.apply_reports(vec![(pic_id, Some((512., 384.)))]));
+    assert!(p.dirty());
+    let _ = p.frame();
+    assert!(
+        update(&mut tree, &mut p).is_none(),
+        "bitmap-only repaint must not emit an AccessKit diff"
+    );
+
+    // Real accessibility state changes still publish immediately.
+    tree.action(&mut p, request(Action::Click, tile_id, None), 40.);
+    let _ = p.frame();
+    let changed = update(&mut tree, &mut p).expect("updated button label");
+    assert!(changed
+        .nodes
+        .iter()
+        .any(|(_, n)| n.label() == Some("Tile 1")));
+}
+
+#[test]
+fn test_id_reaches_accesskit_including_embedded_fields() {
+    let mut p = window(
+        r#"component App
+  state query = "hello"
+  view
+    column padding="8px" gap="8px"
+      button "Save" testId="save-btn" width=120 height=32
+      input value=query aria-label="Query" testId="query-field" width=180 height=32
+      text "Plain"
+"#,
+    );
+    p.frame();
+    let field_view = {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_test_id("query-field")[0])
+            .unwrap()
+            .id
+    };
+    let mut tree = WindowTree::default();
+    let (first, changed) = tree.update(&mut p, "App", (400., 300.), 1., false, |view| {
+        view == field_view
+    });
+    assert!(changed);
+    let find = |label: &str| {
+        first
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| panic!("missing `{label}` in {:?}", first.nodes))
+    };
+    assert_eq!(find("Save").author_id(), Some("save-btn"));
+    assert_eq!(find("Plain").author_id(), None);
+    let embedded = find("Query");
+    assert_eq!(embedded.role(), Role::Group);
+    assert_eq!(embedded.value(), None);
+    assert_eq!(embedded.author_id(), Some("query-field"));
+}

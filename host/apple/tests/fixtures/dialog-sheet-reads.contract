@@ -66,3 +66,5 @@ component App
       dialog id="tap-painted" width=280 closedby="any" background-color="-exact-secondary-grouped-background" cancel=record("cancel") close=record("close")
         input id="painted-field" aria-label="Name"
         button "Save" id="painted-save" press=record("save") commandfor="tap-painted" command="close"
+      dialog id="painted-full" width="100%" height="100%" padding=0 margin=0 border-width=0 background-color="-exact-secondary-grouped-background"
+        text "Full"

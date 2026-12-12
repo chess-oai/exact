@@ -26,7 +26,7 @@ extension RasterLoader {
                  "held": interest.held, "retries": interest.retries, "retrying": interest.retrying, "pixels": [interest.view?.raster?.image.image.width ?? 0, interest.view?.raster?.image.image.height ?? 0],
                  "color": Self.colorFacts(interest), "timing": timings.stamps(view) ?? NSNull()]
             },
-            "lateImages": timings.summary, "reveal": reveal.diagnostics,
+            "lateImages": timings.summary,
             "deferred": interests.values.filter { let req = activeRequest($0); return $0.admissionDeferred || $0.failure != nil || (req != 0 && exact_raster_status(id, req) == 2) }.count,
             "deferredAdmission": deferred.count, "parked": interests.values.filter(\.parked).count,
             "watched": parked.count,

@@ -132,6 +132,13 @@ final class GpuModule {
     var sampleFrame: SampleFrameFn?
     var renderOffscreen: RenderFn?
     typealias ReadbackFn = @convention(c) (UInt32, Float, Float, Float, Double, UnsafeMutablePointer<UInt8>?, Int) -> UInt32
+    typealias RenderScaleFn = @convention(c) (UInt32) -> Float
+    var renderScale: RenderScaleFn?
+    /// Raster scale relative to device pixels; defaults to 1 when absent or out of range.
+    func effectiveRenderScale(_ id: UInt32) -> Float {
+        guard let s = renderScale?(id), s.isFinite, s > 0, s <= 1 else { return 1 }
+        return s
+    }
     typealias ChildFn = @convention(c) (UInt32, UInt32, UnsafePointer<UInt8>?, Int, Float, Float, Float, Float, UInt32, UInt32, UnsafePointer<UInt8>?, Int) -> UInt32
     typealias CountFn = @convention(c) (UInt32, UInt32) -> UInt32
     typealias PlacementFn = @convention(c) (UInt32, UInt32, UnsafeMutablePointer<Float>?, Int) -> UInt32
@@ -214,7 +221,7 @@ final class GpuModule {
     var landed: WantsFn?
     typealias AcquiredFn = @convention(c) () -> Void
     typealias OnAcquireFn = @convention(c) (AcquiredFn?) -> Void
-    let canvases = NSHashTable<CanvasesHost>.weakObjects()
+    let canvases = NSHashTable<CanvasesHost>(options: [.weakMemory, .objectPointerPersonality])
     private var recovering = false
     private var deviceObserver: NSObjectProtocol?
     typealias DeviceIDFn = @convention(c) () -> UInt64
@@ -400,6 +407,7 @@ final class GpuModule {
         if ExactEnv.agentMode { sym("gpu_enable_frame_samples", RetierFn.self)?() }
         module.sampleFrame = sym("gpu_sample_frame", SampleFrameFn.self)
         module.renderOffscreen = sym("gpu_render_offscreen", RenderFn.self)
+        module.renderScale = sym("gpu_render_scale", RenderScaleFn.self)
         module.bindAt = sym("gpu_bind_at", BindAtFn.self)
         module.canvasSize = sym("gpu_size", SizeFn.self)
         module.wantsPads = sym("gpu_wants_pads", WantsFn.self)

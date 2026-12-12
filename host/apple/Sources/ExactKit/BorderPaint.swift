@@ -29,6 +29,12 @@ package enum BorderPaint {
         style["border_radius"] != nil || cornerKeys.contains { style[$0] != nil }
     }
 
+    /// Whether corner radii or corner shape changed between two style rows.
+    package static func cornersChanged(from old: NodeStyle, to new: NodeStyle) -> Bool {
+        old["border_radius"] != new["border_radius"] || old["corner_shape"] != new["corner_shape"]
+            || cornerKeys.contains { old[$0] != new[$0] }
+    }
+
     /// Percentages use the border box's width and height independently.
     package static func radii(_ style: NodeStyle, in rect: CGRect, inset: CGFloat = 0) -> [CGSize] {
         let fallback = style["border_radius"]
@@ -61,6 +67,27 @@ package enum BorderPaint {
         let corners = reduced(radii, in: rect)
         let first = corners[0]
         return first.width == first.height && corners.allSatisfy({ $0 == first }) ? nil : roundedRect(rect, corners)
+    }
+
+    /// Stroke centerline path for an authored `:focus-visible outline` at `outset`
+    /// (`outline-offset + outline-width / 2`) outside `bounds` (negative moves inward).
+    /// When `minSide > 0` (stroke centerline calls pass `width`), each axis clamps
+    /// independently so negative offsets never collapse the stroke (CSS UI 4 §3.4).
+    /// Square corners remain square; rounded corners expand/contract concentrically.
+    package static func outlinePath(style: NodeStyle, in bounds: CGRect, outset: CGFloat, minSide: CGFloat = 0) -> CGPath? {
+        let rw = max(minSide, bounds.width + 2 * outset)
+        let rh = max(minSide, bounds.height + 2 * outset)
+        guard rw > 0, rh > 0 else { return nil }
+        let rect = CGRect(x: bounds.midX - rw / 2, y: bounds.midY - rh / 2, width: rw, height: rh)
+        let gx = (rw - bounds.width) / 2
+        let gy = (rh - bounds.height) / 2
+        let base = reduced(radii(style, in: bounds), in: bounds)
+        let corners = reduced(base.map { r in
+            (r.width > 0 && r.height > 0)
+                ? CGSize(width: max(0, r.width + gx), height: max(0, r.height + gy))
+                : .zero
+        }, in: rect)
+        return roundedRect(rect, corners, shape: CornerShape(style["corner_shape"]))
     }
 
     /// A replaced element's content edge: reduce at the border edge first,

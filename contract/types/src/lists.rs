@@ -7,7 +7,7 @@
 //! checked where it is written, and `flat`, a list of lists' items; and
 //! `x.length`, which reads a record's field of that name.
 
-use crate::{checks, err, infer, Ref, Scope, Shapes, Ty, TypeError};
+use crate::{checks, err, err_if_unknown, infer, Ref, Scope, Shapes, Ty, TypeError};
 use contract_syntax::{Expr, Span, UnOp};
 use exact_plan::Stdlib;
 use std::collections::BTreeSet;
@@ -106,7 +106,8 @@ fn infer_length(
             }
         },
         other => {
-            return err(
+            return err_if_unknown(
+                other,
                 "type-argument",
                 format!(
                     "{} expects `string | list`, given `{other}`",
@@ -196,7 +197,8 @@ fn infer_range(args: &[Expr], span: Span, scope: &Scope, shapes: &Shapes) -> Res
     };
     let t = infer(n, scope, shapes)?;
     if t != Ty::Number {
-        return err(
+        return err_if_unknown(
+            &t,
             "type-argument",
             format!("argument 1 of `range` expects `number`, given `{t}`"),
             n.span(),
@@ -256,7 +258,8 @@ fn infer_built(
         _ => infer(&args[0], scope, shapes)?,
     };
     let argument = |i: usize, want: &str, given: &Ty| {
-        err(
+        err_if_unknown(
+            given,
             "type-argument",
             format!(
                 "{} expects `{want}`, given `{given}`",
@@ -270,13 +273,15 @@ fn infer_built(
             let second = infer(&args[1], scope, shapes)?;
             match (&first, &second) {
                 (Ty::Unknown, _) | (_, Ty::Unknown) => Ok(Ty::Unknown),
-                (Ty::List(_), Ty::List(_)) => first.unify(&second).ok_or_else(|| TypeError {
-                    id: "type-argument",
-                    message: format!(
-                        "`concat` joins two lists of one item type, given `{first}` and `{second}`{}",
-                        crate::records::nominal_note(&first, &second, shapes)
-                    ),
-                    span: args[1].span(),
+                (Ty::List(_), Ty::List(_)) => first.unify(&second).ok_or_else(|| {
+                    TypeError::rejected(
+                        "type-argument",
+                        format!(
+                            "`concat` joins two lists of one item type, given `{first}` and `{second}`{}",
+                            crate::records::nominal_note(&first, &second, shapes)
+                        ),
+                        args[1].span(),
+                    )
                 }),
                 (Ty::String, _) => err(
                     "type-argument",
@@ -321,7 +326,8 @@ fn infer_built(
                         }
                         Ok(found)
                     }
-                    Some(other) => err(
+                    Some(other) => err_if_unknown(
+                        &other,
                         "type-argument",
                         format!(
                             "`{name}` finds a string, number or bool in a list, given `{other}`: test a field, `xs.filter(x => x.id == id).length > 0`"
@@ -442,6 +448,7 @@ pub(crate) fn infer_call(
     }
     let result = infer(body, &inner, shapes)?;
     if f == Stdlib::Map {
+        crate::held::value(&result, body, "a list")?;
         return Ok(if listed == Ty::Unknown {
             Ty::Unknown
         } else {

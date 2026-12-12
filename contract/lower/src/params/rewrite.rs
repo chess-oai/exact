@@ -26,7 +26,7 @@ fn row(tag: &str, name: &str) -> bool {
     use crate::tags::AttrTarget;
     // A state part's row is a row (LLP 1121 D8, stage 8 F: a param read only
     // by `:active` is reached).
-    let name = contract_syntax::media::base_attr(name);
+    let name = crate::states::row_name(name);
     matches!(
         crate::tags::attr(name),
         Some(AttrTarget::Styles(_) | AttrTarget::Shorthand | AttrTarget::Flex)
@@ -535,13 +535,9 @@ pub fn rewrite(file: &mut File) -> Vec<LowerError> {
         };
         if let Some(c) = owner {
             let identity = c.params.identity.clone().unwrap_or_else(|| c.name.clone());
-            let declared: Vec<String> = c.params.list.iter().map(|p| p.name.clone()).collect();
-            let named = |n: &str| {
-                declared
-                    .iter()
-                    .any(|d| d == n)
-                    .then(|| token_name(&identity, n))
-            };
+            let declared_set: std::collections::HashSet<&str> =
+                c.params.list.iter().map(|p| p.name.as_str()).collect();
+            let named = |n: &str| declared_set.contains(n).then(|| token_name(&identity, n));
             let mut bad: Vec<(String, Span)> = Vec::new();
             for a in &mut s.attrs {
                 texts(&mut a.value, true, &mut |text, at| {
@@ -696,12 +692,9 @@ fn owners(file: &File) -> Vec<(String, Vec<usize>)> {
 fn rewrite_component(c: &mut Component, errors: &mut Vec<LowerError>) {
     let identity = c.params.identity.clone().unwrap_or_else(|| c.name.clone());
     let declared: Vec<String> = c.params.list.iter().map(|p| p.name.clone()).collect();
-    let named = |n: &str| {
-        declared
-            .iter()
-            .any(|d| d == n)
-            .then(|| token_name(&identity, n))
-    };
+    let declared_set: std::collections::HashSet<&str> =
+        declared.iter().map(String::as_str).collect();
+    let named = |n: &str| declared_set.contains(n).then(|| token_name(&identity, n));
     let mut bad: Vec<(String, Span)> = Vec::new();
     let mut scope: Vec<LowerError> = Vec::new();
     view(&mut c.view, &mut |e, value| {
@@ -783,7 +776,8 @@ pub fn unused(file: &File) -> Vec<LowerError> {
             continue;
         }
         let identity = c.params.identity.clone().unwrap_or_else(|| c.name.clone());
-        let mut reached = read(&mut c.clone());
+        let mut reached: std::collections::HashSet<String> =
+            read(&mut c.clone()).into_iter().collect();
         // And the rows of each style it alone applies (LLP 1139 D3).
         for style in file.styles.iter().filter(|s| {
             owners
@@ -805,22 +799,33 @@ pub fn unused(file: &File) -> Vec<LowerError> {
             }
         }
         let words = |text: &str| -> Vec<String> { param_words(text).map(str::to_string).collect() };
-        loop {
-            let more: Vec<String> = c
-                .params
-                .list
-                .iter()
-                .filter(|p| reached.contains(&token_name(&identity, &p.name)))
-                .flat_map(|p| words(&p.default))
-                .filter(|n| !reached.contains(n))
-                .collect();
-            if more.is_empty() {
-                break;
+        let mut param_tokens: Vec<String> = c
+            .params
+            .list
+            .iter()
+            .map(|p| token_name(&identity, &p.name))
+            .collect();
+        // Expand transitively with a worklist instead of rescanning all params every wave.
+        let by_token: std::collections::HashMap<&str, usize> = param_tokens
+            .iter()
+            .enumerate()
+            .map(|(idx, tok)| (tok.as_str(), idx))
+            .collect();
+        let mut queue: Vec<usize> = reached
+            .iter()
+            .filter_map(|tok| by_token.get(tok.as_str()).copied())
+            .collect();
+        while let Some(idx) = queue.pop() {
+            for dep in words(&c.params.list[idx].default) {
+                if reached.insert(dep.clone()) {
+                    if let Some(&dep_idx) = by_token.get(dep.as_str()) {
+                        queue.push(dep_idx);
+                    }
+                }
             }
-            reached.extend(more);
         }
-        for p in &c.params.list {
-            if !reached.contains(&token_name(&identity, &p.name)) {
+        for (p, tok) in c.params.list.iter().zip(param_tokens.drain(..)) {
+            if !reached.contains(&tok) {
                 errors.push(LowerError {
                     id: "forma-param-unused",
                     message: format!(

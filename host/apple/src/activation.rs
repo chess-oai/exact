@@ -46,8 +46,9 @@ impl<D: DataSource> Host<D> {
         }
         let answered = self.runner.data_ref().ready();
         let prepared = Self::activate_source(self.runner.data()).map_err(|e| format!("{e:?}"));
-        if !answered && prepared.is_ok() {
+        if !answered && prepared.is_ok() && self.runner.data_ref().ready() {
             self.runner.hold_source();
+            self.source_held_for_activation = true;
         }
         self.source_prepared = Some(prepared);
     }
@@ -87,24 +88,35 @@ impl<D: DataSource> Host<D> {
             }
             Ok(true) => {}
         }
-        let activated = match self.source_prepared.take() {
-            Some(prepared) => prepared,
-            None => Self::activate_source(self.runner.data()).map_err(|e| format!("{e:?}")),
+        let (activated, deferred) = match self.source_prepared.take() {
+            Some(prepared) => (prepared, self.source_held_for_activation),
+            None => {
+                let answered = self.runner.data_ref().ready();
+                let activated =
+                    Self::activate_source(self.runner.data()).map_err(|e| format!("{e:?}"));
+                let deferred = !answered && activated.is_ok() && self.runner.data_ref().ready();
+                (activated, deferred)
+            }
         };
         if let Err(error) = activated {
+            self.source_held_for_activation = false;
             self.activation_failed = true;
             return self.commit(&[], Some(format!("activate data: {error}")));
         }
         self.activation_failed = false;
         self.data_activated = true;
         self.store_activation_pending = true;
-        let mut changed = exact_runner::StoreChange::default();
+        let mut changed = exact_runner::StoreChange {
+            any: false,
+            read: std::mem::take(&mut self.pre_activation_store_read),
+        };
         let mut error = None;
         if self.store_refresh_pending {
             if let Some(read) = self.read_shared_store(false) {
                 match self.runner.adopt_store(read.values.clone()) {
                     Ok(adopted) => {
-                        changed = adopted;
+                        changed.any |= adopted.any;
+                        changed.read |= adopted.read;
                         self.store_read_finished(read);
                     }
                     Err(refused) => error = Some(format!("store changed: {refused:?}")),
@@ -115,10 +127,18 @@ impl<D: DataSource> Host<D> {
         // including the mutations queued before first pixel.
         let receipt = match self.runner.data_ready_after_store(changed) {
             Ok(receipt) => {
+                self.source_held_for_activation = false;
                 self.store_activation_pending = !self.runner.data_ref().ready();
                 receipt
             }
             Err(refused) => {
+                // Only a session with a shared store retries `data_ready_after_store`
+                // through `refresh_store_after`; re-hold a deferred source until that
+                // retry succeeds, and never hold a session that will not retry.
+                self.source_held_for_activation = deferred && self.secrets.is_some();
+                if self.source_held_for_activation {
+                    self.runner.hold_source();
+                }
                 error = Some(format!("data ready: {refused:?}"));
                 None
             }
@@ -137,9 +157,32 @@ impl<D: DataSource> Host<D> {
             return self.quiet_reply("\"unchanged\":true");
         }
         if !self.data_activated {
-            self.store_refresh_pending = true;
-            self.store_activation_pending = true;
-            return self.store_commit(None, None, true);
+            // A declared source never waits for the data module (LLP 1162.001 D4):
+            // apply peer writes now so declared store readers ask at once, while
+            // unready module readers stay deferred for `data_ready_after_store`.
+            if self.runner.plan().fetches.is_empty() {
+                self.store_refresh_pending = true;
+                self.store_activation_pending = true;
+                return self.store_commit(None, None, true);
+            }
+            let read = self.read_shared_store(retry_only).expect("endowed store");
+            return match self.runner.store_changed(
+                read.values.clone(),
+                exact_plan::PersistScope::App,
+                None,
+            ) {
+                Ok(receipt) => {
+                    self.store_read_finished(read);
+                    self.pre_activation_store_read |= receipt.is_some();
+                    self.store_activation_pending = true;
+                    self.store_commit(receipt, None, true)
+                }
+                Err(error) => {
+                    self.store_refresh_pending = true;
+                    self.store_activation_pending = true;
+                    self.store_commit(None, Some(format!("store changed: {error:?}")), false)
+                }
+            };
         }
         let read = self.read_shared_store(retry_only).expect("endowed store");
         let result = if self.store_activation_pending {
@@ -157,11 +200,15 @@ impl<D: DataSource> Host<D> {
         match result {
             Ok(receipt) => {
                 self.store_read_finished(read);
+                self.source_held_for_activation = false;
                 self.store_activation_pending = !self.runner.data_ref().ready();
                 self.store_commit(receipt, None, true)
             }
             Err(error) => {
                 self.store_refresh_pending = true;
+                if self.store_activation_pending && self.source_held_for_activation {
+                    self.runner.hold_source();
+                }
                 self.store_commit(None, Some(format!("store changed: {error:?}")), false)
             }
         }

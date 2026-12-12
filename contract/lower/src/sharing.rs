@@ -26,7 +26,6 @@ struct AdmissionAt<'a> {
     owner_scope: &'a Scope,
     reader_expr: &'a Expr,
     candidate_expr: &'a Expr,
-    cached_depth: Option<usize>,
 }
 
 fn ancestors(parents: &[Option<u32>], instance: u32) -> impl Iterator<Item = u32> + '_ {
@@ -60,36 +59,45 @@ fn admitted_cut(site: AdmissionAt<'_>) -> Option<u32> {
         site.owner_scope,
         cut,
         &mut Vec::new(),
-    ) || site
-        .cached_depth
-        .is_some_and(|depth| site.active_depth + depth > MAX_SHARED_DEPTH)
-    {
+    ) {
         return None;
     }
+    #[cfg(test)]
+    tests::ADMISSIONS.set(tests::ADMISSIONS.get() + 1);
     Some(cut)
 }
 
-pub(super) struct Sharing {
-    thunks: Vec<Thunk>,
+pub(super) struct Sharing<'a> {
+    thunks: &'a [Thunk],
     by_span: BTreeMap<Span, BTreeMap<u32, Vec<usize>>>,
+    /// Cached child derives keyed by `(action_expr.span(), instance) -> Vec<(thunk_idx, canonical_idx)>`.
+    by_action_span: BTreeMap<Span, BTreeMap<u32, Vec<(usize, usize)>>>,
     rows: Vec<Option<(DerivesId, Ty, usize)>>,
     active: BTreeSet<usize>,
     body_depths: Vec<usize>,
     pub root_scope: Scope,
     pub arm: Option<ArmsId>,
     pub instance: u32,
-    regions: BTreeMap<u32, u32>,
+    pub in_action: bool,
+    regions: &'a BTreeMap<u32, u32>,
     parents: Vec<Option<u32>>,
 }
 
-impl Sharing {
+impl<'a> Sharing<'a> {
+    /// Whether an instance expression is registered at `span`: a read there may lower to a load
+    /// of its arm-owned row rather than to the expression's own code.
+    pub(crate) fn shares_span(&self, span: Span) -> bool {
+        self.by_span.contains_key(&span)
+    }
+
     pub(super) fn region_instance(&self, tag: u32, inherited: u32) -> u32 {
         self.regions.get(&tag).copied().unwrap_or(inherited)
     }
 
-    pub fn new(ex: &contract_syntax::Expanded) -> Self {
+    pub fn new(ex: &'a contract_syntax::Expanded) -> Self {
         let thunks = &ex.thunks;
         let mut by_span = BTreeMap::<_, BTreeMap<_, Vec<usize>>>::new();
+        let mut by_action_span = BTreeMap::<_, BTreeMap<_, Vec<(usize, usize)>>>::new();
         for (i, thunk) in thunks.iter().enumerate() {
             let candidates = by_span
                 .entry(thunk.expr.span())
@@ -98,23 +106,49 @@ impl Sharing {
                 .or_default();
             // Equivalent declarations in one instance are one body. Registering
             // each alias would let an active body call an equivalent sibling.
-            if !candidates
+            // Prefer a cached child derive over an equivalent uncached argument thunk.
+            let canonical = if let Some(pos) = candidates
                 .iter()
-                .any(|&j| thunks[j].owner == thunk.owner && thunks[j].expr == thunk.expr)
+                .position(|&j| thunks[j].owner == thunk.owner && thunks[j].expr == thunk.expr)
             {
+                let existing = candidates[pos];
+                if thunk.cached && !thunks[existing].cached {
+                    candidates[pos] = i;
+                    i
+                } else {
+                    existing
+                }
+            } else {
                 candidates.push(i);
+                i
+            };
+            if thunk.cached {
+                if let Some(action_expr) = &thunk.action_expr {
+                    let action_candidates = by_action_span
+                        .entry(action_expr.span())
+                        .or_default()
+                        .entry(thunk.instance)
+                        .or_default();
+                    if !action_candidates.iter().any(|&(j, _)| {
+                        thunks[j].owner == thunk.owner && thunks[j].action_expr == thunk.action_expr
+                    }) {
+                        action_candidates.push((i, canonical));
+                    }
+                }
             }
         }
         Self {
-            thunks: thunks.to_vec(),
+            thunks,
             by_span,
+            by_action_span,
             rows: vec![None; thunks.len()],
             active: BTreeSet::new(),
             body_depths: Vec::new(),
             root_scope: Scope::default(),
             arm: None,
             instance: 0,
-            regions: ex.region_instances.clone(),
+            in_action: false,
+            regions: &ex.region_instances,
             parents: ex.instances.iter().map(|i| i.group.or(i.parent)).collect(),
         }
     }
@@ -157,6 +191,9 @@ impl Lowerer<'_> {
         e: &Expr,
         scope: &Scope,
     ) -> Result<Option<(DerivesId, Ty)>, LowerError> {
+        if self.sharing.in_action {
+            return self.shared_action_expression(e, scope);
+        }
         let Some(by_instance) = self.sharing.by_span.get(&e.span()) else {
             return Ok(None);
         };
@@ -185,7 +222,6 @@ impl Lowerer<'_> {
                     owner_scope: own_scope,
                     reader_expr: e,
                     candidate_expr: &self.sharing.thunks[i].expr,
-                    cached_depth: None,
                 })?;
                 Some((i, owner, own_scope))
             });
@@ -193,23 +229,8 @@ impl Lowerer<'_> {
             return Ok(None);
         };
         if let Some((row, ty, depth)) = &self.sharing.rows[i] {
-            if admitted_cut(AdmissionAt {
-                plan: self.b.plan(),
-                parents: &self.sharing.parents,
-                active_depth: self.sharing.active.len(),
-                candidate_active: false,
-                reader_instance: self.sharing.instance,
-                candidate_instance: self.sharing.thunks[i].instance,
-                reader_arm: self.sharing.arm,
-                owner_arm: owner,
-                reader_scope: scope,
-                owner_scope: own_scope,
-                reader_expr: e,
-                candidate_expr: &self.sharing.thunks[i].expr,
-                cached_depth: Some(*depth),
-            })
-            .is_none()
-            {
+            // Only the body depth remains to check after selecting the first match.
+            if self.sharing.active.len() + *depth > MAX_SHARED_DEPTH {
                 return Ok(None);
             }
             if let Some(parent) = self.sharing.body_depths.last_mut() {
@@ -218,26 +239,91 @@ impl Lowerer<'_> {
             return Ok(Some((*row, ty.clone())));
         }
         let own_scope = own_scope.clone();
-        let thunk = self.sharing.thunks[i].clone();
-        let (arm, instance) = (self.sharing.arm, self.sharing.instance);
+        self.emit_shared_row(i, owner, &own_scope)
+    }
+
+    fn shared_action_expression(
+        &mut self,
+        e: &Expr,
+        scope: &Scope,
+    ) -> Result<Option<(DerivesId, Ty)>, LowerError> {
+        let Some(candidates) = self
+            .sharing
+            .by_action_span
+            .get(&e.span())
+            .and_then(|by_instance| by_instance.get(&self.sharing.instance))
+        else {
+            return Ok(None);
+        };
+        let found = candidates.iter().copied().find_map(|(cand, canonical)| {
+            if self.sharing.active.len() >= MAX_SHARED_DEPTH
+                || self.sharing.active.contains(&canonical)
+                || self.sharing.thunks[cand].action_expr.as_ref() != Some(e)
+            {
+                return None;
+            }
+            let (owner, own_scope) = match self.sharing.thunks[canonical].owner {
+                Owner::Root | Owner::Instance => (None, &self.sharing.root_scope),
+                Owner::Arm { tag, arm } => {
+                    let (id, scope) = self.arm_scopes.get(&(tag, arm))?;
+                    (Some(*id), scope)
+                }
+            };
+            self.b.plan().frame_cut(self.sharing.arm, owner)?;
+            if !no_local_shadow(e, scope, &mut Vec::new()) {
+                return None;
+            }
+            Some((canonical, owner, own_scope))
+        });
+        let Some((canonical, owner, own_scope)) = found else {
+            return Ok(None);
+        };
+        if let Some((row, ty, depth)) = &self.sharing.rows[canonical] {
+            if self.sharing.active.len() + *depth > MAX_SHARED_DEPTH {
+                return Ok(None);
+            }
+            return Ok(Some((*row, ty.clone())));
+        }
+        let own_scope = own_scope.clone();
+        self.emit_shared_row(canonical, owner, &own_scope)
+    }
+
+    fn emit_shared_row(
+        &mut self,
+        i: usize,
+        owner: Option<ArmsId>,
+        own_scope: &Scope,
+    ) -> Result<Option<(DerivesId, Ty)>, LowerError> {
+        let thunk = &self.sharing.thunks[i];
+        let (arm, instance, in_action) = (
+            self.sharing.arm,
+            self.sharing.instance,
+            self.sharing.in_action,
+        );
         self.sharing.active.insert(i);
         self.sharing.body_depths.push(0);
         self.sharing.arm = owner;
         self.sharing.instance = thunk.instance;
+        self.sharing.in_action = false;
         let mut asm = Asm::new();
-        let result = expr::compile(self, &mut asm, &thunk.expr, &own_scope, &mut 0);
+        let result = expr::compile(self, &mut asm, &thunk.expr, own_scope, &mut 0);
         let depth = self.sharing.body_depths.pop().unwrap() + 1;
         self.sharing.active.remove(&i);
         self.sharing.arm = arm;
         self.sharing.instance = instance;
+        self.sharing.in_action = in_action;
         let ty = result?;
         let type_id = self.ty_id(&ty)?;
         let body = self.b.code(asm);
         let row = self.b.derive(&thunk.name, type_id, body);
-        self.b.set_derive_unsettled(row, owner);
+        if thunk.cached {
+            self.b.set_derive_cached(row, owner);
+        } else {
+            self.b.set_derive_unsettled(row, owner);
+        }
         if let Some(sites) = &mut self.sites {
             sites.derives.push(crate::sites::Declared {
-                name: thunk.name,
+                name: thunk.name.clone(),
                 span: thunk.span,
                 instance: thunk.instance,
                 component: None,
@@ -248,6 +334,56 @@ impl Lowerer<'_> {
             *parent = (*parent).max(depth);
         }
         Ok(Some((row, ty)))
+    }
+}
+
+/// True when no free identifier in `e` resolves to a statement-local or match binder in `scope`.
+fn no_local_shadow(e: &Expr, scope: &Scope, bound: &mut Vec<String>) -> bool {
+    use contract_types::Ref;
+    if let Expr::Ident(name, _) = e {
+        if bound.contains(name) {
+            return true;
+        }
+        return !matches!(
+            scope.lookup(name).map(|(r, _)| r),
+            Some(Ref::Local(_) | Ref::Bound(_) | Ref::Item(_) | Ref::Index(_))
+        );
+    }
+    match e {
+        Expr::Let {
+            name, value, body, ..
+        } => {
+            if !no_local_shadow(value, scope, bound) {
+                return false;
+            }
+            bound.push(name.clone());
+            let yes = no_local_shadow(body, scope, bound);
+            bound.pop();
+            yes
+        }
+        Expr::Arrow { params, body, .. } => {
+            let n = bound.len();
+            bound.extend(params.iter().cloned());
+            let yes = no_local_shadow(body, scope, bound);
+            bound.truncate(n);
+            yes
+        }
+        Expr::Match {
+            subject,
+            var,
+            some,
+            none,
+            ..
+        } => {
+            if !no_local_shadow(subject, scope, bound) || !no_local_shadow(none, scope, bound) {
+                return false;
+            }
+            bound.push(var.clone());
+            let yes = no_local_shadow(some, scope, bound);
+            bound.pop();
+            yes
+        }
+        _ => e.operands().all(|e| no_local_shadow(e, scope, bound)),
     }
 }
 
@@ -429,8 +565,13 @@ component Child
         assert!(derives[0].starts_with("@argument:shown#"), "{derives:?}");
     }
 
+    thread_local! {
+        pub(super) static ADMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[test]
     fn child_derives_stay_shared_in_for_keys() {
+        ADMISSIONS.set(0);
         let plan = lower(
             r#"component App
   state names = ["a", "b"]
@@ -459,6 +600,8 @@ component Child
                 .position(|row| plan.str(row.name).contains(name))
                 .unwrap() as u32
         };
+        // The text and each of the three keys need one successful scope check apiece.
+        assert_eq!(ADMISSIONS.get(), 4);
         let prefix = row("prefix");
         let key_only = row("keyOnly");
         let keys = plan
@@ -483,6 +626,16 @@ component Child
         assert!(opcodes(plan.code(plan.derives[key_only as usize].body))
             .iter()
             .any(|(op, _)| *op == Opcode::Call));
+    }
+
+    #[test]
+    fn sharing_indexes_the_original_instance_expressions() {
+        let source = include_str!("../../corpus/derive-form/stateless.contract");
+        let file = contract_syntax::parse(source).unwrap();
+        let expanded = contract_syntax::inline::expand(&file).unwrap();
+        let sharing = super::Sharing::new(&expanded);
+        assert!(!expanded.thunks.is_empty());
+        assert_eq!(sharing.thunks.as_ptr(), expanded.thunks.as_ptr());
     }
 
     #[test]
@@ -529,6 +682,32 @@ component Label
             let node = runner.kernel().node_by_key(key).unwrap();
             assert_eq!(node.props.str(exact_kernel::PropId::Text), Some(expected));
         }
+    }
+
+    #[test]
+    fn cached_body_at_the_depth_limit_stays_inline_in_its_next_reader() {
+        let mut source = String::from(
+            "component App\n  state seed = 1\n  view\n    Child(n=seed)\n\
+             component Child\n  props\n    n: number\n  derive d0 = n + 1\n",
+        );
+        for i in 1..=48 {
+            source.push_str(&format!("  derive d{i} = d{} + 1\n", i - 1));
+        }
+        source.push_str("  view\n    column\n      text `${d47}`\n      text `${d48}`\n");
+        let plan = lower(&source);
+        let additions = |name: &str| {
+            let row = plan
+                .derives
+                .iter()
+                .find(|d| plan.str(d.name).contains(name))
+                .unwrap();
+            opcodes(plan.code(row.body))
+                .iter()
+                .filter(|(op, _)| *op == Opcode::Add)
+                .count()
+        };
+        // One call fits at depth 47. At depth 48 the caller must inline one addition.
+        assert_eq!((additions("d47"), additions("d48")), (1, 2));
     }
 
     #[test]
@@ -581,7 +760,6 @@ component Label
             owner_scope: &owner_scope,
             reader_expr: &expression,
             candidate_expr: &expression,
-            cached_depth: Some(47),
         };
 
         assert_eq!(admitted_cut(admitted), Some(1));
@@ -658,15 +836,7 @@ component Label
         );
         assert_eq!(
             admitted_cut(AdmissionAt {
-                cached_depth: Some(48),
-                ..admitted
-            }),
-            None
-        );
-        assert_eq!(
-            admitted_cut(AdmissionAt {
                 active_depth: 48,
-                cached_depth: None,
                 ..admitted
             }),
             None

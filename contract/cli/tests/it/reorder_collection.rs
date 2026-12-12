@@ -1061,3 +1061,59 @@ fn a_grouped_reorder_needs_a_single_vertical_list() {
         "lower-collection-reorder"
     );
 }
+
+#[test]
+fn grouped_settings_reorder_keys_follow_portals_and_skip_inert_or_disabled_grips() {
+    let base = r##"component App
+  state rows = ["a", "b"]
+  action drop(item: string, before: option<string>)
+    let _ = item
+  view
+    column
+      list id="settings" appearance="auto" reorderdrop=drop
+        section
+          for name in rows key=name
+            row
+              text name
+              box id="string-slot"
+        section
+          for num in [1, 2] key=num
+            row
+              text `Row ${num}`
+              NUM_BODY
+      OUTSIDE
+"##;
+
+    // Grip written inside a numeric-keyed row but moved by `portal` into a
+    // string-keyed row does not refuse the numeric `for`.
+    let moved_out = base
+        .replace(
+            "NUM_BODY",
+            "box portal=\"string-slot\" reorderFor=\"settings\"\n                text \"drag\"",
+        )
+        .replace("OUTSIDE", "text \"footer\"");
+    contract::compile(&moved_out).expect("grip portaled to string-keyed row must be admitted");
+
+    // Grip written outside the list and moved by `portal` into a numeric-keyed
+    // row refuses the numeric `for` with `lower-reorder-key`.
+    let moved_in = base.replace("NUM_BODY", "box id=\"num-slot\"").replace(
+        "OUTSIDE",
+        "box portal=\"num-slot\" reorderFor=\"settings\"\n        text \"drag\"",
+    );
+    let e = contract::compile(&moved_in).unwrap_err();
+    assert_eq!(e.id, "lower-reorder-key", "{e:?}");
+
+    // Grips under literal `inert=true` or `disabled=true` (on the grip or an
+    // ancestor inside the row) are inactive and do not refuse the numeric `for`.
+    for snippet in [
+        "box reorderFor=\"settings\" inert=true\n                text \"drag\"",
+        "box reorderFor=\"settings\" disabled=true\n                text \"drag\"",
+        "box inert=true\n                box reorderFor=\"settings\"\n                  text \"drag\"",
+        "box disabled=true\n                box reorderFor=\"settings\"\n                  text \"drag\"",
+    ] {
+        let src = base
+            .replace("NUM_BODY", snippet)
+            .replace("OUTSIDE", "text \"footer\"");
+        contract::compile(&src).unwrap_or_else(|e| panic!("{snippet}: {e:?}"));
+    }
+}

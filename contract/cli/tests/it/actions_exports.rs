@@ -9,7 +9,7 @@
 //! the pill and in the round, icon-only form.
 #![cfg(unix)]
 
-use crate::scratch::Scratch;
+use crate::scratch::{copy_tree, Scratch};
 use crate::source::{boxed, NoData, Source};
 use exact_kernel::{Kernel, PropId};
 use exact_runner::{Event, Runner};
@@ -17,19 +17,6 @@ use std::path::{Path, PathBuf};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn copy(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let path = entry.unwrap().path();
-        let dest = to.join(path.file_name().unwrap());
-        if path.is_dir() {
-            copy(&path, &dest);
-        } else {
-            std::fs::copy(&path, &dest).unwrap();
-        }
-    }
 }
 
 const CONSUMER: &str = r#"use FollowButton from "@exact/actions"
@@ -51,7 +38,7 @@ fn consumer(tag: &str, source: &str) -> Scratch {
         std::process::id()
     )));
     let _ = std::fs::remove_dir_all(&dir);
-    copy(
+    copy_tree(
         &repo().join("packages/actions"),
         &dir.join("node_modules/@exact/actions"),
     );

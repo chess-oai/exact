@@ -1,11 +1,11 @@
 /-
 libm 0.2.16's sin, cos, k_sin, k_cos, rem_pio2, rem_pio2_large (the binary64,
-prec = 1 path), atan and atan2 over the exact F64 operations, plus cbrt
-(exact nearest-even binary64 cube root, matching libm 0.2.16's core-math cbrt).
+prec = 1 path), atan, atan2 and exp over the exact F64 operations, plus cbrt
+and sqrt (exact nearest-even binary64 cube and square roots).
 Constants are their binary64 bits; each authored operation rounds separately.
 The floating-point exception flags raised by force_eval are not values.
 
-Origin: FreeBSD /usr/src/lib/msun/src/{s_sin,s_cos,k_sin,k_cos,e_rem_pio2,k_rem_pio2,s_atan,e_atan2}.c
+Origin: FreeBSD /usr/src/lib/msun/src/{s_sin,s_cos,k_sin,k_cos,e_rem_pio2,k_rem_pio2,s_atan,e_atan2,e_exp}.c
 Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
 Developed at SunPro / SunSoft, a Sun Microsystems, Inc. business.
 Permission to use, copy, modify, and distribute this software is freely
@@ -389,5 +389,63 @@ def atan2 (y x : F64) : F64 :=
         | 1 => -z
         | 2 => pi - (z - piLo)
         | _ => (z - piLo) - pi
+
+/-- Square root, correctly rounded to binary64 (IEEE-754 / ECMA-262 `Math.sqrt`).
+Every finite positive binary64 has `sqrt(x) ∈ [2^-537, 2^512)` (always normal),
+so scaling by `2^(104 + r - m.log2)` puts `⌊sqrt(N)⌋ ∈ [2^52, 2^53)` with no tie
+(`4 * N` is even while `(2 * k + 1)^2` is odd). -/
+def sqrt (x : F64) : F64 :=
+  if x.isNaN then nan
+  else if x.sig == 0 && x.isFinite then x
+  else if x.sign then nan
+  else if !x.isFinite then posInf
+  else
+    let m := x.sig
+    let k0 := m.log2 + x.uexp
+    let q0 := k0 / 2
+    let r := k0 % 2
+    let n := m <<< (104 + r - m.log2)
+    let k := Nat.sqrt n
+    let p := q0 + 485
+    let m' := if 4 * n > (2 * k + 1) * (2 * k + 1) then k + 1 else k
+    if m' == (1 <<< 53) then make false (1 <<< 52) (p + 1)
+    else make false m' p
+
+/-- Natural exponential `e^x`, with the bits of the runner's pinned libm 0.2.16. -/
+def exp (x : F64) : F64 :=
+  if x.isNaN then nan
+  else
+    let hx := (x.word >>> 32) &&& 0x7fffffff
+    let oThreshold := ofBits 0x40862e42fefa39ef
+    let uThreshold := ofBits 0xc0874910d52d3051
+    if hx ≥ 0x4086232b && oThreshold < x then posInf
+    else if hx ≥ 0x4086232b && x < uThreshold then make false 0 0
+    else if hx ≤ 0x3e300000 then 1 + x
+    else
+      let ln2hi := ofBits 0x3fe62e42fee00000
+      let ln2lo := ofBits 0x3dea39ef35793c76
+      let invln2 := ofBits 0x3ff71547652b82fe
+      let p1 := ofBits 0x3fc555555555553e
+      let p2 := ofBits 0xbf66c16c16bebd93
+      let p3 := ofBits 0x3f11566aaf25de2c
+      let p4 := ofBits 0xbebbbd41c5d26bf1
+      let p5 := ofBits 0x3e66376972bea4d0
+      let (k, hi, lo, r) : Int × F64 × F64 × F64 :=
+        if hx > 0x3fd62e42 then
+          let k : Int :=
+            if hx ≥ 0x3ff0a2b2 then
+              Trig.toInt (invln2 * x + (if x.sign then -Trig.half else Trig.half))
+            else
+              if x.sign then -1 else 1
+          let kf : F64 := if k < 0 then -(ofNat (-k).toNat) else ofNat k.toNat
+          let hi := x - kf * ln2hi
+          let lo := kf * ln2lo
+          (k, hi, lo, hi - lo)
+        else
+          (0, x, 0, x)
+      let xx := r * r
+      let c := r - xx * (p1 + xx * (p2 + xx * (p3 + xx * (p4 + xx * p5))))
+      let y := 1 + (r * c / (2 - c) - lo + hi)
+      if k == 0 then y else Trig.scale y k
 
 end Contract.F64

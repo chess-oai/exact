@@ -83,7 +83,7 @@ package struct BarItemMissing: Error {
 extension UIScrollView {
     /// The committed offset along the scrolling axis and whether a finger,
     /// deceleration, or overscroll currently moves it.
-    var scrollSample: (Double, String) {
+    package var scrollSample: (Double, String) {
         let inset = adjustedContentInset
         let sideways = allowsHorizontalScroll && contentSize.width + inset.left + inset.right > bounds.width + 0.5
             && (!allowsVerticalScroll || contentSize.height + inset.top + inset.bottom <= bounds.height + 0.5)

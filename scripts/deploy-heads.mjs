@@ -502,18 +502,33 @@ export async function recoverCohort(origin, app, stream, admission, build, exact
   return fromHistory ? { ...record, ...fromHistory, cohortCard: null } : record;
 }
 
-/** Fetch an unauthenticated head's unchunked `cohortReceipt` blob under `readHeadCohort`'s rules. */
+/** Fetch an unauthenticated head's `cohortReceipt` blob (or manifest and chunks when chunked) under `readHeadCohort`'s rules. */
 export async function readCohortReceiptBlob(origin, found, app, stream) {
   if (!Buffer.isBuffer(found?.bytes) || found.bytes.length > ENVELOPE_BYTES) return null;
   let head;
   try { head = cohortJson(found.bytes, 'the envelope'); }
   catch { return null; }
   const card = head?.cohortReceipt;
-  if (!card || typeof card !== 'object' || Array.isArray(card) || card.chunked !== undefined) return null;
-  cohortCard(card, 'the cohort receipt');
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return null;
+  checkCohortCard(card);
   const get = (path) => origin.operation({ op: 'get', path, maxBytes: MAX_FILE_BYTES }).then((v) => (v === null ? null : Buffer.from(v, 'base64')));
   const reader = !origin.getURL && origin.kind === 'directory' && typeof origin.operation === 'function' ? { url: origin.url, get } : origin;
-  const raw = (await headFiles(reader, app, stream).read(card)).raw ?? null;
-  if (raw && raw.length > MAX_FILE_BYTES) refuse(`the cohort receipt is ${raw.length} bytes; the most is ${MAX_FILE_BYTES}`);
-  return raw;
+  const files = headFiles(reader, app, stream);
+  const { url, raw } = await files.read(card);
+  if (!raw) return null;
+  if (raw.length > MAX_FILE_BYTES) refuse(`the cohort receipt is ${raw.length} bytes; the most is ${MAX_FILE_BYTES}`);
+  if (!card.chunked) return raw;
+  checkedCohortBytes(card, raw, 'the cohort receipt');
+  const chunks = cohortJson(raw, 'the cohort receipt manifest', { exactIntegers: true })?.chunks;
+  if (!Array.isArray(chunks) || !chunks.length) refuse('the cohort receipt manifest has no chunks');
+  if (chunks.length > VERIFY_BATCH) refuse(`the cohort receipt manifest names ${chunks.length} chunks; the most is ${VERIFY_BATCH}`);
+  for (const chunk of chunks) cohortCard(chunk, 'a cohort receipt chunk');
+  const bodies = [];
+  for (const chunk of chunks) {
+    const body = (await files.read(chunk, url)).raw ?? null;
+    if (!body) return null;
+    if (body.length > MAX_FILE_BYTES) refuse(`a cohort receipt chunk is ${body.length} bytes; the most is ${MAX_FILE_BYTES}`);
+    bodies.push(body);
+  }
+  return { manifest: raw, chunks: bodies };
 }

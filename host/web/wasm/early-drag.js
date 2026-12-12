@@ -767,7 +767,11 @@ export function guardEarlyRefusal(doc) {
       lift.refusedOnDrop = true;
     }
     const rawRecords = earlyCrossings(state, t, res, offerTypes, point);
-    const nativeFieldKeeps = !taker && res.verdict === "cancel" && Boolean(earlyEditableFieldAt(t)) && hasText;
+    const nativeFileInput = t?.closest?.("input[type=file i]:not(:disabled)") ?? null;
+    const offerFileCount = dt?.files?.length || fileItems.length;
+    const nativeFieldKeeps = !taker && res.verdict === "cancel"
+      && ((Boolean(earlyEditableFieldAt(t)) && hasText)
+        || (Boolean(nativeFileInput) && offerFileCount > 0 && (Boolean(nativeFileInput.multiple) || offerFileCount === 1)));
     const dropRecord = globalThis[LAST_DROP_OUTCOME] = { hoverVerdict: res.verdict, dropped: true, claimed: nativeFieldKeeps, tracked: true, pending: null };
     const records = [], deferredLeaves = [];
     for (const rec of rawRecords) {

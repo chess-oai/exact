@@ -2,6 +2,7 @@ import Foundation
 import CoreText
 import CExact
 import XCTest
+import ExactCore
 #if os(iOS)
 import MediaPlayer
 #endif
@@ -238,11 +239,86 @@ final class GenerationAcceptanceTests: XCTestCase {
                 text.install(TextEngine.FontCatalog(catalog))
             }
         } }
-        session.configureCommit(ExactSession.Prepared(text: text, resolver: app.resolver, token: 0))
+        session.configureCommit(ExactSession.Prepared(text: text, resolver: app.resolver, token: 0, viewportSize: CGSize(width: 1, height: 1)))
         session.cancelCommit()
         XCTAssertFalse(available(), "a refused generation must leave process font registration unchanged")
         text.commitFonts()
         XCTAssertTrue(available(), "the fixture registers when accepted")
+    }
+
+    func testRuntimeFontStackReinstallDoesNotAccumulatePendingFonts() throws {
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
+        let fixture = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../../scripts/fixtures/fonts/assets/DejaVuSans.ttf").standardized
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("bundled.ttf")
+        try FileManager.default.copyItem(at: fixture, to: url)
+        defer {
+            CTFontManagerUnregisterFontsForURL(url as CFURL, .process, nil)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let text = TextEngine.pair(resolve: { _ in url }, read: { _ in try? Data(contentsOf: url) }, bundled: { _ in url })
+        func installCatalog(runtimeFamilies: [String]) {
+            let bundledFamily = Array("Bundled".utf8), source = Array("bundled.ttf".utf8)
+            let extras = runtimeFamilies.map { Array($0.utf8) }
+            bundledFamily.withUnsafeBufferPointer { bf in
+                source.withUnsafeBufferPointer { src in
+                    var faces: [ExactFontFace] = []
+                    var base = ExactFontFace()
+                    base.family = bf.baseAddress; base.family_len = bf.count
+                    base.source = src.baseAddress; base.source_len = src.count
+                    base.stack = 8; base.weight = 400; base.weight_max = 400
+                    base.stretch_min = 1000; base.stretch_max = 1000
+                    faces.append(base)
+                    func appendExtras(_ i: Int, _ next: ([ExactFontFace]) -> Void) {
+                        if i == extras.count { next(faces); return }
+                        extras[i].withUnsafeBufferPointer { buf in
+                            var face = ExactFontFace()
+                            face.family = buf.baseAddress; face.family_len = buf.count
+                            face.stack = UInt16(9 + i); face.weight = 0; face.weight_max = 0
+                            face.stretch_min = 1000; face.stretch_max = 1000
+                            faces.append(face)
+                            appendExtras(i + 1, next)
+                        }
+                    }
+                    appendExtras(0) { all in
+                        all.withUnsafeBufferPointer { ptr in
+                            var catalog = ExactFontCatalog(); catalog.faces = ptr.baseAddress; catalog.count = ptr.count
+                            let parsed = TextEngine.FontCatalog(catalog)
+                            Owner.shared.sync { text.measuring.install(parsed) }
+                            text.install(parsed, keepingAnswers: true)
+                        }
+                    }
+                }
+            }
+        }
+        func measurerPending() -> [URL] { Owner.shared.sync { text.measuring.pendingFontURLs } }
+
+        installCatalog(runtimeFamilies: [])
+        XCTAssertEqual(text.pendingFontURLs, [url])
+        XCTAssertEqual(measurerPending(), [url])
+
+        // Reinstalling before commitFonts (e.g., runtime stack discovered during boot layout) replaces rather than appends.
+        installCatalog(runtimeFamilies: ["Menlo"])
+        XCTAssertEqual(text.pendingFontURLs, [url])
+        XCTAssertEqual(measurerPending(), [url])
+
+        text.commitFonts()
+        XCTAssertTrue(FontRegistry.isRegistered(url))
+        XCTAssertEqual(text.pendingFontURLs, [])
+        XCTAssertEqual(measurerPending(), [])
+
+        // Subsequent runtime font stacks after commitFonts must not re-queue already-registered bundled URLs.
+        var families = ["Menlo"]
+        for extra in ["Georgia", "Avenir", "Courier", "Helvetica", "Times"] {
+            families.append(extra)
+            installCatalog(runtimeFamilies: families)
+            XCTAssertEqual(text.pendingFontURLs, [], "painter pendingFonts must stay empty after runtime family \(extra)")
+            XCTAssertEqual(measurerPending(), [], "measurer pendingFonts must stay empty after runtime family \(extra)")
+        }
     }
 
     func testAChangedSessionRefusesTheWholeCompositionBeforeDurableCommit() throws {

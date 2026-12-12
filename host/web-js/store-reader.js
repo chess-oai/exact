@@ -4,7 +4,7 @@
 // (runner/src/runner/settlement.rs). An answer kept or carried replaces the build-time answer as before (resources.js
 // `res`), so it stands.
 import { booting } from './mount.js';
-import { Kept, say } from './rt.js';
+import { secretPrefix, say } from './rt.js';
 
 let opened = false;
 
@@ -15,7 +15,7 @@ export const secretsOpened = () => opened;
  * opened it. */
 export function install(names) {
   try {
-    opened = names.some(name => localStorage.getItem(Kept('secret') + name) !== null);
+    opened = names.some(name => localStorage.getItem(secretPrefix() + name) !== null);
   } catch {}
 }
 

@@ -174,6 +174,11 @@ extension TransformDragHold {
         guard handle.presenter?.transformBindings[handle.id]?.axis == .both else {
             return "pinch is disabled on a 1-axis transform drag"
         }
+        #if os(iOS) || os(tvOS)
+        guard !handle.allowsPinchZoom else {
+            return "pinch is disabled while touch-action allows pinch-zoom"
+        }
+        #endif
         let start = ProcessInfo.processInfo.systemUptime
         guard let hold = TransformDragHold(handle, time: start), let origin = TransformDragPosition(hold.current) else {
             return "the photo binding on view \(handle.id) refused to begin (geometry not current, or disabled)"

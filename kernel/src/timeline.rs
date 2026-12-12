@@ -341,7 +341,9 @@ mod tests {
         let r = AnimationRange::parse("0px 300px").unwrap();
         assert_eq!(r.css(), "0px 300px");
         assert_eq!(r.lengths(), Some([0.0, 300.0]));
-        assert_eq!(AnimationRange::parse("10px 10px"), None);
+        let step = AnimationRange::parse("10px 10px").unwrap();
+        assert_eq!(step.css(), "10px 10px");
+        assert_eq!(step.lengths(), Some([10.0, 10.0]));
         let s = TimelineScope::parse(" --a,--b ").unwrap();
         assert_eq!(s.css(), "--a, --b");
         assert_eq!(TimelineScope::parse(&s.css()), Some(s));
@@ -421,6 +423,9 @@ mod tests {
             ("normal normal", "normal"),
             ("0% 100%", "normal"),
             ("0px 300px", "0px 300px"),
+            ("10px 10px", "10px 10px"),
+            ("exit 0% exit 0%", "exit 0% exit 0%"),
+            ("100%", "100% normal"),
             ("20%", "20% normal"),
             ("normal 300px", "normal 300px"),
             ("exit", "exit 0% exit 100%"),
@@ -440,8 +445,6 @@ mod tests {
         }
         for bad in [
             "",
-            "10px 10px",
-            "exit 0% exit 0%",
             "a b",
             "1px 2px 3px",
             "entry exit cover",
@@ -465,6 +468,8 @@ mod tests {
         assert_eq!(place("10% 50px"), [120.0, 150.0]);
         assert_eq!(place("exit"), [250.0, 300.0]);
         assert_eq!(place("exit -100% exit 0%"), [200.0, 250.0]);
+        assert_eq!(place("10px 10px"), [110.0, 110.0]);
+        assert_eq!(place("exit 0% exit 0%"), [250.0, 250.0]);
         // A name the timeline lacks stands for the whole.
         assert_eq!(place("contain 50%"), [200.0, 300.0]);
     }

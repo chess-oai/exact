@@ -3,22 +3,52 @@
 import { test, expect } from 'bun:test';
 import { resolve } from 'node:path';
 import { chordKeys } from './agent-playwright.mjs';
-import { KEY_REPEAT, validateKey, typeFor, cdpKey, withHeldModifiers, browserKey, nativeKey, typeArguments, typeCommand, tapWords, tapArguments, swipeDrag, pointerGap, intoArguments, MalformedOperation, clockSlices, padOp, postCommand, postInto, resizeArguments, mouseContact } from './agent-keys.mjs';
+import { KEY_REPEAT, browserChord, validateKey, typeFor, cdpKey, withHeldModifiers, browserKey, nativeKey, typeArguments, typeCommand, tapWords, tapArguments, swipeDrag, pointerGap, intoArguments, MalformedOperation, clockSlices, padOp, postCommand, postInto, resizeArguments, mouseContact } from './agent-keys.mjs';
 import { open } from './agent.mjs';
 import { helpText } from './help.mjs';
 import { launchFacts } from './agent-launch.mjs';
 import { dragInWords } from './agent-drag.mjs';
 
-test('a hover wheel accepts its point and modifiers; a plain hover refuses them', () => {
+test('Mod follows the driven page on both browser carriers and preserves modifier order', async () => {
+  for (const [platform, primary] of [['MacIntel', 'Meta'], ['iPad', 'Meta'], ['Win32', 'Control'], ['Linux', 'Control']]) {
+    const evaluate = async () => platform;
+    const chord = await browserChord('Shift+Mod+K', evaluate);
+    expect(cdpKey(chord)).toEqual(cdpKey(`Shift+${primary}+K`));
+    expect(chordKeys(chord)).toEqual(chordKeys(`Shift+${primary}+K`));
+    expect(await browserChord('Mod++', evaluate)).toBe(`${primary}++`);
+    expect(await browserChord('Mod+KeyK', evaluate)).toBe(`${primary}+KeyK`);
+  }
+  expect(await browserChord('Meta+k', () => { throw Error('unexpected page lookup'); })).toBe('Meta+k');
+  for (const browser of ['chrome', 'webkit']) {
+    await validateKey('Mod+K', { host: 'web', browser });
+    for (const key of ['Mod', 'Mod+', 'Mod+Mod+K', 'Control+Mod+K', 'Mod+Meta+K']) {
+      await expect(validateKey(key, { host: 'web', browser })).rejects.toThrow(MalformedOperation);
+    }
+  }
+});
+
+test('hover accepts a point (`at`) on both plain hover and hover wheel, and refuses modifiers on plain hover', () => {
+  expect(tapWords(['chart', 'hover'])).toEqual(['chart', { hover: true }]);
+  expect(tapWords(['chart', 'hover', 'at', '70', '30'])).toEqual(['chart', { hover: true, at: [70, 30] }]);
+  expect(() => tapWords(['chart', 'hover', 'at', '70'])).toThrow(MalformedOperation);
+  expect(() => tapWords(['chart', 'hover', 'modifiers', 'Control'])).toThrow(MalformedOperation);
+  expect(() => tapArguments({ hover: true, at: [70, 30] })).not.toThrow();
+  expect(() => tapArguments({ hover: true, at: [70, Number.NaN] })).toThrow(MalformedOperation);
   for (const extra of [{ at: [30, 40] }, { modifiers: 'Control' }]) {
     expect(() => tapArguments({ hover: true, wheel: [3, 12], ...extra })).not.toThrow();
-    expect(() => tapArguments({ hover: true, ...extra })).toThrow(MalformedOperation);
   }
+  expect(() => tapArguments({ hover: true, modifiers: 'Control' })).toThrow(MalformedOperation);
 });
 
 test('tap midi is a MIDI input\'s message, its bytes two hex digits each; a testId `midi` keeps the other forms (LLP 1125 §4)', () => {
   expect(tapWords(['midi', 'keys', '90', '3c', '64'])).toEqual([null, { midi: { input: 'keys', data: [0x90, 0x3c, 0x64] } }]);
   expect(tapWords(['midi', 'at', '1', '2'])).toEqual(['midi', { at: [1, 2] }]);
+  expect(tapWords(['midi', 'at', '40', '30'])).toEqual(['midi', { at: [40, 30] }]);
+  expect(tapWords(['midi', 'at', '80', '90'])).toEqual(['midi', { at: [80, 90] }]);
+  expect(tapWords(['midi', 'wheel', '10', '20'])).toEqual(['midi', { wheel: [10, 20] }]);
+  expect(tapWords(['midi', '"at"', '90', '3c', '64'])).toEqual([null, { midi: { input: 'at', data: [0x90, 0x3c, 0x64] } }]);
+  expect(tapWords(['midi', 'at', '40', '30'], false, { quoted: true })).toEqual(['midi', { at: [40, 30] }]);
+  expect(() => tapWords(['midi', 'keys', '90', '3c', '64'], false, { quoted: true })).toThrow(MalformedOperation);
   expect(tapWords(['midi'])).toEqual(['midi', {}]);
   // Its clock (D9): ticks in 50 ms slices, the last one short.
   expect(tapWords(['midi', 'clk', 'clock', '125', '110'])).toEqual([null, { midi: { input: 'clk', clock: { bpm: 125, ms: 110 } } }]);

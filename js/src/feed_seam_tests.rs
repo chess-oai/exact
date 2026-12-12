@@ -199,7 +199,7 @@ fn plain_replies_match_the_replacer_even_with_json_hooks_and_captures() {
         let captured = engine.has_reply_strings();
         if matches!(case, "typed" | "large-early" | "large-late") {
             let reply = Module::decode_reply(sig, engine, SOURCE, &text).unwrap();
-            let Step::Done(result) = Module::step(sig, engine, SOURCE, reply, false) else {
+            let Step::Done(result) = Module::step(sig, engine, SOURCE, reply, None) else {
                 panic!("expected a typed answer");
             };
             decoded = to_json(&result.unwrap(), &sig.result).unwrap();

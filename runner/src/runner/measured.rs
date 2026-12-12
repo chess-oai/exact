@@ -100,6 +100,7 @@ impl<D: DataSource> Runner<D> {
                         o.want = want;
                     }
                     self.resources[i].state = Some(row.state);
+                    self.mark_member_dirty(i);
                     self.geometry.hold_row(i, &row.facts);
                 }
             }

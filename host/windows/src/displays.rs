@@ -25,7 +25,7 @@
 //! - A run with no window has no monitors to measure against: its one
 //!   display is the buffer it paints ([`install_headless`]).
 
-use exact_painted::desktop::{Pointer, Screen, Screens};
+use exact_painted::desktop::{Pointer, Screen, Screens, WindowBounds};
 #[cfg(any(windows, test))]
 use std::collections::VecDeque;
 #[cfg(any(windows, test))]
@@ -38,7 +38,7 @@ mod os;
 #[cfg(windows)]
 pub(crate) use os::{
     capture_snapshot, current_client, install, monitors_best_effort, orientation,
-    verify_tracked_monitor,
+    target_monitor_for_css, verify_tracked_monitor,
 };
 
 #[cfg(any(windows, test))]
@@ -47,7 +47,7 @@ pub(super) fn screen_orientation(
     height: u32,
     turns: u32,
 ) -> exact_runner::ScreenOrientation {
-    let natural_portrait = if turns % 2 == 0 {
+    let natural_portrait = if turns.is_multiple_of(2) {
         height >= width
     } else {
         width >= height
@@ -903,6 +903,14 @@ pub(crate) fn screens(
     Screens { screens, current }
 }
 
+/// `ScreenToDIPPoint`: from the holder's physical origin to its laid-out one,
+/// divided once, so a point beside the origin is as near as `at / scale`
+/// (-3 px at 125 % is -2.4, not -2048 + 2045.6). Shared by pointer reporting
+/// and desktop accessibility hit testing so both round identically.
+pub(crate) fn screen_coordinate(origin: f64, scale: f64, at: i32, first: i32) -> f64 {
+    (origin * scale + f64::from(at - first)) / scale
+}
+
 /// `PointerPosition` for a pointer at the physical position `at`, on the
 /// monitor `on`.
 pub(crate) fn pointer(
@@ -914,13 +922,10 @@ pub(crate) fn pointer(
 ) -> Option<Pointer> {
     let holder = monitors.get(on)?;
     let placed = layout(monitors);
-    // `ScreenToDIPPoint`: from the holder's physical origin to its laid-out one,
-    // divided once, so a point beside the origin is as near as `at / scale`
-    // (-3 px at 125 % is -2.4, not -2048 + 2045.6).
     let scale = f64::from(holder.scale);
     let origin = placed[on].0;
     let from = |axis: usize| {
-        (f64::from(origin[axis]) * scale + f64::from(at[axis] - holder.rect[axis])) / scale
+        screen_coordinate(f64::from(origin[axis]), scale, at[axis], holder.rect[axis])
     };
     let picks = [current_of(monitors, current), on];
     let (screens, [current, on]) = arrange(monitors, &placed, client, picks);
@@ -1099,6 +1104,116 @@ pub(crate) fn window_frame_and_screen(
     ];
     let (screens, [at]) = arrange(monitors, &placed, client, [best]);
     Some((frame, screens.into_iter().nth(at)?))
+}
+
+/// Convert the session window's physical outer frame `[left, top, right, bottom]`
+/// into CSS-pixel [`WindowBounds`] in the exact display-list space of [`screens`].
+/// Falls back to `current` or the primary monitor when the frame lies outside
+/// every monitor rectangle.
+pub(crate) fn physical_rect_to_css(
+    monitors: &[Monitor],
+    current: Option<usize>,
+    phys: [i32; 4],
+) -> Option<WindowBounds> {
+    if phys[2] <= phys[0] || phys[3] <= phys[1] || monitors.is_empty() {
+        return None;
+    }
+    let best = monitors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let w = i64::from(phys[2].min(m.rect[2])) - i64::from(phys[0].max(m.rect[0]));
+            let h = i64::from(phys[3].min(m.rect[3])) - i64::from(phys[1].max(m.rect[1]));
+            (w > 0 && h > 0 && m.scale > 0.).then(|| (i, (w as u128) * (h as u128)))
+        })
+        .max_by_key(|&(_, area)| area)
+        .map(|(i, _)| i)
+        .or_else(|| current.filter(|&i| monitors.get(i).is_some_and(|m| m.scale > 0.)))
+        .or_else(|| monitors.iter().position(|m| m.primary && m.scale > 0.))
+        .or_else(|| monitors.iter().position(|m| m.scale > 0.))?;
+    let placed = layout(monitors);
+    let m = &monitors[best];
+    let origin = placed[best].0;
+    let scale = f64::from(m.scale);
+    let from = |a: usize, p: i32| (f64::from(origin[a]) * scale + f64::from(p - m.rect[a])) / scale;
+    Some(WindowBounds {
+        screen_x: from(0, phys[0]),
+        screen_y: from(1, phys[1]),
+        outer_width: f64::from(phys[2] - phys[0]) / scale,
+        outer_height: f64::from(phys[3] - phys[1]) / scale,
+    })
+}
+
+/// Convert a CSS-pixel outer frame `[x, y, width, height]` from `setBounds` into
+/// physical Windows coordinates `[left, top, right, bottom]` and the index of the
+/// target monitor in `monitors`, inverse to [`physical_rect_to_css`].
+pub(crate) fn css_rect_to_physical(
+    monitors: &[Monitor],
+    css: [f64; 4],
+) -> Result<([i32; 4], usize), &'static str> {
+    if !css.iter().all(|v| v.is_finite()) || css[2] <= 0. || css[3] <= 0. {
+        return Err("expected a finite DOMRect with positive dimensions and an optional boolean");
+    }
+    if !(css[0] + css[2]).is_finite() || !(css[1] + css[3]).is_finite() {
+        return Err("frame exceeds screen coordinates");
+    }
+    if monitors.is_empty() {
+        return Err("no display");
+    }
+    let placed = layout(monitors);
+    let valid = |i: usize| {
+        let m = &monitors[i];
+        m.rect[2] > m.rect[0] && m.rect[3] > m.rect[1] && m.scale > 0.
+    };
+    let best = placed
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| valid(i))
+        .filter_map(|(i, (r, _))| {
+            let [ox, oy, ow, oh] = r.map(f64::from);
+            let w = (css[0] + css[2]).min(ox + ow) - css[0].max(ox);
+            let h = (css[1] + css[3]).min(oy + oh) - css[1].max(oy);
+            (w > 0. && h > 0.).then_some((i, w * h))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
+        .or_else(|| {
+            let cx = css[0] + css[2] * 0.5;
+            let cy = css[1] + css[3] * 0.5;
+            placed
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| valid(i))
+                .min_by(|&(ia, (ra, _)), &(ib, (rb, _))| {
+                    let dist = |r: &Css| {
+                        let [ox, oy, ow, oh] = r.map(f64::from);
+                        let dx = cx - cx.clamp(ox, ox + ow);
+                        let dy = cy - cy.clamp(oy, oy + oh);
+                        dx.hypot(dy)
+                    };
+                    dist(ra).total_cmp(&dist(rb)).then_with(|| ia.cmp(&ib))
+                })
+                .map(|(i, _)| i)
+        })
+        .ok_or("no display")?;
+    let m = &monitors[best];
+    let origin = placed[best].0;
+    let scale = f64::from(m.scale);
+    let left_f = (f64::from(m.rect[0]) + (css[0] - f64::from(origin[0])) * scale).round();
+    let top_f = (f64::from(m.rect[1]) + (css[1] - f64::from(origin[1])) * scale).round();
+    let width_f = (css[2] * scale).round().max(1.0);
+    let height_f = (css[3] * scale).round().max(1.0);
+    let right_f = left_f + width_f;
+    let bottom_f = top_f + height_f;
+    let in_i32 = |v: f64| v.is_finite() && v >= f64::from(i32::MIN) && v <= f64::from(i32::MAX);
+    if !in_i32(left_f) || !in_i32(top_f) || !in_i32(right_f) || !in_i32(bottom_f) {
+        return Err("frame exceeds screen coordinates");
+    }
+    let (left, top, right, bottom) = (left_f as i32, top_f as i32, right_f as i32, bottom_f as i32);
+    if right <= left || bottom <= top {
+        return Err("frame exceeds screen coordinates");
+    }
+    Ok(([left, top, right, bottom], best))
 }
 
 #[cfg(test)]

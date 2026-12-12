@@ -176,6 +176,18 @@ fn shape_coverage(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>, pixel: vec2<f
     return select(0.0, alpha, all(rect.zw > vec2<f32>(0.0)));
 }
 
+fn outer_shadow_clip(p: vec2<f32>, rect: vec4<f32>, packed: vec2<u32>) -> f32 {
+    // Magnitudes below 32768 (0x47000000) keep the corner distance finite.
+    // One pixel beyond the box, even an antialiased corner has zero coverage.
+    if all((bitcast<vec2<u32>>(p) & vec2<u32>(0x7fffffffu)) < vec2<u32>(0x47000000u))
+        && all((bitcast<vec4<u32>>(rect) & vec4<u32>(0x7fffffffu)) < vec4<u32>(0x47000000u)) {
+        let hi = rect.xy + rect.zw;
+        let q = max(rect.xy - p, p - hi);
+        if max(q.x, q.y) >= 1.0 { return 0.0; }
+    }
+    return shape_coverage(p, rect, unpack_radii(packed), vec2<f32>(1.0));
+}
+
 fn normal_cdf(x: f32) -> f32 {
     let a = abs(x) * 0.707106781;
     let t = 1.0 / (1.0 + 0.3275911 * a);
@@ -520,7 +532,11 @@ fn fs_main(v: Vertex) -> @location(0) vec4<f32> {
     }
     var clip1 = 1.0;
     if (flags & 128u) != 0u {
-        clip1 = shape_coverage(v.position.xy, v.clip1, unpack_radii(v.clip_radii.zw), vec2<f32>(1.0));
+        if data.x == 2u {
+            clip1 = outer_shadow_clip(v.position.xy, v.clip1, v.clip_radii.zw);
+        } else {
+            clip1 = shape_coverage(v.position.xy, v.clip1, unpack_radii(v.clip_radii.zw), vec2<f32>(1.0));
+        }
     }
     switch kind {
         case 0u: { alpha = shape_coverage(v.local, v.rect, v.radii, pixel); }

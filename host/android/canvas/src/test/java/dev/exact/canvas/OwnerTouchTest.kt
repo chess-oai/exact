@@ -28,12 +28,15 @@ class OwnerTouchTest {
         companion object {
             /** What exact2 heard, in order: "<source> <action> <x>", "hover <x>", "hover left" or "key <code>". */
             val told: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
+            /** Every touch's `(action, x, crossing)` in order. */
+            val crossings: MutableList<String> = java.util.Collections.synchronizedList(ArrayList())
             /** Run on exact2's thread as it hears each touch, before recording it. */
             @Volatile var hearing: ((Int) -> Unit)? = null
             @JvmStatic @Implementation fun __staticInitializer__() {}
             @JvmStatic @Implementation fun touch(action: Int, x: Float, y: Float, tool: Int, at: Long, crossing: Int): IntArray? {
                 hearing?.invoke(action)
                 told.add("touch $action ${x.toInt()}")
+                crossings.add("touch $action ${x.toInt()} c=$crossing")
                 return null
             }
             @JvmStatic @Implementation fun finger(action: Int, id: Int, x: Float, y: Float, tool: Int, at: Long, peer: Int, peerX: Float, peerY: Float) {
@@ -66,6 +69,7 @@ class OwnerTouchTest {
 
     @Before fun setUp() {
         Host.told.clear()
+        Host.crossings.clear()
         Host.hearing = null
         Host.deciding = null
         owner = Owner(false, false, 0) { null }
@@ -207,5 +211,28 @@ class OwnerTouchTest {
         touch(2, 5)
         sent.countDown()
         assertEquals(listOf("touch 2 1", "touch 5 2", "touch 5 3", "touch 5 4", "touch 2 5"), heard())
+    }
+
+    @Test fun liftForwardsCrossingToItsHistoricalSampleOrToTheLift() {
+        val withHistory = MotionEvent.obtain(0, 0, MotionEvent.ACTION_UP, 10f, 0f, 0).apply {
+            addBatch(10, 40f, 0f, 1f, 1f, 0)
+            addBatch(20, 70f, 0f, 1f, 1f, 0)
+        }
+        owner.touch(0, 0f, 0f, 1, 0L, 0L, null)
+        owner.touch(1, 70f, 0f, 1, 0L, 20L, withHistory, crossing = 1, crossingSample = 1)
+        owner.touch(0, 0f, 0f, 1, 0L, 30L, null)
+        owner.touch(1, 80f, 0f, 1, 0L, 40L, null, crossing = 2, crossingSample = 0)
+        heard()
+        assertEquals(
+            listOf(
+                "touch 0 0 c=0",
+                "touch 5 10 c=0",
+                "touch 5 40 c=1",
+                "touch 1 70 c=0",
+                "touch 0 0 c=0",
+                "touch 1 80 c=2",
+            ),
+            Host.crossings.toList(),
+        )
     }
 }

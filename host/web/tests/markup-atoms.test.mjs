@@ -263,6 +263,7 @@ for (const engine of engines) {
     await editor(engine, `${long} [B](cite:2)[C](cite:3) x`, async (page, field) => {
       const [boxes, lineWidth] = await field.evaluate(el => [[...el.querySelectorAll('.exact-atom')].map(b => [b.scrollWidth > b.clientWidth, b.getBoundingClientRect().width]), el.firstChild.clientWidth]);
       expect(boxes.length).toBe(3);
+      expect(await field.evaluate(el => el.exactMarkup.atoms().map(a => a.source))).toEqual([long, '[B](cite:2)', '[C](cite:3)']);
       expect(boxes[0][0]).toBe(true);
       expect(boxes[0][1]).toBeLessThanOrEqual(lineWidth + 0.5);
       await field.focus();
@@ -529,6 +530,101 @@ for (const engine of engines) {
       expect(kept).toEqual(['color(display-p3 1 0 0)', 'oklch(70% 0.1 200)', 'var(--exact-separator, #c6c6c8ff)', '', '', '', '', '', '', '']);
       expect(journal).toEqual(['var(--x)', 'env(safe-area-inset-top)', 'if(media(print): red)', 'color(--dci-p3 1 0 0)', 'notacolour', 'light-dark(currentcolor, #000)', 'inh\\65rit']
         .map(c => `t=0 view 9: invalid atomFaces colour ${JSON.stringify(c)}; its kind's paint stands`));
+    } finally { await context.close(); server.stop(true); }
+  }, 60000);
+
+  // #2789 item 3: an atom declared `role="none"` shows as a pill, is read once
+  // inline without becoming a button/screen-reader stop, still selects on press
+  // in the editor, and raises no `atompress` in editor or reader.
+  engineTest[engine](`${engine}: a role="none" atom shows as a pill, selects on press, and raises no atompress or button stop`, async () => {
+    const kinds = JSON.stringify([
+      { name: 'mention', prefix: '@', role: 'none' },
+      { name: 'citation', link: 'cite:' },
+    ]);
+    const source = `hi @a and ${CITE} ok`;
+    const mStart = 3, mEnd = 5, cStart = 10, cEnd = 10 + CITE.length;
+    await editor(engine, source, async (page, field) => {
+      const mention = field.locator('[data-exact-atom="mention"]');
+      const citation = field.locator('[data-exact-atom="citation"]');
+      expect(await mention.textContent()).toBe('Alice');
+      expect(await mention.getAttribute('role')).toBe('none');
+      expect(await mention.getAttribute('aria-label')).toBeNull();
+      expect(await mention.getAttribute('aria-description')).toBeNull();
+      expect(await mention.getAttribute('title')).toBe('Member Alice');
+      expect(await mention.getAttribute('contenteditable')).toBe('false');
+      expect(await citation.getAttribute('role')).toBe('button');
+
+      // Clicking the role="none" atom selects its range whole and fires no atompress.
+      await mention.click(); await settle(page);
+      expect(await state(field)).toEqual([source, mStart, mEnd]);
+      expect(await page.evaluate(() => events.filter(e => e[0] === 'atompress'))).toEqual([]);
+
+      // Clicking the sibling button atom still selects and fires atompress.
+      await citation.click(); await settle(page);
+      expect(await state(field)).toEqual([source, cStart, cEnd]);
+      expect(await page.evaluate(() => events.filter(e => e[0] === 'atompress'))).toEqual([
+        ['atompress', 'citation', CITE, 'cite:1', cStart, cEnd, false, false, false, false],
+      ]);
+
+      if (engine === 'chromium') {
+        const cdp = await page.context().newCDPSession(page);
+        const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+        const live = nodes.filter(n => !n.ignored);
+        const textbox = live.find(n => n.role?.value === 'textbox');
+        expect(textbox?.value?.value).toBe('hi Alice and A quote ok');
+        const interactive = live.filter(n => ['button', 'link'].includes(n.role?.value));
+        expect(interactive.map(n => n.name?.value)).toEqual(['A quote']);
+      }
+    }, { kinds, faceList: [['@a', 'Alice', 'Member Alice'], [CITE, 'A quote']] });
+
+    // Reader: role="none" pill has no tabindex, no button/link role, fires no atompress, and keeps rangeFrame.
+    const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith('.js')) return new Response(readFileSync(resolve(WEB, path.slice(1))), { headers: { 'content-type': 'text/javascript' } });
+      return new Response(`<!doctype html><meta charset="utf-8"><div id="root"><p id="text" markup="markdown" data-exact-text></p></div><script type="module">
+        globalThis.exact = {};
+        const { renderMarkup } = await import('./navigation.js');
+        await import('./atoms.js');
+        await import('./geometry-glue.js');
+        const text = document.getElementById('text');
+        const json = JSON.stringify([
+          ['hi ', 1, 0, 0, ''],
+          ['Alice', 1, 0, 72, '', 0, ['mention', 'none', '', 'Member Alice', '', '@a', 3, 5, '', '', '', '']],
+          [' and ', 1, 0, 0, ''],
+          ['A quote', 1, 0, 72, '', 0, ['citation', 'button', '', '', 'cite:1', '${CITE}', 10, 25, '', '', '', '']],
+        ]);
+        renderMarkup(text, json);
+        const geometry = exact.geometry(document.getElementById('root'));
+        window.range = (a, b) => { const out = new Float64Array(4); return geometry.range(text, a, b, out) ? [...out].map(Math.round) : null; };
+        window.events = []; text.addEventListener('atompress', e => events.push(e.detail));
+        window.ready = true;
+      </script>`, { headers: { 'content-type': 'text/html' } });
+    } });
+    const context = await (await browser(engine)).newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto(`http://127.0.0.1:${server.port}/`);
+      await page.waitForFunction(() => window.ready);
+      const mention = page.locator('[data-exact-atom="mention"]');
+      const citation = page.locator('[data-exact-atom="citation"]');
+      expect(await mention.getAttribute('role')).toBe('none');
+      expect(await mention.getAttribute('tabindex')).toBeNull();
+      expect(await mention.getAttribute('aria-label')).toBeNull();
+      expect(await mention.getAttribute('aria-description')).toBeNull();
+      expect(await mention.getAttribute('title')).toBe('Member Alice');
+      expect((await page.evaluate(() => range(3, 5)))?.[2]).toBeGreaterThan(0);
+
+      await mention.click();
+      expect(await page.evaluate(() => events)).toEqual([]);
+      await citation.click();
+      expect(await page.evaluate(() => events.map(e => e[0]))).toEqual(['citation']);
+
+      if (engine === 'chromium') {
+        const cdp = await context.newCDPSession(page);
+        const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+        const interactive = nodes.filter(n => !n.ignored && ['button', 'link'].includes(n.role?.value));
+        expect(interactive.map(n => n.name?.value)).toEqual(['A quote']);
+      }
     } finally { await context.close(); server.stop(true); }
   }, 60000);
 }

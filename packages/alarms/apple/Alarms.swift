@@ -1,8 +1,9 @@
 // @exact/alarms on Apple (LLP 1133.030 D2, D4, D7, D8, D14): AlarmKit's
 // `AlarmManager.shared` on iOS 26 and later, weak-linked; every other Apple
 // target, and an older iOS, answers absence (`available` false,
-// `NotSupportedError`). Under the agent the runner's substitute answers and
-// no AlarmKit call is made (D15).
+// `NotSupportedError`). On macOS and tvOS the runner does not ask it for the
+// sends that answer nothing (LLP 1133.004 D5). Under the agent the runner's
+// substitute answers and no AlarmKit call is made (D15).
 //
 // - AlarmKit reads back an alarm's id, schedule, countdown and state, not
 //   its title (D4), so a record per tag, in the app's defaults, keeps the

@@ -11,6 +11,11 @@ package final class TransformGeometryHost {
     private(set) package var epoch = 0
     package func changed() {
         epoch &+= 1
+        #if os(iOS) || os(tvOS)
+        if presenter?.dragsLoaded == true { presenter?.drags.geometryChanged() }
+        #else
         presenter?.drags.geometryChanged()
+        presenter?.titleBarRegions.geometryChanged()
+        #endif
     }
 }

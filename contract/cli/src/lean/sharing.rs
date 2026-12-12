@@ -40,10 +40,22 @@ impl SharedRegion {
     }
 }
 
+/// One lifted action's owning source arm and captured use-site arguments.
+pub struct SharedAction {
+    /// The expanded action name.
+    pub name: String,
+    /// The source arm that owns the action. `None` is the root instance.
+    pub owner: Option<(u32, u8)>,
+    /// Lean embeddings of the action's captured prefix arguments in `owner`'s scope.
+    pub captures: Vec<String>,
+}
+
 /// Source identities needed to validate the executable rows in a plan.
 pub struct SharingContext {
     /// Checked expressions joined to their source owners.
     pub expressions: Vec<SharedExpression>,
+    /// Lifted actions joined to their source owners and captured arguments.
+    pub actions: Vec<SharedAction>,
     /// Plan regions paired with the source node recorded at emission.
     pub regions: Vec<SharedRegion>,
 }
@@ -66,6 +78,7 @@ pub fn sharing_context(src: &str, path: Option<&Path>) -> Result<SharingContext,
         checked: &checked,
         format_used: Default::default(),
         records: Default::default(),
+        declared_views: Default::default(),
     };
     let expressions = checked
         .expanded
@@ -80,6 +93,29 @@ pub fn sharing_context(src: &str, path: Option<&Path>) -> Result<SharingContext,
                 name: t.name.clone(),
                 expr: e.expr(&t.expr)?,
                 owner,
+            })
+        })
+        .collect::<Result<Vec<_>, CompileError>>()?;
+    let actions = checked
+        .expanded
+        .root
+        .actions
+        .iter()
+        .zip(&checked.expanded.action_owners)
+        .zip(&checked.expanded.action_captures)
+        .map(|((action, owner), captures)| {
+            let owner = match *owner {
+                contract_syntax::Owner::Arm { tag, arm } => Some((tag, arm)),
+                contract_syntax::Owner::Root | contract_syntax::Owner::Instance => None,
+            };
+            let captures = captures
+                .iter()
+                .map(|expr| e.expr(expr))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(SharedAction {
+                name: action.name.clone(),
+                owner,
+                captures,
             })
         })
         .collect::<Result<Vec<_>, CompileError>>()?;
@@ -118,6 +154,7 @@ pub fn sharing_context(src: &str, path: Option<&Path>) -> Result<SharingContext,
         .collect();
     Ok(SharingContext {
         expressions,
+        actions,
         regions,
     })
 }

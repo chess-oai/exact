@@ -237,9 +237,10 @@ impl<D: DataSource> Runner<D> {
             i,
             |j| j == k,
             |input| match input {
-                Input::Resource(r) | Input::PendingResource(r) | Input::FailedResource(r) => {
-                    self.on_fallback(r, states)
-                }
+                Input::Resource(r)
+                | Input::PendingResource(r)
+                | Input::CurrentResource(r)
+                | Input::FailedResource(r) => self.on_fallback(r, states),
                 _ => false,
             },
         )
@@ -444,21 +445,22 @@ impl<D: DataSource> Runner<D> {
                     Input::Slot(s) => (self.plan.slots.get(s).zip(self.slots.get(s)))
                         .filter(|(slot, _)| slot.owner.is_none())
                         .map(|(slot, _)| format!("state {}", self.plan.str(slot.name))),
-                    Input::Resource(r) | Input::PendingResource(r) | Input::FailedResource(r) => {
-                        states.get(r).and_then(Option::as_ref).map(|s| {
-                            let name = self.plan.str(self.resource_row(r).name);
-                            let what = if self.holds_kept(r, s) {
-                                " (holding an admitted kept answer)"
-                            } else if self.on_fallback(r, states) {
-                                " (a store reader with no admitted device answer)"
-                            } else if self.resources[r].store_reader {
-                                " (holding a fresh answer)"
-                            } else {
-                                ""
-                            };
-                            format!("resource {name}{what}")
-                        })
-                    }
+                    Input::Resource(r)
+                    | Input::PendingResource(r)
+                    | Input::CurrentResource(r)
+                    | Input::FailedResource(r) => states.get(r).and_then(Option::as_ref).map(|s| {
+                        let name = self.plan.str(self.resource_row(r).name);
+                        let what = if self.holds_kept(r, s) {
+                            " (holding an admitted kept answer)"
+                        } else if self.on_fallback(r, states) {
+                            " (a store reader with no admitted device answer)"
+                        } else if self.resources[r].store_reader {
+                            " (holding a fresh answer)"
+                        } else {
+                            ""
+                        };
+                        format!("resource {name}{what}")
+                    }),
                     _ => None,
                 };
                 if let Some(name) = name.filter(|n| !named.contains(n)) {

@@ -523,10 +523,22 @@ impl Tree {
                 for row in &mut c.mounted {
                     row.epoch = advance(&mut c.next_epoch)?;
                 }
+                c.sync_visible_range_pending();
                 c.bump_revision()
             })?;
         }
         Ok(())
+    }
+    /// Restore a collection's last delivered visible range after a covered-route
+    /// hold or a refused action.
+    pub(crate) fn restore_visible_range(&mut self, view: ViewId, prev: Option<(usize, usize)>) {
+        if let Some(collection) = find_collection_mut(&mut self.children, view) {
+            collection.visible_range.last = prev;
+        }
+    }
+    /// Current data generation of list `view`, if still mounted.
+    pub(crate) fn collection_data_generation(&self, view: ViewId) -> Option<u64> {
+        find_collection(&self.children, view).map(|c| c.data_generation)
     }
     /// A refused action did not consume its edge. Retry only on later accepted
     /// host feedback, never by redispatching inside the current call.

@@ -410,3 +410,153 @@ fn a_scheduled_stream_fixture_checks_local_network_reach_before_running() {
         assert!(seen.0.lock().unwrap().is_empty());
     }
 }
+
+/// Synchronize deterministically on the second redirect
+/// hop starting, then expire the single original deadline via the executor's
+/// test hook so no wall-clock sleep race can hide a per-hop deadline reset;
+/// also verify `RenderWeb` hop gating refuses same-origin redirects before contact.
+#[test]
+fn render_web_redirect_shares_one_deadline_and_checks_page_origin() {
+    struct RedirectTransport {
+        seen: Arc<Seen>,
+        hop2_started: std::sync::mpsc::Sender<()>,
+    }
+    impl Transport for RedirectTransport {
+        fn open(
+            &self,
+            request: &ibex2::stdlib::fetch::Request,
+            signal: &AbortSignal,
+        ) -> Result<StreamingResponse, HostError> {
+            self.seen.0.lock().unwrap().push(request.url.clone());
+            let mut headers = Headers::default();
+            if request.url.ends_with("/hop1") {
+                headers.set_response("location", "https://dest.test/hop2");
+                return Ok(ibex2::stdlib::fetch::Response {
+                    status: 302,
+                    status_text: "Found".into(),
+                    headers,
+                    body: Vec::new(),
+                    url: request.url.clone(),
+                    redirected: false,
+                }
+                .into_stream(request.body_limit(), signal.clone()));
+            }
+            if request.url.ends_with("/hop2") {
+                let _ = self.hop2_started.send(());
+                let (cancel, cancelled) = channel();
+                let _reg = signal.register(move || {
+                    let _ = cancel.send(());
+                });
+                let _ = cancelled.recv_timeout(Duration::from_secs(5));
+                signal.check()?;
+            }
+            if request.url.ends_with("/to-page") {
+                headers.set_response("location", "https://page.test/secret");
+                return Ok(ibex2::stdlib::fetch::Response {
+                    status: 302,
+                    status_text: "Found".into(),
+                    headers,
+                    body: Vec::new(),
+                    url: request.url.clone(),
+                    redirected: false,
+                }
+                .into_stream(request.body_limit(), signal.clone()));
+            }
+            Ok(ibex2::stdlib::fetch::Response {
+                status: 200,
+                status_text: "OK".into(),
+                headers,
+                body: b"ok".to_vec(),
+                url: request.url.clone(),
+                redirected: false,
+            }
+            .into_stream(request.body_limit(), signal.clone()))
+        }
+    }
+
+    let grants =
+        "net.fetch https://cdn.test\nnet.fetch https://dest.test\nnet.fetch https://page.test";
+    let seen = Arc::new(Seen::default());
+    let (hop2_tx, hop2_rx) = channel();
+    let host = {
+        let seen = seen.clone();
+        move || {
+            ibex2::host::Host::with_transport(Box::new(RedirectTransport {
+                seen: seen.clone(),
+                hop2_started: hop2_tx.clone(),
+            }))
+        }
+    };
+    let owners = (0..super::super::WORKERS)
+        .map(|_| Some(host().endow(ibex2::grant::GrantSet::parse(grants).unwrap())))
+        .collect();
+    let (wake, woke) = channel();
+    let core = Core::with_owners(
+        owners,
+        grants,
+        Box::new(move || {
+            let _ = wake.send(());
+        }),
+    );
+    let (armed_tx, armed_rx) = channel();
+    *core.shared.deadline_armed.lock().unwrap() = Some(armed_tx);
+
+    let ctx = Arc::new(exact_runner::RenderWeb {
+        url: Some("https://page.test/guides/one".into()),
+        origin: Some("https://page.test".into()),
+        same_origin_fetches: Mutex::new([1, 2].into_iter().collect()),
+    });
+    core.set_render(Some(ctx));
+
+    let mut req1 = Request::get("https://cdn.test/hop1").timeout(60_000);
+    req1.fetch = Some(1);
+    core.run(super::super::cache::tests::job(1, req1), None)
+        .unwrap();
+
+    hop2_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second hop must start under the original deadline");
+    // A GET whose body is pulled on demand takes the blocking transport's
+    // deadline even when scheduled by the asynchronous executor.
+    let original = armed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("original deadline armed");
+    assert!(
+        armed_rx.try_recv().is_err(),
+        "redirect hop 2 must reuse the original deadline"
+    );
+    original.expire();
+    let (_, outcome1, _) = super::super::cache::tests::collect(&core, &woke);
+    assert!(
+        matches!(
+            &outcome1,
+            Outcome::Failed {
+                kind: FailureKind::Timeout,
+                ..
+            }
+        ),
+        "expiring the original deadline on hop 2 must time out the exchange: {outcome1:?}"
+    );
+    assert_eq!(
+        *seen.0.lock().unwrap(),
+        vec!["https://cdn.test/hop1", "https://dest.test/hop2"]
+    );
+
+    let mut req2 = Request::get("https://cdn.test/to-page");
+    req2.fetch = Some(2);
+    core.run(super::super::cache::tests::job(2, req2), None)
+        .unwrap();
+    let (_, outcome2, _) = super::super::cache::tests::collect(&core, &woke);
+    assert!(
+        refused(&outcome2).contains(exact_runner::RENDER_CREDENTIALS_REFUSAL),
+        "redirect onto page origin must refuse before contact: {outcome2:?}"
+    );
+    assert_eq!(
+        *seen.0.lock().unwrap(),
+        vec![
+            "https://cdn.test/hop1",
+            "https://dest.test/hop2",
+            "https://cdn.test/to-page",
+        ]
+    );
+}

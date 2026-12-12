@@ -55,8 +55,9 @@ extension NodeView {
     // AppKit owns accessibility/appearance adaptation, including Reduce
     // Transparency and Increase Contrast; do not freeze the effective appearance.
     var appliedMaterial: String {
-        guard let materialView, materialView.superview === self || (glassIsolation != nil && materialView.superview?.superview === glassIsolation) else {
-            if let filters = layer?.backgroundFilters, !filters.isEmpty {
+        let host = frameContentHost ?? self
+        guard let materialView, materialView.superview === host || (glassIsolation != nil && materialView.superview?.superview === glassIsolation) else {
+            if let filters = (backdropStand ?? layer)?.backgroundFilters, !filters.isEmpty {
                 let effects = filters.compactMap { ($0 as? CIFilter)?.name }
                     .filter { $0 == "CIGaussianBlur" || $0 == "CIColorMatrix" }
                 return "backgroundFilters(\(effects.joined(separator: ",")))"
@@ -101,8 +102,10 @@ extension NodeView {
                 effect.autoresizingMask = [.width, .height]
                 effect.setAccessibilityElement(false)
                 content.setAccessibilityElement(false)
-                addSubview(effect, positioned: .below, relativeTo: subviews.first)
-                addSubview(content, positioned: .above, relativeTo: effect)
+                let host = frameContentHost ?? self
+                let below = web?.superview === host ? web : host.subviews.first
+                host.addSubview(effect, positioned: .below, relativeTo: below)
+                host.addSubview(content, positioned: .above, relativeTo: effect)
                 materialView = effect
                 materialContent = content
             }
@@ -111,6 +114,8 @@ extension NodeView {
             for child in children where child.superview !== container { container.addSubview(child) }
             old?.removeFromSuperview()
             oldContent?.removeFromSuperview()
+            syncShadowClip()
+            frameHolder?.markContentNeedsDisplay()
             if (old == nil) != (materialView == nil) { syncCoverAfterReachChange() }
         }
         if let blur = materialView as? NSVisualEffectView {

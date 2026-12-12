@@ -73,6 +73,7 @@ fn decode_error(reply: &Json) -> DataError {
         Some("deferred") => DataError::DeferredAtBake {
             message,
             warning: reply["warning"].as_bool().unwrap_or(false),
+            fact: reply["fact"].as_bool().unwrap_or(false),
         },
         Some("interface") => DataError::Interface(message),
         Some("failed") => {
@@ -300,16 +301,18 @@ impl TsProxy {
                 }
             }
         }
-        if let Some(obs) = reply["obs"].as_array().filter(|a| a.len() == 4) {
+        if let Some(obs) = reply["obs"].as_array().filter(|a| a.len() >= 4) {
             let reads = obs[0].as_u64().unwrap_or(0) as usize;
             let draws = obs[1].as_u64().unwrap_or(0) as usize;
             let clocks = obs[2].as_u64().unwrap_or(0) as usize;
             let natives = obs[3].as_u64().unwrap_or(0) as usize;
+            let facts = obs.get(4).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             store.observe_entropy_draws(draws);
+            store.observe_fact_reads(facts);
             store.observe_clock_reads(clocks);
             store.observe_native_calls(natives);
             let extra_reads = reads
-                .saturating_sub(draws.saturating_add(natives))
+                .saturating_sub(draws.saturating_add(facts).saturating_add(natives))
                 .min(65_536);
             for _ in 0..extra_reads {
                 store.observe_external_read();
@@ -372,7 +375,7 @@ impl DataSource for TsProxy {
         self.ambient
     }
 
-    fn render_web(&mut self) {
+    fn render_web(&mut self, _render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
         let _ = self.exchange(&json!({"op": "render_web"}), "render_web");
     }
 
@@ -465,8 +468,8 @@ impl DataSource for TsProxyHandle {
         self.inner.borrow().ambient_taint(source)
     }
 
-    fn render_web(&mut self) {
-        self.inner.borrow_mut().render_web();
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
+        self.inner.borrow_mut().render_web(render);
     }
 
     fn discard(&mut self, token: u64) {

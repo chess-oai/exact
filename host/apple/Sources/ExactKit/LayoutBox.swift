@@ -36,6 +36,20 @@ extension NodeView {
         }
         return scrollLayoutBox
     }
+    /// Reconcile active `ScrollEnd` state after `display` changes: hiding aborts unfinished scrolling
+    /// while preserving an already-queued end, and showing flushes an end that arrived while hidden.
+    func syncScrollEndLayoutBoxes() {
+        guard let presenter else { return }
+        for id in presenter.scrollers {
+            guard let node = presenter.views[id], let end = node.scrollEnd else { continue }
+            if !node.hasLayoutBox {
+                end.didLoseLayoutBox()
+            } else if end.needsFlushAfterShow {
+                end.clearFlushAfterShow()
+                DispatchQueue.main.async { [weak node] in node?.endScroll() }
+            }
+        }
+    }
     /// In a pane its native container hides (an iOS split's arrangement).
     private var arrangementHidden: Bool {
         #if !os(macOS)

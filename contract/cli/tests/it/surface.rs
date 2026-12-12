@@ -935,3 +935,69 @@ fn colour_arguments_follow_the_canvas_place() {
         .to_string()
         .contains("rename the declared function"));
 }
+
+#[test]
+fn surface_only_builds_cap_findings_at_max_diagnostics() {
+    let app = crate::diagnostics::App::new("surface-cap");
+    app.write(".shells/surfaces.json", r#"{"world":[{"name":"seed"}]}"#);
+    let canvases: String = (0..25)
+        .map(|i| format!("      canvas surface=world(bad{i}=1)\n"))
+        .collect();
+    let path = app.write(
+        "app.contract",
+        &format!("component App\n  view\n    column\n{canvases}"),
+    );
+
+    let Err(all) = contract::compile_path_all(&path, false) else {
+        panic!("expected surface findings");
+    };
+    assert_eq!(all.len(), contract::MAX_DIAGNOSTICS, "{all:?}");
+    for (i, err) in all.iter().enumerate() {
+        assert_eq!(err.id, "analyze-surface-arguments", "{err:?}");
+        assert!(err.message.contains(&format!("`bad{i}`")), "{err}");
+    }
+
+    let json = app.run(&["app.contract", "--json"]);
+    let parsed = crate::diagnostics::diagnostics(&json, 1);
+    assert_eq!(parsed.len(), contract::MAX_DIAGNOSTICS, "{parsed:?}");
+    for (i, err) in parsed.iter().enumerate() {
+        assert_eq!(err["id"].as_str(), Some("analyze-surface-arguments"));
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("`bad{i}`")),
+            "{err:?}"
+        );
+    }
+
+    let text = app.run(&["app.contract"]);
+    assert_eq!(text.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    assert_eq!(
+        stderr.matches("[analyze-surface-arguments]").count(),
+        contract::MAX_DIAGNOSTICS,
+        "{stderr}"
+    );
+
+    // An undeclared `data-*` word stays ahead of the capped surface findings so
+    // the tail matches what prints once the word is declared.
+    app.write(
+        "app.json",
+        r#"{"app":{"id":"com.example.surface","name":"Surface"}}"#,
+    );
+    app.write(
+        "with_data.contract",
+        &format!("component App\n  view\n    column data-state=\"on\"\n{canvases}"),
+    );
+    let with_data = app.run(&["with_data.contract", "--json"]);
+    let parsed = crate::diagnostics::diagnostics(&with_data, 1);
+    assert_eq!(parsed.len(), 1 + contract::MAX_DIAGNOSTICS, "{parsed:?}");
+    assert_eq!(parsed[0]["id"].as_str(), Some("bake-undeclared-data"));
+    assert!(
+        parsed[1..]
+            .iter()
+            .all(|e| e["id"].as_str() == Some("analyze-surface-arguments")),
+        "{parsed:?}"
+    );
+}

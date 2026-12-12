@@ -65,6 +65,20 @@ impl<D: DataSource> Host<D> {
         }
     }
 
+    /// Each node whose animations follow a scroll or view timeline, with
+    /// the offset its scroller last stood at on the timeline's axis.
+    pub(super) fn timeline_offsets(&self) -> Vec<(ViewId, f64)> {
+        let kernel = self.runner.kernel();
+        (kernel.timeline_consumers())
+            .filter_map(|(consumer, scroller, x)| {
+                let id = kernel.node_by_key(consumer)?.id;
+                let scrolls = &self.timeline_scrolls.scrollers;
+                let (_, [left, top]) = scrolls.iter().find(|(s, _)| s.node == scroller)?;
+                Some((id, if x { *left } else { *top }))
+            })
+            .collect()
+    }
+
     /// The presenter's scroller `view` (the page for `None`) now stands at
     /// `(left, top)` CSS px: the timelines it drives, presented.
     pub fn timeline_scrolled(&mut self, view: Option<ViewId>, left: f64, top: f64) -> String {

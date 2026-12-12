@@ -384,6 +384,7 @@ fn resize_at_refuses_invalid_size_before_settling_timers() {
                 .is_some_and(|e| e.contains("viewport:")),
             "{refused}"
         );
+        assert_eq!(refused["refused"], true, "{refused}");
         assert_eq!(
             h.runner().slot("switched"),
             Some(&exact_plan::Value::Bool(false)),
@@ -496,6 +497,7 @@ component App
         None,
         None,
         None,
+        None,
         &[],
         &[],
         Default::default(),
@@ -595,6 +597,7 @@ fn the_aspect_fit_guide_rides_the_view() {
             None,
             None,
             Some(fit),
+            None,
             &[],
             &[],
             Default::default(),

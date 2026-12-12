@@ -1,0 +1,79 @@
+// RouteFlightsIOSTests: end-to-end #3876 fixture exercising a real kernel
+// (`hold_presented`), OwnerBlocks, ModalHost, RouteTransition, and flights for
+// Form 1 (both routes hold `sharedElement="photo"`) and Form 2 (name handed off
+// in one commit into a fullscreen route with Fades or Cuts).
+routes nav
+  home "/"
+  viewer "/viewer"
+  plainFull "/plain-full"
+  flightFade "/flight-fade"
+  flightCut "/flight-cut"
+
+keyframes fade-in
+  from opacity=0
+keyframes fade-out
+  to opacity=0
+
+style Fades
+  ::view-transition-new
+    animation="fade-in 260ms ease-out both"
+  ::view-transition-old
+    animation="fade-out 260ms ease-in both"
+
+style Cuts
+  ::view-transition-new
+    animation="none"
+  ::view-transition-old
+    animation="none"
+
+style Fly
+  -exact-layout-transition="-exact-spring(180, 22, 1)"
+
+component App
+  derive current = top(nav)
+  action open(to: string)
+    nav = push(nav, to)
+  action back
+    nav = back(nav)
+  view
+    main testId="app" navigationKey=`${current.id}` navigationBack="back" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "viewer"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" class=Fades testId="viewer" position="absolute" inset=0 padding=16 gap=12 background-color="#111111"
+            button press=back testId="viewer-close"
+              text "Close"
+            column sharedElement="photo" testId="viewer-photo" width="100%" height=360 background-color="#3b82f6" border-radius=12
+              text "Full Photo"
+        else if e.name == "plainFull"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" testId="plain-full" position="absolute" inset=0 padding=16 gap=12 background-color="#111111"
+            button press=back testId="plain-close"
+              text "Close"
+            column sharedElement="photo" testId="plain-photo" width="100%" height=360 background-color="#3b82f6" border-radius=12
+              text "Plain Photo"
+        else if e.name == "flightFade"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" class=Fades testId="flight-fade" position="absolute" inset=0 padding=16 gap=12 background-color="#1e293b"
+            button press=back testId="flight-fade-close"
+              text "Back"
+            if current.name == "flightFade"
+              column sharedElement="card" class=Fly testId="flight-fade-detail" width="100%" height=320 background-color="#10b981" border-radius=16
+                text "Detail Fade"
+        else if e.name == "flightCut"
+          column navigationKey=`${e.id}` navigationPresentation="fullscreen" class=Cuts testId="flight-cut" position="absolute" inset=0 padding=16 gap=12 background-color="#1e293b"
+            button press=back testId="flight-cut-close"
+              text "Back"
+            if current.name == "flightCut"
+              column sharedElement="card" class=Fly testId="flight-cut-detail" width="100%" height=320 background-color="#10b981" border-radius=16
+                text "Detail Cut"
+        else
+          column navigationKey=`${e.id}` testId="home" position="absolute" inset=0 padding=20 gap=16 background-color="#ffffff"
+            button press=open("/viewer") testId="open-viewer" padding=0 border-width=0 background-color="transparent" align-self="flex-start"
+              column sharedElement="photo" testId="home-photo" width=120 height=120 background-color="#3b82f6" border-radius=8
+                text "Thumb"
+            button press=open("/plain-full") testId="open-plain"
+              text "Open Plain"
+            if current.name == "home"
+              button press=open("/flight-fade") testId="open-flight-fade" padding=0 border-width=0 background-color="transparent" align-self="flex-start"
+                column sharedElement="card" class=Fly testId="home-card" width=160 height=140 background-color="#10b981" border-radius=12
+                  text "Card"
+            button press=open("/flight-cut") testId="open-flight-cut"
+              text "Open Cut"

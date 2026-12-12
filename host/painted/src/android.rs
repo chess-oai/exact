@@ -357,16 +357,25 @@ pub fn redirect_stdio() {
 /// writable segments (relocated data, `.data`, `.bss`) are left alone.
 /// Returns the bytes let go of.
 fn release_pages_of(at: *const c_void) -> usize {
-    /// The loader's view of an ELF64 file header, up to the program headers.
+    #[cfg(target_pointer_width = "32")]
+    type Phdr = libc::Elf32_Phdr;
+    #[cfg(target_pointer_width = "64")]
+    type Phdr = libc::Elf64_Phdr;
+    #[cfg(target_pointer_width = "32")]
+    const ELF_CLASS: u8 = 1;
+    #[cfg(target_pointer_width = "64")]
+    const ELF_CLASS: u8 = 2;
+
+    /// The loader's view of an ELF file header (ELF32 or ELF64), up to the program headers.
     #[repr(C)]
     struct Header {
         ident: [u8; 16],
         _kind: u16,
         _machine: u16,
         _version: u32,
-        _entry: u64,
-        phoff: u64,
-        _shoff: u64,
+        _entry: usize,
+        phoff: usize,
+        _shoff: usize,
         _flags: u32,
         _ehsize: u16,
         phentsize: u16,
@@ -391,15 +400,13 @@ fn release_pages_of(at: *const c_void) -> usize {
     let headers = unsafe {
         let header = &*(base as *const Header);
         if header.ident[..4] != *b"\x7fELF"
-            || header.phentsize as usize != std::mem::size_of::<libc::Elf64_Phdr>()
+            || header.ident[4] != ELF_CLASS
+            || header.phentsize as usize != std::mem::size_of::<Phdr>()
         {
             return 0;
         }
-        std::slice::from_raw_parts(
-            (base + header.phoff as usize) as *const libc::Elf64_Phdr,
-            header.phnum as usize,
-        )
-        .to_vec()
+        std::slice::from_raw_parts((base + header.phoff) as *const Phdr, header.phnum as usize)
+            .to_vec()
     };
     // SAFETY: sysconf has no preconditions.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
@@ -409,7 +416,7 @@ fn release_pages_of(at: *const c_void) -> usize {
             continue;
         }
         let start = (base + h.p_vaddr as usize).next_multiple_of(page);
-        let end = (base + (h.p_vaddr + h.p_filesz) as usize) / page * page;
+        let end = (base + h.p_vaddr as usize + h.p_filesz as usize) / page * page;
         // SAFETY: a read-only, file-backed private mapping of this library:
         // dropping its pages loses nothing (they read back from the file
         // unchanged) and no Rust reference observes it.

@@ -45,8 +45,6 @@ pub(crate) struct Projection {
     pub clusters: Vec<(u32, u32)>,
     /// By paragraph start, in order.
     pub decorations: Vec<(u32, Deco)>,
-    /// Fence lines, their newline included.
-    pub collapsed: Vec<(u32, u32)>,
     prefix_sum: Vec<u32>,
 }
 
@@ -85,7 +83,6 @@ impl Projection {
                     end,
                     kind: RunKind::Prefix,
                 });
-                out.collapsed.push((start, end));
                 continue;
             }
             let listy = matches!(p.kind, K::Bullet | K::Ordered | K::Task(_));
@@ -249,13 +246,41 @@ impl Projection {
         )
     }
 
-    /// A selection after an edit: a caret by [`Self::canonical`]; a range
-    /// takes an atom it enters whole ([`Self::outward`]), and its start
-    /// moves by the caret rule only where that keeps it before the end, so
-    /// the range stays forward and never collapses.
+    /// Whether a caret may stand at `p`: never inside an atom, never strictly
+    /// inside a hidden run, and never before a line prefix. Either edge of an
+    /// inline marker or link closer is allowed so a placed side survives
+    /// restyling.
+    pub fn can_hold_caret(&self, p: u32) -> bool {
+        if self.inside_atom(p).is_some() {
+            return false;
+        }
+        let Some(c) = self.cluster_index(p).map(|k| self.clusters[k]) else {
+            return true;
+        };
+        !self
+            .runs_in(c)
+            .any(|r| (r.start < p && p < r.end) || (r.kind == RunKind::Prefix && p == r.start))
+    }
+
+    /// Keep a caret at `p` when it is legal; otherwise move it via
+    /// [`Self::canonical`].
+    pub fn keep_caret(&self, p: u32) -> u32 {
+        if self.can_hold_caret(p) {
+            p
+        } else {
+            self.canonical(p)
+        }
+    }
+
+    /// A selection after a command: a caret stays if legal or moves via
+    /// [`Self::canonical`]; a range takes an atom it enters whole
+    /// ([`Self::outward`]), and its start moves by the caret rule only where
+    /// that keeps it before the end, so the range stays forward and never
+    /// collapses.
     pub fn settle(&self, (a, b): (u32, u32)) -> (u32, u32) {
         if a == b {
-            return (self.canonical(a), self.canonical(a));
+            let c = self.keep_caret(a);
+            return (c, c);
         }
         let (a, b) = self.outward((a, b));
         (Some(self.canonical(a)).filter(|&s| s < b).unwrap_or(a), b)

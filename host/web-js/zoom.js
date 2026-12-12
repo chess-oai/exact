@@ -51,6 +51,7 @@ export function zoom(e) {
     extent.append(layer);
     e.append(sizer, extent);
   }
+  sizer[Symbol.for('exact.hostHelper')] = extent[Symbol.for('exact.hostHelper')] = layer[Symbol.for('exact.hostHelper')] = true;
   e.$zoomLayers = { sizer, extent, layer };
   e.$zoom = 1;
   e.$zoomApplied = 1;

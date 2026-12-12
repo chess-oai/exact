@@ -151,8 +151,8 @@ class HeadlessLaunchTest {
             @JvmStatic @Implementation fun nextDue() = -1.0
             val keyboardProgressDepths = CopyOnWriteArrayList<Int>()
             @JvmStatic @Implementation fun keyboardProgress(depth: Int) { keyboardProgressDepths += depth }
-            /** Each `(present, afterStart)` sent to [Native.finePointer], in order. */
-            val finePointers = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
+            /** Each `(bits, afterStart)` sent to [Native.finePointer], in order. */
+            val finePointers = CopyOnWriteArrayList<Pair<Int, Boolean>>()
             /** Ordering log for pointer/configure/boot/adopt events, separate from [told] and [turns]. */
             val pointerEvents = CopyOnWriteArrayList<String>()
             /** Subset of [pointerEvents] recorded on the main thread. */
@@ -160,11 +160,11 @@ class HeadlessLaunchTest {
             /** Ordering log for configure/colors/window/frame calls. */
             val renderOrder = CopyOnWriteArrayList<String>()
             var onColors: ((IntArray) -> Unit)? = null
-            var onFinePointer: ((Boolean) -> Unit)? = null
+            var onFinePointer: ((Int) -> Unit)? = null
             var backgroundAudioProps: String? = null
             var asyncStarted: CountDownLatch? = null
-            @Volatile var configuredFinePointer: Boolean? = null
-            @Volatile var startAsyncFinePointer: Boolean? = null
+            @Volatile var configuredFinePointer: Int? = null
+            @Volatile var startAsyncFinePointer: Int? = null
             var beforeBackgroundConfigure: (() -> Unit)? = null
             var beforeStartAsync: (() -> Unit)? = null
             var backgroundDue: Double = -1.0
@@ -172,23 +172,26 @@ class HeadlessLaunchTest {
                 pointerEvents += event
                 if (Looper.myLooper() == Looper.getMainLooper()) mainPointerEvents += event
             }
+            /** What [configure] answers: whether the report committed without refusal. */
+            @Volatile var configureCommits = true
             @JvmStatic @Implementation fun configure(
                 night: Boolean, fontScale: Float, locale: String, rtl: Boolean, hour24: Boolean, noAnimations: Boolean,
                 boldText: Boolean, highContrast: Boolean, touch: Boolean, tv: Boolean, touchSlop: Float, dates: String,
-                formatLocale: String, screenReader: Int, orientation: Int, finePointer: Boolean,
-            ) {
+                formatLocale: String, screenReader: Int, orientation: Int, finePointer: Int,
+            ): Boolean {
                 if (Looper.myLooper() != Looper.getMainLooper()) beforeBackgroundConfigure?.invoke()
                 configuredFinePointer = finePointer
                 renderOrder += "configure"
                 recordPointerEvent("configure reduced=$noAnimations tv=$tv finePointer=$finePointer")
+                return configureCommits
             }
             /** What [finePointer] answers: whether a reader committed. */
             var finePointerCommits = true
-            @JvmStatic @Implementation fun finePointer(present: Boolean): Boolean {
-                configuredFinePointer = present
-                finePointers += present to ("start" in told)
-                recordPointerEvent("finePointer $present")
-                onFinePointer?.invoke(present)
+            @JvmStatic @Implementation fun finePointer(bits: Int): Boolean {
+                configuredFinePointer = bits
+                finePointers += bits to ("start" in told)
+                recordPointerEvent("finePointer $bits")
+                onFinePointer?.invoke(bits)
                 return finePointerCommits
             }
             @JvmStatic @Implementation fun backgroundAudio(id: Int, slot: Int, generation: Int, session: Long): ByteArray? =
@@ -234,7 +237,7 @@ class HeadlessLaunchTest {
         Host.finePointers.clear(); Host.pointerEvents.clear(); Host.mainPointerEvents.clear(); Host.renderOrder.clear()
         Host.onColors = null; Host.onFinePointer = null; Host.backgroundAudioProps = null
         DeviceTest.EnabledInputDevice.disabled.clear()
-        Host.asyncStarted = null; Host.finePointerCommits = true
+        Host.asyncStarted = null; Host.configureCommits = true; Host.finePointerCommits = true
         Host.configuredFinePointer = null; Host.startAsyncFinePointer = null
         Host.beforeBackgroundConfigure = null; Host.beforeStartAsync = null; Host.backgroundDue = -1.0
         Host.pageHidden = false; Host.bootResult = true; Host.bootEntered = null; Host.releaseBoot = null

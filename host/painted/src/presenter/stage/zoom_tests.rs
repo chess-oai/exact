@@ -693,3 +693,30 @@ fn a_container_whose_route_paints_no_background_shows_the_ground_not_the_route_b
         "{pose:?}"
     );
 }
+
+#[test]
+fn a_container_transform_autofocuses_on_the_landing_tick_without_an_extra_turn() {
+    let source = ZOOM.replace(
+        "            text \"Record\" testId=\"detail-body\"",
+        "            text \"Record\" testId=\"detail-body\"\n            input id=\"detail-input\" testId=\"detail-input\" autofocus=true height=44",
+    );
+    let mut p = phone_source(&source);
+    p.serve_requests();
+    let _ = parts::keyboard_request(&mut p);
+    tap(&mut p, "card");
+    after(&mut p, 200.0);
+    assert!(p.stage_moving());
+    assert_eq!(
+        p.focus(),
+        None,
+        "arriving container holds focus until landing"
+    );
+    assert_eq!(parts::keyboard_request(&mut p), None);
+
+    // Settling on the landing tick focuses the field and requests the keyboard immediately.
+    let field = id(&p, "detail-input");
+    p.tick(p.host().now() + 250.0);
+    assert!(!p.stage_moving());
+    assert_eq!(p.focus(), Some(field));
+    assert_eq!(parts::keyboard_request(&mut p), Some((1, 0)));
+}

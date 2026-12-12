@@ -151,7 +151,7 @@ test('authored inline rows, classes and lowered arms override modal defaults', a
       const attrs = part => `id="${id}-${part}" ${mode === 'inline' ? `style="${rows[part]}"` : `class="${mode}-${part}"`}`;
       const header = `<header ${attrs('bar')}><h2 ${attrs('title')}>Title</h2><button data-button-style="bordered" ${attrs('button')}>Save</button></header>`;
       const body = `<div ${attrs('body')}>Body</div>`;
-      fixtures.push(`<div navigationPresentation="modal">${wrapped ? `<div data-exact-list-item>${header}</div><div data-exact-list-item>${body}</div>` : header + body}</div>`);
+      fixtures.push(`<div navigationPresentation="modal" data-exact-dialog-frame="route">${wrapped ? `<div data-exact-list-item>${header}</div><div data-exact-list-item>${body}</div>` : header + body}</div>`);
     }
     // Put authored classes first so source order cannot conceal excess shell specificity.
     await page.setContent(`<style>${authored('#exact-root#exact-root', 'class')}${authored('#exact-root#exact-root#exact-root', 'arm')}</style>

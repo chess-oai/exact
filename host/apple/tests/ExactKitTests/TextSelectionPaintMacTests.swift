@@ -231,6 +231,58 @@ extension TextSelectionMacTests {
             XCTAssertFalse(unselected.needsDisplay(), "a paragraph without a selection is not")
         }
     }
+
+    /// A paragraph in a fixed literal colour whose ancestor carries a `light-dark()` underline must repaint
+    /// its unselected underline when `window.appearance` switches to dark.
+    func testFixedColorParagraphRepaintsAncestorsSchemeUnderlineOnAppearanceChange() throws {
+        let (session, _) = laidOut("")
+        defer { session.destroy() }
+        let p = session.presenter
+        window.setContentSize(NSSize(width: 900, height: 120))
+        let pair: [[Int]] = [[0, 0, 220, 255], [0, 220, 0, 255]]
+        p.apply(wireBatch([
+            ["op": "create", "id": 2, "kind": "view"],
+            ["op": "create", "id": 3, "kind": "view",
+             "style": ["text_color": pair, "text_decoration_line": "underline"]],
+            ["op": "create", "id": 4, "kind": "text",
+             "props": ["text": "████ ████"],
+             "style": ["font_size": 16.0, "line_height": "20px", "text_color": [255, 0, 0, 255]]],
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "roots", "ids": [2]],
+            ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 900, "h": 120],
+            ["op": "frame", "id": 3, "x": 0, "y": 0, "w": 860, "h": 20],
+            ["op": "frame", "id": 4, "x": 0, "y": 0, "w": 860, "h": 20],
+        ]))
+        let node = try XCTUnwrap(p.views[4])
+        XCTAssertTrue(node.rastersText)
+        func shows() -> Bool {
+            window.displayIfNeeded(); p.pump()
+            guard let surface = node.textRaster, !node.textRasterUsesStrips, !node.needsTextRaster else { return false }
+            return (node.textRasterOverflowLayer ?? node.layer)?.contents as? IOSurface === surface
+        }
+        func sampleUnderline() throws -> NSColor {
+            let space = try glyph(node, 4)
+            let baseline = node.paragraphBox().minY + (try XCTUnwrap(node.paragraphLayout())).baselines[0].rounded()
+            let rep = try XCTUnwrap(Capture.picture(of: node))
+            let scale = CGFloat(rep.pixelsWide) / rep.size.width
+            let samples = stride(from: baseline, to: baseline + 5, by: 0.5).compactMap {
+                rep.sRGBColorAt(x: Int((space.x + space.width / 2) * scale), y: Int($0 * scale))
+            }
+            return try XCTUnwrap(samples.max(by: { $0.alphaComponent < $1.alphaComponent }))
+        }
+        window.appearance = NSAppearance(named: .aqua)
+        waitFor("light surface", shows)
+        let light = try sampleUnderline()
+        XCTAssertGreaterThan(light.blueComponent, 0.6, "light underline is blue: \(light)")
+        XCTAssertLessThan(light.greenComponent, 0.3, "light underline is blue: \(light)")
+
+        window.appearance = NSAppearance(named: .darkAqua)
+        waitFor("dark surface repainted after appearance change", shows)
+        let dark = try sampleUnderline()
+        XCTAssertGreaterThan(dark.greenComponent, 0.6, "dark underline repainted to green: \(dark)")
+        XCTAssertLessThan(dark.blueComponent, 0.3, "dark underline repainted to green: \(dark)")
+    }
 }
 
 private final class Swatch: NSView {

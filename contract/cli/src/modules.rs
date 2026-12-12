@@ -53,6 +53,7 @@ pub(crate) fn desugar(
         crate::declaration::enum_order::check(file, scopes, sources, &modules, &surfaces.shapes);
     declare(file, &modules, &mut errors);
     crate::shape_schema::tool_inputs(file, &surfaces.shapes);
+    let written = &file.names.written;
     for c in &mut file.components {
         for r in &mut c.resources {
             if let Some(p) = &r.placeholder {
@@ -70,16 +71,19 @@ pub(crate) fn desugar(
             let Some(m) = modules.get(&r.source) else {
                 continue;
             };
+            let call_name = written
+                .get(&r.span)
+                .map_or(r.source.as_str(), String::as_str);
             if m.kind == ModuleKind::Event {
-                errors.push(event_kind(m, r.span));
+                errors.push(event_kind(m, call_name, r.span));
                 continue;
             }
             if m.kind == ModuleKind::Send {
                 errors.push(error(
                     "contract-module-kind",
                     format!(
-                        "`{}` is a send of `{}`: a mutation sends it, `send m = {}(…)`",
-                        m.declared, m.package, r.source
+                        "`{}` is a send of `{}`: a mutation sends it, `send m = {call_name}(…)`",
+                        m.declared, m.package
                     ),
                     r.span,
                 ));
@@ -104,7 +108,14 @@ pub(crate) fn desugar(
             .map(|m| (m.name.clone(), m.shape.clone()))
             .collect();
         for a in &mut c.actions {
-            stmts(&mut a.body, &modules, &mut shapes, &surfaces, &mut errors);
+            stmts(
+                &mut a.body,
+                &modules,
+                written,
+                &mut shapes,
+                &surfaces,
+                &mut errors,
+            );
         }
     }
     crate::module_events::bind(file, scopes, &mut errors);
@@ -119,6 +130,7 @@ pub(crate) fn desugar(
 fn stmts(
     body: &mut [Stmt],
     modules: &HashMap<String, ModuleDecl>,
+    written: &BTreeMap<Span, String>,
     shapes: &mut HashMap<String, TypeExpr>,
     surfaces: &Known,
     errors: &mut Vec<CompileError>,
@@ -134,15 +146,16 @@ fn stmts(
                 let Some(m) = modules.get(source.as_str()) else {
                     continue;
                 };
+                let call_name = written.get(span).map_or(source.as_str(), String::as_str);
                 if m.kind == ModuleKind::Event {
-                    errors.push(event_kind(m, *span));
+                    errors.push(event_kind(m, call_name, *span));
                     continue;
                 }
                 if m.kind == ModuleKind::Send && m.answers.is_none() {
                     errors.push(error(
                         "contract-module-answers",
                         format!(
-                            "`{}` answers nothing: call it as a statement, `{source}(…)`",
+                            "`{}` answers nothing: call it as a statement, `{call_name}(…)`",
                             m.declared
                         ),
                         *span,
@@ -153,7 +166,7 @@ fn stmts(
                     errors.push(error(
                         "contract-module-kind",
                         format!(
-                            "`{}` is a source of `{}`: a resource reads it, `resource r = {source}(…) as shape …`",
+                            "`{}` is a source of `{}`: a resource reads it, `resource r = {call_name}(…) as shape …`",
                             m.declared, m.package
                         ),
                         *span,
@@ -172,18 +185,19 @@ fn stmts(
                 let Some(m) = modules.get(name.as_str()) else {
                     continue;
                 };
+                let call_name = written.get(span).map_or(name.as_str(), String::as_str);
                 let refusal = match (m.kind, &m.answers) {
                     (ModuleKind::Send, None) => None,
                     (ModuleKind::Send, Some(_)) => Some(format!(
-                        "`{}` answers: a mutation sends it, `send m = {name}(…)`",
+                        "`{}` answers: a mutation sends it, `send m = {call_name}(…)`",
                         m.declared
                     )),
                     (ModuleKind::Source, _) => Some(format!(
-                        "`{}` is a source of `{}`: a resource reads it, `resource r = {name}(…) as shape …`",
+                        "`{}` is a source of `{}`: a resource reads it, `resource r = {call_name}(…) as shape …`",
                         m.declared, m.package
                     )),
                     (ModuleKind::Event, _) => {
-                        errors.push(event_kind(m, *span));
+                        errors.push(event_kind(m, call_name, *span));
                         continue;
                     }
                 };
@@ -199,14 +213,28 @@ fn stmts(
             Stmt::If {
                 then, otherwise, ..
             } => {
-                stmts(then, modules, shapes, surfaces, errors);
-                stmts(otherwise, modules, shapes, surfaces, errors);
+                let (mut then, mut otherwise) = (then.as_mut_slice(), otherwise.as_mut_slice());
+                loop {
+                    stmts(then, modules, written, shapes, surfaces, errors);
+                    if let [Stmt::If {
+                        then: nt,
+                        otherwise: no,
+                        ..
+                    }] = otherwise
+                    {
+                        then = nt.as_mut_slice();
+                        otherwise = no.as_mut_slice();
+                    } else {
+                        stmts(otherwise, modules, written, shapes, surfaces, errors);
+                        break;
+                    }
+                }
             }
             Stmt::Match { some, none, .. } => {
-                stmts(&mut some.1, modules, shapes, surfaces, errors);
-                stmts(none, modules, shapes, surfaces, errors);
+                stmts(&mut some.1, modules, written, shapes, surfaces, errors);
+                stmts(none, modules, written, shapes, surfaces, errors);
             }
-            Stmt::Call { body, .. } => stmts(body, modules, shapes, surfaces, errors),
+            Stmt::Call { body, .. } => stmts(body, modules, written, shapes, surfaces, errors),
             _ => {}
         }
     }
@@ -608,26 +636,10 @@ fn declare(file: &mut File, modules: &HashMap<String, ModuleDecl>, errors: &mut 
         modules: &HashMap<String, ModuleDecl>,
         found: &mut BTreeMap<String, Vec<(String, serde_json::Value, Span)>>,
     ) {
-        for stmt in body {
+        for stmt in Stmt::walk(body) {
             let (name, args) = match stmt {
                 Stmt::Command { name, args, .. } => (name, args),
                 Stmt::Send { source, args, .. } => (source, args),
-                Stmt::If {
-                    then, otherwise, ..
-                } => {
-                    walk(then, modules, found);
-                    walk(otherwise, modules, found);
-                    continue;
-                }
-                Stmt::Match { some, none, .. } => {
-                    walk(&some.1, modules, found);
-                    walk(none, modules, found);
-                    continue;
-                }
-                Stmt::Call { body, .. } => {
-                    walk(body, modules, found);
-                    continue;
-                }
                 _ => continue,
             };
             let Some(m) = modules.get(name.as_str()) else {
@@ -934,12 +946,12 @@ fn agent_states(file: &File, errors: &mut Vec<CompileError>) {
 }
 
 /// An event named where a call stands.
-fn event_kind(m: &ModuleDecl, span: Span) -> CompileError {
+fn event_kind(m: &ModuleDecl, written: &str, span: Span) -> CompileError {
     error(
         "contract-module-kind",
         format!(
-            "`{}` is an event of `{}`: the root hears it, `{}=action` on the root component's outermost node",
-            m.declared, m.package, m.name
+            "`{}` is an event of `{}`: the root hears it, `{written}=action` on the root component's outermost node",
+            m.declared, m.package
         ),
         span,
     )

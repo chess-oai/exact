@@ -84,6 +84,28 @@ final class HitOrderIOSTests: XCTestCase {
         XCTAssertNil(holder.hitTest(point, with: nil), "removing the last child restores the ordinary leaf bounds")
     }
 
+    func testATapReachesEachBoxOfAFlatRunAndNotTheGapBetweenThem() throws {
+        let p = presenter(raised: 0)
+        let blue: [String: Any] = ["background_color": [0, 122, 255, 255], "text_color": [0, 0, 0, 255], "written": ["background_color"]]
+        // Two alike boxes overflowing a pressable parent: drawn as one shape, outside the parent's bounds
+        p.apply(wireBatch([
+            ["op": "create", "id": 20, "kind": "view", "handlers": ["press"]],
+            ["op": "create", "id": 21, "kind": "view", "style": blue],
+            ["op": "create", "id": 22, "kind": "view", "style": blue],
+            ["op": "children", "id": 20, "ids": [21, 22]],
+            ["op": "children", "id": 1, "ids": [20]],
+            ["op": "frame", "id": 20, "x": 0.0, "y": 0.0, "w": 100.0, "h": 100.0],
+            ["op": "frame", "id": 21, "x": 120.0, "y": 10.0, "w": 20.0, "h": 20.0],
+            ["op": "frame", "id": 22, "x": 150.0, "y": 10.0, "w": 20.0, "h": 20.0],
+        ]))
+        let holder = try XCTUnwrap(p.views[20])
+        XCTAssertTrue(holder.subviews.isEmpty, "the boxes are drawn as layers")
+        XCTAssertEqual(holder.layer.sublayers?.filter { $0 is FlatRunLayer }.count, 1, "as one run")
+        XCTAssertTrue(holder.hitTest(CGPoint(x: 125, y: 15), with: nil) === holder, "the first box")
+        XCTAssertTrue(holder.hitTest(CGPoint(x: 165, y: 25), with: nil) === holder, "the second box")
+        XCTAssertNil(holder.hitTest(CGPoint(x: 145, y: 15), with: nil), "the gap between them")
+    }
+
     func testARaisedSiblingTakesTheTouchFromALaterOneOverIt() throws {
         let p = presenter(raised: 2)
         let menu = try XCTUnwrap(p.views[2]), list = try XCTUnwrap(p.views[3])

@@ -479,8 +479,17 @@ impl<'a> Facts<'a> {
                     site: format!("send in `{action}` at {span}"), unchanged: false,
                 }),
                 Stmt::If { then, otherwise, .. } => {
-                    self.body(then, &env, action, writes, params);
-                    self.body(otherwise, &env, action, writes, params);
+                    let (mut then, mut otherwise) = (then.as_slice(), otherwise.as_slice());
+                    loop {
+                        self.body(then, &env, action, writes, params);
+                        if let [Stmt::If { then: nt, otherwise: no, .. }] = otherwise {
+                            then = nt.as_slice();
+                            otherwise = no.as_slice();
+                        } else {
+                            self.body(otherwise, &env, action, writes, params);
+                            break;
+                        }
+                    }
                 }
                 Stmt::Match { some, none, .. } => {
                     let mut inner = env.clone();
@@ -550,7 +559,7 @@ impl<'a> Facts<'a> {
 
 /// Dependency-first order over `derives` using an explicit stack so long
 /// linear chains never exhaust native stack space.
-fn derive_order(derives: &[Binding]) -> Vec<usize> {
+pub fn derive_order(derives: &[Binding]) -> Vec<usize> {
     fn free_reads<'a>(
         e: &'a Expr,
         index: &BTreeMap<&str, usize>,

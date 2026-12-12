@@ -33,6 +33,8 @@ struct BarReads {
     var nodes = Set<UInt32>()
     var names = Set<String>()
     package var controls = false
+    /// A name it read is carried more than once: where each sits in the tree says which one it names.
+    var ordered = false
 }
 
 /// What NavigationHost, the split, the dialogs and the sidebar decided that
@@ -121,7 +123,7 @@ extension WindowToolbarHost {
             case .destroy:
                 if !nodes.isEmpty, nodes.contains(id) { return true }
             case .children:
-                if nodes.contains(id) || op.ids.contains(where: nodes.contains) || unplaced(id) { return true }
+                if reads.ordered || nodes.contains(id) || op.ids.contains(where: nodes.contains) || unplaced(id) { return true }
             case .present:
                 // A painted face folds its nodes' presented opacity into the item's image (`MacBarFace`).
                 if op.property == "opacity", nodes.contains(id) { return true }
@@ -151,7 +153,9 @@ extension WindowToolbarHost {
         inputs.backInToolbar = navigation.backInToolbar
         inputs.back = navigation.backFacts
         let split = navigation.stackSplit
-        if split.active, let shown = split.shownSplit { inputs.split = [shown.root.id, shown.list.id, shown.detail?.id ?? 0] }
+        if split.active, let shown = split.shownSplit {
+            inputs.split = [shown.root.id, shown.list.id, shown.middle?.id ?? 0, shown.detail?.id ?? 0, UInt32(split.listDivider?.index ?? 0)]
+        }
         inputs.listOwnsWindow = split.listOwns
         inputs.inspector = showsInspector
         inputs.modal = presenter.dialogs.active?.id
@@ -186,11 +190,6 @@ extension WindowToolbarHost {
         if batch.ops.contains(where: { $0.op == .language }) { sync() }
     }
 
-    /// Whether any node retired in bulk at a staged reveal was read by the bar.
-    func concernsRetired(_ ids: Set<UInt32>) -> Bool {
-        !reads.nodes.isEmpty && !ids.isEmpty && !reads.nodes.isDisjoint(with: ids)
-    }
-
     /// Whether what the navigation decided moved since the bar's last present.
     func inputsChanged() -> Bool { window != nil && inputs != currentInputs() }
 
@@ -205,9 +204,10 @@ extension WindowToolbarHost {
             if node.kind == "control" { r.controls = true }
         }
         // Every view carrying `name` as its `id`, whether the reader takes it or not (an invocation
-        // refuses a view with no `popover`, and resolves to the lowest id): any of them can become the one.
+        // refuses a view with no `popover`, and resolves to the first in tree order): any of them can become the one.
         func named(_ name: String) {
             guard r.names.insert(name).inserted else { return }
+            if presenter.chrome.carriers(name).count > 1 { r.ordered = true }
             for id in (presenter.chrome.named[name] ?? []).sorted() { if let view = presenter.views[id] { subtree(view) } }
         }
         func subtree(_ node: NodeView) {
@@ -229,8 +229,11 @@ extension WindowToolbarHost {
             routes.append((s.root, s.owner, true))
             if let beside = s.beside { routes.append((s.root, beside, true)) }
         }
-        // Every route in the split's pane: a block's answer for the one under the detail shows the detail.
-        if navigation.stackSplit.active, let shown = navigation.stackSplit.shownSplit { shown.routes.forEach(note) }
+        // Every route in the split's panes: a block's answer for the one under the detail shows the detail.
+        if navigation.stackSplit.active, let shown = navigation.stackSplit.shownSplit {
+            if let middle = shown.middle { note(middle) }
+            shown.routes.forEach(note)
+        }
         for (root, route, _) in routes {
             note(root); note(route)
             // The route's own children: which one is its header (`HeaderRule`). A first child that is a
@@ -241,7 +244,7 @@ extension WindowToolbarHost {
         }
         for header in [header, beside].compactMap({ $0 }) { subtree(header.header) }
         for carrier in presenter.carrying("toolbarPlacement") { subtree(carrier) }
-        // The paragraphs whose runs carry a name read (`invocationElement` finds runs too): a run losing it
+        // The paragraphs whose runs carry a name read (`Presenter.named` finds runs too): a run losing it
         // is a paragraph op there. One pass over the page's runs for all the names, again if one adds a name.
         var looked = 0
         while looked < r.names.count, !presenter.inlineOwners.isEmpty {

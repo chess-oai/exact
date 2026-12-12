@@ -439,11 +439,15 @@ fn new_row_slots(
     needed.then(crate::vm::Owned::shared)
 }
 
-/// Whether arm `arm`'s instance owns any slot or request.
+/// Whether arm `arm`'s instance owns any slot, request, task, or cached derive.
 pub(super) fn owns_slots(plan: &exact_plan::Plan, arm: ArmsId) -> bool {
     plan.slots.iter().any(|s| s.owner == Some(arm))
         || plan.resources.iter().any(|r| r.owner == Some(arm))
         || plan.timers.iter().any(|t| t.owner == Some(arm))
+        || plan
+            .derives
+            .iter()
+            .any(|d| d.cached && d.owner == Some(arm))
 }
 
 /// Give arm `arm`'s new instance a request for each resource the arm owns,
@@ -493,6 +497,26 @@ pub(crate) fn placeholder(env: Env<'_>, r: &exact_plan::ResourcesRow) -> Value {
     .unwrap_or(Value::Unit)
 }
 
+pub(super) fn write_initializer(
+    u: &Update<'_>,
+    slot: u32,
+    value: Value,
+    slots: &RowSlots,
+    frames: &[Frame],
+) {
+    let code = u.env.plan.slots[slot as usize].init;
+    let provenance = u
+        .initializer_facts
+        .map_or(0, |f| f.provenance(code, frames));
+    let mut row = slots.borrow_mut();
+    row.slots.insert(slot, value);
+    if provenance != 0 {
+        row.initializer_facts.insert(slot, provenance);
+    } else {
+        row.initializer_facts.remove(&slot);
+    }
+}
+
 /// Start the slots arm `arm`'s new instance owns from their initializers,
 /// in plan order, evaluated in the instance's frames (`frames`, which end
 /// with its own), so one may read the row's item or the arm's binding and
@@ -512,7 +536,7 @@ pub(super) fn init_owned(
             if !v.conforms(plan, s.ty) {
                 return Err(InstanceError::slot_type(plan, &v, s.ty, plan.str(s.name)));
             }
-            slots.borrow_mut().slots.insert(i as u32, v);
+            write_initializer(u, i as u32, v, slots, frames);
         }
     }
     init_requests(u, arm, slots);

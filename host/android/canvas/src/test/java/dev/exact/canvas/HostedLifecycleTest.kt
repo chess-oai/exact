@@ -98,6 +98,28 @@ class HostedLifecycleTest {
         restored.destroyAll()
     }
 
+    @Test fun rowsOutOfViewDoNotTakeOneViewFromEachOther() {
+        val module = Module(reuse = true)
+        val host = natives(module)
+        host.lazy = true
+        host.map(7, row = 70)
+        host.map(8, row = 80)
+        val near = setOf(70, 80)
+        host.near(setOf(70), near, near, emptySet())
+        val view = host.taker(7, 2, 3, 0L)!!
+        repeat(3) {
+            host.near(near, near, near, emptySet())
+            assertSame(view, host.taker(7, 2, 3, 0L))
+            assertNull(host.taker(8, 2, 3, 0L))
+        }
+        // The waiting row comes into view: the other's view is lent on, and no second one is made.
+        host.near(near, near, near, setOf(80))
+        assertSame(view, host.taker(8, 2, 3, 0L))
+        assertNull(host.taker(7, 2, 3, 0L))
+        assertEquals(1, module.made)
+        host.destroyAll()
+    }
+
     @Test fun pooledViewsHaveOneLifecycleAndDestroyedViewsAreNotCalledAgain() {
         val module = Module(reuse = true)
         val host = natives(module)

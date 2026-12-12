@@ -529,7 +529,7 @@ final class RegionReaderParagraph {
     @discardableResult
     func present(in node: NodeView) -> Bool {
         guard hasPixels, !node.hidesAllParagraphText, !Capture.capturing, node.canvasAbove == nil,
-              let layer = node.layer, let surface = raster?.pixels.surface else {
+              let host = node.clipBox?.layer ?? node.layer, let surface = raster?.pixels.surface else {
             let wasAttached = ink.superlayer != nil
             if wasAttached || ink.contents != nil {
                 CATransaction.begin()
@@ -543,10 +543,10 @@ final class RegionReaderParagraph {
         }
         let box = node.paragraphBox()
         let frame = imageFrame.offsetBy(dx: box.minX, dy: box.minY)
-        guard ink.superlayer !== layer || ink.frame != frame || (ink.contents as AnyObject?) !== surface else { return true }
+        guard ink.superlayer !== host || ink.frame != frame || (ink.contents as AnyObject?) !== surface else { return true }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if ink.superlayer !== layer { layer.addSublayer(ink) }
+        if ink.superlayer !== host { host.addSublayer(ink) }
         ink.frame = frame
         ink.contentsScale = CGFloat(raster?.request.scale ?? 2)
         ink.contents = surface
@@ -707,7 +707,7 @@ extension TextEngine {
         if Thread.isMainThread { return ui.readerMeasure(request) }
         let held = ui.readerHolds(request.view)
         if !held {
-            guard request.view != 0, request.markup != 2, request.width >= 0, request.exclusion_count == 0, request.line_clamp == 0 else { return nil }
+            guard request.view != 0, request.markup != 2, request.markup != 4, request.width >= 0, request.exclusion_count == 0, request.line_clamp == 0 else { return nil }
             let bytes = UnsafeBufferPointer(start: request.runs, count: request.count).reduce(0) { $0 + $1.len }
             guard bytes >= 64 * 1024 || (bytes >= 16 * 1024 && request.count >= 256) else { return nil }
         }
@@ -716,7 +716,7 @@ extension TextEngine {
     /// Size and run count bound the ordinary synchronous unit. Known revisions
     /// use only the request header; no source decode/hash on intermediate widths.
     func readerMeasure(_ request: ExactMeasureRequest) -> ExactMetrics? {
-        guard request.view != 0, request.markup != 2, request.width >= 0, request.exclusion_count == 0, request.line_clamp == 0,
+        guard request.view != 0, request.markup != 2, request.markup != 4, request.width >= 0, request.exclusion_count == 0, request.line_clamp == 0,
               request.text_box_trim == 0, request.text_wrap_style == 0 else {
             // Intrinsic offers retain the ordinary exact contract. Reader block
             // widths are definite; estimates never become min/max-content facts.

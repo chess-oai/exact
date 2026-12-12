@@ -12,7 +12,8 @@ pub(super) fn run(events: &ActiveEventLoop, proxy: EventLoopProxy<crate::accessi
     sent_ime_composition_flushes_pending_wheel_and_marks_field_input(events, proxy.clone());
     pending_appearance_change_flushes_waiting_wheel_on_service_turn(events, proxy.clone());
     reconcile_wheel_wait_preserves_the_next_dxgi_present_poll(events, proxy.clone());
-    windowed_agent_wheel_coalescing_ignores_wall_uptime(events, proxy);
+    windowed_agent_wheel_coalescing_ignores_wall_uptime(events, proxy.clone());
+    precision_touchpad_and_high_res_wheel_snap_through_app_window_event(events, proxy);
 }
 
 fn wheel_routing_keeps_deferred_paints_out_of_the_input_order(
@@ -855,4 +856,129 @@ fn windowed_agent_wheel_coalescing_ignores_wall_uptime(
             "virtual timer stays pending at {uptime_ms} ms uptime"
         );
     }
+}
+
+fn precision_touchpad_and_high_res_wheel_snap_through_app_window_event(
+    events: &ActiveEventLoop,
+    proxy: EventLoopProxy<crate::accessibility::Event>,
+) {
+    let lines_per_notch = crate::wheel::preferences()[1];
+    let step = (lines_per_notch as f32 * crate::wheel::LINE).min(400.);
+    if lines_per_notch == 0 || step >= 120. {
+        return;
+    }
+    let plan = contract::compile(
+        r#"component App
+  view
+    column width=400 height=800
+      scroll testId="near" width=400 height=400 scroll-snap-type="y"
+        column
+          for i in [0, 1, 2, 3] key=i
+            view width=400 height=400 flex-shrink=0 scroll-snap-align="start"
+      scroll testId="pager" width=400 height=400 scroll-snap-type="y mandatory"
+        column
+          for i in [0, 1, 2, 3] key=i
+            view width=400 height=400 flex-shrink=0 scroll-snap-align="start"
+"#,
+    )
+    .unwrap()
+    .encode();
+    let window = Rc::new(
+        events
+            .create_window(
+                Window::default_attributes()
+                    .with_visible(false)
+                    .with_inner_size(PhysicalSize::new(400, 800)),
+            )
+            .unwrap(),
+    );
+    let mut app = windowless_app(proxy, &plan);
+    app.window = Some(window.clone());
+    app.direct = false;
+    app.frame_limit = Some(u64::MAX);
+    {
+        let p = app.presenter.as_mut().unwrap();
+        p.resize(400., 800.);
+        let mut prefs = p.host().runner().viewport().preferences;
+        prefs.reduced_motion = true;
+        assert!(p.set_preferences(prefs).is_none());
+        p.frame();
+    }
+    let id = |app: &App<()>, name: &str| {
+        let k = app.presenter.as_ref().unwrap().host().kernel();
+        k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
+    };
+    let near = id(&app, "near");
+    let pager = id(&app, "pager");
+    let mut now_ms = 10.;
+
+    // 1. Precision touchpad: fractional ticks + a mid-swipe whole -1.0 line
+    // frame (no raw mouse wheel) stay FineLines and rest at nearest (0 on pager).
+    app.pointer = (200., 600.);
+    for dy in [-0.25, -1., -0.25] {
+        now_ms += 8.;
+        app.test_now_ms = Some(now_ms);
+        app.window_event::<false>(
+            events,
+            window.id(),
+            WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::LineDelta(0., dy),
+                phase: TouchPhase::Moved,
+            },
+        );
+    }
+    app.flush_wheel_and_sync();
+    assert!((app.presenter.as_ref().unwrap().scroll_of(pager).1 - 1.5 * step).abs() < 0.05);
+    now_ms += 100.;
+    app.test_now_ms = Some(now_ms);
+    assert!(app.presenter.as_mut().unwrap().advance(now_ms).is_none());
+    assert_eq!(app.presenter.as_ref().unwrap().scroll_of(pager).1, 0.);
+
+    // 2. Precision touchpad on proximity: moves past 1/3 port (133 pt) and stays free.
+    app.pointer = (200., 200.);
+    let ticks = (200. / (step / 12.)).round() as usize;
+    for _ in 0..ticks {
+        now_ms += 8.;
+        app.test_now_ms = Some(now_ms);
+        app.window_event::<false>(
+            events,
+            window.id(),
+            WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::LineDelta(0., -1. / 12.),
+                phase: TouchPhase::Moved,
+            },
+        );
+        app.flush_wheel_and_sync();
+    }
+    let expected_near = ticks as f32 * (step / 12.);
+    now_ms += 100.;
+    app.test_now_ms = Some(now_ms);
+    assert!(app.presenter.as_mut().unwrap().advance(now_ms).is_none());
+    assert!((app.presenter.as_ref().unwrap().scroll_of(near).1 - expected_near).abs() < 0.5);
+
+    // 3. High-resolution mouse wheel (RIM_TYPEMOUSE raw event matching -0.25 line)
+    // settles in travel direction and advances the mandatory pager from 0 to 400.
+    app.pointer = (200., 600.);
+    for _ in 0..2 {
+        now_ms += 8.;
+        app.test_now_ms = Some(now_ms);
+        app.wheel.record_raw_mouse_wheel(0., -0.25, now_ms);
+        app.window_event::<false>(
+            events,
+            window.id(),
+            WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::LineDelta(0., -0.25),
+                phase: TouchPhase::Moved,
+            },
+        );
+    }
+    app.flush_wheel_and_sync();
+    assert!((app.presenter.as_ref().unwrap().scroll_of(pager).1 - 0.5 * step).abs() < 0.05);
+    now_ms += 100.;
+    app.test_now_ms = Some(now_ms);
+    assert!(app.presenter.as_mut().unwrap().advance(now_ms).is_none());
+    assert_eq!(app.presenter.as_ref().unwrap().scroll_of(pager).1, 400.);
 }

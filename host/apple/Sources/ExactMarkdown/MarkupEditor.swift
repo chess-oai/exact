@@ -97,6 +97,8 @@ final class MarkupEditor: NSObject, MarkdownEditing {
         var paragraphDirs = ""
         /// The field's own direction is right to left: a line without a word takes it.
         var rtl = false
+        /// Text alignment for plain-atom fields (natural for Markdown).
+        var alignment: NSTextAlignment = .natural
         /// The field's node, whose app an atom's icon is read from.
         weak var node: NodeView?
     }
@@ -104,6 +106,7 @@ final class MarkupEditor: NSObject, MarkdownEditing {
     /// The attributes plain typing takes, whatever the caret sits beside.
     func baseAttributes(_ look: Look) -> [NSAttributedString.Key: Any] {
         let paragraph = NSMutableParagraphStyle(), font = look.font(look.size, look.weight, look.family, look.italic)
+        paragraph.alignment = look.alignment
         paragraph.setLineHeight(look.lineHeight, font: font, scale: look.lineScale)
         let tabInterval = TextEngine.tabInterval(font as CTFont, letterSpacing: look.letterSpacing)
         if tabInterval > 0 {
@@ -628,10 +631,10 @@ extension MarkupEditor.Look {
     struct Key: Equatable {
         let size: CGFloat, weight: Int, family: Int, italic: Bool, lineHeight: CGFloat?, letterSpacing: CGFloat
         let ink: PlatformColor, accent: PlatformColor, lineScale: CGFloat, secondaryOpacity: CGFloat
-        let atoms: MarkdownAtoms, paragraphDirs: String, rtl: Bool, node: ObjectIdentifier?, base: NSDictionary
+        let atoms: MarkdownAtoms, paragraphDirs: String, rtl: Bool, alignment: NSTextAlignment, node: ObjectIdentifier?, base: NSDictionary
     }
     func key(base: [NSAttributedString.Key: Any]) -> Key {
         Key(size: size, weight: weight, family: family, italic: italic, lineHeight: lineHeight, letterSpacing: letterSpacing, ink: ink, accent: accent, lineScale: lineScale,
-            secondaryOpacity: secondaryOpacity, atoms: atoms, paragraphDirs: paragraphDirs, rtl: rtl, node: node.map(ObjectIdentifier.init), base: base as NSDictionary)
+            secondaryOpacity: secondaryOpacity, atoms: atoms, paragraphDirs: paragraphDirs, rtl: rtl, alignment: alignment, node: node.map(ObjectIdentifier.init), base: base as NSDictionary)
     }
 }

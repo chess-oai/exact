@@ -3,6 +3,7 @@ import {test, expect} from 'bun:test';
 import {mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {inventory, snapshot, validateSnapshot, validateProof, reusableLeg, digest, writeJSON} from './proof-snapshot.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 test('snapshots isolate edits; continuation names changed inputs and corrupt receipts', () => {
   mkdirSync(resolve(import.meta.dir, '../target'), {recursive:true});

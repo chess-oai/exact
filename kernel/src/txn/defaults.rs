@@ -117,6 +117,33 @@ pub(super) fn changed(
         crate::segmented::detached_keyed(arena, layout, slot);
     }
     let after = arena.default_context(slot);
+    apply_changed(arena, layout, slot, before, after, touched, receipt);
+}
+
+pub(super) fn changed_with_after(
+    arena: &mut NodeArena,
+    layout: &mut dyn LayoutMirror,
+    slot: u32,
+    before: DefaultContext,
+    after: DefaultContext,
+    touched: &mut Vec<NodeKey>,
+    receipt: &mut CommitReceipt,
+) {
+    if arena.parent(slot).is_none() && !arena.is_root(slot) {
+        crate::segmented::detached_keyed(arena, layout, slot);
+    }
+    apply_changed(arena, layout, slot, before, after, touched, receipt);
+}
+
+fn apply_changed(
+    arena: &mut NodeArena,
+    layout: &mut dyn LayoutMirror,
+    slot: u32,
+    before: DefaultContext,
+    after: DefaultContext,
+    touched: &mut Vec<NodeKey>,
+    receipt: &mut CommitReceipt,
+) {
     // Whether a symbol image draws in its colour (LLP 1121 stage 9 B) can
     // change with the colour equal: its images are sent again.
     if before.ink_said != after.ink_said {

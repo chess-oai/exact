@@ -122,7 +122,7 @@ final class PortalMoveTests: XCTestCase {
         XCTAssertTrue(shown(p, in: 2))
         let button = try XCTUnwrap(p.views[6])
         var heard: [String] = []
-        p.onFocusEvent = { at, kind, _, _ in heard.append("\(at):\(kind)") }
+        p.onFocusEvent = { at, kind, _, _, _ in heard.append("\(at):\(kind)") }
         p.focus(6)
         XCTAssertEqual(heard, ["7:focusin"], "focusin reaches the declaration parent, not the card")
         XCTAssertTrue(p.buttonPressListener(above: button) === p.views[7], "a click above the button runs the declaration's press")
@@ -165,7 +165,7 @@ final class PortalMoveTests: XCTestCase {
         var heard: [String] = []
         p.onFocus = { heard.append("\($0):focus") }
         p.onBlur = { heard.append("\($0):blur") }
-        p.onFocusEvent = { at, kind, _, _ in heard.append("\(at):\(kind)") }
+        p.onFocusEvent = { at, kind, _, _, _ in heard.append("\(at):\(kind)") }
         for (destination, source) in [(3, 2), (2, 3)] as [(UInt32, UInt32)] {
             p.apply(wireBatch([["op": "children", "id": destination, "ids": [4]], ["op": "children", "id": source, "ids": []]]))
             waitForMainQueue()

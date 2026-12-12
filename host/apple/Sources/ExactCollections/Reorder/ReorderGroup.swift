@@ -101,9 +101,10 @@ extension NodeView {
         #elseif os(iOS)
         if let list = presenter?.groupedLists?.reorderList(for: self) { return (list, "") }
         #endif
-        guard !(props["reorderFor"] ?? "").isEmpty, let presenter,
+        guard let target = props["reorderFor"], !target.isEmpty, let presenter,
               let list = presenter.collections.owningCollection(id),
-              let group = presenter.views[list]?.props["reorderGroup"], !group.isEmpty else { return nil }
+              let listView = presenter.views[list], listView.props["id"] == target,
+              let group = listView.props["reorderGroup"], !group.isEmpty else { return nil }
         return (list, group)
     }
     /// A grouped grip with no `press`, `key`, `pan` or `pointerdown` of its

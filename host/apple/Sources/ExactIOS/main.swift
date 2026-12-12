@@ -87,7 +87,7 @@ final class Adapter: ExactSessionDelegate {
         case "focus": session.log("focus window: unsupported: an iOS app is in front or not running")
         // A scene's full screen and opacity are the system's (LLP 1069.010).
         case "setBounds", "setAspectRatio", "setWindowAlwaysOnTop", "setWindowIgnoreMouseEvents": session.log("\(name) refused: supported on macOS only")
-        case "exitFullscreen", "setWindowOpacity": session.log("\(name): unsupported: iOS has no window an app fades or takes out of full screen")
+        case "requestFullscreen", "exitFullscreen", "setWindowOpacity": session.log("\(name): unsupported: iOS has no window an app fades or takes into or out of full screen")
         // An app cannot put its own scene away and keep running (LLP 1133.025 D4).
         case "hideWindow": session.log("hideWindow: unsupported: iOS has no window an app hides")
         default: FileHandle.standardError.write(Data("exact: unknown command \(name)\n".utf8))
@@ -164,6 +164,13 @@ final class Controller: UIViewController {
     // tvOS has no pointer lock, nor a status bar.
     #if !os(tvOS)
     override var prefersPointerLocked: Bool { ExactPointerLock.preferred }
+    // Let UIKit follow the selected tab and visible route through the app’s root controller (LLP 1123 D4)
+    @available(iOS 27.1, *)
+    override var childForPreferredVerticalBarBehavior: UIViewController? {
+        guard let navigation = session?.presenter.navigation else { return nil }
+        let owner = navigation.primaryOwner ?? navigation.bootHolder
+        return owner?.parent === self ? owner : nil
+    }
     /// The style and hiding the app declared (LLP 1105 D6); `onStatusBarStyle` says when.
     override var preferredStatusBarStyle: UIStatusBarStyle { exactView.statusBarStyle }
     override var prefersStatusBarHidden: Bool { exactView.systemBarsHidden }
@@ -216,6 +223,12 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
             planRefusal = ExactDevelopmentPlan(path).installInitial(on: exact)
         }
         session = exact.makeSession(delegate: adapter, label: "main")
+        // Supply a bare EXACT_PLAN before pre-scene wakes can boot the session.
+        if let path = environment["EXACT_PLAN"], !ExactDevelopmentPlan(path).hasModule,
+           let bytes = FileManager.default.contents(atPath: path) {
+            session.launchPlan = bytes
+            planRefusal = nil
+        }
         // Before any scene connects: the delegate methods of the host events this build takes (LLP 1133.001.000 D2).
         ExactComposition.installHostEvents(on: exact, applicationDelegate: nil, sceneDelegate: SceneDelegate.self)
         #if !os(tvOS)
@@ -379,7 +392,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         // view boots it at its first layout with the scene's geometry, as it
         // boots the baked one (one with its module was installed as the launch
         // generation instead).
-        if !ExactIOS.session.booted, let path = environment["EXACT_PLAN"] ?? devPlanPath, !ExactDevelopmentPlan(path).hasModule, let bytes = FileManager.default.contents(atPath: path) {
+        if !ExactIOS.session.booted, ExactIOS.session.launchPlan == nil, let path = environment["EXACT_PLAN"] ?? devPlanPath, !ExactDevelopmentPlan(path).hasModule, let bytes = FileManager.default.contents(atPath: path) {
             ExactIOS.session.launchPlan = bytes
             planRefusal = nil
         }

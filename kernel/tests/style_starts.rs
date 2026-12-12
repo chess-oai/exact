@@ -596,8 +596,13 @@ fn each_style_read_answers_as_the_cascade_in_every_column() {
                 lone(&menu, StyleId::PaddingTop),
                 lone(&tag, StyleId::OverflowX),
             ),
-            (neutral, neutral, column == Column::Mac, neutral),
-            "{column:?}: a segmented control, a raised popover and a dialog where the arena holds one kind of candidate prop, and a menu whose popover is the Mac's"
+            (
+                neutral,
+                neutral,
+                column == Column::Mac,
+                neutral || column == Column::Material
+            ),
+            "{column:?}: a segmented control, a raised popover and a dialog where the arena holds one kind of candidate prop, and a menu whose popover is the Mac's (Material also styles a plain dialog)"
         );
         for (k, last) in [
             (&k, LAST),

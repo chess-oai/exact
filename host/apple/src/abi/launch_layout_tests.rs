@@ -236,3 +236,46 @@ fn a_reload_lays_out_at_the_latest_display_scale() {
     boots(&mut bridge, &plan);
     assert_eq!(scale(&bridge), Some(3.0));
 }
+
+#[test]
+fn prepared_candidate_refuses_stale_pane_size_after_live_resize() {
+    let plan = contract::compile(REM).unwrap().encode();
+    let mut bridge = Bridge::<NoData>::new();
+    boots(&mut bridge, &plan);
+    assert_eq!(bridge.host.as_ref().unwrap().viewport(), (390.0, 844.0));
+
+    let prepare = |bridge: &mut Bridge<NoData>, w: f32, h: f32| {
+        bridge.input_write(&plan);
+        bridge.prepare_plan(plan.len(), NoData, Hooks::none(), w, h);
+        assert!(bridge.prepared.is_some());
+    };
+
+    // Candidate prepared at 390x844 becomes stale once the live pane resizes to 600x844.
+    prepare(&mut bridge, 390.0, 844.0);
+    let _ = bridge.resize(600.0, 844.0);
+    assert_eq!(bridge.host.as_ref().unwrap().viewport(), (600.0, 844.0));
+
+    let reply = bridge.check_prepared();
+    let batch: serde_json::Value =
+        serde_json::from_slice(bridge.output_bytes(reply as usize)).unwrap();
+    assert_eq!(batch["pending"], true, "{batch}");
+    assert!(bridge.prepared.is_none());
+    assert_eq!(bridge.host.as_ref().unwrap().viewport(), (600.0, 844.0));
+
+    prepare(&mut bridge, 390.0, 844.0);
+    let reply = bridge.commit_plan();
+    let batch: serde_json::Value =
+        serde_json::from_slice(bridge.output_bytes(reply as usize)).unwrap();
+    assert_eq!(batch["pending"], true, "{batch}");
+    assert!(bridge.prepared.is_none());
+    assert_eq!(bridge.host.as_ref().unwrap().viewport(), (600.0, 844.0));
+
+    // A candidate prepared at the current pane size commits cleanly.
+    prepare(&mut bridge, 600.0, 844.0);
+    let reply = bridge.commit_plan();
+    let batch: serde_json::Value =
+        serde_json::from_slice(bridge.output_bytes(reply as usize)).unwrap();
+    assert!(batch["pending"].is_null(), "{batch}");
+    assert!(batch["error"].is_null(), "{batch}");
+    assert_eq!(bridge.host.as_ref().unwrap().viewport(), (600.0, 844.0));
+}

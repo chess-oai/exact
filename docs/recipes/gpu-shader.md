@@ -50,7 +50,6 @@ Where a full-screen picture is soft, such as fog, write `renderScale=0.5` beside
 shader draws a quarter of the pixels and the host stretches the picture to the canvas, whose
 layout does not change. The value is above 0 and at most 1, the default. `u.resolution` and
 `devicePixelRatio` are then the smaller picture's, so `pixel.xy / u.resolution` still works.
-Linux and Windows still draw every pixel.
 
 A shader's canvas is opaque: the alpha it returns is ignored. For a soft or irregular edge
 over the page, write `alphaMode="premultiplied"` beside `src` (WebGPU's

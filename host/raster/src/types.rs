@@ -34,19 +34,6 @@ pub fn default_running_decodes() -> usize {
 /// Queued (waiting on the budget or not), running, and ready-but-untaken
 /// decodes; a delivered picture and a failed decode hold no place.
 pub const PENDING_JOBS: usize = 64;
-/// Extra pending places kept for reveal requests above [`PENDING_JOBS`],
-/// enforced apart from ordinary demand (LLP 1145 D6).
-pub const REVEAL_PENDING_JOBS: usize = 16;
-/// Maximum reveal wait time per frame, in milliseconds (LLP 1145 D6).
-pub const REVEAL_WAIT_LIMIT_MS: u64 = 4;
-/// Maximum `decoding="sync"` pictures waited for in one frame (LLP 1145 D6).
-pub const REVEAL_MAX_PICTURES: usize = 16;
-/// Maximum encoded bytes for a picture waited on by a reveal (LLP 1145 D6).
-pub const REVEAL_MAX_ENCODED_BYTES: u64 = 512 * 1024;
-/// Maximum natural pixels (1 MiPx) for a picture waited on by a reveal (LLP 1145 D6).
-pub const REVEAL_MAX_SOURCE_PIXELS: u64 = 1024 * 1024;
-/// Maximum aggregate output pixels (2 MiPx) waited for in one frame (LLP 1145 D6).
-pub const REVEAL_MAX_OUTPUT_PIXELS: u64 = 2 * 1024 * 1024;
 /// Live subscriptions plus detached cache entries pinned by external leases.
 pub const SUBSCRIPTIONS: usize = 1024;
 pub const COLD_ENTRIES: usize = 256;

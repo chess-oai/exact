@@ -20,9 +20,9 @@ test('a request of several megabytes, and text beyond ASCII, reach later(request
 
 test('a refused page module can load on the next request', async () => {
   const before = globalThis.exact.pageNative;
-  let attempts = 0;
+  let attempts = 0, received;
   globalThis.exact.pageNative = () => ++attempts === 1 ? Promise.reject(new TypeError('network'))
-    : Promise.resolve({ later: async () => JSON.stringify({ ok: true }) });
+    : Promise.resolve({ later: async body => { received = body; return JSON.stringify({ ok: true }); } });
   try {
     const { pageModule } = await import(resolve(dir, 'native.js') + '?retry');
     const options = { changed() {}, agent: false, now: () => 0 };
@@ -31,6 +31,7 @@ test('a refused page module can load on the next request', async () => {
     expect(attempts).toBe(1);
     const page = await pageModule(options);
     expect(await page.later({})).toEqual({ ok: true });
+    expect(received).toBe('{}');
     await pageModule(options);
     expect(attempts).toBe(2);
   } finally { globalThis.exact.pageNative = before; }

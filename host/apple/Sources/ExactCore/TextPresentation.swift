@@ -7,17 +7,19 @@ package protocol TextPresentation: AnyObject {
     func checkpoint() -> () -> Void
     func controlFont(_ engine: TextEngine, size: CGFloat, weight: Int, family: Int, italic: Bool) -> PlatformFont?
     func measure(_ engine: TextEngine, _ request: ExactMeasureRequest) -> ExactMetrics?
-    /// Markdown source as display runs, its inline atoms by the node's
-    /// `atoms` and `atomFaces` JSON (LLP 1045.000; empty for none), in a
-    /// paragraph `rtl` says runs right to left.
-    func markdown(_ engine: TextEngine, source: Run, lineHeightRatio: Double?, atoms: String, faces: String, rtl: Bool) -> [Run]?
+    /// Markdown or plain-atom source as display runs, its inline atoms by the
+    /// node's `atoms` and `atomFaces` JSON (LLP 1045.000; empty for none), in a
+    /// paragraph `rtl` says runs right to left. `plain`: literal source without
+    /// Markdown parsing.
+    func markdown(_ engine: TextEngine, source: Run, lineHeightRatio: Double?, atoms: String, faces: String, rtl: Bool, plain: Bool) -> [Run]?
     /// Resolve inline pictures after the paragraph has its fitted font sizes.
     func resolveRuns(_ engine: TextEngine, runs: [Run]) -> [Run]
-    /// A Markdown text area's value as its editor lays it out: syntax outside
-    /// the blocks the field's selection touches (and all syntax when unfocused)
-    /// hidden, a link's destination hidden, each atom its pill (no wider than
-    /// `width`, when the offer has one); nil where the reader's runs stand in.
-    func editorMarkdown(_ engine: TextEngine, request: ExactMeasureRequest, source: Run, atoms: String, faces: String, rtl: Bool, width: CGFloat?) -> [Run]?
+    /// A Markdown or plain-atom text area's value as its editor lays it out:
+    /// syntax outside the blocks the field's selection touches (and all syntax
+    /// when unfocused) hidden, a link's destination hidden, each atom its pill
+    /// (no wider than `width`, when the offer has one); nil where the reader's
+    /// runs stand in.
+    func editorMarkdown(_ engine: TextEngine, request: ExactMeasureRequest, source: Run, atoms: String, faces: String, rtl: Bool, plain: Bool, width: CGFloat?) -> [Run]?
     /// A run's paint attributes; `scale` is the engine's `lineScale`, which
     /// an inline background's content area rounds to.
     func attributes(_ run: Run, color: [Double], scale: CGFloat, attributes: inout [NSAttributedString.Key: Any])
@@ -37,7 +39,10 @@ package extension NSAttributedString.Key {
 extension TextPresentation {
     package func finish(_ string: NSMutableAttributedString, empties: [EmptyRun]) {}
     package func resolveRuns(_ engine: TextEngine, runs: [Run]) -> [Run] { runs }
-    package func editorMarkdown(_ engine: TextEngine, request: ExactMeasureRequest, source: Run, atoms: String, faces: String, rtl: Bool, width: CGFloat?) -> [Run]? { nil }
+    package func markdown(_ engine: TextEngine, source: Run, lineHeightRatio: Double?, atoms: String, faces: String, rtl: Bool) -> [Run]? {
+        markdown(engine, source: source, lineHeightRatio: lineHeightRatio, atoms: atoms, faces: faces, rtl: rtl, plain: false)
+    }
+    package func editorMarkdown(_ engine: TextEngine, request: ExactMeasureRequest, source: Run, atoms: String, faces: String, rtl: Bool, plain: Bool, width: CGFloat?) -> [Run]? { nil }
 }
 
 extension ExactMeasureRequest {

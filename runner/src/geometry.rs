@@ -43,6 +43,9 @@ mod placement_tests;
 mod scrollport_bar_tests;
 #[cfg(test)]
 mod top_layer_tests;
+mod zoom;
+#[cfg(test)]
+mod zoom_fixed_tests;
 pub(crate) use intersection::{block_clip, intersection, Root as IntersectionRoot};
 pub use links::{GeometryLinks, PageBox, PageBoxRead, PageSpace, KERNEL};
 use modal::{behind_modal, modal_dialog, modal_live};
@@ -173,6 +176,7 @@ struct PlacedBlock {
 pub struct Scrolled {
     page: (f64, f64),
     boxes: Vec<(NodeKey, f64, f64)>,
+    zooms: Vec<(NodeKey, f64)>,
     top_layer: Vec<TopLayerBox>,
     /// The index in `top_layer` of the frontmost modal presentation's
     /// first box, as its host reports it.
@@ -223,6 +227,38 @@ impl Scrolled {
             .iter()
             .find(|(k, ..)| *k == key)
             .map_or((0.0, 0.0), |(_, l, t)| (*l, *t))
+    }
+
+    /// Note or clear a zoomable scroller's settled zoom factor. Hosts that do
+    /// not supply zoom leave the map absent and keep the unzoomed mapping.
+    pub fn note_zoom(&mut self, kernel: &Kernel, view: ViewId, zoom: Option<f64>) {
+        let arena = kernel.arena();
+        self.zooms.retain(|(key, _)| arena.resolve(*key).is_some());
+        let Some(key) = arena.key_of(view) else {
+            return;
+        };
+        self.zooms.retain(|(k, _)| *k != key);
+        if let Some(z) = zoom.filter(|z| z.is_finite() && *z > 0.0) {
+            self.zooms.push((key, z));
+        }
+    }
+
+    /// Replace all noted scroller zooms with the live set reported by the host.
+    pub fn set_zooms(&mut self, kernel: &Kernel, zooms: &[(ViewId, f64)]) {
+        let arena = kernel.arena();
+        self.zooms = zooms
+            .iter()
+            .filter_map(|&(view, z)| {
+                (z.is_finite() && z > 0.0)
+                    .then(|| arena.key_of(view).map(|key| (key, z)))
+                    .flatten()
+            })
+            .collect();
+    }
+
+    /// One scroller's noted zoom factor, or `None` when unnoted.
+    pub(super) fn zoom(&self, key: NodeKey) -> Option<f64> {
+        self.zooms.iter().find(|(k, _)| *k == key).map(|(_, z)| *z)
     }
 
     /// The top-layer nodes the native presenter currently shows.
@@ -574,6 +610,12 @@ pub(crate) enum Shown {
     Viewport(Affine),
 }
 
+pub(super) fn fixed_cb(kernel: &Kernel, slot: u32) -> Option<exact_kernel::FixedContainingBlock> {
+    kernel
+        .node_by_key(kernel.arena().key(slot))?
+        .fixed_containing_block()
+}
+
 pub(crate) fn shown_in(kernel: &Kernel, scrolled: &Scrolled, slot: u32, frame: Frame) -> Shown {
     let frame = native_frame(kernel, scrolled, slot).unwrap_or(frame);
     let arena = kernel.arena();
@@ -598,16 +640,54 @@ pub(crate) fn shown_in(kernel: &Kernel, scrolled: &Scrolled, slot: u32, frame: F
     if let Some((within, placed)) = scrolled.placement(kernel, slot, frame) {
         return Shown::Parent(within, placed);
     }
+    if let Some(cb) = fixed_cb(kernel, slot) {
+        return match cb {
+            exact_kernel::FixedContainingBlock::Viewport => Shown::Viewport(at),
+            exact_kernel::FixedContainingBlock::Block(cb_id) => {
+                let Some(cb_slot) = arena.slot_of(cb_id) else {
+                    return Shown::Viewport(at);
+                };
+                let up = arena.frame(cb_slot);
+                let offset = scrolled
+                    .placed_block(kernel, cb_slot)
+                    .filter(|(entry, _)| !entry.clip_only)
+                    .and_then(|(entry, _)| entry.offset)
+                    .unwrap_or([0.0; 2]);
+                let to = shift(
+                    f64::from(frame.x) - f64::from(up.x) + offset[0],
+                    f64::from(frame.y) - f64::from(up.y) + offset[1],
+                );
+                Shown::Parent(cb_slot, to)
+            }
+            exact_kernel::FixedContainingBlock::Ancestor(cb_id) => {
+                let Some(cb_slot) = arena.slot_of(cb_id) else {
+                    return Shown::Viewport(at);
+                };
+                let up = arena.frame(cb_slot);
+                let (left, top) = scrolled.offset(arena.key(cb_slot));
+                let to = shift(
+                    f64::from(frame.x) - f64::from(up.x) - left,
+                    f64::from(frame.y) - f64::from(up.y) - top,
+                );
+                Shown::Parent(cb_slot, to)
+            }
+        };
+    }
     let up = arena.frame(parent);
+    let scroll = scrolled.offset(arena.key(parent));
     // A bar on its parent's scrollport stays in place as the content scrolls (LLP 1123 D12)
     let (left, top) = match arena.on_scrollport(slot) {
         true => (0.0, 0.0),
-        false => scrolled.offset(arena.key(parent)),
+        false => scroll,
     };
-    let to = shift(
+    let unzoomed = shift(
         f64::from(frame.x) - f64::from(up.x) - left,
         f64::from(frame.y) - f64::from(up.y) - top,
     );
+    let to = match zoom::children_map(kernel, scrolled, parent, up, scroll) {
+        Some(zoom) => mul(zoom, unzoomed),
+        None => unzoomed,
+    };
     Shown::Parent(parent, to)
 }
 
@@ -852,12 +932,15 @@ fn field_range_frame(
     start: f64,
     end: f64,
 ) -> GeometryAnswer {
-    // A text field, or a Markdown reader, whose atoms' pills answer
-    // (LLP 1045.000 D7).
+    // A textarea, a plain text input (`text`, `search`, `email`, `url`, `tel`),
+    // or a reader whose atom pills can answer (LLP 1045.000 D7, LLP 1114.007 D7).
     let field = kernel.node(view).is_some_and(|node| {
-        node.node_type == exact_kernel::NodeType::TextInput
+        (node.node_type == exact_kernel::NodeType::TextInput
+            && (node.props.str(PropId::SemanticTag) == Some("textarea")
+                || exact_kernel::control::is_plain_text_input_type(node.props)))
             || (node.node_type == exact_kernel::NodeType::Text
-                && node.props.str(exact_kernel::PropId::Markup) == Some("markdown"))
+                && (node.props.str(exact_kernel::PropId::Markup) == Some("markdown")
+                    || node.props.str(exact_kernel::PropId::Atoms).is_some()))
     });
     let Some((start, end)) = range_offsets(start, end).filter(|_| field) else {
         return GeometryAnswer::UNAVAILABLE;
@@ -1049,11 +1132,28 @@ fn kernel_hits(
                 .take_while(|&p| p != holder),
         );
     }
-    let ranks: std::collections::HashMap<ViewId, i64> = kernel
-        .paint_order()
-        .into_iter()
-        .map(|(view, placed)| (view, placed.rank))
-        .collect();
+    let mut ranks = std::collections::HashMap::new();
+    for (view, placed) in kernel.paint_order() {
+        ranks.insert(view, placed.rank);
+        if let Some(slot) = arena.slot_of(view) {
+            if let Some(cb) = fixed_cb(kernel, slot) {
+                let (stop, include_stop) = match cb {
+                    exact_kernel::FixedContainingBlock::Viewport => (None, false),
+                    exact_kernel::FixedContainingBlock::Block(id) => (arena.slot_of(id), true),
+                    exact_kernel::FixedContainingBlock::Ancestor(id) => (arena.slot_of(id), false),
+                };
+                escapes.extend(
+                    std::iter::successors(arena.parent(slot), |&p| arena.parent(p))
+                        .take_while(|&p| Some(p) != stop),
+                );
+                if include_stop {
+                    if let Some(cb_slot) = stop {
+                        escapes.insert(cb_slot);
+                    }
+                }
+            }
+        }
+    }
     let walk = Point {
         kernel,
         scrolled,
@@ -1179,7 +1279,7 @@ impl Point<'_> {
         placed: Option<Affine>,
         inherited: (PointerEvents, Visibility),
         lifted: bool,
-        above: &mut Vec<(u32, Option<Affine>)>,
+        above: &mut Vec<(u32, Option<Affine>, Option<Affine>)>,
         hits: &mut Vec<ViewId>,
     ) {
         if placed.is_none() && !self.escapes.contains(&slot) {
@@ -1270,27 +1370,38 @@ impl Point<'_> {
         }
         let clipped = (x_clips || y_clips) && !inside(clip);
         if ((!clipped && !singular) || self.escapes.contains(&slot)) && native.is_none() {
-            above.push((slot, m.filter(|_| !clipped && !singular)));
+            above.push((
+                slot,
+                m.filter(|_| !singular),
+                m.filter(|_| !clipped && !singular),
+            ));
             for child in hit_order::hit_order(self.kernel, &self.ranks, slot) {
-                // Where the child is shown, in this box or the one above that
-                // holds it; a top-layer child is tested in the top layer instead
-                let Shown::Parent(holder, local) =
-                    shown_in(self.kernel, self.scrolled, child, arena.frame(child))
-                else {
+                if self.scrolled.is_open(arena.key(child)) {
                     continue;
-                };
-                let Some(&(_, from)) = above.iter().rev().find(|(s, _)| *s == holder) else {
-                    continue;
-                };
+                }
+                let child_placed =
+                    match shown_in(self.kernel, self.scrolled, child, arena.frame(child)) {
+                        Shown::Viewport(to) => Some(to),
+                        Shown::Parent(holder, local) => {
+                            let block_fixed = matches!(
+                                fixed_cb(self.kernel, child),
+                                Some(exact_kernel::FixedContainingBlock::Block(_))
+                            );
+                            let Some(&(_, before_overflow, after_overflow)) =
+                                above.iter().rev().find(|(s, ..)| *s == holder)
+                            else {
+                                continue;
+                            };
+                            let from = if block_fixed {
+                                before_overflow
+                            } else {
+                                after_overflow
+                            };
+                            from.map(|from| mul(from, local))
+                        }
+                    };
                 let inherited = (pointer, visibility);
-                self.hits(
-                    child,
-                    from.map(|from| mul(from, local)),
-                    inherited,
-                    false,
-                    above,
-                    hits,
-                );
+                self.hits(child, child_placed, inherited, false, above, hits);
                 if self.first_only && !hits.is_empty() {
                     above.pop();
                     return;
@@ -1333,7 +1444,7 @@ fn measure_ahead(
 ) -> Measured {
     let mut answers: Measured = Vec::new();
     let mut literal = None;
-    for instruction in crate::vm::instructions(plan.read_code(code).0).map_while(Result::ok) {
+    for instruction in crate::vm::transitive_instructions(plan, code).map_while(Result::ok) {
         match instruction.op {
             Opcode::Str => literal = Some(instruction.args[0] as u32),
             Opcode::Call

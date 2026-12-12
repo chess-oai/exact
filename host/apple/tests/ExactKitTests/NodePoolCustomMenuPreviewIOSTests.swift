@@ -687,7 +687,7 @@ extension NodePoolIOSTests {
             XCTAssertTrue(replaced, "dismissing editor popover committed its field and replaced row 10 (viaBar=\(viaBar))")
             let details20 = try XCTUnwrap(p.views[26])
             XCTAssertTrue(details20 === details10, "row 20 reused row 10's parked details view (viaBar=\(viaBar))")
-            XCTAssertNil(p.menus.agentOpen["details"], "row 20's details must not open after row 10 was replaced (viaBar=\(viaBar))")
+            XCTAssertFalse(p.menus.agentOpen.values.contains { $0.name == "details" }, "row 20's details must not open after row 10 was replaced (viaBar=\(viaBar))")
             XCTAssertFalse(p.menus.isOpen(details20))
             XCTAssertTrue(details20.isHidden)
             waitForMainQueue()
@@ -702,7 +702,7 @@ extension NodePoolIOSTests {
             } else {
                 p.menus.action("showPopover", ["details"])
             }
-            XCTAssertTrue(p.menus.agentOpen["details"]?.popover === details20)
+            XCTAssertTrue(p.menus.agentOpen[details20.id]?.popover === details20)
             XCTAssertTrue(p.menus.isOpen(details20))
         }
 
@@ -789,7 +789,11 @@ extension NodePoolIOSTests {
         let sheets = try XCTUnwrap(p.dialogHost as? DialogSheets)
         XCTAssertTrue(sheets.show(dialog10, from: nil, over: host))
         let sheet10 = try XCTUnwrap(host.presentedViewController as? DialogSheetController)
-        XCTAssertTrue(sheets.closeRequest(sheet10))
+        let presentation10 = try XCTUnwrap(sheet10.presentationController)
+        // Interactive swipe dismissal runs `ended(cancelled: true)` after returning `dialog10` to row 10.
+        host.dismiss(animated: false)
+        sheets.presentationControllerDidDismiss(presentation10)
+        waitForMainQueue()
         XCTAssertEqual(cancelEvents, [16], "row 10's dialog receives its cancel event")
         XCTAssertEqual(p.pool.parks, 1, "row 10 parks during its cancel handler")
         XCTAssertEqual(p.pool.takes, 1)
@@ -865,7 +869,8 @@ extension NodePoolIOSTests {
             let pop10 = try XCTUnwrap(p.views[16])
             let preview10 = try XCTUnwrap(p.views[17])
             let ix = try XCTUnwrap(source.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
-            _ = try XCTUnwrap(p.menus.context.contextMenuInteraction(ix, configurationForMenuAtLocation: .zero))
+            let config = try XCTUnwrap(p.menus.context.contextMenuInteraction(ix, configurationForMenuAtLocation: .zero))
+            defer { withExtendedLifetime(config) {} }
             let owner = try XCTUnwrap(p.menus.context.open)
 
             let replace = wireBatch([collections([(20, 20)])] + destroy(Array(10...17))
@@ -889,7 +894,8 @@ extension NodePoolIOSTests {
                 p.menus.context.reset()
                 p.menus.context.sync()
                 let freshIx = try XCTUnwrap(source.interactions.compactMap { $0 as? UIContextMenuInteraction }.first)
-                _ = try XCTUnwrap(p.menus.context.contextMenuInteraction(freshIx, configurationForMenuAtLocation: .zero))
+                let freshConfig = try XCTUnwrap(p.menus.context.contextMenuInteraction(freshIx, configurationForMenuAtLocation: .zero))
+                defer { withExtendedLifetime(freshConfig) {} }
                 let freshOwner = try XCTUnwrap(p.menus.context.open)
                 let shown = try XCTUnwrap(p.menus.context.lift(freshOwner))
                 XCTAssertTrue(preview20.superview === shown.view)
@@ -935,7 +941,7 @@ extension NodePoolIOSTests {
         // Custom button activation opens the inert popover.
         p.menus.invoke(customButton)
         XCTAssertTrue(p.menus.isOpen(status), "enabled custom button must open inert content popover")
-        XCTAssertTrue(p.menus.agentOpen["status"]?.popover === status)
+        XCTAssertTrue(p.menus.agentOpen[status.id]?.popover === status)
         XCTAssertFalse(status.isHidden)
         waitForMainQueue()
         XCTAssertEqual(toggleEvents, ["20:closed,open"])
@@ -955,7 +961,7 @@ extension NodePoolIOSTests {
         XCTAssertEqual(toggleEvents, ["20:closed,open"])
 
         // Programmatic `showPopover` still keeps its pre-existing inert refusal.
-        p.menus.drop("status")
+        p.menus.drop(status.id)
         waitForMainQueue()
         p.menus.action("showPopover", ["status"])
         XCTAssertFalse(p.menus.isOpen(status), "showPopover preserves pre-existing inert guard")

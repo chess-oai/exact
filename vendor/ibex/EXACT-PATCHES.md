@@ -1562,3 +1562,13 @@ pragmas never enter the statement cache.
 and `tests::noop_ddl_whitespace_variants_and_nul_bytes_stay_accurate` cover
 empty/comment/multi-statement rejection, no-op DDL, trimmed cache keys, NUL
 rejection, cache eviction, and authorizer enforcement. Replay on a refresh.
+
+## Local patch 64, Hermes release downloads come from `expo/ibex2`
+
+`crates/hermes-lean-sys/build_support.rs` sets `DEFAULT_RELEASE_BASE_URL` to
+`https://github.com/expo/ibex2/releases/download`. The `hermes-vanilla-*`
+releases live in `expo/ibex2`; upstream still names `expo/ibex`, which is now a
+different repository whose releases do not include them, so the download returns
+404. The pinned digests in `PINNED_BUNDLES` are unchanged, so the installer
+accepts the same archives. `HERMES_LEAN_SYS_MIRROR` still overrides the base.
+Replay on a refresh until upstream names `expo/ibex2`.

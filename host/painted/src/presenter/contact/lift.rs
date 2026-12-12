@@ -1,5 +1,15 @@
 use super::*;
 
+impl Contact {
+    pub(super) fn is_plain_tap(&self) -> bool {
+        !self.group && self.hold.is_none() && !self.panning && !self.press_cancelled
+    }
+
+    pub(super) fn is_canvas(&self) -> bool {
+        self.canvas.is_some()
+    }
+}
+
 impl<D: DataSource> Presenter<D> {
     /// A press at its lift at (`x`, `y`): the control its feedback showed,
     /// the activation chosen at its down, or what it went down on. A finger

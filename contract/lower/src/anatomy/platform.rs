@@ -337,13 +337,27 @@ fn callee<'c>(c: &'c Component, e: &'c Expr, k: usize, depth: usize) -> Option<(
     }
 }
 
+/// A component of any package (whether or not that package ships a design),
+/// with its package name and its index in [`Reach::members`] when it is a
+/// library package's.
+struct PackageComponent<'f> {
+    component: &'f Component,
+    package: &'f str,
+    member: Option<usize>,
+}
+
 /// A file's library components, each with its package, and what decides
 /// which `slot` lines reach them.
 struct Reach<'f> {
     members: Vec<(&'f Component, &'f str)>,
-    /// Whether the app may write each member in a fill: one its package
-    /// exports (LLP 1139 D0), or one a component outside its package writes
-    /// (an `exports` subpath reaches it).
+    /// Every package component in the file, so supplier walks cross packages
+    /// that ship no design.
+    packages: Vec<PackageComponent<'f>>,
+    /// Index in `packages` for each entry in `members`.
+    member_pkg: Vec<usize>,
+    /// Whether the app may write each entry of `packages` in a fill: one its
+    /// package exports (LLP 1139 D0), or one a component outside its package
+    /// writes (an `exports` subpath reaches it).
     writable: Vec<bool>,
     /// The components whose views never render a use's fill.
     discarded: BTreeSet<String>,
@@ -355,10 +369,33 @@ struct Reach<'f> {
 impl<'f> Reach<'f> {
     fn new(file: &'f File, types: Option<&'f Types>) -> Self {
         let members = super::members(file);
+        let mut packages = Vec::new();
+        let mut member_pkg = vec![0; members.len()];
+        for c in &file.components {
+            if let Some(mi) = members.iter().position(|(m, _)| std::ptr::eq(*m, c)) {
+                member_pkg[mi] = packages.len();
+                packages.push(PackageComponent {
+                    component: c,
+                    package: members[mi].1,
+                    member: Some(mi),
+                });
+            } else if let Some(package) = c.params.package.as_deref() {
+                packages.push(PackageComponent {
+                    component: c,
+                    package,
+                    member: None,
+                });
+            }
+        }
         // Only a `slot` line reaches a part the app writes, so with none
         // nothing walks the views.
-        let slots = members.iter().any(|(c, _)| !c.exposes.is_empty());
-        let package = |name: &str| members.iter().find(|(c, _)| c.name == name).map(|p| p.1);
+        let slots = packages.iter().any(|p| !p.component.exposes.is_empty());
+        let package = |name: &str| {
+            packages
+                .iter()
+                .find(|p| p.component.name == name)
+                .map(|p| p.package)
+        };
         let written: Vec<(&str, Option<&str>)> = (file.components.iter().filter(|_| slots))
             .flat_map(|c| {
                 let by = package(&c.name);
@@ -367,11 +404,12 @@ impl<'f> Reach<'f> {
                     .map(move |(used, _)| (used, by))
             })
             .collect();
-        let writable = (members.iter())
-            .map(|(c, theirs)| {
+        let writable = (packages.iter())
+            .map(|p| {
+                let c = p.component;
                 let exported = c.params.identity.as_ref();
                 exported.is_some_and(|id| file.library.contains(id))
-                    || (written.iter()).any(|(used, by)| *used == c.name && *by != Some(*theirs))
+                    || (written.iter()).any(|(used, by)| *used == c.name && *by != Some(p.package))
             })
             .collect();
         let discarded = if members.is_empty() {
@@ -382,6 +420,8 @@ impl<'f> Reach<'f> {
         let typed = types.map(|t| (file, t));
         Reach {
             members,
+            packages,
+            member_pkg,
             writable,
             discarded,
             typed,
@@ -411,51 +451,69 @@ impl<'f> Reach<'f> {
         };
         (part.injects.iter().enumerate())
             .map(|(j, p)| {
-                let mut lines = self.supplying(i, &p.name, &mut Vec::new());
+                let mut lines = self.supplying(self.member_pkg[i], &p.name, &mut Vec::new());
                 lines.retain(|s| self.members[s.at].1 == package && (!s.slot || fits(s, j)));
                 lines
             })
             .collect()
     }
 
-    /// Each line that may supply inject `name` of member `i`, of any
-    /// package: its nearest supplier on each path a use of it takes (LLP
-    /// 1006 §2). A use in the fill of a member whose `slot` lists `name`
+    /// Each line that may supply inject `name` of package component `pkg`, of
+    /// any package: its nearest supplier on each path a use of it takes (LLP
+    /// 1006 §2). A use in the fill of a component whose `slot` lists `name`
     /// reads the innermost such line; any other use reads its writer's
     /// `provide` line, or what supplies its writer (`seen` ends a cycle).
-    /// The path passes through any library package's components, and skips
-    /// a use in a fill that is never rendered. The app may write a
-    /// `writable` member in the fill of a `writable` group, so that group's
-    /// line may supply it too.
-    fn supplying(&self, i: usize, name: &str, seen: &mut Vec<usize>) -> Vec<Supplier<'f>> {
-        if seen.contains(&i) {
+    /// The path passes through every package's components (including packages
+    /// without a design), and skips a use in a fill that is never rendered.
+    /// The app may write a `writable` component in the fill of a `writable`
+    /// group, so that group's line may supply it too.
+    fn supplying(&self, pkg: usize, name: &str, seen: &mut Vec<usize>) -> Vec<Supplier<'f>> {
+        if seen.contains(&pkg) {
             return Vec::new();
         }
-        seen.push(i);
-        let me = self.members[i].0;
-        // Each member whose `slot` lists `name`, with that line.
-        let line = |h: usize| self.members[h].0.exposes.iter().find(|b| b.name == name);
-        let listed: Vec<(usize, &Binding)> = (0..self.members.len())
+        seen.push(pkg);
+        let me = self.packages[pkg].component;
+        // Each package component whose `slot` lists `name`, with that line.
+        let line = |h: usize| {
+            self.packages[h]
+                .component
+                .exposes
+                .iter()
+                .find(|b| b.name == name)
+        };
+        let listed: Vec<(usize, &Binding)> = (0..self.packages.len())
             .filter_map(|h| Some((h, line(h)?)))
             .collect();
         let slot = true;
         let mut out: Vec<Supplier> = (listed.iter())
-            .filter(|&&(h, _)| self.writable[i] && self.writable[h])
-            .map(|&(at, line)| Supplier { at, line, slot })
+            .filter(|&&(h, _)| self.writable[pkg] && self.writable[h])
+            .filter_map(|&(h, line)| {
+                let at = self.packages[h].member?;
+                Some(Supplier { at, line, slot })
+            })
             .collect();
-        let group =
-            |used: &str| (listed.iter().copied()).find(|&(h, _)| self.members[h].0.name == used);
+        let group = |used: &str| {
+            (listed.iter().copied()).find(|&(h, _)| self.packages[h].component.name == used)
+        };
         let dead = |used: &str| self.discarded.contains(used);
-        for (j, &(p, _)) in self.members.iter().enumerate() {
-            let used = uses(&p.view, group, dead);
+        for (j, p) in self.packages.iter().enumerate() {
+            let used = uses(&p.component.view, group, dead);
             for (_, around) in used.into_iter().filter(|u| u.0 == me.name) {
-                match (around, p.provides.iter().find(|b| b.name == name)) {
-                    (Some((at, line)), _) => out.push(Supplier { at, line, slot }),
-                    (None, Some(line)) => out.push(Supplier {
-                        at: j,
-                        line,
-                        slot: false,
-                    }),
+                match (around, p.component.provides.iter().find(|b| b.name == name)) {
+                    (Some((h, line)), _) => {
+                        if let Some(at) = self.packages[h].member {
+                            out.push(Supplier { at, line, slot });
+                        }
+                    }
+                    (None, Some(line)) => {
+                        if let Some(at) = p.member {
+                            out.push(Supplier {
+                                at,
+                                line,
+                                slot: false,
+                            });
+                        }
+                    }
                     (None, None) => out.extend(self.supplying(j, name, seen)),
                 }
             }
@@ -781,9 +839,26 @@ impl Cx<'_, '_> {
                     otherwise,
                     ..
                 } => {
-                    self.expr(cond, &held);
-                    self.stmts(then, held.clone());
-                    self.stmts(otherwise, held.clone());
+                    let (mut cond, mut then, mut otherwise) =
+                        (cond, then.as_slice(), otherwise.as_slice());
+                    loop {
+                        self.expr(cond, &held);
+                        self.stmts(then, held.clone());
+                        if let [Stmt::If {
+                            cond: nc,
+                            then: nt,
+                            otherwise: no,
+                            ..
+                        }] = otherwise
+                        {
+                            cond = nc;
+                            then = nt.as_slice();
+                            otherwise = no.as_slice();
+                        } else {
+                            self.stmts(otherwise, held.clone());
+                            break;
+                        }
+                    }
                 }
                 Stmt::Match {
                     subject,

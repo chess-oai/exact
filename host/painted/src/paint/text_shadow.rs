@@ -46,13 +46,19 @@ impl Painter {
             })
     }
 
-    fn run_look(&self, kernel: &Kernel, run: &RunPaint, reveal: Option<ViewId>) -> RunLook {
+    fn run_look(
+        &self,
+        kernel: &Kernel,
+        presented: Option<&dyn Fn(ViewId) -> super::presented::Presented>,
+        run: &RunPaint,
+        reveal: Option<ViewId>,
+    ) -> RunLook {
         let Some(node) = kernel.node(run.source) else {
             return RunLook::default();
         };
         // A shadow or stroke is the run's own paint. `only` would
         // redraw a hidden run in the shadow colour if the look stayed.
-        if !super::paints(kernel, run.source, reveal) {
+        if !super::visibility::paints_opt(kernel, presented, run.source, reveal) {
             return RunLook::default();
         }
         // Each row where it is set: no whole style copied per run,
@@ -72,12 +78,13 @@ impl Painter {
     fn run_looks(
         &self,
         kernel: &Kernel,
+        presented: Option<&dyn Fn(ViewId) -> super::presented::Presented>,
         palette: &[RunPaint],
         reveal: Option<ViewId>,
     ) -> Vec<RunLook> {
         palette
             .iter()
-            .map(|run| self.run_look(kernel, run, reveal))
+            .map(|run| self.run_look(kernel, presented, run, reveal))
             .collect()
     }
 
@@ -96,13 +103,15 @@ impl Painter {
         reveal: Option<ViewId>,
         roll: Option<&(Roll, f64)>,
         range: std::ops::Range<usize>,
+        presented: Option<&dyn Fn(ViewId) -> super::presented::Presented>,
+        frame_dark: bool,
     ) {
         let ink = if !palette.is_empty()
             && range.start == 0
             && range.end == palette.len()
             && palette
                 .iter()
-                .all(|run| self.run_look(kernel, run, reveal) == RunLook::default())
+                .all(|run| self.run_look(kernel, presented, run, reveal) == RunLook::default())
         {
             let decorations = self.text_decorations(
                 kernel,
@@ -112,10 +121,24 @@ impl Painter {
                 range.clone(),
                 None,
                 None,
+                false,
+                presented,
+                frame_dark,
             );
             if decorations.is_empty() {
                 self.glyph_pass(paragraph, roll, palette, origin, ts, |p, text, ink, at| {
-                    p.text_clip(node, kernel, text, ink, at, rect, ts, reveal, range.clone());
+                    p.text_clip(
+                        node,
+                        kernel,
+                        presented,
+                        text,
+                        ink,
+                        at,
+                        rect,
+                        ts,
+                        reveal,
+                        range.clone(),
+                    );
                 });
                 self.glyph_pass(paragraph, roll, palette, origin, ts, |p, text, ink, at| {
                     p.fill_pass(text, ink, at, ts);
@@ -128,7 +151,15 @@ impl Painter {
                 decorations,
             }
         } else {
-            self.capture_text_ink(kernel, paragraph, palette, reveal, range.clone())
+            self.capture_text_ink(
+                kernel,
+                paragraph,
+                palette,
+                reveal,
+                range.clone(),
+                presented,
+                frame_dark,
+            )
         };
         let selected = range;
         // The box's background, clipped to the glyphs, is under all of its
@@ -143,6 +174,7 @@ impl Painter {
                 p.text_clip(
                     node,
                     kernel,
+                    presented,
                     text,
                     ink,
                     at,
@@ -156,6 +188,7 @@ impl Painter {
         self.paint_text_ink(paragraph, &ink, origin, ts, roll, None);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_text_ink(
         &mut self,
         kernel: &Kernel,
@@ -163,6 +196,8 @@ impl Painter {
         palette: &[RunPaint],
         reveal: Option<ViewId>,
         range: std::ops::Range<usize>,
+        presented: Option<&dyn Fn(ViewId) -> super::presented::Presented>,
+        frame_dark: bool,
     ) -> TextInk {
         let selected = range;
         let palette: Vec<_> = palette
@@ -178,7 +213,7 @@ impl Painter {
             })
             .collect();
 
-        let mut looks = self.run_looks(kernel, &palette, reveal);
+        let mut looks = self.run_looks(kernel, presented, &palette, reveal);
         for (i, look) in looks.iter_mut().enumerate() {
             if !selected.contains(&i) {
                 *look = RunLook::default();
@@ -192,6 +227,9 @@ impl Painter {
             selected.clone(),
             None,
             None,
+            false,
+            presented,
+            frame_dark,
         );
         TextInk {
             palette,
@@ -200,6 +238,7 @@ impl Painter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_field_ink(
         &mut self,
         kernel: &Kernel,
@@ -207,7 +246,10 @@ impl Painter {
         palette: &[RunPaint],
         shadows: &[exact_kernel::style::TextShadow],
         field_decorations: &[crate::text::decorations::FieldDecorationStyle],
+        placeholder: bool,
         reveal: Option<ViewId>,
+        presented: Option<&dyn Fn(ViewId) -> super::presented::Presented>,
+        frame_dark: bool,
     ) -> TextInk {
         let shadows: Vec<_> = shadows
             .iter()
@@ -231,6 +273,9 @@ impl Painter {
             0..palette.len(),
             Some(&shadows),
             Some(field_decorations),
+            placeholder,
+            presented,
+            frame_dark,
         );
         TextInk {
             palette: palette.to_vec(),

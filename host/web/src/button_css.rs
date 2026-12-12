@@ -9,10 +9,11 @@ pub fn is_native_button(node_type: exact_kernel::NodeType, props: &exact_kernel:
 /// `--exact-said-<word>`).
 pub fn button_size_words(written: exact_kernel::StyleMask) -> impl Iterator<Item = &'static str> {
     use exact_kernel::StyleId::{
-        Height, MaxHeight, PaddingBottom, PaddingLeft, PaddingRight, PaddingTop, Width,
+        Height, MaxHeight, MaxWidth, PaddingBottom, PaddingLeft, PaddingRight, PaddingTop, Width,
     };
     [
         ("width", &[Width][..]),
+        ("max-width", &[MaxWidth][..]),
         ("height", &[Height][..]),
         ("max-height", &[MaxHeight][..]),
         ("padding-inline", &[PaddingLeft, PaddingRight][..]),
@@ -107,6 +108,83 @@ pub(super) fn rows(
         out.push_str("--exact-button-align:");
         out.push_str(align);
         out.push(';');
+    }
+}
+
+/// Face layout metadata for a native button's `@media` rule (`host/web-js/src/media.rs`),
+/// mirroring [`face`] and resetting base overrides when the rule switches direction, wrap,
+/// line clamp, display or clears a face row.
+pub fn media_face_rows(
+    style: &exact_kernel::StyleProps,
+    clears: &[exact_kernel::StyleId],
+    css: &mut String,
+) {
+    use exact_kernel::{Display, FlexDirection, StyleId, WhiteSpace};
+    let authored_css = css.clone();
+    rows(style, css, &|out, id| {
+        let property = match id {
+            StyleId::RowGap => "row-gap:",
+            StyleId::ColumnGap => "column-gap:",
+            _ => return false,
+        };
+        if let Some(value) = authored_css
+            .split(';')
+            .find_map(|row| row.strip_prefix(property))
+        {
+            out.push_str(value);
+            true
+        } else {
+            false
+        }
+    });
+    if style.mask.has(StyleId::FlexDirection)
+        && !matches!(
+            style.flex_direction,
+            FlexDirection::Column | FlexDirection::ColumnReverse
+        )
+    {
+        css.push_str("--exact-button-stacked:initial;");
+    }
+    if style.mask.has(StyleId::WhiteSpace)
+        && !matches!(style.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre)
+    {
+        css.push_str("--exact-button-title-min:initial;");
+    }
+    if style.mask.has(StyleId::LineClamp) {
+        *css = css.replace("display:-webkit-box;", "");
+        if style.line_clamp > 0 {
+            css.push_str(&format!(
+                "--exact-button-clamp:{};--exact-button-title-display:-webkit-box;--exact-button-title-overflow:hidden;",
+                style.line_clamp
+            ));
+        } else {
+            css.push_str(
+                "--exact-button-clamp:initial;--exact-button-title-display:initial;--exact-button-title-overflow:initial;",
+            );
+        }
+    }
+    if style.mask.has(StyleId::Display) && style.display != Display::None {
+        css.push_str("display:grid;");
+    }
+    for &id in clears {
+        match id {
+            StyleId::ColumnGap => {
+                css.push_str("--exact-button-column-gap:initial;--exact-button-column-space:\" \";");
+            }
+            StyleId::RowGap => {
+                css.push_str("--exact-button-row-gap:initial;--exact-button-row-space:\" \";");
+            }
+            StyleId::FlexDirection => css.push_str(
+                "--exact-button-leading-areas:initial;--exact-button-trailing-areas:initial;--exact-button-leading-subtitle-areas:initial;--exact-button-trailing-subtitle-areas:initial;--exact-button-space-width:initial;--exact-button-space-height:initial;--exact-button-columns:initial;--exact-button-space:var(--exact-button-column-space);--exact-button-stacked:initial;",
+            ),
+            StyleId::WhiteSpace => css.push_str("--exact-button-title-min:initial;"),
+            StyleId::TextAlign => css.push_str("--exact-button-align:initial;"),
+            StyleId::LineClamp => css.push_str(
+                "--exact-button-clamp:initial;--exact-button-title-display:initial;--exact-button-title-overflow:initial;",
+            ),
+            StyleId::Display => css.push_str("display:grid;"),
+            _ => {}
+        }
     }
 }
 

@@ -63,6 +63,33 @@ final class PaintCaptureIOSTests: XCTestCase {
                        "capture leaves logical view order intact")
     }
 
+    func testCPUReadsPendingCoverageWithoutDrawingIntoTheLiveStores() throws {
+        let side = 8
+        let alpha = try XCTUnwrap(CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue))
+        let bounds = CGRect(x: 0, y: 0, width: side, height: side)
+        alpha.setFillColor(gray: 1, alpha: 1)
+        alpha.fill(bounds)
+        let coverage = TextCoverage(try XCTUnwrap(alpha.makeImage()), color: UIColor.red.cgColor)
+        let view = UIView(frame: bounds)
+        view.clipsToBounds = true
+        let visible = CoverageLayer(), clipped = CoverageLayer()
+        visible.frame = bounds
+        clipped.frame = bounds.offsetBy(dx: bounds.width * 2, dy: 0)
+        for layer in [visible, clipped] {
+            layer.show(coverage)
+            view.layer.addSublayer(layer)
+            XCTAssertNil(layer.contents)
+        }
+        let bitmap = try XCTUnwrap(Bitmap.blank(width: side, height: side))
+        Capture.draw(view, scale: 1, into: bitmap)
+        let bytes = try XCTUnwrap(bitmap.bytes).assumingMemoryBound(to: UInt8.self)
+        let sample = bytes + (side / 2 * side + side / 2) * 4
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: sample, count: 4)), [255, 0, 0, 255])
+        XCTAssertNil(visible.contents, "capture draws the visible copy")
+        XCTAssertNil(clipped.contents, "capture leaves the clipped source pending")
+    }
+
     func testCPUComposesFlatLeavesNegativeRanksAndGroupOpacityOnce() throws {
         let p = Presenter()
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 100, height: 100))

@@ -85,6 +85,11 @@ pub enum Length {
     /// An expression over base names the design leaves unset, each host's
     /// in its column (D11, stage 12 B2).
     Base(Residual),
+    /// A CSS length math expression (`calc()`, `min()`, `max()`, `clamp()`)
+    /// over `px` and `rem` on a type token.
+    Calc(crate::calc_length::CalcLength),
+    /// `min(<text style>, <px>)` on a type token (matching `Unit::TextStyleAtMost`).
+    Capped(String, f64),
 }
 
 impl Length {
@@ -96,6 +101,8 @@ impl Length {
             Length::Em(n) => format!("{}em", num(*n)),
             Length::Named(n) => n.clone(),
             Length::Base(r) => r.css(),
+            Length::Calc(c) => c.css(),
+            Length::Capped(style, cap) => format!("min({style}, {}px)", num(*cap)),
         }
     }
 }
@@ -157,6 +164,25 @@ impl Value {
             Value::Color(f) => Some(f),
             _ => None,
         }
+    }
+}
+
+impl crate::Checked {
+    /// Each tuple's text as the plan carries it: the default's when its
+    /// value is the default's however written (`rgb(0 136 255 / 0.5)` and
+    /// `rgb(0 136 255 / 50%)`, each carried as written), so a token whose
+    /// tuples differ only so does not vary.
+    pub fn carried(&self) -> Vec<String> {
+        let Some(default) = self.values.first() else {
+            return Vec::new();
+        };
+        let text = default.css();
+        (self.values.iter())
+            .map(|v| match v == default || v.css() == text {
+                true => text.clone(),
+                false => v.css(),
+            })
+            .collect()
     }
 }
 

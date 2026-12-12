@@ -48,17 +48,39 @@ macro_rules! canvas_jni_drop {
 
         /// The drag, the app's own lift `lift` or another app's (0), was
         /// released at (`x`, `y`) px: the drop's number, 0 when nothing takes
-        /// it (`CanvasHost::drop_released`).
+        /// it (`CanvasHost::claim_drop`).
         #[no_mangle]
-        pub unsafe extern "system" fn Java_dev_exact_canvas_Native_dropReleased(
+        pub unsafe extern "system" fn Java_dev_exact_canvas_Native_claimDrop(
             _env: *mut $crate::canvas::jni_sys::JNIEnv,
             _class: $crate::canvas::jni_sys::jclass,
             x: $crate::canvas::jni_sys::jfloat,
             y: $crate::canvas::jni_sys::jfloat,
             lift: $crate::canvas::jni_sys::jint,
         ) -> $crate::canvas::jni_sys::jint {
-            with(|h| h.drop_released(x, y, lift as u32)).unwrap_or(0)
-                as $crate::canvas::jni_sys::jint
+            with(|h| h.claim_drop(x, y, lift as u32)).unwrap_or(0) as $crate::canvas::jni_sys::jint
+        }
+
+        #[no_mangle]
+        pub unsafe extern "system" fn Java_dev_exact_canvas_Native_finishDropRelease(
+            _env: *mut $crate::canvas::jni_sys::JNIEnv,
+            _class: $crate::canvas::jni_sys::jclass,
+        ) {
+            with(|h| h.finish_drop_release());
+        }
+
+        /// The drag's in-hand payload (`CanvasHost::drop_ready`).
+        #[no_mangle]
+        pub unsafe extern "system" fn Java_dev_exact_canvas_Native_dropReady(
+            env: *mut $crate::canvas::jni_sys::JNIEnv,
+            _class: $crate::canvas::jni_sys::jclass,
+            x: $crate::canvas::jni_sys::jfloat,
+            y: $crate::canvas::jni_sys::jfloat,
+            lift: $crate::canvas::jni_sys::jint,
+            items: $crate::canvas::jni_sys::jstring,
+        ) -> $crate::canvas::jni_sys::jboolean {
+            let items = string(env, items);
+            with(|h| h.drop_ready(x, y, lift as u32, &items)).unwrap_or(false)
+                as $crate::canvas::jni_sys::jboolean
         }
 
         /// Who takes a drop Android gives field `id`'s view at (`x`, `y`) px

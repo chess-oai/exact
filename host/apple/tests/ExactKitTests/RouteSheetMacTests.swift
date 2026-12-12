@@ -242,12 +242,14 @@ final class RouteSheetMacTests: XCTestCase {
     func testPushesStayInTheirModalSegmentAndBackReturnsWithinTheSheet() throws { try pushThenGoBack(hidden: false) }
 
     /// The sheet's rows stand for the stack's Back control whatever its `visibility`, as the window's Back does.
-    func testBackControlsVisibilityHidesStillReturnWithinAndCloseTheSheet() throws { try pushThenGoBack(hidden: true) }
+    func testBackControlsVisibilityHidesStillReturnWithinAndCloseTheSheet() throws { try pushThenGoBack(hidden: true, labeled: true) }
 
-    private func pushThenGoBack(hidden: Bool) throws {
-        // A row says its control's words, and a hidden text has none: hidden, each control names itself.
-        let cancelHidden = hidden ? #" visibility="hidden" aria-label="Cancel""# : ""
-        let backHidden = hidden ? #" visibility="hidden" aria-label="Back""# : ""
+    /// A Back control hidden by `visibility` without `aria-label` still keeps its sheet row and closes the sheet.
+    func testBackControlsVisibilityHidesWithoutAriaLabelStillReturnWithinAndCloseTheSheet() throws { try pushThenGoBack(hidden: true, labeled: false) }
+
+    private func pushThenGoBack(hidden: Bool, labeled: Bool = true) throws {
+        let cancelHidden = hidden ? (labeled ? #" visibility="hidden" aria-label="Cancel""# : #" visibility="hidden""#) : ""
+        let backHidden = hidden ? (labeled ? #" visibility="hidden" aria-label="Back""# : #" visibility="hidden""#) : ""
         let f = try SheetFixture(page: """
         component Proof
           state screen = "home"

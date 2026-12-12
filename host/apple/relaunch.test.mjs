@@ -3,6 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, openSync, closeSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { processCommands } from '../../scripts/processes.mjs';
 
 // Run against a built standalone Caltrain executable, without the agent or dev menu.
 test.skipIf(!process.env.EXACT_RELAUNCH_APP)('relaunch cancels with quit, then relaunches from beforeunload and preserves writes with clean state', async () => {
@@ -57,9 +58,8 @@ test.skipIf(!process.env.EXACT_RELAUNCH_APP)('relaunch cancels with quit, then r
     let value;
     while (Date.now() < until) {
       // The replacement is this test's child too; identify it by the unique argument.
-      const rows = spawnSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).stdout.split('\n');
-      const apps = rows.filter(line => line.includes(executable) && line.includes(token) && !line.includes('--exact-relaunch-wait'));
-      for (const row of apps) started.add(Number(row.trim().split(/\s+/)[0]));
+      const apps = processCommands().filter(({ command }) => command.includes(executable) && command.includes(token) && !command.includes('--exact-relaunch-wait'));
+      for (const { pid } of apps) started.add(pid);
       const read = spawnSync('defaults', ['read', domain, `exact.state.${stage}`], { encoding: 'utf8' });
       value = read.stdout.trim();
       if (value === '3' && !quitRequested) {
@@ -68,8 +68,8 @@ test.skipIf(!process.env.EXACT_RELAUNCH_APP)('relaunch cancels with quit, then r
       }
       if (value === '5' || value === '6') {
         expect(apps.length).toBe(1);
-        replacement = Number(apps[0].trim().split(/\s+/)[0]);
-        expect(apps[0]).toContain(`--relaunch-test ${token} argument with spaces`);
+        replacement = apps[0].pid;
+        expect(apps[0].command).toContain(`--relaunch-test ${token} argument with spaces`);
         break;
       }
       await new Promise(done => setTimeout(done, 100));

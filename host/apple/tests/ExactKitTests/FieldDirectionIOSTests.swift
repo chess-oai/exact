@@ -258,6 +258,29 @@ final class FieldDirectionIOSTests: XCTestCase {
         window?.isHidden = true
     }
 
+    /// A text area's drawing stays at its size while UIKit animates the view's bounds (a docked composer narrowing
+    /// as the keys rise): Core Animation scales a `scaleToFill` layer's contents to the bounds it shows. A field
+    /// resized while it held text and then emptied by the app, as a send empties it, draws its placeholder again.
+    func testPlaceholderNeverStretchesAfterResizeWhileFilledThenCleared() throws {
+        let (p, node) = field("textarea", "", props: ["placeholder": "Message"], style: [:])
+        let tv = try XCTUnwrap(node.textArea as? TextArea)
+        XCTAssertEqual(tv.contentMode, .topLeft, "its drawing is never scaled to the bounds an animation shows")
+        tv.placeholderColor = .black
+        let resize = { (width: Double) in
+            p.apply(wireBatch([["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": width, "h": 120.0]]))
+            p.viewport.layoutIfNeeded()
+        }
+        resize(220)
+        let initialWidth = try inkWidth(of: tv)
+        XCTAssertGreaterThan(initialWidth, 0)
+        node.writeValue("Hello", into: tv)
+        resize(380)
+        node.writeValue("", into: tv)
+        XCTAssertTrue(tv.layer.needsDisplay(), "emptied by the app, it draws its placeholder again")
+        XCTAssertEqual(try inkWidth(of: tv), initialWidth, accuracy: 2, "at its own width")
+        window?.isHidden = true
+    }
+
     /// The placeholder's ink across the field, in pixels, as the layer shows it now.
     private func inkWidth(of tv: TextArea) throws -> Int {
         tv.layer.displayIfNeeded()

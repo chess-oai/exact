@@ -30,6 +30,8 @@ extension ExactSession {
         let text: TextEngine
         let resolver: AssetResolver
         let token: UInt64
+        /// The viewport the candidate laid out at, which its commit makes the runtime's.
+        let viewportSize: CGSize
         var assetChanges: [UInt32: Set<String>] = [:]
         var displacedCompositions: Set<ObjectIdentifier> = []
     }

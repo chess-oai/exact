@@ -15,7 +15,7 @@ extension ScrollAnchoring.Changes {
             changed = view.translatePx != CGPoint(x: op.x, y: op.y)
                 || view.translatePercent != CGPoint(x: op.w, y: op.h)
         case "scale": changed = view.scale != CGPoint(x: op.x, y: op.y)
-        case "rotate": changed = view.rotate != CGFloat(op.x)
+        case "rotate": changed = view.rotate != CGFloat(op.x) || view.rotationAxis != [op.y, op.w, op.h]
         default: return
         }
         if changed { layout.insert(view.id) }
@@ -44,6 +44,10 @@ extension NodeView {
               let shift = ScrollAnchoring.shift(of: anchor, in: self, space: (sv as? ScrollView)?.content ?? sv, changes: presenter?.anchorChanges ?? .init(),
                                                 live: { [weak self] in self?.presenter?.views[$0.id] === $0 }),
               shift != 0 else { return }
+        #if DEBUG
+        assert(presenter?.owners.suppressesScrollAnchoring(for: self) != true,
+               "restoreScrollAnchor must not shift contentOffset during a band-only owner update")
+        #endif
         // An element reveal heads for where its target now is instead (`IntoView.swift`).
         if presenter?.elementScrolls.revealing(sv) != nil { presenter?.elementScrolls.retarget(sv); return }
         // A smooth `scrollTop` write runs on to its target without anchoring shifting it away.

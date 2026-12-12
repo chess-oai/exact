@@ -1,7 +1,13 @@
-// Arrange on UIKit: UIKit recognizes. A handle whose authored touch-action
-// keeps the List's pan off a vertical contact starts on the drag itself;
-// any handle starts on a long press, which the List's pan beats by moving
-// first (scroll always wins).
+// Arrange on UIKit: UIKit recognizes. A handle starts on the drag itself
+// where touch-action keeps the platform's pan off the contact's direction:
+// on either axis for a grouped grip, whose ghost moves freely (LLP 1094 D6),
+// and vertically for another. A mouse's drag starts at once, as on the web.
+// Any handle starts on a long press, which a scroller's pan beats by moving
+// first (scroll always wins). A row menu's interaction (`contextPopover`)
+// takes that press instead, and once its menu shows, no recognizer here
+// receives the touch: UIKit hands a held menu on to a drag only for a
+// `UIDragInteraction`, so such a handle lifts by touch only on a move that
+// touch-action gives it.
 import ExactCore
 import ExactKit
 import CExact
@@ -33,12 +39,39 @@ extension NodeView {
     func reorderShouldBegin(_ gesture: UIGestureRecognizer) -> Bool? {
         if gesture === reorderPress { return SwipeInput.allows(self) }
         guard gesture === reorderPan, let pan = gesture as? UIPanGestureRecognizer else { return nil }
-        // A grouped grip lifts on a move in any direction (LLP 1094 D6).
-        if reorderGroupList != nil { return SwipeInput.allows(self) && (presenter?.reorderHost?.group == nil || presenter?.reorderHost?.group?.isLanding == true) }
-        let v = pan.velocity(in: window), t = pan.translation(in: window)
+        guard SwipeInput.allows(self) else { return false }
+        let v = pan.velocity(in: window), t = pan.translation(in: window), at = pan.location(in: window)
+        let start = convert(CGPoint(x: at.x - t.x, y: at.y - t.y), from: window)
+        // While a drop holds (LLP 1094 D8), a grouped grip's contact is the scroller's.
+        if reorderGroupList != nil {
+            let group = presenter?.reorderHost?.group
+            return (group == nil || group?.isLanding == true) && !platformMayPan(v == .zero ? t : v, from: start)
+        }
         let vertical = HeightDragDirection.accepts(velocityX: Double(v.x), velocityY: Double(v.y),
             translationX: Double(t.x), translationY: Double(t.y))
-        return SwipeInput.allows(self) && vertical && !allowsTouchPan(CGPoint(x: 0, y: v.y == 0 ? t.y : v.y))
+        return vertical && !platformMayPan(CGPoint(x: 0, y: v.y == 0 ? t.y : v.y), from: start)
+    }
+    /// Whether touch-action leaves the contact's move in `direction`, begun
+    /// at `start` (this view's points), to a scroller. Never a pointer's, which
+    /// touch-action does not govern. A finger's or a pencil's as the scroller
+    /// UIKit pans that way reads it (`ScrollView.admitsPan`): from the node
+    /// hit at `start` now, so a move it refuses is the grip's. With no such
+    /// scroller, touch-action alone decides, as on the web.
+    private func platformMayPan(_ direction: CGPoint, from start: CGPoint) -> Bool {
+        if reorderByPointer { return false }
+        return (hitTest(start, with: nil) ?? self).touchActionAllowsPan(direction) { Self.pans($0, direction) }
+    }
+    /// Whether UIKit pans `scroll` for a move in `direction`: along an axis
+    /// where its content has room to move or it bounces and, for a node's
+    /// scroller, its style scrolls (a hidden axis keeps its room for
+    /// scripts), unless it passes the move on to an enclosing scroller.
+    private static func pans(_ scroll: UIScrollView, _ direction: CGPoint) -> Bool {
+        guard scroll.isScrollEnabled else { return false }
+        let node = scroll as? ScrollView, i = scroll.adjustedContentInset, size = scroll.contentSize, port = scroll.bounds.size
+        let along = abs(direction.x) > abs(direction.y)
+            ? node?.scrollsX != false && (scroll.alwaysBounceHorizontal || size.width + i.left + i.right > port.width + 0.5)
+            : node?.scrollsY != false && (scroll.alwaysBounceVertical || size.height + i.top + i.bottom > port.height + 0.5)
+        return along && node?.passesOn(direction) != true
     }
     @objc func reorderDragged(_ gesture: UIGestureRecognizer) {
         let point = gesture.location(in: window), time = CACurrentMediaTime()

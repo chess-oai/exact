@@ -781,15 +781,15 @@ fn the_iframe_fixture_lowers_and_records_its_events() {
     let frame = r.kernel().node(id).unwrap().frame;
     assert_eq!((frame.width, frame.height), (800.0, 150.0));
     assert_eq!(r.handlers_of(id), vec![EventKind::Load, EventKind::Message]);
-    r.dispatch(id, Event::Load).unwrap();
+    r.dispatch(id, Event::Load(None)).unwrap();
     r.dispatch(id, Event::Message("deck-ready".into())).unwrap();
     assert_eq!(r.slot("loaded"), Some(&Value::Bool(true)));
     assert_eq!(r.slot("received"), Some(&Value::str("deck-ready")));
 }
 
-/// HTML `<img>`'s `load` and `error` (LLP 1011 §2): `load` carries nothing,
-/// `error` the reason the host gives; `load` stays an `iframe`'s and an
-/// `image`'s.
+/// HTML `<img>`'s `load` and `error` (LLP 1011 §2): `load` needs no
+/// parameter (its record is `image_load.rs`'s), `error` the reason the host
+/// gives; `load` stays an `iframe`'s and an `image`'s.
 #[test]
 fn an_image_hears_its_load_and_its_error() {
     let src = r#"component App
@@ -812,7 +812,7 @@ fn an_image_hears_its_load_and_its_error() {
     let id = r.kernel().find_by_test_id("icon")[0];
     let id = r.kernel().node_by_key(id).unwrap().id;
     assert_eq!(r.handlers_of(id), vec![EventKind::Load, EventKind::Error]);
-    r.dispatch(id, Event::Load).unwrap();
+    r.dispatch(id, Event::Load(None)).unwrap();
     assert_eq!(r.slot("shown"), Some(&Value::str("loaded")));
     r.dispatch(id, Event::Media(EventKind::Error, "HTTP 404".into()))
         .unwrap();

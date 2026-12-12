@@ -256,6 +256,7 @@ impl Parser {
                             "the `{name}` tap form does not support a point in a test"
                         ),
                         span: token.span,
+                        related: Vec::new(),
                     });
                 }
                 _ => {}

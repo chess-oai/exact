@@ -391,24 +391,49 @@ final class PositionAreaTests: XCTestCase {
         let key = PositionArea.authoredKey(area: "bottom span-right", authored: "block-end span-inline-end")
         XCTAssertEqual(key, "block-end span-inline-end")
         XCTAssertEqual(PositionArea.authoredKey(area: "bottom", authored: nil), "bottom")
-        XCTAssertEqual(PositionArea.authoredKey(area: nil, authored: nil), "")
+        XCTAssertEqual(PositionArea.authoredKey(area: nil, authored: nil), "block-end span-inline-end")
         XCTAssertEqual(placeBox("bottom span-right", authored: key, anchor: CGRect(x: 160, y: 565, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: "flip-block", rtl: false, history: &logical).origin, CGPoint(x: 160, y: 525))
         XCTAssertEqual(logical.choice, 1)
         XCTAssertEqual(placeBox("bottom span-right", authored: key, anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: "flip-block", rtl: false, history: &logical).origin, CGPoint(x: 160, y: 210))
         XCTAssertEqual(placeBox("bottom span-left", authored: key, anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: "flip-block", rtl: true, history: &logical).origin, CGPoint(x: 140, y: 210))
         XCTAssertEqual(logical.choice, 1)
-        // Changing the authored area clears the remembered fallback back to base.
-        XCTAssertEqual(placeBox("bottom span-left", authored: "bottom span-left", anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: "flip-block", rtl: true, history: &logical).origin, CGPoint(x: 140, y: 275))
+        // Switching to the matching physical twin keeps the fallback; a different area resets to base.
+        XCTAssertEqual(placeBox("bottom span-left", authored: "bottom span-left", anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: "flip-block", rtl: true, history: &logical).origin, CGPoint(x: 140, y: 210))
+        XCTAssertEqual(logical.choice, 1)
+        XCTAssertEqual(placeBox("bottom span-right", authored: "bottom span-right", anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: "flip-block", rtl: true, history: &logical).origin, CGPoint(x: 160, y: 275))
         XCTAssertEqual(logical.choice, 0)
 
-        // Unauthored default (`authored: ""`) also keeps choice 1 across LTR -> RTL.
+        // Unauthored default keeps choice 1 across LTR -> RTL and when made explicit in the
+        // current direction's physical twin (`bottom span-right` / `bottom span-left`) or logical form.
         var unauthored = PositionArea.History()
         let ltrDefault = PositionArea.painted(area: nil, fallbacks: nil, rtl: false)
         let rtlDefault = PositionArea.painted(area: nil, fallbacks: nil, rtl: true)
-        XCTAssertEqual(placeBox(ltrDefault.area, authored: "", anchor: CGRect(x: 160, y: 565, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: ltrDefault.fallbacks, rtl: false, history: &unauthored).origin, CGPoint(x: 160, y: 525))
+        let unauthoredKey = PositionArea.authoredKey(area: nil, authored: nil)
+        XCTAssertEqual(placeBox(ltrDefault.area, authored: unauthoredKey, anchor: CGRect(x: 160, y: 565, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: ltrDefault.fallbacks, rtl: false, history: &unauthored).origin, CGPoint(x: 160, y: 525))
         XCTAssertEqual(unauthored.choice, 1)
-        XCTAssertEqual(placeBox(rtlDefault.area, authored: "", anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: rtlDefault.fallbacks, rtl: true, history: &unauthored).origin, CGPoint(x: 140, y: 210))
+        XCTAssertEqual(placeBox(rtlDefault.area, authored: unauthoredKey, anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: rtlDefault.fallbacks, rtl: true, history: &unauthored).origin, CGPoint(x: 140, y: 210))
         XCTAssertEqual(unauthored.choice, 1)
+        for (rtl, same, diff, keepOrigin, resetOrigin) in [
+            (false, "bottom span-right", "bottom span-left", CGPoint(x: 160, y: 210), CGPoint(x: 140, y: 275)),
+            (true, "bottom span-left", "bottom span-right", CGPoint(x: 140, y: 210), CGPoint(x: 160, y: 275)),
+        ] {
+            var h = PositionArea.History()
+            let def = PositionArea.painted(area: nil, fallbacks: nil, rtl: rtl)
+            _ = placeBox(def.area, authored: unauthoredKey, anchor: CGRect(x: 160, y: 565, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: def.fallbacks, rtl: rtl, history: &h)
+            XCTAssertEqual(h.choice, 1)
+            XCTAssertEqual(placeBox(same, authored: PositionArea.authoredKey(area: same, authored: nil), anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: def.fallbacks, rtl: rtl, history: &h).origin, keepOrigin)
+            XCTAssertEqual(h.choice, 1)
+            XCTAssertEqual(placeBox(same, authored: PositionArea.authoredKey(area: same, authored: "block-end span-inline-end"), anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: def.fallbacks, rtl: rtl, history: &h).origin, keepOrigin)
+            XCTAssertEqual(h.choice, 1)
+            XCTAssertEqual(placeBox(diff, authored: PositionArea.authoredKey(area: diff, authored: nil), anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: def.fallbacks, rtl: rtl, history: &h).origin, resetOrigin)
+            XCTAssertEqual(h.choice, 0)
+            // `origin` follows the same rule when the default becomes explicit.
+            var oh = PositionArea.History()
+            _ = PositionArea.origin(def.area, authored: unauthoredKey, anchor: CGRect(x: 160, y: 565, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: def.fallbacks, rtl: rtl, history: &oh, in: block)
+            XCTAssertEqual(oh.choice, 1)
+            XCTAssertEqual(PositionArea.origin(same, authored: PositionArea.authoredKey(area: same, authored: nil), anchor: CGRect(x: 160, y: 250, width: 60, height: 25), size: CGSize(width: 80, height: 40), fallbacks: def.fallbacks, rtl: rtl, history: &oh, in: block), keepOrigin)
+            XCTAssertEqual(oh.choice, 1)
+        }
 
         // `flip-start` retains choice 1 and moves from right to left when turning RTL.
         var flipStart = PositionArea.History()

@@ -89,8 +89,8 @@ package protocol NativeModuleHosting: AnyObject {
     func scopesChanged()
     func flushScopes()
     func windowLeaving(_ window: FocusWindow?)
-    /// Whether the module has tab hatches (`tabs` and `tabContainer`).
-    var hasTabHatches: Bool { get }
+    /// Whether the module overrides `tabContainer(_:)`.
+    var hasTabContainerHatch: Bool { get }
     func tabsHatch(_ controller: AnyObject?, event: UInt32, index: Int)
     func tabContainerHatch(names: [String], nodes: [UInt32], selected: Int, controllers: [AnyObject]) -> AnyObject?
     func tabNodesChanged(_ nodes: [UInt32])
@@ -180,7 +180,7 @@ final class NoNativeModule: NativeModuleHosting {
     func scopesChanged() {}
     func flushScopes() {}
     func windowLeaving(_ window: FocusWindow?) {}
-    var hasTabHatches: Bool { false }
+    var hasTabContainerHatch: Bool { false }
     func tabsHatch(_ controller: AnyObject?, event: UInt32, index: Int) {}
     func tabContainerHatch(names: [String], nodes: [UInt32], selected: Int, controllers: [AnyObject]) -> AnyObject? { nil }
     func tabNodesChanged(_ nodes: [UInt32]) {}

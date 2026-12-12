@@ -399,5 +399,396 @@ extension NavigationBarBadgeIOSTests {
         XCTAssertGreaterThan(restoredLightTool.0, 200, "fresh toolbar overlay must repaint light red, got \(restoredLightTool)")
         XCTAssertLessThan(restoredLightTool.1, 40)
     }
+
+    /// #3417 review: bottom-toolbar painted badges repaint when `nav.toolbar.tintColor` changes,
+    /// ignore a tinted `UITabBar` when displayed beside it (using the tab bar only for clipping),
+    /// and apply the 4 pt inward horizontal anchor on shared-background items.
+    func testBottomToolbarBadgeRepaintsOnToolbarTintIgnoresTabBarTintAndInsetsSharedBackground() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("Liquid Glass bar items are iOS 26+") }
+        guard let scene = hostedWindowScene() else { throw missing("scene", "rendering toolbars requires a window scene") }
+
+        let tintBg: [String: Any] = ["sys": "@tint", "c": [0, 122, 255, 255]]
+        func centerPx(_ item: BadgeBarItem) throws -> (UInt8, UInt8, UInt8, UInt8) {
+            let cg = try XCTUnwrap(item.badgeView.image?.cgImage)
+            return try XCTUnwrap(SharePictureCase.rgba(cg, x: cg.width / 2, y: cg.height / 2))
+        }
+
+        // (a) Changing displayed toolbar tint repaints sibling bottom-toolbar overlay without a layout batch.
+        do {
+            let p = Presenter()
+            defer { p.reset() }
+            let face = try makeBarFace(symbol: "tray", style: nil, itemBadge: [
+                "text": NSNull(), "background": tintBg,
+                "style": ["width": 6, "height": 6, "background_color": tintBg],
+            ])
+            p.buttonFace = { _ in face }
+            p.apply(wireBatch([
+                ["op": "create", "id": 100, "kind": "view", "props": [:]],
+                ["op": "create", "id": 1, "kind": "control", "handlers": ["press"], "props": ["type": "button", "accessibilityLabel": "Inbox"]],
+                ["op": "children", "id": 100, "ids": [1]],
+                ["op": "roots", "ids": [100]],
+            ]))
+            let route = RouteController(try XCTUnwrap(p.views[100]))
+            let store = BottomToolbarItems(route)
+            route.bottomToolbar = store
+            let nav = UINavigationController(navigationBarClass: RouteNavigationBar.self, toolbarClass: nil)
+            _ = p.navigationHost.registerStack(nav)
+            nav.setViewControllers([route], animated: false)
+            nav.setToolbarHidden(false, animated: false)
+            nav.toolbar.tintColor = UIColor(red: 1, green: 0, blue: 0, alpha: 1)
+            let win = UIWindow(windowScene: scene)
+            win.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+            win.traitOverrides.userInterfaceStyle = .light
+            win.rootViewController = nav
+            win.makeKeyAndVisible()
+            defer { win.isHidden = true }
+
+            let item = try XCTUnwrap(p.navigationHost.barItem(HeaderShape.Item(try XCTUnwrap(p.views[1])), store) as? BadgeBarItem)
+            route.setToolbarItems([item], animated: false)
+            p.navigationHost.layoutToolbarBadges(in: nav)
+            win.updateTraitsIfNeeded(); nav.view.layoutIfNeeded()
+            waitFor("toolbar badge painted red") { item.badgeView.superview != nil }
+            let red = try centerPx(item)
+            XCTAssertGreaterThan(red.0, 200, "initial toolbar badge takes red toolbar tint: \(red)")
+            XCTAssertLessThan(red.1, 40)
+
+            nav.toolbar.tintColor = UIColor(red: 0, green: 1, blue: 0, alpha: 1)
+            nav.view.layoutIfNeeded(); waitForMainQueue()
+            let green = try centerPx(item)
+            XCTAssertGreaterThan(green.1, 200, "updated toolbar tint must repaint badge green: \(green)")
+            XCTAssertLessThan(green.0, 40)
+
+            // (c-toolbar) Shared-background toolbar item sits 4 pt further inward than one hiding shared background.
+            let overlay = try XCTUnwrap(nav.view.subviews.first { $0 is BarBadgeOverlay } as? BarBadgeOverlay)
+            let itemFrame = try XCTUnwrap(item.frame(in: overlay))
+            let sharedMidX = item.badgeView.frame.midX
+            XCTAssertEqual(itemFrame.maxX - sharedMidX, 6.5, accuracy: 0.6,
+                           "shared-background toolbar item anchors 6.5 pt inward from trailing edge")
+            item.hidesSharedBackground = true
+            overlay.setNeedsLayout(); overlay.layoutIfNeeded(); waitForMainQueue()
+            let unsharedFrame = try XCTUnwrap(item.frame(in: overlay))
+            XCTAssertEqual(unsharedFrame.maxX - item.badgeView.frame.midX, 2.5, accuracy: 0.6,
+                           "unshared toolbar item anchors 2.5 pt inward from trailing edge")
+        }
+
+        // (b) Toolbar items beside a tinted tab bar take the navigation/window tint, never `tabBar.tintColor`.
+        do {
+            let p = Presenter()
+            defer { p.reset() }
+            let face = try makeBarFace(symbol: "bell", itemBadge: [
+                "text": NSNull(), "background": tintBg,
+                "style": ["width": 6, "height": 6, "background_color": tintBg],
+            ])
+            p.buttonFace = { _ in face }
+            p.apply(wireBatch([
+                ["op": "create", "id": 100, "kind": "view", "props": [:]],
+                ["op": "create", "id": 1, "kind": "control", "handlers": ["press"], "props": ["type": "button", "accessibilityLabel": "Alerts"]],
+                ["op": "children", "id": 100, "ids": [1]],
+                ["op": "roots", "ids": [100]],
+            ]))
+            let route = RouteController(try XCTUnwrap(p.views[100]))
+            let store = BottomToolbarItems(route)
+            route.bottomToolbar = store
+            let nav = UINavigationController(navigationBarClass: RouteNavigationBar.self, toolbarClass: nil)
+            _ = p.navigationHost.registerStack(nav)
+            nav.setViewControllers([route], animated: false)
+            nav.setToolbarHidden(false, animated: false)
+            let tabs = UITabBarController()
+            tabs.viewControllers = [nav]
+            tabs.tabBar.tintColor = UIColor(red: 1, green: 0, blue: 0, alpha: 1) // red tab bar must NOT leak
+            let win = UIWindow(windowScene: scene)
+            win.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+            win.traitOverrides.userInterfaceStyle = .light
+            win.tintColor = UIColor(red: 0, green: 0.85, blue: 0, alpha: 1) // green app/nav tint
+            win.rootViewController = tabs
+            win.makeKeyAndVisible()
+            defer { win.isHidden = true }
+
+            let item = try XCTUnwrap(p.navigationHost.barItem(HeaderShape.Item(try XCTUnwrap(p.views[1])), store) as? BadgeBarItem)
+            route.setToolbarItems([item], animated: false)
+            p.navigationHost.layoutToolbarBadges(in: nav)
+            win.updateTraitsIfNeeded(); tabs.view.layoutIfNeeded()
+            waitFor("tab-adjacent toolbar badge painted") { item.badgeView.superview != nil }
+            let px = try centerPx(item)
+            XCTAssertGreaterThan(px.1, 180, "toolbar badge beside tinted tab bar keeps green nav/window tint: \(px)")
+            XCTAssertLessThan(px.0, 40, "tab bar's red tint must not leak into bottom-toolbar badge: \(px)")
+        }
+
+        // (c-shared-capsule) Multi-item shared-background capsule in a navigation bar matches UIKit's indicator x center.
+        do {
+            let magenta: [Double] = [255, 0, 255, 255]
+            func measureSharedNav(radius: Double?) throws -> (item: CGRect, badge: CGRect) {
+                let p = Presenter()
+                defer { p.reset() }
+                var style: [String: Any] = ["background_color": magenta]
+                if let radius {
+                    for edge in ["top_left", "top_right", "bottom_right", "bottom_left"] {
+                        style["border_radius_" + edge] = radius
+                    }
+                }
+                let face = try makeBarFace(symbol: "bell", itemBadge: ["text": NSNull(), "background": magenta, "style": style])
+                p.buttonFace = { _ in face }
+                p.apply(wireBatch([
+                    ["op": "create", "id": 100, "kind": "view", "props": ["semanticTag": "header"]],
+                    ["op": "create", "id": 1, "kind": "control", "handlers": ["press"], "props": ["type": "button", "accessibilityLabel": "Inbox"]],
+                    ["op": "children", "id": 100, "ids": [1]],
+                    ["op": "roots", "ids": [100]],
+                ]))
+                let route = RouteController(try XCTUnwrap(p.views[100]))
+                let nav = UINavigationController(navigationBarClass: RouteNavigationBar.self, toolbarClass: nil)
+                nav.setViewControllers([route], animated: false)
+                let win = UIWindow(windowScene: scene)
+                win.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+                win.traitOverrides.userInterfaceStyle = .light
+                win.rootViewController = nav
+                win.makeKeyAndVisible()
+                defer { win.isHidden = true }
+                let item = p.navigationHost.barItem(HeaderShape.Item(try XCTUnwrap(p.views[1])), route)
+                let peer = UIBarButtonItem(image: UIImage(systemName: "star"), style: .plain, target: nil, action: nil)
+                route.navigationItem.rightBarButtonItems = [item, peer]
+                win.updateTraitsIfNeeded(); nav.view.layoutIfNeeded()
+                waitFor("shared nav item laid out") { item.frame(in: nav.navigationBar) != nil }
+                waitForMainQueue()
+                let fWin = nav.navigationBar.convert(try XCTUnwrap(item.frame(in: nav.navigationBar)), to: win)
+                let (shot, origin) = renderBar(win, around: fWin)
+                let bg = try XCTUnwrap(renderedColorBounds(in: shot) { r, g, b, _ in r > 200 && b > 200 && g < 80 }).offsetBy(dx: origin.x, dy: origin.y)
+                return (fWin, bg)
+            }
+            let sys = try measureSharedNav(radius: nil)
+            let own = try measureSharedNav(radius: 5)
+            XCTAssertEqual(own.badge.midX - own.item.midX, sys.badge.midX - sys.item.midX, accuracy: 1.0,
+                           "shared-background painted indicator must match UIKit's inward center, not sit 4 pt right")
+        }
+    }
+
+    /// #3417 review: long count badges (`"999999"`) share UIKit's wrapped multi-line pill layout
+    /// between `usesAuthoredGeometry` and `paint` (so `border-radius=10` is not dropped as full-round
+    /// on a taller wrapped pill) and match UIKit's rendered dimensions differentially.
+    func testLongCountBadgeSharesWrappedLayoutAndHonoursTenPointRadius() throws {
+        let p = Presenter()
+        defer { p.reset() }
+        let magenta: [Double] = [255, 0, 255, 255]
+        let green: [Double] = [0, 255, 0, 255]
+        func makeBadge(radius: Double) throws -> BarItemBadge {
+            var style: [String: Any] = ["background_color": magenta]
+            for edge in ["top_left", "top_right", "bottom_right", "bottom_left"] {
+                style["border_radius_" + edge] = radius
+            }
+            let face = try makeBarFace(symbol: "bell", itemBadge: [
+                "text": "999999", "background": magenta, "foreground": green, "style": style,
+            ])
+            p.buttonFace = { _ in face }
+            p.apply(wireBatch([
+                ["op": "create", "id": 100, "kind": "view", "props": ["semanticTag": "header"]],
+                ["op": "create", "id": 1, "kind": "control", "handlers": ["press"], "props": ["type": "button", "accessibilityLabel": "Inbox"]],
+                ["op": "children", "id": 100, "ids": [1]],
+                ["op": "roots", "ids": [100]],
+            ]))
+            return try XCTUnwrap(HeaderShape.Item(try XCTUnwrap(p.views[1])).itemBadge)
+        }
+
+        // Wrapped layout (iOS 27+): 6-digit count wraps to ~47 x 34.33 pt, so r=10 is NOT full-round.
+        let r5 = try makeBadge(radius: 5)
+        let r10 = try makeBadge(radius: 10)
+        let r20 = try makeBadge(radius: 20)
+        XCTAssertTrue(r5.usesAuthoredGeometry(usesSystemBadge: true, wrapsLongCount: true))
+        XCTAssertTrue(r10.usesAuthoredGeometry(usesSystemBadge: true, wrapsLongCount: true),
+                      "border-radius=10 must not be dropped as full-round on a taller wrapped pill")
+        XCTAssertFalse(r20.usesAuthoredGeometry(usesSystemBadge: true, wrapsLongCount: true),
+                       "border-radius>=half still stays on the full-round native pill")
+
+        let painted = try XCTUnwrap(r10.paint(
+            for: CGRect(x: 340, y: 20, width: 36, height: 36),
+            visibleBounds: CGRect(x: 0, y: 0, width: 402, height: 874),
+            tint: .systemBlue, dimmed: false, dark: false, rtl: false, scale: 3,
+            usesSystemBadge: true, wrapsLongCount: true
+        ))
+        XCTAssertEqual(painted.frame.width, 47, accuracy: 1.5, "wrapped 6-digit pill width matches UIKit (~47 pt)")
+        XCTAssertEqual(painted.frame.height, 34.33, accuracy: 1.0, "wrapped 6-digit pill height matches UIKit (~34.3 pt)")
+        let glyphs = try XCTUnwrap(renderedColorBounds(in: painted.image) { r, g, b, _ in g > 160 && r < 120 && b < 120 })
+        XCTAssertGreaterThan(glyphs.height, 18, "6-digit count renders wrapped onto two lines, got \(glyphs)")
+
+        // Live differential check against UIKit's `UIBarButtonItem.Badge.string("999999")` on the host OS.
+        if #available(iOS 26.0, *), let scene = hostedWindowScene() {
+            func measureLive(radius: Double?) throws -> CGRect {
+                let lp = Presenter()
+                defer { lp.reset() }
+                var style: [String: Any] = ["background_color": magenta]
+                if let radius {
+                    for edge in ["top_left", "top_right", "bottom_right", "bottom_left"] {
+                        style["border_radius_" + edge] = radius
+                    }
+                }
+                let face = try makeBarFace(symbol: "bell", itemBadge: [
+                    "text": "999999", "background": magenta, "foreground": green, "style": style,
+                ])
+                lp.buttonFace = { _ in face }
+                lp.apply(wireBatch([
+                    ["op": "create", "id": 100, "kind": "view", "props": ["semanticTag": "header"]],
+                    ["op": "create", "id": 1, "kind": "control", "handlers": ["press"], "props": ["type": "button", "accessibilityLabel": "Inbox"]],
+                    ["op": "children", "id": 100, "ids": [1]],
+                    ["op": "roots", "ids": [100]],
+                ]))
+                let route = RouteController(try XCTUnwrap(lp.views[100]))
+                let nav = UINavigationController(navigationBarClass: RouteNavigationBar.self, toolbarClass: nil)
+                nav.setViewControllers([route], animated: false)
+                let win = UIWindow(windowScene: scene)
+                win.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+                win.traitOverrides.userInterfaceStyle = .light
+                win.rootViewController = nav
+                win.makeKeyAndVisible()
+                defer { win.isHidden = true }
+                let item = lp.navigationHost.barItem(HeaderShape.Item(try XCTUnwrap(lp.views[1])), route)
+                route.navigationItem.rightBarButtonItems = [item]
+                win.updateTraitsIfNeeded(); nav.view.layoutIfNeeded()
+                waitFor("6-digit badge laid out") { item.frame(in: nav.navigationBar) != nil }
+                waitForMainQueue()
+                let fWin = nav.navigationBar.convert(try XCTUnwrap(item.frame(in: nav.navigationBar)), to: win)
+                let (shot, origin) = renderBar(win, around: fWin)
+                return try XCTUnwrap(renderedColorBounds(in: shot) { r, g, b, _ in
+                    (r > 200 && b > 200 && g < 80) || (g > 180 && r < 100 && b < 100)
+                }).offsetBy(dx: origin.x, dy: origin.y)
+            }
+            let sys = try measureLive(radius: nil)
+            let r5Live = try measureLive(radius: 5)
+            XCTAssertEqual(r5Live.width, sys.width, accuracy: 2.5, "6-digit border-radius=5 width matches UIKit")
+            XCTAssertEqual(r5Live.height, sys.height, accuracy: 2.0, "6-digit border-radius=5 height matches UIKit")
+        }
+    }
+
+    /// #3417 review: pre-26 (`usesNativeBadge == false`) authored symbol badges anchor to the
+    /// centered glyph corner matching `composite(onto:)`, reserving `anchorInset` for iOS 26+.
+    func testPre26SymbolBadgeWithCornerRadiusAnchorsToGlyphCorner() throws {
+        let p = Presenter()
+        defer { p.reset() }
+        let magenta: [Double] = [255, 0, 255, 255]
+        var faces: [UInt32: ButtonFace] = [:]
+        faces[1] = try makeBarFace(symbol: "bell", itemBadge: [
+            "text": NSNull(), "background": magenta, "style": ["background_color": magenta],
+        ])
+        faces[2] = try makeBarFace(symbol: "bell", itemBadge: [
+            "text": NSNull(), "background": magenta,
+            "style": [
+                "background_color": magenta,
+                "border_radius_top_left": 2, "border_radius_top_right": 2,
+                "border_radius_bottom_right": 2, "border_radius_bottom_left": 2,
+            ],
+        ])
+        faces[3] = try makeBarFace(symbol: "bell", itemBadge: [
+            "text": "8", "background": magenta, "foreground": [255, 255, 255, 255],
+            "style": [
+                "background_color": magenta,
+                "border_radius_top_left": 2, "border_radius_top_right": 2,
+                "border_radius_bottom_right": 2, "border_radius_bottom_left": 2,
+            ],
+        ])
+        p.buttonFace = { faces[$0] ?? ButtonFace() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 100, "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "create", "id": 1, "kind": "control", "handlers": ["press"], "props": ["type": "button", "accessibilityLabel": "A"]],
+            ["op": "create", "id": 2, "kind": "control", "handlers": ["press"], "props": ["type": "button", "accessibilityLabel": "B"]],
+            ["op": "create", "id": 3, "kind": "control", "handlers": ["press"], "props": ["type": "button", "accessibilityLabel": "C"]],
+            ["op": "children", "id": 100, "ids": [1, 2, 3]],
+            ["op": "roots", "ids": [100]],
+        ]))
+
+        let compShape = HeaderShape.Item(try XCTUnwrap(p.views[1]), usesNativeBadge: false)
+        let authoredDot = HeaderShape.Item(try XCTUnwrap(p.views[2]), usesNativeBadge: false)
+        let authoredPill = HeaderShape.Item(try XCTUnwrap(p.views[3]), usesNativeBadge: false)
+        let ios26Dot = HeaderShape.Item(try XCTUnwrap(p.views[2]), usesNativeBadge: true)
+        XCTAssertTrue(compShape.usesCompositedBadge)
+        XCTAssertTrue(authoredDot.paintsAuthoredBadge)
+
+        let itemFrame = CGRect(x: 100, y: 20, width: 36, height: 44)
+        let viewport = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let traits = UITraitCollection(traitsFrom: [UITraitCollection(userInterfaceStyle: .light), UITraitCollection(displayScale: 3)])
+
+        // Where `composite(onto:)` places the 8x8 dot when centered inside `itemFrame`.
+        let compImg = try XCTUnwrap(compShape.image(dimmed: false))
+        let compDotLocal = try XCTUnwrap(renderedColorBounds(in: compImg) { r, g, b, _ in r > 200 && b > 200 && g < 80 })
+        let iconOrigin = CGPoint(x: itemFrame.midX - compImg.size.width / 2, y: itemFrame.midY - compImg.size.height / 2)
+        let compDotInItem = compDotLocal.offsetBy(dx: iconOrigin.x, dy: iconOrigin.y)
+
+        let paintedDotLTR = try XCTUnwrap(authoredDot.paintBadge(
+            for: itemFrame, visibleBounds: viewport, traits: traits, dimmed: false, rtl: false, barTint: .systemBlue, buttonAccent: nil
+        ))
+        XCTAssertEqual(paintedDotLTR.frame.midX, compDotInItem.midX, accuracy: 0.8,
+                       "pre-26 border-radius=2 dot stays at glyph corner X (not shifted to hit-area corner)")
+        XCTAssertEqual(paintedDotLTR.frame.midY, compDotInItem.midY, accuracy: 0.8,
+                       "pre-26 border-radius=2 dot stays at glyph corner Y (not shifted to hit-area corner)")
+        XCTAssertEqual(paintedDotLTR.frame.size.width, 8, accuracy: 0.1)
+        XCTAssertEqual(paintedDotLTR.frame.size.height, 8, accuracy: 0.1)
+
+        // RTL mirrors across `itemFrame.midX` at the glyph corner.
+        let paintedDotRTL = try XCTUnwrap(authoredDot.paintBadge(
+            for: itemFrame, visibleBounds: viewport, traits: traits, dimmed: false, rtl: true, barTint: .systemBlue, buttonAccent: nil
+        ))
+        XCTAssertEqual(paintedDotRTL.frame.midX - itemFrame.midX, -(paintedDotLTR.frame.midX - itemFrame.midX), accuracy: 0.1)
+        XCTAssertEqual(paintedDotRTL.frame.midY, paintedDotLTR.frame.midY, accuracy: 0.1)
+
+        // Text pill also anchors to the glyph corner (+2 trailing, -2 top, matching `composite(onto:)`).
+        let paintedPill = try XCTUnwrap(authoredPill.paintBadge(
+            for: itemFrame, visibleBounds: viewport, traits: traits, dimmed: false, rtl: false, barTint: .systemBlue, buttonAccent: nil
+        ))
+        XCTAssertEqual(paintedPill.frame.maxX, iconOrigin.x + compImg.size.width + 2, accuracy: 0.5)
+        XCTAssertEqual(paintedPill.frame.minY, iconOrigin.y - 2, accuracy: 0.5)
+
+        // iOS 26+ still anchors to the hit-area `anchorInset` corner (2.5 pt from itemFrame edges).
+        let painted26 = try XCTUnwrap(ios26Dot.paintBadge(
+            for: itemFrame, visibleBounds: viewport, traits: traits, dimmed: false, rtl: false, barTint: .systemBlue, buttonAccent: nil
+        ))
+        XCTAssertEqual(painted26.frame.midX, itemFrame.maxX - 2.5, accuracy: 0.5)
+        XCTAssertEqual(painted26.frame.midY, itemFrame.minY + 2.5, accuracy: 0.5)
+    }
+
+    /// #3417 review: `aspect-ratio` with automatic width and height transfers opposite-axis
+    /// `min`/`max` constraints before finalizing either dimension (CSS Sizing Level 4 §5.2).
+    func testAspectRatioTransfersOppositeAxisConstraintsForAutoBadgeAxes() throws {
+        let p = Presenter()
+        defer { p.reset() }
+        let magenta: [Double] = [255, 0, 255, 255]
+        let itemFrame = CGRect(x: 180, y: 8, width: 36, height: 36)
+        let viewport = CGRect(x: 0, y: 0, width: 402, height: 874)
+
+        func paintedSize(_ extraStyle: [String: Any]) throws -> CGSize {
+            var style: [String: Any] = ["background_color": magenta]
+            for (k, v) in extraStyle { style[k] = v }
+            let face = try makeBarFace(symbol: "bell", itemBadge: [
+                "text": NSNull(), "background": magenta, "style": style,
+            ])
+            p.buttonFace = { _ in face }
+            p.apply(wireBatch([
+                ["op": "create", "id": 100, "kind": "view", "props": ["semanticTag": "header"]],
+                ["op": "create", "id": 1, "kind": "control", "handlers": ["press"], "props": ["type": "button", "accessibilityLabel": "Dot"]],
+                ["op": "children", "id": 100, "ids": [1]],
+                ["op": "roots", "ids": [100]],
+            ]))
+            let badge = try XCTUnwrap(HeaderShape.Item(try XCTUnwrap(p.views[1])).itemBadge)
+            return try XCTUnwrap(badge.paint(
+                for: itemFrame, visibleBounds: viewport, tint: .systemBlue,
+                dimmed: false, dark: false, rtl: false, scale: 3, usesSystemBadge: true
+            )).frame.size
+        }
+
+        let sq = try paintedSize(["aspect_ratio": [1.0, 0.0], "min_width": 18, "min_height": 30])
+        XCTAssertEqual(sq.width, 30, accuracy: 0.1, "min-height=30 transfers through aspect-ratio=1 to width=30")
+        XCTAssertEqual(sq.height, 30, accuracy: 0.1)
+
+        let wide = try paintedSize(["aspect_ratio": [2.0, 0.0], "min_width": 10, "min_height": 20])
+        XCTAssertEqual(wide.width, 40, accuracy: 0.1, "min-height=20 transfers through aspect-ratio=2 to width=40")
+        XCTAssertEqual(wide.height, 20, accuracy: 0.1)
+
+        let capped = try paintedSize(["aspect_ratio": [1.0, 0.0], "max_height": 12])
+        XCTAssertEqual(capped.width, 12, accuracy: 0.1, "max-height=12 transfers through aspect-ratio=1 to width=12")
+        XCTAssertEqual(capped.height, 12, accuracy: 0.1)
+
+        let ownMaxWins = try paintedSize(["aspect_ratio": [1.0, 0.0], "max_width": 24, "min_height": 30])
+        XCTAssertEqual(ownMaxWins.width, 24, accuracy: 0.1, "own max-width bounds transferred min-height")
+        XCTAssertEqual(ownMaxWins.height, 30, accuracy: 0.1)
+
+        let ownMinWins = try paintedSize(["aspect_ratio": [1.0, 0.0], "min_width": 30, "max_height": 20])
+        XCTAssertEqual(ownMinWins.width, 30, accuracy: 0.1, "own min-width beats transferred max-height")
+        XCTAssertEqual(ownMinWins.height, 20, accuracy: 0.1)
+    }
 }
 #endif

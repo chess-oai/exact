@@ -88,3 +88,69 @@ fn held_facts_keep_the_apps_own_choices_until_handed_back() {
     r.hold_facts(None).unwrap();
     assert_eq!(r.root_font_size(), 24.0, "handed back: the app's 24");
 }
+
+/// `setMode` checks every member of an enum value or axis against the design's
+/// axes at compile time, just as literals are checked (#3506).
+#[test]
+fn set_mode_checks_enum_values_and_axes_at_compile_time() {
+    let valid = r#"component App
+  state style: enum<"black", "dim"> = "dim"
+  state axis: enum<"dark-style"> = "dark-style"
+  action apply
+    setMode("dark-style", style)
+    setMode(axis, style)
+  view
+    button press=apply testId="apply"
+      text "Apply"
+"#;
+    let path = app(
+        "set-mode-enum",
+        &[("app.forma", MODES), ("app.contract", valid)],
+    );
+    let mut r = booted(contract::compile_path(&path).unwrap());
+    press(&mut r, "apply");
+    assert_eq!(r.modes(), [("dark-style".to_string(), "dim".to_string())]);
+
+    // An enum holding an undeclared value of the target axis is refused.
+    let bad_val = r#"component App
+  state style: enum<"black", "grey"> = "black"
+  action apply
+    setMode("dark-style", style)
+  view
+    button press=apply
+      text "Apply"
+"#;
+    std::fs::write(&path, bad_val).unwrap();
+    let err = contract::compile_path(&path).unwrap_err();
+    assert_eq!(err.id, "forma-mode");
+    assert!(err.message.contains("`grey`"), "{err:?}");
+
+    // Single-member enum axis with an invalid enum value is also refused.
+    let bad_single_axis_val = r#"component App
+  state axis: enum<"dark-style"> = "dark-style"
+  state style: enum<"dim", "grey"> = "dim"
+  action apply
+    setMode(axis, style)
+  view
+    button press=apply
+      text "Apply"
+"#;
+    std::fs::write(&path, bad_single_axis_val).unwrap();
+    let err = contract::compile_path(&path).unwrap_err();
+    assert_eq!(err.id, "forma-mode");
+    assert!(err.message.contains("`grey`"), "{err:?}");
+
+    // An enum axis containing an unknown axis name is refused.
+    let bad_axis = r#"component App
+  state axis: enum<"dark-style", "contrast"> = "dark-style"
+  action apply
+    setMode(axis, "dim")
+  view
+    button press=apply
+      text "Apply"
+"#;
+    std::fs::write(&path, bad_axis).unwrap();
+    let err = contract::compile_path(&path).unwrap_err();
+    assert_eq!(err.id, "forma-mode");
+    assert!(err.message.contains("`contrast`"), "{err:?}");
+}

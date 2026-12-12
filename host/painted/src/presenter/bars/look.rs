@@ -176,12 +176,16 @@ pub struct Top {
     pub title: String,
     /// The heading's computed text direction, independent of the header's placement.
     pub title_direction: Direction,
+    /// The colour the author wrote directly on the heading, as it resolves now.
+    pub title_color: Option<[u8; 4]>,
     /// The supporting subtitle node, when the header supplies one (LLP 1115.001 D11).
     pub subtitle_node: Option<ViewId>,
     /// The supporting subtitle text, empty when absent.
     pub subtitle: String,
     /// The subtitle's computed text direction, independent of the header's placement.
     pub subtitle_direction: Direction,
+    /// The colour the author wrote directly on the subtitle, as it resolves now.
+    pub subtitle_color: Option<[u8; 4]>,
     /// Whether it has the Up arrow: the route is pushed.
     pub up: bool,
     /// The buttons before the heading, and those after it.
@@ -231,11 +235,26 @@ pub(super) struct BarFill {
     pub ground: [u8; 4],
 }
 
+/// Authored `color`, or ink derived from an authored `background-color`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BarInk {
+    Authored([u8; 4]),
+    Derived([u8; 4]),
+}
+
+impl BarInk {
+    pub(super) fn color(self) -> [u8; 4] {
+        match self {
+            Self::Authored(ink) | Self::Derived(ink) => ink,
+        }
+    }
+}
+
 /// CSS written on the element the bar replaces (LLP 1115.001 D11).
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub(super) struct BarColors {
     pub container: Option<BarFill>,
-    pub ink: Option<[u8; 4]>,
+    pub ink: Option<BarInk>,
     pub seed: Option<([u8; 3], f32)>,
 }
 
@@ -524,6 +543,18 @@ impl Layout {
         lit: Option<Lit>,
         title_opacity: TitleOpacity,
     ) {
+        self.paint_bar(backend, engine, lit, None, title_opacity);
+    }
+
+    /// Paint the bar with an optional Material hover state layer (8%, LLP 1115.001 D11).
+    pub(in crate::presenter) fn paint_bar(
+        &self,
+        backend: &mut dyn Backend,
+        engine: &mut TextEngine,
+        lit: Option<Lit>,
+        hovered: Option<usize>,
+        title_opacity: TitleOpacity,
+    ) {
         let ts = Transform::identity();
         let all = Shape::rect((0.0, 0.0, self.size.0, self.size.1));
         backend.fill(&all, self.container, ts);
@@ -535,6 +566,14 @@ impl Layout {
                 Item::Badge(badge) => badge.paint(backend, engine, ts),
                 _ => {}
             }
+        }
+        if let Some(target) = hovered
+            .filter(|i| lit.map(|l| l.0) != Some(*i))
+            .and_then(|i| self.targets.get(i))
+        {
+            let (shape, mut tint) = target.layer;
+            tint[3] = (f32::from(tint[3]) * crate::paint::material::hover_opacity()).round() as u8;
+            backend.fill(&shape, tint, ts);
         }
         if let Some((target, ripple)) = lit.and_then(|(i, r)| Some((self.targets.get(i)?, r))) {
             let (shape, mut tint) = target.layer;
@@ -661,7 +700,7 @@ impl Layout {
             .colors
             .container
             .map_or_else(|| base.color(dark), |f| f.paint);
-        let content = inputs.colors.ink;
+        let content = inputs.colors.ink.map(BarInk::color);
         let title_ink = content.unwrap_or_else(|| Role::OnSurface.color(dark));
         if top.up {
             let ink = title_ink;
@@ -817,13 +856,21 @@ impl Layout {
                 .min(right - edge - col_w)
                 .max(left + edge);
             let slot = Some((left + edge, y0, room, h));
+            let heading_ink = top.title_color.unwrap_or(title_ink);
             if let Some((sub_node, sub_p, _)) = sub {
-                let sub_ink = content.unwrap_or_else(|| Role::OnSurfaceVariant.color(dark));
+                let sub_ink = top.subtitle_color.unwrap_or_else(|| {
+                    match (inputs.colors.ink, inputs.colors.container) {
+                        (None, _) => Role::OnSurfaceVariant.color(dark),
+                        (Some(BarInk::Authored(ink)), _) => ink,
+                        (Some(BarInk::Derived(_)), Some(fill)) => ink::subtitle_ink_on(fill.ground),
+                        (Some(BarInk::Derived(plain)), None) => plain,
+                    }
+                });
                 let col_y = middle(p.height + sub_p.height);
                 items.push(Item::Text(
                     p.clone(),
                     (label_x(&p, x, 0.), col_y),
-                    title_ink,
+                    heading_ink,
                     heading,
                     slot,
                 ));
@@ -836,7 +883,7 @@ impl Layout {
                 ));
             } else {
                 let at = (label_x(&p, x, 0.), middle(p.height));
-                items.push(Item::Text(p, at, title_ink, heading, slot));
+                items.push(Item::Text(p, at, heading_ink, heading, slot));
             }
         }
         if top.direction == Direction::Rtl {
@@ -948,10 +995,10 @@ impl Layout {
             || Role::SecondaryContainer.color(dark),
             |s| opaque(s.secondary_container()),
         );
-        let inactive = inputs
-            .colors
-            .ink
-            .unwrap_or_else(|| told(Material::OnSurfaceVariant, dark, 0xFF49_454F, 0xFFCA_C4D0));
+        let inactive =
+            inputs.colors.ink.map(BarInk::color).unwrap_or_else(|| {
+                told(Material::OnSurfaceVariant, dark, 0xFF49_454F, 0xFFCA_C4D0)
+            });
         let (mut items, mut targets) = (Vec::new(), Vec::new());
         for (index, tab) in bottom.tabs.iter().enumerate() {
             let x = inputs.sides.0 + (cell + nav.item_gap) * index as f32;
@@ -1075,6 +1122,7 @@ impl Layout {
                         inputs
                             .colors
                             .ink
+                            .map(BarInk::color)
                             .unwrap_or_else(|| Role::OnSurface.color(dark))
                     },
                 ),

@@ -320,6 +320,8 @@ extension Runtime {
 extension Batch {
     /// The ops after which a native control's state may differ.
     static let dropsFace: Set<BatchOp.Kind> = [.create, .renew, .props, .style, .children, .paragraph, .flow, .frame, .fieldContent]
+    /// The ops that change the tree, after which a radio's group may differ.
+    static let structuralOps: Set<BatchOp.Kind> = [.create, .destroy, .children, .roots, .renew, .exit, .flight, .land, .reorder]
     /// On the owner as the batch is read, with the runtime as it made it, the
     /// state of the native controls it may change that differs from what the
     /// last batch read carried: the face of each button and the options of
@@ -337,7 +339,7 @@ extension Batch {
                 if let type = op.props["type"] { runtime.controlTypes[op.id] = type } else if op.clear.contains("type") { runtime.controlTypes[op.id] = "" }
                 asked.insert(op.id)
             }
-            if BatchFootprint.structuralOps.contains(op.op) { regroup = true }
+            if Self.structuralOps.contains(op.op) { regroup = true }
         }
         if controls { asked.formUnion(runtime.controlTypes.keys) }
         if regroup || !asked.isEmpty { asked.formUnion(runtime.controlTypes.filter { $0.value == "radio" }.keys) }

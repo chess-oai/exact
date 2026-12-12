@@ -26,7 +26,8 @@ let PopoverOpen;
  * and one without the popover API presents a popover route as a sheet, which still has to close. */
 export const knowsPopoverOpen = () => PopoverOpen ??= globalThis.CSS?.supports?.("selector(:popover-open)") ?? true;
 /** Whether `el` is an open popover: none is where the browser does not know `:popover-open`. */
-export const openPopover = (el) => !!el && knowsPopoverOpen() && el.matches(":popover-open");
+export const openPopover = (el) => !!el && knowsPopoverOpen() && (globalThis.Element?.prototype?.matches && el instanceof Element
+  ? Element.prototype.matches.call(el, ":popover-open") : el.matches(":popover-open"));
 /** The selector list `selector` and, where the browser knows `:popover-open`, `popovers` too. */
 export const withOpenPopovers = (selector, popovers = ":popover-open") => (knowsPopoverOpen() ? `${selector},${popovers}` : selector);
 let TopLayer;

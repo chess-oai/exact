@@ -11,6 +11,7 @@
 
 mod bound;
 mod budget;
+mod calc_length;
 mod check;
 mod checked;
 mod color_fn;
@@ -43,7 +44,9 @@ mod trace;
 mod typeface;
 
 pub use bound::{MAX_AXES, MAX_REFERENCE_DEPTH, MAX_WHENS};
+pub use calc_length::{CalcLength, CalcTerm, MAX_CALC_DEPTH, MAX_CALC_VALUES};
 pub use check::{Checked, MAX_TUPLES};
+pub use color_fn::Written;
 pub use component::{Component, Param};
 pub use css::{MAX_VALUE_BYTES, MAX_VALUE_DEPTH};
 pub use edit::{apply, apply_all, apply_all_with, undo, Edited, Op, WhenLine};
@@ -455,13 +458,10 @@ fn modes_of(design: &Design, tuple: usize) -> String {
     out.join(" ")
 }
 
-/// The lowest contrast white text has over the colour of the token that
-/// overrides `role` (by the schema's name), over the tuples and both
-/// schemes, and whether it falls in dark: what a filled button's white
-/// label reads at on `AccentColor` (LLP 1116.019 D3). None when no token
-/// overrides the role or its colour is the host's.
-pub fn white_over(tokens: &[Checked], role: &str) -> Option<(f64, bool)> {
-    let t = tokens.iter().find(|t| t.role.as_deref() == Some(role))?;
+/// The lowest contrast white text has over a single folded colour token,
+/// over its tuples and both schemes, and whether it falls in dark. None when
+/// the colour is the host's or not opaque.
+pub(crate) fn white_over_token(t: &Checked) -> Option<(f64, bool)> {
     let mut lowest: Option<(f64, bool)> = None;
     for v in t.values.iter().filter_map(Value::color) {
         let sides = match v {
@@ -478,6 +478,16 @@ pub fn white_over(tokens: &[Checked], role: &str) -> Option<(f64, bool)> {
         }
     }
     lowest
+}
+
+/// The lowest contrast white text has over the colour of the token that
+/// overrides `role` (by the schema's name), over the tuples and both
+/// schemes, and whether it falls in dark: what a filled button's white
+/// label reads at on `AccentColor` (LLP 1116.019 D3). None when no token
+/// overrides the role or its colour is the host's.
+pub fn white_over(tokens: &[Checked], role: &str) -> Option<(f64, bool)> {
+    let t = tokens.iter().find(|t| t.role.as_deref() == Some(role))?;
+    white_over_token(t)
 }
 
 /// WCAG 2's contrast ratio of a text colour over a background, each

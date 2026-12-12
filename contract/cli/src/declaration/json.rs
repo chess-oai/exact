@@ -79,13 +79,19 @@ pub(super) fn shape_order(
         .collect())
 }
 
-/// Collect the interface's own and imported record declarations before checking its agent words.
-pub(crate) fn agent_shapes(root: &std::path::Path, package: &str) -> Result<Value, String> {
+/// Collect the interface's own and imported record declarations before checking its agent words,
+/// also returning every file read and path consulted so a test cache records them in its manifest.
+pub(crate) fn agent_shapes_with_inputs(
+    root: &std::path::Path,
+    package: &str,
+) -> Result<(Value, Vec<std::path::PathBuf>), String> {
     let root = std::path::absolute(root.join(".")).map_err(|e| e.to_string())?;
     let mut consulted = Vec::new();
     let source =
         crate::resolve::resolve(package, &root, &crate::Origin::App, &root, &mut consulted)
             .map_err(|(_, why)| why)?;
+    consulted.push(source.key.clone());
+    crate::observe_file(&source.key);
     let declaration: Value =
         serde_json::from_slice(&std::fs::read(&source.key).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -98,7 +104,7 @@ pub(crate) fn agent_shapes(root: &std::path::Path, package: &str) -> Result<Valu
         contract_syntax::Span::default(),
         |name, shape| shapes[name] = shape.clone(),
     )?;
-    Ok(shapes)
+    Ok((shapes, consulted))
 }
 
 // Compiler-declared records such as DOMRect have the same field types in a package.

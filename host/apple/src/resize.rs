@@ -233,30 +233,52 @@ impl<D: DataSource> Host<D> {
     /// Observe the viewport at the host's time, laying out due timer commits
     /// before resize notifications choose their depth threshold.
     pub fn resize_at(&mut self, width: f32, height: f32, now_ms: f64) -> String {
+        let _roles = self.runner.bind_roles(); // Its own (LLP 1121 stage 5).
         let candidate = exact_runner::Viewport {
             width: f64::from(width),
             height: f64::from(height),
             ..self.runner.viewport()
         };
         if let Err(e) = candidate.validate() {
-            return self.finish(Batch::new(), Some(format!("viewport: {e:?}")));
+            return self.refuse_call(format!("viewport: {e:?}"));
         }
-        self.now_ms = now_ms.max(self.now_ms);
+        if let Err(batch) = self.advance_clock(now_ms) {
+            return batch;
+        }
+        let owned = self.runner.enter_fire_budget();
         let (batch, error) = self.settle_resize_clock(Batch::new(), None);
-        self.resize_inner(width, height, None, batch, error, None)
+        let out = if batch.needs_apply {
+            self.defer_pending_view(super::fold::PendingView::resize(
+                (width, height),
+                self.now_ms,
+            ));
+            self.finish(batch, error)
+        } else if let Some(mut pending) = self.presence.pending_view.take() {
+            pending.merge(super::fold::PendingView::resize(
+                (width, height),
+                self.now_ms,
+            ));
+            self.apply_pending_view(pending, batch, error).0
+        } else {
+            self.resize_inner((width, height), None, None, true, batch, error, None)
+                .0
+        };
+        if owned {
+            self.runner.clear_fire_budget();
+        }
+        out
     }
 
-    pub(super) fn settle_resize_clock(
+    pub(super) fn commit_settled_receipts(
         &mut self,
-        batch: Batch,
+        receipts: &[Timed],
         error: Option<String>,
+        batch: Batch,
     ) -> (Batch, Option<String>) {
-        let advanced = self.runner.advance_timed(self.now_ms);
-        let error = error.or_else(|| advanced.error.map(|e| format!("{e:?}")));
-        if advanced.receipts.is_empty() {
+        if receipts.is_empty() {
             return (batch, error);
         }
-        let (mut batch, error) = self.commit_tree(&advanced.receipts, error, batch);
+        let (mut batch, error) = self.commit_tree(receipts, error, batch);
         let arrange = self.arrange_after_commit(&mut batch);
         self.group_after_commit(&mut batch);
         self.persist();
@@ -268,40 +290,79 @@ impl<D: DataSource> Host<D> {
         (batch, error.or(arrange))
     }
 
+    pub(super) fn settle_resize_clock(
+        &mut self,
+        mut batch: Batch,
+        error: Option<String>,
+    ) -> (Batch, Option<String>) {
+        let advanced = self.runner.advance_timed(self.now_ms);
+        let error = error.or_else(|| advanced.error.map(|e| format!("{e:?}")));
+        batch.needs_apply |= advanced.needs_apply;
+        self.commit_settled_receipts(&advanced.receipts, error, batch)
+    }
+
     /// Deliver the element resize event as the browser's loop does (Resize
     /// Observer 1 §3.4.1): every `resize` node whose content box changed,
     /// each round deeper than the last one's shallowest, each round's
     /// commits laid out and presented into `batch` before the next looks.
     pub(super) fn resize_rounds(
         &mut self,
+        batch: Batch,
+        error: Option<String>,
+    ) -> (Batch, Option<String>) {
+        let owned = self.runner.enter_fire_budget();
+        let out = self.resize_rounds_budgeted(batch, error);
+        if owned {
+            self.runner.clear_fire_budget();
+        }
+        out
+    }
+
+    fn resize_rounds_budgeted(
+        &mut self,
         mut batch: Batch,
         mut error: Option<String>,
     ) -> (Batch, Option<String>) {
+        // Settle timers due before the first round when the host's clock moved
+        // ahead of the runner without already settling (e.g. a tick before an
+        // inset change). Never settle again between rounds: a shared budget
+        // bounds firing and a newly armed `change` action waits for the next turn.
+        if !self.runner.resize_due(0).is_empty()
+            && !batch.needs_apply
+            && error.is_none()
+            && self.runner.now_ms() < self.now_ms
+        {
+            (batch, error) = self.settle_resize_clock(batch, error);
+        }
         let mut depth = 0;
         loop {
-            if self.runner.resize_due(depth).is_empty() {
-                break;
-            }
-            // Advancing can change a shallower observed box. Its receipts
-            // must be laid out before gathering this round, not after delivery.
-            (batch, error) = self.settle_resize_clock(batch, error);
             let due = self.runner.resize_due(depth);
             let Some(&(_, _, shallowest)) = due.first() else {
                 break;
             };
             depth = shallowest + 1;
             let mut receipts = Vec::new();
-            for (view, rect, _) in due {
-                if !self.runner.resize_delivered(view, rect) {
-                    continue;
+            {
+                let prev = self.in_resize.replace(true);
+                struct Reset<'a>(&'a std::cell::Cell<bool>, bool);
+                impl Drop for Reset<'_> {
+                    fn drop(&mut self) {
+                        self.0.set(self.1);
+                    }
                 }
-                match self.runner.dispatch(view, Event::Resize(rect)) {
-                    Ok(receipt) => receipts.push(Timed {
-                        at_ms: self.now_ms,
-                        receipt,
-                    }),
-                    Err(e) => {
-                        error.get_or_insert(format!("{e:?}"));
+                let _guard = Reset(&self.in_resize, prev);
+                for (view, rect, _) in due {
+                    if !self.runner.resize_delivered(view, rect) {
+                        continue;
+                    }
+                    match self.runner.dispatch(view, Event::Resize(rect)) {
+                        Ok(receipt) => receipts.push(Timed {
+                            at_ms: self.now_ms,
+                            receipt,
+                        }),
+                        Err(e) => {
+                            error.get_or_insert(format!("{e:?}"));
+                        }
                     }
                 }
             }
@@ -590,5 +651,142 @@ mod intersect_tests {
         assert_eq!(h.runner().slot("count"), Some(&Value::Number(1.0)));
         assert_eq!(h.runner().slot("inside"), Some(&Value::Bool(true)));
         assert_eq!(h.runner().slot("ratio"), Some(&Value::Number(1.0)));
+    }
+
+    #[test]
+    fn settle_resize_clock_defers_viewport_change_until_yielded_change_runs() {
+        use exact_plan::Value;
+        let source = r#"shape Viewport
+  width: number
+  height: number
+component App
+  resource vp = exactViewport() as shape Viewport
+  state armed = false
+  state seen = 0
+  state rseen = 0
+  action arm
+    focus("field")
+    armed = true
+  action record
+    seen = vp.height
+  action resized(w: number, h: number, r: DOMRectReadOnly)
+    rseen = h
+  task t mount
+    after(100, arm)
+  task w when armed key=armed
+    change(record)
+  view
+    column width="100%" height="100%" resize=resized
+      input id="field" aria-label="field" height=20
+"#;
+        let plan = contract::compile(source).unwrap().encode();
+        for via_view in [false, true] {
+            let (mut h, _) = Host::boot(
+                &plan,
+                Empty,
+                Box::new(exact_kernel::MonospaceMeasurer::default()),
+                400.,
+                200.,
+            )
+            .unwrap();
+            let b0: serde_json::Value = serde_json::from_str(&if via_view {
+                h.set_view_at(
+                    None,
+                    None,
+                    None,
+                    Some((400., 600.)),
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    crate::host::OwnerReports::default(),
+                    Some(100.),
+                )
+            } else {
+                h.resize_at(400., 600., 100.)
+            })
+            .unwrap();
+            assert!(b0["error"].is_null(), "{b0}");
+            assert_eq!(h.runner.slot("armed"), Some(&Value::Bool(true)));
+            assert_eq!(
+                h.runner.slot("seen"),
+                Some(&Value::Number(0.)),
+                "change must not run in the arming batch (via_view={via_view})"
+            );
+            assert_eq!(
+                h.viewport(),
+                (400., 200.),
+                "viewport resize must wait for the yielded change action (via_view={via_view})"
+            );
+            assert_eq!(b0["timer_due_ms"].as_f64(), Some(100.));
+            let b1: serde_json::Value = serde_json::from_str(&h.advance(100.)).unwrap();
+            assert!(b1["error"].is_null(), "{b1}");
+            assert_eq!(
+                h.runner.slot("seen"),
+                Some(&Value::Number(200.)),
+                "yielded change must observe the pre-resize viewport (via_view={via_view})"
+            );
+            assert_eq!(b1["timer_due_ms"].as_f64(), Some(100.));
+            let b2: serde_json::Value = serde_json::from_str(&h.advance(100.)).unwrap();
+            assert!(b2["error"].is_null(), "{b2}");
+            assert_eq!(h.viewport(), (400., 600.));
+            assert_eq!(h.runner.slot("rseen"), Some(&Value::Number(600.)));
+            assert!(b2["timer_due_ms"].is_null(), "{b2}");
+        }
+    }
+
+    #[test]
+    fn resize_rounds_shares_one_fire_budget_and_defers_newly_armed_change() {
+        use exact_plan::Value;
+        let source = r#"component App
+  state n = 0
+  state armed = false
+  state ran = false
+  action inc
+    n = n + 1
+  action mark
+    ran = true
+  action resized(w: number, h: number, r: DOMRectReadOnly)
+    if h == 600
+      armed = true
+  task tick mount
+    every(1, inc)
+  task w when armed key=armed
+    change(mark)
+  view
+    column width="100%" height="100%" resize=resized
+      view width=10 height=10
+"#;
+        let plan = contract::compile(source).unwrap().encode();
+        let (mut h, _) = Host::boot(
+            &plan,
+            Empty,
+            Box::new(exact_kernel::MonospaceMeasurer::default()),
+            400.,
+            200.,
+        )
+        .unwrap();
+        let b0: serde_json::Value = serde_json::from_str(&h.resize_at(400., 600., 5000.)).unwrap();
+        assert_eq!(
+            b0["error"],
+            serde_json::json!("TimerFireLimit { limit: 4096 }"),
+            "{b0}"
+        );
+        assert_eq!(
+            h.runner.slot("n"),
+            Some(&Value::Number(4096.)),
+            "resize_rounds must not grant another fire budget"
+        );
+        assert_eq!(h.runner.slot("armed"), Some(&Value::Bool(true)));
+        assert_eq!(
+            h.runner.slot("ran"),
+            Some(&Value::Bool(false)),
+            "change armed during resize_rounds must wait for the next batch"
+        );
+        let _ = h.advance(5000.);
+        let _ = h.advance(5000.);
+        assert_eq!(h.runner.slot("ran"), Some(&Value::Bool(true)));
     }
 }

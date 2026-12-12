@@ -74,7 +74,7 @@ impl<D: DataSource> Presenter<D> {
     }
 
     /// Read both again, after anything that moved the pointer or a contact.
-    pub(super) fn refresh_feedback(&mut self) {
+    pub(crate) fn refresh_feedback(&mut self) {
         // A finger hovers nothing; a held contact is not also a hover (but
         // for a `:hover` look, as CSS's is).
         let hit = match self.hover_point {
@@ -193,12 +193,22 @@ impl<D: DataSource> Presenter<D> {
         // A look painted or taken off is no flow damage's small region.
         if !moved.is_empty() {
             self.host.flow_damage.repaint();
+            self.host.invalidate_svg_hit();
         }
         for id in moved {
             self.host.look_motion(id);
             if let Some(node) = self.host.kernel().node(id) {
                 let key = node.key;
-                self.host.row_dirty.node(key);
+                let inherits = node.looks().iter().any(|(_, l)| {
+                    l.mask
+                        .union(l.written)
+                        .intersects(exact_kernel::StyleMask::INHERITED)
+                });
+                if inherits {
+                    self.host.row_dirty.inherited(key);
+                } else {
+                    self.host.row_dirty.node(key);
+                }
                 self.dirty = true;
             }
         }

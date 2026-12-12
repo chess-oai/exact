@@ -66,6 +66,7 @@
     }, ...options);
   }
 
+  const isHome = () => location.pathname === '/docs';
   const linkText = control => control.getAttribute('aria-label') ?? control.innerText.trim().split('\n')[0];
   const homeSection = control =>
     control.closest('[data-home-section]')?.dataset.homeSection ?? control.closest('header, main, footer')?.localName ?? 'sidebar';
@@ -78,7 +79,7 @@
       send(vote === 'yes' ? 'page_vote_up' : 'page_vote_down', { event_category: 'Page vote', value: location.pathname });
       return;
     }
-    if (location.pathname !== '/') return;
+    if (!isHome()) return;
     const params = { section: homeSection(control), link_text: linkText(control) };
     send('home_click', control instanceof HTMLAnchorElement ? { ...params, link_url: control.href } : params);
   }, true);
@@ -88,7 +89,7 @@
   const sectionViews = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const section = entry.target.dataset.homeSection;
-      if (!entry.isIntersecting || !section || location.pathname !== '/') continue;
+      if (!entry.isIntersecting || !section || !isHome()) continue;
       sectionViews.unobserve(entry.target);
       if (viewed.has(section)) continue;
       viewed.add(section);
@@ -101,7 +102,7 @@
       viewedPath = location.pathname;
       viewed.clear();
     }
-    if (location.pathname !== '/') return;
+    if (!isHome()) return;
     for (const section of document.querySelectorAll('[data-home-section]')) sectionViews.observe(section);
   }
 

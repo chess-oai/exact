@@ -189,3 +189,172 @@ fn a_hidden_maximized_window_is_described_filling_the_work_area() {
         }
     );
 }
+
+#[test]
+fn multi_dpi_css_and_physical_bounds_round_trip_across_monitors() {
+    use crate::displays::{css_rect_to_physical, physical_rect_to_css, screens, Monitor};
+    use exact_painted::desktop::WindowBounds;
+
+    // Primary 3440x1440 at 150% beside secondary 1920x1080 at 100%, matching a mixed-DPI setup.
+    let monitors = vec![
+        Monitor {
+            rect: [0, 0, 3440, 1440],
+            work: [0, 0, 3440, 1368],
+            scale: 1.5,
+            primary: true,
+            label: "Primary".into(),
+            ..Monitor::default()
+        },
+        Monitor {
+            rect: [3440, 0, 5360, 1080],
+            work: [3440, 0, 5360, 1040],
+            scale: 1.0,
+            primary: false,
+            label: "Secondary".into(),
+            ..Monitor::default()
+        },
+    ];
+    let details = screens(&monitors, Some(0), None);
+    let primary = &details.screens[0];
+    let secondary = &details.screens[1];
+
+    // Docking 12 CSS px inside the primary (150% DPI) work area round-trips cleanly.
+    let dock_primary = [
+        primary.avail[0] + 12.0,
+        primary.avail[1] + 12.0,
+        480.0,
+        302.0,
+    ];
+    let (phys_p, idx_p) = css_rect_to_physical(&monitors, dock_primary).unwrap();
+    assert_eq!(idx_p, 0);
+    assert_eq!(phys_p, [18, 18, 18 + 720, 18 + 453]);
+    assert_eq!(
+        physical_rect_to_css(&monitors, Some(0), phys_p),
+        Some(WindowBounds {
+            screen_x: dock_primary[0],
+            screen_y: dock_primary[1],
+            outer_width: 480.0,
+            outer_height: 302.0,
+        })
+    );
+
+    // Docking 12 CSS px inside the secondary (100% DPI) work area lands on the secondary monitor.
+    let dock_secondary = [
+        secondary.avail[0] + 12.0,
+        secondary.avail[1] + 12.0,
+        480.0,
+        302.0,
+    ];
+    let (phys_s, idx_s) = css_rect_to_physical(&monitors, dock_secondary).unwrap();
+    assert_eq!(idx_s, 1);
+    assert_eq!(phys_s, [3452, 12, 3452 + 480, 12 + 302]);
+    assert_eq!(
+        physical_rect_to_css(&monitors, Some(1), phys_s),
+        Some(WindowBounds {
+            screen_x: dock_secondary[0],
+            screen_y: dock_secondary[1],
+            outer_width: 480.0,
+            outer_height: 302.0,
+        })
+    );
+
+    // Non-finite or overflow coordinates are refused.
+    assert!(css_rect_to_physical(&monitors, [1e15, 0.0, 480.0, 302.0]).is_err());
+    assert!(css_rect_to_physical(&monitors, [0.0, 0.0, 0.0, 302.0]).is_err());
+}
+
+#[test]
+fn clamp_bounds_rect_enforces_minimum_and_work_area() {
+    let work = [0, 0, 1920, 1040];
+    assert_eq!(
+        clamp_bounds_rect([12, 12, 492, 314], work, (200, 150)),
+        [12, 12, 492, 314]
+    );
+    assert_eq!(
+        clamp_bounds_rect([12, 12, 112, 92], work, (200, 150)),
+        [12, 12, 212, 162]
+    );
+    assert_eq!(
+        clamp_bounds_rect([1700, 900, 2180, 1202], work, (200, 150)),
+        [1440, 738, 1920, 1040]
+    );
+}
+
+#[test]
+fn aspect_ratio_sizing_anchors_opposite_edges_and_preserves_minimums() {
+    let chrome = (16, 39);
+    let min_client = (160, 90);
+    let ratio = 16.0 / 9.0;
+
+    // Right edge drag: left & top anchored, height follows width.
+    let right = constrain_aspect_sizing(
+        [100, 80, 100 + 640 + chrome.0, 80 + 500 + chrome.1],
+        Some((480, 270)),
+        WMSZ_RIGHT,
+        chrome,
+        min_client,
+        ratio,
+    );
+    assert_eq!(right, [100, 80, 100 + 640 + chrome.0, 80 + 360 + chrome.1]);
+
+    // Left edge drag: right & top anchored.
+    let left = constrain_aspect_sizing(
+        [100, 80, 100 + 640 + chrome.0, 80 + 500 + chrome.1],
+        Some((480, 270)),
+        WMSZ_LEFT,
+        chrome,
+        min_client,
+        ratio,
+    );
+    assert_eq!(left[2], 100 + 640 + chrome.0);
+    assert_eq!(left[1], 80);
+    assert_eq!(left[3] - left[1] - chrome.1, 360);
+
+    // Top edge drag: bottom & left anchored, width follows height.
+    let top = constrain_aspect_sizing(
+        [100, 80, 100 + 500 + chrome.0, 80 + 450 + chrome.1],
+        Some((480, 270)),
+        WMSZ_TOP,
+        chrome,
+        min_client,
+        ratio,
+    );
+    assert_eq!(top[0], 100);
+    assert_eq!(top[3], 80 + 450 + chrome.1);
+    assert_eq!(top[2] - top[0] - chrome.0, 800);
+
+    // Top-left corner drag: bottom-right anchored; larger vertical delta drives width.
+    let top_left = constrain_aspect_sizing(
+        [100, 80, 100 + 490 + chrome.0, 80 + 450 + chrome.1],
+        Some((480, 270)),
+        WMSZ_TOPLEFT,
+        chrome,
+        min_client,
+        ratio,
+    );
+    assert_eq!(top_left[2], 100 + 490 + chrome.0);
+    assert_eq!(top_left[3], 80 + 450 + chrome.1);
+    assert_eq!(top_left[2] - top_left[0] - chrome.0, 800);
+    assert_eq!(top_left[3] - top_left[1] - chrome.1, 450);
+
+    // Minimum size clamp still honors ratio.
+    let tiny = constrain_aspect_sizing(
+        [100, 80, 100 + 40 + chrome.0, 80 + 40 + chrome.1],
+        None,
+        WMSZ_BOTTOMRIGHT,
+        chrome,
+        (160, 100),
+        ratio,
+    );
+    let cw = tiny[2] - tiny[0] - chrome.0;
+    let ch = tiny[3] - tiny[1] - chrome.1;
+    assert!(cw >= 160 && ch >= 100);
+    assert!(((f64::from(cw) / f64::from(ch)) - ratio).abs() < 0.02);
+
+    // Ratio 0 (unlocked) leaves proposed rectangle untouched.
+    let raw = [100, 80, 616, 619];
+    assert_eq!(
+        constrain_aspect_sizing(raw, None, WMSZ_BOTTOMRIGHT, chrome, min_client, 0.0),
+        raw
+    );
+}

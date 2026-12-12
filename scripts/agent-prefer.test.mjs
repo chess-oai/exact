@@ -3,10 +3,10 @@
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { LAUNCH_MEDIA, PREFERENCES, checkModeInPage, displayFeatures, displayModeCarrier, mediaHeard, parsePreferArgs, preferGroups, preferWeb } from './agent-prefer.mjs';
+import { LAUNCH_MEDIA, PREFERENCES, anyInputCarrier, checkModeInPage, displayFeatures, displayModeCarrier, mediaHeard, parsePreferArgs, preferGroups, preferWeb } from './agent-prefer.mjs';
 import { preferPlaywright } from './agent-playwright.mjs';
 import { MalformedOperation } from './agent-keys.mjs';
-import { checkDisplayMode, checkFold, checkPage, displayMode, evenSegments, foldBits, foldEnv, FOLD_EVENT, MAX_FOLD_AXIS, MAX_SEGMENT_RECTS, pageReporter, preferDisplayMode, preferFold, preferences, preferSteps, preparePrefer, rootFullscreen } from '../host/web/navigation/environment.js';
+import { anyInputCode, checkAnyInput, checkDisplayMode, checkFold, checkPage, displayMode, evenSegments, foldBits, foldEnv, FOLD_EVENT, MAX_FOLD_AXIS, MAX_SEGMENT_RECTS, mergeAnyInput, pageReporter, preferAnyInput, preferDisplayMode, preferFold, preferences, preferSteps, preparePrefer, rootFullscreen } from '../host/web/navigation/environment.js';
 import { glueDeclarations } from '../host/web/tests/glue-fixture.mjs';
 import { fixture as surfaceFixture } from '../host/web/tests/surface.mjs';
 
@@ -233,6 +233,10 @@ test('parsePreferArgs respects quoted values such as safe-area and preserves ext
     .toEqual({ extension: 'speech.listen={"heard":"pick up milk"}' });
 });
 
+function rollbackFakePage(pageFacts, beforePage, reqPage) {
+  pageFacts.prefer(Object.fromEntries(Object.keys(reqPage ?? {}).filter(k => k !== 'display-scale' && Object.hasOwn(beforePage, k)).map(k => [k, beforePage[k]])));
+}
+
 function makeFakeChrome({ w = 420, h = 900, dpr = 1, foldFallback = false } = {}) {
   const emulated = { ...LAUNCH_MEDIA };
   const state = { touch: false, displayMode: null, safeArea: undefined, fold: { posture: 'continuous', cols: 1, rows: 1, gap: 0 } };
@@ -247,7 +251,7 @@ function makeFakeChrome({ w = 420, h = 900, dpr = 1, foldFallback = false } = {}
   const modes = { density: 'cozy' };
   const modeValues = { density: ['cozy', 'compact', 'sparse'] };
   const calls = [], asked = [];
-  let failCallAt = -1, failFrameAt = -1, failAfterAsk = null, failAskMessage = null, callIndex = 0, frameIndex = 0, askedOnce = false;
+  let failCallAt = -1, failFrameAt = -1, failAfterAsk = null, failAskMessage = null, callIndex = 0, frameIndex = 0, askedOnce = false, lastRollback = null;
   const checkModes = (pins) => {
     for (const [a, v] of pins) {
       if (!modeValues[a]?.includes(v)) return `\`${a}=${v}\` names an axis or value the app's design lacks, or an axis twice`;
@@ -287,11 +291,11 @@ function makeFakeChrome({ w = 420, h = 900, dpr = 1, foldFallback = false } = {}
   };
   const carryDisplayMode = displayModeCarrier(call, state, value => `globalThis.__exactDisplayMode = ${JSON.stringify(value)};`);
   const frame = async () => {
-    if (askedOnce && failAfterAsk === 'frame') throw new Error('injected post-ask frame failure');
+    if (askedOnce && failAfterAsk === 'frame') { failAfterAsk = null; throw new Error('injected post-ask frame failure'); }
     if (!askedOnce && frameIndex++ === failFrameAt) throw new Error(`injected frame failure at ${failFrameAt}`);
   };
   const evaluate = async (expression) => {
-    if (askedOnce && failAfterAsk === 'readback') throw new Error('injected post-ask readback failure');
+    if (askedOnce && failAfterAsk === 'readback') { failAfterAsk = null; throw new Error('injected post-ask readback failure'); }
     if (expression === 'devicePixelRatio') return dpr;
     if (expression === '({ w: innerWidth, h: innerHeight })') return { w, h };
     if (expression === "dispatchEvent(new Event('resize'))") return true;
@@ -311,6 +315,7 @@ function makeFakeChrome({ w = 420, h = 900, dpr = 1, foldFallback = false } = {}
     try { return (0, eval)(expression); } finally { globalThis.matchMedia = saved; globalThis.exact = savedExact; }
   };
   const ask = async (req) => {
+    if (req.rollback === true) { lastRollback?.(); lastRollback = null; return { ok: true }; }
     askedOnce = true;
     asked.push(structuredClone(req));
     if (failAskMessage) return { error: failAskMessage };
@@ -328,6 +333,13 @@ function makeFakeChrome({ w = 420, h = 900, dpr = 1, foldFallback = false } = {}
       const reply = { error: e.message, ...(e.malformed === true ? { malformed: true } : {}) };
       return MalformedOperation.reply(reply);
     } finally { globalThis.innerWidth = savedSize[0]; globalThis.innerHeight = savedSize[1]; }
+    const beforePage = pageFacts.read(), beforeFoldSub = structuredClone(globalThis.exact?.foldSubstitute ?? null), beforeDm = '__exactDisplayMode' in globalThis ? globalThis.__exactDisplayMode : null, beforeModes = { ...modes };
+    lastRollback = () => {
+      rollbackFakePage(pageFacts, beforePage, req.page);
+      if (req.fold) (globalThis.exact ??= {}).foldSubstitute = beforeFoldSub;
+      if (req.media?.['display-mode'] != null) { if (beforeDm == null) delete globalThis.__exactDisplayMode; else globalThis.__exactDisplayMode = beforeDm; }
+      for (const [a] of pins) modes[a] = beforeModes[a];
+    };
     pageFacts.prefer(req.page ?? {});
     globalThis.innerWidth = w; globalThis.innerHeight = h;
     let foldOut;
@@ -925,15 +937,15 @@ test('wasm agentNow/agentReply rolls back thrown steps, CSS priority, runner mod
   context.exact.gpu = prevGpu;
 });
 
-test('preferWeb post-apply frame or read-back failure leaves the command applied and says so', async () => {
+test('preferWeb post-apply frame or read-back failure rolls back both carrier and page state', async () => {
   for (const kind of ['frame', 'readback']) {
     const fake = makeFakeChrome();
     try {
-      const error = await fake.run(preferGroups({ 'prefers-color-scheme': 'dark', online: 'false' }), { afterAsk: kind }).then(() => null, e => e);
-      expect(error?.message).toMatch(/^prefer applied, then failed to read back:/);
-      const after = await fake.snapshot();
-      expect(after.emulated['prefers-color-scheme']).toBe('dark');
-      expect(after.page.online).toBe(false);
+      const before = await fake.snapshot();
+      const error = await fake.run(preferGroups({ 'prefers-color-scheme': 'dark', pointer: 'coarse', online: 'false' }), { afterAsk: kind }).then(() => null, e => e);
+      expect(error?.message).toContain(`injected post-ask ${kind} failure`);
+      expect(error?.message).not.toContain('prefer applied');
+      expect(await fake.snapshot()).toEqual(before);
     } finally { fake.cleanup(); }
   }
   // The carrier asks for no tags: the session's `tagged` reads them and adds them after the reply's own fields, as on main.
@@ -1280,7 +1292,7 @@ test('preferPlaywright cross product leaves emulated media and page facts unchan
     const platform = { devicePixelRatio: 1, document: { documentElement: { style }, getElementById: () => null }, navigator: {}, getComputedStyle: () => ({ fontSize: '16px' }) };
     const pageFacts = pageReporter(true, platform);
     const modes = { density: 'cozy' };
-    let failEmulate = false, failFrame = false, failAfterAsk = null, failAsk = null, askedOnce = false, emulateCalls = 0;
+    let failEmulate = false, failFrame = false, failAfterAsk = null, failAsk = null, askedOnce = false, emulateCalls = 0, lastRollback = null;
     const checkModes = (pins) => {
       for (const [a, v] of pins) if (a !== 'density' || !['cozy', 'compact', 'sparse'].includes(v)) return `\`${a}=${v}\` unknown`;
       return null;
@@ -1297,7 +1309,7 @@ test('preferPlaywright cross product leaves emulated media and page facts unchan
           globalThis.exact = { agentSettled() {}, modes: { check: checkModes } };
           try { return fn(arg); } finally { globalThis.exact = savedExact; }
         }
-        if (askedOnce && failAfterAsk === 'readback') throw new Error('injected readback failure');
+        if (askedOnce && failAfterAsk === 'readback') { failAfterAsk = null; throw new Error('injected readback failure'); }
         return {
           'prefers-reduced-motion': appliedMedia.reducedMotion, 'prefers-reduced-transparency': 'no-preference',
           'prefers-contrast': appliedMedia.contrast, 'prefers-color-scheme': appliedMedia.colorScheme,
@@ -1305,16 +1317,19 @@ test('preferPlaywright cross product leaves emulated media and page facts unchan
       },
     };
     const frame = async () => {
-      if (askedOnce && failAfterAsk === 'frame') throw new Error('injected post-ask frame failure');
+      if (askedOnce && failAfterAsk === 'frame') { failAfterAsk = null; throw new Error('injected post-ask frame failure'); }
       if (!askedOnce && failFrame) { failFrame = false; throw new Error('injected frame failure'); }
     };
     const ask = async (req) => {
+      if (req.rollback === true) { lastRollback?.(); lastRollback = null; return { ok: true }; }
       askedOnce = true;
       if (failAsk) return { error: failAsk };
       const why = checkModes(Object.entries(req.mode ?? {}));
       if (why) return { error: `prefer mode: ${why}` };
       try { checkPage(req.page, platform); }
       catch (e) { return MalformedOperation.reply({ error: e.message, ...(e.malformed === true ? { malformed: true } : {}) }); }
+      const beforePage = pageFacts.read(), beforeModes = { ...modes };
+      lastRollback = () => { rollbackFakePage(pageFacts, beforePage, req.page); for (const a of Object.keys(req.mode ?? {})) modes[a] = beforeModes[a]; };
       pageFacts.prefer(req.page ?? {});
       for (const [a, v] of Object.entries(req.mode ?? {})) modes[a] = v;
       return { page: pageFacts.read(), ...(req.mode ? { mode: { ...modes } } : {}) };
@@ -1378,21 +1393,21 @@ test('preferPlaywright cross product leaves emulated media and page facts unchan
     }
   }
   const fake = makePlaywrightFake();
+  const beforePost = await fake.snapshot();
   const error = await fake.run(preferGroups({ 'prefers-color-scheme': 'dark', online: 'false' }), { afterAsk: 'frame' }).then(() => null, e => e);
-  expect(error?.message).toMatch(/^prefer applied, then failed to read back:/);
-  expect((await fake.snapshot()).emulated['prefers-color-scheme']).toBe('dark');
+  expect(error?.message).toContain('injected post-ask frame failure');
+  expect(error?.message).not.toContain('prefer applied');
+  expect(await fake.snapshot()).toEqual(beforePost);
 
   // The Playwright carrier asks for no tags either; a rollback whose frame fails names that failure.
-  {
-    const asked = [];
-    const out = await preferPlaywright({
-      name: 'firefox', emulated: { 'prefers-color-scheme': 'light' }, ask: async req => { asked.push(req.op); return { page: { online: false } }; }, frame: async () => {},
-      page: { async emulateMedia() {}, async evaluate() { return { 'prefers-color-scheme': 'dark' }; } },
-      media: { 'prefers-color-scheme': 'dark' }, pageFacts: { online: false }, mode: {},
-    });
-    expect(asked).toEqual(['prefer']);
-    expect(Object.entries(out)).toEqual([['media', { 'prefers-color-scheme': 'dark' }], ['page', { online: false }]]);
-  }
+  const asked = [];
+  const out = await preferPlaywright({
+    name: 'firefox', emulated: { 'prefers-color-scheme': 'light' }, ask: async req => { asked.push(req.op); return { page: { online: false } }; }, frame: async () => {},
+    page: { async emulateMedia() {}, async evaluate() { return { 'prefers-color-scheme': 'dark' }; } },
+    media: { 'prefers-color-scheme': 'dark' }, pageFacts: { online: false }, mode: {},
+  });
+  expect(asked).toEqual(['prefer']);
+  expect(Object.entries(out)).toEqual([['media', { 'prefers-color-scheme': 'dark' }], ['page', { online: false }]]);
   // Persistent page.emulateMedia failure does not invoke rollback or append a false rollback suffix.
   let persistCalls = 0;
   const persistErr = await preferPlaywright({
@@ -1400,9 +1415,7 @@ test('preferPlaywright cross product leaves emulated media and page facts unchan
     page: { async emulateMedia() { persistCalls++; throw new Error('emulate unsupported'); }, async evaluate() { return {}; } },
     media: { 'prefers-color-scheme': 'dark' }, pageFacts: {}, mode: {},
   }).then(() => null, e => e);
-  expect(persistErr?.message).toBe('emulate unsupported');
-  expect(persistCalls).toBe(1);
-
+  expect([persistErr?.message, persistCalls]).toEqual(['emulate unsupported', 1]);
   const rbEmulated = { 'prefers-color-scheme': 'light' };
   let appliedScheme = 'light';
   const rbErr = await preferPlaywright({
@@ -1413,6 +1426,65 @@ test('preferPlaywright cross product leaves emulated media and page facts unchan
   }).then(() => null, e => e);
   expect(rbErr?.message).toContain('persistent frame failure');
   expect(rbErr?.message).toContain('rollback failed: persistent frame failure');
-  expect(appliedScheme).toBe('light');
-  expect(rbEmulated['prefers-color-scheme']).toBe('light');
+  expect([appliedScheme, rbEmulated['prefers-color-scheme']]).toEqual(['light', 'light']);
+});
+
+test('prefer any-pointer and any-hover normalize, validate against primary, roll back, and refuse on Playwright', async () => {
+  expect(preferGroups({ 'any-pointer': 'fine coarse', anyHover: 'hover' }).media).toEqual({ 'any-pointer': 'coarse fine', 'any-hover': 'hover' });
+  expect(preferGroups({ anyPointer: 'none', 'any-hover': 'none' }).media).toEqual({ 'any-pointer': 'none', 'any-hover': 'none' });
+  for (const bad of ['both', '', 'coarse coarse', 'none fine']) expect(() => preferGroups({ 'any-pointer': bad })).toThrow(MalformedOperation);
+  expect(() => preferGroups({ 'any-hover': 'maybe' })).toThrow(MalformedOperation);
+
+  // Environment substitute overrides matchMedia and joins with primary bits.
+  const savedMM = globalThis.matchMedia;
+  globalThis.matchMedia = q => ({ matches: q === '(any-pointer: coarse)', addEventListener() {}, removeEventListener() {} });
+  try {
+    expect(anyInputCode(0)).toBe(3 | 4); // fine primary + coarse matchMedia + hover
+    preferAnyInput({ pointer: 2 }); expect(anyInputCode(0)).toBe(2 | 4); // substitute suppresses coarse matchMedia
+    preferAnyInput({ pointer: 3, hover: 4 }); expect(anyInputCode(32 | 128)).toBe(3 | 4); // coarse primary + fine + hover substitute
+    preferAnyInput({ hover: 0 }); expect(anyInputCode(32 | 128)).toBe(1); // coarse primary + no-hover substitute
+    preferAnyInput(null); expect(globalThis.__exactAnyInput).toBeUndefined();
+  } finally { globalThis.matchMedia = savedMM; delete globalThis.__exactAnyInput; }
+
+  // preferWeb: carrier script, conflict refusal, primary reset, and rollback on ask error.
+  const state = { touch: false, displayMode: null, anyInput: null }, scripts = new Map();
+  let nextScript = 1, failAsk = null;
+  const call = async (method, params = {}) => {
+    if (method === 'Page.addScriptToEvaluateOnNewDocument') { const id = `s${nextScript++}`; scripts.set(id, params.source); return { identifier: id }; }
+    if (method === 'Page.removeScriptToEvaluateOnNewDocument') scripts.delete(params.identifier);
+    return {};
+  };
+  const carryAnyInput = anyInputCarrier(call, state, v => `globalThis.__exactAnyInput = ${JSON.stringify(v)};`);
+  const saved = globalThis.matchMedia;
+  globalThis.matchMedia = q => ({ matches: state.touch ? q === '(pointer: coarse)' || q === '(hover: none)' : q === '(pointer: fine)' || q === '(hover: hover)', addEventListener() {} });
+  const evalFake = async expr => (0, eval)(expr);
+  const askFake = async req => {
+    if (failAsk) return { error: failAsk };
+    const patch = checkAnyInput(req.media);
+    if (patch) preferAnyInput(mergeAnyInput(globalThis.__exactAnyInput ?? null, patch));
+    return { page: {}, fold: {} };
+  };
+  try {
+    const r1 = await preferWeb({ media: { 'any-pointer': 'coarse fine' }, emulated: {}, state, carryAnyInput, call, evaluate: evalFake, frame: async () => {}, ask: askFake });
+    expect([r1.media['any-pointer'], r1.media['any-hover'], scripts.size]).toEqual(['coarse fine', 'hover', 1]);
+
+    // Conflict with primary pointer or hover refuses before any call or mutation.
+    await expect(preferWeb({ media: { 'any-pointer': 'coarse' }, emulated: {}, state, carryAnyInput, call, evaluate: evalFake, frame: async () => {}, ask: askFake })).rejects.toThrow('primary pointer (fine)');
+    await expect(preferWeb({ media: { 'any-hover': 'none' }, emulated: {}, state, carryAnyInput, call, evaluate: evalFake, frame: async () => {}, ask: askFake })).rejects.toThrow('primary input hovers');
+    expect(globalThis.__exactAnyInput).toEqual({ pointer: 3 });
+
+    // Late refusal rolls back touch emulation, carrier script, and live global.
+    failAsk = 'injected late any-input refusal';
+    await expect(preferWeb({ media: { pointer: 'coarse', hover: 'none', 'any-pointer': 'coarse fine', 'any-hover': 'hover' }, emulated: {}, state, carryAnyInput, call, evaluate: evalFake, frame: async () => {}, ask: askFake })).rejects.toThrow('injected late any-input refusal');
+    failAsk = null;
+    expect([state.touch, state.anyInput, globalThis.__exactAnyInput]).toEqual([false, { pointer: 3 }, { pointer: 3 }]);
+
+    // Changing pointer without any-pointer clears the prior override.
+    const r2 = await preferWeb({ media: { pointer: 'coarse', hover: 'none' }, emulated: {}, state, carryAnyInput, call, evaluate: evalFake, frame: async () => {}, ask: askFake });
+    expect([r2.media['any-pointer'], r2.media['any-hover'], state.anyInput, scripts.size]).toEqual(['coarse', 'none', null, 0]);
+  } finally { globalThis.matchMedia = saved; delete globalThis.__exactAnyInput; }
+
+  // Playwright refuses any-pointer and any-hover beside pointer and hover.
+  for (const media of [{ 'any-pointer': 'coarse fine' }, { 'any-hover': 'hover' }])
+    await expect(preferPlaywright({ name: 'firefox', emulated: {}, page: {}, frame: async () => {}, ask: async () => ({}), media, pageFacts: {} })).rejects.toThrow('through Playwright');
 });

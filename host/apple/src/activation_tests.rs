@@ -13,6 +13,9 @@ type Wake = Box<dyn FnOnce() + Send>;
 #[path = "activation_native_tests.rs"]
 mod native;
 
+#[path = "activation_hold_tests.rs"]
+mod hold;
+
 /// Prepares in the background until `ready`; keeps the wakes it is given.
 struct Loading {
     ready: Arc<AtomicBool>,

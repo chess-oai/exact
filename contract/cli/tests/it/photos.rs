@@ -516,3 +516,35 @@ component App
         .iter()
         .any(|m| plan.str(m.declared) == "photoAssets"));
 }
+
+/// `PhotoAsset` declares optional `location: option<PhotoLocation>` with
+/// `latitude`, `longitude`, and optional `altitude` (LLP 1133.019 D1; #3689).
+#[test]
+fn photo_asset_declares_optional_location_shape() {
+    let app = App::new("photo-location", true);
+    let source = r#"use photoAssets, photoChanges, PhotoAsset, PhotoAssetList, PhotoChanges, PhotoLocation from "@exact/photos"
+
+fn fmtLoc(loc: option<PhotoLocation>): string = match loc { case some(l) => `${l.latitude},${l.longitude},${match l.altitude { case some(alt) => `${alt}`, case none => "none" }}`, case none => "none" }
+
+component App
+  resource page = photoAssets(limit=20) as shape PhotoAssetList else empty()
+  resource diff = photoChanges(limit=20) as shape PhotoChanges else empty()
+  derive summary = page.assets.map(a => fmtLoc(a.location)).join("|") + ";" + diff.updated.map(a => fmtLoc(a.location)).join("|")
+  view
+    column
+      text summary
+      for a in page.assets key=a.id
+        text fmtLoc(a.location)
+"#;
+    std::fs::write(app.0.join("app.contract"), source).unwrap();
+    let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(plan
+        .modules
+        .iter()
+        .any(|m| plan.str(m.declared) == "photoAssets"));
+    assert!(plan
+        .modules
+        .iter()
+        .any(|m| plan.str(m.declared) == "photoChanges"));
+}

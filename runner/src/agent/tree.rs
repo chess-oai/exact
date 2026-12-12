@@ -135,6 +135,15 @@ fn tree_rows<D: DataSource>(
         if runner.unopened_tabs().contains(&node.id) {
             s.push_str(",\"unopened\":true");
         }
+        if node.props.str(exact_kernel::PropId::Popover).is_some()
+            || node.props.str(exact_kernel::PropId::SemanticTag) == Some("dialog")
+        {
+            let open = runner
+                .top_layer_open()
+                .top_layer_keys()
+                .any(|key| key == node.key);
+            let _ = write!(s, ",\"open\":{open}");
+        }
         // A status item is placed in the menu bar or tray, not the window,
         // where the target has one (LLP 1133.025 D4); `tap` reaches it the
         // same. Elsewhere the button is an ordinary button.

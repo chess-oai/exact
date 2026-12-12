@@ -1,0 +1,45 @@
+shape Reply
+  message: string
+
+component App
+  state open = false
+  state kept: option<Reply> = none
+  resource reply = load() when open as shape Reply else quote()
+  resource seeded = load() when false as shape Reply else quoteSeed("seed")
+  derive retained = match kept { case some(previous) => reply == previous, case none => true }
+  action show
+    open = true
+  action hide
+    kept = some(reply)
+    open = false
+  view
+    column
+      text reply.message testId="reply"
+      text seeded.message testId="seeded"
+      Child(id="late")
+      if true
+        Child(id="owned")
+      button "show" press=show testId="show"
+      button "hide" press=hide testId="hide"
+
+component Child
+  props
+    id: string
+  resource item = load() when false as shape Reply else quote()
+  view
+    text item.message testId=`${id}-item`
+
+test "a quoted placeholder stands before a gated resource's first answer"
+  answer source quote with {"message": "cached"}
+  answer source quoteSeed with {"message": "seeded"}
+  answer source load with {"message": "live"}
+  expect text "reply" == "cached"
+  expect text "seeded" == "seeded"
+  expect text "late-item" == "cached"
+  expect text "owned-item" == "cached"
+  tap "show"
+  expect text "reply" == "live"
+  expect state retained == true
+  tap "hide"
+  expect text "reply" == "live"
+  expect state retained == true

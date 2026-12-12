@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
@@ -12,6 +12,7 @@ import { writeLinkHref } from '../web/navigation/urls.js';
 import { createDocument } from './dom.js';
 import { renderedPages, warmRustRenderer } from './rendered-pages.mjs';
 import { canonical, documentPath } from './route-pattern.js';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 let rustWarmed;
 const warmRust = () => (rustWarmed ??= warmRustRenderer());
@@ -662,7 +663,7 @@ test('a rendered page refreshes fragment and query links at parse before its run
       const entryFile = JSON.parse(readFileSync(resolve(dist, 'routes.json'), 'utf8')).files['app.js'];
       writeFileSync(resolve(dist, '.exact-build.json'), JSON.stringify({ exactBuild: 1, target: 'js', files: buildFileCards(dist) }));
       let docHits = 0, holdEntry = null, holdDefer = null, holdBlock = null;
-      const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+      const server = Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 0, async fetch(req) {
         const { pathname, searchParams } = new URL(req.url);
         if (pathname === '/defer.js') {
           if (holdDefer) await holdDefer;
@@ -834,9 +835,12 @@ test('a rendered page refreshes fragment and query links at parse before its run
                 await blkPage.goto(server.url.origin + '/about?block=1&utm=x', { waitUntil: 'commit' });
                 await blkPage.locator('#late-block').waitFor({ state: 'attached', timeout: 5000 });
                 expect(await blkPage.evaluate(() => [document.readyState, !!self.blockRan]), `${engine} blocked parser loading`).toEqual(['loading', false]);
+                // WebKit opens a link in a new tab on Cmd-click rather than middle-click, and holds
+                // rAF (Playwright's stability check) while a parser-blocking script in `<body>` is pending.
+                const openTab = engine === 'webkit' ? { modifiers: ['ControlOrMeta'], force: true } : { button: 'middle' };
                 const [auxTab] = await Promise.all([
                   blkPage.context().waitForEvent('page'),
-                  blkPage.getByTestId('frag').click({ button: 'middle' }),
+                  blkPage.getByTestId('frag').click(openTab),
                 ]);
                 try {
                   await auxTab.waitForLoadState('commit');
@@ -883,7 +887,7 @@ test('a rendered page refreshes fragment and query links at parse before its run
                   a.appendChild(document.createElement('exact-link-child'));
                   document.getElementById('exact-root').prepend(a);
                 });
-                await blkPage.locator('#late-shadow exact-link-child >> #inner').click();
+                await blkPage.locator('#late-shadow exact-link-child >> #inner').click(engine === 'webkit' ? { force: true } : undefined);
                 await blkPage.waitForFunction(() => location.hash === '#help', null, { timeout: 5000 });
                 expect(await blkPage.evaluate(() => [self.sameDoc, document.readyState, location.pathname + location.search + location.hash]), `${engine} post-paint loading shadow click`)
                   .toEqual([true, 'loading', '/about?block=1&utm=x#help']);
@@ -1083,7 +1087,9 @@ test('wasm capture keeps native link actions current during parsing and preserve
       });
       const address = site.url.origin + '/about?utm=x';
       await page.goto(address, { waitUntil: 'commit' });
-      await page.waitForFunction(() => self.painted);
+      // WebKit holds first paint while a parser-blocking script in `<body>` is pending.
+      if (engine === 'webkit') await page.locator('p').waitFor({ state: 'attached' });
+      else await page.waitForFunction(() => self.painted);
       parser.resolve();
       const fragment = page.locator('#fragment');
       await fragment.waitFor();
@@ -1096,7 +1102,7 @@ test('wasm capture keeps native link actions current during parsing and preserve
       });
       expect(middleAddress, engine).toBe(address + '#help');
       await fragment.evaluate(link => link.addEventListener('click', () => history.replaceState(null, '', '/about?utm=x&step=2')));
-      await fragment.click();
+      await fragment.click(engine === 'webkit' ? { force: true } : undefined);
       await page.waitForURL(address + '&step=2#help', { waitUntil: 'commit' });
       expect(visits, engine).toBe(1);
       finish.resolve();

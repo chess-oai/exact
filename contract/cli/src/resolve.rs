@@ -159,14 +159,15 @@ fn relative(
     // before the `..` led back inside), so it is not recorded.
     let folded = lexical(&target);
     if inside(&folded) {
+        crate::observe_file(&folded);
         consulted.push(folded);
     }
-    consulted.push(
-        target
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .collect(),
-    );
+    let written: PathBuf = target
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect();
+    crate::observe_file(&written);
+    consulted.push(written);
     let key = target.canonicalize().map_err(|e| {
         (
             "contract-use-unreadable",
@@ -277,6 +278,7 @@ fn package(spec: &str, dir: &Path, consulted: &mut Vec<PathBuf>) -> Result<Resol
         .map(|a| a.join("node_modules").join(&name))
         .find(|candidate| {
             let manifest = candidate.join("package.json");
+            crate::observe_file(&manifest);
             let here = manifest.is_file();
             if !here {
                 nearer.push(manifest);
@@ -331,6 +333,7 @@ fn package(spec: &str, dir: &Path, consulted: &mut Vec<PathBuf>) -> Result<Resol
         )
     })?;
     consulted.push(manifest.clone());
+    crate::observe_file(&manifest);
     let root = manifest.parent().map(Path::to_path_buf).unwrap_or_default();
     let text = std::fs::read_to_string(&manifest).map_err(|e| {
         (
@@ -373,6 +376,7 @@ fn package(spec: &str, dir: &Path, consulted: &mut Vec<PathBuf>) -> Result<Resol
     let target = found.join(relative);
     // The export by the path the package offers it at: retargeting a link
     // there changes the file without touching the old one.
+    crate::observe_file(&target);
     consulted.push(target.clone());
     let key = target.canonicalize().map_err(|e| {
         (

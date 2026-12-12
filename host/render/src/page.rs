@@ -56,12 +56,20 @@ pub(crate) fn page_at(
     } else {
         ""
     };
-    let mut html = shell.replace(&scheme_head, "");
-    if let Some(meta) = shell
+    let state_prefix = shell
         .lines()
-        .find(|line| line.starts_with("<meta name=\"exact-scheme\""))
-    {
-        html = html.replace(&format!("{meta}\n"), "");
+        .find_map(|line| {
+            line.strip_prefix("<meta name=\"exact-state\" content=\"")?
+                .split('"')
+                .next()
+        })
+        .unwrap_or("exact.state.");
+    let state_meta = persisted_state_meta(state_prefix, &rendered.persisted_state);
+    let mut html = shell.replace(&scheme_head, "");
+    for prefix in ["<meta name=\"exact-scheme\"", "<meta name=\"exact-state\""] {
+        if let Some(meta) = shell.lines().find(|line| line.starts_with(prefix)) {
+            html = html.replace(&format!("{meta}\n"), "");
+        }
     }
     for line in shell.lines().filter(|line| line.contains(LAUNCH)) {
         html = html.replace(&format!("{line}\n"), "");
@@ -92,7 +100,7 @@ pub(crate) fn page_at(
         "<title>",
         "</title>\n",
         &format!(
-            "{}\n{}<script>{}</script>\n",
+            "{}\n{}{state_meta}<script>{}</script>\n",
             rendered.head,
             if scheme_meta.is_empty() {
                 String::new()
@@ -254,7 +262,8 @@ fn disable_manifest_theme_colors(html: &str) -> String {
 /// policy ([`activate_js`]): an `eager` page's after first paint, once parsed;
 /// an `idle` page's when the browser is idle after `load`; an `interaction`
 /// page's at the first press, edit or such key, or at once where the device
-/// keeps a secret (LLP 1048.003 D5); every page's
+/// keeps a secret or a declared persisted state (LLP 1048.003 D5, LLP 1116
+/// D5); every page's
 /// at a press or such a key that comes first; that of a page served at a
 /// path that is not its own (`data-path` on its checkpoint, LLP 1048.000
 /// D6) as an `eager` page's, whatever its policy; and, in a development build,
@@ -264,7 +273,13 @@ fn disable_manifest_theme_colors(html: &str) -> String {
 /// starts none, as the browser makes one itself for a served `autofocus`
 /// field. If the load fails, the capture script drops the queued presses
 /// and keys, keeps the edits and the focus's arrival, and retries at the
-/// reader's next press, edit or such key. Once the browser is idle after
+/// reader's next press, edit or such key. Where the head says the plan
+/// offers tools to a browser's agent (`<meta name="exact-webmcp">`, which a
+/// page that waits for interaction lacks) and the browser has
+/// `document.modelContext.waitForToolsUntil` (Chrome 160), the script asks
+/// the agent, while the head parses, to wait for them: the wait ends once
+/// the runtime's first registrations settle (`exact.webmcpReady`), when the
+/// load fails, or after 10 s. Once the browser is idle after
 /// first paint, the script loads the page module named in the head
 /// (`<meta name="exact-native">`, LLP 1067 D5) and calls its `connect` on
 /// every page not under the agent.
@@ -283,6 +298,8 @@ pub fn capture_js() -> &'static str {
     )
     .trim_end()
 }
+
+const WEBMCP_META: &str = "<meta name=\"exact-webmcp\">\n";
 
 const FULLSCREEN_WAKE: &str = "q==\"fullscreen\"?(d.fullscreenElement==d.documentElement)!=m||d.addEventListener(\"fullscreenchange\",function f(){(d.fullscreenElement==d.documentElement)!=m&&(d.removeEventListener(\"fullscreenchange\",f),g())}):(q=matchMedia(q))";
 
@@ -306,6 +323,32 @@ fn wake_attr(wake: &str) -> String {
     } else {
         format!(" data-wake=\"{}\"", escape_attr(wake))
     }
+}
+
+/// `<meta name="exact-state">` naming the persisted slots the plan declares
+/// (LLP 1048.003 D5, LLP 1116 D5), or empty when the plan declares none.
+fn persisted_state_meta(prefix: &str, (app, window): &(Vec<String>, Vec<String>)) -> String {
+    if app.is_empty() && window.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "<meta name=\"exact-state\" content=\"{}\"",
+        escape_attr(prefix)
+    );
+    if !app.is_empty() {
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(" data-app=\"{}\"", escape_attr(&app.join(" "))),
+        );
+    }
+    if !window.is_empty() {
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(" data-window=\"{}\"", escape_attr(&window.join(" "))),
+        );
+    }
+    out.push_str(">\n");
+    out
 }
 
 /// `<html data-scrolldocument>` when an element is the page's scroller
@@ -336,16 +379,19 @@ pub(crate) fn activate_js(activate: exact_plan::ActivatePolicy) -> &'static str 
     }
 }
 
-/// Whether a page at `location` names the entry's preloads in the head a
-/// server sends before its render: an `interaction` route fetches nothing
-/// before intent, and an undeclared one whose page may wait does not know
-/// yet, so it names them after its head once its render chose to run at
-/// once (`body_open_js`'s `late`, LLP 1048.007 D1).
+/// Whether a page at `location` names the entry's preloads (and
+/// `<meta name="exact-webmcp">`) in the head a server sends before its
+/// render: an `interaction` route fetches nothing before intent, and an
+/// undeclared one whose page may wait does not know yet, so it names them
+/// after its head once its render chose to run at once (`body_open_js`'s
+/// `late`, LLP 1048.007 D1). A plan that offers web tools never waits on an
+/// undeclared route (`activation` makes it `idle`), so both go early.
 pub(crate) fn preloads_early(plan: &exact_plan::Plan, location: &str) -> bool {
     match exact_web::document::route_at(plan, location).map(|route| route.activate) {
         Some(exact_plan::ActivatePolicy::Interaction) => false,
         None | Some(exact_plan::ActivatePolicy::Inferred) => {
-            crate::inference(plan, true).never_waits()
+            let inference = crate::inference(plan, true);
+            inference.never_waits() || inference.offers_tools()
         }
         Some(_) => true,
     }
@@ -568,10 +614,11 @@ fn push_low(out: &mut String, line: &str) {
 }
 
 /// What of a JavaScript page comes before anything its render decides: the
-/// doctype and `<html lang dir>`, the charset and base, the capture script,
-/// the entry's `modulepreload`s at low priority when `preload` (an
-/// `interaction` page has none: it fetches nothing before intent) and the
-/// stylesheet. A server sends it as a request arrives (LLP 1071 D6's early
+/// doctype and `<html lang dir>`, the charset and base, the shell's
+/// `<meta name="exact-webmcp">` when `preload`, the capture script, the entry's
+/// `modulepreload`s at low priority when `preload` (an `interaction` page
+/// has neither: it fetches nothing and registers no tool before intent) and
+/// the stylesheet. A server sends it as a request arrives (LLP 1071 D6's early
 /// flush), while the page's data is still being asked; the head stays open,
 /// so what the render decides — the title, the metas, a late preload — still
 /// lands in `<head>`.
@@ -595,13 +642,18 @@ pub(crate) fn head_js(
             scroll_attr(scroll)
         ),
     );
-    out.push_str(&shell[at.html.1..at.title.0].replace(
+    let fields = shell[at.html.1..at.title.0].replace(
         &format!(
             "<script data-exact-scheme>{}</script>\n",
             include_str!("../../web/scheme.js").trim_end()
         ),
         "",
-    ));
+    );
+    if preload {
+        out.push_str(&fields);
+    } else {
+        out.push_str(&fields.replace(WEBMCP_META, ""));
+    }
     out.push_str("<script>");
     out.push_str(capture_js_for(full));
     out.push_str("</script>\n");
@@ -662,14 +714,17 @@ pub(crate) fn body_after_boot_js(
         html.to_mut().insert_str(at, HeroImage::PRIORITY);
     }
     let mut root = String::with_capacity(document.root.len());
+    let mut held = String::with_capacity(document.held.len());
     if rendered.runtime_form {
         root.push_str(&html);
+        held.push_str(&document.held);
     } else {
         for_runtime(&mut root, &html, &js.classes);
+        for_runtime(&mut held, &document.held, &js.classes);
     }
     // The tokens `render.mjs` reads: the document, then the shell from its root.
     let style = js.rules.as_ref().map(|rules| {
-        let have = crate::page_style::tokens(&(root.clone() + &shell[js.at.root..]));
+        let have = crate::page_style::tokens(&(root.clone() + &held + &shell[js.at.root..]));
         crate::page_style::select(rules, &have)
     });
     let mut out = boot.map_or_else(
@@ -687,11 +742,12 @@ pub(crate) fn body_after_boot_js(
         |boot| boot.open(shell, js, document, late),
     );
     preload_image(&mut out, shell, document.hero_image.as_ref());
-    out.reserve(root.len() + rendered.checkpoint.len() + shell.len() - js.at.root);
+    out.reserve(root.len() + held.len() + rendered.checkpoint.len() + shell.len() - js.at.root);
     out.push_str(&root);
     let close = body_close_js(
         shell,
         js,
+        &held,
         &rendered.digest,
         rendered.activate,
         &rendered.wake,
@@ -768,14 +824,18 @@ pub(crate) fn body_open_js(
     out
 }
 
-/// [`body_js`] from the root's `</div>`: the rest of the shell, with the
-/// checkpoint in the entry's place. Its element names the page's path
-/// (`data-path`: the checkpoint's `location` as the runtime compares it
-/// with the browser's, [`canonical_location`](exact_web::document::canonical_location)
-/// without its query), which the capture script reads.
+/// [`body_js`] from the root's `</div>`: the `portal` holder `held`
+/// ([`Document::held`](exact_web::document::Document::held)), then the rest
+/// of the shell, with the checkpoint in the entry's place. Its element names
+/// the page's path (`data-path`: the checkpoint's `location` as the runtime
+/// compares it with the browser's,
+/// [`canonical_location`](exact_web::document::canonical_location) without
+/// its query), which the capture script reads.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn body_close_js(
     shell: &str,
     js: &Js,
+    held: &str,
     digest: &str,
     activate: exact_plan::ActivatePolicy,
     wake: &str,
@@ -790,8 +850,10 @@ pub(crate) fn body_close_js(
             .map_or(&canonical, |(path, _)| path),
     );
     let at = &js.at;
-    let mut out = String::with_capacity(shell.len() - at.root + checkpoint.len() + 256);
+    let mut out =
+        String::with_capacity(shell.len() - at.root + held.len() + checkpoint.len() + 256);
     out.push_str("</div>");
+    out.push_str(held);
     out.push_str(&shell[at.root_end..at.entry.start]);
     let wake = wake_attr(wake);
     let _ = std::fmt::Write::write_fmt(
@@ -858,69 +920,15 @@ fn without_fonts(head: &str) -> String {
 /// escaped states that could pass over that end tag are never entered. As
 /// `render.mjs` `blanked`.
 fn blanked(html: &str) -> String {
-    const RAW_TEXT: [&str; 8] = [
-        "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes", "noscript",
-    ];
-    let lower = html.to_ascii_lowercase();
-    let b = lower.as_bytes();
-    let ends_name = |at: usize| {
-        matches!(
-            b.get(at),
-            Some(b'\t' | b'\n' | 0x0c | b'\r' | b' ' | b'/' | b'>')
-        )
-    };
     let mut out = html.as_bytes().to_vec();
-    let mut at = 0;
-    while let Some(open) = lower[at..].find('<').map(|i| i + at) {
-        if lower[open..].starts_with("<!--") {
-            at = lower[open + 4..]
-                .find("-->")
-                .map_or(b.len(), |i| open + 4 + i + 3);
-            continue;
-        }
-        let name_end = (open + 1..b.len())
-            .find(|&i| ends_name(i))
-            .unwrap_or(b.len());
-        let name = &lower[open + 1..name_end];
-        if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
-            at = open + 1;
-            continue;
-        }
-        // The start tag's `>`, past its quoted attribute values.
-        let mut end = name_end;
-        let mut quote = None;
-        while end < b.len() {
-            match (quote, b[end]) {
-                (None, b'>') => break,
-                (None, q @ (b'"' | b'\'')) => quote = Some(q),
-                (Some(q), c) if c == q => quote = None,
-                _ => {}
+    crate::stream::shell_tags(html, |tag| {
+        if tag.name.eq_ignore_ascii_case("script") {
+            if let Some(text) = tag.raw_text {
+                out[text].fill(b' ');
             }
-            end += 1;
         }
-        at = (end + 1).min(b.len());
-        if name != "script" && !RAW_TEXT.contains(&name) {
-            continue;
-        }
-        // Its text, to the first end tag of its name followed by
-        // whitespace, `/` or `>`.
-        let tag = format!("</{name}");
-        let mut from = at;
-        let close = loop {
-            match lower[from..].find(&tag).map(|i| i + from) {
-                Some(close) if ends_name(close + tag.len()) => break Some(close),
-                Some(close) => from = close + tag.len(),
-                None => break None,
-            }
-        };
-        let Some(close) = close else { break };
-        if name == "script" {
-            out[at..close].fill(b' ');
-        }
-        at = close;
-    }
-    // Whole characters were blanked: a script's text starts after an ASCII
-    // `>` and ends before an ASCII `<`.
+        true
+    });
     String::from_utf8(out).expect("blanking keeps UTF-8")
 }
 
@@ -1139,7 +1147,7 @@ fn escape_attr(value: &str) -> String {
 }
 
 /// An attribute value's text: the references the document writes, read.
-fn unescape(value: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn unescape(value: &str) -> std::borrow::Cow<'_, str> {
     if !value.contains('&') {
         return value.into();
     }
@@ -1215,7 +1223,7 @@ pub(crate) fn head_scripts(shell: &str) -> Vec<HeadScript> {
 }
 
 /// Where a start tag ends: its first `>` outside a quoted attribute value.
-fn tag_end(tag: &str) -> Option<usize> {
+pub(crate) fn tag_end(tag: &str) -> Option<usize> {
     let mut quote = None;
     tag.bytes().position(|b| match quote {
         Some(q) => {

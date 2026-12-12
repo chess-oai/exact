@@ -14,7 +14,7 @@ use crate::LowerError;
 use contract_syntax::{DesignSource, Span};
 use exact_forma as forma;
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Directories consulted during lowering: `assets` holds files beside the
 /// compiled entry, and `manifest` holds the owning app's `app.json` and
@@ -23,6 +23,9 @@ use std::path::Path;
 pub struct Roots<'a> {
     /// Entry directory for relative fonts, sounds, bundled files and icon SVGs.
     pub assets: Option<&'a Path>,
+    /// Canonical directory of a linked-out entry's real file, when it lies
+    /// outside `assets` (staged/symlink-forest builds, LLP 1091 D9).
+    pub assets_real: Option<&'a Path>,
     /// Owning app directory whose manifest declares the shipped targets.
     pub manifest: Option<&'a Path>,
 }
@@ -32,9 +35,42 @@ impl<'a> Roots<'a> {
     pub fn same(root: Option<&'a Path>) -> Self {
         Self {
             assets: root,
+            assets_real: None,
             manifest: root,
         }
     }
+}
+
+pub(crate) enum AssetFileError {
+    Io(std::io::Error),
+    Outside,
+}
+
+/// Resolve a validated relative asset path against the app's asset root and,
+/// when the entry is linked out of it, the entry's real directory.
+pub(crate) fn resolve_asset_file(
+    root: &Path,
+    real_root: Option<&Path>,
+    rel: &Path,
+) -> Result<(PathBuf, PathBuf), AssetFileError> {
+    let staged = root.join(rel);
+    crate::inputs::observe(&staged, crate::inputs::InputRead::Bytes);
+    let full = if staged.symlink_metadata().is_ok() {
+        staged
+    } else if let Some(real) = real_root {
+        let in_real = real.join(rel);
+        crate::inputs::observe(&in_real, crate::inputs::InputRead::Bytes);
+        in_real
+    } else {
+        staged
+    };
+    let canonical = full.canonicalize().map_err(AssetFileError::Io)?;
+    let inside =
+        canonical.starts_with(root) || real_root.is_some_and(|real| canonical.starts_with(real));
+    if !inside {
+        return Err(AssetFileError::Outside);
+    }
+    Ok((full, canonical))
 }
 
 /// An icon as the build resolved it.
@@ -198,6 +234,7 @@ impl<'a> Home<'a> {
     pub(crate) fn read(&self, file: &str) -> Result<Vec<u8>, String> {
         let root = self.root.ok_or("the asset has no app directory")?;
         let path = root.join("assets").join(file);
+        crate::inputs::observe(&path, crate::inputs::InputRead::Bytes);
         match self.package {
             Some(_) => confined::read(&path, root).map_err(|why| match why {
                 Unread::Leaves => format!(
@@ -320,7 +357,9 @@ fn targets(root: Option<&Path>) -> Vec<Target> {
 fn targets_with_watch(root: Option<&Path>) -> (Vec<Target>, bool) {
     // A game's resolved manifest first, as the build reads it (`Manifest::read`).
     let read = |file: &str| {
-        let text = std::fs::read_to_string(root?.join(file)).ok()?;
+        let path = root?.join(file);
+        crate::inputs::observe(&path, crate::inputs::InputRead::Bytes);
+        let text = std::fs::read_to_string(&path).ok()?;
         serde_json::from_str::<serde_json::Value>(&text).ok()
     };
     let Some(app) = read(".shells/app.json").or_else(|| read("app.json")) else {
@@ -340,8 +379,12 @@ fn targets_with_watch(root: Option<&Path>) -> (Vec<Target>, bool) {
     };
     // An app's target crate is a target it builds (theme2's ruling).
     for dir in ["android", "linux", "web", "windows"] {
-        if root.is_some_and(|r| r.join(dir).join("Cargo.toml").is_file()) {
-            add(dir, format!("the `{dir}/` crate"));
+        if let Some(r) = root {
+            let cargo = r.join(dir).join("Cargo.toml");
+            crate::inputs::observe(&cargo, crate::inputs::InputRead::Bytes);
+            if cargo.is_file() {
+                add(dir, format!("the `{dir}/` crate"));
+            }
         }
     }
     for (path, keys) in [

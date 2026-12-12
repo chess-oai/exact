@@ -12,10 +12,12 @@ import { request } from './http-body.js';
 import { fetchWith } from '../web-js/admission.js';
 import { rt } from '../web-js/rt-link.js';
 import { runtimeSource, stageHostHelpers, stageRuntime } from './tests/stand-ins.mjs';
+import { compilerCargo } from '../../scripts/tools.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const target = resolve(process.env.CARGO_TARGET_DIR || resolve(ROOT, 'target'), `debug/exact-web-js${process.platform === 'win32' ? '.exe' : ''}`);
-const built = spawnSync('cargo', ['build', '-q', '-p', 'exact-web-js'], { cwd: ROOT, encoding: 'utf8' });
+const target = resolve(ROOT, process.env.CARGO_TARGET_DIR || 'target', `debug/exact-web-js${process.platform === 'win32' ? '.exe' : ''}`);
+const cargo = compilerCargo('build', process.env, process.env.CARGO_TARGET_DIR, { pkg: 'exact-web-js' });
+const built = spawnSync(cargo.cmd, cargo.pre, { cwd: ROOT, env: cargo.env, encoding: 'utf8' });
 if (built.status !== 0) throw new Error(built.stderr || 'grant normalizer build failed');
 function normalized(spec) {
   const scratch = mkdtempSync(resolve(tmpdir(), 'exact-grants-'));
@@ -1326,8 +1328,16 @@ test('canonical HTTP(S)/WS(S) prefix matching covers mixed case, default ports, 
     expect(prefixMatchLen('http://[0:0:0:0:0:0:0:1]:9/stream', 'http://[::1]:9/stream')).toBe('http://[::1]:9/stream'.length);
     expect(prefixMatchLen('http://[::1]:9/Stream', 'http://[0:0:0:0:0:0:0:1]:9/stream')).toBe(-1);
 
-    // 5. Checkpoint URLs match canonical prefixes, trailing colon stays raw, and partial mixed-case origins do not match.
-    expect(checkpointFaults({ urls: [['https://api.example.com/api/items'], ['https://api.example.com/other']] })).toEqual([0]);
+    // 5. Checkpoint URLs match canonical prefixes (including empty path, dot segments, and unencoded path spaces),
+    //    trailing colon stays raw, and partial mixed-case origins do not match.
+    expect(checkpointFaults({ urls: [
+      ['https://api.example.com/api/items'],
+      ['https://api.example.com/other'],
+      ['HTTPS://API.EXAMPLE.COM:443/v1/../api/items'],
+      ['https://API.EXAMPLE.COM/api/hello world'],
+    ] })).toEqual([0, 2, 3]);
+    expect(prefixMatchLen('http://LOCALHOST:8080', 'http://localhost:8080/')).toBe('http://localhost:8080/'.length);
+    expect(prefixMatchLen('http://LOCALHOST:8080/v1/../greeting/hello%20world', 'http://localhost:8080/greeting/hello%20world')).toBe('http://localhost:8080/greeting/hello%20world'.length);
     expect(prefixMatchLen('http://127.0.0.1:8080/api', 'http://127.0.0.1:')).toBe('http://127.0.0.1:'.length);
     expect(prefixMatchLen('http://127.0.0.1/api', 'http://127.0.0.1:')).toBe(-1);
     for (const [url, prefix] of [
@@ -1370,4 +1380,31 @@ test('canonical HTTP(S)/WS(S) prefix matching covers mixed case, default ports, 
     rt.LetGo = prevLetGo;
     rt.drive = prevDrive;
   }
+});
+
+test('fixture and fault journal lines strip URL queries and fragments', async () => {
+  const { countFault, countHoldTimeout, countStreamFault, countStreamFailure, matchFault, matchStreamFault } = await import('./faults.js');
+  delete globalThis.__exactFaults;
+  const lines = [];
+  setFaultLog(line => lines.push(line));
+  const url = 'https://api.test/items?key=secret#access_token=tok';
+  faultOp({ answer: 'https://api.test/items', response: { status: 200, headers: {}, body: '{}' } });
+  const answered = matchFault(url, true);
+  countFault(url, answered, false);
+  countFault(url, answered, true);
+  faultOp({ fail: 'https://api.test/fail' });
+  countFault('https://api.test/fail?token=1#frag', matchFault('https://api.test/fail?token=1#frag', false), false);
+  countHoldTimeout({ prefix: 'https://api.test/hold' }, 'https://api.test/hold?secret=2#f');
+  expect(faultOp({ answerStream: 'https://api.test/events', stream: { status: 200, headers: {}, mode: 'events', steps: [{ kind: 'end', afterMs: 0 }] } }).error).toBeUndefined();
+  const stream = matchStreamFault('https://api.test/events?key=3#s');
+  countStreamFault('https://api.test/events?key=3#s', stream);
+  countStreamFailure(stream, 'https://api.test/events?key=3#s');
+  expect(lines).toEqual([
+    'fetch answered (driver fixture): https://api.test/items',
+    'fetch timed out (driver fixture): https://api.test/items',
+    'fetch failed (driver fault): https://api.test/fail',
+    'fetch timed out while held (driver fault): https://api.test/hold',
+    'stream answered (driver fixture): https://api.test/events',
+    'stream failed (driver fixture): https://api.test/events',
+  ]);
 });

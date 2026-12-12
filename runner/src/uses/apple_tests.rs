@@ -257,6 +257,23 @@ fn each_native_entry_is_selected_by_the_rows_that_reach_its_family() {
         // The loader fails an empty source, which an `error` handler hears.
         ("image \"\"", Images, true),
         ("image \"symbol:star\"", Svg, false),
+        // A tab's selected picture is a raster the platform decodes, so even a
+        // computed one links neither SVG nor its box-effects engine.
+        (
+            "image \"assets/a.png\" selected-image=(wide ? \"assets/b.png\" : \"assets/c.png\")",
+            Svg,
+            false,
+        ),
+        (
+            "image \"assets/a.png\" selected-image=(wide ? \"assets/b.png\" : \"assets/c.png\")",
+            Effects,
+            false,
+        ),
+        (
+            "image \"assets/a.png\" selected-image=(wide ? \"assets/b.png\" : \"assets/c.png\")",
+            Images,
+            true,
+        ),
         ("view hatch=\"avatar\"", NativeViews, true),
         ("swatch-box", NativeViews, true),
         ("column\n      action-button press=go", NativeViews, true),
@@ -700,4 +717,31 @@ fn show_file_links_quick_look_apart_from_share() {
     )
     .unwrap();
     assert!(apple_uses(&computed_display).has(Capability::Grid));
+}
+
+#[test]
+fn dialog_cancel_prevents_default_distinguishes_cancelable_dialog_handlers() {
+    let blocking = contract::compile(
+        "component A\n  state dirty = true\n  action onCancel\n    if dirty\n      preventDefault()\n  view\n    dialog id=\"d\" cancel=onCancel\n      text \"a\"\n",
+    )
+    .unwrap();
+    assert!(super::dialog_cancel_prevents_default(&blocking));
+
+    let via_helper = contract::compile(
+        "component A\n  action veto\n    preventDefault()\n  action onCancel\n    veto()\n  view\n    dialog id=\"d\" cancel=onCancel\n      text \"a\"\n",
+    )
+    .unwrap();
+    assert!(super::dialog_cancel_prevents_default(&via_helper));
+
+    let passive = contract::compile(
+        "component A\n  state n = 0\n  action onCancel\n    n = n + 1\n  view\n    dialog id=\"d\" cancel=onCancel\n      text \"a\"\n",
+    )
+    .unwrap();
+    assert!(!super::dialog_cancel_prevents_default(&passive));
+
+    let file_input = contract::compile(
+        "component A\n  action onCancel\n    preventDefault()\n  view\n    input type=\"file\" cancel=onCancel\n",
+    )
+    .unwrap();
+    assert!(!super::dialog_cancel_prevents_default(&file_input));
 }

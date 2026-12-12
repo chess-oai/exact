@@ -47,10 +47,10 @@ pub(crate) struct Refused {
 }
 
 impl Refused {
-    /// Undeclared data words (collected once loading yields a merged `File`)
-    /// lead the report in discovery order. Whole-file parser refusals and
-    /// loader errors before `compile_loaded` have no checked `File`, so no
-    /// word check runs there. Syntax refusals follow, then later passes in
+    /// Undeclared data words (collected from the merged `File`, or from parsed
+    /// units when loading fails after parsing) lead the report in discovery
+    /// order. Whole-file parser refusals have no parsed `File`, so no word
+    /// check runs there. Syntax refusals follow, then later passes in
     /// their usual order; during syntax recovery, omit consequences of missing
     /// declarations and `type-cannot-infer`, since a refused statement may
     /// determine the type.

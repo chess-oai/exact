@@ -144,8 +144,10 @@ fn the_dialog_and_the_menu_keep_materials_metrics() {
     let alert = |rows: Vec<Row>| Plan::Alert {
         font_family: None,
         title: Some("Title".into()),
+        title_node: None,
         title_direction: exact_kernel::Direction::Ltr,
         message: Some("Message".into()),
+        message_nodes: Vec::new(),
         message_directions: vec![exact_kernel::Direction::Ltr],
         rows,
         cancellable: true,

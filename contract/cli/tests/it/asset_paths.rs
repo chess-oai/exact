@@ -122,6 +122,32 @@ fn bundled_paths_urls_symbols_and_computed_sources_still_compile() {
     contract::compile(&app("      image \"public/logo.png\"\n")).unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// A tab's selected picture is a raster every host decodes, so a symbol, a
+/// `data:` URL, an SVG (with or without a query or fragment) or a remote URL
+/// names nothing its bar can draw.
+#[test]
+fn a_selected_image_must_be_a_bundled_raster() {
+    let dir = AppDir::new(&app(
+        "      image \"assets/outline.png\" selected-image=\"assets/icon.svg\"\n      image \"assets/outline.png\" selected-image=\"symbol:star.fill\"\n      image \"assets/outline.png\" selected-image=\"https://example.test/fill.png\"\n      image \"assets/outline.png\" selected-image=\"DATA:image/png;base64,AAAA\"\n      image \"assets/outline.png\" selected-image=\"assets/icon.svg?v=1\"\n      image \"assets/outline.png\" selected-image=\"assets/icon.svg#mark\"\n      image \"assets/outline.png\" selected-image=(on ? \"assets/fill.png\" : \"assets/fill.jpg\")\n",
+    ));
+    let Err(errors) = contract::compile_path_all(&dir.0.join("app.contract"), false) else {
+        panic!("a selected picture that is not a raster must be refused");
+    };
+    let found: Vec<_> = errors
+        .iter()
+        .filter(|e| e.id == "lower-selected-image")
+        .collect();
+    assert_eq!(
+        found.len(),
+        6,
+        "the two raster arms of a choice are not: {errors:?}"
+    );
+    assert_eq!(
+        found.iter().map(|e| e.span.line).collect::<Vec<_>>(),
+        [5, 6, 7, 8, 9, 10]
+    );
+}
+
 #[test]
 fn bundled_svg_refusals_and_drops_are_reported_at_the_image_source() {
     let source = app("      image \"assets/picture.svg\"\n");

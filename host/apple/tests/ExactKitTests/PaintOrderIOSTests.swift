@@ -437,7 +437,7 @@ final class PaintOrderIOSTests: XCTestCase {
             alone.setRank(0)
             alone.setRank(1)
             XCTAssertEqual(alone.paintZPosition, 0)
-            let layer = CALayer()
+            let layer = asLeaf ? FlatLeafLayer() : CALayer()
             layer.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
             layer.backgroundColor = UIColor.blue.cgColor
             if asLeaf { layer.flatHit = FlatHit(owner: root, frames: [layer.frame]) }
@@ -480,6 +480,8 @@ final class PaintOrderIOSTests: XCTestCase {
         let bytes = try XCTUnwrap(bitmap.bytes).assumingMemoryBound(to: UInt8.self)
         XCTAssertEqual(colour(Array(UnsafeBufferPointer(start: bytes + (25 * 100 + 50) * 4, count: 4))), "red",
                        "the capture paints the ranked child over the leaf")
+        XCTAssertEqual(colour(Array(UnsafeBufferPointer(start: bytes + (75 * 100 + 50) * 4, count: 4))), "blue",
+                       "and the leaf where the child is not")
     }
     #endif
 }

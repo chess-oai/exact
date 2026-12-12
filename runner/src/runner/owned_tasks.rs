@@ -201,46 +201,69 @@ impl<D: DataSource> Runner<D> {
         owners: &[crate::instance::OwnerInst],
     ) -> Result<(), RunnerError> {
         let first = self.plan.timers.len();
+        let live_owners: std::collections::HashSet<*const std::cell::RefCell<vm::Owned>> =
+            owners.iter().map(|o| Rc::as_ptr(&o.storage)).collect();
+        let mut held_map: std::collections::HashMap<
+            (*const std::cell::RefCell<vm::Owned>, usize),
+            usize,
+        > = std::collections::HashMap::new();
+        let mut free_slots: Vec<usize> = Vec::new();
+        let mut max_instance = self.timers[..first]
+            .iter()
+            .map(|t| t.instance)
+            .max()
+            .unwrap_or(0);
         for i in first..self.timers.len() {
-            let alive = self.timers[i]
+            max_instance = max_instance.max(self.timers[i].instance);
+            let owner_ptr = self.timers[i]
                 .owner
                 .as_ref()
                 .and_then(|w| w.upgrade())
-                .is_some_and(|s| owners.iter().any(|o| Rc::ptr_eq(&s, &o.storage)));
-            if !alive {
-                self.arm_task(i, false, None, None);
-                self.timers[i].owner = None;
+                .map(|s| Rc::as_ptr(&s))
+                .filter(|p| live_owners.contains(p));
+            match owner_ptr {
+                Some(ptr) => {
+                    held_map.insert((ptr, self.timers[i].site), i);
+                }
+                None => {
+                    if self.timers[i].owner.is_some() || self.timers[i].armed {
+                        self.arm_task(i, false, None, None);
+                        self.timers[i].owner = None;
+                    }
+                    free_slots.push(i);
+                }
             }
         }
+        // Pop from the back so recycled slots still match the lowest-index order.
+        free_slots.reverse();
         let mut seen = Vec::new();
         for owner in owners {
-            for &site in &owner.storage.borrow().tasks {
-                let held = (first..self.timers.len()).find(|&i| {
-                    self.timers[i].site == site as usize
-                        && self.timers[i]
-                            .owner
-                            .as_ref()
-                            .and_then(|w| w.upgrade())
-                            .is_some_and(|s| Rc::ptr_eq(&s, &owner.storage))
-                });
-                let i = held.unwrap_or_else(|| {
-                    let free = (first..self.timers.len()).find(|&i| self.timers[i].owner.is_none());
-                    let mut timer = self.timers[site as usize].clone();
-                    timer.instance = self.timers.iter().map(|t| t.instance).max().unwrap_or(0) + 1;
-                    timer.owner = Some(Rc::downgrade(&owner.storage));
-                    timer.path = owner.path.clone();
-                    match free {
-                        Some(i) => {
-                            timer.generation = self.timers[i].generation.wrapping_add(1);
-                            self.timers[i] = timer;
-                            i
-                        }
-                        None => {
-                            self.timers.push(timer);
-                            self.timers.len() - 1
-                        }
-                    }
-                });
+            let tasks: Vec<u32> = owner.storage.borrow().tasks.clone();
+            let owner_ptr = Rc::as_ptr(&owner.storage);
+            for site in tasks {
+                let i = held_map
+                    .get(&(owner_ptr, site as usize))
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let mut timer = self.timers[site as usize].clone();
+                        max_instance += 1;
+                        timer.instance = max_instance;
+                        timer.owner = Some(Rc::downgrade(&owner.storage));
+                        timer.path = owner.path.clone();
+                        let slot = match free_slots.pop() {
+                            Some(i) => {
+                                timer.generation = self.timers[i].generation.wrapping_add(1);
+                                self.timers[i] = timer;
+                                i
+                            }
+                            None => {
+                                self.timers.push(timer);
+                                self.timers.len() - 1
+                            }
+                        };
+                        held_map.insert((owner_ptr, site as usize), slot);
+                        slot
+                    });
                 let (on, key, delay) = self.task_gate(i, &owner.frames)?;
                 seen.push((i, on, key, delay));
             }

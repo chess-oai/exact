@@ -75,22 +75,29 @@ export function kindsOf(el) {
  * its kind's look (`look`, from `atomLook`) wins, and its face's
  * paint (`a.color`, `a.backgroundColor`) over that. It lays out its icon and
  * then its label in its line's direction, which it inherits, or in the one
- * its face pins (`a.direction`, `ltr` or `rtl`). A button, or a link as
- * declared, named by its face's `a.ariaLabel` or else its label, and
- * described by its title; its icon is not read. `editing` makes it the
- * editor's island: no tab stop, no source of its own. Its `data-atom-*`
+ * its face pins (`a.direction`, `ltr` or `rtl`). A button, link, or passive
+ * `role="none"` token as declared; interactive atoms are named by `a.ariaLabel`
+ * or else their label and described by their title, while `role="none"` leaves
+ * out ARIA naming/description and focusability so the label reads once inline
+ * without becoming a screen-reader stop. Its icon is not read. `editing` makes
+ * it the editor's island: no tab stop, no source of its own. Its `data-atom-*`
  * attributes are what a press reports. */
 export function atomBox(a, look = '', editing = false) {
   const box = document.createElement('span');
   const set = (name, value) => value && box.setAttribute(name, value);
   box.className = typeof look === 'string' && look ? `exact-atom ${look}` : 'exact-atom';
   Object.assign(box.dataset, { exactAtom: a.kind, atomSource: a.source, atomHref: a.href ?? '', atomStart: a.start, atomEnd: a.end });
-  box.setAttribute('role', a.role === 'link' ? 'link' : 'button');
-  set('aria-label', a.ariaLabel || a.label);
-  set('aria-description', a.title);
-  set('title', a.title);
+  if (a.role === 'none') {
+    box.setAttribute('role', 'none');
+    set('title', a.title);
+  } else {
+    box.setAttribute('role', a.role === 'link' ? 'link' : 'button');
+    set('aria-label', a.ariaLabel || a.label);
+    set('aria-description', a.title);
+    set('title', a.title);
+    if (!editing) box.tabIndex = 0;
+  }
   if (editing) box.contentEditable = 'false';
-  else box.tabIndex = 0;
   if (a.direction === 'ltr' || a.direction === 'rtl') box.dir = a.direction;
   box.style.cssText = 'display:inline-block;box-sizing:border-box;max-width:100%;vertical-align:bottom;overflow:hidden;text-overflow:ellipsis;'
     + 'white-space:nowrap;text-indent:0;cursor:default;user-select:none;-webkit-user-select:none;' + (look?.inline ?? '');
@@ -141,7 +148,7 @@ export function presses(el) {
   el.exactAtomPresses = true;
   const hit = e => {
     const box = e.target?.closest?.('[data-exact-atom]');
-    return box && el.contains(box) && box.contentEditable !== 'false' && !el.closest('[disabled], [inert]') ? box : null;
+    return box && el.contains(box) && box.contentEditable !== 'false' && box.getAttribute('role') !== 'none' && !el.closest('[disabled], [inert]') ? box : null;
   };
   const fire = (box, e) => el.dispatchEvent(new CustomEvent('atompress', { detail: record(box, e) }));
   el.addEventListener('click', e => { const box = hit(e); if (box) fire(box, e); });

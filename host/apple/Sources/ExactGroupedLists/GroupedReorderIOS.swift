@@ -56,6 +56,31 @@ extension GroupedListHost {
         return nil
     }
 
+    /// The list and row whose authored grip (`reorderFor`) UIKit projects as a reorder accessory.
+    func reorderRow(for grip: NodeView) -> (list: GroupedListView, row: GroupedListModel.Row)? {
+        guard let name = grip.props["reorderFor"], !name.isEmpty else { return nil }
+        for list in lists.values where list.owner.props["id"] == name {
+            if let row = list.rows.values.first(where: { $0.replacedGrip == grip.id }) { return (list, row) }
+        }
+        return nil
+    }
+
+    /// Where a finger aimed at an authored grip (`reorderFor`) lands: the
+    /// reorder control UIKit draws in its row's cell, which stands for the
+    /// grip; the grip's own box is hidden and empty (LLP 1080.000 D4). Nil
+    /// for a node no grouped list projects as a grip.
+    func shownGrip(_ grip: NodeView) -> GroupedAim? {
+        guard let (list, row) = reorderRow(for: grip) else { return nil }
+        guard let cell = list.cell(row.view) as? GroupedCell, list.collection.bounds.intersects(cell.frame) else {
+            return .refused("its cell is outside the list's port; scroll it into view first")
+        }
+        guard cell.grip === grip, let control = cell.drawnReorderControl, control.window != nil, !control.isHidden,
+              control.bounds.width > 0, control.bounds.height > 0 else {
+            return .refused("UIKit's reorder control for its row is not shown")
+        }
+        return .view(control, port: list.collection)
+    }
+
     func reorderList(for grip: NodeView) -> UInt32? {
         guard let name = grip.props["reorderFor"], !name.isEmpty else { return nil }
         return lists.values.first { list in

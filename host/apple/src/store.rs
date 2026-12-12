@@ -119,11 +119,11 @@ pub fn endow(grants: &str) -> Result<Bindings, String> {
 pub fn endow_for(grants: &str, app_id: &str) -> Result<Bindings, String> {
     let mut host = Host::new();
     let memory = memory_store_requested();
-    if let Some((root, group_app)) = group_identity(app_id) {
+    if let Some((root, _group_app)) = group_identity(app_id) {
         host = host.with_kv_store(Box::new(ibex2::kv::FileStore::new(root.join("kv"))));
         #[cfg(target_vendor = "apple")]
         {
-            let secrets = ibex2::secrets::darwin::KeychainStore::new(group_app);
+            let secrets = ibex2::secrets::darwin::KeychainStore::new(_group_app);
             let prepared = if cfg!(target_os = "macos") && !memory {
                 secrets.prepare()
             } else {

@@ -45,41 +45,122 @@ pub(crate) fn authored_link(
     }
 }
 
-/// Whether links.js writes the `role="link"` the author wrote on a link that
-/// binds its `href`, while the link has none (expo/exact#2782). `props_of`
-/// leaves that role off an anchor with an `href`, whose own it is (HTML-AAM),
-/// and the template was projected with a sampled one (style.rs `sample`); an
-/// `a` with no `href` has no role. A route the page may present as a dialog
-/// and a reorder grip are left as they were: the page gives each a role where
-/// it finds none (input-glue.js `dialog`, group-glue.js `bind`), and one
-/// written first would take its place.
-pub(crate) fn link_role(plan: &Plan, node: &exact_plan::NodesRow, parts: &Parts) -> bool {
-    let said = |id: PropId| {
-        (node.bindings.iter().map(|b| plan.binding(b)))
-            .filter(move |b| b.kind == BindingKind::Prop && b.id == id as u16)
-    };
-    let word = |b: &exact_plan::BindingsRow| style::literal(plan, plan.code(b.expr));
-    let link = |b: exact_plan::BindingsRow| {
-        b.written && word(&b).is_some_and(|v| v.as_str() == Some("link"))
-    };
-    let dialog = |b: exact_plan::BindingsRow| {
-        word(&b).is_none_or(|v| matches!(v.as_str(), Some("modal" | "fullscreen" | "popover")))
-    };
-    parts.tag == "a"
-        && said(PropId::AccessibilityRole).last().is_some_and(link)
-        && !said(PropId::NavigationPresentation).any(dialog)
-        && said(PropId::ReorderFor).next().is_none()
+/// Whether `node` has an authored literal `role="link"` as its last `role` binding.
+pub(crate) fn authored_literal_link_role(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
+    node.bindings
+        .iter()
+        .map(|b| plan.binding(b))
+        .filter(|b| b.kind == BindingKind::Prop && b.id == PropId::AccessibilityRole as u16)
+        .last()
+        .is_some_and(|b| {
+            b.written
+                && style::literal(plan, plan.code(b.expr))
+                    .is_some_and(|v| v.as_str() == Some("link"))
+        })
 }
 
-/// Whether the node binds `href`, `rel` or `target` to other than a literal.
-fn binds_link(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
+/// Whether `node` is a modal/fullscreen/popover route root or a reorder grip, where
+/// the page projects `dialog` or `button` if no `role` attribute is present.
+pub(crate) fn projects_host_role(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
+    let dialog = |b: exact_plan::BindingsRow| {
+        style::literal(plan, plan.code(b.expr))
+            .is_none_or(|v| matches!(v.as_str(), Some("modal" | "fullscreen" | "popover")))
+    };
     node.bindings.iter().map(|b| plan.binding(b)).any(|b| {
         b.kind == BindingKind::Prop
-            && [PropId::Href, PropId::Rel, PropId::Target]
+            && (b.id == PropId::ReorderFor as u16
+                || (b.id == PropId::NavigationPresentation as u16 && dialog(b)))
+    })
+}
+
+/// Whether an `<a>` from Contract's `link` with an authored `role` must keep
+/// `role="link"` written even while `href` is present so host role projection
+/// (`input-glue.js` `dialog`, `group-glue.js` `bind`) does not overwrite it (#2782).
+pub(crate) fn keeps_link_role(plan: &Plan, node: &exact_plan::NodesRow, parts: &Parts) -> bool {
+    parts.tag == "a"
+        && exact_web::host::is_authored_link_node(plan, node)
+        && projects_host_role(plan, node)
+}
+
+/// Whether links.js writes the `role="link"` the author wrote on a link that
+/// binds its `href` (or has a scheme-dependent `href`), while the link has none
+/// (expo/exact#2782). Modal route roots and reorder grips keep `role="link"`
+/// statically via [`keeps_link_role`] instead of toggling it.
+pub(crate) fn link_role(plan: &Plan, node: &exact_plan::NodesRow, parts: &Parts) -> bool {
+    parts.tag == "a" && authored_literal_link_role(plan, node) && !projects_host_role(plan, node)
+}
+
+/// Literal native role stripped from static attributes that must be restored
+/// whenever a bound attribute (`href` on `<a>`, `multiple` on `<select>`) removes
+/// the element's native role at runtime.
+pub(crate) fn role_fallback(
+    plan: &Plan,
+    node: &exact_plan::NodesRow,
+    parts: &Parts,
+    prop: PropId,
+) -> Option<&'static str> {
+    if prop == PropId::Href && link_role(plan, node, parts) {
+        return Some(",\"link\"");
+    }
+    if prop == PropId::Multiple && parts.tag == "select" {
+        let combobox = node
+            .bindings
+            .iter()
+            .map(|b| plan.binding(b))
+            .filter(|b| b.kind == BindingKind::Prop && b.id == PropId::AccessibilityRole as u16)
+            .last()
+            .is_some_and(|b| {
+                b.written
+                    && style::literal(plan, plan.code(b.expr))
+                        .is_some_and(|v| v.as_str() == Some("combobox"))
+            });
+        if combobox {
+            return Some(",\"combobox\"");
+        }
+    }
+    if prop == PropId::AccessibilityRole {
+        if parts.tag == "button" && exact_web::host::is_authored_link_node(plan, node) {
+            return Some(",\"button\"");
+        }
+        if keeps_link_role(plan, node, parts) {
+            return Some(",\"link\"");
+        }
+    }
+    None
+}
+
+/// Whether the node binds `href`, `rel` or `target` to other than a literal, or
+/// has a literal `href` with no literal `target` whose external classification
+/// depends on the served page's protocol or non-root `host.web.base`, or a
+/// scheme-dependent literal `href` paired with an authored `role="link"`.
+fn binds_link(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
+    let mut has_target = false;
+    let mut dynamic_target = false;
+    let mut dynamic_role = false;
+    for b in node.bindings.iter().map(|b| plan.binding(b)) {
+        if b.kind != BindingKind::Prop
+            || ![PropId::Href, PropId::Rel, PropId::Target]
                 .iter()
                 .any(|id| b.id == *id as u16)
-            && style::literal(plan, plan.code(b.expr)).is_none()
-    })
+        {
+            continue;
+        }
+        match style::literal(plan, plan.code(b.expr)) {
+            None => return true,
+            Some(v) if b.id == PropId::Target as u16 => has_target = v.as_str().is_some(),
+            Some(v) if b.id == PropId::Href as u16 => {
+                if let Some(href) = v.as_str() {
+                    dynamic_target = exact_web::document::scheme_dependent_href(href)
+                        || exact_web::document::base_dependent_href(href);
+                    dynamic_role = exact_web::document::scheme_dependent_navigable(href)
+                        && authored_literal_link_role(plan, node)
+                        && !projects_host_role(plan, node);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    (dynamic_target && !has_target) || dynamic_role
 }
 
 /// Whether the view has an iframe, whose guest origin, sources and app files
@@ -259,9 +340,37 @@ pub(super) fn unregistered_surfaces() -> Vec<String> {
     surface_list("EXACT_JS_UNREGISTERED_SURFACES")
 }
 
+std::thread_local! {
+    static SURFACE_OVERRIDE: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with explicit GPU and unregistered surface lists (used by
+/// `compile-serve` so per-request surface settings never mutate process env).
+pub(crate) fn with_surfaces<R>(gpu: String, unregistered: String, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<(String, String)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            SURFACE_OVERRIDE.with(|s| *s.borrow_mut() = prev);
+        }
+    }
+    let prev = SURFACE_OVERRIDE.with(|s| s.borrow_mut().replace((gpu, unregistered)));
+    let _restore = Restore(prev);
+    f()
+}
+
 fn surface_list(var: &str) -> Vec<String> {
-    std::env::var(var)
-        .unwrap_or_default()
+    let raw = SURFACE_OVERRIDE.with(|s| {
+        s.borrow().as_ref().map(|(gpu, unregistered)| {
+            if var == "EXACT_JS_GPU_SURFACES" {
+                gpu.clone()
+            } else {
+                unregistered.clone()
+            }
+        })
+    });
+    raw.unwrap_or_else(|| std::env::var(var).unwrap_or_default())
         .split(',')
         .filter(|s| !s.is_empty())
         .map(str::to_string)
@@ -346,5 +455,26 @@ mod tests {
         }
         let js = emitted("      button press=go\n        text \"Go\"\n");
         assert!(!js.contains("button-fill.js"), "{js}");
+    }
+
+    #[test]
+    fn links_js_links_for_scheme_dependent_static_href_only_without_target() {
+        for view in [
+            "      link href=\"http:docs.example/help\"\n        text \"Go\"\n",
+            "      link href=\"https:/docs.example/help\"\n        text \"Go\"\n",
+            "      link href=\"/\\\\docs.example/guide\"\n        text \"Go\"\n",
+            "      link href=\"\\\\\\\\example.invalid\\\\guide\"\n        text \"Go\"\n",
+        ] {
+            assert!(emitted(view).contains("from\"./links.js\";"), "{view}");
+        }
+        for view in [
+            "      link href=\"https://example.invalid/\"\n        text \"Go\"\n",
+            "      link href=\"//example.invalid/guide\"\n        text \"Go\"\n",
+            "      link href=\"https:#help\"\n        text \"Go\"\n",
+            "      link href=\"http:docs.example/help\" target=\"_self\"\n        text \"Go\"\n",
+            "      link href=\"/\\\\docs.example/guide\" target=\"_self\"\n        text \"Go\"\n",
+        ] {
+            assert!(!emitted(view).contains("links.js"), "{view}");
+        }
     }
 }

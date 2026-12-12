@@ -31,9 +31,9 @@ component PanesScreen
             column padding=16 gap=8
               text (native ? "Vertical split arrangement with intrinsic bottom pane over the bottom band (max-height 265px)." : "UIArrangementViewController requires iOS 27.1; showing CSS layout fallback here.")
               row gap=8 flex-wrap="wrap"
-                button press=setHeight(200) testId="panes-200"
+                button press=setHeight(200) buttonStyle=(contentHeight == 200 ? "filled" : "bordered") aria-pressed=(contentHeight == 200) testId="panes-200"
                   text "200 pt"
-                button press=setHeight(250) testId="panes-250"
+                button press=setHeight(250) buttonStyle=(contentHeight == 250 ? "filled" : "bordered") aria-pressed=(contentHeight == 250) testId="panes-250"
                   text "250 pt"
               Reading(id="panes-target", label="Content height", value=`${contentHeight}`)
               Reading(id="panes-bottom-allocation", label="Bottom pane allocation", value=said(allocationHeight(bottomChain)))
@@ -48,4 +48,4 @@ component PanesScreen
         // exact-accept lower-list-beside-fixed
         column id="panes-bottom" max-height="265px" background-color="-exact-secondary-background" testId="panes-bottom"
           column height=contentHeight padding=16 justify-content="center" box-sizing="border-box" testId="panes-bottom-content"
-            text `Bottom pane: ${contentHeight} pt content (max-height 265px)`
+            text `Bottom pane: ${contentHeight} pt content (max-height 265px)` font-variant-numeric="tabular-nums"

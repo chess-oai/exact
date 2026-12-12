@@ -1026,3 +1026,97 @@ fn anchor_inset_marks_popover_even_before_bound_popover_prop_is_set() {
     );
     assert!(!literal.contains_key("data-exact-inset"), "{literal:?}");
 }
+
+#[test]
+fn display_none_sets_data_exact_hidden_and_tracks_dynamic_updates() {
+    use exact_kernel::Display;
+    for kind in [NodeType::Image, NodeType::View, NodeType::Control] {
+        for display in [Display::None, Display::Block, Display::Flex] {
+            let style = StyleProps::default().with_rows(|rows| {
+                rows.display = display;
+            });
+            let props = PropList::new();
+            let out = super::props_of(&NodeFacts {
+                id: 1,
+                node_type: kind,
+                style: &style,
+                props: &props,
+                is_root: false,
+                inline_run: false,
+                symbol_color: false,
+                has_looks: false,
+            });
+            assert_eq!(
+                out.get("data-exact-hidden").map(String::as_str),
+                (display == Display::None).then_some(""),
+                "{kind:?} {display:?}: {out:?}"
+            );
+        }
+    }
+    let plan = contract::compile(
+        "component App\n  state mode = \"none\"\n  action next(v: string)\n    mode = v\n  view\n    column\n      button \"Show\" press=next(\"flex\") testId=\"show\"\n      button \"Clear\" press=next(\"\") testId=\"clear\"\n      button \"Hide\" press=next(\"none\") testId=\"hide\"\n      image \"symbol:star\" display=mode testId=\"sym\"\n      image \"symbol:heart\" display=\"none\" testId=\"static-sym\"\n      row role=\"tablist\" display=mode testId=\"tabs\"\n",
+    )
+    .unwrap();
+    let (mut host, first) = crate::Host::boot(&plan.encode(), (), Default::default(), "/").unwrap();
+    let ops = |json: &str| -> Vec<serde_json::Value> {
+        serde_json::from_str::<serde_json::Value>(json).unwrap()["ops"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let created = ops(&first);
+    let view_of = |tid: &str| {
+        created
+            .iter()
+            .find(|op| op["op"] == "create" && op["props"]["data-testid"] == tid)
+            .unwrap()
+    };
+    for tid in ["sym", "static-sym", "tabs"] {
+        assert_eq!(view_of(tid)["props"]["data-exact-hidden"], "", "{tid}");
+    }
+    let id_of = |tid: &str| view_of(tid)["id"].as_u64().unwrap() as u32;
+    let press = |host: &mut crate::Host<()>, tid: &str, ms: f64| {
+        ops(&host.dispatch_at(id_of(tid), exact_runner::Event::Press, ms))
+    };
+    // `none` -> `"flex"` clears `data-exact-hidden` on both the symbol and the tablist.
+    let shown = press(&mut host, "show", 10.0);
+    for tid in ["sym", "tabs"] {
+        let op = shown
+            .iter()
+            .find(|op| op["op"] == "props" && op["id"] == id_of(tid))
+            .unwrap_or_else(|| panic!("{tid}: {shown:?}"));
+        assert!(
+            op["clear"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k == "data-exact-hidden"),
+            "{tid}: {op}"
+        );
+    }
+    // `"flex"` -> `"none"` sets `data-exact-hidden` again.
+    let hidden = press(&mut host, "hide", 20.0);
+    for tid in ["sym", "tabs"] {
+        let op = hidden
+            .iter()
+            .find(|op| op["op"] == "props" && op["id"] == id_of(tid))
+            .unwrap_or_else(|| panic!("{tid}: {hidden:?}"));
+        assert_eq!(op["set"]["data-exact-hidden"], "", "{tid}: {op}");
+    }
+    // `"none"` -> `""` (clear/unset) removes `data-exact-hidden`.
+    let cleared = press(&mut host, "clear", 30.0);
+    for tid in ["sym", "tabs"] {
+        let op = cleared
+            .iter()
+            .find(|op| op["op"] == "props" && op["id"] == id_of(tid))
+            .unwrap_or_else(|| panic!("{tid}: {cleared:?}"));
+        assert!(
+            op["clear"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k == "data-exact-hidden"),
+            "{tid}: {op}"
+        );
+    }
+}

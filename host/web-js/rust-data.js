@@ -3,7 +3,7 @@ import { rustGrantSet } from './admission-data.js';
 import { boundedHttpBody, longPollRefusal, streamed } from './http-body.js';
 import { rt } from './rt-link.js'; // (rt.js's own, as a lazy chunk takes them)
 import { heldReply } from './held.js';
-// A Rust data module on the JS runtime (LLP 1029.000's seam, ABI 18,
+// A Rust data module on the JS runtime (LLP 1029.000's seam, ABI 20,
 // `logic/abi/src/lib.rs`): the app's module wasm (importing at most the closed
 // deterministic host table, which rust-host.js supplies where the module
 // imports from it; LLP 1069.005 D5) and its plan's source
@@ -11,7 +11,7 @@ import { heldReply } from './held.js';
 // activated, every answer is a synchronous call, as the runner's
 // `DataSource::answer` is. Until then the runtime shows its compiled value or
 // placeholder and asks again at `ready`.
-const ABI = 18, MAX_MESSAGE = 16 << 20, MAX_OBSERVED_KEYS = 4096, utf8 = new TextEncoder(), text = new TextDecoder(), CALL = Symbol('call'), TARGET = Symbol('target'), CALL_ID = Symbol.for('exact.call-id');
+const ABI = 20, MAX_MESSAGE = 16 << 20, MAX_OBSERVED_KEYS = 4096, utf8 = new TextEncoder(), text = new TextDecoder(), CALL = Symbol('call'), TARGET = Symbol('target'), CALL_ID = Symbol.for('exact.call-id');
 // `Request::refused_stand_in_at`'s stand-ins, by index: each refused in one rule's words (`timeoutRefusal`, then
 // `keepaliveRefusal`), as the runner's are.
 const REFUSED = 'https://refused.invalid/', REFUSED_STAND_INS = [
@@ -121,7 +121,10 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
   const compiled = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
   // The instance and its session, which a failed call replaces (`call`); `unavailable` once that failed too.
   // `phase` is what the module is being called for, by which the host table refuses an overlay's ambient reads.
-  let e, session, active = false, unavailable = null, phase = 'init';
+  // `tracked` holds targeted Rust calls still awaiting a reply so `prune` (on `rt.LetGo`) sends op 6 (`forgotten`)
+  // whenever a commit drops, replaces, keeps under a newer call id, or refuses a call.
+  let e, session, active = false, unavailable = null, phase = 'init', lastStore = null;
+  const tracked = new Map();
   if (!table) refuseImports(WebAssembly.Module.imports(compiled));
   const host = table?.(compiled, () => e?.memory, () => phase), imports = host?.imports ?? {};
   const made = await WebAssembly.instantiate(compiled, imports);
@@ -152,6 +155,7 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
       // instance, activated again now, as natively (logic/src/lib.rs `run`; LLP 1029.000 §3).
       if (active) {
         active = false;
+        tracked.clear();
         try { start(new WebAssembly.Instance(compiled, imports)); activate(); } catch (again) {
           unavailable = again?.message ?? String(again);
           throw new Error(`${error.message}; activating the module again failed: ${unavailable}`);
@@ -371,6 +375,12 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
   // Whether the module's last call read the store before it failed: its resource is a store reader (LLP 1146 §2.3);
   // and what it watched: its resource watches it too, as the runner's failed ask does.
   let threwRead = false, threwNameless = false, threwWatches = null;
+  const writeStoreSnapshot = (w, store) => {
+    const names = globalThis.__exactRender ? [] : rustGrantSet.entries.filter(([, , grant]) => grant?.[0] === 'secret-keep').map(([, , grant]) => grant[1]);
+    w.u32(names.length); for (const name of names) w.str(name);
+    const pairs = globalThis.__exactRender ? [] : [...(store?.map ?? [])].filter(([k]) => admitsSecret(rustGrantSet, k));
+    w.u32(pairs.length); for (const [k, v] of pairs) { w.str(k); w.str(v); }
+  };
   const callWith = (code, source, args, store, outcome, turn, target, callId) => {
     if (!turn?.mutation) { threwRead = false; threwNameless = false; threwWatches = null; }
     const after = writer();
@@ -382,10 +392,7 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
       if (target) { w.u32(target[1]); if (target[0] === 3) w.u64(target[2]); }
       if (callId == null) w.u8(0); else { w.u8(1); w.u64(callId); }
       w.u8(0); // no moved web callback: a Rust source on the web names no callback (data/src/auth.rs)
-      const names = globalThis.__exactRender ? [] : rustGrantSet.entries.filter(([, , grant]) => grant?.[0] === 'secret-keep').map(([, , grant]) => grant[1]);
-      w.u32(names.length); for (const name of names) w.str(name);
-      const pairs = globalThis.__exactRender ? [] : [...store.map].filter(([k]) => admitsSecret(rustGrantSet, k));
-      w.u32(pairs.length); for (const [k, v] of pairs) { w.str(k); w.str(v); }
+      writeStoreSnapshot(w, store);
       if (outcome) {
         // A `{"base64"}` storage reply that would carry its call past the ABI's bound crosses as its bytes, tag 13
         // (logic/abi `encode_call_outcome`).
@@ -406,10 +413,13 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
       w.raw(after.done());
     });
     if (r.u8() !== 2) throw new Error('expected a call reply');
-    const observed = r.u8() === 1, topics = [];
+    const readFlag = r.u8(), topics = [];
+    if (readFlag !== 0 && readFlag !== 1) throw new Error('invalid read flag');
+    const observed = readFlag === 1;
     for (let n = r.u32(); n--;) topics.push(r.str());
     // Draws of randomness, which make a server render's page its reader's alone (render.mjs, LLP 1069.005 D2)
     if (r.u32() > 0) globalThis.__exactDrew?.();
+    const fact = r.u32() > 0;
     host?.tainted();
     const writes = [];
     // A write's tag: bit 0, a value follows; bit 1, written under a lease (the page's store keeps no lease).
@@ -442,6 +452,7 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
     }
     if (!globalThis.__exactRender) for (const [k, v] of writes) store.set(k, v);
     if (observed) out.store = true;
+    if (fact) out.fact = true;
     if (topics.length) out.watches = new Set(topics);
     if (invalid) { if (ops.length) { said(turn, invalid); failDiscarded(ops, invalid); } throw new Error(invalid); }
     if (!ops.length) return out;
@@ -463,9 +474,52 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
     req[CALL] = call;
     return true;
   };
+  const sendForgotten = (store, entries) => {
+    const r = op(6, w => {
+      writeStoreSnapshot(w, store);
+      w.u32(entries.length);
+      for (const entry of entries) {
+        const [tag, index, send] = entry.target;
+        w.u8(tag); w.u32(index); if (tag === 3) w.u64(send);
+        w.str(entry.source); w.u8(6); w.u32(entry.args.length);
+        const t = (sources[entry.source] ?? '').split('|')[0];
+        let i = 0; for (const a of entry.args) i = encode(w, a, t, i);
+        if (entry.fetch == null) w.u8(0); else { w.u8(1); w.u64(entry.fetch); }
+        if (entry.continuation == null) w.u8(0); else { w.u8(1); w.u64(entry.continuation); }
+        if (entry.callId == null) w.u8(0); else { w.u8(1); w.u64(entry.callId); }
+      }
+    });
+    if (r.u8() !== 1) throw new Error('expected a unit reply');
+    result(r);
+    host?.tainted();
+  };
+  const prune = () => {
+    if (!tracked.size || !active) return;
+    const poisoned = rt.poisoned?.(), surviving = [], dead = [];
+    for (const [id, entry] of tracked) {
+      const ticket = poisoned || entry.owner.gone
+        ? null
+        : entry.mutation
+          ? (entry.owner.parallel ? entry.owner.tickets.find(t => !t.closed && t.req?.[CALL_ID] === id) : entry.owner.ticket)
+          : entry.owner.ticket;
+      if (ticket && !ticket.closed && ticket.req?.[CALL_ID] === id) {
+        surviving.push({ target: entry.target, source: entry.source, args: ticket.args, callId: id });
+      } else {
+        dead.push(id);
+      }
+    }
+    if (!dead.length) return;
+    for (const id of dead) tracked.delete(id);
+    try { sendForgotten(lastStore, surviving); } catch (error) {
+      rt.journal?.push(`t=${rt.clock?.now ?? 0} Rust module forgotten failed: ${error?.message ?? error}`);
+    }
+  };
+  rt.LetGo?.push(prune);
   const rust = (source, args, store, name, mutation, forced, owner, send) => {
+    lastStore = store;
     const target = targetOf(mutation, owner, send), callId = target ? newCall() : null;
     const out = targeted(callWith(3, source, args, store, null, mutation ? { mutation, verb: 'send', name } : null, target, callId), target, callId), call = {};
+    if (out.req && callId != null) tracked.set(callId, { owner, mutation: !!mutation, source, target });
     if (!globalThis.__exactRender && carry(out.req, call)) out.call = call;
     return out;
   };
@@ -477,26 +531,34 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
   // lists to Rust, even when Rust calls it unknown, as natively; every other to app.ts.
   const owns = data.rustSources;
   data.answer = ts ? (...a) => owns.has(a[0]) ? rust(...a) : (!a[4] && (threwRead = threwNameless = false, threwWatches = null), ts(...a)) : rust;
+  data.forgotten = (store, inFlight) => {
+    if (!active) return;
+    sendForgotten(store, ts ? inFlight.filter(e => owns.has(e.source)) : inFlight);
+  };
   // A stream's messages that arrived together (request-send.js): each parsed in order (LLP 1016.000 D4), the last
   // one's answer theirs; one that answers with a request (the stream asked again) ends them there.
   // A two-way socket's `open` or frame is its own mapper's turn (LLP 1016.003 D4): it may send on that socket.
   data.parse = (source, args, outcome, store, req) => {
+    lastStore = store;
     // Locally refused requests never reach data.fetch; their ticket still carries the target and call id.
     const target = req?.[TARGET], callId = req?.[CALL_ID] ?? null;
     if (!outcome.streamed) {
       const out = targeted(callWith(4, source, args, store, outcome, undefined, target, callId), target, callId);
+      if (!out.req && callId != null) tracked.delete(callId);
       carry(out.req, outcome[CALL]);
       return out;
     }
-    let out, read = false;
+    let out, read = false, fact = false;
     const effects = [];
     for (const m of outcome.streamed) {
       out = targeted(callWith(4, source, args, store, { streamed: m }, m.socket && { own: m.socket, verb: 'mapper', name: m.socket.name }, target, callId), target, callId);
       read ||= !!out.store;
+      fact ||= !!out.fact;
       effects.push(...(out.effects ?? []));
       if (out.req) break;
     }
     if (read) out.store = true;
+    if (fact) out.fact = true;
     if (effects.length) out.effects = effects;
     return out;
   };

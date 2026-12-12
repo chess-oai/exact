@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { spawnSync } from './toolchain.mjs';
+import { ipaZip, spawnSync } from './toolchain.mjs';
 import { tmpdir } from 'node:os';
 import { resolve, sep } from 'node:path';
 import { plistFile } from './assets.mjs';
@@ -325,7 +325,8 @@ test.skipIf(process.platform !== 'darwin')('the service packager makes a signed,
     mkdirSync(resolve(folder, 'target')); writeFileSync(resolve(folder, 'target/Generated.swift'), 'ignored\n');
     writeFileSync(resolve(folder, 'PrivacyInfo.xcprivacy'), '{"NSPrivacyTracking":false}');
     writeFileSync(resolve(bundle, 'Info.plist'), plistFile({ CFBundleIdentifier: 'com.example.fixture', CFBundleName: 'Fixture', CFBundleDisplayName: 'Fixture',
-      CFBundleVersion: '7', CFBundleShortVersionString: '2.1', MinimumOSVersion: '17.0', UIDeviceFamily: [1, 2], CFBundleSupportedPlatforms: ['iPhoneSimulator'] }));
+      CFBundleVersion: '7', CFBundleShortVersionString: '2.1', MinimumOSVersion: '17.0', UIDeviceFamily: [1, 2], CFBundleSupportedPlatforms: ['iPhoneSimulator'],
+      DTPlatformName: 'iphonesimulator', UIRequiredDeviceCapabilities: ['arm64'] }));
     const sdk = runApple('xcrun', ['--sdk', 'iphonesimulator', '--show-sdk-path'], { read: true }).stdout.trim();
     const app = { dir: appDir, id: 'com.example.fixture', displayName: 'Fixture' }, service = notificationService(app);
     const entitlements = { 'application-identifier': `SIMULATORX.${service.id}`, 'get-task-allow': true,
@@ -355,6 +356,7 @@ test.skipIf(process.platform !== 'darwin')('the service packager makes a signed,
     const info = JSON.parse(runApple('plutil', ['-convert', 'json', '-o', '-', resolve(extension, 'Info.plist')], { read: true }).stdout);
     assert.equal(info.CFBundleIdentifier, 'com.example.fixture.notifications');
     assert.equal(info.MinimumOSVersion, '17.0'); assert.equal(info.CFBundleVersion, '7');
+    assert.equal(info.DTPlatformName, 'iphonesimulator'); assert.deepEqual(info.UIRequiredDeviceCapabilities, ['arm64']);
     assert.equal(info.NSExtension.NSExtensionPointIdentifier, 'com.apple.usernotifications.service');
     assert.equal(info.NSExtension.NSExtensionPrincipalClass, 'ExactNotificationService.NotificationService');
     const privacy = JSON.parse(runApple('plutil', ['-convert', 'json', '-o', '-', resolve(extension, 'PrivacyInfo.xcprivacy')], { read: true }).stdout);
@@ -373,8 +375,12 @@ test.skipIf(process.platform !== 'darwin')('the service packager makes a signed,
       sign: built => runApple('codesign', ['--force', '--sign', '-', '--timestamp=none', built]) });
     assert.ok(existsSync(resolve(dir, 'symbols/ExactNotificationService.appex.dSYM/Contents/Resources/DWARF/ExactNotificationService')));
     const payload = resolve(dir, 'Payload'); mkdirSync(payload); cpSync(bundle, resolve(payload, 'Fixture.app'), { recursive: true });
-    const ipa = resolve(dir, 'Fixture.ipa'); runApple('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', payload, ipa]);
-    assert.match(runApple('unzip', ['-l', ipa], { read: true }).stdout, /Payload\/Fixture\.app\/PlugIns\/ExactNotificationService\.appex\/ExactNotificationService/);
+    // A file with an extended attribute (as macOS's provenance marks files) adds no AppleDouble entry to the .ipa.
+    runApple('xattr', ['-w', 'com.example.fixture', '1', resolve(payload, 'Fixture.app/Info.plist')]);
+    const ipa = resolve(dir, 'Fixture.ipa'); runApple('ditto', ipaZip(payload, ipa));
+    const listed = runApple('unzip', ['-l', ipa], { read: true }).stdout;
+    assert.match(listed, /Payload\/Fixture\.app\/PlugIns\/ExactNotificationService\.appex\/ExactNotificationService/);
+    assert.doesNotMatch(listed, /__MACOSX|\/\._/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 30_000);
 

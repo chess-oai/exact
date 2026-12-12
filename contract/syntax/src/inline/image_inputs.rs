@@ -86,22 +86,33 @@ fn drop_style_values(nodes: Vec<Node>, style_attr: fn(&str) -> bool) -> Vec<Node
 }
 
 fn drop_send_payloads(body: &mut [Stmt]) {
-    for stmt in body {
-        match stmt {
-            Stmt::Send { args, .. } => args.clear(),
-            Stmt::If {
-                then, otherwise, ..
+    let mut stack = vec![body];
+    while let Some(stmts) = stack.pop() {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Send { args, .. } => args.clear(),
+                Stmt::If {
+                    then, otherwise, ..
+                }
+                | Stmt::Match {
+                    some: (_, then),
+                    none: otherwise,
+                    ..
+                } => {
+                    if !otherwise.is_empty() {
+                        stack.push(otherwise.as_mut_slice());
+                    }
+                    if !then.is_empty() {
+                        stack.push(then.as_mut_slice());
+                    }
+                }
+                Stmt::Call { body, .. } => {
+                    if !body.is_empty() {
+                        stack.push(body.as_mut_slice());
+                    }
+                }
+                _ => {}
             }
-            | Stmt::Match {
-                some: (_, then),
-                none: otherwise,
-                ..
-            } => {
-                drop_send_payloads(then);
-                drop_send_payloads(otherwise);
-            }
-            Stmt::Call { body, .. } => drop_send_payloads(body),
-            _ => {}
         }
     }
 }

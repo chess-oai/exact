@@ -154,15 +154,30 @@ export function intentsMetadata(types, sdkMajor = 27, { module = 'ExactIntents' 
     const parameters = (type.properties ?? []).filter(p => p.isStatic === 'false' && p.isComputed === 'true' && !p.label.startsWith('$') && p.valueKind === 'InitCall' && p.value?.type?.startsWith('AppIntents.IntentParameter<')).map(p => parameter(p, entities, widget ? enums : {}));
     // Every emitted @Parameter has one backing wrapper; none may be lost.
     if (parameters.length !== (type.properties ?? []).filter(p => p.isComputed === 'false' && p.label.startsWith('_') && p.value?.type?.startsWith('AppIntents.IntentParameter<')).length) fail(`incomplete parameters for ${type.typeName}`);
-    const system = open ? ['com.apple.link.systemProtocol.OpenEntity'] : widget ? [WIDGET_PROTOCOL] : [];
+    const continuable = conforms(type, 'ForegroundContinuableIntent');
+    if ((widget && open) || (continuable && (widget || open || opens))) fail(`unsupported intent protocol combination for ${type.typeName}`);
+    const system = open ? ['com.apple.link.systemProtocol.OpenEntity'] : widget ? [WIDGET_PROTOCOL] : continuable ? ['com.apple.link.systemProtocol.ForegroundContinuable'] : [];
+    const result = type.associatedTypeAliases?.find(a => a.typeAliasName === 'PerformResult');
+    const resultReqs = result?.opaqueTypeProtocolRequirements ?? [];
+    for (const req of resultReqs) {
+      if (!['AppIntents.IntentResult', 'AppIntents.ProvidesDialog', 'AppIntents.ReturnsValue'].includes(req)) {
+        fail(`unsupported result protocol ${req} for ${type.typeName}`);
+      }
+    }
+    const dialog = resultReqs.includes('AppIntents.ProvidesDialog');
+    const returnsValue = resultReqs.includes('AppIntents.ReturnsValue');
+    const returned = returnsValue
+      ? result.opaqueTypeSameTypeRequirements?.find(r => r.typeAliasName === 'AppIntents.IntentResult.Value')?.substitutedTypeName ?? null
+      : null;
+    if (returnsValue && returned !== 'Swift.String') fail(`unsupported result value ${returned ?? 'unknown'} for ${type.typeName}`);
     const systemMetadata = system.length ? [...system, { empty: {} }] : [];
     const description = property(type, 'description');
     actions[simple(type)] = { ...identity(type), identifier: simple(type), mangledTypeNameV2: type.mangledTypeName, mangledTypeNameByBundleIdentifierV2: {},
       title: localized(raw(property(type, 'title'))), ...(description ? { descriptionMetadata: { descriptionText: localized(raw(description)), searchKeywords: [] } } : {}),
       assistantDefinedSchemaTraits: [], assistantDefinedSchemas: [], authenticationPolicy: auth, isAuthPolExplicit: !!policy, isDiscoverable: discoverable,
-      openAppWhenRun: opens, outputFlags: widget ? 8 : 0, parameters, presentationStyle: 0, supportedModes: opens ? 2 : 1,
+      openAppWhenRun: opens, outputFlags: (widget ? 8 : 0) | (dialog ? 4 : 0), ...(returned ? { outputType: primitive(0) } : {}),
+      parameters, presentationStyle: 0, supportedModes: opens ? 2 : continuable ? 8 : 1,
       systemProtocols: system, systemProtocolMetadata: systemMetadata, systemProtocolMetadataV2: systemMetadata };
-    if (widget && open) fail(`unsupported widget OpenIntent ${type.typeName}`);
     if (open) {
       const entity = entities[parameters[0]?.valueType?.entity?.wrapper?.typeName];
       if (!entity || parameters.length !== 1 || parameters[0].name !== 'target') fail(`unsupported OpenIntent ${type.typeName}`);

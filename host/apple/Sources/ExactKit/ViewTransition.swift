@@ -33,7 +33,7 @@ extension ExactSession {
         // none leaves, the whole window fades, sheets and all.
         var chain = [root]
         while let next = chain[chain.count - 1].presentedViewController { chain.append(next) }
-        let dialogs = closing.compactMap { id in presenter.views.values.first { $0.props["id"] == id } }
+        let dialogs = closing.compactMap(presenter.element(named:))
             .filter { presenter.dialogs.isOpen($0) }.flatMap { presenter.dialogs.controllers(holding: $0) }
         apply()
         let leaving = chain.indices.dropFirst().first { i in

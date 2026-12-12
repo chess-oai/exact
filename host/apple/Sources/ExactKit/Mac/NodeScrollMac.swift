@@ -66,13 +66,18 @@ extension NodeView {
         }
         if let sv = scroll { presenter?.session?.frameHealth.trackScrolled(sv) }
         presenter?.stickies.scrolled(id)
+        // Queue the authored `scroll` event before collection fill requests so
+        // an app rebase triggered on scroll lands before a deferred fill slice
+        // for the pre-shift window (and `deferPostSync` can push that fill to
+        // the next display frame).
+        queueScrollEvent()
         presenter?.collectionScrolled(id)
         presenter?.transformGeometry.changed(); presenter?.tipsScrolled()
         presenter?.videoVisibility?.changed()
         // The list window and the text bands follow the scroll; they are not
         // part of it (`Presenter.scrolled`).
         presenter?.scrolled(id: id)
-        repaintThrough(); queueScrollEvent(); scrollEndMoved()
+        repaintThrough(); scrollEndMoved()
     }
 
     private func queueScrollEvent() {
@@ -86,17 +91,12 @@ extension NodeView {
     }
     func sendScrollEvent() {
         if let sv = scroll, let zoom = sv.zoom { return sendZoomScrollEvent(sv, zoom) }
-        guard handlers.contains("scroll"), let sv = scroll else { return }
-        let raw = sv.contentView.bounds.origin, r = sv.scrollRange
-        let point = NSPoint(x: raw.x - sv.contentShift.x - r.minX, y: raw.y - sv.contentShift.y - r.minY)
-        guard point != lastScrollEvent, presenter?.views[id] === self, hasLayoutBox else { return }
+        guard handlers.contains("scroll"), let sv = scroll, presenter?.views[id] === self, hasLayoutBox else { return }
+        let metrics = liveScrollMetrics(sv)
+        let point = NSPoint(x: metrics[0], y: metrics[1])
+        guard point != lastScrollEvent else { return }
         lastScrollEvent = point
-        // CSS's extents (`ScrollEvent`): the port, and the port plus the range the clip
-        // view clamps to, so at the end `scrollHeight - scrollTop - clientHeight` is 0 (chat F4).
-        let port = sv.contentView.bounds.size
-        let range = CGSize(width: max(0, r.maxX - r.minX), height: max(0, r.maxY - r.minY))
-        presenter?.scroll(id, [point.x, point.y, port.width + range.width, port.height + range.height,
-                               port.width, port.height].map(Double.init))
+        presenter?.scroll(id, metrics)
     }
 
     func applyPendingScroll(instant: Bool = false) {
@@ -113,7 +113,7 @@ extension NodeView {
                 x: min(max(saved.x + sv.contentShift.x + r.minX, r.minX), r.maxX),
                 y: min(max(saved.y + sv.contentShift.y + r.minY, r.minY), r.maxY))
             if sv.contentView.bounds.origin != target {
-                sv.contentView.scroll(to: target)
+                ChainingScrollView.writingOffset { sv.contentView.scroll(to: target) }
                 sv.reflectScrolledClipView(sv.contentView)
             }
         }
@@ -121,11 +121,16 @@ extension NodeView {
         cancelElementScroll()
         let y = pendingScrollTop.map { let v = CGFloat($0) + sv.contentShift.y + r.minY; return v == sv.contentView.bounds.minY ? sv.contentView.bounds.minY : min(max(v, r.minY), r.maxY) } ?? sv.contentView.bounds.minY
         let x = pendingScrollLeft.map { let v = CGFloat($0) + sv.contentShift.x + r.minX; return v == sv.contentView.bounds.minX ? sv.contentView.bounds.minX : min(max(v, r.minX), r.maxX) } ?? sv.contentView.bounds.minX
-        let target = NSPoint(x: x, y: y), at = sv.contentView.bounds.origin
+        let raw = NSPoint(x: x, y: y), at = sv.contentView.bounds.origin
+        // CSS Scroll Snap 1 §4.1.2: snap an authored programmatic scroll destination along each snap axis
+        // (with `release: raw` so explicit jumps ignore `scroll-snap-stop: always`).
+        let snapped = snappedOrigin(raw, release: raw)
+        let target = snapped.map { sv.contentView.constrainBoundsRect(NSRect(origin: $0, size: sv.contentView.bounds.size)).origin } ?? raw
+        if snapped == nil {
+            if abs(target.x - at.x) > 0.5 { sv.snap.rested[0] = .init() }
+            if abs(target.y - at.y) > 0.5 { sv.snap.rested[1] = .init() }
+        }
         guard at != target else { return }
-        // An authored offset is not snapped: along an axis it moves, the scroller rests on no snap area (`ScrollSnap.resnap`).
-        if abs(target.x - at.x) > 0.5 { sv.snap.rested[0] = .init() }
-        if abs(target.y - at.y) > 0.5 { sv.snap.rested[1] = .init() }
         // `scroll-behavior: smooth` (CSS) animates a prop write, never a
         // reader's own scroll. Under the agent's frozen clock it lands at once,
         // so `layout` reads the target.
@@ -139,7 +144,7 @@ extension NodeView {
                 end.elementAnimation = nil; self?.endScroll()
             })
         } else {
-            sv.contentView.scroll(to: target)
+            ChainingScrollView.writingOffset { sv.contentView.scroll(to: target) }
             sv.reflectScrolledClipView(sv.contentView)
         }
     }
@@ -151,8 +156,8 @@ extension NodeView {
         let origin = scroll.kernelDocumentOrigin, o = contentGridOrigin, s = presenter?.gridScale ?? 1
         let visible = CGSize(width: port.width - (r.left + r.right) / z, height: port.height - (r.top + r.bottom) / z) // the laid-out port, no reach's (LLP 1123 D13)
         let newShift = CGPoint(
-            x: scroll.scrollsX && contentOrigin.x < 0 ? max(0, -PixelGrid.length(contentOrigin.x, from: o, vertical: false, scale: s)) : 0,
-            y: scroll.scrollsY && contentOrigin.y < 0 ? max(0, -PixelGrid.length(contentOrigin.y, from: o, vertical: true, scale: s)) : 0)
+            x: contentOrigin.x < 0 ? max(0, -PixelGrid.length(contentOrigin.x, from: o, vertical: false, scale: s)) : 0,
+            y: contentOrigin.y < 0 ? max(0, -PixelGrid.length(contentOrigin.y, from: o, vertical: true, scale: s)) : 0)
         var size = CGSize(width: max(PixelGrid.length(content.width, from: o, vertical: false, scale: s) - origin.x, visible.width + newShift.x),
                           height: max(PixelGrid.length(content.height, from: o, vertical: true, scale: s) - origin.y, visible.height + newShift.y)) // ending where its last edge is drawn (`PixelGridMac.swift`)
         if let height = presenter?.tables.feeds[id]?.sectionDocumentHeight { size.height = max(size.height, height) }
@@ -170,7 +175,7 @@ extension NodeView {
             let target = live ? desired : NSPoint(x: min(max(desired.x, range.minX), range.maxX), y: min(max(desired.y, range.minY), range.maxY))
             let at = scroll.contentView.bounds.origin, half = scroll.scrollReadBackHalfPixel
             if abs(at.x - target.x) > half || abs(at.y - target.y) > half {
-                scroll.contentView.scroll(to: target)
+                ChainingScrollView.writingOffset { scroll.contentView.scroll(to: target) }
                 scroll.reflectScrolledClipView(scroll.contentView)
             }
         }

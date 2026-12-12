@@ -200,13 +200,34 @@ extension Presenter {
     private func arrive(_ route: NodeView, among nodes: [NodeView], visit: String) {
         for node in nodes where (node === route || node.isDescendant(of: route)) && node.props["scrollRestoration"] != "manual" {
             #if os(macOS)
-            guard node.scroll != nil else { continue }
+            guard let sv = node.scroll else { continue }
             #else
-            guard node.scrollView != nil else { continue }
-            if node.groupedOwner { node.scrollView?.layoutIfNeeded() }
+            guard let sv = node.scrollView else { continue }
+            if node.groupedOwner { sv.layoutIfNeeded() }
             #endif
             if node.props["scrollStart"] == "end" {
-                node.pendingScrollTop = .greatestFiniteMagnitude
+                let flexDirection = node.style["flex_direction"]?.string
+                let horizontal = collections.snapshot(node.id)?.horizontal == true
+                    || (flexDirection?.hasPrefix("row") == true && node.style["display"]?.string?.contains("flex") == true)
+                if horizontal {
+                    #if os(macOS)
+                    let shiftX = sv.contentShift.x
+                    let rtl = node.userInterfaceLayoutDirection == .rightToLeft
+                    #else
+                    let shiftX = (sv as? ScrollView)?.contentShift.x ?? 0
+                    let rtl = node.effectiveUserInterfaceLayoutDirection == .rightToLeft
+                    #endif
+                    let reversed = shiftX > 0 || (collections.snapshot(node.id) == nil && (rtl != (flexDirection == "row-reverse")))
+                    node.pendingScrollLeft = reversed ? -.greatestFiniteMagnitude : .greatestFiniteMagnitude
+                } else {
+                    #if os(macOS)
+                    let shiftY = sv.contentShift.y
+                    #else
+                    let shiftY = (sv as? ScrollView)?.contentShift.y ?? 0
+                    #endif
+                    let reversed = shiftY > 0 || flexDirection == "column-reverse"
+                    node.pendingScrollTop = reversed ? -.greatestFiniteMagnitude : .greatestFiniteMagnitude
+                }
             } else {
                 node.pendingScrollTop = node.props["scrollTop"].flatMap(Double.init) ?? 0
                 node.pendingScrollLeft = node.props["scrollLeft"].flatMap(Double.init) ?? 0

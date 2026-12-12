@@ -61,15 +61,20 @@ impl<D: DataSource> Bridge<D> {
 
     /// Move the clock: `mode` 0 fires every timer due (the wall clock), 1
     /// stops after a timer that sends (the agent's jump), 2 lands only the
-    /// `then`s already armed, the clock unmoved (an agent's input's end).
+    /// `then`s already armed, the clock unmoved (an agent's input's end),
+    /// and 3 also releases already due answer timers (`clock data`).
     pub fn advance(&mut self, now_ms: f64, mode: u32) -> u32 {
         if mode >= 4 {
             return self.timer_waits(now_ms, mode);
         }
         let out = match self.host.as_mut() {
             // The `then`s an agent's input settled (Runner::land_then).
-            Some(h) if mode == 2 => {
-                let a = h.runner_mut().land_then();
+            Some(h) if mode == 2 || mode == 3 => {
+                let a = if mode == 3 {
+                    h.runner_mut().land_due(exact_runner::DueMode::Data)
+                } else {
+                    h.runner_mut().land_then()
+                };
                 h.advanced(a)
             }
             Some(h) if mode == 1 => h.advance_until_request(now_ms),
@@ -124,6 +129,27 @@ impl<D: DataSource> Bridge<D> {
                 0
             }
         })
+    }
+
+    /// Whether the live runner holds a module replacement back
+    /// (`Runner::holds_replacement`). After a failed activation its waiting
+    /// sends would wait for the session, so only requests in flight hold then.
+    pub fn holds_replacement(&self) -> u32 {
+        u32::from(self.host.as_ref().is_some_and(|h| {
+            let runner = h.runner();
+            if self.activation_failed {
+                runner.has_replacement_pending()
+            } else {
+                runner.holds_replacement()
+            }
+        }))
+    }
+
+    /// Whether clock data can release an answer timer before waiting for requests.
+    pub fn answer_timer_due(&self) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|h| h.runner().answer_timer_due_now())
     }
 
     /// Whether the substitute feeds a canvas a sensor's samples (LLP
@@ -218,6 +244,18 @@ macro_rules! live_clock_export {
         #[no_mangle]
         pub extern "C" fn exact_requests_pending() -> u32 {
             $bridge.with(|b| b.borrow().requests_pending())
+        }
+
+        /// Nonzero while requests in flight or waiting sends hold a module replacement back.
+        #[no_mangle]
+        pub extern "C" fn exact_holds_replacement() -> u32 {
+            $bridge.with(|b| b.borrow().holds_replacement())
+        }
+
+        /// Whether clock data can release an answer timer before waiting for requests.
+        #[no_mangle]
+        pub extern "C" fn exact_answer_timer_due() -> u32 {
+            $bridge.with(|b| u32::from(b.borrow().answer_timer_due()))
         }
 
         /// Nonzero while the substitute feeds a canvas a sensor's samples.

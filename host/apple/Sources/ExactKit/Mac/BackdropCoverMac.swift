@@ -55,10 +55,11 @@ extension NSView {
         guard !ring.isEmpty, let window, BackdropCovers.nodes.count > 0 else { return false }
         let rect = convert(ring, to: nil)
         return BackdropCovers.nodes.allObjects.contains { cover in
-            cover.window === window && !cover.isHiddenOrHasHiddenAncestor && !cover.cssVisibilityHidden
-                && !cover.backdropOperations.isEmpty
-                && cover.convert(cover.visibleRect, to: nil).contains(rect)
-                && cover.paintsOver(self)
+            guard cover.window === window && !cover.isHiddenOrHasHiddenAncestor && !cover.cssVisibilityHidden
+                && !cover.backdropOperations.isEmpty else { return false }
+            let coverRect = cover.frameHolder.map { $0.convert($0.visibleRect.intersection($0.bounds), to: nil) }
+                ?? cover.convert(cover.visibleRect.intersection(cover.bounds), to: nil)
+            return coverRect.contains(rect) && cover.paintsOver(self)
         }
     }
 

@@ -34,7 +34,9 @@
           "web",
           "linux",
           "windows",
-          "tvos"
+          "tvos",
+          "watchos",
+          "visionos"
         ]
       }
     }

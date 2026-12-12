@@ -55,6 +55,8 @@
         },
         "unsupported": [
           "tvos",
+          "watchos",
+          "visionos",
           "web",
           "linux",
           "windows",
@@ -82,6 +84,14 @@
         },
         "targets": {
           "tvos": {
+            "available": false,
+            "state": "unknown"
+          },
+          "watchos": {
+            "available": false,
+            "state": "unknown"
+          },
+          "visionos": {
             "available": false,
             "state": "unknown"
           },

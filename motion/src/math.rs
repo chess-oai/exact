@@ -34,6 +34,18 @@ pub fn cos(x: f64) -> f64 {
     libm::cos(x)
 }
 
+/// Deterministic software tangent.
+#[inline]
+pub fn tan(x: f64) -> f64 {
+    libm::tan(x)
+}
+
+/// Deterministic Euclidean norm `sqrt(x² + y²)`.
+#[inline]
+pub fn hypot(x: f64, y: f64) -> f64 {
+    libm::hypot(x, y)
+}
+
 /// Deterministic inverse cosine for axis-angle interpolation.
 #[inline]
 pub fn acos(x: f64) -> f64 {

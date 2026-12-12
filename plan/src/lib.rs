@@ -254,6 +254,8 @@ pub struct Bytes {
 }
 
 /// How deeply sites may nest: nodes inside nodes and region arms.
+/// Fits within the 8 MiB owner-thread stack (`exact_runner::OWNER_STACK_BYTES`)
+/// across native hosts and the 2 MiB compiler test stack.
 pub const MAX_SITE_DEPTH: usize = 256;
 
 /// Prefixes of event records that installed binaries can dispatch (LLP 1005 §3, LLP 1021).
@@ -841,39 +843,45 @@ impl Plan {
                 (None, None) => None,
             }
         };
-        let refuse = |site: usize| match site.checked_sub(first_region) {
+        let refuse = |site: usize, measured: Option<usize>| match site.checked_sub(first_region) {
             None => PlanError::SiteTooDeep {
                 table: "nodes",
                 row: site as u32,
+                depth: measured,
             },
             Some(r) => PlanError::SiteTooDeep {
                 table: "regions",
                 row: r as u32,
+                depth: measured,
             },
         };
         let mut path = Vec::new();
+        let mut deepest: Option<(usize, usize)> = None;
         for start in 0..depth.len() {
             let mut site = Some(start);
             while let Some(s) = site.filter(|s| depth[*s] == 0) {
-                if path.len() >= MAX_SITE_DEPTH {
-                    return Err(refuse(start));
-                }
                 depth[s] = u32::MAX;
                 path.push(s);
                 site = up(s);
             }
             let mut below = match site {
-                None => 0,
-                Some(s) if depth[s] == u32::MAX => return Err(refuse(s)),
+                None => 0u32,
+                Some(s) if depth[s] == u32::MAX => return Err(refuse(s, None)),
                 Some(s) => depth[s],
             };
             while let Some(s) = path.pop() {
+                debug_assert!(below < u32::MAX - 1);
                 below += 1;
-                if below as usize > MAX_SITE_DEPTH {
-                    return Err(refuse(s));
-                }
                 depth[s] = below;
+                if below as usize > MAX_SITE_DEPTH
+                    && deepest.is_none_or(|(_, max)| below as usize > max)
+                {
+                    deepest = Some((s, below as usize));
+                }
             }
+        }
+        if let Some((site, measured)) = deepest {
+            return Err(refuse(site, Some(measured)));
         }
         Ok(())
     }

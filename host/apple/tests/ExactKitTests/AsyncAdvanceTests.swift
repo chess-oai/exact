@@ -97,13 +97,12 @@ final class AsyncAdvanceTests: XCTestCase {
     /// Every input family the host delivers by view id, against a row the
     /// held commit removed: refused and logged, the commit stands.
     func testAnInputOnARowAHeldAdvanceRemovedIsRefusedAndLogged() throws {
+        let sample = PointerSample(x: 4, y: 4, buttons: 1, pressure: 0.5, type: "touch", id: 1, clientX: 4, clientY: 4)
         var entries: [(String, (ExactSession, UInt32, UInt32) -> Void)] = [
             ("press", { s, row, _ in s.presenter.onPress?(row) }),
-            ("pointerdown", { s, row, _ in
-                s.presenter.onPointer?(row, .down, PointerSample(x: 4, y: 4, buttons: 1, pressure: 0.5, type: "touch", id: 1, clientX: 4, clientY: 4))
-            }),
+            ("pointerdown", { s, row, _ in s.presenter.onPointer?(row, .down, sample) }),
             ("focus", { s, row, _ in s.presenter.onFocus?(row) }),
-            ("contextmenu", { s, row, _ in s.presenter.onContextmenu?(row) }),
+            ("contextmenu", { s, row, _ in s.presenter.onClipboard?(row, 10, sample.line) }), // with its point, kind 10
             ("input", { s, _, field in s.presenter.onInput?(field, "x") }),
             ("change", { s, _, field in s.presenter.onChange?(field, "x") }),
         ]

@@ -181,3 +181,81 @@ fn a_group_is_named_by_what_an_aria_controls_can_evaluate_to() {
     );
     assert_eq!(warned(&rows), [], "{rows}");
 }
+
+#[test]
+fn distinct_role_and_slot_fill_warnings_survive_at_one_component_span() {
+    let src = "\
+component App
+  state n = 0
+  action keys(k: string)
+    n = n + 1
+  view
+    column
+      SlotButton()
+      SlotButton()
+        image \"symbol:add\"
+      SlotButton()
+      RoleBox(kind=\"region\")
+        text \"Safe\"
+      RoleBox(kind=\"dialog\")
+        text \"Modal\"
+      RoleBox(kind=\"alertdialog\")
+        text \"Confirm\"
+      RoleBox(kind=\"dialog\")
+        text \"Duplicate\"
+      RoleBox(kind=\"listbox\")
+        button \"Handed\" key=keys
+      RoleBox(kind=\"listbox\")
+        button \"Bare\"
+      RoleBox(kind=\"grid\")
+        button \"Cell\"
+      RoleBox(kind=\"listbox\")
+        button \"Duplicate bare\"
+
+component SlotButton
+  slot
+  view
+    button width=44 height=44
+      children
+
+component RoleBox
+  props
+    kind: string
+  slot
+  view
+    column role=kind
+      children
+";
+    let (plan, warnings) = contract::compile_warned(src);
+    assert!(plan.is_ok(), "{plan:?}");
+    let button_msgs: Vec<&str> = warnings
+        .iter()
+        .filter(|w| w.id == "lower-button-unlabelled")
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(button_msgs.len(), 2, "{button_msgs:?}");
+    assert!(button_msgs.iter().any(|m| m.contains("holds no text")));
+    assert!(button_msgs
+        .iter()
+        .any(|m| m.contains("shows only an image")));
+
+    let dialog_msgs: Vec<&str> = warnings
+        .iter()
+        .filter(|w| w.id == "lower-dialog-role")
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(dialog_msgs.len(), 2, "{dialog_msgs:?}");
+    assert!(dialog_msgs.iter().any(|m| m.contains("`role=\"dialog\"`")));
+    assert!(dialog_msgs
+        .iter()
+        .any(|m| m.contains("`role=\"alertdialog\"`")));
+
+    let key_msgs: Vec<&str> = warnings
+        .iter()
+        .filter(|w| w.id == "lower-role-keys")
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(key_msgs.len(), 2, "{key_msgs:?}");
+    assert!(key_msgs.iter().any(|m| m.contains("`role=\"listbox\"`")));
+    assert!(key_msgs.iter().any(|m| m.contains("`role=\"grid\"`")));
+}

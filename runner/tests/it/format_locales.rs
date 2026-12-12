@@ -87,7 +87,7 @@ fn every_formatter_is_intl_s_in_each_locale() {
 
 #[test]
 fn day_keys_use_the_table_s_date_formats() {
-    let tags = ["de", "fr", "ar-EG"];
+    let tags = ["de", "fr", "pl", "ar-EG"];
     let plan = plan(&tags);
     for (key, midnight) in [
         ("2024-02-29", 1_709_164_800_000.0),
@@ -95,7 +95,17 @@ fn day_keys_use_the_table_s_date_formats() {
         ("9999-12-31", 253_402_214_400_000.0),
     ] {
         for tag in tags {
-            for style in ["medium", "month-year", "iso"] {
+            for style in [
+                "medium",
+                "month-year",
+                "month-day",
+                "weekday",
+                "weekday-short",
+                "weekday-narrow",
+                "month",
+                "month-short",
+                "iso",
+            ] {
                 let want = formatting(
                     Stdlib::FormatDate,
                     &[
@@ -138,6 +148,48 @@ fn day_keys_use_the_table_s_date_formats() {
             }
         }
     }
+    // Standalone forms are probed alone, never cut from another pattern:
+    // `de` prints `"Sep"` standalone vs `"21. Sept."` in `month-day`; `pl`
+    // prints nominative `"styczeń"` standalone; `fr` keeps lowercase `"vendredi"`.
+    let fmt = |key: &str, style: &str, tag: &str| {
+        formatting(
+            Stdlib::FormatDate,
+            &[
+                Value::str(key),
+                Value::Number(0.0),
+                Value::str(style),
+                Value::str(tag),
+            ],
+            &plan,
+        )
+    };
+    assert_eq!(
+        fmt("2026-09-21", "month-short", "de"),
+        Some(Value::str("Sep"))
+    );
+    assert_eq!(
+        fmt("2026-09-21", "month-day", "de"),
+        Some(Value::str("21. Sept."))
+    );
+    assert_eq!(
+        fmt("2026-01-05", "month", "pl"),
+        Some(Value::str("styczeń"))
+    );
+    assert_eq!(
+        fmt("2026-10-16", "weekday", "fr"),
+        Some(Value::str("vendredi"))
+    );
+    assert_eq!(
+        fmt("2026-10-16", "weekday-short", "fr"),
+        Some(Value::str("ven."))
+    );
+    assert_eq!(
+        fmt("2026-10-16", "weekday-narrow", "fr"),
+        Some(Value::str("V"))
+    );
+    // Still refused in a localized table too, even on invalid input.
+    assert_eq!(fmt("2026-01-05", "month-narrow", "de"), None);
+    assert_eq!(fmt("not-a-date", "month-narrow", "de"), None);
 }
 
 /// The fixture's records, which the JS target's test formats with, are the

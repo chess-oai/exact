@@ -110,9 +110,12 @@ fn the_source_hears_its_start_before_its_own_drop_and_its_end_once_the_drop_land
     let drop = p.drop_released_lift(point, held, Some(lift)).unwrap();
     // Android's end comes before the drop's items arrive
     p.lift_ended(lift, true, held);
-    assert_eq!(log(&p), "start 10,10 none;enter;");
+    assert_eq!(log(&p), "start 10,10 none;enter;leave;");
     assert!(p.drop_landed(drop, &text("Fuji")).is_some());
-    assert_eq!(log(&p), "start 10,10 none;enter;drop Fuji copy;end copy;");
+    assert_eq!(
+        log(&p),
+        "start 10,10 none;enter;leave;drop Fuji copy;end copy;"
+    );
 }
 
 #[test]
@@ -184,7 +187,7 @@ fn each_lift_ends_by_its_own_drop() {
     p.lift_ended(first, true, held);
     let second = lift(&mut p);
     p.lift_began(second, held);
-    assert_eq!(log(&p), "start 10,10 none;enter;start 10,10 none;");
+    assert_eq!(log(&p), "start 10,10 none;enter;leave;start 10,10 none;");
     // Another app's drag drops while the second lift runs, its release sending its enter: the second's end does
     // not wait for it
     p.drag_over(point, held);
@@ -194,7 +197,10 @@ fn each_lift_ends_by_its_own_drop() {
     assert!(p.drop_landed(foreign, &text("Other")).is_some());
     assert_eq!(
         log(&p),
-        "start 10,10 none;enter;start 10,10 none;enter;end none;drop Fuji copy;end copy;drop Other copy;"
+        concat!(
+            "start 10,10 none;enter;leave;start 10,10 none;enter;leave;",
+            "end none;drop Fuji copy;end copy;drop Other copy;"
+        )
     );
 }
 

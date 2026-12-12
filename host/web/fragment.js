@@ -7,60 +7,63 @@
 // which runs the runner's `scrollToFragment`. `arm` comes with the router change that asks for a scroll, `scroll` once
 // the data has settled, and `cancel` with the app's own `scrollIntoView`, which wins.
 
+import { visitOf } from "./navigation.js";
+
 let armed = null, held = null, navigation;
 // Where each history entry (navigation.js's `exact`) left the scrollers it moved: what Back or Forward between two
 // fragments of one visit puts back, as the browser restores a traversed entry's scroll position. Weak references
 // let removed routes go; one reference per element lets later scroll events update its place in the entry.
 const kept = new Map(), references = new WeakMap(), state = () => navigation?.entry ?? globalThis.history?.state, entry = () => state()?.exact;
-function reference(el) {
-  if (!references.has(el)) references.set(el, new WeakRef(el));
-  return references.get(el);
-}
+const reference = el => references.get(el) ?? references.set(el, new WeakRef(el)).get(el);
 /** A history push discards the forward entries, including the index it writes (navigation.js). */
 export function forget(from) { for (const k of kept.keys()) if (k >= from) kept.delete(k); }
 addEventListener("scroll", e => {
-  if (held?.restore?.()) return;
+  if (held?.restore?.() || navigation?.syncingTarget) return;
   const at = entry(), el = e.target === document ? document.scrollingElement : e.target;
   if (at == null || !(el instanceof Element)) return;
-  if (!kept.has(at)) kept.set(at, new Map());
-  kept.get(at).set(reference(el), [el.scrollTop, el.scrollLeft]);
+  (kept.get(at) ?? kept.set(at, new Map()).get(at)).set(reference(el), [el.scrollTop, el.scrollLeft]);
 }, { capture: true, passive: true });
 
-/** The route of `visit`: the element keyed by it that is not a navigation root, whose key is its top's. A page with no
- * navigation root is the route of the visit on top, the only one its runtime asks for, as a website's page is the
- * route of its location. */
+/** The route of `visit`: the element bound to `visit` by `data-exact-visit`, falling back to an unvisited element
+ * keyed by it that is not a navigation root. A page with no navigation root is the route of the visit on top, the
+ * only one its runtime asks for, as a website's page is the route of its location. */
 function route(root, visit) {
+  const want = String(visit);
+  let fallback = null;
   for (const el of root?.querySelectorAll("[navigationKey]") ?? []) {
-    if (el.getAttribute("navigationKey") === String(visit) && !el.hasAttribute("navigationBack") && !el.hasAttribute("data-exiting")) return el;
+    if (el.hasAttribute("navigationBack") || el.hasAttribute("data-exiting")) continue;
+    const v = visitOf(el);
+    if (v != null && String(v) === want) return el;
+    if (v == null && !fallback && el.getAttribute("navigationKey") === want) fallback = el;
   }
-  return root?.querySelector("[navigationBack]") ? null : root;
+  return fallback ?? (root?.querySelector("[navigationBack]") ? null : root);
 }
+const instant = { block: "start", inline: "nearest", behavior: "instant" };
+const snap = (el, top, left) => el && (Math.abs(el.scrollTop - top) > 0.5 || Math.abs(el.scrollLeft - left) > 0.5) && el.scrollTo({ top, left, behavior: "instant" });
 const scrolls = el => el && (el.scrollTop || el.scrollLeft || el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth);
 /** Every element in the route that scrolls or is scrolled. */
 const inside = r => [r, ...r.querySelectorAll("*")].filter(scrolls);
-/** What a scroll to an element of the route can move: those, the route's ancestors that scroll, and the document's. */
-function scrollers(r) {
-  const out = [document.scrollingElement];
-  for (let el = r.parentElement; el; el = el.parentElement) if (el !== document.scrollingElement && scrolls(el)) out.push(el);
-  return [...out, ...inside(r)];
-}
-function keep(r, at = entry()) {
-  if (at != null) kept.set(at, new Map(scrollers(r).map(el => [reference(el), [el.scrollTop, el.scrollLeft]])));
+/** While pictures load, only the ancestors of the held target can move with scrollIntoView. */
+function keep(r, at = entry(), target) {
+  if (!r || at == null) return;
+  const place = (target && kept.get(at)) || new Map(), save = el => place.set(reference(el), [el.scrollTop, el.scrollLeft]);
+  save(document.scrollingElement);
+  for (let el = (target ?? r).parentElement; el; el = el.parentElement) if (el !== document.scrollingElement && scrolls(el)) save(el);
+  if (!target) inside(r).forEach(save);
+  kept.set(at, place);
 }
 /** The fragment of a location: everything after its first `#`. */
 const fragmentOf = url => { const at = url?.indexOf("#") ?? -1; return at < 0 ? "" : url.slice(at + 1); };
 /** Whether the history entry shown is still `visit` at `fragment` (navigation.js writes `id` and `url`). */
 export const shows = (visit, fragment, s = state()) => !s || (s.id === visit && fragmentOf(s.url) === fragment);
 /** The fragment percent-decoded, then UTF-8 decoded without BOM or fail (HTML, "find a potential indicated element"). */
-function decoded(fragment) {
-  const bytes = [], utf8 = new TextEncoder();
-  for (let i = 0; i < fragment.length; i++) {
-    if (fragment[i] === "%" && /^[0-9a-f]{2}$/i.test(fragment.slice(i + 1, i + 3))) { bytes.push(parseInt(fragment.slice(i + 1, i + 3), 16)); i += 2; }
-    else bytes.push(...utf8.encode(fragment[i]));
-  }
-  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(new Uint8Array(bytes)); } catch { return null; }
-}
+const decoded = fragment => {
+  try { return decodeURIComponent(fragment.replace(/%(?![0-9a-f]{2})/gi, "%25")); } catch { return null; }
+};
 const byId = (r, id) => id ? [...r.querySelectorAll("[id]")].find(el => el.id === id && !el.closest("[data-exiting]")) ?? null : null;
+
+/** Bind the history owner so scroll events record each entry's place before the first fragment scroll runs. */
+export function bind(person) { navigation = person; }
 
 /** A router change asked for a scroll to its top's fragment (`op`: its `top`, `fragment` and `activation`; `traversal`
  * when the browser's Back or Forward made it, `pushed` when it pushed a history entry of the visit, navigation.js;
@@ -69,10 +72,8 @@ const byId = (r, id) => id ? [...r.querySelectorAll("[id]")].find(el => el.id ==
  * hold of an earlier one ends. */
 export function arm(root, op, person) {
   navigation = person;
-  const r = route(root, op.top), at = entry();
-  if (op.pushed && r && at != null) {
-    keep(r, at - 1);
-  }
+  const at = entry();
+  if (op.pushed && at != null) keep(route(root, op.top), at - 1);
   held?.abort();
   armed = { visit: op.top, fragment: op.fragment, activation: op.activation, traversal: !!op.traversal, since: op.since ?? person.personScrolls, person };
 }
@@ -101,9 +102,10 @@ function hold(r, target, visit, fragment, person) {
   if (!loading()) return;
   const h = holding(), since = person?.personScrolls, again = () => {
     if (!target.isConnected || person?.personScrolls !== since || !shows(visit, fragment)) return h.abort();
-    target.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
-    keep(r);
-    if (!loading()) h.abort();
+    target.scrollIntoView(instant);
+    const pending = loading();
+    keep(r, entry(), pending ? target : null);
+    if (!pending) h.abort();
   };
   for (const type of ["load", "error"]) r.addEventListener(type, again, { capture: true, signal: h.signal });
 }
@@ -114,28 +116,29 @@ function hold(r, target, visit, fragment, person) {
 export function scroll(root, visit, fragment, log, activation) {
   const was = armed && (activation != null ? armed.activation === activation : armed.visit === visit && armed.fragment === fragment) ? armed : null;
   if (was) armed = null;
+  // Sync CSS `:target` now that the route's content has mounted (even if scrolling was cancelled or restored).
+  (was?.person ?? navigation)?.syncTarget?.();
   if (was?.authored) return log(`fragment #${fragment}: the app's own scrollIntoView took its place`);
   if (was && was.person.personScrolls !== was.since) return log(`fragment #${fragment}: the person scrolled first; the route stays where it is`);
   const r = route(root, visit);
   if (!r) return log(`fragment #${fragment}: no route of visit ${visit} is on the page`);
   if (was?.traversal) {
-    const at = entry(), place = new Map(kept.get(at)), since = was.person?.personScrolls, h = holding();
+    const at = entry(), place = new Map(kept.get(at)), since = was.person?.personScrolls;
+    const ownsPage = () => was.person?.places?.owns();
+    const live = ref => {
+      const el = ref.deref();
+      // Skip the page's own place where the JS target's runtime puts it back (document-scroll.js `Places`)
+      if (el === document.scrollingElement && ownsPage()) return null;
+      return el?.isConnected && (el === document.scrollingElement || r.contains(el) || el.contains(r)) ? el : null;
+    };
+    if (![...place.keys()].some(live)) { held?.abort(); return; }
+    const h = holding();
     const restore = h.restore = () => {
       if (h.signal.aborted) return false;
       if (!r.isConnected || entry() !== at || !shows(visit, fragment) || was.person?.personScrolls !== since) { h.abort(); return false; }
-      for (const [ref, [top, left]] of place) {
-        const el = ref.deref();
-        // Skip the page's own place where the JS target's runtime puts it back (document-scroll.js `Places`)
-        if (el === document.scrollingElement && was.person?.places?.owns()) continue;
-        if (el?.isConnected && (el === document.scrollingElement || r.contains(el) || el.contains(r))) {
-          if (Math.abs(el.scrollTop - top) > 0.5 || Math.abs(el.scrollLeft - left) > 0.5) {
-            el.scrollTo({ top, left, behavior: "instant" });
-          }
-        }
-      }
+      for (const [ref, [top, left]] of place) snap(live(ref), top, left);
       return true;
     };
-    if (!place.size) { h.abort(); return; }
     // Chrome may keep aligning its own fragment until the document finishes loading. Those scrolls must neither
     // replace the saved place nor outlive this activation's cancellation by navigation or authored/user scrolling.
     restore();
@@ -163,10 +166,8 @@ export function scroll(root, visit, fragment, log, activation) {
   }
   if (fragment && id?.toLowerCase() !== "top") log(`fragment #${fragment}: no element in the route of visit ${visit} has that id; the route goes to its top`);
   if (!fragment) return arrive(r);
-  for (const el of inside(r)) {
-    if (Math.abs(el.scrollTop) > 0.5 || Math.abs(el.scrollLeft) > 0.5) el.scrollTo({ top: 0, left: 0, behavior: "instant" });
-  }
-  r.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
+  for (const el of inside(r)) snap(el, 0, 0);
+  r.scrollIntoView(instant);
   keep(r);
 }
 
@@ -177,28 +178,23 @@ export function scroll(root, visit, fragment, log, activation) {
  * scroller, the wasm host's list too, as `data-scrollrestoration` and `data-scrollstart`. */
 function arrive(r) {
   const manual = el => (el.$list ? el.$list.manual : el.dataset?.scrollrestoration === "manual");
-  const atEnd = el => (el.$list ? el.$list.opensAtEnd : el.dataset?.scrollstart === "end");
   for (const el of inside(r)) {
     if (manual(el)) continue;
-    if (atEnd(el)) {
-      const target = Math.max(0, el.scrollHeight - el.clientHeight);
-      if (Math.abs(el.scrollTop - target) > 0.5) el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
-    } else {
-      const top = el.$scrollTop ?? 0, left = el.$scrollLeft ?? 0;
-      if (Math.abs(el.scrollTop - top) > 0.5 || Math.abs(el.scrollLeft - left) > 0.5) el.scrollTo({ top, left, behavior: "instant" });
-    }
+    if (el.$list ? el.$list.opensAtEnd : el.dataset?.scrollstart === "end") {
+      const cs = globalThis.getComputedStyle?.(el), f = cs?.flexDirection || "";
+      const x = el.$list ? el.$list.axis === "x" : f[0] === "r" || (f[0] !== "c" && el.scrollWidth > el.clientWidth && el.scrollHeight <= el.clientHeight);
+      // CSS flex-direction values containing "-" are row-reverse and column-reverse.
+      const rev = (x && cs?.direction === "rtl") !== f.includes("-");
+      const len = x ? el.scrollWidth : el.scrollHeight, max = Math.max(0, len - (x ? el.clientWidth : el.clientHeight));
+      if (Math.abs((x ? el.scrollLeft : el.scrollTop) - (rev ? -max : max)) > 0.5) el.scrollTo({ [x ? "left" : "top"]: rev ? -len : len, behavior: "instant" });
+    } else snap(el, el.$scrollTop ?? 0, el.$scrollLeft ?? 0);
   }
   const shown = "[data-scrolldocument=\"true\"]:not([data-exact-offpage]), [data-exact-page-scroller]";
   const page = r.matches(shown) ? r : r.querySelector(shown);
-  if (!page) r.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
-  else if (!manual(page)) {
-    const doc = document.scrollingElement, top = page.$scrollTop ?? 0, left = page.$scrollLeft ?? 0;
-    if (doc && (Math.abs(doc.scrollTop - top) > 0.5 || Math.abs(doc.scrollLeft - left) > 0.5)) {
-      doc.scrollTo({ top, left, behavior: "instant" });
-    }
-  }
+  if (!page) r.scrollIntoView(instant);
+  else if (!manual(page)) snap(document.scrollingElement, page.$scrollTop ?? 0, page.$scrollLeft ?? 0);
   keep(r);
 }
 
 // The wasm host loads this module by a script tag (glue.js `loadAfterPaint`), which finds it here.
-(globalThis.exact ??= {}).fragment = { arm, scroll, cancel, shows, forget, traverse };
+(globalThis.exact ??= {}).fragment = { arm, bind, scroll, cancel, shows, forget, traverse };

@@ -24,9 +24,9 @@ concat: xs.concat(ys) -> T[]
 filter: xs.filter(x => bool) -> T[]
 flat: xs.flat() -> T[]
 first: first(xs) -> option<T>
-foldAccents: (strip accents for matching)
+foldAccents: (strip accents)
 formatShortcut: formatShortcut(chord) -> string  (⇧⌘O or Ctrl+Shift+O; empty on server)
-formatDate: formatDate(msOrDayKey, offset, "medium"|"month-year"|"month-day"|"iso") -> string
+formatDate: formatDate(msOrDayKey, offset, "medium"|"month-year"|"month-day"|"weekday"|"weekday-short"|"weekday-narrow"|"month"|"month-short"|"iso") -> string
 formatDay: formatDay(then, now, offset, "day"|"day-time"|"list"|"section") -> string  (Today)
 formatDecimal: (cents to "12.34"; literal digits)
 formatNumber: formatNumber(n, "currency", code) | formatNumber(n, "decimal", digits?) | formatNumber(n, "compact"|"percent") -> string
@@ -56,18 +56,18 @@ image | alt decoding | load
 button | disabled buttonStyle destructive | press
 link | href | press
 input textarea | value placeholder maxlength inputmode enterkeyhint autocomplete autocapitalize autocorrect spellcheck writingsuggestions autofocus disabled readonly emojiPicker | input change select selectionchange beforeinput compositionstart compositionend
-input | type min max step checked name accept multiple | submit
+input | type min max step checked name accept multiple keyboardDoneButton | submit
 textarea | rows markup
 select | value disabled | change
 option | value
 time | datetime format
 progress | value max start end
-list | listStyle appearance virtualized refreshing scroll-start | reachstart reachend refresh
+list | listStyle appearance virtualized refreshing scroll-start | reachstart reachend visiblerangechange refresh
 scroll | scrollTop scrollZoom navigationScroll keyboardDismissMode | scroll scrollend
 dialog | closedby | cancel close
 
 ## rules
-- After captured arguments, fields, selects and dates pass text; checkboxes and switches bools; ranges numbers; `press` and `submit` none. `change=set(i.id)` calls `set(id, payload)`.
+- After captured args, fields/selects/dates pass text; checkboxes/switches bools; ranges numbers; `press`/`submit` none. `change=set(i.id)` calls `set(id, payload)`.
 
 ```contract
 component App
@@ -83,13 +83,13 @@ component App
       input type="checkbox" checked=on change=setOn aria-label="On"
 ```
 - `select value=v change=set` holds `option "Label" value="x"`. Tabs: a `row role="tablist"` of `button role="tab" aria-controls="panel-x" aria-selected=… press=…`, each panel a `column role="tabpanel" id="panel-x"`; `routes nav`, `tab`, `select(nav, name)`.
-- `min`, `max`, `step` are numbers; with `inputmode="decimal"` a negative `min` gives the pad its ± key.
-- Screen readers announce changes to mounted `text role="status"` or `"alert"` (`vocab live`).
-- Not in Contract: abs pow sqrt sort reduce find some every contains padStart parseInt.
+- `min`, `max`, `step` are numbers; with `inputmode="decimal"` a negative `min` gives the pad a ± key.
+- Screen readers announce mounted `text role="status"` or `"alert"` changes (`vocab live`).
+- Not in Contract: abs pow sort reduce find some every contains padStart parseInt.
 
 ## how
 ### a second screen, a sheet
-Use a route for a screen. A sheet has `navigationPresentation="modal"`; Cancel has the `navigationBack` id (`pattern list-detail`).
+Use a route per screen. Sheets set `navigationPresentation="modal"`; Cancel uses `navigationBack` id (`pattern list-detail`).
 ```contract
 routes nav
   home "/"
@@ -118,7 +118,7 @@ main navigationKey=`${top(nav).id}` navigationBack="back"
             image "symbol:checkmark"
 ```
 ### a confirmation
-Confirm irreversible actions: `aria-label` asks; `press` acts; `command="close"` closes. Cancel has no `press`. `showModal(id)` opens it too.
+Confirm destructive actions: `aria-label` asks, `press` acts, `command="close"` closes (Cancel omits `press`); or `showModal(id)`.
 ```contract
 state n = 1
 action remove
@@ -142,12 +142,12 @@ action step
 text `${now}`
 ```
 ### keeping a value
-`persist`: root `state`, a number, string or bool (or an option or list of one) up to 16 KB. Records go in a source (`files-and-grants`).
+`persist`: root `state` (number/string/bool, option or list), ≤16 KB. Records go in a source (`files-and-grants`).
 ```contract
 state units = "C" persist
 ```
 ### colour
-Leave the accent unsaid (a brand is an app.forma) and controls unpainted; elsewhere a role (follows the scheme): text `label`, `secondary-label`; a card `secondary-background`; a fill `secondary-fill`; a hue `system-red`… No hex.
+Leave accent unsaid (brand: app.forma) and controls unpainted; elsewhere use a role (follows scheme): text `label`/`secondary-label`, card `secondary-background`, fill `secondary-fill`, hue `system-red`… No hex.
 ```contract
 main
   text "Total" color="-exact-secondary-label"
@@ -166,7 +166,7 @@ action add
 text items.join(", ")
 ```
 ### a dated record
-The write reads the clock, not a ticked `now`; `performanceNow()` alone restarts at 0. `"iso"` is the day, compared as text; `formatDay(at, now, …)` labels it. Tests pin `epoch` and `time-zone`.
+Writes read the clock, not ticked `now`; `performanceNow()` restarts at 0. `"iso"` keys days as text; `formatDay(at, now, …)` labels them. Tests pin `epoch` and `time-zone`.
 ```contract
 shape Time
   epochAtZero: number
@@ -187,7 +187,7 @@ test "a pick survives a relaunch"
   expect text "n" == "1"
 ```
 ### composing a screen
-One focal point. Use parts, a filled button and live header search. See `grouped-form`. Nest buttons under `EmptyState`.
+One focal point; use parts, filled buttons, header search (`grouped-form`), buttons in `EmptyState`.
 ```contract
 use SummaryCard from "exact:content"
 column gap=16 padding=16

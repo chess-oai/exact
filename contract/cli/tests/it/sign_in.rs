@@ -793,3 +793,68 @@ fn a_superseded_bound_sign_in_cancels_its_member_request() {
         vec![&json!({"extension": "sign-in", "cancel": request})]
     );
 }
+
+#[test]
+fn member_decl_copies_member_grants_into_name_grants_and_validates_them() {
+    let compile_member = |name: &str, member_grants: Option<Json>| {
+        let app = App::new(name, APP);
+        let sign_in = app.0.join("node_modules/@exact/sign-in/exact.json");
+        let mut decl: Json =
+            serde_json::from_str(&std::fs::read_to_string(&sign_in).unwrap()).unwrap();
+        decl["grants"] = json!(["auth.sign-in"]);
+        if let Some(grants) = member_grants {
+            decl["members"]["@exact/passkeys#get"]["identity"]["grants"] = grants;
+        } else {
+            decl["members"]["@exact/passkeys#get"]["identity"]
+                .as_object_mut()
+                .unwrap()
+                .remove("grants");
+        }
+        std::fs::write(&sign_in, decl.to_string()).unwrap();
+        contract::compile_path(&app.0.join("app.contract"))
+    };
+
+    // Member list grants land in `nameGrants` while `interface["grants"]` stays in `grants`.
+    let plan = compile_member("member-grants-list", Some(json!(["auth.custom"]))).unwrap();
+    let row = plan
+        .modules
+        .iter()
+        .find(|m| plan.str(m.declared) == "identity")
+        .expect("identity member row");
+    let sub: Json = serde_json::from_str(plan.str(row.substitute)).unwrap();
+    assert_eq!(sub["nameGrants"], json!(["auth.custom"]));
+    assert_eq!(sub["grants"], json!(["auth.sign-in"]));
+
+    // Member object value grants also land in `nameGrants` while preserving interface grants.
+    let value_grant = json!({
+        "identity.clientId": {
+            "line": "auth.oidc",
+            "matches": "target",
+            "refuse": "SecurityError"
+        }
+    });
+    let plan = compile_member("member-grants-obj", Some(value_grant.clone())).unwrap();
+    let row = plan
+        .modules
+        .iter()
+        .find(|m| plan.str(m.declared) == "identity")
+        .expect("identity member row");
+    let sub: Json = serde_json::from_str(plan.str(row.substitute)).unwrap();
+    assert_eq!(sub["nameGrants"], value_grant);
+    assert_eq!(sub["grants"], json!(["auth.sign-in"]));
+
+    // Omitting member grants leaves `nameGrants` absent and keeps interface grants in `grants`.
+    let plan = compile_member("member-grants-none", None).unwrap();
+    let row = plan
+        .modules
+        .iter()
+        .find(|m| plan.str(m.declared) == "identity")
+        .expect("identity member row");
+    let sub: Json = serde_json::from_str(plan.str(row.substitute)).unwrap();
+    assert!(sub.get("nameGrants").is_none());
+    assert_eq!(sub["grants"], json!(["auth.sign-in"]));
+
+    // Malformed member grants are rejected at declaration load time.
+    let err = compile_member("member-grants-bad", Some(json!(123))).unwrap_err();
+    assert!(err.message.contains("`grants`"), "{err}");
+}

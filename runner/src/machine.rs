@@ -280,6 +280,8 @@ pub trait Host<V> {
     fn arity(&self, f: u64, pc: usize) -> Result<usize, Trap>;
     /// Roster entry `f` on `stack[at..]`.
     fn call(&mut self, f: u64, stack: &[V], at: usize, pc: usize) -> Result<V, Trap>;
+    /// Shared function body `f` (`fns` table) with locals window at `base`.
+    fn call_fn(&mut self, f: u64, base: u64, locals: &[V], pc: usize) -> Result<V, Trap>;
     /// Whether this body may write slot `slot`.
     fn may_write(&self, slot: u64) -> bool;
     /// Write `v` to slot `slot`.
@@ -827,7 +829,10 @@ pub fn exec<V: Val, H: Host<V>>(
                 None => V::unit(),
             }));
         }
-        Opcode::CallFn => return Err(Trap::Malformed { pc }),
+        Opcode::CallFn => {
+            let v = host.call_fn(a0, ins.args[1], &m.locals, pc)?;
+            m.stack.push(v);
+        }
     }
     Ok(None)
 }

@@ -111,3 +111,72 @@ export function value(json, type, at) {
     return value(json[f], t, `${at}.${f}`);
   });
 }
+
+/** A declared-only option (`sub.declares`, e.g. `showNotification`'s `actions`) must match a literal the app's
+ * Contract wrote (`sub.declared`), comparing with absent optional fields normalized to null (`complete`). */
+export function undeclaredRefusal(row, args) {
+  const declares = row.sub?.declares;
+  if (!declares || typeof declares !== "object" || Array.isArray(declares)) return null;
+  for (const option of Object.keys(declares)) {
+    const field = row.options && typeof row.options === "object" && !Array.isArray(row.options) ? row.options[option] : null;
+    const norm = v => v === undefined ? null : field ? complete(v, field) : v;
+    const given = norm(args?.[option]);
+    if (given === null) continue;
+    const declared = row.sub?.declared?.[option];
+    if (!Array.isArray(declared) || !declared.some(v => equalJson(norm(v), given))) {
+      return { error: "TypeError", message: `${option} not declared: only a literal the app's Contract writes declares them` };
+    }
+  }
+  return null;
+}
+
+/** Record-option URL and path grants (`sub.admits`, LLP 1133.017 D3), matching runner `modules/admit.rs`. */
+export function admitRecords(sub, args, grantSet, admitsNetwork, coversPath, appPath) {
+  const admits = sub?.admits;
+  if (!admits || typeof admits !== "object" || Array.isArray(admits)) return null;
+  const walk = (record, field, at, check) => {
+    const split = field.indexOf("[].");
+    if (split >= 0) {
+      const list = field.slice(0, split), tail = field.slice(split + 3), parts = record?.[list];
+      if (!Array.isArray(parts)) return null;
+      for (let i = 0; i < parts.length; i++) {
+        const why = walk(parts[i], tail, `${at}.${list}[${i}]`, check);
+        if (why) return why;
+      }
+      return null;
+    }
+    const v = record?.[field];
+    return typeof v === "string" ? check(`${at}.${field}`, v) : null;
+  };
+  for (const [option, fields] of Object.entries(admits)) {
+    if (!fields || typeof fields !== "object") continue;
+    const raw = args?.[option];
+    const records = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? [raw] : [];
+    for (let i = 0; i < records.length; i++) {
+      for (const [field, capability] of Object.entries(fields)) {
+        const why = walk(records[i], field, `${option}[${i}]`, (at, given) => {
+          if (capability === "net.fetch") {
+            let shown = given.split(/[?#]/, 1)[0], userinfo = false;
+            try {
+              const u = new URL(given);
+              userinfo = !!(u.username || u.password);
+              u.username = ""; u.password = ""; u.search = ""; u.hash = "";
+              shown = u.href;
+            } catch {}
+            if (userinfo) return `userinfo (${at}=${shown} has a user name or password)`;
+            if (!/^https?:\/\//.test(given) || !grantSet || !admitsNetwork(grantSet, given, "fetch")) {
+              return `grant-missing (${at}=${shown} needs net.fetch)`;
+            }
+            return null;
+          }
+          if (!appPath(given) || !grantSet || !coversPath(grantSet, capability, given)) {
+            return `grant-missing (${at}=${given} needs ${capability})`;
+          }
+          return null;
+        });
+        if (why) return why;
+      }
+    }
+  }
+  return null;
+}

@@ -99,7 +99,7 @@ impl<D: DataSource> Session<D> {
         let kernel = Kernel::new(Box::new(Measurer(text.clone())));
         let launch = exact_runner::time::Launch {
             time: Some(exact_runner::time::WallTime {
-                epoch_at_zero: now,
+                epoch_at_zero: now.floor(),
                 utc_offset: crate::zone::local_offset_minutes(),
             }),
             place: crate::zone::launch_place(|key| std::env::var(key).ok()).ok(),

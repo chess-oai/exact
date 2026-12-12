@@ -13,6 +13,16 @@ extension HeaderSearch: BarSearchOwner {
 }
 #endif
 
+protocol PulledTopOwner: AnyObject {
+    var restingIncomingTop: NavigationHost.RestingIncomingTop? { get set }
+}
+
+extension RouteController: PulledTopOwner {}
+
+#if os(iOS)
+extension HeaderSearchResults: PulledTopOwner {}
+#endif
+
 extension RouteController: RouteSurface {
     var safeAreaPending: Bool { safeAreaNeedsLayout }
     var headerSearchEditor: UIView? {
@@ -74,9 +84,11 @@ extension NavigationHost: NavigationHosting {
     #if os(iOS)
     package var lifted: (any LiftedNodes)? { liftedNodes }
     package var barItemBlocks: [UInt32: HostBlock] { barHosted.blocks }
+    package func barHosts(_ view: UIView) -> Bool { barHosted.hosts(view) }
     #else
     package var lifted: (any LiftedNodes)? { siblings }
     package var barItemBlocks: [UInt32: HostBlock] { [:] }
+    package func barHosts(_ view: UIView) -> Bool { false }
     #endif
     var routeSurfaces: [UInt32: any RouteSurface] { controllers }
     var primaryRouteSurfaces: [any RouteSurface] { primaryRoutes }
@@ -97,22 +109,33 @@ extension NavigationHost: NavigationHosting {
         if stackTransition(for: c) != nil {
             let nav = c.navigationController ?? c.lastStack
             let (search, barAbove, _) = barSettlement(for: c, in: nav, departing: false)
-            let barNav = split.flatMap { $0.nested && nav === $0.detail ? $0.list : nil } ?? nav
+            let barNav = split.flatMap { $0.isNested(nav) ? $0.list : nil } ?? nav
             if !search, (barNav?.isNavigationBarHidden ?? true) == barAbove { return true }
         }
         return false
     }
 
+    typealias RestingIncomingTop = (config: UInt64, top: CGFloat, regionTop: CGFloat?)
+
     func syncScrollOrigin(for node: NodeView) {
+        #if os(iOS)
+        if let results = pairedSearch?.results, results.topScrollNode === node {
+            syncResultsScrollOrigin(of: results)
+            return
+        }
+        #endif
         let direct = (ViewPresentation.controller(for: node, layout: true) as? RouteController)
             .flatMap { $0.collapseScroll === node ? $0 : nil }
         guard let c = direct ?? controllers.values.first(where: { $0.collapseScroll === node }) else { return }
         syncScrollOrigin(of: c)
     }
 
-    /// Whether `sv` is pulled past its resting top (`origin`, or `0` on a barless route with no top inset,
-    /// or past its live `adjustedContentInset.top` before `origin` is re-seeded after a configuration change).
+    /// Whether `sv` is pulled past its top. iOS 27 adjusts the content inset when the title opens and leaves it
+    /// in place during a pull. The last resting origin can still be the collapsed inset after a split or rotation.
     private static func isStretched(_ sv: UIScrollView, origin: CGFloat, allowZero: Bool) -> Bool {
+        #if os(iOS)
+        if #available(iOS 27.0, *) { return sv.contentOffset.y < -sv.adjustedContentInset.top - 0.5 }
+        #endif
         if origin > 0 { return sv.contentOffset.y < -origin - 0.5 }
         return (allowZero && sv.adjustedContentInset.top <= 0.5 && sv.contentOffset.y < -0.5)
             || sv.contentOffset.y < -sv.adjustedContentInset.top - 0.5
@@ -166,35 +189,89 @@ extension NavigationHost: NavigationHosting {
             return
         }
         guard !search else { return }
+        let barless = !barAbove
         #if os(iOS)
         let refreshing = sv.refreshControl?.isRefreshing == true
         #else
         let refreshing = false
         #endif
-        if commit, settled, !c.safeAreaNeedsLayout {
+        filterPulledTop(
+            &update, owner: c, view: view, node: node, sv: sv, barless: barless, refreshing: refreshing,
+            settled: settled && !c.safeAreaNeedsLayout, commit: commit,
+            syncOrigin: { syncScrollOrigin(of: c) }
+        )
+    }
+
+    #if os(iOS)
+    func syncResultsScrollOrigin(of results: HeaderSearchResults) {
+        guard results.viewIfLoaded?.window != nil, let nav = split?.detail, results.parent === nav,
+              nav.transitionCoordinator == nil, !transitionOpen,
+              let node = results.topScrollNode, let sv = node.scrollView else { return }
+        let barless = nav.isNavigationBarHidden
+        let inset = sv.adjustedContentInset.top
+        let inline = results.navigationItem.largeTitleDisplayMode != .always || barless
+        let refreshing = sv.refreshControl?.isRefreshing == true
+        guard inset > 0 || barless else { return }
+        if Self.restsAtTop(sv) {
+            node.scrollOrigin = inset
+        } else if Self.isStretched(sv, origin: node.scrollOrigin, allowZero: barless) || refreshing {
+            // Pulled past top or refreshing: hold the resting title origin.
+        } else if inline || (node.scrollOrigin == 0 && sv.contentOffset.y <= -inset + 0.5) {
+            node.scrollOrigin = inset
+        }
+    }
+
+    func filterResultsOwnerUpdate(_ update: inout OwnerUpdateIOS, for results: HeaderSearchResults, view: UIView) {
+        guard let nav = split?.detail, results.parent === nav,
+              let node = results.topScrollNode, let sv = node.scrollView else {
+            results.restingIncomingTop = nil
+            return
+        }
+        let settled = nav.transitionCoordinator == nil && !transitionOpen
+        let barless = nav.isNavigationBarHidden
+        let refreshing = sv.refreshControl?.isRefreshing == true
+        filterPulledTop(
+            &update, owner: results, view: view, node: node, sv: sv, barless: barless, refreshing: refreshing,
+            settled: settled, commit: true,
+            syncOrigin: { syncResultsScrollOrigin(of: results) }
+        )
+    }
+    #endif
+
+    private func filterPulledTop(
+        _ update: inout OwnerUpdateIOS, owner: any PulledTopOwner, view: UIView, node: NodeView, sv: UIScrollView,
+        barless: Bool, refreshing: Bool, settled: Bool, commit: Bool,
+        syncOrigin: () -> Void
+    ) {
+        guard let rawTop = update.band?.top, let config = update.configuration else { return }
+        if commit, settled {
             // A configuration change while not refreshing invalidates any prior title origin so a stale
             // portrait/landscape origin cannot misclassify pulls or title expansion in the new configuration.
-            if let prior = c.restingIncomingTop, prior.config != config, !refreshing {
+            if let prior = owner.restingIncomingTop, prior.config != config, !refreshing {
                 node.scrollOrigin = 0
             }
-            syncScrollOrigin(of: c)
+            syncOrigin()
         }
-        let barless = !barAbove
         let topEffect = update.contributions.reduce(CGFloat(0)) { $0 + $1.effect.top }
         let incomingTop = max(0, rawTop - topEffect)
-        let stretched = Self.isStretched(sv, origin: node.scrollOrigin, allowZero: barless)
+        var stretched = Self.isStretched(sv, origin: node.scrollOrigin, allowZero: barless)
+        #if os(iOS)
+        // UIKit 27 reports the title's ordinary band during a pull. A drag can open the title and already
+        // be past its adjusted inset in the same sample. Take the new band even when the offset is bouncing.
+        if #available(iOS 27.0, *), sv.scrollsItself { stretched = false }
+        #endif
         let regionTop = update.barRegions.first.flatMap { $0?.distance }
         if !stretched && !refreshing {
-            guard commit, settled, !c.safeAreaNeedsLayout else { return }
-            if Self.restsAtTop(sv) || c.restingIncomingTop?.config != config {
-                c.restingIncomingTop = (config, incomingTop, regionTop)
-            } else if let existing = c.restingIncomingTop, existing.config == config {
-                let bestRegion = regionTop.map { r in existing.regionTop.map { max($0, r) } ?? r } ?? existing.regionTop
-                c.restingIncomingTop = (config, max(existing.top, incomingTop), bestRegion)
+            guard commit, settled else { return }
+            if let resting = owner.restingIncomingTop, resting.config == config, !Self.restsAtTop(sv) {
+                let bestRegion = regionTop.map { max(resting.regionTop ?? $0, $0) } ?? resting.regionTop
+                owner.restingIncomingTop = (config, max(resting.top, incomingTop), bestRegion)
+            } else {
+                owner.restingIncomingTop = (config, incomingTop, regionTop)
             }
             return
         }
-        guard let resting = c.restingIncomingTop, resting.config == config, incomingTop > resting.top else {
+        guard let resting = owner.restingIncomingTop, resting.config == config, incomingTop > resting.top else {
             return
         }
         let excess = incomingTop - resting.top
@@ -256,29 +333,11 @@ extension NavigationHost: NavigationHosting {
         #endif
     }
 
-    var compactSearchResultsContainer: UIView? {
-        #if os(iOS)
-        guard let search = pairedSearch, let results = search.results, results.exposed else { return nil }
-        if let split, results.parent === split.detail { return nil }
-        return results.viewIfLoaded?.superview
-        #else
-        nil
-        #endif
-    }
-
-    var revealTransitionOpen: Bool {
+    var transitionOpen: Bool {
         #if os(iOS)
         return splitSearchTransition || presenter.modalHost.inTransition || (split?.adapting == true)
         #else
         return presenter.modalHost.inTransition
-        #endif
-    }
-
-    var hasPendingSplitProjection: Bool {
-        #if os(iOS)
-        return split?.searchState.pending == true
-        #else
-        return false
         #endif
     }
 
@@ -287,6 +346,12 @@ extension NavigationHost: NavigationHosting {
         pairedSearch?.results?.sampleAsOwner()
         #else
         nil
+        #endif
+    }
+
+    func registerSearchResultsEdge() {
+        #if os(iOS)
+        pairedSearch?.results?.registerTopEdge()
         #endif
     }
 
@@ -352,6 +417,18 @@ extension NavigationHost: NavigationHosting {
         #endif
     }
 
+    /// Whether an onscreen route's header search controller is mid-presentation or mid-dismissal,
+    /// matching UIKit's non-interactive `transitionCoordinator` that holds plan replacements (#3897).
+    var searchTransitioning: Bool {
+        controllers.values.contains { c in
+            guard c.viewIfLoaded?.window != nil, let search = c.search else { return false }
+            return search.presenting || search.dismissing
+                || search.controller.isBeingPresented || search.controller.isBeingDismissed
+                || search.controller.transitionCoordinator.map { !$0.isInteractive } == true
+                || c.transitionCoordinator.map { !$0.isInteractive } == true
+        }
+    }
+
     func floatingSearchKeyboard(in view: UIView) -> CGRect? {
         #if os(iOS)
         guard presenter.keyboardPolicy != "overlays-content" else { return nil }
@@ -362,7 +439,7 @@ extension NavigationHost: NavigationHosting {
     }
     func pairedFallback(in view: UIView) -> (bottom: CGFloat, field: CGRect?)? {
         #if os(iOS)
-        guard let route = ViewPresentation.controller(for: view) as? RouteController,
+        guard let route = ViewPresentation.controller(for: view, layout: true) as? RouteController,
               let (bottom, occupancy) = pairedFallbackOccupancy(for: route, in: view) else { return nil }
         let field = occupancy.bar.isNull || route.node.props["keyboardAvoidance"] == "none" ? nil : occupancy.bar
         return (bottom, field)
@@ -482,6 +559,25 @@ extension NavigationHost: NavigationHosting {
         return presenter.authored(node, inside: route.node)
     }
 
+    func defersHeaderSearchFocus(_ target: NodeView) -> Bool {
+        #if os(iOS)
+        guard target.headerField != nil,
+              let route = controllers.values.first(where: { $0.search?.field === target }),
+              route.viewIfLoaded?.window?.windowScene != nil else { return false }
+        return !route.hasAppeared
+        #else
+        return false
+        #endif
+    }
+
+    #if os(iOS)
+    var splitSearchResultsScroll: UIScrollView? {
+        guard modalNavigation == nil, let split, let results = pairedSearch?.results,
+              split.detail.topViewController === results, results.exposed else { return nil }
+        return results.contentScrollView(for: .top)
+    }
+    #endif
+
     #if os(iOS)
     func titleSurface(for node: NodeView) -> (any UIView & TitleMenuSurface)? { projectedTitle(for: node) }
     #endif
@@ -597,7 +693,7 @@ extension NavigationHost: NavigationHosting {
     func drawnTitles() -> [(id: UInt32, title: Result<UIView, TitleLookupLimit>)] {
         var titles: [(id: UInt32, title: Result<UIView, TitleLookupLimit>)] = []
         guard !ExactEnv.authoredChrome else { return titles }
-        shownHeaders { source, _, _, controller, bar in
+        shownHeaders { source, _, _, _, controller, bar in
             guard RouteGeometry.shownBar(bar) != nil, let heading = source.heading,
                   let found = drawnTitle(source, of: controller, in: bar) else { return }
             switch found {
@@ -613,6 +709,24 @@ extension NavigationHost: NavigationHosting {
             }
         }
         return titles
+    }
+
+    func projectedSearchObjects() -> [(id: UInt32, object: AnyObject)] {
+        var out: [(id: UInt32, object: AnyObject)] = []
+        guard !ExactEnv.authoredChrome else { return out }
+        for route in controllers.values {
+            guard let search = route.search, let field = search.field,
+                  presenter.views[field.id] === field else { continue }
+            let id = field.id
+            out.append((id, search.bindEditor()))
+            if #available(iOS 26.0, *), route.navigationItem.searchController === search.controller {
+                out.append((id, route.navigationItem.searchBarPlacementBarButtonItem))
+            }
+            // The button a bar collapses the field into, as a folded iPhone Duo's floating bar does: UIKit links it to
+            // neither the field nor the placement item
+            if let collapsed = collapsedSearch(field) { out.append((id, collapsed.view)) }
+        }
+        return out
     }
     #endif
 
@@ -641,14 +755,34 @@ extension NavigationHost: NavigationHosting {
                 if let node = presenter.views[id] { boxes[id] = itemBox(node) }
             }
         }
-        shownHeaders { source, header, items, controller, bar in
+        shownHeaders { source, header, items, store, controller, bar in
             if controller is RouteController, let back = backButtonID(source),
                let control = bar.drawnBackControl() {
                 boxes[back] = BarLayoutBox(control, nil, "UINavigationBar back button")
             }
+            // Only an item the bar draws itself: one in the overflow menu reports the More
+            // button's frame, which is no place for its face.
+            func drawnInBar(_ item: UIBarButtonItem) -> Bool {
+                guard !item.isHidden, let frame = item.frame(in: bar), !frame.isEmpty else { return false }
+                guard let more = controller.navigationItem.overflowPresentationSource?.frame(in: bar), !more.isEmpty else { return true }
+                return !more.contains(CGPoint(x: frame.midX, y: frame.midY))
+            }
             for id in items where boxes[id] == nil {
                 guard let node = presenter.views[id] else { continue }
                 boxes[id] = itemBox(node)
+                if let made = store.barItemsMade[id], let place = boxes[id], drawnInBar(made.bar) {
+                    // The button author sized: its authored box, centred on the item, which UIKit
+                    // gives no frame of that size. A replaced header has none either (LLP 1115).
+                    let box = made.item.faceBox
+                    if let box { boxes[id] = BarLayoutBox(place.view, box.frame(in: place.region), "UIBarButtonItem") }
+                    // A face's picture fills the face, which sits in the box's content.
+                    if let face = made.item.badge, let picture = face.pictureNode {
+                        let region = box?.faceFrame(face.size, in: place.region)
+                            ?? CGRect(x: place.region.midX - face.size.width / 2, y: place.region.midY - face.size.height / 2,
+                                      width: face.size.width, height: face.size.height)
+                        boxes[picture] = BarLayoutBox(place.view, region, "UIBarButtonItem")
+                    }
+                }
             }
             guard RouteGeometry.shownBar(bar) != nil else { return }
             if let route = controller as? RouteController, let node = route.search?.field,
@@ -670,22 +804,22 @@ extension NavigationHost: NavigationHosting {
     #if os(iOS)
     /// Each header a navigation bar shows, with the bar UIKit draws it in: a route's on top of its stack, and each
     /// shown dialog bar's. None where the bar's navigation controller hides it.
-    private func shownHeaders(_ read: (_ source: BarSource, _ header: UInt32, _ items: [UInt32], _ controller: UIViewController, _ bar: UINavigationBar) -> Void) {
-        func shown(_ source: BarSource?, items: [UInt32], controller: UIViewController, nav: UINavigationController) {
+    private func shownHeaders(_ read: (_ source: BarSource, _ header: UInt32, _ items: [UInt32], _ store: any BarItemStore, _ controller: UIViewController, _ bar: UINavigationBar) -> Void) {
+        func shown(_ source: BarSource?, items: [UInt32], store: any BarItemStore, controller: UIViewController, nav: UINavigationController) {
             guard let source, source.bar == .header, let header = source.header, nav.topViewController === controller,
                   controller.viewIfLoaded?.window != nil else { return }
             let bar = shownBar(of: nav)
             guard !(bar.delegate as? UINavigationController ?? nav).isNavigationBarHidden else { return }
-            read(source, header, items, controller, bar)
+            read(source, header, items, store, controller, bar)
         }
         for route in controllers.values {
             if let nav = route.navigationController, barShows(nav) {
-                shown(route.projectedSource, items: Array(route.barItemsMade.keys), controller: route, nav: nav)
+                shown(route.projectedSource, items: Array(route.barItemsMade.keys), store: route, controller: route, nav: nav)
             }
         }
         for dialog in shownDialogBars {
             if let controller = dialog.controller, let nav = dialog.navigationController {
-                shown(dialog.source, items: Array(dialog.barItemsMade.keys), controller: controller, nav: nav)
+                shown(dialog.source, items: Array(dialog.barItemsMade.keys), store: dialog, controller: controller, nav: nav)
             }
         }
     }
@@ -834,7 +968,9 @@ extension NavigationHost: NavigationHosting {
             guard visited.insert(ObjectIdentifier(object)).inserted else { return }
             if let view = object as? UIView, view !== window,
                view.window !== window || !view.isHitTestVisible || view.isDescendant(of: content) { return }
-            let id = (object as? UIAccessibilityIdentification)?.accessibilityIdentifier
+            let id = (object as? UIView)?.accessibilityIdentifier
+                ?? (object as? UIAccessibilityElement)?.accessibilityIdentifier
+                ?? (object as? UIAccessibilityIdentification)?.accessibilityIdentifier
             let matchesIdentifier = identifier != nil && id == identifier
             let namedButton = (id?.isEmpty ?? true) && object.accessibilityTraits.contains(.button)
                 && !object.accessibilityTraits.contains(.notEnabled) && labels.contains(object.accessibilityLabel ?? "")

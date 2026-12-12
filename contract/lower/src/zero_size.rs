@@ -37,8 +37,12 @@ pub(crate) fn check(
             && !matches!(&a.value, contract_syntax::Expr::Str(s, _)
                 if matches!(s.as_str(), "static" | "relative" | "sticky"))
     });
-    let inset =
-        positioned && (has("inset") || has("top") && has("bottom") || has("left") && has("right"));
+    let inset = positioned
+        && (has("inset")
+            || has("top") && has("bottom")
+            || has("left") && has("right")
+            || has("inset-inline")
+            || has("inset-inline-start") && has("inset-inline-end"));
     if matches!(tag, "button" | "link")
         && children.is_empty()
         && !inset

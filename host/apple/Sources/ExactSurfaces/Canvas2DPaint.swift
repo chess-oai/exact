@@ -171,12 +171,11 @@ extension Canvas2DReplayer {
     /// is shaded by its angle about the centre in gradient space, and the
     /// image fills the clip.
     private func drawConic(_ c: CGContext, _ g: Canvas2DGradient, _ p: [Double]) {
-        let toDevice = state.author.concatenating(base)
-        let inverse = toDevice.inverted()
+        let inverse = state.author.concatenating(base).inverted()
         let (w, h) = (width, height)
-        let stops = g.stops.map { stop -> (Double, [Double]) in
+        let stops = g.stops.map { stop -> (Double, SIMD4<Double>) in
             let comps = stop.1.converted(to: space.space, intent: .defaultIntent, options: nil)?.components ?? [0, 0, 0, 1]
-            return (stop.0, comps.map(Double.init))
+            return (stop.0, SIMD4(comps.map(Double.init)))
         }
         let tau = 2 * Double.pi
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
@@ -191,7 +190,7 @@ extension Canvas2DReplayer {
                 if t <= stops[0].0 { rgba = stops[0].1 } else if let k = stops.firstIndex(where: { $0.0 >= t }), k > 0 {
                     let (a, b) = (stops[k - 1], stops[k])
                     let f = b.0 > a.0 ? (t - a.0) / (b.0 - a.0) : 1
-                    rgba = (0..<4).map { a.1[$0] + (b.1[$0] - a.1[$0]) * f }
+                    rgba = a.1 + (b.1 - a.1) * f
                 }
                 let i = (row * w + col) * 4
                 for k in 0..<4 { bytes[i + k] = UInt8(max(0, min(255, (rgba[k] * 255).rounded()))) }

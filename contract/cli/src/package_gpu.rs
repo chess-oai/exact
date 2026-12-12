@@ -335,8 +335,8 @@ fn check_shader(
         )));
     };
     let path = app.join("assets").join(asset);
-    let source =
-        std::fs::read_to_string(&path).map_err(|e| fail(format!("shader src `{src}`: {e}")))?;
+    let source = crate::observed_read_to_string(&path)
+        .map_err(|e| fail(format!("shader src `{src}`: {e}")))?;
     let layout = uniforms::parse(&source).map_err(|e| {
         let at = e
             .location

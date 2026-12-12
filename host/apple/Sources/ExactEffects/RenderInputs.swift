@@ -11,6 +11,8 @@
 // own buffer, not a `CGImage`, so such a tree has no inputs (below). One
 // that does not wait is drawn from the contents it has, without
 // `draw(in:)`. (Both measured on iOS 27, the first also on macOS 27.)
+// A layer that names the immutable inputs its contents are drawn from
+// (`DrawnContents`: one colour's text) has those inputs instead.
 // Marking a tree by an override of `draw(in:)` instead would mark every
 // tree on the Mac: AppKit's `NSViewBackingLayer`, each view's layer, has one.
 //
@@ -48,14 +50,15 @@ struct RenderInputs: Equatable {
 
     private mutating func add(_ layer: CALayer, root: Bool = false) -> Bool {
         guard let kind = Self.kind(of: layer) else { return false }
-        if let contents = layer.contents {
+        let drawn = (layer as? DrawnContents)?.drawingInputs
+        if drawn == nil, let contents = layer.contents {
             guard CFGetTypeID(contents as CFTypeRef) == CGImage.typeID else { return false }
         }
         objects.append(layer)
         numbers.append(layer.isHidden ? 1 : 0)
         // Nothing of a hidden layer is drawn.
         if layer.isHidden { return true }
-        objects.append(layer.contents as AnyObject?)
+        if let drawn { objects += drawn } else { objects.append(layer.contents as AnyObject?) }
         if !root {
             numbers += [layer.position.x, layer.position.y, layer.anchorPoint.x, layer.anchorPoint.y, layer.anchorPointZ,
                         layer.zPosition, CGFloat(layer.opacity)]

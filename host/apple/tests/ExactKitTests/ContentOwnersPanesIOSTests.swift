@@ -21,20 +21,21 @@ extension ContentOwnersIOSTests {
 
     /// A pane is an owner of its own (LLP 1123 D2, "Nested owners clear once"; D3): its content root clears the band
     /// UIKit gives its controller, not the route's, so a band on one pane moves only that pane's content, which its
-    /// scroller's inset keeps clear of the band it reaches into (D14).
+    /// cross-passing vertical scroller clears in layout (`consumedBand`, D14).
     func testAnArrangedPanesContentClearsThePanesOwnBand() throws {
         guard #available(iOS 27.1, *) else { throw XCTSkip("arrangements require iOS 27.1") }
         guard let scene = hostedWindowScene() else { throw missing("scene", "arranged panes take their safe area in a window") }
         guard let (session, root, _, _, _, _) = try arrangedPeers(in: scene) else { throw missing("hinge", "the scene must show both panes side by side") }
         let p = session.presenter, holders = try XCTUnwrap(p.arrangements.entries[root.id]).holders
-        // How far each pane's box, its content root, ends before its holder's right edge, and its scroller's right inset
-        func clearance(_ holder: ArrangementPaneController) -> (box: CGFloat, inset: CGFloat) {
-            let pane = holder.node
-            return (holder.view.bounds.maxX - pane.convert(pane.laidOutBox, to: holder.view).maxX, pane.scrollView?.adjustedContentInset.right ?? -1)
+        // How far each pane's box, its content root, ends before its holder's right edge, and its scroller's right clearance
+        func clearance(_ holder: ArrangementPaneController) -> (box: CGFloat, port: CGFloat, inset: CGFloat) {
+            let pane = holder.node, scroll = pane.scrollView
+            let port = scroll.map { pane.scrollPortInsets($0).right } ?? -1
+            return (holder.view.bounds.maxX - pane.convert(pane.laidOutBox, to: holder.view).maxX, port, scroll?.adjustedContentInset.right ?? -1)
         }
         func clears(_ holder: ArrangementPaneController) -> Bool {
-            let (box, inset) = clearance(holder), band = holder.view.safeAreaInsets.right
-            return abs(box - band) < 0.5 && abs(inset - band) < 0.5
+            let (box, port, inset) = clearance(holder), band = holder.view.safeAreaInsets.right
+            return abs(box - band) < 0.5 && abs(port - band) < 0.5 && abs(inset) < 0.5
         }
         let before = clearance(holders[1]).box - clearance(holders[0]).box
         holders[1].additionalSafeAreaInsets.right += 84
@@ -253,6 +254,72 @@ extension ContentOwnersIOSTests {
         }
     }
 
+    /// In a row holding a column ending in a button beside an arrangement, the sibling button stays above the route's
+    /// bottom safe-area band while the arrangement's panes still reach the route's foot and clear their own bottom band.
+    func testAnArrangementBesideASiblingInARowLeavesTheSiblingAboveTheBottomBar() throws {
+        guard #available(iOS 27.1, *) else { throw XCTSkip("arrangements require iOS 27.1") }
+        guard let scene = hostedWindowScene() else { throw missing("scene", "arranged panes take their safe area in a window") }
+        let session = try fixture("owner-panes-row", scene.coordinateSpace.bounds.size, plan: "EXACT_OWNER_PANES_PLAN")
+        let p = session.presenter
+        XCTAssertTrue(session.navigate("/row"))
+        until("row route is active") {
+            guard let active = p.navigationHost.activeRoute,
+                  let panes = p.views.values.first(where: { $0.props["testId"] == "row-panes" }) else { return false }
+            return panes.isDescendant(of: active.view) && !p.navigationHost.holdsAgentTargets
+        }
+        let routeController = try XCTUnwrap(p.navigationHost.activeRoute)
+        routeController.additionalSafeAreaInsets.bottom = 49
+        let route = try XCTUnwrap(routeController.view)
+        let box = try node(session, "row-panes")
+        let button = try node(session, "rail-bottom")
+        let panes: [OwnerPane] = try ["first", "second"].map { name in
+            let pane = try node(session, "row-pane-\(name)")
+            return (pane, try XCTUnwrap(pane.scrollView), try node(session, "row-\(name)-top"))
+        }
+        let controller = UIArrangementViewController()
+        controller.updateArrangement(.split, animated: false)
+        XCTAssertTrue(p.arrangements.set(box.id, controller: controller))
+        let entry = try XCTUnwrap(p.arrangements.entries[box.id])
+        func summary() -> String {
+            let band = route.safeAreaInsets.bottom
+            let arranged = controller.view.convert(controller.view.bounds, to: route)
+            let buttonRect = button.convert(button.bounds, to: route)
+            let ports = panes.map { $0.node.scrollPortInsets($0.scroll).bottom }
+            return "band=\(band) route=\(route.bounds) boxReach=\(box.reach) arranged=\(arranged) button=\(buttonRect) ports=\(ports)"
+        }
+        until("row arrangement lays out beside its sibling button") {
+            self.window?.layoutIfNeeded()
+            controller.view.layoutIfNeeded()
+            let band = route.safeAreaInsets.bottom
+            let shown = zip(panes, entry.holders).filter { !entry.isHidden($0.1) && !$0.1.view.bounds.isEmpty }
+            let arranged = controller.view.convert(controller.view.bounds, to: route)
+            let buttonBottom = button.convert(button.bounds, to: route).maxY
+            return band >= 49 && !shown.isEmpty
+                && buttonBottom <= route.bounds.maxY - band + 1
+                && self.sameEdge(arranged.maxY, route.bounds.maxY)
+                && shown.allSatisfy { pane, holder in
+                    let allocation = holder.view.convert(holder.view.bounds, to: route)
+                    let expectedBottom = self.sameEdge(allocation.maxY, route.bounds.maxY) ? band : 0
+                    return p.owners.told[pane.node.id]?.block == .size(holder.view.bounds.size)
+                        && self.sameEdge(pane.node.scrollPortInsets(pane.scroll).bottom, expectedBottom)
+                }
+        }
+        let info = summary()
+        let band = route.safeAreaInsets.bottom
+        let buttonBottom = button.convert(button.bounds, to: route).maxY
+        XCTAssertLessThanOrEqual(buttonBottom, route.bounds.maxY - band + 1,
+                                 "sibling button in the row must stay above the bottom bar (\(info))")
+        let arranged = controller.view.convert(controller.view.bounds, to: route)
+        XCTAssertEqual(arranged.maxY, route.bounds.maxY, accuracy: 1, "arrangement reaches the route's bottom edge (\(info))")
+        XCTAssertGreaterThan(arranged.minX, button.convert(button.bounds, to: route).maxX - 1, "arrangement sits beside the rail (\(info))")
+        let bottomPanes = zip(panes, entry.holders).filter { !entry.isHidden($0.1) && !$0.1.view.bounds.isEmpty && sameEdge($0.1.view.convert($0.1.view.bounds, to: route).maxY, route.bounds.maxY) }
+        XCTAssertFalse(bottomPanes.isEmpty, "at least one arranged pane reaches the route's bottom edge (\(info))")
+        for (pane, _) in bottomPanes {
+            XCTAssertEqual(pane.node.scrollPortInsets(pane.scroll).bottom, band, accuracy: 1, "bottom pane clears its own bottom band (\(info))")
+        }
+        routeController.additionalSafeAreaInsets.bottom = 0
+    }
+
     /// Both side-by-side scrollers reach their route's top and bottom and inset their own content
     /// by the band's depth (LLP 1123 D13, D14).
     func testSideBySideScrollersReachTheirRouteEdges() throws {
@@ -293,43 +360,52 @@ extension ContentOwnersIOSTests {
     private func sameEdge(_ lhs: CGFloat, _ rhs: CGFloat) -> Bool { abs(lhs - rhs) < 1 }
 
     private func paneGeometry(_ pane: OwnerPane, allocation: CGRect, in route: UIView)
-        -> (frame: [CGFloat], insets: [CGFloat], expected: [CGFloat], row: CGRect, content: CGRect) {
+        -> (frame: [CGFloat], port: [CGFloat], expected: [CGFloat], row: CGRect, content: CGRect, crossAxisX: Bool) {
         let frame = pane.scroll.convert(pane.scroll.bounds, to: route)
-        let inset = pane.scroll.adjustedContentInset, band = route.safeAreaInsets
+        let port = pane.node.scrollPortInsets(pane.scroll), band = route.safeAreaInsets
         let expected = zip(zip(edges(of: allocation), edges(of: route.bounds)), [band.top, band.right, band.bottom, band.left]).map {
             sameEdge($0.0, $0.1) ? $1 : 0
         }
         let row = pane.firstRow.convert(pane.firstRow.bounds, to: route)
-        return (edges(of: frame), [inset.top, inset.right, inset.bottom, inset.left], expected, row, frame.inset(by: inset))
+        let crossAxisX = (pane.scroll as? ScrollView)?.crossAxisX == true
+        return (edges(of: frame), [port.top, port.right, port.bottom, port.left], expected, row, frame.inset(by: port), crossAxisX)
     }
 
     private func paneFits(_ pane: OwnerPane, allocation: CGRect, in route: UIView) -> Bool {
         let g = paneGeometry(pane, allocation: allocation, in: route)
-        let indicator = pane.scroll.verticalScrollIndicatorInsets
+        let inset = pane.scroll.adjustedContentInset
+        let expectedWidth = g.crossAxisX ? pane.scroll.bounds.width : g.content.width
+        let horizontalInsetsZero = !g.crossAxisX || (abs(inset.left) < 0.5 && abs(inset.right) < 0.5)
         return pane.scroll.writerHolds && pane.scroll.contentInsetAdjustmentBehavior == .automatic
             && g.frame.elementsEqual(edges(of: allocation), by: sameEdge)
-            && g.insets.elementsEqual(g.expected, by: sameEdge) && sameEdge(g.row.minY, allocation.minY + g.expected[0])
-            && sameEdge(pane.scroll.contentSize.width, g.content.width)
+            && g.port.elementsEqual(g.expected, by: sameEdge) && horizontalInsetsZero
+            && sameEdge(g.row.minY, allocation.minY + g.expected[0])
+            && sameEdge(pane.scroll.contentSize.width, expectedWidth)
             && sameEdge(g.row.minX, g.content.minX) && sameEdge(g.row.maxX, g.content.maxX)
-            && !pane.scroll.automaticallyAdjustsScrollIndicatorInsets && abs(indicator.left) < 0.5 && abs(indicator.right) < 0.5
     }
 
     private func assertPane(_ pane: OwnerPane, allocation: CGRect, in route: UIView, file: StaticString = #filePath, line: UInt = #line) {
         let g = paneGeometry(pane, allocation: allocation, in: route), name = pane.node.props["testId"] ?? "pane"
         let owner = ViewPresentation.controller(for: pane.node, layout: true)
+        let inset = pane.scroll.adjustedContentInset
         XCTAssertTrue(pane.scroll.writerHolds, name, file: file, line: line)
         XCTAssertEqual(pane.scroll.contentInsetAdjustmentBehavior, .automatic, name, file: file, line: line)
+        XCTAssertTrue(g.crossAxisX, "\(name) clears side bands in layout", file: file, line: line)
+        XCTAssertEqual(inset.left, 0, accuracy: 0.5, "\(name) left content inset stays zero", file: file, line: line)
+        XCTAssertEqual(inset.right, 0, accuracy: 0.5, "\(name) right content inset stays zero", file: file, line: line)
         for (i, edge) in ["top", "right", "bottom", "left"].enumerated() {
             XCTAssertEqual(g.frame[i], edges(of: allocation)[i], accuracy: 1, "\(name) \(edge) frame", file: file, line: line)
-            XCTAssertEqual(g.insets[i], g.expected[i], accuracy: 1,
-                           "\(name) \(edge) inset, owner band \(String(describing: owner?.view.safeAreaInsets)), scroll band \(pane.scroll.safeAreaInsets)",
+            XCTAssertEqual(g.port[i], g.expected[i], accuracy: 1,
+                           "\(name) \(edge) clearance, owner band \(String(describing: owner?.view.safeAreaInsets)), scroll band \(pane.scroll.safeAreaInsets)",
                            file: file, line: line)
         }
         XCTAssertEqual(g.row.minY, allocation.minY + g.expected[0], accuracy: 1, "\(name) first row", file: file, line: line)
-        XCTAssertEqual(pane.scroll.contentSize.width, g.content.width, accuracy: 1, "\(name) content width", file: file, line: line)
-        XCTAssertEqual(g.row.minX, g.content.minX, accuracy: 1, "\(name) first row starts past the left inset", file: file, line: line)
-        XCTAssertEqual(g.row.maxX, g.content.maxX, accuracy: 1, "\(name) first row ends at the right inset", file: file, line: line)
-        XCTAssertFalse(pane.scroll.automaticallyAdjustsScrollIndicatorInsets, "\(name) indicator insets are the writer's", file: file, line: line)
+        XCTAssertEqual(pane.scroll.contentSize.width, pane.scroll.bounds.width, accuracy: 1, "\(name) content width", file: file, line: line)
+        XCTAssertLessThanOrEqual(pane.scroll.contentSize.width + inset.left + inset.right, pane.scroll.bounds.width + 0.5,
+                                 "\(name) no sideways range", file: file, line: line)
+        XCTAssertEqual(g.row.minX, g.content.minX, accuracy: 1, "\(name) first row starts past the left band", file: file, line: line)
+        XCTAssertEqual(g.row.maxX, g.content.maxX, accuracy: 1, "\(name) first row ends at the right band", file: file, line: line)
+        XCTAssertTrue(pane.scroll.automaticallyAdjustsScrollIndicatorInsets, "UIKit places \(name)'s indicators", file: file, line: line)
         let indicator = pane.scroll.verticalScrollIndicatorInsets
         XCTAssertEqual(indicator.left, 0, accuracy: 0.5, "\(name) indicator left inset", file: file, line: line)
         XCTAssertEqual(indicator.right, 0, accuracy: 0.5, "\(name) indicator right inset", file: file, line: line)

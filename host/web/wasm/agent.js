@@ -1,14 +1,17 @@
 import { views, ask, shownValue, host, INHERITED_CSS, now, root, iframeLoading, waiting, httpHelpers, loadGpuIfNeeded, heldNamed, loadAfterPaint, stageLoaded, loadStage, agentMode, gpuInPlay, register, seek, postSurface, deferFulfill, documentsGlue, picker, t0, log, readOut, presence, byTicket, writeIn, pageFacts, pageChanged, notifyKeyboardGeometry, foldChanged, followOffset, pieces, moduleReady, SETTLE_DEADLINE_MS, mediaAttached, GLIDE_BOUND_MS, collections, settleCandidate } from "../glue.js";
-import { inertAncestor, routeFlags, navigation, environment, keyboardInset, preferKeyboardHeight, FOLD_EVENT, preferSteps, preparePrefer, foldEnv, typedControl, settleValue, faultOperationError } from "../navigation.js";
+import { inertAncestor, routeFlags, navigation, openPopover, environment, keyboardInset, preferKeyboardHeight, FOLD_EVENT, preferAnyInput, preferSteps, preparePrefer, foldEnv, typedControl, settleValue, faultOperationError } from "../navigation.js";
 import { applyBatch, sendBatch } from "./commit.js";
 import { replacements } from "./boot.js";
 import { loadOnce } from '../load-once.js';
 
 function nodeDetail(id, plan = false) {
   const el = views.get(id);
-  if (!el || !el.isConnected) {
+  const flowed = el && !el.isConnected ? host.flowRun?.(el) : null;
+  if (!el || (!el.isConnected && !flowed)) {
     return { error: `stale node #${id}` };
   }
+  const sample = flowed?.clones[0] ?? null, liveEl = sample ?? flowed?.owner ?? el;
+  const parentOf = (node) => node.parentElement ?? (flowed && node === flowed.top ? flowed.owner : null);
   const node = ask({
     op: "node",
     id,
@@ -24,6 +27,19 @@ function nodeDetail(id, plan = false) {
       ...node.props,
       value: shownValue(el)
     };
+  }
+  if (/^(Text|SvgText|SvgTSpan)$/.test(node.type) && node.props?.text != null
+    && el.getAttribute?.("markup") !== "markdown" && !el.hasAttribute?.("data-atoms")
+    && !(el.localName === "time" && el.hasAttribute?.("datetime"))) {
+    const flowed = host.textflow?.originals?.(node.id);
+    if (flowed || node.children?.length || el.childElementCount > 0) {
+      const hidden = flowed?.hidden;
+      const words = (n) => n.nodeType === 3 ? n.data
+        : n.nodeType !== 1 || n.hasAttribute("data-exiting")
+          || hidden?.has(n) || host.textflow?.isHidden?.(n) || (n.isConnected && getComputedStyle(n).display === "none") ? ""
+        : [...n.childNodes].map(words).join("");
+      node.props = { ...node.props, text: (flowed ? flowed.nodes : [...el.childNodes]).map(words).join("") };
+    }
   }
   delete node.frame;
   delete node.absolute;
@@ -46,7 +62,7 @@ function nodeDetail(id, plan = false) {
   const r = exact.gpu?.placementHidden(el) ? new DOMRect() : host.viewBox(el);
   node.space = {
     viewport: rect(r),
-    ...(node.type === "Text" ? { baseline: host.textBaseline(el) } : {}),
+    ...(node.type === "Text" ? { baseline: host.textBaseline(sample ?? el) } : {}),
     local: {
       w: r2(el.clientWidth),
       h: r2(el.clientHeight)
@@ -55,7 +71,7 @@ function nodeDetail(id, plan = false) {
   };
   const scroll = [], clip = [];
   let clipped = r.width === 0 || r.height === 0;
-  for (let a = el.parentElement; a; a = a.parentElement) {
+  for (let a = parentOf(el); a; a = parentOf(a)) {
     const aid = idOf(a);
     if (aid == null) {
       continue;
@@ -94,8 +110,10 @@ function nodeDetail(id, plan = false) {
   node.scroll = scroll;
   node.clip = clip;
   node.visible = {
-    hidden: el.checkVisibility ? !el.checkVisibility({ visibilityProperty: true }) : false,
-    inert: !!inertAncestor(el),
+    hidden: flowed
+      ? (flowed.clones.length ? !flowed.clones.some((c) => c.checkVisibility ? c.checkVisibility({ visibilityProperty: true }) : true) : (flowed.owner.checkVisibility ? !flowed.owner.checkVisibility({ visibilityProperty: true }) : false))
+      : (el.checkVisibility ? !el.checkVisibility({ visibilityProperty: true }) : false),
+    inert: !!inertAncestor(liveEl),
     inViewport: r.right > 0 && r.bottom > 0 && r.left < innerWidth && r.top < innerHeight,
     clipped
   };
@@ -109,7 +127,7 @@ function nodeDetail(id, plan = false) {
       ...!found ? { reason: source === "symbol:sf/" || source === "symbol:" ? "empty" : source.startsWith("symbol:sf/") ? "platform" : "role" } : {}
     };
   }
-  const cs = getComputedStyle(el);
+  const cs = getComputedStyle(liveEl);
   node.browser = Object.fromEntries(Object.entries(INHERITED_CSS).map(([row, prop]) => [row, cs.getPropertyValue(prop)]));
   const pressed = globalThis.exact?.pressShown?.(el);
   if (pressed) {
@@ -121,7 +139,7 @@ function nodeDetail(id, plan = false) {
     node.flow = flow;
     node.flow_shapes = flow.shapes;
   }
-  if (el.getClientRects().length > 1) {
+  if (el.isConnected && el.getClientRects().length > 1) {
     node.column_fragments = [...el.getClientRects()].map(rect);
   }
   // a box a multi-column flow fragments, one rect per column (LLP 1093 D12)
@@ -170,11 +188,35 @@ function tree(request) {
         value: shownValue(el)
       };
     }
+    // A valued text that holds inline runs draws its value followed by its shown runs on the web;
+    // report those drawn words so `expect text` reads the page consistently with the JS host.
+    if (/^(Text|SvgText|SvgTSpan)$/.test(node.type) && node.props?.text != null && el
+      && el.getAttribute?.("markup") !== "markdown" && !el.hasAttribute?.("data-atoms")
+      && !(el.localName === "time" && el.hasAttribute?.("datetime"))) {
+      const flowed = host.textflow?.originals?.(node.id);
+      if (flowed || node.children?.length || el.childElementCount > 0) {
+        const hidden = flowed?.hidden;
+        const words = (n) => n.nodeType === 3 ? n.data
+          : n.nodeType !== 1 || n.hasAttribute("data-exiting")
+            || hidden?.has(n) || host.textflow?.isHidden?.(n) || (n.isConnected && getComputedStyle(n).display === "none") ? ""
+          : [...n.childNodes].map(words).join("");
+        node.props = { ...node.props, text: (flowed ? flowed.nodes : [...el.childNodes]).map(words).join("") };
+      }
+    }
     // The projection opt-out is a written style, not a prop or a browser default.
     if (el?.dataset?.exactSaid?.split(' ').includes('appearance')) {
       node.style = { appearance: { value: getComputedStyle(el).appearance, source: 'authored' } };
     }
+    if (node.props?.toolbarPlacement === 'bottom' && node.props?.accessibilityRole === 'toolbar' && el) {
+      const { display, visibility } = getComputedStyle(el);
+      node.style = { ...node.style, display: { value: display }, visibility: { value: visibility } };
+    }
     node.focused = el === document.activeElement;
+    const isPopover = !!el?.hasAttribute?.("popover") && !el.hasAttribute("data-exact-route-popover");
+    const isDialog = el?.localName === "dialog";
+    if (isPopover || isDialog) {
+      node.open = ((isDialog && el.open) || (isPopover && openPopover(el))) && !el.hasAttribute("data-exact-dismissing");
+    }
     if (el?.exactNative) {
       node.module = el.exactNative.status();
     }
@@ -205,8 +247,9 @@ function tree(request) {
   }
   return reply;
 }
-export async function waitForInflight(deadline, includeRequests = false) {
-  while (waiting().length || includeRequests && host.wasm.exact_requests_pending() === 1) {
+export async function waitForInflight(deadline, includeRequests = false, answerTimerDue) {
+  while (!answerTimerDue?.() && (waiting().length || includeRequests && host.wasm.exact_requests_pending() === 1
+      || answerTimerDue && host.mediaAttaching.size)) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) {
       return false;
@@ -217,7 +260,7 @@ export async function waitForInflight(deadline, includeRequests = false) {
         timer = setTimeout(() => resolve(null), remaining);
       })]);
       clearTimeout(timer);
-      if (!helpers || !await helpers.waitForInflight(waiting, deadline)) {
+      if (!helpers || !await helpers.waitForInflight(waiting, deadline, answerTimerDue)) {
         return false;
       }
     } else {
@@ -252,7 +295,7 @@ export function agentInputReady() {
     return Promise.resolve();
   }
   return loadOnce(host, "agentInputLoading", () => loadAfterPaint("./agent-input.js", "agentInput").then((helpers) => {
-    ({guestOutline: host.guestOutline, guestTap: host.guestTap, guestType: host.guestType, reveal: host.reveal, backButton: host.backButton, viewBox: host.viewBox, textBaseline: host.textBaseline, layoutBoxes: host.layoutBoxes, scrollRange: host.scrollRange, selectAll: host.selectAll, typeControl: host.typeControl, typeRefusal: host.typeRefusal, glidesSettled: host.glidesSettled, scrollsSeen: host.scrollsSeen} = helpers);
+    ({guestOutline: host.guestOutline, guestTap: host.guestTap, guestType: host.guestType, reveal: host.reveal, backButton: host.backButton, flowRun: host.flowRun, viewBox: host.viewBox, textBaseline: host.textBaseline, layoutBoxes: host.layoutBoxes, scrollRange: host.scrollRange, selectAll: host.selectAll, typeControl: host.typeControl, typeRefusal: host.typeRefusal, glidesSettled: host.glidesSettled, scrollsSeen: host.scrollsSeen} = helpers);
     helpers.watchGlides?.();
     // a scroller gliding on its own holds `clock settle` (agent-input.js)
   }));
@@ -359,34 +402,52 @@ function agentReply(request) {
       case "state": {
         // Each live password input's text, which the runner masks in its reply: typed text no binding holds is the DOM's.
         const passwords = [];
+        const secrets = new Set();
         for (const el of views.values()) {
+          if (!(el instanceof HTMLInputElement && el.type === "password")) continue;
           // Match the TextEncoder conversion of the input event's text at the wasm boundary.
-          if (el instanceof HTMLInputElement && el.type === "password" && el.value) passwords.push(el.value.toWellFormed());
+          if (el.value) {
+            const v = el.value.toWellFormed();
+            passwords.push(v);
+            secrets.add(el.value);
+            secrets.add(v);
+          }
+          if (el.exactValue) {
+            const bound = String(el.exactValue);
+            secrets.add(bound);
+            const displayed = bound.replace(/\r|\n/g, "");
+            if (displayed) secrets.add(displayed);
+          }
         }
-        const st = ask({ ...request, passwords });
+        const { mask: _mask, ...clean } = request;
+        const st = ask({ ...clean, passwords });
         if (st.error) {
           return st;
         }
-        st.presence = presence.live?.observation() ?? [];
+        const sections = {};
+        sections.presence = presence.live?.observation() ?? [];
         // The runner's report of the last replacement, with what a waiting one waits for (LLP 1029.000.002 D9).
         const pending = replacements.pending;
-        st.replacement = st.replacement || pending ? { ...st.replacement, pending } : null;
-        for (const stream of st.streams ?? []) {
-          const controller = byTicket.get(stream.ticket);
-          if (controller?.grant) stream.grant = controller.grant;
-          if (controller?.retrying) {
-            const { attempt, at, error } = controller.retrying;
-            stream.retrying = { attempt, inMs: Math.max(0, Math.round(at - performance.now())), error };
+        sections.replacement = st.replacement || pending ? { ...st.replacement, pending } : null;
+        if (st.streams?.length) {
+          for (const stream of st.streams) {
+            const controller = byTicket.get(stream.ticket);
+            if (controller?.grant) stream.grant = controller.grant;
+            if (controller?.retrying) {
+              const { attempt, at, error } = controller.retrying;
+              stream.retrying = { attempt, inMs: Math.max(0, Math.round(at - performance.now())), error };
+            }
           }
+          sections.streams = st.streams;
         }
         /* a long poll's backoff (LLP 1016.000 D8), which only the page sees */ const faults = globalThis.__exactFaults?.entries?.filter((f) => f.family !== "source");
         if (faults?.length) {
-          st.faults = [...(st.faults ?? []), ...faults];
+          sections.faults = [...(st.faults ?? []), ...faults];
         }
         // The requests `answer fetch` fixtures matched (#3518), kept here by faults.js.
         const fetches = globalThis.exact?.faults?.fetchesJson(request.reveal === true);
         if (fetches?.length) {
-          st.fetches = fetches;
+          sections.fetches = fetches;
         }
         // LLP 1103 D3 (faults.js keeps the table there)
         const r2 = (x) => Math.round(x * 100) / 100;
@@ -400,7 +461,7 @@ function agentReply(request) {
         };
         const active = document.activeElement && document.activeElement !== document.body ? document.activeElement : null;
         const editor = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement || active?.exactMarkup ? idOf(active) : null;
-        st.media = [...views].filter(([, el]) => el instanceof HTMLMediaElement).map(([id, el]) => ({
+        sections.media = [...views].filter(([, el]) => el instanceof HTMLMediaElement).map(([id, el]) => ({
           id,
           state: {
             currentTime: el.currentTime,
@@ -420,7 +481,7 @@ function agentReply(request) {
             renderer: el.constructor.name
           }
         }));
-        st.mediaSession = globalThis.exact.mediaSession?.state(idOf) ?? {
+        sections.mediaSession = globalThis.exact.mediaSession?.state(idOf) ?? {
           owner: null,
           claimants: [],
           actions: [],
@@ -428,51 +489,51 @@ function agentReply(request) {
           published: "none"
         };
         // LLP 1098 D10: none until a media element loads its glue
-        st.focus = {
+        sections.focus = {
           logical: active ? idOf(active) : null,
           editor,
           responder: active ? active.localName : null,
           pending: null
         };
         const overlap = keyboardInset();
-        const policy = document.querySelector("[interactiveWidget]")?.getAttribute("interactiveWidget") ?? "resizes-visual";
-        st.keyboard = {
+        const policy = root.firstElementChild?.getAttribute("interactiveWidget") ?? "resizes-visual";
+        sections.keyboard = {
           visible: overlap > 0,
           overlap: r2(overlap),
           policy,
           interactive: false
         };
-        st.atoms = globalThis.exact.atoms?.state(idOf) ?? [];
+        sections.atoms = globalThis.exact.atoms?.state(idOf) ?? [];
         // LLP 1045.000 D9 (atoms.js)
-        st.decorations = globalThis.exact.decorations?.state(views) ?? [];
-        st.navigation = navigation.observation(root);
-        st.window = { title: document.title };
+        sections.decorations = globalThis.exact.decorations?.state(views) ?? [];
+        sections.navigation = navigation.observation(root);
+        sections.window = { title: document.title };
         if (host.page) {
-          st.adopted = host.page.adopted === true;
+          sections.adopted = host.page.adopted === true;
         }
         if (st.sounds && host.soundOut) {
-          st.sounds.output = host.soundOut.state();
+          sections.sounds = { ...st.sounds, output: host.soundOut.state() };
         }
         if (st.midi && host.midiOut) {
-          st.midi.output = host.midiOut.state();
+          sections.midi = { ...st.midi, output: host.midiOut.state() };
         }
         // LLP 1048.000 D6; LLP 1096 D10 (a page that plays)
         const wake = globalThis.exact.wakeLockGlue;
         if (wake) {
           const by = wake.holders(root).map(idOf);
-          st.wakelock = {
+          sections.wakelock = {
             held: by.length > 0,
             by
           };
         }
         const orient = globalThis.exact.orientationLockGlue;
         if (orient) {
-          st.orientationlock = orient.state(root, idOf);
+          sections.orientationlock = orient.state(root, idOf);
         }
         // LLP 1125 D11: what this page shows holds it (a split's list beside its detail, the routes under a sheet), which the runner cannot see; the JS target's agent.js reads the same
         // The drive's app storage (trivia F7): none unless it names a scratch store, as storage-environment.js's `storageKey`.
         const store = new URL(performance.getEntriesByType?.("navigation")[0]?.name ?? location.href).searchParams.get("storage");
-        st.storage = store == null ? {
+        sections.storage = store == null ? {
           available: false,
           code: "agent",
           message: "storage is unavailable in agent mode unless the drive names a scratch store (--storage <name>)"
@@ -480,9 +541,16 @@ function agentReply(request) {
           available: true,
           store
         };
+        if (request.reveal !== true && secrets.size) {
+          const hide = (v) => typeof v === "string" ? (secrets.has(v) ? "•••" : v) : Array.isArray(v) ? v.map(hide) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, hide(x)])) : v;
+          Object.assign(st, hide(sections));
+        } else {
+          Object.assign(st, sections);
+        }
         return st;
       }
       case "layout": {
+        globalThis.exact?.flushFits?.();
         if (request.targets !== undefined) {
           const treeReply = tree({ op: "tree" });
           if (treeReply.error) {
@@ -580,7 +648,10 @@ function agentReply(request) {
             return { error: "hold fetch / release fetch is not supported on the wasm web host; use the JS web host or a native host" };
           }
           if ("failSource" in faults || "passSource" in faults || "answerSource" in faults) {
-            const reply = ask(request);
+            const pageBytes = ("failSource" in faults || "answerSource" in faults)
+              ? ((host.faults ?? globalThis.exact?.faults)?.pageFaultBytes?.() ?? 0)
+              : 0;
+            const reply = ask(pageBytes ? { ...request, faults: { ...faults, pageBytes } } : request);
             if ("answerSource" in faults && reply?.error == null) {
               const due = typeof reply.clock === "number" ? reply.clock : host.agentClock;
               host.flowDue = host.flowDue == null ? due : Math.min(host.flowDue, due);
@@ -588,7 +659,15 @@ function agentReply(request) {
             }
             return tagged(reply);
           }
-          return loadAfterPaint("./faults.js", "faults").then((m) => tagged(m.faultOp(faults)));
+          return loadAfterPaint("./faults.js", "faults").then((m) => {
+            host.faults = m;
+            const arming = "fail" in faults || "answer" in faults || "answerStream" in faults;
+            const runner = arming ? ask({ op: "prefer", faults: { bytes: true } }) : null;
+            const extra = typeof runner?.faultBytes === "number"
+              ? { extraBytes: runner.faultBytes, extraHasPayload: !!runner.hasPayload, excludeSource: true }
+              : { excludeSource: true };
+            return tagged(m.faultOp(faults, extra));
+          });
         }
         /* LLP 1103 D3: a fetch fault, a form of `prefer` */
         if (request.op === "midi" || request.midi) {
@@ -612,12 +691,19 @@ function agentReply(request) {
             error: "prefer mode: an axis or value holds no `,` or `=`"
           });
         }
+        if (request.rollback === true) {
+          const undo = agentNow._preferRollback;
+          agentNow._preferRollback = null;
+          const back = undo ? undo() : "";
+          return finish(back ? { error: back.replace(/^ \(rollback failed: |\)$/g, "") } : { ok: true });
+        }
+        agentNow._preferRollback = null;
         const pins = Object.entries(request.mode ?? {}).map(([a, v]) => `${a}=${v}`).join(","), checked = request.mode ? JSON.parse(readOut(host.wasm.exact_set_mode(writeIn(`?${pins}`)))) : null;
         if (checked?.error) {
           return finish({ error: `prefer mode: ${checked.error}` });
         }
         let prep, presentedChanged = false, modesChanged = false, tagThrew = false;
-        const apply = ({ page, font, fold, display, modePins }, restoring = false) => {
+        const apply = ({ page, font, fold, display, anyInput, modePins }, restoring = false) => {
           let out = null;
           const failed = preferSteps(restoring, [
             () => page && pageFacts.prefer(page),
@@ -627,6 +713,7 @@ function agentReply(request) {
               if (display === null) delete globalThis.__exactDisplayMode;
               else if (display !== undefined) globalThis.__exactDisplayMode = display;
             },
+            () => { if (anyInput !== undefined) preferAnyInput(anyInput); },
             () => pageChanged(),
             // `presented` is the runner's latch, not a page bit (LLP 1069.000 D6)
             () => {
@@ -658,7 +745,7 @@ function agentReply(request) {
         try {
           prep = preparePrefer(request, () => pageFacts.read(), document.documentElement);
           prep.before.modePins = pins && checked?.modes ? Object.keys(request.mode).filter((a) => Object.hasOwn(checked.modes, a)).map((a) => `${a}=${checked.modes[a]}`).join(",") || undefined : undefined;
-          const modes = apply({ page: request.page, fold: prep.nextFold, display: prep.display, modePins: request.mode ? pins : undefined });
+          const modes = apply({ page: request.page, fold: prep.nextFold, display: prep.display, anyInput: prep.anyInput, modePins: request.mode ? pins : undefined });
           if (modes?.error) return finish({ error: `prefer mode: ${modes.error}${rollback()}` });
           // @ref LLP 1121 D13 — the mode group: checked before any fact is set, the runner's `setMode`s in one commit after the rest
           const raw = {
@@ -673,8 +760,10 @@ function agentReply(request) {
           }
           let reply;
           try { reply = tagged(out); } catch (e) { tagThrew = true; throw e; }
+          agentNow._preferRollback = rollback;
           return finish(reply, false);
         } catch (e) {
+          agentNow._preferRollback = null;
           // A check refuses before any change (no `prep`); a step that throws is answered as `agentReply` answers one.
           const back = prep ? rollback() : "";
           return finish({ error: prep ? `${String(e)}${back}` : e.message, ...e?.malformed === true ? { malformed: true } : {} }, !tagThrew);
@@ -844,9 +933,30 @@ function tagged(reply) {
 // the runner says; a timer's refusal is the error. A promise: the driver
 // awaits it. The agent's reply names the requests the server holds, which no clock waits on (`heldNamed`, LLP 1016.000 D9).
 async function clock(request) {
+  let landing = false;
+  const landDue = data => {
+    for (let yields = 0; yields <= 64; yields++) {
+      const { batch } = applyBatch(JSON.parse(readOut(host.wasm.exact_advance(host.agentClock, data ? 3 : 2))));
+      if (batch.error) {
+        return {
+          error: `clock: ${batch.error}`,
+          clock: host.agentClock
+        };
+      }
+      if (!batch.needsApply) {
+        landing = !!batch.landing;
+        return null;
+      }
+    }
+    return {
+      error: "clock: clock land exceeded 64 apply yields",
+      clock: host.agentClock
+    };
+  };
+  const timerDue = () => host.wasm.exact_answer_timer_due() !== 0;
   // The end of an input (LLP 1012 §2): the `then`s of the answers it settled
-  // land, the clock unmoved and no timer fired (Runner::land_then). `clock data` (web-js agent.js) first
-  // waits for activation and every request in flight, landing until a landing sends nothing (a test's first step).
+  // land, the clock unmoved and no timer fired (Runner::land_then).
+  // `clock data` also waits for requests and runs answer timers due at this time.
   if (request.land || request.data) {
     if (request.data) {
       await moduleReady;
@@ -856,43 +966,23 @@ async function clock(request) {
       settled: false,
       reason: "requests"
     };
-    const landDue = () => {
-      for (let yields = 0; yields <= 64; yields++) {
-        const { batch } = applyBatch(JSON.parse(readOut(host.wasm.exact_advance(host.agentClock, 2))));
-        if (batch.error) {
-          return {
-            error: `clock: ${batch.error}`,
-            clock: host.agentClock
-          };
-        }
-        if (!batch.needsApply) {
-          return null;
-        }
-      }
-      return {
-        error: "clock: clock land exceeded 64 apply yields",
-        clock: host.agentClock
-      };
-    };
     if (!request.data) {
-      return landDue() ?? { clock: host.agentClock };
+      return landDue(false) ?? { clock: host.agentClock };
     }
-    for (let round = 0; round < 16; round++) {
-      if (!(await waitForInflight(deadline, true) && await mediaAttached(deadline))) {
-        return unsettled;
-      }
-      const err = landDue();
-      if (err) {
-        return err;
-      }
-      if (!waiting().length && host.wasm.exact_requests_pending() !== 1 && !host.mediaAttaching.size) {
+    const pending = () => waiting().length || host.wasm.exact_requests_pending() === 1 || host.mediaAttaching.size;
+    for (let round = 0; round <= 16; round++) {
+      // Another answer can arm a due timer while a network request is still in flight.
+      if (!await waitForInflight(deadline, true, timerDue)) return unsettled;
+      const error = landDue(round < 16);
+      if (error) return error;
+      if (!landing && !pending() && !timerDue()) {
         return {
           clock: host.agentClock,
           settled: true
         };
       }
     }
-    return unsettled;
+    return timerDue() ? { ...unsettled, reason: "answer-timers" } : unsettled;
   }
   const settle = !!request.settle;
   if (host.imageHold) {
@@ -916,8 +1006,29 @@ async function clock(request) {
     }
     const scrolled = host.scrollsSeen?.();
     /* a scroller still gliding ends first; one this round's work moves, the next round (agent-input.js) */
-    if (settle && !(await waitForInflight(deadline, true) && await mediaAttached(deadline))) {
-      return reply(false, true);
+    if (settle) {
+      // Let due-now answer timers interrupt the wait, run at the current clock, then resume waiting.
+      for (let timerRounds = 0; ; timerRounds++) {
+        if (!await waitForInflight(deadline, true, timerDue)) {
+          return reply(false, true);
+        }
+        if (!timerDue()) {
+          break;
+        }
+        if (timerRounds >= 16) {
+          return {
+            ...reply(false),
+            reason: "answer-timers"
+          };
+        }
+        const error = landDue(true);
+        if (error) {
+          return error;
+        }
+      }
+      if (!await mediaAttached(deadline)) {
+        return reply(false, true);
+      }
     }
     const pieceLoad = pieces.pending();
     if (pieceLoad) {
@@ -936,7 +1047,7 @@ async function clock(request) {
         return gpuPendingReply(request, pending);
       }
     }
-    const to = settle ? Math.max(settleCandidate(), world.settleAt ?? host.agentClock) : request.to;
+    let to = settle ? Math.max(settleCandidate(), world.settleAt ?? host.agentClock) : request.to;
     if (!(to >= host.agentClock)) {
       return { error: `the clock cannot go backwards (${host.agentClock} → ${to})` };
     }
@@ -946,8 +1057,10 @@ async function clock(request) {
       const worlds = globalThis.exact.gpu?.clock?.(false), nextTick = worlds?.nextTickAt;
       let worldAt = worlds?.reply?.world?.length || nextTick > host.agentClock ? Math.min(to, nextTick > host.agentClock ? nextTick : to, host.flowDue > host.agentClock ? host.flowDue : to) : to;
       if (HAS_PACKAGE_VIEWS && host.packageViews && steps < 4096) worldAt = Math.min(worldAt, Math.max(host.agentClock, host.packageViews.nextDue));
-      // while a view declares a layout transition, each due time is a batch of its own, which presence plays from that time (as the native hosts lay out there), in stops apart from the 4096
-      const layout = host.flowDue != null && host.flowDue < to && stops < 36e3 && presence.live?.tracking(), sensing = host.wasm.exact_sensor_inputs?.() ? host.agentClock + 1e3 / 60 : Infinity, at = Math.min(layout ? Math.max(host.flowDue, host.agentClock) : to, sensing, worldAt), waited = (host.flowDue != null && host.flowDue <= at || host.flowLanding) && await waitForInflight(deadline) && await mediaAttached(deadline, host.sizes), held = waited && steps < 4096;
+      // While a view declares a layout transition, or while `clock settle` crosses due timers,
+      // each due time is a batch of its own so presence plays and settlement is rechecked at that
+      // instant before seeking farther (#3242), in stops apart from the 4096 request cap.
+      const timed = host.flowDue != null && host.flowDue < to && stops < 36e3 && (settle || presence.live?.tracking()), dueAt = timed ? Math.max(host.flowDue, host.agentClock) : Infinity, sensing = host.wasm.exact_sensor_inputs?.() ? host.agentClock + 1e3 / 60 : Infinity, at = Math.min(dueAt, to, sensing, worldAt), waited = (host.flowDue != null && host.flowDue <= at || host.flowLanding) && await waitForInflight(deadline) && await mediaAttached(deadline, host.sizes), held = waited && steps < 4096;
       // a canvas the substitute feeds a sensor steps a display frame at a time, that frame's samples handed it first (LLP 1133.013 D6)
       if (sensing !== Infinity) {
         globalThis.exact.gpu?.sensors?.(JSON.parse(readOut(host.wasm.exact_sensor_events(at))));
@@ -967,10 +1080,23 @@ async function clock(request) {
         }
         continue;
       }
+      if (settle && at < to && at >= dueAt) {
+        if (!await waitForInflight(deadline) || !await mediaAttached(deadline, host.sizes)) {
+          break;
+        }
+        if (gpuInPlay()) {
+          const pending = await settleGpu(true);
+          if (pending.length) {
+            return gpuPendingReply(request, pending);
+          }
+        }
+        world = globalThis.exact.gpu?.clock?.(true) ?? {};
+        to = Math.max(host.agentClock, settleCandidate(), world.settleAt ?? host.agentClock);
+      }
       if (!held && at >= to) {
         break;
       }
-      if (layout && !(host.flowDue != null && host.flowDue <= at)) {
+      if (timed && !(host.flowDue != null && host.flowDue <= at)) {
         stops++;
       } else {
         steps++;

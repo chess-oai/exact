@@ -37,6 +37,7 @@ impl Parser {
                     "a second `@media {canonical}` in {owner}: write its rows in one block"
                 ),
                 span,
+                related: Vec::new(),
             });
         }
         if matches!(self.peek_kind(), TokenKind::Punct("{")) {
@@ -68,8 +69,7 @@ impl Parser {
                 message: format!(
                     "`@media {canonical}` needs its style rows indented under it: `flex-direction=\"row\"`"
                 ),
-                span,
-            });
+                span, related: Vec::new() });
         }
         for a in declared {
             let name = media_attr(&canonical, &a.name);
@@ -81,6 +81,7 @@ impl Parser {
                         a.name
                     ),
                     span: a.span,
+                    related: Vec::new(),
                 });
             }
             attrs.push(Attr { name, ..a });
@@ -133,6 +134,7 @@ impl Parser {
                 id: "syntax-media",
                 message: "`@media` width bounds are contradictory and can never match".into(),
                 span: start,
+                related: Vec::new(),
             });
         }
         Ok(q)
@@ -198,15 +200,13 @@ impl Parser {
                         return Err(SyntaxError {
                             id: "syntax-media",
                             message: "`@media (prefers-color-scheme: ...)` is not supported: use `light-dark(light, dark)` or `theme` tokens instead".into(),
-                            span: name_span,
-                        });
+                            span: name_span, related: Vec::new() });
                     }
                     "prefers-contrast" => {
                         return Err(SyntaxError {
                             id: "syntax-media",
                             message: "`@media (prefers-contrast: ...)` is not supported: write `when contrast=more:` on tokens in `app.forma`, or read `exactViewport().preferences.contrast` for behavior".into(),
-                            span: name_span,
-                        });
+                            span: name_span, related: Vec::new() });
                     }
                     "prefers-reduced-motion" | "prefers-reduced-transparency" => {
                         return Err(SyntaxError {
@@ -214,8 +214,7 @@ impl Parser {
                             message: format!(
                                 "`@media ({name}: ...)` is not supported: read `exactViewport()` for preference-driven behavior"
                             ),
-                            span: name_span,
-                        });
+                            span: name_span, related: Vec::new() });
                     }
                     _ => {
                         return Err(SyntaxError {
@@ -223,8 +222,7 @@ impl Parser {
                             message: format!(
                                 "`{name}` is not a supported `@media` feature: `@media` supports viewport width only (`min-width`, `max-width`, `width`)"
                             ),
-                            span: name_span,
-                        });
+                            span: name_span, related: Vec::new() });
                     }
                 }
             }
@@ -328,6 +326,7 @@ impl Parser {
                 id: "syntax-media",
                 message: "`@media` width thresholds must be non-negative `px` lengths".into(),
                 span: tok.span,
+                related: Vec::new(),
             });
         }
         match self.peek_kind() {

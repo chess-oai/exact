@@ -39,7 +39,7 @@ component AncestorsScreen
           Readout(label="CSS tops: owner, parent, navigation, tab", value=`${pt(frameOf(owner).height)} ${pt(frameOf(parent).height)} ${pt(frameOf(navigation).height)} ${pt(frameOf(tab).height)}`, expected=(native ? `${pt(topOfNumber(chain, 1))} ${pt(topOfNumber(chain, 2))} ${pt(cssTop(chain, "navigation"))} ${pt(cssTop(chain, "tab"))}` : "1 1 1 1"), ok=(native ? near(frameOf(owner).height, topOfNumber(chain, 1)) and near(frameOf(parent).height, topOfNumber(chain, 2)) and near(frameOf(navigation).height, cssTop(chain, "navigation")) and near(frameOf(tab).height, cssTop(chain, "tab")) : true), testId="sa-anc-kinds")
           Readout(label="CSS tops: split, the first and second entries", value=`${pt(frameOf(split).height)} ${pt(frameOf(first).height)} ${pt(frameOf(second).height)}`, expected=(native ? `1, unavailable; ${pt(topOfNumber(chain, 1))} ${pt(topOfNumber(chain, 2))}` : "1 1 1"), ok=(native ? near(frameOf(split).height, 1) and near(frameOf(first).height, topOfNumber(chain, 1)) and near(frameOf(second).height, topOfNumber(chain, 2)) : true), testId="sa-anc-numbers")
           Readout(label="CSS tops: window, root, presenter", value=`${pt(frameOf(window).height)} ${pt(frameOf(root).height)} ${pt(frameOf(presenter).height)}`, expected=(native ? `${pt(cssTop(chain, "window"))} ${pt(cssTop(chain, "root"))} 1, unavailable in a stack` : "1 1 1"), ok=(native ? near(frameOf(window).height, cssTop(chain, "window")) and near(frameOf(root).height, cssTop(chain, "root")) and near(frameOf(presenter).height, 1) : true), testId="sa-anc-relations")
-          button command="show-modal" commandfor="sa-anc-sheet" testId="sa-anc-open"
+          button command="show-modal" commandfor=`sa-anc-sheet-${routeKey}` buttonStyle="tinted" align-self="flex-start" testId="sa-anc-open"
             text "Read them from a sheet"
           row gap=2 align-items="flex-start" aria-hidden=true
             column id="sa-anc-owner" width=4 height="var(--exact-owner-safe-area-inset-top, 1px)" testId="sa-anc-owner"
@@ -52,10 +52,10 @@ component AncestorsScreen
             column id="sa-anc-window" width=4 height="var(--exact-window-safe-area-inset-top, 1px)" testId="sa-anc-window"
             column id="sa-anc-root" width=4 height="var(--exact-root-safe-area-inset-top, 1px)" testId="sa-anc-root"
             column id="sa-anc-presenter" width=4 height="var(--exact-presenter-safe-area-inset-top, 1px)" testId="sa-anc-presenter"
-      dialog id="sa-anc-sheet" testId="sa-anc-sheet"
+      dialog id=`sa-anc-sheet-${routeKey}` testId="sa-anc-sheet"
         header
           text "From a sheet" role="heading" aria-level=2
-          button command="close" commandfor="sa-anc-sheet" testId="sa-anc-done"
+          button command="close" commandfor=`sa-anc-sheet-${routeKey}` testId="sa-anc-done"
             text "Done"
         SheetChain()
 

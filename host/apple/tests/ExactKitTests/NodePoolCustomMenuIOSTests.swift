@@ -1096,7 +1096,7 @@ extension NodePoolIOSTests {
             XCTAssertTrue(menu20 === alert10, "row 20's menu reuses row 10's alert NodeView")
             XCTAssertFalse(opened, "retargeted press must not present a confirmation over row 20's role=menu")
             XCTAssertNil(p.menus.confirmation, "no confirmation alert may be presented over row 20's menu")
-            XCTAssertTrue(p.menus.agentOpen["shared-pop"]?.popover === menu20, "row 20's showPopover menu stays open")
+            XCTAssertTrue(p.menus.agentOpen[menu20.id]?.popover === menu20, "row 20's showPopover menu stays open")
         }
 
         // #2: Focus button 11 in an untouched custom-menu row, open a dialog sheet, replace row 10
@@ -1200,7 +1200,7 @@ extension NodePoolIOSTests {
             XCTAssertEqual(p.pool.takes, 1)
             XCTAssertTrue(row20 === row10, "row 20 reused row 10's NodeView")
             XCTAssertTrue(p.menus.isOpen(detailsPop), "Details popover still opens")
-            XCTAssertNil(p.menus.agentOpen["details-pop"]?.source, "Details popover must not anchor to replacement row 20")
+            XCTAssertNil(p.menus.agentOpen[detailsPop.id]?.source, "Details popover must not anchor to replacement row 20")
             XCTAssertTrue(p.menus.observation()?["source"] is NSNull, "Details observation must not report row 20 as source")
 
             // Positive control: when row 20 stays live, choosing Details anchors to row 20.
@@ -1216,7 +1216,7 @@ extension NodePoolIOSTests {
             detailsAction20.performWithSender(nil, target: nil)
             waitForMainQueue()
             XCTAssertTrue(p.menus.isOpen(detailsPop))
-            XCTAssertEqual(p.menus.agentOpen["details-pop"]?.source, 20, "Details anchors to live opener when row was not replaced")
+            XCTAssertEqual(p.menus.agentOpen[detailsPop.id]?.source, 20, "Details anchors to live opener when row was not replaced")
         }
     }
 

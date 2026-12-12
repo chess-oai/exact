@@ -687,3 +687,153 @@ component App
     }
   }, {}, {}, 'js');
 }, 120000);
+
+chromeTest('a followed scroll document follows sibling growth and yields to scrollBy(x, y)', async () => {
+  const source = `routes nav
+  home "/" render=build activate=idle
+
+component App
+  state siblingTaller = false
+  action growMore
+    siblingTaller = true
+  action scrollUp
+    scrollBy(0, -200)
+  action toEnd
+    scrollBy(0, 99999)
+  view
+    column
+      scroll document height=100 scrollFollowEnd=true testId="feed"
+        column height=1210
+          text "feed"
+      box testId="sibling" height=(siblingTaller ? 440 : 0)
+      button "More" testId="more" position="fixed" top=0 left=0 press=growMore
+      button "Up" testId="up" position="fixed" top=0 left=80 press=scrollUp
+      button "End" testId="end" position="fixed" top=0 left=160 press=toEnd
+`;
+  await renderedPages(source, async (_, _html, dist) => {
+    const server = await serve(dist), browser = await suiteBrowser();
+    try {
+      const page = await browser.newPage({ viewport: { width: 400, height: 600 } });
+      const settle = () => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const scroll = () => page.evaluate(() => ({
+        y: Math.round(window.scrollY),
+        max: Math.round(document.scrollingElement.scrollHeight - document.scrollingElement.clientHeight),
+      }));
+
+      await page.goto(server.url.href);
+      await page.waitForFunction(() => globalThis.exact?.ready === true, null, { timeout: 10000 });
+      await settle();
+      expect(await scroll()).toEqual({ y: 610, max: 610 });
+
+      // Sibling outside the marked scroller grows asynchronously (no commit): ResizeObserver keeps the page at its end.
+      await page.evaluate(() => { document.querySelector('[data-testid="sibling"]').style.height = '240px'; });
+      await settle();
+      expect(await scroll()).toEqual({ y: 850, max: 850 });
+
+      // scrollBy(0, -200) yields the followed document so later sibling growth stays put.
+      await page.getByTestId('up').evaluate(button => button.click());
+      await settle();
+      expect(await scroll()).toEqual({ y: 650, max: 850 });
+      await page.getByTestId('more').evaluate(button => button.click());
+      await settle();
+      expect(await scroll()).toEqual({ y: 650, max: 1050 });
+
+      // scrollBy(0, 99999) returns to the end so further sibling growth is followed again.
+      await page.getByTestId('end').evaluate(button => button.click());
+      await settle();
+      expect(await scroll()).toEqual({ y: 1050, max: 1050 });
+      await page.evaluate(() => { document.querySelector('[data-testid="sibling"]').style.height = '640px'; });
+      await settle();
+      expect(await scroll()).toEqual({ y: 1250, max: 1250 });
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  }, {}, {}, 'js');
+}, 120000);
+
+// QUEUE.md: a content-box route padded for a fixed bar must count its vertical padding and borders once
+// while the document scrolls, rather than adding them on top of `min-height: 100%`.
+chromeTest('a padded content-box route counts its padding and border once while the document scrolls', async () => {
+  const source = `routes nav
+  home "/" render=build activate=idle
+    tall "/tall" render=build activate=idle
+    boxed "/boxed" render=build activate=idle
+
+component App
+  state pageMode = true
+
+  action openTall
+    nav = push(nav, path("tall"))
+
+  action openBoxed
+    nav = push(nav, path("boxed"))
+
+  action toggleMode
+    pageMode = not pageMode
+
+  action follow(url: string)
+    nav = go(nav, url)
+
+  view
+    main navigationKey=\`\${top(nav).id}\` navigationBack="back" navigate=follow width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=\`\${e.id}\` testId="home-route" position="absolute" inset=0 padding-top=57 padding-bottom=13 border-top="3px solid #000" min-height=120 display="flex" flex-direction="column"
+            scroll document=pageMode flex=1 min-height=0 testId="home-scroll"
+              button "Tall" press=openTall testId="open-tall"
+              button "Boxed" press=openBoxed testId="open-boxed"
+              button "Toggle" press=toggleMode testId="toggle"
+              column height=120
+        if e.name == "tall"
+          column navigationKey=\`\${e.id}\` testId="tall-route" position="absolute" inset=0 padding-top=57 display="flex" flex-direction="column"
+            scroll document flex=1 min-height=0 testId="tall-scroll"
+              column height=1200
+        if e.name == "boxed"
+          column navigationKey=\`\${e.id}\` testId="boxed-route" position="absolute" inset=0 box-sizing="border-box" padding-top=57 display="flex" flex-direction="column"
+            scroll document flex=1 min-height=0 testId="boxed-scroll"
+              column height=120
+`;
+  await renderedPages(source, async (_, _html, dist) => {
+    const server = await serve(dist), browser = await suiteBrowser();
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 600 } });
+      const metrics = () => page.evaluate(() => {
+        const home = document.querySelector('[data-testid="home-route"]');
+        return {
+          scrollH: Math.round(document.scrollingElement.scrollHeight),
+          clientH: Math.round(document.scrollingElement.clientHeight),
+          homeMin: home?.style.getPropertyValue('min-height') ?? null,
+          homeComputedMin: home ? getComputedStyle(home).minHeight : null,
+          boxedMin: document.querySelector('[data-testid="boxed-route"]')?.style.getPropertyValue('min-height') ?? null,
+        };
+      });
+      await page.goto(server.url.href);
+      await page.waitForFunction(() => globalThis.exact?.ready === true, null, { timeout: 10000 });
+      expect(await metrics()).toMatchObject({ scrollH: 600, clientH: 600, homeMin: 'calc(100% - 73px)' });
+
+      // Toggling document=false removes the frame adjustment and restores the authored min-height.
+      await page.click('[data-testid="toggle"]');
+      await page.waitForFunction(() => !document.documentElement.hasAttribute('data-scrolldocument'), null, { timeout: 5000 });
+      expect(await metrics()).toMatchObject({ homeMin: '', homeComputedMin: '120px' });
+      await page.click('[data-testid="toggle"]');
+      await page.waitForFunction(() => document.documentElement.hasAttribute('data-scrolldocument'), null, { timeout: 5000 });
+      expect(await metrics()).toMatchObject({ scrollH: 600, clientH: 600, homeMin: 'calc(100% - 73px)' });
+
+      // A tall content-box route still expands past the viewport (padding + content).
+      await page.click('[data-testid="open-tall"]');
+      await page.waitForFunction(() => location.pathname === '/tall', null, { timeout: 5000 });
+      expect((await metrics()).scrollH).toBe(1257);
+
+      // A border-box route leaves inline min-height untouched and has 0 overflow.
+      await page.goBack();
+      await page.waitForFunction(() => location.pathname === '/', null, { timeout: 5000 });
+      await page.click('[data-testid="open-boxed"]');
+      await page.waitForFunction(() => location.pathname === '/boxed', null, { timeout: 5000 });
+      expect(await metrics()).toMatchObject({ scrollH: 600, clientH: 600, boxedMin: '' });
+    } finally {
+      await browser.close();
+      await server.stop();
+    }
+  }, {}, {}, 'js');
+}, 120000);

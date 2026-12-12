@@ -320,11 +320,13 @@ dependencies = [
  "exact-color",
  "exact-forma",
  "exact-kernel",
+ "exact-markdown",
  "exact-motion",
  "exact-num",
  "exact-plan",
  "exact-runner",
  "exact-svg-file",
+ "exact-woff2",
  "icu_locale",
  "serde_json",
  "sha2",
@@ -646,6 +648,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "url",
 ]
 
 [[package]]
@@ -835,6 +838,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "exact-markdown"
+version = "0.1.0"
+
+[[package]]
 name = "exact-meshopt"
 version = "0.1.0"
 
@@ -947,6 +954,13 @@ dependencies = [
  "ureq-proto",
  "utf8-zero",
  "webpki-roots",
+]
+
+[[package]]
+name = "exact-woff2"
+version = "0.1.0"
+dependencies = [
+ "brotli-decompressor",
 ]
 
 [[package]]

@@ -6,7 +6,7 @@ use crate::{
     modules::same,
     CompileError, Manifest,
 };
-use contract_syntax::{Attr, Binding, Expr, File, Node, ShapeDecl, Span, TypeExpr};
+use contract_syntax::{scope, Attr, Binding, Expr, File, Node, ShapeDecl, Span, TypeExpr};
 use exact_plan::Plan;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -62,6 +62,23 @@ pub fn compile_entries(
     app: &Path,
     manifest: &Manifest,
 ) -> Result<BTreeMap<String, Entry>, Vec<CompileError>> {
+    compile_entries_loaded(app, manifest, None)
+}
+
+/// Whether `manifest` declares any widget, live activity, or watch entry.
+pub(crate) fn has_entries(manifest: &Manifest) -> bool {
+    !manifest.widgets().unwrap_or_default().is_empty()
+        || !manifest.live_activities().unwrap_or_default().is_empty()
+        || manifest.watch().ok().flatten().is_some()
+}
+
+/// Compile every entry, reusing an already-loaded `(File, Sources)` for
+/// `app.contract` when supplied so the app's source graph is loaded once.
+pub(crate) fn compile_entries_loaded(
+    app: &Path,
+    manifest: &Manifest,
+    loaded: Option<(File, Vec<std::path::PathBuf>)>,
+) -> Result<BTreeMap<String, Entry>, Vec<CompileError>> {
     let widgets = manifest
         .widgets()
         .map_err(|m| refusal("snapshot-manifest", m, Span::default()))?;
@@ -79,8 +96,25 @@ pub fn compile_entries(
         .map_err(|e| refusal("snapshot-app", e.to_string(), Span::default()))?;
     let app = app.as_path();
     let path = app.join("app.contract");
-    let src = crate::read_source(&path)?;
-    let (file, sources) = crate::sources::load(&path, &src, app)?;
+    let (file, resolve_paths): (File, Vec<std::path::PathBuf>) = match loaded {
+        Some((file, paths)) => (file, paths),
+        None => {
+            let src = crate::read_source(&path)?;
+            let (file, sources) = crate::sources::load(&path, &src, app)?;
+            (file, sources.paths().to_vec())
+        }
+    };
+    let resolve_error = |mut e: CompileError| {
+        if let Some(p) = resolve_paths.get(e.span.source_id as usize) {
+            e.file.get_or_insert_with(|| p.as_path().into());
+        }
+        for related in e.related.iter_mut() {
+            if let Some(p) = resolve_paths.get(related.span.source_id as usize) {
+                related.file = Some(p.clone());
+            }
+        }
+        e
+    };
     let apply_header = |plan: &mut Plan| {
         crate::reach::apply_manifest_header(manifest, plan)
             .map_err(|(_, m)| vec![refusal("snapshot-manifest", m, Span::default())])
@@ -99,7 +133,7 @@ pub fn compile_entries(
                     },
                 );
             }
-            Err(all) => errors.extend(all.into_iter().map(|e| sources.resolve(e))),
+            Err(all) => errors.extend(all.into_iter().map(resolve_error)),
         }
     }
     for activity in activities {
@@ -114,7 +148,7 @@ pub fn compile_entries(
                     },
                 );
             }
-            Err(all) => errors.extend(all.into_iter().map(|e| sources.resolve(e))),
+            Err(all) => errors.extend(all.into_iter().map(resolve_error)),
         }
     }
     if let Some(watch) = watch {
@@ -559,6 +593,7 @@ pub(super) fn compile_file(
         errors.extend(refused);
     }
     let mut families = Vec::new();
+    let mut has_external_refs = !file.modules.is_empty();
     let mut font_attrs = |attrs: &[Attr]| {
         for a in attrs.iter().filter(|a| a.name == "font-family") {
             literal_fonts(&a.value, &mut families);
@@ -566,7 +601,10 @@ pub(super) fn compile_file(
     };
     for c in &file.components {
         Node::walk(&c.view).for_each(|n| {
-            if let Node::Element { attrs, .. } = n {
+            if let Node::Element { tag, attrs, .. } = n {
+                if matches!(tag.as_str(), "image" | "video" | "audio" | "canvas" | "svg") {
+                    has_external_refs = true;
+                }
                 font_attrs(attrs);
             }
         });
@@ -604,7 +642,7 @@ pub(super) fn compile_file(
     }
     let functions = std::mem::take(&mut file.fns);
     loop {
-        let calls = contract_syntax::scope::calls(&mut file);
+        let calls = scope::collect(&mut file).called;
         let before = file.fns.len();
         for f in &functions {
             if calls.contains(&f.name) && !file.fns.iter().any(|used| used.name == f.name) {
@@ -617,8 +655,9 @@ pub(super) fn compile_file(
     }
     let shapes = std::mem::take(&mut file.shapes);
     loop {
-        let mut used = contract_syntax::scope::type_names(&mut file);
-        used.extend(contract_syntax::scope::calls(&mut file));
+        let names = scope::collect(&mut file);
+        let mut used = names.typed;
+        used.extend(names.called);
         used.insert(widget.props.to_string());
         let before = file.shapes.len();
         for s in &shapes {
@@ -630,7 +669,7 @@ pub(super) fn compile_file(
             break;
         }
     }
-    if contract_syntax::scope::calls(&mut file).contains("path") {
+    if scope::collect(&mut file).called.contains("path") {
         if routes.as_ref().is_some_and(|r| r.slot == slot_name) {
             return Err(vec![refusal("snapshot-props-name", format!("rename the `{slot_name}` router; the snapshot reader reserves that binding for entry data"), routes.as_ref().unwrap().span)]);
         }
@@ -725,8 +764,7 @@ pub(super) fn compile_file(
         Some(app) => crate::strings::load(app, &app.join("app.contract"))?,
         None => None,
     };
-    let (plan, _) =
-        crate::compile_file_output(&file, app, strings, false, contract_lower::Profile::Web)?;
+    let plan = compile_entry_plan_cached(&file, app, strings, has_external_refs)?;
     let props = plan
         .slots
         .iter()
@@ -912,6 +950,69 @@ fn literal_fonts(e: &Expr, fonts: &mut Vec<(String, Span)>) {
     }
 }
 
+const MAX_ENTRY_PLANS: usize = 64;
+
+#[derive(PartialEq)]
+struct EntryPlanKey {
+    app: Option<std::path::PathBuf>,
+    file: File,
+    strings: Option<Arc<contract_types::strings::Strings>>,
+}
+
+fn entry_plan_key(
+    file: &File,
+    app: Option<&Path>,
+    strings: &Option<Arc<contract_types::strings::Strings>>,
+) -> EntryPlanKey {
+    let mut key_file = file.clone();
+    key_file.names.names.clear();
+    key_file.names.sources.clear();
+    key_file.names.view_ranges.clear();
+    EntryPlanKey {
+        app: app.map(Path::to_path_buf),
+        file: key_file,
+        strings: strings.clone(),
+    }
+}
+
+fn compile_entry_plan_cached(
+    file: &File,
+    app: Option<&Path>,
+    strings: Option<Arc<contract_types::strings::Strings>>,
+    has_external_refs: bool,
+) -> Result<Plan, Vec<CompileError>> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(EntryPlanKey, Plan)>>> = OnceLock::new();
+
+    if crate::sources::parse_cache::disabled() || has_external_refs {
+        return crate::compile_file_output(file, app, strings, false, contract_lower::Profile::Web)
+            .map(|(plan, _)| plan);
+    }
+
+    let key = entry_plan_key(file, app, &strings);
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            let entry = guard.remove(pos);
+            let plan = entry.1.clone();
+            guard.push(entry);
+            return Ok(plan);
+        }
+    }
+
+    let (plan, _) =
+        crate::compile_file_output(file, app, strings, false, contract_lower::Profile::Web)?;
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            guard.remove(pos);
+        } else if guard.len() >= MAX_ENTRY_PLANS {
+            guard.remove(0);
+        }
+        guard.push((key, plan.clone()));
+    }
+    Ok(plan)
+}
+
 #[cfg(test)]
 mod tests {
     fn viewport(fields: &str, shapes: &str) -> Result<exact_plan::Plan, Vec<crate::CompileError>> {
@@ -1064,5 +1165,28 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn entry_plan_cache_reuses_unchanged_widget_and_invalidates_on_widget_edit() {
+        let widget = crate::snapshot::tests::widget();
+        let make = |app_label: &str, widget_label: &str| {
+            format!(
+                "shape {}\n  title: string\ncomponent App\n  view\n    text \"{app_label}\"\ncomponent {}\n  props\n    title: string\n  view\n    column gap=8\n      text \"{widget_label}\"\n      text title\n",
+                widget.props, widget.component
+            )
+        };
+        let p1 = crate::snapshot::compile(&make("App v1", "Header A"), &widget)
+            .expect("v1")
+            .encode();
+        let p2 = crate::snapshot::compile(&make("App v2", "Header A"), &widget)
+            .expect("v2")
+            .encode();
+        assert_eq!(p1, p2, "unrelated App edit must preserve widget plan bytes");
+
+        let p3 = crate::snapshot::compile(&make("App v2", "Header B"), &widget)
+            .expect("v3")
+            .encode();
+        assert_ne!(p2, p3, "widget edit must invalidate cached widget plan");
     }
 }

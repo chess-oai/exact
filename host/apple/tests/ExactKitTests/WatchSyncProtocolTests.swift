@@ -583,9 +583,12 @@ final class WatchSyncProtocolTests: XCTestCase {
                 let hasCur1 = mIdx.map { scoped1[$0] != nil } ?? false
                 let hasCur2 = mIdx.map { scoped2.contains($0) } ?? false
                 var dIdx = defaultsId
-                if let marker = fileMarker, let retained = oldBinaryRetained, retained.tag == legacy, retained.id != defaultsId,
-                   !WatchKeyMachine.explicitlyRetired(marker, staged: stagedState, hasKey2: hasCur2),
-                   !marker.history.contains(Self.uuids[retained.id]),
+                let currentRetired = fileMarker.map {
+                    WatchKeyMachine.explicitlyRetired($0, staged: stagedState, hasKey2: hasCur2)
+                } ?? false
+                if (fileMarker != nil || defaultsId != nil), !currentRetired,
+                   let retained = oldBinaryRetained, retained.tag == legacy, retained.id != defaultsId,
+                   fileMarker?.history.contains(Self.uuids[retained.id]) != true,
                    !WatchKeyMachine.stagedRetires(stagedState, installation: Self.uuids[retained.id],
                        hasKey2: retained.id == mIdx && hasCur2) {
                     dIdx = retained.id

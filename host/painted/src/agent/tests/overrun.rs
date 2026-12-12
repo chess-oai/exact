@@ -42,3 +42,75 @@ fn settle_waits_for_each_reask() {
     assert!(reply.contains("\"clock\":1250"), "{reply}");
     assert_eq!(value(&p), Some(Value::Number(2.)), "{reply}");
 }
+
+#[test]
+fn settle_rechecks_motion_at_timed_commit_instead_of_seeking_past_removal() {
+    // A view fades over 200 ms while `after(100)` removes it (#3242).
+    // `clock settle` must recheck motion at 100 ms and stop there rather than
+    // seeking past the removed view's original 200 ms end.
+    let plan = contract::compile(
+        r#"component App
+  state active = false
+  state keep = false
+  state shown = true
+  state ticks = 0
+  task drop when active
+    after(100, hide)
+  action startDrop
+    active = true
+    keep = false
+  action startKeep
+    active = true
+    keep = true
+  action hide
+    ticks = ticks + 1
+    if not keep
+      shown = false
+  view
+    column
+      button "Drop" press=startDrop testId="drop"
+      button "Keep" press=startKeep testId="keep"
+      if shown
+        view width=40 height=40 opacity=(active ? 0 : 1) transition="opacity 200ms linear" testId="fader"
+"#,
+    )
+    .unwrap();
+    let boot = || {
+        let (mut p, err) = Presenter::boot_with(
+            &plan.encode(),
+            (),
+            (300.0, 300.0),
+            1.0,
+            std::path::PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(err.is_none(), "{err:?}");
+        let _ = p.frame();
+        p
+    };
+    let tap = |p: &mut Presenter<()>, tid: &str| {
+        let key = p.host().kernel().find_by_test_id(tid)[0];
+        let id = p.host().kernel().node_by_key(key).unwrap().id;
+        let r = handle(p, &format!(r#"{{"op":"tap","id":{id}}}"#));
+        assert!(!r.contains("\"error\""), "tap {tid}: {r}");
+    };
+
+    // Removing the transitioning view at 100 ms settles at 100 ms.
+    let mut removed = boot();
+    tap(&mut removed, "drop");
+    let reply = handle(&mut removed, r#"{"op":"clock","settle":true}"#);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["settled"], true, "{reply}");
+    assert_eq!(parsed["clock"], 100.0, "{reply}");
+    assert!(removed.host().kernel().find_by_test_id("fader").is_empty());
+
+    // When the 100 ms timer keeps the view, the 200 ms transition finishes at 200 ms.
+    let mut kept = boot();
+    tap(&mut kept, "keep");
+    let reply = handle(&mut kept, r#"{"op":"clock","settle":true}"#);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["settled"], true, "{reply}");
+    assert_eq!(parsed["clock"], 200.0, "{reply}");
+    assert_eq!(kept.host().kernel().find_by_test_id("fader").len(), 1);
+}

@@ -9,7 +9,8 @@ import XCTest
 /// clicks; an `overflow` ancestor, or the button's own, clips it.
 final class HitSlopMacTests: XCTestCase {
     private var window: NSWindow!
-    override func tearDown() { window?.close(); window = nil }
+    private var session: ExactSession?
+    override func tearDown() { window?.close(); window = nil; session = nil }
 
     private let slop: [String: Any] = ["hit_slop_top": 10, "hit_slop_right": 10, "hit_slop_bottom": 10, "hit_slop_left": 10]
 
@@ -145,6 +146,122 @@ final class HitSlopMacTests: XCTestCase {
         slopped.layoutSubtreeIfNeeded()
         XCTAssertEqual(slopped.rowBezelRect, plain.rowBezelRect)
         XCTAssertEqual(click(slopped, NSPoint(x: 145, y: 22)), [6], "a row that clips its overflow cuts its bezel's hit at its edge")
+    }
+
+    func testInlineHitSlopTakesClicksHoverAndLinksAndStacksInTreeOrder() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "hit-slop-mac")
+        self.session = session
+        let p = session.presenter
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 260),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        clicksArriveAsInTheKeyWindow()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 4, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "text", "style": ["font_size": 20.0, "line_height": 2.0, "white_space": "pre"]],
+            ["op": "children", "id": 4, "ids": [2]],
+            ["op": "children", "id": 1, "ids": [4]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 420.0, "h": 260.0],
+            ["op": "frame", "id": 4, "x": 60.0, "y": 40.0, "w": 260.0, "h": 80.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 260.0, "h": 80.0],
+            ["op": "paragraph", "id": 2, "runs": [
+                ["id": 10, "parent": 2, "paint": true, "props": ["text": "Slop"], "handlers": ["press", "hover"],
+                 "style": ["font_size": 20.0, "line_height": 2.0, "hit_slop_top": 12.0, "hit_slop_right": 18.0, "hit_slop_bottom": 5.0, "hit_slop_left": 14.0]],
+                ["id": 11, "parent": 2, "paint": true, "props": ["text": "PlainWord"], "handlers": ["press"],
+                 "style": ["font_size": 20.0, "line_height": 2.0]],
+                ["id": 12, "parent": 2, "paint": true, "props": ["text": "\n"], "style": ["font_size": 20.0, "line_height": 2.0]],
+                ["id": 13, "parent": 2, "paint": true, "props": ["text": "First"], "handlers": ["press"],
+                 "style": ["font_size": 20.0, "line_height": 2.0, "hit_slop_top": 5.0, "hit_slop_right": 18.0]],
+                ["id": 14, "parent": 2, "paint": true, "props": ["text": "Link", "href": "https://example.test/link"],
+                 "style": ["font_size": 20.0, "line_height": 2.0, "hit_slop_top": 5.0, "hit_slop_left": 18.0]],
+            ]],
+        ]))
+        window.orderFrontRegardless()
+        let para = try XCTUnwrap(p.views[2])
+        let slopRect = try XCTUnwrap(para.inlineRects(try XCTUnwrap(p.inlineText(10))).first)
+        let plainRect = try XCTUnwrap(para.inlineRects(try XCTUnwrap(p.inlineText(11))).first)
+        let firstRect = try XCTUnwrap(para.inlineRects(try XCTUnwrap(p.inlineText(13))).first)
+        let linkRect = try XCTUnwrap(para.inlineRects(try XCTUnwrap(p.inlineText(14))).first)
+
+        var pressed: [UInt32] = []
+        p.onPress = { pressed.append($0) }
+        func click(_ local: NSPoint) -> [UInt32] {
+            func event(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: para.convert(local, to: nil), modifierFlags: [],
+                                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                   context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+            }
+            pressed = []
+            NSApp.sendEvent(event(.leftMouseDown))
+            NSApp.sendEvent(event(.leftMouseUp))
+            return pressed
+        }
+
+        // Left slop extends outside the paragraph's bounds and still receives clicks via AppKit `slopHit`.
+        let outsideLeft = NSPoint(x: slopRect.minX - 8, y: slopRect.midY)
+        XCTAssertFalse(para.bounds.contains(outsideLeft))
+        XCTAssertTrue(window.contentView?.hitTest(para.convert(outsideLeft, to: nil)) === para)
+        XCTAssertEqual(click(outsideLeft), [10], "click in inline slop outside paragraph bounds presses run")
+        XCTAssertEqual(para.inlineTarget(at: outsideLeft, handler: "hover")?.id, 10)
+        // Inter-line gap above First / below Slop.
+        XCTAssertEqual(click(NSPoint(x: slopRect.midX, y: slopRect.maxY + 3)), [10])
+        XCTAssertEqual(click(NSPoint(x: firstRect.midX, y: firstRect.minY - 3)), [13])
+        XCTAssertNil(para.inlineTarget(at: NSPoint(x: slopRect.midX, y: (slopRect.maxY + firstRect.minY) * 0.5)))
+        // Stacking: slopped run in front of plain sibling; later slopped link in front of earlier slopped run.
+        XCTAssertEqual(click(NSPoint(x: plainRect.minX + 4, y: plainRect.midY)), [10])
+        XCTAssertEqual(click(NSPoint(x: plainRect.maxX - 12, y: plainRect.midY)), [11])
+        XCTAssertEqual(para.inlineLink(at: NSPoint(x: firstRect.maxX - 4, y: firstRect.midY)), "https://example.test/link",
+                       "later slopped link stacks in front of earlier slopped run")
+        XCTAssertEqual(para.inlineLink(at: NSPoint(x: linkRect.midX, y: linkRect.minY - 3)), "https://example.test/link")
+        // Paragraph overflow clips inline slop outside its own box.
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["font_size": 20.0, "line_height": 2.0, "white_space": "pre", "overflow_x": "hidden", "overflow_y": "hidden"]]]))
+        XCTAssertFalse(window.contentView?.hitTest(para.convert(outsideLeft, to: nil)) === para)
+        XCTAssertNil(para.inlineTarget(at: outsideLeft))
+    }
+
+    func testInlineHitSlopNestedChildAndPointerEvents() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "hit-slop-mac-nested")
+        self.session = session
+        let p = session.presenter
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 260),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = p.viewport
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "text", "style": ["font_size": 20.0, "line_height": 2.0, "pointer_events": "none"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 420.0, "h": 260.0],
+            ["op": "frame", "id": 2, "x": 40.0, "y": 40.0, "w": 240.0, "h": 80.0],
+            ["op": "paragraph", "id": 2, "runs": [
+                ["id": 10, "parent": 2, "paint": false, "props": [:], "handlers": ["press"],
+                 "style": ["font_size": 20.0, "pointer_events": "auto", "hit_slop_top": 12.0, "hit_slop_bottom": 12.0]],
+                ["id": 11, "parent": 10, "paint": true, "props": ["text": "Child"], "handlers": ["press"],
+                 "style": ["font_size": 20.0, "pointer_events": "auto"]],
+                ["id": 12, "parent": 2, "paint": true, "props": ["text": " Plain"], "handlers": ["press"],
+                 "style": ["font_size": 20.0, "pointer_events": "none", "hit_slop_top": 12.0]],
+            ]],
+        ]))
+        window.orderFrontRegardless()
+        let para = try XCTUnwrap(p.views[2])
+        let childRect = try XCTUnwrap(para.inlineRects(try XCTUnwrap(p.inlineText(11))).first)
+        let plainRect = try XCTUnwrap(para.inlineRects(try XCTUnwrap(p.inlineText(12))).first)
+        XCTAssertEqual(para.inlineTarget(at: NSPoint(x: childRect.midX, y: childRect.midY), handler: "press")?.id, 11,
+                       "plain child inside slopped ancestor wins on its own glyphs")
+        let outerSlop = NSPoint(x: childRect.midX, y: childRect.minY - 6)
+        XCTAssertEqual(para.inlineTarget(at: outerSlop, handler: "press")?.id, 10)
+        XCTAssertTrue(window.contentView?.hitTest(para.convert(outerSlop, to: nil)) === para,
+                      "pointer-events: auto inline slop takes hit inside pointer-events: none paragraph")
+        let plainPoint = NSPoint(x: plainRect.midX, y: plainRect.midY)
+        XCTAssertNil(para.inlineTarget(at: plainPoint))
+        XCTAssertFalse(window.contentView?.hitTest(para.convert(plainPoint, to: nil)) === para,
+                       "pointer-events: none run passes through")
     }
 }
 #endif

@@ -14,7 +14,7 @@ import {
   normalizeMavenRepoUrl,
   RESERVED_MAVEN_GROUPS,
 } from './android-maven.mjs';
-import { androidJavaEnv, mavenGraph } from './agent-android.mjs';
+import { androidJavaEnv, gradleWrapper, mavenGraph } from './agent-android.mjs';
 import { readManifest } from './app.mjs';
 
 const ROOT = resolve(import.meta.dir, '..');
@@ -179,9 +179,9 @@ const gradleTest = javaEnv ? test : test.skip;
 
 gradleTest('host/android/settings.gradle.kts validates -PmavenRepositories and registers scoped HTTPS repos', () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-gradle-repos-'));
-  const gradlew = resolve(ANDROID, process.platform === 'win32' ? 'gradlew.bat' : 'gradlew');
+  const [gradleCmd, ...gradlePrefix] = gradleWrapper(process.platform, javaEnv, ANDROID);
   const runSettings = extraArgs =>
-    spawnSync(gradlew, ['--no-daemon', '--no-watch-fs', 'help', '--project-cache-dir', resolve(dir, 'cache'), ...extraArgs], {
+    spawnSync(gradleCmd, [...gradlePrefix, '--no-daemon', '--no-watch-fs', 'help', '--project-cache-dir', resolve(dir, 'cache'), ...extraArgs], {
       cwd: ANDROID,
       env: { ...javaEnv },
       encoding: 'utf8',
@@ -411,6 +411,10 @@ test('androidDependencyNotice checks every watched file kind, eligibility guard,
       mkdirSync(resolve(badHome, '.config/git'), { recursive: true });
       writeFileSync(resolve(badHome, '.gitconfig'), '[core]\n\tabbrev = 3\n[diff]\n\texternal = /bin/false\n');
       writeFileSync(resolve(badHome, '.config/git/ignore'), '*.kts\n*.toml\n*.json\n*.mjs\n*.txt\ngradle.properties\n');
+      const otherRepo = resolve(parent, 'other-repo');
+      mkdirSync(otherRepo, { recursive: true });
+      runFixtureGit(otherRepo, gitEnv, 'init', '-q');
+      runFixtureGit(otherRepo, gitEnv, 'commit', '--allow-empty', '-qm', 'other');
       const disabledConfig = process.platform === 'win32' ? resolve(parent, '.git-home/disabled.gitconfig') : '/dev/null';
       if (process.platform === 'win32') writeFileSync(disabledConfig, '');
       const probeScript = `import { androidDependencyNotice } from ${JSON.stringify(import.meta.resolve('./android-maven.mjs'))};
@@ -422,6 +426,7 @@ test('androidDependencyNotice checks every watched file kind, eligibility guard,
           { GIT_ICASE_PATHSPECS: '1' },
           { GIT_DIFF_OPTS: '-w', GIT_EXTERNAL_DIFF: '/bin/false' },
           { GIT_DIFF_OPTS: '--quiet' },
+          { GIT_DIR: resolve(otherRepo, '.git'), GIT_WORK_TREE: otherRepo, GIT_COMMON_DIR: resolve(otherRepo, '.git'), GIT_OBJECT_DIRECTORY: resolve(otherRepo, '.git/objects') },
           { HOME: badHome, USERPROFILE: badHome, XDG_CONFIG_HOME: resolve(badHome, '.config'), GIT_CONFIG_GLOBAL: disabledConfig },
         ]) {
           const probe = spawnSync(process.execPath, ['-e', probeScript], {

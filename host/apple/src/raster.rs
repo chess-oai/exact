@@ -28,7 +28,6 @@ pub struct RasterDemand {
     pub stride: u64,
     pub scratch_bytes: u64,
     pub rank: u32,
-    pub reveal: u32,
 }
 
 /// A reserved decode and its preallocation charge. Zero permit means no work.
@@ -54,7 +53,6 @@ pub struct RasterReady {
     pub lease: u64,
     pub payload: u64,
     pub request: u64,
-    pub sequence: u64,
 }
 
 /// Existing agent-state diagnostics; encoded bytes and platform RSS are separate.
@@ -81,7 +79,6 @@ pub struct RasterStats {
     pub process_running: u64,
     pub last_refusal: u64,
     pub waiting_budget: u64,
-    pub session_sequence: u64,
 }
 
 struct NativePayload {
@@ -180,8 +177,7 @@ pub fn session_retire_generation(id: u64, generation: u64) {
 }
 
 /// 0 reset, 1 pause, 2 resume, 3 shutdown, 4 trim, 5 wake,
-/// 6 set process decode concurrency (`id` is the running limit, clamped to `1..=MAX_RUNNING_DECODES`),
-/// 7 notify waiting presenter on this session, 8 detach all reveal interests in this session.
+/// 6 set process decode concurrency (`id` is the running limit, clamped to `1..=MAX_RUNNING_DECODES`).
 pub fn session_control(id: u64, op: u32) {
     if op == 6 {
         Gate::process().set_running_limit(usize::try_from(id).unwrap_or(usize::MAX));
@@ -195,11 +191,6 @@ pub fn session_control(id: u64, op: u32) {
         3 => core.shutdown(),
         4 => core.trim(),
         5 => return core.wake(),
-        7 => return core.notify_session(),
-        8 => {
-            let _ = core.detach_all_reveals();
-            return;
-        }
         _ => return,
     }
     let removed = {
@@ -260,7 +251,7 @@ pub fn request(id: u64, d: RasterDemand) -> u64 {
         },
         rank: d.rank,
     };
-    let request = match core.request_with_reveal(demand, d.reveal != 0) {
+    let request = match core.request(demand) {
         Ok(request) => request,
         Err(reason) => {
             refused(id, reason);
@@ -409,75 +400,27 @@ pub fn charge_release(id: u64) {
     drop(charge);
 }
 
-/// Take one ready interest (`request > 0`), pop the next unclaimed delivery
-/// cell (`request == 0`), or wait for a session change (`request & (1 << 63) != 0`,
-/// with bits 48..62 = `timeout_us` and bits 0..47 = observed sequence).
+/// Take one ready interest (`request > 0`), freeing its delivery cell, or
+/// the next result still holding one (`request == 0`). The pinned lease
+/// remains until the native view relinquishes it.
 pub fn take_ready(id: u64, request: u64) -> RasterReady {
-    const WAIT_FLAG: u64 = 1 << 63;
-    const SEQ_MASK: u64 = 0xFFFF_FFFF_FFFF;
-    if request & WAIT_FLAG != 0 {
+    let taken = if request == 0 {
         let Some(core) = session(id) else {
             return RasterReady::default();
         };
-        let timeout_us = (request >> 48) & 0x7FFF;
-        let seen48 = request & SEQ_MASK;
-        let sequence = core.wait_session_since_mod48(seen48, Duration::from_micros(timeout_us));
-        return RasterReady {
-            lease: 0,
-            payload: 0,
-            request: 0,
-            sequence,
-        };
-    }
-    if request == 0 {
-        let Some(core) = session(id) else {
+        core.take_next_delivery()
+            .map(|(request, _, lease)| (request, lease))
+    } else {
+        let Some((core, request)) = interest(id, request) else {
             return RasterReady::default();
         };
-        let Some((req, _view, lease)) = core.take_next_delivery() else {
-            return RasterReady {
-                lease: 0,
-                payload: 0,
-                request: 0,
-                sequence: core.session_sequence(),
-            };
-        };
-        let Some(payload) = lease.payload::<NativePayload>() else {
-            return RasterReady {
-                lease: 0,
-                payload: 0,
-                request: 0,
-                sequence: core.session_sequence(),
-            };
-        };
-        let payload = payload.handle;
-        let mut h = handles().lock().unwrap();
-        let lease_id = h.id();
-        h.leases.insert(lease_id, lease);
-        return RasterReady {
-            lease: lease_id,
-            payload,
-            request: req.get(),
-            sequence: core.session_sequence(),
-        };
-    }
-    let Some((core, req)) = interest(id, request) else {
+        core.take_ready(request).map(|lease| (request, lease))
+    };
+    let Some((request, lease)) = taken else {
         return RasterReady::default();
     };
-    let Some(lease) = core.take_ready(req) else {
-        return RasterReady {
-            lease: 0,
-            payload: 0,
-            request: 0,
-            sequence: core.session_sequence(),
-        };
-    };
     let Some(payload) = lease.payload::<NativePayload>() else {
-        return RasterReady {
-            lease: 0,
-            payload: 0,
-            request: 0,
-            sequence: core.session_sequence(),
-        };
+        return RasterReady::default();
     };
     let payload = payload.handle;
     let mut h = handles().lock().unwrap();
@@ -486,8 +429,7 @@ pub fn take_ready(id: u64, request: u64) -> RasterReady {
     RasterReady {
         lease: lease_id,
         payload,
-        request,
-        sequence: core.session_sequence(),
+        request: request.get(),
     }
 }
 
@@ -565,7 +507,6 @@ pub fn stats(id: u64) -> RasterStats {
         process_running: Gate::process().stats().running as u64,
         last_refusal: u64::from(last_refusal),
         waiting_budget,
-        session_sequence: core.session_sequence(),
     }
 }
 

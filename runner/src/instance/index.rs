@@ -3,6 +3,8 @@ use super::*;
 use exact_plan::EventKind;
 
 type SiteParent = (Option<NodesId>, Option<ArmsId>);
+type StaticStyleCache =
+    std::collections::HashMap<Vec<(u16, exact_plan::Code, bool)>, (Vec<Value>, Box<StyleProps>)>;
 
 /// Child sites shared by runners of one immutable plan; evaluated values stay local.
 #[derive(Debug)]
@@ -12,6 +14,9 @@ pub struct SiteIndex {
     pub(super) resolve_keyframes: bridge::KeyframesLink,
     /// Values may contain runner-owned references; only indexing is shared.
     pub(super) constants: RefCell<BTreeMap<u32, Value>>,
+    /// Cached static `StyleProps` patches for nodes whose style bindings are all
+    /// constant literals (keyed by `(style_id, expr_code, written)` sequence).
+    pub(super) static_styles: RefCell<StaticStyleCache>,
 }
 
 /// Per-node binding metadata, indexed by `(node, local_index)` so overlapping
@@ -264,6 +269,7 @@ impl SiteIndex {
             keyframes: bridge::keyframes(plan),
             resolve_keyframes: keyframes,
             constants: RefCell::default(),
+            static_styles: RefCell::default(),
         };
         let deps = Deps::new(plan, &index);
         let mut layered_styles = Vec::with_capacity(plan.nodes.len());
@@ -348,6 +354,7 @@ impl SiteIndex {
             keyframes: bridge::keyframes(plan),
             resolve_keyframes: keyframes,
             constants: RefCell::default(),
+            static_styles: RefCell::default(),
         }
     }
 
@@ -359,6 +366,11 @@ impl SiteIndex {
     /// What a region's row body reads outside its own item and position.
     pub fn row_dependencies(&self, region: RegionsId) -> RowDependencies {
         self.data.deps.row_dependencies(region.0 as usize)
+    }
+
+    /// Paired three-column split root and middle sites (LLP 1127 D1).
+    pub fn split_middle_sites(&self, plan: &Plan) -> super::tabs::SplitMiddleSites {
+        super::tabs::split_middle_sites(plan, &self.data.deps)
     }
 
     /// Whether `name` is a type or family token that varies by an app axis.

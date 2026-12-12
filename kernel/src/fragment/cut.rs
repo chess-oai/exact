@@ -460,7 +460,7 @@ pub(super) fn lines(
         height: AxisOffer::MaxContent,
         exclusions: &[],
     };
-    if request.paragraph.markup != crate::text::Markup::Markdown {
+    if request.paragraph.markup != crate::text::Markup::Markdown && request.atoms.kinds.is_empty() {
         measurer.lines(&stamp, &request, &mut bottoms);
     }
     // The height its lines take, or the measure's when it gives none.

@@ -92,18 +92,29 @@ final class PresentedText: TextPresentation {
     var platformControlName = NSData()
     func reset() {
         #if os(macOS)
-        readerParagraphs.removeAll()
+        if !readerParagraphs.isEmpty { readerParagraphs.removeAll() }
         #endif
         // Installing a font catalog keeps the control font registered and
         // preserves live editors' ownership, reveals and measurement stamps.
     }
     func checkpoint() -> () -> Void {
         let id = platformControlID, font = platformControlFont, name = platformControlName
+        #if os(macOS)
+        let savedReaders = readerParagraphs
+        #endif
         editorLock.lock()
         let savedEditors = editorStates
         editorLock.unlock()
         return { [self] in
             platformControlID = id; platformControlFont = font; platformControlName = name
+            #if os(macOS)
+            if !readerParagraphs.isEmpty || !savedReaders.isEmpty {
+                for reader in readerParagraphs.values where !savedReaders.values.contains(where: { $0 === reader }) {
+                    reader.discardForMeasure()
+                }
+                readerParagraphs = savedReaders
+            }
+            #endif
             editorLock.lock(); editorStates = savedEditors; editorLock.unlock()
         }
     }
@@ -119,14 +130,14 @@ final class PresentedText: TextPresentation {
         return nil
         #endif
     }
-    func markdown(_ engine: TextEngine, source: Run, lineHeightRatio: Double?, atoms: String, faces: String, rtl: Bool) -> [Run]? {
-        MarkdownLink.installed?.expand(source.text, base: source, lineHeightRatio: lineHeightRatio, color: nil, boldText: engine.boldTextSteps(source.family), atoms: MarkdownAtoms(kinds: atoms, faces: faces, rtl: rtl))
+    func markdown(_ engine: TextEngine, source: Run, lineHeightRatio: Double?, atoms: String, faces: String, rtl: Bool, plain: Bool) -> [Run]? {
+        MarkdownLink.installed?.expand(source.text, base: source, lineHeightRatio: lineHeightRatio, color: nil, boldText: engine.boldTextSteps(source.family), atoms: MarkdownAtoms(kinds: atoms, faces: faces, rtl: rtl, plain: plain))
     }
     func resolveRuns(_ engine: TextEngine, runs: [Run]) -> [Run] { MarkdownLink.installed?.atomIcons(engine, runs, node: nil) ?? runs }
-    func editorMarkdown(_ engine: TextEngine, request: ExactMeasureRequest, source: Run, atoms: String, faces: String, rtl: Bool, width: CGFloat?) -> [Run]? {
+    func editorMarkdown(_ engine: TextEngine, request: ExactMeasureRequest, source: Run, atoms: String, faces: String, rtl: Bool, plain: Bool, width: CGFloat?) -> [Run]? {
         let ui = engine.painter ?? engine
         let reveal = (ui.presentation as? PresentedText)?.editorRevealAndStamp(request)
-        return MarkdownLink.installed?.editorRuns(source.text, base: source, atoms: MarkdownAtoms(kinds: atoms, faces: faces, rtl: rtl), width: width, reveal: reveal) { engine.font($0) }
+        return MarkdownLink.installed?.editorRuns(source.text, base: source, atoms: MarkdownAtoms(kinds: atoms, faces: faces, rtl: rtl, plain: plain), width: width, reveal: reveal) { engine.font($0) }
     }
     func attributes(_ r: Run, color: [Double], scale: CGFloat, attributes a: inout [NSAttributedString.Key: Any]) {
         a[.foregroundColor] = r.color.map(TextEngine.color) ?? TextEngine.color(color)
@@ -380,8 +391,8 @@ extension TextEngine {
             TextLinePaint.draw(line, at: origin, in: ctx, pass: pass)
         }
         if let dirty {
-            // A background's block padding and custom decorations can paint past
-            // the line's ink (`Run.backgroundAbove`, `Run.decorationReach`).
+            // A background's block padding, custom decorations and text shadows
+            // can paint past the line's ink (`Run.backgroundAbove`, `Run.decorationReach`).
             var above: CGFloat = 0, below: CGFloat = 0
             for run in spec.runs {
                 if run.background != nil || run.border != nil || !run.outerBackgrounds.isEmpty {
@@ -393,6 +404,17 @@ extension TextEngine {
                     above = max(above, reach.above)
                     below = max(below, reach.below)
                 }
+            }
+            if pass.paintsGlyphs {
+                var shadowUp: CGFloat = 0, shadowDown: CGFloat = 0
+                for s in spec.runs.map(\.shadow) + [shadow] {
+                    guard let s, TextEngine.isVisibleShadow(s) else { continue }
+                    let spread = s[2] * 1.5 + 1
+                    shadowUp = max(shadowUp, spread - s[1])
+                    shadowDown = max(shadowDown, spread + s[1])
+                }
+                above += shadowUp
+                below += shadowDown
             }
             p.inkBounds().forEachLine(from: dirty.minY - bounds.minY - below,
                                      through: dirty.maxY - bounds.minY + above, paint)

@@ -2,7 +2,7 @@
 //! @ref LLP 1149.001 M2b — a step's held value needs no display callbacks.
 
 use super::{Animation, Direction, ListValue, Phase};
-use crate::{ClipValue, Easing, Property, StepPosition, Value};
+use crate::{ClipValue, Easing, Property, StepPosition, TransformValue, Value};
 
 impl Animation {
     /// Next local time at which this property needs sampling. `Some(t)` means
@@ -41,6 +41,14 @@ impl Animation {
         let track = self
             .keyframes
             .list_track(underlying, &self.easing, ListValue::as_clip);
+        self.next_change_on_track(t, &track, |a, b| *a == *b)
+    }
+
+    /// [`Self::next_change`] for a 2D `transform` keyframe animation.
+    pub fn next_change_transform(&self, t: f64, underlying: &TransformValue) -> Option<f64> {
+        let track = self
+            .keyframes
+            .list_track(underlying, &self.easing, ListValue::as_transform);
         self.next_change_on_track(t, &track, |a, b| *a == *b)
     }
 

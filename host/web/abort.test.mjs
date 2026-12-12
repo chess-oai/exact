@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { runTests } from '../../scripts/agent-test.mjs';
 import { abortServer, TESTS, within } from '../../scripts/abort-fixture.mjs';
@@ -7,6 +7,7 @@ import { chromium, suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { need } from '../../scripts/coverage.mjs';
 import { hostFixtureFile } from './tests/glue-fixture.mjs';
 import { modulePrelude } from '../web-js/glue.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 const chromeTest = need('chrome', chromium().unavailable);
 

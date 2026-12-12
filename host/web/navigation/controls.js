@@ -25,8 +25,9 @@ export function settleValue(el, acted = false) {
 // What `type <id> <value>` sets rather than types into (D9): the valued controls, a checkbox (or `switch`), which a
 // value turns on or off, and a radio, which `true` checks (x2apps survey #2).
 export const typedControl = (el) => valuedControl(el) || isInput(el) && (el.type === "checkbox" || el.type === "radio");
-// A text field (x2apps codeedit #2): an input that is no control, or a textarea that is not the Markdown editor; its `input` and `change` carry its selection, and its `select` is HTML's. A `sourceField` adds the Markdown editor, whose `input`, `selectionchange` and `beforeinput` carry its source selection (LLP 1045 D6) and whose `select` is its own.
-export const textField = (el) => isTextArea(el) ? el.getAttribute("markup") !== "markdown" : isInput(el) && !typedControl(el) && el.type !== "file", sourceField = (el) => !!el?.exactMarkup || isTextArea(el) || textField(el);
+// A browser text field's `select` is HTML's. The editor supplies its own `select`
+// for a textarea with Markdown or atoms. Both are source fields (LLP 1045 D6).
+export const textField = (el) => isTextArea(el) ? el.getAttribute("markup") !== "markdown" && el.getAttribute("data-atoms") === null : isInput(el) && !typedControl(el) && el.type !== "file", sourceField = (el) => !!el?.exactMarkup || isTextArea(el) || textField(el);
 export const editMenu = (target) => {
   const f = target.closest("input,textarea,[contenteditable]");
   return !!f && (!isInput(f) || textField(f));
@@ -88,7 +89,7 @@ export function setFieldSelection(el, args, log) {
   }
   if (el.matches("[data-exact-text], [data-exact-text] *")) {
     const size = textSource(el).length, clamp = (n) => Math.min(size, Number(n) >>> 0), b = clamp(end), a = Math.min(clamp(start), b);
-    const [an, ao] = textPosition(el, a), [bn, bo] = textPosition(el, b);
+    const [an, ao] = textPosition(el, a), [bn, bo] = a === b ? [an, ao] : textPosition(el, b, true);
     getSelection().setBaseAndExtent(...direction === "backward" ? [
       bn,
       bo,
@@ -161,7 +162,9 @@ export function controlEvent(el, kind, on, dispatch) {
   }
   if (kind === "change") {
     return on("change", () => {
-      dispatch(textField(el) ? 41 : 1, (textField(el) ? fieldSelection(el) : "") + el.value);
+      const field = textField(el) || el.exactMarkup?.plainAtoms ||
+        isTextArea(el) && el.hasAttribute("data-atoms") && el.getAttribute("markup") !== "markdown";
+      dispatch(field ? 41 : 1, (field ? fieldSelection(el) : "") + el.value);
       settleValue(el, true);
     });
   }
@@ -187,7 +190,10 @@ export function controlEvent(el, kind, on, dispatch) {
 // the field's hold on the app's values where the app ended a composition the browser may compose on.
 export function compositionSession(e, { has, live, deliver, release }) {
   const compInput = ev => /composition/i.test(ev.inputType ?? "");
-  const active = () => e.ownerDocument?.activeElement === e;
+  const target = () => e._exactEditor ?? e;
+  const active = () => e.ownerDocument?.activeElement === target();
+  const isLocked = x => !!(x.disabled || x.readOnly || x.hasAttribute?.("disabled") || x.hasAttribute?.("readonly"));
+  const locked = () => isLocked(e) || (target() !== e && isLocked(target()));
   const afterInput = ev => { if (s.pending && compInput(ev)) { s.text = e.value; if (!/^delete/i.test(ev.inputType)) flush(); } };
   const clear = () => { s.pending = false; clearTimeout(s.timer); e.removeEventListener("input", afterInput); };
   const flush = () => { if (s.pending) { clear(); deliver("compositionend", s.text); } };
@@ -205,12 +211,12 @@ export function compositionSession(e, { has, live, deliver, release }) {
     const b = s.blurs, focused = active();
     close();
     s.pre = s.shut = false;
-    if (!live() || s.blurs !== b || (focused && !active()) || e.disabled || e.readOnly || (!has("compositionstart") && !has("compositionend"))) return;
+    if (!live() || s.blurs !== b || (focused && !active()) || locked() || (!has("compositionstart") && !has("compositionend"))) return;
     s.open = true;
     deliver("compositionstart", e.value);
     // A start whose handler took the field's editing ends as it begins. One whose handler took the focus ended as it
     // left, and the browser composes on, here if the handler gave the focus back.
-    if (e.readOnly || e.disabled) close();
+    if (locked()) close();
     if (!s.open) {
       s.shut = true;
       release();
@@ -258,4 +264,66 @@ export function suppressPointerClick(id) {
     window.addEventListener("click", click, true);
   }
   cancelledClick = id;
+}
+
+// Mouse and pen pointer capture for held pointer contacts (LLP 1005 §3, #2778):
+// capture on the pressed element (skipping form controls/editors whose native
+// drag or popup owns its pointer, such as WebKit's range slider thumb) so drags
+// continue past the browser window edge and across iframes. If the captured
+// element leaves the DOM mid-drag, transfer capture to the innermost surviving
+// holder. On lift, suppress the browser's capture-retargeted click whenever an
+// uncaptured release at that viewport point would not have clicked an
+// interactive control under the pressed element.
+const NON_CAPTURE = "input,textarea,select,[contenteditable]";
+const INTERACTIVE = 'button,a[href],input,select,textarea,summary,label,[data-exact-on~="press"]';
+
+export function capturePointer(ev) {
+  if (ev.pointerType === "touch" || ev.pointerId === undefined || ev.exactPointerCap !== undefined) return;
+  const cap = ev.target instanceof Element ? ev.target : ev.target?.parentElement;
+  if (!cap?.setPointerCapture || cap.closest?.(NON_CAPTURE)) return;
+  try {
+    cap.setPointerCapture(ev.pointerId);
+    ev.exactPointerCap = cap;
+  } catch {}
+}
+
+export function recapturePointer(ev, start, holder) {
+  const cap = start.exactPointerCap;
+  if (!cap || cap.isConnected || !holder?.isConnected || !holder.setPointerCapture) return;
+  try {
+    holder.setPointerCapture(ev.pointerId);
+    start.exactPointerCap = holder;
+  } catch {}
+}
+
+export function holdsPointerCapture(start, id) {
+  return !start.exactPan && Boolean(start.exactPointerCap?.hasPointerCapture?.(id));
+}
+
+export function releaseCapturedPointer(start, id) {
+  const cap = !start.exactPan && start.exactPointerCap;
+  if (cap?.hasPointerCapture?.(id)) try { cap.releasePointerCapture(id); } catch {}
+}
+
+export function reconcileCapturedClick(ev, start) {
+  if (ev.exactPointerClickChecked || ev.button !== 0 || start.exactPan) return;
+  ev.exactPointerClickChecked = true;
+  const cap = start.exactPointerCap;
+  if (!cap?.hasPointerCapture?.(ev.pointerId)) return;
+  const root = cap.getRootNode?.();
+  const hit = (root?.elementFromPoint ? root : document).elementFromPoint?.(ev.clientX, ev.clientY);
+  if (!hit || hit.localName === "iframe") return suppressPointerClick(ev.pointerId);
+  const down = start.target instanceof Element ? start.target : cap;
+  if (!down.isConnected) return suppressPointerClick(ev.pointerId);
+  if (cap === down && down.contains(hit)) return;
+  let common = down.parentElement;
+  while (common && !common.contains(hit)) common = common.parentElement;
+  if (!common || common === document.documentElement || common === document.body || common.id === "exact-root") {
+    return suppressPointerClick(ev.pointerId);
+  }
+  for (let n = down; n && n !== common; n = n.parentElement) {
+    if (n.matches?.(INTERACTIVE) || n.exactHandlers?.includes?.("press")) {
+      return suppressPointerClick(ev.pointerId);
+    }
+  }
 }

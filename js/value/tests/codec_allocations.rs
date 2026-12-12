@@ -151,3 +151,12 @@ fn feed_decode_and_encode_stay_within_allocation_ceilings() {
         "reply_from_json_text allocation regression: {reply_allocs:?}"
     );
 }
+
+#[test]
+fn short_lists_do_not_reserve_for_later_lists() {
+    let (feed, _, page) = feed_fixture(1);
+    let shape = Shape::List(Box::new(feed));
+    let text = format!("[{}]", vec![page; 512].join(","));
+    let (_, used) = measured(|| from_json_text(&text, &shape).unwrap());
+    assert!(used.bytes < 512 * 1024, "{used:?}");
+}

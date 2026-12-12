@@ -170,7 +170,20 @@ async function encodingStreams() {
   const badTes = new TextEncoderStream();
   const badTesRead = settles(badTes.readable.getReader().read());
   const badTesWrite = [await settles(badTes.writable.getWriter().write(Symbol('x') as never)), await badTesRead];
-  return { meta, decoded: decoded.join(''), fatalResult, badWrite, encChunks, badTesWrite };
+  // Aborting writable or cancelling readable on TextDecoderStream / TextEncoderStream settles cleanly.
+  const abortTds = new TextDecoderStream();
+  const abortTdsRead = settles(abortTds.readable.getReader().read());
+  const abortTdsRes = [await settles(abortTds.writable.abort(new RangeError('stop'))), await abortTdsRead];
+  const cancelTds = new TextDecoderStream();
+  const cancelTdsWrite = settles(cancelTds.writable.getWriter().write(new Uint8Array([65])));
+  const cancelTdsRes = [await settles(cancelTds.readable.cancel(new RangeError('gone'))), await cancelTdsWrite];
+  const abortTes = new TextEncoderStream();
+  const abortTesRead = settles(abortTes.readable.getReader().read());
+  const abortTesRes = [await settles(abortTes.writable.abort(new RangeError('stop'))), await abortTesRead];
+  const cancelTes = new TextEncoderStream();
+  const cancelTesWrite = settles(cancelTes.writable.getWriter().write('a'));
+  const cancelTesRes = [await settles(cancelTes.readable.cancel(new RangeError('gone'))), await cancelTesWrite];
+  return { meta, decoded: decoded.join(''), fatalResult, badWrite, encChunks, badTesWrite, abortTdsRes, cancelTdsRes, abortTesRes, cancelTesRes };
 }
 
 async function responseBodies() {

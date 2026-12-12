@@ -10,6 +10,7 @@ import { open } from './agent.mjs';
 import { serveBuildTree } from '../host/web/serve.mjs';
 import { fileURLToPath } from 'node:url';
 import { engineTests, notApplicable } from './coverage.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 const engineTest = await engineTests(['chromium']);
 const linuxHostTest = notApplicable(['darwin', 'linux'].includes(process.platform) ? null : 'headless Linux host runs on macOS and Linux');
@@ -949,3 +950,23 @@ test "bare badge hints dotted form"
     expect(`${pwFail}\n${slotsFail}`).not.toContain('hunter2');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }, 180_000);
+
+test('resolveStatePath addresses bracketed non-identifier and reserved record keys (#3527)', async () => {
+  const { readStatePath } = await import('./agent-test-state.mjs');
+  const reply = {
+    failed: { 'fetch("a.b")': 'offline', 'fetch("x == y")': { code: 503 } },
+    extensions: { 'item-2': { bound: true }, 'language-model': { bound: false } },
+    meta: { in: 1, true: false, '': 0 },
+    slots: {}, derives: {}, resources: {},
+  };
+  expect(readStatePath(reply, '.failed["fetch(\\"a.b\\")"]')).toEqual({ value: 'offline' });
+  expect(readStatePath(reply, '.failed["fetch(\\"x == y\\")"].code')).toEqual({ value: 503 });
+  expect(readStatePath(reply, '.extensions["item-2"].bound')).toEqual({ value: true });
+  expect(readStatePath(reply, '.extensions.language-model.bound')).toEqual({ value: false });
+  expect(readStatePath(reply, '.meta.in')).toEqual({ value: 1 });
+  expect(readStatePath(reply, '.meta.true')).toEqual({ value: false });
+  expect(readStatePath(reply, '.meta[""]')).toEqual({ value: 0 });
+  expect(readStatePath(reply, '.failed["fetch(\\"x == y\\")"].missing')).toEqual({
+    message: 'state.failed["fetch(\\"x == y\\")"] has no field "missing" (its fields: code)',
+  });
+});

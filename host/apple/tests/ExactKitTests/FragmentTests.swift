@@ -480,12 +480,17 @@ final class FragmentTests: XCTestCase {
         p.scrollToFragment([7, "east", 1])
         let east = try XCTUnwrap(p.views[4]).convert(try XCTUnwrap(p.views[4]).bounds, to: scroll)
         XCTAssertTrue(scroll.bounds.contains(east), "the fragment reveals a target past the hidden axis: \(east) in \(scroll.bounds)")
-        let start = scroll.contentOffset
         let velocity = CGPoint(x: -2, y: -1)
         XCTAssertFalse(scroll.admitsPan(velocity: velocity, translation: .zero, start: scroll.bounds.origin))
-        var rest = CGPoint(x: start.x - 300, y: start.y - 200)
-        route.scrollViewWillEndDragging(scroll, withVelocity: velocity, targetContentOffset: &rest)
-        XCTAssertEqual(rest, CGPoint(x: start.x, y: start.y - 200))
+        // A lift leaves UIKit's rest as UIKit proposed it, sideways too: `bounds` keeps the hidden axis through the
+        // coast. In a debug build the route hears it, to check the page's range.
+        #if DEBUG
+        XCTAssertTrue(scroll.delegate?.responds(to: #selector(UIScrollViewDelegate.scrollViewWillEndDragging(_:withVelocity:targetContentOffset:))) == true)
+        #endif
+        let proposed = CGPoint(x: scroll.contentOffset.x - 300, y: scroll.contentOffset.y - 200)
+        var rest = proposed
+        scroll.delegate?.scrollViewWillEndDragging?(scroll, withVelocity: velocity, targetContentOffset: &rest)
+        XCTAssertEqual(rest, proposed)
 
         // The route's content root clears the chrome over the page's top, which the kernel says (`ownerCleared`, LLP 1123
         // D3) and the page aligns its targets below
@@ -510,4 +515,52 @@ final class FragmentTests: XCTestCase {
         XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 0.5, "the page's status-bar scroll ends alignment")
     }
     #endif
+
+    /// @ref LLP 1153 D5.1 — a horizontal list with `scroll-start="end"` scrolls to its inline end (LTR right, RTL left)
+    /// when its route arrives without a fragment.
+    func testAHorizontalEndListStartsAtItsEndOnArrival() throws {
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
+        let session = ExactApp.shared.makeSession(label: "fragment-horizontal-end")
+        self.session = session
+        let p = session.presenter
+        p.viewport.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "props": ["navigationKey": "5"], "style": ["display": "flex", "flex_direction": "column"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["scrollStart": "end"],
+             "style": ["display": "flex", "flex_direction": "row", "overflow_x": "auto", "overflow_y": "hidden"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["scrollStart": "end"],
+             "style": ["display": "flex", "flex_direction": "row", "direction": "rtl", "overflow_x": "auto", "overflow_y": "hidden"]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 240.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 320.0, "h": 100.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 100.0, "w": 320.0, "h": 100.0],
+            ["op": "content", "id": 2, "x": 0.0, "y": 0.0, "w": 1200.0, "h": 100.0],
+            ["op": "content", "id": 3, "x": -880.0, "y": 0.0, "w": 1200.0, "h": 100.0],
+        ]))
+        let ltr = try XCTUnwrap(p.views[2]), rtl = try XCTUnwrap(p.views[3])
+        #if os(macOS)
+        let ltrSv = try XCTUnwrap(ltr.scroll), rtlSv = try XCTUnwrap(rtl.scroll)
+        ltrSv.contentView.scroll(to: NSPoint(x: 200, y: 0)); ltrSv.reflectScrolledClipView(ltrSv.contentView)
+        rtlSv.contentView.scroll(to: NSPoint(x: 500, y: 0)); rtlSv.reflectScrolledClipView(rtlSv.contentView)
+        #else
+        let ltrSv = try XCTUnwrap(ltr.scrollView), rtlSv = try XCTUnwrap(rtl.scrollView)
+        ltrSv.setContentOffset(CGPoint(x: 200, y: 0), animated: false)
+        rtlSv.setContentOffset(CGPoint(x: 500, y: 0), animated: false)
+        #endif
+
+        p.armFragment(1)
+        p.scrollToFragment([5, "", 1])
+        waitForMainQueue("horizontal arrival")
+
+        #if os(macOS)
+        XCTAssertEqual(ltrSv.contentView.bounds.minX, ltrSv.scrollRange.maxX, accuracy: 1, "LTR row list arrives at its right end")
+        XCTAssertEqual(rtlSv.contentView.bounds.minX, rtlSv.scrollRange.minX, accuracy: 1, "RTL row list arrives at its left end")
+        #else
+        XCTAssertEqual(ltrSv.contentOffset.x, ltrSv.contentSize.width - ltrSv.bounds.width, accuracy: 1, "LTR row list arrives at its right end")
+        XCTAssertEqual(rtlSv.contentOffset.x, -rtlSv.adjustedContentInset.left, accuracy: 1, "RTL row list arrives at its left end")
+        #endif
+    }
 }

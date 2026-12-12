@@ -7,6 +7,41 @@ use contract_syntax::Span;
 use std::path::Path;
 
 impl Loader<'_> {
+    /// Entry point for [`super::load_partial_with`]: run the loader and, on a
+    /// post-parse loader refusal, still check `data-*` words against `manifest_dir`.
+    pub(super) fn run_partial(
+        path: &Path,
+        src: &str,
+        app_root: &Path,
+        manifest_dir: Option<&Path>,
+        refused: &mut super::Refused,
+        visit: Option<super::ViewVisitor<'_>>,
+        frame: Option<&Path>,
+    ) -> Result<(contract_syntax::File, super::Sources), Vec<CompileError>> {
+        #[cfg(test)]
+        super::LOADS.with(|loads| loads.set(loads.get() + 1));
+        let root_key = path.canonicalize().unwrap_or_else(|_| {
+            path.file_name()
+                .map(|name| app_root.join(name))
+                .unwrap_or_else(|| app_root.to_path_buf())
+        });
+        let mut loader = Loader::new(app_root, path, path.to_path_buf(), src, &root_key);
+        loader.view_ranges = visit.is_some();
+        let loaded = loader.load_all(path, src, root_key, visit, frame);
+        if loaded.is_err() {
+            if let Some(dir) = manifest_dir.filter(|_| !loader.refused.whole) {
+                crate::native::check_undeclared_data(
+                    loader.units.iter().map(|u| &u.file),
+                    dir,
+                    &loader.sources,
+                    &mut loader.refused.data_words,
+                );
+            }
+        }
+        *refused = std::mem::take(&mut loader.refused);
+        loaded.map(|file| (file, loader.sources))
+    }
+
     /// Load the app first so a frame importing its root gets the same declarations
     /// and source identities as the app. Each entry has its own import stack.
     pub(super) fn load_entries(
@@ -26,18 +61,26 @@ impl Loader<'_> {
         let key = frame
             .canonicalize()
             .map_err(|e| refused(format!("{}: {e}", frame.display())))?;
+        let owner = if key.starts_with(self.app_root) {
+            Some(self.app_root)
+        } else {
+            self.root
+                .real
+                .as_deref()
+                .filter(|real| key.starts_with(real))
+        };
         if key.extension().is_none_or(|ext| ext != "contract")
             || key == root
-            || !key.starts_with(self.app_root)
-            || key
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| *dir != self.app_root)
-                .any(|dir| {
-                    dir.ends_with("node_modules")
-                        || dir.join("app.json").is_file()
-                        || dir.join("package.json").is_file()
-                })
+            || owner.is_none_or(|owner| {
+                key.ancestors()
+                    .skip(1)
+                    .take_while(|dir| *dir != owner)
+                    .any(|dir| {
+                        dir.ends_with("node_modules")
+                            || dir.join("app.json").is_file()
+                            || dir.join("package.json").is_file()
+                    })
+            })
         {
             return Err(refused(
                 "a frame must be a separate Contract file owned by the app".into(),
@@ -106,23 +149,27 @@ impl Loader<'_> {
         if let Some(&used) = self.cache.get(&key) {
             return Ok(used);
         }
-        let used_src = match resolved.builtin {
-            Some(text) => text.to_owned(),
-            None => contract_text(&key)
-                .map_or_else(|| std::fs::read_to_string(&key), Ok)
-                .map_err(|e| {
+        let (used_src, used_digest): (std::sync::Arc<str>, String) = match resolved.builtin {
+            Some(text) => (std::sync::Arc::from(text), digest(text)),
+            None => match contract_text(&key) {
+                Some(text) => {
+                    let sha = digest(&text);
+                    (std::sync::Arc::from(text), sha)
+                }
+                None => super::parse_cache::read_with_digest(&key).map_err(|e| {
                     vec![name_error(
                         "contract-use-unreadable",
                         format!("{described}: {}: {e}", key.display()),
                         span,
                     )]
                 })?,
+            },
         };
         let used = self.sources.paths.len();
         self.sources.paths.push(key.clone());
         self.sources.origins.push(resolved.origin.clone());
-        self.sources.digests.push(digest(&used_src));
-        self.sources.texts.push(used_src.as_str().into());
+        self.sources.digests.push(used_digest);
+        self.sources.texts.push(std::sync::Arc::clone(&used_src));
         self.active.push(key.clone());
         if key.file_name().is_some_and(|f| f == "exact.json") {
             // A package's module declaration (LLP 1133.001), whose
@@ -176,19 +223,25 @@ impl Loader<'_> {
 /// The SHA-256 of a source's text, hex.
 pub(super) fn digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = Sha256::digest(text.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
 }
 
 #[cfg(test)]
 impl super::Sources {
     pub(crate) fn empty() -> Self {
         Self {
+            real_dir: None,
             frame_components: None,
             paths: Vec::new(),
             origins: Vec::new(),
+            entry_real_dir: None,
             imports: Vec::new(),
             packages: Vec::new(),
             consulted: Vec::new(),

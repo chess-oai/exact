@@ -380,11 +380,15 @@ component Named
         .find(|tag| tag.contains(r#"data-testid="visit-3""#))
         .expect("visit-3 in boot HTML");
     assert!(
-        visit1_tag.contains("inert"),
-        "earlier duplicate visit 1 must be inert in SSR: <{visit1_tag}"
+        visit1_tag.contains("inert")
+            && visit1_tag.contains("visibility:hidden")
+            && visit1_tag.contains("data-exact-route-hidden"),
+        "earlier duplicate visit 1 must be inert and route-hidden in SSR: <{visit1_tag}"
     );
     assert!(
-        !visit3_tag.contains("inert") && !visit3_tag.contains("visibility:hidden"),
+        !visit3_tag.contains("inert")
+            && !visit3_tag.contains("visibility:hidden")
+            && !visit3_tag.contains("data-exact-route-hidden"),
         "selected duplicate visit 3 must be active and visible in SSR: <{visit3_tag}"
     );
     let named_batch: serde_json::Value = serde_json::from_str(&named_first).unwrap();
@@ -642,4 +646,66 @@ ROWS40"##
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn server_rendered_transparent_bar_marks_route_and_header() {
+    let source = r#"routes nav
+  tab home "/"
+    gap "/gap"
+    own "/own"
+    site "/site"
+
+component App
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        column navigationKey=`${e.id}` navigationBar="transparent" testId=`route-${e.name}`
+          header testId=`header-${e.name}` appearance=(e.name == "own" ? "none" : "auto") margin-bottom=(e.name == "gap" ? 16 : none)
+            text e.name role="heading" aria-level=1
+            if e.name == "site"
+              nav aria-label="Site"
+                link href=path("home")
+                  text "Home"
+          column height=600
+            text "Body"
+"#;
+    let bytes = contract::compile(source).unwrap().encode();
+    exact_web::link(exact_web_capabilities::ALL);
+    let tag_for = |launch: &str, test_id: &str| {
+        let (host, _) = exact_web::Host::boot(&bytes, Empty, Default::default(), launch).unwrap();
+        let doc = host.document().unwrap().root;
+        let at = doc.find(&format!("data-testid=\"{test_id}\"")).unwrap();
+        let start = doc[..at].rfind('<').unwrap();
+        doc[start..at + doc[at..].find('>').unwrap() + 1].to_owned()
+    };
+    let home_route = tag_for("/", "route-home");
+    let home_header = tag_for("/", "header-home");
+    assert!(
+        home_route.contains("data-exact-bar-route=\"ssr\""),
+        "{home_route}"
+    );
+    assert!(
+        home_header.contains("data-exact-clear=\"ssr\""),
+        "{home_header}"
+    );
+
+    let gap_route = tag_for("/gap", "route-gap");
+    let gap_header = tag_for("/gap", "header-gap");
+    assert!(
+        gap_route.contains("data-exact-bar-route")
+            && !gap_route.contains("data-exact-bar-route=\"ssr\""),
+        "{gap_route}"
+    );
+    assert!(
+        gap_header.contains("data-exact-clear") && !gap_header.contains("data-exact-clear=\"ssr\""),
+        "{gap_header}"
+    );
+
+    for (launch, name) in [("/own", "own"), ("/site", "site")] {
+        let route = tag_for(launch, &format!("route-{name}"));
+        let header = tag_for(launch, &format!("header-{name}"));
+        assert!(!route.contains("data-exact-bar-route"), "{route}");
+        assert!(!header.contains("data-exact-clear"), "{header}");
+    }
 }

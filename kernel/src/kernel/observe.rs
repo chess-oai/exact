@@ -81,7 +81,7 @@ pub(crate) struct Observations {
     /// (D13, "The session's margins"), in the document's space.
     pub(crate) session_margins: [f32; 4],
     /// Each reader's input, what its lengths resolve against.
-    inputs: IdMap<u32, Observed>,
+    pub(super) inputs: IdMap<u32, Observed>,
     /// Each reader's last measurement: its readout.
     readouts: IdMap<u32, Readout>,
     /// The readers, boxes that ignore and parents of bars the last solve left
@@ -127,6 +127,7 @@ pub(crate) struct Observations {
     pub(super) ranges_pass: u64,
     /// Per-layout cached `scroll_extent::scroll_max` per `(slot, x)` for settled layouts, keyed
     /// by `NodeArena::last_pass` and cleared on document commits and observation invalidations.
+    #[allow(clippy::type_complexity)]
     scroll_max_cache: std::cell::RefCell<(u64, IdMap<u32, [Option<f64>; 2]>)>,
     /// The scrollers that ignore and passed a docked keyboard to their
     /// content when its readers were last measured (D7).
@@ -186,6 +187,10 @@ impl Observations {
     }
 
     /// `inputs` taken as the readers' own, as a trial solved them.
+    pub(super) fn has_readout(&self, slot: u32) -> bool {
+        self.readouts.contains_key(&slot)
+    }
+
     pub(crate) fn carry(&mut self, inputs: Vec<(u32, Observed)>) {
         self.inputs.extend(inputs);
     }
@@ -201,11 +206,11 @@ impl Observations {
         self.scroll_max_cache.get_mut().1.clear();
     }
 
-    /// `scroll_extent::scroll_max(arena, slot, x)`, floored at 0 as every host floors its content
-    /// to the scrollport, measured at most once per `(slot, x)` per settled layout and measured
-    /// again after any document commit (`clear_scroll_max`)
-    pub(super) fn scroll_max(&self, arena: &NodeArena, slot: u32, x: bool) -> f64 {
-        let pass = arena.last_pass();
+    /// `Kernel::scroll_max(slot, x)`, floored at 0 as every host floors its content to the
+    /// scrollport, measured at most once per `(slot, x)` per settled layout and measured again
+    /// after any document commit (`clear_scroll_max`).
+    pub(super) fn scroll_max(&self, kernel: &super::Kernel, slot: u32, x: bool) -> f64 {
+        let pass = kernel.arena.last_pass();
         let axis = usize::from(x);
         {
             let mut cache = self.scroll_max_cache.borrow_mut();
@@ -216,7 +221,7 @@ impl Observations {
                 return v;
             }
         }
-        let v = crate::scroll_extent::scroll_max(arena, slot, x).max(0.0);
+        let v = kernel.scroll_max(slot, x).max(0.0);
         let mut cache = self.scroll_max_cache.borrow_mut();
         if cache.0 == pass {
             cache.1.entry(slot).or_default()[axis] = Some(v);
@@ -1054,12 +1059,13 @@ impl Kernel {
             }
         }
         let container = |s: u32| scroller_container_ignored_candidates(arena, s);
-        let ranges = candidates
+        let ranges: Vec<_> = candidates
             .iter()
             .copied()
             .filter(|&s| container(s).contains(&true))
-            .map(|s| (s, crate::scroll_extent::scroll_ranges(arena, s)));
-        self.arena.observations.ranges = ranges.collect();
+            .map(|s| (s, self.scroll_ranges(s)))
+            .collect();
+        self.arena.observations.ranges = ranges.into_iter().collect();
         self.arena.observations.ranges_pass = self.arena.last_pass();
         let arena = &self.arena;
         let observations = &arena.observations;

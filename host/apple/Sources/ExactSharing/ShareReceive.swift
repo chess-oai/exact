@@ -689,8 +689,9 @@ private final class ShareSessionState {
     }
 }
 
-/// Weak-key table mapping each `ExactSession` to its own share claim state (main-thread only).
-nonisolated(unsafe) private let shareSessionStates = NSMapTable<ExactSession, ShareSessionState>.weakToStrongObjects()
+/// Weak-key table mapping each `ExactSession` to its own share claim state (main-thread only), keyed by identity: an
+/// object key would be hashed with `-hash`, which for a Swift class first asks the runtime whether it is `Hashable`.
+nonisolated(unsafe) private let shareSessionStates = NSMapTable<ExactSession, ShareSessionState>(keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
 
 extension ExactSession {
     private var shareState: ShareSessionState {
@@ -770,8 +771,8 @@ extension ExactSession {
         }
     }
 
-    /// Revokes Rust launch and file tokens when a staged delivery/landing batch was
-    /// dropped across a carried reload before reveal, retrying `held`/`busy` even
+    /// Revokes Rust launch and file tokens when a delivery or landing batch was
+    /// dropped by a carried reload before it applied, retrying `held`/`busy` even
     /// across carried generation bumps until revocation completes or the session is
     /// destroyed (since `"op": "revoke"` is keyed strictly by canonical UUID).
     private func revokeDroppedShare(_ uuid: String, onDone: @escaping () -> Void) {
@@ -798,7 +799,7 @@ extension ExactSession {
             ran = true
             onDone()
         }
-        apply(batch, barrier: true, onLanded: finish, onDropped: finish)
+        apply(batch, onLanded: finish, onDropped: finish)
     }
 
     /// Releases observers, retry timers, and held inbox locks on session destruction,
@@ -860,7 +861,7 @@ extension ExactSession {
         }
         let batch = runtime.share(String(decoding: data, as: UTF8.self), now: now())
         if !batch.held, !batch.busy {
-            apply(batch, barrier: true, onLanded: onLanded, onDropped: onDropped)
+            apply(batch, onLanded: onLanded, onDropped: onDropped)
         } else {
             onDropped?()
         }
@@ -981,7 +982,7 @@ extension ExactSession {
         guard hasAgentShare || st.pendingLand != nil else { return true }
         let batch = runtime.landShare()
         guard let claim = st.pendingLand else {
-            if !batch.held, !batch.busy { apply(batch, barrier: true) }
+            if !batch.held, !batch.busy { apply(batch) }
             return !batch.held && !batch.busy
         }
         if batch.held || batch.busy {
@@ -1008,8 +1009,8 @@ extension ExactSession {
         if batch.error != nil {
             // Keep `st.pendingLand` (and its lock) plus `Bridge.cold_share` intact so
             // a later retry lands against the original delivery without re-navigating.
-            // Wait for any visual ops in `batch` to reveal before retrying so an empty
-            // retry cannot race ahead of an earlier staged attachment batch.
+            // Retry once any visual ops in `batch` have applied, so an empty retry
+            // lands after them.
             if !batch.ops.isEmpty {
                 st.waitingForBatch = true
                 var finished = false
@@ -1020,10 +1021,10 @@ extension ExactSession {
                     cur.waitingForBatch = false
                     self.scheduleInboxRetry(cur)
                 }
-                apply(batch, barrier: true, onLanded: done, onDropped: done)
+                apply(batch, onLanded: done, onDropped: done)
             } else {
                 scheduleInboxRetry(st)
-                apply(batch, barrier: true)
+                apply(batch)
             }
             return false
         }
@@ -1034,7 +1035,7 @@ extension ExactSession {
             st.pendingLand = nil
             st.waitingForBatch = true
             var finished = false
-            apply(batch, barrier: true, onLanded: { [weak self] in
+            apply(batch, onLanded: { [weak self] in
                 guard !finished else { return }
                 finished = true
                 guard let self else { return }
@@ -1073,7 +1074,7 @@ extension ExactSession {
         case .delivered(let dir, let lockFd):
             guard let inbox = ShareInbox.main else {
                 st.releasePendingLand()
-                apply(batch, barrier: true)
+                apply(batch)
                 return true
             }
             // Only retire once the landed batch actually applies (`onLanded`); if it is
@@ -1117,7 +1118,7 @@ extension ExactSession {
                 cur.waitingForBatch = false
                 self.scheduleInboxRetry(cur)
             }
-            apply(batch, barrier: true, onLanded: onLanded, onDropped: onDropped)
+            apply(batch, onLanded: onLanded, onDropped: onDropped)
             settledSync = true
             return finished && retiredOk
         }
@@ -1221,7 +1222,7 @@ extension ExactSession {
                 close(lockFd)
                 st.waitingForBatch = true
                 var finished = false
-                apply(batch, barrier: true, onLanded: { [weak self] in
+                apply(batch, onLanded: { [weak self] in
                     guard !finished else { return }
                     finished = true
                     guard let self, self.state != .destroyed, let cur = shareSessionStates.object(forKey: self) else { return }
@@ -1240,11 +1241,11 @@ extension ExactSession {
                 if let deferred = inbox.retireOrDefer(dir, lockFd: lockFd) {
                     st.releasePendingRetire()
                     st.pendingRetire = deferred
-                    apply(batch, barrier: true)
+                    apply(batch)
                     scheduleInboxRetry(st)
                     return
                 }
-                apply(batch, barrier: true)
+                apply(batch)
                 continue
             }
             if batch.error?.hasPrefix("share: land: ") == true {
@@ -1271,7 +1272,7 @@ extension ExactSession {
                     cur.waitingForBatch = false
                     self.scheduleInboxRetry(cur)
                 }
-                apply(batch, barrier: true, onLanded: done, onDropped: done)
+                apply(batch, onLanded: done, onDropped: done)
                 return
             }
             if batch.error != nil {
@@ -1286,10 +1287,10 @@ extension ExactSession {
                         cur.waitingForBatch = false
                         self.scheduleInboxRetry(cur)
                     }
-                    apply(batch, barrier: true, onLanded: done, onDropped: done)
+                    apply(batch, onLanded: done, onDropped: done)
                     return
                 }
-                apply(batch, barrier: true)
+                apply(batch)
                 scheduleInboxRetry(st)
                 return
             }
@@ -1314,7 +1315,7 @@ extension ExactSession {
                 }
                 st.waitingForBatch = true
                 var finished = false
-                apply(batch, barrier: true, onLanded: { [weak self] in
+                apply(batch, onLanded: { [weak self] in
                     guard !finished else { return }
                     finished = true
                     guard let self, self.state != .destroyed, let cur = shareSessionStates.object(forKey: self) else { return }
@@ -1348,7 +1349,7 @@ extension ExactSession {
                 )
                 st.waitingForBatch = true
                 var finished = false
-                apply(batch, barrier: true, onLanded: { [weak self] in
+                apply(batch, onLanded: { [weak self] in
                     guard !finished else { return }
                     finished = true
                     guard let self else { return }
@@ -1391,7 +1392,7 @@ extension ExactSession {
             var finished = false
             var retiredOk = false
             var inLoop = true
-            apply(batch, barrier: true, onLanded: { [weak self] in
+            apply(batch, onLanded: { [weak self] in
                 guard !finished else { return }
                 finished = true
                 guard let self, self.state != .destroyed, let cur = shareSessionStates.object(forKey: self) else {

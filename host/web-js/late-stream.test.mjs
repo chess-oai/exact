@@ -1,8 +1,9 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { open } from '../../scripts/agent.mjs';
 import { webCompiler } from './module.mjs';
+mkdirSync(resolve(import.meta.dir, '../../target'), { recursive: true });
 
 // LLP 1016.000, amended 2026-11-12 (Follows #82): on the JS target, as natively, an answer may open its stream in a
 // later turn: after an `await` in its async function (a token fetched first) or in its own timer. One let go while it
@@ -145,7 +146,7 @@ export async function answer(name: string): Promise<any> {
   const token = await (await fetch(${JSON.stringify(http)} + '/token')).text();
   const body = name === 'upload' ? new Uint8Array(4096).fill(7) : new ReadableStream({ start(c) { c.enqueue(new Uint8Array(1)); c.close(); } });
   return fetch(${JSON.stringify(http)} + '/upload?' + token, { method: 'POST', body, exactUploadProgress: true,
-    exactStream: (e: any) => e.type === 'load' ? 'load ' + e.status + ' ' + e.data : e.type } as RequestInit);
+    exactStream: (e: any) => e.type === 'load' ? 'load ' + e.status + ' ' + e.data : e.type });
 }
 `);
     const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', 'late-upload', '--out', resolve(dir, 'dist'), '--render', 'none'], {

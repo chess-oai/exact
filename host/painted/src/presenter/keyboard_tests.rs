@@ -400,3 +400,169 @@ fn a_root_that_only_hears_keys_takes_no_focus() {
         assert_eq!(walk(&mut p, &["Tab"]), ["root"], "{root}");
     }
 }
+
+/// Two commits in one advance that write a field's binding away and back must
+/// replace typed text, matching the web build's per-commit `value` write.
+#[test]
+fn two_commits_in_one_advance_writing_value_away_and_back_replace_typed_text() {
+    let mut p = boot(
+        r#"component App
+  state v = "start"
+  state phase = 0
+  action arm
+    phase = 1
+  action step1
+    v = "other"
+    phase = 2
+  action step2
+    v = "start"
+    phase = 0
+  task first when phase == 1
+    after(10, step1)
+  task second when phase == 2
+    after(10, step2)
+  view
+    column width=400 height=600
+      input type="text" value=v testId="f" width=200 height=32
+      button "Arm" press=arm testId="arm" height=40
+"#,
+    );
+    p.frame();
+    let f = id(&p, "f");
+    let arm = id(&p, "arm");
+    p.type_text(f, "draft").unwrap();
+    assert_eq!(p.field_text(f), "draft");
+    assert!(p.host.dispatch_at(arm, Event::Press, 0.).is_none());
+    assert!(p.after_commit().is_none());
+    // One advance runs both tasks: "start" -> "other" -> "start".
+    let (_, err) = p.clock(50.);
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(p.bound_text(f), "start");
+    assert_eq!(
+        p.field_text(f),
+        "start",
+        "intermediate binding change must replace typed text even when value returns"
+    );
+}
+
+/// A binding change that does not change what a text input shows (`"1\n2"` -> `"12"`)
+/// advances the watched baseline so a subsequent `type="number"` change keeps the draft,
+/// both across turns and within a single advance.
+#[test]
+fn same_shown_value_update_advances_baseline_before_type_changes_to_number() {
+    let source = r#"component App
+  state v = "1\n2"
+  state asNumber = false
+  state phase = 0
+  action normalize
+    v = "12"
+  action toNumber
+    asNumber = true
+  action armBoth
+    phase = 1
+  action step1
+    v = "12"
+    phase = 2
+  action step2
+    asNumber = true
+    phase = 0
+  task first when phase == 1
+    after(10, step1)
+  task second when phase == 2
+    after(10, step2)
+  view
+    column width=400 height=600
+      input type=(asNumber ? "number" : "text") value=v testId="f" width=200 height=32
+      button "Normalize" press=normalize testId="norm" height=40
+      button "Number" press=toNumber testId="num" height=40
+      button "Both" press=armBoth testId="both" height=40
+"#;
+    // Separate commits: "1\n2" -> "12" on type="text", then type -> "number".
+    let mut p = boot(source);
+    p.frame();
+    let (f, norm, num) = (id(&p, "f"), id(&p, "norm"), id(&p, "num"));
+    p.type_text(f, "99").unwrap();
+    assert_eq!(p.field_text(f), "99");
+    assert!(p.host.dispatch_at(norm, Event::Press, 0.).is_none());
+    assert!(p.after_commit().is_none());
+    assert_eq!(p.field_text(f), "99");
+    assert!(p.host.dispatch_at(num, Event::Press, 1.).is_none());
+    assert!(p.after_commit().is_none());
+    assert_eq!(
+        p.field_text(f),
+        "99",
+        "changing type to number after same-shown binding update must keep draft"
+    );
+
+    // Both commits in one advance.
+    let mut p = boot(source);
+    p.frame();
+    let (f, both) = (id(&p, "f"), id(&p, "both"));
+    p.type_text(f, "99").unwrap();
+    assert!(p.host.dispatch_at(both, Event::Press, 0.).is_none());
+    assert!(p.after_commit().is_none());
+    let (_, err) = p.clock(50.);
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(
+        p.field_text(f),
+        "99",
+        "same-shown update followed by type=number in one advance must keep draft"
+    );
+}
+
+#[test]
+fn root_key_focusing_node_on_tab_runs_tab_default_unless_prevented() {
+    let source = r#"component App
+  state block = false
+  state pressed = 0
+  action onKey(k: string)
+    if k == "Tab" || k == "Enter"
+      focus("second")
+      if block
+        preventDefault()
+  action hit
+    pressed = pressed + 1
+  action toggle
+    block = !block
+  view
+    column width=300 height=200 key=onKey
+      button "First" testId="first"
+      button "Second" id="second" testId="second" press=hit
+      button "Third" testId="third"
+      button "Block" testId="block" press=toggle
+"#;
+    let mut p = boot(source);
+    p.frame();
+    let (second, third, block) = (id(&p, "second"), id(&p, "third"), id(&p, "block"));
+    assert_eq!(p.focus(), None);
+
+    // Without preventDefault, Tab's default advances from the node the root key handler focused.
+    p.hardware_key("Tab", "Tab", true, false);
+    p.hardware_key("Tab", "Tab", false, false);
+    assert_eq!(
+        p.focus(),
+        Some(third),
+        "Tab default must advance past the node focused by the root key handler"
+    );
+
+    // Non-Tab key focusing a node must not run that node's default action (e.g. Enter pressing it).
+    p.set_focus(None, 10.);
+    p.hardware_key("Enter", "Enter", true, false);
+    p.hardware_key("Enter", "Enter", false, false);
+    assert_eq!(p.focus(), Some(second));
+    assert_eq!(
+        p.host.runner().slot("pressed"),
+        Some(&exact_runner::Value::Number(0.0))
+    );
+
+    // With preventDefault, Tab stays on the node the root key handler focused.
+    p.tap(block).unwrap();
+    p.set_focus(None, 20.);
+    p.hardware_key("Tab", "Tab", true, false);
+    p.hardware_key("Tab", "Tab", false, false);
+    assert_eq!(
+        p.focus(),
+        Some(second),
+        "preventDefault on root Tab must keep focus on the node the handler focused"
+    );
+}

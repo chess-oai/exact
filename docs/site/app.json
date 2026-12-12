@@ -14,12 +14,6 @@
     "web": {
       "head": [
         {
-          "link": {
-            "rel": "stylesheet",
-            "href": "/assets/scrollbar.css"
-          }
-        },
-        {
           "script": {
             "async": true,
             "src": "/assets/analytics.js"
@@ -48,7 +42,7 @@
         "title": "Get Exact docs page as Markdown",
         "doors": ["web"],
         "parameters": {
-          "path": { "title": "Path", "description": "A path that starts with \"/\", such as /recipes/website, or a URL of these docs. Empty for the current page." },
+          "path": { "title": "Path", "description": "A path that starts with \"/\", such as /docs/recipes/website, or a URL of these docs. Empty for the current page." },
           "section": { "title": "Section", "description": "A heading that get_page_info returns, such as \"A deep link\". The match ignores case and backticks. Empty for the whole page." }
         }
       },
@@ -56,7 +50,7 @@
         "title": "Get Exact docs page details",
         "doors": ["web"],
         "parameters": {
-          "path": { "title": "Path", "description": "A path that starts with \"/\", such as /recipes/website, or a URL of these docs. Empty for the current page." }
+          "path": { "title": "Path", "description": "A path that starts with \"/\", such as /docs/recipes/website, or a URL of these docs. Empty for the current page." }
         }
       },
       "get_site_overview": {
@@ -75,7 +69,7 @@
         "title": "Open an Exact docs page",
         "doors": ["web"],
         "parameters": {
-          "path": { "title": "Path", "description": "A path that starts with \"/\", such as /recipes/website, or a URL of these docs. It can end with a fragment. Empty for the current page." }
+          "path": { "title": "Path", "description": "A path that starts with \"/\", such as /docs/recipes/website, or a URL of these docs. It can end with a fragment. Empty for the current page." }
         }
       }
     }

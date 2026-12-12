@@ -177,9 +177,30 @@ impl<D: DataSource> Runner<D> {
         for row in unsubstituted {
             self.shortcut_released(&row, None);
         }
+        // Rows dropped from the boot roster back to `Route::Substitute` on the
+        // first post-boot `bind_extensions`: retire only their in-flight native
+        // reads and live subscriptions without disturbing sibling writes
+        // (LLP 1133 D7, #3361).
+        let dropped: Vec<ModulesRow> = if from_boot {
+            (self.plan.modules.iter().zip(&previous))
+                .filter(|(m, was)| **was != Route::Substitute && self.route(m) == Route::Substitute)
+                .map(|(m, _)| m.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !dropped.is_empty() {
+            self.retire_dropped_bindings(&dropped);
+        }
         self.publish_view_bindings();
         self.presence_rebound();
         if real.is_empty() && agent.is_empty() {
+            if !dropped.is_empty() {
+                self.publish_sync();
+                for row in &dropped {
+                    self.announce(&self.key(row));
+                }
+            }
             return;
         }
         if !real.is_empty() {
@@ -220,12 +241,140 @@ impl<D: DataSource> Runner<D> {
         let keys: Vec<String> = (self.plan.modules.iter().enumerate())
             .filter(|(i, m)| {
                 let route = self.route(m);
-                route != Route::Substitute && (!from_boot || route != previous[*i])
+                if from_boot {
+                    route != previous[*i]
+                } else {
+                    route != Route::Substitute
+                }
             })
             .map(|(_, m)| self.key(m))
             .collect();
         for key in keys {
             self.announce(&key);
+        }
+    }
+
+    /// Retire in-flight native module reads and live provider subscriptions for
+    /// rows whose extension dropped from a bound route to `Route::Substitute`,
+    /// leaving sibling writes and still-bound extensions untouched.
+    fn retire_dropped_bindings(&mut self, dropped: &[ModulesRow]) {
+        let dropped_reads: BTreeSet<String> = dropped
+            .iter()
+            .filter(|m| !m.send)
+            .map(|m| self.key(m))
+            .collect();
+        if dropped_reads.is_empty() {
+            return;
+        }
+        let tickets: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|p| matches!(p.target, crate::runner::Target::Resource(_)))
+            .filter(|p| {
+                p.keepable.as_ref().is_some_and(|r| {
+                    r.is_native()
+                        && self
+                            .module_topic(&r.body)
+                            .is_some_and(|k| dropped_reads.contains(&k))
+                }) || p.continuation.is_some_and(|tok| {
+                    self.extensions.held.iter().any(|h| {
+                        h.token == tok
+                            && h.forward
+                                .as_deref()
+                                .and_then(|b| self.module_topic(b))
+                                .is_some_and(|k| dropped_reads.contains(&k))
+                    })
+                })
+            })
+            .map(|p| p.ticket)
+            .collect();
+        if !tickets.is_empty() {
+            self.requests.retain(|r| !tickets.contains(&r.ticket));
+            for ticket in tickets {
+                let Some(p) = self.pending.remove_ticket(ticket) else {
+                    continue;
+                };
+                let target = p.target;
+                self.note_retired(&p);
+                self.cancel_stream_fixture(ticket);
+                self.note_let_go(ticket, target);
+                self.let_go_request(p);
+                self.forgot = true;
+                self.log(super::super::lines::forgot(
+                    ticket,
+                    &self.target_name(target),
+                ));
+                if let crate::runner::Target::Resource(i) = target {
+                    self.mark_member_dirty(i);
+                }
+                self.sync_pending_after_remove(target);
+            }
+            let gone: Vec<(u64, u64)> = (self.extensions.held.iter())
+                .filter(|h| h.reply.is_none() && !self.sheet_kept(h.token))
+                .filter(|h| !self.pending.iter().any(|p| p.continuation == Some(h.token)))
+                .map(|h| (h.token, h.hold))
+                .collect();
+            for (token, hold) in gone {
+                self.extensions.held.retain(|h| h.token != token);
+                if !self.has_hold_waiter(hold) {
+                    self.retire_hold(hold);
+                }
+            }
+        }
+        let mut live: BTreeMap<String, (Vec<String>, Vec<ModulesRow>)> = BTreeMap::new();
+        for row in dropped.iter().filter(|m| !m.send) {
+            let key = self.key(row);
+            if !self.extensions.live.contains(&key) {
+                self.extensions.readers.remove(&key);
+                self.extensions.groups.remove(&key);
+                self.extensions.polls.remove(&key);
+                continue;
+            }
+            let provider = key.split('#').next().unwrap_or(&key).to_owned();
+            let (keys, rows) = live.entry(provider).or_default();
+            keys.push(key);
+            rows.push(row.clone());
+        }
+        let mut released: Vec<Json> = Vec::new();
+        for (_, (keys, rows)) in live {
+            let key = &keys[0];
+            let Some((extension, name)) = key.split_once('.') else {
+                continue;
+            };
+            for key in &keys {
+                self.extensions.live.remove(key);
+                self.extensions.readers.remove(key);
+                self.extensions.groups.remove(key);
+                self.extensions.polls.remove(key);
+            }
+            for row in &rows {
+                for (number, args) in self.registrations_closed(row, None) {
+                    let release = self.key(row);
+                    let release = release.split_once('.').map_or(name, |(_, n)| n);
+                    released.push(json!({
+                        "extension": extension,
+                        "release": release,
+                        "args": args,
+                        "registration": number
+                    }));
+                }
+            }
+            self.log(format!("release {key}: extension unbound"));
+            released.push(json!({ "extension": extension, "release": name }));
+        }
+        let handler = self.native_slot().extension_handler();
+        if let Some(handler) = &handler {
+            for mut body in released {
+                if let Some((name, owner)) = body["release"]
+                    .as_str()
+                    .and_then(|s| s.split_once('#'))
+                    .map(|(n, o)| (n.to_owned(), o.to_owned()))
+                {
+                    body["release"] = json!(name);
+                    body["owner"] = json!(owner);
+                }
+                handler(body.to_string().into_bytes(), Reply::new(|_| {}));
+            }
         }
     }
 
@@ -255,6 +404,22 @@ impl<D: DataSource> Runner<D> {
     /// native slot.
     pub(in crate::runner) fn publish_sync(&self) {
         let mut table = std::collections::BTreeMap::new();
+        table.insert(
+            "exact.target".into(),
+            Some(serde_json::to_vec(self.host_target()).unwrap()),
+        );
+        if self.host_target() == "android"
+            && self.plan.modules.iter().any(|row| {
+                row.send
+                    && self.key(row) == "clipboard.write"
+                    && self.route(row) != Route::Substitute
+            })
+        {
+            // Reserve a write before promised data resolves. Synchronous admission in exact-js
+            // checks origin and resolved path grants before reaching Android's clipboard reader
+            // (LLP 1133.006 D2).
+            table.insert("clipboard.writeOrder".into(), None);
+        }
         for row in self
             .plan
             .modules
@@ -431,14 +596,15 @@ impl<D: DataSource> Runner<D> {
         if row.live && !row.send {
             self.note_poll(row);
             if let Some(i) = reader {
-                let group = body["args"].to_string();
+                let args = body["args"].clone();
+                let group = args.to_string();
                 let readers = self.extensions.readers.entry(key.clone()).or_default();
                 readers.insert(i, group.clone());
                 self.extensions
                     .groups
                     .entry(key.clone())
                     .or_default()
-                    .insert(group);
+                    .insert(group, args);
             }
             self.extensions.live.insert(key);
         }
@@ -489,9 +655,7 @@ impl<D: DataSource> Runner<D> {
         // A call whose final handler runs is held until it answers (LLP
         // 1133.034 D16 item 1): its cancel goes once that ends.
         let gone: Vec<u64> = (self.extensions.sent.iter())
-            .filter(|(t, (_, n))| {
-                !self.pending.iter().any(|p| p.ticket == **t) && !self.final_running(*n)
-            })
+            .filter(|(t, (_, n))| !self.pending.contains_ticket(**t) && !self.final_running(*n))
             .map(|(t, _)| *t)
             .collect();
         let handler = self.native_slot().extension_handler();
@@ -662,7 +826,7 @@ impl<D: DataSource> Runner<D> {
                 continue;
             }
             let mut current = BTreeSet::new();
-            let mut told = BTreeSet::new();
+            let mut told: BTreeMap<String, Json> = BTreeMap::new();
             for key in &keys {
                 let wanted = self.read_by_any(key);
                 let resources = &self.resources;
@@ -673,32 +837,38 @@ impl<D: DataSource> Runner<D> {
                             .is_some_and(|row| row.state.as_ref().is_some_and(|s| !s.asleep))
                 });
                 current.extend(readers.values().cloned());
-                told.extend(
-                    self.extensions
-                        .groups
-                        .get(key)
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                );
-            }
-            let gone: Vec<String> = told.difference(&current).cloned().collect();
-            for key in &keys {
-                if let Some(groups) = self.extensions.groups.get_mut(key) {
-                    groups.retain(|g| current.contains(g));
+                if let Some(groups) = self.extensions.groups.get(key) {
+                    for (group, args) in groups {
+                        told.entry(group.clone()).or_insert_with(|| args.clone());
+                    }
                 }
             }
-            for group in gone {
-                let args: Json = serde_json::from_str(&group).unwrap_or_default();
+            let gone: Vec<(String, Json)> = told
+                .iter()
+                .filter(|(group, _)| !current.contains(*group))
+                .map(|(group, args)| (group.clone(), args.clone()))
+                .collect();
+            for key in &keys {
+                if let Some(groups) = self.extensions.groups.get_mut(key) {
+                    groups.retain(|g, _| current.contains(g));
+                }
+            }
+            for (group, args) in gone {
                 let mut body = json!({ "extension": extension, "release": name, "args": args });
                 if let Some(row) = registration {
-                    // A group is its registration's `id` and `keys`, which
-                    // another group may read still.
-                    let chord = |g: &String| {
-                        let g: Json = serde_json::from_str(g).unwrap_or_default();
-                        g["id"] == args["id"] && g["keys"] == args["keys"]
+                    // Another reader group may still hold the same registration.
+                    let same = |g: &String| {
+                        let parsed;
+                        let g = match told.get(g) {
+                            Some(g) => g,
+                            None => {
+                                parsed = serde_json::from_str(g).unwrap_or_default();
+                                &parsed
+                            }
+                        };
+                        self.same_registration(row, g, &args)
                     };
-                    if current.iter().any(chord) {
+                    if current.iter().any(same) {
                         continue;
                     }
                     if bound {
@@ -1044,5 +1214,267 @@ mod written_tests {
         assert!(has_exact_header(&mac_wm_resp));
         let (_, mac_geo_resp) = dispatch(&mut runner, &geo_call);
         assert!(!has_exact_header(&mac_geo_resp));
+    }
+
+    /// A first post-boot `bind_extensions` that drops a boot-roster extension
+    /// retires its in-flight native reads, releases its live providers, and
+    /// announces its transition to `Route::Substitute` without disturbing
+    /// sibling writes or still-bound extensions (#3361).
+    #[test]
+    fn first_bind_dropping_boot_extension_retires_reads_releases_live_and_keeps_writes() {
+        use crate::time::{launching_with, Launch};
+        use crate::{Dispatch, Outcome, Reply, Response, Runner, Value, Work};
+        use exact_kernel::{Kernel, NodeType};
+        use exact_plan::{asm::Asm, builder::PlanBuilder, TypeKind};
+        use serde_json::Value as Json;
+        use std::sync::{Arc, Mutex};
+
+        let make_plan = || {
+            let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+            let string = b.primitive(TypeKind::String);
+            let opt_string = b.option(string);
+            let auth_src = b.source("localAuthStatus", &[], string);
+            b.module(
+                auth_src,
+                ("local-auth", "@exact/local-auth"),
+                "localAuthStatus",
+                false,
+                true,
+                "never",
+                "",
+                &json!({ "default": "sub-auth" }).to_string(),
+            );
+            let auth_send = b.source("authenticate", &[], string);
+            b.module(
+                auth_send,
+                ("local-auth", "@exact/local-auth"),
+                "authenticate",
+                true,
+                false,
+                "never",
+                "",
+                &json!({ "default": "sub-send" }).to_string(),
+            );
+            let bat_src = b.source("getBattery", &[], string);
+            b.module(
+                bat_src,
+                ("battery", "@exact/battery"),
+                "getBattery",
+                false,
+                true,
+                "never",
+                "",
+                &json!({ "default": "sub-bat" }).to_string(),
+            );
+            let bat_send = b.source("pingBattery", &[], string);
+            b.module(
+                bat_send,
+                ("battery", "@exact/battery"),
+                "pingBattery",
+                true,
+                false,
+                "never",
+                "",
+                &json!({ "default": "sub-ping" }).to_string(),
+            );
+            b.resource("status", "localAuthStatus", &[], string, None);
+            b.resource("battery", "getBattery", &[], string, None);
+            let none = b.constant(&Value::NONE);
+            let auth_slot = b.slot("authResult", opt_string, none);
+            let auth_mut = b.mutation("authResult", auth_slot, string);
+            let auth_name = b.str("authenticate");
+            let mut auth_body = Asm::new();
+            auth_body.send(auth_mut, auth_name, 0);
+            let auth_body = b.code(auth_body);
+            b.action("doAuth", &[], &[auth_slot], auth_body);
+            let bat_slot = b.slot("batResult", opt_string, none);
+            let bat_mut = b.mutation("batResult", bat_slot, string);
+            let bat_name = b.str("pingBattery");
+            let mut bat_body = Asm::new();
+            bat_body.send(bat_mut, bat_name, 0);
+            let bat_body = b.code(bat_body);
+            b.action("doBat", &[], &[bat_slot], bat_body);
+            b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+            b.finish().unwrap()
+        };
+        let ok = |s: &str| {
+            Outcome::Response(Response {
+                status: 200,
+                headers: vec![],
+                body: json!(s).to_string().into_bytes(),
+            })
+        };
+
+        // Case 1: Narrowing boot roster `["local-auth", "battery"]` -> `["battery"]`
+        // while `localAuthStatus` read and sibling writes are in flight.
+        let mut r = launching_with(
+            Launch {
+                module_target: Some("android"),
+                bound_extensions: vec!["local-auth".into(), "battery".into()],
+                ..Launch::NONE
+            },
+            || {
+                Runner::boot(
+                    make_plan(),
+                    (),
+                    Kernel::with_monospace(),
+                    Default::default(),
+                    "/",
+                )
+                .unwrap()
+            },
+        );
+        let calls: Arc<Mutex<Vec<Json>>> = Arc::new(Mutex::new(Vec::new()));
+        let held: Arc<Mutex<Vec<(String, Reply)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        let parked = held.clone();
+        r.native_slot()
+            .host_packages(Some(Arc::new(move |body, reply| {
+                let req: Json = serde_json::from_slice(&body).unwrap();
+                seen.lock().unwrap().push(req.clone());
+                if req.get("release").is_some() {
+                    reply.send(ok("released"));
+                } else if req.get("source").and_then(Json::as_str) == Some("getBattery") {
+                    reply.send(ok("real-bat"));
+                } else {
+                    let key = req
+                        .get("source")
+                        .or_else(|| req.get("send"))
+                        .and_then(Json::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    parked.lock().unwrap().push((key, reply));
+                }
+            })));
+        r.act("doAuth", Vec::new()).unwrap();
+        r.act("doBat", Vec::new()).unwrap();
+
+        let mut in_flight: Vec<(String, u64, Arc<Mutex<Option<Outcome>>>)> = Vec::new();
+        for out in r.take_requests() {
+            let body: Json = serde_json::from_slice(&out.request.body).unwrap();
+            let name = body
+                .get("source")
+                .or_else(|| body.get("send"))
+                .and_then(Json::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let Dispatch::Run(Work::Later(work)) = r.native_work(&out.request) else {
+                panic!("expected native work for {name}");
+            };
+            let slot = Arc::new(Mutex::new(None));
+            let writer = slot.clone();
+            work(Reply::new(move |o| *writer.lock().unwrap() = Some(o)));
+            let immediate = slot.lock().unwrap().take();
+            if let Some(outcome) = immediate {
+                let _ = r.fulfill(out.ticket, outcome);
+            } else {
+                in_flight.push((name, out.ticket, slot));
+            }
+        }
+        assert_eq!(r.resource("battery"), Some(&Value::str("real-bat")));
+        assert_eq!(in_flight.len(), 3, "auth read + 2 sibling writes in flight");
+
+        // Drop `local-auth`, keep `battery`.
+        r.bind_extensions(&["battery"], &[]);
+        // Live provider for `localAuthStatus` was released; `battery` was not.
+        let releases: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| {
+                Some(format!(
+                    "{}.{}",
+                    c.get("extension")?.as_str()?,
+                    c.get("release")?.as_str()?
+                ))
+            })
+            .collect();
+        assert_eq!(releases, ["local-auth.localAuthStatus"]);
+
+        // Applying announced updates settles `status` to `Route::Substitute`.
+        let _ = r.apply_announced();
+        assert_eq!(r.resource("status"), Some(&Value::str("sub-auth")));
+        assert_eq!(r.resource("battery"), Some(&Value::str("real-bat")));
+        assert!(
+            r.take_requests().is_empty(),
+            "kept battery must not be re-read"
+        );
+
+        // Late reply to the retired read is ignored; both sibling writes still land.
+        for (name, reply) in held.lock().unwrap().drain(..) {
+            reply.send(ok(&format!("late-{name}")));
+        }
+        for (name, ticket, slot) in in_flight {
+            let outcome = slot.lock().unwrap().take().expect("replied");
+            let res = r.fulfill(ticket, outcome);
+            if name == "localAuthStatus" {
+                assert!(res.is_ok());
+            } else {
+                assert!(res.is_ok(), "sibling write {name} must still land");
+            }
+        }
+        assert_eq!(r.resource("status"), Some(&Value::str("sub-auth")));
+        assert_eq!(
+            r.slot("authResult"),
+            Some(&Value::some(Value::str("late-authenticate")))
+        );
+        assert_eq!(
+            r.slot("batResult"),
+            Some(&Value::some(Value::str("late-pingBattery")))
+        );
+
+        // Case 2: Dropping ALL boot extensions (`&[], &[]`) releases live providers
+        // and announces transition to `Route::Substitute`.
+        let mut r2 = launching_with(
+            Launch {
+                module_target: Some("android"),
+                bound_extensions: vec!["local-auth".into()],
+                ..Launch::NONE
+            },
+            || {
+                Runner::boot(
+                    make_plan(),
+                    (),
+                    Kernel::with_monospace(),
+                    Default::default(),
+                    "/",
+                )
+                .unwrap()
+            },
+        );
+        let calls2: Arc<Mutex<Vec<Json>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = calls2.clone();
+        r2.native_slot()
+            .host_packages(Some(Arc::new(move |body, reply| {
+                let req: Json = serde_json::from_slice(&body).unwrap();
+                seen2.lock().unwrap().push(req);
+                reply.send(ok("real-auth"));
+            })));
+        for out in r2.take_requests() {
+            if let Dispatch::Run(Work::Later(work)) = r2.native_work(&out.request) {
+                let slot = Arc::new(Mutex::new(None));
+                let writer = slot.clone();
+                work(Reply::new(move |o| *writer.lock().unwrap() = Some(o)));
+                let outcome = slot.lock().unwrap().take().unwrap();
+                let _ = r2.fulfill(out.ticket, outcome);
+            }
+        }
+        assert_eq!(r2.resource("status"), Some(&Value::str("real-auth")));
+        r2.bind_extensions(&[], &[]);
+        let releases2: Vec<String> = calls2
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| {
+                Some(format!(
+                    "{}.{}",
+                    c.get("extension")?.as_str()?,
+                    c.get("release")?.as_str()?
+                ))
+            })
+            .collect();
+        assert_eq!(releases2, ["local-auth.localAuthStatus"]);
+        let _ = r2.apply_announced();
+        assert_eq!(r2.resource("status"), Some(&Value::str("sub-auth")));
     }
 }

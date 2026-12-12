@@ -7,8 +7,8 @@ import { intentsMetadata as emit } from './intents-metadata.mjs';
 import { buildIntents, nativeIntentModule, intentsMetadata, mergeIntentsMetadata, launchIntentModule } from './intents.mjs';
 import { lockSwiftPackages, moduleLibraryLinkArgs } from './compose.mjs';
 import { resolveApp } from '../../scripts/app.mjs';
-import { appleArtifacts } from './build.mjs';
-import { useXcode } from './devices.mjs';
+import { appleArtifacts, runApple } from './build.mjs';
+import { pruneStaleConsoleFifos, useXcode } from './devices.mjs';
 import { readPrivacyManifest } from './privacy.mjs';
 import { plistFile } from './assets.mjs';
 
@@ -217,6 +217,35 @@ test('native intent behavior the portable emitter cannot express is refused', ()
   }
 });
 
+test.skipIf(process.platform !== 'darwin')('the metadata pass is quiet when it succeeds and says what the processor said when it fails', () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-metadata-pass-'));
+  const { write: out } = process.stdout, { write: err } = process.stderr, written = [];
+  try {
+    // A stand-in that, as Xcode's does, logs its start on stderr either way and each file it refuses there too.
+    const processor = resolve(dir, 'usr/bin/appintentsmetadataprocessor');
+    mkdirSync(resolve(processor, '..'), { recursive: true });
+    writeFileSync(processor, `#!/bin/sh
+echo 'appintentsmetadataprocessor Starting App Intents metadata extraction' >&2
+out= last=
+for arg; do [ "$last" = --output ] && out=$arg; last=$arg; done
+[ -n "$out" ] || { echo 'error: no --output' >&2; exit 64; }
+if [ -e "$out/refuse" ]; then echo 'error: Unable to find matching source file for path "/gone/Intents.swift"' >&2; exit 255; fi
+mkdir -p "$out/Metadata.appintents" && echo '{}' > "$out/Metadata.appintents/extract.actionsdata"
+`, { mode: 0o755 });
+    const pass = () => intentsMetadata({ moduleName: 'ExactAppModules', dir, sdk: dir, triple: 'arm64-apple-ios18.0', platform: 'ios', deployment: '18.0',
+      binary: resolve(dir, 'libexact_modules.dylib'), sources: [], values: resolve(dir, 'values'), runApple, find: () => ({ status: 0, stdout: processor }) });
+    process.stdout.write = process.stderr.write = chunk => { written.push(String(chunk)); return true; };
+    expect(pass()).toBe(resolve(dir, 'Metadata.appintents'));
+    rmSync(resolve(dir, 'Metadata.appintents'), { recursive: true });
+    writeFileSync(resolve(dir, 'refuse'), '');
+    expect(pass).toThrow('failed (255): appintentsmetadataprocessor Starting App Intents metadata extraction\nerror: Unable to find matching source file for path "/gone/Intents.swift"');
+  } finally {
+    process.stdout.write = out; process.stderr.write = err;
+    rmSync(dir, { recursive: true, force: true });
+  }
+  expect(written).toEqual([]);
+});
+
 for (const platform of ['macos', 'ios']) {
 test.skipIf(process.platform !== 'darwin' || (platform === 'ios' && !process.env.EXACT_SIM))(`native declarations match Xcode extraction and resolve in a fresh process before any view (${platform})`, () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-native-launch-'));
@@ -348,10 +377,14 @@ exec /usr/bin/xcrun "$@"
       run('codesign', ['--force', '--sign', '-', '--preserve-metadata=entitlements', resources]);
       run('xcrun', ['simctl', 'install', process.env.EXACT_SIM, resources]);
       for (const action of Object.values(actions)) {
+        pruneStaleConsoleFifos(process.env.EXACT_SIM);
         const output = run('xcrun', ['simctl', 'launch', '--console', '--terminate-running-process', process.env.EXACT_SIM, app.id],
           { SIMCTL_CHILD_EXACT_PROBE_INTENT: action.mangledTypeName });
         expect(output).toContain(`resolved intent before any view: ${action.mangledTypeName}`);
       }
     }
-  } finally { rmSync(resolve(import.meta.dir, '.launch-parts', app.id), { recursive: true, force: true }); }
+  } finally {
+    pruneStaleConsoleFifos(process.env.EXACT_SIM);
+    rmSync(resolve(import.meta.dir, '.launch-parts', app.id), { recursive: true, force: true });
+  }
 }, 900000);

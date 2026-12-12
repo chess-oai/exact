@@ -115,7 +115,9 @@ public final class TranslationModule: ExactPackage {
         #if os(tvOS)
         return ["availability": "unavailable", "reason": "not-supported"]
         #else
-        guard Languages.listed(p.source, in: Languages.agent) != nil, Languages.listed(p.target, in: Languages.agent) != nil else {
+        guard let source = Languages.listed(p.source, in: Languages.agent),
+              let target = Languages.listed(p.target, in: Languages.agent),
+              source != target else {
             return ["availability": "unavailable", "reason": "unsupported-options"]
         }
         var a: [String: Any] = ["availability": removed.contains(p.key) ? "downloadable" : "available"]

@@ -53,6 +53,7 @@ impl Painter {
         }
         let mut painter = self.apart(walk.scene.kernel, f.width, f.height);
         painter.placements.remove(&id);
+        painter.stage.skip.retain(|root| *root != id);
         painter.apart_pass_roots.retain(|root| *root != id);
         let mut child_walk = walk.apart();
         painter.node(

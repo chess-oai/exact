@@ -52,12 +52,14 @@ impl Identity {
             // As `MetadataExt::dev` widens it, so the two compare.
             #[allow(clippy::unnecessary_cast)]
             let device = stat.st_dev as u64;
+            #[allow(clippy::unnecessary_cast)]
+            let is_dir = (stat.st_mode as libc::mode_t) & libc::S_IFMT == libc::S_IFDIR;
             Some((
                 Identity {
                     device,
                     inode: stat.st_ino as u64,
                 },
-                stat.st_mode & libc::S_IFMT == libc::S_IFDIR,
+                is_dir,
             ))
         }
         #[cfg(not(unix))]

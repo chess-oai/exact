@@ -831,10 +831,17 @@ fn active_translate_refuses_a_third_axis() {
             "{error}"
         );
     }
-    let error = contract::compile(
+    // Viewport units are admitted in `:active translate`, while container units stay refused.
+    for ok in [
         "component App\n  view\n    view\n      :active\n        translate = \"50vh\"\n",
+        "component App\n  view\n    view\n      :active\n        translate = \"5vw calc(10dvh + 25%)\"\n",
+    ] {
+        contract::compile(ok).expect("viewport :active translate should compile");
+    }
+    let error = contract::compile(
+        "component App\n  view\n    view\n      :active\n        translate = \"50cqw\"\n",
     )
-    .expect_err("viewport translate is not yet admitted");
+    .expect_err("container units in translate remain refused");
     let message = error.to_string();
     assert!(
         message.contains("x and optional y") && !message.contains("optional z"),

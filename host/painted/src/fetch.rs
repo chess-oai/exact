@@ -533,8 +533,7 @@ fn fetch_unless(
     // downloaded: an envelope it cannot take costs no plan.
     let variant = match &envelope.rust {
         Some(variants) => {
-            let compat: serde_json::Value =
-                serde_json::from_str(compat).map_err(|e| e.to_string())?;
+            let compat = crate::compat_json(compat).map_err(|e| e.to_string())?;
             let mode = compat["inputs"]["rustMode"].as_str().unwrap_or("off");
             // The producer offers every executor the app's policy names
             // (LLP 1029.000 §4.1); this binary takes its own and ignores the rest.
@@ -1178,7 +1177,9 @@ mod tests {
             }
         });
         let binary = |mode: &str, target: &str| {
-            format!(r#"{{"target":"{target}","inputs":{{"rustMode":"{mode}"}}}}"#)
+            format!(
+                r#"{{"target":"{target}","inputs":{{"keys":{{"$serde_json::private::RawValue":{{"public":"abc"}}}},"rustMode":"{mode}"}}}}"#
+            )
         };
         for (mode, target) in [
             ("wasm", "x86_64-unknown-linux-gnu"),

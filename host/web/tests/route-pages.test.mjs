@@ -1,12 +1,13 @@
 import { test, expect } from 'bun:test';
 import { EXE } from '../../../scripts/paths.mjs';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { open } from '../../../scripts/agent.mjs';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
 import { serveBuildTree } from '../serve.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 // The wasm fixture needs Markdown linked: EXACT_WEB_LINK=all bun host/web/build.mjs caltrain-web --wasm.
 const ROOT = resolve(import.meta.dir, '../../..');

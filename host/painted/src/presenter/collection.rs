@@ -17,6 +17,8 @@ pub(in crate::presenter) use ack::Origin;
 mod tests;
 #[cfg(test)]
 mod virtual_ack_tests;
+#[cfg(test)]
+mod visible_range_tests;
 
 const PASSES: usize = 2;
 
@@ -46,7 +48,13 @@ impl ModelScroll {
         (self.key, self.sequence, self.top, self.left)
             == (other.key, other.sequence, other.top, other.left)
     }
+
+    pub(in crate::presenter) fn is_app(&self) -> bool {
+        self.origin == Origin::App
+    }
 }
+
+type OwedScroll = (NodeKey, Option<(f32, f32)>, bool);
 
 #[derive(Default)]
 pub(super) struct State {
@@ -57,7 +65,7 @@ pub(super) struct State {
     scroll_events: VecDeque<(ViewId, NodeKey, bool)>,
     /// Scrollers whose input moved an anchor-corrected model ([`Presenter::owe_scroll`]): the
     /// offset the reader last saw reported, `None` when an earlier move's event was still queued.
-    owed_scrolls: BTreeMap<ViewId, (NodeKey, Option<(f32, f32)>, bool)>,
+    owed_scrolls: BTreeMap<ViewId, OwedScroll>,
     /// The list's own positions a reader's move carries onto its next input sequence.
     carried: BTreeMap<ViewId, ModelScroll>,
     /// The host runs a scroll's collection pass itself, after the frame it
@@ -419,7 +427,6 @@ fn geometry<D: DataSource>(
             shown
         },
         host.transformed_presented(),
-        host.box_transform_enabled(),
     );
     g.max = main_of(g.axis, range.max);
     Some(g)
@@ -727,7 +734,13 @@ impl<D: DataSource> Presenter<D> {
         self.collection.cursors.retain(|view, cursor| {
             !cursor.ordinary
                 || live.contains(view)
-                || (cursor.anchored && (*view == PAGE || self.host.kernel().node(*view).is_some()))
+                || ((cursor.anchored || cursor.staging)
+                    && (*view == PAGE
+                        || self
+                            .host
+                            .kernel()
+                            .node(*view)
+                            .is_some_and(|n| cursor.key == Some(n.key))))
         });
     }
 
@@ -757,6 +770,9 @@ impl<D: DataSource> Presenter<D> {
     pub(super) fn collection_paint_scroll(&self) -> Option<BTreeMap<ViewId, (f32, f32)>> {
         let mut next = None;
         for &view in self.collection.cursors.keys() {
+            if view == PAGE {
+                continue;
+            }
             if let Some(pending) = self.pending_model_scroll(view) {
                 let offset = next
                     .get_or_insert_with(|| self.scroll.clone())
@@ -786,7 +802,13 @@ impl<D: DataSource> Presenter<D> {
                 // A retained-region replay may clamp to older pixels. It cannot
                 // acknowledge a future target that this picture did not paint.
                 let offset = b.scroll?;
-                (offset.1 == pending.top && pending.left.is_none_or(|left| offset.0 == left))
+                // A claimed scroller's box holds its claim's displacement of the CSS offset, where its picture placed
+                // the content (LLP 1123 D14). The position is displaced by the claim the box was painted at, so the two
+                // compare exactly; converting the box's offset back could round.
+                let claim = b.claim.as_deref().copied().unwrap_or_default();
+                let (left, top) =
+                    claim.displacement((pending.left.unwrap_or_default(), pending.top));
+                (offset.1 == top && pending.left.is_none_or(|_| offset.0 == left))
                     .then_some((b.id, pending))
             })
             .collect();
@@ -945,6 +967,7 @@ impl<D: DataSource> Presenter<D> {
         let mut error = if authored && moved && !self.scroll_owed(view) {
             self.publish_scroll_offset(view);
             self.sync_scroll_state();
+            self.dirty |= self.scroll_timelines();
             let event = self.scroll_event(view);
             self.host.dispatch_at(view, event, self.host.now())
         } else {
@@ -955,12 +978,7 @@ impl<D: DataSource> Presenter<D> {
             // layout. Feed THIS port's new offset/sequence before sync_commit's
             // contact check, not an unrelated queued List first. No guard is
             // bypassed: deletion/reflow still fails during that feedback turn.
-            self.queue_collections();
-            if let Some(index) = self.collection.queue.iter().position(|id| *id == view) {
-                self.collection.queue.remove(index);
-                self.collection.queue.push_front(view);
-            }
-            error = error.or(self.refine_collections());
+            error = error.or(self.refine_collection(view));
         }
         error = error.or(if owned_edge {
             // Finish ordinary receipt effects/retirement without scheduling a
@@ -1098,6 +1116,16 @@ impl<D: DataSource> Presenter<D> {
         }
         self.scroll_end_moved(view, Completion::Glide);
         self.executor.notify();
+    }
+    /// Prioritize `view` ahead of other queued collections so its feedback
+    /// lands in this pass even when earlier lists sit ahead of it.
+    pub(super) fn refine_collection(&mut self, view: ViewId) -> Option<String> {
+        self.queue_collections();
+        if let Some(index) = self.collection.queue.iter().position(|id| *id == view) {
+            self.collection.queue.remove(index);
+            self.collection.queue.push_front(view);
+        }
+        self.refine_collections()
     }
     pub(super) fn refine_collections(&mut self) -> Option<String> {
         if self.collection.hold {

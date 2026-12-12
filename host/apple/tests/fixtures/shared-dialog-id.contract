@@ -1,0 +1,24 @@
+// Two confirmations that end up with one computed `id` (#3364): the one
+// `reveal` mounts is first in the tree, the other mounted at launch.
+component App
+  state name = "edit"
+  state early = false
+  action reveal
+    early = true
+  action ask
+    showModal(name)
+  view
+    column
+      button press=reveal testId="reveal"
+        text "Reveal"
+      button press=ask testId="ask"
+        text "Ask"
+      if early
+        dialog id=name role="alertdialog" aria-label="Early" testId="early"
+          text "Mounted second, first in the tree."
+          button commandfor=name command="close"
+            text "Cancel"
+      dialog id=name role="alertdialog" aria-label="Late" testId="late"
+        text "Mounted first, second in the tree."
+        button commandfor=name command="close"
+          text "Cancel"

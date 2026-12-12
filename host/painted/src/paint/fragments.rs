@@ -19,9 +19,9 @@ pub(super) struct TextPlacement {
 
 impl Painter {
     /// A `Text` node: its runs' backgrounds, decorations and glyphs, once,
-    /// or once in each of its fragments.
-    /// `own`: the box's overflow clip, in its coordinates; `ancestors`: the
-    /// clip its ancestors put on it, in the walk's.
+    /// or once in each of its fragments, inside `own`, its overflow clip, in
+    /// its coordinates; `ancestors`: the clip its ancestors put on it, in the
+    /// walk's. Its own focus outline is outside that clip.
     pub(super) fn text_node(
         &mut self,
         walk: &mut Walk<'_, '_>,
@@ -71,27 +71,47 @@ impl Painter {
                 exact_kernel::text::Markup::from_prop(node.props.str(PropId::Markup)),
             )
         };
+        let has_inline_text = node.props.str(PropId::Text).is_none()
+            && node.children().iter().any(|&c| {
+                kernel
+                    .node(c)
+                    .is_some_and(|n| n.node_type == NodeType::Text && n.is_shown_run())
+            });
         let paragraph = if let Some(stamp) = node.paragraph_stamp() {
             // @ref LLP 1043.000 §3 D7 — ordinary text takes the same
             // retained identity path; flow only adds exclusion geometry.
-            self.text.borrow_mut().flow_identified(
+            let shapes: Vec<_> = node
+                .flow_shapes()
+                .iter()
+                .map(|s| s.translate(-geometry.inset.0, -geometry.inset.1))
+                .collect();
+            let mut text = self.text.borrow_mut();
+            text.flow_identified(
                 &stamp,
                 width,
-                &node
-                    .flow_shapes()
-                    .iter()
-                    .map(|s| s.translate(-geometry.inset.0, -geometry.inset.1))
-                    .collect::<Vec<_>>(),
+                &shapes,
                 self.accepted_text.get(&node.key),
-                build,
+                &build,
             )
+            .or_else(|| {
+                has_inline_text
+                    .then(|| text.empty_paragraph_identified(&stamp, Some(width), &build))
+            })
         } else {
             let spec = build();
-            (!spec.is_empty()).then(|| self.text.borrow_mut().paragraph(&spec, Some(width)))
+            (!spec.is_empty() || has_inline_text)
+                .then(|| self.text.borrow_mut().paragraph(&spec, Some(width)))
         };
         let paragraph = paragraph?;
         let mut palette = Vec::new();
-        text_palette(kernel, node, self.dark, walk.reveal, &mut palette);
+        super::inline::text_palette_presented(
+            kernel,
+            Some(walk.scene.presented),
+            node,
+            self.dark,
+            walk.reveal,
+            &mut palette,
+        );
         presented_text_colors(walk, node, &paragraph, &mut palette, self.dark);
         let shown_before = self.accepted_text.get(&node.key);
         let roll = (self.numerals)
@@ -117,23 +137,61 @@ impl Painter {
         let backgrounds = if node.props.str(PropId::Text).is_some() {
             Vec::new()
         } else {
-            text_backgrounds(kernel, node, self.dark, walk.reveal)
+            text_backgrounds(
+                kernel,
+                Some(walk.scene.presented),
+                node,
+                self.dark,
+                walk.reveal,
+            )
         };
         let groups = inline_opacity::Groups::capture(kernel, node.id, &palette, |id| {
             (walk.scene.presented)(id).opacity
         });
-        let focus = walk
-            .scene
-            .focus
-            .filter(|id| self.ringless != Some(*id) && !look::material())
-            .and_then(|id| kernel.node(id))
-            .filter(|n| {
-                n.node_type == NodeType::Text
-                    && (n.is_inline_run() || n.props.str(PropId::Href).is_some())
-                    && n.props.bool(PropId::Disabled) != Some(true)
-                    && !control::ringless(n)
-            });
-        let focus = focus.map(|focused| (focused.id, control::ring(&focused, self.dark)));
+        // The keyboard's focus where it is in this paragraph, and each node
+        // here a `:focus-visible` hold shows, each once: a focus or a hold
+        // elsewhere hides neither.
+        let presented = walk.scene.presented;
+        let focused = walk.scene.focus.filter(|id| self.ringless != Some(*id));
+        let mut targets: Vec<ViewId> = Vec::new();
+        let mut consider = |id: ViewId| {
+            if !targets.contains(&id) && (focused == Some(id) || presented(id).looks[1]) {
+                targets.push(id);
+            }
+        };
+        consider(node.id);
+        for run in &palette {
+            // Up from the run to the paragraph: bounded by the tree's depth.
+            let below = |id: Option<ViewId>| id.filter(|id| *id != node.id);
+            let mut at = below(Some(run.source));
+            while let Some(id) = at {
+                consider(id);
+                at = below(kernel.node(id).and_then(|n| n.parent));
+            }
+        }
+        let rings: Vec<_> = (targets.into_iter())
+            .filter_map(|id| {
+                let ringed = kernel.node(id).filter(|n| {
+                    n.node_type == NodeType::Text
+                        && (n.is_inline_run() || n.props.str(PropId::Href).is_some())
+                        && n.props.bool(PropId::Disabled) != Some(true)
+                })?;
+                let choice = control::focus_ring_for(
+                    kernel,
+                    &ringed,
+                    &presented(id),
+                    Some(presented),
+                    self.dark,
+                );
+                match choice {
+                    control::FocusRing::Authored(_) => Some((id, choice)),
+                    control::FocusRing::Platform { .. } if !look::material() => Some((id, choice)),
+                    _ => None,
+                }
+            })
+            .collect();
+        // The paragraph's own outline, painted after its own clip goes.
+        let mut own_rings = Vec::new();
         let can_overflow = frags.is_empty() && (ox == Overflow::Visible || oy == Overflow::Visible);
         let mut baseline = None;
         let mut at = |painter: &mut Self, shown: &Paragraph, origin: (f32, f32)| {
@@ -189,16 +247,23 @@ impl Painter {
                     walk.reveal,
                     roll.as_ref(),
                     range,
+                    Some(walk.scene.presented),
+                    walk.frame_dark,
                 ),
                 inline_opacity::Paint::End(index, opacity) => {
-                    if let Some((focused, accent)) = &focus {
-                        if groups.owner(kernel, *focused) == index {
-                            for mut shape in
-                                inline::focus_fragments(kernel, shown, &palette, *focused)
-                            {
-                                shape.rect.0 += origin.0;
-                                shape.rect.1 += origin.1;
-                                painter.field_ring(&shape, *accent, ts);
+                    for &(ringed, choice) in &rings {
+                        let Some(ringed_node) = kernel.node(ringed) else {
+                            continue;
+                        };
+                        if groups.owner(kernel, ringed) != index {
+                            continue;
+                        }
+                        for mut shape in inline::focus_fragments(kernel, shown, &palette, ringed) {
+                            shape.rect.0 += origin.0;
+                            shape.rect.1 += origin.1;
+                            match ringed == node.id {
+                                true => own_rings.push((shape, choice)),
+                                false => painter.paint_focus_ring(&ringed_node, choice, &shape, ts),
                             }
                         }
                     }
@@ -208,6 +273,9 @@ impl Painter {
                 }
             });
         };
+        if let Some(clip) = own {
+            self.backend.push_clip(clip, ts);
+        }
         if frags.is_empty() {
             // The kernel places the anonymous text item.
             at(
@@ -241,7 +309,13 @@ impl Painter {
             at(self, &shown, (content.0 + g.dx, content.1 + g.dy));
             self.backend.pop_clip();
         }
-        if let Some(inline) = inline_frame::Captured::new(kernel, node, &paragraph, &palette) {
+        if let Some(inline) = inline_frame::Captured::new(
+            kernel,
+            Some(walk.scene.presented),
+            node,
+            &paragraph,
+            &palette,
+        ) {
             let local_origin = (
                 geometry.inset.0 + kernel.text_item_box(node).map_or(0., |item| item.x),
                 geometry.inset.1
@@ -262,6 +336,14 @@ impl Painter {
             self.highlight_reader(&inline);
             self.row_inline(node.id, &inline);
             walk.inline.insert(node.id, inline);
+        }
+        if own.is_some() {
+            self.backend.pop_clip();
+        }
+        // An outline is outside the border box, where the box's own
+        // `overflow` clips nothing (CSS UI 4 §3.4, CSS Overflow 3 §3).
+        for (shape, choice) in own_rings {
+            self.paint_focus_ring(node, choice, &shape, ts);
         }
         baseline
     }
@@ -332,12 +414,30 @@ fn fragment_point(b: &PaintedBox, x: f32, y: f32) -> Option<(f32, f32)> {
     Some((x - tx, y - ty))
 }
 
+/// Resolve `node`'s painted hit slop once at paint time, `None` when zero.
+pub(super) fn node_hit_slop(kernel: &Kernel, node: &NodeRef<'_>) -> Option<Box<[f32; 4]>> {
+    if !node.style.may_have_hit_slop() {
+        return None;
+    }
+    let slop = node.style.hit_slop(&kernel.env_of(node.id));
+    (slop[0] + slop[1] + slop[2] + slop[3] > 0.0).then(|| Box::new(slop))
+}
+
 /// Whether a point outside a painted box is in its hit slop
 /// (`StyleProps::hit_slop`, Charlie, 2026-11-10): the box's own rectangle
 /// grown in its own space, under the clips it was painted with. A box placed
 /// by a perspective takes none.
 pub(crate) fn slop_hits(kernel: &Kernel, b: &PaintedBox, x: f32, y: f32) -> bool {
     slopped(kernel, b).is_some_and(|b| b.contains(x, y))
+}
+
+/// Whether a point is in `b`'s acknowledged-frame painted hit slop without
+/// reading the live kernel.
+pub(crate) fn painted_slop_hits(b: &PaintedBox, x: f32, y: f32) -> bool {
+    let Some(&slop) = b.hit_slop.as_deref() else {
+        return false;
+    };
+    slopped_by(b, slop).is_some_and(|b| b.contains(x, y))
 }
 
 /// Where `b`'s hit slop takes hits, before its clips; none without slop.
@@ -371,7 +471,11 @@ fn slopped(kernel: &Kernel, b: &PaintedBox) -> Option<PaintedBox> {
     if !node.style.may_have_hit_slop() {
         return None;
     }
-    let [t, r, bottom, l] = node.style.hit_slop(&kernel.env_of(node.id));
+    let slop = node.style.hit_slop(&kernel.env_of(node.id));
+    slopped_by(b, slop)
+}
+
+fn slopped_by(b: &PaintedBox, [t, r, bottom, l]: [f32; 4]) -> Option<PaintedBox> {
     if t + r + bottom + l <= 0.0 {
         return None;
     }

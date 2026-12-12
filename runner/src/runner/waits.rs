@@ -343,11 +343,7 @@ impl<D: DataSource> Runner<D> {
         if !once && (!next_ms.is_finite() || next_ms <= nominal) {
             return Err(RunnerError::ClockDidNotAdvance { timer: i });
         }
-        self.now_ms = if live {
-            self.now_ms.max(execution)
-        } else {
-            execution
-        };
+        self.now_ms = self.now_ms.max(execution);
         self.timers[i].next_ms = next_ms;
         self.clock.work_revision = self.clock.work_revision.wrapping_add(1);
         let kind = if frame {
@@ -567,5 +563,116 @@ mod tests {
         runner.set_live_clock(None);
         assert!(runner.frame_tasks(200.0).error.is_some());
         assert_eq!(runner.now_ms(), 10.0);
+    }
+
+    #[test]
+    fn timer_left_due_by_refused_next_does_not_rewind_clock_after_frame_tasks() {
+        use crate::{Answer, DataError, DataSource, Outcome, Request, Response, Store};
+
+        struct Queued {
+            fail_second: bool,
+            calls: usize,
+        }
+        impl DataSource for Queued {
+            fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+                Err(DataError::UnknownSource(source.into()))
+            }
+            fn answer(
+                &mut self,
+                _: &mut Store,
+                source: &str,
+                _: &[Value],
+            ) -> Result<Answer, DataError> {
+                if source != "push" {
+                    return Err(DataError::UnknownSource(source.into()));
+                }
+                self.calls += 1;
+                if self.calls == 1 {
+                    Ok(Answer::Later(Request::post_json(
+                        "https://example.test/q",
+                        "1",
+                    )))
+                } else if self.fail_second {
+                    // Return a wrong shape so `ask_send` refuses `next` (setting `stopped_on_next`).
+                    Ok(Answer::Now(Value::str("wrong-shape")))
+                } else {
+                    Ok(Answer::Now(Value::Number(2.0)))
+                }
+            }
+            fn parse(
+                &mut self,
+                _: &mut Store,
+                _: &str,
+                _: &[Value],
+                _: Outcome,
+            ) -> Result<Answer, DataError> {
+                Ok(Answer::Now(Value::Number(1.0)))
+            }
+        }
+
+        let source = r#"component App
+  state timer_at = -1
+  state frame_at = -1
+  mutation q as shape number queue
+  action kick
+    send q = push()
+    send q = push()
+  action on_timer
+    timer_at = performanceNow()
+  action on_frame
+    frame_at = performanceNow()
+  task due mount
+    after(15, on_timer)
+  task frames mount
+    every(frame, on_frame)
+  view
+    text "ok"
+"#;
+        let mut runner = Runner::boot(
+            contract::compile(source).unwrap(),
+            Queued {
+                fail_second: true,
+                calls: 0,
+            },
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        runner.present_frames(true);
+        runner.act("kick", vec![]).unwrap();
+        let req = runner.take_requests().pop().unwrap();
+        runner.advance(10.0).unwrap();
+        // Fulfilling the first send at t=10 arms the queued `next` at t=10.
+        runner
+            .fulfill(
+                req.ticket,
+                Outcome::Response(Response {
+                    status: 200,
+                    headers: vec![],
+                    body: vec![],
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        // `frame(20.0)` stops its prelude at t=10 on the refused `next`, leaving the
+        // t=15 timer due, then runs the frame task at t=20.0.
+        let framed = runner.frame(20.0);
+        assert!(framed.error.is_some());
+        assert_eq!(runner.slot("frame_at"), Some(&Value::Number(20.0)));
+        assert_eq!(runner.slot("timer_at"), Some(&Value::Number(-1.0)));
+        assert_eq!(runner.now_ms(), 20.0);
+
+        // Next advance fires the overdue t=15 timer without rewinding now_ms below 20.0.
+        runner.data().fail_second = false;
+        let next = runner.advance_timed(30.0);
+        assert!(next.error.is_none(), "{:?}", next.error);
+        assert_eq!(runner.slot("timer_at"), Some(&Value::Number(20.0)));
+        assert!(
+            next.receipts.iter().all(|t| t.at_ms >= 20.0),
+            "clock must stay monotonic: {:?}",
+            next.receipts.iter().map(|t| t.at_ms).collect::<Vec<_>>()
+        );
+        assert_eq!(runner.now_ms(), 30.0);
     }
 }

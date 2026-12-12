@@ -224,6 +224,7 @@ fn all_event_payload_arities_share_the_lowering_rule() {
         ("transformrelease", 6),
         ("reachstart", 0),
         ("reachend", 0),
+        ("visiblerangechange", 2),
     ] {
         assert_eq!(
             contract_analyze::handler_arity(event, 0),

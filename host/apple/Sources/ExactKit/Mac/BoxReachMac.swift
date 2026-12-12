@@ -16,15 +16,21 @@ extension NSView {
 
 extension NodeView {
     /// Each edge's distance past its laid-out border box that the box is drawn (`setReach`), zero for most boxes.
-    package var reach: NSEdgeInsets { BoxReach.reaches.object(forKey: self)?.edges ?? NSEdgeInsetsZero }
+    package var reach: NSEdgeInsets {
+        guard hasReachState else { return NSEdgeInsetsZero }
+        return BoxReach.reaches.object(forKey: self)?.edges ?? NSEdgeInsetsZero
+    }
 
     /// Each edge's distance past its laid-out border box covered to enclose reached descendants or a reached scroll
     /// view so AppKit propagates `safeAreaInsets` natively (LLP 1123 D13).
-    package var cover: NSEdgeInsets { BoxReach.reaches.object(forKey: self)?.cover ?? NSEdgeInsetsZero }
+    package var cover: NSEdgeInsets {
+        guard hasReachState else { return NSEdgeInsetsZero }
+        return BoxReach.reaches.object(forKey: self)?.cover ?? NSEdgeInsetsZero
+    }
 
     /// Whether this box's frame is outset by either its own reach or ancestor cover.
     package var hasFrameOutset: Bool {
-        guard let box = BoxReach.reaches.object(forKey: self) else { return false }
+        guard hasReachState, let box = BoxReach.reaches.object(forKey: self) else { return false }
         return !NSEdgeInsetsEqual(box.edges, NSEdgeInsetsZero) || !NSEdgeInsetsEqual(box.cover, NSEdgeInsetsZero)
     }
 
@@ -274,7 +280,14 @@ extension NodeView {
             || old["clip_path"] != s["clip_path"] || old["mask_image"] != s["mask_image"]
             || old["filter"] != s["filter"] || old["backdrop_filter"] != s["backdrop_filter"]
             || old["perspective"] != s["perspective"] else { return }
-        syncCoverAfterReachChange()
+        if presenter?.isApplying == true {
+            presenter?.ownerTerms.noteCoverDirty(id)
+            return
+        }
+        let next = requiredCover()
+        guard !NSEdgeInsetsEqual(next, cover) else { return }
+        setCover(next, forceFrame: false)
+        syncAncestorsCover()
     }
 
     /// Repaints the box's layer when its cover-only strip appears, changes, or disappears.
@@ -288,8 +301,10 @@ extension NodeView {
     private func storeBoxReach(_ state: BoxReach) {
         if NSEdgeInsetsEqual(state.edges, NSEdgeInsetsZero) && NSEdgeInsetsEqual(state.cover, NSEdgeInsetsZero) {
             BoxReach.reaches.removeObject(forKey: self)
+            hasReachState = false
         } else {
             BoxReach.reaches.setObject(state, forKey: self)
+            hasReachState = true
         }
     }
 

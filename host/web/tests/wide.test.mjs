@@ -38,14 +38,15 @@ const tabs = (bar) => `<main id="nav" navigationKey="2" navigationBack="back" st
     ${bar}
   </main>`;
 const BAR = `<div role="tablist" id="bar" style="display:flex;flex-direction:row"><button role="tab" id="tab1" aria-controls="p1" aria-selected="true" data-button-style="bordered" data-native style="flex:1 1 0%"><img alt=""><span data-exact-text>People</span></button><button role="tab" id="tab2" aria-controls="p2" aria-selected="false" data-button-style="bordered" data-native style="flex:1 1 0%"><img alt=""><span data-exact-text>Saved</span></button></div>`;
-const page = (body, routePaths = [], waitForActivation = false) => style + `<div id="exact-root">${body}</div><span id="secondary" style="position:absolute;color:var(--exact-secondary-label)"></span>
+// `dispatch`: the root's `navigate`, as source (`navigation.connect`); by default no handler hears it
+const page = (body, routePaths = [], waitForActivation = false, dispatch = '() => false') => style + `<div id="exact-root">${body}</div><span id="secondary" style="position:absolute;color:var(--exact-secondary-label)"></span>
 <script type="module">
   import { navigation, unselected } from './navigation.js';
   const root = document.getElementById('exact-root');
   window.calls = [];
   window.errors = [];
   addEventListener('error', event => errors.push(event.message));
-  navigation.connect(root, () => false, line => calls.push(line), id => calls.push('host back ' + id), null, href => ${JSON.stringify(routePaths)}.includes(href), ${waitForActivation});
+  navigation.connect(root, ${dispatch}, line => calls.push(line), id => calls.push('host back ' + id), null, href => ${JSON.stringify(routePaths)}.includes(href), ${waitForActivation});
   window.activate = () => navigation.activate(root, line => calls.push(line));
   window.select = key => { document.getElementById('nav').setAttribute('navigationKey', key); navigation.project(root, () => {}); };
   const locations = new Map();
@@ -168,12 +169,10 @@ check('the root bar along the bottom follows its edges and leaves the window its
     expect(await evaluate(`{ const bar = document.getElementById('bar'), grow = document.getElementById('grow'); bar.style.height = '85px'; bar.style.boxSizing = 'border-box';
       frames().then(() => { grow.style.height = '64px'; document.getElementById('nav').className = 'committed'; select(2); const off = bottoms(['bar', 'panels']); grow.style.height = '0px'; return frames().then(() => [off, bottoms(['bar', 'panels'])]); })
         .then(seen => { bar.style.height = bar.style.boxSizing = ''; return seen; }) }`)).toEqual([['0px 0px', '34px'], ['7px 27px', '0px']]);
-    // A window resize is delivered to the host's root, so the bar is placed in the frame that lays the new height out:
-    // the resize's own frame callback reads the bar unplaced, and the next frame's reads it before a placement that
-    // waited would run
-    await evaluate(`document.getElementById('grow').style.height = 'max(0px, 100vh - 800px)'; window.resized = new Promise(done => addEventListener('resize', () => requestAnimationFrame(() => { const before = bottoms(['bar', 'panels']); requestAnimationFrame(() => done([before, bottoms(['bar', 'panels'])])); }), { once: true })); 0`);
+    // A window resize reprojects with the new viewport height, placing the bar in the resize's own frame
+    await evaluate(`document.getElementById('grow').style.height = 'max(0px, 100vh - 800px)'; window.resized = new Promise(done => addEventListener('resize', () => requestAnimationFrame(() => { const first = bottoms(['bar', 'panels']); requestAnimationFrame(() => done([first, bottoms(['bar', 'panels'])])); }), { once: true })); 0`);
     await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 864, deviceScaleFactor: 1, mobile: false });
-    expect(await evaluate(`resized`)).toEqual([['7px 27px', '0px'], ['0px 0px', '34px']]);
+    expect(await evaluate(`resized`)).toEqual([['0px 0px', '34px'], ['0px 0px', '34px']]);
     await size(390);
     expect(await evaluate(`document.getElementById('grow').style.height = '0px'; bottoms(['bar', 'panels'])`)).toEqual(['7px 27px', '0px']);
     // A dialog in the top layer from within the panel reads the window's inset
@@ -230,7 +229,7 @@ check('the unplaced root tab bar clears the bottom inset on narrow and folded wi
       ['authored appearance', bar => bar.setAttribute('data-exact-said', 'appearance')],
       ['authored position', bar => bar.setAttribute('data-exact-said', 'position')],
       ['a column of tabs', bar => bar.setAttribute('data-exact-said', 'flex-direction')],
-      ['hidden', bar => bar.setAttribute('style', 'display:none;flex-direction:row')],
+      ['hidden', bar => { bar.setAttribute('style', 'display:none;flex-direction:row'); bar.setAttribute('data-exact-hidden', ''); }],
       ['hidden by a class', bar => bar.setAttribute('data-exact-hidden', '')],
       ['after another tablist', bar => { const first = bar.cloneNode(true); first.removeAttribute('id'); bar.before(first); }],
       ['followed by a footer', bar => bar.after(Object.assign(document.createElement('footer'), { textContent: 'After' }))],
@@ -1368,6 +1367,27 @@ check('nested navigation roots naming one Back control id leave each other\'s ma
     expect(await evaluate(markOf('i2'))).toBe('');
     expect(await evaluate(quietMarks)).toBe(0);
   });
+}, 60000);
+
+// The detail's top, pushed over the detail's first route beside the inspector's column, draws the bar's Back, which goes
+// back past it and the inspector's route as a pop of that top takes both (the inspector, LLP 1127 §7): the root's
+// `navigate` to the route beneath, which the app answers here by selecting it. While the inspector's own Back control
+// is disabled, the Back is refused, as that route's Back is.
+check('the bar\'s Back of a detail beside the inspector\'s column goes back past both', async () => {
+  const insp = `<div navigationKey="3" data-exact-visit="3" id="r3" navigationPresentation="modal" data-navigationinspector="true" style="${abs}"><header><button id="back" data-exact-on="press" onclick="select(4)">Close</button><h2>Info</h2></header></div>`;
+  const html = `<main id="nav" navigationKey="3" navigationBack="back" style="width:100%;height:100%;position:relative">${list('r1', 1)}${detail('r2', 2)}${detail('r4', 4)}${insp}</main>`;
+  const answer = `location => { calls.push('navigate ' + location); if (location === '/two') select('2'); return true; }`;
+  await inChrome(page(html, [], false, answer), async (evaluate) => {
+    await evaluate(`push('1', '/one'); push('2', '/two'); push('4', '/four'); push('3', '/three')`);
+    expect(await evaluate(`[document.getElementById('r3').getAttribute('data-exact-split'), shown('r4'), shown('r3'), back('r4')]`))
+      .toEqual(['inspector', true, true, true]);
+    const clickBack = `calls.length = 0; document.querySelector('#r4 > header').shadowRoot.querySelector('button').click()`;
+    const after = `[calls, document.getElementById('nav').getAttribute('navigationKey'), document.getElementById('r3').hasAttribute('data-exact-split'), shown('r2')]`;
+    await evaluate(`document.querySelector('#r3 #back').disabled = true; ${clickBack}`);
+    expect(await evaluate(after)).toEqual([['app bar: Back refused: its id="back" control is disabled or inert'], '3', true, false]);
+    await evaluate(`document.querySelector('#r3 #back').disabled = false; ${clickBack}`);
+    expect(await evaluate(after)).toEqual([['navigate /two'], '2', false, true]);
+  }, 1280);
 }, 60000);
 
 // LLP 1127 D14 & D19 (r45): a modal route with `navigationInspector=true` projects as a non-modal trailing column

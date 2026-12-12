@@ -901,3 +901,45 @@ fn set_row_and_history_treat_media_rows_as_code() {
     assert_eq!(compared["ok"]["files"][0]["code"], true, "{compared}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adding_a_colour_token_matching_an_undeclared_var_fallback_is_refused() {
+    let dir = app("var-fallback-write-check", DESIGN);
+    let file = dir.join("app.contract");
+    let design = dir.join("app.forma");
+    let view =
+        "component App\n  view\n    column padding=\"0 var(--gutter, 4px)\"\n      text \"hi\"\n";
+    std::fs::write(&file, view).unwrap();
+    let mut s = Serve::start(&dir, &[]);
+    // Prime the row map on the passing build (where `gutter` is not yet a token).
+    let (described, _) = s.ask(json!({"method": "describe"}));
+    assert!(described["ok"].is_object(), "{described}");
+
+    // Adding a colour token named `gutter` would turn `0 var(--gutter, 4px)` into
+    // `0 gutter` on the next build and break padding: refuse before writing.
+    let before = std::fs::read_to_string(&design).unwrap();
+    let (refused, _) = s.ask(json!({
+        "method": "transaction",
+        "client": "one",
+        "files": {"app.forma": digest(&design)},
+        "ops": [{"op": "add-token", "name": "gutter", "kind": "color", "value": "#112233"}],
+    }));
+    assert!(
+        refused["error"]["diagnostics"].is_array(),
+        "expected colour token to be refused for length var(--gutter, 4px): {refused}"
+    );
+    assert_eq!(std::fs::read_to_string(&design).unwrap(), before);
+
+    // Adding a length token named `gutter` is valid for padding and succeeds.
+    let (accepted, _) = s.ask(json!({
+        "method": "transaction",
+        "client": "one",
+        "files": {"app.forma": digest(&design)},
+        "ops": [{"op": "add-token", "name": "gutter", "kind": "length", "value": "8px"}],
+    }));
+    assert!(
+        accepted["ok"].is_object(),
+        "expected length token to be accepted: {accepted}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

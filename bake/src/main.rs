@@ -204,6 +204,10 @@ fn parse_links_overrides(raw: &str) -> Result<Vec<(String, String)>, String> {
 /// or with `--json` the id and every input it digests. Callers can supply
 /// source grants from a completed bake without linking the native host.
 fn compat(args: &[String]) -> ExitCode {
+    // `exact-bake compat` is a standalone CLI query, never a Cargo build script:
+    // keep `OUT_DIR` available for reading `app.plan` / writing `EXACT_BAKE_OUTPUT`
+    // while suppressing `cargo:` stdout directives ahead of `--json` output.
+    exact_bake::suppress_cargo_directives();
     const USAGE: &str = "usage: exact-bake compat <app-dir> --platform <ios|macos|linux|android|web> [--target <triple>] [--host <crate>] [--host-features <csv>] [--build-host <triple>] [--whole-lock] [--target-cfg <json>] [--links-overrides <json>] [--grants <text>] [--rust-grants <text>] [--settings <json>] [--json]";
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         println!("{USAGE}");

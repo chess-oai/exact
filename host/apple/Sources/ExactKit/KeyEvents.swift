@@ -98,8 +98,13 @@ extension Presenter {
     /// `stopPropagation()` is the last. True when one called
     /// `preventDefault()`: the caller skips the default action.
     func keyDown(at target: NodeView?, _ name: String, held: String = "", code: String = "", repeats: Bool = false, composing: Bool = false) -> Bool {
+        if !composing, let target { fieldSelections.flushEndedCompositionIfUnmarked(target) }
         #if canImport(UIKit)
         supersedePress()
+        if !held.contains("Meta+"), !held.contains("Control+"), !held.contains("Alt+"),
+           !["Meta", "Control", "Alt"].contains(name) {
+            focusByKeyboard = true
+        }
         #endif
         let prevented = keyEvent("key", at: target, KeyPress(held + name, code: code, repeats: repeats, composing: composing))
         #if os(iOS)
@@ -266,7 +271,9 @@ extension Presenter {
         let responder = (window ?? event.window)?.firstResponder
         let composing = composes(event, at: responder)
         if !passesComposition(event, at: responder) { return false }
-        return keyEvent("key", at: keyPath(responder, in: window ?? event.window), KeyPress(KeyCodes.held(event.modifierFlags) + NodeView.keyName(event),
+        let target = keyPath(responder, in: window ?? event.window)
+        if !composing, let target { fieldSelections.flushEndedCompositionIfUnmarked(target) }
+        return keyEvent("key", at: target, KeyPress(KeyCodes.held(event.modifierFlags) + NodeView.keyName(event),
                         code: KeyCodes.code(event), repeats: event.type == .keyDown && event.isARepeat, composing: composing), inline: (responder as? InlineKeyView)?.id)
     }
     /// A keyup at the window's first responder, a modifier's (a flags change
@@ -278,8 +285,11 @@ extension Presenter {
         guard event.type == .keyUp || event.type == .flagsChanged && KeyCodes.released(event) else { return }
         let responder = (window ?? event.window)?.firstResponder
         if !passesComposition(event, at: responder) { return }
-        _ = keyEvent("keyup", at: keyPath(responder, in: window ?? event.window), KeyPress(KeyCodes.held(event.modifierFlags) + NodeView.keyName(event),
-                     code: KeyCodes.code(event), up: true, composing: composes(event, at: responder)), inline: (responder as? InlineKeyView)?.id)
+        let composing = composes(event, at: responder)
+        let target = keyPath(responder, in: window ?? event.window)
+        if !composing, let target { fieldSelections.flushEndedCompositionIfUnmarked(target) }
+        _ = keyEvent("keyup", at: target, KeyPress(KeyCodes.held(event.modifierFlags) + NodeView.keyName(event),
+                     code: KeyCodes.code(event), up: true, composing: composing), inline: (responder as? InlineKeyView)?.id)
     }
     /// A key's `isComposing`: a modifier's own press or release while an
     /// input method composes text at `responder`, as Chrome reports one.
@@ -327,9 +337,10 @@ extension Presenter {
     /// press inside the field's node (its text, padding or scroller) is the
     /// input method's own or the field's.
     func commitCompositionBefore(_ press: NSEvent) {
-        guard let window = press.window, let editor = window.firstResponder as? NSTextView, editor.hasMarkedText(),
+        guard let window = press.window, let editor = window.firstResponder as? NSTextView,
               let node = keyTarget(editor), !node.bounds.contains(node.convert(press.locationInWindow, from: nil)) else { return }
-        node.commitComposition(in: editor)
+        if editor.hasMarkedText() { node.commitComposition(in: editor) }
+        else { fieldSelections.flushEndedCompositionIfUnmarked(node) }
     }
     /// A keydown that was a ⌘ chord ending a composition (`endComposition`).
     func endedComposition(_ event: NSEvent?) -> Bool {
@@ -351,6 +362,7 @@ extension Presenter {
     /// never reach the page.
     package func keyTarget(_ responder: NSResponder?) -> NodeView? {
         if let run = responder as? InlineKeyView { return run.owner }
+        if let shape = responder as? SvgKeyView { return shape.owner }
         guard let view = responder as? NSView else { return nil }
         var next: NSView? = view
         #if os(macOS)
@@ -489,9 +501,11 @@ extension NodeView {
         guard command, down else { return false }
         if let f = field {
             f.unmarkText()
+            if f.markedTextRange == nil { finishCompositionIfEnded(text: f.text ?? "") }
             if f.markedTextRange == nil, let held = pendingValue { writeValue(held, into: f) }
         } else if let t = textArea {
             t.unmarkText()
+            if t.markedTextRange == nil { finishCompositionIfEnded(text: t.text ?? "") }
             if t.markedTextRange == nil, let held = pendingValue { writeValue(held, into: t) }
         }
         return true

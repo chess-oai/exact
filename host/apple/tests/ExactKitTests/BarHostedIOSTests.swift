@@ -381,6 +381,18 @@ final class BarHostedIOSTests: XCTestCase {
         XCTAssertEqual(p.views[2]?.container.subviews.compactMap { ($0 as? NodeView)?.id }, [3, 4, 5], "at its place")
     }
 
+    /// A readout takes no part in the bar's shared background: an item that
+    /// shares one still draws it while the item enters or leaves the bar, the
+    /// square flash behind a readout with none.
+    func testAReadoutTakesNoPartInTheBarsSharedBackground() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("shared backgrounds are the iOS 26 bar's") }
+        let p = route([status(4), text(5, "Syncing")], kids: [4, 5])
+        let route = RouteController(try XCTUnwrap(p.views[1]))
+        let item = try XCTUnwrap(p.navigationHost.barItems(try bar(p).trailing, route).first)
+        XCTAssertTrue(item.hidesSharedBackground, "a readout presses nothing: no glass")
+        XCTAssertFalse(item.sharesBackground, "and no part in the bar's shared background")
+    }
+
     /// UIKit brings an item into the bar at the size its view has then, and
     /// takes it out with an animation that shows its view (D3). A readout's
     /// item is in the bar while its element has a size: a new element's comes

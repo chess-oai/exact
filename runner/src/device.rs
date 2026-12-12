@@ -264,10 +264,11 @@ pub const DEVICES: &[Device] = &[
         tvos: false,
         ..ROW
     },
-    // @ref LLP 1133.033 D12 (amended 2026-12-01; expo/exact#2348) — VoIP push
-    // wakes for `@exact/calls`. Requires `device.calls` (not `device.notifications`
-    // or `device.push`), names no purpose, derives `aps-environment`, and
-    // registers `.voIP` `PKPushRegistry` at launch on iOS.
+    // @ref LLP 1133.033 D12 (amended 2026-12-01; expo/exact#2348) — Incoming-call
+    // push wakes for `@exact/calls`. Requires `device.calls` (not `device.notifications`
+    // or `device.push`), names no purpose, derives `aps-environment` + `.voIP`
+    // `PKPushRegistry` on iOS, and enables `exact-call` high-priority FCM wake
+    // delivery + `callsPushSubscription()` on Android.
     Device {
         name: "calls-push",
         sandbox: Some(sandbox::NONE),
@@ -626,6 +627,16 @@ pub const DEVICES: &[Device] = &[
         input: Some(Input::Shortcut),
         ..ROW
     },
+    // Listen-only outside pointer button edges (LLP 1133.025 D3a): macOS and
+    // Windows ask no consent prompt, so the line names no purpose. Desktop only.
+    Device {
+        name: "global-pointer",
+        sandbox: Some(sandbox::NONE),
+        purpose: false,
+        tvos: false,
+        input: Some(Input::Pointer),
+        ..ROW
+    },
     // @ref LLP 1178 D4 — the displays and the pointer. Only the web asks:
     // the browser's own prompt, which shows no purpose, behind the
     // `window-management` policy feature. Natively nothing asks, and the line
@@ -635,6 +646,19 @@ pub const DEVICES: &[Device] = &[
         sandbox: Some(sandbox::NONE),
         purpose: false,
         web: Some("window-management"),
+        tvos: false,
+        ..ROW
+    },
+    // @ref LLP 1133.025 D1a — cross-app accessibility hit testing
+    // (`@exact/desktop-accessibility`). macOS has no usage string or sandbox
+    // entitlement (it requires an unsandboxed app and Accessibility trust in
+    // System Settings); Windows reads UI Automation without prompting.
+    Device {
+        name: "accessibility",
+        sandbox: Some(Sandbox::Refused(
+            "cross-app accessibility requires an unsandboxed macOS app",
+        )),
+        purpose: false,
         tvos: false,
         ..ROW
     },

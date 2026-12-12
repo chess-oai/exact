@@ -73,9 +73,7 @@ extern "C" {
     fn CFDictionaryGetKeysAndValues(value: CFTypeRef, keys: *mut CFTypeRef, values: *mut CFTypeRef);
     #[cfg(any(target_os = "watchos", test))]
     fn CFArrayGetTypeID() -> usize;
-    #[cfg(any(target_os = "watchos", test))]
     fn CFBooleanGetTypeID() -> usize;
-    #[cfg(any(target_os = "watchos", test))]
     fn CFBooleanGetValue(value: CFTypeRef) -> u8;
 }
 
@@ -97,6 +95,17 @@ fn bundle_string(bundle: CFTypeRef, key: &str) -> Option<String> {
     rust_string(value).filter(|s| !s.is_empty())
 }
 
+/// A boolean `true` value from the main bundle's `Info.plist`.
+fn bundle_bool(bundle: CFTypeRef, key: &str) -> bool {
+    let Some(key) = cf_string(key) else {
+        return false;
+    };
+    // SAFETY: `bundle` is the process-lifetime main bundle; `key.0` is a live CFString.
+    let value = unsafe { CFBundleGetValueForInfoDictionaryKey(bundle, key.0) };
+    !value.is_null()
+        && unsafe { CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue(value) != 0 }
+}
+
 /// The signed bundle's install identity (LLP 1211.001 D1): `CFBundleIdentifier`
 /// on an app bundle (`CFBundlePackageType == "APPL"`, non-watch), and
 /// `ExactAppIdentifier` on extensions and watch targets so they resolve to
@@ -109,6 +118,7 @@ pub(crate) fn bundle_install_id() -> Option<String> {
         return None;
     }
     if cfg!(target_os = "watchos")
+        || bundle_bool(bundle, "WKApplication")
         || bundle_string(bundle, "CFBundlePackageType").as_deref() != Some("APPL")
     {
         return bundle_string(bundle, "ExactAppIdentifier");

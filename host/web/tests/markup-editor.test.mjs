@@ -116,13 +116,14 @@ async function dragSelection(page, field, from, to, destination, copy = false, c
     window.dragDone = new Promise(ok => el.addEventListener(changed ? 'input' : 'dragend', ok, { once: true }));
   }, changed);
   const cdp = page.context().browser().browserType().name() === 'chromium' ? await page.context().newCDPSession(page) : null;
-  if (copy) await page.keyboard.down('Alt');
+  const [copyKey, copyModifier] = process.platform === 'darwin' ? ['Alt', 1] : ['Control', 2];
+  if (copy) await page.keyboard.down(copyKey);
   try {
     await page.mouse.move(points.from.x, points.from.y);
     if (cdp) {
       await cdp.send('Input.setInterceptDrags', { enabled: true });
       const dragged = new Promise(ok => cdp.once('Input.dragIntercepted', ok));
-      const timestamp = Date.now() / 1000, modifiers = copy ? 1 : 0;
+      const timestamp = Date.now() / 1000, modifiers = copy ? copyModifier : 0;
       // Chromium's macOS text-drag threshold is time since the press.
       // Encode the held press in native timestamps, without sleeping.
       await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...points.from,
@@ -141,7 +142,7 @@ async function dragSelection(page, field, from, to, destination, copy = false, c
     }
     await page.evaluate(() => window.dragDone.then(() => {}));
   } finally {
-    if (copy) await page.keyboard.up('Alt');
+    if (copy) await page.keyboard.up(copyKey);
     if (cdp) { await cdp.send('Input.setInterceptDrags', { enabled: false }); await cdp.detach(); }
   }
 }
@@ -198,6 +199,10 @@ for (const engine of engines) engineTest[engine](`${engine}: ${engine === 'webki
     });
   }
 }, 60000);
+
+engineTest.chromium('chromium: replacing Markdown with more lines than a function can take as arguments', () => editor('chromium', '', async (_, field) => {
+  expect(await field.evaluate(el => { el.value = 'x\n'.repeat(130000); return el.childElementCount; })).toBe(130001);
+}), 60000);
 
 engineTest.chromium('chromium: a Markdown drag can copy, leave the editor or be cancelled', async () => {
   const source = 'alpha beta gamma delta';

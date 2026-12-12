@@ -163,18 +163,27 @@ fn glass_group_and_intersect_margin_read_an_inline_enum_literal() {
 }
 
 #[test]
-fn an_anchor_inset_arm_in_an_inline_enum_prop_does_not_skip_other_arms() {
-    let src = "\
+fn an_anchor_inset_arm_in_an_inline_enum_prop_refuses_like_named_and_string() {
+    let make = |ty: &str| {
+        format!(
+            "\
+enum Named
+  \"anchor(bottom)\"
+  \"bogus\"
 component App
   state pick = true
   view
     T(p=(pick ? \"anchor(bottom)\" : \"bogus\"))
 component T
   props
-    p: enum<\"anchor(bottom)\", \"bogus\">
+    p: {ty}
   view
     view top=p
-";
-    let bad = contract::compile(src).unwrap_err();
-    assert_eq!(bad.id, "lower-attr-value");
+"
+        )
+    };
+    for ty in ["string", "Named", "enum<\"anchor(bottom)\", \"bogus\">"] {
+        let bad = contract::compile(&make(ty)).unwrap_err();
+        assert_eq!(bad.id, "lower-anchor-inset", "{ty}: {bad}");
+    }
 }

@@ -53,7 +53,7 @@ package enum ScrollportBars {
         init(_ parent: NodeView, _ ids: [UInt32]) { (self.parent, self.ids) = (parent, ids) }
     }
 
-    nonisolated(unsafe) static let states = NSMapTable<Presenter, State>.weakToStrongObjects()
+    nonisolated(unsafe) static let states = NSMapTable<Presenter, State>(keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory)
     nonisolated(unsafe) static let holders = NSMapTable<NodeView, ScrollportHolder>.weakToWeakObjects()
 
     package static func reset(in presenter: Presenter) {

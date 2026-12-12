@@ -520,9 +520,7 @@ def select (r : Router) (name : String) : Verb :=
     let r := if r.tab == name then setStack r i (·.take 1) else r
     .ok { r with tab := name }
 
-/-- Stay, pop to the nearest selected occurrence, select another tab's top,
-or push — in that order, comparing canonical locations. -/
-def go (t : Table) (r : Router) (location : String) : Verb :=
+private def moveTo (t : Table) (r : Router) (location : String) (returns : Bool) : Verb :=
   let url := canonical location
   if (matchIndex t url).isNone then .error (noMatch location) else
   let s := stack r
@@ -533,8 +531,8 @@ def go (t : Table) (r : Router) (location : String) : Verb :=
     match s.getLast? with
     | .some e => if write then s.dropLast ++ [{ e with fragment }] else s
     | .none => s
-  -- `rposition`: the last occurrence.
-  let pos := (s.zipIdx.filter (·.1.url == url)).getLast?.map (·.2)
+  -- `rposition`: the last occurrence (restricted to the top when `!returns`).
+  let pos := (s.zipIdx.filter (fun (e, i) => e.url == url && (returns || i + 1 == s.length))).getLast?.map (·.2)
   match pos with
   | .some p =>
     match selected r with
@@ -545,9 +543,29 @@ def go (t : Table) (r : Router) (location : String) : Verb :=
     | .some i => select (setStack r i (withFragment !fragment.isEmpty)) ((r.tabs[i]?.map (·.name)).getD "")
     | .none => push t r location
 
+/-- Stay, pop to the nearest selected occurrence, select another tab's top,
+or push — in that order, comparing canonical locations. -/
+def go (t : Table) (r : Router) (location : String) : Verb :=
+  moveTo t r location true
+
+/-- `go` without popping to a visit beneath on the selected stack: stay at the
+top, select another tab's top, or push (LLP 1115.000 D4.3). -/
+def follow (t : Table) (r : Router) (location : String) : Verb :=
+  moveTo t r location false
+
 /-- Seed every tab at its root, the location's own tab at its chain's root
 visit, then open the launch location. -/
 def launch (t : Table) (location : String) : Verb := «open» t {} location
+
+#guard
+  let t : Table := [{ name := "home", pattern := "/", tab := true }, { name := "other", pattern := "/other" }]
+  let urls (v : Verb) := match v with | .ok r => (stack r).map (·.url) | .error _ => []
+  match launch t "/" >>= (go t · "/other") with
+  | .ok r =>
+      urls (go t r "/") == ["/"]
+      && urls (follow t r "/") == ["/", "/other", "/"]
+      && urls (follow t r "/other") == ["/", "/other"]
+  | .error _ => false
 
 /-! ## The plan boundary (`runner/src/runner/router.rs`) -/
 

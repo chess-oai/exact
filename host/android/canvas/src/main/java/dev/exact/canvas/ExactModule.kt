@@ -142,6 +142,9 @@ internal class ModuleSession private constructor(private val owner: Owner?) {
         @JvmStatic fun sync(body: String): String = try { Extensions.sync(JSONObject(body)) }
         catch (e: Exception) { "!" + (e.message ?: e.javaClass.simpleName) }
 
+        /** Reserve the next Android clipboard write sequence ticket synchronously for Contract `copyText` (LLP 1133.006 D2). */
+        @JvmStatic fun beginClipboardWrite(): Long = AgentClipboard.beginWrite(notify = false)
+
         @JvmStatic fun open(context: Context): ModuleSession? = try {
             val type = Class.forName("exact.app.Module", false, context.classLoader).asSubclass(ExactModule::class.java)
             val owner = Exact.owner

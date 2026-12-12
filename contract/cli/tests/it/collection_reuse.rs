@@ -6,11 +6,13 @@ use exact_kernel::{Kernel, NodeKey, PropId, ViewId};
 use exact_plan::Value;
 use exact_runner::{CollectionFeedback, DataError, DataSource, Runner};
 
+/// `rows(base)`: this many items, their ids from `base` (0 when absent).
 struct Rows(usize);
 impl DataSource for Rows {
-    fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+    fn query(&mut self, _: &str, args: &[Value]) -> Result<Value, DataError> {
+        let base = args.first().and_then(Value::as_number).unwrap_or(0.) as usize;
         Ok(Value::list(
-            (0..self.0)
+            (base..base + self.0)
                 .map(|i| {
                     Value::record(vec![
                         Value::Number(i as f64),
@@ -460,4 +462,113 @@ fn a_slice_holds_the_rows_its_window_still_needs() {
     // A viewport before, the view, three after (64 px rows in 320), and
     // what one pass's travel leaves behind for the next.
     assert!(most <= 25 + 12, "{most} rows mounted");
+}
+
+/// [`SOURCE`] with a button that replaces every item with another.
+fn replacing() -> String {
+    SOURCE
+        .replace(
+            "  resource rows = rows() as shape Item[]\n",
+            "  state base = 0\n  action next\n    base = base + 1000\n  resource rows = rows(base) as shape Item[]\n",
+        )
+        .replace(
+            "    list virtualized=true height=320 estimated-item-height=64 testId=\"list\"\n      for x in rows key=x.id\n        Row(x=x)\n",
+            "    column\n      button press=next testId=\"next\"\n        text \"next\"\n      list virtualized=true height=320 estimated-item-height=64 testId=\"list\"\n        for x in rows key=x.id\n          Row(x=x)\n",
+        )
+}
+
+/// A runner that also rebinds the rows whose items an update took out.
+fn updating(source: &str) -> Runner<Source> {
+    let mut r = boot(source, true);
+    r.set_row_reuse_on_update(true);
+    r
+}
+
+/// Press the button that replaces the items: the commit's receipt.
+fn replace(r: &mut Runner<Source>) -> exact_kernel::CommitReceipt {
+    let k = r.kernel();
+    let next = k.node_by_key(k.find_by_test_id("next")[0]).unwrap().id;
+    r.dispatch(next, exact_runner::Event::Press).unwrap()
+}
+
+/// A data update that replaces every item rebinds the rows whose items left
+/// to the items that came, as a scroll rebinds the rows that leave its
+/// window: no row is destroyed or built, and each shows what a row built
+/// for its item shows.
+#[test]
+fn an_update_that_replaces_the_items_rebinds_their_rows() {
+    let (mut fresh, mut reused) = (boot(&replacing(), false), updating(&replacing()));
+    report(&mut fresh, 0.);
+    report(&mut reused, 0.);
+    let before: Vec<ViewId> = reused.collections()[0]
+        .rows
+        .iter()
+        .map(|row| row.view)
+        .collect();
+    replace(&mut fresh);
+    let receipt = replace(&mut reused);
+    assert_eq!(reused.last_instance_work().rows_rebound, before.len());
+    let (a, b) = (rows(&fresh), rows(&reused));
+    assert_eq!(a, b);
+    let now = &reused.collections()[0].rows;
+    assert_eq!(now.len(), before.len());
+    for row in now {
+        assert!(before.contains(&row.view), "row {} was built", row.index);
+        let wrapper = reused.kernel().node(row.view).unwrap();
+        assert!(receipt.renewed.contains(&wrapper.key));
+        assert_eq!(
+            wrapper.props.str(PropId::ListItemKey),
+            Some(format!("n:{}", 1000 + row.index).as_str())
+        );
+    }
+}
+
+/// A row holding focus is not rebound when its item leaves: it goes, and
+/// the item that takes its place is built.
+#[test]
+fn a_focused_row_whose_item_left_is_not_rebound() {
+    let mut r = updating(&replacing());
+    report(&mut r, 0.);
+    let mounted = r.collections()[0].rows.clone();
+    let mut f = facts(&r, 0.);
+    f.focus_view = Some(mounted[1].root);
+    r.collection_feedback(f).unwrap();
+    replace(&mut r);
+    assert_eq!(r.last_instance_work().rows_rebound, mounted.len() - 1);
+    assert!(r.kernel().node(mounted[1].view).is_none());
+}
+
+/// A row whose exit animation an `@media` block names is not rebound when
+/// its item leaves: it exits, as a row whose own rows name one does.
+#[test]
+fn a_row_whose_media_names_an_exit_is_not_rebound_when_its_item_leaves() {
+    let root = "    column testId=`row-${x.id}` height=64 press=toggle transition=\"opacity 200ms\" opacity=(x.even ? 1 : 0.5)\n";
+    let source = replacing().replace(
+        root,
+        &format!(
+            "{root}      @media (min-width: 0px)\n        -exact-exit-animation=\"fade 1s\"\n"
+        ),
+    );
+    let mut r = updating(&source);
+    r.set_viewport(640., 900.).unwrap();
+    report(&mut r, 0.);
+    let mounted = r.collections()[0].rows.len();
+    let receipt = replace(&mut r);
+    assert_eq!(r.last_instance_work().rows_rebound, 0);
+    assert_eq!(receipt.exits.len(), mounted);
+}
+
+/// Row reuse alone rebinds on a scroll: an update that replaces the items
+/// builds their rows and destroys the old ones, as without reuse.
+#[test]
+fn row_reuse_alone_does_not_rebind_on_an_update() {
+    let mut r = boot(&replacing(), true);
+    report(&mut r, 0.);
+    let before: Vec<ViewId> = r.collections()[0].rows.iter().map(|row| row.view).collect();
+    let receipt = replace(&mut r);
+    assert_eq!(r.last_instance_work().rows_rebound, 0);
+    assert!(receipt.renewed.is_empty());
+    let rows = &r.collections()[0].rows;
+    assert_eq!(rows.len(), before.len());
+    assert!(rows.iter().all(|row| !before.contains(&row.view)));
 }

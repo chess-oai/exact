@@ -12,7 +12,7 @@ pub(super) fn gpu_surfaces(
     let gate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/app.mjs");
     let cargo = std::env::var_os("OUT_DIR").is_some();
     if cargo {
-        println!("cargo:rerun-if-changed={}", gate.display());
+        crate::cargo_line!("cargo:rerun-if-changed={}", gate.display());
     }
     let code = r#"
         import {readFileSync} from 'node:fs';
@@ -40,7 +40,7 @@ pub(super) fn gpu_surfaces(
     for root in inventory["roots"].as_array().unwrap() {
         let path = Path::new(root.as_str().unwrap());
         if cargo && path.exists() {
-            println!("cargo:rerun-if-changed={}", path.display());
+            crate::cargo_line!("cargo:rerun-if-changed={}", path.display());
         }
     }
     let mut shaders = Vec::new();

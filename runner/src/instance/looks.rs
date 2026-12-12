@@ -35,7 +35,7 @@ impl Looks {
         exact_kernel::style::theme::take_named();
         let _tuple = super::theme::Bound::new(tuple);
         let looks = (self.states.iter())
-            .map(|(state, rows)| (*state, patch(rows, plan)))
+            .map(|(state, rows)| (*state, patch(*state, rows, plan)))
             .collect();
         (looks, exact_kernel::style::theme::take_named())
     }
@@ -43,7 +43,7 @@ impl Looks {
 
 /// `rows` resolved into one patch; a row that does not parse is left out,
 /// as a static row's refusal is (its note is the build's).
-fn patch(rows: &[Row], plan: &Plan) -> StyleProps {
+fn patch(state: u8, rows: &[Row], plan: &Plan) -> StyleProps {
     let mut patch = StyleProps::default();
     for (id, value, written) in rows {
         // An explicit clear (`unset`): written, no value, as a static row's.
@@ -53,12 +53,7 @@ fn patch(rows: &[Row], plan: &Plan) -> StyleProps {
             }
             continue;
         }
-        if let Ok(style) = bridge::set_plan_style(&mut patch, *id, value, plan) {
-            match written {
-                true => patch.written.set(style),
-                false => patch.written.clear(style),
-            }
-        }
+        let _ = bridge::set_look_style(&mut patch, state, *id, *written, value, plan);
     }
     patch
 }

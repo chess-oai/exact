@@ -711,5 +711,52 @@ final class PaintCaptureMacTests: XCTestCase {
         XCTAssertEqual(stroke.strokeEnd, 1); XCTAssertEqual(faded.opacity, 1); XCTAssertEqual(mask.opacity, 1)
         XCTAssertTrue(stroke.superlayer === backing); XCTAssertTrue(masked.mask === mask)
     }
+
+    /// A partial dirty rect includes lines outside the rect whose paragraph or run `text-shadow` casts into it.
+    func testPartialDirtyRectPaintsTextShadowCastFromLineOutsideRect() throws {
+        let engine = TextEngine(resolve: { _ in nil })
+        let shadow: [Double] = [0, 32, 0, 255, 0, 0, 255]
+        let bounds = CGRect(x: 0, y: 0, width: 120, height: 80)
+        // Line 0 sits in y ≈ 0..19; its shadow shifted +32 pt down lands inside y = 34..54.
+        let dirty = CGRect(x: 0, y: 34, width: 120, height: 22)
+        for perRun in [false, true] {
+            let black: [Double] = [0, 0, 0, 255]
+            let spec: Spec
+            if perRun {
+                let a = Run(text: "MMMM", size: 16, weight: 400, family: 0, italic: false, lineHeight: 20, letterSpacing: 0, color: black, shadow: shadow)
+                let b = Run(text: "\n ", size: 16, weight: 400, family: 0, italic: false, lineHeight: 20, letterSpacing: 0, color: black)
+                spec = Spec(runs: [a, b], align: 0, lineClamp: 0, color: black, whiteSpace: 2, shadow: nil)
+            } else {
+                let run = Run(text: "MMMM\n ", size: 16, weight: 400, family: 0, italic: false, lineHeight: 20, letterSpacing: 0, color: black)
+                spec = Spec(runs: [run], align: 0, lineClamp: 0, color: black, whiteSpace: 2, shadow: shadow)
+            }
+            let paragraph = engine.paragraph(spec, width: bounds.width)
+            let rep = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: Int(bounds.width), pixelsHigh: Int(bounds.height),
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            let graphics = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = graphics
+            let ctx = graphics.cgContext
+            ctx.translateBy(x: 0, y: bounds.height)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fill(bounds)
+            ctx.clip(to: dirty)
+            TextEngine.draw(paragraph, spec: spec, in: bounds, context: ctx, dirty: dirty)
+            NSGraphicsContext.restoreGraphicsState()
+            var redPixels = 0
+            for y in Int(dirty.minY)..<Int(dirty.maxY) {
+                for x in 0..<Int(bounds.width) {
+                    if let c = rep.colorAt(x: x, y: y), c.redComponent - c.greenComponent > 0.3 {
+                        redPixels += 1
+                    }
+                }
+            }
+            XCTAssertGreaterThan(redPixels, 10, "perRun=\(perRun): shadow cast from line above dirty rect must paint into dirty")
+        }
+    }
 }
 #endif

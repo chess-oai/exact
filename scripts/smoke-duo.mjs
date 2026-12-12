@@ -268,15 +268,10 @@ async function suite({ open: openSession, check: record }, reset) {
     check(k.reached, `${tag}: the keyboard went down (keyboard-inset-height ${k.l.env['keyboard-inset-height']})`);
     return k.l;
   };
-  // A fold between the panels with an editor focused: UIKit's keyboard machinery resigns the editor as the scene moves
-  // to the other display and makes it first responder again. With an earlier iOS 27.1 runtime it now and then never did,
-  // in a plain UIKit app as in Exact; with Xcode 27.1's (24A94425) a plain app kept the focus in 36 of 36 unfolds and the
-  // smoke saw no drop in seven full runs. The agent's `focus.events` would show one
-  // resignation of that native editor by UIKit's keyboard machinery and nothing else. Only that is UIKit's drop; the
-  // smoke then taps the editor, the same native editor must take the focus, and the fold's checks run. After such a
-  // drop UIKit shows no software keyboard in that app again until it is launched anew, a plain UIKit app's neither, so
-  // when UIKit reports no keyboard the keyboard checks are unsupported (`keyboardGone`) until one shows or the next
-  // launch. Every other loss fails.
+  // When the scene switches displays, UIKit can resign the editor without giving focus back, even in a plain app.
+  // Allow a tap only after one resignation by UIKit's keyboard machinery and no other events. The same native
+  // editor must take focus again. If UIKit then shows no software keyboard, skip keyboard checks until it shows
+  // one or the app relaunches. Every other loss fails.
   let keyboardGone = false;
   /** Before a fold: the editor `target` (a test id) holding the app's focus slot `slot`, natively, its token and the
    * last focus event's number. */
@@ -399,23 +394,23 @@ async function suite({ open: openSession, check: record }, reset) {
     check(text('fact-h') === String(h) && text('fact-v') === String(v), `${tag}: the screen prints ${text('fact-h')}×${text('fact-v')}, layout.env ${h}×${v}`);
     check(text('fact-size') === `${l.viewport.w}×${l.viewport.h}`, `${tag}: fact-size ${text('fact-size')} vs layout ${l.viewport.w}×${l.viewport.h}`);
     check(l.env['device-posture'] === (two ? 'folded' : 'continuous'), `${tag}: layout.env reports posture ${l.env['device-posture']}`);
-    // The panes meet in the middle of the band between the two rects, cut where the routes end (`routesEnd`), whichever
-    // axis the device splits (across: each pane the routes' height; down: each the viewport's width, the lower one ending
-    // with the routes). The detail's scroller reaches the viewport's right edge, under the Duo's side bar.
-    const list = box(l, 'pane-list'), detail = box(l, 'pane-detail'), scroller = box(l, 'detail-scroll'), end = await routesEnd(s, l, tag);
+    // Folded, each pane takes its own segment around the band with the hairline at `mid`; flat, they meet at 50%.
+    // The detail scroller reaches the right edge and ignores container insets (no horizontal inset under the side bar).
+    const list = box(l, 'pane-list'), detail = box(l, 'pane-detail'), line = box(l, 'pane-line'), scroller = box(l, 'detail-scroll'), end = await routesEnd(s, l, tag);
     const panes = `list ${JSON.stringify(list)} detail ${JSON.stringify(detail)}`;
     if (segs?.length === 2 && (h === 2 || v === 2)) {
       const [a, b] = segs, down = v === 2, mid = down ? (a[1] + a[3] + b[1]) / 2 : (a[0] + a[2] + b[0]) / 2;
-      check(list && detail && (down
-        ? near(list.w, l.viewport.w) && near(detail.w, l.viewport.w) && onGrid(list.y, a[1]) && onGrid(list.y + list.h, mid) && onGrid(detail.y, mid) && onGrid(detail.y + detail.h, Math.min(b[1] + b[3], end))
-        : onGrid(list.x, a[0]) && onGrid(list.x + list.w, mid) && onGrid(detail.x, mid) && onGrid(detail.x + detail.w, b[0] + b[2]) && near(list.y, a[1]) && near(detail.y, b[1]) && near(list.h, end - a[1]) && near(detail.h, end - b[1])),
-      `${tag}: the panes meet at ${mid}, in the band between the segments ${JSON.stringify(segs)} (${h}×${v}), above ${end}: ${panes}`);
+      check(list && detail && line && (down
+        ? near(list.w, l.viewport.w) && near(detail.w, l.viewport.w) && onGrid(list.y, a[1]) && onGrid(list.y + list.h, a[1] + a[3]) && onGrid(detail.y, b[1]) && onGrid(detail.y + detail.h, Math.min(b[1] + b[3], end)) && onGrid(line.y + line.h, mid)
+        : onGrid(list.x, a[0]) && onGrid(list.x + list.w, a[0] + a[2]) && onGrid(detail.x, b[0]) && onGrid(detail.x + detail.w, b[0] + b[2]) && near(list.y, a[1]) && near(detail.y, b[1]) && near(list.h, end - a[1]) && near(detail.h, end - b[1]) && onGrid(line.x + line.w, mid)),
+      `${tag}: the panes take their segments ${JSON.stringify(segs)} (${h}×${v}) with the line at ${mid}, above ${end}: ${panes}`);
     }
     // One segment: side by side where the window is at least 700 points wide, meeting in its middle, else the list above
     // the detail, meeting halfway down
     else if (l.viewport.w >= 700) check(list && detail && near(list.x, 0) && onGrid(list.w, l.viewport.w / 2) && onGrid(detail.x, l.viewport.w / 2) && onGrid(detail.x + detail.w, l.viewport.w) && near(detail.y, list.y) && onGrid(detail.y + detail.h, end), `${tag}: the list beside the detail, meeting in the middle, ending with the routes at ${end}: ${panes}`);
     else check(list && detail && near(list.w, l.viewport.w) && near(detail.w, l.viewport.w) && onGrid(detail.y, list.y + list.h) && onGrid(detail.y + detail.h, end), `${tag}: the list above the detail, meeting, ending with the routes at ${end}: ${panes}`);
     check(scroller && onGrid(scroller.x + scroller.w, l.viewport.w), `${tag}: the detail's scroller reaches the viewport's right edge ${l.viewport.w}: ${JSON.stringify(scroller)}`);
+    check(scroller && (!scroller.port || near(scroller.port[2], scroller.w)), `${tag}: the detail's scroller keeps its full port width (no horizontal container inset): ${JSON.stringify(scroller)}`);
     // Stacked, the list's scroller reaches it too, under the Duo's side bar on the closed Duo
     const listScroller = box(l, 'item-list');
     if (v === 2 || (segs?.length !== 2 && l.viewport.w < 700)) check(listScroller && onGrid(listScroller.x + listScroller.w, l.viewport.w), `${tag}: the list's scroller reaches the viewport's right edge ${l.viewport.w}: ${JSON.stringify(listScroller)}`);
@@ -926,7 +921,10 @@ async function suite({ open: openSession, check: record }, reset) {
           t = await s.tree();
           const st = await s.state(), kbF = l.env['keyboard-inset-height'];
           check(byTestId(t, 'screen-note') != null && byTestId(t, 'note-sheet') != null, `${fold}: the pushed screen and its sheet survived the fold`);
-          check(st.slots.title === title && st.slots.draft === draft && back && st.slots.noteFocused === true && st.focus.editor === before.node && st.focus.native === before.native && clean(st, before), `${fold}: the title, the draft and the focus survived ${JSON.stringify({ title: st.slots.title, draft: st.slots.draft, noteFocused: st.slots.noteFocused })}`);
+          // On unfold UIKit can move Keyboard, the fifth tab, out of More and detach the pushed editor.
+          // As in more-editor.mjs, held requires that same editor to regain focus without a tap after a detach.
+          const moved = from === 0 && st.focus.events.some(e => e.seq > before.seq && e.kind === 'detach' && e.node === before.node && e.token === before.native);
+          check(st.slots.title === title && st.slots.draft === draft && back && st.slots.noteFocused === true && st.focus.editor === before.node && st.focus.native === before.native && (moved || clean(st, before)), `${fold}: the title, the draft and the focus survived ${JSON.stringify({ title: st.slots.title, draft: st.slots.draft, noteFocused: st.slots.noteFocused })}`);
           if (await rose(s, kbF, fold)) check(kbF > 0, `${fold}: the keyboard is up under the sheet (${kbF})`);
           l = await onKeyboard(s, l, fold);
           if (folded(next)) await offBand(s, l, `${fold} editing`);

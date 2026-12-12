@@ -18,6 +18,10 @@ pub struct GlobalShortcuts {
     /// Whether the host asks this session's readings again when Print
     /// Screen is taken or given back.
     watching: bool,
+    /// Active `globalPointer` observation state and registration number
+    /// (LLP 1133.025 D3a).
+    pointer_listening: bool,
+    pointer_registration: Option<u64>,
 }
 
 impl GlobalShortcuts {
@@ -35,6 +39,8 @@ impl Package for GlobalShortcuts {
             context,
             reading: Vec::new(),
             watching: false,
+            pointer_listening: false,
+            pointer_registration: None,
         }
     }
 
@@ -83,6 +89,53 @@ impl Package for GlobalShortcuts {
             "globalShortcutStatus" => {
                 reply.send(json!({ "available": true, "releaseEvents": false }))
             }
+            "globalPointer" => {
+                let registration = self.context.registration();
+                if let (Some(reg), Some(current)) = (registration, self.pointer_registration) {
+                    if reg < current {
+                        return reply.error("AbortError", Some("stale registration"));
+                    }
+                    if reg == current && self.pointer_listening {
+                        return reply.send(json!({ "listening": true }));
+                    }
+                }
+                let notifier = self.context.notifier();
+                let listening = host.start_global_pointer(
+                    self.context.session(),
+                    Box::new(move |edge| {
+                        let event = if edge.down {
+                            "globalpointerdown"
+                        } else {
+                            "globalpointerup"
+                        };
+                        let detail = json!({
+                            "screenX": edge.screen_x,
+                            "screenY": edge.screen_y,
+                            "button": edge.button,
+                            "altKey": edge.alt_key,
+                            "ctrlKey": edge.ctrl_key,
+                            "metaKey": edge.meta_key,
+                            "shiftKey": edge.shift_key,
+                            "timeStamp": edge.time_stamp,
+                        });
+                        match registration {
+                            Some(reg) => notifier.emit_for(reg, event, json!([detail])),
+                            None => notifier.emit(event, json!([detail])),
+                        }
+                    }),
+                );
+                self.pointer_listening = listening;
+                self.pointer_registration = listening.then_some(registration).flatten();
+                self.context.log(format!(
+                    "globalPointer: {}",
+                    if listening {
+                        "listening"
+                    } else {
+                        "unavailable"
+                    }
+                ));
+                reply.send(json!({ "listening": listening }));
+            }
             _ => reply.error("NotSupportedError", None),
         }
     }
@@ -97,6 +150,25 @@ impl Package for GlobalShortcuts {
     }
 
     fn release(&mut self, name: &str, args: Option<&Json>) {
+        if name == "globalPointer" {
+            let registration = self.context.registration();
+            if args.is_some()
+                && registration.is_some()
+                && self.pointer_registration.is_some()
+                && registration != self.pointer_registration
+            {
+                return;
+            }
+            if self.pointer_listening {
+                if let Some(host) = self.context.desktop() {
+                    host.stop_global_pointer(self.context.session());
+                }
+                self.pointer_listening = false;
+                self.context.log("globalPointer: released");
+            }
+            self.pointer_registration = None;
+            return;
+        }
         let Some(host) = self.context.desktop().filter(|_| name == "globalShortcut") else {
             return;
         };
@@ -111,6 +183,7 @@ impl Package for GlobalShortcuts {
     }
 
     fn destroy(&mut self) {
+        self.release("globalPointer", None);
         self.release("globalShortcut", None);
         if let Some(host) = self.context.desktop().filter(|_| self.watching) {
             host.unwatch_reserved(self.context.session());

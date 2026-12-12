@@ -12,6 +12,7 @@ import { dirname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { cdpBrowser, chromium } from '../../scripts/agent-launch.mjs';
+import { compilerCargo } from '../../scripts/tools.mjs';
 import { need } from '../../scripts/coverage.mjs';
 const { unavailable } = chromium(), chromeTest = need('chrome', unavailable);
 
@@ -47,9 +48,10 @@ test('the picker manifest fixture is removed when its prerequisite build fails',
 });
 
 function normalized(spec) {
-  const built = spawnSync('cargo', ['build', '-q', '-p', 'exact-web-js'], { cwd: ROOT, encoding: 'utf8' });
+  const cargo = compilerCargo('build', process.env, process.env.CARGO_TARGET_DIR, { pkg: 'exact-web-js' });
+  const built = spawnSync(cargo.cmd, cargo.pre, { cwd: ROOT, env: cargo.env, encoding: 'utf8' });
   if (built.status !== 0) throw new Error(built.stderr || 'grant normalizer build failed');
-  const normalizer = resolve(process.env.CARGO_TARGET_DIR || resolve(ROOT, 'target'), `debug/exact-web-js${process.platform === 'win32' ? '.exe' : ''}`);
+  const normalizer = resolve(ROOT, process.env.CARGO_TARGET_DIR || 'target', `debug/exact-web-js${process.platform === 'win32' ? '.exe' : ''}`);
   const scratch = mkdtempSync(resolve(tmpdir(), 'exact-grants-')), input = resolve(scratch, 'grants.txt');
   writeFileSync(input, spec);
   const result = spawnSync(normalizer, ['normalize-grants', input], { cwd: ROOT, encoding: 'utf8' });

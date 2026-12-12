@@ -6,9 +6,11 @@
 //! - **`"shortcuts": "set" | "clear"`** on a send replaces the app's list
 //!   (`setAppShortcuts`, D3): each item's `name` is not empty, its `url` an
 //!   absolute app path the navigation root's routes match, and its icons
-//!   local, else the call is refused `TypeError` and the list is kept. The
-//!   agent's state shows the list after the manifest's (`manifest`, which
-//!   the bake writes into the declaration from `app.json`).
+//!   local, else the call is refused `TypeError` and the list is kept. On
+//!   a target the send is `unsupported` on, the call does nothing and never
+//!   reaches here (LLP 1133.004 D5). The agent's state shows the list after
+//!   the manifest's (`manifest`, which the bake writes into the declaration
+//!   from `app.json`).
 //! - **`"shortcuts": "pin"`** answers `{"state": "requested"}` and lists the
 //!   shortcut under `pinRequests`, or `unsupported` while the agent's word
 //!   `quick-actions.pinSupported` is false (D11).

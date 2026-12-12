@@ -35,12 +35,12 @@ component CapturesScreen
           row gap=4 align-items="flex-start" aria-hidden=true
             column id="sa-cap-missing" width=4 height="var(--sheet-only, 13px)" testId="sa-cap-missing"
             column id="sa-cap-cycle" width=4 height="var(--cycle-a, 11px)" testId="sa-cap-cycle"
-          button command="show-modal" commandfor="sa-cap-sheet" testId="sa-cap-open"
+          button command="show-modal" commandfor=`sa-cap-sheet-${routeKey}` buttonStyle="tinted" align-self="flex-start" testId="sa-cap-open"
             text "Read the route's capture from a sheet"
-      dialog id="sa-cap-sheet" --sheet-only="2px" testId="sa-cap-sheet"
+      dialog id=`sa-cap-sheet-${routeKey}` --sheet-only="2px" testId="sa-cap-sheet"
         header
           text "Captured Across Owners" role="heading" aria-level=2
-          button command="close" commandfor="sa-cap-sheet" testId="sa-cap-done"
+          button command="close" commandfor=`sa-cap-sheet-${routeKey}` testId="sa-cap-done"
             text "Done"
         SheetCapture()
 

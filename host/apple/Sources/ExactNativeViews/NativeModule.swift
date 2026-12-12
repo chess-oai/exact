@@ -436,7 +436,8 @@ final class NativeViews: NativeModuleHosting {
     var moduleAsksOnLine: Bool { if case .success(let t) = NativeProcess.table { t.asksOnLine } else { false } }
     var onHatchesConnected: (() -> Void)?
     var hatchCalls: (navigation: HatchNavigationFn, route: HatchRouteFn)?
-    var tabCalls: (HatchTabsFn, HatchTabContainerFn)?
+    var tabsCall: HatchTabsFn?
+    var tabContainerCall: HatchTabContainerFn?
     var elementCall: HatchElementFn?
     var toolbarCall: HatchToolbarFn?
     private var assets: SessionAssets?
@@ -465,7 +466,6 @@ final class NativeViews: NativeModuleHosting {
         sessionViewChanged()
         if Self.hatchesOff { log("hatches: off (EXACT_HATCHES=off); no hatch is connected or called") }
         if !Self.hatchesOff, let connect = table.connect, let navigation = table.navigationHatch, let route = table.routeHatch {
-            let tabs = table.tabsHatch.flatMap { tabs in table.tabContainerHatch.map { (tabs, $0) } }
             // The module's side of the table, and with it its frame clock, at
             // once; the hatches are called from first pixel on (LLP
             // 1075.003.000.001 D5), so a first-frame tag's module waits.
@@ -473,7 +473,7 @@ final class NativeViews: NativeModuleHosting {
             hatchClock.natives = self
             hatchClock.call = table.tickHatch
             pendingHatches = { [weak self] in
-                self?.connectHatches(navigation, route, tabs, table.elementHatch, table.toolbarHatch)
+                self?.connectHatches(navigation, route, table.tabsHatch, table.tabContainerHatch, table.elementHatch, table.toolbarHatch)
                 self?.connectScopes(app: table.appHatch, window: table.windowHatch)
             }
             if session.firstDrawMs != nil { activateHatches() }
@@ -692,6 +692,8 @@ final class NativeViews: NativeModuleHosting {
         guard let instance, case .success(let table)? = NativeProcess.table else { return }
         self.instance = nil
         hatchesConnected = false
+        tabsCall = nil
+        tabContainerCall = nil
         quitWork = nil
         table.moduleDestroy(instance)
         log("module instance destroyed")

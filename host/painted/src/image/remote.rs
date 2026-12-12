@@ -41,15 +41,21 @@ pub(crate) fn without_query(link: &str) -> &str {
     &link[..link.find(['?', '#']).unwrap_or(link.len())]
 }
 
-/// `text` about source `source` with no link's query: the source, quoted
-/// whole (a space in it too), is first cut at its query and marked as one
-/// (`?…`), so what follows it in its word goes with it ([`without_queries`]).
+/// `text` about source `source` with no link's query, credentials, or `data:`
+/// payload: the source, quoted whole (a space in it too), is first replaced by
+/// its redacted form (`?…` kept when `source` carried a query so any trailing
+/// suffix in `text` is stripped by [`without_queries`]).
 pub(crate) fn redacted(text: &str, source: &str) -> String {
-    let cut = without_query(source);
-    if cut.len() == source.len() {
+    let cut = super::journal::journal_source(source);
+    if cut.as_ref() == source {
         return without_queries(text);
     }
-    without_queries(&text.replace(source, &format!("{cut}?\u{2026}")))
+    let replacement = if without_query(source).len() < source.len() {
+        std::borrow::Cow::Owned(format!("{cut}?\u{2026}"))
+    } else {
+        cut
+    };
+    without_queries(&text.replace(source, &replacement))
 }
 
 /// `text` with no query or fragment of any link in it: a CDN's links carry
@@ -97,8 +103,14 @@ pub(crate) fn without_queries(text: &str) -> String {
 }
 
 /// How many downloads run at once in the process: a browser's connections
-/// to one host over HTTP/1.1, which is what this transport speaks.
+/// to one host over HTTP/1.1, which is what the rustls transport speaks.
 const THREADS: usize = 6;
+
+/// How many run at once where the platform's client carries them
+/// ([`Downloads::multiplexes`]): an origin's share one HTTP/2 connection, so
+/// more of them open no more sockets. To an origin that speaks only HTTP/1.1
+/// that client keeps to six connections itself.
+const MULTIPLEXED_THREADS: usize = 16;
 
 /// The most bodies the cache keeps, whatever their size: a file each.
 const CACHE_ENTRIES: usize = 256;
@@ -330,6 +342,8 @@ pub(super) struct Downloads {
     #[cfg(test)]
     accept_encoding: &'static str,
     #[cfg(test)]
+    multiplexes: bool,
+    #[cfg(test)]
     fail_spool: std::sync::atomic::AtomicBool,
 }
 impl Downloads {
@@ -366,6 +380,8 @@ impl Downloads {
             fetches: AtomicU64::new(0),
             #[cfg(test)]
             accept_encoding,
+            #[cfg(test)]
+            multiplexes: false,
             #[cfg(test)]
             fail_spool: std::sync::atomic::AtomicBool::new(false),
         })
@@ -524,8 +540,8 @@ impl Downloads {
     pub fn cached_bytes(&self) -> u64 {
         self.cache.lock().unwrap().bytes
     }
-    /// Whether `url`'s downloaded body is held in the cache.
-    pub(crate) fn holds(&self, url: &str) -> bool {
+    #[cfg(test)]
+    pub fn holds(&self, url: &str) -> bool {
         self.cache.lock().unwrap().entries.contains_key(url)
     }
     /// Forget `url`'s cached body if it is `body`, which no decode can use,
@@ -617,23 +633,45 @@ impl Downloads {
     }
     fn start(self: &Arc<Self>) {
         self.started.call_once(|| {
-            for n in 0..THREADS {
-                let downloads = self.clone();
-                std::thread::Builder::new()
-                    .name(format!("exact-image-net-{n}"))
-                    .spawn(move || {
-                        #[cfg(target_os = "android")]
-                        crate::android::background_priority();
-                        downloads.run()
-                    })
-                    .expect("image download thread");
-            }
+            self.spawn(0..THREADS);
             let downloads = self.clone();
             std::thread::Builder::new()
                 .name("exact-image-net-clock".into())
                 .spawn(move || downloads.clock.run())
                 .expect("image download clock");
         });
+    }
+    fn spawn(self: &Arc<Self>, threads: std::ops::Range<usize>) {
+        for n in threads {
+            let downloads = self.clone();
+            std::thread::Builder::new()
+                .name(format!("exact-image-net-{n}"))
+                .spawn(move || {
+                    #[cfg(target_os = "android")]
+                    crate::android::background_priority();
+                    // Asked on a download thread: the first asking builds the platform's client.
+                    if n == 0 && downloads.multiplexes() {
+                        downloads.spawn(THREADS..MULTIPLEXED_THREADS);
+                    }
+                    downloads.run()
+                })
+                .expect("image download thread");
+        }
+    }
+    /// Whether the platform's HTTP/2 client carries this process's `https:` pictures.
+    fn multiplexes(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.multiplexes
+        }
+        #[cfg(all(not(test), target_os = "android"))]
+        {
+            crate::canvas::http_engine::transport().is_some()
+        }
+        #[cfg(all(not(test), not(target_os = "android")))]
+        {
+            false
+        }
     }
     fn run(&self) {
         loop {
@@ -877,7 +915,7 @@ impl Downloads {
                     return Err(refused(if redirects > MAX_REDIRECTS {
                         "too many redirects".to_owned()
                     } else {
-                        format!("a redirect to {}", without_query(location))
+                        format!("a redirect to {}", super::journal::journal_source(location))
                     }));
                 };
                 url = next;

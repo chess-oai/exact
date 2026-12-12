@@ -101,14 +101,14 @@ final class PressPaintTests: XCTestCase {
         v.bounds.size = .zero
         v.layoutSubviews()
         v.pressed = true
-        let start = v.pressPaint.ease.start
+        let start = v.pressPaint.shift.start
         XCTAssertNil(v.layer.animation(forKey: "pressTranslation"))
         for size in [CGSize(width: 100, height: 80), CGSize(width: 200, height: 160)] {
             v.bounds.size = size
             v.layoutSubviews()
             let animation = try XCTUnwrap(v.layer.animation(forKey: "pressTranslation") as? CABasicAnimation)
             XCTAssertEqual(translation(animation), CGPoint(x: size.width / 2, y: size.height / 4))
-            XCTAssertEqual(v.pressPaint.ease.start, start)
+            XCTAssertEqual(v.pressPaint.shift.start, start)
         }
         v.pressed = false
     }
@@ -313,15 +313,19 @@ final class PressPaintTests: XCTestCase {
     }
 
     /// A release in the same turn as the press (UIKit's delayed touches in a
-    /// scroll view) waits until the press has eased in, so the tap shows.
+    /// scroll view) lands the paint at once and lets it go a frame later, so
+    /// the tap shows (D7 "Timing" item 3).
     func testAQuickTapStillShowsThePaint() throws {
         let (_, v) = try fixture(["press_opacity": 0.5, "press_background_color": navy])
         v.pressed = true
         v.pressed = false
         XCTAssertEqual(v.style["background_color"], ink(navy), "held")
-        XCTAssertEqual(try XCTUnwrap(fade(v)?.toValue as? Float), -0.5, accuracy: 1e-6)
-        // The held release runs on the main queue after `PressFeedback.duration`,
-        // which a loaded machine runs late: waited for, not slept past.
+        XCTAssertNil(layer(v)?.animation(forKey: kCATransition), "landed: no cross-fade in")
+        let landed = try XCTUnwrap(fade(v))
+        XCTAssertEqual(try XCTUnwrap(landed.fromValue as? Float), -0.5, accuracy: 1e-6, "landed: no fade in")
+        XCTAssertEqual(try XCTUnwrap(landed.toValue as? Float), -0.5, accuracy: 1e-6)
+        // The held release runs on the main queue a frame later, which a
+        // loaded machine runs late: waited for, not slept past.
         XCTAssertTrue(v.pressPaint.releaseHeld, "a quick tap's release waits")
         let until = Date(timeIntervalSinceNow: 2)
         while v.pressPaint.releaseHeld, Date() < until { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }

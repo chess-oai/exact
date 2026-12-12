@@ -104,8 +104,18 @@ fn tree<D: DataSource>(host: &Host<D>) -> String {
         let r = host.cells_of(id).expect("a node");
         let test_id = n.props.str(exact_kernel::PropId::TestId).unwrap_or("");
         // Its words as they are read: an image in the text is its label
-        // (LLP 1011.002 D4).
-        let text = n.read_runs().concat();
+        // (LLP 1011.002 D4). A field shows its value (bullets for a password).
+        let text = if n.node_type == exact_kernel::NodeType::TextInput {
+            let value = host.value(n.id);
+            if n.props.str(exact_kernel::PropId::Type) == Some("password") {
+                use unicode_segmentation::UnicodeSegmentation;
+                "•".repeat(value.graphemes(true).count())
+            } else {
+                value
+            }
+        } else {
+            n.read_runs().concat()
+        };
         out.push_str(&format!(
             "{}{:?}{} @{},{} {}x{}{}\n",
             "  ".repeat(depth),
@@ -277,7 +287,7 @@ fn document<D: DataSource>(host: &mut Host<D>) -> String {
 /// module once the plan is known to be a terminal one (D9).
 pub fn run<D: DataSource>(
     mut args: Vec<String>,
-    data: impl FnOnce() -> D,
+    data: impl FnOnce() -> D + Send,
     entry: Option<&str>,
     mode: Mode,
 ) -> ExitCode {
@@ -298,7 +308,7 @@ pub fn run<D: DataSource>(
             true => std::path::PathBuf::from("."),
             false => d.to_path_buf(),
         });
-    let plan = || -> Result<exact_plan::Plan, String> {
+    let plan = move || -> Result<exact_plan::Plan, String> {
         if path.ends_with(".contract") {
             return contract::compile_path_terminal(std::path::Path::new(&path)).map_err(|all| {
                 let all: Vec<String> = all.iter().map(ToString::to_string).collect();
@@ -316,15 +326,31 @@ pub fn run<D: DataSource>(
 /// source files or compiler work are needed when the app starts.
 pub fn run_embedded<D: DataSource>(
     args: Vec<String>,
-    data: impl FnOnce() -> D,
+    data: impl FnOnce() -> D + Send,
     bytes: &[u8],
     mode: Mode,
 ) -> ExitCode {
     let start = Instant::now();
-    let plan = || {
+    let plan = move || {
         exact_plan::Plan::decode_terminal(bytes).map_err(|e| format!("embedded terminal plan: {e}"))
     };
     launch(args, start, mode, None, false, data, plan)
+}
+
+/// Run `body` on a thread with [`exact_runner::OWNER_STACK_BYTES`] (8 MiB) and
+/// return its answer, resuming any panic. Matches Apple, Android and Windows
+/// so terminal compilation and runner boot do not depend on the main thread's
+/// default stack (1 MiB on Windows, inherited `RLIMIT_STACK` on Unix; #3314).
+fn on_owner_stack<T: Send>(body: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("exact-terminal".into())
+            .stack_size(exact_runner::OWNER_STACK_BYTES)
+            .spawn_scoped(scope, body)
+            .expect("cannot start the terminal host's thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
 }
 
 /// A run that ends before boot: a usage error (2) or a failure (1).
@@ -342,6 +368,18 @@ fn refuse(json: bool, reason: Reason, message: String) -> ExitCode {
 /// D1's table, then the plan, the location and the boot, then the mode.
 /// `entry`: the command line names an entry first (`exact-terminal`).
 fn launch<D: DataSource>(
+    args: Vec<String>,
+    start: Instant,
+    default_mode: Mode,
+    assets: Option<std::path::PathBuf>,
+    entry: bool,
+    data: impl FnOnce() -> D + Send,
+    plan: impl FnOnce() -> Result<exact_plan::Plan, String> + Send,
+) -> ExitCode {
+    on_owner_stack(move || launch_on_stack(args, start, default_mode, assets, entry, data, plan))
+}
+
+fn launch_on_stack<D: DataSource>(
     args: Vec<String>,
     start: Instant,
     default_mode: Mode,
@@ -381,9 +419,12 @@ fn launch<D: DataSource>(
         Err(message) => return refuse(json, Reason::Error, message),
     };
     // A signal or the deadline while it compiled ends the run here.
-    if print && ending::cut_short() {
-        let outcome = ending::outcome(&ending::Causes::default(), None);
-        return ExitCode::from(print::before_boot(json, &outcome));
+    if print {
+        ending::check_deadline(timeout);
+        if ending::cut_short() {
+            let outcome = ending::outcome(&ending::Causes::default(), None);
+            return ExitCode::from(print::before_boot(json, &outcome));
+        }
     }
     if line.help {
         return match say(&help(&plan, entry)) {
@@ -738,4 +779,54 @@ fn drive_ops<D: DataSource>(mut host: Host<D>, mut args: Vec<String>) -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[inline(never)]
+    fn spend_stack(frames: usize) -> u8 {
+        let buf = std::hint::black_box([frames as u8; 4096]);
+        if frames == 0 {
+            buf[0]
+        } else {
+            buf[0].wrapping_add(spend_stack(frames - 1))
+        }
+    }
+
+    #[test]
+    fn run_embedded_executes_on_an_owner_stack_thread() {
+        let plan = contract::compile_terminal("component App\n  view\n    text \"ok\"\n")
+            .expect("compiles")
+            .encode();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+
+        // Spawn from a tiny caller stack (256 KiB) and spend > 512 KiB inside `data()`
+        // so the test proves `run_embedded` moved onto the 8 MiB owner stack.
+        let code = std::thread::Builder::new()
+            .name("tiny-caller".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                run_embedded(
+                    vec!["--size".into(), "20x4".into(), "--drive".into()],
+                    move || {
+                        assert_eq!(std::thread::current().name(), Some("exact-terminal"));
+                        let _ = std::hint::black_box(spend_stack(160));
+                        flag.store(true, Ordering::SeqCst);
+                    },
+                    &plan,
+                    Mode::Fullscreen,
+                )
+            })
+            .expect("spawn tiny caller")
+            .join()
+            .expect("join tiny caller");
+
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(ran.load(Ordering::SeqCst));
+    }
 }

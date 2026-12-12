@@ -199,9 +199,136 @@ fn probes_use_their_own_foreground_grant_without_input() {
     );
 
     let (_app, mut r, calls) = boot("read", "clipboard.read");
-    assert_eq!(data_call(&mut r, read)["message"], "person-required");
+    assert_eq!(
+        data_call(&mut r, read.clone())["message"],
+        "person-required"
+    );
+    let read_png = json!({
+        "extension": "clipboard",
+        "send": "read",
+        "args": { "types": ["image/png"] }
+    });
+    assert_eq!(data_call(&mut r, read_png)["message"], "person-required");
     assert_eq!(data_call(&mut r, has)["error"], "NotAllowedError");
     assert!(calls.lock().unwrap().is_empty());
+}
+
+struct ReadOnPress;
+impl exact_runner::DataSource for ReadOnPress {
+    fn query(
+        &mut self,
+        source: &str,
+        _: &[exact_runner::Value],
+    ) -> Result<exact_runner::Value, exact_runner::DataError> {
+        Err(exact_runner::DataError::UnknownSource(source.into()))
+    }
+    fn answer(
+        &mut self,
+        _: &mut exact_runner::Store,
+        source: &str,
+        _: &[exact_runner::Value],
+    ) -> Result<exact_runner::Answer, exact_runner::DataError> {
+        if source != "readImage" {
+            return Err(exact_runner::DataError::UnknownSource(source.into()));
+        }
+        let body = json!({
+            "extension": "clipboard",
+            "send": "read",
+            "args": { "types": ["image/png"] }
+        })
+        .to_string()
+        .into_bytes();
+        Ok(exact_runner::Answer::Later(exact_runner::Request::native(
+            body,
+        )))
+    }
+    fn grants(&self) -> &str {
+        "clipboard.read"
+    }
+}
+
+#[test]
+fn read_types_forwards_option_after_input_and_refuses_unsupported_targets() {
+    let app = App::new("read-types");
+    std::fs::write(
+        app.0.join("app.contract"),
+        r#"use ClipboardItem from "@exact/clipboard"
+
+component App
+  mutation got as shape string
+  action pasteImage
+    send got = readImage()
+  view
+    button press=pasteImage testId="paste-image"
+      text "Paste image"
+"#,
+    )
+    .unwrap();
+    let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let mut r = Runner::boot(
+        plan,
+        boxed(ReadOnPress),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let seen: Calls = Arc::default();
+    let log = seen.clone();
+    r.native_slot()
+        .host(Some(Arc::new(move |body: Vec<u8>, reply: Reply| {
+            let v: Json = serde_json::from_slice(&body).unwrap();
+            if v["send"].is_string() {
+                log.lock().unwrap().push(v);
+            }
+            reply.send(Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: b"[]".to_vec(),
+            }));
+        })));
+    r.bind_extensions(&[], &["clipboard"]);
+    let button = r
+        .kernel()
+        .node_by_key(r.kernel().find_by_test_id("paste-image")[0])
+        .unwrap()
+        .id;
+
+    for target in ["windows", "linux", "tvos", "macos", "ios", "android", "web"] {
+        r.set_module_target(target);
+        r.dispatch(button, exact_runner::Event::Press).unwrap();
+        let pending = r.take_requests();
+        assert_eq!(pending.len(), 1, "{target}: press should queue mutation");
+        let Dispatch::Run(work) = r.native_work(&pending[0].request) else {
+            panic!("{target}: module call must dispatch");
+        };
+        let outcome = match work {
+            Work::HttpResponse(_) => panic!("unexpected HTTP work"),
+            Work::Now(work) => work(),
+            Work::Later(work) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                work(Reply::new(move |o| tx.send(o).unwrap()));
+                rx.recv().unwrap()
+            }
+        };
+        let Outcome::Response(Response { body, .. }) = outcome else {
+            panic!("{target}: expected response");
+        };
+        let answer: Json = serde_json::from_slice(&body).unwrap();
+        if matches!(target, "macos" | "ios" | "android" | "web") {
+            assert_eq!(answer, json!([]), "{target}");
+        } else {
+            assert_eq!(answer["error"], "NotSupportedError", "{target}: {answer}");
+        }
+    }
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    for entry in seen.iter() {
+        assert_eq!(entry["send"], "read");
+        assert_eq!(entry["args"], json!({ "types": ["image/png"] }));
+    }
 }
 
 struct OnVisible;
@@ -399,4 +526,192 @@ component App
         events.is_empty(),
         "rejected foreground transition must deliver no extension lifecycle callbacks: {events:?}"
     );
+}
+
+/// A runner for the app on `target` with clipboard bound as `real` and `agent` say, and `host_call` as the host's
+/// synchronous call (`None`: a host that installs none, as the painted desktops).
+fn sync_runner(
+    name: &str,
+    target: &str,
+    real: bool,
+    agent: bool,
+    host_call: Option<exact_runner::NativeCall>,
+) -> (App, Runner<Source>) {
+    let app = App::new(name);
+    let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let mut r = Runner::boot(
+        plan,
+        boxed(Granted("")),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    r.set_module_target(target);
+    r.native_slot().host_call(host_call);
+    let ext: &[&str] = &["clipboard"];
+    r.bind_extensions(if real { ext } else { &[] }, if agent { ext } else { &[] });
+    (app, r)
+}
+
+const WRITE_SUPPORT: &str = r#"{"extension":"clipboard","sync":"writeSupportSync","args":{}}"#;
+
+fn native_answer() -> exact_runner::NativeCall {
+    Arc::new(|_: &[u8]| Ok(br#"{"native":true}"#.to_vec()))
+}
+
+fn asked(r: &Runner<Source>) -> Json {
+    let call = r.native_slot().hosted_call().expect("a host call");
+    serde_json::from_slice(&call(WRITE_SUPPORT.as_bytes()).unwrap()).unwrap()
+}
+
+/// expo/exact#1588: `writeSupportSync` is answered natively only on a bound real Android host;
+/// `writeOrder` is routed natively on Android whenever `clipboard.write` is answered by the Android
+/// implementation (both bound real and unbound agent drives), and refused `NotSupportedError` elsewhere.
+#[test]
+fn write_support_is_asked_natively_only_on_a_bound_android_host() {
+    let android = json!({ "types": ["text/plain", "text/html", "image/png"], "promised": true });
+    let everything = json!({ "types": ["text/plain", "text/html", "image/png"], "promised": true });
+    let order_req =
+        br#"{"extension":"clipboard","sync":"writeOrder","args":{"waiting":false,"paths":[]}}"#;
+    let ask_order = |r: &Runner<Source>| -> Json {
+        let call = r.native_slot().hosted_call().expect("a host call");
+        serde_json::from_slice(&call(order_req).unwrap()).unwrap()
+    };
+    let (_a, r) = sync_runner("ws-unbound", "android", false, false, Some(native_answer()));
+    assert_eq!(asked(&r), android);
+    assert_eq!(ask_order(&r), json!({ "error": "NotSupportedError" }));
+    let (_b, r) = sync_runner("ws-agent", "android", false, true, Some(native_answer()));
+    assert_eq!(asked(&r), android);
+    assert_eq!(ask_order(&r), json!({ "native": true }));
+    let (_c, r) = sync_runner("ws-real", "android", true, false, Some(native_answer()));
+    assert_eq!(asked(&r), json!({ "native": true }));
+    assert_eq!(ask_order(&r), json!({ "native": true }));
+    let (_d, r) = sync_runner("ws-ios", "ios", true, false, Some(native_answer()));
+    assert_eq!(asked(&r), everything);
+    assert_eq!(ask_order(&r), json!({ "error": "NotSupportedError" }));
+    let (_e, r) = sync_runner("ws-windows", "windows", true, false, Some(native_answer()));
+    assert_eq!(
+        asked(&r),
+        json!({ "types": ["text/plain", "image/png"], "promised": true })
+    );
+    assert_eq!(ask_order(&r), json!({ "error": "NotSupportedError" }));
+}
+
+/// A host that installs no synchronous call (Windows and Linux today) has none to ask, whatever the table holds: the
+/// prelude's call then fails with the door's "no app native module is installed for native.call", which the
+/// development bake reads as a host that is not Android (lead's ruling on the #1588 part 1 plan).
+#[test]
+fn a_host_without_a_synchronous_call_has_none_to_ask() {
+    let (_app, r) = sync_runner("ws-none", "windows", true, false, None);
+    assert!(r.native_slot().synced());
+    assert!(r.native_slot().hosted_call().is_none());
+}
+
+/// An explicit `null` for `implementationTargets` reads as an absent list, in Contract as in the binding generator,
+/// the runner and the web host.
+#[test]
+fn a_null_implementation_target_list_reads_as_absent() {
+    let app = App::new("precondition-null");
+    let path = app.0.join("node_modules/@exact/clipboard/exact.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let from = r#""implementationTargets": ["android"],"#;
+    assert!(
+        text.contains(from),
+        "the declaration no longer holds {from}"
+    );
+    std::fs::write(
+        &path,
+        text.replacen(from, r#""implementationTargets": null,"#, 1),
+    )
+    .unwrap();
+    if let Err(refused) = contract::compile_path_all(&app.0.join("app.contract"), false) {
+        panic!("a null implementationTargets was refused: {refused:?}");
+    }
+}
+
+/// A `precondition` is checked, not skipped: a name the binding cannot ask when a call is made refuses the
+/// declaration, so a misspelt one never silently refuses nothing.
+#[test]
+fn a_precondition_names_an_askable_source_on_a_sequence_send() {
+    let edits: [(&str, &str, &str); 9] = [
+        (
+            "not a sequence send",
+            r#""send": "has","#,
+            r#""send": "has", "precondition": "writeSupport","#,
+        ),
+        (
+            "a send",
+            r#""precondition": "writeSupport""#,
+            r#""precondition": "has""#,
+        ),
+        (
+            "no synchronous form",
+            r#""sync": { "name": "writeSupportSync", "from": "read" },"#,
+            "",
+        ),
+        (
+            "an option",
+            r#""source": "writeSupport",
+      "contract": false,
+      "params": [],
+      "options": {},"#,
+            r#""source": "writeSupport",
+      "contract": false,
+      "params": ["x"],
+      "options": { "x": "string" },"#,
+        ),
+        (
+            "an empty synchronous name",
+            r#""sync": { "name": "writeSupportSync", "from": "read" },"#,
+            r#""sync": { "name": "", "from": "read" },"#,
+        ),
+        (
+            "no implementation targets",
+            r#""implementationTargets": ["android"],"#,
+            r#""implementationTargets": [],"#,
+        ),
+        (
+            "an empty sequence",
+            r#""sequence": "write",
+      "precondition""#,
+            r#""sequence": "",
+      "precondition""#,
+        ),
+        (
+            "two keyed options",
+            r#""params": ["data"],
+      "options": {
+        "data": "ClipboardItem[]"
+      },"#,
+            r#""params": ["data", "more"],
+      "options": {
+        "data": "ClipboardItem[]",
+        "more": "ClipboardItem"
+      },"#,
+        ),
+        (
+            "another answer",
+            r#""promised": "bool""#,
+            r#""promised": "string""#,
+        ),
+    ];
+    for (why, from, to) in edits {
+        let app = App::new("precondition");
+        let path = app.0.join("node_modules/@exact/clipboard/exact.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(from),
+            "{why}: the declaration no longer holds {from}"
+        );
+        std::fs::write(&path, text.replacen(from, to, 1)).unwrap();
+        let Err(refused) = contract::compile_path_all(&app.0.join("app.contract"), false) else {
+            panic!("{why}: the declaration compiled");
+        };
+        assert!(
+            refused.iter().any(|e| e.id == "contract-use-declaration" && e.message.contains("`precondition`")),
+            "{why}: {refused:?}"
+        );
+    }
 }

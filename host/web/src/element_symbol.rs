@@ -179,25 +179,9 @@ pub(in crate::host) fn document_symbol(
     format!("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'{ratio}/%3E")
 }
 
-/// `symbolBox` (symbol-geometry.js): the trimmed text's words between runs of
-/// spaces and commas. A comma at either end leaves an empty word there, which
-/// counts, and reads as 0.
+/// `symbolBox` (symbol-geometry.js): shares the kernel's SVG 2 `viewBox` grammar.
 fn symbol_box(text: &str) -> [f64; 4] {
-    let text = text.trim();
-    let edge = |at: bool| at.then_some(0.);
-    let words: Vec<f64> = edge(text.starts_with(','))
-        .into_iter()
-        .chain(
-            text.split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.parse().unwrap_or(f64::NAN)),
-        )
-        .chain(edge(text.ends_with(',')))
-        .collect();
-    match words[..] {
-        [x, y, w, h] if words.iter().all(|n| n.is_finite()) && w > 0. && h > 0. => [x, y, w, h],
-        _ => [0., 0., 24., 24.],
-    }
+    exact_kernel::object::view_box_f64(text)
 }
 
 /// The neutral look's `symbol-scale`.
@@ -310,5 +294,62 @@ fn fill_marks(
     {
         out.insert("data-symbol-evenodd".into(), String::new());
         out.insert("data-symbol-viewbox".into(), s.view_box.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbol_box_matches_svg2_grammar_shared_with_kernel_and_js() {
+        for (input, expected) in [
+            ("0 0 13 24", [0.0, 0.0, 13.0, 24.0]),
+            ("  0, 0, 13, 24  ", [0.0, 0.0, 13.0, 24.0]),
+            ("0,0,13,24", [0.0, 0.0, 13.0, 24.0]),
+            ("0 , 0 , 13 , 24", [0.0, 0.0, 13.0, 24.0]),
+            ("-2.1 1.8 13.3 24", [-2.1, 1.8, 13.3, 24.0]),
+            ("0 0 +13 24", [0.0, 0.0, 13.0, 24.0]),
+            ("0 0 .5 24", [0.0, 0.0, 0.5, 24.0]),
+            ("0 0 1e2 24", [0.0, 0.0, 100.0, 24.0]),
+            ("0 0 1e+2 2.5e-1", [0.0, 0.0, 100.0, 0.25]),
+            ("0 0\t13\n24", [0.0, 0.0, 13.0, 24.0]),
+            ("0\r0\x0c13 24", [0.0, 0.0, 13.0, 24.0]),
+            ("-0 0 13 24", [0.0, 0.0, 13.0, 24.0]),
+        ] {
+            assert_eq!(symbol_box(input), expected, "{input:?}");
+        }
+        for invalid in [
+            "",
+            "   ",
+            "0 0 13 24,",
+            ",0 0 13 24",
+            ",0 13 24",
+            "0,,0 13 24",
+            "0, ,0 13 24",
+            "0 0 0x10 24",
+            "0 0 0b10 24",
+            "0 0 0o10 24",
+            "0 0 13. 24",
+            "0 0 . 24",
+            "0 0 1e 24",
+            "0 0 1e+ 24",
+            "0-1 13 24",
+            "0 0\u{00a0}13 24",
+            "0 0\x0b13 24",
+            "0 0 0 24",
+            "0 0 13 0",
+            "0 0 -13 24",
+            "0 0 13 -24",
+            "0 0 NaN 24",
+            "0 0 Infinity 24",
+            "0 0 inf 24",
+            "0 0 1e40 24",
+            "0 0 1e-50 24",
+            "0 0 13",
+            "0 0 13 24 5",
+        ] {
+            assert_eq!(symbol_box(invalid), [0.0, 0.0, 24.0, 24.0], "{invalid:?}");
+        }
     }
 }

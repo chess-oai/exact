@@ -41,6 +41,7 @@ pub fn eval_constant(
         failed_mutations: &[],
         store_dependent_derives: &[],
         store_dependent_resources: (&[]).into(),
+        child_derives: None,
     };
     let (result, (read, accounting)) = eval_machine_main(
         true,

@@ -1,6 +1,8 @@
 use exact_kernel::{Kernel, ViewId};
 use exact_plan::Value;
-use exact_runner::{Advanced, Event, Runner, RunnerError};
+use exact_runner::{
+    Advanced, CollectionFeedback, CollectionFill, Event, RowMeasurement, Runner, RunnerError,
+};
 
 fn boot(source: &str) -> Runner<()> {
     Runner::boot(
@@ -312,4 +314,115 @@ fn an_input_after_a_refused_timer_runs_at_its_arrival() {
     assert_eq!(r.slot("eventSeen"), Some(&Value::Number(50.0)));
     assert_eq!(r.slot("eventAt"), Some(&Value::Number(100.0)));
     assert_eq!(r.now_ms(), 100.0);
+}
+
+/// A list whose report reaches its end while a change action is due waits
+/// for the action, which may move it, and its next report offers the edge
+/// from where the action left it (LLP 1092 D14).
+#[test]
+fn a_list_edge_waits_for_a_due_change_and_comes_from_the_next_report() {
+    let mut r = boot(LIST);
+    report(&mut r, 0.);
+    r.act("go", vec![Value::Number(5.0)]).unwrap();
+    report(&mut r, 960.);
+    assert_eq!(r.slot("ends"), Some(&Value::Number(0.0)), "waits");
+    let revision = r.collections()[0].revision;
+    assert_eq!(r.land_then().receipts.len(), 1);
+    assert_eq!(r.slot("revealed"), Some(&Value::Number(1.0)));
+    assert!(r.collections()[0].revision > revision, "a report asked for");
+    report(&mut r, 960.);
+    assert_eq!(r.slot("ends"), Some(&Value::Number(1.0)));
+}
+
+/// A change action the list's own `visiblerangechange` makes due holds the
+/// edge the same report reached.
+#[test]
+fn a_list_edge_waits_for_a_change_its_range_handler_made_due() {
+    let mut r = boot(
+        &LIST
+            .replace(
+                " reachend=onEnd",
+                " reachend=onEnd visiblerangechange=onRange",
+            )
+            .replace(
+                "  view\n",
+                "  action onRange(start: number, end: number)\n    target = start\n  view\n",
+            ),
+    );
+    report(&mut r, 0.);
+    r.land_then();
+    report(&mut r, 960.);
+    assert_eq!(r.slot("target"), Some(&Value::Number(30.0)));
+    assert_eq!(r.slot("ends"), Some(&Value::Number(0.0)), "waits");
+    r.land_then();
+    assert_eq!(r.slot("revealed"), Some(&Value::Number(2.0)));
+    report(&mut r, 960.);
+    assert_eq!(r.slot("ends"), Some(&Value::Number(1.0)));
+}
+
+/// A refused change action releases the list it held.
+#[test]
+fn a_refused_change_releases_the_list_edge_it_held() {
+    let mut r = boot(&LIST.replace(
+        "    revealed = revealed + 1\n",
+        "    revealed = 1 / (target - 5)\n",
+    ));
+    report(&mut r, 0.);
+    r.act("go", vec![Value::Number(5.0)]).unwrap();
+    report(&mut r, 960.);
+    assert_eq!(r.slot("ends"), Some(&Value::Number(0.0)), "waits");
+    let revision = r.collections()[0].revision;
+    assert!(r.land_then().error.is_some(), "refused");
+    assert_eq!(r.timer_due_ms(), None);
+    assert!(r.collections()[0].revision > revision, "a report asked for");
+    report(&mut r, 960.);
+    assert_eq!(r.slot("ends"), Some(&Value::Number(1.0)));
+}
+
+/// 40 rows of 32 px in a 320 px list, and a change action due whenever
+/// `target` changes.
+const LIST: &str = "component App
+  state target = -1
+  state revealed = 0
+  state ends = 0
+  action reveal
+    revealed = revealed + 1
+  action go(row: number)
+    target = row
+  action onEnd
+    ends = ends + 1
+  task jump when target >= 0 key=target
+    change(reveal)
+  view
+    list virtualized=true height=320 estimated-item-height=32 reachend=onEnd
+      for x in range(40) key=x
+        text `${x}` height=32
+";
+
+/// A report on the first list at `offset`, every mounted row 32 px.
+fn report(r: &mut Runner<()>, offset: f64) {
+    let c = &r.collections()[0];
+    let feedback = CollectionFeedback {
+        view: c.view,
+        revision: c.revision,
+        scroll_sequence: c.scroll_sequence + 1,
+        offset,
+        port_cross: 640.,
+        port_main: 320.,
+        cross: 640.,
+        padding: [0.0; 2],
+        measurements: (c.rows.iter())
+            .map(|row| RowMeasurement {
+                view: row.view,
+                epoch: row.epoch,
+                size: 32.,
+            })
+            .collect(),
+        focus_view: None,
+        interaction_view: None,
+    };
+    let result = r
+        .collection_feedback_filled(feedback, CollectionFill::default())
+        .unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
 }

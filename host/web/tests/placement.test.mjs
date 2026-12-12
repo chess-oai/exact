@@ -27,9 +27,12 @@ async function browserPlacement(engine, run) {
       /* The author's classes, at the specificity the JS target writes them (emit.rs), over the shell's rules. */
       #exact-root#exact-root{
         .label{position:absolute;top:10px;width:40px;height:40px;padding:0;border:0;background:red}
+        .flow{width:40px;height:40px;background:red}
+        .pinned{position:absolute;top:10px;left:10px}
         .authored{opacity:.6} .filtered{filter:opacity(.75)}
         .animated{animation:fade 1000ms linear both paused}
       }
+      @media (min-width:450px){#exact-root#exact-root .responsive-pos{position:absolute;top:10px;left:10px}}
       </style><div id="exact-root"><canvas data-surface></canvas></div>`, {headers:{'content-type':'text/html'}});
     if (path === '/names.js') return new Response('export const sourceTypes={};', {headers:{'content-type':'text/javascript'}});
     const file = [resolve(root, 'host', '.' + path), resolve(root, 'host/web-js', '.' + path), resolve(root, 'host/web', '.' + path)].find(existsSync);
@@ -147,15 +150,39 @@ for (const engine of ['chromium', 'firefox', 'webkit']) {
       layout();
     });
     const label = page.locator('.label');
-    assert.equal(await label.evaluate(el => getComputedStyle(el).position), 'relative');
+    assert.equal(await label.evaluate(el => getComputedStyle(el).position), 'static');
     await page.setViewportSize({width:500, height:100});
     await page.waitForFunction(() => document.querySelector('.xa-placement-1'));
     assert.equal(await label.evaluate(el => getComputedStyle(el).position), 'absolute');
     await page.setViewportSize({width:400, height:100});
     await page.waitForFunction(() => document.querySelector('.xa-placement-0'));
-    assert.equal(await label.evaluate(el => getComputedStyle(el).position), 'relative');
+    assert.equal(await label.evaluate(el => getComputedStyle(el).position), 'static');
     await page.evaluate(() => {outcome=0;layout();});
     assert.equal(await label.evaluate(el => getComputedStyle(el).position), 'static');
+  }));
+
+  engineTest[engine](`${engine}: a static placed child takes a later authored position class and keeps z-index stacking`, () => browserPlacement(engine, async page => {
+    await page.evaluate(() => {
+      const el = document.createElement('div');
+      el.className = 'flow responsive-pos';
+      host.append(el);
+      window.flowEl = el;
+      layout();
+    });
+    assert.deepEqual(await page.evaluate(() => [flowEl.style.position, getComputedStyle(flowEl).position, flowEl.hasAttribute('data-gpu-placed')]), ['', 'relative', true]);
+    // Adding an authored position class without invoking beforeStyle/afterStyle wins immediately.
+    await page.evaluate(() => { flowEl.classList.add('pinned'); });
+    assert.deepEqual(await page.evaluate(() => [flowEl.style.position, getComputedStyle(flowEl).position]), ['', 'absolute']);
+    await page.evaluate(() => { flowEl.classList.remove('pinned'); });
+    assert.equal(await page.evaluate(() => getComputedStyle(flowEl).position), 'relative');
+    // A pure CSS @media rule activating on resize wins without any JS style hook.
+    await page.setViewportSize({width:500, height:100});
+    assert.equal(await page.evaluate(() => getComputedStyle(flowEl).position), 'absolute');
+    await page.setViewportSize({width:400, height:100});
+    assert.equal(await page.evaluate(() => getComputedStyle(flowEl).position), 'relative');
+    // Unplacing removes the placement attribute and returns the child to static.
+    await page.evaluate(() => { outcome = 0; layout(); });
+    assert.deepEqual(await page.evaluate(() => [flowEl.hasAttribute('data-gpu-placed'), getComputedStyle(flowEl).position]), [false, 'static']);
   }));
 
   engineTest[engine](`${engine}: updating a placed label keeps its placement and restores the latest binding values`, () => browserPlacement(engine, async page => {

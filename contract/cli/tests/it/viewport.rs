@@ -982,3 +982,99 @@ component Child
     let _ = std::fs::remove_dir_all(&dir);
     compiled.unwrap();
 }
+
+#[test]
+fn bake_refuses_viewport_and_page_enums_narrower_than_host_answers() {
+    for (label, source, expected_parts) in [
+        (
+            "pointer narrow",
+            "shape VP\n  pointer: enum<\"fine\">\ncomponent App\n  resource vp = exactViewport() as shape VP\n  view\n    text vp.pointer\n",
+            &["VP.pointer", "\"coarse\"", "\"none\""][..],
+        ),
+        (
+            "pointer gated narrow",
+            "shape VP\n  pointer: enum<\"fine\">\ncomponent App\n  state active = false\n  resource vp = exactViewport() when active as shape VP\n  view\n    text \"wait\"\n",
+            &["VP.pointer", "\"coarse\"", "\"none\""][..],
+        ),
+        (
+            "anyPointer narrow",
+            "shape VP\n  anyPointer: enum<\"fine\">[]\ncomponent App\n  resource vp = exactViewport() as shape VP\n  view\n    text \"ptr\"\n",
+            &["VP.anyPointer", "\"coarse\""][..],
+        ),
+        (
+            "prefersColorScheme narrow",
+            "shape VP\n  prefersColorScheme: enum<\"light\">\ncomponent App\n  resource vp = exactViewport() as shape VP\n  view\n    text vp.prefersColorScheme\n",
+            &["VP.prefersColorScheme", "\"dark\""][..],
+        ),
+        (
+            "gpuTier narrow",
+            "shape VP\n  gpuTier: enum<\"high\">\ncomponent App\n  resource vp = exactViewport() as shape VP\n  view\n    text vp.gpuTier\n",
+            &["VP.gpuTier", "\"mid\"", "\"low\""][..],
+        ),
+        (
+            "page visibilityState narrow",
+            "shape Pg\n  visibilityState: enum<\"visible\">\ncomponent App\n  resource pg = exactPage() as shape Pg\n  view\n    text pg.visibilityState\n",
+            &["Pg.visibilityState", "\"hidden\""][..],
+        ),
+        (
+            "transport state narrow",
+            "shape Tr\n  state: enum<\"stopped\">\ncomponent App\n  resource tr = exactTransport() as shape Tr\n  view\n    text tr.state\n",
+            &["Tr.state", "\"playing\""][..],
+        ),
+        (
+            "midi state narrow",
+            "shape M\n  state: enum<\"prompt\">\ncomponent App\n  resource m = exactMIDI() as shape M\n  view\n    text m.state\n",
+            &["M.state", "\"granted\"", "\"denied\"", "\"unavailable\""][..],
+        ),
+        (
+            "midi port state narrow",
+            "shape Port\n  id: string\n  state: enum<\"connected\">\nshape M\n  inputs: Port[]\ncomponent App\n  resource m = exactMIDI() as shape M\n  view\n    text \"midi\"\n",
+            &["Port.state", "\"disconnected\""][..],
+        ),
+    ] {
+        let plan = contract::compile(source).unwrap();
+        for err in [
+            contract::check(&plan).unwrap_err(),
+            contract::bake(plan, boxed(NoData)).unwrap_err(),
+        ] {
+            match err {
+                contract::BakeError::Runner(RunnerError::Shape { why, .. }) => {
+                    for part in expected_parts {
+                        assert!(why.contains(part), "{label}: expected {part} in {why}");
+                    }
+                }
+                other => panic!("{label}: expected RunnerError::Shape, got {other:?}"),
+            }
+        }
+    }
+
+    // Complete enums for viewport, page, transport, and MIDI pass check and bake.
+    let valid = r#"shape VP
+  pointer: enum<"fine", "coarse", "none">
+  anyPointer: enum<"coarse", "fine">[]
+  hover: enum<"hover", "none">
+  prefersColorScheme: enum<"light", "dark">
+shape Pg
+  visibilityState: enum<"visible", "hidden">
+  dir: enum<"ltr", "rtl">
+shape Tr
+  state: enum<"stopped", "waiting", "countin", "playing">
+  clock: enum<"internal", "midi">
+shape Port
+  id: string
+  state: enum<"connected", "disconnected">
+shape M
+  state: enum<"prompt", "granted", "denied", "unavailable">
+  inputs: Port[]
+component App
+  resource vp = exactViewport() as shape VP
+  resource pg = exactPage() as shape Pg
+  resource tr = exactTransport() as shape Tr
+  resource m = exactMIDI() as shape M
+  view
+    text `${vp.pointer} ${pg.visibilityState} ${tr.state} ${m.state}`
+"#;
+    let plan = contract::compile(valid).unwrap();
+    contract::check(&plan).unwrap();
+    contract::bake(plan, boxed(NoData)).unwrap();
+}

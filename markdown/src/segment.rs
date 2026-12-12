@@ -366,6 +366,37 @@ pub fn plain_range(source: &str, range: crate::Range, atoms: &crate::Atoms) -> S
     plain_in(source, a..b, atoms)
 }
 
+/// The plain text of `range` (UTF-16) of literal `source`, replacing each
+/// recognized atom overlapping `range` with its label while leaving all other
+/// characters literal (⌘⇧C on a plain atom field, LLP 1045.000).
+pub fn plain_atoms_range(source: &str, range: crate::Range, atoms: &crate::Atoms) -> String {
+    let offsets = crate::offsets::Offsets::new(source);
+    let a = offsets.to8(range.start.min(range.end));
+    let b = offsets.to8(range.start.max(range.end));
+    if a == b {
+        return String::new();
+    }
+    let styled = crate::style_atoms(source, atoms);
+    let mut out = String::with_capacity(b - a);
+    let mut at = a;
+    for atom in styled.atoms {
+        let start = offsets.to8(atom.range.start);
+        let end = offsets.to8(atom.range.end);
+        if end <= a || start >= b {
+            continue;
+        }
+        if start > at {
+            out.push_str(&source[at..start]);
+        }
+        out.push_str(&atom.label);
+        at = end.min(b);
+    }
+    if at < b {
+        out.push_str(&source[at..b]);
+    }
+    out
+}
+
 /// The plain text with each atom as its label (⌘⇧C, LLP 1045.000 D5).
 pub fn plain_with(source: &str, atoms: &crate::Atoms) -> String {
     plain_in(source, 0..source.len(), atoms)

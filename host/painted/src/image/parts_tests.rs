@@ -3,7 +3,7 @@
 use super::super::{order, workers, Assets, Backend};
 use super::*;
 use crate::paint::reveal_walk::{RevealWalk, VisiblePicture};
-use exact_kernel::{AxisOffer::Definite, Dimension, NodeType, Offer, Op, PropId};
+use exact_kernel::{AxisOffer::Definite, Dimension, NodeType, Offer, Op, Overflow, PropId};
 use exact_kernel::{StyleId as Sid, StyleProps};
 use exact_raster::{DecodePermit, Gate, PixelSize, ResidentBytes, PENDING_JOBS, SESSION_BYTES};
 use std::path::PathBuf;
@@ -144,14 +144,9 @@ fn walk(k: &Kernel, ids: &[ViewId], at: (f32, f32), on_pixel_grid: bool) -> Reve
             rank: 1,
             zoom: 1.,
             on_pixel_grid,
-            decoding_sync: false,
-            depends_on_natural_size: false,
         })
         .collect();
-    RevealWalk {
-        pictures,
-        ..Default::default()
-    }
+    RevealWalk { pictures }
 }
 /// A frame: each part drawn where it holds what shows, then submitted.
 fn paint(i: &mut Images, k: &Kernel, ids: &[ViewId], stage: (f32, f32)) {
@@ -590,47 +585,6 @@ fn a_part_leaves_its_queue_place_to_a_canvas_read() {
 }
 
 #[test]
-fn a_sync_picture_revealed_takes_a_parts_subscription() {
-    let sub = SUBSCRIPTIONS as ViewId;
-    // The last picture's header is read already, or is not.
-    for last in ["t.png", "last.png"] {
-        let named = vec![("photo.png", stub_png(4000, 3000))];
-        let (g, _w, mut i) = iso(assets(named, stub_png(8, 8)));
-        let mut pictures = vec![(1, "photo.png", (6400., 4800.))];
-        pictures.extend((2..sub).map(|id| (id, "t.png", (8., 8.))));
-        pictures.push((sub, last, (8., 8.)));
-        let mut k = tree(&pictures);
-        let (id, prop, value) = (sub, PropId::Decoding, "sync".into());
-        apply(&mut k, &[Op::SetProp { id, prop, value }]);
-        let ids: Vec<_> = pictures.iter().map(|p| p.0).collect();
-        // Pictures 1 to 1,023 and picture 1's part hold every subscription.
-        drawn_from_part(&g, &mut i, &k, &ids[..ids.len() - 1], STAGE);
-        assert!(i.has_parts() && i.stats().subscriptions == SUBSCRIPTIONS);
-        i.frame_submitted();
-        // The last picture shows on a key press, to be drawn in that frame.
-        i.begin_reveal(super::super::reveal::RevealCause::Key);
-        let picture = VisiblePicture {
-            decoding_sync: true,
-            ..walk(&k, &[sub], (0., 0.), true).pictures[0]
-        };
-        let shown = RevealWalk {
-            pictures: vec![picture],
-            ..Default::default()
-        };
-        i.prepare_reveal_before_paint(&k, &shown, 1., false, false, false);
-        assert!(!i.has_parts(), "{last}");
-        if last == "t.png" {
-            assert!(i.reveal.misses.is_empty(), "{:?}", i.reveal.misses);
-            assert!(i.bitmaps.contains_key(&sub));
-        } else {
-            // A decode worker asks for it once it reads the header: a
-            // subscription is free for it.
-            assert!(i.stats().subscriptions < SUBSCRIPTIONS);
-        }
-    }
-}
-
-#[test]
 fn a_part_decoded_before_is_taken_as_it_is_asked_for_again() {
     let (g, _w, mut i) = iso(assets(vec![], stub_png(4000, 3000)));
     let mut k = tree(&[(1, "photo.png", (6400., 4800.))]);
@@ -759,25 +713,25 @@ fn a_softer_cached_or_held_crop_never_replaces_a_sharper_ordinary_decode() {
     let named = vec![
         ("photo.png", stub_png(4000, 3000)),
         ("pad1.png", stub_png(2048, 1536)),
-        ("pad2.png", stub_png(2048, 1536)),
+        ("pad2.png", stub_png(2048, 1024)),
     ];
     let (g, _w, mut i) = iso(assets(named, stub_png(8, 8)));
     let k = tree(&[
         (1, "photo.png", (1800., 1350.)),
         (2, "photo.png", (2150., 1613.)),
         (3, "pad1.png", (2048., 1536.)),
-        (4, "pad2.png", (2048., 1536.)),
+        (4, "pad2.png", (2048., 1024.)),
     ]);
-    // Pin two 12 MiB pads (24 MiB of 32 MiB budget) so view 1's ordinary decode
-    // downsizes to 960×720 under memory pressure.
+    // Pin 20 MiB of pads (12 MiB + 8 MiB of 32 MiB budget) so view 1's 1,920×1,440
+    // ordinary decode (~12.2 MiB peak) downsizes to 960×720 (~2.6 MiB), leaving
+    // ~9.4 MiB unheld: still below 1,920×1,440 so pressure keeps ordinary reduced,
+    // yet enough for an unshrunk 1,800-cut sharp crop.
     place(&mut i, &k, &[3, 4], STAGE);
     while i.backend.prepare() {}
     for _ in 0..4 {
         place(&mut i, &k, &[3, 4], STAGE);
         while deliver(&g, &i) {}
     }
-    // Place view 1 unclipped while pads are pinned so its ordinary decode
-    // downsizes to 960×720 without decoding a budget-shrunk 1,575-cut part yet.
     let full_stage = (1800., 1350.);
     place(&mut i, &k, &[1, 3, 4], full_stage);
     while i.backend.prepare() {}
@@ -788,26 +742,28 @@ fn a_softer_cached_or_held_crop_never_replaces_a_sharper_ordinary_decode() {
     let ord1 = i.views[&1].lease.as_ref().expect("reduced ordinary").key();
     assert!(cut(&ord1) <= 1024, "ord1={ord1:?}");
     assert!(i.views[&1].sharp.held.is_none());
-    // Release the pads and clip view 1 on STAGE so it decodes an 1,800-cut crop.
+    // Clip view 1 on STAGE while the pads hold pressure so it decodes an 1,800-cut crop.
     for _ in 0..4 {
-        place(&mut i, &k, &[1], STAGE);
+        place(&mut i, &k, &[1, 3, 4], STAGE);
         while deliver(&g, &i) {}
-        paint(&mut i, &k, &[1], STAGE);
+        paint(&mut i, &k, &[1, 3, 4], STAGE);
     }
-    let k1800 = i.views[&1].sharp.held.as_ref().expect("1800 crop").key();
-    assert_eq!(cut(&k1800), 1800);
-    // Mount view 2 drawn at 2,150 px: its ordinary decode is 2,048 px.
+    let pin_1800 = i.views[&1].sharp.held.clone().expect("1800 crop");
+    assert_eq!(cut(&pin_1800.key()), 1800);
+    // Drop the pads and view 1 while keeping the 1,800-cut crop pinned; mount view 2
+    // drawn at 2,150 px: its ordinary decode is 2,048 px and must not pick the pinned crop.
     for _ in 0..4 {
-        place(&mut i, &k, &[1, 2], STAGE);
+        place(&mut i, &k, &[2], STAGE);
         while deliver(&g, &i) {}
-        paint(&mut i, &k, &[1, 2], STAGE);
+        paint(&mut i, &k, &[2], STAGE);
     }
     assert_eq!(cut(&i.views[&2].lease.as_ref().unwrap().key()), 2048);
     assert!(
         i.views[&2].sharp.held.is_none() && i.bitmaps[&2].crop().whole(),
         "view with 2,048 px ordinary must not pick another view's pinned 1,800-cut crop"
     );
-    // Drop view 1 so the 1,800-cut crop moves to the cold cache; view 2 must still refuse it.
+    // Drop the pin so the 1,800-cut crop moves to the cold cache; view 2 must still refuse it.
+    drop(pin_1800);
     place(&mut i, &k, &[2], STAGE);
     paint(&mut i, &k, &[2], STAGE);
     place(&mut i, &k, &[2], STAGE);
@@ -818,8 +774,9 @@ fn a_softer_cached_or_held_crop_never_replaces_a_sharper_ordinary_decode() {
     );
     // Also verify a view whose ordinary decode upgrades past a held 1,800-cut crop
     // drops the softer crop and paints its sharper 2,048 px ordinary decode:
-    // view 1 starts at 1,536 px (ordinary downsizes to 768), takes the 1,800-cut
-    // crop (in band for 1,536), then resizes to 2,150 px so ordinary upgrades to 2,048.
+    // view 1 starts at 1,536 px (ordinary downsizes to 768 under pressure), takes
+    // view 2's 1,800-cut crop (in band for 1,536), then pressure clears and view 1
+    // resizes to 2,150 px so ordinary upgrades to 2,048.
     let (g3, _w3, mut i3) = iso(assets(
         vec![
             ("photo.png", stub_png(4000, 3000)),
@@ -848,10 +805,22 @@ fn a_softer_cached_or_held_crop_never_replaces_a_sharper_ordinary_decode() {
     }
     assert!(cut(&i3.views[&1].lease.as_ref().unwrap().key()) <= 1024);
     assert!(cut(&i3.views[&2].lease.as_ref().unwrap().key()) <= 1024);
-    // Release pads while keeping view 1 mounted unclipped (preserving its reduced
-    // 768 ordinary) so view 2 decodes the 1,800-cut crop first.
+    // Drop pad2 without polling and pin enough alongside pad1 to leave 8.4 MB
+    // unheld: below view 1's 1,536 ordinary (~8.74 MB) and view 2's 1,920 ordinary
+    // (~12.75 MB), yet above view 2's quarter-margin 1,800-cut crop (~8.08 MB),
+    // so view 2 decodes a crop covering view 1 while both keep reduced ordinaries.
+    i3.backend.forget_source(i3.generation, "pad2.png");
+    i3.remove(4);
+    let hold_bytes = i3.backend.session.unheld_bytes() - 8_400_000;
+    let pressure = i3
+        .backend
+        .session
+        .reserve_allocation(hold_bytes)
+        .unwrap()
+        .commit(hold_bytes)
+        .unwrap();
     for _ in 0..4 {
-        i3.sync_placed(&k3, &[1, 2], 1., &|id, _| {
+        i3.sync_placed(&k3, &[1, 2, 3], 1., &|id, _| {
             let (w, h) = size(&k3, id);
             let shown = if id == 2 {
                 order::shown_part((0., 0., w, h), None, STAGE, (w, h), 1.)
@@ -865,21 +834,22 @@ fn a_softer_cached_or_held_crop_never_replaces_a_sharper_ordinary_decode() {
             }
         });
         while deliver(&g3, &i3) {}
-        paint(&mut i3, &k3, &[1, 2], STAGE);
+        paint(&mut i3, &k3, &[1, 2, 3], STAGE);
     }
     assert_eq!(
         i3.views[&2].sharp.held.as_ref().map(|l| cut(&l.key())),
         Some(1800)
     );
     // Now clip view 1 on STAGE: it shares view 2's covering 1,800-cut crop.
-    place(&mut i3, &k3, &[1, 2], STAGE);
-    paint(&mut i3, &k3, &[1, 2], STAGE);
+    place(&mut i3, &k3, &[1, 2, 3], STAGE);
+    paint(&mut i3, &k3, &[1, 2, 3], STAGE);
     assert_eq!(
         i3.views[&1].sharp.held.as_ref().map(|l| cut(&l.key())),
         Some(1800)
     );
-    // Resize view 1 from 1,536 to 2,150 px: ordinary upgrades from 768 to 2,048 px
-    // (`2048*4 > 1536*5`); the softer held 1,800-cut crop must be dropped.
+    // Release pressure and pad1, then resize view 1 from 1,536 to 2,150 px: ordinary
+    // upgrades to 2,048 px; the softer held 1,800-cut crop must be dropped.
+    drop(pressure);
     resize(&mut k3, 1, (2150., 1613.));
     for _ in 0..4 {
         place(&mut i3, &k3, &[1, 2], STAGE);
@@ -890,170 +860,6 @@ fn a_softer_cached_or_held_crop_never_replaces_a_sharper_ordinary_decode() {
     assert!(
         i3.views[&1].sharp.held.is_none() && i3.bitmaps[&1].crop().whole(),
         "upgrading ordinary to 2,048 px must drop a softer 1,800-cut held crop"
-    );
-}
-
-#[test]
-fn a_worker_subscribed_sync_reveal_is_not_double_counted_against_a_drawn_part() {
-    let sub = SUBSCRIPTIONS as ViewId;
-    let named = vec![
-        ("photo.png", stub_png(4000, 3000)),
-        ("sync1.png", stub_png(8, 8)),
-        ("sync2.png", stub_png(8, 8)),
-        ("sync3.png", stub_png(8, 8)),
-    ];
-    let (g, _w, mut i) = iso(assets(named, stub_png(8, 8)));
-    i.reveal.first_visible_frame_painted = true;
-    i.reveal.clock = Some(std::time::Instant::now());
-    i.reveal.wait_limit = Some(Duration::from_millis(10));
-    // 1,021 ordinary views (view 1 + 2..=1021) + 1 drawn part on view 1 = 1,022 subscriptions.
-    let mut pics = vec![(1, "photo.png", (6400., 4800.))];
-    pics.extend((2..=sub - 3).map(|id| (id, "t.png", (8., 8.))));
-    let (s1, s2, s3) = (sub - 2, sub - 1, sub);
-    pics.push((s1, "sync1.png", (8., 8.)));
-    pics.push((s2, "sync2.png", (8., 8.)));
-    pics.push((s3, "sync3.png", (8., 8.)));
-    let mut k = tree(&pics);
-    for id in [s1, s2, s3] {
-        apply(
-            &mut k,
-            &[Op::SetProp {
-                id,
-                prop: PropId::Decoding,
-                value: "sync".into(),
-            }],
-        );
-    }
-    let live: Vec<_> = (1..=sub - 3).collect();
-    place(&mut i, &k, &live, STAGE);
-    while i.backend.prepare() {}
-    for _ in 0..4 {
-        place(&mut i, &k, &live, STAGE);
-        while deliver(&g, &i) {}
-        i.poll();
-    }
-    paint(&mut i, &k, &[1], STAGE);
-    assert_eq!(i.stats().subscriptions, SUBSCRIPTIONS - 2);
-    assert!(i.has_parts() && i.shows_part());
-    // Hook simulates a background worker subscribing sync1 before the loop checks sync2.
-    i.reveal.after_header_handoff = Some(Box::new(move |id, backend| {
-        if id == s1 {
-            assert!(backend.prepare(), "sync1 header must prepare");
-        }
-    }));
-    let pic = |id: ViewId, rank: u32| VisiblePicture {
-        id,
-        rect: (0., 0., 8., 8.),
-        clip: None,
-        on_screen: true,
-        rank,
-        zoom: 1.,
-        on_pixel_grid: true,
-        decoding_sync: true,
-        depends_on_natural_size: false,
-    };
-    let walk_two = RevealWalk {
-        pictures: vec![pic(s1, 1), pic(s2, 2)],
-        ..Default::default()
-    };
-    i.begin_reveal(crate::image::reveal::RevealCause::Press);
-    i.prepare_reveal_before_paint(&k, &walk_two, 1., false, false, false);
-    assert!(
-        i.has_parts() && i.shows_part(),
-        "two sync reveals in two free slots must keep the drawn part even when worker subscribes the first early"
-    );
-    // Adding a third unread sync reveal in the same barrier (1,022 + 3 = 1,025 > 1,024)
-    // must reclaim the drawn part even when the first was already subscribed by a worker.
-    let (g3, _w3, mut i3) = iso(assets(
-        vec![
-            ("photo.png", stub_png(4000, 3000)),
-            ("sync1.png", stub_png(8, 8)),
-            ("sync2.png", stub_png(8, 8)),
-            ("sync3.png", stub_png(8, 8)),
-        ],
-        stub_png(8, 8),
-    ));
-    i3.reveal.first_visible_frame_painted = true;
-    i3.reveal.clock = Some(std::time::Instant::now());
-    i3.reveal.wait_limit = Some(Duration::from_millis(10));
-    place(&mut i3, &k, &live, STAGE);
-    while i3.backend.prepare() {}
-    for _ in 0..4 {
-        place(&mut i3, &k, &live, STAGE);
-        while deliver(&g3, &i3) {}
-        i3.poll();
-    }
-    paint(&mut i3, &k, &[1], STAGE);
-    assert_eq!(i3.stats().subscriptions, SUBSCRIPTIONS - 2);
-    i3.reveal.after_header_handoff = Some(Box::new(move |id, backend| {
-        if id == s1 {
-            assert!(backend.prepare(), "sync1 header must prepare");
-        }
-    }));
-    let walk_three = RevealWalk {
-        pictures: vec![pic(s1, 1), pic(s2, 2), pic(s3, 3)],
-        ..Default::default()
-    };
-    i3.begin_reveal(crate::image::reveal::RevealCause::Press);
-    i3.prepare_reveal_before_paint(&k, &walk_three, 1., false, false, false);
-    assert!(
-        !i3.has_parts(),
-        "three unread sync reveals past SUBSCRIPTIONS must reclaim the drawn part"
-    );
-    // Also verify `submit_reveal_decode` (already Prepared::Ready) does not double-count
-    // a worker-subscribed unread reveal when both fit in the two remaining slots.
-    let (g2, _w2, mut i2) = iso(assets(
-        vec![
-            ("photo.png", stub_png(4000, 3000)),
-            ("sync1.png", stub_png(8, 8)),
-            ("ready2.png", stub_png(8, 8)),
-        ],
-        stub_png(8, 8),
-    ));
-    i2.reveal.first_visible_frame_painted = true;
-    i2.reveal.clock = Some(std::time::Instant::now());
-    i2.reveal.wait_limit = Some(Duration::from_millis(10));
-    let mut pics2 = vec![(1, "photo.png", (6400., 4800.))];
-    pics2.extend((2..=sub - 3).map(|id| (id, "t.png", (8., 8.))));
-    pics2.push((s1, "sync1.png", (8., 8.)));
-    pics2.push((s2, "ready2.png", (8., 8.)));
-    let mut k2 = tree(&pics2);
-    for id in [s1, s2] {
-        apply(
-            &mut k2,
-            &[Op::SetProp {
-                id,
-                prop: PropId::Decoding,
-                value: "sync".into(),
-            }],
-        );
-    }
-    place(&mut i2, &k2, &live, STAGE);
-    while i2.backend.prepare() {}
-    for _ in 0..4 {
-        place(&mut i2, &k2, &live, STAGE);
-        while deliver(&g2, &i2) {}
-        i2.poll();
-    }
-    // Prepare `ready2.png`'s header ahead of time without subscribing view s2 yet.
-    let _ready2_src = i2
-        .backend
-        .source(i2.generation, "ready2.png", &i2.assets, false)
-        .unwrap();
-    assert!(i2.backend.prepare());
-    paint(&mut i2, &k2, &[1], STAGE);
-    assert_eq!(i2.stats().subscriptions, SUBSCRIPTIONS - 2);
-    assert!(i2.has_parts() && i2.shows_part());
-    i2.reveal.after_header_handoff = Some(Box::new(move |id, backend| {
-        if id == s1 {
-            assert!(backend.prepare(), "sync1 header must prepare");
-        }
-    }));
-    i2.begin_reveal(crate::image::reveal::RevealCause::Press);
-    i2.prepare_reveal_before_paint(&k2, &walk_two, 1., false, false, false);
-    assert!(
-        i2.has_parts() && i2.shows_part(),
-        "submit_reveal_decode must not double-count a worker-subscribed unread reveal"
     );
 }
 
@@ -1268,136 +1074,6 @@ fn an_over_budget_shrink_keeps_a_covering_crop_instead_of_dropping_it_for_nothin
 }
 
 #[test]
-fn a_sync_reveal_joining_an_in_flight_ordinary_decode_keeps_unrelated_parts() {
-    let named = vec![
-        ("photo.png", stub_png(4000, 3000)),
-        ("sync.png", stub_png(1000, 1000)),
-        ("pad.png", stub_png(2048, 1536)),
-    ];
-    let (g, _w, mut i) = iso(assets(named, stub_png(8, 8)));
-    i.reveal.first_visible_frame_painted = true;
-    i.reveal.wait_limit = Some(Duration::from_secs(30));
-    let mut k = tree(&[
-        (1, "photo.png", (6400., 4800.)),
-        (2, "sync.png", (1000., 1000.)),
-        (3, "sync.png", (1000., 1000.)),
-        (4, "pad.png", (2048., 1536.)),
-    ]);
-    apply(
-        &mut k,
-        &[Op::SetProp {
-            id: 3,
-            prop: PropId::Decoding,
-            value: "sync".into(),
-        }],
-    );
-    // Paint View 1 from its sharp 4,000 px part and pin pad so budget is above SESSION_BYTES.
-    i.backend.session.set_budget(128 * 1024 * 1024);
-    drawn_from_part(&g, &mut i, &k, &[1], STAGE);
-    for _ in 0..4 {
-        place(&mut i, &k, &[1, 4], STAGE);
-        while i.backend.prepare() {}
-        while deliver(&g, &i) {}
-        paint(&mut i, &k, &[1, 4], STAGE);
-    }
-    // Prepare sync.png header on View 2 without admitting it yet, then size budget so
-    // remaining capacity after View 2's running decode is < sync_peak (cannot fit a 2nd copy).
-    place(&mut i, &k, &[1, 4, 2], STAGE);
-    while i.backend.prepare() {}
-    let sync_src = i.views[&2].source_id.as_ref().unwrap().id;
-    let Prepared::Ready(h_sync) = i.backend.prepared(sync_src).unwrap() else {
-        panic!("sync header");
-    };
-    let sync_peak = DecodePlan::new(h_sync, (1000, 1000)).unwrap().peak_bytes();
-    let pinned = i.stats().pinned_bytes;
-    let budget = (pinned + sync_peak + sync_peak / 2).max(SESSION_BYTES);
-    assert!(budget - pinned < sync_peak * 2);
-    i.backend.session.set_budget(budget);
-    // Start View 2's ordinary decode so `sync.png` is `Decoding` with its peak already reserved.
-    place(&mut i, &k, &[1, 4, 2], STAGE);
-    let permit = g.next_decode().expect("ordinary sync.png permit");
-    assert_eq!(permit.key().source, sync_src);
-    assert!(
-        i.backend.session.available_bytes() + i.stats().cold_bytes < sync_peak,
-        "remaining headroom must be smaller than a second sync_peak"
-    );
-    // Mount View 3 (`decoding="sync"`) without letting it subscribe yet (off-screen),
-    // keeping View 1's live placement intact.
-    i.sync_placed(&k, &[1, 4, 2, 3], 1., &|id, _| {
-        if id == 3 {
-            order::Placement::from_visibility(false, false)
-        } else {
-            let (w, h) = size(&k, id);
-            order::Placement {
-                shown: order::shown_part((0., 0., w, h), None, STAGE, (w, h), 1.)
-                    .map_or(order::Shown::None, order::Shown::Box),
-                ..order::Placement::from_visibility(true, true)
-            }
-        }
-    });
-    assert!(i.views[&3].request.is_none());
-    assert!(
-        i.has_parts() && i.shows_part() && !i.reveal.parts_returning,
-        "View 1 must still display its sharp part before reveal"
-    );
-    // Complete View 2's running permit once View 3 subscribes to it in the reveal barrier.
-    let session = i.backend.session.clone();
-    let sync_owner = i.views[&2].source_id.as_ref().unwrap().clone();
-    let before_subs = session.stats().subscribers;
-    let worker = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while session.stats().subscribers <= before_subs {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "reveal did not join running decode"
-            );
-            let seq = session.session_sequence();
-            session.wait_session_since(seq, Duration::from_millis(5));
-        }
-        let (s, n, output) = (
-            permit.key().pixels,
-            permit.metadata().natural,
-            permit.cost().output_bytes,
-        );
-        let pixels = tiny_skia::Pixmap::new(s.width, s.height).unwrap().into();
-        let bm = Bitmap::from_source(
-            pixels,
-            (n.width, n.height),
-            permit.key().crop,
-            permit.allocation_charge(),
-            sync_owner,
-        );
-        permit
-            .complete(Arc::new(bm), ResidentBytes { output, copy: 0 })
-            .unwrap();
-    });
-    let walk_sync = RevealWalk {
-        pictures: vec![VisiblePicture {
-            id: 3,
-            rect: (0., 0., 1000., 1000.),
-            clip: None,
-            on_screen: true,
-            rank: 1,
-            zoom: 1.,
-            on_pixel_grid: true,
-            decoding_sync: true,
-            depends_on_natural_size: false,
-        }],
-        ..Default::default()
-    };
-    i.reveal.misses.clear();
-    i.begin_reveal(crate::image::reveal::RevealCause::Press);
-    i.prepare_reveal_before_paint(&k, &walk_sync, 1., false, false, false);
-    worker.join().unwrap();
-    assert!(i.reveal.misses.is_empty(), "misses={:?}", i.reveal.misses);
-    assert!(i.bitmaps.contains_key(&3));
-    assert!(
-        i.has_parts() && i.shows_part() && !i.reveal.parts_returning,
-        "sync reveal joining an already-running decode must not release unrelated sharp parts"
-    );
-}
-
-#[test]
 fn a_third_zoomed_view_shares_a_held_part_at_subscription_limit_with_pixelated_subscriber() {
     let sub = SUBSCRIPTIONS as ViewId;
     let named = vec![("photo.png", stub_png(2800, 2100))];
@@ -1458,6 +1134,38 @@ fn a_third_zoomed_view_shares_a_held_part_at_subscription_limit_with_pixelated_s
     );
     assert_eq!(i.stats().subscriptions, SUBSCRIPTIONS);
     assert!(g.next_decode().is_none());
+}
+
+#[test]
+fn a_picture_in_a_list_takes_no_part_where_an_ordinary_decode_serves_it() {
+    // Partly on the stage, in a list, a plain box and a scroller that zooms.
+    let parted = |size, scrolls: bool, zooms: bool| {
+        let mut i = Images::with_assets(assets(vec![], stub_png(4000, 3000)));
+        let mut k = tree(&[(1, "photo.png", size)]);
+        if scrolls {
+            let patch = Box::new(StyleProps::default().with_rows(|r| {
+                (r.overflow_x, r.overflow_y) = (Overflow::Auto, Overflow::Auto);
+                r.mask.set(Sid::OverflowX);
+                r.mask.set(Sid::OverflowY);
+                if zooms {
+                    r.rare.max_zoom = 3.;
+                    r.mask.set(Sid::MaxZoom);
+                }
+            }));
+            apply(&mut k, &[Op::SetStyle { id: ROOT, patch }]);
+            lay_out(&mut k);
+        }
+        place(&mut i, &k, &[1], (300., 400.));
+        while i.backend.prepare() {}
+        i.poll();
+        place(&mut i, &k, &[1], (300., 400.));
+        matches!(i.views[&1].sharp.shown, SharpShown::Part(..))
+    };
+    let (served, past) = ((1800., 1350.), (3200., 2400.));
+    assert!(!parted(served, true, false), "a list's");
+    assert!(parted(past, true, false), "past any ordinary decode");
+    assert!(parted(served, false, false), "in no list");
+    assert!(parted(served, true, true), "in one that zooms");
 }
 
 #[path = "parts_extra_tests.rs"]

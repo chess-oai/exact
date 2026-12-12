@@ -153,7 +153,7 @@ fn reach(root: &Component, a: usize, seen: &mut Vec<bool>, out: &mut Vec<(String
 
 fn walk(root: &Component, body: &[Stmt], next: &mut Vec<usize>, out: &mut Vec<(String, Span)>) {
     let action = |name: &str| root.actions.iter().position(|x| x.name == name);
-    for s in body {
+    for s in Stmt::walk(body) {
         match s {
             Stmt::Command { name, span, .. } => out.push((name.clone(), *span)),
             Stmt::Send { target, .. } => {
@@ -162,24 +162,8 @@ fn walk(root: &Component, body: &[Stmt], next: &mut Vec<usize>, out: &mut Vec<(S
                     .and_then(|(name, _)| action(name));
                 next.extend(then);
             }
-            Stmt::If {
-                then, otherwise, ..
-            } => {
-                walk(root, then, next, out);
-                walk(root, otherwise, next, out);
-            }
-            Stmt::Match { some, none, .. } => {
-                walk(root, &some.1, next, out);
-                walk(root, none, next, out);
-            }
-            Stmt::Call {
-                action: name, body, ..
-            } => {
-                next.extend(action(name));
-                walk(root, body, next, out);
-            }
-            Stmt::Let { .. } | Stmt::Assign { .. } | Stmt::Refresh { .. } => {}
-            Stmt::Forget { .. } => {}
+            Stmt::Call { action: name, .. } => next.extend(action(name)),
+            _ => {}
         }
     }
 }

@@ -290,7 +290,7 @@ impl<D: DataSource> Presenter<D> {
     fn source_rect(&self, boxes: &[PaintedBox], source: ViewId) -> Option<Rect4> {
         let kernel = self.host.kernel();
         let node = kernel.node(source)?;
-        if !crate::paint::paints(kernel, source, None) {
+        if !self.host.paints(source) {
             return None;
         }
         let mut ancestor = Some(source);

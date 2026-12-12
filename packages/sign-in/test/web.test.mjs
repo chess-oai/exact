@@ -113,6 +113,25 @@ test('under the agent the button opens nothing', () => {
   expect(opened).toEqual([]);
 });
 
+test('Google button honors LLP 1133.014 D5 text options and falls back to context', () => {
+  const { element } = page();
+  const View = roster['exact-sign-in-button'].view;
+  const button = new View({ implementation: { agent: true }, element, props: { provider: 'google', text: 'signup_with' }, events: { load() {} } });
+  for (const [props, expected] of [
+    [{ provider: 'google', text: 'signup_with' }, 'Sign up with Google'],
+    [{ provider: 'google', text: 'continue_with' }, 'Continue with Google'],
+    [{ provider: 'google', text: 'signin_with' }, 'Sign in with Google'],
+    [{ provider: 'google', text: 'signin' }, 'Sign in'],
+    [{ provider: 'google', context: 'signup' }, 'Sign up with Google'],
+    [{ provider: 'google', context: 'continue', text: 'unknown' }, 'Continue with Google'],
+    [{ provider: 'apple', context: 'signin', text: 'signup_with' }, 'Sign in with Apple'],
+  ]) {
+    button.setProps(props);
+    expect(button.button.attrs['aria-label']).toBe(expected);
+    expect(button.button.innerHTML).toContain(`<span>${expected}</span>`);
+  }
+});
+
 test('the host glue navigates the waiting window instead of opening one, and a request from another control opens its own', async () => {
   const { opened } = page();
   globalThis.navigator = { userActivation: { isActive: false } };

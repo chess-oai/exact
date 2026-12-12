@@ -44,7 +44,7 @@ pub(super) struct OwnedRow {
     /// and names it in the agent's `state` and the journal.
     pub(super) path: String,
     /// The instance's storage: gone once the render destroys the instance.
-    storage: Weak<RefCell<vm::Owned>>,
+    pub(super) storage: Weak<RefCell<vm::Owned>>,
     /// The gate and arguments the instance's frames read at the last render.
     pub(super) want: Want,
     /// Its instance was destroyed: its request was let go, and it settles to
@@ -116,9 +116,30 @@ impl<D: DataSource> Runner<D> {
     /// its instances' requests need.
     pub(super) fn boot_owned(&mut self, receipt: &mut CommitReceipt) -> Result<(), RunnerError> {
         self.owned_launch = true;
-        let owners = self.tree.as_ref().expect("booted").owners();
-        let asked = self.reconcile_owned(&owners);
+        let result = (|| {
+            let owners = self.tree.as_ref().expect("booted").owners();
+            let asked = self.reconcile_owned(&owners)?;
+            if !asked {
+                self.reconcile_tasks(&owners)?;
+                return Ok(());
+            }
+            drop(owners);
+            // Keep `owned_launch` and checkpoint `page_answers` alive across
+            // the boot's chained owned renders so a gated resource whose
+            // prerequisite settles on render 1 can adopt its checkpoint answer
+            // once its gate opens on render 2.
+            let next = self.render_owned(true, |tree, u| tree.update(u))?;
+            *receipt = merged(std::mem::take(receipt), next);
+            Ok(())
+        })();
         self.owned_launch = false;
+        for r in 0..self.resources.len() {
+            if self.resources[r].owned.as_ref().is_some_and(|o| o.launch) {
+                if let Some(o) = self.resources[r].owned.as_mut() {
+                    o.launch = false;
+                }
+            }
+        }
         // The first frame's launch asks are made: their marks go, as the
         // boot's own do (`boot_inner`), so a later forced ask is a refresh.
         self.launch.clear();
@@ -129,14 +150,7 @@ impl<D: DataSource> Runner<D> {
                 self.resources[i].page_answers = None;
             }
         }
-        if !asked? {
-            self.reconcile_tasks(&owners)?;
-            return Ok(());
-        }
-        drop(owners);
-        let next = self.render_owned(true, |tree, u| tree.update(u))?;
-        *receipt = merged(std::mem::take(receipt), next);
-        Ok(())
+        result
     }
 
     /// After a render: each live instance's requests' gates and arguments,
@@ -159,7 +173,7 @@ impl<D: DataSource> Runner<D> {
             return Ok(false);
         }
         let mut changed = false;
-        let mut live = Vec::new();
+        let mut live = vec![false; self.resources.len()];
         for owner in owners {
             let requests: Vec<(usize, Option<usize>)> = (owner.storage.borrow().requests)
                 .iter()
@@ -171,21 +185,46 @@ impl<D: DataSource> Runner<D> {
                         !o.gone && std::ptr::eq(o.storage.as_ptr(), Rc::as_ptr(&owner.storage))
                     })
                 });
-                let page_path = mine.is_none().then_some(owner.path.as_str());
+                let waiting_launch_page = self.owned_launch
+                    && mine.is_some_and(|r| {
+                        self.resources[r]
+                            .state
+                            .as_ref()
+                            .is_none_or(|s| s.placeholder && s.asleep)
+                    });
+                let page_path =
+                    (mine.is_none() || waiting_launch_page).then_some(owner.path.as_str());
                 let want = self.owned_want(site, &owner.frames, page_path)?;
                 let r = match mine {
                     Some(r) => {
-                        let o = self.resources[r].owned.as_mut().expect("owned");
-                        if o.path != owner.path {
-                            o.path.clone_from(&owner.path);
-                        }
-                        // NaN arguments are unchanged, as a root resource's are.
-                        let same = o.want.open == want.open
-                            && crate::compare::unchanged_arguments(&o.want.args, &want.args);
-                        if !same {
-                            // Dropping the launch arguments needs no settlement.
-                            changed |= o.want.open || want.open;
-                            o.want = want;
+                        // Read immutably first so unchanged owned rows do not trigger
+                        // a `ResourceTable` undo-log copy via `IndexMut`.
+                        let (path_changed, same, prev_open) = {
+                            let o = self.resources[r].owned.as_ref().expect("owned");
+                            (
+                                o.path != owner.path,
+                                o.want.open == want.open
+                                    && crate::compare::unchanged_arguments(
+                                        &o.want.args,
+                                        &want.args,
+                                    ),
+                                o.want.open,
+                            )
+                        };
+                        if path_changed || !same {
+                            let o = self.resources[r].owned.as_mut().expect("owned");
+                            if path_changed {
+                                o.path.clone_from(&owner.path);
+                            }
+                            if !same {
+                                // Dropping the launch arguments needs no settlement.
+                                let needs_settle = prev_open || want.open;
+                                changed |= needs_settle;
+                                o.want = want;
+                                if needs_settle {
+                                    self.mark_member_dirty(r);
+                                }
+                            }
                         }
                         r
                     }
@@ -196,11 +235,16 @@ impl<D: DataSource> Runner<D> {
                         r
                     }
                 };
-                live.push(r);
+                if r >= live.len() {
+                    live.resize(r + 1, false);
+                }
+                live[r] = true;
             }
         }
         let gone: Vec<usize> = (0..self.resources.len())
-            .filter(|r| self.owned_row(*r).is_some_and(|o| !o.gone) && !live.contains(r))
+            .filter(|&r| {
+                self.owned_row(r).is_some_and(|o| !o.gone) && !live.get(r).copied().unwrap_or(false)
+            })
             .collect();
         if !gone.is_empty() {
             self.let_go_owned(&gone);
@@ -208,9 +252,16 @@ impl<D: DataSource> Runner<D> {
         }
         if changed {
             self.settle(false)?;
-            for row in &mut self.resources {
-                if let Some(o) = row.owned.as_mut() {
-                    o.launch = false;
+            for r in 0..self.resources.len() {
+                let still_waiting = self.owned_launch
+                    && self.resources[r]
+                        .state
+                        .as_ref()
+                        .is_none_or(|s| s.placeholder && s.asleep);
+                if !still_waiting && self.resources[r].owned.as_ref().is_some_and(|o| o.launch) {
+                    if let Some(o) = self.resources[r].owned.as_mut() {
+                        o.launch = false;
+                    }
                 }
             }
         }
@@ -275,9 +326,9 @@ impl<D: DataSource> Runner<D> {
     fn add_owned(&mut self, site: usize, owner: &crate::instance::OwnerInst, want: Want) -> usize {
         let free = (0..self.resources.len()).find(|&r| {
             self.owned_row(r).is_some_and(|o| o.gone && o.site == site)
-                && !self.pending.iter().any(|p| p.target == Target::Resource(r))
+                && !self.pending.has_target(Target::Resource(r))
         });
-        let row = resources::ResourceRow {
+        let mut row = resources::ResourceRow {
             owned: Some(OwnedRow {
                 site,
                 path: owner.path.clone(),
@@ -288,10 +339,11 @@ impl<D: DataSource> Runner<D> {
             }),
             ..Default::default()
         };
-        match free {
+        let r = match free {
             Some(r) => {
                 self.refresh_next.retain(|x| *x != r);
                 self.forget_resource_row(r);
+                row.dirty = self.resources[r].dirty;
                 self.resources[r] = row;
                 r
             }
@@ -299,30 +351,83 @@ impl<D: DataSource> Runner<D> {
                 self.resources.push(row);
                 self.resources.len() - 1
             }
-        }
+        };
+        self.mark_member_dirty(r);
+        r
     }
 
     /// Let go of each row in `gone`, whose instance the render destroyed: its
     /// request goes, and a late answer to it is dropped (D4).
     fn let_go_owned(&mut self, gone: &[usize]) {
         for &r in gone {
-            self.forget(Target::Resource(r));
+            self.forget_ticket_removed(Target::Resource(r));
             let mut owned = self.resources[r].owned.take().expect("owned");
             owned.gone = true;
             owned.storage = Weak::new();
+            let dirty = self.resources[r].dirty;
             self.resources[r] = resources::ResourceRow {
                 owned: Some(owned),
+                dirty,
                 ..Default::default()
             };
             self.refresh_next.retain(|x| *x != r);
+            self.mark_member_dirty(r);
         }
         self.sync_pending_flags();
+    }
+
+    /// Seed `work.states[slot]` from `page_answers` or a held geometry state
+    /// when a member or launch owned row first enters open settlement (including
+    /// a launch owned row waking from its initial placeholder sleep).
+    pub(super) fn seed_work_state(
+        &mut self,
+        i: usize,
+        slot: usize,
+        launch: bool,
+        args: &[Value],
+        force: &mut Vec<usize>,
+        work: &mut super::settlement::Work,
+    ) {
+        let adopt_launch_placeholder = launch
+            && work.states[slot]
+                .as_ref()
+                .is_some_and(|s| s.placeholder && s.asleep);
+        if work.states[slot].is_some() && !adopt_launch_placeholder {
+            return;
+        }
+        let seeded = if adopt_launch_placeholder {
+            let mut seeded_force = Vec::new();
+            let state = self.seed_member(i, args, Some(&mut seeded_force));
+            if state.is_some() {
+                force.retain(|f| *f != i);
+                for f in seeded_force {
+                    if !force.contains(&f) {
+                        force.push(f);
+                    }
+                }
+            }
+            state
+        } else {
+            self.seed_member(i, args, Some(force))
+        };
+        if let Some(state) = seeded {
+            work.states[slot] = Some(state);
+        } else if work.states[slot].is_none() {
+            work.states[slot] = self.held_state(i);
+        }
+        if self.resources[i].awaiting {
+            work.awaiting[slot] = true;
+            work.pending_res[slot] = true;
+        }
     }
 
     /// Copy what each live instance request's row shows into its instance's
     /// storage, which its view reads; the resources whose requests changed,
     /// whose readers the render must visit.
     pub(super) fn sync_owned(&mut self) -> Vec<usize> {
+        if !self.plan.resources.iter().any(|r| r.owner.is_some()) {
+            return Vec::new();
+        }
         let mut changed = Vec::new();
         for r in 0..self.resources.len() {
             let Some(o) = self.owned_row(r).filter(|o| !o.gone) else {

@@ -132,6 +132,92 @@ final class RasterPipelineTests: XCTestCase {
         XCTAssertEqual(f.loader.testAnnounced.map(\.failure), [nil])
     }
 
+    func testResizeKeepsPendingAndLandedPixelsWhenTheDecodePlanMatches() throws {
+        let f = try makeFixture()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var starts = 0
+        defer { release.signal(); f.tearDown() }
+        f.loader.testBackend.testBeforeDecode = {
+            let first = lock.withLock { starts += 1; return starts == 1 }
+            if first {
+                entered.signal()
+                _ = release.wait(timeout: .now() + 5)
+            }
+        }
+        try makePNG(width: 160, height: 80).write(to: f.root.appendingPathComponent("sized.png"))
+        f.node.frame.size = CGSize(width: 280, height: 140)
+        f.node.loadGeneration = 1
+        XCTAssertTrue(f.loader.load(f.node, source: "sized.png", resolver: f.resolver))
+        guard entered.wait(timeout: .now() + 5) == .success else { return XCTFail("The worker never reached decode") }
+        XCTAssertNil(f.node.raster)
+
+        f.node.frame.size = CGSize(width: 208, height: 104)
+        f.loader.resized(f.node)
+        release.signal()
+        waitFor("the view paints the full source", cap: 5) { f.node.raster?.image.image.width == 160 }
+        let full = try XCTUnwrap(f.node.raster)
+        XCTAssertEqual(lock.withLock { starts }, 1, "The same pixels take one worker decode")
+
+        f.node.frame.size = CGSize(width: 280, height: 140)
+        f.loader.resized(f.node)
+        f.loader.reconcile(.wake)
+        XCTAssertTrue(f.node.raster === full, "A landed picture keeps the same lease")
+
+        f.node.frame.size = CGSize(width: 20, height: 10)
+        f.loader.resized(f.node)
+        XCTAssertTrue(f.node.raster === full, "A resize keeps the old pixels while its new decode runs")
+        waitFor("the view paints the smaller decode", cap: 5) { f.node.raster?.image.image.width == 64 }
+        XCTAssertEqual(lock.withLock { starts }, 2, "Only the real plan change starts another decode")
+    }
+
+    func testResizeReplansABudgetLimitedDecodeWhileAnotherPictureHoldsRoom() throws {
+        let f = try makeFixture()
+        let holder = NodeView(id: 2, kind: "image", presenter: f.presenter)
+        holder.frame = CGRect(x: 100, y: 0, width: 40, height: 40)
+        holder.applyStyle(["image_rendering": .string("pixelated")])
+        f.presenter.views[holder.id] = holder
+        f.presenter.viewport.addSubview(holder)
+        defer { f.tearDown(); holder.raster = nil }
+
+        try makePNG(width: 1024, height: 1024).write(to: f.root.appendingPathComponent("holder.png"))
+        try makePNG(width: 4096, height: 4096).write(to: f.root.appendingPathComponent("large.png"))
+        holder.loadGeneration = 1
+        XCTAssertTrue(f.loader.load(holder, source: "holder.png", resolver: f.resolver))
+        waitFor("the other visible picture pins its decode") { holder.raster?.image.image.width == 1024 }
+        let held = try XCTUnwrap(holder.raster)
+        XCTAssertEqual(f.loader.available(), 28 * 1024 * 1024)
+
+        let entered = XCTestExpectation(description: "the worker reaches the budget-limited decode")
+        let release = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var starts = 0
+        defer { release.signal() }
+        f.loader.testBackend.testBeforeDecode = {
+            let first = lock.withLock { starts += 1; return starts == 1 }
+            if first {
+                entered.fulfill()
+                if release.wait(timeout: .now() + 5) == .timedOut {
+                    XCTFail("The budget-limited decode was not released")
+                }
+            }
+        }
+        let scale = RasterLoader.displayScale(f.node)
+        f.node.frame.size = CGSize(width: 3000 / scale, height: 3000 / scale)
+        f.node.loadGeneration = 1
+        XCTAssertTrue(f.loader.load(f.node, source: "large.png", resolver: f.resolver))
+        guard XCTWaiter.wait(for: [entered], timeout: 5) == .completed else { return XCTFail("The worker never reached decode") }
+        XCTAssertNil(f.node.raster)
+
+        // The new full offer matches the admitted pixels, but the running request was budget-reduced
+        f.node.frame.size = CGSize(width: 1164 / scale, height: 1164 / scale)
+        f.loader.resized(f.node)
+        release.signal()
+        waitFor("the replanned decode lands", cap: 5) { f.node.raster?.image.image.width == 1164 }
+        XCTAssertEqual(lock.withLock { starts }, 2, "The budget-limited request follows the ordinary replan")
+        XCTAssertTrue(holder.raster === held, "The other visible picture keeps its pixels")
+    }
+
     /// Cancelling a view before its header arrives kills its `Want` so the
     /// worker neither leaks a subscription nor keeps a live request.
     func testWantCancelsCleanlyWhenViewLeavesBeforeHeaderArrives() throws {
@@ -329,6 +415,123 @@ final class RasterPipelineTests: XCTestCase {
         spooled = nil
         wait(for: [removed], timeout: 10)
     }
+
+    /// Two views asking for the same missing `app:/` file share its failed source instead of
+    /// retiring each other on every acquire, and load once the file arrives on disk.
+    func testMissingAppFileSharesFailedSourceAcrossAcquiresUntilFileArrives() throws {
+        let f = try makeFixture()
+        let second = NodeView(id: 2, kind: "image", presenter: f.presenter)
+        f.presenter.views[2] = second
+        second.frame = CGRect(x: 0, y: 40, width: 80, height: 40)
+        f.presenter.viewport.addSubview(second)
+        defer {
+            second.raster = nil
+            AppFiles.learn(["roots": [String: String]()])
+            f.tearDown()
+        }
+        AppFiles.learn(["roots": ["data": f.root.path]])
+        let src = "app:/data/missing.png"
+
+        f.node.loadGeneration = 1
+        XCTAssertTrue(f.loader.load(f.node, source: src, resolver: f.resolver))
+        waitFor("first view fails on missing app:/ file") { f.loader.testAnnounced.count == 1 }
+        XCTAssertNotNil(f.loader.testAnnounced[0].failure)
+        let firstReads = try XCTUnwrap(f.loader.diagnostics["metadataReads"] as? Int)
+        XCTAssertEqual(firstReads, 1)
+
+        // Second view acquires the same missing app:/ file: must share the failed source without evicting or re-reading.
+        second.loadGeneration = 1
+        XCTAssertTrue(f.loader.load(second, source: src, resolver: f.resolver))
+        waitFor("second view hears failure from shared source") { f.loader.testAnnounced.count == 2 }
+        XCTAssertNotNil(f.loader.testAnnounced[1].failure)
+        XCTAssertEqual(f.loader.diagnostics["metadataReads"] as? Int, 1, "missing app:/ file must not re-inspect on second acquire")
+
+        // Once the file arrives on disk, its new stamp evicts the failed source and decodes cleanly.
+        try makePNG(width: 64, height: 32).write(to: f.root.appendingPathComponent("missing.png"))
+        f.node.loadGeneration = 2
+        XCTAssertTrue(f.loader.load(f.node, source: src, resolver: f.resolver))
+        waitFor("newly written app:/ file decodes") { f.node.raster != nil }
+        XCTAssertEqual(f.node.raster?.image.naturalSize, CGSize(width: 64, height: 32))
+        XCTAssertEqual(f.loader.diagnostics["metadataReads"] as? Int, 2)
+    }
+
+    /// `RasterLoader.invalidate` drops cold decodes immediately and prevents held decodes
+    /// from lingering cold when released.
+    func testInvalidateRetiresColdAndHeldDecodes() throws {
+        let f = try makeFixture()
+        let second = NodeView(id: 2, kind: "image", presenter: f.presenter)
+        f.presenter.views[2] = second
+        #if os(macOS)
+        let scale = f.window.backingScaleFactor
+        #else
+        let scale = f.window.screen.scale
+        #endif
+        f.node.frame = CGRect(x: 0, y: 0, width: 24 / scale, height: 12 / scale)
+        second.frame = CGRect(x: 0, y: 40, width: 128 / scale, height: 64 / scale)
+        f.presenter.viewport.addSubview(second)
+        defer {
+            second.raster = nil
+            AppFiles.learn(["roots": [String: String]()])
+            f.tearDown()
+        }
+        AppFiles.learn(["roots": ["data": f.root.path]])
+        try makePNG(width: 128, height: 64).write(to: f.root.appendingPathComponent("photo.png"))
+        let src = "app:/data/photo.png"
+
+        f.node.loadGeneration = 1
+        second.loadGeneration = 1
+        XCTAssertTrue(f.loader.load(f.node, source: src, resolver: f.resolver))
+        XCTAssertTrue(f.loader.load(second, source: src, resolver: f.resolver))
+        waitFor("both sizes decode") { f.node.raster != nil && second.raster != nil }
+
+        // Release view 1 so its decode becomes cold while view 2 stays live.
+        f.loader.cancel(f.node.id); f.node.raster = nil
+        XCTAssertEqual(exact_raster_stats(f.loader.id).cold_entries, 1)
+
+        // Invalidating drops the cold entry immediately and unregisters the held entry too.
+        f.loader.invalidate(src)
+        XCTAssertEqual(exact_raster_stats(f.loader.id).cold_entries, 0, "invalidate drops cold decodes")
+
+        f.loader.cancel(second.id); second.raster = nil
+        XCTAssertEqual(exact_raster_stats(f.loader.id).cold_entries, 0, "invalidated held decode does not become cold on release")
+    }
+
+    #if os(macOS)
+    /// macOS rest timer runs `ExactSession.rest()` once batches/scrolls go quiet and drops
+    /// cold mutable-file decodes without needing memory pressure.
+    func testMacRestSchedulerDropsColdMutableFileDecodesAfterQuietPeriod() throws {
+        let session = ExactApp.shared.makeSession(label: "mac-rest-raster")
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("exact-mac-rest-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer {
+            session.destroy()
+            AppFiles.learn(["roots": [String: String]()])
+            try? FileManager.default.removeItem(at: root)
+        }
+        AppFiles.learn(["roots": ["data": root.path]])
+        try makePNG(width: 64, height: 32).write(to: root.appendingPathComponent("mutable.png"))
+        session.presenter.restScheduler.delay = 0.05
+
+        let resolver = AssetResolver(root: root)
+        let loader = try XCTUnwrap(session.rasters as? RasterLoader)
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "image"],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 64.0, "h": 32.0],
+        ]))
+        let node = try XCTUnwrap(session.presenter.views[1])
+        node.loadGeneration = 1
+        XCTAssertTrue(loader.load(node, source: "app:/data/mutable.png", resolver: resolver))
+        waitFor("mutable app:/ image decodes") { node.raster != nil }
+
+        loader.cancel(node.id); node.raster = nil
+        XCTAssertEqual(exact_raster_stats(loader.id).cold_entries, 1)
+        // Re-arm rest after batch activity and verify macOS rest clears the cold mutable decode.
+        session.presenter.restScheduler.noteActivity(presenter: session.presenter)
+        waitFor("macOS rest drops cold mutable-file decode") { exact_raster_stats(loader.id).cold_entries == 0 }
+    }
+    #endif
 }
 
 private final class PipelineTestCharge: RasterBackingCharge, @unchecked Sendable {}

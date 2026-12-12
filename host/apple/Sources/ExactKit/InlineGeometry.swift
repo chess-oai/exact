@@ -6,9 +6,11 @@ import ExactCore
 #if os(macOS)
 import AppKit
 private typealias PlatformFont = NSFont
+private typealias PlatformEdgeInsets = NSEdgeInsets
 #else
 import UIKit
 private typealias PlatformFont = UIFont
+private typealias PlatformEdgeInsets = UIEdgeInsets
 #endif
 
 extension Runtime {
@@ -51,13 +53,28 @@ extension Runtime {
 }
 
 extension Presenter {
-    func textareaScrollMetrics(_ id: UInt32) -> [Double]? {
-        guard let node = views[id], let field = node.textArea, field.window != nil, !node.cssVisibilityHidden else { return nil }
-        var ancestor: PlatformView? = field
-        while let view = ancestor {
-            if view.isHidden { return nil }
-            ancestor = view.superview
+    private static func hasHiddenAncestor(_ view: PlatformView) -> Bool {
+        var ancestor: PlatformView? = view
+        while let current = ancestor {
+            if current.isHidden { return true }
+            ancestor = current.superview
         }
+        return false
+    }
+
+    /// CSSOM offsets, scroll size and client size for any mounted, visible scrollport
+    /// (LLP 1051.000 D1, #2785).
+    func scrollMetrics(_ id: UInt32) -> [Double]? {
+        guard let node = views[id], !node.cssVisibilityHidden, node.hasLayoutBox else { return nil }
+        if node.textArea != nil { return textareaScrollMetrics(id) }
+        guard node.establishesScrollport, node.window != nil, !Self.hasHiddenAncestor(node) else { return nil }
+        if scrollFitOwed.contains(id) { ScrollEnd.whileClamping { node.fitScroll() } }
+        return node.scrollMetricsValues()
+    }
+
+    func textareaScrollMetrics(_ id: UInt32) -> [Double]? {
+        guard let node = views[id], let field = node.textArea, field.window != nil, !node.cssVisibilityHidden,
+              !Self.hasHiddenAncestor(field) else { return nil }
         #if os(macOS)
         guard let scroll = node.textAreaScroll, let document = scroll.documentView else { return nil }
         scroll.layoutSubtreeIfNeeded()
@@ -70,38 +87,45 @@ extension Presenter {
                           height: max(0, field.bounds.height - inset.top - inset.bottom))
         let size = field.contentSize
         #endif
-        return [point.x, point.y, max(port.width, size.width), max(port.height, size.height), port.width, port.height].map(Double.init)
+        return [point.x, point.y, max(port.width, size.width), max(port.height, size.height), port.width, port.height].map(NodeView.cleanScrollMetric)
     }
 
-    /// `rangeFrame` (LLP 1114.007): a textarea's UTF-16 range as TextKit
-    /// last laid it out, a plain one's or a Markdown one's source alike, in
-    /// viewport points; collapsed, the caret's rectangle. Nil past the
-    /// field's text, while text is marked, or when the field is hidden. A
-    /// Markdown reader answers its atoms' pills (LLP 1045.000 D7).
+    private static func isPlainTextInput(_ node: NodeView) -> Bool {
+        TextInputLimit.isPlainText(node.props)
+    }
+
+    /// `rangeFrame` (LLP 1114.007): a textarea's or plain text input's UTF-16
+    /// range as the platform last laid it out, in viewport points; collapsed,
+    /// the caret's rectangle. Nil past the field's text, while text is marked,
+    /// for non-plain-text inputs, or when the field is hidden. A Markdown
+    /// reader answers its atoms' pills (LLP 1045.000 D7).
     func rangeFrame(_ id: UInt32, start: UInt32, end: UInt32) -> CGRect? {
-        if let node = views[id], node.textArea == nil, node.props["markup"] == "markdown" {
-            var ancestor: PlatformView? = node
-            while let view = ancestor {
-                if view.isHidden { return nil }
-                ancestor = view.superview
-            }
-            guard start <= end, node.window != nil, !node.cssVisibilityHidden, let rect = node.readerAtomFrame(Int(start), Int(end)) else { return nil }
+        guard start <= end, let node = views[id], node.window != nil, !node.cssVisibilityHidden else { return nil }
+        if node.textArea == nil, node.field == nil, node.usesAtomMarkup {
+            guard !Self.hasHiddenAncestor(node), let rect = node.readerAtomFrame(Int(start), Int(end)) else { return nil }
             return InspectionGeometry.box(rect, of: node, viewport: viewport)
         }
-        guard start <= end, let node = views[id], node.window != nil, !node.isHidden, !node.fieldComposing,
-              let field = node.textArea, end <= node.fieldText.utf16.count else { return nil }
-        var ancestor: PlatformView? = field
-        while let view = ancestor {
-            if view.isHidden { return nil }
-            ancestor = view.superview
+        guard !node.isHidden, !node.fieldComposing, end <= node.fieldText.utf16.count else { return nil }
+        if let field = node.textArea {
+            guard !Self.hasHiddenAncestor(field) else { return nil }
+            return textViewRangeFrame(field, start: Int(start), end: Int(end))
         }
+        if let field = node.field {
+            guard Self.isPlainTextInput(node), field.window != nil, !Self.hasHiddenAncestor(field),
+                  !field.bounds.isEmpty else { return nil }
+            return inputRangeFrame(field, start: Int(start), end: Int(end))
+        }
+        return nil
+    }
+
+    private func textViewRangeFrame(_ field: FieldTextView, start: Int, end: Int) -> CGRect? {
         // Each TextKit 2 segment's text box: its glyphs across and its font's
         // content area down (ascent over descent at the segment's baseline),
         // not the line fragment, which a paragraph's line height makes
         // taller (the grammar's, as Chrome and Linux answer; theme2's 22:27).
         guard let manager = field.textLayoutManager, let content = manager.textContentManager,
-              let first = content.location(content.documentRange.location, offsetBy: Int(start)),
-              let last = content.location(content.documentRange.location, offsetBy: Int(end)),
+              let first = content.location(content.documentRange.location, offsetBy: start),
+              let last = content.location(content.documentRange.location, offsetBy: end),
               let range = NSTextRange(location: first, end: last) else { return nil }
         manager.ensureLayout(for: range)
         #if os(macOS)
@@ -161,7 +185,7 @@ extension Presenter {
         // An empty range's `.selection` segment is the insertion point's;
         // TextKit gives each its baseline from the segment's top.
         manager.enumerateTextSegments(in: range, type: start == end ? .selection : .standard, options: []) { segment, rect, baseline, _ in
-            let from = segment.map { offset($0.location) } ?? Int(start), to = segment.map { offset($0.endLocation) } ?? from
+            let from = segment.map { offset($0.location) } ?? start, to = segment.map { offset($0.endLocation) } ?? from
             let (top, bottom) = extent(NSRange(location: from, length: max(0, to - from)), caret: from, baseline: rect.minY + baseline)
             result = result.union(CGRect(x: rect.minX + origin.x, y: top + origin.y, width: rect.width, height: bottom - top))
             return true
@@ -171,7 +195,7 @@ extension Presenter {
         if result.isNull, start == end, let fragment = manager.textLayoutFragment(for: first) {
             let line = fragment.textLineFragments.last
             let baseline = fragment.layoutFragmentFrame.minY + (line.map { $0.typographicBounds.minY + $0.glyphOrigin.y } ?? 0)
-            let (top, bottom) = extent(NSRange(location: Int(start), length: 0), caret: Int(start), baseline: baseline)
+            let (top, bottom) = extent(NSRange(location: start, length: 0), caret: start, baseline: baseline)
             let x = fragment.layoutFragmentFrame.minX + (line?.locationForCharacter(at: 0).x ?? 0)
             result = CGRect(x: x + origin.x, y: top + origin.y, width: 0, height: bottom - top)
         }
@@ -179,6 +203,188 @@ extension Presenter {
         if start == end { result.size.width = 0 }
         return InspectionGeometry.box(result, of: field, viewport: viewport)
     }
+
+    /// Core Text measurement of a single-line attributed string inside `rect`
+    /// (y down), used for an unfocused `NSTextField` or `UITextField`.
+    private static func singleLineLineRange(_ attributed: NSAttributedString, font: PlatformFont, in rect: CGRect,
+                                            alignment: CGFloat, centered: Bool, scale: CGFloat,
+                                            start: Int, end: Int) -> CGRect? {
+        guard start >= 0, start <= end, end <= attributed.length else { return nil }
+        let (ascent, descent) = CSSLineBox.content(font as CTFont, scale: scale)
+        let height = ascent + descent
+        guard height > 0 else { return nil }
+        let top = centered ? rect.midY - height / 2 : rect.minY
+        if attributed.length == 0 {
+            return CGRect(x: rect.minX + rect.width * alignment, y: top, width: 0, height: height)
+        }
+        let line = CTLineCreateWithAttributedString(attributed)
+        let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let originX = rect.minX + (rect.width - lineWidth) * alignment
+        if start == end {
+            let x = CTLineGetOffsetForStringIndex(line, start, nil)
+            return CGRect(x: originX + x, y: top, width: 0, height: height)
+        }
+        var minX = CGFloat.infinity, maxX = -CGFloat.infinity
+        if let runs = CTLineGetGlyphRuns(line) as? [CTRun] {
+            for run in runs {
+                let range = CTRunGetStringRange(run)
+                let lo = max(start, range.location), hi = min(end, range.location + range.length)
+                guard lo < hi else { continue }
+                let a = CTLineGetOffsetForStringIndex(line, lo, nil)
+                let b = CTLineGetOffsetForStringIndex(line, hi, nil)
+                minX = min(minX, min(a, b))
+                maxX = max(maxX, max(a, b))
+            }
+        }
+        if !minX.isFinite || !maxX.isFinite {
+            let a = CTLineGetOffsetForStringIndex(line, start, nil)
+            let b = CTLineGetOffsetForStringIndex(line, end, nil)
+            minX = min(a, b); maxX = max(a, b)
+        }
+        return CGRect(x: originX + minX, y: top, width: max(0, maxX - minX), height: height)
+    }
+
+    #if os(macOS)
+    private func inputRangeFrame(_ field: NSTextField, start: Int, end: Int) -> CGRect? {
+        if let editor = field.currentEditor() as? NSTextView {
+            guard !editor.hasMarkedText() else { return nil }
+            if editor.textLayoutManager != nil {
+                return textViewRangeFrame(editor, start: start, end: end)
+            }
+            return textKit1RangeFrame(editor, fallbackFont: field.font, start: start, end: end)
+        }
+        guard let cell = field.cell as? NSTextFieldCell else { return nil }
+        let title = cell.titleRect(forBounds: field.bounds)
+        let rect = title.insetBy(dx: NodeView.editorPadding, dy: 0)
+        guard rect.width >= 0, rect.height > 0 else { return nil }
+        let font = field.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let attributed: NSAttributedString
+        if field.attributedStringValue.length > 0 {
+            attributed = field.attributedStringValue
+        } else {
+            attributed = NSAttributedString(string: field.stringValue, attributes: [.font: font])
+        }
+        let side: CGFloat = switch field.alignment {
+        case .right: 1
+        case .center: 0.5
+        case .natural: field.userInterfaceLayoutDirection == .rightToLeft ? 1 : 0
+        default: 0
+        }
+        let scale = field.pixelScale ?? 1
+        guard let local = Self.singleLineLineRange(attributed, font: font, in: rect, alignment: side,
+                                                   centered: false, scale: scale, start: start, end: end) else { return nil }
+        return InspectionGeometry.box(local, of: field, viewport: viewport)
+    }
+
+    /// TextKit 1 fallback for AppKit's shared `NSTextField` field editor.
+    private func textKit1RangeFrame(_ editor: NSTextView, fallbackFont: NSFont?, start: Int, end: Int) -> CGRect? {
+        guard let manager = editor.layoutManager, let container = editor.textContainer,
+              let storage = editor.textStorage, end <= storage.length else { return nil }
+        manager.ensureLayout(for: container)
+        let origin = editor.textContainerOrigin
+        let scale = editor.pixelScale ?? 1
+        let fallback = editor.font ?? fallbackFont ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
+        let (fallbackAscent, fallbackDescent) = CSSLineBox.content(fallback as CTFont, scale: scale)
+        let fallbackHeight = fallbackAscent + fallbackDescent
+        if storage.length == 0 {
+            let extra = manager.extraLineFragmentRect
+            let used = manager.extraLineFragmentUsedRect
+            let x = (extra.width > 0 ? used.minX : container.lineFragmentPadding) + origin.x
+            let y = (extra.height > 0 ? extra.minY : 0) + origin.y
+            return InspectionGeometry.box(CGRect(x: x, y: y, width: 0, height: fallbackHeight), of: editor, viewport: viewport)
+        }
+        let charRange = NSRange(location: start, length: end - start)
+        let glyphRange = manager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
+        let sampleGlyph = min(glyphRange.location, max(0, manager.numberOfGlyphs - 1))
+        let lineRect = manager.lineFragmentRect(forGlyphAt: sampleGlyph, effectiveRange: nil)
+        let baseline = lineRect.minY + manager.location(forGlyphAt: sampleGlyph).y
+        let fontIndex = start < storage.length ? start : max(0, storage.length - 1)
+        let font = storage.attribute(.font, at: fontIndex, effectiveRange: nil) as? NSFont ?? fallback
+        let (ascent, descent) = CSSLineBox.content(font as CTFont, scale: scale)
+        let top = origin.y + baseline - ascent, height = ascent + descent
+        if start == end {
+            if let window = editor.window {
+                let screen = editor.firstRect(forCharacterRange: charRange, actualRange: nil)
+                if !screen.isNull, !screen.isInfinite, screen.height > 0 {
+                    let local = editor.convert(window.convertFromScreen(screen), from: nil)
+                    if local.minX.isFinite, local.minY.isFinite {
+                        return InspectionGeometry.box(CGRect(x: local.minX, y: top, width: 0, height: height), of: editor, viewport: viewport)
+                    }
+                }
+            }
+            let x: CGFloat
+            if start == storage.length {
+                x = origin.x + manager.lineFragmentUsedRect(forGlyphAt: sampleGlyph, effectiveRange: nil).maxX
+            } else {
+                x = origin.x + manager.boundingRect(forGlyphRange: NSRange(location: sampleGlyph, length: 1), in: container).minX
+            }
+            return InspectionGeometry.box(CGRect(x: x, y: top, width: 0, height: height), of: editor, viewport: viewport)
+        }
+        var result = CGRect.null
+        manager.enumerateEnclosingRects(forGlyphRange: glyphRange, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0), in: container) { rect, _ in
+            guard rect.width > 0 else { return }
+            result = result.union(CGRect(x: origin.x + rect.minX, y: top, width: rect.width, height: height))
+        }
+        guard !result.isNull, !result.isInfinite else { return nil }
+        return InspectionGeometry.box(result, of: editor, viewport: viewport)
+    }
+    #else
+    private func inputRangeFrame(_ field: UITextField, start: Int, end: Int) -> CGRect? {
+        guard !field.isSecureTextEntry else { return nil }
+        #if os(tvOS)
+        let defaultFont = UIFont.preferredFont(forTextStyle: .body)
+        #else
+        let defaultFont = UIFont.systemFont(ofSize: UIFont.systemFontSize)
+        #endif
+        let font = field.font ?? defaultFont
+        if field.isEditing {
+            guard field.markedTextRange == nil else { return nil }
+            field.layoutIfNeeded()
+            guard let from = field.position(from: field.beginningOfDocument, offset: start),
+                  let to = start == end ? from : field.position(from: field.beginningOfDocument, offset: end) else { return nil }
+            let (ascent, descent) = CSSLineBox.content(font as CTFont)
+            let textHeight = ascent + descent
+            if start == end {
+                var rect = field.caretRect(for: from)
+                guard !rect.isNull, !rect.isInfinite, rect.minX.isFinite, rect.minY.isFinite, rect.height > 0 else { return nil }
+                rect = CGRect(x: rect.minX, y: rect.midY - textHeight / 2, width: 0, height: textHeight)
+                return InspectionGeometry.box(rect, of: field.textInputView, viewport: viewport)
+            }
+            guard let range = field.textRange(from: from, to: to) else { return nil }
+            var rect = field.selectionRects(for: range).map(\.rect)
+                .filter { !$0.isNull && !$0.isInfinite && $0.width > 0 && $0.height > 0 }
+                .reduce(CGRect.null) { $0.union($1) }
+            if rect.isNull {
+                let first = field.firstRect(for: range)
+                if !first.isNull, !first.isInfinite, first.height > 0 { rect = first }
+            }
+            guard !rect.isNull, !rect.isInfinite, rect.minX.isFinite, rect.minY.isFinite,
+                  rect.width >= 0, rect.height > 0 else { return nil }
+            rect = CGRect(x: rect.minX, y: rect.midY - textHeight / 2, width: rect.width, height: textHeight)
+            return InspectionGeometry.box(rect, of: field.textInputView, viewport: viewport)
+        }
+        let box = field.textRect(forBounds: field.bounds)
+        guard box.width >= 0, box.height > 0 else { return nil }
+        let value = field.text ?? ""
+        let attributed: NSAttributedString
+        if let attr = field.attributedText, attr.length == value.utf16.count, attr.length > 0 {
+            attributed = attr
+        } else {
+            var attrs = field.defaultTextAttributes
+            if attrs[.font] == nil { attrs[.font] = font }
+            attributed = NSAttributedString(string: value, attributes: attrs)
+        }
+        let side: CGFloat = switch field.textAlignment {
+        case .right: 1
+        case .center: 0.5
+        case .natural: field.effectiveUserInterfaceLayoutDirection == .rightToLeft ? 1 : 0
+        default: 0
+        }
+        guard let local = Self.singleLineLineRange(attributed, font: font, in: box, alignment: side,
+                                                   centered: true, scale: 1, start: start, end: end) else { return nil }
+        return InspectionGeometry.box(local, of: field, viewport: viewport)
+    }
+    #endif
 
     func inlineFrame(_ id: UInt32) -> CGRect? {
         guard let run = inlineText(id), let owner = textHost(id), owner.window != nil else { return nil }
@@ -188,14 +394,128 @@ extension Presenter {
     }
 }
 
+extension NodeView {
+    static func cleanScrollMetric(_ value: CGFloat) -> Double {
+        let d = Double(value)
+        return d == 0 ? 0 : d
+    }
+
+    /// Mirrors `is_scrollport` in `host/apple/src/geometry.rs` (CSS Overflow 3 §3).
+    var establishesScrollport: Bool {
+        switch kind {
+        case "view", "scroll", "list", "text", "button":
+            if semanticTag == "hr" || semanticTag == "option" { return false }
+            if presenter?.tableGrid.sizes[id] != nil || presenter?.tableGrid.places[id] != nil { return false }
+            if ["thead", "tbody", "tfoot"].contains(semanticTag), style["display"] == nil, owningTable?.tableSize != nil { return false }
+            let ox = style["overflow_x"]?.string ?? "visible"
+            let defaultY = (kind == "scroll" || kind == "list") ? "auto" : "visible"
+            let oy = style["overflow_y"]?.string ?? defaultY
+            let scrolls = { (axis: String) in axis == "auto" || axis == "scroll" || axis == "hidden" }
+            return scrolls(ox) || scrolls(oy)
+        default:
+            return false
+        }
+    }
+
+    private var scrollBorderInsets: PlatformEdgeInsets {
+        let uniform = number("border_width")
+        return PlatformEdgeInsets(
+            top: number("border_width_top", uniform),
+            left: number("border_width_left", uniform),
+            bottom: number("border_width_bottom", uniform),
+            right: number("border_width_right", uniform)
+        )
+    }
+
+    /// Six CSSOM scroll metrics (`[scrollLeft, scrollTop, scrollWidth, scrollHeight, clientWidth, clientHeight]`),
+    /// shared with `sendScrollEvent()` so reads and `scroll=` events agree before and after scrolling.
+    func scrollMetricsValues() -> [Double] {
+        #if os(macOS)
+        if let sv = scroll {
+            if sv.contentView.bounds.size == .zero && !sv.bounds.isEmpty { sv.tile() }
+            return liveScrollMetrics(sv)
+        }
+        #else
+        if let sv = scrollView {
+            if groupedOwner, sv.layer.needsLayout() || sv.contentSize == .zero { sv.layoutIfNeeded() }
+            return liveScrollMetrics(sv)
+        }
+        #endif
+        let box = laidOutBox.size, b = scrollBorderInsets
+        let port = CGSize(width: max(0, box.width - b.left - b.right),
+                          height: max(0, box.height - b.top - b.bottom))
+        let range = CGSize(width: max(0, content.width - box.width),
+                           height: max(0, content.height - box.height))
+        return [0, 0, port.width + range.width, port.height + range.height,
+                port.width, port.height].map(Self.cleanScrollMetric)
+    }
+
+    #if os(macOS)
+    func liveScrollMetrics(_ sv: ChainingScrollView) -> [Double] {
+        let b = scrollBorderInsets
+        if sv.zoom != nil {
+            let clip = sv.contentView, i = sv.contentInsets, z = sv.magnification, o = clip.bounds.origin
+            let document = sv.documentView?.frame.size ?? .zero
+            let rawPort = clip.frame.size
+            let port = CGSize(width: max(0, rawPort.width - b.left - b.right),
+                              height: max(0, rawPort.height - b.top - b.bottom))
+            let rawExtent = CGSize(width: max(rawPort.width, i.left + document.width * z + i.right),
+                                   height: max(rawPort.height, i.top + document.height * z + i.bottom))
+            let extent = CGSize(width: port.width + max(0, rawExtent.width - rawPort.width),
+                                height: port.height + max(0, rawExtent.height - rawPort.height))
+            return [o.x * z + i.left, o.y * z + i.top, extent.width, extent.height,
+                    port.width, port.height].map(Self.cleanScrollMetric)
+        }
+        let raw = sv.contentView.bounds.origin, r = sv.scrollRange
+        let point = NSPoint(x: raw.x - sv.contentShift.x - r.minX, y: raw.y - sv.contentShift.y - r.minY)
+        // CSS's extents (`ScrollEvent`): the unobstructed padding-box port, and the port plus the
+        // range the clip view clamps to, so at the end `scrollHeight - scrollTop - clientHeight` is 0 (chat F4).
+        let vis = sv.visibleScrollport.size
+        let port = CGSize(width: max(0, vis.width - b.left - b.right),
+                          height: max(0, vis.height - b.top - b.bottom))
+        let range = CGSize(width: max(0, r.maxX - r.minX), height: max(0, r.maxY - r.minY))
+        return [point.x, point.y, port.width + range.width, port.height + range.height,
+                port.width, port.height].map(Self.cleanScrollMetric)
+    }
+    #else
+    func liveScrollMetrics(_ sv: UIScrollView) -> [Double] {
+        let left = scrollLeftInset(sv), top = scrollTopInset(sv), shift = (sv as? ScrollView)?.contentShift ?? .zero
+        let point = CGPoint(x: sv.contentOffset.x + left, y: sv.contentOffset.y + top)
+        // CSS's extents (`ScrollEvent`): the padding-box port inside UI insets (native padding
+        // and footer room remain content), and the port plus the range UIKit clamps a settled
+        // offset to, so at the end `scrollHeight - scrollTop - clientHeight` is 0 (chat F4). The port loses the
+        // borders still inside the scroll view's frame (`portBorder`).
+        let inset = sv.adjustedContentInset, rawPort = scrollPort(sv).size, b = portBorder
+        let port = CGSize(width: max(0, rawPort.width - b.left - b.right),
+                          height: max(0, rawPort.height - b.top - b.bottom))
+        let range = CGSize(width: max(0, sv.contentSize.width + inset.right - sv.bounds.width + left + shift.x),
+                           height: max(0, sv.contentSize.height + inset.bottom - sv.bounds.height + top + shift.y))
+        return [point.x, point.y, port.width + range.width, port.height + range.height,
+                port.width, port.height].map(Self.cleanScrollMetric)
+    }
+    #endif
+}
+
 #if EXACT_AGENT
 extension Agent {
+    #if os(macOS)
     func inlineLayout() -> [[String: Any]] {
         presenter.inlineOwners.keys.sorted().compactMap { id in
             guard let r = presenter.inlineFrame(id) else { return nil }
             return ["id": Int(id), "x": Self.r2(r.minX), "y": Self.r2(r.minY), "w": Self.r2(r.width), "h": Self.r2(r.height)]
         }
     }
+    #else
+    func inlineLayout(scrolls: PresentedScrolls? = nil) -> [[String: Any]] {
+        let scrolls = scrolls ?? PresentedScrolls(presenter.viewport)
+        return presenter.inlineOwners.keys.sorted().compactMap { id in
+            guard let owner = presenter.textHost(id), let frame = presenter.inlineFrame(id) else { return nil }
+            let shift = scrolls.shift(of: owner)
+            let r = frame.offsetBy(dx: shift.x, dy: shift.y)
+            return ["id": Int(id), "x": Self.r2(r.minX), "y": Self.r2(r.minY), "w": Self.r2(r.width), "h": Self.r2(r.height)]
+        }
+    }
+    #endif
 }
 #endif
 
@@ -326,6 +646,10 @@ extension NodeView {
     }
 
     func inlineRects(_ run: InlineText) -> [CGRect] {
+        inlineFragmentRects(run, clipToFragment: false)
+    }
+
+    func inlineFragmentRects(_ run: InlineText, clipToFragment: Bool) -> [CGRect] {
         guard let text else { return [] }
         let spec = paragraphSpec()
         // Source ranges precede whitespace collapse and inserted hyphens.
@@ -337,7 +661,48 @@ extension NodeView {
             .flatMap { spec.runs.indices.contains($0) ? spec.roomPast($0) : nil } : nil
         return shapedRects(start, end, empty: run.range.length == 0, font: text.font(run.run(dark: drawsDark).scaled(fit)) as CTFont,
                            reach: (r.backgroundBefore, r.backgroundAfter, r.backgroundAbove, r.backgroundBelow), past: past ?? 0,
-                           boxId: run.id, boxClone: r.boxDecorationBreakClone)
+                           boxId: run.id, boxClone: r.boxDecorationBreakClone, clipToFragment: clipToFragment)
+    }
+
+    /// `run`'s per-line boxes clipped to their column fragments and grown by
+    /// its `-exact-hit-slop` (matches `PaintedInline::slop_run_at`).
+    func inlineSlopRects(_ run: InlineText) -> [CGRect] {
+        guard run.hasHitSlop else { return [] }
+        return inlineFragmentRects(run, clipToFragment: true).compactMap { rect in
+            let grown = run.hitSlop.grow(rect)
+            return grown.width > 0 && grown.height > 0 ? grown : nil
+        }
+    }
+
+    /// `run`'s hit area: its slop-grown fragments when it has slop, else its line boxes.
+    func inlineHitRects(_ run: InlineText) -> [CGRect] {
+        run.hasHitSlop ? inlineSlopRects(run) : inlineFragmentRects(run, clipToFragment: true)
+    }
+
+    /// Outer hit bounds of eligible inline runs' hit slop in this paragraph,
+    /// clipped to `ownBox` when the paragraph clips its overflow.
+    var inlineHitSlopBounds: CGRect? {
+        guard isParagraph, hasInlineHitSlop else { return nil }
+        var union = CGRect.null
+        for run in inlineText where run.hasHitSlop && isInlinePointerTarget(run) {
+            for rect in inlineSlopRects(run) { union = union.union(rect) }
+        }
+        guard !union.isNull else { return nil }
+        if clipsOwnOverflow {
+            union = union.intersection(ownBox)
+            guard !union.isNull, !union.isEmpty else { return nil }
+        }
+        return union
+    }
+
+    /// Whether `point` lies inside any eligible inline run's hit slop in this paragraph.
+    func inlineSlopContains(_ point: CGPoint) -> Bool {
+        guard isParagraph, hasInlineHitSlop else { return false }
+        if clipsOwnOverflow && !ownBox.contains(point) { return false }
+        for run in inlineText where run.hasHitSlop && isInlinePointerTarget(run) {
+            if inlineSlopRects(run).contains(where: { $0.contains(point) }) { return true }
+        }
+        return false
     }
 
     /// The fragments of the shaped text `start..<end` as the paragraph lays it
@@ -350,7 +715,7 @@ extension NodeView {
     /// character before it.
     func shapedRects(_ start: Int, _ end: Int, empty: Bool, font: CTFont, line onlyLine: Int? = nil,
                      reach: (before: CGFloat, after: CGFloat, above: CGFloat, below: CGFloat)? = nil, past: CGFloat = 0,
-                     boxId: UInt32 = 0, boxClone: Bool = false) -> [CGRect] {
+                     boxId: UInt32 = 0, boxClone: Bool = false, clipToFragment: Bool = false) -> [CGRect] {
         guard let paragraph = paragraphLayout() else { return [] }
         let spec = paragraphSpec(), box = paragraphBox()
         let (ascent, descent) = CSSLineBox.content(font, scale: paragraph.lineScale)
@@ -401,6 +766,21 @@ extension NodeView {
                 if let fragments = columnRecord?.fragments, !fragments.isEmpty {
                     guard let fragment = fragments.first(where: { $0.lines.contains(index) }) else { return nil }
                     rect = rect.offsetBy(dx: fragment.dx, dy: fragment.dy)
+                    if clipToFragment {
+                        // Preserve in-clip zero-width insertion rects until after slop growth.
+                        let clip = fragment.rect
+                        guard clip.width > 0, clip.height > 0 else { return nil }
+                        let y0 = max(rect.minY, clip.minY), y1 = min(rect.maxY, clip.maxY)
+                        guard y1 > y0 else { return nil }
+                        if rect.width == 0 {
+                            guard rect.minX >= clip.minX, rect.minX <= clip.maxX else { return nil }
+                            rect = CGRect(x: rect.minX, y: y0, width: 0, height: y1 - y0)
+                        } else {
+                            let x0 = max(rect.minX, clip.minX), x1 = min(rect.maxX, clip.maxX)
+                            guard x1 > x0 else { return nil }
+                            rect = CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+                        }
+                    }
                 }
                 return rect
             }

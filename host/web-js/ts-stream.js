@@ -288,7 +288,7 @@ export function open({ input, init, redirect, protocols, origin }, conv, grantSe
     answering.call = null;
     // Settled once it has answered or its stream was let go: entropy is then refused (ts-fetch.js `answerOnly`).
     let ended = false;
-    const call = answering.mapperCall = { get settled() { return ended || frame && controller.dropped || controller.active?.() === false; } };
+    const call = answering.mapperCall = { mapper: true, get settled() { return ended || frame && controller.dropped || controller.active?.() === false; } };
     let ask;
     const withAsk = o => { if (ask) o.ask = ask; return o; };
     try {

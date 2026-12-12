@@ -62,12 +62,31 @@ enum RowReuse {
     }
 }
 
+extension NodeView {
+    /// Whether this view still shows the item it showed when `incarnation`
+    /// was read from it: still its presenter's view, and not renewed since
+    /// for another list item. App code (an event's handlers, a hatch's act)
+    /// can renew it, so code that goes on with a view after running some
+    /// reads `incarnation` before and asks this after, not only whether
+    /// `views[id] === view`.
+    package func still(_ incarnation: UInt64) -> Bool { presenter?.views[id] === self && self.incarnation == incarnation }
+}
+
 #if os(macOS)
+extension NSView {
+    /// Whether this view is `view` or a key view `view` owns (an inline run's, an SVG element's): a place to give the
+    /// focus back to that a renew of `view` takes away.
+    func belongs(to view: NodeView) -> Bool {
+        self === view || (self as? InlineKeyView)?.owner === view || (self as? SvgKeyView)?.owner === view
+    }
+}
+
 extension Presenter {
     /// A `renew` op: `id`'s view now shows another list item.
     func renew(_ id: UInt32) {
         if fragmentHeld?.target?.id == id || fragmentHeld?.route?.id == id { cancelFragment() }
         guard let view = views[id] else { return }
+        hasRenewedLists = true
         renewing.insert(id)
         if let press = mouseChain.bubbledPress { press.cancel(in: view) }
         if pointerHeld == id { pointerHeld = nil }
@@ -89,10 +108,18 @@ extension Presenter {
         }
         lookHovered.removeAll { $0.view === view || $0.view == nil }
         if let run = hoveredInline, inlineOwners[run]?.owner == id { hoveredInline = nil }
+        if hoveredSvgOwner == id { hoveredSvg = []; hoveredSvgOwner = nil }
         selection.renewed(view)
+        menus.renewed(view)
+        dialogs.renewed(view)
+        if tabStart?.belongs(to: view) == true { tabStart = nil }
         elements.destroyed(id)
         elements.created(view)
+        let hadSvgCursor = view.hasSvgShapeCursor
+        view.clearSvgFocus()
         svg?.forget(id); boxAnimations.forget(id)
+        if hadSvgCursor { noteCursorRects(view) }
+        view.syncHoverTracking()
         flightHost.land(id)
         // The old item's image left the document: its floating window closes, as at a destroy.
         MediaLink.pictureGone?(view)
@@ -109,7 +136,10 @@ extension NodeView {
     /// another item writes these on its wrapper and row (its key, its place
     /// in the set, a test id): redrawing those boxes for them was AppKit's
     /// display of two layers a row that showed what they showed before.
-    static let unpaintedProps: Set<String> = ["testId", "listItemKey", "accessibilityPosInSet", "accessibilitySetSize"]
+    static let unpaintedProps: Set<String> = [
+        "testId", "listItemKey", "accessibilityPosInSet", "accessibilitySetSize",
+        "accessibilityRowCount", "accessibilityRowIndex",
+    ]
     /// Whether a props op may change what the view paints: a prop that goes
     /// is taken for one that may have.
     static func paints(set: [String: String], clear: [String]) -> Bool {
@@ -151,6 +181,10 @@ extension NodeView {
     /// `scroll` and `scrollend` its move would send the new item.
     private func renewScroll() {
         guard let sv = scroll else { return }
+        // Its zoom and a gesture under way were the old item's: the batch's `settleZoom` starts a new zoom.
+        dropZoom(sv)
+        sv.dragTrack = nil
+        if ChainingScrollView.latch.owner === sv { ChainingScrollView.latch = .init() }
         let clip = sv.contentView, easing = sv.snapSettling
         cancelElementScroll()
         scrollEnd?.reset()

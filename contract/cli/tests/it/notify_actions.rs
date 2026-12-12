@@ -394,6 +394,47 @@ fn data_codes_post_naming_undeclared_actions_is_refused() {
 }
 
 #[test]
+fn data_codes_post_with_undeclared_actions_notes_absence_on_unsupported_target() {
+    let app = App::new("undeclared-unsupported");
+    let mut r = boot(&app);
+    r.set_module_target("linux");
+    let body = serde_json::json!({
+        "extension": "notifications",
+        "send": "showNotification",
+        "args": {
+            "title": "Coffee",
+            "tag": "p2",
+            "actions": [{
+                "action": "delete",
+                "title": "Delete",
+                "foreground": false,
+                "destructive": true,
+                "authenticationRequired": true,
+                "placeholder": null
+            }]
+        }
+    });
+    let request = exact_runner::Request::native(body.to_string().into_bytes());
+    let exact_runner::Dispatch::Run(exact_runner::Work::Now(work)) = r.native_work(&request) else {
+        panic!("an unsupported statement settles immediately");
+    };
+    let exact_runner::Outcome::Response(response) = work() else {
+        panic!("expected a module response");
+    };
+    let answer: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(answer, serde_json::json!({ "error": "NotSupportedError" }));
+    let journal = logs(&r);
+    assert_eq!(
+        journal
+            .matches("showNotification: not supported on linux, where each call does nothing")
+            .count(),
+        1,
+        "{journal}"
+    );
+    assert!(!journal.contains("refused"), "{journal}");
+}
+
+#[test]
 fn notify_action_names_and_list_lengths_are_unambiguous() {
     let app = App::new("names");
     let mut accepted = Vec::new();

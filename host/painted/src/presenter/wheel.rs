@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Default)]
+struct WheelProbe {
+    hit: Option<Option<ViewId>>,
+    collection_limits: Option<BTreeMap<ViewId, f32>>,
+    cached_bounds: Vec<(ViewId, crate::paint::ScrollBounds)>,
+}
+
 impl<D: DataSource> Presenter<D> {
     pub(crate) fn desktop_scroll_focus(&self, id: ViewId) -> bool {
         cfg!(windows)
@@ -110,7 +117,7 @@ impl<D: DataSource> Presenter<D> {
     /// up, then the page, unless its `overscroll-behavior` is `contain` or
     /// `none` on an axis the tick moves along: it keeps (drops) the tick.
     pub fn wheel_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
-        self.wheel_tick_at(x, y, dx, dy, false);
+        self.wheel_tick_at_with_hit(x, y, dx, dy, false, WheelProbe::default());
     }
 
     /// [`Presenter::wheel_at`] for a tick the host knows is a touchpad's
@@ -118,30 +125,193 @@ impl<D: DataSource> Presenter<D> {
     /// long, and its run rests at the position nearest where it stopped
     /// (`Presenter::settle_wheel_snaps`).
     pub fn touchpad_at(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
-        self.wheel_tick_at(x, y, dx, dy, true);
+        self.wheel_tick_at_with_hit(x, y, dx, dy, true, WheelProbe::default());
     }
 
-    fn wheel_tick_at(&mut self, x: f32, y: f32, dx: f32, dy: f32, touchpad: bool) {
+    /// Like [`Presenter::wheel_at`] / [`Presenter::touchpad_at`], sizing pixel
+    /// deltas from the scroller chain under `(x, y)` in the same hit pass so
+    /// hosts that translate line notches do not hit-test or walk scrollers twice.
+    pub fn wheel_sized_at(
+        &mut self,
+        x: f32,
+        y: f32,
+        touchpad: bool,
+        size: impl FnOnce(&[Scroller], (f32, f32)) -> (f32, f32),
+    ) {
+        if !x.is_finite() || !y.is_finite() || !self.display.contains(x, y) {
+            return;
+        }
+        let hit = self.hit(x, y);
+        let (chain, probe) = self.wheel_scrollers_from(hit, x, y);
+        let (dx, dy) = size(&chain, self.viewport);
+        self.wheel_tick_at_with_hit(x, y, dx, dy, touchpad, probe);
+    }
+
+    /// Scroller chain for line-wheel delta sizing without touch-claim walks or
+    /// `PaintedBox` clones, keeping the hit, scroll bounds, and collection
+    /// limits for the wheel walk that follows.
+    fn wheel_scrollers_from(
+        &self,
+        hit: Option<ViewId>,
+        x: f32,
+        y: f32,
+    ) -> (Vec<Scroller>, WheelProbe) {
+        let Some(hit) = hit else {
+            return (
+                Vec::new(),
+                WheelProbe {
+                    hit: Some(None),
+                    ..Default::default()
+                },
+            );
+        };
+        let kernel = self.host.kernel();
+        let mut collection_limits = None;
+        let mut chain = Vec::new();
+        let mut cached_bounds = Vec::new();
+        let mut open = (true, true);
+        let mut at = Some(hit);
+        let scrolls = |o: Overflow| matches!(o, Overflow::Scroll | Overflow::Auto);
+        while let Some(id) = at {
+            let Some(node) = kernel.node(id) else { break };
+            let contained =
+                |b: exact_kernel::OverscrollBehavior| b != exact_kernel::OverscrollBehavior::Auto;
+            let cut = (
+                contained(node.style.overscroll_behavior_x),
+                contained(node.style.overscroll_behavior_y),
+            );
+            let zooms = crate::paint::zoom::range(&node).is_some();
+            let parent = self.scroll_parent(id).or_else(|| {
+                node.node_type
+                    .is_svg_element()
+                    .then_some(node.parent)
+                    .flatten()
+            });
+            let bounds = self.display.bounds(kernel, id).unwrap_or_else(|| {
+                let limits =
+                    collection_limits.get_or_insert_with(|| self.collection_scroll_limits());
+                self.brush.scroll_bounds(
+                    kernel,
+                    self.host.content_region(),
+                    &node,
+                    limits.get(&id).copied(),
+                    &|id| self.host.presented(id),
+                    self.host.transformed_presented(),
+                )
+            });
+            cached_bounds.push((id, bounds));
+            let (ox, oy) = bounds.axes;
+            if scrolls(ox) || scrolls(oy) {
+                let min = (bounds.min.0.min(0.0), bounds.min.1.min(0.0));
+                let max = (bounds.max.0.max(0.0), bounds.max.1.max(0.0));
+                let mut s = Scroller {
+                    id,
+                    axes: (
+                        scrolls(ox) && (min.0 < 0.0 || max.0 > 0.0) && open.0,
+                        scrolls(oy) && (min.1 < 0.0 || max.1 > 0.0) && open.1,
+                    ),
+                    min,
+                    max,
+                    offset: self.scroll.get(&id).copied().unwrap_or((0.0, 0.0)),
+                    from_right: self
+                        .brush
+                        .field_text
+                        .get(&id)
+                        .is_some_and(|field| field.scrolls_from_right()),
+                    port: [0.0; 4],
+                    node: false,
+                };
+                open = (open.0 && !cut.0, open.1 && !cut.1);
+                if s.axes.0 || s.axes.1 || zooms {
+                    if let Some(b) = self
+                        .boxes
+                        .iter()
+                        .find(|b| b.id == id && self.display.allows(kernel, id))
+                    {
+                        s.port = if b.has_played_hit() {
+                            scrollers::painted_port(&self.resolved_box(b))
+                        } else {
+                            scrollers::painted_port(b)
+                        };
+                    } else if let Some(b) = self
+                        .inline_box(id)
+                        .filter(|_| self.display.allows(kernel, id))
+                    {
+                        s.port = scrollers::painted_port(&b);
+                    }
+                    chain.push(s);
+                }
+            }
+            at = parent;
+        }
+        let mut page = self.page_scroller();
+        page.axes = (page.axes.0 && open.0, page.axes.1 && open.1);
+        if page.axes.0 || page.axes.1 {
+            chain.push(page);
+        }
+        if self.alert_inert() || (!self.alerts.is_empty() && self.in_popover(hit)) {
+            if self.alert_inert() || self.stage_claims(x, y).is_some() {
+                chain.retain(|s| s.id != PAGE && self.alert_holds(s.id));
+            }
+        } else {
+            match self.stage_claims(x, y) {
+                Some(false) => chain.clear(),
+                Some(true) => {
+                    let route = self.top_sheet().map(|(id, _)| id);
+                    chain
+                        .retain(|s| s.id != PAGE && route.is_some_and(|r| self.is_inside(s.id, r)));
+                }
+                None => {}
+            }
+        }
+        (
+            chain,
+            WheelProbe {
+                hit: Some(Some(hit)),
+                collection_limits,
+                cached_bounds,
+            },
+        )
+    }
+
+    fn wheel_tick_at_with_hit(
+        &mut self,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        touchpad: bool,
+        probe: WheelProbe,
+    ) {
+        let WheelProbe {
+            hit: initial_hit,
+            mut collection_limits,
+            mut cached_bounds,
+        } = probe;
         if ![x, y, dx, dy].iter().all(|v| v.is_finite())
             || (dx == 0.0 && dy == 0.0)
             || !self.display.contains(x, y)
         {
             return;
         }
-        if self.menu_wheel(x, y, dy)
-            || self.overlay_wheel(x, y, dy)
-            || self.alert_inert() && self.hit(x, y).is_none()
-        {
+        if self.menu_wheel(x, y, dy) || self.overlay_wheel(x, y, dy) {
+            return;
+        }
+        let mut hit = initial_hit.unwrap_or_else(|| self.hit(x, y));
+        if self.alert_inert() && hit.is_none() {
             return;
         }
         self.person_scrolls += 1;
-        self.host.reveal_cause = None;
-        self.images.cancel_reveal();
-        self.restore_scroll_anchors();
+        if self.restore_scroll_anchors() {
+            collection_limits = None;
+            cached_bounds.clear();
+            hit = self.hit(x, y);
+        }
         // A canvas that wants input takes the wheel, and the nodes' own
         // `wheel` is still heard (review b5-b 2), as the web's element hears it.
-        let canvas = self.surface_wheel(x, y, dx, dy, self.pointer_now());
-        if self.wheel_event(x, y, dx, dy) || canvas {
+        let canvas = self.surface_wheel(hit, x, y, dx, dy, self.pointer_now());
+        let (prevented, dispatched) = self.wheel_event(hit, x, y, dx, dy);
+        if prevented || canvas {
             return;
         }
         // `ctrl`+wheel is a pinch that is not a touch (LLP 1057.001.000 §3).
@@ -157,29 +327,39 @@ impl<D: DataSource> Presenter<D> {
         }
         // A wheel takes over a recognized UI gesture, leaving pending presses
         // and game pointer capture intact (LLP 1015.002, 1057.001 §6).
+        let mut cancelled = false;
         if self.contact_canvas().is_none() && self.contact_has_gesture() {
+            cancelled = true;
             if let Err(error) = self.pointer_cancel(self.pointer_now()) {
                 self.host.log(error);
             }
         }
-        let mut at = self.hit(x, y);
-        // Only a node the display has no bounds for needs the collections'.
-        let mut collection_limits = None;
+        let mut at = if dispatched || cancelled {
+            collection_limits = None;
+            cached_bounds.clear();
+            self.hit(x, y)
+        } else {
+            hit
+        };
         while let Some(id) = at {
             let kernel = self.host.kernel();
             let Some(node) = kernel.node(id) else { break };
-            let bounds = self.display.bounds(kernel, id).unwrap_or_else(|| {
-                let limits =
-                    collection_limits.get_or_insert_with(|| self.collection_scroll_limits());
-                self.brush.scroll_bounds(
-                    kernel,
-                    self.host.content_region(),
-                    &node,
-                    limits.get(&id).copied(),
-                    &|id| self.host.presented(id),
-                    self.host.transformed_presented(),
-                )
-            });
+            let bounds = cached_bounds
+                .iter()
+                .find_map(|&(cached_id, b)| (cached_id == id).then_some(b))
+                .or_else(|| self.display.bounds(kernel, id))
+                .unwrap_or_else(|| {
+                    let limits =
+                        collection_limits.get_or_insert_with(|| self.collection_scroll_limits());
+                    self.brush.scroll_bounds(
+                        kernel,
+                        self.host.content_region(),
+                        &node,
+                        limits.get(&id).copied(),
+                        &|id| self.host.presented(id),
+                        self.host.transformed_presented(),
+                    )
+                });
             let (ox, oy) = bounds.axes;
             let scrolls = matches!(ox, Overflow::Scroll | Overflow::Auto)
                 || matches!(oy, Overflow::Scroll | Overflow::Auto);
@@ -217,6 +397,7 @@ impl<D: DataSource> Presenter<D> {
         );
         let moved = self.anchor_input(PAGE, self.page, dy, next);
         if next != self.page || moved.is_some_and(|dy| dy != 0.) {
+            self.retire_for_wheel(PAGE);
             self.page = next;
             self.dirty = true;
             if let Some(error) = self.refresh_transform_geometry() {
@@ -292,17 +473,28 @@ impl<D: DataSource> Presenter<D> {
         let moved = self.anchor_input(id, off, if take_y { dy } else { 0. }, (nx, ny));
         self.scroll.insert(id, (nx, ny));
         self.publish_scroll_offset(id);
+        // A perpendicular tick along an axis a running glide does not animate
+        // shifts that idle axis instead of cancelling the glide mid-snap.
+        let keep_glide =
+            !wheel_pending && self.glides.shift_idle_axis(id, take_x, take_y, (nx, ny));
         if (nx, ny) != off || moved.is_some_and(|dy| dy != 0.) {
             let completion = if wheel_pending {
                 Completion::Wheel
+            } else if keep_glide {
+                Completion::Glide
             } else {
                 Completion::Instant
             };
+            if keep_glide {
+                self.snap_requested(id, off, (nx, ny));
+            }
             self.scroll_end_input(id, off, completion);
         }
         // Stop any running settle glide after transferring completion ownership so
         // `scroll_end_moved` does not emit a premature end for the replaced glide.
-        self.stop_glide(id);
+        if !keep_glide {
+            self.stop_glide(id);
+        }
         self.dirty = true;
         self.collection_scrolled_or_deferred(id, off);
         self.scroll_timelines();
@@ -494,5 +686,178 @@ mod keyboard_tests {
         }
         key(&mut p, "End");
         assert_eq!(p.scroll_of(list).1, 800.);
+    }
+}
+
+#[cfg(test)]
+mod hit_sharing_tests {
+    use super::*;
+
+    fn boot(source: &str, size: (f32, f32)) -> Presenter<()> {
+        let (mut p, error) = Presenter::boot_with(
+            &crate::test_plan(source),
+            (),
+            size,
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.frame();
+        p
+    }
+
+    fn id(p: &Presenter<()>, name: &str) -> ViewId {
+        let k = p.host.kernel();
+        k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
+    }
+
+    fn count_hits<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        svg_hit::HIT_COUNT.with(|c| c.set(0));
+        let out = f();
+        let hits = svg_hit::HIT_COUNT.with(|c| c.get());
+        (out, hits)
+    }
+
+    #[test]
+    fn wheel_at_touchpad_at_and_wheel_sized_at_hit_test_once_without_wheel_handlers() {
+        let mut p = boot(
+            r#"component App
+  view
+    column width=240 height=200 overflow-y="auto" testId="outer"
+      column width=200 height=80 flex-shrink=0 overflow-y="auto" testId="inner"
+        box height=400 flex-shrink=0
+          text "Inner"
+      box height=900 flex-shrink=0
+"#,
+            (240., 200.),
+        );
+        let inner = id(&p, "inner");
+        let outer = id(&p, "outer");
+
+        let (_, hits) = count_hits(|| p.wheel_at(50., 40., 0., 48.));
+        assert_eq!(hits, 1, "wheel_at must run a single hit test");
+        assert_eq!(p.scroll_of(inner).1, 48.);
+
+        p.frame();
+        let (_, hits) = count_hits(|| p.touchpad_at(50., 40., 0., 32.));
+        assert_eq!(hits, 1, "touchpad_at must run a single hit test");
+        assert_eq!(p.scroll_of(inner).1, 80.);
+
+        // Page-sized notch via wheel_sized_at sizes from the receiving scroller's port in one hit.
+        p.frame();
+        let mut ports = Vec::new();
+        let (_, hits) = count_hits(|| {
+            p.wheel_sized_at(50., 40., false, |chain, _| {
+                ports = chain.iter().map(|s| (s.id, s.port[3])).collect();
+                (0., chain[0].port[3])
+            });
+        });
+        assert_eq!(hits, 1, "wheel_sized_at must run a single hit test");
+        assert_eq!(ports, vec![(inner, 80.), (outer, 200.)]);
+        assert_eq!(p.scroll_of(inner).1, 160.);
+
+        // At inner's bottom edge, wheel_sized_at chains to outer and sees its port in the same chain.
+        p.scroll_to(inner, (0., 320.)).unwrap();
+        p.frame();
+        let (_, hits) = count_hits(|| {
+            p.wheel_sized_at(50., 40., false, |chain, vp| {
+                let page = chain
+                    .iter()
+                    .find(|s| s.axes.1 && s.offset.1 < s.max.1)
+                    .map_or(vp.1, |s| s.port[3]);
+                (0., page)
+            });
+        });
+        assert_eq!(hits, 1);
+        assert_eq!(p.scroll_of(inner).1, 320.);
+        assert_eq!(p.scroll_of(outer).1, 200.);
+    }
+
+    #[test]
+    fn wheel_rehits_after_an_unprevented_wheel_handler_and_skips_scroll_when_prevented() {
+        let mut p = boot(
+            r#"component App
+  state block = false
+  state hide_inner = false
+  action on_wheel
+    if block
+      preventDefault()
+    else
+      hide_inner = true
+  view
+    column width=240 height=200 overflow-y="auto" testId="outer"
+      if !hide_inner
+        column width=200 height=80 flex-shrink=0 overflow-y="auto" wheel=on_wheel testId="inner"
+          box height=400 flex-shrink=0
+            text "Inner"
+      box height=900 flex-shrink=0
+"#,
+            (240., 200.),
+        );
+        let outer = id(&p, "outer");
+        // Unprevented handler hides `inner`: presenter must re-hit and scroll `outer`.
+        let (_, hits) = count_hits(|| {
+            p.wheel_sized_at(50., 40., false, |_, _| (0., 60.));
+        });
+        assert_eq!(
+            hits, 2,
+            "unprevented wheel handler must re-hit before scrolling"
+        );
+        assert_eq!(p.scroll_of(outer).1, 60.);
+
+        // Prevented handler consumes the wheel with a single hit test and zero scroll.
+        let mut prevented = boot(
+            r#"component App
+  action on_wheel
+    preventDefault()
+  view
+    column width=240 height=200 overflow-y="auto" wheel=on_wheel testId="outer"
+      box height=900 flex-shrink=0
+"#,
+            (240., 200.),
+        );
+        let outer = id(&prevented, "outer");
+        let (_, hits) = count_hits(|| {
+            prevented.wheel_sized_at(50., 40., false, |_, _| (0., 60.));
+        });
+        assert_eq!(
+            hits, 1,
+            "prevented wheel handler must stop after its single hit"
+        );
+        assert_eq!(prevented.scroll_of(outer).1, 0.);
+    }
+
+    #[test]
+    fn wheel_sized_at_matches_scrollers_at_overscroll_containment_and_rtl_input() {
+        let mut p = boot(
+            r#"component App
+  view
+    column width=240 height=200 overflow-y="auto" testId="outer"
+      column width=200 height=80 flex-shrink=0 overflow-y="auto" overscroll-behavior-y="contain" testId="inner"
+        box height=400 flex-shrink=0
+          text "Inner"
+      box height=900 flex-shrink=0
+"#,
+            (240., 200.),
+        );
+        let inner = id(&p, "inner");
+        let outer = id(&p, "outer");
+        let expected_chain = p.scrollers_at(50., 40.).chain;
+        let mut sized_chain = Vec::new();
+        p.wheel_sized_at(50., 40., false, |chain, _| {
+            sized_chain = chain.to_vec();
+            (0., 40.)
+        });
+        assert_eq!(sized_chain.len(), expected_chain.len());
+        for (a, b) in sized_chain.iter().zip(&expected_chain) {
+            assert_eq!(
+                (a.id, a.axes, a.min, a.max, a.offset, a.from_right, a.port),
+                (b.id, b.axes, b.min, b.max, b.offset, b.from_right, b.port)
+            );
+        }
+        assert_eq!(p.scroll_of(inner).1, 40.);
+        assert_eq!(p.scroll_of(outer).1, 0.);
     }
 }

@@ -32,7 +32,7 @@
 #include <stdint.h>
 
 /* The ABI's version: part of the compatibility id (LLP 1030 D3a). */
-#define EXACT_ABI_VERSION 27
+#define EXACT_ABI_VERSION 28
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,65 +70,6 @@ size_t exact_preloads_name(uint32_t index, uint8_t *out, size_t capacity);
 /* A runtime handle (LLP 1031 D2). 0 is never a runtime. */
 typedef uint32_t ExactRuntime;
 
-/* UI-thread callback proxies, not presented-frame counts (LLP 1079.000 §4.6). Storage and
- * lookup are bounded to 16 collectors; create returns 0 at capacity. */
-typedef struct ExactFrameHealthSnapshot {
-    uint64_t generation, callbacks, held, intervals, active_ns, period_ns, max_interval_ns;
-    uint64_t cadence_changes, pacing_changes, last_arrival_ns, running, worked, late;
-    uint64_t interval_through_ns, work_through_ns, histogram_overflows;
-    uint64_t requested_slots, missed_frames, restricted_intervals, skipped_refreshes, schedule_epochs;
-    uint64_t unclassified_intervals, out_of_order;
-} ExactFrameHealthSnapshot;
-uint32_t exact_frame_health_create(void);
-/* outcome: 0 complete, 1 pending (its finish arrives through worked), 2 held (it started no
- * frame work because earlier work was in flight) and 3 idle (no frame work due; it ends the run).
- * Held and idle callbacks are not frames. */
-/* Returns 1 when recorded and 0 for an observation the collector rejected; drop its pending work. */
-uint32_t exact_frame_health_record(uint32_t id, uint64_t arrival, uint64_t target, uint64_t period, uint64_t finished, uint32_t outcome, uint64_t flags);
-void exact_frame_health_worked(uint32_t id, uint64_t start, uint64_t deadline, uint64_t finished);
-typedef struct ExactFrameHealthMaxima { uint64_t longest_ns, slowest_ns, budget_ns; } ExactFrameHealthMaxima;
-/* Returns and resets the per-read maxima; only the card's sampler calls it. */
-ExactFrameHealthMaxima exact_frame_health_take_maxima(uint32_t id);
-typedef struct ExactFrameHealthWork {
-    uint64_t capture, began_ns, finished_ns, target_ns, queued_ns;
-    uint64_t owner_began_ns, owner_finished_ns, landed_ns, operations;
-} ExactFrameHealthWork;
-/* A retained hitch: microsecond offsets from at_ns (INT32_MIN when unobserved) and durations. */
-typedef struct ExactFrameHealthHitchWork {
-    uint32_t capture;
-    int32_t began_us, finished_us, target_us, queued_us, owner_began_us, owner_finished_us, landed_us;
-    uint32_t operations;
-} ExactFrameHealthHitchWork;
-typedef struct ExactFrameHealthHitch {
-    uint64_t at_ns, flags;
-    uint32_t sequence, capture, generation;
-    int32_t target_us;
-    uint32_t period_us, requested_period_us, gap_us, callback_us, before_gap_us, before_callback_us;
-    int32_t after_at_us;
-    uint32_t after_gap_us, after_callback_us;
-    ExactFrameHealthHitchWork work;
-    int32_t frame_start_us;
-} ExactFrameHealthHitch;
-typedef struct ExactFrameHealthHistoryStatus {
-    uint64_t capture, active, segments, started_ns, changed_ns, callbacks;
-    uint64_t total, overwritten, retained, apply_deadlines;
-} ExactFrameHealthHistoryStatus;
-/* Detail capture: 0 pause, 1 start/resume, 2 clear; all on the UI thread.
- * A producer retains 16 events in fixed storage, never a file or upload. */
-void exact_frame_health_capture(uint32_t id, uint32_t action, uint64_t now);
-ExactFrameHealthHistoryStatus exact_frame_health_history_status(uint32_t id);
-ExactFrameHealthHitch exact_frame_health_hitch(uint32_t id, uint32_t index);
-void exact_frame_health_applied(uint32_t id, ExactFrameHealthWork work, uint64_t flags);
-void exact_frame_health_requested_period(uint32_t id, uint64_t period);
-void exact_frame_health_context(uint32_t id, ExactFrameHealthWork work);
-/* Kinds: 0 frame intervals, 1 work, 2 refreshes (32 bins) and 3 lateness (32 bins). */
-typedef struct ExactFrameHealthDistribution { uint32_t bins[64]; } ExactFrameHealthDistribution;
-ExactFrameHealthDistribution exact_frame_health_distribution(uint32_t id, uint32_t kind);
-ExactFrameHealthSnapshot exact_frame_health_snapshot(uint32_t id);
-void exact_frame_health_stop(uint32_t id);
-void exact_frame_health_reset(uint32_t id);
-void exact_frame_health_destroy(uint32_t id);
-
 /* Raster accounts outlive replaceable runtimes. Handles are process-unique;
  * charge/lease release is worker-safe and never requires a live Runtime. */
 typedef struct ExactRasterDemand {
@@ -138,18 +79,16 @@ typedef struct ExactRasterDemand {
     uint32_t variant;  /* storage (LLP 1100 D7): 1 sRGB8, 2 own-space 8, 3 deep 16F, 4 HDR 16F, 5 reduced 8 */
     uint64_t encoded_bytes, header_bytes, stride, scratch_bytes;
     uint32_t rank;     /* viewport order within priority (smaller = closer / more urgent) */
-    uint32_t reveal;   /* 1 reveal priority & reserve (LLP 1145 D6), 0 ordinary */
 } ExactRasterDemand;
 typedef struct ExactRasterWork {
     uint64_t permit, session, source, generation, charge;
     uint32_t width, height, variant;
 } ExactRasterWork;
-typedef struct ExactRasterReady { uint64_t lease, payload, request, sequence; } ExactRasterReady;
+typedef struct ExactRasterReady { uint64_t lease, payload, request; } ExactRasterReady;
 typedef struct ExactRasterStats {
     uint64_t resident_bytes, reserved_bytes, pinned_bytes, cold_bytes, retiring_bytes, peak_bytes;
     uint64_t queued, running, ready, delivery_cells, pending_jobs, subscribers, cold_entries;
     uint64_t dedup_hits, cancelled, evicted, process_running, last_refusal, waiting_budget;
-    uint64_t session_sequence;
 } ExactRasterStats;
 /* A session holding up to `budget` decoded bytes (at least 32 MiB): what
    views pin plus a cache of what they left. */
@@ -163,8 +102,7 @@ void exact_raster_session_trim_generation(uint64_t session, uint64_t generation)
 /* Forget a source's decoded entries, preserving surviving backing charges. */
 void exact_raster_session_retire_generation(uint64_t session, uint64_t generation);
 /* 0 reset, 1 pause, 2 resume, 3 shutdown, 4 trim, 5 wake a worker (a source to read),
-   6 set process decode concurrency (first argument is the running limit, clamped to 1..4),
-   7 notify a waiting presenter on this session, 8 detach all reveal interests in this session. */
+   6 set process decode concurrency (first argument is the running limit, clamped to 1..4). */
 void exact_raster_session_control(uint64_t session, uint32_t op);
 uint64_t exact_raster_request(uint64_t session, ExactRasterDemand demand);
 void exact_raster_cancel(uint64_t session, uint64_t request);
@@ -179,6 +117,8 @@ uint32_t exact_raster_is_cancelled(uint64_t permit);
 uint32_t exact_raster_complete(uint64_t permit, uint64_t payload, void (*release)(uint64_t), uint64_t bytes);
 void exact_raster_fail(uint64_t permit);
 void exact_raster_charge_release(uint64_t charge);
+/* Take one ready request's lease, freeing its delivery cell, or, with request 0,
+   the next result still holding one; a zero lease means none was ready. */
 ExactRasterReady exact_raster_take_ready(uint64_t session, uint64_t request);
 void exact_raster_lease_release(uint64_t lease);
 ExactRasterStats exact_raster_stats(uint64_t session);
@@ -268,6 +208,34 @@ size_t exact_corner_outline(const float *shape, float x, float y, float width, f
 void *exact_calc_create(const uint8_t *text, size_t len, const double *values, size_t count);
 double exact_calc_resolve(const void *context, double basis);
 void exact_calc_destroy(void *context);
+
+/* A press edge's track for one property (LLP 1061 D7 "Timing" item 1), independent of runtime: pure calls
+ * the presenter makes at a touch, which never wait on the runtime's owner. `property` indexes background-color,
+ * color, opacity, translate, scale; `transition` is the item the node's `press_timing` carries for it (`count`
+ * numbers). The track moves toward progress `to` (1 pressed, 0 at rest) from `now` seconds on the host's clock:
+ * from where `previous`, the track it interrupts, is then (reversed as CSS Transitions 1 §3.1 says, a spring
+ * keeping its velocity), else from `shown`. `distance` is how far one unit of progress moves the property, which
+ * a spring settles against. Returns the track, which the next edge passes as `previous`, or NULL when nothing
+ * moves and it lands at once at `to`; exact_press_track_free consumes it once (NULL is allowed). */
+typedef struct ExactPressTrack {
+    double delay;       /* seconds from `now` until it starts moving (negative: partway) */
+    double duration;    /* seconds from there to its end */
+    double from, to;    /* its progress where its cubic begins (what shows through a delay), and at its end */
+    double bezier[4];   /* its curve from `from` to `to` (x1, y1, x2, y2) when `keyframes` is 0 */
+    uint32_t keyframes; /* else how many keyframes exact_press_track_keyframes writes: seconds from `now`,
+                         * ascending from 0 to the end, and the progress there, played straight between; two
+                         * at one time are a jump to the later */
+} ExactPressTrack;
+void *exact_press_track(uint32_t property, const double *transition, size_t count, const void *previous,
+                        double shown, double to, double now, double distance, ExactPressTrack *out);
+void exact_press_track_keyframes(const void *track, double *times, double *values, size_t count);
+void exact_press_track_free(void *track);
+
+/* A box's spring transition as the presenter samples it (LLP 1055.001 §3), independent of runtime: writes the
+ * offsets from its target of a spring with these parameters released `displacement` from it at `velocity`
+ * (units per second), `count` of them on the engine's sample grid from release, as a batch's `sp` spec names it. */
+void exact_spring_offsets(double stiffness, double damping, double mass, double displacement, double velocity,
+                          double *out, size_t count);
 
 /* LLP 1043.000 D5-D7. Same-thread TextShape lifetime, independent of runtime.
  * Non-null buffers must be aligned and valid for their stated counts. */
@@ -425,6 +393,14 @@ typedef struct ExactFontCatalog {
 
 typedef void (*ExactFontsFn)(void *ctx, const ExactFontCatalog *catalog);
 
+/* A declared face whose file is WOFF2, decoded to the font it compresses
+ * (LLP 1019 D5). Calls `answer` once, with `ctx`, before returning: with the
+ * font, returning 1, or with why the bytes are not a WOFF2 font this decodes,
+ * as UTF-8, returning 0. The bytes live only for that call. A null `bytes`
+ * or `answer` returns 0 and calls nothing. */
+typedef void (*ExactFontAnswerFn)(void *ctx, const uint8_t *bytes, size_t len);
+uint8_t exact_font_sfnt(const uint8_t *bytes, size_t len, void *ctx, ExactFontAnswerFn answer);
+
 /* A request's reply is queued (LLP 1016 D2): called on the executor's
  * thread, carrying only ctx; the host hops to the runtime's thread and calls
  * exact_pump. May be NULL: replies then wait for the next exact_pump. A
@@ -563,24 +539,26 @@ uint32_t exact_baked_plan(ExactRuntime rt);
 
 /* Boot the plan baked into the library (or, exact_boot_plan, the input
  * buffer's first len bytes — the dev loop's restart, state carried) under a
- * viewport. Returns the first batch's length. A boot that fails leaves the
- * running app, if any, exactly as it was. */
-uint32_t exact_boot(ExactRuntime rt, float width, float height);
+ * viewport. `assets` is an optional UTF-8 asset root directory for sniffing
+ * bundled image assets at admission (LLP 1047.001 §9.6); NULL/0 skips disk
+ * reads (used for complete delivery generations). Returns the first batch's
+ * length. A boot that fails leaves the running app, if any, exactly as it was. */
+uint32_t exact_boot(ExactRuntime rt, float width, float height, const uint8_t *assets, size_t assets_len);
 /* Snapshot-only boot: concatenated plan bytes, UTF-8 kind, and optional props
  * and configuration JSON. Pure boot reads no store or secrets. Timeline refresh
  * is the only data step. */
-uint32_t exact_boot_entry(ExactRuntime rt, size_t plan, size_t kind, size_t props, size_t configuration, float width, float height);
+uint32_t exact_boot_entry(ExactRuntime rt, size_t plan, size_t kind, size_t props, size_t configuration, float width, float height, const uint8_t *assets, size_t assets_len);
 /* A configured widget's refresh receives its placement's configuration: the
  * input buffer's first `configuration` bytes, JSON, or its defaults when zero. */
 uint32_t exact_entry_timeline(ExactRuntime rt, double now_ms, double remaining_ms, size_t configuration, const uint8_t *receipt, size_t receipt_len, const uint8_t *module, size_t module_len);
 /* Gallery-only query: a fresh data seam and scratch store, no host activation. */
 uint32_t exact_refresh_entry(ExactRuntime rt, double now_ms, size_t configuration);
-uint32_t exact_boot_plan(ExactRuntime rt, size_t len, float width, float height);
+uint32_t exact_boot_plan(ExactRuntime rt, size_t len, float width, float height, const uint8_t *assets, size_t assets_len);
 /* First root's launch viewport flags without settlement (bit 0: literal
  * viewport-fit=cover, bit 1: navigation root taking the whole view). Input
  * plan bytes of length len, or the baked plan when len is zero. */
 uint32_t exact_plan_covers_viewport(ExactRuntime rt, size_t len);
-uint32_t exact_prepare_plan(ExactRuntime rt, uint64_t token, size_t len, float width, float height);
+uint32_t exact_prepare_plan(ExactRuntime rt, uint64_t token, size_t len, float width, float height, const uint8_t *assets, size_t assets_len);
 /* Check every participant and commit in one owner job, without intervening turns. */
 uint32_t exact_check_prepared(ExactRuntime rt);
 uint32_t exact_commit_plan(ExactRuntime rt);
@@ -589,7 +567,7 @@ uint32_t exact_commit_plan(ExactRuntime rt);
  * the binary; the caller admits the development origin or signed assets.
  * Requests in flight refuse it (`"requests":true`) unless let_go, nonzero
  * only for a dev generation past its settle window (LLP 1007 §6). */
-uint32_t exact_prepare_module(ExactRuntime rt, uint64_t token, size_t plan, size_t receipt, size_t module, float width, float height, uint32_t let_go);
+uint32_t exact_prepare_module(ExactRuntime rt, uint64_t token, size_t plan, size_t receipt, size_t module, float width, float height, uint32_t let_go, const uint8_t *assets, size_t assets_len);
 /* After first pixel: activate the data source (evaluate a TypeScript module)
  * without committing, so a presenter can run it off its own thread before
  * exact_data_ready. Optional; a no-op once activated. */
@@ -619,10 +597,15 @@ uint32_t exact_protocol_location_of(ExactRuntime rt, size_t len);
 /* LLP 1038 §7: 1 when the input location names a declared route (a followed
  * link to it navigates in the app), else 0. */
 uint32_t exact_route_matches(ExactRuntime rt, size_t len);
-/* LLP 1115.000 D5.1: 1 when the route table declares one location (a
- * single route besides notfound, the root `/`), so a route is pushed above
- * it only by another query or an unmatched location, else 0. Not a batch. */
-uint32_t exact_route_one_location(ExactRuntime rt);
+/* The router's facts. Bit 0 (LLP 1115.000 D5.1): the route table declares
+ * one location (a single route besides notfound, the root `/`), so a route
+ * is pushed above it only by another query or an unmatched location. Bit 1
+ * (LLP 1038 D5): the routes' `launch=` named where the running boot opened,
+ * which a host shows as a link's place, not as its start. Not a batch. */
+uint32_t exact_route_facts(ExactRuntime rt);
+/* Before the first boot, the UTF-8 input location: a leading U+0001 marks the
+ * manifest's `start_url`, which the routes' `launch=` may replace (LLP 1038
+ * D5); a leading NUL an internal launch; anything else an external entry. */
 uint32_t exact_set_launch_location(ExactRuntime rt, size_t len);
 /* LLP 1115 D5: the location of the visit beneath visit `id` on its stack,
  * UTF-8 in exact_out, length 0 when none — where the host's own Back goes
@@ -668,7 +651,8 @@ uint32_t exact_build_tabs(ExactRuntime rt, size_t len, double now_ms);
 uint32_t exact_share(ExactRuntime rt, size_t len, double now_ms);
 uint32_t exact_share_land(ExactRuntime rt);
 /* kind: 0 = press, 1 = change, 2 = hover in, 3 = hover out, 4 = focus,
- * 5 = blur, 6 = key, 7 = submit, 8 = iframe load, 9 = iframe message,
+ * 5 = blur, 6 = key, 7 = submit, 8 = load (no payload: an image's natural size
+ *      is what the host reported with exact_intrinsic), 9 = iframe message,
  * 10 = contextmenu, 11 = dblclick, 12 = swiperight, 13 = scroll (UTF-8 scrollLeft,scrollTop),
  * 14 = navigate (UTF-8 location; navigation root only, LLP 1038 D8),
  * 15 = heightrelease, 16 = transformgeometry, 17 = transformrelease,
@@ -879,7 +863,8 @@ uint32_t exact_native_timers(ExactRuntime rt, uint32_t enabled);
  * presenter drops what it keeps by view, as a new view has none of it. */
 uint32_t exact_row_reuse(ExactRuntime rt, uint32_t on);
 /* The modes of subsequent boots: bit 0 omits layout-only boxes inside quiet collection rows (LLP 1171 D4),
- * bit 1 is retired (every boot lays out by LLP 1123's content owners). */
+ * bit 1 is retired (every boot lays out by LLP 1123's content owners), bit 2 marks person acts,
+ * bit 3 selects binary batch wire encoding, and bits 4–5 mark a cold background tool call or control press. */
 uint32_t exact_launch_modes(ExactRuntime rt, uint32_t bits);
 /* Deliver only this timer instance. A cancelled generation cannot fire a replacement. */
 uint32_t exact_fire_native_timer(ExactRuntime rt, uint32_t index, uint64_t generation, double now_ms);
@@ -896,10 +881,6 @@ uint32_t exact_frame_at(ExactRuntime rt, double now_ms, double wall_ms);
  * presented frame, in every host booted after; zero at the agent's takeover,
  * where what waits starts at at_ms. Returns the batch's length. */
 uint32_t exact_start_on_frame(ExactRuntime rt, uint32_t on, double at_ms);
-/* @ref LLP 1072 §3.5: the views prepared off screen and not yet revealed;
- * motion a commit began on them starts at the first frame after they leave
- * the list. Count 0 reveals them all. */
-void exact_unshown(ExactRuntime rt, const uint32_t *views, uint32_t count);
 /* Whether the display drives frame tasks: exact_frame turns it on; 0 when the
  * agent's clock takes over, whose advances then fire virtual frames. */
 uint32_t exact_present_frames(ExactRuntime rt, uint32_t on);
@@ -1063,12 +1044,17 @@ uint32_t exact_screen(ExactRuntime rt, float width, float height);
  * exact_segments set, then, with 32, the software keyboard's overlap with the
  * viewport (exactViewport().keyboardHeight), then, with 128, the window's
  * aspect-fit guide for the first root (LLP 1123 D16), its x, y, width and
- * height in the view's points, a zero size clearing it, then, with 64, block,
+ * height in the view's points, a zero size clearing it, then, with 256 (never
+ * with 64 or 128), a preferences word whose display mode and full screen
+ * commit with the size, without a resize where no size is given or it is the
+ * viewport's, or, "refused", not at all (LLP 1039 D7), then, with 64, block,
  * placement and owner update records as exact_host_covers kinds 4, 5, 6,
  * 7, 13 and 21, each update checked and applied as exact_host_covers does.
  * The call is exact_screen, exact_insets, exact_regions, exact_resize and a
- * keyboard's segment extents in one batch under one layout. Rects off the grid, or not finite, are refused and change
- * nothing. */
+ * keyboard's segment extents in one batch under one layout. A call the runtime
+ * refuses, such as one with rects off the grid or not finite, is "refused" and
+ * changes nothing, except that the blocks (64) or the aspect-fit guide (128)
+ * it had applied stay. */
 uint32_t exact_view(ExactRuntime rt, size_t len);
 /* @ref LLP 1078 D4: the device's posture (0 continuous, 1 folded) and the
  * viewport segments a fold makes — cols × rows rects, row-major, each

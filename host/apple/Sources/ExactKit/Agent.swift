@@ -14,6 +14,7 @@
 // there is more than one — routing, not a tenth operation.
 import Foundation
 import CoreFoundation
+import QuartzCore
 import CExact
 #if os(macOS)
 import AppKit
@@ -57,6 +58,12 @@ public final class Agent {
     }
 
     #if os(iOS) || os(tvOS)
+    /// Sessions that have already run the first-request hinge wait so hingeless devices do not re-wait.
+    nonisolated(unsafe) private static let hingeWaited = NSHashTable<AnyObject>.weakObjects()
+    #if DEBUG
+    nonisolated(unsafe) package static var testHingeWaitOverride: (available: Bool, timeout: TimeInterval)?
+    nonisolated(unsafe) package static var testHingeWaitPasses = 0
+    #endif
     // An agent-issued edit awaits its actual editor's native caret reveal.
     weak var pendingTextReveal: TextArea?
     /// The held contact on a `pan` node, recognized (LLP 1057 §10.6).
@@ -84,6 +91,10 @@ public final class Agent {
         #endif
     }
 
+    static func requestID(_ req: [String: Any]) -> UInt32? {
+        (req["id"] as? UInt32) ?? (req["id"] as? Int).flatMap { UInt32(exactly: $0) }
+    }
+
     /// Inline IDs name shaped fragments, not their paragraph owner's box.
     /// Pick a visible fragment's midpoint; a wrapped link can have an earlier
     /// fragment offscreen while a later one is reachable. `box` carries canvas
@@ -92,7 +103,7 @@ public final class Agent {
     func tapPoint(_ request: [String: Any], node: NodeView, drawn: CGRect? = nil) -> CGPoint? {
         let bounds: CGRect
         if let drawn { bounds = drawn }
-        else if let id = request["id"] as? UInt32, let run = presenter.inlineText(id) {
+        else if let id = Agent.requestID(request), let run = presenter.inlineText(id) {
             let fragments = node.inlineRects(run).filter { !$0.isEmpty }.map { box(node, region: $0) }
             #if os(iOS) || os(tvOS)
             let reach = presenter.reach(of: node)
@@ -235,7 +246,7 @@ public final class Agent {
         else { reply(["malformed": true, "error": "unreadable request: \(line)"]); return }
         if op == "quit" { exitAfterLanding(); return }
         // A slice building off main lands before the agent reads or acts
-        // (LLP 1072 T9), and the views a reveal took down are removed. Under
+        // (LLP 1072 T9), and the views a batch took down are removed. Under
         // the agent's clock both are synchronous, so this is for a carrier on
         // a run that keeps the platform's timing (`--live`).
         let boundedFrameRead = op == "perf" && req["frames"] as? Bool == true
@@ -282,9 +293,10 @@ public final class Agent {
         #endif
         // The bounded recorder must not enable legacy samplers or wait for rendering work.
         if op == "perf", req["frames"] as? Bool == true {
-            let selected = req["source"] as? String == "scroll" ? session.frameHealth.nativeHealth : session.frameHealth
+            let health = session.frameHealth
+            let selected = req["source"] as? String == "scroll" ? health.nativeSource : health
             if req["source"] as? String == "scroll", selected == nil {
-                emit(["format": FrameHealthMetrics.format, "available": false, "error": "native-scroll-unobserved", "reason": FrameHealth.developmentObserver ? "No native scroll has been observed. Reproduce a native drag on iOS/tvOS 18 or later." : "Native-scroll observation is experimental and disabled in release builds. Use a development build with iOS/tvOS 18 or later."])
+                emit(["format": FrameHealthLink.metricsFormat, "available": false, "error": "native-scroll-unobserved", "reason": FrameHealthLink.observesNativeScrolling ? "No native scroll has been observed. Reproduce a native drag on iOS/tvOS 18 or later." : "Native-scroll observation is experimental and disabled in release builds. Use a development build with iOS/tvOS 18 or later."])
                 return
             }
             let tags = tagged([:])
@@ -296,15 +308,16 @@ public final class Agent {
                 #else
                 let hertz = presenter.viewport.window?.screen?.maximumFramesPerSecond ?? 60
                 #endif
-                let reply = session.frameHealth.trackRequest(action, node: node, scroller: node.flatMap(trackedScroller),
-                    durationMs: req["durationMs"] as? Double, cursor: req["cursor"] as? String, maximumFramesPerSecond: hertz, extra: tags)
+                let reply = health.trackRequest(action, node: node, scroller: node.flatMap(trackedScroller),
+                    durationMs: req["durationMs"] as? Double, cursor: req["cursor"] as? String, maximumFramesPerSecond: hertz,
+                    now: CACurrentMediaTime(), extra: tags)
                 if let raw = reply["raw"] as? String { Agent.raw(raw) } else { emit(reply) }
                 return
             }
             if req["report"] as? Bool == true {
                 let output = Agent.out
                 asynchronous = true
-                session.frameHealth.agentReport(session: session, source: req["source"] == nil ? nil : selected, extra: tags) { data in
+                health.agentReport(session: session, source: req["source"] == nil ? nil : selected, now: CACurrentMediaTime(), extra: tags) { data in
                     defer { completed() }
                     guard Agent.out === output else { return }
                     Agent.raw(String(decoding: data, as: UTF8.self))
@@ -313,12 +326,12 @@ public final class Agent {
             }
             if req["health"] as? Bool == true || (!ExactEnv.agentFreezes && req["report"] == nil && req["capture"] == nil) {
                 if req["late"] != nil || req["live"] != nil {
-                    emit(["format": FrameHealthMetrics.format, "error": "use-bounded-frame-reader", "reason": "Use perf frames report for hitches, or the driver's perf frames live <ms> for a live window."])
-                } else { emit((selected ?? session.frameHealth).metrics(cursor: req["cursor"] as? [String: Any], extra: tags)) }
+                    emit(["format": FrameHealthLink.metricsFormat, "error": "use-bounded-frame-reader", "reason": "Use perf frames report for hitches, or the driver's perf frames live <ms> for a live window."])
+                } else { emit((selected ?? health).metrics(cursor: req["cursor"] as? [String: Any], extra: tags)) }
                 return
             }
             if let action = req["capture"] as? String {
-                emit(session.frameHealth.setAgentCapture(action, duration: req["durationMs"] as? Double ?? 60_000))
+                emit(health.setAgentCapture(action, duration: req["durationMs"] as? Double ?? 60_000))
                 return
             }
         }
@@ -348,7 +361,7 @@ public final class Agent {
         }
         // A release build counts work for `perf` from the agent's first request. No request starts a frame
         // sampler, so a `--live` or attached session's reads stay passive (LLP 1079 D3).
-        if !session.frameHealth.liveCapture, ExactEnv.agentFreezes || !ExactEnv.agentMode || op == "perf" {
+        if session.frameHealth.liveCapture != true, ExactEnv.agentFreezes || !ExactEnv.agentMode || op == "perf" {
             session.measurePerf()
         }
         // Before `world` and `prefer` arms so Rust enforces conflicts; `exact_agent` refuses release for read-only callers, so `Host::extension` runs it.
@@ -399,7 +412,7 @@ public final class Agent {
             tree = MediaLink.pictureDecorate?(self, tree) ?? tree // LLP 1042 §9.1
             #endif
             emit(session.canvases.decorate(req, tree))
-        case "layout": emit(tagged(layout(req)))
+        case "layout": emit(tagged(showingHeldMotion { layout(req) }))
         #if os(iOS) || os(tvOS)
         case "boxes": emit(tagged(boxes()))
         #else
@@ -485,6 +498,14 @@ public final class Agent {
             session.canvases.settle(now: session.now())
             emit(tagged(r))
         case "type":
+            var req = req
+            if let chord = req["key"] as? String, chord.contains("Mod") {
+                guard let resolved = KeyCodes.driverChord(chord) else {
+                    emit(tagged(["error": "key: invalid Mod chord \(chord)", "malformed": true]))
+                    return
+                }
+                req["key"] = resolved
+            }
             let r = completingInput(releaseCanvasKey(req) ?? type(req))
             session.canvases.settle(now: session.now())
             emit(tagged(r))
@@ -518,70 +539,7 @@ public final class Agent {
             let reply = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? ["error": "unreadable logs"]
             emit(session.canvases.decorate(req, reply))
         case "state":
-            // The runner's state, in its own order, then what this host
-            // observes for the session (LLP 1035.002 D2): the focus, the
-            // keyboard and the navigation — observations, never a second
-            // model, appended by text so the runner's order is kept.
-            var forward = req
-            forward.removeValue(forKey: "session")
-            let json = (try? JSONSerialization.data(withJSONObject: forward)).map { String(decoding: $0, as: UTF8.self) } ?? line
-            presenter.reportOrientationLock() // the scene's orientation now, after a turn
-            var reply = session.agent(json)
-            var nativeSections = stateSections()
-            nativeSections["frameHealthUI"] = session.frameHealth.uiReply()
-            nativeSections["observation"] = session.executionObservation()
-            for (key, value) in Agent.hostState?() ?? [:] { nativeSections[key] = value }
-            nativeSections["decorations"] = presenter.views.values.sorted { $0.id < $1.id }.compactMap { node -> [String: Any]? in
-                guard let decorations = (node.textArea as? TextArea)?.decorations else { return nil }
-                return ["id": Int(node.id), "applied": decorations.state]
-            }
-            // A Markdown editor's inline atoms, each pill's frame from its node's top left (LLP 1045.000 D9).
-            nativeSections["atoms"] = presenter.views.values.sorted { $0.id < $1.id }.flatMap { node -> [[String: Any]] in
-                guard let field = node.textArea as? TextArea, let storage = field.textStorage as NSAttributedString? else { return [] }
-                return field.atomFrames().map { range, atom, frame in
-                    let box = field.convert(frame, to: node)
-                    return ["id": Int(node.id), "kind": atom.kind, "source": (storage.string as NSString).substring(with: range), "start": range.location,
-                            "end": NSMaxRange(range), "label": atom.label, "frame": [box.minX, box.minY, box.width, box.height].map(Agent.r2)]
-                }
-            }
-            nativeSections["presence"] = presenter.presenceObservation()
-            nativeSections["observe"] = ExactLaunch.shared.report(for: session)
-            nativeSections["media"] = presenter.views.compactMap { id, view in view.video.map { ["id": id, "state": $0.state()] as [String: Any] } }
-            nativeSections["mediaSession"] = mediaSessionState() // LLP 1098 D10
-            // LLP 1035.006.000 D6: each tip, as TipKit has it, and whether it shows.
-            nativeSections["tips"] = ["linked": TipLink.installed != nil, "tips": TipLink.installed?.state(owner: presenter) ?? []] as [String: Any]
-            nativeSections["storage"] = session.appFileStorage()
-            // The runner's report of the last replacement, with what a waiting one waits for (LLP 1029.000.002 D9).
-            // This section comes after the runner's, so a reader takes it.
-            let pending = session.app.replacements.reason
-            let report = (try? JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any])?["replacement"] as? [String: Any]
-            nativeSections["replacement"] = report == nil && pending == nil ? NSNull() : (report ?? [:]).merging(["pending": pending ?? NSNull()]) { $1 }
-            var raster = session.rasters?.diagnostics ?? [:]
-            raster["encodedResolverBytes"] = session.app.resolver.encodedCacheBytes
-            raster["encodedHTTPCache"] = session.rasters?.encodedHTTPCache
-            raster["animated"] = ImageLink.animated?.diagnostics
-            nativeSections["raster"] = raster
-            #if os(macOS)
-            nativeSections["contentRegion"] = session.regions.diagnostics
-            nativeSections["readerParagraphs"] = session.text.readerParagraphs.values.map(\.diagnostics)
-            #endif
-            nativeSections = session.canvases.decorate(req, nativeSections)
-            // A session that plays fills in its output (LLP 1096 D10); under the agent none plays.
-            if !ExactEnv.agentMode, let output = Agent.encodeReply(session.sound.state) {
-                reply = reply.replacingOccurrences(of: "\"output\":\"agent\"", with: "\"output\":" + String(decoding: output, as: UTF8.self))
-            }
-            if reply.hasSuffix("}"), !reply.hasPrefix("{\"error\"") {
-                guard let sections = Agent.encodeReply(nativeSections) else {
-                    Agent.raw("{\"error\":\"unencodable reply\"}")
-                    return
-                }
-                let tail = String(decoding: sections, as: UTF8.self)
-                if tail.count > 2 {
-                    reply.removeLast()
-                    reply += (reply == "{" ? "" : ",") + tail.dropFirst()
-                }
-            }
-            Agent.raw(reply)
+            Agent.raw(stateReply(for: req, line: line))
         // `perf hatches` (LLP 1075.003.000.001 §3.3): the hatches' calls, timed, and what their code recorded.
         case "perf" where req["hatches"] as? Bool == true:
             emit(session.hatchPerf())
@@ -656,9 +614,14 @@ public final class Agent {
     /// waits for) names the remedy, as the web carrier's refusal does: the
     /// agent's clock does not wait for the platform's own timing (LLP
     /// 1086.000.000 D2; the first diaries' R2 retried until it found it).
+    /// Whether any visible scroller has an in-flight element animation or owed/pending `scrollend` completion.
+    func scrollEndInFlight() -> Bool {
+        presenter.views.values.contains { $0.hasLayoutBox && $0.scrollEnd?.pendingCompletion == true }
+    }
+
     func settling(_ r: [String: Any]) -> [String: Any] {
         // A refusal that already names it (a confirmation's) is left as it is.
-        guard let error = r["error"] as? String, !error.contains("clock settle"), nativeInFlight() else { return r }
+        guard let error = r["error"] as? String, !error.contains("clock settle"), nativeInFlight() || scrollEndInFlight() else { return r }
         var out = r
         out["error"] = "\(error); native work is still in flight (a transition, the keyboard or a scroll): `clock settle` first, then try again"
         return out
@@ -706,6 +669,71 @@ public final class Agent {
     }
 
     /// One JSON line out.
+    /// The runner's state, in its own order, with this host's observations
+    /// appended and masked against live password fields (LLP 1035.002 D2, LLP 1156.001 D6).
+    func stateReply(for req: [String: Any], line: String = "") -> String {
+        var forward = req
+        forward.removeValue(forKey: "session")
+        let json = (try? JSONSerialization.data(withJSONObject: forward)).map { String(decoding: $0, as: UTF8.self) } ?? line
+        presenter.reportOrientationLock() // the scene's orientation now, after a turn
+        var reply = session.agent(json)
+        var nativeSections = stateSections(runnerState: reply)
+        nativeSections["frameHealthUI"] = session.frameHealth.uiReply()
+        nativeSections["observation"] = session.executionObservation()
+        for (key, value) in Agent.hostState?() ?? [:] { nativeSections[key] = value }
+        nativeSections["decorations"] = presenter.views.values.sorted { $0.id < $1.id }.compactMap { node -> [String: Any]? in
+            guard let decorations = (node.textArea as? TextArea)?.decorations else { return nil }
+            return ["id": Int(node.id), "applied": decorations.state]
+        }
+        // A Markdown editor's inline atoms, each pill's frame from its node's top left (LLP 1045.000 D9).
+        nativeSections["atoms"] = presenter.views.values.sorted { $0.id < $1.id }.flatMap { node -> [[String: Any]] in
+            guard let field = node.textArea as? TextArea, let storage = field.textStorage as NSAttributedString? else { return [] }
+            return field.atomFrames().map { range, atom, frame in
+                let box = field.convert(frame, to: node)
+                return ["id": Int(node.id), "kind": atom.kind, "source": (storage.string as NSString).substring(with: range), "start": range.location,
+                        "end": NSMaxRange(range), "label": atom.label, "frame": [box.minX, box.minY, box.width, box.height].map(Agent.r2)]
+            }
+        }
+        nativeSections["presence"] = presenter.presenceObservation()
+        nativeSections["observe"] = ExactLaunch.shared.report(for: session)
+        nativeSections["media"] = presenter.views.compactMap { id, view in view.video.map { ["id": id, "state": $0.state()] as [String: Any] } }
+        nativeSections["mediaSession"] = mediaSessionState() // LLP 1098 D10
+        // LLP 1035.006.000 D6: each tip, as TipKit has it, and whether it shows.
+        nativeSections["tips"] = ["linked": TipLink.installed != nil, "tips": TipLink.installed?.state(owner: presenter) ?? []] as [String: Any]
+        nativeSections["storage"] = session.appFileStorage()
+        // The runner's report of the last replacement, with what a waiting one waits for (LLP 1029.000.002 D9).
+        // This section comes after the runner's, so a reader takes it.
+        let pending = session.app.replacements.reason
+        let report = Agent.topLevelJSONObjectField("replacement", in: reply)
+        nativeSections["replacement"] = report == nil && pending == nil ? NSNull() : (report ?? [:]).merging(["pending": pending ?? NSNull()]) { $1 }
+        var raster = session.rasters?.diagnostics ?? [:]
+        raster["encodedResolverBytes"] = session.app.resolver.encodedCacheBytes
+        raster["encodedHTTPCache"] = session.rasters?.encodedHTTPCache
+        raster["animated"] = ImageLink.animated?.diagnostics
+        nativeSections["raster"] = raster
+        #if os(macOS)
+        nativeSections["contentRegion"] = session.regions.diagnostics
+        nativeSections["readerParagraphs"] = session.text.readerParagraphs.values.map(\.diagnostics)
+        #endif
+        nativeSections = session.canvases.decorate(req, nativeSections)
+        // A session that plays fills in its output (LLP 1096 D10); under the agent none plays.
+        if !ExactEnv.agentMode, let output = Agent.encodeReply(session.sound.state) {
+            reply = reply.replacingOccurrences(of: "\"output\":\"agent\"", with: "\"output\":" + String(decoding: output, as: UTF8.self))
+        }
+        if reply.hasSuffix("}"), !reply.hasPrefix("{\"error\"") {
+            guard let sections = Agent.encodeReply(nativeSections) else {
+                return "{\"error\":\"unencodable reply\"}"
+            }
+            let rawTail = String(decoding: sections, as: UTF8.self)
+            let tail = req["reveal"] as? Bool == true ? rawTail : session.maskStateSections(rawTail)
+            if tail.count > 2 {
+                reply.removeLast()
+                reply += (reply == "{" ? "" : ",") + tail.dropFirst()
+            }
+        }
+        return reply
+    }
+
     static func raw(_ json: String) {
         out.write(Data((json + "\n").utf8))
     }
@@ -820,6 +848,8 @@ public final class Agent {
         var displayMode = session.displayModeOverride
         var (gamut, high) = (DisplayPreferences.gamut, DisplayPreferences.highDynamicRange)
         var input = DisplayPreferences.input
+        var pointerSet = false, hoverSet = false
+        var anyPointer: UInt8?, anyHover: Bool?
         var screenReader = DisplayPreferences.screenReader
         for (name, value) in media ?? [:] {
             switch (name, value) {
@@ -834,10 +864,17 @@ public final class Agent {
             case ("dynamic-range", "standard"), ("dynamic-range", "high"): high = value == "high"
             // @ref LLP 1132 D10 — the primary input, the wire's bits 5–7.
             case ("pointer", "fine"), ("pointer", "coarse"), ("pointer", "none"):
+                pointerSet = true
                 input.subtract([.coarsePointer, .noPointer])
                 input.formUnion(value == "coarse" ? .coarsePointer : value == "none" ? .noPointer : [])
             case ("hover", "hover"), ("hover", "none"):
+                hoverSet = true
                 if value == "none" { input.insert(.noHover) } else { input.remove(.noHover) }
+            // @ref LLP 1069.000 D6 — every pointer accuracy and hover capability present.
+            case ("any-pointer", _) where Preferences.parseAnyPointer(value) != nil:
+                anyPointer = Preferences.parseAnyPointer(value)
+            case ("any-hover", "hover"), ("any-hover", "none"):
+                anyHover = value == "hover"
             default:
                 let message = "prefer: \(name): \(value) is not a preference this host sets"
                 // A real preference this host does not set stays a delivery refusal.
@@ -845,6 +882,9 @@ public final class Agent {
                 return ["malformed": true, "error": message]
             }
         }
+        let anyResolved = input.applyingAnyInput(pointerSet: pointerSet, hoverSet: hoverSet, anyPointer: anyPointer, anyHover: anyHover)
+        if let message = anyResolved.error { return ["error": message] }
+        if let resolved = anyResolved.value { input = resolved }
         var facts = PageFacts.agent
         var boldText: Bool?, presented: Bool?
         #if os(iOS) && targetEnvironment(simulator)
@@ -938,6 +978,7 @@ public final class Agent {
         pageFacts["ask-siri"] = systemAskSiri ? "available" : "unavailable"
         #endif
         let keyword = { (on: Bool) in on ? "reduce" : "no-preference" }
+        let anyInput = DisplayPreferences.input.anyInputKeywords
         var reply: [String: Any] = ["media": ["prefers-reduced-motion": keyword(DisplayPreferences.reducedMotion),
                           "prefers-reduced-transparency": keyword(DisplayPreferences.reducedTransparency),
                           "prefers-contrast": DisplayPreferences.contrast,
@@ -946,7 +987,9 @@ public final class Agent {
                           "color-gamut": DisplayPreferences.gamut,
                           "dynamic-range": DisplayPreferences.highDynamicRange ? "high" : "standard",
                           "pointer": DisplayPreferences.input.contains(.noPointer) ? "none" : DisplayPreferences.input.contains(.coarsePointer) ? "coarse" : "fine",
-                          "hover": DisplayPreferences.input.contains(.noHover) ? "none" : "hover"],
+                          "hover": DisplayPreferences.input.contains(.noHover) ? "none" : "hover",
+                          "any-pointer": anyInput.pointer,
+                          "any-hover": anyInput.hover],
                 "page": pageFacts,
                 "fold": presenter.fold.env]
         if let modes { reply["mode"] = modes }
@@ -959,10 +1002,25 @@ public final class Agent {
     private func preferFold(_ fold: [String: Any]) -> [String: Any]? {
         #if os(iOS) || os(tvOS)
         // The hinge interaction reports after the view attaches, a turn or two
-        // after boot; a drive's first `prefer` can arrive before it. Give it a
-        // bounded moment on a 27.1 device so the answer is the device's.
-        let deadline = Date(timeIntervalSinceNow: 0.3)
-        while ReservedRegions.available, !presenter.hingeReported, Date() < deadline { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02)) }
+        // after boot; a drive's first `prefer` can arrive before it. Wait at
+        // most once per session so a device without a hinge does not re-wait.
+        #if DEBUG
+        let hingeAvailable = Self.testHingeWaitOverride?.available ?? ReservedRegions.available
+        let hingeTimeout = Self.testHingeWaitOverride?.timeout ?? 0.3
+        #else
+        let hingeAvailable = ReservedRegions.available
+        let hingeTimeout: TimeInterval = 0.3
+        #endif
+        if hingeAvailable, !presenter.hingeReported, !Self.hingeWaited.contains(session) {
+            Self.hingeWaited.add(session)
+            #if DEBUG
+            Self.testHingeWaitPasses += 1
+            #endif
+            let deadline = Date(timeIntervalSinceNow: hingeTimeout)
+            while !presenter.hingeReported, Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: min(0.02, hingeTimeout)))
+            }
+        }
         if presenter.hasFold { return ["error": "prefer: posture and segments: the device decides (it has a fold)"] }
         var next = session.view?.agentFold ?? presenter.fold
         #else
@@ -1027,7 +1085,7 @@ public final class Agent {
         // An input's landing on the wall's clock takes nothing (`clockStep`),
         // so a capture lets real input finish (LLP 1079.000 §7).
         let landsOnWall = req["land"] as? Bool == true && session.clock == nil && !ExactEnv.agentFreezes
-        if session.frameHealth.liveCapture, !landsOnWall {
+        if session.frameHealth.liveCapture == true, !landsOnWall {
             return ["error": "Live frame capture requires the platform clock. Stop it with perf frames capture stop before using clock, held-clock or virtual-film operations.", "code": "frame-health-clock-takeover"]
         }
         var out = clockStep(req)
@@ -1226,20 +1284,22 @@ public final class Agent {
                 // resize before its animation exists. Require an idle native turn
                 // after work finishes, including work created by that completion.
                 let nativeDeadline = Date(timeIntervalSinceNow: 2)
-                var wasBusy = nativeInFlight()
+                var wasBusy = nativeInFlight() || scrollEndInFlight()
                 while true {
                     #if !(os(iOS) || os(tvOS))
                     if !wasBusy { break }
                     #endif
                     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
-                    let busy = nativeInFlight()
+                    let busy = nativeInFlight() || scrollEndInFlight()
                     if !wasBusy && !busy { break }
                     if Date() >= nativeDeadline { return reply(landed, false, reason: "transition") }
                     wasBusy = busy
                 }
                 // A native completion can press an action, starting a request
-                // or queuing its answer's `then` during the wait above. Recheck
-                // the runner before claiming the fixed point (LLP 1012 §2).
+                // or queuing its answer's `then` during the wait above. Drain
+                // any posted route-overflow wake too so its diagnostic lands
+                // and does not mask a later throttle before rechecking (LLP 1012 §2).
+                if clockCounts().routeOverflowPending { session.apply(session.runtime.pump(now: landed)) }
                 let afterNative = max(landed, self.settle() ?? landed)
                 #if os(iOS) || os(tvOS)
                 let stillDeferred = presenter.deferredPresses.inFlight > 0
@@ -1347,10 +1407,11 @@ public final class Agent {
     }
 
     /// The two runner counts in a clock reply, from the same owner turn.
-    private func clockCounts() -> (inflight: Int, background: Int) {
-        let data = Data(session.agent("{\"op\":\"clockCounts\"}").utf8)
+    private func clockCounts(forData: Bool = false) -> (inflight: Int, background: Int, answerTimerDue: Bool, routeOverflowPending: Bool) {
+        let data = Data(session.agent("{\"op\":\"clockCounts\",\"data\":\(forData)}").utf8)
         let counts = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return (counts?["inflight"] as? Int ?? 0, counts?["background"] as? Int ?? 0)
+        return (counts?["inflight"] as? Int ?? 0, counts?["background"] as? Int ?? 0,
+                counts?["answerTimerDue"] as? Bool ?? false, counts?["routeOverflowPending"] as? Bool ?? false)
     }
 
     /// Whether the launch left work for a later main-queue turn.
@@ -1375,6 +1436,11 @@ public final class Agent {
 
     /// How many requests the runner and the presenter's pictures have in flight.
     func pendingCount() -> Int { clockCounts().inflight + pendingPictures }
+
+    func pendingData() -> (requests: Bool, answerTimerDue: Bool) {
+        let counts = clockCounts(forData: true)
+        return (counts.inflight + pendingPictures > 0, counts.answerTimerDue)
+    }
 
     private var pendingPictures: Int {
         #if os(iOS) || os(tvOS)
@@ -1401,16 +1467,18 @@ public final class Agent {
     /// own pump is a main-queue block, and this runs inside one — so the
     /// queue is drained here directly, the run loop turning in between for
     /// the executor's thread to make progress. `orAfter`: false as soon as a
-    /// hatch `after` is set, which the reply may be waiting on.
+    /// hatch `after` is set, which the reply may be waiting on. During
+    /// `clock data` a due answer timer can unblock a request.
     @discardableResult
-    func waitForReplies(until deadline: Date, orAfter: Bool = false) -> Bool {
-        while pendingCount() > 0 {
+    func waitForReplies(until deadline: Date, orAfter: Bool = false, orAnswerTimer: Bool = false) -> Bool {
+        while true {
+            let counts = clockCounts(forData: orAnswerTimer)
+            if counts.answerTimerDue || counts.inflight + pendingPictures == 0 { return true }
             if orAfter && session.natives.hatchNextAfter != nil { return false }
             if Date() >= deadline { return false }
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
             session.apply(session.runtime.pump(now: session.now()))
         }
-        return true
     }
 }
 

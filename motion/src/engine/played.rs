@@ -31,6 +31,9 @@ pub struct TransitionEnds {
     pub to: Value,
     /// Clock time it starts moving, seconds.
     pub start: f64,
+    /// Clock time it ends, seconds: a spring's settle time on the sample grid
+    /// after `start`.
+    pub end: f64,
     /// Whether it waits for the frame that starts it (LLP 1003.001 D1).
     pub waits: bool,
 }
@@ -103,14 +106,16 @@ impl Engine {
     }
 
     /// The transition running or played on `property` of `node` without its
-    /// curve (a spring's frames are not made): its ends, when it starts
-    /// moving, and whether it waits for the frame that starts it.
+    /// curve (a spring's frames are not made): its ends, when it starts and
+    /// stops moving, and whether it waits for the frame that starts it.
     pub fn transition_ends(&self, node: u64, property: Property) -> Option<TransitionEnds> {
         let running = self.slots.get(&(node, property))?.running()?;
+        let now = self.sample_time();
         Some(TransitionEnds {
             from: running.from,
             to: running.to,
-            start: running.start_at(self.sample_time()),
+            start: running.start_at(now),
+            end: running.end_at(now),
             waits: running.pending.is_some(),
         })
     }
@@ -153,6 +158,10 @@ impl Engine {
             Property::D => self.paths.get(&node).is_some_and(|t| t.target != t.end),
             Property::Filter => self.filters.get(&node).is_some_and(|t| t.target != t.end),
             Property::ClipPath => self.clips.get(&node).is_some_and(|t| t.target != t.end),
+            Property::Transform => self
+                .transforms
+                .get(&node)
+                .is_some_and(|t| t.target != t.end),
             _ => false,
         };
         if diverged {

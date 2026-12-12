@@ -63,22 +63,16 @@ impl<D: DataSource> Runner<D> {
         let sub = self.substitute(&row);
         match (waits, answer) {
             (Waits::Permission, HoldAnswer::Choice(c)) => {
-                let chosen = self.permission_named(&row, &name)["choices"][c.as_str()].is_object();
-                // The access the request asked (`asks`, LLP 1133.018 D13 item 3).
-                let asked = self.asked_line(&row);
-                match c.as_str() {
-                    "allow" => {
-                        self.set_permission_asked(&name, "granted", "allow", asked.as_deref())
-                    }
-                    "deny" => self.set_permission(&name, "denied"),
-                    // A grant of less than all (`limited`, LLP 1133.019 D11 item 3).
-                    choice if chosen => {
-                        self.set_permission_asked(&name, "granted", choice, asked.as_deref())
-                    }
-                    // The dialog dismissed: the state stays, this request fails.
-                    _ => {
-                        let code = self.permission_named(&row, &name)["denied"].clone();
-                        self.release(token, json!({ "error": code }))
+                if !self.apply_permission_choice(&row, &name, c) {
+                    // The dialog dismissed: the state stays, every waiter on this ticket fails.
+                    let tokens: Vec<(u64, String, String)> = (self.extensions.held.iter())
+                        .filter(|h| h.hold == hold)
+                        .map(|h| (h.token, h.source.clone(), h.permission.clone()))
+                        .collect();
+                    for (token, source, permission) in tokens {
+                        let row = self.module_row(&source);
+                        let code = self.permission_named(&row, &permission)["denied"].clone();
+                        self.release(token, json!({ "error": code }));
                     }
                 }
             }

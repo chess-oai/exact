@@ -22,12 +22,14 @@ fn reading_stage(reading: Reading) -> Progress {
     }
 }
 
+type SettledDrops = (Vec<(usize, u32, usize, bool)>, Vec<String>);
+
 /// What `settle` hands over, by place and drop number, with how many files
 /// each carries and whether a check kept them.
 fn settled(
     drops: &mut [Progress],
     check: &mut dyn FnMut(Vec<PathBuf>) -> Answer<Checked>,
-) -> (Vec<(usize, u32, usize, bool)>, Vec<String>) {
+) -> SettledDrops {
     let lines = std::cell::RefCell::new(Vec::new());
     let landings = settle(drops.iter_mut(), true, check, &|line| {
         lines.borrow_mut().push(line)

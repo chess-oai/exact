@@ -365,9 +365,13 @@ impl super::Painter {
     }
 
     /// `node`'s label in its field's box `rect`, where it has one: resting
-    /// while `empty` and not `focused`, else floated. Whether it has one.
+    /// while `empty` and not `focused`, else floated. A resting `textarea`
+    /// placeholder wraps within the inner content width from the top inset;
+    /// single-line fields keep a vertically centred resting line. Whether it
+    /// has one.
     pub(super) fn field_label(
         &mut self,
+        walk: &super::Walk<'_, '_>,
         node: &NodeRef<'_>,
         rect: Rect4,
         focused: bool,
@@ -382,21 +386,39 @@ impl super::Painter {
         let dark = self.dark;
         let (now, still) = (self.numerals.now, self.numerals.still);
         let up = self.labels.float(node.id, focused || !empty, now, still);
+        let multiline = node.props.str(PropId::SemanticTag) == Some("textarea");
+        let (x, y, w, h) = rect;
+        // `textarea` chrome stays at `Medium` (`kernel/src/layout/fields.rs`).
+        let s = if multiline {
+            1.0
+        } else {
+            exact_kernel::control::size_scale(node.style.control_size)
+        };
+        let pad = inset() * s;
+        let inner_w = (w - 2.0 * pad).max(0.0);
         let mut style = node.computed_style(StyleMask::INHERITED);
         let size = style.font_size;
         style.font_size = size + (size * 0.75 - size) * up;
+        let wrap = multiline && up == 0.0;
+        if wrap && !style.white_space.model().preserves() {
+            style.white_space = exact_kernel::WhiteSpace::PreWrap;
+        }
         let paragraph = self
             .text
             .borrow_mut()
-            .paragraph(&super::text_spec(&style, text), None);
-        let (x, y, w, h) = rect;
-        let s = exact_kernel::control::size_scale(node.style.control_size);
-        let pad = inset() * s;
-        let rest = y + (h - paragraph.height) / 2.0;
+            .paragraph(&super::text_spec(&style, text), wrap.then_some(inner_w));
+        let rest = if multiline {
+            y + pad
+        } else {
+            y + (h - paragraph.height) / 2.0
+        };
         let floated = y + label_top() * s + (label_line() * s - paragraph.height) / 2.0;
         let oy = rest + (floated - rest) * up;
         let rtl = style.direction == Direction::Rtl;
-        let ox = if rtl {
+        // A wrapped paragraph aligns its own lines within `inner_w`.
+        let ox = if wrap {
+            x + pad
+        } else if rtl {
             x + w - pad - paragraph.width
         } else {
             x + pad
@@ -413,27 +435,59 @@ impl super::Painter {
         };
         let painted = FieldText::painted(&paragraph, (ox, oy), ts);
         self.row_field_text(node.id, Part::Label, painted);
-        self.backend
-            .push_clip(&Shape::rect((x + pad, y, (w - 2.0 * pad).max(0.0), h)), ts);
-        self.backend.text(
-            &mut self.text.borrow_mut(),
-            &paragraph,
-            &[crate::text::RunPaint {
-                color: ink,
-                source: node.id,
-            }],
-            (ox, oy),
-            ts,
-        );
-        self.backend.pop_clip();
+        let clip = (x + pad, y, inner_w, h);
+        let palette = [crate::text::RunPaint {
+            color: ink,
+            source: node.id,
+        }];
+        if empty
+            && super::text_decoration::has_propagated_decoration(
+                walk.scene.kernel,
+                node,
+                Some(walk.scene.presented),
+            )
+        {
+            let shadows = [exact_kernel::style::TextShadow::default()];
+            let text_ink = self.capture_field_ink(
+                walk.scene.kernel,
+                &paragraph,
+                &palette,
+                &shadows,
+                &[],
+                true,
+                walk.reveal,
+                Some(walk.scene.presented),
+                walk.frame_dark,
+            );
+            self.paint_text_ink(
+                &paragraph,
+                &text_ink,
+                (ox, oy),
+                ts,
+                None,
+                Some((clip, clip)),
+            );
+        } else {
+            self.backend.push_clip(&Shape::rect(clip), ts);
+            self.backend.text(
+                &mut self.text.borrow_mut(),
+                &paragraph,
+                &palette,
+                (ox, oy),
+                ts,
+            );
+            self.backend.pop_clip();
+        }
         true
     }
 
     /// A field that shows `text` and opens something when pressed: its
     /// container, its label, the text on its middle line (or under the
     /// label) and its trailing `icon`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn filled_value(
         &mut self,
+        walk: &super::Walk<'_, '_>,
         node: &NodeRef<'_>,
         rect: Rect4,
         focused: bool,
@@ -477,7 +531,7 @@ impl super::Painter {
             true => (x + size + icon_inset, y, w - size - icon_inset, h),
             false => (x, y, w - size - icon_inset, h),
         };
-        let labelled = self.field_label(node, beside, focused, text.is_empty(), ts);
+        let labelled = self.field_label(walk, node, beside, focused, text.is_empty(), ts);
         let paragraph = self
             .text
             .borrow_mut()

@@ -104,25 +104,26 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn snapshot_sockets(&mut self) {
         let (mut snapshot, mut messages, mut open, mut closed) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for p in &mut self.pending {
+        let reader = self.socket_reader.buffered.as_ref();
+        let batches = &self.sockets;
+        self.pending.for_each_socket_mut(|p| {
             let (Target::Resource(i), Some(socket)) =
                 (p.target, p.stream.as_mut().and_then(|s| s.socket.as_mut()))
             else {
-                continue;
+                return;
             };
             if socket.ready_state == 3 && socket.listen.is_none() {
                 closed.push(i);
             } else if socket.ready_state == 1 {
-                let reader = self.socket_reader.buffered.as_ref();
                 if let Some(buf) = reader.and_then(|r| r(p.ticket)) {
                     socket.buffered = buf.bytes;
                     socket.buffered_messages = buf.messages;
                 }
-                let held_bytes: u64 = (self.sockets.iter().flat_map(|b| &b.ops))
+                let held_bytes: u64 = (batches.iter().flat_map(|b| &b.ops))
                     .filter(|(t, ..)| *t == p.ticket)
                     .map(|(.., op)| op.size() as u64)
                     .sum();
-                let held_msgs = (self.sockets.iter().flat_map(|b| &b.ops))
+                let held_msgs = (batches.iter().flat_map(|b| &b.ops))
                     .filter(|(t, _, op)| *t == p.ticket && op.is_data_frame())
                     .count()
                     .min(u32::MAX as usize) as u32;
@@ -130,7 +131,7 @@ impl<D: DataSource> Runner<D> {
                 messages.push((i, socket.buffered_messages.saturating_add(held_msgs)));
                 open.push((i, p.ticket));
             }
-        }
+        });
         self.store.set_socket_buffered(snapshot);
         self.store.set_socket_buffered_messages(messages);
         self.store.set_socket_open(open);
@@ -175,7 +176,7 @@ impl<D: DataSource> Runner<D> {
             _ => crate::SocketCall::None,
         };
         self.store.set_socket_call(call);
-        let parsed = self.with_source_store(p.call, |r| {
+        let parsed = self.source_turn(p.call, &p.source, |r| {
             r.data.parse_fetch_for(
                 p.target,
                 p.fetch,
@@ -243,11 +244,10 @@ impl<D: DataSource> Runner<D> {
     ) -> Result<Vec<(u64, String, SocketOp)>, String> {
         let mut ops = Vec::with_capacity(staged.len());
         for (i, op) in staged {
-            let open = self.pending.iter().find(|p| {
-                p.target == Target::Resource(*i)
-                    && p.stream
-                        .and_then(|s| s.socket)
-                        .is_some_and(|s| s.ready_state == 1)
+            let open = self.pending.for_target(Target::Resource(*i)).find(|p| {
+                p.stream
+                    .and_then(|s| s.socket)
+                    .is_some_and(|s| s.ready_state == 1)
             });
             let Some(p) = open else {
                 return Err("InvalidStateError: the socket is not open".into());
@@ -264,6 +264,14 @@ impl<D: DataSource> Runner<D> {
     /// socket that is not open are refused while healthy sockets still go.
     pub(super) fn stage_answer(&mut self, target: Target) {
         let staged = self.store.take_answer_sockets();
+        self.stage_answer_ops(target, staged);
+    }
+
+    pub(super) fn stage_answer_ops(
+        &mut self,
+        target: Target,
+        staged: Vec<(usize, crate::SocketOp)>,
+    ) {
         if staged.is_empty() {
             return;
         }
@@ -286,7 +294,7 @@ impl<D: DataSource> Runner<D> {
         kind: crate::FailureKind,
         why: String,
     ) {
-        let Some(p) = self.pending.iter_mut().find(|p| p.ticket == ticket) else {
+        let Some(p) = self.pending.get_mut(ticket) else {
             return;
         };
         let Some(socket) = p
@@ -318,12 +326,11 @@ impl<D: DataSource> Runner<D> {
         let tickets: Vec<u64> = resources
             .into_iter()
             .filter_map(|i| {
-                self.pending.iter().find_map(|p| {
-                    (p.target == Target::Resource(i)
-                        && p.stream
-                            .and_then(|s| s.socket)
-                            .is_some_and(|s| s.ready_state == 1 && s.listen.is_none()))
-                    .then_some(p.ticket)
+                self.pending.for_target(Target::Resource(i)).find_map(|p| {
+                    p.stream
+                        .and_then(|s| s.socket)
+                        .is_some_and(|s| s.ready_state == 1 && s.listen.is_none())
+                        .then_some(p.ticket)
                 })
             })
             .collect();
@@ -338,8 +345,7 @@ impl<D: DataSource> Runner<D> {
         for &(ticket, ..) in &self.failed_sockets {
             if let Some(socket) = self
                 .pending
-                .iter_mut()
-                .find(|p| p.ticket == ticket)
+                .get_mut(ticket)
                 .and_then(|p| p.stream.as_mut()?.socket.as_mut())
             {
                 if socket.ready_state == 1 {
@@ -492,8 +498,7 @@ impl<D: DataSource> Runner<D> {
         for (ticket, sent, buffered) in result.sent {
             let socket = self
                 .pending
-                .iter_mut()
-                .find(|p| p.ticket == ticket)
+                .get_mut(ticket)
                 .and_then(|p| p.stream.as_mut()?.socket.as_mut());
             if let Some(socket) = socket {
                 socket.sent += sent;
@@ -509,8 +514,7 @@ impl<D: DataSource> Runner<D> {
             if has_data {
                 if let Some(socket) = self
                     .pending
-                    .iter_mut()
-                    .find(|p| p.ticket == ticket)
+                    .get_mut(ticket)
                     .and_then(|p| p.stream.as_mut()?.socket.as_mut())
                 {
                     if socket.ready_state == 1 && socket.listen.is_none() {

@@ -1,8 +1,10 @@
 use super::*;
 
 impl<D: DataSource> Host<D> {
-    /// Fulfill each reply as its own transaction, then present one batch
-    /// (LLP 1162 D3). A returned error ends fulfillment; prior transactions stand.
+    /// Fulfill ready replies (coalescing consecutive keyed resource family
+    /// answers into one commit, and keeping plain replies per-transaction per
+    /// LLP 1162 D3), then present one batch. A returned error ends fulfillment;
+    /// prior transactions stand.
     pub fn fulfill_all(
         &mut self,
         outcomes: impl IntoIterator<Item = crate::executor::pump::Completion>,
@@ -14,7 +16,7 @@ impl<D: DataSource> Host<D> {
 
     pub(crate) fn fulfill_ready(
         &mut self,
-        mut next: impl FnMut(&mut Runner<D>) -> Option<crate::executor::pump::Completion>,
+        next: impl FnMut(&mut Runner<D>) -> Option<crate::executor::pump::Completion>,
         now_ms: f64,
     ) -> String {
         self.now_ms = now_ms.max(self.now_ms);
@@ -40,22 +42,20 @@ impl<D: DataSource> Host<D> {
                 receipt,
             })
             .collect();
-        while let Some((ticket, outcome, timing)) = next(&mut self.runner) {
-            let preload = self.preloads.as_ref().and_then(|p| p.fulfilled(ticket));
-            match self.runner.fulfill_measured(ticket, outcome, timing) {
-                Ok(Some(receipt)) => {
-                    self.preload_content.extend(preload);
-                    receipts.push(Timed {
-                        at_ms: self.now_ms,
-                        receipt,
-                    });
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    error = Some(format!("{e:?}"));
-                    break;
-                }
+        let fulfilled = self.runner.fulfill_batch(next, |_| false);
+        if let Some(preloads) = self.preloads.as_ref() {
+            for ticket in fulfilled.committed_tickets {
+                self.preload_content.extend(preloads.fulfilled(ticket));
             }
+        }
+        for receipt in fulfilled.receipts {
+            receipts.push(Timed {
+                at_ms: self.now_ms,
+                receipt,
+            });
+        }
+        if let Some(e) = fulfilled.error {
+            error = Some(format!("{e:?}"));
         }
         // Lay out only what the commits move: blocks and covers, which move the tree too, lay out as they arrive
         self.in_inert_entry(|host| host.commit_into(&receipts, error.or(intersect_error), batch))

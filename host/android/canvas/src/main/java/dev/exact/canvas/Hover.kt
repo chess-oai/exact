@@ -43,16 +43,21 @@ internal class Hover(private val view: ExactView) {
         if (o != null) o.hover(x, y, pen, left, at) else { Native.hover(x, y, pen, left, at); view.pump() }
     }
 
+    /** Called when [show] updates the pointer icon so separate panes ([Surfaces], [Bars]) match it. */
+    var panes: ((PointerIcon?) -> Unit)? = null
+
     /** The pointer icon exact2 names after a turn ([Native.pointerIcon]), on the main thread: none for -1, so the
      * platform's own shows, [PointerIcon.TYPE_NULL] for [HIDE], or the view's own icon kept for [UNCHANGED]. */
     fun show(type: Int) {
         if (type == UNCHANGED) return
-        view.pointerIcon = when {
+        val icon = when {
             type == -1 -> null
             type == HIDE -> PointerIcon.getSystemIcon(view.context, PointerIcon.TYPE_NULL)
             type > 0 -> PointerIcon.getSystemIcon(view.context, type)
             else -> throw IllegalStateException("pointer icon type $type")
         }
+        view.pointerIcon = icon
+        panes?.invoke(icon)
     }
 
     companion object {
@@ -70,6 +75,32 @@ internal class Hover(private val view: ExactView) {
             MotionEvent.TOOL_TYPE_MOUSE -> MOUSE
             MotionEvent.TOOL_TYPE_STYLUS, MotionEvent.TOOL_TYPE_ERASER -> PEN
             else -> if (e.touchpad(0)) MOUSE else NONE
+        }
+
+        /** Deliver a mouse's, touchpad's or pen's hover [e] in a [Pane]'s own pixels to [tell]. Returns true when [e]
+         * is a mouse or pen hover so the pane's parent tracks it as hovered and sends exit when the pointer leaves. */
+        fun pane(e: MotionEvent, tell: (Float, Float, Boolean, Boolean, Long) -> Unit): Boolean {
+            val kind = pointer(e)
+            if (kind == NONE || !e.isHover) return false
+            val pen = kind == PEN
+            val at = e.sampleNanos(e.historySize)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> tell(e.x, e.y, pen, false, at)
+                MotionEvent.ACTION_HOVER_EXIT -> if (pen || e.buttonState == 0) tell(e.x, e.y, pen, true, at)
+            }
+            return true
+        }
+
+        fun surface(serial: Int, x: Float, y: Float, pen: Boolean, left: Boolean, at: Long) {
+            val o = Exact.owner
+            if (o != null) o.surfaceHover(serial, x, y, pen, left, at)
+            else { Native.surfaceHover(serial, x, y, pen, left, at); Exact.mainThreadTurned() }
+        }
+
+        fun bar(which: Int, x: Float, y: Float, pen: Boolean, left: Boolean, at: Long) {
+            val o = Exact.owner
+            if (o != null) o.barHover(which, x, y, pen, left, at)
+            else { Native.barHover(which, x, y, pen, left, at); Exact.mainThreadTurned() }
         }
     }
 }

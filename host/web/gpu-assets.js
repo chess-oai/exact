@@ -35,9 +35,10 @@ function assets(entry) {
   const module = getModule(), id = entry.id;
   if (!id || !module) return;
   const {requests: names, retired} = JSON.parse(module.gpu_assets(id));
-  cancelAssets(entry, new Set(retired));
-  for (const name of names) {
-    if ([...assetFlights].some(f => f.entry === entry && f.name === name && !f.cancelled)) continue;
+  if (retired.length) cancelAssets(entry, new Set(retired));
+  const pending = new Set(names);
+  for (const flight of assetFlights) if (flight.entry === entry && !flight.cancelled) pending.delete(flight.name);
+  for (const name of pending) {
     const flight = {entry, name, controller:new AbortController(), cancelled:false};
     assetFlights.add(flight);
     flight.promise = new Promise(resolve => { flight.resolve = resolve; });

@@ -17,7 +17,7 @@ extension UIView {
     /// The canvas child this view is placed under, when the surface places
     /// one above it, and the node whose coordinates map through it.
     private var placedOwner: (owner: NodeView, placed: NodeView)? {
-        guard NodeView.placedViews.count > 0,
+        guard NodeView.hasPlacedViews,
               let owner = sequence(first: superview, next: { $0?.superview }).lazy.compactMap({ $0 as? NodeView }).first,
               let placed = owner.placedAncestor else { return nil }
         return (owner, placed)

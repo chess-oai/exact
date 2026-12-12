@@ -36,8 +36,8 @@ static NSArray *imageColumns(void) {
 
 /// The classes only a name can tell (LLP 1035.003: development tools alone name them), nil where this runtime has none
 static Class gBackdropClass, gPortalClass;
-/// Exact's own text layers: a paragraph's ink, and a single-ink paragraph's coverage mask with a tint (LLP 1100)
-static Class gExactInk, gExactCoverage;
+/// Exact's own text layer: a paragraph's ink, one colour's or several's
+static Class gExactInk;
 
 static double rounded(double v, double unit) { return round(v / unit) * unit; }
 
@@ -59,6 +59,26 @@ static NSString *kindOf(id contents) {
   return type ? (__bridge_transfer NSString *)type : name;
 }
 
+/// The native store's diagnostic description can report its format after "(buffer [w h] "
+static NSString *backingStoreFormat(id contents) {
+  NSString *description = [contents description];
+  NSRange buffer = [description rangeOfString:@"(buffer ["];
+  if (buffer.location == NSNotFound) return nil;
+  NSRange size = [description rangeOfString:@"] " options:0
+                                      range:NSMakeRange(NSMaxRange(buffer), description.length - NSMaxRange(buffer))];
+  if (size.location == NSNotFound) return nil;
+  NSRange end = [description rangeOfString:@")" options:0
+                                     range:NSMakeRange(NSMaxRange(size), description.length - NSMaxRange(size))];
+  if (end.location == NSNotFound || end.location == NSMaxRange(size)) return nil;
+  return [description substringWithRange:NSMakeRange(NSMaxRange(size), end.location - NSMaxRange(size))];
+}
+
+typedef NS_ENUM(NSInteger, InventoryMode) {
+  InventorySettling,
+  InventoryAtRest,
+  InventoryMoving,
+};
+
 @interface FeelWalk : NSObject {
 @public
   CALayer *root;
@@ -66,7 +86,7 @@ static NSString *kindOf(id contents) {
   CGRect viewport;
   NSInteger visited, mounted, layers, animating, held;
   double bounds;
-  BOOL settling;  // a read the settle rule compares, which reads a held layer at its model values (`walk`)
+  InventoryMode mode;
   NSInteger kinds[kKindCount];
   NSInteger features[kFeatureCount];
   double featurePixels[kFeatureCount];
@@ -75,7 +95,7 @@ static NSString *kindOf(id contents) {
   NSMutableArray *images, *surfaces;
   NSMutableDictionary<NSValue *, NSNumber *> *sources;  // a source's address → its ordinal
   NSMutableDictionary<NSNumber *, NSNumber *> *imageBytes;  // an image source's ordinal → its largest decoded footprint
-  NSMutableDictionary *drawn, *unknownKinds, *preferred, *toneMap, *contentsHeadroom, *contentsTags, *colorTags, *colorSpaces;
+  NSMutableDictionary *drawn, *unknownKinds, *backingStoreFormats, *preferred, *toneMap, *contentsHeadroom, *contentsTags, *colorTags, *colorSpaces;
   double surfaceBytes;
   NSInteger unknown;
 }
@@ -162,7 +182,15 @@ static void recordContents(FeelWalk *w, CALayer *layer, CGRect rect) {
     [w->surfaces addObject:@[@(IOSurfaceGetWidth(surface)), @(IOSurfaceGetHeight(surface)), @(fourcc), @(alloc), @(source)]];
   } else {
     sourceOrdinal(w, (__bridge const void *)contents, &first);
-    if (first) { w->unknown++; bump(w->unknownKinds, kindOf(contents)); }
+    if (first) {
+      w->unknown++;
+      NSString *kind = kindOf(contents);
+      bump(w->unknownKinds, kind);
+      if (w->mode == InventoryAtRest && [kind isEqualToString:@"CABackingStore"]) {
+        NSString *format = backingStoreFormat(contents);
+        if (format) bump(w->backingStoreFormats, format);
+      }
+    }
     bump(w->drawn, layer.contentsFormat ?: @"unknown");
   }
 }
@@ -192,7 +220,6 @@ static BOOL blends(id filter) { return filter && !([filter isKindOfClass:NSStrin
 static BOOL drawsText(CALayer *layer, UIView *view, BOOL inTextView) {
   if ([layer isKindOfClass:CATextLayer.class] || [view isKindOfClass:UILabel.class]) return YES;
   if (gExactInk && [layer isKindOfClass:gExactInk]) return layer.contents != nil;
-  if (gExactCoverage && [view isKindOfClass:gExactCoverage]) return YES;
   return inTextView && layer.contents != nil;
 }
 
@@ -209,7 +236,7 @@ static void walk(FeelWalk *w, CALayer *layer, CGRect clip, float opacity, BOOL i
   for (NSString *key in layer.animationKeys) if (isfinite([layer animationForKey:key].duration)) { finite = YES; break; }
   BOOL heldOnly = layer.animationKeys.count && !finite;
   // Asking for the presentation layer is what wakes the app, so a held layer's is not asked for while settling
-  CALayer *read = finite || (heldOnly && !w->settling) ? layer.presentationLayer ?: layer : layer;
+  CALayer *read = finite || (heldOnly && w->mode != InventorySettling) ? layer.presentationLayer ?: layer : layer;
   if (finite) w->animating++;
   else if (heldOnly) w->held++;
   float shown = opacity * read.opacity;
@@ -266,17 +293,18 @@ static void walk(FeelWalk *w, CALayer *layer, CGRect clip, float opacity, BOOL i
 
 static NSArray *tally(NSInteger count, double pixels) { return @[@(count), @(round(pixels))]; }
 
-/// The inventory of `window`: its structural fields only, so two of the same tree are equal. `settling` reads a layer
-/// held by animations of infinite duration at its model values, for the settle rule's comparison (`walk`).
-static NSMutableDictionary *inventory(UIWindow *window, BOOL settling) {
+/// Settlement compares structural fields and reads layers held by infinite animations at their model values.
+/// The final reading at rest also reports backing-store formats.
+static NSMutableDictionary *inventory(UIWindow *window, InventoryMode mode) {
   FeelWalk *w = [FeelWalk new];
-  w->settling = settling;
+  w->mode = mode;
   w->root = window.layer;
   w->scale = window.traitCollection.displayScale;
   w->viewport = window.bounds;
   w->images = [NSMutableArray array]; w->surfaces = [NSMutableArray array];
   w->sources = [NSMutableDictionary dictionary]; w->imageBytes = [NSMutableDictionary dictionary];
   w->drawn = [NSMutableDictionary dictionary]; w->unknownKinds = [NSMutableDictionary dictionary]; w->preferred = [NSMutableDictionary dictionary];
+  w->backingStoreFormats = [NSMutableDictionary dictionary];
   w->toneMap = [NSMutableDictionary dictionary]; w->contentsHeadroom = [NSMutableDictionary dictionary];
   w->contentsTags = [NSMutableDictionary dictionary]; w->colorTags = [NSMutableDictionary dictionary];
   w->colorSpaces = [NSMutableDictionary dictionary];
@@ -297,7 +325,8 @@ static NSMutableDictionary *inventory(UIWindow *window, BOOL settling) {
     @"storage": @{@"images": w->images, @"imageColumns": imageColumns(), @"surfaces": w->surfaces,
                   @"surfaceColumns": @[@"pixelsWide", @"pixelsHigh", @"format", @"allocSize", @"source"],
                   @"drawn": w->drawn, @"bytes": @{@"surfaces": @(w->surfaceBytes), @"imageEstimate": @(imageBytes)},
-                  @"unknown": @(w->unknown), @"unknownKinds": w->unknownKinds, @"sources": @(w->sources.count)},
+                  @"unknown": @(w->unknown), @"unknownKinds": w->unknownKinds, @"backingStoreFormats": w->backingStoreFormats,
+                  @"sources": @(w->sources.count)},
     @"range": @{@"preferredDynamicRange": w->preferred, @"toneMapMode": w->toneMap, @"contentsHeadroom": w->contentsHeadroom,
                 @"contentsTags": w->contentsTags, @"colorTags": w->colorTags, @"colorSpaces": w->colorSpaces},
   } mutableCopy];
@@ -366,13 +395,13 @@ static void settle(NSDictionary *request, NSDictionary *previous, uint64_t wakes
       BOOL idle = FeelWakes() - wakes == 1;
       NSInteger pending = pendingWork(), seen = MAX(most, pending);
       UIWindow *window = appWindow();
-      NSMutableDictionary *compared = window ? inventory(window, YES) : [NSMutableDictionary dictionary];
+      NSMutableDictionary *compared = window ? inventory(window, InventorySettling) : [NSMutableDictionary dictionary];
       uint64_t now = FeelWakes();
       BOOL same = previous && [previous isEqualToDictionary:compared];
       if ((same && idle && pending <= 0) || CACurrentMediaTime() > deadline) {
         // The read written is of what shows: a held layer at its presentation values
         double t0 = CACurrentMediaTime();
-        NSMutableDictionary *inv = window ? inventory(window, NO) : compared;
+        NSMutableDictionary *inv = window ? inventory(window, InventoryAtRest) : compared;
         double ms = (CACurrentMediaTime() - t0) * 1000;
         UIScrollView *s = window ? scrollerAt(window, request[@"at"]) : nil;
         inv[@"k"] = @"inventory"; inv[@"why"] = @"rest"; inv[@"t"] = @(t0); inv[@"ms"] = @(rounded(ms, 0.001));
@@ -626,7 +655,7 @@ static void phase(UIUpdateInfo *info, NSString *name) {
   UIWindow *window = appWindow();
   if (!window) return;
   double t0 = CACurrentMediaTime();
-  NSMutableDictionary *inv = inventory(window, NO);
+  NSMutableDictionary *inv = inventory(window, InventoryMoving);
   inv[@"k"] = @"inventory"; inv[@"why"] = @"moving"; inv[@"phase"] = name; inv[@"update"] = @(gUpdates);
   inv[@"t"] = @(t0); inv[@"modelTime"] = @(info.modelTime); inv[@"ms"] = @(rounded((CACurrentMediaTime() - t0) * 1000, 0.001));
   FeelEmit(FeelJSON(inv));
@@ -720,7 +749,6 @@ BOOL FeelRenderStart(NSString *mode) {
   gBackdropClass = NSClassFromString(@"CABackdropLayer");
   gPortalClass = NSClassFromString(@"CAPortalLayer");
   gExactInk = NSClassFromString(@"ExactKit.InkLayer");
-  gExactCoverage = NSClassFromString(@"ExactKit.CoverageImageView");
   Class pending = NSClassFromString(@"FeelPendingWork");
   gPendingClass = [pending respondsToSelector:@selector(pending)] ? pending : nil;
   if ([mode isEqualToString:@"churn"]) {

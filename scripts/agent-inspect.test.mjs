@@ -2,7 +2,7 @@
 // reads by name, down a dotted path, as `expect state` does, even where a view carries the name; a plain view's is the record.
 import { test, expect } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { render, renderTrace, renderFrameHealthReport, renderFrameHealthMetrics, perfOp, readTrack, renderPerf, stateOp, tapRefusal, nextCommitTasks, settleBound, planLocators, perfDelta, pidTrace, scaledScreenshot, readBox, NO_FINITE_RECT, worldTells, lookPicture } from './agent-inspect.mjs';
+import { render, renderTrace, renderFrameHealthReport, renderFrameHealthMetrics, perfOp, readTrack, renderPerf, stateOp, tapRefusal, nextCommitTasks, answerTimerNote, settleBound, planLocators, perfDelta, pidTrace, scaledScreenshot, readBox, NO_FINITE_RECT, worldTells, lookPicture } from './agent-inspect.mjs';
 import { layoutExpectation } from './agent-test.mjs';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -761,10 +761,15 @@ test('a covered target\'s refusal names the tasks waiting on the clock', async (
 
 // A task due a commit later (an `after(1, …)` an answer armed, euxy FRICTION 7) is what `clock settle` runs and
 // `clock data` names; one due later, one spent and one past are not.
-test('the tasks due a commit later are those within 1 ms of the clock', async () => {
-  const session = { state: async () => ({ tasks: { importLink: 1001, later: 1002, spent: null, past: 999, now: 1000, adopt: 1000.5 } }) };
-  expect(await nextCommitTasks(session, 1000)).toEqual([['adopt', 1000.5], ['importLink', 1001]]);
-  expect(await nextCommitTasks(session, 2000)).toEqual([]);
+test('clock data names app tasks due a commit later and answer timers waiting on the clock', () => {
+  const state = {
+    clock: 1000,
+    tasks: { importLink: 1001, later: 1002, spent: null, past: 999, now: 1000, adopt: 1000.5 },
+    pending: [{ name: 'greeting', timer: 1050 }, { name: 'yielded', timer: 1000 }, { name: 'fetching' }],
+  };
+  expect(nextCommitTasks(state, 1000)).toEqual([['adopt', 1000.5], ['importLink', 1001]]);
+  expect(nextCommitTasks(state, 2000)).toEqual([]);
+  expect(answerTimerNote(state)).toBe('`greeting` waits on an answer timer due in 50 ms. Run `clock +50` or `clock settle` to fire it. `yielded` waits on an answer timer due now. Run `clock data` to fire it.');
 });
 
 // Past its 16 rounds, `clock settle` is not settled while a task is still due a commit later, and names it.
@@ -881,6 +886,47 @@ test('a partial first read is refused, or differenced over the sites both reads 
   const whole = perfDelta({ ...before, truncated: false }, { ...after, truncated: true }, { partial: true });
   expect([whole.sites.map(x => x.site), whole.truncated]).toEqual([[1, 2], true]);
   expect(perfDelta({ ...before, truncated: false }, after).truncated).toBe(false);
+});
+
+// A read keeps the 500 lowest-numbered sites (LLP 1079 D2), so a whole page's difference covers every site up to the
+// lowest either read cut at, and a site the first read did not list below that had done no work.
+test('a whole page past a read\'s bounds is differenced up to its cut, and its output says what is left out', () => {
+  const read = (seq, ids, extra = {}) => ({ plan: 'p', incarnation: 1, seq, clock: seq, walked: 603, truncated: true, ...extra,
+    sites: ids.map(site => ({ site, instances: 1, created: site === 7 ? seq : 1 })), handlers: [] });
+  const ids = n => Array.from({ length: n }, (_, i) => i);
+  // Site 7 does its first work between the reads; site 500 is past the second read's cut.
+  const before = read(1, [...ids(501)].filter(i => i !== 7)), after = read(3, ids(500));
+  expect(() => perfDelta(before, after)).toThrow('perf: the first read listed 500 sites, a read\'s most; name a narrower target');
+  const delta = perfDelta(before, after, { partial: true });
+  expect([delta.sites.length, delta.sites.find(x => x.site === 7).created, delta.sites.some(x => x.site === 500)]).toEqual([500, 3, false]);
+  expect(delta.bounds).toEqual({ sites: 499, views: false, unknown: false, gaps: false });
+  expect(render('perf', delta).split('\n')[0]).toContain('incarnation 1 · partial: a read lists 500 sites, so sites after site 499 in plan order are left out ·');
+  // A walk that stopped lists every site with work: only `instances` is low.
+  const walk = { ...read(1, [1, 2]), walked: 20000 };
+  expect(() => perfDelta(walk, walk)).toThrow('perf: the first read walked 20000 views, a read\'s most; name a narrower target');
+  expect(render('perf', walk).split('\n')[0]).toContain('partial: a read walks 20000 views, so `instances` counts only those');
+  // A view's walk that stopped can miss a portaled or moved site past it, at any number: a site its first read did
+  // not list is not counted, and the output says sites may be left out.
+  const view = (seq, ids) => ({ ...read(seq, ids), target: 'panel', walked: 20000 });
+  const panel = perfDelta(view(1, [1]), view(3, [1, 2]), { partial: true });
+  expect([panel.sites.map(x => x.site), panel.bounds.gaps]).toEqual([[1], true]);
+  // A view whose testId reads like the whole page's label is still a view.
+  expect(perfDelta({ ...view(1, [1]), target: 'every root' }, { ...view(3, [1, 2]), target: 'every root' }, { partial: true }).bounds.gaps).toBe(true);
+  expect(render('perf', panel).split('\n')[0]).toContain('so `instances` counts only those, and a site reached past them may be left out');
+  // 500 sites from a walk that stopped may be every site with work: the reply cannot tell.
+  expect(render('perf', { ...read(1, ids(500)), walked: 20000 }).split('\n')[0]).toContain('sites after site 499 in plan order may be left out');
+});
+
+// The driver's `perf during` takes that difference for the whole page, and refuses it for a target that can narrow.
+test('perf during differences a whole page past the site bound and refuses a target past it', async () => {
+  const ids = n => Array.from({ length: n }, (_, i) => ({ site: i, instances: 1, created: 1 }));
+  const read = seq => ({ plan: 'p', incarnation: 1, seq, clock: seq, walked: 603, truncated: true, sites: ids(500), handlers: [] });
+  const session = () => { let seq = 0; return { perf: async () => read(++seq) }; };
+  const ops = [];
+  const whole = await perfOp(session(), ['during', '"tap', 'bump"'], 'perf during "tap bump"', op => ops.push(op));
+  expect([ops, whole.sites.length, whole.bounds.sites]).toEqual([['tap bump'], 500, 499]);
+  await expect(perfOp(session(), ['root', 'during', '"tap', 'bump"'], 'perf root during "tap bump"', () => {}))
+    .rejects.toThrow('perf: the first read listed 500 sites, a read\'s most; name a narrower target');
 });
 
 test('perf deltas match list members through reordering and removal', () => {
@@ -1246,4 +1292,116 @@ test('renderPerf renders non-finite hatch timings as unavailable instead of 0 ms
   expect(transcript).toContain('timing module missing: 2 samples, sum unavailable, max unavailable, p50 unavailable, p95 unavailable');
   expect(transcript).not.toContain('0 ms');
   expect(transcript).not.toContain('Infinity ms');
+});
+
+test('perfDelta keeps retired list-member asks and the larger truncated walk', () => {
+  const base = { plan: 'p1', generation: 1, incarnation: 1, seq: 1, clock: 0, sites: [] };
+  // Added, asked once, and removed inside the window: neither read lists the member, but `resourceRetired` records it.
+  expect(perfDelta(
+    { ...base, resources: [] },
+    { ...base, seq: 2, resources: [], resourceRetired: { items: 1 } },
+  ).resources).toEqual([{ name: 'items', asked: 1 }]);
+  // Existing member removed without asking again produces no phantom ask.
+  expect(perfDelta(
+    { ...base, resources: [{ name: 'items', member: 'items[a]', asked: 1 }] },
+    { ...base, seq: 2, resources: [], resourceRetired: { items: 1 } },
+  ).resources).toEqual([]);
+  // Existing member re-asked once and then removed inside the window counts 1 ask.
+  expect(perfDelta(
+    { ...base, resources: [{ name: 'items', member: 'items[a]', asked: 1 }] },
+    { ...base, seq: 2, resources: [], resourceRetired: { items: 2 } },
+  ).resources).toEqual([{ name: 'items', asked: 1 }]);
+  // Existing member removed and a fresh member with the same key added and asked once counts 1 ask.
+  expect(perfDelta(
+    { ...base, resources: [{ name: 'items', member: 'items[a]', asked: 1 }] },
+    { ...base, seq: 2, resources: [{ name: 'items', member: 'items[a]', asked: 1 }], resourceRetired: { items: 1 } },
+  ).resources).toEqual([{ name: 'items', asked: 1 }]);
+  // When both reads are truncated, `walked` is the greater walk rather than the first read's smaller one.
+  expect(perfDelta(
+    { ...base, truncated: true, walked: 20 },
+    { ...base, seq: 2, truncated: true, walked: 513 },
+    { partial: true },
+  )).toMatchObject({ truncated: true, walked: 513 });
+  expect(perfDelta(
+    { ...base, truncated: true, walked: 513 },
+    { ...base, seq: 2, truncated: true, walked: 20 },
+    { partial: true },
+  )).toMatchObject({ truncated: true, walked: 513 });
+  expect(perfDelta(
+    { ...base, truncated: true, walked: 20 },
+    { ...base, seq: 2, truncated: false, walked: 513 },
+    { partial: true },
+  )).toMatchObject({ truncated: true, walked: 20 });
+});
+
+test('a perf block that removes its own target still runs all following perf expectations', () => {
+  const root = join(import.meta.dir, '..'), scratch = join(root, 'target');
+  mkdirSync(scratch, { recursive: true });
+  const dir = mkdtempSync(join(scratch, 'perf-removed-target-'));
+  try {
+    writeFileSync(join(dir, 'app.contract'), 'component App\n  state open = true\n  view\n    text "ok"\n');
+    const file = join(dir, 'app.test.contract');
+    writeFileSync(file, [
+      'test "removed truncated target"',
+      '  perf',
+      '    tap "close"',
+      '  expect perf query items == 0',
+      '  expect perf built "panel" == 0',
+      '',
+    ].join('\n'));
+    const child = spawnSync(process.execPath, ['--eval', `
+      import { mock } from 'bun:test';
+      import * as agent from './scripts/agent.mjs';
+      mock.module('./scripts/agent.mjs', () => ({ ...agent, open: async () => {
+        let removed = false;
+        const base = { plan: 'p1', generation: 1, incarnation: 1, clock: 0, sites: [] };
+        return {
+          host: 'web', now: 0, session: 'a',
+          async close() {},
+          async clock() {},
+          async op() { return { lines: [] }; },
+          async state() { return { resources: { items: [] }, mutationRequests: 0 }; },
+          components() { return new Set(); },
+          async tap(target) { if (target === 'close') removed = true; return { delivery: 'platform' }; },
+          async perf(target) {
+            if (target === 'panel') {
+              if (removed) throw new Error('no view matches "panel"');
+              return { ...base, seq: 1, truncated: true, walked: 600 };
+            }
+            return removed
+              ? { ...base, seq: 2, resources: [], resourceRetired: { items: 1 }, truncated: false, walked: 5 }
+              : { ...base, seq: 1, resources: [], truncated: false, walked: 5 };
+          },
+        };
+      } }));
+      const { runTests } = await import('./scripts/agent-test.mjs');
+      const report = await runTests({
+        host: 'web', app: ${JSON.stringify(dir)}, file: ${JSON.stringify(file)},
+        url: 'http://fixture.invalid/',
+        env: { EXACT_AGENT_TIMING: 'agent' },
+      });
+      console.log(JSON.stringify(report));
+    `], { cwd: root, encoding: 'utf8', timeout: 60_000 });
+    expect(child.status, child.stderr || child.error?.message).toBe(0);
+    const report = JSON.parse(child.stdout);
+    expect(report.failed).toBe(1);
+    const failures = report.results[0].failures;
+    expect(failures).toHaveLength(2);
+    expect(failures[0]).toContain('query items counted 1');
+    expect(failures[1]).toContain('read that view, which was partial (600 walked), so sites are left out');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('layoutBox refuses null or infinite boxes via readBox while keeping finite and layoutOnly rects', async () => {
+  const { layoutBox } = await import('./agent-inspect.mjs');
+  const finite = { id: 1, x: 10, y: 20, w: 30, h: 40 };
+  const layout = { nodes: [finite, { id: 2, x: null, y: 0, w: 10, h: 10 }, { id: 3, x: Infinity, y: 0, w: 10, h: 10 }, { id: 4, x: NaN, y: 0, w: 10, h: 10 }] };
+  expect(await layoutBox({ host: 'web' }, 1, layout)).toBe(finite);
+  await expect(layoutBox({ host: 'web' }, 2, layout)).rejects.toThrow(`#2: ${NO_FINITE_RECT}`);
+  await expect(layoutBox({ host: 'web' }, 3, layout)).rejects.toThrow(`#3: ${NO_FINITE_RECT}`);
+  // Synthetic NaN stays available for `dragTap`'s `expected finite dx, dy` refusal check.
+  expect((await layoutBox({ host: 'web' }, 4, layout)).x).toBeNaN();
+  const ios = { host: 'ios', layout: async (id) => ({ node: { native: { layoutOnly: true }, space: { viewport: id === 5 ? { x: 1, y: 2, w: 3, h: 4 } : { x: null, y: 2, w: 3, h: 4 } } } }) };
+  expect(await layoutBox(ios, 5, layout)).toEqual({ x: 1, y: 2, w: 3, h: 4 });
+  await expect(layoutBox(ios, 6, layout)).rejects.toThrow(`#6: ${NO_FINITE_RECT}`);
 });

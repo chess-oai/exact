@@ -2,12 +2,13 @@
 // built again, on the build's own target, when the app's sources are beside the build, and refused, naming both
 // values, when they are not.
 import { afterAll, test, expect } from 'bun:test';
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { need } from '../../../scripts/coverage.mjs';
 import { WEB_TOOLCHAIN } from '../../../scripts/app.mjs';
 import { builtFile } from '../../web-js/content-names.mjs';
+mkdirSync(resolve(import.meta.dir, '../../../target'), { recursive: true });
 
 const serve = resolve(import.meta.dir, '../serve.mjs'), build = resolve(import.meta.dir, '../build.mjs');
 const changed = 'import.meta.env.API_BASE_URL was built from environment and is environment here';

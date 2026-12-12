@@ -124,7 +124,7 @@ pub(super) fn check(file: &File, app_root: Option<&Path>) -> Result<(), Vec<Comp
         file: None,
         related: Box::new([]),
     };
-    let manifest = match app_root.filter(|root| root.join("app.json").is_file()) {
+    let manifest = match app_root.filter(|root| crate::observed_is_file(&root.join("app.json"))) {
         Some(root) => Some(
             Manifest::read(root)
                 .map_err(|message| vec![refusal("app-manifest", message, Span::default())])?,
@@ -200,9 +200,9 @@ fn missing_targets(file: &File) -> Vec<CompileError> {
         }
     }
     fn targets(body: &[Stmt], found: &[String], errors: &mut Vec<CompileError>) {
-        for statement in body {
-            match statement {
-                Stmt::Command { name, args, span } if name == "showPicker" => {
+        for statement in Stmt::walk(body) {
+            if let Stmt::Command { name, args, span } = statement {
+                if name == "showPicker" {
                     if let Some(Expr::Str(id, _)) = args.first() {
                         if !found.contains(id) {
                             errors.push(CompileError { pass: "bake", id: "bake-picker-id".into(),
@@ -211,18 +211,6 @@ fn missing_targets(file: &File) -> Vec<CompileError> {
                         }
                     }
                 }
-                Stmt::If {
-                    then, otherwise, ..
-                } => {
-                    targets(then, found, errors);
-                    targets(otherwise, found, errors);
-                }
-                Stmt::Match { some, none, .. } => {
-                    targets(&some.1, found, errors);
-                    targets(none, found, errors);
-                }
-                Stmt::Call { body, .. } => targets(body, found, errors),
-                _ => {}
             }
         }
     }

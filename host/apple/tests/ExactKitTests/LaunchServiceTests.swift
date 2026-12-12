@@ -230,6 +230,99 @@ final class LaunchServiceTests: XCTestCase {
         XCTAssertEqual(events, ["sanitize", "begin"])
     }
 
+    /// A completion that installs new pixels without a batch (such as an SVG
+    /// picture or canvas replay) after the candidate's vsync and before the
+    /// confirmation read clears the candidate so TTI moves to the vsync that
+    /// shows it.
+    func testWorkEndingWithAScreenChangeClearsTheSettledCandidate() throws {
+        let (launch, session, candidate) = try settlingLaunch("settled-screen-change")
+        launch.workEnded(session, changedScreen: true)
+        XCTAssertNil(launch.candidate, "a showing completion clears the stale candidate immediately")
+        // A confirmation tick for the old candidate before the new evaluation lands must not confirm it.
+        launch.frame(Vsync(at: candidate, interval: 1.0 / 60))
+        XCTAssertNil(launch.ttiOutcome, "the old candidate's vsync is not confirmed after a picture lands")
+        waitFor("the evaluation after the screen-changing completion") { launch.candidate != nil }
+        let moved = try XCTUnwrap(launch.candidate, "a new candidate follows the screen change")
+        XCTAssertGreaterThan(moved, candidate, "the new candidate is after the stale vsync")
+        launch.frame(Vsync(at: moved, interval: 1.0 / 60))
+        waitFor("the owner's answer that confirms the moved candidate") { launch.ttiOutcome != nil }
+        XCTAssertEqual(launch.ttiOutcome, "settled")
+        XCTAssertEqual(launch.marks[.interactive], moved)
+    }
+
+    /// Cold back swipe TTI (#1375): take the quietness baseline at `shown` and
+    /// leave out the `applyNow` that reports the router change.
+    func testColdBackSwipeTTIUsesShownWhenQuietAndLedgerTimeWhenWorkEnded() throws {
+        let session = ExactApp.shared.makeSession(label: "cold-back-swipe-tti")
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(plan: try fixturePlan("STILL_PAGE"), size: CGSize(width: 400, height: 800)).error)
+        settleViewlessSession(session)
+
+        let marks = NavigationMarks.shared
+        // Seed the launch route so later platform transitions are cold navigations.
+        session.applyNow(wireBatch([["op": "router", "top": 1, "pattern": "/"]]))
+
+        func beginPlatformSwipe() throws {
+            marks.platformBeganShowing()
+            waitForMainQueue("platformTurnEnded")
+            if marks.platformShowing == nil {
+                marks.platformFrame(Vsync(at: CACurrentMediaTime(), interval: 1.0 / 60))
+            }
+            let shown = try XCTUnwrap(marks.platformShowing)
+            // Advance past `shown` so `shown` and the reporting `applyNow` are clearly separated.
+            waitFor("past shown") { CACurrentMediaTime() > shown + 0.03 }
+        }
+
+        func navValues(for route: String, since: Double) throws -> (ttr: Double, tti: Double) {
+            let find: (String) -> Double? = { name in
+                ExactJournal.shared.events.last {
+                    $0.at >= since && $0.kind == "navigation"
+                        && $0.fields["route"] as? String == route
+                        && $0.fields["name"] as? String == name
+                }?.fields["value"] as? Double
+            }
+            waitFor("TTI for \(route)") { find("tti") != nil }
+            return (try XCTUnwrap(find("cold_ttr")), try XCTUnwrap(find("tti")))
+        }
+
+        // 1. Quiet cold back swipe reported inside `applyNow`: the reporting apply's
+        //    own `workEnded` must not break `quiet`, so TTI equals `shown - start` (`cold_ttr`).
+        let sinceQuiet = CACurrentMediaTime()
+        try beginPlatformSwipe()
+        session.applyNow(wireBatch([["op": "router", "top": 2, "pattern": "/back-quiet"]]))
+        let quiet = try navValues(for: "/back-quiet", since: sinceQuiet)
+        XCTAssertEqual(quiet.tti, quiet.ttr, accuracy: 1e-9,
+                       "quiet cold back swipe must time TTI at `shown`, leaving out the reporting apply")
+
+        // 2. Work ended between `shown` and the reporting `applyNow`: baseline at `shown`
+        //    must see it, so TTI is timed at the ledger's time after the swipe, not `shown`.
+        let sinceBetween = CACurrentMediaTime()
+        try beginPlatformSwipe()
+        session.workEnded()
+        let afterWork = CACurrentMediaTime()
+        waitFor("past workEnded") { CACurrentMediaTime() > afterWork + 0.01 }
+        session.applyNow(wireBatch([["op": "router", "top": 3, "pattern": "/back-between"]]))
+        let between = try navValues(for: "/back-between", since: sinceBetween)
+        XCTAssertGreaterThan(between.tti, between.ttr + 0.02,
+                             "work ending between `shown` and the reporting apply must not backdate TTI to `shown`")
+
+        // 3. Work ends after the reporting `applyNow` while the async ledger read is in flight:
+        //    `quiet` must be false so TTI is timed at the ledger's time, not `shown`.
+        let sinceDuring = CACurrentMediaTime()
+        try beginPlatformSwipe()
+        let held = DispatchSemaphore(value: 0)
+        var released = false
+        defer { if !released { held.signal() } }
+        Owner.shared.post { _ = held.wait(timeout: .now() + 30) }
+        session.applyNow(wireBatch([["op": "router", "top": 4, "pattern": "/back-during-read"]]))
+        session.workEnded()
+        held.signal()
+        released = true
+        let during = try navValues(for: "/back-during-read", since: sinceDuring)
+        XCTAssertGreaterThan(during.tti, during.ttr + 0.02,
+                             "work ending while the ledger read is in flight must not backdate TTI to `shown`")
+    }
+
     func testBakedCompatReadsWithoutPostingToOwner() throws {
         let jobsBefore = Owner.shared.jobsAsked
         let bytes = Runtime.bakedCompat()

@@ -29,6 +29,9 @@ mod decorations;
 mod each;
 mod enums;
 pub use enums::EnumTy;
+mod error;
+pub(crate) use error::{err, err_if_unknown, Sink};
+pub use error::{TypeError, MAX_REFUSALS};
 mod failure;
 mod frame;
 mod frame_commands;
@@ -53,7 +56,7 @@ mod selection;
 mod shadows;
 mod tasks;
 pub use bounds::MAX_TYPE_DEPTH;
-pub use checks::can_unify;
+pub use checks::{can_unify, KEY_HANDLER, LIST_KEY};
 pub use payload::{handler_arity_message, handler_parameters, handler_signature};
 pub use selection::{event_record, EventRecordFields};
 /// The strings call and the tables it is checked against (LLP 1060).
@@ -191,85 +194,6 @@ impl Ty {
             _ => Ty::Unknown,
         }
     }
-}
-
-/// A typed rejection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypeError {
-    /// Stable id.
-    pub id: &'static str,
-    /// What went wrong.
-    pub message: String,
-    /// Where.
-    pub span: Span,
-}
-
-impl std::fmt::Display for TypeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} [{}] {}", self.span, self.id, self.message)
-    }
-}
-
-/// At most this many refusals from one check: enough to repair a file in
-/// one pass, few enough to read.
-pub const MAX_REFUSALS: usize = 20;
-
-/// Independent refusals from one check, in the order they were found.
-#[derive(Debug, Default)]
-pub(crate) struct Sink {
-    pub(crate) errors: Vec<TypeError>,
-}
-
-impl Sink {
-    pub(crate) fn is_provisional(error: &TypeError) -> bool {
-        // Initializer compatibility already treats unknown types as wildcards.
-        error.id != "type-state-initializer"
-            && !literals::is_refusal(error.id)
-            && error.message.contains("`?`")
-    }
-    pub(crate) fn push(&mut self, e: TypeError) {
-        // The use checks' refusal of a missing prop or an unknown component
-        // repeats expansion's at the same use.
-        fn same(id: &'static str) -> &'static str {
-            match id {
-                "type-missing-prop" => "syntax-missing-prop",
-                "type-unknown-component" => "syntax-unknown-component",
-                id => id,
-            }
-        }
-        if self.errors.len() >= MAX_REFUSALS
-            || (!self.errors.is_empty() && Self::is_provisional(&e))
-            || self
-                .errors
-                .iter()
-                .any(|x| same(x.id) == same(e.id) && x.span == e.span)
-        {
-            return;
-        }
-        self.errors.push(e);
-    }
-
-    /// The type, or `?` once the refusal is recorded.
-    pub(crate) fn keep(&mut self, result: Result<Ty, TypeError>) -> Ty {
-        result.unwrap_or_else(|e| {
-            self.push(e);
-            Ty::Unknown
-        })
-    }
-
-    pub(crate) fn keep_unit(&mut self, result: Result<(), TypeError>) {
-        if let Err(e) = result {
-            self.push(e);
-        }
-    }
-}
-
-fn err<T>(id: &'static str, message: impl Into<String>, span: Span) -> Result<T, TypeError> {
-    Err(TypeError {
-        id,
-        message: message.into(),
-        span,
-    })
 }
 
 /// The shapes a file declares.
@@ -721,10 +645,48 @@ pub(crate) fn fits(
     })
 }
 
+/// Bound on expression nesting during type inference (`MAX_TREE_DEPTH` plus
+/// inlining wrappers, keeping debug stack frames well under 2 MiB).
+const MAX_EXPR_DEPTH: u32 = 192;
+
+thread_local! {
+    #[cfg(test)]
+    static INFER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INFER_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct InferDepthGuard(u32);
+
+impl InferDepthGuard {
+    fn enter(span: Span) -> Result<Self, TypeError> {
+        let prev = INFER_DEPTH.with(|d| d.get());
+        if prev >= MAX_EXPR_DEPTH {
+            return err(
+                "type-expr-depth",
+                format!(
+                    "expression nests more than {MAX_EXPR_DEPTH} levels deep: split it into `derive`s"
+                ),
+                span,
+            );
+        }
+        INFER_DEPTH.with(|d| d.set(prev + 1));
+        Ok(Self(prev))
+    }
+}
+
+impl Drop for InferDepthGuard {
+    fn drop(&mut self) {
+        INFER_DEPTH.with(|d| d.set(self.0));
+    }
+}
+
 /// Infer an expression's type in `scope`, refusing one no value of could
 /// cross every target ([`Shapes::bounded`]): `some`, `map` and the roster's
 /// options and lists are where an inferred type grows.
 pub fn infer(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeError> {
+    #[cfg(test)]
+    INFER_CALLS.set(INFER_CALLS.get() + 1);
+    let _guard = InferDepthGuard::enter(e.span())?;
     let t = infer_unbounded(e, scope, shapes)?;
     shapes.bounded(&t, e.span())?;
     Ok(t)
@@ -740,7 +702,8 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 if let TemplatePart::Expr(x) = p {
                     let t = infer(x, scope, shapes)?;
                     if !matches!(t, Ty::Number | Ty::String | Ty::Enum(_) | Ty::Bool) {
-                        return err(
+                        return err_if_unknown(
+                            &t,
                             "type-template-part",
                             format!("a template part must be a number, string, or bool, not `{t}`"),
                             x.span(),
@@ -781,11 +744,12 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                         .map(|guess| format!("; did you mean `{guess}`?"))
                         .unwrap_or_default()
                 };
-                return err(
+                return Err(TypeError::rejected(
                     "type-unknown-name",
                     format!("unknown name `{name}`{hint}"),
                     *span,
-                );
+                )
+                .provisional_if_absent(name));
             }
         },
         Expr::Member(obj, field, span) => {
@@ -808,7 +772,8 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                         }
                         _ => String::new(),
                     };
-                    return err(
+                    return err_if_unknown(
+                        other,
                         "type-not-a-record",
                         format!("`{other}` has no fields{fix}"),
                         *span,
@@ -816,117 +781,7 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 }
             }
         }
-        Expr::Call(name, args, span) => {
-            if name == "path" && !shapes.fns.contains_key(name) {
-                routes::expand_path(args, *span, scope, shapes)?;
-                return Ok(Ty::String);
-            }
-            if !shapes.fns.contains_key(name) && strings::is_text_call(name, *span, scope, shapes) {
-                return strings::check_call(args, *span, scope, shapes);
-            }
-            if let Some(t) = failure::check(name, args, *span, scope) {
-                return t;
-            }
-            if records::is_record_call(name, shapes) {
-                return records::infer_record(name, args, *span, scope, shapes);
-            }
-            if let Some((params, ret)) = shapes.fns.get(name) {
-                // A `fn` (LLP 1017 P5): typed like a roster call.
-                if args.len() != params.len() {
-                    return err(
-                        "type-arity",
-                        checks::call_arity(name, args.len(), params)
-                            + &shadows::note(name, None, shapes),
-                        *span,
-                    );
-                }
-                for (i, (arg, want)) in args.iter().zip(params).enumerate() {
-                    let t = infer(arg, scope, shapes)?;
-                    if !checks::accepts_expr(want, arg, &t, scope, shapes) {
-                        return err(
-                            "type-argument",
-                            format!(
-                                "{} expects `{want}`, given `{t}`{}{}",
-                                contract_syntax::idioms::argument(name, i),
-                                shadows::note(name, None, shapes),
-                                records::nominal_note(want, &t, shapes)
-                            ),
-                            arg.span(),
-                        );
-                    }
-                }
-                return Ok(ret.clone());
-            }
-            // @ref LLP 1038 D3 — adding roster names must not capture existing
-            // scoped action/prop references, e.g. a reader's `open(path)` handler.
-            if let Some((target @ (Ref::Action(_) | Ref::Prop(_)), Ty::Action(params))) =
-                calls::callee(name, *span, scope, shapes)
-                    .filter(|_| !routes::value_call(name, args, scope, shapes))
-            {
-                component::action_call(name, target, params, args, *span, scope, shapes)?
-            } else if let Some(f) = Stdlib::from_name(name).filter(|f| lists::is_list_op(*f)) {
-                return lists::infer_call(f, args, *span, scope, shapes);
-            } else if let Some(f) = Stdlib::from_name(name) {
-                routes::not_the_router(f, args, scope, shapes, *span)?;
-                routes::require_table(f, shapes, *span)?;
-                geometry::check_call(f, args, scope, *span)?;
-                // Trailing optional parameters (`slice`'s `end`) may be
-                // omitted from a call the roster resolved; lowering fills
-                // their defaults (LLP 1088 D2).
-                if !(f.min_arity()..=f.params().len()).contains(&args.len()) {
-                    return err(
-                        "type-arity",
-                        checks::call_arity(
-                            name,
-                            args.len(),
-                            f.params().iter().enumerate().map(|(i, spec)| {
-                                let optional = if i >= f.min_arity() { "?" } else { "" };
-                                format!("{}{optional}", checks::roster_spelling(f, spec))
-                            }),
-                        ),
-                        *span,
-                    );
-                }
-                let mut given = Vec::with_capacity(args.len());
-                for (i, (arg, spec)) in args.iter().zip(f.params()).enumerate() {
-                    let Some(spec) =
-                        literals::check_argument(f, i, spec, args, *span, shapes, &mut given)?
-                    else {
-                        continue;
-                    };
-                    let t = infer(arg, scope, shapes)?;
-                    given.push(t.clone());
-                    if !checks::roster_accepts(f, spec, &t) {
-                        // @ref LLP 1116.016 D5 — the web's `String.prototype.at`.
-                        let text = if f == Stdlib::At && i == 0 && t.is_string() {
-                            ": for text, `s.slice(i, i + 1)`, `\"\"` past the end"
-                        } else {
-                            ""
-                        };
-                        return err(
-                            "type-argument",
-                            format!(
-                                "{} expects `{}`, given `{t}`{text}",
-                                contract_syntax::idioms::argument(name, i),
-                                checks::roster_spelling(f, spec)
-                            ),
-                            arg.span(),
-                        );
-                    }
-                }
-                routes::location(f, args, scope, shapes)?;
-                literals::check_required(f, args, *span)?;
-                match (f, given.first()) {
-                    // `first(list<T>)` is `option<T>` (LLP 1054.000 C4).
-                    (Stdlib::First, Some(Ty::List(item))) => Ty::Option(item.clone()),
-                    // `at(list<T>, number)` is `option<T>` (LLP 1006 §3).
-                    (Stdlib::At, Some(Ty::List(item))) => Ty::Option(item.clone()),
-                    _ => Ty::from_roster(f.returns()),
-                }
-            } else {
-                return Err(calls::unknown_function(name, scope, shapes, *span));
-            }
-        }
+        Expr::Call(name, args, span) => return infer_call(name, args, *span, scope, shapes),
         Expr::Unary(op, inner, span) => {
             if let Some(e) = calls::unquoted_token(*op, inner, scope, *span) {
                 return Err(e);
@@ -947,93 +802,7 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
                 }
             }
         }
-        Expr::Binary(op, a, b, span) => {
-            let (ta, tb) = if matches!(op, BinOp::Eq | BinOp::Ne) {
-                (enums::operand(a, b, scope, shapes)?, enums::operand(b, a, scope, shapes)?)
-            } else {
-                (infer(a, scope, shapes)?, infer(b, scope, shapes)?)
-            };
-            // An operand still `?` (a derive not yet settled in the fixpoint)
-            // defers the whole expression; the fixpoint retries it.
-            if ta == Ty::Unknown || tb == Ty::Unknown {
-                return Ok(match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Ty::Unknown,
-                    _ => Ty::Bool,
-                });
-            }
-            match op {
-                BinOp::Add => match (&ta, &tb) {
-                    (Ty::Number, Ty::Number) => Ty::Number,
-                    (a, b) if a.is_string() && b.is_string() => Ty::String,
-                    // @ref LLP 1116.016 D5 — `"Total: " + n` is a template.
-                    (a, b)
-                        if (a.is_string() && matches!(b, Ty::Number | Ty::Bool))
-                            || (b.is_string() && matches!(a, Ty::Number | Ty::Bool)) =>
-                    {
-                        return err(
-                            "type-operand",
-                            format!("`+` joins two strings, given `{ta}` and `{tb}`: write a template, `` `Total: ${{n}}` `` for `\"Total: \" + n`"),
-                            *span,
-                        )
-                    }
-                    _ => {
-                        return err(
-                            "type-operand",
-                            format!(
-                                "`+` needs two numbers or two strings, given `{ta}` and `{tb}`"
-                            ),
-                            *span,
-                        )
-                    }
-                },
-                BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
-                    if ta != Ty::Number || tb != Ty::Number {
-                        return err(
-                            "type-operand",
-                            format!("arithmetic needs numbers, given `{ta}` and `{tb}`"),
-                            *span,
-                        );
-                    }
-                    Ty::Number
-                }
-                // Two strings compare as JavaScript's `IsLessThan` does: in
-                // UTF-16 code-unit order (LLP 1088 D1).
-                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    if !(ta == Ty::Number && tb == Ty::Number || ta.is_string() && tb.is_string()) {
-                        return err(
-                            "type-operand",
-                            format!(
-                                "comparison needs two numbers or two strings, given `{ta}` and `{tb}`"
-                            ),
-                            *span,
-                        );
-                    }
-                    Ty::Bool
-                }
-                BinOp::Eq | BinOp::Ne => {
-                    held::compared(&ta, &tb, *span)?;
-                    if ta.unify(&tb).is_none() {
-                        let note = records::nominal_note(&ta, &tb, shapes);
-                        return err(
-                            "type-operand",
-                            format!("cannot compare `{ta}` with `{tb}`{note}"),
-                            *span,
-                        );
-                    }
-                    Ty::Bool
-                }
-                BinOp::And | BinOp::Or => {
-                    if ta != Ty::Bool || tb != Ty::Bool {
-                        return err(
-                            "type-operand",
-                            format!("`{op:?}` needs bools, given `{ta}` and `{tb}`"),
-                            *span,
-                        );
-                    }
-                    Ty::Bool
-                }
-            }
-        }
+        Expr::Binary(op, a, b, span) => return infer_binary(*op, a, b, *span, scope, shapes),
         Expr::Ternary(..) | Expr::Match { .. } => {
             let (ta, tb) = arms(e, scope, shapes, infer)?;
             ta.unify(&tb).ok_or_else(|| disagree(e, &ta, &tb, shapes))?
@@ -1064,6 +833,221 @@ fn infer_unbounded(e: &Expr, scope: &Scope, shapes: &Shapes) -> Result<Ty, TypeE
     })
 }
 
+#[inline(never)]
+fn infer_call(
+    name: &str,
+    args: &[Expr],
+    span: Span,
+    scope: &Scope,
+    shapes: &Shapes,
+) -> Result<Ty, TypeError> {
+    if name == "path" && !shapes.fns.contains_key(name) {
+        routes::expand_path(args, span, scope, shapes)?;
+        return Ok(Ty::String);
+    }
+    if !shapes.fns.contains_key(name) && strings::is_text_call(name, span, scope, shapes) {
+        return strings::check_call(args, span, scope, shapes);
+    }
+    if let Some(t) = failure::check(name, args, span, scope) {
+        return t;
+    }
+    if records::is_record_call(name, shapes) {
+        return records::infer_record(name, args, span, scope, shapes);
+    }
+    if let Some((params, ret)) = shapes.fns.get(name) {
+        // A `fn` (LLP 1017 P5): typed like a roster call.
+        if args.len() != params.len() {
+            return err(
+                "type-arity",
+                checks::call_arity(name, args.len(), params) + &shadows::note(name, None, shapes),
+                span,
+            );
+        }
+        for (i, (arg, want)) in args.iter().zip(params).enumerate() {
+            let t = infer(arg, scope, shapes)?;
+            if !checks::accepts_expr(want, arg, &t, scope, shapes) {
+                return err(
+                    "type-argument",
+                    format!(
+                        "{} expects `{want}`, given `{t}`{}{}",
+                        contract_syntax::idioms::argument(name, i),
+                        shadows::note(name, None, shapes),
+                        records::nominal_note(want, &t, shapes)
+                    ),
+                    arg.span(),
+                );
+            }
+        }
+        return Ok(ret.clone());
+    }
+    // @ref LLP 1038 D3 — adding roster names must not capture existing
+    // scoped action/prop references, e.g. a reader's `open(path)` handler.
+    if let Some((target @ (Ref::Action(_) | Ref::Prop(_)), Ty::Action(params))) =
+        calls::callee(name, span, scope, shapes)
+            .filter(|_| !routes::value_call(name, args, scope, shapes))
+    {
+        component::action_call(name, target, params, args, span, scope, shapes)
+    } else if let Some(f) = Stdlib::from_name(name).filter(|f| lists::is_list_op(*f)) {
+        lists::infer_call(f, args, span, scope, shapes)
+    } else if let Some(f) = Stdlib::from_name(name) {
+        routes::not_the_router(f, args, scope, shapes, span)?;
+        routes::require_table(f, shapes, span)?;
+        geometry::check_call(f, args, scope, span)?;
+        // Trailing optional parameters (`slice`'s `end`) may be
+        // omitted from a call the roster resolved; lowering fills
+        // their defaults (LLP 1088 D2).
+        if !(f.min_arity()..=f.params().len()).contains(&args.len()) {
+            return err(
+                "type-arity",
+                checks::call_arity(
+                    name,
+                    args.len(),
+                    f.params().iter().enumerate().map(|(i, spec)| {
+                        let optional = if i >= f.min_arity() { "?" } else { "" };
+                        format!("{}{optional}", checks::roster_spelling(f, spec))
+                    }),
+                ),
+                span,
+            );
+        }
+        let mut given = Vec::with_capacity(args.len());
+        for (i, (arg, spec)) in args.iter().zip(f.params()).enumerate() {
+            let Some(spec) = literals::check_argument(f, i, spec, args, span, shapes, &mut given)?
+            else {
+                continue;
+            };
+            let t = infer(arg, scope, shapes)?;
+            given.push(t.clone());
+            if !checks::roster_accepts(f, spec, &t) {
+                // @ref LLP 1116.016 D5 — the web's `String.prototype.at`.
+                let text = if f == Stdlib::At && i == 0 && t.is_string() {
+                    ": for text, `s.slice(i, i + 1)`, `\"\"` past the end"
+                } else {
+                    ""
+                };
+                return err_if_unknown(
+                    &t,
+                    "type-argument",
+                    format!(
+                        "{} expects `{}`, given `{t}`{text}",
+                        contract_syntax::idioms::argument(name, i),
+                        checks::roster_spelling(f, spec)
+                    ),
+                    arg.span(),
+                );
+            }
+        }
+        routes::location(f, args, scope, shapes)?;
+        literals::check_required(f, args, span)?;
+        Ok(match (f, given.first()) {
+            // `first(list<T>)` is `option<T>` (LLP 1054.000 C4).
+            (Stdlib::First, Some(Ty::List(item))) => Ty::Option(item.clone()),
+            // `at(list<T>, number)` is `option<T>` (LLP 1006 §3).
+            (Stdlib::At, Some(Ty::List(item))) => Ty::Option(item.clone()),
+            _ => Ty::from_roster(f.returns()),
+        })
+    } else {
+        Err(calls::unknown_function(name, scope, shapes, span))
+    }
+}
+
+#[inline(never)]
+fn infer_binary(
+    op: BinOp,
+    a: &Expr,
+    b: &Expr,
+    span: Span,
+    scope: &Scope,
+    shapes: &Shapes,
+) -> Result<Ty, TypeError> {
+    let (ta, tb) = if matches!(op, BinOp::Eq | BinOp::Ne) {
+        (
+            enums::operand(a, b, scope, shapes)?,
+            enums::operand(b, a, scope, shapes)?,
+        )
+    } else {
+        (infer(a, scope, shapes)?, infer(b, scope, shapes)?)
+    };
+    if matches!(op, BinOp::Eq | BinOp::Ne) {
+        held::compared(&ta, &tb, span)?;
+    }
+    // An operand still `?` (a derive not yet settled in the fixpoint)
+    // defers the whole expression; the fixpoint retries it.
+    if ta == Ty::Unknown || tb == Ty::Unknown {
+        return Ok(match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => Ty::Unknown,
+            _ => Ty::Bool,
+        });
+    }
+    Ok(match op {
+        BinOp::Add => match (&ta, &tb) {
+            (Ty::Number, Ty::Number) => Ty::Number,
+            (a, b) if a.is_string() && b.is_string() => Ty::String,
+            // @ref LLP 1116.016 D5 — `"Total: " + n` is a template.
+            (a, b)
+                if (a.is_string() && matches!(b, Ty::Number | Ty::Bool))
+                    || (b.is_string() && matches!(a, Ty::Number | Ty::Bool)) =>
+            {
+                return err(
+                    "type-operand",
+                    format!("`+` joins two strings, given `{ta}` and `{tb}`: write a template, `` `Total: ${{n}}` `` for `\"Total: \" + n`"),
+                    span,
+                )
+            }
+            _ => {
+                return err(
+                    "type-operand",
+                    format!("`+` needs two numbers or two strings, given `{ta}` and `{tb}`"),
+                    span,
+                )
+            }
+        },
+        BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+            if ta != Ty::Number || tb != Ty::Number {
+                return err(
+                    "type-operand",
+                    format!("arithmetic needs numbers, given `{ta}` and `{tb}`"),
+                    span,
+                );
+            }
+            Ty::Number
+        }
+        // Two strings compare as JavaScript's `IsLessThan` does: in
+        // UTF-16 code-unit order (LLP 1088 D1).
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            if !(ta == Ty::Number && tb == Ty::Number || ta.is_string() && tb.is_string()) {
+                return err(
+                    "type-operand",
+                    format!("comparison needs two numbers or two strings, given `{ta}` and `{tb}`"),
+                    span,
+                );
+            }
+            Ty::Bool
+        }
+        BinOp::Eq | BinOp::Ne => {
+            if ta.unify(&tb).is_none() {
+                let note = records::nominal_note(&ta, &tb, shapes);
+                return err(
+                    "type-operand",
+                    format!("cannot compare `{ta}` with `{tb}`{note}"),
+                    span,
+                );
+            }
+            Ty::Bool
+        }
+        BinOp::And | BinOp::Or => {
+            if ta != Ty::Bool || tb != Ty::Bool {
+                return err(
+                    "type-operand",
+                    format!("`{op:?}` needs bools, given `{ta}` and `{tb}`"),
+                    span,
+                );
+            }
+            Ty::Bool
+        }
+    })
+}
+
 /// The two arms of a ternary or a `match`, each typed by `leaf` once the
 /// condition is a bool or the subject an option.
 pub(crate) fn arms(
@@ -1074,12 +1058,13 @@ pub(crate) fn arms(
 ) -> Result<(Ty, Ty), TypeError> {
     match e {
         Expr::Ternary(c, a, b, _) => {
-            // Naming the type defers a condition still `?` (a derive the fixpoint has
-            // not settled) the way `Binary` does: the message carries `?`, the
-            // round skips it, and the strict pass reports what never types.
+            // A condition still `?` (a derive the fixpoint has not settled)
+            // returns a provisional refusal so the round skips it and the
+            // strict pass reports what never types.
             let tc = infer(c, scope, shapes)?;
             if tc != Ty::Bool {
-                return err(
+                return err_if_unknown(
+                    &tc,
                     "type-condition",
                     format!("a condition must be a bool, given `{tc}`"),
                     c.span(),
@@ -1096,7 +1081,8 @@ pub(crate) fn arms(
         } => {
             let ts = infer(subject, scope, shapes)?;
             let Ty::Option(inner) = ts else {
-                return err(
+                return err_if_unknown(
+                    &ts,
                     "type-match-subject",
                     format!("`match` needs an option, given `{ts}`"),
                     subject.span(),
@@ -1120,11 +1106,11 @@ pub(crate) fn disagree(e: &Expr, ta: &Ty, tb: &Ty, shapes: &Shapes) -> TypeError
         _ => "branches disagree",
     };
     let note = records::nominal_note(ta, tb, shapes);
-    TypeError {
-        id: "type-branches",
-        message: format!("{what}: `{ta}` and `{tb}`{note}"),
-        span: e.span(),
-    }
+    TypeError::rejected(
+        "type-branches",
+        format!("{what}: `{ta}` and `{tb}`{note}"),
+        e.span(),
+    )
 }
 
 /// Check shared shapes and functions, including a module without a root component.
@@ -1293,11 +1279,11 @@ fn check_with_sites(
     strings: Option<Arc<strings::Strings>>,
 ) -> Result<Checked<'_>, Vec<TypeError>> {
     if file.components.is_empty() {
-        return Err(vec![TypeError {
-            id: "analyze-no-component",
-            message: "a file needs a component".into(),
-            span: Span::point(1, 1),
-        }]);
+        return Err(vec![TypeError::rejected(
+            "analyze-no-component",
+            "a file needs a component",
+            Span::point(1, 1),
+        )]);
     }
     let mut shapes = check_declarations(file, strings).map_err(|e| vec![e])?;
     shapes.style_attr = Some(style_attr);
@@ -1332,24 +1318,20 @@ fn check_with_sites(
     });
     let mut sink = Sink::default();
     for a in &ambiguous {
-        sink.push(TypeError {
-            id: contract_syntax::inline::calls::Ambiguous::ID,
-            message: a.message(),
-            span: a.span,
-        });
+        sink.push(TypeError::rejected(
+            contract_syntax::inline::calls::Ambiguous::ID,
+            a.message(),
+            a.span,
+        ));
     }
     posts::check_targets(file, &types.shapes.ambiguous, &mut sink);
     // Each component's calls of its own actions, expanded in its own scope
     // before any body is checked (LLP 1089 D7): a child's body holds them.
     let (called, refused) = contract_syntax::inline::calls::expand_file(file);
     for e in refused {
-        sink.push(TypeError {
-            id: e.id,
-            message: e.message,
-            span: e.span,
-        });
+        sink.push(TypeError::rejected(e.id, e.message, e.span));
     }
-    check_children(&called, &mut types, &mut sink);
+    let deferred_infer = check_children(&called, &mut types, &mut sink);
     let mut child_uses = Sink::default();
     let mut refused_bindings = uses::check_child_uses(file, &types, &mut child_uses);
     // The root is checked against its inlined view, so a handler's real call
@@ -1366,11 +1348,7 @@ fn check_with_sites(
         let (expanded, refused) =
             contract_syntax::expand_checked(&called, capture_sites, &refused_bindings);
         for e in refused {
-            sink.push(TypeError {
-                id: e.id,
-                message: e.message,
-                span: e.span,
-            });
+            sink.push(TypeError::rejected(e.id, e.message, e.span));
         }
         for error in &child_uses.errors {
             sink.push(error.clone());
@@ -1395,6 +1373,9 @@ fn check_with_sites(
     };
     enums::check_authored_root(&called, &expanded, &mut types, &mut sink);
     persist::check(file, &types, &expanded, &mut sink);
+    for error in deferred_infer {
+        sink.push(error);
+    }
     // What lowering lowers: each caller's names renamed apart from what its
     // callees read, after the checks spoke in the author's (LLP 1089 D7).
     contract_syntax::hygiene(&mut expanded, file);
@@ -1408,6 +1389,7 @@ fn check_with_sites(
         let mut errors = uses::prefer_call_sites(sink.errors, independent, file, &types, &expanded);
         for e in &mut errors {
             uses::routes_owner(e, file);
+            uses::slot_exposure_hint(e, file);
         }
         Err(errors)
     }
@@ -1415,19 +1397,21 @@ fn check_with_sites(
 
 /// Children are views over their props, checked standalone before the
 /// root inlines them, so an error in a child is reported in its own terms.
-fn check_children(file: &File, types: &mut Types, sink: &mut Sink) {
+/// Returns deferred `type-cannot-infer` diagnostics for children whose
+/// promoted subtree check stopped at another refusal, so real refusals from
+/// siblings or the root are reported ahead of them.
+fn check_children(file: &File, types: &mut Types, sink: &mut Sink) -> Vec<TypeError> {
     // A resource over a data-sized list remains the root's (LLP 1035.005.004 D1).
     for c in file.components.iter().skip(1) {
         let listed = c.resources.iter().find(|r| r.each.is_some());
         if let Some(listed) = listed {
-            let span = listed.span;
-            sink.push(TypeError {
-                id: "type-child-resource",
+            sink.push(TypeError::rejected(
+                "type-child-resource",
                 // The rule and the root lead (chess #3): a root written
                 // below its helpers reads as the child.
-                message: tasks::child_owns(&file.components[0].name, c),
-                span,
-            });
+                tasks::child_owns(&file.components[0].name, c),
+                listed.span,
+            ));
         }
         if let Some(e) = tasks::reads_own_request(c) {
             sink.push(e);
@@ -1436,10 +1420,12 @@ fn check_children(file: &File, types: &mut Types, sink: &mut Sink) {
             sink.push(e);
         }
     }
+    let mut deferred_infer = Vec::new();
     for index in 1..file.components.len() {
-        let ct = component::subtree::check(file, index, types, sink);
+        let ct = component::subtree::check(file, index, types, sink, &mut deferred_infer);
         types.components.push(ct);
     }
+    deferred_infer
 }
 
 /// Check the expanded root and return the boundary between independent
@@ -1476,11 +1462,24 @@ fn check_root(
             ));
         }
     }
+    // @ref LLP 1038 D5 — the app's own launch location, read from the root's states.
+    if let Some(r) = &file.routes {
+        for field in r.fields.iter().filter(|f| f.name == "launch") {
+            let scope = types.component_scope(&expanded.root, &types.components[0]);
+            sink.keep_unit(routes::launch(
+                r,
+                field,
+                &expanded.root,
+                &scope,
+                &types.shapes,
+            ));
+        }
+    }
     let scope = types.component_scope(&expanded.root, &types.components[0]);
     let root = &file.components[0];
     uses::check_uses(&root.view, &scope, types, file, sink);
-    held::root_derives(&expanded.root, &types.components[0], sink);
     let invalid = check_injects(root, &scope, types, file, sink, refused_bindings);
+    held::root_derives(&expanded.root, &types.components[0], sink);
     (independent, invalid)
 }
 

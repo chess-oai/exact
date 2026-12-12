@@ -791,6 +791,20 @@ test('a scripted drag validates every leg and its complete duration', async () =
   const { dragArguments } = await import('./agent-drag.mjs');
   expect(() => dragArguments({ dx: 0, dy: 40, hold: 300, path: [{ dx: 0, dy: -40, over: 0 }] })).toThrow('over > 0');
   expect(() => dragArguments({ dx: 0, dy: 40, hold: 6000, path: [{ dx: 0, dy: -40, hold: 6000 }] })).toThrow('gesture lasts past');
+  // A still drag with `during` on its first leg adds `REACH_MS` to that hold under `--touch platform`, so the total
+  // bound accounts for that reach allowance instead of sending > 10,000 ms to the touch runner.
+  const read = async () => 'ok';
+  expect(() => dragArguments({ dx: 0, dy: 0, hold: 9500, during: [read], path: [{ dx: 0, dy: 0, hold: 500 }] })).toThrow(/gesture lasts past 10000 ms.*reach allowance/);
+  expect(() => dragArguments({ dx: 0, dy: 0, hold: 9800, during: [read] })).toThrow(/gesture lasts past 10000 ms.*reach allowance/);
+  expect(() => parseDrag({ layout: read }, '0 0 hold 9500 during "layout row" then 0 0 hold 500')).toThrow(/gesture lasts past 10000 ms.*reach allowance/);
+  expect(() => dragArguments({ dx: 0, dy: 0, hold: 9500, during: [read], path: [{ dx: 0, dy: 0, hold: DRAG_BOUNDS.total - 9500 - REACH_MS }] })).not.toThrow();
+  expect(() => dragArguments({ dx: 0, dy: 0, hold: DRAG_BOUNDS.total - REACH_MS, during: [read] })).not.toThrow();
+  // Moving drags and still drags without first-leg `during` add no reach allowance and keep the full 10,000 ms budget.
+  expect(() => dragArguments({ dx: 0, dy: 0, hold: 9500, during: [read], path: [{ dx: 0, dy: 40, over: 200, hold: 300 }] })).not.toThrow();
+  expect(() => dragArguments({ dx: 0, dy: 0, hold: 9500, path: [{ dx: 0, dy: 0, hold: 500, during: [read] }] })).not.toThrow();
+  const d = tickDrive();
+  await expect(d.run({ dx: 0, dy: 0, hold: 9500, during: [read], path: [{ dx: 0, dy: 0, hold: 500 }] })).rejects.toThrow(/gesture lasts past 10000 ms.*reach allowance/);
+  expect(d.asked).toEqual([]);
 });
 
 
@@ -1095,9 +1109,10 @@ test('a refused release cleans up every step and reports its own error', async (
     };
     const call = async (_, { type, x }) => step(x < 0 ? `${type} away` : type);
     const evaluate = async (js) => {
-      const name = js.includes('?.hoverVerdict ??') ? 'live verdict' : js.includes('elementFromPoint') && !js.includes('exactProbeFiles') ? 'aim' : js.includes('endHover?.()') ? 'endHover' : js.includes('releasing?.(false)') ? 'end' : js.includes('releasing?.(true)') ? 'hold' : js.includes('holds?.(false)') ? 'let go' : js.includes('exact.dropReleaseId') ? 'armed' : js.includes('exact.dropDocId') && !js.includes('exactProbeFiles') ? 'sameDoc' : js.includes('sessionStorage?.getItem') ? 'navStatus' : 'probe';
+      const name = js.includes('?.hoverVerdict ??') ? 'live verdict' : js.includes('elementFromPoint') && !js.includes('exactProbeFiles') ? 'aim' : js.includes('endHover?.()') ? 'endHover' : js.includes('releasing?.(false)') ? 'end' : js.includes('releasing?.(true)') ? 'hold' : js.includes('holds?.(false)') ? 'let go' : js.includes('exact.dropReleaseId') ? 'armed' : js.includes('exact.dropDocId') && !js.includes('exactProbeFiles') ? 'sameDoc' : js.includes('exact.lastDropOutcome') && js.includes('?.faulted') ? 'readOutcome' : js.includes('exact.lastDropOutcome') ? 'resetOutcome' : js.includes('sessionStorage?.getItem') ? 'navStatus' : 'probe';
       await step(name);
       if (name === 'end') return fails.includes('refusing release') ? 'refused-nodrop' : 'claimed';
+      if (name === 'readOutcome') return fails.includes('faulted leave');
       if (name === 'navStatus') return 'claimed';
       if (name === 'aim') return 'ok';
       if (name === 'probe' || name === 'live verdict') return fails.includes('refusing probe') ? 'forbidden' : 'copy';
@@ -1118,13 +1133,13 @@ test('a refused release cleans up every step and reports its own error', async (
   // with no new entry, and is taken as any other when the page took it after all
   const heldRelease = ['probe', 'hold', 'armed', 'dragOver', 'aim', 'drop', 'end'];
   expect(await drop(['refusing probe'], held)).toEqual({ steps: heldRelease, dragged: null });
-  expect(await drop(['refusing probe', 'refusing release'], held)).toEqual({ steps: [...heldRelease, ...awayToken], error: 'view 1 took no drop: the page refused it at release', dragged: null, refused: true });
+  expect(await drop(['refusing probe', 'refusing release'], held)).toEqual({ steps: [...heldRelease, 'resetOutcome', ...awayToken, 'readOutcome'], error: 'view 1 took no drop: the page refused it at release', dragged: null, refused: true });
   // A probe that fails after a held drag of another offer left says none is held
   const other = { x: 10, y: 10, data: { items: [{ mimeType: 'text/plain', data: 'Other' }], files: [], dragOperationsMask: 1 } };
-  expect(await drop(['probe'], other)).toEqual({ steps: ['sameDoc', ...awayToken, 'probe'], error: 'probe failed', dragged: null });
+  expect(await drop(['probe'], other)).toEqual({ steps: ['sameDoc', ...awayToken, 'readOutcome', 'probe'], error: 'probe failed', dragged: null });
   // A refusal at the release with no `drop` heard takes the drag away first, and is the page's only if that worked
-  expect(await drop(['refusing release'])).toEqual({ steps: [...released, 'end', ...awayToken], error: 'view 1 took no drop: the page refused it at release', dragged: null, refused: true });
-  expect(await drop(['refusing release', 'endHover'])).toEqual({ steps: [...released, 'end', ...awayToken],
+  expect(await drop(['refusing release'])).toEqual({ steps: [...released, 'end', 'resetOutcome', ...awayToken, 'readOutcome'], error: 'view 1 took no drop: the page refused it at release', dragged: null, refused: true });
+  expect(await drop(['refusing release', 'endHover'])).toEqual({ steps: [...released, 'end', 'resetOutcome', ...awayToken, 'readOutcome'],
     error: 'view 1 took no drop: the page refused it at release; taking the drag away failed: endHover failed', dragged: null, refused: false });
 });
 
@@ -1137,7 +1152,7 @@ test('a drag from outside the page carries custom items and marks a refusal', as
   // follows the probe
   let probed = null;
   const probes = [];
-  const evaluate = async (js) => (js.includes('exactProbeFiles') ? (probes.push(js), probed = js.includes('"x-exact/refuse"') ? 'forbidden' : js.includes('"x-exact/nothing"') ? 'cancel' : 'copy') : js.includes('?.hoverVerdict ??') ? probed : js.includes('elementFromPoint') ? 'ok' : js.includes('releasing?.(false)') ? (probed === 'forbidden' ? 'refused-nodrop' : 'claimed') : js.includes('sessionStorage?.getItem') ? 'claimed' : true);
+  const evaluate = async (js) => (js.includes('exactProbeFiles') ? (probes.push(js), probed = js.includes('"x-exact/refuse"') ? 'forbidden' : js.includes('"x-exact/nothing"') ? 'cancel' : 'copy') : js.includes('?.hoverVerdict ??') ? probed : js.includes('elementFromPoint') ? 'ok' : js.includes('releasing?.(false)') ? (probed === 'forbidden' ? 'refused-nodrop' : 'claimed') : js.includes('exact.lastDropOutcome') && js.includes('?.faulted') ? false : js.includes('sessionStorage?.getItem') ? 'claimed' : true);
   const items = [{ type: 'x-exact/landmark', data: '7' }, { type: 'x-exact/place', data: 'fuji' }];
   await fileDrag({ kind: 'dragenter', opts: { dragenter: [], text: 'Fuji', items }, id: 1, x: 10, y: 10, dragged: null, call, evaluate });
   expect(sent.at(-1).data.items).toEqual([{ mimeType: 'text/plain', data: 'Fuji' }, { mimeType: 'x-exact/landmark', data: '7' }, { mimeType: 'x-exact/place', data: 'fuji' }]);
@@ -1196,3 +1211,91 @@ test('landed and clock data track a host clock advanced by an input such as an A
   const afterData = await s.clock('+50');
   expect(afterData.clock).toBe(650);
 });
+
+// #1766 review: a plain `during` read pending past DRAG_BOUNDS.total clears `s.held` immediately and cannot clobber a later drag's `s.held`.
+test('a timed-out plain during read clears s.held immediately and cannot clear a later drag\'s s.held', async () => {
+  const saved = DRAG_BOUNDS.total;
+  DRAG_BOUNDS.total = 40;
+  try {
+    let settleLate;
+    const s = {
+      contact: null, held: null, now: 0,
+      async layout() { return { nodes: [{ id: 1, x: 0, y: 0, w: 200, h: 200 }], viewport: { w: 400, h: 800 } }; },
+      async op() { return { lines: [], next: 0 }; },
+      async pointer(phase) { if (phase === 'up' || phase === 'cancel') s.contact = null; return { at: [100, 100], delivery: 'platform' }; },
+      async landed(r) { return r; },
+    };
+    const carrier = { async input() { return { at: [100, 100], delivery: 'platform', contact: true }; } };
+    const lateOp = () => new Promise(resolve => { settleLate = resolve; });
+    await expect(dragTap({ s, carrier, node: { id: 1 }, target: 'card', host: 'web', timing: 'agent', tapRefusal: async (_, __, e) => e },
+      { dx: 20, dy: 0, over: 10, during: [lateOp] })).rejects.toThrow('outlasted 40 ms');
+    expect(s.held).toBeNull();
+    // Simulate a second drag holding `s.held`; settling the stale timed-out read must not clear it.
+    s.held = 'other-card';
+    settleLate('late');
+    await Promise.resolve();
+    await new Promise(r => setTimeout(r, 5));
+    expect(s.held).toBe('other-card');
+  } finally { DRAG_BOUNDS.total = saved; }
+});
+
+// #1766 review: cancelling a paused move, pressing a new contact, and resuming the stale move must not deliver up/cancel to the new contact.
+test('a cancelled and resumed stale move refuses without delivering up or cancel to a newer contact', async () => {
+  const { sessionInput } = await import('./agent-input.mjs');
+  let resumeMove;
+  const phases = [], s = {
+    contact: null, held: null, now: 0,
+    async layout() { return { nodes: [{ id: 1, x: 0, y: 0, w: 200, h: 200 }], viewport: { w: 400, h: 800 } }; },
+    async op() { return { lines: [], next: 0 }; },
+    async clock(spec) { s.now += Number(spec.slice(1)); return {}; },
+    async landed(r) { return r; },
+  };
+  const carrier = {
+    async input(id, phase, opts) {
+      phases.push([phase, opts]);
+      if (phase === 'down') return { at: [100, 100], delivery: 'platform', contact: true };
+      if (phase === 'move') return new Promise(resolve => { resumeMove = () => resolve({ at: [120, 100], delivery: 'platform' }); });
+      return { at: [120, 100], delivery: 'platform' };
+    },
+  };
+  Object.assign(s, sessionInput(s, { carrier, host: 'web', timing: 'platform' }));
+  const firstDrag = dragTap({ s, carrier, node: { id: 1 }, target: 'card', host: 'web', timing: 'platform', tapRefusal: async (_, __, e) => e },
+    { dx: 20, dy: 0, over: 100 });
+  while (!resumeMove) await new Promise(r => setTimeout(r, 1));
+  const newerContact = { x: 10, y: 10 };
+  // Cancel old contact and press a new one before the stale move finishes.
+  s.contact = null;
+  s.contact = newerContact;
+  resumeMove();
+  await expect(firstDrag).rejects.toThrow('contact ended during drag');
+  expect(s.contact).toBe(newerContact);
+  expect(phases.map(([p]) => p)).toEqual(['down', 'move']);
+});
+
+// #1766 review: interrupting a multi-sample Chromium mouse move lifts at the last delivered sample rather than the press point.
+need('chrome', chromium().unavailable)('interrupting a multi-sample Chromium mouse move updates contact before lift', async () => {
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response(`<!doctype html>
+    <style>body{margin:0}#pad{width:400px;height:400px}</style>
+    <main id="exact-root" data-boot-ms="0"><div id="pad"></div></main>
+    <script>
+      globalThis.moves = []; globalThis.upAt = null;
+      window.addEventListener('mousemove', e => { if (e.buttons & 1) globalThis.moves.push(e.clientX); });
+      window.addEventListener('mouseup', e => { globalThis.upAt = e.clientX; });
+      globalThis.exact = {ready: Promise.resolve(), views: new Map([[1, document.querySelector('#pad')]]),
+        agentSettled: async req => ({clock:0, nodes: req.op === 'layout' ? [{id:1, x:0, y:0, w:400, h:400}] : []})};
+    </script>`, { headers: { 'content-type': 'text/html' } }) });
+  let session;
+  try {
+    session = await open({ host: 'web', url: server.url.href, size: [400, 400] });
+    const c = session.carrier;
+    await c.input(1, 'down', { x: 20, y: 20, mouse: true });
+    const moving = c.input(null, 'move', { x: 320, y: 20, ms: 400 });
+    for (let i = 0; i < 100 && (await c.evaluate('globalThis.moves.length')) < 2; i++) await new Promise(r => setTimeout(r, 5));
+    const up = await c.input(null, 'up', {});
+    const moved = await moving;
+    const upX = await c.evaluate('globalThis.upAt');
+    expect(up.at[0]).toBeGreaterThan(20);
+    expect(upX).toBeGreaterThan(20);
+    expect(moved.error).toContain('contact ended during move');
+  } finally { try { await session?.close(); } finally { server.stop(true); } }
+}, 30_000);

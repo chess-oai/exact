@@ -3,6 +3,7 @@ import UIKit
 import XCTest
 @testable import ExactKit
 @testable import ExactControls
+@testable import ExactDialogs
 
 /// A hardware keyboard reaches and operates controls, as on macOS: Tab and
 /// Shift-Tab walk the sequential order — inputs and pressables in tree
@@ -79,7 +80,7 @@ final class KeyboardFocusIOSTests: XCTestCase {
         p.views[11] = a; p.views[12] = b
         window.makeKeyAndVisible()
         var heard: [String] = []
-        p.onFocusEvent = { at, kind, target, related in heard.append("\(at):\(kind):\(target):\(related ?? "-")") }
+        p.onFocusEvent = { at, kind, target, related, _ in heard.append("\(at):\(kind):\(target):\(related ?? "-")") }
         XCTAssertFalse(wrapper.canBecomeFirstResponder)
         XCTAssertTrue(a.becomeFirstResponder())
         tab(a)
@@ -134,7 +135,7 @@ final class KeyboardFocusIOSTests: XCTestCase {
         var heard: [String] = []
         p.onFocus = { heard.append("focus:\($0)") }
         p.onBlur = { heard.append("blur:\($0)") }
-        p.onFocusEvent = { _, kind, target, related in heard.append("\(kind):\(target):\(related ?? "-")") }
+        p.onFocusEvent = { _, kind, target, related, _ in heard.append("\(kind):\(target):\(related ?? "-")") }
         XCTAssertFalse(area.isEditable)
         XCTAssertTrue(area.becomeFirstResponder())
         area.selectedRange = NSRange(location: 0, length: 3)
@@ -160,7 +161,7 @@ final class KeyboardFocusIOSTests: XCTestCase {
                 heard.append("blur")
                 p.apply(wireBatch([["op": "destroy", "id": 20], ["op": "destroy", "id": 11]]))
             }
-            p.onFocusEvent = { at, kind, target, related in
+            p.onFocusEvent = { at, kind, target, related, _ in
                 heard.append("\(at):\(kind):\(target):\(related ?? "-")")
                 if at == 20 { outgoing.fulfill() }
             }
@@ -177,7 +178,7 @@ final class KeyboardFocusIOSTests: XCTestCase {
         defer { window.endEditing(true); window.isHidden = true }
         let field = try XCTUnwrap(p.views[11]?.field)
         var heard: [String] = []
-        p.onFocusEvent = { _, kind, target, related in heard.append("\(kind):\(target):\(related ?? "-")") }
+        p.onFocusEvent = { _, kind, target, related, _ in heard.append("\(kind):\(target):\(related ?? "-")") }
         XCTAssertTrue(field.becomeFirstResponder())
         p.onInput = { _, _ in p.apply(wireBatch([["op": "props", "id": 11, "set": ["id": "renamed"]]])) }
         field.insertText("!")
@@ -568,6 +569,245 @@ final class KeyboardFocusIOSTests: XCTestCase {
         input.isHidden = false
         input.removeFromSuperview()
         XCTAssertTrue(p.viewport.focusItems(in: all).isEmpty, "and it closes when the field leaves")
+    }
+
+    /// (1a) `GlassGroups.moving` (a container gaining a clip box, scroller, or
+    /// material around a focused control) keeps `focusVisible` and its ring for
+    /// keyboard focus, and keeps touch focus unringed.
+    func testGlassGroupsMovingPreservesFocusRing() throws {
+        let p = Presenter()
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "button", "handlers": ["press"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 200.0, "h": 120.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 10.0, "w": 120.0, "h": 40.0],
+        ]))
+        let container = try XCTUnwrap(p.views[1]), button = try XCTUnwrap(p.views[2])
+
+        p.moveFocus(backward: false)
+        XCTAssertTrue(button.isFirstResponder)
+        XCTAssertTrue(button.focusVisible)
+        XCTAssertNotNil(button.focusRing)
+
+        // Gaining a scroller reparents children inside `GlassGroups.moving`.
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["overflow_y": "scroll"]]]))
+        XCTAssertNotNil(container.scroll)
+        XCTAssertTrue(button.isFirstResponder, "focus returns after reparenting")
+        XCTAssertTrue(button.focusVisible, "keyboard focusVisible survives GlassGroups.moving")
+        XCTAssertNotNil(button.focusRing, "focus ring survives GlassGroups.moving")
+
+        // Touch focus stays unringed across `GlassGroups.moving`.
+        _ = button.resignFirstResponder()
+        XCTAssertTrue(button.becomeFirstResponder())
+        XCTAssertFalse(button.focusVisible)
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["overflow_y": "hidden"]]]))
+        XCTAssertTrue(button.isFirstResponder)
+        XCTAssertFalse(button.focusVisible, "touch focus stays unringed across GlassGroups.moving")
+        XCTAssertNil(button.focusRing)
+    }
+
+    /// (1b) Closing a dialog sheet restores `focusVisible` and its ring when the
+    /// previous responder had keyboard focus, and leaves touch focus unringed.
+    func testClosedDialogSheetRestoresFocusRingOnlyForKeyboardFocus() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "a dialog sheet needs a scene's window") }
+        let p = Presenter()
+        let host = UIViewController()
+        let w = UIWindow(windowScene: scene)
+        w.frame = w.screen.bounds; w.rootViewController = host; w.makeKeyAndVisible()
+        p.viewport.frame = host.view.bounds
+        host.view.addSubview(p.viewport)
+        window = w
+        defer { p.menus.reset(); host.dismiss(animated: false); w.isHidden = true }
+
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "button", "handlers": ["press"]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["id": "sheet", "semanticTag": "dialog"]],
+            ["op": "create", "id": 4, "kind": "view", "props": ["id": "body"]],
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 20.0, "y": 20.0, "w": 120.0, "h": 44.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 300.0, "h": 180.0],
+            ["op": "frame", "id": 4, "x": 0.0, "y": 0.0, "w": 200.0, "h": 60.0],
+        ]))
+        p.viewport.layoutIfNeeded()
+        let button = try XCTUnwrap(p.views[2]), dialog = try XCTUnwrap(p.views[3])
+
+        // Keyboard focus -> open modal -> close modal: focus returns with its ring.
+        p.moveFocus(backward: false)
+        XCTAssertTrue(button.isFirstResponder && button.focusVisible && button.focusRing != nil)
+        p.dialogCommand("showModal", "sheet")
+        waitFor("sheet opens") { host.presentedViewController is DialogSheetController && !p.menus.inTransition }
+        XCTAssertFalse(button.isFirstResponder)
+        p.dialogs.close(dialog, animated: false)
+        waitFor("sheet closes") { host.presentedViewController == nil }
+        XCTAssertTrue(button.isFirstResponder)
+        XCTAssertTrue(button.focusVisible, "keyboard focusVisible returns when dialog closes")
+        XCTAssertNotNil(button.focusRing)
+
+        // Touch focus -> open modal -> close modal: focus returns unringed.
+        _ = button.resignFirstResponder()
+        XCTAssertTrue(button.becomeFirstResponder())
+        XCTAssertFalse(button.focusVisible)
+        p.dialogCommand("showModal", "sheet")
+        waitFor("sheet reopens") { host.presentedViewController is DialogSheetController && !p.menus.inTransition }
+        p.dialogs.close(dialog, animated: false)
+        waitFor("sheet closes again") { host.presentedViewController == nil }
+        XCTAssertTrue(button.isFirstResponder)
+        XCTAssertFalse(button.focusVisible, "touch focus returns unringed when dialog closes")
+        XCTAssertNil(button.focusRing)
+    }
+
+    /// (2) An action's `focus()` shows the focus ring while a hardware keyboard
+    /// drives, and hides it after a touch or before any keyboard input.
+    func testActionFocusShowsRingOnlyWhileHardwareKeyboardDrives() {
+        let (p, first, _, _, last) = fixture()
+        first.applyProps(set: ["id": "first"], clear: [])
+        last.applyProps(set: ["id": "last"], clear: [])
+
+        // Before any keyboard input: action focus shows no ring.
+        p.focusElement(["last"])
+        XCTAssertTrue(last.isFirstResponder)
+        XCTAssertFalse(last.focusVisible)
+        XCTAssertNil(last.focusRing)
+
+        // A shortcut chord does not switch to keyboard modality.
+        _ = p.keyDown(at: last, "k", held: "Meta+")
+        p.focusElement(["first"])
+        XCTAssertTrue(first.isFirstResponder)
+        XCTAssertNil(first.focusRing, "shortcut chord alone does not ring action focus")
+
+        // A plain hardware key switches to keyboard modality: action focus shows the ring.
+        _ = p.keyDown(at: first, "Enter")
+        p.focusElement(["last"])
+        XCTAssertTrue(last.isFirstResponder)
+        XCTAssertTrue(last.focusVisible)
+        XCTAssertNotNil(last.focusRing, "action focus rings target while hardware keyboard drives")
+
+        // A touch clears keyboard modality: action focus shows no ring again.
+        last.touchesBegan([UITouch()], with: nil)
+        p.focusElement(["first"])
+        XCTAssertTrue(first.isFirstResponder)
+        XCTAssertFalse(first.focusVisible)
+        XCTAssertNil(first.focusRing, "touch clears keyboard modality for action focus")
+    }
+
+    /// (3 & 4) `focusVisible` updates `:focus-visible` look styling via
+    /// `lookState(focus:)`, and restyling corners or `accent-color` (own or
+    /// inherited) redraws the focus ring's path and colour without a bounds change.
+    func testFocusVisibleLookAndRestyledCornersOrAccentRedrawFocusRing() throws {
+        let p = Presenter()
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        let black: [Int] = [0, 0, 0, 255]
+        let green: [Int] = [0, 255, 0, 255]
+        let red: [Int] = [255, 0, 0, 255]
+        let blue: [Int] = [0, 0, 255, 255]
+        let purple: [Int] = [128, 0, 128, 255]
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["accent_color": red]],
+            ["op": "create", "id": 2, "kind": "button", "handlers": ["press"],
+             "style": ["border_color_top": black, "border_radius": 0,
+                       "looks": ["focus_visible": ["border_color_top": green]]]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 240.0, "h": 120.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 10.0, "w": 120.0, "h": 40.0],
+        ]))
+        let parent = try XCTUnwrap(p.views[1]), button = try XCTUnwrap(p.views[2])
+
+        // (3) `:focus-visible` look applies when keyboard focus lands and clears when it leaves.
+        p.moveFocus(backward: false)
+        XCTAssertEqual(button.style["border_color_top"], .array(green.map { .number(Double($0)) }), ":focus-visible look active")
+        let ring = try XCTUnwrap(button.focusRing)
+        let squarePath = try XCTUnwrap(ring.path)
+        let initialStroke = try XCTUnwrap(ring.strokeColor)
+
+        // (4a) Restyling border-radius without changing bounds redraws the ring's path.
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["border_color_top": black, "border_radius": 16,
+                                                              "looks": ["focus_visible": ["border_color_top": green]]]]]))
+        let roundedPath = try XCTUnwrap(button.focusRing?.path)
+        XCTAssertNotEqual(squarePath, roundedPath, "corner radius change redraws focusRing path")
+
+        // (4b) Restyling own accent-color without changing bounds redraws the ring's stroke colour.
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["border_color_top": black, "border_radius": 16, "accent_color": blue,
+                                                              "looks": ["focus_visible": ["border_color_top": green]]]]]))
+        let ownAccentStroke = try XCTUnwrap(button.focusRing?.strokeColor)
+        XCTAssertNotEqual(ownAccentStroke, initialStroke, "own accent-color change redraws focusRing strokeColor")
+
+        // (4c) Clearing own accent-color and changing ancestor accent-color updates ring via tintColorDidChange.
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["border_color_top": black, "border_radius": 16,
+                                                              "looks": ["focus_visible": ["border_color_top": green]]]]]))
+        p.apply(wireBatch([["op": "style", "id": 1, "style": ["accent_color": purple]]]))
+        XCTAssertEqual(button.focusRing?.strokeColor, parent.tintColor.cgColor, "ancestor accent-color change updates focusRing strokeColor")
+
+        // Blur clears `:focus-visible` look.
+        _ = button.resignFirstResponder()
+        XCTAssertEqual(button.style["border_color_top"], .array(black.map { .number(Double($0)) }), ":focus-visible look cleared on blur")
+    }
+
+    /// (5) `Presenter.moveFocus` does not scroll back to the control Tab reached
+    /// when its `focus` handler moved focus elsewhere.
+    func testMoveFocusDoesNotScrollBackWhenFocusHandlerMovesFocusElsewhere() throws {
+        let p = Presenter()
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 200))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 2, "kind": "button", "props": ["id": "top"], "handlers": ["press", "focus"]],
+            ["op": "create", "id": 3, "kind": "button", "props": ["id": "bottom"], "handlers": ["press"]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 120.0],
+            ["op": "content", "id": 1, "w": 320.0, "h": 1000.0],
+            ["op": "frame", "id": 2, "x": 10.0, "y": 20.0, "w": 120.0, "h": 40.0],
+            ["op": "frame", "id": 3, "x": 10.0, "y": 800.0, "w": 120.0, "h": 40.0],
+        ]))
+        let scroller = try XCTUnwrap(p.views[1]?.scroll)
+        let top = try XCTUnwrap(p.views[2]), bottom = try XCTUnwrap(p.views[3])
+        scroller.contentOffset = CGPoint(x: 0, y: 740)
+
+        p.onFocus = { id in if id == top.id { p.focusElement(["bottom"]) } }
+        defer { p.onFocus = nil }
+
+        XCTAssertTrue(p.moveFocus(backward: false))
+        XCTAssertTrue(bottom.isFirstResponder, "focus handler moved focus to bottom")
+        XCTAssertNotNil(bottom.focusRing, "bottom shows the keyboard ring from action focus()")
+        XCTAssertNil(top.focusRing, "top keeps no ring")
+        XCTAssertGreaterThanOrEqual(scroller.contentOffset.y, 700, "moveFocus must not scroll back to top after focus moved to bottom")
+    }
+
+    func testFocusedNodeFindsHeaderFieldAndConsumesPendingLaunchAutofocus() throws {
+        let p = Presenter()
+        p.launchAutofocusReleased = false
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        let search = NodeView(id: 10, kind: "input", presenter: p)
+        search.frame = CGRect(x: 0, y: 0, width: 200, height: 40)
+        p.root.addSubview(search)
+        p.views[search.id] = search
+        let header = UITextField(frame: CGRect(x: 0, y: 0, width: 200, height: 36))
+        window.addSubview(header)
+        defer { header.removeFromSuperview(); search.headerField = nil }
+        search.headerField = header
+        XCTAssertTrue(header.becomeFirstResponder())
+        XCTAssertTrue(p.focusedNode === search, "focusedNode must recognize an input's focused headerField")
+        p.restarted(foundFocus: p.focusedNode != nil)
+        XCTAssertTrue(p.launchAutofocusReleased, "finding focus in headerField must consume pending launch autofocus")
     }
 }
 #endif

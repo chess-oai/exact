@@ -30,10 +30,13 @@ final class SpringLoadIOS: NSObject, UISpringLoadedInteractionBehavior {
 
     func sync() {
         guard let presenter else { return }
+        let springIDs = presenter.chrome.ids("springload")
+        if springIDs.isEmpty && interactions.isEmpty && parkedViews.count == 0 { return }
         var wanted: [UInt32: NodeView] = [:]
-        for v in presenter.views.values where v.props["springload"] == "true" {
+        for id in springIDs {
+            guard let v = presenter.views[id], v.props["springload"] == "true" else { continue }
             if Self.ownedByProjection(v, in: presenter) { continue }
-            wanted[v.id] = v
+            wanted[id] = v
         }
 
         for (id, interaction) in interactions where wanted[id] == nil || interaction.view !== wanted[id] {

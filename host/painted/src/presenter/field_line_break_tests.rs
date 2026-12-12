@@ -245,6 +245,84 @@ fn the_hatch_limits_then_sanitizes_a_whole_field_value() {
 }
 
 #[test]
+fn the_hatch_sanitizes_number_url_and_email_values_per_html() {
+    #[derive(Default)]
+    struct WriteEach;
+    impl Hatches for WriteEach {
+        fn element(&mut self, e: &Element, _: &mut Context<'_, Self>) {
+            if !e.is_new() {
+                return;
+            }
+            match e.data("send").as_deref() {
+                Some("bad-num") => e.input("abc"),
+                Some("plus-num") => e.input("+12"),
+                Some("good-num") => e.input("-1.5e2"),
+                Some("url") => e.input(" \thttps://a.test\r\n "),
+                Some("email") => e.input(" \ta@b.c\u{c} "),
+                _ => {}
+            }
+        }
+    }
+
+    let mut p = boot(
+        r#"component App
+  view
+    column
+      input hatch="w" data-send="bad-num" type="number" testId="bad-num" value="7"
+      input hatch="w" data-send="plus-num" type="number" testId="plus-num" value="7"
+      input hatch="w" data-send="good-num" type="number" testId="good-num" value="7"
+      input hatch="w" data-send="url" type="url" testId="url" value="old"
+      input hatch="w" data-send="email" type="email" testId="email" value="old"
+"#,
+    );
+    p.set_hatches(Some(install::<WriteEach>(&["w"])));
+    let _ = p.frame();
+    p.first_pixel();
+    p.hatch_turn();
+    for (name, expected) in [
+        ("bad-num", ""),
+        ("plus-num", ""),
+        ("good-num", "-1.5e2"),
+        ("url", "https://a.test"),
+        ("email", "a@b.c"),
+    ] {
+        let field = id(&p, name);
+        assert_eq!(p.field_text(field), expected, "{name}");
+        assert_eq!(
+            p.field_selection(field),
+            FieldSelection::caret(expected.encode_utf16().count() as u32),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn url_and_email_trim_bound_outer_whitespace_but_keep_typed_trailing_space_draft() {
+    let mut p = boot(
+        r#"component App
+  state addr = " \t\u{000c}a@b.c \t "
+  state link = " \thttps://a.test\u{000c} "
+  action setAddr(v: string)
+    addr = v
+  action setLink(v: string)
+    link = v
+  view
+    column width=400 height=600
+      input testId="email" type="email" value=addr input=setAddr
+      input testId="url" type="url" value=link input=setLink
+"#,
+    );
+    let email = id(&p, "email");
+    let url = id(&p, "url");
+    assert_eq!(p.field_text(email), "a@b.c");
+    assert_eq!(p.field_text(url), "https://a.test");
+    p.type_text(email, "a@b.c ").unwrap();
+    p.type_text(url, "https://a.test ").unwrap();
+    assert_eq!(p.field_text(email), "a@b.c ");
+    assert_eq!(p.field_text(url), "https://a.test ");
+}
+
+#[test]
 fn typed_text_outlasts_a_bound_value_that_changes_only_in_line_breaks() {
     let mut p = boot(
         r#"component App
@@ -285,4 +363,70 @@ fn typed_text_outlasts_a_bound_value_that_changes_only_in_line_breaks() {
     p.tap(id(&p, "other")).unwrap();
     assert_eq!(p.field_text(line), "abc");
     assert_eq!(p.field_text(area), "a\nbc");
+}
+
+#[test]
+fn an_input_with_invalid_type_behaves_as_text_for_maxlength_line_breaks_selection_and_filtering() {
+    // Bound value strips line breaks, typing honours maxlength, and selection API
+    // reports the true caret (not clamped to end like email/number) and admits setRangeText.
+    let mut p = boot(
+        r#"component App
+  state v = "a\nb"
+  state sel = ""
+  action onInput(next: string, e: InputEvent)
+    v = next.replaceAll("!", "")
+    sel = `${e.selectionStart}-${e.selectionEnd}`
+  action selectMid
+    setSelectionRange("u", 1, 1)
+  action replaceMid
+    setRangeText("u", "Z", 1, 2, "end")
+  view
+    column width=400 height=600
+      input id="u" testId="u" type="unknown" value=v maxlength=4 input=onInput
+      text sel testId="sel"
+      button "Mid" press=selectMid testId="mid" height=30
+      button "Replace" press=replaceMid testId="replace" height=30
+"#,
+    );
+    let field = id(&p, "u");
+    // Bound line breaks are stripped as HTML's text state does.
+    assert_eq!(p.field_text(field), "ab");
+    assert!(p.set_focus(Some(field), 0.).is_none());
+
+    // Selection API works: setSelectionRange moves caret to 1-1 and typing reports it.
+    p.tap(id(&p, "mid")).unwrap();
+    p.run_commands(<()>::default);
+    assert_eq!(p.field_selection(field), FieldSelection::caret(1));
+    assert!(p.set_focus(Some(field), 0.).is_none());
+
+    // Filtering rewrite (`!` stripped) preserves the caret through `after_field_input`'s
+    // `filtering_field` path rather than jumping to the end.
+    p.field_key(field, "!", 0.);
+    assert_eq!(p.field_text(field), "ab");
+    assert_eq!(p.field_selection(field), FieldSelection::caret(1));
+    let sel_text = p
+        .host()
+        .kernel()
+        .node(id(&p, "sel"))
+        .unwrap()
+        .props
+        .str(PropId::Text);
+    assert_eq!(sel_text, Some("2-2"));
+
+    // Typing respects `maxlength=4` (only 2 chars fit into "ab").
+    p.field_key(field, "w", 0.);
+    p.field_key(field, "x", 0.);
+    p.field_key(field, "y", 0.);
+    assert_eq!(p.field_text(field), "awxb");
+    assert_eq!(p.field_selection(field), FieldSelection::caret(3));
+
+    // `setRangeText` is admitted (not refused as lacking a selection API).
+    p.tap(id(&p, "replace")).unwrap();
+    p.run_commands(<()>::default);
+    assert_eq!(p.field_text(field), "aZxb");
+    assert_eq!(p.field_selection(field), FieldSelection::caret(2));
+
+    // Whole-field typing also honours `maxlength=4`.
+    p.type_text(field, "123456").unwrap();
+    assert_eq!(p.field_text(field), "1234");
 }

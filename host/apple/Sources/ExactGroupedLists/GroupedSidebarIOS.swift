@@ -81,18 +81,20 @@ extension GroupedListView {
             owner.groundChanged()
         }
         let beside = host.presenter.navigation.showsAsSidebar(owner)
-        guard beside != sidebar else { return false }
+        let keeps = host.presenter.navigation.keepsSelection(owner)
+        guard beside != sidebar || keeps != keepsPaneSelection else { return false }
         sidebar = beside
+        keepsPaneSelection = keeps
         return true
     }
 
-    /// The sidebar's row whose detail shows is selected, and no other. UIKit
+    /// The sidebar's (or supplementary list's) row whose next-column route shows is selected, and no other. UIKit
     /// keeps a sidebar's selection, where a table's default
     /// `clearsSelectionOnViewWillAppear` cleared it as the split expanded
     /// again (LLP 1127 §1, item 7). While the runner cannot say which row
     /// that is, the selection stays.
     func selectDetailRow() {
-        guard sidebar, let shown = host.presenter.navigation.sidebarSelection(owner) else { return }
+        guard keepsPaneSelection, let shown = host.presenter.navigation.sidebarSelection(owner) else { return }
         let wanted = shown.flatMap { source.indexPath(for: $0) }
         let current = collection.indexPathsForSelectedItems ?? []
         for path in current where path != wanted { collection.deselectItem(at: path, animated: false) }

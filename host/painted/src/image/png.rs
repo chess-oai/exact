@@ -464,7 +464,7 @@ impl DecodePlan {
     }
 
     #[cfg(windows)]
-    fn streamed(mut self) -> Option<Self> {
+    pub(super) fn streamed(mut self) -> Option<Self> {
         if !self.header.is_wic_baseline_jpeg() {
             return None;
         }
@@ -670,6 +670,22 @@ pub(super) fn pure_platform_scratch(header: Header, pixels: (u32, u32)) -> Resul
     } else {
         0
     };
+    if header.format == PlatformFormat::Jpeg {
+        // `pure::decode_jpeg` drops the decoder and encoded bytes before
+        // `sample_oriented` allocates the row and area buffers, so phase 1
+        // and phase 2 scratch never coexist.
+        let phase1 = header
+            .metadata
+            .encoded_bytes
+            .checked_add(jpeg_padded_w.checked_mul(1024).ok_or(Refusal::Overflow)?)
+            .and_then(|n| n.checked_add(1024 * 1024))
+            .ok_or(Refusal::Overflow)?;
+        let phase2 = row_buf.checked_add(area).ok_or(Refusal::Overflow)?;
+        return stored_pixels
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(phase1.max(phase2)))
+            .ok_or(Refusal::Overflow);
+    }
     header
         .metadata
         .encoded_bytes

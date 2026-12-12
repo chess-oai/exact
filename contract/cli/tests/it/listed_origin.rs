@@ -351,9 +351,34 @@ fn compiler_refuses_invalid_listed_spellings_and_disallowed_settings_via_single_
             "cannot have sync `peekSync`",
         ),
         (
-            "permission on interface",
+            "permission without whilePrompt or denied",
             r#"{"kind":"interface","name":"@scratch/listed","permission":{"name":"p","status":"peek"},"names":[{"source":"peek","answers":"string","origin":{"input":["window"]}}]}"#,
-            "cannot carry setting `permission`",
+            "invalid `permission`",
+        ),
+        (
+            "permission with requires",
+            r#"{"kind":"interface","name":"@scratch/listed","permission":{"name":"p","denied":"NotAllowedError","whilePrompt":{"error":"NotAllowedError"},"requires":{"macos":["other"]}},"names":[{"source":"peek","answers":"string","origin":{"input":["window"]}}]}"#,
+            "invalid `permission`",
+        ),
+        (
+            "permission with choices",
+            r#"{"kind":"interface","name":"@scratch/listed","permission":{"name":"p","denied":"NotAllowedError","whilePrompt":{"error":"NotAllowedError"},"choices":{"limited":{}}},"names":[{"source":"peek","answers":"string","origin":{"input":["window"]}}]}"#,
+            "invalid `permission`",
+        ),
+        (
+            "permission with wildcard name",
+            r#"{"kind":"interface","name":"@scratch/listed","permission":{"name":"p.*","denied":"NotAllowedError","whilePrompt":{"error":"NotAllowedError"}},"names":[{"source":"peek","answers":"string","origin":{"input":["window"]}}]}"#,
+            "invalid `permission`",
+        ),
+        (
+            "permission status names listed row",
+            r#"{"kind":"interface","name":"@scratch/listed","permission":{"name":"p","status":"peek","denied":"NotAllowedError","whilePrompt":{"error":"NotAllowedError"}},"names":[{"source":"peek","answers":"string","origin":{"input":["window"]}}]}"#,
+            "invalid `permission`",
+        ),
+        (
+            "permission list on interface",
+            r#"{"kind":"interface","name":"@scratch/listed","permission":[{"name":"a","status":"st","field":"state","denied":"NotAllowedError","whilePrompt":{"error":"NotAllowedError"}},{"name":"b","status":"st","field":"b","denied":"NotAllowedError","whilePrompt":{"error":"NotAllowedError"}}],"names":[{"source":"st","answers":"string"},{"source":"peek","answers":"string","permission":"a","origin":{"input":["window"]}}]}"#,
+            "cannot carry setting `permissionList`",
         ),
         (
             "object nameGrants",
@@ -414,6 +439,26 @@ fn compiler_refuses_invalid_listed_spellings_and_disallowed_settings_via_single_
             "interface substitute implementation",
             r#"{"kind":"interface","name":"@scratch/listed","substitute":"implementation","names":[{"source":"peek","answers":"string","origin":{"input":["window"]}}]}"#,
             "cannot carry setting `implementation`",
+        ),
+        (
+            "raises inside substitute",
+            r#"{"kind":"interface","name":"@scratch/listed","shapes":{"S":{"ok":"bool"}},"names":[{"source":"peek","live":true,"answers":"S","origin":{"input":["window"]},"substitute":{"raises":{"events":["ev"],"installed":"ok"}}},{"event":"ev","raised":"emit","on":"root","hold":4,"args":[]}]}"#,
+            "not inside `substitute`",
+        ),
+        (
+            "raises on non-live source",
+            r#"{"kind":"interface","name":"@scratch/listed","shapes":{"S":{"ok":"bool"}},"names":[{"source":"peek","answers":"S","origin":{"input":["window"]},"raises":{"events":["ev"],"installed":"ok"}},{"event":"ev","raised":"emit","on":"root","hold":4,"args":[]}]}"#,
+            "valid only on a live source",
+        ),
+        (
+            "raises undeclared event",
+            r#"{"kind":"interface","name":"@scratch/listed","shapes":{"S":{"ok":"bool"}},"names":[{"source":"peek","live":true,"answers":"S","origin":{"input":["window"]},"raises":{"events":["missing"],"installed":"ok"}}]}"#,
+            "undeclared event `missing`",
+        ),
+        (
+            "raises non-bool installed field",
+            r#"{"kind":"interface","name":"@scratch/listed","shapes":{"S":{"ok":"string"}},"names":[{"source":"peek","live":true,"answers":"S","origin":{"input":["window"]},"raises":{"events":["ev"],"installed":"ok"}},{"event":"ev","raised":"emit","on":"root","hold":4,"args":[]}]}"#,
+            "not a `bool` field",
         ),
     ];
 

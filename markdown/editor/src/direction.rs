@@ -22,6 +22,12 @@ pub fn auto_directions(source: &str, atoms: &md::Atoms) -> Vec<u8> {
     auto_of(source, &md::style_with(source, None, atoms))
 }
 
+/// [`auto_directions`] for literal text with inline atoms (`style_atoms`),
+/// passing over atoms while treating all other characters as literal text.
+pub fn auto_directions_atoms(source: &str, atoms: &md::Atoms) -> Vec<u8> {
+    auto_of(source, &md::style_atoms(source, atoms))
+}
+
 /// [`auto_directions`] over `styled`, the styling of `source` with nothing
 /// revealed.
 pub(crate) fn auto_of(source: &str, styled: &md::Styled) -> Vec<u8> {

@@ -26,7 +26,10 @@ fn an_entry_plan_boots_by_its_kind_and_a_running_boot_refuses_it() {
     let plan = entry_plan();
     let rt = handles::exact_create();
     let len = put(rt, &plan);
-    let refused = out(rt, handles::exact_boot_plan(rt, len, 200.0, 100.0));
+    let refused = out(
+        rt,
+        handles::exact_boot_plan(rt, len, 200.0, 100.0, std::ptr::null(), 0),
+    );
     assert!(refused.contains("WrongEntry"), "{refused}");
 
     let mut bytes = plan.clone();
@@ -34,7 +37,7 @@ fn an_entry_plan_boots_by_its_kind_and_a_running_boot_refuses_it() {
     put(rt, &bytes);
     let refused = out(
         rt,
-        handles::exact_boot_entry(rt, plan.len(), 5, 0, 0, 200.0, 100.0),
+        handles::exact_boot_entry(rt, plan.len(), 5, 0, 0, 200.0, 100.0, std::ptr::null(), 0),
     );
     assert!(refused.contains("WrongEntry"), "{refused}");
 
@@ -43,7 +46,7 @@ fn an_entry_plan_boots_by_its_kind_and_a_running_boot_refuses_it() {
     put(rt, &bytes);
     let batch = out(
         rt,
-        handles::exact_boot_entry(rt, plan.len(), 4, 0, 0, 200.0, 100.0),
+        handles::exact_boot_entry(rt, plan.len(), 4, 0, 0, 200.0, 100.0, std::ptr::null(), 0),
     );
     assert!(batch.contains("\"text\":\"Hello\""), "{batch}");
     assert!(batch.contains("\"error\":null"), "{batch}");

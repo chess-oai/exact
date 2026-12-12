@@ -184,8 +184,27 @@ fn resolved_rows_give_the_same_diagnostics_as_inline_rows() {
             &label,
             "class=Dim",
             r#"visibility="hidden""#,
-            &[(ITEM, BAD_TEXT)],
+            &[(
+                ITEM,
+                "this button, whose face holds no symbol or words to draw",
+            )],
             &[],
+        ),
+        (
+            "hidden-second-symbol",
+            &button(r#"image "symbol:add"|image "symbol:info" ROWS"#),
+            "class=Dim",
+            r#"visibility="hidden""#,
+            &[],
+            MAC_FACE,
+        ),
+        (
+            "computed-visibility-symbol",
+            &button(r#"image "symbol:add"|image "symbol:info" ROWS"#),
+            "class=(on ? Dim : Spaced)",
+            r#"visibility=(on ? "hidden" : none) margin-left=(on ? none : 4)"#,
+            &[],
+            MAC_FACE,
         ),
         (
             "optional-title",
@@ -492,4 +511,76 @@ fn lowering_diagnoses_an_invalid_class_before_the_header_is_read() {
         );
         assert!(warnings.is_empty(), "{name}: {warnings:?}");
     }
+}
+
+#[test]
+fn custom_header_button_visibility_hides_parts_and_native_button_refuses_it() {
+    let titled = |button: &str| format!("header|  {HEADING}|  {}", button.replace('|', "|  "));
+    for (name, face, refusal) in [
+        (
+            "hidden-second-symbol",
+            r#"image "symbol:add"|image "symbol:info" visibility="hidden""#,
+            "",
+        ),
+        (
+            "hidden-box-second-symbol",
+            r#"image "symbol:add"|row visibility="hidden"|  image "symbol:info""#,
+            "",
+        ),
+        (
+            "visible-inside-hidden-box",
+            r#"row visibility="hidden"|  image "symbol:add" visibility="visible"|  image "symbol:info""#,
+            "",
+        ),
+        (
+            "swapped-visibility-symbols",
+            r#"image "symbol:add" visibility=(on ? "visible" : "hidden")|image "symbol:info" visibility=(on ? "hidden" : "visible")"#,
+            "",
+        ),
+        (
+            "hidden-second-text",
+            r#"text "Save"|text "Edit" visibility="hidden""#,
+            "",
+        ),
+        (
+            "swapped-visibility-texts",
+            r#"text "Save" visibility=(on ? "visible" : "hidden")|text "Edit" visibility=(on ? "hidden" : "visible")"#,
+            "",
+        ),
+        (
+            "computed-visibility-symbol-color",
+            r#"image "symbol:add" visibility=(on ? "visible" : "hidden") color="red""#,
+            "writes on its symbol",
+        ),
+        (
+            "two-visible-symbols",
+            r#"image "symbol:add" visibility="visible"|image "symbol:info" visibility="visible""#,
+            "holds more than one symbol",
+        ),
+        (
+            "hidden-box-only-symbol",
+            r#"row visibility="hidden"|  image "symbol:info""#,
+            "holds a box with no symbol or words",
+        ),
+    ] {
+        let header = titled(&format!("button press=go|  {}", face.replace('|', "|  ")));
+        let (errors, _) = diagnostics(&format!("vis-{name}"), &app(&header), None);
+        if refusal.is_empty() {
+            assert!(errors.is_empty(), "{name}: {errors:#?}");
+        } else {
+            assert!(
+                matches_messages(&errors, &[(ITEM, refusal)]),
+                "{name}: expected {refusal:?}, got {errors:#?}"
+            );
+        }
+    }
+    // Lowering still refuses `visibility` on a native button's face itself (`lower-button-style`).
+    let native_header = titled(
+        r#"button buttonStyle="bordered" press=go|  image "symbol:add"|  image "symbol:info" visibility="hidden""#,
+    );
+    let (errors, _) = diagnostics("vis-native-button", &app(&native_header), None);
+    assert!(
+        errors.iter().any(|(id, _)| id == "lower-button-style"),
+        "{errors:#?}"
+    );
 }

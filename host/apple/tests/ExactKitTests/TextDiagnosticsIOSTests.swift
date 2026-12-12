@@ -3,6 +3,7 @@ import UIKit
 import XCTest
 import ExactCore
 @testable import ExactKit
+@testable import ExactFrameHealth
 
 final class TextDiagnosticsIOSTests: XCTestCase {
     func testScheduledTimestampSurvivesAnIntentionalRunLoopWait() {
@@ -39,7 +40,7 @@ final class TextDiagnosticsIOSTests: XCTestCase {
         }
         recorder.start()
         XCTAssertTrue(recorder.recording)
-        XCTAssertFalse(session.frameHealth.hudVisible)
+        XCTAssertFalse(session.health.hudVisible)
         let presenter = session.presenter
         presenter.viewport.frame = root.view.bounds
         root.view.addSubview(presenter.viewport)

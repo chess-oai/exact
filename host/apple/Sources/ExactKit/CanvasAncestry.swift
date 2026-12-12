@@ -1,20 +1,24 @@
 #if os(iOS) || os(tvOS)
 import UIKit
-private typealias CanvasView = UIView
 #else
 import AppKit
-private typealias CanvasView = NSView
 #endif
 
-extension CanvasView {
-    /// A canvas keeps its overlay's children directly in the overlay, even
-    /// when a one-axis overflow clip wraps it.
-    var canvasOverlayOwner: NodeView? {
-        if let node = superview as? NodeView, node.overlay === self { return node }
+extension PlatformView {
+    /// The canvas directly owning this view, even when an overflow clip box wraps it.
+    private func canvasDirectOwner(_ matches: (NodeView) -> Bool) -> NodeView? {
+        if let node = superview as? NodeView, matches(node) { return node }
         if let box = superview, let node = box.superview as? NodeView,
-           node.clipBox === box, node.overlay === self { return node }
+           node.clipBox === box, matches(node) { return node }
         return nil
     }
+
+    /// A canvas keeps its overlay's children directly in the overlay, even
+    /// when a one-axis overflow clip wraps it.
+    var canvasOverlayOwner: NodeView? { canvasDirectOwner { $0.overlay === self } }
+
+    /// The canvas owning this Metal view, even when an overflow clip box wraps it.
+    package var canvasMetalOwner: NodeView? { canvasDirectOwner { $0.metal === self } }
 }
 
 #if os(macOS)
@@ -29,18 +33,33 @@ extension NSView {
 #endif
 
 extension NodeView {
-    #if os(iOS) || os(tvOS)
-    static let canvasOverlays = NSHashTable<PlainView>.weakObjects()
-    #else
-    static let canvasOverlays = NSHashTable<FlippedView>.weakObjects()
-    #endif
+    /// Live canvas overlays and surface-placed views. Tracked by object
+    /// identity rather than `NSHashTable.count`, which retains zeroed weak
+    /// slots after deallocation and would keep every ancestry walk live.
+    nonisolated(unsafe) private(set) static var liveCanvasOverlays = Set<ObjectIdentifier>()
+    nonisolated(unsafe) private(set) static var livePlacedViews = Set<ObjectIdentifier>()
 
-    static let placedViews = NSHashTable<NodeView>(options: [.weakMemory, .objectPointerPersonality])
+    static var hasCanvasOverlays: Bool { !liveCanvasOverlays.isEmpty }
+    static var hasPlacedViews: Bool { !livePlacedViews.isEmpty }
+
+    func trackCanvasOverlay(_ view: PlatformView) {
+        Self.liveCanvasOverlays.insert(ObjectIdentifier(view))
+    }
+
+    func untrackCanvasOverlay() {
+        guard let overlay else { return }
+        Self.liveCanvasOverlays.remove(ObjectIdentifier(overlay))
+    }
+
+    func setPlacedTracked(_ placed: Bool) {
+        let key = ObjectIdentifier(self)
+        if placed { Self.livePlacedViews.insert(key) } else { Self.livePlacedViews.remove(key) }
+    }
 
     /// The node whose surface placement maps this subtree.
     package var placedAncestor: NodeView? {
-        guard Self.placedViews.count > 0 else { return nil }
-        var view: CanvasView? = self
+        guard Self.hasPlacedViews else { return nil }
+        var view: PlatformView? = self
         while let current = view {
             if let node = current as? NodeView, node.placement != nil || node.placementHidden { return node }
             if current.superview?.canvasOverlayOwner != nil { return nil }
@@ -52,7 +71,7 @@ extension NodeView {
     /// The nearest canvas whose overlay holds this node. With no live
     /// overlays, text and input need no ancestor walk.
     package var canvasAbove: NodeView? {
-        guard Self.canvasOverlays.count > 0 else { return nil }
+        guard Self.hasCanvasOverlays else { return nil }
         var view = superview
         while let current = view {
             if let canvas = current.canvasOverlayOwner { return canvas }

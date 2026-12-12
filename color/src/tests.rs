@@ -139,6 +139,9 @@ fn every_form_parses_into_its_own_space_and_serialises() {
         "lab(50, 0, 0)",
         "oklch(0.5 0.1 10%)",
         "color(srgb 1 0)",
+        // A finite number whose degrees are not.
+        "oklch(0.5 0.1 1e308turn)",
+        "hsl(-1e307rad 50% 50%)",
     ] {
         assert_eq!(parse(bad), None, "{bad}");
     }
@@ -966,4 +969,28 @@ fn a_function_is_named_in_any_case() {
         Some(("rgb(0, 0, 0)", "oklch(0.9 0.05 200)"))
     );
     assert_eq!(light_dark("light-dark(#000)"), None);
+}
+
+/// Unclamped, a modern colour keeps the lightness and chroma CSS clamps
+/// as it parses one, as a relative colour does; everything else reads as
+/// [`parse`] reads it.
+#[test]
+fn unclamped_a_lightness_and_a_chroma_stay_as_written() {
+    let unclamped = |s| match parse_unclamped(s) {
+        Some(Parsed::Wide(w)) => w.c,
+        other => panic!("{s}: {other:?}"),
+    };
+    assert_eq!(unclamped("oklab(1.4 0 0)"), [1.4, 0.0, 0.0]);
+    assert_eq!(wide("oklab(1.4 0 0)").c, [1.0, 0.0, 0.0]);
+    assert_eq!(unclamped("lab(-5 10 0)"), [-5.0, 10.0, 0.0]);
+    assert_eq!(unclamped("oklch(0.5 -0.1 400)"), [0.5, -0.1, 40.0]);
+    assert_eq!(wide("oklch(0.5 -0.1 400)").c, [0.5, 0.0, 40.0]);
+    for same in [
+        "rgb(300 0 0)",
+        "hsl(120 150% 50%)",
+        "color(srgb 2 0 0)",
+        "red",
+    ] {
+        assert_eq!(parse_unclamped(same), parse(same), "{same}");
+    }
 }

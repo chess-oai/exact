@@ -50,6 +50,7 @@ pub fn resolve_clock_timelines_in(
                     a.name, style.name
                 ),
                 span: a.span,
+                related: Vec::new(),
             });
         }
     }
@@ -117,8 +118,7 @@ fn attrs(
                         "`{}=\"{name}\"` is a string, not the declared `timeline {name}`: write it unquoted, `{}={name}`",
                         a.name, a.name
                     ),
-                    span: *span,
-                });
+                    span: *span, related: Vec::new() });
             }
             _ => {}
         }

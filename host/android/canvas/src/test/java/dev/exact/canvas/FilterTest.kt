@@ -88,7 +88,7 @@ class FilterTest {
      * the canvas, so this holds under `CLAMP` too: it does not tell the two edge modes apart.
      */
     @Test fun aBlurFadesAtItsRegionsEdge() {
-        val blur = intArrayOf(53, 8, f(10f), f(10f), f(40f), f(40f), 1, 0, f(4f), f(4f))
+        val blur = intArrayOf(53, 9, f(10f), f(10f), f(40f), f(40f), 0, 1, 0, f(4f), f(4f))
         val ops = IntBuffer.wrap(identity + blur + fill(Color.RED, 10f, 10f, 40f, 40f) + intArrayOf(54))
         val drawn = draw(ops, 60, 60)
         val middle = drawn.getPixel(30, 30)

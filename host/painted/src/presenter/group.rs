@@ -160,7 +160,11 @@ impl<D: DataSource> Presenter<D> {
         ghost: bool,
         now: f64,
     ) -> Result<bool, String> {
-        if let Some(e) = self.refine_collections() {
+        let refined = match self.host.kernel().node_by_key(binding.list).map(|n| n.id) {
+            Some(list) => self.refine_collection(list),
+            None => self.refine_collections(),
+        };
+        if let Some(e) = refined {
             return Err(e);
         }
         let (Some(_), Some(g), Some(base)) = (

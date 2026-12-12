@@ -735,17 +735,89 @@ fn day_keys_are_calendar_dates_at_every_offset() {
             &[Value::str(key), Value::Number(offset), Value::str(style)],
         )
     };
-    for (key, medium, month_year) in [
-        ("2026-10-16", "Oct 16, 2026", "October 2026"),
-        ("2024-02-29", "Feb 29, 2024", "February 2024"),
-        ("2000-02-29", "Feb 29, 2000", "February 2000"),
-        ("2400-02-29", "Feb 29, 2400", "February 2400"),
-        ("0001-01-01", "Jan 1, 1", "January 1"),
-        ("0099-12-31", "Dec 31, 99", "December 99"),
-        ("9999-12-31", "Dec 31, 9999", "December 9999"),
+    for (key, medium, month_year, weekday, weekday_short, weekday_narrow, month, month_short) in [
+        (
+            "2026-10-16",
+            "Oct 16, 2026",
+            "October 2026",
+            "Friday",
+            "Fri",
+            "F",
+            "October",
+            "Oct",
+        ),
+        (
+            "2024-02-29",
+            "Feb 29, 2024",
+            "February 2024",
+            "Thursday",
+            "Thu",
+            "T",
+            "February",
+            "Feb",
+        ),
+        (
+            "2000-02-29",
+            "Feb 29, 2000",
+            "February 2000",
+            "Tuesday",
+            "Tue",
+            "T",
+            "February",
+            "Feb",
+        ),
+        (
+            "2400-02-29",
+            "Feb 29, 2400",
+            "February 2400",
+            "Tuesday",
+            "Tue",
+            "T",
+            "February",
+            "Feb",
+        ),
+        (
+            "0001-01-01",
+            "Jan 1, 1",
+            "January 1",
+            "Monday",
+            "Mon",
+            "M",
+            "January",
+            "Jan",
+        ),
+        (
+            "0099-12-31",
+            "Dec 31, 99",
+            "December 99",
+            "Thursday",
+            "Thu",
+            "T",
+            "December",
+            "Dec",
+        ),
+        (
+            "9999-12-31",
+            "Dec 31, 9999",
+            "December 9999",
+            "Friday",
+            "Fri",
+            "F",
+            "December",
+            "Dec",
+        ),
     ] {
         for offset in [-1080.0, -720.0, -420.0, 0.0, 345.5, 840.0, 1080.0] {
-            for (style, want) in [("medium", medium), ("month-year", month_year), ("iso", key)] {
+            for (style, want) in [
+                ("medium", medium),
+                ("month-year", month_year),
+                ("weekday", weekday),
+                ("weekday-short", weekday_short),
+                ("weekday-narrow", weekday_narrow),
+                ("month", month),
+                ("month-short", month_short),
+                ("iso", key),
+            ] {
                 assert_eq!(
                     label(key, offset, style),
                     Some(Value::str(want)),
@@ -777,7 +849,17 @@ fn day_keys_are_calendar_dates_at_every_offset() {
         "２０２４-02-09",
         "2024-٠٢-09",
     ] {
-        for style in ["medium", "month-year", "iso"] {
+        for style in [
+            "medium",
+            "month-year",
+            "month-day",
+            "weekday",
+            "weekday-short",
+            "weekday-narrow",
+            "month",
+            "month-short",
+            "iso",
+        ] {
             assert_eq!(
                 label(key, 0.0, style),
                 Some(Value::str("")),
@@ -939,6 +1021,91 @@ fn two_digit_hours_month_days_and_fixed_digits_are_intl_s() {
     );
 }
 
+/// LLP 1054.000.003 D2 (amended 2026-12-05, expo/exact#2786): five `formatDate`
+/// styles print a weekday's or a month's standalone name as `Intl.DateTimeFormat`
+/// prints it in `en-US`, with no case change.
+#[test]
+fn standalone_weekday_and_month_styles_are_intl_s() {
+    // 2026-10-04T00:00:00Z is Sunday; step one day at a time through Saturday.
+    let sunday = 1_791_072_000_000.0;
+    for (i, (long, short, narrow)) in [
+        ("Sunday", "Sun", "S"),
+        ("Monday", "Mon", "M"),
+        ("Tuesday", "Tue", "T"),
+        ("Wednesday", "Wed", "W"),
+        ("Thursday", "Thu", "T"),
+        ("Friday", "Fri", "F"),
+        ("Saturday", "Sat", "S"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ms = sunday + i as f64 * 86_400_000.0;
+        assert_eq!(date(ms, 0.0, "weekday"), Value::str(long), "{i}");
+        assert_eq!(date(ms, 0.0, "weekday-short"), Value::str(short), "{i}");
+        assert_eq!(date(ms, 0.0, "weekday-narrow"), Value::str(narrow), "{i}");
+    }
+    for (key, long, short) in [
+        ("2026-01-05", "January", "Jan"),
+        ("2026-02-05", "February", "Feb"),
+        ("2026-03-05", "March", "Mar"),
+        ("2026-04-05", "April", "Apr"),
+        ("2026-05-05", "May", "May"),
+        ("2026-06-05", "June", "Jun"),
+        ("2026-07-05", "July", "Jul"),
+        ("2026-08-05", "August", "Aug"),
+        ("2026-09-05", "September", "Sep"),
+        ("2026-10-05", "October", "Oct"),
+        ("2026-11-05", "November", "Nov"),
+        ("2026-12-05", "December", "Dec"),
+    ] {
+        for (style, want) in [("month", long), ("month-short", short)] {
+            assert_eq!(
+                formatting(
+                    Stdlib::FormatDate,
+                    &[Value::str(key), Value::Number(0.0), Value::str(style)],
+                ),
+                Some(Value::str(want)),
+                "{key} {style}"
+            );
+        }
+    }
+    // Offset shifts across day, month and year boundaries; TimeClip runs before shifting.
+    assert_eq!(date(-0.5, 0.0, "weekday"), Value::str("Thursday"));
+    assert_eq!(date(-1.0, 0.0, "weekday"), Value::str("Wednesday"));
+    assert_eq!(date(-1.0, 0.0, "month"), Value::str("December"));
+    assert_eq!(date(-1.0, 60.0, "weekday"), Value::str("Thursday"));
+    assert_eq!(date(-1.0, 60.0, "month"), Value::str("January"));
+    assert_eq!(
+        date(951_782_400_000.0, 0.0, "weekday-short"),
+        Value::str("Tue")
+    );
+    assert_eq!(
+        date(951_782_400_000.0, -1.0, "weekday-short"),
+        Value::str("Mon")
+    );
+    assert_eq!(
+        date(1_767_225_540_000.0, 330.0, "month-short"),
+        Value::str("Jan")
+    );
+    assert_eq!(
+        date(1_767_225_540_000.0, 0.0, "month-short"),
+        Value::str("Dec")
+    );
+    // Still held: narrow month.
+    assert_eq!(
+        formatting(
+            Stdlib::FormatDate,
+            &[
+                Value::Number(0.0),
+                Value::Number(0.0),
+                Value::str("month-narrow"),
+            ],
+        ),
+        None
+    );
+}
+
 /// D7: every entry prints `""` for a non-finite argument or an offset past
 /// ±18 h, where Intl prints `NaN` or `∞`, or throws a RangeError.
 #[test]
@@ -950,13 +1117,33 @@ fn invalid_input_is_blank_from_every_entry() {
         assert_eq!(styled(bad, "currency", "JPY"), Value::str(""), "{bad}");
         for (ms, offset) in [(bad, 0.0), (0.0, bad)] {
             assert_eq!(format_time(ms, offset), Value::str(""), "{ms} at {offset}");
-            assert_eq!(date(ms, offset, "medium"), Value::str(""));
-            assert_eq!(date(ms, offset, "month-year"), Value::str(""));
+            for style in [
+                "medium",
+                "month-year",
+                "month-day",
+                "weekday",
+                "weekday-short",
+                "weekday-narrow",
+                "month",
+                "month-short",
+                "iso",
+            ] {
+                assert_eq!(date(ms, offset, style), Value::str(""), "{style}");
+            }
         }
     }
     for offset in [1080.5, -1081.0, 1e9] {
         assert_eq!(format_time(0.0, offset), Value::str(""), "{offset}");
-        assert_eq!(date(0.0, offset, "medium"), Value::str(""), "{offset}");
+        for style in [
+            "medium",
+            "weekday",
+            "weekday-short",
+            "weekday-narrow",
+            "month",
+            "month-short",
+        ] {
+            assert_eq!(date(0.0, offset, style), Value::str(""), "{offset} {style}");
+        }
     }
     // ±18 h is the edge, as `WallTime::validate` has it.
     assert_eq!(format_time(0.0, 1080.0), Value::str("6:00 PM"));

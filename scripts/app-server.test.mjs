@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { resolve, toNamespacedPath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { appServer, requestServer, serverChoice, serverUrl } from './app-server.mjs';
+mkdirSync(resolve(import.meta.dir, '../target'), { recursive: true });
 
 // Rust records Windows source paths in the extended-length form.
 function sourceRecord(dir, modules = ['app.ts']) {
@@ -1409,3 +1410,41 @@ Bun.serve({ port: Number(process.env.PORT), fetch: () => new Response(process.en
     assert.equal(existsSync(resolve(dir, `.exact/test/p${p2}/owner`)), true);
   } finally { await a?.stop(); await b?.stop(); rmSync(dir, { recursive: true, force: true }); }
 }, 30_000);
+
+test('requestServer pins a served page to the backend origin recorded in its web build marker and ignores stale .exact/backend-origin without a build', async () => {
+  const { builtSettings } = await import('../js/bake/src/__exact_env.mjs');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-server-pinned-'));
+  const put = (path, text) => { mkdirSync(resolve(dir, path, '..'), { recursive: true }); writeFileSync(resolve(dir, path), text); };
+  try {
+    const id = 'dev.exact.pinned';
+    const manifest = { name: 'Pinned', app: { id, name: 'Pinned' }, commands: { server: ['bun', 'fixtures/server.ts'] }, server: { database: false } };
+    put('app.json', JSON.stringify(manifest));
+    put('app.contract', 'component App\n  view\n    text "ok"\n');
+    put('fixtures/server.ts', 'Bun.serve({});\n');
+    const dist = resolve(dir, 'dist'), served = { dist, id };
+    mkdirSync(dist, { recursive: true });
+    // 1. With no app.ts and no build marker, a leftover .exact/backend-origin must not route relative requests.
+    put('.exact/backend-origin', 'http://127.0.0.1:9999\n');
+    assert.deepEqual(requestServer(dir, { PORT: '8788' }, served), { url: null, why: "this app has no build here to read its server's address from" });
+    // Even with a finished build marker that has no app.ts / null backendOrigin, a stale .exact/backend-origin is ignored.
+    put('dist/.exact-build.json', JSON.stringify({ exactBuild: 1, app: { id }, backendOrigin: null }));
+    assert.deepEqual(requestServer(dir, { PORT: '8788' }, served), { url: null });
+    // 2. With app.ts and a finished build marker recording backendOrigin, requestServer uses the built backend even when PORT changes.
+    put('app.ts', "const origin = 'http://127.0.0.1:8787';\nexport const api = origin;\n");
+    sourceRecord(dir);
+    put('dist/.gen/typescript/__exact_backend.json', JSON.stringify({ origin: 'http://127.0.0.1:8787' }));
+    assert.equal(builtSettings(dist).backendOrigin, 'http://127.0.0.1:8787');
+    put('dist/.exact-build.json', JSON.stringify({ exactBuild: 1, app: { id }, backendOrigin: 'http://127.0.0.1:8787' }));
+    assert.deepEqual(requestServer(dir, { PORT: '8788' }, served), { url: 'http://127.0.0.1:8787' });
+    // 3. Explicit EXACT_BACKEND_ORIGIN overrides the build's recorded backendOrigin.
+    assert.deepEqual(requestServer(dir, { PORT: '8788', EXACT_BACKEND_ORIGIN: 'http://127.0.0.1:8790' }, served), { url: 'http://127.0.0.1:8790' });
+    // 4. A remote recorded backendOrigin is not started locally.
+    put('dist/.exact-build.json', JSON.stringify({ exactBuild: 1, app: { id }, backendOrigin: 'https://api.example.com' }));
+    assert.deepEqual(requestServer(dir, { PORT: '8788' }, served), { url: null });
+    // 5. builtSettings falls back to app.module.json and returns null when neither exists.
+    rmSync(resolve(dir, 'dist/.gen'), { recursive: true, force: true });
+    assert.equal(builtSettings(dist).backendOrigin, null);
+    put('dist/app.module.json', JSON.stringify({ backendOrigin: 'http://localhost:8789' }));
+    assert.equal(builtSettings(dist).backendOrigin, 'http://localhost:8789');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

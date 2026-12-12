@@ -131,13 +131,20 @@ impl PendingDevice {
     }
 }
 
-/// Android secondary-pointer state kept beside [`Presenter::device`]: whether a
-/// mouse or touchpad is connected and any refused [`Presenter::set_device`]
-/// preference fields waiting to land on a later pointer update.
+/// Secondary pointing capability bits the Android shell reports (`EXTRA_FINE`
+/// for a stylus, `EXTRA_FINE | EXTRA_HOVER` for a mouse, touchpad or trackball).
+#[cfg(any(target_os = "android", test))]
+const ANDROID_EXTRA_INPUT: u8 =
+    exact_runner::Preferences::EXTRA_FINE | exact_runner::Preferences::EXTRA_HOVER;
+
+/// Android secondary-pointer state kept beside [`Presenter::device`]: which
+/// secondary fine/hover capabilities are connected (`EXTRA_FINE`, `EXTRA_HOVER`)
+/// and any refused [`Presenter::set_device`] preference fields waiting to land
+/// on a later pointer update.
 #[cfg(any(target_os = "android", test))]
 #[derive(Default)]
 pub(super) struct FinePointer {
-    present: bool,
+    extra: u8,
     pending: PendingDevice,
 }
 
@@ -173,12 +180,12 @@ impl Device {
     }
 
     /// Launch preferences before the runner's first settlement (`canvas/boot.rs`):
-    /// the whole device snapshot plus any connected mouse or touchpad
-    /// (LLP 1039 D10, LLP 1069.000 D1).
+    /// the whole device snapshot plus any connected secondary pointer capability
+    /// bits (`EXTRA_FINE`, `EXTRA_HOVER`; LLP 1039 D10, LLP 1069.000 D1).
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn launch_preferences(
         &self,
-        fine_pointer: bool,
+        fine_pointer: u8,
         agent: bool,
     ) -> exact_runner::Preferences {
         let mut preferences = exact_runner::Preferences::default();
@@ -189,15 +196,19 @@ impl Device {
 }
 
 #[cfg(any(target_os = "android", test))]
-fn apply_fine_pointer_to(preferences: &mut exact_runner::Preferences, present: bool, agent: bool) {
+fn apply_fine_pointer_to(preferences: &mut exact_runner::Preferences, extra: u8, agent: bool) {
     if agent || exact_runner::agent::carried() {
         return;
     }
-    let bits = exact_runner::Preferences::EXTRA_FINE | exact_runner::Preferences::EXTRA_HOVER;
-    let on = present && preferences.pointer != exact_runner::Pointer::None;
-    preferences.extra_input = (preferences.extra_input & !bits) | if on { bits } else { 0 };
+    let bits = if preferences.pointer == exact_runner::Pointer::None {
+        0
+    } else {
+        extra & ANDROID_EXTRA_INPUT
+    };
+    preferences.extra_input = (preferences.extra_input & !ANDROID_EXTRA_INPUT) | bits;
     debug_assert!(
-        preferences.pointer != exact_runner::Pointer::None || preferences.extra_input & bits == 0
+        preferences.pointer != exact_runner::Pointer::None
+            || preferences.extra_input & ANDROID_EXTRA_INPUT == 0
     );
 }
 
@@ -216,6 +227,34 @@ impl<D: DataSource> Presenter<D> {
         let bars = self.fit_bars();
         let applied = self.after_commit();
         root.or(field).or(bars).or(applied)
+    }
+
+    pub(crate) fn text_scale(&self) -> f32 {
+        self.text_scale
+    }
+
+    /// Update the presenter's text scale when the agent sets `root-font-size`
+    /// on a host whose bars, buttons or hosted fields follow Android's font
+    /// scale (LLP 1115.001 D8, D9, D11).
+    pub(crate) fn set_agent_text_scale(&mut self, scale: f32) -> Option<String> {
+        if !scale.is_finite() || scale <= 0.0 || self.text_scale == scale {
+            return None;
+        }
+        self.text_scale = scale;
+        let control = if crate::fields::hosting().is_some() {
+            self.scale_field_font(scale)
+        } else if crate::paint::look::material() {
+            match self.host.set_control_text_scale(scale) {
+                Ok(true) => self.after_commit(),
+                Ok(false) => None,
+                Err(e) => Some(e),
+            }
+        } else {
+            None
+        };
+        let bars = self.fit_bars();
+        self.dirty = true;
+        control.or(bars)
     }
 
     /// The device's settings, as its shell read them (LLP 1115.001 D3.1,
@@ -241,26 +280,13 @@ impl<D: DataSource> Presenter<D> {
     /// ([`Presenter::device`]) and change nothing yet: the runner has no
     /// door for them.
     pub fn set_device(&mut self, device: &Device) -> Option<String> {
-        if self.device.as_ref() == Some(device) {
+        if self.device.as_ref() == Some(device) && self.pending_device.is_none() {
             return None;
         }
-        self.device = Some(device.clone());
-        self.slop = match device.touch && device.touch_slop.is_finite() && device.touch_slop > 0.0 {
-            true => f64::from(device.touch_slop),
-            false => exact_motion::gesture::SLOP,
-        };
         let was_reduced = self.host.runner().viewport().preferences.reduced_motion;
         let mut physical = self.host.runner().viewport().preferences;
         device.apply_preferences(&mut physical, self.agent);
         let preferences = self.device_preferences_from(physical);
-        // The device's locale and its regional format (the locale with the
-        // hour cycle the person forces; empty, the locale, where none is):
-        // `formatLocale` answers this place's, not the process's launch one.
-        let place = exact_runner::time::Place {
-            locale: device.locale.clone(),
-            format_locale: device.format_locale.clone(),
-            ..self.host.runner().place().clone()
-        };
         let scheme = Some(self.scheme.0.unwrap_or(preferences.dark));
         let mut error =
             self.host
@@ -286,19 +312,49 @@ impl<D: DataSource> Presenter<D> {
                 PendingDevice::diff(effective, physical, self.active_pin())
             };
         }
+        if error.is_none() {
+            error = self.finish_device_settings(device);
+        }
+        if error.is_none() {
+            self.device = Some(device.clone());
+            self.pending_device = None;
+        } else {
+            self.pending_device = Some(device.clone());
+        }
+        error
+    }
+
+    fn finish_device_settings(&mut self, device: &Device) -> Option<String> {
+        let prev_text_scale = self.text_scale;
+        let mut error = None;
         if device.font_scale.is_finite() && device.font_scale > 0.0 {
             self.text_scale = device.font_scale;
-            if self
+            let font_err = if self
                 .active_pin()
                 .is_none_or(|pin| pin.root_font_size.is_none())
             {
                 let px = ROOT_FONT_SIZE * f64::from(device.font_scale);
-                error = error.or(self.set_root_font_size(px));
+                self.set_root_font_size(px)
+            } else {
+                None
+            };
+            if font_err.is_some() {
+                self.text_scale = prev_text_scale;
+                error = font_err;
+            } else {
+                // A field the shell hosts starts at the scaled size too (D8).
+                error = error.or(self.scale_field_font(device.font_scale));
+                error = error.or(self.fit_bars());
             }
-            // A field the shell hosts starts at the scaled size too (D8).
-            error = error.or(self.scale_field_font(device.font_scale));
-            error = error.or(self.fit_bars());
         }
+        // The device's locale and its regional format (the locale with the
+        // hour cycle the person forces; empty, the locale, where none is):
+        // `formatLocale` answers this place's, not the process's launch one.
+        let place = exact_runner::time::Place {
+            locale: device.locale.clone(),
+            format_locale: device.format_locale.clone(),
+            ..self.host.runner().place().clone()
+        };
         // A tag the runner refuses (an empty one) leaves the place as it was,
         // and so does a drive: its place (`EXACT_AGENT_LOCALE`) is the app's
         // whatever the phone's language, as on every other host.
@@ -316,6 +372,28 @@ impl<D: DataSource> Presenter<D> {
             self.brush.dates = dates;
             self.dirty = true;
             error = error.or(self.after_commit());
+        }
+        if error.is_none() {
+            self.slop =
+                match device.touch && device.touch_slop.is_finite() && device.touch_slop > 0.0 {
+                    true => f64::from(device.touch_slop),
+                    false => exact_motion::gesture::SLOP,
+                };
+        }
+        error
+    }
+
+    /// Retry a previously refused [`Self::set_device`] report after the window
+    /// changed, re-fitting the window if television overscan margins moved.
+    pub(super) fn retry_pending_device(&mut self) -> Option<String> {
+        let pending = self.pending_device.clone()?;
+        let was_tv = self.device.as_ref().is_some_and(|d| d.tv);
+        let error = self.set_device(&pending);
+        if error.is_none()
+            && was_tv != self.device.as_ref().is_some_and(|d| d.tv)
+            && self.window.window.is_some()
+        {
+            return self.fit_window();
         }
         error
     }
@@ -357,7 +435,7 @@ impl<D: DataSource> Presenter<D> {
 
     #[cfg(any(target_os = "android", test))]
     fn apply_fine_pointer(&self, preferences: &mut exact_runner::Preferences) {
-        apply_fine_pointer_to(preferences, self.fine_pointer.present, self.agent);
+        apply_fine_pointer_to(preferences, self.fine_pointer.extra, self.agent);
     }
 
     fn active_pin(&self) -> Option<&crate::build_channel::Pin> {
@@ -377,36 +455,42 @@ impl<D: DataSource> Presenter<D> {
     pub fn set_device_with_pointer(
         &mut self,
         device: &Device,
-        fine_pointer: bool,
+        fine_pointer: u8,
     ) -> (bool, Option<String>) {
-        if self.device.as_ref() == Some(device) {
+        if self.device.as_ref() == Some(device) && self.pending_device.is_none() {
             return self.set_fine_pointer(fine_pointer);
         }
         if !self.agent && !exact_runner::agent::carried() {
-            self.fine_pointer.present = fine_pointer;
+            self.fine_pointer.extra = fine_pointer & ANDROID_EXTRA_INPUT;
         }
+        let epoch = self.host.kernel().epoch();
         let error = self.set_device(device);
-        (true, error)
+        (
+            error.is_none() || self.host.kernel().epoch() != epoch,
+            error,
+        )
     }
 
-    /// Whether a mouse or touchpad is connected (LLP 1069.000 D1): another
-    /// fine input that hovers, beside the primary. A television (`pointer:
-    /// none`) suppresses it; under a drive, which reads nothing from the
-    /// machine (LLP 1069.007 D2), it changes nothing. Applies to the runner's
-    /// effective preferences and merges only refused [`Self::set_device`] fields
-    /// while retaining any active build-channel pin, so a setting refused beside
-    /// a mouse lands when the mouse leaves without wiping active pins. Answers
-    /// whether a reader of `exactViewport()` committed (or reduced motion or
-    /// the system scheme moved), even when an error follows the commit, and
-    /// the error. Only a commit runs
-    /// the commit's work, so a plan that reads neither `anyPointer` nor
-    /// `anyHover` sees nothing happen when a mouse comes or goes.
+    /// Secondary pointer capability bits (`EXTRA_FINE`, `EXTRA_HOVER`; LLP
+    /// 1069.000 D1) beside the primary: a stylus adds fine pointing without
+    /// hover, while a mouse, touchpad or trackball adds both. A television
+    /// (`pointer: none`) suppresses it; under a drive, which reads nothing from
+    /// the machine (LLP 1069.007 D2), it changes nothing. Applies to the
+    /// runner's effective preferences and merges only refused
+    /// [`Self::set_device`] fields while retaining any active build-channel
+    /// pin, so a setting refused beside a mouse lands when the mouse leaves
+    /// without wiping active pins. Answers whether a reader of
+    /// `exactViewport()` committed (or reduced motion or the system scheme
+    /// moved), even when an error follows the commit, and the error. Only a
+    /// commit runs the commit's work, so a plan that reads neither `anyPointer`
+    /// nor `anyHover` sees nothing happen when a secondary pointer comes or
+    /// goes.
     #[cfg(any(target_os = "android", test))]
-    pub fn set_fine_pointer(&mut self, present: bool) -> (bool, Option<String>) {
+    pub fn set_fine_pointer(&mut self, extra: u8) -> (bool, Option<String>) {
         if self.agent || exact_runner::agent::carried() {
             return (false, None);
         }
-        self.fine_pointer.present = present;
+        self.fine_pointer.extra = extra & ANDROID_EXTRA_INPUT;
         let mut p = self.host.runner().viewport().preferences;
         let had_pending = !self.fine_pointer.pending.is_empty();
         if had_pending {
@@ -417,7 +501,7 @@ impl<D: DataSource> Presenter<D> {
         let was_reduced = self.host.runner().viewport().preferences.reduced_motion;
         let epoch = self.host.kernel().epoch();
         let scheme = had_pending.then(|| self.scheme.0.unwrap_or(p.dark));
-        let error = self
+        let mut error = self
             .host
             .set_preferences_with_scheme(p, scheme, self.live_time());
         let effective = self.host.runner().viewport().preferences;
@@ -430,6 +514,21 @@ impl<D: DataSource> Presenter<D> {
         debug_assert!(!had_pending || self.scheme.1 == effective.dark);
         if had_pending && effective == p {
             self.fine_pointer.pending = PendingDevice::default();
+            if let Some(pending) = self.pending_device.take() {
+                let was_tv = self.device.as_ref().is_some_and(|d| d.tv);
+                let finish_err = self.finish_device_settings(&pending);
+                if finish_err.is_none() {
+                    self.device = Some(pending);
+                    if was_tv != self.device.as_ref().is_some_and(|d| d.tv)
+                        && self.window.window.is_some()
+                    {
+                        error = error.or(self.fit_window());
+                    }
+                } else {
+                    self.pending_device = Some(pending);
+                    error = error.or(finish_err);
+                }
+            }
         }
         let reduced_changed = effective.reduced_motion != was_reduced;
         if reduced_changed {
@@ -488,9 +587,38 @@ pub struct Pointing {
 /// `pointer: coarse` and `hover: none`: an absolute device that reports
 /// touch and no left button, beside no mouse or touchpad.
 pub fn touch_only(devices: &[Pointing]) -> bool {
+    pointing_input(devices).0 == exact_runner::Pointer::Coarse
+}
+
+/// Primary pointer, primary hover, and extra `any-pointer`/`any-hover` bits
+/// for a desktop host's observed pointing devices (LLP 1069.000 D1):
+///
+/// - Touch screen alone: `coarse`, `none`, no extra bits (`["coarse"]`, `"none"`).
+/// - Cursor (mouse or touchpad) plus touch screen: `fine`, `hover`,
+///   `EXTRA_COARSE` (`["coarse", "fine"]`, `"hover"`).
+/// - Cursor alone or no pointing device observed: `fine`, `hover`, no extra
+///   bits (`["fine"]`, `"hover"`).
+pub fn desktop_pointing_input(
+    has_touch: bool,
+    has_cursor: bool,
+) -> (exact_runner::Pointer, exact_runner::Hover, u8) {
+    match (has_touch, has_cursor) {
+        (true, false) => (exact_runner::Pointer::Coarse, exact_runner::Hover::None, 0),
+        (true, true) => (
+            exact_runner::Pointer::Fine,
+            exact_runner::Hover::Hover,
+            exact_runner::Preferences::EXTRA_COARSE,
+        ),
+        (false, _) => (exact_runner::Pointer::Fine, exact_runner::Hover::Hover, 0),
+    }
+}
+
+/// Classify evdev [`Pointing`] devices into `(pointer, hover, extra_input)`
+/// using [`desktop_pointing_input`] (LLP 1069.000 D1).
+pub fn pointing_input(devices: &[Pointing]) -> (exact_runner::Pointer, exact_runner::Hover, u8) {
     let screen = |d: &Pointing| d.absolute && d.touch && !d.left;
     let cursor = |d: &Pointing| d.relative || (d.absolute && d.left);
-    devices.iter().any(screen) && !devices.iter().any(cursor)
+    desktop_pointing_input(devices.iter().any(screen), devices.iter().any(cursor))
 }
 
 #[cfg(test)]
@@ -500,3 +628,7 @@ mod tests;
 #[cfg(test)]
 #[path = "device_pointer_tests.rs"]
 mod pointer_tests;
+
+#[cfg(test)]
+#[path = "device_retry_tests.rs"]
+mod retry_tests;

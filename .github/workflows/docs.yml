@@ -1,4 +1,5 @@
-# Builds the docs site (docs/site) after a push to main that changes docs/ and publishes it to Cloudflare Pages,
+# Builds the docs site (docs/site) after a push to main that changes docs/ or the root package.json, whose "name"
+# tools/gen.ts checks against the docs version, and publishes it to Cloudflare Pages,
 # project exact-docs. For a pull request with the `docs-preview` label it only builds, and
 # docs-preview-publish.yml publishes that build.
 #
@@ -12,11 +13,13 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
+      - 'package.json'
       - '.github/workflows/docs.yml'
   pull_request:
     types: [opened, reopened, labeled, synchronize, edited]
     paths:
       - 'docs/**'
+      - 'package.json'
       - '.github/workflows/docs.yml'
 
 env:
@@ -77,7 +80,7 @@ jobs:
 
       - name: Test
         working-directory: docs/site
-        run: bun test --timeout 20000 ./tests/worker.test.ts ./tests/pages.test.ts ./tests/descriptions.test.ts ./tests/modules.test.ts ./tests/browser.test.mjs
+        run: bun test --timeout 20000 ./tests/worker.test.ts ./tests/versions.test.ts ./tests/pages.test.ts ./tests/descriptions.test.ts ./tests/modules.test.ts ./tests/browser.test.mjs
 
       # What a publish uploads. The installation files are under .exact/, a hidden directory.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -156,7 +159,7 @@ jobs:
           BRANCH: docs/routes-block
         run: |
           cp "$RUNNER_TEMP/routes-block/app.contract" docs/site/app.contract
-          other=$(git diff --unified=0 -- docs/site/app.contract | grep -E '^[-+] ' | grep -vE '^[-+]  [A-Za-z0-9]+ "/[^"]*" render=build activate=idle$' || true)
+          other=$(git diff --unified=0 -- docs/site/app.contract | grep -E '^[-+] ' | grep -vE '^[-+]  [A-Za-z0-9_]+ "/[^"]*" render=build activate=idle$' || true)
           if [ -n "$other" ]; then
             echo "::error file=docs/site/app.contract::The generated app.contract changes more than route lines, so no pull request was opened."
             echo "$other"
@@ -204,7 +207,7 @@ jobs:
           script: |
             const { owner, repo } = context.repo;
             const { data: main } = await github.rest.repos.getBranch({ owner, repo, branch: 'main' });
-            for (const path of ['docs', '.github/workflows/docs.yml']) {
+            for (const path of ['docs', 'package.json', '.github/workflows/docs.yml']) {
               const { data: [last] } = await github.rest.repos.listCommits({ owner, repo, sha: main.commit.sha, path, per_page: 1 });
               if (!last || last.sha === context.sha) continue;
               const { data: { status } } = await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${last.sha}...${context.sha}`, per_page: 1 });

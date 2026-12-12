@@ -176,23 +176,33 @@ fn the_window_options_are_checked() {
 
 #[test]
 fn a_video_accepts_the_events_and_refuses_each_image_option_by_name() {
-    let app = include_str!("../../../../scripts/fixtures/video-picture-in-picture.contract");
-    let app = format!("{app}      image \"poster.png\" id=`poster-${{status}}`\n");
-    contract::compile(&app).unwrap();
-    for option in [
-        "presentation=\"window\"",
-        "title=\"Preview\"",
-        "width=480",
-        "height=320",
+    let base = include_str!("../../../../scripts/fixtures/video-picture-in-picture.contract");
+    for extra in [
+        "      image \"poster.png\" id=`poster-${status}`\n",
+        "      image \"poster.png\" id=status\n",
+        "      image \"poster.png\" id=`${status}`\n",
     ] {
-        let source = app.replace("(\"clip\")", &format!("(\"clip\", {option})"));
-        let error = contract::compile(&source).unwrap_err().to_string();
-        assert!(
-            error.contains("type-media-command")
-                && error.contains(option.split('=').next().unwrap()),
-            "{error}"
-        );
+        let app = format!("{base}{extra}");
+        contract::compile(&app).unwrap();
+        for option in [
+            "presentation=\"window\"",
+            "title=\"Preview\"",
+            "width=480",
+            "height=320",
+        ] {
+            let source = app.replace("(\"clip\")", &format!("(\"clip\", {option})"));
+            let error = contract::compile(&source).unwrap_err().to_string();
+            assert!(
+                error.contains("type-media-command")
+                    && error.contains(option.split('=').next().unwrap()),
+                "{extra}: {error}"
+            );
+        }
     }
+    // An image explicitly sharing the literal id (e.g. an alternate branch) defers to runtime.
+    let shared = format!("{base}      if !shown\n        image \"poster.png\" id=\"clip\"\n")
+        .replace("(\"clip\")", "(\"clip\", presentation=\"window\")");
+    contract::compile(&shared).unwrap();
 }
 
 #[test]

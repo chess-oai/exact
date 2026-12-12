@@ -154,6 +154,58 @@ fn commits_are_written_one_at_a_time_in_order() {
     );
 }
 
+/// Every store flush and secret write advances the on-disk widget store generation counter
+/// atomically so Android widgets drop cached timelines only when store contents change (#3539).
+#[test]
+fn store_and_secret_writes_advance_widget_store_generation() {
+    if !in_child("store_and_secret_writes_advance_widget_store_generation") {
+        return;
+    }
+    let app = "test.exact.widget-generation";
+    let root = crate::picker::store_root(app).unwrap().unwrap();
+    let gen_file = root.join(super::super::system::WIDGET_STORE_GENERATION);
+    let read_gen = || {
+        std::fs::read_to_string(&gen_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    assert_eq!(read_gen(), None, "no counter before first write");
+    assert!(submit(app, vec![write("exact.state.count", Some("1"))]).is_empty());
+    assert!(drain(Duration::from_secs(10)));
+    let after_first = read_gen().expect("first store write creates counter");
+    assert_eq!(after_first, 1);
+    assert!(submit(app, Vec::new()).is_empty());
+    assert!(drain(Duration::from_secs(10)));
+    assert_eq!(
+        read_gen(),
+        Some(after_first),
+        "empty commit does not bump counter"
+    );
+    assert!(submit(app, vec![write("exact.state.count", None)]).is_empty());
+    assert!(drain(Duration::from_secs(10)));
+    let after_delete = read_gen().expect("delete bumps counter");
+    assert_eq!(after_delete, after_first + 1);
+    let lease = secret_lease(app);
+    lease.write(Some("secret-token")).unwrap();
+    lease.finish().unwrap();
+    drop(lease);
+    let secret_root = crate::picker::secret_root(app).unwrap().unwrap();
+    let secret_gen =
+        std::fs::read_to_string(secret_root.join(super::super::system::WIDGET_STORE_GENERATION))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+    assert!(
+        secret_gen.is_some_and(|n| n >= 1),
+        "secret write advances generation: {secret_gen:?}"
+    );
+    assert_eq!(
+        super::super::system::android_widget_store_generation_path(std::path::Path::new(
+            "/data/user/0/dev.exact.app/files/data/exact/dev.exact.app"
+        )),
+        std::path::PathBuf::from("/data/user/0/dev.exact.app/files/data/widget-store-generation")
+    );
+}
+
 /// A boot in this process (its snapshot) reads every value committed before it, the snapshot waiting for the writer
 /// itself; the values are in the runner's store all along, so nothing else reads the files.
 #[test]

@@ -5,17 +5,19 @@
 //! own ops go between `FILTER` and `FILTER_END`; the reader records them into
 //! a `RenderNode` whose `RenderEffect` is the chain, which HWUI runs on the
 //! GPU and keeps until the row is recorded again, as Compose's `Modifier.blur`
-//! does.
+//! does. The chain runs in device pixels, or in the box's own space where a
+//! blur in device pixels would not be CSS's ([`in_device_pixels`]).
 use super::{Recorder, Rect4};
 use exact_kernel::svg::filter::{Input, Op, Primitive, Transfer};
 use tiny_skia::Transform;
 
-/// `[53, len, x y w h, n, (kind args…)×n]`: the region in local units under
-/// the MATRIX before it, then the functions in order, each over the last's
-/// result. Kinds: 0 a blur `σx σy` (local units); 1 a colour matrix, 20 words
-/// as Android's `ColorMatrix` (over unpremultiplied colour, offsets 0–255);
-/// 2 a drop shadow `σ dx dy color` (local units, ARGB). `len` counts the words
-/// after it.
+/// `[53, len, x y w h, k, n, (kind args…)×n]`: the region in local units under
+/// the MATRIX before it; where the chain runs, 0 for device pixels and else
+/// the box's own space at `k` pixels a local unit; then the functions in
+/// order, each over the last's result. Kinds: 0 a blur `σx σy` (local units);
+/// 1 a colour matrix, 20 words as Android's `ColorMatrix` (over
+/// unpremultiplied colour, offsets 0–255); 2 a drop shadow `σ dx dy color`
+/// (local units, ARGB). `len` counts the words after it.
 pub(super) const FILTER: u32 = 53;
 /// The end of what the innermost open `FILTER` filters.
 pub(super) const FILTER_END: u32 = 54;
@@ -54,19 +56,27 @@ impl Recorder {
         if let Some(row) = &mut self.row {
             row.filtered = true;
         }
-        if !*FILTERS || !self.planes.is_empty() {
+        // A singular box draws nothing, and the reader inverts `ts` to filter
+        // in the box's space.
+        if !*FILTERS || !self.planes.is_empty() || ts.invert().is_none() {
             return false;
         }
-        // A turned or skewed box keeps the CPU chain, which blurs in its space.
-        let Some(page) = self.on_page(region, ts) else {
-            return false;
-        };
         let s = self.scale;
-        if page.2 * s > MAX_SIDE || page.3 * s > MAX_SIDE {
+        // The node HWUI filters, in its pixels: the region's device bounds, or
+        // the region in the box's space at the device size of its longer axis.
+        let (k, side, units) = if in_device_pixels(primitives, ts) {
+            let page = crate::paint::bbox(ts, region);
+            let units = (ts.sx.hypot(ts.ky) * s, ts.kx.hypot(ts.sy) * s);
+            (0.0, (page.2 * s, page.3 * s), units)
+        } else {
+            let k = ts.sx.hypot(ts.ky).max(ts.kx.hypot(ts.sy)) * s;
+            (k, (region.2 * k, region.3 * k), (k, k))
+        };
+        if side.0 > MAX_SIDE || side.1 > MAX_SIDE {
             return false;
         }
         let window = self.direct.size.0 * self.direct.size.1 * s * s;
-        let area = page.2 * page.3 * s * s;
+        let area = side.0 * side.1;
         // The row this one replaces still counts: the reader draws it until
         // this one is made. So do rows freed and not yet let go.
         let kept: f32 = self.filter_areas.values().sum();
@@ -75,7 +85,7 @@ impl Recorder {
         if area > FILTER_WINDOWS * window || held + area > HELD_WINDOWS * window {
             return false;
         }
-        let Some((count, words)) = encode(primitives, (ts.sx * s, ts.sy * s)) else {
+        let Some((count, words)) = encode(primitives, units) else {
             return false;
         };
         match &mut self.row {
@@ -86,8 +96,8 @@ impl Recorder {
         self.need(None);
         self.transform(ts);
         self.direct.isolation += 1;
-        self.ops.extend([FILTER, 5 + words.len() as u32]);
-        for v in [region.0, region.1, region.2, region.3] {
+        self.ops.extend([FILTER, 6 + words.len() as u32]);
+        for v in [region.0, region.1, region.2, region.3, k] {
             self.f(v);
         }
         self.ops.push(count);
@@ -115,6 +125,29 @@ impl Recorder {
         // The reader is back at its matrix from before the filter.
         self.matrix = None;
     }
+}
+
+/// Whether the chain run in device pixels is CSS's, which runs in the box's
+/// local coordinate system under `ts` (Filter Effects 1). A colour function
+/// is the same in any space. The reader scales a blur by the length `ts` gives each axis,
+/// which is the box's blur where `ts` keeps the axes, or turns and scales
+/// evenly. Any other blur runs in the box's space, which costs the reader a
+/// second node (`Player.filterClose`) and a resampling of the filtered
+/// pixels.
+fn in_device_pixels(primitives: &[Primitive], ts: Transform) -> bool {
+    let blurs = primitives.iter().any(|p| match p.op {
+        Op::Blur(sx, sy) => sx > 0.0 || sy > 0.0,
+        Op::DropShadow(sx, sy, ..) => sx > 0.0 || sy > 0.0,
+        _ => false,
+    });
+    // The axes' images, (sx, ky) and (kx, sy), of one length and at a right angle.
+    let size = [ts.sx, ts.sy, ts.kx, ts.ky]
+        .iter()
+        .fold(0f32, |m, v| m.max(v.abs()));
+    let near = |a: f32, b: f32| (a - b).abs() <= 1e-4 * size * size;
+    let even = near(ts.sx * ts.sx + ts.ky * ts.ky, ts.kx * ts.kx + ts.sy * ts.sy)
+        && near(ts.sx * ts.kx + ts.ky * ts.sy, 0.0);
+    !blurs || ts.kx == 0.0 && ts.ky == 0.0 || even
 }
 
 /// The chain's functions as the stream writes them, and how many; `None`
@@ -255,6 +288,117 @@ mod tests {
             r.filter_open(&blur(4.0), (0.0, 0.0, 100.0, 150.0), ts),
             "row 1 let go"
         );
+    }
+
+    /// The reader runs a chain in device pixels where that is CSS's: a colour
+    /// function under any matrix, a blur where the box keeps its axes or
+    /// turns and scales evenly. Any other blur it runs in the box's space, at
+    /// the device size of the box's longer axis.
+    #[test]
+    fn the_reader_filters_a_turned_box_in_device_pixels_where_they_filter_as_its_space() {
+        let chain = |op| {
+            [Primitive {
+                op,
+                inputs: [Input::SourceGraphic, Input::None],
+                subregion: (0.0, 0.0, 0.0, 0.0),
+                linear: false,
+            }]
+        };
+        let mut darker = [0.0; 20];
+        for k in 0..4 {
+            darker[k * 5 + k] = if k == 3 { 1.0 } else { 0.9 };
+        }
+        let blur = || Op::Blur(4.0, 4.0);
+        let shadow = |s| Op::DropShadow(s, s, 3.0, 3.0, [0.0, 0.0, 0.0, 1.0]);
+        let tan = 20f32.to_radians().tan();
+        let skew = Transform::from_row(1.0, 0.0, tan, 1.0, 0.0, 0.0);
+        let even = Transform::from_rotate(30.0).pre_scale(2.0, 2.0);
+        let uneven = Transform::from_rotate(30.0).pre_scale(2.0, 1.0);
+        let mirror = Transform::from_scale(-1.0, 2.0);
+        // Two device pixels a point; a sheared axis is 1/cos 20° long.
+        let sheared = 2.0 * 1f32.hypot(tan);
+        for (name, op, ts, k) in [
+            ("brightness, sheared", Op::ColorMatrix(darker), skew, 0.0),
+            ("blur, sheared", blur(), skew, sheared),
+            ("shadow, sheared", shadow(2.0), skew, sheared),
+            ("hard shadow, sheared", shadow(0.0), skew, 0.0),
+            ("blur, turned", blur(), even, 0.0),
+            ("blur, turned unevenly", blur(), uneven, 4.0),
+            ("blur, mirrored", blur(), mirror, 0.0),
+        ] {
+            let mut r = Recorder::new();
+            r.begin(100.0, 100.0, 2.0);
+            assert!(
+                r.filter_open(&chain(op), (0.0, 0.0, 20.0, 10.0), ts),
+                "{name}"
+            );
+            let at = r.ops.iter().position(|&op| op == FILTER).expect(name);
+            let space = f32::from_bits(r.ops[at + 6]);
+            assert!((space - k).abs() < 1e-5, "{name}: {space}");
+        }
+        let mut r = Recorder::new();
+        r.begin(100.0, 100.0, 2.0);
+        let flat = Transform::from_row(1.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+        assert!(
+            !r.filter_open(&chain(blur()), (0.0, 0.0, 20.0, 10.0), flat),
+            "a singular box draws nothing"
+        );
+    }
+
+    /// A hosted field in a sheared box with a blurring `filter` is drawn
+    /// inside the reader's filter, which runs in the box's space: a CPU
+    /// picture holds none of the platform's drawing of the field.
+    #[test]
+    fn a_hosted_field_in_a_sheared_blurred_box_is_drawn_through_the_readers_filter() {
+        use super::super::NATIVE;
+        use crate::fields::{FieldFace, FieldMetrics};
+        use crate::paint::NativeKind;
+        struct Shell;
+        impl FieldMetrics for Shell {
+            fn measure(&self, face: &FieldFace, text: &str, width: Option<f32>) -> [f32; 3] {
+                let wide = text.chars().count() as f32 * face.size / 2.0;
+                [width.unwrap_or(wide), face.size * 1.25, face.size]
+            }
+        }
+        let _hosting = crate::fields::host_here(&Shell, 1.0);
+        let (mut p, error) = Presenter::boot_with_fixture_fonts(
+            &crate::test_plan(
+                r##"component App
+  view
+    column width=300 height=200 padding=20
+      box width=200 height=60 transform="skewX(5deg)" filter="blur(2px)"
+        input testId="name" value="hello" width=150
+"##,
+            ),
+            (),
+            (300., 200.),
+            1.,
+            std::path::PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.brush.replace_backend(Box::new(Recorder::new()));
+        p.frame();
+        let ops = FINISHED.with(|f| f.borrow_mut().take()).expect("a frame");
+        let (mut depth, mut field, mut at) = (0, None, 0);
+        while at < ops.len() {
+            assert_ne!(ops[at], IMAGE_DEF, "the chain is the reader's");
+            match ops[at] {
+                FILTER => {
+                    assert!(f32::from_bits(ops[at + 6]) > 0.0, "in the box's space");
+                    depth += 1;
+                }
+                FILTER_END => depth -= 1,
+                NATIVE if ops[at + 2] & 255 == NativeKind::Field as u32 => field = Some(depth),
+                _ => {}
+            }
+            at = match ops[at] {
+                ROW_BEGIN => at + 6,
+                _ => stream::end(&ops, at).expect("a valid stream"),
+            };
+        }
+        assert_eq!(field, Some(1), "the field is drawn once, inside the filter");
     }
 
     #[test]
@@ -456,16 +600,17 @@ mod tests {
         }
         let at = filter.expect("a FILTER op");
         let f = |k: usize| f32::from_bits(ops[at + k]);
-        assert_eq!(ops[at + 6], 2, "two functions");
-        assert_eq!((ops[at + 7], f(8), f(9)), (0, 4.0, 4.0), "the blur");
-        assert_eq!(ops[at + 10], 1, "a colour matrix");
-        let m: Vec<f32> = (11..31).map(f).collect();
+        assert_eq!(f(6), 0.0, "in device pixels");
+        assert_eq!(ops[at + 7], 2, "two functions");
+        assert_eq!((ops[at + 8], f(9), f(10)), (0, 4.0, 4.0), "the blur");
+        assert_eq!(ops[at + 11], 1, "a colour matrix");
+        let m: Vec<f32> = (12..32).map(f).collect();
         assert_eq!(
             (m[0], m[6], m[12], m[18], m[4]),
             (0.5, 0.5, 0.5, 1.0, 0.0),
             "brightness"
         );
-        assert!(ops[at + 31..].contains(&FILTER_END));
+        assert!(ops[at + 32..].contains(&FILTER_END));
         // blur(20px) reaches 3σ = 60 pt past its box, past the row's 48 pt of
         // room: the row's node grows to hold it and is drawn unclipped.
         let unclipped: Vec<bool> = heads.iter().map(|h| h.0).collect();

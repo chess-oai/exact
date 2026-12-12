@@ -24,6 +24,7 @@ pub(crate) fn check(view: &View<'_>, root: &Path) -> (Vec<LowerError>, Vec<Lower
     let mut images = Vec::new();
     sources(
         view.walk().filter_map(|node| node.element()),
+        true,
         |what, source, span| {
             if what == "drag file" {
                 if let Some(e) = unshipped(root, &source, span).filter(|e| !out.contains(e)) {
@@ -66,10 +67,15 @@ fn may_name_svg(file: &File) -> bool {
         .any(|node| match node {
             Node::Element {
                 tag, positional, ..
-            } if tag == "image" => match positional.first() {
-                Some(Expr::Str(source, _)) => svg_path(source).is_some(),
-                _ => true,
-            },
+            } if tag == "image" => {
+                let may_be_svg = |e: &Expr| match e {
+                    Expr::Str(source, _) => svg_path(source).is_some(),
+                    _ => true,
+                };
+                // `selected-image` is a raster every host decodes, never an SVG, so it
+                // neither needs the expansion nor may name one.
+                positional.first().is_some_and(may_be_svg)
+            }
             _ => false,
         })
 }
@@ -86,7 +92,7 @@ pub fn image_svg_paths_from_view(view: &[Node]) -> Vec<String> {
         } => Some((tag.as_str(), positional.as_slice(), attrs.as_slice())),
         _ => None,
     });
-    sources(elements, |what, source, _| {
+    sources(elements, false, |what, source, _| {
         if what == "image source" {
             if let Some(path) = svg_path(&source) {
                 if !paths.iter().any(|p| p == path) {
@@ -100,6 +106,7 @@ pub fn image_svg_paths_from_view(view: &[Node]) -> Vec<String> {
 
 fn sources<'a>(
     elements: impl IntoIterator<Item = (&'a str, &'a [Expr], &'a [Attr])>,
+    selected_images: bool,
     mut visit: impl FnMut(&str, String, Span),
 ) {
     for (tag, positional, attrs) in elements {
@@ -112,6 +119,16 @@ fn sources<'a>(
         };
         if let Some(what) = what {
             sources.extend(positional.first().map(|e| (what, e)));
+        }
+        // A tab's selected picture is a file the app ships as its unselected one is,
+        // but a raster the platform decodes, never an SVG the bake parses.
+        if selected_images && tag == "image" {
+            sources.extend(
+                attrs
+                    .iter()
+                    .filter(|a| a.name == "selected-image")
+                    .map(|a| ("selected image", &a.value)),
+            );
         }
         if matches!(tag, "video" | "audio") {
             for a in attrs {
@@ -172,7 +189,9 @@ fn image_svg(
     let Some(path) = svg_path(source) else {
         return;
     };
-    let Ok(bytes) = std::fs::read(root.join(path)) else {
+    let full = root.join(path);
+    crate::inputs::observe(&full, crate::inputs::InputRead::Bytes);
+    let Ok(bytes) = std::fs::read(&full) else {
         return;
     };
     // Native loaders identify raster formats by bytes, regardless of the suffix.
@@ -210,9 +229,50 @@ fn image_svg(
     }
 }
 
+/// The refusal for a `selected-image` literal that is not a bundled raster: the
+/// bar decodes a picture, so a symbol, a `data:` URL, an SVG and a remote URL
+/// name none. A computed source may name any raster; every string leaf it can
+/// take is checked.
+pub(crate) fn selected_image_refusal(name: &str, value: &Expr) -> Option<LowerError> {
+    let mut leaves = Vec::new();
+    literals(value, &mut leaves);
+    let (source, at) = leaves.into_iter().find(|(source, _)| {
+        let lower = source.to_ascii_lowercase();
+        source.starts_with("symbol:")
+            || lower.starts_with("data:")
+            || source.contains("://")
+            || lower
+                .split(|c| c == '?' || c == '#')
+                .next()
+                .unwrap_or("")
+                .ends_with(".svg")
+    })?;
+    let why = if source.starts_with("symbol:") {
+        "a symbol is UIKit's own glyph, not a bundled raster"
+    } else if source.to_ascii_lowercase().starts_with("data:") {
+        "a `data:` URL is not a file bundled with the app"
+    } else if source.contains("://") {
+        "a remote URL is not bundled with the app"
+    } else {
+        "an SVG is not a raster the bar decodes; write a PNG, JPEG, GIF, WebP or HEIC file"
+    };
+    Some(LowerError {
+        id: "lower-selected-image",
+        message: format!(
+            "`{name}=\"{source}\"` on `image`: {why}. Drop `selected-image` to draw the one picture in both states"
+        ),
+        span: at,
+    })
+}
+
 /// A literal shipped file a drag names that the app does not ship.
 fn unshipped(root: &Path, source: &str, span: Span) -> Option<LowerError> {
-    (exact_plan::is_shipped_drag_file(source) && !root.join(source).is_file()).then(|| LowerError {
+    if !exact_plan::is_shipped_drag_file(source) {
+        return None;
+    }
+    let full = root.join(source);
+    crate::inputs::observe(&full, crate::inputs::InputRead::Bytes);
+    (!full.is_file()).then(|| LowerError {
         id: "lower-draggable-unreadable",
         message: format!(
             "`{source}` is not a file this app ships. Name a file under `assets/`, as an `image` would"
@@ -322,6 +382,13 @@ mod tests {
         let named = parse("component App\n  view\n    image \"./deck/slide.svg\"\n");
         assert!(may_name_svg(&named));
         assert_eq!(image_svg_paths(&named), ["deck/slide.svg"]);
+        // A tab's selected picture is a raster every host decodes, so it never
+        // makes the bake read or link an SVG.
+        let selected = parse(
+            "component App\n  view\n    image \"assets/portrait.png\" selected-image=\"assets/filled.svg\"\n",
+        );
+        assert!(!may_name_svg(&selected));
+        assert!(image_svg_paths(&selected).is_empty());
     }
 
     #[test]

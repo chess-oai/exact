@@ -809,6 +809,219 @@ final class GlassGroupMacTests: XCTestCase {
         XCTAssertTrue(hit === glass || hit.isDescendant(of: glass), "\(hit)")
     }
 
+    /// A `transform` list on a grouped glass: its translation and scale go
+    /// into the glass's geometry and its shear is left out, so the glass
+    /// draws upright; a list that turns the box puts it on the layer, as
+    /// `rotate` does (LLP 1055.000 D5).
+    func testAGroupedGlassTakesItsTransformListUpright() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Liquid Glass is macOS 26") }
+        let p = presenter(box(1, ["glassGroup": "12"], w: 260) + box(2, ["backgroundMaterial": "glass"], x: 10)
+            + [["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]]])
+        let group = try XCTUnwrap(p.views[1]), node = try XCTUnwrap(p.views[2])
+        let glass = try XCTUnwrap(node.materialView as? NSGlassEffectView)
+        // translate(5px, -4px) skewX(20deg) scaleY(2), about the centre (20, 20).
+        let shear = tan(20 * Double.pi / 180)
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["border_radius": 20.0, "transform": [1, 0, 2 * shear, 2, 5, -4]]]]))
+        XCTAssertNotNil(node.glassFollower)
+        XCTAssertTrue(CATransform3DIsIdentity(try XCTUnwrap(node.layer).transform), "the geometry takes the list")
+        XCTAssertEqual(glass.frame, NSRect(x: 5, y: -24, width: 40, height: 80))
+        XCTAssertEqual(node.drawnRect(node.bounds, in: group), CGRect(x: 15, y: -24, width: 40, height: 80))
+        // `translateX(80px) skewY(20deg)` keeps geometry placement upright and aligned with hits.
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["border_radius": 20.0, "transform": [1, shear, 0, 1, 80, 0]]]]))
+        XCTAssertNotNil(node.glassFollower, "skewY keeps grouped glass geometry")
+        XCTAssertTrue(CATransform3DIsIdentity(try XCTUnwrap(node.layer).transform))
+        XCTAssertEqual(glass.frame, NSRect(x: 80, y: 0, width: 40, height: 40))
+        XCTAssertEqual(node.drawnRect(node.bounds, in: group), CGRect(x: 90, y: 0, width: 40, height: 40))
+        let parent = try XCTUnwrap(group.superview)
+        XCTAssertTrue(group.hitTest(group.convert(NSPoint(x: 110, y: 20), to: parent)) === node)
+        XCTAssertTrue(group.hitTest(group.convert(NSPoint(x: 30, y: 20), to: parent)) === group)
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["border_radius": 20.0, "transform": [0, 1, -1, 0, 0, 0]]]]))
+        XCTAssertNil(node.glassFollower, "a turning list leaves the group's geometry")
+        XCTAssertEqual(try XCTUnwrap(node.layer).affineTransform().b, 1, accuracy: 1e-9)
+    }
+
+    /// A grouped glass inside a `skewX(45deg)` wrapper carries the intermediate
+    /// ancestor transform upright into its glass geometry and compensates on its
+    /// own layer so material, content and hits stay aligned at x=80.
+    func testAGroupedGlassInsideAShearedWrapperAlignsMaterialContentAndHits() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Liquid Glass is macOS 26") }
+        let ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "view", "props": ["glassGroup": "12"]],
+            ["op": "create", "id": 2, "kind": "view", "style": [
+                "transform_origin": [0.0, 0.0],
+                "transform": [1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            ]],
+            ["op": "create", "id": 3, "kind": "view", "props": ["backgroundMaterial": "glass"],
+             "style": ["border_radius": 20.0]],
+            ["op": "create", "id": 4, "kind": "view", "style": ["background_color": [255, 0, 0, 255]]],
+            ["op": "children", "id": 3, "ids": [4]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 260.0, "h": 200.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 260.0, "h": 200.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 80.0, "w": 40.0, "h": 40.0],
+            ["op": "frame", "id": 4, "x": 8.0, "y": 8.0, "w": 24.0, "h": 24.0],
+        ]
+        let p = presenter(ops)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let group = try XCTUnwrap(p.views[1]), wrapper = try XCTUnwrap(p.views[2])
+        let node = try XCTUnwrap(p.views[3]), child = try XCTUnwrap(p.views[4])
+        let glass = try XCTUnwrap(node.materialView as? NSGlassEffectView)
+        let parent = try XCTUnwrap(group.superview)
+
+        // Material view geometry, drawnRect, child content, and hits all align upright at (80, 80, 40, 40).
+        XCTAssertEqual(glass.convert(glass.bounds, to: group), NSRect(x: 80, y: 80, width: 40, height: 40))
+        XCTAssertEqual(node.drawnRect(node.bounds, in: group), CGRect(x: 80, y: 80, width: 40, height: 40))
+        XCTAssertEqual(child.drawnRect(child.bounds, in: group), CGRect(x: 88, y: 88, width: 24, height: 24))
+        XCTAssertTrue(group.hitTest(group.convert(NSPoint(x: 100, y: 100), to: parent)) === child, "hits child inside upright glass")
+        XCTAssertTrue(group.hitTest(group.convert(NSPoint(x: 83, y: 100), to: parent)) === node, "hits upright glass rim at x=83")
+        XCTAssertTrue(group.hitTest(group.convert(NSPoint(x: 20, y: 100), to: parent)) === wrapper || group.hitTest(group.convert(NSPoint(x: 20, y: 100), to: parent)) === group, "old layout position x=20 does not hit glass")
+        XCTAssertFalse(group.hitTest(group.convert(NSPoint(x: 125, y: 100), to: parent)) === node, "outside upright right edge x=120 misses glass")
+
+        // Moving the glass vertically inside the sheared wrapper updates its upright placement.
+        p.apply(wireBatch([["op": "frame", "id": 3, "x": 0.0, "y": 40.0, "w": 40.0, "h": 40.0]]))
+        XCTAssertEqual(glass.convert(glass.bounds, to: group), NSRect(x: 40, y: 40, width: 40, height: 40))
+        XCTAssertEqual(child.drawnRect(child.bounds, in: group), CGRect(x: 48, y: 48, width: 24, height: 24))
+        XCTAssertTrue(group.hitTest(group.convert(NSPoint(x: 60, y: 60), to: parent)) === child)
+
+        // Clearing the wrapper's shear restores identity on both glass frame and node layer.
+        p.apply(wireBatch([["op": "style", "id": 2, "style": [:]]]))
+        XCTAssertEqual(glass.frame, NSRect(x: 0, y: 0, width: 40, height: 40))
+        XCTAssertTrue(CATransform3DIsIdentity(try XCTUnwrap(node.layer).transform))
+    }
+
+    /// A grouped glass moved out of a sheared or singular wrapper into its
+    /// group, itself or in a plain box that keeps its frame, is drawn where
+    /// layout puts the box again: its glass, its layer and its hits leave the
+    /// wrapper's transform behind.
+    func testAGroupedGlassLeavingATransformedWrapperDropsItsCompensation() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Liquid Glass is macOS 26") }
+        for wrapperTransform in [[1.0, 0.0, 1.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]] {
+            // Offscreen, no window's `viewDidMoveToWindow` places the glass again.
+            for (moved, offscreen) in [(3, false), (4, false), (3, true), (4, true)] {
+                let p = presenter([
+                    ["op": "create", "id": 1, "kind": "view", "props": ["glassGroup": "12"]],
+                    ["op": "create", "id": 2, "kind": "view", "style": ["transform_origin": [0.0, 0.0], "transform": wrapperTransform]],
+                    ["op": "create", "id": 3, "kind": "view", "props": ["backgroundMaterial": "glass"], "style": ["border_radius": 20.0]],
+                    ["op": "create", "id": 4, "kind": "view"],
+                    ["op": "children", "id": 4, "ids": moved == 4 ? [3] : []],
+                    ["op": "children", "id": 2, "ids": [moved]],
+                    ["op": "children", "id": 1, "ids": [2]],
+                    ["op": "roots", "ids": [1]],
+                    ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 260.0, "h": 200.0],
+                    ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 260.0, "h": 200.0],
+                    ["op": "frame", "id": 3, "x": 0.0, "y": 80.0, "w": 40.0, "h": 40.0],
+                    ["op": "frame", "id": 4, "x": 0.0, "y": 0.0, "w": 100.0, "h": 140.0],
+                ])
+                window.contentView?.layoutSubtreeIfNeeded()
+                let group = try XCTUnwrap(p.views[1]), node = try XCTUnwrap(p.views[3])
+                let glass = try XCTUnwrap(node.materialView as? NSGlassEffectView)
+                let label = "\(wrapperTransform) moving \(moved)\(offscreen ? " offscreen" : "")"
+                XCTAssertNotEqual(glass.convert(glass.bounds, to: group), NSRect(x: 0, y: 80, width: 40, height: 40), label)
+                if offscreen { window.contentView = NSView() }
+                p.apply(wireBatch([["op": "children", "id": 2, "ids": []], ["op": "children", "id": 1, "ids": [2, moved]]]))
+                XCTAssertTrue(node.isDescendant(of: group))
+                XCTAssertEqual(glass.convert(glass.bounds, to: group), NSRect(x: 0, y: 80, width: 40, height: 40), label)
+                XCTAssertTrue(CATransform3DIsIdentity(try XCTUnwrap(node.layer).transform), label)
+                XCTAssertEqual(node.drawnRect(node.bounds, in: group), CGRect(x: 0, y: 80, width: 40, height: 40), label)
+                let parent = try XCTUnwrap(group.superview)
+                XCTAssertTrue(group.hitTest(group.convert(NSPoint(x: 20, y: 100), to: parent)) === node, label)
+            }
+        }
+    }
+
+    /// Clearing `backgroundMaterial` (or switching to a non-glass blur) on a
+    /// grouped glass restores its layer transform, clears ancestor compensation
+    /// and removes the follower proxy immediately.
+    func testClearingBackgroundMaterialOnGroupedGlassRestoresTransformAndHits() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Liquid Glass is macOS 26") }
+        // 1. Inside a `skewX(45deg)` wrapper: clearing glass or switching to blur removes `anc⁻¹`.
+        for replacement: String? in [nil, "thin"] {
+            let p = presenter([
+                ["op": "create", "id": 1, "kind": "view", "props": ["glassGroup": "12"]],
+                ["op": "create", "id": 2, "kind": "view", "style": [
+                    "transform_origin": [0.0, 0.0],
+                    "transform": [1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+                ]],
+                ["op": "create", "id": 3, "kind": "view", "props": ["backgroundMaterial": "glass"], "style": ["border_radius": 20.0]],
+                ["op": "children", "id": 2, "ids": [3]],
+                ["op": "children", "id": 1, "ids": [2]],
+                ["op": "roots", "ids": [1]],
+                ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 260.0, "h": 200.0],
+                ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 260.0, "h": 200.0],
+                ["op": "frame", "id": 3, "x": 0.0, "y": 80.0, "w": 40.0, "h": 40.0],
+            ])
+            window.contentView?.layoutSubtreeIfNeeded()
+            let group = try XCTUnwrap(p.views[1]), node = try XCTUnwrap(p.views[3])
+            let parent = try XCTUnwrap(group.superview)
+            XCTAssertTrue(node.glassCancelsAncestor)
+            XCTAssertNotNil(node.glassFollower)
+            if let replacement {
+                p.apply(wireBatch([["op": "props", "id": 3, "set": ["backgroundMaterial": replacement], "clear": []]]))
+            } else {
+                p.apply(wireBatch([["op": "props", "id": 3, "set": [:], "clear": ["backgroundMaterial"]]]))
+            }
+            let label = "replacement=\(replacement ?? "none")"
+            XCTAssertFalse(node.glassCancelsAncestor, label)
+            XCTAssertNil(node.glassFollower, label)
+            XCTAssertTrue(CATransform3DIsIdentity(try XCTUnwrap(node.layer).transform), label)
+            // Sheared by wrapper's `skewX(45deg)`: y in [80, 120] maps x in [0, 40] to [80, 160].
+            let drawn = node.drawnRect(node.bounds, in: group)
+            XCTAssertEqual(drawn.minX, 80, accuracy: 0.01, label)
+            XCTAssertEqual(drawn.maxX, 160, accuracy: 0.01, label)
+            XCTAssertEqual(drawn.minY, 80, accuracy: 0.01, label)
+            XCTAssertEqual(drawn.maxY, 120, accuracy: 0.01, label)
+            XCTAssertTrue(group.hitTest(group.convert(NSPoint(x: 120, y: 100), to: parent)) === node, label)
+            XCTAssertFalse(group.hitTest(group.convert(NSPoint(x: 20, y: 100), to: parent)) === node, label)
+        }
+
+        // 2. Grouped glass with its own `transform` list: clearing material restores the full list on `layer.transform`.
+        let p = presenter([
+            ["op": "create", "id": 1, "kind": "view", "props": ["glassGroup": "12"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["backgroundMaterial": "glass"], "style": [
+                "border_radius": 20.0,
+                "transform_origin": [0.0, 0.0],
+                "transform": [1.0, 0.0, 1.0, 1.0, 40.0, 0.0],
+            ]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 260.0, "h": 200.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 40.0, "h": 40.0],
+        ])
+        window.contentView?.layoutSubtreeIfNeeded()
+        let group = try XCTUnwrap(p.views[1]), node = try XCTUnwrap(p.views[2])
+        XCTAssertTrue(CATransform3DIsIdentity(try XCTUnwrap(node.layer).transform), "grouped glass uses geometry")
+        p.apply(wireBatch([["op": "props", "id": 2, "set": [:], "clear": ["backgroundMaterial"]]]))
+        XCTAssertNil(node.glassFollower)
+        XCTAssertEqual(try XCTUnwrap(node.layer).affineTransform(), CGAffineTransform(a: 1, b: 0, c: 1, d: 1, tx: 40, ty: 0))
+        XCTAssertEqual(node.drawnRect(node.bounds, in: group), CGRect(x: 40, y: 0, width: 80, height: 40))
+    }
+
+    /// A glass in the content an isolated, hidden glass parks in its
+    /// isolation is drawn by that isolation's container, which the outer
+    /// glass's transform already moves: the inner glass takes none of it
+    /// again. (Inside a shown glass's material a glass is isolated: the
+    /// material clips.)
+    func testAGlassInsideAnIsolatedMovedGlassTakesNoAncestorTransform() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Liquid Glass is macOS 26") }
+        let p = presenter(box(1, ["glassGroup": "12"], w: 260) + box(2, w: 120) + box(3, ["backgroundMaterial": "glass"], w: 120)
+            + box(4, ["backgroundMaterial": "glass"], w: 40)
+            + [["op": "children", "id": 3, "ids": [4]], ["op": "children", "id": 2, "ids": [3]], ["op": "children", "id": 1, "ids": [2]],
+               ["op": "roots", "ids": [1]],
+               ["op": "style", "id": 3, "style": ["visibility": "hidden"]],
+               ["op": "style", "id": 4, "style": ["visibility": "visible", "border_radius": 20.0]],
+               ["op": "present", "id": 2, "property": "opacity", "x": 0.5, "y": 0.0, "w": 0.0, "h": 0.0],
+               ["op": "present", "id": 3, "property": "translate", "x": 50.0, "y": 0.0, "w": 0.0, "h": 0.0]])
+        let group = try XCTUnwrap(p.views[1]), outer = try XCTUnwrap(p.views[3]), inner = try XCTUnwrap(p.views[4])
+        XCTAssertNotNil(outer.glassIsolation, "the outer glass's path fades")
+        XCTAssertNil(inner.glassIsolation, "the inner glass's path to the outer's container is clear")
+        let glass = try XCTUnwrap(inner.materialView as? NSGlassEffectView)
+        XCTAssertEqual(glass.frame, NSRect(x: 0, y: 0, width: 40, height: 40))
+        XCTAssertTrue(CATransform3DIsIdentity(try XCTUnwrap(inner.layer).transform))
+        XCTAssertEqual(inner.drawnRect(inner.bounds, in: group), CGRect(x: 50, y: 0, width: 40, height: 40))
+    }
+
     /// Grouped glass on macOS applies 2D translate/scale through its glass view's geometry so
     /// NSGlassEffectContainerView follows the transform, while hitTest, drawnRect, descend, and
     /// press conjugation stay aligned with the drawn box (expo/exact#1866).
@@ -957,6 +1170,68 @@ final class GlassGroupMacTests: XCTestCase {
         XCTAssertTrue(layer.animationKeys()?.contains("slide#0") == true, "translate moves back to layer alongside rotation")
         XCTAssertTrue(layer.animationKeys()?.contains("spin#0") == true)
         XCTAssertEqual(layer.anchorPoint, CGPoint(x: 0.5, y: 0.5))
+    }
+
+    /// A glass with a `transform` list that cannot use `glassGeometry`
+    /// (`rotate(30deg) skewX(45deg)`, so `glassFollower == nil`) still switches
+    /// its layer transform between `upright(m)` and `m` when its parent toggles
+    /// `glassGroup` or when it gains/clears `backgroundMaterial="glass"`, and
+    /// `root.frame` reflects the reconciled transform in the same batch.
+    func testNonGeometryListedGlassReconcilesLayerTransformAndDocumentFit() throws {
+        guard #available(macOS 26.0, *) else { throw XCTSkip("Liquid Glass is macOS 26") }
+        let c = cos(Double.pi / 6), s = sin(Double.pi / 6)
+        // `rotate(30deg) skewX(45deg)` = [c, s, c - s, s + c, 0, 0]
+        let sheared = [c, s, c - s, s + c, 0.0, 0.0]
+        let p = presenter(
+            box(1, ["glassGroup": "12"], w: 200)
+            + [["op": "create", "id": 2, "kind": "view", "props": ["backgroundMaterial": "glass"], "style": [
+                "transform_origin": [0.0, 0.0], "transform": sheared,
+            ]],
+               ["op": "frame", "id": 2, "x": 100.0, "y": 100.0, "w": 100.0, "h": 100.0],
+               ["op": "children", "id": 1, "ids": [2]],
+               ["op": "roots", "ids": [1]]])
+        let node = try XCTUnwrap(p.views[2]), layer = try XCTUnwrap(node.layer)
+        XCTAssertNil(node.glassFollower, "rotated listed glass stays on node layer")
+        XCTAssertNil(node.glassGeometry)
+        XCTAssertEqual(layer.affineTransform().c, -s, accuracy: 1e-4, "inside glassGroup: upright rotate(30deg)")
+        XCTAssertEqual(layer.affineTransform().d, c, accuracy: 1e-4)
+
+        // Clearing `glassGroup` on the parent restores the full sheared matrix immediately.
+        p.apply(wireBatch([["op": "props", "id": 1, "set": [:], "clear": ["glassGroup"]]]))
+        XCTAssertEqual(layer.affineTransform().c, c - s, accuracy: 1e-4, "outside glassGroup: sheared matrix restored")
+        XCTAssertEqual(layer.affineTransform().d, s + c, accuracy: 1e-4)
+
+        // Re-adding `glassGroup` returns the layer transform to upright `rotate(30deg)`.
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["glassGroup": "12"]]]))
+        XCTAssertEqual(layer.affineTransform().c, -s, accuracy: 1e-4, "re-entering glassGroup: upright rotate(30deg)")
+        XCTAssertEqual(layer.affineTransform().d, c, accuracy: 1e-4)
+
+        // Starting inside `glassGroup` without `backgroundMaterial` and adding `"glass"` via `props`
+        // switches the layer transform from sheared to upright in the same batch.
+        p.apply(wireBatch([["op": "props", "id": 2, "set": [:], "clear": ["backgroundMaterial"]]]))
+        XCTAssertEqual(layer.affineTransform().c, c - s, accuracy: 1e-4, "clearing glass restores sheared matrix")
+        XCTAssertEqual(layer.affineTransform().d, s + c, accuracy: 1e-4)
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["backgroundMaterial": "glass"]]]))
+        XCTAssertEqual(layer.affineTransform().c, -s, accuracy: 1e-4, "gaining glass inside glassGroup switches to upright")
+        XCTAssertEqual(layer.affineTransform().d, c, accuracy: 1e-4)
+
+        // `fitDocument()` reflects the post-reconcile transform in the same batch:
+        // a 100×100 node at (250, 0) with `rotate(30deg) skewX(45deg)` reaches further right
+        // when sheared (`250 + 100*(c + c - s) ≈ 373.2`) than when upright (`250 + 100*c ≈ 336.6`).
+        let p2 = presenter(
+            box(1, ["glassGroup": "12"], w: 300)
+            + [["op": "create", "id": 2, "kind": "view", "props": ["backgroundMaterial": "glass"], "style": [
+                "transform_origin": [0.0, 0.0], "transform": sheared,
+            ]],
+               ["op": "frame", "id": 2, "x": 250.0, "y": 0.0, "w": 100.0, "h": 100.0],
+               ["op": "children", "id": 1, "ids": [2]],
+               ["op": "roots", "ids": [1]]])
+        p2.viewport.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
+        p2.fitDocument()
+        XCTAssertEqual(p2.root.frame.width, 250 + 100 * c, accuracy: 0.5, "upright inside glassGroup")
+        p2.apply(wireBatch([["op": "props", "id": 1, "set": [:], "clear": ["glassGroup"]]]))
+        XCTAssertEqual(p2.root.frame.width, 250 + 100 * (c + c - s), accuracy: 0.5,
+                       "leaving glassGroup updates root.frame in the same batch")
     }
 }
 

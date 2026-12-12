@@ -89,9 +89,16 @@ export async function flow({ views, viewId, wraps, clock, wall, say }) {
       const c = contexts(), text = JSON.stringify(c), ops = [{ op: 'children' }];
       // Each paragraph's own text and children, before fragments replace
       // them: the tree the agent reads (the runner's, not the fragments).
+      const liveText = n => n.nodeType === Node.TEXT_NODE ? n.data : n.nodeType !== 1 || n.hasAttribute('data-exiting') ? '' : [...n.childNodes].map(liveText).join('');
+      const hiddenOf = root => {
+        const hidden = new Set();
+        const scan = n => { for (const child of n.childNodes ?? []) if (child.nodeType === 1) { if (cs(child).display === 'none') hidden.add(child); else scan(child); } };
+        scan(root);
+        return hidden;
+      };
       for (const p of c.flatMap(x => x.paragraphs)) {
         const el = views.get(p.id);
-        if (el && !el.querySelector(':scope > [data-flow-fragment]')) el.$flow = { text: el.textContent, kids: [...el.children] };
+        if (el && !el.querySelector(':scope > [data-flow-fragment]')) el.$flow = { text: el.querySelector('[data-exiting]') ? liveText(el) : el.textContent, kids: [...el.children], nodes: [...el.childNodes], hidden: hiddenOf(el) };
       }
       if (text !== last) { last = text; ops.push({ op: 'textflow', contexts: c }); }
       controller.afterBatch({ ops });

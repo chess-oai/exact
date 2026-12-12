@@ -403,11 +403,11 @@ def cutExpr : Expr :=
     (.list [.var "shadow", .var "index", .var "match"])
 
 theorem cutReaderQuiet : Lower.Quiet cutSemEnv cutReaderEnv := by
-  refine ⟨rfl, rfl, rfl, ?_, ?_, ?_⟩
+  refine ⟨rfl, rfl, rfl, rfl, ?_, ?_, ?_⟩
   all_goals intro i <;> simp [cutReaderEnv]
 
 theorem cutOwnerQuiet : Lower.Quiet cutSemEnv cutOwnerEnv := by
-  refine ⟨rfl, rfl, rfl, ?_, ?_, ?_⟩
+  refine ⟨rfl, rfl, rfl, rfl, ?_, ?_, ?_⟩
   all_goals intro i <;> simp [cutOwnerEnv]
 
 theorem cutReaderCtx :

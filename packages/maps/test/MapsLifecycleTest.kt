@@ -1019,4 +1019,60 @@ class MapsLifecycleTest {
         assertEquals(GoogleMap.MAP_TYPE_NONE, sdk.currentMapType)
         f.finish(host)
     }
+
+    @Test fun tappingMarkerWithoutSelectedPropSurvivesUnrelatedAndMarkerUpdates() {
+        val f = Fixture()
+        val host = f.host()
+        val twoMarkers = org.json.JSONArray()
+            .put(JSONObject().put("id", "ferry").put("latitude", 1.0).put("longitude", 2.0).put("title", "Ferry").put("zIndex", 10))
+            .put(JSONObject().put("id", "coit").put("latitude", 1.1).put("longitude", 2.1).put("title", "Coit").put("zIndex", 20))
+            .toString()
+        f.show(host, zoom = 15, extra = mapOf("markers" to twoMarkers))
+        val sdk = f.current!!.sdk
+        fun shadowOf(id: String) = Shadow.extract<MarkerShadow>(
+            sdk.markers.last { !Shadow.extract<MarkerShadow>(it).removed && Shadow.extract<MarkerShadow>(it).tagVal == id }
+        )
+        val ferryMarker = sdk.markers.single { Shadow.extract<MarkerShadow>(it).tagVal == "ferry" }
+        val unselectedFerryZ = shadowOf("ferry").zIndexVal
+        val unselectedCoitZ = shadowOf("coit").zIndexVal
+        assertTrue(unselectedCoitZ > unselectedFerryZ)
+
+        // Tap ferry with `selected` omitted: ferry elevates to selected zIndex and emits `change`.
+        sdk.markerClickListener!!.onMarkerClick(ferryMarker)
+        assertEquals(listOf("ferry"), f.events.filter { it.first == "change" }.map { it.second })
+        assertTrue("tapped ferry should have selected zIndex", shadowOf("ferry").zIndexVal > unselectedCoitZ)
+
+        // Unrelated prop update (`android.mapType`) with `selected` omitted keeps user selection.
+        f.show(host, zoom = 15, extra = mapOf("markers" to twoMarkers, "android.mapType" to "terrain"))
+        assertTrue("unrelated update cleared tapped ferry selection", shadowOf("ferry").zIndexVal > unselectedCoitZ)
+        assertEquals(1, f.events.count { it.first == "change" })
+
+        // Updating markers while keeping ferry and omitting `selected` keeps user selection.
+        val updatedMarkers = org.json.JSONArray()
+            .put(JSONObject().put("id", "ferry").put("latitude", 1.0).put("longitude", 2.0).put("title", "Ferry").put("zIndex", 10))
+            .put(JSONObject().put("id", "coit").put("latitude", 1.1).put("longitude", 2.1).put("title", "Coit Tower").put("zIndex", 20))
+            .toString()
+        f.show(host, zoom = 15, extra = mapOf("markers" to updatedMarkers, "android.mapType" to "terrain"))
+        assertTrue("marker update keeping ferry cleared tapped selection", shadowOf("ferry").zIndexVal > unselectedCoitZ)
+
+        // Authoring `selected=coit` selects coit and deselects ferry; omitting authored `selected` clears it.
+        f.show(host, zoom = 15, extra = mapOf("markers" to updatedMarkers, "selected" to "coit"))
+        assertEquals(unselectedFerryZ, shadowOf("ferry").zIndexVal, 0f)
+        assertTrue("authored selected=coit should elevate coit", shadowOf("coit").zIndexVal > unselectedCoitZ)
+        f.show(host, zoom = 15, extra = mapOf("markers" to updatedMarkers))
+        assertEquals(unselectedFerryZ, shadowOf("ferry").zIndexVal, 0f)
+        assertEquals(unselectedCoitZ, shadowOf("coit").zIndexVal, 0f)
+
+        // Removing a tapped marker when `selected` is omitted clears selection so re-adding it starts unselected.
+        val liveFerry = sdk.markers.last { !Shadow.extract<MarkerShadow>(it).removed && Shadow.extract<MarkerShadow>(it).tagVal == "ferry" }
+        sdk.markerClickListener!!.onMarkerClick(liveFerry)
+        assertTrue(shadowOf("ferry").zIndexVal > unselectedCoitZ)
+        val onlyCoit = org.json.JSONArray()
+            .put(JSONObject().put("id", "coit").put("latitude", 1.1).put("longitude", 2.1).put("title", "Coit Tower").put("zIndex", 20))
+            .toString()
+        f.show(host, zoom = 15, extra = mapOf("markers" to onlyCoit))
+        f.show(host, zoom = 15, extra = mapOf("markers" to updatedMarkers))
+        assertEquals(unselectedFerryZ, shadowOf("ferry").zIndexVal, 0f)
+        f.finish(host)
+    }
 }

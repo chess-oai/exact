@@ -4,8 +4,118 @@
 //! class and marks, so adopting it writes neither (LLP 1048.000 D6).
 
 use super::NodeTables;
+use crate::document::Source;
+use exact_kernel::{NodeFacts, StyleId, ViewId};
 use exact_plan::Plan;
+use exact_runner::DocTree;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
+
+thread_local! {
+    /// Scoped filtered SVG reference index reused across one `KernelSource` document write
+    /// without growing unboundedly; cleared when `KernelSource` drops.
+    static KERNEL_SOURCE_AMONG: RefCell<Option<(usize, exact_kernel::svg::refs::IdIndex<u32>)>> =
+        const { RefCell::new(None) };
+}
+
+/// A kernel's tree; `bare`: the live wasm host's resolved text-style fills.
+pub(crate) struct KernelSource<'k> {
+    pub(crate) kernel: &'k exact_kernel::Kernel,
+    pub(crate) row_themed: &'k dyn Fn(ViewId, StyleId) -> bool,
+    pub(crate) bare: bool,
+}
+
+impl Drop for KernelSource<'_> {
+    fn drop(&mut self) {
+        let key = self as *const Self as usize;
+        KERNEL_SOURCE_AMONG.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(k, _)| *k == key) {
+                *slot = None;
+            }
+        });
+    }
+}
+
+impl Source for KernelSource<'_> {
+    fn js_styles(&self) -> bool {
+        !self.bare
+    }
+    fn facts(&self, id: ViewId) -> Option<NodeFacts<'_>> {
+        self.kernel.node(id).map(|n| n.facts())
+    }
+    fn children(&self, id: ViewId) -> Cow<'_, [ViewId]> {
+        Cow::Owned(
+            self.kernel
+                .node(id)
+                .map(|n| n.children())
+                .unwrap_or_default(),
+        )
+    }
+    fn resolve(&self, from: ViewId, id: &str) -> Option<ViewId> {
+        self.kernel.resolve_id(from, id)
+    }
+    fn resolve_among(
+        &self,
+        from: ViewId,
+        id: &str,
+        keep: &dyn Fn(ViewId) -> bool,
+    ) -> Option<ViewId> {
+        let key = self as *const Self as usize;
+        KERNEL_SOURCE_AMONG.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let index = match &mut *slot {
+                Some((k, idx)) if *k == key => idx,
+                other => {
+                    *other = Some((key, exact_kernel::svg::refs::IdIndex::default()));
+                    &other.as_ref().expect("just inserted").1
+                }
+            };
+            self.kernel.resolve_id_among_in(index, from, id, keep)
+        })
+    }
+    fn with_style_rows<'s>(
+        &self,
+        id: ViewId,
+        style: Cow<'s, exact_kernel::StyleProps>,
+    ) -> Cow<'s, exact_kernel::StyleProps> {
+        match self.kernel.node(id) {
+            Some(node) if self.bare => crate::host::element::with_style_rows(
+                crate::host::element::animation_style(self.kernel, &node, style),
+                self.kernel,
+                &node,
+            ),
+            _ => style,
+        }
+    }
+    fn row_themed(&self, id: ViewId, style: StyleId) -> bool {
+        (self.row_themed)(id, style)
+    }
+}
+
+impl Source for DocTree {
+    fn facts(&self, id: ViewId) -> Option<NodeFacts<'_>> {
+        DocTree::facts(self, id)
+    }
+    fn children(&self, id: ViewId) -> Cow<'_, [ViewId]> {
+        Cow::Borrowed(self.node(id).map_or(&[][..], |n| n.children.as_slice()))
+    }
+    fn resolve(&self, from: ViewId, id: &str) -> Option<ViewId> {
+        self.resolve_id(from, id)
+    }
+    fn resolve_among(
+        &self,
+        from: ViewId,
+        id: &str,
+        keep: &dyn Fn(ViewId) -> bool,
+    ) -> Option<ViewId> {
+        self.resolve_id_among_cached(from, id, keep)
+    }
+    fn row_themed(&self, id: ViewId, style: StyleId) -> bool {
+        DocTree::row_themed(self, id, style)
+    }
+}
 
 /// One plan node's element as the runtime builds it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -22,9 +132,40 @@ pub struct NodeMarks {
     pub bound: Vec<(u16, String, bool)>,
     /// Whether the runtime writes the element's `id` from a binding.
     pub id: bool,
+    /// Whether the element's literal SVG `id` repeats under a `for` and takes a per-view DOM id.
+    pub each_id: bool,
     /// The texts a bound style row's binding can give it that the runtime writes as given and the kernel holds
     /// in another form ([`kept_as`]), by the row: listed where the binding gives nothing but literals.
     pub texts: Vec<(u16, String)>,
+    /// Literal SVG reference targets resolved in the template tree: `(row, authored_id, target_view)`,
+    /// where `row == 0` is SVG `href` and `row == style_id as u16 + 1` is a CSS URL row.
+    pub refs: Vec<(u16, String, u32)>,
+}
+
+/// What a document writes for style row `id` when its literal value is `text` (without reading a
+/// theme): `unset` for an unsetting keyword, or the renderer's serialized paint for any colour
+/// value `ColorValue::parse_light_dark` or `Color::parse` accepts (`-exact-platform-color()`
+/// included). Used by `host/web-js/src/node_table.rs` to detect paint collisions against literals.
+pub fn held_as(id: exact_kernel::StyleId, text: &str) -> Option<String> {
+    use exact_kernel::{Color, ColorValue, StyleCodec, StyleValue};
+    let text = text.trim();
+    let is = |word: &str| text.eq_ignore_ascii_case(word);
+    if (is("inherit") || is("currentcolor")) && StyleValue::text_unsets(text, id) {
+        return Some("unset".into());
+    }
+    let codec = id.codec();
+    if !matches!(
+        codec,
+        StyleCodec::ColorValue | StyleCodec::KeywordColor | StyleCodec::Paint
+    ) {
+        return None;
+    }
+    let colour =
+        ColorValue::parse_light_dark(text).or_else(|| Color::parse(text).map(ColorValue::Fixed))?;
+    Some(match codec {
+        StyleCodec::Paint => exact_kernel::svg::Paint::Color(colour).css(),
+        _ => crate::css::colour(colour),
+    })
 }
 
 /// What a document writes for style row `id` while its binding gives it `text`, where the JavaScript runtime
@@ -175,12 +316,26 @@ impl NodeTables {
                         .collect::<Option<Vec<(u16, String)>>>()?,
                     None => Vec::new(),
                 };
+                let refs = match marks.get("refs") {
+                    Some(refs) => refs
+                        .as_array()?
+                        .iter()
+                        .map(|entry| {
+                            let row = u16::try_from(entry.get(0)?.as_u64()?).ok()?;
+                            let target = u32::try_from(entry.get(2)?.as_u64()?).ok()?;
+                            Some((row, entry.get(1)?.as_str()?.into(), target))
+                        })
+                        .collect::<Option<Vec<(u16, String, u32)>>>()?,
+                    None => Vec::new(),
+                };
                 let marks = NodeMarks {
                     class,
                     attrs,
                     bound,
                     id: marks.get("id").and_then(|id| id.as_bool()) == Some(true),
+                    each_id: marks.get("eachId").and_then(|id| id.as_bool()) == Some(true),
                     texts,
+                    refs,
                 };
                 Some((node.parse().ok()?, marks))
             })
@@ -245,11 +400,31 @@ impl NodeTables {
         self.nodes.get(&site.0).is_some_and(|marks| marks.id)
     }
 
-    /// The view a document for the JavaScript runtime names the DOM id of plan node `site`'s element for: the one
-    /// the runtime's template holds for that node (host/web-js `style.rs` `static_tree`). The element's literal
-    /// `id` and each reference to it are then what the runtime's `h` attributes and static class say, and
-    /// adopting them writes neither. The elements a `for` makes of one node share that DOM id, as they do in the
-    /// runtime, and a reference in any of them reaches the first in the document.
+    /// Whether the element of plan node `site` has a literal SVG `id` under a `for`, so the runtime mints a
+    /// distinct DOM id per instance and the render host names each copy for its own kernel view.
+    pub fn per_view_id(&self, site: exact_plan::NodesId) -> bool {
+        self.nodes.get(&site.0).is_some_and(|marks| marks.each_id)
+    }
+
+    /// Template-resolved target view for a literal SVG reference (`row == 0` for `href`,
+    /// `row == style_id as u16 + 1` for a CSS URL row) when the target lives in an unmounted arm.
+    pub fn static_ref(
+        &self,
+        site: exact_plan::NodesId,
+        row: u16,
+        id: &str,
+    ) -> Option<exact_kernel::ViewId> {
+        self.nodes
+            .get(&site.0)?
+            .refs
+            .iter()
+            .find_map(|(r, name, to)| (*r == row && name == id).then_some(*to))
+    }
+
+    /// The view a document for the JavaScript runtime names the DOM id of plan node `site`'s element for when
+    /// it does not repeat under a `for`: the one the runtime's template holds for that node (host/web-js
+    /// `style.rs` `static_tree`). The element's literal `id` and each reference to it are then what the
+    /// runtime's `h` attributes and static class say, and adopting them writes neither.
     pub fn view(site: exact_plan::NodesId) -> exact_kernel::ViewId {
         site.0 + 1
     }
@@ -269,8 +444,12 @@ impl NodeTables {
         node: &exact_kernel::NodeFacts<'_>,
         attrs: &mut Vec<(String, Option<String>)>,
         style: &mut String,
+        row_themed: &dyn Fn(exact_kernel::StyleId) -> bool,
     ) {
         use exact_kernel::StyleId;
+        // On the JS target, `data-exact-hidden` comes from the static template (`marks.attrs`)
+        // or a bound `display` row (`marks.bound`), never from an SSR-evaluated `@media` rule.
+        attrs.retain(|(n, _)| n != "data-exact-hidden");
         self.mark(site, attrs);
         // A word the kernel says of a bound row that the runtime marks instead (`bound`) is the mark's to say,
         // as in the runtime's element: the sheets read either. The other words stay, a bound value's among
@@ -296,6 +475,9 @@ impl NodeTables {
             let Some(id) = StyleId::from_bit(u32::from(*row)) else {
                 continue;
             };
+            if row_themed(id) {
+                continue;
+            }
             let Some(held) = kept_as(id, text) else {
                 continue;
             };
@@ -310,7 +492,10 @@ impl NodeTables {
             }
         }
         let says = |row: u16| match StyleId::from_bit(u32::from(row)) {
-            Some(StyleId::Display) => node.style.display == exact_kernel::Display::None,
+            Some(StyleId::Display) => {
+                node.style.display == exact_kernel::Display::None
+                    && !exact_kernel::control::is_option_node(node.node_type, node.props)
+            }
             Some(id) => node.style.written.has(id),
             None => false,
         };
@@ -378,5 +563,83 @@ mod tests {
         table.mark(5, &mut other);
         assert_eq!(text(&other), "data-site=5");
         assert!(NodeTables::parse(br#"{"media":{}}"#).is_none());
+    }
+
+    #[test]
+    fn kernel_source_resolve_among_reuses_filtered_index_and_clears_on_drop() {
+        use exact_kernel::{Kernel, NodeType, Op, PropId, PropValue};
+        use std::cell::Cell;
+
+        let mut k = Kernel::with_monospace();
+        let n = 64u32;
+        let mut ops = Vec::with_capacity(n as usize * 5 + 8);
+        ops.push(Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        });
+        let mut children = Vec::with_capacity(n as usize + 1);
+        for i in 0..n {
+            let chart = 10 + i * 3;
+            let def = 11 + i * 3;
+            let use_node = 12 + i * 3;
+            ops.push(Op::CreateView {
+                id: chart,
+                node_type: NodeType::View,
+            });
+            ops.push(Op::CreateView {
+                id: def,
+                node_type: NodeType::View,
+            });
+            ops.push(Op::CreateView {
+                id: use_node,
+                node_type: NodeType::View,
+            });
+            ops.push(Op::SetProp {
+                id: def,
+                prop: PropId::Id,
+                value: PropValue::Str("shade".into()),
+            });
+            ops.push(Op::SetChildren {
+                id: chart,
+                children: vec![def, use_node],
+            });
+            children.push(chart);
+        }
+        let literal = 9000u32;
+        ops.push(Op::CreateView {
+            id: literal,
+            node_type: NodeType::View,
+        });
+        ops.push(Op::SetProp {
+            id: literal,
+            prop: PropId::Id,
+            value: PropValue::Str("shade".into()),
+        });
+        children.push(literal);
+        ops.push(Op::SetChildren { id: 1, children });
+        ops.push(Op::AttachRoot { id: 1 });
+        k.apply(0, 1, &ops).unwrap();
+
+        let themed = |_: ViewId, _: StyleId| false;
+        let calls = Cell::new(0usize);
+        {
+            let src = KernelSource {
+                kernel: &k,
+                row_themed: &themed,
+                bare: false,
+            };
+            for i in 0..n {
+                let from = 12 + i * 3;
+                assert_eq!(
+                    src.resolve_among(from, "shade", &|v| {
+                        calls.set(calls.get() + 1);
+                        v == literal
+                    }),
+                    Some(literal)
+                );
+            }
+        }
+        assert_eq!(calls.get(), (n + 1) as usize);
+        KERNEL_SOURCE_AMONG.with(|slot| assert!(slot.borrow().is_none()));
     }
 }

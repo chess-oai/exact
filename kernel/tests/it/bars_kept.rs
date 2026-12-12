@@ -195,3 +195,111 @@ fn a_headers_own_opt_out_keeps_none_of_its_fields() {
     let first = nodes.iter().position(|&node| node == FIRST).unwrap() as u32;
     assert_eq!(header_shape_words(&words, 0).unwrap()[4], first + 1);
 }
+
+#[test]
+fn a_heading_inside_a_header_tablist_does_not_make_its_box_the_titles() {
+    // Route > Header > GroupBox > [Tablist > [Tab > Heading], NoteBox > NoteText].
+    // The header has no heading of its own; Walk::walk never enters a tablist, so
+    // holds() must stop there too. Otherwise GroupBox is walked as the title's group,
+    // NoteBox is not marked unplaced, and the header becomes a titleless bar covering NoteText.
+    const GROUP: u32 = 10;
+    const NOTE_BOX: u32 = 11;
+    const NOTE_TEXT: u32 = 12;
+    let build = |group_children: &[u32]| {
+        let mut kernel = Kernel::with_monospace();
+        let ops = vec![
+            Op::CreateView {
+                id: ROUTE,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: HEADER,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: GROUP,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: BAR_TABS,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: TAB,
+                node_type: NodeType::Pressable,
+            },
+            Op::CreateView {
+                id: HEADING,
+                node_type: NodeType::Text,
+            },
+            Op::CreateView {
+                id: NOTE_BOX,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: NOTE_TEXT,
+                node_type: NodeType::Text,
+            },
+            prop(HEADER, PropId::SemanticTag, "header"),
+            prop(BAR_TABS, PropId::AccessibilityRole, "tablist"),
+            prop(TAB, PropId::AccessibilityRole, "tab"),
+            prop(HEADING, PropId::AccessibilityRole, "heading"),
+            prop(NOTE_TEXT, PropId::Text, "Note"),
+            children(TAB, &[HEADING]),
+            children(BAR_TABS, &[TAB]),
+            children(NOTE_BOX, &[NOTE_TEXT]),
+            children(GROUP, group_children),
+            children(HEADER, &[GROUP]),
+            children(ROUTE, &[HEADER]),
+            Op::AttachRoot { id: ROUTE },
+        ];
+        kernel.apply(0, 1, &ops).unwrap();
+        kernel
+    };
+
+    for group_children in [&[BAR_TABS, NOTE_BOX][..], &[BAR_TABS, NOTE_TEXT][..]] {
+        let kernel = build(group_children);
+        assert_eq!(kernel.header_shape(ROUTE, None, false, &pressed), None);
+        let (_, words) = mirror(&kernel);
+        assert_eq!(header_shape_words(&words, PROJECTED), None);
+    }
+
+    // With only the tablist inside the box, the titleless header still projects its segments.
+    let tabs_only = build(&[BAR_TABS]);
+    assert_bar(&tabs_only, None, None, Some(BAR_TABS), &[]);
+
+    // A pressable button or status readout wrapping a tablist holding a heading stays an item,
+    // never the title's tap or a title group.
+    let btn_words = [
+        0,
+        1,
+        fact::HEADER,
+        1,
+        fact::PRESS | fact::BUTTON,
+        1,
+        fact::TABLIST,
+        1,
+        fact::HEADING,
+        0,
+    ];
+    assert_eq!(
+        header_shape_words(&btn_words, 0),
+        Some(vec![1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 2, 2])
+    );
+    let status_words = [
+        0,
+        1,
+        fact::HEADER,
+        1,
+        fact::STATUS | fact::BOX,
+        1,
+        fact::TABLIST,
+        1,
+        fact::HEADING,
+        0,
+    ];
+    assert_eq!(
+        header_shape_words(&status_words, 0),
+        Some(vec![1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2])
+    );
+}

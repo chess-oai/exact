@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.ClipData
 import android.text.InputType
 import android.view.ContentInfo
+import android.view.MotionEvent
+import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.TextAttribute
@@ -37,11 +39,13 @@ class FieldsTest {
             statement(listOf(Told(1, x, y, w, h, if (w > 0f) 1 else 0, flags, "1111", features, align, revision, caret, keyboard = keyboard, limit = limit)))
 
         /** One field of a statement: its id, box, state (1 placed, 2 inert, 4 its node takes drops, 8 one above it
-         * does), look flags, value, font features, alignment, selection revision and caret, and its clip
-         * (x, y, width, height; none when null). */
+         * does), look flags, value, font features, alignment, selection revision and caret, its clip
+         * (x, y, width, height; none when null), and its placeholder and its colour. */
         data class Told(val id: Int, val x: Float, val y: Float, val w: Float, val h: Float, val state: Int, val flags: Int = 0,
             val value: String = "$id", val features: String = "", val align: Int = 0, val revision: Int = 0, val caret: Int = 0,
-            val clip: FloatArray? = null, val edit: Int = 0, val keyboard: Int = 0, val limit: Int = -1)
+            val clip: FloatArray? = null, val edit: Int = 0, val keyboard: Int = 0, val limit: Int = -1,
+            val decorationColor: Int = 0, val decorationThickness: Float = 0f, val placeholder: String = "",
+            val hint: Int = 0, val strikeColor: Int = 0, val strikeThickness: Float = 0f, val underlineOffset: Float = 0f)
 
         fun statement(told: List<Told>): IntArray {
             val words = mutableListOf(told.size)
@@ -56,8 +60,8 @@ class FieldsTest {
                 val clip = t.clip ?: floatArrayOf(0f, 0f, -1f, -1f)
                 words.addAll(listOf(t.id, 0, t.state, 0, t.x.toBits(), t.y.toBits(), t.w.toBits(), t.h.toBits()) + clip.map(Float::toBits) + t.edit)
                 string(t.value)
-                words.addAll(listOf(t.flags, t.keyboard, 0, 0, t.limit, t.align, -16777216, 0, 0, 0, 0, 40f.toBits(), 400, 0, 0, t.revision, t.caret, t.caret))
-                for (s in listOf("", "", family, "", t.features)) string(s)
+                words.addAll(listOf(t.flags, t.keyboard, 0, 0, t.limit, t.align, -16777216, t.hint, 0, 0, 0, 40f.toBits(), 400, 0, 0, t.revision, t.caret, t.caret, t.decorationColor, t.decorationThickness.toBits(), t.strikeColor, t.strikeThickness.toBits(), t.underlineOffset.toBits()))
+                for (s in listOf(t.placeholder, "", family, "", t.features)) string(s)
             }
             return words.toIntArray()
         }
@@ -477,6 +481,50 @@ class FieldsTest {
         assertEquals(-20f, port.getChildAt(0).translationY, 0f)
     }
 
+    @Config(shadows = [ComposingHost::class])
+    @Test fun aFocusedFieldCoveredWholeKeepsItsFocus() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val fields = Fields(activity)
+        val root = FrameLayout(activity).apply { addView(fields, FrameLayout.LayoutParams(400, 800)) }
+        activity.setContentView(root)
+        root.measure(android.view.View.MeasureSpec.makeMeasureSpec(400, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(800, android.view.View.MeasureSpec.EXACTLY))
+        root.layout(0, 0, 400, 800)
+        fields.told(statement(listOf(Told(1, 20f, 100f, 200f, 48f, 1, flags = 0, value = "hello"))))
+        val port = fields.getChildAt(0) as FrameLayout
+        val text = port.getChildAt(0) as EditText
+        assertTrue(text.requestFocus())
+        assertTrue(text.isFocused)
+
+        // The clip no longer reaches the field, as when the keyboard lifts a bar over it: the port is not left empty,
+        // because the platform takes the focus from a view of no size.
+        fields.told(statement(listOf(Told(1, 20f, 100f, 200f, 48f, 1, flags = 0, value = "hello", clip = floatArrayOf(0f, 500f, 400f, 100f)))))
+        ShadowLooper.idleMainLooper()
+        assertEquals("covered whole, a focused field's port keeps a pixel", 1, port.width)
+        assertEquals(1, port.height)
+        assertTrue("and keeps the focus", text.isFocused)
+
+        assertTrue("no retained pixel can receive a drag", port.x + port.width <= 0f && port.y + port.height <= 0f)
+        val down = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 21f, 101f, 0)
+        try { assertFalse("the covered field does not take a tap", fields.touch(down)) } finally { down.recycle() }
+        assertEquals(20f, port.x + text.x, 0f)
+        assertEquals(100f, port.y + text.y, 0f)
+        fields.told(statement(listOf(Told(1, 20f, 100f, 200f, 48f, 1, value = "hello"))))
+        assertEquals(200, port.width)
+        assertEquals(48, port.height)
+        assertEquals(20f, port.x, 0f)
+        assertEquals(100f, port.y, 0f)
+        assertTrue(text.isFocused)
+
+        // Once the focus goes, the port is empty again, as for any field covered whole.
+        fields.told(statement(listOf(Told(1, 20f, 100f, 200f, 48f, 1, value = "hello", clip = floatArrayOf(0f, 500f, 400f, 100f)))))
+        text.clearFocus()
+        ShadowLooper.idleMainLooper()
+        assertFalse(text.isFocused)
+        assertEquals(0, port.width)
+        assertEquals(0, port.height)
+    }
+
     @Test fun focusingAnOffscreenHostedFieldDoesNotAskAncestorsToScroll() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
         val fields = Fields(activity)
@@ -545,7 +593,7 @@ class FieldsTest {
             words.addAll(listOf(1, 0, 1, 0, 17f.toBits(), 10f.toBits(), 101f.toBits(), h101.toFloat().toBits(),
                 0f.toBits(), 0f.toBits(), (-1f).toBits(), (-1f).toBits(), 0))
             string(sample)
-            words.addAll(listOf(1, 0, 0, 0, -1, 0, -16777216, 0, 0, 0, 0, sizePx.toBits(), 400, 0, 0, 0, 0, 0))
+            words.addAll(IntArray(Fields.LOOK).also { it[0] = 1; it[4] = -1; it[6] = -16777216; it[11] = sizePx.toBits(); it[12] = 400 }.toList())
             repeat(5) { string("") }
             fields.told(words.toIntArray())
 
@@ -556,6 +604,367 @@ class FieldsTest {
         } finally {
             Fields.context = before
         }
+    }
+
+    @Test fun textDecorationDrawsAndClearsWhilePreservingSelectionAndComposingSpan() {
+        val fields = Fields(RuntimeEnvironment.getApplication())
+        fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 64f, 1, value = "Docs"))))
+        val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+        text.setSelection(1, 3)
+        android.view.inputmethod.BaseInputConnection.setComposingSpans(text.editableText)
+        fun countRedPixels(): Int {
+            val bmp = android.graphics.Bitmap.createBitmap(200, 64, android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas = android.graphics.Canvas(bmp)
+            text.draw(canvas)
+            var red = 0
+            for (y in 0 until 64) for (x in 0 until 200) {
+                val c = bmp.getPixel(x, y)
+                if (((c ushr 16) and 0xff) > 200 && ((c ushr 8) and 0xff) < 40 && (c and 0xff) < 40) red++
+            }
+            bmp.recycle()
+            return red
+        }
+        assertEquals(0, countRedPixels())
+
+        // Apply underline + red + 3px thickness (simulating :focus-visible text-decoration="underline red 3px").
+        fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 64f, 1, flags = 2048, value = "Docs",
+            decorationColor = 0xffff0000.toInt(), decorationThickness = 3f))))
+        assertEquals(1, text.selectionStart)
+        assertEquals(3, text.selectionEnd)
+        assertTrue("composing span must survive decoration update",
+            android.view.inputmethod.BaseInputConnection.getComposingSpanStart(text.editableText) >= 0)
+        assertTrue("red underline pixels should be painted", countRedPixels() > 50)
+
+        // Clear decoration (simulating focus leaving).
+        fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 64f, 1, flags = 0, value = "Docs"))))
+        assertEquals(1, text.selectionStart)
+        assertEquals(3, text.selectionEnd)
+        assertEquals("red underline pixels should clear", 0, countRedPixels())
+    }
+
+    /** An empty textarea's wrapped placeholder takes the field's lines, each underlined under its own words. */
+    @Test fun aWrappedPlaceholderIsUnderlinedLineByLine() {
+        val fields = Fields(RuntimeEnvironment.getApplication())
+        fields.told(statement(listOf(Told(1, 0f, 0f, 160f, 200f, 1, flags = 1 or 2048, value = "",
+            decorationColor = 0xffff0000.toInt(), decorationThickness = 3f, placeholder = "one two three four",
+            hint = 0xff888888.toInt()))))
+        val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+        text.measure(View.MeasureSpec.makeMeasureSpec(160, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(200, View.MeasureSpec.EXACTLY))
+        text.layout(0, 0, 160, 200)
+        val bmp = android.graphics.Bitmap.createBitmap(160, 200, android.graphics.Bitmap.Config.ARGB_8888)
+        text.draw(android.graphics.Canvas(bmp))
+        // Each band of rows with red in it, and how far right its red reaches.
+        val bands = mutableListOf<IntArray>()
+        for (y in 0 until 200) {
+            val red = (0 until 160).filter { x ->
+                val c = bmp.getPixel(x, y)
+                ((c ushr 16) and 0xff) > 200 && ((c ushr 8) and 0xff) < 40 && (c and 0xff) < 40
+            }
+            if (red.isEmpty()) continue
+            val last = bands.lastOrNull()
+            if (last != null && last[1] == y - 1) { last[1] = y; last[2] = maxOf(last[2], red.last()) }
+            else bands.add(intArrayOf(y, y, red.last()))
+        }
+        bmp.recycle()
+        assertTrue("an underline under each of the placeholder's lines: ${bands.map { it.toList() }}", bands.size >= 2)
+        for (band in bands) assertTrue("each line's underline ends at its words: ${band.toList()}", band[2] < 159)
+    }
+
+    /** A `currentcolor` line (bit 16) is drawn in the ink of what the field shows: an empty field's placeholder's. */
+    @Test fun aCurrentColorLineTakesThePlaceholdersInk() {
+        val fields = Fields(RuntimeEnvironment.getApplication())
+        fun redPixels(flags: Int): Int {
+            fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 64f, 1, flags = flags, value = "", placeholder = "Name",
+                hint = 0xffff0000.toInt(), decorationThickness = 3f))))
+            val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+            text.measure(View.MeasureSpec.makeMeasureSpec(200, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(64, View.MeasureSpec.EXACTLY))
+            text.layout(0, 0, 200, 64)
+            val bmp = android.graphics.Bitmap.createBitmap(200, 64, android.graphics.Bitmap.Config.ARGB_8888)
+            text.draw(android.graphics.Canvas(bmp))
+            var red = 0
+            for (y in 0 until 64) for (x in 0 until 200) {
+                val c = bmp.getPixel(x, y)
+                if (((c ushr 16) and 0xff) > 200 && ((c ushr 8) and 0xff) < 40 && (c and 0xff) < 40) red++
+            }
+            bmp.recycle()
+            return red
+        }
+        val glyphs = redPixels(0)
+        val lined = redPixels(2048 or (1 shl 16))
+        assertTrue("the placeholder's red line under its red glyphs: $lined over $glyphs", lined > glyphs + 20)
+    }
+
+    /** A centered, right-aligned, or RTL single-line input placeholder is underlined inside the field's width,
+     * and capped to one line so wrapped overflow lines are not underlined. */
+    @Test fun alignedSingleLineInputPlaceholdersUnderlineInsideBounds() {
+        for ((label, align, flags) in listOf(
+            Triple("center", 1, 2048),
+            Triple("right", 2, 2048),
+            Triple("rtl", 2, 512 or 2048),
+        )) {
+            val fields = Fields(RuntimeEnvironment.getApplication())
+            fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 64f, 1, flags = flags, align = align, value = "",
+                decorationColor = 0xffff0000.toInt(), decorationThickness = 3f, placeholder = "Hi",
+                hint = 0xff888888.toInt()))))
+            val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+            val bmp = android.graphics.Bitmap.createBitmap(200, 64, android.graphics.Bitmap.Config.ARGB_8888)
+            text.draw(android.graphics.Canvas(bmp))
+            var red = 0
+            var minX = 200
+            var maxX = -1
+            for (y in 0 until 64) for (x in 0 until 200) {
+                val c = bmp.getPixel(x, y)
+                if (((c ushr 16) and 0xff) > 200 && ((c ushr 8) and 0xff) < 40 && (c and 0xff) < 40) {
+                    red++; if (x < minX) minX = x; if (x > maxX) maxX = x
+                }
+            }
+            bmp.recycle()
+            assertTrue("$label placeholder must paint red underline inside 200px (red=$red)", red > 30)
+            when (label) {
+                "center" -> assertTrue("$label underline should sit near center: $minX..$maxX", minX > 40 && maxX < 160)
+                "right", "rtl" -> assertTrue("$label underline should sit near right edge: $minX..$maxX", minX > 100 && maxX >= 190)
+            }
+        }
+        // Single-line input with long placeholder: check how many lines TextView's own mHintLayout draws vs our underlines.
+        val fields = Fields(RuntimeEnvironment.getApplication())
+        fields.told(statement(listOf(Told(1, 0f, 0f, 120f, 200f, 1, flags = 2048, value = "",
+            decorationColor = 0xffff0000.toInt(), decorationThickness = 3f,
+            placeholder = "one two three four five six", hint = 0xff00aa00.toInt()))))
+        val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+        val bmp = android.graphics.Bitmap.createBitmap(120, 200, android.graphics.Bitmap.Config.ARGB_8888)
+        text.draw(android.graphics.Canvas(bmp))
+        val redBands = mutableListOf<IntRange>()
+        val greenBands = mutableListOf<IntRange>()
+        for (y in 0 until 200) {
+            var anyRed = false; var anyGreen = false
+            for (x in 0 until 120) {
+                val c = bmp.getPixel(x, y)
+                val r = (c ushr 16) and 0xff; val g = (c ushr 8) and 0xff; val b = c and 0xff
+                if (r > 200 && g < 40 && b < 40) anyRed = true
+                if (g > 120 && r < 40 && b < 40) anyGreen = true
+            }
+            if (anyRed) {
+                val last = redBands.lastOrNull()
+                if (last != null && last.last == y - 1) redBands[redBands.lastIndex] = last.first..y else redBands.add(y..y)
+            }
+            if (anyGreen) {
+                val last = greenBands.lastOrNull()
+                if (last != null && last.last == y - 1) greenBands[greenBands.lastIndex] = last.first..y else greenBands.add(y..y)
+            }
+        }
+        bmp.recycle()
+        assertEquals("underlines ($redBands) must match TextView hint glyph bands ($greenBands), maxLines=${text.maxLines}, isSingleLine=${text.isSingleLine}", greenBands.size, redBands.size)
+    }
+
+    /** Updating decoration on a fixed-bounds field with non-empty font features keeps its layout non-null
+     * and records red underline pixels into the field's RenderNode on the very first draw. */
+    @Test fun fixedBoundsDecorationUpdateWithFontFeaturesKeepsLayoutAndDrawsUnderline() {
+        val fields = Fields(RuntimeEnvironment.getApplication())
+        fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 64f, 1, value = "1234", features = "'tnum' 1"))))
+        val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+        assertNotNull("initial layout exists", text.layout)
+
+        // Same bounds, newly decoded "'tnum' 1" string and placeholder change, turning on red underline.
+        fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 64f, 1, flags = 2048, value = "1234",
+            features = "'tnum' 1", placeholder = "num", decorationColor = 0xffff0000.toInt(), decorationThickness = 3f))))
+        assertNotNull("layout must stay non-null after fixed-bounds style update", text.layout)
+        val recorded = android.graphics.HardwareRenderer::class.java.getDeclaredMethod(
+            "createHardwareBitmap", android.graphics.RenderNode::class.java,
+            Int::class.javaPrimitiveType, Int::class.javaPrimitiveType
+        ).invoke(null, fields.node(1)!!, 200, 64) as android.graphics.Bitmap
+        var red = 0
+        for (y in 0 until 64) for (x in 0 until 200) {
+            val c = recorded.getPixel(x, y)
+            if (((c ushr 16) and 0xff) > 200 && ((c ushr 8) and 0xff) < 40 && (c and 0xff) < 40) red++
+        }
+        recorded.recycle()
+        assertTrue("recorded RenderNode from fixed-bounds told() must paint red underline (red=$red)", red > 50)
+    }
+
+    /** Decoration loops only draw lines intersecting the canvas clip (bounding work on large scrolled textareas). */
+    @Config(shadows = [ScrollTouchTest.Host::class])
+    @Test fun dottedDecorationLoopIsBoundedToVisibleClipOnLargeTextarea() {
+        val fields = Fields(RuntimeEnvironment.getApplication())
+        val manyLines = (1..2000).joinToString("\n") { "line $it" }
+        // flags = MULTILINE (1) | DECORATION_UNDERLINE (2048) | style=2 (dotted: 2 << 13 = 16384)
+        fields.told(statement(listOf(Told(1, 0f, 0f, 240f, 200f, 1, flags = 1 or 2048 or (2 shl 13),
+            value = manyLines, decorationColor = 0xffff0000.toInt(), decorationThickness = 3f))))
+        val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+        val l = text.layout!!
+        assertEquals(2000, l.lineCount)
+        val midY = l.getLineTop(1000)
+        val bmp = android.graphics.Bitmap.createBitmap(240, 200, android.graphics.Bitmap.Config.ARGB_8888)
+        var circles = 0
+        val counting = object : android.graphics.Canvas(bmp) {
+            override fun drawCircle(cx: Float, cy: Float, radius: Float, paint: android.graphics.Paint) {
+                circles++
+                super.drawCircle(cx, cy, radius, paint)
+            }
+        }
+        counting.translate(0f, -midY.toFloat())
+        text.draw(counting)
+        var red = 0
+        for (y in 0 until 200) for (x in 0 until 240) {
+            val c = bmp.getPixel(x, y)
+            if (((c ushr 16) and 0xff) > 200 && ((c ushr 8) and 0xff) < 40 && (c and 0xff) < 40) red++
+        }
+        bmp.recycle()
+        assertTrue("scrolled viewport must show red dotted underline (red=$red)", red > 20)
+        assertTrue("dotted loop must be bounded to visible lines, drew $circles circles", circles < 300)
+    }
+
+    /** A narrow span shorter than the dotted thickness (e.g. a single `i` narrower than `t`) still draws one centered dot. */
+    @Test fun narrowDottedDecorationShorterThanThicknessDrawsOneCenteredDot() {
+        val fields = Fields(RuntimeEnvironment.getApplication())
+        // flags = DECORATION_UNDERLINE (2048) | style=2 (dotted: 2 << 13 = 16384)
+        // statement() uses 40px Inter-Regular where `i` is ~9px wide, shorter than 12px thickness.
+        fields.told(statement(listOf(Told(1, 0f, 0f, 120f, 64f, 1, flags = 2048 or (2 shl 13),
+            value = "i", decorationColor = 0xffff0000.toInt(), decorationThickness = 12f))))
+        val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+        val l = text.layout!!
+        val spanWidth = l.getLineRight(0) - l.getLineLeft(0)
+        assertTrue("expected narrow 'i' span ($spanWidth) shorter than 12px thickness", spanWidth > 0f && spanWidth <= 12f)
+        val bmp = android.graphics.Bitmap.createBitmap(120, 64, android.graphics.Bitmap.Config.ARGB_8888)
+        var circles = 0
+        var drawnRadius = 0f
+        val counting = object : android.graphics.Canvas(bmp) {
+            override fun drawCircle(cx: Float, cy: Float, radius: Float, paint: android.graphics.Paint) {
+                circles++
+                drawnRadius = radius
+                super.drawCircle(cx, cy, radius, paint)
+            }
+        }
+        text.draw(counting)
+        var red = 0
+        for (y in 0 until 64) for (x in 0 until 120) {
+            val c = bmp.getPixel(x, y)
+            if (((c ushr 16) and 0xff) > 200 && ((c ushr 8) and 0xff) < 40 && (c and 0xff) < 40) red++
+        }
+        bmp.recycle()
+        assertEquals("expected exactly one centered dot for narrow span", 1, circles)
+        assertEquals("dot radius must match available span", spanWidth * 0.5f, drawnRadius, 0.01f)
+        assertTrue("narrow dotted underline must draw red pixels (red=$red, span=$spanWidth)", red > 10)
+    }
+
+    /** An empty narrow read-only textarea (`keyListener == null`, `inputType == TYPE_NULL`) wraps its
+     * placeholder across multiple lines and underlines every wrapped line, not only the first. */
+    @Test fun readOnlyMultilinePlaceholderUnderlinesEveryWrappedLine() {
+        val fields = Fields(RuntimeEnvironment.getApplication())
+        // flags = MULTILINE (1) | READONLY (8) | DECORATION_UNDERLINE (2048)
+        fields.told(statement(listOf(Told(1, 0f, 0f, 120f, 200f, 1, flags = 1 or 8 or 2048, value = "",
+            decorationColor = 0xffff0000.toInt(), decorationThickness = 3f,
+            placeholder = "alpha beta gamma delta", hint = 0xff00aa00.toInt()))))
+        val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+        assertNull("read-only clears keyListener", text.keyListener)
+        assertEquals("read-only sets inputType to TYPE_NULL", InputType.TYPE_NULL, text.inputType)
+        val bmp = android.graphics.Bitmap.createBitmap(120, 200, android.graphics.Bitmap.Config.ARGB_8888)
+        text.draw(android.graphics.Canvas(bmp))
+        val redBands = mutableListOf<IntRange>()
+        val greenBands = mutableListOf<IntRange>()
+        for (y in 0 until 200) {
+            var anyRed = false; var anyGreen = false
+            for (x in 0 until 120) {
+                val c = bmp.getPixel(x, y)
+                val r = (c ushr 16) and 0xff; val g = (c ushr 8) and 0xff; val b = c and 0xff
+                if (r > 200 && g < 40 && b < 40) anyRed = true
+                if (g > 120 && r < 40 && b < 40) anyGreen = true
+            }
+            if (anyRed) {
+                val last = redBands.lastOrNull()
+                if (last != null && last.last == y - 1) redBands[redBands.lastIndex] = last.first..y else redBands.add(y..y)
+            }
+            if (anyGreen) {
+                val last = greenBands.lastOrNull()
+                if (last != null && last.last == y - 1) greenBands[greenBands.lastIndex] = last.first..y else greenBands.add(y..y)
+            }
+        }
+        bmp.recycle()
+        assertTrue("expected wrapped placeholder glyph bands >= 2, got $greenBands", greenBands.size >= 2)
+        assertEquals("read-only multiline underlines ($redBands) must match wrapped hint glyph bands ($greenBands)", greenBands.size, redBands.size)
+    }
+
+    /** An empty bare input with a transparent `::placeholder` (`hint = 0`) and an opaque decoration
+     * color still draws its underline; only Material's `FLOATED_LABEL` flag suppresses duplicate
+     * hint decoration drawing. */
+    @Test fun transparentPlaceholderStillDrawsOpaqueDecorationUnlessFloatedLabel() {
+        fun countRed(flags: Int): Int {
+            val fields = Fields(RuntimeEnvironment.getApplication())
+            fields.told(statement(listOf(Told(1, 0f, 0f, 160f, 64f, 1, flags = flags, value = "",
+                decorationColor = 0xffff0000.toInt(), decorationThickness = 4f,
+                placeholder = "Docs", hint = 0))))
+            val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+            val bmp = android.graphics.Bitmap.createBitmap(160, 64, android.graphics.Bitmap.Config.ARGB_8888)
+            text.draw(android.graphics.Canvas(bmp))
+            var red = 0
+            for (y in 0 until 64) for (x in 0 until 160) {
+                val c = bmp.getPixel(x, y)
+                if (((c ushr 16) and 0xff) > 200 && ((c ushr 8) and 0xff) < 40 && (c and 0xff) < 40) red++
+            }
+            bmp.recycle()
+            return red
+        }
+        val bareRed = countRed(2048)
+        assertTrue("bare input with transparent placeholder must still draw opaque red underline (red=$bareRed)", bareRed > 30)
+        // FLOATED_LABEL (1 << 17) suppresses EditText's placeholder decoration so Material's label owns it.
+        val floatedRed = countRed(2048 or (1 shl 17))
+        assertEquals("floated Material label must suppress duplicate EditText hint underline", 0, floatedRed)
+        // `currentcolor` (1 << 16) on a transparent placeholder resolves to alpha 0 -> draws nothing.
+        val currentRed = countRed(2048 or (1 shl 16))
+        assertEquals("currentcolor underline on transparent placeholder must draw nothing", 0, currentRed)
+    }
+
+    /** Independent underline and line-through strokes (e.g. parent red 3px underline + child
+     * blue 4px line-through) both paint in their own colour, style and thickness. */
+    @Test fun independentUnderlineAndStrikeDrawBothStrokes() {
+        val fields = Fields(RuntimeEnvironment.getApplication())
+        fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 64f, 1, flags = 2048 or 4096, value = "Docs",
+            decorationColor = 0xffff0000.toInt(), decorationThickness = 3f,
+            strikeColor = 0xff0000ff.toInt(), strikeThickness = 4f))))
+        val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+        val bmp = android.graphics.Bitmap.createBitmap(200, 64, android.graphics.Bitmap.Config.ARGB_8888)
+        text.draw(android.graphics.Canvas(bmp))
+        var red = 0
+        var blue = 0
+        for (y in 0 until 64) for (x in 0 until 200) {
+            val c = bmp.getPixel(x, y)
+            val r = (c ushr 16) and 0xff
+            val g = (c ushr 8) and 0xff
+            val b = c and 0xff
+            if (r > 200 && g < 40 && b < 40) red++
+            if (b > 200 && r < 40 && g < 40) blue++
+        }
+        bmp.recycle()
+        assertTrue("expected red underline pixels (red=$red)", red > 40)
+        assertTrue("expected blue line-through pixels (blue=$blue)", blue > 40)
+    }
+
+    /** A field's `text-underline-offset` (bit 22, the look's last word) sets its underline that far below the
+     * baseline, the stroke's top there (CSS Text Decoration 4 §2.5), rather than at the font's position. */
+    @Test fun anUnderlineOffsetSetsTheLineBelowTheBaseline() {
+        val fields = Fields(RuntimeEnvironment.getApplication())
+        fun redRows(flags: Int, offset: Float): List<Int> {
+            fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 120f, 1, flags = flags, value = "Docs",
+                decorationColor = 0xffff0000.toInt(), decorationThickness = 2f, underlineOffset = offset))))
+            val text = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+            val bmp = android.graphics.Bitmap.createBitmap(200, 120, android.graphics.Bitmap.Config.ARGB_8888)
+            text.draw(android.graphics.Canvas(bmp))
+            val rows = (0 until 120).filter { y ->
+                (0 until 200).any { x ->
+                    val c = bmp.getPixel(x, y)
+                    ((c ushr 16) and 0xff) > 200 && ((c ushr 8) and 0xff) < 40 && (c and 0xff) < 40
+                }
+            }
+            bmp.recycle()
+            return rows.map { it - text.baseline }
+        }
+        val atFont = redRows(2048, 0f)
+        val offset = redRows(2048 or (1 shl 22), 20f)
+        assertTrue("the font's underline is drawn ($atFont)", atFont.isNotEmpty())
+        assertEquals("the offset line's top is 20px below the baseline ($offset)", 20, offset.first())
+        assertEquals("a 2px line", 2, offset.size)
+        assertTrue("the offset moves the line ($atFont, $offset)", offset.first() > atFont.last())
     }
 
     @Implements(Native::class, isInAndroidSdk = false)
@@ -748,4 +1157,170 @@ class FieldsTest {
             assertEquals("composes $composes", listOf("compose:1:false:seedに") + next, ComposingHost.events)
         }
     }
+
+    @Implements(android.view.inputmethod.InputMethodManager::class)
+    class DeferredImm : org.robolectric.shadows.ShadowInputMethodManager() {
+        companion object {
+            var refuseNext = 0
+            var shows = 0
+        }
+
+        @Implementation
+        override fun showSoftInput(view: View?, flags: Int): Boolean {
+            shows++
+            if (refuseNext > 0) {
+                refuseNext--
+                return false
+            }
+            return super.showSoftInput(view, flags)
+        }
+    }
+
+    @Config(shadows = [ScrollTouchTest.Host::class])
+    @Test fun focusOpensKeyboardThroughFieldAndRetriesAfterAttachAndWindowFocus() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val imm = activity.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        val shadowImm = org.robolectric.Shadows.shadowOf(imm)
+
+        // Focus requested while detached keeps its pending keyboard until the view attaches to a focused window.
+        val detached = Fields(activity)
+        detached.told(statement(listOf(Told(1, 0f, 0f, 200f, 48f, 1, value = ""))))
+        detached.focus(1, keyboard = true)
+        assertFalse("detached focus does not drop keyboard before attach", shadowImm.isSoftInputVisible)
+
+        activity.setContentView(detached)
+        // Attaching to an already-focused window must open the keyboard once child FieldText attaches,
+        // without requiring a separate onWindowFocusChanged(true) callback.
+        ShadowLooper.idleMainLooper()
+        assertTrue("field keeps focus on attach", detached.text(1)!!.isFocused)
+        assertTrue("pending keyboard opens after child attaches", shadowImm.isSoftInputVisible)
+
+        // leaving() clears pending focus and prevents onWindowFocusChanged(true) from replaying it while away.
+        detached.blur()
+        val leaving = Fields(activity)
+        leaving.told(statement(listOf(Told(1, 0f, 0f, 200f, 48f, 1, value = ""))))
+        leaving.focus(1, keyboard = true)
+        leaving.leaving()
+        activity.setContentView(leaving)
+        leaving.onWindowFocusChanged(true)
+        ShadowLooper.idleMainLooper()
+        assertFalse("leaving() prevented window focus from replaying wanted keyboard", shadowImm.isSoftInputVisible)
+    }
+
+    @Config(shadows = [ScrollTouchTest.Host::class, DeferredImm::class])
+    @Test fun focusRetriesShowSoftInputOnNextTurnAndBlurCancelsTheRetry() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val fields = Fields(activity)
+        activity.setContentView(fields)
+        fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 48f, 1, value = ""))))
+        val imm = activity.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+        val shadowImm = org.robolectric.Shadows.shadowOf(imm)
+
+        DeferredImm.shows = 0
+        DeferredImm.refuseNext = 1
+        fields.focus(1, keyboard = true)
+        assertTrue(fields.text(1)!!.isFocused)
+        assertFalse("refused showSoftInput waits for the next looper turn", shadowImm.isSoftInputVisible)
+        ShadowLooper.idleMainLooper()
+        assertTrue("posted retry opens the keyboard once the field is served", shadowImm.isSoftInputVisible)
+        assertEquals(2, DeferredImm.shows)
+
+        // Blurring before the retry runs cancels it so the keyboard stays hidden.
+        fields.blur()
+        DeferredImm.shows = 0
+        DeferredImm.refuseNext = 1
+        fields.focus(1, keyboard = true)
+        fields.blur()
+        ShadowLooper.idleMainLooper()
+        assertFalse("blur cancelled the pending showSoftInput retry", shadowImm.isSoftInputVisible)
+        assertEquals(1, DeferredImm.shows)
+
+        // Requesting focus for a not-yet-told field cancels a pending showSoftInput retry for the previous field.
+        fields.blur()
+        DeferredImm.shows = 0
+        DeferredImm.refuseNext = 1
+        fields.focus(1, keyboard = true)
+        fields.focus(99, keyboard = true)
+        ShadowLooper.idleMainLooper()
+        assertFalse("focus(missing) cancelled prior field's pending retry", shadowImm.isSoftInputVisible)
+        assertEquals(1, DeferredImm.shows)
+
+        // If both immediate and posted attempts were refused before window focus arrived, window focus retries.
+        DeferredImm.shows = 0
+        DeferredImm.refuseNext = 2
+        fields.focus(1, keyboard = true)
+        ShadowLooper.idleMainLooper()
+        assertFalse("still waiting for window focus", shadowImm.isSoftInputVisible)
+        fields.onWindowFocusChanged(true)
+        assertTrue("window focus opens pending keyboard", shadowImm.isSoftInputVisible)
+        assertEquals(3, DeferredImm.shows)
+    }
+
+    @Config(shadows = [ScrollTouchTest.Host::class])
+    @Test fun hostedFieldViewTakesRotationAndScaleFromDrawnMatrixAndLeavesShearUpright() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        activity.intent.putExtra("warm", "0")
+        val view = ExactView(activity, false) {}
+        val fields = Fields(activity).also { it.adopted(view) }
+        val root = FrameLayout(activity)
+        root.addView(view, FrameLayout.LayoutParams(400, 400))
+        root.addView(fields, FrameLayout.LayoutParams(400, 400))
+        activity.setContentView(root)
+        fields.told(statement(listOf(Told(1, 50f, 30f, 100f, 40f, 1, value = "hi"))))
+        val text = fields.text(1)!!
+        val port = text.parent as Fields.Port
+        val node = fields.node(1)!!
+
+        // 1. Scale (2, 1) at (50, 30): 100×40 field drawn 200×40 wide scales the view and port.
+        val scaleM = android.graphics.Matrix().apply { setScale(2f, 1f); postTranslate(50f, 30f) }
+        view.nativeOrigins.record(null, listOf(PaintedOrigins.Placement(node, 0f, 0f, matrix = scaleM)))
+        fields.place()
+        assertEquals(0f, text.pivotX, 1e-4f)
+        assertEquals(0f, text.pivotY, 1e-4f)
+        assertEquals(0f, text.rotation, 1e-4f)
+        assertEquals(2f, text.scaleX, 1e-4f)
+        assertEquals(1f, text.scaleY, 1e-4f)
+        assertEquals(200, port.width)
+        assertEquals(40, port.height)
+        assertEquals(50f, port.translationX + text.translationX, 1e-3f)
+        assertEquals(30f, port.translationY + text.translationY, 1e-3f)
+
+        // 2. Rotate 90deg CW about (0, 0) placed at (60, 20): local (100, 40) lands in [20..60] × [20..120].
+        val rotM = android.graphics.Matrix().apply { setRotate(90f); postTranslate(60f, 20f) }
+        view.nativeOrigins.record(null, listOf(PaintedOrigins.Placement(node, 0f, 0f, matrix = rotM)))
+        fields.place()
+        assertEquals(90f, text.rotation, 1e-3f)
+        assertEquals(1f, text.scaleX, 1e-4f)
+        assertEquals(1f, text.scaleY, 1e-4f)
+        assertEquals(40, port.width)
+        assertEquals(100, port.height)
+        assertEquals(20f, port.translationX, 1e-3f)
+        assertEquals(20f, port.translationY, 1e-3f)
+        assertEquals(40f, text.translationX, 1e-3f)
+        assertEquals(0f, text.translationY, 1e-3f)
+
+        // 3. Horizontal reflection scale(-1, 1) keeps rotation=0 and scaleX=-1.
+        val flipM = android.graphics.Matrix().apply { setScale(-1f, 1f); postTranslate(150f, 30f) }
+        view.nativeOrigins.record(null, listOf(PaintedOrigins.Placement(node, 0f, 0f, matrix = flipM)))
+        fields.place()
+        assertEquals(0f, text.rotation, 1e-4f)
+        assertEquals(-1f, text.scaleX, 1e-4f)
+        assertEquals(1f, text.scaleY, 1e-4f)
+        assertEquals(100, port.width)
+        assertEquals(50f, port.translationX, 1e-3f)
+        assertEquals(100f, text.translationX, 1e-3f)
+
+        // 4. Shear skewX(20deg) leaves the EditText upright and unscaled at its box corner.
+        val shearM = android.graphics.Matrix().apply { setSkew(0.36397f, 0f); postTranslate(50f, 30f) }
+        view.nativeOrigins.record(null, listOf(PaintedOrigins.Placement(node, 0f, 0f, matrix = shearM)))
+        fields.place()
+        assertEquals(0f, text.rotation, 1e-4f)
+        assertEquals(1f, text.scaleX, 1e-4f)
+        assertEquals(1f, text.scaleY, 1e-4f)
+        assertEquals(100, port.width)
+        assertEquals(40, port.height)
+        assertEquals(50f, port.translationX, 1e-3f)
+        assertEquals(30f, port.translationY, 1e-3f)
+    }
 }
+

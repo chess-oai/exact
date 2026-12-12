@@ -375,7 +375,7 @@ fn swift_names_each_token_as_a_member() {
 /// a text style is px at the default root size, which the stylesheet says.
 #[test]
 fn every_kind_with_a_binding_is_generated() {
-    let design = "forma kinds\n\ntheme\n  ink = #111111\n  space.row = 12px\n  size.title = -exact-title1\n  opacity.faded: number = 0.5\n  type.body = -exact-body/1.35 Inter\n  shadow.card: box-shadow = 0 1px 2px #000\n";
+    let design = "forma kinds\n\ntheme\n  ink = #111111\n  space.row = 12px\n  size.title = -exact-title1\n  opacity.faded: number = 0.5\n  type.body = -exact-body/1.35 Inter\n  type.section: type = max(23px, 1.3529rem)/1.2174 \"Some Family\"\n  type.capped: type = min(-exact-subheadline, 31px)/1.2 Inter\n  shadow.card: box-shadow = 0 1px 2px #000\n";
     let dir = app("kinds", design, "component App\n  view\n    column\n");
     assert!(gen("rust", &dir).0);
     let rust = std::fs::read_to_string(dir.join(".exact/forma/forma.rs")).unwrap();
@@ -402,5 +402,13 @@ fn every_kind_with_a_binding_is_generated() {
     assert!(css.contains("px at the default root size"), "{css}");
     assert!(css.contains("--sizeTitle:27px;"), "{css}");
     assert!(css.contains("--typeBody:16px/1.35 Inter;"), "{css}");
+    assert!(
+        css.contains("--typeSection:max(23px, 1.3529rem)/1.2174 \"Some Family\";"),
+        "{css}"
+    );
+    assert!(
+        css.contains("--typeCapped:min(0.875rem, 31px)/1.2 Inter;"),
+        "{css}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

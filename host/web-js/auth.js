@@ -195,7 +195,13 @@ export function install(grants, target, callOf, callback = EXACT_CALLBACK) {
   CALLBACK = callback;
   if (LetGo && !LetGo.includes(prune)) LetGo.push(prune);
   (globalThis.exact ??= {}).auth = { holds, answer, prune };
-  globalThis.authCallback = () => location.origin + CALLBACK;
+  globalThis.authCallback = () => {
+    if (globalThis.__exactRender) {
+      const call = callOf?.();
+      if (call) call.fact = true;
+    }
+    return location.origin + CALLBACK;
+  };
   globalThis.prepareAuthSession = () => prepareAuthWindow();
   globalThis.cancelAuthSession = prepared => { if (typeof prepared === "string" && prepared) cancelAuthWindow(prepared); };
   if (!clock.agent && typeof requestAnimationFrame === "function") {
